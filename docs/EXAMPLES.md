@@ -64,6 +64,113 @@ count.
 `--parallel-params` value as an active `ulysses` / `ring` / `tp` degree. A value with only a
 modifier is a no-op.
 
+## Local OpenAI-compatible server
+
+Install the server and, for the Python clients, the OpenAI SDK:
+
+```bash
+pip install -U "cache-dit[serving]" openai
+```
+
+Start a text-to-image server in one terminal:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
+  black-forest-labs/FLUX.1-dev \
+  --cache-config 'DBCache,rdt=0.12' \
+  --compile
+```
+
+A distributed server uses the same endpoint after all Ray workers and warmups are ready. This is the
+full 4-GPU Ulysses + FP6 communication + DBCache + TaylorSeer + FP8 GEMM + FP8 attention + compile
+recipe (install `ffpa-attn` for the FP8 attention backend):
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5,6,7 python3 -m cache_dit.serve \
+  black-forest-labs/FLUX.1-dev \
+  --parallel-config 'ulysses=4' \
+  --quant-communicate-config 'bits=6' \
+  --cache-config 'DBCache,rdt=0.15' \
+  --calibrator-config 'taylorseer,order=1' \
+  --quantize-config 'float8_per_row' \
+  --attn-config 'FFPA,bits=8' \
+  --compile \
+  --port 8002
+```
+
+Startup sampling options such as `--prompt` are optional defaults for warmup and requests that omit
+them. Clients normally pass `prompt` per request, as shown below.
+
+For image editing, start an IE2I server instead (a separate port is shown so both can coexist):
+
+```bash
+CUDA_VISIBLE_DEVICES=1 python3 -m cache_dit.serve \
+  black-forest-labs/FLUX.2-klein-4B \
+  --task IE2I \
+  --port 8001
+```
+
+### Python clients
+
+Run these commands from the repository root. `--image` switches the synchronous client from T2I to
+editing; repeat it for multi-image editing. Set `CACHE_DIT_API_KEY` and `CACHE_DIT_BASE_URL` instead
+of passing credentials or a custom endpoint on every command if preferred.
+
+```bash
+# T2I
+python3 examples/serve/openai_client.py \
+  --prompt 'A cat holding a sign that says hello world' \
+  --size 512x512 \
+  --output outputs/serve-t2i.png
+
+# Single-image editing
+python3 examples/serve/openai_client.py \
+  --base-url http://127.0.0.1:8001/v1 \
+  --model flux2_klein_4b_edit \
+  --image input.png \
+  --prompt 'Make the background blue' \
+  --output outputs/serve-edit.png
+
+# Multi-image editing
+python3 examples/serve/openai_client.py \
+  --base-url http://127.0.0.1:8001/v1 \
+  --model flux2_klein_4b_edit \
+  --image first.png \
+  --image second.png \
+  --prompt 'Combine the subjects into one scene' \
+  --output outputs/serve-multi-edit.png
+
+# Concurrent T2I requests; the first-version server serializes inference internally
+python3 examples/serve/async_client.py \
+  --requests 3 \
+  --size 512x512 \
+  --output-dir outputs/serve-concurrent
+```
+
+### curl
+
+```bash
+# T2I
+curl -s http://127.0.0.1:8000/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"flux","prompt":"a cat holding a sign","size":"512x512","seed":0,"response_format":"b64_json"}'
+
+# Multi-image editing; use one image field for single-image editing
+curl -s http://127.0.0.1:8001/v1/images/edits \
+  -F model=flux2_klein_4b_edit \
+  -F image=@first.png \
+  -F image=@second.png \
+  -F prompt='Combine the subjects into one scene' \
+  -F size=1024x1024 \
+  -F seed=0 \
+  -F response_format=b64_json
+```
+
+The serve command accepts the same model selector and acceleration flags as generate. It is a
+single-model, bs=1 local debugging server with `/v1/images/generations`, `/v1/images/edits`,
+`/v1/models`, and `/health`; see [Serving Deployment](https://cache-dit.readthedocs.io/en/latest/user_guide/SERVING/)
+for multipart edits, multi-GPU Ray workers, supported optimizations, and limits.
+
 ## Discover more
 
 ```bash

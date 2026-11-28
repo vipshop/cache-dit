@@ -54,8 +54,7 @@ def _is_model_path(selector: str) -> bool:
   return selector not in ExampleRegister.list_examples()
 
 
-def get_example_args():
-  parser = get_base_args(parse=False)
+def add_selector_args(parser):
   parser.add_argument(
     "task",
     type=str,
@@ -90,8 +89,9 @@ def get_example_args():
     default=False,
     help="Enable example summary logging",
   )
-  args = parser.parse_args()
 
+
+def resolve_selector(parser, args):
   selector, second = args.task, args.example
   if selector == "generate":
     # The `generate <example>` form: the selector is the second positional.
@@ -144,7 +144,14 @@ def get_example_args():
         parser.error(f"--task {args.task_type} does not match example '{selector}', "
                      f"which drives {actual.name}.")
 
-  return maybe_postprocess_args(args)
+  return args
+
+
+def get_example_args():
+  parser = get_base_args(parse=False)
+  add_selector_args(parser)
+  args = parser.parse_args()
+  return maybe_postprocess_args(resolve_selector(parser, args))
 
 
 def entrypoint():

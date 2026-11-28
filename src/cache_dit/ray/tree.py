@@ -7,6 +7,28 @@ from typing import Any, Callable
 import torch
 
 
+@dataclasses.dataclass(frozen=True)
+class RayGeneratorSpec:
+  """Describe a generator that must be created on a Ray worker.
+
+  :param seed: Initial seed passed to the worker-local generator.
+  :param device: Explicit generator device, or ``None`` to use the worker device.
+  """
+
+  seed: int
+  device: str | None = None
+
+  def materialize(self, device: torch.device) -> torch.Generator:
+    """Create a freshly seeded generator without initializing CUDA in the driver.
+
+    :param device: Worker-local device used when no explicit device was requested.
+    :returns: Worker-local random number generator.
+    """
+
+    target = device if self.device is None else torch.device(self.device)
+    return torch.Generator(target).manual_seed(self.seed)
+
+
 def tree_map_tensors(value: Any, fn: Callable[[torch.Tensor], torch.Tensor]) -> Any:
   """Apply a function to every tensor in a nested Python object.
 

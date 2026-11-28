@@ -10,12 +10,23 @@ import torch
 from diffusers import DiffusionPipeline
 from diffusers.models.modeling_utils import ModelMixin
 
-from ..distributed import ParallelismConfig
+from ..distributed import ParallelismBackend, ParallelismConfig
 from ..logger import init_logger
 from ..offload import get_layerwise_offload_handles
 from ..patches import maybe_patch_nucleus_moe_grouped_mm_offsets
 from ..quantization import QuantizeConfig
-from ..utils import assign_transformer, resolve_transformer
+from ..quantization.svdquant.deferred import (
+  cleanup_pending_few_shot,
+  few_shot_ready as local_few_shot_ready,
+  maybe_finalize_deferred_svdq_pipe_move,
+  raise_deferred_svdq_error,
+  register_deferred_few_shot_compile_callback,
+  register_deferred_few_shot_pipeline_move_callbacks,
+  should_defer_few_shot_compile,
+  should_skip_initial_few_shot_pipeline_move_from_config,
+)
+from ..utils import assign_transformer, iter_transformer_modules, resolve_transformer
+from .tree import RayGeneratorSpec
 from .tree import cpu_tensor_tree
 from .tree import device_tensor_tree
 from .dist import destroy_worker_process_group
@@ -318,10 +329,35 @@ class RayPipelineWorker:
     :param pipe: CPU pipeline copy from the Ray object store.
     :returns: Device placement and memory information after loading.
     """
+    return self._setup_pipeline(pipe)
 
-    for component in pipe.components.values():
-      if isinstance(component, torch.nn.Module):
-        component.to(self.device)
+  def _compile_transformer_after_quantize(self, pipe: DiffusionPipeline, name: str,
+                                          transformer: torch.nn.Module) -> None:
+    assign_transformer(
+      pipe,
+      _maybe_compile_transformer(transformer, self.parallelism_config),
+      name=name,
+    )
+
+  def _setup_pipeline(
+    self,
+    pipe: DiffusionPipeline,
+    *,
+    preserve_factory_offload: bool = False,
+  ) -> dict[str, Any]:
+    skip_initial_move = should_skip_initial_few_shot_pipeline_move_from_config(self.quantize_config)
+    transformer_names = {name for name, _ in iter_transformer_modules(pipe)}
+    for name, component in pipe.components.items():
+      if not isinstance(component, torch.nn.Module):
+        continue
+      if preserve_factory_offload and get_layerwise_offload_handles(component):
+        continue
+      if skip_initial_move and name in transformer_names:
+        continue
+      component.to(self.device)
+    if skip_initial_move:
+      logger.info("Skipping initial transformer move because SVDQ few-shot layerwise collection "
+                  "owns its placement; other pipeline components use the worker device.")
     self.pipe = pipe
     self.pipe.set_progress_bar_config(disable=True)
     transformer_name, transformer = resolve_transformer(self.pipe)
@@ -329,7 +365,8 @@ class RayPipelineWorker:
       raise ValueError("The pipeline has no transformer to set up.")
     transformer.eval()
     par_config = (self.parallelism_config
-                  if not self.parallelism_config._ray_skip_native_parallelism else None)
+                  if not self.parallelism_config._ray_skip_native_parallelism
+                  and self.parallelism_config.backend != ParallelismBackend.NONE else None)
     if self.cache_context_kwargs or par_config is not None or self.quantize_config is not None:
       from ..caching.cache_interface import _enable_cache_impl
       self.pipe = _enable_cache_impl(
@@ -339,15 +376,34 @@ class RayPipelineWorker:
         attention_backend=self.parallelism_config.attention_backend,
         **(self.cache_context_kwargs or {}),
       )
-    # Re-resolve after the optimization above: parallelism and quantization are free to hand back a
-    # different module, and compiling the pre-optimization object would silently drop their result.
-    transformer_name, transformer = resolve_transformer(self.pipe)
-    if transformer is not None:
-      assign_transformer(
-        self.pipe,
-        _maybe_compile_transformer(transformer, self.parallelism_config),
-        name=transformer_name,
-      )
+    elif self.parallelism_config.attention_backend not in (None, "native"):
+      from ..attention import set_attn_backend
+      set_attn_backend(self.pipe, self.parallelism_config.attention_backend)
+
+    if self.parallelism_config.ray_use_compile:
+      for name, current_transformer in iter_transformer_modules(self.pipe):
+        if should_defer_few_shot_compile(current_transformer):
+          register_deferred_few_shot_compile_callback(
+            self.pipe,
+            current_transformer,
+            name,
+            self._compile_transformer_after_quantize,
+          )
+        else:
+          assign_transformer(
+            self.pipe,
+            _maybe_compile_transformer(current_transformer, self.parallelism_config),
+            name=name,
+          )
+    register_deferred_few_shot_pipeline_move_callbacks(self.pipe, self.device)
+
+    from ..compile.components import compile_controlnet, compile_text_encoder, compile_vae
+    if self.parallelism_config.ray_compile_text_encoder:
+      compile_text_encoder(self.pipe)
+    if self.parallelism_config.ray_compile_controlnet:
+      compile_controlnet(self.pipe)
+    if self.parallelism_config.ray_compile_vae:
+      compile_vae(self.pipe)
     return self.device_info()
 
   def load_pipeline_from_pretrained(
@@ -397,6 +453,8 @@ class RayPipelineWorker:
           if not isinstance(entry, (list, tuple)) or len(entry) != 2:
             continue
           library_name, class_name = entry
+          if library_name is None or class_name is None:
+            continue
           if not hasattr(diffusers_pipelines, library_name):
             continue
           pipeline_module = getattr(diffusers_pipelines, library_name)
@@ -458,40 +516,10 @@ class RayPipelineWorker:
     if not isinstance(pipe, DiffusionPipeline):
       raise TypeError(
         f"ray_transfer_fn must return a DiffusionPipeline, got {type(pipe).__name__}.")
-    for component in pipe.components.values():
-      if not isinstance(component, torch.nn.Module):
-        continue
-      if self.parallelism_config.ray_preserve_factory_offload and get_layerwise_offload_handles(
-          component):
-        continue
-      component.to(self.device)
-    self.pipe = pipe
-    self.pipe.set_progress_bar_config(disable=True)
-    transformer_name, transformer = resolve_transformer(self.pipe)
-    if transformer is None:
-      raise ValueError("The pipeline has no transformer to set up.")
-    transformer.eval()
-    par_config = (self.parallelism_config
-                  if not self.parallelism_config._ray_skip_native_parallelism else None)
-    if self.cache_context_kwargs or par_config is not None or self.quantize_config is not None:
-      from ..caching.cache_interface import _enable_cache_impl
-      self.pipe = _enable_cache_impl(
-        self.pipe,
-        parallelism_config=par_config,
-        quantize_config=self.quantize_config,
-        attention_backend=self.parallelism_config.attention_backend,
-        **(self.cache_context_kwargs or {}),
-      )
-    # Re-resolve after the optimization above: parallelism and quantization are free to hand back a
-    # different module, and compiling the pre-optimization object would silently drop their result.
-    transformer_name, transformer = resolve_transformer(self.pipe)
-    if transformer is not None:
-      assign_transformer(
-        self.pipe,
-        _maybe_compile_transformer(transformer, self.parallelism_config),
-        name=transformer_name,
-      )
-    return self.device_info()
+    return self._setup_pipeline(
+      pipe,
+      preserve_factory_offload=self.parallelism_config.ray_preserve_factory_offload,
+    )
 
   def ready(self) -> int:
     """Return the rank after actor initialization has completed.
@@ -517,6 +545,14 @@ class RayPipelineWorker:
       info["memory_reserved_mib"] = torch.cuda.memory_reserved() // 1024 // 1024
     return info
 
+  def few_shot_ready(self) -> bool:
+    """Return this actor's SVDQ few-shot materialization state.
+
+    :returns: True when no actor-local transformer remains pending.
+    """
+
+    return local_few_shot_ready(self.pipe)
+
   def call(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any | None:
     """Run a full pipeline call on this Ray rank.
 
@@ -529,8 +565,13 @@ class RayPipelineWorker:
       raise RuntimeError("RayPipelineWorker.call called before load_pipeline.")
     device_args = device_tensor_tree(args, self.device)
     device_kwargs = device_tensor_tree(kwargs, self.device)
+    generator = device_kwargs.get("generator")
+    if isinstance(generator, RayGeneratorSpec):
+      device_kwargs["generator"] = generator.materialize(self.device)
     with torch.no_grad():
       output = self.pipe(*device_args, **device_kwargs)
+    maybe_finalize_deferred_svdq_pipe_move(self.pipe)
+    raise_deferred_svdq_error(self.pipe)
     if self.rank != 0:
       return None
     return cpu_tensor_tree(output)
@@ -538,4 +579,8 @@ class RayPipelineWorker:
   def shutdown(self) -> None:
     """Release actor-local distributed state."""
 
-    destroy_worker_process_group()
+    try:
+      if self.pipe is not None:
+        cleanup_pending_few_shot(self.pipe)
+    finally:
+      destroy_worker_process_group()

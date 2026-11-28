@@ -27,6 +27,14 @@ ray = [
     "safetensors>=0.5.3",
 ]
 
+serving = [
+    "cache-dit[ray]",
+    "fastapi>=0.104.0",
+    "uvicorn>=0.28.0",
+    "python-multipart>=0.0.9",
+    "pydantic>=2",
+]
+
 quantization = [
     "torchao>=0.17.0",
     "bitsandbytes>=0.48.1",
@@ -82,6 +90,7 @@ all = [
     "cache-dit[parallelism]",
     "cache-dit[quantization]",
     "cache-dit[metrics]",
+    "cache-dit[serving]",
 ]
 
 [project.urls]
@@ -94,6 +103,7 @@ GitHub = "https://github.com/vipshop/cache-dit"
 
 cache-dit-metrics = "cache_dit.metrics:main" # metric entrypoint
 cache-dit-generate = "cache_dit.generate:entrypoint" # example entrypoint
+cache-dit-serve = "cache_dit.serve:entrypoint" # OpenAI-compatible local server
 cache-dit-convert = "cache_dit.quantization.converter:main" # model conversion entrypoint
 
 [build-system]

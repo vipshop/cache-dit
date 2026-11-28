@@ -476,8 +476,10 @@ class RayPipelineEngine:
     self._source_dtype = _first_pipeline_module_dtype(pipe) if pipe is not None else None
     parallel_world_size = parallelism_config._get_world_size()
     self.world_size = parallelism_config.ray_num_workers or parallel_world_size
-    if self.world_size <= 1:
-      raise ValueError("Ray parallelism requires a world size greater than 1.")
+    if self.world_size < 1 or (self.world_size == 1
+                               and not parallelism_config.ray_allow_single_worker):
+      raise ValueError("Ray parallelism requires a world size greater than 1 unless "
+                       "ray_allow_single_worker=True is set for the pipeline-level engine.")
     if (parallelism_config.ray_num_workers is not None
         and parallelism_config.ray_num_workers != parallel_world_size):
       raise ValueError("ray_num_workers must match the parallelism world size for the minimal "
@@ -502,6 +504,13 @@ class RayPipelineEngine:
         ray_initialized_by_engine=self._ray_initialized_by_engine,
       )
 
+    requested_gpus = float(parallelism_config.ray_worker_options.get("num_gpus", 1))
+    if requested_gpus > 0:
+      available_gpus = float(ray.cluster_resources().get("GPU", 0))
+      required_gpus = requested_gpus * self.world_size
+      if available_gpus < required_gpus:
+        raise ValueError(f"Ray reports {available_gpus:g} GPU(s), but {self.world_size} worker(s) "
+                         f"request {required_gpus:g} GPU(s).")
     self.master_port = parallelism_config.ray_master_port or _get_free_port()
     self._actors = self._create_workers(pipe)
 
@@ -702,22 +711,48 @@ class RayPipelineEngine:
       raise RuntimeError("Ray pipeline workers did not return a rank-0 output.")
     return rank0_output
 
+  def few_shot_ready(self) -> bool:
+    """Aggregate SVDQ few-shot readiness from all pipeline actors.
+
+    :returns: True only when every actor has finished materialization.
+    """
+
+    return all(ray.get([actor.few_shot_ready.remote() for actor in self._actors]))
+
   def shutdown(self) -> None:
     """Shutdown worker actors and optionally the Ray runtime initialized by this engine."""
 
-    if self._actors:
-      ray.get([actor.shutdown.remote() for actor in self._actors])
-      for actor in self._actors:
-        ray.kill(actor)
-      self._actors = []
-    if self._ray_initialized_by_engine and self.parallelism_config.ray_auto_shutdown:
-      ray.shutdown()
-    if self._source_pipe is not None and self._source_device is not None and self._source_device.type != "cpu":
-      restore_start = time.perf_counter()
-      _move_pipeline_modules(self._source_pipe, self._source_device)
-      maybe_empty_cache()
-      logger.info(f"Restored the main-process pipeline to {self._source_device} in "
-                  f"{time.perf_counter() - restore_start:.2f}s.")
-    if self._transfer_dir is not None and self._transfer_dir.exists():
-      shutil.rmtree(self._transfer_dir)
-      self._transfer_dir = None
+    try:
+      if self._actors:
+        try:
+          shutdown_refs = [actor.shutdown.remote() for actor in self._actors]
+          timeout = self.parallelism_config.ray_shutdown_timeout_s
+          if timeout is None:
+            ray.get(shutdown_refs)
+          else:
+            done_refs, pending_refs = ray.wait(
+              shutdown_refs,
+              num_returns=len(shutdown_refs),
+              timeout=timeout,
+            )
+            if pending_refs:
+              logger.warning(
+                "Timed out waiting for %d Ray worker(s) to shutdown; killing them now.",
+                len(pending_refs))
+            ray.get(done_refs)
+        finally:
+          for actor in self._actors:
+            ray.kill(actor)
+          self._actors = []
+    finally:
+      if self._ray_initialized_by_engine and self.parallelism_config.ray_auto_shutdown:
+        ray.shutdown()
+      if self._source_pipe is not None and self._source_device is not None and self._source_device.type != "cpu":
+        restore_start = time.perf_counter()
+        _move_pipeline_modules(self._source_pipe, self._source_device)
+        maybe_empty_cache()
+        logger.info(f"Restored the main-process pipeline to {self._source_device} in "
+                    f"{time.perf_counter() - restore_start:.2f}s.")
+      if self._transfer_dir is not None and self._transfer_dir.exists():
+        shutil.rmtree(self._transfer_dir)
+        self._transfer_dir = None

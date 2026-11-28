@@ -20,6 +20,7 @@ from diffusers.quantizers import PipelineQuantizationConfig
 from ..summary import summary
 from ..utils import is_modular_pipeline
 from ..logger import init_logger
+from ..ray.tree import RayGeneratorSpec
 
 from .utils import (
   strify,
@@ -354,7 +355,7 @@ class ExampleInputData:
       self.gen_device = args.generator_device
     if args.seed is not None:
       self.seed = args.seed
-    input_data["generator"] = torch.Generator(self.resolved_gen_device()).manual_seed(self.seed)
+    input_data["generator"] = self.new_generator(args)
     # Remove redundant keys from input data
     input_data.pop("seed", None)
     input_data.pop("gen_device", None)
@@ -385,22 +386,25 @@ class ExampleInputData:
     args: argparse.Namespace = None,
     *,
     seed_override: Optional[int] = None,
-  ) -> torch.Generator:
+  ) -> Union[torch.Generator, RayGeneratorSpec]:
     # NOTE: We should always create a new generator before each inference to
     # ensure reproducibility when using the same seed. The generator lives on the
     # accelerator by default, which keeps the sampled latents stable across torch
-    # versions (see the `gen_device` comment above).
+    # versions (see the `gen_device` comment above). Ray drivers defer construction
+    # so each worker can use its own accelerator without initializing driver CUDA.
     if args is not None and args.generator_device is not None:
       self.gen_device = args.generator_device
-    gen_device = self.resolved_gen_device()
     if seed_override is not None:
-      return torch.Generator(gen_device).manual_seed(seed_override)
-    if args is not None and args.seed is not None:
-      return torch.Generator(gen_device).manual_seed(args.seed)
+      seed = seed_override
+    elif args is not None and args.seed is not None:
+      seed = args.seed
     elif self.seed is not None:
-      return torch.Generator(gen_device).manual_seed(self.seed)
+      seed = self.seed
     else:
-      return torch.Generator(gen_device).manual_seed(0)
+      seed = 0
+    if getattr(args, "executor", None) == "ray":
+      return RayGeneratorSpec(seed=seed, device=self.gen_device)
+    return torch.Generator(self.resolved_gen_device()).manual_seed(seed)
 
   def summary(self, args: argparse.Namespace) -> str:
     summary_str = "🤖 Example Input Summary:\n"
@@ -992,12 +996,22 @@ class Example:
     args: argparse.Namespace,
     init_config: Optional[ExampleInitConfig] = None,
     input_data: Optional[ExampleInputData] = None,
+    init_distributed: bool = True,
   ):
     self.args = args
     self.init_config: Optional[ExampleInitConfig] = init_config
     self.input_data: Optional[ExampleInputData] = input_data
     self.output_data: Optional[ExampleOutputData] = None
-    self.rank, self.device = maybe_init_distributed(self.args)
+    self.pipe = None
+    self.input_kwargs: Optional[Dict[str, Any]] = None
+    self.extra_optimize_kwargs: Optional[Dict[str, Any]] = None
+    self.load_time: Optional[float] = None
+    self.warmup_time: Optional[float] = None
+    self._memory_tracker = None
+    if init_distributed and getattr(self.args, "init_distributed", True):
+      self.rank, self.device = maybe_init_distributed(self.args)
+    else:
+      self.rank, self.device = 0, torch.device("cpu")
 
   def check_valid(self) -> bool:
     if self.args is None:
@@ -1025,10 +1039,9 @@ class Example:
     extra_optimize_kwargs["default_num_inference_steps"] = default_num_inference_steps
     return input_kwargs, extra_optimize_kwargs
 
-  def run(self) -> None:
+  def setup(self) -> None:
+    """Prepare inputs, load the pipeline and apply optimization."""
     self.check_valid()
-    # Pipeline loading also uses tqdm. In captured output every `\r` rewrite becomes a new line,
-    # so silence diffusers/transformers bars for the whole run when the streams are not terminals.
     interactive = sys.stdout.isatty() and sys.stderr.isatty()
     if not interactive:
       from diffusers.utils import logging as diffusers_logging
@@ -1036,37 +1049,58 @@ class Example:
 
       diffusers_logging.disable_progress_bar()
       transformers_logging.disable_progress_bar()
-    # Inputs are built and validated before the model load: a bad combination should fail in a
-    # second, not after 100+ GiB of weights are on the device.
-    input_kwargs, extra_optimize_kwargs = self.prepare_input_data()
+    self.input_kwargs, self.extra_optimize_kwargs = self.prepare_input_data()
     start_time = time.time()
     pipe = self.init_config.get_pipe(self.args)
-    load_time = time.time() - start_time
-
-    maybe_apply_optimization(self.args, pipe, **extra_optimize_kwargs)
-
-    # tqdm rewrites the bar with `\r`. In pipes, log files and notebook outputs each rewrite
-    # becomes its own line, so keep it only when both streams are real terminals and on rank 0.
+    self.load_time = time.time() - start_time
+    self.pipe = maybe_apply_optimization(self.args, pipe, **self.extra_optimize_kwargs)
     interactive = sys.stdout.isatty() and sys.stderr.isatty()
-    pipe.set_progress_bar_config(disable=(self.rank != 0) or not interactive)
+    self.pipe.set_progress_bar_config(disable=(self.rank != 0) or not interactive)
+    self._memory_tracker = MemoryTracker() if self.args.track_memory else None
+    if self._memory_tracker:
+      self._memory_tracker.__enter__()
 
-    # track memory if needed
-    memory_tracker = MemoryTracker() if self.args.track_memory else None
-    if memory_tracker:
-      memory_tracker.__enter__()
-
-    # warm up
+  def warmup(self) -> None:
+    """Run the configured warmup calls and record their average latency."""
     start_time = time.time()
     for _ in range(self.args.warmup):
-      warmup_kwargs = self.new_generator(dict(input_kwargs), self.args, warmup=True)
+      warmup_kwargs = self.new_generator(dict(self.input_kwargs), self.args, warmup=True)
       if self.args.warmup_num_inference_steps is not None:
         warmup_kwargs["num_inference_steps"] = self.args.warmup_num_inference_steps
-      _ = self.call_pipe(pipe, warmup_kwargs)
-      maybe_finalize_deferred_svdq_pipe_move(pipe)
-    if self.args.warmup > 0:
-      warmup_time = (time.time() - start_time) / self.args.warmup
+      _ = self.call_pipe(self.pipe, warmup_kwargs)
+      if getattr(self.args, "executor", None) != "ray":
+        maybe_finalize_deferred_svdq_pipe_move(self.pipe)
+    self.warmup_time = ((time.time() - start_time) /
+                        self.args.warmup if self.args.warmup > 0 else None)
+
+  def infer(self, input_kwargs: Optional[Dict[str, Any]] = None, *, seed: Optional[int] = None):
+    """Run one pipeline call with a fresh generator."""
+    kwargs = dict(self.input_kwargs if input_kwargs is None else input_kwargs)
+    step_kwargs = self.new_generator(kwargs, self.args, seed=seed)
+    output = self.call_pipe(self.pipe, step_kwargs)
+    if getattr(self.args, "executor", None) != "ray":
+      maybe_finalize_deferred_svdq_pipe_move(self.pipe)
+    return output
+
+  def images_from_output(self, output: Any):
+    """Extract image output using the example's original task semantics."""
+    images = output.images if hasattr(output, "images") else output
+    if isinstance(images, list) and not self.init_config.preserve_image_list:
+      images = images[0]
+    return images
+
+  def close(self) -> None:
+    """Release local distributed state or the Ray pipeline engine."""
+    if getattr(self.args, "executor", None) == "ray":
+      from ..ray.wrapper import disable_ray_pipeline_parallelism
+
+      disable_ray_pipeline_parallelism(self.pipe)
     else:
-      warmup_time = None
+      maybe_destroy_distributed()
+
+  def run(self) -> None:
+    self.setup()
+    self.warmup()
 
     start_time = time.time()
     # actual inference
@@ -1077,16 +1111,12 @@ class Example:
       profiler = create_profiler_from_args(self.args, profile_name=profile_name)
       with profiler:
         for _ in range(self.args.repeat):
-          step_kwargs = self.new_generator(dict(input_kwargs), self.args)
-          output = self.call_pipe(pipe, step_kwargs)
-          maybe_finalize_deferred_svdq_pipe_move(pipe)
+          output = self.infer()
       if self.rank == 0:
         logger.info(f"Profiler traces saved to: {profiler.output_dir}/{profiler.trace_path.name}")
     else:
       for _ in range(self.args.repeat):
-        step_kwargs = self.new_generator(dict(input_kwargs), self.args)
-        output = self.call_pipe(pipe, step_kwargs)
-        maybe_finalize_deferred_svdq_pipe_move(pipe)
+        output = self.infer()
     if self.args.repeat > 0:
       inference_time = (time.time() - start_time) / self.args.repeat
     else:
@@ -1094,40 +1124,37 @@ class Example:
 
     if self.args.cache_summary:
       if self.rank == 0:
-        summary(pipe)
+        summary(self.pipe)
 
-    if memory_tracker:
-      memory_tracker.__exit__(None, None, None)
-      peak_gb = memory_tracker.report()
+    if self._memory_tracker:
+      self._memory_tracker.__exit__(None, None, None)
+      peak_gb = self._memory_tracker.report()
     else:
       peak_gb = None
 
     # Prepare output data
     output_data = ExampleOutputData(
       model_tag=model_tag,
-      strify_tag=f"{strify(self.args, pipe)}",
-      load_time=load_time,
-      warmup_time=warmup_time,
+      strify_tag=f"{strify(self.args, self.pipe)}",
+      load_time=self.load_time,
+      warmup_time=self.warmup_time,
       inference_time=inference_time,
       memory_usage=peak_gb,
     )
 
     if self.init_config.task_type in [ExampleType.T2I, ExampleType.IE2I]:
-      images = output.images if hasattr(output, "images") else output
-      if isinstance(images, list) and not self.init_config.preserve_image_list:
-        images = images[0]
-      output_data.image = images
+      output_data.image = self.images_from_output(output)
     elif self.init_config.task_type in _AUDIO_VIDEO_TASKS:
       parsed = parse_audio_video_output(output,
                                         self.init_config.task_type,
-                                        native_fps=getattr(pipe, "fps", None),
-                                        pipe=pipe)
+                                        native_fps=getattr(self.pipe, "fps", None),
+                                        pipe=self.pipe)
       output_data.video = parsed["video"]
       output_data.audio = parsed["audio"]
       output_data.audio_sampling_rate = parsed["audio_sampling_rate"]
       output_data.video_fps = parsed["video_fps"]
     elif self.init_config.task_type in _AUDIO_TASKS:
-      parsed = parse_audio_output(output, self.init_config.task_type, pipe=pipe)
+      parsed = parse_audio_output(output, self.init_config.task_type, pipe=self.pipe)
       output_data.audio = parsed["audio"]
       output_data.audio_sampling_rate = parsed["audio_sampling_rate"]
     elif self.init_config.task_type in _VIDEO_TASKS:
@@ -1164,7 +1191,7 @@ class Example:
       self.output_data.summary(self.args)
       self.output_data.save(self.args)
 
-    maybe_destroy_distributed()
+    self.close()
 
   def call_pipe(self, pipe, kwargs: Dict[str, Any]):
     """Run one inference, asking a modular pipeline for the output it should return.
@@ -1192,10 +1219,11 @@ class Example:
     args: argparse.Namespace,
     *,
     warmup: bool = False,
+    seed: Optional[int] = None,
   ) -> Dict[str, Any]:
     # NOTE: We should always create a new generator before each inference to
     # ensure reproducibility when using the same seed.
-    warmup_seed = getattr(args, "warmup_seed", None) if warmup else None
+    warmup_seed = getattr(args, "warmup_seed", None) if warmup else seed
     input_kwargs["generator"] = self.input_data.new_generator(
       args=args,
       seed_override=warmup_seed,

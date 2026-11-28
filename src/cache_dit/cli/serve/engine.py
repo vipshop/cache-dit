@@ -1,0 +1,143 @@
+"""Serialized inference engine for the OpenAI-compatible server."""
+
+import asyncio
+import time
+from typing import Any, Optional
+
+from PIL import Image
+
+from .mapping import RequestMapper
+from .protocol import ImagesResponse, ServeError
+from .store import OutputStore
+
+
+class ServeEngine:
+  """Own one loaded Example and execute one request at a time."""
+
+  def __init__(
+    self,
+    example: Any,
+    *,
+    served_model_name: str,
+    output_dir: str,
+    public_url: Optional[str] = None,
+  ):
+    self.example = example
+    self.served_model_name = served_model_name
+    self.mapper = RequestMapper(example, served_model_name)
+    self.store = OutputStore(output_dir)
+    self.public_url = public_url
+    self._lock = asyncio.Lock()
+    self._closed = False
+    self._started = time.time()
+
+  @property
+  def _ray_engine(self) -> Any:
+    return getattr(self.example.pipe, "_cache_dit_ray_pipeline_engine", None)
+
+  def health(self) -> dict[str, Any]:
+    """Return process and Ray worker health information.
+
+    :returns: Health payload for ``GET /health``.
+    """
+    if self._closed:
+      raise ServeError(503,
+                       "The inference engine is closed.",
+                       error_type="server_error",
+                       code="engine_closed")
+    ray_engine = self._ray_engine
+    return {
+      "status": "ok",
+      "model": self.served_model_name,
+      "task": self.mapper.task.name,
+      "world_size": getattr(ray_engine, "world_size", 1),
+      "ray_actors": len(getattr(ray_engine, "_actors", [])),
+      "uptime_s": round(time.time() - self._started, 3),
+    }
+
+  def models(self) -> dict[str, Any]:
+    """Return the single loaded model and its accepted extension fields.
+
+    :returns: OpenAI-compatible model list.
+    """
+    return {
+      "object":
+      "list",
+      "data": [{
+        "id": self.served_model_name,
+        "object": "model",
+        "created": int(self._started),
+        "owned_by": "cache-dit",
+        "task": self.mapper.task.name,
+        "supported_fields": self.mapper.supported_fields,
+      }],
+    }
+
+  def _infer(self, kwargs: dict[str, Any], seed: int) -> tuple[Image.Image, float]:
+    started = time.perf_counter()
+    output = self.example.infer(kwargs, seed=seed)
+    image = self.example.images_from_output(output)
+    if isinstance(image, (list, tuple)):
+      image = image[0]
+    if not isinstance(image, Image.Image):
+      raise ServeError(500,
+                       f"The pipeline returned no PIL image: {type(image).__name__}.",
+                       error_type="server_error",
+                       code="inference_failed")
+    return image, time.perf_counter() - started
+
+  async def run(
+    self,
+    data: dict[str, Any],
+    *,
+    images: Optional[list[Image.Image]] = None,
+    mask: Optional[Image.Image] = None,
+    base_url: str,
+  ) -> ImagesResponse:
+    """Run one image request while holding the single-inference lock.
+
+    :param data: OpenAI and cache-dit sampling fields.
+    :param images: Condition images for edits.
+    :param mask: Optional inpainting mask.
+    :param base_url: Base URL used for URL responses.
+    :returns: OpenAI-compatible images response.
+    """
+    if self._closed:
+      raise ServeError(503,
+                       "The inference engine is closed.",
+                       error_type="server_error",
+                       code="engine_closed")
+    async with self._lock:
+      kwargs, seed, size = self.mapper.map(data, images=images, mask=mask)
+      task = asyncio.create_task(asyncio.to_thread(self._infer, kwargs, seed))
+      try:
+        image, elapsed = await asyncio.shield(task)
+      except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+      record, b64_json = self.store.save(
+        image,
+        output_format=data.get("output_format") or "png",
+        seed=seed,
+        size=size,
+      )
+      if data.get("response_format") == "url":
+        prefix = (self.public_url or base_url).rstrip("/")
+        item = {"url": f"{prefix}/v1/images/{record.id}/content"}
+      else:
+        item = {"b64_json": b64_json}
+      return ImagesResponse(
+        created=record.created,
+        data=[item],
+        size=size,
+        seed=seed,
+        model=self.served_model_name,
+        inference_time_s=round(elapsed, 3),
+      )
+
+  def close(self) -> None:
+    """Shut down the Ray engine and mark the server unavailable."""
+    if self._closed:
+      return
+    self._closed = True
+    self.example.close()
