@@ -68,6 +68,26 @@ python3 -m cache_dit.generate flux --height 1024 --width 1024
 
 不是所有模型都在本地；上述位置都没有目标模型时，先确认是否已下载，或改用 `--model-path` 指向实际目录，不要用不存在的路径硬跑。
 
+## 2.2 `cache_dit.serve`（本地 OpenAI 兼容服务）
+
+```bash
+pip install -U "cache-dit[serving]"
+CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
+  black-forest-labs/FLUX.1-dev \
+  --cache-config 'DBCache,rdt=0.12' \
+  --compile
+
+curl -s http://127.0.0.1:8000/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"flux","prompt":"a cat","size":"512x512","seed":0,"response_format":"b64_json"}'
+```
+
+- selector、模型路径与所有加速 flag 与 generate 一致；`cache-dit-serve` 是同义 console 入口。
+- 单卡也走 `src/cache_dit/ray/` 的一个 actor；多卡由 `--parallel-params` 的度数乘积决定 actor 数。
+- 端点：`/v1/images/generations`、`/v1/images/edits`（multipart，单图/多图）、`/v1/models`、`/health`、`/v1/images/{id}/content`。
+- 支持组件并行与组件 compile、SVDQ few-shot；组件 modifier 必须配 >1 的并行轴。不支持项在启动时显式报错，见 `docs/user_guide/SERVING.md`。
+- 单模型、bs=1、`n>1` 400；固定 `sample_sigmas` 或 `steps_mask` 锁步数；请求级 cache/量化/并行不可变。
+
 ## 3. 参数家族速查
 
 | 目标 | flag / 别名 | 主要键 |
