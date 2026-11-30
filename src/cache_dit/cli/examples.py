@@ -19,6 +19,7 @@ from .registers import (
   ExampleInitConfig,
   ExampleRegister,
 )
+from .params import resolve_cache_params
 from .utils import DEFAULT_RESIDUAL_DIFF_THRESHOLD
 
 logger = init_logger(__name__)
@@ -3078,11 +3079,10 @@ def _minimax_h3_cache_config(
 ) -> Optional[DBCacheConfig]:
   """DBCache config for the 50-step guidance-distilled MiniMax-H3 transformer.
 
-  Only the block stack is cached, so `Fn_compute_blocks` stays small and one block at the tail is
-  recomputed as a scaler. Every block rebuilds its AdaLN modulation from the current timestep, so
-  consecutive steps move further apart than in a fixed-modulation image model: only one
-  consecutive step is ever reused. The threshold comes from the `rdt` key of `--cache-params` when
-  the user set it, and from `_MINIMAX_H3_CACHE_THRESHOLDS[workflow]` otherwise.
+  The conservative preset computes one leading and one trailing block and allows one consecutive
+  cached step. Explicit `--cache-params` values take precedence for every DBCache knob, including
+  an explicit value equal to the generic CLI default; otherwise the workflow threshold and H3
+  defaults apply.
 
   :param args: CLI arguments.
   :param workflow: One of `t2va`, `fl2va`, `ref2va`; selects the default threshold.
@@ -3094,19 +3094,27 @@ def _minimax_h3_cache_config(
   if workflow not in _MINIMAX_H3_CACHE_THRESHOLDS:
     raise ValueError(f"No MiniMax-H3 cache preset for workflow '{workflow}'; expected one of "
                      f"{sorted(_MINIMAX_H3_CACHE_THRESHOLDS)}.")
-  threshold = args.residual_diff_threshold
-  if threshold == _MINIMAX_H3_DEFAULT_THRESHOLD:
-    threshold = _MINIMAX_H3_CACHE_THRESHOLDS[workflow]
+  raw = getattr(args, "cache_params", None) or {}
+  _, explicit = resolve_cache_params(raw)
+
+  def _value(name: str, cli_default, preset):
+    if name in explicit:
+      return explicit[name]
+    value = getattr(args, name, cli_default)
+    return preset if value == cli_default else value
+
   return DBCacheConfig(
-    Fn_compute_blocks=1,
-    Bn_compute_blocks=1,
-    max_warmup_steps=min(args.max_warmup_steps, max(1, steps // 2)),
+    Fn_compute_blocks=_value("Fn_compute_blocks", 1, 1),
+    Bn_compute_blocks=_value("Bn_compute_blocks", 0, 1),
+    max_warmup_steps=_value("max_warmup_steps", 8, min(8, max(1, steps // 2))),
+    warmup_interval=_value("warmup_interval", 1, 1),
     num_inference_steps=steps,
     # guidance is distilled into the weights: one forward pass per step, no uncond branch
     enable_separate_cfg=False,
-    residual_diff_threshold=threshold,
-    max_cached_steps=args.max_cached_steps,
-    max_continuous_cached_steps=1,
+    residual_diff_threshold=_value("residual_diff_threshold", _MINIMAX_H3_DEFAULT_THRESHOLD,
+                                   _MINIMAX_H3_CACHE_THRESHOLDS[workflow]),
+    max_cached_steps=_value("max_cached_steps", -1, -1),
+    max_continuous_cached_steps=_value("max_continuous_cached_steps", 3, 1),
   )
 
 

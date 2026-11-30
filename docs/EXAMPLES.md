@@ -69,7 +69,7 @@ modifier is a no-op.
 Install the server and, for the Python clients, the OpenAI SDK:
 
 ```bash
-pip install -U "cache-dit[serving]" openai
+pip install -U "cache-dit[core]" openai
 ```
 
 Start a text-to-image server in one terminal:
@@ -121,7 +121,7 @@ of passing credentials or a custom endpoint on every command if preferred.
 python3 examples/serve/openai_client.py \
   --prompt 'A cat holding a sign that says hello world' \
   --size 512x512 \
-  --output outputs/serve-t2i.png
+  --output outputs/serve-t2i.jpg
 
 # Single-image editing
 python3 examples/serve/openai_client.py \
@@ -129,7 +129,7 @@ python3 examples/serve/openai_client.py \
   --model flux2_klein_4b_edit \
   --image input.png \
   --prompt 'Make the background blue' \
-  --output outputs/serve-edit.png
+  --output outputs/serve-edit.jpg
 
 # Multi-image editing
 python3 examples/serve/openai_client.py \
@@ -138,7 +138,7 @@ python3 examples/serve/openai_client.py \
   --image first.png \
   --image second.png \
   --prompt 'Combine the subjects into one scene' \
-  --output outputs/serve-multi-edit.png
+  --output outputs/serve-multi-edit.jpg
 
 # Concurrent T2I requests; the first-version server serializes inference internally
 python3 examples/serve/async_client.py \
@@ -166,10 +166,61 @@ curl -s http://127.0.0.1:8001/v1/images/edits \
   -F response_format=b64_json
 ```
 
+Image responses default to JPEG at quality 95 to reduce encoding time and payload size. Use
+`--output-format png` with either Python client, or `output_format="png"` in a raw request, when
+lossless pixels are required. `response_format="url"` skips base64 entirely; `output_bytes`,
+`inference_time_s`, and `serialization_time_s` expose the response cost separately from inference.
+
 The serve command accepts the same model selector and acceleration flags as generate. It is a
-single-model, bs=1 local debugging server with `/v1/images/generations`, `/v1/images/edits`,
-`/v1/models`, and `/health`; see [Serving Deployment](https://cache-dit.readthedocs.io/en/latest/user_guide/SERVING/)
-for multipart edits, multi-GPU Ray workers, supported optimizations, and limits.
+single-model, bs=1 local debugging server with Images, Videos, `/v1/models`, and `/health`; see
+[Serving Deployment](https://cache-dit.readthedocs.io/en/latest/user_guide/SERVING/) for multipart
+edits, multi-GPU Ray workers, supported optimizations, and limits.
+
+### OpenAI Videos
+
+Start Wan on one GPU, H3 with single-GPU AdaLN residency, or H3 with the full 4-GPU recipe:
+
+```bash
+# Wan2.1 T2V, one GPU
+CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
+  Wan-AI/Wan2.1-T2V-1.3B-Diffusers --port 8000
+
+# MiniMax-H3 T2VA, one GPU
+CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
+  MiniMaxAI/MiniMax-H3 --adaln-host-residency --port 8000
+
+# MiniMax-H3 T2VA, four GPUs: TP2 + Ulysses2 + TE-P + VAE-P + FP8 GEMM + FP4 attn + cache + compile
+CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve \
+  MiniMaxAI/MiniMax-H3 \
+  --parallel-config 'ulysses=2,tp=2,ulysses_anything=true,text=true,vae=true' \
+  --cache-config 'DBCache' \
+  --quantize-config 'float8_per_row' \
+  --attn-config 'FFPA,bits=4' \
+  --compile --port 8000
+```
+
+Create, poll and download with the raw-response client, or call the same endpoints with curl:
+
+```bash
+python3 examples/serve/video_client.py \
+  --model wan2.1_t2v --prompt 'A cat walking through a sunny garden' \
+  --size 832x480 --seconds 3 --fps 16 --output outputs/serve-video.mp4
+
+curl -s http://127.0.0.1:8000/v1/videos \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"wan2.1_t2v","prompt":"a cat walking in a garden","seconds":"3","fps":16}'
+curl -s http://127.0.0.1:8000/v1/videos/VIDEO_ID
+curl -s http://127.0.0.1:8000/v1/videos/VIDEO_ID/content?variant=video \
+  --output outputs/serve-video.mp4
+```
+
+Jobs transition through `queued`, `in_progress`, and `completed` or `failed`. `seconds` and
+`num_frames` are mutually exclusive; omitting both preserves the example default. H3 uses 24 fps,
+aligns to `17*n+5` frames and accepts 5–15 second aligned durations. The response reports actual
+output metadata. SDK 2.6.1 typed `Video` only accepts Sora ids/sizes, so real Cache-DiT models use
+raw responses rather than fabricated Sora metadata. Jobs and files are local to one server process;
+queued deletion is supported, running deletion returns 409, and shutdown waits for active inference.
+T2VA jobs fail if the required soundtrack or its sampling-rate metadata is missing or cannot be muxed.
 
 ## Discover more
 

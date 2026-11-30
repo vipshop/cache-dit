@@ -71,7 +71,7 @@ python3 -m cache_dit.generate flux --height 1024 --width 1024
 ## 2.2 `cache_dit.serve`（本地 OpenAI 兼容服务）
 
 ```bash
-pip install -U "cache-dit[serving]"
+pip install -U "cache-dit[core]"
 CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
   black-forest-labs/FLUX.1-dev \
   --cache-config 'DBCache,rdt=0.12' \
@@ -84,9 +84,12 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 
 - selector、模型路径与所有加速 flag 与 generate 一致；`cache-dit-serve` 是同义 console 入口。
 - 单卡也走 `src/cache_dit/ray/` 的一个 actor；多卡由 `--parallel-params` 的度数乘积决定 actor 数。
-- 端点：`/v1/images/generations`、`/v1/images/edits`（multipart，单图/多图）、`/v1/models`、`/health`、`/v1/images/{id}/content`。
-- 支持组件并行与组件 compile、SVDQ few-shot；组件 modifier 必须配 >1 的并行轴。不支持项在启动时显式报错，见 `docs/user_guide/SERVING.md`。
+- 图像端点：`/v1/images/generations`、`/v1/images/edits`（multipart，单图/多图）、`/v1/images/{id}/content`；公共端点：`/v1/models`、`/health`。
+- 视频端点（T2V/T2VA）：`POST /v1/videos` → `GET /v1/videos/{id}` 轮询 → `GET /v1/videos/{id}/content?variant=video`；另有 list/delete。真实 queued/in_progress/completed/failed 生命周期，queued 可删除、running 删除 409，shutdown 取消排队并等待在途调用。
+- 支持组件并行与组件 compile、SVDQ few-shot、AdaLN host/online；组件 modifier 必须配 >1 的并行轴。AdaLN 不可与 SVDQ few-shot layerwise offload 组合。不支持项在启动时显式报错，见 `docs/user_guide/SERVING.md`。
 - 单模型、bs=1、`n>1` 400；固定 `sample_sigmas` 或 `steps_mask` 锁步数；请求级 cache/量化/并行不可变。
+- 图像响应默认 `output_format=jpeg`（quality 95）；无损输出显式传 `output_format=png`。URL 响应跳过 base64，编码与落盘在线程中执行且不占用推理锁。
+- 视频的 `seconds` 与 `num_frames` 互斥；H3 原生 24fps、`17*n+5` 帧、5–15 秒。客户端用 `examples/serve/video_client.py` 的 raw-response API，非 Sora 元数据不能走 SDK 2.6.1 typed `Video`。
 
 ## 3. 参数家族速查
 

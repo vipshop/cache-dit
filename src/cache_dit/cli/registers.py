@@ -514,40 +514,52 @@ class ExampleOutputData:
     if self.video is None and self.audio is not None:
       self._save_audio(save_path)
     elif self.video is not None:
-      fps = self.video_fps if self.video_fps is not None else args.saved_fps
-      # `encode_video` needs both the waveform and its rate; a model that reports only one of them
-      # falls back to the video-only writer instead of failing after a long inference.
-      encoder = None
-      if self.audio is not None:
-        if self.audio_sampling_rate is None:
-          logger.warning("Audio was generated but no sampling rate was reported: writing the video "
-                         "stream only.")
-        else:
-          try:
-            from diffusers.utils.export_utils import encode_video
+      self.save_video(save_path, fps=args.saved_fps)
 
-            encoder = encode_video
-          except ImportError:
-            logger.warning("This diffusers version has no `encode_video`: writing the video stream "
-                           "only, the soundtrack is dropped.")
-      if encoder is not None:
-        try:
-          encoder(
-            video=self.video,
-            fps=fps,
-            output_path=save_path,
-            audio=self.audio,
-            audio_sample_rate=self.audio_sampling_rate,
-          )
-        except ImportError:
-          # `encode_video` needs PyAV, which is not a cache-dit dependency and is only imported
-          # when the muxing path actually runs.
-          logger.warning("PyAV is not available to mux the soundtrack: writing the video stream "
-                         "only.")
-          export_to_video(self.video, save_path, fps=fps)
+  def save_video(self, save_path: str, *, fps: float, strict_audio: bool = False) -> None:
+    """Write video and optional audio without silently dropping a required track.
+
+    :param save_path: Destination MP4 path.
+    :param fps: Fallback frame rate when the model does not report one.
+    :param strict_audio: Whether missing audio support must fail instead of dropping the track.
+    :returns: None.
+    """
+    fps = self.video_fps if self.video_fps is not None else fps
+    encoder = None
+    if self.audio is not None:
+      if self.audio_sampling_rate is None:
+        if strict_audio:
+          raise ValueError("The pipeline returned audio without its sampling rate.")
+        logger.warning("Audio was generated but no sampling rate was reported: writing the video "
+                       "stream only.")
       else:
+        try:
+          from diffusers.utils.export_utils import encode_video
+
+          encoder = encode_video
+        except ImportError:
+          if strict_audio:
+            raise
+          logger.warning("This diffusers version has no `encode_video`: writing the video stream "
+                         "only, the soundtrack is dropped.")
+    if encoder is not None:
+      try:
+        encoder(
+          video=self.video,
+          fps=fps,
+          output_path=save_path,
+          audio=self.audio,
+          audio_sample_rate=self.audio_sampling_rate,
+        )
+      except ImportError:
+        if strict_audio:
+          raise
+        logger.warning("PyAV is not available to mux the soundtrack: writing the video stream "
+                       "only.")
         export_to_video(self.video, save_path, fps=fps)
-      logger.info(f"Video saved to {save_path}")
+    else:
+      export_to_video(self.video, save_path, fps=fps)
+    logger.info(f"Video saved to {save_path}")
 
   def _save_audio(self, save_path: str) -> bool:
     """Write the generated waveform to `save_path` as a WAV file.
@@ -1089,6 +1101,57 @@ class Example:
       images = images[0]
     return images
 
+  def output_from_output(
+    self,
+    output: Any,
+    *,
+    output_data: Optional[ExampleOutputData] = None,
+  ) -> ExampleOutputData:
+    """Parse one pipeline result using the example's original task semantics.
+
+    :param output: Value returned by the pipeline.
+    :param output_data: Optional output object to populate with performance metadata preserved.
+    :returns: Parsed image, video or audio output.
+    """
+    output_data = ExampleOutputData() if output_data is None else output_data
+    task_type = self.init_config.task_type
+    if task_type in [ExampleType.T2I, ExampleType.IE2I]:
+      output_data.image = self.images_from_output(output)
+    elif task_type in _AUDIO_VIDEO_TASKS:
+      parsed = parse_audio_video_output(
+        output,
+        task_type,
+        native_fps=getattr(self.pipe, "fps", None),
+        pipe=self.pipe,
+      )
+      output_data.video = parsed["video"]
+      output_data.audio = parsed["audio"]
+      output_data.audio_sampling_rate = parsed["audio_sampling_rate"]
+      output_data.video_fps = parsed["video_fps"]
+    elif task_type in _AUDIO_TASKS:
+      parsed = parse_audio_output(output, task_type, pipe=self.pipe)
+      output_data.audio = parsed["audio"]
+      output_data.audio_sampling_rate = parsed["audio_sampling_rate"]
+    elif task_type in _VIDEO_TASKS:
+      # A modular pipeline asked for `output="videos"` returns the value itself, while a regular
+      # pipeline hides it behind `output.frames`. Unwrap exactly one batch level, keyed on the rank
+      # of the container rather than on its type, so a `list[frames]` result stays a frame list.
+      if isinstance(output, dict):
+        videos = output.get("videos")
+        if videos is None:
+          videos = output.get("frames", output)
+      elif getattr(output, "videos", None) is not None:
+        videos = output.videos
+      else:
+        videos = getattr(output, "frames", output)
+      if torch.is_tensor(videos) or isinstance(videos, np.ndarray):
+        if videos.ndim == 5:
+          videos = videos[0]
+      elif isinstance(videos, (list, tuple)):
+        videos = videos[0]
+      output_data.video = videos
+    return output_data
+
   def close(self) -> None:
     """Release local distributed state or the Ray pipeline engine."""
     if getattr(self.args, "executor", None) == "ray":
@@ -1142,44 +1205,7 @@ class Example:
       memory_usage=peak_gb,
     )
 
-    if self.init_config.task_type in [ExampleType.T2I, ExampleType.IE2I]:
-      output_data.image = self.images_from_output(output)
-    elif self.init_config.task_type in _AUDIO_VIDEO_TASKS:
-      parsed = parse_audio_video_output(output,
-                                        self.init_config.task_type,
-                                        native_fps=getattr(self.pipe, "fps", None),
-                                        pipe=self.pipe)
-      output_data.video = parsed["video"]
-      output_data.audio = parsed["audio"]
-      output_data.audio_sampling_rate = parsed["audio_sampling_rate"]
-      output_data.video_fps = parsed["video_fps"]
-    elif self.init_config.task_type in _AUDIO_TASKS:
-      parsed = parse_audio_output(output, self.init_config.task_type, pipe=self.pipe)
-      output_data.audio = parsed["audio"]
-      output_data.audio_sampling_rate = parsed["audio_sampling_rate"]
-    elif self.init_config.task_type in _VIDEO_TASKS:
-      # A modular pipeline asked for `output="videos"` returns the value itself, while a regular
-      # pipeline hides it behind `output.frames`. Unwrap exactly one batch level, keyed on the rank
-      # of the container rather than on its type, so a `list[frames]` result stays a frame list.
-      if isinstance(output, dict):
-        # `WanPipelineOutput` and the LTX-style outputs are dict subclasses that only carry
-        # `frames`; falling back to the object itself would hand the writer a mapping and iterate
-        # over its keys.
-        videos = output.get("videos")
-        if videos is None:
-          videos = output.get("frames", output)
-      elif getattr(output, "videos", None) is not None:
-        videos = output.videos
-      else:
-        videos = getattr(output, "frames", output)
-      if torch.is_tensor(videos) or isinstance(videos, np.ndarray):
-        if videos.ndim == 5:
-          videos = videos[0]
-      elif isinstance(videos, (list, tuple)):
-        videos = videos[0]
-      output_data.video = videos
-
-    self.output_data = output_data
+    self.output_data = self.output_from_output(output, output_data=output_data)
 
     if self.rank == 0:
       self.init_config.summary(

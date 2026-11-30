@@ -1,0 +1,50 @@
+\documentclass[border=0pt]{standalone}
+% Source of docs/assets/parallel_speedup_minimax_h3.png.
+% Build: xelatex parallel_speedup_minimax_h3.tex
+%        pdftocairo -png -transp -r 300 -singlefile parallel_speedup_minimax_h3.pdf parallel_speedup_minimax_h3
+% Warm inference: 1-GPU AdaLN offload baseline vs. the CP-divisible 4-GPU performance case.
+% The 4-GPU case uses VAE-P and FP6 communication without UAA; the general recipe retains UAA.
+\usepackage{fontspec}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, calc}
+
+\setsansfont{Inter}[UprightFont={*-Regular}, BoldFont={*-SemiBold}, Ligatures=TeX]
+\renewcommand{\familydefault}{\sfdefault}
+
+\definecolor{bg}{HTML}{E5EBD9}
+\definecolor{bargrey}{HTML}{AEB2A7}
+\definecolor{barblue}{HTML}{5069B2}
+\definecolor{axisline}{HTML}{8A9285}
+\definecolor{ink}{HTML}{1F241A}
+\definecolor{muted}{HTML}{6F7468}
+\definecolor{accent}{HTML}{34509E}
+
+\begin{document}
+\begin{tikzpicture}[x=1cm, y=1cm]
+  \path[use as bounding box] (-1.97,-0.02) rectangle (15.80,2.08);
+  \fill[bg, rounded corners=0.30cm] (-1.95,0) rectangle (15.78,2.06);
+
+  \draw[axisline, line width=0.6pt] (0,1.95) -- (0,0.24);
+
+  \fill[bargrey] (0,1.45) rectangle (14.080,1.78);
+  \fill[barblue] (0,0.70) rectangle (1.474674,1.03);
+
+  \node[anchor=east, text=ink] at (-0.32,1.615) {\fontsize{8.6}{9}\selectfont\bfseries 1 GPU};
+  \node[anchor=east, text=muted] at (-0.32,1.34) {\fontsize{6.2}{7}\selectfont AdaLN offload};
+
+  \node[anchor=east, text=accent] at (-0.32,0.865) {\fontsize{8.6}{9}\selectfont\bfseries 4 GPUs};
+  \node[anchor=east, text=muted] at (-0.32,0.59) {\fontsize{6.2}{7}\selectfont Full recipe};
+
+  \node[anchor=west, text=ink, inner sep=0pt] at (14.250,1.615) {\fontsize{9}{9}\selectfont\bfseries 1027.63\,\textcolor{muted}{\mdseries\fontsize{6.2}{7}\selectfont s}};
+  \node[anchor=west, text=accent, inner sep=0pt] at (1.644674,1.15) {\fontsize{9}{9}\selectfont\bfseries 107.63\,\textcolor{accent!70}{\mdseries\fontsize{6.2}{7}\selectfont s}};
+
+  \draw[ink, line width=0.55pt, -{Stealth[length=2.4mm, width=1.9mm]}]
+    (14.08,1.42) .. controls (13.35,0.98) and (8.60,0.78) .. (1.62,0.84);
+  \node[text=ink, inner sep=0pt] at (8.72,1.16) {\fontsize{7.2}{8}\selectfont 89.5\% lower latency};
+
+  \node[anchor=south east, text=accent, inner sep=0pt] at (15.50,0.52) {\fontsize{15}{15}\selectfont\bfseries 9.55×};
+  \node[anchor=east, text=muted, inner sep=0pt] at (15.50,0.17) {\fontsize{6.2}{7}\selectfont full recipe vs.\ 1 GPU};
+
+  \node[text=muted, inner sep=0pt] at (6.675,0.17) {\fontsize{6.2}{7}\selectfont MiniMax-H3 \textperiodcentered\ 50 steps \textperiodcentered\ 1344×768 \textperiodcentered\ 124 frames @ 24 fps \textperiodcentered\ NVIDIA PRO 5000 (PCIe, no NVLink)};
+\end{tikzpicture}
+\end{document}

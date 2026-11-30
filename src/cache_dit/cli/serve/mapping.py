@@ -1,6 +1,7 @@
 """Map OpenAI image requests onto an Example's pipeline kwargs."""
 
 import inspect
+import math
 import secrets
 from typing import Any, Optional
 
@@ -42,9 +43,10 @@ class RequestMapper:
     self.pipe = example.pipe
     self.served_model_name = served_model_name
     self.task = example.init_config.task_type
-    if self.task not in (ExampleType.T2I, ExampleType.IE2I):
+    supported_tasks = (ExampleType.T2I, ExampleType.IE2I, ExampleType.T2V, ExampleType.T2VA)
+    if self.task not in supported_tasks:
       raise ServeError(400,
-                       f"cache_dit.serve only supports T2I/IE2I, got {self.task.name}.",
+                       f"cache_dit.serve only supports T2I/IE2I/T2V/T2VA, got {self.task.name}.",
                        code="unsupported_task")
     self.base_kwargs = dict(example.input_kwargs)
     original_class = getattr(self.pipe, "_cache_dit_ray_pipeline_original_class",
@@ -69,7 +71,12 @@ class RequestMapper:
     self.native_steps = native_steps
     self.locked_steps = (native_steps if (configured_steps is not None or self.args.steps_mask
                                           or sample_sigmas is not None) else None)
-    self.supported_fields = sorted(self.allowed)
+    extensions = {
+      "seed", "num_inference_steps", "guidance_scale", "true_cfg_scale", "negative_prompt"
+    }
+    if self.task in (ExampleType.T2V, ExampleType.T2VA):
+      extensions.update(("seconds", "num_frames", "fps"))
+    self.supported_fields = sorted(self.allowed | extensions)
 
   def _seed(self, value: Optional[int]) -> int:
     if value is not None:
@@ -81,6 +88,10 @@ class RequestMapper:
     return secrets.randbits(32)
 
   def _validate_common(self, data: dict[str, Any]) -> None:
+    if data.get("input_reference") is not None:
+      raise _bad_request("input_reference is not supported by this T2V/T2VA server.",
+                         param="input_reference",
+                         code="unsupported_value")
     if data.get("n", 1) != 1:
       raise _bad_request(f"n must be 1 (bs=1 only), got {data.get('n')}.",
                          param="n",
@@ -170,8 +181,8 @@ class RequestMapper:
     prompt = data.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
       raise _bad_request("prompt is required and must be a non-empty string.", param="prompt")
-    if self.task is ExampleType.T2I and images:
-      raise _bad_request("T2I generations do not accept image inputs.", param="image")
+    if self.task is not ExampleType.IE2I and images:
+      raise _bad_request(f"{self.task.name} does not accept image inputs.", param="image")
     if self.task is ExampleType.IE2I and not images:
       raise _bad_request("image is required for IE2I edits.", param="image")
 
@@ -212,3 +223,77 @@ class RequestMapper:
       kwargs["mask_image"] = [mask] if isinstance(base_mask, list) else mask
 
     return kwargs, self._seed(data.get("seed")), size_text
+
+  def _align_num_frames(self, num_frames: int) -> int:
+    frames_per_chunk = getattr(self.pipe, "vae_frames_per_chunk", None)
+    latents_per_chunk = getattr(self.pipe, "vae_latents_per_chunk", None)
+    if frames_per_chunk is not None and latents_per_chunk is not None:
+      while num_frames % frames_per_chunk != latents_per_chunk:
+        num_frames += 1
+      return num_frames
+    temporal_scale = getattr(self.pipe, "vae_scale_factor_temporal", None)
+    if temporal_scale and num_frames % temporal_scale != 1:
+      num_frames = num_frames // temporal_scale * temporal_scale + 1
+    return max(num_frames, 1)
+
+  def _map_video(self, kwargs: dict[str, Any], data: dict[str, Any]) -> tuple[int, float]:
+    seconds_value = data.get("seconds")
+    frames_value = data.get("num_frames")
+    if seconds_value is not None and frames_value is not None:
+      raise _bad_request("seconds and num_frames are mutually exclusive.", param="num_frames")
+    native_fps = getattr(self.pipe, "fps", None)
+    requested_fps = data.get("fps")
+    if native_fps is not None and requested_fps is not None and float(requested_fps) != float(
+        native_fps):
+      raise _bad_request(f"This pipeline has a fixed native fps of {native_fps}.",
+                         param="fps",
+                         code="unsupported_value")
+    fps = float(native_fps or requested_fps or getattr(self.args, "saved_fps", 16) or 16)
+    if not math.isfinite(fps) or fps <= 0:
+      raise _bad_request("fps must be a finite positive number.", param="fps")
+    if seconds_value is not None:
+      try:
+        seconds = float(seconds_value)
+      except (TypeError, ValueError) as exc:
+        raise _bad_request("seconds must be a positive number.", param="seconds") from exc
+      if not math.isfinite(seconds) or seconds <= 0:
+        raise _bad_request("seconds must be a finite positive number.", param="seconds")
+      num_frames = max(1, round(seconds * fps))
+    elif frames_value is not None:
+      num_frames = int(frames_value)
+      if num_frames <= 0:
+        raise _bad_request("num_frames must be positive.", param="num_frames")
+    else:
+      num_frames = int(kwargs.get("num_frames", round(4 * fps)))
+    aligned_frames = self._align_num_frames(num_frames)
+    duration = aligned_frames / fps
+    min_duration = getattr(self.pipe, "min_duration", None)
+    max_duration = getattr(self.pipe, "max_duration", None)
+    if min_duration is not None and duration < min_duration:
+      raise _bad_request(
+        f"The aligned duration {duration:g}s is shorter than this model's minimum "
+        f"{min_duration:g}s at {fps:g} fps.",
+        param="seconds" if seconds_value is not None else "num_frames",
+        code="unsupported_value")
+    if max_duration is not None and duration > max_duration:
+      raise _bad_request(
+        f"The aligned duration {duration:g}s exceeds this model's maximum "
+        f"{max_duration:g}s at {fps:g} fps.",
+        param="seconds" if seconds_value is not None else "num_frames",
+        code="unsupported_value")
+    kwargs["num_frames"] = aligned_frames
+    return aligned_frames, fps
+
+  def map_video(self, data: dict[str, Any]) -> tuple[dict[str, Any], int, str, int, float]:
+    """Map and validate one T2V/T2VA request before creating its asynchronous job.
+
+    :param data: OpenAI video fields and cache-dit sampling extensions.
+    :returns: ``(pipeline kwargs, seed, size, aligned frame count, fps)``.
+    """
+    if self.task not in (ExampleType.T2V, ExampleType.T2VA):
+      raise ServeError(400,
+                       f"{self.task.name} is not a video-generation task.",
+                       code="unsupported_task")
+    kwargs, seed, size = self.map(data)
+    num_frames, fps = self._map_video(kwargs, data)
+    return kwargs, seed, size, num_frames, fps

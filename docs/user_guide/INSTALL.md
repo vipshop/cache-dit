@@ -3,7 +3,7 @@
 ## Prequisites
 
 - Python >= 3.11 (<span style="color:#c77dff;">3.12</span>, recommended)
-- PyTorch >= 2.7.1 (<span style="color:#c77dff;">2.11.0</span>, recommended)
+- PyTorch >= 2.7.1 (<span style="color:#c77dff;">2.15.0</span>, recommended)
 - CUDA >= 12.6 (>= <span style="color:#c77dff;">13.0</span>, recommended) for Nvidia GPU
 - Diffusers >= 0.36.0 (>= <span style="color:#c77dff;">0.37.0</span>, recommended)
 - TorchAo >= 0.15.0 (>= <span style="color:#c77dff;">0.17.0</span>, recommended)
@@ -15,30 +15,38 @@
 Firstly, install the required dependencies, including PyTorch, Diffusers, and TorchAo. We recommend installing the <span style="color:#c77dff;">latest</span> versions for better compatibility and performance.
 
 ```bash
-pip install torch==2.11.0 torchvision torchaudio triton \
+pip install torch==2.15.0 torchvision torchaudio triton \
   transformers diffusers accelerate torchao opencv-python-headless \
   einops imageio-ffmpeg ftfy numpy
 ```
 
-Then, you can install <span style="color:#c77dff;">Cache-DiT</span> from PyPI:
+Then, you can install <span style="color:#c77dff;">Cache-DiT</span> from PyPI. The recommended `core`
+extra installs the core cache, parallelism, quantization and serving functionality together:
 
 ```bash
-pip install -U cache-dit # PyPI, stable release.
-pip install git+https://github.com/vipshop/cache-dit.git # latest
+pip install -U "cache-dit[core]" # PyPI, stable release with all core features.
+pip install "cache-dit[core] @ git+https://github.com/vipshop/cache-dit.git" # latest
 ```
+
+| Install | Included functionality |
+|---|---|
+| `cache-dit` | Minimal package and base cache/offload APIs. |
+| `cache-dit[core]` | Core cache, parallelism, quantization and serving support. |
+| `cache-dit[parallelism]`, `cache-dit[quantization]`, `cache-dit[serving]` | Install only the selected feature family. |
+| `cache-dit[all]` | Everything in `core`, plus image/audio quality metrics. |
 
 Or, install Cache-DiT with <span style="color:#c77dff;">SVDQuant</span> support (Experimental) -- the
 same distribution with the CUDA extension compiled in, served from our own wheel index:
 
 ```bash
-# Required: CUDA 13.0+, PyTorch 2.11+ (a CUDA 13 build), and the GLIBC floor the
+# Required: CUDA 13.0+, PyTorch 2.15+ (a CUDA 13 build), and the GLIBC floor the
 # current release was built against (2.38) -- the tag of every wheel is derived from
 # the symbols it needs, and the index page lists what it serves.
-pip install -U cache-dit --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
+pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 # Optional: build Cache-DiT from source with the CUDA extensions.
 git clone https://github.com/vipshop/cache-dit.git && cd cache-dit
 git submodule update --init --recursive --force # SVDQuant needs spdlog; SM120 CuTe needs CUTLASS 4.8.1
-CACHE_DIT_BUILD_CUDA=1 MAX_JOBS=32 pip install -e ".[quantization]" --no-build-isolation
+CACHE_DIT_BUILD_CUDA=1 MAX_JOBS=32 pip install -e ".[core]" --no-build-isolation
 ```
 
 `CACHE_DIT_BUILD_CUDA=1` is the only CUDA build switch, and it builds the single
@@ -86,7 +94,7 @@ everything from scratch.
 >
 > ```bash
 > pip uninstall cache-dit-cu13
-> pip install -U cache-dit --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
+> pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 > ```
 
 > [!NOTE]

@@ -26,9 +26,9 @@
 ## 🚀Quick Start
 
 ```bash
-pip install -U "cache-dit[quantization]" # quantization: torchao/bitsandbytes, etc.
+pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and serving.
 # cu13 wheel: CUDA extensions (SVDQuant-W{2,3,4,6,8}-A{4,6,8}, FP8/FP6/FP4 communication, etc).
-pip install -U "cache-dit[quantization]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
+pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 ```
 
 ```bash

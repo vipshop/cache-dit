@@ -187,6 +187,59 @@ def test_explicit_threshold_wins_over_the_preset():
   assert config.residual_diff_threshold == 0.3
 
 
+def test_all_explicit_short_cache_knobs_win_over_h3_presets():
+  raw = {
+    "fn": "2",
+    "bn": "0",
+    "ws": "4",
+    "wi": "2",
+    "rdt": str(_MINIMAX_H3_DEFAULT_THRESHOLD),
+    "mc": "17",
+    "mcc": "3",
+  }
+  args = _cache_args(
+    cache_params=raw,
+    Fn_compute_blocks=2,
+    Bn_compute_blocks=0,
+    max_warmup_steps=4,
+    warmup_interval=2,
+    residual_diff_threshold=_MINIMAX_H3_DEFAULT_THRESHOLD,
+    max_cached_steps=17,
+    max_continuous_cached_steps=3,
+  )
+  config = _minimax_h3_cache_config(args, "fl2va")
+  assert config.Fn_compute_blocks == 2
+  assert config.Bn_compute_blocks == 0
+  assert config.max_warmup_steps == 4
+  assert config.warmup_interval == 2
+  assert config.residual_diff_threshold == _MINIMAX_H3_DEFAULT_THRESHOLD
+  assert config.max_cached_steps == 17
+  assert config.max_continuous_cached_steps == 3
+
+
+def test_explicit_long_cache_names_win_over_h3_presets():
+  args = _cache_args(
+    cache_params={
+      "bn_compute_blocks": "0",
+      "residual_diff_threshold": str(_MINIMAX_H3_DEFAULT_THRESHOLD),
+      "max_continuous_cached_steps": "3",
+    },
+    Bn_compute_blocks=0,
+    residual_diff_threshold=_MINIMAX_H3_DEFAULT_THRESHOLD,
+    max_continuous_cached_steps=3,
+  )
+  config = _minimax_h3_cache_config(args, "fl2va")
+  assert config.Bn_compute_blocks == 0
+  assert config.residual_diff_threshold == _MINIMAX_H3_DEFAULT_THRESHOLD
+  assert config.max_continuous_cached_steps == 3
+
+
+def test_explicit_generic_default_threshold_does_not_select_workflow_preset():
+  args = _cache_args(cache_params={"residual_diff_threshold": _MINIMAX_H3_DEFAULT_THRESHOLD})
+  config = _minimax_h3_cache_config(args, "fl2va")
+  assert config.residual_diff_threshold == _MINIMAX_H3_DEFAULT_THRESHOLD
+
+
 def test_resolve_transformer_follows_the_loaded_partition():
   transformer = torch.nn.Linear(2, 2)
   ref_pipe = SimpleNamespace(transformer_ref=transformer)
@@ -597,6 +650,7 @@ def profiled_workflow(request, monkeypatch, tmp_path):
   def optimize(*args, **kwargs):
     state.events.append(("optimize", ))
     setattr(pipe, root_name, modules[1])
+    return pipe
 
   original_roots = profile_run.iter_transformer_modules
 

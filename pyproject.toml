@@ -33,6 +33,9 @@ serving = [
     "uvicorn>=0.28.0",
     "python-multipart>=0.0.9",
     "pydantic>=2",
+    "av",
+    "imageio",
+    "imageio-ffmpeg",
 ]
 
 quantization = [
@@ -84,6 +87,12 @@ docs = [
     "regex",
     "ruff",
     "pydantic",
+]
+
+core = [
+    "cache-dit[parallelism]",
+    "cache-dit[quantization]",
+    "cache-dit[serving]",
 ]
 
 all = [
