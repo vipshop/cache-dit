@@ -30,9 +30,9 @@
 </div>
 
 ```bash
-pip install -U "cache-dit[quantization]" # quantization: torchao/bitsandbytes, etc.
+pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and serving.
 # cu13 wheel: CUDA extensions (SVDQuant-W{2,3,4,6,8}-A{4,6,8}, FP8/FP6/FP4 communication, etc).
-pip install -U "cache-dit[quantization]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
+pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 ```
 
 ```bash
@@ -62,8 +62,8 @@ platforms, the source build and the full install matrix:
 </div>
 
 ```bash
-pip install -U cache-dit # PyPI, stable release.
-pip install git+https://github.com/vipshop/cache-dit.git # latest.
+pip install -U "cache-dit[core]" # PyPI, stable release with all core features.
+pip install "cache-dit[core] @ git+https://github.com/vipshop/cache-dit.git" # latest.
 ```
 
 ```python
@@ -89,10 +89,10 @@ pip install git+https://github.com/vipshop/cache-dit.git # latest.
 
 ```bash
 # Required: CUDA >= 13.2, PyTorch 2.15 (a CUDA 13.2 build), with GLIBC >= 2.34.
-pip install -U cache-dit --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/ 
+pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 # Latest, from source: one flag builds every CUDA extension (svdq, attn, ulysses, etc).
 git submodule update --init --recursive --force # custom kernels need: cutlass, spdlog.
-CACHE_DIT_BUILD_CUDA=1 pip install -e ".[quantization]" # default archs: sm_89, sm_120a.
+CACHE_DIT_BUILD_CUDA=1 pip install -e ".[core]" # default archs: sm_89, sm_120a.
 ```
 
 ```python

@@ -69,7 +69,7 @@ modifier is a no-op.
 Install the server and, for the Python clients, the OpenAI SDK:
 
 ```bash
-pip install -U "cache-dit[serving]" openai
+pip install -U "cache-dit[core]" openai
 ```
 
 Start a text-to-image server in one terminal:

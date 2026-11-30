@@ -71,7 +71,7 @@ python3 -m cache_dit.generate flux --height 1024 --width 1024
 ## 2.2 `cache_dit.serve`（本地 OpenAI 兼容服务）
 
 ```bash
-pip install -U "cache-dit[serving]"
+pip install -U "cache-dit[core]"
 CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
   black-forest-labs/FLUX.1-dev \
   --cache-config 'DBCache,rdt=0.12' \

@@ -5,7 +5,7 @@ For production deployment, use [SGLang Diffusion](https://docs.sglang.io/diffusi
 ## Install and start
 
 ```bash
-pip install -U "cache-dit[serving]"
+pip install -U "cache-dit[core]"
 
 # Single GPU: the pipeline-level Ray engine uses one actor.
 CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
