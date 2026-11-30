@@ -74,8 +74,8 @@ Call the OpenAI-compatible videos endpoint with a prompt:
 curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut walks across the lunar surface."}'
 ```
 
-More commands: 📘[Quick Examples](https://cache-dit.readthedocs.io/en/latest/EXAMPLES/). Other
-platforms, the source build, and the full documentation are available at
+More commands: 📘[Quick Examples](https://cache-dit.readthedocs.io/en/latest/EXAMPLES/). The source
+build and the full documentation are available at
 📘[cache-dit.io](https://cache-dit.readthedocs.io/en/latest/).
 
 <div align="center">

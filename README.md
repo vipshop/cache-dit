@@ -69,8 +69,8 @@ curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut walks a
   <img src=docs/assets/h3-single-no-fp6-fp6.gif >
 </div>
 
-More commands: 📘[Quick Examples](https://cache-dit.readthedocs.io/en/latest/EXAMPLES/). Other
-platforms, detailed usage, and the full documentation are available at
+More commands: 📘[Quick Examples](https://cache-dit.readthedocs.io/en/latest/EXAMPLES/). Detailed usage
+and the full documentation are available at
 📘[cache-dit.io](https://cache-dit.readthedocs.io/en/latest/).
 
 ## 🌐Community Integration
