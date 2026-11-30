@@ -31,7 +31,7 @@ pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and se
 pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 ```
 
-The FLUX command below demonstrates the `cache_dit.generate` CLI with cache, parallelism, FP6 communication, FP8 GEMM/attention and compilation.
+The FLUX command below demonstrates the `cache_dit.generate` CLI with cache acceleration, parallelism, FP6 communication, FP8 GEMM/attention and compilation.
 
 ```bash
 # FP6 Ulysses (CP4) + Cache + FP8 GEMM + FP8 Attn + Compile (PRO 5000: 16.7s -> ⚡️1.57s)
