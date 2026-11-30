@@ -189,13 +189,11 @@ CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
 CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
   MiniMaxAI/MiniMax-H3 --adaln-host-residency --port 8000
 
-# MiniMax-H3 T2VA, four GPUs: TP2 + Ulysses2 + FP6 comm + FP8 GEMM + FP4 attn + cache + compile
+# MiniMax-H3 T2VA, four GPUs: TP2 + Ulysses2 + TE-P + VAE-P + FP8 GEMM + FP4 attn + cache + compile
 CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve \
   MiniMaxAI/MiniMax-H3 \
-  --parallel-config 'tp=2,ulysses=2,ulysses_anything=true,text=true' \
-  --quant-communicate-config 'bits=6' \
-  --cache-config 'DBCache,Fn=2,Bn=1,ws=4,rdt=0.4,mcc=4' \
-  --calibrator-config 'taylorseer,order=2' \
+  --parallel-config 'ulysses=2,tp=2,ulysses_anything=true,text=true,vae=true' \
+  --cache-config 'DBCache' \
   --quantize-config 'float8_per_row' \
   --attn-config 'FFPA,bits=4' \
   --compile --port 8000

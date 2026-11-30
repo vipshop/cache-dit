@@ -24,7 +24,7 @@ CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.serve \
 
 The positional argument and acceleration flags are the same as `cache_dit.generate`. A local model directory is matched to a registered example by basename; add `--task IE2I` when one checkpoint has both T2I and editing examples. `cache-dit-serve` is the equivalent console entry point. The HTTP listener opens only after model loading, Ray worker initialization, warmup, and any SVDQ few-shot quantization have completed.
 
-T2V and T2VA use the same command. Wan runs with one Ray actor, MiniMax-H3 can stream its AdaLN tables and text encoder on one GPU, and the 4-GPU H3 recipe combines TP2 + Ulysses2 with FP8 GEMM, FP4 attention, FP6 communication and DBCache:
+T2V and T2VA use the same command. Wan runs with one Ray actor, MiniMax-H3 can stream its AdaLN tables and text encoder on one GPU, and the 4-GPU H3 recipe combines TP2 + Ulysses2 with text/VAE component parallelism, FP8 GEMM, FP4 attention and the model's default DBCache preset. Ulysses Anything Attention accepts arbitrary prompt-dependent packed sequence lengths:
 
 ```bash
 # Wan2.1 T2V on one GPU
@@ -38,10 +38,8 @@ CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
 # MiniMax-H3 on four GPUs (install ffpa-attn for FP4 attention)
 CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve \
   MiniMaxAI/MiniMax-H3 \
-  --parallel-config 'tp=2,ulysses=2,ulysses_anything=true,text=true' \
-  --quant-communicate-config 'bits=6' \
-  --cache-config 'DBCache,Fn=2,Bn=1,ws=4,rdt=0.4,mcc=4' \
-  --calibrator-config 'taylorseer,order=2' \
+  --parallel-config 'ulysses=2,tp=2,ulysses_anything=true,text=true,vae=true' \
+  --cache-config 'DBCache' \
   --quantize-config 'float8_per_row' \
   --attn-config 'FFPA,bits=4' \
   --compile --port 8000
