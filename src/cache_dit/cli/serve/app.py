@@ -120,7 +120,7 @@ def create_app(example, args) -> FastAPI:
       n: int = Form(1),
       size: Optional[str] = Form(None),
       response_format: str = Form("b64_json"),
-      output_format: str = Form("png"),
+      output_format: str = Form("jpeg"),
       seed: Optional[int] = Form(None),
       num_inference_steps: Optional[int] = Form(None),
       guidance_scale: Optional[float] = Form(None),

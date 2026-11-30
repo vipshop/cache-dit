@@ -26,6 +26,7 @@ def parse_args() -> argparse.Namespace:
   parser.add_argument("--size", default="1024x1024")
   parser.add_argument("--seed", type=int, default=0, help="Seed of the first request.")
   parser.add_argument("--steps", type=int, default=None)
+  parser.add_argument("--output-format", choices=("png", "jpeg", "webp"), default="jpeg")
   parser.add_argument("--requests", type=int, default=3)
   parser.add_argument("--output-dir", type=Path, default=Path("outputs/serve-client"))
   args = parser.parse_args()
@@ -43,7 +44,7 @@ async def generate_one(client: AsyncOpenAI, args: argparse.Namespace, index: int
   :returns: Saved image path.
   """
 
-  extra_body = {"seed": args.seed + index}
+  extra_body = {"seed": args.seed + index, "output_format": args.output_format}
   if args.steps is not None:
     extra_body["num_inference_steps"] = args.steps
   response = await client.images.generate(
@@ -53,7 +54,8 @@ async def generate_one(client: AsyncOpenAI, args: argparse.Namespace, index: int
     response_format="b64_json",
     extra_body=extra_body,
   )
-  output = args.output_dir / f"image-{index}.png"
+  extension = "jpg" if args.output_format == "jpeg" else args.output_format
+  output = args.output_dir / f"image-{index}.{extension}"
   output.write_bytes(base64.b64decode(response.data[0].b64_json))
   return output
 

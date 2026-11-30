@@ -35,7 +35,7 @@ class ImageGenerationRequest(BaseModel):
   n: int = 1
   size: Optional[str] = None
   response_format: Literal["b64_json", "url"] = "b64_json"
-  output_format: Literal["png", "jpeg", "webp"] = "png"
+  output_format: Literal["png", "jpeg", "webp"] = "jpeg"
   seed: Optional[int] = None
   num_inference_steps: Optional[int] = None
   guidance_scale: Optional[float] = None
@@ -67,6 +67,9 @@ class ImagesResponse(BaseModel):
   seed: int
   model: str
   inference_time_s: float
+  output_format: str
+  output_bytes: int
+  serialization_time_s: float
 
 
 class ErrorDetail(BaseModel):

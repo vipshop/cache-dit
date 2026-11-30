@@ -121,7 +121,7 @@ of passing credentials or a custom endpoint on every command if preferred.
 python3 examples/serve/openai_client.py \
   --prompt 'A cat holding a sign that says hello world' \
   --size 512x512 \
-  --output outputs/serve-t2i.png
+  --output outputs/serve-t2i.jpg
 
 # Single-image editing
 python3 examples/serve/openai_client.py \
@@ -129,7 +129,7 @@ python3 examples/serve/openai_client.py \
   --model flux2_klein_4b_edit \
   --image input.png \
   --prompt 'Make the background blue' \
-  --output outputs/serve-edit.png
+  --output outputs/serve-edit.jpg
 
 # Multi-image editing
 python3 examples/serve/openai_client.py \
@@ -138,7 +138,7 @@ python3 examples/serve/openai_client.py \
   --image first.png \
   --image second.png \
   --prompt 'Combine the subjects into one scene' \
-  --output outputs/serve-multi-edit.png
+  --output outputs/serve-multi-edit.jpg
 
 # Concurrent T2I requests; the first-version server serializes inference internally
 python3 examples/serve/async_client.py \
@@ -165,6 +165,11 @@ curl -s http://127.0.0.1:8001/v1/images/edits \
   -F seed=0 \
   -F response_format=b64_json
 ```
+
+Image responses default to JPEG at quality 95 to reduce encoding time and payload size. Use
+`--output-format png` with either Python client, or `output_format="png"` in a raw request, when
+lossless pixels are required. `response_format="url"` skips base64 entirely; `output_bytes`,
+`inference_time_s`, and `serialization_time_s` expose the response cost separately from inference.
 
 The serve command accepts the same model selector and acceleration flags as generate. It is a
 single-model, bs=1 local debugging server with `/v1/images/generations`, `/v1/images/edits`,

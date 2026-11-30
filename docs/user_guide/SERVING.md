@@ -60,7 +60,7 @@ curl -s http://127.0.0.1:8000/v1/images/edits \
   -F response_format=b64_json
 ```
 
-`n` must be 1. `response_format` defaults to `b64_json`; `url` returns a local content URL. `seed`, `num_inference_steps`, `guidance_scale`, `true_cfg_scale`, and `negative_prompt` are Cache-Dit extension fields (use `extra_body` with the OpenAI SDK). Request fields override startup CLI defaults, which override example defaults. `stream=true`, `partial_images>0`, `background=transparent`, and task-mismatched requests return an OpenAI-style 400 error. `steps_mask` or a checkpoint-provided fixed `sample_sigmas` locks the native step count.
+`n` must be 1. `response_format` defaults to `b64_json`; `url` returns a local content URL. `output_format` defaults to lossy JPEG at quality 95 to minimize response latency and payload size; pass `output_format="png"` for lossless pixels or `webp` for another compressed format. Responses also report `output_format`, `output_bytes`, `inference_time_s`, and `serialization_time_s` so model execution and response encoding can be measured separately. `seed`, `num_inference_steps`, `guidance_scale`, `true_cfg_scale`, and `negative_prompt` are Cache-Dit extension fields (use `extra_body` with the OpenAI SDK). Request fields override startup CLI defaults, which override example defaults. `stream=true`, `partial_images>0`, `background=transparent`, and task-mismatched requests return an OpenAI-style 400 error. `steps_mask` or a checkpoint-provided fixed `sample_sigmas` locks the native step count.
 
 ## Acceleration support and limits
 

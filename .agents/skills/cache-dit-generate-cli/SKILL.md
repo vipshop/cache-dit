@@ -87,6 +87,7 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 - 端点：`/v1/images/generations`、`/v1/images/edits`（multipart，单图/多图）、`/v1/models`、`/health`、`/v1/images/{id}/content`。
 - 支持组件并行与组件 compile、SVDQ few-shot；组件 modifier 必须配 >1 的并行轴。不支持项在启动时显式报错，见 `docs/user_guide/SERVING.md`。
 - 单模型、bs=1、`n>1` 400；固定 `sample_sigmas` 或 `steps_mask` 锁步数；请求级 cache/量化/并行不可变。
+- 响应默认 `output_format=jpeg`（quality 95）降低编码与传输开销；无损输出显式传 `output_format=png`。URL 响应跳过 base64，编码与落盘在线程中执行且不占用推理锁。
 
 ## 3. 参数家族速查
 

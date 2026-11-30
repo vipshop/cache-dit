@@ -107,33 +107,42 @@ class ServeEngine:
                        "The inference engine is closed.",
                        error_type="server_error",
                        code="engine_closed")
+    kwargs, seed, size = self.mapper.map(data, images=images, mask=mask)
     async with self._lock:
-      kwargs, seed, size = self.mapper.map(data, images=images, mask=mask)
       task = asyncio.create_task(asyncio.to_thread(self._infer, kwargs, seed))
       try:
         image, elapsed = await asyncio.shield(task)
       except asyncio.CancelledError:
         await asyncio.gather(task, return_exceptions=True)
         raise
-      record, b64_json = self.store.save(
-        image,
-        output_format=data.get("output_format") or "png",
-        seed=seed,
-        size=size,
-      )
-      if data.get("response_format") == "url":
-        prefix = (self.public_url or base_url).rstrip("/")
-        item = {"url": f"{prefix}/v1/images/{record.id}/content"}
-      else:
-        item = {"b64_json": b64_json}
-      return ImagesResponse(
-        created=record.created,
-        data=[item],
-        size=size,
-        seed=seed,
-        model=self.served_model_name,
-        inference_time_s=round(elapsed, 3),
-      )
+    response_format = data.get("response_format") or "b64_json"
+    output_format = data.get("output_format") or "jpeg"
+    serialization_started = time.perf_counter()
+    record, b64_json, output_bytes = await asyncio.to_thread(
+      self.store.save,
+      image,
+      output_format=output_format,
+      seed=seed,
+      size=size,
+      include_b64=response_format != "url",
+    )
+    serialization_elapsed = time.perf_counter() - serialization_started
+    if response_format == "url":
+      prefix = (self.public_url or base_url).rstrip("/")
+      item = {"url": f"{prefix}/v1/images/{record.id}/content"}
+    else:
+      item = {"b64_json": b64_json}
+    return ImagesResponse(
+      created=record.created,
+      data=[item],
+      size=size,
+      seed=seed,
+      model=self.served_model_name,
+      inference_time_s=round(elapsed, 3),
+      output_format=output_format,
+      output_bytes=output_bytes,
+      serialization_time_s=round(serialization_elapsed, 4),
+    )
 
   def close(self) -> None:
     """Shut down the Ray engine and mark the server unavailable."""

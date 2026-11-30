@@ -39,7 +39,8 @@ def parse_args() -> argparse.Namespace:
                       default=None,
                       help="Optional num_inference_steps override.")
   parser.add_argument("--response-format", choices=("b64_json", "url"), default="b64_json")
-  parser.add_argument("--output", type=Path, default=Path("serve-output.png"))
+  parser.add_argument("--output-format", choices=("png", "jpeg", "webp"), default="jpeg")
+  parser.add_argument("--output", type=Path, default=Path("serve-output.jpg"))
   return parser.parse_args()
 
 
@@ -70,7 +71,7 @@ def main() -> None:
 
   args = parse_args()
   client = OpenAI(base_url=args.base_url, api_key=args.api_key)
-  extra_body = {"seed": args.seed}
+  extra_body = {"seed": args.seed, "output_format": args.output_format}
   if args.steps is not None:
     extra_body["num_inference_steps"] = args.steps
 
