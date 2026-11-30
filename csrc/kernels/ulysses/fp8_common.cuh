@@ -207,8 +207,12 @@ template <bool kBf16Scale>
 __device__ void write_group_scale(uint8_t* input, int64_t head_size, int64_t group, float scale) {
   uint8_t* output = input + head_size + group * (kBf16Scale ? 2 : 4);
   if constexpr (kBf16Scale) {
-    // Keep the rounded scale in the integer domain before writing its two wire bytes.
-    // The BF16-to-byte lowering in CUDA 13.0 can treat the low byte as an FP16 conversion.
+    // Work around a ptxas 13.0.88 scalar-FP-to-narrow-store bug. Writing __float2bfloat16_rn(scale)
+    // via std::memcpy or __bfloat16_as_ushort emits legal PTX (cvt.rn.bf16.f32 -> st.global.u8),
+    // yet ptxas mislowers the low-byte store to F2I.U8.F16.TRUNC.NTZ regardless of nvcc/ptxas
+    // flags (even -Xptxas -O0 on sm_80-sm_120a), corrupting BF16 exponent bit 0 and mantissa. Fixed
+    // in CUDA 13.2, but keep this integer RNE path while CUDA 13.0 builds AOT sm_* CUBINs; callers
+    // clamp scale via fmaxf(..., epsilon > 0), so non-NaN FP32-to-BF16 RNE is exact.
     const uint32_t fp32 = __float_as_uint(scale);
     const uint32_t bf16 = (fp32 + 0x7fffU + ((fp32 >> 16) & 1U)) >> 16;
     output[0] = static_cast<uint8_t>(bf16);
