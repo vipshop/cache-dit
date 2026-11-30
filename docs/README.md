@@ -35,6 +35,8 @@ pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and se
 pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 ```
 
+The FLUX command below demonstrates the `cache_dit.generate` CLI with parallelism, communication quantization, cache, FP8 GEMM/attention and compilation.
+
 ```bash
 # FP6 Ulysses (CP4) + Cache + FP8 GEMM + FP8 Attn + Compile (PRO 5000: 16.7s -> ⚡️1.57s)
 CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLUX.1-dev \
@@ -53,9 +55,28 @@ The CLI starts both workers itself (`--launcher auto`), so no external `torchrun
 `CUDA_VISIBLE_DEVICES=0,1` when the two cards are the first in the box.
 `python3 -m cache_dit.generate list` prints every bundled example.
 
-More commands: 📘[Quick Examples](https://cache-dit.readthedocs.io/en/latest/EXAMPLES/). Other
-platforms, the source build and the full install matrix:
-📘[Installation](https://cache-dit.readthedocs.io/en/latest/user_guide/INSTALL/).
+To serve a model through the OpenAI-compatible API, use `cache_dit.serve`. The MiniMax-H3 command below is the validated four-GPU full recipe for T2VA:
+
+```bash
+# TP2 + Ulysses2 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️107s).
+CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve MiniMaxAI/MiniMax-H3 \
+  --parallel-config 'ulysses=2,tp=2,ulysses_anything=true,text=true,vae=true' \
+  --quant-communicate-config 'bits=6' \
+  --cache-config 'DBCache,rdt=0.12' \
+  --quantize-config 'float8_per_row' \
+  --attn-config 'FFPA,bits=4' \
+  --compile --port 8000
+```
+
+Call the OpenAI-compatible videos endpoint with a prompt; size, frame count, and sampling use the server defaults:
+
+```bash
+curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut walks across the lunar surface."}'
+```
+
+More commands: 📘[Quick Examples](https://cache-dit.readthedocs.io/en/latest/EXAMPLES/). The source
+build and the full documentation are available at
+📘[cache-dit.io](https://cache-dit.readthedocs.io/en/latest/).
 
 <div align="center">
   <p> <h2>🚀Quick Start: Cache, Parallelism and Quantization</h2> </p>
@@ -289,16 +310,7 @@ gh skill install vipshop/cache-dit cache-dit-model-integration --allow-hidden-di
 
 ## 🌐Community Integration
 
-- 🎉[xDiT x Cache-DiT](https://github.com/xdit-project/xDiT/tree/main/xfuser/model_executor/cache/adapters/cache_dit)
-- 🎉[ComfyUI x Cache-DiT](https://github.com/Jasonzzt/ComfyUI-CacheDiT)
-- 🎉[Diffusers x Cache-DiT](https://huggingface.co/docs/diffusers/main/en/optimization/cache_dit)
-- 🎉[MindIE-SD x Cache-DiT](https://mindie-sd.readthedocs.io/en/latest/zh/features/supported_matrix.html)
-- 🎉[TensorRT-LLM x Cache-DiT](https://nvidia.github.io/TensorRT-LLM/models/visual-generation.html#cache-dit)
-- 🎉[SGLang Omni x Cache-DiT](https://github.com/sgl-project/sglang-omni/blob/abc7640446629a837d043355ff7a756eb2a0190a/sglang_omni/models/minimax_music3/dit.py#L329)
-- 🎉[SGLang Diffusion x Cache-DiT](https://docs.sglang.io/diffusion/performance/cache/cache_dit.html)
-- 🎉[vLLM-Omni x Cache-DiT](https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/cache_acceleration/cache_dit/)
-- 🎉[Nunchaku x Cache-DiT](https://nunchaku.tech/docs/nunchaku/usage/cache.html#cache-dit)
-- 🎉[SD.Next x Cache-DiT](https://github.com/vladmandic/sdnext/blob/master/modules/cachedit.py)
+Cache-DiT is integrated with [xDiT](https://github.com/xdit-project/xDiT/tree/main/xfuser/model_executor/cache/adapters/cache_dit), [ComfyUI](https://github.com/Jasonzzt/ComfyUI-CacheDiT), [TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/models/visual-generation.html#cache-dit), [SGLang Omni](https://github.com/sgl-project/sglang-omni/blob/abc7640446629a837d043355ff7a756eb2a0190a/sglang_omni/models/minimax_music3/dit.py#L329), [SGLang Diffusion](https://docs.sglang.io/diffusion/performance/cache/cache_dit.html), [vLLM-Omni](https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/cache_acceleration/cache_dit/), and [SD.Next](https://github.com/vladmandic/sdnext/blob/master/modules/cachedit.py). Cache-DiT is also recommended for use with [Diffusers](https://huggingface.co/docs/diffusers/main/en/optimization/cache_dit), [Nunchaku](https://nunchaku.tech/docs/nunchaku/usage/cache.html#cache-dit), and [MindIE-SD](https://mindie-sd.readthedocs.io/en/latest/zh/features/supported_matrix.html).
 
 ## ©️Acknowledgements
 
