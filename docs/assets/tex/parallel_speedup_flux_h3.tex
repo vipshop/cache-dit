@@ -28,28 +28,28 @@
   % FLUX.1-dev panel
   \draw[axisline, line width=0.6pt] (1.95,2.02) -- (1.95,0.32);
 
-  \fill[bargrey] (1.98,1.73) rectangle (7.050,2.03);
-  \fill[barblue] (1.98,1.10) rectangle (2.544,1.40);
+  \fill[bargrey] (1.98,1.60) rectangle (7.480,1.90);
+  \fill[barblue] (1.98,1.035) rectangle (2.544,1.335);
   \fill[barblue] (1.98,0.47) rectangle (2.337,0.77);
 
-  \node[anchor=east, text=ink] at (1.75,1.88) {\fontsize{8.6}{9}\selectfont\bfseries 1 GPU};
-  \node[anchor=east, text=muted] at (1.75,1.63) {\fontsize{5.8}{7}\selectfont Baseline};
+  \node[anchor=east, text=ink] at (1.75,1.75) {\fontsize{8.6}{9}\selectfont\bfseries 1 GPU};
+  \node[anchor=east, text=muted] at (1.75,1.50) {\fontsize{5.8}{7}\selectfont Baseline};
 
-  \node[anchor=east, text=accent] at (1.75,1.25) {\fontsize{8.6}{9}\selectfont\bfseries 2 GPUs};
-  \node[anchor=east, text=muted] at (1.75,1.00) {\fontsize{5.8}{7}\selectfont Cache-DiT};
+  \node[anchor=east, text=accent] at (1.75,1.185) {\fontsize{8.6}{9}\selectfont\bfseries 2 GPUs};
+  \node[anchor=east, text=muted] at (1.75,0.935) {\fontsize{5.8}{7}\selectfont Cache-DiT};
 
   \node[anchor=east, text=accent] at (1.75,0.62) {\fontsize{8.6}{9}\selectfont\bfseries 4 GPUs};
   \node[anchor=east, text=muted] at (1.75,0.37) {\fontsize{5.8}{7}\selectfont Cache-DiT};
 
-  \node[anchor=east, text=ink, inner sep=0pt] at (8.30,1.88) {\fontsize{8.6}{9}\selectfont\bfseries 16.7\,\textcolor{muted}{\mdseries\fontsize{5.8}{7}\selectfont s}};
-  \node[anchor=west, text=ink, inner sep=0pt] at (2.62,1.25) {\fontsize{8.6}{9}\selectfont\bfseries 2.48\,\textcolor{muted}{\mdseries\fontsize{5.8}{7}\selectfont s}};
+  \node[anchor=east, text=ink, inner sep=0pt] at (8.30,1.75) {\fontsize{8.6}{9}\selectfont\bfseries 16.7\,\textcolor{muted}{\mdseries\fontsize{5.8}{7}\selectfont s}};
+  \node[anchor=west, text=ink, inner sep=0pt] at (2.62,1.185) {\fontsize{8.6}{9}\selectfont\bfseries 2.48\,\textcolor{muted}{\mdseries\fontsize{5.8}{7}\selectfont s}};
   \node[anchor=west, text=accent, inner sep=0pt] at (2.42,0.62) {\fontsize{8.6}{9}\selectfont\bfseries 1.57\,\textcolor{accent!70}{\mdseries\fontsize{5.8}{7}\selectfont s}};
 
   \draw[ink, line width=0.55pt, -{Stealth[length=2.2mm, width=1.7mm]}]
-    (6.97,1.76) .. controls (6.50,1.35) and (4.80,1.08) .. (3.55,1.25);
+    (7.48,1.60) .. controls (6.50,1.32) and (4.80,1.08) .. (3.55,1.185);
   \draw[ink, line width=0.55pt, -{Stealth[length=2.2mm, width=1.7mm]}]
-    (3.75,1.00) .. controls (4.00,0.80) and (3.45,0.65) .. (3.25,0.64);
-  \node[text=ink, inner sep=0pt] at (5.30,1.52) {\fontsize{6.5}{7}\selectfont 6.7× faster};
+    (3.75,0.98) .. controls (4.00,0.78) and (3.45,0.63) .. (3.25,0.62);
+  \node[text=ink, inner sep=0pt] at (5.30,1.47) {\fontsize{6.5}{7}\selectfont 6.7× faster};
   \node[text=ink, inner sep=0pt] at (4.35,0.78) {\fontsize{6.5}{7}\selectfont 1.6× faster};
 
   \node[anchor=east, text=muted, inner sep=0pt] at (6.75,0.62) {\fontsize{6.0}{7}\selectfont vs.\ 1 GPU};
