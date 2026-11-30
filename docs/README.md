@@ -68,7 +68,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve MiniMaxAI/MiniMax-H3 \
   --compile --port 8000
 ```
 
-Call the OpenAI-compatible videos endpoint with a prompt:
+Call the OpenAI-compatible videos endpoint with a prompt; size, frame count, and sampling use the server defaults:
 
 ```bash
 curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut walks across the lunar surface."}'
