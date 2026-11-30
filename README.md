@@ -19,7 +19,7 @@
 </div>
 
 <div align="center">
-  <img src=docs/assets/parallel_speedup_flux.png >
+  <img src=docs/assets/parallel_speedup_flux_h3.png >
 </div>
 
 
