@@ -207,8 +207,12 @@ template <bool kBf16Scale>
 __device__ void write_group_scale(uint8_t* input, int64_t head_size, int64_t group, float scale) {
   uint8_t* output = input + head_size + group * (kBf16Scale ? 2 : 4);
   if constexpr (kBf16Scale) {
-    const __nv_bfloat16 stored_scale = __float2bfloat16_rn(scale);
-    std::memcpy(output, &stored_scale, sizeof(stored_scale));
+    // Keep the rounded scale in the integer domain before writing its two wire bytes.
+    // The BF16-to-byte lowering in CUDA 13.0 can treat the low byte as an FP16 conversion.
+    const uint32_t fp32 = __float_as_uint(scale);
+    const uint32_t bf16 = (fp32 + 0x7fffU + ((fp32 >> 16) & 1U)) >> 16;
+    output[0] = static_cast<uint8_t>(bf16);
+    output[1] = static_cast<uint8_t>(bf16 >> 8);
   } else {
     std::memcpy(output, &scale, sizeof(scale));
   }
