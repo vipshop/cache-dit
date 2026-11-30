@@ -35,7 +35,7 @@ pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and se
 pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 ```
 
-The FLUX command below demonstrates the `cache_dit.generate` CLI with parallelism, communication quantization, cache, FP8 GEMM/attention and compilation.
+<p align="justify">The FLUX command below demonstrates the <code>cache_dit.generate</code> CLI with parallelism, communication quantization, cache, FP8 GEMM/attention and compilation.</p>
 
 ```bash
 # FP6 Ulysses (CP4) + Cache + FP8 GEMM + FP8 Attn + Compile (PRO 5000: 16.7s -> ⚡️1.57s)
@@ -50,12 +50,9 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLU
   --compile
 ```
 
-The CLI starts both workers itself (`--launcher auto`), so no external `torchrun` is needed. Drop
-`--parallel-config` and `--quant-communicate-config` for the single-GPU stack, and use
-`CUDA_VISIBLE_DEVICES=0,1` when the two cards are the first in the box.
-`python3 -m cache_dit.generate list` prints every bundled example.
+<p align="justify">The CLI starts both workers itself (<code>--launcher auto</code>), so no external <code>torchrun</code> is needed. Drop <code>--parallel-config</code> and <code>--quant-communicate-config</code> for the single-GPU stack, and use <code>CUDA_VISIBLE_DEVICES=0,1</code> when the two cards are the first in the box. <code>python3 -m cache_dit.generate list</code> prints every bundled example.</p>
 
-To serve a model through the OpenAI-compatible API, use `cache_dit.serve`. The MiniMax-H3 command below is the validated four-GPU full recipe for T2VA:
+<p align="justify">To serve a model through the OpenAI-compatible API, use <code>cache_dit.serve</code>. The MiniMax-H3 command below is the validated four-GPU full recipe for T2VA:</p>
 
 ```bash
 # TP2 + Ulysses2 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️107s).
@@ -68,15 +65,13 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve MiniMaxAI/MiniMax-H3 \
   --compile --port 8000
 ```
 
-Call the OpenAI-compatible videos endpoint with a prompt; size, frame count, and sampling use the server defaults:
+<p align="justify">Call the OpenAI-compatible videos endpoint with a prompt; size, frame count, and sampling use the server defaults:</p>
 
 ```bash
 curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut walks across the lunar surface."}'
 ```
 
-More commands: 📘[Quick Examples](https://cache-dit.readthedocs.io/en/latest/EXAMPLES/). The source
-build and the full documentation are available at
-📘[cache-dit.io](https://cache-dit.readthedocs.io/en/latest/).
+<p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">Quick Examples</a>. The source build and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
 
 <div align="center">
   <p> <h2>🚀Quick Start: Cache, Parallelism and Quantization</h2> </p>
@@ -159,7 +154,7 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[core]" # default archs: sm_89, sm_120a.
 
 ## 🚪Supported DiT Models
 
-🎉Cache-DiT now supports **60+ DiT pipeline families (150+ Variants)**, covering the vast majority of DiT-based pipelines. For full support matrix and detailed usage, please refer to our docs at 📘[cache-dit.io](https://cache-dit.readthedocs.io/en/latest/).
+<p align="justify">🎉Cache-DiT now supports <strong>60+ DiT pipeline families (150+ Variants)</strong>, covering the vast majority of DiT-based pipelines. For full support matrix and detailed usage, please refer to our docs at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
 
 [diffusers-url]: https://github.com/huggingface/diffusers/tree/main/src/diffusers/models/transformers
 
@@ -290,19 +285,19 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[core]" # default archs: sm_89, sm_120a.
 
 ## 🤖Agentic Workflows  
 
-Cache-DiT provides a [model-integration](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-model-integration) SKILL to help users integrate new DiT pipelines into Cache-DiT, including **Cache, CP, TP, TE-P, VAE-P** and carefully designed test cases. Users can use it with Coding Agents, e.g, [GitHub Copilot](https://docs.github.com/en/copilot), [Claude Code](https://claude.ai), [Open Code](https://opencode.ai/). 
+<p align="justify">Cache-DiT provides a <a href="https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-model-integration">model-integration</a> SKILL to help users integrate new DiT pipelines into Cache-DiT, including <strong>Cache, CP, TP, TE-P, VAE-P</strong> and carefully designed test cases. Users can use it with Coding Agents, e.g, <a href="https://docs.github.com/en/copilot">GitHub Copilot</a>, <a href="https://claude.ai">Claude Code</a>, <a href="https://opencode.ai/">Open Code</a>.</p>
 
 ```bash
 gh skill install vipshop/cache-dit cache-dit-model-integration --allow-hidden-dirs
 ```
 
-<b>Model integration</b>: The SKILL guides the Coding Agent through: search and download the model weights (e.g. from [🤗Hugging Face](https://huggingface.co) or [ModelScope](https://www.modelscope.cn/)), match the model against the corresponding [🤗Diffusers](https://github.com/huggingface/diffusers) pipeline and transformer code, and then implement support for it following the SKILL's instructions.
+<p align="justify"><b>Model integration</b>: The SKILL guides the Coding Agent through: search and download the model weights (e.g. from <a href="https://huggingface.co">🤗Hugging Face</a> or <a href="https://www.modelscope.cn/">ModelScope</a>), match the model against the corresponding <a href="https://github.com/huggingface/diffusers">🤗Diffusers</a> pipeline and transformer code, and then implement support for it following the SKILL's instructions.</p>
 
 ```bash
 /cache-dit-model-integration "Please download and support MiniMax-H3 in Cache-DiT."
 ```
 
-<b>Performance</b>: It can also run the **performance matrix** for models that Cache-DiT already supports. For examples:
+<p align="justify"><b>Performance</b>: It can also run the <strong>performance matrix</strong> for models that Cache-DiT already supports. For examples:</p>
 
 ```bash
 /cache-dit-model-integration "Run the perf matrix for MiniMax-H3 with 1/2/4/8 GPUs."
@@ -310,11 +305,11 @@ gh skill install vipshop/cache-dit cache-dit-model-integration --allow-hidden-di
 
 ## 🌐Community Integration
 
-Cache-DiT is integrated with [xDiT](https://github.com/xdit-project/xDiT/tree/main/xfuser/model_executor/cache/adapters/cache_dit), [ComfyUI](https://github.com/Jasonzzt/ComfyUI-CacheDiT), [TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/models/visual-generation.html#cache-dit), [SGLang Omni](https://github.com/sgl-project/sglang-omni/blob/abc7640446629a837d043355ff7a756eb2a0190a/sglang_omni/models/minimax_music3/dit.py#L329), [SGLang Diffusion](https://docs.sglang.io/diffusion/performance/cache/cache_dit.html), [vLLM-Omni](https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/cache_acceleration/cache_dit/), and [SD.Next](https://github.com/vladmandic/sdnext/blob/master/modules/cachedit.py). Cache-DiT is also recommended for use with [Diffusers](https://huggingface.co/docs/diffusers/main/en/optimization/cache_dit), [Nunchaku](https://nunchaku.tech/docs/nunchaku/usage/cache.html#cache-dit), and [MindIE-SD](https://mindie-sd.readthedocs.io/en/latest/zh/features/supported_matrix.html).
+<p align="justify">Cache-DiT is integrated with <a href="https://github.com/xdit-project/xDiT/tree/main/xfuser/model_executor/cache/adapters/cache_dit">xDiT</a>, <a href="https://github.com/Jasonzzt/ComfyUI-CacheDiT">ComfyUI</a>, <a href="https://nvidia.github.io/TensorRT-LLM/models/visual-generation.html#cache-dit">TensorRT-LLM</a>, <a href="https://github.com/sgl-project/sglang-omni/blob/abc7640446629a837d043355ff7a756eb2a0190a/sglang_omni/models/minimax_music3/dit.py#L329">SGLang Omni</a>, <a href="https://docs.sglang.io/diffusion/performance/cache/cache_dit.html">SGLang Diffusion</a>, <a href="https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/cache_acceleration/cache_dit/">vLLM-Omni</a>, and <a href="https://github.com/vladmandic/sdnext/blob/master/modules/cachedit.py">SD.Next</a>. Cache-DiT is also recommended for use with <a href="https://huggingface.co/docs/diffusers/main/en/optimization/cache_dit">Diffusers</a>, <a href="https://nunchaku.tech/docs/nunchaku/usage/cache.html#cache-dit">Nunchaku</a>, and <a href="https://mindie-sd.readthedocs.io/en/latest/zh/features/supported_matrix.html">MindIE-SD</a>.</p>
 
 ## ©️Acknowledgements
 
-Special thanks to vipshop's Computer Vision AI Team for supporting testing and deployment of this project. We learned and reused codes from: [Diffusers](https://github.com/huggingface/diffusers), [SGLang](https://github.com/sgl-project/sglang), [vLLM-Omni](https://github.com/vllm-project/vllm-omni), [Nunchaku](https://github.com/nunchaku-ai/nunchaku), [xDiT](https://github.com/xdit-project/xDiT) and [TaylorSeer](https://github.com/Shenyi-Z/TaylorSeer).
+<p align="justify">Special thanks to vipshop's Computer Vision AI Team for supporting testing and deployment of this project. We learned and reused codes from: <a href="https://github.com/huggingface/diffusers">Diffusers</a>, <a href="https://github.com/sgl-project/sglang">SGLang</a>, <a href="https://github.com/vllm-project/vllm-omni">vLLM-Omni</a>, <a href="https://github.com/nunchaku-ai/nunchaku">Nunchaku</a>, <a href="https://github.com/xdit-project/xDiT">xDiT</a> and <a href="https://github.com/Shenyi-Z/TaylorSeer">TaylorSeer</a>.</p>
 
 
 ## ©️Citations
