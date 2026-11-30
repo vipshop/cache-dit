@@ -157,15 +157,15 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[quantization]" # default archs: sm_89, 
 | Image | Bria-Fibo 2.0 🔥 | [`🤗diffusers@0.42.0`][diffusers-url], [`🤗HF`](https://huggingface.co/briaai/Fibo-2.0-dev) | 2 | ✔️/✔️/✔️/✔️ |
 | Video | Kandinsky 6.0 (T2VA) 🔥 | [`🤗diffusers@0.42.0`][diffusers-url], [`🤗HF`](https://huggingface.co/kandinskylab/Kandinsky-6.0-Pro-distill-5s-Diffusers) | 1 | ✔️/✔️/✔️/✖️ |
 | Audio | Stable Audio 3 (T2A) 🔥 | [`🤗diffusers@0.42.0`][diffusers-url], [`🤗HF`](https://huggingface.co/stabilityai/stable-audio-3-medium) | 1 | ✔️/✔️/✔️/✔️ |
-| Audio | LongCat-AudioDiT (TTS) 🔥 | [`🤗diffusers@0.42.0`][diffusers-url], [`🤗HF`](https://huggingface.co/ruixiangma/LongCat-AudioDiT-1B-Diffusers) | 2 | ✔️/✔️/✔️/✔️ |
+| Audio | LongCat-AudioDiT 🔥 | [`🤗diffusers@0.42.0`][diffusers-url], [`🤗HF`](https://huggingface.co/ruixiangma/LongCat-AudioDiT-1B-Diffusers) | 2 | ✔️/✔️/✔️/✔️ |
 | Image | Qwen-Image-2.1 🔥| [`🤗diffusers@0.41.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Qwen/Qwen-Image-2.1) | 3 | ✔️/✔️/✔️/✔️ |
 | Video | LTX2.5 (DFR/T2V/I2V) 🔥| [`🤗diffusers@0.41.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) | 6 | ✔️/✔️/✔️/✔️ |
 | Video | Echo (JoyAI-Echo) 🔥 | [`🤗diffusers@0.41.0`][diffusers-url], [`🤗HF`](https://huggingface.co/jdopensource/JoyAI-Echo) | 1 | ✔️/✔️/✔️/✔️ |
 | Video | MiniMax-H3 (T2VA) 🔥 | [`🤗diffusers@0.40.0`][diffusers-url], [`🤗HF`](https://huggingface.co/MiniMaxAI/MiniMax-H3) | 1 | ✔️/✔️/✔️/✔️ |
 | Video | MiniMax-H3 (FL2VA) 🔥 | [`🤗diffusers@0.40.0`][diffusers-url], [`🤗HF`](https://huggingface.co/MiniMaxAI/MiniMax-H3) | 1 | ✔️/✔️/✔️/✔️ |  
 | Video | MiniMax-H3 (Ref2VA) 🔥 | [`🤗diffusers@0.40.0`][diffusers-url], [`🤗HF`](https://huggingface.co/MiniMaxAI/MiniMax-H3) | 1 | ✔️/✔️/✔️/✔️ |  
-| Image | MiniMax-H3-Image (T2I) 🔥 | [`🤗diffusers@0.42.0`][diffusers-url], [`🤗HF`](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) | 1 | ✔️/✔️/✔️/✔️ |
-| Image | MiniMax-H3-Image (Edit) 🔥 | [`🤗diffusers@0.42.0`][diffusers-url], [`🤗HF`](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) | 1 | ✔️/✔️/✔️/✔️ |
+| Image | H3-Image (T2I) 🔥 | [`🤗diffusers@0.42.0`][diffusers-url], [`🤗HF`](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) | 1 | ✔️/✔️/✔️/✔️ |
+| Image | H3-Image (Edit) 🔥 | [`🤗diffusers@0.42.0`][diffusers-url], [`🤗HF`](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) | 1 | ✔️/✔️/✔️/✔️ |
 | Image | P-H3-Image (T2I) 🔥 | [`🤗diffusers@0.43.0`][diffusers-url], [`🤗HF`](https://huggingface.co/PrunaAI/P-H3-Image) | 1 | ✔️/✔️/✖️/✔️ |
 | Image | P-H3-Image (Edit) 🔥 | [`🤗diffusers@0.43.0`][diffusers-url], [`🤗HF`](https://huggingface.co/PrunaAI/P-H3-Image) | 1 | ✔️/✔️/✖️/✔️ |
 | Image | Joy-Image| [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/jdopensource/JoyAI-Image-Edit-Diffusers) | 1 | ✔️/✔️/✔️/✔️ |
@@ -174,8 +174,9 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[quantization]" # default archs: sm_89, 
 | Image | Anima | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/circlestone-labs/Anima-Base-v1.0-Diffusers) | 1 | ✔️/✔️/✔️/✔️ |
 | Video | Any-Flow | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/nvidia/AnyFlow-Wan2.1-T2V-14B-Diffusers) | 1 | ✔️/✔️/✔️/✔️ |
 | Video | Any-Flow-FAR | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/nvidia/AnyFlow-FAR-Wan2.1-1.3B-Diffusers) | 1 | ✖️/✖️/✔️/✔️ |
-| Video | Cosmos3 (Omni) 🔥| [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/nvidia/Cosmos3-Super) | 2 | ✔️/✖️/✔️/✔️ |
-| Video | Motif-Video (T2V/I2V) 🔥 | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Motif-Technologies/Motif-Video-2B) | 2 | ✔️/✔️/✔️/✔️ |
+| Video | Cosmos3 (Omni) 🔥| [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/nvidia/Cosmos3-Super) | 1 | ✔️/✖️/✔️/✔️ |
+| Video | Motif-Video (I2V) 🔥 | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Motif-Technologies/Motif-Video-2B) | 1 | ✔️/✔️/✔️/✔️ |
+| Video | Motif-Video (I2V) 🔥 | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Motif-Technologies/Motif-Video-2B) | 2 | ✔️/✔️/✔️/✔️ |
 | Image | ERNIE-Image 🔥 | [`🤗diffusers@0.38.0`][diffusers-url], [`🤗HF`](https://huggingface.co/baidu/ERNIE-Image) | 1 | ✔️/✔️/✔️/✔️ |
 | Image | NucleusMoE-Image 🔥 | [`🤗diffusers@0.38.0`][diffusers-url], [`🤗HF`](https://huggingface.co/NucleusAI/Nucleus-Image) | 1 | ✔️/✔️/✔️/✔️ |
 | Image | FLUX.2 Klein 🔥 | [`🤗diffusers@0.37.0`][diffusers-url], [`🤗HF`](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-9B) | 3 | ✔️/✔️/✔️/✔️ |
@@ -193,7 +194,8 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[quantization]" # default archs: sm_89, 
 | Image | FireRed-Image-Edit | [`🤗diffusers@0.36.0`][diffusers-url], [`🤗HF`](https://huggingface.co/FireRedTeam/FireRed-Image-Edit-1.1) | 2 | ✔️/✔️/✔️/✔️ |
 | Video | HunyuanVideo 1.5 🔥| [`🤗diffusers@0.36.0`][diffusers-url], [`🤗HF`](https://huggingface.co/hunyuanvideo-community/HunyuanVideo-1.5-480p_t2v) | 2 | ✔️/✖️/✔️/✔️ |
 | Video | ChronoEdit | [`🤗diffusers@0.36.0`][diffusers-url], [`🤗HF`](https://huggingface.co/nvidia/ChronoEdit-14B-Diffusers) | 1 | ✔️/✔️/✔️/✔️ |
-| Video | Kandinsky5 (T2V/I2V) | [`🤗diffusers@0.36.0`][diffusers-url], [`🤗HF`](https://huggingface.co/kandinskylab/Kandinsky-5.0-T2I-Lite-sft-Diffusers) | 4 | ✔️/✔️/✔️/✔️ |
+| Video | Kandinsky5 (I2V) | [`🤗diffusers@0.36.0`][diffusers-url], [`🤗HF`](https://huggingface.co/kandinskylab/Kandinsky-5.0-T2I-Lite-sft-Diffusers) | 2 | ✔️/✔️/✔️/✔️ |
+| Video | Kandinsky5 (I2V) | [`🤗diffusers@0.36.0`][diffusers-url], [`🤗HF`](https://huggingface.co/kandinskylab/Kandinsky-5.0-T2I-Lite-sft-Diffusers) | 2 | ✔️/✔️/✔️/✔️ |
 | Other | LucyEdit | [`🤗diffusers@0.36.0`][diffusers-url], [`🤗HF`](https://huggingface.co/decart-ai/Lucy-Edit-Dev)  | 1 | ✔️/✔️/✔️/✔️ |
 | Image | Qwen-Image 🔥 | [`🤗diffusers@0.35.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Qwen/Qwen-Image) | 9+ | ✔️/✔️/✔️/✔️ |
 | Video | Wan 2.2 (T2V/I2V) 🔥| [`🤗diffusers@0.35.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Wan-AI/Wan2.2-T2V-A14B-Diffusers) | 3 | ✔️/✔️/✔️/✔️ |
@@ -229,7 +231,7 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[quantization]" # default archs: sm_89, 
 | Other | Shap-E | [`🤗diffusers@0.18.0`][diffusers-url], [`🤗HF`](https://huggingface.co/openai/shap-e) | 1 | ✔️/✖️/✔️/✔️ |
 | Image | DiT | [`🤗diffusers@0.12.0`][diffusers-url], [`🤗HF`](https://huggingface.co/facebook/DiT-XL-2-256) | 1 | ✔️/✔️/✔️/✔️ |
 
-<i> <b>C</b>: Hybrid Cache (DBCache + Calibrator: TaylorSeer/DMD/FoCa/SCM); <b>P</b>: Parallelism (Ulysses/Ring/USP<br>TP/TE-P/VAE-P/2D-P/3D-P); <b>Q</b>: Quantization; <b>OF</b>: Bucket-style Layerwise Offload; <b>@</b>: Minimum version. </i>
+<i> <b>C</b>: Cache; <b>P</b>: Parallelism; <b>Q</b>: Quantization; <b>OF</b>: Layerwise Offload; <b>@</b>: Minimum version. </i>
 
 </div>
 
@@ -243,22 +245,25 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[quantization]" # default archs: sm_89, 
 
 | Modality | Pipeline Series | Model Sources | Variants | C/P/Q/OF |
 |:----------|:----------------|:-------------|:----------|:-------|
-| Video | SANA-Video 2.0 (T2V/TI2V) | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/Efficient-Large-Model/SANA-Video_2.0_5B_720p) | 1 | ✔️/✔️/✔️/✔️ |
+| Video | SANA-Video 2.0 (TI2V) | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/Efficient-Large-Model/SANA-Video_2.0_5B_720p) | 1 | ✔️/✔️/✔️/✔️ |
+| Video | SANA-Video 2.0 (TI2V) | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/Efficient-Large-Model/SANA-Video_2.0_5B_720p) | 1 | ✔️/✔️/✔️/✔️ |
 | Video | LingBot-Video Dense 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/robbyant/lingbot-video-dense-1.3b) | 1 | ✔️/✔️/✔️/✔️ |
-| Video | MAGI-2 Preview (T2VA/I2VA)  | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/sand-ai/MAGI-2-preview) | 2 | ✖️/✔️/✖️/✔️ |
-| Image | Boogu-Image (T2I/IE2I) 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/Boogu/Boogu-Image-0.1-Edit) | 1 | ✔️/✔️/✔️/✔️ |
+| Video | MAGI-2 Preview (T2VA)  | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/sand-ai/MAGI-2-preview) | 2 | ✖️/✔️/✖️/✔️ |
+| Video | MAGI-2 Preview (I2VA)  | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/sand-ai/MAGI-2-preview) | 2 | ✖️/✔️/✖️/✔️ |
+| Image | Boogu-Image (T2I) 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/Boogu/Boogu-Image-0.1-Edit) | 1 | ✔️/✔️/✔️/✔️ |
+| Image | Boogu-Image (IE2I) 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/Boogu/Boogu-Image-0.1-Edit) | 1 | ✔️/✔️/✔️/✔️ |
 | Image | MOSS-Image 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT) | 2 | ✔️/✔️/✔️/✔️ |
 | Image | Ming-Image 0.1 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/inclusionAI/Ming-Image-0.1-Design) | 2 | ✔️/✔️/✔️/✔️ |
 | Image | HiDream-O1-Image 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/HiDream-ai/HiDream-O1-Image) | 1 | ✔️/✔️/✔️/✔️ |
 | Video | Fast-H3 🔥 |  [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree) | 2 | ✔️/✔️/✔️/✔️ |
 | Video | CausVid-Wan 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/tianweiy/CausVid) | 1 | ✖️/✔️/✔️/✔️ |
 | Video | LongLive 2.0 (5B) 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/Efficient-Large-Model/LongLive-2.0-5B) | 1 | ✔️/✔️/✔️/✔️ |
-| Video | LongCat-Video (A2V/AI2V) | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/meituan-longcat/LongCat-Video-Avatar-1.5) | 1 | ✔️/✔️/✔️/✔️ |
+| Video | LongCat-Video (A2V) | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/meituan-longcat/LongCat-Video-Avatar-1.5) | 1 | ✔️/✔️/✔️/✔️ |
+| Video | LongCat-Video (AI2V) | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/meituan-longcat/LongCat-Video-Avatar-1.5) | 1 | ✔️/✔️/✔️/✔️ |
 | Video | Wan2.2-S2V (S2V) 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/Wan-AI/Wan2.2-S2V-14B) | 1 | ✔️/✔️/✔️/✔️ |
-| Video | MOVA 360p (T2VA/I2VA) 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/OpenMOSS-Team/MOVA-360p) | 1 | ✔️/✔️/✔️/✔️ |
+| Video | MOVA 360p (T2VA) 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/OpenMOSS-Team/MOVA-360p) | 1 | ✔️/✔️/✔️/✔️ |
+| Video | MOVA 360p (I2VA) 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/OpenMOSS-Team/MOVA-360p) | 1 | ✔️/✔️/✔️/✔️ |
 | Video | HY-Nomas (T2V) 🔥 | [`🎯cache-dit@1.5.5`][cache-dit-url], [`🤗HF`](https://huggingface.co/tencent/Hy-Nomas) | 1 | ✔️/✔️/✔️/✔️ |
-
-<i>Cache-DiT also provides built-in pipelines for models that are not currently included in 🤗Diffusers.</i>
 
 </div>
 
