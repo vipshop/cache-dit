@@ -31,7 +31,7 @@ pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and se
 pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 ```
 
-<p align="justify">The FLUX command below demonstrates the `cache_dit.generate` CLI with cache acceleration, parallelism, FP6 communication, FP8 GEMM/attention and compilation.</p>
+<p align="justify">The FLUX command below demonstrates the <b><i>cache_dit.generate</i></b> CLI with cache acceleration, parallelism, FP6 communication, FP8 GEMM/attention and compilation.</p>
 
 ```bash
 # FP6 Ulysses (CP4) + Cache + FP8 GEMM + FP8 Attn + Compile (PRO 5000: 16.7s -> ⚡️1.57s)
@@ -46,7 +46,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLU
   --compile
 ```
 
-<p align="justify">To serve a model through the OpenAI-compatible API, use `cache_dit.serve`. The MiniMax-H3 command below is the validated four-GPU full recipe for T2VA:</p>
+<p align="justify">To serve a model through the OpenAI-compatible API, use <b><i>cache_dit.serve</i></b>. The MiniMax-H3 command below is the validated four-GPU full recipe for T2VA:</p>
 
 ```bash
 # TP2 + Ulysses2 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️107s).
