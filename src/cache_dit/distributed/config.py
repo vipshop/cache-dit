@@ -80,6 +80,20 @@ class ParallelismConfig:
   #   Whether Ray workers should compile the executable transformer copy after loading and native
   #   parallelization. If available, compile_repeated_blocks() is preferred over nn.Module.compile().
   ray_use_compile: bool = False
+  # ray_compile_text_encoder / ray_compile_controlnet / ray_compile_vae (`bool`, *optional*):
+  #   Whether Ray workers should compile the corresponding non-transformer components after
+  #   native parallelization and quantization. These flags are independent of ray_use_compile.
+  ray_compile_text_encoder: bool = False
+  ray_compile_controlnet: bool = False
+  ray_compile_vae: bool = False
+  # ray_allow_single_worker (`bool`, *optional*):
+  #   Whether the pipeline-level Ray engine may own exactly one actor. Defaults to False to
+  #   preserve the existing multi-worker requirement; serving enables it explicitly.
+  ray_allow_single_worker: bool = False
+  # ray_shutdown_timeout_s (`float`, *optional*):
+  #   Optional timeout for actor shutdown before remaining actors are killed. None keeps the
+  #   existing unbounded wait.
+  ray_shutdown_timeout_s: Optional[float] = None
   # ray_transfer_fn (`Callable`, *optional*):
   #   A user-provided zero-argument function that each Ray worker calls to obtain a
   #   ``DiffusionPipeline`` instance.  When set, ``ray_transfer_backend`` is ignored
@@ -227,7 +241,7 @@ class ParallelismConfig:
     elif self.tp_enabled():
       assert (self.backend == ParallelismBackend.NATIVE_PYTORCH
               ), "Tensor parallelism requires the backend to be NATIVE_PYTORCH."
-    else:
+    elif not (self.use_ray and self.ray_allow_single_worker):
       raise ValueError("No parallelism is enabled. Please set ulysses_size, ring_size, or tp_size "
                        "to enable parallelism.")
 

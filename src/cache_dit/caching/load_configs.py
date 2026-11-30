@@ -417,6 +417,7 @@ def load_parallelism_config(path_or_dict: str | dict,
 
     parallelism_config_kwargs = _maybe_auto_parallel_sizes(parallelism_config_kwargs)
 
+  parallelism_config_kwargs.update(kwargs.get("parallelism_config_overrides") or {})
   parallelism_config = ParallelismConfig(**parallelism_config_kwargs)
   return parallelism_config
 

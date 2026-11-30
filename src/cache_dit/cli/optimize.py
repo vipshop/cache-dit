@@ -25,10 +25,12 @@ from .offload import (
   maybe_generic_module_offload,
   maybe_vae_tiling_or_slicing,
 )
+from ..utils import parse_text_encoder
 from .parallel import get_rank_device, prepare_extra_parallel_modules
 from .quantize import (
   _register_deferred_few_shot_pipeline_move_callbacks,
   _should_skip_initial_few_shot_pipeline_move,
+  build_quantize_config,
   maybe_quantize_text_encoder,
   maybe_quantize_transformer,
 )
@@ -36,11 +38,204 @@ from .quantize import (
 logger = init_logger(__name__)
 
 
+def _build_dbcache_config(args, cache_config, default_num_inference_steps, **kwargs):
+  steps_computation_mask = None
+  if args.steps_mask and args.mask_policy is not None:
+    logger.info(f"Using steps computation mask with policy: {args.mask_policy} for caching.")
+    if default_num_inference_steps is None:
+      assert (args.num_inference_steps
+              is not None), "num_inference_steps (--steps) must be provided for steps mask."
+      num_inference_steps = args.num_inference_steps
+    else:
+      num_inference_steps = default_num_inference_steps
+    steps_computation_mask = steps_mask(
+      total_steps=num_inference_steps,
+      mask_policy=args.mask_policy,
+    )
+
+  if cache_config is not None and args.seacache:
+    cache_config.update(
+      enable_seacache=True,
+      seacache_mode=args.seacache_mode,
+      seacache_feature_shape=args.seacache_feature_shape,
+      seacache_power_exp=args.seacache_power_exp,
+    )
+    if args.softcache:
+      cache_config.update(
+        enable_softcache=True,
+        softcache_tau=args.softcache_tau,
+        softcache_jf_max=args.softcache_jf_max,
+      )
+
+  if cache_config is not None or not args.cache:
+    return cache_config
+  return DBCacheConfig(
+    Fn_compute_blocks=args.Fn_compute_blocks,
+    Bn_compute_blocks=args.Bn_compute_blocks,
+    max_warmup_steps=args.max_warmup_steps,
+    warmup_interval=args.warmup_interval,
+    max_cached_steps=args.max_cached_steps,
+    max_continuous_cached_steps=args.max_continuous_cached_steps,
+    residual_diff_threshold=args.residual_diff_threshold,
+    enable_separate_cfg=kwargs.get("enable_separate_cfg", None),
+    steps_computation_mask=steps_computation_mask,
+    force_refresh_step_hint=kwargs.get("force_refresh_step_hint", None),
+    force_refresh_step_policy=kwargs.get("force_refresh_step_policy", "once"),
+    enable_seacache=args.seacache,
+    seacache_mode=args.seacache_mode,
+    seacache_feature_shape=args.seacache_feature_shape,
+    seacache_power_exp=args.seacache_power_exp,
+    enable_softcache=args.softcache,
+    softcache_tau=args.softcache_tau,
+    softcache_jf_max=args.softcache_jf_max,
+  )
+
+
+def _validate_ray_flags(args, pipe) -> None:
+  unsupported = [
+    (args.cuda_graph, "--cuda-graph"),
+    (args.compile_full_graph, "--compile-full-graph"),
+    (args.force_compile_dynamic, "--force-compile-dynamic"),
+    (args.max_autotune, "--max-autotune"),
+    (args.disable_compile_repeated_blocks, "--disable-compile-repeated-blocks"),
+    (args.device_map_balance, "--device-map-balance"),
+    (args.cpu_offload, "--cpu-offload"),
+    (args.sequential_cpu_offload, "--sequential-cpu-offload"),
+    (args.module_layerwise_cpu_offload, "--module-layerwise-cpu-offload"),
+    (args.adaln_host_residency, "--adaln-host-residency"),
+    (args.vae_tiling, "--vae-tiling"),
+    (args.vae_slicing, "--vae-slicing"),
+    (args.profile, "--profile"),
+    (args.track_memory, "--track-memory"),
+  ]
+  enabled = [name for active, name in unsupported if active]
+  if (getattr(args, "quantize_fields", None) or {}).get("text_encoder") is not None:
+    enabled.append("--quantize-params text_encoder=...")
+  if enabled:
+    raise ValueError("The following flags are not supported by the Ray serve executor: " +
+                     ", ".join(enabled))
+
+  component_modifiers = bool(args.parallel_text_encoder or args.parallel_vae
+                             or args.parallel_controlnet)
+  if component_modifiers:
+    active_degrees = [args.parallel_degrees[axis] for axis in args.parallel_axes]
+    if not any(degree > 1 for degree in active_degrees):
+      raise ValueError("text/vae/controlnet component parallelism requires an active "
+                       "ulysses/ring/tp degree greater than 1.")
+  if args.parallel_text_encoder and parse_text_encoder(pipe)[0] is None:
+    raise ValueError("text=true was requested, but no supported text encoder exists.")
+  if args.parallel_vae and not hasattr(pipe, "vae"):
+    raise ValueError("vae=true was requested, but the pipeline has no VAE.")
+  if args.parallel_controlnet and not hasattr(pipe, "controlnet"):
+    raise ValueError("controlnet=true was requested, but the pipeline has no ControlNet.")
+
+
+def _extra_parallel_module_names(args, pipe, custom_extra_modules) -> list[str]:
+  if custom_extra_modules is None:
+    names = []
+    if args.parallel_text_encoder:
+      names.append("text_encoder")
+    if args.parallel_vae:
+      names.append("vae")
+    if args.parallel_controlnet:
+      names.append("controlnet")
+    return names
+
+  components = pipe.components
+  names = []
+  for module in custom_extra_modules:
+    if isinstance(module, str):
+      names.append(module)
+      continue
+    matches = [name for name, component in components.items() if component is module]
+    if not matches:
+      raise ValueError("Ray extra_parallel_modules must contain pipeline component names or "
+                       "modules owned by the pipeline; an external module cannot be serialized "
+                       "into Ray workers safely.")
+    names.append(matches[0])
+  return names
+
+
+def _set_ray_steps_lock(args, cache_config) -> None:
+  mask = getattr(cache_config, "steps_computation_mask", None)
+  if mask is not None:
+    args._serve_locked_steps = len(mask)
+
+
+def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
+  _validate_ray_flags(args, pipe_or_adapter)
+  if args.config_path is not None:
+    configs = load_configs(
+      args.config_path,
+      parallelism_config_overrides={
+        "ray_allow_single_worker": True,
+        "ray_shutdown_timeout_s": 30.0,
+      },
+    )
+    parallelism_config = configs.get("parallelism_config")
+    if parallelism_config is None or not parallelism_config.use_ray:
+      raise ValueError("Ray serve requires parallelism_config.use_ray=true in --config YAML.")
+    _set_ray_steps_lock(args, configs.get("cache_config"))
+    return enable_cache(pipe_or_adapter, **configs)
+
+  default_num_inference_steps = kwargs.pop("default_num_inference_steps", None)
+  cache_config = _build_dbcache_config(args, kwargs.get("cache_config"),
+                                       default_num_inference_steps, **kwargs)
+  _set_ray_steps_lock(args, cache_config)
+  quantize_config = kwargs.get("quantize_config")
+  if quantize_config is None and args.quantize:
+    quantize_config = build_quantize_config(args)
+
+  sizes = (None, None, None)
+  if args.parallel_type is not None:
+    sizes = tuple(args.parallel_degrees[axis] if axis in args.parallel_axes else None
+                  for axis in ("ulysses", "ring", "tp"))
+  parallelism_config = ParallelismConfig(
+    ulysses_size=sizes[0],
+    ring_size=sizes[1],
+    tp_size=sizes[2],
+    backend=ParallelismBackend.AUTO,
+    attention_backend=args.attn or "native",
+    extra_parallel_modules=_extra_parallel_module_names(
+      args,
+      pipe_or_adapter,
+      kwargs.get("extra_parallel_modules"),
+    ),
+    quant_communicate_kwargs=args.quant_communicate_params or {},
+    ulysses_anything=args.ulysses_anything,
+    ulysses_async=args.ulysses_async,
+    ring_rotate_method=args.ring_rotate_method,
+    ring_convert_to_fp32=not args.ring_no_convert_to_fp32,
+    use_ray=True,
+    ray_use_compile=(args.compile or bool((args.svdq_kwargs or {}).get("few_shot_auto_compile"))
+                     or bool(getattr(args, "ray_use_compile", False))),
+    ray_compile_text_encoder=args.compile_text_encoder,
+    ray_compile_controlnet=args.compile_controlnet,
+    ray_compile_vae=args.compile_vae,
+    ray_address=args.ray_address,
+    ray_runtime_env=args.ray_runtime_env,
+    ray_transfer_backend=args.ray_transfer_backend,
+    ray_allow_single_worker=True,
+    ray_shutdown_timeout_s=30.0,
+  )
+  return enable_cache(
+    pipe_or_adapter,
+    cache_config=cache_config,
+    calibrator_config=build_calibrator_config(args),
+    params_modifiers=kwargs.get("params_modifiers"),
+    parallelism_config=parallelism_config,
+    quantize_config=quantize_config,
+  )
+
+
 def maybe_apply_optimization(
   args,
   pipe_or_adapter,
   **kwargs,
 ):
+  if getattr(args, "executor", None) == "ray":
+    return _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs)
+
   quantize_config = None
   default_num_inference_steps = kwargs.pop("default_num_inference_steps", None)
   if args.cache or args.parallel_type is not None or args.config_path is not None:

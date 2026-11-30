@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import call, patch
 
 import pytest
@@ -16,6 +17,7 @@ from cache_dit import ParallelismConfig
 from cache_dit.caching.cache_contexts import DBCacheConfig
 from cache_dit.metrics import compute_psnr
 from cache_dit.quantization import QuantizeConfig
+from cache_dit.ray.tree import RayGeneratorSpec
 
 ray = pytest.importorskip("ray")
 
@@ -73,6 +75,17 @@ class ToyExecutionContextTransformer(torch.nn.Module):
     return hidden_states + 1.0
 
 
+class ToyGeneratorPipeline(DiffusionPipeline):
+  """Minimal pipeline that exposes the worker-local generator through random output."""
+
+  def __init__(self, transformer: torch.nn.Module) -> None:
+    super().__init__()
+    self.register_modules(transformer=transformer)
+
+  def __call__(self, hidden_states: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+    return torch.randn(hidden_states.shape, generator=generator, device=hidden_states.device)
+
+
 @pytest.fixture(autouse=True)
 def shutdown_ray_runtime():
   yield
@@ -98,6 +111,20 @@ def _toy_parallel_config() -> ParallelismConfig:
       },
     },
     ray_worker_options={"num_gpus": 0},
+    _ray_skip_native_parallelism=True,
+  )
+
+
+def _toy_single_worker_config() -> ParallelismConfig:
+  return ParallelismConfig(
+    use_ray=True,
+    ray_runtime_env={
+      "env_vars": {
+        "PYTHONPATH": f"{_REPO_ROOT / 'tests' / 'ray'}:{_REPO_ROOT / 'src'}",
+      },
+    },
+    ray_worker_options={"num_gpus": 0},
+    ray_allow_single_worker=True,
     _ray_skip_native_parallelism=True,
   )
 
@@ -157,6 +184,198 @@ def test_ray_wrapper_pipeline_level_toy_model() -> None:
   cache_dit.disable_cache(pipe)
   assert not hasattr(pipe, "_cache_dit_ray_pipeline_enabled")
   torch.testing.assert_close(pipe(hidden_states), baseline)
+
+
+def test_ray_wrapper_single_worker_opt_in_toy_model() -> None:
+  hidden_states = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+  pipe = ToyPipeline(_toy_transformer())
+  baseline = pipe(hidden_states)
+
+  cache_dit.enable_cache(pipe, parallelism_config=_toy_single_worker_config())
+
+  assert getattr(pipe, "_cache_dit_ray_pipeline_enabled", False)
+  engine = pipe._cache_dit_ray_pipeline_engine
+  assert engine.world_size == 1
+  assert len(engine._actors) == 1
+  torch.testing.assert_close(pipe(hidden_states), baseline)
+  cache_dit.disable_cache(pipe)
+
+
+def test_ray_wrapper_single_worker_requires_opt_in() -> None:
+  pipe = ToyPipeline(_toy_transformer())
+  config = _toy_single_worker_config()
+  config.ray_allow_single_worker = False
+  with pytest.raises(ValueError, match="ray_allow_single_worker"):
+    cache_dit.enable_cache(pipe, parallelism_config=config)
+
+
+def test_ray_few_shot_readiness_uses_all_actors() -> None:
+  from cache_dit.quantization.svdquant.deferred import few_shot_ready
+  from cache_dit.ray.engine import RayPipelineEngine
+
+  actors = [
+    SimpleNamespace(few_shot_ready=SimpleNamespace(remote=lambda: "rank0")),
+    SimpleNamespace(few_shot_ready=SimpleNamespace(remote=lambda: "rank1")),
+  ]
+  engine = object.__new__(RayPipelineEngine)
+  engine._actors = actors
+  driver_pipe = SimpleNamespace(_cache_dit_ray_pipeline_engine=engine)
+  with patch("cache_dit.ray.engine.ray.get", side_effect=[[False, True], [True, True]]):
+    assert not few_shot_ready(driver_pipe)
+    assert few_shot_ready(driver_pipe)
+
+
+def test_ray_worker_reports_local_few_shot_readiness() -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  worker = object.__new__(RayPipelineWorker)
+  worker.pipe = ToyPipeline(_toy_transformer())
+  worker.pipe.transformer._svdq_pending_quantization = True
+  assert not worker.few_shot_ready()
+  del worker.pipe.transformer._svdq_pending_quantization
+  assert worker.few_shot_ready()
+
+
+def test_ray_worker_few_shot_layerwise_only_skips_transformer_move(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  pipe = ToyPipeline(_toy_transformer())
+  pipe.register_modules(vae=torch.nn.Linear(2, 2))
+  monkeypatch.setattr(
+    ToyPipeline,
+    "components",
+    property(lambda self: {
+      "transformer": self.transformer,
+      "vae": self.vae
+    }),
+  )
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  worker.cache_context_kwargs = None
+  worker.quantize_config = SimpleNamespace(svdq_kwargs={
+    "smooth_strategy": "few_shot",
+    "layerwise_offload": True,
+  })
+  monkeypatch.setattr("cache_dit.caching.cache_interface._enable_cache_impl",
+                      lambda pipe, **kwargs: pipe)
+  with (patch.object(pipe.transformer, "to", wraps=pipe.transformer.to) as
+        transformer_move, patch.object(pipe.vae, "to", wraps=pipe.vae.to) as vae_move):
+    worker.load_pipeline(pipe)
+  transformer_move.assert_not_called()
+  vae_move.assert_called_once_with(worker.device)
+
+
+def test_ray_worker_applies_attention_without_cache_or_parallelism(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  pipe = ToyPipeline(_toy_transformer())
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  worker.parallelism_config.attention_backend = "ffpa_fp8"
+  worker.cache_context_kwargs = worker.quantize_config = None
+  with patch("cache_dit.attention.set_attn_backend") as set_backend:
+    worker.load_pipeline(pipe)
+  set_backend.assert_called_once_with(pipe, "ffpa_fp8")
+
+
+def test_ray_engine_shutdown_cleans_up_after_actor_error() -> None:
+  from cache_dit.ray.engine import RayPipelineEngine
+
+  engine = object.__new__(RayPipelineEngine)
+  engine._actors = [
+    SimpleNamespace(shutdown=SimpleNamespace(remote=lambda: "rank0")),
+    SimpleNamespace(shutdown=SimpleNamespace(remote=lambda: "rank1")),
+  ]
+  engine.parallelism_config = SimpleNamespace(ray_shutdown_timeout_s=None, ray_auto_shutdown=True)
+  engine._ray_initialized_by_engine = True
+  engine._source_pipe = engine._source_device = engine._transfer_dir = None
+  with (patch("cache_dit.ray.engine.ray.get",
+              side_effect=RuntimeError("shutdown failed")), patch("cache_dit.ray.engine.ray.kill")
+        as kill, patch("cache_dit.ray.engine.ray.shutdown") as shutdown):
+    with pytest.raises(RuntimeError, match="shutdown failed"):
+      engine.shutdown()
+  assert kill.call_count == 2
+  shutdown.assert_called_once_with()
+  assert engine._actors == []
+
+
+def test_ray_worker_materializes_generator_spec() -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.pipe = ToyGeneratorPipeline(_toy_transformer())
+  hidden_states = torch.zeros(2, 4)
+
+  result = worker.call((hidden_states, ), {"generator": RayGeneratorSpec(seed=7)})
+  expected = torch.randn(
+    hidden_states.shape,
+    generator=torch.Generator().manual_seed(7),
+  )
+  torch.testing.assert_close(result, expected)
+
+
+def test_ray_worker_component_compile_order(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  worker.parallelism_config.ray_use_compile = True
+  worker.parallelism_config.ray_compile_text_encoder = True
+  worker.parallelism_config.ray_compile_controlnet = True
+  worker.parallelism_config.ray_compile_vae = True
+  worker.cache_context_kwargs = worker.quantize_config = None
+  calls = []
+  monkeypatch.setattr(
+    "cache_dit.ray.worker._maybe_compile_transformer",
+    lambda transformer, config: calls.append("transformer") or transformer,
+  )
+  for name in ("text_encoder", "controlnet", "vae"):
+    monkeypatch.setattr(
+      f"cache_dit.compile.components.compile_{name}",
+      lambda pipe, name=name: calls.append(name) or pipe,
+    )
+  worker.load_pipeline(ToyPipeline(ToyCompilableTransformer()))
+  assert calls == ["transformer", "text_encoder", "controlnet", "vae"]
+
+
+def test_ray_worker_from_pretrained_ignores_null_component_entries(monkeypatch: pytest.MonkeyPatch,
+                                                                   tmp_path: Path) -> None:
+  import json
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  (tmp_path / "model_index.json").write_text(
+    json.dumps({
+      "feature_extractor": [None, None],
+      "image_encoder": [None, None],
+    }))
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  worker.cache_context_kwargs = worker.quantize_config = None
+  worker.pipe = None
+
+  class DummyPipeline:
+
+    @classmethod
+    def from_pretrained(cls, _path, **_kwargs):
+      return ToyPipeline(_toy_transformer())
+
+  monkeypatch.setattr("cache_dit.ray.worker._resolve_class", lambda _ref: DummyPipeline)
+  monkeypatch.setattr(worker, "load_pipeline", lambda pipe: {"loaded": True})
+  custom_map = {"Unused": "unused:Unused"}
+  result = worker.load_pipeline_from_pretrained("unused", str(tmp_path), None, False, custom_map)
+  assert result == {"loaded": True}
 
 
 def test_ray_wrapper_pipeline_init_fn_toy_model() -> None:

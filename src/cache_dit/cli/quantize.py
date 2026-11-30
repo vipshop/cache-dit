@@ -13,6 +13,12 @@ from ..quantization.backend import QuantizeBackend
 from ..quantization.config import DEFAULT_EXCLUDE_LAYERS
 from ..quantization.config import _resolve_svdq_kwargs
 from ..quantization.config import TEXT_ENCODER_QUANT_TYPES
+from ..quantization.svdquant.deferred import (
+  maybe_finalize_deferred_svdq_pipe_move as maybe_finalize_deferred_svdq_pipe_move,
+  register_deferred_few_shot_pipeline_move_callbacks as _register_shared_move_callbacks,
+  should_defer_few_shot_pipeline_move as _should_defer_shared_move,
+  should_skip_initial_few_shot_pipeline_move as _should_skip_shared_move,
+)
 from ..utils import assign_transformer
 from ..utils import declare_repeated_blocks
 from ..utils import iter_transformer_modules
@@ -26,6 +32,8 @@ from .params import (
 from .parallel import get_rank_device, get_text_encoder_from_pipe
 
 logger = init_logger(__name__)
+
+__all__ = ["maybe_finalize_deferred_svdq_pipe_move"]
 
 
 def parse_quant_communicate_params(value: str) -> Optional[Dict[str, str]]:
@@ -128,157 +136,19 @@ def _resolve_cli_quantization(args) -> None:
 
 
 def _should_defer_few_shot_pipeline_move(transformer) -> bool:
-  if transformer is None or not getattr(transformer, "_svdq_pending_quantization", False):
-    return False
-  controller = getattr(transformer, "_svdq_few_shot_controller", None)
-  if controller is None:
-    return False
-  if controller.context.svdq_kwargs.get("smooth_strategy") != "few_shot":
-    return False
-  if not bool(controller.context.svdq_kwargs.get("defer_move_to_execution_device", False)):
-    return False
-  return bool(
-    controller.context.svdq_kwargs.get("layerwise_offload", False)
-    or controller.context.svdq_kwargs.get("offload_quantized_layers_to_cpu", False))
+  return _should_defer_shared_move(transformer)
 
 
 def _should_skip_initial_few_shot_pipeline_move(transformer) -> bool:
-  if transformer is None or not getattr(transformer, "_svdq_pending_quantization", False):
-    return False
-  controller = getattr(transformer, "_svdq_few_shot_controller", None)
-  if controller is None:
-    return False
-  if controller.context.svdq_kwargs.get("smooth_strategy") != "few_shot":
-    return False
-  return bool(controller.context.svdq_kwargs.get("layerwise_offload", False))
+  return _should_skip_shared_move(transformer)
 
 
 def _register_deferred_few_shot_pipeline_move_callbacks(args, pipe) -> bool:
   if (pipe is None or args.device_map_balance or args.cpu_offload or args.sequential_cpu_offload
       or args.module_layerwise_cpu_offload):
     return False
-
-  tracked_names: list[str] = []
-  for name in ("transformer", "transformer_2"):
-    transformer = getattr(pipe, name, None)
-    if _should_defer_few_shot_pipeline_move(transformer):
-      tracked_names.append(name)
-
-  if not tracked_names:
-    return False
-
   _, device = get_rank_device()
-  target_device = torch.device(device)
-
-  def _register_for_transformer(name: str) -> None:
-    transformer = getattr(pipe, name, None)
-    if transformer is None:
-      return
-
-    callbacks = getattr(transformer, "_svdq_post_quantize_callbacks", None)
-    if callbacks is None:
-      transformer._svdq_post_quantize_callbacks = []
-      callbacks = transformer._svdq_post_quantize_callbacks
-    callback_names = getattr(transformer, "_svdq_post_quantize_callback_names", None)
-    if callback_names is None:
-      transformer._svdq_post_quantize_callback_names = set()
-      callback_names = transformer._svdq_post_quantize_callback_names
-    callback_name = f"pipeline_move:{name}:{target_device}"
-    if callback_name in callback_names:
-      return
-
-    def _callback(_quantized_module):
-      remaining = [
-        tracked_name for tracked_name in tracked_names
-        if getattr(getattr(pipe, tracked_name, None), "_svdq_pending_quantization", False)
-      ]
-      if remaining:
-        logger.info(
-          "SVDQ few-shot quantization finished for %s; waiting for remaining modules before the "
-          "final pipeline move: %s.",
-          name,
-          ", ".join(remaining),
-        )
-        return
-      current_transformer = getattr(pipe, name, None)
-      runtime_layerwise_handle = getattr(
-        current_transformer,
-        "_svdq_runtime_layerwise_offload_handle",
-        None,
-      )
-      if runtime_layerwise_handle is not None:
-        pipe._svdq_move_to_device_after_forward = target_device
-        logger.info(
-          "SVDQ few-shot quantization finished for %s; keeping temporary runtime layerwise "
-          "offload active until the current pipeline call returns, then moving the pipeline to "
-          "%s.",
-          name,
-          target_device,
-        )
-        return
-      try:
-        logger.info(
-          "SVDQ few-shot quantization finished; moving pipeline to %s immediately so the "
-          "current pipeline call can continue on the execution device.",
-          target_device,
-        )
-        pipe.to(target_device)
-      except Exception as exc:
-        pipe._svdq_move_to_device_after_forward = target_device
-        logger.warning(
-          "Immediate pipeline move to %s after SVDQ few-shot quantization failed with %s: %s. "
-          "Falling back to a deferred move after the current pipeline call returns.",
-          target_device,
-          type(exc).__name__,
-          exc,
-        )
-
-    callback_names.add(callback_name)
-    callbacks.append(_callback)
-
-  for name in tracked_names:
-    _register_for_transformer(name)
-
-  logger.info(
-    "Deferring final pipeline move to %s until SVDQ few-shot quantization finishes for %s.",
-    target_device,
-    ", ".join(tracked_names),
-  )
-  return True
-
-
-def maybe_finalize_deferred_svdq_pipe_move(
-  pipe_or_adapter: DiffusionPipeline | BlockAdapter, ) -> bool:
-  if isinstance(pipe_or_adapter, BlockAdapter):
-    pipe = pipe_or_adapter.pipe
-  else:
-    pipe = pipe_or_adapter
-  if pipe is None:
-    return False
-
-  target_device = getattr(pipe, "_svdq_move_to_device_after_forward", None)
-  if target_device is None:
-    return False
-
-  delattr(pipe, "_svdq_move_to_device_after_forward")
-  for name in ("transformer", "transformer_2"):
-    transformer = getattr(pipe, name, None)
-    handle = getattr(transformer, "_svdq_runtime_layerwise_offload_handle", None)
-    if handle is None:
-      continue
-    logger.info(
-      "Removing temporary runtime layerwise offload from %s before moving pipeline to %s.",
-      name,
-      target_device,
-    )
-    handle.remove()
-    delattr(transformer, "_svdq_runtime_layerwise_offload_handle")
-  logger.info(
-    "Moving pipeline to %s after SVDQ few-shot runtime quantization completed.",
-    target_device,
-  )
-  pipe.to(target_device)
-  return True
+  return _register_shared_move_callbacks(pipe, device)
 
 
 def _resolve_cli_quantize_exclude_layers(args) -> Optional[List[str]]:

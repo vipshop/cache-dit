@@ -6,6 +6,7 @@ import torch
 from diffusers import DiffusionPipeline
 
 from ..caching import BlockAdapter
+from ..compile.components import compile_controlnet, compile_text_encoder, compile_vae
 from ..compile.utils import (
   set_compile_configs,
   mindiesd_compile_available,
@@ -13,9 +14,12 @@ from ..compile.utils import (
 )
 from ..logger import init_logger
 from ..patches import maybe_patch_nucleus_moe_grouped_mm_offsets
+from ..quantization.svdquant.deferred import (
+  register_deferred_few_shot_compile_callback as _register_shared_compile_callback,
+  should_defer_few_shot_compile as _should_defer_shared_compile,
+)
 from ..utils import declare_repeated_blocks
 from ..utils import iter_transformer_modules
-from .parallel import get_text_encoder_from_pipe
 
 logger = init_logger(__name__)
 
@@ -131,50 +135,17 @@ def _compile_transformer_module(args, pipe, transformer, name):
 
 
 def _register_deferred_few_shot_compile_callback(args, pipe, transformer, name) -> None:
-  controller = getattr(transformer, "_svdq_few_shot_controller", None)
-  if controller is None:
-    return
 
-  def _register_named_callback(callback, callback_name: str) -> bool:
-    callbacks = getattr(transformer, "_svdq_post_quantize_callbacks", None)
-    if callbacks is None:
-      transformer._svdq_post_quantize_callbacks = []
-      callbacks = transformer._svdq_post_quantize_callbacks
-    callback_names = getattr(transformer, "_svdq_post_quantize_callback_names", None)
-    if callback_names is None:
-      transformer._svdq_post_quantize_callback_names = set()
-      callback_names = transformer._svdq_post_quantize_callback_names
-    if callback_name in callback_names:
-      return False
-    callback_names.add(callback_name)
-    callbacks.append(callback)
-    return True
-
-  def _callback(_quantized_module):
-    current_transformer = getattr(pipe, name, None)
-    if current_transformer is None:
-      logger.warning("Deferred few-shot compile skipped because %s is no longer present.", name)
-      return
+  def _compile_after_quantize(pipe, name, current_transformer):
     set_compile_configs(cuda_graphs=args.cuda_graph, ulysses_anything=args.ulysses_anything)
     torch.set_float32_matmul_precision("high")
     _compile_transformer_module(args, pipe, current_transformer, name)
 
-  callback_name = f"compile:{name}"
-  if not _register_named_callback(_callback, callback_name):
-    return
-  logger.info("Deferring compile for %s until SVDQ few-shot quantization finishes.", name)
+  _register_shared_compile_callback(pipe, transformer, name, _compile_after_quantize)
 
 
 def _should_defer_few_shot_compile(args, transformer) -> bool:
-  if transformer is None or not getattr(transformer, "_svdq_pending_quantization", False):
-    return False
-  controller = getattr(transformer, "_svdq_few_shot_controller", None)
-  if controller is None:
-    return False
-  smooth_strategy = controller.context.svdq_kwargs.get("smooth_strategy")
-  if smooth_strategy != "few_shot":
-    return False
-  return bool(controller.context.svdq_kwargs.get("few_shot_auto_compile", False))
+  return _should_defer_shared_compile(transformer)
 
 
 def maybe_compile_transformer(
@@ -211,55 +182,11 @@ def maybe_compile_text_encoder(
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
 ) -> DiffusionPipeline | BlockAdapter:
   if args.compile_text_encoder:
-    torch.set_float32_matmul_precision("high")
-
-    if isinstance(pipe_or_adapter, BlockAdapter):
-      pipe = pipe_or_adapter.pipe
-      assert pipe is not None, "Please compile text encoder manually if pipe is None."
-    else:
-      pipe = pipe_or_adapter
-
-    text_encoder, name = get_text_encoder_from_pipe(pipe)
-    if text_encoder is not None and not isinstance(
-        text_encoder,
-        torch._dynamo.OptimizedModule,  # already compiled
-    ):
-      # Find module to be compiled, [encoder, model, model.language_model, ...]
-      _module_to_compile = text_encoder
-      if hasattr(_module_to_compile, "model"):
-        if hasattr(_module_to_compile.model, "language_model"):
-          _module_to_compile = _module_to_compile.model.language_model
-        else:
-          _module_to_compile = _module_to_compile.model
-
-      if hasattr(_module_to_compile, "encoder"):
-        _module_to_compile = _module_to_compile.encoder
-
-      _module_to_compile_cls_name = _module_to_compile.__class__.__name__
-      _text_encoder_cls_name = text_encoder.__class__.__name__
-      if isinstance(_module_to_compile, torch.nn.Module):
-        logger.info(f"Compiling text encoder module {name}:{_text_encoder_cls_name}:"
-                    f"{_module_to_compile_cls_name} ...")
-        _module_to_compile = torch.compile(
-          _module_to_compile,
-          mode=_compile_mode(args),
-          options=_compile_options(args),
-        )
-        # Set back the compiled text encoder
-        if hasattr(text_encoder, "model"):
-          if hasattr(text_encoder.model, "language_model"):
-            text_encoder.model.language_model = _module_to_compile
-          else:
-            text_encoder.model = _module_to_compile
-        if hasattr(text_encoder, "encoder"):
-          text_encoder.encoder = _module_to_compile
-
-        setattr(pipe, name, text_encoder)
-      else:
-        logger.warning(f"Cannot compile text encoder module {name}:{_text_encoder_cls_name}:"
-                       f"{_module_to_compile_cls_name} Not a torch.nn.Module.")
-    else:
-      logger.warning("compile-text-encoder is set but no text encoder found in the pipeline.")
+    return compile_text_encoder(
+      pipe_or_adapter,
+      mode=_compile_mode(args),
+      options=_compile_options(args),
+    )
   return pipe_or_adapter
 
 
@@ -268,35 +195,12 @@ def maybe_compile_controlnet(
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
 ) -> DiffusionPipeline | BlockAdapter:
   if args.compile_controlnet:
-    torch.set_float32_matmul_precision("high")
-
-    if isinstance(pipe_or_adapter, BlockAdapter):
-      pipe = pipe_or_adapter.pipe
-      assert pipe is not None, "Please compile transformer manually if pipe is None."
-    else:
-      pipe = pipe_or_adapter
-
-    if hasattr(pipe, "controlnet"):
-      controlnet = getattr(pipe, "controlnet", None)
-      if controlnet is not None and not isinstance(
-          controlnet,
-          torch._dynamo.OptimizedModule,  # already compiled
-      ):
-        controlnet_cls_name = controlnet.__class__.__name__
-        if isinstance(controlnet, torch.nn.Module):
-          logger.info(f"Compiling controlnet module: {controlnet_cls_name} ...")
-          controlnet = torch.compile(
-            controlnet,
-            mode=_compile_mode(args),
-            options=_compile_options(args),
-          )
-          setattr(pipe, "controlnet", controlnet)
-        else:
-          logger.warning(f"Cannot compile controlnet module: {controlnet_cls_name} Not a"
-                         " torch.nn.Module.")
-      setattr(pipe, "controlnet", controlnet)
-    else:
-      logger.warning("compile is set but no controlnet found in the pipeline.")
+    return compile_controlnet(
+      pipe_or_adapter,
+      mode=_compile_mode(args),
+      options=_compile_options(args),
+    )
+  return pipe_or_adapter
 
 
 def maybe_compile_vae(
@@ -304,48 +208,9 @@ def maybe_compile_vae(
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
 ) -> DiffusionPipeline | BlockAdapter:
   if args.compile_vae:
-    torch.set_float32_matmul_precision("high")
-
-    if isinstance(pipe_or_adapter, BlockAdapter):
-      pipe = pipe_or_adapter.pipe
-      assert pipe is not None, "Please compile VAE manually if pipe is None."
-    else:
-      pipe = pipe_or_adapter
-
-    if hasattr(pipe, "vae"):
-      vae = getattr(pipe, "vae", None)
-      if vae is not None and not isinstance(
-          vae,
-          torch._dynamo.OptimizedModule,  # already compiled
-      ):
-        vae_cls_name = vae.__class__.__name__
-        if hasattr(vae, "encoder"):
-          _encoder_to_compile = vae.encoder
-          if isinstance(_encoder_to_compile, torch.nn.Module):
-            logger.info(f"Compiling VAE encoder module: {vae_cls_name}.encoder ...")
-            vae.encoder = torch.compile(
-              _encoder_to_compile,
-              mode=_compile_mode(args),
-              options=_compile_options(args),
-            )
-          else:
-            logger.warning(f"Cannot compile VAE encoder module: {vae_cls_name}.encoder Not a"
-                           " torch.nn.Module.")
-        if hasattr(vae, "decoder"):
-          _decoder_to_compile = vae.decoder
-          if isinstance(_decoder_to_compile, torch.nn.Module):
-            logger.info(f"Compiling VAE decoder module: {vae_cls_name}.decoder ...")
-            vae.decoder = torch.compile(
-              _decoder_to_compile,
-              mode=_compile_mode(args),
-              options=_compile_options(args),
-            )
-          else:
-            logger.warning(f"Cannot compile VAE decoder module: {vae_cls_name}.decoder Not a"
-                           " torch.nn.Module.")
-        setattr(pipe, "vae", vae)
-      else:
-        logger.warning(f"Cannot compile VAE module: {vae_cls_name} Not a torch.nn.Module.")
-    else:
-      logger.warning("compile-vae is set but no VAE found in the pipeline.")
+    return compile_vae(
+      pipe_or_adapter,
+      mode=_compile_mode(args),
+      options=_compile_options(args),
+    )
   return pipe_or_adapter

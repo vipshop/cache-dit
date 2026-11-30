@@ -249,6 +249,29 @@ actually streamed (no transformer quantization and no `tp`).
 | `--device-map-balance`, `--device-map` | False | Balanced device map when multiple GPUs exist |
 | `--vae-tiling`, `--vae-slicing` | False | Low-memory VAE decoding |
 
+## `cache_dit.serve` server flags
+
+`python3 -m cache_dit.serve [task] [example] [generate options] [server options]` and
+`cache-dit-serve` accept the same generation and acceleration flags, plus:
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--host` / `--port` | `127.0.0.1` / `8000` | HTTP listen address |
+| `--served-model-name` | Example name | Model id in `/v1/models` |
+| `--output-dir` | `./outputs/serve` | Generated image directory |
+| `--api-key` | `$CACHE_DIT_API_KEY` | Optional bearer token |
+| `--max-image-mb` | `20` | Upload size limit per image |
+| `--public-url` | Request base URL | URL prefix behind a reverse proxy |
+| `--executor` | `ray` | Pipeline execution backend (first version is Ray only) |
+| `--ray-address` | None | Existing Ray cluster address |
+| `--ray-runtime-env` | None | JSON object forwarded to `ray.init` |
+| `--ray-transfer-backend` | `auto` | `auto`, `save_pretrained`, `from_pretrained`, `object_store` |
+| `--ray-use-compile` | False | Compile transformers in Ray workers |
+
+Single-GPU serving uses one Ray actor through `ray_allow_single_worker=True`; it does not fall back
+to an in-process executor. Component compile flags map to `ray_compile_*` and component names map to
+`extra_parallel_modules`, so the driver never serializes component modules into the config.
+
 ## Removed forms
 
 Do not use: `--cache`, `--Fn`, `--Bn`, `--rdt`, `--parallel`, `--parallel-type`, `--parallel-vae`,
