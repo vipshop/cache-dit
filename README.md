@@ -31,7 +31,7 @@ pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and se
 pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 ```
 
-The FLUX command below demonstrates the `cache_dit.generate` CLI with parallelism, communication quantization, cache, FP8 GEMM/attention and compilation.
+The FLUX command below demonstrates the `cache_dit.generate` CLI with parallelism, FP6 communication, cache, FP8 GEMM/attention and compilation.
 
 ```bash
 # FP6 Ulysses (CP4) + Cache + FP8 GEMM + FP8 Attn + Compile (PRO 5000: 16.7s -> ⚡️1.57s)
@@ -59,7 +59,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve MiniMaxAI/MiniMax-H3 \
   --compile --port 8000
 ```
 
-Call the OpenAI-compatible videos endpoint with a prompt; size, frame count, and sampling use the server defaults:
+Call the OpenAI-compatible videos endpoint with a prompt; size, frames, and sampling use the server defaults:
 
 ```bash
 curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut walks across the lunar surface."}'
