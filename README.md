@@ -59,7 +59,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve MiniMaxAI/MiniMax-H3 \
   --compile --port 8000
 ```
 
-Call the OpenAI-compatible videos endpoint with a prompt; size, frames, and sampling use the server defaults:
+<p align="justify">Call the OpenAI-compatible videos endpoint with a prompt; size, frames, and sampling use the server defaults:</p>
 
 ```bash
 curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut walks across the lunar surface."}'
@@ -69,17 +69,15 @@ curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut walks a
   <img src=docs/assets/h3-single-no-fp6-fp6.gif >
 </div>
 
-More commands: 📘[Quick Examples](https://cache-dit.readthedocs.io/en/latest/EXAMPLES/). Detailed usage
-and the full documentation are available at
-📘[cache-dit.io](https://cache-dit.readthedocs.io/en/latest/).
+<p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">Quick Examples</a>. Detailed usage and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
 
 ## 🌐Community Integration
 
-Cache-DiT is integrated with [xDiT](https://github.com/xdit-project/xDiT/tree/main/xfuser/model_executor/cache/adapters/cache_dit), [ComfyUI](https://github.com/Jasonzzt/ComfyUI-CacheDiT), [TensorRT-LLM](https://nvidia.github.io/TensorRT-LLM/models/visual-generation.html#cache-dit), [SGLang Omni](https://github.com/sgl-project/sglang-omni/blob/abc7640446629a837d043355ff7a756eb2a0190a/sglang_omni/models/minimax_music3/dit.py#L329), [SGLang Diffusion](https://docs.sglang.io/diffusion/performance/cache/cache_dit.html), [vLLM-Omni](https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/cache_acceleration/cache_dit/), and [SD.Next](https://github.com/vladmandic/sdnext/blob/master/modules/cachedit.py). Cache-DiT is also recommended for use with [Diffusers](https://huggingface.co/docs/diffusers/main/en/optimization/cache_dit), [Nunchaku](https://nunchaku.tech/docs/nunchaku/usage/cache.html#cache-dit), and [MindIE-SD](https://mindie-sd.readthedocs.io/en/latest/zh/features/supported_matrix.html). 
+<p align="justify">Cache-DiT is integrated with <a href="https://github.com/xdit-project/xDiT/tree/main/xfuser/model_executor/cache/adapters/cache_dit">xDiT</a>, <a href="https://github.com/Jasonzzt/ComfyUI-CacheDiT">ComfyUI</a>, <a href="https://nvidia.github.io/TensorRT-LLM/models/visual-generation.html#cache-dit">TensorRT-LLM</a>, <a href="https://github.com/sgl-project/sglang-omni/blob/abc7640446629a837d043355ff7a756eb2a0190a/sglang_omni/models/minimax_music3/dit.py#L329">SGLang Omni</a>, <a href="https://docs.sglang.io/diffusion/performance/cache/cache_dit.html">SGLang Diffusion</a>, <a href="https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/cache_acceleration/cache_dit/">vLLM-Omni</a>, and <a href="https://github.com/vladmandic/sdnext/blob/master/modules/cachedit.py">SD.Next</a>. Cache-DiT is also recommended for use with <a href="https://huggingface.co/docs/diffusers/main/en/optimization/cache_dit">Diffusers</a>, <a href="https://nunchaku.tech/docs/nunchaku/usage/cache.html#cache-dit">Nunchaku</a>, and <a href="https://mindie-sd.readthedocs.io/en/latest/zh/features/supported_matrix.html">MindIE-SD</a>.</p>
 
 ## ©️Acknowledgements
 
-Special thanks to vipshop's Computer Vision AI Team for supporting testing and deployment of this project. We learned and reused codes from: [Diffusers](https://github.com/huggingface/diffusers), [SGLang](https://github.com/sgl-project/sglang), [vLLM-Omni](https://github.com/vllm-project/vllm-omni), [Nunchaku](https://github.com/nunchaku-ai/nunchaku), [xDiT](https://github.com/xdit-project/xDiT) and [TaylorSeer](https://github.com/Shenyi-Z/TaylorSeer).
+<p align="justify">Special thanks to vipshop's Computer Vision AI Team for supporting testing and deployment of this project. We learned and reused codes from: <a href="https://github.com/huggingface/diffusers">Diffusers</a>, <a href="https://github.com/sgl-project/sglang">SGLang</a>, <a href="https://github.com/vllm-project/vllm-omni">vLLM-Omni</a>, <a href="https://github.com/nunchaku-ai/nunchaku">Nunchaku</a>, <a href="https://github.com/xdit-project/xDiT">xDiT</a> and <a href="https://github.com/Shenyi-Z/TaylorSeer">TaylorSeer</a>.</p>
 
 ## ©️Citations
 
