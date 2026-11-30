@@ -25,7 +25,13 @@ from ..quantization.svdquant.deferred import (
   should_defer_few_shot_compile,
   should_skip_initial_few_shot_pipeline_move_from_config,
 )
-from ..utils import assign_transformer, iter_transformer_modules, resolve_transformer
+from ..utils import (
+  assign_transformer,
+  is_modular_pipeline,
+  is_pipeline,
+  iter_transformer_modules,
+  resolve_transformer,
+)
 from .tree import RayGeneratorSpec
 from .tree import cpu_tensor_tree
 from .tree import device_tensor_tree
@@ -33,6 +39,30 @@ from .dist import destroy_worker_process_group
 from .dist import init_worker_process_group
 
 logger = init_logger(__name__)
+
+
+def _restore_output_capture_registry(pipe_or_module: Any) -> None:
+  """Restore Transformers output-capture registrations after object-store deserialization.
+
+  ``PreTrainedModel.post_init()`` registers capture-capable classes, but cloudpickle bypasses it.
+  Replaying initialization would reinitialize weights, so only the class-to-capture mapping is restored.
+
+  :param pipe_or_module: Pipeline or transformer loaded in a Ray worker.
+  :returns: None.
+  """
+  try:
+    from transformers.modeling_utils import PreTrainedModel
+    from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
+  except ImportError:
+    return
+  components = getattr(pipe_or_module, "components", None)
+  roots = components.values() if isinstance(components, dict) else (pipe_or_module, )
+  for root in roots:
+    if not isinstance(root, torch.nn.Module):
+      continue
+    for module in root.modules():
+      if isinstance(module, PreTrainedModel):
+        _CAN_RECORD_REGISTRY[str(module.__class__)] = module._can_record_outputs
 
 
 def _resolve_class(class_ref: str) -> type:
@@ -144,6 +174,7 @@ class RayTransformerWorker:
     """
 
     self.transformer = transformer.to(self.device)
+    _restore_output_capture_registry(self.transformer)
     self.transformer.eval()
     par_config = (self.parallelism_config
                   if not self.parallelism_config._ray_skip_native_parallelism else None)
@@ -196,6 +227,7 @@ class RayTransformerWorker:
     state_dict = load_file(path, device=str(self.device))
     transformer.load_state_dict(state_dict, assign=True)
     self.transformer = transformer.eval()
+    _restore_output_capture_registry(self.transformer)
     par_config = (self.parallelism_config
                   if not self.parallelism_config._ray_skip_native_parallelism else None)
     if self.cache_context_kwargs or par_config is not None or self.quantize_config is not None:
@@ -346,27 +378,44 @@ class RayPipelineWorker:
     preserve_factory_offload: bool = False,
   ) -> dict[str, Any]:
     skip_initial_move = should_skip_initial_few_shot_pipeline_move_from_config(self.quantize_config)
+    adaln_enabled = (self.parallelism_config.ray_adaln_host_residency
+                     or self.parallelism_config.ray_adaln_online)
+    if adaln_enabled and skip_initial_move:
+      raise ValueError("Ray AdaLN host/online placement cannot be combined with SVDQ few-shot "
+                       "layerwise offload; the quantization controller must own initial placement.")
+    par_config = (self.parallelism_config
+                  if not self.parallelism_config._ray_skip_native_parallelism
+                  and self.parallelism_config.backend != ParallelismBackend.NONE else None)
     transformer_names = {name for name, _ in iter_transformer_modules(pipe)}
-    for name, component in pipe.components.items():
-      if not isinstance(component, torch.nn.Module):
-        continue
-      if preserve_factory_offload and get_layerwise_offload_handles(component):
-        continue
-      if skip_initial_move and name in transformer_names:
-        continue
-      component.to(self.device)
+
+    def place_components(current_pipe) -> None:
+      for name, component in current_pipe.components.items():
+        if not isinstance(component, torch.nn.Module):
+          continue
+        if adaln_enabled:
+          continue
+        if preserve_factory_offload and get_layerwise_offload_handles(component):
+          continue
+        if skip_initial_move and name in transformer_names:
+          continue
+        component.to(self.device)
+
+    if par_config is None:
+      place_components(pipe)
+    else:
+      logger.info("Deferring pipeline component placement until after worker-local parallelism.")
+    if adaln_enabled:
+      logger.info("Deferring all pipeline component placement to the AdaLN residency helper.")
     if skip_initial_move:
       logger.info("Skipping initial transformer move because SVDQ few-shot layerwise collection "
                   "owns its placement; other pipeline components use the worker device.")
     self.pipe = pipe
+    _restore_output_capture_registry(self.pipe)
     self.pipe.set_progress_bar_config(disable=True)
     transformer_name, transformer = resolve_transformer(self.pipe)
     if transformer is None:
       raise ValueError("The pipeline has no transformer to set up.")
     transformer.eval()
-    par_config = (self.parallelism_config
-                  if not self.parallelism_config._ray_skip_native_parallelism
-                  and self.parallelism_config.backend != ParallelismBackend.NONE else None)
     if self.cache_context_kwargs or par_config is not None or self.quantize_config is not None:
       from ..caching.cache_interface import _enable_cache_impl
       self.pipe = _enable_cache_impl(
@@ -379,6 +428,8 @@ class RayPipelineWorker:
     elif self.parallelism_config.attention_backend not in (None, "native"):
       from ..attention import set_attn_backend
       set_attn_backend(self.pipe, self.parallelism_config.attention_backend)
+    if par_config is not None:
+      place_components(self.pipe)
 
     if self.parallelism_config.ray_use_compile:
       for name, current_transformer in iter_transformer_modules(self.pipe):
@@ -404,6 +455,17 @@ class RayPipelineWorker:
       compile_controlnet(self.pipe)
     if self.parallelism_config.ray_compile_vae:
       compile_vae(self.pipe)
+    if adaln_enabled:
+      import argparse
+      from ..cli.offload import maybe_adaln_host_residency
+
+      args = argparse.Namespace(
+        adaln_host_residency=self.parallelism_config.ray_adaln_host_residency,
+        adaln_online=self.parallelism_config.ray_adaln_online,
+        **self.parallelism_config.ray_adaln_kwargs,
+      )
+      with torch.no_grad():
+        maybe_adaln_host_residency(args, self.pipe)
     return self.device_info()
 
   def load_pipeline_from_pretrained(
@@ -495,17 +557,20 @@ class RayPipelineWorker:
         except AttributeError:
           pass
 
+    if is_modular_pipeline(pipe):
+      raise ValueError("Ray from_pretrained transport does not support ModularPipeline; pass an "
+                       "initialized pipeline through the object store or use ray_transfer_fn.")
     return self.load_pipeline(pipe)
 
   def load_pipeline_with_init_fn(
     self,
-    fn: Callable[[], DiffusionPipeline],
+    fn: Callable[[], Any],
     cache_context_kwargs: dict[str, Any] | None,
     quantize_config: QuantizeConfig | None,
   ) -> dict[str, Any]:
     """Load a pipeline by calling a user-provided initialize function on this actor.
 
-    :param fn: A zero-argument callable that returns a ``DiffusionPipeline`` instance.
+    :param fn: A zero-argument callable that returns a standard or modular pipeline.
     :param cache_context_kwargs: Optional cache context keyword arguments to pass to
       ``_enable_cache_impl`` after the pipeline is created.
     :param quantize_config: Optional quantization configuration to apply.
@@ -513,9 +578,9 @@ class RayPipelineWorker:
     """
 
     pipe = fn()
-    if not isinstance(pipe, DiffusionPipeline):
+    if not is_pipeline(pipe):
       raise TypeError(
-        f"ray_transfer_fn must return a DiffusionPipeline, got {type(pipe).__name__}.")
+        f"ray_transfer_fn must return a standard or modular pipeline, got {type(pipe).__name__}.")
     return self._setup_pipeline(
       pipe,
       preserve_factory_offload=self.parallelism_config.ray_preserve_factory_offload,

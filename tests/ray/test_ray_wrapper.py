@@ -268,6 +268,42 @@ def test_ray_worker_few_shot_layerwise_only_skips_transformer_move(
   vae_move.assert_called_once_with(worker.device)
 
 
+def test_ray_worker_parallelizes_before_component_placement(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  pipe = ToyPipeline(_toy_transformer())
+  pipe.register_modules(vae=torch.nn.Linear(2, 2))
+  monkeypatch.setattr(
+    ToyPipeline,
+    "components",
+    property(lambda self: {
+      "transformer": self.transformer,
+      "vae": self.vae
+    }),
+  )
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_parallel_config()
+  worker.parallelism_config._ray_skip_native_parallelism = False
+  worker.cache_context_kwargs = worker.quantize_config = None
+  with (patch.object(pipe.transformer, "to", wraps=pipe.transformer.to) as
+        transformer_move, patch.object(pipe.vae, "to", wraps=pipe.vae.to) as vae_move):
+
+    def parallelize_first(current_pipe, **kwargs):
+      assert kwargs["parallelism_config"] is worker.parallelism_config
+      transformer_move.assert_not_called()
+      vae_move.assert_not_called()
+      return current_pipe
+
+    with patch("cache_dit.caching.cache_interface._enable_cache_impl",
+               side_effect=parallelize_first):
+      worker.load_pipeline(pipe)
+  transformer_move.assert_called_once_with(worker.device)
+  vae_move.assert_called_once_with(worker.device)
+
+
 def test_ray_worker_applies_attention_without_cache_or_parallelism(
     monkeypatch: pytest.MonkeyPatch) -> None:
   from cache_dit.ray.worker import RayPipelineWorker
@@ -410,6 +446,23 @@ def test_ray_wrapper_pipeline_init_fn_none_pipe() -> None:
   torch.testing.assert_close(result, baseline)
 
 
+def test_ray_wrapper_dispatches_modular_pipeline_to_pipeline_engine(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from diffusers import ModularPipeline
+  from cache_dit.ray import wrapper
+
+  pipe = object.__new__(ModularPipeline)
+  config = _toy_single_worker_config()
+  monkeypatch.setattr(wrapper, "enable_ray_pipeline_parallelism",
+                      lambda *args, **kwargs: "pipeline")
+  monkeypatch.setattr(
+    wrapper,
+    "enable_ray_module_parallelism",
+    lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("wrong engine")),
+  )
+  assert wrapper.enable_ray_parallelism(pipe, config) == "pipeline"
+
+
 def test_ray_wrapper_pipeline_init_fn_none_pipe_rejected_without_fn() -> None:
   config = _toy_parallel_config()
   # ray_transfer_fn is NOT set — pipe=None should be rejected.
@@ -437,6 +490,91 @@ def test_factory_worker_layerwise_placement(preserve: bool) -> None:
     worker.load_pipeline_with_init_fn(lambda: pipe, None, None)
   assert bulk_move.call_args_list == ([] if preserve else [call(worker.device)])
   torch.testing.assert_close(worker.call((hidden_states, ), {}), expected)
+
+
+@pytest.mark.parametrize("mode", ["host", "online"])
+def test_ray_worker_adaln_defers_component_placement(mode: str,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  pipe = ToyPipeline(_toy_transformer())
+  pipe.register_modules(vae=torch.nn.Linear(2, 2))
+  monkeypatch.setattr(
+    ToyPipeline,
+    "components",
+    property(lambda self: {
+      "transformer": self.transformer,
+      "vae": self.vae
+    }),
+  )
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  worker.parallelism_config.ray_adaln_host_residency = mode == "host"
+  worker.parallelism_config.ray_adaln_online = mode == "online"
+  worker.parallelism_config.ray_adaln_kwargs = {"parallel_type": None}
+  worker.cache_context_kwargs = worker.quantize_config = None
+
+  def assert_no_grad(*args):
+    assert not torch.is_grad_enabled()
+    return True
+
+  with (
+      patch.object(pipe.transformer, "to", wraps=pipe.transformer.to) as transformer_move,
+      patch.object(pipe.vae, "to", wraps=pipe.vae.to) as vae_move,
+      patch("cache_dit.cli.offload.maybe_adaln_host_residency", side_effect=assert_no_grad) as
+      apply,
+  ):
+    worker.load_pipeline(pipe)
+  transformer_move.assert_not_called()
+  vae_move.assert_not_called()
+  apply.assert_called_once()
+  args, called_pipe = apply.call_args.args
+  assert called_pipe is pipe
+  assert args.adaln_host_residency is (mode == "host")
+  assert args.adaln_online is (mode == "online")
+  assert args.parallel_type is None
+
+
+def test_ray_worker_rejects_adaln_with_deferred_few_shot_placement() -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  worker = object.__new__(RayPipelineWorker)
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  worker.parallelism_config.ray_adaln_host_residency = True
+  worker.quantize_config = SimpleNamespace(svdq_kwargs={
+    "smooth_strategy": "few_shot",
+    "layerwise_offload": True,
+  })
+  with pytest.raises(ValueError, match="quantization controller must own initial placement"):
+    worker.load_pipeline(ToyPipeline(_toy_transformer()))
+
+
+def test_ray_worker_factory_accepts_initialized_modular_pipeline() -> None:
+  from diffusers import ModularPipeline
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  pipe = object.__new__(ModularPipeline)
+  worker = object.__new__(RayPipelineWorker)
+  worker.parallelism_config = _toy_single_worker_config()
+  with patch.object(worker, "_setup_pipeline", return_value={"rank": 0}) as setup:
+    assert worker.load_pipeline_with_init_fn(lambda: pipe, None, None) == {"rank": 0}
+  setup.assert_called_once_with(pipe, preserve_factory_offload=False)
+
+
+def test_ray_worker_from_pretrained_rejects_modular_pipeline_explicitly() -> None:
+  from diffusers import ModularPipeline
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  pipe = object.__new__(ModularPipeline)
+  loader = SimpleNamespace(from_pretrained=lambda *args, **kwargs: pipe)
+  worker = object.__new__(RayPipelineWorker)
+  with (patch("cache_dit.ray.worker._resolve_class", return_value=loader),
+        pytest.raises(ValueError,
+                      match="from_pretrained transport does not support ModularPipeline")):
+    worker.load_pipeline_from_pretrained("unused", "unused", None, False)
 
 
 def test_ray_wrapper_transformer_init_fn_rejected() -> None:
@@ -491,6 +629,43 @@ def test_ray_wrapper_worker_uses_no_grad_not_inference_mode() -> None:
   torch.testing.assert_close(result, hidden_states + 1.0)
 
   cache_dit.disable_cache(transformer)
+
+
+def test_ray_pipeline_worker_uses_no_grad_not_inference_mode() -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.pipe = ToyPipeline(ToyExecutionContextTransformer())
+  hidden_states = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+  result = worker.call((hidden_states, ), {})
+  torch.testing.assert_close(result, hidden_states + 1.0)
+
+
+def test_ray_worker_restores_output_capture_registry() -> None:
+  from transformers import PretrainedConfig, PreTrainedModel
+  from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
+  from cache_dit.ray.worker import _restore_output_capture_registry
+
+  class ToyPreTrainedModel(PreTrainedModel):
+    _can_record_outputs = {"hidden_states": torch.nn.Linear}
+
+    def __init__(self, config):
+      super().__init__(config)
+      self.linear = torch.nn.Linear(2, 2)
+
+  model = ToyPreTrainedModel(PretrainedConfig())
+  key = str(model.__class__)
+  expected = model._can_record_outputs
+  snapshot = dict(_CAN_RECORD_REGISTRY)
+  try:
+    _CAN_RECORD_REGISTRY.clear()
+    _restore_output_capture_registry(ToyPipeline(model))
+    assert _CAN_RECORD_REGISTRY[key] is expected
+  finally:
+    _CAN_RECORD_REGISTRY.clear()
+    _CAN_RECORD_REGISTRY.update(snapshot)
 
 
 def test_ray_wrapper_defers_cache_hooks_to_workers(monkeypatch: pytest.MonkeyPatch) -> None:

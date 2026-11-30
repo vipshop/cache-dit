@@ -113,7 +113,7 @@ def test_grid_matches_the_timesteps_the_scheduler_hands_to_the_transformer():
   sigmas = [
     1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132, 0.0
   ]
-  scheduler = MiniMaxH3Scheduler()
+  scheduler = MiniMaxH3Scheduler(shift_provided_sigmas=False)
   timesteps = torch.tensor([1.0 - sigma for sigma in sigmas[:-1]], dtype=torch.float32)
   scheduler.set_timesteps(sigmas=torch.cat([1.0 - timesteps, torch.zeros(1)]), device="cpu")
 

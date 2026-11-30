@@ -12,6 +12,7 @@ from cache_dit.cli.optimize import _validate_ray_flags
 from cache_dit.cli.registers import Example, ExampleInputData
 from cache_dit.cli.serve.mapping import RequestMapper
 from cache_dit.cli.serve.protocol import ServeError
+from cache_dit.cli.utils import get_args, maybe_postprocess_args
 from cache_dit.ray.tree import RayGeneratorSpec
 from PIL import Image
 
@@ -75,6 +76,7 @@ def _ray_args(**overrides):
     "sequential_cpu_offload": False,
     "module_layerwise_cpu_offload": False,
     "adaln_host_residency": False,
+    "adaln_online": False,
     "vae_tiling": False,
     "vae_slicing": False,
     "profile": False,
@@ -156,6 +158,25 @@ def test_ray_flag_validation_rejects_unsupported_and_component_noop():
     assert "degree greater than 1" in str(error)
 
 
+def test_ray_cli_branch_forwards_supplied_cache_config_once():
+  parser = get_args(parse=False)
+  args = maybe_postprocess_args(parser.parse_args([]))
+  args.ray_address = None
+  args.ray_runtime_env = None
+  args.ray_transfer_backend = "object_store"
+  cache_config = SimpleNamespace(steps_computation_mask=None)
+  quantize_config = SimpleNamespace()
+  with patch("cache_dit.cli.optimize.enable_cache", return_value="enabled") as enable_cache:
+    assert _maybe_apply_ray_optimization(
+      args,
+      SimpleNamespace(),
+      cache_config=cache_config,
+      quantize_config=quantize_config,
+    ) == "enabled"
+  assert enable_cache.call_args.kwargs["cache_config"] is cache_config
+  assert enable_cache.call_args.kwargs["quantize_config"] is quantize_config
+
+
 def test_ray_config_branch_sets_single_worker_and_actual_steps_lock():
   args = _ray_args(config_path="config.yaml")
   configs = {
@@ -175,6 +196,37 @@ def test_ray_config_branch_sets_single_worker_and_actual_steps_lock():
   )
   enable_cache.assert_called_once()
   assert args._serve_locked_steps == 4
+
+
+@pytest.mark.parametrize("mode", ["host", "online"])
+def test_ray_config_branch_forwards_adaln_options(mode):
+  args = _ray_args(
+    config_path="config.yaml",
+    adaln_host_residency=mode == "host",
+    adaln_online=mode == "online",
+    parallel_type="tp",
+    quantize=True,
+  )
+  configs = {
+    "parallelism_config": SimpleNamespace(use_ray=True),
+    "cache_config": None,
+  }
+  with (patch("cache_dit.cli.optimize.load_configs", return_value=configs),
+        patch("cache_dit.cli.optimize.enable_cache", return_value="enabled")):
+    assert _maybe_apply_ray_optimization(args, SimpleNamespace()) == "enabled"
+  config = configs["parallelism_config"]
+  assert config.ray_adaln_host_residency is (mode == "host")
+  assert config.ray_adaln_online is (mode == "online")
+  assert config.ray_adaln_kwargs["parallel_type"] == "tp"
+  assert config.ray_adaln_kwargs["quantize"] is True
+
+
+def test_ray_adaln_modes_are_mutually_exclusive():
+  with pytest.raises(ValueError, match="mutually exclusive"):
+    _validate_ray_flags(
+      _ray_args(adaln_host_residency=True, adaln_online=True),
+      SimpleNamespace(),
+    )
 
 
 def test_ray_config_branch_rejects_unsupported_flags_before_loading():

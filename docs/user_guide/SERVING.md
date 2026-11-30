@@ -24,13 +24,36 @@ CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.serve \
 
 The positional argument and acceleration flags are the same as `cache_dit.generate`. A local model directory is matched to a registered example by basename; add `--task IE2I` when one checkpoint has both T2I and editing examples. `cache-dit-serve` is the equivalent console entry point. The HTTP listener opens only after model loading, Ray worker initialization, warmup, and any SVDQ few-shot quantization have completed.
 
+T2V and T2VA use the same command. Wan runs with one Ray actor, MiniMax-H3 can stream its AdaLN tables and text encoder on one GPU, and the 4-GPU H3 recipe combines TP2 + Ulysses2 with FP8 GEMM, FP4 attention, FP6 communication and DBCache:
+
+```bash
+# Wan2.1 T2V on one GPU
+CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
+  Wan-AI/Wan2.1-T2V-1.3B-Diffusers --port 8000
+
+# MiniMax-H3 T2VA on one GPU
+CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
+  MiniMaxAI/MiniMax-H3 --adaln-host-residency --port 8000
+
+# MiniMax-H3 on four GPUs (install ffpa-attn for FP4 attention)
+CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve \
+  MiniMaxAI/MiniMax-H3 \
+  --parallel-config 'tp=2,ulysses=2,ulysses_anything=true,text=true' \
+  --quant-communicate-config 'bits=6' \
+  --cache-config 'DBCache,Fn=2,Bn=1,ws=4,rdt=0.4,mcc=4' \
+  --calibrator-config 'taylorseer,order=2' \
+  --quantize-config 'float8_per_row' \
+  --attn-config 'FFPA,bits=4' \
+  --compile --port 8000
+```
+
 Common server flags:
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--host` / `--port` | `127.0.0.1` / `8000` | Listen address |
 | `--served-model-name` | Example name | Model id returned by `/v1/models` |
-| `--output-dir` | `./outputs/serve` | Generated image directory |
+| `--output-dir` | `./outputs/serve` | Generated image and video directory |
 | `--api-key` | `$CACHE_DIT_API_KEY` | Optional bearer token; `/health` remains public |
 | `--max-image-mb` | `20` | Per-upload size limit |
 | `--public-url` | Request base URL | URL prefix used behind a reverse proxy |
@@ -62,12 +85,45 @@ curl -s http://127.0.0.1:8000/v1/images/edits \
 
 `n` must be 1. `response_format` defaults to `b64_json`; `url` returns a local content URL. `output_format` defaults to lossy JPEG at quality 95 to minimize response latency and payload size; pass `output_format="png"` for lossless pixels or `webp` for another compressed format. Responses also report `output_format`, `output_bytes`, `inference_time_s`, and `serialization_time_s` so model execution and response encoding can be measured separately. `seed`, `num_inference_steps`, `guidance_scale`, `true_cfg_scale`, and `negative_prompt` are Cache-Dit extension fields (use `extra_body` with the OpenAI SDK). Request fields override startup CLI defaults, which override example defaults. `stream=true`, `partial_images>0`, `background=transparent`, and task-mismatched requests return an OpenAI-style 400 error. `steps_mask` or a checkpoint-provided fixed `sample_sigmas` locks the native step count.
 
+## OpenAI Videos
+
+T2V and T2VA checkpoints expose asynchronous local jobs through these endpoints:
+
+- `POST /v1/videos`: Accept JSON or the OpenAI multipart form and return a `queued` job immediately.
+- `GET /v1/videos/{id}`: Poll `queued`, `in_progress`, `completed`, or `failed` state. Progress is 0 until completion and 100 after completion; no synthetic per-step percentage is reported.
+- `GET /v1/videos?after=&limit=&order=`: Stable creation-order pagination.
+- `GET /v1/videos/{id}/content?variant=video`: Download the completed MP4.
+- `DELETE /v1/videos/{id}`: Delete terminal jobs and their files. A queued job can be cancelled; a job already executing in Ray returns 409 instead of pretending to stop.
+
+```bash
+curl -s http://127.0.0.1:8000/v1/videos \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"wan2.1_t2v","prompt":"a cat walking in a garden","size":"832x480","seconds":"3","fps":16,"seed":0}'
+
+curl -s http://127.0.0.1:8000/v1/videos/VIDEO_ID
+curl -s http://127.0.0.1:8000/v1/videos/VIDEO_ID/content?variant=video \
+  --output serve-output.mp4
+curl -s -X DELETE http://127.0.0.1:8000/v1/videos/VIDEO_ID
+```
+
+`seconds` and the `num_frames` extension are mutually exclusive. `fps` selects the output cadence unless the pipeline has a fixed native rate. Wan aligns frames down to `4*n+1`; H3 aligns up to `17*n+5`, uses 24 fps and accepts only aligned durations from 5 to 15 seconds. Omitting both duration fields preserves the example default (49 frames for Wan, 124 for H3). Responses always report the actual aligned `num_frames`, `seconds`, `size`, `fps`, output bytes, inference/serialization time and, when present, audio sampling rate. `input_reference`, remix, streaming, thumbnails and spritesheets are rejected explicitly. Missing T2VA audio, missing sampling-rate metadata and audio mux failures mark the job `failed` rather than silently dropping the soundtrack.
+
+The example client uses the OpenAI SDK raw-response create/retrieve methods and `download_content`:
+
+```bash
+python3 examples/serve/video_client.py \
+  --model wan2.1_t2v --prompt 'A cat walking through a sunny garden' \
+  --size 832x480 --seconds 3 --fps 16 --output serve-output.mp4
+```
+
+OpenAI SDK 2.6.1 restricts typed `Video` responses to Sora model ids and four Sora sizes. Raw responses preserve the real Cache-DiT model id and actual dimensions; do not replace them with fake Sora metadata. Job records are process-local and are not restored after a restart. All video endpoints use the same optional bearer authentication as Images.
+
 ## Acceleration support and limits
 
-The driver is a normal uvicorn process; model ranks are Ray actors managed only by `cache_dit.ray`. Requests are serialized with an `asyncio.Lock`. Client disconnects do not cancel an in-flight Ray call; the server waits for it to finish before accepting the next request.
+The driver is a normal uvicorn process; model ranks are Ray actors managed only by `cache_dit.ray`. Inference calls are serialized with an `asyncio.Lock`; CPU encoding can overlap the next inference. Client disconnects do not cancel an in-flight Ray call; the server waits for it to finish before accepting the next request.
 
-Supported: DBCache/calibrators, transformer quantization, attention backends, Ulysses/Ring/TP, TE-P/VAE-P/ControlNet-P, transformer and component compilation, and SVDQ few-shot including its own layerwise offload. Component parallelism must be written with an active degree greater than one, for example `--parallel-config 'tp=2,text=true'`; a modifier by itself is rejected instead of silently doing nothing.
+Supported: DBCache/calibrators, transformer quantization, attention backends, Ulysses/Ring/TP, TE-P/VAE-P/ControlNet-P, transformer and component compilation, SVDQ few-shot including its own layerwise offload, and AdaLN host residency/online plans. Component parallelism must be written with an active degree greater than one, for example `--parallel-config 'tp=2,text=true'`; a modifier by itself is rejected instead of silently doing nothing. Each worker defers component placement to its AdaLN helper after cache/parallelism/quantization/compile instead of moving the full pipeline first. AdaLN cannot be combined with SVDQ few-shot layerwise offload because that quantization controller must own initial placement.
 
-Rejected at startup: CUDA Graph, full-graph compile, forced dynamic compile, max-autotune, disabling repeated-block compile, device-map balance, generic pipeline CPU offload, VAE tiling/slicing, profiler/memory tracking, and text-encoder quantization. By default, each Ray worker creates a generator on its local CUDA device, matching `cache_dit.generate`; `--generator-device cpu` explicitly selects CPU sampling instead. The driver transports only the seed and device policy, not a CUDA generator object. Per-request cache/quantization/parallelism changes, video, request-level LoRA, multi-model routing, multi-replica scaling, and multi-node operation are outside the first version. Per-request cache summaries are not available because cache statistics live in the workers.
+Rejected at startup: CUDA Graph, full-graph compile, forced dynamic compile, max-autotune, disabling repeated-block compile, device-map balance, generic pipeline CPU offload, VAE tiling/slicing, profiler/memory tracking, and text-encoder quantization. By default, each Ray worker creates a generator on its local CUDA device, matching `cache_dit.generate`; `--generator-device cpu` explicitly selects CPU sampling instead. The driver transports only the seed and device policy, not a CUDA generator object. Per-request cache/quantization/parallelism changes, request-level LoRA, multi-model routing, multi-replica scaling, and multi-node operation are outside this version. Per-request cache summaries are not available because cache statistics live in the workers.
 
-Generated files are kept in `--output-dir`. On shutdown, uvicorn closes the Ray engine and kills remaining actors after a bounded wait. No TLS, tenant isolation, rate limiting, or persistent output database is provided; use a reverse proxy if those are required.
+Generated images and `videos/*.mp4` files are kept in `--output-dir`. On shutdown, uvicorn cancels queued video jobs, waits for active inference, closes the Ray engine and kills remaining actors after a bounded wait. No TLS, tenant isolation, rate limiting, or persistent output database is provided; use a reverse proxy if those are required.

@@ -92,6 +92,8 @@ def _build_dbcache_config(args, cache_config, default_num_inference_steps, **kwa
 
 
 def _validate_ray_flags(args, pipe) -> None:
+  if getattr(args, "adaln_host_residency", False) and getattr(args, "adaln_online", False):
+    raise ValueError("--adaln-host-residency and --adaln-online are mutually exclusive.")
   unsupported = [
     (args.cuda_graph, "--cuda-graph"),
     (args.compile_full_graph, "--compile-full-graph"),
@@ -102,7 +104,6 @@ def _validate_ray_flags(args, pipe) -> None:
     (args.cpu_offload, "--cpu-offload"),
     (args.sequential_cpu_offload, "--sequential-cpu-offload"),
     (args.module_layerwise_cpu_offload, "--module-layerwise-cpu-offload"),
-    (args.adaln_host_residency, "--adaln-host-residency"),
     (args.vae_tiling, "--vae-tiling"),
     (args.vae_slicing, "--vae-slicing"),
     (args.profile, "--profile"),
@@ -162,6 +163,37 @@ def _set_ray_steps_lock(args, cache_config) -> None:
     args._serve_locked_steps = len(mask)
 
 
+_ADALN_RAY_ARG_NAMES = (
+  "cpu_offload",
+  "sequential_cpu_offload",
+  "module_layerwise_cpu_offload",
+  "device_map_balance",
+  "parallel_type",
+  "quantize",
+  "cuda_graph",
+  "compile_full_graph",
+  "compile",
+  "layerwise_async_transfer",
+  "layerwise_text_async_transfer",
+  "layerwise_transfer_buckets",
+  "layerwise_text_transfer_buckets",
+  "layerwise_prefetch_limit",
+  "layerwise_text_prefetch_limit",
+  "layerwise_max_copy_streams",
+  "layerwise_text_max_copy_streams",
+  "layerwise_max_inflight_prefetch_bytes",
+  "layerwise_text_max_inflight_prefetch_bytes",
+  "layerwise_persistent_buckets",
+  "layerwise_text_persistent_buckets",
+  "layerwise_persistent_bins",
+  "layerwise_text_persistent_bins",
+)
+
+
+def _ray_adaln_kwargs(args) -> dict:
+  return {name: getattr(args, name, None) for name in _ADALN_RAY_ARG_NAMES}
+
+
 def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
   _validate_ray_flags(args, pipe_or_adapter)
   if args.config_path is not None:
@@ -175,12 +207,17 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     parallelism_config = configs.get("parallelism_config")
     if parallelism_config is None or not parallelism_config.use_ray:
       raise ValueError("Ray serve requires parallelism_config.use_ray=true in --config YAML.")
+    if getattr(args, "adaln_host_residency", False) or getattr(args, "adaln_online", False):
+      parallelism_config.ray_adaln_host_residency = getattr(args, "adaln_host_residency", False)
+      parallelism_config.ray_adaln_online = getattr(args, "adaln_online", False)
+      parallelism_config.ray_adaln_kwargs = _ray_adaln_kwargs(args)
     _set_ray_steps_lock(args, configs.get("cache_config"))
     return enable_cache(pipe_or_adapter, **configs)
 
   default_num_inference_steps = kwargs.pop("default_num_inference_steps", None)
-  cache_config = _build_dbcache_config(args, kwargs.get("cache_config"),
-                                       default_num_inference_steps, **kwargs)
+  supplied_cache_config = kwargs.pop("cache_config", None)
+  cache_config = _build_dbcache_config(args, supplied_cache_config, default_num_inference_steps,
+                                       **kwargs)
   _set_ray_steps_lock(args, cache_config)
   quantize_config = kwargs.get("quantize_config")
   if quantize_config is None and args.quantize:
@@ -217,6 +254,9 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     ray_transfer_backend=args.ray_transfer_backend,
     ray_allow_single_worker=True,
     ray_shutdown_timeout_s=30.0,
+    ray_adaln_host_residency=getattr(args, "adaln_host_residency", False),
+    ray_adaln_online=getattr(args, "adaln_online", False),
+    ray_adaln_kwargs=_ray_adaln_kwargs(args),
   )
   return enable_cache(
     pipe_or_adapter,

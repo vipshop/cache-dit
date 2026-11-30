@@ -10,6 +10,7 @@ from diffusers.models.modeling_utils import ModelMixin
 from ..distributed import ParallelismConfig
 from ..logger import init_logger
 from ..quantization import QuantizeConfig
+from ..utils import is_pipeline
 
 logger = init_logger(__name__)
 
@@ -59,8 +60,8 @@ def enable_ray_parallelism(
     )
     return engine
 
-  # Case 1: DiffusionPipeline
-  if isinstance(pipe_or_adapter, DiffusionPipeline):
+  # Case 1: DiffusionPipeline or ModularPipeline
+  if is_pipeline(pipe_or_adapter):
     return enable_ray_pipeline_parallelism(
       pipe_or_adapter,
       parallelism_config,

@@ -72,6 +72,76 @@ class ImagesResponse(BaseModel):
   serialization_time_s: float
 
 
+class VideoCreateRequest(BaseModel):
+  """Request body for ``POST /v1/videos`` with cache-dit sampling extensions."""
+
+  model_config = ConfigDict(extra="allow")
+
+  model: Optional[str] = None
+  prompt: str
+  seconds: Optional[str | int | float] = None
+  size: Optional[str] = None
+  input_reference: Optional[Any] = None
+  n: int = 1
+  num_frames: Optional[int] = None
+  fps: Optional[float] = None
+  seed: Optional[int] = None
+  num_inference_steps: Optional[int] = None
+  guidance_scale: Optional[float] = None
+  true_cfg_scale: Optional[float] = None
+  negative_prompt: Optional[str] = None
+  stream: Optional[bool] = None
+
+
+class VideoError(BaseModel):
+  """Failure attached to a completed video job."""
+
+  code: str
+  message: str
+
+
+class VideoResponse(BaseModel):
+  """OpenAI-compatible asynchronous video job and cache-dit diagnostics."""
+
+  id: str
+  object: Literal["video"] = "video"
+  model: str
+  status: Literal["queued", "in_progress", "completed", "failed"]
+  progress: int
+  created_at: int
+  completed_at: Optional[int] = None
+  expires_at: Optional[int] = None
+  remixed_from_video_id: Optional[str] = None
+  seconds: str
+  size: str
+  error: Optional[VideoError] = None
+  num_frames: int
+  fps: float
+  seed: int
+  inference_time_s: Optional[float] = None
+  serialization_time_s: Optional[float] = None
+  output_bytes: Optional[int] = None
+  audio_sampling_rate: Optional[int] = None
+
+
+class VideoListResponse(BaseModel):
+  """Stable cursor page of video jobs."""
+
+  object: Literal["list"] = "list"
+  data: list[VideoResponse]
+  first_id: Optional[str] = None
+  last_id: Optional[str] = None
+  has_more: bool
+
+
+class VideoDeleteResponse(BaseModel):
+  """Confirmation that a video record and its local content were deleted."""
+
+  id: str
+  object: Literal["video.deleted"] = "video.deleted"
+  deleted: bool
+
+
 class ErrorDetail(BaseModel):
   """OpenAI error detail."""
 

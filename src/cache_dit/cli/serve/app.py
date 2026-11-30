@@ -1,6 +1,7 @@
 """FastAPI application factory for cache_dit.serve."""
 
 import io
+import json
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -8,10 +9,13 @@ from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image, UnidentifiedImageError
+from pydantic import ValidationError
+from starlette.background import BackgroundTask
 
 from ...logger import init_logger
 from .engine import ServeEngine
-from .protocol import ImageGenerationRequest, ServeError, error_response
+from .protocol import ImageGenerationRequest, ServeError, VideoCreateRequest, error_response
+from .video import VideoJobManager
 
 logger = init_logger(__name__)
 
@@ -29,16 +33,19 @@ def create_app(example, args) -> FastAPI:
     output_dir=args.output_dir,
     public_url=args.public_url,
   )
+  videos = VideoJobManager(engine)
 
   @asynccontextmanager
   async def lifespan(_app: FastAPI):
     yield
     import asyncio
 
+    await videos.close()
     await asyncio.to_thread(engine.close)
 
-  app = FastAPI(title="cache-dit OpenAI-compatible image server", lifespan=lifespan)
+  app = FastAPI(title="cache-dit OpenAI-compatible media server", lifespan=lifespan)
   app.state.engine = engine
+  app.state.videos = videos
 
   @app.exception_handler(ServeError)
   async def handle_serve_error(_request: Request, error: ServeError):
@@ -79,6 +86,71 @@ def create_app(example, args) -> FastAPI:
     if model_id != models["data"][0]["id"]:
       raise ServeError(404, f"Unknown model {model_id!r}.", code="not_found")
     return models["data"][0]
+
+  async def parse_video_request(request: Request) -> dict:
+    content_type = request.headers.get("content-type", "")
+    if content_type.startswith("application/json"):
+      try:
+        raw = await request.json()
+      except json.JSONDecodeError as exc:
+        raise ServeError(400, "Malformed JSON request body.", code="invalid_json") from exc
+    elif content_type.startswith("multipart/form-data"):
+      form = await request.form()
+      if "input_reference" in form:
+        raise ServeError(400,
+                         "input_reference is not supported by this T2V/T2VA server.",
+                         param="input_reference",
+                         code="unsupported_value")
+      raw = dict(form)
+    else:
+      raise ServeError(400,
+                       "Videos create requires JSON or multipart/form-data.",
+                       code="invalid_content_type")
+    try:
+      return VideoCreateRequest.model_validate(raw).model_dump()
+    except ValidationError as exc:
+      raise ServeError(422, str(exc), code="validation_error") from exc
+
+  @app.post("/v1/videos")
+  async def create_video(request: Request):
+    authorize(request)
+    return videos.create(await parse_video_request(request))
+
+  @app.get("/v1/videos")
+  async def list_videos(
+    request: Request,
+    after: Optional[str] = None,
+    limit: int = 20,
+    order: str = "desc",
+  ):
+    authorize(request)
+    return videos.list(after=after, limit=limit, order=order)
+
+  @app.get("/v1/videos/{video_id}")
+  async def retrieve_video(video_id: str, request: Request):
+    authorize(request)
+    return videos.retrieve(video_id)
+
+  @app.get("/v1/videos/{video_id}/content")
+  async def video_content(video_id: str, request: Request, variant: Optional[str] = None):
+    authorize(request)
+    job = videos.acquire_content(video_id, variant=variant)
+    return FileResponse(
+      job.path,
+      media_type="video/mp4",
+      filename=job.path.name,
+      background=BackgroundTask(videos.release_content, job),
+    )
+
+  @app.delete("/v1/videos/{video_id}")
+  async def delete_video(video_id: str, request: Request):
+    authorize(request)
+    return await videos.delete(video_id)
+
+  @app.post("/v1/videos/{video_id}/remix")
+  async def remix_video(video_id: str, request: Request):
+    authorize(request)
+    raise ServeError(400, "Video remix is not supported.", code="unsupported_value")
 
   @app.post("/v1/images/generations")
   async def generations(payload: ImageGenerationRequest, request: Request):

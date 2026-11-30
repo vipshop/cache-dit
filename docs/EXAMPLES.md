@@ -172,9 +172,57 @@ lossless pixels are required. `response_format="url"` skips base64 entirely; `ou
 `inference_time_s`, and `serialization_time_s` expose the response cost separately from inference.
 
 The serve command accepts the same model selector and acceleration flags as generate. It is a
-single-model, bs=1 local debugging server with `/v1/images/generations`, `/v1/images/edits`,
-`/v1/models`, and `/health`; see [Serving Deployment](https://cache-dit.readthedocs.io/en/latest/user_guide/SERVING/)
-for multipart edits, multi-GPU Ray workers, supported optimizations, and limits.
+single-model, bs=1 local debugging server with Images, Videos, `/v1/models`, and `/health`; see
+[Serving Deployment](https://cache-dit.readthedocs.io/en/latest/user_guide/SERVING/) for multipart
+edits, multi-GPU Ray workers, supported optimizations, and limits.
+
+### OpenAI Videos
+
+Start Wan on one GPU, H3 with single-GPU AdaLN residency, or H3 with the full 4-GPU recipe:
+
+```bash
+# Wan2.1 T2V, one GPU
+CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
+  Wan-AI/Wan2.1-T2V-1.3B-Diffusers --port 8000
+
+# MiniMax-H3 T2VA, one GPU
+CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
+  MiniMaxAI/MiniMax-H3 --adaln-host-residency --port 8000
+
+# MiniMax-H3 T2VA, four GPUs: TP2 + Ulysses2 + FP6 comm + FP8 GEMM + FP4 attn + cache + compile
+CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve \
+  MiniMaxAI/MiniMax-H3 \
+  --parallel-config 'tp=2,ulysses=2,ulysses_anything=true,text=true' \
+  --quant-communicate-config 'bits=6' \
+  --cache-config 'DBCache,Fn=2,Bn=1,ws=4,rdt=0.4,mcc=4' \
+  --calibrator-config 'taylorseer,order=2' \
+  --quantize-config 'float8_per_row' \
+  --attn-config 'FFPA,bits=4' \
+  --compile --port 8000
+```
+
+Create, poll and download with the raw-response client, or call the same endpoints with curl:
+
+```bash
+python3 examples/serve/video_client.py \
+  --model wan2.1_t2v --prompt 'A cat walking through a sunny garden' \
+  --size 832x480 --seconds 3 --fps 16 --output outputs/serve-video.mp4
+
+curl -s http://127.0.0.1:8000/v1/videos \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"wan2.1_t2v","prompt":"a cat walking in a garden","seconds":"3","fps":16}'
+curl -s http://127.0.0.1:8000/v1/videos/VIDEO_ID
+curl -s http://127.0.0.1:8000/v1/videos/VIDEO_ID/content?variant=video \
+  --output outputs/serve-video.mp4
+```
+
+Jobs transition through `queued`, `in_progress`, and `completed` or `failed`. `seconds` and
+`num_frames` are mutually exclusive; omitting both preserves the example default. H3 uses 24 fps,
+aligns to `17*n+5` frames and accepts 5–15 second aligned durations. The response reports actual
+output metadata. SDK 2.6.1 typed `Video` only accepts Sora ids/sizes, so real Cache-DiT models use
+raw responses rather than fabricated Sora metadata. Jobs and files are local to one server process;
+queued deletion is supported, running deletion returns 409, and shutdown waits for active inference.
+T2VA jobs fail if the required soundtrack or its sampling-rate metadata is missing or cannot be muxed.
 
 ## Discover more
 

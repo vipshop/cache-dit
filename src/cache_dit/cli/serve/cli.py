@@ -65,8 +65,9 @@ def entrypoint() -> None:
     return
   if args.example is None:
     raise ValueError("Specify an example name or model path. Use `python -m cache_dit.serve list`.")
-  if ExampleRegister.get_task(args.example) not in (ExampleType.T2I, ExampleType.IE2I):
-    raise ValueError("cache_dit.serve currently supports only T2I/IE2I examples.")
+  supported_tasks = (ExampleType.T2I, ExampleType.IE2I, ExampleType.T2V, ExampleType.T2VA)
+  if ExampleRegister.get_task(args.example) not in supported_tasks:
+    raise ValueError("cache_dit.serve currently supports only T2I/IE2I/T2V/T2VA examples.")
 
   args.init_distributed = False
   example = ExampleRegister.get_example(args, args.example)

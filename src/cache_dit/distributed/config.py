@@ -104,6 +104,11 @@ class ParallelismConfig:
   ray_transfer_fn: Optional[Any] = None
   # The factory must place the non-offloaded state of each preserved component.
   ray_preserve_factory_offload: bool = dataclasses.field(default=False, kw_only=True)
+  # Install AdaLN host residency or online plans after worker-local optimization. The kwargs contain
+  # only serializable CLI values needed by the shared offload helper, never modules or CUDA objects.
+  ray_adaln_host_residency: bool = False
+  ray_adaln_online: bool = False
+  ray_adaln_kwargs: Dict[str, Any] = dataclasses.field(default_factory=dict)
   # Internal test hook: skip cache-dit native parallel planner inside Ray workers.
   _ray_skip_native_parallelism: bool = False
 

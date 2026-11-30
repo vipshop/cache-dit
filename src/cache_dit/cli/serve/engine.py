@@ -6,6 +6,7 @@ from typing import Any, Optional
 
 from PIL import Image
 
+from ..registers import ExampleType
 from .mapping import RequestMapper
 from .protocol import ImagesResponse, ServeError
 from .store import OutputStore
@@ -73,10 +74,20 @@ class ServeEngine:
       }],
     }
 
-  def _infer(self, kwargs: dict[str, Any], seed: int) -> tuple[Image.Image, float]:
+  def infer_output(self, kwargs: dict[str, Any], seed: int) -> tuple[Any, float]:
+    """Run inference and parse its output through the owning Example.
+
+    :param kwargs: Mapped pipeline inputs.
+    :param seed: Per-request generator seed.
+    :returns: Parsed ``ExampleOutputData`` and elapsed inference seconds.
+    """
     started = time.perf_counter()
     output = self.example.infer(kwargs, seed=seed)
-    image = self.example.images_from_output(output)
+    return self.example.output_from_output(output), time.perf_counter() - started
+
+  def _infer(self, kwargs: dict[str, Any], seed: int) -> tuple[Image.Image, float]:
+    output_data, elapsed = self.infer_output(kwargs, seed)
+    image = output_data.image
     if isinstance(image, (list, tuple)):
       image = image[0]
     if not isinstance(image, Image.Image):
@@ -84,7 +95,7 @@ class ServeEngine:
                        f"The pipeline returned no PIL image: {type(image).__name__}.",
                        error_type="server_error",
                        code="inference_failed")
-    return image, time.perf_counter() - started
+    return image, elapsed
 
   async def run(
     self,
@@ -107,6 +118,10 @@ class ServeEngine:
                        "The inference engine is closed.",
                        error_type="server_error",
                        code="engine_closed")
+    if self.mapper.task not in (ExampleType.T2I, ExampleType.IE2I):
+      raise ServeError(400,
+                       f"{self.mapper.task.name} is not an image-generation task.",
+                       code="unsupported_task")
     kwargs, seed, size = self.mapper.map(data, images=images, mask=mask)
     async with self._lock:
       task = asyncio.create_task(asyncio.to_thread(self._infer, kwargs, seed))
