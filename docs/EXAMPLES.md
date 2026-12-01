@@ -240,5 +240,6 @@ Feature guides: [cache](https://cache-dit.readthedocs.io/en/latest/user_guide/DB
 [quantization](https://cache-dit.readthedocs.io/en/latest/user_guide/QUANTIZATION/),
 [attention](https://cache-dit.readthedocs.io/en/latest/user_guide/ATTENTION/),
 [parallelism](https://cache-dit.readthedocs.io/en/latest/user_guide/CONTEXT_PARALLEL/),
-[CPU offload](https://cache-dit.readthedocs.io/en/latest/user_guide/OFFLOAD/) and
-[compile](https://cache-dit.readthedocs.io/en/latest/user_guide/COMPILE/).
+[CPU offload](https://cache-dit.readthedocs.io/en/latest/user_guide/OFFLOAD/),
+[compile](https://cache-dit.readthedocs.io/en/latest/user_guide/COMPILE/) and
+[serving](https://cache-dit.readthedocs.io/en/latest/user_guide/SERVING/).
