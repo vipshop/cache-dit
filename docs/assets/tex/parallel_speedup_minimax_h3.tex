@@ -21,8 +21,8 @@
 
 \begin{document}
 \begin{tikzpicture}[x=1cm, y=1cm]
-  \path[use as bounding box] (-1.97,-0.02) rectangle (16.25,2.08);
-  \fill[bg, rounded corners=0.30cm] (-1.95,0) rectangle (16.22,2.06);
+  \path[use as bounding box] (-2.62,-0.02) rectangle (16.25,2.08);
+  \fill[bg, rounded corners=0.30cm] (-2.60,0) rectangle (16.22,2.06);
 
   \draw[axisline, line width=0.6pt] (0,1.95) -- (0,0.24);
 
@@ -31,13 +31,13 @@
   \fill[barblue] (0,0.43) rectangle (1.223538,0.76);
 
   \node[anchor=east, text=ink] at (-0.32,1.615) {\fontsize{8.6}{9}\selectfont\bfseries 1 GPU};
-  \node[anchor=east, text=muted] at (-0.32,1.34) {\fontsize{6.2}{7}\selectfont AdaLN};
+  \node[anchor=east, text=muted] at (-0.32,1.34) {\fontsize{5.0}{7}\selectfont AdaLN offload (BF16)};
 
   \node[anchor=east, text=accent] at (-0.32,1.105) {\fontsize{8.6}{9}\selectfont\bfseries 4 GPUs};
-  \node[anchor=east, text=muted] at (-0.32,0.85) {\fontsize{6.2}{7}\selectfont No FP6};
+  \node[anchor=east, text=muted] at (-0.32,0.85) {\fontsize{5.0}{7}\selectfont No FP6 comm};
 
   \node[anchor=east, text=accent] at (-0.32,0.595) {\fontsize{8.6}{9}\selectfont\bfseries 4 GPUs};
-  \node[anchor=east, text=muted] at (-0.32,0.34) {\fontsize{6.2}{7}\selectfont FP6};
+  \node[anchor=east, text=muted] at (-0.32,0.34) {\fontsize{5.0}{7}\selectfont FP6 comm};
 
   \node[anchor=east, text=ink, inner sep=0pt] at (15.95,1.615) {\fontsize{9}{9}\selectfont\bfseries 1027.63\,\textcolor{muted}{\mdseries\fontsize{6.2}{7}\selectfont s}};
   \node[anchor=west, text=accent, inner sep=0pt] at (1.42,1.105) {\fontsize{9}{9}\selectfont\bfseries 95.87\,\textcolor{accent!70}{\mdseries\fontsize{6.2}{7}\selectfont s}};
