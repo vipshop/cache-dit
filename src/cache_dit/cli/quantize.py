@@ -10,6 +10,7 @@ from ..caching import BlockAdapter
 from ..logger import init_logger
 from ..quantization import quantize, QuantizeConfig
 from ..quantization.backend import QuantizeBackend
+from ..quantization.components import quantize_text_encoder
 from ..quantization.config import DEFAULT_EXCLUDE_LAYERS
 from ..quantization.config import _resolve_svdq_kwargs
 from ..quantization.config import TEXT_ENCODER_QUANT_TYPES
@@ -24,12 +25,13 @@ from ..utils import declare_repeated_blocks
 from ..utils import iter_transformer_modules
 from ..utils import resolve_transformer
 from .params import (
+  normalize_quantize_params,
   parse_param_pairs,
   resolve_param_pairs,
   QUANTIZE_PARAM_SPECS,
   SVDQ_PARAM_SPECS,
 )
-from .parallel import get_rank_device, get_text_encoder_from_pipe
+from .parallel import get_rank_device
 
 logger = init_logger(__name__)
 
@@ -46,24 +48,26 @@ def parse_quant_communicate_params(value: str) -> Optional[Dict[str, str]]:
 
 
 def _base_svdq_kwargs(args) -> Dict[str, Any]:
-  """SVDQ kwargs inherited from the generic `--layerwise-*` flags and the CLI defaults."""
+  """Build SVDQ kwargs, including the unified SVDQ offload mode options."""
 
+  offload = getattr(args, "offload_fields", None) or {}
+  svdq_offload = offload.get("type") == "svdq"
   return {
     "smooth_strategy": "identity",
     "calibrate_precision": "low",
     "runtime_kernel": None,
     "lora_layout": None,
     "quantize_device": "cuda",
-    "offload_quantized_layers_to_cpu": False,
-    "layerwise_offload": False,
-    "async_transfer": args.layerwise_async_transfer,
-    "transfer_buckets": args.layerwise_transfer_buckets,
-    "prefetch_limit": args.layerwise_prefetch_limit,
-    "max_copy_streams": args.layerwise_max_copy_streams,
-    "max_inflight_prefetch_bytes": args.layerwise_max_inflight_prefetch_bytes,
-    "persistent_buckets": args.layerwise_persistent_buckets,
-    "persistent_bins": args.layerwise_persistent_bins,
-    "defer_move_to_execution_device": False,
+    "offload_quantized_layers_to_cpu": offload.get("offload_quantized_layers_to_cpu", False),
+    "layerwise_offload": svdq_offload,
+    "async_transfer": offload.get("async_transfer", True),
+    "transfer_buckets": offload.get("transfer_buckets", 4),
+    "prefetch_limit": offload.get("prefetch_limit", False),
+    "max_copy_streams": offload.get("max_copy_streams"),
+    "max_inflight_prefetch_bytes": offload.get("max_inflight_prefetch_bytes"),
+    "persistent_buckets": offload.get("persistent_buckets", 0),
+    "persistent_bins": offload.get("persistent_bins", 1),
+    "defer_move_to_execution_device": offload.get("defer_move_to_execution_device", False),
     "few_shot_steps": 1,
     "few_shot_relax_factor": 1.5,
     "few_shot_relax_top_ratio": 0.25,
@@ -83,7 +87,7 @@ def _derive_cli_svdq_kwargs(kwargs: Dict[str, Any], args, explicit: set) -> None
   :param explicit: Keys the user passed on the command line.
   """
 
-  if kwargs["layerwise_offload"]:
+  if kwargs["layerwise_offload"] and "offload_quantized_layers_to_cpu" not in explicit:
     kwargs["offload_quantized_layers_to_cpu"] = True
   few_shot = kwargs["smooth_strategy"] == "few_shot"
   if "few_shot_auto_compile" not in explicit and few_shot and args.compile:
@@ -103,6 +107,7 @@ def _resolve_cli_quantization(args) -> None:
   programmatically.
   """
 
+  args.quantize_params = normalize_quantize_params(args.quantize_params)
   fields = resolve_param_pairs(args.quantize_params, QUANTIZE_PARAM_SPECS, "--quantize-params")
 
   # `text_encoder` on its own only quantizes the text encoder.
@@ -122,6 +127,8 @@ def _resolve_cli_quantization(args) -> None:
   args.quantize_fields = fields
 
   is_svdq = args.quantize_type is not None and args.quantize_type.startswith("svdq")
+  if getattr(args, "offload_type", None) == "svdq" and not is_svdq:
+    raise ValueError("--offload-params type=svdq requires an svdq_* transformer quant_type.")
   raw_svdq = args.svdq_params or {}
   if raw_svdq and not is_svdq:
     raise ValueError(f"--svdq-params requires an svdq_* quant_type, got {args.quantize_type!r}.")
@@ -129,7 +136,8 @@ def _resolve_cli_quantization(args) -> None:
   if is_svdq:
     kwargs = _base_svdq_kwargs(args)
     kwargs.update(resolve_param_pairs(raw_svdq, SVDQ_PARAM_SPECS, "--svdq-params"))
-    _derive_cli_svdq_kwargs(kwargs, args, set(raw_svdq))
+    explicit = set(raw_svdq) | set(getattr(args, "offload_fields", None) or {})
+    _derive_cli_svdq_kwargs(kwargs, args, explicit)
     # Fail on a bad value here rather than after the model has been loaded.
     _resolve_svdq_kwargs(kwargs)
   args.svdq_kwargs = kwargs
@@ -284,44 +292,23 @@ def maybe_quantize_text_encoder(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
 ) -> DiffusionPipeline | BlockAdapter:
-  # Quantize text encoder by default if quantize_text_encoder is enabled
   text_encoder_type = _quantize_fields(args).get("text_encoder")
-  if text_encoder_type is not None:
-    if text_encoder_type in ("bitsandbytes_4bit", "bnb_4bit"):
-      logger.debug("bitsandbytes_4bit quantization should be handled by"
-                   " PipelineQuantizationConfig in from_pretrained.")
-      return pipe_or_adapter
-
-    if isinstance(pipe_or_adapter, BlockAdapter):
-      pipe = pipe_or_adapter.pipe
-      assert pipe is not None, "Please quantize text encoder manually if pipe is None."
-    else:
-      pipe = pipe_or_adapter
-
-    text_encoder, name = get_text_encoder_from_pipe(pipe)
-    if text_encoder is not None:
-      text_encoder_cls_name = text_encoder.__class__.__name__
-      if isinstance(text_encoder, torch.nn.Module):
-        logger.info(f"Quantizing text encoder module: {name}:{text_encoder_cls_name} to"
-                    f" {text_encoder_type} ...")
-        text_encoder = quantize(
-          text_encoder,
-          quantize_config=build_quantize_config(
-            args,
-            quant_type=text_encoder_type,
-            svdq_kwargs=None,
-            fp8_fused_mlp=False,
-            fp4_fused_mlp=False,
-            exclude_layers=list(DEFAULT_EXCLUDE_LAYERS),
-          ),
-        )
-        setattr(pipe, name, text_encoder)
-      else:
-        logger.warning(f"Cannot quantize text encoder module: {name}:{text_encoder_cls_name} Not a"
-                       " torch.nn.Module.")
-    else:
-      logger.warning("quantize is set but no text encoder found in the pipeline.")
-  return pipe_or_adapter
+  if text_encoder_type is None:
+    return pipe_or_adapter
+  if text_encoder_type in ("bitsandbytes_4bit", "bnb_4bit"):
+    logger.debug("bitsandbytes_4bit quantization is handled by PipelineQuantizationConfig.")
+    return pipe_or_adapter
+  return quantize_text_encoder(
+    pipe_or_adapter,
+    build_quantize_config(
+      args,
+      quant_type=text_encoder_type,
+      svdq_kwargs=None,
+      fp8_fused_mlp=False,
+      fp4_fused_mlp=False,
+      exclude_layers=list(DEFAULT_EXCLUDE_LAYERS),
+    ),
+  )
 
 
 def pipe_quant_bnb_4bit_config(

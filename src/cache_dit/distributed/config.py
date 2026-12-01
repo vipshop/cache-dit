@@ -86,6 +86,13 @@ class ParallelismConfig:
   ray_compile_text_encoder: bool = False
   ray_compile_controlnet: bool = False
   ray_compile_vae: bool = False
+  # Serializable component options applied inside each Ray pipeline worker.
+  ray_vae_compile_kwargs: Dict[str, Any] = dataclasses.field(default_factory=dict)
+  ray_text_encoder_quantize_config: Optional[Any] = None
+  ray_offload_type: Optional[str] = None
+  ray_offload_kwargs: Dict[str, Any] = dataclasses.field(default_factory=dict)
+  ray_vae_tiling: bool = False
+  ray_vae_slicing: bool = False
   # ray_allow_single_worker (`bool`, *optional*):
   #   Whether the pipeline-level Ray engine may own exactly one actor. Defaults to False to
   #   preserve the existing multi-worker requirement; serving enables it explicitly.

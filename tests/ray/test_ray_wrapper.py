@@ -320,6 +320,118 @@ def test_ray_worker_applies_attention_without_cache_or_parallelism(
   set_backend.assert_called_once_with(pipe, "ffpa_fp8")
 
 
+def test_ray_worker_applies_text_encoder_quantization_inside_worker(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  pipe = ToyPipeline(_toy_transformer())
+  pipe.register_modules(text_encoder=torch.nn.Linear(2, 2))
+  monkeypatch.setattr(
+    ToyPipeline,
+    "components",
+    property(lambda self: {
+      "transformer": self.transformer,
+      "text_encoder": self.text_encoder
+    }),
+  )
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  quantize_config = SimpleNamespace(quant_type="int8")
+  worker.parallelism_config.ray_text_encoder_quantize_config = quantize_config
+  worker.cache_context_kwargs = worker.quantize_config = None
+
+  with patch("cache_dit.quantization.components.quantize_text_encoder") as apply:
+    worker.load_pipeline(pipe)
+  apply.assert_called_once_with(pipe, quantize_config)
+
+
+@pytest.mark.parametrize("offload_type", ["cpu_offload", "sequential_cpu_offload", "layerwise"])
+def test_ray_worker_offload_owns_component_placement_and_vae_extras(
+    offload_type: str, monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  pipe = ToyPipeline(_toy_transformer())
+  pipe.register_modules(vae=torch.nn.Linear(2, 2))
+  monkeypatch.setattr(
+    ToyPipeline,
+    "components",
+    property(lambda self: {
+      "transformer": self.transformer,
+      "vae": self.vae
+    }),
+  )
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  worker.parallelism_config.ray_offload_type = offload_type
+  worker.parallelism_config.ray_offload_kwargs = {
+    "cpu_offload": offload_type == "cpu_offload",
+    "sequential_cpu_offload": offload_type == "sequential_cpu_offload",
+    "module_layerwise_cpu_offload": offload_type == "layerwise",
+  }
+  worker.parallelism_config.ray_vae_tiling = True
+  worker.parallelism_config.ray_vae_slicing = True
+  worker.cache_context_kwargs = worker.quantize_config = None
+
+  with (
+      patch.object(pipe.transformer, "to", wraps=pipe.transformer.to) as transformer_move,
+      patch.object(pipe.vae, "to", wraps=pipe.vae.to) as vae_move,
+      patch("cache_dit.offload.components.maybe_vae_tiling_or_slicing") as vae_extras,
+      patch("cache_dit.offload.components.maybe_cpu_offload") as diffusers_offload,
+      patch("cache_dit.offload.components.maybe_generic_module_offload") as generic_offload,
+  ):
+    worker.load_pipeline(pipe)
+
+  transformer_move.assert_not_called()
+  vae_move.assert_not_called()
+  vae_extras.assert_called_once()
+  args = vae_extras.call_args.args[0]
+  assert args.vae_tiling and args.vae_slicing
+  assert args.cpu_offload is (offload_type == "cpu_offload")
+  assert args.sequential_cpu_offload is (offload_type == "sequential_cpu_offload")
+  assert args.module_layerwise_cpu_offload is (offload_type == "layerwise")
+  diffusers_offload.assert_called_once_with(args, pipe)
+  generic_offload.assert_called_once_with(args, pipe)
+
+
+def test_ray_worker_forwards_vae_compile_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  pipe = ToyPipeline(_toy_transformer())
+  pipe.register_modules(vae=torch.nn.Linear(2, 2))
+  monkeypatch.setattr(
+    ToyPipeline,
+    "components",
+    property(lambda self: {
+      "transformer": self.transformer,
+      "vae": self.vae
+    }),
+  )
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  worker.parallelism_config.ray_compile_vae = True
+  worker.parallelism_config.ray_vae_compile_kwargs = {
+    "mode": "reduce-overhead",
+    "options": {
+      "triton.cudagraphs": False
+    },
+  }
+  worker.cache_context_kwargs = worker.quantize_config = None
+
+  with patch("cache_dit.compile.components.compile_vae") as compile_vae:
+    worker.load_pipeline(pipe)
+  compile_vae.assert_called_once_with(
+    pipe,
+    mode="reduce-overhead",
+    options={"triton.cudagraphs": False},
+  )
+
+
 def test_ray_engine_shutdown_cleans_up_after_actor_error() -> None:
   from cache_dit.ray.engine import RayPipelineEngine
 
@@ -523,8 +635,8 @@ def test_ray_worker_adaln_defers_component_placement(mode: str,
   with (
       patch.object(pipe.transformer, "to", wraps=pipe.transformer.to) as transformer_move,
       patch.object(pipe.vae, "to", wraps=pipe.vae.to) as vae_move,
-      patch("cache_dit.cli.offload.maybe_adaln_host_residency", side_effect=assert_no_grad) as
-      apply,
+      patch("cache_dit.offload.components.maybe_adaln_host_residency", side_effect=assert_no_grad)
+      as apply,
   ):
     worker.load_pipeline(pipe)
   transformer_move.assert_not_called()

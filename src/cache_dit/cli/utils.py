@@ -187,7 +187,7 @@ _LAZY_EXPORTS = {
   "_apply_attn_params": "attention",
   "_compile_mode": "compile",
   "_compile_options": "compile",
-  "_force_compile_dynamic": "compile",
+  "_resolve_compile_dynamic": "compile",
   "_compile_transformer_module": "compile",
   "_register_deferred_few_shot_compile_callback": "compile",
   "_should_defer_few_shot_compile": "compile",

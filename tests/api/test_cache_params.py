@@ -85,11 +85,9 @@ def test_sea_and_soft_extras():
   assert (args.seacache_power_exp, args.softcache_tau, args.softcache_jf_max) == (3.0, 0.4, 6.0)
 
 
-def test_db_cache_conflict_with_config_path_is_allowed():
-  """Only the SeaCache options conflict with a YAML config, as before."""
-
-  args = resolve(["--cache-params", "rdt=0.2", "--config-path", "some.yaml"])
-  assert (args.cache, args.residual_diff_threshold) == (True, 0.2)
+def test_config_path_flag_is_removed():
+  with pytest.raises(SystemExit):
+    parser.parse_args(["--cache-params", "rdt=0.2", "--config-path", "some.yaml"])
 
 
 def test_postprocess_is_idempotent():
@@ -120,8 +118,6 @@ def test_argparse_rejects_a_bad_selector(argv):
   (["--cache-params", "type=SoftCache,softcache_tau=0"], "must be positive"),
   (["--cache-params", "seacache_feature_shape=8x8"], "requires a SeaCache"),
   (["--cache-params", "type=SeaCache,seacache_feature_shape=0x8"], "positive"),
-  (["--cache-params", "type=SeaCache", "--config-path", "some.yaml"
-    ], "cannot be combined with --config-path"),
 ])
 def test_invalid_options_are_rejected(argv, match):
   """Bad values fail before the model is loaded."""

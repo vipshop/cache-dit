@@ -1,6 +1,7 @@
 import gc
 import time
 import torch
+import torch.distributed as dist
 import builtins as __builtin__
 import contextlib
 import functools
@@ -418,6 +419,20 @@ def parse_extra_modules(
     else:
       logger.warning(f"Extra module name {module_or_name} not found in the pipeline.")
   return parsed_extra_modules
+
+
+def get_rank_device():
+  """Return the current distributed rank and its execution device.
+
+  :returns:`(rank, device)` for the active platform, falling back to CPU.
+  """
+  available = current_platform.is_accelerator_available()
+  device_type = current_platform.device_type
+  if dist.is_initialized():
+    rank = dist.get_rank()
+    device = torch.device(device_type, rank % current_platform.device_count())
+    return rank, device
+  return 0, torch.device(device_type if available else "cpu")
 
 
 # Some others trival utils for logging and cache management, e.g.,

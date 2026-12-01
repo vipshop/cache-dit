@@ -105,12 +105,14 @@ def compile_vae(
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
   *,
   mode: Optional[str] = None,
+  dynamic: Optional[bool] = False,
   options: Optional[Dict[str, Any]] = None,
 ) -> DiffusionPipeline | BlockAdapter:
   """Compile the VAE encoder and decoder when present.
 
   :param pipe_or_adapter: Pipeline or block adapter owning the VAE.
   :param mode: Optional ``torch.compile`` mode.
+  :param dynamic: Optional ``torch.compile`` dynamic-shape setting. VAEs default to static graphs.
   :param options: Optional ``torch.compile`` options.
   :returns: The input pipeline or adapter.
   """
@@ -130,14 +132,14 @@ def compile_vae(
   if hasattr(vae, "encoder"):
     if isinstance(vae.encoder, torch.nn.Module):
       logger.info("Compiling VAE encoder module: %s.encoder ...", vae.__class__.__name__)
-      vae.encoder = torch.compile(vae.encoder, mode=mode, options=options)
+      vae.encoder = torch.compile(vae.encoder, mode=mode, dynamic=dynamic, options=options)
     else:
       logger.warning("Cannot compile VAE encoder %s.encoder: not a torch.nn.Module.",
                      vae.__class__.__name__)
   if hasattr(vae, "decoder"):
     if isinstance(vae.decoder, torch.nn.Module):
       logger.info("Compiling VAE decoder module: %s.decoder ...", vae.__class__.__name__)
-      vae.decoder = torch.compile(vae.decoder, mode=mode, options=options)
+      vae.decoder = torch.compile(vae.decoder, mode=mode, dynamic=dynamic, options=options)
     else:
       logger.warning("Cannot compile VAE decoder %s.decoder: not a torch.nn.Module.",
                      vae.__class__.__name__)

@@ -157,14 +157,13 @@ class TestSVDQPadding:
     validate_linear_geometry(3360, 3360, rank=32, precision="nvfp4")
     validate_linear_geometry(320, 640, rank=0, precision="int4")
 
-  def test_validate_linear_geometry_still_rejects_bad_group_size(self):
-    """validate_linear_geometry still rejects in_features not divisible by group_size."""
-    with pytest.raises(ValueError, match="in_features divisible by 16"):
-      validate_linear_geometry(15, 128, rank=0, precision="nvfp4")
+  def test_validate_linear_geometry_allows_non_group_multiple(self):
+    """The padding runtime accepts widths that are not a multiple of the group size."""
+    validate_linear_geometry(15, 128, rank=0, precision="nvfp4")
 
   def test_validate_linear_geometry_still_rejects_bad_rank(self):
-    """validate_linear_geometry still rejects rank not divisible by 16."""
-    with pytest.raises(ValueError, match="multiple of 16"):
+    """validate_linear_geometry still rejects a rank outside the runtime schedule."""
+    with pytest.raises(ValueError, match="requires rank"):
       validate_linear_geometry(128, 128, rank=5, precision="nvfp4")
 
   def test_svdq_linear_repr_shows_logical_dims(self):
@@ -256,7 +255,6 @@ class TestSVDQPaddingINT4:
     validate_linear_geometry(320, 640, rank=0, precision="int4")
     validate_linear_geometry(192, 384, rank=16, precision="int4")
 
-  def test_int4_validate_geometry_rejects_non_64_multiple(self):
-    """INT4 validate_linear_geometry still rejects in_features not divisible by 64."""
-    with pytest.raises(ValueError, match="in_features divisible by 64"):
-      validate_linear_geometry(100, 256, rank=0, precision="int4")
+  def test_int4_validate_geometry_allows_non_64_multiple(self):
+    """INT4 padding accepts widths that are not a multiple of the INT4 group size."""
+    validate_linear_geometry(100, 256, rank=0, precision="int4")

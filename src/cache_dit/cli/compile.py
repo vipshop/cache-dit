@@ -6,6 +6,7 @@ import torch
 from diffusers import DiffusionPipeline
 
 from ..caching import BlockAdapter
+from ..config_specs import resolve_compile_params
 from ..compile.components import compile_controlnet, compile_text_encoder, compile_vae
 from ..compile.utils import (
   set_compile_configs,
@@ -29,8 +30,6 @@ def _compile_mode(args):
     if args.cuda_graph:
       return "max-autotune"
     return "max-autotune-no-cudagraphs"
-  if args.force_compile_dynamic:
-    return None  # let torch.compile to decide itself.
   return None
 
 
@@ -40,8 +39,11 @@ def _compile_options(args) -> Optional[Dict[str, Any]]:
   return None
 
 
-def _force_compile_dynamic(args, pipe) -> bool:
-  _class_maybe_force_compile_dynamic = [
+def _resolve_compile_dynamic(args, pipe) -> bool:
+  explicit_dynamic = getattr(args, "compile_dynamic", None)
+  if explicit_dynamic is not None:
+    return explicit_dynamic
+  _class_maybe_compile_dynamic = [
     "QwenImage",
     # `_QwenImage21Pipeline` is the cache-dit optimisation pass over `QwenImage21Pipeline`
     # and must compile with the same `dynamic` decision as the stock pipeline.
@@ -50,8 +52,6 @@ def _force_compile_dynamic(args, pipe) -> bool:
     "_Flux2Klein",
     "Flux2KleinKV",
   ]
-  if args.force_compile_dynamic:
-    return True
   if pipe.__class__.__name__.startswith("CausVid"):
     # A causal autoregressive block is called with a chunk-varying `current_start` token offset, so
     # a dynamic graph is what lets one compiled graph cover all 7 chunks (28 forwards) instead of
@@ -70,7 +70,7 @@ def _force_compile_dynamic(args, pipe) -> bool:
   # of the specified prefixes to decide whether to force
   # compile dynamic.
   return any(
-    [pipe.__class__.__name__.startswith(prefix) for prefix in _class_maybe_force_compile_dynamic])
+    [pipe.__class__.__name__.startswith(prefix) for prefix in _class_maybe_compile_dynamic])
 
 
 def _compile_transformer_module(args, pipe, transformer, name):
@@ -113,7 +113,7 @@ def _compile_transformer_module(args, pipe, transformer, name):
     transformer.compile_repeated_blocks(
       fullgraph=args.compile_full_graph,
       mode=_compile_mode(args),
-      dynamic=_force_compile_dynamic(args, pipe),
+      dynamic=_resolve_compile_dynamic(args, pipe),
       options=_compile_options(args),
     )
     setattr(pipe, name, transformer)
@@ -127,7 +127,7 @@ def _compile_transformer_module(args, pipe, transformer, name):
     transformer,
     fullgraph=args.compile_full_graph,
     mode=_compile_mode(args),
-    dynamic=_force_compile_dynamic(args, pipe),
+    dynamic=_resolve_compile_dynamic(args, pipe),
     options=_compile_options(args),
   )
   setattr(pipe, name, transformer)
@@ -203,14 +203,44 @@ def maybe_compile_controlnet(
   return pipe_or_adapter
 
 
+def _vae_compile_kwargs(args) -> Dict[str, Any]:
+  options = {
+    "coordinate_descent_tuning": False,
+    "coordinate_descent_check_all_directions": False,
+  }
+  options.update(_compile_options(args) or {})
+  return {
+    "mode": _compile_mode(args),
+    "dynamic": getattr(args, "compile_dynamic", None) is True,
+    "options": options,
+  }
+
+
 def maybe_compile_vae(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
 ) -> DiffusionPipeline | BlockAdapter:
   if args.compile_vae:
-    return compile_vae(
-      pipe_or_adapter,
-      mode=_compile_mode(args),
-      options=_compile_options(args),
-    )
+    kwargs = getattr(args, "vae_compile_kwargs", None) or _vae_compile_kwargs(args)
+    return compile_vae(pipe_or_adapter, **kwargs)
   return pipe_or_adapter
+
+
+def _resolve_cli_compile(args) -> None:
+  """Resolve component compilation into the fields used by optimization code.
+
+  :param args: Parsed CLI namespace updated in place.
+  """
+  fields = resolve_compile_params(args.compile_params)
+  components = set(fields.get("components", []))
+  args.compile = bool(args.compile or "transformer" in components)
+  args.compile_text_encoder = bool({"text", "text_encoder"} & components)
+  args.compile_controlnet = "controlnet" in components
+  args.compile_vae = "vae" in components
+  args.disable_compile_repeated_blocks = not fields.get("repeated_blocks", True)
+  args.compile_dynamic = fields.get("dynamic")
+  args.cuda_graph = bool(fields.get("cuda_graph", False))
+  args.compile_full_graph = bool(fields.get("full_graph", False))
+  args.max_autotune = bool(fields.get("max_autotune", False))
+  args.compile_fields = fields
+  args.vae_compile_kwargs = _vae_compile_kwargs(args)

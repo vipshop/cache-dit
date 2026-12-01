@@ -1,0 +1,411 @@
+"""Load and apply the canonical generate/serve launch configuration."""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+from pathlib import Path
+from typing import Any, Mapping, Optional
+
+import yaml
+
+from .caching import (
+  BeziCastCalibratorConfig,
+  BRACECalibratorConfig,
+  DBCacheConfig,
+  DMDCalibratorConfig,
+  FoCaCalibratorConfig,
+  HiCacheCalibratorConfig,
+  ResidualMotionCalibratorConfig,
+  SVDCalibratorConfig,
+  TaylorSeerCalibratorConfig,
+  steps_mask,
+)
+from .config_specs import (
+  EXTRA_PARAM_SPECS,
+  QUANTIZE_PARAM_SPECS,
+  SVDQ_PARAM_SPECS,
+  SAMPLING_PARAM_ALIASES,
+  SAMPLING_PARAM_SPECS,
+  normalize_calibrator_params,
+  normalize_quantize_params,
+  resolve_attn_params,
+  resolve_cache_params,
+  resolve_compile_params,
+  resolve_offload_params,
+  resolve_parallel_params,
+  resolve_param_pairs,
+  resolve_sampling_params,
+)
+from .distributed import ParallelismBackend, ParallelismConfig
+from .quantization import QuantizeConfig
+from .quantization.config import DEFAULT_EXCLUDE_LAYERS, _resolve_svdq_kwargs
+
+_LAUNCH_SECTIONS = (
+  "parallel",
+  "quant_communicate",
+  "cache",
+  "calibrator",
+  "quantize",
+  "svdq",
+  "attn",
+  "compile",
+  "sampling",
+  "offload",
+  "extra",
+)
+_LEGACY_SECTION_HINTS = {
+  "cache_config": "cache",
+  "parallelism_config": "parallel",
+  "quantize_config": "quantize",
+  "attention_backend": "attn",
+}
+_CALIBRATOR_CLASSES = {
+  "taylorseer": TaylorSeerCalibratorConfig,
+  "dmd": DMDCalibratorConfig,
+  "foca": FoCaCalibratorConfig,
+  "svd": SVDCalibratorConfig,
+  "hicache": HiCacheCalibratorConfig,
+  "brace": BRACECalibratorConfig,
+  "bezicast": BeziCastCalibratorConfig,
+  "residual_motion": ResidualMotionCalibratorConfig,
+}
+
+
+def _text(value: Any) -> str:
+  if isinstance(value, bool):
+    return "true" if value else "false"
+  if value is None:
+    return "none"
+  if isinstance(value, (list, tuple)):
+    return "+".join(str(item) for item in value)
+  return str(value)
+
+
+def _raw_mapping(values: Mapping[str, Any]) -> dict[str, str]:
+  return {key: _text(value) for key, value in values.items()}
+
+
+def _raw_sampling(values: Mapping[str, Any], extras: Mapping[str, Any]) -> dict[str, Any]:
+  raw: dict[str, Any] = {}
+  for key, value in values.items():
+    raw[key] = _text(value)
+  raw.update(copy.deepcopy(dict(extras)))
+  return raw
+
+
+def _yaml_mapping(value: Any, section: str) -> dict[str, Any]:
+  if value is None:
+    return {}
+  if not isinstance(value, Mapping):
+    raise TypeError(f"Launch section '{section}' must be a mapping, got {type(value).__name__}.")
+  return dict(value)
+
+
+@dataclasses.dataclass
+class LaunchConfig:
+  """Validated launch settings shared by the public API and both CLIs.
+
+  All fields retain their complete canonical sections. `cache_kwargs()` only builds the core
+  objects accepted by `enable_cache`; it does not apply component compile, sampling, generic
+  offload, VAE extras, or independent text-encoder quantization.
+  """
+
+  parallel: dict[str, Any] = dataclasses.field(default_factory=dict)
+  quant_communicate: dict[str, Any] = dataclasses.field(default_factory=dict)
+  cache: dict[str, Any] = dataclasses.field(default_factory=dict)
+  calibrator: dict[str, Any] = dataclasses.field(default_factory=dict)
+  quantize: dict[str, Any] = dataclasses.field(default_factory=dict)
+  svdq: dict[str, Any] = dataclasses.field(default_factory=dict)
+  attn: dict[str, Any] = dataclasses.field(default_factory=dict)
+  compile: dict[str, Any] = dataclasses.field(default_factory=dict)
+  sampling: dict[str, Any] = dataclasses.field(default_factory=lambda: {
+    "values": {},
+    "extra_input_kwargs": {},
+  })
+  offload: dict[str, Any] = dataclasses.field(default_factory=dict)
+  extra: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+  def _parallelism_config(self) -> Optional[ParallelismConfig]:
+    if not self.parallel:
+      return None
+    active = tuple(axis for axis in ("ulysses", "ring", "tp") if self.parallel.get(axis, 1) > 1)
+    if not active:
+      given = tuple(axis for axis in ("ulysses", "ring", "tp") if axis in self.parallel)
+      active = given if len(given) == 1 else ()
+    sizes = tuple(
+      self.parallel.get(axis, 1) if axis in active else None for axis in ("ulysses", "ring", "tp"))
+    extra_modules = []
+    if self.parallel.get("text"):
+      extra_modules.append("text_encoder")
+    if self.parallel.get("vae"):
+      extra_modules.append("vae")
+    if self.parallel.get("controlnet"):
+      extra_modules.append("controlnet")
+    return ParallelismConfig(
+      ulysses_size=sizes[0],
+      ring_size=sizes[1],
+      tp_size=sizes[2],
+      backend=ParallelismBackend.AUTO,
+      attention_backend=self.attn.get("type"),
+      extra_parallel_modules=extra_modules,
+      quant_communicate_kwargs=copy.deepcopy(self.quant_communicate),
+      ulysses_anything=self.parallel.get("ulysses_anything", False),
+      ulysses_async=self.parallel.get("ulysses_async", False),
+      ring_rotate_method=self.parallel.get("ring_rotate_method", "p2p"),
+      ring_convert_to_fp32=self.parallel.get("ring_convert_to_fp32", True),
+    )
+
+  def _cache_config(self) -> Optional[DBCacheConfig]:
+    if not self.cache:
+      return None
+    fields = dict(self.cache)
+    cache_type = fields.pop("type", "dbcache")
+    mask_policy = fields.pop("mask_policy", None)
+    use_steps_mask = fields.pop("steps_mask", False) or mask_policy is not None
+    computation_mask = None
+    if use_steps_mask:
+      total_steps = self.sampling.get("values", {}).get("num_inference_steps")
+      if total_steps is None:
+        raise ValueError("cache.steps_mask requires sampling.steps (num_inference_steps) in the "
+                         "launch config when used through cache_kwargs().")
+      computation_mask = steps_mask(total_steps=total_steps, mask_policy=mask_policy or "slow")
+    kwargs = {
+      key: fields[key]
+      for key in (
+        "Fn_compute_blocks",
+        "Bn_compute_blocks",
+        "max_warmup_steps",
+        "warmup_interval",
+        "max_cached_steps",
+        "max_continuous_cached_steps",
+        "residual_diff_threshold",
+      ) if key in fields
+    }
+    kwargs["steps_computation_mask"] = computation_mask
+    kwargs["enable_seacache"] = fields.get("seacache", cache_type in ("seacache", "softcache"))
+    kwargs["seacache_mode"] = fields.get("seacache_mode", "flow")
+    kwargs["seacache_feature_shape"] = fields.get("seacache_feature_shape")
+    kwargs["seacache_power_exp"] = fields.get("seacache_power_exp", 2.0)
+    kwargs["enable_softcache"] = fields.get("softcache", cache_type == "softcache")
+    kwargs["softcache_tau"] = fields.get("softcache_tau", 0.5)
+    kwargs["softcache_jf_max"] = fields.get("softcache_jf_max", 8.0)
+    return DBCacheConfig(**kwargs)
+
+  def _calibrator_config(self):
+    if not self.calibrator:
+      return None
+    return _CALIBRATOR_CLASSES[self.calibrator["type"]](**self.calibrator.get("fields", {}))
+
+  def _svdq_kwargs(self, quant_type: str) -> Optional[dict[str, Any]]:
+    if not quant_type.startswith("svdq"):
+      return None
+    offload = self.offload
+    layerwise = offload.get("type") == "svdq"
+    offload_quantized = offload.get("offload_quantized_layers_to_cpu", layerwise)
+    smooth_strategy = self.svdq.get("smooth_strategy", "identity")
+    kwargs = {
+      "smooth_strategy":
+      smooth_strategy,
+      "calibrate_precision":
+      "low",
+      "runtime_kernel":
+      None,
+      "lora_layout":
+      None,
+      "quantize_device":
+      "cuda",
+      "offload_quantized_layers_to_cpu":
+      offload_quantized,
+      "layerwise_offload":
+      layerwise,
+      "async_transfer":
+      offload.get("async_transfer", True),
+      "transfer_buckets":
+      offload.get("transfer_buckets", 4),
+      "prefetch_limit":
+      offload.get("prefetch_limit", False),
+      "max_copy_streams":
+      offload.get("max_copy_streams"),
+      "max_inflight_prefetch_bytes":
+      offload.get("max_inflight_prefetch_bytes"),
+      "persistent_buckets":
+      offload.get("persistent_buckets", 0),
+      "persistent_bins":
+      offload.get("persistent_bins", 1),
+      "defer_move_to_execution_device":
+      offload.get(
+        "defer_move_to_execution_device",
+        smooth_strategy == "few_shot" and offload_quantized,
+      ),
+      "few_shot_auto_compile":
+      self.svdq.get(
+        "few_shot_auto_compile",
+        smooth_strategy == "few_shot" and "transformer" in self.compile.get("components", []),
+      ),
+      "fused_mlp":
+      False,
+    }
+    kwargs.update(self.svdq)
+    return _resolve_svdq_kwargs(kwargs)
+
+  def _quantize_config(self) -> Optional[QuantizeConfig]:
+    fields = dict(self.quantize)
+    if not set(fields) - {"text_encoder"}:
+      return None
+    quant_type = fields.get("quant_type", "float8_per_row")
+    exclude_layers = fields.get("exclude_layers")
+    if exclude_layers:
+      exclude_layers = list(DEFAULT_EXCLUDE_LAYERS) + [
+        name for name in exclude_layers if name not in DEFAULT_EXCLUDE_LAYERS
+      ]
+    return QuantizeConfig(
+      backend=fields.get("backend", "auto"),
+      quant_type=quant_type,
+      regional_quantize=fields.get("regional_quantize", True),
+      per_tensor_fallback=fields.get("per_tensor_fallback", True),
+      exclude_layers=exclude_layers,
+      svdq_kwargs=self._svdq_kwargs(quant_type),
+      fp8_fused_mlp=fields.get("fp8_fused_mlp", False),
+      fp4_fused_mlp=fields.get("fp4_fused_mlp", False),
+      mxfp4_quantize_device=fields.get("mxfp4_quantize_device", "auto"),
+      verbose=fields.get("verbose", False),
+    )
+
+  def cache_kwargs(self) -> dict[str, Any]:
+    """Build the core keyword arguments accepted by `enable_cache`.
+
+    :returns: Cache, calibrator, parallelism, attention and transformer quantization configs.
+    """
+    parallelism_config = self._parallelism_config()
+    return {
+      "cache_config": self._cache_config(),
+      "calibrator_config": self._calibrator_config(),
+      "parallelism_config": parallelism_config,
+      "attention_backend": None if parallelism_config is not None else self.attn.get("type"),
+      "quantize_config": self._quantize_config(),
+    }
+
+  def apply_to_args(self, args) -> None:
+    """Fill CLI families that were not explicitly provided on the command line.
+
+    :param args: Parsed generate or serve namespace updated in place.
+    """
+    families = (
+      ("parallel_params", _raw_mapping(self.parallel)),
+      ("quant_communicate_params", _raw_mapping(self.quant_communicate)),
+      ("cache_params", _raw_mapping(self.cache)),
+      ("calibrator_params",
+       _raw_mapping({
+         "type": self.calibrator.get("type"),
+         **self.calibrator.get("params", {}),
+       } if self.calibrator else {})),
+      ("quantize_params", _raw_mapping(self.quantize)),
+      ("svdq_params", _raw_mapping(self.svdq)),
+      ("attn_params", _raw_mapping(self.attn)),
+      ("compile_params", {
+        **_raw_mapping({
+          key: value
+          for key, value in self.compile.items() if key != "components"
+        }),
+        "components":
+        list(self.compile.get("components", [])),
+      } if self.compile else {}),
+      ("sampling_params",
+       _raw_sampling(
+         self.sampling.get("values", {}),
+         self.sampling.get("extra_input_kwargs", {}),
+       )),
+      ("offload_params", _raw_mapping(self.offload)),
+      ("extra_params", _raw_mapping(self.extra)),
+    )
+    for name, value in families:
+      if value and getattr(args, name, None) is None:
+        setattr(args, name, value)
+    args.launch_config = self
+
+
+def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchConfig:
+  """Load a canonical launch YAML or mapping.
+
+  :param path_or_dict: YAML path or an already decoded launch mapping.
+  :returns: A fully validated `LaunchConfig` with all sections preserved.
+  """
+  if isinstance(path_or_dict, (str, Path)):
+    with open(path_or_dict, "r", encoding="utf-8") as handle:
+      source = yaml.safe_load(handle)
+  elif isinstance(path_or_dict, Mapping):
+    source = copy.deepcopy(dict(path_or_dict))
+  else:
+    raise TypeError("load_launch_config expects a YAML path or a mapping.")
+  if source is None:
+    source = {}
+  if not isinstance(source, Mapping):
+    raise TypeError("A launch config must be a YAML mapping at the top level.")
+  unknown = sorted(set(source) - set(_LAUNCH_SECTIONS))
+  if unknown:
+    hints = [
+      f"{key} -> {_LEGACY_SECTION_HINTS[key]}" for key in unknown if key in _LEGACY_SECTION_HINTS
+    ]
+    suffix = f" Legacy schema migrations: {hints}." if hints else ""
+    raise ValueError(f"Unknown launch sections {unknown}. Valid sections: {list(_LAUNCH_SECTIONS)}."
+                     f"{suffix}")
+
+  parallel_raw = _yaml_mapping(source.get("parallel"), "parallel")
+  _, _, parallel = resolve_parallel_params(_raw_mapping(parallel_raw))
+  cache_type, cache_fields = resolve_cache_params(
+    _raw_mapping(_yaml_mapping(source.get("cache"), "cache")))
+  cache = {"type": cache_type, **cache_fields} if cache_type is not None else {}
+  calibrator = normalize_calibrator_params(
+    _raw_mapping(_yaml_mapping(source.get("calibrator"), "calibrator")))
+  if calibrator and not cache:
+    raise ValueError("launch.calibrator requires a non-empty launch.cache section.")
+  quantize = resolve_param_pairs(
+    normalize_quantize_params(_raw_mapping(_yaml_mapping(source.get("quantize"), "quantize"))),
+    QUANTIZE_PARAM_SPECS,
+    "--quantize-params",
+  )
+  svdq = resolve_param_pairs(
+    _raw_mapping(_yaml_mapping(source.get("svdq"), "svdq")),
+    SVDQ_PARAM_SPECS,
+    "--svdq-params",
+  )
+  quant_type = quantize.get("quant_type")
+  if svdq and not (quant_type or "").startswith("svdq"):
+    raise ValueError("launch.svdq requires quantize.quant_type to be an svdq_* type.")
+  offload = resolve_offload_params(_raw_mapping(_yaml_mapping(source.get("offload"), "offload")))
+  if offload.get("type") == "svdq" and not (quant_type or "").startswith("svdq"):
+    raise ValueError("launch.offload type=svdq requires quantize.quant_type to be an svdq_* type.")
+  attn_type, attn_fields = resolve_attn_params(
+    _raw_mapping(_yaml_mapping(source.get("attn"), "attn")))
+  attn = {"type": attn_type, **attn_fields} if attn_type is not None else {}
+  compile_fields = resolve_compile_params(_yaml_mapping(source.get("compile"), "compile"))
+  sampling_raw = _yaml_mapping(source.get("sampling"), "sampling")
+  sampling_typed = {}
+  for key, value in sampling_raw.items():
+    normalized_key = key.strip().lower().replace("-", "_")
+    normalized_key = SAMPLING_PARAM_ALIASES.get(normalized_key, normalized_key)
+    sampling_typed[key] = _text(value) if normalized_key in SAMPLING_PARAM_SPECS else value
+  sampling = resolve_sampling_params(sampling_typed)
+  extra = resolve_param_pairs(
+    _raw_mapping(_yaml_mapping(source.get("extra"), "extra")),
+    EXTRA_PARAM_SPECS,
+    "--extra-params",
+  )
+  quant_communicate = _yaml_mapping(source.get("quant_communicate"), "quant_communicate")
+  return LaunchConfig(
+    parallel=parallel,
+    quant_communicate=quant_communicate,
+    cache=cache,
+    calibrator=calibrator,
+    quantize=quantize,
+    svdq=svdq,
+    attn=attn,
+    compile=compile_fields,
+    sampling=sampling,
+    offload=offload,
+    extra=extra,
+  )
+
+
+__all__ = ["LaunchConfig", "load_launch_config"]

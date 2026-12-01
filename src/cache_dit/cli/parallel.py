@@ -7,9 +7,10 @@ import torch
 import torch.distributed as dist
 from diffusers import DiffusionPipeline
 
-from ..caching import BlockAdapter, load_parallelism_config
+from ..caching import BlockAdapter
 from ..logger import init_logger
 from ..platforms import current_platform
+from ..utils import get_rank_device
 from .params import resolve_parallel_params
 
 logger = init_logger(__name__)
@@ -115,16 +116,6 @@ def prepare_extra_parallel_modules(
   return extra_parallel_modules
 
 
-def get_rank_device():
-  available = current_platform.is_accelerator_available()
-  device_type = current_platform.device_type
-  if dist.is_initialized():
-    rank = dist.get_rank()
-    device = torch.device(device_type, rank % current_platform.device_count())
-    return rank, device
-  return 0, torch.device(device_type if available else "cpu")
-
-
 def maybe_init_distributed(args=None):
   from ..platforms.platform import CpuPlatform
   from ..logger import suppress_stdout
@@ -140,23 +131,6 @@ def maybe_init_distributed(args=None):
       rank, device = get_rank_device()
       current_platform.set_device(device)
       return rank, device
-    elif args.config_path is not None:
-      # check if distributed is needed from config file
-      has_parallelism_config = load_parallelism_config(
-        args.config_path,
-        check_only=True,
-      )
-      if has_parallelism_config:
-        if not dist.is_initialized():
-          with suppress_stdout():
-            dist.init_process_group(backend=backend, )
-        rank, device = get_rank_device()
-        current_platform.set_device(device)
-        return rank, device
-      else:
-        # no distributed needed
-        rank, device = get_rank_device()
-        return rank, device
     else:
       # no distributed needed
       rank, device = get_rank_device()

@@ -1,0 +1,164 @@
+"""Public LaunchConfig API and CLI/YAML normalization tests."""
+
+import pytest
+import yaml
+
+import cache_dit
+from cache_dit.caching import DBCacheConfig, TaylorSeerCalibratorConfig
+from cache_dit.cli.entrypoint import get_args, maybe_postprocess_args
+from cache_dit.distributed import ParallelismConfig
+from cache_dit.launch_config import LaunchConfig, load_launch_config
+from cache_dit.quantization import QuantizeConfig
+
+FULL_CONFIG = {
+  "parallel": {
+    "ulysses": 2,
+    "text": True,
+  },
+  "quant_communicate": {
+    "bits": 6,
+  },
+  "cache": {
+    "type": "DBCache",
+    "rdt": 0.15,
+  },
+  "calibrator": {
+    "type": "taylorseer",
+    "order": 1,
+  },
+  "quantize": {
+    "quant_type": "float8_per_row",
+    "text": "float8_wo",
+  },
+  "attn": {
+    "type": "ffpa",
+    "bits": 8,
+  },
+  "compile": {
+    "components": ["transformer", "vae"],
+  },
+  "sampling": {
+    "H": 1024,
+    "W": 768,
+    "steps": 28,
+    "fps": 24,
+    "guidance_scale": 3.5,
+  },
+  "offload": {
+    "type": "layerwise",
+    "text": True,
+  },
+  "extra": {
+    "vae_tiling": True,
+  },
+}
+
+
+def test_public_api_loads_complete_typed_config(tmp_path):
+  path = tmp_path / "launch.yaml"
+  path.write_text(yaml.safe_dump(FULL_CONFIG), encoding="utf-8")
+  launch = load_launch_config(path)
+  assert isinstance(launch, LaunchConfig)
+  assert cache_dit.load_launch_config is load_launch_config
+  assert launch.parallel == {"ulysses": 2, "text": True}
+  assert launch.quantize["text_encoder"] == "float8_weight_only"
+  assert launch.attn["type"] == "ffpa_fp8"
+  assert launch.sampling["values"]["saved_fps"] == 24
+  assert launch.sampling["extra_input_kwargs"] == {"guidance_scale": 3.5}
+  kwargs = launch.cache_kwargs()
+  assert isinstance(kwargs["cache_config"], DBCacheConfig)
+  assert isinstance(kwargs["calibrator_config"], TaylorSeerCalibratorConfig)
+  assert isinstance(kwargs["parallelism_config"], ParallelismConfig)
+  assert isinstance(kwargs["quantize_config"], QuantizeConfig)
+  assert kwargs["cache_config"].residual_diff_threshold == 0.15
+  assert kwargs["parallelism_config"].extra_parallel_modules == ["text_encoder"]
+  assert kwargs["attention_backend"] is None
+
+
+def test_launch_cli_normalization_and_whole_section_override(tmp_path):
+  path = tmp_path / "launch.yaml"
+  path.write_text(yaml.safe_dump(FULL_CONFIG), encoding="utf-8")
+  parser = get_args(parse=False)
+  args = maybe_postprocess_args(
+    parser.parse_args([
+      "--launch-config",
+      str(path),
+      "--sampling-config",
+      "height=512,width=512,steps=2",
+    ]))
+  assert (args.height, args.width, args.num_inference_steps) == (512, 512, 2)
+  assert args.saved_fps == 8
+  assert args.compile is True
+  assert args.compile_vae is True
+  assert args.quantize_fields["text_encoder"] == "float8_weight_only"
+  assert args.offload_type == "layerwise"
+  assert args.layerwise_async_transfer is True
+  assert args.layerwise_transfer_buckets == 4
+  assert args.vae_tiling is True
+  assert args.parallel_degrees == {"ulysses": 2, "ring": 1, "tp": 1}
+
+
+def test_legacy_compile_unions_with_launch_components(tmp_path):
+  path = tmp_path / "launch.yaml"
+  path.write_text(yaml.safe_dump({"compile": {"components": ["vae"]}}), encoding="utf-8")
+  parser = get_args(parse=False)
+  args = maybe_postprocess_args(parser.parse_args(["--launch-config", str(path), "--compile"]))
+  assert args.compile is True
+  assert args.compile_vae is True
+
+
+def test_launch_steps_mask_uses_sampling_steps():
+  launch = load_launch_config({
+    "cache": {
+      "type": "DBCache",
+      "steps_mask": True,
+      "scm": "fast",
+    },
+    "sampling": {
+      "steps": 6,
+    },
+  })
+  config = launch.cache_kwargs()["cache_config"]
+  assert len(config.steps_computation_mask) == 6
+
+
+def test_launch_svdq_offload_and_validation():
+  launch = load_launch_config({
+    "quantize": {
+      "quant_type": "svdq_int4_r32_dq",
+    },
+    "offload": {
+      "type": "svdq",
+      "transfer_buckets": 2,
+    },
+    "svdq": {
+      "smooth_strategy": "few_shot",
+    },
+    "compile": {
+      "components": ["transformer"],
+    },
+  })
+  kwargs = launch.cache_kwargs()["quantize_config"].get_svdq_kwargs()
+  assert kwargs["layerwise_offload"] is True
+  assert kwargs["offload_quantized_layers_to_cpu"] is True
+  assert kwargs["transfer_buckets"] == 2
+  assert kwargs["defer_move_to_execution_device"] is True
+  with pytest.raises(ValueError, match="requires quantize.quant_type"):
+    load_launch_config({"offload": {"type": "svdq"}})
+  with pytest.raises(ValueError, match="launch.svdq requires"):
+    load_launch_config({"svdq": {"smooth_strategy": "few_shot"}})
+
+
+def test_launch_rejects_legacy_sections_and_calibrator_without_cache():
+  with pytest.raises(ValueError, match="cache_config -> cache"):
+    load_launch_config({"cache_config": {}})
+  with pytest.raises(ValueError, match="requires a non-empty launch.cache"):
+    load_launch_config({"calibrator": {"type": "taylorseer"}})
+
+
+def test_serve_parser_removes_ray_use_compile(monkeypatch):
+  from cache_dit.cli.serve.cli import get_serve_args
+
+  monkeypatch.setattr("sys.argv", ["cache_dit.serve", "flux", "--ray-use-compile"])
+  with pytest.raises(SystemExit):
+    get_serve_args()

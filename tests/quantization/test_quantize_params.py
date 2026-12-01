@@ -26,7 +26,19 @@ def resolve(argv):
 
 
 def test_param_specs_match_quantize_config() -> None:
-  assert set(SVDQ_PARAM_SPECS) == set(_SVDQ_KWARGS_DEFAULTS)
+  moved_offload_keys = {
+    "offload_quantized_layers_to_cpu",
+    "layerwise_offload",
+    "async_transfer",
+    "transfer_buckets",
+    "prefetch_limit",
+    "max_copy_streams",
+    "max_inflight_prefetch_bytes",
+    "persistent_buckets",
+    "persistent_bins",
+    "defer_move_to_execution_device",
+  }
+  assert set(SVDQ_PARAM_SPECS) == set(_SVDQ_KWARGS_DEFAULTS) - moved_offload_keys
   assert set(QUANTIZE_PARAM_SPECS) - {"text_encoder"} <= {
     field.name
     for field in dataclasses.fields(QuantizeConfig)
@@ -156,8 +168,9 @@ def test_svdq_params_require_an_svdq_type_and_known_keys() -> None:
 def test_svdq_params_are_resolved() -> None:
   kwargs = resolve([
     *SVDQ,
-    "runtime_kernel=auto,lora_layout=none,max_inflight_prefetch_bytes=8GiB,few_shot_steps=none,"
-    "streaming=false,svd_refine_iters=2",
+    "runtime_kernel=auto,lora_layout=none,few_shot_steps=none,streaming=false,svd_refine_iters=2",
+    "--offload-config",
+    "svdq,max_inflight_prefetch_bytes=8GiB",
   ]).svdq_kwargs
   assert kwargs["runtime_kernel"] is None
   assert kwargs["lora_layout"] is None
@@ -174,32 +187,37 @@ def test_svdq_params_bad_values_fail_at_postprocess() -> None:
     resolve([*SVDQ, "few_shot_relax_strategy=nope"])
 
 
-def test_svdq_layerwise_keys_inherit_and_override_layerwise_flags() -> None:
-  kwargs = resolve(
-    ["--quantize-params", "quant_type=svdq_int4_r32_dq", "--layerwise-transfer-buckets",
-     "4"]).svdq_kwargs
+def test_svdq_layerwise_uses_unified_offload_defaults_and_overrides() -> None:
+  kwargs = resolve(["--quantize-params", "quant_type=svdq_int4_r32_dq", "--offload-config",
+                    "svdq"]).svdq_kwargs
+  assert kwargs["layerwise_offload"] is True
+  assert kwargs["async_transfer"] is True
   assert kwargs["transfer_buckets"] == 4
   kwargs = resolve([
-    "--quantize-params", "quant_type=svdq_int4_r32_dq", "--layerwise-transfer-buckets", "4",
-    "--svdq-params", "transfer_buckets=2"
+    "--quantize-params", "quant_type=svdq_int4_r32_dq", "--offload-config",
+    "svdq,async_transfer=false,transfer_buckets=2"
   ]).svdq_kwargs
+  assert kwargs["async_transfer"] is False
   assert kwargs["transfer_buckets"] == 2
 
 
 def test_svdq_cli_derivations_and_explicit_keys_win() -> None:
 
-  def kwargs(extra):
-    return resolve([*SVDQ, extra, "--compile"]).svdq_kwargs
+  def kwargs(extra, offload=None):
+    argv = [*SVDQ, extra, "--compile"]
+    if offload is not None:
+      argv.extend(["--offload-config", offload])
+    return resolve(argv).svdq_kwargs
 
   assert kwargs("smooth_strategy=few_shot")["few_shot_auto_compile"] is True
   assert kwargs(
     "smooth_strategy=few_shot,few_shot_auto_compile=false")["few_shot_auto_compile"] is False
-  few_shot_offload = kwargs("smooth_strategy=few_shot,layerwise_offload=true")
+  few_shot_offload = kwargs("smooth_strategy=few_shot", "svdq")
   assert few_shot_offload["offload_quantized_layers_to_cpu"] is True
   assert few_shot_offload["defer_move_to_execution_device"] is True
   assert kwargs(
-    "smooth_strategy=few_shot,layerwise_offload=true,defer_move_to_execution_device=false"
-  )["defer_move_to_execution_device"] is False
+    "smooth_strategy=few_shot",
+    "svdq,defer_move_to_execution_device=false")["defer_move_to_execution_device"] is False
 
 
 def test_build_quantize_config_uses_the_resolved_options() -> None:
