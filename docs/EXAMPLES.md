@@ -190,14 +190,20 @@ CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
 CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
   MiniMaxAI/MiniMax-H3 --offload-config adaln_host --port 8000
 
-# MiniMax-H3 T2VA, four GPUs: TP2 + Ulysses2 + TE-P + VAE-P + FP8 GEMM + FP4 attn + cache + compile
-CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve \
+# MiniMax-H3 T2VA, eight GPUs: TP2 + Ulysses4 + TE-P + VAE-P + FP8 GEMM + FP4 attn + FP6 comm + cache + compile
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.serve \
   MiniMaxAI/MiniMax-H3 \
-  --parallel-config 'ulysses=2,tp=2,ulysses_anything=true,text=true,vae=true' \
-  --cache-config 'DBCache' \
+  --parallel-config 'ulysses=4,tp=2,ulysses_anything=true,text=true,vae=true' \
+  --quant-communicate-config 'bits=6' \
+  --cache-config 'DBCache,rdt=0.12' \
   --quantize-config 'float8_per_row' \
   --attn-config 'FFPA,bits=4' \
   --compile-config 'transformer' --port 8000
+
+# Keep the H3 test prompt stable across GPU counts.
+curl -s http://127.0.0.1:8000/v1/videos \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"minimax_h3","prompt":"The astronaut crosses the lunar surface as the camera pushes in towards the crater rim, dust drifting in the low gravity, earthrise on the horizon, cinematic."}'
 ```
 
 Create, poll and download with the raw-response client, or call the same endpoints with curl:

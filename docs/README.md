@@ -55,7 +55,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLU
 <p align="justify">To serve a model through the OpenAI-compatible API, use <code>cache_dit.serve</code>. The MiniMax-H3 command below is the validated eight-GPU full recipe for T2VA:</p>
 
 ```bash
-# TP2 + Ulysses4 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (8x PRO 5000: 1027s -> ⚡️53.0s).
+# TP2 + Ulysses4 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️53s).
 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.serve MiniMaxAI/MiniMax-H3 \
   --parallel-config 'ulysses=4,tp=2,ulysses_anything=true,text=true,vae=true' \
   --quant-communicate-config 'bits=6' \
@@ -68,7 +68,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.serve MiniMaxAI/MiniMa
 <p align="justify">Call the OpenAI-compatible videos endpoint with a prompt; size, frame count, and sampling use the server defaults:</p>
 
 ```bash
-curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut walks across the lunar surface."}'
+curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut crosses the lunar surface as the camera pushes in towards the crater rim, dust drifting in the low gravity, earthrise on the horizon, cinematic."}'
 ```
 
 <p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">Quick Examples</a>. The complete generate/serve/convert option reference is 📘<a href="user_guide/CLI.md">CLI Reference</a>. The source build and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>

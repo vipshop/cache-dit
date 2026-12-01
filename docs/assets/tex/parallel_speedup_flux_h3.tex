@@ -64,13 +64,13 @@
   \fill[barblue] (10.68,0.47) rectangle (10.876,0.77);
 
   \node[anchor=east, text=ink] at (10.45,1.75) {\fontsize{8.6}{9}\selectfont\bfseries 1 GPU};
-  \node[anchor=east, text=muted] at (10.45,1.50) {\fontsize{4.5}{7}\selectfont AdaLN offload (BF16)};
+  \node[anchor=east, text=muted] at (10.45,1.50) {\fontsize{4.5}{7}\selectfont AdaLN offload (\textcolor{accent}{BF16})};
 
   \node[anchor=east, text=accent] at (10.45,1.185) {\fontsize{8.6}{9}\selectfont\bfseries 4 GPUs};
-  \node[anchor=east, text=muted] at (10.45,0.935) {\fontsize{4.5}{7}\selectfont FP8, FP6 comm};
+  \node[anchor=east, text=muted] at (10.45,0.935) {\fontsize{4.5}{7}\selectfont \textcolor{accent}{FP8}, FP6 comm};
 
   \node[anchor=east, text=accent] at (10.45,0.62) {\fontsize{8.6}{9}\selectfont\bfseries 8 GPUs};
-  \node[anchor=east, text=muted] at (10.45,0.37) {\fontsize{4.5}{7}\selectfont FP8, FP6 comm};
+  \node[anchor=east, text=muted] at (10.45,0.37) {\fontsize{4.5}{7}\selectfont \textcolor{accent}{FP8}, FP6 comm};
 
   \node[anchor=east, text=ink, inner sep=0pt] at (17.15,1.75) {\fontsize{8.6}{9}\selectfont\bfseries 1027.63\,\textcolor{muted}{\mdseries\fontsize{5.8}{7}\selectfont s}};
   \node[anchor=west, text=accent, inner sep=0pt] at (11.16,1.185) {\fontsize{8.6}{9}\selectfont\bfseries 99.56\,\textcolor{accent!70}{\mdseries\fontsize{5.8}{7}\selectfont s}};
@@ -82,6 +82,6 @@
 
   \node[anchor=east, text=muted, inner sep=0pt] at (15.40,0.62) {\fontsize{6.0}{7}\selectfont vs.\ 1 GPU};
   \node[anchor=east, text=accent, inner sep=0pt] at (17.15,0.62) {\fontsize{13.5}{14}\selectfont\bfseries 19.38×};
-  \node[anchor=west, text=muted, inner sep=0pt] at (10.68,0.17) {\fontsize{5.0}{6}\selectfont {\fontsize{6.8}{8}\selectfont\textcolor{accent}{\bfseries MiniMax-H3 FP8}} \textperiodcentered\ 50 steps \textperiodcentered\ 1344×768 \textperiodcentered\ PRO 5000 (PCIe, no NVLink)};
+  \node[anchor=west, text=muted, inner sep=0pt] at (10.68,0.17) {\fontsize{5.0}{6}\selectfont {\fontsize{6.8}{8}\selectfont\textcolor{accent}{\bfseries MiniMax-H3}} \textperiodcentered\ 50 steps \textperiodcentered\ 1344×768 \textperiodcentered\ PRO 5000 (PCIe, no NVLink)};
 \end{tikzpicture}
 \end{document}
