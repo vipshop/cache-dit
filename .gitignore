@@ -190,6 +190,7 @@ CLAUDE.local.md
 *.gif
 *.bmp
 *.pdf
+*.aux
 *.zip
 *.tar.gz
 *.egg-info/
