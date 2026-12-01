@@ -52,15 +52,15 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLU
 
 <p align="justify">The CLI starts both workers itself (<code>--launcher auto</code>), so no external <code>torchrun</code> is needed. Drop <code>--parallel-config</code> and <code>--quant-communicate-config</code> for the single-GPU stack, and use <code>CUDA_VISIBLE_DEVICES=0,1</code> when the two cards are the first in the box. <code>python3 -m cache_dit.generate list</code> prints every bundled example.</p>
 
-<p align="justify">To serve a model through the OpenAI-compatible API, use <code>cache_dit.serve</code>. The MiniMax-H3 command below is the validated four-GPU full recipe for T2VA:</p>
+<p align="justify">To serve a model through the OpenAI-compatible API, use <code>cache_dit.serve</code>. The MiniMax-H3 command below is the validated eight-GPU full recipe for T2VA:</p>
 
 ```bash
-# TP2 + Ulysses2 + TE/VAE-P + Cache + SVDQ NVFP4 + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️89.3s).
-CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve MiniMaxAI/MiniMax-H3 \
-  --parallel-config 'ulysses=2,tp=2,ulysses_anything=true,text=true,vae=true' \
+# TP2 + Ulysses4 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (8x PRO 5000: 1027s -> ⚡️53.0s).
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.serve MiniMaxAI/MiniMax-H3 \
+  --parallel-config 'ulysses=4,tp=2,ulysses_anything=true,text=true,vae=true' \
   --quant-communicate-config 'bits=6' \
   --cache-config 'DBCache,rdt=0.12' \
-  --quantize-config 'svdq_nvfp4_r32_dq' \
+  --quantize-config 'float8_per_row' \
   --attn-config 'FFPA,bits=4' \
   --compile-config 'transformer' --port 8000
 ```

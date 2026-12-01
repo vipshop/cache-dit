@@ -60,29 +60,28 @@
   \draw[axisline, line width=0.6pt] (10.65,2.02) -- (10.65,0.32);
 
   \fill[bargrey] (10.68,1.60) rectangle (15.750,1.90);
-  \fill[barblue!55] (10.68,1.035) rectangle (11.0346,1.335);
-  \fill[barblue] (10.68,0.47) rectangle (11.0102,0.77);
+  \fill[barblue!55] (10.68,1.035) rectangle (11.048,1.335);
+  \fill[barblue] (10.68,0.47) rectangle (10.876,0.77);
 
   \node[anchor=east, text=ink] at (10.45,1.75) {\fontsize{8.6}{9}\selectfont\bfseries 1 GPU};
   \node[anchor=east, text=muted] at (10.45,1.50) {\fontsize{4.5}{7}\selectfont AdaLN offload (BF16)};
 
   \node[anchor=east, text=accent] at (10.45,1.185) {\fontsize{8.6}{9}\selectfont\bfseries 4 GPUs};
-  \node[anchor=east, text=muted] at (10.45,0.935) {\fontsize{4.5}{7}\selectfont No FP6 comm};
+  \node[anchor=east, text=muted] at (10.45,0.935) {\fontsize{4.5}{7}\selectfont FP8, FP6 comm};
 
-  \node[anchor=east, text=accent] at (10.45,0.62) {\fontsize{8.6}{9}\selectfont\bfseries 4 GPUs};
-  \node[anchor=east, text=muted] at (10.45,0.37) {\fontsize{4.5}{7}\selectfont FP6 comm};
+  \node[anchor=east, text=accent] at (10.45,0.62) {\fontsize{8.6}{9}\selectfont\bfseries 8 GPUs};
+  \node[anchor=east, text=muted] at (10.45,0.37) {\fontsize{4.5}{7}\selectfont FP8, FP6 comm};
 
   \node[anchor=east, text=ink, inner sep=0pt] at (17.15,1.75) {\fontsize{8.6}{9}\selectfont\bfseries 1027.63\,\textcolor{muted}{\mdseries\fontsize{5.8}{7}\selectfont s}};
-  \node[anchor=west, text=accent, inner sep=0pt] at (11.16,1.185) {\fontsize{8.6}{9}\selectfont\bfseries 95.87\,\textcolor{accent!70}{\mdseries\fontsize{5.8}{7}\selectfont s}};
-  \node[anchor=west, text=accent, inner sep=0pt] at (11.16,0.62) {\fontsize{8.6}{9}\selectfont\bfseries 89.30\,\textcolor{accent!70}{\mdseries\fontsize{5.8}{7}\selectfont s}};
+  \node[anchor=west, text=accent, inner sep=0pt] at (11.16,1.185) {\fontsize{8.6}{9}\selectfont\bfseries 99.56\,\textcolor{accent!70}{\mdseries\fontsize{5.8}{7}\selectfont s}};
+  \node[anchor=west, text=accent, inner sep=0pt] at (11.16,0.62) {\fontsize{8.6}{9}\selectfont\bfseries 53.03\,\textcolor{accent!70}{\mdseries\fontsize{5.8}{7}\selectfont s}};
 
   \draw[ink, line width=0.55pt, -{Stealth[length=2.2mm, width=1.7mm]}]
     (15.75,1.60) .. controls (14.20,1.02) and (12.95,0.56) .. (12.45,0.75);
-  \node[text=ink, inner sep=0pt] at (13.80,1.45) {\fontsize{6.5}{7}\selectfont 91.3\% lower latency};
+  \node[text=ink, inner sep=0pt] at (13.80,1.45) {\fontsize{6.5}{7}\selectfont 94.8\% lower latency};
 
   \node[anchor=east, text=muted, inner sep=0pt] at (15.40,0.62) {\fontsize{6.0}{7}\selectfont vs.\ 1 GPU};
-  \node[anchor=east, text=accent, inner sep=0pt] at (17.15,0.62) {\fontsize{13.5}{14}\selectfont\bfseries 11.51×};
-  \node[anchor=west, text=accent, inner sep=0pt] at (12.95,1.08) {\fontsize{8.5}{9}\selectfont\bfseries NVFP4};
-  \node[anchor=west, text=muted, inner sep=0pt] at (10.68,0.17) {\fontsize{5.0}{6}\selectfont {\fontsize{6.8}{8}\selectfont\textcolor{accent}{\bfseries MiniMax-H3}} \textperiodcentered\ 50 steps \textperiodcentered\ 1344×768 \textperiodcentered\ PRO 5000 (PCIe, no NVLink)};
+  \node[anchor=east, text=accent, inner sep=0pt] at (17.15,0.62) {\fontsize{13.5}{14}\selectfont\bfseries 19.38×};
+  \node[anchor=west, text=muted, inner sep=0pt] at (10.68,0.17) {\fontsize{5.0}{6}\selectfont {\fontsize{6.8}{8}\selectfont\textcolor{accent}{\bfseries MiniMax-H3 FP8}} \textperiodcentered\ 50 steps \textperiodcentered\ 1344×768 \textperiodcentered\ PRO 5000 (PCIe, no NVLink)};
 \end{tikzpicture}
 \end{document}
