@@ -418,7 +418,8 @@ explicitly to reproduce the old path.
 - `min_width = D + ceil(D/G) * scale_bytes`, followed by the existing chunk-minimal 16-byte search
   over every send/receive split. Do not replace this with row-width-only alignment.
 - Quantization uses FP32 `inv_scale = 1 / scale` and the existing clamp -> FP16 -> FP8 rounding
-  sequence. Group scales are read and written with `memcpy`; do not assume scale or row alignment.
+  sequence. Do not assume scale/row alignment; read scales and write FP32 QKV scales with `memcpy`,
+  and write BF16 O scales via integer RNE bytes (see §15).
 - Group kernels use 2/4 lanes per 16/32-element group on the aligned vector path. D=24/40/72/264
   and D=66/68 cover fast-path tails and the scalar path. D=384/512 covers multiple warp iterations.
 
@@ -1040,3 +1041,16 @@ unchanged. Default-only FLUX runs confirmed `UAA_F8K_G16` (8.20s, 25.044 dB/0.97
 `UAA_F6K_G16` (8.03s, 29.848 dB/0.97118). Their previous G32 comparisons were 22.960/0.94120 and
 26.185/0.96580 respectively. G16 improves these measured image metrics but is slower than G32;
 treat this as an accuracy-driven default change, not a latency improvement.
+
+## 15. BF16 O-scale write fix for CUDA 13.0 ptxas (#1442, 2026-11-30)
+
+- **Bug & rule:** `ptxas 13.0.88` mislowers `__float2bfloat16_rn` + narrow byte stores (`memcpy` /
+  `uint8_t*`) into `F2I.U8.F16.TRUNC.NTZ` regardless of flags, corrupting BF16 scale low bytes
+  (fixed in CUDA 13.2). Keep `write_group_scale<true>` (`fp8_common.cuh`) on integer FP32->BF16 RNE
+  byte writes (exact since `scale >= epsilon > 0`) and use integer bit ops for any scalar
+  FP16/BF16-to-`uint8_t*` store while CUDA 13.0 builds AOT CUBINs.
+- **Scope:** Covers all 13 BF16-scale O packers (FP8/FP6/FP4, `per_token` & `per_group_{16,32}`,
+  `per_token_*` & `o_permute_*`). All 11 QKV packers (FP32 `write_group_scale<false>`, BF16 K `u16`
+  copy) and 21 dequantizers are unaffected.
+- **Gate:** Rebuild full `_C_ops`; on CUDA 13.0 verify `test_cuda_ulysses_o_scale.py` + byte-exact
+  `*_ops.py` and zero `F2I.U8.F16` in `cuobjdump -sass`.
