@@ -169,15 +169,15 @@ Return a dictionary keyed by pipeline component names:
 Call `apply` inside the example factory, not at module import time:
 
 ```python
-@ExampleRegister.register("ideogram4", default="ideogram-ai/ideogram-4-fp8")
+@ModelRegistry.register("ideogram4", default="ideogram-ai/ideogram-4-fp8")
 def ideogram4_example(args, **kwargs):
   from diffusers import Ideogram4Pipeline
   from ..loaders import Ideogram4Loader
 
   Ideogram4Loader().apply(Ideogram4Pipeline)
-  return Example(
+  return ModelAdapter(
     args=args,
-    init_config=ExampleInitConfig(
+    init_config=ModelConfig(
       pipeline_class=Ideogram4Pipeline,
       model_name_or_path=_path("ideogram-ai/ideogram-4-fp8"),
       ...
@@ -272,8 +272,8 @@ A loader is accepted only when all of the following hold:
 - A strict converted load leaves zero meta parameters.
 - Numeric output against the validated checkpoint is identical or reaches the normal PSNR/SSIM gate.
 - The patch lifecycle tests pass without leaking state.
-- CLI loading works through the normal `ExampleInitConfig` path.
-- No conversion code remains in `examples.py`.
+- CLI loading works through the normal `ModelConfig` path.
+- No conversion code remains in the model family module.
 
 ---
 
@@ -281,7 +281,7 @@ A loader is accepted only when all of the following hold:
 
 | Anti-pattern | Why it fails |
 |---|---|
-| Conversion in `examples.py` | Couples checkpoint format to CLI; external `from_pretrained` still fails |
+| Conversion in the model family module | Couples checkpoint format to CLI; external `from_pretrained` still fails |
 | Patching all of `DiffusionPipeline.from_pretrained` | Changes global loading for every pipeline and still misses class-specific dispatch in cases |
 | Auto-applying loaders at package import | Slows imports, hides side effects, and can break unrelated examples |
 | Catching every hub exception as "not FP8" | Turns an auth/network failure into a misleading bfloat16 load |
@@ -302,9 +302,9 @@ A loader is accepted only when all of the following hold:
 | Ideogram 4 FP8 loader | `src/cache_dit/loaders/ideogram4.py` |
 | Public exports | `src/cache_dit/loaders/__init__.py` |
 | Top-level API | `src/cache_dit/__init__.py` |
-| CLI activation | `src/cache_dit/cli/examples.py` |
+| CLI activation | `src/cache_dit/cli/models/` |
 | Loader tests | `tests/loaders/test_ideogram4_loader.py` |
-| CLI regression tests | `tests/utils/test_ideogram4_example.py` |
+| CLI regression tests | `tests/utils/test_ideogram4_model.py` |
 
 ---
 
@@ -326,5 +326,5 @@ A loader is accepted only when all of the following hold:
 - [ ] apply/remove/subclass/idempotence tests pass
 - [ ] Real checkpoint smoke through public from_pretrained
 - [ ] CLI applies the loader inside the factory
-- [ ] No checkpoint conversion left in examples.py
+- [ ] No checkpoint conversion left in the model family module
 ```

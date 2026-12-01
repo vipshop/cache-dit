@@ -110,7 +110,7 @@ Rules:
 - **Same workload**: identical resolution / frames / steps / seed across all rows. Video models:
   open with a small size, then run the acceptance table at the official size.
 - **Timing**: `--warmup 2 --repeat 2`; quote only `- Inference Time: X.XXs`, which is the mean over
-  `--repeat` (`cli/registers.py::Example.summary`). Compile cost is paid once during warmup, so
+  `--repeat` (`cli/registers.py::ModelAdapter.summary`). Compile cost is paid once during warmup, so
   a compiled row measured without warmup is garbage.
 - Flag disambiguation — these three are different things:
   - `--warmup N` / `--repeat N`: **timing** warmup / repeats.
@@ -214,7 +214,7 @@ The **file/dir name must be the tag** — §6 builds the table from those names.
 
 ```bash
 export TASK=perf_MYMODEL_1024x1024x1     # task dir; avoid <angle brackets>, they are shell operators
-export MODEL=MYMODEL                     # the cdit.generate example name, e.g. flux2
+export MODEL=MYMODEL                     # the cdit.generate registered model name, e.g. flux2
 export SEED=42
 export EXT=png                           # video models: mp4
 export LAYOUT=dir                        # image 1-vs-N mode: dir; video/flat: file

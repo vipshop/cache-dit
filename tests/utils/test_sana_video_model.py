@@ -1,4 +1,4 @@
-"""Regression tests for the SANA-Video (2B 480p) `generate` CLI examples.
+"""Regression tests for the SANA-Video (2B 480p) `generate` CLI models.
 
 Both entries load the released diffusers checkpoint, so the factories must resolve to diffusers'
 `SanaVideoPipeline` / `SanaImageToVideoPipeline` and keep the released recipe (480x832, `frames=81`,
@@ -6,7 +6,7 @@ CFG 6, 50 DPM steps). The pipeline names its frame count `frames`, not `num_fram
 one wiring detail that silently falls back to the pipeline default when it is dropped.
 
 Usage:
-  python -m pytest tests/utils/test_sana_video_example.py -q
+  python -m pytest tests/utils/test_sana_video_model.py -q
 """
 
 import argparse
@@ -14,23 +14,17 @@ import argparse
 import pytest
 
 from cache_dit.cli import registers
-from cache_dit.cli import sana_video_example as public_example
-from cache_dit.cli.examples import (
-  _env_path_mapping,
-  _path_env_mapping,
-  _SANA_VIDEO_NEGATIVE_PROMPT,
-  _SANA_VIDEO_PROMPT,
-  sana_video_example,
-  sana_video_i2v_example,
-)
-from cache_dit.cli.registers import ExampleRegister, ExampleType
+from cache_dit.cli.models.sana_video import sana_video_model as public_model
+from cache_dit.cli.models._paths import _env_path_mapping, _path_env_mapping
+from cache_dit.cli.models.sana_video import _SANA_VIDEO_NEGATIVE_PROMPT, _SANA_VIDEO_PROMPT, sana_video_model, sana_video_i2v_model
+from cache_dit.cli.registers import ModelRegistry, TaskType
 
 _DEFAULT = "Efficient-Large-Model/SANA-Video_2B_480p_diffusers"
 
 
 @pytest.fixture(autouse=True)
 def _cpu_distributed(monkeypatch):
-  """`Example.__init__` asks the distributed helpers whether this run is parallel."""
+  """`ModelAdapter.__init__` asks the distributed helpers whether this run is parallel."""
 
   monkeypatch.setattr(registers, "maybe_init_distributed", lambda _args: (0, "cpu"))
 
@@ -43,7 +37,7 @@ def _clear_model_env(monkeypatch):
 
 
 def _data_args(**overrides) -> argparse.Namespace:
-  """Every attribute `ExampleInputData.data()` reads, so the forwarding can be asserted."""
+  """Every attribute `ModelInput.data()` reads, so the forwarding can be asserted."""
 
   values = dict(
     model_path=None,
@@ -88,23 +82,23 @@ def _factory_args(**overrides) -> argparse.Namespace:
 
 
 def test_examples_are_registered():
-  names = ExampleRegister.list_examples()
+  names = ModelRegistry.list_models()
   assert "sana_video" in names
   assert "sana_video_i2v" in names
-  assert ExampleRegister.get_default("sana_video") == _DEFAULT
-  assert ExampleRegister.get_default("sana_video_i2v") == _DEFAULT
+  assert ModelRegistry.get_default("sana_video") == _DEFAULT
+  assert ModelRegistry.get_default("sana_video_i2v") == _DEFAULT
 
 
 def test_public_reexport_points_at_the_same_factory():
-  assert public_example is sana_video_example
+  assert public_model is sana_video_model
 
 
 def test_env_mapping_and_default_path():
   assert _env_path_mapping["SANA_VIDEO_DIR"] == _DEFAULT
   assert _path_env_mapping[_DEFAULT] == "SANA_VIDEO_DIR"
 
-  example = sana_video_example(_factory_args())
-  assert example.init_config.model_name_or_path == _DEFAULT
+  model = sana_video_model(_factory_args())
+  assert model.init_config.model_name_or_path == _DEFAULT
 
   # SANA-Video 2.0 must keep its own mapping: the two families share a name prefix only.
   assert _env_path_mapping["SANA_VIDEO2_DIR"] != _DEFAULT
@@ -113,11 +107,11 @@ def test_env_mapping_and_default_path():
 def test_t2v_defaults_follow_the_release_recipe():
   from diffusers import SanaVideoPipeline
 
-  example = sana_video_example(_factory_args())
-  assert example.init_config.pipeline_class is SanaVideoPipeline
-  assert example.init_config.task_type == ExampleType.T2V
+  model = sana_video_model(_factory_args())
+  assert model.init_config.pipeline_class is SanaVideoPipeline
+  assert model.init_config.task_type == TaskType.T2V
 
-  data = example.input_data
+  data = model.input_data
   assert data.height == 480
   assert data.width == 832
   assert data.num_inference_steps == 50
@@ -146,7 +140,7 @@ def test_video_output_keeps_one_frame_per_timestep():
   class _Output:
     videos = [frames]  # diffusers convention: one list per batch entry
 
-  parsed = parse_audio_video_output(_Output(), ExampleType.T2V)
+  parsed = parse_audio_video_output(_Output(), TaskType.T2V)
   video = parsed["video"]
   assert isinstance(video, list)
   assert len(video) == len(frames), f"frame list collapsed to {len(video)}"
@@ -157,12 +151,12 @@ def test_video_output_keeps_one_frame_per_timestep():
 def test_i2v_defaults_match_the_t2v_canvas(monkeypatch):
   from diffusers import SanaImageToVideoPipeline
 
-  monkeypatch.setattr("cache_dit.cli.examples.load_image", lambda *args, **kwargs: "IMAGE")
-  example = sana_video_i2v_example(_factory_args(image_path="dummy.png"))
+  monkeypatch.setattr("cache_dit.cli.models.sana_video.load_image", lambda *args, **kwargs: "IMAGE")
+  model = sana_video_i2v_model(_factory_args(image_path="dummy.png"))
 
-  assert example.init_config.pipeline_class is SanaImageToVideoPipeline
-  assert example.init_config.task_type == ExampleType.I2V
-  data = example.input_data
+  assert model.init_config.pipeline_class is SanaImageToVideoPipeline
+  assert model.init_config.task_type == TaskType.I2V
+  data = model.input_data
   assert data.image == "IMAGE"
   assert (data.height, data.width) == (480, 832)
   assert data.extra_input_kwargs["frames"] == 81
@@ -173,14 +167,14 @@ def test_frames_flag_reaches_the_pipeline_kwargs(monkeypatch):
 
   from PIL import Image
 
-  # The factory and `ExampleInputData.data()` each imported `load_image` into their own module.
+  # The factory and `ModelInput.data()` each imported `load_image` into their own module.
   fake_loader = lambda *args, **kwargs: Image.new("RGB", (8, 8))
-  monkeypatch.setattr("cache_dit.cli.examples.load_image", fake_loader)
+  monkeypatch.setattr("cache_dit.cli.models.sana_video.load_image", fake_loader)
   monkeypatch.setattr(registers, "load_image", fake_loader)
 
   for requested, expected in ((None, 81), (77, 77)):
     args = _data_args(image_path="dummy.png", num_frames=requested)
-    example = sana_video_i2v_example(args)
-    kwargs = example.input_data.data(args)
+    model = sana_video_i2v_model(args)
+    kwargs = model.input_data.data(args)
     assert kwargs["frames"] == expected
     assert "num_frames" not in kwargs

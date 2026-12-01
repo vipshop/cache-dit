@@ -94,7 +94,7 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 |---|---|---|
 | `--host` | `127.0.0.1` | 监听地址 |
 | `--port` | `8000` | 监听端口 |
-| `--served-model-name` | example 名 | `/v1/models` 返回的 model id |
+| `--served-model-name` | 注册模型名 | `/v1/models` 返回的 model id |
 | `--output-dir` | `./outputs/serve` | 图像/视频落盘目录 |
 | `--api-key` | `$CACHE_DIT_API_KEY` | 可选 Bearer token；`/health` 保持公开 |
 | `--max-image-mb` | `20` | 单图上传上限 |
@@ -367,7 +367,7 @@ C1_DBCache_F1B0_W8I1M0MC3_R0.2_CFG0_T1O1_Ulysses2_UF8K_G16_float8_per_row_native
 | `src/cache_dit/cli/optimize.py` | cache/parallel/quantize 的应用顺序与 steps mask |
 | `src/cache_dit/cli/compile.py` | compile / CUDA Graph / fullgraph |
 | `src/cache_dit/cli/offload.py` | CPU offload 与 AdaLN 相关约束 |
-| `src/cache_dit/cli/registers.py` | `Example.run`、进度条、计时与 summary |
+| `src/cache_dit/cli/registers.py` | `ModelAdapter.run`、进度条、计时与 summary |
 | `src/cache_dit/cli/serve/` | FastAPI 服务、请求映射、视频任务与 Ray engine |
 | `src/cache_dit/convert.py` | `python3 -m cache_dit.convert` 模块入口（与 `cache-dit-convert` 等价） |
 | `src/cache_dit/quantization/converter.py` | `cache-dit-convert` 的参数、量化与序列化产物 |

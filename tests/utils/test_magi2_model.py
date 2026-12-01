@@ -1,12 +1,13 @@
-"""CLI registration tests for the MAGI-2 Preview example.
+"""CLI registration tests for the MAGI-2 Preview model.
 
 `python -m cache_dit.generate magi2_t2va` must resolve without importing the 114B model code, and the
-example must expose the released task type (video **with** audio) plus the `MAGI2_DIR` override.
+model must expose the released task type (video **with** audio) plus the `MAGI2_DIR` override.
 """
 import argparse
 
-from cache_dit.cli.examples import _env_path_mapping, magi2_i2va_example, magi2_t2va_example
-from cache_dit.cli.registers import ExampleRegister, ExampleType
+from cache_dit.cli.models._paths import _env_path_mapping
+from cache_dit.cli.models.magi2 import magi2_i2va_model, magi2_t2va_model
+from cache_dit.cli.registers import ModelRegistry, TaskType
 
 
 def _args(**overrides) -> argparse.Namespace:
@@ -28,7 +29,7 @@ def _args(**overrides) -> argparse.Namespace:
 def test_examples_are_registered():
   """Both entry points must be discoverable by name."""
 
-  names = ExampleRegister.list_examples()
+  names = ModelRegistry.list_models()
   assert "magi2_t2va" in names
   assert "magi2_i2va" in names
 
@@ -42,24 +43,24 @@ def test_env_path_mapping_uses_the_checkpoint_root_variable():
 def test_t2va_example_defaults():
   """The task type must carry audio, and the defaults must stay in development geometry."""
 
-  example = magi2_t2va_example(_args())
-  assert example.init_config.task_type == ExampleType.T2VA
-  assert example.input_data.height % 16 == 0
-  assert example.input_data.width % 16 == 0
-  assert example.input_data.num_inference_steps == 4
+  model = magi2_t2va_model(_args())
+  assert model.init_config.task_type == TaskType.T2VA
+  assert model.input_data.height % 16 == 0
+  assert model.input_data.width % 16 == 0
+  assert model.input_data.num_inference_steps == 4
   # MAGI-2 names its geometry `latent_frames` / `audio_frames`; `--num-frames` must not be forwarded.
-  assert example.input_data.use_num_frames is False
-  assert example.input_data.extra_input_kwargs["latent_frames"] == 4
-  assert example.input_data.extra_input_kwargs["audio_frames"] == 32
+  assert model.input_data.use_num_frames is False
+  assert model.input_data.extra_input_kwargs["latent_frames"] == 4
+  assert model.input_data.extra_input_kwargs["audio_frames"] == 32
 
 
 def test_t2va_example_honours_cli_overrides():
-  """`--height/--width/--steps` must reach the example."""
+  """`--height/--width/--steps` must reach the model."""
 
-  example = magi2_t2va_example(_args(height=320, width=576, num_inference_steps=8))
-  assert example.input_data.height == 320
-  assert example.input_data.width == 576
-  assert example.input_data.num_inference_steps == 8
+  model = magi2_t2va_model(_args(height=320, width=576, num_inference_steps=8))
+  assert model.input_data.height == 320
+  assert model.input_data.width == 576
+  assert model.input_data.num_inference_steps == 8
 
 
 def test_i2va_example_requires_a_reference_still():
@@ -68,4 +69,4 @@ def test_i2va_example_requires_a_reference_still():
   import pytest
 
   with pytest.raises(ValueError, match="--image-path"):
-    magi2_i2va_example(_args())
+    magi2_i2va_model(_args())

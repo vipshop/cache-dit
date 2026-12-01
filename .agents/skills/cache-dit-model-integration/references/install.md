@@ -20,7 +20,7 @@ For model integration changes that only touch Python files, install cache-dit in
 pip install -e "." --no-build-isolation
 ```
 
-SVDQuant C++ compilation is not required for Python-only model integration, Cache adapters, CP/TP planners, CLI example registration, TE-P planners, VAE-P planners, or test command updates.
+SVDQuant C++ compilation is not required for Python-only model integration, Cache adapters, CP/TP planners, CLI model registration, TE-P planners, VAE-P planners, or test command updates.
 
 ## I.3 When a Rebuild Is Needed
 

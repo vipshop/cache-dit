@@ -17,13 +17,8 @@ import argparse
 
 import pytest
 
-from cache_dit.cli.examples import (
-  _ph3_image_cache_config,
-  _ph3_image_post_init,
-  ph3_image_edit_example,
-  ph3_image_example,
-)
-from cache_dit.cli.registers import ExampleRegister
+from cache_dit.cli.models.ph3_image import _ph3_image_cache_config, _ph3_image_post_init, ph3_image_edit_model, ph3_image_model
+from cache_dit.cli.registers import ModelRegistry
 
 
 class _FakePipe:
@@ -67,17 +62,17 @@ def _args(**overrides) -> argparse.Namespace:
     image_path=None,
     parallel_type=None,
     config_path=None,
-    example="ph3_image",
+    model="ph3_image",
   )
   base.update(overrides)
   return argparse.Namespace(**base)
 
 
 def test_both_workflows_are_registered():
-  assert "ph3_image" in ExampleRegister.list_examples()
-  assert "ph3_image_edit" in ExampleRegister.list_examples()
-  assert ExampleRegister.get_default("ph3_image") == "PrunaAI/P-H3-Image"
-  assert ExampleRegister.get_default("ph3_image_edit") == "PrunaAI/P-H3-Image"
+  assert "ph3_image" in ModelRegistry.list_models()
+  assert "ph3_image_edit" in ModelRegistry.list_models()
+  assert ModelRegistry.get_default("ph3_image") == "PrunaAI/P-H3-Image"
+  assert ModelRegistry.get_default("ph3_image_edit") == "PrunaAI/P-H3-Image"
 
 
 def test_each_workflow_prunes_to_its_own_block_chain():
@@ -102,8 +97,8 @@ def test_each_workflow_prunes_to_its_own_block_chain():
 
 
 def test_examples_select_their_workflow_and_skip_the_step_count():
-  text2image = ph3_image_example(_args())
-  edit = ph3_image_edit_example(_args())
+  text2image = ph3_image_model(_args())
+  edit = ph3_image_edit_model(_args())
 
   assert text2image.init_config.modular_workflow == "text2image"
   assert edit.init_config.modular_workflow == "image_conditioned"

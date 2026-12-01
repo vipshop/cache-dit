@@ -279,12 +279,22 @@ def test_minimax_h3_ffn_rearrange_is_guarded_against_a_second_call():
     planner.rearrange_ffn_weight(block, tp_size=2)
 
 
-@pytest.mark.parametrize("workflow", ["t2va", "fl2va", "ref2va"])
-@pytest.mark.parametrize("device", [
-  "cpu",
-  pytest.param(
-    "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable"))
-])
+_CUDA_PROFILER_CASES = [
+  pytest.param(workflow,
+               "cuda",
+               id=f"cuda-{workflow}",
+               marks=pytest.mark.skipif(not torch.cuda.is_available(),
+                                        reason="CUDA is unavailable"))
+  for workflow in ("t2va", "fl2va", "ref2va")
+]
+_CPU_PROFILER_CASES = [
+  pytest.param(workflow, "cpu", id=f"cpu-{workflow}") for workflow in ("t2va", "fl2va", "ref2va")
+]
+
+
+# CUDA cases run first: a CPU-only Torch profiler session in this process makes later CUDA sessions
+# export CPU ops only, even though the GPU work itself ran.
+@pytest.mark.parametrize(("workflow", "device"), _CUDA_PROFILER_CASES + _CPU_PROFILER_CASES)
 def test_profiler_preserves_minimax_loop_and_captures_complete_steps(workflow, device, monkeypatch,
                                                                      tmp_path):
   from diffusers import MiniMaxH3Scheduler, MiniMaxH3ModularPipeline

@@ -7,11 +7,11 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from cache_dit.cli.serve.app import create_app
-from conftest import FakeExample, make_args, png_bytes
+from conftest import FakeModelAdapter, make_args, png_bytes
 
 
-def test_generations_b64_health_models_and_content(example, tmp_path):
-  app = create_app(example, make_args(tmp_path))
+def test_generations_b64_health_models_and_content(model, tmp_path):
+  app = create_app(model, make_args(tmp_path))
   client = TestClient(app)
 
   assert client.get("/health").json()["status"] == "ok"
@@ -48,11 +48,11 @@ def test_generations_b64_health_models_and_content(example, tmp_path):
   assert Image.open(io.BytesIO(content.content)).size == (32, 32)
   with client:
     pass
-  assert example.closed
+  assert model.closed
 
 
-def test_protocol_error_envelope(example, tmp_path):
-  client = TestClient(create_app(example, make_args(tmp_path)))
+def test_protocol_error_envelope(model, tmp_path):
+  client = TestClient(create_app(model, make_args(tmp_path)))
   response = client.post("/v1/images/generations", json={"prompt": "x", "n": 2})
   assert response.status_code == 400
   assert response.json()["error"]["param"] == "n"
@@ -66,8 +66,8 @@ def test_protocol_error_envelope(example, tmp_path):
 
 
 def test_fixed_sample_sigmas_locks_steps(tmp_path):
-  example = FakeExample(sample_sigmas=[1.0, 0.8, 0.6, 0.4])
-  client = TestClient(create_app(example, make_args(tmp_path)))
+  model = FakeModelAdapter(sample_sigmas=[1.0, 0.8, 0.6, 0.4])
+  client = TestClient(create_app(model, make_args(tmp_path)))
   response = client.post("/v1/images/generations", json={"prompt": "x", "num_inference_steps": 2})
   assert response.status_code == 400
   assert response.json()["error"]["code"] == "steps_locked"
@@ -76,9 +76,9 @@ def test_fixed_sample_sigmas_locks_steps(tmp_path):
 
 
 def test_actual_config_steps_mask_locks_steps(tmp_path):
-  example = FakeExample(steps_mask=False)
-  example.args._serve_locked_steps = 4
-  client = TestClient(create_app(example, make_args(tmp_path)))
+  model = FakeModelAdapter(steps_mask=False)
+  model.args._serve_locked_steps = 4
+  client = TestClient(create_app(model, make_args(tmp_path)))
   response = client.post("/v1/images/generations", json={"prompt": "x", "num_inference_steps": 2})
   assert response.status_code == 400
   assert response.json()["error"]["code"] == "steps_locked"
@@ -86,8 +86,8 @@ def test_actual_config_steps_mask_locks_steps(tmp_path):
   assert response.status_code == 200
 
 
-def test_edits_single_and_multiple_images(edit_example, tmp_path):
-  client = TestClient(create_app(edit_example, make_args(tmp_path)))
+def test_edits_single_and_multiple_images(edit_model, tmp_path):
+  client = TestClient(create_app(edit_model, make_args(tmp_path)))
   files = [
     ("image", ("a.png", png_bytes(), "image/png")),
     ("prompt", (None, "make it blue")),
@@ -108,8 +108,8 @@ def test_edits_single_and_multiple_images(edit_example, tmp_path):
   assert response.status_code in (400, 422)
 
 
-def test_edits_accepts_openai_sdk_array_field(edit_example, tmp_path):
-  client = TestClient(create_app(edit_example, make_args(tmp_path)))
+def test_edits_accepts_openai_sdk_array_field(edit_model, tmp_path):
+  client = TestClient(create_app(edit_model, make_args(tmp_path)))
   files = [
     ("image[]", ("a.png", png_bytes(), "image/png")),
     ("image[]", ("b.png", png_bytes(color="black"), "image/png")),
@@ -120,15 +120,15 @@ def test_edits_accepts_openai_sdk_array_field(edit_example, tmp_path):
   assert response.status_code == 200, response.text
 
 
-def test_edit_mask_uses_openai_alpha_semantics(edit_example, tmp_path):
+def test_edit_mask_uses_openai_alpha_semantics(edit_model, tmp_path):
   captured = {}
 
   def infer(kwargs, *, seed=None):
     captured.update(kwargs)
-    return edit_example.pipe(**kwargs)
+    return edit_model.pipe(**kwargs)
 
-  edit_example.infer = infer
-  client = TestClient(create_app(edit_example, make_args(tmp_path)))
+  edit_model.infer = infer
+  client = TestClient(create_app(edit_model, make_args(tmp_path)))
   mask = Image.new("RGBA", (16, 16), (255, 255, 255, 255))
   mask.putpixel((0, 0), (0, 0, 0, 0))
   buffer = io.BytesIO()
@@ -156,8 +156,8 @@ def test_edit_mask_uses_openai_alpha_semantics(edit_example, tmp_path):
   assert response.json()["error"]["code"] == "invalid_mask"
 
 
-def test_task_gate_and_api_key(example, tmp_path):
-  client = TestClient(create_app(example, make_args(tmp_path, api_key="secret")))
+def test_task_gate_and_api_key(model, tmp_path):
+  client = TestClient(create_app(model, make_args(tmp_path, api_key="secret")))
   assert client.get("/health").status_code == 200
   assert client.get("/v1/models").status_code == 401
   assert client.get("/v1/models", headers={"Authorization": "Bearer secret"}).status_code == 200

@@ -21,7 +21,7 @@ CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.serve \
   --compile-config 'transformer,text,vae'
 ```
 
-The positional argument and acceleration flags are the same as `cache_dit.generate`. A local model directory is matched to a registered example by basename; add `--task IE2I` when one checkpoint has both T2I and editing examples. `cache-dit-serve` is the equivalent console entry point. The HTTP listener opens only after model loading, Ray worker initialization, warmup, and any SVDQ few-shot quantization have completed.
+The positional argument and acceleration flags are the same as `cache_dit.generate`. A local model directory is matched to a registered model by basename; add `--task IE2I` when one checkpoint has both T2I and editing models. `cache-dit-serve` is the equivalent console entry point. The HTTP listener opens only after model loading, Ray worker initialization, warmup, and any SVDQ few-shot quantization have completed.
 
 T2V and T2VA use the same command. Wan runs with one Ray actor, MiniMax-H3 can stream its AdaLN tables and text encoder on one GPU, and the 4-GPU H3 recipe combines TP2 + Ulysses2 with text/VAE component parallelism, FP8 GEMM, FP4 attention and the model's default DBCache preset. Ulysses Anything Attention accepts arbitrary prompt-dependent packed sequence lengths:
 
@@ -49,14 +49,14 @@ Common server flags:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--host` / `--port` | `127.0.0.1` / `8000` | Listen address |
-| `--served-model-name` | Example name | Model id returned by `/v1/models` |
+| `--served-model-name` | Registered model name | Model id returned by `/v1/models` |
 | `--output-dir` | `./outputs/serve` | Generated image and video directory |
 | `--api-key` | `$CACHE_DIT_API_KEY` | Optional bearer token; `/health` remains public |
 | `--max-image-mb` | `20` | Per-upload size limit |
 | `--public-url` | Request base URL | URL prefix used behind a reverse proxy |
 | `--ray-address` | None | Existing Ray cluster address |
 | `--ray-runtime-env` | None | JSON object forwarded to `ray.init` |
-| `--ray-transfer-backend` | `auto` | `auto`, `save_pretrained`, `from_pretrained`, or `object_store` |
+| `--ray-transfer-backend` | `auto` | `auto` rebuilds a pipeline from the model directory inside each worker, avoiding a full-pipeline object-store copy; the other values are `save_pretrained`, `from_pretrained`, and `object_store` |
 
 ## OpenAI-compatible API
 
@@ -79,7 +79,7 @@ curl -s http://127.0.0.1:8000/v1/images/edits \
   -F response_format=b64_json
 ```
 
-`n` must be 1. `response_format` defaults to `b64_json`; `url` returns a local content URL. `output_format` defaults to lossy JPEG at quality 95 to minimize response latency and payload size; pass `output_format="png"` for lossless pixels or `webp` for another compressed format. Responses also report `output_format`, `output_bytes`, `inference_time_s`, and `serialization_time_s` so model execution and response encoding can be measured separately. `seed`, `num_inference_steps`, `guidance_scale`, `true_cfg_scale`, and `negative_prompt` are Cache-Dit extension fields (use `extra_body` with the OpenAI SDK). Request fields override startup CLI defaults, which override example defaults. `stream=true`, `partial_images>0`, `background=transparent`, and task-mismatched requests return an OpenAI-style 400 error. `steps_mask` or a checkpoint-provided fixed `sample_sigmas` locks the native step count.
+`n` must be 1. `response_format` defaults to `b64_json`; `url` returns a local content URL. `output_format` defaults to lossy JPEG at quality 95 to minimize response latency and payload size; pass `output_format="png"` for lossless pixels or `webp` for another compressed format. Responses also report `output_format`, `output_bytes`, `inference_time_s`, and `serialization_time_s` so model execution and response encoding can be measured separately. `seed`, `num_inference_steps`, `guidance_scale`, `true_cfg_scale`, and `negative_prompt` are Cache-Dit extension fields (use `extra_body` with the OpenAI SDK). Request fields override startup CLI defaults, which override model defaults. `stream=true`, `partial_images>0`, `background=transparent`, and task-mismatched requests return an OpenAI-style 400 error. `steps_mask` or a checkpoint-provided fixed `sample_sigmas` locks the native step count.
 
 ## OpenAI Videos
 
@@ -102,9 +102,9 @@ curl -s http://127.0.0.1:8000/v1/videos/VIDEO_ID/content?variant=video \
 curl -s -X DELETE http://127.0.0.1:8000/v1/videos/VIDEO_ID
 ```
 
-`seconds` and the `num_frames` extension are mutually exclusive. `fps` selects the output cadence unless the pipeline has a fixed native rate. Wan aligns frames down to `4*n+1`; H3 aligns up to `17*n+5`, uses 24 fps and accepts only aligned durations from 5 to 15 seconds. Omitting both duration fields preserves the example default (49 frames for Wan, 124 for H3). Responses always report the actual aligned `num_frames`, `seconds`, `size`, `fps`, output bytes, inference/serialization time and, when present, audio sampling rate. `input_reference`, remix, streaming, thumbnails and spritesheets are rejected explicitly. Missing T2VA audio, missing sampling-rate metadata and audio mux failures mark the job `failed` rather than silently dropping the soundtrack.
+`seconds` and the `num_frames` extension are mutually exclusive. `fps` selects the output cadence unless the pipeline has a fixed native rate. Wan aligns frames down to `4*n+1`; H3 aligns up to `17*n+5`, uses 24 fps and accepts only aligned durations from 5 to 15 seconds. Omitting both duration fields preserves the model default (49 frames for Wan, 124 for H3). Responses always report the actual aligned `num_frames`, `seconds`, `size`, `fps`, output bytes, inference/serialization time and, when present, audio sampling rate. `input_reference`, remix, streaming, thumbnails and spritesheets are rejected explicitly. Missing T2VA audio, missing sampling-rate metadata and audio mux failures mark the job `failed` rather than silently dropping the soundtrack.
 
-The example client uses the OpenAI SDK raw-response create/retrieve methods and `download_content`:
+The sample client uses the OpenAI SDK raw-response create/retrieve methods and `download_content`:
 
 ```bash
 python3 examples/serve/video_client.py \
@@ -116,7 +116,7 @@ OpenAI SDK 2.6.1 restricts typed `Video` responses to Sora model ids and four So
 
 ## Acceleration support and limits
 
-The driver is a normal uvicorn process; model ranks are Ray actors managed only by `cache_dit.ray`. Inference calls are serialized with an `asyncio.Lock`; CPU encoding can overlap the next inference. Client disconnects do not cancel an in-flight Ray call; the server waits for it to finish before accepting the next request.
+The driver is a normal uvicorn process; model ranks are Ray actors managed only by `cache_dit.ray`. With the default `--ray-transfer-backend auto`, workers rebuild the pipeline from the model directory instead of receiving a serialized full pipeline through the Ray object store; this keeps large modular checkpoints such as MiniMax-H3 from being duplicated in Plasma and in every worker at once. Inference calls are serialized with an `asyncio.Lock`; CPU encoding can overlap the next inference. Client disconnects do not cancel an in-flight Ray call; the server waits for it to finish before accepting the next request.
 
 Supported: DBCache/calibrators, transformer and primary text-encoder quantization, attention backends, Ulysses/Ring/TP, TE-P/VAE-P/ControlNet-P, transformer and component compilation, generic pipeline CPU/sequential/layerwise offload, VAE tiling/slicing, SVDQ few-shot including its own layerwise offload, and AdaLN host residency/online plans. Component parallelism must be written with an active degree greater than one, for example `--parallel-config 'tp=2,text=true'`; a modifier by itself is rejected instead of silently doing nothing. Each worker applies offload after cache/parallelism, quantization, compile and VAE extras instead of moving the full pipeline first. AdaLN cannot be combined with SVDQ few-shot layerwise offload because that quantization controller must own initial placement.
 

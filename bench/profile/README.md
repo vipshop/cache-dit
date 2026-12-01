@@ -10,7 +10,7 @@ PYTHONPATH=src python bench/profile/run.py flux --profile --sampling-config 'ste
     --no-profile-with-stack --profile-dir /tmp/cache_dit_profiles
 ```
 
-The runner reuses the registered example's inputs, loading, optimization, generators, media parsers
+The runner reuses the registered model's inputs, loading, optimization, generators, media parsers
 and output writer. It completes the original warmup, then collects each formal repeat separately.
 `--repeat 2 --profile-ranges all` produces two CUDA traces per rank; `generate --profile` combines
 its formal repeats into one trace per rank. Initialization, optimization and warmup are outside
@@ -18,28 +18,29 @@ collection in both paths.
 
 ## Model-Specific Instrumentation
 
-The default factory is the existing `ExampleRegister`. An optional
-`--example-factory module:function` selects a callable with the same `(args) -> Example` form.
-It configures the example before pipeline construction. The runner does not select instrumentation
+The default factory is the model registry. An optional
+`--model-factory module:function` selects a callable with the same `(args) -> ModelAdapter` form; the
+legacy `--example-factory` is an alias.
+It configures the model before pipeline construction. The runner does not select instrumentation
 or reject numeric windows based on a model name.
 
-[model/minimax_h3.py](model/minimax_h3.py) provides `create_example`, which selects profiling blocks through the
-existing `ExampleInitConfig.modular_blocks_factory` field. Use the same factory for all three
+[model/minimax_h3.py](model/minimax_h3.py) provides `create_model`, which selects profiling blocks through the
+existing `ModelConfig.modular_blocks_factory` field. Use the same factory for all three
 registered workflows:
 
 ```bash
 PYTHONPATH=src python bench/profile/run.py minimax_h3 \
-    --example-factory model.minimax_h3:create_example --model-path /path/to/MiniMax-H3 \
+    --model-factory model.minimax_h3:create_model --model-path /path/to/MiniMax-H3 \
     --profile --profile-ranges 0-2 --no-profile-with-stack
 ```
 
-Use `minimax_h3_fl2va` or `minimax_h3_ref2va` as the example for those workflows, retaining the same
+Use `minimax_h3_fl2va` or `minimax_h3_ref2va` as the model for those workflows, retaining the same
 factory and the ordinary image/reference arguments. Their original components, state handling,
 computation blocks and workflow pruning remain unchanged. A normal generate invocation uses the
 upstream blocks.
 
 Other models can supply their own factory without changing `run.py`. Whole-request collection
-works with ordinary examples. Numeric windows require an actual loop integrated with
+works with ordinary models. Numeric windows require an actual loop integrated with
 [`profile_steps()`](../../docs/user_guide/PROFILER.md#add-complete-step-boundaries); selecting a
 factory does not itself provide that integration. A normally completed numeric request without a
 step context raises `RuntimeError` after the inference call. It does not fall back to `all`.
@@ -70,11 +71,11 @@ Model, input, optimization and output arguments come from the existing CLI parse
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--example-factory` | Existing registry | Explicit `module:function` that returns an `Example` |
+| `--model-factory` | Existing registry | Explicit `module:function` that returns a `ModelAdapter`; `--example-factory` is a deprecated alias |
 | `--profile` | Off | Enable collection for each formal repeat |
 | `--profile-collector` | `torch` | Torch export or CUDA gates for external Nsight collection |
 | `--profile-ranges` | `all` | Whole request or inclusive complete-step windows |
-| `--profile-name` | `<example>_profile` | Torch filename prefix |
+| `--profile-name` | `<model>_profile` | Torch filename prefix |
 | `--profile-dir` | Environment value or `/tmp/cache_dit_profiles` | Torch output directory |
 | `--profile-activities` | `CPU GPU` | Torch activities; add `MEM` for memory recording |
 | `--no-profile-with-stack` | Stacks enabled | Omit Python stacks from Torch traces |
@@ -105,20 +106,20 @@ requests and loops. Each window produces a report; `defer` postpones report gene
 
 For single-node multi-GPU collection, put one `nsys profile` outside `torchrun` so each report
 contains the workers together. Every rank must enter the same requests and windows. The profiler
-uses the existing default CPU/Gloo group for healthy start/stop coordination; the examples' hybrid
+uses the existing default CPU/Gloo group for healthy start/stop coordination; the models' hybrid
 group satisfies this contract. It does not initialize or reconfigure groups itself. Error cleanup
 avoids new collectives and preserves the original model exception.
 
 ## MiniMax-H3 with Cache and Compile
 
 Keep the complete workload and warm up the same computation and cache paths before collecting.
-This t2va example uses TP2, text encoder parallelism, default DBCache, regional compile and native
+This t2va model uses TP2, text encoder parallelism, default DBCache, regional compile and native
 attention. Replace the checkpoint path:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 PYTHONPATH=src \
 python -m torch.distributed.run --standalone --nproc_per_node=2 \
-    bench/profile/run.py minimax_h3 --example-factory model.minimax_h3:create_example \
+    bench/profile/run.py minimax_h3 --model-factory model.minimax_h3:create_model \
     --model-path /path/to/MiniMax-H3 \
     --parallel-params 'tp=2,text=true' --cache-params 'type=DBCache' --compile-config 'transformer' \
     --attn-params type=native --extra-config vae_tiling=true \
@@ -137,7 +138,7 @@ nsys profile --trace=cuda,nvtx --cuda-flush-interval=100 --sample=none --cpuctxs
     --capture-range=cudaProfilerApi --capture-range-end=repeat:2:defer --kill=none \
     -o /tmp/minimax_h3_tp2 \
     python -m torch.distributed.run --standalone --nproc_per_node=2 \
-        bench/profile/run.py minimax_h3 --example-factory model.minimax_h3:create_example \
+        bench/profile/run.py minimax_h3 --model-factory model.minimax_h3:create_model \
         --model-path /path/to/MiniMax-H3 \
         --parallel-params 'tp=2,text=true' --cache-params 'type=DBCache' --compile-config 'transformer' \
         --attn-params type=native --extra-config vae_tiling=true \

@@ -27,17 +27,13 @@ import torch
 from PIL import Image
 
 from cache_dit.cli import registers
-from cache_dit.cli.examples import (
-  _MINIMAX_H3_CACHE_THRESHOLDS,
-  _MINIMAX_H3_DEFAULT_THRESHOLD,
-  _minimax_h3_cache_config,
-)
+from cache_dit.cli.models.minimax_h3 import _MINIMAX_H3_CACHE_THRESHOLDS, _MINIMAX_H3_DEFAULT_THRESHOLD, _minimax_h3_cache_config
 from cache_dit.cli.registers import (
-  ExampleInputData,
-  ExampleOutputData,
-  ExampleType,
+  ModelInput,
+  ModelOutput,
+  TaskType,
   _AUDIO_VIDEO_TASKS,
-  Example,
+  ModelAdapter,
   parse_audio_video_output,
 )
 from cache_dit.caching.block_adapters.adapters import minimax_h3_adapter
@@ -49,7 +45,7 @@ from bench.profile import run as profile_run
 
 
 def _data_args(**overrides) -> argparse.Namespace:
-  """Namespace with the attributes `ExampleInputData.data` reads."""
+  """Namespace with the attributes `ModelInput.data` reads."""
   values = dict(
     model_path=None,
     cache=False,
@@ -68,7 +64,7 @@ def _data_args(**overrides) -> argparse.Namespace:
     generator_device=None,
     seed=None,
     extra_input_kwargs=None,
-    # `Example.__init__` asks the distributed helpers whether this run is parallel
+    # `ModelAdapter.__init__` asks the distributed helpers whether this run is parallel
     parallel_type=None,
     config_path=None,
   )
@@ -84,13 +80,13 @@ def _write_image(tmp_path, name: str, size=(80, 40)) -> str:
 
 def test_fl2va_belongs_to_the_audio_video_tasks():
   """`call_pipe` and `run` share this set, so a new enum member has to be wired here."""
-  assert _AUDIO_VIDEO_TASKS == frozenset({ExampleType.T2VA, ExampleType.FL2VA, ExampleType.REF2VA})
+  assert _AUDIO_VIDEO_TASKS == frozenset({TaskType.T2VA, TaskType.FL2VA, TaskType.REF2VA})
 
 
 def test_references_survive_the_input_data_round_trip():
   """`references` must not go through `asdict`, which would flatten them into plain dicts."""
   marker = object()
-  data = ExampleInputData().set_references([marker]).data(_data_args())
+  data = ModelInput().set_references([marker]).data(_data_args())
   assert data["references"][0] is marker
 
 
@@ -98,7 +94,7 @@ def test_reference_paths_are_loaded_in_pipeline_order(tmp_path):
   """`--reference-*-path` builds the media objects, in image -> video -> audio order."""
   pytest.importorskip("av")
   image = _write_image(tmp_path, "ref.png")
-  data = ExampleInputData().data(
+  data = ModelInput().data(
     _data_args(reference_image_path=[image, image],
                reference_video_path=[_reference_video_asset()]))
   kinds = [reference.kind for reference in data["references"]]
@@ -120,21 +116,21 @@ def test_unknown_workflow_has_no_cache_preset():
 
 def test_call_pipe_requests_audio_video_state(monkeypatch):
   monkeypatch.setattr(registers, "is_modular_pipeline", lambda pipe: True)
-  stub = SimpleNamespace(init_config=SimpleNamespace(task_type=ExampleType.FL2VA))
+  stub = SimpleNamespace(init_config=SimpleNamespace(task_type=TaskType.FL2VA))
   seen = {}
 
   def _pipe(**kwargs):
     seen.update(kwargs)
     return {"videos": [None], "audio": None, "sampling_rate": 32000}
 
-  output = Example.call_pipe(stub, _pipe, {"prompt": "a fox"})
+  output = ModelAdapter.call_pipe(stub, _pipe, {"prompt": "a fox"})
   assert seen["output"] == ["videos", "audio", "sampling_rate"]
   assert output["sampling_rate"] == 32000
 
 
 def test_last_image_keeps_the_source_geometry(tmp_path):
   """With `skip_image_resize` the pipeline receives the frames it will crop itself."""
-  data = ExampleInputData(
+  data = ModelInput(
     skip_image_resize=True,
     height=448,
     width=768,
@@ -143,20 +139,20 @@ def test_last_image_keeps_the_source_geometry(tmp_path):
 
 
 def test_last_image_is_resized_without_the_flag(tmp_path):
-  data = ExampleInputData(height=448, width=768).data(
-    _data_args(last_image_path=_write_image(tmp_path, "last.jpg")))
+  data = ModelInput(height=448,
+                    width=768).data(_data_args(last_image_path=_write_image(tmp_path, "last.jpg")))
   assert data["last_image"].size == (768, 448)
 
 
 def test_skip_image_resize_never_reaches_the_pipeline(tmp_path):
   """`asdict` keeps `False`, and the `is not None` filter would forward it as a kwarg."""
-  data = ExampleInputData(skip_image_resize=False).data(_data_args())
+  data = ModelInput(skip_image_resize=False).data(_data_args())
   assert "skip_image_resize" not in data
 
 
 def _reference_video_asset() -> str:
   """Path of the bundled reference clip, used by the reference-path test."""
-  from cache_dit.cli.examples import _minimax_h3_demo_asset
+  from cache_dit.cli.models.minimax_h3 import _minimax_h3_demo_asset
 
   return _minimax_h3_demo_asset("reference_video.mp4")
 
@@ -299,26 +295,26 @@ def test_adapter_reports_a_missing_partition():
 
 
 def test_fl2va_example_defaults_to_the_demo_frames(monkeypatch):
-  """The example ships a first and a *different* last frame, and skips the client-side resize."""
-  from cache_dit.cli.examples import _minimax_h3_demo_asset, minimax_h3_fl2va_example
-  from cache_dit.cli.generate import get_example_args
+  """The model ships a first and a *different* last frame, and skips the client-side resize."""
+  from cache_dit.cli.models.minimax_h3 import _minimax_h3_demo_asset, minimax_h3_fl2va_model
+  from cache_dit.cli.generate import get_model_args
 
   first = _minimax_h3_demo_asset("first_frame.png")
   last = _minimax_h3_demo_asset("last_frame.png")
   assert os.path.exists(first) and os.path.exists(last), (first, last)
 
-  # `Example.__init__` performs the (single-process) distributed init, so the namespace has to come
+  # `ModelAdapter.__init__` performs the (single-process) distributed init, so the namespace has to come
   # from the real parser rather than from the minimal stub the input tests use.
   monkeypatch.setattr(
     sys,
     "argv",
     ["cache_dit.generate", "minimax_h3_fl2va", "--sampling-config", "steps=1"],
   )
-  args = get_example_args()
-  example = minimax_h3_fl2va_example(args)
-  assert example.init_config.task_type is ExampleType.FL2VA
-  assert example.init_config.modular_workflow == "fl2va"
-  data = example.input_data.data(args)
+  args = get_model_args()
+  model = minimax_h3_fl2va_model(args)
+  assert model.init_config.task_type is TaskType.FL2VA
+  assert model.init_config.modular_workflow == "fl2va"
+  data = model.input_data.data(args)
   assert isinstance(data["image"], Image.Image)
   assert isinstance(data["last_image"], Image.Image)
   # both frames reach the pipeline at their own resolution: the model derives the canvas itself
@@ -347,7 +343,7 @@ def test_parse_audio_video_output_accepts_both_shapes():
       "audio": torch.zeros(1, 2, 32000),
       "sampling_rate": 32000
     },
-    ExampleType.FL2VA,
+    TaskType.FL2VA,
     native_fps=24,
   )
   assert parsed["video"] is video
@@ -357,25 +353,25 @@ def test_parse_audio_video_output_accepts_both_shapes():
 
   # a regular pipeline returns an object with attributes instead of a dict
   parsed = parse_audio_video_output(SimpleNamespace(videos=video, audio=None, sampling_rate=None),
-                                    ExampleType.T2VA)
+                                    TaskType.T2VA)
   assert parsed["video"] is video
   assert parsed["audio"] is None
 
 
 def test_parse_audio_video_output_names_the_task_it_wanted():
   with pytest.raises(ValueError, match="FL2VA"):
-    parse_audio_video_output(SimpleNamespace(videos=None), ExampleType.FL2VA)
+    parse_audio_video_output(SimpleNamespace(videos=None), TaskType.FL2VA)
 
 
 def test_image_and_last_image_paths_are_independent(tmp_path):
   """First and last frame come from two flags, not from one shared path."""
-  data = ExampleInputData(height=64, width=64).data(
+  data = ModelInput(height=64, width=64).data(
     _data_args(image_path=_write_image(tmp_path, "first.png", (40, 20)),
                last_image_path=_write_image(tmp_path, "last.png", (20, 40))))
   assert data["image"].size == (64, 64)
   assert data["last_image"].size == (64, 64)
   # the two sources are distinct files, so the sizes differ before the resize
-  raw = ExampleInputData().data(
+  raw = ModelInput().data(
     _data_args(image_path=_write_image(tmp_path, "a.png", (40, 20)),
                last_image_path=_write_image(tmp_path, "b.png", (20, 40))))
   assert raw["image"].size != raw["last_image"].size
@@ -384,7 +380,7 @@ def test_image_and_last_image_paths_are_independent(tmp_path):
 def test_skip_image_resize_refuses_a_mask(tmp_path):
   """A mask has to line up with the image pixel for pixel, so it cannot stay unscaled."""
   with pytest.raises(ValueError, match="skip_image_resize"):
-    ExampleInputData(skip_image_resize=True).data(
+    ModelInput(skip_image_resize=True).data(
       _data_args(image_path=_write_image(tmp_path, "img.png"),
                  mask_image_path=_write_image(tmp_path, "mask.png")))
 
@@ -427,35 +423,35 @@ def test_reference_flags_are_ignored_by_a_workflow_that_takes_none(monkeypatch):
     raise AssertionError("references must not be built for a workflow that takes none")
 
   monkeypatch.setattr(registers_mod, "_references_from_args", _explode)
-  inputs = ExampleInputData().set_references(["sentinel"])
+  inputs = ModelInput().set_references(["sentinel"])
   inputs.allow_references = False
 
   data = inputs.data(_data_args(reference_image_path=["a.png"]))
   assert "references" not in data
 
   # `prepare_input_data` is what sets the flag, from the task type
-  example = Example(
+  model = ModelAdapter(
     args=_data_args(reference_image_path=["a.png"]),
-    init_config=SimpleNamespace(task_type=ExampleType.T2VA, extra_optimize_kwargs={}),
-    input_data=ExampleInputData(),
+    init_config=SimpleNamespace(task_type=TaskType.T2VA, extra_optimize_kwargs={}),
+    input_data=ModelInput(),
   )
-  kwargs, _ = example.prepare_input_data()
+  kwargs, _ = model.prepare_input_data()
   assert "references" not in kwargs
 
 
 def test_fl2va_defaults_skip_the_demo_asset_when_overridden(tmp_path, monkeypatch):
   """Passing both frames must not resolve (or download) the bundled pair at all."""
-  from cache_dit.cli import examples as examples_mod
+  from cache_dit.cli.models import minimax_h3 as model_module
 
   def _explode(name: str):
     raise AssertionError(f"demo asset '{name}' must not be resolved when an override is given")
 
-  monkeypatch.setattr(examples_mod, "_minimax_h3_demo_asset", _explode)
+  monkeypatch.setattr(model_module, "_minimax_h3_demo_asset", _explode)
   args = _data_args(image_path=_write_image(tmp_path, "first.png"),
                     last_image_path=_write_image(tmp_path, "last.png"))
   args.quantize = False
-  example = examples_mod.minimax_h3_fl2va_example(args)
-  data = example.input_data.data(args)
+  model = model_module.minimax_h3_fl2va_model(args)
+  data = model.input_data.data(args)
   assert isinstance(data["image"], Image.Image)
   assert isinstance(data["last_image"], Image.Image)
 
@@ -463,16 +459,16 @@ def test_fl2va_defaults_skip_the_demo_asset_when_overridden(tmp_path, monkeypatc
 def test_ref2va_defaults_skip_the_demo_media_when_overridden(tmp_path, monkeypatch):
   """A reference override replaces the bundled pair before it is decoded."""
   pytest.importorskip("av")
-  from cache_dit.cli import examples as examples_mod
+  from cache_dit.cli.models import minimax_h3 as model_module
 
   def _explode(name: str):
     raise AssertionError(f"demo asset '{name}' must not be resolved when references are given")
 
-  monkeypatch.setattr(examples_mod, "_minimax_h3_demo_asset", _explode)
+  monkeypatch.setattr(model_module, "_minimax_h3_demo_asset", _explode)
   args = _data_args(reference_image_path=[_write_image(tmp_path, "ref.png")])
   args.quantize = False
-  example = examples_mod.minimax_h3_ref2va_example(args)
-  data = example.input_data.data(args)
+  model = model_module.minimax_h3_ref2va_model(args)
+  data = model.input_data.data(args)
   assert len(data["references"]) == 1
 
 
@@ -571,7 +567,7 @@ def test_profiler_flags_forward_configuration_without_enabling_collection(
 @pytest.mark.parametrize(
   "flags",
   [["--profile-collector", "nsys"], ["--profile-ranges", "0-2"], ["--nvtx"], ["--layerwise-nvtx"],
-   ["--no-profile-with-stack"], ["--example-factory", "model.minimax_h3:create_example"]])
+   ["--no-profile-with-stack"], ["--example-factory", "model.minimax_h3:create_model"]])
 def test_generate_parser_excludes_standalone_options(flags):
   with pytest.raises(SystemExit):
     get_args(parse=False).parse_args(flags)
@@ -579,11 +575,12 @@ def test_generate_parser_excludes_standalone_options(flags):
 
 @pytest.fixture(params=["t2va"])
 def profiled_workflow(request, monkeypatch, tmp_path):
-  """Share real example configuration and lifecycle probes between the two runners."""
-  from cache_dit.cli import examples
+  """Share real model configuration and lifecycle probes between the two runners."""
+  from cache_dit.cli.models import flux, minimax_h3
 
   monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "bench" / "profile"))
   workflow = request.param
+  models = flux if workflow == "flux" else minimax_h3
   root_name = "transformer_ref" if workflow == "ref2va" else "transformer"
   state = SimpleNamespace(events=[], requests=[], marks=[], stack=[], messages=[])
   modules = [torch.nn.Linear(2, 2) for _ in range(4)]
@@ -617,9 +614,13 @@ def profiled_workflow(request, monkeypatch, tmp_path):
   profile_run.maybe_postprocess_args(args)
   args.image_path = args.last_image_path = _write_image(tmp_path, "provided.png")
   args.reference_image_path = [args.image_path]
-  args.example = ("flux" if workflow == "flux" else
-                  "minimax_h3" if workflow == "t2va" else f"minimax_h3_{workflow}")
-  args.example_factory = None if workflow == "flux" else "model.minimax_h3:create_example"
+  if workflow == "flux":
+    args.model = "flux"
+  elif workflow == "t2va":
+    args.model = "minimax_h3"
+  else:
+    args.model = f"minimax_h3_{workflow}"
+  args.model_factory = None if workflow == "flux" else "model.minimax_h3:create_model"
   args.track_memory = args.cache_summary = False
 
   class Pipe:
@@ -706,15 +707,19 @@ def profiled_workflow(request, monkeypatch, tmp_path):
     return request
 
   monkeypatch.setattr(registers, "create_profiler_from_args", create_cli_request)
-  monkeypatch.setattr(ExampleOutputData, "save", lambda *args: None)
-  monkeypatch.setattr(ExampleOutputData, "summary", lambda *args: None)
-  example_name = ("flux_example" if workflow == "flux" else
-                  "minimax_h3_example" if workflow == "t2va" else f"minimax_h3_{workflow}_example")
-  state.example = getattr(examples, example_name)(args)
+  monkeypatch.setattr(ModelOutput, "save", lambda *args: None)
+  monkeypatch.setattr(ModelOutput, "summary", lambda *args: None)
+  if workflow == "flux":
+    model_name = "flux_model"
+  elif workflow == "t2va":
+    model_name = "minimax_h3_model"
+  else:
+    model_name = f"minimax_h3_{workflow}_model"
+  state.model = getattr(models, model_name)(args)
   monkeypatch.setattr(profile_run, "get_args", lambda: args)
-  monkeypatch.setattr(profile_run.ExampleRegister, "get_example", lambda args, name: state.example)
-  monkeypatch.setattr(state.example.init_config, "get_pipe", lambda args: pipe)
-  monkeypatch.setattr(state.example, "prepare_input_data", lambda: ({
+  monkeypatch.setattr(profile_run.ModelRegistry, "get_model", lambda args, name: state.model)
+  monkeypatch.setattr(state.model.init_config, "get_pipe", lambda args: pipe)
+  monkeypatch.setattr(state.model, "prepare_input_data", lambda: ({
     "prompt": "formal",
     "num_inference_steps": 5
   }, {}))
@@ -736,21 +741,21 @@ def profiled_workflow(request, monkeypatch, tmp_path):
                          indirect=["profiled_workflow"])
 def test_profile_script_preserves_workflow_and_warmup_order(mode, profile, profiled_workflow):
   state = profiled_workflow
-  example = state.example
-  workflow = example.init_config.modular_workflow
-  assert example.init_config.modular_blocks_factory is None
+  model = state.model
+  workflow = model.init_config.modular_workflow
+  assert model.init_config.modular_blocks_factory is None
   root_name = "transformer_ref" if workflow == "ref2va" else "transformer"
-  example.args.profile = profile
-  example.args.nvtx = mode == "stage"
-  example.args.layerwise_nvtx = mode == "layerwise"
+  model.args.profile = profile
+  model.args.nvtx = mode == "stage"
+  model.args.layerwise_nvtx = mode == "layerwise"
   profile_run.main()
-  if example.args.example_factory:
-    assert example.init_config.modular_blocks_factory is importlib.import_module(
+  if model.args.model_factory:
+    assert model.init_config.modular_blocks_factory is importlib.import_module(
       "model.minimax_h3").minimax_h3_blocks
-    assert workflow == ("t2va" if example.args.example == "minimax_h3" else
-                        example.args.example.removeprefix("minimax_h3_"))
+    assert workflow == ("t2va" if model.args.model == "minimax_h3" else
+                        model.args.model.removeprefix("minimax_h3_"))
   else:
-    assert example.init_config.modular_blocks_factory is None
+    assert model.init_config.modular_blocks_factory is None
   assert [e for e in state.events if e[0] in ("optimize", "call", "finalize", "enter", "exit")] == [
     ("optimize", ),
     ("call", "warmup", 2, 23),
@@ -764,7 +769,7 @@ def test_profile_script_preserves_workflow_and_warmup_order(mode, profile, profi
     *([("exit", )] if profile else []),
   ]
   assert len(state.requests) == (2 if profile else 0)
-  assert all(r.enabled is profile and r.devices == (example.device, ) for r in state.requests)
+  assert all(r.enabled is profile and r.devices == (model.device, ) for r in state.requests)
   assert state.events.count(("roots", )) == int(mode == "layerwise")
   hooks = [e[1:] for e in state.events if e[0] == "hooks"]
   assert hooks[0] == ((), ())
@@ -778,7 +783,7 @@ def test_profile_script_preserves_workflow_and_warmup_order(mode, profile, profi
   assert not state.stack
   assert all(not m._forward_pre_hooks and not m._forward_hooks for m in state.modules)
   paths = [r.trace_path for request in state.requests for r in request.results]
-  windows_per_request = 1 if example.args.profile_ranges == "all" else 2
+  windows_per_request = 1 if model.args.profile_ranges == "all" else 2
   assert len(paths) == len(set(paths)) == (2 * windows_per_request if profile else 0)
   assert all(p.is_file() and p.name.startswith("fixed-") for p in paths)
   expected_ranges = [None] if windows_per_request == 1 else [(0, 0), (2, 2)]
@@ -794,7 +799,7 @@ def test_profile_script_preserves_workflow_and_warmup_order(mode, profile, profi
 @pytest.mark.parametrize("ranges,count", [("all", 2), ("10-14", 0)])
 def test_script_logs_whole_and_unmatched_requests(ranges, count, profiled_workflow):
   state = profiled_workflow
-  state.example.args.profile_ranges = ranges
+  state.model.args.profile_ranges = ranges
   profile_run.main()
   windows = [m for m in state.messages if m.startswith("Profiler loop=")]
   assert len(windows) == count
@@ -810,7 +815,7 @@ def test_script_logs_whole_and_unmatched_requests(ranges, count, profiled_workfl
 
 def test_balanced_script_provides_all_visible_devices(profiled_workflow, monkeypatch):
   state = profiled_workflow
-  state.example.args.device_map_balance = True
+  state.model.args.device_map_balance = True
   monkeypatch.setattr(profile_run, "current_platform", SimpleNamespace(device_count=lambda: 2))
   profile_run.main()
   assert all(request.devices == (0, 1) for request in state.requests)
@@ -825,9 +830,9 @@ def test_profiler_cli_factory_accepts_existing_namespaces():
 def test_script_model_error_cleans_annotations_and_requests(layerwise, profile, profiled_workflow,
                                                             monkeypatch):
   state = profiled_workflow
-  state.example.args.nvtx = not layerwise
-  state.example.args.layerwise_nvtx = layerwise
-  state.example.args.profile = profile
+  state.model.args.nvtx = not layerwise
+  state.model.args.layerwise_nvtx = layerwise
+  state.model.args.profile = profile
   error = ValueError("formal inference failed")
 
   def fail(*args):
@@ -853,8 +858,8 @@ def test_script_model_error_cleans_annotations_and_requests(layerwise, profile, 
 def test_generate_has_no_instrumentation_and_profiles_repeats_together(
     profile, profiled_workflow, monkeypatch):
   state = profiled_workflow
-  example = state.example
-  example.args.profile = profile
+  model = state.model
+  model.args.profile = profile
 
   def unexpected(*args, **kwargs):
     pytest.fail("ordinary generate entered profiling or NVTX instrumentation")
@@ -864,8 +869,8 @@ def test_generate_has_no_instrumentation_and_profiles_repeats_together(
   monkeypatch.setattr(nvtx.LayerwiseNvtxMarker, "__enter__", unexpected)
   if not profile:
     monkeypatch.setattr(registers, "create_profiler_from_args", unexpected)
-  example.run()
-  assert example.init_config.modular_blocks_factory is None
+  model.run()
+  assert model.init_config.modular_blocks_factory is None
   assert [event for event in state.events if event[0] == "call"] == [("call", "warmup", 2, 23),
                                                                      ("call", "formal", 5, 11),
                                                                      ("call", "formal", 5, 11)]
@@ -884,9 +889,9 @@ def test_generate_has_no_instrumentation_and_profiles_repeats_together(
 @pytest.mark.parametrize("profiled_workflow", ["flux"], indirect=True)
 def test_script_requires_real_step_boundaries(profiled_workflow, monkeypatch):
   state = profiled_workflow
-  state.example.args.warmup = 0
+  state.model.args.warmup = 0
   calls = []
-  monkeypatch.setattr(state.example, "call_pipe", lambda *args: calls.append(args))
+  monkeypatch.setattr(state.model, "call_pipe", lambda *args: calls.append(args))
   with pytest.raises(RuntimeError, match="profile_steps"):
     profile_run.main()
   assert len(calls) == len(state.requests) == 1
@@ -895,11 +900,11 @@ def test_script_requires_real_step_boundaries(profiled_workflow, monkeypatch):
 
 
 @pytest.mark.parametrize("factory,error",
-                         [("missing_profile_factory:create_example", ModuleNotFoundError),
+                         [("missing_profile_factory:create_model", ModuleNotFoundError),
                           ("model.minimax_h3:missing_factory", AttributeError)])
 def test_script_factory_errors_are_not_silently_ignored(factory, error, profiled_workflow):
   state = profiled_workflow
-  state.example.args.example_factory = factory
+  state.model.args.model_factory = factory
   with pytest.raises(error):
     profile_run.main()
   assert not state.events

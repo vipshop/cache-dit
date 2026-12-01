@@ -9,7 +9,8 @@ import pytest
 
 from cache_dit.cli.optimize import _maybe_apply_ray_optimization
 from cache_dit.cli.optimize import _validate_ray_flags
-from cache_dit.cli.registers import Example, ExampleInputData
+from cache_dit.cli.registers import ModelAdapter, ModelInput
+from cache_dit.cli.serve import cli as serve_cli
 from cache_dit.cli.serve.mapping import RequestMapper
 from cache_dit.cli.serve.protocol import ServeError
 from cache_dit.cli.utils import get_args, maybe_postprocess_args
@@ -17,8 +18,8 @@ from cache_dit.ray.tree import RayGeneratorSpec
 from PIL import Image
 
 
-def test_mapping_clears_demo_media_and_wraps_multiple_images(edit_example):
-  mapper = RequestMapper(edit_example, "fake")
+def test_mapping_clears_demo_media_and_wraps_multiple_images(edit_model):
+  mapper = RequestMapper(edit_model, "fake")
   first = Image.new("RGB", (16, 16), "white")
   second = Image.new("RGB", (16, 16), "black")
   kwargs, seed, size = mapper.map(
@@ -37,8 +38,8 @@ def test_mapping_clears_demo_media_and_wraps_multiple_images(edit_example):
   assert size == "32x32"
 
 
-def test_mapping_guidance_falls_back_to_true_cfg(edit_example):
-  mapper = RequestMapper(edit_example, "fake")
+def test_mapping_guidance_falls_back_to_true_cfg(edit_model):
+  mapper = RequestMapper(edit_model, "fake")
   mapper.allowed.discard("guidance_scale")
   kwargs, _, _ = mapper.map(
     {
@@ -51,17 +52,17 @@ def test_mapping_guidance_falls_back_to_true_cfg(edit_example):
 
 
 def test_example_infer_reuses_generator_and_call_pipe():
-  example = object.__new__(Example)
-  example.args = argparse.Namespace(executor="local")
-  example.input_kwargs = {"prompt": "x"}
-  example.pipe = object()
-  example.new_generator = Mock(return_value={"generator": "cpu"})
-  example.call_pipe = Mock(return_value="output")
+  model = object.__new__(ModelAdapter)
+  model.args = argparse.Namespace(executor="local")
+  model.input_kwargs = {"prompt": "x"}
+  model.pipe = object()
+  model.new_generator = Mock(return_value={"generator": "cpu"})
+  model.call_pipe = Mock(return_value="output")
   with patch("cache_dit.cli.registers.maybe_finalize_deferred_svdq_pipe_move") as finalize:
-    assert example.infer(seed=7) == "output"
-  example.new_generator.assert_called_once_with({"prompt": "x"}, example.args, seed=7)
-  example.call_pipe.assert_called_once_with(example.pipe, {"generator": "cpu"})
-  finalize.assert_called_once_with(example.pipe)
+    assert model.infer(seed=7) == "output"
+  model.new_generator.assert_called_once_with({"prompt": "x"}, model.args, seed=7)
+  model.call_pipe.assert_called_once_with(model.pipe, {"generator": "cpu"})
+  finalize.assert_called_once_with(model.pipe)
 
 
 def _ray_args(**overrides):
@@ -102,7 +103,7 @@ def _ray_args(**overrides):
 
 
 def test_new_generator_returns_a_fresh_instance_with_the_same_seed():
-  input_data = ExampleInputData(seed=7, gen_device="cpu")
+  input_data = ModelInput(seed=7, gen_device="cpu")
   first = input_data.new_generator()
   second = input_data.new_generator()
   assert first is not second
@@ -111,7 +112,7 @@ def test_new_generator_returns_a_fresh_instance_with_the_same_seed():
 
 
 def test_ray_generator_defers_default_device_and_preserves_request_seed():
-  input_data = ExampleInputData(seed=7)
+  input_data = ModelInput(seed=7)
   args = argparse.Namespace(executor="ray", generator_device=None, seed=None)
   default = input_data.new_generator(args)
   requested = input_data.new_generator(args, seed_override=11)
@@ -127,7 +128,7 @@ def test_ray_generator_defers_default_device_and_preserves_request_seed():
 
 
 def test_ray_generator_keeps_explicit_cpu_device():
-  input_data = ExampleInputData(seed=7)
+  input_data = ModelInput(seed=7)
   args = argparse.Namespace(executor="ray", generator_device="cpu", seed=13)
   generator = input_data.new_generator(args)
   assert generator == RayGeneratorSpec(seed=13, device="cpu")
@@ -162,6 +163,7 @@ def test_ray_cli_branch_forwards_supplied_cache_config_once():
   args.ray_address = None
   args.ray_runtime_env = None
   args.ray_transfer_backend = "object_store"
+  args.ray_transfer_fn = Mock()
   cache_config = SimpleNamespace(steps_computation_mask=[True, False, True, False])
   quantize_config = SimpleNamespace()
   with patch("cache_dit.cli.optimize.enable_cache", return_value="enabled") as enable_cache:
@@ -173,7 +175,44 @@ def test_ray_cli_branch_forwards_supplied_cache_config_once():
     ) == "enabled"
   assert enable_cache.call_args.kwargs["cache_config"] is cache_config
   assert enable_cache.call_args.kwargs["quantize_config"] is quantize_config
+  assert enable_cache.call_args.kwargs["parallelism_config"].ray_transfer_fn is args.ray_transfer_fn
   assert args._serve_locked_steps == 4
+
+
+def test_serve_worker_factory_rebuilds_without_ray_parallelism(monkeypatch):
+  marker = object()
+  captured = {}
+
+  class _Adapter:
+    init_config = SimpleNamespace(get_pipe=lambda args: marker)
+
+  def get_model(args, name):
+    captured["args"] = args
+    captured["name"] = name
+    return _Adapter()
+
+  monkeypatch.setattr(serve_cli.ModelRegistry, "get_model", get_model)
+  args = SimpleNamespace(
+    executor="ray",
+    init_distributed=False,
+    parallel_type="ulysses",
+    parallel_degrees={"ulysses": 2},
+    ray_transfer_fn=lambda: None,
+    model="flux",
+    load_path="/models/flux",
+  )
+  factory = serve_cli._worker_pipeline_factory(args, "flux")
+
+  assert factory() is marker
+  assert captured["name"] == "flux"
+  worker_args = captured["args"]
+  assert worker_args is not args
+  assert worker_args.executor == "local"
+  assert worker_args.init_distributed is False
+  assert worker_args.parallel_type is None
+  assert worker_args.parallel_degrees == {}
+  assert worker_args.ray_transfer_fn is None
+  assert worker_args.load_path == "/models/flux"
 
 
 @pytest.mark.parametrize("mode", ["host", "online"])
@@ -221,8 +260,8 @@ def test_config_loader_applies_single_worker_override_before_validation():
   assert configs["parallelism_config"]._get_world_size() == 1
 
 
-def test_mapping_uses_images_only_pipeline_parameter(edit_example):
-  mapper = RequestMapper(edit_example, "fake")
+def test_mapping_uses_images_only_pipeline_parameter(edit_model):
+  mapper = RequestMapper(edit_model, "fake")
   mapper.base_kwargs.pop("image", None)
   mapper.base_kwargs["images"] = [Image.new("RGB", (8, 8))]
   mapper.allowed.discard("image")
@@ -238,8 +277,8 @@ def test_mapping_uses_images_only_pipeline_parameter(edit_example):
   assert len(kwargs["images"]) == 2
 
 
-def test_mapping_rejects_mask_when_pipeline_has_no_mask_parameter(edit_example):
-  mapper = RequestMapper(edit_example, "fake")
+def test_mapping_rejects_mask_when_pipeline_has_no_mask_parameter(edit_model):
+  mapper = RequestMapper(edit_model, "fake")
   mapper.allowed.discard("mask_image")
   with pytest.raises(ServeError, match="does not accept a mask") as error:
     mapper.map(

@@ -408,24 +408,24 @@ def test_shard_rotary_emb_processor_forwards_perturbation_arguments():
   assert captured["query_rotary_emb"][0].shape[1] == 2
 
 
-def _cli_args(example: str):
+def _cli_args(model: str):
   from cache_dit.cli import generate
 
   argv = sys.argv
-  sys.argv = ["cache_dit.generate", example]
+  sys.argv = ["cache_dit.generate", model]
   try:
-    return generate.get_example_args()
+    return generate.get_model_args()
   finally:
     sys.argv = argv
 
 
-@pytest.mark.parametrize("example", ["ltx25_t2v", "ltx25_dfr"])
-def test_ltx25_examples_construct_and_build_inputs(example):
-  """A registered example that cannot even build its inputs never runs end-to-end."""
-  from cache_dit.cli.registers import ExampleRegister
+@pytest.mark.parametrize("model", ["ltx25_t2v", "ltx25_dfr"])
+def test_ltx25_examples_construct_and_build_inputs(model):
+  """A registered model that cannot even build its inputs never runs end-to-end."""
+  from cache_dit.cli.registers import ModelRegistry
 
   try:
-    # The example factories import their pipeline, which needs a diffusers build that also ships
+    # The model factories import their pipeline, which needs a diffusers build that also ships
     # the LTX-2.5 text encoder wiring. diffusers' lazy module re-raises the underlying import
     # failure as `RuntimeError`.
     import diffusers  # noqa: F401
@@ -435,12 +435,12 @@ def test_ltx25_examples_construct_and_build_inputs(example):
   except (ImportError, AttributeError, RuntimeError):
     pytest.skip("diffusers build cannot import the LTX-2.5 pipelines")
 
-  args = _cli_args(example)
-  built = ExampleRegister.get_example(args, example)
+  args = _cli_args(model)
+  built = ModelRegistry.get_model(args, model)
   inputs = built.input_data.data(args)
 
   assert "prompt" in inputs
-  if example == "ltx25_dfr":
+  if model == "ltx25_dfr":
     # DFR schedules its own sigmas and takes no `num_inference_steps`.
     assert "num_inference_steps" not in inputs
     assert "sigmas" in inputs

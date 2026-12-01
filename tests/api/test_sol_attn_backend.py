@@ -1,6 +1,8 @@
 import math
 
 import pytest
+
+pytest.importorskip("sol_attn", reason="requires the optional sol-attn dependency")
 import torch
 import torch.nn.functional as F
 

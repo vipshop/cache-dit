@@ -1,4 +1,4 @@
-"""Regression tests for the MOSS-Image `generate` CLI examples.
+"""Regression tests for the MOSS-Image `generate` CLI models.
 
 MOSS-Image is the first model whose pipeline is vendored inside cache-dit
 (`cache_dit.models.pipelines.moss_image`) instead of imported from diffusers, so these tests pin
@@ -7,29 +7,25 @@ environment variables point both variants at local checkouts, and that the CFG s
 the pipeline through `extra_input_kwargs`.
 
 Usage:
-  python -m pytest tests/utils/test_moss_image_example.py -q
+  python -m pytest tests/utils/test_moss_image_model.py -q
 """
 import argparse
 
 import pytest
 
-from cache_dit.cli import moss_image_base_example as public_base_example
-from cache_dit.cli import moss_image_sft_example as public_sft_example
+from cache_dit.cli.models.moss_image import moss_image_base_model as public_base_model
+from cache_dit.cli.models.moss_image import moss_image_sft_model as public_sft_model
 from cache_dit.cli import registers
-from cache_dit.cli.examples import (
-  _env_path_mapping,
-  _MOSS_IMAGE_PROMPT,
-  _path_env_mapping,
-  moss_image_base_example,
-  moss_image_sft_example,
-)
-from cache_dit.cli.registers import ExampleRegister, ExampleType
+from cache_dit.cli.models._paths import _env_path_mapping, _path_env_mapping
+from cache_dit.cli.models.moss_image import _MOSS_IMAGE_PROMPT
+from cache_dit.cli.models.moss_image import moss_image_base_model, moss_image_sft_model
+from cache_dit.cli.registers import ModelRegistry, TaskType
 from cache_dit.models.pipelines.moss_image import MOSSImagePipeline
 
 
 @pytest.fixture(autouse=True)
 def _cpu_distributed(monkeypatch):
-  """`Example.__init__` asks the distributed helpers whether this run is parallel."""
+  """`ModelAdapter.__init__` asks the distributed helpers whether this run is parallel."""
   monkeypatch.setattr(registers, "maybe_init_distributed", lambda _args: (0, "cpu"))
 
 
@@ -52,35 +48,35 @@ def _factory_args(**overrides) -> argparse.Namespace:
 
 
 def test_both_variants_are_registered_with_their_hf_model_ids():
-  examples = ExampleRegister.list_examples()
-  assert "moss_image_sft" in examples
-  assert "moss_image_base" in examples
-  assert ExampleRegister.get_default("moss_image_sft") == "OpenMOSS-Team/MOSS-Image-SFT"
-  assert ExampleRegister.get_default("moss_image_base") == "OpenMOSS-Team/MOSS-Image-Base"
+  models = ModelRegistry.list_models()
+  assert "moss_image_sft" in models
+  assert "moss_image_base" in models
+  assert ModelRegistry.get_default("moss_image_sft") == "OpenMOSS-Team/MOSS-Image-SFT"
+  assert ModelRegistry.get_default("moss_image_base") == "OpenMOSS-Team/MOSS-Image-Base"
 
 
 def test_public_reexports_resolve_to_the_factories():
   """`_safe_import` degrades to a stub on ImportError, which would hide broken wiring."""
-  assert public_sft_example is moss_image_sft_example
-  assert public_base_example is moss_image_base_example
+  assert public_sft_model is moss_image_sft_model
+  assert public_base_model is moss_image_base_model
 
 
 def test_env_vars_point_the_examples_at_local_checkouts(monkeypatch):
   monkeypatch.setenv("MOSS_IMAGE_SFT_DIR", "/models/moss-sft")
   monkeypatch.setenv("MOSS_IMAGE_BASE_DIR", "/models/moss-base")
-  sft_path = moss_image_sft_example(_factory_args()).init_config.model_name_or_path
-  base_path = moss_image_base_example(_factory_args()).init_config.model_name_or_path
+  sft_path = moss_image_sft_model(_factory_args()).init_config.model_name_or_path
+  base_path = moss_image_base_model(_factory_args()).init_config.model_name_or_path
   assert sft_path == "/models/moss-sft"
   assert base_path == "/models/moss-base"
 
 
 def test_defaults_are_the_documented_ones():
-  example = moss_image_sft_example(_factory_args())
-  assert example.init_config.task_type is ExampleType.T2I
-  assert example.init_config.pipeline_class is MOSSImagePipeline
-  assert example.init_config.model_name_or_path == "OpenMOSS-Team/MOSS-Image-SFT"
+  model = moss_image_sft_model(_factory_args())
+  assert model.init_config.task_type is TaskType.T2I
+  assert model.init_config.pipeline_class is MOSSImagePipeline
+  assert model.init_config.model_name_or_path == "OpenMOSS-Team/MOSS-Image-SFT"
 
-  input_data = example.input_data
+  input_data = model.input_data
   assert input_data.prompt == _MOSS_IMAGE_PROMPT
   assert (input_data.height, input_data.width) == (1024, 1024)
   assert input_data.num_inference_steps == 50
@@ -91,8 +87,8 @@ def test_defaults_are_the_documented_ones():
 
 def test_cli_model_path_overrides_the_env_mapping(monkeypatch):
   monkeypatch.setenv("MOSS_IMAGE_SFT_DIR", "/models/moss-sft")
-  example = moss_image_sft_example(_factory_args(model_path="/elsewhere/moss"))
-  assert example.init_config.model_name_or_path == "/elsewhere/moss"
+  model = moss_image_sft_model(_factory_args(model_path="/elsewhere/moss"))
+  assert model.init_config.model_name_or_path == "/elsewhere/moss"
 
 
 def test_env_mapping_values_stay_in_sync_with_the_factory_defaults():
@@ -103,13 +99,13 @@ def test_env_mapping_values_stay_in_sync_with_the_factory_defaults():
 
 
 def test_skip_recipe_survives_the_input_data_builder():
-  data = moss_image_sft_example(_factory_args()).input_data.data(_data_args())
+  data = moss_image_sft_model(_factory_args()).input_data.data(_data_args())
   assert data["uncond_skip_layers"] == [22]
   assert data["guidance_scale"] == 3.0
 
 
 def _data_args(**overrides) -> argparse.Namespace:
-  """Namespace with the attributes `ExampleInputData.data` reads."""
+  """Namespace with the attributes `ModelInput.data` reads."""
   values = dict(
     model_path=None,
     prompt=None,

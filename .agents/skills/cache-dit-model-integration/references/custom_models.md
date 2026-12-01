@@ -36,7 +36,7 @@ python -c "import diffusers; print(hasattr(diffusers, '<ClassName>'))"
 | Flavour | Signal | What it needs |
 |---|---|---|
 | **A. Checkpoint ships its own pipeline** | `model_index.json` names a `pipeline_<model>` module, or the repo holds `pipeline_*.py` / `transformer_*.py` next to the weights (MOSS-Image; SANA-Video 2.0 ships a native non-diffusers pipeline) | **Vendor** the release code into cache-dit, then write the adapter (§4–§6) |
-| **B. Code lives in an installed third-party package** | the pipeline/transformer class imports from a package, e.g. `from boogu.pipelines.boogu.pipeline_boogu import BooguImagePipeline`, or `sglang.multimodal_gen...` | **Adapter only**; no vendoring, the CLI example imports that package |
+| **B. Code lives in an installed third-party package** | the pipeline/transformer class imports from a package, e.g. `from boogu.pipelines.boogu.pipeline_boogu import BooguImagePipeline`, or `sglang.multimodal_gen...` | **Adapter only**; no vendoring, the CLI model imports that package |
 | **C. User supplies an importable class** | a local checkout or `trust_remote_code` repo the user can point at | **Adapter only**; possibly a transformer-only adapter (no pipeline) |
 
 Checklist item 0 in your plan: state which flavour the model is, and why.
@@ -102,7 +102,7 @@ Full runbook, including the worked `_QwenImage21` case: **§15**.
 | Transformer-only integration | Flavour C, or the pipeline is trivially replaceable | `BlockAdapter` wraps the bare transformer in `FakeDiffusionPipeline`; CP/TP work, pipeline-level features (offload, `summary(pipe)`) degrade |
 
 `models/__init__.py` and `models/pipelines/__init__.py` keep `__all__ = []` on purpose: the vendored
-module is imported lazily (CLI example / adapter), so importing `cache_dit` never pulls model code.
+module is imported lazily (CLI model / adapter), so importing `cache_dit` never pulls model code.
 
 ## 3. Absorbing a diffusers model (migration runbook)
 
@@ -147,7 +147,7 @@ Keep these **identical to upstream**; they are load-bearing strings, not style:
 * Every `state_dict` key. The acceptance test is `load_state_dict(diffusers_state_dict, strict=True)`
   passing with zero missing/unexpected keys; `strict=False` hides a renamed projection and changes
   numerics without an error.
-* The prompt/`__call__` keyword names, so the existing CLI example and users keep working.
+* The prompt/`__call__` keyword names, so the existing CLI model and users keep working.
 
 Renaming is only justified when the name collides with another adapter prefix (§12.8).
 
@@ -217,7 +217,7 @@ instead of `strict=False`. For dtype/fused/renamed checkpoints see [`./loader.md
 
 ## 5. Loading: the `from_pretrained` contract
 
-The CLI never "just calls" your loader. `ExampleInitConfig.get_pipe()` always passes this exact set:
+The CLI never "just calls" your loader. `ModelConfig.get_pipe()` always passes this exact set:
 
 ```python
 pipeline_class.from_pretrained(
@@ -231,7 +231,7 @@ pipeline_class.from_pretrained(
 ```
 
 For an **absorbed diffusers model you normally change nothing here**: the class still accepts the
-diffusers signature, and `ExampleInitConfig` keeps loading `from_pretrained(model_path)`. The rows
+diffusers signature, and `ModelConfig` keeps loading `from_pretrained(model_path)`. The rows
 below matter when you vendor a release whose loader is its own (entry point 1, flavour A):
 
 | Argument | What the vendored loader should do | MOSS-Image |
@@ -342,7 +342,7 @@ if getattr(self.transformer, "_is_cached", False):
                      "Leave `slg_layers`/`slg_scale` unset when caching is enabled.")
 ```
 
-The CLI example must then default to the guarded mode (`guidance_scale > 1`,
+The CLI model must then default to the guarded mode (`guidance_scale > 1`,
 `num_images_per_prompt=1`, no SLG), otherwise the first `--cache-params` run fails on the user.
 
 ## 7. Context parallelism
@@ -422,17 +422,17 @@ Both dispatch by **module path / class name**, so an owned copy silently disable
 ## 10. CLI registration
 
 ```python
-def _moss_image_example(args, default: str) -> Example:
+def _moss_image_example(args, default: str) -> ModelAdapter:
   from ..models.pipelines.moss_image import MOSSImagePipeline   # lazy: keeps cache_dit import cheap
 
-  return Example(
+  return ModelAdapter(
     args=args,
-    init_config=ExampleInitConfig(
-      task_type=ExampleType.T2I,
+    init_config=ModelConfig(
+      task_type=TaskType.T2I,
       model_name_or_path=_path(default, args=args),
       pipeline_class=MOSSImagePipeline,
     ),
-    input_data=ExampleInputData(
+    input_data=ModelInput(
       prompt=_MOSS_IMAGE_PROMPT,
       height=1024, width=1024,
       num_inference_steps=50,
@@ -442,13 +442,14 @@ def _moss_image_example(args, default: str) -> Example:
   )
 
 
-@ExampleRegister.register("moss_image_sft", default="OpenMOSS-Team/MOSS-Image-SFT")
-def moss_image_sft_example(args, **kwargs) -> Example:
-  return _moss_image_example(args, "OpenMOSS-Team/MOSS-Image-SFT")
+@ModelRegistry.register("moss_image_sft", default="OpenMOSS-Team/MOSS-Image-SFT",
+                          task=TaskType.T2I)
+def moss_image_sft_model(args, **kwargs) -> ModelAdapter:
+  return _moss_image_model(args, "OpenMOSS-Team/MOSS-Image-SFT")
 ```
 
-Plus the usual wiring: `_env_path_mapping["<MODEL>_DIR"]`, the name in `examples.py::__all__`, and
-the factory in `cli/__init__.py`. One factory per checkpoint variant that differs only by weights
+Plus the usual wiring: `_env_path_mapping["<MODEL>_DIR"]` in `models/_paths.py`, the family
+module in `_MODEL_MODULES`, and one registration per checkpoint variant. One factory per checkpoint variant that differs only by weights
 (`moss_image_sft` / `moss_image_base`). Full CLI mechanics: [`./cli.md`](./cli.md).
 
 For entry point 2 the example usually **stays unchanged**: the class name and constructor are kept
@@ -465,7 +466,7 @@ tests (no weights, no GPU) — they are the only fast guard against a silent reg
 | `tests/api/test_<model>_pipeline.py` | `__call__` against a hand-written denoise loop built from the same components (forward count, fp32 combination, cache guards) |
 | `tests/parallelism/test_<model>_cp_plan.py` | CP plan strings (`rope_split` / `layers.0` / `sequence_gather`), TP layer plan, fused-weight rearrangement |
 | `tests/parallelism/test_<model>_cp_tp_tiny.py` | 2-rank tiny parity against a cp-free reference, plus a case with indivisible length for `--parallel-params ulysses_anything=true` |
-| `tests/utils/test_<model>_example.py` | CLI example registration, env mapping, default steps/guidance |
+| `tests/utils/test_<model>_model.py` | CLI model registration, env mapping, default steps/guidance |
 
 Prove the vendored copy equals the release **bit-exactly** before benchmarking: import the upstream
 classes, load the same state dict into both, and compare the transformer output and the per-step fp32
@@ -618,7 +619,7 @@ Prefix registries match with `cls_name.startswith(name)` and take the **first** 
 | CP planner | `ContextParallelismPlannerRegister.register("_<Model>")`, plus a `patch_functor()` hook so CP installs the *fused* functor | CP splits/gathers never installed, or installed over the fused forward |
 | TP planner | `TensorParallelismPlannerRegister.register("_<Model>Transformer2DModel")` | TP falls back to a generic plan |
 | `cli/compile.py` `_class_maybe_compile_dynamic` | `"_<Model>"` | `dynamic` differs from stock, so the TP+compile arm is not comparable |
-| `cli/examples.py` | `<model>_fused` (+ turbo variant) examples | no CLI path to the optimized pipeline |
+| `cli/models/` | `<model>_fused` (+ turbo variant) examples | no CLI path to the optimized pipeline |
 | `kernels/models/__init__.py`, `kernels/__init__.py` | new `__all__` entries | `test_public_api_matches_all` fails |
 | `setup.py` `_required_models_sources()` | every new `.cu` / `.cpp` | the file is **never compiled** (the list is explicit, not a glob) |
 

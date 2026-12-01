@@ -5,7 +5,7 @@ import types
 import pytest
 import torch
 
-from cache_dit.cli.registers import ExampleRegister
+from cache_dit.cli.registers import ModelRegistry
 from cache_dit.distributed.config import ParallelismConfig
 from cache_dit.distributed.transformers.longcat_video_avatar import (
   LongCatVideoAvatarContextParallelismPlanner, )
@@ -116,13 +116,13 @@ def test_cp_plan_uses_the_cp_mesh_for_a_hybrid_run():
 
 
 def test_cli_examples_are_registered():
-  names = ExampleRegister.list_examples()
+  names = ModelRegistry.list_models()
   for name in ("longcat_video_avatar_a2v", "longcat_video_avatar_ai2v"):
     assert name in names, f"{name} is not registered"
 
 
 def test_cli_env_path_mapping():
-  from cache_dit.cli.examples import _env_path_mapping
+  from cache_dit.cli.models._paths import _env_path_mapping
 
   assert _env_path_mapping["LONGCAT_VIDEO_AVATAR_DIR"] == "meituan-longcat/LongCat-Video-Avatar-1.5"
   # The avatar checkpoint leans on the base release for the prompt encoder / VAE / tokenizer.

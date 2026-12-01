@@ -2,7 +2,7 @@
 
 The released model is `diffusers.PikaH3FlexModularPipeline`, and cache-dit keeps a copy of the pipeline
 layer for a diffusers that predates it. The class names are identical, so nothing may branch on a name:
-`resolve_pika_h3_flex()` decides on importability, and everything downstream — the CLI example, the
+`resolve_pika_h3_flex()` decides on importability, and everything downstream — the CLI model, the
 reference media builder, cache-dit's own `enable_cache` — consumes that one binding. These tests pin
 that chain, plus the two facts it rests on:
 
@@ -120,13 +120,13 @@ def test_adapter_register_covers_the_modular_pipeline_name():
 
 
 def test_cli_examples_follow_the_binding():
-  from cache_dit.cli.registers import ExampleRegister
+  from cache_dit.cli.registers import ModelRegistry
   from cache_dit.cli.utils import get_base_args, maybe_postprocess_args
 
   resolve_names = ("pika_h3_flex", "pika_h3_flex_fl2va", "pika_h3_flex_ref2va")
   vendored_names = ("pika_h3_flex_vendored", "pika_h3_flex_fl2va_vendored",
                     "pika_h3_flex_ref2va_vendored")
-  registered = ExampleRegister.list_examples()
+  registered = ModelRegistry.list_models()
   for name in resolve_names + vendored_names:
     assert name in registered, f"`{name}` is not registered any more"
   # The vendored entry points must not share a name with the resolver ones: on a release that ships the
@@ -138,18 +138,18 @@ def test_cli_examples_follow_the_binding():
   args = maybe_postprocess_args(get_base_args(parse=False).parse_args([]))
   cases = [(name, True) for name in resolve_names] + [(name, False) for name in vendored_names]
   for name, upstream_expected in cases:
-    example = ExampleRegister.get_example(args, name)
-    init_config = example.init_config
+    model = ModelRegistry.get_model(args, name)
+    init_config = model.init_config
     assert init_config.modular_workflow == ("ref2va" if "ref2va" in name else
                                             "fl2va" if "fl2va" in name else "t2va")
     if not upstream_expected:
       assert init_config.pipeline_class.__module__.startswith("cache_dit.")
       assert init_config.modular_blocks_factory is PikaH3FlexBlocks
-      assert example.input_data.reference_package == "cache_dit.models.pipelines.pika_h3_flex"
+      assert model.input_data.reference_package == "cache_dit.models.pipelines.pika_h3_flex"
     elif upstream_pika_h3_flex_available():
       assert init_config.pipeline_class is diffusers.PikaH3FlexModularPipeline
       assert init_config.modular_blocks_factory is None
-      assert example.input_data.reference_package == (
+      assert model.input_data.reference_package == (
         "diffusers.modular_pipelines.pika_h3_flex.references")
     else:
       pytest.skip("the installed diffusers predates modular_pipelines/pika_h3_flex")

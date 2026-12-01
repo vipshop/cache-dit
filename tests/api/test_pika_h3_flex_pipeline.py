@@ -22,13 +22,7 @@ from unittest import mock
 import pytest
 import torch
 
-from cache_dit.cli.examples import (
-  _PIKA_H3_FLEX_CACHE_THRESHOLDS,
-  _PIKA_H3_FLEX_STEPS,
-  _pika_h3_flex_adapter_name,
-  _pika_h3_flex_cache_config,
-  _pika_h3_flex_init_hook,
-)
+from cache_dit.cli.models.pika_h3_flex import _PIKA_H3_FLEX_CACHE_THRESHOLDS, _PIKA_H3_FLEX_STEPS, _pika_h3_flex_adapter_name, _pika_h3_flex_cache_config, _pika_h3_flex_init_hook
 from cache_dit.models.pipelines.pika_h3_flex import (
   PikaH3FlexBlocks,
   PikaH3FlexModularPipeline,
@@ -177,10 +171,7 @@ def test_scheduler_contract_rejects_three_kinds_of_degradation():
 def test_reference_flags_decode_into_this_models_classes(tmp_path):
   # The vendored blocks reject a foreign reference class with an `isinstance` check that runs *after*
   # the 200 GiB checkpoint is resident, so the flags must build `PikaH3Flex*Reference` objects.
-  from cache_dit.cli.examples import (
-    _PIKA_H3_FLEX_REFERENCE_CLASSES,
-    _PIKA_H3_FLEX_REFERENCE_PACKAGE,
-  )
+  from cache_dit.cli.models.pika_h3_flex import _PIKA_H3_FLEX_REFERENCE_CLASSES, _PIKA_H3_FLEX_REFERENCE_PACKAGE
   from cache_dit.cli.registers import _references_from_args
   from cache_dit.models.pipelines.pika_h3_flex import PikaH3FlexReference
   from PIL import Image

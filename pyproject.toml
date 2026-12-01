@@ -111,7 +111,7 @@ GitHub = "https://github.com/vipshop/cache-dit"
 [project.scripts]
 
 cache-dit-metrics = "cache_dit.metrics:main" # metric entrypoint
-cache-dit-generate = "cache_dit.generate:entrypoint" # example entrypoint
+cache-dit-generate = "cache_dit.generate:entrypoint" # model generation entrypoint
 cache-dit-serve = "cache_dit.serve:entrypoint" # OpenAI-compatible local server
 cache-dit-convert = "cache_dit.quantization.converter:main" # model conversion entrypoint
 

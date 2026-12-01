@@ -123,7 +123,7 @@ It divides the integer attribute `obj.attr` by `tp_size` **in place**, after a f
 - **`heads`** — always. Every processor uses the head count to unflatten/view the sharded Q/K/V.
 - **`inner_dim` / `mlp_hidden_dim` / etc.** — only if the processor uses them to `split`/`view` a **fused** projection whose output you sharded. Separate `to_q`/`to_k`/`to_v` projections do not need these.
 
-**Example A — MHA with separate Q/K/V (e.g. ErnieImage, most models): only `heads`.**
+**ModelAdapter A — MHA with separate Q/K/V (e.g. ErnieImage, most models): only `heads`.**
 
 ```python
 for _, block in transformer.layers.named_children():
@@ -140,7 +140,7 @@ for _, block in transformer.layers.named_children():
 
 The processor's `query.unflatten(-1, (attn.heads, -1))` now sees `heads=12` and correctly infers `head_dim = (inner_dim / tp) / 12`, keeping `head_dim` intact — which also makes RoPE slices like `x_in[..., :rot_dim]` exact.
 
-**Example B — fused QKV+MLP single block (e.g. Flux2): divide `heads` AND the fused split sizes.**
+**ModelAdapter B — fused QKV+MLP single block (e.g. Flux2): divide `heads` AND the fused split sizes.**
 
 ```python
 for _, block in transformer.single_transformer_blocks.named_children():

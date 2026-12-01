@@ -1,13 +1,14 @@
 """Command line entry for the OpenAI-compatible cache-dit server."""
 
 import argparse
+import copy
 import json
 import os
 
 from ...logger import init_logger
 from ..entrypoint import get_base_args, maybe_postprocess_args
 from ..generate import add_selector_args, resolve_selector
-from ..registers import ExampleRegister, ExampleType
+from ..registers import ModelRegistry, TaskType
 from ...quantization.svdquant.deferred import few_shot_ready
 
 logger = init_logger(__name__)
@@ -18,6 +19,34 @@ def _json_object(value: str) -> dict:
   if not isinstance(parsed, dict):
     raise argparse.ArgumentTypeError("Expected a JSON object.")
   return parsed
+
+
+def _worker_pipeline_factory(args: argparse.Namespace, model_name: str):
+  """Build a per-worker pipeline factory without serializing the driver pipeline.
+
+  The driver already holds one full pipeline for request mapping. Sending it through the Ray object
+  store duplicates that pipeline in Plasma and in every worker, which is prohibitive for 60+ GiB
+  modular checkpoints such as MiniMax-H3. Workers therefore rebuild the pipeline from the model
+  directory through the same ``ModelConfig`` used by the driver.
+
+  :param args: Resolved serve arguments.
+  :param model_name: Registered model to rebuild on every worker.
+  :returns: A zero-argument callable returning a pipeline.
+  """
+  worker_args = copy.deepcopy(args)
+  worker_args.executor = "local"
+  worker_args.init_distributed = False
+  worker_args.parallel_type = None
+  worker_args.parallel_degrees = {}
+  worker_args.ray_transfer_fn = None
+
+  def build_pipeline():
+    from ..registers import ModelRegistry
+
+    adapter = ModelRegistry.get_model(worker_args, model_name)
+    return adapter.init_config.get_pipe(worker_args)
+
+  return build_pipeline
 
 
 def add_serve_args(parser) -> None:
@@ -58,37 +87,39 @@ def entrypoint() -> None:
   """Initialize the model and Ray workers, then start uvicorn."""
   args = get_serve_args()
   if args.task == "list":
-    for name in ExampleRegister.list_examples():
+    for name in ModelRegistry.list_models():
       logger.info("- %s [%s] - Default: %s", name,
-                  ExampleRegister.get_task(name).name, ExampleRegister.get_default(name))
+                  ModelRegistry.get_task(name).name, ModelRegistry.get_default(name))
     return
-  if args.example is None:
-    raise ValueError("Specify an example name or model path. Use `python -m cache_dit.serve list`.")
-  supported_tasks = (ExampleType.T2I, ExampleType.IE2I, ExampleType.T2V, ExampleType.T2VA)
-  if ExampleRegister.get_task(args.example) not in supported_tasks:
-    raise ValueError("cache_dit.serve currently supports only T2I/IE2I/T2V/T2VA examples.")
+  if args.model is None:
+    raise ValueError("Specify a model name or model path. Use `python -m cache_dit.serve list`.")
+  supported_tasks = (TaskType.T2I, TaskType.IE2I, TaskType.T2V, TaskType.T2VA)
+  if ModelRegistry.get_task(args.model) not in supported_tasks:
+    raise ValueError("cache_dit.serve currently supports only T2I/IE2I/T2V/T2VA models.")
 
   args.init_distributed = False
-  example = ExampleRegister.get_example(args, args.example)
-  example.setup()
+  if args.executor == "ray" and args.ray_transfer_backend == "auto":
+    args.ray_transfer_fn = _worker_pipeline_factory(args, args.model)
+  model = ModelRegistry.get_model(args, args.model)
+  model.setup()
   try:
-    example.warmup()
+    model.warmup()
     for _ in range(32):
-      if few_shot_ready(example.pipe):
+      if few_shot_ready(model.pipe):
         break
       logger.info("SVDQ few-shot quantization is still pending; running another warmup call.")
-      example.infer()
-    if not few_shot_ready(example.pipe):
+      model.infer()
+    if not few_shot_ready(model.pipe):
       raise RuntimeError("SVDQ few-shot quantization did not finish after 32 pipeline calls; "
                          "refusing to open the HTTP port with pending quantization.")
     from .app import create_app
     import uvicorn
 
-    app = create_app(example, args)
+    app = create_app(model, args)
     uvicorn.run(app, host=args.host, port=args.port, workers=1, timeout_graceful_shutdown=30)
   except BaseException:
-    if example.pipe is not None:
-      example.close()
+    if model.pipe is not None:
+      model.close()
     raise
 
 

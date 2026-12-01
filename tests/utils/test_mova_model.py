@@ -1,4 +1,4 @@
-"""CPU tests for the MOVA CLI example.
+"""CPU tests for the MOVA CLI model.
 
 Pins the registration, the env-path mapping and the cache preset — including the warmup clamp that
 keeps a short run from spending every step in the warmup phase and reporting a zero-hit run.
@@ -6,12 +6,13 @@ keeps a short run from spending every step in the warmup phase and reporting a z
 
 import argparse
 
-from cache_dit.cli.examples import _mova_cache_config, _env_path_mapping
-from cache_dit.cli.registers import ExampleRegister
+from cache_dit.cli.models._paths import _env_path_mapping
+from cache_dit.cli.models.mova import _mova_cache_config
+from cache_dit.cli.registers import ModelRegistry
 
 
 def _args(**overrides) -> argparse.Namespace:
-  """Build the subset of CLI arguments the example reads.
+  """Build the subset of CLI arguments the model reads.
 
   :param overrides: Argument overrides.
   :returns: A namespace with the CLI defaults.
@@ -31,7 +32,7 @@ def _args(**overrides) -> argparse.Namespace:
 def test_example_is_registered():
   """`python -m cache_dit.generate list` finds the model."""
 
-  assert "mova_360p" in ExampleRegister._example_registry
+  assert "mova_360p" in ModelRegistry._model_registry
 
 
 def test_env_path_mapping():

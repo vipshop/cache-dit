@@ -27,30 +27,30 @@ Source of truth: `src/cache_dit/cli/entrypoint.py`, `src/cache_dit/cli/serve/`, 
 ## Entry and task selection
 
 ```bash
-python3 -m cache_dit.generate [task] [example] [options]
-cache-dit-generate [task] [example] [options]
+python3 -m cache_dit.generate [task] [model] [options]
+cache-dit-generate [task] [model] [options]
 ```
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `task` (positional) | `generate` | `list`, a registered example name (e.g. `flux`), or a model directory / repo id |
-| `example` (positional) | None | Second positional for the `generate <example>` form |
-| `--task` | None | Force the task when a model path matches several examples: `T2V, T2VA, I2V, T2I, IE2I, FLF2V, VACE, FL2VA, REF2VA, T2A, ANIMATE, S2V` |
-| `--example-summary`, `--esummary` | False | Log the example configuration before running |
-| `--model-path` | None | Override the example/model path |
+| `task` (positional) | `generate` | `list`, a registered model name (e.g. `flux`), or a model directory / repo id |
+| `model` (positional) | None | Second positional for the `generate <model>` form |
+| `--task` | None | Force the task when a model path matches several models: `T2V, T2VA, I2V, T2I, IE2I, FLF2V, VACE, FL2VA, REF2VA, T2A, ANIMATE, S2V` |
+| `--model-summary`, `--msummary` | False | Log the model configuration before running; `--example-summary` / `--esummary` are deprecated aliases |
+| `--model-path` | None | Override the model path |
 | `--controlnet-path` | None | Override ControlNet weights |
 | `--lora-path` | None | Override LoRA weights |
 | `--transformer-path` | None | Override the transformer checkpoint |
 | `--launch-config` | None | Canonical launch YAML shared by generate and serve |
 
-Model/example resolution: an exact registered name wins; otherwise the selector is matched as a model
-path against the registered default models. `list` prints every registered example.
+Model resolution: an exact registered name wins; otherwise the selector is matched as a model
+path against the registered default models. `list` prints every registered model.
 
 ## Inputs
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--prompt` | None | Override the example prompt |
+| `--prompt` | None | Override the model prompt |
 | `--image-path` | None | Input image (I2V / edit / VACE) |
 | `--mask-image-path` | None | Inpainting mask |
 | `--last-image-path` | None | Last frame for first/last-frame conditioning |
@@ -60,7 +60,7 @@ path against the registered default models. `list` prints every registered examp
 | `--reference-image-path ...` | None | One or more image references (order: image → video → audio) |
 | `--reference-video-path ...` | None | One or more video references |
 | `--reference-audio-path ...` | None | One or more audio references |
-| `--prompt-enhancer` | None | Local prompt-enhancer repository; examples that own the step expand the prompt |
+| `--prompt-enhancer` | None | Local prompt-enhancer repository; models that own the step expand the prompt |
 
 ## Generation and output
 
@@ -311,8 +311,8 @@ the AdaLN tables are actually streamed (no transformer quantization and no `tp`)
 ## `cache_dit.serve`
 
 ```bash
-python3 -m cache_dit.serve [task] [example] [generate options] [server options]
-cache-dit-serve [task] [example] [generate options] [server options]
+python3 -m cache_dit.serve [task] [model] [generate options] [server options]
+cache-dit-serve [task] [model] [generate options] [server options]
 ```
 
 `serve` accepts all common generate options and adds:
@@ -320,7 +320,7 @@ cache-dit-serve [task] [example] [generate options] [server options]
 | Flag | Default | Meaning |
 |---|---|---|
 | `--host` / `--port` | `127.0.0.1` / `8000` | HTTP listen address |
-| `--served-model-name` | Example name | Model id in `/v1/models` |
+| `--served-model-name` | Registered model name | Model id in `/v1/models` |
 | `--output-dir` | `./outputs/serve` | Generated image/video directory |
 | `--api-key` | `$CACHE_DIT_API_KEY` | Optional bearer token; `/health` remains public |
 | `--max-image-mb` | `20` | Upload size limit per image |

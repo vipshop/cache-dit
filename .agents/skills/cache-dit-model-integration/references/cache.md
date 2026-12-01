@@ -272,7 +272,7 @@ If your model does **not** come from the official `diffusers` library (e.g., it 
 - Omit `_relaxed_assert` entirely, or
 - Call it with `allow_classes=None` to rely on the automatic skip behavior.
 
-**Example — third-party BlockAdapter without `_relaxed_assert`:**
+**ModelAdapter — third-party BlockAdapter without `_relaxed_assert`:**
 
 ```python
 @BlockAdapterRegister.register("MyThirdPartyModel")
