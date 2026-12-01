@@ -56,7 +56,7 @@ Common server flags:
 | `--public-url` | Request base URL | URL prefix used behind a reverse proxy |
 | `--ray-address` | None | Existing Ray cluster address |
 | `--ray-runtime-env` | None | JSON object forwarded to `ray.init` |
-| `--ray-transfer-backend` | `auto` | `auto`, `save_pretrained`, `from_pretrained`, or `object_store` |
+| `--ray-transfer-backend` | `auto` | `auto` rebuilds a pipeline from the model directory inside each worker, avoiding a full-pipeline object-store copy; the other values are `save_pretrained`, `from_pretrained`, and `object_store` |
 
 ## OpenAI-compatible API
 
@@ -116,7 +116,7 @@ OpenAI SDK 2.6.1 restricts typed `Video` responses to Sora model ids and four So
 
 ## Acceleration support and limits
 
-The driver is a normal uvicorn process; model ranks are Ray actors managed only by `cache_dit.ray`. Inference calls are serialized with an `asyncio.Lock`; CPU encoding can overlap the next inference. Client disconnects do not cancel an in-flight Ray call; the server waits for it to finish before accepting the next request.
+The driver is a normal uvicorn process; model ranks are Ray actors managed only by `cache_dit.ray`. With the default `--ray-transfer-backend auto`, workers rebuild the pipeline from the model directory instead of receiving a serialized full pipeline through the Ray object store; this keeps large modular checkpoints such as MiniMax-H3 from being duplicated in Plasma and in every worker at once. Inference calls are serialized with an `asyncio.Lock`; CPU encoding can overlap the next inference. Client disconnects do not cancel an in-flight Ray call; the server waits for it to finish before accepting the next request.
 
 Supported: DBCache/calibrators, transformer and primary text-encoder quantization, attention backends, Ulysses/Ring/TP, TE-P/VAE-P/ControlNet-P, transformer and component compilation, generic pipeline CPU/sequential/layerwise offload, VAE tiling/slicing, SVDQ few-shot including its own layerwise offload, and AdaLN host residency/online plans. Component parallelism must be written with an active degree greater than one, for example `--parallel-config 'tp=2,text=true'`; a modifier by itself is rejected instead of silently doing nothing. Each worker applies offload after cache/parallelism, quantization, compile and VAE extras instead of moving the full pipeline first. AdaLN cannot be combined with SVDQ few-shot layerwise offload because that quantization controller must own initial placement.
 

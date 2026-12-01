@@ -1,6 +1,7 @@
 """Command line entry for the OpenAI-compatible cache-dit server."""
 
 import argparse
+import copy
 import json
 import os
 
@@ -18,6 +19,34 @@ def _json_object(value: str) -> dict:
   if not isinstance(parsed, dict):
     raise argparse.ArgumentTypeError("Expected a JSON object.")
   return parsed
+
+
+def _worker_pipeline_factory(args: argparse.Namespace, model_name: str):
+  """Build a per-worker pipeline factory without serializing the driver pipeline.
+
+  The driver already holds one full pipeline for request mapping. Sending it through the Ray object
+  store duplicates that pipeline in Plasma and in every worker, which is prohibitive for 60+ GiB
+  modular checkpoints such as MiniMax-H3. Workers therefore rebuild the pipeline from the model
+  directory through the same ``ModelConfig`` used by the driver.
+
+  :param args: Resolved serve arguments.
+  :param model_name: Registered model to rebuild on every worker.
+  :returns: A zero-argument callable returning a pipeline.
+  """
+  worker_args = copy.deepcopy(args)
+  worker_args.executor = "local"
+  worker_args.init_distributed = False
+  worker_args.parallel_type = None
+  worker_args.parallel_degrees = {}
+  worker_args.ray_transfer_fn = None
+
+  def build_pipeline():
+    from ..registers import ModelRegistry
+
+    adapter = ModelRegistry.get_model(worker_args, model_name)
+    return adapter.init_config.get_pipe(worker_args)
+
+  return build_pipeline
 
 
 def add_serve_args(parser) -> None:
@@ -69,6 +98,8 @@ def entrypoint() -> None:
     raise ValueError("cache_dit.serve currently supports only T2I/IE2I/T2V/T2VA models.")
 
   args.init_distributed = False
+  if args.executor == "ray" and args.ray_transfer_backend == "auto":
+    args.ray_transfer_fn = _worker_pipeline_factory(args, args.model)
   model = ModelRegistry.get_model(args, args.model)
   model.setup()
   try:

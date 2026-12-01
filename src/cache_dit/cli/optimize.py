@@ -250,6 +250,7 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     ray_address=args.ray_address,
     ray_runtime_env=args.ray_runtime_env,
     ray_transfer_backend=args.ray_transfer_backend,
+    ray_transfer_fn=getattr(args, "ray_transfer_fn", None),
     ray_allow_single_worker=True,
     ray_shutdown_timeout_s=30.0,
     ray_adaln_host_residency=getattr(args, "adaln_host_residency", False),

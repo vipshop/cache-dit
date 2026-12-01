@@ -10,6 +10,7 @@ import pytest
 from cache_dit.cli.optimize import _maybe_apply_ray_optimization
 from cache_dit.cli.optimize import _validate_ray_flags
 from cache_dit.cli.registers import ModelAdapter, ModelInput
+from cache_dit.cli.serve import cli as serve_cli
 from cache_dit.cli.serve.mapping import RequestMapper
 from cache_dit.cli.serve.protocol import ServeError
 from cache_dit.cli.utils import get_args, maybe_postprocess_args
@@ -162,6 +163,7 @@ def test_ray_cli_branch_forwards_supplied_cache_config_once():
   args.ray_address = None
   args.ray_runtime_env = None
   args.ray_transfer_backend = "object_store"
+  args.ray_transfer_fn = Mock()
   cache_config = SimpleNamespace(steps_computation_mask=[True, False, True, False])
   quantize_config = SimpleNamespace()
   with patch("cache_dit.cli.optimize.enable_cache", return_value="enabled") as enable_cache:
@@ -173,7 +175,44 @@ def test_ray_cli_branch_forwards_supplied_cache_config_once():
     ) == "enabled"
   assert enable_cache.call_args.kwargs["cache_config"] is cache_config
   assert enable_cache.call_args.kwargs["quantize_config"] is quantize_config
+  assert enable_cache.call_args.kwargs["parallelism_config"].ray_transfer_fn is args.ray_transfer_fn
   assert args._serve_locked_steps == 4
+
+
+def test_serve_worker_factory_rebuilds_without_ray_parallelism(monkeypatch):
+  marker = object()
+  captured = {}
+
+  class _Adapter:
+    init_config = SimpleNamespace(get_pipe=lambda args: marker)
+
+  def get_model(args, name):
+    captured["args"] = args
+    captured["name"] = name
+    return _Adapter()
+
+  monkeypatch.setattr(serve_cli.ModelRegistry, "get_model", get_model)
+  args = SimpleNamespace(
+    executor="ray",
+    init_distributed=False,
+    parallel_type="ulysses",
+    parallel_degrees={"ulysses": 2},
+    ray_transfer_fn=lambda: None,
+    model="flux",
+    load_path="/models/flux",
+  )
+  factory = serve_cli._worker_pipeline_factory(args, "flux")
+
+  assert factory() is marker
+  assert captured["name"] == "flux"
+  worker_args = captured["args"]
+  assert worker_args is not args
+  assert worker_args.executor == "local"
+  assert worker_args.init_distributed is False
+  assert worker_args.parallel_type is None
+  assert worker_args.parallel_degrees == {}
+  assert worker_args.ray_transfer_fn is None
+  assert worker_args.load_path == "/models/flux"
 
 
 @pytest.mark.parametrize("mode", ["host", "online"])
