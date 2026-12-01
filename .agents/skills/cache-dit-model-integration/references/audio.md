@@ -144,18 +144,18 @@ exists after `__call__` starts, which is why the default is read from `inspect.s
 
 ### 4.3 CLI: audio-only output needs a new task type
 
-`ExampleOutputData` already carried `audio` / `audio_sampling_rate`, but `save()` only wrote it when
-`video is not None`, `_default_save_path()` never produced a `.wav`, and `ExampleType` had no audio
+`ModelOutput` already carried `audio` / `audio_sampling_rate`, but `save()` only wrote it when
+`video is not None`, `_default_save_path()` never produced a `.wav`, and `TaskType` had no audio
 task, so a pure-audio pipeline silently dropped its result. What had to be added:
 
-- `ExampleType.T2A` (+ an `_AUDIO_TASKS` set, disjoint from `_AUDIO_VIDEO_TASKS`);
+- `TaskType.T2A` (+ an `_AUDIO_TASKS` set, disjoint from `_AUDIO_VIDEO_TASKS`);
 - `save()` → `_save_audio()`: lazy `soundfile` import, `(channels, samples)` transposed to
   `(frames, channels)`, rate taken from `audio_sampling_rate` — filled by `parse_audio_output` from
   `pipe.sample_rate`;
 - `_default_save_path()` → `f"{model_tag}.{strify_tag}.wav"`;
 - `parse_audio_output(output, task, pipe)` → `{"audio": output.audios[0], "audio_sampling_rate": ...}`
   (works for `output_type="np"` and `"pt"`);
-- `Example.run()` branch + the example itself, with the duration passed through
+- `ModelAdapter.run()` branch + the example itself, with the duration passed through
   `--sampling-config 'audio_duration_s=10.0'` (unknown scalar keys are forwarded as pipeline inputs).
 
 ### 4.4 CP: three audio-specific obstacles
@@ -378,8 +378,8 @@ file names.
 |---|---|
 | BlockAdapter | `src/cache_dit/caching/block_adapters/adapters.py` (`longcat_audio_dit_adapter`) |
 | CP + TP planners | `src/cache_dit/distributed/transformers/longcat_audio_dit.py` (+ `planners.py`) |
-| T2A task + wav writer | `src/cache_dit/cli/registers.py` (`ExampleType.T2A`, `_save_audio`, `parse_audio_output`) |
-| CLI example | `src/cache_dit/cli/examples.py` (`longcat_audio_dit_example`) |
+| T2A task + wav writer | `src/cache_dit/cli/registers.py` (`TaskType.T2A`, `_save_audio`, `parse_audio_output`) |
+| CLI model | `src/cache_dit/cli/models/` (`longcat_audio_dit_model`) |
 | Audio metrics | `src/cache_dit/metrics/metrics.py` (`calculate_si_sdr` / `calculate_snr` / `calculate_mel_psnr` / `calculate_mel_ssim`, `compute_audio_metric`) |
 | CPU tests | `tests/api/test_longcat_audio_dit_adapter.py`, `tests/api/test_metrics_audio.py` |
 | Multi-rank parity | `tests/parallelism/test_longcat_audio_dit_cp_tp_tiny.py` |

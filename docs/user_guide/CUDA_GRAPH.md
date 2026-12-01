@@ -2,7 +2,7 @@
 
 ## CUDA Graphs + torch.compile
 
-CUDA Graphs capture a stable GPU execution path and replay it, which can reduce CPU launch overhead and improve execution stability in some workloads. In Cache-DiT example CLI, CUDA Graphs are enabled through <span style="color:#c77dff;">torch.compile</span> options <span style="color:green">{"triton.cudagraphs": True}</span> or <span style="color:green">max-autotune</span> mode, which automatically enables CUDA Graphs when capture conditions are met. Here is an End-to-End Python Example (same style as Cache-DiT usage):
+CUDA Graphs capture a stable GPU execution path and replay it, which can reduce CPU launch overhead and improve execution stability in some workloads. In Cache-DiT generate CLI, CUDA Graphs are enabled through <span style="color:#c77dff;">torch.compile</span> options <span style="color:green">{"triton.cudagraphs": True}</span> or <span style="color:green">max-autotune</span> mode, which automatically enables CUDA Graphs when capture conditions are met. Here is an End-to-End Python example (same style as Cache-DiT usage):
 
 ```python
 import torch
@@ -15,7 +15,7 @@ pipe.transformer = torch.compile(pipe.transformer, options={"triton.cudagraphs":
 pipe.transformer = torch.compile(pipe.transformer, mode="max-autotune")
 ```
 
-Quick start for Cache-DiT example CLI: NVIDIA L20 x 1, FLUX.1-dev, 28 steps, 1024x1024.
+Quick start for Cache-DiT generate CLI: NVIDIA L20 x 1, FLUX.1-dev, 28 steps, 1024x1024.
 
 ```bash
 python3 -m cache_dit.generate flux --compile-config 'transformer,repeated_blocks=false'
@@ -36,7 +36,7 @@ Nsys profiling confirms that CUDA Graphs significantly reduce the kernel launch 
 
 ![no cuda graph](../assets/flux_fp8_no_cuda_graph.png)
 
-Command line options in Cache-DiT example CLI:
+Command line options in Cache-DiT generate CLI:
 
 ```bash
 # Nsys profiling with CUDA Graphs
@@ -97,7 +97,7 @@ Use full-module compile for transformer when enabling CUDA Graphs.
 CUDA Graphs generally expects stable shapes and stable execution paths.
 
 1. Do not enable `torch.compile(..., dynamic=True)` when using CUDA Graphs.
-2. In Cache-DiT example CLI, do not combine `--compile-config '...,dynamic=true'` with
+2. In Cache-DiT generate CLI, do not combine `--compile-config '...,dynamic=true'` with
    `--compile-config '...,cuda_graph=true'`.
 
 ### 3. RuntimeError: accessing tensor output of CUDA Graphs that has been overwritten

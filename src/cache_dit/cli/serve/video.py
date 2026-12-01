@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ...logger import init_logger
-from ..registers import ExampleType
+from ..registers import TaskType
 from .protocol import (
   ServeError,
   VideoDeleteResponse,
@@ -51,7 +51,7 @@ class VideoJobManager:
 
   def __init__(self, engine: Any):
     self.engine = engine
-    self.example = engine.example
+    self.model = engine.model
     self.mapper = engine.mapper
     self.output_dir = Path(engine.store.output_dir) / "videos"
     self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -159,7 +159,7 @@ class VideoJobManager:
           await asyncio.gather(inference, return_exceptions=True)
           raise
       width, height, job.num_frames = self._actual_geometry(output.video)
-      if self.mapper.task is ExampleType.T2VA and output.audio is None:
+      if self.mapper.task is TaskType.T2VA and output.audio is None:
         raise RuntimeError("The T2VA pipeline returned no audio track.")
       job.size = f"{width}x{height}"
       job.fps = float(output.video_fps or job.fps)

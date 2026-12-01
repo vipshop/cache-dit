@@ -103,7 +103,7 @@ def _resolve_cli_quantization(args) -> None:
   Any `--quantize-params` key other than `text_encoder` turns on transformer quantization, so
   `args.quantize` is derived here. `args.quantize_fields` and `args.svdq_kwargs` hold the
   resolved options and are what the quantization helpers read; `quantize_type` and
-  `quantize_exclude_layers` are also exposed as plain attributes because examples set them
+  `quantize_exclude_layers` are also exposed as plain attributes because models set them
   programmatically.
   """
 

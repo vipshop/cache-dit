@@ -7,7 +7,7 @@ import os
 from ...logger import init_logger
 from ..entrypoint import get_base_args, maybe_postprocess_args
 from ..generate import add_selector_args, resolve_selector
-from ..registers import ExampleRegister, ExampleType
+from ..registers import ModelRegistry, TaskType
 from ...quantization.svdquant.deferred import few_shot_ready
 
 logger = init_logger(__name__)
@@ -58,37 +58,37 @@ def entrypoint() -> None:
   """Initialize the model and Ray workers, then start uvicorn."""
   args = get_serve_args()
   if args.task == "list":
-    for name in ExampleRegister.list_examples():
+    for name in ModelRegistry.list_models():
       logger.info("- %s [%s] - Default: %s", name,
-                  ExampleRegister.get_task(name).name, ExampleRegister.get_default(name))
+                  ModelRegistry.get_task(name).name, ModelRegistry.get_default(name))
     return
-  if args.example is None:
-    raise ValueError("Specify an example name or model path. Use `python -m cache_dit.serve list`.")
-  supported_tasks = (ExampleType.T2I, ExampleType.IE2I, ExampleType.T2V, ExampleType.T2VA)
-  if ExampleRegister.get_task(args.example) not in supported_tasks:
-    raise ValueError("cache_dit.serve currently supports only T2I/IE2I/T2V/T2VA examples.")
+  if args.model is None:
+    raise ValueError("Specify a model name or model path. Use `python -m cache_dit.serve list`.")
+  supported_tasks = (TaskType.T2I, TaskType.IE2I, TaskType.T2V, TaskType.T2VA)
+  if ModelRegistry.get_task(args.model) not in supported_tasks:
+    raise ValueError("cache_dit.serve currently supports only T2I/IE2I/T2V/T2VA models.")
 
   args.init_distributed = False
-  example = ExampleRegister.get_example(args, args.example)
-  example.setup()
+  model = ModelRegistry.get_model(args, args.model)
+  model.setup()
   try:
-    example.warmup()
+    model.warmup()
     for _ in range(32):
-      if few_shot_ready(example.pipe):
+      if few_shot_ready(model.pipe):
         break
       logger.info("SVDQ few-shot quantization is still pending; running another warmup call.")
-      example.infer()
-    if not few_shot_ready(example.pipe):
+      model.infer()
+    if not few_shot_ready(model.pipe):
       raise RuntimeError("SVDQ few-shot quantization did not finish after 32 pipeline calls; "
                          "refusing to open the HTTP port with pending quantization.")
     from .app import create_app
     import uvicorn
 
-    app = create_app(example, args)
+    app = create_app(model, args)
     uvicorn.run(app, host=args.host, port=args.port, workers=1, timeout_graceful_shutdown=30)
   except BaseException:
-    if example.pipe is not None:
-      example.close()
+    if model.pipe is not None:
+      model.close()
     raise
 
 

@@ -136,7 +136,7 @@ def maybe_init_distributed(args=None):
       rank, device = get_rank_device()
       return rank, device
   else:
-    # always init distributed for other examples
+    # always init distributed for other models
     if not dist.is_initialized():
       with suppress_stdout():
         dist.init_process_group(backend=backend, )

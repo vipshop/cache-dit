@@ -346,7 +346,7 @@ class PikaH3FlexModularPipeline(ModularPipeline, MiniMaxH3LoraLoaderMixin):
     Pass the workflow to **either** this method **or** `load_components()`, never both: a pruned
     tree is a `SequentialPipelineBlocks` without a `_workflow_map`, so pruning it again raises
     `NotImplementedError`. cache-dit's CLI takes the `load_components()` route
-    (`ExampleInitConfig.modular_workflow`), which is why its `modular_blocks_factory` path builds
+    (`ModelConfig.modular_workflow`), which is why its `modular_blocks_factory` path builds
     the pipeline without a workflow.
 
     :param pretrained_model_name_or_path: Local model directory or Hub id.

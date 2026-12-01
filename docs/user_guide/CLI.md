@@ -4,7 +4,7 @@ Cache-DiT exposes three command-line entry points:
 
 | Command | Console script | Purpose |
 |---|---|---|
-| `python3 -m cache_dit.generate` | `cache-dit-generate` | Run one registered example or model path for generation and benchmarking |
+| `python3 -m cache_dit.generate` | `cache-dit-generate` | Run one registered model or model path for generation and benchmarking |
 | `python3 -m cache_dit.serve` | `cache-dit-serve` | Start the local OpenAI-compatible image/video server |
 | `python3 -m cache_dit.convert` | `cache-dit-convert` | Convert a diffusion checkpoint to serialized SVDQ dynamic quantization |
 
@@ -44,32 +44,32 @@ listener/transport options, and `convert` is an independent offline conversion t
 ## `cache_dit.generate`
 
 ```bash
-python3 -m cache_dit.generate [task] [example] [options]
-cache-dit-generate [task] [example] [options]
+python3 -m cache_dit.generate [task] [model] [options]
+cache-dit-generate [task] [model] [options]
 ```
 
-### Example and task selection
+### Model and task selection
 
 | Option | Meaning | Values (default) |
 |---|---|---|
-| `task` (positional) | `list`, a registered example name, or a model path / repo id | `list`, example name, or path; default `generate` |
-| `example` (positional) | Second positional for the `generate <example>` form | Example name; default None |
-| `--task` | Force the task when one checkpoint has several examples | `T2V`, `T2VA`, `I2V`, `T2I`, `IE2I`, `FLF2V`, `VACE`, `FL2VA`, `REF2VA`, `T2A`, `ANIMATE`, `S2V`; default None (auto) |
-| `--model-path` | Override the example/model path | Path or repo id; default None |
+| `task` (positional) | `list`, a registered model name, or a model path / repo id | `list`, model name, or path; default `generate` |
+| `model` (positional) | Second positional for the `generate <model>` form | Registered model name; default None |
+| `--task` | Force the task when one checkpoint has several models | `T2V`, `T2VA`, `I2V`, `T2I`, `IE2I`, `FLF2V`, `VACE`, `FL2VA`, `REF2VA`, `T2A`, `ANIMATE`, `S2V`; default None (auto) |
+| `--model-path` | Override the model path | Path or repo id; default None |
 | `--transformer-path` | Override the transformer checkpoint | Path; default None |
 | `--controlnet-path` | Override ControlNet weights | Path; default None |
 | `--lora-path` | Override LoRA weights | Path; default None |
-| `--example-summary`, `--esummary` | Log the example configuration before running | Flag; default False |
+| `--model-summary`, `--msummary` | Log the model configuration before running; `--example-summary` / `--esummary` are deprecated aliases | Flag; default False |
 
-`list` prints every registered example. An exact registered name wins; otherwise the selector is
+`list` prints every registered model. An exact registered name wins; otherwise the selector is
 matched as a model path against registered default models.
 
 ### Input and media paths
 
 | Option | Meaning | Values (default) |
 |---|---|---|
-| `--prompt` | Override the prompt | Text; default example prompt |
-| `--prompt-enhancer` | Local prompt-enhancer repository for examples that own that step | Path; default None |
+| `--prompt` | Override the prompt | Text; default model prompt |
+| `--prompt-enhancer` | Local prompt-enhancer repository for models that own that step | Path; default None |
 | `--image-path` | Input image for I2V, editing, or VACE workflows | Path; default None |
 | `--mask-image-path` | Inpainting mask | Path; default None |
 | `--last-image-path` | Last frame for first/last-frame conditioning | Path; default None |
@@ -86,15 +86,15 @@ matched as a model path against registered default models.
 
 | Key | Meaning | Values (default) |
 |---|---|---|
-| `height`, `width` (`H`, `W`) | Output geometry | Integer pixels; default None (example decides) |
+| `height`, `width` (`H`, `W`) | Output geometry | Integer pixels; default None (model decides) |
 | `input_height`, `input_width` | Input geometry for editing/video workflows | Integer pixels; default None |
-| `num_inference_steps` (`steps`) | Denoising steps | Integer; default None (example scheduler decides) |
+| `num_inference_steps` (`steps`) | Denoising steps | Integer; default None (model scheduler decides) |
 | `num_frames` (`frames`) | Video frame count | Integer; default None |
 | `seed` | Sampling seed | Integer; default None |
 | `saved_fps` (`fps`) | Export FPS | Float; default 8 |
 | `negative_prompt` | Negative prompt | Text; default None |
-| `skip_negative_prompt` | Drop the example's negative prompt | Boolean; default False |
-| `generator_device` | Device for `torch.Generator`; CPU sampling is not reproducible across torch versions | `cpu`, `cuda`; default None (example device) |
+| `skip_negative_prompt` | Drop the model's negative prompt | Boolean; default False |
+| `generator_device` | Device for `torch.Generator`; CPU sampling is not reproducible across torch versions | `cpu`, `cuda`; default None (model device) |
 | Other scalar keys | Pipeline-specific input kwargs | Any scalar/list; default none, e.g. `guidance_scale`, `audio_duration_s` |
 
 ```bash
@@ -380,8 +380,8 @@ Legacy `cache_config` / `parallelism_config` / `quantize_config` sections are re
 ## `cache_dit.serve`
 
 ```bash
-python3 -m cache_dit.serve [task] [example] [generate options] [server options]
-cache-dit-serve [task] [example] [generate options] [server options]
+python3 -m cache_dit.serve [task] [model] [generate options] [server options]
+cache-dit-serve [task] [model] [generate options] [server options]
 ```
 
 `serve` accepts every generate option above and adds the server options below. Model loading, Ray
@@ -393,7 +393,7 @@ workers, warmup, and SVDQ few-shot materialization complete before the HTTP list
 |---|---|---|
 | `--host` | HTTP listen address | Host string; default `127.0.0.1` |
 | `--port` | HTTP listen port | Integer; default `8000` |
-| `--served-model-name` | Model id returned by `/v1/models` | String; default example name |
+| `--served-model-name` | Model id returned by `/v1/models` | String; default registered model name |
 | `--output-dir` | Generated image/video directory | Path; default `./outputs/serve` |
 | `--api-key` | Optional bearer token; `/health` remains public | String; default `$CACHE_DIT_API_KEY` |
 | `--max-image-mb` | Maximum upload size per image | Integer MiB; default `20` |

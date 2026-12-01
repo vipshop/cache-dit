@@ -41,7 +41,7 @@ Added once for all modular pipelines; a new modular model does not repeat this w
 | `src/cache_dit/caching/cache_adapters/cache_adapter.py` | `CachedAdapter.apply()` accepts a modular pipeline; **`mock_transformer()` preserves the original `forward` signature**; `release_hooks()` treats it as a pipe |
 | `src/cache_dit/caching/cache_interface.py` | transformer collection and `pipe` resolution during `enable_cache()` |
 | `src/cache_dit/summary.py` | `summary()` / `strify()` treat a modular pipeline as a pipe, so `cache_dit.summary(pipe)` and `--cache-summary` work |
-| `src/cache_dit/cli/registers.py` | `ExampleInitConfig.is_modular_pipeline` + modular `get_pipe()` + `Example.call_pipe()` (`output=` selector) |
+| `src/cache_dit/cli/registers.py` | `ModelConfig.is_modular_pipeline` + modular `get_pipe()` + `ModelAdapter.call_pipe()` (`output=` selector) |
 
 Check the guards still exist before integrating a new modular model:
 
@@ -136,7 +136,7 @@ after `enable_cache`, check this first.
 Three pieces, all in `cli/`:
 
 ```python
-# examples.py — one example per workflow (T2I / edit), plus a model-specific cache config
+# models/flux3.py — one registration per workflow (T2I / edit), plus a model-specific cache config
 def _model_drop_unused_step(pipe) -> None:
   # `pipe.blocks` returns a deepcopy; pop from the live tree
   pipe._blocks.sub_blocks.pop("prompt_upsampler", None)
@@ -144,30 +144,30 @@ def _model_drop_unused_step(pipe) -> None:
   pipe.unload_components(["prompt_upsampler", "prompt_upsampler_processor"])
 
 
-@ExampleRegister.register("flux3", default="black-forest-labs/flux-3-image-klein")
-def flux3_example(args, **kwargs) -> Example:
+@ModelRegistry.register("flux3", default="black-forest-labs/flux-3-image-klein", task=TaskType.T2I)
+def flux3_model(args, **kwargs) -> ModelAdapter:
   from diffusers import Flux3DistilledModularPipeline
-  return Example(
+  return ModelAdapter(
     args=args,
-    init_config=ExampleInitConfig(
-      task_type=ExampleType.T2I,
+    init_config=ModelConfig(
+      task_type=TaskType.T2I,
       model_name_or_path=_path("black-forest-labs/flux-3-image-klein"),
       pipeline_class=Flux3DistilledModularPipeline,
       bnb_4bit_components=[],                 # modular pipelines do not take a quantization_config
       post_init_hook=_model_drop_unused_step, # optional: prune blocks the example does not use
       extra_optimize_kwargs={"cache_config": _flux3_cache_config(args)},
     ),
-    input_data=ExampleInputData(prompt=..., height=1024, width=1024, num_inference_steps=16),
+    input_data=ModelInput(prompt=..., height=1024, width=1024, num_inference_steps=16),
   )
 ```
 
-* `ExampleInitConfig.get_pipe()` branches on `is_modular_pipeline`:
+* `ModelConfig.get_pipe()` branches on `is_modular_pipeline`:
   `pipeline_class.from_pretrained(path, trust_remote_code=...)` → `load_components(dtype=...)` →
   `post_init_hook(pipe)`.
-* `Example.call_pipe()` adds `output="images"` for `T2I` / `IE2I`, and `Example.run()` accepts
+* `ModelAdapter.call_pipe()` adds `output="images"` for `T2I` / `IE2I`, and `ModelAdapter.run()` accepts
   either a `BaseOutput` (`.images`) or a plain list.
-* `_env_path_mapping` needs a `<MODEL>_DIR` entry; `__all__` and `cli/__init__.py` need the new
-  factory.
+* `_env_path_mapping` needs a `<MODEL>_DIR` entry in `models/_paths.py`; add the family module
+  to `_MODEL_MODULES` in `models/__init__.py`.
 * Cache defaults: pass a model-specific `cache_config` like the Qwen-Lightning examples do. For a
   16-step distilled flow-map model the generic `max_warmup_steps=8`, `residual_diff_threshold=0.12`
   caches nothing (measured diffs are `0.20–0.80`); `Fn=4, warmup=4, threshold=0.30` caches

@@ -26,8 +26,8 @@ import pytest
 import torch
 
 from cache_dit.cli.registers import (
-  ExampleOutputData,
-  ExampleType,
+  ModelOutput,
+  TaskType,
   _resolve_audio_sampling_rate,
   parse_audio_output,
 )
@@ -149,10 +149,10 @@ def test_has_separate_cfg_stays_off_without_a_call_default():
   assert stable_audio_3_adapter(pipe).has_separate_cfg is False
 
 
-def test_example_rejects_parallel_vae():
-  """`AutoencoderSAME` has no VAE parallel planner; the example must say so instead of crashing."""
+def test_model_rejects_parallel_vae():
+  """`AutoencoderSAME` has no VAE parallel planner; the model must say so instead of crashing."""
 
-  from cache_dit.cli.examples import stable_audio_3_example
+  from cache_dit.cli.models.stable_audio_3 import stable_audio_3_model
 
   args = argparse.Namespace(
     parallel_vae=True,
@@ -168,7 +168,7 @@ def test_example_rejects_parallel_vae():
     skip_negative_prompt=False,
   )
   with pytest.raises(NotImplementedError, match="VAE parallel planner"):
-    stable_audio_3_example(args)
+    stable_audio_3_model(args)
 
 
 def test_cp_requires_a_tail_block_when_caching_is_enabled():
@@ -358,7 +358,7 @@ def test_layerwise_offload_never_streams_a_forward_less_state_holder():
 
 
 def test_wav_writer_transposes_channels_and_samples(tmp_path):
-  output = ExampleOutputData(
+  output = ModelOutput(
     model_tag="stable_audio_3",
     strify_tag="t2a",
     audio=np.zeros((2, 32), dtype=np.float32),
@@ -381,7 +381,7 @@ def test_parse_audio_output_reads_the_rate_from_the_audio_vae():
     config = types.SimpleNamespace(sampling_rate=44100)
 
   pipe = types.SimpleNamespace(vae=_Vae())
-  parsed = parse_audio_output({"audios": audios}, ExampleType.T2A, pipe=pipe)
+  parsed = parse_audio_output({"audios": audios}, TaskType.T2A, pipe=pipe)
   assert parsed["audio"].shape == (2, 16)
   assert parsed["audio_sampling_rate"] == 44100
 

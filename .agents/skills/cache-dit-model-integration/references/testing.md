@@ -30,7 +30,7 @@ Companion file: [`./perf_matrix.md`](./perf_matrix.md) owns the **full acceptanc
 Models are stored at `/workspace/dev/vipdev/hf_models/`. List available models with `ls /workspace/dev/vipdev/hf_models/`. Set the corresponding environment variable before testing:
 
 ```bash
-# Find your model's env var in src/cache_dit/cli/examples.py (_env_path_mapping)
+# Find your model's env var in src/cache_dit/cli/models/ (_env_path_mapping)
 # For example:
 export FLUX_DIR=/workspace/dev/vipdev/hf_models/FLUX.1-dev
 export QWEN_IMAGE_DIR=/workspace/dev/vipdev/hf_models/Qwen-Image
@@ -47,7 +47,7 @@ Installation is maintained separately in [`./install.md`](./install.md). Read it
 
 **⚠️ IMPORTANT:** The commands below use `flux` as an **example template**. When testing your new model:
 
-- Replace `flux` with your model's registered name (from `ExampleRegister.register("...")`)
+- Replace `flux` with your model's registered name (from `ModelRegistry.register("...")`)
 - Replace `FLUX_DIR` with your model's environment variable
 - Replace `flux_` in save paths with your model name
 - These are **templates**, not instructions to test Flux itself.

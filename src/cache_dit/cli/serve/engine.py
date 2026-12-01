@@ -6,26 +6,26 @@ from typing import Any, Optional
 
 from PIL import Image
 
-from ..registers import ExampleType
+from ..registers import TaskType
 from .mapping import RequestMapper
 from .protocol import ImagesResponse, ServeError
 from .store import OutputStore
 
 
 class ServeEngine:
-  """Own one loaded Example and execute one request at a time."""
+  """Own one loaded ModelAdapter and execute one request at a time."""
 
   def __init__(
     self,
-    example: Any,
+    model: Any,
     *,
     served_model_name: str,
     output_dir: str,
     public_url: Optional[str] = None,
   ):
-    self.example = example
+    self.model = model
     self.served_model_name = served_model_name
-    self.mapper = RequestMapper(example, served_model_name)
+    self.mapper = RequestMapper(model, served_model_name)
     self.store = OutputStore(output_dir)
     self.public_url = public_url
     self._lock = asyncio.Lock()
@@ -34,7 +34,7 @@ class ServeEngine:
 
   @property
   def _ray_engine(self) -> Any:
-    return getattr(self.example.pipe, "_cache_dit_ray_pipeline_engine", None)
+    return getattr(self.model.pipe, "_cache_dit_ray_pipeline_engine", None)
 
   def health(self) -> dict[str, Any]:
     """Return process and Ray worker health information.
@@ -75,15 +75,15 @@ class ServeEngine:
     }
 
   def infer_output(self, kwargs: dict[str, Any], seed: int) -> tuple[Any, float]:
-    """Run inference and parse its output through the owning Example.
+    """Run inference and parse its output through the owning ModelAdapter.
 
     :param kwargs: Mapped pipeline inputs.
     :param seed: Per-request generator seed.
-    :returns: Parsed ``ExampleOutputData`` and elapsed inference seconds.
+    :returns: Parsed ``ModelOutput`` and elapsed inference seconds.
     """
     started = time.perf_counter()
-    output = self.example.infer(kwargs, seed=seed)
-    return self.example.output_from_output(output), time.perf_counter() - started
+    output = self.model.infer(kwargs, seed=seed)
+    return self.model.output_from_output(output), time.perf_counter() - started
 
   def _infer(self, kwargs: dict[str, Any], seed: int) -> tuple[Image.Image, float]:
     output_data, elapsed = self.infer_output(kwargs, seed)
@@ -118,7 +118,7 @@ class ServeEngine:
                        "The inference engine is closed.",
                        error_type="server_error",
                        code="engine_closed")
-    if self.mapper.task not in (ExampleType.T2I, ExampleType.IE2I):
+    if self.mapper.task not in (TaskType.T2I, TaskType.IE2I):
       raise ServeError(400,
                        f"{self.mapper.task.name} is not an image-generation task.",
                        code="unsupported_task")
@@ -164,4 +164,4 @@ class ServeEngine:
     if self._closed:
       return
     self._closed = True
-    self.example.close()
+    self.model.close()

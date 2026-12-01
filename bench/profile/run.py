@@ -9,9 +9,9 @@ import torch
 
 from cache_dit import ProfilerContext, summary
 from cache_dit.cli.registers import (
-  ExampleOutputData,
-  ExampleRegister,
-  ExampleType,
+  ModelOutput,
+  ModelRegistry,
+  TaskType,
   _AUDIO_TASKS,
   _AUDIO_VIDEO_TASKS,
   _VIDEO_TASKS,
@@ -42,10 +42,13 @@ def get_args(parse=True):
   :returns: Processed arguments or an independent parser.
   """
   parser = get_base_args(parse=False)
-  parser.add_argument("example", choices=ExampleRegister.list_examples())
+  parser.add_argument("model", choices=ModelRegistry.list_models())
   parser.add_argument(
+    "--model-factory",
     "--example-factory",
-    help="Optional module:function that creates an Example from the parsed arguments",
+    dest="model_factory",
+    help=("Optional module:function that creates a ModelAdapter from the parsed arguments; "
+          "the example-named flag is a deprecated alias."),
   )
   parser.add_argument(
     "--profile-collector",
@@ -77,23 +80,23 @@ def get_args(parse=True):
   return maybe_postprocess_args(parser.parse_args()) if parse else parser
 
 
-def run(example):
-  """Own the profiling lifecycle while reusing the example's model and media helpers.
+def run(model):
+  """Own the profiling lifecycle while reusing the model's model and media helpers.
 
-  :param example: Registered example with its ordinary initialization and input configuration.
+  :param model: Registered model with its ordinary initialization and input configuration.
   """
-  args = example.args
+  args = model.args
   try:
-    example.check_valid()
-    input_kwargs, extra_optimize_kwargs = example.prepare_input_data()
+    model.check_valid()
+    input_kwargs, extra_optimize_kwargs = model.prepare_input_data()
     start_time = time.time()
-    pipe = example.init_config.get_pipe(args)
+    pipe = model.init_config.get_pipe(args)
     load_time = time.time() - start_time
     maybe_apply_optimization(args, pipe, **extra_optimize_kwargs)
-    pipe.set_progress_bar_config(disable=example.rank != 0)
+    pipe.set_progress_bar_config(disable=model.rank != 0)
 
     with (MemoryTracker() if args.track_memory else nullcontext()) as memory_tracker:
-      warmup_time = _warmup(example, pipe, input_kwargs)
+      warmup_time = _warmup(model, pipe, input_kwargs)
       with ExitStack() as annotations:
         if args.layerwise_nvtx:
           annotations.enter_context(LayerwiseNvtxMarker(dict(iter_transformer_modules(pipe))))
@@ -105,18 +108,18 @@ def run(example):
           with (ProfilerContext(
               activities=args.profile_activities,
               output_dir=args.profile_dir,
-              profile_name=args.profile_name or f"{args.example}_profile",
+              profile_name=args.profile_name or f"{args.model}_profile",
               with_stack=args.profile_with_stack,
               record_shapes=args.profile_record_shapes,
               collector=args.profile_collector,
               ranges=args.profile_ranges,
               devices=(list(range(current_platform.device_count()))
-                       if args.device_map_balance else [example.device]),
+                       if args.device_map_balance else [model.device]),
           ) if args.profile else nullcontext()) as profiler:
-            step_kwargs = example.new_generator(dict(input_kwargs), args)
-            output = example.call_pipe(pipe, step_kwargs)
+            step_kwargs = model.new_generator(dict(input_kwargs), args)
+            output = model.call_pipe(pipe, step_kwargs)
             maybe_finalize_deferred_svdq_pipe_move(pipe)
-          if args.profile and example.rank == 0:
+          if args.profile and model.rank == 0:
             if not profiler.results:
               logger.info("Profiler produced no windows: %s", profiler.empty_reason)
             for result in profiler.results:
@@ -128,13 +131,13 @@ def run(example):
                 result.memory_summary_path)
         inference_time = (time.time() - start_time) / args.repeat if args.repeat > 0 else None
 
-      if args.cache_summary and example.rank == 0:
+      if args.cache_summary and model.rank == 0:
         summary(pipe)
 
     _save_output(
-      example, pipe, output,
-      ExampleOutputData(
-        model_tag=args.example,
+      model, pipe, output,
+      ModelOutput(
+        model_tag=args.model,
         strify_tag=strify(args, pipe),
         load_time=load_time,
         warmup_time=warmup_time,
@@ -145,37 +148,37 @@ def run(example):
     maybe_destroy_distributed()
 
 
-def _warmup(example, pipe, input_kwargs):
-  """Keep the example's warmup inputs and deferred device move unchanged.
+def _warmup(model, pipe, input_kwargs):
+  """Keep the model's warmup inputs and deferred device move unchanged.
 
-  :param example: Registered example.
+  :param model: Registered model.
   :param pipe: Loaded and optimized pipeline.
   :param input_kwargs: Formal inference inputs.
   :returns: Average warmup duration, or None when warmup is disabled.
   """
-  args = example.args
+  args = model.args
   start_time = time.time()
   for _ in range(args.warmup):
-    warmup_kwargs = example.new_generator(dict(input_kwargs), args, warmup=True)
+    warmup_kwargs = model.new_generator(dict(input_kwargs), args, warmup=True)
     if args.warmup_num_inference_steps is not None:
       warmup_kwargs["num_inference_steps"] = args.warmup_num_inference_steps
-    example.call_pipe(pipe, warmup_kwargs)
+    model.call_pipe(pipe, warmup_kwargs)
     maybe_finalize_deferred_svdq_pipe_move(pipe)
   return (time.time() - start_time) / args.warmup if args.warmup > 0 else None
 
 
-def _save_output(example, pipe, output, output_data):
+def _save_output(model, pipe, output, output_data):
   """Reuse the CLI's media parsers and output writer for the final result.
 
-  :param example: Registered example.
+  :param model: Registered model.
   :param pipe: Pipeline that produced the output.
   :param output: Raw pipeline output.
   :param output_data: Timing and memory metadata.
   """
-  task = example.init_config.task_type
-  if task in (ExampleType.T2I, ExampleType.IE2I):
+  task = model.init_config.task_type
+  if task in (TaskType.T2I, TaskType.IE2I):
     images = output.images if hasattr(output, "images") else output
-    if isinstance(images, list) and not example.init_config.preserve_image_list:
+    if isinstance(images, list) and not model.init_config.preserve_image_list:
       images = images[0]
     output_data.image = images
   elif task in _AUDIO_VIDEO_TASKS:
@@ -208,23 +211,23 @@ def _save_output(example, pipe, output, output_data):
       videos = videos[0]
     output_data.video = videos
 
-  example.output_data = output_data
-  if example.rank == 0:
-    example.init_config.summary(example.args,
-                                extra_model_path=ExampleRegister.get_default(example.args.example))
-    example.input_data.summary(example.args)
-    output_data.summary(example.args)
-    output_data.save(example.args)
+  model.output_data = output_data
+  if model.rank == 0:
+    model.init_config.summary(model.args,
+                              extra_model_path=ModelRegistry.get_default(model.args.model))
+    model.input_data.summary(model.args)
+    output_data.summary(model.args)
+    output_data.save(model.args)
 
 
 def main():
   args = get_args()
-  if args.example_factory:
-    module, name = args.example_factory.split(":")
-    example = getattr(importlib.import_module(module), name)(args)
+  if args.model_factory:
+    module, name = args.model_factory.split(":")
+    model = getattr(importlib.import_module(module), name)(args)
   else:
-    example = ExampleRegister.get_example(args, args.example)
-  run(example)
+    model = ModelRegistry.get_model(args, args.model)
+  run(model)
 
 
 if __name__ == "__main__":

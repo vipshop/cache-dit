@@ -13,9 +13,9 @@ import pytest
 from fastapi.testclient import TestClient
 from openai.types.video import Video
 
-from cache_dit.cli.registers import ExampleOutputData, ExampleType
+from cache_dit.cli.registers import ModelOutput, TaskType
 from cache_dit.cli.serve.app import create_app
-from conftest import FakeExample, FakeVideoPipe, make_args, png_bytes
+from conftest import FakeModelAdapter, FakeVideoPipe, make_args, png_bytes
 
 
 def wait_for_terminal(client: TestClient,
@@ -54,8 +54,8 @@ def ffprobe(path) -> dict:
   return json.loads(result.stdout)
 
 
-def test_video_json_lifecycle_real_mp4_and_delete(video_example, tmp_path):
-  with TestClient(create_app(video_example, make_args(tmp_path))) as client:
+def test_video_json_lifecycle_real_mp4_and_delete(video_model, tmp_path):
+  with TestClient(create_app(video_model, make_args(tmp_path))) as client:
     response = client.post(
       "/v1/videos",
       json={
@@ -109,8 +109,8 @@ def test_video_json_lifecycle_real_mp4_and_delete(video_example, tmp_path):
     assert not (tmp_path / "videos" / f"{queued['id']}.mp4").exists()
 
 
-def test_audio_video_has_native_fps_and_audio_track(audio_video_example, tmp_path):
-  with TestClient(create_app(audio_video_example, make_args(tmp_path))) as client:
+def test_audio_video_has_native_fps_and_audio_track(audio_video_model, tmp_path):
+  with TestClient(create_app(audio_video_model, make_args(tmp_path))) as client:
     response = client.post(
       "/v1/videos",
       json={
@@ -136,8 +136,8 @@ def test_audio_video_has_native_fps_and_audio_track(audio_video_example, tmp_pat
     assert int(audio["sample_rate"]) == 32000
 
 
-def test_multipart_create_and_input_reference_rejection(video_example, tmp_path):
-  with TestClient(create_app(video_example, make_args(tmp_path))) as client:
+def test_multipart_create_and_input_reference_rejection(video_model, tmp_path):
+  with TestClient(create_app(video_model, make_args(tmp_path))) as client:
     response = client.post(
       "/v1/videos",
       files={
@@ -163,8 +163,8 @@ def test_multipart_create_and_input_reference_rejection(video_example, tmp_path)
     assert response.status_code == 400
 
 
-def test_video_mapping_alignment_duration_and_steps_lock(audio_video_example, tmp_path):
-  with TestClient(create_app(audio_video_example, make_args(tmp_path))) as client:
+def test_video_mapping_alignment_duration_and_steps_lock(audio_video_model, tmp_path):
+  with TestClient(create_app(audio_video_model, make_args(tmp_path))) as client:
     response = client.post("/v1/videos", json={"prompt": "too short", "seconds": "4"})
     assert response.status_code == 400
     assert response.json()["error"]["param"] == "seconds"
@@ -177,7 +177,7 @@ def test_video_mapping_alignment_duration_and_steps_lock(audio_video_example, tm
     assert response.status_code == 200
     wait_for_terminal(client, response.json()["id"])
 
-  locked = FakeExample(ExampleType.T2V, sample_sigmas=[1.0, 0.5])
+  locked = FakeModelAdapter(TaskType.T2V, sample_sigmas=[1.0, 0.5])
   with TestClient(create_app(locked, make_args(tmp_path))) as client:
     response = client.post("/v1/videos", json={"prompt": "x", "num_inference_steps": 1})
     assert response.status_code == 400
@@ -188,18 +188,18 @@ def test_video_mapping_alignment_duration_and_steps_lock(audio_video_example, tm
 
 
 @pytest.mark.parametrize("field", ["audio", "sampling_rate"])
-def test_t2va_missing_required_audio_metadata_fails(audio_video_example, tmp_path, monkeypatch,
+def test_t2va_missing_required_audio_metadata_fails(audio_video_model, tmp_path, monkeypatch,
                                                     field):
   original_call = FakeVideoPipe.__call__
 
   def drop_audio_field(self, **kwargs):
     output = original_call(self, **kwargs)
-    if self.task is ExampleType.T2VA:
+    if self.task is TaskType.T2VA:
       output[field] = None
     return output
 
   monkeypatch.setattr(FakeVideoPipe, "__call__", drop_audio_field)
-  with TestClient(create_app(audio_video_example, make_args(tmp_path))) as client:
+  with TestClient(create_app(audio_video_model, make_args(tmp_path))) as client:
     response = client.post("/v1/videos", json={"prompt": "music", "num_frames": 124})
     video_id = response.json()["id"]
     failed = wait_for_terminal(client, video_id)
@@ -209,7 +209,7 @@ def test_t2va_missing_required_audio_metadata_fails(audio_video_example, tmp_pat
 
 
 def test_strict_audio_mux_failure_never_falls_back_to_video_only(tmp_path):
-  output = ExampleOutputData(video=[object()], audio=object(), audio_sampling_rate=32000)
+  output = ModelOutput(video=[object()], audio=object(), audio_sampling_rate=32000)
   with (patch("diffusers.utils.export_utils.encode_video",
               side_effect=ImportError("no PyAV")), patch("cache_dit.cli.registers.export_to_video")
         as fallback):
@@ -218,8 +218,8 @@ def test_strict_audio_mux_failure_never_falls_back_to_video_only(tmp_path):
   fallback.assert_not_called()
 
 
-def test_video_rejects_malformed_json_and_non_finite_numbers(video_example, tmp_path):
-  with TestClient(create_app(video_example, make_args(tmp_path))) as client:
+def test_video_rejects_malformed_json_and_non_finite_numbers(video_model, tmp_path):
+  with TestClient(create_app(video_model, make_args(tmp_path))) as client:
     response = client.post(
       "/v1/videos",
       content="{",
@@ -245,8 +245,8 @@ def test_video_rejects_malformed_json_and_non_finite_numbers(video_example, tmp_
       assert response.json()["error"]["param"] == field
 
 
-def test_delete_waits_for_acquired_download_before_unlink(video_example, tmp_path):
-  app = create_app(video_example, make_args(tmp_path))
+def test_delete_waits_for_acquired_download_before_unlink(video_model, tmp_path):
+  app = create_app(video_model, make_args(tmp_path))
   with TestClient(app) as client:
     response = client.post("/v1/videos", json={"prompt": "x", "num_frames": 5, "fps": 1})
     video_id = response.json()["id"]
@@ -259,8 +259,8 @@ def test_delete_waits_for_acquired_download_before_unlink(video_example, tmp_pat
     assert not job.path.exists()
 
 
-def test_video_list_pagination_is_stable(video_example, tmp_path):
-  with TestClient(create_app(video_example, make_args(tmp_path))) as client:
+def test_video_list_pagination_is_stable(video_model, tmp_path):
+  with TestClient(create_app(video_model, make_args(tmp_path))) as client:
     ids = []
     for index in range(3):
       response = client.post("/v1/videos", json={"prompt": str(index), "num_frames": 5, "fps": 1})
@@ -281,13 +281,13 @@ def test_video_list_pagination_is_stable(video_example, tmp_path):
     assert client.get("/v1/videos?after=missing").status_code == 400
 
 
-def test_video_failure_is_visible_and_deletable(video_example, tmp_path):
+def test_video_failure_is_visible_and_deletable(video_model, tmp_path):
 
   def fail(kwargs, *, seed=None):
     raise RuntimeError("deliberate inference failure")
 
-  video_example.infer = fail
-  with TestClient(create_app(video_example, make_args(tmp_path))) as client:
+  video_model.infer = fail
+  with TestClient(create_app(video_model, make_args(tmp_path))) as client:
     response = client.post("/v1/videos", json={"prompt": "x", "num_frames": 5})
     video_id = response.json()["id"]
     failed = wait_for_terminal(client, video_id)
@@ -298,11 +298,11 @@ def test_video_failure_is_visible_and_deletable(video_example, tmp_path):
     assert client.delete(f"/v1/videos/{video_id}").status_code == 200
 
 
-def test_audio_mux_failure_marks_job_failed(audio_video_example, tmp_path):
+def test_audio_mux_failure_marks_job_failed(audio_video_model, tmp_path):
   with (
-      patch("cache_dit.cli.registers.ExampleOutputData.save_video",
+      patch("cache_dit.cli.registers.ModelOutput.save_video",
             side_effect=ImportError("PyAV is unavailable")),
-      TestClient(create_app(audio_video_example, make_args(tmp_path))) as client,
+      TestClient(create_app(audio_video_model, make_args(tmp_path))) as client,
   ):
     response = client.post("/v1/videos", json={"prompt": "x", "num_frames": 124})
     failed = wait_for_terminal(client, response.json()["id"])
@@ -311,18 +311,18 @@ def test_audio_mux_failure_marks_job_failed(audio_video_example, tmp_path):
     assert "PyAV is unavailable" in failed["error"]["message"]
 
 
-def test_queued_delete_running_delete_and_shutdown(video_example, tmp_path):
+def test_queued_delete_running_delete_and_shutdown(video_model, tmp_path):
   started = threading.Event()
   release = threading.Event()
-  original_infer = video_example.infer
+  original_infer = video_model.infer
 
   def blocking_infer(kwargs, *, seed=None):
     started.set()
     assert release.wait(5)
     return original_infer(kwargs, seed=seed)
 
-  video_example.infer = blocking_infer
-  app = create_app(video_example, make_args(tmp_path))
+  video_model.infer = blocking_infer
+  app = create_app(video_model, make_args(tmp_path))
   with TestClient(app) as client:
     first = client.post("/v1/videos", json={"prompt": "running", "num_frames": 5}).json()
     second = client.post("/v1/videos", json={"prompt": "queued", "num_frames": 5}).json()
@@ -335,21 +335,21 @@ def test_queued_delete_running_delete_and_shutdown(video_example, tmp_path):
     assert response.json()["error"]["code"] == "video_running"
     release.set()
     assert wait_for_terminal(client, first["id"])["status"] == "completed"
-  assert video_example.closed
+  assert video_model.closed
 
 
-def test_shutdown_cancels_queued_and_waits_for_running(video_example, tmp_path):
+def test_shutdown_cancels_queued_and_waits_for_running(video_model, tmp_path):
   started = threading.Event()
   release = threading.Event()
-  original_infer = video_example.infer
+  original_infer = video_model.infer
 
   def blocking_infer(kwargs, *, seed=None):
     started.set()
     assert release.wait(5)
     return original_infer(kwargs, seed=seed)
 
-  video_example.infer = blocking_infer
-  app = create_app(video_example, make_args(tmp_path))
+  video_model.infer = blocking_infer
+  app = create_app(video_model, make_args(tmp_path))
   with TestClient(app) as client:
     running = client.post("/v1/videos", json={"prompt": "running", "num_frames": 5}).json()
     queued = client.post("/v1/videos", json={"prompt": "queued", "num_frames": 5}).json()
@@ -359,22 +359,22 @@ def test_shutdown_cancels_queued_and_waits_for_running(video_example, tmp_path):
     release.set()
   assert running_job.status == "completed"
   assert queued_job.task.cancelled()
-  assert video_example.closed
+  assert video_model.closed
 
 
-def test_video_task_gate_auth_and_unsupported_operations(example, video_example, tmp_path):
-  with TestClient(create_app(example, make_args(tmp_path))) as client:
+def test_video_task_gate_auth_and_unsupported_operations(model, video_model, tmp_path):
+  with TestClient(create_app(model, make_args(tmp_path))) as client:
     response = client.post("/v1/videos", json={"prompt": "not a video model"})
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "unsupported_task"
-  with TestClient(create_app(video_example, make_args(tmp_path))) as client:
+  with TestClient(create_app(video_model, make_args(tmp_path))) as client:
     response = client.post("/v1/images/generations", json={"prompt": "not an image model"})
     assert response.status_code == 400
     response = client.post("/v1/videos/video_missing/remix", json={"prompt": "x"})
     assert response.status_code == 400
     assert client.get("/v1/videos/video_missing").status_code == 404
 
-  with TestClient(create_app(video_example, make_args(tmp_path, api_key="secret"))) as client:
+  with TestClient(create_app(video_model, make_args(tmp_path, api_key="secret"))) as client:
     assert client.post("/v1/videos", json={"prompt": "x"}).status_code == 401
     assert client.get("/v1/videos").status_code == 401
     headers = {"Authorization": "Bearer secret"}
@@ -388,10 +388,10 @@ def test_video_task_gate_auth_and_unsupported_operations(example, video_example,
     assert client.delete(f"/v1/videos/{video_id}", headers=headers).status_code == 200
 
 
-def test_openai_typed_video_accepts_standard_wire_metadata(video_example, tmp_path):
-  video_example.pipe.vae_scale_factor_temporal = None
+def test_openai_typed_video_accepts_standard_wire_metadata(video_model, tmp_path):
+  video_model.pipe.vae_scale_factor_temporal = None
   args = make_args(tmp_path, served_model_name="sora-2")
-  with TestClient(create_app(video_example, args)) as client:
+  with TestClient(create_app(video_model, args)) as client:
     response = client.post(
       "/v1/videos",
       json={

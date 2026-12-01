@@ -24,7 +24,7 @@ _SAMPLING_DEFAULTS = {
 
 
 def _resolve_cli_sampling(args) -> None:
-  """Resolve sampling options into the legacy fields consumed by examples.
+  """Resolve sampling options into the legacy fields consumed by models.
 
   :param args: Parsed CLI namespace updated in place.
   """

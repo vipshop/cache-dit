@@ -272,7 +272,7 @@ window and annotation arguments belong to the [standalone runner](https://github
 | CLI argument | Default | Meaning |
 |---|---|---|
 | `--profile` | Off | Collect all formal repeats with Torch |
-| `--profile-name` | `<example>_profile` | Torch filename prefix |
+| `--profile-name` | `<model>_profile` | Torch filename prefix |
 | `--profile-dir` | Environment value or `/tmp/cache_dit_profiles` | Torch output directory |
 | `--profile-activities` | `CPU GPU` | Torch activities; add `MEM` for memory recording |
 | `--profile-with-stack` | On | Record Torch Python stacks |

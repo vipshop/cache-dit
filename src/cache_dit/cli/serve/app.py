@@ -20,16 +20,16 @@ from .video import VideoJobManager
 logger = init_logger(__name__)
 
 
-def create_app(example, args) -> FastAPI:
-  """Create the HTTP application around one already initialized Example.
+def create_app(model, args) -> FastAPI:
+  """Create the HTTP application around one already initialized ModelAdapter.
 
-  :param example: Example whose setup and warmup have completed.
+  :param model: ModelAdapter whose setup and warmup have completed.
   :param args: Parsed serve CLI arguments.
   :returns: Configured FastAPI application.
   """
   engine = ServeEngine(
-    example,
-    served_model_name=args.served_model_name or args.example,
+    model,
+    served_model_name=args.served_model_name or args.model,
     output_dir=args.output_dir,
     public_url=args.public_url,
   )

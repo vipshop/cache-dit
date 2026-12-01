@@ -5,7 +5,7 @@ import cache_dit
 
 from cache_dit.caching.load_configs import load_cache_config
 
-CONFIG = ["api/config.yaml"]
+CONFIG = [pytest.param(str(Path(__file__).resolve().parent / "config.yaml"), id="api/config.yaml")]
 
 
 @pytest.mark.parametrize("config", CONFIG)

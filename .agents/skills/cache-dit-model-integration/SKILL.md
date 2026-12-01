@@ -19,7 +19,7 @@ Pick one route before reading anything else; the rest of this file is only route
    量化类型与配置语义（fp8/int8/int4/nvfp4、svdq PTQ vs DQ、precision plan、regional、
    `per_tensor_fallback`、observer）以 `cache-dit-quantization` 为准；本 route 只负责跑矩阵、
    出加速比与 PSNR/SSIM，不负责解释量化后端行为。
-2. **Integrating a NEW model** — no `BlockAdapter`, no CLI example, new pipeline/transformer code
+2. **Integrating a NEW model** — no `BlockAdapter`, no CLI model adapter, new pipeline/transformer code
    → continue with the GATE CHECK and §0 below.
 3. **Second-pass optimization of a model that is ALREADY in diffusers** — the model runs, cache/CP/TP
    work, and the task is "wrap it as `_<Model>Pipeline` and add fused ops / kernels without vendoring"
@@ -238,7 +238,7 @@ flowchart TD
 | The pipeline has an optional prompt-rewrite / prompt-upsampling stage (FLUX.3 `pup`, ...) | `./references/modular_pipeline.md` §4.1 |
 | **The model is audio-only (TTS / text-to-audio, returns a waveform)** | **`./references/audio.md`** — modality deltas (latent `(B,T,dim)`, 58–351 frames, duration is a request parameter), Pattern_3 adapter with `has_separate_cfg` from guidance, T2A wav CLI path, CP obstacles (dataclass return / per-rank RoPE / replicated text cross-attn / duration mask), TP `heads`+`inner_dim`+distributed RMSNorm, VAE-P N/A rule |
 | Audio: a "bad" SI-SDR next to audio that sounds fine (which metric decides) | `./references/audio.md` §6 — SI-SDR vs SNR vs mel PSNR/SSIM, the chaos noise floor, and the gate table |
-| Audio: `cache_dit.generate` runs but saves nothing (pure-audio output dropped) | `./references/audio.md` §4.3 — `ExampleType.T2A` + `_save_audio` + `parse_audio_output` |
+| Audio: `cache_dit.generate` runs but saves nothing (pure-audio output dropped) | `./references/audio.md` §4.3 — `TaskType.T2A` + `_save_audio` + `parse_audio_output` |
 | Choosing the block I/O pattern | `./references/cache.md` and the ForwardPattern table below |
 | Block loop calls blocks with keyword args, or has extra ops inside the loop | `./references/cache.md` PatchFunctor pitfalls |
 | More complex structural patch (per-block forward, block-id injection, block-list merge) | `./references/cache.md` advanced PatchFunctor cases |
@@ -319,13 +319,16 @@ Phase 1 — Cache (BlockAdapter)
 - [ ] 1.8 [STOP] Cache fully verified ── do NOT proceed until this passes
 
 Phase 2 — CLI Integration (can start in parallel with Phase 1)
-- [ ] 2.1 Add Example function in cli/examples.py
-        - @ExampleRegister.register("<model_name>", default="<hf-id>")
-        - ExampleType (T2I / IE2I / T2V / I2V / ...)
-        - prompt, height, width, num_inference_steps, guidance_scale, image (for IE2I)
-- [ ] 2.2 Add env var mapping in _env_path_mapping dict
-- [ ] 2.3 Add to __all__ list in examples.py
-- [ ] 2.4 Register in cli/__init__.py
+- [ ] 2.1 Add or extend a model-family module in `src/cache_dit/cli/models/<family>.py`
+        - `@ModelRegistry.register("<model_name>", default="<hf-id>", task=TaskType.T2I)`
+        - declare `path_slot=` for LoRA / ControlNet / transformer-only weights and `base_default=`
+          when `--model-path` must still move the base checkpoint
+        - return `ModelAdapter(init_config=ModelConfig(...), input_data=ModelInput(...))`
+- [ ] 2.2 Add env var mapping in `src/cache_dit/cli/models/_paths.py`
+- [ ] 2.3 Add the family module to `_MODEL_MODULES` in `src/cache_dit/cli/models/__init__.py`
+- [ ] 2.4 Keep optional imports inside the factory. The package safely isolates `ImportError` /
+          `AttributeError` per family and rolls back partial registrations; there is no root
+          `__all__` or `_safe_import` table to update
 - [ ] 2.5 VERIFY: python3 -m cache_dit.generate list | grep <model_name>
 
 Phase 3 — CP: Context Parallelism
@@ -540,9 +543,9 @@ VAE-P applies **data parallelism** (not tensor parallelism) to the VAE decoder. 
 
 ### 6.1 Concept
 
-Cache-dit's `python3 -m cache_dit.generate` CLI discovers models through `ExampleRegister`. Each model registers a factory function that returns an `Example` dataclass specifying the pipeline class, default parameters, and model path.
+Cache-dit's `python3 -m cache_dit.generate` CLI discovers models through `ModelRegistry`. Each model registers a factory function that returns a `ModelAdapter` dataclass specifying the pipeline class, default parameters, task, and model path.
 
-> Detailed `ExampleRegister`, `ExampleType`, `ExampleInputData`, registration, and environment variable mapping guidance live in [`./references/cli.md`](./references/cli.md).
+> Detailed `ModelRegistry`, `TaskType`, `ModelInput`, registration, and environment variable mapping guidance live in [`./references/cli.md`](./references/cli.md).
 
 ## 7. Testing & Verification
 
@@ -599,13 +602,13 @@ All paths are relative to the cache-dit repository root.
 | VAE-P planner registration    | `src/cache_dit/distributed/autoencoders/planners.py`   | `_activate_auto_encoder_dp_planners()`                                             |
 | ParallelismConfig             | `src/cache_dit/distributed/config.py`                  | `ParallelismConfig` dataclass                                                      |
 
-### CLI & Examples Files
+### CLI & Model Files
 
 | Module                       | File                                  | Purpose                                                                                        |
 | ---------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Example implementations      | `src/cache_dit/cli/examples.py`  | Model example factory functions                                                                |
-| Example registration         | `src/cache_dit/cli/__init__.py`  | `_safe_import` of all examples                                                               |
-| Example/ExampleRegister base | `src/cache_dit/cli/registers.py` | `Example`, `ExampleRegister`, `ExampleInitConfig`, `ExampleInputData`, `ExampleType` |
+| Model adapter implementations | `src/cache_dit/cli/models/<family>.py` | Model-family registrations and their loaders/recipes                                         |
+| Model adapter registration    | `src/cache_dit/cli/models/__init__.py` | Ordered `_MODEL_MODULES` and per-family safe imports with rollback                          |
+| Model adapter runtime         | `src/cache_dit/cli/registers.py` | `ModelAdapter`, `ModelRegistry`, `ModelConfig`, `ModelInput`, `TaskType` |
 | CLI entry point              | `src/cache_dit/cli/generate.py`  | CLI argument parsing and dispatch                                                              |
 | CLI argument definitions     | `src/cache_dit/cli/entrypoint.py` | `get_base_args()` — all CLI flags                                                          |
 | Metrics CLI                  | `src/cache_dit/metrics/metrics.py`  | PSNR, SSIM, LPIPS, FID computation and CLI                                                     |

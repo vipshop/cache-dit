@@ -118,9 +118,9 @@ cache_dit.layerwise_offload(
 pipe.transformer = torch.compile(pipe.transformer)
 ```
 
-## Quick CLI Example
+## Quick CLI Usage
 
-Quick start with Cache-DiT's example CLI for layerwise offload:
+Quick start with Cache-DiT's generate CLI for layerwise offload:
 
 ```bash
 python3 -m cache_dit.generate flux \

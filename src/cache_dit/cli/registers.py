@@ -37,7 +37,7 @@ from .utils import (
 logger = init_logger(__name__)
 
 
-class ExampleType(Enum):
+class TaskType(Enum):
   T2V = "T2V - Text to Video"
   T2VA = "T2VA - Text to Video with Audio"
   I2V = "I2V - Image to Video"
@@ -64,19 +64,19 @@ class ExampleType(Enum):
 # asks a modular pipeline for those state keys) and `run` (which parses them) must agree on this
 # set: a mismatch leaves `output` as the whole `PipelineState`, and the parse step then fails only
 # after the full inference has already run.
-_AUDIO_VIDEO_TASKS = frozenset({ExampleType.T2VA, ExampleType.FL2VA, ExampleType.REF2VA})
+_AUDIO_VIDEO_TASKS = frozenset({TaskType.T2VA, TaskType.FL2VA, TaskType.REF2VA})
 # Audio-only tasks: no frames, the whole output is a waveform.
-_AUDIO_TASKS = frozenset({ExampleType.T2A})
+_AUDIO_TASKS = frozenset({TaskType.T2A})
 
 # Video-only tasks. A modular pipeline returns the whole `PipelineState` unless it is asked for the
 # output key, so `call_pipe` requests `videos` for these and `run` parses a dict or an object alike.
 _VIDEO_TASKS = frozenset({
-  ExampleType.T2V,
-  ExampleType.I2V,
-  ExampleType.FLF2V,
-  ExampleType.VACE,
-  ExampleType.ANIMATE,
-  ExampleType.S2V,
+  TaskType.T2V,
+  TaskType.I2V,
+  TaskType.FLF2V,
+  TaskType.VACE,
+  TaskType.ANIMATE,
+  TaskType.S2V,
 })
 
 # `--reference-*-path` flags and the diffusers class that loads them. Order is semantic: a pipeline
@@ -152,8 +152,8 @@ def _references_from_args(
 
 
 @dataclasses.dataclass
-class ExampleInputData:
-  # This class provides default input data for examples.
+class ModelInput:
+  # This class provides default input data for models.
   # The default values may be overridden by command line
   # args or other means.
   # General inputs for both image and video generation
@@ -218,12 +218,12 @@ class ExampleInputData:
   # copies every value and turns a reference dataclass into a plain dict that the pipeline can no
   # longer read. Set it through `set_references`; `data()` forwards the objects unchanged.
   references: ClassVar[Any] = None
-  # Set by `Example.prepare_input_data` from the task type. A workflow that does not take references
+  # Set by `ModelAdapter.prepare_input_data` from the task type. A workflow that does not take references
   # must not decode them either — the flags are global, and decoding a video or importing the
   # reference loaders would fail a run that never asked for them.
   allow_references: ClassVar[bool] = True
 
-  def set_references(self, references: Any) -> "ExampleInputData":
+  def set_references(self, references: Any) -> "ModelInput":
     """Attach reference media for a reference-conditioned pipeline.
 
     :param references: List of pipeline-specific reference objects, e.g. `MiniMaxH3ImageReference`.
@@ -407,7 +407,7 @@ class ExampleInputData:
     return torch.Generator(self.resolved_gen_device()).manual_seed(seed)
 
   def summary(self, args: argparse.Namespace) -> str:
-    summary_str = "🤖 Example Input Summary:\n"
+    summary_str = "🤖 Model Input Summary:\n"
     data = self.data(args)
     for k, v in data.items():
       if k in ["prompt", "negative_prompt"]:
@@ -468,7 +468,7 @@ class ExampleInputData:
 
 
 @dataclasses.dataclass
-class ExampleOutputData:
+class ModelOutput:
   # Tag
   model_tag: Optional[str] = None
   strify_tag: Optional[str] = None
@@ -637,8 +637,8 @@ class ExampleOutputData:
   def summary(self, args: argparse.Namespace) -> str:
     from cache_dit.platforms import current_platform
 
-    logger.info("🤖 Example Output Summary:")
-    summary_str = f"- Model: {args.example}\n- Optimization: {self.strify_tag}\n"
+    logger.info("🤖 Model Output Summary:")
+    summary_str = f"- Model: {args.model}\n- Optimization: {self.strify_tag}\n"
     device_name = current_platform.get_device_name()
     world_size = (1
                   if not torch.distributed.is_initialized() else torch.distributed.get_world_size())
@@ -657,10 +657,10 @@ class ExampleOutputData:
 
 
 @dataclasses.dataclass
-class ExampleInitConfig:
-  # This class provides default initialization config for examples.
+class ModelConfig:
+  # This class provides default initialization config for models.
   # The default values may be overridden by command line args or other means.
-  task_type: ExampleType
+  task_type: TaskType
   model_name_or_path: str
   pipeline_class: Optional[type[DiffusionPipeline]] = DiffusionPipeline
   torch_dtype: Optional[torch.dtype] = torch.bfloat16
@@ -797,7 +797,7 @@ class ExampleInitConfig:
     return pipe
 
   def summary(self, args: argparse.Namespace, **kwargs) -> str:
-    logger.info("🤖 Example Init Config Summary:")
+    logger.info("🤖 Model Init Config Summary:")
     extra_model_path = kwargs.get("extra_model_path", "")
     model_name_or_path = self.model_name_or_path if args.model_path is None else args.model_path
     summary_str = "- Model: "
@@ -921,7 +921,7 @@ def _resolve_audio_sampling_rate(pipe: Any) -> Optional[int]:
 
 def parse_audio_video_output(
   output: Any,
-  task_type: ExampleType,
+  task_type: TaskType,
   native_fps: Optional[float] = None,
   pipe: Any = None,
 ) -> Dict[str, Any]:
@@ -968,7 +968,7 @@ def parse_audio_video_output(
 
 def parse_audio_output(
   output: Any,
-  task_type: ExampleType,
+  task_type: TaskType,
   pipe: Any = None,
 ) -> Dict[str, Any]:
   """Parse the output of an audio-only task.
@@ -1001,19 +1001,19 @@ def parse_audio_output(
   }
 
 
-class Example:
+class ModelAdapter:
 
   def __init__(
     self,
     args: argparse.Namespace,
-    init_config: Optional[ExampleInitConfig] = None,
-    input_data: Optional[ExampleInputData] = None,
+    init_config: Optional[ModelConfig] = None,
+    input_data: Optional[ModelInput] = None,
     init_distributed: bool = True,
   ):
     self.args = args
-    self.init_config: Optional[ExampleInitConfig] = init_config
-    self.input_data: Optional[ExampleInputData] = input_data
-    self.output_data: Optional[ExampleOutputData] = None
+    self.init_config: Optional[ModelConfig] = init_config
+    self.input_data: Optional[ModelInput] = input_data
+    self.output_data: Optional[ModelOutput] = None
     self.pipe = None
     self.input_kwargs: Optional[Dict[str, Any]] = None
     self.extra_optimize_kwargs: Optional[Dict[str, Any]] = None
@@ -1039,7 +1039,7 @@ class Example:
     # is taken here — before `data()` reads the flags — instead of rejecting the result afterwards:
     # a workflow that does not take references ignores them, and one that does not even have the
     # reference loaders installed never tries to import them.
-    allow_references = self.init_config.task_type is ExampleType.REF2VA
+    allow_references = self.init_config.task_type is TaskType.REF2VA
     self.input_data.allow_references = allow_references
     if not allow_references and any(
         getattr(self.args, attr, None) for attr, _ in _REFERENCE_PATH_ARGS):
@@ -1095,7 +1095,7 @@ class Example:
     return output
 
   def images_from_output(self, output: Any):
-    """Extract image output using the example's original task semantics."""
+    """Extract image output using the model's original task semantics."""
     images = output.images if hasattr(output, "images") else output
     if isinstance(images, list) and not self.init_config.preserve_image_list:
       images = images[0]
@@ -1105,17 +1105,17 @@ class Example:
     self,
     output: Any,
     *,
-    output_data: Optional[ExampleOutputData] = None,
-  ) -> ExampleOutputData:
-    """Parse one pipeline result using the example's original task semantics.
+    output_data: Optional[ModelOutput] = None,
+  ) -> ModelOutput:
+    """Parse one pipeline result using the model's original task semantics.
 
     :param output: Value returned by the pipeline.
     :param output_data: Optional output object to populate with performance metadata preserved.
     :returns: Parsed image, video or audio output.
     """
-    output_data = ExampleOutputData() if output_data is None else output_data
+    output_data = ModelOutput() if output_data is None else output_data
     task_type = self.init_config.task_type
-    if task_type in [ExampleType.T2I, ExampleType.IE2I]:
+    if task_type in [TaskType.T2I, TaskType.IE2I]:
       output_data.image = self.images_from_output(output)
     elif task_type in _AUDIO_VIDEO_TASKS:
       parsed = parse_audio_video_output(
@@ -1167,7 +1167,7 @@ class Example:
 
     start_time = time.time()
     # actual inference
-    model_tag = self.args.example if self.args.example is not None else "None"
+    model_tag = self.args.model if self.args.model is not None else "None"
     if self.args.profile:
       requested_profile_name = getattr(self.args, "profile_name", None)
       profile_name = requested_profile_name or f"{model_tag}_profile"
@@ -1196,7 +1196,7 @@ class Example:
       peak_gb = None
 
     # Prepare output data
-    output_data = ExampleOutputData(
+    output_data = ModelOutput(
       model_tag=model_tag,
       strify_tag=f"{strify(self.args, self.pipe)}",
       load_time=self.load_time,
@@ -1211,7 +1211,7 @@ class Example:
       self.init_config.summary(
         self.args,
         # path for extra model, e.g., lora weights, svdq int4 weights, etc.
-        extra_model_path=ExampleRegister.get_default(self.args.example, ),
+        extra_model_path=ModelRegistry.get_default(self.args.model, ),
       )
       self.input_data.summary(self.args)
       self.output_data.summary(self.args)
@@ -1230,7 +1230,7 @@ class Example:
       return pipe(**kwargs)
     # diffusers modular pipelines return the whole `PipelineState` unless `output` is given
     kwargs = dict(kwargs)
-    if self.init_config.task_type in [ExampleType.T2I, ExampleType.IE2I]:
+    if self.init_config.task_type in [TaskType.T2I, TaskType.IE2I]:
       kwargs["output"] = "images"
     elif self.init_config.task_type in _AUDIO_VIDEO_TASKS:
       # Joint video + audio models return both streams plus the rate the soundtrack runs at.
@@ -1261,150 +1261,21 @@ class Example:
     return input_kwargs
 
 
-# Task of every registered example. The factories set the task inside `ExampleInitConfig`, so the
-# registry keeps its own copy to select an example from a model path and `--task`; a test keeps
-# this table in sync with the registry.
-EXAMPLE_TASK_TYPES: Dict[str, ExampleType] = {
-  "flux": ExampleType.T2I,
-  "flux_nunchaku": ExampleType.T2I,
-  "flux_fill": ExampleType.IE2I,
-  "flux2": ExampleType.T2I,
-  "flux2_klein_4b": ExampleType.T2I,
-  "flux2_klein_9b": ExampleType.T2I,
-  "flux2_klein_base_4b": ExampleType.T2I,
-  "flux2_klein_base_9b": ExampleType.T2I,
-  "flux2_klein_4b_edit": ExampleType.IE2I,
-  "flux2_klein_9b_edit": ExampleType.IE2I,
-  "flux2_klein_base_4b_edit": ExampleType.IE2I,
-  "flux2_klein_base_9b_edit": ExampleType.IE2I,
-  "flux3": ExampleType.T2I,
-  "flux3_fused": ExampleType.T2I,
-  "flux3_edit": ExampleType.IE2I,
-  "flux2_klein_9b_kv_edit": ExampleType.IE2I,
-  "qwen_image": ExampleType.T2I,
-  "qwen_image_2512": ExampleType.T2I,
-  "qwen_image_lightning": ExampleType.T2I,
-  "qwen_image_edit": ExampleType.IE2I,
-  "qwen_image_edit_lightning": ExampleType.IE2I,
-  "qwen_image_edit_2511": ExampleType.IE2I,
-  "qwen_image_edit_2511_lightning": ExampleType.IE2I,
-  "qwen_image_21": ExampleType.T2I,
-  "qwen_image_21_fused": ExampleType.T2I,
-  "qwen_image_21_turbo_fused": ExampleType.T2I,
-  "qwen_image_21_turbo": ExampleType.T2I,
-  "qwen_image_21_edit": ExampleType.IE2I,
-  "qwen_image_21_turbo_edit": ExampleType.IE2I,
-  "qwen_image_21_modular": ExampleType.T2I,
-  "qwen_image_21_turbo_modular": ExampleType.T2I,
-  "qwen_image_21_modular_edit": ExampleType.IE2I,
-  "qwen_image_21_turbo_modular_edit": ExampleType.IE2I,
-  "qwen_image_controlnet": ExampleType.T2I,
-  "qwen_image_layered": ExampleType.T2I,
-  "skyreels_v2": ExampleType.T2V,
-  "ltx2_t2v": ExampleType.T2V,
-  "ltx2_i2v": ExampleType.I2V,
-  "ltx25_t2v": ExampleType.T2VA,
-  "ltx25_i2v": ExampleType.I2V,
-  "ltx25_dfr": ExampleType.T2VA,
-  "wan2.1_t2v": ExampleType.T2V,
-  "wan2.2_t2v": ExampleType.T2V,
-  "wan2.1_i2v": ExampleType.I2V,
-  "wan2.2_i2v": ExampleType.I2V,
-  "wan2.1_vace": ExampleType.VACE,
-  "wan2.2_vace": ExampleType.VACE,
-  "ovis_image": ExampleType.T2I,
-  "zimage": ExampleType.T2I,
-  "zimage_turbo": ExampleType.T2I,
-  "zimage_turbo_nunchaku": ExampleType.T2I,
-  "zimage_turbo_controlnet_2.0": ExampleType.T2I,
-  "zimage_turbo_controlnet_2.1": ExampleType.T2I,
-  "longcat_image": ExampleType.T2I,
-  "longcat_image_edit": ExampleType.IE2I,
-  "glm_image": ExampleType.T2I,
-  "glm_image_edit": ExampleType.IE2I,
-  "firered_image_edit_1.0": ExampleType.IE2I,
-  "firered_image_edit_1.1": ExampleType.IE2I,
-  "helios_t2v": ExampleType.T2V,
-  "helios_t2v_distill": ExampleType.T2V,
-  # Omni model: text-to-image is the default task, `--task T2V` selects the video example.
-  "cosmos3_omni_t2v": ExampleType.T2V,
-  "cosmos3_omni_t2i": ExampleType.T2I,
-  "boogu_image_edit": ExampleType.IE2I,
-  "ernie_image": ExampleType.T2I,
-  "ernie_image_turbo": ExampleType.T2I,
-  "krea2": ExampleType.T2I,
-  "joy_image_edit": ExampleType.IE2I,
-  "bria_fibo": ExampleType.T2I,
-  "bria_fibo2": ExampleType.IE2I,
-  "bria_fibo2_turbo": ExampleType.IE2I,
-  "echo_t2va": ExampleType.T2VA,
-  "motif_video_t2v": ExampleType.T2V,
-  "motif_video_i2v": ExampleType.I2V,
-  "anyflow_t2v": ExampleType.T2V,
-  "minimax_h3": ExampleType.T2VA,
-  "minimax_h3_fl2va": ExampleType.FL2VA,
-  "minimax_h3_ref2va": ExampleType.REF2VA,
-  "fasth3": ExampleType.T2VA,
-  "fasth3_v2": ExampleType.T2VA,
-  "anyflow_far": ExampleType.T2V,
-  "prx_pixel": ExampleType.T2I,
-  "anima": ExampleType.T2I,
-  "ideogram4": ExampleType.T2I,
-  "moss_image_sft": ExampleType.T2I,
-  "moss_image_base": ExampleType.T2I,
-  "ming_image_design": ExampleType.T2I,
-  "ming_image_design_layer": ExampleType.IE2I,
-  "hidream_o1_image": ExampleType.T2I,
-  "nucleus_image": ExampleType.T2I,
-  "kandinsky6_ti2va": ExampleType.T2VA,
-  "longcat_audio_dit": ExampleType.T2A,
-  "stable_audio_3": ExampleType.T2A,
-  "sana_wm": ExampleType.I2V,
-  "sana_video2": ExampleType.T2V,
-  "sana_video2_ti2v": ExampleType.I2V,
-  "wan_animate_2": ExampleType.ANIMATE,
-  "wan_animate_2_distilled": ExampleType.ANIMATE,
-  "lingbot_video": ExampleType.T2V,
-  "causvid_wan": ExampleType.T2V,
-  "longlive2": ExampleType.T2V,
-  "wan2.2_s2v": ExampleType.S2V,
-  "sana_video": ExampleType.T2V,
-  "sana_video_i2v": ExampleType.I2V,
-  "longcat_video_avatar_a2v": ExampleType.S2V,
-  "longcat_video_avatar_ai2v": ExampleType.S2V,
-  # Both MAGI-2 examples drive the same task type; pick `magi2_i2va` by its example name.
-  "magi2_t2va": ExampleType.T2VA,
-  "magi2_i2va": ExampleType.T2VA,
-  "mova_360p": ExampleType.T2VA,
-  "hy_nomas": ExampleType.T2V,
-  "pika_h3_flex": ExampleType.T2VA,
-  "pika_h3_flex_vendored": ExampleType.T2VA,
-  "pika_h3_flex_fl2va": ExampleType.FL2VA,
-  "pika_h3_flex_ref2va": ExampleType.REF2VA,
-  "pika_h3_flex_fl2va_vendored": ExampleType.FL2VA,
-  "pika_h3_flex_ref2va_vendored": ExampleType.REF2VA,
-  "flux2_klein_fused": ExampleType.T2I,
-  "minimax_h3_image": ExampleType.T2I,
-  "minimax_h3_image_edit": ExampleType.IE2I,
-  "ph3_image": ExampleType.T2I,
-  "ph3_image_edit": ExampleType.IE2I,
-}
-
 # Default task of a model that serves several tasks when `--task` is not given: text-to-image
 # first, then the video tasks, then the conditioned ones.
 _DEFAULT_TASK_PRIORITY = (
-  ExampleType.T2I,
-  ExampleType.T2V,
-  ExampleType.T2VA,
-  ExampleType.T2A,
-  ExampleType.I2V,
-  ExampleType.IE2I,
-  ExampleType.FLF2V,
-  ExampleType.FL2VA,
-  ExampleType.REF2VA,
-  ExampleType.VACE,
-  ExampleType.S2V,
-  ExampleType.ANIMATE,
+  TaskType.T2I,
+  TaskType.T2V,
+  TaskType.T2VA,
+  TaskType.T2A,
+  TaskType.I2V,
+  TaskType.IE2I,
+  TaskType.FLF2V,
+  TaskType.FL2VA,
+  TaskType.REF2VA,
+  TaskType.VACE,
+  TaskType.S2V,
+  TaskType.ANIMATE,
 )
 
 
@@ -1436,103 +1307,186 @@ def same_model(model_path: str, repo_id: str) -> bool:
     current = parent
 
 
-class ExampleRegister:
-  _example_registry: Dict[str, Callable[..., Example]] = {}
-  _example_registry_defaults: Dict[str, str] = {}
-  # `(args, name)` of the example being built by `get_example`, for `_path` in `examples.py`.
-  _active_example: ClassVar[Optional[tuple]] = None
+@dataclasses.dataclass
+class ModelSpec:
+  """Registered model metadata and its adapter factory."""
+
+  name: str
+  default: str
+  task: TaskType
+  factory: Callable[..., ModelAdapter]
+  path_slot: str = "model_path"
+  base_default: Optional[str] = None
+
+
+class ModelRegistry:
+  _model_registry: Dict[str, ModelSpec] = {}
+  # `(args, name)` of the model being built by `get_model`, for `_path` in `models/_paths.py`.
+  _active_model: ClassVar[Optional[tuple]] = None
 
   @classmethod
-  def register(cls, name: str, default: str = ""):
+  def register(
+    cls,
+    name: str,
+    default: str = "",
+    *,
+    task: TaskType,
+    path_slot: str = "model_path",
+    base_default: Optional[str] = None,
+  ):
 
-    def decorator(example_func: Callable[..., Example]):
-      if name in cls._example_registry:
-        raise ValueError(f"Example '{name}' is already registered.")
-      cls._example_registry[name] = example_func
-      cls._example_registry_defaults[name] = default
-      return example_func
+    def decorator(model_factory: Callable[..., ModelAdapter]):
+      if name in cls._model_registry:
+        raise ValueError(f"Model '{name}' is already registered.")
+      cls._model_registry[name] = ModelSpec(
+        name=name,
+        default=default,
+        task=task,
+        factory=model_factory,
+        path_slot=path_slot,
+        base_default=base_default,
+      )
+      return model_factory
 
     return decorator
 
   @classmethod
-  def get_example(cls, args: argparse.Namespace, name: str, **kwargs) -> Example:
-    if name not in cls._example_registry:
-      raise ValueError(f"Example '{name}' is not registered.")
-    example_func = cls._example_registry[name]
-    previous, cls._active_example = cls._active_example, (args, name)
+  def unregister(cls, name: str) -> None:
+    """Drop one registration, used to roll back a partially imported model family.
+
+    :param name: Registered model name.
+    """
+    cls._model_registry.pop(name, None)
+
+  @classmethod
+  def get_spec(cls, name: str) -> ModelSpec:
+    """Return the registration record for a model name.
+
+    :param name: Registered model name.
+    :returns: The model metadata and factory.
+    """
+    if name not in cls._model_registry:
+      raise ValueError(f"Model '{name}' is not registered.")
+    return cls._model_registry[name]
+
+  @classmethod
+  def get_model(cls, args: argparse.Namespace, name: str, **kwargs) -> ModelAdapter:
+    spec = cls.get_spec(name)
+    previous, cls._active_model = cls._active_model, (args, name)
     try:
-      return example_func(args, **kwargs)
+      return spec.factory(args, **kwargs)
     finally:
-      cls._active_example = previous
+      cls._active_model = previous
 
   @classmethod
-  def active_example(cls) -> Optional[tuple]:
-    """Return `(args, name)` of the example being built, or None outside `get_example`."""
+  def get_factory(cls, name: str) -> Callable[..., ModelAdapter]:
+    """Return the adapter factory registered for a model name.
 
-    return cls._active_example
+    :param name: Registered model name.
+    :returns: The model factory.
+    """
+    return cls.get_spec(name).factory
 
   @classmethod
-  def list_examples(cls) -> List[str]:
-    return list(cls._example_registry.keys())
+  def active_model(cls) -> Optional[tuple]:
+    """Return `(args, name)` of the model being built, or None outside `get_model`.
+
+    :returns: Active model context, or None.
+    """
+    return cls._active_model
+
+  @classmethod
+  def list_models(cls) -> List[str]:
+    """List every registered model in registration order.
+
+    :returns: Registered model names.
+    """
+    return list(cls._model_registry.keys())
 
   @classmethod
   def get_default(cls, name: str) -> str:
-    return cls._example_registry_defaults.get(name, "")
+    """Return the default checkpoint of a registered model.
+
+    :param name: Registered model name.
+    :returns: Default repo id or path, or an empty string when unknown.
+    """
+    return cls._model_registry[name].default if name in cls._model_registry else ""
 
   @classmethod
-  def get_task(cls, name: str) -> ExampleType:
-    """Return the task type an example drives, e.g. `ExampleType.T2I` for `flux`."""
+  def get_task(cls, name: str) -> TaskType:
+    """Return the task type a model drives, e.g. `TaskType.T2I` for `flux`.
 
-    return EXAMPLE_TASK_TYPES[name]
+    :param name: Registered model name.
+    :returns: The registered task type.
+    """
+    return cls.get_spec(name).task
 
   @classmethod
-  def match_examples(cls, model_path: str) -> List[str]:
-    """List the examples whose default model is the one at `model_path`.
+  def get_path_slot(cls, name: str) -> str:
+    """Return the argument a model path fills for a model, e.g. `transformer_path`.
+
+    :param name: Registered model name.
+    :returns: Destination argument name.
+    """
+    return cls.get_spec(name).path_slot
+
+  @classmethod
+  def get_base_default(cls, name: str) -> Optional[str]:
+    """Return the base checkpoint of a model registered with auxiliary weights.
+
+    :param name: Registered model name.
+    :returns: Base checkpoint, or None.
+    """
+    return cls.get_spec(name).base_default
+
+  @classmethod
+  def match_models(cls, model_path: str) -> List[str]:
+    """List the models whose default model is the one at `model_path`.
 
     Exact repo id matches come first; within a group the registration order is kept.
 
     :param model_path: Model directory, repo id, or HF cache path.
-    :returns: Matching example names, possibly empty.
+    :returns: Matching model names, possibly empty.
     """
 
     exact, by_name = [], []
-    for name, default in cls._example_registry_defaults.items():
-      if model_path.rstrip("/\\").lower() == default.lower():
+    for name, spec in cls._model_registry.items():
+      if model_path.rstrip("/\\").lower() == spec.default.lower():
         exact.append(name)
-      elif same_model(model_path, default):
+      elif same_model(model_path, spec.default):
         by_name.append(name)
     return exact + by_name
 
   @classmethod
-  def select_example(
+  def select_model(
     cls,
     model_path: str,
-    task: Optional[ExampleType] = None,
+    task: Optional[TaskType] = None,
   ) -> Tuple[str, List[str]]:
-    """Pick the example to run for a model path.
+    """Pick the model to run for a model path.
 
     :param model_path: Model directory, repo id, or HF cache path.
     :param task: Task requested with `--task`; None uses the model's default task, the first
         one in `_DEFAULT_TASK_PRIORITY` the model serves.
-    :returns: `(example name, every example matching the model path)`.
-    :raises KeyError: No example matches the model path.
-    :raises LookupError: No matching example drives `task`.
+    :returns: `(model name, every model matching the model path)`.
+    :raises KeyError: No model matches the model path.
+    :raises LookupError: No matching model drives `task`.
     """
 
-    candidates = cls.match_examples(model_path)
+    candidates = cls.match_models(model_path)
     if not candidates:
-      raise KeyError(f"No example matches model path '{model_path}'.")
+      raise KeyError(f"No model matches model path '{model_path}'.")
     if task is None:
       for default_task in _DEFAULT_TASK_PRIORITY:
-        if any(EXAMPLE_TASK_TYPES[name] is default_task for name in candidates):
+        if any(cls.get_task(name) is default_task for name in candidates):
           task = default_task
           break
       if task is None:
-        task = EXAMPLE_TASK_TYPES[candidates[0]]
-    matches = [name for name in candidates if EXAMPLE_TASK_TYPES[name] is task]
+        task = cls.get_task(candidates[0])
+    matches = [name for name in candidates if cls.get_task(name) is task]
     if not matches:
-      served = ", ".join(f"{name} ({EXAMPLE_TASK_TYPES[name].name})" for name in candidates)
-      raise LookupError(f"None of the examples for '{model_path}' drives task {task.name}; "
+      served = ", ".join(f"{name} ({cls.get_task(name).name})" for name in candidates)
+      raise LookupError(f"None of the models for '{model_path}' drives task {task.name}; "
                         f"available: {served}.")
     # Engine variants of one task (`_fused`, `_modular`, `_vendored`, ...): the plain, i.e.
     # shortest, name wins; `min` keeps the registration order on ties.

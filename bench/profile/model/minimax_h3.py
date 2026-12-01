@@ -16,18 +16,18 @@ from diffusers.modular_pipelines.minimax_h3.modular_blocks_minimax_h3 import Min
 
 from cache_dit.profile import profile_steps
 from cache_dit.profile.nvtx import stage_range
-from cache_dit.cli.registers import ExampleRegister
+from cache_dit.cli.registers import ModelRegistry
 
 
-def create_example(args):
-  """Create a registered H3 example with explicit profiling blocks.
+def create_model(args):
+  """Create a registered H3 model with explicit profiling blocks.
 
   :param args: Arguments for an H3 workflow.
-  :returns: The example configured before pipeline construction.
+  :returns: The model configured before pipeline construction.
   """
-  example = ExampleRegister.get_example(args, args.example)
-  example.init_config.modular_blocks_factory = minimax_h3_blocks
-  return example
+  model = ModelRegistry.get_model(args, args.model)
+  model.init_config.modular_blocks_factory = minimax_h3_blocks
+  return model
 
 
 @torch.no_grad()

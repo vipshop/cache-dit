@@ -46,9 +46,9 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "--prompt-enhancer",
     type=str,
     default=None,
-    help=("Local path of an optional prompt-enhancer repository. When set, the examples that own "
+    help=("Local path of an optional prompt-enhancer repository. When set, the models that own "
           "such a step expand the prompt with it instead of rendering the prompt as given; the "
-          "per-example docstring says where the weights come from and what else changes. Off by "
+          "per-model docstring says where the weights come from and what else changes. Off by "
           "default: the expanded caption is a different input distribution, and the enhancer is "
           "18-19 GiB that no `--parallel-params` option covers."),
   )
@@ -82,7 +82,7 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     type=str,
     default=None,
     help=("Path of the driving waveform for a speech-to-video model (Wan2.2-S2V). Falls back to "
-          "`$WAN_2_2_S2V_DEMO_DIR/*.wav`, then to the example wav next to the model"),
+          "`$WAN_2_2_S2V_DEMO_DIR/*.wav`, then to the model wav next to the checkpoint"),
   )
   for _flag, _kind in (
     ("--reference-image-path", "image"),
@@ -138,7 +138,7 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     type=str,
     default=None,
     help=("Optional prompt used only for warmup forwards. When set, warmup uses this prompt while "
-          "formal repeated inference continues to use --prompt or the example default prompt."),
+          "formal repeated inference continues to use --prompt or the model default prompt."),
   )
   parser.add_argument("--repeat",
                       type=int,

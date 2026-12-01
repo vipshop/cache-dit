@@ -52,14 +52,14 @@ amount of extra care:
   would be silently dropped.
 - Register the BlockAdapter under the transformer class name prefix, and remember that the registry
   returns the **first** matching prefix (`"Flux3"` must be registered before `"Flux"`).
-- In `ExampleInitConfig`, `pipeline_class=Flux3DistilledModularPipeline` is loaded with
-  `from_pretrained` + `load_components(dtype=...)`, and the example is called with
+- In `ModelConfig`, `pipeline_class=Flux3DistilledModularPipeline` is loaded with
+  `from_pretrained` + `load_components(dtype=...)`, and the model is called with
   `output="images"`.
 
 Reference implementation: `flux3_adapter` in
 [caching/block_adapters/adapters.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/block_adapters/adapters.py),
-the `flux3` / `flux3_edit` examples in
-[\cli/examples.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/cli/examples.py),
+the `flux3` / `flux3_edit` registrations in
+[cli/models/flux3.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/cli/models/flux3.py),
 and the TP planner in
 [distributed/transformers/flux3.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/distributed/transformers/flux3.py).
 
@@ -97,6 +97,9 @@ In order to support <span style="color:#c77dff;">auto encoder (VAE) data paralle
 - step 2: use `_safe_import` func to import it at [autoencoders/planners.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/distributed/autoencoders/planners.py).
 
 
-## Examples and Tests
+## Models and Tests
 
-Once the acceleration support for the new model is completed, we should add the new models to the [Examples](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/cli/examples.py) and perform the necessary tests.
+Once the acceleration support for the new model is completed, add a family module or a registration to
+[`cli/models/`](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/cli/models/), declare its
+`task` and path metadata in `ModelRegistry.register`, add the module to `_MODEL_MODULES`, and perform
+the necessary tests.

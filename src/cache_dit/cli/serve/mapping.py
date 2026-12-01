@@ -1,4 +1,4 @@
-"""Map OpenAI image requests onto an Example's pipeline kwargs."""
+"""Map OpenAI image requests onto a ModelAdapter's pipeline kwargs."""
 
 import inspect
 import math
@@ -8,7 +8,7 @@ from typing import Any, Optional
 from PIL import Image
 
 from ...logger import init_logger
-from ..registers import ExampleType
+from ..registers import TaskType
 from .protocol import ServeError
 
 logger = init_logger(__name__)
@@ -35,20 +35,20 @@ def _parse_size(value: Optional[str]) -> Optional[tuple[int, int]]:
 
 
 class RequestMapper:
-  """Build per-request pipeline inputs without mutating the Example defaults."""
+  """Build per-request pipeline inputs without mutating the ModelAdapter defaults."""
 
-  def __init__(self, example: Any, served_model_name: str):
-    self.example = example
-    self.args = example.args
-    self.pipe = example.pipe
+  def __init__(self, model: Any, served_model_name: str):
+    self.model = model
+    self.args = model.args
+    self.pipe = model.pipe
     self.served_model_name = served_model_name
-    self.task = example.init_config.task_type
-    supported_tasks = (ExampleType.T2I, ExampleType.IE2I, ExampleType.T2V, ExampleType.T2VA)
+    self.task = model.init_config.task_type
+    supported_tasks = (TaskType.T2I, TaskType.IE2I, TaskType.T2V, TaskType.T2VA)
     if self.task not in supported_tasks:
       raise ServeError(400,
                        f"cache_dit.serve only supports T2I/IE2I/T2V/T2VA, got {self.task.name}.",
                        code="unsupported_task")
-    self.base_kwargs = dict(example.input_kwargs)
+    self.base_kwargs = dict(model.input_kwargs)
     original_class = getattr(self.pipe, "_cache_dit_ray_pipeline_original_class",
                              self.pipe.__class__)
     parameters = inspect.signature(original_class.__call__).parameters
@@ -58,7 +58,7 @@ class RequestMapper:
       if name != "self" and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
     }
     self.allowed = set(self.base_kwargs) | explicit
-    if self.task is ExampleType.IE2I and not ({"image", "images"} & self.allowed):
+    if self.task is TaskType.IE2I and not ({"image", "images"} & self.allowed):
       raise ServeError(400,
                        "The selected IE2I pipeline does not accept an image input.",
                        code="unsupported_task")
@@ -74,7 +74,7 @@ class RequestMapper:
     extensions = {
       "seed", "num_inference_steps", "guidance_scale", "true_cfg_scale", "negative_prompt"
     }
-    if self.task in (ExampleType.T2V, ExampleType.T2VA):
+    if self.task in (TaskType.T2V, TaskType.T2VA):
       extensions.update(("seconds", "num_frames", "fps"))
     self.supported_fields = sorted(self.allowed | extensions)
 
@@ -83,8 +83,8 @@ class RequestMapper:
       return int(value)
     if self.args.seed is not None:
       return int(self.args.seed)
-    if self.example.input_data.seed is not None:
-      return int(self.example.input_data.seed)
+    if self.model.input_data.seed is not None:
+      return int(self.model.input_data.seed)
     return secrets.randbits(32)
 
   def _validate_common(self, data: dict[str, Any]) -> None:
@@ -142,7 +142,7 @@ class RequestMapper:
         f"got {value}.",
         param="num_inference_steps",
         code="steps_locked")
-    if not getattr(self.example.input_data, "use_num_inference_steps", True):
+    if not getattr(self.model.input_data, "use_num_inference_steps", True):
       logger.warning("Ignoring num_inference_steps: this pipeline owns its sampling schedule.")
       return
     kwargs["num_inference_steps"] = value
@@ -155,7 +155,7 @@ class RequestMapper:
       kwargs["width"] = int(width)
     if height is not None:
       kwargs["height"] = int(height)
-    if self.task is ExampleType.IE2I and images:
+    if self.task is TaskType.IE2I and images:
       kwargs.setdefault("width", (images[0].width // 16) * 16)
       kwargs.setdefault("height", (images[0].height // 16) * 16)
     if "width" not in kwargs or "height" not in kwargs:
@@ -181,9 +181,9 @@ class RequestMapper:
     prompt = data.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
       raise _bad_request("prompt is required and must be a non-empty string.", param="prompt")
-    if self.task is not ExampleType.IE2I and images:
+    if self.task is not TaskType.IE2I and images:
       raise _bad_request(f"{self.task.name} does not accept image inputs.", param="image")
-    if self.task is ExampleType.IE2I and not images:
+    if self.task is TaskType.IE2I and not images:
       raise _bad_request("image is required for IE2I edits.", param="image")
 
     kwargs = {key: value for key, value in self.base_kwargs.items() if key not in _MEDIA_KEYS}
@@ -204,7 +204,7 @@ class RequestMapper:
       image_key = "images" if "images" in self.allowed and "image" not in self.allowed else "image"
       base_image = self.base_kwargs.get(image_key)
       resized = images
-      if not getattr(self.example.input_data, "skip_image_resize", False):
+      if not getattr(self.model.input_data, "skip_image_resize", False):
         width, height = kwargs.get("width"), kwargs.get("height")
         if width is not None and height is not None:
           resized = [image.resize((width, height)) for image in images]
@@ -217,7 +217,7 @@ class RequestMapper:
                            code="unsupported_value")
       base_mask = self.base_kwargs.get("mask_image")
       width, height = kwargs.get("width"), kwargs.get("height")
-      if not getattr(self.example.input_data, "skip_image_resize",
+      if not getattr(self.model.input_data, "skip_image_resize",
                      False) and width is not None and height is not None:
         mask = mask.resize((width, height))
       kwargs["mask_image"] = [mask] if isinstance(base_mask, list) else mask
@@ -290,7 +290,7 @@ class RequestMapper:
     :param data: OpenAI video fields and cache-dit sampling extensions.
     :returns: ``(pipeline kwargs, seed, size, aligned frame count, fps)``.
     """
-    if self.task not in (ExampleType.T2V, ExampleType.T2VA):
+    if self.task not in (TaskType.T2V, TaskType.T2VA):
       raise ServeError(400,
                        f"{self.task.name} is not a video-generation task.",
                        code="unsupported_task")

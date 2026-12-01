@@ -169,7 +169,7 @@ class ZImageContextParallelismPlanner(ContextParallelismPlanner):
 
 #### 2.3.3 Hook Key Reference
 
-| Key pattern | Intercepts | Example |
+| Key pattern | Intercepts | ModelAdapter |
 |---|---|---|
 | `""` | `transformer.forward()` args & return | `"hidden_states": _ContextParallelInput(...)` inside `""` |
 | `"blocks.0"` | `transformer.blocks[0].forward()` args & return | First block only |

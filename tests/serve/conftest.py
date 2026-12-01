@@ -9,7 +9,7 @@ import pytest
 import torch
 from PIL import Image
 
-from cache_dit.cli.registers import Example, ExampleType
+from cache_dit.cli.registers import ModelAdapter, TaskType
 
 pytest.importorskip("fastapi")
 pytest.importorskip("ray")
@@ -44,7 +44,7 @@ class FakeVideoPipe(FakePipe):
   def __init__(self, task, sample_sigmas=None):
     super().__init__(sample_sigmas)
     self.task = task
-    if task is ExampleType.T2VA:
+    if task is TaskType.T2VA:
       self.fps = 24
       self.min_duration = 5.0
       self.max_duration = 15.0
@@ -60,18 +60,18 @@ class FakeVideoPipe(FakePipe):
     frames = [
       Image.new("RGB", (width, height), (40, 120, index % 256)) for index in range(num_frames)
     ]
-    if self.task is ExampleType.T2VA:
+    if self.task is TaskType.T2VA:
       samples = round(num_frames / self.fps * 32000)
       audio = torch.zeros(1, 2, samples, dtype=torch.float32)
       return {"videos": [frames], "audio": audio, "sampling_rate": 32000}
     return SimpleNamespace(frames=np.stack([np.asarray(frame) for frame in frames]))
 
 
-class FakeExample:
-  """Example-shaped test double used by mapping and FastAPI tests."""
+class FakeModelAdapter:
+  """ModelAdapter-shaped test double used by mapping and FastAPI tests."""
 
-  def __init__(self, task=ExampleType.T2I, sample_sigmas=None, steps_mask=False):
-    is_video = task in (ExampleType.T2V, ExampleType.T2VA)
+  def __init__(self, task=TaskType.T2I, sample_sigmas=None, steps_mask=False):
+    is_video = task in (TaskType.T2V, TaskType.T2VA)
     self.pipe = FakeVideoPipe(task, sample_sigmas) if is_video else FakePipe(sample_sigmas)
     self.args = argparse.Namespace(seed=None, steps_mask=steps_mask, saved_fps=1)
     self.init_config = SimpleNamespace(task_type=task, preserve_image_list=False)
@@ -88,8 +88,8 @@ class FakeExample:
       "guidance_scale": 1.0,
     }
     if is_video:
-      self.input_kwargs["num_frames"] = 124 if task is ExampleType.T2VA else 5
-    if task is ExampleType.IE2I:
+      self.input_kwargs["num_frames"] = 124 if task is TaskType.T2VA else 5
+    if task is TaskType.IE2I:
       self.input_kwargs["image"] = Image.new("RGB", (8, 8), "white")
       self.input_kwargs["mask_image"] = Image.new("RGB", (8, 8), "black")
     self.closed = False
@@ -103,7 +103,7 @@ class FakeExample:
     return output.images[0]
 
   def output_from_output(self, output):
-    return Example.output_from_output(self, output)
+    return ModelAdapter.output_from_output(self, output)
 
   def close(self):
     self.closed = True
@@ -111,7 +111,7 @@ class FakeExample:
 
 def make_args(tmp_path, **overrides):
   values = {
-    "example": "fake",
+    "model": "fake",
     "served_model_name": "fake",
     "output_dir": str(tmp_path),
     "public_url": None,
@@ -129,20 +129,20 @@ def png_bytes(size=(16, 16), color="white"):
 
 
 @pytest.fixture
-def example():
-  return FakeExample()
+def model():
+  return FakeModelAdapter()
 
 
 @pytest.fixture
-def edit_example():
-  return FakeExample(ExampleType.IE2I)
+def edit_model():
+  return FakeModelAdapter(TaskType.IE2I)
 
 
 @pytest.fixture
-def video_example():
-  return FakeExample(ExampleType.T2V)
+def video_model():
+  return FakeModelAdapter(TaskType.T2V)
 
 
 @pytest.fixture
-def audio_video_example():
-  return FakeExample(ExampleType.T2VA)
+def audio_video_model():
+  return FakeModelAdapter(TaskType.T2VA)

@@ -1,7 +1,7 @@
 import argparse
 import pytest
 from cache_dit.cli.utils import parse_extra_input_kwargs
-from cache_dit.cli.registers import ExampleInputData
+from cache_dit.cli.registers import ModelInput
 
 
 class TestParseExtraInputKwargs:
@@ -67,14 +67,14 @@ class TestParseExtraInputKwargs:
       parse_extra_input_kwargs("{key: value}")
 
 
-class TestExampleInputDataExtraKwargs:
+class TestModelInputExtraKwargs:
 
   def test_cli_extra_kwargs_override_programmatic(self):
     """CLI --extra-input-kwargs should override programmatic extra_input_kwargs."""
     programmatic_extra = {"max_sequence_length": 1536, "frame_rate": 24.0}
     cli_extra = {"max_sequence_length": 2048}
 
-    input_data = ExampleInputData(
+    input_data = ModelInput(
       prompt="test",
       height=512,
       width=512,
@@ -104,7 +104,7 @@ class TestExampleInputDataExtraKwargs:
 
   def test_cli_extra_kwargs_adds_new_keys(self):
     """CLI --extra-input-kwargs can add new keys not in programmatic extras."""
-    input_data = ExampleInputData(
+    input_data = ModelInput(
       prompt="test",
       height=512,
       width=512,
@@ -133,7 +133,7 @@ class TestExampleInputDataExtraKwargs:
   def test_no_cli_extra_kwargs_no_effect(self):
     """When --extra-input-kwargs is not provided, programmatic extras work as before."""
     programmatic_extra = {"max_sequence_length": 1536}
-    input_data = ExampleInputData(
+    input_data = ModelInput(
       prompt="test",
       height=512,
       width=512,
@@ -162,7 +162,7 @@ class TestExampleInputDataExtraKwargs:
 
   def test_cli_extra_does_not_override_standard_fields(self):
     """CLI --extra-input-kwargs should not interfere with explicit CLI arg overrides."""
-    input_data = ExampleInputData(
+    input_data = ModelInput(
       prompt="default_prompt",
       height=512,
       width=512,

@@ -18,8 +18,8 @@ from cache_dit.cli.serve.store import OutputStore
 from conftest import make_args, png_bytes
 
 
-def test_default_jpeg_and_explicit_lossless_png(example, tmp_path):
-  client = TestClient(create_app(example, make_args(tmp_path)))
+def test_default_jpeg_and_explicit_lossless_png(model, tmp_path):
+  client = TestClient(create_app(model, make_args(tmp_path)))
   response = client.post("/v1/images/generations", json={"prompt": "x", "size": "32x32"})
   assert response.status_code == 200, response.text
   payload = response.json()
@@ -45,8 +45,8 @@ def test_default_jpeg_and_explicit_lossless_png(example, tmp_path):
   assert image.getpixel((0, 0)) == (40, 120, 200)
 
 
-def test_edits_also_default_to_jpeg(edit_example, tmp_path):
-  client = TestClient(create_app(edit_example, make_args(tmp_path)))
+def test_edits_also_default_to_jpeg(edit_model, tmp_path):
+  client = TestClient(create_app(edit_model, make_args(tmp_path)))
   response = client.post(
     "/v1/images/edits",
     files=[("image", ("a.png", png_bytes(), "image/png")), ("prompt", (None, "edit"))],
@@ -87,9 +87,9 @@ def test_store_reuses_memory_bytes_and_skips_url_base64(tmp_path):
   assert url_bytes == output_bytes
 
 
-def test_encoding_releases_the_inference_lock(example, tmp_path):
+def test_encoding_releases_the_inference_lock(model, tmp_path):
   engine = ServeEngine(
-    example,
+    model,
     served_model_name="fake",
     output_dir=str(tmp_path),
     public_url=None,
@@ -98,7 +98,7 @@ def test_encoding_releases_the_inference_lock(example, tmp_path):
   release_encoding = threading.Event()
   second_inference_started = threading.Event()
   original_save = engine.store.save
-  original_infer = example.infer
+  original_infer = model.infer
   inference_calls = 0
 
   def infer(kwargs, *, seed=None):
@@ -114,7 +114,7 @@ def test_encoding_releases_the_inference_lock(example, tmp_path):
       raise RuntimeError("timed out waiting to finish the test encoding")
     return original_save(*args, **kwargs)
 
-  example.infer = infer
+  model.infer = infer
   engine.store.save = slow_save
   data = {
     "prompt": "x",

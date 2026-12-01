@@ -1,6 +1,6 @@
 # Examples for Cache-DiT
 
-Minimal `cache_dit.generate` commands for the bundled examples. Single-GPU first, then multi-GPU.
+Minimal `cache_dit.generate` commands for the bundled models. Single-GPU first, then multi-GPU.
 Full generate/serve/convert options: [CLI Reference](user_guide/CLI.md).
 
 ## Installation
@@ -28,11 +28,11 @@ python3 -m cache_dit.generate \
 ```
 
 This is the full single-card stack: DBCache + TaylorSeer + FP8 + native attention + compile. Drop the
-optimization flags for a plain baseline; use the `flux` example name with `FLUX_DIR` instead of the
+optimization flags for a plain baseline; use the `flux` registered model name with `FLUX_DIR` instead of the
 repo id if preferred; add `--save-path` to control the output name.
 
 Common overrides: `--model-path`, `--prompt`, `--sampling-config 'height=1024,width=1024,steps=28,seed=0'`,
-`--save-path`. A model directory or repo id can stand in for the example name; add `--task T2I` when
+`--save-path`. A model directory or repo id can stand in for the registered model name; add `--task T2I` when
 the checkpoint serves several tasks.
 
 Attention takes the same `k=v` form: `--attn-config 'ffpa,bits=8'` is the ffpa fp8 family
@@ -222,7 +222,7 @@ curl -s http://127.0.0.1:8000/v1/videos/VIDEO_ID/content?variant=video \
 ```
 
 Jobs transition through `queued`, `in_progress`, and `completed` or `failed`. `seconds` and
-`num_frames` are mutually exclusive; omitting both preserves the example default. H3 uses 24 fps,
+`num_frames` are mutually exclusive; omitting both preserves the model default. H3 uses 24 fps,
 aligns to `17*n+5` frames and accepts 5–15 second aligned durations. The response reports actual
 output metadata. SDK 2.6.1 typed `Video` only accepts Sora ids/sizes, so real Cache-DiT models use
 raw responses rather than fabricated Sora metadata. Jobs and files are local to one server process;
@@ -232,7 +232,7 @@ T2VA jobs fail if the required soundtrack or its sampling-rate metadata is missi
 ## Discover more
 
 ```bash
-python3 -m cache_dit.generate list      # registered examples and their default models
+python3 -m cache_dit.generate list      # registered models and their default models
 python3 -m cache_dit.generate --help    # every option, default and alias
 ```
 
