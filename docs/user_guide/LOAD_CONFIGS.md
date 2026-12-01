@@ -1,6 +1,69 @@
 # Use Yaml Config File
 
-Cache-DiT now supported load the acceleration configs from a custom <span style="color:#c77dff;">yaml file</span>. Here are some examples.
+Cache-DiT supports two YAML schemas. The canonical <span style="color:#c77dff;">`--launch-config`</span> schema
+is shared by `cache_dit.generate` and `cache_dit.serve`; the legacy `*_config:` sections documented below
+remain the input format of the Python <span style="color:#c77dff;">`cache_dit.load_configs()`</span> API.
+The complete command/option reference is [CLI.md](CLI.md).
+
+## Launch configuration for generate and serve
+
+Use `examples/configs/launch_flux.yaml` as the starting point:
+
+```yaml
+parallel:
+  ulysses: 4
+quant_communicate:
+  bits: 6
+cache:
+  type: DBCache
+  rdt: 0.15
+calibrator:
+  type: taylorseer
+  order: 1
+quantize:
+  quant_type: float8_per_row
+attn:
+  type: ffpa
+  bits: 8
+compile:
+  components: [transformer, vae]
+sampling:
+  height: 1024
+  width: 1024
+  steps: 28
+  seed: 0
+```
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5,6,7 python3 -m cache_dit.generate flux \
+  --launch-config examples/configs/launch_flux.yaml
+CUDA_VISIBLE_DEVICES=4,5,6,7 python3 -m cache_dit.serve flux \
+  --launch-config examples/configs/launch_flux.yaml --port 8000
+```
+
+The valid top-level sections are `parallel`, `quant_communicate`, `cache`, `calibrator`, `quantize`,
+`svdq`, `attn`, `compile`, `sampling`, `offload`, and `extra`. Legacy keys such as `cache_config` or
+`parallelism_config` are rejected with a migration hint. An explicit CLI family replaces that whole
+YAML section; when no CLI compile family is given, the YAML `compile.components` are used unchanged.
+
+The same file is available to Python callers:
+
+```python
+import cache_dit
+
+launch = cache_dit.load_launch_config("examples/configs/launch_flux.yaml")
+pipe = cache_dit.enable_cache(pipe, **launch.cache_kwargs())
+print(launch.compile, launch.sampling, launch.offload, launch.extra)
+```
+
+`LaunchConfig` preserves every validated section. `cache_kwargs()` returns only the core objects
+accepted by `enable_cache()` (`cache_config`, `calibrator_config`, `parallelism_config`,
+`attention_backend`, and transformer `quantize_config`). Component compile, sampling, offload, VAE
+extras, and the independent text-encoder quantization remain readable from the corresponding
+attributes and must be applied by the caller.
+
+The sections below document the legacy `load_configs()` schema used by the Python API; these YAML
+files cannot be passed to `--launch-config`.
 
 ## Single GPU inference  
 
@@ -338,16 +401,15 @@ pip install torch==2.11.0 torchvision torchaudio triton \
   einops imageio-ffmpeg ftfy numpy
 pip install -U cache-dit # stable release from PyPI.
 git clone https://github.com/vipshop/cache-dit.git 
-cd cache-dit/examples/configs # Preset yaml configs for quick test.
+cd cache-dit
 
-python3 -m cache_dit.generate flux --config cache.yaml
-python3 -m cache_dit.generate flux --config quantize.yaml --compile
-# The launcher reads the degrees from --parallel-params, so configs that carry
-# their own parallelism_config still need torchrun to start the workers.
-torchrun --nproc_per_node=4 -m cache_dit.generate flux --config hybrid.yaml
-torchrun --nproc_per_node=4 -m cache_dit.generate flux --config parallel.yaml
-torchrun --nproc_per_node=4 -m cache_dit.generate flux --config parallel_2d.yaml
-torchrun --nproc_per_node=8 -m cache_dit.generate flux --config parallel_3d.yaml
-torchrun --nproc_per_node=4 -m cache_dit.generate flux --config parallel_usp.yaml
-torchrun --nproc_per_node=4 -m cache_dit.generate flux --config combined.yaml --compile
+# Canonical launch YAML shared by generate and serve.
+CUDA_VISIBLE_DEVICES=4,5,6,7 python3 -m cache_dit.generate flux \
+  --launch-config examples/configs/launch_flux.yaml
+CUDA_VISIBLE_DEVICES=4,5,6,7 python3 -m cache_dit.generate flux \
+  --launch-config examples/configs/launch_flux.yaml \
+  --sampling-config 'steps=4,height=256,width=256'
+
+# Legacy preset YAMLs are Python API inputs, not CLI launch configs.
+python3 -c 'import cache_dit; print(cache_dit.load_configs("examples/configs/cache.yaml"))'
 ```

@@ -281,6 +281,6 @@ python3 examples/ray/ray_wrapper_example.py \
 python3 examples/ray/ray_wrapper_example.py \
   --model-path $FLUX_2_KLEIN_BASE_9B_DIR \
   --tp 2 \
-  --compile \
+  --compile-config 'transformer' \
   --save-path ./tmp/ray.png
 ```

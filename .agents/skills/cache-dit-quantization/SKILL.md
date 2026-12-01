@@ -120,7 +120,7 @@ CLI：`--quantize-params "k=v,k=v"`（`quant_type`（省略时默认 `float8_per
 - **PTQ 只接受 `activation`**（校准派生平滑）；传其他四个值会在 config 校验阶段直接 `ValueError`。
 - **DQ 不接受 `activation`**（`quantizer.py` 会拒绝），只能用 `identity`（DQ 的默认）/`weight`/`weight_inv`/`few_shot`。
 
-`few_shot` 是"先跑若干次真实 forward 再量化"，其 `few_shot_steps` 计数是**累积在同一 armed 模块上的**（同一 pipeline 跑两次 50 步 ≈ 100 次 forward），relax 策略见 `_SVDQ_FEW_SHOT_RELAX_STRATEGIES`。`few_shot` 与 `--compile` 组合时有专门的延迟 compile 顺序，改动前先看 `QUANTIZATION.md` 对应小节。
+`few_shot` 是"先跑若干次真实 forward 再量化"，其 `few_shot_steps` 计数是**累积在同一 armed 模块上的**（同一 pipeline 跑两次 50 步 ≈ 100 次 forward），relax 策略见 `_SVDQ_FEW_SHOT_RELAX_STRATEGIES`。`few_shot` 与 `--compile-config 'transformer'` 组合时有专门的延迟 compile 顺序，改动前先看 `QUANTIZATION.md` 对应小节。
 
 ### 5.4 converter CLI
 

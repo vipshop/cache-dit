@@ -1,32 +1,36 @@
 ---
 name: cache-dit-generate-cli
-description: "Use when running, composing or debugging `cache_dit.generate` / `cache-dit-generate`: selecting an example or model path, cache (DBCache/SeaCache/SoftCache) and calibrators, TorchAO or SVDQuant quantization, attention backends, parallel degrees (Ulysses/Ring/TP, TE-P/VAE-P/ControlNet-P), CPU offload, torch.compile/CUDA Graph, steps masks, profiling and the multi-GPU launcher. Covers the `--xxx-params` grammar, `--xxx-config` aliases, quoting, validation errors and verified FLUX.1 recipes. 触发词：generate CLI、命令行推理、--cache-params、--parallel-params、--quantize-params、--svdq-params、FLUX e2e、多卡推理。"
-argument-hint: "Describe the model or example, the GPU count and memory budget, and the goal (speed, memory, accuracy, multi-GPU, quantized, profiling)."
+description: "Use when running, composing or debugging any Cache-DiT CLI: `cache_dit.generate` / `cache-dit-generate`, the OpenAI-compatible `cache_dit.serve` / `cache-dit-serve` server, or `cache-dit-convert` SVDQ checkpoint conversion. Covers model/example selection, cache and calibrators, TorchAO/SVDQuant quantization, attention backends, parallel degrees, CPU/AdaLN offload, torch.compile, sampling, serving endpoints and conversion artifacts. 触发词：generate CLI、serve CLI、convert CLI、命令行推理、服务启动、模型转换、--sampling-config、--compile-config、FLUX e2e、多卡推理。"
+argument-hint: "说明要用的命令（generate/serve/convert）、模型或 example、GPU 数、显存预算和目标（速度、显存、精度、多卡、量化、服务、转换）。"
 user-invocable: true
 ---
 
-# Cache-DiT Generate CLI
+# Cache-DiT Generate / Serve / Convert CLI
 
 ## 0. 适用范围
 
-用于 `python -m cache_dit.generate` 与同义的 `cache-dit-generate`：
+用于 Cache-DiT 的三个命令行入口：
 
-- 选例子、模型路径或 task，拼一条可运行的命令；
-- 组合 cache、calibrator、quantization、attention、parallel、offload、compile；
-- 排查参数解析、默认值与参数之间的冲突。
+- `python -m cache_dit.generate` / `cache-dit-generate`：单次生成、性能与精度验收；
+- `python -m cache_dit.serve` / `cache-dit-serve`：本地 OpenAI 兼容图像/视频服务；
+- `cache-dit-convert`：把浮点模型离线转换为序列化 SVDQ DQ checkpoint。
+
+三者共享模型 selector、量化、并行和采样概念，但 `serve` 增加 HTTP/传输选项，`convert` 是独立离线工具。完整逐项选项见 [`references/options.md`](./references/options.md) 和仓库文档 `docs/user_guide/CLI.md`。
 
 不覆盖：新模型接入（`cache-dit-model-integration`）、量化算法与后端实现（`cache-dit-quantization`）、并行 planner 与通信原语（`cache-dit-distributed`）、attention 后端实现（`cache-dit-attention`）。
 
-## 1. 硬规则
+## 1. 通用参数规则（generate / serve）
+
 
 1. **入口只有两个**：`python3 -m cache_dit.generate` 或 `cache-dit-generate`，参数完全一致。
-2. **所有 `--xxx-params` 都是一个逗号分隔的 `k=v` 列表**，整体必须加引号；列表首项可以是裸 `type`，等价于 `type=<值>`：
+2. **所有 `--xxx-params` 都是一个逗号分隔的 `k=v` 列表**，整体必须加引号。cache/calibrator/attn 的首个裸项等价于 `type=<值>`，quantize 的首个裸项是 transformer 类型，compile/offload 的首个裸项是对应 component/mode：
    ```bash
    --cache-params 'DBCache,rdt=0.2'
-   --cache-config 'type=DBCache,rdt=0.2'      # 同义
+   --compile-config 'transformer,vae,dynamic=false'
+   --offload-config 'layerwise,text=true'
    ```
 3. **每个 `--xxx-params` 都有 `--xxx-config` 别名**（`--quant-comm-params` / `--quant-comm-config` 是 `--quant-communicate-*` 的短名）。不要混用新旧逐项开关，它们已删除。
-4. `--quantize-params` **本身就是量化开关**：除 `text_encoder` 外的任意键都会开启 transformer 量化；不传 `quant_type` 时默认 `float8_per_row`。
+4. `--quantize-params` **本身就是量化开关**：第一个裸项是 transformer 类型，`text:<type>` 选择主 text encoder；不传类型时默认 `float8_per_row`。VAE 不可量化。
 5. `--calibrator-params` **依赖** `--cache-params`；没有 cache 会直接报错。
 6. `--parallel-params` 的轴度数是真实度数：`ulysses × ring × tp` 的乘积必须等于进程数。度数为 1 的轴不建组；只写 `vae=true` / `text=true` / `controlnet=true` / `ulysses_anything=true` 而不带一个 >1 的轴，是 **silent no-op**。
 7. `--quant-communicate-params` 需要 `ulysses > 1`，否则报 `requires Ulysses parallelism`。
@@ -34,7 +38,7 @@ user-invocable: true
 9. 进度条只在 **stdout/stderr 都是真实终端且 rank 0** 时显示；管道、日志文件和 notebook 输出不会再有逐行 `\r` 刷屏。
 10. 多卡默认 `--launcher auto`：不需要手动 `torchrun`，CLI 会按度数拉起 worker；`CUDA_VISIBLE_DEVICES` 选卡。
 
-## 2. 最小可用命令
+## 2. `cache_dit.generate`：最小命令
 
 ```bash
 # 列出所有已注册例子
@@ -48,7 +52,7 @@ python3 -m cache_dit.generate flux --save-path flux.base.png
 python3 -m cache_dit.generate /path/to/FLUX.1-dev --task T2I --save-path flux.base.png
 ```
 
-常用输出参数：`--steps/--num_inference_steps`、`--height`、`--width`、`--num-frames`、`--seed`、`--save-path`、`--repeat`、`--warmup`。
+常用采样参数统一写成 `--sampling-config 'height=1024,width=1024,steps=28,frames=124,fps=24,seed=0'`；旧的逐项 sampling flag 已删除。输出/重复参数仍是独立的 `--save-path`、`--repeat`、`--warmup`。
 
 ### 2.1 模型文件查找顺序（本机开发）
 
@@ -63,52 +67,124 @@ python3 -m cache_dit.generate /path/to/FLUX.1-dev --task T2I --save-path flux.ba
 
 ```bash
 export FLUX_DIR=/workspace/dev/vipdev/hf_models/FLUX.1-dev
-python3 -m cache_dit.generate flux --height 1024 --width 1024
+python3 -m cache_dit.generate flux --sampling-config 'height=1024,width=1024'
 ```
 
 不是所有模型都在本地；上述位置都没有目标模型时，先确认是否已下载，或改用 `--model-path` 指向实际目录，不要用不存在的路径硬跑。
 
-## 2.2 `cache_dit.serve`（本地 OpenAI 兼容服务）
+## 3. `cache_dit.serve`：本地 OpenAI 兼容服务
 
 ```bash
 pip install -U "cache-dit[core]"
 CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
   black-forest-labs/FLUX.1-dev \
   --cache-config 'DBCache,rdt=0.12' \
-  --compile
+  --compile-config 'transformer'
 
 curl -s http://127.0.0.1:8000/v1/images/generations \
   -H 'Content-Type: application/json' \
   -d '{"model":"flux","prompt":"a cat","size":"512x512","seed":0,"response_format":"b64_json"}'
 ```
 
-- selector、模型路径与所有加速 flag 与 generate 一致；`cache-dit-serve` 是同义 console 入口。
-- 单卡也走 `src/cache_dit/ray/` 的一个 actor；多卡由 `--parallel-params` 的度数乘积决定 actor 数。
-- 图像端点：`/v1/images/generations`、`/v1/images/edits`（multipart，单图/多图）、`/v1/images/{id}/content`；公共端点：`/v1/models`、`/health`。
-- 视频端点（T2V/T2VA）：`POST /v1/videos` → `GET /v1/videos/{id}` 轮询 → `GET /v1/videos/{id}/content?variant=video`；另有 list/delete。真实 queued/in_progress/completed/failed 生命周期，queued 可删除、running 删除 409，shutdown 取消排队并等待在途调用。
-- 支持组件并行与组件 compile、SVDQ few-shot、AdaLN host/online；组件 modifier 必须配 >1 的并行轴。AdaLN 不可与 SVDQ few-shot layerwise offload 组合。不支持项在启动时显式报错，见 `docs/user_guide/SERVING.md`。
-- 单模型、bs=1、`n>1` 400；固定 `sample_sigmas` 或 `steps_mask` 锁步数；请求级 cache/量化/并行不可变。
-- 图像响应默认 `output_format=jpeg`（quality 95）；无损输出显式传 `output_format=png`。URL 响应跳过 base64，编码与落盘在线程中执行且不占用推理锁。
-- 视频的 `seconds` 与 `num_frames` 互斥；H3 原生 24fps、`17*n+5` 帧、5–15 秒。客户端用 `examples/serve/video_client.py` 的 raw-response API，非 Sora 元数据不能走 SDK 2.6.1 typed `Video`。
+`cache-dit-serve` 是同义 console 入口。selector、模型路径、cache/量化/并行/offload/compile/sampling 全部复用 generate 的参数语法；启动 sampling 是请求默认值，HTTP 请求字段优先。
 
-## 3. 参数家族速查
+### 3.1 server 专属选项
+
+| 选项 | 默认 | 含义 |
+|---|---|---|
+| `--host` | `127.0.0.1` | 监听地址 |
+| `--port` | `8000` | 监听端口 |
+| `--served-model-name` | example 名 | `/v1/models` 返回的 model id |
+| `--output-dir` | `./outputs/serve` | 图像/视频落盘目录 |
+| `--api-key` | `$CACHE_DIT_API_KEY` | 可选 Bearer token；`/health` 保持公开 |
+| `--max-image-mb` | `20` | 单图上传上限 |
+| `--public-url` | 请求 base URL | 反向代理后的外部 URL 前缀 |
+| `--executor {ray}` | `ray` | 执行后端；当前只支持 Ray |
+| `--ray-address` | None | 已有 Ray 集群地址 |
+| `--ray-runtime-env` | None | 传给 `ray.init` 的 JSON |
+| `--ray-transfer-backend` | `auto` | `auto`、`save_pretrained`、`from_pretrained`、`object_store` |
+
+### 3.2 端点与请求
+
+- 图像：`POST /v1/images/generations`、`POST /v1/images/edits`（multipart，单图/多图 + 可选 mask）、`GET /v1/images/{id}/content`。
+- 视频：`POST /v1/videos` → `GET /v1/videos/{id}` 轮询 → `GET /v1/videos/{id}/content?variant=video`；另有 list/delete。生命周期为 queued/in_progress/completed/failed，queued 可删除、running 删除 409。
+- 公共：`GET /v1/models`、`GET /v1/models/{id}`、`GET /health`、`GET /docs`。
+- 图像字段：`prompt`、`size`、`seed`、`num_inference_steps`、`guidance_scale`、`true_cfg_scale`、`negative_prompt`、`response_format=b64_json|url`、`output_format=jpeg|png|webp`、`n`；编辑另加 `image`、`mask`。
+- 视频字段：`prompt`、`seconds` 或 `num_frames`（互斥）、`size`、`fps`、`seed`、`num_inference_steps`、`guidance_scale`、`true_cfg_scale`、`negative_prompt`。
+- 图像默认 JPEG quality 95；`output_format=png` 无损。URL 响应跳过 base64，编码/落盘在线程执行且不占推理锁。
+- 单模型、bs=1、`n>1` 返回 400；固定 `sample_sigmas` 或 `steps_mask` 锁步数；请求级 cache/量化/并行不可变。
+- H3 原生 24fps、`17*n+5` 帧、5–15 秒。客户端用 `examples/serve/video_client.py` 的 raw-response API，不能伪造 Sora typed `Video` 元数据。
+
+### 3.3 worker 内能力与限制
+
+- 单卡也走 `src/cache_dit/ray/` 的一个 actor；多卡 actor 数由 `--parallel-params` 度数乘积决定。
+- 支持组件并行与组件 compile、generic/diffusers offload、worker 内主 TE 量化、VAE tiling/slicing、SVDQ few-shot、AdaLN host/online。
+- 组件 modifier 必须配 >1 的并行轴；VAE tiling/slicing 不可与 VAE-P 组合；AdaLN 不可与 SVDQ few-shot layerwise offload 组合。
+- 启动即拒绝：CUDA Graph、full graph、transformer/text/controlnet 的 dynamic compile、max-autotune、关闭 regional compile、device-map、profiler/memory tracking。详细限制见 `docs/user_guide/SERVING.md`。
+
+## 4. `cache-dit-convert`：SVDQ checkpoint 转换
+
+```bash
+cache-dit-convert \
+  --model-path /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-svdq \
+  --quant-type svdq-int4-r128-dq
+
+# 等价模块入口
+python3 -m cache_dit.convert \
+  --model-path /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-svdq \
+  --quant-type svdq-int4-r128-dq
+```
+
+| 选项 | 必填 | 默认 | 含义 |
+|---|---|---|---|
+| `--model-path` | 是 | — | 浮点 diffusion 模型目录 |
+| `--save-dir` | 是 | — | 量化 checkpoint 与 config 输出目录 |
+| `--quant-type` | 是 | — | SVDQ DQ 类型，如 `svdq-int4-r128-dq`、`svdq-nvfp4-r128-dq`、`svdq-fp8-r128-dq`、`svdq-w4a8-r128-dq`；也接受下划线 |
+| `--torch-dtype {float16,bfloat16,float32}` | 否 | `bfloat16` | 加载浮点 pipeline 的 dtype |
+| `--device` | 否 | `cuda` | 量化执行设备 |
+| `--svdq-params` | 否 | None | SVDQuant 算法选项 `k=v,k=v` |
+| `--verbose` | 否 | False | 打印详细量化信息 |
+
+- 只支持以 `_dq` 结尾的 SVDQ dynamic 类型；FP8/W4A8/W1A4/W2A4/W3A4 必须配 `--torch-dtype bfloat16`。
+- 这是独立离线工具，不接受 generate 的 `--cache-config`、`--parallel-config`、`--compile-config`、`--sampling-config` 等参数。
+- 加载普通 `DiffusionPipeline`，量化主 `transformer` partition；多 workflow checkpoint 只处理主 partition。
+- 输出 `<save-dir>/<quant_type>.safetensors` 与 `<save-dir>/quant_config.json`。
+- 加载：`pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.1-dev-svdq")`。
+
+## 5. generate / serve 参数家族速查
 
 | 目标 | flag / 别名 | 主要键 |
 |---|---|---|
 | 缓存 | `--cache-params` / `--cache-config` | `type=DBCache|SeaCache|SoftCache`、`Fn`、`Bn`、`rdt`、`ws`、`wi`、`mc`、`mcc`、`scm`、`steps_mask`、`seacache_*`、`softcache_*` |
 | 校准器 | `--calibrator-params` / `--calibrator-config` | `type=taylorseer|dmd|foca|svd|hicache|brace|bezicast|residual_motion` + 各自键 |
-| 量化 | `--quantize-params` / `--quantize-config` | `quant_type`、`backend`、`exclude_layers`、`text_encoder`、`regional_quantize`、`per_tensor_fallback`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp` |
-| SVDQuant | `--svdq-params` / `--svdq-config` | `runtime_kernel`、`lora_layout`、`smooth_strategy`、`few_shot_*`、`fused_mlp`、`layerwise_offload`、`packed_a4_*` |
+| 量化 | `--quantize-params` / `--quantize-config` | 首个裸项或 `quant_type` 选 transformer 类型，`text:<type>` 选主 text encoder；`backend`、`exclude_layers`、`regional_quantize`、`per_tensor_fallback`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`；不支持 VAE |
+| SVDQuant | `--svdq-params` / `--svdq-config` | `runtime_kernel`、`lora_layout`、`smooth_strategy`、`few_shot_*`、`fused_mlp`、`packed_a4_*`；offload/placement 走 `--offload-config svdq` |
 | 注意力 | `--attn-params` / `--attn-config` | `type=native|flash|flash_varlen|sage|sage3|ffpa[,bits=16|8|4]|sol_attn|...` + 后端专属键 |
 | 并行 | `--parallel-params` / `--parallel-config` | `ulysses`、`ring`、`tp`、`vae`、`text`、`controlnet`、`ulysses_anything`、`ulysses_async`、`ring_rotate_method`、`ring_convert_to_fp32` |
 | 通信量化 | `--quant-communicate-params` / `--quant-communicate-config` | `bits=8|6|4`、`quant_type=per_token|per_group_16|per_group_32`、`quantize_k` |
-| CPU offload | `--cpu-offload` / `--sequential-cpu-offload` / `--module-layerwise-cpu-offload`（`--layerwise-offload`）/ `--adaln-host-residency` / `--adaln-online` | 五者互斥 |
-| 编译 | `--compile`、`--disable-compile-repeated-blocks`（`--no-regional-compile`）、`--cuda-graph`、`--compile-full-graph`、`--force-compile-dynamic`、`--max-autotune` | 另有 `--compile-vae`、`--compile-text-encoder`、`--compile-controlnet` |
-| 输出/诊断 | `--cache-summary`、`--track-memory`、`--profile`、`--profile-activities`、`--profile-dir`、`--saved-fps` | `--profile-activities CPU GPU MEM` |
+| Offload | `--offload-params` / `--offload-config` | `layerwise`、`svdq`、`cpu_offload`、`sequential_cpu_offload`、`adaln_host`、`adaln_online`、`device_map`；layerwise 默认 `async_transfer=true,transfer_buckets=4` |
+
+`--offload-config svdq` 不是通用逐层卸载：SVDQ few-shot 在运行时才 materialize 量化权重，必须由量化控制器决定 CPU placement、延迟搬到执行设备、以及当前 forward 期间的临时 layerwise offload。因此它隐含 `layerwise_offload=true`、`offload_quantized_layers_to_cpu=true`，只接受 SVDQ placement/transfer 键；`--svdq-config` 只放算法参数，且必须配 `svdq_*` 的 transformer 类型。它不能与其他 offload mode 同时使用。
+
+```bash
+--offload-config 'layerwise,async_transfer=true,transfer_buckets=4'
+--quantize-config 'svdq_nvfp4_r32_dq' --svdq-config 'smooth_strategy=few_shot' --offload-config 'svdq'
+--offload-config 'cpu_offload'
+--offload-config 'sequential_cpu_offload'
+--offload-config 'adaln_host'
+--offload-config 'adaln_online'
+--offload-config 'device_map'
+```
+| 编译 | `--compile-params` / `--compile-config` | components: `transformer,text,vae,controlnet`；options: `repeated_blocks,dynamic,cuda_graph,full_graph,max_autotune`。旧逐项 compile 开关已删除 |
+| 采样 | `--sampling-params` / `--sampling-config` | `height,width,steps/num_inference_steps,num_frames,seed,saved_fps,negative_prompt,generator_device` + pipeline 专属键 |
+| Launch | `--launch-config` | 新 schema sections: `parallel,quant_communicate,cache,calibrator,quantize,svdq,attn,compile,sampling,offload,extra` |
+| 输出/诊断 | `--cache-summary`、`--track-memory`、`--profile`、`--profile-activities`、`--profile-dir` | `--profile-activities CPU GPU MEM` |
 
 完整选项、默认值与别名见 [`references/options.md`](./references/options.md)；参数键的权威定义在 `src/cache_dit/cli/params.py` 与 `src/cache_dit/cli/cache.py`。
 
-## 4. 已验证 recipe（FLUX.1-dev）
+## 6. generate 已验证 recipe（FLUX.1-dev）
 
 ### 4.1 基线 / cache / compile
 
@@ -116,12 +192,12 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 export FLUX_DIR=/path/to/FLUX.1-dev
 
 python3 -m cache_dit.generate flux --save-path flux.base.png
-python3 -m cache_dit.generate flux --compile --save-path flux.compile.png
-python3 -m cache_dit.generate flux --cache-params 'DBCache,rdt=0.12' --compile \
+python3 -m cache_dit.generate flux --compile-config 'transformer' --save-path flux.compile.png
+python3 -m cache_dit.generate flux --cache-params 'DBCache,rdt=0.12' --compile-config 'transformer' \
   --save-path flux.cache.png
 ```
 
-`rdt` 是 `residual_diff_threshold`，默认 0.12；蒸馏模型通常需要调高。`--compile` 默认只编译 repeated blocks。
+`rdt` 是 `residual_diff_threshold`，默认 0.12；蒸馏模型通常需要调高。`--compile-config 'transformer'` 默认只编译 repeated blocks。
 
 ### 4.2 Cache + 校准器
 
@@ -139,7 +215,7 @@ python3 -m cache_dit.generate flux \
 ```bash
 python3 -m cache_dit.generate flux \
   --quantize-params 'float8_per_row' \
-  --compile \
+  --compile-config 'transformer' \
   --save-path flux.fp8.png
 ```
 
@@ -153,7 +229,7 @@ python3 -m cache_dit.generate flux \
   --calibrator-config 'taylorseer,order=1' \
   --quantize-config 'float8_per_row' \
   --attn-config 'native' \
-  --compile \
+  --compile-config 'transformer' \
   --save-path flux.unified.png
 ```
 
@@ -178,7 +254,8 @@ python3 -m cache_dit.generate flux \
 python3 -m cache_dit.generate flux \
   --quantize-params 'svdq_nvfp4_r32_dq' \
   --svdq-params 'runtime_kernel=cute,lora_layout=row_major' \
-  --compile \
+  --offload-config 'svdq' \
+  --compile-config 'transformer' \
   --save-path flux.svdq.cute.row_major.png
 ```
 
@@ -194,7 +271,7 @@ CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate flux \
   --calibrator-params 'taylorseer,order=1' \
   --quantize-params 'float8_per_row' \
   --attn-params 'native' \
-  --compile \
+  --compile-config 'transformer' \
   --save-path flux.ulysses2.png
 ```
 
@@ -204,7 +281,7 @@ CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate flux \
 
 ```bash
 # TP2
-python3 -m cache_dit.generate flux --parallel-params 'tp=2' --compile
+python3 -m cache_dit.generate flux --parallel-params 'tp=2' --compile-config 'transformer'
 # TP2 + 文本编码器并行
 python3 -m cache_dit.generate flux --parallel-params 'tp=2,text=true'
 # TP2 + VAE 并行
@@ -218,15 +295,18 @@ python3 -m cache_dit.generate flux --parallel-params 'tp=2,controlnet=true'
 ### 4.8 Offload / CUDA Graph / steps mask
 
 ```bash
-# 通用逐层 offload
-python3 -m cache_dit.generate flux --module-layerwise-cpu-offload --compile
-# CUDA Graph（和 compile 一起用）
-python3 -m cache_dit.generate flux --compile --cuda-graph
+# 通用逐层 offload（默认 async_transfer=true、transfer_buckets=4）
+python3 -m cache_dit.generate flux --offload-config 'layerwise' --compile-config 'transformer'
+# diffusers CPU offload
+python3 -m cache_dit.generate flux --offload-config 'cpu_offload'
+# CUDA Graph：必须关闭 regional compile
+python3 -m cache_dit.generate flux --compile-config 'transformer,repeated_blocks=false,cuda_graph=true'
 # 跳步 mask：fast 策略 + static 执行
-python3 -m cache_dit.generate flux --cache-params 'DBCache,steps_mask=true,scm=fast'
+python3 -m cache_dit.generate flux --cache-params 'DBCache,steps_mask=true,scm=fast' \
+  --sampling-config 'steps=28'
 ```
 
-## 5. 关键交互与常见错误
+## 7. 三个 CLI 的通用交互与常见错误
 
 | 现象 / 组合 | 规则 |
 |---|---|
@@ -237,15 +317,16 @@ python3 -m cache_dit.generate flux --cache-params 'DBCache,steps_mask=true,scm=f
 | `--parallel-params` 度数乘积 ≠ 进程数 | 断言失败；度数必须等于 world size |
 | `--quant-communicate-params` 无 Ulysses >1 | 报错 `requires Ulysses parallelism` |
 | `--svdq-params` 但 `quant_type` 不是 `svdq_*` | 报错；先设 SVDQ 类型 |
+| `--svdq-config` 写 `layerwise_offload`/`async_transfer` | 报错；这些键属于 `--offload-config svdq` |
 | `lora_layout=row_major` 无 `runtime_kernel=cute` | 报错；补 `cute` |
-| 同时给两个 offload 开关 | argparse 互斥，直接拒绝 |
-| `--compile-full-graph` + cache/offload | 跳过/流式逻辑会引入 graph break，不要组合；用默认 `--compile` |
-| `--adaln-host-residency` + `--cuda-graph`/`--compile-full-graph` | 未量化或未 TP 时被拒绝（AdaLN 每块拷贝是 graph break） |
+| 同时写多个 offload mode | 报错；`--offload-config` 一次只选一个 mode |
+| `--compile-config '...,full_graph=true'` + cache/offload | 跳过/流式逻辑会引入 graph break，不要组合 |
+| `--offload-config adaln_host` + `--compile-config '...,cuda_graph=true'` | 未量化或未 TP 时被拒绝（AdaLN 每块拷贝是 graph break） |
 | `--attn-params type=...` 取值非法 | 报 `invalid choice` / 未知 backend；查 `references/options.md` |
 | `--attn-params 'ffpa,bits=...'` | `bits` 只配 `type=ffpa`；`bits` 值非法或与 `ffpa_fp8`/`ffpa_fp4`/`ffpa_fp8_per_block` 同写都会报错 |
 | 日志里没有进度条 | 非 TTY 环境（管道/日志/notebook）自动关闭；真实终端仍是一行刷新 |
 
-## 6. 调试流程
+## 8. generate 调试流程
 
 ```bash
 python3 -m cache_dit.generate --help
@@ -261,7 +342,7 @@ python3 -m cache_dit.generate flux \
   --calibrator-params 'taylorseer,order=1' \
   --quantize-params 'float8_per_row' \
   --attn-params 'native' \
-  --steps 2 --height 1024 --width 1024 --warmup 0 \
+  --sampling-config 'steps=2,height=1024,width=1024' --warmup 0 \
   --save-path /tmp/generate-smoke.png
 ```
 
@@ -273,7 +354,7 @@ C1_DBCache_F1B0_W8I1M0MC3_R0.2_CFG0_T1O1_Ulysses2_UF8K_G16_float8_per_row_native
 
 标签依次编码 compile、cache、warmup/cached 步数、阈值、calibrator、并行、通信量化、量化类型和 attention；和命令行不一致时优先信标签。
 
-## 7. 源码与维护
+## 9. 源码与维护
 
 | 位置 | 职责 |
 |---|---|
@@ -287,11 +368,15 @@ C1_DBCache_F1B0_W8I1M0MC3_R0.2_CFG0_T1O1_Ulysses2_UF8K_G16_float8_per_row_native
 | `src/cache_dit/cli/compile.py` | compile / CUDA Graph / fullgraph |
 | `src/cache_dit/cli/offload.py` | CPU offload 与 AdaLN 相关约束 |
 | `src/cache_dit/cli/registers.py` | `Example.run`、进度条、计时与 summary |
-| `docs/EXAMPLES.md` | 最小单卡/多卡命令；完整选项、默认值与别名的权威来源是 `--help` |
+| `src/cache_dit/cli/serve/` | FastAPI 服务、请求映射、视频任务与 Ray engine |
+| `src/cache_dit/convert.py` | `python3 -m cache_dit.convert` 模块入口（与 `cache-dit-convert` 等价） |
+| `src/cache_dit/quantization/converter.py` | `cache-dit-convert` 的参数、量化与序列化产物 |
+| `docs/user_guide/CLI.md` | generate / serve / convert 的完整用户文档与选项表 |
+| `docs/EXAMPLES.md` | 最小单卡/多卡命令；完整选项、默认值与别名的权威来源是三个命令的 `--help` |
 
 修改 CLI 后：
 
-1. 同步更新 `docs/EXAMPLES.md` 的快速示例；
+1. 同步更新 `docs/user_guide/CLI.md`、`docs/EXAMPLES.md` 与 `docs/user_guide/SERVING.md`；
 2. 同步本 skill 的 recipe 和 `references/options.md`；
-3. 跑 `python3 -m cache_dit.generate --help` 和一条 tiny smoke；
-4. 跑 `pytest tests/api/test_parallel_params.py tests/quantization/test_quantize_params.py tests/api/test_attn_params.py`。
+3. 重新导出并核对 `cache_dit.generate --help`、`cache_dit.serve --help`、`cache-dit-convert --help`；
+4. 跑 `mkdocs build --strict` 和对应 pytest 子集。

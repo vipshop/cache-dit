@@ -156,7 +156,7 @@ task, so a pure-audio pipeline silently dropped its result. What had to be added
 - `parse_audio_output(output, task, pipe)` → `{"audio": output.audios[0], "audio_sampling_rate": ...}`
   (works for `output_type="np"` and `"pt"`);
 - `Example.run()` branch + the example itself, with the duration passed through
-  `--extra-input-kwargs '{"audio_duration_s": 10.0}'` (there is no dedicated CLI field).
+  `--sampling-config 'audio_duration_s=10.0'` (unknown scalar keys are forwarded as pipeline inputs).
 
 ### 4.4 CP: three audio-specific obstacles
 

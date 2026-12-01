@@ -1,6 +1,6 @@
 # Cache-DiT Serving
 
-For production deployment, use [SGLang Diffusion](https://docs.sglang.io/diffusion/performance/cache/cache_dit.html) or [vLLM-Omni](https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/cache_acceleration/cache_dit/); both integrate Cache-DiT directly. The `cache_dit.serve` command below is a lightweight local HTTP server for debugging and validating Cache-DiT acceleration recipes. It is single-model, single-request (bs=1), and is not a production serving system.
+For production deployment, use [SGLang Diffusion](https://docs.sglang.io/diffusion/performance/cache/cache_dit.html) or [vLLM-Omni](https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/cache_acceleration/cache_dit/); both integrate Cache-DiT directly. The `cache_dit.serve` command below is a lightweight local HTTP server for debugging and validating Cache-DiT acceleration recipes. It is single-model, single-request (bs=1), and is not a production serving system. Full generate/serve/convert options: [CLI Reference](CLI.md).
 
 ## Install and start
 
@@ -11,15 +11,14 @@ pip install -U "cache-dit[core]"
 CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
   black-forest-labs/FLUX.1-dev \
   --cache-config 'DBCache,rdt=0.12' \
-  --compile \
+  --compile-config 'transformer' \
   --port 8000
 
 # Two GPUs: Ulysses2 plus component parallelism and component compilation.
 CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.serve \
   black-forest-labs/FLUX.1-dev \
   --parallel-config 'ulysses=2,text=true,vae=true' \
-  --compile-text-encoder \
-  --compile-vae
+  --compile-config 'transformer,text,vae'
 ```
 
 The positional argument and acceleration flags are the same as `cache_dit.generate`. A local model directory is matched to a registered example by basename; add `--task IE2I` when one checkpoint has both T2I and editing examples. `cache-dit-serve` is the equivalent console entry point. The HTTP listener opens only after model loading, Ray worker initialization, warmup, and any SVDQ few-shot quantization have completed.
@@ -33,7 +32,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
 
 # MiniMax-H3 T2VA on one GPU
 CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
-  MiniMaxAI/MiniMax-H3 --adaln-host-residency --port 8000
+  MiniMaxAI/MiniMax-H3 --offload-config adaln_host --port 8000
 
 # MiniMax-H3 on four GPUs (install ffpa-attn for FP4 attention)
 CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve \
@@ -42,7 +41,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve \
   --cache-config 'DBCache' \
   --quantize-config 'float8_per_row' \
   --attn-config 'FFPA,bits=4' \
-  --compile --port 8000
+  --compile-config 'transformer' --port 8000
 ```
 
 Common server flags:
@@ -58,7 +57,6 @@ Common server flags:
 | `--ray-address` | None | Existing Ray cluster address |
 | `--ray-runtime-env` | None | JSON object forwarded to `ray.init` |
 | `--ray-transfer-backend` | `auto` | `auto`, `save_pretrained`, `from_pretrained`, or `object_store` |
-| `--ray-use-compile` | False | Compile transformer modules in Ray workers |
 
 ## OpenAI-compatible API
 
@@ -120,8 +118,8 @@ OpenAI SDK 2.6.1 restricts typed `Video` responses to Sora model ids and four So
 
 The driver is a normal uvicorn process; model ranks are Ray actors managed only by `cache_dit.ray`. Inference calls are serialized with an `asyncio.Lock`; CPU encoding can overlap the next inference. Client disconnects do not cancel an in-flight Ray call; the server waits for it to finish before accepting the next request.
 
-Supported: DBCache/calibrators, transformer quantization, attention backends, Ulysses/Ring/TP, TE-P/VAE-P/ControlNet-P, transformer and component compilation, SVDQ few-shot including its own layerwise offload, and AdaLN host residency/online plans. Component parallelism must be written with an active degree greater than one, for example `--parallel-config 'tp=2,text=true'`; a modifier by itself is rejected instead of silently doing nothing. Each worker defers component placement to its AdaLN helper after cache/parallelism/quantization/compile instead of moving the full pipeline first. AdaLN cannot be combined with SVDQ few-shot layerwise offload because that quantization controller must own initial placement.
+Supported: DBCache/calibrators, transformer and primary text-encoder quantization, attention backends, Ulysses/Ring/TP, TE-P/VAE-P/ControlNet-P, transformer and component compilation, generic pipeline CPU/sequential/layerwise offload, VAE tiling/slicing, SVDQ few-shot including its own layerwise offload, and AdaLN host residency/online plans. Component parallelism must be written with an active degree greater than one, for example `--parallel-config 'tp=2,text=true'`; a modifier by itself is rejected instead of silently doing nothing. Each worker applies offload after cache/parallelism, quantization, compile and VAE extras instead of moving the full pipeline first. AdaLN cannot be combined with SVDQ few-shot layerwise offload because that quantization controller must own initial placement.
 
-Rejected at startup: CUDA Graph, full-graph compile, forced dynamic compile, max-autotune, disabling repeated-block compile, device-map balance, generic pipeline CPU offload, VAE tiling/slicing, profiler/memory tracking, and text-encoder quantization. By default, each Ray worker creates a generator on its local CUDA device, matching `cache_dit.generate`; `--generator-device cpu` explicitly selects CPU sampling instead. The driver transports only the seed and device policy, not a CUDA generator object. Per-request cache/quantization/parallelism changes, request-level LoRA, multi-model routing, multi-replica scaling, and multi-node operation are outside this version. Per-request cache summaries are not available because cache statistics live in the workers.
+Rejected at startup: CUDA Graph, full-graph compile, forced dynamic compile for transformer/text/controlnet, max-autotune, disabling repeated-block compile, device-map balance, profiler/memory tracking, and VAE tiling/slicing together with VAE parallelism. A VAE-only `dynamic=true` is supported because it is forwarded to the VAE decoder/encoder without affecting the transformer. By default, each Ray worker creates a generator on its local CUDA device, matching `cache_dit.generate`; `--sampling-config 'generator_device=cpu'` explicitly selects CPU sampling instead. The driver transports only the seed and device policy, not a CUDA generator object. Per-request cache/quantization/parallelism changes, request-level LoRA, multi-model routing, multi-replica scaling, and multi-node operation are outside this version. Per-request cache summaries are not available because cache statistics live in the workers.
 
 Generated images and `videos/*.mp4` files are kept in `--output-dir`. On shutdown, uvicorn cancels queued video jobs, waits for active inference, closes the Ray engine and kills remaining actors after a bounded wait. No TLS, tenant isolation, rate limiting, or persistent output database is provided; use a reverse proxy if those are required.

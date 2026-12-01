@@ -99,7 +99,7 @@ user-invocable: true
 - **固定 seed**（默认 0），同配置重复跑必须先得到逐比特一致，才谈跨配置比较。
 - **`cached_steps > 0` + executed steps** 两列必给，否则"零缓存"也能全绿。
 - **`max_cached_steps=0` → 逐比特**回归用例，每个新预测器/策略都要有。
-- **与 `--compile` 组合 run-to-run 不收敛**，只能报区间，不能与其他行共用同一 `rdt` 工作点。
+- **与 `--compile-config 'transformer'` 组合 run-to-run 不收敛**，只能报区间，不能与其他行共用同一 `rdt` 工作点。
 - **不许跨模型搬参照物**：不同模型/分辨率/指标各是各的尺。
 
 ## 7. 找候选论文（外部索引）

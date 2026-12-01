@@ -7,7 +7,7 @@ Before benchmarking a new model's cache-dit optimizations (cache / CP / TP / qua
 compute decides which optimizations can possibly pay off:
 
 - `fp8-per-row` / `svdq` quantization only accelerates **GEMM** (the `nn.Linear` calls).
-- `--compile` fuses elementwise ops and (marginally) improves GEMM scheduling; it **never
+- `--compile-config 'transformer'` fuses elementwise ops and (marginally) improves GEMM scheduling; it **never
   rewrites the attention kernel**.
 - Context parallelism and cache are the only levers that shrink the **attention** share
   (CP splits the O(S^2) work across ranks, cache skips whole steps).
@@ -97,7 +97,7 @@ Readings from this table:
 
 - GEMM-only quantization (fp8/svdq) at 1.08-1.09x **matches the 10% GEMM share
   ceiling** — integration was never the problem.
-- `--compile` at 1.02x matches the ~0.3% elementwise share it can fuse.
+- `--compile-config 'transformer'` at 1.02x matches the ~0.3% elementwise share it can fuse.
 - `ffpa_fp8` is the accuracy-preserving single-GPU winner (2.14x @ 41.6 dB); `ffpa_fp4`
   trades ~9 dB for another 0.3x; `ffpa_fp4 + cache` stacks to 4.12x with no extra
   accuracy loss on top of fp4.

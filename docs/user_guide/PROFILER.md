@@ -22,10 +22,10 @@ Make sure `cache_dit` is importable, then run:
 python3 -m cache_dit.generate list
 
 # A short inference produces a small Torch trace.
-python3 -m cache_dit.generate flux --profile --steps 3 --warmup 1 --repeat 1
+python3 -m cache_dit.generate flux --profile --sampling-config 'steps=3' --warmup 1 --repeat 1
 
 # Choose the Torch output directory and filename prefix.
-python3 -m cache_dit.generate flux --profile --steps 3 --warmup 1 --repeat 1 \
+python3 -m cache_dit.generate flux --profile --sampling-config 'steps=3' --warmup 1 --repeat 1 \
     --profile-dir /tmp/cache_dit_profiles --profile-name flux_test
 ```
 
@@ -33,7 +33,7 @@ The CLI preserves the original order: load, optimize, warm up, then run the form
 The generate CLI uses one profiler context around all formal `--repeat` iterations; initialization
 and warmup are outside collection. The standalone runner instead creates one context per repeat.
 
-Reducing `--steps` is convenient for a quick trace. To inspect caching or compiled execution at
+Reducing the sampling step count is convenient for a quick trace. To inspect caching or compiled execution at
 the original step count, keep the full inference and select a smaller window as shown in the
 [standalone MiniMax-H3 example](https://github.com/vipshop/cache-dit/blob/main/bench/profile/README.md#minimax-h3-with-cache-and-compile).
 
@@ -67,7 +67,7 @@ separately. All declared devices are synchronized at its boundaries.
 The [MiniMax-H3 bench factory](https://github.com/vipshop/cache-dit/blob/main/bench/profile/model/minimax_h3.py) provides complete step boundaries
 for `minimax_h3`, `minimax_h3_fl2va` and `minimax_h3_ref2va`, including both scheduler updates and
 progress. Select it explicitly in the standalone runner. MiniMax-H3 uses the requested
-number of sigma grid points and performs one fewer logical step: `--steps 50` produces steps 0–48.
+number of sigma grid points and performs one fewer logical step: `steps=50` in `--sampling-config` produces steps 0–48.
 
 Other pipelines need explicit [`profile_steps()` integration](#python-requests-and-loop-boundaries)
 for numeric ranges; whole-request `all` collection remains available. A normally completed numeric
@@ -80,7 +80,7 @@ The generate CLI uses Torch. Use `--profile-activities` to select host events,
 accelerator events and optional memory recording:
 
 ```bash
-python3 -m cache_dit.generate flux --profile --steps 3 --warmup 1 --repeat 1 \
+python3 -m cache_dit.generate flux --profile --sampling-config 'steps=3' --warmup 1 --repeat 1 \
     --profile-activities CPU GPU MEM
 ```
 
@@ -292,7 +292,7 @@ balanced loading. Profiling does not scan the model for devices.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate flux \
- --parallel-params 'tp=2' --profile --profile-name flux_tp --steps 3 --warmup 1 --repeat 1
+ --parallel-params 'tp=2' --profile --profile-name flux_tp --sampling-config 'steps=3' --warmup 1 --repeat 1
 ```
 
 Each rank exports one `loopall-window0` trace for this request, distinguished by its rank, PID and

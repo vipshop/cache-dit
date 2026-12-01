@@ -169,7 +169,7 @@ bash tools/build_fast.sh install -e . --no-build-isolation --no-deps
 - **nsys kernel-only median/mean**：kernel 性能主指标；报告实例数、min/max 和稳态 warmup。
 - **CUDA Event op-level**：包含分配、清零和 launch 的 Python 算子调用成本，不能替代 kernel-only。
 - **NCU duration**：受 replay、时钟和 profiler 影响，只用于优化前后归因，不作为交付性能。
-- **FLUX e2e**：固定模型、prompt、seed、分辨率、steps 和 `--compile`，至少多次重复；同时做图像检查和 PSNR。
+- **FLUX e2e**：固定模型、prompt、seed、分辨率、steps 和 `--compile-config 'transformer'`，至少多次重复；同时做图像检查和 PSNR。
 
 不要把冷启动首轮离群值当成稳定收益，也不要用单 GEMM 收益推断 e2e 收益。
 
@@ -236,7 +236,7 @@ FLUX 验收使用同一 seed 对比默认 native、显式 cute 和 BF16 baseline
 - persistent 在当前 hybrid 上按 ffpa grid-stride + epilogue_done 重测：94 tests通过，但12格慢3.0%–6.7%；light producer 288T 与 warpgroup 协议不兼容（setmaxnreg死锁/去后STACK264、慢150%–198%）；Non-WS 256T 慢1.6%–4.3%。均已回退。
 - LoRA-first + 首K tile A/SFA 预取已保留：≤4K rank32/64/128 受益1%–2.6%，8K rank128/64 受益，16K rank32/64 回退约1.4%；长序列建议 native。wait 内移和 BK64/S3 无收益，未保留。
 - 16K 已增加 `kLoRAFirst=false` 的 main-first 专用实例：local load/store sectors 归零，16K 相对 LoRA-first 快1.5%，2/4/8K在±0.5%内。剩余差距仍是 long_scoreboard/sleeping；下一步全 G2R 专用 kernel 或更大 tile/more-warp 结构，统一数据见 §17/§19/§21/§22。
-- FLUX e2e（GPU4、1024²、28 steps、`--compile`、单次）native 6.06s / cute 6.19s / BF16 base 16.99s，即 2.80x/2.74x 于 base，cute/native=1.021。**SVDQ 路径出图不可复现**：同配置两次运行仅 34–36dB，与 native↔cute 的 33.9dB 同量级，故 e2e PSNR 不能判别 native/cute 数值差异，只能判别量化与否；kernel 等价性看 parity 用例。见 §24。
+- FLUX e2e（GPU4、1024²、28 steps、`--compile-config 'transformer'`、单次）native 6.06s / cute 6.19s / BF16 base 16.99s，即 2.80x/2.74x 于 base，cute/native=1.021。**SVDQ 路径出图不可复现**：同配置两次运行仅 34–36dB，与 native↔cute 的 33.9dB 同量级，故 e2e PSNR 不能判别 native/cute 数值差异，只能判别量化与否；kernel 等价性看 parity 用例。见 §24。
 - **PRO 6000（SM120）四方对比**（native / cute+native D / cute+row_major D / FlashInfer cute-dsl）：`cute`+`row_major` D 在 kernel-only 15 格里 14 格最快（相对 native −0.5%~−10.3%），e2e 在 rank≤64 的 8/8 格最优（−3.7%~−12.6%）；rank128 时 CuTe producer 退化 22%–45%，e2e 应回退 `cute`+native D 或 native；FlashInfer cute-dsl 在 ≤8K 慢 5%–33%，只在 16K rank32 快 1.9%。数据与 dispatch 规则见 §25，未经 PRO 5000/H800 复测前不要写成默认。
 - **PRO 5000 rank128 专项（2026-11-09）**：统一 `W4A4QuantizeKernel` 后，rank32 多数快 2%–16%、rank64 16K快14%/8K持平但2K–4K慢5%–6%、rank128 16K持平但2K/4K/8K慢10%–14.5%、长K慢16%。保留：rank128 D双缓冲shared归约、小M rank split2、movmatrix B装载、按M的warp/buffer分派。已证伪：16-row CTA、16-warp分组、强制2CTA、B/A swizzle、rank64 split4。完整矩阵与阈值理由见 references/svdq-nvfp4-cute.md §26，未完成全格≤1.00。split-K chunk=1 对 rank64/128 的 ≤8K 序列再快 2%–4%，长K/16K 保留 chunk=2。固定 dispatch 已落地：rank32 M≤8192、rank64 M≤2048、rank128 M≤8192 走 split-K，其余 fused；当前 rank64 2K/4K 仍 1.057/1.042–1.049，4K 最优为 4w/4buf/split2，见 §27/§28。
 - `quantize` 占 e2e 的 14%–31%，且随 rank 上升；只用 kernel-only 的数字会高估收益。两套 producer 只能吃各自的权重/平滑张量（`row_major` 用 `_cute_proj_down`/`_cute_smooth`，`native` 用 fragment-packed 的 `proj_down`/`smooth_factor`），混用是静默数值损坏。
@@ -272,7 +272,7 @@ FLUX 验收使用同一 seed 对比默认 native、显式 cute 和 BF16 baseline
 
 INT4 侧的同类 A/B 是 op 级脚本另测的（同一台机器，M=4096/n=12288/k=3072：`write_dense` 开/关 5742 / 5800 µs）：INT4 native 的 GEMM 比 NVFP4 慢约 25×，所以同样 43 µs 在那里只有 0.8%，落在噪声里 —— "去掉 dense 只省显存不省时间"这个说法**只对 INT4 成立**，NVFP4 上它是实测的 4.4%。`fused_gelu_proj` 不受影响（它必须返回 dense 激活，保持默认 `True`）。
 
-**e2e 上别把量化收益算成融合收益**（2026-11-17 实测，FLUX 1024²/28 步）：base 17.08s → unfused SVDQ 8.07s（**2.1×，全部来自量化**）→ fused 7.84s（融合只再快 **3.1%**）；`--compile` 档 6.00s → 5.90s（**2.0%**，inductor 已经把 GELU/量化链融掉了）。Qwen21 8 步：3.56s → 2.03s → 1.94s（+4.4%）。任何"fused 带来 2× 提速"的说法都是把两件事混在一起。
+**e2e 上别把量化收益算成融合收益**（2026-11-17 实测，FLUX 1024²/28 步）：base 17.08s → unfused SVDQ 8.07s（**2.1×，全部来自量化**）→ fused 7.84s（融合只再快 **3.1%**）；`--compile-config 'transformer'` 档 6.00s → 5.90s（**2.0%**，inductor 已经把 GELU/量化链融掉了）。Qwen21 8 步：3.56s → 2.03s → 1.94s（+4.4%）。任何"fused 带来 2× 提速"的说法都是把两件事混在一起。
 
 **回归口径**：`test_fused_gelu_mlp_matches_the_unfused_two_step[int4|nvfp4]` 是 fused 路径的**首个执行覆盖**，同时验证 rel-L2 < 5e-3 / cosine > 0.999 与"flag 真的传下去了"（spy `fused.svdq_gemm_w4a4`）。注意 `fused_gelu_mlp` 的第二个 GEMM 走 `linear.py` 的 import，spy 只能拦到 2 次调用。
 

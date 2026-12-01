@@ -1,6 +1,7 @@
 # Examples for Cache-DiT
 
 Minimal `cache_dit.generate` commands for the bundled examples. Single-GPU first, then multi-GPU.
+Full generate/serve/convert options: [CLI Reference](user_guide/CLI.md).
 
 ## Installation
 
@@ -23,14 +24,14 @@ python3 -m cache_dit.generate \
   --calibrator-config 'taylorseer,order=1' \
   --quantize-config 'float8_per_row' \
   --attn-config 'native' \
-  --compile
+  --compile-config 'transformer'
 ```
 
 This is the full single-card stack: DBCache + TaylorSeer + FP8 + native attention + compile. Drop the
 optimization flags for a plain baseline; use the `flux` example name with `FLUX_DIR` instead of the
 repo id if preferred; add `--save-path` to control the output name.
 
-Common overrides: `--model-path`, `--prompt`, `--steps`, `--height`, `--width`, `--seed`,
+Common overrides: `--model-path`, `--prompt`, `--sampling-config 'height=1024,width=1024,steps=28,seed=0'`,
 `--save-path`. A model directory or repo id can stand in for the example name; add `--task T2I` when
 the checkpoint serves several tasks.
 
@@ -52,7 +53,7 @@ CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate \
   --calibrator-config 'taylorseer,order=1' \
   --quantize-config 'float8_per_row' \
   --attn-config 'native' \
-  --compile
+  --compile-config 'transformer'
 ```
 
 This is the full two-card stack: Ulysses 2 + FP8 communication quantization + DBCache + TaylorSeer +
@@ -78,7 +79,7 @@ Start a text-to-image server in one terminal:
 CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
   black-forest-labs/FLUX.1-dev \
   --cache-config 'DBCache,rdt=0.12' \
-  --compile
+  --compile-config 'transformer'
 ```
 
 A distributed server uses the same endpoint after all Ray workers and warmups are ready. This is the
@@ -94,7 +95,7 @@ CUDA_VISIBLE_DEVICES=4,5,6,7 python3 -m cache_dit.serve \
   --calibrator-config 'taylorseer,order=1' \
   --quantize-config 'float8_per_row' \
   --attn-config 'FFPA,bits=8' \
-  --compile \
+  --compile-config 'transformer,vae' \
   --port 8002
 ```
 
@@ -187,7 +188,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
 
 # MiniMax-H3 T2VA, one GPU
 CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve \
-  MiniMaxAI/MiniMax-H3 --adaln-host-residency --port 8000
+  MiniMaxAI/MiniMax-H3 --offload-config adaln_host --port 8000
 
 # MiniMax-H3 T2VA, four GPUs: TP2 + Ulysses2 + TE-P + VAE-P + FP8 GEMM + FP4 attn + cache + compile
 CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve \
@@ -196,7 +197,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve \
   --cache-config 'DBCache' \
   --quantize-config 'float8_per_row' \
   --attn-config 'FFPA,bits=4' \
-  --compile --port 8000
+  --compile-config 'transformer' --port 8000
 ```
 
 Create, poll and download with the raw-response client, or call the same endpoints with curl:

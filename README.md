@@ -43,20 +43,21 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLU
   --calibrator-config 'taylorseer,order=1' \
   --quantize-config 'float8_per_row' \
   --attn-config 'FFPA,bits=8' \
-  --compile
+  --compile-config 'transformer'
 ```
 
 <p align="justify">To serve a model through the OpenAI-compatible API, use <b><i>cache_dit.serve</i></b>. The MiniMax-H3 command below is the validated four-GPU full recipe for T2VA:</p>
 
 ```bash
-# TP2 + Ulysses2 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️107s).
+# TP2 + Ulysses2 + TE/VAE-P + Cache + SVDQ NVFP4 + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️89.3s).
 CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve MiniMaxAI/MiniMax-H3 \
   --parallel-config 'ulysses=2,tp=2,ulysses_anything=true,text=true,vae=true' \
   --quant-communicate-config 'bits=6' \
   --cache-config 'DBCache,rdt=0.12' \
-  --quantize-config 'float8_per_row' \
+  --quantize-config 'svdq_nvfp4_r32_dq' \
   --attn-config 'FFPA,bits=4' \
-  --compile --port 8000
+  --compile-config 'transformer' \
+  --port 8000
 ```
 
 <p align="justify">Call the OpenAI-compatible videos endpoint with a prompt; size, frames, and sampling use the server defaults:</p>

@@ -625,12 +625,12 @@ class 重构后按“scale 融合 -> 地址复用”顺序验证，均保持 94 
 
 ## 24. FLUX e2e：native/cute 出图与计时（2026-11-06）
 
-口径：GPU4、`torch 2.11.0+cu130`、`FLUX.1-dev`、1024x1024、28 steps、seed 0、`--compile`，`python -m cache_dit.generate flux`，每个配置单次运行。命令：
+口径：GPU4、`torch 2.11.0+cu130`、`FLUX.1-dev`、1024x1024、28 steps、seed 0、`--compile-config 'transformer'`，`python -m cache_dit.generate flux`，每个配置单次运行。命令：
 
 ```bash
 export FLUX_DIR="<flux-dir>"
-python -m cache_dit.generate flux --compile --quantize-params quant_type=svdq_nvfp4_r32_dq --save-path native.png
-python -m cache_dit.generate flux --compile --quantize-params quant_type=svdq_nvfp4_r32_dq \
+python -m cache_dit.generate flux --compile-config 'transformer' --quantize-params quant_type=svdq_nvfp4_r32_dq --save-path native.png
+python -m cache_dit.generate flux --compile-config 'transformer' --quantize-params quant_type=svdq_nvfp4_r32_dq \
   --svdq-params runtime_kernel=cute --save-path cute.png
 python -m cache_dit.generate flux --save-path base.png
 ```

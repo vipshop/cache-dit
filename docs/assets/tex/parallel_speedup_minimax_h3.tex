@@ -21,30 +21,41 @@
 
 \begin{document}
 \begin{tikzpicture}[x=1cm, y=1cm]
-  \path[use as bounding box] (-1.97,-0.02) rectangle (15.32,2.08);
-  \fill[bg, rounded corners=0.30cm] (-1.95,0) rectangle (15.30,2.06);
+  \path[use as bounding box] (-1.97,-0.02) rectangle (16.25,2.08);
+  \fill[bg, rounded corners=0.30cm] (-1.95,0) rectangle (16.22,2.06);
 
   \draw[axisline, line width=0.6pt] (0,1.95) -- (0,0.24);
 
   \fill[bargrey] (0,1.45) rectangle (14.080,1.78);
-  \fill[barblue] (0,0.70) rectangle (1.474674,1.03);
+  \fill[barblue!55] (0,0.94) rectangle (1.455914,1.27);
+  \fill[barblue] (0,0.94) rectangle (1.364114,1.27);
+  \fill[barblue!55] (0,0.43) rectangle (1.313556,0.76);
+  \fill[barblue] (0,0.43) rectangle (1.223538,0.76);
 
   \node[anchor=east, text=ink] at (-0.32,1.615) {\fontsize{8.6}{9}\selectfont\bfseries 1 GPU};
-  \node[anchor=east, text=muted] at (-0.32,1.34) {\fontsize{6.2}{7}\selectfont AdaLN offload};
+  \node[anchor=east, text=muted] at (-0.32,1.34) {\fontsize{6.2}{7}\selectfont AdaLN};
 
-  \node[anchor=east, text=accent] at (-0.32,0.865) {\fontsize{8.6}{9}\selectfont\bfseries 4 GPUs};
-  \node[anchor=east, text=muted] at (-0.32,0.59) {\fontsize{6.2}{7}\selectfont Full recipe};
+  \node[anchor=east, text=accent] at (-0.32,1.105) {\fontsize{8.6}{9}\selectfont\bfseries 4 GPUs};
+  \node[anchor=east, text=muted] at (-0.32,0.85) {\fontsize{6.2}{7}\selectfont FP8};
 
-  \node[anchor=east, text=ink, inner sep=0pt] at (14.020,1.615) {\fontsize{9}{9}\selectfont\bfseries 1027.63\,\textcolor{muted}{\mdseries\fontsize{6.2}{7}\selectfont s}};
-  \node[anchor=west, text=accent, inner sep=0pt] at (1.644674,1.15) {\fontsize{9}{9}\selectfont\bfseries 107.63\,\textcolor{accent!70}{\mdseries\fontsize{6.2}{7}\selectfont s}};
+  \node[anchor=east, text=accent] at (-0.32,0.595) {\fontsize{8.6}{9}\selectfont\bfseries 4 GPUs};
+  \node[anchor=east, text=muted] at (-0.32,0.34) {\fontsize{6.2}{7}\selectfont NVFP4};
+
+  \node[anchor=east, text=ink, inner sep=0pt] at (15.95,1.615) {\fontsize{9}{9}\selectfont\bfseries 1027.63\,\textcolor{muted}{\mdseries\fontsize{6.2}{7}\selectfont s}};
+  \node[anchor=west, text=accent, inner sep=0pt] at (1.60,1.105) {\fontsize{9}{9}\selectfont\bfseries 106.26\,\textcolor{accent!70}{\mdseries\fontsize{6.2}{7}\selectfont s}};
+  \node[anchor=west, text=accent!80, inner sep=0pt] at (1.60,1.33) {\fontsize{5.8}{7}\selectfont FP6 99.56\,s};
+  \node[anchor=west, text=accent, inner sep=0pt] at (1.53,0.595) {\fontsize{9}{9}\selectfont\bfseries 95.87\,\textcolor{accent!70}{\mdseries\fontsize{6.2}{7}\selectfont s}};
+  \node[anchor=west, text=accent!80, inner sep=0pt] at (1.53,0.82) {\fontsize{5.8}{7}\selectfont FP6 89.30\,s};
 
   \draw[ink, line width=0.55pt, -{Stealth[length=2.4mm, width=1.9mm]}]
-    (14.08,1.42) .. controls (13.35,0.98) and (8.60,0.78) .. (1.62,0.84);
-  \node[text=ink, inner sep=0pt] at (8.72,1.16) {\fontsize{7.2}{8}\selectfont 89.5\% lower latency};
+    (14.08,1.42) .. controls (13.35,0.92) and (8.60,0.58) .. (2.58,0.60);
+  \node[text=ink, inner sep=0pt] at (8.72,1.16) {\fontsize{7.2}{8}\selectfont 90.7\% lower latency};
+  \node[anchor=west, text=accent, inner sep=0pt] at (4.10,0.95) {\fontsize{6.0}{7}\selectfont bar total = no FP6; dark = FP6};
 
-  \node[anchor=south east, text=accent, inner sep=0pt] at (15.02,0.52) {\fontsize{15}{15}\selectfont\bfseries 9.55×};
-  \node[anchor=east, text=muted, inner sep=0pt] at (15.02,0.17) {\fontsize{6.2}{7}\selectfont full recipe vs.\ 1 GPU};
+  \node[anchor=south east, text=accent, inner sep=0pt] at (15.95,0.60) {\fontsize{15}{15}\selectfont\bfseries 10.72×};
+  \node[anchor=east, text=accent!80, inner sep=0pt] at (15.95,0.34) {\fontsize{6.2}{7}\selectfont 11.51× with FP6};
+  \node[anchor=east, text=muted, inner sep=0pt] at (15.95,0.14) {\fontsize{6.2}{7}\selectfont no-FP6 total vs.\ 1 GPU};
 
-  \node[text=muted, inner sep=0pt] at (6.675,0.17) {\fontsize{6.2}{7}\selectfont {\fontsize{7.2}{8}\selectfont\textcolor{accent}{\bfseries MiniMax-H3}} \textperiodcentered\ 50 steps \textperiodcentered\ 1344×768 \textperiodcentered\ 124 frames @ 24 fps \textperiodcentered\ NVIDIA PRO 5000 (PCIe, no NVLink)};
+  \node[text=muted, inner sep=0pt] at (7.135,0.14) {\fontsize{6.2}{7}\selectfont {\fontsize{7.2}{8}\selectfont\textcolor{accent}{\bfseries MiniMax-H3}} \textperiodcentered\ 50 steps \textperiodcentered\ 1344×768 \textperiodcentered\ 124 frames @ 24 fps \textperiodcentered\ NVIDIA PRO 5000 (PCIe, no NVLink)};
 \end{tikzpicture}
 \end{document}
