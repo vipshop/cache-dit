@@ -47,31 +47,31 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLU
   --calibrator-config 'taylorseer,order=1' \
   --quantize-config 'float8_per_row' \
   --attn-config 'FFPA,bits=8' \
-  --compile
+  --compile-config 'transformer'
 ```
 
 <p align="justify">The CLI starts both workers itself (<code>--launcher auto</code>), so no external <code>torchrun</code> is needed. Drop <code>--parallel-config</code> and <code>--quant-communicate-config</code> for the single-GPU stack, and use <code>CUDA_VISIBLE_DEVICES=0,1</code> when the two cards are the first in the box. <code>python3 -m cache_dit.generate list</code> prints every bundled example.</p>
 
-<p align="justify">To serve a model through the OpenAI-compatible API, use <code>cache_dit.serve</code>. The MiniMax-H3 command below is the validated four-GPU full recipe for T2VA:</p>
+<p align="justify">To serve a model through the OpenAI-compatible API, use <code>cache_dit.serve</code>. The MiniMax-H3 command below is the validated eight-GPU full recipe for T2VA:</p>
 
 ```bash
-# TP2 + Ulysses2 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️107s).
-CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.serve MiniMaxAI/MiniMax-H3 \
-  --parallel-config 'ulysses=2,tp=2,ulysses_anything=true,text=true,vae=true' \
+# TP2 + Ulysses4 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️53s).
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.serve MiniMaxAI/MiniMax-H3 \
+  --parallel-config 'ulysses=4,tp=2,ulysses_anything=true,text=true,vae=true' \
   --quant-communicate-config 'bits=6' \
   --cache-config 'DBCache,rdt=0.12' \
   --quantize-config 'float8_per_row' \
   --attn-config 'FFPA,bits=4' \
-  --compile --port 8000
+  --compile-config 'transformer' --port 8000
 ```
 
 <p align="justify">Call the OpenAI-compatible videos endpoint with a prompt; size, frame count, and sampling use the server defaults:</p>
 
 ```bash
-curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut walks across the lunar surface."}'
+curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut crosses the lunar surface as the camera pushes in towards the crater rim, dust drifting in the low gravity, earthrise on the horizon, cinematic."}'
 ```
 
-<p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">Quick Examples</a>. The source build and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
+<p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">Quick Examples</a>. The complete generate/serve/convert option reference is 📘<a href="user_guide/CLI.md">CLI Reference</a>. The source build and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
 
 <div align="center">
   <p> <h2>🚀Quick Start: Cache, Parallelism and Quantization</h2> </p>

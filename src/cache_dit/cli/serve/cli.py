@@ -40,7 +40,6 @@ def add_serve_args(parser) -> None:
     choices=("auto", "save_pretrained", "from_pretrained", "object_store"),
     default="auto",
   )
-  parser.add_argument("--ray-use-compile", action="store_true", default=False)
 
 
 def get_serve_args() -> argparse.Namespace:

@@ -652,30 +652,19 @@ def test_svdq_dq_skips_calibrator_registration(monkeypatch) -> None:
 def test_generic_module_offload_cli_is_mutually_exclusive_with_diffusers_offload() -> None:
   parser = get_args(parse=False)
 
-  with pytest.raises(SystemExit):
-    parser.parse_args(["--cpu-offload", "--module-layerwise-cpu-offload"])
+  for invalid in ("layerwise,cpu_offload", "sequential_cpu_offload,layerwise"):
+    with pytest.raises((SystemExit, ValueError)):
+      maybe_postprocess_args(parser.parse_args(["--offload-config", invalid]))
 
-  with pytest.raises(SystemExit):
-    parser.parse_args(["--sequential-cpu-offload", "--module-layerwise-cpu-offload"])
-
-  args = maybe_postprocess_args(parser.parse_args(["--module-layerwise-cpu-offload"]))
+  args = maybe_postprocess_args(parser.parse_args(["--offload-config", "layerwise"]))
   assert args.module_layerwise_cpu_offload is True
 
   args = maybe_postprocess_args(
     parser.parse_args([
-      "--module-layerwise-cpu-offload",
-      "--layerwise-async-transfer",
-      "--layerwise-transfer-buckets",
-      "2",
-      "--layerwise-prefetch-limit",
-      "--layerwise-max-copy-streams",
-      "1",
-      "--layerwise-max-inflight-prefetch-bytes",
-      "4096",
-      "--layerwise-persistent-buckets",
-      "1",
-      "--layerwise-persistent-bins",
-      "2",
+      "--offload-config",
+      "layerwise,async_transfer=true,transfer_buckets=2,prefetch_limit=true,"
+      "max_copy_streams=1,max_inflight_prefetch_bytes=4096,persistent_buckets=1,"
+      "persistent_bins=2",
     ]))
   assert args.module_layerwise_cpu_offload is True
   assert args.layerwise_async_transfer is True
@@ -688,30 +677,12 @@ def test_generic_module_offload_cli_is_mutually_exclusive_with_diffusers_offload
 
   args = maybe_postprocess_args(
     parser.parse_args([
-      "--module-layerwise-cpu-offload",
-      "--layerwise-async-transfer",
-      "--layerwise-transfer-buckets",
-      "2",
-      "--layerwise-prefetch-limit",
-      "--layerwise-max-copy-streams",
-      "1",
-      "--layerwise-max-inflight-prefetch-bytes",
-      "4096",
-      "--layerwise-persistent-buckets",
-      "1",
-      "--layerwise-persistent-bins",
-      "2",
-      "--layerwise-text-transfer-buckets",
-      "5",
-      "--no-layerwise-text-prefetch-limit",
-      "--layerwise-text-max-copy-streams",
-      "3",
-      "--layerwise-text-max-inflight-prefetch-bytes",
-      "2GiB",
-      "--layerwise-text-persistent-buckets",
-      "4",
-      "--layerwise-text-persistent-bins",
-      "3",
+      "--offload-config",
+      "layerwise,async_transfer=true,transfer_buckets=2,prefetch_limit=true,"
+      "max_copy_streams=1,max_inflight_prefetch_bytes=4096,persistent_buckets=1,"
+      "persistent_bins=2,text_transfer_buckets=5,text_prefetch_limit=false,"
+      "text_max_copy_streams=3,text_max_inflight_prefetch_bytes=2GiB,"
+      "text_persistent_buckets=4,text_persistent_bins=3",
     ]))
   assert args.layerwise_text_async_transfer is None
   assert args.layerwise_text_transfer_buckets == 5
@@ -759,8 +730,8 @@ def test_layerwise_max_inflight_prefetch_bytes_cli_accepts_gib_suffix() -> None:
 
   args = maybe_postprocess_args(
     parser.parse_args([
-      "--layerwise-max-inflight-prefetch-bytes",
-      "4GiB",
+      "--offload-config",
+      "layerwise,max_inflight_prefetch_bytes=4GiB",
     ]))
   assert args.layerwise_max_inflight_prefetch_bytes == 4 * 1024 ** 3
 
@@ -824,16 +795,18 @@ def test_generic_module_offload_uses_text_specific_layerwise_overrides(
   )
   captured: dict[str, dict[str, object]] = {}
 
-  monkeypatch.setattr("cache_dit.cli.offload.get_rank_device", lambda: (0, torch.device("cuda", 0)))
-  monkeypatch.setattr("cache_dit.cli.offload.remove_layerwise_offload", lambda _module: 0)
-  monkeypatch.setattr("cache_dit.cli.offload._find_offload_related_hf_hook", lambda _module: None)
+  monkeypatch.setattr("cache_dit.offload.components.get_rank_device", lambda:
+                      (0, torch.device("cuda", 0)))
+  monkeypatch.setattr("cache_dit.offload.components.remove_layerwise_offload", lambda _module: 0)
+  monkeypatch.setattr("cache_dit.offload.components._find_offload_related_hf_hook",
+                      lambda _module: None)
 
   def _capture_handle(module: nn.Module, **kwargs):
     module_name = next(name for name, candidate in vars(pipe).items() if candidate is module)
     captured[module_name] = kwargs
     return SimpleNamespace(remove=lambda **_kwargs: None)
 
-  monkeypatch.setattr("cache_dit.cli.offload.layerwise_cpu_offload", _capture_handle)
+  monkeypatch.setattr("cache_dit.offload.components.layerwise_cpu_offload", _capture_handle)
 
   assert maybe_generic_module_offload(args, pipe) is True
   assert captured["transformer"]["async_transfer"] is True
@@ -950,8 +923,8 @@ def test_svdq_dq_cli_layerwise_offload_forces_quantized_layers_back_to_cpu() -> 
     parser.parse_args([
       "--quantize-params",
       "quant_type=svdq_int4_r32_dq",
-      "--svdq-params",
-      "layerwise_offload=true",
+      "--offload-config",
+      "svdq",
     ]))
 
   holder = SimpleNamespace(transformer=model)
@@ -1573,7 +1546,10 @@ def test_svdq_dq_few_shot_extra_relax_strategies_scale_monotonically(strategy: s
   "extra",
   [
     ["--svdq-params", "smooth_strategy=few_shot,few_shot_steps=1,few_shot_auto_compile=true"],
-    ["--svdq-params", "smooth_strategy=few_shot,few_shot_steps=1", "--compile"],
+    [
+      "--svdq-params", "smooth_strategy=few_shot,few_shot_steps=1", "--compile-config",
+      "transformer"
+    ],
   ],
 )
 def test_svdq_dq_few_shot_deferred_compile_executes_once(
@@ -1637,11 +1613,14 @@ def test_svdq_dq_few_shot_layerwise_offload_defers_full_pipeline_move_until_afte
       "--quantize-params",
       "quant_type=svdq_int4_r32_dq",
       "--svdq-params",
-      "smooth_strategy=few_shot,few_shot_steps=1,layerwise_offload=true",
+      "smooth_strategy=few_shot,few_shot_steps=1",
+      "--offload-config",
+      "svdq",
     ]))
 
   move_calls: list[torch.device] = []
   holder = SimpleNamespace(transformer=model)
+  holder.pipe = holder
   holder.to = lambda device: move_calls.append(torch.device(device))
 
   maybe_apply_optimization(args, holder)
@@ -1673,63 +1652,6 @@ def test_svdq_dq_few_shot_layerwise_offload_defers_full_pipeline_move_until_afte
   assert move_calls[0].type == "cuda"
   assert not hasattr(holder, "_svdq_move_to_device_after_forward")
   assert not hasattr(holder.transformer, "_svdq_runtime_layerwise_offload_handle")
-
-
-def test_svdq_dq_few_shot_falls_back_to_deferred_pipeline_move_on_failure() -> None:
-  dtype = runtime_dtype()
-  model = make_toy_model(
-    embed_dim=128,
-    num_heads=4,
-    seed=84,
-    device="cpu",
-    dtype=dtype,
-  )
-  parser = get_args(parse=False)
-  args = maybe_postprocess_args(
-    parser.parse_args([
-      "--quantize-params",
-      "quant_type=svdq_int4_r32_dq",
-      "--svdq-params",
-      "smooth_strategy=few_shot,few_shot_steps=1,offload_quantized_layers_to_cpu=true",
-    ]))
-
-  move_calls: list[torch.device] = []
-  move_attempts = 0
-  holder = SimpleNamespace(transformer=model)
-
-  holder.to = lambda _device: None
-
-  maybe_apply_optimization(args, holder)
-
-  def _move_pipe(device: torch.device | str) -> None:
-    nonlocal move_attempts
-    move_attempts += 1
-    resolved_device = torch.device(device)
-    if move_attempts == 1:
-      raise RuntimeError("simulate immediate move failure")
-    move_calls.append(resolved_device)
-
-  holder.to = _move_pipe
-
-  eval_inputs = make_token_batch(
-    batch_size=2,
-    seq_len=12,
-    width=128,
-    seed=85,
-    device="cpu",
-    dtype=dtype,
-  )
-  with torch.inference_mode():
-    output = holder.transformer(eval_inputs)
-
-  assert torch.isfinite(output).all()
-  assert hasattr(holder, "_svdq_move_to_device_after_forward")
-  assert move_calls == []
-
-  assert maybe_finalize_deferred_svdq_pipe_move(holder)
-  assert len(move_calls) == 1
-  assert move_calls[0].type == "cuda"
-  assert not hasattr(holder, "_svdq_move_to_device_after_forward")
 
 
 def test_svdq_dq_few_shot_without_layerwise_offload_moves_pipe_to_cuda_eagerly() -> None:
@@ -1787,10 +1709,8 @@ def test_generic_module_offload_applies_to_non_diffusers_transformer_holder() ->
   parser = get_args(parse=False)
   args = maybe_postprocess_args(
     parser.parse_args([
-      "--module-layerwise-cpu-offload",
-      "--layerwise-async-transfer",
-      "--layerwise-transfer-buckets",
-      "2",
+      "--offload-config",
+      "layerwise,async_transfer=true,transfer_buckets=2",
     ]))
 
   move_calls: list[torch.device] = []

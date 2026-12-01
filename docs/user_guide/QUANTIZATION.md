@@ -31,19 +31,21 @@ Quantization is a powerful technique to reduce the memory footprint and computat
 
 ### Command Line
 
-The `cache_dit.generate` CLI takes two `key=value` lists; any `--quantize-params` key other than `text_encoder` turns on transformer quantization:
+The `cache_dit.generate` CLI uses `--quantize-config`; the first bare entry selects the transformer type
+and a `text:` component prefix selects the primary text encoder. A `vae:` component is rejected because
+VAE quantization is not available:
 
 | Option | Meaning |
 |:---|:---|
-| `--quantize-params "k=v,k=v"` | Generic options: `quant_type` (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback`, `exclude_layers` (`+`-separated), `text_encoder` (a text encoder type, or `true` to reuse `quant_type`; quantizes only the text encoder when it is the only key), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. |
-| `--svdq-params "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, ...). The layerwise keys inherit `--layerwise-*` when omitted. |
+| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback`, `exclude_layers` (`+`-separated), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. |
+| `--svdq-config "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, ...). Layerwise enable, placement and transfer options belong to `--offload-config 'svdq,...'`. |
 
 ```bash
-python3 -m cache_dit.generate flux --quantize-params quant_type=float8_per_row --compile
-python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_nvfp4_r64_dq \
-  --svdq-params smooth_strategy=few_shot --compile
+python3 -m cache_dit.generate flux --quantize-config 'float8_per_row' --compile-config 'transformer'
+python3 -m cache_dit.generate flux --quantize-config 'svdq_nvfp4_r64_dq' \
+  --svdq-config 'smooth_strategy=few_shot' --compile-config 'transformer'
 python3 -m cache_dit.generate flux \
-  --quantize-params quant_type=float8_per_row,backend=cache_dit,exclude_layers=adaln_proj+norm_out
+  --quantize-config 'float8_per_row,backend=cache_dit,exclude_layers=adaln_proj+norm_out'
 ```
 
 ## Quantization Backends
@@ -69,7 +71,7 @@ cache_dit.quantize(
 
 ```bash
 python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
-  --quantize-params quant_type=float8_per_row,backend=cache_dit --compile
+  --quantize-params quant_type=float8_per_row,backend=cache_dit --compile-config 'transformer'
 ```
 
 The native backend keeps the exact TorchAO granularity semantics: `float8_per_row` means per-token activations and per-output-channel weights (per-col of the mathematical `B`), `float8_per_tensor` uses one scale for the whole tensor, and `float8_per_block` uses activation blocks of `(1, 128)` and weight blocks of `(128, 128)` with a rescale after every 128 K elements. The low-level `fp8_gemm` accepts `use_native`; leave it enabled for the default CUTLASS path, or disable it to compare per-row/per-tensor against `torch._scaled_mm`.
@@ -216,7 +218,7 @@ cache_dit.quantize(
 
 ```bash
 python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
-  --quantize-params quant_type=nvfp4,backend=cache_dit --compile
+  --quantize-params quant_type=nvfp4,backend=cache_dit --compile-config 'transformer'
 ```
 
 The cache-dit path provides online NVFP4 W4A4 inference: each weight is
@@ -259,7 +261,7 @@ cache_dit.quantize(pipe.transformer, config)
 
 ```bash
 python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
-  --quantize-params quant_type=nvfp4,backend=cache_dit,fp4_fused_mlp=true --compile
+  --quantize-params quant_type=nvfp4,backend=cache_dit,fp4_fused_mlp=true --compile-config 'transformer'
 ```
 
 The supported structures match native FP8: standard diffusers FeedForward with
@@ -286,7 +288,7 @@ unavailable or broken, and where NVFP4's Blackwell-class tensor cores do not
 exist. Weights are packed once at load time; activations stay in the model dtype
 and every layer dequantizes its 4-bit payload and calls `F.linear`, so the
 runtime cost is one bandwidth-bound dequant pass over the (4x smaller) packed
-weights. `--compile` fuses that pass into the GEMM and keeps the memory
+weights. `--compile-config 'transformer'` fuses that pass into the GEMM and keeps the memory
 footprint at the packed size.
 
 ```python
@@ -301,7 +303,7 @@ cache_dit.quantize(
 
 ```bash
 python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
-  --quantize-params quant_type=mxfp4_weight_only --compile
+  --quantize-params quant_type=mxfp4_weight_only --compile-config 'transformer'
 ```
 
 Requirements and limits:
@@ -333,9 +335,9 @@ RTX PRO 5000 72GB, identical initial noise for every run):
 | Configuration | Latency | Peak memory | PSNR vs bf16 | SSIM vs bf16 |
 |:---|:---|:---|:---|:---|
 | bf16 eager | 16.99 s | 33.82 GiB | - | - |
-| bf16 + `--compile` | 14.88 s | 33.82 GiB | 27.11 (compile floor) | 0.9620 |
+| bf16 + `--compile-config 'transformer'` | 14.88 s | 33.82 GiB | 27.11 (compile floor) | 0.9620 |
 | `mxfp4_weight_only` eager | 36.39 s | **17.75 GiB** | 16.25 | 0.7710 |
-| `mxfp4_weight_only` + `--compile` | 15.38 s | **17.75 GiB** | 16.01 | 0.7610 |
+| `mxfp4_weight_only` + `--compile-config 'transformer'` | 15.38 s | **17.75 GiB** | 16.01 | 0.7610 |
 
 Read the two floors together with the numbers: repeating one configuration is
 bit-identical (PSNR = inf), while `torch.compile` alone already moves the bf16
@@ -409,7 +411,7 @@ For examples, without fp8 per-tensor fallback, the cache-dit will auto skip the 
 ```bash
 # w/o fp8 per-tensor fallback, quantize 88 layers, skip 56 layers, performance downgrade.
 CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate flux2_klein_9b_kv_edit \
- --parallel-params 'tp=2' --compile --quantize-params \
+ --parallel-params 'tp=2' --compile-config 'transformer' --quantize-params \
  quant_type=float8_per_row,verbose=true,per_tensor_fallback=false
 ```
 
@@ -435,7 +437,7 @@ With fp8 per-tensor fallback enabled, those layers that do not support float8 pe
 ```bash
 # w/ fp8 per-tensor fallback enabled, quantize 144 layers, skip 0 layer, better performance.
 CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate flux2_klein_9b_kv_edit \
- --parallel-params 'tp=2' --compile --quantize-params quant_type=float8_per_row,verbose=true
+ --parallel-params 'tp=2' --compile-config 'transformer' --quantize-params quant_type=float8_per_row,verbose=true
 ```
 ```bash
 # Default, enabled fp8 per-tensor fallback
@@ -480,7 +482,7 @@ cache_dit.enable_cache(
     },
   ),
 )
-# python3 -m cache_dit.generate flux2_klein_9b_kv_edit --config quantize_plan.yaml --compile
+# For the CLI, express the same plan as a launch `quantize` section or use the Python API above.
 ```
 Then, the output summary will show the quantization type for each layer, and users can verify the quantization plan is applied correctly.
 
@@ -608,7 +610,7 @@ The current implementation requires Blackwell or newer GPUs (SM100+) and skips L
 
 ```bash
 python3 -m cache_dit.generate flux --quantize-params quant_type=nvfp4
-python3 -m cache_dit.generate flux --quantize-params quant_type=nvfp4 --compile
+python3 -m cache_dit.generate flux --quantize-params quant_type=nvfp4 --compile-config 'transformer'
 python3 -m cache_dit.generate flux --quantize-params quant_type=nvfp4_weight_only
 ```
 
@@ -1188,7 +1190,7 @@ Unlike the PTQ workflow, SVDQ dynamic quantization is <span style="color:green;"
 
 At the backend-config level, this means DQ currently supports <span style="color:#c77dff;">identity</span> by default, experimental <span style="color:#c77dff;">weight</span> / <span style="color:#c77dff;">weight_inv</span> heuristics, and the runtime-activated <span style="color:#c77dff;">few_shot</span> mode as explicit opt-ins. In the CLI, this is controlled by <span style="color:#c77dff;">--svdq-params smooth_strategy=...</span>, whose default value is <span style="color:#c77dff;">identity</span>. PTQ keeps the activation-derived strategy and serialized checkpoint workflow. We will support more smooth strategies in the future, and this separation makes it easier to add those as opt-in extensions without redefining the meaning of existing `_dq` quant types.
 
-The CLI also exposes <span style="color:#c77dff;">--svdq-params calibrate_precision=...</span> for the SVDQ decomposition math. For DQ, the default remains <span style="color:#c77dff;">low</span> to preserve the shipped fast path, but users can now explicitly select <span style="color:#c77dff;">medium</span> or <span style="color:#c77dff;">high</span> when they want a different accuracy / quantization-time trade-off. The few-shot CLI also exposes the <span style="color:#c77dff;">few_shot_steps</span>, <span style="color:#c77dff;">few_shot_relax_factor</span>, <span style="color:#c77dff;">few_shot_relax_top_ratio</span>, <span style="color:#c77dff;">few_shot_relax_strategy</span>, and <span style="color:#c77dff;">few_shot_auto_compile</span> keys of <span style="color:#c77dff;">--svdq-params</span>. In the shared helper flow, top-level <span style="color:#c77dff;">--compile</span> is treated as a compatibility alias for few-shot runs, while <span style="color:#c77dff;">few_shot_auto_compile=true</span> is the precise switch that means "compile only after runtime quantization completes". The parser also accepts <span style="color:#c77dff;">top_q4</span> as an alias of <span style="color:#c77dff;">top</span>, but <span style="color:#c77dff;">fixed</span>, <span style="color:#c77dff;">top</span>, <span style="color:#c77dff;">auto</span>, <span style="color:#c77dff;">stable_auto</span>, <span style="color:#c77dff;">power</span>, <span style="color:#c77dff;">log</span>, and <span style="color:#c77dff;">rank</span> are the canonical strategy names.
+The CLI also exposes <span style="color:#c77dff;">--svdq-params calibrate_precision=...</span> for the SVDQ decomposition math. For DQ, the default remains <span style="color:#c77dff;">low</span> to preserve the shipped fast path, but users can now explicitly select <span style="color:#c77dff;">medium</span> or <span style="color:#c77dff;">high</span> when they want a different accuracy / quantization-time trade-off. The few-shot CLI also exposes the <span style="color:#c77dff;">few_shot_steps</span>, <span style="color:#c77dff;">few_shot_relax_factor</span>, <span style="color:#c77dff;">few_shot_relax_top_ratio</span>, <span style="color:#c77dff;">few_shot_relax_strategy</span>, and <span style="color:#c77dff;">few_shot_auto_compile</span> keys of <span style="color:#c77dff;">--svdq-params</span>. In the shared helper flow, top-level <span style="color:#c77dff;">--compile-config 'transformer'</span> is treated as a compatibility alias for few-shot runs, while <span style="color:#c77dff;">few_shot_auto_compile=true</span> is the precise switch that means "compile only after runtime quantization completes". The parser also accepts <span style="color:#c77dff;">top_q4</span> as an alias of <span style="color:#c77dff;">top</span>, but <span style="color:#c77dff;">fixed</span>, <span style="color:#c77dff;">top</span>, <span style="color:#c77dff;">auto</span>, <span style="color:#c77dff;">stable_auto</span>, <span style="color:#c77dff;">power</span>, <span style="color:#c77dff;">log</span>, and <span style="color:#c77dff;">rank</span> are the canonical strategy names.
 
 ## SVDQuant packed W1A4 / W2A4 / W3A4
 
@@ -1335,7 +1337,7 @@ At the same rank, `runtime_activations` is identical between W4A4 and W1/W2/W3, 
 
 ### Compile performance
 
-Same-seed FLUX.1-dev, 1024², 28 steps, `--compile`; the table reports steady-state inference time (warmup excluded), speedup over BF16 compile, and persistent transformer-weight memory on one RTX PRO 5000 72GB. W2 uses three stages; W3/W4 use the standard two-stage codec. Memory covers the 494 quantized block linears: packed code, FP8/BF16 scales, three-stage exponents, BF16 LoRA and smooth factors with the runtime's padded geometry; it excludes activations, the transient expansion workspace, and biases.
+Same-seed FLUX.1-dev, 1024², 28 steps, `--compile-config 'transformer'`; the table reports steady-state inference time (warmup excluded), speedup over BF16 compile, and persistent transformer-weight memory on one RTX PRO 5000 72GB. W2 uses three stages; W3/W4 use the standard two-stage codec. Memory covers the 494 quantized block linears: packed code, FP8/BF16 scales, three-stage exponents, BF16 LoRA and smooth factors with the runtime's padded geometry; it excludes activations, the transient expansion workspace, and biases.
 
 | Configuration | Persistent weight memory | Inference | Speedup vs BF16 compile |
 |---|---:|---:|---:|
@@ -1355,7 +1357,9 @@ W2A4 with three stages removes the low-bit blur at ranks 32/64 and reaches W3A4-
 
 #### Qwen-Image-2.1-Turbo at 2048²
 
-The same six configurations on Qwen-Image-2.1-Turbo, 2048², fixed 8 steps, seed 0, `--compile`, and `--vae-tiling` (required at this resolution to keep VAE decode within 72 GB):
+The same six configurations on Qwen-Image-2.1-Turbo, 2048², fixed 8 steps, seed 0,
+`--compile-config 'transformer'`, and
+`--extra-config vae_tiling=true` (required at this resolution to keep VAE decode within 72 GB):
 
 | Configuration | Persistent weight memory | Inference | Speedup vs BF16 |
 |---|---:|---:|---:|
@@ -1515,9 +1519,9 @@ The generate CLI exposes both selectors through <span style="color:#c77dff;">--s
 
 ```bash
 python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_int4_r64_dq \
-  --svdq-params runtime_kernel=native --compile
+  --svdq-params runtime_kernel=native --compile-config 'transformer'
 python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_nvfp4_r32_dq \
-  --svdq-params runtime_kernel=cute,lora_layout=row_major --compile
+  --svdq-params runtime_kernel=cute,lora_layout=row_major --compile-config 'transformer'
 # FlashInfer comparison runtimes (optional dependency, never the default).
 # Bare `flashinfer` == `flashinfer+cutlass-sm120` (ranks 32/64, SM120 only).
 python3 -m cache_dit.generate flux --quantize-params quant_type=svdq_nvfp4_r32_dq \
@@ -1551,7 +1555,7 @@ The `flashinfer` runtimes run FlashInfer's own NVFP4 SVDQuant chain (`nvfp4_quan
 - The checkpoint is unchanged: FlashInfer's pack is derived once at load time from the native pack (`qweight` nibbles are unpacked to row-major E2M1, and the per-output-channel `wcscales` is folded into the per-block FP8 scale). Nothing extra is serialized.
 - That fold re-encodes one FP8 block scale, so the layer output differs from `native`/`cute` by a small but measurable amount (about `rel_l2 = 1e-1` at rank 32 with random weights); the LoRA branch stays exact. Treat these runtimes as timing baselines, not as evidence about FlashInfer's numerical behavior on its own pack. A block whose folded scale falls below the E4M3 subnormal range rounds to zero and is dropped; the load path logs how many blocks that affects.
 - The per-forward activation global scale is a safe upper bound, `448 * 6 / (max|x| * max|smooth|)`, instead of an exact `amax(x * smooth)`: it costs one fused reduction instead of a full smoothing pass (~61% cheaper) and can only shrink the FP8 block scales, never overflow them. It moves the layer `rel_l2` against `native` by about +1%.
-- They require NVFP4 + BF16, `rank > 0` and `rank % 32 == 0`, and they are rejected in combination with `fused_mlp`, `layerwise_offload`, and tensor parallelism. The call is excluded from `torch.compile` graphs, so `--compile` does not capture it.
+- They require NVFP4 + BF16, `rank > 0` and `rank % 32 == 0`, and they are rejected in combination with `fused_mlp`, `layerwise_offload`, and tensor parallelism. The call is excluded from `torch.compile` graphs, so `--compile-config 'transformer'` does not capture it.
 - Asking for a rank the CUTLASS chain does not cover is an error, not a fallback: use `flashinfer+cute-dsl` for ranks 96/128 or on SM121.
 
 ### Performance comparison (native vs cute vs FlashInfer)

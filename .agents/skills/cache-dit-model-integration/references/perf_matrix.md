@@ -47,22 +47,22 @@ Rules:
 | | Configuration | tag | flags | expected outcome |
 |---|---|---|---|---|
 | [ ] | single-GPU bf16 reference | `U1_C0_Q0_NONE_a` / `_b` | – | the reference itself; run it **twice** for the determinism baseline (§2) |
-| [ ] | single-GPU + compile | `U1_C1_Q0_NONE` | `--compile` | ≈30 dB (bf16 is not bit-exact under compile) |
+| [ ] | single-GPU + compile | `U1_C1_Q0_NONE` | `--compile-config 'transformer'` | ≈30 dB (bf16 is not bit-exact under compile) |
 | [ ] | cache, default threshold | `U1_C0_Q0_DB` | `--cache-params 'type=DBCache'` | hits > 0 on a 30+ step model; record the real `_R` value |
 | [ ] | cache, raised threshold | `U1_C0_Q0_DB_HI` | `--cache-params rdt=<hi>` | required when the default caches 0 steps (distilled models) |
-| [ ] | cache raised + compile | `U1_C1_Q0_DB_HI` | `--cache-params rdt=<hi> --compile` | fastest cache entry |
-| [ ] | single-GPU fp8 + compile | `U1_C1_FP8_NONE` | `--compile --quantize-params quant_type=float8_per_row` | ~26 dB |
-| [ ] | single-GPU W4A4 + compile | `U1_C1_W4A4_NONE` | `--compile --quantize-params quant_type=svdq_nvfp4_r64_dq --svdq-params smooth_strategy=few_shot` (sm_89 → `svdq_int4_r64_dq`) | ~23 dB; add `--quantize-params exclude_layers=` if a gate layer has `min(in, out) < rank` |
-| [ ] | layerwise offload (sync) | `U1_C0_Q0_OFF` | `--layerwise-offload` | **PSNR inf** (bit-exact) |
-| [ ] | layerwise offload + async | `U1_C0_Q0_OFFA` | `--layerwise-offload --layerwise-async-transfer` | inf, and faster than the sync row |
-| [ ] | offload + compile | `U1_C1_Q0_OFF` | `--layerwise-offload --compile` | compile-tier drift (≈32 dB), **not** inf |
-| [ ] | offload + async + compile | `U1_C1_Q0_OFFA` | `--layerwise-offload --layerwise-async-transfer --compile` | fastest offload entry |
+| [ ] | cache raised + compile | `U1_C1_Q0_DB_HI` | `--cache-params rdt=<hi> --compile-config 'transformer'` | fastest cache entry |
+| [ ] | single-GPU fp8 + compile | `U1_C1_FP8_NONE` | `--compile-config 'transformer' --quantize-params quant_type=float8_per_row` | ~26 dB |
+| [ ] | single-GPU W4A4 + compile | `U1_C1_W4A4_NONE` | `--compile-config 'transformer' --quantize-params quant_type=svdq_nvfp4_r64_dq --svdq-params smooth_strategy=few_shot` (sm_89 → `svdq_int4_r64_dq`) | ~23 dB; add `--quantize-params exclude_layers=` if a gate layer has `min(in, out) < rank` |
+| [ ] | layerwise offload (sync) | `U1_C0_Q0_OFF` | `--offload-config 'layerwise'` | **PSNR inf** (bit-exact) |
+| [ ] | layerwise offload + async | `U1_C0_Q0_OFFA` | `--offload-config 'layerwise,async_transfer=true'` | inf, and faster than the sync row |
+| [ ] | offload + compile | `U1_C1_Q0_OFF` | `--offload-config 'layerwise' --compile-config 'transformer'` | compile-tier drift (≈32 dB), **not** inf |
+| [ ] | offload + async + compile | `U1_C1_Q0_OFFA` | `--offload-config 'layerwise,async_transfer=true' --compile-config 'transformer'` | fastest offload entry |
 | [ ] | TP2 | `TP2_C0_Q0_NONE` | `--parallel-params 'tp=2'` | ≈30 dB; usually a *memory* win, not a latency win |
-| [ ] | TP2 + compile | `TP2_C1_Q0_NONE` | `--parallel-params 'tp=2' --compile` | |
+| [ ] | TP2 + compile | `TP2_C1_Q0_NONE` | `--parallel-params 'tp=2' --compile-config 'transformer'` | |
 | [ ] | CP2 | `U2_C0_Q0_NONE` | `--parallel-params 'ulysses=2'` | ≈30 dB; the real latency lever |
-| [ ] | CP2 + compile | `U2_C1_Q0_NONE` | `--parallel-params 'ulysses=2' --compile` | |
-| [ ] | CP2 + fp8 + compile | `U2_C1_FP8_NONE` | `--parallel-params 'ulysses=2' --compile --quantize-params quant_type=float8_per_row` | |
-| [ ] | CP2 + W4A4 + compile | `U2_C1_W4A4_NONE` | `--parallel-params 'ulysses=2' --compile --quantize-params quant_type=svdq_nvfp4_r64_dq --svdq-params smooth_strategy=few_shot` | |
+| [ ] | CP2 + compile | `U2_C1_Q0_NONE` | `--parallel-params 'ulysses=2' --compile-config 'transformer'` | |
+| [ ] | CP2 + fp8 + compile | `U2_C1_FP8_NONE` | `--parallel-params 'ulysses=2' --compile-config 'transformer' --quantize-params quant_type=float8_per_row` | |
+| [ ] | CP2 + W4A4 + compile | `U2_C1_W4A4_NONE` | `--parallel-params 'ulysses=2' --compile-config 'transformer' --quantize-params quant_type=svdq_nvfp4_r64_dq --svdq-params smooth_strategy=few_shot` | |
 | [ ] | TE-P (run-only) | `TP2_C0_Q0_TEP` | `--parallel-params 'tp=2,text=true' ` | runs, ≈30 dB |
 | [ ] | VAE-P (run-only) | `TP2_C0_Q0_VAEP` | `--parallel-params 'tp=2,vae=true' ` | runs, ≈30 dB |
 
@@ -81,28 +81,28 @@ Rules:
 | | Configuration | tag | flags |
 |---|---|---|---|
 | [ ] | TP4 | `TP4_C0_Q0_NONE` | `--parallel-params 'tp=4'` |
-| [ ] | TP4 + compile | `TP4_C1_Q0_NONE` | `--parallel-params 'tp=4' --compile` |
+| [ ] | TP4 + compile | `TP4_C1_Q0_NONE` | `--parallel-params 'tp=4' --compile-config 'transformer'` |
 | [ ] | CP4 | `U4_C0_Q0_NONE` | `--parallel-params 'ulysses=4'` |
-| [ ] | CP4 + compile | `U4_C1_Q0_NONE` | `--parallel-params 'ulysses=4' --compile` |
+| [ ] | CP4 + compile | `U4_C1_Q0_NONE` | `--parallel-params 'ulysses=4' --compile-config 'transformer'` |
 | [ ] | CP4 + cache | `U4_C0_Q0_DB` | `--parallel-params 'ulysses=4' --cache-params 'type=DBCache'` |
 | [ ] | **TP2 + CP2 (Ulysses)** | `U2T2_C0_Q0_NONE` | `--parallel-params 'ulysses=2,tp=2'` |
-| [ ] | TP2 + CP2 + compile | `U2T2_C1_Q0_NONE` | `--parallel-params 'ulysses=2,tp=2' --compile` |
-| [ ] | TP2 + CP2 + fp8 + compile | `U2T2_C1_FP8_NONE` | `--parallel-params 'ulysses=2,tp=2' --compile --quantize-params quant_type=float8_per_row` |
+| [ ] | TP2 + CP2 + compile | `U2T2_C1_Q0_NONE` | `--parallel-params 'ulysses=2,tp=2' --compile-config 'transformer'` |
+| [ ] | TP2 + CP2 + fp8 + compile | `U2T2_C1_FP8_NONE` | `--parallel-params 'ulysses=2,tp=2' --compile-config 'transformer' --quantize-params quant_type=float8_per_row` |
 
 ### Tier C checklist (8 GPUs, on request)
 
 | | Configuration | tag | flags |
 |---|---|---|---|
 | [ ] | TP8 | `TP8_C0_Q0_NONE` | `--parallel-params 'tp=8'` |
-| [ ] | TP8 + compile | `TP8_C1_Q0_NONE` | `--parallel-params 'tp=8' --compile` |
+| [ ] | TP8 + compile | `TP8_C1_Q0_NONE` | `--parallel-params 'tp=8' --compile-config 'transformer'` |
 | [ ] | CP8 | `U8_C0_Q0_NONE` | `--parallel-params 'ulysses=8'` |
-| [ ] | CP8 + compile | `U8_C1_Q0_NONE` | `--parallel-params 'ulysses=8' --compile` |
+| [ ] | CP8 + compile | `U8_C1_Q0_NONE` | `--parallel-params 'ulysses=8' --compile-config 'transformer'` |
 | [ ] | CP8 + cache | `U8_C0_Q0_DB` | `--parallel-params 'ulysses=8' --cache-params 'type=DBCache'` |
 | [ ] | **TP2 + CP4** | `U4T2_C0_Q0_NONE` | `--parallel-params 'ulysses=4,tp=2'` |
-| [ ] | TP2 + CP4 + compile | `U4T2_C1_Q0_NONE` | `--parallel-params 'ulysses=4,tp=2' --compile` |
+| [ ] | TP2 + CP4 + compile | `U4T2_C1_Q0_NONE` | `--parallel-params 'ulysses=4,tp=2' --compile-config 'transformer'` |
 | [ ] | **TP4 + CP2** | `T4U2_C0_Q0_NONE` | `--parallel-params 'tp=4,ulysses=2'` |
-| [ ] | TP4 + CP2 + compile | `T4U2_C1_Q0_NONE` | `--parallel-params 'tp=4,ulysses=2' --compile` |
-| [ ] | TP2 + CP4 + fp8 + compile | `U4T2_C1_FP8_NONE` | `--parallel-params 'ulysses=4,tp=2' --compile --quantize-params quant_type=float8_per_row` |
+| [ ] | TP4 + CP2 + compile | `T4U2_C1_Q0_NONE` | `--parallel-params 'tp=4,ulysses=2' --compile-config 'transformer'` |
+| [ ] | TP2 + CP4 + fp8 + compile | `U4T2_C1_FP8_NONE` | `--parallel-params 'ulysses=4,tp=2' --compile-config 'transformer' --quantize-params quant_type=float8_per_row` |
 | [ ] | optional: USP+TP | `U2R2T2_C0_Q0_NONE` | `--parallel-params 'ulysses=2,ring=2,tp=2'` (8 ranks only) |
 
 ## 2. Fixed conditions — every row must share them
@@ -138,19 +138,20 @@ transformers, joint video+audio where the AdaLN tables alone can be a third of t
   clip). The reference defines the workload; changing it silently invalidates every gate and every
   comparison against previously published tables. Keep the workload and change the *memory strategy
   of the reference row only*.
-- `--module-layerwise-cpu-offload` (alias `--layerwise-offload`) is the general answer: it streams the
+- `--offload-config 'layerwise'` is the general answer: it streams the
   transformer block by block from pinned host memory. The reference row then reads "single-GPU bf16 +
   layerwise offload" and every other row is compared against **that** row's artifact. Its per-block
   host-to-device copy makes it slower than a resident run, so the speedup column is now relative to an
   offloaded baseline — the caption has to say so, otherwise the table reads as if offload were free.
-- `--adaln-host-residency` is the better first attempt for this class of model: it keeps the
+- `--offload-config adaln_host` is the better first attempt for this class of model: it keeps the
   attention/FFN weights resident and streams **only** the `adaln_proj` modulation tables from a
   pinned host mirror (text encoder on the full layerwise path). MiniMax-H3 is the reference case —
   24 GiB of its 62 GiB are AdaLN tables, so streaming just those is far less traffic than moving the
-  whole transformer every step. Constraints: mutually exclusive with `--cpu-offload` /
-  `--sequential-cpu-offload` / `--module-layerwise-cpu-offload`, rejected with `--device-map-balance`,
-  and `--compile-full-graph` / `--cuda-graph` are rejected while the tables actually stream (each
-  per-block copy is a graph break, so `--compile` still works but pays a smaller speedup).
+  whole transformer every step. Constraints: mutually exclusive with the
+  `--offload-config cpu_offload` / `sequential_cpu_offload` / `layerwise` modes; rejected with
+  `--offload-config device_map`; and the `full_graph=true` / `cuda_graph=true` compile options are
+  rejected while the tables actually stream (each
+  per-block copy is a graph break, so `--compile-config 'transformer'` still works but pays a smaller speedup).
 - Under transformer quantization (`--quantize-params` with a transformer key) or `--parallel-params tp=2` the AdaLN tables are **not** streamed (quantized weights fit;
   a sharded table is a DTensor the host mirror cannot rebind per tensor) — only the text encoder
   streams, so the flag composes with those runs but then buys no transformer memory.
@@ -235,7 +236,7 @@ run() {                                  # run <tag> [extra args...]
   if [ "$NPROC" -gt 1 ]; then
     launcher=(torchrun --nproc_per_node=$NPROC -m)
   fi
-  "${launcher[@]}" cache_dit.generate "$MODEL" --seed "$SEED" \
+  "${launcher[@]}" cache_dit.generate "$MODEL" --sampling-config "seed=$SEED" \
     --warmup 2 --repeat 2 --track-memory --summary \
     --save-path "$out" "$@" > ".tmp/$TASK/$tag.log" 2>&1
   printf '%s %s %s\n' "$tag" \
@@ -256,27 +257,27 @@ Tier A:
 ```bash
 run U1_C0_Q0_NONE_a                                           # reference, run 1
 run U1_C0_Q0_NONE_b                                           # reference, run 2 (determinism, §2)
-run U1_C1_Q0_NONE            --compile
+run U1_C1_Q0_NONE            --compile-config 'transformer'
 run U1_C0_Q0_DB --cache-params 'type=DBCache' # read the effective _R from the tag
 run U1_C0_Q0_DB_HI --cache-params 'type=DBCache,rdt=0.20' # distilled models need the raised one
-run U1_C1_Q0_DB_HI --cache-params 'type=DBCache,rdt=0.20' --compile
-run U1_C1_FP8_NONE --compile --quantize-params quant_type=float8_per_row
-run U1_C1_W4A4_NONE --compile --quantize-params quant_type=svdq_nvfp4_r64_dq --svdq-params smooth_strategy=few_shot
-run U1_C0_Q0_OFF             --layerwise-offload
-run U1_C0_Q0_OFFA            --layerwise-offload --layerwise-async-transfer
-run U1_C1_Q0_OFF             --layerwise-offload --compile
-run U1_C1_Q0_OFFA            --layerwise-offload --layerwise-async-transfer --compile
+run U1_C1_Q0_DB_HI --cache-params 'type=DBCache,rdt=0.20' --compile-config 'transformer'
+run U1_C1_FP8_NONE --compile-config 'transformer' --quantize-params quant_type=float8_per_row
+run U1_C1_W4A4_NONE --compile-config 'transformer' --quantize-params quant_type=svdq_nvfp4_r64_dq --svdq-params smooth_strategy=few_shot
+run U1_C0_Q0_OFF             --offload-config 'layerwise'
+run U1_C0_Q0_OFFA            --offload-config 'layerwise,async_transfer=true'
+run U1_C1_Q0_OFF             --offload-config 'layerwise' --compile-config 'transformer'
+run U1_C1_Q0_OFFA            --offload-config 'layerwise,async_transfer=true' --compile-config 'transformer'
 # attention-dominated models only (§1 note):
-# run A1_C1_Q0_ATTN8         --compile --attn-params type=ffpa_fp8
+# run A1_C1_Q0_ATTN8         --compile-config 'transformer' --attn-params type=ffpa_fp8
 
 export CUDA_VISIBLE_DEVICES=4,5
 NPROC=2
 run TP2_C0_Q0_NONE --parallel-params 'tp=2'
-run TP2_C1_Q0_NONE --parallel-params 'tp=2' --compile
+run TP2_C1_Q0_NONE --parallel-params 'tp=2' --compile-config 'transformer'
 run U2_C0_Q0_NONE --parallel-params 'ulysses=2'
-run U2_C1_Q0_NONE --parallel-params 'ulysses=2' --compile
-run U2_C1_FP8_NONE --parallel-params 'ulysses=2' --compile --quantize-params quant_type=float8_per_row
-run U2_C1_W4A4_NONE --parallel-params 'ulysses=2' --compile --quantize-params quant_type=svdq_nvfp4_r64_dq --svdq-params smooth_strategy=few_shot
+run U2_C1_Q0_NONE --parallel-params 'ulysses=2' --compile-config 'transformer'
+run U2_C1_FP8_NONE --parallel-params 'ulysses=2' --compile-config 'transformer' --quantize-params quant_type=float8_per_row
+run U2_C1_W4A4_NONE --parallel-params 'ulysses=2' --compile-config 'transformer' --quantize-params quant_type=svdq_nvfp4_r64_dq --svdq-params smooth_strategy=few_shot
 run TP2_C0_Q0_TEP --parallel-params 'tp=2,text=true' # run-only
 run TP2_C0_Q0_VAEP --parallel-params 'tp=2,vae=true' # run-only
 ```
@@ -289,7 +290,7 @@ Notes on the quantization flags:
   supported rank 32` on a `Linear` whose `min(in, out) < rank`. DFR needs
   `--quantize-params exclude_layers=to_gate_logits`; any model with a similar `heads`-sized gate needs its
   own exclusion list. This is per-model, so it cannot be baked into the template.
-- `fp8_per_row` only pays off together with `--compile`; measuring it eager is a wasted row.
+- `fp8_per_row` only pays off together with `--compile-config 'transformer'`; measuring it eager is a wasted row.
 - sm_89 cards (L20/L40S) → `svdq_int4_r64_dq`; sm_120 (RTX PRO 5000) → `svdq_nvfp4_r64_dq`.
 
 Tier B (4 GPUs):
@@ -298,13 +299,13 @@ Tier B (4 GPUs):
 export CUDA_VISIBLE_DEVICES=0,1,2,3     # use the block the user assigned
 NPROC=4
 run TP4_C0_Q0_NONE --parallel-params 'tp=4'
-run TP4_C1_Q0_NONE --parallel-params 'tp=4' --compile
+run TP4_C1_Q0_NONE --parallel-params 'tp=4' --compile-config 'transformer'
 run U4_C0_Q0_NONE --parallel-params 'ulysses=4'
-run U4_C1_Q0_NONE --parallel-params 'ulysses=4' --compile
+run U4_C1_Q0_NONE --parallel-params 'ulysses=4' --compile-config 'transformer'
 run U4_C0_Q0_DB --parallel-params 'ulysses=4' --cache-params 'type=DBCache'
 run U2T2_C0_Q0_NONE --parallel-params 'ulysses=2,tp=2'
-run U2T2_C1_Q0_NONE --parallel-params 'ulysses=2,tp=2' --compile
-run U2T2_C1_FP8_NONE --parallel-params 'ulysses=2,tp=2' --compile --quantize-params quant_type=float8_per_row
+run U2T2_C1_Q0_NONE --parallel-params 'ulysses=2,tp=2' --compile-config 'transformer'
+run U2T2_C1_FP8_NONE --parallel-params 'ulysses=2,tp=2' --compile-config 'transformer' --quantize-params quant_type=float8_per_row
 ```
 
 Tier C (8 GPUs):
@@ -313,15 +314,15 @@ Tier C (8 GPUs):
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 NPROC=8
 run TP8_C0_Q0_NONE --parallel-params 'tp=8'
-run TP8_C1_Q0_NONE --parallel-params 'tp=8' --compile
+run TP8_C1_Q0_NONE --parallel-params 'tp=8' --compile-config 'transformer'
 run U8_C0_Q0_NONE --parallel-params 'ulysses=8'
-run U8_C1_Q0_NONE --parallel-params 'ulysses=8' --compile
+run U8_C1_Q0_NONE --parallel-params 'ulysses=8' --compile-config 'transformer'
 run U8_C0_Q0_DB --parallel-params 'ulysses=8' --cache-params 'type=DBCache'
 run U4T2_C0_Q0_NONE --parallel-params 'ulysses=4,tp=2' # TP2 + CP4
-run U4T2_C1_Q0_NONE --parallel-params 'ulysses=4,tp=2' --compile
+run U4T2_C1_Q0_NONE --parallel-params 'ulysses=4,tp=2' --compile-config 'transformer'
 run T4U2_C0_Q0_NONE --parallel-params 'tp=4,ulysses=2' # TP4 + CP2
-run T4U2_C1_Q0_NONE --parallel-params 'tp=4,ulysses=2' --compile
-run U4T2_C1_FP8_NONE --parallel-params 'ulysses=4,tp=2' --compile --quantize-params quant_type=float8_per_row
+run T4U2_C1_Q0_NONE --parallel-params 'tp=4,ulysses=2' --compile-config 'transformer'
+run U4T2_C1_FP8_NONE --parallel-params 'ulysses=4,tp=2' --compile-config 'transformer' --quantize-params quant_type=float8_per_row
 run U2R2T2_C0_Q0_NONE --parallel-params 'ulysses=2,ring=2,tp=2' # optional
 ```
 
@@ -359,7 +360,7 @@ TP2+CP4 / TP4+CP2, plus the optional USP+TP row). Keep them in a separate table 
 not be mixed into a 1/2-card baseline table.
 
 If the model does not fit on one card, the first row becomes `single-GPU bf16 + layerwise offload`
-(or `+ --adaln-host-residency`) instead of the plain bf16 row — see §2 for which switch to pick and
+(or `+ --offload-config adaln_host`) instead of the plain bf16 row — see §2 for which switch to pick and
 what it does to the speedup column.
 
 No filled example table here on purpose: a set of numbers belongs to one model, one schedule and one

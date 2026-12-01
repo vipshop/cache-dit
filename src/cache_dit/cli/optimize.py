@@ -7,11 +7,11 @@ from ..caching import (
   BlockAdapter,
   DBCacheConfig,
   enable_cache,
-  load_configs,
   steps_mask,
 )
 from ..distributed import ParallelismBackend, ParallelismConfig
 from ..logger import init_logger
+from ..quantization.config import DEFAULT_EXCLUDE_LAYERS
 from .cache import build_calibrator_config
 from .compile import (
   maybe_compile_controlnet,
@@ -97,25 +97,22 @@ def _validate_ray_flags(args, pipe) -> None:
   unsupported = [
     (args.cuda_graph, "--cuda-graph"),
     (args.compile_full_graph, "--compile-full-graph"),
-    (args.force_compile_dynamic, "--force-compile-dynamic"),
+    (args.compile_dynamic is True
+     and (args.compile or args.compile_text_encoder or args.compile_controlnet),
+     "--compile-config dynamic=true"),
     (args.max_autotune, "--max-autotune"),
     (args.disable_compile_repeated_blocks, "--disable-compile-repeated-blocks"),
-    (args.device_map_balance, "--device-map-balance"),
-    (args.cpu_offload, "--cpu-offload"),
-    (args.sequential_cpu_offload, "--sequential-cpu-offload"),
-    (args.module_layerwise_cpu_offload, "--module-layerwise-cpu-offload"),
-    (args.vae_tiling, "--vae-tiling"),
-    (args.vae_slicing, "--vae-slicing"),
+    (args.device_map_balance, "--offload-params type=device_map"),
     (args.profile, "--profile"),
     (args.track_memory, "--track-memory"),
   ]
   enabled = [name for active, name in unsupported if active]
-  if (getattr(args, "quantize_fields", None) or {}).get("text_encoder") is not None:
-    enabled.append("--quantize-params text_encoder=...")
   if enabled:
     raise ValueError("The following flags are not supported by the Ray serve executor: " +
                      ", ".join(enabled))
 
+  if args.parallel_vae and (args.vae_tiling or args.vae_slicing):
+    raise ValueError("VAE tiling/slicing is not compatible with VAE parallelism.")
   component_modifiers = bool(args.parallel_text_encoder or args.parallel_vae
                              or args.parallel_controlnet)
   if component_modifiers:
@@ -194,26 +191,22 @@ def _ray_adaln_kwargs(args) -> dict:
   return {name: getattr(args, name, None) for name in _ADALN_RAY_ARG_NAMES}
 
 
+def _ray_text_encoder_quantize_config(args):
+  text_type = (getattr(args, "quantize_fields", None) or {}).get("text_encoder")
+  if text_type in (None, "bitsandbytes_4bit", "bnb_4bit"):
+    return None
+  return build_quantize_config(
+    args,
+    quant_type=text_type,
+    svdq_kwargs=None,
+    fp8_fused_mlp=False,
+    fp4_fused_mlp=False,
+    exclude_layers=list(DEFAULT_EXCLUDE_LAYERS),
+  )
+
+
 def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
   _validate_ray_flags(args, pipe_or_adapter)
-  if args.config_path is not None:
-    configs = load_configs(
-      args.config_path,
-      parallelism_config_overrides={
-        "ray_allow_single_worker": True,
-        "ray_shutdown_timeout_s": 30.0,
-      },
-    )
-    parallelism_config = configs.get("parallelism_config")
-    if parallelism_config is None or not parallelism_config.use_ray:
-      raise ValueError("Ray serve requires parallelism_config.use_ray=true in --config YAML.")
-    if getattr(args, "adaln_host_residency", False) or getattr(args, "adaln_online", False):
-      parallelism_config.ray_adaln_host_residency = getattr(args, "adaln_host_residency", False)
-      parallelism_config.ray_adaln_online = getattr(args, "adaln_online", False)
-      parallelism_config.ray_adaln_kwargs = _ray_adaln_kwargs(args)
-    _set_ray_steps_lock(args, configs.get("cache_config"))
-    return enable_cache(pipe_or_adapter, **configs)
-
   default_num_inference_steps = kwargs.pop("default_num_inference_steps", None)
   supplied_cache_config = kwargs.pop("cache_config", None)
   cache_config = _build_dbcache_config(args, supplied_cache_config, default_num_inference_steps,
@@ -244,11 +237,16 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     ring_rotate_method=args.ring_rotate_method,
     ring_convert_to_fp32=not args.ring_no_convert_to_fp32,
     use_ray=True,
-    ray_use_compile=(args.compile or bool((args.svdq_kwargs or {}).get("few_shot_auto_compile"))
-                     or bool(getattr(args, "ray_use_compile", False))),
+    ray_use_compile=(args.compile or bool((args.svdq_kwargs or {}).get("few_shot_auto_compile"))),
     ray_compile_text_encoder=args.compile_text_encoder,
     ray_compile_controlnet=args.compile_controlnet,
     ray_compile_vae=args.compile_vae,
+    ray_vae_compile_kwargs=getattr(args, "vae_compile_kwargs", {}),
+    ray_text_encoder_quantize_config=_ray_text_encoder_quantize_config(args),
+    ray_offload_type=args.offload_type,
+    ray_offload_kwargs=_ray_adaln_kwargs(args),
+    ray_vae_tiling=args.vae_tiling,
+    ray_vae_slicing=args.vae_slicing,
     ray_address=args.ray_address,
     ray_runtime_env=args.ray_runtime_env,
     ray_transfer_backend=args.ray_transfer_backend,
@@ -278,10 +276,10 @@ def maybe_apply_optimization(
 
   quantize_config = None
   default_num_inference_steps = kwargs.pop("default_num_inference_steps", None)
-  if args.cache or args.parallel_type is not None or args.config_path is not None:
+  if args.cache or args.parallel_type is not None:
 
-    if args.config_path is None:
-      # Construct acceleration configs from command line args if config path is not provided
+    if args.cache or args.parallel_type is not None:
+      # Construct acceleration configs from the unified CLI/launch arguments.
       cache_config = kwargs.pop("cache_config", None)
       parallelism_config = kwargs.pop("parallelism_config", None)
 
@@ -378,23 +376,6 @@ def maybe_apply_optimization(
         attention_backend=(("native" if not args.attn else args.attn)
                            if args.parallel_type is None else None),
       )
-    else:
-      # Apply acceleration configs from config path
-      configs = load_configs(args.config_path)
-      quantize_config = configs.get("quantize_config", None)
-      if quantize_config is not None:
-        args.quantize = True
-        try:
-          args.quantize_type = quantize_config.component_quant_types()["transformer"]
-        except Exception:
-          args.quantize_type = list(quantize_config.component_quant_types().values())[0]
-        logger.info(f"Quantization config from {args.config_path}: {quantize_config.strify()}")
-
-      enable_cache(
-        pipe_or_adapter,
-        **configs,
-      )
-      logger.info(f"Applied acceleration config from file: {args.config_path}.")
   else:
     logger.info("No caching or parallelism is applied.")
     if args.attn is not None:

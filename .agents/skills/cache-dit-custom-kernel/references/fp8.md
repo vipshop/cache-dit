@@ -360,7 +360,7 @@ tests were updated to select the native path explicitly.
 
 ### FLUX `float8_per_row` compile e2e
 
-One paired run, 1024x1024, 28 steps, seed 42, `--compile`, `--repeat 3`.
+One paired run, 1024x1024, 28 steps, seed 42, `--compile-config 'transformer'`, `--repeat 3`.
 `--warmup 1 --warmup-num-inference-steps 1` was used so the warmup only triggers
 compilation instead of running another 28-step pass; the reported timing is
 still the measured 28-step inference.

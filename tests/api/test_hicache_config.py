@@ -210,9 +210,9 @@ class TestHiCacheCLI:
     with pytest.raises(ValueError, match="requires --cache-params"):
       _cli(["--calibrator-params", "type=hicache"])
 
-  def test_config_path_conflict(self):
-    """A config file already owns the calibrator settings."""
-    with pytest.raises(ValueError, match="cannot be combined with --config-path"):
+  def test_config_path_flag_is_removed(self):
+    """The legacy config-path flag no longer owns calibrator settings."""
+    with pytest.raises(SystemExit):
       _cli([
         "--cache-params", "type=DBCache", "--config-path", "some.yaml", "--calibrator-params",
         "type=hicache"

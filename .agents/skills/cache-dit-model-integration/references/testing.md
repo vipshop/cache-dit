@@ -167,7 +167,7 @@ Per-row-class gates (PSNR mean / min, SSIM mean / min):
 | Row class | PSNR mean | PSNR min | SSIM mean | SSIM min | note |
 |---|---|---|---|---|---|
 | bf16 parallel / compile | ≥ 28 (≈30) | > 20 | > 0.90 | > 0.88 | not bit-exact: reduction order and kernels differ per card count |
-| fp8_per_row (+ compile) | > 25 | > 22 | > 0.88 | > 0.86 | GEMM-only quantization; pays off only with `--compile` |
+| fp8_per_row (+ compile) | > 25 | > 22 | > 0.88 | > 0.86 | GEMM-only quantization; pays off only with `--compile-config 'transformer'` |
 | W4A4 svdq nvfp4 / int4 (+ compile) | > 22 | > 19 | > 0.75 | > 0.60 | min SSIM falls first — a visual check is mandatory |
 | layerwise offload (no compile) | inf | inf | 1.000 | 1.000 | bit-exactness **is** its correctness proof |
 | layerwise offload + compile | ≥ 28 (≈30) | > 20 | > 0.90 | > 0.88 | compile drift applies; this is **not** an `inf` row |
@@ -181,7 +181,7 @@ a band is a finding to report, not a threshold to lower.
 **Tier B / Tier C** — 4 GPUs / 8 GPUs, run **only when the user explicitly asks**:
 
 - Tier B must include the hybrid **TP2+CP2** row (`--parallel-params 'tp=2'`); Tier C must include both
-  hybrid rows (**TP2+CP4** = `ulysses_tp`, **TP4+CP2** = `tp_ulysses`), each ± `--compile`, plus one
+  hybrid rows (**TP2+CP4** = `ulysses_tp`, **TP4+CP2** = `tp_ulysses`), each ± `--compile-config 'transformer'`, plus one
   quantized hybrid row. Rows, tags, commands: [`./perf_matrix.md`](./perf_matrix.md) §1/§4.
 - Same gates, with preflight checks that must pass **before** a failure is called a bug:
   `ulysses_size * tp_size == world_size`, `heads % tp_size == 0`, and post-TP head divisibility

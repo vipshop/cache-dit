@@ -16,7 +16,11 @@ from ..caching import (
 )
 from ..caching.cache_contexts.calibrators import normalize_calibrator_type
 from ..logger import init_logger
-from .params import parse_param_pairs, resolve_cache_params
+from .params import (
+  parse_param_pairs,
+  resolve_cache_params,
+  resolve_calibrator_params as resolve_neutral_calibrator_params,
+)
 from .utils import DEFAULT_RESIDUAL_DIFF_THRESHOLD
 
 logger = init_logger(__name__)
@@ -185,22 +189,10 @@ def resolve_calibrator_params(calibrator_type: str, raw: Optional[Dict[str,
   :returns: Config field -> coerced value mapping.
   """
 
-  if not raw:
-    return {}
-  spec = dict(_CALIBRATOR_PARAM_SPECS.get(calibrator_type, {}))
-  spec.update(_COMMON_CALIBRATOR_PARAM_SPECS)
-  valid_keys = sorted(key for key in spec if key != "cache_type")
-  resolved: Dict[str, Any] = {}
-  for key, text in raw.items():
-    if key not in spec:
-      raise ValueError(f"Unknown --calibrator-params key '{key}' for calibrator "
-                       f"'{calibrator_type}'. Valid keys: {valid_keys}.")
-    if key == "cache_type":
-      logger.warning("--calibrator-params 'cache_type' is deprecated; use "
-                     "'calibrator_cache_type' instead.")
-    field, caster = spec[key]
-    resolved[field] = _coerce_calibrator_param(field, caster, text)
-  return resolved
+  if raw and "cache_type" in raw:
+    logger.warning("--calibrator-params 'cache_type' is deprecated; use "
+                   "'calibrator_cache_type' instead.")
+  return resolve_neutral_calibrator_params(calibrator_type, raw)
 
 
 def build_calibrator_config(args) -> Optional[CalibratorConfig]:
@@ -258,9 +250,6 @@ def _resolve_cli_cache_params(args) -> None:
   args.softcache_tau = fields.get("softcache_tau", 0.5)
   args.softcache_jf_max = fields.get("softcache_jf_max", 8.0)
 
-  if args.seacache and args.config_path is not None:
-    raise ValueError("--cache-params SeaCache options cannot be combined with --config-path; "
-                     "set SeaCache in YAML.")
   if args.seacache_feature_shape is not None:
     if not args.seacache:
       raise ValueError(

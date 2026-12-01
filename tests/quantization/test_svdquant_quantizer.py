@@ -459,11 +459,11 @@ def test_svdquant_quantizer_repairs_invalid_smooth_scales() -> None:
   assert state_dict["proj_up"].shape == (128, 0)
 
 
-def test_svdquant_quantizer_rejects_unsupported_geometry() -> None:
-  # Ragged out_features is padded to 128; an INT4 input width that is not K64-aligned is invalid.
+def test_svdquant_quantizer_rejects_activation_geometry_mismatch() -> None:
+  # Ragged layer widths are padded; calibration activations still have to match the logical input.
   linear = _make_cpu_linear(96, 128)
 
-  with pytest.raises(ValueError, match="in_features"):
+  with pytest.raises(ValueError, match="representative activations"):
     _quantize_svdq_w4a4_layer(
       linear,
       torch.randn(2, 128, dtype=torch.float32),

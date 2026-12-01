@@ -113,13 +113,13 @@ def _run_ulysses(rank, world_size, port):
 - 同 recipe、同 seed、同分辨率，比较 **attention 段耗时**与端到端；attention 占比决定收益上限：
   - 1024² 图像模型 attn 通常只占 18–25% ⇒ 端到端 1.03–1.05x 是正常结果；
   - 长视频 / 长序列（H3 类 56%+）才有明显收益。
-- 与 `--compile`、`--cache-params`、量化叠加时，各行独立报，不要用一个加速比概括（cache 会减少前向次数，直接放大或稀释 attention 的绝对收益）。
+- 与 `--compile-config 'transformer'`、`--cache-params`、量化叠加时，各行独立报，不要用一个加速比概括（cache 会减少前向次数，直接放大或稀释 attention 的绝对收益）。
 - 报告必须写清实际生效档位（backend 名 + 精度档 + 硬件 capability），因为同一 backend 名在不同卡上走的是不同 kernel 家族。
 
 ## 4. 精度口径
 
 - 参照物固定为"同模型、同 seed、同 recipe 的 native SDPA"，不给跨模型阈值。
-- 端到端差异要和**同配置重跑的噪声地板**比，不能和 0 比；`--compile` 路径 run-to-run 不收敛，只能报区间。
+- 端到端差异要和**同配置重跑的噪声地板**比，不能和 0 比；`--compile-config 'transformer'` 路径 run-to-run 不收敛，只能报区间。
 - 指标至少给 PSNR + SSIM，二者会背离；再补一次视觉检查（局部花屏在 PSNR 上常常看不出来）。
 - 低精度档（fp8/fp4）必须给"退化来源"的定位：是 QK 量化、PV 量化、还是 P 的量化（`sage3` 的 cos≈0.03 就是 P 的 E2M1 造成的）。
 

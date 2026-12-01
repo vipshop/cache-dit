@@ -71,6 +71,11 @@ def _ray_args(**overrides):
     "force_compile_dynamic": False,
     "max_autotune": False,
     "disable_compile_repeated_blocks": False,
+    "compile": False,
+    "compile_text_encoder": False,
+    "compile_controlnet": False,
+    "compile_vae": False,
+    "compile_dynamic": None,
     "device_map_balance": False,
     "cpu_offload": False,
     "sequential_cpu_offload": False,
@@ -131,7 +136,7 @@ def test_ray_generator_keeps_explicit_cpu_device():
   assert materialized.initial_seed() == 13
 
 
-def test_ray_flag_validation_rejects_unsupported_and_component_noop():
+def test_ray_flag_validation_accepts_supported_components_and_rejects_component_noop():
   pipe = SimpleNamespace(vae=object())
   try:
     _validate_ray_flags(_ray_args(cuda_graph=True), pipe)
@@ -139,17 +144,10 @@ def test_ray_flag_validation_rejects_unsupported_and_component_noop():
   except ValueError as error:
     assert "--cuda-graph" in str(error)
 
-  try:
-    _validate_ray_flags(
-      _ray_args(
-        parallel_text_encoder=True,
-        quantize_fields={"text_encoder": "int8"},
-      ),
-      pipe,
-    )
-    raise AssertionError("TE quantization should be rejected")
-  except ValueError as error:
-    assert "text_encoder" in str(error)
+  _validate_ray_flags(
+    _ray_args(quantize_fields={"text_encoder": "int8"}),
+    pipe,
+  )
 
   try:
     _validate_ray_flags(_ray_args(parallel_text_encoder=True), pipe)
@@ -164,7 +162,7 @@ def test_ray_cli_branch_forwards_supplied_cache_config_once():
   args.ray_address = None
   args.ray_runtime_env = None
   args.ray_transfer_backend = "object_store"
-  cache_config = SimpleNamespace(steps_computation_mask=None)
+  cache_config = SimpleNamespace(steps_computation_mask=[True, False, True, False])
   quantize_config = SimpleNamespace()
   with patch("cache_dit.cli.optimize.enable_cache", return_value="enabled") as enable_cache:
     assert _maybe_apply_ray_optimization(
@@ -175,50 +173,23 @@ def test_ray_cli_branch_forwards_supplied_cache_config_once():
     ) == "enabled"
   assert enable_cache.call_args.kwargs["cache_config"] is cache_config
   assert enable_cache.call_args.kwargs["quantize_config"] is quantize_config
-
-
-def test_ray_config_branch_sets_single_worker_and_actual_steps_lock():
-  args = _ray_args(config_path="config.yaml")
-  configs = {
-    "parallelism_config": SimpleNamespace(use_ray=True),
-    "cache_config": SimpleNamespace(steps_computation_mask=[True, False, True, False]),
-  }
-  with (patch("cache_dit.cli.optimize.load_configs", return_value=configs) as
-        load_configs, patch("cache_dit.cli.optimize.enable_cache",
-                            return_value="enabled") as enable_cache):
-    assert _maybe_apply_ray_optimization(args, SimpleNamespace()) == "enabled"
-  load_configs.assert_called_once_with(
-    "config.yaml",
-    parallelism_config_overrides={
-      "ray_allow_single_worker": True,
-      "ray_shutdown_timeout_s": 30.0,
-    },
-  )
-  enable_cache.assert_called_once()
   assert args._serve_locked_steps == 4
 
 
 @pytest.mark.parametrize("mode", ["host", "online"])
-def test_ray_config_branch_forwards_adaln_options(mode):
-  args = _ray_args(
-    config_path="config.yaml",
-    adaln_host_residency=mode == "host",
-    adaln_online=mode == "online",
-    parallel_type="tp",
-    quantize=True,
-  )
-  configs = {
-    "parallelism_config": SimpleNamespace(use_ray=True),
-    "cache_config": None,
-  }
-  with (patch("cache_dit.cli.optimize.load_configs", return_value=configs),
-        patch("cache_dit.cli.optimize.enable_cache", return_value="enabled")):
+def test_ray_cli_branch_forwards_adaln_options(mode):
+  parser = get_args(parse=False)
+  args = maybe_postprocess_args(parser.parse_args(["--offload-config", f"adaln_{mode}"]))
+  args.ray_address = None
+  args.ray_runtime_env = None
+  args.ray_transfer_backend = "object_store"
+  with patch("cache_dit.cli.optimize.enable_cache", return_value="enabled") as enable_cache:
     assert _maybe_apply_ray_optimization(args, SimpleNamespace()) == "enabled"
-  config = configs["parallelism_config"]
+  config = enable_cache.call_args.kwargs["parallelism_config"]
   assert config.ray_adaln_host_residency is (mode == "host")
   assert config.ray_adaln_online is (mode == "online")
-  assert config.ray_adaln_kwargs["parallel_type"] == "tp"
-  assert config.ray_adaln_kwargs["quantize"] is True
+  assert config.ray_adaln_kwargs["parallel_type"] is None
+  assert config.ray_adaln_kwargs["quantize"] is False
 
 
 def test_ray_adaln_modes_are_mutually_exclusive():
@@ -229,12 +200,12 @@ def test_ray_adaln_modes_are_mutually_exclusive():
     )
 
 
-def test_ray_config_branch_rejects_unsupported_flags_before_loading():
-  args = _ray_args(config_path="config.yaml", cuda_graph=True)
-  with (patch("cache_dit.cli.optimize.load_configs") as
-        load_configs, pytest.raises(ValueError, match="cuda-graph")):
+def test_ray_rejects_unsupported_flags_before_loading():
+  args = _ray_args(cuda_graph=True)
+  with (patch("cache_dit.cli.optimize.enable_cache") as
+        enable_cache, pytest.raises(ValueError, match="cuda-graph")):
     _maybe_apply_ray_optimization(args, SimpleNamespace())
-  load_configs.assert_not_called()
+  enable_cache.assert_not_called()
 
 
 def test_config_loader_applies_single_worker_override_before_validation():

@@ -97,6 +97,11 @@ def quantize_ao(
   # the repeated blocks by setting repeated_blocks to a list of block names.
   basic_ao_config = _get_torchao_config(quant_ctx.quant_type, **quant_ctx.kwargs)
   basic_filter_fn = partial(_basic_filter_fn, quant_ctx=quant_ctx, override_quant_type=None)
+  # TorchAO's legacy NVFP4 weight packer is a CPU pointwise path. Moving each
+  # regional block to the accelerator first keeps the one-time pack on GPU.
+  quantize_device = None
+  if quant_ctx.quant_type in ("nvfp4", "nvfp4_weight_only") and torch.cuda.is_available():
+    quantize_device = torch.device("cuda", torch.cuda.current_device())
 
   # Reference: https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/modeling_utils.py#L1475
   if quant_ctx.regional_quantize:
@@ -121,7 +126,7 @@ def quantize_ao(
         )
         for submod in module.modules():
           if submod.__class__.__name__ in quant_ctx.repeated_blocks:
-            _quantize_module(submod, submod_ao_config, submod_filter_fn)
+            _quantize_module(submod, submod_ao_config, submod_filter_fn, device=quantize_device)
             has_quantized_region = True
         quant_ctx.first_quantize_pass_applied = True
 
@@ -132,7 +137,7 @@ def quantize_ao(
       quant_ctx.layers_allowed_to_quantize = None
       for submod in module.modules():
         if submod.__class__.__name__ in quant_ctx.repeated_blocks:
-          _quantize_module(submod, basic_ao_config, basic_filter_fn)
+          _quantize_module(submod, basic_ao_config, basic_filter_fn, device=quantize_device)
           has_quantized_region = True
     else:
       # First, quantize non exclude layers with basic config, and skip layers that are
@@ -140,7 +145,7 @@ def quantize_ao(
       # the second pass with fallback config.
       for submod in module.modules():
         if submod.__class__.__name__ in quant_ctx.repeated_blocks:
-          _quantize_module(submod, basic_ao_config, basic_filter_fn)
+          _quantize_module(submod, basic_ao_config, basic_filter_fn, device=quantize_device)
           has_quantized_region = True
       quant_ctx.first_quantize_pass_applied = True
       # Second, quantize the fallback layers with fallback config if fallback is enabled and
@@ -151,13 +156,13 @@ def quantize_ao(
         fallback_filter_fn = partial(_fallback_filter_fn, quant_ctx=quant_ctx)
         for submod in module.modules():
           if submod.__class__.__name__ in quant_ctx.repeated_blocks:
-            _quantize_module(submod, fallback_ao_config, fallback_filter_fn)
+            _quantize_module(submod, fallback_ao_config, fallback_filter_fn, device=quantize_device)
             has_quantized_region = True
     if not has_quantized_region:
       raise ValueError(f"Regional quantization failed because {quant_ctx.repeated_blocks} "
                        "classes are not found in the module.")
   else:
-    _quantize_module(module, basic_ao_config, basic_filter_fn)
+    _quantize_module(module, basic_ao_config, basic_filter_fn, device=quantize_device)
 
   maybe_empty_cache()
   quant_ctx.summary()

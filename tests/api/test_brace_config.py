@@ -201,9 +201,9 @@ class TestBRACECLI:
     with pytest.raises(ValueError, match="requires --cache-params"):
       _cli(["--calibrator-params", "type=brace"])
 
-  def test_config_path_conflict(self):
-    """A config file and unified calibrator params cannot both own the settings."""
-    with pytest.raises(ValueError, match="cannot be combined with --config-path"):
+  def test_config_path_flag_is_removed(self):
+    """The legacy config-path flag no longer has a second ownership path."""
+    with pytest.raises(SystemExit):
       _cli([
         "--cache-params", "type=DBCache", "--config-path", "some.yaml", "--calibrator-params",
         "type=brace"

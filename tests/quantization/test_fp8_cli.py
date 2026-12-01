@@ -73,8 +73,8 @@ def test_transformer_cli_passes_backend_to_config(monkeypatch, quant_type: str) 
   args = cli_utils.maybe_postprocess_args(_parser().parse_args([
     "--quantize-params",
     f"quant_type={quant_type},backend=cache_dit",
-    "--steps",
-    "1",
+    "--sampling-config",
+    "steps=1",
   ]))
   transformer = _Toy()
   pipe = SimpleNamespace(transformer=transformer)
@@ -122,8 +122,8 @@ def test_fp8_fused_mlp_cli_is_passed_to_transformer(monkeypatch) -> None:
   args = cli_utils.maybe_postprocess_args(_parser().parse_args([
     "--quantize-params",
     "backend=cache_dit,fp8_fused_mlp=true",
-    "--steps",
-    "1",
+    "--sampling-config",
+    "steps=1",
   ]))
   cli_utils.maybe_quantize_transformer(args, SimpleNamespace(transformer=_Toy()))
   assert len(captured) == 1

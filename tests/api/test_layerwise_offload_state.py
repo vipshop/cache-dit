@@ -171,7 +171,7 @@ class _AdalnStack(torch.nn.Module):
 @CUDA
 def test_compile_is_allowed_while_the_adaln_tables_are_streamed(monkeypatch):
   """`--compile` may stream: the copy runs in a `torch.compiler.disable`d hook, so it is a break."""
-  from cache_dit.cli import offload as offload_mod
+  from cache_dit.offload import components as offload_mod
   from cache_dit.cli import utils as utils_mod
 
   installed = []
@@ -191,7 +191,7 @@ def test_compile_is_allowed_while_the_adaln_tables_are_streamed(monkeypatch):
 def test_full_graph_and_cuda_graph_are_still_rejected(monkeypatch, flag):
   """`fullgraph` refuses the break, and a CUDA graph would replay the pointers the mirror
   rebinds."""
-  from cache_dit.cli import offload as offload_mod
+  from cache_dit.offload import components as offload_mod
   from cache_dit.cli import utils as utils_mod
 
   monkeypatch.setattr(offload_mod, "layerwise_cpu_offload", lambda module, **kwargs: None)
@@ -205,7 +205,7 @@ def test_full_graph_and_cuda_graph_are_still_rejected(monkeypatch, flag):
 
 def _residency_args(utils_mod):
   """Real CLI defaults, so every `layerwise_*` knob the install path reads is present."""
-  args = utils_mod.get_base_args(parse=False).parse_args([])
+  args = utils_mod.maybe_postprocess_args(utils_mod.get_base_args(parse=False).parse_args([]))
   args.adaln_host_residency = True
   args.compile = False
   args.compile_full_graph = False

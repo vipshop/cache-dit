@@ -99,11 +99,11 @@ def _run_ray(argv: list[str], world_size: int, port: int) -> None:
     cwd = os.getcwd()
 
     @ray.remote(num_gpus=1)
-    def _worker(rank: int) -> None:
+    def DiTWorker(rank: int) -> None:
       _run_rank_in_process(rank, argv)
 
     tasks = [
-      _worker.options(runtime_env={
+      DiTWorker.options(runtime_env={
         "env_vars": _rank_env(rank, world_size, port, cwd)
       }).remote(rank) for rank in range(world_size)
     ]

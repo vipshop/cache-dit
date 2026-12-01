@@ -18,10 +18,10 @@ pipe.transformer = torch.compile(pipe.transformer, mode="max-autotune")
 Quick start for Cache-DiT example CLI: NVIDIA L20 x 1, FLUX.1-dev, 28 steps, 1024x1024.
 
 ```bash
-python3 -m cache_dit.generate flux --compile --no-regional-compile 
-python3 -m cache_dit.generate flux --compile --cuda-graph --no-regional-compile 
-python3 -m cache_dit.generate flux --compile --no-regional-compile --quantize-params quant_type=float8_per_tensor
-python3 -m cache_dit.generate flux --compile --no-regional-compile --quantize-params quant_type=float8_per_tensor --cuda-graph
+python3 -m cache_dit.generate flux --compile-config 'transformer,repeated_blocks=false'
+python3 -m cache_dit.generate flux --compile-config 'transformer,repeated_blocks=false,cuda_graph=true'
+python3 -m cache_dit.generate flux --compile-config 'transformer,repeated_blocks=false' --quantize-config 'float8_per_tensor'
+python3 -m cache_dit.generate flux --compile-config 'transformer,repeated_blocks=false,cuda_graph=true' --quantize-config 'float8_per_tensor'
 ```
 
 First-run includes compile, warmup (2 times) and repeat (2 times); steady-state is after warmup. For FLUX.1-dev, we see a modest speedup in steady-state runs after enabling CUDA Graphs, which suggests that GPU execution is already efficient and CUDA Graphs are effectively reducing CPU launch overhead.
@@ -42,14 +42,15 @@ Command line options in Cache-DiT example CLI:
 # Nsys profiling with CUDA Graphs
 nsys profile --stats=true -t cuda,nvtx,osrt --cuda-graph-trace=graph \
   --force-overwrite=true --delay 100 -o flux_cuda_graph \
-  python3 -m cache_dit.generate flux --compile \
-  --no-regional-compile --steps 28 --quantize-params quant_type=float8_per_tensor \
-  --cuda-graph
+  python3 -m cache_dit.generate flux \
+  --compile-config 'transformer,repeated_blocks=false,cuda_graph=true' \
+  --sampling-config 'steps=28' --quantize-config 'float8_per_tensor'
 # Nsys profiling without CUDA Graphs
 nsys profile --stats=true -t cuda,nvtx,osrt --force-overwrite=true \
   --delay 100 -o flux_no_cuda_graph \
-  python3 -m cache_dit.generate flux --compile \
-  --no-regional-compile --steps 28 --quantize-params quant_type=float8_per_tensor
+  python3 -m cache_dit.generate flux \
+  --compile-config 'transformer,repeated_blocks=false' \
+  --sampling-config 'steps=28' --quantize-config 'float8_per_tensor'
 ```
 
 ## FP8 Rowwise and CUDA Graphs
@@ -96,7 +97,8 @@ Use full-module compile for transformer when enabling CUDA Graphs.
 CUDA Graphs generally expects stable shapes and stable execution paths.
 
 1. Do not enable `torch.compile(..., dynamic=True)` when using CUDA Graphs.
-2. In Cache-DiT example CLI, avoid `--force-compile-dynamic` together with `--cuda-graph`.
+2. In Cache-DiT example CLI, do not combine `--compile-config '...,dynamic=true'` with
+   `--compile-config '...,cuda_graph=true'`.
 
 ### 3. RuntimeError: accessing tensor output of CUDA Graphs that has been overwritten
 
@@ -117,7 +119,7 @@ How to fix:
 
 Quick CLI check:
 
-Use `--compile --cuda-graph --no-regional-compile`.
+Use `--compile-config 'transformer,repeated_blocks=false,cuda_graph=true'`.
 
 ### 4. Graph breaks or repeated recompilation
 
@@ -133,7 +135,7 @@ Why it happens:
 How to fix:
 
 1. Keep inference settings fixed across runs (height/width/steps/batch size).
-2. Avoid `dynamic=True` and avoid `--force-compile-dynamic` with CUDA Graphs.
+2. Avoid `dynamic=true` and avoid combining a CUDA Graph with a dynamic compile config.
 3. Keep optional branches stable (for example, consistently enable or disable ControlNet or IP-Adapter for a run).
 
 ### 5. CUDA Graphs enabled but little or no speedup

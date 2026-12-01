@@ -36,8 +36,8 @@ def test_fp4_fused_mlp_cli_is_passed_to_transformer(monkeypatch) -> None:
     cli_utils.get_args(parse=False).parse_args([
       "--quantize-params",
       "quant_type=nvfp4,backend=cache_dit,fp4_fused_mlp=true",
-      "--steps",
-      "1",
+      "--sampling-config",
+      "steps=1",
     ]))
   cli_utils.maybe_quantize_transformer(args, SimpleNamespace(transformer=_Toy()))
   assert len(captured) == 1

@@ -1,8 +1,28 @@
-# `cache_dit.generate` option reference
+# Cache-DiT generate / serve / convert option reference
 
-Source of truth: `src/cache_dit/cli/entrypoint.py` (`python3 -m cache_dit.generate --help`) and the
-per-family specs in `src/cache_dit/cli/{params,cache,quantize,parallel,attention}.py`. Regenerate the
-tables after changing any of them.
+Source of truth: `src/cache_dit/cli/entrypoint.py`, `src/cache_dit/cli/serve/`, and
+`src/cache_dit/quantization/converter.py`. The user-facing mirror with the same coverage is
+`docs/user_guide/CLI.md`; regenerate all three `--help` outputs after changing any of them.
+
+`generate` and `serve` share the common options below. `serve` adds HTTP/transport options, and
+`cache-dit-convert` / `python3 -m cache_dit.convert` is an independent offline SVDQ conversion command.
+
+### Config families at a glance
+
+| Family | Concrete example |
+|---|---|
+| Sampling | `--sampling-config 'height=1024,width=1024,steps=28,seed=0'` |
+| Compile | `--compile-config 'transformer,vae'` |
+| Cache | `--cache-config 'DBCache,rdt=0.12'` |
+| Calibrator | `--calibrator-config 'taylorseer,order=1'` |
+| Quantization | `--quantize-config 'float8_per_row,text:float8_wo'` |
+| SVDQuant | `--quantize-config 'svdq_nvfp4_r32_dq' --svdq-config 'smooth_strategy=few_shot' --offload-config 'svdq'` |
+| Attention | `--attn-config 'ffpa,bits=8'` |
+| Parallelism | `--parallel-config 'ulysses=2,tp=2,text=true'` |
+| Communication quantization | `--quant-communicate-config 'bits=6'` |
+| Offload | `--offload-config 'layerwise,async_transfer=true,transfer_buckets=4'` |
+| Extra | `--extra-config 'vae_tiling=true'` |
+| Launch YAML | `--launch-config 'examples/configs/launch_flux.yaml'` |
 
 ## Entry and task selection
 
@@ -21,7 +41,7 @@ cache-dit-generate [task] [example] [options]
 | `--controlnet-path` | None | Override ControlNet weights |
 | `--lora-path` | None | Override LoRA weights |
 | `--transformer-path` | None | Override the transformer checkpoint |
-| `--config-path`, `--config` | None | CacheDiT YAML configuration |
+| `--launch-config` | None | Canonical launch YAML shared by generate and serve |
 
 Model/example resolution: an exact registered name wins; otherwise the selector is matched as a model
 path against the registered default models. `list` prints every registered example.
@@ -31,8 +51,6 @@ path against the registered default models. `list` prints every registered examp
 | Flag | Default | Meaning |
 |---|---|---|
 | `--prompt` | None | Override the example prompt |
-| `--negative-prompt` | None | Override the negative prompt |
-| `--skip-negative_prompt`, `--skip-neg` | False | Drop the negative prompt even if provided |
 | `--image-path` | None | Input image (I2V / edit / VACE) |
 | `--mask-image-path` | None | Inpainting mask |
 | `--last-image-path` | None | Last frame for first/last-frame conditioning |
@@ -43,28 +61,46 @@ path against the registered default models. `list` prints every registered examp
 | `--reference-video-path ...` | None | One or more video references |
 | `--reference-audio-path ...` | None | One or more audio references |
 | `--prompt-enhancer` | None | Local prompt-enhancer repository; examples that own the step expand the prompt |
-| `--extra-input-kwargs` | None | Python dict literal passed to the pipeline; keys override defaults |
-| `--input-height`, `--input-width` | None | Input image geometry |
-
-`--extra-input-kwargs` needs a Python literal inside shell quotes, e.g.
-`--extra-input-kwargs "{'cfg_normalization': False, 'max_sequence_length': 1536}"`.
 
 ## Generation and output
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--num_inference_steps`, `--steps` | example default | Denoising steps |
 | `--warmup` | 1 | Warmup runs before timing |
 | `--warmup-num-inference-steps`, `--warmup-steps` | None | Steps used only during warmup |
 | `--warmup-seed` | None | Seed used only during warmup (useful for few-shot SVDQ) |
 | `--warmup-prompt` | None | Prompt used only during warmup |
 | `--repeat` | 1 | Timed repeats |
-| `--height`, `--width` | example default | Output geometry |
-| `--num-frames`, `--frames` | example default | Video frame count |
-| `--seed` | example default | Sampling seed |
-| `--generator-device`, `--gen-device` | rank accelerator, else CPU | Device for `torch.Generator`; CPU sampling is not reproducible across torch versions |
 | `--save-path` | None | Output image/video path |
-| `--saved-fps`, `--fps` | 8 | FPS used when exporting video |
+
+### `--sampling-params` / `--sampling-config`
+
+| Key | Meaning |
+|---|---|
+| `height`, `width`, `H`, `W` | Output geometry |
+| `num_inference_steps`, `steps` | Denoising steps |
+| `num_frames`, `frames` | Video frame count |
+| `seed` | Sampling seed |
+| `saved_fps`, `fps` | FPS used when exporting video |
+| `negative_prompt`, `skip_negative_prompt` | Negative prompt controls |
+| `input_height`, `input_width` | Input geometry for editing/video workflows |
+| `generator_device` | `torch.Generator` device; CPU sampling is not reproducible across torch versions |
+| other scalar keys | Forwarded as pipeline-specific input kwargs |
+
+```bash
+--sampling-config 'H=768,W=1024,steps=28,frames=124,fps=24,seed=42,guidance_scale=3.5'
+```
+
+`prompt` and media inputs are intentionally not sampling keys: `--prompt` stays top-level, and
+`--image-path` / `--mask-image-path` / `--last-image-path` / `--driving-video-path` / `--audio-path`
+/ reference media stay top-level because they select and load files. Serve request fields override
+these startup defaults per request.
+
+### `--extra-params` / `--extra-config`
+
+| Key | Meaning |
+|---|---|
+| `vae_tiling`, `vae_slicing` | Low-memory VAE decoding; rejected together with VAE parallelism |
 
 ## Cache and calibrator
 
@@ -109,8 +145,9 @@ Every calibrator also accepts `calibrator_cache_type=residual|hidden_states` and
 
 ## Quantization
 
-`--quantize-params` / `--quantize-config` — any key except `text_encoder` enables transformer
-quantization; omitting `quant_type` means `float8_per_row`.
+`--quantize-params` / `--quantize-config` — the first bare entry selects the transformer type; a
+`text:<type>` or `text_encoder:<type>` component selects the primary text encoder. Omitting the
+transformer type means `float8_per_row`. A `vae:` component is rejected.
 
 | Key | Meaning |
 |---|---|
@@ -119,7 +156,7 @@ quantization; omitting `quant_type` means `float8_per_row`.
 | `regional_quantize` | Per-region quantization switch |
 | `per_tensor_fallback` | Fallback unsupported layers to FP8 per-tensor |
 | `exclude_layers` | `+`-separated substrings to skip |
-| `text_encoder` | `true` (reuse `quant_type`) or a separate text-encoder quant type |
+| `text`, `text_encoder` | `true` (reuse the transformer type) or a separate text-encoder quant type |
 | `verbose` | Per-layer logging |
 | `fp8_fused_mlp`, `fp4_fused_mlp` | Fused MLP epilogues |
 | `mxfp4_quantize_device` | `auto` (default), `cpu`, `cuda` |
@@ -134,12 +171,13 @@ quantization; omitting `quant_type` means `float8_per_row`.
 | `calibrate_precision` | `low` (default), `medium`, `high` |
 | `few_shot_steps`, `few_shot_relax_factor`, `few_shot_relax_top_ratio`, `few_shot_relax_strategy`, `few_shot_auto_compile` | Few-shot DQ controls |
 | `fused_mlp` | Fuse GELU/SwiGLU epilogues |
-| `layerwise_offload`, `async_transfer`, `transfer_buckets`, `prefetch_limit`, `max_copy_streams`, `max_inflight_prefetch_bytes`, `persistent_buckets`, `persistent_bins` | SVDQ layerwise collection; omitted keys inherit `--layerwise-*` |
-| `offload_quantized_layers_to_cpu`, `defer_move_to_execution_device`, `quantize_device` | Placement |
+| `quantize_device` | Device for SVD/packing math |
 | `streaming`, `activation_buffer_flush_sample_count`, `activation_buffer_flush_cpu_bytes` | Streaming calibration |
 | `svd_refine_iters`, `packed_a4_stages`, `packed_a4_inner_group` | Packed-A4 controls |
 
-`--disable-per-row` / `--no-per-row` turns off per-row quantization for the transformer.
+SVDQ layerwise enable, placement and transfer keys (`layerwise_offload`, `async_transfer`,
+`transfer_buckets`, `persistent_*`, `offload_quantized_layers_to_cpu`,
+`defer_move_to_execution_device`) are invalid here; write them in `--offload-config 'svdq,...'`.
 
 ## Attention and communication
 
@@ -155,10 +193,10 @@ selected family (`'ffpa,bits=8,fp8_hadamard=true'`). `bits` is only valid with `
 
 | Backend | Extra keys |
 |---|---|
-| `sol_attn` | `tau`, `thresh_type=diag|exact`, `strict`, `sink_tokens` |
+| `sol_attn` | `tau`, `thresh_type=diag\|exact`, `strict`, `sink_tokens` |
 | `ffpa` (or `ffpa,bits=16`) | `hybrid`, `hybrid_n_early` |
 | `ffpa_fp8` (or `ffpa,bits=8`), `ffpa_fp8_per_block` | `hybrid`, `hybrid_n_early`, `fp8_hadamard`, `fp8_smooth_v` |
-| `ffpa_fp4` (or `ffpa,bits=4`) | `hybrid`, `hybrid_n_early`, `fp4_hadamard`, `fp4_pv_mm_type=fp4|fp8`, `fp4_smooth_v` |
+| `ffpa_fp4` (or `ffpa,bits=4`) | `hybrid`, `hybrid_n_early`, `fp4_hadamard`, `fp4_pv_mm_type=fp4\|fp8`, `fp4_smooth_v` |
 
 `--quant-communicate-params` (aliases `--quant-communicate-config`, `--quant-comm-params`,
 `--quant-comm-config`) — requires Ulysses `> 1`.
@@ -192,46 +230,69 @@ Component keys are modifiers: a value with only `vae=true`, `text=true`, `contro
 `--launcher` — `auto` (default; Ray if installed, else local processes), `ray`, `local`. No external
 `torchrun` is required when the CLI is asked to create more than one process.
 
-## CPU offload
+## Offload
 
-The five primary switches are mutually exclusive.
+`--offload-params` / `--offload-config` selects exactly one mode. `layerwise` and `svdq` default to
+`async_transfer=true` and `transfer_buckets=4`.
 
-| Flag | Meaning |
+```bash
+--offload-config 'layerwise,async_transfer=true,transfer_buckets=4'
+--quantize-config 'svdq_nvfp4_r32_dq' --svdq-config 'smooth_strategy=few_shot' --offload-config 'svdq'
+--offload-config 'cpu_offload'
+--offload-config 'sequential_cpu_offload'
+--offload-config 'adaln_host'
+--offload-config 'adaln_online'
+--offload-config 'device_map'
+```
+
+| Mode | Meaning |
 |---|---|
-| `--cpu-offload`, `--cpu-offload-model` | diffusers model CPU offload |
-| `--sequential-cpu-offload` | diffusers sequential CPU offload |
-| `--module-layerwise-cpu-offload`, `--layerwise-offload` | cache-dit generic layerwise offload |
-| `--adaln-host-residency` | Keep the transformer resident, stream AdaLN tables from pinned host memory |
-| `--adaln-online` | Precompute AdaLN tables for a fixed grid and park the projections on the host |
+| `layerwise` | cache-dit generic component layerwise offload; set `text=true` to include the primary text encoder |
+| `svdq` | SVDQ few-shot layerwise collection and placement |
+| `cpu_offload` | diffusers model CPU offload |
+| `sequential_cpu_offload` | diffusers sequential CPU offload |
+| `adaln_host` / `adaln_host_residency` | Keep the transformer resident, stream AdaLN tables |
+| `adaln_online` | Precompute AdaLN tables for a fixed grid and park projections on the host |
+| `device_map` | Balanced multi-GPU device map |
 
-| Knob | Default | Meaning |
+`svdq` is a distinct mode because SVDQ few-shot quantization materializes weights at runtime: the
+quantization controller must own CPU placement, the deferred execution-device move, and the temporary
+layerwise offload active during the current forward. `--offload-config svdq` therefore implies
+`layerwise_offload=true` and `offload_quantized_layers_to_cpu=true` (plus optional placement keys such
+as `defer_move_to_execution_device`), while `--svdq-config` keeps only algorithm choices. It requires
+an `svdq_*` transformer type and cannot be combined with another offload mode.
+
+Layerwise and SVDQ keys:
+
+| Key | Default | Meaning |
 |---|---|---|
-| `--layerwise-async-transfer` | False | Stream-based async transfer |
-| `--layerwise-text-async-transfer` / `--no-layerwise-text-async-transfer` | inherit / force off | Text-encoder override |
-| `--layerwise-transfer-buckets` | 1 | Prefetch depth hint |
-| `--layerwise-text-transfer-buckets` | inherit | Text-encoder override |
-| `--layerwise-prefetch-limit` / `--no-layerwise-text-prefetch-limit` | off / force off | Future-prefetch target cap |
-| `--layerwise-max-copy-streams` | auto | Async copy-stream cap |
-| `--layerwise-max-inflight-prefetch-bytes` | unlimited | Residency budget (`512MiB`, `4GiB`, ...) |
-| `--layerwise-persistent-buckets` | 0 | Targets kept resident for the handle lifetime |
-| `--layerwise-persistent-bins` | 1 | Distribution bins for persistent targets |
+| `async_transfer` | True | Stream-based async transfer |
+| `transfer_buckets` | 4 | Prefetch depth hint |
+| `prefetch_limit` | False | Future-prefetch target cap |
+| `max_copy_streams` | auto | Async copy-stream cap |
+| `max_inflight_prefetch_bytes` | unlimited | Residency budget (`512MiB`, `4GiB`, ...) |
+| `persistent_buckets` | 0 | Targets kept resident for the handle lifetime |
+| `persistent_bins` | 1 | Distribution bins for persistent targets |
+| `text`, `text_async_transfer`, `text_transfer_buckets`, ... | inherit | Per-text-encoder overrides; only `layerwise` |
+| `offload_quantized_layers_to_cpu`, `defer_move_to_execution_device` | mode-dependent | SVDQ placement; only `svdq` |
 
 ## Compile and graphs
 
-| Flag | Default | Meaning |
-|---|---|---|
-| `--compile` | False | Compile the transformer (repeated blocks by default) |
-| `--disable-compile-repeated-blocks`, `--disable-compile-blocks`, `--no-regional-compile`, `--no-rc` | False | Disable repeated-block compile |
-| `--force-compile-dynamic` | False | Force dynamic shapes |
-| `--cuda-graph` | False | Capture CUDA Graph; use with `--compile` |
-| `--compile-full-graph`, `--full-graph` | False | Require a full graph; incompatible with graph breaks such as offload/streaming |
-| `--compile-vae` | False | Compile the VAE |
-| `--compile-text-encoder`, `--compile-text` | False | Compile the text encoder |
-| `--compile-controlnet` | False | Compile ControlNet |
-| `--max-autotune`, `--tune` | False | `max-autotune` mode |
+`--compile-params` / `--compile-config` is the documented compile interface. Use it for every
+component, including transformer-only compilation:
 
-`--adaln-host-residency` rejects `--cuda-graph` and `--compile-full-graph` while the AdaLN tables are
-actually streamed (no transformer quantization and no `tp`).
+| Form | Meaning |
+|---|---|
+| `--compile-config 'transformer,vae'` | Compile transformer repeated blocks + VAE encoder/decoder |
+| `--compile-config 'transformer,repeated_blocks=false'` | Full-module transformer compile |
+| `--compile-config 'transformer,dynamic=true'` | Dynamic shapes (explicit opt-in) |
+| `--compile-config 'transformer,cuda_graph=true'` | CUDA Graph; requires `repeated_blocks=false` |
+| `--compile-config 'transformer,full_graph=true'` | Full graph; incompatible with graph breaks |
+| `--compile-config 'transformer,max_autotune=true'` | Inductor max-autotune mode |
+
+The VAE defaults to static graphs and disables Inductor coordinate-descent tuning locally; it follows
+`dynamic=true` only when explicitly configured. `adaln_host` rejects CUDA Graph and full graph while
+the AdaLN tables are actually streamed (no transformer quantization and no `tp`).
 
 ## Diagnostics and memory
 
@@ -246,31 +307,82 @@ actually streamed (no transformer quantization and no `tp`).
 | `--profile-with-stack` | True | Record stacks |
 | `--profile-record-shapes` | True | Record tensor shapes |
 | `--disable-fuse-lora` | None | Skip `fuse_lora` even when LoRA weights are given |
-| `--device-map-balance`, `--device-map` | False | Balanced device map when multiple GPUs exist |
-| `--vae-tiling`, `--vae-slicing` | False | Low-memory VAE decoding |
 
-## `cache_dit.serve` server flags
+## `cache_dit.serve`
 
-`python3 -m cache_dit.serve [task] [example] [generate options] [server options]` and
-`cache-dit-serve` accept the same generation and acceleration flags, plus:
+```bash
+python3 -m cache_dit.serve [task] [example] [generate options] [server options]
+cache-dit-serve [task] [example] [generate options] [server options]
+```
+
+`serve` accepts all common generate options and adds:
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--host` / `--port` | `127.0.0.1` / `8000` | HTTP listen address |
 | `--served-model-name` | Example name | Model id in `/v1/models` |
-| `--output-dir` | `./outputs/serve` | Generated image directory |
-| `--api-key` | `$CACHE_DIT_API_KEY` | Optional bearer token |
+| `--output-dir` | `./outputs/serve` | Generated image/video directory |
+| `--api-key` | `$CACHE_DIT_API_KEY` | Optional bearer token; `/health` remains public |
 | `--max-image-mb` | `20` | Upload size limit per image |
 | `--public-url` | Request base URL | URL prefix behind a reverse proxy |
-| `--executor` | `ray` | Pipeline execution backend (first version is Ray only) |
+| `--executor {ray}` | `ray` | Execution backend; only Ray is supported |
 | `--ray-address` | None | Existing Ray cluster address |
 | `--ray-runtime-env` | None | JSON object forwarded to `ray.init` |
 | `--ray-transfer-backend` | `auto` | `auto`, `save_pretrained`, `from_pretrained`, `object_store` |
-| `--ray-use-compile` | False | Compile transformers in Ray workers |
 
-Single-GPU serving uses one Ray actor through `ray_allow_single_worker=True`; it does not fall back
-to an in-process executor. Component compile flags map to `ray_compile_*` and component names map to
-`extra_parallel_modules`, so the driver never serializes component modules into the config.
+Endpoints:
+
+| Endpoint | Meaning |
+|---|---|
+| `POST /v1/images/generations`, `POST /v1/images/edits` | T2I JSON and multipart image editing |
+| `GET /v1/images/{id}/content` | Download an image returned as a URL |
+| `POST /v1/videos`, `GET /v1/videos`, `GET /v1/videos/{id}` | Create/list/poll video jobs |
+| `GET /v1/videos/{id}/content?variant=video`, `DELETE /v1/videos/{id}` | Download/delete a completed job |
+| `GET /v1/models`, `GET /v1/models/{id}`, `GET /health`, `GET /docs` | Metadata, health, schema |
+
+Image requests accept `prompt`, `size`, `seed`, `num_inference_steps`, `guidance_scale`,
+`true_cfg_scale`, `negative_prompt`, `response_format`, `output_format`, and `n`; edits add repeatable
+`image` and optional `mask`. Video requests accept `prompt`, `seconds` or `num_frames`, `size`, `fps`,
+`seed`, `num_inference_steps`, `guidance_scale`, `true_cfg_scale`, and `negative_prompt`.
+
+Single-GPU serving uses one Ray actor through `ray_allow_single_worker=True`; multi-GPU uses one actor
+per rank. Component compile settings map to `ray_compile_*`, worker-local text-encoder quantization and
+offload settings map to serializable `ray_*` fields, and component names map to
+`extra_parallel_modules`; the driver never serializes component modules into the config.
+
+Serve rejects CUDA Graph, full graph, transformer/text/controlnet dynamic compile, max-autotune,
+disabling regional compile, device-map, and profiler/memory tracking. VAE tiling/slicing cannot be
+combined with VAE parallelism, and AdaLN cannot be combined with SVDQ few-shot layerwise offload.
+
+## `cache-dit-convert`
+
+```bash
+cache-dit-convert \
+  --model-path /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-svdq \
+  --quant-type svdq-int4-r128-dq
+
+# Equivalent module entry point
+python3 -m cache_dit.convert \
+  --model-path /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-svdq \
+  --quant-type svdq-int4-r128-dq
+```
+
+| Flag | Required | Default | Meaning |
+|---|---|---|---|
+| `--model-path` | Yes | — | Float diffusion-model directory |
+| `--save-dir` | Yes | — | Output directory for checkpoint and config |
+| `--quant-type` | Yes | — | SVDQ DQ type, e.g. `svdq-int4-r128-dq`, `svdq-nvfp4-r128-dq`, `svdq-fp8-r128-dq`, `svdq-w4a8-r128-dq`; underscores accepted |
+| `--torch-dtype {float16,bfloat16,float32}` | No | `bfloat16` | Pipeline load dtype |
+| `--device` | No | `cuda` | Quantization device |
+| `--svdq-params` | No | None | SVDQuant algorithm `k=v` options |
+| `--verbose` | No | False | Detailed quantization logs |
+
+Only `_dq` types are supported. SVDQ FP8/W4A8/W1A4/W2A4/W3A4 require `--torch-dtype bfloat16`.
+`cache-dit-convert` is independent of generate acceleration flags. It loads a plain
+`DiffusionPipeline`, quantizes the primary `transformer`, and writes
+`<save-dir>/<quant_type>.safetensors` plus `<save-dir>/quant_config.json`.
 
 ## Removed forms
 
@@ -278,7 +390,14 @@ Do not use: `--cache`, `--Fn`, `--Bn`, `--rdt`, `--parallel`, `--parallel-type`,
 `--parallel-text`, `--parallel-controlnet`, `--ulysses-anything`, `--uaa`, `--ulysses-async`,
 `--uaqkv`, `--ring-rotate-method`, `--rotate`, `--ring-no-convert-to-fp32`, `--no-fp32`,
 `--quantize`, `--q`, `--quantize-type`, `--quantize-backend`, `--attn`, `--calibrator`,
-`--taylorseer`, `--dmd`, `--foca`, `--svd`, `--hicache`, `--steps-mask`, `--mask-policy`.
+`--taylorseer`, `--dmd`, `--foca`, `--svd`, `--hicache`, `--steps-mask`, `--mask-policy`,
+`--steps`, `--height`, `--width`, `--num-frames`, `--seed`, `--negative-prompt`,
+`--extra-input-kwargs`, `--generator-device`, `--cpu-offload`, `--sequential-cpu-offload`,
+`--module-layerwise-cpu-offload`, `--layerwise-offload`, `--adaln-host-residency`, `--adaln-online`,
+`--device-map-balance`, `--compile-vae`, `--compile-text-encoder`, `--compile-controlnet`,
+`--cuda-graph`, `--compile-full-graph`, `--force-compile-dynamic`, `--max-autotune`,
+`--disable-compile-repeated-blocks`, `--vae-tiling`, `--vae-slicing`, `--ray-use-compile`,
+`--disable-per-row`, and `--config`.
 
 They are covered by the `--xxx-params` lists and `--xxx-config` aliases above. The convert CLI keeps
 its own `--quant-type`; that flag is unrelated and still valid.

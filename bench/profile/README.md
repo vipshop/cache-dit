@@ -6,7 +6,7 @@ keeps its original Torch profiling behavior.
 
 ```bash
 PYTHONPATH=src python bench/profile/run.py --help
-PYTHONPATH=src python bench/profile/run.py flux --profile --steps 3 --warmup 1 --repeat 2 \
+PYTHONPATH=src python bench/profile/run.py flux --profile --sampling-config 'steps=3' --warmup 1 --repeat 2 \
     --no-profile-with-stack --profile-dir /tmp/cache_dit_profiles
 ```
 
@@ -61,7 +61,7 @@ step includes prediction, all scheduler updates, callbacks and progress in the o
 Numeric windows exclude conditioning and decoding outside that loop.
 
 MiniMax-H3 uses the requested number of sigma grid points and performs one fewer logical step:
-`--steps 50` produces steps 0–48. Empty loops or unmatched ranges produce no trace; the runner logs
+`steps=50` produces steps 0–48. Empty loops or unmatched ranges produce no trace; the runner logs
 `empty_reason`. Early exits and errors retain the core profiler's result and cleanup semantics.
 
 ## Options
@@ -95,7 +95,7 @@ Launch under an installed `nsys` CLI with CUDA profiler API capture enabled:
 PYTHONPATH=src nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
     --capture-range=cudaProfilerApi --capture-range-end=stop --kill=none \
     -o /tmp/cache_dit_flux \
-    python bench/profile/run.py flux --steps 3 --warmup 1 --repeat 1 \
+    python bench/profile/run.py flux --sampling-config 'steps=3' --warmup 1 --repeat 1 \
         --profile --profile-collector nsys --layerwise-nvtx
 ```
 
@@ -120,9 +120,9 @@ CUDA_VISIBLE_DEVICES=0,1 PYTHONPATH=src \
 python -m torch.distributed.run --standalone --nproc_per_node=2 \
     bench/profile/run.py minimax_h3 --example-factory model.minimax_h3:create_example \
     --model-path /path/to/MiniMax-H3 \
-    --parallel-params 'tp=2,text=true' --cache-params 'type=DBCache' --compile \
-    --attn-params type=native --vae-tiling \
-    --steps 50 --height 448 --width 768 --num-frames 124 --seed 42 \
+    --parallel-params 'tp=2,text=true' --cache-params 'type=DBCache' --compile-config 'transformer' \
+    --attn-params type=native --extra-config vae_tiling=true \
+    --sampling-config 'steps=50,height=448,width=768,frames=124,seed=42' \
     --warmup 1 --warmup-num-inference-steps 50 --repeat 1 \
     --profile --profile-ranges 0-2,8-10 --no-profile-with-stack \
     --profile-name h3 --profile-dir /tmp/cache_dit_profiles
@@ -139,9 +139,9 @@ nsys profile --trace=cuda,nvtx --cuda-flush-interval=100 --sample=none --cpuctxs
     python -m torch.distributed.run --standalone --nproc_per_node=2 \
         bench/profile/run.py minimax_h3 --example-factory model.minimax_h3:create_example \
         --model-path /path/to/MiniMax-H3 \
-        --parallel-params 'tp=2,text=true' --cache-params 'type=DBCache' --compile \
-        --attn-params type=native --vae-tiling \
-        --steps 50 --height 448 --width 768 --num-frames 124 --seed 42 \
+        --parallel-params 'tp=2,text=true' --cache-params 'type=DBCache' --compile-config 'transformer' \
+        --attn-params type=native --extra-config vae_tiling=true \
+        --sampling-config 'steps=50,height=448,width=768,frames=124,seed=42' \
         --warmup 1 --warmup-num-inference-steps 50 --repeat 1 \
         --profile --profile-collector nsys --profile-ranges 0-2,8-10 --layerwise-nvtx
 ```

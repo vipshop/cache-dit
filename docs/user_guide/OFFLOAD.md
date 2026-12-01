@@ -124,49 +124,41 @@ Quick start with Cache-DiT's example CLI for layerwise offload:
 
 ```bash
 python3 -m cache_dit.generate flux \
-  --layerwise-offload \
-  --layerwise-async-transfer \
-  --layerwise-transfer-buckets 4 \
-  --layerwise-persistent-buckets 32 \
-  --layerwise-persistent-bins 4 \
-  --layerwise-prefetch-limit \
-  --layerwise-max-inflight-prefetch-bytes 8gib \
-  --layerwise-text-transfer-buckets 1 \
-  --layerwise-text-persistent-buckets 4 \
-  --layerwise-text-persistent-bins 1 \
-  --layerwise-text-max-inflight-prefetch-bytes 2gib \
-  --compile
+  --offload-config 'layerwise,async_transfer=true,transfer_buckets=4,persistent_buckets=32,persistent_bins=4,prefetch_limit=true,max_inflight_prefetch_bytes=8gib,text=true,text_transfer_buckets=1,text_persistent_buckets=4,text_persistent_bins=1,text_max_inflight_prefetch_bytes=2gib' \
+  --compile-config 'transformer'
 ```
 
 This will enable cache-dit's layerwise CPU offload for `nn.Module` components or pipeline. The text encoder is configured with a more conservative offload strategy since it is usually less expensive to offload and reload its weights on demand (only call once per denoising loop), while the transformer (call multiple times per denoising loop) module is configured with a more aggressive strategy that keeps more buckets resident and also allows a deeper async prefetch window. Adjust the offload parameters as needed to find the best latency/memory balance for your specific model and hardware.
 
 ## AdaLN Host Residency
 
-`--adaln-host-residency` is a narrower mode for models whose transformer spends a large share of
+`--offload-config adaln_host` is a narrower mode for models whose transformer spends a large share of
 its weights on per-block AdaLN modulation tables. MiniMax-H3 is the motivating case: 50 blocks of
 `Linear(2688, 6 * 5376 * 3)` are 24.2 GiB of its 62 GiB transformer. Streaming the whole transformer
-per step (as `--layerwise-offload` does) therefore copies all 62 GiB host-to-device on every step.
+per step (as `--offload-config layerwise` does) therefore copies all 62 GiB host-to-device on every step.
 
 Instead, the transformer moves to the device once, only the AdaLN tables are streamed from a pinned
 host mirror, and the text encoder keeps the full layerwise path:
 
 ```bash
 python3 -m cache_dit.generate minimax_h3 \
-  --adaln-host-residency \
-  --steps 50 --height 448 --width 768
+  --offload-config adaln_host \
+  --sampling-config 'steps=50,height=448,width=768'
 ```
 
 The transformer stays resident minus its AdaLN tables (~38 GiB for MiniMax-H3), so the per-step
 host-to-device traffic drops by that share. Under `--parallel-params tp=2` the tables are already sharded
-across the ranks, so the mode degenerates to streaming the text encoder only. `--compile` composes
-with the streamed variant too: the per-block host-to-device copy runs inside the layerwise hooks,
+across the ranks, so the mode degenerates to streaming the text encoder only.
+`--compile-config 'transformer'` composes with the streamed variant too: the per-block host-to-device
+copy runs inside the layerwise hooks,
 which are `torch.compiler.disable`d, so each streamed block becomes a graph break and the block
 compiles around it (measured 1.10–1.13× instead of the 1.18–1.59× a resident transformer gets).
-`--compile-full-graph` and `--cuda-graph` are rejected while the tables are streamed — `fullgraph`
-refuses the break by construction, and a CUDA graph would replay the stale device pointers the host
-mirror rebinds every block. A transformer-quantized (`--quantize-params` with a transformer key) or tensor-parallel (`--parallel-params tp=2`) run
+`--compile-config 'transformer,full_graph=true'` and `'transformer,cuda_graph=true'` are rejected while
+the tables are streamed — `fullgraph` refuses the break by construction, and a CUDA graph would replay
+the stale device pointers the host mirror rebinds every block. A transformer-quantized
+(`--quantize-params` with a transformer key) or tensor-parallel (`--parallel-params tp=2`) run
 keeps the transformer resident, so only the text encoder is streamed and all three knobs compose.
-`--device-map-balance` is rejected outright.
+`--offload-config device_map` is rejected outright.
 
 A vision-language conditioner is streamed with one exception: the vision tower stays on the device
 whenever the workflow conditions on frames or videos (`fl2va`, `ref2va`), and it is streamed as usual

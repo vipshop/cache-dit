@@ -82,7 +82,7 @@ enable_cache(pipe, parallelism_config=...)
 | CP 与 TP 怎么选？ | 序列长、attention 占比高、显存不够但不想切权重 → CP；只想省权重显存、heads 能整除 → TP；两者都要 → hybrid（先 CP 后 TP，4 卡起） |
 | 为什么 CP 直接报错？ | 先看 `validate_context_parallel_attention_backend`：非 cache-dit 注册的后端或 non-CP 后端会在这里 raise；再看 mesh 大小与 `heads` 整除 |
 | 为什么 CP 输出错但形状对？ | 90% 是 split/gather 双份或缺失：hook 与模型内部手工切分只能二选一；其次看 UAA 是否越界（`tensor_split` 不整除） |
-| 为什么 VAE 并行没生效？ | `check_auto_encoder` 只认 `pipe.vae`；pipeline 把 VAE 挂在 `video_vae` 时 `--parallel-params vae=true` 只 warning（"no VAE found"）不报错，需给 pipeline 加 `vae` 别名；另外 `--parallel-params vae=true` 与 `--vae-tiling` / `--vae-slicing` 互斥（断言） |
+| 为什么 VAE 并行没生效？ | `check_auto_encoder` 只认 `pipe.vae`；pipeline 把 VAE 挂在 `video_vae` 时 `--parallel-params vae=true` 只 warning（"no VAE found"）不报错，需给 pipeline 加 `vae` 别名；另外 `--parallel-params vae=true` 与 `--extra-config vae_tiling=true` / `--extra-config vae_slicing=true` 互斥（断言） |
 
 ## 4. 高频坑（详细版在各 reference）
 
@@ -106,7 +106,7 @@ enable_cache(pipe, parallelism_config=...)
 | TE-P | `test_ming_image_te_p_tiny.py` |
 | 关闭路径 | `remove_parallelism_stats()` 后重跑 baseline，确认没有残留 hook（`HookRegistry` 的 `remove_hook` 按名字递归摘） |
 
-精度/性能口径与 cache 侧一致：同 seed、同 recipe、raw float 比较；`--compile` 行 run-to-run 不收敛只能报区间。
+精度/性能口径与 cache 侧一致：同 seed、同 recipe、raw float 比较；`--compile-config 'transformer'` 行 run-to-run 不收敛只能报区间。
 
 ## 6. 文档同步
 

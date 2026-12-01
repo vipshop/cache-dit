@@ -127,7 +127,7 @@ def _maybe_compile_transformer(
   return transformer
 
 
-class RayTransformerWorker:
+class DiTTransformerWorker:
   """Ray actor body that owns one rank of a cache-dit parallel transformer.
 
   :param rank: Global rank assigned by the Ray engine.
@@ -303,7 +303,7 @@ class RayTransformerWorker:
     device_args = device_tensor_tree(args, self.device)
     device_kwargs = device_tensor_tree(kwargs, self.device)
     if self.transformer is None:
-      raise RuntimeError("RayTransformerWorker.forward called before load_transformer.")
+      raise RuntimeError("DiTTransformerWorker.forward called before load_transformer.")
     with torch.no_grad():
       output = self.transformer(*device_args, **device_kwargs)
     if self.rank != 0:
@@ -316,7 +316,7 @@ class RayTransformerWorker:
     destroy_worker_process_group()
 
 
-class RayPipelineWorker:
+class DiTPipelineWorker:
   """Ray actor body that owns one full pipeline and one distributed rank.
 
   :param rank: Global rank assigned by the Ray engine.
@@ -380,6 +380,13 @@ class RayPipelineWorker:
     skip_initial_move = should_skip_initial_few_shot_pipeline_move_from_config(self.quantize_config)
     adaln_enabled = (self.parallelism_config.ray_adaln_host_residency
                      or self.parallelism_config.ray_adaln_online)
+    offload_enabled = adaln_enabled or self.parallelism_config.ray_offload_type in (
+      "layerwise",
+      "cpu_offload",
+      "sequential_cpu_offload",
+      "adaln_host",
+      "adaln_online",
+    )
     if adaln_enabled and skip_initial_move:
       raise ValueError("Ray AdaLN host/online placement cannot be combined with SVDQ few-shot "
                        "layerwise offload; the quantization controller must own initial placement.")
@@ -392,7 +399,7 @@ class RayPipelineWorker:
       for name, component in current_pipe.components.items():
         if not isinstance(component, torch.nn.Module):
           continue
-        if adaln_enabled:
+        if offload_enabled:
           continue
         if preserve_factory_offload and get_layerwise_offload_handles(component):
           continue
@@ -428,6 +435,9 @@ class RayPipelineWorker:
     elif self.parallelism_config.attention_backend not in (None, "native"):
       from ..attention import set_attn_backend
       set_attn_backend(self.pipe, self.parallelism_config.attention_backend)
+    if self.parallelism_config.ray_text_encoder_quantize_config is not None:
+      from ..quantization.components import quantize_text_encoder
+      quantize_text_encoder(self.pipe, self.parallelism_config.ray_text_encoder_quantize_config)
     if par_config is not None:
       place_components(self.pipe)
 
@@ -454,18 +464,32 @@ class RayPipelineWorker:
     if self.parallelism_config.ray_compile_controlnet:
       compile_controlnet(self.pipe)
     if self.parallelism_config.ray_compile_vae:
-      compile_vae(self.pipe)
-    if adaln_enabled:
+      compile_vae(self.pipe, **self.parallelism_config.ray_vae_compile_kwargs)
+    if offload_enabled or self.parallelism_config.ray_vae_tiling or self.parallelism_config.ray_vae_slicing:
       import argparse
-      from ..cli.offload import maybe_adaln_host_residency
+      from ..offload.components import (
+        maybe_adaln_host_residency,
+        maybe_cpu_offload,
+        maybe_generic_module_offload,
+        maybe_vae_tiling_or_slicing,
+      )
 
       args = argparse.Namespace(
         adaln_host_residency=self.parallelism_config.ray_adaln_host_residency,
         adaln_online=self.parallelism_config.ray_adaln_online,
+        vae_tiling=self.parallelism_config.ray_vae_tiling,
+        vae_slicing=self.parallelism_config.ray_vae_slicing,
+        parallel_vae="vae" in (self.parallelism_config.extra_parallel_modules or []),
         **self.parallelism_config.ray_adaln_kwargs,
+        **self.parallelism_config.ray_offload_kwargs,
       )
+      maybe_vae_tiling_or_slicing(args, self.pipe)
       with torch.no_grad():
-        maybe_adaln_host_residency(args, self.pipe)
+        if adaln_enabled:
+          maybe_adaln_host_residency(args, self.pipe)
+        else:
+          maybe_cpu_offload(args, self.pipe)
+          maybe_generic_module_offload(args, self.pipe)
     return self.device_info()
 
   def load_pipeline_from_pretrained(
@@ -627,7 +651,7 @@ class RayPipelineWorker:
     """
 
     if self.pipe is None:
-      raise RuntimeError("RayPipelineWorker.call called before load_pipeline.")
+      raise RuntimeError("DiTPipelineWorker.call called before load_pipeline.")
     device_args = device_tensor_tree(args, self.device)
     device_kwargs = device_tensor_tree(kwargs, self.device)
     generator = device_kwargs.get("generator")
@@ -649,3 +673,8 @@ class RayPipelineWorker:
         cleanup_pending_few_shot(self.pipe)
     finally:
       destroy_worker_process_group()
+
+
+# Backward-compatible import names; Ray reports the semantic class names in worker logs.
+RayTransformerWorker = DiTTransformerWorker
+RayPipelineWorker = DiTPipelineWorker

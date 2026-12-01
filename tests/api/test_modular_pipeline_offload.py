@@ -97,7 +97,7 @@ def test_cpu_offload_switch_falls_back_to_layerwise_for_modular(monkeypatch):
   transformer = torch.nn.Sequential(torch.nn.Linear(4, 4, bias=False))
   pipe = _fake_modular_pipeline({"transformer": transformer})
 
-  from cache_dit.cli import offload as offload_mod
+  from cache_dit.offload import components as offload_mod
 
   applied = []
   monkeypatch.setattr(

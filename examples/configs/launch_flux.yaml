@@ -1,0 +1,31 @@
+parallel:
+  ulysses: 4
+
+quant_communicate:
+  bits: 6
+
+cache:
+  type: DBCache
+  rdt: 0.15
+
+calibrator:
+  type: taylorseer
+  order: 1
+
+quantize:
+  quant_type: float8_per_row
+
+attn:
+  type: ffpa
+  bits: 8
+
+compile:
+  components:
+    - transformer
+    - vae
+
+sampling:
+  height: 1024
+  width: 1024
+  steps: 28
+  seed: 0

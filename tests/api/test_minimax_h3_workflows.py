@@ -309,7 +309,11 @@ def test_fl2va_example_defaults_to_the_demo_frames(monkeypatch):
 
   # `Example.__init__` performs the (single-process) distributed init, so the namespace has to come
   # from the real parser rather than from the minimal stub the input tests use.
-  monkeypatch.setattr(sys, "argv", ["cache_dit.generate", "minimax_h3_fl2va", "--steps", "1"])
+  monkeypatch.setattr(
+    sys,
+    "argv",
+    ["cache_dit.generate", "minimax_h3_fl2va", "--sampling-config", "steps=1"],
+  )
   args = get_example_args()
   example = minimax_h3_fl2va_example(args)
   assert example.init_config.task_type is ExampleType.FL2VA
@@ -593,16 +597,12 @@ def profiled_workflow(request, monkeypatch, tmp_path):
     "1",
     "--repeat",
     "2",
-    "--steps",
-    "5",
+    "--sampling-config",
+    "steps=5,seed=11,generator_device=cpu",
     "--warmup-num-inference-steps",
     "2",
-    "--seed",
-    "11",
     "--warmup-seed",
     "23",
-    "--generator-device",
-    "cpu",
     "--profile",
     "--profile-ranges",
     "0,2",

@@ -268,10 +268,15 @@ def test_cli_offload_kwargs_use_the_declared_subtree_filter():
   216 GiB OOM this model avoids by declaring its own filter.
   """
 
-  from cache_dit.cli.utils import _declared_offload_owner, _layerwise_kwargs_for, get_args
+  from cache_dit.cli.utils import (
+    _declared_offload_owner,
+    _layerwise_kwargs_for,
+    get_args,
+    maybe_postprocess_args,
+  )
 
   transformer = tiny_transformer()
-  args = get_args(parse=False).parse_args([])
+  args = maybe_postprocess_args(get_args(parse=False).parse_args([]))
   kwargs = _layerwise_kwargs_for(
     args,
     target_name="transformer",

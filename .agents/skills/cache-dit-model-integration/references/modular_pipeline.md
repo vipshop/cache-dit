@@ -323,7 +323,7 @@ TP planner notes for a FLUX.3-like FFN (`Flux3FeedForward`):
 - [ ] CLI: python3 -m cache_dit.generate <name> list entry, baseline + --cache-params 'type=DBCache'
 - [ ] CP: CUDA_VISIBLE_DEVICES=6,7 python3 -m cache_dit.generate <name> --parallel-params 'ulysses=2'
       (and a non-divisible resolution with --parallel-params ulysses_anything=true)
-- [ ] offload: --module-layerwise-cpu-offload (and --cpu-offload, which must fall back to it)
+- [ ] offload: --offload-config layerwise (and --offload-config cpu_offload, which must fall back to it)
       -> peak memory drops, image stays bit-exact vs baseline
 - [ ] optional prompt-rewrite stage: policy decided and recorded (pop for benchmarks, inject for
       production), and the prompt used for comparisons is identical across every config
@@ -375,12 +375,12 @@ night"): 10.47 s → 6.77 s (1.55×), 8/16 steps cached, PSNR 39.03 / SSIM 0.996
 | CP Ulysses (2 GPU) | 3.20 s (1.53×) | 40.13 / 0.9899 (vs 1 GPU baseline) |
 | CP Ring (2 GPU) | 2.95 s (1.66×) | 38.48 / 0.9816 |
 | CP Ulysses + cache | 2.54 s (1.93×) | 33.95 / 0.9527 |
-| CP Ulysses + `--compile` | 2.73–2.74 s (1.79×) | 34.84–35.81 / 0.9484–0.9555 |
-| TP + `--compile` | 2.61 s (1.88×) | 36.76–37.83 / 0.9708–0.9746 |
+| CP Ulysses + `--compile-config 'transformer'` | 2.73–2.74 s (1.79×) | 34.84–35.81 / 0.9484–0.9555 |
+| TP + `--compile-config 'transformer'` | 2.61 s (1.88×) | 36.76–37.83 / 0.9708–0.9746 |
 | CP Ulysses, I2I (`flux3_edit`) | 6.58 s (1.58× vs 10.42 s) | 40.28 / 0.9849 |
 | CP Ulysses + UAA, 528×528 (1089 image tokens) | 1.08 s | 46.28 / 0.9987 (vs 1 GPU 528×528) |
 
-`--compile` stacks with both parallelisms (CP −0.46 s, TP −0.41 s, ≈+15 % throughput) and keeps the
+`--compile-config 'transformer'` stacks with both parallelisms (CP −0.46 s, TP −0.41 s, ≈+15 % throughput) and keeps the
 runs reproducible within ~2–4 dB (CP: 37.95 dB between two processes; TP: 40.69 dB), i.e. much
 tighter than the 1-GPU fp8+compile case. It costs 4–5 dB against the non-compiled variants
 (40.1 → 34.8–35.8 for CP, 42.0 → 36.8–37.8 for TP), the same bf16-compile penalty measured on 1 GPU.
@@ -392,7 +392,7 @@ stream); pick TP when the weights dominate. `parallelism_config` also allows com
 
 ### 7.1 Quantization: fp8 per-row + compile
 
-`python3 -m cache_dit.generate flux3 --quantize-params quant_type=float8_per_row --compile [--cache-params 'type=DBCache']`
+`python3 -m cache_dit.generate flux3 --quantize-params quant_type=float8_per_row --compile-config 'transformer' [--cache-params 'type=DBCache']`
 (an omitted `quant_type` defaults to
 torchao `float8_per_row`, i.e. `Float8DynamicActivationFloat8WeightConfig`). Regional quantization
 covers the 4 block stacks only: 258 linear layers (`43 blocks x 6`), 0 skipped.
@@ -413,7 +413,7 @@ rowwise `addmm_float8_unwrapped_inference` (`torch._scaled_mm`) runs unfused in 
 `quantization/torchao/scaled_mm.py`), and the combination reaches 2.08× — more than fp8 (1.11×)
 and compile (1.24×) add up to.
 
-**`--compile` is not bit-reproducible.** Two identical runs of the same config differ by
+**`--compile-config 'transformer'` is not bit-reproducible.** Two identical runs of the same config differ by
 PSNR ≈ 34 dB / SSIM ≈ 0.93 (fp8) and ≈ 38 dB / 0.97 (bf16), while the non-compiled runs are
 bit-identical (PSNR inf). The cached-step set and latency stay stable (5/16 steps, ±0.01 s), so the
 drift is Inductor kernel/fusion numerics amplified by the 16-step sampler — budget for it when
@@ -421,7 +421,7 @@ judging fp8 on high-frequency content: SSIM lands in a 0.89–0.94 band, i.e. ri
 acceptance bar, whereas PSNR stays comfortably above 30.
 ### 7.2 Layerwise offload
 
-`--module-layerwise-cpu-offload` (alias `--layerwise-offload`) and the public
+`--offload-config layerwise` (alias `--offload-config layerwise`) and the public
 `cache_dit.layerwise_offload(pipe, module_names=[...])` stream the DiT block by block and are
 bit-exact on FLUX.3:
 
@@ -429,7 +429,7 @@ bit-exact on FLUX.3:
 |---|---|---|---|
 | bf16 baseline | 4.91 s | 21.21 GiB | — |
 | + layerwise offload (all components) | 8.07 s | **3.11 GiB** | inf / 1.0000 (bit-exact) |
-| + offload + `--layerwise-async-transfer` | 7.91 s | 11.40 GiB | inf / 1.0000 |
+| + offload + `async_transfer=true` | 7.91 s | 11.40 GiB | inf / 1.0000 |
 | + offload + cache | 6.46 s | 3.16 GiB | 34.21 / 0.9569 (= cache only) |
 | + offload + CP (2 GPU) | 6.48 s | 3.11 GiB | 40.13 / 0.9899 (= CP only) |
 | + offload + TP (2 GPU) | 22.27 s | 3.11 GiB | 42.02 / 0.9940 (= TP only) |
@@ -441,7 +441,7 @@ Four things had to be modular-pipeline aware:
 1. **Component discovery.** `_collect_public_offload_roots` only special-cased `DiffusionPipeline`
    and fell back to `vars(pipe)` for anything else. It now resolves a modular pipeline from its
    public `components` mapping, i.e. it offloads the same roots a diffusion pipeline would.
-2. **`--cpu-offload` / `--sequential-cpu-offload`.** Those map to diffusers'
+2. **`--offload-config cpu_offload` / `--offload-config sequential_cpu_offload`.** Those map to diffusers'
    `enable_(sequential_)cpu_offload`, which a `ModularPipeline` does not have
    (`AttributeError: 'Flux3DistilledModularPipeline' object has no attribute
    'enable_model_cpu_offload'`). They now log the fallback and stream the components with cache-dit's
@@ -459,14 +459,14 @@ Four things had to be modular-pipeline aware:
    `_schedule_target_offload` only know how to stage mirror entries, so the forward hooks now route
    mirror-less targets through `_ensure_target_on_onload_device` / `_release_target_to_offload_device`
    (whole-module moves). Before that fix, `--quantize-params quant_type=float8_per_row
-   --module-layerwise-cpu-offload --layerwise-async-transfer` reported "with async transfer" but
+   --offload-config 'layerwise,async_transfer=true'` reported "with async transfer" but
    kept every weight on the GPU.
 
-`--layerwise-async-transfer` trades memory for overlap: it keeps a prefetch window of targets
+`async_transfer=true` trades memory for overlap: it keeps a prefetch window of targets
 resident (11.4 GiB instead of 3.1 GiB for bf16) for a small latency gain (7.91 s vs 8.07 s).
 
 Offload composes with cache and CP without changing their numerics (bit-identical to the
-non-offload run). `--compile --quantize-params quant_type=float8_per_row --module-layerwise-cpu-offload`
+non-offload run). `--compile-config 'transformer' --quantize-params quant_type=float8_per_row --offload-config layerwise`
 does **not** work yet:
 Dynamo fails on the per-step `module.to()` with `RuntimeError: Polyfill handler ... does not have a
 traceable function`. Use fp8+compile or fp8+offload, not both.
@@ -504,7 +504,7 @@ Notes:
   (`calibrate_fn` + `serialize_to` + `smooth_strategy="activation"`).
 * **Not bit-reproducible**: two identical runs of `svdq_nvfp4_r32_dq` differ by PSNR 31.4 dB /
   SSIM 0.927 (the DQ path re-quantizes and re-packs per process; fp8 per-row is bit-exact by
-  comparison). Judge SVDQ quality over repeated runs, the same way as `--compile`.
+  comparison). Judge SVDQ quality over repeated runs, the same way as `--compile-config 'transformer'`.
 * **Combinations**: cache and layerwise offload both work on top of it; offload drops the peak to
-  3.11 GiB and its only cost is the per-leaf streaming latency. `--compile` + SVDQ + offload is
+  3.11 GiB and its only cost is the per-leaf streaming latency. `--compile-config 'transformer'` + SVDQ + offload is
   untested (the fp8 variant already fails, see §7.2).

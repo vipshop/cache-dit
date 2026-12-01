@@ -238,7 +238,7 @@ below matter when you vendor a release whose loader is its own (entry point 1, f
 |---|---|---|
 | `torch_dtype` / `dtype` | accept both spellings; support a per-component mapping (`{"default": bf16, "vae": fp32}`) | `_resolve_dtypes()` |
 | `quantization_config` | ignore with a warning: cache-dit quantizes the DiT itself, diffusers' quantizer cannot find the blocks | warn + drop |
-| `device_map` | **raise** — the CLI skips `pipe.to(device)` whenever `--device-map-balance` is set, so accepting it would leave the pipeline on CPU | `NotImplementedError` |
+| `device_map` | **raise** — the CLI skips `pipe.to(device)` whenever `--offload-config device_map` is set, so accepting it would leave the pipeline on CPU | `NotImplementedError` |
 | `trust_remote_code` | ignore; the code is local | debug log |
 | `transformer` / `vae` / `text_encoder` / `scheduler` | honour them; the CLI uses them to inject pre-built components, and silently ignoring them breaks LoRA/scheduler overrides | used as-is |
 | `controlnet` | reject if the model has no ControlNet path | `ValueError` |
@@ -483,7 +483,7 @@ doubles as the §3.6 "did the copy change anything?" gate.
    a coherent-looking-but-wrong image, not a crash.
 4. **A locally copied VAE / text encoder disables VAE-P / TE-P** without any error (§9).
 5. **`device_map` accepted by a vendored `from_pretrained`.** The CLI skips `pipe.to(device)` for
-   `--device-map-balance`, so the run ends up entirely on CPU; fail fast instead.
+   `--offload-config device_map`, so the run ends up entirely on CPU; fail fast instead.
 6. **`quantization_config` forwarded into the release loader.** It cannot find the blocks; warn and
    quantize through cache-dit's own flags.
 7. **Tokenizer next to the text encoder is an assumption, not a rule.** Pass the tokenizer directory
@@ -493,7 +493,7 @@ doubles as the §3.6 "did the copy change anything?" gate.
 9. **Two edits to the same planner file applied in parallel can overwrite each other** (MOSS lost its
    CP planner registration this way, surfacing as `No planner registered under name: ...`). Apply
    multi-site edits serially and re-read the registry after editing.
-10. **`--compile` compiles one graph per skip-set value** when the block branches on `skip_layers`
+10. **`--compile-config 'transformer'` compiles one graph per skip-set value** when the block branches on `skip_layers`
     (cond vs uncond), which explains a long first-run warmup (MOSS: 162 s) and is not a bug.
 11. **(Migration) A leftover `PatchFunctor` stops running** once the class moves into `cache_dit.*`:
     `is_from_diffusers()` returns False, the functor returns the module untouched, and the run
@@ -552,7 +552,7 @@ Notes for the next custom model:
   every CP run needs `--parallel-params ulysses_anything=true`. Check divisibility before promising Ring.
 * VAE-P needs a latent larger than the VAE tile threshold (1536² here), otherwise the patch is a
   no-op that still reports success.
-* `--compile` goes block-level ("Compiling repeated blocks"), warmup 162 s, 12 steps in 1.69 s.
+* `--compile-config 'transformer'` goes block-level ("Compiling repeated blocks"), warmup 162 s, 12 steps in 1.69 s.
 
 ## 15. Second-pass optimization of an existing diffusers pipeline (`_NAME`)
 
@@ -617,7 +617,7 @@ Prefix registries match with `cls_name.startswith(name)` and take the **first** 
 | same file | pick the fused `PatchFunctor` when `pipe.__class__.__name__.startswith("_")` | cache path installs the stock forward and drops the fusion |
 | CP planner | `ContextParallelismPlannerRegister.register("_<Model>")`, plus a `patch_functor()` hook so CP installs the *fused* functor | CP splits/gathers never installed, or installed over the fused forward |
 | TP planner | `TensorParallelismPlannerRegister.register("_<Model>Transformer2DModel")` | TP falls back to a generic plan |
-| `cli/compile.py` `_class_maybe_force_compile_dynamic` | `"_<Model>"` | `dynamic` differs from stock, so the TP+compile arm is not comparable |
+| `cli/compile.py` `_class_maybe_compile_dynamic` | `"_<Model>"` | `dynamic` differs from stock, so the TP+compile arm is not comparable |
 | `cli/examples.py` | `<model>_fused` (+ turbo variant) examples | no CLI path to the optimized pipeline |
 | `kernels/models/__init__.py`, `kernels/__init__.py` | new `__all__` entries | `test_public_api_matches_all` fails |
 | `setup.py` `_required_models_sources()` | every new `.cu` / `.cpp` | the file is **never compiled** (the list is explicit, not a glob) |

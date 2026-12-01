@@ -436,7 +436,7 @@ Scope:
 - Refused at `enable_cache`: `seacache_ab_schedule`, `enable_separate_cfg`, `steps_computation_mask` (a jump moves the schedule position its indices read), and transformer-only enablement.
 - `max_cached_steps=0` and a tiny `softcache_tau` are both bit-identical to no cache.
 - A pipeline that runs the transformer twice per sampler step (true CFG) is measured once per step, as in the reference loop.
-- A padded step returns the previous output before the offload hook runs, so `--cpu-offload` moves no weights for it.
+- A padded step returns the previous output before the offload hook runs, so `--offload-config cpu_offload` moves no weights for it.
 - `torch.compile` works when `enable_cache` runs before compiling. The probe is read through a `torch.compiler.disable`d wrapper on the first block's `norm1` (a forward hook would fire only while tracing, because compiled code calls submodule `forward` directly), so it costs one graph break per step. On FLUX.1-dev 1024² 28 steps that is 5.6s against 6.3s eager, versus 14.8s with the same compile and no cache. `fullgraph=True` rejects the graph break. Enabling the cache on an already-compiled transformer leaves the probe out of the graph, so SoftCache warns once and computes every step; call `torch._dynamo.reset()` after enabling to recover.
 
 A FLUX.1-dev check (1024², 50 steps, guidance 3.5, 8 DPG prompts, A100-40GB, bf16, no compile), F1B0, warmup 1, no caps, against the reference implementation on the same box and seeds. Residual Motion uses β=1 up to τ=0.5 and β=0.5 above it, as in the paper. PSNR / SSIM / LPIPS are against the uncached 50-step image.
