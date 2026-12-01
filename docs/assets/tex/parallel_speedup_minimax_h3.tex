@@ -21,34 +21,34 @@
 
 \begin{document}
 \begin{tikzpicture}[x=1cm, y=1cm]
-  \path[use as bounding box] (-2.62,-0.02) rectangle (16.25,2.08);
-  \fill[bg, rounded corners=0.30cm] (-2.60,0) rectangle (16.22,2.06);
+  \path[use as bounding box] (-2.78,-0.02) rectangle (16.25,2.08);
+  \fill[bg, rounded corners=0.30cm] (-2.76,0) rectangle (16.22,2.06);
 
   \draw[axisline, line width=0.6pt] (0,1.95) -- (0,0.24);
 
   \fill[bargrey] (0,1.45) rectangle (14.080,1.78);
   \fill[barblue!55] (0,0.94) rectangle (1.364114,1.27);
-  \fill[barblue] (0,0.43) rectangle (0.72658,0.76);
+  \fill[barblue] (0,0.43) rectangle (0.53326,0.76);
 
   \node[anchor=east, text=ink] at (-0.32,1.615) {\fontsize{8.6}{9}\selectfont\bfseries 1 GPU};
-  \node[anchor=east, text=muted] at (-0.32,1.34) {\fontsize{5.0}{7}\selectfont AdaLN offload (\textcolor{accent}{BF16})};
+  \node[anchor=east, text=muted] at (-0.32,1.34) {\fontsize{5.0}{7}\selectfont AdaLN offload (\textcolor{accent}{\bfseries BF16})};
 
   \node[anchor=east, text=accent] at (-0.32,1.105) {\fontsize{8.6}{9}\selectfont\bfseries 4 GPUs};
-  \node[anchor=east, text=muted] at (-0.32,0.85) {\fontsize{5.0}{7}\selectfont \textcolor{accent}{FP8}, FP6 comm};
+  \node[anchor=east, text=muted] at (-0.32,0.85) {\fontsize{5.0}{7}\selectfont \textcolor{accent}{\bfseries FP8}, FP6 comm};
 
   \node[anchor=east, text=accent] at (-0.32,0.595) {\fontsize{8.6}{9}\selectfont\bfseries 8 GPUs};
-  \node[anchor=east, text=muted] at (-0.32,0.34) {\fontsize{5.0}{7}\selectfont \textcolor{accent}{FP8}, FP6 comm};
+  \node[anchor=east, text=muted] at (-0.32,0.34) {\fontsize{5.0}{7}\selectfont \textcolor{accent}{\bfseries NVFP4}, FP6 comm};
 
   \node[anchor=east, text=ink, inner sep=0pt] at (15.95,1.615) {\fontsize{9}{9}\selectfont\bfseries 1027.63\,\textcolor{muted}{\mdseries\fontsize{6.2}{7}\selectfont s}};
   \node[anchor=west, text=accent, inner sep=0pt] at (1.47,1.105) {\fontsize{9}{9}\selectfont\bfseries 99.56\,\textcolor{accent!70}{\mdseries\fontsize{6.2}{7}\selectfont s}};
-  \node[anchor=west, text=accent, inner sep=0pt] at (0.84,0.595) {\fontsize{9}{9}\selectfont\bfseries 53.03\,\textcolor{accent!70}{\mdseries\fontsize{6.2}{7}\selectfont s}};
+  \node[anchor=west, text=accent, inner sep=0pt] at (0.65,0.595) {\fontsize{9}{9}\selectfont\bfseries 38.92\,\textcolor{accent!70}{\mdseries\fontsize{6.2}{7}\selectfont s}};
 
   \draw[ink, line width=0.55pt, -{Stealth[length=2.4mm, width=1.9mm]}]
-    (14.08,1.42) .. controls (13.35,0.92) and (8.60,0.58) .. (1.90,0.60);
-  \node[text=ink, inner sep=0pt] at (8.72,1.16) {\fontsize{7.2}{8}\selectfont 94.8\% lower latency};
+    (14.08,1.42) .. controls (13.35,0.92) and (8.60,0.58) .. (1.70,0.60);
+  \node[text=ink, inner sep=0pt] at (8.72,1.16) {\fontsize{7.2}{8}\selectfont 96.2\% lower latency};
 
-  \node[anchor=south east, text=accent, inner sep=0pt] at (15.95,0.60) {\fontsize{15}{15}\selectfont\bfseries 19.38×};
-  \node[anchor=east, text=accent!80, inner sep=0pt] at (15.95,0.34) {\fontsize{6.2}{7}\selectfont 1.88× faster vs.\ 4 GPUs};
+  \node[anchor=south east, text=accent, inner sep=0pt] at (15.95,0.60) {\fontsize{15}{15}\selectfont\bfseries 26.40×};
+  \node[anchor=east, text=accent!80, inner sep=0pt] at (15.95,0.34) {\fontsize{6.2}{7}\selectfont 2.56× faster vs.\ 4 GPUs};
   \node[anchor=east, text=muted, inner sep=0pt] at (15.95,0.14) {\fontsize{6.2}{7}\selectfont vs.\ 1 GPU};
 
   \node[text=muted, inner sep=0pt] at (7.135,0.14) {\fontsize{6.2}{7}\selectfont {\fontsize{7.2}{8}\selectfont\textcolor{accent}{\bfseries MiniMax-H3}} \textperiodcentered\ 50 steps \textperiodcentered\ 1344×768 \textperiodcentered\ 124 frames @ 24 fps \textperiodcentered\ NVIDIA PRO 5000 (PCIe, no NVLink)};
