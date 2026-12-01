@@ -107,6 +107,43 @@ def _resolve_cli_quantization(args) -> None:
   programmatically.
   """
 
+  from ..quantization.serialization import detect_quantized_pipeline
+
+  model_path = getattr(args, "model_path", None)
+  manifest = detect_quantized_pipeline(model_path) if model_path else None
+  args.quantized_pipeline_manifest = manifest
+  args.quantized_svdq_overrides = {}
+  if manifest is not None:
+    if args.quantize_params is not None:
+      raise ValueError("A quantized pipeline checkpoint already contains quantized weights; "
+                       "--quantize-config cannot be applied again.")
+    entries = list(manifest["components"].values())
+    has_svdq = any(entry.get("serialization") == "svdq" for entry in entries)
+    has_native = any(
+      entry.get("serialization") in {"native_fp8", "native_fp4"} for entry in entries)
+    raw_svdq = args.svdq_params or {}
+    if raw_svdq and not has_svdq:
+      raise ValueError("--svdq-params requires a checkpoint containing an SVDQ component.")
+    resolved_svdq = resolve_param_pairs(raw_svdq, SVDQ_PARAM_SPECS, "--svdq-params")
+    unsupported = set(resolved_svdq) - {"runtime_kernel", "lora_layout"}
+    if unsupported:
+      raise ValueError("Only runtime_kernel and lora_layout may override a serialized SVDQ "
+                       f"checkpoint; got {sorted(unsupported)}.")
+    args.quantized_svdq_overrides = resolved_svdq
+    if getattr(args, "offload_type", None) == "svdq":
+      if not has_svdq:
+        raise ValueError("--offload-params type=svdq requires an SVDQ checkpoint.")
+      args.module_layerwise_cpu_offload = True
+    if has_native and (getattr(args, "parallel_degrees", {}) or {}).get("tp", 1) > 1:
+      raise ValueError("Native FP8/FP4 checkpoints cannot be tensor-parallelized after loading; "
+                       "use Ulysses/Ring parallelism instead.")
+    args.quantize = False
+    args.quantize_type = None
+    args.quantize_exclude_layers = None
+    args.quantize_fields = {}
+    args.svdq_kwargs = None
+    return
+
   args.quantize_params = normalize_quantize_params(args.quantize_params)
   fields = resolve_param_pairs(args.quantize_params, QUANTIZE_PARAM_SPECS, "--quantize-params")
 
@@ -288,6 +325,18 @@ def maybe_quantize_transformer(
   return pipe_or_adapter
 
 
+def _text_encoder_exclude_layers() -> List[str]:
+  """Return exclusions suitable for Transformers text encoders.
+
+  The DiT-only bare ``mod`` pattern also matches every ``model.*`` submodule in
+  Qwen3-VL, which would silently leave all transformer layers unquantized.
+
+  :returns: Default exclusions without the DiT-only bare ``mod`` pattern.
+  """
+
+  return [pattern for pattern in DEFAULT_EXCLUDE_LAYERS if pattern != "mod"]
+
+
 def maybe_quantize_text_encoder(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
@@ -306,7 +355,7 @@ def maybe_quantize_text_encoder(
       svdq_kwargs=None,
       fp8_fused_mlp=False,
       fp4_fused_mlp=False,
-      exclude_layers=list(DEFAULT_EXCLUDE_LAYERS),
+      exclude_layers=_text_encoder_exclude_layers(),
     ),
   )
 

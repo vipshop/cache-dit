@@ -53,7 +53,7 @@ python3 -m cache_dit.generate flux \
 The three online FP8 types can run on two independent backends:
 
 - <span style="color:#c77dff;">torchao</span>: the historical path, using TorchAO's Float8Tensor. `per_row` and `per_tensor` use `torch._scaled_mm`; `per_block` uses TorchAO's Triton blockwise GEMM. Requires torchao and works on <span style="color:#c77dff;">>=sm89</span>.
-- <span style="color:#c77dff;">cache_dit</span>: Cache-DiT's own E4M3 quantize plus a GEMM selected by `use_native`. It has no torchao runtime dependency, supports the same three granularities, and currently requires <span style="color:#c77dff;">sm100 or newer</span>. CUDA Graph-safe, but TP/DTensor sharding and serialized FP8 checkpoints are not supported. `per_tensor_fallback` is a TorchAO/TP compatibility switch and has no effect on this backend. Under `torch.compile`, activation quantization switches to an equivalent pure-Torch implementation so Inductor can fuse it; eager keeps the custom quantize kernel.
+- <span style="color:#c77dff;">cache_dit</span>: Cache-DiT's own E4M3 quantize plus a GEMM selected by `use_native`. It has no torchao runtime dependency, supports the same three granularities, and currently requires <span style="color:#c77dff;">sm100 or newer</span>. CUDA Graph-safe, but TP/DTensor sharding after checkpoint loading is not supported. `cache-dit-convert` can serialize all three native FP8 granularities into a complete pipeline checkpoint. `per_tensor_fallback` is a TorchAO/TP compatibility switch and has no effect on this backend. Under `torch.compile`, activation quantization switches to an equivalent pure-Torch implementation so Inductor can fuse it; eager keeps the custom quantize kernel.
 
 For the cache-dit FP8 backend, `fp8_gemm` uses the native CUTLASS collective by default for all three modes. `use_native=False` selects the `torch._scaled_mm` reference path for per-row and per-tensor; per-block always uses the native blockwise path. Unsupported Linear shapes are handled through automatic padding and output slicing, so users do not need to align layer dimensions manually.
 
@@ -98,7 +98,7 @@ Three structural passes are supported: standard diffusers `FeedForward` blocks w
 
 For GELU, the first FP8 GEMM applies bias and activation in its CUTLASS EVT. The second layer still performs the original dynamic activation quantization: per-row scales require a full-row amax and per-tensor scales require a global amax, so this path deliberately does not claim SVDQ-style local qout or dense-store elimination. For SwiGLU, the next layer's CUDA producer computes `value * silu(gate)`, amax, and E4M3 quantization without materializing a separate gated BF16 tensor. SiLU and multiplication retain their BF16 rounding order under both eager execution and `torch.compile`.
 
-The fused path supports all three native FP8 granularities, fake tensors, full-graph compile, and CUDA Graph capture. `torch._scaled_mm` and `_scaled_mm_v2` do not expose an activation epilogue; requesting activation with `use_native=False` therefore raises instead of silently applying a separate kernel. Existing TP/DTensor and online-only restrictions of the native FP8 backend are unchanged.
+The fused path supports all three native FP8 granularities, fake tensors, full-graph compile, and CUDA Graph capture. `torch._scaled_mm` and `_scaled_mm_v2` do not expose an activation epilogue; requesting activation with `use_native=False` therefore raises instead of silently applying a separate kernel. The native FP8 backend still rejects TP/DTensor sharding after checkpoint loading. Pipeline conversion preserves the fused-MLP setting and reapplies its structural passes when the checkpoint is loaded.
 
 ## FP8 Quantization
 
@@ -238,8 +238,10 @@ Requirements and limits:
   supported through automatic padding and output slicing. For best performance,
   prefer `in_features % 256 == 0` and `out_features % 128 == 0`, which avoids
   padding copies.
-- The path is online-only: `calibrate_fn`, `serialize_to`, TP/DTensor weights and
-  serialized NVFP4 checkpoints are not supported.
+- `calibrate_fn` and TP/DTensor sharding after checkpoint loading are not supported.
+  `cache-dit-convert --quantize-config 'nvfp4,backend=cache_dit'` serializes the
+  packed native weights into a complete pipeline checkpoint. The lower-level
+  `QuantizeConfig(serialize_to=...)` spelling remains SVDQ-only.
 - `nvfp4_weight_only` continues to use TorchAO, and `AUTO` still routes plain
   `nvfp4` to TorchAO. Only an explicit `backend="cache_dit"` selects this path.
 
@@ -1186,7 +1188,7 @@ python -m cache_dit.generate flux2_klein_4b --quantize-params quant_type=svdq_in
 # runtime quantization latency because more warmup forwards are needed before quantization happens.
 ```
 
-Unlike the PTQ workflow, SVDQ dynamic quantization is <span style="color:green;">in-memory only</span>. It does not require <span style="color:#c77dff;">calibrate_fn</span> or <span style="color:#c77dff;">serialize_to</span>, and it does not support <span style="color:#c77dff;">load()</span> from a serialized checkpoint. The few-shot mode also keeps this in-memory-only contract: it delays materialization to runtime, but still does not emit a serialized checkpoint.
+Unlike the PTQ workflow, SVDQ dynamic quantization does not require <span style="color:#c77dff;">calibrate_fn</span>. The default identity mode runs directly in memory; identity, weight, and weight-inv modes may also set <span style="color:#c77dff;">serialize_to</span> and reload with <span style="color:#c77dff;">load()</span>. The few-shot mode remains in-memory only: it delays materialization to runtime and cannot be emitted as an offline checkpoint.
 
 At the backend-config level, this means DQ currently supports <span style="color:#c77dff;">identity</span> by default, experimental <span style="color:#c77dff;">weight</span> / <span style="color:#c77dff;">weight_inv</span> heuristics, and the runtime-activated <span style="color:#c77dff;">few_shot</span> mode as explicit opt-ins. In the CLI, this is controlled by <span style="color:#c77dff;">--svdq-params smooth_strategy=...</span>, whose default value is <span style="color:#c77dff;">identity</span>. PTQ keeps the activation-derived strategy and serialized checkpoint workflow. We will support more smooth strategies in the future, and this separation makes it easier to add those as opt-in extensions without redefining the meaning of existing `_dq` quant types.
 
@@ -1378,116 +1380,103 @@ The expand kernel is vectorized: 32 K elements per thread, 32/64-bit packed load
 
 The packed persistent tensors are never replaced by a full-model W4A4 copy. Forward expands only the current projection into a transient E2M1 workspace and overlaps that expansion with activation production on a side CUDA stream. This preserves the W4A4 GEMM path and fullgraph compile, at the cost of one projection-sized workspace. Fused MLP, DTensor/TP, layerwise offload, and alternate runtime selectors are rejected.
 
-## SVDQ Converter CLI
+## Quantized Pipeline Converter CLI
 
-Cache-DiT ships a standalone converter CLI that loads a pretrained diffusion pipeline and converts it to an SVDQ W4A4 or SVDQ-FP8 quantized format in a single step. The converter currently supports <span style="color:green;">SVDQ dynamic quantization (`_dq`)</span> only — it does not require a calibration dataset or a calibration callback.
+`cache-dit-convert` loads a floating-point diffusion pipeline, quantizes its transformer partition(s) and optionally its primary text encoder, and writes a complete deployable pipeline directory. `cache_dit.generate` and `cache_dit.serve` detect the manifest and restore the quantized components directly; no online re-quantization is needed.
 
-The converter is available via the <span style="color:#c77dff;">cache-dit-convert</span> console script or as a runnable module:
+Supported conversion paths:
 
-```bash
-# Console script (installed with cache-dit):
-cache-dit-convert --model-path /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-svdq \
-  --quant-type svdq-int4-r128-dq
+- TorchAO: `float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, and `nvfp4_weight_only`.
+- Cache-DiT native: the three `float8_*` types with `backend=cache_dit`, and native `nvfp4` with `backend=cache_dit`.
+- SVDQ: dynamic quantization types ending in `_dq`, without calibration data. PTQ still uses the Python calibration workflow because the converter has no calibration callback.
 
-# Equivalent Python module invocation:
-python3 -m cache_dit.quantization.converter \
-  --model-path /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-svdq \
-  --quant-type svdq-int4-r128-dq
-```
+TorchAO INT8/INT4, MXFP4, and SVDQ `smooth_strategy=few_shot` are rejected by this checkpoint workflow. Native FP8/NVFP4 checkpoints cannot be tensor-parallelized after loading; use Ulysses/Ring where supported. TP/DTensor is not supported by these native quantized layers.
 
 ### CLI reference
 
+```bash
+cache-dit-convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-fp8 \
+  --quantize-config 'float8_per_row,text:float8_weight_only'
+
+# Equivalent module entry point
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-fp8 \
+  --quantize-config 'float8_per_row,text:float8_weight_only'
+```
+
 | Argument | Required | Default | Description |
 | :--- | :---: | :---: | :--- |
-| `--model-path` | yes | — | Path to the pretrained diffusion model directory (e.g. `/path/to/FLUX.1-dev`). |
-| `--save-dir` | yes | — | Directory where the quantized checkpoint (`{quant_type}.safetensors`) and `quant_config.json` are saved. |
-| `--quant-type` | yes | — | SVDQ quant type, accepting both hyphen and underscore forms, including `svdq-int4-r128-dq`, `svdq-nvfp4-r128-dq`, `svdq-fp8-r128-dq`, and `svdq-w4a8-r128-dq`. Currently only `_dq` types are supported. |
-| `--torch-dtype` | no | `bfloat16` | Torch dtype used when loading the float pipeline. One of: `float16`, `bfloat16`, `float32`. |
-| `--device` | no | `cuda` | Device to run quantization on. |
-| `--svdq-params` | no | — | SVDQ options as `k=v,k=v`. `smooth_strategy` (default `identity`) is one of `identity`, `weight`, `weight_inv`, `few_shot` (see the [SVDQuant DQ section](#svdquant-w4a4-dq)); `calibrate_precision` (default `low`) is one of `low`, `medium`, `high`; `runtime_kernel` (default automatic: `native` for both INT4 and NVFP4) is one of `native`, `cute`, `flashinfer`, `flashinfer+cute-dsl`, or `flashinfer+cutlass-sm120`. The flashinfer runtimes are comparison paths (see [SVDQ Runtime Kernel](#svdq-runtime-kernel)); bare `flashinfer` maps to `flashinfer+cutlass-sm120`. |
-| `--verbose` | no | `false` | Print detailed quantization information including per-layer skip reasons. |
+| `MODEL_DIR` | yes | — | Source diffusers pipeline directory or Hub repository id, passed positionally. |
+| `--save-dir` | yes | — | Empty output directory. It must differ from the source model directory. |
+| `--quantize-config` | yes | — | Transformer and optional text-encoder configuration, using the same grammar as generate, for example `float8_per_row,text:float8_weight_only` or `nvfp4,backend=cache_dit`. |
+| `--workflow` | modular only | — | Workflow used to load a `ModularPipeline`, for example `t2va`. It is rejected for an ordinary `DiffusionPipeline`. |
+| `--torch-dtype` | no | `bfloat16` | Floating-point pipeline load dtype: `float16`, `bfloat16`, or `float32`. SVDQ FP8/W4A8/W1A4/W2A4/W3A4 require BF16 source weights. |
+| `--device` | no | `cuda` | Device used for quantization. |
+| `--svdq-config` | no | — | SVDQ options as `k=v,k=v`. Offline conversion accepts DQ only; `few_shot` cannot be serialized. |
+| `--verbose` | no | `false` | Print detailed per-layer quantization information. |
+
+`--model-path` and `--quant-type` remain as deprecated aliases for the positional model directory and `--quantize-config`. Do not combine the old and new spellings.
 
 ### Usage examples
 
-**Basic conversion — identity smooth (zero calibration):**
+```bash
+# TorchAO FP8 transformer and weight-only FP8 primary text encoder
+cache-dit-convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-torchao-fp8 \
+  --quantize-config 'float8_per_row,text:float8_weight_only'
+
+# Cache-DiT native NVFP4 transformer
+cache-dit-convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-native-nvfp4 \
+  --quantize-config 'nvfp4,backend=cache_dit'
+
+# SVDQ NVFP4 DQ with weight-derived smoothing
+cache-dit-convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-svdq-nvfp4 \
+  --quantize-config 'svdq_nvfp4_r32_dq' \
+  --svdq-config 'smooth_strategy=weight,calibrate_precision=medium'
+
+# Modular T2VA pipeline
+cache-dit-convert MiniMaxAI/MiniMax-H3 --workflow t2va \
+  --save-dir ./MiniMax-H3-torchao-nvfp4 \
+  --quantize-config 'nvfp4,text:float8_weight_only'
+```
+
+### Checkpoint layout and loading
+
+The output is self-contained. Unquantized components are saved with their normal `save_pretrained` implementations. Quantized component configs live in their usual component directories, while weights and metadata live under `quantized/`:
+
+```text
+SAVE_DIR/
+├── model_index.json                 # or modular_model_index.json
+├── quant_manifest.json              # source model, pipeline class, component entries
+├── transformer/config.json
+├── quantized/transformer/
+│   ├── component_manifest.json
+│   ├── weights.safetensors          # TorchAO and native FP8/NVFP4
+│   ├── buffers.safetensors          # optional non-persistent buffers
+│   └── attributes.safetensors       # optional direct tensor attributes, including RoPE state
+└── ...                              # schedulers, VAE, tokenizers, and other components
+```
+
+An SVDQ component instead stores `{quant_type}.safetensors` plus `quant_config.json`, and may include `base.safetensors` for unquantized weights. Tensor attributes and non-persistent buffers are restored alongside every format; loading fails if any parameter, buffer, or saved tensor attribute remains on the meta device.
+
+Pass the pipeline directory directly to either CLI and add acceleration flags normally:
 
 ```bash
-cache-dit-convert \
-  --model-path black-forest-labs/FLUX.2-klein-4B \
-  --save-dir ./FLUX.2-klein-4B-svdq \
-  --quant-type svdq-int4-r128-dq
+python3 -m cache_dit.generate ./FLUX.1-dev-torchao-fp8 \
+  --cache-config 'DBCache,rdt=0.12' --compile-config 'transformer' \
+  --sampling-config 'height=1024,width=1024,steps=28,seed=0' \
+  --save-path ./flux-reloaded.png
+
+python3 -m cache_dit.serve ./FLUX.1-dev-torchao-fp8 \
+  --cache-config 'DBCache,rdt=0.12' --compile-config 'transformer' --port 8000
 ```
 
-Output:
+The manifest's `source_model` selects the registered model even when the output directory has an arbitrary name. Do not pass `--quantize-config` again: quantized checkpoints reject a second quantization pass. For SVDQ checkpoints, only the runtime-only `runtime_kernel` and `lora_layout` overrides are accepted through `--svdq-config`; quantization algorithms, devices, smoothing, and fused-MLP settings are fixed by the checkpoint.
 
-```
-Loading pipeline from black-forest-labs/FLUX.2-klein-4B ...
-Pipeline loaded: Flux2KleinPipeline
-Transformer 'transformer' memory before quantize: 7.22 GiB
-Quantizing transformer 'transformer' (svdq_int4_r128_dq) and saving to ./FLUX.2-klein-4B-svdq ...
-Transformer memory after quantize: 2.28 GiB (3.2x reduction)
-Quantized checkpoint saved to ./FLUX.2-klein-4B-svdq/svdq_int4_r128_dq.safetensors
-Quant config saved to ./FLUX.2-klein-4B-svdq/quant_config.json
-Conversion complete. Load the quantized model with:
-  cache_dit.load(transformer, './FLUX.2-klein-4B-svdq')
-  cache_dit.load(transformer, './FLUX.2-klein-4B-svdq/svdq_int4_r128_dq.safetensors')
-```
-
-**Experimental weight-only smooth strategy:**
-
-```bash
-# SVDQ INT4
-cache-dit-convert \
-  --model-path black-forest-labs/FLUX.2-klein-4B \
-  --save-dir ./FLUX.2-klein-4B-svdq \
-  --quant-type svdq-int4-r256-dq \
-  --svdq-params smooth_strategy=weight,calibrate_precision=medium
-
-# SVDQ NVFP4
-cache-dit-convert \
-  --model-path black-forest-labs/FLUX.2-klein-4B \
-  --save-dir ./FLUX.2-klein-4B-svdq-nvfp4 \
-  --quant-type svdq-nvfp4-r256-dq \
-  --svdq-params smooth_strategy=weight,calibrate_precision=medium
-```
-
-**With explicit native runtime and verbose logging:**
-
-```bash
-# INT4 and NVFP4 both default to the native W4A4 implementation.
-cache-dit-convert \
-  --model-path /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-svdq \
-  --quant-type svdq-int4-r64-dq \
-  --svdq-params runtime_kernel=native \
-  --verbose
-```
-
-### Loading the converted model
-
-After conversion, the <span style="color:green;">save-dir</span> directory contains `{quant_type}.safetensors` and `quant_config.json`. Load the quantized model for inference with `cache_dit.load`:
-
-```python
-import torch
-import cache_dit
-from diffusers import Flux2KleinPipeline
-
-pipe = Flux2KleinPipeline.from_pretrained(...)
-pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.2-klein-4B-svdq/")
-pipe.to("cuda")
-image = pipe("A cat sitting on the beach.", height=1024, width=1024).images[0]
-```
-
-You can also pass the safetensors path directly:
-
-```python
-pipe.transformer = cache_dit.load(
-    pipe.transformer,
-    "./FLUX.2-klein-4B-svdq/svdq_int4_r128_dq.safetensors"
-)
-```
+`cache_dit.load` also accepts an individual component directory containing `component_manifest.json`. The legacy SVDQ checkpoint file/directory forms remain supported. LoRA must be fused before conversion, and `device_map=balanced` is not supported for pre-quantized pipeline components.
 
 ## SVDQ Runtime Kernel
 

@@ -1495,6 +1495,7 @@ def _quantize_context_layers(
 def load_svdq(
   module: nn.Module,
   quantize_config_or_path: QuantizeConfig | str,
+  device: torch.device | str | None = None,
 ) -> nn.Module:
   """Load a serialized SVDQ checkpoint into a float module in place.
 
@@ -1502,6 +1503,8 @@ def load_svdq(
   serialized checkpoint layout.
   :param quantize_config_or_path: Either a `QuantizeConfig` whose `serialize_to`
   points at an SVDQ checkpoint or a direct checkpoint path.
+  :param device: Optional device for the restored quantized modules. Defaults to
+  the module's inferred execution device.
 
   :returns: The module with serialized layers replaced by the matching SVDQ runtime modules.
   The return value may be a new module if the root layer itself was
@@ -1570,7 +1573,8 @@ def load_svdq(
         raise ValueError(f"svdq_kwargs['runtime_kernel'] = {runtime_kernel!r} is not supported "
                          "with svdq_kwargs['layerwise_offload'] = True.")
 
-  load_device = _infer_module_execution_device(module)
+  load_device = (torch.device(device)
+                 if device is not None else _infer_module_execution_device(module))
   was_training = module.training
   loaded_layer_names: list[str] = []
   for layer_name in quantized_layer_names:

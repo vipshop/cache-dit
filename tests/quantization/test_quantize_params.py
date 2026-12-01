@@ -80,6 +80,9 @@ def test_quantize_params_turn_on_transformer_quantization() -> None:
   args = resolve(["--quantize-params", "quant_type=float8_per_row"])
   assert args.quantize is True
   assert args.quantize_fields == {"quant_type": "float8_per_row"}
+  args = resolve(["--quantize-params", "backend=cache_dit,nvfp4"])
+  assert args.quantize_type == "nvfp4"
+  assert args.quantize_fields == {"quant_type": "nvfp4", "backend": "cache_dit"}
   with pytest.raises(SystemExit):
     parser.parse_args(["--quantize"])
   with pytest.raises(SystemExit):
@@ -137,6 +140,17 @@ def test_text_encoder_alone_only_quantizes_the_text_encoder() -> None:
                                            fp4_fused_mlp=False)
   assert config.quant_type == "int8_per_row"
   assert config.svdq_kwargs is None
+
+
+def test_text_encoder_exclusions_match_ray_and_local_paths() -> None:
+  """The DiT-only `mod` pattern must not exclude every Qwen3-VL `model.*` layer."""
+  from cache_dit.cli.optimize import _ray_text_encoder_quantize_config
+  from cache_dit.cli.quantize import _text_encoder_exclude_layers
+
+  args = resolve(["--quantize-params", "text_encoder=float8_weight_only"])
+  config = _ray_text_encoder_quantize_config(args)
+  assert config.exclude_layers == _text_encoder_exclude_layers()
+  assert "mod" not in config.exclude_layers
 
 
 def test_empty_quantize_params_is_rejected() -> None:

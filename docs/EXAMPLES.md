@@ -65,6 +65,32 @@ count.
 `--parallel-params` value as an active `ulysses` / `ring` / `tp` degree. A value with only a
 modifier is a no-op.
 
+## Offline quantized checkpoints
+
+Convert once, then generate or serve directly from the complete checkpoint directory. The converter
+supports TorchAO FP8/NVFP4, native FP8/NVFP4, and SVDQ DQ; the example below quantizes both the FLUX
+transformer and its primary text encoder:
+
+```bash
+cache-dit-convert black-forest-labs/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-fp8 \
+  --quantize-config 'float8_per_row,text:float8_weight_only'
+
+python3 -m cache_dit.generate ./FLUX.1-dev-fp8 \
+  --cache-config 'DBCache,rdt=0.12' --compile-config 'transformer' \
+  --sampling-config 'height=1024,width=1024,steps=28,seed=0' \
+  --save-path ./flux-reloaded.png
+
+python3 -m cache_dit.serve ./FLUX.1-dev-fp8 \
+  --cache-config 'DBCache,rdt=0.12' --compile-config 'transformer'
+```
+
+The output directory name is arbitrary: `quant_manifest.json` records the source model used for
+selection. Do not repeat `--quantize-config` when loading it. Modular pipelines additionally require
+`--workflow`, for example `cache-dit-convert MiniMaxAI/MiniMax-H3 --workflow t2va ...`. See the
+[quantized pipeline converter guide](user_guide/QUANTIZATION.md#quantized-pipeline-converter-cli) for
+all supported types, the checkpoint layout, and runtime restrictions.
+
 ## Local OpenAI-compatible server
 
 Install the server and, for the Python clients, the OpenAI SDK:

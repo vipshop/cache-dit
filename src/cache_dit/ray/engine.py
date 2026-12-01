@@ -16,7 +16,7 @@ from diffusers import DiffusionPipeline
 from diffusers import pipelines as diffusers_pipelines
 from diffusers.models.modeling_utils import ModelMixin
 
-from ..distributed import ParallelismConfig
+from ..distributed import ParallelismBackend, ParallelismConfig
 from ..logger import init_logger
 from ..quantization import QuantizeConfig
 from ..utils import maybe_empty_cache
@@ -177,6 +177,27 @@ def _pipeline_supports_save_pretrained(pipe: DiffusionPipeline) -> bool:
     if not callable(getattr(component, "save_pretrained", None)):
       return False
   return callable(getattr(pipe, "save_pretrained", None))
+
+
+def _resolve_pipeline_transfer_backend(pipe: DiffusionPipeline, transfer_backend: str) -> str:
+  """Resolve a pipeline transfer that preserves quantized component state.
+
+  :param pipe: Source pipeline.
+  :param transfer_backend: Requested Ray transfer backend.
+  :returns: A backend that can reconstruct every quantized component safely.
+  """
+  if transfer_backend == "auto":
+    transfer_backend = "save_pretrained" if _pipeline_supports_save_pretrained(
+      pipe) else "object_store"
+  quantized = any(
+    getattr(component, "_is_quantized", False) or hasattr(component, "_quantize_type")
+    for component in pipe.components.values())
+  if quantized and transfer_backend in {"save_pretrained", "from_pretrained"}:
+    raise ValueError(
+      f"ray_transfer_backend={transfer_backend!r} cannot preserve quantized pipeline "
+      "components; use 'object_store' or a ray_transfer_fn that reloads the "
+      "quantized checkpoint.")
+  return transfer_backend
 
 
 def _model_supports_save_pretrained(model: ModelMixin) -> bool:
@@ -547,11 +568,9 @@ class RayPipelineEngine:
     else:
       logger.info("The main-process pipeline is already on CPU before Ray worker loading.")
 
-    transfer_backend = self.parallelism_config.ray_transfer_backend
+    transfer_backend = _resolve_pipeline_transfer_backend(
+      pipe, self.parallelism_config.ray_transfer_backend)
     model_path = getattr(pipe, "name_or_path", None)
-    if transfer_backend == "auto":
-      transfer_backend = "save_pretrained" if _pipeline_supports_save_pretrained(
-        pipe) else "object_store"
 
     load_start = time.perf_counter()
     if transfer_backend == "save_pretrained":
@@ -646,7 +665,13 @@ class RayPipelineEngine:
     )
     # Strip ray_transfer_fn from the config copy sent to workers so Ray never
     # attempts to cloudpickle the function as part of the actor constructor args.
-    worker_config = dataclasses.replace(self.parallelism_config, ray_transfer_fn=None)
+    worker_backend = (ParallelismBackend.AUTO if self.parallelism_config.backend
+                      == ParallelismBackend.NONE else self.parallelism_config.backend)
+    worker_config = dataclasses.replace(
+      self.parallelism_config,
+      ray_transfer_fn=None,
+      backend=worker_backend,
+    )
 
     remote_worker = ray.remote(RayPipelineWorker)
     worker_options = {"num_gpus": 1}

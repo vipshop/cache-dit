@@ -1,5 +1,6 @@
 import torch
 import copy
+from pathlib import Path
 from typing import Optional
 from .backend import QuantizeBackend
 from .config import QuantizeConfig
@@ -81,6 +82,13 @@ def load(
   :returns: The module with quantized weights or quantized submodules loaded.
   """
 
+  if isinstance(quantize_config_or_path, str):
+    component_dir = Path(quantize_config_or_path)
+    if component_dir.is_dir() and (component_dir / "component_manifest.json").is_file():
+      from .serialization import load_quantized_component
+
+      return load_quantized_component(module, component_dir)
+
   if isinstance(quantize_config_or_path, QuantizeConfig):
     backend = quantize_config_or_path.backend
   elif isinstance(quantize_config_or_path, str):
@@ -93,8 +101,9 @@ def load(
   if backend == QuantizeBackend.CACHE_DIT:
     if isinstance(quantize_config_or_path,
                   QuantizeConfig) and not (quantize_config_or_path.is_svdq()):
-      raise ValueError("cache-dit native FP8/NVFP4 is online-only and has no serialized "
-                       "checkpoint format; load() only supports SVDQuant.")
+      raise ValueError("Pass a component checkpoint directory containing component_manifest.json "
+                       "to load native FP8/NVFP4 weights; QuantizeConfig loading only supports "
+                       "SVDQuant.")
     from .svdquant.ptq import load_svdq
 
     return load_svdq(module, quantize_config_or_path)

@@ -131,6 +131,28 @@ class QW8A8Linear(nn.Module):
                              requires_grad=False) if bias else None
 
   @classmethod
+  def from_linear_meta(cls, linear: nn.Linear, mode: str) -> "QW8A8Linear":
+    """Build an empty FP8 module from a float linear without reading its weights.
+
+    :param linear: Float linear whose geometry is copied.
+    :param mode: ``per_row``, ``per_tensor`` or ``per_block``.
+    :returns: An empty module on the source weight device, suitable for checkpoint loading.
+    """
+
+    if not isinstance(linear, nn.Linear):
+      raise TypeError(f"QW8A8Linear.from_linear_meta expects nn.Linear, got {type(linear)}.")
+    module = cls(
+      in_features=linear.in_features,
+      out_features=linear.out_features,
+      mode=mode,
+      bias=linear.bias is not None,
+      device=linear.weight.device,
+      dtype=torch.bfloat16,
+    )
+    module._is_inner_quantized = True
+    return module
+
+  @classmethod
   def from_linear(
     cls,
     linear: nn.Linear,

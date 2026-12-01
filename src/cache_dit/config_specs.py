@@ -527,12 +527,17 @@ def normalize_quantize_params(raw: Optional[Dict[str, str]]) -> Optional[Dict[st
 
 
 def parse_quantize_params(value: str) -> Optional[Dict[str, str]]:
-  """Parse transformer-first quantization syntax, including `text:<type>`.
+  """Parse quantization syntax with one bare transformer type and `text:<type>`.
 
   :param value: Raw `--quantize-params` value.
   :returns: Canonical raw quantization options.
   """
   items = [item.strip() for item in value.split(",")]
+  bare_types = [
+    index for index, item in enumerate(items) if item and "=" not in item and ":" not in item
+  ]
+  if bare_types and bare_types[0] != 0:
+    items.insert(0, items.pop(bare_types[0]))
   for index, item in enumerate(items):
     if not item or "=" in item or ":" not in item:
       continue

@@ -731,6 +731,16 @@ class ModelConfig:
     if self.pipeline_class is None:
       raise ValueError("pipeline_class must be provided to get the pipeline instance.")
     model_path = self.model_name_or_path if args.model_path is None else args.model_path
+    from ..quantization.serialization import detect_quantized_pipeline
+
+    quantized_manifest = detect_quantized_pipeline(model_path)
+    if quantized_manifest is not None and args.device_map_balance:
+      raise ValueError(
+        "device_map=balanced is not supported for pre-quantized pipeline components; "
+        "use cpu_offload, sequential_cpu_offload or layerwise offload instead.")
+    if quantized_manifest is not None and self.has_lora:
+      raise ValueError("LoRA fusion into a pre-quantized checkpoint is not supported; fuse LoRA "
+                       "before running cache_dit.convert.")
     if self.is_modular_pipeline:
       # diffusers modular pipelines load the pipeline class from the model config first, then
       # load the components separately (`load_components`), instead of one-shot `from_pretrained`.
@@ -746,6 +756,18 @@ class ModelConfig:
           model_path,
           trust_remote_code=self.trust_remote_code,
         )
+      if quantized_manifest is not None:
+        from ..quantization.serialization import load_quantized_pipeline_components
+
+        logger.info("Loading quantized modular pipeline components from %s ...", model_path)
+        quantized_components = load_quantized_pipeline_components(
+          model_path,
+          svdq_overrides=getattr(args, "quantized_svdq_overrides", None),
+        )
+        for name, component in quantized_components.items():
+          logger.info("Restored %s (%s, %s).", name,
+                      type(component).__name__, getattr(component, "_quantize_type", "unknown"))
+        pipe.update_components(**quantized_components)
       # `workflow` belongs to `load_components`: passing it to `from_pretrained` as well would
       # prune the blocks twice, and the pruned tree no longer declares its `_workflow_map`.
       load_kwargs: Dict[str, Any] = {
@@ -761,6 +783,25 @@ class ModelConfig:
         self.post_init_hook(pipe, **kwargs)
       return pipe
 
+    component_kwargs = self._custom_components_kwargs()
+    if quantized_manifest is not None:
+      overridden = set(component_kwargs) & set(quantized_manifest["components"])
+      if overridden:
+        raise ValueError("Custom component overrides cannot replace pre-quantized pipeline "
+                         f"components: {sorted(overridden)}. Apply the customization before "
+                         "conversion instead.")
+      from ..quantization.serialization import load_quantized_pipeline_components
+
+      logger.info("Loading quantized pipeline components from %s ...", model_path)
+      quantized_components = load_quantized_pipeline_components(
+        model_path,
+        svdq_overrides=getattr(args, "quantized_svdq_overrides", None),
+      )
+      for name, component in quantized_components.items():
+        logger.info("Restored %s (%s, %s).", name,
+                    type(component).__name__, getattr(component, "_quantize_type", "unknown"))
+      quantized_components.update(component_kwargs)
+      component_kwargs = quantized_components
     pipeline_quantization_config = self._pipeline_quantization_config(args)
     pipe = self.pipeline_class.from_pretrained(
       model_path,
@@ -768,7 +809,7 @@ class ModelConfig:
       quantization_config=pipeline_quantization_config,
       device_map="balanced" if args.device_map_balance else None,
       trust_remote_code=self.trust_remote_code,
-      **self._custom_components_kwargs(),
+      **component_kwargs,
     )  # type: LoraBaseMixin
     if self.post_init_hook is not None:
       self.post_init_hook(pipe, **kwargs)

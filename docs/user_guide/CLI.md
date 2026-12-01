@@ -6,7 +6,7 @@ Cache-DiT exposes three command-line entry points:
 |---|---|---|
 | `python3 -m cache_dit.generate` | `cache-dit-generate` | Run one registered model or model path for generation and benchmarking |
 | `python3 -m cache_dit.serve` | `cache-dit-serve` | Start the local OpenAI-compatible image/video server |
-| `python3 -m cache_dit.convert` | `cache-dit-convert` | Convert a diffusion checkpoint to serialized SVDQ dynamic quantization |
+| `python3 -m cache_dit.convert` | `cache-dit-convert` | Convert a floating-point pipeline to a self-contained TorchAO, native FP8/NVFP4, or SVDQ DQ checkpoint |
 
 `generate` and `serve` share the same model selector and acceleration flags. `serve` adds HTTP
 listener/transport options, and `convert` is an independent offline conversion tool.
@@ -62,7 +62,9 @@ cache-dit-generate [task] [model] [options]
 | `--model-summary`, `--msummary` | Log the model configuration before running; `--example-summary` / `--esummary` are deprecated aliases | Flag; default False |
 
 `list` prints every registered model. An exact registered name wins; otherwise the selector is
-matched as a model path against registered default models.
+matched as a model path against registered default models. For a quantized pipeline directory, the
+`source_model` recorded in `quant_manifest.json` selects the registered model even if the directory
+has been renamed.
 
 ### Input and media paths
 
@@ -172,7 +174,10 @@ Every calibrator also accepts `calibrator_cache_type=residual|hidden_states` and
 
 `--quantize-params` / `--quantize-config`: the first bare entry or `quant_type` selects the
 transformer type; `text:<type>` or `text_encoder:<type>` selects the primary text encoder. VAE
-quantization is not supported.
+quantization is not supported. When the input is already a quantized pipeline checkpoint, omit this
+option: the manifest restores its stored components and a second quantization pass is rejected. For
+an SVDQ checkpoint, `--svdq-config` accepts only the runtime-only `runtime_kernel` and `lora_layout`
+overrides.
 
 ```bash
 --quantize-config 'float8_per_row,text:float8_wo'
@@ -450,43 +455,52 @@ Video request fields: `prompt`, `seconds` or `num_frames`, `size`, `fps`, `seed`
 ## `cache_dit.convert`
 
 ```bash
-cache-dit-convert \
-  --model-path /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-svdq \
-  --quant-type svdq-int4-r128-dq
+cache-dit-convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-fp8 \
+  --quantize-config 'float8_per_row,text:float8_weight_only'
 
 # Equivalent module entry point
-python3 -m cache_dit.convert \
-  --model-path /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-svdq \
-  --quant-type svdq-int4-r128-dq
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-fp8 \
+  --quantize-config 'float8_per_row,text:float8_weight_only'
 ```
 
 | Option | Meaning | Values (default/required) |
 |---|---|---|
-| `--model-path` | Pretrained diffusion-model directory | Path; required |
-| `--save-dir` | Output directory for the checkpoint and config | Path; required |
-| `--quant-type` | SVDQ dynamic type | `svdq-int4-r128-dq`, `svdq-nvfp4-r128-dq`, `svdq-fp8-r128-dq`, `svdq-w4a8-r128-dq`, ...; required; underscores accepted |
+| `MODEL_DIR` | Source floating-point pipeline directory or Hub id | Positional; required |
+| `--save-dir` | Empty output directory for the complete quantized pipeline | Path; required; must differ from `MODEL_DIR` |
+| `--quantize-config` | Transformer and optional primary text-encoder quantization | Same grammar as generate; required |
+| `--workflow` | Workflow used to load a `ModularPipeline` | For example `t2va`; required for modular sources, rejected otherwise |
 | `--torch-dtype` | Pipeline load dtype | `float16`, `bfloat16`, `float32`; default `bfloat16` |
 | `--device` | Device used for quantization | Any torch device string; default `cuda` |
-| `--svdq-params` | SVDQuant algorithm options | `k=v,k=v`; default None |
+| `--svdq-config` | SVDQ algorithm options | `k=v,k=v`; default None |
 | `--verbose` | Print detailed quantization information | Flag; default False |
 
-Constraints:
+`--model-path` and `--quant-type` are deprecated aliases for positional `MODEL_DIR` and
+`--quantize-config`. The converter supports six TorchAO FP8/NVFP4 types, native FP8/NVFP4, and SVDQ
+`_dq` types. TorchAO INT8/INT4, MXFP4, SVDQ PTQ, and SVDQ few-shot are not accepted by this offline
+workflow. SVDQ FP8, W4A8, W1A4, W2A4, and W3A4 require `--torch-dtype bfloat16`.
 
-- Only types ending in `_dq` are supported.
-- SVDQ FP8, W4A8, W1A4, W2A4, and W3A4 require `--torch-dtype bfloat16`.
-- `--svdq-params` accepts the algorithm keys listed in the generate SVDQ table. Layerwise offload and
-  placement options are not conversion inputs.
-- The tool loads a plain `DiffusionPipeline` and quantizes its primary transformer partition.
-- Two artifacts are written: `<save-dir>/<quant_type>.safetensors` and
-  `<save-dir>/quant_config.json`.
+The converter writes a self-contained pipeline directory with `quant_manifest.json`, ordinary
+unquantized component weights, quantized component configs, and per-component checkpoints under
+`quantized/<component>/`. See [Quantized Pipeline Converter CLI](QUANTIZATION.md#quantized-pipeline-converter-cli)
+for the supported types and complete layout.
 
-Load the converted transformer with:
+Generate from or serve the converted directory directly, without another `--quantize-config`:
 
-```python
-pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.1-dev-svdq")
+```bash
+python3 -m cache_dit.generate ./FLUX.1-dev-fp8 --compile-config 'transformer'
+python3 -m cache_dit.serve ./FLUX.1-dev-fp8 --compile-config 'transformer'
 ```
+
+The manifest's `source_model` drives model selection regardless of the output directory name.
+Pre-quantized checkpoints reject a second quantization pass, LoRA fusion, and `device_map=balanced`.
+Native FP8/NVFP4 also reject TP/DTensor after loading. Only SVDQ `runtime_kernel` and `lora_layout`
+may be overridden with `--svdq-config`; other algorithm settings are fixed by the checkpoint. On a
+serialized SVDQ checkpoint, `--offload-config svdq` means generic layerwise module offload, not a
+new few-shot quantization pass. Custom float component overrides cannot replace quantized components.
+`cache_dit.load` accepts an individual `quantized/<component>/` directory containing
+`component_manifest.json`, as well as the legacy SVDQ file/directory forms.
 
 ## Compatibility notes
 
@@ -494,8 +508,8 @@ pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.1-dev-svdq")
   New commands and documentation use `--compile-config 'transformer'`.
 - The Python `cache_dit.load_configs()` YAML schema is unchanged, but only the new launch schema is
   accepted by `--launch-config`.
-- `cache-dit-convert` keeps its own `--quant-type` spelling; it is unrelated to
-  `--quantize-config`.
+- `cache-dit-convert` accepts `--model-path` and `--quant-type` as deprecated aliases for positional
+  `MODEL_DIR` and `--quantize-config`; prefer the new spellings in new commands.
 
 ## Removed generate/serve options
 

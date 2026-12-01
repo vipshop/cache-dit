@@ -6,6 +6,7 @@ from diffusers.utils import load_image
 
 from ...caching import DBCacheConfig
 from ...logger import init_logger
+from ..params import resolve_cache_params
 from ..registers import ModelAdapter, ModelConfig, ModelInput, ModelRegistry, TaskType
 from ._paths import _path
 
@@ -39,9 +40,9 @@ def _qwen_image_21_cache_config(
   # A model-provided cache config normally overrides the CLI knobs, so the `ws`/`rdt` keys of
   # --cache-params would be silently ignored. Honour an explicit value and fall back to the tuned
   # default otherwise.
-  warmup = args.max_warmup_steps if args.max_warmup_steps != 8 else min(4, max(1, steps // 4))
-  threshold = (args.residual_diff_threshold if args.residual_diff_threshold != 0.12 else
-               (0.24 if distilled else 0.12))
+  _, explicit = resolve_cache_params(getattr(args, "cache_params", None) or {})
+  warmup = explicit.get("max_warmup_steps", min(4, max(1, steps // 4)))
+  threshold = explicit.get("residual_diff_threshold", 0.24 if distilled else 0.12)
   return DBCacheConfig(
     Fn_compute_blocks=1,
     Bn_compute_blocks=0,

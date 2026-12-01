@@ -1,0 +1,826 @@
+"""Serialization of quantized diffusion pipelines and their components."""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import importlib
+import inspect
+import json
+import os
+from pathlib import Path
+from typing import Any, Mapping
+
+import torch
+from torch import nn
+
+from ..logger import init_logger
+from .backend import QuantizeBackend
+from .config import QuantizeConfig
+
+logger = init_logger(__name__)
+
+_PIPELINE_MANIFEST = "quant_manifest.json"
+_COMPONENT_MANIFEST = "component_manifest.json"
+_PIPELINE_FORMAT = "cache_dit_quantized_pipeline"
+_COMPONENT_FORMAT = "cache_dit_quantized_component"
+_MANIFEST_VERSION = 1
+_TORCHAO_PREFIX = "_cache_dit."
+_TORCHAO_SERIALIZABLE_TYPES = frozenset({
+  "float8_per_row",
+  "float8_per_tensor",
+  "float8_per_block",
+  "float8_weight_only",
+  "nvfp4",
+  "nvfp4_weight_only",
+})
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+  if not path.is_file():
+    raise FileNotFoundError(f"Quantization manifest not found: {path}")
+  with path.open("r", encoding="utf-8") as file:
+    payload = json.load(file)
+  if not isinstance(payload, dict):
+    raise ValueError(f"Quantization manifest at {path} must contain a JSON object.")
+  return payload
+
+
+def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
+  path.parent.mkdir(parents=True, exist_ok=True)
+  with path.open("w", encoding="utf-8") as file:
+    json.dump(payload, file, indent=2, sort_keys=True)
+    file.write("\n")
+
+
+def _class_ref(cls: type) -> str:
+  return f"{cls.__module__}:{cls.__qualname__}"
+
+
+def _resolve_class(class_ref: str) -> type:
+  try:
+    module_name, qualname = class_ref.split(":", 1)
+    value = importlib.import_module(module_name)
+    for part in qualname.split("."):
+      value = getattr(value, part)
+  except (ImportError, AttributeError, ValueError) as exc:
+    raise ValueError(f"Cannot resolve quantized component class {class_ref!r}.") from exc
+  if not isinstance(value, type):
+    raise TypeError(f"Quantized component class {class_ref!r} is not a class.")
+  return value
+
+
+def _config_snapshot(config: QuantizeConfig) -> dict[str, Any]:
+  transient_fields = {"calibrate_fn", "serialize_to", "filter_fn", "observer"}
+  snapshot = {}
+  for field in dataclasses.fields(config):
+    if field.name in transient_fields:
+      continue
+    value = getattr(config, field.name)
+    snapshot[field.name] = (value.value if field.name == "backend" else copy.deepcopy(value))
+  return snapshot
+
+
+def _restore_config(
+  snapshot: Mapping[str, Any],
+  *,
+  serialize_to: str | None = None,
+  svdq_overrides: Mapping[str, Any] | None = None,
+) -> QuantizeConfig:
+  kwargs = copy.deepcopy(dict(snapshot))
+  if serialize_to is not None:
+    kwargs["serialize_to"] = serialize_to
+  if svdq_overrides:
+    svdq_kwargs = dict(kwargs.get("svdq_kwargs") or {})
+    svdq_kwargs.update(svdq_overrides)
+    kwargs["svdq_kwargs"] = svdq_kwargs
+  return QuantizeConfig(**kwargs)
+
+
+def _serialization_kind(config: QuantizeConfig) -> str:
+  if config.backend == QuantizeBackend.TORCHAO:
+    if config.quant_type not in _TORCHAO_SERIALIZABLE_TYPES:
+      raise ValueError(f"TorchAO quant_type {config.quant_type!r} does not support checkpoint "
+                       "serialization yet.")
+    return "torchao"
+  if config.is_svdq():
+    return "svdq"
+  if config.quant_type == "nvfp4":
+    return "native_fp4"
+  if config.quant_type in {"float8_per_row", "float8_per_tensor", "float8_per_block"}:
+    return "native_fp8"
+  raise ValueError(f"Quantization config {config.quant_type!r} does not support checkpoint "
+                   "serialization yet.")
+
+
+def _safe_tensor(tensor: torch.Tensor) -> torch.Tensor:
+  return tensor.detach().to("cpu").contiguous().clone()
+
+
+def _save_nonpersistent_buffers(
+  module: nn.Module,
+  component_dir: Path,
+  excluded: set[str],
+) -> dict[str, Any] | None:
+  from safetensors.torch import save_file
+
+  persistent = set(module.state_dict())
+  state = {
+    name: _safe_tensor(tensor)
+    for name, tensor in module.named_buffers() if name not in persistent and name not in excluded
+  }
+  if not state:
+    return None
+  save_file(state, str(component_dir / "buffers.safetensors"))
+  return {"weights": "buffers.safetensors", "tensors": sorted(state)}
+
+
+def _assign_buffer(module: nn.Module, name: str, tensor: torch.Tensor) -> None:
+  parent_name, _, child_name = name.rpartition(".")
+  parent = module.get_submodule(parent_name) if parent_name else module
+  target = getattr(parent, child_name)
+  if tensor.shape != target.shape or tensor.dtype != target.dtype:
+    raise ValueError(f"Buffer {name!r} has shape/dtype {tensor.shape}/{tensor.dtype}, "
+                     f"expected {target.shape}/{target.dtype}.")
+  setattr(parent, child_name, tensor)
+
+
+def _load_nonpersistent_buffers(
+  module: nn.Module,
+  component_dir: Path,
+  manifest: Mapping[str, Any],
+) -> None:
+  from safetensors.torch import load_file
+
+  spec = manifest.get("nonpersistent_buffers")
+  if spec is None:
+    return
+  state = load_file(str(component_dir / str(spec["weights"])), device="cpu")
+  expected = set(spec["tensors"])
+  if set(state) != expected:
+    raise ValueError("Non-persistent buffer checkpoint keys do not match its manifest: "
+                     f"missing={sorted(expected - set(state))[:8]}, "
+                     f"unexpected={sorted(set(state) - expected)[:8]}")
+  for name, tensor in state.items():
+    _assign_buffer(module, name, tensor)
+
+
+def _iter_tensor_attributes(module: nn.Module):
+  for module_name, submodule in module.named_modules():
+    for attribute, value in vars(submodule).items():
+      path = f"{module_name}.{attribute}" if module_name else attribute
+      if isinstance(value, torch.Tensor):
+        yield path, "tensor", value
+      elif (isinstance(value, (list, tuple)) and value
+            and all(isinstance(item, torch.Tensor) for item in value)):
+        yield path, type(value).__name__, value
+
+
+def _save_tensor_attributes(module: nn.Module, component_dir: Path) -> dict[str, Any] | None:
+  from safetensors.torch import save_file
+
+  state = {}
+  entries = []
+  complex_tensors = {}
+  for path, kind, value in _iter_tensor_attributes(module):
+    values = [value] if kind == "tensor" else list(value)
+    entry = {"path": path, "kind": kind}
+    if kind != "tensor":
+      entry["length"] = len(values)
+    entries.append(entry)
+    for index, tensor in enumerate(values):
+      key = path if kind == "tensor" else f"{path}.{index}"
+      if tensor.is_complex():
+        complex_tensors[key] = str(tensor.dtype)
+        tensor = torch.view_as_real(tensor)
+      state[key] = _safe_tensor(tensor)
+  if not state:
+    return None
+  save_file(state, str(component_dir / "attributes.safetensors"))
+  return {"weights": "attributes.safetensors", "entries": entries, "complex": complex_tensors}
+
+
+def _load_tensor_attributes(
+  module: nn.Module,
+  component_dir: Path,
+  manifest: Mapping[str, Any],
+  device: torch.device,
+) -> None:
+  from safetensors.torch import load_file
+
+  spec = manifest.get("tensor_attributes")
+  if spec is None:
+    return
+  state = load_file(str(component_dir / str(spec["weights"])), device="cpu")
+  complex_tensors = spec.get("complex") or {}
+  for key, dtype in complex_tensors.items():
+    state[key] = torch.view_as_complex(state[key])
+  expected = set(state)
+  for entry in spec["entries"]:
+    path = entry["path"]
+    module_name, _, attribute = path.rpartition(".")
+    submodule = module.get_submodule(module_name) if module_name else module
+    kind = entry["kind"]
+    values = [state[path]] if kind == "tensor" else [
+      state[f"{path}.{index}"] for index in range(entry["length"])
+    ]
+    target = getattr(submodule, attribute)
+    targets = [target] if kind == "tensor" else list(target)
+    if len(values) != len(targets):
+      raise ValueError(f"Tensor attribute {path!r} length does not match the component shell.")
+    for key, tensor, target_tensor in zip(
+      [path] if kind == "tensor" else [f"{path}.{index}" for index in range(len(values))],
+        values,
+        targets,
+    ):
+      if tensor.shape != target_tensor.shape or tensor.dtype != target_tensor.dtype:
+        raise ValueError(f"Tensor attribute {key!r} has shape/dtype "
+                         f"{tensor.shape}/{tensor.dtype}, expected "
+                         f"{target_tensor.shape}/{target_tensor.dtype}.")
+    values = [tensor.to(device) for tensor in values]
+    if kind == "tensor":
+      setattr(submodule, attribute, values[0])
+    else:
+      setattr(submodule, attribute, tuple(values) if kind == "tuple" else values)
+    expected.discard(path)
+    if kind != "tensor":
+      expected.difference_update(f"{path}.{index}" for index in range(len(values)))
+  if expected:
+    raise ValueError(f"Tensor attribute checkpoint has unprocessed tensors: {sorted(expected)[:8]}")
+
+
+def _assert_materialized(module: nn.Module) -> None:
+  meta = [name for name, tensor in module.named_parameters() if tensor.is_meta]
+  meta.extend(name for name, tensor in module.named_buffers() if tensor.is_meta)
+  for path, kind, value in _iter_tensor_attributes(module):
+    values = [value] if kind == "tensor" else value
+    meta.extend(f"{path}.{index}" for index, tensor in enumerate(values) if tensor.is_meta)
+  if meta:
+    raise ValueError("Quantized checkpoint left parameters/buffers/attributes on the meta device; "
+                     f"reconvert with complete tensor-state support: {meta[:8]}")
+
+
+def _save_component_config(component: nn.Module, config_dir: Path) -> None:
+  config_dir.mkdir(parents=True, exist_ok=True)
+  saver = getattr(component, "save_config", None)
+  if callable(saver):
+    saver(str(config_dir))
+    return
+  config = getattr(component, "config", None)
+  saver = getattr(config, "save_pretrained", None)
+  if callable(saver):
+    saver(str(config_dir))
+    return
+  raise TypeError(f"{type(component).__name__} does not provide a serializable config.")
+
+
+def _save_pretrained(component: Any, component_dir: Path) -> None:
+  saver = getattr(component, "save_pretrained", None)
+  if not callable(saver):
+    raise TypeError(f"{type(component).__name__} does not provide save_pretrained().")
+  parameters = inspect.signature(saver).parameters
+  kwargs = {}
+  if "safe_serialization" in parameters:
+    kwargs["safe_serialization"] = True
+  if "save_peft_format" in parameters:
+    kwargs["save_peft_format"] = False
+  saver(str(component_dir), **kwargs)
+
+
+def _load_component_config(cls: type, config_path: Path) -> Any:
+  if hasattr(cls, "load_config"):
+    return cls.load_config(str(config_path))
+  from transformers import AutoConfig
+
+  return AutoConfig.from_pretrained(str(config_path.parent), local_files_only=True)
+
+
+def _build_component_shell(cls: type, config: Any) -> nn.Module:
+  if hasattr(cls, "from_config"):
+    with torch.device("meta"):
+      return cls.from_config(copy.deepcopy(config))
+  with torch.device("meta"):
+    return cls(copy.deepcopy(config))
+
+
+def _native_layer_map(module: nn.Module) -> dict[str, dict[str, str]]:
+  from .fp4.linear import NVFP4Linear
+  from .fp8.linear import QW8A8Linear
+
+  layers = {}
+  for name, submodule in module.named_modules():
+    if isinstance(submodule, QW8A8Linear):
+      layers[name] = {"type": "QW8A8Linear", "mode": submodule.mode}
+    elif isinstance(submodule, NVFP4Linear):
+      layers[name] = {"type": "NVFP4Linear"}
+  if not layers:
+    raise ValueError("No cache-dit native FP8/FP4 layers were found for serialization.")
+  return layers
+
+
+def _native_buffer_names(layer: Mapping[str, str]) -> tuple[str, ...]:
+  if layer["type"] == "QW8A8Linear":
+    return ("qweight", "wscales")
+  if layer["type"] == "NVFP4Linear":
+    return ("qweight", "wscales", "wglobal_scales")
+  raise ValueError(f"Unknown native quantized layer type {layer['type']!r}.")
+
+
+def _native_state_dict(
+  module: nn.Module,
+  layers: Mapping[str, Mapping[str, str]],
+) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
+  state = {key: _safe_tensor(value) for key, value in module.state_dict().items()}
+  storage_dtypes = {}
+  for name, layer in layers.items():
+    submodule = module if not name else module.get_submodule(name)
+    for buffer_name in _native_buffer_names(layer):
+      key = f"{name}.{buffer_name}" if name else buffer_name
+      tensor = getattr(submodule, buffer_name)
+      storage_dtypes[key] = str(tensor.dtype)
+      if tensor.dtype == torch.float4_e2m1fn_x2:
+        tensor = tensor.view(torch.uint8)
+      state[key] = _safe_tensor(tensor)
+  return state, storage_dtypes
+
+
+def _save_native_component(
+  module: nn.Module,
+  component_dir: Path,
+  layers: Mapping[str, Mapping[str, str]],
+) -> dict[str, Any]:
+  from safetensors.torch import save_file
+
+  state, storage_dtypes = _native_state_dict(module, layers)
+  save_file(state, str(component_dir / "weights.safetensors"))
+  return {
+    "weights": "weights.safetensors",
+    "native_layers": dict(layers),
+    "storage_dtypes": storage_dtypes,
+  }
+
+
+def _replace_native_layers(
+  module: nn.Module,
+  layers: Mapping[str, Mapping[str, str]],
+) -> nn.Module:
+  from .fp4.linear import NVFP4Linear
+  from .fp8.linear import QW8A8Linear
+
+  for name, layer in layers.items():
+    if not name:
+      if not isinstance(module, nn.Linear):
+        raise TypeError("The root native quantized layer must replace an nn.Linear.")
+      if layer["type"] == "QW8A8Linear":
+        module = QW8A8Linear.from_linear_meta(module, layer["mode"])
+      else:
+        module = NVFP4Linear.from_linear_meta(module)
+      continue
+    parent_name, _, child_name = name.rpartition(".")
+    parent = module.get_submodule(parent_name) if parent_name else module
+    child = getattr(parent, child_name)
+    if not isinstance(child, nn.Linear):
+      raise TypeError(f"Expected nn.Linear at {name!r}, got {type(child).__name__}.")
+    if layer["type"] == "QW8A8Linear":
+      replacement = QW8A8Linear.from_linear_meta(child, layer["mode"])
+    else:
+      replacement = NVFP4Linear.from_linear_meta(child)
+    setattr(parent, child_name, replacement)
+  return module
+
+
+def _component_load_device(module: nn.Module) -> torch.device:
+  for tensor in module.parameters():
+    if tensor.device.type != "meta":
+      return tensor.device
+  for tensor in module.buffers():
+    if tensor.device.type != "meta":
+      return tensor.device
+  return torch.device("cpu")
+
+
+def _load_native_component(
+  module: nn.Module,
+  component_dir: Path,
+  manifest: Mapping[str, Any],
+  device: torch.device,
+) -> nn.Module:
+  from safetensors import safe_open
+
+  layers = manifest.get("native_layers")
+  if not isinstance(layers, dict) or not layers:
+    raise ValueError(f"Native quantization manifest at {component_dir} has no native_layers.")
+  module = _replace_native_layers(module, layers)
+  weights_path = component_dir / str(manifest["weights"])
+  with safe_open(str(weights_path), framework="pt", device="cpu") as handle:
+    state = {key: handle.get_tensor(key) for key in handle.keys()}
+
+  expected = set(module.state_dict())
+  buffer_layers = {}
+  for name, layer in layers.items():
+    for buffer_name in _native_buffer_names(layer):
+      key = f"{name}.{buffer_name}" if name else buffer_name
+      buffer_layers[key] = (name, buffer_name)
+  allowed_extra = set(buffer_layers)
+  missing = expected - set(state)
+  unexpected = set(state) - expected - allowed_extra
+  if missing:
+    raise ValueError(f"Native checkpoint is missing tensors: {sorted(missing)[:8]}")
+  if unexpected:
+    raise ValueError(f"Native checkpoint has unexpected tensors: {sorted(unexpected)[:8]}")
+
+  module.load_state_dict({key: state[key] for key in expected}, assign=True, strict=True)
+  storage_dtypes = manifest.get("storage_dtypes") or {}
+  for key, (name, buffer_name) in buffer_layers.items():
+    tensor = state[key]
+    if storage_dtypes.get(key) == str(torch.float4_e2m1fn_x2):
+      tensor = tensor.view(torch.float4_e2m1fn_x2)
+    submodule = module if not name else module.get_submodule(name)
+    target = getattr(submodule, buffer_name)
+    if tensor.shape != target.shape or tensor.dtype != target.dtype:
+      raise ValueError(f"Native buffer {key!r} has shape/dtype {tensor.shape}/{tensor.dtype}, "
+                       f"expected {target.shape}/{target.dtype}.")
+    setattr(submodule, buffer_name, tensor)
+
+  snapshot = manifest["quantize_config"]
+  module._is_quantized = True
+  module._quantize_config = _restore_config(snapshot)
+  module._quantize_type = manifest["quant_type"]
+  module._exclude_layers = list(snapshot.get("exclude_layers") or [])
+  if manifest["serialization"] == "native_fp8":
+    module._fp8_quantized_layers = tuple(layers)
+    if snapshot.get("fp8_fused_mlp"):
+      from .fp8.passes import apply_fused_mlp_passes
+
+      module._fp8_fused_mlp_targets = apply_fused_mlp_passes(module)
+  else:
+    module._fp4_quantized_layers = tuple(layers)
+    if snapshot.get("fp4_fused_mlp"):
+      from .fp4.passes import apply_fused_mlp_passes
+
+      module._fp4_fused_mlp_targets = apply_fused_mlp_passes(module)
+  return module.eval()
+
+
+def _save_torchao_component(module: nn.Module, component_dir: Path) -> dict[str, Any]:
+  from importlib.metadata import version
+
+  from safetensors.torch import save_file
+  from torchao.prototype.safetensors.safetensors_support import flatten_tensor_state_dict
+
+  state = {f"{_TORCHAO_PREFIX}{key}": value for key, value in module.state_dict().items()}
+  flattened, metadata = flatten_tensor_state_dict(state)
+  flattened = {key: _safe_tensor(value) for key, value in flattened.items()}
+  save_file(flattened, str(component_dir / "weights.safetensors"), metadata=metadata)
+  return {
+    "weights": "weights.safetensors",
+    "torchao_version": version("torchao"),
+  }
+
+
+def _load_torchao_component(
+  module: nn.Module,
+  component_dir: Path,
+  manifest: Mapping[str, Any],
+  device: torch.device,
+) -> nn.Module:
+  from importlib.metadata import version
+
+  from safetensors import safe_open
+  from torchao.prototype.safetensors.safetensors_support import unflatten_tensor_state_dict
+  from torchao.prototype.safetensors.safetensors_utils import ALLOWED_CLASSES
+  from torchao.quantization import PerBlock
+
+  saved_version = manifest.get("torchao_version")
+  current_version = version("torchao")
+  if saved_version is not None and saved_version != current_version:
+    logger.warning(
+      "Loading TorchAO checkpoint written by %s with installed TorchAO %s; "
+      "verify the tensor-subclass layout if loading fails.", saved_version, current_version)
+  # TorchAO 0.18 can serialize PerBlock but omits it from the deserializer allowlist.
+  ALLOWED_CLASSES.setdefault("PerBlock", PerBlock)
+  weights_path = component_dir / str(manifest["weights"])
+  with safe_open(str(weights_path), framework="pt", device="cpu") as handle:
+    metadata = handle.metadata() or {}
+    state = {key: handle.get_tensor(key) for key in handle.keys()}
+  restored, leftover = unflatten_tensor_state_dict(state, metadata)
+  if leftover:
+    raise ValueError(f"TorchAO checkpoint has unprocessed tensors: {sorted(leftover)[:8]}")
+  if any(not key.startswith(_TORCHAO_PREFIX) for key in restored):
+    raise ValueError("TorchAO checkpoint contains a tensor outside the cache-dit namespace.")
+  restored = {key[len(_TORCHAO_PREFIX):]: value for key, value in restored.items()}
+  module.load_state_dict(restored, assign=True, strict=True)
+  module._is_quantized = True
+  module._quantize_config = _restore_config(manifest["quantize_config"])
+  module._quantize_type = manifest["quant_type"]
+  module._exclude_layers = list(manifest["quantize_config"].get("exclude_layers") or [])
+  return module.eval()
+
+
+def _save_svdq_component(
+  module: nn.Module,
+  component_dir: Path,
+  config: QuantizeConfig,
+) -> dict[str, Any]:
+  from safetensors.torch import save_file
+
+  if config.serialize_to is None:
+    raise ValueError(
+      "SVDQ serialization requires serialize_to to point at the component directory.")
+  checkpoint = Path(config.serialize_to)
+  if checkpoint.parent.resolve() != component_dir.resolve():
+    raise ValueError("SVDQ serialize_to must point inside the component checkpoint directory.")
+  if not checkpoint.is_file():
+    raise FileNotFoundError(f"SVDQ checkpoint not found: {checkpoint}")
+
+  layers = list(getattr(module, "_svdq_quantized_layers", ()))
+  if not layers:
+    raise ValueError("SVDQ module has no serialized quantized layer metadata.")
+  prefixes = tuple(f"{name}." for name in layers if name)
+  base_state = {
+    key: _safe_tensor(value)
+    for key, value in module.state_dict().items()
+    if "" not in layers and not any(key.startswith(prefix) for prefix in prefixes)
+  }
+  base_weights = None
+  if base_state:
+    save_file(base_state, str(component_dir / "base.safetensors"))
+    base_weights = "base.safetensors"
+  return {
+    "checkpoint": checkpoint.name,
+    "base_weights": base_weights,
+    "quantized_layers": layers,
+  }
+
+
+def _load_svdq_component(
+  module: nn.Module,
+  component_dir: Path,
+  manifest: Mapping[str, Any],
+  svdq_overrides: Mapping[str, Any] | None,
+  device: torch.device,
+) -> nn.Module:
+  from safetensors.torch import load_file
+  from .svdquant.ptq import load_svdq
+
+  checkpoint = component_dir / str(manifest["checkpoint"])
+  config = _restore_config(
+    manifest["quantize_config"],
+    serialize_to=str(checkpoint),
+    svdq_overrides=svdq_overrides,
+  )
+  module = load_svdq(module, config, device=device)
+
+  base_weights = manifest.get("base_weights")
+  if base_weights:
+    state = load_file(str(component_dir / str(base_weights)), device="cpu")
+    incompatible = module.load_state_dict(state, assign=True, strict=False)
+    layers = [str(name) for name in manifest.get("quantized_layers", [])]
+    missing = [
+      key for key in incompatible.missing_keys
+      if not any(key == name or key.startswith(f"{name}.") for name in layers)
+    ]
+    if missing or incompatible.unexpected_keys:
+      raise ValueError("SVDQ base weights do not match the quantized module: "
+                       f"missing={missing[:8]}, unexpected={incompatible.unexpected_keys[:8]}")
+  return module.eval()
+
+
+def save_quantized_component(
+  module: nn.Module,
+  component_dir: str | os.PathLike[str],
+  component_name: str,
+  config: QuantizeConfig,
+) -> Path:
+  """Serialize one quantized pipeline component and its manifest.
+
+  :param module: Quantized component.
+  :param component_dir: Directory receiving the component checkpoint.
+  :param component_name: Pipeline component name, such as ``transformer``.
+  :param config: Quantization config used to produce the component.
+  :returns: Path to the component manifest.
+  """
+
+  component_dir = Path(component_dir)
+  component_dir.mkdir(parents=True, exist_ok=True)
+  kind = _serialization_kind(config)
+  manifest = {
+    "format": _COMPONENT_FORMAT,
+    "version": _MANIFEST_VERSION,
+    "component": component_name,
+    "backend": config.backend.value,
+    "quant_type": config.quant_type,
+    "serialization": kind,
+    "class": _class_ref(type(module)),
+    "quantize_config": _config_snapshot(config),
+  }
+  if kind == "torchao":
+    manifest.update(_save_torchao_component(module, component_dir))
+  elif kind in {"native_fp8", "native_fp4"}:
+    manifest.update(_save_native_component(module, component_dir, _native_layer_map(module)))
+  else:
+    manifest.update(_save_svdq_component(module, component_dir, config))
+  excluded = set()
+  if kind in {"native_fp8", "native_fp4"}:
+    for name, layer in manifest["native_layers"].items():
+      excluded.update(f"{name}.{buffer}" if name else buffer
+                      for buffer in _native_buffer_names(layer))
+  elif kind == "svdq":
+    layers = manifest["quantized_layers"]
+    excluded = {
+      name
+      for name, _ in module.named_buffers()
+      if any(name == layer or name.startswith(f"{layer}.") for layer in layers)
+    }
+  nonpersistent = _save_nonpersistent_buffers(module, component_dir, excluded)
+  if nonpersistent is not None:
+    manifest["nonpersistent_buffers"] = nonpersistent
+  tensor_attributes = _save_tensor_attributes(module, component_dir)
+  if tensor_attributes is not None:
+    manifest["tensor_attributes"] = tensor_attributes
+  manifest_path = component_dir / _COMPONENT_MANIFEST
+  _write_json(manifest_path, manifest)
+  return manifest_path
+
+
+def load_quantized_component(
+  module: nn.Module,
+  component_dir: str | os.PathLike[str],
+  *,
+  svdq_overrides: Mapping[str, Any] | None = None,
+) -> nn.Module:
+  """Load a quantized component into a float module shell.
+
+  :param module: Float module with the same architecture as the checkpoint.
+  :param component_dir: Directory containing ``component_manifest.json``.
+  :param svdq_overrides: Optional runtime-only SVDQ keyword overrides.
+  :returns: The quantized module.
+  """
+
+  component_dir = Path(component_dir)
+  manifest = _read_json(component_dir / _COMPONENT_MANIFEST)
+  if manifest.get("format") != _COMPONENT_FORMAT:
+    raise ValueError(f"Invalid component manifest format at {component_dir}.")
+  if manifest.get("version") != _MANIFEST_VERSION:
+    raise ValueError(f"Unsupported component manifest version at {component_dir}: "
+                     f"{manifest.get('version')!r}.")
+  kind = manifest.get("serialization")
+  device = _component_load_device(module)
+  if kind == "torchao":
+    module = _load_torchao_component(module, component_dir, manifest, device)
+  elif kind in {"native_fp8", "native_fp4"}:
+    module = _load_native_component(module, component_dir, manifest, device)
+  elif kind == "svdq":
+    module = _load_svdq_component(module, component_dir, manifest, svdq_overrides, device)
+  else:
+    raise ValueError(f"Unsupported quantized component serialization {kind!r}.")
+  _load_nonpersistent_buffers(module, component_dir, manifest)
+  _load_tensor_attributes(module, component_dir, manifest, device)
+  _assert_materialized(module)
+  module = module.to(device)
+  module.requires_grad_(False)
+  return module.eval()
+
+
+def _update_modular_loading_spec(pipe: Any, name: str, save_dir: Path) -> None:
+  specs = getattr(pipe, "_component_specs", None)
+  if specs is None or name not in specs or name not in pipe.config:
+    return
+  library, class_name, component_spec = pipe.config[name]
+  component_spec = dict(component_spec)
+  component_spec.update({
+    "pretrained_model_name_or_path": str(save_dir),
+    "subfolder": name,
+    "variant": None,
+    "revision": None,
+  })
+  pipe.register_to_config(**{name: (library, class_name, component_spec)})
+
+
+def save_quantized_pipeline(
+  pipe: Any,
+  save_dir: str | os.PathLike[str],
+  component_configs: Mapping[str, QuantizeConfig],
+  *,
+  source_model: str,
+) -> Path:
+  """Save a self-contained diffusers pipeline with quantized components.
+
+  :param pipe: Loaded diffusion pipeline containing the quantized components.
+  :param save_dir: Output pipeline directory.
+  :param component_configs: Quantization config keyed by pipeline component name.
+  :param source_model: Original model path or repo id used for model selection.
+  :returns: Path to the pipeline manifest.
+  """
+
+  save_dir = Path(save_dir)
+  save_dir.mkdir(parents=True, exist_ok=True)
+  components = dict(pipe.components)
+  unknown = set(component_configs) - set(components)
+  if unknown:
+    raise ValueError(f"Quantized components are not present in the pipeline: {sorted(unknown)}")
+
+  manifest_components = {}
+  component_specs = getattr(pipe, "_component_specs", {}) or {}
+  for name, component in components.items():
+    if component is None:
+      continue
+    spec = component_specs.get(name)
+    if spec is not None and spec.default_creation_method == "from_config":
+      if name in component_configs:
+        raise ValueError(f"Quantized component {name!r} must be loaded from pretrained weights.")
+      continue
+    if name in component_configs:
+      config = component_configs[name]
+      config_dir = save_dir / name
+      _save_component_config(component, config_dir)
+      component_dir = save_dir / "quantized" / name
+      manifest_path = save_quantized_component(component, component_dir, name, config)
+      manifest_components[name] = {
+        "manifest": manifest_path.relative_to(save_dir).as_posix(),
+        "config": (config_dir / "config.json").relative_to(save_dir).as_posix(),
+        "class": _class_ref(type(component)),
+        "serialization": _serialization_kind(config),
+      }
+    else:
+      _save_pretrained(component, save_dir / name)
+    _update_modular_loading_spec(pipe, name, save_dir)
+
+  pipe.save_config(str(save_dir))
+  manifest = {
+    "format": _PIPELINE_FORMAT,
+    "version": _MANIFEST_VERSION,
+    "pipeline_class": _class_ref(type(pipe)),
+    "source_model": source_model,
+    "components": manifest_components,
+  }
+  manifest_path = save_dir / _PIPELINE_MANIFEST
+  _write_json(manifest_path, manifest)
+  return manifest_path
+
+
+def detect_quantized_pipeline(model_path: str | os.PathLike[str]) -> dict[str, Any] | None:
+  """Return the pipeline quantization manifest for a local model directory.
+
+  :param model_path: Local model directory or repository id.
+  :returns: Manifest dictionary, or ``None`` when the path has no manifest.
+  """
+
+  path = Path(model_path)
+  if not path.is_dir():
+    return None
+  manifest_path = path / _PIPELINE_MANIFEST
+  if not manifest_path.is_file():
+    return None
+  manifest = _read_json(manifest_path)
+  if manifest.get("format") != _PIPELINE_FORMAT:
+    raise ValueError(f"Invalid quantized pipeline manifest format at {manifest_path}.")
+  if manifest.get("version") != _MANIFEST_VERSION:
+    raise ValueError(f"Unsupported quantized pipeline manifest version at {manifest_path}: "
+                     f"{manifest.get('version')!r}.")
+  if not isinstance(manifest.get("source_model"), str) or not manifest["source_model"]:
+    raise ValueError(f"Quantized pipeline manifest at {manifest_path} has no source_model.")
+  if not isinstance(manifest.get("components"), dict) or not manifest["components"]:
+    raise ValueError(f"Quantized pipeline manifest at {manifest_path} has no components.")
+  return manifest
+
+
+def get_quantized_pipeline_source(model_path: str | os.PathLike[str]) -> str | None:
+  """Return the source model id recorded in a quantized pipeline manifest.
+
+  :param model_path: Local model directory or repository id.
+  :returns: Source model path/repo id, or ``None`` when no manifest exists.
+  """
+
+  manifest = detect_quantized_pipeline(model_path)
+  return None if manifest is None else manifest["source_model"]
+
+
+def load_quantized_pipeline_components(
+  model_path: str | os.PathLike[str],
+  *,
+  svdq_overrides: Mapping[str, Any] | None = None,
+) -> dict[str, nn.Module]:
+  """Build and load every quantized component recorded by a pipeline manifest.
+
+  :param model_path: Local quantized pipeline directory.
+  :param svdq_overrides: Optional runtime-only SVDQ keyword overrides.
+  :returns: Loaded components keyed by pipeline component name.
+  """
+
+  model_path = Path(model_path)
+  manifest = detect_quantized_pipeline(model_path)
+  if manifest is None:
+    return {}
+  components = {}
+  for name, entry in manifest["components"].items():
+    cls = _resolve_class(str(entry["class"]))
+    config = _load_component_config(cls, model_path / str(entry["config"]))
+    shell = _build_component_shell(cls, config)
+    component_dir = (model_path / str(entry["manifest"])).parent
+    components[name] = load_quantized_component(
+      shell,
+      component_dir,
+      svdq_overrides=svdq_overrides if entry.get("serialization") == "svdq" else None,
+    )
+  return components

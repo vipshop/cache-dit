@@ -23,6 +23,21 @@ CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.serve \
 
 The positional argument and acceleration flags are the same as `cache_dit.generate`. A local model directory is matched to a registered model by basename; add `--task IE2I` when one checkpoint has both T2I and editing models. `cache-dit-serve` is the equivalent console entry point. The HTTP listener opens only after model loading, Ray worker initialization, warmup, and any SVDQ few-shot quantization have completed.
 
+A checkpoint produced by `cache-dit-convert` can be served directly. Its `quant_manifest.json` supplies model selection and the Ray workers restore the quantized components from the same directory; do not pass `--quantize-config` again:
+
+```bash
+cache-dit-convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-fp8 \
+  --quantize-config 'float8_per_row,text:float8_weight_only'
+
+CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve ./FLUX.1-dev-fp8 \
+  --cache-config 'DBCache,rdt=0.12' --compile-config 'transformer' --port 8000
+```
+
+Pre-quantized checkpoints reject request-independent LoRA fusion and `device_map=balanced`; native FP8/NVFP4 also reject TP/DTensor after loading. An SVDQ checkpoint accepts only `runtime_kernel` and `lora_layout` as `--svdq-config` runtime overrides. All other quantization settings are fixed at conversion time. On an already serialized SVDQ checkpoint, `--offload-config svdq` selects generic layerwise module offload; it does not arm few-shot quantization or repeat calibration.
+
+Programmatic `enable_cache` calls on an already quantized pipeline must use `ray_transfer_backend='object_store'` or a `ray_transfer_fn` that reloads the checkpoint. The `save_pretrained` and `from_pretrained` transports are rejected because they cannot reconstruct quantized tensor subclasses and non-persistent native buffers safely.
+
 T2V and T2VA use the same command. Wan runs with one Ray actor, MiniMax-H3 can stream its AdaLN tables and text encoder on one GPU, and the 4-GPU H3 recipe combines TP2 + Ulysses2 with text/VAE component parallelism, FP8 GEMM, FP4 attention and the model's default DBCache preset. Ulysses Anything Attention accepts arbitrary prompt-dependent packed sequence lengths:
 
 ```bash
