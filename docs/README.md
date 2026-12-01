@@ -38,7 +38,7 @@ pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cac
 <p align="justify">The FLUX command below demonstrates the <code>cache_dit.generate</code> CLI with parallelism, communication quantization, cache, FP8 GEMM/attention and compilation.</p>
 
 ```bash
-# FP6 Ulysses (CP4) + Cache + FP8 GEMM + FP8 Attn + Compile (PRO 5000: 16.7s -> ⚡️1.57s)
+# FP6 Ulysses (CP4) + Cache + FP8 GEMM + FP8 Attn + Compile (PRO 5000: 16.7s -> ⚡️1.57s).
 CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLUX.1-dev \
   --prompt "A cat holding a sign that says hello world" \
   --parallel-config 'ulysses=4' \
