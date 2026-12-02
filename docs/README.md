@@ -35,7 +35,7 @@ pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and se
 pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 ```
 
-<p align="justify">The FLUX command below demonstrates the <code>cache_dit.generate</code> CLI with parallelism, communication quantization, cache, FP8 GEMM/attention and compilation.</p>
+<p align="justify"><b>Generate CLI</b>: The FLUX command below demonstrates the <b><i>cache_dit.generate</i></b> CLI with cache acceleration, parallelism, FP6 communication, FP8 GEMM/attention and compilation.</p>
 
 ```bash
 # FP6 Ulysses (CP4) + Cache + FP8 GEMM + FP8 Attn + Compile (PRO 5000: 16.7s -> ⚡️1.57s).
@@ -50,9 +50,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLU
   --compile-config 'transformer'
 ```
 
-<p align="justify">The CLI starts both workers itself (<code>--launcher auto</code>), so no external <code>torchrun</code> is needed. Drop <code>--parallel-config</code> and <code>--quant-communicate-config</code> for the single-GPU stack, and use <code>CUDA_VISIBLE_DEVICES=0,1</code> when the two cards are the first in the box. <code>python3 -m cache_dit.generate list</code> prints every bundled example.</p>
-
-<p align="justify">To serve a model through the OpenAI-compatible API, use <code>cache_dit.serve</code>. The MiniMax-H3 command below is the validated eight-GPU full recipe for T2VA:</p>
+<p align="justify"><b>Serve CLI</b>: To serve a model through the OpenAI-compatible API, use <b><i>cache_dit.serve</i></b>. The MiniMax-H3 command below is the validated eight-GPU full recipe for T2VA:</p>
 
 ```bash
 # TP2 + Ulysses4 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️53s).
@@ -62,43 +60,45 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.serve MiniMaxAI/MiniMa
   --cache-config 'DBCache,rdt=0.12' \
   --quantize-config 'float8_per_row' \
   --attn-config 'FFPA,bits=4' \
-  --compile-config 'transformer' --port 8000
+  --compile-config 'transformer' \
+  --port 8000
 ```
 
-<p align="justify">Call the OpenAI-compatible videos endpoint with a prompt; size, frame count, and sampling use the server defaults:</p>
+<p align="justify">Call the OpenAI-compatible videos endpoint with a prompt; size, frames, and sampling use the server defaults:</p>
 
 ```bash
 curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut crosses the lunar surface as the camera pushes in towards the crater rim, dust drifting in the low gravity, earthrise on the horizon, cinematic."}'
 ```
 
-<p align="justify">Quantization is a train-free path from a full-precision checkpoint to a smaller, faster one. Convert once into a self-contained directory, then serve that directory with FFPA 8-bit attention and a compiled transformer:</p>
+<div align="center">
+  <img src=assets/h3-single-no-fp6-fp6.gif >
+</div>
+
+<p align="justify"><b>Quantization workflow</b>: Quantization is a train-free path from a full-precision checkpoint to a smaller, faster one. For example, you can convert the model once into a self-contained directory, then serve that directory with FFPA 8-bit attention and a compiled transformer:</p>
 
 ```bash
-# 1) Convert: NVFP4 transformer + FP8 weight-only text encoder (Qwen-Image-2.1-Turbo: 31G -> 14G).
+# 1) Convert: NVFP4 transformer + FP8 weight-only text encoder once (31G -> 14G).
 python3 -m cache_dit.convert Qwen/Qwen-Image-2.1-Turbo \
   --quantize-config 'nvfp4,text:float8_wo' \
   --save-dir QUANT_DIR
 
-# 2) Serve the quantized checkpoint. Its manifest restores every component; no second quantization.
+# 2) Serve the quantized checkpoint (PRO 5000 BF16: 3.50s -> NVFP4: ⚡️1.60s).
 CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve QUANT_DIR \
   --attn-config 'FFPA,bits=8' \
   --compile-config 'transformer' \
   --port 8000
-
-# 3) Query the OpenAI-compatible endpoint and decode the returned PNG (BF16: 3.50s -> NVFP4: 1.60s).
-curl -s http://localhost:8000/v1/images/generations \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt": "A glass teapot on a sunlit wooden table, steam curling upward, soft morning light.", "size": "1024x1024", "seed": 0, "response_format": "b64_json", "output_format": "png"}' \
-  | python3 -c "import sys, json, base64; open('quant.png', 'wb').write(base64.b64decode(json.load(sys.stdin)['data'][0]['b64_json']))"
 ```
+<p align="justify">Then, query the OpenAI-compatible endpoint and decode. Three prompts, identical seeds: BF16 baseline (left of each pair) vs NVFP4 + FFPA (bits=8) served from the converted directory (right).</p>
 
-<p align="justify">Three prompts, identical seeds: BF16 baseline (left of each pair) vs NVFP4 + FFPA (bits=8) served from the converted directory (right).</p>
+```bash
+curl -s http://localhost:8000/v1/images/generations --json '{"prompt": "A glass teapot on a sunlit wooden table, steam curling upward, soft morning light.", "size": "1024x1024", "seed": 0, "response_format": "b64_json", "output_format": "png"}'
+```
 
 <div align="center">
   <img src=assets/quantization_qwen21_turbo.png >
 </div>
 
-<p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">Quick Examples</a>. The complete generate/serve/convert option reference is 📘<a href="user_guide/CLI.md">CLI Reference</a>. The source build and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
+<p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">quick examples</a>. Detailed usage and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
 
 <div align="center">
   <p> <h2>🚀Quick Start: Cache, Parallelism and Quantization</h2> </p>
