@@ -166,6 +166,82 @@ On PCIe-only multi-socket machines, cache-dit emits a one-time warning when a CP
 |<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C0_Q0_NONE_Ulysses2.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C0_Q0_NONE_Ulysses2_ulysses_float8.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C1_Q0_NONE_Ulysses2.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C1_Q0_NONE_Ulysses2_ulysses_float8.png" width=222px>|
 
 
+## Pipelined QKVO All-to-All: `ulysses_a2a`
+
+<div id="ulysses-a2a"></div>
+
+Standard Ulysses posts three all-to-all collectives over the whole local head set and only then
+starts attention, so the communication and the attention kernel never overlap. With
+<span style="color:#c77dff;">ulysses_a2a</span> cache-dit splits the local heads into `G` groups and
+pipelines them: every group packs its Q/K/V head band into one send buffer, posts one async
+all-to-all, feeds the received planes to an FFPA kernel that writes the attention output straight
+into that group's output send buffer, and posts the output all-to-all while the next group is
+already running its attention. All input collectives are enqueued up front, so group `i` overlaps
+its attention with the input all-to-all of groups `i+1..` and the output all-to-all of group `i-1`.
+
+```python
+from cache_dit import ParallelismConfig
+
+cache_dit.enable_cache(
+  pipe_or_adapter,
+  cache_config=DBCacheConfig(...),
+  parallelism_config=ParallelismConfig(
+    ulysses_size=2,
+    ulysses_a2a=True,               # enable the pipelined head-group all-to-all
+    ulysses_a2a_head_groups=0,      # 0 = auto-select from heads and SM count
+  ),
+)
+```
+
+The CLI takes the same two keys: `--parallel-config 'ulysses=2,ulysses_a2a=true'`, or
+`--parallel-config 'ulysses=2,ulysses_a2a=true,ulysses_a2a_head_groups=4'`.
+
+`ulysses_a2a_head_groups=0` (the default) auto-selects `G`: cache-dit estimates how many attention
+CTAs one head occupies (`ceil(ulysses_size * S_LOCAL / 128)`) and includes the batch count in the
+wave count. It keeps one group when the whole attention fits in one wave with at least one eighth
+of the SMs spare. Otherwise it prefers divisors whose final wave leaves at least one eighth of the
+SMs available to NCCL, then picks the candidate whose `H_LOCAL / G` is closest to the concurrent-head
+target, preferring the larger `G` on a tie. If no candidate has that headroom, the distance rule
+applies to all divisors. `G` is capped at 4; this is a heuristic, so manual groups remain useful for
+performance tuning.
+
+Constraints, all enforced with a loud error instead of a fallback:
+
+| Item | Supported |
+|---|---|
+| Parallelism | Pure Ulysses, `ulysses_size` 2 or 4 |
+| Attention backend | `ffpa` with fp16/bf16 (the fp8 / fp4 FFPA families have no head-group kernel) |
+| GPU | sm_120 |
+| Head dim | 32, 64, 96, 128 |
+| Sequence | `S_LOCAL % 128 == 0` |
+| Heads | `H_GLOBAL % (ulysses_size * head_groups) == 0`, one KV head per query head (dense MHA) |
+| Attention options | no `attn_mask`, causal, dropout, `return_lse`, GQA, or CP GQA strategy |
+| Mutually exclusive with | `ring_size > 1`, `ulysses_async`, `ulysses_anything`, `quant_communicate_kwargs`, `tp_size > 1` |
+
+The installed ffpa-attn build must contain the requested head dim (`CUDA_A2A_HEADDIMS`). The
+default build provides BF16 A2A kernels for D64/D128, and fp16 also requires
+`--input-dtypes fp16,bf16`. D32/D96 require an explicit `--headdim` build and currently have
+standalone TU compile coverage only, not the full numerical matrix.
+
+`S_LOCAL % 128 == 0` rules out several video shapes: this first version targets image and
+128-aligned sequence lengths, not general video support.
+
+Communication buffers are allocated per forward call and accounted in full while in flight: the
+packed Q/K/V send and receive buffers cost about `2 * beta`, and the attention output send and
+receive buffers about `2 * gamma`, where `beta` is the byte size of one rank's complete Q/K/V planes
+and `gamma` the byte size of one rank's complete attention output. For FLUX.1-dev at 1024x1024 with
+CP2 that is `beta = 36 MiB` and `gamma = 12 MiB`, roughly 96 MiB of extra device memory per rank.
+The group count is never lowered silently, so an out-of-memory condition surfaces as an error.
+
+The path drives host-side collective scheduling, so it is excluded from `torch.compile` tracing with
+an explicit graph break and does not support CUDA Graph capture; the measured gain in the eager
+probe is not a promise for compiled runs.
+
+!!! note
+    This is a cache-dit extension of the CP runtime. The diffusers `context_parallel_config` entry
+    point does not carry these fields, so enable it through cache-dit's own `ParallelismConfig` or
+    the CLI.
+
 ## Ring Attention with Batched P2P  
 
 Currently, cache-dit support 2 ring_rotate_method, namely, <span style="color:#c77dff;">allgather</span> and <span style="color:#c77dff;">p2p</span>. `allgather`: Use allgather to gather the key and value tensors. `p2p`: Use batch_isend_irecv ops to rotate the key and value tensors (default). This method is more efficient due to th better overlap of communication and computation.

@@ -141,6 +141,16 @@ class ParallelismConfig:
   #   Whether to enable the ulysses async attention to overlap
   #   communication and computation.
   ulysses_async: Optional[bool] = False
+  # ulysses_a2a: (`bool`, *optional*):
+  #   Whether to pipeline the Ulysses QKVO all-to-all per head group and let the FFPA A2A
+  #   kernel consume the packed planes. Requires pure Ulysses CP2/CP4, fp16/bf16, an sm_120
+  #   GPU, and the `ffpa` attention backend; mutually exclusive with `ulysses_async`,
+  #   `ulysses_anything`, `quant_communicate_kwargs`, ring and TP.
+  ulysses_a2a: Optional[bool] = False
+  # ulysses_a2a_head_groups: (`int`, *optional*):
+  #   Number of head groups in flight at once, 0 auto-selects from the local head count and
+  #   the device streaming-multiprocessor count.
+  ulysses_a2a_head_groups: int = 0
   # extra_parallel_kwargs: (`Dict[str, Any]`, *optional*):
   #   Extra model-specific options forwarded to downstream CP planners and
   #   attention patches via ``_ContextParallelConfig.extra_kwargs``. Unlike the
@@ -218,6 +228,7 @@ class ParallelismConfig:
     if self.quant_communicate_kwargs and (self.ulysses_size is None or self.ulysses_size <= 1):
       raise ValueError(
         "quant_communicate_kwargs requires Ulysses parallelism with ulysses_size > 1.")
+    self._validate_ulysses_a2a()
 
     if isinstance(self.backend, str):
       self.backend = ParallelismBackend.from_str(self.backend)
@@ -286,6 +297,32 @@ class ParallelismConfig:
                       "support creating submeshes from submeshes. Please upgrade to PyTorch "
                       "2.10.0 or later.")
         raise RuntimeError(err_msg) from e
+
+  def _validate_ulysses_a2a(self) -> None:
+    if self.ulysses_a2a_head_groups < 0:
+      raise ValueError("ulysses_a2a_head_groups must be >= 0, where 0 auto-selects one.")
+    if not self.ulysses_a2a:
+      if self.ulysses_a2a_head_groups:
+        raise ValueError("ulysses_a2a_head_groups requires ulysses_a2a=True.")
+      return
+    ulysses_size = self.ulysses_size if self.ulysses_size is not None else 1
+    ring_size = self.ring_size if self.ring_size is not None else 1
+    tp_size = self.tp_size if self.tp_size is not None else 1
+    if ulysses_size <= 1:
+      raise ValueError("ulysses_a2a requires ulysses_size > 1.")
+    if ring_size > 1:
+      raise ValueError("ulysses_a2a supports pure Ulysses attention only; drop ring_size.")
+    if tp_size > 1:
+      raise ValueError("ulysses_a2a cannot be combined with tensor parallelism.")
+    if ulysses_size not in (2, 4):
+      raise ValueError(f"ulysses_a2a supports CP2 and CP4 only, got ulysses_size={ulysses_size}.")
+    if self.ulysses_async:
+      raise ValueError("ulysses_a2a and ulysses_async are mutually exclusive.")
+    if self.ulysses_anything:
+      raise ValueError("ulysses_a2a cannot be combined with ulysses_anything.")
+    if self.quant_communicate_kwargs:
+      raise ValueError("ulysses_a2a does not support quantized communication; leave "
+                       "quant_communicate_kwargs empty.")
 
   def _maybe_flatten_deprecated_parallel_kwargs(self):
     # Flatten the parallel_kwargs into the top-level fields for backward compatibility.
@@ -468,6 +505,10 @@ class ParallelismConfig:
           parallel_str += f"quant_communicate_kwargs={self.quant_communicate_kwargs}, "
         if self.ulysses_async:
           parallel_str += f"ulysses_async={self.ulysses_async}, "
+        if self.ulysses_a2a:
+          parallel_str += f"ulysses_a2a={self.ulysses_a2a}, "
+          if self.ulysses_a2a_head_groups:
+            parallel_str += f"ulysses_a2a_head_groups={self.ulysses_a2a_head_groups}, "
       if self.ring_size is not None:
         parallel_str += f"ring_size={self.ring_size}, "
       if self.tp_size is not None:
@@ -499,6 +540,10 @@ class ParallelismConfig:
           parallel_str += group_suffix[comm["quant_type"]]
       if self.ulysses_async:
         parallel_str += "UAS_"
+      if self.ulysses_a2a:
+        parallel_str += "UA2A_"
+        if self.ulysses_a2a_head_groups:
+          parallel_str += f"G{self.ulysses_a2a_head_groups}_"
       if self.tp_size is not None:
         parallel_str += f"TP{self.tp_size}_"
       if self.local_weight_shards:

@@ -103,6 +103,31 @@ for step in range(world_size):
 
 Ulysses 的 all-to-all 收 Q/K/V → 调 `RingAttention` → all-to-all 把输出换回来。LSE 同样走 a2a（`send_lse`），`lse` 形状 `[B,S,H,1]`。是 `--parallel-config 'ulysses=2,ring=2'` 的实现。
 
+### 4.4 Ulysses A2A：按 head group 流水 QKVO（`ulysses_a2a.py`）
+
+`ulysses_a2a=True` 时 `_context_parallel_attention` 的**纯 Ulysses 分支**改派到 `UlyssesAttentionA2A`（`register.py` 里唯一的改派点，默认路径不动）。它自己拥有通信，后端 forward op 只提供 kernel：`forward_op._a2a_head_group_op(q, k, v, out=None, scale=None)`。**缺少该 capability 直接 raise，绝不回退 generic forward op**——回退会静默绕过新 kernel。
+
+数据契约（红线，改动前先读）：
+
+```text
+本地 Q/K/V:        [B, S_LOCAL, H_GLOBAL, D]
+packed send/recv:  [G, W, B, S_LOCAL, 3, HC, D]     # HC = H_LOCAL / G
+capability 入参:   [W, B, S_LOCAL, HC, D]           # 由 recv[gi].unbind(dim=3) 得到，receive-major
+capability 出参:   out=[W, B, S_LOCAL, HC, D]       # attention 直接写进 O send buffer，send-major
+最终输出:          [B, S_LOCAL, H_GLOBAL, D]
+```
+
+- 每个 `send[gi, dst]` 用 `torch.stack((q, k, v) 的 dst head band, dim=2, out=...)` 填；head band 起点 `(dst * G + gi) * HC`。
+- 所有输入 collective 先全部 async 入队，之后才是「逐组 `wait → kernel → async O A2A`」，末尾统一 wait。kernel 侧 `Nq=W*S_LOCAL`、`Nb=B` 不变；物理行号 `(w*B+b)*S_LOCAL+s` 与 `[W,B,S]` 连续布局天然一致，所以 O send buffer 不需要额外重排。
+- 合并：`out_recv[G,W,B,S,HC,D].permute(2,3,1,0,4,5)` 的 `[W,G,HC]` 恰好等于 head 号 `dst*G*HC + gi*HC + hc`，`reshape` 即 `[B,S,H_GLOBAL,D]`。
+- `@torch.compiler.disable` 明确隔离 host Work 调度（允许 graph break，不支持 CUDA Graph）。
+
+`G` 解析（`_auto_a2a_head_groups`）：`blocks=ceil(W*S_LOCAL/128)`，CTA 总数包含 B。整组 attention 一波能放下且至少余出 `SM//8` 时直接用 G1；否则优先保留最后一波至少余出 `SM//8` 给 NCCL 的候选，再按 `heads_target=max(1, SM//blocks)` 取 `H_LOCAL/G` 最接近 target 者，并列取大 G。没有候选满足 headroom 时退回原距离规则；G 上限为 4。该公式只是启发式，B>1 或新形状仍要实测。
+
+跨 rank 一致性：每个 Ulysses process group 的首次 A2A 调用前 `all_gather_object((group_name, device_name, SM, B, S_LOCAL, H_GLOBAL, D, dtype, W, G))`，不一致就在**任何 A2A 之前**集体 raise。memo 按 group 而不是按 shape，避免 rank-dependent shape 让一端跳过 collective、另一端进入 collective。后续调用沿用标准 Ulysses 的约束：所有 rank 必须执行相同 shape 与 G，不再每次付 `all_gather_object` 的 host 开销。
+
+硬拒绝（全部在 `ParallelismConfig` / `_ContextParallelConfig` / 运行时三处之一执行）：ring>1、`ulysses_async`、UAA、量化通信、TP>1、CP∉{2,4}、mask/causal/dropout/LSE/GQA/`cp_gqa_strategy`、非 fp16/bf16、非 sm_120、D∉{32,64,96,128}、`S_LOCAL%128!=0`、`H_GLOBAL%(W*G)!=0`。
+
 ## 5. 通信原语（`communicate/primitives.py`）
 
 ### 5.1 选择矩阵
@@ -162,4 +187,7 @@ ParallelismConfig(
 | `Cannot create a submesh from a submesh` | torch < 2.10 的 hybrid mesh |
 | `_All2AllComm metadata is not initialized` | 直接调了 `send_o` 而没有先 `send_q/k/v` 或 `init_meta` |
 | Ring 报 `return_lse is not supported` | backend 无 LSE，或 `cp_gqa_strategy` 用了 group-aligned |
+| `... does not provide _a2a_head_group_op` | `ulysses_a2a` 只认 sm_120 上 `ffpa` 的 fp16/bf16 forward op；`ffpa_fp8` / `ffpa_fp4` / sage / native 都没有该 capability，按设计不回退 |
+| `FFPA's head-group QKV all-to-all kernel (ffpa_attn_a2a_func) is not available` | ffpa-attn 版本太旧，没导出 `ffpa_attn_a2a_func`；升级 ffpa-attn 或关掉 `ulysses_a2a` |
+| `every rank ... same head-group schedule` | CP 组内各 rank 解出的 `G`/形状不一致（卡型号、SM 数、B、S_LOCAL、head 数、CP 度），A2A 次数会不匹配 |
 | `Bn_compute_blocks >= 1` 报错 | 见 §7.1，设 `Bn_compute_blocks=1` |

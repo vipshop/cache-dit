@@ -342,6 +342,13 @@ def _degree(text: str) -> int:
   return value
 
 
+def _non_negative_count(text: str) -> int:
+  value = int(text.strip())
+  if value < 0:
+    raise ValueError(f"expects an integer >= 0, got '{text}'.")
+  return value
+
+
 # `--parallel-config` keys. `ulysses` / `ring` / `tp` are the parallelism degrees; their product
 # must equal the world size. The other keys select parallel components and Ulysses / Ring options.
 PARALLEL_PARAM_SPECS: Dict[str, Caster] = {
@@ -354,6 +361,8 @@ PARALLEL_PARAM_SPECS: Dict[str, Caster] = {
   "local_weight_shards": _as_bool,
   "ulysses_anything": _as_bool,
   "ulysses_async": _as_bool,
+  "ulysses_a2a": _as_bool,
+  "ulysses_a2a_head_groups": _non_negative_count,
   "ring_rotate_method": _one_of(("allgather", "p2p")),
   "ring_convert_to_fp32": _as_bool,
 }

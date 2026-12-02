@@ -12,6 +12,7 @@ from ...distributed.parallel import (
   _normalize_parallel_config,
   RingAttention,
   UlyssesAttention,
+  UlyssesAttentionA2A,
   USPAttention,
 )
 
@@ -356,6 +357,22 @@ def _context_parallel_attention(
       _cp_config,
     )
   elif _cp_config.ulysses_degree > 1:
+    if getattr(_cp_config, "ulysses_a2a", False):
+      return UlyssesAttentionA2A.apply(
+        query,
+        key,
+        value,
+        attn_mask,
+        dropout_p,
+        is_causal,
+        scale,
+        enable_gqa,
+        return_lse,
+        cp_gqa_strategy,
+        forward_op,
+        backward_op,
+        _cp_config,
+      )
     return UlyssesAttention.apply(
       query,
       key,

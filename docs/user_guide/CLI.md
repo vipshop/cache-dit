@@ -294,6 +294,8 @@ requires Ulysses > 1:
 | `controlnet` | Add ControlNet | Boolean; default False |
 | `ulysses_anything` | Uneven Ulysses split (UAA) | Boolean; default False |
 | `ulysses_async` | Async Ulysses | Boolean; default False |
+| `ulysses_a2a` | Pipelined per-head-group QKVO all-to-all Ulysses | Boolean; default False |
+| `ulysses_a2a_head_groups` | Head groups in flight at once | Integer >= 0; default 0 (auto) |
 | `ring_rotate_method` | Ring rotation implementation | `p2p`, `allgather`; default `p2p` |
 | `ring_convert_to_fp32` | Keep Ring rotation in fp32 | Boolean; default True |
 

@@ -1,6 +1,6 @@
 ---
 name: cache-dit-distributed
-description: "Understand, extend or debug cache-dit's distributed module (src/cache_dit/distributed/): ParallelismConfig and ParallelismBackend selection, the CP plan DSL and split/gather hooks, Ring / Ulysses / USP attention and the all-to-all + P2P primitives (incl. FP4/FP6/FP8 Ulysses communication and async Ulysses), tensor parallelism planners and the CP+TP hybrid 3D mesh, and the text-encoder / VAE / ControlNet parallelism paths. Use when a --parallel-config / parallelism_config run fails or produces wrong output, when adding a CP or TP planner for a model, when choosing ulysses vs ring vs usp vs tp, when a cache plan and a CP plan interact (Bn_compute_blocks), when VAE-P tiles desync, or when reviewing such a PR. 触发词：distributed 模块、并行推理、CP/TP/USP 报错、UAA、ulysses、ring、TP planner、CP plan、VAE 并行、text encoder 并行、mesh 建错、all2all 通信。"
+description: "Understand, extend or debug cache-dit's distributed module (src/cache_dit/distributed/): ParallelismConfig and ParallelismBackend selection, the CP plan DSL and split/gather hooks, Ring / Ulysses / USP attention and the all-to-all + P2P primitives (incl. FP4/FP6/FP8 Ulysses communication, async Ulysses, and the pipelined per-head-group QKVO path ulysses_a2a), tensor parallelism planners and the CP+TP hybrid 3D mesh, and the text-encoder / VAE / ControlNet parallelism paths. Use when a --parallel-config / parallelism_config run fails or produces wrong output, when adding a CP or TP planner for a model, when choosing ulysses vs ring vs usp vs tp, when a cache plan and a CP plan interact (Bn_compute_blocks), when VAE-P tiles desync, or when reviewing such a PR. 触发词：distributed 模块、并行推理、CP/TP/USP 报错、UAA、ulysses、ulysses_a2a、head group 流水、ring、TP planner、CP plan、VAE 并行、text encoder 并行、mesh 建错、all2all 通信。"
 user-invocable: true
 ---
 
@@ -37,7 +37,7 @@ src/cache_dit/distributed/
 ├── topology.py         nvidia-smi topo 解析，跨 NUMA 只告警
 ├── utils.py            shard_div_attr()、_DistributedRMSNorm（TP 用）
 ├── quant_utils.py      quant_communicate_kwargs 归一化（bits/quant_type/quantize_k）
-├── parallel/           CP 运行时：config / context_parallel / hooks / ring / ulysses / usp
+├── parallel/           CP 运行时：config / context_parallel / hooks / ring / ulysses / ulysses_a2a / usp
 │                       + diffusers_bridge（后端校验）+ runtime（挂载入口）
 ├── communicate/        primitives.py：Ulysses all-to-all 全家桶 + Ring P2P
 ├── transformers/      每模型 CP/TP planner（61 个模型文件）+ register + planners（激活表）
@@ -91,10 +91,11 @@ enable_cache(pipe, parallelism_config=...)
 2. hybrid 需要 PyTorch ≥ 2.10：`init_device_mesh` 不支持从 submesh 再建 submesh，报 `Cannot create a submesh from a submesh`；`cache-dit` 会补一句升级提示。`flat_tp_mesh` 在 2.9 及以下还有 "tp already exists for submesh" 的兜底。
 3. `quant_communicate_kwargs` 必须配 `ulysses_size > 1`；FP4 只允许 `per_group_16`；内核没编进 `_C_ops` 时报 "Build cache_dit._C_ops with CACHE_DIT_BUILD_CUDA=1"。
 4. UAA（`ulysses_anything`）不能与 `ring_degree > 1` 共存，且要求 `ulysses_degree > 1`；compile 下依赖 `capture_scalar_outputs`（torch≥2.10 自动开）。
-5. `_All2AllComm` 在构造时就选好 q/k/v/o/lse 的实现；`quantize_k=False` 会让 K 单独走 BF16 实现（默认 True）。
-6. VAE tile 传输有两套实现：`TileBatchedP2PComm`（批量，单 tile 相位快）与 `TileSafeP2PComm`（一消息一完成，多 tile decode 必须用它）。混用或自己发 shape 会踩 "SymIntArrayRef expected to contain only concrete integers"。
-7. TP 只接受 `ModelMixin`；非 diffusers 模型要么先 vendor 进 cache-dit，要么只走 CP。
-8. 多卡组合的硬约束：`heads % tp_size == 0`，且 `(heads // tp_size) % ulysses_size == 0`（Ulysses 切 head）。
+5. `ulysses_a2a` 改派点在 `register.py` 的纯 Ulysses 分支，通信 owner 从 `_All2AllComm` 换成 `UlyssesAttentionA2A`；后端必须给出 `forward_op._a2a_head_group_op`，缺了就 raise 而不是回退。它和 `ulysses_async` / UAA / 量化通信 / ring / TP 全部互斥，且只支持 CP2/CP4、`S_LOCAL%128==0`。详见 `references/context-parallel.md` §4.4。
+6. `_All2AllComm` 在构造时就选好 q/k/v/o/lse 的实现；`quantize_k=False` 会让 K 单独走 BF16 实现（默认 True）。
+7. VAE tile 传输有两套实现：`TileBatchedP2PComm`（批量，单 tile 相位快）与 `TileSafeP2PComm`（一消息一完成，多 tile decode 必须用它）。混用或自己发 shape 会踩 "SymIntArrayRef expected to contain only concrete integers"。
+8. TP 只接受 `ModelMixin`；非 diffusers 模型要么先 vendor 进 cache-dit，要么只走 CP。
+9. 多卡组合的硬约束：`heads % tp_size == 0`，且 `(heads // tp_size) % ulysses_size == 0`（Ulysses 切 head）。
 
 ## 5. 验证
 
@@ -103,6 +104,7 @@ enable_cache(pipe, parallelism_config=...)
 | 单卡等价 | `cp_config`/`tp` 关掉与开启（world_size=1 或走 native）输出逐比特；planner 本身用 `tests/parallelism/test_<model>_cp_plan.py` 断言 plan 字典 |
 | 多卡数值 | `tests/parallelism/test_<model>_cp_tp_tiny.py`：tiny 模型 + `mp.spawn`，与单卡比 PSNR/相对 L2；端口必须取空闲端口并 `destroy_process_group()` |
 | 通信原语 | `tests/parallelism/test_distributed_primitives.py`、`test_fN_fused_qkv_a2a.py`、`test_bf16_a2a_alignment.py`、`test_ulysses_gqa_multirank.py` |
+| Ulysses A2A 流水 | `tests/parallelism/test_ulysses_a2a.py`：CPU 部分查门控/auto G/改派/capability；`mp.spawn` 部分用参考 kernel 与标准 Ulysses 逐位对拍，并核对 collective 次数（`2G`）与 5D 物理形状 |
 | VAE-P | `test_*_vae_dp*.py`（含 `test_vae_p2p_order.py`：多 tile 顺序回归） |
 | TE-P | `test_ming_image_te_p_tiny.py` |
 | 关闭路径 | `remove_parallelism_stats()` 后重跑 baseline，确认没有残留 hook（`HookRegistry` 的 `remove_hook` 按名字递归摘） |

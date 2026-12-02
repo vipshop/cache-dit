@@ -72,6 +72,20 @@ projections; see
 [CPU weight requirements](user_guide/API_DOCS.md#parameter-description). A launch YAML sets
 `local_weight_shards: true` in its `parallel` section.
 
+On an sm_120 GPU with the `ffpa` backend, `ulysses_a2a=true` pipelines the QKVO all-to-all per head
+group so each group's attention overlaps the neighbouring groups' collectives. It needs pure
+Ulysses CP2/CP4, fp16/bf16, a head_dim of 32/64/96/128, and a local sequence length that is a
+multiple of 128; see
+[Pipelined QKVO All-to-All](user_guide/CONTEXT_PARALLEL.md#ulysses-a2a).
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate \
+  black-forest-labs/FLUX.1-dev \
+  --parallel-config 'ulysses=2,ulysses_a2a=true' \
+  --attn-config 'ffpa' \
+  --cache-config 'DBCache'
+```
+
 ## Offline quantized checkpoints
 
 Convert once, then generate or serve directly from the complete checkpoint directory. The converter

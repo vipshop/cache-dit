@@ -72,6 +72,8 @@ def _parallelize_transformer_context(
       ulysses_anything=parallelism_config.ulysses_anything,
       quant_communicate_kwargs=dict(parallelism_config.quant_communicate_kwargs),
       ulysses_async=parallelism_config.ulysses_async,
+      ulysses_a2a=parallelism_config.ulysses_a2a,
+      ulysses_a2a_head_groups=parallelism_config.ulysses_a2a_head_groups,
       extra_kwargs=dict(parallelism_config.extra_parallel_kwargs),
     )
     if parallelism_config.hybrid_enabled():

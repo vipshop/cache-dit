@@ -126,6 +126,17 @@ This function seamlessly integrates with both standard diffusion pipelines and c
     - <span style="color:#c77dff;">ring_size</span>: (`int`, *optional*, defaults to None):  
         The size of ring for ring parallelism. If ring_size is not None, enable ring attention.
     This setting is only valid when backend is `CACHE_DIT`.
+    - <span style="color:#c77dff;">ulysses_a2a</span>: (`bool`, *optional*, defaults to `False`):
+        Pipeline the Ulysses QKVO all-to-all per head group and let the FFPA head-group kernel
+        consume the packed planes, so a group's attention overlaps the neighbouring groups'
+        collectives. Requires pure Ulysses with `ulysses_size` 2 or 4, the `ffpa` backend with
+        fp16/bf16 inputs on sm_120, head_dim in 32/64/96/128, `S_LOCAL % 128 == 0`, and dense MHA.
+        Mutually exclusive with `ring_size > 1`, `ulysses_async`, `ulysses_anything`,
+        `quant_communicate_kwargs`, and `tp_size > 1`. See
+        [Pipelined QKVO All-to-All](CONTEXT_PARALLEL.md#ulysses-a2a).
+    - <span style="color:#c77dff;">ulysses_a2a_head_groups</span>: (`int`, *optional*, defaults to 0):
+        Number of head groups in flight at once, `1 <= G <= 4`; it must divide the local head count.
+        0 auto-selects `G` from the local head count and the device streaming-multiprocessor count.
     - <span style="color:#c77dff;">tp_size</span>: (`int`, *optional*, defaults to None):  
         The size of tensor parallelism. If tp_size is not None, enable tensor parallelism.
     This setting is only valid when backend is `NATIVE_PYTORCH`.

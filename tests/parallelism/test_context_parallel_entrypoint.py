@@ -106,7 +106,12 @@ def test_parallelize_transformer_context_uses_custom_cp_plan(monkeypatch):
 def test_parallelize_controlnet_cp_uses_custom_cp_plan(monkeypatch):
   controlnet = _DummyControlNet()
   cp_plan = {"": {"hidden_states": object()}}
-  parallelism_config = ParallelismConfig(ulysses_size=2, cp_plan=cp_plan)
+  parallelism_config = ParallelismConfig(
+    ulysses_size=2,
+    ulysses_a2a=True,
+    ulysses_a2a_head_groups=2,
+    cp_plan=cp_plan,
+  )
   calls = []
 
   def _raise_if_called(_controlnet):
@@ -124,6 +129,7 @@ def test_parallelize_controlnet_cp_uses_custom_cp_plan(monkeypatch):
   assert result is controlnet
   assert len(calls) == 1
   assert calls[0][0] == "enable"
+  assert (calls[0][1].ulysses_a2a, calls[0][1].ulysses_a2a_head_groups) == (True, 2)
   assert calls[0][2] is cp_plan
 
 

@@ -12,6 +12,7 @@ from .diffusers_bridge import (
 from .ring import RingAttention
 from .runtime import _enable_context_parallelism
 from .ulysses import UlyssesAttention
+from .ulysses_a2a import UlyssesAttentionA2A
 from .usp import USPAttention
 
 __all__ = [
@@ -24,6 +25,7 @@ __all__ = [
   "_enable_context_parallelism",
   "RingAttention",
   "UlyssesAttention",
+  "UlyssesAttentionA2A",
   "USPAttention",
   "validate_context_parallel_attention_backend",
 ]
