@@ -72,6 +72,50 @@ def _patch_torchao_zero_row_scale() -> None:
   qp._cache_dit_zero_scale_patched = True
 
 
+def _localize_dtensor_linears(module: torch.nn.Module):
+  """Replace DTensor bf16 weights with their local shards before quantization."""
+  from torch.distributed.tensor import DTensor
+
+  from ..shard import resolve_local_weight, resolve_style_flags
+
+  style_flags = getattr(module, "_tp_layer_style_flags", {})
+  localized = []
+  for name, submodule in module.named_modules():
+    if not isinstance(submodule, torch.nn.Linear):
+      continue
+    if not isinstance(getattr(submodule, "weight", None), DTensor):
+      continue
+    resolved = resolve_local_weight(submodule)
+    if resolved is None:
+      continue
+    local_weight, local_bias, spec = resolved
+    spec.input_replicate, spec.output_replicate = resolve_style_flags(style_flags, name)
+    submodule.weight = torch.nn.Parameter(local_weight, requires_grad=False)
+    if local_bias is not None:
+      submodule.bias = torch.nn.Parameter(local_bias, requires_grad=False)
+    submodule.in_features = local_weight.shape[1]
+    submodule.out_features = local_weight.shape[0]
+    localized.append((name, submodule, spec))
+  return localized
+
+
+def _finalize_local_shards(localized) -> None:
+  """Run every localized layer as a local shard with explicit TP collectives.
+
+  Layers excluded from quantization keep their bf16 shard. They must not be turned back into
+  DTensors: a per-rank checkpoint stores plain tensors, and ``flatten_tensor_state_dict`` cannot
+  unwrap DTensor weights.
+  """
+  from ..shard import install_sharded_linear, is_torchao_quantized_weight
+
+  for name, submodule, spec in localized:
+    if not is_torchao_quantized_weight(submodule.weight):
+      logger.debug("Layer %s is not quantized; running its bf16 TP shard.", name)
+    submodule.in_features = spec.full_in_features
+    submodule.out_features = spec.full_out_features
+    install_sharded_linear(submodule, spec)
+
+
 def quantize_ao(
   module: torch.nn.Module,
   quantize_config: QuantizeConfig,
@@ -91,6 +135,18 @@ def quantize_ao(
   observer_refs = observer.capture_references(module)
 
   quant_ctx = QuantizeAOContext.from_config(quantize_config, module, **kwargs)
+  auto_localize = False
+  if (not getattr(module, "_cache_dit_requantize_shards", False)
+      and quant_ctx.quant_type in ("nvfp4", "nvfp4_weight_only")):
+    from torch.distributed.tensor import DTensor
+
+    auto_localize = any(
+      isinstance(getattr(submodule, "weight", None), DTensor) for submodule in module.modules())
+    if auto_localize:
+      module._cache_dit_requantize_shards = True
+  localized_shards = []
+  if getattr(module, "_cache_dit_requantize_shards", False):
+    localized_shards = _localize_dtensor_linears(module)
   # Regional quantization for transformer modules in Diffusers, users can
   # set regional_quantize to False to disable this behavior and quantize
   # the whole module directly. For models outside of diffusers, users can specify
@@ -163,6 +219,11 @@ def quantize_ao(
                        "classes are not found in the module.")
   else:
     _quantize_module(module, basic_ao_config, basic_filter_fn, device=quantize_device)
+
+  if localized_shards:
+    _finalize_local_shards(localized_shards)
+  if auto_localize:
+    module._cache_dit_requantize_shards = False
 
   maybe_empty_cache()
   quant_ctx.summary()
@@ -436,8 +497,9 @@ class QuantizeAOContext:
     # we also enable the fallback for rowwise layers when precision_plan is specified since
     # some of the layers in the precision_plan may be quantized to float8 per-row, and we don't
     # want those layers to cause error due to the layout issue,.
-    if self.module_ref is not None and (self.is_float8_per_row()
-                                        or self.precision_plan is not None):
+    if (self.module_ref is not None
+        and (self.is_float8_per_row() or self.precision_plan is not None)
+        and not getattr(self.module_ref, "_cache_dit_requantize_shards", False)):
       if not ENV.CACHE_DIT_DISABLE_EXCLUDE_FOR_QUANTIZE_AFTER_TP:
         rowwise_layers = getattr(self.module_ref, "_rowwise_layers", [])
         if rowwise_layers:

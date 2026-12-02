@@ -10,6 +10,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 
 from ..logger import init_logger
 
@@ -64,7 +65,10 @@ def _run_rank_in_process(rank: int, argv: list[str]) -> None:
   entrypoint()
 
 
-def _run_local(argv: list[str], world_size: int, port: int) -> None:
+def _run_local(argv: list[str],
+               world_size: int,
+               port: int,
+               module: str = "cache_dit.generate") -> None:
   cwd = os.getcwd()
   devices = _visible_devices()
   processes = []
@@ -73,14 +77,25 @@ def _run_local(argv: list[str], world_size: int, port: int) -> None:
     env.update(_rank_env(rank, world_size, port, cwd))
     env["CUDA_VISIBLE_DEVICES"] = devices[rank]
     logger.info("Launching rank %d/%d on GPU %s ...", rank, world_size, devices[rank])
-    processes.append(subprocess.Popen([sys.executable, "-m", "cache_dit.generate", *argv], env=env))
-  for rank, process in enumerate(processes):
-    return_code = process.wait()
-    if return_code != 0:
-      for other in processes:
-        if other.poll() is None:
-          other.terminate()
-      raise SystemExit(f"rank {rank} exited with code {return_code}")
+    processes.append(subprocess.Popen([sys.executable, "-m", module, *argv], env=env))
+  pending = list(enumerate(processes))
+  try:
+    while pending:
+      for rank, process in list(pending):
+        return_code = process.poll()
+        if return_code is None:
+          continue
+        pending.remove((rank, process))
+        if return_code != 0:
+          raise SystemExit(f"rank {rank} exited with code {return_code}")
+      if pending:
+        time.sleep(0.5)
+  finally:
+    for _, process in pending:
+      if process.poll() is None:
+        process.terminate()
+    for _, process in pending:
+      process.wait()
 
 
 def _run_ray(argv: list[str], world_size: int, port: int) -> None:

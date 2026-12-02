@@ -37,6 +37,21 @@ from .utils import (
 logger = init_logger(__name__)
 
 
+def _runtime_tp_rank(tp_size: int) -> int:
+  """Return this process's TP coordinate; TP is the last dimension of the parallelism mesh.
+
+  :param tp_size: Runtime TP degree.
+  :returns: Rank inside the TP group.
+  """
+
+  if tp_size <= 1:
+    return 0
+  import torch.distributed as dist
+
+  rank = dist.get_rank() if dist.is_initialized() else int(os.environ.get("RANK", "0"))
+  return rank % tp_size
+
+
 class TaskType(Enum):
   T2V = "T2V - Text to Video"
   T2VA = "T2VA - Text to Video with Audio"
@@ -768,9 +783,12 @@ class ModelConfig:
         local_components = bind_quantized_pipeline_components(
           pipe, model_path, quantized_manifest.get("local_components", []))
         logger.info("Loading quantized modular pipeline components from %s ...", model_path)
+        tp_size = int((getattr(args, "parallel_degrees", None) or {}).get("tp", 1) or 1)
         quantized_components = load_quantized_pipeline_components(
           model_path,
           svdq_overrides=getattr(args, "quantized_svdq_overrides", None),
+          tp_size=tp_size,
+          tp_rank=_runtime_tp_rank(tp_size),
         )
         for name, component in quantized_components.items():
           logger.info("Restored %s (%s, %s).", name,
@@ -807,10 +825,13 @@ class ModelConfig:
                          "conversion instead.")
       from ..quantization.serialization import load_quantized_pipeline_components
 
+      tp_size = int((getattr(args, "parallel_degrees", None) or {}).get("tp", 1) or 1)
       logger.info("Loading quantized pipeline components from %s ...", model_path)
       quantized_components = load_quantized_pipeline_components(
         model_path,
         svdq_overrides=getattr(args, "quantized_svdq_overrides", None),
+        tp_size=tp_size,
+        tp_rank=_runtime_tp_rank(tp_size),
       )
       for name, component in quantized_components.items():
         logger.info("Restored %s (%s, %s).", name,

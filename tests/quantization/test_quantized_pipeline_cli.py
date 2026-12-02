@@ -275,12 +275,13 @@ def test_svdq_runtime_override_is_accepted(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("serialization", ["native_fp8", "native_fp4"])
-def test_native_checkpoint_rejects_tensor_parallel(tmp_path: Path, serialization: str) -> None:
-  """Native FP8/FP4 layers cannot be sharded after loading."""
+def test_native_checkpoint_allows_tensor_parallel(tmp_path: Path, serialization: str) -> None:
+  """Native FP8/FP4 checkpoints are densified and re-quantized per TP shard."""
 
   checkpoint = _manifest_dir(tmp_path, serialization)
-  with pytest.raises(ValueError, match="cannot be tensor-parallelized after loading"):
-    _postprocess(["--model-path", str(checkpoint), "--parallel-params", "tp=2"])
+  args = _postprocess(["--model-path", str(checkpoint), "--parallel-params", "tp=2"])
+  assert args.quantize is False
+  assert args.quantized_pipeline_manifest is not None
 
 
 def test_svdq_offload_requires_svdq_component(tmp_path: Path) -> None:

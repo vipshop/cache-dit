@@ -131,6 +131,47 @@ class TensorParallelismPlanner:
     parallelism_config: ParallelismConfig,
     **kwargs,
   ) -> torch.nn.Module:
+    tp_plan = getattr(transformer, "_cache_dit_tp_plan", None)
+    if tp_plan:
+      from ...quantization.presharded import apply_tp_plan
+
+      tp_size = parallelism_config.tp_size or 1
+      recorded_tp = int(tp_plan.get("tp_size", 1))
+      if tp_size != recorded_tp:
+        raise ValueError(f"Checkpoint was converted for tp={recorded_tp}, but tp={tp_size} was "
+                         "requested. Re-convert the checkpoint with the TP degree used at runtime.")
+      apply_tp_plan(transformer, tp_plan, self.mesh(parallelism_config))
+      transformer._rowwise_layers = [
+        path for path, layer in tp_plan.get("layers", {}).items() if layer.get("mode") == "row"
+      ]
+      transformer._colwise_layers = [
+        path for path, layer in tp_plan.get("layers", {}).items() if layer.get("mode") == "col"
+      ]
+      return transformer
+
+    pending_quantize = None
+    pending_native = False
+    if getattr(transformer, "_is_quantized", False):
+      from ...quantization.backend import QuantizeBackend
+      from ...quantization.shard import dequantize_torchao_weights
+
+      config = getattr(transformer, "_quantize_config", None)
+      if config is not None and getattr(config, "backend", None) == QuantizeBackend.TORCHAO:
+        import copy
+
+        pending_quantize = copy.deepcopy(config)
+        dequantize_torchao_weights(transformer)
+        transformer._cache_dit_requantize_shards = True
+        transformer._is_quantized = False
+      elif (config is not None and getattr(config, "backend", None) == QuantizeBackend.CACHE_DIT
+            and getattr(config, "quant_type", "")
+            in ("float8_per_row", "float8_per_tensor", "float8_per_block", "nvfp4")):
+        from ...quantization.native_shard import dequantize_native_weights
+
+        if dequantize_native_weights(transformer):
+          pending_native = True
+          transformer._is_quantized = False
+
     transformer, layer_plans = self._apply(
       transformer=transformer,
       parallelism_config=parallelism_config,
@@ -142,6 +183,16 @@ class TensorParallelismPlanner:
     # RowwiseParallel (TP) will cause the layout of the linear weights to change after
     # '_dispatch_get_local_results_slow_path', Why??? Need further investigation.
     self.record_plans(transformer, layer_plans)
+
+    if pending_quantize is not None:
+      from ...quantization import quantize
+
+      quantize(transformer, pending_quantize)
+      transformer._cache_dit_requantize_shards = False
+    elif pending_native:
+      from ...quantization.native_shard import requantize_native_shards
+
+      requantize_native_shards(transformer)
 
     return transformer
 
@@ -170,6 +221,7 @@ class TensorParallelismPlanner:
 
     rowwise_layers = set()
     colwise_layers = set()
+    style_flags = {}
     for plan_id, layer_plan in zip(unique_plan_ids, unique_layer_plans):
       self.layer_plan_records[plan_id] = layer_plan
       for layer, parallel_style in layer_plan.items():
@@ -177,8 +229,22 @@ class TensorParallelismPlanner:
           rowwise_layers.add(layer)
         elif isinstance(parallel_style, ColwiseParallel):
           colwise_layers.add(layer)
+        input_layouts = getattr(parallel_style, "input_layouts", ()) or ()
+        output_layouts = getattr(parallel_style, "output_layouts", ()) or ()
+        flags = (
+          any(placement.is_replicate() for placement in input_layouts),
+          any(placement.is_replicate() for placement in output_layouts),
+        )
+        previous = style_flags.setdefault(layer, flags)
+        if previous != flags:
+          raise ValueError(
+            f"Layer plan {layer!r} is recorded with conflicting replicate layouts {previous} and "
+            f"{flags} ({input_layouts} vs {output_layouts}). A quantized TP shard would gather or "
+            "keep the wrong width, so every block must use one layout per layer name.")
+
     transformer._rowwise_layers = list(rowwise_layers)
     transformer._colwise_layers = list(colwise_layers)
+    transformer._tp_layer_style_flags = style_flags
 
 
 class TensorParallelismPlannerRegister:

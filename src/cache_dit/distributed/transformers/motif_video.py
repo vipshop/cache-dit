@@ -25,6 +25,7 @@ import functools
 from typing import Optional
 
 import torch
+from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
 
 from diffusers.models.transformers.transformer_motif_video import (
   MotifVideoAttnProcessor2_0,
@@ -328,11 +329,6 @@ class MotifVideoTensorParallelismPlanner(TensorParallelismPlanner):
     assert transformer is not None, "Transformer must be provided."
     _ensure_patched(transformer)
 
-    from torch.distributed.tensor.parallel import (
-      ColwiseParallel,
-      RowwiseParallel,
-      parallelize_module,
-    )
     from torch.distributed._tensor import Replicate
 
     tp_mesh = self.mesh(parallelism_config=parallelism_config)
