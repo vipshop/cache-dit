@@ -70,7 +70,7 @@ curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut crosses
   <img src=docs/assets/h3-single-no-fp6-fp6.gif >
 </div>
 
-<p align="justify"><b>Quantization workflow</b>: Quantization is a train-free path from a full-precision checkpoint to a smaller, faster one. Convert once into a self-contained directory, then serve that directory with FFPA 8-bit attention and a compiled transformer:</p>
+<p align="justify"><b>Quantization workflow</b>: Quantization is a train-free path from a full-precision checkpoint to a smaller, faster one. For example, you can convert the model once into a self-contained directory, then serve that directory with FFPA 8-bit attention and a compiled transformer:</p>
 
 ```bash
 # 1) Convert: NVFP4 transformer + FP8 weight-only text encoder once (31G -> 14G).
