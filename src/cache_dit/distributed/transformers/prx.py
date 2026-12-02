@@ -221,7 +221,7 @@ class PrxContextParallelismPlanner(ContextParallelismPlanner):
       raise NotImplementedError(
         "PRX / PRXPixel Context Parallelism does not support Ring attention: the pipeline "
         "always passes a text padding mask, and Ring needs `return_lse`, which the native "
-        "backend rejects together with a mask. Use Ulysses (`--parallel-params ulysses=N`) instead."
+        "backend rejects together with a mask. Use Ulysses (`--parallel-config ulysses=N`) instead."
       )
     if parallelism_config.ulysses_anything:
       raise NotImplementedError(

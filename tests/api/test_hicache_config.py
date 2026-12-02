@@ -207,7 +207,7 @@ class TestHiCacheCLI:
 
   def test_requires_cache(self):
     """A calibrator without --cache would be a silent no-op, so it fails."""
-    with pytest.raises(ValueError, match="requires --cache-params"):
+    with pytest.raises(ValueError, match="requires --cache-config"):
       _cli(["--calibrator-params", "type=hicache"])
 
   def test_config_path_flag_is_removed(self):

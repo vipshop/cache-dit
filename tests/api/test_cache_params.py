@@ -1,4 +1,4 @@
-"""CLI coverage for `--cache-params`."""
+"""CLI coverage for `--cache-config`."""
 
 import pytest
 
@@ -111,7 +111,7 @@ def test_argparse_rejects_a_bad_selector(argv):
 
 
 @pytest.mark.parametrize("argv, match", [
-  (["--cache-params", "bogus=1"], "Unknown --cache-params key 'bogus'"),
+  (["--cache-params", "bogus=1"], "Unknown --cache-config key 'bogus'"),
   (["--cache-params", "fn=1,Fn_compute_blocks=2"], "given twice"),
   (["--cache-params", "seacache_mode=vp,softcache=true"], "requires SeaCache"),
   (["--cache-params", "type=SoftCache,seacache_mode=vp"], "seacache_mode=flow"),

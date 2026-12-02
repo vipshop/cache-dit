@@ -1,4 +1,4 @@
-"""CLI coverage for `--attn-params`."""
+"""CLI coverage for `--attn-config`."""
 
 import pytest
 
@@ -125,19 +125,19 @@ def test_backend_list_covers_every_backend_with_options() -> None:
 @pytest.mark.parametrize(
   "argv, message",
   [
-    (["--attn-params", "type=flash,hybrid=true"], "takes no --attn-params options"),
-    (["--attn-params", "type=ffpa_fp4,fp8_hadamard=true"], "Unknown --attn-params keys"),
-    (["--attn-params", "type=ffpa,fp4_hadamard=true"], "Unknown --attn-params keys"),
+    (["--attn-params", "type=flash,hybrid=true"], "takes no --attn-config options"),
+    (["--attn-params", "type=ffpa_fp4,fp8_hadamard=true"], "Unknown --attn-config keys"),
+    (["--attn-params", "type=ffpa,fp4_hadamard=true"], "Unknown --attn-config keys"),
     (["--attn-params", "type=ffpa_fp4,hybrid_n_early=100"], "multiple of 128"),
-    (["--attn-params", "type=ffpa_fp4,fp4_pv_mm_type=fp16"], "Invalid --attn-params"),
-    (["--attn-params", "ffpa,bits=7"], "Invalid --attn-params 'bits=7'"),
-    (["--attn-params", "ffpa,bits="], "Invalid --attn-params 'bits='"),
-    (["--attn-params", "ffpa,bits=fp8"], "Invalid --attn-params 'bits=fp8'"),
+    (["--attn-params", "type=ffpa_fp4,fp4_pv_mm_type=fp16"], "Invalid --attn-config"),
+    (["--attn-params", "ffpa,bits=7"], "Invalid --attn-config 'bits=7'"),
+    (["--attn-params", "ffpa,bits="], "Invalid --attn-config 'bits='"),
+    (["--attn-params", "ffpa,bits=fp8"], "Invalid --attn-config 'bits=fp8'"),
     (["--attn-params", "type=ffpa_fp8,bits=8"], "ffpa-family shorthand"),
     (["--attn-params", "type=flash,bits=8"], "ffpa-family shorthand"),
     (["--attn-params", "type=ffpa_fp8_per_block,bits=8"], "no per_block shorthand"),
-    (["--attn-params", "ffpa,bits=4,fp8_hadamard=true"], "Unknown --attn-params keys"),
-    (["--attn-params", "ffpa,bits=8,fp4_smooth_v=true"], "Unknown --attn-params keys"),
+    (["--attn-params", "ffpa,bits=4,fp8_hadamard=true"], "Unknown --attn-config keys"),
+    (["--attn-params", "ffpa,bits=8,fp4_smooth_v=true"], "Unknown --attn-config keys"),
   ],
 )
 def test_attn_params_reject_wrong_backend_and_bad_values(argv, message) -> None:
@@ -149,8 +149,8 @@ def test_attn_params_reject_wrong_backend_and_bad_values(argv, message) -> None:
   ("", "needs at least one"),
   (" ", "needs at least one"),
   ("fp8_hadamard=true", "needs a 'type' key"),
-  ("type=", "Invalid --attn-params 'type='"),
-  ("type=nope", "Invalid --attn-params 'type=nope'"),
+  ("type=", "Invalid --attn-config 'type='"),
+  ("type=nope", "Invalid --attn-config 'type=nope'"),
 ])
 def test_bad_type_is_rejected_by_argparse(value, message, capsys) -> None:
   with pytest.raises(SystemExit):

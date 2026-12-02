@@ -3,7 +3,7 @@
 from ..config_specs import pairs_parser, resolve_sampling_params
 
 parse_sampling_params = pairs_parser(
-  "--sampling-params",
+  "--sampling-config",
   "'height=1024,width=1024,steps=28'",
   allow_empty=False,
 )

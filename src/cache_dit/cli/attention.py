@@ -1,10 +1,10 @@
-"""Apply `--attn-params` to the process-wide attention backend configuration."""
+"""Apply `--attn-config` to the process-wide attention backend configuration."""
 
 from .params import resolve_attn_params
 
 
 def _apply_attn_params(args) -> None:
-  """Resolve `--attn-params` and push the options into the process-wide backend configuration.
+  """Resolve `--attn-config` and push the options into the process-wide backend configuration.
 
   The `type` key selects the backend and is exposed as `args.attn`; the ffpa `bits` shorthand is
   already rewritten to a concrete backend by then, so `args.attn` is always a registered name. The

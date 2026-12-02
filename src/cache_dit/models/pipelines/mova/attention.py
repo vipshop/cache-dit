@@ -4,7 +4,7 @@ Copied from OpenMOSS/MOVA ``mova/diffusion/models/wan_video_dit.py`` (Apache-2.0
 ways:
 
 * the four-way backend fallback (`flash_attn_3` / `flash_attn_2` / `sageattention` / SDPA) is replaced
-  by cache-dit's dispatcher, so ``--attn-params`` selects the kernel and context parallelism rides
+  by cache-dit's dispatcher, so ``--attn-config`` selects the kernel and context parallelism rides
   the same call. The released code falls back to SDPA when none of the three optional packages is
   which is also what the dispatcher's native backend runs;
 * every projection is a plain ``nn.Linear`` and the QK norms are ``torch.nn.RMSNorm``, exactly as

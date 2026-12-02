@@ -154,7 +154,7 @@ cache_dit.enable_cache(
 )
 ```
 
-The CLI uses the same keys in one comma-separated option, for example `--quant-communicate-params 'bits=8,quant_type=per_group_16'`, `--quant-communicate-params 'bits=6'`, or `--quant-communicate-params 'bits=4'`. The old `--ulysses-float8*` options are removed. Communication quantization requires Ulysses parallelism with `ulysses_size > 1`.
+The CLI uses the same keys in one comma-separated option, for example `--quant-communicate-config 'bits=8,quant_type=per_group_16'`, `--quant-communicate-config 'bits=6'`, or `--quant-communicate-config 'bits=4'`. The old `--ulysses-float8*` options are removed. Communication quantization requires Ulysses parallelism with `ulysses_size > 1`.
 
 FP8 rows contain `D` payload bytes followed by `ceil(D/G)` scales. FP6 uses native E2M3 conversion and packs four 6-bit codes into three bytes inside a `uint8` transport tensor; its payload and total row width are aligned to four bytes. FP4 uses native E2M1 conversion and packs two 4-bit codes per byte (even element in the low nibble), with `ceil(D/2)` payload bytes and one scale per 16 elements. All formats zero alignment padding, support a final partial group, and choose the smallest row width satisfying the 16-byte alignment rule for every per-rank chunk. QKV retains FP32 scales and epsilon `1e-6`; O and the generic path retain BF16 scales and epsilon `1e-4`. FP4/FP6 require sm100+ native conversion support and have been validated on sm120a. Lower bit widths reduce payload traffic but add pack/unpack work and quantization error, so evaluate both end-to-end latency and accuracy on the target model.
 

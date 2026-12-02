@@ -40,7 +40,7 @@ def flux_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
       model_name_or_path=_path("black-forest-labs/FLUX.1-dev"),
       pipeline_class=FluxPipeline,
       transformer=transformer,  # maybe use Nunchaku Flux transformer
-      # `text_encoder_2` will be quantized when `--quantize-params text_encoder=bnb_4bit`
+      # `text_encoder_2` will be quantized when `--quantize-config text_encoder=bnb_4bit`
       # is set. Only hints for quantization.
       bnb_4bit_components=["text_encoder_2"],
     ),
@@ -73,7 +73,7 @@ def flux_fill_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
       task_type=TaskType.IE2I,  # Image Editing to Image
       model_name_or_path=_path("black-forest-labs/FLUX.1-Fill-dev"),
       pipeline_class=FluxFillPipeline,
-      # `text_encoder_2` will be quantized when `--quantize-params text_encoder=bnb_4bit`
+      # `text_encoder_2` will be quantized when `--quantize-config text_encoder=bnb_4bit`
       # is set. Only hints for quantization.
       bnb_4bit_components=["text_encoder_2"],
     ),

@@ -131,7 +131,7 @@ while any((rows_per_chunk * packed) % 16 != 0 for rows_per_chunk in all_split_ro
 ## 4. K FP8
 
 > Historical: the `ulysses_float8*` config fields and `--ulysses-float8*` CLI flags were removed.
-> The current entry point is `quant_communicate_kwargs` / `--quant-communicate-params` (see §10);
+> The current entry point is `quant_communicate_kwargs` / `--quant-communicate-config` (see §10);
 > K quantization is now `quantize_k` inside that option.
 
 Historically, `ulysses_float8_k=False` was the default.
@@ -140,7 +140,7 @@ Historically, `ulysses_float8_k=False` was the default.
 - When enabled, K used the same QKV FP8 implementation as Q/V.
 - LSE always remains BF16.
 - The old CLI was `--ulysses-float8-k` / `--ufp8k`; the current equivalent is
-  `--quant-communicate-params 'bits=8,quantize_k=true'`.
+  `--quant-communicate-config 'bits=8,quantize_k=true'`.
 - The `UF8K_` / `F8K_` output-name suffixes are gone with those options.
 
 ## 5. Measured results
@@ -402,9 +402,9 @@ Artifacts:
 Status: implemented and validated on `dev` with torch 2.15.0+cu132, RTX PRO 5000 sm120a,
 GPU 4-7. Historical: this was exposed as `ulysses_float8_quant_type` with
 `--ulysses-float8-quant-type {per-token,per-group-16,per-group-32}`, both removed; the current CLI is
-`--quant-communicate-params 'bits=8,quant_type=...'`. The removed option defaulted to `per-token`,
+`--quant-communicate-config 'bits=8,quant_type=...'`. The removed option defaulted to `per-token`,
 which also kept the original output suffix and bit-exact kernel path; the current
-`--quant-communicate-params` defaults to `per_group_16` (see §10.1), so pass `quant_type=per_token`
+`--quant-communicate-config` defaults to `per_group_16` (see §10.1), so pass `quant_type=per_token`
 explicitly to reproduce the old path.
 
 ### 9.1 Contract
@@ -490,7 +490,7 @@ Status: implemented and validated on `dev` with torch 2.15.0+cu132, sm120a, GPU 
   quantized. FP6/FP8 accept explicit `per_token` and `per_group_32`; FP4 accepts only G16. The
   legacy direct `ulysses_fp{6,8}_*` operator defaults are separate and unchanged. Set
   `quantize_k=False` to keep K in BF16. LSE remains BF16.
-- CLI: `--quant-communicate-params 'bits=6,quant_type=per_group_32,quantize_k=false'`. All old
+- CLI: `--quant-communicate-config 'bits=6,quant_type=per_group_32,quantize_k=false'`. All old
   `--ulysses-float8*` options and their config fields are removed.
 - `ulysses_fN_*` dispatches with keyword-only `bits=8`; direct `ulysses_fp4_*`, `ulysses_fp6_*` and
   `ulysses_fp8_*` remain public. `_call_ulysses_*` bridge functions are never in `__all__`.

@@ -66,7 +66,7 @@ class CausVidContextParallelismPlanner(ContextParallelismPlanner):
       raise NotImplementedError(
         "CausVid-Wan context parallelism does not support Ring attention: the causal KV cache is "
         "addressed by global token coordinates, so every rank must hold the complete chunk it "
-        "writes. Use `--parallel-params ulysses=N` instead.")
+        "writes. Use `--parallel-config ulysses=N` instead.")
     if parallelism_config.ulysses_anything:
       raise NotImplementedError(
         "CausVid-Wan does not support `ulysses_anything=true`: padding the chunk to a divisible length "

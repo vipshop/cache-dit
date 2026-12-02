@@ -68,7 +68,7 @@ class LingBotVideoContextParallelismPlanner(ContextParallelismPlanner):
       raise NotImplementedError(
         "LingBot-Video context parallelism does not support Ring attention: Ring needs equally sized "
         "local chunks, and the joint `video + text` length is usually not divisible by the CP size "
-        "(`ulysses_anything=true` only covers Ulysses). Use `--parallel-params ulysses=N` instead.")
+        "(`ulysses_anything=true` only covers Ulysses). Use `--parallel-config ulysses=N` instead.")
 
     _cp_plan: _ContextParallelModelPlan = {
       "cp_rotary": {

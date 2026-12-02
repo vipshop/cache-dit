@@ -144,7 +144,7 @@ class MingImageContextParallelismPlanner(ZImageContextParallelismPlanner):
       raise NotImplementedError(
         "Ming-Image Design uses zero-masked alignment, which emits a full-sequence attention "
         "mask; Ring rotates K/V at every step but reuses that full mask. "
-        "Use `--parallel-params ulysses=N` or a learned-padding variant instead.")
+        "Use `--parallel-config ulysses=N` or a learned-padding variant instead.")
     if zero_masked and getattr(parallelism_config, "ulysses_anything", False):
       raise NotImplementedError(
         "Ming-Image Design zero-masked padding is not compatible with `ulysses_anything=true`: "

@@ -102,7 +102,7 @@ def _validate_ray_flags(args, pipe) -> None:
      "--compile-config dynamic=true"),
     (args.max_autotune, "--max-autotune"),
     (args.disable_compile_repeated_blocks, "--disable-compile-repeated-blocks"),
-    (args.device_map_balance, "--offload-params type=device_map"),
+    (args.device_map_balance, "--offload-config type=device_map"),
     (args.profile, "--profile"),
     (args.track_memory, "--track-memory"),
   ]
@@ -312,7 +312,7 @@ def maybe_apply_optimization(
           degrees = args.parallel_degrees
           product = degrees["ulysses"] * degrees["ring"] * degrees["tp"]
           assert product == world_size, (
-            f"--parallel-params degrees (ulysses={degrees['ulysses']},ring={degrees['ring']},"
+            f"--parallel-config degrees (ulysses={degrees['ulysses']},ring={degrees['ring']},"
             f"tp={degrees['tp']}) multiply to {product}, which must equal the world size "
             f"{world_size}.")
           # Inactive axes stay None so the pipeline does not build 1-rank groups for them.

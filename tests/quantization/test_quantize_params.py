@@ -93,7 +93,7 @@ def test_quantize_type_param() -> None:
   for text in ("svdq-nvfp4-r64-dq", "svdq_nvfp4_r64_dq"):
     args = resolve(["--quantize-params", f"quant_type={text}"])
     assert args.quantize_type == "svdq_nvfp4_r64_dq"
-  with pytest.raises(ValueError, match="Invalid --quantize-params 'quant_type=nope'"):
+  with pytest.raises(ValueError, match="Invalid --quantize-config 'quant_type=nope'"):
     resolve(["--quantize-params", "quant_type=nope"])
 
 
@@ -117,11 +117,11 @@ def test_quantize_params_are_resolved(text, key, expected) -> None:
 
 
 def test_quantize_params_reject_unknown_keys_and_bad_values() -> None:
-  with pytest.raises(ValueError, match="Unknown --quantize-params keys \\['nope'\\]"):
+  with pytest.raises(ValueError, match="Unknown --quantize-config keys \\['nope'\\]"):
     resolve(["--quantize-params", "nope=1"])
-  with pytest.raises(ValueError, match="Invalid --quantize-params 'regional_quantize=maybe'"):
+  with pytest.raises(ValueError, match="Invalid --quantize-config 'regional_quantize=maybe'"):
     resolve(["--quantize-params", "regional_quantize=maybe"])
-  with pytest.raises(ValueError, match="Invalid --quantize-params 'backend=nonsense'"):
+  with pytest.raises(ValueError, match="Invalid --quantize-config 'backend=nonsense'"):
     resolve(["--quantize-params", "backend=nonsense"])
 
 
@@ -168,14 +168,14 @@ def test_text_encoder_param() -> None:
   assert args.quantize_fields["text_encoder"] == "int8_per_row"
   with pytest.raises(ValueError, match="'text_encoder=true' needs a transformer quant_type"):
     resolve(["--quantize-params", "text_encoder=true"])
-  with pytest.raises(ValueError, match="Invalid --quantize-params 'text_encoder=nvfp4'"):
+  with pytest.raises(ValueError, match="Invalid --quantize-config 'text_encoder=nvfp4'"):
     resolve(["--quantize-params", "text_encoder=nvfp4"])
 
 
 def test_svdq_params_require_an_svdq_type_and_known_keys() -> None:
-  with pytest.raises(ValueError, match="--svdq-params requires an svdq_\\* quant_type"):
+  with pytest.raises(ValueError, match="--svdq-config requires an svdq_\\* quant_type"):
     resolve(["--svdq-params", "smooth_strategy=few_shot"])
-  with pytest.raises(ValueError, match="Unknown --svdq-params keys \\['nope'\\]"):
+  with pytest.raises(ValueError, match="Unknown --svdq-config keys \\['nope'\\]"):
     resolve([*SVDQ, "nope=1"])
 
 
@@ -195,7 +195,7 @@ def test_svdq_params_are_resolved() -> None:
 
 
 def test_svdq_params_bad_values_fail_at_postprocess() -> None:
-  with pytest.raises(ValueError, match="Invalid --svdq-params 'few_shot_steps=abc'"):
+  with pytest.raises(ValueError, match="Invalid --svdq-config 'few_shot_steps=abc'"):
     resolve([*SVDQ, "few_shot_steps=abc"])
   with pytest.raises(ValueError, match="few_shot_relax_strategy"):
     resolve([*SVDQ, "few_shot_relax_strategy=nope"])

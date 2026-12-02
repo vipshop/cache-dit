@@ -86,7 +86,7 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
   parser.add_argument(
     "--svdq-params",
     "--svdq-config",
-    type=pairs_parser("--svdq-params", "'smooth_strategy=weight,runtime_kernel=cute'"),
+    type=pairs_parser("--svdq-config", "'smooth_strategy=weight,runtime_kernel=cute'"),
     default=None,
     help="SVDQ options as comma-separated key=value pairs.",
   )

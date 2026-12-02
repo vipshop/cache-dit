@@ -219,7 +219,7 @@ class Kandinsky6ContextParallelismPlanner(ContextParallelismPlanner):
       raise NotImplementedError(
         "Kandinsky 6.0 Context Parallelism does not support Ring attention: the fused block's "
         "audio->video cross-attention gathers the video KV, which assumes the plain Ulysses "
-        "equipartition. Use Ulysses (`--parallel-params ulysses=N`).")
+        "equipartition. Use Ulysses (`--parallel-config ulysses=N`).")
     if parallelism_config.ulysses_anything:
       raise NotImplementedError(
         "Kandinsky 6.0 Context Parallelism does not support `ulysses_anything=true`: the video KV "

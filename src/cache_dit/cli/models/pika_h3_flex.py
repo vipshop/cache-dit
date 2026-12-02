@@ -34,7 +34,7 @@ _PIKA_H3_FLEX_ADAPTERS = {
 # `num_inference_steps` to choose.
 _PIKA_H3_FLEX_STEPS = 6
 
-# DBCache warmup is the `ws` key of `--cache-params` (default 8), not `--warmup` (that one only
+# DBCache warmup is the `ws` key of `--cache-config` (default 8), not `--warmup` (that one only
 # warms the perf timer). Five of the six forwards are skippable in the best case, so the preset
 # spends one of them on the warmup and leaves four.
 _PIKA_H3_FLEX_MAX_WARMUP = 1
@@ -89,7 +89,7 @@ def _pika_h3_flex_init_hook(model_path: str, weight_name: str, workflow: str, fu
 
   Fusing here is not an optimization. With `peft.tuners.lora.Linear` still in place, every
   `ColwiseParallel` / `RowwiseParallel` shard of the six target linears misses its key, and
-  `--quantize-params exclude_layers` substring matching sees the PEFT wrapper names instead of the diffusers
+  `--quantize-config exclude_layers` substring matching sees the PEFT wrapper names instead of the diffusers
   ones. Both fail without an exception, so the hook asserts the end state instead of trusting it.
 
   :param model_path: Checkpoint root the adapter lives under.
@@ -204,11 +204,11 @@ def _pika_h3_flex_cache_config(
 ) -> Optional[DBCacheConfig]:
   """DBCache config for the six-step re-noising ladder.
 
-  Six forwards per request bound the reachable speedup: with `--cache-params ws=1` and one
+  Six forwards per request bound the reachable speedup: with `--cache-config ws=1` and one
   consecutive cached step allowed, the most optimistic ladder is
   `compute, cache, compute, cache, compute, cache` — three forwards, i.e. 2x. Anything above four
   forwards (1.5x) already means the threshold is not being met. The CLI default warmup (the `ws`
-  key of `--cache-params`, default 8) instead covers the whole ladder, leaves nothing to skip and
+  key of `--cache-config`, default 8) instead covers the whole ladder, leaves nothing to skip and
   reports a PSNR of `inf` — a false green — so the preset clamps it to
   `_PIKA_H3_FLEX_MAX_WARMUP`, warns when the caller asked for a warmer start, and never raises.
 
@@ -231,16 +231,16 @@ def _pika_h3_flex_cache_config(
   max_warmup_steps = min(requested_warmup, _PIKA_H3_FLEX_MAX_WARMUP)
   if requested_warmup >= _PIKA_H3_FLEX_STEPS:
     logger.warning(
-      f"`--cache-params ws={requested_warmup}` covers all {_PIKA_H3_FLEX_STEPS} forwards of the "
+      f"`--cache-config ws={requested_warmup}` covers all {_PIKA_H3_FLEX_STEPS} forwards of the "
       f"Pika H3 Flex ladder, so DBCache would never skip a step and the accuracy delta would read "
       f"as perfect by construction. Clamped to {max_warmup_steps}; pass "
-      f"`--cache-params ws={max_warmup_steps}` explicitly to silence this.")
+      f"`--cache-config ws={max_warmup_steps}` explicitly to silence this.")
   # Every step re-noises onto a new sigma with fresh Gaussian noise, so a step's blocks cannot be
   # reused back to back; cap the consecutive run at one even when the CLI default (3) allows more.
   max_continuous = min(args.max_continuous_cached_steps, 1)
   if max_continuous != args.max_continuous_cached_steps:
     logger.info(
-      f"Clamping `--cache-params mcc={args.max_continuous_cached_steps}` to "
+      f"Clamping `--cache-config mcc={args.max_continuous_cached_steps}` to "
       f"{max_continuous}: the re-noising update draws new noise every step, so consecutive cached "
       "steps accumulate error faster than a residual threshold can bound.")
   return DBCacheConfig(

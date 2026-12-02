@@ -175,7 +175,7 @@ def get_args() -> argparse.ArgumentParser:
   # Cache params
   parser.add_argument("--cache", action="store_true", default=False)
   parser.add_argument("--calibrator", type=str.lower, choices=["taylorseer"], default=None)
-  parser.add_argument("--calibrator-params", type=parse_calibrator_params, default=None)
+  parser.add_argument("--calibrator-config", type=parse_calibrator_params, default=None)
   parser.add_argument("--rdt", type=float, default=0.8)
   parser.add_argument("--Fn-compute-blocks", "--Fn", type=int, default=16)
   parser.add_argument("--Bn-compute-blocks", "--Bn", type=int, default=16)
@@ -200,7 +200,7 @@ def get_args() -> argparse.ArgumentParser:
   parser.add_argument("--cal-flops", "--flops", action="store_true", default=False)
   args = parser.parse_args()
   if args.calibrator is None and args.calibrator_params:
-    parser.error("--calibrator-params requires --calibrator.")
+    parser.error("--calibrator-config requires --calibrator.")
   args.calibrator_fields = (resolve_calibrator_params(args.calibrator, args.calibrator_params)
                             if args.calibrator is not None else None)
   return args

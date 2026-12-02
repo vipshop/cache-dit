@@ -82,7 +82,7 @@ def _minimax_h3_drop_lm_head(pipe) -> None:
     text_encoder.lm_head = None
 
 
-# The CLI default of the `rdt` key in --cache-params; a value that differs from it is an explicit
+# The CLI default of the `rdt` key in --cache-config; a value that differs from it is an explicit
 # request and wins over the per-workflow preset below.
 _MINIMAX_H3_DEFAULT_THRESHOLD = DEFAULT_RESIDUAL_DIFF_THRESHOLD
 
@@ -109,7 +109,7 @@ def _minimax_h3_cache_config(
   """DBCache config for the 50-step guidance-distilled MiniMax-H3 transformer.
 
   The conservative preset computes one leading and one trailing block and allows one consecutive
-  cached step. Explicit `--cache-params` values take precedence for every DBCache knob, including
+  cached step. Explicit `--cache-config` values take precedence for every DBCache knob, including
   an explicit value equal to the generic CLI default; otherwise the workflow threshold and H3
   defaults apply.
 
@@ -159,7 +159,7 @@ def minimax_h3_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
   together with the model's activations. `--adaln-host-residency` is the tightest fit: it keeps the
   transformer resident minus its 24 GiB of AdaLN tables and streams the conditioner, which peaks at
   about 49 GiB. `--module-layerwise-cpu-offload` streams both components instead, and
-  `--parallel-params tp=N` / `ulysses=N` spread the weights over several devices.
+  `--parallel-config tp=N` / `ulysses=N` spread the weights over several devices.
 
   :param args: CLI arguments.
   :returns: The MiniMax-H3 t2va model.

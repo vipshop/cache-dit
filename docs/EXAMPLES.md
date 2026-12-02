@@ -62,7 +62,7 @@ or `'ulysses=2,tp=2'` for the 4-card CP+TP hybrid, as long as the degrees multip
 count.
 
 `vae=true`, `text=true` and `controlnet=true` are modifiers: keep them in the same
-`--parallel-params` value as an active `ulysses` / `ring` / `tp` degree. A value with only a
+`--parallel-config` value as an active `ulysses` / `ring` / `tp` degree. A value with only a
 modifier is a no-op.
 
 ## Offline quantized checkpoints

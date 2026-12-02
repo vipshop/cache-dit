@@ -38,7 +38,7 @@ def _qwen_image_21_cache_config(
   if not args.cache:
     return None
   # A model-provided cache config normally overrides the CLI knobs, so the `ws`/`rdt` keys of
-  # --cache-params would be silently ignored. Honour an explicit value and fall back to the tuned
+  # --cache-config would be silently ignored. Honour an explicit value and fall back to the tuned
   # default otherwise.
   _, explicit = resolve_cache_params(getattr(args, "cache_params", None) or {})
   warmup = explicit.get("max_warmup_steps", min(4, max(1, steps // 4)))

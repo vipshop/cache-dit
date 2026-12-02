@@ -93,17 +93,17 @@ cache_dit.enable_cache(
 
 ## Quick Examples
 
-`--parallel-params` states the degree of every axis explicitly, so the CLI starts the workers itself: one per visible GPU (Ray when installed, local subprocesses otherwise). The degree product must equal the number of visible devices, so make exactly that many GPUs visible through `CUDA_VISIBLE_DEVICES` (the commands below do); pass `--launcher local` or `--launcher ray` to choose the launcher. Starting the ranks with `torchrun` instead remains equivalent:
+`--parallel-config` states the degree of every axis explicitly, so the CLI starts the workers itself: one per visible GPU (Ray when installed, local subprocesses otherwise). The degree product must equal the number of visible devices, so make exactly that many GPUs visible through `CUDA_VISIBLE_DEVICES` (the commands below do); pass `--launcher local` or `--launcher ray` to choose the launcher. Starting the ranks with `torchrun` instead remains equivalent:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate flux2 --parallel-params 'tp=4,text=true' --track-memory
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-params 'tp=8,text=true' --track-memory
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-params 'tp=4,ulysses=2,text=true' --track-memory
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-params 'ulysses=4,tp=2,text=true' --track-memory
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-params 'ring=4,tp=2,text=true' --track-memory
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-params 'tp=4,ring=2,text=true' --track-memory
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-params 'ulysses=2,ring=2,tp=2,text=true' --track-memory
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-params 'tp=4,ulysses=2,text=true' --track-memory --cache-params 'type=DBCache'
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-params 'ulysses=4,tp=2,text=true' --track-memory --cache-params 'type=DBCache'
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-params 'ulysses=2,ring=2,tp=2,text=true' --track-memory --cache-params 'type=DBCache'
+CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate flux2 --parallel-config 'tp=4,text=true' --track-memory
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-config 'tp=8,text=true' --track-memory
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-config 'tp=4,ulysses=2,text=true' --track-memory
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-config 'ulysses=4,tp=2,text=true' --track-memory
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-config 'ring=4,tp=2,text=true' --track-memory
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-config 'tp=4,ring=2,text=true' --track-memory
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-config 'ulysses=2,ring=2,tp=2,text=true' --track-memory
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-config 'tp=4,ulysses=2,text=true' --track-memory --cache-config 'type=DBCache'
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-config 'ulysses=4,tp=2,text=true' --track-memory --cache-config 'type=DBCache'
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.generate flux2 --parallel-config 'ulysses=2,ring=2,tp=2,text=true' --track-memory --cache-config 'type=DBCache'
 ```

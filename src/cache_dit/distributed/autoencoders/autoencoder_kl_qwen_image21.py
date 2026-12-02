@@ -39,7 +39,7 @@ class AutoencoderKLQwenImage21DataParallelismPlanner(AutoencoderKLQwenImageDataP
     assert getattr(
       auto_encoder.config, "patch_size",
       None) is None, ("Tiled data-parallel VAE decoding does not implement patch_size; disable "
-                      "`--parallel-params vae=true` for this checkpoint.")
+                      "`--parallel-config vae=true` for this checkpoint.")
     dp_mesh = self.mesh(parallelism_config=parallelism_config)
     auto_encoder = self.parallelize_tiling(
       auto_encoder=auto_encoder,

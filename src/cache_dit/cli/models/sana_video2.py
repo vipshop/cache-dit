@@ -44,11 +44,11 @@ def sana_video2_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
 
   W4A4 note: `attn.beta_proj` is a `Linear(2560, 20)` gate, so a 64-rank SVDQ checkpoint cannot fit
   it and its 4-bit error lands straight in `sigmoid`. Quantize with
-  `--quantize-params exclude_layers=beta_proj+attn_res` (the acceptance matrix uses exactly that).
+  `--quantize-config exclude_layers=beta_proj+attn_res` (the acceptance matrix uses exactly that).
 
   Caching note: the model aggregates depth representations every 8 layers, so a cached step reuses
   the group residuals of the skipped groups. Keep `Fn` on a multiple of 8:
-  `--cache-params Fn=16,rdt=0.20` trades ~7% latency for SSIM 0.91, `--cache-params Fn=8,rdt=0.10`
+  `--cache-config Fn=16,rdt=0.20` trades ~7% latency for SSIM 0.91, `--cache-config Fn=8,rdt=0.10`
   trades 20% for SSIM 0.74.
 
   :param args: CLI arguments.

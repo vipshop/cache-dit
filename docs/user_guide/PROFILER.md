@@ -292,7 +292,7 @@ balanced loading. Profiling does not scan the model for devices.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate flux \
- --parallel-params 'tp=2' --profile --profile-name flux_tp --sampling-config 'steps=3' --warmup 1 --repeat 1
+ --parallel-config 'tp=2' --profile --profile-name flux_tp --sampling-config 'steps=3' --warmup 1 --repeat 1
 ```
 
 Each rank exports one `loopall-window0` trace for this request, distinguished by its rank, PID and

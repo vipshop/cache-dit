@@ -44,7 +44,7 @@ def stable_audio_3_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
   `duration` goes through `extra_input_kwargs`: there is no dedicated input field for it. 10 s is
   the reference load used for the acceptance numbers (108 latent frames, i.e. `64 + 108 = 172`
   transformer tokens after the 64 memory tokens, divisible by 2 and 4 — context parallelism needs that
-  divisibility, or `--parallel-params 'ulysses=2,ulysses_anything=true'`). Unlike Stable Audio 1/2
+  divisibility, or `--parallel-config 'ulysses=2,ulysses_anything=true'`). Unlike Stable Audio 1/2
   the distilled checkpoint default is `guidance_scale=1.0` — CFG is baked into the weights, so every
   step runs a single velocity forward and 8 steps is the shipped schedule. The non-distilled
   `-base` checkpoint needs ~100 steps and
@@ -60,7 +60,7 @@ def stable_audio_3_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
     raise NotImplementedError(
       "Stable Audio 3 has an audio VAE (`AutoencoderSAME`, a 1-D convolutional decoder) and no "
       "registered VAE parallel planner; its decode is only ~8% of the run, so `vae=true` in "
-      "`--parallel-params` is not applicable.")
+      "`--parallel-config` is not applicable.")
 
   model_name_or_path = _path("stabilityai/stable-audio-3-medium", args)
   _assert_stable_audio_3_layout(model_name_or_path)

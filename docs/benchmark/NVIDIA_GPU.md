@@ -88,14 +88,14 @@ Reproduce commands (the built-in launcher starts the two workers; set `CUDA_VISI
 ```bash
 # FLUX.1-dev: 50 steps
 python3 -m cache_dit.generate flux --sampling-config 'steps=50'
-python3 -m cache_dit.generate flux --sampling-config 'steps=50' --parallel-params 'ulysses=2'
-python3 -m cache_dit.generate flux --sampling-config 'steps=50' --parallel-params 'ulysses=2' --attn-params type=_flash_3
-python3 -m cache_dit.generate flux --sampling-config 'steps=50' --parallel-params 'ulysses=2' --attn-params type=_flash_3 --cache-params 'type=DBCache'
-python3 -m cache_dit.generate flux --sampling-config 'steps=50' --parallel-params 'ulysses=2' --attn-params type=_flash_3 --cache-params 'type=DBCache' --compile-config 'transformer'
+python3 -m cache_dit.generate flux --sampling-config 'steps=50' --parallel-config 'ulysses=2'
+python3 -m cache_dit.generate flux --sampling-config 'steps=50' --parallel-config 'ulysses=2' --attn-config type=_flash_3
+python3 -m cache_dit.generate flux --sampling-config 'steps=50' --parallel-config 'ulysses=2' --attn-config type=_flash_3 --cache-config 'type=DBCache'
+python3 -m cache_dit.generate flux --sampling-config 'steps=50' --parallel-config 'ulysses=2' --attn-config type=_flash_3 --cache-config 'type=DBCache' --compile-config 'transformer'
 # Qwen-Image: 50 steps
 python3 -m cache_dit.generate qwen_image --sampling-config 'steps=50'
-python3 -m cache_dit.generate qwen_image --sampling-config 'steps=50' --parallel-params 'ulysses=2'
-python3 -m cache_dit.generate qwen_image --sampling-config 'steps=50' --parallel-params 'ulysses=2' --attn-params type=_flash_3
-python3 -m cache_dit.generate qwen_image --sampling-config 'steps=50' --parallel-params 'ulysses=2' --attn-params type=_flash_3 --cache-params 'type=DBCache'
-python3 -m cache_dit.generate qwen_image --sampling-config 'steps=50' --parallel-params 'ulysses=2' --attn-params type=_flash_3 --cache-params 'type=DBCache' --compile-config 'transformer'
+python3 -m cache_dit.generate qwen_image --sampling-config 'steps=50' --parallel-config 'ulysses=2'
+python3 -m cache_dit.generate qwen_image --sampling-config 'steps=50' --parallel-config 'ulysses=2' --attn-config type=_flash_3
+python3 -m cache_dit.generate qwen_image --sampling-config 'steps=50' --parallel-config 'ulysses=2' --attn-config type=_flash_3 --cache-config 'type=DBCache'
+python3 -m cache_dit.generate qwen_image --sampling-config 'steps=50' --parallel-config 'ulysses=2' --attn-config type=_flash_3 --cache-config 'type=DBCache' --compile-config 'transformer'
 ```

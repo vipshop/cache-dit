@@ -50,7 +50,7 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
           "such a step expand the prompt with it instead of rendering the prompt as given; the "
           "per-model docstring says where the weights come from and what else changes. Off by "
           "default: the expanded caption is a different input distribution, and the enhancer is "
-          "18-19 GiB that no `--parallel-params` option covers."),
+          "18-19 GiB that no `--parallel-config` option covers."),
   )
   parser.add_argument("--mask-image-path",
                       type=str,
@@ -169,7 +169,7 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "--calibrator-config",
     type=parse_cli_calibrator_params,
     default=None,
-    help="Enable a DBCache calibrator (requires --cache-params); options as a comma separated "
+    help="Enable a DBCache calibrator (requires --cache-config); options as a comma separated "
     "key=value list whose 'type' key selects the calibrator (it may also be the first bare entry): "
     "taylorseer, dmd, foca, svd, hicache, brace, bezicast, or residual_motion.",
   )
@@ -186,17 +186,17 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
   parser.add_argument(
     "--svdq-params",
     "--svdq-config",
-    type=pairs_parser("--svdq-params", "'smooth_strategy=few_shot,runtime_kernel=cute'"),
+    type=pairs_parser("--svdq-config", "'smooth_strategy=few_shot,runtime_kernel=cute'"),
     default=None,
     help="SVDQuant algorithm options as k=v pairs, requires an svdq_* quant_type. Includes smooth, "
     "runtime, calibration and fusion options. All layerwise offload and placement options belong "
-    "to --offload-params type=svdq.",
+    "to --offload-config type=svdq.",
   )
 
   parser.add_argument(
     "--parallel-params",
     "--parallel-config",
-    type=pairs_parser("--parallel-params", "'ulysses=2,ring=1,tp=1'", allow_empty=False),
+    type=pairs_parser("--parallel-config", "'ulysses=2,ring=1,tp=1'", allow_empty=False),
     default=None,
     help="Enable parallelism; options as a comma separated key=value list. The degrees are "
     "'ulysses', 'ring' and 'tp' (their product must equal the number of processes). Components: "
@@ -206,7 +206,7 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "--launcher",
     choices=["auto", "ray", "local"],
     default="auto",
-    help="How to start workers when --parallel-params needs several processes and the run is not "
+    help="How to start workers when --parallel-config needs several processes and the run is not "
     "already under torchrun: 'auto' uses Ray when installed and local subprocesses otherwise, "
     "'ray' requires Ray, 'local' always spawns local processes.",
   )
@@ -329,8 +329,8 @@ def maybe_postprocess_args(args: argparse.Namespace) -> argparse.Namespace:
   args.calibrator_fields = None
   if raw_calibrator is not None:
     if not args.cache:
-      raise ValueError(f"--calibrator-params type={raw_calibrator['type']} requires "
-                       f"--cache-params, e.g. type=DBCache.")
+      raise ValueError(f"--calibrator-config type={raw_calibrator['type']} requires "
+                       f"--cache-config, e.g. type=DBCache.")
     args.calibrator = normalize_calibrator_type(raw_calibrator["type"])
     options = {key: text for key, text in raw_calibrator.items() if key != "type"}
     args.calibrator_fields = resolve_calibrator_params(args.calibrator, options)

@@ -87,7 +87,7 @@ def test_svdq_offload_contains_all_migrated_options():
   assert args.svdq_kwargs["transfer_buckets"] == 2
   assert args.svdq_kwargs["offload_quantized_layers_to_cpu"] is True
   assert args.svdq_kwargs["defer_move_to_execution_device"] is True
-  with pytest.raises(ValueError, match="Unknown --svdq-params keys"):
+  with pytest.raises(ValueError, match="Unknown --svdq-config keys"):
     resolve(["--quantize-config", "svdq_int4_r32_dq", "--svdq-config", "layerwise_offload=true"])
 
 
@@ -105,7 +105,7 @@ def test_extra_vae_flags():
   args = resolve(["--extra-config", "vae_tiling=true,vae_slicing=true"])
   assert args.vae_tiling is True
   assert args.vae_slicing is True
-  with pytest.raises(ValueError, match="Unknown --extra-params keys"):
+  with pytest.raises(ValueError, match="Unknown --extra-config keys"):
     resolve(["--extra-config", "unknown=true"])
 
 

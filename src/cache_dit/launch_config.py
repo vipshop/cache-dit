@@ -363,12 +363,12 @@ def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchCo
   quantize = resolve_param_pairs(
     normalize_quantize_params(_raw_mapping(_yaml_mapping(source.get("quantize"), "quantize"))),
     QUANTIZE_PARAM_SPECS,
-    "--quantize-params",
+    "--quantize-config",
   )
   svdq = resolve_param_pairs(
     _raw_mapping(_yaml_mapping(source.get("svdq"), "svdq")),
     SVDQ_PARAM_SPECS,
-    "--svdq-params",
+    "--svdq-config",
   )
   quant_type = quantize.get("quant_type")
   if svdq and not (quant_type or "").startswith("svdq"):
@@ -390,7 +390,7 @@ def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchCo
   extra = resolve_param_pairs(
     _raw_mapping(_yaml_mapping(source.get("extra"), "extra")),
     EXTRA_PARAM_SPECS,
-    "--extra-params",
+    "--extra-config",
   )
   quant_communicate = _yaml_mapping(source.get("quant_communicate"), "quant_communicate")
   return LaunchConfig(

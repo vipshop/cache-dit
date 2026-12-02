@@ -74,7 +74,7 @@ def maybe_cpu_offload(
       logger.info(f"{pipe_cls_name} is a modular pipeline and has no diffusers CPU offload API, "
                   "using cache-dit layerwise CPU offload for its components instead ...")
       # Pass the resolved pipe, not the adapter: an adapter would only expose the transformer and
-      # the offloaded component set would silently depend on whether `--cache-params` is enabled.
+      # the offloaded component set would silently depend on whether `--cache-config` is enabled.
       return _apply_layerwise_cpu_offload(args, pipe, strict=False)
 
     if args.sequential_cpu_offload:
@@ -552,12 +552,12 @@ def maybe_adaln_host_residency(
     # `parameter.data` on every block, so the capture would replay stale device buffers.
     raise ValueError(
       "--adaln-host-residency cannot be combined with --cuda-graph unless the "
-      "transformer stays resident (transformer quantization or `--parallel-params tp=N`).")
+      "transformer stays resident (transformer quantization or `--parallel-config tp=N`).")
   if getattr(args, "compile_full_graph", False) and not keep_transformer_resident:
     # `fullgraph=True` refuses the graph break the streaming hook causes by construction.
     raise ValueError(
       "--adaln-host-residency cannot be combined with --compile-full-graph unless "
-      "the transformer stays resident (transformer quantization or `--parallel-params tp=N`).")
+      "the transformer stays resident (transformer quantization or `--parallel-config tp=N`).")
   if getattr(args, "compile", False) and online:
     logger.info(
       "Compiling the repeated blocks with the AdaLN plans on the device: keying a plan is "
@@ -578,7 +578,7 @@ def maybe_adaln_host_residency(
 
   # The transformer has to be on the device before any handle is installed: the pinned host mirror
   # rebinds `parameter.data`, so a `module.to()` afterwards would copy those tables back and leave
-  # the mirror stale. `--parallel-params tp=N` only places the sharded projections, so the
+  # the mirror stale. `--parallel-config tp=N` only places the sharded projections, so the
   # replicated parts (`proj_in`, `token_refiner`, the rope buffer) still need this move.
   # (`proj_in`, `token_refiner`, the rope buffer) still need this move.
   for name, module in targets:

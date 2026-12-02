@@ -73,7 +73,7 @@ path against the registered default models. `list` prints every registered model
 | `--repeat` | 1 | Timed repeats |
 | `--save-path` | None | Output image/video path |
 
-### `--sampling-params` / `--sampling-config`
+### `--sampling-config`
 
 | Key | Meaning |
 |---|---|
@@ -96,7 +96,7 @@ path against the registered default models. `list` prints every registered model
 / reference media stay top-level because they select and load files. Serve request fields override
 these startup defaults per request.
 
-### `--extra-params` / `--extra-config`
+### `--extra-config`
 
 | Key | Meaning |
 |---|---|
@@ -104,7 +104,7 @@ these startup defaults per request.
 
 ## Cache and calibrator
 
-`--cache-params` / `--cache-config` — optional `type` (also accepted as the first bare entry):
+`--cache-config` — optional `type` (also accepted as the first bare entry):
 `DBCache` (default), `SeaCache`, `SoftCache`.
 
 | Key | Default | Meaning |
@@ -126,7 +126,7 @@ these startup defaults per request.
 | `softcache_tau` | 0.5 | SoftCache threshold |
 | `softcache_jf_max` | 8 | SoftCache JF cap |
 
-`--calibrator-params` / `--calibrator-config` — requires `--cache-params`; `type` can be the first
+`--calibrator-config` — requires `--cache-config`; `type` can be the first
 bare entry.
 
 | Type | Keys |
@@ -145,7 +145,7 @@ Every calibrator also accepts `calibrator_cache_type=residual|hidden_states` and
 
 ## Quantization
 
-`--quantize-params` / `--quantize-config` — the first bare entry selects the transformer type; a
+`--quantize-config` — the first bare entry selects the transformer type; a
 `text:<type>` or `text_encoder:<type>` component selects the primary text encoder. Omitting the
 transformer type means `float8_per_row`. A `vae:` component is rejected.
 
@@ -161,7 +161,7 @@ transformer type means `float8_per_row`. A `vae:` component is rejected.
 | `fp8_fused_mlp`, `fp4_fused_mlp` | Fused MLP epilogues |
 | `mxfp4_quantize_device` | `auto` (default), `cpu`, `cuda` |
 
-`--svdq-params` / `--svdq-config` — only with an `svdq_*` `quant_type`.
+`--svdq-config` — only with an `svdq_*` `quant_type`.
 
 | Key | Meaning |
 |---|---|
@@ -181,7 +181,7 @@ SVDQ layerwise enable, placement and transfer keys (`layerwise_offload`, `async_
 
 ## Attention and communication
 
-`--attn-params` / `--attn-config` — `type` can be the first bare entry. Backends:
+`--attn-config` — `type` can be the first bare entry. Backends:
 `flash`, `flash_varlen`, `_flash_3`, `native`, `_native_cudnn`, `_sdpa_cudnn`, `sage`, `sage3`,
 `sol_attn`, `ffpa`, `ffpa_fp8`, `ffpa_fp4`, `ffpa_fp8_per_block`, `_native_npu`, `_npu_fia`,
 `_mindiesd_laser`.
@@ -198,8 +198,9 @@ selected family (`'ffpa,bits=8,fp8_hadamard=true'`). `bits` is only valid with `
 | `ffpa_fp8` (or `ffpa,bits=8`), `ffpa_fp8_per_block` | `hybrid`, `hybrid_n_early`, `fp8_hadamard`, `fp8_smooth_v` |
 | `ffpa_fp4` (or `ffpa,bits=4`) | `hybrid`, `hybrid_n_early`, `fp4_hadamard`, `fp4_pv_mm_type=fp4\|fp8`, `fp4_smooth_v` |
 
-`--quant-communicate-params` (aliases `--quant-communicate-config`, `--quant-comm-params`,
-`--quant-comm-config`) — requires Ulysses `> 1`.
+`--quant-communicate-config` (short alias `--quant-comm-config`; the legacy
+`--quant-communicate-params` / `--quant-comm-params` spellings are hidden compatibility aliases) —
+requires Ulysses `> 1`.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -209,7 +210,7 @@ selected family (`'ffpa,bits=8,fp8_hadamard=true'`). `bits` is only valid with `
 
 ## Parallelism
 
-`--parallel-params` / `--parallel-config` — degrees multiply to the number of processes.
+`--parallel-config` — degrees multiply to the number of processes.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -232,7 +233,7 @@ Component keys are modifiers: a value with only `vae=true`, `text=true`, `contro
 
 ## Offload
 
-`--offload-params` / `--offload-config` selects exactly one mode. `layerwise` and `svdq` default to
+`--offload-config` selects exactly one mode. `layerwise` and `svdq` default to
 `async_transfer=true` and `transfer_buckets=4`.
 
 ```bash
@@ -278,7 +279,7 @@ Layerwise and SVDQ keys:
 
 ## Compile and graphs
 
-`--compile-params` / `--compile-config` is the documented compile interface. Use it for every
+`--compile-config` is the documented compile interface. Use it for every
 component, including transformer-only compilation:
 
 | Form | Meaning |
@@ -375,7 +376,7 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 | `--workflow` | ModularPipeline only | None | Modular workflow, e.g. `t2va`; rejected for ordinary pipelines |
 | `--torch-dtype {float16,bfloat16,float32}` | No | `bfloat16` | Pipeline load dtype |
 | `--device` | No | `cuda` | Quantization device |
-| `--svdq-params` / `--svdq-config` | No | None | SVDQ algorithm `k=v` options |
+| `--svdq-config` | No | None | SVDQ algorithm `k=v` options |
 | `--verbose` | No | False | Detailed quantization logs |
 
 Supported: TorchAO `float8_per_row/per_tensor/per_block/weight_only`, `nvfp4`, and
@@ -408,6 +409,6 @@ Do not use: `--cache`, `--Fn`, `--Bn`, `--rdt`, `--parallel`, `--parallel-type`,
 `--disable-compile-repeated-blocks`, `--vae-tiling`, `--vae-slicing`, `--ray-use-compile`,
 `--disable-per-row`, and `--config`.
 
-They are covered by the `--xxx-params` lists and `--xxx-config` aliases above. The convert CLI still
+They are covered by the `--xxx-config` lists above. The convert CLI still
 accepts `--model-path` and `--quant-type` as deprecated aliases for positional `MODEL_DIR` and
 `--quantize-config`.

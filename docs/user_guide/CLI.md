@@ -13,8 +13,10 @@ listener/transport options, and `convert` is an independent offline conversion t
 
 ## Shared argument grammar
 
-- Flags ending in `--xxx-params` / `--xxx-config` take one comma-separated `k=v` list. Quote the whole
+- Flags ending in `--xxx-config` take one comma-separated `k=v` list. Quote the whole
   value in a shell.
+- Every `--xxx-config` flag also accepts the legacy `--xxx-params` spelling. It is kept only as an
+  internal compatibility alias; prefer `--xxx-config` in scripts and documentation.
 - The first bare item is family-specific: a cache/calibrator/attention `type`, the transformer
   quantization type, a compile component, or an offload mode.
 - Unknown keys inside an optimization family are rejected. Unknown scalar keys inside sampling are
@@ -84,7 +86,7 @@ has been renamed.
 
 ### Sampling
 
-`--sampling-params` / `--sampling-config` accepts:
+`--sampling-config` accepts:
 
 | Key | Meaning | Values (default) |
 |---|---|---|
@@ -125,7 +127,7 @@ has been renamed.
 
 ### Cache and calibrator
 
-`--cache-params` / `--cache-config` selects `DBCache` (default), `SeaCache`, or `SoftCache`.
+`--cache-config` selects `DBCache` (default), `SeaCache`, or `SoftCache`.
 
 ```bash
 --cache-config 'DBCache,rdt=0.12'
@@ -150,7 +152,7 @@ has been renamed.
 | `softcache_tau` | SoftCache threshold | Float; default 0.5 |
 | `softcache_jf_max` | SoftCache JF cap | Integer; default 8 |
 
-`--calibrator-params` / `--calibrator-config` requires cache and selects one type:
+`--calibrator-config` requires cache and selects one type:
 
 ```bash
 --cache-config 'DBCache,rdt=0.12' --calibrator-config 'taylorseer,order=1'
@@ -172,7 +174,7 @@ Every calibrator also accepts `calibrator_cache_type=residual|hidden_states` and
 
 ### Quantization
 
-`--quantize-params` / `--quantize-config`: the first bare entry or `quant_type` selects the
+`--quantize-config`: the first bare entry or `quant_type` selects the
 transformer type; `text:<type>` or `text_encoder:<type>` selects the primary text encoder. VAE
 quantization is not supported. When the input is already a quantized pipeline checkpoint, omit this
 option: the manifest restores its stored components and a second quantization pass is rejected. For
@@ -196,7 +198,7 @@ overrides.
 | `fp4_fused_mlp` | Fuse native NVFP4 MLP epilogues | Boolean; default False; requires `backend=cache_dit` and `quant_type=nvfp4` |
 | `mxfp4_quantize_device` | Device for one-time MXFP4 packing | `auto`, `cpu`, `cuda`; default `auto` |
 
-`--svdq-params` / `--svdq-config` requires an `svdq_*` transformer type:
+`--svdq-config` requires an `svdq_*` transformer type:
 
 ```bash
 --quantize-config 'svdq_nvfp4_r32_dq' --svdq-config 'smooth_strategy=few_shot' \
@@ -227,7 +229,7 @@ Layerwise enable/placement/transfer keys belong to `--offload-config 'svdq,...'`
 
 ### Attention and communication
 
-`--attn-params` / `--attn-config` selects a backend and its options:
+`--attn-config` selects a backend and its options:
 
 ```bash
 --attn-config 'ffpa,bits=8'
@@ -246,7 +248,7 @@ The `ffpa` family accepts `bits=16|8|4` instead of the concrete backend. Backend
 | `ffpa_fp8` / `bits=8`, `ffpa_fp8_per_block` | `hybrid`, `hybrid_n_early`, `fp8_hadamard`, `fp8_smooth_v` |
 | `ffpa_fp4` / `bits=4` | `hybrid`, `hybrid_n_early`, `fp4_hadamard`, `fp4_pv_mm_type=fp4\|fp8`, `fp4_smooth_v` |
 
-`--quant-communicate-params` / `--quant-communicate-config` (also `--quant-comm-params`,
+`--quant-communicate-config` (also `--quant-comm-config`,
 `--quant-comm-config`) requires Ulysses > 1:
 
 ```bash
@@ -261,7 +263,7 @@ The `ffpa` family accepts `bits=16|8|4` instead of the concrete backend. Backend
 
 ### Parallelism and launcher
 
-`--parallel-params` / `--parallel-config`:
+`--parallel-config`:
 
 ```bash
 --parallel-config 'ulysses=2,tp=2,text=true'
@@ -288,7 +290,7 @@ and local subprocesses otherwise.
 
 ### Offload
 
-`--offload-params` / `--offload-config` selects exactly one mode:
+`--offload-config` selects exactly one mode:
 
 ```bash
 # Generic cache-dit layerwise offload
@@ -347,7 +349,7 @@ Layerwise and SVDQ default to `async_transfer=true`, `transfer_buckets=4`.
 
 ### Compile
 
-Use `--compile-params` / `--compile-config`. Components are `transformer`, `text`, `text_encoder`,
+Use `--compile-config`. Components are `transformer`, `text`, `text_encoder`,
 `vae`, `controlnet`; options are `repeated_blocks`, `dynamic`, `cuda_graph`, `full_graph`,
 `max_autotune`.
 
@@ -362,7 +364,7 @@ locally disables Inductor coordinate-descent tuning.
 
 ### Extra VAE options
 
-`--extra-params` / `--extra-config`:
+`--extra-config`:
 
 ```bash
 --extra-config 'vae_tiling=true'
@@ -409,7 +411,7 @@ workers, warmup, and SVDQ few-shot materialization complete before the HTTP list
 | `--ray-transfer-backend` | Worker checkpoint transfer backend | `auto`, `save_pretrained`, `from_pretrained`, `object_store`; default `auto` |
 
 Single-GPU serving uses one Ray actor. Multi-GPU serving uses one actor per rank; the parallel degrees
-come from `--parallel-params`.
+come from `--parallel-config`.
 
 ### Image endpoints
 

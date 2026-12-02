@@ -42,7 +42,7 @@ def test_mxfp4_config_and_cli() -> None:
   assert args.quantize_type == MXFP4_TYPE
 
   # ``mxfp4`` is no longer a quant type.
-  with pytest.raises(ValueError, match="Invalid --quantize-params 'quant_type=mxfp4'"):
+  with pytest.raises(ValueError, match="Invalid --quantize-config 'quant_type=mxfp4'"):
     maybe_postprocess_args(parser.parse_args(["--quantize-params", "quant_type=mxfp4"]))
 
 

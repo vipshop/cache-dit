@@ -62,7 +62,7 @@ class Flux3ContextParallelismPlanner(ContextParallelismPlanner):
   ) -> "_ContextParallelModelPlan":
     if getattr(parallelism_config, "ulysses_async", False):
       raise ValueError(
-        "Async Ulysses (`ulysses_async=true` in `--parallel-params`) is not supported for "
+        "Async Ulysses (`ulysses_async=true` in `--parallel-config`) is not supported for "
         "Flux3Transformer2DModel yet: the async registry has no patch for its "
         "attention processor. Drop the flag or use another model.")
     _cp_plan = {
