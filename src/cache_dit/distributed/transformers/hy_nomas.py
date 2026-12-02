@@ -83,7 +83,7 @@ class NomasContextParallelismPlanner(ContextParallelismPlanner):
       raise NotImplementedError(
         "HY-Nomas context parallelism does not support Ring attention: the segment KV cache stores "
         "an equal number of rows per rank, which only holds for the Ulysses equipartition. Use "
-        "`--parallel-params ulysses=N`.")
+        "`--parallel-config ulysses=N`.")
     if parallelism_config.ulysses_anything:
       raise NotImplementedError(
         "HY-Nomas context parallelism does not support `ulysses_anything=true`: the video tokens are "

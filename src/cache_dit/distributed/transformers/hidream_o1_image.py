@@ -69,7 +69,7 @@ class HiDreamO1ImageContextParallelismPlanner(ContextParallelismPlanner):
         "HiDream-O1-Image context parallelism does not support Ring attention: the mixed "
         "causal/full attention mask is a dense [B, 1, S, S] tensor that a ring step cannot consume, "
         "and Ring needs equally sized chunks while the joint length is rarely divisible by the CP "
-        "size. Use `--parallel-params ulysses=N` (add `ulysses_anything=true` when the length is not "
+        "size. Use `--parallel-config ulysses=N` (add `ulysses_anything=true` when the length is not "
         "divisible).")
 
     _cp_plan: _ContextParallelModelPlan = {

@@ -347,7 +347,8 @@ def test_ray_worker_applies_text_encoder_quantization_inside_worker(
   apply.assert_called_once_with(pipe, quantize_config)
 
 
-@pytest.mark.parametrize("offload_type", ["cpu_offload", "sequential_cpu_offload", "layerwise"])
+@pytest.mark.parametrize("offload_type",
+                         ["cpu_offload", "sequential_cpu_offload", "layerwise", "svdq"])
 def test_ray_worker_offload_owns_component_placement_and_vae_extras(
     offload_type: str, monkeypatch: pytest.MonkeyPatch) -> None:
   from cache_dit.ray.worker import RayPipelineWorker
@@ -370,7 +371,7 @@ def test_ray_worker_offload_owns_component_placement_and_vae_extras(
   worker.parallelism_config.ray_offload_kwargs = {
     "cpu_offload": offload_type == "cpu_offload",
     "sequential_cpu_offload": offload_type == "sequential_cpu_offload",
-    "module_layerwise_cpu_offload": offload_type == "layerwise",
+    "module_layerwise_cpu_offload": offload_type in ("layerwise", "svdq"),
   }
   worker.parallelism_config.ray_vae_tiling = True
   worker.parallelism_config.ray_vae_slicing = True
@@ -392,9 +393,31 @@ def test_ray_worker_offload_owns_component_placement_and_vae_extras(
   assert args.vae_tiling and args.vae_slicing
   assert args.cpu_offload is (offload_type == "cpu_offload")
   assert args.sequential_cpu_offload is (offload_type == "sequential_cpu_offload")
-  assert args.module_layerwise_cpu_offload is (offload_type == "layerwise")
+  assert args.module_layerwise_cpu_offload is (offload_type in ("layerwise", "svdq"))
   diffusers_offload.assert_called_once_with(args, pipe)
   generic_offload.assert_called_once_with(args, pipe)
+
+
+def test_ray_worker_adaln_merges_duplicate_offload_kwargs() -> None:
+  """AdaLN and generic offload snapshots may share keys without duplicate kwargs."""
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  worker.parallelism_config.ray_adaln_host_residency = True
+  worker.parallelism_config.ray_offload_type = "adaln_host"
+  worker.parallelism_config.ray_adaln_kwargs = {"cpu_offload": False}
+  worker.parallelism_config.ray_offload_kwargs = {"cpu_offload": True}
+  worker.cache_context_kwargs = worker.quantize_config = None
+  pipe = ToyPipeline(_toy_transformer())
+
+  with (patch("cache_dit.offload.components.maybe_vae_tiling_or_slicing"),
+        patch("cache_dit.offload.components.maybe_adaln_host_residency") as adaln):
+    worker.load_pipeline(pipe)
+
+  assert adaln.call_args.args[0].cpu_offload is True
 
 
 def test_ray_worker_forwards_vae_compile_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -543,6 +566,38 @@ def test_ray_wrapper_pipeline_init_fn_toy_model() -> None:
   cache_dit.disable_cache(pipe)
   assert not hasattr(pipe, "_cache_dit_ray_pipeline_enabled")
   torch.testing.assert_close(pipe(hidden_states), baseline)
+
+
+def test_ray_wrapper_single_worker_init_fn_toy_model() -> None:
+  """A factory-based single worker survives copying its resolved NONE backend."""
+  hidden_states = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+  pipe = ToyPipeline(_toy_transformer())
+  baseline = pipe(hidden_states)
+
+  config = _toy_single_worker_config()
+  config.ray_transfer_fn = _toy_init_fn
+  returned = cache_dit.enable_cache(pipe, parallelism_config=config)
+
+  assert returned is pipe
+  assert getattr(pipe, "_cache_dit_ray_pipeline_enabled", False)
+  torch.testing.assert_close(pipe(hidden_states), baseline)
+  cache_dit.disable_cache(pipe)
+
+
+def test_ray_quantized_pipeline_rejects_unsafe_transfer(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Snapshot transport cannot silently reconstruct quantized layers as float shells."""
+  from cache_dit.ray.engine import _resolve_pipeline_transfer_backend
+
+  pipe = ToyPipeline(_toy_transformer())
+  monkeypatch.setattr("cache_dit.ray.engine._pipeline_supports_save_pretrained", lambda _pipe: True)
+  assert _resolve_pipeline_transfer_backend(pipe, "auto") == "save_pretrained"
+  assert _resolve_pipeline_transfer_backend(pipe, "object_store") == "object_store"
+
+  pipe.transformer._is_quantized = True
+  for backend in ("auto", "save_pretrained", "from_pretrained"):
+    with pytest.raises(ValueError, match="cannot preserve quantized pipeline components"):
+      _resolve_pipeline_transfer_backend(pipe, backend)
+  assert _resolve_pipeline_transfer_backend(pipe, "object_store") == "object_store"
 
 
 def test_ray_wrapper_pipeline_init_fn_none_pipe() -> None:

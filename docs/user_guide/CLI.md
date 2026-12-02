@@ -6,15 +6,17 @@ Cache-DiT exposes three command-line entry points:
 |---|---|---|
 | `python3 -m cache_dit.generate` | `cache-dit-generate` | Run one registered model or model path for generation and benchmarking |
 | `python3 -m cache_dit.serve` | `cache-dit-serve` | Start the local OpenAI-compatible image/video server |
-| `python3 -m cache_dit.convert` | `cache-dit-convert` | Convert a diffusion checkpoint to serialized SVDQ dynamic quantization |
+| `python3 -m cache_dit.convert` | `cache-dit-convert` | Convert a floating-point pipeline to a self-contained TorchAO, native FP8/NVFP4, or SVDQ DQ checkpoint |
 
 `generate` and `serve` share the same model selector and acceleration flags. `serve` adds HTTP
 listener/transport options, and `convert` is an independent offline conversion tool.
 
 ## Shared argument grammar
 
-- Flags ending in `--xxx-params` / `--xxx-config` take one comma-separated `k=v` list. Quote the whole
+- Flags ending in `--xxx-config` take one comma-separated `k=v` list. Quote the whole
   value in a shell.
+- Every `--xxx-config` flag also accepts the legacy `--xxx-params` spelling. It is kept only as an
+  internal compatibility alias; prefer `--xxx-config` in scripts and documentation.
 - The first bare item is family-specific: a cache/calibrator/attention `type`, the transformer
   quantization type, a compile component, or an offload mode.
 - Unknown keys inside an optimization family are rejected. Unknown scalar keys inside sampling are
@@ -62,7 +64,9 @@ cache-dit-generate [task] [model] [options]
 | `--model-summary`, `--msummary` | Log the model configuration before running; `--example-summary` / `--esummary` are deprecated aliases | Flag; default False |
 
 `list` prints every registered model. An exact registered name wins; otherwise the selector is
-matched as a model path against registered default models.
+matched as a model path against registered default models. For a quantized pipeline directory, the
+`source_model` recorded in `quant_manifest.json` selects the registered model even if the directory
+has been renamed.
 
 ### Input and media paths
 
@@ -82,7 +86,7 @@ matched as a model path against registered default models.
 
 ### Sampling
 
-`--sampling-params` / `--sampling-config` accepts:
+`--sampling-config` accepts:
 
 | Key | Meaning | Values (default) |
 |---|---|---|
@@ -123,7 +127,7 @@ matched as a model path against registered default models.
 
 ### Cache and calibrator
 
-`--cache-params` / `--cache-config` selects `DBCache` (default), `SeaCache`, or `SoftCache`.
+`--cache-config` selects `DBCache` (default), `SeaCache`, or `SoftCache`.
 
 ```bash
 --cache-config 'DBCache,rdt=0.12'
@@ -148,7 +152,7 @@ matched as a model path against registered default models.
 | `softcache_tau` | SoftCache threshold | Float; default 0.5 |
 | `softcache_jf_max` | SoftCache JF cap | Integer; default 8 |
 
-`--calibrator-params` / `--calibrator-config` requires cache and selects one type:
+`--calibrator-config` requires cache and selects one type:
 
 ```bash
 --cache-config 'DBCache,rdt=0.12' --calibrator-config 'taylorseer,order=1'
@@ -170,17 +174,34 @@ Every calibrator also accepts `calibrator_cache_type=residual|hidden_states` and
 
 ### Quantization
 
-`--quantize-params` / `--quantize-config`: the first bare entry or `quant_type` selects the
+`--quantize-config`: the first bare entry or `quant_type` selects the
 transformer type; `text:<type>` or `text_encoder:<type>` selects the primary text encoder. VAE
-quantization is not supported.
+quantization is not supported. When the input is already a quantized pipeline checkpoint, omit this
+option: the manifest restores its stored components and a second quantization pass is rejected. For
+an SVDQ checkpoint, `--svdq-config` accepts only the runtime-only `runtime_kernel` and `lora_layout`
+overrides.
 
 ```bash
 --quantize-config 'float8_per_row,text:float8_wo'
 ```
 
+Common convenience aliases:
+
+| Alias | Expands to |
+|---|---|
+| `float8`, `fp8` | `float8_per_row` |
+| `float8,torchao` / `float8,cache_dit` | FP8 per-row with an explicit backend |
+| `nvfp4` | `nvfp4` (AUTO routes to TorchAO) |
+| `nvfp4,cache_dit` | Native cache-dit NVFP4 |
+| `SVDQ,rank=32` | `svdq_nvfp4_r32_dq` on sm120, `svdq_int4_r32_dq` otherwise |
+| `text:float8_wo` | `float8_weight_only` text encoder |
+
+`SVDQ` defaults to rank 32 when `rank` is omitted; the allowed ranks are 32, 64, 128 and 256.
+The `SVDQ,rank=N` shorthand is CLI-only; in launch YAML write the full `quant_type` instead.
+
 | Key | Meaning | Values (default) |
 |---|---|---|
-| `quant_type` | Transformer quantization type | `float8_per_row` (default), `float8_per_tensor`, `float8_per_block`, `int8_per_row`, `int8_per_tensor`, `nvfp4`, `mxfp4_weight_only`, `svdq_int4_r{32,64,128,256}_dq`, `svdq_nvfp4_r{32,64,128}_dq`, `svdq_fp8_r{32,64,128}_dq`, `svdq_w4a8_*`, `svdq_w6a6_*`, `svdq_fp6_*`, `svdq_w1a4_*`, `svdq_w2a4_*`, `svdq_w3a4_*` |
+| `quant_type` | Transformer quantization type | `float8_per_row` (default), `float8_per_tensor`, `float8_per_block`, `int8_per_row`, `int8_per_tensor`, `nvfp4`, `mxfp4_weight_only`, `svdq_int4_r{32,64,128,256}_dq`, `svdq_nvfp4_r{32,64,128,256}_dq`, `svdq_fp8_r{32,64,128}_dq`, `svdq_w4a8_*`, `svdq_w6a6_*`, `svdq_fp6_*`, `svdq_w1a4_*`, `svdq_w2a4_*`, `svdq_w3a4_*` |
 | `backend` | Quantization backend | `auto`, `torchao`, `cache_dit`; default `auto` |
 | `regional_quantize` | Quantize only repeated regions | Boolean; default True |
 | `per_tensor_fallback` | Fall back unsupported layers to FP8 per-tensor | Boolean; default True |
@@ -191,7 +212,7 @@ quantization is not supported.
 | `fp4_fused_mlp` | Fuse native NVFP4 MLP epilogues | Boolean; default False; requires `backend=cache_dit` and `quant_type=nvfp4` |
 | `mxfp4_quantize_device` | Device for one-time MXFP4 packing | `auto`, `cpu`, `cuda`; default `auto` |
 
-`--svdq-params` / `--svdq-config` requires an `svdq_*` transformer type:
+`--svdq-config` requires an `svdq_*` transformer type:
 
 ```bash
 --quantize-config 'svdq_nvfp4_r32_dq' --svdq-config 'smooth_strategy=few_shot' \
@@ -222,7 +243,7 @@ Layerwise enable/placement/transfer keys belong to `--offload-config 'svdq,...'`
 
 ### Attention and communication
 
-`--attn-params` / `--attn-config` selects a backend and its options:
+`--attn-config` selects a backend and its options:
 
 ```bash
 --attn-config 'ffpa,bits=8'
@@ -241,8 +262,9 @@ The `ffpa` family accepts `bits=16|8|4` instead of the concrete backend. Backend
 | `ffpa_fp8` / `bits=8`, `ffpa_fp8_per_block` | `hybrid`, `hybrid_n_early`, `fp8_hadamard`, `fp8_smooth_v` |
 | `ffpa_fp4` / `bits=4` | `hybrid`, `hybrid_n_early`, `fp4_hadamard`, `fp4_pv_mm_type=fp4\|fp8`, `fp4_smooth_v` |
 
-`--quant-communicate-params` / `--quant-communicate-config` (also `--quant-comm-params`,
-`--quant-comm-config`) requires Ulysses > 1:
+`--quant-communicate-config` (short alias `--quant-comm-config`; the legacy
+`--quant-communicate-params` / `--quant-comm-params` spellings are hidden compatibility aliases)
+requires Ulysses > 1:
 
 ```bash
 --quant-communicate-config 'bits=6'
@@ -256,7 +278,7 @@ The `ffpa` family accepts `bits=16|8|4` instead of the concrete backend. Backend
 
 ### Parallelism and launcher
 
-`--parallel-params` / `--parallel-config`:
+`--parallel-config`:
 
 ```bash
 --parallel-config 'ulysses=2,tp=2,text=true'
@@ -283,7 +305,7 @@ and local subprocesses otherwise.
 
 ### Offload
 
-`--offload-params` / `--offload-config` selects exactly one mode:
+`--offload-config` selects exactly one mode:
 
 ```bash
 # Generic cache-dit layerwise offload
@@ -342,7 +364,7 @@ Layerwise and SVDQ default to `async_transfer=true`, `transfer_buckets=4`.
 
 ### Compile
 
-Use `--compile-params` / `--compile-config`. Components are `transformer`, `text`, `text_encoder`,
+Use `--compile-config`. Components are `transformer`, `text`, `text_encoder`,
 `vae`, `controlnet`; options are `repeated_blocks`, `dynamic`, `cuda_graph`, `full_graph`,
 `max_autotune`.
 
@@ -357,7 +379,7 @@ locally disables Inductor coordinate-descent tuning.
 
 ### Extra VAE options
 
-`--extra-params` / `--extra-config`:
+`--extra-config`:
 
 ```bash
 --extra-config 'vae_tiling=true'
@@ -404,7 +426,7 @@ workers, warmup, and SVDQ few-shot materialization complete before the HTTP list
 | `--ray-transfer-backend` | Worker checkpoint transfer backend | `auto`, `save_pretrained`, `from_pretrained`, `object_store`; default `auto` |
 
 Single-GPU serving uses one Ray actor. Multi-GPU serving uses one actor per rank; the parallel degrees
-come from `--parallel-params`.
+come from `--parallel-config`.
 
 ### Image endpoints
 
@@ -450,43 +472,55 @@ Video request fields: `prompt`, `seconds` or `num_frames`, `size`, `fps`, `seed`
 ## `cache_dit.convert`
 
 ```bash
-cache-dit-convert \
-  --model-path /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-svdq \
-  --quant-type svdq-int4-r128-dq
-
-# Equivalent module entry point
-python3 -m cache_dit.convert \
-  --model-path /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-svdq \
-  --quant-type svdq-int4-r128-dq
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-fp8 \
+  --quantize-config 'float8_per_row,text:float8_weight_only'
 ```
 
 | Option | Meaning | Values (default/required) |
 |---|---|---|
-| `--model-path` | Pretrained diffusion-model directory | Path; required |
-| `--save-dir` | Output directory for the checkpoint and config | Path; required |
-| `--quant-type` | SVDQ dynamic type | `svdq-int4-r128-dq`, `svdq-nvfp4-r128-dq`, `svdq-fp8-r128-dq`, `svdq-w4a8-r128-dq`, ...; required; underscores accepted |
+| `MODEL_DIR` | Source floating-point pipeline directory or Hub id | Positional; required |
+| `--save-dir` | Empty output directory for a complete copy, or `MODEL_DIR` for in-place quantization | Path; required; directories must not contain one another |
+| `--quantize-config` | Transformer and optional primary text-encoder quantization | Same grammar as generate; required |
+| `--workflow` | Workflow used to load a `ModularPipeline` | For example `t2va`; required for modular sources, rejected otherwise |
 | `--torch-dtype` | Pipeline load dtype | `float16`, `bfloat16`, `float32`; default `bfloat16` |
 | `--device` | Device used for quantization | Any torch device string; default `cuda` |
-| `--svdq-params` | SVDQuant algorithm options | `k=v,k=v`; default None |
+| `--svdq-config` | SVDQ algorithm options | `k=v,k=v`; default None |
 | `--verbose` | Print detailed quantization information | Flag; default False |
 
-Constraints:
+`--model-path` and `--quant-type` are deprecated aliases for positional `MODEL_DIR` and
+`--quantize-config`. The converter supports six TorchAO FP8/NVFP4 types, native FP8/NVFP4, and SVDQ
+`_dq` types. TorchAO INT8/INT4, MXFP4, SVDQ PTQ, and SVDQ few-shot are not accepted by this offline
+workflow. SVDQ FP8, W4A8, W1A4, W2A4, and W3A4 require `--torch-dtype bfloat16`.
 
-- Only types ending in `_dq` are supported.
-- SVDQ FP8, W4A8, W1A4, W2A4, and W3A4 require `--torch-dtype bfloat16`.
-- `--svdq-params` accepts the algorithm keys listed in the generate SVDQ table. Layerwise offload and
-  placement options are not conversion inputs.
-- The tool loads a plain `DiffusionPipeline` and quantizes its primary transformer partition.
-- Two artifacts are written: `<save-dir>/<quant_type>.safetensors` and
-  `<save-dir>/quant_config.json`.
+With a different `--save-dir`, the converter checks disk space and copies the complete `MODEL_DIR`
+before quantization. It verifies every copied source file byte-for-byte, removes the copied float
+weights of quantized components, and writes their configs and checkpoints under
+`cache_dit_quant/<component>/`. The root `quant_manifest.json` is written last. If the copy does not
+fit, conversion exits before copying and suggests an in-place command.
 
-Load the converted transformer with:
+With `--save-dir MODEL_DIR`, no original file is copied, deleted, or rewritten. The converter adds
+only `cache_dit_quant/` and `quant_manifest.json`, then verifies that source file size and mtime
+signatures are unchanged. In-place mode keeps the float weights, so total disk usage increases even
+though runtime memory uses the quantized components. Hub inputs are resolved to a complete local
+snapshot after a disk precheck. See [Quantized Pipeline Converter CLI](QUANTIZATION.md#quantized-pipeline-converter-cli)
+for examples and the complete layout.
 
-```python
-pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.1-dev-svdq")
+Generate from or serve the converted directory directly, without another `--quantize-config`:
+
+```bash
+python3 -m cache_dit.generate ./FLUX.1-dev-fp8 --compile-config 'transformer'
+python3 -m cache_dit.serve ./FLUX.1-dev-fp8 --compile-config 'transformer'
 ```
+
+The manifest's `source_model` drives model selection regardless of the output directory name.
+Pre-quantized checkpoints reject a second quantization pass, LoRA fusion, and `device_map=balanced`.
+Native FP8/NVFP4 also reject TP/DTensor after loading. Only SVDQ `runtime_kernel` and `lora_layout`
+may be overridden with `--svdq-config`; other algorithm settings are fixed by the checkpoint. On a
+serialized SVDQ checkpoint, `--offload-config svdq` means generic layerwise module offload, not a
+new few-shot quantization pass. Custom float component overrides cannot replace quantized components.
+`cache_dit.load` accepts an individual `cache_dit_quant/<component>/` directory containing
+`component_manifest.json`, as well as the legacy SVDQ file/directory forms.
 
 ## Compatibility notes
 
@@ -494,8 +528,8 @@ pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.1-dev-svdq")
   New commands and documentation use `--compile-config 'transformer'`.
 - The Python `cache_dit.load_configs()` YAML schema is unchanged, but only the new launch schema is
   accepted by `--launch-config`.
-- `cache-dit-convert` keeps its own `--quant-type` spelling; it is unrelated to
-  `--quantize-config`.
+- `cache-dit-convert` accepts `--model-path` and `--quant-type` as deprecated aliases for positional
+  `MODEL_DIR` and `--quantize-config`; prefer the new spellings in new commands.
 
 ## Removed generate/serve options
 

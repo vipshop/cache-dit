@@ -1,6 +1,6 @@
 """Launch the generate CLI on several GPUs without torchrun.
 
-`--parallel-params` already carries the explicit degrees, so when the user does not start under
+`--parallel-config` already carries the explicit degrees, so when the user does not start under
 torchrun this module derives the world size from them and starts one worker per visible GPU with the
 environment torchrun would have exported. Ray schedules the workers when it is installed (each task
 reserves one GPU); otherwise the same ranks run as local subprocesses.
@@ -94,7 +94,7 @@ def _run_ray(argv: list[str], world_size: int, port: int) -> None:
   try:
     available = int(ray.cluster_resources().get("GPU", 0))
     if available < world_size:
-      raise ValueError(f"Ray reports {available} GPU(s) but --parallel-params needs "
+      raise ValueError(f"Ray reports {available} GPU(s) but --parallel-config needs "
                        f"{world_size} workers.")
     cwd = os.getcwd()
 
@@ -121,7 +121,7 @@ def maybe_launch_parallel(args, argv: list[str]) -> bool:
 
   Under torchrun the workers already exist (`WORLD_SIZE` is exported), so the normal single-process
   path continues. Without it, the explicit degrees must match the number of visible GPUs: the same
-  rule `--parallel-params` enforces against `WORLD_SIZE`.
+  rule `--parallel-config` enforces against `WORLD_SIZE`.
 
   :param args: Parsed CLI namespace.
   :param argv: The original command line, replayed by every worker.
@@ -137,7 +137,7 @@ def maybe_launch_parallel(args, argv: list[str]) -> bool:
   devices = _visible_devices()
   if len(devices) != world_size:
     raise ValueError(
-      f"--parallel-params degrees (ulysses={args.parallel_degrees['ulysses']},"
+      f"--parallel-config degrees (ulysses={args.parallel_degrees['ulysses']},"
       f"ring={args.parallel_degrees['ring']},tp={args.parallel_degrees['tp']}) multiply to "
       f"{world_size}, but {len(devices)} GPU(s) are visible; set CUDA_VISIBLE_DEVICES to exactly "
       f"{world_size} devices or use torchrun.")

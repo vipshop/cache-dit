@@ -35,12 +35,12 @@ def _mova_cache_config(args: argparse.Namespace, steps: int) -> Optional[DBCache
     return None
   warmup_steps = args.max_warmup_steps
   if warmup_steps >= steps:
-    # `ws` in `--cache-params` (not `--warmup`, which only pre-warms the timer) defaults to 8; a
+    # `ws` in `--cache-config` (not `--warmup`, which only pre-warms the timer) defaults to 8; a
     # run with fewer steps than that would never leave the warmup phase and report a bit-identical,
     # zero-hit "cached" run.
     clamped = max(steps - 1, 1)
     logger.warning(
-      f"MOVA caches {steps} steps but `--cache-params ws={warmup_steps}` covers all of "
+      f"MOVA caches {steps} steps but `--cache-config ws={warmup_steps}` covers all of "
       f"them; clamping to {clamped} so at least one step can hit the cache.")
     warmup_steps = clamped
   return DBCacheConfig(
@@ -75,7 +75,7 @@ def mova_360p_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
 
   The released script (`scripts/inference_single.py`) defaults to **720x1280 / 193 frames / 50 steps
   / guidance 5.0**: the two video experts alone are ~52 GB in bf16, so it needs `--layerwise-offload`
-  or `--parallel-params tp=N` on two cards. Note that neither the 360p geometry the checkpoint
+  or `--parallel-config tp=N` on two cards. Note that neither the 360p geometry the checkpoint
   name suggests (640x360) nor any other odd-latent size is admissible: `check_inputs` requires
   both sides divisible by 16 because the patch grid is 1x2x2 and 360 is not, so use **352x640**
   for a 360p-class run (an 8-pixel height crop, ~43k video tokens at 49 latent frames). The

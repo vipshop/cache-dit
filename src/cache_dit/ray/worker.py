@@ -380,13 +380,16 @@ class DiTPipelineWorker:
     skip_initial_move = should_skip_initial_few_shot_pipeline_move_from_config(self.quantize_config)
     adaln_enabled = (self.parallelism_config.ray_adaln_host_residency
                      or self.parallelism_config.ray_adaln_online)
-    offload_enabled = adaln_enabled or self.parallelism_config.ray_offload_type in (
-      "layerwise",
-      "cpu_offload",
-      "sequential_cpu_offload",
-      "adaln_host",
-      "adaln_online",
-    )
+    serialized_svdq_offload = (self.quantize_config is None
+                               and self.parallelism_config.ray_offload_type == "svdq")
+    offload_enabled = (adaln_enabled or serialized_svdq_offload
+                       or self.parallelism_config.ray_offload_type in (
+                         "layerwise",
+                         "cpu_offload",
+                         "sequential_cpu_offload",
+                         "adaln_host",
+                         "adaln_online",
+                       ))
     if adaln_enabled and skip_initial_move:
       raise ValueError("Ray AdaLN host/online placement cannot be combined with SVDQ few-shot "
                        "layerwise offload; the quantization controller must own initial placement.")
@@ -474,14 +477,17 @@ class DiTPipelineWorker:
         maybe_vae_tiling_or_slicing,
       )
 
+      offload_kwargs = {
+        **(self.parallelism_config.ray_adaln_kwargs or {}),
+        **(self.parallelism_config.ray_offload_kwargs or {}),
+      }
       args = argparse.Namespace(
         adaln_host_residency=self.parallelism_config.ray_adaln_host_residency,
         adaln_online=self.parallelism_config.ray_adaln_online,
         vae_tiling=self.parallelism_config.ray_vae_tiling,
         vae_slicing=self.parallelism_config.ray_vae_slicing,
         parallel_vae="vae" in (self.parallelism_config.extra_parallel_modules or []),
-        **self.parallelism_config.ray_adaln_kwargs,
-        **self.parallelism_config.ray_offload_kwargs,
+        **offload_kwargs,
       )
       maybe_vae_tiling_or_slicing(args, self.pipe)
       with torch.no_grad():

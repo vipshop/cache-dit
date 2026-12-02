@@ -26,7 +26,7 @@ def get_args() -> argparse.ArgumentParser:
   parser.add_argument("--cache", action="store_true", default=False)
   parser.add_argument("--cache-config", type=str, default=None)
   parser.add_argument("--calibrator", type=str.lower, choices=["taylorseer"], default=None)
-  parser.add_argument("--calibrator-params", type=parse_calibrator_params, default=None)
+  parser.add_argument("--calibrator-config", type=parse_calibrator_params, default=None)
   parser.add_argument("--l1-diff", action="store_true", default=False)
   parser.add_argument("--rdt", type=float, default=0.08)
   parser.add_argument("--Fn-compute-blocks", "--Fn", type=int, default=1)
@@ -45,9 +45,9 @@ def get_args() -> argparse.ArgumentParser:
   parser.add_argument("--save-dir", type=str, default=str(BENCH_DIR / "tmp"))
   args = parser.parse_args()
   if args.cache_config is not None and (args.calibrator is not None or args.calibrator_params):
-    parser.error("--cache-config cannot be combined with --calibrator/--calibrator-params.")
+    parser.error("--cache-config cannot be combined with --calibrator/--calibrator-config.")
   if args.calibrator is None and args.calibrator_params:
-    parser.error("--calibrator-params requires --calibrator.")
+    parser.error("--calibrator-config requires --calibrator.")
   if args.calibrator == "taylorseer" and args.calibrator_params is None:
     args.calibrator_params = {"order": "2"}  # Preserve this benchmark's historical default.
   args.calibrator_fields = (resolve_calibrator_params(args.calibrator, args.calibrator_params)

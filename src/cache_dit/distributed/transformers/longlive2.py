@@ -67,7 +67,7 @@ class LongLive2ContextParallelismPlanner(ContextParallelismPlanner):
         "LongLive 2.0 supports Ulysses context parallelism only: its causal KV cache is written at "
         "exact global token coordinates, so Ring's equal-chunk rotation makes the cache slice "
         "(chunk/ring_size tokens) and the rotated sequence disagree - measured to raise a shape "
-        "error inside the cache write. Re-run with `--parallel-params ulysses=N`.")
+        "error inside the cache write. Re-run with `--parallel-config ulysses=N`.")
     if bool(getattr(parallelism_config, "ulysses_anything", False)):
       # Measured: bypassing this check lets a 2-rank run finish, but the output is bit-identical to
       # plain Ulysses (30.16 dB / 0.7222 SSIM against the single-GPU reference, same as CP2), so the

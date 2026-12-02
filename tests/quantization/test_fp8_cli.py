@@ -48,7 +48,7 @@ def test_quantize_backend_param(value: str, expected: QuantizeBackend) -> None:
 
 
 def test_invalid_quantize_backend_is_rejected() -> None:
-  with pytest.raises(ValueError, match="Invalid --quantize-params 'backend=nope'"):
+  with pytest.raises(ValueError, match="Invalid --quantize-config 'backend=nope'"):
     cli_utils.maybe_postprocess_args(_parser().parse_args(["--quantize-params", "backend=nope"]))
 
 

@@ -173,10 +173,10 @@ The easiest way to enable hybrid cache acceleration for DiTs with cache-dit is t
 
 ```bash
 # use default model path, e.g, "black-forest-labs/FLUX.1-dev"
-python3 -m cache_dit.generate flux --attn-params type=_native_npu
-python3 -m cache_dit.generate qwen_image --attn-params type=_native_npu
-python3 -m cache_dit.generate flux --cache-params 'type=DBCache' --attn-params type=_native_npu
-python3 -m cache_dit.generate qwen_image --cache-params 'type=DBCache' --attn-params type=_native_npu
+python3 -m cache_dit.generate flux --attn-config type=_native_npu
+python3 -m cache_dit.generate qwen_image --attn-config type=_native_npu
+python3 -m cache_dit.generate flux --cache-config 'type=DBCache' --attn-config type=_native_npu
+python3 -m cache_dit.generate qwen_image --cache-config 'type=DBCache' --attn-config type=_native_npu
 ```
 
 ### Distributed Inference 
@@ -188,10 +188,10 @@ These runs keep `torchrun` on purpose: the built-in launcher counts devices thro
 so the ranks are started explicitly here.
 
 ```bash
-torchrun --nproc_per_node=4 -m cache_dit.generate flux --parallel-params 'ulysses=4' --attn-params type=_native_npu
-torchrun --nproc_per_node=4 -m cache_dit.generate zimage --parallel-params 'ulysses=4' --attn-params type=_native_npu
-torchrun --nproc_per_node=4 -m cache_dit.generate qwen_image --parallel-params 'ulysses=4' --attn-params type=_native_npu
-torchrun --nproc_per_node=4 -m cache_dit.generate flux --parallel-params 'ulysses=4' --cache-params 'type=DBCache' --attn-params type=_native_npu
-torchrun --nproc_per_node=4 -m cache_dit.generate zimage --parallel-params 'ulysses=4' --cache-params 'type=DBCache' --attn-params type=_native_npu
-torchrun --nproc_per_node=4 -m cache_dit.generate qwen_image --parallel-params 'ulysses=4' --cache-params 'type=DBCache' --attn-params type=_native_npu
+torchrun --nproc_per_node=4 -m cache_dit.generate flux --parallel-config 'ulysses=4' --attn-config type=_native_npu
+torchrun --nproc_per_node=4 -m cache_dit.generate zimage --parallel-config 'ulysses=4' --attn-config type=_native_npu
+torchrun --nproc_per_node=4 -m cache_dit.generate qwen_image --parallel-config 'ulysses=4' --attn-config type=_native_npu
+torchrun --nproc_per_node=4 -m cache_dit.generate flux --parallel-config 'ulysses=4' --cache-config 'type=DBCache' --attn-config type=_native_npu
+torchrun --nproc_per_node=4 -m cache_dit.generate zimage --parallel-config 'ulysses=4' --cache-config 'type=DBCache' --attn-config type=_native_npu
+torchrun --nproc_per_node=4 -m cache_dit.generate qwen_image --parallel-config 'ulysses=4' --cache-config 'type=DBCache' --attn-config type=_native_npu
 ```

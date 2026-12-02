@@ -22,7 +22,7 @@ def hidream_o1_image_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
   pass `--extra-input-kwargs "{'snap_resolution': False}"` to render an arbitrary multiple of 32.
 
   The model is pixel-space and embeds its own token ids, so there is no VAE and no text encoder to
-  shard: `vae=true` / `text=true` in `--parallel-params` cannot work and are rejected here instead
+  shard: `vae=true` / `text=true` in `--parallel-config` cannot work and are rejected here instead
   of being silently ignored.
 
   :param args: Parsed CLI arguments.
@@ -33,10 +33,10 @@ def hidream_o1_image_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
 
   if getattr(args, "parallel_text_encoder", False):
     raise NotImplementedError("HiDream-O1-Image embeds its own token ids: it has no text encoder, "
-                              "so `text=true` in `--parallel-params` is not applicable.")
+                              "so `text=true` in `--parallel-config` is not applicable.")
   if getattr(args, "parallel_vae", False):
     raise NotImplementedError("HiDream-O1-Image is pixel-space: it has no VAE, so `vae=true` in "
-                              "`--parallel-params` is not applicable.")
+                              "`--parallel-config` is not applicable.")
   return ModelAdapter(
     args=args,
     init_config=ModelConfig(

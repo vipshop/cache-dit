@@ -74,12 +74,12 @@ def hy_nomas_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
   if getattr(args, "parallel_vae", False):
     raise NotImplementedError(
       "HY-Nomas decodes with the vendored PixelUMM expert, which is not a diffusers autoencoder and "
-      "therefore has no VAE parallelism planner; `vae=true` in `--parallel-params` is not "
+      "therefore has no VAE parallelism planner; `vae=true` in `--parallel-config` is not "
       "applicable.")
   if getattr(args, "attn", None) is not None:
     raise NotImplementedError(
       "HY-Nomas owns its attention plan (varlen log-sum-exp merge / FlexAttention block mask) and "
-      "bypasses cache-dit's dispatcher in exactly one place; `--attn-params` cannot be applied.")
+      "bypasses cache-dit's dispatcher in exactly one place; `--attn-config` cannot be applied.")
   height = 352 if args.height is None else args.height
   width = 640 if args.width is None else args.width
   steps = _HY_NOMAS_FORWARDS if args.num_inference_steps is None else args.num_inference_steps

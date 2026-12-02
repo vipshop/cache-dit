@@ -96,14 +96,17 @@ def resolve_selector(parser, args):
       parser.error(f"'{second}' cannot follow the model path '{selector}'; the model is matched "
                    "from the model path, pass --task to pick a task instead.")
     task = TaskType[args.task_type] if args.task_type is not None else None
+    model_path = os.path.expandvars(os.path.expanduser(selector))
+    from ..quantization.serialization import get_quantized_pipeline_source
+
+    source_model = get_quantized_pipeline_source(model_path) or selector
     try:
-      name, candidates = ModelRegistry.select_model(selector, task)
+      name, candidates = ModelRegistry.select_model(source_model, task)
     except KeyError as error:
       parser.error(f"{error.args[0]} Run 'python -m cache_dit.generate list' to see the models "
                    "and their default models.")
     except LookupError as error:
       parser.error(str(error))
-    model_path = os.path.expandvars(os.path.expanduser(selector))
     slot = ModelRegistry.get_path_slot(name)
     if getattr(args, slot) is not None:
       parser.error(f"--{slot.replace('_', '-')} cannot be combined with a model path argument; "

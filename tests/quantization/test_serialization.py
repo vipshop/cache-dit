@@ -1,0 +1,979 @@
+"""Coverage for quantized component/pipeline checkpoint serialization.
+
+Every test builds a tiny module or pipeline; no real diffusion checkpoint is loaded. The TorchAO and
+cache-dit native round trips run one GPU forward because those runtimes are CUDA kernels, while
+manifest handling and the SVDQ DQ layout stay on the CPU.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import importlib.util
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn.functional as F
+from diffusers import DiffusionPipeline, ModelMixin
+from diffusers.configuration_utils import ConfigMixin, register_to_config
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+from torch import nn
+
+import cache_dit
+from cache_dit.kernels import cuda_ext_is_available
+from cache_dit.quantization import QuantizeConfig, quantize
+from cache_dit.quantization.fp4.linear import NVFP4Linear
+from cache_dit.quantization.fp8.linear import QW8A8Linear
+from cache_dit.quantization.serialization import (
+  _config_snapshot,
+  _restore_config,
+  _verify_copied_source,
+  _verify_in_place_source,
+  detect_quantized_pipeline,
+  get_quantized_pipeline_source,
+  load_quantized_component,
+  load_quantized_pipeline_components,
+  save_quantized_component,
+  save_quantized_pipeline,
+  snapshot_source_files,
+)
+
+WORK_ROOT = Path(__file__).resolve().parents[2] / ".tmp" / "quantized_workflow_tests"
+COMPONENT_MANIFEST = "component_manifest.json"
+PIPELINE_MANIFEST = "quant_manifest.json"
+
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(),
+                                   reason="the quantized forward path requires CUDA")
+
+requires_native_fp8 = pytest.mark.skipif(
+  not torch.cuda.is_available() or not cuda_ext_is_available()
+  or torch.cuda.get_device_capability() < (10, 0),
+  reason="cache-dit native FP8 configs need the CUDA extension on sm100+",
+)
+
+requires_native_fp4 = pytest.mark.skipif(
+  not torch.cuda.is_available() or not cuda_ext_is_available()
+  or torch.cuda.get_device_capability()[0] != 12,
+  reason="cache-dit native NVFP4 needs the CUDA extension on sm120",
+)
+
+requires_torchao_nvfp4 = pytest.mark.skipif(
+  not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0)
+  or importlib.util.find_spec("mslk") is None,
+  reason="TorchAO dynamic NVFP4 needs MSLK on sm100+",
+)
+
+
+class ToyBlock(nn.Module):
+  """Attention-shaped block so nested layer names are covered."""
+
+  def __init__(self, dim: int = 128, hidden: int = 256) -> None:
+    super().__init__()
+    self.attn = nn.Module()
+    self.attn.to_q = nn.Linear(dim, hidden, dtype=torch.bfloat16)
+    self.attn.to_out = nn.Linear(hidden, dim, dtype=torch.bfloat16)
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    return self.attn.to_out(self.attn.to_q(hidden_states))
+
+
+class ToyTransformer(nn.Module):
+  """Two-block transformer stand-in with prefixed and top-level layer names."""
+
+  def __init__(self, dim: int = 256, hidden: int = 512) -> None:
+    super().__init__()
+    self.blocks = nn.ModuleList([ToyBlock(dim, hidden), ToyBlock(dim, hidden)])
+    self.proj_out = nn.Linear(dim, dim, dtype=torch.bfloat16)
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    for block in self.blocks:
+      hidden_states = block(hidden_states)
+    return self.proj_out(hidden_states)
+
+
+class WideLinear(nn.Module):
+  """Single wide linear, the smallest shape TorchAO NVFP4 does not filter out."""
+
+  def __init__(self, dim: int = 2048) -> None:
+    super().__init__()
+    self.large = nn.Linear(dim, dim, bias=False, dtype=torch.bfloat16)
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    return self.large(hidden_states)
+
+
+class SVDQToy(nn.Module):
+  """Tiny SVDQ target with one embedding-like layer kept in float."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.embed_proj = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
+    self.linear_1 = nn.Linear(128, 192, bias=False, dtype=torch.bfloat16)
+    self.linear_2 = nn.Linear(192, 128, dtype=torch.bfloat16)
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    return self.linear_2(self.linear_1(self.embed_proj(hidden_states)))
+
+
+class GELU(nn.Module):
+  """GELU module named like the diffusers activation the fused pass matches."""
+
+  def __init__(self, dim: int) -> None:
+    super().__init__()
+    self.proj = nn.Linear(dim, 4 * dim, dtype=torch.bfloat16)
+    self.approximate = "none"
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    return F.gelu(self.proj(hidden_states), approximate=self.approximate)
+
+
+class FeedForward(nn.Module):
+  """Diffusers-shaped feed-forward whose name the fused pass keys on."""
+
+  def __init__(self, dim: int) -> None:
+    super().__init__()
+    self.net = nn.ModuleList([
+      GELU(dim),
+      nn.Dropout(0.0),
+      nn.Linear(4 * dim, dim, dtype=torch.bfloat16),
+    ])
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    for layer in self.net:
+      hidden_states = layer(hidden_states)
+    return hidden_states
+
+
+class FusedToy(nn.Module):
+
+  def __init__(self, dim: int = 256) -> None:
+    super().__init__()
+    self.ff = FeedForward(dim)
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    return self.ff(hidden_states)
+
+
+class TinyTransformer(ModelMixin, ConfigMixin):
+  """Component with the diffusers save_config/load_config/from_config contract."""
+
+  @register_to_config
+  def __init__(self, in_features: int = 64, out_features: int = 64) -> None:
+    super().__init__()
+    self.proj_in = nn.Linear(in_features, out_features, dtype=torch.bfloat16)
+    self.proj_out = nn.Linear(out_features, out_features, dtype=torch.bfloat16)
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    return self.proj_out(torch.tanh(self.proj_in(hidden_states)))
+
+
+class TinyVAE(ModelMixin, ConfigMixin):
+  """Unquantized component, saved with its float weights."""
+
+  @register_to_config
+  def __init__(self, channels: int = 4) -> None:
+    super().__init__()
+    self.conv = nn.Conv2d(channels, channels, 3, padding=1)
+
+
+class TinyPipeline(DiffusionPipeline):
+
+  def __init__(self, transformer, vae, sample_sigmas=None) -> None:
+    super().__init__()
+    self.register_modules(transformer=transformer, vae=vae)
+    self.register_to_config(sample_sigmas=sample_sigmas)
+
+
+class FakePipeline:
+  """Minimal pipeline surface for the manifest/argument validation tests."""
+
+  def __init__(self, components: dict) -> None:
+    self.components = components
+    self.saved_configs = []
+
+  def save_config(self, save_directory: str) -> None:
+    self.saved_configs.append(save_directory)
+    Path(save_directory, "model_index.json").write_text("{}\n", encoding="utf-8")
+
+
+@pytest.fixture()
+def work_dir(request) -> Path:
+  """Fresh directory under the repository's `.tmp` scratch space."""
+
+  name = request.node.name
+  for character in "[]:/\\ ,":
+    name = name.replace(character, "-")
+  path = WORK_ROOT / name
+  shutil.rmtree(path, ignore_errors=True)
+  path.mkdir(parents=True, exist_ok=True)
+  yield path
+  shutil.rmtree(path, ignore_errors=True)
+
+
+def _read_json(path: Path) -> dict:
+  return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _torchao_config(quant_type: str, **overrides) -> QuantizeConfig:
+  return QuantizeConfig(backend="TORCHAO",
+                        quant_type=quant_type,
+                        regional_quantize=False,
+                        **overrides)
+
+
+def _native_config(quant_type: str, **overrides) -> QuantizeConfig:
+  return QuantizeConfig(backend="CACHE_DIT",
+                        quant_type=quant_type,
+                        regional_quantize=False,
+                        **overrides)
+
+
+def _fp8_component_model(in_features: int = 16, out_features: int = 32) -> nn.Module:
+  """CPU module holding one pre-filled native FP8 layer; no kernel runs here."""
+
+  module = nn.Module()
+  module.proj = QW8A8Linear.from_linear_meta(
+    nn.Linear(in_features, out_features, dtype=torch.bfloat16), "per_row")
+  with torch.no_grad():
+    module.proj.qweight.copy_(torch.randn(module.proj.qweight.shape).to(torch.float8_e4m3fn))
+    module.proj.wscales.copy_(torch.rand(module.proj.wscales.shape) + 0.5)
+  return module
+
+
+def _fp8_float_shell(in_features: int = 16, out_features: int = 32) -> nn.Module:
+  shell = nn.Module()
+  shell.proj = nn.Linear(in_features, out_features, dtype=torch.bfloat16)
+  return shell
+
+
+def _probe_input(batch: int, dim: int) -> torch.Tensor:
+  """Deterministic CUDA input shared by the round-trip comparisons."""
+
+  torch.manual_seed(1234)
+  return torch.randn(batch, dim, dtype=torch.bfloat16, device="cuda")
+
+
+def _assert_same_outputs(reference: nn.Module, restored: nn.Module, inputs: torch.Tensor) -> None:
+  assert all(not parameter.requires_grad for parameter in restored.parameters())
+  with torch.no_grad():
+    expected = reference(inputs)
+    actual = restored(inputs)
+  assert expected.dtype == actual.dtype
+  assert torch.equal(expected, actual)
+
+
+@pytest.mark.parametrize(
+  "quant_type",
+  ["float8_per_row", "float8_per_tensor", "float8_per_block", "float8_weight_only"],
+)
+@requires_cuda
+def test_torchao_component_roundtrip_preserves_output(work_dir: Path, quant_type: str) -> None:
+  """Every serializable TorchAO float8 flavour reloads with identical outputs."""
+
+  torch.manual_seed(0)
+  config = _torchao_config(quant_type)
+  quantized = quantize(ToyTransformer().cuda(), config)
+  component_dir = work_dir / "transformer"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+
+  manifest = _read_json(manifest_path)
+  assert manifest["format"] == "cache_dit_quantized_component"
+  assert manifest["component"] == "transformer"
+  assert manifest["backend"] == "TORCHAO"
+  assert manifest["serialization"] == "torchao"
+  assert manifest["quant_type"] == quant_type
+  assert manifest["version"] == 1
+  assert manifest["torchao_version"]
+  assert manifest["quantize_config"]["quant_type"] == quant_type
+  assert (component_dir / manifest["weights"]).is_file()
+
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  assert restored.training is False
+  assert restored._is_quantized is True
+  assert restored._quantize_type == quant_type
+  assert restored._quantize_config.quant_type == quant_type
+  assert type(restored.blocks[0].attn.to_q.weight).__name__ == "Float8Tensor"
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+
+@pytest.mark.parametrize("quant_type", ["nvfp4", "nvfp4_weight_only"])
+@requires_torchao_nvfp4
+def test_torchao_nvfp4_component_roundtrip_preserves_output(work_dir: Path,
+                                                            quant_type: str) -> None:
+  """TorchAO NVFP4, dynamic and weight-only, survives save/load bit-exactly."""
+
+  torch.manual_seed(1)
+  config = _torchao_config(quant_type)
+  quantized = quantize(WideLinear().cuda(), config)
+  assert type(quantized.large.weight).__name__ == "NVFP4Tensor"
+
+  component_dir = work_dir / quant_type
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+  manifest = _read_json(manifest_path)
+  assert manifest["serialization"] == "torchao"
+  assert manifest["quant_type"] == quant_type
+
+  restored = load_quantized_component(WideLinear().cuda(), component_dir)
+  assert type(restored.large.weight).__name__ == "NVFP4Tensor"
+  _assert_same_outputs(quantized, restored, _probe_input(2, 2048))
+
+
+@pytest.mark.parametrize("quant_type", ["int8_per_row", "int4_weight_only"])
+def test_torchao_unserializable_quant_type_is_rejected(work_dir: Path, quant_type: str) -> None:
+  """Only the six supported TorchAO types may be written to a component checkpoint."""
+
+  with pytest.raises(ValueError, match="does not support checkpoint serialization"):
+    save_quantized_component(nn.Linear(8, 8), work_dir / "component", "transformer",
+                             _torchao_config(quant_type))
+
+
+@pytest.mark.parametrize(
+  "quant_type,mode",
+  [("float8_per_row", "per_row"), ("float8_per_tensor", "per_tensor"),
+   ("float8_per_block", "per_block")],
+)
+@requires_native_fp8
+def test_native_fp8_component_roundtrip(work_dir: Path, quant_type: str, mode: str) -> None:
+  """All three native FP8 granularities reload equal outputs, including nested names."""
+
+  torch.manual_seed(2)
+  config = _native_config(quant_type)
+  quantized = quantize(ToyTransformer().cuda(), config)
+  component_dir = work_dir / mode
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+
+  manifest = _read_json(manifest_path)
+  assert manifest["serialization"] == "native_fp8"
+  assert manifest["backend"] == "CACHE_DIT"
+  assert {"blocks.0.attn.to_q", "blocks.1.attn.to_out",
+          "proj_out"} <= set(manifest["native_layers"])
+  assert manifest["native_layers"]["blocks.1.attn.to_q"] == {"type": "QW8A8Linear", "mode": mode}
+  assert manifest["storage_dtypes"]["blocks.0.attn.to_q.qweight"] == "torch.float8_e4m3fn"
+  assert manifest["storage_dtypes"]["proj_out.wscales"] == "torch.float32"
+
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  assert isinstance(restored.blocks[0].attn.to_q, QW8A8Linear)
+  assert restored.blocks[0].attn.to_q.mode == mode
+  assert restored._fp8_quantized_layers == tuple(manifest["native_layers"])
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+
+@requires_native_fp4
+def test_native_fp4_component_roundtrip_packed_buffers(work_dir: Path) -> None:
+  """Native NVFP4 packs `qweight` as uint8 in the checkpoint and un-packs it on load."""
+
+  torch.manual_seed(3)
+  config = _native_config("nvfp4")
+  quantized = quantize(ToyTransformer().cuda(), config)
+  component_dir = work_dir / "nvfp4"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+
+  manifest = _read_json(manifest_path)
+  assert manifest["serialization"] == "native_fp4"
+  assert manifest["native_layers"]["proj_out"] == {"type": "NVFP4Linear"}
+  storage = manifest["storage_dtypes"]
+  assert storage["blocks.0.attn.to_q.qweight"] == "torch.float4_e2m1fn_x2"
+  assert storage["blocks.0.attn.to_q.wglobal_scales"] == "torch.float32"
+  assert storage["blocks.0.attn.to_q.wscales"] == "torch.float8_e4m3fn"
+
+  packed_shape = quantized.blocks[0].attn.to_q.qweight.shape
+  with safe_open(str(component_dir / manifest["weights"]), framework="pt", device="cpu") as handle:
+    stored = handle.get_tensor("blocks.0.attn.to_q.qweight")
+    assert stored.dtype == torch.uint8
+    assert stored.shape == packed_shape
+    assert "blocks.0.attn.to_q.wglobal_scales" in handle.keys()
+
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  layer = restored.blocks[0].attn.to_q
+  assert isinstance(layer, NVFP4Linear)
+  assert layer.qweight.dtype == torch.float4_e2m1fn_x2
+  assert layer.qweight.shape == packed_shape
+  assert torch.equal(layer.wglobal_scales, quantized.blocks[0].attn.to_q.wglobal_scales)
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+
+@requires_native_fp8
+def test_native_component_loads_into_meta_shell(work_dir: Path) -> None:
+  """A meta-device shell loads on the CPU and still reproduces the source outputs."""
+
+  torch.manual_seed(4)
+  config = _native_config("float8_per_row")
+  quantized = quantize(ToyTransformer().cuda(), config)
+  component_dir = work_dir / "meta"
+  save_quantized_component(quantized, component_dir, "transformer", config)
+
+  with torch.device("meta"):
+    shell = ToyTransformer()
+  assert shell.proj_out.weight.device.type == "meta"
+
+  restored = load_quantized_component(shell, component_dir)
+  assert isinstance(restored.proj_out, QW8A8Linear)
+  assert restored.proj_out.qweight.device.type == "cpu"
+  _assert_same_outputs(quantized, restored.to("cuda"), _probe_input(4, 256))
+
+
+@requires_native_fp8
+def test_native_root_linear_component_roundtrip(work_dir: Path) -> None:
+  """A checkpoint whose only layer is the root linear reloads as a new root module."""
+
+  torch.manual_seed(5)
+  config = _native_config("float8_per_row")
+  quantized = QW8A8Linear.from_linear(nn.Linear(128, 256, dtype=torch.bfloat16, device="cuda"),
+                                      "per_row")
+  component_dir = work_dir / "root"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+  assert _read_json(manifest_path)["native_layers"] == {
+    "": {
+      "type": "QW8A8Linear",
+      "mode": "per_row"
+    }
+  }
+
+  restored = load_quantized_component(nn.Linear(128, 256, dtype=torch.bfloat16, device="cuda"),
+                                      component_dir)
+  assert isinstance(restored, QW8A8Linear)
+  assert restored is not quantized
+  _assert_same_outputs(quantized, restored, _probe_input(4, 128))
+
+
+@requires_native_fp8
+def test_native_root_layer_requires_linear_shell(work_dir: Path) -> None:
+  """Replacing the root layer inside a non-linear shell fails loudly."""
+
+  config = _native_config("float8_per_row")
+  quantized = QW8A8Linear.from_linear(nn.Linear(8, 16, dtype=torch.bfloat16, device="cuda"),
+                                      "per_row")
+  component_dir = work_dir / "root"
+  save_quantized_component(quantized, component_dir, "transformer", config)
+
+  with pytest.raises(TypeError, match="root native quantized layer must replace an nn.Linear"):
+    load_quantized_component(nn.Sequential(nn.Linear(8, 8)), component_dir)
+
+
+def test_svdq_dq_component_roundtrip_keeps_legacy_load(work_dir: Path) -> None:
+  """The SVDQ DQ checkpoint in a component dir stays loadable by the old `cache_dit.load`."""
+
+  torch.manual_seed(6)
+  component_dir = work_dir / "transformer"
+  config = QuantizeConfig(quant_type="svdq_int4_r32_dq",
+                          regional_quantize=False,
+                          serialize_to=str(component_dir),
+                          svdq_kwargs={
+                            "smooth_strategy": "weight",
+                            "quantize_device": "cpu",
+                          })
+  quantized = quantize(SVDQToy(), config)
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+
+  manifest = _read_json(manifest_path)
+  assert manifest["serialization"] == "svdq"
+  assert manifest["checkpoint"] == "svdq_int4_r32_dq.safetensors"
+  assert manifest["base_weights"] == "base.safetensors"
+  assert manifest["quantized_layers"] == ["linear_1", "linear_2"]
+  checkpoint = component_dir / manifest["checkpoint"]
+  assert checkpoint.is_file()
+  assert (component_dir / "quant_config.json").is_file()
+  base_state = load_file(str(component_dir / manifest["base_weights"]))
+  assert "embed_proj.weight" in base_state
+  assert not any(key.startswith("linear_1.") for key in base_state)
+
+  restored = load_quantized_component(SVDQToy(), component_dir)
+  assert type(restored.linear_1).__name__ == "SVDQW4A4Linear"
+  assert restored._quantize_type == "svdq_int4_r32_dq"
+  assert torch.equal(restored.linear_1.qweight, quantized.linear_1.qweight)
+  assert torch.equal(restored.embed_proj.weight, quantized.embed_proj.weight)
+  assert torch.equal(restored.linear_2.bias, quantized.linear_2.bias)
+
+  # The pre-existing public API keeps working on the checkpoint file itself.
+  legacy = cache_dit.load(SVDQToy(), str(checkpoint))
+  assert type(legacy.linear_1).__name__ == "SVDQW4A4Linear"
+  assert torch.equal(legacy.linear_1.qweight, quantized.linear_1.qweight)
+
+  # `cache_dit.load` on the component directory routes through the manifest loader.
+  by_dir = cache_dit.load(SVDQToy(), str(component_dir))
+  assert type(by_dir.linear_2).__name__ == "SVDQW4A4Linear"
+  assert torch.equal(by_dir.linear_2.wscales, quantized.linear_2.wscales)
+
+
+def test_svdq_runtime_override_reaches_the_runtime(work_dir: Path) -> None:
+  """`svdq_overrides` only adjusts the runtime dispatch keys on reload."""
+
+  torch.manual_seed(7)
+  component_dir = work_dir / "transformer"
+  config = QuantizeConfig(quant_type="svdq_int4_r32_dq",
+                          regional_quantize=False,
+                          serialize_to=str(component_dir),
+                          svdq_kwargs={
+                            "smooth_strategy": "identity",
+                            "quantize_device": "cpu",
+                          })
+  quantized = quantize(SVDQToy(), config)
+  save_quantized_component(quantized, component_dir, "transformer", config)
+
+  restored = load_quantized_component(SVDQToy(),
+                                      component_dir,
+                                      svdq_overrides={"runtime_kernel": "native"})
+  assert restored._svdq_kwargs["runtime_kernel"] == "native"
+  assert restored._svdq_kwargs["smooth_strategy"] == "identity"
+  assert restored._quantize_config.get_svdq_kwargs()["runtime_kernel"] == "native"
+
+
+def test_restore_config_merges_runtime_overrides() -> None:
+  """The manifest snapshot plus overrides rebuilds the config recorded at convert time."""
+
+  config = QuantizeConfig(quant_type="svdq_int4_r32_dq",
+                          regional_quantize=False,
+                          serialize_to="/tmp/component",
+                          svdq_kwargs={"smooth_strategy": "weight"})
+  restored = _restore_config(_config_snapshot(config),
+                             serialize_to="/tmp/component/svdq_int4_r32_dq.safetensors",
+                             svdq_overrides={"lora_layout": "native"})
+  assert restored.quant_type == config.quant_type
+  assert restored.backend == config.backend
+  assert restored.serialize_to == "/tmp/component/svdq_int4_r32_dq.safetensors"
+  merged = restored.get_svdq_kwargs()
+  assert merged["smooth_strategy"] == "weight"
+  assert merged["lora_layout"] == "native"
+
+
+def test_config_snapshot_covers_every_serializable_field() -> None:
+  """New QuantizeConfig fields cannot disappear silently from future checkpoints."""
+  config = QuantizeConfig(
+    quant_type="float8_per_row",
+    components_to_quantize={"transformer": {
+      "quant_type": "float8_per_row"
+    }},
+  )
+  snapshot = _config_snapshot(config)
+  transient = {"calibrate_fn", "serialize_to", "filter_fn", "observer"}
+  assert set(snapshot) == {field.name for field in dataclasses.fields(config)} - transient
+  assert snapshot["components_to_quantize"] == config.components_to_quantize
+
+
+def test_svdq_serialize_to_outside_component_dir_is_rejected(work_dir: Path) -> None:
+  """SVDQ checkpoints must be written inside the component directory they belong to."""
+
+  config = QuantizeConfig(quant_type="svdq_int4_r32_dq",
+                          regional_quantize=False,
+                          serialize_to=str(work_dir / "elsewhere"),
+                          svdq_kwargs={
+                            "smooth_strategy": "identity",
+                            "quantize_device": "cpu",
+                          })
+  quantized = quantize(SVDQToy(), config)
+  with pytest.raises(ValueError, match="must point inside the component checkpoint directory"):
+    save_quantized_component(quantized, work_dir / "transformer", "transformer", config)
+
+
+@requires_native_fp8
+def test_component_manifest_errors(work_dir: Path) -> None:
+  """Every malformed component manifest variant raises a specific error."""
+
+  config = _native_config("float8_per_row")
+  good_dir = work_dir / "good"
+  save_quantized_component(_fp8_component_model(), good_dir, "transformer", config)
+
+  with pytest.raises(FileNotFoundError, match="Quantization manifest not found"):
+    load_quantized_component(_fp8_float_shell(), work_dir / "absent")
+
+  def _mutated(name: str, mutate) -> Path:
+    target = work_dir / name
+    shutil.copytree(good_dir, target)
+    payload = _read_json(target / COMPONENT_MANIFEST)
+    mutate(payload)
+    (target / COMPONENT_MANIFEST).write_text(json.dumps(payload), encoding="utf-8")
+    return target
+
+  bad_format = _mutated("bad-format", lambda payload: payload.update(format="other"))
+  with pytest.raises(ValueError, match="Invalid component manifest format"):
+    load_quantized_component(_fp8_float_shell(), bad_format)
+
+  bad_version = _mutated("bad-version", lambda payload: payload.update(version=99))
+  with pytest.raises(ValueError, match="Unsupported component manifest version"):
+    load_quantized_component(_fp8_float_shell(), bad_version)
+
+  bad_kind = _mutated("bad-kind", lambda payload: payload.update(serialization="mystery"))
+  with pytest.raises(ValueError, match="Unsupported quantized component serialization"):
+    load_quantized_component(_fp8_float_shell(), bad_kind)
+
+  no_layers = _mutated("no-layers", lambda payload: payload.pop("native_layers"))
+  with pytest.raises(ValueError, match="has no native_layers"):
+    load_quantized_component(_fp8_float_shell(), no_layers)
+
+  unknown_type = _mutated("unknown-type",
+                          lambda payload: payload["native_layers"]["proj"].update(type="Mystery"))
+  with pytest.raises(ValueError, match="Unknown native quantized layer type"):
+    load_quantized_component(_fp8_float_shell(), unknown_type)
+
+  missing_weights = _mutated("missing-weights", lambda payload: None)
+  (missing_weights / "weights.safetensors").unlink()
+  with pytest.raises(FileNotFoundError):
+    load_quantized_component(_fp8_float_shell(), missing_weights)
+
+  non_object = work_dir / "non-object"
+  non_object.mkdir()
+  (non_object / COMPONENT_MANIFEST).write_text("[]", encoding="utf-8")
+  with pytest.raises(ValueError, match="must contain a JSON object"):
+    load_quantized_component(_fp8_float_shell(), non_object)
+
+
+@requires_native_fp8
+def test_native_checkpoint_tensor_content_is_validated(work_dir: Path) -> None:
+  """Missing and unexpected tensors in a native checkpoint are both reported."""
+
+  config = _native_config("float8_per_row")
+  good_dir = work_dir / "good"
+  save_quantized_component(_fp8_component_model(), good_dir, "transformer", config)
+  weights = load_file(str(good_dir / "weights.safetensors"))
+  assert "proj.bias" in weights
+
+  dropped = dict(weights)
+  dropped.pop("proj.bias")
+  dropped_dir = work_dir / "dropped"
+  shutil.copytree(good_dir, dropped_dir)
+  save_file(dropped, str(dropped_dir / "weights.safetensors"))
+  with pytest.raises(ValueError, match="missing tensors"):
+    load_quantized_component(_fp8_float_shell(), dropped_dir)
+
+  extra = dict(weights)
+  extra["proj.extra"] = torch.zeros(2)
+  extra_dir = work_dir / "extra"
+  shutil.copytree(good_dir, extra_dir)
+  save_file(extra, str(extra_dir / "weights.safetensors"))
+  with pytest.raises(ValueError, match="unexpected tensors"):
+    load_quantized_component(_fp8_float_shell(), extra_dir)
+
+  wrong_host = work_dir / "wrong-host"
+  shutil.copytree(good_dir, wrong_host)
+  shell = nn.Module()
+  shell.proj = nn.Sequential(nn.Linear(16, 32))
+  with pytest.raises(TypeError, match="Expected nn.Linear at 'proj'"):
+    load_quantized_component(shell, wrong_host)
+
+
+def test_component_without_save_config_is_rejected(work_dir: Path) -> None:
+  """Quantized components must expose a serializable config (diffusers `save_config`)."""
+
+  pipe = FakePipeline({"transformer": nn.Linear(4, 4)})
+  with pytest.raises(TypeError, match="does not provide"):
+    save_quantized_pipeline(pipe,
+                            work_dir / "pipe", {"transformer": _torchao_config("float8_per_row")},
+                            source_model="org/tiny",
+                            source_dir=work_dir)
+
+
+def test_pipeline_manifest_detection(work_dir: Path) -> None:
+  """Only a real pipeline manifest is detected; malformed manifests raise."""
+
+  empty_dir = work_dir / "pipeline"
+  empty_dir.mkdir()
+  assert detect_quantized_pipeline(empty_dir) is None
+  assert get_quantized_pipeline_source(empty_dir) is None
+  assert detect_quantized_pipeline(work_dir / "absent") is None
+  assert detect_quantized_pipeline("org/not-a-local-dir") is None
+
+  manifest = {
+    "format": "cache_dit_quantized_pipeline",
+    "version": 1,
+    "pipeline_class": "x:Y",
+    "source_model": "org/tiny-model",
+    "components": {
+      "transformer": {
+        "config": "cache_dit_quant/transformer/config.json",
+        "manifest": "cache_dit_quant/transformer/component_manifest.json"
+      }
+    },
+  }
+  good = work_dir / "good"
+  good.mkdir()
+  (good / PIPELINE_MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+  assert detect_quantized_pipeline(good) == manifest
+  assert get_quantized_pipeline_source(good) == "org/tiny-model"
+
+  def _mutated(name: str, mutate) -> Path:
+    target = work_dir / name
+    target.mkdir()
+    payload = json.loads(json.dumps(manifest))
+    mutate(payload)
+    (target / PIPELINE_MANIFEST).write_text(json.dumps(payload), encoding="utf-8")
+    return target
+
+  with pytest.raises(ValueError, match="Invalid quantized pipeline manifest format"):
+    detect_quantized_pipeline(_mutated("bad-format", lambda payload: payload.update(format="x")))
+  with pytest.raises(ValueError, match="Unsupported quantized pipeline manifest version"):
+    detect_quantized_pipeline(_mutated("bad-version", lambda payload: payload.update(version=7)))
+  with pytest.raises(ValueError, match="has no source_model"):
+    detect_quantized_pipeline(_mutated("no-source",
+                                       lambda payload: payload.update(source_model="")))
+  with pytest.raises(ValueError, match="has no components"):
+    detect_quantized_pipeline(
+      _mutated("no-components", lambda payload: payload.update(components={})))
+
+  def _old_layout(payload):
+    payload["components"]["transformer"] = {
+      "config": "transformer/config.json",
+      "manifest": "quantized/transformer/component_manifest.json",
+    }
+
+  with pytest.raises(ValueError, match="must live under cache_dit_quant"):
+    detect_quantized_pipeline(_mutated("old-layout", _old_layout))
+
+
+def test_copy_verification_rejects_missing_and_empty_sources(work_dir: Path) -> None:
+  destination = work_dir / "destination"
+  destination.mkdir()
+  with pytest.raises(RuntimeError, match="not a directory"):
+    _verify_copied_source(work_dir / "missing", destination)
+  empty = work_dir / "empty"
+  empty.mkdir()
+  with pytest.raises(RuntimeError, match="no source files"):
+    _verify_copied_source(empty, destination)
+
+
+def test_in_place_verification_detects_changed_files(work_dir: Path) -> None:
+  source_file = work_dir / "config.json"
+  source_file.write_text("{}\n", encoding="utf-8")
+  snapshot = snapshot_source_files(work_dir)
+  source_file.write_text('{"changed": true}\n', encoding="utf-8")
+  with pytest.raises(RuntimeError, match="changed=.*config.json"):
+    _verify_in_place_source(work_dir, snapshot)
+
+
+@requires_cuda
+def test_pipeline_save_preserves_config_and_skips_float_weights(work_dir: Path) -> None:
+  """A copied pipeline keeps source configs and removes only quantized float weights."""
+
+  torch.manual_seed(9)
+  config = _torchao_config("float8_per_row")
+  pipe = TinyPipeline(transformer=TinyTransformer(), vae=TinyVAE(), sample_sigmas=[1.0, 0.5, 0.0])
+  source = work_dir / "source"
+  pipe.save_pretrained(str(source))
+  pipe.transformer = quantize(pipe.transformer, config)
+
+  save_dir = work_dir / "quantized-pipeline"
+  shutil.copytree(source, save_dir)
+  manifest_path = save_quantized_pipeline(pipe,
+                                          save_dir, {"transformer": config},
+                                          source_model="org/tiny-model",
+                                          source_dir=source)
+  manifest = _read_json(manifest_path)
+  assert manifest["format"] == "cache_dit_quantized_pipeline"
+  assert manifest["pipeline_class"] == f"{__name__}:TinyPipeline"
+  assert manifest["source_model"] == "org/tiny-model"
+  assert manifest["local_components"] == ["transformer", "vae"]
+  assert manifest["components"]["transformer"] == {
+    "class": f"{__name__}:TinyTransformer",
+    "config": "cache_dit_quant/transformer/config.json",
+    "manifest": "cache_dit_quant/transformer/component_manifest.json",
+    "serialization": "torchao",
+  }
+
+  pipeline_config = _read_json(save_dir / "model_index.json")
+  assert pipeline_config["sample_sigmas"] == [1.0, 0.5, 0.0]
+  assert pipeline_config["_class_name"] == "TinyPipeline"
+  assert (source / "model_index.json").read_bytes() == (save_dir / "model_index.json").read_bytes()
+  assert (source / "transformer" / "config.json").read_bytes() == (save_dir / "transformer" /
+                                                                   "config.json").read_bytes()
+  assert not any(path.suffix == ".safetensors" for path in (save_dir / "transformer").iterdir())
+  assert (save_dir / "cache_dit_quant" / "transformer" / "weights.safetensors").is_file()
+  assert any(path.suffix == ".safetensors" for path in (save_dir / "vae").iterdir())
+
+  components = load_quantized_pipeline_components(save_dir)
+  assert set(components) == {"transformer"}
+  restored = components["transformer"]
+  assert isinstance(restored, TinyTransformer)
+  assert type(restored.proj_in.weight).__name__ == "Float8Tensor"
+  with torch.no_grad():
+    assert torch.equal(pipe.transformer.proj_in.weight.dequantize().cpu(),
+                       restored.proj_in.weight.dequantize().cpu())
+    assert torch.equal(pipe.transformer.proj_out.bias.cpu(), restored.proj_out.bias.cpu())
+
+
+@requires_cuda
+def test_pipeline_verification_failure_keeps_float_weights(work_dir: Path) -> None:
+  pipe = TinyPipeline(transformer=TinyTransformer(), vae=TinyVAE())
+  source = work_dir / "source"
+  pipe.save_pretrained(str(source))
+  config = _torchao_config("float8_per_row")
+  pipe.transformer = quantize(pipe.transformer, config)
+  save_dir = work_dir / "out"
+  shutil.copytree(source, save_dir)
+  with (save_dir / "model_index.json").open("ab") as file:
+    file.write(b" ")
+
+  with pytest.raises(RuntimeError, match="changed source file contents"):
+    save_quantized_pipeline(pipe,
+                            save_dir, {"transformer": config},
+                            source_model=str(source),
+                            source_dir=source)
+  assert any(path.suffix == ".safetensors" for path in (save_dir / "transformer").iterdir())
+  assert not (save_dir / PIPELINE_MANIFEST).exists()
+
+
+def test_pipeline_save_rejects_unselected_component(work_dir: Path) -> None:
+  """A quantization config naming a component the pipeline lacks is a hard error."""
+
+  pipe = FakePipeline({"transformer": nn.Linear(4, 4)})
+  with pytest.raises(ValueError, match="are not present in the pipeline"):
+    save_quantized_pipeline(pipe,
+                            work_dir / "pipe", {"image_encoder": _torchao_config("float8_per_row")},
+                            source_model="org/tiny",
+                            source_dir=work_dir)
+  assert pipe.saved_configs == []
+
+
+@requires_native_fp8
+def test_native_fp8_reload_reapplies_fused_mlp_passes(work_dir: Path, monkeypatch) -> None:
+  """Reload re-runs the fused-MLP pass and records its targets.
+
+  The pass is stubbed here: this test only proves the reload branch is wired, while
+  `test_native_fp8_fused_mlp_survives_reload` exercises the real kernels.
+  """
+
+  config = _native_config("float8_per_row", fp8_fused_mlp=True)
+  component_dir = work_dir / "transformer"
+  save_quantized_component(_fp8_component_model(), component_dir, "transformer", config)
+
+  calls = []
+
+  def _fake_apply(module):
+    calls.append(module)
+    return {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+
+  monkeypatch.setattr("cache_dit.quantization.fp8.passes.apply_fused_mlp_passes", _fake_apply)
+  restored = load_quantized_component(_fp8_float_shell(), component_dir)
+  assert calls == [restored]
+  assert restored._fp8_fused_mlp_targets == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert restored._quantize_config.fp8_fused_mlp is True
+
+
+@requires_native_fp4
+def test_native_fp4_reload_reapplies_fused_mlp_passes(work_dir: Path, monkeypatch) -> None:
+  """The FP4 manifest branch re-runs its own fused-MLP pass on reload."""
+
+  source = nn.Module()
+  source.proj = NVFP4Linear.from_linear_meta(nn.Linear(64, 128, dtype=torch.bfloat16))
+  config = _native_config("nvfp4", fp4_fused_mlp=True)
+  component_dir = work_dir / "transformer"
+  save_quantized_component(source, component_dir, "transformer", config)
+
+  calls = []
+
+  def _fake_apply(module):
+    calls.append(module)
+    return {"swiglu": 1}
+
+  monkeypatch.setattr("cache_dit.quantization.fp4.passes.apply_fused_mlp_passes", _fake_apply)
+  shell = nn.Module()
+  shell.proj = nn.Linear(64, 128, dtype=torch.bfloat16)
+  restored = load_quantized_component(shell, component_dir)
+  assert calls == [restored]
+  assert restored._fp4_fused_mlp_targets == {"swiglu": 1}
+  assert restored._quantize_config.fp4_fused_mlp is True
+
+
+@requires_native_fp8
+def test_native_fp8_fused_mlp_survives_reload(work_dir: Path) -> None:
+  """A fused GELU MLP is patched again after reload and produces identical outputs."""
+
+  torch.manual_seed(10)
+  config = _native_config("float8_per_row", fp8_fused_mlp=True)
+  quantized = quantize(FusedToy().cuda(), config)
+  assert quantized._fp8_fused_mlp_targets["gelu_mlp"] == 1
+  assert hasattr(quantized.ff, "_fp8_original_forward")
+
+  component_dir = work_dir / "fused"
+  save_quantized_component(quantized, component_dir, "transformer", config)
+  restored = load_quantized_component(FusedToy().cuda(), component_dir)
+
+  assert restored._fp8_fused_mlp_targets == quantized._fp8_fused_mlp_targets
+  assert restored._quantize_config.fp8_fused_mlp is True
+  assert hasattr(restored.ff, "_fp8_original_forward")
+  _assert_same_outputs(quantized, restored, _probe_input(8, 256))
+
+
+class BufferToy(nn.Module):
+  """Linear component with a RoPE-like buffer excluded from the persistent state dict."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.linear = nn.Linear(128, 192, dtype=torch.bfloat16)
+    self.register_buffer("rope_freqs", torch.arange(16, dtype=torch.float32), persistent=False)
+    self.rope_table = [
+      torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex64),
+      torch.tensor([5 + 6j, 7 + 8j], dtype=torch.complex64),
+    ]
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    return self.linear(hidden_states)
+
+
+@requires_native_fp8
+def test_nonpersistent_buffers_roundtrip_torchao_and_native(work_dir: Path) -> None:
+  """RoPE-like non-persistent buffers are saved separately and materialized on reload."""
+
+  configs = [
+    _torchao_config("float8_weight_only"),
+    _native_config("float8_per_row"),
+  ]
+  for index, config in enumerate(configs):
+    torch.manual_seed(30 + index)
+    quantized = quantize(BufferToy().cuda(), config)
+    component_dir = work_dir / config.quant_type
+    save_quantized_component(quantized, component_dir, "transformer", config)
+    manifest = _read_json(component_dir / COMPONENT_MANIFEST)
+    assert manifest["nonpersistent_buffers"]["tensors"] == ["rope_freqs"]
+    assert manifest["tensor_attributes"]["entries"] == [{
+      "path": "rope_table",
+      "kind": "list",
+      "length": 2,
+    }]
+
+    shell = BufferToy().to("meta")
+    shell.rope_table = [tensor.to("meta") for tensor in shell.rope_table]
+    restored = load_quantized_component(shell, component_dir)
+    assert not any(tensor.is_meta for tensor in restored.buffers())
+    assert not any(tensor.is_meta for tensor in restored.rope_table)
+    assert torch.equal(restored.rope_freqs, quantized.rope_freqs.cpu())
+    assert all(
+      torch.equal(actual.cpu(), expected.cpu())
+      for actual, expected in zip(restored.rope_table, quantized.rope_table))
+    restored_device = torch.device("cuda") if config.quant_type == "float8_per_row" else "cpu"
+    restored = restored.to(restored_device)
+    inputs = _probe_input(4, 128)
+    with torch.no_grad():
+      expected = quantized(inputs)
+      actual = restored(inputs.to(restored_device))
+    assert torch.equal(expected.cpu(), actual.cpu())
+
+
+def test_nonpersistent_buffers_roundtrip_svdq(work_dir: Path) -> None:
+  """The SVDQ base checkpoint also restores non-persistent buffers outside quantized layers."""
+
+  component_dir = work_dir / "svdq"
+  config = QuantizeConfig(
+    quant_type="svdq_int4_r32_dq",
+    serialize_to=str(component_dir),
+    svdq_kwargs={"quantize_device": "cpu"},
+  )
+  quantized = quantize(BufferToy(), config)
+  save_quantized_component(quantized, component_dir, "transformer", config)
+  manifest = _read_json(component_dir / COMPONENT_MANIFEST)
+  assert manifest["nonpersistent_buffers"]["tensors"] == ["rope_freqs"]
+  assert manifest["tensor_attributes"]["complex"] == {
+    "rope_table.0": "torch.complex64",
+    "rope_table.1": "torch.complex64",
+  }
+
+  shell = BufferToy().to("meta")
+  shell.rope_table = [tensor.to("meta") for tensor in shell.rope_table]
+  restored = load_quantized_component(shell, component_dir)
+  assert not any(tensor.is_meta for tensor in restored.buffers())
+  assert not any(tensor.is_meta for tensor in restored.rope_table)
+  assert torch.equal(restored.rope_freqs, quantized.rope_freqs)
+  assert all(
+    torch.equal(actual, expected)
+    for actual, expected in zip(restored.rope_table, quantized.rope_table))

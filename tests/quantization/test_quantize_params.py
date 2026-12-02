@@ -1,4 +1,4 @@
-"""CLI coverage for `--quantize-params` and `--svdq-params`."""
+"""CLI coverage for `--quantize-config` and `--svdq-config` (and their legacy aliases)."""
 
 import argparse
 import dataclasses
@@ -7,6 +7,7 @@ import pytest
 
 from cache_dit.cli import utils as cli_utils
 from cache_dit.cli.params import QUANTIZE_PARAM_SPECS, SVDQ_PARAM_SPECS, parse_param_pairs
+from cache_dit import config_specs
 from cache_dit.quantization.backend import QuantizeBackend
 from cache_dit.quantization import QuantizeConfig
 from cache_dit.quantization.config import (
@@ -80,6 +81,9 @@ def test_quantize_params_turn_on_transformer_quantization() -> None:
   args = resolve(["--quantize-params", "quant_type=float8_per_row"])
   assert args.quantize is True
   assert args.quantize_fields == {"quant_type": "float8_per_row"}
+  args = resolve(["--quantize-params", "backend=cache_dit,nvfp4"])
+  assert args.quantize_type == "nvfp4"
+  assert args.quantize_fields == {"quant_type": "nvfp4", "backend": "cache_dit"}
   with pytest.raises(SystemExit):
     parser.parse_args(["--quantize"])
   with pytest.raises(SystemExit):
@@ -90,8 +94,77 @@ def test_quantize_type_param() -> None:
   for text in ("svdq-nvfp4-r64-dq", "svdq_nvfp4_r64_dq"):
     args = resolve(["--quantize-params", f"quant_type={text}"])
     assert args.quantize_type == "svdq_nvfp4_r64_dq"
-  with pytest.raises(ValueError, match="Invalid --quantize-params 'quant_type=nope'"):
+  with pytest.raises(ValueError, match="Invalid --quantize-config 'quant_type=nope'"):
     resolve(["--quantize-params", "quant_type=nope"])
+
+
+@pytest.mark.parametrize(
+  "text, expected",
+  [
+    ("float8", {
+      "quant_type": "float8_per_row"
+    }),
+    ("float8,torchao", {
+      "quant_type": "float8_per_row",
+      "backend": "torchao"
+    }),
+    ("float8,cache_dit", {
+      "quant_type": "float8_per_row",
+      "backend": "cache_dit"
+    }),
+    ("nvfp4", {
+      "quant_type": "nvfp4"
+    }),
+    ("nvfp4,cache_dit", {
+      "quant_type": "nvfp4",
+      "backend": "cache_dit"
+    }),
+    ("float8,text:float8_wo", {
+      "quant_type": "float8_per_row",
+      "text_encoder": "float8_weight_only"
+    }),
+  ],
+)
+def test_quantize_config_convenience_aliases(text, expected) -> None:
+  args = resolve(["--quantize-config", text])
+  assert args.quantize_type == expected["quant_type"]
+  assert args.quantize_fields == expected
+
+
+def test_svdq_alias_picks_precision_from_hardware(monkeypatch) -> None:
+  monkeypatch.setattr(config_specs, "_native_nvfp4_available", lambda: True)
+  assert resolve(["--quantize-config", "SVDQ,rank=64"]).quantize_type == "svdq_nvfp4_r64_dq"
+  assert resolve(["--quantize-config", "SVDQ"]).quantize_type == "svdq_nvfp4_r32_dq"
+  monkeypatch.setattr(config_specs, "_native_nvfp4_available", lambda: False)
+  assert resolve(["--quantize-config", "SVDQ,rank=64"]).quantize_type == "svdq_int4_r64_dq"
+
+
+def test_svdq_alias_combines_with_svdq_config(monkeypatch) -> None:
+  monkeypatch.setattr(config_specs, "_native_nvfp4_available", lambda: True)
+  args = resolve(["--quantize-config", "SVDQ,rank=64", "--svdq-config", "smooth_strategy=few_shot"])
+  assert args.quantize_type == "svdq_nvfp4_r64_dq"
+  assert args.svdq_kwargs["smooth_strategy"] == "few_shot"
+
+
+def test_backend_plus_text_encoder_still_parses() -> None:
+  args = resolve(["--quantize-config", "backend=cache_dit,text:float8_wo"])
+  assert args.quantize is True
+  assert args.quantize_type == "float8_per_row"
+  assert args.quantize_fields == {"backend": "cache_dit", "text_encoder": "float8_weight_only"}
+  args = resolve(["--quantize-config", "nvfp4,backend=CACHE_DIT"])
+  assert args.quantize_fields == {"quant_type": "nvfp4", "backend": "cache_dit"}
+
+
+@pytest.mark.parametrize("text", ["SVDQ,rank=48", "rank=32", "SVDQ,float8", "SVDQ,backend=torchao"])
+def test_quantize_config_aliases_reject_bad_combinations(text) -> None:
+  with pytest.raises(SystemExit):
+    parser.parse_args(["--quantize-config", text])
+
+
+def test_help_shows_config_as_the_primary_name() -> None:
+  usage = parser.format_usage()
+  assert "--quantize-config" in usage
+  assert "--quantize-params" not in usage
 
 
 @pytest.mark.parametrize(
@@ -114,11 +187,11 @@ def test_quantize_params_are_resolved(text, key, expected) -> None:
 
 
 def test_quantize_params_reject_unknown_keys_and_bad_values() -> None:
-  with pytest.raises(ValueError, match="Unknown --quantize-params keys \\['nope'\\]"):
+  with pytest.raises(ValueError, match="Unknown --quantize-config keys \\['nope'\\]"):
     resolve(["--quantize-params", "nope=1"])
-  with pytest.raises(ValueError, match="Invalid --quantize-params 'regional_quantize=maybe'"):
+  with pytest.raises(ValueError, match="Invalid --quantize-config 'regional_quantize=maybe'"):
     resolve(["--quantize-params", "regional_quantize=maybe"])
-  with pytest.raises(ValueError, match="Invalid --quantize-params 'backend=nonsense'"):
+  with pytest.raises(ValueError, match="Invalid --quantize-config 'backend=nonsense'"):
     resolve(["--quantize-params", "backend=nonsense"])
 
 
@@ -139,6 +212,17 @@ def test_text_encoder_alone_only_quantizes_the_text_encoder() -> None:
   assert config.svdq_kwargs is None
 
 
+def test_text_encoder_exclusions_match_ray_and_local_paths() -> None:
+  """The DiT-only `mod` pattern must not exclude every Qwen3-VL `model.*` layer."""
+  from cache_dit.cli.optimize import _ray_text_encoder_quantize_config
+  from cache_dit.cli.quantize import _text_encoder_exclude_layers
+
+  args = resolve(["--quantize-params", "text_encoder=float8_weight_only"])
+  config = _ray_text_encoder_quantize_config(args)
+  assert config.exclude_layers == _text_encoder_exclude_layers()
+  assert "mod" not in config.exclude_layers
+
+
 def test_empty_quantize_params_is_rejected() -> None:
   # The flag is the switch now, so an empty shell variable must not silently skip quantization.
   for empty in ("", " "):
@@ -154,14 +238,14 @@ def test_text_encoder_param() -> None:
   assert args.quantize_fields["text_encoder"] == "int8_per_row"
   with pytest.raises(ValueError, match="'text_encoder=true' needs a transformer quant_type"):
     resolve(["--quantize-params", "text_encoder=true"])
-  with pytest.raises(ValueError, match="Invalid --quantize-params 'text_encoder=nvfp4'"):
+  with pytest.raises(ValueError, match="Invalid --quantize-config 'text_encoder=nvfp4'"):
     resolve(["--quantize-params", "text_encoder=nvfp4"])
 
 
 def test_svdq_params_require_an_svdq_type_and_known_keys() -> None:
-  with pytest.raises(ValueError, match="--svdq-params requires an svdq_\\* quant_type"):
+  with pytest.raises(ValueError, match="--svdq-config requires an svdq_\\* quant_type"):
     resolve(["--svdq-params", "smooth_strategy=few_shot"])
-  with pytest.raises(ValueError, match="Unknown --svdq-params keys \\['nope'\\]"):
+  with pytest.raises(ValueError, match="Unknown --svdq-config keys \\['nope'\\]"):
     resolve([*SVDQ, "nope=1"])
 
 
@@ -181,7 +265,7 @@ def test_svdq_params_are_resolved() -> None:
 
 
 def test_svdq_params_bad_values_fail_at_postprocess() -> None:
-  with pytest.raises(ValueError, match="Invalid --svdq-params 'few_shot_steps=abc'"):
+  with pytest.raises(ValueError, match="Invalid --svdq-config 'few_shot_steps=abc'"):
     resolve([*SVDQ, "few_shot_steps=abc"])
   with pytest.raises(ValueError, match="few_shot_relax_strategy"):
     resolve([*SVDQ, "few_shot_relax_strategy=nope"])

@@ -1,4 +1,4 @@
-"""`--cache-params` / `--calibrator-params` parsing and resolution."""
+"""`--cache-config` / `--calibrator-config` parsing and resolution."""
 
 import argparse
 from typing import Any, Dict, Optional, Tuple
@@ -34,7 +34,7 @@ def _optional_float(text: str) -> Optional[float]:
   return float(text)
 
 
-# `--calibrator-params` short keys per calibrator: key -> (config field, caster).
+# `--calibrator-config` short keys per calibrator: key -> (config field, caster).
 _CALIBRATOR_PARAM_SPECS: Dict[str, Dict[str, Tuple[str, Any]]] = {
   "taylorseer": {
     "order": ("taylorseer_order", int),
@@ -105,7 +105,7 @@ _CALIBRATOR_CONFIG_CLASSES = {
 
 
 def _parse_calibrator_arg(value: str) -> str:
-  """Normalize a calibrator name (the `type` key of `--calibrator-params`) into its short name.
+  """Normalize a calibrator name (the `type` key of `--calibrator-config`) into its short name.
 
   :param value: Raw argument value, e.g. `svd`, `svd-calibrator`, or `svd-cache`.
   :returns: The canonical calibrator name.
@@ -120,7 +120,7 @@ def _parse_calibrator_arg(value: str) -> str:
 
 
 def parse_calibrator_params(value: str) -> Optional[Dict[str, str]]:
-  """Parse a `--calibrator-params "k=v,k=v"` list into a raw key -> value mapping.
+  """Parse a `--calibrator-config "k=v,k=v"` list into a raw key -> value mapping.
 
   Only the syntax is validated here. The generate CLI goes through
   :func:`parse_cli_calibrator_params`, which also requires the `type` key.
@@ -129,11 +129,11 @@ def parse_calibrator_params(value: str) -> Optional[Dict[str, str]]:
   :returns: The raw string mapping, or None for an empty value.
   """
 
-  return parse_param_pairs(value, "--calibrator-params", "'type=svd,tau=0.9,beta=0.9'")
+  return parse_param_pairs(value, "--calibrator-config", "'type=svd,tau=0.9,beta=0.9'")
 
 
 def parse_cli_calibrator_params(value: str) -> Dict[str, str]:
-  """Parse the generate CLI `--calibrator-params "type=taylorseer,k=v,k=v"`.
+  """Parse the generate CLI `--calibrator-config "type=taylorseer,k=v,k=v"`.
 
   The `type` key selects the calibrator, so it is required and validated here. It is not a
   calibrator option: it is dropped in `maybe_postprocess_args` before the other keys are resolved
@@ -144,16 +144,16 @@ def parse_cli_calibrator_params(value: str) -> Dict[str, str]:
   """
 
   example = "'type=svd,tau=0.9,beta=0.9'"
-  raw = parse_param_pairs(value, "--calibrator-params", example, allow_empty=False, head_key="type")
+  raw = parse_param_pairs(value, "--calibrator-config", example, allow_empty=False, head_key="type")
   if "type" not in raw:
-    raise argparse.ArgumentTypeError(f"--calibrator-params needs a 'type' key, e.g. {example}.")
+    raise argparse.ArgumentTypeError(f"--calibrator-config needs a 'type' key, e.g. {example}.")
   # Fail here rather than after the model has been loaded.
   _parse_calibrator_arg(raw["type"])
   return raw
 
 
 def _coerce_calibrator_param(field: str, caster: Any, text: str) -> Any:
-  """Coerce one `--calibrator-params` value into the type its config field expects.
+  """Coerce one `--calibrator-config` value into the type its config field expects.
 
   :param field: Target config field name (used for enum validation).
   :param caster: `bool`, `int`, `float`, or `str`.
@@ -179,7 +179,7 @@ def _coerce_calibrator_param(field: str, caster: Any, text: str) -> Any:
 
 def resolve_calibrator_params(calibrator_type: str, raw: Optional[Dict[str,
                                                                        str]]) -> Dict[str, Any]:
-  """Map raw `--calibrator-params` keys onto config fields of the selected calibrator.
+  """Map raw `--calibrator-config` keys onto config fields of the selected calibrator.
 
   Every key must be a known option of that calibrator, so callers drop the selector `type` key
   first (see `maybe_postprocess_args`).
@@ -190,13 +190,13 @@ def resolve_calibrator_params(calibrator_type: str, raw: Optional[Dict[str,
   """
 
   if raw and "cache_type" in raw:
-    logger.warning("--calibrator-params 'cache_type' is deprecated; use "
+    logger.warning("--calibrator-config 'cache_type' is deprecated; use "
                    "'calibrator_cache_type' instead.")
   return resolve_neutral_calibrator_params(calibrator_type, raw)
 
 
 def build_calibrator_config(args) -> Optional[CalibratorConfig]:
-  """Build the selected calibrator config from resolved --calibrator-params fields.
+  """Build the selected calibrator config from resolved --calibrator-config fields.
 
   Unspecified options use the selected config dataclass's defaults.
 
@@ -212,7 +212,7 @@ def build_calibrator_config(args) -> Optional[CalibratorConfig]:
 
 
 def _resolve_cli_cache_params(args) -> None:
-  """Resolve `--cache-params` into the plain attributes the cache setup reads.
+  """Resolve `--cache-config` into the plain attributes the cache setup reads.
 
   Passing the flag enables the cache, so `type=DBCache` alone is the former `--cache`. The `type`
   key seeds the SeaCache / SoftCache switches and any explicit key overrides them. The DBCache
@@ -253,14 +253,14 @@ def _resolve_cli_cache_params(args) -> None:
   if args.seacache_feature_shape is not None:
     if not args.seacache:
       raise ValueError(
-        "--cache-params 'seacache_feature_shape' requires a SeaCache or SoftCache type.")
+        "--cache-config 'seacache_feature_shape' requires a SeaCache or SoftCache type.")
     if len(args.seacache_feature_shape) not in (2, 3) or any(
         dim <= 0 for dim in args.seacache_feature_shape):
       raise ValueError(
-        "--cache-params 'seacache_feature_shape' requires positive H W or F H W dimensions.")
+        "--cache-config 'seacache_feature_shape' requires positive H W or F H W dimensions.")
   if args.softcache and not args.seacache:
-    raise ValueError("--cache-params 'softcache=true' requires SeaCache.")
+    raise ValueError("--cache-config 'softcache=true' requires SeaCache.")
   if args.softcache and args.seacache_mode != "flow":
-    raise ValueError("--cache-params 'softcache=true' requires 'seacache_mode=flow'.")
+    raise ValueError("--cache-config 'softcache=true' requires 'seacache_mode=flow'.")
   if args.softcache and args.softcache_tau <= 0.0:
-    raise ValueError("--cache-params 'softcache_tau' must be positive.")
+    raise ValueError("--cache-config 'softcache_tau' must be positive.")

@@ -33,7 +33,7 @@ def parse_param_pairs(
   :param allow_empty: Whether an empty value is accepted; turn it off for a flag that is itself the
     switch, so an empty shell variable cannot silently disable the feature.
   :param head_key: When set, the first entry may omit ``key=``; it is then read as
-    ``head_key=<entry>`` (e.g. ``--cache-params 'DBCache,rdt=0.2'``).
+    ``head_key=<entry>`` (e.g. ``--cache-config 'DBCache,rdt=0.2'``).
   :returns: The raw mapping, or None for an empty value.
   """
 
@@ -126,7 +126,7 @@ def _text_encoder(text: str) -> Any:
   return _text_encoder_type(text)
 
 
-# `--quantize-params` keys. All but `text_encoder` are `QuantizeConfig` fields and share their name;
+# `--quantize-config` keys. All but `text_encoder` are `QuantizeConfig` fields and share their name;
 # `text_encoder` selects a component on the CLI and dispatches to the text encoder quantization
 # helpers.
 QUANTIZE_PARAM_SPECS: Dict[str, Caster] = {
@@ -142,7 +142,7 @@ QUANTIZE_PARAM_SPECS: Dict[str, Caster] = {
   "mxfp4_quantize_device": _one_of(("auto", "cpu", "cuda")),
 }
 
-# `--svdq-params` keys: exactly the `svdq_kwargs` accepted by `QuantizeConfig`, same order.
+# `--svdq-config` keys: exactly the `svdq_kwargs` accepted by `QuantizeConfig`, same order.
 SVDQ_PARAM_SPECS: Dict[str, Caster] = {
   "streaming": _as_bool,
   "calibrate_precision": str,
@@ -163,7 +163,7 @@ SVDQ_PARAM_SPECS: Dict[str, Caster] = {
   "packed_a4_inner_group": int,
 }
 
-# `--attn-params` keys per attention backend. Every key maps onto one process-wide setter of its
+# `--attn-config` keys per attention backend. Every key maps onto one process-wide setter of its
 # backend: `set_sol_attn_config(**fields)` for sol_attn, `set_ffpa_<key>(value)` for ffpa*. The
 # ffpa `bits` shorthand is a selector, not a key of these tables: it rewrites `type=ffpa` into one
 # of the concrete ffpa backends before the remaining keys are validated.
@@ -193,7 +193,7 @@ ATTN_PARAM_SPECS: Dict[str, Dict[str, Caster]] = {
 }
 ATTN_PARAM_SPECS["ffpa_fp8_per_block"] = ATTN_PARAM_SPECS["ffpa_fp8"]
 
-# `--attn-params 'ffpa,bits=<n>'` picks the ffpa precision family instead of spelling out
+# `--attn-config 'ffpa,bits=<n>'` picks the ffpa precision family instead of spelling out
 # `ffpa_fp8` / `ffpa_fp4`: 16 is the plain fp16/bf16 backend (the activation dtype decides which),
 # 8 the fp8 family and 4 the nvfp4 family. The fp8 per_block preset is a quantization granularity,
 # not a bit width, so it keeps its full name. Only the ffpa family has this shorthand; every other
@@ -204,7 +204,7 @@ FFPA_BITS_BACKENDS: Dict[str, str] = {
   "4": "ffpa_fp4",
 }
 
-# Attention backends selectable with `--attn-params type=<backend>`. Those with options are the
+# Attention backends selectable with `--attn-config type=<backend>`. Those with options are the
 # keys of `ATTN_PARAM_SPECS`.
 ATTN_BACKENDS = (
   "flash",
@@ -274,7 +274,7 @@ def _cast_ffpa_bits(text: str) -> str:
 
 
 def parse_attn_params(value: str) -> Dict[str, str]:
-  """Parse the CLI `--attn-params "type=<backend>,k=v,k=v"`.
+  """Parse the CLI `--attn-config "type=<backend>,k=v,k=v"`.
 
   The `type` key selects the attention backend, so it is required and validated here; a `bits` key
   may refine `type=ffpa` into a precision family, and the other keys are resolved against the
@@ -285,17 +285,17 @@ def parse_attn_params(value: str) -> Dict[str, str]:
   """
 
   example = "'type=ffpa,bits=8,fp8_hadamard=true'"
-  raw = parse_param_pairs(value, "--attn-params", example, allow_empty=False, head_key="type")
+  raw = parse_param_pairs(value, "--attn-config", example, allow_empty=False, head_key="type")
   if "type" not in raw:
-    raise argparse.ArgumentTypeError(f"--attn-params needs a 'type' key, e.g. {example}.")
+    raise argparse.ArgumentTypeError(f"--attn-config needs a 'type' key, e.g. {example}.")
   if raw["type"].lower() not in ATTN_BACKENDS:
-    raise argparse.ArgumentTypeError(f"Invalid --attn-params 'type={raw['type']}'. Expected one of "
+    raise argparse.ArgumentTypeError(f"Invalid --attn-config 'type={raw['type']}'. Expected one of "
                                      f"{list(ATTN_BACKENDS)}.")
   return raw
 
 
 def resolve_attn_params(raw: Optional[Dict[str, str]]) -> Tuple[Optional[str], Dict[str, Any]]:
-  """Split `--attn-params` into the attention backend and the options of that backend.
+  """Split `--attn-config` into the attention backend and the options of that backend.
 
   The ffpa `bits` shorthand selects the precision family, so it is applied before the early
   return: ``'ffpa,bits=8'`` must resolve to ``ffpa_fp8`` even when no other key is given. The raw
@@ -312,23 +312,23 @@ def resolve_attn_params(raw: Optional[Dict[str, str]]) -> Tuple[Optional[str], D
   options = {key: text for key, text in raw.items() if key not in ("type", "bits")}
   if "bits" in raw:
     if backend == "ffpa_fp8_per_block":
-      raise ValueError("--attn-params 'bits' has no per_block shorthand; use "
+      raise ValueError("--attn-config 'bits' has no per_block shorthand; use "
                        "'type=ffpa_fp8_per_block' for the fp8 per-block preset, or "
                        "'type=ffpa,bits=8' for the regular fp8 family.")
     if backend != "ffpa":
-      raise ValueError(f"--attn-params 'bits' is a ffpa-family shorthand; use 'type={backend}' "
+      raise ValueError(f"--attn-config 'bits' is a ffpa-family shorthand; use 'type={backend}' "
                        f"alone, or 'type=ffpa,bits=<16|8|4>' to pick an ffpa precision family.")
     try:
       backend = _cast_ffpa_bits(raw["bits"])
     except ValueError as error:
-      raise ValueError(f"Invalid --attn-params 'bits={raw['bits']}': {error}") from error
+      raise ValueError(f"Invalid --attn-config 'bits={raw['bits']}': {error}") from error
   if not options:
     return backend, {}
   specs = ATTN_PARAM_SPECS.get(backend)
   if specs is None:
-    raise ValueError(f"The '{backend}' attention backend takes no --attn-params options; backends "
+    raise ValueError(f"The '{backend}' attention backend takes no --attn-config options; backends "
                      f"with options: {list(ATTN_PARAM_SPECS)}.")
-  return backend, resolve_param_pairs(options, specs, "--attn-params")
+  return backend, resolve_param_pairs(options, specs, "--attn-config")
 
 
 def _degree(text: str) -> int:
@@ -342,7 +342,7 @@ def _degree(text: str) -> int:
   return value
 
 
-# `--parallel-params` keys. `ulysses` / `ring` / `tp` are the parallelism degrees; their product
+# `--parallel-config` keys. `ulysses` / `ring` / `tp` are the parallelism degrees; their product
 # must equal the world size. The other keys select parallel components and Ulysses / Ring options.
 PARALLEL_PARAM_SPECS: Dict[str, Caster] = {
   "ulysses": _degree,
@@ -375,7 +375,7 @@ _PARALLEL_TYPE_NAMES = {
 
 
 def resolve_parallel_params(raw: Optional[Dict[str, str]]) -> Tuple[str, Tuple[int, ...], Dict]:
-  """Resolve `--parallel-params` into the parallelism type, its degrees and its options.
+  """Resolve `--parallel-config` into the parallelism type, its degrees and its options.
 
   :param raw: Raw mapping from the CLI; None when the flag was not passed.
   :returns:`(parallelism type or None, active axes, coerced fields)`. An axis is active when its
@@ -389,9 +389,9 @@ def resolve_parallel_params(raw: Optional[Dict[str, str]]) -> Tuple[str, Tuple[i
   for key, text in raw.items():
     key = PARALLEL_PARAM_ALIASES.get(key, key)
     if key in canonical:
-      raise ValueError(f"--parallel-params key '{key}' is given twice.")
+      raise ValueError(f"--parallel-config key '{key}' is given twice.")
     canonical[key] = text
-  fields = resolve_param_pairs(canonical, PARALLEL_PARAM_SPECS, "--parallel-params")
+  fields = resolve_param_pairs(canonical, PARALLEL_PARAM_SPECS, "--parallel-config")
   active = tuple(axis for axis in PARALLEL_AXES if fields.get(axis, 1) > 1)
   if not active:
     given = tuple(axis for axis in PARALLEL_AXES if axis in fields)
@@ -399,7 +399,7 @@ def resolve_parallel_params(raw: Optional[Dict[str, str]]) -> Tuple[str, Tuple[i
   return _PARALLEL_TYPE_NAMES.get(active), active, fields
 
 
-# `--cache-params` keys: the DBCache knobs plus the SeaCache / SoftCache extras. The `type` key
+# `--cache-config` keys: the DBCache knobs plus the SeaCache / SoftCache extras. The `type` key
 # selects the cache: DBCache (default), SeaCache (DBCache + SEA probe) or SoftCache (SeaCache +
 # jump-step reuse).
 _MASK_POLICIES = ("slow", "medium", "fast", "ultra", "s", "m", "f", "u")
@@ -454,7 +454,7 @@ CACHE_TYPES = ("dbcache", "seacache", "softcache")
 
 
 def parse_cache_params(value: str) -> Dict[str, str]:
-  """Parse the CLI `--cache-params "type=DBCache,k=v,k=v"`.
+  """Parse the CLI `--cache-config "type=DBCache,k=v,k=v"`.
 
   The `type` key selects the cache and is validated here; the other keys are coerced later in
   :func:`resolve_cache_params`.
@@ -464,15 +464,15 @@ def parse_cache_params(value: str) -> Dict[str, str]:
   """
 
   example = "'rdt=0.12,Fn=1,scm=fast'"
-  raw = parse_param_pairs(value, "--cache-params", example, allow_empty=False, head_key="type")
+  raw = parse_param_pairs(value, "--cache-config", example, allow_empty=False, head_key="type")
   if "type" in raw and raw["type"].lower() not in CACHE_TYPES:
-    raise argparse.ArgumentTypeError(f"Invalid --cache-params 'type={raw['type']}'. Expected one "
+    raise argparse.ArgumentTypeError(f"Invalid --cache-config 'type={raw['type']}'. Expected one "
                                      f"of {[name for name in CACHE_TYPES]}.")
   return raw
 
 
 def resolve_cache_params(raw: Optional[Dict[str, str]]) -> Tuple[Optional[str], Dict[str, Any]]:
-  """Resolve `--cache-params` into the cache type and its coerced options.
+  """Resolve `--cache-config` into the cache type and its coerced options.
 
   :param raw: Raw mapping from the CLI, including the optional `type` selector.
   :returns: `(cache type or None, coerced options)`; option keys are the canonical names
@@ -486,23 +486,53 @@ def resolve_cache_params(raw: Optional[Dict[str, str]]) -> Tuple[Optional[str], 
   fields: Dict[str, Any] = {}
   for key, text in options.items():
     if key not in CACHE_PARAM_SPECS:
-      raise ValueError(f"Unknown --cache-params key '{key}'. Expected one of "
+      raise ValueError(f"Unknown --cache-config key '{key}'. Expected one of "
                        f"{sorted(CACHE_PARAM_SPECS)}.")
     canonical = CACHE_PARAM_ALIASES.get(key, key)
     if canonical in fields:
-      raise ValueError(f"--cache-params key '{canonical}' is given twice.")
+      raise ValueError(f"--cache-config key '{canonical}' is given twice.")
     try:
       fields[canonical] = CACHE_PARAM_SPECS[key](text)
     except (ValueError, argparse.ArgumentTypeError) as error:
-      raise ValueError(f"Invalid --cache-params '{key}={text}': {error}") from error
+      raise ValueError(f"Invalid --cache-config '{key}={text}': {error}") from error
   return cache_type, fields
 
 
 QUANT_TYPE_ALIASES = {
+  "float8": "float8_per_row",
+  "fp8": "float8_per_row",
   "float8_wo": "float8_weight_only",
   "int8_wo": "int8_weight_only",
   "int4_wo": "int4_weight_only",
 }
+
+# Bare backend tokens accepted inside `--quantize-config`, e.g. `float8,cache_dit`.
+_QUANT_BACKEND_TOKENS = {
+  "torchao": "torchao",
+  "ao": "torchao",
+  "cache_dit": "cache_dit",
+  "cachedit": "cache_dit",
+}
+# `SVDQ,rank=N` expands to an SVDQ DQ type; NVFP4 needs the sm120 native kernels.
+_SVDQ_TOKENS = ("svdq", "svdq_dq")
+_SVDQ_RANKS = (32, 64, 128, 256)
+
+
+def _native_nvfp4_available() -> bool:
+  """Whether the current GPU is an sm120 device with native NVFP4 kernels.
+
+  The FP4 kernels are compiled for ``sm_120a`` only, so a different Blackwell
+  generation still resolves to INT4.
+
+  :returns: True on capability (12, 0).
+  """
+  try:
+    import torch
+  except ImportError:
+    return False
+  if not torch.cuda.is_available():
+    return False
+  return torch.cuda.get_device_capability(torch.cuda.current_device()) == (12, 0)
 
 
 def normalize_quantize_params(raw: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
@@ -517,7 +547,7 @@ def normalize_quantize_params(raw: Optional[Dict[str, str]]) -> Optional[Dict[st
   for key, value in raw.items():
     canonical_key = "text_encoder" if key == "text" else key
     if canonical_key in normalized:
-      raise ValueError("--quantize-params component 'text_encoder' is given twice.")
+      raise ValueError("--quantize-config component 'text_encoder' is given twice.")
     normalized[canonical_key] = value
   for key in ("quant_type", "text_encoder"):
     value = normalized.get(key)
@@ -527,13 +557,84 @@ def normalize_quantize_params(raw: Optional[Dict[str, str]]) -> Optional[Dict[st
 
 
 def parse_quantize_params(value: str) -> Optional[Dict[str, str]]:
-  """Parse transformer-first quantization syntax, including `text:<type>`.
+  """Parse quantization syntax with aliases, one bare transformer type and `text:<type>`.
 
-  :param value: Raw `--quantize-params` value.
+  Convenience aliases: `float8`/`fp8` expand to `float8_per_row`; a bare `torchao` or
+  `cache_dit` token selects the backend; `SVDQ,rank=N` expands to an SVDQ DQ type
+  (`svdq_nvfp4_rN_dq` on sm120 (12.0), `svdq_int4_rN_dq` otherwise); and `text:float8_wo`
+  selects FP8 weight-only for the text encoder.
+
+  :param value: Raw `--quantize-config` value.
   :returns: Canonical raw quantization options.
   """
   items = [item.strip() for item in value.split(",")]
-  for index, item in enumerate(items):
+  rest: list[str] = []
+  backend: Optional[str] = None
+  rank: Optional[str] = None
+  svdq = False
+
+  def set_backend(candidate: str) -> None:
+    nonlocal backend
+    normalized = candidate.strip().lower().replace("-", "_")
+    canonical = _QUANT_BACKEND_TOKENS.get(normalized, candidate.strip())
+    if backend is not None and backend != canonical:
+      raise argparse.ArgumentTypeError("--quantize-config backend is given twice with "
+                                       f"different values: {backend!r} and {candidate!r}.")
+    backend = canonical
+
+  for item in items:
+    if not item:
+      continue
+    if "=" in item:
+      key, _, raw_value = item.partition("=")
+      key = key.strip().lower().replace("-", "_")
+      if key == "rank":
+        rank = raw_value.strip()
+        continue
+      if key == "backend":
+        set_backend(raw_value.strip())
+        continue
+      rest.append(item)
+      continue
+    token = item.lower().replace("-", "_")
+    if token in _QUANT_BACKEND_TOKENS:
+      set_backend(_QUANT_BACKEND_TOKENS[token])
+      continue
+    if token in _SVDQ_TOKENS:
+      svdq = True
+      continue
+    rest.append(item)
+
+  if rank is not None and not svdq:
+    raise argparse.ArgumentTypeError("--quantize-config 'rank' is only valid with the SVDQ "
+                                     "alias, e.g. 'SVDQ,rank=32'.")
+  if svdq:
+    if any("=" not in item and ":" not in item for item in rest):
+      raise argparse.ArgumentTypeError(
+        "The SVDQ alias selects the transformer type; do not combine it with another bare "
+        "quantization type.")
+    if any(item.partition("=")[0].strip().lower() == "quant_type" for item in rest):
+      raise argparse.ArgumentTypeError("The SVDQ alias selects the transformer type; do not "
+                                       "combine it with quant_type.")
+    rank = rank or "32"
+    if not rank.isdigit() or int(rank) not in _SVDQ_RANKS:
+      raise argparse.ArgumentTypeError(f"SVDQ rank must be one of {list(_SVDQ_RANKS)}, "
+                                       f"got {rank!r}.")
+    rank = str(int(rank))
+    if backend is not None and backend.lower() not in ("auto", "cache_dit"):
+      raise argparse.ArgumentTypeError("SVDQ quantization runs on backend='cache_dit' only; "
+                                       f"got backend={backend!r}.")
+    precision = "nvfp4" if _native_nvfp4_available() else "int4"
+    rest.insert(0, f"quant_type=svdq_{precision}_r{rank}_dq")
+  if backend is not None:
+    rest.insert(0, f"backend={backend}")
+
+  bare_types = [
+    index for index, item in enumerate(rest) if item and "=" not in item and ":" not in item
+  ]
+  if bare_types and bare_types[0] != 0:
+    rest.insert(0, rest.pop(bare_types[0]))
+  for index, item in enumerate(rest):
     if not item or "=" in item or ":" not in item:
       continue
     component, quant_type = item.split(":", 1)
@@ -544,10 +645,10 @@ def parse_quantize_params(value: str) -> Optional[Dict[str, str]]:
     if index == 0:
       raise argparse.ArgumentTypeError("The first bare quantization entry always selects the "
                                        "transformer type; put text:<type> after it.")
-    items[index] = f"text_encoder={quant_type.strip()}"
+    rest[index] = f"text_encoder={quant_type.strip()}"
   raw = parse_param_pairs(
-    ",".join(items),
-    "--quantize-params",
+    ",".join(rest),
+    "--quantize-config",
     "'float8_per_row,text:float8_wo'",
     allow_empty=False,
     head_key="quant_type",
@@ -568,7 +669,7 @@ COMPILE_PARAM_SPECS: Dict[str, Caster] = {
 def parse_compile_params(value: str) -> Dict[str, Any]:
   """Parse component names followed by compile options.
 
-  :param value: Raw `--compile-params` value, for example `transformer,vae,full_graph=false`.
+  :param value: Raw `--compile-config` value, for example `transformer,vae,full_graph=false`.
   :returns: Raw options plus a `components` list. Omitted components default to transformer.
   """
   components: list[str] = []
@@ -580,7 +681,7 @@ def parse_compile_params(value: str) -> Dict[str, Any]:
     if "=" not in item:
       component = item.lower().replace("-", "_")
       if component not in COMPILE_COMPONENTS:
-        raise argparse.ArgumentTypeError(f"Unknown --compile-params component '{item}'. Expected "
+        raise argparse.ArgumentTypeError(f"Unknown --compile-config component '{item}'. Expected "
                                          f"one of {list(COMPILE_COMPONENTS)}.")
       if component not in components:
         components.append(component)
@@ -588,7 +689,7 @@ def parse_compile_params(value: str) -> Dict[str, Any]:
       options.append(item)
   raw = parse_param_pairs(
     ",".join(options),
-    "--compile-params",
+    "--compile-config",
     "'transformer,vae,full_graph=false'",
   ) or {}
   raw["components"] = components or ["transformer"]
@@ -610,12 +711,12 @@ def resolve_compile_params(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
   for component in components:
     component = str(component).strip().lower().replace("-", "_")
     if component not in COMPILE_COMPONENTS:
-      raise ValueError(f"Unknown --compile-params component '{component}'. Expected one of "
+      raise ValueError(f"Unknown --compile-config component '{component}'. Expected one of "
                        f"{list(COMPILE_COMPONENTS)}.")
     if component not in canonical_components:
       canonical_components.append(component)
   options = {key: value for key, value in raw.items() if key != "components"}
-  resolved = resolve_param_pairs(options, COMPILE_PARAM_SPECS, "--compile-params")
+  resolved = resolve_param_pairs(options, COMPILE_PARAM_SPECS, "--compile-config")
   resolved["components"] = canonical_components or ["transformer"]
   return resolved
 
@@ -674,20 +775,20 @@ SVDQ_OFFLOAD_ONLY_KEYS = frozenset({
 
 
 def parse_offload_params(value: str) -> Dict[str, str]:
-  """Parse `--offload-params 'layerwise,async_transfer=true'`.
+  """Parse `--offload-config 'layerwise,async_transfer=true'`.
 
   :param value: Raw offload value.
   :returns: Raw options with a required `type` mode.
   """
   raw = parse_param_pairs(
     value,
-    "--offload-params",
+    "--offload-config",
     "'layerwise,text=true,async_transfer=true,transfer_buckets=4'",
     allow_empty=False,
     head_key="type",
   )
   if "type" not in raw:
-    raise argparse.ArgumentTypeError("--offload-params needs a mode, e.g. 'layerwise' or "
+    raise argparse.ArgumentTypeError("--offload-config needs a mode, e.g. 'layerwise' or "
                                      "'cpu_offload'.")
   return raw
 
@@ -702,14 +803,14 @@ def resolve_offload_params(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     return {}
   mode_text = raw.get("type")
   if mode_text is None:
-    raise ValueError("--offload-params needs a type, e.g. 'layerwise' or 'cpu_offload'.")
+    raise ValueError("--offload-config needs a type, e.g. 'layerwise' or 'cpu_offload'.")
   mode_key = str(mode_text).strip().lower().replace("-", "_")
   if mode_key not in OFFLOAD_MODE_ALIASES:
-    raise ValueError(f"Unknown --offload-params type '{mode_text}'. Expected one of "
+    raise ValueError(f"Unknown --offload-config type '{mode_text}'. Expected one of "
                      f"{sorted(set(OFFLOAD_MODE_ALIASES))}.")
   mode = OFFLOAD_MODE_ALIASES[mode_key]
   options = {key: value for key, value in raw.items() if key != "type"}
-  resolved = resolve_param_pairs(options, OFFLOAD_PARAM_SPECS, "--offload-params")
+  resolved = resolve_param_pairs(options, OFFLOAD_PARAM_SPECS, "--offload-config")
   selected = set(resolved)
   if mode in ("layerwise", "adaln_host", "adaln_online"):
     invalid = selected & SVDQ_OFFLOAD_ONLY_KEYS
@@ -720,7 +821,7 @@ def resolve_offload_params(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
   else:
     invalid = selected
   if invalid:
-    raise ValueError(f"--offload-params type={mode} does not accept keys {sorted(invalid)}.")
+    raise ValueError(f"--offload-config type={mode} does not accept keys {sorted(invalid)}.")
   resolved["type"] = mode
   return resolved
 
@@ -765,10 +866,10 @@ def resolve_sampling_params(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     normalized_key = key.strip().lower().replace("-", "_")
     normalized_key = SAMPLING_PARAM_ALIASES.get(normalized_key, normalized_key)
     if normalized_key in canonical:
-      raise ValueError(f"--sampling-params key '{normalized_key}' is given twice.")
+      raise ValueError(f"--sampling-config key '{normalized_key}' is given twice.")
     canonical[normalized_key] = value
   values_raw = {key: value for key, value in canonical.items() if key in SAMPLING_PARAM_SPECS}
-  values = resolve_param_pairs(values_raw, SAMPLING_PARAM_SPECS, "--sampling-params")
+  values = resolve_param_pairs(values_raw, SAMPLING_PARAM_SPECS, "--sampling-config")
   extras: Dict[str, Any] = {}
   for key, value in canonical.items():
     if key in SAMPLING_PARAM_SPECS:
@@ -882,7 +983,7 @@ def resolve_calibrator_params(calibrator_type: str, raw: Optional[Dict[str,
   resolved: Dict[str, Any] = {}
   for key, text in raw.items():
     if key not in spec:
-      raise ValueError(f"Unknown --calibrator-params key '{key}' for calibrator "
+      raise ValueError(f"Unknown --calibrator-config key '{key}' for calibrator "
                        f"'{calibrator_type}'. Valid keys: {valid_keys}.")
     field, caster = spec[key]
     resolved[field] = _coerce_calibrator_param(field, caster, text)
@@ -898,7 +999,7 @@ def normalize_calibrator_params(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]
   if not raw:
     return {}
   if "type" not in raw:
-    raise ValueError("--calibrator-params needs a 'type' key.")
+    raise ValueError("--calibrator-config needs a 'type' key.")
   calibrator_type = normalize_calibrator_type(str(raw["type"]))
   if calibrator_type not in CALIBRATOR_PARAM_SPECS:
     raise ValueError(f"Unknown calibrator '{raw['type']}'. Expected one of "

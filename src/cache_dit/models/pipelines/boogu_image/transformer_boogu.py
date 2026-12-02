@@ -134,7 +134,7 @@ def _boogu_local_double_stream_inputs(
       raise ValueError(
         "Boogu-Image context parallelism needs the instruction, image and joint "
         f"sequence lengths to divide evenly across {world} ranks, got "
-        f"{', '.join(uneven)}. Pass `ulysses_anything=true` in `--parallel-params` to shard uneven "
+        f"{', '.join(uneven)}. Pass `ulysses_anything=true` in `--parallel-config` to shard uneven "
         "lengths.")
   inst_start, inst_end = _tensor_split_bounds(l_instruct, world, rank)
   img_start, img_end = _tensor_split_bounds(l_img, world, rank)

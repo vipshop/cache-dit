@@ -235,7 +235,7 @@ class TestCalibratorCLI:
     """Unknown keys fail loudly instead of being silently ignored."""
     args = _cli(["--cache-params", "type=DBCache", "--calibrator-params", "type=svd"])
     args.calibrator_params = {"type": "svd", "bogus": "1"}
-    with pytest.raises(ValueError, match="Unknown --calibrator-params key"):
+    with pytest.raises(ValueError, match="Unknown --calibrator-config key"):
       maybe_postprocess_args(args)
 
   @pytest.mark.parametrize("params", ["type=nope", "type=", "tau=0.9"])
@@ -285,7 +285,7 @@ class TestCalibratorCLI:
 
   def test_calibrator_requires_cache(self):
     """A calibrator without --cache would be a silent no-op, so it fails."""
-    with pytest.raises(ValueError, match="requires --cache-params"):
+    with pytest.raises(ValueError, match="requires --cache-config"):
       _cli(["--calibrator-params", "type=svd"])
 
   def test_config_path_flag_is_removed(self):

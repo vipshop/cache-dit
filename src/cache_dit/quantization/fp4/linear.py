@@ -130,6 +130,25 @@ class NVFP4Linear(nn.Module):
                              requires_grad=False) if bias else None
 
   @classmethod
+  def from_linear_meta(cls, linear: nn.Linear) -> "NVFP4Linear":
+    """Build an empty FP4 module from a float linear without reading its weights.
+
+    :param linear: Float linear whose geometry is copied.
+    :returns: An empty module on the source weight device, suitable for checkpoint loading.
+    """
+
+    if not isinstance(linear, nn.Linear):
+      raise TypeError(f"NVFP4Linear.from_linear_meta expects nn.Linear, got {type(linear)}.")
+    module = cls(
+      in_features=linear.in_features,
+      out_features=linear.out_features,
+      bias=linear.bias is not None,
+      device=linear.weight.device,
+    )
+    module._is_inner_quantized = True
+    return module
+
+  @classmethod
   def from_linear(
     cls,
     linear: nn.Linear,

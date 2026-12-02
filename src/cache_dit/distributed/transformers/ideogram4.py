@@ -152,7 +152,7 @@ class Ideogram4ContextParallelismPlanner(ContextParallelismPlanner):
       raise NotImplementedError(
         "Ideogram-4 context parallelism does not support Ring attention: the segment mask is "
         "always passed to attention, and Ring needs `return_lse`, which the native backend "
-        "rejects together with a mask. Use Ulysses (`--parallel-params ulysses=N`) instead.")
+        "rejects together with a mask. Use Ulysses (`--parallel-config ulysses=N`) instead.")
     if parallelism_config.ulysses_anything:
       raise NotImplementedError(
         "Ideogram-4 context parallelism does not support `ulysses_anything=true`: the "
@@ -164,7 +164,7 @@ class Ideogram4ContextParallelismPlanner(ContextParallelismPlanner):
     if backend not in (None, "native", "_sdpa_cudnn"):
       raise NotImplementedError(
         f"Ideogram-4 context parallelism requires a mask-capable native backend, got {backend!r}."
-        " Use `--attn-params type=native`.")
+        " Use `--attn-config type=native`.")
 
     _patch_attention_processor_for_cp()
 

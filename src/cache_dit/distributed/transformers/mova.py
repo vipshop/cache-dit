@@ -105,8 +105,8 @@ class MOVAContextParallelismPlanner(ContextParallelismPlanner):
       raise ValueError(
         f"The active attention backend ({backend.value}) does not implement context parallelism; "
         "cache-dit would silently drop the CP config and every rank would attend only its own "
-        "shard. Use `--attn-params type=native` (or another CP-capable backend) with "
-        "`--parallel-params ulysses=N`.")
+        "shard. Use `--attn-config type=native` (or another CP-capable backend) with "
+        "`--parallel-config ulysses=N`.")
 
     blocks = transformer.blocks
     last_index = len(blocks) - 1

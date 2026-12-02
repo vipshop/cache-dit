@@ -49,7 +49,7 @@ def _ph3_image_post_init(upsampler_dir: Optional[str], model_path: str):
 
   The pipeline ships a Qwen3.5 prompt upsampler as one of its six top-level blocks. Benchmarking
   pops it: the upsampler rewrites the prompt (a different input distribution), dominates the measured
-  latency and cannot be parallelised (`text=true` in `--parallel-params` only covers
+  latency and cannot be parallelised (`text=true` in `--parallel-config` only covers
   `text_encoder`). Production keeps it, and `upsampler_dir` then names the repository (or a
   directory with `prompt_upsampler/` and
   `prompt_upsampler_processor/` subfolders) its weights come from.
@@ -74,7 +74,7 @@ def _ph3_image_post_init(upsampler_dir: Optional[str], model_path: str):
     raise ValueError(
       "--prompt-enhancer keeps an 18.8 GiB upsampler resident, and a model is built before the "
       "process group exists, so under torchrun every rank would load its own copy and no "
-      "`--parallel-params` option covers it. Expand the prompt on one GPU first (or run single-card), "
+      "`--parallel-config` option covers it. Expand the prompt on one GPU first (or run single-card), "
       "pass the result as `--prompt`, and drop the flag.")
 
   same_dir = (upsampler_dir is not None
@@ -146,7 +146,7 @@ def _ph3_image_bounded(value: int, bound: int, name: str) -> int:
 def _ph3_image_steps_mask(args: argparse.Namespace) -> Optional[List[int]]:
   """Resolve the computation mask of an eight-step P-H3-Image run.
 
-  :param args: CLI arguments with `steps_mask` / `scm` in `--cache-params`.
+  :param args: CLI arguments with `steps_mask` / `scm` in `--cache-config`.
   :returns: One flag per step (`1` compute, `0` reuse), or None for threshold-driven caching.
   """
   if not args.cache:

@@ -1,6 +1,6 @@
 ---
 name: cache-dit-quantization
-description: 'Use when choosing, using, extending, or debugging Cache-DiT quantization: TorchAO online quantization (fp8/int8/int4/nvfp4), cache-dit native online FP8 (E4M3 quantize + CuTe GEMM), SVDQuant W4A4 PTQ (calibration + checkpoint) and DQ (no calibration), QuantizeConfig / backend selection / regional quantize / precision plan / per_tensor_fallback, per-layer accuracy observers, the SVDQ converter CLI, and the user docs in docs/user_guide/QUANTIZATION.md.'
+description: 'Use when choosing, using, extending, or debugging Cache-DiT quantization: TorchAO FP8/INT8/INT4/NVFP4, cache-dit native FP8/NVFP4, SVDQuant PTQ/DQ, QuantizeConfig / backend selection / regional quantize / precision plan / per_tensor_fallback, per-layer accuracy observers, and the cache-dit-convert quantized-pipeline serialization/reload workflow. User docs: docs/user_guide/QUANTIZATION.md.'
 argument-hint: 'Describe the target model and GPU, the quantization type or backend, the accuracy/memory/latency goal, and whether serialization, observers, or a new backend is involved.'
 user-invocable: true
 ---
@@ -29,8 +29,9 @@ user-invocable: true
 | `src/cache_dit/quantization/fp8/` | cache-dit 自有 online FP8：`quantize.py`（regional/exclude/precision plan/observer）、`linear.py`（`CacheDitFP8Linear`、权重离线量化） |
 | `src/cache_dit/quantization/svdquant/` | SVDQuant：`ptq.py`（校准 + 序列化 + load）、`quantizer.py`（DQ/PTQ 量化数学）、`linear.py`/`fused.py`（运行模块）、`packing.py`/`lowrank.py`/`passes.py`/`dtensor.py` |
 | `src/cache_dit/quantization/observers.py` | 逐层精度观察器（默认关闭） |
-| `src/cache_dit/quantization/converter.py` | 独立转换 CLI（`cache-dit-convert`，只支持 SVDQ `_dq`） |
-| `src/cache_dit/cli/quantize.py` | CLI 参数与 `maybe_quantize_transformer`（`--quantize-params` / `--svdq-params` → `QuantizeConfig`） |
+| `src/cache_dit/quantization/serialization.py` | TorchAO/native/SVDQ 的 component/pipeline manifest、权重与 tensor state 序列化/恢复 |
+| `src/cache_dit/quantization/converter.py` | 独立完整 pipeline 转换 CLI（`cache-dit-convert`，TorchAO FP8/NVFP4、native FP8/NVFP4、SVDQ `_dq`） |
+| `src/cache_dit/cli/quantize.py` | CLI 参数与 `maybe_quantize_transformer`（`--quantize-config` / `--svdq-config` → `QuantizeConfig`） |
 | `docs/user_guide/QUANTIZATION.md` | 用户文档：类型总表、各路径示例、observer 与 converter |
 | `tests/quantization/` | 配置、observer、torchao、SVDQ（ptq/dq/quantizer/compile/padding/imports/offload）测试 |
 
@@ -39,7 +40,7 @@ user-invocable: true
 三条互不相干的路径，**不要混用**：
 
 - **TorchAO online quantization**（`quant_type` 直接是 torchao 类型）：`float8_per_row`（推荐）、`float8_per_tensor`、`float8_per_block`、`float8_weight_only`、`int8_per_row`、`int8_per_tensor`、`int8_weight_only`、`int4_weight_only`、`nvfp4`、`nvfp4_weight_only`。
-- **cache-dit native online FP8**（`backend="cache_dit"` + 三种 `float8_*`）：自有 E4M3 量化与 CuTe GEMM；`per_row` = 激活 per-token + 权重 per-output-channel，`per_block` = 激活 `(1,128)` + 权重 `(128,128)` 且逐 K block 重标定。无 torchao runtime 依赖，不支持 TP/DTensor 或 FP8 序列化；`per_tensor_fallback` 对该后端无效。
+- **cache-dit native FP8 / NVFP4**（`backend="cache_dit"` + 三种 `float8_*` 或 `nvfp4`）：自有量化与 CuTe GEMM；`per_row` = 激活 per-token + 权重 per-output-channel，`per_block` = 激活 `(1,128)` + 权重 `(128,128)` 且逐 K block 重标定。无 torchao runtime 依赖，不支持 TP/DTensor；可用 converter 保存完整 pipeline checkpoint，重载后也不可再 TP。`per_tensor_fallback` 对该后端无效。
 - **SVDQuant W4A4 / W8A8 / W4A8 / W1A4 / W2A4 / W3A4**（`svdq_{int4,nvfp4,fp8,w4a8,w1a4,w2a4,w3a4}_r{rank}[_dq]`，A8 格式 rank 为 32/64/128，W1/W2A4 为 0/32/64/128/256/512）：有 `_dq` 后缀是 DQ（无校准），无后缀是 PTQ（需要校准）。七者共用 `{quant_type}.safetensors + quant_config.json` 与 `cache_dit.load`；manifest 的 `precision` 决定运行时模块与解包路径，不能混用。W4A8 是 E4M3 激活 + packed E2M1 残差权重；W1/2/3A4 是 E2M1 激活 + 1/2/3-bit packed 残差权重，持久 checkpoint 保持低位宽，forward 用单层瞬时 E2M1 workspace 与 producer 双流并行，再走 W4A4。W1/W2 默认 `packed_a4_stages=3`，在 per-16 FP8 scale 之外增加 2-bit E2M1 exponent（`wmicroscales`）；`packed_a4_inner_group` 默认 4，可显式设 2 让每 2 个 K 元素共享 exponent（W1/W2 三阶段限定，micro 行宽翻倍）。显式 stages=2 回到标准 NVFP4，W3 固定 stages=2/inner_group=4。FLUX 实测 W2 r32+g2 可正常出图（约 5.15GiB/6.78s），但 W1 r32/r64+g2 仍无效。FLUX 实测 rank512 的 LoRA 占 23.2%，W2r512s3 总权重约 9.27GiB 高于 W4A4r32 6.53GiB，只承诺质量救援，不作为省显存配置。唯一公共模块级量化入口是 `wNaN.py::quantize_svdq_wNaN`，加载入口为 `load_svdq`；A4/A8 共用的 PTQ/DQ/checkpoint 家族实现是 `wNaN.py::_quantize_svdq_wNaN`。单层量化器均为私有语义函数：`wNa4.py` 提供 `_quantize_svdq_w1a4/_w2a4/_w3a4/_wNa4`，`wNa8.py` 提供 `_quantize_svdq_w8a8/_w4a8`；A4/A8 注册表统一返回 `(module, config) -> module` 处理器，INT4/NVFP4 由 `wNa4.py::_quantize_svdq_w4a4` 在同一函数内按 config 选择 DQ/PTQ，通用入口不再特判调用约定，也不包含格式量化逻辑；`partial` 仅存在于各格式注册表，用于把私有单层量化器绑定成模块处理器。`wNa4.py` 含 W4A4/W1A4/W2A4/W3A4，`wNa8.py` 含 W8A8/W4A8，`linear.py` 仅为所有 SVDQ Linear 的公共 facade；W8A8 明确拒绝 INT8 源权重。
 
 门槛与依赖（细节与最新版本要求见 `QUANTIZATION.md` 的 Overview）：
@@ -64,7 +65,7 @@ from cache_dit import QuantizeConfig, QuantizationObserverConfig
 
 cache_dit.enable_cache(pipe, quantize_config=QuantizeConfig(quant_type="float8_per_row"))
 quantized = cache_dit.quantize(module, quantize_config)      # 底层入口
-restored = cache_dit.load(module, "path/to/checkpoint")      # 仅 CACHE_DIT（SVDQ）支持
+restored = cache_dit.load(module, "path/to/cache_dit_quant/component")  # 带 component_manifest 的所有格式；旧 SVDQ file/dir 也支持
 ```
 
 `QuantizeConfig` 主要字段：
@@ -85,14 +86,18 @@ restored = cache_dit.load(module, "path/to/checkpoint")      # 仅 CACHE_DIT（S
 | `observer` | `QuantizationObserverConfig`，默认 `None` = 关闭 |
 | `verbose` | 打印逐层量化信息 |
 
-CLI：`--quantize-params "k=v,k=v"`（`quant_type`（省略时默认 `float8_per_row`）、`backend torchao|cache_dit`（省略 = AUTO）、`regional_quantize`、`per_tensor_fallback`、`exclude_layers=a+b`、`text_encoder=<type>|true`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`、`mxfp4_quantize_device`；除 `text_encoder` 外的任意键都会开启 transformer 量化，`text_encoder` 单独出现时只量化文本编码器）/ `--svdq-params "k=v,k=v"`（键 = `svdq_kwargs` 字段，仅 `svdq_*` 类型；layerwise 键不写则继承 `--layerwise-*`）。`--quantize` 开关、类型快捷开关、`--quantize-type`、`--quantize-backend` 等逐项 flag 已移除。转换独立模型用 `cache-dit-convert --svdq-params`（§5.4）。
+CLI：`--quantize-config "k=v,k=v"`（`quant_type`（省略时默认 `float8_per_row`）、`backend torchao|cache_dit`（省略 = AUTO）、`regional_quantize`、`per_tensor_fallback`、`exclude_layers=a+b`、`text_encoder=<type>|true`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`、`mxfp4_quantize_device`；除 `text_encoder` 外的任意键都会开启 transformer 量化，`text_encoder` 单独出现时只量化文本编码器）/ `--svdq-config "k=v,k=v"`（键 = `svdq_kwargs` 字段，仅 `svdq_*` 类型；layerwise 键不写则继承 `--layerwise-*`）。`--quantize` 开关、类型快捷开关、`--quantize-type`、`--quantize-backend` 等逐项 flag 已移除。转换独立模型用 `cache-dit-convert --svdq-config`（§5.4）。
+
+常用别名：`float8` / `fp8` = `float8_per_row`；追加 `torchao` 或 `cache_dit` 选后端（`float8,cache_dit`、`nvfp4,cache_dit`）；`SVDQ,rank=32` 在 sm120 展开为 `svdq_nvfp4_r32_dq`，否则 `svdq_int4_r32_dq`；`text:float8_wo` = `float8_weight_only`。
 
 ## 4. TorchAO online 路径
 
 - 入口：`quantize_ao()` + `QuantizeAOContext`（`torchao/quantize_ao.py`），负责 quant_type → AO config、`filter_fn`/fallback 过滤、模块替换。
 - `int8/int4/nvfp4` 的 kernel 由 mslk 提供（torchao 侧依赖，本仓不 import）；`nvfp4` 固定 `use_triton_kernel=True`、`use_dynamic_per_tensor_scale=True`，与 `svdq_nvfp4_*` 是两条不同实现，精度/性能结论不能互相套用。
 - `per_tensor_fallback` 只对 fp8 生效（int8 未实现回退）；TP 下 `RowwiseParallel` 层常需要它。
-- 只支持 online quantization，**没有** TorchAO 的序列化/加载路径：`cache_dit.load()` 遇到非 CACHE_DIT backend 会直接 `ValueError`。
+- 可直接 online quantize，也可通过 `cache-dit-convert` 序列化 FP8（per_row/per_tensor/per_block/weight_only）与 NVFP4（动态/weight_only）。TorchAO INT8/INT4 不可走该 checkpoint 工作流。
+- 保存用 TorchAO tensor-subclass flatten/unflatten；加载 component dir 时恢复真实 tensor subclass。TorchAO 0.18 的 allowlist 缺 `PerBlock`，loader 必须注册官方 `torchao.quantization.PerBlock`，不能自造替代类。
+- `cache_dit.load(module, component_dir)` 只认带 `component_manifest.json` 的通用组件目录；单个旧 SVDQ 文件/目录仍走原入口。不要对 `QuantizeConfig(backend=TORCHAO)` 调 `load()`。
 
 ## 5. SVDQuant W4A4 / W8A8：PTQ 与 DQ
 
@@ -124,7 +129,11 @@ CLI：`--quantize-params "k=v,k=v"`（`quant_type`（省略时默认 `float8_per
 
 ### 5.4 converter CLI
 
-`cache-dit-convert`（或 `python3 -m cache_dit.quantization.converter`）一步完成"加载 float pipeline → SVDQ DQ → 落盘"，**只支持 `_dq`**，无需校准数据；参数与示例见 `QUANTIZATION.md` 的 "SVDQ Converter CLI"。
+`cache-dit-convert`（或 `python3 -m cache_dit.convert`）一步完成"加载 float pipeline → 量化 transformer(s) / 可选主 text encoder → 保存完整 pipeline"。SVDQ 仍只支持 `_dq`，无需校准数据；PTQ 走 Python 校准流程。参数与示例见 `QUANTIZATION.md` 的 "Quantized Pipeline Converter CLI"。重载直接 `cache_dit.generate/serve <save_dir>`，不可再次传 `--quantize-config`。
+
+- 独立 `--save-dir`：先预检磁盘，再完整复制源目录；逐字节校验后只删除已量化组件的旧模型权重和分片索引。空间不足时复制前退出并提示原地命令。
+- 原地 `--save-dir MODEL_DIR`：不复制、不删除、不改写源文件，只新增 `cache_dit_quant/` 与根 `quant_manifest.json`；原浮点权重保留，总磁盘占用增加。
+- 两种模式都把量化 config、manifest 和权重写到 `cache_dit_quant/<component>/`。`source_model` 只用于模型选择与溯源；搬迁后不读取原源目录或 Hub 权重。
 
 ## 6. 逐层精度观察器（默认关闭）
 
@@ -142,7 +151,7 @@ CLI：`--quantize-params "k=v,k=v"`（`quant_type`（省略时默认 `float8_per
 
 ## 7. 接入新量化后端 / 新 PTQ 工作流：设计原则
 
-`torchao`（online，无序列化）与 `svdquant`（PTQ + 序列化 + DQ）是两个不同形态的参照，**按形态选参照，不要机械照搬**。
+`torchao`（tensor-subclass checkpoint）、cache-dit native（packed buffer checkpoint）与 `svdquant`（PTQ/DQ 原生 checkpoint + base weights）共用完整 pipeline manifest，但底层格式不同，**按格式选参照，不要机械照搬或混用 loader**。
 
 1. **公共 API 对称**：`quantize` / `load` / `QuantizeConfig` 同一层；有 save 就必须有对等的 load。
 2. **后端参数集中校验**：新增字段优先进 `svdq_kwargs` 式的作用域字典（配 `_resolve_*` 校验），不要往顶层堆字段。
@@ -194,6 +203,9 @@ CLI：`--quantize-params "k=v,k=v"`（`quant_type`（省略时默认 `float8_per
 | `test_svdquant_compile.py` | 量化 + `torch.compile` 组合 |
 | `test_svdquant_imports.py` | 扩展缺失时的 import/错误路径 |
 | `test_layerwise_offload.py` | layerwise offload 交互 |
+| `test_serialization.py` | TorchAO/native/SVDQ 组件与完整 pipeline 往返、meta materialization、RoPE 属性、坏 manifest |
+| `test_convert_cli.py` | convert 参数、完整 pipeline 落盘与非法组合 |
+| `test_quantized_pipeline_cli.py` | generate/serve/Ray 的量化目录选择、恢复与重复量化/TP/LoRA 等守卫 |
 | `_svdq_test_utils.py` / `_svdq_tp_save_load_worker.py` | 共享测试工具；TP 保存/加载用的子进程 worker |
 
 要求：
@@ -206,7 +218,7 @@ CLI：`--quantize-params "k=v,k=v"`（`quant_type`（省略时默认 `float8_per
 ## 11. 常见坑
 
 1. **`QuantizeConfig` 与旧 kwargs 混用**：同时传 `quantize_config` 和 kwargs 时 kwargs 被忽略（只 warn），会被误当成生效。
-2. **`load` 只支持 CACHE_DIT/SVDQ**：TorchAO 量化没有序列化产物，离线交付只能用 SVDQ PTQ。
+2. **通用 `load` 的目录层级**：TorchAO/native/SVDQ 都可用 `cache_dit.load(module, cache_dit_quant/<component>)`；不要把完整 pipeline 根目录传给单组件 `load`，完整目录交给 generate/serve。TorchAO INT8/INT4、MXFP4 与 few-shot 仍不可离线转换。
 3. **`per_tensor_fallback` 只管 fp8**，且默认开启；关掉后排并行层可能直接报布局错误。
 4. **int4/nvfp4 对分布式不友好**，CP/TP 组合先降到 float8 验证框架再谈低比特；float8 里再避开 `float8_per_block`（distributed 暂不支持）。
 5. **`few_shot` 的 forward 计数是累积的**，同一模块多次 pipeline 调用会提前触发物化。

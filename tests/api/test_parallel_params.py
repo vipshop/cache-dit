@@ -1,4 +1,4 @@
-"""CLI coverage for `--parallel-params`."""
+"""CLI coverage for `--parallel-config`."""
 
 import pytest
 
@@ -117,9 +117,9 @@ def test_syntax_errors_are_rejected_by_argparse(text, message, capsys) -> None:
 @pytest.mark.parametrize("text, message", [
   ("ulysses=0", "expects an integer >= 1"),
   ("ulysses=2,uaa=true,ulysses_anything=false", "is given twice"),
-  ("nope=1", "Unknown --parallel-params keys"),
-  ("rotate=diag", "Invalid --parallel-params 'ring_rotate_method=diag'"),
-  ("vae=maybe", "Invalid --parallel-params 'vae=maybe'"),
+  ("nope=1", "Unknown --parallel-config keys"),
+  ("rotate=diag", "Invalid --parallel-config 'ring_rotate_method=diag'"),
+  ("vae=maybe", "Invalid --parallel-config 'vae=maybe'"),
 ])
 def test_bad_values_are_rejected(text, message) -> None:
   with pytest.raises(ValueError, match=message):

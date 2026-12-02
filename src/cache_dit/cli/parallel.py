@@ -1,4 +1,4 @@
-"""`--parallel-params` resolution, extra parallel modules and distributed lifecycle."""
+"""`--parallel-config` resolution, extra parallel modules and distributed lifecycle."""
 
 import os
 from typing import List, Optional, Tuple
@@ -17,7 +17,7 @@ logger = init_logger(__name__)
 
 
 def _resolve_cli_parallelism(args) -> None:
-  """Resolve `--parallel-params` into the plain attributes the pipeline code reads.
+  """Resolve `--parallel-config` into the plain attributes the pipeline code reads.
 
   `parallel_type` names the active axes as the former `--parallel` values did (`ulysses`, `tp`,
   `ring`, `usp`, `ulysses_tp`, `ring_tp`, `usp_tp`), so the readers of `args.parallel_type` and
@@ -30,7 +30,7 @@ def _resolve_cli_parallelism(args) -> None:
   args.parallel_type, args.parallel_axes, fields = resolve_parallel_params(args.parallel_params)
   if args.parallel_params is not None and args.parallel_type is None and any(
       axis in fields for axis in ("ulysses", "ring", "tp")):
-    logger.warning("--parallel-params only has degrees of 1, so parallelism is not enabled; "
+    logger.warning("--parallel-config only has degrees of 1, so parallelism is not enabled; "
                    "raise a degree, e.g. 'ulysses=2'.")
   args.parallel_vae = bool(fields.get("vae", False))
   args.parallel_text_encoder = bool(fields.get("text", False))
@@ -49,7 +49,7 @@ def _resolve_cli_parallelism(args) -> None:
         "ring"] * args.parallel_degrees["tp"]
       if product != int(world_size):
         raise ValueError(
-          f"--parallel-params degrees (ulysses={args.parallel_degrees['ulysses']},"
+          f"--parallel-config degrees (ulysses={args.parallel_degrees['ulysses']},"
           f"ring={args.parallel_degrees['ring']},tp={args.parallel_degrees['tp']}) multiply to "
           f"{product}, which must equal the world size {world_size}.")
 
@@ -94,7 +94,7 @@ def prepare_extra_parallel_modules(
     if text_encoder is not None:
       extra_parallel_modules.append(text_encoder)
     else:
-      logger.warning("`text=true` in `--parallel-params` was requested but no text encoder found "
+      logger.warning("`text=true` in `--parallel-config` was requested but no text encoder found "
                      "in the pipeline.")
 
   if args.parallel_vae:
@@ -103,14 +103,14 @@ def prepare_extra_parallel_modules(
     if hasattr(pipe, "vae"):
       extra_parallel_modules.append(getattr(pipe, "vae"))
     else:
-      logger.warning("`vae=true` in `--parallel-params` was requested but no VAE found in the "
+      logger.warning("`vae=true` in `--parallel-config` was requested but no VAE found in the "
                      "pipeline.")
 
   if args.parallel_controlnet:
     if hasattr(pipe, "controlnet"):
       extra_parallel_modules.append(getattr(pipe, "controlnet"))
     else:
-      logger.warning("`controlnet=true` in `--parallel-params` was requested but no ControlNet "
+      logger.warning("`controlnet=true` in `--parallel-config` was requested but no ControlNet "
                      "found in the pipeline.")
 
   return extra_parallel_modules

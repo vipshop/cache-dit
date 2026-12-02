@@ -112,14 +112,14 @@ def _set_attn_backend_impl(
                          f"Got unsupported backend: {attention_backend}.")
       if not _set_backend_locally(module, resolved_cache_dit_backend):
         logger.warning(
-          "--attn-params was provided but module does not expose local attention backend "
+          "--attn-config was provided but module does not expose local attention backend "
           f"state: {module.__class__.__name__}.")
         return
       logger.info("Set local cache-dit attention backend to "
                   f"<{resolved_cache_dit_backend}> for module: {module.__class__.__name__}.")
       return
 
-    logger.warning("--attn-params was provided but module does not support set_attention_backend: "
+    logger.warning("--attn-config was provided but module does not support set_attention_backend: "
                    f"{module.__class__.__name__}.")
 
   def _apply() -> None:

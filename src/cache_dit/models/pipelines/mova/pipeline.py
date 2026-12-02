@@ -48,7 +48,7 @@ def _prompt_clean(text: str) -> str:
   """Normalize a prompt the way the released pipeline does.
 
   `ftfy` is imported here, not at module scope: it only ships in the `[dev]` extra, and the MOVAPipeline
-  import chain is reached by `--cache-params` on any installation, so a top-level import would break a plain
+  import chain is reached by `--cache-config` on any installation, so a top-level import would break a plain
   `pip install cache_dit` for every user.
 
   :param text: Raw prompt.
@@ -175,7 +175,7 @@ class MOVAPipeline(DiffusionPipeline):
   def vae(self) -> AutoencoderKLWan:
     """The **video** VAE, under the diffusers component name.
 
-    Everything outside the pipeline (`--parallel-params vae=true`, `--compile-vae`, `--vae-tiling`,
+    Everything outside the pipeline (`--parallel-config vae=true`, `--compile-vae`, `--vae-tiling`,
     and ``from_pretrained(vae=...)`` above) addresses the VAE as ``pipe.vae``. Without this alias
     those flags log "no VAE found" and silently do nothing on MOVA.
 
@@ -183,7 +183,7 @@ class MOVAPipeline(DiffusionPipeline):
     registration in `cache_dit.distributed.autoencoders.planners`, so it can only decode on a single
     rank (or be replicated) — aliasing it here would advertise parallelism that does not exist.
 
-    Note that `--parallel-params vae=true` still fails on MOVA, but it now fails *inside* the
+    Note that `--parallel-config vae=true` still fails on MOVA, but it now fails *inside* the
     shared `AutoencoderKLWanDataParallelismPlanner`: its patched `tiled_decode` relays p2p messages
     in an order that leaves the second rank reading a stale buffer (`recv_shape` returns garbage
     integers).
@@ -237,7 +237,7 @@ class MOVAPipeline(DiffusionPipeline):
       import logging
 
       logging.getLogger(__name__).warning(
-        "Ignoring quantization_config: quantize MOVA through cache-dit's `--quantize-params` so "
+        "Ignoring quantization_config: quantize MOVA through cache-dit's `--quantize-config` so "
         "the fused blocks are discovered.")
     if device_map is not None:
       raise NotImplementedError(

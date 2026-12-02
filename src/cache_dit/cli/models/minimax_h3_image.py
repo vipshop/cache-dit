@@ -54,7 +54,7 @@ def _minimax_h3_image_quantize_exclusions(args: argparse.Namespace) -> None:
   """Install the MiniMax-H3-Image default quantization exclusions on ``args``.
 
   `token_refiner` is deliberately kept: it only sees the text stream and is a small share of the
-  weights. Pass `--quantize-params exclude_layers` with `token_refiner` appended to trade speed for
+  weights. Pass `--quantize-config exclude_layers` with `token_refiner` appended to trade speed for
   accuracy if a checkpoint turns out to be sensitive there.
 
   :param args: CLI arguments, updated in place when the user did not pass the flag.
@@ -79,7 +79,7 @@ def _minimax_h3_image_quantize_exclusions(args: argparse.Namespace) -> None:
 def _minimax_h3_image_steps_mask(args: argparse.Namespace) -> Optional[List[int]]:
   """Resolve the fixed 6-step computation mask of a MiniMax-H3-Image run.
 
-  :param args: CLI arguments with `steps_mask` / `scm` in `--cache-params`.
+  :param args: CLI arguments with `steps_mask` / `scm` in `--cache-config`.
   :returns: One flag per step (`1` compute, `0` reuse), or None for threshold-driven caching.
   """
   if not args.cache:
@@ -114,7 +114,7 @@ def _minimax_h3_image_cache_config(
   steps to the widest sigma jumps of the grid (0.75 -> 0.53 -> 0.23 -> 0), which are exactly the
   ones that have to be recomputed.
 
-  A `--cache-params steps_mask=true,scm=...` run switches to
+  A `--cache-config steps_mask=true,scm=...` run switches to
   `steps_computation_policy="static"`, and the static policy caches every masked step
   unconditionally, so `mc` and `mcc` do not apply to it.
 
@@ -228,7 +228,7 @@ def _minimax_h3_image_init_config(
 
   The 62 GiB transformer and the 63 GiB Qwen3-VL conditioner do not fit on one 72 GiB device
   together, so every single-GPU run needs one of cache-dit's streaming switches, or
-  `--parallel-params tp=N` / `ulysses=N` across several devices. `--adaln-online` is the one to
+  `--parallel-config tp=N` / `ulysses=N` across several devices. `--adaln-online` is the one to
   use: the AdaLN tables are a pure function of the fixed 6-step grid, so they are memoized once (a
   few MiB) and the 24 GiB of projections are parked on the host instead of being streamed on every
   step — that removes ~3 s per step and is bit-exact. `--adaln-host-residency` streams the same

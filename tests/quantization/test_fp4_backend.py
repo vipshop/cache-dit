@@ -272,10 +272,10 @@ def test_native_fp4_rejects_a_selection_with_no_supported_linears() -> None:
 
 
 @requires_native_fp4
-def test_native_fp4_load_is_rejected() -> None:
+def test_native_fp4_config_only_load_is_rejected() -> None:
   module = nn.Linear(256, 128).cuda().to(torch.bfloat16)
   config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4")
-  with pytest.raises(ValueError, match="online-only"):
+  with pytest.raises(ValueError, match="QuantizeConfig loading only supports SVDQuant"):
     load(module, config)
 
 

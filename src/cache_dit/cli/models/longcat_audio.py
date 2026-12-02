@@ -17,7 +17,7 @@ def longcat_audio_dit_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
   `audio_duration_s` goes through `extra_input_kwargs`: there is no dedicated input field for it.
   10 s is the reference load used for the acceptance numbers (117 latent frames, well under the
   30 s cap the pipeline hardcodes). Note that 117 is odd: context parallelism over two ranks needs
-  `--parallel-params 'ulysses=2,ulysses_anything=true'`, or a duration whose frame count is even
+  `--parallel-config 'ulysses=2,ulysses_anything=true'`, or a duration whose frame count is even
   (5 s = 58, 6 s = 70).
 
   :param args: CLI arguments.

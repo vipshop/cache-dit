@@ -15,7 +15,7 @@ from ..summary import strify as summary_strify
 
 logger = init_logger(__name__)
 
-# Default of the `rdt` key in `--cache-params`. Model-specific cache presets treat "the flag still holds
+# Default of the `rdt` key in `--cache-config`. Model-specific cache presets treat "the flag still holds
 # this value" as "the user did not touch it", so the literal has to live in one place.
 DEFAULT_RESIDUAL_DIFF_THRESHOLD = 0.12
 
@@ -120,7 +120,7 @@ def strify(args, pipe_or_stats):
     base_str += "_ADALN"  # AdaLN tables streamed, transformer resident
   if args.attn is not None:
     base_str += f"_{args.attn.strip('_')}"
-  # Fixed order so the filename does not depend on the order of the --attn-params keys.
+  # Fixed order so the filename does not depend on the order of the --attn-config keys.
   attn_fields = getattr(args, "attn_fields", None) or {}
   if attn_fields.get("hybrid_n_early") is not None:
     base_str += f"_hybrid_n_early_{attn_fields['hybrid_n_early']}"

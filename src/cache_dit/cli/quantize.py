@@ -1,4 +1,4 @@
-"""`--quantize-params` / `--svdq-params` resolution and quantization application."""
+"""`--quantize-config` / `--svdq-config` resolution and quantization application."""
 
 from typing import Any, Dict, List, Optional
 
@@ -39,12 +39,12 @@ __all__ = ["maybe_finalize_deferred_svdq_pipe_move"]
 
 
 def parse_quant_communicate_params(value: str) -> Optional[Dict[str, str]]:
-  """Parse `--quant-communicate-params "k=v,k=v"` into raw options.
+  """Parse `--quant-communicate-config "k=v,k=v"` into raw options.
 
   :param value: Raw argument value.
   :returns: Raw string options, or None for an empty value.
   """
-  return parse_param_pairs(value, "--quant-communicate-params", "'bits=6,quant_type=per_group_32'")
+  return parse_param_pairs(value, "--quant-communicate-config", "'bits=6,quant_type=per_group_32'")
 
 
 def _base_svdq_kwargs(args) -> Dict[str, Any]:
@@ -98,28 +98,65 @@ def _derive_cli_svdq_kwargs(kwargs: Dict[str, Any], args, explicit: set) -> None
 
 
 def _resolve_cli_quantization(args) -> None:
-  """Resolve `--quantize-params` / `--svdq-params` into `args`.
+  """Resolve `--quantize-config` / `--svdq-config` into `args`.
 
-  Any `--quantize-params` key other than `text_encoder` turns on transformer quantization, so
+  Any `--quantize-config` key other than `text_encoder` turns on transformer quantization, so
   `args.quantize` is derived here. `args.quantize_fields` and `args.svdq_kwargs` hold the
   resolved options and are what the quantization helpers read; `quantize_type` and
   `quantize_exclude_layers` are also exposed as plain attributes because models set them
   programmatically.
   """
 
+  from ..quantization.serialization import detect_quantized_pipeline
+
+  model_path = getattr(args, "model_path", None)
+  manifest = detect_quantized_pipeline(model_path) if model_path else None
+  args.quantized_pipeline_manifest = manifest
+  args.quantized_svdq_overrides = {}
+  if manifest is not None:
+    if args.quantize_params is not None:
+      raise ValueError("A quantized pipeline checkpoint already contains quantized weights; "
+                       "--quantize-config cannot be applied again.")
+    entries = list(manifest["components"].values())
+    has_svdq = any(entry.get("serialization") == "svdq" for entry in entries)
+    has_native = any(
+      entry.get("serialization") in {"native_fp8", "native_fp4"} for entry in entries)
+    raw_svdq = args.svdq_params or {}
+    if raw_svdq and not has_svdq:
+      raise ValueError("--svdq-config requires a checkpoint containing an SVDQ component.")
+    resolved_svdq = resolve_param_pairs(raw_svdq, SVDQ_PARAM_SPECS, "--svdq-config")
+    unsupported = set(resolved_svdq) - {"runtime_kernel", "lora_layout"}
+    if unsupported:
+      raise ValueError("Only runtime_kernel and lora_layout may override a serialized SVDQ "
+                       f"checkpoint; got {sorted(unsupported)}.")
+    args.quantized_svdq_overrides = resolved_svdq
+    if getattr(args, "offload_type", None) == "svdq":
+      if not has_svdq:
+        raise ValueError("--offload-config type=svdq requires an SVDQ checkpoint.")
+      args.module_layerwise_cpu_offload = True
+    if has_native and (getattr(args, "parallel_degrees", {}) or {}).get("tp", 1) > 1:
+      raise ValueError("Native FP8/FP4 checkpoints cannot be tensor-parallelized after loading; "
+                       "use Ulysses/Ring parallelism instead.")
+    args.quantize = False
+    args.quantize_type = None
+    args.quantize_exclude_layers = None
+    args.quantize_fields = {}
+    args.svdq_kwargs = None
+    return
+
   args.quantize_params = normalize_quantize_params(args.quantize_params)
-  fields = resolve_param_pairs(args.quantize_params, QUANTIZE_PARAM_SPECS, "--quantize-params")
+  fields = resolve_param_pairs(args.quantize_params, QUANTIZE_PARAM_SPECS, "--quantize-config")
 
   # `text_encoder` on its own only quantizes the text encoder.
   args.quantize = bool(set(fields) - {"text_encoder"})
   args.quantize_type = (fields.get("quant_type") or "float8_per_row") if args.quantize else None
   if fields.get("text_encoder") is True:
     if args.quantize_type is None:
-      raise ValueError("--quantize-params 'text_encoder=true' needs a transformer quant_type, "
+      raise ValueError("--quantize-config 'text_encoder=true' needs a transformer quant_type, "
                        "e.g. 'quant_type=float8_per_row,text_encoder=true'.")
     if args.quantize_type not in TEXT_ENCODER_QUANT_TYPES:
       raise ValueError(
-        f"--quantize-params 'text_encoder=true' got quant_type {args.quantize_type}, "
+        f"--quantize-config 'text_encoder=true' got quant_type {args.quantize_type}, "
         f"which is not a text encoder type: {TEXT_ENCODER_QUANT_TYPES}.")
     fields["text_encoder"] = args.quantize_type
 
@@ -128,14 +165,14 @@ def _resolve_cli_quantization(args) -> None:
 
   is_svdq = args.quantize_type is not None and args.quantize_type.startswith("svdq")
   if getattr(args, "offload_type", None) == "svdq" and not is_svdq:
-    raise ValueError("--offload-params type=svdq requires an svdq_* transformer quant_type.")
+    raise ValueError("--offload-config type=svdq requires an svdq_* transformer quant_type.")
   raw_svdq = args.svdq_params or {}
   if raw_svdq and not is_svdq:
-    raise ValueError(f"--svdq-params requires an svdq_* quant_type, got {args.quantize_type!r}.")
+    raise ValueError(f"--svdq-config requires an svdq_* quant_type, got {args.quantize_type!r}.")
   kwargs = None
   if is_svdq:
     kwargs = _base_svdq_kwargs(args)
-    kwargs.update(resolve_param_pairs(raw_svdq, SVDQ_PARAM_SPECS, "--svdq-params"))
+    kwargs.update(resolve_param_pairs(raw_svdq, SVDQ_PARAM_SPECS, "--svdq-config"))
     explicit = set(raw_svdq) | set(getattr(args, "offload_fields", None) or {})
     _derive_cli_svdq_kwargs(kwargs, args, explicit)
     # Fail on a bad value here rather than after the model has been loaded.
@@ -160,7 +197,7 @@ def _register_deferred_few_shot_pipeline_move_callbacks(args, pipe) -> bool:
 
 
 def _resolve_cli_quantize_exclude_layers(args) -> Optional[List[str]]:
-  """Merge `--quantize-params exclude_layers` with the default exclusion table.
+  """Merge `--quantize-config exclude_layers` with the default exclusion table.
 
   The flag adds patterns instead of replacing the table: the defaults guard embeddings and
   modulation tables, which cost far more accuracy than the memory they save, and a model-specific
@@ -179,7 +216,7 @@ def _resolve_cli_quantize_exclude_layers(args) -> Optional[List[str]]:
 
 
 def _quantize_fields(args) -> Dict[str, Any]:
-  """Return the resolved `--quantize-params`, or an empty mapping when post-processing was skipped.
+  """Return the resolved `--quantize-config`, or an empty mapping when post-processing was skipped.
 
   :param args: Parsed CLI namespace.
   :returns: The resolved options.
@@ -288,6 +325,18 @@ def maybe_quantize_transformer(
   return pipe_or_adapter
 
 
+def _text_encoder_exclude_layers() -> List[str]:
+  """Return exclusions suitable for Transformers text encoders.
+
+  The DiT-only bare ``mod`` pattern also matches every ``model.*`` submodule in
+  Qwen3-VL, which would silently leave all transformer layers unquantized.
+
+  :returns: Default exclusions without the DiT-only bare ``mod`` pattern.
+  """
+
+  return [pattern for pattern in DEFAULT_EXCLUDE_LAYERS if pattern != "mod"]
+
+
 def maybe_quantize_text_encoder(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
@@ -306,7 +355,7 @@ def maybe_quantize_text_encoder(
       svdq_kwargs=None,
       fp8_fused_mlp=False,
       fp4_fused_mlp=False,
-      exclude_layers=list(DEFAULT_EXCLUDE_LAYERS),
+      exclude_layers=_text_encoder_exclude_layers(),
     ),
   )
 

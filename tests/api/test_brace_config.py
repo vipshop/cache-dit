@@ -198,7 +198,7 @@ class TestBRACECLI:
 
   def test_requires_cache(self):
     """BRACE without --cache is rejected instead of becoming a silent no-op."""
-    with pytest.raises(ValueError, match="requires --cache-params"):
+    with pytest.raises(ValueError, match="requires --cache-config"):
       _cli(["--calibrator-params", "type=brace"])
 
   def test_config_path_flag_is_removed(self):

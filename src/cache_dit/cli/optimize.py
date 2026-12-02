@@ -11,7 +11,6 @@ from ..caching import (
 )
 from ..distributed import ParallelismBackend, ParallelismConfig
 from ..logger import init_logger
-from ..quantization.config import DEFAULT_EXCLUDE_LAYERS
 from .cache import build_calibrator_config
 from .compile import (
   maybe_compile_controlnet,
@@ -30,6 +29,7 @@ from .parallel import get_rank_device, prepare_extra_parallel_modules
 from .quantize import (
   _register_deferred_few_shot_pipeline_move_callbacks,
   _should_skip_initial_few_shot_pipeline_move,
+  _text_encoder_exclude_layers,
   build_quantize_config,
   maybe_quantize_text_encoder,
   maybe_quantize_transformer,
@@ -102,7 +102,7 @@ def _validate_ray_flags(args, pipe) -> None:
      "--compile-config dynamic=true"),
     (args.max_autotune, "--max-autotune"),
     (args.disable_compile_repeated_blocks, "--disable-compile-repeated-blocks"),
-    (args.device_map_balance, "--offload-params type=device_map"),
+    (args.device_map_balance, "--offload-config type=device_map"),
     (args.profile, "--profile"),
     (args.track_memory, "--track-memory"),
   ]
@@ -201,7 +201,7 @@ def _ray_text_encoder_quantize_config(args):
     svdq_kwargs=None,
     fp8_fused_mlp=False,
     fp4_fused_mlp=False,
-    exclude_layers=list(DEFAULT_EXCLUDE_LAYERS),
+    exclude_layers=_text_encoder_exclude_layers(),
   )
 
 
@@ -312,7 +312,7 @@ def maybe_apply_optimization(
           degrees = args.parallel_degrees
           product = degrees["ulysses"] * degrees["ring"] * degrees["tp"]
           assert product == world_size, (
-            f"--parallel-params degrees (ulysses={degrees['ulysses']},ring={degrees['ring']},"
+            f"--parallel-config degrees (ulysses={degrees['ulysses']},ring={degrees['ring']},"
             f"tp={degrees['tp']}) multiply to {product}, which must equal the world size "
             f"{world_size}.")
           # Inactive axes stay None so the pipeline does not build 1-rank groups for them.

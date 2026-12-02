@@ -158,12 +158,12 @@ print(f"Time cost: {time_cost:.2f}s")
 print(f"Saving image to {save_path}")
 image.save(save_path)
 
-# python3 run_steps_mask.py --cache-params 'type=DBCache,Fn=1' --step-mask s --step-policy static
-# python3 run_steps_mask.py --cache-params 'type=DBCache,Fn=1' --step-mask s --step-policy dynamic
-# python3 run_steps_mask.py --cache-params 'type=DBCache,Fn=1' --step-mask m --step-policy dynamic
-# python3 run_steps_mask.py --cache-params 'type=DBCache,Fn=1' --step-mask f --step-policy dynamic
-# python3 run_steps_mask.py --cache-params 'type=DBCache,Fn=1' --step-mask f --step-policy dynamic --calibrator-params 'taylorseer,order=1'
-# python3 run_steps_mask.py --cache-params 'type=DBCache,Fn=1' --step-mask u --step-policy dynamic
-# python3 run_steps_mask.py --cache-params 'type=DBCache,Fn=1' --step-mask u --step-policy dynamic --calibrator-params 'taylorseer,order=1'
-# python3 run_steps_mask.py --cache-params 'type=DBCache,Fn=1' --step-mask u --step-policy dynamic --compile --calibrator-params 'taylorseer,order=1'
-# python3 run_steps_mask.py --cache-params 'type=DBCache,Fn=1' --step-mask u --step-policy dynamic --compile --calibrator-params 'taylorseer,order=1' --quantize-params quant_type=float8_per_row --attn-params type=sage
+# python3 run_steps_mask.py --cache-config 'type=DBCache,Fn=1' --step-mask s --step-policy static
+# python3 run_steps_mask.py --cache-config 'type=DBCache,Fn=1' --step-mask s --step-policy dynamic
+# python3 run_steps_mask.py --cache-config 'type=DBCache,Fn=1' --step-mask m --step-policy dynamic
+# python3 run_steps_mask.py --cache-config 'type=DBCache,Fn=1' --step-mask f --step-policy dynamic
+# python3 run_steps_mask.py --cache-config 'type=DBCache,Fn=1' --step-mask f --step-policy dynamic --calibrator-config 'taylorseer,order=1'
+# python3 run_steps_mask.py --cache-config 'type=DBCache,Fn=1' --step-mask u --step-policy dynamic
+# python3 run_steps_mask.py --cache-config 'type=DBCache,Fn=1' --step-mask u --step-policy dynamic --calibrator-config 'taylorseer,order=1'
+# python3 run_steps_mask.py --cache-config 'type=DBCache,Fn=1' --step-mask u --step-policy dynamic --compile --calibrator-config 'taylorseer,order=1'
+# python3 run_steps_mask.py --cache-config 'type=DBCache,Fn=1' --step-mask u --step-policy dynamic --compile --calibrator-config 'taylorseer,order=1' --quantize-config quant_type=float8_per_row --attn-config type=sage

@@ -64,7 +64,7 @@ class MOSSImageContextParallelismPlanner(ContextParallelismPlanner):
       raise NotImplementedError(
         "MOSS-Image context parallelism does not support Ring attention: Ring needs equally sized "
         "local chunks, and the joint `image + text` length is usually not divisible by the CP size "
-        "(`ulysses_anything=true` only covers Ulysses). Use `--parallel-params ulysses=N` instead.")
+        "(`ulysses_anything=true` only covers Ulysses). Use `--parallel-config ulysses=N` instead.")
 
     _cp_plan: _ContextParallelModelPlan = {
       "rope_split": {
