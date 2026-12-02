@@ -275,6 +275,18 @@ def _save_component_config(component: nn.Module, config_dir: Path) -> None:
   raise TypeError(f"{type(component).__name__} does not provide a serializable config.")
 
 
+def _save_component_config_value(component: nn.Module, config: Any, config_dir: Path) -> None:
+  internal = getattr(component, "_internal_dict", None)
+  if internal is None:
+    _save_component_config(component, config_dir)
+    return
+  try:
+    component._internal_dict = config
+    _save_component_config(component, config_dir)
+  finally:
+    component._internal_dict = internal
+
+
 def _load_component_config(cls: type, config_path: Path) -> Any:
   if hasattr(cls, "load_config"):
     return cls.load_config(str(config_path))
@@ -466,11 +478,67 @@ def _save_torchao_component(module: nn.Module, component_dir: Path) -> dict[str,
   }
 
 
+def _check_shard_shape(module: nn.Module, plan: Mapping[str, Any], name: str,
+                       tensor: torch.Tensor) -> None:
+  """Verify a saved local shard has the shape the recorded plan implies."""
+
+  path, _, leaf = name.rpartition(".")
+  if leaf not in ("weight", "bias"):
+    return
+  layer = (plan.get("layers") or {}).get(path)
+  if layer is None:
+    return
+  mode = layer.get("mode", "replicate")
+  tp_size = max(int(plan.get("tp_size", 1)), 1)
+  submodule = module.get_submodule(path) if path else module
+  full_in = int(getattr(submodule, "in_features", 0))
+  full_out = int(getattr(submodule, "out_features", 0))
+  if leaf == "weight":
+    expected = (full_out // tp_size if mode == "col" else full_out,
+                full_in // tp_size if mode == "row" else full_in)
+  else:
+    expected = (full_out // tp_size, ) if mode == "col" else (full_out, )
+  if tuple(tensor.shape) != expected:
+    raise ValueError(f"TP shard {name!r} has shape {tuple(tensor.shape)}, but the recorded plan "
+                     f"({mode}-sharded, tp={tp_size}) expects {expected}.")
+
+
+def _assign_state_entries(module: nn.Module,
+                          state: Mapping[str, torch.Tensor],
+                          plan: Mapping[str, Any] | None = None) -> None:
+  """Assign saved tensors by name, skipping the shape check of ``load_state_dict``.
+
+  Per-rank TP checkpoints hold local shards whose shapes differ from the float shell built from
+  the component config. ``load_state_dict(assign=True)`` still validates shapes, so the entries
+  are written directly into the module's parameter and buffer tables instead; the shapes are then
+  checked against the recorded plan.
+  """
+
+  for name, tensor in state.items():
+    parent_name, _, child_name = name.rpartition(".")
+    parent = module.get_submodule(parent_name) if parent_name else module
+    tensor = tensor.detach()
+    if plan is not None:
+      _check_shard_shape(module, plan, name, tensor)
+    if child_name in parent._parameters:
+      if not isinstance(tensor, nn.Parameter):
+        tensor = nn.Parameter(tensor, requires_grad=False)
+      parent._parameters[child_name] = tensor
+    elif child_name in parent._buffers:
+      parent._buffers[child_name] = tensor
+    else:
+      raise ValueError(f"Checkpoint entry {name!r} does not match a parameter or buffer.")
+  missing = set(module.state_dict()) - set(state)
+  if missing:
+    raise ValueError(f"TP shard checkpoint is missing tensors: {sorted(missing)[:8]}")
+
+
 def _load_torchao_component(
   module: nn.Module,
   component_dir: Path,
   manifest: Mapping[str, Any],
   device: torch.device,
+  assign_local: bool = False,
 ) -> nn.Module:
   from importlib.metadata import version
 
@@ -497,7 +565,14 @@ def _load_torchao_component(
   if any(not key.startswith(_TORCHAO_PREFIX) for key in restored):
     raise ValueError("TorchAO checkpoint contains a tensor outside the cache-dit namespace.")
   restored = {key[len(_TORCHAO_PREFIX):]: value for key, value in restored.items()}
-  module.load_state_dict(restored, assign=True, strict=True)
+  if assign_local:
+    plan = manifest.get("tp_plan")
+    if plan is None:
+      raise ValueError("Per-rank TP component manifest has no tp_plan, so its local shard shapes "
+                       "cannot be validated. Re-convert the checkpoint.")
+    _assign_state_entries(module, restored, plan)
+  else:
+    module.load_state_dict(restored, assign=True, strict=True)
   module._is_quantized = True
   module._quantize_config = _restore_config(manifest["quantize_config"])
   module._quantize_type = manifest["quant_type"]
@@ -579,6 +654,7 @@ def save_quantized_component(
   component_dir: str | os.PathLike[str],
   component_name: str,
   config: QuantizeConfig,
+  tp_plan: Mapping[str, Any] | None = None,
 ) -> Path:
   """Serialize one quantized pipeline component and its manifest.
 
@@ -586,6 +662,7 @@ def save_quantized_component(
   :param component_dir: Directory receiving the component checkpoint.
   :param component_name: Pipeline component name, such as ``transformer``.
   :param config: Quantization config used to produce the component.
+  :param tp_plan: Plan recorded while the component was sharded, for planner-free loading.
   :returns: Path to the component manifest.
   """
 
@@ -602,6 +679,8 @@ def save_quantized_component(
     "class": _class_ref(type(module)),
     "quantize_config": _config_snapshot(config),
   }
+  if tp_plan is not None:
+    manifest["tp_plan"] = tp_plan
   if kind == "torchao":
     manifest.update(_save_torchao_component(module, component_dir))
   elif kind in {"native_fp8", "native_fp4"}:
@@ -636,12 +715,14 @@ def load_quantized_component(
   component_dir: str | os.PathLike[str],
   *,
   svdq_overrides: Mapping[str, Any] | None = None,
+  assign_local: bool = False,
 ) -> nn.Module:
   """Load a quantized component into a float module shell.
 
   :param module: Float module with the same architecture as the checkpoint.
   :param component_dir: Directory containing ``component_manifest.json``.
   :param svdq_overrides: Optional runtime-only SVDQ keyword overrides.
+  :param assign_local: Assign per-rank TP shards whose shapes differ from the float shell.
   :returns: The quantized module.
   """
 
@@ -654,8 +735,15 @@ def load_quantized_component(
                      f"{manifest.get('version')!r}.")
   kind = manifest.get("serialization")
   device = _component_load_device(module)
+  if assign_local and kind != "torchao":
+    raise ValueError(f"Per-rank TP checkpoints currently support TorchAO serialization only, "
+                     f"but this component was saved as {kind!r}.")
   if kind == "torchao":
-    module = _load_torchao_component(module, component_dir, manifest, device)
+    module = _load_torchao_component(module,
+                                     component_dir,
+                                     manifest,
+                                     device,
+                                     assign_local=assign_local)
   elif kind in {"native_fp8", "native_fp4"}:
     module = _load_native_component(module, component_dir, manifest, device)
   elif kind == "svdq":
@@ -667,19 +755,31 @@ def load_quantized_component(
   _assert_materialized(module)
   module = module.to(device)
   module.requires_grad_(False)
+  if manifest.get("tp_plan"):
+    module._cache_dit_tp_plan = manifest["tp_plan"]
   return module.eval()
 
 
-def component_checkpoint_dir(save_dir: str | os.PathLike[str], name: str) -> Path:
+def component_checkpoint_dir(
+  save_dir: str | os.PathLike[str],
+  name: str,
+  tp_size: int = 1,
+  tp_rank: int = 0,
+) -> Path:
   """Return the deterministic checkpoint directory for one quantized component.
+
+  The path is a pure mapping; callers that write into it create the directories.
 
   :param save_dir: Root pipeline checkpoint directory.
   :param name: Pipeline component name.
+  :param tp_size: TP degree baked into the component, or 1 for a full checkpoint.
+  :param tp_rank: Rank whose shard the directory holds.
   :returns: Component directory under ``cache_dit_quant/``.
   """
 
   path = Path(save_dir) / _QUANTIZED_COMPONENTS_DIR / name
-  path.mkdir(parents=True, exist_ok=True)
+  if tp_size > 1:
+    path = path / f"tp{tp_size}" / f"rank{tp_rank}"
   return path
 
 
@@ -760,6 +860,11 @@ def save_quantized_pipeline(
   source_dir: str | os.PathLike[str],
   source_snapshot: Mapping[str, tuple[int, int]] | None = None,
   in_place: bool | None = None,
+  tp_size: int = 1,
+  tp_rank: int = 0,
+  sharded_components: list[str] | None = None,
+  tp_plans: Mapping[str, Mapping[str, Any]] | None = None,
+  global_configs: Mapping[str, Any] | None = None,
 ) -> Path:
   """Finalize a copied or in-place pipeline with quantized components.
 
@@ -770,6 +875,9 @@ def save_quantized_pipeline(
   :param source_dir: Original local tree used for copy verification.
   :param source_snapshot: Source signatures required for in-place verification.
   :param in_place: Whether original float weights must remain in place.
+  :param tp_size: TP degree baked into ``sharded_components``.
+  :param tp_rank: Rank this process writes.
+  :param sharded_components: Components whose weights are already per-rank local shards.
   :returns: Path to the pipeline manifest.
   """
 
@@ -809,17 +917,35 @@ def save_quantized_pipeline(
     if subfolder and (save_dir / str(subfolder)).is_dir():
       local_components.append(name)
 
+  sharded = set(sharded_components or ())
+  plans = dict(tp_plans or {})
+  configs = dict(global_configs or {})
   manifest_components = {}
   for name, config in component_configs.items():
-    component_dir = component_checkpoint_dir(save_dir, name)
-    _save_component_config(components[name], component_dir)
-    manifest_path = save_quantized_component(components[name], component_dir, name, config)
+    if name not in sharded and tp_rank != 0:
+      continue
+    component_tp = tp_size if name in sharded else 1
+    component_rank = tp_rank if name in sharded else 0
+    component_dir = component_checkpoint_dir(save_dir, name, component_tp, component_rank)
+    if name in configs:
+      _save_component_config_value(components[name], configs[name], component_dir)
+    else:
+      _save_component_config(components[name], component_dir)
+    manifest_path = save_quantized_component(components[name],
+                                             component_dir,
+                                             name,
+                                             config,
+                                             tp_plan=plans.get(name))
     manifest_components[name] = {
       "manifest": manifest_path.relative_to(save_dir).as_posix(),
       "config": (component_dir / "config.json").relative_to(save_dir).as_posix(),
       "class": _class_ref(type(components[name])),
       "serialization": _serialization_kind(config),
+      "tp_sharded": name in sharded and tp_size > 1,
     }
+
+  if tp_rank != 0:
+    return save_dir / _PIPELINE_MANIFEST
 
   if in_place:
     if source_snapshot is None:
@@ -852,6 +978,7 @@ def save_quantized_pipeline(
     "source_model": source_model,
     "components": manifest_components,
     "local_components": local_components,
+    "tp_size": tp_size if sharded else 1,
   }
   manifest_path = save_dir / _PIPELINE_MANIFEST
   _write_json(manifest_path, manifest)
@@ -899,6 +1026,14 @@ def detect_quantized_pipeline(model_path: str | os.PathLike[str]) -> dict[str, A
       raise ValueError(f"Invalid quantized component entry for {name!r}.")
     _quantized_artifact_path(path, entry.get("config"))
     _quantized_artifact_path(path, entry.get("manifest"))
+  tp_size = manifest.get("tp_size", 1)
+  if not isinstance(tp_size, int) or tp_size < 1:
+    raise ValueError(f"Quantized pipeline manifest at {manifest_path} has an invalid tp_size: "
+                     f"{tp_size!r}.")
+  if tp_size > 1 and not any(
+      bool(entry.get("tp_sharded")) for entry in manifest["components"].values()):
+    raise ValueError(f"Quantized pipeline manifest at {manifest_path} records tp_size={tp_size} "
+                     "but no TP-sharded component.")
   return manifest
 
 
@@ -917,11 +1052,15 @@ def load_quantized_pipeline_components(
   model_path: str | os.PathLike[str],
   *,
   svdq_overrides: Mapping[str, Any] | None = None,
+  tp_size: int = 1,
+  tp_rank: int = 0,
 ) -> dict[str, nn.Module]:
   """Build and load every quantized component recorded by a pipeline manifest.
 
   :param model_path: Local quantized pipeline directory.
   :param svdq_overrides: Optional runtime-only SVDQ keyword overrides.
+  :param tp_size: Runtime TP degree.
+  :param tp_rank: Rank whose per-rank shards must be loaded.
   :returns: Loaded components keyed by pipeline component name.
   """
 
@@ -929,17 +1068,31 @@ def load_quantized_pipeline_components(
   manifest = detect_quantized_pipeline(model_path)
   if manifest is None:
     return {}
+  stored_tp = int(manifest.get("tp_size", 1) or 1)
   components = {}
   for name, entry in manifest["components"].items():
+    sharded = bool(entry.get("tp_sharded"))
+    component_dir = _quantized_artifact_path(model_path, entry["manifest"]).parent
+    if sharded:
+      if stored_tp <= 1:
+        raise ValueError(f"Component {name!r} is marked TP-sharded but the manifest records "
+                         "no TP degree.")
+      if tp_size != stored_tp:
+        raise ValueError(
+          f"Checkpoint {model_path} was converted for tp={stored_tp}, but tp={tp_size} was "
+          "requested. Re-convert with the TP degree used at serve time.")
+      if not 0 <= tp_rank < stored_tp:
+        raise ValueError(f"tp_rank {tp_rank} is outside [0, {stored_tp}).")
+      component_dir = component_checkpoint_dir(model_path, name, stored_tp, tp_rank)
     cls = _resolve_class(str(entry["class"]))
     config_path = _quantized_artifact_path(model_path, entry["config"])
     config = _load_component_config(cls, config_path)
     shell = _build_component_shell(cls, config)
-    component_dir = _quantized_artifact_path(model_path, entry["manifest"]).parent
     components[name] = load_quantized_component(
       shell,
       component_dir,
       svdq_overrides=svdq_overrides if entry.get("serialization") == "svdq" else None,
+      assign_local=sharded,
     )
   return components
 

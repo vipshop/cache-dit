@@ -485,6 +485,8 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 | `--workflow` | Workflow used to load a `ModularPipeline` | For example `t2va`; required for modular sources, rejected otherwise |
 | `--torch-dtype` | Pipeline load dtype | `float16`, `bfloat16`, `float32`; default `bfloat16` |
 | `--device` | Device used for quantization | Any torch device string; default `cuda` |
+| `--parallel-config` | Bake a tensor-parallel layout into the checkpoint | `tp=N`; CP/VAE/text-encoder degrees are runtime-only and rejected |
+| `--launcher` | How TP workers start when the command is not under torchrun | `auto`, `local`; default `auto` |
 | `--svdq-config` | SVDQ algorithm options | `k=v,k=v`; default None |
 | `--verbose` | Print detailed quantization information | Flag; default False |
 
@@ -513,9 +515,21 @@ python3 -m cache_dit.generate ./FLUX.1-dev-fp8 --compile-config 'transformer'
 python3 -m cache_dit.serve ./FLUX.1-dev-fp8 --compile-config 'transformer'
 ```
 
+`--parallel-config 'tp=2'` shards the transformer before quantization and stores one checkpoint slice
+per rank under `cache_dit_quant/<component>/tp2/rank{0,1}/`. Workers start automatically; no manual
+`torchrun` is needed. Such a checkpoint is bound to its TP degree and must be served with the same
+`tp=N` (CP can be added at serve time):
+
+```bash
+python3 -m cache_dit.convert /path/to/FLUX.1-dev --save-dir ./FLUX.1-dev-nvfp4-tp2 \
+  --quantize-config 'nvfp4' --parallel-config 'tp=2'
+python3 -m cache_dit.serve ./FLUX.1-dev-nvfp4-tp2 --parallel-config 'ulysses=2,tp=2'
+```
+
 The manifest's `source_model` drives model selection regardless of the output directory name.
 Pre-quantized checkpoints reject a second quantization pass, LoRA fusion, and `device_map=balanced`.
-Native FP8/NVFP4 also reject TP/DTensor after loading. Only SVDQ `runtime_kernel` and `lora_layout`
+TorchAO and native FP8/NVFP4 checkpoints support TP and CP+TP by re-quantizing each local shard
+after the TP plan. Only SVDQ `runtime_kernel` and `lora_layout`
 may be overridden with `--svdq-config`; other algorithm settings are fixed by the checkpoint. On a
 serialized SVDQ checkpoint, `--offload-config svdq` means generic layerwise module offload, not a
 new few-shot quantization pass. Custom float component overrides cannot replace quantized components.

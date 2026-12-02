@@ -36,8 +36,10 @@ def _worker_pipeline_factory(args: argparse.Namespace, model_name: str):
   worker_args = copy.deepcopy(args)
   worker_args.executor = "local"
   worker_args.init_distributed = False
+  # Keep the TP degree so per-rank quantized checkpoints resolve the right slice; the plan itself
+  # is applied later by the Ray engine inside each actor.
   worker_args.parallel_type = None
-  worker_args.parallel_degrees = {}
+  worker_args.parallel_degrees = dict(getattr(args, "parallel_degrees", None) or {})
   worker_args.ray_transfer_fn = None
 
   def build_pipeline():

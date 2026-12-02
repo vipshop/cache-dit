@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sys
 from typing import Any
 import warnings
 
@@ -32,7 +33,7 @@ from ..cli.quantize import (
   _text_encoder_exclude_layers,
   build_quantize_config,
 )
-from ..config_specs import parse_quantize_params
+from ..config_specs import parse_quantize_params, resolve_parallel_params
 from ..logger import init_logger
 from ..utils import (
   assign_transformer,
@@ -113,6 +114,23 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     help="Device on which the pipeline is quantized.",
   )
   parser.add_argument(
+    "--parallel-config",
+    "--parallel-params",
+    dest="parallel_params",
+    type=pairs_parser("--parallel-config", "'tp=2'", allow_empty=False),
+    default=None,
+    help="Tensor-parallel layout to bake into the checkpoint. Only `tp=N` is supported: the "
+    "remaining degrees (ulysses/ring, VAE, text encoder) are runtime-only. Workers start "
+    "automatically; no manual torchrun is needed.",
+  )
+  parser.add_argument(
+    "--launcher",
+    choices=["auto", "local"],
+    default="auto",
+    help="How to start TP workers when the conversion is not already running under torchrun. "
+    "'auto' and 'local' both spawn one process per rank with the torchrun environment.",
+  )
+  parser.add_argument(
     "--verbose",
     action="store_true",
     default=False,
@@ -148,6 +166,14 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
   args.offload_type = None
   args.offload_fields = {}
   _resolve_cli_quantization(args)
+  _resolve_convert_parallelism(args, parser)
+  if args.tp_size > 1:
+    from .serialization import _serialization_kind
+
+    config = build_quantize_config(args)
+    if _serialization_kind(config) != "torchao" or not config.quant_type.startswith("nvfp4"):
+      parser.error("--parallel-config currently supports TorchAO NVFP4 checkpoints only; convert "
+                   "without it and use TP at serve time for other quantization types.")
   if args.quantize_type is not None and args.quantize_type.startswith("svdq"):
     if not args.quantize_type.endswith("_dq"):
       parser.error("Offline conversion supports SVDQ dynamic quantization (_dq) only; "
@@ -162,6 +188,53 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
   return args
 
 
+def _resolve_convert_parallelism(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+  """Resolve `--parallel-config` into the TP degree baked into the checkpoint."""
+
+  args.tp_size = 1
+  args.parallel_type = None
+  args.parallel_axes = ()
+  if args.parallel_params is None:
+    return
+  _, axes, fields = resolve_parallel_params(args.parallel_params)
+  unsupported = sorted(key for key in fields if key != "tp")
+  if unsupported:
+    parser.error("--parallel-config for conversion supports `tp=N` only; "
+                 f"{', '.join(unsupported)} affect runtime only and must be set when serving.")
+  tp_size = int(fields.get("tp", 1) or 1)
+  if tp_size < 1:
+    parser.error(f"--parallel-config tp must be >= 1, got {tp_size}.")
+  args.tp_size = tp_size
+  if tp_size > 1:
+    args.parallel_type = "tp"
+    args.parallel_axes = ("tp", )
+
+
+def _destroy_process_group() -> None:
+  import torch.distributed as dist
+
+  if dist.is_initialized():
+    dist.destroy_process_group()
+
+
+def _maybe_launch_tp(args: argparse.Namespace, argv: list[str]) -> bool:
+  """Start one worker per TP rank unless torchrun already did."""
+
+  if args.tp_size <= 1 or os.environ.get("WORLD_SIZE"):
+    return False
+  from ..cli.ray import _free_port, _run_local, _visible_devices
+
+  devices = _visible_devices()
+  if len(devices) < args.tp_size:
+    raise ValueError(
+      f"--parallel-config tp={args.tp_size} needs {args.tp_size} visible GPU(s), but "
+      f"{len(devices)} are visible; expose at least {args.tp_size} devices through "
+      "CUDA_VISIBLE_DEVICES.")
+  logger.info("Launching %d TP conversion workers (launcher=%s) ...", args.tp_size, args.launcher)
+  _run_local(argv, args.tp_size, _free_port(), module="cache_dit.convert")
+  return True
+
+
 def _resolve_torch_dtype(torch_dtype: str) -> torch.dtype:
   return {
     "float16": torch.float16,
@@ -174,7 +247,7 @@ def _expand_path(path: str) -> str:
   return os.path.abspath(os.path.expandvars(os.path.expanduser(path)))
 
 
-def _prepare_save_dir(model_path: str, save_dir: str) -> tuple[str, Path, bool]:
+def _resolve_paths(model_path: str, save_dir: str) -> tuple[str, Path, bool]:
   source = _expand_path(model_path)
   local_source = os.path.isdir(source)
   if not local_source:
@@ -183,12 +256,19 @@ def _prepare_save_dir(model_path: str, save_dir: str) -> tuple[str, Path, bool]:
   source_root = Path(source).resolve()
   destination_root = destination.resolve()
   in_place = local_source and source_root == destination_root
+  return source, destination, in_place
+
+
+def _prepare_save_dir(model_path: str, save_dir: str) -> tuple[str, Path, bool]:
+  source, destination, in_place = _resolve_paths(model_path, save_dir)
+  source_root = Path(source).resolve()
+  destination_root = destination.resolve()
   nested = source_root in destination_root.parents or destination_root in source_root.parents
-  if local_source and not in_place and nested:
+  if Path(source).expanduser().is_dir() and not in_place and nested:
     raise ValueError("MODEL_DIR and --save-dir must not contain one another.")
   if not in_place and destination.exists() and any(destination.iterdir()):
     raise FileExistsError(f"--save-dir must be empty unless it is MODEL_DIR: {destination}")
-  if local_source:
+  if Path(source).expanduser().is_dir():
     if (Path(source) / "quant_manifest.json").exists():
       raise ValueError(f"{source} has already been converted to a quantized checkpoint.")
     if (Path(source) / "cache_dit_quant").exists():
@@ -300,9 +380,13 @@ def _copy_source_tree(source: Path, destination: Path, source_model: str,
 
 
 def _component_checkpoint_dir(save_dir: Path, name: str) -> Path:
+  """Component directory for checkpoints a quantizer writes itself (SVDQ)."""
+
   from .serialization import component_checkpoint_dir
 
-  return component_checkpoint_dir(save_dir, name)
+  path = component_checkpoint_dir(save_dir, name)
+  path.mkdir(parents=True, exist_ok=True)
+  return path
 
 
 def _validate_checkpoint_quantization(args: argparse.Namespace) -> None:
@@ -326,6 +410,9 @@ def _validate_checkpoint_quantization(args: argparse.Namespace) -> None:
 def entrypoint(argv: list[str] | None = None) -> None:
   args = _get_args(argv)
   _validate_checkpoint_quantization(args)
+  argv = list(argv) if argv is not None else sys.argv[1:]
+  if _maybe_launch_tp(args, argv):
+    return
   from diffusers import DiffusionPipeline
 
   from .components import quantize_text_encoder
@@ -335,17 +422,48 @@ def entrypoint(argv: list[str] | None = None) -> None:
     snapshot_source_files,
   )
 
-  source_model, save_dir, in_place = _prepare_save_dir(args.model_path, args.save_dir)
+  rank = 0
+  device = torch.device(args.device)
+  dist = None
+  if args.tp_size > 1:
+    import torch.distributed as torch_dist
+
+    from ..cli.parallel import maybe_init_distributed
+
+    world_size = int(os.environ.get("WORLD_SIZE", args.tp_size))
+    if world_size != args.tp_size:
+      raise ValueError(f"--parallel-config tp={args.tp_size} started {world_size} processes; "
+                       "launch one process per TP rank and let the converter spawn them, or pass "
+                       "a matching --parallel-config.")
+    dist = torch_dist
+    rank, device = maybe_init_distributed(args)
+    # A rank that dies mid-conversion must not leave its peers stuck in a barrier: tearing the
+    # group down on exit makes the remaining ranks fail fast instead of hanging.
+    import atexit
+
+    atexit.register(_destroy_process_group)
+    logger.info("TP conversion rank %d/%d on %s.", rank, args.tp_size, device)
+    args.device = str(device)
+  if rank == 0:
+    source_model, save_dir, in_place = _prepare_save_dir(args.model_path, args.save_dir)
+  if dist is not None:
+    dist.barrier()
+  if rank != 0:
+    source_model, save_dir, in_place = _resolve_paths(args.model_path, args.save_dir)
+
   source_dir = save_dir if in_place else _resolve_source_tree(source_model, save_dir)
   if in_place:
     source_snapshot = snapshot_source_files(source_dir)
     logger.info("Quantizing in place; original files will remain unchanged.")
-  else:
+  elif rank == 0:
     _copy_source_tree(source_dir, save_dir, source_model, args)
     source_snapshot = None
+  else:
+    source_snapshot = None
+  if dist is not None:
+    dist.barrier()
   logger.info("Loading pipeline from %s ...", save_dir)
   torch_dtype = _resolve_torch_dtype(args.torch_dtype)
-  device = torch.device(args.device)
   modular = (save_dir / "modular_model_index.json").is_file()
   if modular:
     if args.workflow is None:
@@ -369,6 +487,38 @@ def entrypoint(argv: list[str] | None = None) -> None:
       raise ValueError("--workflow is only valid for a ModularPipeline source checkpoint.")
     pipe = DiffusionPipeline.from_pretrained(save_dir, torch_dtype=torch_dtype)
     pipe.to(device)
+  tp_plans = {}
+  global_configs = {}
+  if args.tp_size > 1:
+    import copy
+    from contextlib import ExitStack
+
+    from ..caching import enable_cache
+    from ..distributed import ParallelismBackend, ParallelismConfig
+    from ..quantization.presharded import TpPlanCollector
+
+    logger.info("Sharding the transformer for TP=%d before quantization ...", args.tp_size)
+    collectors = {}
+    with ExitStack() as stack:
+      for name, transformer in iter_transformer_modules(pipe):
+        if hasattr(transformer, "config"):
+          global_configs[name] = copy.deepcopy(transformer.config)
+        collectors[name] = stack.enter_context(TpPlanCollector(transformer))
+      pipe = enable_cache(
+        pipe,
+        cache_config=None,
+        parallelism_config=ParallelismConfig(
+          tp_size=args.tp_size,
+          backend=ParallelismBackend.AUTO,
+        ),
+      )
+    for name, transformer in iter_transformer_modules(pipe):
+      if name in collectors:
+        tp_plans[name] = collectors[name].plan(transformer, args.tp_size)
+        if not tp_plans[name]["layers"]:
+          raise ValueError(f"The TP planner of {name} ({type(transformer).__name__}) recorded no "
+                           "sharded layer, so the per-rank checkpoint would not be replayable. "
+                           "Convert without --parallel-config and use runtime TP for it.")
   logger.info("Pipeline loaded: %s", type(pipe).__name__)
   if type(pipe).__name__ == "MiniMaxH3ModularPipeline":
     from ..cli.models.minimax_h3 import _minimax_h3_quantize_exclusions
@@ -429,6 +579,18 @@ def entrypoint(argv: list[str] | None = None) -> None:
 
   if not component_configs:
     raise ValueError("The quantization config did not select any pipeline component.")
+  sharded_components = []
+  if args.tp_size > 1:
+    from .presharded import check_no_dtensor_shards
+
+    for name, transformer in iter_transformer_modules(pipe):
+      if name not in tp_plans:
+        continue
+      check_no_dtensor_shards(transformer)
+      if name in component_configs:
+        sharded_components.append(name)
+  if dist is not None:
+    dist.barrier()
   manifest = save_quantized_pipeline(
     pipe,
     save_dir,
@@ -437,12 +599,23 @@ def entrypoint(argv: list[str] | None = None) -> None:
     source_dir=source_dir,
     source_snapshot=source_snapshot,
     in_place=in_place,
+    tp_size=args.tp_size,
+    tp_rank=rank,
+    sharded_components=sharded_components,
+    tp_plans=tp_plans,
+    global_configs=global_configs,
   )
+  if dist is not None:
+    dist.barrier()
+    dist.destroy_process_group()
+  if rank != 0:
+    return
   logger.info("Quantized pipeline manifest saved to %s", manifest)
+  parallel_arg = f" --parallel-config 'tp={args.tp_size}'" if args.tp_size > 1 else ""
   logger.info("Conversion complete. Generate with:")
-  logger.info("  python3 -m cache_dit.generate %s", shlex.quote(str(save_dir)))
+  logger.info("  python3 -m cache_dit.generate %s%s", shlex.quote(str(save_dir)), parallel_arg)
   logger.info("Serve with:")
-  logger.info("  python3 -m cache_dit.serve %s", shlex.quote(str(save_dir)))
+  logger.info("  python3 -m cache_dit.serve %s%s", shlex.quote(str(save_dir)), parallel_arg)
 
 
 def main() -> None:

@@ -58,7 +58,7 @@ python3 -m cache_dit.generate flux \
 The three online FP8 types can run on two independent backends:
 
 - <span style="color:#c77dff;">torchao</span>: the historical path, using TorchAO's Float8Tensor. `per_row` and `per_tensor` use `torch._scaled_mm`; `per_block` uses TorchAO's Triton blockwise GEMM. Requires torchao and works on <span style="color:#c77dff;">>=sm89</span>.
-- <span style="color:#c77dff;">cache_dit</span>: Cache-DiT's own E4M3 quantize plus a GEMM selected by `use_native`. It has no torchao runtime dependency, supports the same three granularities, and currently requires <span style="color:#c77dff;">sm100 or newer</span>. CUDA Graph-safe, but TP/DTensor sharding after checkpoint loading is not supported. `cache-dit-convert` can serialize all three native FP8 granularities into a complete pipeline checkpoint. `per_tensor_fallback` is a TorchAO/TP compatibility switch and has no effect on this backend. Under `torch.compile`, activation quantization switches to an equivalent pure-Torch implementation so Inductor can fuse it; eager keeps the custom quantize kernel.
+- <span style="color:#c77dff;">cache_dit</span>: Cache-DiT's own E4M3 quantize plus a GEMM selected by `use_native`. It has no torchao runtime dependency, supports the same three granularities, and currently requires <span style="color:#c77dff;">sm100 or newer</span>. CUDA Graph-safe; pre-quantized native checkpoints can be tensor-parallelized by densifying and re-quantizing local shards, while online native quantization still does not accept DTensor weights. `cache-dit-convert` can serialize all three native FP8 granularities into a complete pipeline checkpoint. `per_tensor_fallback` is a TorchAO/TP compatibility switch and has no effect on this backend. Under `torch.compile`, activation quantization switches to an equivalent pure-Torch implementation so Inductor can fuse it; eager keeps the custom quantize kernel.
 
 For the cache-dit FP8 backend, `fp8_gemm` uses the native CUTLASS collective by default for all three modes. `use_native=False` selects the `torch._scaled_mm` reference path for per-row and per-tensor; per-block always uses the native blockwise path. Unsupported Linear shapes are handled through automatic padding and output slicing, so users do not need to align layer dimensions manually.
 
@@ -103,7 +103,7 @@ Three structural passes are supported: standard diffusers `FeedForward` blocks w
 
 For GELU, the first FP8 GEMM applies bias and activation in its CUTLASS EVT. The second layer still performs the original dynamic activation quantization: per-row scales require a full-row amax and per-tensor scales require a global amax, so this path deliberately does not claim SVDQ-style local qout or dense-store elimination. For SwiGLU, the next layer's CUDA producer computes `value * silu(gate)`, amax, and E4M3 quantization without materializing a separate gated BF16 tensor. SiLU and multiplication retain their BF16 rounding order under both eager execution and `torch.compile`.
 
-The fused path supports all three native FP8 granularities, fake tensors, full-graph compile, and CUDA Graph capture. `torch._scaled_mm` and `_scaled_mm_v2` do not expose an activation epilogue; requesting activation with `use_native=False` therefore raises instead of silently applying a separate kernel. The native FP8 backend still rejects TP/DTensor sharding after checkpoint loading. Pipeline conversion preserves the fused-MLP setting and reapplies its structural passes when the checkpoint is loaded.
+The fused path supports all three native FP8 granularities, fake tensors, full-graph compile, and CUDA Graph capture. `torch._scaled_mm` and `_scaled_mm_v2` do not expose an activation epilogue; requesting activation with `use_native=False` therefore raises instead of silently applying a separate kernel. A native FP8 checkpoint can also be served with TP: the weights are dequantized, sharded along the TP axis, re-quantized per rank, and executed with explicit column/row collectives. Pipeline conversion preserves the fused-MLP setting and reapplies its structural passes when the checkpoint is loaded.
 
 ## FP8 Quantization
 
@@ -243,7 +243,8 @@ Requirements and limits:
   supported through automatic padding and output slicing. For best performance,
   prefer `in_features % 256 == 0` and `out_features % 128 == 0`, which avoids
   padding copies.
-- `calibrate_fn` and TP/DTensor sharding after checkpoint loading are not supported.
+- `calibrate_fn` is not supported. A serialized checkpoint can still be served with
+  TP: the packed weights are dequantized, sharded, and re-quantized per rank.
   `python3 -m cache_dit.convert --quantize-config 'nvfp4,backend=cache_dit'` serializes the
   packed native weights into a complete pipeline checkpoint. The lower-level
   `QuantizeConfig(serialize_to=...)` spelling remains SVDQ-only.
@@ -1395,7 +1396,9 @@ Supported conversion paths:
 - Cache-DiT native: the three `float8_*` types with `backend=cache_dit`, and native `nvfp4` with `backend=cache_dit`.
 - SVDQ: dynamic quantization types ending in `_dq`, without calibration data. PTQ still uses the Python calibration workflow because the converter has no calibration callback.
 
-TorchAO INT8/INT4, MXFP4, and SVDQ `smooth_strategy=few_shot` are rejected by this checkpoint workflow. Native FP8/NVFP4 checkpoints cannot be tensor-parallelized after loading; use Ulysses/Ring where supported. TP/DTensor is not supported by these native quantized layers.
+TorchAO INT8/INT4, MXFP4, and SVDQ `smooth_strategy=few_shot` are rejected by this checkpoint workflow. TorchAO and native FP8/NVFP4 checkpoints support TP and CP+TP: loading densifies the quantized linears, the regular TP plan shards the bf16 weights, and each rank then re-quantizes its local shard, so the shard-level scales can differ slightly from a single-GPU conversion.
+
+Passing `--parallel-config 'tp=N'` to the converter bakes that layout in instead: the transformer is sharded first, each rank quantizes its own local shard, and the checkpoint stores per-rank slices under `cache_dit_quant/transformer/tp{N}/rank{R}/` plus the layer plan in the component manifest. Loading such a checkpoint skips densification, re-quantization and planner replay, and only restores the slices, so startup no longer pays the per-layer quantization cost. Workers start automatically, so no manual `torchrun` is required. This baked path currently supports TorchAO NVFP4 checkpoints; other types keep the runtime TP path below. The checkpoint is bound to its TP degree: serving with another `tp` fails with an explicit error, while context parallelism stays a runtime choice (`--parallel-config 'ulysses=2,tp=2'`).
 
 ### CLI reference
 
@@ -1413,6 +1416,8 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 | `--workflow` | modular only | — | Workflow used to load a `ModularPipeline`, for example `t2va`. It is rejected for an ordinary `DiffusionPipeline`. |
 | `--torch-dtype` | no | `bfloat16` | Floating-point pipeline load dtype: `float16`, `bfloat16`, or `float32`. SVDQ FP8/W4A8/W1A4/W2A4/W3A4 require BF16 source weights. |
 | `--device` | no | `cuda` | Device used for quantization. |
+| `--parallel-config` | no | — | Bake a tensor-parallel layout into the checkpoint, for example `tp=2`. Only `tp` is accepted here; `ulysses`/`ring` and the VAE/text-encoder degrees are runtime-only. Turned into a per-rank checkpoint that must be served with the same `tp`. |
+| `--launcher` | no | `auto` | How TP conversion workers start when the command is not already under `torchrun`: `auto` and `local` both spawn one process per rank. |
 | `--svdq-config` | no | — | SVDQ options as `k=v,k=v`. Offline conversion accepts DQ only; `few_shot` cannot be serialized. |
 | `--verbose` | no | `false` | Print detailed per-layer quantization information. |
 
@@ -1446,6 +1451,12 @@ python3 -m cache_dit.convert MiniMaxAI/MiniMax-H3 --workflow t2va \
 python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
   --save-dir /path/to/MiniMax-H3 \
   --quantize-config 'nvfp4,text:float8_weight_only'
+
+# Bake TP=2 into the checkpoint (workers start automatically)
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-nvfp4-tp2 \
+  --quantize-config 'nvfp4' \
+  --parallel-config 'tp=2'
 ```
 
 ### Copy and in-place conversion

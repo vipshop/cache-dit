@@ -395,7 +395,8 @@ it leaves every source file untouched and adds only `cache_dit_quant/` plus the 
 `quant_manifest.json`; in-place mode therefore increases total disk usage. Both modes store quantized
 configs and weights under `cache_dit_quant/<component>/`. Pass the resulting directory directly to
 generate or serve without another `--quantize-config`; `source_model` is selection/provenance metadata
-only. Native FP8/NVFP4 reject TP/DTensor after loading. Pre-quantized pipelines reject LoRA fusion and
+only. Native FP8/NVFP4 and TorchAO checkpoints support TP/CP+TP by re-quantizing local shards after
+the plan. Pre-quantized pipelines reject LoRA fusion and
 balanced device maps. Only SVDQ `runtime_kernel` and `lora_layout` are runtime overrides.
 
 ## Removed forms

@@ -769,6 +769,7 @@ def test_pipeline_save_preserves_config_and_skips_float_weights(work_dir: Path) 
     "config": "cache_dit_quant/transformer/config.json",
     "manifest": "cache_dit_quant/transformer/component_manifest.json",
     "serialization": "torchao",
+    "tp_sharded": False,
   }
 
   pipeline_config = _read_json(save_dir / "model_index.json")

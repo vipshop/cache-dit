@@ -119,8 +119,6 @@ def _resolve_cli_quantization(args) -> None:
                        "--quantize-config cannot be applied again.")
     entries = list(manifest["components"].values())
     has_svdq = any(entry.get("serialization") == "svdq" for entry in entries)
-    has_native = any(
-      entry.get("serialization") in {"native_fp8", "native_fp4"} for entry in entries)
     raw_svdq = args.svdq_params or {}
     if raw_svdq and not has_svdq:
       raise ValueError("--svdq-config requires a checkpoint containing an SVDQ component.")
@@ -134,9 +132,6 @@ def _resolve_cli_quantization(args) -> None:
       if not has_svdq:
         raise ValueError("--offload-config type=svdq requires an SVDQ checkpoint.")
       args.module_layerwise_cpu_offload = True
-    if has_native and (getattr(args, "parallel_degrees", {}) or {}).get("tp", 1) > 1:
-      raise ValueError("Native FP8/FP4 checkpoints cannot be tensor-parallelized after loading; "
-                       "use Ulysses/Ring parallelism instead.")
     args.quantize = False
     args.quantize_type = None
     args.quantize_exclude_layers = None
