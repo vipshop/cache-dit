@@ -1,7 +1,11 @@
 """CLI coverage for `--parallel-config`."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 
+from cache_dit.cli import optimize, parallel
 from cache_dit.cli import utils as cli_utils
 
 parser = cli_utils.get_args(parse=False)
@@ -68,6 +72,7 @@ def test_default_is_no_parallelism() -> None:
   assert args.parallel_type is None
   assert args.parallel_axes == ()
   assert (args.parallel_vae, args.parallel_text_encoder, args.parallel_controlnet) == (False, ) * 3
+  assert args.local_weight_shards is False
   assert (args.ulysses_anything, args.ulysses_async) == (False, False)
   assert (args.ring_rotate_method, args.ring_no_convert_to_fp32) == ("p2p", False)
 
@@ -98,7 +103,51 @@ def test_components_without_degrees_do_not_enable_parallel_groups() -> None:
   assert (args.parallel_type, args.parallel_vae) == (None, True)
 
 
-def test_all_degrees_of_one_do_not_enable_parallel_groups(caplog) -> None:
+def test_local_weight_shards_reaches_core_config(monkeypatch) -> None:
+  import torch
+
+  args = resolve(["--parallel-config", "ulysses=2,text=true,local_weight_shards=true"])
+  monkeypatch.setattr(optimize.dist, "is_initialized", lambda: True)
+  monkeypatch.setattr(optimize.dist, "get_world_size", lambda: 2)
+  text_encoder = torch.nn.Module()
+  text_encoder._cache_dit_text_encoder = True
+  pipe = SimpleNamespace(text_encoder=text_encoder)
+  enable_cache = Mock(side_effect=RuntimeError("stop at Core API"))
+  monkeypatch.setattr(optimize, "enable_cache", enable_cache)
+  with pytest.raises(RuntimeError, match="stop at Core API"):
+    optimize.maybe_apply_optimization(args, pipe)
+
+  config = enable_cache.call_args.kwargs["parallelism_config"]
+  assert config.local_weight_shards is True
+  assert (config.ulysses_size, config.tp_size) == (2, None)
+  assert config.extra_parallel_modules == [pipe.text_encoder]
+
+
+def test_launch_config_parallel_section_supports_local_weight_shards() -> None:
+  from cache_dit.launch_config import load_launch_config
+
+  config = load_launch_config({"parallel": {"tp": 2, "local_weight_shards": True}})
+  parallelism_config = config.cache_kwargs()["parallelism_config"]
+  assert parallelism_config.local_weight_shards is True
+  assert parallelism_config.tp_size == 2
+
+
+def test_local_weight_shards_is_rejected_by_the_ray_executor() -> None:
+  args = parser.parse_args(["--parallel-config", "tp=2,local_weight_shards=true"])
+  args.executor = "ray"
+  with pytest.raises(ValueError, match="Ray serve executor"):
+    cli_utils.maybe_postprocess_args(args)
+
+
+def test_local_weight_shards_is_rejected_before_ray_serve_starts() -> None:
+  args = resolve(["--parallel-config", "tp=2,local_weight_shards=true"])
+  args.executor = "ray"
+  with pytest.raises(ValueError, match="parallel-config local_weight_shards=true"):
+    optimize._validate_ray_flags(args, SimpleNamespace())
+
+
+def test_all_degrees_of_one_do_not_enable_parallel_groups(caplog, monkeypatch) -> None:
+  monkeypatch.setattr(parallel.logger, "handlers", [caplog.handler])
   args = resolve(["--parallel-params", "ulysses=1,ring=1,tp=1"])
   assert args.parallel_type is None
   assert "parallelism is not enabled" in caplog.text
@@ -120,6 +169,9 @@ def test_syntax_errors_are_rejected_by_argparse(text, message, capsys) -> None:
   ("nope=1", "Unknown --parallel-config keys"),
   ("rotate=diag", "Invalid --parallel-config 'ring_rotate_method=diag'"),
   ("vae=maybe", "Invalid --parallel-config 'vae=maybe'"),
+  ("tp=1,local_weight_shards=true", "requires tp > 1 or text=true"),
+  ("text=true,local_weight_shards=true", "requires tp > 1 or text=true"),
+  ("ulysses=2,local_weight_shards=true", "requires tp > 1 or text=true"),
 ])
 def test_bad_values_are_rejected(text, message) -> None:
   with pytest.raises(ValueError, match=message):

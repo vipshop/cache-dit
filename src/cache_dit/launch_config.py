@@ -154,6 +154,7 @@ class LaunchConfig:
       ulysses_async=self.parallel.get("ulysses_async", False),
       ring_rotate_method=self.parallel.get("ring_rotate_method", "p2p"),
       ring_convert_to_fp32=self.parallel.get("ring_convert_to_fp32", True),
+      local_weight_shards=self.parallel.get("local_weight_shards", False),
     )
 
   def _cache_config(self) -> Optional[DBCacheConfig]:

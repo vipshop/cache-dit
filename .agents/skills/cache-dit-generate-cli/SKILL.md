@@ -36,7 +36,7 @@ user-invocable: true
 7. `--quant-communicate-config` 需要 `ulysses > 1`，否则报 `requires Ulysses parallelism`。
 8. `--svdq-config` 只能配 `svdq_*` 类型的 `quant_type`；`lora_layout=row_major` 必须同时给 `runtime_kernel=cute`。
 9. 进度条只在 **stdout/stderr 都是真实终端且 rank 0** 时显示；管道、日志文件和 notebook 输出不会再有逐行 `\r` 刷屏。
-10. 多卡默认 `--launcher auto`：不需要手动 `torchrun`，CLI 会按度数拉起 worker；`CUDA_VISIBLE_DEVICES` 选卡。
+10. 多卡默认 `--launcher auto`：不需要手动 `torchrun`，CLI 会按 `--parallel-config`（或 `--launch-config` 的 `parallel` 段）里的度数拉起 worker；`CUDA_VISIBLE_DEVICES` 选卡。
 
 ## 2. `cache_dit.generate`：最小命令
 
@@ -294,6 +294,8 @@ python3 -m cache_dit.generate flux --parallel-config 'tp=2,controlnet=true'
 ```
 
 `vae/text/controlnet` 是组件修饰键，必须和 `tp`/`ulysses`/`ring` 中的一个 >1 轴写在同一个 `--parallel-config` 里。
+
+MiniMax-H3 冷启动可用 `local_weight_shards=true`，多卡组合见 [多卡示例](../../../docs/EXAMPLES.md#multi-gpu)。
 
 ### 4.8 Offload / CUDA Graph / steps mask
 

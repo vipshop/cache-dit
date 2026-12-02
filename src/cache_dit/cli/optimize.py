@@ -105,6 +105,7 @@ def _validate_ray_flags(args, pipe) -> None:
     (args.device_map_balance, "--offload-config type=device_map"),
     (args.profile, "--profile"),
     (args.track_memory, "--track-memory"),
+    (getattr(args, "local_weight_shards", False), "--parallel-config local_weight_shards=true"),
   ]
   enabled = [name for active, name in unsupported if active]
   if enabled:
@@ -364,6 +365,7 @@ def maybe_apply_optimization(
           ulysses_size=ulysses_size,
           ring_size=ring_size,
           tp_size=tp_size,
+          local_weight_shards=args.local_weight_shards,
           backend=ParallelismBackend.AUTO,
           attention_backend=("native" if not args.attn else args.attn),
           extra_parallel_modules=extra_parallel_modules,

@@ -40,18 +40,23 @@ def _resolve_cli_parallelism(args) -> None:
   args.ring_rotate_method = fields.get("ring_rotate_method", "p2p")
   args.ring_no_convert_to_fp32 = not fields.get("ring_convert_to_fp32", True)
   args.parallel_degrees = {axis: fields.get(axis, 1) for axis in ("ulysses", "ring", "tp")}
+  args.local_weight_shards = bool(fields.get("local_weight_shards", False))
+  degrees = args.parallel_degrees
+  product = degrees["ulysses"] * degrees["ring"] * degrees["tp"]
+  if args.local_weight_shards and not (degrees["tp"] > 1 or
+                                       (args.parallel_text_encoder and product > 1)):
+    raise ValueError("local_weight_shards requires tp > 1 or text=true with a parallel degree > 1.")
+  if args.local_weight_shards and getattr(args, "executor", None) == "ray":
+    raise ValueError("--parallel-config local_weight_shards=true is not supported by the Ray "
+                     "serve executor; use --launcher ray or a local launcher.")
   if args.parallel_type is not None:
     # torchrun exports WORLD_SIZE; fail here rather than after the model has been loaded. Without it
     # (plain `python`), the world size is checked where the groups are built.
     world_size = os.environ.get("WORLD_SIZE")
-    if world_size is not None:
-      product = args.parallel_degrees["ulysses"] * args.parallel_degrees[
-        "ring"] * args.parallel_degrees["tp"]
-      if product != int(world_size):
-        raise ValueError(
-          f"--parallel-config degrees (ulysses={args.parallel_degrees['ulysses']},"
-          f"ring={args.parallel_degrees['ring']},tp={args.parallel_degrees['tp']}) multiply to "
-          f"{product}, which must equal the world size {world_size}.")
+    if world_size is not None and product != int(world_size):
+      raise ValueError(f"--parallel-config degrees (ulysses={degrees['ulysses']},"
+                       f"ring={degrees['ring']},tp={degrees['tp']}) multiply to "
+                       f"{product}, which must equal the world size {world_size}.")
 
 
 def get_text_encoder_from_pipe(
