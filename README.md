@@ -94,7 +94,7 @@ curl -s http://localhost:8000/v1/images/generations --json '{"prompt": "A glass 
   <img src=docs/assets/quantization_qwen21_turbo.png >
 </div>
 
-<p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">Quick Examples</a>. Detailed usage and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
+<p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">quick examples</a>. Detailed usage and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
 
 ## 🌐Community Integration
 
