@@ -70,6 +70,33 @@ curl -s http://localhost:8000/v1/videos --json '{"prompt":"The astronaut crosses
   <img src=docs/assets/h3-single-no-fp6-fp6.gif >
 </div>
 
+<p align="justify">Quantization is a train-free path from a full-precision checkpoint to a smaller, faster one. Convert once into a self-contained directory, then serve that directory with FFPA 8-bit attention and a compiled transformer:</p>
+
+```bash
+# 1) Convert: NVFP4 transformer + FP8 weight-only text encoder (Qwen-Image-2.1-Turbo: 31G -> 14G).
+python3 -m cache_dit.convert Qwen/Qwen-Image-2.1-Turbo \
+  --quantize-config 'nvfp4,text:float8_wo' \
+  --save-dir QUANT_DIR
+
+# 2) Serve the quantized checkpoint. Its manifest restores every component; no second quantization.
+CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve QUANT_DIR \
+  --attn-config 'FFPA,bits=8' \
+  --compile-config 'transformer' \
+  --port 8000
+
+# 3) Query the OpenAI-compatible endpoint and decode the returned PNG.
+curl -s http://localhost:8000/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt": "A glass teapot on a sunlit wooden table, steam curling upward, soft morning light.", "size": "1024x1024", "seed": 0, "response_format": "b64_json", "output_format": "png"}' \
+  | python3 -c "import sys, json, base64; open('quant.png', 'wb').write(base64.b64decode(json.load(sys.stdin)['data'][0]['b64_json']))"
+```
+
+<div align="center">
+  <img src=docs/assets/quantization_qwen21_turbo.png >
+</div>
+
+<p align="justify">Three prompts, identical seeds: BF16 baseline (left of each pair) vs NVFP4 + FFPA (bits=8) served from the converted directory (right).</p>
+
 <p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">Quick Examples</a>. Detailed usage and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
 
 ## 🌐Community Integration
