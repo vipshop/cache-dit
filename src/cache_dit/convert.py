@@ -1,4 +1,4 @@
-"""Module entry point for SVDQ checkpoint conversion.
+"""Module entry point for quantized diffusion pipeline conversion.
 
 This is equivalent to the ``cache-dit-convert`` console script.
 """

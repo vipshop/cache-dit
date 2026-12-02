@@ -5,7 +5,7 @@ Source of truth: `src/cache_dit/cli/entrypoint.py`, `src/cache_dit/cli/serve/`, 
 `docs/user_guide/CLI.md`; regenerate all three `--help` outputs after changing any of them.
 
 `generate` and `serve` share the common options below. `serve` adds HTTP/transport options, and
-`cache-dit-convert` / `python3 -m cache_dit.convert` is an independent offline SVDQ conversion command.
+`cache-dit-convert` / `python3 -m cache_dit.convert` is an independent offline TorchAO, native FP8/NVFP4, or SVDQ DQ pipeline conversion command.
 
 ### Config families at a glance
 
@@ -357,32 +357,41 @@ combined with VAE parallelism, and AdaLN cannot be combined with SVDQ few-shot l
 ## `cache-dit-convert`
 
 ```bash
-cache-dit-convert \
-  --model-path /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-svdq \
-  --quant-type svdq-int4-r128-dq
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-fp8 \
+  --quantize-config 'float8_per_row,text:float8_weight_only'
 
-# Equivalent module entry point
-python3 -m cache_dit.convert \
-  --model-path /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-svdq \
-  --quant-type svdq-int4-r128-dq
+# In-place mode for a source checkpoint that is too large to copy
+python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
+  --save-dir /path/to/MiniMax-H3 \
+  --quantize-config 'nvfp4,text:float8_weight_only'
 ```
 
 | Flag | Required | Default | Meaning |
 |---|---|---|---|
-| `--model-path` | Yes | — | Float diffusion-model directory |
-| `--save-dir` | Yes | — | Output directory for checkpoint and config |
-| `--quant-type` | Yes | — | SVDQ DQ type, e.g. `svdq-int4-r128-dq`, `svdq-nvfp4-r128-dq`, `svdq-fp8-r128-dq`, `svdq-w4a8-r128-dq`; underscores accepted |
+| `MODEL_DIR` (positional) | Yes | — | Float pipeline directory or Hub id |
+| `--save-dir` | Yes | — | Empty copy destination, or `MODEL_DIR` for in-place quantization; nested paths are rejected |
+| `--quantize-config` | Yes | — | Transformer and optional text-encoder types, with the generate grammar |
+| `--workflow` | ModularPipeline only | None | Modular workflow, e.g. `t2va`; rejected for ordinary pipelines |
 | `--torch-dtype {float16,bfloat16,float32}` | No | `bfloat16` | Pipeline load dtype |
 | `--device` | No | `cuda` | Quantization device |
-| `--svdq-params` | No | None | SVDQuant algorithm `k=v` options |
+| `--svdq-params` / `--svdq-config` | No | None | SVDQ algorithm `k=v` options |
 | `--verbose` | No | False | Detailed quantization logs |
 
-Only `_dq` types are supported. SVDQ FP8/W4A8/W1A4/W2A4/W3A4 require `--torch-dtype bfloat16`.
-`cache-dit-convert` is independent of generate acceleration flags. It loads a plain
-`DiffusionPipeline`, quantizes the primary `transformer`, and writes
-`<save-dir>/<quant_type>.safetensors` plus `<save-dir>/quant_config.json`.
+Supported: TorchAO `float8_per_row/per_tensor/per_block/weight_only`, `nvfp4`, and
+`nvfp4_weight_only`; native FP8/NVFP4 with `backend=cache_dit`; SVDQ `_dq`. TorchAO INT8/INT4,
+MXFP4, SVDQ PTQ, and few-shot are rejected. SVDQ FP8/W4A8/W1A4/W2A4/W3A4 require BF16.
+`--model-path` and `--quant-type` are deprecated aliases.
+
+`cache-dit-convert` is independent of generate acceleration flags. With a different `--save-dir`, it
+checks disk space, copies the complete source tree, verifies every copied source file byte-for-byte,
+and then removes only the copied float weights of quantized components. With `--save-dir MODEL_DIR`,
+it leaves every source file untouched and adds only `cache_dit_quant/` plus the root
+`quant_manifest.json`; in-place mode therefore increases total disk usage. Both modes store quantized
+configs and weights under `cache_dit_quant/<component>/`. Pass the resulting directory directly to
+generate or serve without another `--quantize-config`; `source_model` is selection/provenance metadata
+only. Native FP8/NVFP4 reject TP/DTensor after loading. Pre-quantized pipelines reject LoRA fusion and
+balanced device maps. Only SVDQ `runtime_kernel` and `lora_layout` are runtime overrides.
 
 ## Removed forms
 
@@ -399,5 +408,6 @@ Do not use: `--cache`, `--Fn`, `--Bn`, `--rdt`, `--parallel`, `--parallel-type`,
 `--disable-compile-repeated-blocks`, `--vae-tiling`, `--vae-slicing`, `--ray-use-compile`,
 `--disable-per-row`, and `--config`.
 
-They are covered by the `--xxx-params` lists and `--xxx-config` aliases above. The convert CLI keeps
-its own `--quant-type`; that flag is unrelated and still valid.
+They are covered by the `--xxx-params` lists and `--xxx-config` aliases above. The convert CLI still
+accepts `--model-path` and `--quant-type` as deprecated aliases for positional `MODEL_DIR` and
+`--quantize-config`.

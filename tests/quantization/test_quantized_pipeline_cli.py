@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,13 +18,17 @@ import pytest
 import torch
 from diffusers import DiffusionPipeline, ModelMixin, ModularPipeline
 from diffusers.configuration_utils import ConfigMixin, register_to_config
+from diffusers.modular_pipelines.modular_pipeline_utils import ComponentSpec
 from torch import nn
 
 from cache_dit.cli import generate, ray
 from cache_dit.cli.registers import ModelAdapter, ModelConfig, ModelRegistry, TaskType
 from cache_dit.cli.utils import get_args, maybe_postprocess_args
 from cache_dit.quantization import QuantizeConfig, quantize
-from cache_dit.quantization.serialization import save_quantized_pipeline
+from cache_dit.quantization.serialization import (
+  bind_quantized_pipeline_components,
+  save_quantized_pipeline,
+)
 
 SOURCE_MODEL = "unit-test/quantized-source"
 MODEL_NAME = "unit_test_quantized_model"
@@ -41,11 +46,19 @@ class TinyTransformer(ModelMixin, ConfigMixin):
     return self.proj_out(torch.tanh(self.proj_in(hidden_states)))
 
 
+class TinyVAE(ModelMixin, ConfigMixin):
+
+  @register_to_config
+  def __init__(self, channels: int = 4) -> None:
+    super().__init__()
+    self.conv = nn.Conv2d(channels, channels, 3, padding=1)
+
+
 class TinyPipeline(DiffusionPipeline):
 
-  def __init__(self, transformer, sample_sigmas=None) -> None:
+  def __init__(self, transformer, vae, sample_sigmas=None) -> None:
     super().__init__()
-    self.register_modules(transformer=transformer)
+    self.register_modules(transformer=transformer, vae=vae)
     self.register_to_config(sample_sigmas=sample_sigmas)
 
 
@@ -55,6 +68,20 @@ class StubModularPipeline(ModularPipeline):
   def __init__(self) -> None:
     self.updated_components = {}
     self.load_kwargs = None
+    self._component_specs = {
+      "transformer":
+      ComponentSpec(name="transformer",
+                    type_hint=TinyTransformer,
+                    subfolder="transformer",
+                    pretrained_model_name_or_path="org/source",
+                    default_creation_method="from_pretrained"),
+      "vae":
+      ComponentSpec(name="vae",
+                    type_hint=TinyVAE,
+                    subfolder="vae",
+                    pretrained_model_name_or_path="org/source",
+                    default_creation_method="from_pretrained"),
+    }
 
   @classmethod
   def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
@@ -119,13 +146,19 @@ def quantized_pipeline(tmp_path: Path) -> Path:
 
   if not torch.cuda.is_available():
     pytest.skip("cache-dit TorchAO quantization requires CUDA")
-  pipe = TinyPipeline(transformer=TinyTransformer(), sample_sigmas=[1.0, 0.5, 0.0])
+  pipe = TinyPipeline(transformer=TinyTransformer(), vae=TinyVAE(), sample_sigmas=[1.0, 0.5, 0.0])
+  source = tmp_path / "source"
+  pipe.save_pretrained(str(source))
   config = QuantizeConfig(backend="TORCHAO",
                           quant_type="float8_weight_only",
                           regional_quantize=False)
   pipe.transformer = quantize(pipe.transformer, config)
   save_dir = tmp_path / "renamed-export-0001"
-  save_quantized_pipeline(pipe, save_dir, {"transformer": config}, source_model=SOURCE_MODEL)
+  shutil.copytree(source, save_dir)
+  save_quantized_pipeline(pipe,
+                          save_dir, {"transformer": config},
+                          source_model=SOURCE_MODEL,
+                          source_dir=source)
   return save_dir
 
 
@@ -142,8 +175,8 @@ def _manifest_dir(root: Path, serialization: str) -> Path:
     "components": {
       "transformer": {
         "class": "test:TinyTransformer",
-        "config": "transformer/config.json",
-        "manifest": "quantized/transformer/component_manifest.json",
+        "config": "cache_dit_quant/transformer/config.json",
+        "manifest": "cache_dit_quant/transformer/component_manifest.json",
         "serialization": serialization,
       }
     },
@@ -278,6 +311,51 @@ def test_model_config_get_pipe_restores_quantized_components(quantized_pipeline:
   assert transformer._quantize_type == "float8_weight_only"
   assert type(transformer.proj_in.weight).__name__ == "Float8Tensor"
   assert call["kwargs"]["torch_dtype"] is torch.bfloat16
+  assert call["kwargs"]["local_files_only"] is True
+
+
+def test_relocated_checkpoint_loads_offline_without_source(quantized_pipeline: Path,
+                                                           monkeypatch) -> None:
+  moved = quantized_pipeline.parent / "relocated"
+  shutil.move(str(quantized_pipeline), str(moved))
+  shutil.rmtree(quantized_pipeline.parent / "source")
+  empty_cache = quantized_pipeline.parent / "empty-hf-cache"
+  empty_cache.mkdir()
+  monkeypatch.setenv("HF_HOME", str(empty_cache))
+  monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+  monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+
+  config = ModelConfig(task_type=TaskType.T2I,
+                       model_name_or_path="unused",
+                       pipeline_class=TinyPipeline)
+  pipe = config.get_pipe(_cli_args(model_path=str(moved)))
+  assert pipe.transformer._quantize_type == "float8_weight_only"
+  assert isinstance(pipe.vae, TinyVAE)
+
+
+def test_modular_binding_only_rewrites_local_component_specs(tmp_path: Path) -> None:
+  root = tmp_path / "checkpoint"
+  (root / "vae").mkdir(parents=True)
+  local = ComponentSpec(name="vae",
+                        type_hint=TinyVAE,
+                        subfolder="vae",
+                        pretrained_model_name_or_path="/old/source",
+                        revision="main",
+                        default_creation_method="from_pretrained")
+  external = ComponentSpec(name="text_encoder",
+                           type_hint=TinyVAE,
+                           subfolder="vae",
+                           pretrained_model_name_or_path="org/external",
+                           revision="main",
+                           default_creation_method="from_pretrained")
+  pipe = SimpleNamespace(_component_specs={"vae": local, "text_encoder": external})
+
+  assert bind_quantized_pipeline_components(pipe, root, ["vae"]) == ["vae"]
+  assert local.pretrained_model_name_or_path == str(root)
+  assert local.revision is None
+  assert local.subfolder == "vae"
+  assert external.pretrained_model_name_or_path == "org/external"
+  assert external.revision == "main"
 
 
 def test_modular_get_pipe_injects_quantized_components_before_load(
@@ -304,6 +382,10 @@ def test_modular_get_pipe_injects_quantized_components_before_load(
     "dtype": {
       "transformer": torch.bfloat16,
       "default": torch.float32
+    },
+    "local_files_only": {
+      "transformer": True,
+      "vae": True,
     },
   }
 

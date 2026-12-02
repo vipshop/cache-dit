@@ -455,11 +455,6 @@ Video request fields: `prompt`, `seconds` or `num_frames`, `size`, `fps`, `seed`
 ## `cache_dit.convert`
 
 ```bash
-cache-dit-convert /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-fp8 \
-  --quantize-config 'float8_per_row,text:float8_weight_only'
-
-# Equivalent module entry point
 python3 -m cache_dit.convert /path/to/FLUX.1-dev \
   --save-dir ./FLUX.1-dev-fp8 \
   --quantize-config 'float8_per_row,text:float8_weight_only'
@@ -468,7 +463,7 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 | Option | Meaning | Values (default/required) |
 |---|---|---|
 | `MODEL_DIR` | Source floating-point pipeline directory or Hub id | Positional; required |
-| `--save-dir` | Empty output directory for the complete quantized pipeline | Path; required; must differ from `MODEL_DIR` |
+| `--save-dir` | Empty output directory for a complete copy, or `MODEL_DIR` for in-place quantization | Path; required; directories must not contain one another |
 | `--quantize-config` | Transformer and optional primary text-encoder quantization | Same grammar as generate; required |
 | `--workflow` | Workflow used to load a `ModularPipeline` | For example `t2va`; required for modular sources, rejected otherwise |
 | `--torch-dtype` | Pipeline load dtype | `float16`, `bfloat16`, `float32`; default `bfloat16` |
@@ -481,10 +476,18 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 `_dq` types. TorchAO INT8/INT4, MXFP4, SVDQ PTQ, and SVDQ few-shot are not accepted by this offline
 workflow. SVDQ FP8, W4A8, W1A4, W2A4, and W3A4 require `--torch-dtype bfloat16`.
 
-The converter writes a self-contained pipeline directory with `quant_manifest.json`, ordinary
-unquantized component weights, quantized component configs, and per-component checkpoints under
-`quantized/<component>/`. See [Quantized Pipeline Converter CLI](QUANTIZATION.md#quantized-pipeline-converter-cli)
-for the supported types and complete layout.
+With a different `--save-dir`, the converter checks disk space and copies the complete `MODEL_DIR`
+before quantization. It verifies every copied source file byte-for-byte, removes the copied float
+weights of quantized components, and writes their configs and checkpoints under
+`cache_dit_quant/<component>/`. The root `quant_manifest.json` is written last. If the copy does not
+fit, conversion exits before copying and suggests an in-place command.
+
+With `--save-dir MODEL_DIR`, no original file is copied, deleted, or rewritten. The converter adds
+only `cache_dit_quant/` and `quant_manifest.json`, then verifies that source file size and mtime
+signatures are unchanged. In-place mode keeps the float weights, so total disk usage increases even
+though runtime memory uses the quantized components. Hub inputs are resolved to a complete local
+snapshot after a disk precheck. See [Quantized Pipeline Converter CLI](QUANTIZATION.md#quantized-pipeline-converter-cli)
+for examples and the complete layout.
 
 Generate from or serve the converted directory directly, without another `--quantize-config`:
 
@@ -499,7 +502,7 @@ Native FP8/NVFP4 also reject TP/DTensor after loading. Only SVDQ `runtime_kernel
 may be overridden with `--svdq-config`; other algorithm settings are fixed by the checkpoint. On a
 serialized SVDQ checkpoint, `--offload-config svdq` means generic layerwise module offload, not a
 new few-shot quantization pass. Custom float component overrides cannot replace quantized components.
-`cache_dit.load` accepts an individual `quantized/<component>/` directory containing
+`cache_dit.load` accepts an individual `cache_dit_quant/<component>/` directory containing
 `component_manifest.json`, as well as the legacy SVDQ file/directory forms.
 
 ## Compatibility notes

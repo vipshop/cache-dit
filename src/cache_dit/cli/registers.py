@@ -741,6 +741,7 @@ class ModelConfig:
     if quantized_manifest is not None and self.has_lora:
       raise ValueError("LoRA fusion into a pre-quantized checkpoint is not supported; fuse LoRA "
                        "before running cache_dit.convert.")
+    offline_kwargs = {"local_files_only": True} if quantized_manifest is not None else {}
     if self.is_modular_pipeline:
       # diffusers modular pipelines load the pipeline class from the model config first, then
       # load the components separately (`load_components`), instead of one-shot `from_pretrained`.
@@ -755,10 +756,17 @@ class ModelConfig:
         pipe = self.pipeline_class.from_pretrained(
           model_path,
           trust_remote_code=self.trust_remote_code,
+          **offline_kwargs,
         )
+      local_components = []
       if quantized_manifest is not None:
-        from ..quantization.serialization import load_quantized_pipeline_components
+        from ..quantization.serialization import (
+          bind_quantized_pipeline_components,
+          load_quantized_pipeline_components,
+        )
 
+        local_components = bind_quantized_pipeline_components(
+          pipe, model_path, quantized_manifest.get("local_components", []))
         logger.info("Loading quantized modular pipeline components from %s ...", model_path)
         quantized_components = load_quantized_pipeline_components(
           model_path,
@@ -778,6 +786,13 @@ class ModelConfig:
         load_kwargs["workflow"] = self.modular_workflow
       if self.modular_load_overrides:
         load_kwargs.update(self.modular_load_overrides)
+      if local_components:
+        existing_offline = load_kwargs.get("local_files_only")
+        local_files_only = dict(existing_offline) if isinstance(existing_offline, dict) else {}
+        if existing_offline is True:
+          local_files_only["default"] = True
+        local_files_only.update({name: True for name in local_components})
+        load_kwargs["local_files_only"] = local_files_only
       pipe.load_components(**load_kwargs)
       if self.post_init_hook is not None:
         self.post_init_hook(pipe, **kwargs)
@@ -809,6 +824,7 @@ class ModelConfig:
       quantization_config=pipeline_quantization_config,
       device_map="balanced" if args.device_map_balance else None,
       trust_remote_code=self.trust_remote_code,
+      **offline_kwargs,
       **component_kwargs,
     )  # type: LoraBaseMixin
     if self.post_init_hook is not None:

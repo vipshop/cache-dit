@@ -72,7 +72,7 @@ supports TorchAO FP8/NVFP4, native FP8/NVFP4, and SVDQ DQ; the example below qua
 transformer and its primary text encoder:
 
 ```bash
-cache-dit-convert black-forest-labs/FLUX.1-dev \
+python3 -m cache_dit.convert black-forest-labs/FLUX.1-dev \
   --save-dir ./FLUX.1-dev-fp8 \
   --quantize-config 'float8_per_row,text:float8_weight_only'
 
@@ -87,7 +87,7 @@ python3 -m cache_dit.serve ./FLUX.1-dev-fp8 \
 
 The output directory name is arbitrary: `quant_manifest.json` records the source model used for
 selection. Do not repeat `--quantize-config` when loading it. Modular pipelines additionally require
-`--workflow`, for example `cache-dit-convert MiniMaxAI/MiniMax-H3 --workflow t2va ...`. See the
+`--workflow`, for example `python3 -m cache_dit.convert MiniMaxAI/MiniMax-H3 --workflow t2va ...`. See the
 [quantized pipeline converter guide](user_guide/QUANTIZATION.md#quantized-pipeline-converter-cli) for
 all supported types, the checkpoint layout, and runtime restrictions.
 

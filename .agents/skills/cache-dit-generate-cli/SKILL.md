@@ -1,6 +1,6 @@
 ---
 name: cache-dit-generate-cli
-description: "Use when running, composing or debugging any Cache-DiT CLI: `cache_dit.generate` / `cache-dit-generate`, the OpenAI-compatible `cache_dit.serve` / `cache-dit-serve` server, or `cache-dit-convert` SVDQ checkpoint conversion. Covers model/example selection, cache and calibrators, TorchAO/SVDQuant quantization, attention backends, parallel degrees, CPU/AdaLN offload, torch.compile, sampling, serving endpoints and conversion artifacts. 触发词：generate CLI、serve CLI、convert CLI、命令行推理、服务启动、模型转换、--sampling-config、--compile-config、FLUX e2e、多卡推理。"
+description: "Use when running, composing or debugging any Cache-DiT CLI: `cache_dit.generate` / `cache-dit-generate`, the OpenAI-compatible `cache_dit.serve` / `cache-dit-serve` server, or `cache-dit-convert` quantized-pipeline conversion. Covers model/example selection, cache and calibrators, TorchAO/native FP8/NVFP4/SVDQuant quantization, attention backends, parallel degrees, CPU/AdaLN offload, torch.compile, sampling, serving endpoints and conversion artifacts. 触发词：generate CLI、serve CLI、convert CLI、命令行推理、服务启动、模型转换、--sampling-config、--compile-config、FLUX e2e、多卡推理。"
 argument-hint: "说明要用的命令（generate/serve/convert）、模型或 example、GPU 数、显存预算和目标（速度、显存、精度、多卡、量化、服务、转换）。"
 user-invocable: true
 ---
@@ -13,7 +13,7 @@ user-invocable: true
 
 - `python -m cache_dit.generate` / `cache-dit-generate`：单次生成、性能与精度验收；
 - `python -m cache_dit.serve` / `cache-dit-serve`：本地 OpenAI 兼容图像/视频服务；
-- `cache-dit-convert`：把浮点模型离线转换为序列化 SVDQ DQ checkpoint。
+- `cache-dit-convert` / `python3 -m cache_dit.convert`：把浮点 pipeline 离线转换为可自包含重载的 TorchAO、native FP8/NVFP4 或 SVDQ DQ checkpoint。
 
 三者共享模型 selector、量化、并行和采样概念，但 `serve` 增加 HTTP/传输选项，`convert` 是独立离线工具。完整逐项选项见 [`references/options.md`](./references/options.md) 和仓库文档 `docs/user_guide/CLI.md`。
 
@@ -122,36 +122,39 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 - 组件 modifier 必须配 >1 的并行轴；VAE tiling/slicing 不可与 VAE-P 组合；AdaLN 不可与 SVDQ few-shot layerwise offload 组合。
 - 启动即拒绝：CUDA Graph、full graph、transformer/text/controlnet 的 dynamic compile、max-autotune、关闭 regional compile、device-map、profiler/memory tracking。详细限制见 `docs/user_guide/SERVING.md`。
 
-## 4. `cache-dit-convert`：SVDQ checkpoint 转换
+## 4. `cache-dit-convert`：完整量化 pipeline 转换
 
 ```bash
-cache-dit-convert \
-  --model-path /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-svdq \
-  --quant-type svdq-int4-r128-dq
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
+  --save-dir ./FLUX.1-dev-fp8 \
+  --quantize-config 'float8_per_row,text:float8_weight_only'
 
-# 等价模块入口
-python3 -m cache_dit.convert \
-  --model-path /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-svdq \
-  --quant-type svdq-int4-r128-dq
+# 源目录过大时原地增加量化权重，保留全部原文件
+python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
+  --save-dir /path/to/MiniMax-H3 \
+  --quantize-config 'nvfp4,text:float8_weight_only'
 ```
 
 | 选项 | 必填 | 默认 | 含义 |
 |---|---|---|---|
-| `--model-path` | 是 | — | 浮点 diffusion 模型目录 |
-| `--save-dir` | 是 | — | 量化 checkpoint 与 config 输出目录 |
-| `--quant-type` | 是 | — | SVDQ DQ 类型，如 `svdq-int4-r128-dq`、`svdq-nvfp4-r128-dq`、`svdq-fp8-r128-dq`、`svdq-w4a8-r128-dq`；也接受下划线 |
+| `MODEL_DIR` | 是 | — | 浮点 diffusion 模型目录或 Hub id，位置参数 |
+| `--save-dir` | 是 | — | 空的完整复制输出目录，或 `MODEL_DIR` 本身进入原地模式；两者不得互相包含 |
+| `--quantize-config` | 是 | — | transformer 与可选主 text encoder 配置，语法同 generate |
+| `--workflow` | ModularPipeline 必填 | None | 例如 `t2va`；普通 DiffusionPipeline 不可传 |
 | `--torch-dtype {float16,bfloat16,float32}` | 否 | `bfloat16` | 加载浮点 pipeline 的 dtype |
 | `--device` | 否 | `cuda` | 量化执行设备 |
-| `--svdq-params` | 否 | None | SVDQuant 算法选项 `k=v,k=v` |
+| `--svdq-params` / `--svdq-config` | 否 | None | SVDQ 算法选项 `k=v,k=v` |
 | `--verbose` | 否 | False | 打印详细量化信息 |
 
-- 只支持以 `_dq` 结尾的 SVDQ dynamic 类型；FP8/W4A8/W1A4/W2A4/W3A4 必须配 `--torch-dtype bfloat16`。
-- 这是独立离线工具，不接受 generate 的 `--cache-config`、`--parallel-config`、`--compile-config`、`--sampling-config` 等参数。
-- 加载普通 `DiffusionPipeline`，量化主 `transformer` partition；多 workflow checkpoint 只处理主 partition。
-- 输出 `<save-dir>/<quant_type>.safetensors` 与 `<save-dir>/quant_config.json`。
-- 加载：`pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.1-dev-svdq")`。
+- 支持 TorchAO 六种 FP8/NVFP4 类型、native FP8/NVFP4 与 SVDQ `_dq`；不支持 TorchAO INT8/INT4、MXFP4、SVDQ PTQ/few_shot 的离线转换。
+- SVDQ FP8/W4A8/W1A4/W2A4/W3A4 必须配 `--torch-dtype bfloat16`。旧 `--model-path` / `--quant-type` 是弃用别名。
+- 这是独立离线工具，不接受 generate 的 cache/parallel/compile/sampling 参数。普通 pipeline 量化所有 transformer partition；ModularPipeline 必须显式给 `--workflow`。
+- 独立模式先做磁盘预检，再完整复制 `MODEL_DIR`；复制结果逐字节校验后，仅删除已量化组件的旧模型权重与分片索引。空间不足时在复制前失败并提示原地命令。
+- 原地模式不复制、不删除、不改写任何源文件，只新增 `cache_dit_quant/` 与根 `quant_manifest.json`；原浮点权重保留，因此总磁盘占用增加，但运行时只加载量化组件。
+- 两种模式的量化 config、manifest 和权重都位于 `cache_dit_quant/<component>/`；非量化权重、配置、资产和自定义代码随完整目录保留。
+- 重载直接运行 `python3 -m cache_dit.generate ./FLUX.1-dev-fp8` 或 `python3 -m cache_dit.serve ./FLUX.1-dev-fp8`，不要再传 `--quantize-config`。目录可任意重命名，manifest 的 `source_model` 只用于模型选择与溯源，不提供运行时权重。
+- native FP8/NVFP4 重载后不可 TP/DTensor；预量化 checkpoint 不可再融合 LoRA 或用 `device_map=balanced`。SVDQ 只允许用 `--svdq-config` 覆盖 `runtime_kernel` 和 `lora_layout`。
+- 单组件可用 `cache_dit.load(module, "./FLUX.1-dev-fp8/cache_dit_quant/transformer")`；旧 SVDQ 文件/目录加载保持兼容。
 
 ## 5. generate / serve 参数家族速查
 
@@ -378,5 +381,5 @@ C1_DBCache_F1B0_W8I1M0MC3_R0.2_CFG0_T1O1_Ulysses2_UF8K_G16_float8_per_row_native
 
 1. 同步更新 `docs/user_guide/CLI.md`、`docs/EXAMPLES.md` 与 `docs/user_guide/SERVING.md`；
 2. 同步本 skill 的 recipe 和 `references/options.md`；
-3. 重新导出并核对 `cache_dit.generate --help`、`cache_dit.serve --help`、`cache-dit-convert --help`；
+3. 重新导出并核对 `cache_dit.generate --help`、`cache_dit.serve --help`、`python3 -m cache_dit.convert --help`；
 4. 跑 `mkdocs build --strict` 和对应 pytest 子集。

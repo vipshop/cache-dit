@@ -26,7 +26,7 @@ The positional argument and acceleration flags are the same as `cache_dit.genera
 A checkpoint produced by `cache-dit-convert` can be served directly. Its `quant_manifest.json` supplies model selection and the Ray workers restore the quantized components from the same directory; do not pass `--quantize-config` again:
 
 ```bash
-cache-dit-convert /path/to/FLUX.1-dev \
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
   --save-dir ./FLUX.1-dev-fp8 \
   --quantize-config 'float8_per_row,text:float8_weight_only'
 

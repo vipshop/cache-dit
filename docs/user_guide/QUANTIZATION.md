@@ -239,7 +239,7 @@ Requirements and limits:
   prefer `in_features % 256 == 0` and `out_features % 128 == 0`, which avoids
   padding copies.
 - `calibrate_fn` and TP/DTensor sharding after checkpoint loading are not supported.
-  `cache-dit-convert --quantize-config 'nvfp4,backend=cache_dit'` serializes the
+  `python3 -m cache_dit.convert --quantize-config 'nvfp4,backend=cache_dit'` serializes the
   packed native weights into a complete pipeline checkpoint. The lower-level
   `QuantizeConfig(serialize_to=...)` spelling remains SVDQ-only.
 - `nvfp4_weight_only` continues to use TorchAO, and `AUTO` still routes plain
@@ -876,7 +876,7 @@ pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
 pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.1-dev-svdq-fp8-r128/")
 ```
 
-The converter CLI also accepts FP8 DQ types, for example <span style="color:#c77dff;">cache-dit-convert --quant-type svdq-fp8-r128-dq ...</span>. Checkpoint loading currently supports ordinary single-GPU modules; DTensor/TP and layerwise-offload checkpoint paths are rejected. The W4A4 fused-MLP epilogue is not yet implemented for SVDQ-FP8, so <span style="color:#c77dff;">fused_mlp=True</span> is explicitly rejected.
+The converter CLI also accepts FP8 DQ types, for example <span style="color:#c77dff;">python3 -m cache_dit.convert --quantize-config svdq_fp8_r128_dq ...</span>. Checkpoint loading currently supports ordinary single-GPU modules; DTensor/TP and layerwise-offload checkpoint paths are rejected. The W4A4 fused-MLP epilogue is not yet implemented for SVDQ-FP8, so <span style="color:#c77dff;">fused_mlp=True</span> is explicitly rejected.
 
 ## SVDQuant-W4A8
 
@@ -891,7 +891,7 @@ pipe.transformer = cache_dit.quantize(
 )
 ```
 
-The generate CLI accepts the corresponding <span style="color:#c77dff;">--quantize-params quant_type=svdq_w4a8_r{32|64|128}_dq</span> types, and the converter accepts <span style="color:#c77dff;">--quant-type svdq-w4a8-r64-dq</span> with BF16 source weights.
+The generate CLI accepts the corresponding <span style="color:#c77dff;">--quantize-params quant_type=svdq_w4a8_r{32|64|128}_dq</span> types, and the converter accepts <span style="color:#c77dff;">python3 -m cache_dit.convert --quantize-config svdq_w4a8_r64_dq</span> with BF16 source weights.
 
 PTQ uses the type without `_dq`, for example <span style="color:#c77dff;">svdq_w4a8_r64</span>, plus the same <span style="color:#c77dff;">calibrate_fn</span> and activation-derived smoothing described in the SVDQ-FP8 PTQ section. Unobserved layers are skipped.
 
@@ -1395,11 +1395,6 @@ TorchAO INT8/INT4, MXFP4, and SVDQ `smooth_strategy=few_shot` are rejected by th
 ### CLI reference
 
 ```bash
-cache-dit-convert /path/to/FLUX.1-dev \
-  --save-dir ./FLUX.1-dev-fp8 \
-  --quantize-config 'float8_per_row,text:float8_weight_only'
-
-# Equivalent module entry point
 python3 -m cache_dit.convert /path/to/FLUX.1-dev \
   --save-dir ./FLUX.1-dev-fp8 \
   --quantize-config 'float8_per_row,text:float8_weight_only'
@@ -1408,7 +1403,7 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 | Argument | Required | Default | Description |
 | :--- | :---: | :---: | :--- |
 | `MODEL_DIR` | yes | — | Source diffusers pipeline directory or Hub repository id, passed positionally. |
-| `--save-dir` | yes | — | Empty output directory. It must differ from the source model directory. |
+| `--save-dir` | yes | — | Empty output directory for a complete copy, or `MODEL_DIR` itself for in-place quantization. The two directories must not contain one another. |
 | `--quantize-config` | yes | — | Transformer and optional text-encoder configuration, using the same grammar as generate, for example `float8_per_row,text:float8_weight_only` or `nvfp4,backend=cache_dit`. |
 | `--workflow` | modular only | — | Workflow used to load a `ModularPipeline`, for example `t2va`. It is rejected for an ordinary `DiffusionPipeline`. |
 | `--torch-dtype` | no | `bfloat16` | Floating-point pipeline load dtype: `float16`, `bfloat16`, or `float32`. SVDQ FP8/W4A8/W1A4/W2A4/W3A4 require BF16 source weights. |
@@ -1422,43 +1417,73 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 
 ```bash
 # TorchAO FP8 transformer and weight-only FP8 primary text encoder
-cache-dit-convert /path/to/FLUX.1-dev \
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
   --save-dir ./FLUX.1-dev-torchao-fp8 \
   --quantize-config 'float8_per_row,text:float8_weight_only'
 
 # Cache-DiT native NVFP4 transformer
-cache-dit-convert /path/to/FLUX.1-dev \
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
   --save-dir ./FLUX.1-dev-native-nvfp4 \
   --quantize-config 'nvfp4,backend=cache_dit'
 
 # SVDQ NVFP4 DQ with weight-derived smoothing
-cache-dit-convert /path/to/FLUX.1-dev \
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
   --save-dir ./FLUX.1-dev-svdq-nvfp4 \
   --quantize-config 'svdq_nvfp4_r32_dq' \
   --svdq-config 'smooth_strategy=weight,calibrate_precision=medium'
 
 # Modular T2VA pipeline
-cache-dit-convert MiniMaxAI/MiniMax-H3 --workflow t2va \
+python3 -m cache_dit.convert MiniMaxAI/MiniMax-H3 --workflow t2va \
   --save-dir ./MiniMax-H3-torchao-nvfp4 \
+  --quantize-config 'nvfp4,text:float8_weight_only'
+
+# In-place quantization when the source checkpoint is too large to copy
+python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
+  --save-dir /path/to/MiniMax-H3 \
   --quantize-config 'nvfp4,text:float8_weight_only'
 ```
 
+### Copy and in-place conversion
+
+With different `MODEL_DIR` and `--save-dir` paths, the converter copies the complete source directory before loading and quantizing the copied pipeline. The copy includes unquantized weights, pipeline configs, tokenizers, schedulers, custom Python code, assets, and other workflow partitions. Hub inputs are first resolved to a complete local snapshot; the converter checks the Hub cache space before downloading it.
+
+Before copying, the converter checks available space for the complete source copy plus a conservative reserve derived from the components being quantized. If space is insufficient, it exits before copying and suggests using the source directory as `--save-dir`.
+
+With `--save-dir MODEL_DIR`, the converter quantizes in place:
+
+- No source file is copied, deleted, or rewritten.
+- Existing float weights remain on disk.
+- Only `cache_dit_quant/` and the root `quant_manifest.json` are added.
+- Source file size and modification-time signatures are checked before the manifest is written.
+
+In-place mode avoids the extra full copy, but it increases total disk usage because both float and quantized weights remain. At runtime, the quantized components are restored from `cache_dit_quant/`; their original float weights are not loaded into memory.
+
+A failed conversion can leave a partial output directory or `cache_dit_quant/` without a manifest. Inspect and remove that partial output before retrying; the converter does not delete it automatically.
+
 ### Checkpoint layout and loading
 
-The output is self-contained. Unquantized components are saved with their normal `save_pretrained` implementations. Quantized component configs live in their usual component directories, while weights and metadata live under `quantized/`:
+Both modes use `cache_dit_quant/` for quantized component configs, manifests, and weights. In independent mode, the copied float weights of quantized components are removed only after every source file has been verified byte-for-byte. In-place mode keeps those float weights.
 
 ```text
 SAVE_DIR/
-├── model_index.json                 # or modular_model_index.json
-├── quant_manifest.json              # source model, pipeline class, component entries
-├── transformer/config.json
-├── quantized/transformer/
-│   ├── component_manifest.json
-│   ├── weights.safetensors          # TorchAO and native FP8/NVFP4
-│   ├── buffers.safetensors          # optional non-persistent buffers
-│   └── attributes.safetensors       # optional direct tensor attributes, including RoPE state
-└── ...                              # schedulers, VAE, tokenizers, and other components
+├── model_index.json                 # copied unchanged; or modular_model_index.json
+├── quant_manifest.json              # written last; source model and component entries
+├── transformer/
+│   └── config.json                  # copied unchanged in both modes
+├── vae/
+│   └── ...                          # unquantized weights copied unchanged
+├── assets/
+│   └── ...                          # assets and custom code copied unchanged
+└── cache_dit_quant/
+    └── transformer/
+        ├── config.json              # config used to rebuild the quantized component
+        ├── component_manifest.json
+        ├── weights.safetensors      # TorchAO and native FP8/NVFP4
+        ├── buffers.safetensors      # optional non-persistent buffers
+        └── attributes.safetensors   # optional direct tensor attributes, including RoPE state
 ```
+
+Independent mode removes only files recognized as model weights by diffusers, plus their shard index files. Other files in a quantized component directory, including custom code and non-weight tensor assets, are preserved. The full byte comparison is intentionally strict and reads the copied model files once before deletion.
 
 An SVDQ component instead stores `{quant_type}.safetensors` plus `quant_config.json`, and may include `base.safetensors` for unquantized weights. Tensor attributes and non-persistent buffers are restored alongside every format; loading fails if any parameter, buffer, or saved tensor attribute remains on the meta device.
 
@@ -1474,9 +1499,11 @@ python3 -m cache_dit.serve ./FLUX.1-dev-torchao-fp8 \
   --cache-config 'DBCache,rdt=0.12' --compile-config 'transformer' --port 8000
 ```
 
-The manifest's `source_model` selects the registered model even when the output directory has an arbitrary name. Do not pass `--quantize-config` again: quantized checkpoints reject a second quantization pass. For SVDQ checkpoints, only the runtime-only `runtime_kernel` and `lora_layout` overrides are accepted through `--svdq-config`; quantization algorithms, devices, smoothing, and fused-MLP settings are fixed by the checkpoint.
+The manifest's `source_model` is model-selection and provenance metadata only. It is never used to load runtime weights or components. Quantized components and copied non-quantized components load from the current checkpoint directory, including after the directory is moved and the original source is removed. Ordinary pipelines use local-only loading; Modular pipelines bind locally present components to the current directory and leave external component specs unchanged. A Modular source that requires additional external repositories must have those components included in `MODEL_DIR` for a self-contained result.
 
-`cache_dit.load` also accepts an individual component directory containing `component_manifest.json`. The legacy SVDQ checkpoint file/directory forms remain supported. LoRA must be fused before conversion, and `device_map=balanced` is not supported for pre-quantized pipeline components.
+Do not pass `--quantize-config` again: quantized checkpoints reject a second quantization pass. For SVDQ checkpoints, only the runtime-only `runtime_kernel` and `lora_layout` overrides are accepted through `--svdq-config`; quantization algorithms, devices, smoothing, and fused-MLP settings are fixed by the checkpoint.
+
+`cache_dit.load` also accepts an individual `cache_dit_quant/<component>/` directory containing `component_manifest.json`. The legacy SVDQ checkpoint file/directory forms remain supported. LoRA must be fused before conversion, and `device_map=balanced` is not supported for pre-quantized pipeline components.
 
 ## SVDQ Runtime Kernel
 

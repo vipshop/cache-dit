@@ -30,12 +30,15 @@ from cache_dit.quantization.fp8.linear import QW8A8Linear
 from cache_dit.quantization.serialization import (
   _config_snapshot,
   _restore_config,
+  _verify_copied_source,
+  _verify_in_place_source,
   detect_quantized_pipeline,
   get_quantized_pipeline_source,
   load_quantized_component,
   load_quantized_pipeline_components,
   save_quantized_component,
   save_quantized_pipeline,
+  snapshot_source_files,
 )
 
 WORK_ROOT = Path(__file__).resolve().parents[2] / ".tmp" / "quantized_workflow_tests"
@@ -658,7 +661,8 @@ def test_component_without_save_config_is_rejected(work_dir: Path) -> None:
   with pytest.raises(TypeError, match="does not provide"):
     save_quantized_pipeline(pipe,
                             work_dir / "pipe", {"transformer": _torchao_config("float8_per_row")},
-                            source_model="org/tiny")
+                            source_model="org/tiny",
+                            source_dir=work_dir)
 
 
 def test_pipeline_manifest_detection(work_dir: Path) -> None:
@@ -678,7 +682,8 @@ def test_pipeline_manifest_detection(work_dir: Path) -> None:
     "source_model": "org/tiny-model",
     "components": {
       "transformer": {
-        "manifest": "quantized/transformer/component_manifest.json"
+        "config": "cache_dit_quant/transformer/config.json",
+        "manifest": "cache_dit_quant/transformer/component_manifest.json"
       }
     },
   }
@@ -707,39 +712,73 @@ def test_pipeline_manifest_detection(work_dir: Path) -> None:
     detect_quantized_pipeline(
       _mutated("no-components", lambda payload: payload.update(components={})))
 
+  def _old_layout(payload):
+    payload["components"]["transformer"] = {
+      "config": "transformer/config.json",
+      "manifest": "quantized/transformer/component_manifest.json",
+    }
+
+  with pytest.raises(ValueError, match="must live under cache_dit_quant"):
+    detect_quantized_pipeline(_mutated("old-layout", _old_layout))
+
+
+def test_copy_verification_rejects_missing_and_empty_sources(work_dir: Path) -> None:
+  destination = work_dir / "destination"
+  destination.mkdir()
+  with pytest.raises(RuntimeError, match="not a directory"):
+    _verify_copied_source(work_dir / "missing", destination)
+  empty = work_dir / "empty"
+  empty.mkdir()
+  with pytest.raises(RuntimeError, match="no source files"):
+    _verify_copied_source(empty, destination)
+
+
+def test_in_place_verification_detects_changed_files(work_dir: Path) -> None:
+  source_file = work_dir / "config.json"
+  source_file.write_text("{}\n", encoding="utf-8")
+  snapshot = snapshot_source_files(work_dir)
+  source_file.write_text('{"changed": true}\n', encoding="utf-8")
+  with pytest.raises(RuntimeError, match="changed=.*config.json"):
+    _verify_in_place_source(work_dir, snapshot)
+
 
 @requires_cuda
 def test_pipeline_save_preserves_config_and_skips_float_weights(work_dir: Path) -> None:
-  """A saved pipeline keeps `sample_sigmas` and never duplicates quantized float weights."""
+  """A copied pipeline keeps source configs and removes only quantized float weights."""
 
   torch.manual_seed(9)
   config = _torchao_config("float8_per_row")
   pipe = TinyPipeline(transformer=TinyTransformer(), vae=TinyVAE(), sample_sigmas=[1.0, 0.5, 0.0])
+  source = work_dir / "source"
+  pipe.save_pretrained(str(source))
   pipe.transformer = quantize(pipe.transformer, config)
 
   save_dir = work_dir / "quantized-pipeline"
+  shutil.copytree(source, save_dir)
   manifest_path = save_quantized_pipeline(pipe,
                                           save_dir, {"transformer": config},
-                                          source_model="org/tiny-model")
+                                          source_model="org/tiny-model",
+                                          source_dir=source)
   manifest = _read_json(manifest_path)
   assert manifest["format"] == "cache_dit_quantized_pipeline"
   assert manifest["pipeline_class"] == f"{__name__}:TinyPipeline"
   assert manifest["source_model"] == "org/tiny-model"
+  assert manifest["local_components"] == ["transformer", "vae"]
   assert manifest["components"]["transformer"] == {
     "class": f"{__name__}:TinyTransformer",
-    "config": "transformer/config.json",
-    "manifest": "quantized/transformer/component_manifest.json",
+    "config": "cache_dit_quant/transformer/config.json",
+    "manifest": "cache_dit_quant/transformer/component_manifest.json",
     "serialization": "torchao",
   }
 
   pipeline_config = _read_json(save_dir / "model_index.json")
   assert pipeline_config["sample_sigmas"] == [1.0, 0.5, 0.0]
   assert pipeline_config["_class_name"] == "TinyPipeline"
-
-  # The quantized component keeps only its config; the checkpoint lives under `quantized/`.
-  assert sorted(path.name for path in (save_dir / "transformer").iterdir()) == ["config.json"]
-  assert (save_dir / "quantized" / "transformer" / "weights.safetensors").is_file()
-  # Unquantized components still ship their float weights.
+  assert (source / "model_index.json").read_bytes() == (save_dir / "model_index.json").read_bytes()
+  assert (source / "transformer" / "config.json").read_bytes() == (save_dir / "transformer" /
+                                                                   "config.json").read_bytes()
+  assert not any(path.suffix == ".safetensors" for path in (save_dir / "transformer").iterdir())
+  assert (save_dir / "cache_dit_quant" / "transformer" / "weights.safetensors").is_file()
   assert any(path.suffix == ".safetensors" for path in (save_dir / "vae").iterdir())
 
   components = load_quantized_pipeline_components(save_dir)
@@ -747,12 +786,31 @@ def test_pipeline_save_preserves_config_and_skips_float_weights(work_dir: Path) 
   restored = components["transformer"]
   assert isinstance(restored, TinyTransformer)
   assert type(restored.proj_in.weight).__name__ == "Float8Tensor"
-  # TorchAO tensors stay on the CPU unless the loader is told otherwise, so compare the
-  # dequantized weights instead of running a cross-device forward.
   with torch.no_grad():
     assert torch.equal(pipe.transformer.proj_in.weight.dequantize().cpu(),
                        restored.proj_in.weight.dequantize().cpu())
     assert torch.equal(pipe.transformer.proj_out.bias.cpu(), restored.proj_out.bias.cpu())
+
+
+@requires_cuda
+def test_pipeline_verification_failure_keeps_float_weights(work_dir: Path) -> None:
+  pipe = TinyPipeline(transformer=TinyTransformer(), vae=TinyVAE())
+  source = work_dir / "source"
+  pipe.save_pretrained(str(source))
+  config = _torchao_config("float8_per_row")
+  pipe.transformer = quantize(pipe.transformer, config)
+  save_dir = work_dir / "out"
+  shutil.copytree(source, save_dir)
+  with (save_dir / "model_index.json").open("ab") as file:
+    file.write(b" ")
+
+  with pytest.raises(RuntimeError, match="changed source file contents"):
+    save_quantized_pipeline(pipe,
+                            save_dir, {"transformer": config},
+                            source_model=str(source),
+                            source_dir=source)
+  assert any(path.suffix == ".safetensors" for path in (save_dir / "transformer").iterdir())
+  assert not (save_dir / PIPELINE_MANIFEST).exists()
 
 
 def test_pipeline_save_rejects_unselected_component(work_dir: Path) -> None:
@@ -762,7 +820,8 @@ def test_pipeline_save_rejects_unselected_component(work_dir: Path) -> None:
   with pytest.raises(ValueError, match="are not present in the pipeline"):
     save_quantized_pipeline(pipe,
                             work_dir / "pipe", {"image_encoder": _torchao_config("float8_per_row")},
-                            source_model="org/tiny")
+                            source_model="org/tiny",
+                            source_dir=work_dir)
   assert pipe.saved_configs == []
 
 

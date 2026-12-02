@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import filecmp
 import importlib
-import inspect
 import json
 import os
 from pathlib import Path
@@ -22,6 +22,7 @@ logger = init_logger(__name__)
 
 _PIPELINE_MANIFEST = "quant_manifest.json"
 _COMPONENT_MANIFEST = "component_manifest.json"
+_QUANTIZED_COMPONENTS_DIR = "cache_dit_quant"
 _PIPELINE_FORMAT = "cache_dit_quantized_pipeline"
 _COMPONENT_FORMAT = "cache_dit_quantized_component"
 _MANIFEST_VERSION = 1
@@ -272,19 +273,6 @@ def _save_component_config(component: nn.Module, config_dir: Path) -> None:
     saver(str(config_dir))
     return
   raise TypeError(f"{type(component).__name__} does not provide a serializable config.")
-
-
-def _save_pretrained(component: Any, component_dir: Path) -> None:
-  saver = getattr(component, "save_pretrained", None)
-  if not callable(saver):
-    raise TypeError(f"{type(component).__name__} does not provide save_pretrained().")
-  parameters = inspect.signature(saver).parameters
-  kwargs = {}
-  if "safe_serialization" in parameters:
-    kwargs["safe_serialization"] = True
-  if "save_peft_format" in parameters:
-    kwargs["save_peft_format"] = False
-  saver(str(component_dir), **kwargs)
 
 
 def _load_component_config(cls: type, config_path: Path) -> Any:
@@ -682,19 +670,85 @@ def load_quantized_component(
   return module.eval()
 
 
-def _update_modular_loading_spec(pipe: Any, name: str, save_dir: Path) -> None:
-  specs = getattr(pipe, "_component_specs", None)
-  if specs is None or name not in specs or name not in pipe.config:
-    return
-  library, class_name, component_spec = pipe.config[name]
-  component_spec = dict(component_spec)
-  component_spec.update({
-    "pretrained_model_name_or_path": str(save_dir),
-    "subfolder": name,
-    "variant": None,
-    "revision": None,
-  })
-  pipe.register_to_config(**{name: (library, class_name, component_spec)})
+def component_checkpoint_dir(save_dir: str | os.PathLike[str], name: str) -> Path:
+  """Return the deterministic checkpoint directory for one quantized component.
+
+  :param save_dir: Root pipeline checkpoint directory.
+  :param name: Pipeline component name.
+  :returns: Component directory under ``cache_dit_quant/``.
+  """
+
+  path = Path(save_dir) / _QUANTIZED_COMPONENTS_DIR / name
+  path.mkdir(parents=True, exist_ok=True)
+  return path
+
+
+def _component_subfolder(pipe: Any, name: str) -> str:
+  specs = getattr(pipe, "_component_specs", {}) or {}
+  spec = specs.get(name)
+  subfolder = getattr(spec, "subfolder", None) if spec is not None else None
+  return str(subfolder) if subfolder else name
+
+
+def _model_weight_files(component_dir: Path) -> list[Path]:
+  from diffusers.pipelines.pipeline_loading_utils import filter_model_files
+
+  files = [path for path in component_dir.iterdir() if path.is_file()]
+  names = set(filter_model_files([path.name for path in files]))
+  names.update(path.name for path in files if path.name.endswith(".index.json"))
+  return [path for path in files if path.name in names]
+
+
+def _source_files(root: Path, *, exclude_quantization: bool = False):
+  for path in root.rglob("*"):
+    relative = path.relative_to(root)
+    if exclude_quantization and relative.parts[0] in {
+        _QUANTIZED_COMPONENTS_DIR,
+        _PIPELINE_MANIFEST,
+    }:
+      continue
+    if path.is_file():
+      yield relative, path
+
+
+def snapshot_source_files(root: str | os.PathLike[str]) -> dict[str, tuple[int, int]]:
+  """Record source file signatures before an in-place conversion.
+
+  :param root: Source pipeline directory.
+  :returns: Relative path to size and mtime mapping, excluding quantization artifacts.
+  """
+
+  root = Path(root)
+  return {
+    relative.as_posix(): (path.stat().st_size, path.stat().st_mtime_ns)
+    for relative, path in _source_files(root, exclude_quantization=True)
+  }
+
+
+def _verify_in_place_source(root: Path, expected: Mapping[str, tuple[int, int]]) -> None:
+  actual = snapshot_source_files(root)
+  if actual != dict(expected):
+    missing = sorted(set(expected) - set(actual))
+    added = sorted(set(actual) - set(expected))
+    changed = sorted(name for name in set(actual) & set(expected) if actual[name] != expected[name])
+    raise RuntimeError("In-place quantization modified source files: "
+                       f"missing={missing[:8]}, added={added[:8]}, changed={changed[:8]}")
+
+
+def _verify_copied_source(source: Path, destination: Path) -> None:
+  if not source.is_dir():
+    raise RuntimeError(f"Copy verification source is not a directory: {source}")
+  checked = 0
+  for relative, source_path in _source_files(source):
+    destination_path = destination / relative
+    if not destination_path.is_file():
+      raise RuntimeError(f"Copied pipeline is missing source file: {relative}")
+    if not filecmp.cmp(source_path, destination_path, shallow=False):
+      raise RuntimeError(f"Copied pipeline changed source file contents: {relative}")
+    checked += 1
+  if checked == 0:
+    raise RuntimeError(f"Copy verification found no source files in {source}.")
+  logger.info("Verified %d copied source files byte-for-byte.", checked)
 
 
 def save_quantized_pipeline(
@@ -703,60 +757,118 @@ def save_quantized_pipeline(
   component_configs: Mapping[str, QuantizeConfig],
   *,
   source_model: str,
+  source_dir: str | os.PathLike[str],
+  source_snapshot: Mapping[str, tuple[int, int]] | None = None,
+  in_place: bool | None = None,
 ) -> Path:
-  """Save a self-contained diffusers pipeline with quantized components.
+  """Finalize a copied or in-place pipeline with quantized components.
 
   :param pipe: Loaded diffusion pipeline containing the quantized components.
-  :param save_dir: Output pipeline directory.
+  :param save_dir: Copied output directory, or the source directory for in-place conversion.
   :param component_configs: Quantization config keyed by pipeline component name.
   :param source_model: Original model path or repo id used for model selection.
+  :param source_dir: Original local tree used for copy verification.
+  :param source_snapshot: Source signatures required for in-place verification.
+  :param in_place: Whether original float weights must remain in place.
   :returns: Path to the pipeline manifest.
   """
 
-  save_dir = Path(save_dir)
-  save_dir.mkdir(parents=True, exist_ok=True)
+  save_dir = Path(save_dir).resolve()
+  source_dir = Path(source_dir).expanduser().resolve()
+  if in_place is None:
+    in_place = source_dir == save_dir
+  if in_place and source_dir != save_dir:
+    raise ValueError("In-place source_dir must equal save_dir.")
+  if not in_place and source_dir == save_dir:
+    raise ValueError("Independent conversion requires source_dir to differ from save_dir.")
+
   components = dict(pipe.components)
   unknown = set(component_configs) - set(components)
   if unknown:
     raise ValueError(f"Quantized components are not present in the pipeline: {sorted(unknown)}")
-
-  manifest_components = {}
   component_specs = getattr(pipe, "_component_specs", {}) or {}
+  for name in component_configs:
+    component = components[name]
+    if component is None:
+      raise ValueError(f"Quantized component {name!r} is not loaded.")
+    spec = component_specs.get(name)
+    if spec is not None and spec.default_creation_method == "from_config":
+      raise ValueError(f"Quantized component {name!r} must be loaded from pretrained weights.")
+
+  local_components = []
   for name, component in components.items():
     if component is None:
       continue
     spec = component_specs.get(name)
-    if spec is not None and spec.default_creation_method == "from_config":
-      if name in component_configs:
-        raise ValueError(f"Quantized component {name!r} must be loaded from pretrained weights.")
-      continue
-    if name in component_configs:
-      config = component_configs[name]
-      config_dir = save_dir / name
-      _save_component_config(component, config_dir)
-      component_dir = save_dir / "quantized" / name
-      manifest_path = save_quantized_component(component, component_dir, name, config)
-      manifest_components[name] = {
-        "manifest": manifest_path.relative_to(save_dir).as_posix(),
-        "config": (config_dir / "config.json").relative_to(save_dir).as_posix(),
-        "class": _class_ref(type(component)),
-        "serialization": _serialization_kind(config),
-      }
+    if spec is None:
+      subfolder = name
+    elif spec.default_creation_method == "from_pretrained":
+      subfolder = getattr(spec, "subfolder", None)
     else:
-      _save_pretrained(component, save_dir / name)
-    _update_modular_loading_spec(pipe, name, save_dir)
+      continue
+    if subfolder and (save_dir / str(subfolder)).is_dir():
+      local_components.append(name)
 
-  pipe.save_config(str(save_dir))
+  manifest_components = {}
+  for name, config in component_configs.items():
+    component_dir = component_checkpoint_dir(save_dir, name)
+    _save_component_config(components[name], component_dir)
+    manifest_path = save_quantized_component(components[name], component_dir, name, config)
+    manifest_components[name] = {
+      "manifest": manifest_path.relative_to(save_dir).as_posix(),
+      "config": (component_dir / "config.json").relative_to(save_dir).as_posix(),
+      "class": _class_ref(type(components[name])),
+      "serialization": _serialization_kind(config),
+    }
+
+  if in_place:
+    if source_snapshot is None:
+      raise ValueError("In-place conversion requires a source_snapshot.")
+    _verify_in_place_source(save_dir, source_snapshot)
+  else:
+    _verify_copied_source(source_dir, save_dir)
+    copied_weight_files = {}
+    for name in component_configs:
+      component_dir = (save_dir / _component_subfolder(pipe, name)).resolve()
+      if component_dir == save_dir:
+        raise RuntimeError(f"Quantized component {name!r} resolves to the pipeline root.")
+      if not component_dir.is_dir():
+        raise RuntimeError(
+          f"Quantized component {name!r} has no local component directory at "
+          f"{component_dir}; the converted checkpoint would not be self-contained.")
+      copied_weight_files[name] = (component_dir, _model_weight_files(component_dir))
+    for name, (component_dir, weight_files) in copied_weight_files.items():
+      for path in weight_files:
+        logger.info("Removing copied float weights: %s", path.relative_to(save_dir))
+        path.unlink()
+      remaining = _model_weight_files(component_dir)
+      if remaining:
+        raise RuntimeError(f"Failed to remove copied float weights for {name}: {remaining}")
+
   manifest = {
     "format": _PIPELINE_FORMAT,
     "version": _MANIFEST_VERSION,
     "pipeline_class": _class_ref(type(pipe)),
     "source_model": source_model,
     "components": manifest_components,
+    "local_components": local_components,
   }
   manifest_path = save_dir / _PIPELINE_MANIFEST
   _write_json(manifest_path, manifest)
   return manifest_path
+
+
+def _quantized_artifact_path(model_path: Path, value: Any) -> Path:
+  if not isinstance(value, str):
+    raise ValueError("Quantized component artifact paths must be relative strings.")
+  relative = Path(value)
+  if relative.is_absolute() or not relative.parts or relative.parts[0] != _QUANTIZED_COMPONENTS_DIR:
+    raise ValueError(f"Quantized component artifacts must live under "
+                     f"{_QUANTIZED_COMPONENTS_DIR}/: {value!r}")
+  path = (model_path / relative).resolve()
+  if not path.is_relative_to(model_path.resolve()):
+    raise ValueError(f"Quantized component artifact escapes the checkpoint: {value!r}")
+  return path
 
 
 def detect_quantized_pipeline(model_path: str | os.PathLike[str]) -> dict[str, Any] | None:
@@ -782,6 +894,11 @@ def detect_quantized_pipeline(model_path: str | os.PathLike[str]) -> dict[str, A
     raise ValueError(f"Quantized pipeline manifest at {manifest_path} has no source_model.")
   if not isinstance(manifest.get("components"), dict) or not manifest["components"]:
     raise ValueError(f"Quantized pipeline manifest at {manifest_path} has no components.")
+  for name, entry in manifest["components"].items():
+    if not isinstance(entry, dict):
+      raise ValueError(f"Invalid quantized component entry for {name!r}.")
+    _quantized_artifact_path(path, entry.get("config"))
+    _quantized_artifact_path(path, entry.get("manifest"))
   return manifest
 
 
@@ -815,12 +932,42 @@ def load_quantized_pipeline_components(
   components = {}
   for name, entry in manifest["components"].items():
     cls = _resolve_class(str(entry["class"]))
-    config = _load_component_config(cls, model_path / str(entry["config"]))
+    config_path = _quantized_artifact_path(model_path, entry["config"])
+    config = _load_component_config(cls, config_path)
     shell = _build_component_shell(cls, config)
-    component_dir = (model_path / str(entry["manifest"])).parent
+    component_dir = _quantized_artifact_path(model_path, entry["manifest"]).parent
     components[name] = load_quantized_component(
       shell,
       component_dir,
       svdq_overrides=svdq_overrides if entry.get("serialization") == "svdq" else None,
     )
   return components
+
+
+def bind_quantized_pipeline_components(
+  pipe: Any,
+  model_path: str | os.PathLike[str],
+  component_names: list[str],
+) -> list[str]:
+  """Bind copied Modular components to the current checkpoint directory.
+
+  :param pipe: Modular pipeline whose component specs have been loaded from disk.
+  :param model_path: Current quantized pipeline directory.
+  :param component_names: Components recorded as local by the pipeline manifest.
+  :returns: Names of components bound to local files.
+  """
+
+  root = Path(model_path).expanduser().resolve()
+  bound = []
+  specs = getattr(pipe, "_component_specs", None) or {}
+  for name in component_names:
+    spec = specs.get(name)
+    if spec is None or getattr(spec, "default_creation_method", None) != "from_pretrained":
+      continue
+    subfolder = getattr(spec, "subfolder", None)
+    if not subfolder or not (root / str(subfolder)).is_dir():
+      continue
+    spec.pretrained_model_name_or_path = str(root)
+    spec.revision = None
+    bound.append(name)
+  return bound
