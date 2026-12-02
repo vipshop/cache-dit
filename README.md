@@ -91,11 +91,11 @@ curl -s http://localhost:8000/v1/images/generations \
   | python3 -c "import sys, json, base64; open('quant.png', 'wb').write(base64.b64decode(json.load(sys.stdin)['data'][0]['b64_json']))"
 ```
 
+<p align="justify">Three prompts, identical seeds: BF16 baseline (left of each pair) vs NVFP4 + FFPA (bits=8) served from the converted directory (right).</p>
+
 <div align="center">
   <img src=docs/assets/quantization_qwen21_turbo.png >
 </div>
-
-<p align="justify">Three prompts, identical seeds: BF16 baseline (left of each pair) vs NVFP4 + FFPA (bits=8) served from the converted directory (right).</p>
 
 <p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">Quick Examples</a>. Detailed usage and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
 
