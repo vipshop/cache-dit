@@ -207,7 +207,8 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     default=None,
     help="Enable parallelism; options as a comma separated key=value list. The degrees are "
     "'ulysses', 'ring' and 'tp' (their product must equal the number of processes). Components: "
-    "'vae=true', 'text=true', 'controlnet=true'. Ulysses and Ring options are accepted too.",
+    "'vae=true', 'text=true', 'controlnet=true'. 'local_weight_shards=true' initializes supported "
+    "TP weights from CPU slices. Ulysses and Ring options are accepted too.",
   )
   parser.add_argument(
     "--launcher",

@@ -32,6 +32,8 @@ class ParallelismConfig:
   # tp_size (`int`, *optional*):
   #   The degree of tensor parallelism.
   tp_size: int = None
+  # Use identical full CPU weights on every rank to initialize supported TP projections.
+  local_weight_shards: bool = dataclasses.field(default=False, kw_only=True)
 
   # Ray wrapper config
   # use_ray (`bool`, *optional*):
@@ -204,6 +206,13 @@ class ParallelismConfig:
     # For backward compatibility, will be removed in future versions.
     self._maybe_flatten_deprecated_parallel_kwargs()
 
+    if self.local_weight_shards and self.use_ray:
+      raise ValueError("local_weight_shards requires CPU weights at TP setup. Use the CLI Ray "
+                       "launcher or initialize parallelism in each rank directly.")
+    if self.local_weight_shards and not self.tp_enabled() and not self._has_text_encoder_extra():
+      raise ValueError("local_weight_shards requires tp_size > 1 or a text encoder in "
+                       "extra_parallel_modules.")
+
     self.quant_communicate_kwargs = normalize_quant_communicate_kwargs(
       self.quant_communicate_kwargs)
     if self.quant_communicate_kwargs and (self.ulysses_size is None or self.ulysses_size <= 1):
@@ -310,6 +319,20 @@ class ParallelismConfig:
           setattr(self, new_key, self.parallel_kwargs[deprecated_key])
           logger.warning(f"{deprecated_key} in parallel_kwargs is deprecated and will be removed "
                          f"in future versions. Please use {new_key} in ParallelismConfig instead.")
+
+  def _has_text_encoder_extra(self) -> bool:
+    """Return whether an extra parallel module is a text encoder (by name or module type)."""
+
+    for module in self.extra_parallel_modules or []:
+      if isinstance(module, str):
+        if "text_encoder" in module:
+          return True
+        continue
+      from ..utils import check_text_encoder
+
+      if check_text_encoder(module):
+        return True
+    return False
 
   def _maybe_init_hybrid_meshes(self):
     if self._mesh is not None or not self.hybrid_enabled():
@@ -427,6 +450,8 @@ class ParallelismConfig:
 
         if text_encoder:
           parallel_str += f"tp_size={extra_module_world_size}, "
+          if self.local_weight_shards:
+            parallel_str += "local_weight_shards=True, "
         elif controlnet:
           parallel_str += f"ulysses_size={extra_module_world_size}, "
         else:
@@ -447,6 +472,8 @@ class ParallelismConfig:
         parallel_str += f"ring_size={self.ring_size}, "
       if self.tp_size is not None:
         parallel_str += f"tp_size={self.tp_size}, "
+      if self.local_weight_shards:
+        parallel_str += "local_weight_shards=True, "
       parallel_str = parallel_str.rstrip(", ") + ")"
       return parallel_str
     else:
@@ -474,6 +501,8 @@ class ParallelismConfig:
         parallel_str += "UAS_"
       if self.tp_size is not None:
         parallel_str += f"TP{self.tp_size}_"
+      if self.local_weight_shards:
+        parallel_str += "LWS_"
       if text_encoder or self._has_text_encoder:
         parallel_str += "TEP_"  # Text Encoder Parallelism
       if vae or self._has_auto_encoder:

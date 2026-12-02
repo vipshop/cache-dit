@@ -65,6 +65,13 @@ count.
 `--parallel-config` value as an active `ulysses` / `ring` / `tp` degree. A value with only a
 modifier is a no-op.
 
+For `minimax_h3` tensor parallelism, add `local_weight_shards=true` to slice the supported weights on
+the CPU before placing them: `--parallel-config 'tp=2,text=true,local_weight_shards=true'` also
+shards the Qwen3-VL text encoder. Every rank must load identical, complete CPU weights for these
+projections; see
+[CPU weight requirements](user_guide/API_DOCS.md#parameter-description). A launch YAML sets
+`local_weight_shards: true` in its `parallel` section.
+
 ## Offline quantized checkpoints
 
 Convert once, then generate or serve directly from the complete checkpoint directory. The converter
