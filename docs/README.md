@@ -85,7 +85,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -m cache_dit.serve QUANT_DIR \
   --compile-config 'transformer' \
   --port 8000
 
-# 3) Query the OpenAI-compatible endpoint and decode the returned PNG.
+# 3) Query the OpenAI-compatible endpoint and decode the returned PNG (BF16: 3.50s -> NVFP4: 1.60s).
 curl -s http://localhost:8000/v1/images/generations \
   -H 'Content-Type: application/json' \
   -d '{"prompt": "A glass teapot on a sunlit wooden table, steam curling upward, soft morning light.", "size": "1024x1024", "seed": 0, "response_format": "b64_json", "output_format": "png"}' \
