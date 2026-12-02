@@ -161,6 +161,10 @@ transformer type means `float8_per_row`. A `vae:` component is rejected.
 | `fp8_fused_mlp`, `fp4_fused_mlp` | Fused MLP epilogues |
 | `mxfp4_quantize_device` | `auto` (default), `cpu`, `cuda` |
 
+Convenience aliases: `float8`/`fp8` = `float8_per_row`; append `torchao` or `cache_dit` to pick the
+backend (`float8,cache_dit`, `nvfp4,cache_dit`); `SVDQ,rank=32` = `svdq_nvfp4_r32_dq` on sm120+,
+else `svdq_int4_r32_dq`; `text:float8_wo` = `float8_weight_only`.
+
 `--svdq-config` — only with an `svdq_*` `quant_type`.
 
 | Key | Meaning |

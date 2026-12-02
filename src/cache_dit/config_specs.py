@@ -499,10 +499,37 @@ def resolve_cache_params(raw: Optional[Dict[str, str]]) -> Tuple[Optional[str], 
 
 
 QUANT_TYPE_ALIASES = {
+  "float8": "float8_per_row",
+  "fp8": "float8_per_row",
   "float8_wo": "float8_weight_only",
   "int8_wo": "int8_weight_only",
   "int4_wo": "int4_weight_only",
 }
+
+# Bare backend tokens accepted inside `--quantize-config`, e.g. `float8,cache_dit`.
+_QUANT_BACKEND_TOKENS = {
+  "torchao": "torchao",
+  "ao": "torchao",
+  "cache_dit": "cache_dit",
+  "cachedit": "cache_dit",
+}
+# `SVDQ,rank=N` expands to an SVDQ DQ type; NVFP4 needs the sm120 native kernels.
+_SVDQ_TOKENS = ("svdq", "svdq_dq")
+_SVDQ_RANKS = (32, 64, 128, 256)
+
+
+def _native_nvfp4_available() -> bool:
+  """Whether the current GPU runs cache-dit's native NVFP4 kernels.
+
+  :returns: True on sm120+ devices, where the FP4 kernels are compiled in.
+  """
+  try:
+    import torch
+  except ImportError:
+    return False
+  if not torch.cuda.is_available():
+    return False
+  return torch.cuda.get_device_capability()[0] >= 12
 
 
 def normalize_quantize_params(raw: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
@@ -527,18 +554,79 @@ def normalize_quantize_params(raw: Optional[Dict[str, str]]) -> Optional[Dict[st
 
 
 def parse_quantize_params(value: str) -> Optional[Dict[str, str]]:
-  """Parse quantization syntax with one bare transformer type and `text:<type>`.
+  """Parse quantization syntax with aliases, one bare transformer type and `text:<type>`.
+
+  Convenience aliases: `float8`/`fp8` expand to `float8_per_row`; a bare `torchao` or
+  `cache_dit` token selects the backend; `SVDQ,rank=N` expands to an SVDQ DQ type
+  (`svdq_nvfp4_rN_dq` on sm120+, `svdq_int4_rN_dq` otherwise); and `text:float8_wo`
+  selects FP8 weight-only for the text encoder.
 
   :param value: Raw `--quantize-config` value.
   :returns: Canonical raw quantization options.
   """
   items = [item.strip() for item in value.split(",")]
+  rest: list[str] = []
+  backend: Optional[str] = None
+  rank: Optional[str] = None
+  svdq = False
+
+  def set_backend(candidate: str) -> None:
+    nonlocal backend
+    normalized = candidate.strip().lower().replace("-", "_")
+    if backend is not None and backend.strip().lower().replace("-", "_") != normalized:
+      raise argparse.ArgumentTypeError("--quantize-config backend is given twice with "
+                                       f"different values: {backend!r} and {candidate!r}.")
+    backend = candidate
+
+  for item in items:
+    if not item:
+      continue
+    if "=" in item:
+      key, _, raw_value = item.partition("=")
+      key = key.strip().lower().replace("-", "_")
+      if key == "rank":
+        rank = raw_value.strip()
+        continue
+      if key == "backend":
+        set_backend(raw_value.strip())
+        continue
+      rest.append(item)
+      continue
+    token = item.lower().replace("-", "_")
+    if token in _QUANT_BACKEND_TOKENS:
+      set_backend(_QUANT_BACKEND_TOKENS[token])
+      continue
+    if token in _SVDQ_TOKENS:
+      svdq = True
+      continue
+    rest.append(item)
+
+  if rank is not None and not svdq:
+    raise argparse.ArgumentTypeError("--quantize-config 'rank' is only valid with the SVDQ "
+                                     "alias, e.g. 'SVDQ,rank=32'.")
+  if svdq:
+    if any("=" not in item and ":" not in item for item in rest):
+      raise argparse.ArgumentTypeError(
+        "The SVDQ alias selects the transformer type; do not combine it with another bare "
+        "quantization type.")
+    if any(item.partition("=")[0].strip().lower() == "quant_type" for item in rest):
+      raise argparse.ArgumentTypeError("The SVDQ alias selects the transformer type; do not "
+                                       "combine it with quant_type.")
+    rank = rank or "32"
+    if not rank.isdigit() or int(rank) not in _SVDQ_RANKS:
+      raise argparse.ArgumentTypeError(f"SVDQ rank must be one of {list(_SVDQ_RANKS)}, "
+                                       f"got {rank!r}.")
+    precision = "nvfp4" if _native_nvfp4_available() else "int4"
+    rest.insert(0, f"quant_type=svdq_{precision}_r{rank}_dq")
+  if backend is not None:
+    rest.append(f"backend={backend}")
+
   bare_types = [
-    index for index, item in enumerate(items) if item and "=" not in item and ":" not in item
+    index for index, item in enumerate(rest) if item and "=" not in item and ":" not in item
   ]
   if bare_types and bare_types[0] != 0:
-    items.insert(0, items.pop(bare_types[0]))
-  for index, item in enumerate(items):
+    rest.insert(0, rest.pop(bare_types[0]))
+  for index, item in enumerate(rest):
     if not item or "=" in item or ":" not in item:
       continue
     component, quant_type = item.split(":", 1)
@@ -549,9 +637,9 @@ def parse_quantize_params(value: str) -> Optional[Dict[str, str]]:
     if index == 0:
       raise argparse.ArgumentTypeError("The first bare quantization entry always selects the "
                                        "transformer type; put text:<type> after it.")
-    items[index] = f"text_encoder={quant_type.strip()}"
+    rest[index] = f"text_encoder={quant_type.strip()}"
   raw = parse_param_pairs(
-    ",".join(items),
+    ",".join(rest),
     "--quantize-config",
     "'float8_per_row,text:float8_wo'",
     allow_empty=False,

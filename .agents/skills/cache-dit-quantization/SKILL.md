@@ -88,6 +88,8 @@ restored = cache_dit.load(module, "path/to/cache_dit_quant/component")  # 带 co
 
 CLI：`--quantize-config "k=v,k=v"`（`quant_type`（省略时默认 `float8_per_row`）、`backend torchao|cache_dit`（省略 = AUTO）、`regional_quantize`、`per_tensor_fallback`、`exclude_layers=a+b`、`text_encoder=<type>|true`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`、`mxfp4_quantize_device`；除 `text_encoder` 外的任意键都会开启 transformer 量化，`text_encoder` 单独出现时只量化文本编码器）/ `--svdq-config "k=v,k=v"`（键 = `svdq_kwargs` 字段，仅 `svdq_*` 类型；layerwise 键不写则继承 `--layerwise-*`）。`--quantize` 开关、类型快捷开关、`--quantize-type`、`--quantize-backend` 等逐项 flag 已移除。转换独立模型用 `cache-dit-convert --svdq-config`（§5.4）。
 
+常用别名：`float8` / `fp8` = `float8_per_row`；追加 `torchao` 或 `cache_dit` 选后端（`float8,cache_dit`、`nvfp4,cache_dit`）；`SVDQ,rank=32` 在 sm120+ 展开为 `svdq_nvfp4_r32_dq`，否则 `svdq_int4_r32_dq`；`text:float8_wo` = `float8_weight_only`。
+
 ## 4. TorchAO online 路径
 
 - 入口：`quantize_ao()` + `QuantizeAOContext`（`torchao/quantize_ao.py`），负责 quant_type → AO config、`filter_fn`/fallback 过滤、模块替换。

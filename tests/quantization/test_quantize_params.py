@@ -7,6 +7,7 @@ import pytest
 
 from cache_dit.cli import utils as cli_utils
 from cache_dit.cli.params import QUANTIZE_PARAM_SPECS, SVDQ_PARAM_SPECS, parse_param_pairs
+from cache_dit import config_specs
 from cache_dit.quantization.backend import QuantizeBackend
 from cache_dit.quantization import QuantizeConfig
 from cache_dit.quantization.config import (
@@ -95,6 +96,53 @@ def test_quantize_type_param() -> None:
     assert args.quantize_type == "svdq_nvfp4_r64_dq"
   with pytest.raises(ValueError, match="Invalid --quantize-config 'quant_type=nope'"):
     resolve(["--quantize-params", "quant_type=nope"])
+
+
+@pytest.mark.parametrize(
+  "text, expected",
+  [
+    ("float8", {
+      "quant_type": "float8_per_row"
+    }),
+    ("float8,torchao", {
+      "quant_type": "float8_per_row",
+      "backend": "torchao"
+    }),
+    ("float8,cache_dit", {
+      "quant_type": "float8_per_row",
+      "backend": "cache_dit"
+    }),
+    ("nvfp4", {
+      "quant_type": "nvfp4"
+    }),
+    ("nvfp4,cache_dit", {
+      "quant_type": "nvfp4",
+      "backend": "cache_dit"
+    }),
+    ("float8,text:float8_wo", {
+      "quant_type": "float8_per_row",
+      "text_encoder": "float8_weight_only"
+    }),
+  ],
+)
+def test_quantize_config_convenience_aliases(text, expected) -> None:
+  args = resolve(["--quantize-config", text])
+  assert args.quantize_type == expected["quant_type"]
+  assert args.quantize_fields == expected
+
+
+def test_svdq_alias_picks_precision_from_hardware(monkeypatch) -> None:
+  monkeypatch.setattr(config_specs, "_native_nvfp4_available", lambda: True)
+  assert resolve(["--quantize-config", "SVDQ,rank=64"]).quantize_type == "svdq_nvfp4_r64_dq"
+  assert resolve(["--quantize-config", "SVDQ"]).quantize_type == "svdq_nvfp4_r32_dq"
+  monkeypatch.setattr(config_specs, "_native_nvfp4_available", lambda: False)
+  assert resolve(["--quantize-config", "SVDQ,rank=64"]).quantize_type == "svdq_int4_r64_dq"
+
+
+@pytest.mark.parametrize("text", ["SVDQ,rank=48", "rank=32", "SVDQ,float8"])
+def test_quantize_config_aliases_reject_bad_combinations(text) -> None:
+  with pytest.raises(SystemExit):
+    parser.parse_args(["--quantize-config", text])
 
 
 @pytest.mark.parametrize(

@@ -40,6 +40,11 @@ VAE quantization is not available:
 | `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback`, `exclude_layers` (`+`-separated), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. |
 | `--svdq-config "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, ...). Layerwise enable, placement and transfer options belong to `--offload-config 'svdq,...'`. |
 
+Convenience aliases: `float8` / `fp8` expand to `float8_per_row`; append `torchao` or `cache_dit`
+to pick the backend (`float8,cache_dit`, `nvfp4,cache_dit`); `SVDQ,rank=32` expands to
+`svdq_nvfp4_r32_dq` on sm120+ and `svdq_int4_r32_dq` otherwise; `text:float8_wo` is
+`float8_weight_only`.
+
 ```bash
 python3 -m cache_dit.generate flux --quantize-config 'float8_per_row' --compile-config 'transformer'
 python3 -m cache_dit.generate flux --quantize-config 'svdq_nvfp4_r64_dq' \

@@ -75,7 +75,8 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     type=parse_quantize_params,
     default=None,
     help="Transformer and optional text-encoder quantization, for example "
-    "'float8_per_row,text:float8_wo' or 'backend=cache_dit,nvfp4'.",
+    "'float8_per_row,text:float8_wo' or 'backend=cache_dit,nvfp4'. Aliases: 'float8', "
+    "'float8,cache_dit', 'nvfp4', 'SVDQ,rank=32'.",
   )
   parser.add_argument(
     "--quant-type",
