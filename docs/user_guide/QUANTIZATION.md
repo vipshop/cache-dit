@@ -42,7 +42,7 @@ VAE quantization is not available:
 
 Convenience aliases: `float8` / `fp8` expand to `float8_per_row`; append `torchao` or `cache_dit`
 to pick the backend (`float8,cache_dit`, `nvfp4,cache_dit`); `SVDQ,rank=32` expands to
-`svdq_nvfp4_r32_dq` on sm120+ and `svdq_int4_r32_dq` otherwise; `text:float8_wo` is
+`svdq_nvfp4_r32_dq` on sm120 and `svdq_int4_r32_dq` otherwise; `text:float8_wo` is
 `float8_weight_only`.
 
 ```bash

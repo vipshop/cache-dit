@@ -519,9 +519,12 @@ _SVDQ_RANKS = (32, 64, 128, 256)
 
 
 def _native_nvfp4_available() -> bool:
-  """Whether the current GPU runs cache-dit's native NVFP4 kernels.
+  """Whether the current GPU is an sm120 device with native NVFP4 kernels.
 
-  :returns: True on sm120+ devices, where the FP4 kernels are compiled in.
+  The FP4 kernels are compiled for ``sm_120a`` only, so a different Blackwell
+  generation still resolves to INT4.
+
+  :returns: True on capability (12, 0).
   """
   try:
     import torch
@@ -529,7 +532,7 @@ def _native_nvfp4_available() -> bool:
     return False
   if not torch.cuda.is_available():
     return False
-  return torch.cuda.get_device_capability()[0] >= 12
+  return torch.cuda.get_device_capability(torch.cuda.current_device()) == (12, 0)
 
 
 def normalize_quantize_params(raw: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
@@ -558,7 +561,7 @@ def parse_quantize_params(value: str) -> Optional[Dict[str, str]]:
 
   Convenience aliases: `float8`/`fp8` expand to `float8_per_row`; a bare `torchao` or
   `cache_dit` token selects the backend; `SVDQ,rank=N` expands to an SVDQ DQ type
-  (`svdq_nvfp4_rN_dq` on sm120+, `svdq_int4_rN_dq` otherwise); and `text:float8_wo`
+  (`svdq_nvfp4_rN_dq` on sm120 (12.0), `svdq_int4_rN_dq` otherwise); and `text:float8_wo`
   selects FP8 weight-only for the text encoder.
 
   :param value: Raw `--quantize-config` value.
@@ -573,10 +576,11 @@ def parse_quantize_params(value: str) -> Optional[Dict[str, str]]:
   def set_backend(candidate: str) -> None:
     nonlocal backend
     normalized = candidate.strip().lower().replace("-", "_")
-    if backend is not None and backend.strip().lower().replace("-", "_") != normalized:
+    canonical = _QUANT_BACKEND_TOKENS.get(normalized, candidate.strip())
+    if backend is not None and backend != canonical:
       raise argparse.ArgumentTypeError("--quantize-config backend is given twice with "
                                        f"different values: {backend!r} and {candidate!r}.")
-    backend = candidate
+    backend = canonical
 
   for item in items:
     if not item:
@@ -616,10 +620,14 @@ def parse_quantize_params(value: str) -> Optional[Dict[str, str]]:
     if not rank.isdigit() or int(rank) not in _SVDQ_RANKS:
       raise argparse.ArgumentTypeError(f"SVDQ rank must be one of {list(_SVDQ_RANKS)}, "
                                        f"got {rank!r}.")
+    rank = str(int(rank))
+    if backend is not None and backend.lower() not in ("auto", "cache_dit"):
+      raise argparse.ArgumentTypeError("SVDQ quantization runs on backend='cache_dit' only; "
+                                       f"got backend={backend!r}.")
     precision = "nvfp4" if _native_nvfp4_available() else "int4"
     rest.insert(0, f"quant_type=svdq_{precision}_r{rank}_dq")
   if backend is not None:
-    rest.append(f"backend={backend}")
+    rest.insert(0, f"backend={backend}")
 
   bare_types = [
     index for index, item in enumerate(rest) if item and "=" not in item and ":" not in item

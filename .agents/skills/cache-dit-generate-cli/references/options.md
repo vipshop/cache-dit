@@ -151,7 +151,7 @@ transformer type means `float8_per_row`. A `vae:` component is rejected.
 
 | Key | Meaning |
 |---|---|
-| `quant_type` | `float8_per_row` (default), `float8_per_tensor`, `float8_per_block`, `int8_per_row`, `int8_per_tensor`, `nvfp4`, `mxfp4_weight_only`, `svdq_int4_r{32,64,128,256}_dq`, `svdq_nvfp4_r{32,64,128}_dq`, `svdq_fp8_r{32,64,128}_dq`, `svdq_w4a8_*`, `svdq_w6a6_*`, `svdq_fp6_*`, `svdq_w1a4_*`, `svdq_w2a4_*`, `svdq_w3a4_*`, ... |
+| `quant_type` | `float8_per_row` (default), `float8_per_tensor`, `float8_per_block`, `int8_per_row`, `int8_per_tensor`, `nvfp4`, `mxfp4_weight_only`, `svdq_int4_r{32,64,128,256}_dq`, `svdq_nvfp4_r{32,64,128,256}_dq`, `svdq_fp8_r{32,64,128}_dq`, `svdq_w4a8_*`, `svdq_w6a6_*`, `svdq_fp6_*`, `svdq_w1a4_*`, `svdq_w2a4_*`, `svdq_w3a4_*`, ... |
 | `backend` | `auto` (default), `torchao`, `cache_dit` |
 | `regional_quantize` | Per-region quantization switch |
 | `per_tensor_fallback` | Fallback unsupported layers to FP8 per-tensor |
@@ -162,7 +162,7 @@ transformer type means `float8_per_row`. A `vae:` component is rejected.
 | `mxfp4_quantize_device` | `auto` (default), `cpu`, `cuda` |
 
 Convenience aliases: `float8`/`fp8` = `float8_per_row`; append `torchao` or `cache_dit` to pick the
-backend (`float8,cache_dit`, `nvfp4,cache_dit`); `SVDQ,rank=32` = `svdq_nvfp4_r32_dq` on sm120+,
+backend (`float8,cache_dit`, `nvfp4,cache_dit`); `SVDQ,rank=32` = `svdq_nvfp4_r32_dq` on sm120,
 else `svdq_int4_r32_dq`; `text:float8_wo` = `float8_weight_only`.
 
 `--svdq-config` — only with an `svdq_*` `quant_type`.

@@ -193,14 +193,15 @@ Common convenience aliases:
 | `float8,torchao` / `float8,cache_dit` | FP8 per-row with an explicit backend |
 | `nvfp4` | `nvfp4` (AUTO routes to TorchAO) |
 | `nvfp4,cache_dit` | Native cache-dit NVFP4 |
-| `SVDQ,rank=32` | `svdq_nvfp4_r32_dq` on sm120+, `svdq_int4_r32_dq` otherwise |
+| `SVDQ,rank=32` | `svdq_nvfp4_r32_dq` on sm120, `svdq_int4_r32_dq` otherwise |
 | `text:float8_wo` | `float8_weight_only` text encoder |
 
 `SVDQ` defaults to rank 32 when `rank` is omitted; the allowed ranks are 32, 64, 128 and 256.
+The `SVDQ,rank=N` shorthand is CLI-only; in launch YAML write the full `quant_type` instead.
 
 | Key | Meaning | Values (default) |
 |---|---|---|
-| `quant_type` | Transformer quantization type | `float8_per_row` (default), `float8_per_tensor`, `float8_per_block`, `int8_per_row`, `int8_per_tensor`, `nvfp4`, `mxfp4_weight_only`, `svdq_int4_r{32,64,128,256}_dq`, `svdq_nvfp4_r{32,64,128}_dq`, `svdq_fp8_r{32,64,128}_dq`, `svdq_w4a8_*`, `svdq_w6a6_*`, `svdq_fp6_*`, `svdq_w1a4_*`, `svdq_w2a4_*`, `svdq_w3a4_*` |
+| `quant_type` | Transformer quantization type | `float8_per_row` (default), `float8_per_tensor`, `float8_per_block`, `int8_per_row`, `int8_per_tensor`, `nvfp4`, `mxfp4_weight_only`, `svdq_int4_r{32,64,128,256}_dq`, `svdq_nvfp4_r{32,64,128,256}_dq`, `svdq_fp8_r{32,64,128}_dq`, `svdq_w4a8_*`, `svdq_w6a6_*`, `svdq_fp6_*`, `svdq_w1a4_*`, `svdq_w2a4_*`, `svdq_w3a4_*` |
 | `backend` | Quantization backend | `auto`, `torchao`, `cache_dit`; default `auto` |
 | `regional_quantize` | Quantize only repeated regions | Boolean; default True |
 | `per_tensor_fallback` | Fall back unsupported layers to FP8 per-tensor | Boolean; default True |
@@ -261,8 +262,9 @@ The `ffpa` family accepts `bits=16|8|4` instead of the concrete backend. Backend
 | `ffpa_fp8` / `bits=8`, `ffpa_fp8_per_block` | `hybrid`, `hybrid_n_early`, `fp8_hadamard`, `fp8_smooth_v` |
 | `ffpa_fp4` / `bits=4` | `hybrid`, `hybrid_n_early`, `fp4_hadamard`, `fp4_pv_mm_type=fp4\|fp8`, `fp4_smooth_v` |
 
-`--quant-communicate-config` (also `--quant-comm-config`,
-`--quant-comm-config`) requires Ulysses > 1:
+`--quant-communicate-config` (short alias `--quant-comm-config`; the legacy
+`--quant-communicate-params` / `--quant-comm-params` spellings are hidden compatibility aliases)
+requires Ulysses > 1:
 
 ```bash
 --quant-communicate-config 'bits=6'

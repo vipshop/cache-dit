@@ -107,8 +107,9 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
                       default=None,
                       help="Override default prompt if provided")
   parser.add_argument(
-    "--sampling-params",
     "--sampling-config",
+    "--sampling-params",
+    dest="sampling_params",
     type=parse_sampling_params,
     default=None,
     help="Sampling defaults as k=v pairs, e.g. 'height=1024,width=1024,steps=28'. "
@@ -150,8 +151,9 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
                       help="Path to save the generated output, e.g., output.png or output.mp4")
 
   parser.add_argument(
-    "--cache-params",
     "--cache-config",
+    "--cache-params",
+    dest="cache_params",
     type=parse_cache_params,
     default=None,
     help="Enable Cache Acceleration; options as a comma separated key=value list whose optional "
@@ -165,8 +167,9 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
                       default=False,
                       help="Enable Cache Summary logging")
   parser.add_argument(
-    "--calibrator-params",
     "--calibrator-config",
+    "--calibrator-params",
+    dest="calibrator_params",
     type=parse_cli_calibrator_params,
     default=None,
     help="Enable a DBCache calibrator (requires --cache-config); options as a comma separated "
@@ -174,19 +177,21 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "taylorseer, dmd, foca, svd, hicache, brace, bezicast, or residual_motion.",
   )
   parser.add_argument(
-    "--quantize-params",
     "--quantize-config",
+    "--quantize-params",
+    dest="quantize_params",
     type=parse_quantize_params,
     default=None,
     help="Quantize the transformer and optionally the primary text encoder. The first bare entry "
     "selects the transformer type, e.g. 'float8_per_row,text:float8_wo'. Other keys include "
     "backend, exclude_layers, regional_quantize, per_tensor_fallback, fp8_fused_mlp and "
-    "fp4_fused_mlp. Aliases: 'float8' (float8_per_row), 'float8,cache_dit', 'nvfp4', "
-    "'SVDQ,rank=32' (NVFP4 DQ on sm120+, else INT4 DQ). VAE quantization is not supported.",
+    "fp4_fused_mlp. Common values: 'float8' (= float8_per_row), 'float8,cache_dit', "
+    "'nvfp4', 'SVDQ,rank=32' (NVFP4 DQ on sm120, else INT4 DQ). VAE quantization is not supported.",
   )
   parser.add_argument(
-    "--svdq-params",
     "--svdq-config",
+    "--svdq-params",
+    dest="svdq_params",
     type=pairs_parser("--svdq-config", "'smooth_strategy=few_shot,runtime_kernel=cute'"),
     default=None,
     help="SVDQuant algorithm options as k=v pairs, requires an svdq_* quant_type. Includes smooth, "
@@ -195,8 +200,9 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
   )
 
   parser.add_argument(
-    "--parallel-params",
     "--parallel-config",
+    "--parallel-params",
+    dest="parallel_params",
     type=pairs_parser("--parallel-config", "'ulysses=2,ring=1,tp=1'", allow_empty=False),
     default=None,
     help="Enable parallelism; options as a comma separated key=value list. The degrees are "
@@ -212,26 +218,29 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "'ray' requires Ray, 'local' always spawns local processes.",
   )
   parser.add_argument(
-    "--attn-params",
     "--attn-config",
+    "--attn-params",
+    dest="attn_params",
     type=parse_attn_params,
     default=None,
     help="Select the attention backend and options as k=v pairs whose first bare entry or 'type' "
     "selects the backend, e.g. 'native' or 'ffpa,bits=8'.",
   )
   parser.add_argument(
-    "--quant-communicate-params",
     "--quant-communicate-config",
-    "--quant-comm-params",
     "--quant-comm-config",
+    "--quant-communicate-params",
+    "--quant-comm-params",
+    dest="quant_communicate_params",
     type=parse_quant_communicate_params,
     default=None,
     help="Ulysses low-precision communication options as k=v pairs, e.g. "
     "'bits=6,quant_type=per_group_32,quantize_k=false'",
   )
   parser.add_argument(
-    "--offload-params",
     "--offload-config",
+    "--offload-params",
+    dest="offload_params",
     type=parse_offload_params,
     default=None,
     help="Select one offload mode and its options: layerwise, svdq, cpu_offload, "
@@ -240,16 +249,18 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "async_transfer=true and transfer_buckets=4.",
   )
   parser.add_argument(
-    "--extra-params",
     "--extra-config",
+    "--extra-params",
+    dest="extra_params",
     type=parse_extra_params,
     default=None,
     help="Miscellaneous optimization options as k=v pairs, e.g. "
     "'vae_tiling=true,vae_slicing=false'.",
   )
   parser.add_argument(
-    "--compile-params",
     "--compile-config",
+    "--compile-params",
+    dest="compile_params",
     type=parse_compile_params,
     default=None,
     help="Compile components and options, e.g. 'transformer,vae' or "

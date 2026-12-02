@@ -1,4 +1,4 @@
-"""CLI coverage for `--quantize-params` and `--svdq-params`."""
+"""CLI coverage for `--quantize-config` and `--svdq-config` (and their legacy aliases)."""
 
 import argparse
 import dataclasses
@@ -139,10 +139,32 @@ def test_svdq_alias_picks_precision_from_hardware(monkeypatch) -> None:
   assert resolve(["--quantize-config", "SVDQ,rank=64"]).quantize_type == "svdq_int4_r64_dq"
 
 
-@pytest.mark.parametrize("text", ["SVDQ,rank=48", "rank=32", "SVDQ,float8"])
+def test_svdq_alias_combines_with_svdq_config(monkeypatch) -> None:
+  monkeypatch.setattr(config_specs, "_native_nvfp4_available", lambda: True)
+  args = resolve(["--quantize-config", "SVDQ,rank=64", "--svdq-config", "smooth_strategy=few_shot"])
+  assert args.quantize_type == "svdq_nvfp4_r64_dq"
+  assert args.svdq_kwargs["smooth_strategy"] == "few_shot"
+
+
+def test_backend_plus_text_encoder_still_parses() -> None:
+  args = resolve(["--quantize-config", "backend=cache_dit,text:float8_wo"])
+  assert args.quantize is True
+  assert args.quantize_type == "float8_per_row"
+  assert args.quantize_fields == {"backend": "cache_dit", "text_encoder": "float8_weight_only"}
+  args = resolve(["--quantize-config", "nvfp4,backend=CACHE_DIT"])
+  assert args.quantize_fields == {"quant_type": "nvfp4", "backend": "cache_dit"}
+
+
+@pytest.mark.parametrize("text", ["SVDQ,rank=48", "rank=32", "SVDQ,float8", "SVDQ,backend=torchao"])
 def test_quantize_config_aliases_reject_bad_combinations(text) -> None:
   with pytest.raises(SystemExit):
     parser.parse_args(["--quantize-config", text])
+
+
+def test_help_shows_config_as_the_primary_name() -> None:
+  usage = parser.format_usage()
+  assert "--quantize-config" in usage
+  assert "--quantize-params" not in usage
 
 
 @pytest.mark.parametrize(

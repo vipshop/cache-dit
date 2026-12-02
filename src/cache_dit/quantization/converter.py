@@ -70,12 +70,13 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     help="Output pipeline directory, or the source directory for in-place quantization.",
   )
   parser.add_argument(
-    "--quantize-params",
     "--quantize-config",
+    "--quantize-params",
+    dest="quantize_params",
     type=parse_quantize_params,
     default=None,
     help="Transformer and optional text-encoder quantization, for example "
-    "'float8_per_row,text:float8_wo' or 'backend=cache_dit,nvfp4'. Aliases: 'float8', "
+    "'float8_per_row,text:float8_wo' or 'backend=cache_dit,nvfp4'. Common values: 'float8', "
     "'float8,cache_dit', 'nvfp4', 'SVDQ,rank=32'.",
   )
   parser.add_argument(
@@ -85,8 +86,9 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     help="Deprecated alias for --quantize-config.",
   )
   parser.add_argument(
-    "--svdq-params",
     "--svdq-config",
+    "--svdq-params",
+    dest="svdq_params",
     type=pairs_parser("--svdq-config", "'smooth_strategy=weight,runtime_kernel=cute'"),
     default=None,
     help="SVDQ options as comma-separated key=value pairs.",
