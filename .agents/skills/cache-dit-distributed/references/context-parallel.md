@@ -133,6 +133,8 @@ O send/recv:       [G, W, B, S_LOCAL, HC, D]        # send-major / receive-major
 
 硬拒绝（配置或运行时）：ring>1、`ulysses_async`、UAA、量化通信、TP>1、CP∉{2,4}、mask/causal/dropout/LSE/GQA/`cp_gqa_strategy`、非 fp16/bf16 通信 tensor、非 CUDA、`H_GLOBAL%(W*G)!=0`。FlashInfer 另外拒绝 B>1、Ring/USP 和 CP-GQA。
 
+UAA 与量化通信目前也在硬拒绝列表中；但三者逻辑正交，UAA 的变长 fN 原语已经存在，组合的实现路线、约束与验证矩阵见 `references/RFC.md` RFC-001。
+
 ## 5. 通信原语（`communicate/primitives.py`）
 
 ### 5.1 选择矩阵
