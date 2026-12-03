@@ -106,7 +106,7 @@
 | PrediT | 2026-02-25 | 线性多步预测 + corrector + horizon 控制 | 无 | **否**；公式需要当前 latent，corrector 需要额外模型求值 | FLUX 4.61x、Wan 1.98x | **超范围** |
 | MeanCache | 2026-01-27 | JVP 估计的区间平均速度 + 峰值调度 | 每模型/求解器调度表 | **否**；需要当前 latent 和速度/JVP | 主要改善 2–4x 档 | **超范围** |
 | FADE | 2026-11-05 | 分数阶基函数系数校正 | **按 t/layer/module 的 LUT + 全局标定** | 只有 predictor 公式可拆，核心证据依赖 LUT | FLUX 最高 7.21x FLOPs、5.76x latency | **不接默认路线** |
-| Z-Cache | 2026-11-01 | 双边界 Hermite + 未来锚点重放 | 轨迹段和未来搜索 | **否** | 最快档与同延迟 reuse 相比有明显质量代价，见 4.5 | **不接** |
+| Z-Cache | 2026-11-01 | 整步特征库 + 双锚线性融合 + 窗口重放 | 整步特征库、窗口 latent 缓冲；无离线产物 | **否**：需未来锚点与采样循环回滚 | 6.22x 是 FLOPs，墙钟 2.93x；同墙钟被 TS N=6 支配，见 4.5 | **不接** |
 | SpecKCast | 2026-10-26 | DCT 域 Kalman predictor/corrector | 频带能量标定与 scheduler 时间 | **不是现有残差 calibrator** | 整套到 6.10x latency；组件不可直接继承结论 | **超范围；探针另评** |
 | AdaCorrection | 2026-02-13 | cached/fresh 激活自适应混合 | 无 | **否**；算法在缓存层仍计算 fresh block | 主要是中等加速和校正，不是长程预测 | **不接** |
 | FeatFix | 2026-07-30 | 付费 exact block 的本地替换 | 固定 layer–timestep 审计点 | **否**；不是预测公式 | 最高 6.70x，但收益属于校正执行路径 | **超范围** |
@@ -195,7 +195,7 @@ F_{\mathrm{pred}}(t)=\frac{\sum_j w_j F_{\tau_j}/(x(t)-x(\tau_j))}{\sum_j w_j/(x
 | FADE | 按 timestep、layer、module 存 LUT，并做全局标定；主路径执行分数阶基函数 | 与“少量通用状态”目标冲突；不建议先做逐层 LUT |
 | PrediT | AB 形式需要当前 latent；corrector 在 skipped step 评估一次模型并做 full refinement；DSM 改 horizon | 不是纯 calibrator；其 corrector 会改变执行和加速比 |
 | MeanCache | 用当前 latent、速度及 JVP 近似区间平均速度，并离线构造调度 | 需要新 pipeline 状态与 JVP 路径，不属于现有 calibrator |
-| Z-Cache | 先保留内部草稿，未来锚点出现后做双边界 Hermite，再重放 latent 段 | 使用未来信息且改变状态提交；FLUX N=4 为 9.71s/18.48dB，同表同工作点 reuse(N=4) 为 9.69s/22.82dB：二者延迟基本相等，Z-Cache 的 PSNR 低 4.34dB |
+| Z-Cache | 先跑 provisional 轨迹，到下一个 full anchor 后用双锚线性融合重预测并重放窗口 latent | 使用未来信息且改变已提交状态；FLUX 同墙钟对照：Z-Cache N=8 为 3.17s/28.71dB，TaylorSeer N=6 为 3.10s/28.84dB（SSIM/LPIPS/IR 也全面更差） |
 | AdaCorrection | Algorithm 1 在需校正的缓存层仍执行 fresh block，再与 cached block 混合 | 不是跳过路径上的历史预测器，且当前块成本没有被消掉 |
 | FeatFix | 只有已支付 exact block 计算时才转发精确结果；不定义 forecast 或在线 acceptance | 是有价值的跨层校正，不属于本任务两个缝 |
 | SpecKCast | 对输出近端残差做 DCT、Kalman 预测/校正，并按 scheduler 时间和频带能量建模 | 需要新的缓存对象和状态，不可把整套 6.10x latency 结果继承给普通 Bn residual |
@@ -291,7 +291,7 @@ SenCache 的 Jacobian 敏感度可以提供不同信息，但需要离线 JVP �
 | SoftCache | 累积探针 headroom | 整步及时间网格 | 两锚点线性预测 | 无 | 无 | **scheduler 路线；不是新探针** |
 | PrediT | 预测误差与条件稳定域 | 整步 horizon | 线性多步 | 额外模型求值 corrector | 无 | 不满足纯 calibrator |
 | FeatFix | 固定付费验证点 | 指定 layer–timestep | 任意 draft policy | 转发 exact block | 固定审计点 | 独立局部校正路线 |
-| Z-Cache | 最大相对位移 | 轨迹段 | 双边界 Hermite | 未来锚点平滑 | 在线搜索 | 不适合 forward-only cache |
+| Z-Cache | 无数值阈值（固定调度 + 窗口位置权重） | 整步/轨迹段 | 双锚线性融合 | 未来锚点重放 | 无 | 不适合 forward-only cache |
 | PoSTCache | 后验方差下降 | 可修订轨迹段 | 任意 forward proposal | 后验平滑 | 离线依赖估计 | 摘要级排除，非在线单向 calibrator |
 | IdealCache | 理想轨迹图 | 非均匀调度 | 现有 cache | 目标轨迹选择 | 每输入候选轨迹/图搜索 | 摘要级排除，非轻量在线探针 |
 
