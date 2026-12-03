@@ -234,12 +234,12 @@ Constraints, all enforced with a loud error instead of a fallback:
 
 | Item | Supported |
 |---|---|
-| Parallelism | Pure Ulysses, `ulysses_size` 2 or 4 |
+| Parallelism | Pure Ulysses with `ulysses_size` 2 or 4; hybrid Ulysses x TP also works, and the head count it splits is then the TP-sharded `H_GLOBAL / tp_size` |
 | Communication tensors | fp16/bf16 CUDA Q/K/V with identical shapes; `quant_communicate_kwargs` requires bf16 |
 | Validated regular backends | `native` (PyTorch SDPA), `flash` (FA2), `ffpa`, `ffpa_fp8`, `ffpa_fp8_per_block`, `ffpa_fp4`; `flashinfer` FA2 is a separate B1-only opt-in |
-| Heads | `H_GLOBAL % (ulysses_size * head_groups) == 0`, one KV head per query head (dense MHA); `ulysses_anything` does not relax the head divisibility |
+| Heads | `H_GLOBAL % (ulysses_size * head_groups) == 0` (with TP: `(H_GLOBAL / tp_size) % (ulysses_size * head_groups) == 0`), one KV head per query head (dense MHA); `ulysses_anything` does not relax the head divisibility |
 | Attention options | no `attn_mask`, causal, dropout, `return_lse`, GQA, or CP GQA strategy |
-| Mutually exclusive with | `ring_size > 1`, `ulysses_async`, `tp_size > 1` |
+| Mutually exclusive with | `ring_size > 1`, `ulysses_async`; TP alone (no Ulysses) cannot use it |
 
 There is no global sm_120, fixed-head-dim, or `S_LOCAL % 128 == 0` restriction. Each regular backend
 still enforces its own hardware, dtype, head-dim, and sequence constraints. In particular, FA2 keeps

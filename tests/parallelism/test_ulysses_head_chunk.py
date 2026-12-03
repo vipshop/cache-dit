@@ -70,9 +70,18 @@ def test_parallelism_config_rejects_incompatible_ulysses_head_chunk(kwargs, mess
     ParallelismConfig(**kwargs)
 
 
-def test_parallelism_config_rejects_ulysses_head_chunk_with_tensor_parallelism():
-  with pytest.raises(ValueError, match="tensor parallelism"):
-    ParallelismConfig(ulysses_size=2, tp_size=2, ulysses_head_chunk=True)
+def test_parallelism_config_allows_head_chunk_with_hybrid_tensor_parallelism():
+  # Building a hybrid config needs an initialized process group for the 3D mesh, so validate the
+  # gate itself: a CP degree plus TP must not be rejected for head chunks.
+  config = ParallelismConfig(ulysses_size=2, ulysses_head_chunk=True)
+  config.tp_size = 2
+  config._validate_ulysses_head_chunk()
+  assert config.hybrid_enabled()
+
+
+def test_parallelism_config_rejects_head_chunk_with_pure_tensor_parallelism():
+  with pytest.raises(ValueError, match="requires ulysses_size > 1"):
+    ParallelismConfig(tp_size=2, ulysses_head_chunk=True)
 
 
 @pytest.mark.parametrize("kwargs", [

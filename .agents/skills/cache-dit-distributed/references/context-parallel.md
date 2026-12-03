@@ -136,7 +136,7 @@ O send/recv:       [G, W, B, S_LOCAL, HC, D]        # 等长；ragged 时 1-D
 
 首版正式验收的 backend：`native`（PyTorch SDPA）、`flash`（FA2）、普通 `ffpa` / `ffpa_fp8` / `ffpa_fp8_per_block` / `ffpa_fp4`；`flashinfer` 是独立 opt-in，走普通 FlashInfer FA2 API且只支持 B1。FFPA 的 FP8/FP4 是 attention 内部量化，和 `quant_communicate_kwargs` 的 QKVO 通信量化不同，两者正交可叠加。全局不再限制 sm_120、固定 D 或 `S_LOCAL%128`，由各 backend 普通 API 执行自身约束。
 
-硬拒绝（配置或运行时）：ring>1、`ulysses_async`、TP>1、CP∉{2,4}、mask/causal/dropout/LSE/GQA/`cp_gqa_strategy`、非 fp16/bf16 通信 tensor、非 CUDA、`H_GLOBAL%(W*G)!=0`、量化通信配 fp16。FlashInfer 另外拒绝 B>1、Ring/USP 和 CP-GQA。
+硬拒绝（配置或运行时）：ring>1、`ulysses_async`、CP∉{2,4}、mask/causal/dropout/LSE/GQA/`cp_gqa_strategy`、非 fp16/bf16 通信 tensor、非 CUDA、`H_GLOBAL%(W*G)!=0`、量化通信配 fp16。**TP 不拒绝**：hybrid（先 CP 后 TP）下 head chunk 切的是 TP 分片后的 head 数，运行期约束变成 `(H_GLOBAL/tp) % (W*G) == 0`；纯 TP（`ulysses_size=1`）因「requires ulysses_size > 1」自然不支持。FlashInfer 另外拒绝 B>1、Ring/USP 和 CP-GQA。
 
 ### 4.5 UAA × 量化通信 × Head Chunk（RFC-001 已完成）
 

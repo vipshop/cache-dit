@@ -135,13 +135,15 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         On PRO 5000 FLUX measurements, prefer **FFPA + head chunk**: its tested compile speedups
         (BF16 CP2/CP4 `1.0150x/1.0771x`, FP8 CP2 `1.0545x`, FP4 CP2 `1.0533x`) were better than
         native SDPA, FA2, and FlashInfer. For BF16 CP2, existing `ulysses_async` remained faster
-        (`1.0341x` versus `1.0150x`). Requires pure Ulysses with `ulysses_size` 2 or 4, fp16/bf16
+        (`1.0341x` versus `1.0150x`). Requires Ulysses with `ulysses_size` 2 or 4, fp16/bf16
         communication tensors, and dense MHA. It composes with `ulysses_anything` (uneven per-rank
-        `S_LOCAL`) and with `quant_communicate_kwargs`, where the communication tensor dtype must be
-        bf16 and the result stays bitwise equal to standard Ulysses with the same quantization
-        settings. Each backend retains its own hardware, dtype,
-        head-dim, and sequence constraints. Mutually exclusive with `ring_size > 1`,
-        `ulysses_async`, and `tp_size > 1`. See
+        `S_LOCAL`), with `quant_communicate_kwargs` (bf16 tensors only; the result stays bitwise equal
+        to standard Ulysses with the same quantization settings), and with tensor parallelism: under
+        hybrid Ulysses x TP it splits the TP-sharded head count, so the runtime requirement becomes
+        `(H_GLOBAL / tp_size) % (ulysses_size * head_groups) == 0`. Each backend retains its own
+        hardware, dtype,
+        head-dim, and sequence constraints. Mutually exclusive with `ring_size > 1` and
+        `ulysses_async`; TP without Ulysses cannot use it. See
         [Generalize Async Ulysses with Head Chunk](CONTEXT_PARALLEL.md#ulysses-head-chunk).
     - <span style="color:#c77dff;">ulysses_head_chunk_groups</span>: (`int`, *optional*, defaults to 0):
         Number of head groups in flight at once, `1 <= G <= 4`; it must divide the local head count.
