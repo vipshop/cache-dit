@@ -179,6 +179,12 @@ and posts its output all-to-all. All input collectives are posted before the fir
 runs, so attention overlaps the neighbouring chunks' communication. Backends neither implement a
 special A2A kernel nor see the physical communication layout.
 
+Only the head axis is split. The QKVO collectives still give every rank the **complete** sequence
+for the heads in its chunk, so each chunk is a full-sequence attention over a disjoint head subset.
+The chunks are therefore independent and need no cross-chunk softmax/LSE merge; Ring attention, by
+contrast, splits the sequence and must combine partial softmax statistics. Head chunking changes
+only the schedule, not the math, and FFPA outputs remain bitwise equal to standard Ulysses.
+
 This path needs no model-specific async-QKV planner or method-wrapper adaptation; standard Ulysses
 CP support plus the dense-MHA contract is sufficient. It is mutually exclusive with
 `ulysses_async`: configure one or the other, never both. On PRO 5000 FLUX workloads, prefer

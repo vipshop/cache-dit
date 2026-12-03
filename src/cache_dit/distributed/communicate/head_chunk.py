@@ -78,7 +78,9 @@ class _All2AllHeadChunkComm:
   """Run one head-chunked QKVO all-to-all round split along local head groups.
 
   The communicator owns all NCCL Work objects and packed buffers. Attention implementations only
-  consume and produce ordinary NHD tensors; they do not observe the physical A2A layout.
+  consume and produce ordinary NHD tensors; they do not observe the physical A2A layout. Each group
+  covers a disjoint head subset over the full sequence, so groups are mathematically independent and
+  need no cross-group softmax merge.
   """
 
   def __init__(self, _cp_config: "_ContextParallelConfig", head_groups: int):
