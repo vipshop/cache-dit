@@ -201,6 +201,7 @@ def _resolve_head_chunk_groups(
   device: torch.device,
   batch: int = 1,
   forward_op_name: Optional[str] = None,
+  quantized: bool = False,
 ) -> int:
   """Resolve the configured head-group count, auto-tuning when it is zero.
 
@@ -212,6 +213,9 @@ def _resolve_head_chunk_groups(
   :param batch: Batch size of the attention input.
   :param forward_op_name: Regular backend op name; on PRO 5000 with B1, CP4 and more than 4096
     global tokens, non-FFPA auto scheduling conservatively selects G1.
+  :param quantized: Whether QKVO communication is quantized. A packed payload is small enough that
+    the chunking overhead keeps paying back on the shapes where the bf16 conservative rule applies,
+    so the generic SM-wave heuristic stays in charge.
   :returns: Divisor of ``num_local_heads`` between 1 and 4.
   """
   if requested:
@@ -224,10 +228,12 @@ def _resolve_head_chunk_groups(
                        f"evenly, got {requested}.")
     return requested
   # PRO 5000 measurements show that non-FFPA B1 pipelines stop paying back chunking overhead above
-  # 4096 global tokens at CP4. Other devices and batch sizes retain the generic SM-wave heuristic.
+  # 4096 global tokens at CP4. Other devices, batch sizes and quantized payloads retain the generic
+  # SM-wave heuristic.
   properties = torch.cuda.get_device_properties(device)
-  if (forward_op_name is not None and forward_op_name != _FFPA_FORWARD_OP_NAME and batch == 1
-      and world_size == 4 and world_size * seq_local > 4096 and "RTX PRO 5000" in properties.name):
+  if (not quantized and forward_op_name is not None and forward_op_name != _FFPA_FORWARD_OP_NAME
+      and batch == 1 and world_size == 4 and world_size * seq_local > 4096
+      and "RTX PRO 5000" in properties.name):
     return 1
   return _auto_head_chunk_groups(
     num_local_heads=num_local_heads,
@@ -391,6 +397,7 @@ class UlyssesAttentionHeadChunk(torch.autograd.Function):
       device=query.device,
       batch=batch,
       forward_op_name=getattr(forward_op, "__name__", repr(forward_op)),
+      quantized=bool(quant),
     )
     if group not in _validated_groups:
       schedule = (

@@ -227,8 +227,11 @@ applies to all divisors. `G` is capped at 4. The 128-row tile is only a backend-
 not a sequence-alignment requirement; manual groups remain useful because the best `G` differs by
 backend and precision. Only on PRO 5000 with B1, CP4, and more than 4096 global tokens, auto uses a
 conservative G1 for every regular backend except FFPA; this is where their chunking overhead stopped
-paying back in measurements. Other devices and batch sizes, and all FFPA variants, retain the generic
-SM-wave heuristic. An explicit manual `G` always overrides this policy.
+paying back in measurements. Quantized communication is the exception: the packed payload is small
+enough that chunking keeps paying back (CP4 `native`/`flash` reach 1.07x with FP8 communication
+instead of 0.84x/0.87x in bf16), so auto keeps using the heuristic there. Other devices and batch
+sizes, and all FFPA variants, retain the generic SM-wave heuristic. An explicit manual `G` always
+overrides this policy.
 
 Constraints, all enforced with a loud error instead of a fallback:
 

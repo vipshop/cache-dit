@@ -259,6 +259,17 @@ def test_auto_cp4_large_sequence_is_conservative_for_non_ffpa(monkeypatch):
                                     **boundary) == 1
   properties.name = "Other CUDA GPU"
   assert _resolve_head_chunk_groups(0, forward_op_name="_flash_attention_forward_op", **common) == 3
+  properties.name = "NVIDIA RTX PRO 5000"
+  # A quantized payload is small enough that chunking keeps paying back, so the conservative G1 rule
+  # does not apply and the generic SM-wave heuristic decides instead.
+  assert _resolve_head_chunk_groups(0,
+                                    forward_op_name="_flash_attention_forward_op",
+                                    **common,
+                                    quantized=True) == 3
+  assert _resolve_head_chunk_groups(0,
+                                    forward_op_name="_flash_attention_forward_op",
+                                    quantized=True,
+                                    **boundary) == 3
 
 
 class _FakeUlyssesAttentionHeadChunk:
