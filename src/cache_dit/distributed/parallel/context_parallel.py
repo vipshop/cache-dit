@@ -38,6 +38,16 @@ class _ModuleForwardMetadata:
   cached_parameter_indices: dict[str, int] | None = None
   _cls: Type | None = None
 
+  def __post_init__(self) -> None:
+    # Populate signature indices eagerly before `torch.compile` runs so Dynamo does not
+    # guard on `cached_parameter_indices is None` and recompile hook wrappers on step 1.
+    if self.cached_parameter_indices is not None:
+      return
+    if self._cls is None:
+      raise ValueError("Model class is not set for metadata.")
+    parameters = list(inspect.signature(self._cls.forward).parameters.keys())[1:]
+    self.cached_parameter_indices = {param: index for index, param in enumerate(parameters)}
+
   def get_parameter_from_args_kwargs(self, identifier: str, args=(), kwargs=None):
     """Resolve one forward parameter from positional and keyword args.
 
@@ -56,12 +66,6 @@ class _ModuleForwardMetadata:
 
     if identifier in kwargs:
       return kwargs[identifier], True, None
-
-    if self.cached_parameter_indices is None:
-      if self._cls is None:
-        raise ValueError("Model class is not set for metadata.")
-      parameters = list(inspect.signature(self._cls.forward).parameters.keys())[1:]
-      self.cached_parameter_indices = {param: index for index, param in enumerate(parameters)}
 
     if identifier not in self.cached_parameter_indices:
       raise ValueError(
