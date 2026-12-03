@@ -52,6 +52,8 @@ def _parallelize_controlnet_cp(
       ulysses_anything=parallelism_config.ulysses_anything,
       quant_communicate_kwargs=dict(parallelism_config.quant_communicate_kwargs),
       ulysses_async=parallelism_config.ulysses_async,
+      ulysses_head_chunk=parallelism_config.ulysses_head_chunk,
+      ulysses_head_chunk_groups=parallelism_config.ulysses_head_chunk_groups,
       extra_kwargs=dict(parallelism_config.extra_parallel_kwargs),
     )
 

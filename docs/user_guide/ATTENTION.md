@@ -9,7 +9,8 @@ Cache-DiT supports multiple Attention backends for better performance. The suppo
 |<span style="color:#c77dff;">native</span>| Native SDPA Attention, w/ cache-dit optimized|✅|✅|  
 |<span style="color:#c77dff;">_sdpa_cudnn</span>| CUDNN Attention via SDPA API, w/ cache-dit optimized|✅|✅|
 |<span style="color:#c77dff;">_native_cudnn</span>| CUDNN Attention via SDPA API, w/o cache-dit optimized|✅|✖️|
-|<span style="color:#c77dff;">flash</span>| official FlashAttention-2|✅|✖️| 
+|<span style="color:#c77dff;">flash</span>| official FlashAttention-2|✅|✖️|
+|<span style="color:#c77dff;">flashinfer</span>| FlashInfer FA2 (fp16/bf16, B1, dense non-causal MHA, forward-only)|Ulysses only|✖️|
 |<span style="color:#c77dff;">_flash_3</span>| official FlashAttention-3|✅|✖️|
 |<span style="color:#c77dff;">sage</span>| FP8 SageAttention|✅|✖️|
 |<span style="color:#c77dff;">sol_attn</span>| NVIDIA Sol-Attn approximate sparse attention (BF16, head_dim=128)|Ulysses only|✖️|
@@ -52,6 +53,36 @@ cache_dit.enable_cache(
   ),
 )
 ```
+
+## FlashInfer FA2 (opt-in)
+
+Install a compatible `flashinfer-python` build and explicitly select `flashinfer`; cache-dit never
+selects it automatically and loads the package only when this backend is called:
+
+```python
+cache_dit.enable_cache(
+  pipe_or_adapter,
+  cache_config=DBCacheConfig(...),
+  attention_backend="flashinfer",
+)
+```
+
+This adapter calls `single_prefill_with_kv_cache(..., backend="fa2")`; it does not use FlashInfer's
+native SM120 FP8 FMHA. The current contract is forward-only B1 dense non-causal MHA with fp16/bf16
+CUDA inputs, no attention mask, dropout, GQA, or LSE. Pure Ulysses is supported with both standard
+and head-chunk communication (`ulysses_head_chunk`); Ring, USP, and CP-GQA are rejected. Unsupported
+calls or an unavailable/broken installation raise an error rather than falling back to another
+backend.
+
+## Generalize Async Ulysses with Head Chunk
+
+For PRO 5000 FLUX workloads, prefer **FFPA + head chunk** (`--attn-config ffpa` with
+`--parallel-config 'ulysses=2,ulysses_head_chunk=true'` or the CP4 equivalent). It needs no model-specific
+async-QKV planner adaptation and is mutually exclusive with `ulysses_async`. In the measured
+28-step transformer-compile runs, FFPA BF16 achieved `1.0150x/1.0771x` on CP2/CP4, FFPA FP8 reached
+`1.0545x` on CP2, and FFPA FP4 reached `1.0533x`; these were better than native SDPA, FA2, and the
+opt-in FlashInfer FA2 configurations. Existing `ulysses_async` remained faster for FFPA BF16 CP2
+(`1.0341x` versus `1.0150x`), so choose by backend and CP degree rather than combining the two.
 
 ## Sol-Attn
 

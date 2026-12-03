@@ -249,7 +249,7 @@ Layerwise enable/placement/transfer keys belong to `--offload-config 'svdq,...'`
 --attn-config 'ffpa,bits=8'
 ```
 
-`flash`, `flash_varlen`, `_flash_3`, `native`, `_native_cudnn`, `_sdpa_cudnn`, `sage`, `sage3`,
+`flash`, `flash_varlen`, `flashinfer`, `_flash_3`, `native`, `_native_cudnn`, `_sdpa_cudnn`, `sage`, `sage3`,
 `sol_attn`, `ffpa`, `ffpa_fp8`, `ffpa_fp4`, `ffpa_fp8_per_block`, `_native_npu`, `_npu_fia`,
 `_mindiesd_laser`.
 
@@ -293,7 +293,9 @@ requires Ulysses > 1:
 | `text` | Add the primary text encoder (TE-P) | Boolean; default False |
 | `controlnet` | Add ControlNet | Boolean; default False |
 | `ulysses_anything` | Uneven Ulysses split (UAA) | Boolean; default False |
-| `ulysses_async` | Async Ulysses | Boolean; default False |
+| `ulysses_async` | Async Ulysses QKV overlap (model-specific; incompatible with `ulysses_head_chunk`) | Boolean; default False |
+| `ulysses_head_chunk` | Generalize Async Ulysses with Head Chunk (FFPA recommended; no per-model async patch) | Boolean; default False |
+| `ulysses_head_chunk_groups` | Head groups in flight at once | Integer >= 0; default 0 (auto) |
 | `ring_rotate_method` | Ring rotation implementation | `p2p`, `allgather`; default `p2p` |
 | `ring_convert_to_fp32` | Keep Ring rotation in fp32 | Boolean; default True |
 

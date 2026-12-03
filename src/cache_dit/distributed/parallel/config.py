@@ -20,7 +20,12 @@ class _ContextParallelConfig:
   :param ulysses_anything: Whether uneven sequence/head Ulysses mode is enabled.
   :param quant_communicate_kwargs: Low-precision communication options with bits, quant_type, and
     quantize_k (default True when enabled); empty disables quantization.
-  :param ulysses_async: Whether model-specific async Ulysses attention patches are enabled.
+  :param ulysses_async: Whether model-specific async Ulysses QKV-overlap patches are enabled.
+  :param ulysses_head_chunk: Whether Generalize Async Ulysses with Head Chunk is enabled. It reuses
+    the regular forward op and needs no model-specific async-QKV planner; mutually exclusive with
+    ulysses_async. FFPA + head chunk is recommended on PRO 5000 for the measured FLUX workloads.
+  :param ulysses_head_chunk_groups: Number of head groups in flight at once; 0 auto-selects from the
+    backend, shape, batch, Ulysses degree, and device.
   :param extra_kwargs: Reserved extension storage for cache-dit specific runtime hints.
   """
 
@@ -32,6 +37,8 @@ class _ContextParallelConfig:
   ulysses_anything: bool = False
   quant_communicate_kwargs: dict[str, Any] = dataclasses.field(default_factory=dict)
   ulysses_async: bool = False
+  ulysses_head_chunk: bool = False
+  ulysses_head_chunk_groups: int = 0
   extra_kwargs: dict[str, Any] | None = None
 
   _rank: int | None = None
@@ -61,14 +68,36 @@ class _ContextParallelConfig:
         f"Only rotate_method='p2p' is supported now, but got {self.rotate_method}.")
     self.quant_communicate_kwargs = normalize_quant_communicate_kwargs(
       self.quant_communicate_kwargs)
-    if (self.ulysses_anything or self.quant_communicate_kwargs
-        or self.ulysses_async) and self.ulysses_degree == 1:
+    if (self.ulysses_anything or self.quant_communicate_kwargs or self.ulysses_async
+        or self.ulysses_head_chunk) and self.ulysses_degree == 1:
       raise ValueError(
-        "ulysses_degree must be greater than 1 when ulysses_anything, quant_communicate_kwargs, or ulysses_async is enabled."
-      )
+        "ulysses_degree must be greater than 1 when ulysses_anything, quant_communicate_kwargs, "
+        "ulysses_async, or ulysses_head_chunk is enabled.")
     if self.ulysses_anything:
       if self.ring_degree > 1:
         raise ValueError("ulysses_anything cannot be enabled when ring_degree > 1.")
+    self._validate_ulysses_head_chunk()
+
+  def _validate_ulysses_head_chunk(self) -> None:
+    if self.ulysses_head_chunk_groups < 0:
+      raise ValueError("ulysses_head_chunk_groups must be >= 0, where 0 auto-selects one.")
+    if not self.ulysses_head_chunk:
+      if self.ulysses_head_chunk_groups:
+        raise ValueError("ulysses_head_chunk_groups requires ulysses_head_chunk=True.")
+      return
+    if self.ring_degree > 1:
+      raise ValueError(
+        "ulysses_head_chunk supports pure Ulysses attention only, but ring_degree > 1.")
+    if self.ulysses_anything:
+      raise ValueError("ulysses_head_chunk cannot be combined with ulysses_anything.")
+    if self.ulysses_async:
+      raise ValueError("ulysses_head_chunk and ulysses_async are mutually exclusive.")
+    if self.quant_communicate_kwargs:
+      raise ValueError("ulysses_head_chunk does not support quantized communication; leave "
+                       "quant_communicate_kwargs empty.")
+    if self.ulysses_degree not in (2, 4):
+      raise ValueError("ulysses_head_chunk supports CP2 and CP4 only, got ulysses_degree="
+                       f"{self.ulysses_degree}.")
 
   @property
   def mesh_shape(self) -> tuple[int, int]:

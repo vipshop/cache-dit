@@ -43,6 +43,8 @@ def _normalize_context_parallel_config(config) -> _ContextParallelConfig:
     ulysses_anything=getattr(config, "ulysses_anything", False),
     quant_communicate_kwargs=dict(getattr(config, "quant_communicate_kwargs", {})),
     ulysses_async=getattr(config, "ulysses_async", False),
+    ulysses_head_chunk=getattr(config, "ulysses_head_chunk", False),
+    ulysses_head_chunk_groups=getattr(config, "ulysses_head_chunk_groups", 0),
     extra_kwargs=getattr(config, "extra_kwargs", None),
   )
 

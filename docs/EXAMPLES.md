@@ -72,6 +72,23 @@ projections; see
 [CPU weight requirements](user_guide/API_DOCS.md#parameter-description). A launch YAML sets
 `local_weight_shards: true` in its `parallel` section.
 
+For PRO 5000 FLUX workloads, prefer **FFPA + Generalize Async Ulysses with Head Chunk**. It does not
+need the model-specific async-QKV planner used by `ulysses_async`, and the two options are mutually
+exclusive. In our 28-step transformer-compile measurements, FFPA BF16 reached `1.0150x` on CP2 and
+`1.0771x` on CP4, FFPA FP8 reached `1.0545x` on CP2, and FFPA FP4 reached `1.0533x`; these tested
+configurations outperformed native SDPA, FA2, and FlashInfer. For FFPA BF16 CP2, existing
+`ulysses_async` was still faster (`1.0341x` versus `1.0150x`), so do not combine the two options.
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate \
+  black-forest-labs/FLUX.1-dev \
+  --parallel-config 'ulysses=4,ulysses_head_chunk=true' \
+  --attn-config 'ffpa' \
+  --compile-config 'transformer' \
+  --sampling-config 'height=1024,width=1024,steps=28,seed=0' \
+  --cache-config 'DBCache'
+```
+
 ## Offline quantized checkpoints
 
 Convert once, then generate or serve directly from the complete checkpoint directory. The converter

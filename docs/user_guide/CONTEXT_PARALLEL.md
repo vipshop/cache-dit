@@ -166,6 +166,117 @@ On PCIe-only multi-socket machines, cache-dit emits a one-time warning when a CP
 |<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C0_Q0_NONE_Ulysses2.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C0_Q0_NONE_Ulysses2_ulysses_float8.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C1_Q0_NONE_Ulysses2.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C1_Q0_NONE_Ulysses2_ulysses_float8.png" width=222px>|
 
 
+## Generalize Async Ulysses with Head Chunk: `ulysses_head_chunk`
+
+<div id="ulysses-head-chunk"></div>
+
+Standard Ulysses posts Q/K/V all-to-all collectives over the whole local head set and only then
+starts attention, so communication and attention do not overlap. With
+<span style="color:#c77dff;">ulysses_head_chunk</span>, cache-dit generalizes async Ulysses by splitting the
+local heads into `G` chunks. `_All2AllHeadChunkComm` packs and posts one fused QKV collective per
+chunk, then each chunk waits for its input, calls the selected backend's **ordinary** `forward_op`,
+and posts its output all-to-all. All input collectives are posted before the first attention chunk
+runs, so attention overlaps the neighbouring chunks' communication. Backends neither implement a
+special A2A kernel nor see the physical communication layout.
+
+Only the head axis is split. The QKVO collectives still give every rank the **complete** sequence
+for the heads in its chunk, so each chunk is a full-sequence attention over a disjoint head subset.
+The chunks are therefore independent and need no cross-chunk softmax/LSE merge; Ring attention, by
+contrast, splits the sequence and must combine partial softmax statistics. Head chunking changes
+only the schedule, not the math, and FFPA outputs remain bitwise equal to standard Ulysses.
+
+This path needs no model-specific async-QKV planner or method-wrapper adaptation; standard Ulysses
+CP support plus the dense-MHA contract is sufficient. It is mutually exclusive with
+`ulysses_async`: configure one or the other, never both. On PRO 5000 FLUX workloads, prefer
+**FFPA + head chunk**. In our 28-step transformer-compile measurements, FFPA BF16 achieved
+`1.0150x/1.0771x` on CP2/CP4, FFPA FP8 reached `1.0545x` on CP2, and FFPA FP4 reached `1.0533x`;
+these tested configurations were better than native SDPA, FA2, and FlashInfer. Existing
+`ulysses_async` remained faster for FFPA BF16 CP2 (`1.0341x` versus `1.0150x`), so select by backend
+and CP degree rather than combining both options.
+
+![Generalize Async Ulysses with Head Chunk overlap](../assets/ulysses_head_chunk_overlap.png)
+
+*Schematic with `G = 3`; block widths show ordering, not measured durations.*
+
+```python
+from cache_dit import ParallelismConfig
+
+cache_dit.enable_cache(
+  pipe_or_adapter,
+  cache_config=DBCacheConfig(...),
+  parallelism_config=ParallelismConfig(
+    ulysses_size=2,
+    ulysses_head_chunk=True,        # enable Generalize Async Ulysses with Head Chunk
+    ulysses_head_chunk_groups=0,    # 0 = auto (backend, shape, batch, and SM heuristic)
+  ),
+)
+```
+
+The CLI takes the same two keys: `--parallel-config 'ulysses=2,ulysses_head_chunk=true'`, or
+`--parallel-config 'ulysses=2,ulysses_head_chunk=true,ulysses_head_chunk_groups=4'`. The default remains
+standard Ulysses; `ulysses_head_chunk` is always an explicit opt-in.
+
+`ulysses_head_chunk_groups=0` (the default) auto-selects `G`: cache-dit estimates how many attention
+CTAs one head occupies (`ceil(ulysses_size * S_LOCAL / 128)`) and includes the batch count in the
+wave count. It keeps one group when the whole attention fits in one wave with at least one eighth
+of the SMs spare. Otherwise it prefers divisors whose final wave leaves at least one eighth of the
+SMs available to NCCL, then picks the candidate whose `H_LOCAL / G` is closest to the concurrent-head
+target, preferring the larger `G` on a tie. If no candidate has that headroom, the distance rule
+applies to all divisors. `G` is capped at 4. The 128-row tile is only a backend-neutral heuristic,
+not a sequence-alignment requirement; manual groups remain useful because the best `G` differs by
+backend and precision. Only on PRO 5000 with B1, CP4, and more than 4096 global tokens, auto uses a
+conservative G1 for every regular backend except FFPA; this is where their chunking overhead stopped
+paying back in measurements. Other devices and batch sizes, and all FFPA variants, retain the generic
+SM-wave heuristic. An explicit manual `G` always overrides this policy.
+
+Constraints, all enforced with a loud error instead of a fallback:
+
+| Item | Supported |
+|---|---|
+| Parallelism | Pure Ulysses, `ulysses_size` 2 or 4 |
+| Communication tensors | fp16/bf16 CUDA Q/K/V with identical shapes |
+| Validated regular backends | `native` (PyTorch SDPA), `flash` (FA2), `ffpa`, `ffpa_fp8`, `ffpa_fp8_per_block`, `ffpa_fp4`; `flashinfer` FA2 is a separate B1-only opt-in |
+| Heads | `H_GLOBAL % (ulysses_size * head_groups) == 0`, one KV head per query head (dense MHA) |
+| Attention options | no `attn_mask`, causal, dropout, `return_lse`, GQA, or CP GQA strategy |
+| Mutually exclusive with | `ring_size > 1`, `ulysses_async`, `ulysses_anything`, `quant_communicate_kwargs`, `tp_size > 1` |
+
+There is no global sm_120, fixed-head-dim, or `S_LOCAL % 128 == 0` restriction. Each regular backend
+still enforces its own hardware, dtype, head-dim, and sequence constraints. In particular, FA2 keeps
+its vendor limits, and FlashInfer currently accepts only B1 dense non-causal MHA with fp16/bf16.
+
+The FFPA FP8, FP8 per-block, and FP4 options quantize **inside the attention kernel**; their Q/K/V,
+outputs, and communication tensors remain fp16/bf16. This is different from
+`quant_communicate_kwargs`, which quantizes the QKVO communication itself and is not supported by
+the head-chunk protocol.
+
+For B1, received Q/K/V planes are exposed to the backend as zero-copy strided NHD views. A
+contiguous NHD attention output is viewed directly as the output send plane; a non-contiguous output
+is materialized explicitly. For B>1, `(w,b,s)` cannot be represented by one ordinary four-dimensional
+strided view, so the communicator performs explicit input and output relayouts instead of using an
+incorrect view.
+
+Let `beta` be the byte size of one rank's complete Q/K/V planes and `gamma` the byte size of its
+complete attention output. The packed QKV send/receive buffers cost `2 * beta`; retained attention
+outputs and the packed output receive buffer account for another `2 * gamma` while the round is in
+flight. For FLUX.1-dev at 1024x1024 with CP2, B1, this is about 96 MiB per rank. B>1 additionally
+materializes relayout temporaries (up to roughly `beta + gamma`); do not apply the B1 zero-copy memory
+estimate to that path. The group count is never lowered silently, so an out-of-memory condition
+surfaces as an error.
+
+The path drives host-side collective scheduling, so it is excluded from `torch.compile` tracing with
+an explicit graph break and does not support CUDA Graph capture. Compile-mode speedups remain
+backend- and CP-dependent. On PRO 5000, FLUX.1-dev at 1024x1024 with 28 steps, native CP2 took
+8.61s for standard Ulysses versus 8.73s for head chunks, while the FFPA configurations above
+improved. Prefer FFPA + head chunk on that measured platform, but benchmark the target model and
+CP degree. A separate fully traced functional-collective experiment regressed to 9.51s and was
+abandoned. A failure in one rank's backend can leave its CP peers waiting in NCCL; inspect every
+rank's backend, device, shape, and schedule.
+
+!!! note
+    This is a cache-dit extension of the CP runtime. The diffusers `context_parallel_config` entry
+    point does not carry these fields, so enable it through cache-dit's own `ParallelismConfig` or
+    the CLI.
+
 ## Ring Attention with Batched P2P  
 
 Currently, cache-dit support 2 ring_rotate_method, namely, <span style="color:#c77dff;">allgather</span> and <span style="color:#c77dff;">p2p</span>. `allgather`: Use allgather to gather the key and value tensors. `p2p`: Use batch_isend_irecv ops to rotate the key and value tensors (default). This method is more efficient due to th better overlap of communication and computation.

@@ -103,6 +103,38 @@ for step in range(world_size):
 
 Ulysses 的 all-to-all 收 Q/K/V → 调 `RingAttention` → all-to-all 把输出换回来。LSE 同样走 a2a（`send_lse`），`lse` 形状 `[B,S,H,1]`。是 `--parallel-config 'ulysses=2,ring=2'` 的实现。
 
+### 4.4 Generalize Async Ulysses with Head Chunk（`ulysses.py`）
+
+`ulysses_head_chunk=True` 时 `_context_parallel_attention` 的**纯 Ulysses 分支**改派到 `UlyssesAttentionHeadChunk`（`register.py` 里唯一的改派点，默认路径不动）。流水逻辑直接内联在该 CP 模板的 `forward`，不存在独立的 `_ulysses_head_chunk_attention` backend。通信由 `communicate/head_chunk.py::_All2AllHeadChunkComm` 管理；每组调用与 standard Ulysses 完全相同的普通 `forward_op(ctx,...)`，backend 不感知 packed plane，也不需要专用 capability。
+
+它不是 `ulysses_async`（逐模型 async QKV overlap planner/wrapper）的替代实现：不需要为每个模型注册方法补丁，只要该模型已有 standard Ulysses CP + dense MHA 契约；两者严格互斥，不能同时开启。PRO 5000 的 FLUX 实测推荐 **FFPA + head chunk**：28-step compile 下 FFPA BF16 CP2/CP4=1.0150/1.0771x、FP8 CP2=1.0545x、FP4 CP2=1.0533x，优于测过的 native SDPA/FA2/FlashInfer；但 FFPA BF16 CP2 的 existing async=1.0341x 仍高于 head chunk=1.0150x，按 backend/CP 选择。
+
+数据契约（红线，改动前先读）：
+
+```text
+本地 Q/K/V:        [B, S_LOCAL, H_GLOBAL, D]
+packed send/recv:  [G, W, B, S_LOCAL, 3, HC, D]     # HC = H_LOCAL / G
+普通 backend QKV:  [B, W*S_LOCAL, HC, D]            # NHD
+O send/recv:       [G, W, B, S_LOCAL, HC, D]        # send-major / receive-major
+最终输出:          [B, S_LOCAL, H_GLOBAL, D]
+```
+
+- 每个 `send[gi,dst]` 填 `(dst*G+gi)*HC` 开始的 head band。`send_qkv` 在单循环里 `pack(g)->post(g)`，返回前 G 个输入 collective 全部入队；之后逐组 `wait -> 普通 forward_op -> send_o(g)`。`send_o` 必须严格按 `0..G-1`，总 collective 数严格为 `2G`。
+- B1 的 receive plane 用 `as_strided` 零拷贝变成 NHD；连续 NHD O 直接 view 成 send-major，非连续 O 显式物化。B>1 的 `(w,b,s)` 不能由一个 4-D stride 表示，输入 `permute+reshape`、输出 `reshape+permute+contiguous`，不要误写成 view。
+- 合并：`out_recv[G,W,B,S,HC,D].permute(2,3,1,0,4,5)` 后 reshape 为 `[B,S,H_GLOBAL,D]`。head 顺序与 `(dst*G+gi)*HC` 互逆。
+- `_HeadChunkQKVHandle` 持有 Work 和 packed send/recv；communicator 持有 O Work、send、原 attention output 与 recv 直到最终 merge。异常路径不盲目 wait/finally。
+- `@torch.compiler.disable` 位于 `UlyssesAttentionHeadChunk.forward`，不支持 CUDA Graph capture。2026-12-03 实测不得贸然移除：最终 dist 版本的 PRO 5000 FLUX 28-step native CP2 compile standard / A2A 为 8.61 / 8.73s（0.9863x），收益不明确；fc functional collective + host-only 校验边界虽能通过小型 CP2 compile 数值用例，但 fc 实验的 standard / A2A eager 边界 / A2A 全追踪分别为 8.53 / 8.77 / 9.51s，CP2 4608-token compile 微基准最好的 G1 也只有 0.9449x、auto G3 为 0.8139x。用户已裁定不采用 fc 改写，恢复 `dist.all_to_all_single(async_op=True)` + `Work.wait()`，不要在没有端到端正收益证据时重开；`EXAMPLES.md` 现推荐 CP4 FFPA + head chunk 示例。
+
+`G` 解析：`_auto_head_chunk_groups` 使用 `blocks=ceil(W*S_LOCAL/128)`，CTA 总数包含 B。整组 attention 一波能放下且至少余出 `SM//8` 时直接用 G1；否则优先保留最后一波至少余出 `SM//8` 给 NCCL 的候选，再按 `heads_target=max(1, SM//blocks)` 取 `H_LOCAL/G` 最接近 target 者，并列取大 G。没有候选满足 headroom 时退回原距离规则；G 上限为 4。128 只是调度启发式，不是 backend 或序列合法性的约束；FP4 等场景要保留手工 G。外层 `_resolve_head_chunk_groups` 另有一条实测保守策略：仅 PRO 5000、B1、CP4、全局序列>4096 时，所有非 FFPA op auto 取 G1（4608-token eager：native/FA2/FlashInfer G1=1.0294/1.0334/1.0353x）；其他设备/B>1 和 FFPA 仍走上述 auto（FFPA G3=1.1663–1.2939x），手工 G 始终优先。`_FFPA_FORWARD_OP_NAME` 与真实 closure 名有单测守护。
+
+跨 rank 一致性：每个 ProcessGroup 首次调用前 `all_gather_object((group_name, device_name, SM, B, S_LOCAL, H_GLOBAL, D, dtype, forward_op_name, W, G))`，不一致就在任何 A2A 前集体 raise。memo 按 ProcessGroup 对象，而不是 rank-dependent shape；后续沿用标准 Ulysses 的同 shape/schedule 调用契约，不再每次付 host 开销。
+
+首版正式验收的 backend：`native`（PyTorch SDPA）、`flash`（FA2）、普通 `ffpa` / `ffpa_fp8` / `ffpa_fp8_per_block` / `ffpa_fp4`；`flashinfer` 是独立 opt-in，走普通 FlashInfer FA2 API且只支持 B1。FFPA 的 FP8/FP4 是 attention 内部量化，和 `quant_communicate_kwargs` 的 QKVO 通信量化不同。全局不再限制 sm_120、固定 D 或 `S_LOCAL%128`，由各 backend 普通 API 执行自身约束。
+
+硬拒绝（配置或运行时）：ring>1、`ulysses_async`、UAA、量化通信、TP>1、CP∉{2,4}、mask/causal/dropout/LSE/GQA/`cp_gqa_strategy`、非 fp16/bf16 通信 tensor、非 CUDA、`H_GLOBAL%(W*G)!=0`。FlashInfer 另外拒绝 B>1、Ring/USP 和 CP-GQA。
+
+UAA 与量化通信目前也在硬拒绝列表中；但三者逻辑正交，UAA 的变长 fN 原语已经存在，组合的实现路线、约束与验证矩阵见 `references/RFC.md` RFC-001。
+
 ## 5. 通信原语（`communicate/primitives.py`）
 
 ### 5.1 选择矩阵
@@ -162,4 +194,8 @@ ParallelismConfig(
 | `Cannot create a submesh from a submesh` | torch < 2.10 的 hybrid mesh |
 | `_All2AllComm metadata is not initialized` | 直接调了 `send_o` 而没有先 `send_q/k/v` 或 `init_meta` |
 | Ring 报 `return_lse is not supported` | backend 无 LSE，或 `cp_gqa_strategy` 用了 group-aligned |
+| `send_o requires chunk_id=...` / `wait_o requires ... output chunks` | head-chunk 必须严格按 chunk 顺序 wait QKV→forward→send O；每个 comm 只服务一轮 forward |
+| `ulysses_head_chunk ... dense MHA` / `fp16 or bf16` | 该通用流水仍限制 dense MHA 与 FP16/BF16 通信；具体 head_dim、序列和硬件限制看所选普通 backend |
+| `flashinfer ... requires B=1` / `pure Ulysses` | FlashInfer opt-in 首版只接 B1 dense FA2 和纯 Ulysses；不要传 B2、Ring 或 CP-GQA |
+| `every rank ... same head-group schedule` | CP 组内各 rank 解出的 `G`/形状不一致（卡型号、SM 数、B、S_LOCAL、head 数、CP 度），A2A 次数会不匹配 |
 | `Bn_compute_blocks >= 1` 报错 | 见 §7.1，设 `Bn_compute_blocks=1` |

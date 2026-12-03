@@ -37,6 +37,8 @@ def _resolve_cli_parallelism(args) -> None:
   args.parallel_controlnet = bool(fields.get("controlnet", False))
   args.ulysses_anything = bool(fields.get("ulysses_anything", False))
   args.ulysses_async = bool(fields.get("ulysses_async", False))
+  args.ulysses_head_chunk = bool(fields.get("ulysses_head_chunk", False))
+  args.ulysses_head_chunk_groups = int(fields.get("ulysses_head_chunk_groups", 0))
   args.ring_rotate_method = fields.get("ring_rotate_method", "p2p")
   args.ring_no_convert_to_fp32 = not fields.get("ring_convert_to_fp32", True)
   args.parallel_degrees = {axis: fields.get(axis, 1) for axis in ("ulysses", "ring", "tp")}

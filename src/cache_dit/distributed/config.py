@@ -138,9 +138,22 @@ class ParallelismConfig:
   #   Empty disables communication quantization.
   quant_communicate_kwargs: Dict[str, Any] = dataclasses.field(default_factory=dict)
   # ulysses_async: (`bool`, *optional*):
-  #   Whether to enable the ulysses async attention to overlap
-  #   communication and computation.
+  #   Whether to enable model-specific async Ulysses attention patches that overlap a model's
+  #   QKV projection with communication. Requires a registered per-model planner/wrapper.
   ulysses_async: Optional[bool] = False
+  # ulysses_head_chunk: (`bool`, *optional*):
+  #   Generalize Async Ulysses with Head Chunk: pipeline QKVO all-to-all per head group while
+  #   calling the selected backend's regular forward op. It needs no model-specific async-QKV
+  #   planner adaptation, and it is mutually exclusive with `ulysses_async`. FFPA + head chunk is
+  #   recommended on PRO 5000: measured FLUX results beat native SDPA, FA2, and FlashInfer.
+  #   Requires pure Ulysses CP2/CP4 and fp16/bf16 communication tensors; also mutually exclusive
+  #   with `ulysses_anything`, `quant_communicate_kwargs`, ring and TP.
+  ulysses_head_chunk: Optional[bool] = False
+  # ulysses_head_chunk_groups: (`int`, *optional*):
+  #   Number of head groups in flight at once. 0 auto-selects from the batch, shape, device,
+  #   Ulysses degree and regular forward op; on PRO 5000 with B1 and CP4 above 4096 global tokens,
+  #   non-FFPA ops conservatively use G1. Manual values always take precedence.
+  ulysses_head_chunk_groups: int = 0
   # extra_parallel_kwargs: (`Dict[str, Any]`, *optional*):
   #   Extra model-specific options forwarded to downstream CP planners and
   #   attention patches via ``_ContextParallelConfig.extra_kwargs``. Unlike the
@@ -218,6 +231,7 @@ class ParallelismConfig:
     if self.quant_communicate_kwargs and (self.ulysses_size is None or self.ulysses_size <= 1):
       raise ValueError(
         "quant_communicate_kwargs requires Ulysses parallelism with ulysses_size > 1.")
+    self._validate_ulysses_head_chunk()
 
     if isinstance(self.backend, str):
       self.backend = ParallelismBackend.from_str(self.backend)
@@ -286,6 +300,33 @@ class ParallelismConfig:
                       "support creating submeshes from submeshes. Please upgrade to PyTorch "
                       "2.10.0 or later.")
         raise RuntimeError(err_msg) from e
+
+  def _validate_ulysses_head_chunk(self) -> None:
+    if self.ulysses_head_chunk_groups < 0:
+      raise ValueError("ulysses_head_chunk_groups must be >= 0, where 0 auto-selects one.")
+    if not self.ulysses_head_chunk:
+      if self.ulysses_head_chunk_groups:
+        raise ValueError("ulysses_head_chunk_groups requires ulysses_head_chunk=True.")
+      return
+    ulysses_size = self.ulysses_size if self.ulysses_size is not None else 1
+    ring_size = self.ring_size if self.ring_size is not None else 1
+    tp_size = self.tp_size if self.tp_size is not None else 1
+    if ulysses_size <= 1:
+      raise ValueError("ulysses_head_chunk requires ulysses_size > 1.")
+    if ring_size > 1:
+      raise ValueError("ulysses_head_chunk supports pure Ulysses attention only; drop ring_size.")
+    if tp_size > 1:
+      raise ValueError("ulysses_head_chunk cannot be combined with tensor parallelism.")
+    if ulysses_size not in (2, 4):
+      raise ValueError(
+        f"ulysses_head_chunk supports CP2 and CP4 only, got ulysses_size={ulysses_size}.")
+    if self.ulysses_async:
+      raise ValueError("ulysses_head_chunk and ulysses_async are mutually exclusive.")
+    if self.ulysses_anything:
+      raise ValueError("ulysses_head_chunk cannot be combined with ulysses_anything.")
+    if self.quant_communicate_kwargs:
+      raise ValueError("ulysses_head_chunk does not support quantized communication; leave "
+                       "quant_communicate_kwargs empty.")
 
   def _maybe_flatten_deprecated_parallel_kwargs(self):
     # Flatten the parallel_kwargs into the top-level fields for backward compatibility.
@@ -468,6 +509,10 @@ class ParallelismConfig:
           parallel_str += f"quant_communicate_kwargs={self.quant_communicate_kwargs}, "
         if self.ulysses_async:
           parallel_str += f"ulysses_async={self.ulysses_async}, "
+        if self.ulysses_head_chunk:
+          parallel_str += f"ulysses_head_chunk={self.ulysses_head_chunk}, "
+          if self.ulysses_head_chunk_groups:
+            parallel_str += f"ulysses_head_chunk_groups={self.ulysses_head_chunk_groups}, "
       if self.ring_size is not None:
         parallel_str += f"ring_size={self.ring_size}, "
       if self.tp_size is not None:
@@ -499,6 +544,10 @@ class ParallelismConfig:
           parallel_str += group_suffix[comm["quant_type"]]
       if self.ulysses_async:
         parallel_str += "UAS_"
+      if self.ulysses_head_chunk:
+        parallel_str += "UHC_"
+        if self.ulysses_head_chunk_groups:
+          parallel_str += f"G{self.ulysses_head_chunk_groups}_"
       if self.tp_size is not None:
         parallel_str += f"TP{self.tp_size}_"
       if self.local_weight_shards:
