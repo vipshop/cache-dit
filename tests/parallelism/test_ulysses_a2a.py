@@ -1,6 +1,6 @@
 """Coverage for `ulysses_a2a`: config gates, dispatch, and the head-group QKVO pipeline.
 
-The multi-rank cases compare the pipelined path against the standard Ulysses path with a reference
+The multi-rank cases compare the head-chunk path against the standard Ulysses path with a reference
 attention op, so the packing/merge contract is verified bitwise without depending on a specific
 attention kernel. Real FA2 and FFPA regular APIs have their own vendor-path coverage.
 """

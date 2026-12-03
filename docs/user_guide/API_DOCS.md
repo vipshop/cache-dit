@@ -127,14 +127,19 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         The size of ring for ring parallelism. If ring_size is not None, enable ring attention.
     This setting is only valid when backend is `CACHE_DIT`.
     - <span style="color:#c77dff;">ulysses_a2a</span>: (`bool`, *optional*, defaults to `False`):
-        Pipeline Ulysses QKVO all-to-all per head group while calling the selected backend's
-        regular attention forward op. Validated with native PyTorch SDPA, FA2, FFPA fp16/bf16,
-        FFPA FP8/FP8 per-block/FP4, and the explicit B1-only FlashInfer FA2 backend. Requires pure
-        Ulysses with `ulysses_size` 2 or 4, fp16/bf16 communication tensors, and dense MHA. Each
-        backend retains its own hardware, dtype, head-dim, and sequence constraints.
-        Mutually exclusive with `ring_size > 1`, `ulysses_async`, `ulysses_anything`,
-        `quant_communicate_kwargs`, and `tp_size > 1`. See
-        [Pipelined QKVO All-to-All](CONTEXT_PARALLEL.md#ulysses-a2a).
+        Generalize Async Ulysses with Head Chunk. It pipelines QKVO all-to-all per head group
+        while calling the selected backend's regular attention forward op. Unlike model-specific
+        async Ulysses QKV overlap, it needs no per-model planner or method-wrapper adaptation, and
+        it is mutually exclusive with `ulysses_async`. Validated with native PyTorch SDPA, FA2,
+        FFPA fp16/bf16, FFPA FP8/FP8 per-block/FP4, and the explicit B1-only FlashInfer FA2 backend.
+        On PRO 5000 FLUX measurements, prefer **FFPA + head chunk**: its tested compile speedups
+        (BF16 CP2/CP4 `1.0150x/1.0771x`, FP8 CP2 `1.0545x`, FP4 CP2 `1.0533x`) were better than
+        native SDPA, FA2, and FlashInfer. For BF16 CP2, existing `ulysses_async` remained faster
+        (`1.0341x` versus `1.0150x`). Requires pure Ulysses with `ulysses_size` 2 or 4, fp16/bf16
+        communication tensors, and dense MHA. Each backend retains its own hardware, dtype,
+        head-dim, and sequence constraints. Mutually exclusive with `ring_size > 1`,
+        `ulysses_async`, `ulysses_anything`, `quant_communicate_kwargs`, and `tp_size > 1`. See
+        [Generalize Async Ulysses with Head Chunk](CONTEXT_PARALLEL.md#ulysses-a2a).
     - <span style="color:#c77dff;">ulysses_a2a_head_groups</span>: (`int`, *optional*, defaults to 0):
         Number of head groups in flight at once, `1 <= G <= 4`; it must divide the local head count.
         0 auto-selects `G` from the local head count, batch, global sequence length, Ulysses degree,

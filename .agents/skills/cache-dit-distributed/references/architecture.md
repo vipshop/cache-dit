@@ -33,8 +33,8 @@
 | CP 旋钮 | `attention_backend` | 传给 `set_attn_backend`；缺省时 CP/TP 路径会补 `"native"` |
 | CP 旋钮 | `cp_plan` | 用户自定义 plan，绕过 planner 注册表 |
 | CP 旋钮 | `ulysses_anything`（UAA） | 任意序列长度/head 数；禁止与 ring 共存 |
-| CP 旋钮 | `ulysses_async` | 仅 diffusers 模型，靠 `async_ulysses` 打方法补丁 |
-| CP 旋钮 | `ulysses_a2a` + `ulysses_a2a_head_groups` | 按 head group 流水 QKVO all-to-all，复用普通 forward_op；纯 Ulysses CP2/CP4，见 `context-parallel.md` §4.4 |
+| CP 旋钮 | `ulysses_async` | 仅 diffusers 模型，靠 `async_ulysses` 打方法补丁；与 `ulysses_a2a` 互斥 |
+| CP 旋钮 | `ulysses_a2a` + `ulysses_a2a_head_groups` | Generalize Async Ulysses with Head Chunk：按 head chunk 流水 QKVO，复用普通 forward_op，无需逐模型 async 补丁；纯 Ulysses CP2/CP4，PRO 5000 推荐 FFPA；见 `context-parallel.md` §4.4 |
 | CP 旋钮 | `quant_communicate_kwargs` | `{bits, quant_type, quantize_k}`，必须 `ulysses_size>1` |
 | CP 旋钮 | `ring_rotate_method` / `ring_convert_to_fp32` | 实际只支持 `p2p`；fp32 默认开 |
 | 额外模块 | `extra_parallel_modules` | 名字或模块实例；`enable_cache` 里解析成模块 |

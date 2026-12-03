@@ -20,8 +20,10 @@ class _ContextParallelConfig:
   :param ulysses_anything: Whether uneven sequence/head Ulysses mode is enabled.
   :param quant_communicate_kwargs: Low-precision communication options with bits, quant_type, and
     quantize_k (default True when enabled); empty disables quantization.
-  :param ulysses_async: Whether model-specific async Ulysses attention patches are enabled.
-  :param ulysses_a2a: Whether regular attention is composed with per-head-group QKVO pipelines.
+  :param ulysses_async: Whether model-specific async Ulysses QKV-overlap patches are enabled.
+  :param ulysses_a2a: Whether Generalize Async Ulysses with Head Chunk is enabled. It reuses the
+    regular forward op and needs no model-specific async-QKV planner; mutually exclusive with
+    ulysses_async. FFPA + head chunk is recommended on PRO 5000 for the measured FLUX workloads.
   :param ulysses_a2a_head_groups: Number of head groups in flight at once; 0 auto-selects from the
     backend, shape, batch, Ulysses degree, and device.
   :param extra_kwargs: Reserved extension storage for cache-dit specific runtime hints.

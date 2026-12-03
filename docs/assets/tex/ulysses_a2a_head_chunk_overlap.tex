@@ -1,0 +1,97 @@
+\documentclass[border=6pt]{standalone}
+% Source of docs/assets/ulysses_a2a_head_chunk_overlap.png.
+\usepackage{fontspec}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,backgrounds,calc,decorations.pathreplacing}
+
+\setsansfont{Inter}[UprightFont={*-Regular}, BoldFont={*-SemiBold}, Ligatures=TeX]
+\renewcommand{\familydefault}{\sfdefault}
+
+\definecolor{ink}{HTML}{20242B}
+\definecolor{muted}{HTML}{6B7280}
+\definecolor{panel}{HTML}{F7F8FA}
+\definecolor{rule}{HTML}{D9DEE7}
+\definecolor{qkv}{HTML}{4263A8}
+\definecolor{out}{HTML}{2A7F8F}
+\definecolor{attn}{HTML}{D97706}
+\definecolor{overlap}{HTML}{5FA87B}
+
+\begin{document}
+\begin{tikzpicture}[
+  x=1cm, y=1cm,
+  font=\sffamily,
+  title/.style={font=\sffamily\bfseries\fontsize{11}{13}\selectfont, text=ink},
+  lane/.style={font=\sffamily\fontsize{7}{8}\selectfont, text=muted, anchor=east},
+  block/.style={
+    rounded corners=2pt, text=white, align=center,
+    font=\sffamily\fontsize{7.4}{8.4}\selectfont, inner sep=2pt,
+    minimum height=0.48cm
+  },
+  qkv/.style={block, fill=qkv},
+  ocomm/.style={block, fill=out},
+  attn/.style={block, fill=attn},
+  legend/.style={font=\sffamily\fontsize{6.8}{8}\selectfont, text=muted, anchor=west},
+  timeline/.style={-{Stealth[length=2mm,width=1.5mm]}, line width=0.6pt, draw=muted}
+]
+
+  \path[use as bounding box] (-2.55,-5.65) rectangle (10.95,3.40);
+  \fill[panel, rounded corners=0.16cm] (-2.45,-5.55) rectangle (10.85,3.30);
+
+  % Standard Ulysses
+  \node[title, anchor=west] at (-2.15,2.92) {Standard Ulysses: whole-head communication is serialized};
+  \node[lane] at (-0.18,2.10) {NCCL};
+  \node[lane] at (-0.18,1.28) {Attention};
+
+  \node[qkv, minimum width=2.60cm] (sq) at (1.30,2.10) {QKV all-to-all};
+  \node[ocomm, minimum width=2.60cm] (so) at (6.40,2.10) {O all-to-all};
+  \node[attn, minimum width=2.10cm] (sa) at (3.95,1.28) {Attention};
+
+  \draw[rule, line width=0.5pt] (0,0.72) -- (8.00,0.72);
+  \draw[timeline] (0,0.72) -- (8.35,0.72);
+  \node[legend, anchor=east] at (8.35,0.50) {time};
+
+  % Generalize Async Ulysses with Head Chunk
+  \node[title, anchor=west] at (-2.15,-0.18)
+    {Generalize Async Ulysses with Head Chunk ($G = 3$)};
+  \node[lane] at (-0.18,-1.72) {NCCL};
+  \node[lane] at (-0.18,-3.42) {Attention};
+
+  % Overlap bands are drawn behind the blocks.
+  \begin{scope}
+    \fill[overlap, opacity=0.24]
+      (1.30,-4.05) rectangle (2.50,-0.78)
+      (2.60,-4.05) rectangle (3.20,-0.78)
+      (3.90,-4.05) rectangle (5.10,-0.78)
+      (5.60,-4.05) rectangle (6.70,-0.78);
+  \end{scope}
+
+  \node[qkv, minimum width=1.20cm] (q0) at (0.60,-1.72) {QKV 0};
+  \node[qkv, minimum width=1.20cm] (q1) at (1.90,-1.72) {QKV 1};
+  \node[qkv, minimum width=1.20cm] (q2) at (3.20,-1.72) {QKV 2};
+  \node[ocomm, minimum width=1.20cm] (o0) at (4.50,-1.72) {O 0};
+  \node[ocomm, minimum width=1.20cm] (o1) at (6.10,-1.72) {O 1};
+  \node[ocomm, minimum width=1.20cm] (o2) at (8.20,-1.72) {O 2};
+
+  \node[attn, minimum width=1.90cm] (a0) at (2.25,-3.42) {Attention 0};
+  \node[attn, minimum width=1.90cm] (a1) at (4.45,-3.42) {Attention 1};
+  \node[attn, minimum width=1.90cm] (a2) at (6.55,-3.42) {Attention 2};
+
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}, draw=muted, line width=0.5pt]
+    (0.00,-1.18) -- (1.30,-1.18);
+  \node[legend, anchor=south] at (0.65,-1.08) {QKV 0--2 posted first};
+
+  \draw[rule, line width=0.5pt] (0,-4.32) -- (8.90,-4.32);
+  \draw[timeline] (0,-4.32) -- (9.25,-4.32);
+  \node[legend, anchor=east] at (9.25,-4.54) {time};
+
+  % Legend
+  \fill[qkv, rounded corners=1.5pt] (0.00,-5.17) rectangle (0.21,-5.00);
+  \node[legend] at (0.27,-5.08) {QKV all-to-all};
+  \fill[ocomm, rounded corners=1.5pt] (2.45,-5.17) rectangle (2.66,-5.00);
+  \node[legend] at (2.72,-5.08) {O all-to-all};
+  \fill[attn, rounded corners=1.5pt] (4.80,-5.17) rectangle (5.01,-5.00);
+  \node[legend] at (5.07,-5.08) {Attention};
+  \fill[overlap, opacity=0.35] (7.20,-5.17) rectangle (7.41,-5.00);
+  \node[legend] at (7.47,-5.08) {overlap};
+\end{tikzpicture}
+\end{document}

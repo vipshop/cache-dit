@@ -138,14 +138,16 @@ class ParallelismConfig:
   #   Empty disables communication quantization.
   quant_communicate_kwargs: Dict[str, Any] = dataclasses.field(default_factory=dict)
   # ulysses_async: (`bool`, *optional*):
-  #   Whether to enable the ulysses async attention to overlap
-  #   communication and computation.
+  #   Whether to enable model-specific async Ulysses attention patches that overlap a model's
+  #   QKV projection with communication. Requires a registered per-model planner/wrapper.
   ulysses_async: Optional[bool] = False
   # ulysses_a2a: (`bool`, *optional*):
-  #   Whether to pipeline Ulysses QKVO all-to-all per head group while using the selected
-  #   attention backend's regular forward op. Requires pure Ulysses CP2/CP4 and fp16/bf16
-  #   communication tensors; mutually exclusive with `ulysses_async`, `ulysses_anything`,
-  #   `quant_communicate_kwargs`, ring and TP.
+  #   Generalize Async Ulysses with Head Chunk: pipeline QKVO all-to-all per head group while
+  #   calling the selected backend's regular forward op. It needs no model-specific async-QKV
+  #   planner adaptation, and it is mutually exclusive with `ulysses_async`. FFPA + head chunk is
+  #   recommended on PRO 5000: measured FLUX results beat native SDPA, FA2, and FlashInfer.
+  #   Requires pure Ulysses CP2/CP4 and fp16/bf16 communication tensors; also mutually exclusive
+  #   with `ulysses_anything`, `quant_communicate_kwargs`, ring and TP.
   ulysses_a2a: Optional[bool] = False
   # ulysses_a2a_head_groups: (`int`, *optional*):
   #   Number of head groups in flight at once. 0 auto-selects from the batch, shape, device,

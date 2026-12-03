@@ -1,4 +1,4 @@
-"""Head-chunk QKVO all-to-all communication for Ulysses attention."""
+"""QKVO all-to-all communication for Generalize Async Ulysses with Head Chunk."""
 
 from typing import Optional, TYPE_CHECKING
 
@@ -75,7 +75,7 @@ class _HeadChunkQKVHandle:
 
 
 class _All2AllHeadChunkComm:
-  """Run one pipelined QKVO all-to-all round split along local head groups.
+  """Run one head-chunked QKVO all-to-all round split along local head groups.
 
   The communicator owns all NCCL Work objects and packed buffers. Attention implementations only
   consume and produce ordinary NHD tensors; they do not observe the physical A2A layout.

@@ -103,9 +103,11 @@ for step in range(world_size):
 
 Ulysses 的 all-to-all 收 Q/K/V → 调 `RingAttention` → all-to-all 把输出换回来。LSE 同样走 a2a（`send_lse`），`lse` 形状 `[B,S,H,1]`。是 `--parallel-config 'ulysses=2,ring=2'` 的实现。
 
-### 4.4 Ulysses A2A：按 head group 流水 QKVO（`ulysses_a2a.py`）
+### 4.4 Generalize Async Ulysses with Head Chunk（`ulysses_a2a.py`）
 
 `ulysses_a2a=True` 时 `_context_parallel_attention` 的**纯 Ulysses 分支**改派到 `UlyssesAttentionA2A`（`register.py` 里唯一的改派点，默认路径不动）。流水逻辑直接内联在该 CP 模板的 `forward`，不存在独立的 `_ulysses_a2a_attention` backend。通信由 `communicate/head_chunk.py::_All2AllHeadChunkComm` 管理；每组调用与 standard Ulysses 完全相同的普通 `forward_op(ctx,...)`，backend 不感知 packed plane，也不需要专用 capability。
+
+它不是 `ulysses_async`（逐模型 async QKV overlap planner/wrapper）的替代实现：不需要为每个模型注册方法补丁，只要该模型已有 standard Ulysses CP + dense MHA 契约；两者严格互斥，不能同时开启。PRO 5000 的 FLUX 实测推荐 **FFPA + head chunk**：28-step compile 下 FFPA BF16 CP2/CP4=1.0150/1.0771x、FP8 CP2=1.0545x、FP4 CP2=1.0533x，优于测过的 native SDPA/FA2/FlashInfer；但 FFPA BF16 CP2 的 existing async=1.0341x 仍高于 head chunk=1.0150x，按 backend/CP 选择。
 
 数据契约（红线，改动前先读）：
 

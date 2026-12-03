@@ -166,18 +166,31 @@ On PCIe-only multi-socket machines, cache-dit emits a one-time warning when a CP
 |<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C0_Q0_NONE_Ulysses2.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C0_Q0_NONE_Ulysses2_ulysses_float8.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C1_Q0_NONE_Ulysses2.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C1_Q0_NONE_Ulysses2_ulysses_float8.png" width=222px>|
 
 
-## Pipelined QKVO All-to-All: `ulysses_a2a`
+## Generalize Async Ulysses with Head Chunk: `ulysses_a2a`
 
 <div id="ulysses-a2a"></div>
 
 Standard Ulysses posts Q/K/V all-to-all collectives over the whole local head set and only then
 starts attention, so communication and attention do not overlap. With
-<span style="color:#c77dff;">ulysses_a2a</span>, cache-dit splits the local heads into `G` groups.
-`_All2AllHeadChunkComm` packs and posts one fused QKV collective per group, then each group waits for
-its input, calls the selected backend's **ordinary** `forward_op`, and posts its output all-to-all.
-All input collectives are posted before the first attention group runs, so attention overlaps the
-neighbouring groups' communication. Backends neither implement a special A2A kernel nor see the
-physical communication layout.
+<span style="color:#c77dff;">ulysses_a2a</span>, cache-dit generalizes async Ulysses by splitting the
+local heads into `G` chunks. `_All2AllHeadChunkComm` packs and posts one fused QKV collective per
+chunk, then each chunk waits for its input, calls the selected backend's **ordinary** `forward_op`,
+and posts its output all-to-all. All input collectives are posted before the first attention chunk
+runs, so attention overlaps the neighbouring chunks' communication. Backends neither implement a
+special A2A kernel nor see the physical communication layout.
+
+This path needs no model-specific async-QKV planner or method-wrapper adaptation; standard Ulysses
+CP support plus the dense-MHA contract is sufficient. It is mutually exclusive with
+`ulysses_async`: configure one or the other, never both. On PRO 5000 FLUX workloads, prefer
+**FFPA + head chunk**. In our 28-step transformer-compile measurements, FFPA BF16 achieved
+`1.0150x/1.0771x` on CP2/CP4, FFPA FP8 reached `1.0545x` on CP2, and FFPA FP4 reached `1.0533x`;
+these tested configurations were better than native SDPA, FA2, and FlashInfer. Existing
+`ulysses_async` remained faster for FFPA BF16 CP2 (`1.0341x` versus `1.0150x`), so select by backend
+and CP degree rather than combining both options.
+
+![Generalize Async Ulysses with Head Chunk overlap](../assets/ulysses_a2a_head_chunk_overlap.png)
+
+*Schematic with `G = 3`; block widths show ordering, not measured durations.*
 
 ```python
 from cache_dit import ParallelismConfig
@@ -187,7 +200,7 @@ cache_dit.enable_cache(
   cache_config=DBCacheConfig(...),
   parallelism_config=ParallelismConfig(
     ulysses_size=2,
-    ulysses_a2a=True,               # enable the pipelined head-group all-to-all
+    ulysses_a2a=True,               # enable Generalize Async Ulysses with Head Chunk
     ulysses_a2a_head_groups=0,      # 0 = auto (backend, shape, batch, and SM heuristic)
   ),
 )
@@ -246,12 +259,12 @@ surfaces as an error.
 
 The path drives host-side collective scheduling, so it is excluded from `torch.compile` tracing with
 an explicit graph break and does not support CUDA Graph capture. Compile-mode speedups remain
-backend- and CP-dependent: on PRO 5000, FLUX.1-dev at 1024x1024 with 28 steps and native CP2, the
-final dist implementation took 8.61s for standard Ulysses versus 8.73s for A2A. A separate fully
-traced functional-collective experiment regressed to 9.51s and was abandoned. Eager microbenchmark
-speedups must therefore not be presented as compile-mode end-to-end speedups. A failure in one
-rank's backend can leave its CP peers waiting in NCCL; inspect every rank's backend, device, shape,
-and schedule.
+backend- and CP-dependent. On PRO 5000, FLUX.1-dev at 1024x1024 with 28 steps, native CP2 took
+8.61s for standard Ulysses versus 8.73s for head chunks, while the FFPA configurations above
+improved. Prefer FFPA + head chunk on that measured platform, but benchmark the target model and
+CP degree. A separate fully traced functional-collective experiment regressed to 9.51s and was
+abandoned. A failure in one rank's backend can leave its CP peers waiting in NCCL; inspect every
+rank's backend, device, shape, and schedule.
 
 !!! note
     This is a cache-dit extension of the CP runtime. The diffusers `context_parallel_config` entry

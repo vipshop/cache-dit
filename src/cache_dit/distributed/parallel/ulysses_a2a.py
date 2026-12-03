@@ -1,4 +1,4 @@
-"""Head-group pipelined Ulysses attention using ordinary attention backends."""
+"""Generalize Async Ulysses with Head Chunk using ordinary attention backends."""
 
 from typing import Optional
 
@@ -23,7 +23,7 @@ def _ceil_div(value: int, divisor: int) -> int:
 
 
 def _ulysses_process_group(_cp_config: "_ContextParallelConfig") -> dist.ProcessGroup:
-  """Resolve the Ulysses process group that carries the pipelined all-to-all.
+  """Resolve the Ulysses process group that carries the head-chunk all-to-all.
 
   :param _cp_config: Runtime context parallel config.
   :returns: Process group of the Ulysses mesh.
@@ -143,7 +143,7 @@ def _check_a2a_schedule(schedule: tuple, group: dist.ProcessGroup) -> None:
       "ulysses_a2a requires every rank of the Ulysses group to resolve the same head-group "
       f"schedule, but rank {dist.get_rank(group)} resolved {schedule} while the group resolved "
       f"{gathered}. Ranks that disagree on device, streaming-multiprocessor count, batch size, "
-      "local sequence length, head count, backend, or Ulysses degree cannot share the pipelined "
+      "local sequence length, head count, backend, or Ulysses degree cannot share the head-chunk "
       "all-to-all counts.")
   _validated_groups.add(group)
 
@@ -217,7 +217,13 @@ def _validate_a2a_qkv(
 
 
 class UlyssesAttentionA2A(torch.autograd.Function):
-  """Ulysses CP template with backend-agnostic per-head-group QKVO pipelines."""
+  """Generalize Async Ulysses with Head Chunk using ordinary attention backends.
+
+  Unlike model-specific async Ulysses QKV-overlap patches, this template needs no per-model
+  planner or method-wrapper adaptation beyond the standard Ulysses contract, and it is mutually
+  exclusive with ``ulysses_async``. On PRO 5000, FFPA with head chunks is the recommended
+  combination for the measured FLUX workloads; it beat native SDPA, FA2, and FlashInfer there.
+  """
 
   @staticmethod
   # Keep the host-side pipeline in one eager region; tracing the complete chunked pipeline regresses
