@@ -72,17 +72,29 @@ projections; see
 [CPU weight requirements](user_guide/API_DOCS.md#parameter-description). A launch YAML sets
 `local_weight_shards: true` in its `parallel` section.
 
-On an sm_120 GPU with the `ffpa` backend, `ulysses_a2a=true` pipelines the QKVO all-to-all per head
-group so each group's attention overlaps the neighbouring groups' collectives. It needs pure
-Ulysses CP2/CP4, fp16/bf16, a head_dim of 32/64/96/128, and a local sequence length that is a
-multiple of 128; see
-[Pipelined QKVO All-to-All](user_guide/CONTEXT_PARALLEL.md#ulysses-a2a).
+With `ulysses_a2a=true`, cache-dit pipelines QKVO all-to-all per head group while calling the
+selected backend's regular attention implementation. It supports pure Ulysses CP2/CP4 with native
+PyTorch SDPA, FA2, and FFPA fp16/bf16 or FP8/FP4 attention. The examples below use the same
+communication schedule with FA2, FFPA FP8, and FFPA FP4 respectively; no special attention build is
+required. See [Pipelined QKVO All-to-All](user_guide/CONTEXT_PARALLEL.md#ulysses-a2a).
 
 ```bash
-CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate \
+for attn in 'flash' 'ffpa,bits=8' 'ffpa,bits=4'; do
+  CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate \
+    black-forest-labs/FLUX.1-dev \
+    --parallel-config 'ulysses=2,ulysses_a2a=true' \
+    --attn-config "${attn}" \
+    --cache-config 'DBCache'
+done
+```
+
+FlashInfer FA2 is a separate B1-only opt-in (dense non-causal MHA, fp16/bf16, forward-only):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate \
   black-forest-labs/FLUX.1-dev \
   --parallel-config 'ulysses=2,ulysses_a2a=true' \
-  --attn-config 'ffpa' \
+  --attn-config 'flashinfer' \
   --cache-config 'DBCache'
 ```
 

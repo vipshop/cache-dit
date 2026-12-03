@@ -209,6 +209,7 @@ FFPA_BITS_BACKENDS: Dict[str, str] = {
 ATTN_BACKENDS = (
   "flash",
   "flash_varlen",
+  "flashinfer",  # Explicit opt-in FlashInfer FA2 (B1 dense MHA, forward-only)
   "_flash_3",  # FlashAttention-3
   # Based on this fix: https://github.com/huggingface/diffusers/pull/12563
   "native",  # native pytorch attention: sdpa

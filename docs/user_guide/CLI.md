@@ -249,7 +249,7 @@ Layerwise enable/placement/transfer keys belong to `--offload-config 'svdq,...'`
 --attn-config 'ffpa,bits=8'
 ```
 
-`flash`, `flash_varlen`, `_flash_3`, `native`, `_native_cudnn`, `_sdpa_cudnn`, `sage`, `sage3`,
+`flash`, `flash_varlen`, `flashinfer`, `_flash_3`, `native`, `_native_cudnn`, `_sdpa_cudnn`, `sage`, `sage3`,
 `sol_attn`, `ffpa`, `ffpa_fp8`, `ffpa_fp4`, `ffpa_fp8_per_block`, `_native_npu`, `_npu_fia`,
 `_mindiesd_laser`.
 

@@ -91,7 +91,7 @@ enable_cache(pipe, parallelism_config=...)
 2. hybrid 需要 PyTorch ≥ 2.10：`init_device_mesh` 不支持从 submesh 再建 submesh，报 `Cannot create a submesh from a submesh`；`cache-dit` 会补一句升级提示。`flat_tp_mesh` 在 2.9 及以下还有 "tp already exists for submesh" 的兜底。
 3. `quant_communicate_kwargs` 必须配 `ulysses_size > 1`；FP4 只允许 `per_group_16`；内核没编进 `_C_ops` 时报 "Build cache_dit._C_ops with CACHE_DIT_BUILD_CUDA=1"。
 4. UAA（`ulysses_anything`）不能与 `ring_degree > 1` 共存，且要求 `ulysses_degree > 1`；compile 下依赖 `capture_scalar_outputs`（torch≥2.10 自动开）。
-5. `ulysses_a2a` 改派点在 `register.py` 的纯 Ulysses 分支，通信 owner 从 `_All2AllComm` 换成 `UlyssesAttentionA2A`；后端必须给出 `forward_op._a2a_head_group_op`，缺了就 raise 而不是回退。它和 `ulysses_async` / UAA / 量化通信 / ring / TP 全部互斥，且只支持 CP2/CP4、`S_LOCAL%128==0`。详见 `references/context-parallel.md` §4.4。
+5. `ulysses_a2a` 改派点在 `register.py` 的纯 Ulysses 分支，流水直接内联在 `UlyssesAttentionA2A.forward`；`_All2AllHeadChunkComm` 负责 head 切分、2G 次 collective、layout 与 Work 生命周期，普通 backend 用同一个 `forward_op`，无专用 capability。native SDPA、FA2、FFPA FP16/FP8/FP4 已验收，FlashInfer FA2 为 B1 opt-in。与 async/UAA/量化通信/ring/TP 互斥，只支持 CP2/CP4。详见 `references/context-parallel.md` §4.4。
 6. `_All2AllComm` 在构造时就选好 q/k/v/o/lse 的实现；`quantize_k=False` 会让 K 单独走 BF16 实现（默认 True）。
 7. VAE tile 传输有两套实现：`TileBatchedP2PComm`（批量，单 tile 相位快）与 `TileSafeP2PComm`（一消息一完成，多 tile decode 必须用它）。混用或自己发 shape 会踩 "SymIntArrayRef expected to contain only concrete integers"。
 8. TP 只接受 `ModelMixin`；非 diffusers 模型要么先 vendor 进 cache-dit，要么只走 CP。

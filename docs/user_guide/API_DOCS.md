@@ -127,10 +127,11 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         The size of ring for ring parallelism. If ring_size is not None, enable ring attention.
     This setting is only valid when backend is `CACHE_DIT`.
     - <span style="color:#c77dff;">ulysses_a2a</span>: (`bool`, *optional*, defaults to `False`):
-        Pipeline the Ulysses QKVO all-to-all per head group and let the FFPA head-group kernel
-        consume the packed planes, so a group's attention overlaps the neighbouring groups'
-        collectives. Requires pure Ulysses with `ulysses_size` 2 or 4, the `ffpa` backend with
-        fp16/bf16 inputs on sm_120, head_dim in 32/64/96/128, `S_LOCAL % 128 == 0`, and dense MHA.
+        Pipeline Ulysses QKVO all-to-all per head group while calling the selected backend's
+        regular attention forward op. Validated with native PyTorch SDPA, FA2, FFPA fp16/bf16,
+        FFPA FP8/FP8 per-block/FP4, and the explicit B1-only FlashInfer FA2 backend. Requires pure
+        Ulysses with `ulysses_size` 2 or 4, fp16/bf16 communication tensors, and dense MHA. Each
+        backend retains its own hardware, dtype, head-dim, and sequence constraints.
         Mutually exclusive with `ring_size > 1`, `ulysses_async`, `ulysses_anything`,
         `quant_communicate_kwargs`, and `tp_size > 1`. See
         [Pipelined QKVO All-to-All](CONTEXT_PARALLEL.md#ulysses-a2a).
@@ -151,7 +152,8 @@ This function seamlessly integrates with both standard diffusion pipelines and c
 - **<span style="color:#c77dff;">attention_backend</span>** (`str`, *optional*, defaults to None):  
   Custom attention backend in cache-dit for non-parallelism case. If attention_backend is 
   not None, set the attention backend for the transformer module. Supported backends include: 
-  "native", "_sdpa_cudnn", "sage", "sol_attn", "flash", "flash", "_native_npu", etc. Prefer attention_backend
+  "native", "_sdpa_cudnn", "sage", "sol_attn", "flash", "flashinfer", "ffpa",
+  "ffpa_fp8", "ffpa_fp8_per_block", "ffpa_fp4", "_native_npu", etc. Prefer attention_backend
   in parallelism_config when both are provided.
 
   For Sol-Attn, configure its process-wide routing parameters before inference or `torch.compile`:

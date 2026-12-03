@@ -170,14 +170,14 @@ On PCIe-only multi-socket machines, cache-dit emits a one-time warning when a CP
 
 <div id="ulysses-a2a"></div>
 
-Standard Ulysses posts three all-to-all collectives over the whole local head set and only then
-starts attention, so the communication and the attention kernel never overlap. With
-<span style="color:#c77dff;">ulysses_a2a</span> cache-dit splits the local heads into `G` groups and
-pipelines them: every group packs its Q/K/V head band into one send buffer, posts one async
-all-to-all, feeds the received planes to an FFPA kernel that writes the attention output straight
-into that group's output send buffer, and posts the output all-to-all while the next group is
-already running its attention. All input collectives are enqueued up front, so group `i` overlaps
-its attention with the input all-to-all of groups `i+1..` and the output all-to-all of group `i-1`.
+Standard Ulysses posts Q/K/V all-to-all collectives over the whole local head set and only then
+starts attention, so communication and attention do not overlap. With
+<span style="color:#c77dff;">ulysses_a2a</span>, cache-dit splits the local heads into `G` groups.
+`_All2AllHeadChunkComm` packs and posts one fused QKV collective per group, then each group waits for
+its input, calls the selected backend's **ordinary** `forward_op`, and posts its output all-to-all.
+All input collectives are posted before the first attention group runs, so attention overlaps the
+neighbouring groups' communication. Backends neither implement a special A2A kernel nor see the
+physical communication layout.
 
 ```python
 from cache_dit import ParallelismConfig
@@ -194,7 +194,8 @@ cache_dit.enable_cache(
 ```
 
 The CLI takes the same two keys: `--parallel-config 'ulysses=2,ulysses_a2a=true'`, or
-`--parallel-config 'ulysses=2,ulysses_a2a=true,ulysses_a2a_head_groups=4'`.
+`--parallel-config 'ulysses=2,ulysses_a2a=true,ulysses_a2a_head_groups=4'`. The default remains
+standard Ulysses; `ulysses_a2a` is always an explicit opt-in.
 
 `ulysses_a2a_head_groups=0` (the default) auto-selects `G`: cache-dit estimates how many attention
 CTAs one head occupies (`ceil(ulysses_size * S_LOCAL / 128)`) and includes the batch count in the
@@ -202,40 +203,47 @@ wave count. It keeps one group when the whole attention fits in one wave with at
 of the SMs spare. Otherwise it prefers divisors whose final wave leaves at least one eighth of the
 SMs available to NCCL, then picks the candidate whose `H_LOCAL / G` is closest to the concurrent-head
 target, preferring the larger `G` on a tie. If no candidate has that headroom, the distance rule
-applies to all divisors. `G` is capped at 4; this is a heuristic, so manual groups remain useful for
-performance tuning.
+applies to all divisors. `G` is capped at 4. The 128-row tile is only a backend-neutral heuristic,
+not a sequence-alignment requirement; manual groups remain useful because the best `G` differs by
+backend and precision.
 
 Constraints, all enforced with a loud error instead of a fallback:
 
 | Item | Supported |
 |---|---|
 | Parallelism | Pure Ulysses, `ulysses_size` 2 or 4 |
-| Attention backend | `ffpa` with fp16/bf16 (the fp8 / fp4 FFPA families have no head-group kernel) |
-| GPU | sm_120 |
-| Head dim | 32, 64, 96, 128 |
-| Sequence | `S_LOCAL % 128 == 0` |
+| Communication tensors | fp16/bf16 CUDA Q/K/V with identical shapes |
+| Validated regular backends | `native` (PyTorch SDPA), `flash` (FA2), `ffpa`, `ffpa_fp8`, `ffpa_fp8_per_block`, `ffpa_fp4`; `flashinfer` FA2 is a separate B1-only opt-in |
 | Heads | `H_GLOBAL % (ulysses_size * head_groups) == 0`, one KV head per query head (dense MHA) |
 | Attention options | no `attn_mask`, causal, dropout, `return_lse`, GQA, or CP GQA strategy |
 | Mutually exclusive with | `ring_size > 1`, `ulysses_async`, `ulysses_anything`, `quant_communicate_kwargs`, `tp_size > 1` |
 
-The installed ffpa-attn build must contain the requested head dim (`CUDA_A2A_HEADDIMS`). The
-default build provides BF16 A2A kernels for D64/D128, and fp16 also requires
-`--input-dtypes fp16,bf16`. D32/D96 require an explicit `--headdim` build and currently have
-standalone TU compile coverage only, not the full numerical matrix.
+There is no global sm_120, fixed-head-dim, or `S_LOCAL % 128 == 0` restriction. Each regular backend
+still enforces its own hardware, dtype, head-dim, and sequence constraints. In particular, FA2 keeps
+its vendor limits, and FlashInfer currently accepts only B1 dense non-causal MHA with fp16/bf16.
 
-`S_LOCAL % 128 == 0` rules out several video shapes: this first version targets image and
-128-aligned sequence lengths, not general video support.
+The FFPA FP8, FP8 per-block, and FP4 options quantize **inside the attention kernel**; their Q/K/V,
+outputs, and communication tensors remain fp16/bf16. This is different from
+`quant_communicate_kwargs`, which quantizes the QKVO communication itself and is not supported by
+the head-chunk protocol.
 
-Communication buffers are allocated per forward call and accounted in full while in flight: the
-packed Q/K/V send and receive buffers cost about `2 * beta`, and the attention output send and
-receive buffers about `2 * gamma`, where `beta` is the byte size of one rank's complete Q/K/V planes
-and `gamma` the byte size of one rank's complete attention output. For FLUX.1-dev at 1024x1024 with
-CP2 that is `beta = 36 MiB` and `gamma = 12 MiB`, roughly 96 MiB of extra device memory per rank.
-The group count is never lowered silently, so an out-of-memory condition surfaces as an error.
+For B1, received Q/K/V planes are exposed to the backend as zero-copy strided NHD views. A
+contiguous NHD attention output is viewed directly as the output send plane; a non-contiguous output
+is materialized explicitly. For B>1, `(w,b,s)` cannot be represented by one ordinary four-dimensional
+strided view, so the communicator performs explicit input and output relayouts instead of using an
+incorrect view.
+
+Let `beta` be the byte size of one rank's complete Q/K/V planes and `gamma` the byte size of its
+complete attention output. The packed QKV send/receive buffers cost `2 * beta`; retained attention
+outputs and the packed output receive buffer account for another `2 * gamma` while the round is in
+flight. For FLUX.1-dev at 1024x1024 with CP2, B1, this is about 96 MiB per rank. B>1 additionally
+materializes relayout temporaries (up to roughly `beta + gamma`); do not apply the B1 zero-copy memory
+estimate to that path. The group count is never lowered silently, so an out-of-memory condition
+surfaces as an error.
 
 The path drives host-side collective scheduling, so it is excluded from `torch.compile` tracing with
-an explicit graph break and does not support CUDA Graph capture; the measured gain in the eager
-probe is not a promise for compiled runs.
+an explicit graph break and does not support CUDA Graph capture. A failure in one rank's backend can
+leave its CP peers waiting in NCCL; inspect every rank's backend, device, shape, and schedule.
 
 !!! note
     This is a cache-dit extension of the CP runtime. The diffusers `context_parallel_config` entry

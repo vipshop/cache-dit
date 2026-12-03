@@ -55,6 +55,7 @@ class _AttnBackend(str, Enum):
   NATIVE = "native"
   FLASH = "flash"
   FLASH_VARLEN = "flash_varlen"
+  FLASHINFER = "flashinfer"
   SAGE = "sage"
   SAGE3 = "sage3"
   SOL_ATTN = "sol_attn"
