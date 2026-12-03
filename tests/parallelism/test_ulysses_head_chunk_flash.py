@@ -48,7 +48,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
       expected = flash_backend._flash_attention(query, key, value, _cp_config=standard)
       expected_repeat = flash_backend._flash_attention(query, key, value, _cp_config=standard)
       assert torch.equal(expected, expected_repeat), "FA2 standard A/A floor must be deterministic"
-      for head_groups in (0, 2, 4):
+      for head_groups in (2, 4):
         config = _ContextParallelConfig(ulysses_degree=world_size,
                                         ulysses_head_chunk=True,
                                         ulysses_head_chunk_groups=head_groups)
@@ -75,6 +75,15 @@ def _worker(rank: int, world_size: int, port: int) -> None:
           actual, expected, rtol=0.02,
           atol=0.002), (f"FA2 dtype={dtype} B={batch} S={seq_local} D={head_dim} G={head_groups} "
                         f"max_abs={max_abs}")
+      single = _ContextParallelConfig(ulysses_degree=world_size,
+                                      ulysses_head_chunk=True,
+                                      ulysses_head_chunk_groups=1)
+      single.setup(rank, world_size, torch.device("cuda", rank), mesh)
+      vendor_calls.clear()
+      delegated = flash_backend._flash_attention(query, key, value, _cp_config=single)
+      assert len(vendor_calls) == 1 and all(call[2] for call in vendor_calls), (
+        "G1 must delegate to standard Ulysses and consume contiguous NHD views")
+      assert torch.equal(delegated, expected)
   finally:
     flash_backend._wrapped_flash_attn_forward = original_vendor_forward
     dist.destroy_process_group()

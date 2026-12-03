@@ -144,9 +144,11 @@ O send/recv:       [G, W, B, S_LOCAL, HC, D]        # 等长；ragged 时 1-D
 
 | 场景 | QKV | O | buffer |
 |---|---|---|---|
-| bf16 等长 | 矩形 3-in-1 `torch.stack` + `dist.all_to_all_single`（B1 收端零拷贝） | `_attention_output_to_send_major` | `[G,W,B,S,3,HC,D]`×2 + `[G,W,B,S,HC,D]` |
+| bf16 等长 | 一次 `torch.stack(planes, dim=3)` 打成 `[W,B,S,3,HC,D]` + `_a2a_async`（B1 收端 gapped 零拷贝 view） | `_attention_output_to_send_major` + `_a2a_async` | 由 collective 返回，不再预分配 |
 | bf16 ragged(UAA) | 同打包，1-D flat + **元素级** split sizes | 逐 dst 段拼 flat | 收端 1-D，按 src 偏移切视图 `cat(dim=1)` |
 | 量化(等长/ragged) | `_all_to_all_fused_qkv_{any_,}fN_async(q[:,:,lo:lo+W*HC], …)` | `_all_to_all_single_{any_,}o_fN_async(out, NUM_QO_HEAD=W*HC, Q_S_LOCAL=…)` | 不分配 bf16 缓冲 |
+
+- **compile 下必须自己拿原始 collective**：`fc.all_to_all_single` 在 tracing 时由 `_functional_collectives._maybe_wrap_tensor` 直接 `return wait_tensor(self)`，即 compile 下 collective 立刻同步，G>1 的 chunk 流水线被彻底串行化（实测 q8 G3 5.30s vs eager 4.81s）。因此 `primitives._a2a_async` 在 `is_compiling()` 时改调 `torch.ops._c10d_functional.all_to_all_single` 并把 `wait_tensor` 留到 `_wait_a2a`（eager 仍走 `fc`，拿 `AsyncCollectiveTensor` 延迟 wait）。**注意 Inductor 的 codegen 仍会把 wait 贴回 collective 之后**（FX 图是流水线序，`output_code.py` 是串行序），所以图内能拿到的只有「不引入额外等待」这一层收益，别指望它复现 eager 的跨 chunk 重叠。
 
 - **split sizes 必须是 dim0 份数**：`all_to_all_single` 的 `output_split_sizes/input_split_sizes` 以 dim0 计，`[W,B,S,…]` 5-D 缓冲表达不了 ragged，只能走 1-D + 元素计数（范式对齐 `_all_to_all_single_qkv_custom_heads`）。
 - **ragged 的 G 必须 rank 无关**：`S_LOCAL` 各 rank 不同会让 `_auto_head_chunk_groups` 选出不同 G，进而 split sizes 不一致直接错数据。`forward` 里先 gather 一次 sizes，用 `sum(sizes)//W`（等长时恰等于 `S_LOCAL`）喂启发式，并把 sizes 传给 communicator 与原语（`sizes=` kwarg），省掉每 chunk 一次阻塞 `_gather_size`。
@@ -155,7 +157,11 @@ O send/recv:       [G, W, B, S_LOCAL, HC, D]        # 等长；ragged 时 1-D
 - **`CACHE_DIT_DISABLE_ULYSSES_FUSED_QKV`** 只影响标准 UAA 路径；head chunk 的量化 QKV 固定走 fused（每 chunk 1 次 collective，退回 3 次会破坏 2G 计数）。
 - 验收口径：与「标准 UAA + 同量化配置」**逐位**。量化按 `(b,s,h)` 行独立，同一行的 packed 字节与它落在哪个 chunk/partition 无关；reference attention 逐 head 做 fp32 以消除 head 数相关的归约顺序差异。`G ∈ {1,2,4}` × `bits ∈ {none,8,6,4}` × `quantize_k` × `uneven` × W∈{2,4} 全绿（`tests/parallelism/test_ulysses_head_chunk.py::*combinations*`）。
 - E2E（FLUX.1-dev，FFPA，512²/4step）与标准 Ulysses 出图**逐字节相同**：bf16 / FP8 / FP4+UAA / CP4 528² ragged 四档全 `PSNR=inf`。native SDPA 因 head 数变化导致 SDPA 归约顺序不同，只能到容差级（512²/4step 约 35.7dB，高于 native↔ffpa 换 backend 自身的 30.7dB），不是通信缺陷。
-- 性能（PRO 5000，FLUX 1024²/28step，transformer compile，warmup2+repeat3，A/A 散布 ≤0.02s，单样本偶发 15% 离群需复测）：单卡 ffpa/native/flash = 15.02/15.03/14.94s（1 卡下 backend 几乎无差，attention 不是瓶颈）。CP2：std 8.81/8.63/8.61 → head chunk+FP8+G2 7.98/8.04/7.98（1.88/1.87/1.87x，相对同 CP 的 std 为 1.10/1.07/1.08x）。CP4：std 5.43/5.16/5.19 → head chunk+FP8+G3 4.81/4.83/4.81（3.12/3.11/3.11x，相对 std 1.13/1.07/1.08x）。**非 FFPA 的 CP4 bf16 head chunk 是负收益**（native 6.14 / flash 5.97 vs std 5.16/5.19 = 0.84/0.87x，因为 auto 保守取 G1），但叠上量化通信后翻正 → 所以 `_resolve_head_chunk_groups` 增加了 `quantized` 参数：量化时跳过「非 FFPA CP4>4096 → G1」的保守规则，直接走 SM-wave 启发式（实测 auto 从 5.05 变 4.83，与手工 G3 一致）。
+- **compile 的 graph break 是真正的性能杀手**（2026-12 定位）：head chunk 区域原来整体 `@torch.compiler.disable`，且 `forward` 顶部有 `torch.cuda.is_current_stream_capturing()`、schedule 校验里有 `get_device_name`/`get_device_properties` 与「可变 set + ProcessGroup 成员测试」。这些让每个 block 反复 graph break/重编译。修法：capture 查询只在 `not is_compiling()` 时做；schedule 校验整体进 `@torch.compiler.disable` 的一次性 helper，用模块级 bool 做快路径（Dynamo 当常量剪枝）；memo 改为按 `group.group_name`（opaque ProcessGroup 不能 hash）。修完 hc q8 G3 5.29→4.92，bf16 G3 5.59→5.45，graph break 28→0（稳态）。
+- **G1 直接委派标准 Ulysses**：单 group 就是标准协议，走 chunked 路径只是白付一次 pack/unpack（实测 +2~3%）。`forward` 在 `head_groups == 1` 时调 `UlyssesAttention.forward`。
+- **auto-G 只保留实测有收益的唯一组合**：PRO 5000 + B1 + CP4 + >4096 global tokens + FFPA。其余（含 CP2、native/flash、量化）一律 G1。旧规则给 CP2 选 G4、CP4 选 G2，正是 0.84x 那批负收益的来源。
+- **SDPA 类 backend 对每 chunk head 数极敏感**（FLUX 4608 token 实测）：CP4 本地 6 head，1 次调用 0.314ms；2×3 head 1.02x；**3×2 head 1.72x**。FFPA 的 persistent kernel 不受影响，所以只有 FFPA 吃到 chunking 的红利（少一半 collective）。
+- 性能（PRO 5000，FLUX 1024²/28step，transformer compile，warmup2+repeat3，A/A 散布 ≈1%）：CP4 std/hc：ffpa 5.44→**4.99（1.09x）**、native 5.16→5.17、flash 5.17→5.13；CP2 std/hc：ffpa 8.80→8.78（显式 G3 8.56）、native 8.63→8.63；CP4 q8：std 4.79 / hc 4.77（显式 G3 4.94，负收益）。单卡参照 ffpa/native/flash = 15.02/15.03/14.94s。
 - 已知坑：`cli/ray.py::_free_port()` 先 bind(0) 再关闭，连续快速起多进程会 `EADDRINUSE`（TIME_WAIT）；bench 连跑时用 `torchrun --master_port=<固定不同端口>` 绕开，不是本次改动引入。
 
 ## 5. 通信原语（`communicate/primitives.py`）

@@ -21,11 +21,13 @@ import torch.distributed as dist
 
 from ..quant_utils import normalize_quant_communicate_kwargs, quant_communicate_group_size
 from .primitives import (
+  _a2a_async,
   _all_to_all_fused_qkv_any_fN_async,
   _all_to_all_fused_qkv_fN_async,
   _all_to_all_single_any_o_fN_async,
   _all_to_all_single_o_fN_async,
   _gather_size,
+  _wait_a2a,
 )
 
 if TYPE_CHECKING:
@@ -110,15 +112,19 @@ def _ragged_output_to_send_flat(out: torch.Tensor, sizes: list[int]) -> torch.Te
 
 
 class _HeadChunkQKVHandle:
-  """Own one posted QKV collective and its packed tensors until consumption."""
+  """Own one posted QKV collective and the buffers it still references.
+
+  The send tensor must outlive the collective and the received tensor is the pending functional-
+  collective result, so both are held here until the wait closure consumes them.
+  """
 
   def __init__(self,
                wait_fn: Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
-               packed_send: Optional[torch.Tensor] = None,
-               packed_recv: Optional[torch.Tensor] = None):
+               send_buffer: Optional[torch.Tensor] = None,
+               recv_buffer: Optional[torch.Tensor] = None):
     self._wait_fn = wait_fn
-    self._packed_send = packed_send
-    self._packed_recv = packed_recv
+    self._send_buffer = send_buffer
+    self._recv_buffer = recv_buffer
     self._tensors: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
 
   @property
@@ -183,9 +189,6 @@ class _All2AllHeadChunkComm:
     self._dtype: Optional[torch.dtype] = None
     self._device: Optional[torch.device] = None
     self._qkv_handles: list[_HeadChunkQKVHandle] = []
-    self._packed_send: Optional[torch.Tensor] = None
-    self._packed_recv: Optional[torch.Tensor] = None
-    self._out_recv: Optional[torch.Tensor] = None
     self._attention_outputs: list[torch.Tensor] = []
     self._out_sends: list = []
     self._out_works: list = []
@@ -302,78 +305,49 @@ class _All2AllHeadChunkComm:
   def _post_bf16_qkv(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> None:
     """Post one rectangular fused QKV collective per head group.
 
+    The exchange uses a functional collective so `torch.compile` keeps it in the graph and inductor
+    can fuse the pack into the preceding kernels; the returned async tensor defers the wait until the
+    chunk is actually consumed.
+
     :param query: Query shaped ``(B,S_LOCAL,H_GLOBAL,D)`` in fp16 or bf16.
     :param key: Key shaped like query.
     :param value: Value shaped like query.
     """
     batch, seq_local, _, head_dim, head_chunk = self._shape
     chunk_heads = self._world_size * head_chunk
-    self._packed_send = torch.empty(
-      (self._head_groups, self._world_size, batch, seq_local, 3, head_chunk, head_dim),
-      dtype=self._dtype,
-      device=self._device,
-    )
     for chunk_id in range(self._head_groups):
-      for dst in range(self._world_size):
-        head_begin = chunk_id * chunk_heads + dst * head_chunk
-        head_end = head_begin + head_chunk
-        torch.stack(
-          (
-            query[:, :, head_begin:head_end],
-            key[:, :, head_begin:head_end],
-            value[:, :, head_begin:head_end],
-          ),
-          dim=2,
-          out=self._packed_send[chunk_id, dst],
-        )
-    if self._uneven:
-      total_rows = sum(self._sizes) * batch * 3 * head_chunk * head_dim
-      self._packed_recv = torch.empty((self._head_groups, total_rows),
-                                      dtype=self._dtype,
-                                      device=self._device)
-      output_split_sizes = [batch * size * 3 * head_chunk * head_dim for size in self._sizes]
-      input_split_sizes = [batch * seq_local * 3 * head_chunk * head_dim] * self._world_size
-    else:
-      self._packed_recv = torch.empty_like(self._packed_send)
-      output_split_sizes = None
-      input_split_sizes = None
-    for chunk_id in range(self._head_groups):
-      send = self._packed_send[chunk_id]
-      recv = self._packed_recv[chunk_id]
+      head_begin = chunk_id * chunk_heads
+      head_end = head_begin + chunk_heads
+      planes = []
+      for tensor in (query, key, value):
+        band = tensor[:, :, head_begin:head_end].view(batch, seq_local, self._world_size,
+                                                      head_chunk, head_dim)
+        planes.append(band.permute(2, 0, 1, 3, 4))
+      # (W,B,S,3,HC,D): destination-major, so one collective carries Q/K/V for every peer.
+      send = torch.stack(planes, dim=3)
+      flat = send.reshape(-1)
       if self._uneven:
-        work = dist.all_to_all_single(
-          recv.reshape(-1),
-          send.reshape(-1),
-          output_split_sizes=output_split_sizes,
-          input_split_sizes=input_split_sizes,
-          group=self._group,
-          async_op=True,
-        )
+        out_splits = [batch * size * 3 * head_chunk * head_dim for size in self._sizes]
       else:
-        work = dist.all_to_all_single(
-          recv,
-          send,
-          group=self._group,
-          async_op=True,
-        )
-      self._qkv_handles.append(_HeadChunkQKVHandle(self._make_bf16_wait(work, recv), send, recv))
+        out_splits = [flat.numel() // self._world_size] * self._world_size
+      in_splits = [batch * seq_local * 3 * head_chunk * head_dim] * self._world_size
+      recv = _a2a_async(flat, out_splits, in_splits, self._group)
+      self._qkv_handles.append(_HeadChunkQKVHandle(self._make_bf16_wait(recv), send, recv))
 
-  def _make_bf16_wait(
-      self, work,
-      recv: torch.Tensor) -> Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+  def _make_bf16_wait(self, recv) -> Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Build the bf16 QKV wait closure for one head group.
 
-    :param work: Posted `dist.all_to_all_single` work object for this group.
-    :param recv: Flat or rectangular receive buffer owned by this group.
+    :param recv: Pending functional-collective result for this group.
     :returns: A callable that waits once and returns the three NHD planes.
     """
     batch, seq_local, _, head_dim, head_chunk = self._shape
 
     def wait() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-      work.wait()
+      received = _wait_a2a(recv)
       if self._uneven:
-        return _ragged_planes_to_nhd(recv, self._sizes, batch, head_chunk, head_dim)
-      planes = recv.view(self._world_size, batch, seq_local, 3, head_chunk, head_dim).unbind(dim=3)
+        return _ragged_planes_to_nhd(received, self._sizes, batch, head_chunk, head_dim)
+      planes = received.view(self._world_size, batch, seq_local, 3, head_chunk,
+                             head_dim).unbind(dim=3)
       return tuple(_receive_plane_to_nhd(plane) for plane in planes)
 
     return wait
@@ -422,37 +396,19 @@ class _All2AllHeadChunkComm:
       return
     if self._uneven:
       send = _ragged_output_to_send_flat(out, self._sizes)
-      if self._out_recv is None:
-        self._out_recv = torch.empty(
-          (self._head_groups, self._world_size * batch * seq_local * head_chunk * head_dim),
-          dtype=self._dtype,
-          device=self._device,
-        )
-      work = dist.all_to_all_single(
-        self._out_recv[chunk_id],
+      recv = _a2a_async(
         send,
-        output_split_sizes=[batch * seq_local * head_chunk * head_dim] * self._world_size,
-        input_split_sizes=[batch * size * head_chunk * head_dim for size in self._sizes],
-        group=self._group,
-        async_op=True,
+        [batch * seq_local * head_chunk * head_dim] * self._world_size,
+        [batch * size * head_chunk * head_dim for size in self._sizes],
+        self._group,
       )
     else:
-      if self._out_recv is None:
-        self._out_recv = torch.empty(
-          (self._head_groups, self._world_size, batch, seq_local, head_chunk, head_dim),
-          dtype=self._dtype,
-          device=self._device,
-        )
-      send = _attention_output_to_send_major(out, self._world_size, seq_local)
-      work = dist.all_to_all_single(
-        self._out_recv[chunk_id],
-        send,
-        group=self._group,
-        async_op=True,
-      )
+      send = _attention_output_to_send_major(out, self._world_size, seq_local).reshape(-1)
+      chunk = send.numel() // self._world_size
+      recv = _a2a_async(send, [chunk] * self._world_size, [chunk] * self._world_size, self._group)
     self._attention_outputs.append(out)
     self._out_sends.append(send)
-    self._out_works.append(work)
+    self._out_works.append(recv)
 
   def wait_o(self) -> torch.Tensor:
     """Wait for all output collectives and restore global head order.
@@ -475,8 +431,7 @@ class _All2AllHeadChunkComm:
       if self.quantized:
         recv = work()
       else:
-        work.wait()
-        recv = self._out_recv[chunk_id]
+        recv = _wait_a2a(work).view(self._world_size, batch, seq_local, head_chunk, head_dim)
       head_begin = chunk_id * chunk_heads
       head_end = head_begin + chunk_heads
       if self.quantized:

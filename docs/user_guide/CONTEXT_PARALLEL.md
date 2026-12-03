@@ -217,21 +217,32 @@ The CLI takes the same two keys: `--parallel-config 'ulysses=2,ulysses_head_chun
 `--parallel-config 'ulysses=2,ulysses_head_chunk=true,ulysses_head_chunk_groups=4'`. The default remains
 standard Ulysses; `ulysses_head_chunk` is always an explicit opt-in.
 
-`ulysses_head_chunk_groups=0` (the default) auto-selects `G`: cache-dit estimates how many attention
-CTAs one head occupies (`ceil(ulysses_size * S_LOCAL / 128)`) and includes the batch count in the
-wave count. It keeps one group when the whole attention fits in one wave with at least one eighth
-of the SMs spare. Otherwise it prefers divisors whose final wave leaves at least one eighth of the
-SMs available to NCCL, then picks the candidate whose `H_LOCAL / G` is closest to the concurrent-head
-target, preferring the larger `G` on a tie. If no candidate has that headroom, the distance rule
-applies to all divisors. `G` is capped at 4. The 128-row tile is only a backend-neutral heuristic,
-not a sequence-alignment requirement; manual groups remain useful because the best `G` differs by
-backend and precision. Only on PRO 5000 with B1, CP4, and more than 4096 global tokens, auto uses a
-conservative G1 for every regular backend except FFPA; this is where their chunking overhead stopped
-paying back in measurements. Quantized communication is the exception: the packed payload is small
-enough that chunking keeps paying back (CP4 `native`/`flash` reach 1.07x with FP8 communication
-instead of 0.84x/0.87x in bf16), so auto keeps using the heuristic there. Other devices and batch
-sizes, and all FFPA variants, retain the generic SM-wave heuristic. An explicit manual `G` always
-overrides this policy.
+`ulysses_head_chunk_groups=0` (the default) auto-selects `G`. Only FFPA on PRO 5000 with B1, CP4 and
+more than 4096 global tokens pays back the extra exchanges in measurements; every other backend and
+shape resolves to `G1`, which runs the standard Ulysses exchange (see below) and is therefore never
+slower than standard Ulysses. On that FFPA shape cache-dit estimates how many attention CTAs one head
+occupies (`ceil(ulysses_size * S_LOCAL / 128)`), includes the batch count in the wave count, and keeps
+one group when the whole attention fits in one wave with at least one eighth of the SMs spare.
+Otherwise it prefers divisors whose final wave leaves at least one eighth of the SMs available to
+NCCL, then picks the candidate whose `H_LOCAL / G` is closest to the concurrent-head target,
+preferring the larger `G` on a tie. `G` is capped at 4. The 128-row tile is only a backend-neutral
+heuristic, not a sequence-alignment requirement, and an explicit manual `G` always overrides it.
+
+`G1` is not a chunked exchange: one group is exactly the standard Ulysses protocol, so the
+implementation delegates to it instead of paying a pack/unpack round for no benefit.
+
+Splitting heads also shrinks the parallelism the attention kernel can draw on. FLUX under CP4 owns 6
+heads per rank, so `G=3` leaves 2 heads per call, and one SDPA call over 2 heads costs 1.72x the time
+of a single 6-head call at 4608 tokens (measured); `G=2` (3 heads) costs 1.02x. FFPA's persistent
+kernel is insensitive to that split, which is why chunking pays back there and not for
+`native`/`flash`. Keep at least three heads per chunk on SDPA-style backends.
+
+Head chunking also works under `torch.compile`. The per-chunk exchanges are functional collectives
+with an explicit, deferred `wait_tensor`, and the host-side schedule check runs once outside the
+compiled region. `fc.all_to_all_single` cannot be used as-is: while tracing it waits immediately
+(`_functional_collectives._maybe_wrap_tensor` replaces the async wrapper with `wait_tensor`), which
+serializes every chunk. Note that Inductor places a wait next to its collective anyway, so only the
+overlap that the graph itself expresses survives.
 
 Constraints, all enforced with a loud error instead of a fallback:
 

@@ -57,7 +57,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
       expected_repeat = native_backend._native_attention(query, key, value, _cp_config=standard)
       assert torch.equal(expected,
                          expected_repeat), "native standard A/A floor must be deterministic"
-      for head_groups in (0, 2, 4):
+      for head_groups in (2, 4):
         config = _ContextParallelConfig(ulysses_degree=world_size,
                                         ulysses_head_chunk=True,
                                         ulysses_head_chunk_groups=head_groups)
@@ -83,6 +83,16 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         assert torch.allclose(actual, expected, rtol=0.02, atol=0.002), (
           f"native dtype={dtype} B={batch} S={seq_local} D={head_dim} G={head_groups} "
           f"max_abs={max_abs}")
+      # A single head group is standard Ulysses, so it must not enter the chunked protocol.
+      single = _ContextParallelConfig(ulysses_degree=world_size,
+                                      ulysses_head_chunk=True,
+                                      ulysses_head_chunk_groups=1)
+      single.setup(rank, world_size, torch.device("cuda", rank), mesh)
+      sdpa_calls.clear()
+      output_contiguity.clear()
+      delegated = native_backend._native_attention(query, key, value, _cp_config=single)
+      assert len(sdpa_calls) == 1 and not output_contiguity
+      assert torch.equal(delegated, expected)
   finally:
     torch.nn.functional.scaled_dot_product_attention = original_sdpa
     head_chunk._attention_output_to_send_major = original_output_convert

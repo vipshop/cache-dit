@@ -132,10 +132,10 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         async Ulysses QKV overlap, it needs no per-model planner or method-wrapper adaptation, and
         it is mutually exclusive with `ulysses_async`. Validated with native PyTorch SDPA, FA2,
         FFPA fp16/bf16, FFPA FP8/FP8 per-block/FP4, and the explicit B1-only FlashInfer FA2 backend.
-        On PRO 5000 FLUX measurements, prefer **FFPA + head chunk**: its tested compile speedups
-        (BF16 CP2/CP4 `1.0150x/1.0771x`, FP8 CP2 `1.0545x`, FP4 CP2 `1.0533x`) were better than
-        native SDPA, FA2, and FlashInfer. For BF16 CP2, existing `ulysses_async` remained faster
-        (`1.0341x` versus `1.0150x`). Requires Ulysses with `ulysses_size` 2 or 4, fp16/bf16
+        On PRO 5000 FLUX measurements, prefer **FFPA + head chunk**: `1.09x` over standard Ulysses at
+        CP4 (1024x1024, 28 steps, bf16 + transformer compile) while native SDPA and FA2 gain nothing,
+        because a chunk with only two heads underfills their attention kernel. Requires Ulysses with
+        `ulysses_size` 2 or 4, fp16/bf16
         communication tensors, and dense MHA. It composes with `ulysses_anything` (uneven per-rank
         `S_LOCAL`), with `quant_communicate_kwargs` (bf16 tensors only; the result stays bitwise equal
         to standard Ulysses with the same quantization settings), and with tensor parallelism: under
@@ -147,9 +147,10 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         [Generalize Async Ulysses with Head Chunk](CONTEXT_PARALLEL.md#ulysses-head-chunk).
     - <span style="color:#c77dff;">ulysses_head_chunk_groups</span>: (`int`, *optional*, defaults to 0):
         Number of head groups in flight at once, `1 <= G <= 4`; it must divide the local head count.
-        0 auto-selects `G` from the local head count, batch, global sequence length, Ulysses degree,
-        device SM count, and regular forward op. On PRO 5000 with B1, CP4, and more than 4096 global
-        tokens, every non-FFPA op conservatively uses G1; manual G always takes precedence.
+        0 auto-selects `G`: only FFPA on PRO 5000 with B1, CP4 and more than 4096 global tokens
+        runs the SM-wave heuristic, every other case resolves to G1, which delegates to the standard
+        Ulysses exchange and is therefore never slower than it. Manual G always takes precedence; keep
+        at least three heads per chunk on SDPA-style backends.
     - <span style="color:#c77dff;">tp_size</span>: (`int`, *optional*, defaults to None):  
         The size of tensor parallelism. If tp_size is not None, enable tensor parallelism.
     This setting is only valid when backend is `NATIVE_PYTORCH`.

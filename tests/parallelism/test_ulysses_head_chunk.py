@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed._functional_collectives as fc
 import torch.multiprocessing as mp
 
 from cache_dit.attention.backends import ffpa as ffpa_backend
@@ -232,44 +233,34 @@ def test_resolve_head_groups_honors_manual_value_and_rejects_bad_values():
                                device=torch.device("cpu"))
 
 
-def test_auto_cp4_large_sequence_is_conservative_for_non_ffpa(monkeypatch):
+def test_auto_grouping_only_chunks_the_measured_paying_back_shape(monkeypatch):
   properties = SimpleNamespace(multi_processor_count=110, name="NVIDIA RTX PRO 5000")
   monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: properties)
   common = dict(num_local_heads=6, seq_local=1152, world_size=4, device=torch.device("cpu"))
+  ffpa_name = ffpa_backend._make_ffpa_forward_op(SimpleNamespace(), True).__name__
+  assert ffpa_name == _FFPA_FORWARD_OP_NAME
+
+  # Only FFPA on PRO 5000, B1, CP4 and more than 4096 global tokens uses the SM-wave heuristic.
   for name in ("_native_attention_forward_op", "_flash_attention_forward_op",
                "_flashinfer_attention_forward_op"):
     assert _resolve_head_chunk_groups(0, forward_op_name=name, **common) == 1
+    assert _resolve_head_chunk_groups(0, forward_op_name=name, **common, batch=2) == 1
     assert _resolve_head_chunk_groups(3, forward_op_name=name, **common) == 3
 
-  ffpa_name = ffpa_backend._make_ffpa_forward_op(SimpleNamespace(), True).__name__
-  assert ffpa_name == _FFPA_FORWARD_OP_NAME
   assert _resolve_head_chunk_groups(0, forward_op_name=ffpa_name, **common) == 3
-  assert _resolve_head_chunk_groups(0, **common) == 3
-  assert _resolve_head_chunk_groups(0,
-                                    forward_op_name="_flash_attention_forward_op",
-                                    **common,
-                                    batch=2) == 3
-  cp2 = dict(common, num_local_heads=12, seq_local=2304, world_size=2)
-  assert _resolve_head_chunk_groups(0, forward_op_name="_flash_attention_forward_op", **cp2) == 3
+  assert _resolve_head_chunk_groups(0, **common) == 1
+  assert _resolve_head_chunk_groups(0, forward_op_name=ffpa_name, **common, batch=2) == 1
+
   boundary = dict(common, seq_local=1024)
-  assert _resolve_head_chunk_groups(0, forward_op_name="_flash_attention_forward_op",
-                                    **boundary) == 2
+  assert _resolve_head_chunk_groups(0, forward_op_name=ffpa_name, **boundary) == 1
   boundary["seq_local"] = 1025
-  assert _resolve_head_chunk_groups(0, forward_op_name="_flash_attention_forward_op",
-                                    **boundary) == 1
+  assert _resolve_head_chunk_groups(0, forward_op_name=ffpa_name, **boundary) == 3
+
+  cp2 = dict(common, num_local_heads=12, seq_local=2304, world_size=2)
+  assert _resolve_head_chunk_groups(0, forward_op_name=ffpa_name, **cp2) == 1
+
   properties.name = "Other CUDA GPU"
-  assert _resolve_head_chunk_groups(0, forward_op_name="_flash_attention_forward_op", **common) == 3
-  properties.name = "NVIDIA RTX PRO 5000"
-  # A quantized payload is small enough that chunking keeps paying back, so the conservative G1 rule
-  # does not apply and the generic SM-wave heuristic decides instead.
-  assert _resolve_head_chunk_groups(0,
-                                    forward_op_name="_flash_attention_forward_op",
-                                    **common,
-                                    quantized=True) == 3
-  assert _resolve_head_chunk_groups(0,
-                                    forward_op_name="_flash_attention_forward_op",
-                                    quantized=True,
-                                    **boundary) == 3
+  assert _resolve_head_chunk_groups(0, forward_op_name=ffpa_name, **common) == 1
 
 
 class _FakeUlyssesAttentionHeadChunk:
@@ -539,23 +530,34 @@ def _make_recording_forward_op(recorded_shapes: list, recorded_scales: list):
 
 
 class _AllToAllCounter:
-  """Count every `dist.all_to_all_single` issued inside the wrapped block."""
+  """Count every all-to-all issued inside the wrapped block.
+
+  Head chunks use functional collectives so `torch.compile` keeps them in the graph, while the
+  legacy primitives call `dist.all_to_all_single`; both are counted here.
+  """
 
   def __init__(self):
     self.count = 0
 
   def __enter__(self):
-    self._real = dist.all_to_all_single
+    self._real_dist = dist.all_to_all_single
+    self._real_fc = fc.all_to_all_single
 
-    def _counting(*args, **kwargs):
+    def _counting_dist(*args, **kwargs):
       self.count += 1
-      return self._real(*args, **kwargs)
+      return self._real_dist(*args, **kwargs)
 
-    dist.all_to_all_single = _counting
+    def _counting_fc(*args, **kwargs):
+      self.count += 1
+      return self._real_fc(*args, **kwargs)
+
+    dist.all_to_all_single = _counting_dist
+    fc.all_to_all_single = _counting_fc
     return self
 
   def __exit__(self, *exc_info):
-    dist.all_to_all_single = self._real
+    dist.all_to_all_single = self._real_dist
+    fc.all_to_all_single = self._real_fc
 
 
 def _worker(rank: int, world_size: int, port: int) -> None:
@@ -634,9 +636,10 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         batch=batch,
         forward_op_name=forward_op.__name__,
       )
-      assert counter.count == 2 * resolved_head_groups, (
-        f"expected {resolved_head_groups} QKV and {resolved_head_groups} O all-to-all calls, got "
-        f"{counter.count}")
+      expected_calls = 4 if resolved_head_groups == 1 else 2 * resolved_head_groups
+      assert counter.count == expected_calls, (
+        f"expected {expected_calls} all-to-all calls for G={resolved_head_groups} (G1 runs the "
+        f"standard Q/K/V plus O exchange), got {counter.count}")
       assert len(recorded_shapes) == resolved_head_groups
       expected_shape = (batch, world_size * seq_local,
                         global_heads // (world_size * resolved_head_groups), head_dim)

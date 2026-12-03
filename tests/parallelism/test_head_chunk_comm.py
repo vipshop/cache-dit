@@ -148,14 +148,24 @@ def test_ragged_output_to_send_flat_slices_in_destination_order(batch, sizes, nu
 
 class _FakeWork:
 
-  def __init__(self, events, label):
+  def __init__(self, events, label, recv, send):
     self._events = events
     self._label = label
+    self._recv = recv
+    self._send = send
     self.wait_count = 0
 
   def wait(self):
     self.wait_count += 1
     self._events.append(("wait", self._label))
+    if self._recv.numel() == self._send.numel():
+      self._recv.copy_(self._send)
+    else:
+      # One process cannot emulate rank-varying splits; keep the shape contract and the values of
+      # the first source so the caller still observes a well-formed payload.
+      repeats = (self._recv.numel() + self._send.numel() - 1) // self._send.numel()
+      self._recv.copy_(self._send.repeat(repeats)[:self._recv.numel()])
+    return self._recv
 
 
 class _FakeDist:
@@ -168,31 +178,24 @@ class _FakeDist:
     self.split_pairs = []
     monkeypatch.setattr(
       head_chunk, "dist",
-      SimpleNamespace(get_world_size=lambda group: world_size,
-                      get_rank=lambda group: 0,
-                      all_to_all_single=self.all_to_all_single))
+      SimpleNamespace(get_world_size=lambda group: world_size, get_rank=lambda group: 0))
+    monkeypatch.setattr(head_chunk, "_a2a_async", self.all_to_all_single)
+    # The real helper only unwraps `fc.AsyncCollectiveTensor`; the fake returns its own handle.
+    monkeypatch.setattr(head_chunk, "_wait_a2a", lambda tensor: tensor.wait()
+                        if isinstance(tensor, _FakeWork) else tensor)
 
-  def all_to_all_single(self,
-                        recv,
-                        send,
-                        group,
-                        async_op,
-                        output_split_sizes=None,
-                        input_split_sizes=None):
-    assert async_op
-    assert recv.is_contiguous()
+  def all_to_all_single(self, send, output_split_sizes=None, input_split_sizes=None, group=None):
     assert send.is_contiguous()
     if output_split_sizes is None:
       assert input_split_sizes is None
-      assert recv.numel() == send.numel()
-      recv.copy_(send)
+      recv = torch.empty_like(send)
     else:
       assert sum(input_split_sizes) == send.numel()
-      assert sum(output_split_sizes) == recv.numel()
+      recv = torch.empty(sum(output_split_sizes), dtype=send.dtype, device=send.device)
       self.split_pairs.append((tuple(input_split_sizes), tuple(output_split_sizes)))
     label = len(self.works)
     self.events.append(("post", label))
-    work = _FakeWork(self.events, label)
+    work = _FakeWork(self.events, label, recv, send)
     self.works.append(work)
     return work
 
@@ -218,7 +221,7 @@ def test_communicator_posts_every_qkv_before_any_wait(monkeypatch):
 
   query, key, value = handles[0].wait()
   assert query.shape == key.shape == value.shape == (1, 10, 2, 2)
-  assert query.data_ptr() == handles[0]._packed_recv.data_ptr()
+  assert query.data_ptr() == fake.works[0]._recv.data_ptr()
   assert query.stride() == (10 * 12, 12, 2, 1)
   assert handles[0].wait()[0] is query
   assert fake.events[-1] == ("wait", 0)
@@ -243,7 +246,7 @@ def test_communicator_supports_b2_and_noncontiguous_output(monkeypatch):
   for chunk_id, handle in enumerate(handles):
     query, _, _ = handle.wait()
     assert query.shape == (2, 28, 2, 2)
-    assert query.data_ptr() != handle._packed_recv.data_ptr()
+    assert query.data_ptr() != fake.works[chunk_id]._recv.data_ptr()
     base = torch.randn(2, 2, 28, 2, device="cuda", dtype=torch.bfloat16)
     comm.send_o(chunk_id, base.permute(0, 2, 1, 3))
   result = comm.wait_o()

@@ -60,6 +60,37 @@ def _wait_tensor(tensor) -> torch.Tensor:
   return tensor
 
 
+def _a2a_async(x: torch.Tensor, output_split_sizes, input_split_sizes,
+               group: dist.ProcessGroup) -> torch.Tensor:
+  """Post an all-to-all whose wait is deferred to the point that consumes it.
+
+  `fc.all_to_all_single` keeps the handle for a deferred wait in eager mode, but it waits
+  immediately while tracing: `_functional_collectives._maybe_wrap_tensor` replaces the async
+  wrapper with `wait_tensor` as soon as `is_torchdynamo_compiling()` holds. That turns every posted
+  collective into a synchronous one, which serializes per-chunk pipelines (head chunks) under
+  `torch.compile`. Calling the functional op directly keeps the async handle in both modes, and the
+  matching `_wait_a2a` emits the wait where the payload is actually used.
+
+  :param x: Input tensor, contiguous, with the k-th split owned by rank k.
+  :param output_split_sizes: Elements received from each rank.
+  :param input_split_sizes: Elements sent to each rank.
+  :param group: Process group used for communication.
+  :returns: Tensor handle valid only after `_wait_a2a`.
+  """
+  if torch.compiler.is_compiling():
+    return torch.ops._c10d_functional.all_to_all_single(
+      x, list(output_split_sizes), list(input_split_sizes),
+      fc._group_or_group_name(fc._resolve_group(group)))
+  return fc.all_to_all_single(x, output_split_sizes, input_split_sizes, group)
+
+
+def _wait_a2a(tensor: torch.Tensor) -> torch.Tensor:
+  """Wait for one `_a2a_async` result in eager mode or emit the wait node while tracing."""
+  if torch.compiler.is_compiling():
+    return torch.ops._c10d_functional.wait_tensor(tensor)
+  return _wait_tensor(tensor)
+
+
 def _get_rank_world_size(group: dist.ProcessGroup, ) -> Tuple[int, int]:
   world_size = dist.get_world_size(group=group)
   rank = dist.get_rank(group=group)
@@ -899,11 +930,11 @@ def _launch_fused_qkv_fN(
   packed = ulysses_fN_fused_qkv_quant(query, key, value, world_size, q_heads, k_heads, v_heads,
                                       q_width, k_width, v_width, chunk_row_bytes, group_size, bits,
                                       quantize_k)
-  packed = fc.all_to_all_single(packed, output_split_sizes, input_split_sizes, group)
+  packed = _a2a_async(packed, output_split_sizes, input_split_sizes, group)
 
   def wait() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     nonlocal packed
-    packed = _wait_tensor(packed)
+    packed = _wait_a2a(packed)
     query_out, key_out, value_out = ulysses_fN_fused_qkv_dequant(packed, q_heads, k_heads, v_heads,
                                                                  D, q_width, k_width, v_width,
                                                                  chunk_row_bytes, group_size, bits,
@@ -1045,11 +1076,12 @@ def _all_to_all_single_o_fN_async(
   packed_head_size = _fN_o_packed_head_size(B * S_LOCAL * H_LOCAL, D, group_size, bits)
   x = ulysses_fN_o_permute_quant(x, world_size, packed_head_size, group_size=group_size, bits=bits)
   x = x.flatten()
-  x = fc.all_to_all_single(x, None, None, group)
+  x = _a2a_async(x, [x.numel() // world_size] * world_size, [x.numel() // world_size] * world_size,
+                 group)
 
   def wait() -> torch.Tensor:
     nonlocal x, H_PAD
-    x = _wait_tensor(x)
+    x = _wait_a2a(x)
     x = x.reshape(world_size * H_LOCAL, B, S_LOCAL, packed_head_size)
     x = ulysses_fN_o_permute_dequant(x, D, group_size=group_size, bits=bits)
     x = _maybe_unpad_o_head(x, H_PAD, group)
