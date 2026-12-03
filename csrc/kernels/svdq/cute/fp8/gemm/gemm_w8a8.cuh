@@ -411,13 +411,13 @@ class W8A8GemmKernel {
     cutlass::NumericArrayConverter<ElementO, float, kFrag> convert;
     acc_bf16 = convert(*reinterpret_cast<cutlass::Array<float, kFrag> const *>(tCrC.data()));
     auto tCrCh = make_tensor(make_rmem_ptr(acc_bf16.data()), tCrC.layout());
-    __syncthreads();
+    cutlass::arch::NamedBarrier::sync(Traits::kNumThreads, 1);
     auto r2s_copy = make_tiled_copy_C(Copy_Atom<SM90_U32x4_STSM_N, ElementO>{}, tiled_mma);
     auto r2s_thr = r2s_copy.get_thread_slice(tid);
     auto sC = make_tensor(make_smem_ptr(reinterpret_cast<ElementO *>(shm)), SmemLayoutO{});
     copy(r2s_copy, r2s_thr.retile_S(tCrCh), r2s_thr.partition_D(sC));
     cutlass::arch::fence_view_async_shared();
-    __syncthreads();
+    cutlass::arch::NamedBarrier::sync(Traits::kNumThreads, 1);
   }
 
   /**
@@ -553,7 +553,7 @@ __global__ void __launch_bounds__(Traits::kNumThreads + 128, 1)
   Gemm::apply_scales(ascales, wscales, bias, m0, n0, tScC_rc, tCrC);
   if (nPrefetch > 0) {
     cute::cp_async_wait<0>();
-    __syncthreads();
+    cutlass::arch::NamedBarrier::sync(kNumThreads, 1);
   }
   Gemm::gemm_bf16_lora(lora_act, lora_up, rank, m0, n0, tid, nRt, sD_full, sL1_full, tCrC);
   Gemm::stage_output_tile(shm, tid, tiled_mma, tCrC);
