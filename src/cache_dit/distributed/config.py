@@ -148,8 +148,9 @@ class ParallelismConfig:
   #   `quant_communicate_kwargs`, ring and TP.
   ulysses_a2a: Optional[bool] = False
   # ulysses_a2a_head_groups: (`int`, *optional*):
-  #   Number of head groups in flight at once, 0 auto-selects from the local head count and
-  #   the device streaming-multiprocessor count.
+  #   Number of head groups in flight at once. 0 auto-selects from the batch, shape, device,
+  #   Ulysses degree and regular forward op; on PRO 5000 with B1 and CP4 above 4096 global tokens,
+  #   non-FFPA ops conservatively use G1. Manual values always take precedence.
   ulysses_a2a_head_groups: int = 0
   # extra_parallel_kwargs: (`Dict[str, Any]`, *optional*):
   #   Extra model-specific options forwarded to downstream CP planners and

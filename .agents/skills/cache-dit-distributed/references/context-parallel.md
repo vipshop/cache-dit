@@ -121,9 +121,9 @@ O send/recv:       [G, W, B, S_LOCAL, HC, D]        # send-major / receive-major
 - B1 的 receive plane 用 `as_strided` 零拷贝变成 NHD；连续 NHD O 直接 view 成 send-major，非连续 O 显式物化。B>1 的 `(w,b,s)` 不能由一个 4-D stride 表示，输入 `permute+reshape`、输出 `reshape+permute+contiguous`，不要误写成 view。
 - 合并：`out_recv[G,W,B,S,HC,D].permute(2,3,1,0,4,5)` 后 reshape 为 `[B,S,H_GLOBAL,D]`。head 顺序与 `(dst*G+gi)*HC` 互逆。
 - `_HeadChunkQKVHandle` 持有 Work 和 packed send/recv；communicator 持有 O Work、send、原 attention output 与 recv 直到最终 merge。异常路径不盲目 wait/finally。
-- `@torch.compiler.disable` 位于 `UlyssesAttentionA2A.forward`，不支持 CUDA Graph capture。
+- `@torch.compiler.disable` 位于 `UlyssesAttentionA2A.forward`，不支持 CUDA Graph capture。2026-12-03 实测不得贸然移除：最终 dist 版本的 PRO 5000 FLUX 28-step native CP2 compile standard / A2A 为 8.61 / 8.73s（0.9863x），收益不明确；fc functional collective + host-only 校验边界虽能通过小型 CP2 compile 数值用例，但 fc 实验的 standard / A2A eager 边界 / A2A 全追踪分别为 8.53 / 8.77 / 9.51s，CP2 4608-token compile 微基准最好的 G1 也只有 0.9449x、auto G3 为 0.8139x。用户已裁定不采用 fc 改写，恢复 `dist.all_to_all_single(async_op=True)` + `Work.wait()`，不要在没有端到端正收益证据时重开；`EXAMPLES.md` 也暂不推荐该功能。
 
-`G` 解析（`_auto_a2a_head_groups`）：`blocks=ceil(W*S_LOCAL/128)`，CTA 总数包含 B。整组 attention 一波能放下且至少余出 `SM//8` 时直接用 G1；否则优先保留最后一波至少余出 `SM//8` 给 NCCL 的候选，再按 `heads_target=max(1, SM//blocks)` 取 `H_LOCAL/G` 最接近 target 者，并列取大 G。没有候选满足 headroom 时退回原距离规则；G 上限为 4。128 只是调度启发式，不是 backend 或序列合法性的约束；FP4 等场景要保留手工 G。
+`G` 解析：`_auto_a2a_head_groups` 使用 `blocks=ceil(W*S_LOCAL/128)`，CTA 总数包含 B。整组 attention 一波能放下且至少余出 `SM//8` 时直接用 G1；否则优先保留最后一波至少余出 `SM//8` 给 NCCL 的候选，再按 `heads_target=max(1, SM//blocks)` 取 `H_LOCAL/G` 最接近 target 者，并列取大 G。没有候选满足 headroom 时退回原距离规则；G 上限为 4。128 只是调度启发式，不是 backend 或序列合法性的约束；FP4 等场景要保留手工 G。外层 `_resolve_a2a_head_groups` 另有一条实测保守策略：仅 PRO 5000、B1、CP4、全局序列>4096 时，所有非 FFPA op auto 取 G1（4608-token eager：native/FA2/FlashInfer G1=1.0294/1.0334/1.0353x）；其他设备/B>1 和 FFPA 仍走上述 auto（FFPA G3=1.1663–1.2939x），手工 G 始终优先。`_FFPA_FORWARD_OP_NAME` 与真实 closure 名有单测守护。
 
 跨 rank 一致性：每个 ProcessGroup 首次调用前 `all_gather_object((group_name, device_name, SM, B, S_LOCAL, H_GLOBAL, D, dtype, forward_op_name, W, G))`，不一致就在任何 A2A 前集体 raise。memo 按 ProcessGroup 对象，而不是 rank-dependent shape；后续沿用标准 Ulysses 的同 shape/schedule 调用契约，不再每次付 host 开销。
 

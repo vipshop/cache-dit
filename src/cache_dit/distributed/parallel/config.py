@@ -22,7 +22,8 @@ class _ContextParallelConfig:
     quantize_k (default True when enabled); empty disables quantization.
   :param ulysses_async: Whether model-specific async Ulysses attention patches are enabled.
   :param ulysses_a2a: Whether regular attention is composed with per-head-group QKVO pipelines.
-  :param ulysses_a2a_head_groups: Number of head groups in flight at once; 0 auto-selects one.
+  :param ulysses_a2a_head_groups: Number of head groups in flight at once; 0 auto-selects from the
+    backend, shape, batch, Ulysses degree, and device.
   :param extra_kwargs: Reserved extension storage for cache-dit specific runtime hints.
   """
 

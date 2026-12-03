@@ -72,6 +72,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
           world_size=world_size,
           device=query.device,
           batch=batch,
+          forward_op_name="_native_attention_forward_op",
         )
         assert len(sdpa_calls) == resolved_head_groups
         expected_shape = (batch, 16 // (world_size * resolved_head_groups), world_size * seq_local,

@@ -137,7 +137,9 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         [Pipelined QKVO All-to-All](CONTEXT_PARALLEL.md#ulysses-a2a).
     - <span style="color:#c77dff;">ulysses_a2a_head_groups</span>: (`int`, *optional*, defaults to 0):
         Number of head groups in flight at once, `1 <= G <= 4`; it must divide the local head count.
-        0 auto-selects `G` from the local head count and the device streaming-multiprocessor count.
+        0 auto-selects `G` from the local head count, batch, global sequence length, Ulysses degree,
+        device SM count, and regular forward op. On PRO 5000 with B1, CP4, and more than 4096 global
+        tokens, every non-FFPA op conservatively uses G1; manual G always takes precedence.
     - <span style="color:#c77dff;">tp_size</span>: (`int`, *optional*, defaults to None):  
         The size of tensor parallelism. If tp_size is not None, enable tensor parallelism.
     This setting is only valid when backend is `NATIVE_PYTORCH`.

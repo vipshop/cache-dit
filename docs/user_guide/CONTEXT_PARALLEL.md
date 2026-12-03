@@ -188,7 +188,7 @@ cache_dit.enable_cache(
   parallelism_config=ParallelismConfig(
     ulysses_size=2,
     ulysses_a2a=True,               # enable the pipelined head-group all-to-all
-    ulysses_a2a_head_groups=0,      # 0 = auto-select from heads and SM count
+    ulysses_a2a_head_groups=0,      # 0 = auto (backend, shape, batch, and SM heuristic)
   ),
 )
 ```
@@ -205,7 +205,10 @@ SMs available to NCCL, then picks the candidate whose `H_LOCAL / G` is closest t
 target, preferring the larger `G` on a tie. If no candidate has that headroom, the distance rule
 applies to all divisors. `G` is capped at 4. The 128-row tile is only a backend-neutral heuristic,
 not a sequence-alignment requirement; manual groups remain useful because the best `G` differs by
-backend and precision.
+backend and precision. Only on PRO 5000 with B1, CP4, and more than 4096 global tokens, auto uses a
+conservative G1 for every regular backend except FFPA; this is where their chunking overhead stopped
+paying back in measurements. Other devices and batch sizes, and all FFPA variants, retain the generic
+SM-wave heuristic. An explicit manual `G` always overrides this policy.
 
 Constraints, all enforced with a loud error instead of a fallback:
 
@@ -242,8 +245,13 @@ estimate to that path. The group count is never lowered silently, so an out-of-m
 surfaces as an error.
 
 The path drives host-side collective scheduling, so it is excluded from `torch.compile` tracing with
-an explicit graph break and does not support CUDA Graph capture. A failure in one rank's backend can
-leave its CP peers waiting in NCCL; inspect every rank's backend, device, shape, and schedule.
+an explicit graph break and does not support CUDA Graph capture. Compile-mode speedups remain
+backend- and CP-dependent: on PRO 5000, FLUX.1-dev at 1024x1024 with 28 steps and native CP2, the
+final dist implementation took 8.61s for standard Ulysses versus 8.73s for A2A. A separate fully
+traced functional-collective experiment regressed to 9.51s and was abandoned. Eager microbenchmark
+speedups must therefore not be presented as compile-mode end-to-end speedups. A failure in one
+rank's backend can leave its CP peers waiting in NCCL; inspect every rank's backend, device, shape,
+and schedule.
 
 !!! note
     This is a cache-dit extension of the CP runtime. The diffusers `context_parallel_config` entry

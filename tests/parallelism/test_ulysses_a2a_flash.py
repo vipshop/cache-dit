@@ -62,6 +62,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
           world_size=world_size,
           device=query.device,
           batch=batch,
+          forward_op_name="_flash_attention_forward_op",
         )
         assert len(vendor_calls) == resolved_head_groups
         expected_shape = (batch, world_size * seq_local, 16 // (world_size * resolved_head_groups),

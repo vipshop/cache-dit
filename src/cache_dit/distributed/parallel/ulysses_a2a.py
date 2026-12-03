@@ -13,6 +13,7 @@ __all__ = [
 ]
 
 _QUERY_TILE = 128
+_FFPA_FORWARD_OP_NAME = "_ffpa_attention_forward_op"
 _validated_groups: set[dist.ProcessGroup] = set()
 
 
@@ -85,6 +86,7 @@ def _resolve_a2a_head_groups(
   world_size: int,
   device: torch.device,
   batch: int = 1,
+  forward_op_name: Optional[str] = None,
 ) -> int:
   """Resolve the configured head-group count, auto-tuning when it is zero.
 
@@ -94,6 +96,8 @@ def _resolve_a2a_head_groups(
   :param world_size: Ulysses degree.
   :param device: Device that runs the attention kernel.
   :param batch: Batch size of the attention input.
+  :param forward_op_name: Regular backend op name; on PRO 5000 with B1, CP4 and more than 4096
+    global tokens, non-FFPA auto scheduling conservatively selects G1.
   :returns: Divisor of ``num_local_heads`` between 1 and 4.
   """
   if requested:
@@ -105,11 +109,17 @@ def _resolve_a2a_head_groups(
       raise ValueError(f"ulysses_a2a_head_groups must divide the {num_local_heads} local heads "
                        f"evenly, got {requested}.")
     return requested
+  # PRO 5000 measurements show that non-FFPA B1 pipelines stop paying back chunking overhead above
+  # 4096 global tokens at CP4. Other devices and batch sizes retain the generic SM-wave heuristic.
+  properties = torch.cuda.get_device_properties(device)
+  if (forward_op_name is not None and forward_op_name != _FFPA_FORWARD_OP_NAME and batch == 1
+      and world_size == 4 and world_size * seq_local > 4096 and "RTX PRO 5000" in properties.name):
+    return 1
   return _auto_a2a_head_groups(
     num_local_heads=num_local_heads,
     seq_local=seq_local,
     world_size=world_size,
-    sm_count=torch.cuda.get_device_properties(device).multi_processor_count,
+    sm_count=properties.multi_processor_count,
     batch=batch,
   )
 
@@ -210,6 +220,8 @@ class UlyssesAttentionA2A(torch.autograd.Function):
   """Ulysses CP template with backend-agnostic per-head-group QKVO pipelines."""
 
   @staticmethod
+  # Keep the host-side pipeline in one eager region; tracing the complete chunked pipeline regresses
+  # end-to-end performance in the FLUX compile benchmark.
   @torch.compiler.disable
   def forward(
     ctx: torch.autograd.function.FunctionCtx,
@@ -247,6 +259,7 @@ class UlyssesAttentionA2A(torch.autograd.Function):
       world_size=world_size,
       device=query.device,
       batch=batch,
+      forward_op_name=getattr(forward_op, "__name__", repr(forward_op)),
     )
     if group not in _validated_groups:
       schedule = (

@@ -20,6 +20,7 @@ from cache_dit.distributed.config import ParallelismConfig
 from cache_dit.distributed.parallel.config import _ContextParallelConfig
 from cache_dit.distributed.parallel.diffusers_bridge import _normalize_parallel_config
 from cache_dit.distributed.parallel.ulysses_a2a import (
+  _FFPA_FORWARD_OP_NAME,
   _auto_a2a_head_groups,
   _resolve_a2a_head_groups,
 )
@@ -181,6 +182,33 @@ def test_resolve_head_groups_honors_manual_value_and_rejects_bad_values():
                              seq_local=256,
                              world_size=2,
                              device=torch.device("cpu"))
+
+
+def test_auto_cp4_large_sequence_is_conservative_for_non_ffpa(monkeypatch):
+  properties = SimpleNamespace(multi_processor_count=110, name="NVIDIA RTX PRO 5000")
+  monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: properties)
+  common = dict(num_local_heads=6, seq_local=1152, world_size=4, device=torch.device("cpu"))
+  for name in ("_native_attention_forward_op", "_flash_attention_forward_op",
+               "_flashinfer_attention_forward_op"):
+    assert _resolve_a2a_head_groups(0, forward_op_name=name, **common) == 1
+    assert _resolve_a2a_head_groups(3, forward_op_name=name, **common) == 3
+
+  ffpa_name = ffpa_backend._make_ffpa_forward_op(SimpleNamespace(), True).__name__
+  assert ffpa_name == _FFPA_FORWARD_OP_NAME
+  assert _resolve_a2a_head_groups(0, forward_op_name=ffpa_name, **common) == 3
+  assert _resolve_a2a_head_groups(0, **common) == 3
+  assert _resolve_a2a_head_groups(0,
+                                  forward_op_name="_flash_attention_forward_op",
+                                  **common,
+                                  batch=2) == 3
+  cp2 = dict(common, num_local_heads=12, seq_local=2304, world_size=2)
+  assert _resolve_a2a_head_groups(0, forward_op_name="_flash_attention_forward_op", **cp2) == 3
+  boundary = dict(common, seq_local=1024)
+  assert _resolve_a2a_head_groups(0, forward_op_name="_flash_attention_forward_op", **boundary) == 2
+  boundary["seq_local"] = 1025
+  assert _resolve_a2a_head_groups(0, forward_op_name="_flash_attention_forward_op", **boundary) == 1
+  properties.name = "Other CUDA GPU"
+  assert _resolve_a2a_head_groups(0, forward_op_name="_flash_attention_forward_op", **common) == 3
 
 
 class _FakeUlyssesAttentionA2A:
@@ -486,6 +514,8 @@ def _worker(rank: int, world_size: int, port: int) -> None:
     cases += [(24, 200, 3, batch, 64) for batch in (1, 2)]
     cases += [(8 if world_size == 2 else 16, 100, 4, 1, 32), (16, 300, 2, 1, 128),
               (16, 256, 0, 1, 64)]
+    if world_size == 4:
+      cases.append((16, 1152, 0, 1, 64))
     for global_heads, seq_local, head_groups, batch, head_dim in cases:
       a2a_config = _ContextParallelConfig(
         ulysses_degree=world_size,
@@ -541,6 +571,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         world_size=world_size,
         device=query.device,
         batch=batch,
+        forward_op_name=forward_op.__name__,
       )
       assert counter.count == 2 * resolved_head_groups, (
         f"expected {resolved_head_groups} QKV and {resolved_head_groups} O all-to-all calls, got "
