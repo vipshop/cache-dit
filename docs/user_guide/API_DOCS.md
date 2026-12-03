@@ -136,9 +136,12 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         (BF16 CP2/CP4 `1.0150x/1.0771x`, FP8 CP2 `1.0545x`, FP4 CP2 `1.0533x`) were better than
         native SDPA, FA2, and FlashInfer. For BF16 CP2, existing `ulysses_async` remained faster
         (`1.0341x` versus `1.0150x`). Requires pure Ulysses with `ulysses_size` 2 or 4, fp16/bf16
-        communication tensors, and dense MHA. Each backend retains its own hardware, dtype,
+        communication tensors, and dense MHA. It composes with `ulysses_anything` (uneven per-rank
+        `S_LOCAL`) and with `quant_communicate_kwargs`, where the communication tensor dtype must be
+        bf16 and the result stays bitwise equal to standard Ulysses with the same quantization
+        settings. Each backend retains its own hardware, dtype,
         head-dim, and sequence constraints. Mutually exclusive with `ring_size > 1`,
-        `ulysses_async`, `ulysses_anything`, `quant_communicate_kwargs`, and `tp_size > 1`. See
+        `ulysses_async`, and `tp_size > 1`. See
         [Generalize Async Ulysses with Head Chunk](CONTEXT_PARALLEL.md#ulysses-head-chunk).
     - <span style="color:#c77dff;">ulysses_head_chunk_groups</span>: (`int`, *optional*, defaults to 0):
         Number of head groups in flight at once, `1 <= G <= 4`; it must divide the local head count.

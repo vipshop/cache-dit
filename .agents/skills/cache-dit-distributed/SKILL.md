@@ -92,7 +92,7 @@ enable_cache(pipe, parallelism_config=...)
 2. hybrid 需要 PyTorch ≥ 2.10：`init_device_mesh` 不支持从 submesh 再建 submesh，报 `Cannot create a submesh from a submesh`；`cache-dit` 会补一句升级提示。`flat_tp_mesh` 在 2.9 及以下还有 "tp already exists for submesh" 的兜底。
 3. `quant_communicate_kwargs` 必须配 `ulysses_size > 1`；FP4 只允许 `per_group_16`；内核没编进 `_C_ops` 时报 "Build cache_dit._C_ops with CACHE_DIT_BUILD_CUDA=1"。
 4. UAA（`ulysses_anything`）不能与 `ring_degree > 1` 共存，且要求 `ulysses_degree > 1`；compile 下依赖 `capture_scalar_outputs`（torch≥2.10 自动开）。
-5. `ulysses_head_chunk` 是 **Generalize Async Ulysses with Head Chunk**：改派点在 `register.py` 的纯 Ulysses 分支，流水直接内联在 `UlyssesAttentionHeadChunk.forward`；`_All2AllHeadChunkComm` 负责 head 切分、2G 次 collective、layout 与 Work 生命周期，普通 backend 用同一个 `forward_op`，无专用 capability。它不需要 `ulysses_async` 那种逐模型 QKV-overlap planner/wrapper，且与 async/UAA/量化通信/ring/TP 互斥，只支持 CP2/CP4。native SDPA、FA2、FFPA FP16/FP8/FP4 已验收，FlashInfer FA2 为 B1 opt-in；PRO 5000 FLUX 推荐 FFPA + head chunk（compile 实测优于 native/FA2/FlashInfer；但 BF16 CP2 的 existing async 仍更快）。详见 `references/context-parallel.md` §4.4；UAA/量化通信的组合可行性见 `references/RFC.md` RFC-001。
+5. `ulysses_head_chunk` 是 **Generalize Async Ulysses with Head Chunk**：改派点在 `register.py` 的纯 Ulysses 分支，流水直接内联在 `UlyssesAttentionHeadChunk.forward`；`_All2AllHeadChunkComm` 负责 head 切分、2G 次 collective、layout 与 Work 生命周期，普通 backend 用同一个 `forward_op`，无专用 capability。它不需要 `ulysses_async` 那种逐模型 QKV-overlap planner/wrapper，与 async/ring/TP 互斥、只支持 CP2/CP4，但**可与 UAA 和量化通信叠加**（三者正交，结果是「标准 UAA + 同量化」的逐位等价，契约见 §4.5）。native SDPA、FA2、FFPA FP16/FP8/FP4 已验收，FlashInfer FA2 为 B1 opt-in；PRO 5000 FLUX 推荐 FFPA + head chunk（compile 实测优于 native/FA2/FlashInfer；但 BF16 CP2 的 existing async 仍更快）。详见 `references/context-parallel.md` §4.4（head chunk 本体）与 §4.5（× UAA × 量化通信的组合链路、坑与验收口径）。
 6. `_All2AllComm` 在构造时就选好 q/k/v/o/lse 的实现；`quantize_k=False` 会让 K 单独走 BF16 实现（默认 True）。
 7. VAE tile 传输有两套实现：`TileBatchedP2PComm`（批量，单 tile 相位快）与 `TileSafeP2PComm`（一消息一完成，多 tile decode 必须用它）。混用或自己发 shape 会踩 "SymIntArrayRef expected to contain only concrete integers"。
 8. TP 只接受 `ModelMixin`；非 diffusers 模型要么先 vendor 进 cache-dit，要么只走 CP。
@@ -128,4 +128,4 @@ enable_cache(pipe, parallelism_config=...)
 - `references/tensor-parallel.md`：TP planner 契约、FLUX 范例、colwise/rowwise 配对、RMSNorm/adain 特殊处理、hybrid 顺序与 mesh、TP×量化。
 - `references/extra-modules.md`：TE-P / VAE-P / ControlNet-P 的 dispatcher、tile P2P 两套实现与已知顺序/ dtype 坑。
 - `references/planner-inventory.md`：模型 → CP/TP planner 全量清单、五类 plan 形态、新增 planner 的 runbook 与测试对应关系。
-- `references/RFC.md`：分布式后续优化方向与未实现组合的技术判断（当前 RFC-001：UAA × 量化通信 × Head Chunk），含现状、实现路线、约束与验证矩阵。
+- `references/RFC.md`：分布式**尚未实现**方向的技术判断与实现路线；已完成项归档到 `context-parallel.md`（RFC-001 = §4.5）。

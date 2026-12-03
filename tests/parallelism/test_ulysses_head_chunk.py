@@ -47,18 +47,6 @@ def _free_port() -> int:
     "ulysses_async": True
   }, "mutually exclusive"),
   ({
-    "ulysses_size": 2,
-    "ulysses_head_chunk": True,
-    "ulysses_anything": True
-  }, "ulysses_anything"),
-  ({
-    "ulysses_size": 2,
-    "ulysses_head_chunk": True,
-    "quant_communicate_kwargs": {
-      "bits": 8
-    }
-  }, "quantized communication"),
-  ({
     "ulysses_size": 8,
     "ulysses_head_chunk": True
   }, "CP2 and CP4"),
@@ -87,6 +75,38 @@ def test_parallelism_config_rejects_ulysses_head_chunk_with_tensor_parallelism()
     ParallelismConfig(ulysses_size=2, tp_size=2, ulysses_head_chunk=True)
 
 
+@pytest.mark.parametrize("kwargs", [
+  {
+    "ulysses_size": 2,
+    "ulysses_head_chunk": True,
+    "ulysses_anything": True
+  },
+  {
+    "ulysses_size": 4,
+    "ulysses_head_chunk": True,
+    "quant_communicate_kwargs": {
+      "bits": 8
+    }
+  },
+  {
+    "ulysses_size": 2,
+    "ulysses_head_chunk": True,
+    "ulysses_head_chunk_groups": 2,
+    "ulysses_anything": True,
+    "quant_communicate_kwargs": {
+      "bits": 4,
+      "quant_type": "per_group_16",
+      "quantize_k": False
+    }
+  },
+])
+def test_parallelism_config_accepts_uaa_and_quantized_communication(kwargs):
+  config = ParallelismConfig(**kwargs)
+  assert config.ulysses_head_chunk
+  assert config.ulysses_anything == bool(kwargs.get("ulysses_anything", False))
+  assert "UHC" in config.strify()
+
+
 @pytest.mark.parametrize(
   "kwargs, message",
   [
@@ -100,18 +120,6 @@ def test_parallelism_config_rejects_ulysses_head_chunk_with_tensor_parallelism()
       "ulysses_head_chunk": True,
       "ulysses_async": True
     }, "mutually exclusive"),
-    ({
-      "ulysses_degree": 2,
-      "ulysses_head_chunk": True,
-      "ulysses_anything": True
-    }, "ulysses_anything"),
-    ({
-      "ulysses_degree": 2,
-      "ulysses_head_chunk": True,
-      "quant_communicate_kwargs": {
-        "bits": 6
-      }
-    }, "quantized communication"),
     ({
       "ulysses_degree": 8,
       "ulysses_head_chunk": True
@@ -134,6 +142,37 @@ def test_context_parallel_config_rejects_incompatible_ulysses_head_chunk(kwargs,
 def test_context_parallel_config_keeps_ulysses_head_chunk_defaults_off():
   config = _ContextParallelConfig(ulysses_degree=2)
   assert (config.ulysses_head_chunk, config.ulysses_head_chunk_groups) == (False, 0)
+
+
+@pytest.mark.parametrize("kwargs", [
+  {
+    "ulysses_degree": 2,
+    "ulysses_head_chunk": True,
+    "ulysses_anything": True
+  },
+  {
+    "ulysses_degree": 4,
+    "ulysses_head_chunk": True,
+    "quant_communicate_kwargs": {
+      "bits": 6
+    }
+  },
+  {
+    "ulysses_degree": 2,
+    "ulysses_head_chunk": True,
+    "ulysses_head_chunk_groups": 3,
+    "ulysses_anything": True,
+    "quant_communicate_kwargs": {
+      "bits": 8,
+      "quant_type": "per_group_32",
+      "quantize_k": True
+    }
+  },
+])
+def test_context_parallel_config_accepts_uaa_and_quantized_communication(kwargs):
+  config = _ContextParallelConfig(**kwargs)
+  assert config.ulysses_head_chunk
+  assert config.ulysses_anything == bool(kwargs.get("ulysses_anything", False))
 
 
 @pytest.mark.parametrize(
@@ -653,8 +692,6 @@ def _ffpa_worker(rank: int, world_size: int, port: int, backend_name: str) -> No
   try:
     mesh = dist.device_mesh.init_device_mesh("cuda", (1, world_size),
                                              mesh_dim_names=("ring", "ulysses"))
-    standard = _ContextParallelConfig(ulysses_degree=world_size)
-    standard.setup(rank, world_size, torch.device("cuda", rank), mesh)
     backend_fn = getattr(
       ffpa_backend, {
         "ffpa": "_ffpa_attention",
@@ -664,25 +701,38 @@ def _ffpa_worker(rank: int, world_size: int, port: int, backend_name: str) -> No
       }[backend_name])
     batches = (1, 2) if backend_name in ("ffpa", "ffpa_fp8") else (1, )
     dtypes = (torch.bfloat16, torch.float16) if backend_name == "ffpa" else (torch.bfloat16, )
-    for dtype in dtypes:
-      for batch in batches:
-        for head_dim in (64, 128):
-          torch.manual_seed(200 + rank)
-          query = torch.randn((batch, 256, 16, head_dim), device="cuda", dtype=dtype)
-          key = torch.randn_like(query)
-          value = torch.randn_like(query)
-          expected = backend_fn(query, key, value, _cp_config=standard)
-          for head_groups in (0, 2, 4):
-            config = _ContextParallelConfig(
-              ulysses_degree=world_size,
-              ulysses_head_chunk=True,
-              ulysses_head_chunk_groups=head_groups,
-            )
-            config.setup(rank, world_size, torch.device("cuda", rank), mesh)
-            actual = backend_fn(query, key, value, _cp_config=config)
-            assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16)), (
-              f"backend={backend_name} dtype={dtype} B={batch} D={head_dim} G={head_groups} "
-              f"max_abs={(actual.float() - expected.float()).abs().max().item()}")
+    quant_sets = [{}]
+    if backend_name in ("ffpa", "ffpa_fp8"):
+      quant_sets.append({"bits": 8, "quant_type": "per_group_16", "quantize_k": True})
+    for quant_kwargs in quant_sets:
+      standard = _ContextParallelConfig(ulysses_degree=world_size,
+                                        quant_communicate_kwargs=dict(quant_kwargs))
+      standard.setup(rank, world_size, torch.device("cuda", rank), mesh)
+      for dtype in dtypes:
+        if quant_kwargs and dtype is not torch.bfloat16:
+          continue
+        for batch in batches:
+          for head_dim in (64, 128):
+            torch.manual_seed(200 + rank)
+            query = torch.randn((batch, 256, 16, head_dim), device="cuda", dtype=dtype)
+            key = torch.randn_like(query)
+            value = torch.randn_like(query)
+            expected = backend_fn(query, key, value, _cp_config=standard)
+            for head_groups in (0, 2, 4):
+              config = _ContextParallelConfig(
+                ulysses_degree=world_size,
+                ulysses_head_chunk=True,
+                ulysses_head_chunk_groups=head_groups,
+                quant_communicate_kwargs=dict(quant_kwargs),
+              )
+              config.setup(rank, world_size, torch.device("cuda", rank), mesh)
+              actual = backend_fn(query, key, value, _cp_config=config)
+              assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16)), (
+                f"backend={backend_name} quant={quant_kwargs} dtype={dtype} B={batch} "
+                f"D={head_dim} G={head_groups} "
+                f"max_abs={(actual.float() - expected.float()).abs().max().item()}")
+    standard = _ContextParallelConfig(ulysses_degree=world_size)
+    standard.setup(rank, world_size, torch.device("cuda", rank), mesh)
     if backend_name == "ffpa_fp4":
       torch.manual_seed(300 + rank)
       query = torch.randn((1, 256, 24, 128), device="cuda", dtype=torch.bfloat16)
@@ -721,3 +771,161 @@ def test_ffpa_regular_backend_matches_standard_ulysses_bitwise_cp2(backend_name)
 def test_ffpa_regular_backend_matches_standard_ulysses_bitwise_cp4(backend_name):
   _check_ffpa_device(backend_name)
   mp.spawn(_ffpa_worker, args=(4, _free_port(), backend_name), nprocs=4, join=True)
+
+
+def _combination_cases(world_size: int):
+  """Build the head-chunk x UAA x communication-quantization case matrix."""
+  head_dim, batch, base_seq = 64, 1, 96
+  global_heads = 16
+  local_heads = global_heads // world_size
+  quant_sets = [(0, True), (8, True), (8, False), (6, True), (4, True)]
+  if torch.cuda.get_device_capability(0)[0] < 10:
+    quant_sets = [entry for entry in quant_sets if entry[0] in (0, 8)]
+  cases = []
+  for head_groups in (0, 1, 2, 4):
+    if head_groups and local_heads % head_groups != 0:
+      continue
+    for bits, quantize_k in quant_sets:
+      for uneven in (False, True):
+        cases.append(
+          (global_heads, base_seq, head_groups, batch, head_dim, bits, quantize_k, uneven))
+  return cases
+
+
+def _combination_worker(rank: int, world_size: int, port: int) -> None:
+  torch.cuda.set_device(rank)
+  dist.init_process_group("nccl",
+                          init_method=f"tcp://127.0.0.1:{port}",
+                          rank=rank,
+                          world_size=world_size)
+  try:
+    mesh = dist.device_mesh.init_device_mesh("cuda", (1, world_size),
+                                             mesh_dim_names=("ring", "ulysses"))
+    bf16_results = {}
+    for global_heads, base_seq, head_groups, batch, head_dim, bits, quantize_k, uneven in (
+        _combination_cases(world_size)):
+      quant_kwargs = ({
+        "bits": bits,
+        "quant_type": "per_group_16",
+        "quantize_k": quantize_k,
+      } if bits else {})
+      standard_config = _ContextParallelConfig(ulysses_degree=world_size,
+                                               ulysses_anything=uneven,
+                                               quant_communicate_kwargs=dict(quant_kwargs))
+      standard_config.setup(rank, world_size, torch.device("cuda", rank), mesh)
+      a2a_config = _ContextParallelConfig(
+        ulysses_degree=world_size,
+        ulysses_head_chunk=True,
+        ulysses_head_chunk_groups=head_groups,
+        ulysses_anything=uneven,
+        quant_communicate_kwargs=dict(quant_kwargs),
+      )
+      a2a_config.setup(rank, world_size, torch.device("cuda", rank), mesh)
+
+      torch.manual_seed(400 + rank)
+      sizes = [base_seq + (r if uneven else 0) for r in range(world_size)]
+      seq_local = sizes[rank]
+      query = torch.randn((batch, seq_local, global_heads, head_dim),
+                          device="cuda",
+                          dtype=torch.bfloat16)
+      key = torch.randn_like(query)
+      value = torch.randn_like(query)
+      scale = head_dim ** -0.5
+
+      expected = attn_register._context_parallel_attention(
+        query,
+        key,
+        value,
+        None,
+        0.0,
+        False,
+        scale,
+        False,
+        False,
+        None,
+        forward_op=_standard_forward_op,
+        backward_op=None,
+        _cp_config=standard_config,
+      )
+      recorded_shapes = []
+      actual = attn_register._context_parallel_attention(
+        query,
+        key,
+        value,
+        None,
+        0.0,
+        False,
+        scale,
+        False,
+        False,
+        None,
+        forward_op=_make_recording_forward_op(recorded_shapes, []),
+        backward_op=None,
+        _cp_config=a2a_config,
+      )
+      resolved = head_groups or _resolve_head_chunk_groups(
+        0,
+        num_local_heads=global_heads // world_size,
+        seq_local=sum(sizes) // world_size,
+        world_size=world_size,
+        device=query.device,
+        batch=batch,
+        forward_op_name="forward_op",
+      )
+      label = (f"bits={bits} quantize_k={quantize_k} uneven={uneven} G={head_groups} "
+               f"H={global_heads} B={batch} S={seq_local} D={head_dim}")
+      assert len(recorded_shapes) == resolved, (label, recorded_shapes)
+      expected_shape = (batch, sum(sizes), global_heads // (world_size * resolved), head_dim)
+      assert all(shape == expected_shape for shape in recorded_shapes), (label, recorded_shapes)
+      assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16)), (
+        f"{label} max_abs={(actual.float() - expected.float()).abs().max().item()}")
+
+      key_id = (global_heads, base_seq, head_groups, batch, head_dim, uneven)
+      if bits == 0:
+        bf16_results[key_id] = actual.clone()
+      elif bits == 8 and key_id in bf16_results:
+        # Guard against a silent fallback to the bf16 path in both arms: FP8 communication error is
+        # deterministic and must change the output.
+        assert not torch.equal(actual, bf16_results[key_id]), (
+          f"{label}: FP8 communication produced bit-identical output to bf16, so quantization did "
+          "not take effect.")
+
+    quant_only = _ContextParallelConfig(ulysses_degree=world_size,
+                                        ulysses_head_chunk=True,
+                                        quant_communicate_kwargs={
+                                          "bits": 8,
+                                          "quant_type": "per_group_16"
+                                        })
+    quant_only.setup(rank, world_size, torch.device("cuda", rank), mesh)
+    torch.manual_seed(500 + rank)
+    fp16 = torch.randn((1, 64, 16, 64), device="cuda", dtype=torch.float16)
+    with pytest.raises(ValueError, match="requires bf16 Q/K/V"):
+      attn_register._context_parallel_attention(
+        fp16,
+        torch.randn_like(fp16),
+        torch.randn_like(fp16),
+        None,
+        0.0,
+        False,
+        None,
+        False,
+        False,
+        None,
+        forward_op=_standard_forward_op,
+        backward_op=None,
+        _cp_config=quant_only,
+      )
+  finally:
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+                    reason="two CUDA devices are required")
+def test_ulysses_head_chunk_combinations_match_standard_ulysses_cp2():
+  mp.spawn(_combination_worker, args=(2, _free_port()), nprocs=2, join=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 4,
+                    reason="four CUDA devices are required")
+def test_ulysses_head_chunk_combinations_match_standard_ulysses_cp4():
+  mp.spawn(_combination_worker, args=(4, _free_port()), nprocs=4, join=True)

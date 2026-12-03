@@ -23,7 +23,8 @@ class _ContextParallelConfig:
   :param ulysses_async: Whether model-specific async Ulysses QKV-overlap patches are enabled.
   :param ulysses_head_chunk: Whether Generalize Async Ulysses with Head Chunk is enabled. It reuses
     the regular forward op and needs no model-specific async-QKV planner; mutually exclusive with
-    ulysses_async. FFPA + head chunk is recommended on PRO 5000 for the measured FLUX workloads.
+    ulysses_async, and combinable with ulysses_anything and quant_communicate_kwargs. FFPA + head
+    chunk is recommended on PRO 5000 for the measured FLUX workloads.
   :param ulysses_head_chunk_groups: Number of head groups in flight at once; 0 auto-selects from the
     backend, shape, batch, Ulysses degree, and device.
   :param extra_kwargs: Reserved extension storage for cache-dit specific runtime hints.
@@ -88,13 +89,8 @@ class _ContextParallelConfig:
     if self.ring_degree > 1:
       raise ValueError(
         "ulysses_head_chunk supports pure Ulysses attention only, but ring_degree > 1.")
-    if self.ulysses_anything:
-      raise ValueError("ulysses_head_chunk cannot be combined with ulysses_anything.")
     if self.ulysses_async:
       raise ValueError("ulysses_head_chunk and ulysses_async are mutually exclusive.")
-    if self.quant_communicate_kwargs:
-      raise ValueError("ulysses_head_chunk does not support quantized communication; leave "
-                       "quant_communicate_kwargs empty.")
     if self.ulysses_degree not in (2, 4):
       raise ValueError("ulysses_head_chunk supports CP2 and CP4 only, got ulysses_degree="
                        f"{self.ulysses_degree}.")

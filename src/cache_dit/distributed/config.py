@@ -146,8 +146,9 @@ class ParallelismConfig:
   #   calling the selected backend's regular forward op. It needs no model-specific async-QKV
   #   planner adaptation, and it is mutually exclusive with `ulysses_async`. FFPA + head chunk is
   #   recommended on PRO 5000: measured FLUX results beat native SDPA, FA2, and FlashInfer.
-  #   Requires pure Ulysses CP2/CP4 and fp16/bf16 communication tensors; also mutually exclusive
-  #   with `ulysses_anything`, `quant_communicate_kwargs`, ring and TP.
+  #   Requires pure Ulysses CP2/CP4 and fp16/bf16 communication tensors. It can be combined with
+  #   `ulysses_anything` (uneven local sequence lengths) and `quant_communicate_kwargs` (FP4/FP6/FP8
+  #   communication, bf16 inputs only), but not with ring or TP.
   ulysses_head_chunk: Optional[bool] = False
   # ulysses_head_chunk_groups: (`int`, *optional*):
   #   Number of head groups in flight at once. 0 auto-selects from the batch, shape, device,
@@ -322,11 +323,6 @@ class ParallelismConfig:
         f"ulysses_head_chunk supports CP2 and CP4 only, got ulysses_size={ulysses_size}.")
     if self.ulysses_async:
       raise ValueError("ulysses_head_chunk and ulysses_async are mutually exclusive.")
-    if self.ulysses_anything:
-      raise ValueError("ulysses_head_chunk cannot be combined with ulysses_anything.")
-    if self.quant_communicate_kwargs:
-      raise ValueError("ulysses_head_chunk does not support quantized communication; leave "
-                       "quant_communicate_kwargs empty.")
 
   def _maybe_flatten_deprecated_parallel_kwargs(self):
     # Flatten the parallel_kwargs into the top-level fields for backward compatibility.

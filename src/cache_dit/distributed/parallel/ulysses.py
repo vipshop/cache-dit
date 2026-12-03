@@ -6,7 +6,8 @@ import torch
 import torch.distributed as dist
 
 from ..communicate.head_chunk import _All2AllHeadChunkComm, _MAX_HEAD_GROUPS
-from ..communicate.primitives import _FusedAll2AllComm
+from ..communicate.primitives import _FusedAll2AllComm, _gather_size
+from ..quant_utils import normalize_quant_communicate_kwargs
 from .config import _ContextParallelConfig
 
 __all__ = [
@@ -373,10 +374,19 @@ class UlyssesAttentionHeadChunk(torch.autograd.Function):
     batch, seq_local, num_global_heads, head_dim = _validate_head_chunk_qkv(
       query, key, value, world_size)
     num_local_heads = num_global_heads // world_size
+    quant = normalize_quant_communicate_kwargs(getattr(_cp_config, "quant_communicate_kwargs", {}))
+    if quant.get("bits", 0) in (4, 6, 8) and query.dtype is not torch.bfloat16:
+      raise ValueError("ulysses_head_chunk quantized communication requires bf16 Q/K/V, got "
+                       f"{query.dtype}; the FP4/FP6/FP8 communication quantizer only accepts bf16.")
+    uneven = bool(getattr(_cp_config, "ulysses_anything", False))
+    sizes = _gather_size(seq_local, group) if uneven else None
+    # Uneven ranks disagree on S_LOCAL, so the auto-group heuristic must consume a rank-invariant
+    # proxy: the average local length, which equals S_LOCAL whenever the split is even.
+    schedule_seq = sum(sizes) // world_size if sizes else seq_local
     head_groups = _resolve_head_chunk_groups(
       int(getattr(_cp_config, "ulysses_head_chunk_groups", 0) or 0),
       num_local_heads=num_local_heads,
-      seq_local=seq_local,
+      seq_local=schedule_seq,
       world_size=world_size,
       device=query.device,
       batch=batch,
@@ -388,17 +398,20 @@ class UlyssesAttentionHeadChunk(torch.autograd.Function):
         torch.cuda.get_device_name(query.device),
         torch.cuda.get_device_properties(query.device).multi_processor_count,
         batch,
-        seq_local,
+        tuple(sizes) if sizes else seq_local,
         num_global_heads,
         head_dim,
         str(query.dtype),
         getattr(forward_op, "__name__", repr(forward_op)),
         world_size,
         head_groups,
+        quant.get("bits", 0),
+        quant.get("quant_type", ""),
+        quant.get("quantize_k", True),
       )
       _check_head_chunk_schedule(schedule, group)
 
-    comm = _All2AllHeadChunkComm(_cp_config, head_groups=head_groups)
+    comm = _All2AllHeadChunkComm(_cp_config, head_groups=head_groups, sizes=sizes)
     qkv_handles = comm.send_qkv(query, key, value)
     for chunk_id, qkv_handle in enumerate(qkv_handles):
       query_chunk, key_chunk, value_chunk = qkv_handle.wait()

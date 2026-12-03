@@ -847,10 +847,22 @@ def _all_to_all_single_qkv_fN_async(
 
 
 def _launch_fused_qkv_fN(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, group: dist.ProcessGroup,
-    uneven: bool, group_size: int, bits: int,
-    quantize_k: bool) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-  """Launch one fused QKV collective using per-tensor legacy widths and partition-major bytes."""
+  query: torch.Tensor,
+  key: torch.Tensor,
+  value: torch.Tensor,
+  group: dist.ProcessGroup,
+  uneven: bool,
+  group_size: int,
+  bits: int,
+  quantize_k: bool,
+  sizes: Optional[List[int]] = None
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+  """Launch one fused QKV collective using per-tensor legacy widths and partition-major bytes.
+
+  :param sizes: Optional per-rank local sequence lengths; when given it replaces the internal all-
+    gather so callers with a shared view of the split sizes skip a host-synchronizing collective per
+    head chunk.
+  """
   _, world_size = _get_rank_world_size(group)
   B, S_LOCAL, _, D = query.shape
   if key.shape[:2] != query.shape[:2] or value.shape[:2] != query.shape[:2]:
@@ -865,7 +877,10 @@ def _launch_fused_qkv_fN(
   k_heads = key.shape[2] // world_size
   v_heads = value.shape[2] // world_size
   input_split_sizes = [S_LOCAL] * world_size
-  output_split_sizes = _gather_size(S_LOCAL, group) if uneven else input_split_sizes
+  if sizes is not None:
+    output_split_sizes = list(sizes)
+  else:
+    output_split_sizes = _gather_size(S_LOCAL, group) if uneven else input_split_sizes
 
   # Preserve each tensor's legacy packed width and 16-byte chunk alignment. This matters for GQA
   # and BF16 K: Q/K/V widths need not match, and fused Q/V rows are never widened to BF16 K rows.
@@ -905,7 +920,7 @@ def _all_to_all_fused_qkv_fN_async(query: torch.Tensor, key: torch.Tensor, value
                                    group: dist.ProcessGroup, **kwargs) -> Callable:
   """Launch fused QKV communication with evenly split local sequence lengths."""
   return _launch_fused_qkv_fN(query, key, value, group, False, kwargs.get("group_size", 0),
-                              kwargs["bits"], kwargs.get("quantize_k", True))
+                              kwargs["bits"], kwargs.get("quantize_k", True), kwargs.get("sizes"))
 
 
 @torch.compiler.disable
@@ -913,7 +928,7 @@ def _all_to_all_fused_qkv_any_fN_async(query: torch.Tensor, key: torch.Tensor, v
                                        group: dist.ProcessGroup, **kwargs) -> Callable:
   """Launch fused QKV communication with uneven local sequence lengths."""
   return _launch_fused_qkv_fN(query, key, value, group, True, kwargs.get("group_size", 0),
-                              kwargs["bits"], kwargs.get("quantize_k", True))
+                              kwargs["bits"], kwargs.get("quantize_k", True), kwargs.get("sizes"))
 
 
 def _padded_last_dim(head_size: int, element_size: int) -> int:
@@ -1244,7 +1259,8 @@ def _all_to_all_single_any_o_fN_async(
   # S_LOCAL = input_split_sizes[rank]
 
   S_LOCAL = kwargs.get("Q_S_LOCAL")
-  input_split_sizes = _gather_size(S_LOCAL, group)
+  sizes = kwargs.get("sizes")
+  input_split_sizes = list(sizes) if sizes is not None else _gather_size(S_LOCAL, group)
   output_split_sizes = [S_LOCAL] * world_size
   min_width = _fN_row_min_width(D, group_size, 2, bits)
   packed_head_size = _fN_packed_row_width(input_split_sizes + output_split_sizes,
