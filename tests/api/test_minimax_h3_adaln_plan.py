@@ -8,6 +8,7 @@ rather than answered with the wrong table. Both are silent failures in a benchma
 
 import torch
 import torch.nn as nn
+from torch._dynamo.utils import counters
 
 from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from diffusers.models.transformers.transformer_minimax_h3_image import (
@@ -15,6 +16,7 @@ from diffusers.models.transformers.transformer_minimax_h3_image import (
   MiniMaxH3ImageAdaLayerNormModulation,
 )
 
+from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
 from cache_dit.offload.adaln_plan import (
   adaln_plan_tembeddings,
   install_adaln_plan_cache,
@@ -22,22 +24,31 @@ from cache_dit.offload.adaln_plan import (
 )
 
 
-class _TinyTransformer(nn.Module):
-  """Stand-in for the real transformer: two `adaln_proj` tables plus its timestep embedding."""
+class _TinyBlock(nn.Module):
+  """Minimal repeated block with an `adaln_proj` modulation table."""
 
   def __init__(self):
     super().__init__()
+    self.adaln_proj = MiniMaxH3ImageAdaLayerNormModulation(time_embed_dim=12, hidden_size=4)
+    self.proj = nn.Linear(4, 4, bias=False)
+
+  def forward(self, x: torch.Tensor, temb: torch.Tensor) -> torch.Tensor:
+    shift, scale = self.adaln_proj(temb)[:2]
+    return self.proj(x * (1.0 + scale[:1]) + shift[:1])
+
+
+class _TinyTransformer(nn.Module):
+  """Stand-in for the real transformer: repeated `adaln_proj` blocks plus timestep embedding."""
+
+  def __init__(self, num_blocks: int = 2):
+    super().__init__()
     self.time_proj = Timesteps(num_channels=8, flip_sin_to_cos=True, downscale_freq_shift=0)
     self.time_embedder = TimestepEmbedding(in_channels=8, time_embed_dim=16, out_dim=12)
-    self.blocks = nn.ModuleList([
-      nn.ModuleDict(
-        {"adaln_proj": MiniMaxH3ImageAdaLayerNormModulation(time_embed_dim=12, hidden_size=4)})
-      for _ in range(2)
-    ])
+    self.blocks = nn.ModuleList([_TinyBlock() for _ in range(num_blocks)])
 
 
 def _tables(transformer: _TinyTransformer) -> list[MiniMaxH3ImageAdaLayerNormModulation]:
-  return [block["adaln_proj"] for block in transformer.blocks]
+  return [block.adaln_proj for block in transformer.blocks]
 
 
 def test_plan_sets_cover_a_six_step_grid_and_its_edit_pairs():
@@ -121,3 +132,63 @@ def test_grid_matches_the_timesteps_the_scheduler_hands_to_the_transformer():
   assert len(planned) == len(scheduler.timesteps)
   for handed_to_the_transformer, planned_timestep in zip(scheduler.timesteps.tolist(), planned):
     assert float(handed_to_the_transformer) == planned_timestep
+
+
+class _SplitFirstBlockHook(ModelHook):
+  """Halve the sequence on block 0 so blocks 1..N compile against a smaller shape."""
+
+  def pre_forward(self, module, *args, **kwargs):
+    x, temb = args
+    return (x[:, :4], temb), kwargs
+
+
+def test_adaln_plan_cache_does_not_recompile_under_torch_compile(monkeypatch):
+  """Compiled repeated blocks with HookRegistry must not recompile on AdaLN cache hits.
+
+  Without `@torch.compiler.disable` on the patched `adaln_proj.forward`, block 0 graph-breaks on
+  `tobytes()` and populates `_TembKeyMemo`, then blocks 1..N inline the cache lookup and guard on
+  the shared `stats["hits"]` counter, recompiling every block on every step.
+  """
+  # Raise above the default 8 so an unpatched run keeps recompiling into round 1 instead of
+  # saturating during warmup and false-passing the steady-state check.
+  monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 64)
+  torch._dynamo.reset()
+  counters.clear()
+  try:
+    torch.manual_seed(0)
+    transformer = _TinyTransformer(num_blocks=4).eval()
+    HookRegistry.check_if_exists_or_initialize(transformer.blocks[0]).register_hook(
+      _SplitFirstBlockHook(), "cp0")
+    for block in transformer.blocks[1:]:
+      HookRegistry.check_if_exists_or_initialize(block).register_hook(ModelHook(), "cp")
+
+    timestep_sets = [[0.0], [0.25]]
+    x0 = torch.randn(1, 8, 4)
+
+    def _run(temb: torch.Tensor) -> torch.Tensor:
+      hidden = x0
+      for block in transformer.blocks:
+        hidden = block(hidden, temb)
+      return hidden
+
+    with torch.no_grad():
+      tembs = adaln_plan_tembeddings(transformer, timestep_sets)
+      expected = [_run(temb) for temb in tembs]
+
+      # Match CLI/Ray order: compile repeated blocks first, then patch adaln_proj.forward.
+      for block in transformer.blocks:
+        block.compile(backend="eager", dynamic=False)
+      install_adaln_plan_cache(transformer, tembs, compute_device="cpu", keep_weights_on="cpu")
+
+      # Warmup round compiles the block graphs; the steady-state round must not recompile.
+      for values, want in zip(timestep_sets, expected):
+        assert torch.equal(_run(adaln_plan_tembeddings(transformer, [values])[0]), want)
+      frames_after_warmup = counters["frames"]["total"]
+      graphs_after_warmup = counters["stats"]["unique_graphs"]
+
+      for values, want in zip(timestep_sets, expected):
+        assert torch.equal(_run(adaln_plan_tembeddings(transformer, [values])[0]), want)
+      assert counters["frames"]["total"] == frames_after_warmup
+      assert counters["stats"]["unique_graphs"] == graphs_after_warmup
+  finally:
+    torch._dynamo.reset()

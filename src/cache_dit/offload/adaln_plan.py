@@ -155,6 +155,9 @@ def install_adaln_plan_cache(
     original_forward = module.forward
     weight_device = module.linear.weight.device
 
+    # Keying on temb bytes and updating hit stats stay outside Dynamo so compiled blocks share
+    # one graph instead of guarding on the mutating counter.
+    @torch.compiler.disable
     def new_forward(temb, *args, **kwargs):
       key = key_memo(temb)
       plan = module_plans.get(key)
