@@ -4,6 +4,7 @@ import pytest
 import torch
 
 import cache_dit.distributed.communicate.primitives as primitives
+import cache_dit.distributed.parallel.context_parallel as cp_context
 from cache_dit.distributed.config import ParallelismConfig
 from cache_dit.distributed.parallel.config import _ContextParallelConfig
 
@@ -458,6 +459,12 @@ def test_all2all_comm_implicitly_initializes_metadata_from_first_qkv_send(monkey
     },
   ]
 
+  launch_calls.clear()
+  assert comm.send_k(torch.randn(2, 5, 4, 5), seq_split_sizes=[5, 4]).wait() == "k_impl"
+  assert comm.send_o(x, seq_split_sizes=[3, 2]).wait() == "o_impl"
+  assert comm._metadata == {"NUM_QO_HEAD": 4, "Q_S_LOCAL": 3}
+  assert [call["metadata"]["seq_split_sizes"] for call in launch_calls] == [[5, 4], [3, 2]]
+
 
 def test_all2all_comm_requires_metadata_before_output_send(monkeypatch):
   group = object()
@@ -472,3 +479,81 @@ def test_all2all_comm_requires_metadata_before_output_send(monkeypatch):
 
   with pytest.raises(ValueError, match=r"send_q\(\)/send_k\(\)/send_v\(\)"):
     comm.send_o(x)
+
+
+def test_gather_sizes_packs_extents_and_gather_size_delegates(monkeypatch):
+  group = object()
+  calls = []
+  rank_values = {
+    3: [[6, 5, 5], [5, 4, 4]],
+    1: [[6], [5]],
+  }
+
+  def _fake_all_gather(output_tensors, input_tensor, group=None):
+    calls.append((tuple(input_tensor.shape), input_tensor.tolist(), group))
+    for dst, values in zip(output_tensors, rank_values[input_tensor.numel()]):
+      dst.copy_(torch.tensor(values, dtype=torch.int64))
+
+  monkeypatch.setattr(primitives.dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(primitives.dist, "get_backend", lambda group=None: "cpu:gloo,cuda:nccl")
+  monkeypatch.setattr(primitives.dist, "all_gather", _fake_all_gather)
+
+  assert primitives._gather_sizes((6, 5, 5), group) == [[6, 5], [5, 4], [5, 4]]
+  assert primitives._gather_size(6, group) == [6, 5]
+  assert calls == [
+    ((3, ), [6, 5, 5], group),
+    ((1, ), [6], group),
+  ]
+
+
+def test_resolve_uaa_splits_caches_by_slot_and_invalidates_on_clear(monkeypatch):
+  group = object()
+  uaa_cache = [("shape_0", ), {}]
+  cp_config = SimpleNamespace(
+    _ulysses_mesh=_FakeMesh(group),
+    ulysses_anything=True,
+    _uaa_slot="transformer_blocks.*.attn",
+    _uaa_cache=uaa_cache,
+  )
+  gather_calls = []
+
+  def _fake_gather_sizes(sizes, gather_group):
+    gather_calls.append((tuple(sizes), gather_group))
+    return [[size, size - 1] for size in sizes]
+
+  monkeypatch.setattr(primitives, "_gather_sizes", _fake_gather_sizes)
+
+  comm = primitives._All2AllComm(cp_config)
+  q = torch.randn(1, 6, 4, 8)
+  k = torch.randn(1, 5, 4, 8)
+  v = torch.randn(1, 5, 4, 8)
+
+  expected = ([6, 5], [5, 4], [5, 4])
+  assert comm.resolve_uaa_splits(q, k, v) == expected
+  assert comm.resolve_uaa_splits(q, k, v) == expected
+  assert len(gather_calls) == 1
+
+  # Clearing the shared slot dict simulates lockstep invalidation on input shape change.
+  uaa_cache[1].clear()
+  assert comm.resolve_uaa_splits(q, k, v) == expected
+  assert len(gather_calls) == 2
+
+  # Without an active root-forward shape key, resolution stays uncached.
+  uaa_cache[0] = None
+  uaa_cache[1].clear()
+  assert comm.resolve_uaa_splits(q, k, v) == expected
+  assert comm.resolve_uaa_splits(q, k, v) == expected
+  assert len(gather_calls) == 4
+
+
+def test_uaa_primitives_preserve_compiler_disable_boundary():
+  for fn in (
+      primitives._All2AllComm.resolve_uaa_splits,
+      primitives._all_to_all_fused_qkv_any_fN_async,
+      primitives._all_to_all_single_any_qkv_async,
+      primitives._all_to_all_single_any_o_async,
+      primitives._all_to_all_single_any_qkv_fN_async,
+      primitives._all_to_all_single_any_o_fN_async,
+      cp_context._all_gather_anything,
+  ):
+    assert getattr(fn, "_torchdynamo_disable", False) is True, fn.__qualname__
