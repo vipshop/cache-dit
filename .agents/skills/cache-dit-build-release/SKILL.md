@@ -56,6 +56,10 @@ pip install cache-dit --extra-index-url https://vipshop.github.io/cache-dit/whl/
 ### 0. 预检
 
 ```bash
+git switch main                                 # 发布一律从 main 切，禁止 dev/feature 分支
+git pull --ff-only origin main
+git rev-parse --abbrev-ref HEAD                 # 必须是 main
+git rev-parse HEAD origin/main                  # 两者必须相同
 git status --porcelain -- src csrc tools setup.py pyproject.toml setup.cfg MANIFEST.in README.md LICENSE
 "${CUDA_HOME:-/usr/local/cuda}/bin/nvcc" --version | tail -2     # 需 CUDA 13.x（cu13 flavor 硬性要求）
 for e in py311 py312 py313 py314; do \
@@ -67,7 +71,8 @@ gh release view "v${V}" --repo vipshop/cache-dit                 # 期望 not fo
 gh release view "v${V}+cu13" --repo vipshop/cache-dit            # 期望 not found
 ```
 
-- 第一条输出必须为空：full 档只从已提交源构建。确有需要可 `CACHE_DIT_RELEASE_ALLOW_UNCOMMITTED=1` 绕过（会告警，产物不对应任何 commit）。
+- **发布一律从 `main` 分支切**：先 `git switch main` 并 `git pull --ff-only origin main`；当前分支必须是 `main`，且 `HEAD` 与 `origin/main` 相同。禁止从 `dev` / feature / 临时 worktree 分支发版。`v<V>` 与 `v<V>+cu13` 都必须落在这个 `main` 提交上。
+- `git status` 输出必须为空：full 档只从已提交源构建。确有需要可 `CACHE_DIT_RELEASE_ALLOW_UNCOMMITTED=1` 绕过（会告警，产物不对应任何 commit）。
 - PyPI 版本不可覆盖：确认 `cache-dit` 上没有 V（`curl -s https://pypi.org/pypi/cache-dit/json`）。
 - py311–py314 提供发布用的 CPython 集合（Python 3.10 已不再支持，torch 后续版本也不再提供），缺哪个就少一个 wheel；发布集合以实际 env 为准。本机 4 个 env 均已存在（`conda env list`）。
 - gh-pages worktree：仓库常备 `.tmp/gh-pages`（`git worktree list` 可见），直接复用；不存在则 `git worktree add .tmp/gh-pages gh-pages`。
@@ -178,6 +183,7 @@ CACHE_DIT_SITE_URL=https://deftruth.github.io CACHE_DIT_INDEX_PREFIX=cache-dit \
 | 约束 | 原因 |
 |---|---|
 | CUDA wheel 必须带 `+cu13` local 段，纯包必须不带 | PyPI 拒收 local 版本；local 段是 pip 区分两种构建的唯一依据 |
+| 发布必须从 `main` 分支切 | `dev` / feature / 临时 worktree 上的提交可能未合入 `main`；两个通道的 tag 必须落在同一个 `main` 提交上 |
 | full 档只从已提交源构建 | 产物必须对得上某个 commit |
 | mini 档（`.devN`、单 env、单 arch）永不发布 | 只验证流水线；`publish_index.sh` 拒收 `.dev` 与缺 `+cu13` 的 wheel |
 | cu13 flavor 必须 `CACHE_DIT_BUILD_CUDA=1` 且 `CACHE_DIT_CUDA_BUILD_MODE=ALL`，nvcc ≥ 13.0 | setup.py `_validate_release_configuration()` 校验开关与 mode，nvcc 门限由 `_require_min_cuda_for_cu13_release()` 校验 |
