@@ -12,7 +12,7 @@ from ...distributed.parallel import (
   _normalize_parallel_config,
   RingAttention,
   UlyssesAttention,
-  UlyssesAttentionA2A,
+  UlyssesAttentionHeadChunk,
   USPAttention,
 )
 
@@ -358,8 +358,8 @@ def _context_parallel_attention(
       _cp_config,
     )
   elif _cp_config.ulysses_degree > 1:
-    if getattr(_cp_config, "ulysses_a2a", False):
-      return UlyssesAttentionA2A.apply(
+    if getattr(_cp_config, "ulysses_head_chunk", False):
+      return UlyssesAttentionHeadChunk.apply(
         query,
         key,
         value,

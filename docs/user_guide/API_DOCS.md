@@ -126,7 +126,7 @@ This function seamlessly integrates with both standard diffusion pipelines and c
     - <span style="color:#c77dff;">ring_size</span>: (`int`, *optional*, defaults to None):  
         The size of ring for ring parallelism. If ring_size is not None, enable ring attention.
     This setting is only valid when backend is `CACHE_DIT`.
-    - <span style="color:#c77dff;">ulysses_a2a</span>: (`bool`, *optional*, defaults to `False`):
+    - <span style="color:#c77dff;">ulysses_head_chunk</span>: (`bool`, *optional*, defaults to `False`):
         Generalize Async Ulysses with Head Chunk. It pipelines QKVO all-to-all per head group
         while calling the selected backend's regular attention forward op. Unlike model-specific
         async Ulysses QKV overlap, it needs no per-model planner or method-wrapper adaptation, and
@@ -139,8 +139,8 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         communication tensors, and dense MHA. Each backend retains its own hardware, dtype,
         head-dim, and sequence constraints. Mutually exclusive with `ring_size > 1`,
         `ulysses_async`, `ulysses_anything`, `quant_communicate_kwargs`, and `tp_size > 1`. See
-        [Generalize Async Ulysses with Head Chunk](CONTEXT_PARALLEL.md#ulysses-a2a).
-    - <span style="color:#c77dff;">ulysses_a2a_head_groups</span>: (`int`, *optional*, defaults to 0):
+        [Generalize Async Ulysses with Head Chunk](CONTEXT_PARALLEL.md#ulysses-head-chunk).
+    - <span style="color:#c77dff;">ulysses_head_chunk_groups</span>: (`int`, *optional*, defaults to 0):
         Number of head groups in flight at once, `1 <= G <= 4`; it must divide the local head count.
         0 auto-selects `G` from the local head count, batch, global sequence length, Ulysses degree,
         device SM count, and regular forward op. On PRO 5000 with B1, CP4, and more than 4096 global

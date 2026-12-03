@@ -82,7 +82,7 @@ configurations outperformed native SDPA, FA2, and FlashInfer. For FFPA BF16 CP2,
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate \
   black-forest-labs/FLUX.1-dev \
-  --parallel-config 'ulysses=4,ulysses_a2a=true' \
+  --parallel-config 'ulysses=4,ulysses_head_chunk=true' \
   --attn-config 'ffpa' \
   --compile-config 'transformer' \
   --sampling-config 'height=1024,width=1024,steps=28,seed=0' \

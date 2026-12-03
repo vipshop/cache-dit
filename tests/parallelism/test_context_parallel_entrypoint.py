@@ -108,8 +108,8 @@ def test_parallelize_controlnet_cp_uses_custom_cp_plan(monkeypatch):
   cp_plan = {"": {"hidden_states": object()}}
   parallelism_config = ParallelismConfig(
     ulysses_size=2,
-    ulysses_a2a=True,
-    ulysses_a2a_head_groups=2,
+    ulysses_head_chunk=True,
+    ulysses_head_chunk_groups=2,
     cp_plan=cp_plan,
   )
   calls = []
@@ -129,7 +129,7 @@ def test_parallelize_controlnet_cp_uses_custom_cp_plan(monkeypatch):
   assert result is controlnet
   assert len(calls) == 1
   assert calls[0][0] == "enable"
-  assert (calls[0][1].ulysses_a2a, calls[0][1].ulysses_a2a_head_groups) == (True, 2)
+  assert (calls[0][1].ulysses_head_chunk, calls[0][1].ulysses_head_chunk_groups) == (True, 2)
   assert calls[0][2] is cp_plan
 
 

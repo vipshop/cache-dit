@@ -1,4 +1,4 @@
-"""Coverage for `ulysses_a2a`: config gates, dispatch, and the head-group QKVO pipeline.
+"""Coverage for `ulysses_head_chunk`: config gates, dispatch, and the head-group QKVO pipeline.
 
 The multi-rank cases compare the head-chunk path against the standard Ulysses path with a reference
 attention op, so the packing/merge contract is verified bitwise without depending on a specific
@@ -19,10 +19,10 @@ from cache_dit.config_specs import resolve_parallel_params
 from cache_dit.distributed.config import ParallelismConfig
 from cache_dit.distributed.parallel.config import _ContextParallelConfig
 from cache_dit.distributed.parallel.diffusers_bridge import _normalize_parallel_config
-from cache_dit.distributed.parallel.ulysses_a2a import (
+from cache_dit.distributed.parallel.ulysses import (
   _FFPA_FORWARD_OP_NAME,
-  _auto_a2a_head_groups,
-  _resolve_a2a_head_groups,
+  _auto_head_chunk_groups,
+  _resolve_head_chunk_groups,
 )
 from cache_dit.launch_config import LaunchConfig, load_launch_config
 
@@ -39,52 +39,52 @@ def _free_port() -> int:
   ({
     "ulysses_size": 2,
     "ring_size": 2,
-    "ulysses_a2a": True
+    "ulysses_head_chunk": True
   }, "pure Ulysses"),
   ({
     "ulysses_size": 2,
-    "ulysses_a2a": True,
+    "ulysses_head_chunk": True,
     "ulysses_async": True
   }, "mutually exclusive"),
   ({
     "ulysses_size": 2,
-    "ulysses_a2a": True,
+    "ulysses_head_chunk": True,
     "ulysses_anything": True
   }, "ulysses_anything"),
   ({
     "ulysses_size": 2,
-    "ulysses_a2a": True,
+    "ulysses_head_chunk": True,
     "quant_communicate_kwargs": {
       "bits": 8
     }
   }, "quantized communication"),
   ({
     "ulysses_size": 8,
-    "ulysses_a2a": True
+    "ulysses_head_chunk": True
   }, "CP2 and CP4"),
   ({
     "ulysses_size": 3,
-    "ulysses_a2a": True
+    "ulysses_head_chunk": True
   }, "CP2 and CP4"),
   ({
     "ulysses_size": 1,
     "ring_size": 2,
-    "ulysses_a2a_head_groups": 2
-  }, "requires ulysses_a2a=True"),
+    "ulysses_head_chunk_groups": 2
+  }, "requires ulysses_head_chunk=True"),
   ({
     "ulysses_size": 2,
-    "ulysses_a2a": True,
-    "ulysses_a2a_head_groups": -1
+    "ulysses_head_chunk": True,
+    "ulysses_head_chunk_groups": -1
   }, "must be >= 0"),
 ])
-def test_parallelism_config_rejects_incompatible_ulysses_a2a(kwargs, message):
+def test_parallelism_config_rejects_incompatible_ulysses_head_chunk(kwargs, message):
   with pytest.raises(ValueError, match=message):
     ParallelismConfig(**kwargs)
 
 
-def test_parallelism_config_rejects_ulysses_a2a_with_tensor_parallelism():
+def test_parallelism_config_rejects_ulysses_head_chunk_with_tensor_parallelism():
   with pytest.raises(ValueError, match="tensor parallelism"):
-    ParallelismConfig(ulysses_size=2, tp_size=2, ulysses_a2a=True)
+    ParallelismConfig(ulysses_size=2, tp_size=2, ulysses_head_chunk=True)
 
 
 @pytest.mark.parametrize(
@@ -93,47 +93,47 @@ def test_parallelism_config_rejects_ulysses_a2a_with_tensor_parallelism():
     ({
       "ulysses_degree": 2,
       "ring_degree": 2,
-      "ulysses_a2a": True
+      "ulysses_head_chunk": True
     }, "pure Ulysses"),
     ({
       "ulysses_degree": 2,
-      "ulysses_a2a": True,
+      "ulysses_head_chunk": True,
       "ulysses_async": True
     }, "mutually exclusive"),
     ({
       "ulysses_degree": 2,
-      "ulysses_a2a": True,
+      "ulysses_head_chunk": True,
       "ulysses_anything": True
     }, "ulysses_anything"),
     ({
       "ulysses_degree": 2,
-      "ulysses_a2a": True,
+      "ulysses_head_chunk": True,
       "quant_communicate_kwargs": {
         "bits": 6
       }
     }, "quantized communication"),
     ({
       "ulysses_degree": 8,
-      "ulysses_a2a": True
+      "ulysses_head_chunk": True
     }, "CP2 and CP4"),
     ({
       "ulysses_degree": 3,
-      "ulysses_a2a": True
+      "ulysses_head_chunk": True
     }, "CP2 and CP4"),
     ({
       "ulysses_degree": 2,
-      "ulysses_a2a_head_groups": 4
-    }, "requires ulysses_a2a=True"),
+      "ulysses_head_chunk_groups": 4
+    }, "requires ulysses_head_chunk=True"),
   ],
 )
-def test_context_parallel_config_rejects_incompatible_ulysses_a2a(kwargs, message):
+def test_context_parallel_config_rejects_incompatible_ulysses_head_chunk(kwargs, message):
   with pytest.raises(ValueError, match=message):
     _ContextParallelConfig(**kwargs)
 
 
-def test_context_parallel_config_keeps_ulysses_a2a_defaults_off():
+def test_context_parallel_config_keeps_ulysses_head_chunk_defaults_off():
   config = _ContextParallelConfig(ulysses_degree=2)
-  assert (config.ulysses_a2a, config.ulysses_a2a_head_groups) == (False, 0)
+  assert (config.ulysses_head_chunk, config.ulysses_head_chunk_groups) == (False, 0)
 
 
 @pytest.mark.parametrize(
@@ -160,28 +160,28 @@ def test_context_parallel_config_keeps_ulysses_a2a_defaults_off():
     (8, 1920, 2, 188, 2),
   ])
 def test_auto_head_groups(num_local_heads, seq_local, world_size, sm_count, expected):
-  assert _auto_a2a_head_groups(num_local_heads, seq_local, world_size, sm_count) == expected
+  assert _auto_head_chunk_groups(num_local_heads, seq_local, world_size, sm_count) == expected
 
 
 def test_resolve_head_groups_honors_manual_value_and_rejects_bad_values():
-  resolved = _resolve_a2a_head_groups(2,
-                                      num_local_heads=8,
-                                      seq_local=256,
-                                      world_size=2,
-                                      device=torch.device("cpu"))
+  resolved = _resolve_head_chunk_groups(2,
+                                        num_local_heads=8,
+                                        seq_local=256,
+                                        world_size=2,
+                                        device=torch.device("cpu"))
   assert resolved == 2
   with pytest.raises(ValueError, match=r"must be in \[1, 4\]"):
-    _resolve_a2a_head_groups(9,
-                             num_local_heads=8,
-                             seq_local=256,
-                             world_size=2,
-                             device=torch.device("cpu"))
+    _resolve_head_chunk_groups(9,
+                               num_local_heads=8,
+                               seq_local=256,
+                               world_size=2,
+                               device=torch.device("cpu"))
   with pytest.raises(ValueError, match="must divide the 8 local heads"):
-    _resolve_a2a_head_groups(3,
-                             num_local_heads=8,
-                             seq_local=256,
-                             world_size=2,
-                             device=torch.device("cpu"))
+    _resolve_head_chunk_groups(3,
+                               num_local_heads=8,
+                               seq_local=256,
+                               world_size=2,
+                               device=torch.device("cpu"))
 
 
 def test_auto_cp4_large_sequence_is_conservative_for_non_ffpa(monkeypatch):
@@ -190,35 +190,37 @@ def test_auto_cp4_large_sequence_is_conservative_for_non_ffpa(monkeypatch):
   common = dict(num_local_heads=6, seq_local=1152, world_size=4, device=torch.device("cpu"))
   for name in ("_native_attention_forward_op", "_flash_attention_forward_op",
                "_flashinfer_attention_forward_op"):
-    assert _resolve_a2a_head_groups(0, forward_op_name=name, **common) == 1
-    assert _resolve_a2a_head_groups(3, forward_op_name=name, **common) == 3
+    assert _resolve_head_chunk_groups(0, forward_op_name=name, **common) == 1
+    assert _resolve_head_chunk_groups(3, forward_op_name=name, **common) == 3
 
   ffpa_name = ffpa_backend._make_ffpa_forward_op(SimpleNamespace(), True).__name__
   assert ffpa_name == _FFPA_FORWARD_OP_NAME
-  assert _resolve_a2a_head_groups(0, forward_op_name=ffpa_name, **common) == 3
-  assert _resolve_a2a_head_groups(0, **common) == 3
-  assert _resolve_a2a_head_groups(0,
-                                  forward_op_name="_flash_attention_forward_op",
-                                  **common,
-                                  batch=2) == 3
+  assert _resolve_head_chunk_groups(0, forward_op_name=ffpa_name, **common) == 3
+  assert _resolve_head_chunk_groups(0, **common) == 3
+  assert _resolve_head_chunk_groups(0,
+                                    forward_op_name="_flash_attention_forward_op",
+                                    **common,
+                                    batch=2) == 3
   cp2 = dict(common, num_local_heads=12, seq_local=2304, world_size=2)
-  assert _resolve_a2a_head_groups(0, forward_op_name="_flash_attention_forward_op", **cp2) == 3
+  assert _resolve_head_chunk_groups(0, forward_op_name="_flash_attention_forward_op", **cp2) == 3
   boundary = dict(common, seq_local=1024)
-  assert _resolve_a2a_head_groups(0, forward_op_name="_flash_attention_forward_op", **boundary) == 2
+  assert _resolve_head_chunk_groups(0, forward_op_name="_flash_attention_forward_op",
+                                    **boundary) == 2
   boundary["seq_local"] = 1025
-  assert _resolve_a2a_head_groups(0, forward_op_name="_flash_attention_forward_op", **boundary) == 1
+  assert _resolve_head_chunk_groups(0, forward_op_name="_flash_attention_forward_op",
+                                    **boundary) == 1
   properties.name = "Other CUDA GPU"
-  assert _resolve_a2a_head_groups(0, forward_op_name="_flash_attention_forward_op", **common) == 3
+  assert _resolve_head_chunk_groups(0, forward_op_name="_flash_attention_forward_op", **common) == 3
 
 
-class _FakeUlyssesAttentionA2A:
+class _FakeUlyssesAttentionHeadChunk:
 
   calls = []
 
   @classmethod
   def apply(cls, *args):
     cls.calls.append(args)
-    return "ulysses_a2a"
+    return "ulysses_head_chunk"
 
 
 class _FakeUlyssesAttention:
@@ -232,9 +234,9 @@ class _FakeUlyssesAttention:
 
 
 def _dispatch(monkeypatch, cp_config):
-  monkeypatch.setattr(attn_register, "UlyssesAttentionA2A", _FakeUlyssesAttentionA2A)
+  monkeypatch.setattr(attn_register, "UlyssesAttentionHeadChunk", _FakeUlyssesAttentionHeadChunk)
   monkeypatch.setattr(attn_register, "UlyssesAttention", _FakeUlyssesAttention)
-  _FakeUlyssesAttentionA2A.calls = []
+  _FakeUlyssesAttentionHeadChunk.calls = []
   _FakeUlyssesAttention.calls = []
   query = torch.empty(1, 4, 8, 32)
   return attn_register._context_parallel_attention(
@@ -255,9 +257,9 @@ def _dispatch(monkeypatch, cp_config):
 
 
 def test_register_dispatches_pure_ulysses_to_the_a2a_path(monkeypatch):
-  result = _dispatch(monkeypatch, _ContextParallelConfig(ulysses_degree=2, ulysses_a2a=True))
-  assert result == "ulysses_a2a"
-  assert len(_FakeUlyssesAttentionA2A.calls) == 1
+  result = _dispatch(monkeypatch, _ContextParallelConfig(ulysses_degree=2, ulysses_head_chunk=True))
+  assert result == "ulysses_head_chunk"
+  assert len(_FakeUlyssesAttentionHeadChunk.calls) == 1
   assert _FakeUlyssesAttention.calls == []
 
 
@@ -265,14 +267,14 @@ def test_register_keeps_the_standard_ulysses_path_by_default(monkeypatch):
   result = _dispatch(monkeypatch, _ContextParallelConfig(ulysses_degree=2))
   assert result == "ulysses"
   assert len(_FakeUlyssesAttention.calls) == 1
-  assert _FakeUlyssesAttentionA2A.calls == []
+  assert _FakeUlyssesAttentionHeadChunk.calls == []
 
 
 def _cpu_a2a_config(head_groups: int = 0) -> _ContextParallelConfig:
   return _ContextParallelConfig(
     ulysses_degree=2,
-    ulysses_a2a=True,
-    ulysses_a2a_head_groups=head_groups,
+    ulysses_head_chunk=True,
+    ulysses_head_chunk_groups=head_groups,
   )
 
 
@@ -296,7 +298,7 @@ def _cpu_a2a_config(head_groups: int = 0) -> _ContextParallelConfig:
     "cp_gqa_strategy": "replicate_kv_sequence"
   }, "CP GQA strategies"),
 ])
-def test_ulysses_a2a_rejects_unsupported_attention_options(kwargs, message):
+def test_ulysses_head_chunk_rejects_unsupported_attention_options(kwargs, message):
   options = {
     "attn_mask": None,
     "dropout_p": 0.0,
@@ -308,7 +310,7 @@ def test_ulysses_a2a_rejects_unsupported_attention_options(kwargs, message):
   options.update(kwargs)
   tensor = torch.empty(1, _QUERY_TILE, 8, 32, dtype=torch.bfloat16)
   with pytest.raises(ValueError, match=message):
-    attn_register.UlyssesAttentionA2A.apply(
+    attn_register.UlyssesAttentionHeadChunk.apply(
       tensor,
       tensor,
       tensor,
@@ -325,11 +327,11 @@ def test_ulysses_a2a_rejects_unsupported_attention_options(kwargs, message):
     )
 
 
-def test_ulysses_a2a_rejects_cuda_graph_capture(monkeypatch):
+def test_ulysses_head_chunk_rejects_cuda_graph_capture(monkeypatch):
   monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
   tensor = torch.empty(1, _QUERY_TILE, 8, 32, dtype=torch.bfloat16)
   with pytest.raises(RuntimeError, match="CUDA Graph capture"):
-    attn_register.UlyssesAttentionA2A.apply(
+    attn_register.UlyssesAttentionHeadChunk.apply(
       tensor,
       tensor,
       tensor,
@@ -351,58 +353,58 @@ def test_ffpa_forward_op_has_no_special_head_group_capability():
   assert not hasattr(forward_op, "_a2a_head_group_op")
 
 
-def test_cli_resolves_the_ulysses_a2a_keys():
+def test_cli_resolves_the_ulysses_head_chunk_keys():
   _, _, fields = resolve_parallel_params({
     "ulysses": "2",
-    "ulysses_a2a": "true",
-    "ulysses_a2a_head_groups": "4",
+    "ulysses_head_chunk": "true",
+    "ulysses_head_chunk_groups": "4",
   })
-  assert fields["ulysses_a2a"] is True
-  assert fields["ulysses_a2a_head_groups"] == 4
+  assert fields["ulysses_head_chunk"] is True
+  assert fields["ulysses_head_chunk_groups"] == 4
   _, _, defaults = resolve_parallel_params({"ulysses": "2"})
-  assert defaults.get("ulysses_a2a", False) is False
-  assert defaults.get("ulysses_a2a_head_groups", 0) == 0
+  assert defaults.get("ulysses_head_chunk", False) is False
+  assert defaults.get("ulysses_head_chunk_groups", 0) == 0
 
 
 def test_cli_rejects_a_negative_head_group_count():
   with pytest.raises(ValueError, match="expects an integer >= 0"):
-    resolve_parallel_params({"ulysses": "2", "ulysses_a2a_head_groups": "-2"})
+    resolve_parallel_params({"ulysses": "2", "ulysses_head_chunk_groups": "-2"})
 
 
-def test_launch_config_forwards_the_ulysses_a2a_fields():
+def test_launch_config_forwards_the_ulysses_head_chunk_fields():
   launch = load_launch_config({
     "parallel": {
       "ulysses": 2,
-      "ulysses_a2a": True,
-      "ulysses_a2a_head_groups": 2,
+      "ulysses_head_chunk": True,
+      "ulysses_head_chunk_groups": 2,
     },
   })
   assert isinstance(launch, LaunchConfig)
   config = launch._parallelism_config()
-  assert (config.ulysses_a2a, config.ulysses_a2a_head_groups) == (True, 2)
-  assert "UA2A_G2" in config.strify()
+  assert (config.ulysses_head_chunk, config.ulysses_head_chunk_groups) == (True, 2)
+  assert "UHC_G2" in config.strify()
 
 
-def test_diffusers_bridge_carries_the_ulysses_a2a_fields():
+def test_diffusers_bridge_carries_the_ulysses_head_chunk_fields():
   source = SimpleNamespace(ring_degree=1,
                            ulysses_degree=2,
-                           ulysses_a2a=True,
-                           ulysses_a2a_head_groups=2)
+                           ulysses_head_chunk=True,
+                           ulysses_head_chunk_groups=2)
   config = _normalize_parallel_config(source)
-  assert (config.ulysses_a2a, config.ulysses_a2a_head_groups) == (True, 2)
+  assert (config.ulysses_head_chunk, config.ulysses_head_chunk_groups) == (True, 2)
 
 
-def test_diffusers_bridge_defaults_ulysses_a2a_off():
+def test_diffusers_bridge_defaults_ulysses_head_chunk_off():
   config = _normalize_parallel_config(SimpleNamespace(ring_degree=1, ulysses_degree=2))
-  assert (config.ulysses_a2a, config.ulysses_a2a_head_groups) == (False, 0)
+  assert (config.ulysses_head_chunk, config.ulysses_head_chunk_groups) == (False, 0)
 
 
 def test_strify_marks_the_a2a_path():
-  assert ParallelismConfig(ulysses_size=2, ulysses_a2a=True).strify() == "Ulysses2_UA2A"
-  details = ParallelismConfig(ulysses_size=4, ulysses_a2a=True,
-                              ulysses_a2a_head_groups=3).strify(True)
-  assert "ulysses_a2a=True" in details
-  assert "ulysses_a2a_head_groups=3" in details
+  assert ParallelismConfig(ulysses_size=2, ulysses_head_chunk=True).strify() == "Ulysses2_UHC"
+  details = ParallelismConfig(ulysses_size=4, ulysses_head_chunk=True,
+                              ulysses_head_chunk_groups=3).strify(True)
+  assert "ulysses_head_chunk=True" in details
+  assert "ulysses_head_chunk_groups=3" in details
 
 
 def _reference_attention(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
@@ -519,8 +521,8 @@ def _worker(rank: int, world_size: int, port: int) -> None:
     for global_heads, seq_local, head_groups, batch, head_dim in cases:
       a2a_config = _ContextParallelConfig(
         ulysses_degree=world_size,
-        ulysses_a2a=True,
-        ulysses_a2a_head_groups=head_groups,
+        ulysses_head_chunk=True,
+        ulysses_head_chunk_groups=head_groups,
       )
       a2a_config.setup(rank, world_size, torch.device("cuda", rank), mesh)
       query = torch.randn((batch, seq_local, global_heads, head_dim),
@@ -564,7 +566,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
           backward_op=None,
           _cp_config=a2a_config,
         )
-      resolved_head_groups = _resolve_a2a_head_groups(
+      resolved_head_groups = _resolve_head_chunk_groups(
         head_groups,
         num_local_heads=global_heads // world_size,
         seq_local=seq_local,
@@ -606,8 +608,8 @@ def _worker(rank: int, world_size: int, port: int) -> None:
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
       stream_config = _ContextParallelConfig(ulysses_degree=world_size,
-                                             ulysses_a2a=True,
-                                             ulysses_a2a_head_groups=2)
+                                             ulysses_head_chunk=True,
+                                             ulysses_head_chunk_groups=2)
       stream_config.setup(rank, world_size, torch.device("cuda", rank), mesh)
       actual = attn_register._context_parallel_attention(
         query,
@@ -632,13 +634,13 @@ def _worker(rank: int, world_size: int, port: int) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2,
                     reason="two CUDA devices are required")
-def test_ulysses_a2a_matches_standard_ulysses_bitwise():
+def test_ulysses_head_chunk_matches_standard_ulysses_bitwise():
   mp.spawn(_worker, args=(2, _free_port()), nprocs=2, join=True)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 4,
                     reason="four CUDA devices are required")
-def test_ulysses_a2a_matches_standard_ulysses_bitwise_cp4():
+def test_ulysses_head_chunk_matches_standard_ulysses_bitwise_cp4():
   mp.spawn(_worker, args=(4, _free_port()), nprocs=4, join=True)
 
 
@@ -673,8 +675,8 @@ def _ffpa_worker(rank: int, world_size: int, port: int, backend_name: str) -> No
           for head_groups in (0, 2, 4):
             config = _ContextParallelConfig(
               ulysses_degree=world_size,
-              ulysses_a2a=True,
-              ulysses_a2a_head_groups=head_groups,
+              ulysses_head_chunk=True,
+              ulysses_head_chunk_groups=head_groups,
             )
             config.setup(rank, world_size, torch.device("cuda", rank), mesh)
             actual = backend_fn(query, key, value, _cp_config=config)
@@ -687,8 +689,8 @@ def _ffpa_worker(rank: int, world_size: int, port: int, backend_name: str) -> No
       key, value = torch.randn_like(query), torch.randn_like(query)
       expected = backend_fn(query, key, value, _cp_config=standard)
       config = _ContextParallelConfig(ulysses_degree=world_size,
-                                      ulysses_a2a=True,
-                                      ulysses_a2a_head_groups=3)
+                                      ulysses_head_chunk=True,
+                                      ulysses_head_chunk_groups=3)
       config.setup(rank, world_size, torch.device("cuda", rank), mesh)
       actual = backend_fn(query, key, value, _cp_config=config)
       assert torch.equal(actual, expected)

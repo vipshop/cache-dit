@@ -362,8 +362,8 @@ PARALLEL_PARAM_SPECS: Dict[str, Caster] = {
   "local_weight_shards": _as_bool,
   "ulysses_anything": _as_bool,
   "ulysses_async": _as_bool,
-  "ulysses_a2a": _as_bool,
-  "ulysses_a2a_head_groups": _non_negative_count,
+  "ulysses_head_chunk": _as_bool,
+  "ulysses_head_chunk_groups": _non_negative_count,
   "ring_rotate_method": _one_of(("allgather", "p2p")),
   "ring_convert_to_fp32": _as_bool,
 }

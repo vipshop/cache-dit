@@ -10,7 +10,7 @@ import torch.multiprocessing as mp
 from cache_dit.attention.backends import native as native_backend
 from cache_dit.distributed.communicate import head_chunk
 from cache_dit.distributed.parallel.config import _ContextParallelConfig
-from cache_dit.distributed.parallel.ulysses_a2a import _resolve_a2a_head_groups
+from cache_dit.distributed.parallel.ulysses import _resolve_head_chunk_groups
 
 
 def _free_port() -> int:
@@ -59,13 +59,13 @@ def _worker(rank: int, world_size: int, port: int) -> None:
                          expected_repeat), "native standard A/A floor must be deterministic"
       for head_groups in (0, 2, 4):
         config = _ContextParallelConfig(ulysses_degree=world_size,
-                                        ulysses_a2a=True,
-                                        ulysses_a2a_head_groups=head_groups)
+                                        ulysses_head_chunk=True,
+                                        ulysses_head_chunk_groups=head_groups)
         config.setup(rank, world_size, torch.device("cuda", rank), mesh)
         sdpa_calls.clear()
         output_contiguity.clear()
         actual = native_backend._native_attention(query, key, value, _cp_config=config)
-        resolved_head_groups = _resolve_a2a_head_groups(
+        resolved_head_groups = _resolve_head_chunk_groups(
           head_groups,
           num_local_heads=16 // world_size,
           seq_local=seq_local,

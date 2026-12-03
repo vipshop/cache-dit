@@ -70,13 +70,14 @@ cache_dit.enable_cache(
 This adapter calls `single_prefill_with_kv_cache(..., backend="fa2")`; it does not use FlashInfer's
 native SM120 FP8 FMHA. The current contract is forward-only B1 dense non-causal MHA with fp16/bf16
 CUDA inputs, no attention mask, dropout, GQA, or LSE. Pure Ulysses is supported with both standard
-and `ulysses_a2a` head-chunk communication; Ring, USP, and CP-GQA are rejected. Unsupported calls or
-an unavailable/broken installation raise an error rather than falling back to another backend.
+and head-chunk communication (`ulysses_head_chunk`); Ring, USP, and CP-GQA are rejected. Unsupported
+calls or an unavailable/broken installation raise an error rather than falling back to another
+backend.
 
 ## Generalize Async Ulysses with Head Chunk
 
 For PRO 5000 FLUX workloads, prefer **FFPA + head chunk** (`--attn-config ffpa` with
-`--parallel-config 'ulysses=2,ulysses_a2a=true'` or the CP4 equivalent). It needs no model-specific
+`--parallel-config 'ulysses=2,ulysses_head_chunk=true'` or the CP4 equivalent). It needs no model-specific
 async-QKV planner adaptation and is mutually exclusive with `ulysses_async`. In the measured
 28-step transformer-compile runs, FFPA BF16 achieved `1.0150x/1.0771x` on CP2/CP4, FFPA FP8 reached
 `1.0545x` on CP2, and FFPA FP4 reached `1.0533x`; these were better than native SDPA, FA2, and the

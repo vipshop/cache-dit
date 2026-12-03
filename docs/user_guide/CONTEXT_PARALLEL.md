@@ -166,13 +166,13 @@ On PCIe-only multi-socket machines, cache-dit emits a one-time warning when a CP
 |<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C0_Q0_NONE_Ulysses2.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C0_Q0_NONE_Ulysses2_ulysses_float8.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C1_Q0_NONE_Ulysses2.png" width=222px>|<img src="https://github.com/vipshop/cache-dit/raw/main/assets/parallelism/flux.1024x1024.C1_Q0_NONE_Ulysses2_ulysses_float8.png" width=222px>|
 
 
-## Generalize Async Ulysses with Head Chunk: `ulysses_a2a`
+## Generalize Async Ulysses with Head Chunk: `ulysses_head_chunk`
 
-<div id="ulysses-a2a"></div>
+<div id="ulysses-head-chunk"></div>
 
 Standard Ulysses posts Q/K/V all-to-all collectives over the whole local head set and only then
 starts attention, so communication and attention do not overlap. With
-<span style="color:#c77dff;">ulysses_a2a</span>, cache-dit generalizes async Ulysses by splitting the
+<span style="color:#c77dff;">ulysses_head_chunk</span>, cache-dit generalizes async Ulysses by splitting the
 local heads into `G` chunks. `_All2AllHeadChunkComm` packs and posts one fused QKV collective per
 chunk, then each chunk waits for its input, calls the selected backend's **ordinary** `forward_op`,
 and posts its output all-to-all. All input collectives are posted before the first attention chunk
@@ -194,7 +194,7 @@ these tested configurations were better than native SDPA, FA2, and FlashInfer. E
 `ulysses_async` remained faster for FFPA BF16 CP2 (`1.0341x` versus `1.0150x`), so select by backend
 and CP degree rather than combining both options.
 
-![Generalize Async Ulysses with Head Chunk overlap](../assets/ulysses_a2a_head_chunk_overlap.png)
+![Generalize Async Ulysses with Head Chunk overlap](../assets/ulysses_head_chunk_overlap.png)
 
 *Schematic with `G = 3`; block widths show ordering, not measured durations.*
 
@@ -206,17 +206,17 @@ cache_dit.enable_cache(
   cache_config=DBCacheConfig(...),
   parallelism_config=ParallelismConfig(
     ulysses_size=2,
-    ulysses_a2a=True,               # enable Generalize Async Ulysses with Head Chunk
-    ulysses_a2a_head_groups=0,      # 0 = auto (backend, shape, batch, and SM heuristic)
+    ulysses_head_chunk=True,        # enable Generalize Async Ulysses with Head Chunk
+    ulysses_head_chunk_groups=0,    # 0 = auto (backend, shape, batch, and SM heuristic)
   ),
 )
 ```
 
-The CLI takes the same two keys: `--parallel-config 'ulysses=2,ulysses_a2a=true'`, or
-`--parallel-config 'ulysses=2,ulysses_a2a=true,ulysses_a2a_head_groups=4'`. The default remains
-standard Ulysses; `ulysses_a2a` is always an explicit opt-in.
+The CLI takes the same two keys: `--parallel-config 'ulysses=2,ulysses_head_chunk=true'`, or
+`--parallel-config 'ulysses=2,ulysses_head_chunk=true,ulysses_head_chunk_groups=4'`. The default remains
+standard Ulysses; `ulysses_head_chunk` is always an explicit opt-in.
 
-`ulysses_a2a_head_groups=0` (the default) auto-selects `G`: cache-dit estimates how many attention
+`ulysses_head_chunk_groups=0` (the default) auto-selects `G`: cache-dit estimates how many attention
 CTAs one head occupies (`ceil(ulysses_size * S_LOCAL / 128)`) and includes the batch count in the
 wave count. It keeps one group when the whole attention fits in one wave with at least one eighth
 of the SMs spare. Otherwise it prefers divisors whose final wave leaves at least one eighth of the
