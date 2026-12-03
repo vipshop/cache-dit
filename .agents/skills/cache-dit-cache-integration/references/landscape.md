@@ -165,6 +165,18 @@ probe: 首块 norm1 的调制后输入（经 temb 条件化），流程里逐 st
 
 **裁定：已实现（2026-11-26，#1418）；推荐作 >5x 档的 when+how-much 组合，但依赖 sampler 改写 scheduler。** 落点是 `DBCacheConfig(enable_softcache=True)` + `ResidualMotionCalibratorConfig`，不新增 CacheType：跳过仍走块区间与 `Bn_residual` 复用，跳步只是放大 dt 并把被删节点变成尾部 `sigma=0` 的 dt=0 padding（不计算、不动计数器）。`decide`/`regrid_tail`/`moved_residual` 与论文参考实现逐字一致；`acc` 先加再判定、仅 fresh 后清零。**结构性代价**：必须就地改写活 scheduler 的 `sigmas`/`timesteps`（原地、长度不变），因此仅支持 FlowMatch-Euler 且 `len(timesteps)==len(sigmas)-1` 的版本，并且 `seacache_ab_schedule`/`enable_separate_cfg`/`steps_computation_mask`/transformer-only 全部拒绝。**探针陷阱**：`torch.compile` 直接调用子模块 `forward`，`norm1` 上的 forward hook 只在 trace 期触发一次，会让 SoftCache 静默退化成"每步全算"；必须用 `torch.compiler.disable` 的 `forward` wrapper（1 次/步 graph break）。数字见 §4.10。
 
+### 2.10 Z-Cache（arXiv 2611.01846，2026-11-01，NeurIPS 2026 poster）
+
+```
+cache 对象: 整步的全网络特征库 H_i = {h_i^l}_{l=1..L}（不是 Bn_residual）
+Stage 1: 只用过去锚点 a 预测窗口内特征，跑 provisional 轨迹 x̄
+Stage 2: 到 b 做原调度的 full step，拿 H_b；双锚点线性融合
+         H̃_i = (1-w_i)Ĥ_i^p + w_iĤ_i^f，w_i = (i-a)/(b-a)
+Stage 3: 丢弃 x̄，从 x_a 用 H̃_i 重放整个窗口，提交 x̃_{b+1}
+```
+
+**裁定：不接（2026-12-03 复核）。** 它不是 calibrator：`approximate()` 拿不到未来的 `H_b`，而且必须回滚采样循环重跑窗口。重放便宜的前提是"整步输出缓存 + `F_i` 只做 scheduler"（伪代码："evaluates the uncached network components"）；套到 DBCache 上，每个被重放的步都要重跑 `Bn` 尾块，FLOPs 不是论文的 <0.7%。另外第 34 行的 full step 是在 **provisional** `x̄_b` 上算的，随后提交 `x̃_{b+1}`，附录明确承认二者可以不同——锚点特征与提交轨迹不一致。数字见 §4.11。
+
 ## 3. 逐维总表
 
 | 维度 | DBCache | HiCache | MagCache | SVD-Cache | DiCache |
@@ -194,7 +206,8 @@ probe: 首块 norm1 的调制后输入（经 temb 条件化），流程里逐 st
 | L2P-Cache / LESA | ③ 学习预测器 | per-model 权重、轨迹或两阶段训练 | **观察离线 / 默认不接** |
 | FADE | ③ 分数阶基 + ①阈值 | per-timestep/layer/module LUT | **默认不接** |
 | PrediT / MeanCache | 需要当前 latent、额外求值或 JVP | 跨 pipeline/scheduler | **超范围** |
-| Z-Cache / PoSTCache | 未来锚点、轨迹修订/重放 | 非 forward-only | **不接** |
+| Z-Cache | ②整步缓存 + 采样循环重放 | 整步特征库 + 窗口 latent 缓冲；无离线产物 | **不接**；同墙钟被 TS N=6 支配（§4.11） |
+| PoSTCache | 未来锚点、轨迹修订/重放 | 非 forward-only | **不接** |
 | SpecKCast / BeCARE / AlignCache | 新输出状态、输入级控制或 CFG 双分支 | 跨层算法栈 | **观察，独立立项** |
 | FeatFix | 付费 exact block 的本地替换 | 固定 layer–timestep 审计点 | **超范围** |
 | SoftCache | ①信号的 headroom → scheduler 步长与尾部网格 | 无训练，但改采样网格 | **超范围；高潜力跨层路线** |
@@ -358,6 +371,21 @@ PSNR/SSIM 为**自算**（`data_range=1`），不是 `calculate_psnr`：
 
 `max_cached_steps=0` 与无缓存逐比特一致（4 prompt 全过）。同加速档 SoftCache 明显优于 plain DBCache（28.46 vs 26.40dB），与论文"跳步比单纯跳过更有性价比"一致；RM 与 TaylorSeer(1) 在 SoftCache 内相差 0.2dB 内，plain DBCache 上 RM 低 0.5–1dB（与 PR 数字同向）。compile 臂（`compile_repeated_blocks`，enable_cache 先于 compile）：5.55s vs 同配置无缓存 14.82s = 2.67x，与 eager 同 3 jumps/8 skipped；compile↔eager 自身漂移 26.31dB（无缓存基线），所以 25.06dB 的差异不可当精度损失。**修前**的 hook 版本在 compile 下 0 jumps、退化为全算（4.36s/8 步 ≈ 无缓存），这是本次唯一实质缺陷。单 prompt 的 τ1.1 只有 16.21dB，4 prompt 均值 19.99dB，仍属 >4x 档的正常衰减。完整记录：`cache-dit/.tmp/research/softcache_analysis.md`。
 
+### 4.11 Z-Cache 的论文自述与同墙钟复核（2026-12-03，FLUX.1-dev 1024²，DrawBench 200 张，H100，v1 `tab/t2i.tex`）
+
+论文把 **6.22x 当 FLOPs 加速（F-Speed）**；同设置墙钟 L-Speed 只有 2.93x。
+
+| 工作点 | Latency | L-Speed | FLOPs(T) | F-Speed | PSNR | SSIM | LPIPS | IR |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| TaylorSeer N=6 | 3.10s | 3.00x | 745.54 | 4.99x | 28.84 | 0.6302 | 0.4359 | 0.9737 |
+| TaylorSeer N=8 | 2.83s | 3.28x | 596.69 | 6.23x | 28.46 | 0.5703 | 0.5190 | 0.9292 |
+| Z-Cache N=6 | 3.29s | 2.82x | 746.47 | 4.98x | 29.22 | 0.6539 | 0.3914 | 0.9882 |
+| Z-Cache N=8 | 3.17s | 2.93x | 597.52 | 6.22x | 28.71 | 0.6002 | 0.4692 | 0.9451 |
+
+**同墙钟对照（决定性）**：Z-Cache N=8（3.17s）比 TaylorSeer N=6（3.10s）慢 2%，而 PSNR/SSIM/LPIPS/IR **四项全部更差**。它省下的两次 full step 被重放开销吃掉：N=6 从 3.10→3.29（+0.19s），N=8 从 2.83→3.17（+0.34s），而 50 步 baseline ≈9.3s、单步 ≈0.19s，即 reflection 开销 ≈1–2 个 full step，与它换来的质量同一汇率。N=7（3.12s/28.93/0.6310/0.4306/0.9753）相对 TS N=6 只 +0.09dB，落在噪声内。
+
+同表还有两处代价：TeaCache 2.53→5.07s（2 倍墙钟）、MagCache 1.99→3.37s，显存 +4GiB；只有 TaylorSeer/SpeCa 是 +6% 左右。论文自述"FLOPs-light quality-recovery wrapper rather than a universally latency-free module"。基线全是整步复用/预测族，**无 DBCache 块级对照**。SDXL/Qwen-Lightning/Kontext 的"同 Accel"比较不区分 FLOPs 与墙钟，不能拿来补这个缺口。完整记录：`cache-dit/.tmp/research/zcache_analysis.md`，源在 `cache-dit/.tmp/research/zcache_src/`。
+
 ## 5. 复核用的原始出处
 
 - cache-dit：`src/cache_dit/caching/{cache_types.py,cache_contexts/,cache_blocks/,cache_adapters/}`、`cli/cache.py`、`cli/optimize.py`、`docs/benchmark/HYBRID_CACHE.md`、`docs/user_guide/CACHE_API.md`
@@ -367,3 +395,4 @@ PSNR/SSIM 为**自算**（`data_range=1`），不是 `calculate_psnr`：
 - DiCache：Eq.(3)(4)(5)(6)、Algorithm 1（p.6）、Eq.(7)-(11)、Fig 3(d)（m=1~3 相关 0.8）、Table 1/2
 - 2026 定向调研：`references/2026-cache-algorithms.md`（24 篇原文深读 + 6 篇摘要级初排；含 arXiv v1 日期、式/表号和原始链接）。BRACE Eq.(4)-(8)、BeziCast Eq.(3)-(14)、SeaCache Eq.(5)-(8)/Fig.9、RACER Eq.(9)-(13)/Algorithm 1、GP-Refiner Eq.(2)-(7)/Tables 1-4。
 - SoftCache：`softcache/method.py`（`decide`/`regrid_tail`/`moved_residual` 逐字对照）、`softcache/flux.py`（采样循环、probe = `transformer_blocks[0].norm1(hs, emb=temb)[0]`、`acc` 先加后判、`prev_h` 无条件前进）、arXiv 2610.22369。
+- Z-Cache：arXiv 2611.01846v1 LaTeX 源（`sec/method.tex` Eq.(6)-(11)、`sec/zcache_pseudocode.tex` Algorithm 1 第 34/40 行、`tab/t2i.tex` N=6/7/8 全表）。
