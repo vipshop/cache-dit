@@ -38,21 +38,21 @@
   \fill[panel, rounded corners=0.16cm] (-2.45,-5.55) rectangle (10.85,3.30);
 
   % Standard Ulysses
-  \node[title, anchor=west] at (-2.15,2.92) {Standard Ulysses: whole-head communication is serialized};
+  \node[title, anchor=center] at (4.20,2.92) {Standard Ulysses: whole-head communication is serialized};
   \node[lane] at (-0.18,2.10) {NCCL};
   \node[lane] at (-0.18,1.28) {Attention};
 
-  \node[qkv, minimum width=2.60cm] (sq) at (1.30,2.10) {QKV all-to-all};
-  \node[ocomm, minimum width=2.60cm] (so) at (6.40,2.10) {O all-to-all};
-  \node[attn, minimum width=2.10cm] (sa) at (3.95,1.28) {Attention};
+  \node[qkv, minimum width=2.60cm] (sq) at (1.30,2.10) {QKV all-to-all\\{\fontsize{6.4}{7}\selectfont 24 heads}};
+  \node[ocomm, minimum width=2.60cm] (so) at (6.40,2.10) {O all-to-all\\{\fontsize{6.4}{7}\selectfont 24 heads}};
+  \node[attn, minimum width=2.10cm] (sa) at (3.95,1.28) {Attention\\{\fontsize{6.4}{7}\selectfont 24 heads}};
 
   \draw[rule, line width=0.5pt] (0,0.72) -- (8.00,0.72);
   \draw[timeline] (0,0.72) -- (8.35,0.72);
   \node[legend, anchor=east] at (8.35,0.50) {time};
 
   % Generalize Async Ulysses with Head Chunk
-  \node[title, anchor=west] at (-2.15,-0.18)
-    {Generalize Async Ulysses with Head Chunk ($G = 3$)};
+  \node[title, anchor=center] at (4.20,-0.18)
+    {Generalize Async Ulysses with Head Chunk ($G = 3$, 8 heads per chunk)};
   \node[lane] at (-0.18,-1.72) {NCCL};
   \node[lane] at (-0.18,-3.42) {Attention};
 
@@ -65,16 +65,25 @@
       (5.60,-4.05) rectangle (6.70,-0.78);
   \end{scope}
 
-  \node[qkv, minimum width=1.20cm] (q0) at (0.60,-1.72) {QKV 0};
-  \node[qkv, minimum width=1.20cm] (q1) at (1.90,-1.72) {QKV 1};
-  \node[qkv, minimum width=1.20cm] (q2) at (3.20,-1.72) {QKV 2};
-  \node[ocomm, minimum width=1.20cm] (o0) at (4.50,-1.72) {O 0};
-  \node[ocomm, minimum width=1.20cm] (o1) at (6.10,-1.72) {O 1};
-  \node[ocomm, minimum width=1.20cm] (o2) at (8.20,-1.72) {O 2};
+  \node[qkv, minimum width=1.20cm] (q0) at (0.60,-1.72)
+    {QKV 0\\{\fontsize{6.4}{7}\selectfont h0--7}};
+  \node[qkv, minimum width=1.20cm] (q1) at (1.90,-1.72)
+    {QKV 1\\{\fontsize{6.4}{7}\selectfont h8--15}};
+  \node[qkv, minimum width=1.20cm] (q2) at (3.20,-1.72)
+    {QKV 2\\{\fontsize{6.4}{7}\selectfont h16--23}};
+  \node[ocomm, minimum width=1.20cm] (o0) at (4.50,-1.72)
+    {O 0\\{\fontsize{6.4}{7}\selectfont h0--7}};
+  \node[ocomm, minimum width=1.20cm] (o1) at (6.10,-1.72)
+    {O 1\\{\fontsize{6.4}{7}\selectfont h8--15}};
+  \node[ocomm, minimum width=1.20cm] (o2) at (8.20,-1.72)
+    {O 2\\{\fontsize{6.4}{7}\selectfont h16--23}};
 
-  \node[attn, minimum width=1.90cm] (a0) at (2.25,-3.42) {Attention 0};
-  \node[attn, minimum width=1.90cm] (a1) at (4.45,-3.42) {Attention 1};
-  \node[attn, minimum width=1.90cm] (a2) at (6.55,-3.42) {Attention 2};
+  \node[attn, minimum width=1.90cm] (a0) at (2.25,-3.42)
+    {Attn 0\\{\fontsize{6.4}{7}\selectfont h0--7}};
+  \node[attn, minimum width=1.90cm] (a1) at (4.45,-3.42)
+    {Attn 1\\{\fontsize{6.4}{7}\selectfont h8--15}};
+  \node[attn, minimum width=1.90cm] (a2) at (6.55,-3.42)
+    {Attn 2\\{\fontsize{6.4}{7}\selectfont h16--23}};
 
   \draw[decorate, decoration={brace, amplitude=4pt, mirror}, draw=muted, line width=0.5pt]
     (0.00,-1.18) -- (1.30,-1.18);
