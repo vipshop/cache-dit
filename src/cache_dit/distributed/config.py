@@ -142,10 +142,10 @@ class ParallelismConfig:
   #   communication and computation.
   ulysses_async: Optional[bool] = False
   # ulysses_a2a: (`bool`, *optional*):
-  #   Whether to pipeline the Ulysses QKVO all-to-all per head group and let the FFPA A2A
-  #   kernel consume the packed planes. Requires pure Ulysses CP2/CP4, fp16/bf16, an sm_120
-  #   GPU, and the `ffpa` attention backend; mutually exclusive with `ulysses_async`,
-  #   `ulysses_anything`, `quant_communicate_kwargs`, ring and TP.
+  #   Whether to pipeline Ulysses QKVO all-to-all per head group while using the selected
+  #   attention backend's regular forward op. Requires pure Ulysses CP2/CP4 and fp16/bf16
+  #   communication tensors; mutually exclusive with `ulysses_async`, `ulysses_anything`,
+  #   `quant_communicate_kwargs`, ring and TP.
   ulysses_a2a: Optional[bool] = False
   # ulysses_a2a_head_groups: (`int`, *optional*):
   #   Number of head groups in flight at once, 0 auto-selects from the local head count and

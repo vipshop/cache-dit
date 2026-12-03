@@ -19,14 +19,6 @@ except Exception:
   CUDABackend = None
   ffpa_attn_func = None
 
-try:
-  from ffpa_attn import ffpa_attn_a2a_func
-except Exception:
-  # The sm_120 head-group QKV all-to-all kernel is a newer ffpa-attn entry point. A build
-  # without it keeps the generic path untouched; `ulysses_a2a` then raises loudly at the first
-  # forward instead of silently running the unfused kernel.
-  ffpa_attn_a2a_func = None
-
 # FFPA CUDA kernels cover D in [64, 256] only with this flag; without it
 # ffpa_attn_func silently falls back to SDPA (e.g. FLUX head_dim=128).
 os.environ.setdefault("FFPA_CUDA_ALLOW_SMALL_D", "1")
@@ -411,39 +403,7 @@ def _ffpa_attn_core(
   return out.permute(0, 2, 1, 3)
 
 
-def _ffpa_a2a_head_group_op(
-  query: torch.Tensor,
-  key: torch.Tensor,
-  value: torch.Tensor,
-  out: Optional[torch.Tensor] = None,
-  scale: Optional[float] = None,
-) -> torch.Tensor:
-  """Run the FFPA sm_120 head-group QKV all-to-all attention kernel.
-
-  The three inputs are 5-D *receive-major* plane views ``[W, B, S_LOCAL, HC, D]``, produced by
-  unbinding the packed receive buffer ``[W, B, S_LOCAL, 3, HC, D]`` on dim 3. ``out`` is the
-  matching *send-major* contiguous buffer and receives the result directly, which is what lets
-  ``ulysses_a2a`` post the output all-to-all without an extra copy.
-
-  :param query: Query plane shaped ``[W, B, S_LOCAL, HC, D]``.
-  :param key: Key plane shaped like ``query``.
-  :param value: Value plane shaped like ``query``.
-  :param out: Optional contiguous output buffer shaped like ``query``.
-  :param scale: Pre-softmax scaling; ``None`` selects ``1/sqrt(D)``.
-  :returns: Attention output shaped like ``query``.
-  """
-  if ffpa_attn_a2a_func is None:
-    raise RuntimeError(
-      "FFPA's head-group QKV all-to-all kernel (`ffpa_attn_a2a_func`) is not available in this "
-      "ffpa-attn build. Install a build that ships it, or disable ulysses_a2a.")
-  return ffpa_attn_a2a_func(query, key, value, out=out, scale=scale)
-
-
-def _make_ffpa_forward_op(
-  backend: "CUDABackend",
-  nhd_native: bool = False,
-  a2a_head_group: bool = False,
-):
+def _make_ffpa_forward_op(backend: "CUDABackend", nhd_native: bool = False):
 
   def _ffpa_attention_forward_op(
     ctx: torch.autograd.function.FunctionCtx,
@@ -478,10 +438,6 @@ def _make_ffpa_forward_op(
                            backend,
                            nhd_native=nhd_native)
 
-  if a2a_head_group:
-    # Capability published for `ulysses_a2a`: the pipelined head-group path calls this instead
-    # of the forward op above, and a backend without it is rejected by the CP dispatcher.
-    _ffpa_attention_forward_op._a2a_head_group_op = _ffpa_a2a_head_group_op
   return _ffpa_attention_forward_op
 
 
@@ -550,9 +506,6 @@ def _ffpa_attention_impl(
   # CUTE_TMA family; the `>=` mirrors the upstream `prop->major >= 12`
   # gate) and bias-free (see _ffpa_attn_core).
   nhd_native = capability[0] >= _SM120_MAJOR
-  # The head-group QKV all-to-all kernel is an fp16/bf16 sm_120 kernel family: the quantized
-  # families below keep the generic forward op, so `ulysses_a2a` rejects them at runtime.
-  a2a_head_group = nhd_native and not enable_fp8 and not enable_fp4
 
   backend = _build_ffpa_cuda_backend(query.device,
                                      enable_fp8=enable_fp8,
@@ -583,7 +536,7 @@ def _ffpa_attention_impl(
     enable_gqa,
     return_lse,
     cp_gqa_strategy,
-    forward_op=_make_ffpa_forward_op(backend, nhd_native, a2a_head_group=a2a_head_group),
+    forward_op=_make_ffpa_forward_op(backend, nhd_native),
     backward_op=_ffpa_attention_backward_op,
     _cp_config=_cp_config,
   )

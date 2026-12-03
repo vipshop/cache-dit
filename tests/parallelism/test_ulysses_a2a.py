@@ -2,7 +2,7 @@
 
 The multi-rank cases compare the pipelined path against the standard Ulysses path with a reference
 attention op, so the packing/merge contract is verified bitwise without depending on a specific
-attention kernel. The FFPA capability gate is covered by its own sm_120 test.
+attention kernel. Real FA2 and FFPA regular APIs have their own vendor-path coverage.
 """
 
 import socket
@@ -297,10 +297,10 @@ def test_ulysses_a2a_rejects_unsupported_attention_options(kwargs, message):
     )
 
 
-def test_ulysses_a2a_requires_the_backend_head_group_capability():
+def test_ulysses_a2a_rejects_cuda_graph_capture(monkeypatch):
+  monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
   tensor = torch.empty(1, _QUERY_TILE, 8, 32, dtype=torch.bfloat16)
-  without_capability = lambda *args, **kwargs: tensor
-  with pytest.raises(RuntimeError, match="_a2a_head_group_op"):
+  with pytest.raises(RuntimeError, match="CUDA Graph capture"):
     attn_register.UlyssesAttentionA2A.apply(
       tensor,
       tensor,
@@ -312,40 +312,15 @@ def test_ulysses_a2a_requires_the_backend_head_group_capability():
       False,
       False,
       None,
-      without_capability,
+      lambda *args, **kwargs: tensor,
       lambda *args: None,
       _cpu_a2a_config(),
     )
 
 
-def test_ffpa_a2a_capability_raises_without_the_kernel(monkeypatch):
-  monkeypatch.setattr(ffpa_backend, "ffpa_attn_a2a_func", None)
-  tensor = torch.empty(2, 1, _QUERY_TILE, 1, 32, dtype=torch.bfloat16)
-  with pytest.raises(RuntimeError, match="ffpa_attn_a2a_func"):
-    ffpa_backend._ffpa_a2a_head_group_op(tensor, tensor, tensor, out=None, scale=None)
-
-
-def test_ffpa_a2a_capability_forwards_to_the_kernel(monkeypatch):
-  recorded = {}
-
-  def _kernel(query, key, value, out=None, scale=None):
-    recorded.update(shape=tuple(query.shape), out=out, scale=scale)
-    return out
-
-  monkeypatch.setattr(ffpa_backend, "ffpa_attn_a2a_func", _kernel)
-  plane = torch.empty(2, 1, _QUERY_TILE, 1, 32, dtype=torch.bfloat16)
-  out = torch.empty_like(plane)
-  result = ffpa_backend._ffpa_a2a_head_group_op(plane, plane, plane, out=out, scale=0.5)
-  assert result is out
-  assert recorded == {"shape": (2, 1, _QUERY_TILE, 1, 32), "out": out, "scale": 0.5}
-
-
-def test_ffpa_forward_op_only_publishes_the_capability_when_asked(monkeypatch):
-  backend = SimpleNamespace()
-  without_capability = ffpa_backend._make_ffpa_forward_op(backend, True)
-  assert not hasattr(without_capability, "_a2a_head_group_op")
-  with_capability = ffpa_backend._make_ffpa_forward_op(backend, True, a2a_head_group=True)
-  assert with_capability._a2a_head_group_op is ffpa_backend._ffpa_a2a_head_group_op
+def test_ffpa_forward_op_has_no_special_head_group_capability():
+  forward_op = ffpa_backend._make_ffpa_forward_op(SimpleNamespace(), True)
+  assert not hasattr(forward_op, "_a2a_head_group_op")
 
 
 def test_cli_resolves_the_ulysses_a2a_keys():
@@ -445,25 +420,8 @@ def _standard_forward_op(
   return _reference_attention(query, key, value, scale)
 
 
-def _make_a2a_forward_op(recorded_shapes: list, recorded_scales: list):
-  """Build a forward op that publishes the reference head-group kernel as a capability."""
-
-  def _a2a_head_group_op(query, key, value, out=None, scale=None):
-    recorded_shapes.append(tuple(query.shape))
-    recorded_scales.append(scale)
-    world_size, batch, seq_local, num_heads, head_dim = query.shape
-
-    def _logical(plane):
-      return plane.permute(1, 0, 2, 3, 4).reshape(batch, world_size * seq_local, num_heads,
-                                                  head_dim)
-
-    physical = _reference_attention(_logical(query), _logical(key), _logical(value),
-                                    scale).reshape(batch, world_size, seq_local, num_heads,
-                                                   head_dim).permute(1, 0, 2, 3, 4)
-    if out is None:
-      return physical.contiguous()
-    out.copy_(physical)
-    return out
+def _make_recording_forward_op(recorded_shapes: list, recorded_scales: list):
+  """Build a regular forward op that records each ordinary NHD head-chunk call."""
 
   def forward_op(
     ctx,
@@ -479,9 +437,15 @@ def _make_a2a_forward_op(recorded_shapes: list, recorded_scales: list):
     _save_ctx=True,
     _cp_config=None,
   ):
+    recorded_shapes.append(tuple(query.shape))
+    recorded_scales.append(scale)
+    assert attn_mask is None
+    assert dropout_p == 0.0
+    assert not is_causal and not enable_gqa and not return_lse
+    assert not _save_ctx
+    assert _cp_config is not None
     return _reference_attention(query, key, value, scale)
 
-  forward_op._a2a_head_group_op = _a2a_head_group_op
   return forward_op
 
 
@@ -518,25 +482,44 @@ def _worker(rank: int, world_size: int, port: int) -> None:
     standard_config.setup(rank, world_size, torch.device("cuda", rank), mesh)
 
     torch.manual_seed(100 + rank)
-    global_heads = 16
-    head_dim = 32
-    seq_local = 2 * _QUERY_TILE
-    for batch in (1, 2):
-      for head_groups in (1, 2, 4):
-        a2a_config = _ContextParallelConfig(
-          ulysses_degree=world_size,
-          ulysses_a2a=True,
-          ulysses_a2a_head_groups=head_groups,
-        )
-        a2a_config.setup(rank, world_size, torch.device("cuda", rank), mesh)
-        query = torch.randn((batch, seq_local, global_heads, head_dim),
-                            device="cuda",
-                            dtype=torch.bfloat16)
-        key = torch.randn_like(query)
-        value = torch.randn_like(query)
-        scale = head_dim ** -0.5
+    cases = [(16, 256, groups, batch, 32) for batch in (1, 2) for groups in (1, 2, 4)]
+    cases += [(24, 200, 3, batch, 64) for batch in (1, 2)]
+    cases += [(8 if world_size == 2 else 16, 100, 4, 1, 32), (16, 300, 2, 1, 128),
+              (16, 256, 0, 1, 64)]
+    for global_heads, seq_local, head_groups, batch, head_dim in cases:
+      a2a_config = _ContextParallelConfig(
+        ulysses_degree=world_size,
+        ulysses_a2a=True,
+        ulysses_a2a_head_groups=head_groups,
+      )
+      a2a_config.setup(rank, world_size, torch.device("cuda", rank), mesh)
+      query = torch.randn((batch, seq_local, global_heads, head_dim),
+                          device="cuda",
+                          dtype=torch.bfloat16)
+      key = torch.randn_like(query)
+      value = torch.randn_like(query)
+      scale = head_dim ** -0.5
 
-        expected = attn_register._context_parallel_attention(
+      expected = attn_register._context_parallel_attention(
+        query,
+        key,
+        value,
+        None,
+        0.0,
+        False,
+        scale,
+        False,
+        False,
+        None,
+        forward_op=_standard_forward_op,
+        backward_op=None,
+        _cp_config=standard_config,
+      )
+      recorded_shapes = []
+      recorded_scales = []
+      forward_op = _make_recording_forward_op(recorded_shapes, recorded_scales)
+      with _AllToAllCounter() as counter:
+        actual = attn_register._context_parallel_attention(
           query,
           key,
           value,
@@ -547,40 +530,71 @@ def _worker(rank: int, world_size: int, port: int) -> None:
           False,
           False,
           None,
-          forward_op=_standard_forward_op,
+          forward_op=forward_op,
           backward_op=None,
-          _cp_config=standard_config,
+          _cp_config=a2a_config,
         )
-        recorded_shapes = []
-        recorded_scales = []
-        a2a_op = _make_a2a_forward_op(recorded_shapes, recorded_scales)
-        with _AllToAllCounter() as counter:
-          actual = attn_register._context_parallel_attention(
-            query,
-            key,
-            value,
-            None,
-            0.0,
-            False,
-            scale,
-            False,
-            False,
-            None,
-            forward_op=a2a_op,
-            backward_op=None,
-            _cp_config=a2a_config,
-          )
-        assert counter.count == 2 * head_groups, (
-          f"expected {head_groups} QKV and {head_groups} O all-to-all calls, got "
-          f"{counter.count}")
-        assert len(recorded_shapes) == head_groups
-        expected_plane = (world_size, batch, seq_local, global_heads // (world_size * head_groups),
-                          head_dim)
-        assert all(shape == expected_plane for shape in recorded_shapes), recorded_shapes
-        assert all(value == scale for value in recorded_scales)
-        assert torch.equal(actual.view(torch.uint16), expected.view(
-          torch.uint16)), (f"B={batch} G={head_groups} max_abs="
-                           f"{(actual.float() - expected.float()).abs().max().item()}")
+      resolved_head_groups = _resolve_a2a_head_groups(
+        head_groups,
+        num_local_heads=global_heads // world_size,
+        seq_local=seq_local,
+        world_size=world_size,
+        device=query.device,
+        batch=batch,
+      )
+      assert counter.count == 2 * resolved_head_groups, (
+        f"expected {resolved_head_groups} QKV and {resolved_head_groups} O all-to-all calls, got "
+        f"{counter.count}")
+      assert len(recorded_shapes) == resolved_head_groups
+      expected_shape = (batch, world_size * seq_local,
+                        global_heads // (world_size * resolved_head_groups), head_dim)
+      assert all(shape == expected_shape for shape in recorded_shapes), recorded_shapes
+      assert all(value == scale for value in recorded_scales)
+      assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16)), (
+        f"B={batch} S={seq_local} H={global_heads} D={head_dim} G={head_groups} max_abs="
+        f"{(actual.float() - expected.float()).abs().max().item()}")
+
+    query = torch.randn((1, 100, 16, 64), device="cuda", dtype=torch.bfloat16)
+    key, value = torch.randn_like(query), torch.randn_like(query)
+    expected = attn_register._context_parallel_attention(
+      query,
+      key,
+      value,
+      None,
+      0.0,
+      False,
+      None,
+      False,
+      False,
+      None,
+      forward_op=_standard_forward_op,
+      backward_op=None,
+      _cp_config=standard_config,
+    )
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+      stream_config = _ContextParallelConfig(ulysses_degree=world_size,
+                                             ulysses_a2a=True,
+                                             ulysses_a2a_head_groups=2)
+      stream_config.setup(rank, world_size, torch.device("cuda", rank), mesh)
+      actual = attn_register._context_parallel_attention(
+        query,
+        key,
+        value,
+        None,
+        0.0,
+        False,
+        None,
+        False,
+        False,
+        None,
+        forward_op=_standard_forward_op,
+        backward_op=None,
+        _cp_config=stream_config,
+      )
+    torch.cuda.current_stream().wait_stream(stream)
+    assert torch.equal(actual, expected), "non-default stream result must match standard Ulysses"
   finally:
     dist.destroy_process_group()
 
@@ -597,7 +611,7 @@ def test_ulysses_a2a_matches_standard_ulysses_bitwise_cp4():
   mp.spawn(_worker, args=(4, _free_port()), nprocs=4, join=True)
 
 
-def _ffpa_worker(rank: int, world_size: int, port: int) -> None:
+def _ffpa_worker(rank: int, world_size: int, port: int, backend_name: str) -> None:
   torch.cuda.set_device(rank)
   dist.init_process_group("nccl",
                           init_method=f"tcp://127.0.0.1:{port}",
@@ -608,47 +622,69 @@ def _ffpa_worker(rank: int, world_size: int, port: int) -> None:
                                              mesh_dim_names=("ring", "ulysses"))
     standard = _ContextParallelConfig(ulysses_degree=world_size)
     standard.setup(rank, world_size, torch.device("cuda", rank), mesh)
-    for head_dim in (64, 128):
-      torch.manual_seed(200 + rank)
-      query = torch.randn((2, 256, 16, head_dim), device="cuda", dtype=torch.bfloat16)
-      key = torch.randn_like(query)
-      value = torch.randn_like(query)
-      expected = ffpa_backend._ffpa_attention(query, key, value, _cp_config=standard)
-      for head_groups in (2, 4):
-        config = _ContextParallelConfig(
-          ulysses_degree=world_size,
-          ulysses_a2a=True,
-          ulysses_a2a_head_groups=head_groups,
-        )
-        config.setup(rank, world_size, torch.device("cuda", rank), mesh)
-        actual = ffpa_backend._ffpa_attention(query, key, value, _cp_config=config)
-        assert torch.equal(actual.view(torch.uint16), expected.view(
-          torch.uint16)), (f"real FFPA mismatch: D={head_dim} G={head_groups} max_abs="
-                           f"{(actual.float() - expected.float()).abs().max().item()}")
+    backend_fn = getattr(
+      ffpa_backend, {
+        "ffpa": "_ffpa_attention",
+        "ffpa_fp8": "_ffpa_fp8_attention",
+        "ffpa_fp8_per_block": "_ffpa_fp8_per_block_attention",
+        "ffpa_fp4": "_ffpa_fp4_attention",
+      }[backend_name])
+    batches = (1, 2) if backend_name in ("ffpa", "ffpa_fp8") else (1, )
+    dtypes = (torch.bfloat16, torch.float16) if backend_name == "ffpa" else (torch.bfloat16, )
+    for dtype in dtypes:
+      for batch in batches:
+        for head_dim in (64, 128):
+          torch.manual_seed(200 + rank)
+          query = torch.randn((batch, 256, 16, head_dim), device="cuda", dtype=dtype)
+          key = torch.randn_like(query)
+          value = torch.randn_like(query)
+          expected = backend_fn(query, key, value, _cp_config=standard)
+          for head_groups in (0, 2, 4):
+            config = _ContextParallelConfig(
+              ulysses_degree=world_size,
+              ulysses_a2a=True,
+              ulysses_a2a_head_groups=head_groups,
+            )
+            config.setup(rank, world_size, torch.device("cuda", rank), mesh)
+            actual = backend_fn(query, key, value, _cp_config=config)
+            assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16)), (
+              f"backend={backend_name} dtype={dtype} B={batch} D={head_dim} G={head_groups} "
+              f"max_abs={(actual.float() - expected.float()).abs().max().item()}")
+    if backend_name == "ffpa_fp4":
+      torch.manual_seed(300 + rank)
+      query = torch.randn((1, 256, 24, 128), device="cuda", dtype=torch.bfloat16)
+      key, value = torch.randn_like(query), torch.randn_like(query)
+      expected = backend_fn(query, key, value, _cp_config=standard)
+      config = _ContextParallelConfig(ulysses_degree=world_size,
+                                      ulysses_a2a=True,
+                                      ulysses_a2a_head_groups=3)
+      config.setup(rank, world_size, torch.device("cuda", rank), mesh)
+      actual = backend_fn(query, key, value, _cp_config=config)
+      assert torch.equal(actual, expected)
   finally:
     dist.destroy_process_group()
 
 
+def _check_ffpa_device(backend_name: str) -> None:
+  pytest.importorskip("ffpa_attn")
+  major, minor = torch.cuda.get_device_capability(0)
+  if major != 12 and not (major == 8 and minor >= 9):
+    pytest.skip("FFPA requires sm_120 or sm_89+")
+  if backend_name == "ffpa_fp4" and major != 12:
+    pytest.skip("FFPA FP4 requires sm_120")
+
+
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2,
                     reason="two CUDA devices are required")
-def test_ffpa_a2a_matches_standard_ulysses_bitwise():
-  if torch.cuda.get_device_capability(0)[0] != 12:
-    pytest.skip("the FFPA head-group kernel is sm_120 only")
-  ffpa_cuda = pytest.importorskip("ffpa_attn.cuda")
-  if not ffpa_cuda.CUDA_A2A_AVAILABLE or not {64, 128}.issubset(ffpa_cuda.CUDA_A2A_HEADDIMS):
-    pytest.skip("the installed FFPA build lacks the D64/D128 A2A kernels")
-  mp.spawn(_ffpa_worker, args=(2, _free_port()), nprocs=2, join=True)
+@pytest.mark.parametrize("backend_name", ["ffpa", "ffpa_fp8", "ffpa_fp8_per_block", "ffpa_fp4"])
+def test_ffpa_regular_backend_matches_standard_ulysses_bitwise_cp2(backend_name):
+  _check_ffpa_device(backend_name)
+  mp.spawn(_ffpa_worker, args=(2, _free_port(), backend_name), nprocs=2, join=True)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(),
-                    reason="CUDA is required to inspect device properties")
-def test_ffpa_publishes_the_a2a_capability_on_sm120():
-  if ffpa_backend.CUDABackend is None:
-    pytest.skip("ffpa-attn is not installed")
-  if torch.cuda.get_device_capability(0)[0] != ffpa_backend._SM120_MAJOR:
-    pytest.skip("the FFPA head-group kernel is sm_120 only")
-  backend = ffpa_backend._build_ffpa_cuda_backend(torch.device("cuda", 0))
-  forward_op = ffpa_backend._make_ffpa_forward_op(backend, True, a2a_head_group=True)
-  assert callable(forward_op._a2a_head_group_op)
-  quantized_op = ffpa_backend._make_ffpa_forward_op(backend, True, a2a_head_group=False)
-  assert not hasattr(quantized_op, "_a2a_head_group_op")
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 4,
+                    reason="four CUDA devices are required")
+@pytest.mark.parametrize("backend_name", ["ffpa", "ffpa_fp8", "ffpa_fp4"])
+def test_ffpa_regular_backend_matches_standard_ulysses_bitwise_cp4(backend_name):
+  _check_ffpa_device(backend_name)
+  mp.spawn(_ffpa_worker, args=(4, _free_port(), backend_name), nprocs=4, join=True)

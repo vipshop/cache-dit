@@ -21,7 +21,7 @@ class _ContextParallelConfig:
   :param quant_communicate_kwargs: Low-precision communication options with bits, quant_type, and
     quantize_k (default True when enabled); empty disables quantization.
   :param ulysses_async: Whether model-specific async Ulysses attention patches are enabled.
-  :param ulysses_a2a: Whether the pipelined per-head-group QKVO all-to-all Ulysses path is used.
+  :param ulysses_a2a: Whether regular attention is composed with per-head-group QKVO pipelines.
   :param ulysses_a2a_head_groups: Number of head groups in flight at once; 0 auto-selects one.
   :param extra_kwargs: Reserved extension storage for cache-dit specific runtime hints.
   """
