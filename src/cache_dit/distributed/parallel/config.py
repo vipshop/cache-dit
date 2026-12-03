@@ -50,6 +50,8 @@ class _ContextParallelConfig:
   _ulysses_mesh: torch.distributed.device_mesh.DeviceMesh | None = None
   _ring_local_rank: int | None = None
   _ulysses_local_rank: int | None = None
+  _uaa_slot: str | None = None
+  _uaa_cache: list[Any] | None = None
 
   def __post_init__(self) -> None:
     if self.ring_degree is None:

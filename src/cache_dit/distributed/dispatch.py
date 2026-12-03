@@ -172,11 +172,14 @@ def remove_parallelism_stats(module: torch.nn.Module, ) -> torch.nn.Module:
   if not getattr(module, "_is_parallelized", False):
     return module
 
+  from .parallel.context_parallel import _remove_uaa_split_hook
+
   def _remove_parallel_stats(module: torch.nn.Module) -> None:
     if hasattr(module, "_is_parallelized"):
       del module._is_parallelized
     if hasattr(module, "_parallelism_config"):
       del module._parallelism_config
+    _remove_uaa_split_hook(module)
 
     # Only use 1 depth for the recursion of removing parallel stats in extra sub modules,
     # since the extra parallel modules should not have nested extra parallel modules.
