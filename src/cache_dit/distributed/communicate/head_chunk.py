@@ -19,6 +19,7 @@ from typing import Callable, Optional, TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
+from ..config import _MAX_HEAD_GROUPS
 from ..quant_utils import normalize_quant_communicate_kwargs, quant_communicate_group_size
 from .primitives import (
   _a2a_async,
@@ -37,8 +38,6 @@ __all__ = [
   "_All2AllHeadChunkComm",
   "_HeadChunkQKVHandle",
 ]
-
-_MAX_HEAD_GROUPS = 4
 
 
 def _receive_plane_to_nhd(plane: torch.Tensor) -> torch.Tensor:
@@ -174,7 +173,8 @@ class _All2AllHeadChunkComm:
     """
     if _cp_config is None or _cp_config._ulysses_mesh is None:
       raise ValueError("head-chunk all-to-all requires an initialized Ulysses mesh.")
-    if not isinstance(head_groups, int) or not 1 <= head_groups <= _MAX_HEAD_GROUPS:
+    if (isinstance(head_groups, bool) or not isinstance(head_groups, int)
+        or not 1 <= head_groups <= _MAX_HEAD_GROUPS):
       raise ValueError(f"head_groups must be in [1, {_MAX_HEAD_GROUPS}], got {head_groups}.")
     self._group = _cp_config._ulysses_mesh.get_group()
     self._world_size = dist.get_world_size(self._group)

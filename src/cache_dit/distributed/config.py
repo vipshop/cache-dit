@@ -7,6 +7,7 @@ from .quant_utils import normalize_quant_communicate_kwargs
 from ..logger import init_logger
 
 logger = init_logger(__name__)
+_MAX_HEAD_GROUPS = 4
 
 
 @dataclasses.dataclass
@@ -304,11 +305,15 @@ class ParallelismConfig:
         raise RuntimeError(err_msg) from e
 
   def _validate_ulysses_head_chunk(self) -> None:
-    if self.ulysses_head_chunk_groups < 0:
-      raise ValueError("ulysses_head_chunk_groups must be >= 0, where 0 auto-selects one.")
+    groups = self.ulysses_head_chunk_groups
+    if (isinstance(groups, bool) or not isinstance(groups, int)
+        or not 0 <= groups <= _MAX_HEAD_GROUPS):
+      raise ValueError(
+        f"ulysses_head_chunk_groups must be >= 0 and <= {_MAX_HEAD_GROUPS}, where 0 auto-selects "
+        f"one, got {groups!r}.")
+    if not self.ulysses_head_chunk and groups:
+      raise ValueError("ulysses_head_chunk_groups requires ulysses_head_chunk=True.")
     if not self.ulysses_head_chunk:
-      if self.ulysses_head_chunk_groups:
-        raise ValueError("ulysses_head_chunk_groups requires ulysses_head_chunk=True.")
       return
     ulysses_size = self.ulysses_size if self.ulysses_size is not None else 1
     ring_size = self.ring_size if self.ring_size is not None else 1
