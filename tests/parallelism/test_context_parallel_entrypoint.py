@@ -8,7 +8,10 @@ from cache_dit.distributed.backend import ParallelismBackend
 from cache_dit.distributed.config import ParallelismConfig
 import cache_dit.distributed.controlnets as controlnet_entrypoints
 import cache_dit.distributed.dispatch as distributed_dispatch
+import cache_dit.distributed.parallel.context_parallel as cp_context
+import cache_dit.distributed.parallel.runtime as cp_runtime
 import cache_dit.distributed.transformers as transformer_entrypoints
+from cache_dit.distributed.parallel import _ContextParallelConfig, _ContextParallelInput
 import cache_dit.distributed.controlnets.dispatch as controlnet_dispatch
 import cache_dit.distributed.transformers.async_ulysses.flux as async_flux
 import cache_dit.distributed.transformers.flux as cp_plan_flux
@@ -261,3 +264,117 @@ def test_controlnet_planner_uses_async_ulysses_registry(monkeypatch):
 
   assert controlnet in calls
   assert "control_layers.0" in cp_plan
+
+
+class _FakeAttn(torch.nn.Module):
+
+  def __init__(self, processor=None):
+    super().__init__()
+    self.processor = processor if processor is not None else SimpleNamespace()
+
+
+class _RepeatedBlock(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.attn = _FakeAttn()
+
+
+class _UniqueBlock(_RepeatedBlock):
+  pass
+
+
+class _UaaSlotToyModel(torch.nn.Module):
+  _repeated_blocks = ["_RepeatedBlock"]
+  _cp_plan = None
+
+  def __init__(self):
+    super().__init__()
+    self.blocks = torch.nn.ModuleList([_RepeatedBlock(), _RepeatedBlock()])
+    self.extra_blocks = torch.nn.ModuleList([_UniqueBlock(), _UniqueBlock()])
+    shared_processor = SimpleNamespace()
+    self.shared_a = _FakeAttn(processor=shared_processor)
+    self.shared_b = _FakeAttn(processor=shared_processor)
+
+  def forward(self, hidden_states: torch.Tensor, pdd_step_index: int = 0):
+    return hidden_states
+
+
+def test_uaa_slot_folding_root_pre_hook_and_cleanup(monkeypatch):
+  model = _UaaSlotToyModel()
+  config = _ContextParallelConfig(ulysses_degree=2, ulysses_anything=True)
+  fake_mesh = SimpleNamespace(
+    size=lambda: 2,
+    get_group=lambda: object(),
+    mesh=torch.tensor([0, 1]),
+  )
+  config._rank = 0
+  config._world_size = 2
+  config._device = torch.device("cpu")
+  config._mesh = fake_mesh
+  config._flattened_mesh = fake_mesh
+  config._ulysses_mesh = fake_mesh
+
+  monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+  monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+  monkeypatch.setattr(torch.distributed, "get_rank", lambda *args, **kwargs: 0)
+  monkeypatch.setattr(torch.distributed, "get_world_size", lambda *args, **kwargs: 2)
+  monkeypatch.setattr(cp_runtime, "validate_context_parallel_attention_backend",
+                      lambda *args, **kwargs: None)
+  monkeypatch.setattr(cp_runtime, "warn_if_cross_numa", lambda *args, **kwargs: None)
+  monkeypatch.setattr(cp_runtime,
+                      "get_diffusers_attention_classes",
+                      lambda attn_classes_extra=None: (_FakeAttn, ))
+  monkeypatch.setattr(
+    cp_context._PartitionAnythingSharder, "shard_anything",
+    classmethod(lambda cls, tensor, dim, mesh: tensor.tensor_split(2, dim=dim)[0]))
+
+  # Missing cp_plan must fail before installing `_uaa_split_hook`.
+  with pytest.raises(ValueError, match="cp_plan"):
+    cp_runtime._enable_context_parallelism(model, config=config)
+  assert not hasattr(model, "_uaa_split_hook")
+
+  cp_plan = {"": {"hidden_states": _ContextParallelInput(split_dim=1, expected_dims=3)}}
+  cp_runtime._enable_context_parallelism(model, config=config, cp_plan=cp_plan)
+
+  # Repeated blocks share one wildcard view; non-repeated blocks keep distinct slots;
+  # a processor instance shared across distinct slots stays unslotted.
+  b0_cfg = model.blocks[0].attn.processor._cp_config
+  assert b0_cfg is model.blocks[1].attn.processor._cp_config
+  assert b0_cfg._uaa_slot == "blocks.*.attn"
+  assert b0_cfg._uaa_cache is config._uaa_cache
+  assert model.extra_blocks[0].attn.processor._cp_config._uaa_slot == "extra_blocks.0.attn"
+  assert model.extra_blocks[1].attn.processor._cp_config._uaa_slot == "extra_blocks.1.attn"
+  assert model.shared_a.processor._cp_config is config
+  assert model.shared_a.processor._cp_config._uaa_slot is None
+
+  # Root pre-hook runs before HookRegistry's split hook, so uaa_cache[0] records unsharded shape.
+  out = model(torch.zeros(1, 11, 4), pdd_step_index=0)
+  assert out.shape == (1, 6, 4)
+  assert config._uaa_cache[0] == (((1, 11, 4), ), (("pdd_step_index", None), ))
+
+  # Varying scalar step index keeps cached splits; changing tensor shape clears them.
+  config._uaa_cache[1]["blocks.*.attn"] = ([6, 5], [6, 5], [6, 5])
+  model(torch.zeros(1, 11, 4), pdd_step_index=1)
+  assert "blocks.*.attn" in config._uaa_cache[1]
+
+  model(torch.zeros(1, 12, 4), pdd_step_index=0)
+  assert config._uaa_cache == [(((1, 12, 4), ), (("pdd_step_index", None), )), {}]
+
+  # Both remove_parallelism_stats and _remove_context_parallel must detach the hook and disarm
+  # `_uaa_cache` so subsequent forwards cannot read stale split entries.
+  config._uaa_cache[1]["blocks.*.attn"] = ([6, 6], [6, 6], [6, 6])
+  model._is_parallelized = True
+  distributed_dispatch.remove_parallelism_stats(model)
+  assert not hasattr(model, "_uaa_split_hook")
+  assert config._uaa_cache == [None, {}]
+  model(torch.zeros(1, 13, 4), pdd_step_index=0)
+  assert config._uaa_cache == [None, {}]
+
+  cp_context._remove_context_parallel(model, cp_plan)
+  cp_runtime._enable_context_parallelism(model, config=config, cp_plan=cp_plan)
+  model(torch.zeros(1, 11, 4), pdd_step_index=0)
+  config._uaa_cache[1]["blocks.*.attn"] = ([6, 5], [6, 5], [6, 5])
+  cp_context._remove_context_parallel(model, cp_plan)
+  assert not hasattr(model, "_uaa_split_hook")
+  assert config._uaa_cache == [None, {}]

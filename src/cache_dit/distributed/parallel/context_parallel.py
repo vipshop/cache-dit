@@ -4,7 +4,7 @@ import copy
 import functools
 import inspect
 from dataclasses import dataclass
-from typing import Type
+from typing import Any, Type
 
 import torch
 import torch.distributed as dist
@@ -38,6 +38,16 @@ class _ModuleForwardMetadata:
   cached_parameter_indices: dict[str, int] | None = None
   _cls: Type | None = None
 
+  def __post_init__(self) -> None:
+    # Populate signature indices eagerly before `torch.compile` runs so Dynamo does not
+    # guard on `cached_parameter_indices is None` and recompile hook wrappers on step 1.
+    if self.cached_parameter_indices is not None:
+      return
+    if self._cls is None:
+      raise ValueError("Model class is not set for metadata.")
+    parameters = list(inspect.signature(self._cls.forward).parameters.keys())[1:]
+    self.cached_parameter_indices = {param: index for index, param in enumerate(parameters)}
+
   def get_parameter_from_args_kwargs(self, identifier: str, args=(), kwargs=None):
     """Resolve one forward parameter from positional and keyword args.
 
@@ -56,12 +66,6 @@ class _ModuleForwardMetadata:
 
     if identifier in kwargs:
       return kwargs[identifier], True, None
-
-    if self.cached_parameter_indices is None:
-      if self._cls is None:
-        raise ValueError("Model class is not set for metadata.")
-      parameters = list(inspect.signature(self._cls.forward).parameters.keys())[1:]
-      self.cached_parameter_indices = {param: index for index, param in enumerate(parameters)}
 
     if identifier not in self.cached_parameter_indices:
       raise ValueError(
@@ -105,6 +109,18 @@ def _apply_context_parallel(
         registry.register_hook(hook, hook_name)
 
 
+def _remove_uaa_split_hook(module: torch.nn.Module) -> None:
+  """Detach the UAA lockstep split hook and disarm any shared split cache."""
+  uaa_hook = getattr(module, "_uaa_split_hook", None)
+  if uaa_hook is not None:
+    uaa_hook.remove()
+    del module._uaa_split_hook
+  uaa_cache = getattr(getattr(module, "_cp_config", None), "_uaa_cache", None)
+  if uaa_cache is not None:
+    uaa_cache[0] = None
+    uaa_cache[1].clear()
+
+
 def _remove_context_parallel(module: torch.nn.Module, plan: dict) -> None:
   """Remove previously attached CP hooks.
 
@@ -112,6 +128,7 @@ def _remove_context_parallel(module: torch.nn.Module, plan: dict) -> None:
   :param plan: Plan used when hooks were registered.
   """
 
+  _remove_uaa_split_hook(module)
   for module_id, cp_model_plan in plan.items():
     submodule = _get_submodule_by_name(module, module_id)
     submodules = submodule if isinstance(submodule, list) else [submodule]
@@ -162,8 +179,11 @@ def _build_cp_hook(cp_model_plan, parallel_config, module_id: str, subplan_index
     hook_name = _CONTEXT_PARALLEL_INPUT_HOOK_TEMPLATE.format(module_id)
   elif _is_output_plan(cp_model_plan):
     output_plan = [cp_model_plan] if _is_cp_output_like(cp_model_plan) else list(cp_model_plan)
-    hook = _ContextParallelGatherHook(output_plan,
-                                      parallel_config) if parallel_config is not None else None
+    hook = _ContextParallelGatherHook(
+      output_plan,
+      parallel_config,
+      module_id=module_id,
+    ) if parallel_config is not None else None
     hook_name = _CONTEXT_PARALLEL_OUTPUT_HOOK_TEMPLATE.format(module_id)
   else:
     raise ValueError(f"Unsupported context parallel model plan type: {type(cp_model_plan)}")
@@ -270,10 +290,16 @@ class _ContextParallelSplitHook(ModelHook):
 class _ContextParallelGatherHook(ModelHook):
   """Gather configured outputs after forward."""
 
-  def __init__(self, metadata: list, parallel_config: _ContextParallelConfig) -> None:
+  def __init__(
+    self,
+    metadata: list,
+    parallel_config: _ContextParallelConfig,
+    module_id: str | None = None,
+  ) -> None:
     super().__init__()
     self.metadata = metadata
     self.parallel_config = parallel_config
+    self.module_id = module_id
 
   def post_forward(self, module: torch.nn.Module, output):
     is_tensor = isinstance(output, torch.Tensor)
@@ -304,7 +330,12 @@ class _ContextParallelGatherHook(ModelHook):
       gather_dim = getattr(cpm, "gather_dim")
       if self.parallel_config.ulysses_anything:
         output_list[index] = _PartitionAnythingSharder.unshard_anything(
-          output_list[index], gather_dim, self.parallel_config._flattened_mesh)
+          output_list[index],
+          gather_dim,
+          self.parallel_config._flattened_mesh,
+          uaa_cache=self.parallel_config._uaa_cache if self.module_id is not None else None,
+          cache_key=("gather", self.module_id, gather_dim, index),
+        )
       else:
         output_list[index] = _EquipartitionSharder.unshard(output_list[index], gather_dim,
                                                            self.parallel_config._flattened_mesh)
@@ -350,17 +381,24 @@ class _EquipartitionSharder:
 class _AllGatherAnythingFunction(torch.autograd.Function):
 
   @staticmethod
-  def forward(ctx, tensor: torch.Tensor, dim: int, group: dist.ProcessGroup):
+  def forward(
+    ctx,
+    tensor: torch.Tensor,
+    dim: int,
+    group: dist.ProcessGroup,
+    uaa_cache: list[Any] | None = None,
+    cache_key=None,
+  ):
     ctx.dim = dim
     ctx.group = group
     ctx.world_size = dist.get_world_size(group)
     ctx.rank = dist.get_rank(group)
-    return _all_gather_anything(tensor, dim, group)
+    return _all_gather_anything(tensor, dim, group, uaa_cache=uaa_cache, cache_key=cache_key)
 
   @staticmethod
   def backward(ctx, grad_output):
     grad_splits = torch.tensor_split(grad_output, ctx.world_size, dim=ctx.dim)
-    return grad_splits[ctx.rank], None, None
+    return grad_splits[ctx.rank], None, None, None, None
 
 
 class _PartitionAnythingSharder:
@@ -385,10 +423,18 @@ class _PartitionAnythingSharder:
     tensor: torch.Tensor,
     dim: int,
     mesh: torch.distributed.device_mesh.DeviceMesh,
+    uaa_cache: list[Any] | None = None,
+    cache_key=None,
   ) -> torch.Tensor:
     """Gather an unevenly sharded tensor back to each rank."""
 
-    return _AllGatherAnythingFunction.apply(tensor.contiguous(), dim, mesh.get_group())
+    return _AllGatherAnythingFunction.apply(
+      tensor.contiguous(),
+      dim,
+      mesh.get_group(),
+      uaa_cache,
+      cache_key,
+    )
 
 
 @functools.lru_cache(maxsize=64)
@@ -402,13 +448,26 @@ def _fill_gather_shapes(shape: tuple[int, ...], gather_dims: tuple[int, ...],
   return gather_shapes
 
 
-# Disable tracing: `_gather_size` does a real communication to collect per-rank
-# shard sizes, which cannot be faked under dynamo (symbolic shape mismatch).
+# Keep `@torch.compiler.disable` even when gather sizes hit `_uaa_cache`: torch 2.15 rejects
+# tracing real collectives + `.item()` (FakeTensor mismatch), and keeping this graph break prevents
+# Inductor from fusing output gathers into oversized Triton kernels.
 @torch.compiler.disable
-def _all_gather_anything(tensor: torch.Tensor, dim: int, group: dist.ProcessGroup) -> torch.Tensor:
+def _all_gather_anything(
+  tensor: torch.Tensor,
+  dim: int,
+  group: dist.ProcessGroup,
+  uaa_cache: list[Any] | None = None,
+  cache_key=None,
+) -> torch.Tensor:
   tensor = tensor.contiguous()
   shape = tensor.shape
-  gather_dims = tuple(_gather_size(shape[dim], group))
+  if uaa_cache is None or uaa_cache[0] is None:
+    gather_dims = tuple(_gather_size(shape[dim], group))
+  elif cache_key in uaa_cache[1]:
+    gather_dims = uaa_cache[1][cache_key]
+  else:
+    gather_dims = tuple(_gather_size(shape[dim], group))
+    uaa_cache[1][cache_key] = gather_dims
   gather_shapes = _fill_gather_shapes(tuple(shape), gather_dims, dim)
   gathered_tensors = [
     torch.empty(shape, device=tensor.device, dtype=tensor.dtype) for shape in gather_shapes

@@ -286,7 +286,7 @@ class _All2AllHeadChunkComm:
     chunk_heads = self._world_size * head_chunk
     impl = (_all_to_all_fused_qkv_any_fN_async if self._uneven else _all_to_all_fused_qkv_fN_async)
     # Split sizes here are per-rank sequence rows; the bf16 path below uses element counts.
-    extra = {"sizes": self._sizes} if self._uneven else {}
+    extra = {"seq_split_sizes": self._sizes} if self._uneven else {}
     for chunk_id in range(self._head_groups):
       head_begin = chunk_id * chunk_heads
       head_end = head_begin + chunk_heads
@@ -380,7 +380,7 @@ class _All2AllHeadChunkComm:
     self._state = "output_posting"
     if self.quantized:
       impl = (_all_to_all_single_any_o_fN_async if self._uneven else _all_to_all_single_o_fN_async)
-      extra = {"sizes": self._sizes} if self._uneven else {}
+      extra = {"seq_split_sizes": self._sizes} if self._uneven else {}
       wait = impl(
         out,
         self._group,

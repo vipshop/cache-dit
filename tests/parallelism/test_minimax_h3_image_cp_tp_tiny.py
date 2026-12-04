@@ -42,14 +42,18 @@ _IMAGE_ROWS = 6
 _REL_TOL = 1e-6
 
 
-def _build(device, dtype=torch.float32) -> MiniMaxH3ImageTransformer2DModel:
+def _build(
+  device,
+  dtype=torch.float32,
+  num_refiner_layers: int = 1,
+) -> MiniMaxH3ImageTransformer2DModel:
   torch.manual_seed(0)
   transformer = MiniMaxH3ImageTransformer2DModel(
     num_attention_heads=_HEADS,
     attention_head_dim=_HEAD_DIM,
     hidden_size=_HIDDEN,
     num_layers=2,
-    num_refiner_layers=1,
+    num_refiner_layers=num_refiner_layers,
     ffn_dim=_FFN,
     in_channels=_IN_CHANNELS,
     patch_size=_PATCH,
@@ -62,12 +66,17 @@ def _build(device, dtype=torch.float32) -> MiniMaxH3ImageTransformer2DModel:
   return transformer.to(device=device, dtype=dtype).eval()
 
 
-def _inputs(device, dtype=torch.float32) -> dict:
+def _inputs(
+  device,
+  dtype=torch.float32,
+  image_rows: int = _IMAGE_ROWS,
+  text_tokens: int = _TEXT_TOKENS,
+) -> dict:
   """One packed sequence: `[text | image rows]`, with two distinct timesteps."""
   generator = torch.Generator().manual_seed(3)
-  sequence_length = _TEXT_TOKENS + _IMAGE_ROWS
-  text_indices = torch.arange(0, _TEXT_TOKENS)
-  image_indices = torch.arange(_TEXT_TOKENS, sequence_length)
+  sequence_length = text_tokens + image_rows
+  text_indices = torch.arange(0, text_tokens)
+  image_indices = torch.arange(text_tokens, sequence_length)
   token_tags = torch.zeros(sequence_length, dtype=torch.long)
   token_tags[text_indices] = 1
   # The generated rows share one noise level; the text rows sit at a second one.
@@ -84,11 +93,11 @@ def _inputs(device, dtype=torch.float32) -> dict:
   return {
     "hidden_states":
     torch.randn(1,
-                _IMAGE_ROWS,
+                image_rows,
                 _IN_CHANNELS * _PATCH[0] * _PATCH[1] * _PATCH[2],
                 generator=generator).to(device=device, dtype=dtype),
     "encoder_hidden_states":
-    torch.randn(1, _TEXT_TOKENS, _TEXT_DIM, generator=generator).to(device=device, dtype=dtype),
+    torch.randn(1, text_tokens, _TEXT_DIM, generator=generator).to(device=device, dtype=dtype),
     "timestep":
     torch.tensor([0.7, 0.3], device=device, dtype=dtype),
     "timestep_indices":
@@ -215,3 +224,113 @@ def test_minimax_h3_image_cp_matches_single_rank_in_fp32():
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs four GPUs")
 def test_minimax_h3_image_tp2_cp2_hybrid_matches_single_rank_in_fp32():
   mp.spawn(_run_rank, args=(4, "cp_tp"), nprocs=4, join=True)
+
+
+def _run_uaa_lockstep_rank(rank: int, world: int, compiled: bool) -> None:
+  os.environ["MASTER_ADDR"] = "127.0.0.1"
+  os.environ["MASTER_PORT"] = str(_PORT + (4 if compiled else 3))
+  torch.cuda.set_device(rank)
+  torch.distributed.init_process_group("cpu:gloo,cuda:nccl", rank=rank, world_size=world)
+  device = f"cuda:{rank}"
+
+  try:
+    import cache_dit.distributed as distributed
+    import cache_dit.distributed.communicate.primitives as primitives
+    from cache_dit.compile import set_compile_configs
+
+    transformer = _build(device, num_refiner_layers=2)
+    distributed.enable_parallelism(
+      transformer,
+      ParallelismConfig(ulysses_size=world, ulysses_anything=True),
+    )
+
+    orig_gather_sizes = primitives._gather_sizes
+    gather_count = [0]
+
+    def _counting_gather_sizes(sizes, group):
+      gather_count[0] += 1
+      return orig_gather_sizes(sizes, group)
+
+    primitives._gather_sizes = _counting_gather_sizes
+    try:
+      # Alternating odd/even total sequence lengths: 11 -> 12 -> 11 -> 13.
+      schedule = [
+        (5, 6, 0, 3),
+        (5, 6, 1, 0),
+        (6, 6, 0, 3),
+        (6, 6, 1, 0),
+        (5, 6, 2, 3),
+        (7, 6, 0, 3),
+        (7, 6, 1, 0),
+      ]
+      inputs_by_shape = {
+        (text_tokens, image_rows): _inputs(device, image_rows=image_rows, text_tokens=text_tokens)
+        for text_tokens, image_rows, _, _ in schedule
+      }
+
+      dynamo_utils = None
+      if compiled:
+        import torch._dynamo as dynamo
+        import torch._dynamo.utils as dynamo_utils
+
+        dynamo.reset()
+        dynamo_utils.counters.clear()
+        set_compile_configs(cuda_graphs=False, ulysses_anything=True, descent_tuning=False)
+        transformer.compile_repeated_blocks(fullgraph=False, dynamic=False)
+
+      cached_outputs = []
+      frames_history = []
+      with torch.no_grad():
+        for text_tokens, image_rows, step, expected_gathers in schedule:
+          before = gather_count[0]
+          out = transformer(**{
+            **inputs_by_shape[(text_tokens, image_rows)],
+            "pdd_step_index": step,
+          })[0]
+          assert out.shape == (1, image_rows, _IN_CHANNELS * _PATCH[0] * _PATCH[1] * _PATCH[2])
+          assert gather_count[0] - before == expected_gathers, (
+            text_tokens + image_rows,
+            step,
+            gather_count[0] - before,
+          )
+          cached_outputs.append(out.cpu())
+          if dynamo_utils is not None:
+            frames_history.append(dynamo_utils.counters["frames"]["total"])
+
+      if compiled:
+        # Repeated steps and returning to a previously compiled shape must not recompile.
+        assert frames_history[1] == frames_history[0]
+        assert frames_history[3] == frames_history[2]
+        assert frames_history[4] == frames_history[3]
+        assert frames_history[6] == frames_history[5]
+        return
+
+      # remove_parallelism_stats must disarm `_uaa_cache` so subsequent forwards run uncached
+      # and stay bit-exact with the cached outputs above.
+      distributed.remove_parallelism_stats(transformer)
+      with torch.no_grad():
+        for idx, (text_tokens, image_rows, step, _) in enumerate(schedule):
+          before = gather_count[0]
+          uncached_out = transformer(
+            **{
+              **inputs_by_shape[(text_tokens, image_rows)],
+              "pdd_step_index": step,
+            })[0].cpu()
+          # Uncached: 4 attn modules (2 refiner + 2 blocks) + 1 gather = 5 packed gathers/step.
+          assert gather_count[0] - before == 5
+          if rank == 0:
+            assert torch.equal(cached_outputs[idx], uncached_out)
+    finally:
+      primitives._gather_sizes = orig_gather_sizes
+  finally:
+    torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_minimax_h3_image_uaa_lockstep_cache_alternating_sequences_and_bitwise_parity():
+  mp.spawn(_run_uaa_lockstep_rank, args=(2, False), nprocs=2, join=True)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_minimax_h3_image_uaa_compile_repeated_blocks_alternating_shapes():
+  mp.spawn(_run_uaa_lockstep_rank, args=(2, True), nprocs=2, join=True)

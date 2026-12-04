@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Tuple, List, Callable, Optional
+from typing import Any, TYPE_CHECKING, Tuple, List, Callable, Optional, Sequence
 
 import os
 import torch
@@ -126,6 +126,40 @@ def _get_rank_world_size(group: dist.ProcessGroup, ) -> Tuple[int, int]:
   return rank, world_size
 
 
+def _gather_sizes(
+  sizes: Sequence[int],
+  group: dist.ProcessGroup,
+) -> List[List[int]]:
+  """Gather one or more local integer extents from all ranks in one collective.
+
+  :param sizes: Local integer extents contributed by the current rank.
+  :param group: Process group participating in the collective.
+  :returns: Per-entry lists of per-rank extents across the process group.
+  """
+  # NOTE(Serving/CP Safety):
+  # Never cache this collective keyed on per-rank local `sizes`: in UAA mode
+  # `S_LOCAL` can differ across ranks, so local keys can hit on one rank and
+  # miss on another, causing a distributed hang. Caching is only safe via the
+  # root-forward lockstep `_uaa_cache`, which invalidates from unsharded global
+  # input shapes seen identically by every CP rank.
+  world_size = dist.get_world_size(group=group)
+  # HACK: Use Gloo backend for all_gather to avoid H2D and D2H overhead
+  comm_backends = str(dist.get_backend(group=group))
+  # NOTE: e.g., dist.init_process_group(backend="cpu:gloo,cuda:nccl")
+  gather_device = "cpu" if "cpu" in comm_backends else current_platform.default_device()
+  count = len(sizes)
+  gathered = [
+    torch.empty((count, ), device=gather_device, dtype=torch.int64) for _ in range(world_size)
+  ]
+  dist.all_gather(
+    gathered,
+    torch.tensor(sizes, device=gather_device, dtype=torch.int64),
+    group=group,
+  )
+  # NOTE: Avoid `.tolist()` here because Inductor rejects aten._local_scalar_dense.default.
+  return [[rank_sizes[i].item() for rank_sizes in gathered] for i in range(count)]
+
+
 def _gather_size(size: int, group: dist.ProcessGroup) -> List[int]:
   """Gather the local size from all ranks.
 
@@ -133,37 +167,7 @@ def _gather_size(size: int, group: dist.ProcessGroup) -> List[int]:
   :param group: Process group participating in the collective.
   :returns: Per-rank local sizes gathered across the process group.
   """
-  # NOTE(Serving/CP Safety):
-  # Do NOT cache this collective result.
-  #
-  # In "Ulysses Anything" mode, `size` (e.g. per-rank local seq_len / S_LOCAL)
-  # may legitimately differ across ranks. If we cache based on the *local* `size`,
-  # different ranks can have different cache hit/miss patterns across time.
-  #
-  # That can lead to a catastrophic distributed hang:
-  # - some ranks hit cache and *skip* dist.all_gather()
-  # - other ranks miss cache and *enter* dist.all_gather()
-  # This mismatched collective participation will stall the process group and
-  # eventually trigger NCCL watchdog timeouts (often surfacing later as ALLTOALL
-  # timeouts in Ulysses attention).
-  world_size = dist.get_world_size(group=group)
-  # HACK: Use Gloo backend for all_gather to avoid H2D and D2H overhead
-  comm_backends = str(dist.get_backend(group=group))
-  # NOTE: e.g., dist.init_process_group(backend="cpu:gloo,cuda:nccl")
-  gather_device = "cpu" if "cpu" in comm_backends else current_platform.default_device()
-  gathered_sizes = [
-    torch.empty((1, ), device=gather_device, dtype=torch.int64) for _ in range(world_size)
-  ]
-  dist.all_gather(
-    gathered_sizes,
-    torch.tensor([size], device=gather_device, dtype=torch.int64),
-    group=group,
-  )
-
-  gathered_sizes = [s[0].item() for s in gathered_sizes]
-  # NOTE: DON'T use tolist here due to graph break - Explanation:
-  # Backend compiler `inductor` failed with aten._local_scalar_dense.default
-  return gathered_sizes
+  return _gather_sizes((size, ), group)[0]
 
 
 def _split_head_sizes(
@@ -333,6 +337,8 @@ class _All2AllComm:
     "_v_impl",
     "_o_impl",
     "_lse_impl",
+    "_uaa_slot",
+    "_uaa_cache",
   )
 
   def __init__(self, _cp_config: "_ContextParallelConfig"):
@@ -351,6 +357,8 @@ class _All2AllComm:
     self._v_impl = self._q_impl
     self._o_impl = _select_all_to_all_o_async_impl(_cp_config)
     self._lse_impl = _select_all_to_all_o_async_impl(_cp_config, bits=0)
+    self._uaa_slot: Optional[str] = getattr(_cp_config, "_uaa_slot", None)
+    self._uaa_cache: Optional[List[Any]] = getattr(_cp_config, "_uaa_cache", None)
 
   @property
   def group(self) -> dist.ProcessGroup:
@@ -400,11 +408,38 @@ class _All2AllComm:
 
     return self._metadata
 
+  # Keep cache lookup and size collective opaque to Dynamo so `_uaa_cache` mutations never
+  # trigger guard recompiles and Inductor keeps the attention communication graph break.
+  @torch.compiler.disable
+  def resolve_uaa_splits(
+    self,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+  ) -> Tuple[List[int], List[int], List[int]]:
+    """Resolve per-rank UAA sequence splits for Q/K/V, using the lockstep slot cache when active.
+
+    :param query: Local query tensor shaped `(B, S_Q_LOCAL, H, D)`.
+    :param key: Local key tensor shaped `(B, S_K_LOCAL, H, D)`.
+    :param value: Local value tensor shaped `(B, S_V_LOCAL, H, D)`.
+    :returns: Tuple `(q_splits, k_splits, v_splits)` of per-rank sequence lengths.
+    """
+    # Always pack all three lengths so every rank sends a fixed 3-int64 tensor even when
+    # Q and K/V happen to have equal local lengths on one rank and unequal lengths on another.
+    if self._uaa_cache is None or self._uaa_cache[0] is None or self._uaa_slot is None:
+      return tuple(_gather_sizes((query.shape[1], key.shape[1], value.shape[1]), self._group))
+    slot_cache = self._uaa_cache[1]
+    if self._uaa_slot not in slot_cache:
+      slot_cache[self._uaa_slot] = tuple(
+        _gather_sizes((query.shape[1], key.shape[1], value.shape[1]), self._group))
+    return slot_cache[self._uaa_slot]
+
   def _launch(
     self,
     impl: Callable[..., Callable[[], torch.Tensor]],
     x: torch.Tensor,
     allow_implicit_init: bool = False,
+    seq_split_sizes: Optional[List[int]] = None,
     **metadata,
   ) -> _All2AllAsyncHandle:
     resolved_metadata = self._resolve_metadata(
@@ -412,9 +447,14 @@ class _All2AllComm:
       allow_implicit_init=allow_implicit_init,
       **metadata,
     )
-    resolved_metadata["group_size"] = self._quant_group_size
-    resolved_metadata["bits"] = self._quant_bits
-    return _All2AllAsyncHandle(impl(x, self._group, **resolved_metadata))
+    launch_kwargs = {
+      **resolved_metadata,
+      "group_size": self._quant_group_size,
+      "bits": self._quant_bits,
+    }
+    if seq_split_sizes is not None:
+      launch_kwargs["seq_split_sizes"] = seq_split_sizes
+    return _All2AllAsyncHandle(impl(x, self._group, **launch_kwargs))
 
   def send_q(self, query: torch.Tensor, **metadata) -> _All2AllAsyncHandle:
     """Launch async all-to-all for the query tensor."""
@@ -436,16 +476,22 @@ class _All2AllComm:
     """Launch async all-to-all for LSE on the non-fp8 path."""
     return self._launch(self._lse_impl, lse, **metadata)
 
-  def all_gather_tensor_dim(self, x: torch.Tensor, dim: int) -> torch.Tensor:
+  def all_gather_tensor_dim(
+    self,
+    x: torch.Tensor,
+    dim: int,
+    dim_sizes: Optional[List[int]] = None,
+  ) -> torch.Tensor:
     """Gather a tensor across the Ulysses group along one dimension.
 
     :param x: Local tensor shard.
     :param dim: Dimension to concatenate gathered shards on.
+    :param dim_sizes: Optional pre-gathered per-rank sizes along `dim`.
     :returns: Tensor gathered across the Ulysses process group.
     """
     x = x.contiguous()
     shape = list(x.shape)
-    dim_sizes = _gather_size(shape[dim], self._group)
+    dim_sizes = dim_sizes or _gather_size(shape[dim], self._group)
     gathered = []
     for dim_size in dim_sizes:
       current_shape = list(shape)
@@ -460,6 +506,8 @@ class _All2AllComm:
     key: torch.Tensor,
     value: torch.Tensor,
     num_q_heads: int,
+    k_splits: Optional[List[int]] = None,
+    v_splits: Optional[List[int]] = None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather K/V sequence shards and select K/V heads for the local Q shard.
 
@@ -467,10 +515,12 @@ class _All2AllComm:
     :param key: Local key tensor before sequence gather.
     :param value: Local value tensor before sequence gather.
     :param num_q_heads: Global query head count before Ulysses.
+    :param k_splits: Optional pre-gathered per-rank key sequence lengths.
+    :param v_splits: Optional pre-gathered per-rank value sequence lengths.
     :returns: K/V tensors matching the local Q head count.
     """
-    key = self.all_gather_tensor_dim(key, dim=1)
-    value = self.all_gather_tensor_dim(value, dim=1)
+    key = self.all_gather_tensor_dim(key, dim=1, dim_sizes=k_splits)
+    value = self.all_gather_tensor_dim(value, dim=1, dim_sizes=v_splits)
     num_kv_heads = key.shape[2]
     if num_kv_heads == query.shape[2] and num_q_heads == num_kv_heads:
       # Identity only when the local Q window needs every KV head verbatim
@@ -590,20 +640,28 @@ class _FusedAll2AllComm(_All2AllComm):
     """Return whether this communicator can use one fused QKV collective."""
     return self._fused_impl is not None
 
-  def send_qkv(self, query: torch.Tensor, key: torch.Tensor,
-               value: torch.Tensor) -> _All2AllAsyncHandle:
+  def send_qkv(
+    self,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    seq_split_sizes: Optional[List[int]] = None,
+  ) -> _All2AllAsyncHandle:
     """Launch one fused QKV all-to-all and return a handle yielding three tensors."""
     if self._fused_impl is None:
       raise RuntimeError(
         "Fused QKV communication requires FP4, FP6, or FP8 communication quantization.")
     self._resolve_metadata(query, allow_implicit_init=True)
-    wait = self._fused_impl(query,
-                            key,
-                            value,
-                            self._group,
-                            group_size=self._quant_group_size,
-                            bits=self._quant_bits,
-                            quantize_k=self._quantize_k)
+    wait = self._fused_impl(
+      query,
+      key,
+      value,
+      self._group,
+      group_size=self._quant_group_size,
+      bits=self._quant_bits,
+      quantize_k=self._quantize_k,
+      seq_split_sizes=seq_split_sizes,
+    )
     return _All2AllAsyncHandle(wait)
 
 
@@ -915,13 +973,13 @@ def _launch_fused_qkv_fN(
   group_size: int,
   bits: int,
   quantize_k: bool,
-  sizes: Optional[List[int]] = None
+  seq_split_sizes: Optional[List[int]] = None,
 ) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
   """Launch one fused QKV collective using per-tensor legacy widths and partition-major bytes.
 
-  :param sizes: Optional per-rank local sequence lengths; when given it replaces the internal all-
-    gather so callers with a shared view of the split sizes skip a host-synchronizing collective per
-    head chunk.
+  :param seq_split_sizes: Optional per-rank local sequence lengths; when given it replaces the
+    internal all-gather so callers with a shared view of the split sizes skip a host-synchronizing
+    collective per head chunk.
   """
   _, world_size = _get_rank_world_size(group)
   B, S_LOCAL, _, D = query.shape
@@ -937,8 +995,8 @@ def _launch_fused_qkv_fN(
   k_heads = key.shape[2] // world_size
   v_heads = value.shape[2] // world_size
   input_split_sizes = [S_LOCAL] * world_size
-  if sizes is not None:
-    output_split_sizes = list(sizes)
+  if seq_split_sizes is not None:
+    output_split_sizes = list(seq_split_sizes)
   else:
     output_split_sizes = _gather_size(S_LOCAL, group) if uneven else input_split_sizes
 
@@ -980,15 +1038,19 @@ def _all_to_all_fused_qkv_fN_async(query: torch.Tensor, key: torch.Tensor, value
                                    group: dist.ProcessGroup, **kwargs) -> Callable:
   """Launch fused QKV communication with evenly split local sequence lengths."""
   return _launch_fused_qkv_fN(query, key, value, group, False, kwargs.get("group_size", 0),
-                              kwargs["bits"], kwargs.get("quantize_k", True), kwargs.get("sizes"))
+                              kwargs["bits"], kwargs.get("quantize_k", True),
+                              kwargs.get("seq_split_sizes"))
 
 
+# Keep @torch.compiler.disable even with cached seq_split_sizes: torch 2.15 rejects tracing
+# closures/collectives and this graph break prevents whole-block Inductor fusion (>30 min warmup).
 @torch.compiler.disable
 def _all_to_all_fused_qkv_any_fN_async(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
                                        group: dist.ProcessGroup, **kwargs) -> Callable:
   """Launch fused QKV communication with uneven local sequence lengths."""
   return _launch_fused_qkv_fN(query, key, value, group, True, kwargs.get("group_size", 0),
-                              kwargs["bits"], kwargs.get("quantize_k", True), kwargs.get("sizes"))
+                              kwargs["bits"], kwargs.get("quantize_k", True),
+                              kwargs.get("seq_split_sizes"))
 
 
 def _padded_last_dim(head_size: int, element_size: int) -> int:
@@ -1145,7 +1207,7 @@ def _all_to_all_single_any_qkv_async(
   # S_LOCAL maybe not equal for all ranks in dynamic shape case,
   # since we don't know the actual shape before this timing, thus,
   # we have to use all gather to collect the S_LOCAL first.
-  output_split_sizes = _gather_size(S_LOCAL, group)
+  output_split_sizes = kwargs.get("seq_split_sizes") or _gather_size(S_LOCAL, group)
   packed_D = _padded_last_dim(D, x.element_size())
   x = _pad_last_dim(x, packed_D)
   # (world_size, S_LOCAL, B, H_LOCAL, packed_D)
@@ -1206,7 +1268,7 @@ def _all_to_all_single_any_o_async(
   # S_LOCAL = input_split_sizes[rank]
 
   S_LOCAL = kwargs.get("Q_S_LOCAL")
-  input_split_sizes = _gather_size(S_LOCAL, group)
+  input_split_sizes = kwargs.get("seq_split_sizes") or _gather_size(S_LOCAL, group)
   output_split_sizes = [S_LOCAL] * world_size
   packed_D = _padded_last_dim(D, x.element_size())
   x = _pad_last_dim(x, packed_D)
@@ -1258,7 +1320,7 @@ def _all_to_all_single_any_qkv_fN_async(
   # S_LOCAL maybe not equal for all ranks in dynamic shape case,
   # since we don't know the actual shape before this timing, thus,
   # we have to use all gather to collect the S_LOCAL first.
-  output_split_sizes = _gather_size(S_LOCAL, group)
+  output_split_sizes = kwargs.get("seq_split_sizes") or _gather_size(S_LOCAL, group)
   # NOTE: The `if` branch will introduce graph break for torch.compile,
   # so, we choose to disable the even split optimization implementation
   # _all_to_all_single for now.
@@ -1320,8 +1382,9 @@ def _all_to_all_single_any_o_fN_async(
   # S_LOCAL = input_split_sizes[rank]
 
   S_LOCAL = kwargs.get("Q_S_LOCAL")
-  sizes = kwargs.get("sizes")
-  input_split_sizes = list(sizes) if sizes is not None else _gather_size(S_LOCAL, group)
+  seq_split_sizes = kwargs.get("seq_split_sizes")
+  input_split_sizes = (list(seq_split_sizes) if seq_split_sizes is not None else _gather_size(
+    S_LOCAL, group))
   output_split_sizes = [S_LOCAL] * world_size
   min_width = _fN_row_min_width(D, group_size, 2, bits)
   packed_head_size = _fN_packed_row_width(input_split_sizes + output_split_sizes,

@@ -73,21 +73,30 @@ class UlyssesAttention(torch.autograd.Function):
       )
       return comm.send_group_aligned_gqa_o(out, q_split_sizes, local_sequence_length)
 
-    if cp_gqa_strategy != "replicate_kv_sequence" and comm.fused_enabled:
-      query, key, value = comm.send_qkv(query, key, value).wait()
-    else:
-      # BF16 and replicated-KV strategies retain the separate path; LSE is always BF16.
-      query_wait = comm.send_q(query)
-      query = query_wait.wait()  # type: torch.Tensor
+    q_splits = k_splits = v_splits = None
+    if _cp_config.ulysses_anything:
+      q_splits, k_splits, v_splits = comm.resolve_uaa_splits(query, key, value)
 
-      if cp_gqa_strategy == "replicate_kv_sequence":
-        key, value = comm.gather_replicated_kv_for_local_q(query, key, value, num_q_heads)
-        enable_gqa = False
-      else:
-        key_wait = comm.send_k(key)
-        value_wait = comm.send_v(value)
-        key = key_wait.wait()  # type: torch.Tensor
-        value = value_wait.wait()  # type: torch.Tensor
+    if cp_gqa_strategy != "replicate_kv_sequence" and comm.fused_enabled:
+      query, key, value = comm.send_qkv(query, key, value, seq_split_sizes=q_splits).wait()
+    elif cp_gqa_strategy == "replicate_kv_sequence":
+      query = comm.send_q(query, seq_split_sizes=q_splits).wait()
+      key, value = comm.gather_replicated_kv_for_local_q(
+        query,
+        key,
+        value,
+        num_q_heads,
+        k_splits=k_splits,
+        v_splits=v_splits,
+      )
+      enable_gqa = False
+    else:
+      # BF16 and separate quantized paths retain Q-first overlap; LSE is always BF16.
+      query = comm.send_q(query, seq_split_sizes=q_splits).wait()
+      key_wait = comm.send_k(key, seq_split_sizes=k_splits)
+      value_wait = comm.send_v(value, seq_split_sizes=v_splits)
+      key = key_wait.wait()  # type: torch.Tensor
+      value = value_wait.wait()  # type: torch.Tensor
 
     out = forward_op(
       ctx,
@@ -106,11 +115,11 @@ class UlyssesAttention(torch.autograd.Function):
     if return_lse:
       out, lse, *_ = out
 
-    out_wait = comm.send_o(out)
+    out_wait = comm.send_o(out, seq_split_sizes=q_splits)
 
     if return_lse:
       lse = lse.unsqueeze(-1)  # (B, S_Q_GLOBAL, H_LOCAL, D=1)
-      lse_wait = comm.send_lse(lse)
+      lse_wait = comm.send_lse(lse, seq_split_sizes=q_splits)
       out = out_wait.wait()  # type: torch.Tensor
       lse = lse_wait.wait()  # type: torch.Tensor
       lse = lse.squeeze(-1).contiguous()  # (B, S_Q_LOCAL, H_GLOBAL)
