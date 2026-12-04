@@ -247,7 +247,6 @@ def _resolve_head_chunk_groups(
 
 
 @torch.compiler.disable
-@torch.compiler.disable
 def _validate_head_chunk_schedule(
   group: dist.ProcessGroup,
   device: torch.device,
