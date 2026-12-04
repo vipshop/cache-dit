@@ -109,6 +109,12 @@ __device__ __forceinline__ void w6a6_store_e2m3x16(uint8_t *output, float const 
   reinterpret_cast<uint32_t *>(output)[2] = (w2 >> 16) | (w3 << 8);
 }
 
+__device__ __forceinline__ void w6a6_st_shared_u128(uint32_t smem_addr, uint4 const &value) {
+  asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(smem_addr), "r"(value.x),
+               "r"(value.y), "r"(value.z), "r"(value.w)
+               : "memory");
+}
+
 template <int kRank>
 struct W6A6QuantTraits {
   static constexpr int kBM = kW6A6QuantBM;
@@ -116,7 +122,7 @@ struct W6A6QuantTraits {
   static constexpr int kThreads = kW6A6QuantThreads;
   static constexpr int kXBytes = kBM * kBK * 2;
   static constexpr int kLBytes = kRank * kBK * 2;
-  static constexpr int kSmemBytes = kXBytes + kLBytes;
+  static constexpr int kSmemBytes = kRank > 0 ? kXBytes + kLBytes : 0;
 
   using Element = cutlass::bfloat16_t;
   using MmaAtom = MMA_Atom<SM80_16x8x16_F32BF16BF16F32_TN>;
@@ -156,6 +162,39 @@ __global__ void __launch_bounds__(kW6A6QuantThreads, 1)
   // Row base of the packed scale rows; each chunk below indexes its own 32-wide group.
   const int64_t out_row_bytes = static_cast<int64_t>(K) * 3 / 4;
 
+  constexpr int kChunksPerRow = kBK / 16;
+  constexpr int kXChunks = kBM * kChunksPerRow;
+  constexpr int kLChunks = (kRank > 0 ? kRank : 1) * kChunksPerRow;
+  constexpr int kXPerThread = (kXChunks + kW6A6QuantThreads - 1) / kW6A6QuantThreads;
+  constexpr int kLPerThread = (kLChunks + kW6A6QuantThreads - 1) / kW6A6QuantThreads;
+
+  // Hoist loop-invariant column offset and 32-bit swizzled SMEM addresses for direct STS.128.
+  const int s_col = (tid % kChunksPerRow) * 16;
+  uint32_t sx_addr[kXPerThread][2];
+  uint32_t sl_addr[kLPerThread][2];
+  if constexpr (kRank > 0) {
+#pragma unroll
+    for (int i = 0; i < kXPerThread; ++i) {
+      const int row = (tid + i * kW6A6QuantThreads) / kChunksPerRow;
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        sx_addr[i][half] = cast_smem_ptr_to_uint(&sX(row, s_col + half * 8));
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < kLPerThread; ++i) {
+      const int chunk = tid + i * kW6A6QuantThreads;
+      if constexpr (kLChunks % kW6A6QuantThreads != 0) {
+        if (chunk >= kLChunks) break;
+      }
+      const int row = chunk / kChunksPerRow;
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        sl_addr[i][half] = cast_smem_ptr_to_uint(&sL(row, s_col + half * 8));
+      }
+    }
+  }
+
   typename Traits::TiledMma mma;
   auto thr_mma = mma.get_thread_slice(tid);
   auto tCrD = partition_fragment_C(mma, Shape<Int<kBM>, Int<(kRank > 0 ? kRank : 16)>>{});
@@ -171,12 +210,6 @@ __global__ void __launch_bounds__(kW6A6QuantThreads, 1)
   auto tCrX_view = s2r_thr_x.retile_D(tCrX);
   auto tCrL_view = s2r_thr_l.retile_D(tCrL);
 
-  constexpr int kChunksPerRow = kBK / 16;
-  constexpr int kXChunks = kBM * kChunksPerRow;
-  constexpr int kLChunks = (kRank > 0 ? kRank : 1) * kChunksPerRow;
-  constexpr int kXPerThread = (kXChunks + kW6A6QuantThreads - 1) / kW6A6QuantThreads;
-  constexpr int kLPerThread = (kLChunks + kW6A6QuantThreads - 1) / kW6A6QuantThreads;
-
   // Software pipeline: tile kt+1 is loaded into a second register set right after tile kt reaches
   // shared memory, so its HBM latency overlaps the MMA and the quantization of tile kt.
   uint4 x_regs[2][kXPerThread][2];
@@ -191,11 +224,10 @@ __global__ void __launch_bounds__(kW6A6QuantThreads, 1)
         if (chunk >= kXChunks) break;
       }
       const int row = chunk / kChunksPerRow;
-      const int col = (chunk % kChunksPerRow) * 16;
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
         x_regs[buf][i][half] = *reinterpret_cast<uint4 const *>(
-          input + static_cast<int64_t>(m0 + row) * K + k0 + col + half * 8);
+          input + static_cast<int64_t>(m0 + row) * K + k0 + s_col + half * 8);
       }
     }
     if constexpr (kRank > 0) {
@@ -206,11 +238,10 @@ __global__ void __launch_bounds__(kW6A6QuantThreads, 1)
           if (chunk >= kLChunks) break;
         }
         const int row = chunk / kChunksPerRow;
-        const int col = (chunk % kChunksPerRow) * 16;
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
           l_regs[buf][i][half] = *reinterpret_cast<uint4 const *>(
-            lora_down + static_cast<int64_t>(row) * K + k0 + col + half * 8);
+            lora_down + static_cast<int64_t>(row) * K + k0 + s_col + half * 8);
         }
       }
     }
@@ -219,59 +250,47 @@ __global__ void __launch_bounds__(kW6A6QuantThreads, 1)
   auto process_tile = [&](int kt, auto buf_tag) {
     constexpr int buf = decltype(buf_tag)::value;
     const int k0 = kt * kBK;
-#pragma unroll
-    for (int i = 0; i < kXPerThread; ++i) {
-      const int chunk = tid + i * kW6A6QuantThreads;
-      if constexpr (kXChunks % kW6A6QuantThreads != 0) {
-        if (chunk >= kXChunks) break;
-      }
-      const int row = chunk / kChunksPerRow;
-      const int col = (chunk % kChunksPerRow) * 16;
-#pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        *reinterpret_cast<uint4 *>(&sX(row, col + half * 8)) = x_regs[buf][i][half];
-      }
-    }
     if constexpr (kRank > 0) {
 #pragma unroll
-      for (int i = 0; i < kLPerThread; ++i) {
-        const int chunk = tid + i * kW6A6QuantThreads;
-        if constexpr (kLChunks % kW6A6QuantThreads != 0) {
-          if (chunk >= kLChunks) break;
-        }
-        const int row = chunk / kChunksPerRow;
-        const int col = (chunk % kChunksPerRow) * 16;
+      for (int i = 0; i < kXPerThread; ++i) {
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
-          *reinterpret_cast<uint4 *>(&sL(row, col + half * 8)) = l_regs[buf][i][half];
+          w6a6_st_shared_u128(sx_addr[i][half], x_regs[buf][i][half]);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < kLPerThread; ++i) {
+        if constexpr (kLChunks % kW6A6QuantThreads != 0) {
+          if (tid + i * kW6A6QuantThreads >= kLChunks) break;
+        }
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+          w6a6_st_shared_u128(sl_addr[i][half], l_regs[buf][i][half]);
         }
       }
     }
     if (kt + 1 < kt_end) load_tile(kt + 1, Int<buf ^ 1>{});
-    __syncthreads();
     if constexpr (kRank > 0) {
+      __syncthreads();
       copy(s2r_copy_x, tCsX, tCrX_view);
       copy(s2r_copy_l, tCsL, tCrL_view);
       cute::gemm(mma, tCrX, tCrL, tCrD);
+      if (kt + 1 < kt_end) __syncthreads();
+    }
+    W6A6Vec8BF16 s[2];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      s[half].raw = *reinterpret_cast<uint4 const *>(smooth + k0 + s_col + half * 8);
     }
 #pragma unroll
     for (int i = 0; i < kXPerThread; ++i) {
-      const int chunk = tid + i * kW6A6QuantThreads;
-      if constexpr (kXChunks % kW6A6QuantThreads != 0) {
-        if (chunk >= kXChunks) break;
-      }
-      const int row = chunk / kChunksPerRow;
-      const int col = (chunk % kChunksPerRow) * 16;
-      const int64_t offset = static_cast<int64_t>(m0 + row) * out_row_bytes + (k0 + col) * 3 / 4;
-      W6A6Vec8BF16 x[2], s[2];
-#pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        x[half].raw = x_regs[buf][i][half];
-        s[half].raw = *reinterpret_cast<uint4 const *>(smooth + k0 + col + half * 8);
-      }
+      const int row = (tid + i * kW6A6QuantThreads) / kChunksPerRow;
+      const int64_t offset = static_cast<int64_t>(m0 + row) * out_row_bytes + (k0 + s_col) * 3 / 4;
+      W6A6Vec8BF16 x[2];
       float values[16];
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
+        x[half].raw = x_regs[buf][i][half];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
           values[half * 8 + j] =
@@ -286,12 +305,11 @@ __global__ void __launch_bounds__(kW6A6QuantThreads, 1)
       amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, 1));
       const uint8_t sf = w6a6_sf_code(amax);
       if ((tid & 1) == 0) {
-        asf[tile_blocked_sf_offset(m0 + row, (k0 + col) / kW6A6SfVec, K / 128)] = sf;
+        asf[tile_blocked_sf_offset(m0 + row, (k0 + s_col) / kW6A6SfVec, K / 128)] = sf;
       }
       const float inv_scale = w6a6_sf_inverse(sf);
       w6a6_store_e2m3x16(output + offset, values, inv_scale);
     }
-    __syncthreads();
   };
 
   load_tile(kt_begin, Int<0>{});
@@ -348,13 +366,14 @@ static __global__ void quantize_w6a6_finalize_kernel(float const *__restrict__ l
   }
 }
 
-// Number of active K splits for the fused producer, guaranteeing every launched split covers at
-// least one K tile so its scratch slice is always initialized before finalize.
+// Number of active K splits for the fused producer: fills one full GPU wave (no tail wave at 1
+// CTA/SM), caps small-M split depth at 32 to bound finalize cost, and guarantees every launched
+// split covers at least one K tile.
 inline int w6a6_quant_k_splits(int M, int K) {
   const int row_blocks = std::max(1, M / kW6A6QuantBM);
   const int nKt = std::max(1, K / kW6A6QuantBK);
-  const int target = (256 + row_blocks - 1) / row_blocks;
-  const int splits = std::max(1, std::min(nKt, target));
+  const int target = std::max(1, getCurrentDeviceProperties()->multiProcessorCount / row_blocks);
+  const int splits = std::max(1, std::min({nKt, target, 32}));
   const int tiles_per_split = (nKt + splits - 1) / splits;
   return (nKt + tiles_per_split - 1) / tiles_per_split;
 }
