@@ -71,6 +71,20 @@ def test_pipeline_defaults_to_cuda_resources(fake_ray, npu_config):
   engine.shutdown()
 
 
+def test_pipeline_object_store_transfer_reserves_one_npu(fake_ray, npu_config):
+  """Use the NPU resource even when loading a serialized pipeline."""
+  npu_config.ray_transfer_fn = None
+  npu_config.ray_transfer_backend = "object_store"
+  pipe = SimpleNamespace(transformer=None, components={})
+
+  engine = RayPipelineEngine(pipe, npu_config)
+
+  fake_ray.remote_worker.options.assert_called_once_with(resources={"NPU": 1})
+  fake_ray.put.assert_called_once_with(pipe)
+  fake_ray.actor.load_pipeline.remote.assert_called_once_with(fake_ray.put.return_value)
+  engine.shutdown()
+
+
 @pytest.mark.parametrize(
   ("total", "available", "message"),
   [(0, 0, "no NPU resources"), (1, 0, "NPU resources are in use")],
@@ -128,7 +142,10 @@ def test_worker_binds_local_npu_index_without_process_group(monkeypatch, npu_con
   make_device = Mock(return_value=device)
   init_process_group = Mock()
   monkeypatch.setattr(torch, "npu", npu, raising=False)
-  monkeypatch.setattr(worker, "torch", SimpleNamespace(device=make_device))
+  real_device = torch.device
+  monkeypatch.setattr(
+    torch, "device", lambda kind, *index: make_device(kind, *index)
+    if kind == "npu" else real_device(kind, *index))
   monkeypatch.setattr(worker, "init_worker_process_group", init_process_group)
 
   actor = worker.DiTPipelineWorker(0, 1, npu_config, None, None, 0)

@@ -7,7 +7,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-import uvicorn
 
 from cache_dit.cli import optimize
 from cache_dit.cli.registers import TaskType
@@ -17,6 +16,7 @@ from cache_dit.cli.serve import cli
 @pytest.fixture
 def serve_startup(monkeypatch):
   """Use a fake model to check startup ordering and cleanup."""
+  uvicorn = pytest.importorskip("uvicorn")
   args = Namespace(
     task=None,
     model="flux",
