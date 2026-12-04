@@ -75,11 +75,11 @@ class QuantizeBackend(Enum):
       except ImportError:
         return False
     elif backend == cls.MINDIESD:
-      from .mindiesd import require_mindiesd_runtime
-
       if quant_type != "w8a8_dynamic":
         return False
       try:
+        from .mindiesd import require_mindiesd_runtime
+
         require_mindiesd_runtime()
         return True
       except (ImportError, RuntimeError):

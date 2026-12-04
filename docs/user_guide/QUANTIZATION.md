@@ -623,6 +623,8 @@ currently supports online Transformer quantization. Serving, checkpoint conversi
 sharding, Transformer compilation, and CPU offload are unsupported. The module-level API is
 `cache_dit.quantize(transformer, QuantizeConfig(backend="mindiesd", quant_type="w8a8_dynamic"))`.
 It accepts weights initially on CPU or the active NPU and returns the Transformer on that NPU.
+Conversion updates the Transformer in place. If conversion fails, reload the original weights
+before retrying.
 
 ## TorchAO NVFP4 Quantization
 

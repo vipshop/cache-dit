@@ -3,16 +3,19 @@
 import sys
 from argparse import Namespace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from torch import nn
 
 from cache_dit import QuantizeConfig, quantize
+from cache_dit.cli import generate
 from cache_dit.cli.quantize import _resolve_cli_quantization, build_quantize_config
 from cache_dit.config_specs import parse_quantize_params
 from cache_dit.quantization import mindiesd
 from cache_dit.quantization.backend import QuantizeBackend
+from cache_dit.quantization.converter import _get_args as get_convert_args
 
 
 def _config(**kwargs):
@@ -76,6 +79,33 @@ def test_runtime_checks_optional_dependency(monkeypatch):
   monkeypatch.setitem(sys.modules, "mindiesd", None)
   with pytest.raises(ImportError, match="compatible mindiesd installation"):
     mindiesd.require_mindiesd_runtime()
+
+
+def test_backend_probe_handles_unavailable_adapter(monkeypatch):
+  """Treat a missing optional adapter as unsupported."""
+  monkeypatch.setitem(sys.modules, mindiesd.__name__, None)
+  assert not QuantizeBackend.is_supported(QuantizeBackend.MINDIESD, "w8a8_dynamic")
+
+
+@pytest.mark.parametrize("backend", ["mindie_sd", "mindie-sd"])
+def test_cli_backend_aliases_keep_runtime_and_conversion_guards(monkeypatch, capsys, backend):
+  """Normalize aliases before carrying out either CLI's backend check."""
+  config = f"quant_type=w8a8_dynamic,backend={backend}"
+  check_runtime = Mock(side_effect=RuntimeError("runtime unavailable"))
+  get_model = Mock()
+  monkeypatch.setattr(mindiesd, "require_mindiesd_runtime", check_runtime)
+  monkeypatch.setattr(generate.ModelRegistry, "get_model", get_model)
+  monkeypatch.setattr(sys, "argv", ["cache-dit-generate", "flux", "--quantize-config", config])
+
+  with pytest.raises(RuntimeError, match="runtime unavailable"):
+    generate.entrypoint()
+  check_runtime.assert_called_once_with()
+  get_model.assert_not_called()
+
+  with pytest.raises(SystemExit) as error:
+    get_convert_args(["flux", "--save-dir", "test-output", "--quantize-config", config])
+  assert error.value.code == 2
+  assert "MindIE-SD W8A8 is online-only" in capsys.readouterr().err
 
 
 class Block(nn.Module):
