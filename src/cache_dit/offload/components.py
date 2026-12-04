@@ -8,7 +8,7 @@ from diffusers import DiffusionPipeline
 
 from ..caching import BlockAdapter
 from ..logger import init_logger
-from ..utils import get_rank_device, is_modular_pipeline, resolve_pipe
+from ..utils import check_parallelized, get_rank_device, is_modular_pipeline, resolve_pipe
 from .layerwise import _default_module_filter
 from .layerwise import _find_offload_related_hf_hook
 from .layerwise import layerwise_cpu_offload
@@ -498,8 +498,8 @@ def maybe_adaln_host_residency(
   those tables can be a large share of the transformer (24.2 GiB of MiniMax-H3's 62 GiB). Moving the
   whole transformer in and out on every step, as `--module-layerwise-cpu-offload` does, copies every
   weight of the model per step; streaming only the AdaLN tables pays for their share and leaves the
-  attention / FFN weights resident. The text encoder, which does not fit either way, stays on the
-  full layerwise path, and the remaining components simply move to the device.
+  attention / FFN weights resident. The text encoder stays on the full layerwise path unless it is
+  already parallelized across ranks, and the remaining components simply move to the device.
 
   With `--adaln-online` the same placement applies, but the AdaLN tables are memoized for the
   checkpoint's fixed sampling grid instead of streamed: the tables are computed once with the
@@ -535,8 +535,8 @@ def maybe_adaln_host_residency(
   # Tensor parallelism already divides the AdaLN tables across the ranks, and a sharded table is a
   # DTensor, which the offload mirror cannot stream per tensor: it would fall back to moving the
   # whole module on every block. A quantized transformer is small enough to stay resident, so
-  # streaming a bf16 AdaLN table out of it would cost more than it saves. In both cases only the
-  # text encoder is streamed.
+  # streaming a bf16 AdaLN table out of it would cost more than it saves. In both cases only an
+  # unparallelized text encoder is streamed.
   tp_enabled = "tp" in (getattr(args, "parallel_type", "") or "")
   keep_transformer_resident = tp_enabled or getattr(args, "quantize", False)
   if online and getattr(args, "cuda_graph", False):
@@ -611,7 +611,7 @@ def maybe_adaln_host_residency(
       continue
     if keep_transformer_resident:
       logger.info(
-        "Keeping the transformer %s resident (%s): streaming the text encoder only.", name,
+        "Keeping the transformer %s resident (%s).", name,
         "tensor parallelism already shards its AdaLN tables"
         if tp_enabled else "quantized weights are small enough to stay on the device")
       installed = True
@@ -639,7 +639,8 @@ def maybe_adaln_host_residency(
   for name, module in targets:
     if _is_transformer(name, module):
       continue
-    if _is_text_encoder_offload_target(name):
+    is_text_encoder = _is_text_encoder_offload_target(name)
+    if is_text_encoder and not check_parallelized(module):
       logger.info(
         "Enabling cache-dit layerwise CPU offload for module %s: %s ...",
         name,
@@ -655,8 +656,17 @@ def maybe_adaln_host_residency(
           keep_vision_resident=_needs_vision_inputs(pipe_or_adapter),
         ),
       )
-    else:
-      module.to(device)
+      continue
+    if is_text_encoder:
+      # Parallelized text encoders already shard DTensor weights across ranks and cannot use the
+      # pinned host mirror; keep them resident and move replicated leaves onto the target device.
+      logger.info(
+        "Keeping parallelized text encoder %s (%s) resident on %s.",
+        name,
+        module.__class__.__name__,
+        device,
+      )
+    module.to(device)
   return True
 
 

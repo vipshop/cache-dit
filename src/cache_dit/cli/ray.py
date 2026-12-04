@@ -16,6 +16,26 @@ from ..logger import init_logger
 
 logger = init_logger(__name__)
 
+# Ports this process already handed out. A burst of launches (a benchmark loop, a sweep script)
+# otherwise keeps offering the same freshly released port, and the previous run may still be
+# tearing down the listener that `TCPStore` bound to it.
+_RECENT_PORTS: list[int] = []
+_MAX_PORT_ATTEMPTS = 64
+_RENDEZVOUS_ATTEMPTS = 3
+
+# `TCPStore` reports a lost port as a DistNetworkError that names EADDRINUSE. Retrying the launch with
+# a different port is safe because this failure happens before any worker does real work.
+_RENDEZVOUS_MARKERS = ("address already in use", "eaddrinuse", "server socket has failed to listen")
+
+
+class _RendezvousCollision(RuntimeError):
+  """A worker lost the rendezvous port to another process; the caller retries with a new one."""
+
+
+def _is_rendezvous_collision(message: str) -> bool:
+  lowered = message.lower()
+  return any(marker in lowered for marker in _RENDEZVOUS_MARKERS)
+
 
 def _visible_devices() -> list[str]:
   """Return the GPU ids the parent process was given, in order."""
@@ -29,9 +49,28 @@ def _visible_devices() -> list[str]:
 
 
 def _free_port() -> int:
-  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-    sock.bind(("127.0.0.1", 0))
-    return sock.getsockname()[1]
+  """Pick a loopback port that neither `TCPStore` nor a previous launch is likely to want.
+
+  `bind(("127.0.0.1", 0))` only proves the port was free at that instant and releases it on return,
+  so back-to-back launches can be offered the same port while the previous run is still shutting its
+  store down. Strict binding (without `SO_REUSEADDR`) also rejects ports whose server side sits in
+  `TIME_WAIT`, and the recently used ones are skipped outright, which keeps
+  :class:`_RendezvousCollision` rare instead of routine.
+
+  :returns: A loopback port that the current process has not handed out recently.
+  :raises RuntimeError: When no candidate passes the probe.
+  """
+
+  for _ in range(_MAX_PORT_ATTEMPTS):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+      sock.bind(("127.0.0.1", 0))
+      port = sock.getsockname()[1]
+    if port in _RECENT_PORTS:
+      continue
+    _RECENT_PORTS.append(port)
+    del _RECENT_PORTS[:-32]
+    return port
+  raise RuntimeError("Could not find a free rendezvous port for the parallel launcher.")
 
 
 def _rank_env(rank: int, world_size: int, port: int, cwd: str) -> dict[str, str]:
@@ -126,6 +165,8 @@ def _run_ray(argv: list[str], world_size: int, port: int) -> None:
       ray.get(tasks)
     except Exception as error:  # RayTaskError carries the worker traceback in its message
       logger.error("A parallel worker failed: %s", error)
+      if _is_rendezvous_collision(str(error)):
+        raise _RendezvousCollision(str(error)) from error
       raise SystemExit(1) from error
   finally:
     ray.shutdown()
@@ -169,5 +210,15 @@ def maybe_launch_parallel(args, argv: list[str]) -> bool:
       logger.info("Ray is not installed; launching %d local processes instead.", world_size)
       _run_local(argv, world_size, port)
       return True
-  _run_ray(argv, world_size, port)
+  for attempt in range(1, _RENDEZVOUS_ATTEMPTS + 1):
+    try:
+      _run_ray(argv, world_size, port)
+      return True
+    except _RendezvousCollision as error:
+      if attempt == _RENDEZVOUS_ATTEMPTS:
+        raise SystemExit(f"rendezvous port {port} stayed occupied: {error}") from error
+      port = _free_port()
+      logger.warning(
+        "The rendezvous port was taken before the workers bound it (%s); retrying with port %d "
+        "(%d/%d).", error, port, attempt, _RENDEZVOUS_ATTEMPTS)
   return True

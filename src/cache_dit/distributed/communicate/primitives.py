@@ -13,6 +13,35 @@ from ..quant_utils import quant_communicate_group_size
 if TYPE_CHECKING:
   from ..parallel.config import _ContextParallelConfig
 
+_ordered_collective_effects_registered = False
+
+
+def _ensure_ordered_collective_effects() -> None:
+  """Preserve source order between asynchronous A2A posts and their waits under Inductor.
+
+  Head chunks post every QKV collective before the first wait. Ordered effects prevent the scheduler
+  from moving a later post behind the previous chunk's attention. Registration is process-global and
+  cannot be undone, so it runs lazily on the first head-chunk schedule validation. PyTorch 2.7-2.9
+  exposes the same registry through the legacy private API.
+
+  :returns: None.
+  """
+  global _ordered_collective_effects_registered
+  if _ordered_collective_effects_registered:
+    return
+  try:
+    from torch._library.effects import EffectType
+    register = torch.library._register_effectful_op
+    ordered = EffectType.ORDERED
+  except (ImportError, AttributeError):
+    from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
+    register = _register_effectful_op
+    ordered = _EffectType.ORDERED
+  register(torch.ops._c10d_functional.all_to_all_single.default, ordered)
+  register(torch.ops._c10d_functional.wait_tensor.default, ordered)
+  _ordered_collective_effects_registered = True
+
+
 try:
   from ...kernels import (
     ulysses_fN_o_permute_quant,
@@ -21,9 +50,9 @@ try:
     ulysses_fN_per_token_dequant,
     ulysses_fN_qkv_permute_quant,
     ulysses_fN_qkv_permute_dequant,
+    ulysses_fN_fused_qkv_dequant,
+    ulysses_fN_fused_qkv_quant,
   )
-  from ...kernels.ulysses import ulysses_fN_fused_qkv_dequant
-  from ...kernels.ulysses import ulysses_fN_fused_qkv_quant
 except ImportError:
 
   def _ulysses_quant_kernel_unavailable(*args, **kwargs):
@@ -58,6 +87,37 @@ def _wait_tensor(tensor) -> torch.Tensor:
     tensor = tensor.wait()
 
   return tensor
+
+
+def _a2a_async(x: torch.Tensor, output_split_sizes, input_split_sizes,
+               group: dist.ProcessGroup) -> torch.Tensor:
+  """Post an all-to-all whose wait is deferred to the point that consumes it.
+
+  `fc.all_to_all_single` keeps the handle for a deferred wait in eager mode, but it waits
+  immediately while tracing: `_functional_collectives._maybe_wrap_tensor` replaces the async
+  wrapper with `wait_tensor` as soon as `is_torchdynamo_compiling()` holds. That turns every posted
+  collective into a synchronous one, which serializes per-chunk pipelines (head chunks) under
+  `torch.compile`. Calling the functional op directly keeps the async handle in both modes, and the
+  matching `_wait_a2a` emits the wait where the payload is actually used.
+
+  :param x: Input tensor, contiguous, with the k-th split owned by rank k.
+  :param output_split_sizes: Elements received from each rank.
+  :param input_split_sizes: Elements sent to each rank.
+  :param group: Process group used for communication.
+  :returns: Tensor handle valid only after `_wait_a2a`.
+  """
+  if torch.compiler.is_compiling():
+    return torch.ops._c10d_functional.all_to_all_single(
+      x, list(output_split_sizes), list(input_split_sizes),
+      fc._group_or_group_name(fc._resolve_group(group)))
+  return fc.all_to_all_single(x, output_split_sizes, input_split_sizes, group)
+
+
+def _wait_a2a(tensor: torch.Tensor) -> torch.Tensor:
+  """Wait for one `_a2a_async` result in eager mode or emit the wait node while tracing."""
+  if torch.compiler.is_compiling():
+    return torch.ops._c10d_functional.wait_tensor(tensor)
+  return _wait_tensor(tensor)
 
 
 def _get_rank_world_size(group: dist.ProcessGroup, ) -> Tuple[int, int]:
@@ -915,7 +975,12 @@ def _launch_fused_qkv_fN(
   quantize_k: bool,
   seq_split_sizes: Optional[List[int]] = None,
 ) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-  """Launch one fused QKV collective using per-tensor legacy widths and partition-major bytes."""
+  """Launch one fused QKV collective using per-tensor legacy widths and partition-major bytes.
+
+  :param seq_split_sizes: Optional per-rank local sequence lengths; when given it replaces the
+    internal all-gather so callers with a shared view of the split sizes skip a host-synchronizing
+    collective per head chunk.
+  """
   _, world_size = _get_rank_world_size(group)
   B, S_LOCAL, _, D = query.shape
   if key.shape[:2] != query.shape[:2] or value.shape[:2] != query.shape[:2]:
@@ -930,8 +995,10 @@ def _launch_fused_qkv_fN(
   k_heads = key.shape[2] // world_size
   v_heads = value.shape[2] // world_size
   input_split_sizes = [S_LOCAL] * world_size
-  output_split_sizes = ((seq_split_sizes or _gather_size(S_LOCAL, group))
-                        if uneven else input_split_sizes)
+  if seq_split_sizes is not None:
+    output_split_sizes = list(seq_split_sizes)
+  else:
+    output_split_sizes = _gather_size(S_LOCAL, group) if uneven else input_split_sizes
 
   # Preserve each tensor's legacy packed width and 16-byte chunk alignment. This matters for GQA
   # and BF16 K: Q/K/V widths need not match, and fused Q/V rows are never widened to BF16 K rows.
@@ -950,11 +1017,11 @@ def _launch_fused_qkv_fN(
   packed = ulysses_fN_fused_qkv_quant(query, key, value, world_size, q_heads, k_heads, v_heads,
                                       q_width, k_width, v_width, chunk_row_bytes, group_size, bits,
                                       quantize_k)
-  packed = fc.all_to_all_single(packed, output_split_sizes, input_split_sizes, group)
+  packed = _a2a_async(packed, output_split_sizes, input_split_sizes, group)
 
   def wait() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     nonlocal packed
-    packed = _wait_tensor(packed)
+    packed = _wait_a2a(packed)
     query_out, key_out, value_out = ulysses_fN_fused_qkv_dequant(packed, q_heads, k_heads, v_heads,
                                                                  D, q_width, k_width, v_width,
                                                                  chunk_row_bytes, group_size, bits,
@@ -971,7 +1038,8 @@ def _all_to_all_fused_qkv_fN_async(query: torch.Tensor, key: torch.Tensor, value
                                    group: dist.ProcessGroup, **kwargs) -> Callable:
   """Launch fused QKV communication with evenly split local sequence lengths."""
   return _launch_fused_qkv_fN(query, key, value, group, False, kwargs.get("group_size", 0),
-                              kwargs["bits"], kwargs.get("quantize_k", True))
+                              kwargs["bits"], kwargs.get("quantize_k", True),
+                              kwargs.get("seq_split_sizes"))
 
 
 # Keep @torch.compiler.disable even with cached seq_split_sizes: torch 2.15 rejects tracing
@@ -980,17 +1048,9 @@ def _all_to_all_fused_qkv_fN_async(query: torch.Tensor, key: torch.Tensor, value
 def _all_to_all_fused_qkv_any_fN_async(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
                                        group: dist.ProcessGroup, **kwargs) -> Callable:
   """Launch fused QKV communication with uneven local sequence lengths."""
-  return _launch_fused_qkv_fN(
-    query,
-    key,
-    value,
-    group,
-    True,
-    kwargs.get("group_size", 0),
-    kwargs["bits"],
-    kwargs.get("quantize_k", True),
-    seq_split_sizes=kwargs.get("seq_split_sizes"),
-  )
+  return _launch_fused_qkv_fN(query, key, value, group, True, kwargs.get("group_size", 0),
+                              kwargs["bits"], kwargs.get("quantize_k", True),
+                              kwargs.get("seq_split_sizes"))
 
 
 def _padded_last_dim(head_size: int, element_size: int) -> int:
@@ -1107,11 +1167,12 @@ def _all_to_all_single_o_fN_async(
   packed_head_size = _fN_o_packed_head_size(B * S_LOCAL * H_LOCAL, D, group_size, bits)
   x = ulysses_fN_o_permute_quant(x, world_size, packed_head_size, group_size=group_size, bits=bits)
   x = x.flatten()
-  x = fc.all_to_all_single(x, None, None, group)
+  x = _a2a_async(x, [x.numel() // world_size] * world_size, [x.numel() // world_size] * world_size,
+                 group)
 
   def wait() -> torch.Tensor:
     nonlocal x, H_PAD
-    x = _wait_tensor(x)
+    x = _wait_a2a(x)
     x = x.reshape(world_size * H_LOCAL, B, S_LOCAL, packed_head_size)
     x = ulysses_fN_o_permute_dequant(x, D, group_size=group_size, bits=bits)
     x = _maybe_unpad_o_head(x, H_PAD, group)
@@ -1321,7 +1382,9 @@ def _all_to_all_single_any_o_fN_async(
   # S_LOCAL = input_split_sizes[rank]
 
   S_LOCAL = kwargs.get("Q_S_LOCAL")
-  input_split_sizes = kwargs.get("seq_split_sizes") or _gather_size(S_LOCAL, group)
+  seq_split_sizes = kwargs.get("seq_split_sizes")
+  input_split_sizes = (list(seq_split_sizes) if seq_split_sizes is not None else _gather_size(
+    S_LOCAL, group))
   output_split_sizes = [S_LOCAL] * world_size
   min_width = _fN_row_min_width(D, group_size, 2, bits)
   packed_head_size = _fN_packed_row_width(input_split_sizes + output_split_sizes,

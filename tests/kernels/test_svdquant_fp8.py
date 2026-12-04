@@ -301,3 +301,20 @@ def test_quantize_svdq_fp8_dq_replaces_linears():
   assert all(isinstance(layer, SVDQW8A8Linear) for layer in model)
   x = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
   assert model(x).shape == (64, 128)
+
+
+@pytest.mark.parametrize("rank", (32, 64, 128))
+@pytest.mark.parametrize("m,k", ((2056, 3584), (2056, 7168)))
+def test_producer_split_k_is_bitwise_deterministic(m, k, rank):
+  generator = torch.Generator(device="cuda").manual_seed(7)
+  x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=generator)
+  smooth = torch.rand(k, device="cuda", dtype=torch.bfloat16, generator=generator) + 0.5
+  down = torch.randn(rank, k, device="cuda", dtype=torch.bfloat16, generator=generator) / 32
+  q0, sa0, d0 = svdq_quantize_w8a8(x, smooth, down)
+  for _ in range(19):
+    q, sa, d = svdq_quantize_w8a8(x, smooth, down)
+    assert torch.equal(q.view(torch.uint8), q0.view(torch.uint8))
+    assert torch.equal(sa, sa0)
+    assert torch.equal(d, d0)
+  ref_d = (x.double() @ down.double().t()).float()
+  assert ((d0.float() - ref_d).norm() / ref_d.norm()).item() < 3e-3

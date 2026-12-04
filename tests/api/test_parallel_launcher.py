@@ -85,3 +85,51 @@ def test_cli_accepts_auto_launcher():
 def test_cli_rejects_an_unknown_launcher():
   with pytest.raises(SystemExit):
     parser.parse_args(["--launcher", "slurm"])
+
+
+def test_free_port_never_repeats_a_recent_port(monkeypatch):
+  monkeypatch.setattr(launcher, "_RECENT_PORTS", [])
+  ports = [launcher._free_port() for _ in range(24)]
+  assert len(set(ports)) == len(ports)
+  assert all(port > 0 for port in ports)
+
+
+@pytest.mark.parametrize("message, expected", [
+  ("torch.distributed.DistNetworkError: The server socket has failed to listen on any local network "
+   "address. port: 43201, useIpv6: false, code: -98, name: EADDRINUSE, message: address already in "
+   "use", True),
+  ("Rank 0 exited with code 1 while loading the model", False),
+])
+def test_rendezvous_collision_detection(message, expected):
+  assert launcher._is_rendezvous_collision(message) is expected
+
+
+def test_launcher_retries_a_lost_rendezvous_port(monkeypatch):
+  monkeypatch.delenv("WORLD_SIZE", raising=False)
+  monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+  ports = iter([29500, 29501])
+  monkeypatch.setattr(launcher, "_free_port", lambda: next(ports))
+  attempts = []
+
+  def _run_ray(argv, world_size, port):
+    attempts.append(port)
+    if len(attempts) == 1:
+      raise launcher._RendezvousCollision("name: EADDRINUSE")
+
+  monkeypatch.setattr(launcher, "_run_ray", _run_ray)
+  assert launcher.maybe_launch_parallel(_args(ulysses=2), []) is True
+  assert attempts == [29500, 29501]
+
+
+def test_launcher_gives_up_after_repeated_rendezvous_collisions(monkeypatch):
+  monkeypatch.delenv("WORLD_SIZE", raising=False)
+  monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+  ports = iter([29500, 29501, 29502])
+  monkeypatch.setattr(launcher, "_free_port", lambda: next(ports))
+
+  def _run_ray(argv, world_size, port):
+    raise launcher._RendezvousCollision("name: EADDRINUSE")
+
+  monkeypatch.setattr(launcher, "_run_ray", _run_ray)
+  with pytest.raises(SystemExit, match="stayed occupied"):
+    launcher.maybe_launch_parallel(_args(ulysses=2), [])

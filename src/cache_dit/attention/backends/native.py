@@ -1,3 +1,4 @@
+import contextlib
 from typing import Optional
 
 import torch
@@ -50,16 +51,28 @@ def _native_attention_forward_op(
     return out, lse
 
   query, key, value = (x.permute(0, 2, 1, 3) for x in (query, key, value))
-  out = torch.nn.functional.scaled_dot_product_attention(
-    query=query,
-    key=key,
-    value=value,
-    attn_mask=attn_mask,
-    dropout_p=dropout_p,
-    is_causal=is_causal,
-    scale=scale,
-    enable_gqa=enable_gqa,
-  )
+  context = contextlib.nullcontext()
+  if getattr(ctx, "_ulysses_head_chunk_active", False) and query.shape[1] in (3, 4):
+    context = torch.nn.attention.sdpa_kernel(
+      [
+        torch.nn.attention.SDPBackend.CUDNN_ATTENTION,
+        torch.nn.attention.SDPBackend.FLASH_ATTENTION,
+        torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
+        torch.nn.attention.SDPBackend.MATH,
+      ],
+      set_priority=True,
+    )
+  with context:
+    out = torch.nn.functional.scaled_dot_product_attention(
+      query=query,
+      key=key,
+      value=value,
+      attn_mask=attn_mask,
+      dropout_p=dropout_p,
+      is_causal=is_causal,
+      scale=scale,
+      enable_gqa=enable_gqa,
+    )
   out = out.permute(0, 2, 1, 3)
   return out
 

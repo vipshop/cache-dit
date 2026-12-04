@@ -138,7 +138,8 @@ its weights on per-block AdaLN modulation tables. MiniMax-H3 is the motivating c
 per step (as `--offload-config layerwise` does) therefore copies all 62 GiB host-to-device on every step.
 
 Instead, the transformer moves to the device once, only the AdaLN tables are streamed from a pinned
-host mirror, and the text encoder keeps the full layerwise path:
+host mirror (or precomputed on device under `--offload-config adaln_online`), and an unparallelized
+text encoder keeps the full layerwise path:
 
 ```bash
 python3 -m cache_dit.generate minimax_h3 \
@@ -147,21 +148,24 @@ python3 -m cache_dit.generate minimax_h3 \
 ```
 
 The transformer stays resident minus its AdaLN tables (~38 GiB for MiniMax-H3), so the per-step
-host-to-device traffic drops by that share. Under `--parallel-config tp=2` the tables are already sharded
-across the ranks, so the mode degenerates to streaming the text encoder only.
-`--compile-config 'transformer'` composes with the streamed variant too: the per-block host-to-device
-copy runs inside the layerwise hooks,
-which are `torch.compiler.disable`d, so each streamed block becomes a graph break and the block
-compiles around it (measured 1.10–1.13× instead of the 1.18–1.59× a resident transformer gets).
-`--compile-config 'transformer,full_graph=true'` and `'transformer,cuda_graph=true'` are rejected while
-the tables are streamed — `fullgraph` refuses the break by construction, and a CUDA graph would replay
-the stale device pointers the host mirror rebinds every block. A transformer-quantized
-(`--quantize-config` with a transformer key) or tensor-parallel (`--parallel-config tp=2`) run
-keeps the transformer resident, so only the text encoder is streamed and all three knobs compose.
+host-to-device traffic drops by that share. Under `--parallel-config tp=2` the tables are already
+sharded across the ranks, so the transformer stays resident; when `--parallel-config text=true` is
+also enabled, the parallelized text encoder stays resident on device too instead of falling back to
+whole-module CPU streaming.
+`--compile-config 'transformer'` composes with both `--offload-config adaln_host` and `adaln_online`:
+the per-block host-to-device copy (or plan lookup) runs under `torch.compiler.disable`, so each
+block compiles around that graph break (measured 1.10–1.13× for `adaln_host` instead of the
+1.18–1.59× a resident transformer gets).
+`--compile-config 'transformer,full_graph=true'` and `'transformer,cuda_graph=true'` are rejected
+while the tables are streamed or memoized — `fullgraph` refuses the break by construction, and a
+CUDA graph cannot replay rebound host-mirror pointers or per-step D2H plan keying. A
+transformer-quantized (`--quantize-config` with a transformer key) or tensor-parallel
+(`--parallel-config tp=2`) run keeps the transformer resident (streaming only an unparallelized text
+encoder), so under `adaln_host` all three knobs compose.
 `--offload-config device_map` is rejected outright.
 
-A vision-language conditioner is streamed with one exception: the vision tower stays on the device
-whenever the workflow conditions on frames or videos (`fl2va`, `ref2va`), and it is streamed as usual
-for text-only workflows. A streamed tower breaks because its forward reads `self.pos_embed.weight.
+An unparallelized vision-language conditioner is streamed with one exception: the vision tower stays
+on the device whenever the workflow conditions on frames or videos (`fl2va`, `ref2va`), and it is
+streamed as usual for text-only workflows. A streamed tower breaks because its forward reads `self.pos_embed.weight.
 device` from a plain method to place its interpolation constants, so those constants end up on the
 offload device and the first `hidden_states + pos_embeds` fails with a device mismatch.
