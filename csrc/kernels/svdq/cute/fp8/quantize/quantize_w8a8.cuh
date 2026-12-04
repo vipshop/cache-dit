@@ -70,6 +70,12 @@ __device__ __forceinline__ void w8a8_store_e4m3x8(uint8_t *output, float const *
   *reinterpret_cast<uint2 *>(output) = packed;
 }
 
+__device__ __forceinline__ void w8a8_st_shared_u128(uint32_t smem_addr, uint4 const &value) {
+  asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(smem_addr), "r"(value.x),
+               "r"(value.y), "r"(value.z), "r"(value.w)
+               : "memory");
+}
+
 template <int kRank>
 struct W8A8QuantTraits {
   static constexpr int kBM = kW8A8QuantBM;
@@ -77,7 +83,7 @@ struct W8A8QuantTraits {
   static constexpr int kThreads = kW8A8QuantThreads;
   static constexpr int kXBytes = kBM * kBK * 2;
   static constexpr int kLBytes = kRank * kBK * 2;
-  static constexpr int kSmemBytes = kXBytes + kLBytes;
+  static constexpr int kSmemBytes = kRank > 0 ? kXBytes + kLBytes : 0;
 
   using Element = cutlass::bfloat16_t;
   using MmaAtom = MMA_Atom<SM80_16x8x16_F32BF16BF16F32_TN>;
@@ -140,7 +146,6 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
   const int nKt_total = K / kBK;
   const int kt_begin = blockIdx.y * tiles_per_split;
   const int kt_end = min(nKt_total, kt_begin + tiles_per_split);
-  if (kt_begin >= kt_end) return;
 
   extern __shared__ __align__(1024) uint8_t shm[];
   auto *x_bytes = reinterpret_cast<cutlass::bfloat16_t *>(shm);
@@ -149,11 +154,33 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
   auto sX = make_tensor(make_smem_ptr(x_bytes), typename Traits::SmemLayoutX{});
   auto sL = make_tensor(make_smem_ptr(l_bytes), typename Traits::SmemLayoutL{});
 
-  // The per-token scales arrive from the amax kernel; this CTA only caches its own 128 rows and
-  // their reciprocals, so the quantization loop below is pure multiplies.
-  __shared__ float row_inv_scale[kBM];
-  if (tid < kBM) row_inv_scale[tid] = 1.0f / ascales[m0 + tid];
-  __syncthreads();
+  constexpr int kChunksPerRow = kBK / 8;
+  constexpr int kXChunks = kBM * kChunksPerRow;
+  constexpr int kLChunks = (kRank > 0 ? kRank : 1) * kChunksPerRow;
+  constexpr int kXPerThread = (kXChunks + kW8A8QuantThreads - 1) / kW8A8QuantThreads;
+  constexpr int kLPerThread = (kLChunks + kW8A8QuantThreads - 1) / kW8A8QuantThreads;
+
+  // Hoist loop-invariant per-thread row inverse scales and 32-bit swizzled SMEM addresses so the
+  // K-loop issues direct STS.128 stores with no generic-pointer overhead or repeated SMEM scale
+  // loads.
+  const int s_col = (tid % kChunksPerRow) * 8;
+  float inv_scale[kXPerThread];
+  uint32_t sx_addr[kXPerThread];
+  uint32_t sl_addr[kLPerThread];
+#pragma unroll
+  for (int i = 0; i < kXPerThread; ++i) {
+    const int row = (tid + i * kW8A8QuantThreads) / kChunksPerRow;
+    inv_scale[i] = 1.0f / ascales[m0 + row];
+    if constexpr (kRank > 0) {
+      sx_addr[i] = cast_smem_ptr_to_uint(&sX(row, s_col));
+    }
+  }
+  if constexpr (kRank > 0) {
+#pragma unroll
+    for (int i = 0; i < kLPerThread; ++i) {
+      sl_addr[i] = cast_smem_ptr_to_uint(&sL((tid + i * kW8A8QuantThreads) / kChunksPerRow, s_col));
+    }
+  }
 
   typename Traits::TiledMma mma;
   auto thr_mma = mma.get_thread_slice(tid);
@@ -170,12 +197,6 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
   auto tCrX_view = s2r_thr_x.retile_D(tCrX);
   auto tCrL_view = s2r_thr_l.retile_D(tCrL);
 
-  constexpr int kChunksPerRow = kBK / 8;
-  constexpr int kXChunks = kBM * kChunksPerRow;
-  constexpr int kLChunks = (kRank > 0 ? kRank : 1) * kChunksPerRow;
-  constexpr int kXPerThread = (kXChunks + kW8A8QuantThreads - 1) / kW8A8QuantThreads;
-  constexpr int kLPerThread = (kLChunks + kW8A8QuantThreads - 1) / kW8A8QuantThreads;
-
   // Software pipeline: tile kt+1 is loaded into a second register set right after tile kt reaches
   // shared memory, so its HBM latency overlaps the MMA and the quantization of tile kt. Without
   // this, 128-row CTAs expose the full memory latency on every one of the K/64 iterations.
@@ -191,9 +212,8 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
         if (chunk >= kXChunks) break;
       }
       const int row = chunk / kChunksPerRow;
-      const int col = (chunk % kChunksPerRow) * 8;
       x_regs[buf][i] =
-        *reinterpret_cast<uint4 const *>(input + static_cast<int64_t>(m0 + row) * K + k0 + col);
+        *reinterpret_cast<uint4 const *>(input + static_cast<int64_t>(m0 + row) * K + k0 + s_col);
     }
     if constexpr (kRank > 0) {
 #pragma unroll
@@ -203,9 +223,8 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
           if (chunk >= kLChunks) break;
         }
         const int row = chunk / kChunksPerRow;
-        const int col = (chunk % kChunksPerRow) * 8;
         l_regs[buf][i] =
-          *reinterpret_cast<uint4 const *>(lora_down + static_cast<int64_t>(row) * K + k0 + col);
+          *reinterpret_cast<uint4 const *>(lora_down + static_cast<int64_t>(row) * K + k0 + s_col);
       }
     }
   };
@@ -213,57 +232,41 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
   auto process_tile = [&](int kt, auto buf_tag) {
     constexpr int buf = decltype(buf_tag)::value;
     const int k0 = kt * kBK;
-    // Stage the raw BF16 values for the MMA. Consecutive threads take consecutive 16 B chunks
-    // inside a row, so both the gmem read and the E4M3 write stay coalesced per eight-lane group.
-#pragma unroll
-    for (int i = 0; i < kXPerThread; ++i) {
-      const int chunk = tid + i * kW8A8QuantThreads;
-      if constexpr (kXChunks % kW8A8QuantThreads != 0) {
-        if (chunk >= kXChunks) break;
-      }
-      const int row = chunk / kChunksPerRow;
-      const int col = (chunk % kChunksPerRow) * 8;
-      *reinterpret_cast<uint4 *>(&sX(row, col)) = x_regs[buf][i];
-    }
     if constexpr (kRank > 0) {
+      // Stage raw BF16 tiles into SMEM via direct 32-bit STS.128 for the LoRA-down MMA.
+#pragma unroll
+      for (int i = 0; i < kXPerThread; ++i) {
+        w8a8_st_shared_u128(sx_addr[i], x_regs[buf][i]);
+      }
 #pragma unroll
       for (int i = 0; i < kLPerThread; ++i) {
-        const int chunk = tid + i * kW8A8QuantThreads;
-        if constexpr (kLChunks % kW8A8QuantThreads != 0) {
-          if (chunk >= kLChunks) break;
-        }
-        const int row = chunk / kChunksPerRow;
-        const int col = (chunk % kChunksPerRow) * 8;
-        *reinterpret_cast<uint4 *>(&sL(row, col)) = l_regs[buf][i];
+        w8a8_st_shared_u128(sl_addr[i], l_regs[buf][i]);
       }
     }
     if (kt + 1 < kt_end) load_tile(kt + 1, Int<buf ^ 1>{});
-    __syncthreads();
     if constexpr (kRank > 0) {
+      __syncthreads();
       copy(s2r_copy_x, tCsX, tCrX_view);
       copy(s2r_copy_l, tCsL, tCrL_view);
       cute::gemm(mma, tCrX, tCrL, tCrD);
+      // Release SMEM right after MMA so FP8 store jitter never stalls other warps at a barrier.
+      if (kt + 1 < kt_end) __syncthreads();
     }
+    W8A8Vec8BF16 s;
+    s.raw = *reinterpret_cast<uint4 const *>(smooth + k0 + s_col);
 #pragma unroll
     for (int i = 0; i < kXPerThread; ++i) {
-      const int chunk = tid + i * kW8A8QuantThreads;
-      if constexpr (kXChunks % kW8A8QuantThreads != 0) {
-        if (chunk >= kXChunks) break;
-      }
-      const int row = chunk / kChunksPerRow;
-      const int col = (chunk % kChunksPerRow) * 8;
-      const int64_t offset = static_cast<int64_t>(m0 + row) * K + k0 + col;
-      W8A8Vec8BF16 x, s;
+      const int row = (tid + i * kW8A8QuantThreads) / kChunksPerRow;
+      const int64_t offset = static_cast<int64_t>(m0 + row) * K + k0 + s_col;
+      W8A8Vec8BF16 x;
       x.raw = x_regs[buf][i];
-      s.raw = *reinterpret_cast<uint4 const *>(smooth + k0 + col);
       float values[8];
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         values[j] = static_cast<float>(x.elem[j]) / static_cast<float>(s.elem[j]);
       }
-      w8a8_store_e4m3x8(output + offset, values, row_inv_scale[row]);
+      w8a8_store_e4m3x8(output + offset, values, inv_scale[i]);
     }
-    __syncthreads();
   };
 
   load_tile(kt_begin, Int<0>{});
@@ -275,40 +278,64 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
   if constexpr (kRank > 0) {
     auto cD = make_identity_tensor(Shape<Int<kBM>, Int<kRank>>{});
     auto tScD = thr_mma.partition_C(cD);
+    const int64_t split_offset = static_cast<int64_t>(blockIdx.y) * gridDim.x * kBM * kRank;
+    // SM80_16x8x16 C fragments store two adjacent columns per pair, so 64-bit float2 / 32-bit
+    // bf16x2 stores double write coalescing (full 32 B L2 sectors per 4-lane row group) and halve
+    // STGs.
 #pragma unroll
-    for (int i = 0; i < size(tCrD); ++i) {
+    for (int i = 0; i < size(tCrD); i += 2) {
       const int row = m0 + get<0>(tScD(i));
       const int col = get<1>(tScD(i));
       const int64_t index = static_cast<int64_t>(row) * kRank + col;
       if (lora_scratch != nullptr) {
-        // Split-K: partial D fragments are combined with relaxed FP32 atomics and rounded once by
-        // the finalize kernel, so D is still produced inside this operator.
-        atomicAdd(lora_scratch + index, tCrD(i));
+        // Split-K: each split writes to its own [M, rank] slice so finalize reduces in fixed
+        // ascending split order without atomicAdd nondeterminism.
+        *reinterpret_cast<float2 *>(lora_scratch + split_offset + index) =
+          make_float2(tCrD(i), tCrD(i + 1));
       } else {
-        lora_act[index] = cutlass::bfloat16_t(__float2bfloat16_rn(tCrD(i)));
+        *reinterpret_cast<__nv_bfloat162 *>(lora_act + index) =
+          __float22bfloat162_rn(make_float2(tCrD(i), tCrD(i + 1)));
       }
     }
   }
 }
 
-// Round the FP32 split-K scratch into the BF16 D tensor. Only used when more than one K split
-// contributes to the same row block.
+// Deterministically reduce [splits, M, rank] FP32 partial sums in ascending split order and round
+// once to BF16. `count = M * kRank` is always a multiple of 4096, so float4/uint2 vectorization is
+// exact and 16-byte aligned.
 static __global__ void quantize_w8a8_finalize_kernel(float const *__restrict__ lora_scratch,
                                                      cutlass::bfloat16_t *__restrict__ lora_act,
-                                                     int64_t count) {
-  const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index < count) {
-    lora_act[index] = cutlass::bfloat16_t(__float2bfloat16_rn(lora_scratch[index]));
+                                                     int64_t count, int splits) {
+  const int64_t vec_count = count >> 2;
+  const int64_t vidx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (vidx < vec_count) {
+    auto const *src = reinterpret_cast<float4 const *>(lora_scratch);
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int s = 0; s < splits; ++s) {
+      const float4 v = src[static_cast<int64_t>(s) * vec_count + vidx];
+      acc.x += v.x;
+      acc.y += v.y;
+      acc.z += v.z;
+      acc.w += v.w;
+    }
+    uint2 packed;
+    auto *halves = reinterpret_cast<__nv_bfloat162 *>(&packed);
+    halves[0] = __float22bfloat162_rn(make_float2(acc.x, acc.y));
+    halves[1] = __float22bfloat162_rn(make_float2(acc.z, acc.w));
+    reinterpret_cast<uint2 *>(lora_act)[vidx] = packed;
   }
 }
 
-/// Number of K splits for the fused producer, chosen to expose enough CTAs to hide HBM latency.
-/// This is shared with the host dispatcher, which allocates the split-K scratch when it exceeds 1.
+/// Number of active K splits for the fused producer: fills one full GPU wave (no tail wave at 1
+/// CTA/SM), caps small-M split depth at 32 to bound finalize cost, and guarantees every launched
+/// split covers at least one K tile.
 inline int w8a8_quant_k_splits(int M, int K) {
   const int row_blocks = std::max(1, M / kW8A8QuantBM);
   const int nKt = std::max(1, K / kW8A8QuantBK);
-  const int target = (256 + row_blocks - 1) / row_blocks;
-  return std::max(1, std::min(nKt, target));
+  const int target = std::max(1, getCurrentDeviceProperties()->multiProcessorCount / row_blocks);
+  const int splits = std::max(1, std::min({nKt, target, 32}));
+  const int tiles_per_split = (nKt + splits - 1) / splits;
+  return (nKt + tiles_per_split - 1) / tiles_per_split;
 }
 
 /**
@@ -346,9 +373,9 @@ void launch_quantize_w8a8(void const *input, void const *smooth, void const *lor
       static_cast<cutlass::bfloat16_t *>(lora_act), scratch, K, tiles_per_split);
   if (kRank > 0 && splits > 1) {
     const int64_t count = static_cast<int64_t>(M) * kRank;
-    const int blocks = static_cast<int>((count + kW8A8QuantThreads - 1) / kW8A8QuantThreads);
+    const int blocks = static_cast<int>(((count >> 2) + kW8A8QuantThreads - 1) / kW8A8QuantThreads);
     quantize_w8a8_finalize_kernel<<<blocks, kW8A8QuantThreads, 0, stream>>>(
-      lora_scratch, static_cast<cutlass::bfloat16_t *>(lora_act), count);
+      lora_scratch, static_cast<cutlass::bfloat16_t *>(lora_act), count, splits);
   }
 }
 
