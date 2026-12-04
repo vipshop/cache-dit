@@ -15,11 +15,13 @@ import pytest
 import torch
 
 import cache_dit.cli.utils as cli_utils
+from cache_dit.cli.optimize import _ray_adaln_kwargs
 from cache_dit.offload import (
   get_layerwise_offload_handles,
   layerwise_offload,
   remove_layerwise_offload,
 )
+from cache_dit.offload import components as offload_components
 from cache_dit.offload.layerwise import _collect_public_offload_roots
 
 
@@ -167,3 +169,79 @@ def test_layerwise_offload_skips_mirror_for_quantized_state():
 
   assert type(module.weight.data).__module__.startswith("torchao")
   assert _supports_tensor_state_mirror(module) is False
+
+
+class _TinyAdalnTransformer(torch.nn.Module):
+  """Pure-PyTorch stub satisfying `maybe_adaln_host_residency` and `adaln_plan`."""
+
+  def __init__(self):
+    super().__init__()
+    self.time_embedder = torch.nn.Linear(1, 4, bias=False)
+    self.adaln_proj = torch.nn.Sequential()
+    self.adaln_proj.add_module("linear", torch.nn.Linear(4, 4, bias=False))
+
+  def time_proj(self, timesteps: torch.Tensor) -> torch.Tensor:
+    return timesteps.unsqueeze(-1)
+
+
+@pytest.mark.parametrize("mode", ["adaln_online", "adaln_host_residency"])
+@pytest.mark.parametrize("entry,parallel_text_encoder", [
+  ("local", True),
+  ("local", False),
+  ("ray", True),
+])
+def test_adaln_residency_respects_parallelized_text_encoder(
+  monkeypatch,
+  mode: str,
+  entry: str,
+  parallel_text_encoder: bool,
+):
+  """Parallelized text encoders stay resident on device; unparallelized ones still stream."""
+  args = _offload_args(
+    adaln_online=mode == "adaln_online",
+    adaln_host_residency=mode == "adaln_host_residency",
+  )
+  if entry == "ray":
+    # Ray workers pass only `_ray_adaln_kwargs` (no `parallel_text_encoder`), so residency must
+    # inspect the module's parallelized state rather than CLI flags.
+    args = argparse.Namespace(
+      adaln_online=args.adaln_online,
+      adaln_host_residency=args.adaln_host_residency,
+      **_ray_adaln_kwargs(args),
+    )
+    assert not hasattr(args, "parallel_text_encoder")
+
+  transformer = _TinyAdalnTransformer()
+  text_encoder = torch.nn.Linear(4, 4, bias=False)
+  if parallel_text_encoder:
+    text_encoder._is_parallelized = True
+  pipe = _fake_modular_pipeline({
+    "transformer": transformer,
+    "text_encoder": text_encoder,
+    "vae": torch.nn.Linear(4, 4, bias=False),
+  })
+  pipe._internal_dict = argparse.Namespace(sample_sigmas=[1.0, 0.5, 0.0])
+
+  device = torch.device("cpu")
+  applied = []
+  moved_to = []
+  orig_to = text_encoder.to
+
+  def _record_to(*to_args, **to_kwargs):
+    moved_to.append(to_args[0] if to_args else to_kwargs.get("device"))
+    return orig_to(*to_args, **to_kwargs)
+
+  monkeypatch.setattr(offload_components, "get_rank_device", lambda: (0, device))
+  monkeypatch.setattr(
+    offload_components,
+    "layerwise_cpu_offload",
+    lambda module, **kwargs: applied.append(module) or "handle",
+  )
+  monkeypatch.setattr(text_encoder, "to", _record_to)
+
+  assert offload_components.maybe_adaln_host_residency(args, pipe) is True
+  expected_applied = [] if mode == "adaln_online" else [transformer]
+  if not parallel_text_encoder:
+    expected_applied.append(text_encoder)
+  assert applied == expected_applied
+  assert moved_to == ([device] if parallel_text_encoder else [])
