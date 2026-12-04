@@ -122,7 +122,7 @@ class _HeadChunkQKVHandle:
                wait_fn: Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
                send_buffer: Optional[torch.Tensor] = None,
                recv_buffer: Optional[torch.Tensor] = None):
-    self._wait_fn = wait_fn
+    self._wait_fn: Optional[Callable[[], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = wait_fn
     self._send_buffer = send_buffer
     self._recv_buffer = recv_buffer
     self._tensors: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
@@ -139,6 +139,9 @@ class _HeadChunkQKVHandle:
     """
     if self._tensors is None:
       self._tensors = self._wait_fn()
+      self._wait_fn = None
+      self._send_buffer = None
+      self._recv_buffer = None
     return self._tensors
 
 
@@ -189,7 +192,6 @@ class _All2AllHeadChunkComm:
     self._dtype: Optional[torch.dtype] = None
     self._device: Optional[torch.device] = None
     self._qkv_handles: list[_HeadChunkQKVHandle] = []
-    self._attention_outputs: list[torch.Tensor] = []
     self._out_sends: list = []
     self._out_works: list = []
 
@@ -221,11 +223,10 @@ class _All2AllHeadChunkComm:
       raise ValueError("head-chunk all-to-all requires Q/K/V to share one dtype.")
     if query.device != key.device or query.device != value.device:
       raise ValueError("head-chunk all-to-all requires Q/K/V to share one device.")
-    if self.quantized:
-      if query.dtype is not torch.bfloat16:
-        raise ValueError("head-chunk quantized communication requires bf16 Q/K/V, got "
-                         f"{query.dtype}; the FP4/FP6/FP8 quantizer only accepts bf16.")
-    elif query.dtype not in (torch.float16, torch.bfloat16):
+    if self.quantized and query.dtype is not torch.bfloat16:
+      raise ValueError("head-chunk quantized communication requires bf16 Q/K/V, got "
+                       f"{query.dtype}; the FP4/FP6/FP8 quantizer only accepts bf16.")
+    if query.dtype not in (torch.float16, torch.bfloat16):
       raise ValueError(f"head-chunk all-to-all requires fp16 or bf16 tensors, got {query.dtype}.")
     if query.device.type != "cuda":
       raise ValueError("head-chunk all-to-all requires CUDA tensors.")
@@ -341,13 +342,15 @@ class _All2AllHeadChunkComm:
     :returns: A callable that waits once and returns the three NHD planes.
     """
     batch, seq_local, _, head_dim, head_chunk = self._shape
+    uneven = self._uneven
+    sizes = self._sizes
+    world_size = self._world_size
 
     def wait() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
       received = _wait_a2a(recv)
-      if self._uneven:
-        return _ragged_planes_to_nhd(received, self._sizes, batch, head_chunk, head_dim)
-      planes = received.view(self._world_size, batch, seq_local, 3, head_chunk,
-                             head_dim).unbind(dim=3)
+      if uneven:
+        return _ragged_planes_to_nhd(received, sizes, batch, head_chunk, head_dim)
+      planes = received.view(world_size, batch, seq_local, 3, head_chunk, head_dim).unbind(dim=3)
       return tuple(_receive_plane_to_nhd(plane) for plane in planes)
 
     return wait
@@ -390,8 +393,6 @@ class _All2AllHeadChunkComm:
         bits=self._bits,
         **extra,
       )
-      self._attention_outputs.append(out)
-      self._out_sends.append(out)
       self._out_works.append(wait)
       return
     if self._uneven:
@@ -406,7 +407,6 @@ class _All2AllHeadChunkComm:
       send = _attention_output_to_send_major(out, self._world_size, seq_local).reshape(-1)
       chunk = send.numel() // self._world_size
       recv = _a2a_async(send, [chunk] * self._world_size, [chunk] * self._world_size, self._group)
-    self._attention_outputs.append(out)
     self._out_sends.append(send)
     self._out_works.append(recv)
 
@@ -422,28 +422,14 @@ class _All2AllHeadChunkComm:
                          f"{len(self._out_works)}.")
     self._state = "waiting_o"
     batch, seq_local, num_global_heads, head_dim, head_chunk = self._shape
-    chunk_heads = self._world_size * head_chunk
     merged = torch.empty((batch, seq_local, num_global_heads, head_dim),
                          dtype=self._dtype,
                          device=self._device)
-    for chunk_id in range(self._head_groups):
-      work = self._out_works[chunk_id]
-      if self.quantized:
-        recv = work()
-      else:
-        recv = _wait_a2a(work).view(self._world_size, batch, seq_local, head_chunk, head_dim)
-      head_begin = chunk_id * chunk_heads
-      head_end = head_begin + chunk_heads
-      if self.quantized:
-        merged[:, :, head_begin:head_end] = recv
-      elif self._uneven:
-        merged[:, :,
-               head_begin:head_end] = recv.reshape(self._world_size, batch, seq_local, head_chunk,
-                                                   head_dim).permute(1, 2, 0, 3, 4).reshape(
-                                                     batch, seq_local, chunk_heads, head_dim)
-      else:
-        merged[:, :, head_begin:head_end] = recv.permute(1, 2, 0, 3,
-                                                         4).reshape(batch, seq_local, chunk_heads,
-                                                                    head_dim)
+    slots = merged.view(batch, seq_local, self._head_groups, self._world_size, head_chunk, head_dim)
+    for chunk_id, work in enumerate(self._out_works):
+      slots[:, :, chunk_id] = (
+        work().reshape(batch, seq_local, self._world_size, head_chunk, head_dim)
+        if self.quantized else _wait_a2a(work).view(
+          self._world_size, batch, seq_local, head_chunk, head_dim).permute(1, 2, 0, 3, 4))
     self._state = "done"
     return merged
