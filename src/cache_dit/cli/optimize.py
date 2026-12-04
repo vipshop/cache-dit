@@ -250,6 +250,11 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     ray_offload_kwargs=_ray_adaln_kwargs(args),
     ray_vae_tiling=args.vae_tiling,
     ray_vae_slicing=args.vae_slicing,
+    ray_worker_options=({
+      "resources": {
+        "NPU": 1
+      }
+    } if getattr(args, "ray_device", "cuda") == "npu" else {}),
     ray_address=args.ray_address,
     ray_runtime_env=args.ray_runtime_env,
     ray_transfer_backend=args.ray_transfer_backend,

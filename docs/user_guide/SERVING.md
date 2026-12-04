@@ -69,9 +69,42 @@ Common server flags:
 | `--api-key` | `$CACHE_DIT_API_KEY` | Optional bearer token; `/health` remains public |
 | `--max-image-mb` | `20` | Per-upload size limit |
 | `--public-url` | Request base URL | URL prefix used behind a reverse proxy |
+| `--ray-device` | `cuda` | Accelerator for Ray workers. `npu` enables single-worker Ascend text-to-image serving. |
 | `--ray-address` | None | Existing Ray cluster address |
 | `--ray-runtime-env` | None | JSON object forwarded to `ray.init` |
 | `--ray-transfer-backend` | `auto` | `auto` rebuilds a pipeline from the model directory inside each worker, avoiding a full-pipeline object-store copy; the other values are `save_pretrained`, `from_pretrained`, and `object_store` |
+
+## Serve on one Ascend NPU
+
+Prepare the driver, CANN and matching PyTorch/`torch_npu` as described in the
+[Ascend NPU guide](ASCEND_NPU.md), then install `cache-dit[serving]` with a Ray version
+that supports Ascend NPU accelerators. The single-NPU path serves BF16 text-to-image models.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve /path/to/FLUX.1-dev \
+  --ray-device npu --served-model-name flux --port 8000 \
+  --sampling-config 'H=512,W=512,steps=4'
+```
+
+Set `ASCEND_RT_VISIBLE_DEVICES` before starting Ray. With `--ray-address`, set it on the
+Ray node that hosts the worker. Use the IDs visible to that node's CANN runtime.
+For example, a Docker container with only host `/dev/davinci1` mounted may enumerate
+that card as device `0` and require `ASCEND_RT_VISIBLE_DEVICES=0`. Ray reserves one NPU
+and sets the worker's visibility.
+The startup log reports the Ray-assigned device ID and the worker-local device `npu:0`.
+The worker uses a CPU generator by default, as in local Ascend generation.
+
+After warmup, check that the server is ready and submit one request:
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+
+curl -fsS http://127.0.0.1:8000/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"flux","prompt":"a cat holding a sign","size":"512x512","seed":0,"output_format":"png"}' \
+  | python3 -c 'import base64, json, sys; sys.stdout.buffer.write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))' \
+  > serve-ascend.png
+```
 
 ## OpenAI-compatible API
 

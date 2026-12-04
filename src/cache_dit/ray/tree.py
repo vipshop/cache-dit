@@ -25,7 +25,11 @@ class RayGeneratorSpec:
     :returns: Worker-local random number generator.
     """
 
-    target = device if self.device is None else torch.device(self.device)
+    if self.device is not None:
+      target = torch.device(self.device)
+    else:
+      # Match local generation, which uses a CPU generator on Ascend.
+      target = torch.device("cpu") if device.type == "npu" else device
     return torch.Generator(target).manual_seed(self.seed)
 
 
