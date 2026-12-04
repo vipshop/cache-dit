@@ -780,6 +780,7 @@ class RayPipelineEngine:
     finally:
       if self._ray_initialized_by_engine and self.parallelism_config.ray_auto_shutdown:
         ray.shutdown()
+        self._ray_initialized_by_engine = False
       if self._source_device is not None:
         restore_start = time.perf_counter()
         _move_pipeline_modules(self._source_pipe, self._source_device)

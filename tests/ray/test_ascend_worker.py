@@ -56,6 +56,7 @@ def test_pipeline_requests_one_npu(fake_ray, npu_config):
   fake_ray.remote_worker.options.assert_called_once_with(resources={"NPU": 1})
   assert engine.world_size == 1
   engine.shutdown()
+  engine.shutdown()
   fake_ray.kill.assert_called_once_with(fake_ray.actor)
   fake_ray.shutdown.assert_called_once()
 
