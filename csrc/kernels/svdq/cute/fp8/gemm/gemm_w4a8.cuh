@@ -62,13 +62,13 @@ void launch_gemm_w4a8(void const *act, void const *wgt, void *out, float const *
   auto address = [](const void *ptr) {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
   };
-  W8A8CuteCacheKey key{{address(act), address(wgt), address(out), address(lora_act),
-                        address(lora_up), static_cast<uint64_t>(M) << 32 | static_cast<uint32_t>(N),
-                        static_cast<uint64_t>(K) << 32 | static_cast<uint32_t>(rank), 1}};
+  W8A8CuteCacheKey key{{address(act), address(wgt), address(out),
+                        static_cast<uint64_t>(M) << 32 | static_cast<uint32_t>(N),
+                        static_cast<uint64_t>(K)}};
   thread_local std::unordered_map<W8A8CuteCacheKey, TmaParams, W8A8CuteCacheHash> cache;
   auto it = cache.find(key);
   if (it == cache.end()) {
-    if (cache.size() >= 32) cache.clear();
+    if (cache.size() >= kW8A8TmaCacheLimit) cache.clear();
     it = cache.emplace(key, build_params()).first;
   }
 

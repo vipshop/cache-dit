@@ -162,8 +162,11 @@ struct W8A8CuteTma {
   TmaC_ c;
 };
 
+// Holds multi-layer/multi-segment descriptors (e.g. >1k per step in TP overlap) without thrashing.
+inline constexpr size_t kW8A8TmaCacheLimit = 4096;
+
 struct W8A8CuteCacheKey {
-  std::array<uint64_t, 8> data;
+  std::array<uint64_t, 5> data;
   bool operator==(const W8A8CuteCacheKey &) const = default;
 };
 
@@ -411,13 +414,13 @@ class W8A8GemmKernel {
     cutlass::NumericArrayConverter<ElementO, float, kFrag> convert;
     acc_bf16 = convert(*reinterpret_cast<cutlass::Array<float, kFrag> const *>(tCrC.data()));
     auto tCrCh = make_tensor(make_rmem_ptr(acc_bf16.data()), tCrC.layout());
-    __syncthreads();
+    cutlass::arch::NamedBarrier::sync(Traits::kNumThreads, 1);
     auto r2s_copy = make_tiled_copy_C(Copy_Atom<SM90_U32x4_STSM_N, ElementO>{}, tiled_mma);
     auto r2s_thr = r2s_copy.get_thread_slice(tid);
     auto sC = make_tensor(make_smem_ptr(reinterpret_cast<ElementO *>(shm)), SmemLayoutO{});
     copy(r2s_copy, r2s_thr.retile_S(tCrCh), r2s_thr.partition_D(sC));
     cutlass::arch::fence_view_async_shared();
-    __syncthreads();
+    cutlass::arch::NamedBarrier::sync(Traits::kNumThreads, 1);
   }
 
   /**
@@ -553,7 +556,7 @@ __global__ void __launch_bounds__(Traits::kNumThreads + 128, 1)
   Gemm::apply_scales(ascales, wscales, bias, m0, n0, tScC_rc, tCrC);
   if (nPrefetch > 0) {
     cute::cp_async_wait<0>();
-    __syncthreads();
+    cutlass::arch::NamedBarrier::sync(kNumThreads, 1);
   }
   Gemm::gemm_bf16_lora(lora_act, lora_up, rank, m0, n0, tid, nRt, sD_full, sL1_full, tCrC);
   Gemm::stage_output_tile(shm, tid, tiled_mma, tCrC);
@@ -564,8 +567,8 @@ __global__ void __launch_bounds__(Traits::kNumThreads + 128, 1)
 /**
  * Launch one fused W8A8 + LoRA GEMM.
  *
- * Descriptors are cached per exact pointer/shape/rank key because they are pure copy recipes.
- * D/L1 use direct asynchronous copies rather than TMA descriptors.
+ * Descriptors are cached per exact A/B/C pointer and M/N/K shape key because they are pure
+ * copy recipes. D/L1 use direct asynchronous copies rather than TMA descriptors.
  *
  * :param act: E4M3 activation codes [M,K].
  * :param wgt: E4M3 residual codes [N,K].
@@ -607,13 +610,13 @@ void launch_gemm_w8a8(void const *act, void const *wgt, void *out, float const *
   auto address = [](const void *ptr) {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
   };
-  W8A8CuteCacheKey key{{address(act), address(wgt), address(out), address(lora_act),
-                        address(lora_up), static_cast<uint64_t>(M) << 32 | static_cast<uint32_t>(N),
-                        static_cast<uint64_t>(K) << 32 | static_cast<uint32_t>(rank), 0}};
+  W8A8CuteCacheKey key{{address(act), address(wgt), address(out),
+                        static_cast<uint64_t>(M) << 32 | static_cast<uint32_t>(N),
+                        static_cast<uint64_t>(K)}};
   thread_local std::unordered_map<W8A8CuteCacheKey, TmaParams, W8A8CuteCacheHash> cache;
   auto it = cache.find(key);
   if (it == cache.end()) {
-    if (cache.size() >= 32) cache.clear();
+    if (cache.size() >= kW8A8TmaCacheLimit) cache.clear();
     it = cache.emplace(key, build_params()).first;
   }
 
