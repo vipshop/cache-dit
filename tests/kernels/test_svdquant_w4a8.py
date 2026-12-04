@@ -83,7 +83,7 @@ def test_w4a8_producer_matches_w8a8():
   expected = svdq_quantize_w8a8(x, smooth, down)
   assert torch.equal(actual[0].view(torch.uint8), expected[0].view(torch.uint8))
   assert torch.equal(actual[1], expected[1])
-  assert (actual[2] == expected[2]).float().mean().item() > 0.99
+  assert torch.equal(actual[2], expected[2])
 
 
 @pytest.mark.parametrize("rank", [0, 32, 64, 128])
@@ -158,3 +158,17 @@ def test_w4a8_config_and_unsupported_fused_mlp():
   assert config.get_svdq_rank() == 64 and config.is_svdq_dq()
   with pytest.raises(ValueError, match="fused_mlp"):
     QuantizeConfig(quant_type="svdq_w4a8_r32_dq", svdq_kwargs={"fused_mlp": True})
+
+
+def test_w4a8_producer_split_k_is_bitwise_deterministic():
+  m, k, rank = 2056, 7168, 128
+  generator = torch.Generator(device="cuda").manual_seed(7)
+  x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=generator)
+  smooth = torch.rand(k, device="cuda", dtype=torch.bfloat16, generator=generator) + 0.5
+  down = torch.randn(rank, k, device="cuda", dtype=torch.bfloat16, generator=generator) / 32
+  q0, sa0, d0 = svdq_quantize_w4a8(x, smooth, down)
+  for _ in range(19):
+    q, sa, d = svdq_quantize_w4a8(x, smooth, down)
+    assert torch.equal(q.view(torch.uint8), q0.view(torch.uint8))
+    assert torch.equal(sa, sa0)
+    assert torch.equal(d, d0)

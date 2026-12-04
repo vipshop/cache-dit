@@ -205,3 +205,20 @@ def test_w6a6_quantizer_rejects_an_unsupported_rank():
   with pytest.raises(ValueError, match="rank"):
     validate_linear_geometry(256, 256, rank=16, precision="w6a6")
   validate_linear_geometry(256, 256, rank=128, precision="w6a6")
+
+
+@pytest.mark.parametrize("rank", (32, 64, 128))
+def test_w6a6_producer_split_k_is_bitwise_deterministic(rank):
+  m, k = 2056, 7168
+  generator = torch.Generator(device="cuda").manual_seed(7)
+  x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=generator)
+  smooth = torch.rand(k, device="cuda", dtype=torch.bfloat16, generator=generator) + 0.5
+  down = torch.randn(rank, k, device="cuda", dtype=torch.bfloat16, generator=generator) / 32
+  q0, asf0, d0 = svdq_quantize_w6a6(x, smooth, down)
+  for _ in range(19):
+    q, asf, d = svdq_quantize_w6a6(x, smooth, down)
+    assert torch.equal(q, q0)
+    assert torch.equal(asf, asf0)
+    assert torch.equal(d, d0)
+  ref_d = (x.double() @ down.double().t()).float()
+  assert ((d0.float() - ref_d).norm() / ref_d.norm()).item() < 3e-3
