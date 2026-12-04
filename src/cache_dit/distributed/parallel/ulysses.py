@@ -6,7 +6,11 @@ import torch
 import torch.distributed as dist
 
 from ..communicate.head_chunk import _All2AllHeadChunkComm, _MAX_HEAD_GROUPS
-from ..communicate.primitives import _FusedAll2AllComm, _gather_size
+from ..communicate.primitives import (
+  _ensure_ordered_collective_effects,
+  _FusedAll2AllComm,
+  _gather_size,
+)
 from ..quant_utils import normalize_quant_communicate_kwargs
 from .config import _ContextParallelConfig
 
@@ -128,11 +132,12 @@ class UlyssesAttention(torch.autograd.Function):
 
 _QUERY_TILE = 128
 _FFPA_FORWARD_OP_NAME = "_ffpa_attention_forward_op"
-# Keyed by group name: Dynamo cannot hash an opaque ProcessGroup, and the membership test
-# sits on the traced path of every head-chunk call.
+_NATIVE_FORWARD_OP_NAME = "_native_attention_forward_op"
+# Keyed by group name: Dynamo cannot hash an opaque ProcessGroup.
 _validated_groups: set[str] = set()
 # Trace-time constant for Dynamo: stays False until one group has been validated, so the one-shot
-# host check is traced once and then pruned instead of breaking the graph on every layer.
+# host check is traced once and then pruned instead of breaking the graph on every layer. Without
+# this fast path the disabled wrapper is entered on every forward and costs ~2% end to end.
 _head_chunk_schedule_validated = False
 
 
@@ -215,8 +220,8 @@ def _resolve_head_chunk_groups(
   :param world_size: Ulysses degree.
   :param device: Device that runs the attention kernel.
   :param batch: Batch size of the attention input.
-  :param forward_op_name: Regular backend op name; only FFPA on PRO 5000 with B1, CP4 and more than
-    4096 global tokens uses the SM-wave heuristic, every other case resolves to G1.
+  :param forward_op_name: Regular backend op name; the SM-wave heuristic is enabled for measured
+    PRO 5000 FFPA CP4 and native CP2 workloads with B1 and more than 4096 global tokens.
   :returns: Divisor of ``num_local_heads`` between 1 and 4.
   """
   if requested:
@@ -228,14 +233,13 @@ def _resolve_head_chunk_groups(
       raise ValueError(f"ulysses_head_chunk_groups must divide the {num_local_heads} local heads "
                        f"evenly, got {requested}.")
     return requested
-  # Measured on PRO 5000: chunking only pays back for FFPA on B1, CP4 and more than 4096 global
-  # tokens. Every other backend and shape loses the extra exchange count against the single standard
-  # exchange, so auto keeps G1 there and leaves chunking to explicit configuration. A single head
-  # group is the standard Ulysses protocol, so that case also skips the chunked code path entirely.
+  # Auto grouping is limited to measured PRO 5000 configurations: FFPA CP4 and native CP2, both B1
+  # with more than 4096 global tokens. Other cases retain G1 and the standard Ulysses protocol.
   properties = torch.cuda.get_device_properties(device)
-  pays_back = (forward_op_name == _FFPA_FORWARD_OP_NAME and batch == 1 and world_size == 4
-               and world_size * seq_local > 4096 and "RTX PRO 5000" in properties.name)
-  if not pays_back:
+  supported_shape = batch == 1 and world_size * seq_local > 4096 and "RTX PRO 5000" in properties.name
+  ffpa_pays_back = forward_op_name == _FFPA_FORWARD_OP_NAME and world_size == 4
+  native_pays_back = forward_op_name == _NATIVE_FORWARD_OP_NAME and world_size == 2
+  if not supported_shape or not (ffpa_pays_back or native_pays_back):
     return 1
   return _auto_head_chunk_groups(
     num_local_heads=num_local_heads,
@@ -244,6 +248,20 @@ def _resolve_head_chunk_groups(
     sm_count=properties.multi_processor_count,
     batch=batch,
   )
+
+
+@torch.compiler.disable
+def _gather_size_for_head_chunk(seq_local: int, group: dist.ProcessGroup) -> list[int]:
+  """Gather per-rank local sequence lengths outside the traced graph.
+
+  ``_gather_size`` runs a real all-gather and reads host scalars, so it cannot be traced; other
+  callers wrap it the same way (see ``context_parallel._all_gather_anything``).
+
+  :param seq_local: Local sequence length owned by the current rank.
+  :param group: Ulysses process group.
+  :returns: Per-rank local sequence lengths in rank order.
+  """
+  return _gather_size(seq_local, group)
 
 
 @torch.compiler.disable
@@ -259,16 +277,18 @@ def _validate_head_chunk_schedule(
   world_size: int,
   head_groups: int,
   quant: dict,
+  reject_cudagraphs: bool,
 ) -> None:
-  """Cross-check the first A2A schedule against every peer of a Ulysses group.
+  """Cross-check the A2A schedule of one Ulysses group against every peer.
 
   Validation is memoized per process group, rather than per shape: rank-dependent shapes must not
   make one rank skip a collective that another rank enters. Later calls retain the standard Ulysses
   requirement that all ranks execute identical shapes and collective schedules.
 
   Host-side validation only, so it stays out of the compiled graph: the object gather and the device
-  queries touch opaque members that Dynamo cannot model. Callers guard it with a module-level flag
-  so the whole call disappears from the traced path after the first forward.
+  queries touch opaque members that Dynamo cannot model. Callers decide whether to enter it through
+  ``_needs_head_chunk_schedule_validation``, so a compiled run prunes the call once its group has
+  been validated.
 
   :param group: Ulysses process group.
   :param device: Device that runs the attention kernel.
@@ -281,11 +301,18 @@ def _validate_head_chunk_schedule(
   :param world_size: Ulysses degree.
   :param head_groups: Resolved head-group count.
   :param quant: Normalized communication quantization settings.
+  :param reject_cudagraphs: Whether the caller is tracing with CUDA Graphs enabled.
   """
+  _ensure_ordered_collective_effects()
   if group.group_name in _validated_groups:
     return
-  if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-    raise RuntimeError("ulysses_head_chunk does not support CUDA Graph capture.")
+  # A captured stream executes compiled artifacts, not Python, so the eager guard in ``forward``
+  # cannot fire under CUDA Graphs. Only a compiling caller opts into this up-front rejection; eager
+  # capture is checked directly with ``is_current_stream_capturing`` in ``forward``.
+  if reject_cudagraphs:
+    raise RuntimeError("ulysses_head_chunk does not support CUDA Graph capture; "
+                       "disable torch._inductor.config.triton.cudagraphs "
+                       "(torch.compile(mode='reduce-overhead') enables it).")
   schedule = (
     group.group_name,
     torch.cuda.get_device_name(device),
@@ -314,6 +341,24 @@ def _validate_head_chunk_schedule(
   _validated_groups.add(group.group_name)
   global _head_chunk_schedule_validated
   _head_chunk_schedule_validated = True
+
+
+def _needs_head_chunk_schedule_validation(group: dist.ProcessGroup) -> bool:
+  """Whether this group still owes its one-shot cross-rank schedule check.
+
+  Reading ``group.group_name`` on the traced path is a graph break, so a compiled run can only
+  consult the module-level flag, which Dynamo treats as a constant and prunes after the first
+  forward. Entering the disabled wrapper unconditionally instead costs ~2% end to end, because every
+  forward then breaks the graph. Eager runs pay no such cost and keep the exact per-group test. The
+  remaining gap is a *second* Ulysses group created after a compiled run has validated the first
+  one: that group is not re-checked.
+
+  :param group: Ulysses process group.
+  :returns: True when this group still needs its cross-rank schedule check.
+  """
+  if not torch.compiler.is_compiling():
+    return group.group_name not in _validated_groups
+  return not _head_chunk_schedule_validated
 
 
 def _validate_head_chunk_attention_options(
@@ -390,8 +435,8 @@ class UlyssesAttentionHeadChunk(torch.autograd.Function):
 
   Unlike model-specific async Ulysses QKV-overlap patches, this template needs no per-model
   planner or method-wrapper adaptation beyond the standard Ulysses contract, and it is mutually
-  exclusive with ``ulysses_async``. On PRO 5000, FFPA with head chunks is the recommended
-  combination for the measured FLUX workloads; it beat native SDPA, FA2, and FlashInfer there.
+  exclusive with ``ulysses_async``. On PRO 5000, FFPA CP4 remains the recommended combination for
+  the measured FLUX workloads; native CP2 auto/G3 also has a small shape-specific benefit.
   """
 
   @staticmethod
@@ -413,9 +458,10 @@ class UlyssesAttentionHeadChunk(torch.autograd.Function):
   ):
     if _cp_config is None:
       raise ValueError("Context parallel config must be provided for Ulysses head-chunk attention.")
-    # Eager-only guard: `is_current_stream_capturing` is a host query Dynamo cannot trace, and once
-    # this region is compiled the check could not run at capture time anyway. Compiled runs are
-    # rejected by the one-shot validation below (a captured stream is also a first call).
+    # Eager-only guard: `is_current_stream_capturing` is a host query Dynamo cannot trace, and a
+    # captured stream runs compiled artifacts rather than this Python, so the check could not fire at
+    # capture time anyway. Compiled runs are rejected up front by the schedule check below, which
+    # refuses a cudagraph-enabled inductor config.
     if not torch.compiler.is_compiling() and torch.cuda.is_available(
     ) and torch.cuda.is_current_stream_capturing():
       raise RuntimeError("ulysses_head_chunk does not support CUDA Graph capture.")
@@ -434,19 +480,37 @@ class UlyssesAttentionHeadChunk(torch.autograd.Function):
       raise ValueError("ulysses_head_chunk quantized communication requires bf16 Q/K/V, got "
                        f"{query.dtype}; the FP4/FP6/FP8 communication quantizer only accepts bf16.")
     uneven = bool(getattr(_cp_config, "ulysses_anything", False))
-    sizes = _gather_size(seq_local, group) if uneven else None
     # Uneven ranks disagree on S_LOCAL, so the auto-group heuristic must consume a rank-invariant
-    # proxy: the average local length, which equals S_LOCAL whenever the split is even.
-    schedule_seq = sum(sizes) // world_size if sizes else seq_local
-    head_groups = _resolve_head_chunk_groups(
-      int(getattr(_cp_config, "ulysses_head_chunk_groups", 0) or 0),
-      num_local_heads=num_local_heads,
-      seq_local=schedule_seq,
-      world_size=world_size,
-      device=query.device,
-      batch=batch,
-      forward_op_name=getattr(forward_op, "__name__", repr(forward_op)),
-    )
+    # proxy: the average local length, which equals S_LOCAL whenever the split is even. The gathered
+    # tuple is also required by schedule validation and the ragged communicator, including explicit G.
+    requested_groups = int(getattr(_cp_config, "ulysses_head_chunk_groups", 0) or 0)
+    sizes = None
+    # An explicit single group is the standard Ulysses protocol, so resolve it without querying the
+    # device or gathering sizes: on the traced path that query and the all-gather are pure overhead
+    # for a run that never chunks.
+    if requested_groups == 1:
+      head_groups = 1
+    else:
+      sizes = _gather_size_for_head_chunk(seq_local, group) if uneven else None
+      schedule_seq = sum(sizes) // world_size if sizes else seq_local
+      head_groups = _resolve_head_chunk_groups(
+        requested_groups,
+        num_local_heads=num_local_heads,
+        seq_local=schedule_seq,
+        world_size=world_size,
+        device=query.device,
+        batch=batch,
+        forward_op_name=getattr(forward_op, "__name__", repr(forward_op)),
+      )
+    # Before the G1 delegation below: a rank that resolves G1 issues the standard exchange while a
+    # peer that resolves G>1 issues chunked exchanges plus this gather, which would deadlock instead
+    # of reporting the disagreement.
+    if _needs_head_chunk_schedule_validation(group):
+      _validate_head_chunk_schedule(
+        group, query.device, batch,
+        tuple(sizes) if sizes else seq_local, num_global_heads, head_dim, query.dtype,
+        getattr(forward_op, "__name__", repr(forward_op)), world_size, head_groups, quant,
+        torch.compiler.is_compiling() and torch._inductor.config.triton.cudagraphs)
     if head_groups == 1:
       # One group is a single full-head exchange, i.e. exactly the standard Ulysses protocol. Reuse it
       # instead of paying the pack/unpack of the chunked path for no chunking benefit.
@@ -466,13 +530,7 @@ class UlyssesAttentionHeadChunk(torch.autograd.Function):
         backward_op,
         _cp_config,
       )
-    if not _head_chunk_schedule_validated:
-      _validate_head_chunk_schedule(group, query.device, batch,
-                                    tuple(sizes) if sizes else seq_local, num_global_heads,
-                                    head_dim, query.dtype,
-                                    getattr(forward_op, "__name__",
-                                            repr(forward_op)), world_size, head_groups, quant)
-
+    ctx._ulysses_head_chunk_active = True
     comm = _All2AllHeadChunkComm(_cp_config, head_groups=head_groups, sizes=sizes)
     qkv_handles = comm.send_qkv(query, key, value)
     for chunk_id, qkv_handle in enumerate(qkv_handles):

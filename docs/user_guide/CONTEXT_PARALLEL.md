@@ -217,32 +217,53 @@ The CLI takes the same two keys: `--parallel-config 'ulysses=2,ulysses_head_chun
 `--parallel-config 'ulysses=2,ulysses_head_chunk=true,ulysses_head_chunk_groups=4'`. The default remains
 standard Ulysses; `ulysses_head_chunk` is always an explicit opt-in.
 
-`ulysses_head_chunk_groups=0` (the default) auto-selects `G`. Only FFPA on PRO 5000 with B1, CP4 and
-more than 4096 global tokens pays back the extra exchanges in measurements; every other backend and
-shape resolves to `G1`, which runs the standard Ulysses exchange (see below) and is therefore never
-slower than standard Ulysses. On that FFPA shape cache-dit estimates how many attention CTAs one head
-occupies (`ceil(ulysses_size * S_LOCAL / 128)`), includes the batch count in the wave count, and keeps
-one group when the whole attention fits in one wave with at least one eighth of the SMs spare.
-Otherwise it prefers divisors whose final wave leaves at least one eighth of the SMs available to
-NCCL, then picks the candidate whose `H_LOCAL / G` is closest to the concurrent-head target,
-preferring the larger `G` on a tie. `G` is capped at 4. The 128-row tile is only a backend-neutral
-heuristic, not a sequence-alignment requirement, and an explicit manual `G` always overrides it.
+`ulysses_head_chunk_groups=0` (the default) auto-selects `G`. The measured paying-back cases are
+PRO 5000 with B1 and more than 4096 global tokens: FFPA with CP4 and native SDPA with CP2. Every
+other backend and shape resolves to `G1`, which runs the standard Ulysses exchange (see below).
+Auto grouping estimates how many attention CTAs one head occupies
+(`ceil(ulysses_size * S_LOCAL / 128)`), includes the batch count in the wave count, and keeps one
+group when the whole attention fits in one wave with at least one eighth of the SMs spare. Otherwise
+it prefers divisors whose final wave leaves at least one eighth of the SMs available to NCCL, then
+picks the candidate whose `H_LOCAL / G` is closest to the concurrent-head target, preferring the
+larger `G` on a tie. `G` is capped at 4. The 128-row tile is only a backend-neutral heuristic, not a
+sequence-alignment requirement, and an explicit manual `G` always overrides it.
 
 `G1` is not a chunked exchange: one group is exactly the standard Ulysses protocol, so the
 implementation delegates to it instead of paying a pack/unpack round for no benefit.
 
-Splitting heads also shrinks the parallelism the attention kernel can draw on. FLUX under CP4 owns 6
-heads per rank, so `G=3` leaves 2 heads per call, and one SDPA call over 2 heads costs 1.72x the time
-of a single 6-head call at 4608 tokens (measured); `G=2` (3 heads) costs 1.02x. FFPA's persistent
-kernel is insensitive to that split, which is why chunking pays back there and not for
-`native`/`flash`. Keep at least three heads per chunk on SDPA-style backends.
+For native CP2, the observed slower NCCL collectives were not an inherent chunk-payload or layout
+penalty. Compute-free measurements with identical real payloads gave `0.801/0.789 ms` for standard
+versus `G2` QKV exchanges and `0.277/0.296 ms` for output exchanges. Under `torch.compile`, Inductor
+could instead move a later chunk's QKV post behind the previous chunk's attention, reducing overlap
+and leaving more NCCL time exposed. The existing ATen all-to-all and wait ops are therefore marked
+`EffectType.ORDERED`, preserving the source schedule: post all QKV groups before the first wait. The
+resulting `G3` timeline has attention overlapping all 684 NCCL kernels, with exposed NCCL falling
+from about 203-216 ms to 132-138 ms in the measured microbenchmark.
+
+Attention wave quantization determines how much of that communication win survives end to end. For
+the CP2 FLUX shape, native 12/6/4/3-head calls cost `0.621/0.315/0.315/0.159 ms`; three 4-head calls
+can therefore cancel the NCCL saving. The native head-chunk path selects cuDNN only for 3 or 4 heads
+per chunk, reducing the 4-head call to `0.291 ms`. With fresh Inductor caches, FLUX 1024x1024, 28 steps
+and transformer compile measured:
+
+| Configuration | Standard Ulysses | Head chunk |
+|---|---:|---:|
+| native, bf16 | 8.64 s | auto 8.54 s; explicit `G3` 8.58 s |
+| native, FP8 communication | 8.23 s | explicit `G3` 8.10 s |
+| FFPA, bf16 | 8.86 s | explicit `G2` 8.82 s (noise-level) |
+
+The native gain is real but small, about 1-2%, not a claim that every `G` or shape is faster. cuDNN
+also changes native attention's reduction order: the measured 28-step image comparisons were
+`36.53 dB` for bf16 `G3` versus standard and `29.52 dB` with FP8 communication. Eager multi-rank
+protocol tests remain bitwise against standard Ulysses; compiled end-to-end images are not expected
+to be bit-identical.
 
 Head chunking also works under `torch.compile`. The per-chunk exchanges are functional collectives
 with an explicit, deferred `wait_tensor`, and the host-side schedule check runs once outside the
 compiled region. `fc.all_to_all_single` cannot be used as-is: while tracing it waits immediately
 (`_functional_collectives._maybe_wrap_tensor` replaces the async wrapper with `wait_tensor`), which
-serializes every chunk. Note that Inductor places a wait next to its collective anyway, so only the
-overlap that the graph itself expresses survives.
+serializes every chunk. `ORDERED` effects then prevent Inductor from undoing the deferred-wait
+pipeline during scheduling.
 
 Constraints, all enforced with a loud error instead of a fallback:
 
@@ -252,7 +273,7 @@ Constraints, all enforced with a loud error instead of a fallback:
 | Communication tensors | fp16/bf16 CUDA Q/K/V with identical shapes; `quant_communicate_kwargs` requires bf16 |
 | Validated regular backends | `native` (PyTorch SDPA), `flash` (FA2), `ffpa`, `ffpa_fp8`, `ffpa_fp8_per_block`, `ffpa_fp4`; `flashinfer` FA2 is a separate B1-only opt-in |
 | Heads | `H_GLOBAL % (ulysses_size * head_groups) == 0` (with TP: `(H_GLOBAL / tp_size) % (ulysses_size * head_groups) == 0`), one KV head per query head (dense MHA); `ulysses_anything` does not relax the head divisibility |
-| Attention options | no `attn_mask`, causal, dropout, `return_lse`, GQA, or CP GQA strategy |
+| Attention options | For `G>1`, no `attn_mask`, causal, dropout, `return_lse`, GQA, or CP GQA strategy; the G1 delegation follows standard Ulysses |
 | Mutually exclusive with | `ring_size > 1`, `ulysses_async`; TP alone (no Ulysses) cannot use it |
 
 There is no global sm_120, fixed-head-dim, or `S_LOCAL % 128 == 0` restriction. Each regular backend
@@ -283,14 +304,12 @@ contiguous plane per chunk (another `beta` in total); do not apply the B1 zero-c
 to those paths. The group count is never lowered silently, so an out-of-memory condition surfaces as
 an error.
 
-The path drives host-side collective scheduling, so it is excluded from `torch.compile` tracing with
-an explicit graph break and does not support CUDA Graph capture. Compile-mode speedups remain
-backend- and CP-dependent. On PRO 5000, FLUX.1-dev at 1024x1024 with 28 steps, native CP2 took
-8.61s for standard Ulysses versus 8.73s for head chunks, while the FFPA configurations above
-improved. Prefer FFPA + head chunk on that measured platform, but benchmark the target model and
-CP degree. A separate fully traced functional-collective experiment regressed to 9.51s and was
-abandoned. A failure in one rank's backend can leave its CP peers waiting in NCCL; inspect every
-rank's backend, device, shape, and schedule.
+The pipeline uses functional collectives under `torch.compile`; only its one-shot host-side schedule
+validation is outside the traced graph. CUDA Graph capture is rejected explicitly. Compile-mode
+speedups remain backend-, shape-, and CP-dependent: use the current native CP2 and FFPA measurements
+above as platform-specific evidence, not a guarantee for another model or group count. A failure in
+one rank's backend can leave its CP peers waiting in NCCL; inspect every rank's backend, device,
+shape, and schedule.
 
 !!! note
     This is a cache-dit extension of the CP runtime. The diffusers `context_parallel_config` entry

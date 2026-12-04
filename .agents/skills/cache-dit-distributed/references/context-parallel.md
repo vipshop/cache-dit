@@ -148,7 +148,7 @@ O send/recv:       [G, W, B, S_LOCAL, HC, D]        # 等长；ragged 时 1-D
 | bf16 ragged(UAA) | 同打包，1-D flat + **元素级** split sizes | 逐 dst 段拼 flat | 收端 1-D，按 src 偏移切视图 `cat(dim=1)` |
 | 量化(等长/ragged) | `_all_to_all_fused_qkv_{any_,}fN_async(q[:,:,lo:lo+W*HC], …)` | `_all_to_all_single_{any_,}o_fN_async(out, NUM_QO_HEAD=W*HC, Q_S_LOCAL=…)` | 不分配 bf16 缓冲 |
 
-- **compile 下必须自己拿原始 collective**：`fc.all_to_all_single` 在 tracing 时由 `_functional_collectives._maybe_wrap_tensor` 直接 `return wait_tensor(self)`，即 compile 下 collective 立刻同步，G>1 的 chunk 流水线被彻底串行化（实测 q8 G3 5.30s vs eager 4.81s）。因此 `primitives._a2a_async` 在 `is_compiling()` 时改调 `torch.ops._c10d_functional.all_to_all_single` 并把 `wait_tensor` 留到 `_wait_a2a`（eager 仍走 `fc`，拿 `AsyncCollectiveTensor` 延迟 wait）。**注意 Inductor 的 codegen 仍会把 wait 贴回 collective 之后**（FX 图是流水线序，`output_code.py` 是串行序），所以图内能拿到的只有「不引入额外等待」这一层收益，别指望它复现 eager 的跨 chunk 重叠。
+- **compile 下必须自己拿原始 collective**：`fc.all_to_all_single` 在 tracing 时由 `_functional_collectives._maybe_wrap_tensor` 直接 `return wait_tensor(self)`，即 compile 下 collective 立刻同步，G>1 的 chunk 流水线被彻底串行化（实测 q8 G3 5.30s vs eager 4.81s）。因此 `primitives._a2a_async` 在 `is_compiling()` 时改调 `torch.ops._c10d_functional.all_to_all_single` 并把 `wait_tensor` 留到 `_wait_a2a`（eager 仍走 `fc`，拿 `AsyncCollectiveTensor` 延迟 wait）。此外必须把这两个 ATen op 注册为 `EffectType.ORDERED`，否则 Inductor 会把后一个 chunk 的 post 移到前一个 chunk 的 attention 后面，再次破坏流水顺序。
 
 - **split sizes 必须是 dim0 份数**：`all_to_all_single` 的 `output_split_sizes/input_split_sizes` 以 dim0 计，`[W,B,S,…]` 5-D 缓冲表达不了 ragged，只能走 1-D + 元素计数（范式对齐 `_all_to_all_single_qkv_custom_heads`）。
 - **ragged 的 G 必须 rank 无关**：`S_LOCAL` 各 rank 不同会让 `_auto_head_chunk_groups` 选出不同 G，进而 split sizes 不一致直接错数据。`forward` 里先 gather 一次 sizes，用 `sum(sizes)//W`（等长时恰等于 `S_LOCAL`）喂启发式，并把 sizes 传给 communicator 与原语（`sizes=` kwarg），省掉每 chunk 一次阻塞 `_gather_size`。
@@ -159,10 +159,26 @@ O send/recv:       [G, W, B, S_LOCAL, HC, D]        # 等长；ragged 时 1-D
 - E2E（FLUX.1-dev，FFPA，512²/4step）与标准 Ulysses 出图**逐字节相同**：bf16 / FP8 / FP4+UAA / CP4 528² ragged 四档全 `PSNR=inf`。native SDPA 因 head 数变化导致 SDPA 归约顺序不同，只能到容差级（512²/4step 约 35.7dB，高于 native↔ffpa 换 backend 自身的 30.7dB），不是通信缺陷。
 - **compile 的 graph break 是真正的性能杀手**（2026-12 定位）：head chunk 区域原来整体 `@torch.compiler.disable`，且 `forward` 顶部有 `torch.cuda.is_current_stream_capturing()`、schedule 校验里有 `get_device_name`/`get_device_properties` 与「可变 set + ProcessGroup 成员测试」。这些让每个 block 反复 graph break/重编译。修法：capture 查询只在 `not is_compiling()` 时做；schedule 校验整体进 `@torch.compiler.disable` 的一次性 helper，用模块级 bool 做快路径（Dynamo 当常量剪枝）；memo 改为按 `group.group_name`（opaque ProcessGroup 不能 hash）。修完 hc q8 G3 5.29→4.92，bf16 G3 5.59→5.45，graph break 28→0（稳态）。
 - **G1 直接委派标准 Ulysses**：单 group 就是标准协议，走 chunked 路径只是白付一次 pack/unpack（实测 +2~3%）。`forward` 在 `head_groups == 1` 时调 `UlyssesAttention.forward`。
-- **auto-G 只保留实测有收益的唯一组合**：PRO 5000 + B1 + CP4 + >4096 global tokens + FFPA。其余（含 CP2、native/flash、量化）一律 G1。旧规则给 CP2 选 G4、CP4 选 G2，正是 0.84x 那批负收益的来源。
-- **SDPA 类 backend 对每 chunk head 数极敏感**（FLUX 4608 token 实测）：CP4 本地 6 head，1 次调用 0.314ms；2×3 head 1.02x；**3×2 head 1.72x**。FFPA 的 persistent kernel 不受影响，所以只有 FFPA 吃到 chunking 的红利（少一半 collective）。
-- 性能（PRO 5000，FLUX 1024²/28step，transformer compile，warmup2+repeat3，A/A 散布 ≈1%）：CP4 std/hc：ffpa 5.44→**4.99（1.09x）**、native 5.16→5.17、flash 5.17→5.13；CP2 std/hc：ffpa 8.80→8.78（显式 G3 8.56）、native 8.63→8.63；CP4 q8：std 4.79 / hc 4.77（显式 G3 4.94，负收益）。单卡参照 ffpa/native/flash = 15.02/15.03/14.94s。
+- **auto-G 的实测范围**：PRO 5000 + B1 + >4096 global tokens 下，FFPA CP4 与 native CP2 走 SM-wave heuristic；其余 backend/shape 保持 G1。native CP2 的 FLUX 4608 global-token 目标形状解析为 G3；显式 G 始终优先。
+- **⚠️ 旧的「小 head 慢 / native NCCL 总量守恒所以无 bug」结论已推翻**：kernel sum 会重复计入并发 stream，既不能表示 exposed NCCL，也不能换算 wall time。不得再拿 `1731.9→1709.5µs` 这组 kernel-union 数字当最终根因；SM 争用、TMA、到达偏斜等猜测均不是本次修复点。
+- **✅ native CP2 NCCL 慢 40%+ 的可修复根因 = Inductor 调度破坏 deferred-wait 流水**：compute-free、真实 payload 的 CP2 对照中 std/G2 QKV = 0.801/0.789ms、O = 0.277/0.296ms，独立 buffer 与 packed slice 等价，所以不是 NCCL 本身或 chunk 布局慢。生成的 Inductor 代码却把 chunk1 的 pack/A2A 放到 chunk0 attention 后面；正确顺序应是「先发全部 QKV，再 wait 第一组」。
+- **修复**：首次 head-chunk schedule validation 时，将现有 `torch.ops._c10d_functional.all_to_all_single` 与 `wait_tensor` 惰性注册为 `EffectType.ORDERED`；PyTorch 2.7–2.9 走 `torch._higher_order_ops.effects` 旧 API，避免 import 期破坏兼容性。不需要自定义 alias op、`allow_buffer_reuse=False` 或 overlap-scheduling 开关。生成顺序恢复为 `a2a0 → a2a1 → wait0 → attn0 → a2aO0 → wait1`；ORDERED G3 的 nsys 为 **684/684 NCCL kernel 与 attention 重叠**，exposed NCCL 从约 203–216ms 降至 132–138ms。
+- **overlap 四象限事实**：初始 CP2/G2 nsys 中 native eager 456/456、native compile 380/456；FFPA eager 456/456、FFPA compile 约 454–456/456。**不能说 compile 没有 overlap**；FFPA 统计只算 `persist_d`，不含独立 `flash_fwd`。
+- **剩余抵销来自 attention wave**：native CP2 的 12/6/4/3-head 时间为 0.621/0.315/0.315/0.159ms；G3 的 3×4-head 比 std 多约 314µs/layer，足以吃掉通信收益。仅在 autograd ctx 明确标记「处于 chunk 内」且每 chunk 为 3/4 heads 时优先选 cuDNN，保留 Flash/Efficient/Math 回退，G1/std 不受影响；4-head 降到 0.291ms。fresh-cache 单 attention：std/G2/G3 = 1.798/1.676/1.532ms，G3+cuDNN = 1.479ms；G3+cuDNN 与 std eager 为 `max_abs=0.0009765625`、rel-L2 `0.003013`，不是逐位相等。
+- **E2E（PRO 5000，FLUX 1024²/28step/compile，fresh cache，warmup2+repeat3）**：native std/auto/G3 = **8.64/8.54/8.58s**；native+FP8 std/G3 = **8.23/8.10s**。收益只有约 1–2%，G2/G4 仍因 attention/NCCL 抵销为负，不得外推。FFPA std/G2 = 8.86/8.82s，属于噪声；FFPA 四个 CP2 eager 数值用例仍逐位通过。
+- **出图精度必须单列**：本轮 native G3 vs std 为 36.53dB（bf16）、29.52dB（FP8 通信）；auto vs 显式 G3 为 31.79dB（auto 在 ≤4096 token 的 block 选 G1，且 compile 有 run-to-run 漂移）。不能用「协议 eager 逐位」代替 compiled E2E 精度结论。
+- **nsys 取证坑**：`conda run` 会吃掉 nsys 的 `--trace`，必须用绝对路径调 nsys 与 torchrun。`cuda_gpu_kern_sum` 的 kernel-union 会重复计入并发 stream，**不能换算 wall time**；必须按 stream 的 merged interval 计算 NCCL 独跑/并发，并用 E2E wall time 验证。
+- **已否决的路线**：one-pass pack、全局 `allow_buffer_reuse=False`、Inductor `enable_overlap_scheduling`、自定义 alias/copy op；均不需要保留。G2/G4 不是当前推荐解，auto native CP2 只应宣传已实测的 G3 目标形状。
 - 已知坑：`cli/ray.py::_free_port()` 先 bind(0) 再关闭，连续快速起多进程会 `EADDRINUSE`（TIME_WAIT）；bench 连跑时用 `torchrun --master_port=<固定不同端口>` 绕开，不是本次改动引入。
+
+### 4.x Code Review 修掉的 6 个 SHOULD-FIX（2026-12-04）
+
+1. **`_gather_size` 不能在 G1 早退前无条件跑**：UAA 下每次 forward 多一次 all_gather + D2H 同步，且结果被丢弃。even Ulysses 的显式 G 与 G1 可跳过；UAA 必须在 schedule validation 前 gather，显式 G 也不能省略，否则各 rank 的 `S_LOCAL` 会被误判为 schedule 分歧。另加 `_gather_size_for_head_chunk`（`@torch.compiler.disable` 包装）——`_gather_size` 自身**没有** disable，裸调在 traced path 上会 break 图。
+2. **模块级 `_head_chunk_schedule_validated` 不能当唯一判据**：原实现把「按 group 校验」退化成「只有第一个 group 校验」，docstring 的 "memoized per process group" 已不成立。新增 `_needs_head_chunk_schedule_validation`：eager 走 `group.group_name not in _validated_groups` 精确判断，compiled 才走 flag 快路径（Dynamo 拿它当常量剪枝）。**残留边界**：compiled 跑完第一个 group 后，同进程新建的第二个 group 不会被重校验。
+3. **校验必须在 G1 早退之前**（死锁）：原来 G1 rank 发标准 a2a、G>1 rank 发 chunked a2a + `all_gather_object`，直接挂而不是报错。
+4. **CUDA Graph 防护在编译路径原本已失效**：capture 期执行编译产物不跑 Python，`is_current_stream_capturing()` 与「a captured stream is also a first call」都不成立。改为仅在 `torch.compiler.is_compiling()` 时把 cudagraph 配置传入 schedule 校验并前置拒绝；纯 eager 不再读取 Inductor 配置，实际 capture 仍由 `is_current_stream_capturing()` 拦截。
+5. **测试替身不能 patch `torch.ops._c10d_functional.all_to_all_single`**：Dynamo 通过 `default` overload 解析它，换成普通函数会报 `AttributeError: 'function' object has no attribute 'default'`（fake tensor 阶段炸）。改为 wrap `head_chunk._a2a_async`（注意它是从 primitives `from ... import` 进来的名字，patch `primitives._a2a_async` 无效）并记录是否观测到 compiling 帧。
+6. **compiled 档不要求逐位**：inductor 会融合参考 attention 的 matmul/softmax 链并重排 fp32 归约，与 eager 差 1 个 bf16 ulp（`max_abs=2.44e-4`）。判据用 `<= 2 * finfo(bf16).eps`；collective 本身的逐位性由 eager 用例覆盖。
 
 ## 5. 通信原语（`communicate/primitives.py`）
 

@@ -1,6 +1,7 @@
 """PyTorch SDPA coverage for the generic Ulysses head-chunk pipeline."""
 
 import socket
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,6 +18,45 @@ def _free_port() -> int:
   with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
     sock.bind(("127.0.0.1", 0))
     return sock.getsockname()[1]
+
+
+def test_native_head_chunk_uses_cudnn_only_inside_three_or_four_head_chunks(monkeypatch):
+  selected = []
+  original_sdpa_kernel = torch.nn.attention.sdpa_kernel
+
+  def recording_sdpa_kernel(backends, set_priority=False):
+    selected.append((backends, set_priority))
+    return original_sdpa_kernel(backends, set_priority=set_priority)
+
+  monkeypatch.setattr(torch.nn.attention, "sdpa_kernel", recording_sdpa_kernel)
+  monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention",
+                      lambda **kwargs: kwargs["query"])
+  config = SimpleNamespace(ulysses_head_chunk=True)
+  ctx = SimpleNamespace(_ulysses_head_chunk_active=True)
+  for local_heads in (2, 3, 4, 6):
+    query = torch.empty(1, 8, local_heads, 64)
+    actual = native_backend._native_attention_forward_op(ctx,
+                                                         query,
+                                                         query,
+                                                         query,
+                                                         _save_ctx=False,
+                                                         _cp_config=config)
+    assert actual.shape == query.shape
+  expected_backends = [
+    torch.nn.attention.SDPBackend.CUDNN_ATTENTION,
+    torch.nn.attention.SDPBackend.FLASH_ATTENTION,
+    torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
+    torch.nn.attention.SDPBackend.MATH,
+  ]
+  assert selected == [(expected_backends, True)] * 2
+
+  selected.clear()
+  query = torch.empty(1, 8, 4, 64)
+  forward_op = native_backend._native_attention_forward_op
+  standard = SimpleNamespace(_ulysses_head_chunk_active=False)
+  forward_op(standard, query, query, query, _save_ctx=False, _cp_config=config)
+  forward_op(None, query, query, query, _save_ctx=False)
+  assert not selected
 
 
 def _worker(rank: int, world_size: int, port: int) -> None:

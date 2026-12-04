@@ -13,6 +13,35 @@ from ..quant_utils import quant_communicate_group_size
 if TYPE_CHECKING:
   from ..parallel.config import _ContextParallelConfig
 
+_ordered_collective_effects_registered = False
+
+
+def _ensure_ordered_collective_effects() -> None:
+  """Preserve source order between asynchronous A2A posts and their waits under Inductor.
+
+  Head chunks post every QKV collective before the first wait. Ordered effects prevent the scheduler
+  from moving a later post behind the previous chunk's attention. Registration is process-global and
+  cannot be undone, so it runs lazily on the first head-chunk schedule validation. PyTorch 2.7-2.9
+  exposes the same registry through the legacy private API.
+
+  :returns: None.
+  """
+  global _ordered_collective_effects_registered
+  if _ordered_collective_effects_registered:
+    return
+  try:
+    from torch._library.effects import EffectType
+    register = torch.library._register_effectful_op
+    ordered = EffectType.ORDERED
+  except (ImportError, AttributeError):
+    from torch._higher_order_ops.effects import _EffectType, _register_effectful_op
+    register = _register_effectful_op
+    ordered = _EffectType.ORDERED
+  register(torch.ops._c10d_functional.all_to_all_single.default, ordered)
+  register(torch.ops._c10d_functional.wait_tensor.default, ordered)
+  _ordered_collective_effects_registered = True
+
+
 try:
   from ...kernels import (
     ulysses_fN_o_permute_quant,
@@ -21,9 +50,9 @@ try:
     ulysses_fN_per_token_dequant,
     ulysses_fN_qkv_permute_quant,
     ulysses_fN_qkv_permute_dequant,
+    ulysses_fN_fused_qkv_dequant,
+    ulysses_fN_fused_qkv_quant,
   )
-  from ...kernels.ulysses import ulysses_fN_fused_qkv_dequant
-  from ...kernels.ulysses import ulysses_fN_fused_qkv_quant
 except ImportError:
 
   def _ulysses_quant_kernel_unavailable(*args, **kwargs):
