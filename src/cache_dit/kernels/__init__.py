@@ -7,6 +7,8 @@ from .ulysses import ulysses_fN_per_token_dequant
 from .ulysses import ulysses_fN_per_token_quant
 from .ulysses import ulysses_fN_qkv_permute_dequant
 from .ulysses import ulysses_fN_qkv_permute_quant
+from .ulysses import ulysses_fN_fused_qkv_dequant
+from .ulysses import ulysses_fN_fused_qkv_quant
 from .ulysses import ulysses_fp4_o_permute_dequant
 from .ulysses import ulysses_fp4_o_permute_quant
 from .ulysses import ulysses_fp4_per_token_dequant
@@ -70,6 +72,8 @@ __all__ = [
   "ulysses_fN_per_token_dequant",
   "ulysses_fN_qkv_permute_quant",
   "ulysses_fN_qkv_permute_dequant",
+  "ulysses_fN_fused_qkv_quant",
+  "ulysses_fN_fused_qkv_dequant",
   "ulysses_fp4_o_permute_quant",
   "ulysses_fp4_o_permute_dequant",
   "ulysses_fp4_per_token_quant",

@@ -15,11 +15,63 @@ from ...distributed.parallel import (
   UlyssesAttentionHeadChunk,
   USPAttention,
 )
+from ...distributed.quant_utils import normalize_quant_communicate_kwargs
 
 logger = init_logger(__name__)
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _CACHE_DIT_ATTN_BACKEND_ENV = "CACHE_DIT_ATTN_BACKEND"
 _CACHE_DIT_ATTN_CHECKS_ENV = "CACHE_DIT_ATTN_CHECKS"
+
+
+def _validate_head_chunk_quantized_dtype(_cp_config: "_ContextParallelConfig",
+                                         query: torch.Tensor) -> None:
+  """Reject non-bf16 Q/K/V when head-chunk quantized communication is configured.
+
+  The FP4/FP6/FP8 communication quantizer only accepts bf16. This runs before the G1 short-circuit
+  so the contract holds whether or not the resolved grouping actually chunks.
+
+  :param _cp_config: Runtime context parallel config.
+  :param query: Query tensor supplying the dtype.
+  :raises ValueError: When quantized communication is configured with a non-bf16 dtype.
+  """
+  quant = normalize_quant_communicate_kwargs(getattr(_cp_config, "quant_communicate_kwargs", {}))
+  if quant.get("bits", 0) in (4, 6, 8) and query.dtype is not torch.bfloat16:
+    raise ValueError("ulysses_head_chunk quantized communication requires bf16 Q/K/V, got "
+                     f"{query.dtype}; the FP4/FP6/FP8 communication quantizer only accepts bf16.")
+
+
+def _head_chunk_groups_are_chunked(_cp_config: "_ContextParallelConfig", forward_op,
+                                   query: torch.Tensor) -> bool:
+  """Whether this configuration actually splits the local heads into several groups.
+
+  A single group is the standard Ulysses protocol, so dispatching it through
+  ``UlyssesAttentionHeadChunk`` only adds an autograd boundary plus the schedule check. Configurations
+  that always resolve to G1 from rank-invariant settings take the standard path directly. Device-
+  dependent auto decisions stay on the chunked entry, where one cross-rank schedule check runs before
+  either the chunked pipeline or the G1 delegation.
+
+  :param _cp_config: Runtime context parallel config.
+  :param forward_op: Regular backend forward op, used for rank-invariant backend dispatch.
+  :param query: Query shaped ``(B,S_LOCAL,H_GLOBAL,D)``.
+  :returns: True when the chunked entry must resolve and validate the schedule.
+  """
+  requested = int(getattr(_cp_config, "ulysses_head_chunk_groups", 0) or 0)
+  if requested == 1:
+    return False
+  if requested > 1:
+    return True
+  # Auto UAA depends on gathered per-rank sizes. Device-dependent auto grouping also stays here so a
+  # heterogeneous group fails the schedule check instead of sending mismatched collectives.
+  if getattr(_cp_config, "ulysses_anything", False):
+    return True
+  forward_op_name = getattr(forward_op, "__name__", repr(forward_op))
+  if forward_op_name == "_ffpa_attention_forward_op":
+    return _cp_config.ulysses_degree == 4
+  if forward_op_name == "_native_attention_forward_op":
+    return _cp_config.ulysses_degree == 2
+  if forward_op_name in ("_flash_attention_forward_op", "_flashinfer_attention_forward_op"):
+    return False
+  return True
 
 
 def _probe_supports_enable_gqa() -> bool:
@@ -359,21 +411,25 @@ def _context_parallel_attention(
     )
   elif _cp_config.ulysses_degree > 1:
     if getattr(_cp_config, "ulysses_head_chunk", False):
-      return UlyssesAttentionHeadChunk.apply(
-        query,
-        key,
-        value,
-        attn_mask,
-        dropout_p,
-        is_causal,
-        scale,
-        enable_gqa,
-        return_lse,
-        cp_gqa_strategy,
-        forward_op,
-        backward_op,
-        _cp_config,
-      )
+      # The quantized communicator only accepts bf16, and this must hold even when the resolved
+      # grouping is G1 and the standard path runs instead.
+      _validate_head_chunk_quantized_dtype(_cp_config, query)
+      if _head_chunk_groups_are_chunked(_cp_config, forward_op, query):
+        return UlyssesAttentionHeadChunk.apply(
+          query,
+          key,
+          value,
+          attn_mask,
+          dropout_p,
+          is_causal,
+          scale,
+          enable_gqa,
+          return_lse,
+          cp_gqa_strategy,
+          forward_op,
+          backward_op,
+          _cp_config,
+        )
     return UlyssesAttention.apply(
       query,
       key,

@@ -132,19 +132,30 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         async Ulysses QKV overlap, it needs no per-model planner or method-wrapper adaptation, and
         it is mutually exclusive with `ulysses_async`. Validated with native PyTorch SDPA, FA2,
         FFPA fp16/bf16, FFPA FP8/FP8 per-block/FP4, and the explicit B1-only FlashInfer FA2 backend.
-        On PRO 5000 FLUX measurements, prefer **FFPA + head chunk**: its tested compile speedups
-        (BF16 CP2/CP4 `1.0150x/1.0771x`, FP8 CP2 `1.0545x`, FP4 CP2 `1.0533x`) were better than
-        native SDPA, FA2, and FlashInfer. For BF16 CP2, existing `ulysses_async` remained faster
-        (`1.0341x` versus `1.0150x`). Requires pure Ulysses with `ulysses_size` 2 or 4, fp16/bf16
-        communication tensors, and dense MHA. Each backend retains its own hardware, dtype,
-        head-dim, and sequence constraints. Mutually exclusive with `ring_size > 1`,
-        `ulysses_async`, `ulysses_anything`, `quant_communicate_kwargs`, and `tp_size > 1`. See
+        On PRO 5000 FLUX measurements, FFPA + head chunk reaches `1.09x` over standard Ulysses at
+        CP4 (1024x1024, 28 steps, bf16 + transformer compile). Native CP2 auto/G3 also improves
+        end-to-end latency by about 1-2% after ordered collective scheduling and selective cuDNN
+        attention for 3/4 heads per chunk; the same G3 configuration improves from 8.23s to 8.10s
+        with FP8 communication. The native gain is shape-dependent, not a guarantee for every backend
+        or manual G. Requires Ulysses with
+        `ulysses_size` 2 or 4, fp16/bf16
+        communication tensors, and dense MHA. It composes with `ulysses_anything` (uneven per-rank
+        `S_LOCAL`) and with `quant_communicate_kwargs` (bf16 tensors only). Eager protocol tests stay
+        bitwise equal to standard Ulysses with the same quantization settings; native cuDNN and
+        compiled end-to-end runs need tolerance-based numerical validation. It also composes with
+        tensor parallelism: under
+        hybrid Ulysses x TP it splits the TP-sharded head count, so the runtime requirement becomes
+        `(H_GLOBAL / tp_size) % (ulysses_size * head_groups) == 0`. Each backend retains its own
+        hardware, dtype,
+        head-dim, and sequence constraints. Mutually exclusive with `ring_size > 1` and
+        `ulysses_async`; TP without Ulysses cannot use it. See
         [Generalize Async Ulysses with Head Chunk](CONTEXT_PARALLEL.md#ulysses-head-chunk).
     - <span style="color:#c77dff;">ulysses_head_chunk_groups</span>: (`int`, *optional*, defaults to 0):
         Number of head groups in flight at once, `1 <= G <= 4`; it must divide the local head count.
-        0 auto-selects `G` from the local head count, batch, global sequence length, Ulysses degree,
-        device SM count, and regular forward op. On PRO 5000 with B1, CP4, and more than 4096 global
-        tokens, every non-FFPA op conservatively uses G1; manual G always takes precedence.
+        0 auto-selects `G`: FFPA CP4 and native CP2 on PRO 5000 with B1 and more than 4096 global
+        tokens run the SM-wave heuristic; every other case resolves to G1, which delegates to the
+        standard Ulysses exchange and therefore matches it. Manual G always takes precedence; the
+        auxiliary pack/unpack round grows with `G`, so measure an explicit `G` per backend and shape.
     - <span style="color:#c77dff;">tp_size</span>: (`int`, *optional*, defaults to None):  
         The size of tensor parallelism. If tp_size is not None, enable tensor parallelism.
     This setting is only valid when backend is `NATIVE_PYTORCH`.

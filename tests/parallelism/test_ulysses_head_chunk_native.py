@@ -1,6 +1,7 @@
 """PyTorch SDPA coverage for the generic Ulysses head-chunk pipeline."""
 
 import socket
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,6 +18,45 @@ def _free_port() -> int:
   with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
     sock.bind(("127.0.0.1", 0))
     return sock.getsockname()[1]
+
+
+def test_native_head_chunk_uses_cudnn_only_inside_three_or_four_head_chunks(monkeypatch):
+  selected = []
+  original_sdpa_kernel = torch.nn.attention.sdpa_kernel
+
+  def recording_sdpa_kernel(backends, set_priority=False):
+    selected.append((backends, set_priority))
+    return original_sdpa_kernel(backends, set_priority=set_priority)
+
+  monkeypatch.setattr(torch.nn.attention, "sdpa_kernel", recording_sdpa_kernel)
+  monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention",
+                      lambda **kwargs: kwargs["query"])
+  config = SimpleNamespace(ulysses_head_chunk=True)
+  ctx = SimpleNamespace(_ulysses_head_chunk_active=True)
+  for local_heads in (2, 3, 4, 6):
+    query = torch.empty(1, 8, local_heads, 64)
+    actual = native_backend._native_attention_forward_op(ctx,
+                                                         query,
+                                                         query,
+                                                         query,
+                                                         _save_ctx=False,
+                                                         _cp_config=config)
+    assert actual.shape == query.shape
+  expected_backends = [
+    torch.nn.attention.SDPBackend.CUDNN_ATTENTION,
+    torch.nn.attention.SDPBackend.FLASH_ATTENTION,
+    torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
+    torch.nn.attention.SDPBackend.MATH,
+  ]
+  assert selected == [(expected_backends, True)] * 2
+
+  selected.clear()
+  query = torch.empty(1, 8, 4, 64)
+  forward_op = native_backend._native_attention_forward_op
+  standard = SimpleNamespace(_ulysses_head_chunk_active=False)
+  forward_op(standard, query, query, query, _save_ctx=False, _cp_config=config)
+  forward_op(None, query, query, query, _save_ctx=False)
+  assert not selected
 
 
 def _worker(rank: int, world_size: int, port: int) -> None:
@@ -57,7 +97,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
       expected_repeat = native_backend._native_attention(query, key, value, _cp_config=standard)
       assert torch.equal(expected,
                          expected_repeat), "native standard A/A floor must be deterministic"
-      for head_groups in (0, 2, 4):
+      for head_groups in (2, 4):
         config = _ContextParallelConfig(ulysses_degree=world_size,
                                         ulysses_head_chunk=True,
                                         ulysses_head_chunk_groups=head_groups)
@@ -83,6 +123,16 @@ def _worker(rank: int, world_size: int, port: int) -> None:
         assert torch.allclose(actual, expected, rtol=0.02, atol=0.002), (
           f"native dtype={dtype} B={batch} S={seq_local} D={head_dim} G={head_groups} "
           f"max_abs={max_abs}")
+      # A single head group is standard Ulysses, so it must not enter the chunked protocol.
+      single = _ContextParallelConfig(ulysses_degree=world_size,
+                                      ulysses_head_chunk=True,
+                                      ulysses_head_chunk_groups=1)
+      single.setup(rank, world_size, torch.device("cuda", rank), mesh)
+      sdpa_calls.clear()
+      output_contiguity.clear()
+      delegated = native_backend._native_attention(query, key, value, _cp_config=single)
+      assert len(sdpa_calls) == 1 and not output_contiguity
+      assert torch.equal(delegated, expected)
   finally:
     torch.nn.functional.scaled_dot_product_attention = original_sdpa
     head_chunk._attention_output_to_send_major = original_output_convert

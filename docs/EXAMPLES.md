@@ -89,6 +89,54 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate \
   --cache-config 'DBCache'
 ```
 
+### Head chunk with quantized communication
+
+<a id="ulysses-head-chunk-with-quantized-communication"></a>
+
+Head chunks compose with FP4/FP6/FP8 communication quantization and with `ulysses_anything`. The
+combined result is bit-for-bit identical to standard Ulysses with the same `quant_communicate_kwargs`.
+Communication tensors must be bf16 on the quantized path; `ulysses_anything` only matters when ranks
+own different `S_LOCAL` (it does not relax `H_GLOBAL % (ulysses_size * groups) == 0`).
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate \
+  black-forest-labs/FLUX.1-dev \
+  --parallel-config 'ulysses=4,ulysses_head_chunk=true' \
+  --quant-communicate-config 'bits=8' \
+  --attn-config 'ffpa' \
+  --compile-config 'transformer' \
+  --sampling-config 'height=1024,width=1024,steps=28,seed=0'
+
+# Uneven per-rank S_LOCAL (ragged sequence shards), FP4 communication, manual group count:
+CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate \
+  black-forest-labs/FLUX.1-dev \
+  --parallel-config 'ulysses=4,ulysses_head_chunk=true,ulysses_head_chunk_groups=2' \
+  --quant-communicate-config 'bits=4' \
+  --attn-config 'ffpa'
+```
+
+Measured on one PRO 5000 node (FLUX.1-dev, 1024x1024, 28 steps, FFPA, `--compile-config transformer`,
+warmup 2 + 3 timed repeats; A/A scatter is within 0.02s):
+
+| CP | Configuration | Time | Speedup vs bf16 baseline |
+|---|---|---|---|
+| 2 | standard Ulysses (bf16) | 8.79s | 1.000x |
+| 2 | standard + FP8 communication | 8.30s | 1.059x |
+| 2 | head chunk, auto groups | 8.66s | 1.015x |
+| 2 | head chunk + FP8 communication, auto groups | 8.08s | 1.088x |
+| 2 | head chunk + FP8 communication, G=2 | **7.98s** | **1.101x** |
+| 4 | standard Ulysses (bf16) | 5.43s | 1.000x |
+| 4 | standard + FP8 communication | 5.08s | 1.069x |
+| 4 | head chunk, auto groups | 5.05s | 1.075x |
+| 4 | head chunk + FP8 communication, auto groups | 4.81s | 1.129x |
+| 4 | head chunk + FP8 communication, G=3 | **4.80s** | **1.131x** |
+
+The two optimizations stack almost additively, and the combined arm is the fastest measured
+configuration on both CP degrees. `G=1` alone does not pay back its chunking overhead
+(CP2 8.91s, 0.987x); auto groups and a hand-tuned `G` do. Head chunks are excluded from
+`torch.compile` tracing with a graph break, so the compiled arm still measures the rest of the
+transformer.
+
 ## Offline quantized checkpoints
 
 Convert once, then generate or serve directly from the complete checkpoint directory. The converter

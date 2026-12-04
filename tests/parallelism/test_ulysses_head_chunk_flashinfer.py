@@ -53,7 +53,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
                                                                  value,
                                                                  _cp_config=standard)
       assert torch.equal(expected, expected_repeat), "FlashInfer standard A/A floor must be stable"
-      for head_groups in (0, 2, 4):
+      for head_groups in (2, 4):
         config = _ContextParallelConfig(ulysses_degree=world_size,
                                         ulysses_head_chunk=True,
                                         ulysses_head_chunk_groups=head_groups)
@@ -80,6 +80,15 @@ def _worker(rank: int, world_size: int, port: int) -> None:
           actual, expected, rtol=0.02,
           atol=0.002), (f"FlashInfer dtype={dtype} S={seq_local} D={head_dim} G={head_groups} "
                         f"max_abs={max_abs}")
+      single = _ContextParallelConfig(ulysses_degree=world_size,
+                                      ulysses_head_chunk=True,
+                                      ulysses_head_chunk_groups=1)
+      single.setup(rank, world_size, torch.device("cuda", rank), mesh)
+      vendor_calls.clear()
+      delegated = flashinfer_backend._flashinfer_attention(query, key, value, _cp_config=single)
+      assert len(vendor_calls) == 1 and all(call[2] for call in vendor_calls), (
+        "G1 must delegate to standard Ulysses and consume contiguous NHD views")
+      assert torch.equal(delegated, expected)
   finally:
     flashinfer_backend._load_flashinfer = original_loader
     dist.destroy_process_group()
