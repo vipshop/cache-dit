@@ -208,6 +208,10 @@ class QwenImage21ContextParallelismPlanner(ContextParallelismPlanner):
       raise NotImplementedError(
         "ulysses_anything is not supported for Qwen-Image 2.1: use the standard padded Ulysses "
         "path with `--parallel-config ulysses=N` instead.")
+    if parallelism_config.ulysses_head_chunk:
+      raise NotImplementedError(
+        "ulysses_head_chunk is not supported for Qwen-Image 2.1: its custom attention processor "
+        "drives `_All2AllComm` directly instead of the templated CP dispatcher.")
     flex_blocks = [
       block for block in transformer.transformer_blocks
       if isinstance(block.attn.processor, QwenImage21FlexAttnProcessor)

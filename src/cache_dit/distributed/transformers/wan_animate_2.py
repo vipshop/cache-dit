@@ -255,6 +255,10 @@ class WanAnimate2ContextParallelismPlanner(ContextParallelismPlanner):
         "ulysses_anything is not supported for Wan-Animate-2: only the standard padded Ulysses "
         "path "
         "keeps the reference K/V cache consistent with the flex block mask.")
+    if parallelism_config.ulysses_head_chunk:
+      raise NotImplementedError(
+        "ulysses_head_chunk is not supported for Wan-Animate-2: its custom attention processor "
+        "drives `_All2AllComm` directly instead of the templated CP dispatcher.")
 
     from ...caching.patch_functors import WanAnimate2PatchFunctor
 

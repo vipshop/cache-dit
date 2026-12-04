@@ -89,6 +89,10 @@ class NomasContextParallelismPlanner(ContextParallelismPlanner):
         "HY-Nomas context parallelism does not support `ulysses_anything=true`: the video tokens are "
         "split evenly and the cache capacity is derived from that split. Use the default Ulysses "
         "partition.")
+    if parallelism_config.ulysses_head_chunk:
+      raise NotImplementedError(
+        "HY-Nomas context parallelism does not support `ulysses_head_chunk=true`: its block "
+        "attention drives `ulysses_all_to_all` directly instead of the templated CP dispatcher.")
 
     sp_size = parallelism_config.ulysses_size or 1
     tp_size = parallelism_config.tp_size or 1

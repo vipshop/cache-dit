@@ -72,6 +72,10 @@ class CausVidContextParallelismPlanner(ContextParallelismPlanner):
         "CausVid-Wan does not support `ulysses_anything=true`: padding the chunk to a divisible length "
         "would write padded rows into the causal KV slots and corrupt every later chunk. Choose a "
         "`--num-frames` whose chunk token count divides by the Ulysses size instead.")
+    if parallelism_config.ulysses_head_chunk:
+      raise NotImplementedError(
+        "CausVid-Wan does not support `ulysses_head_chunk=true`: its causal attention processor "
+        "drives `_All2AllComm` directly instead of the templated CP dispatcher.")
 
     tp_size = parallelism_config.tp_size or 1
     ulysses_size = parallelism_config.ulysses_size or 1
