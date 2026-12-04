@@ -162,6 +162,37 @@ def test_dispatch_preserves_regional_and_exclusion_semantics(monkeypatch):
   assert model.block.alias is model.block.shared
 
 
+@pytest.mark.parametrize(("failure", "error"), [
+  ("partial", "conversion failed"),
+  ("missing", "did not install an INT8 Linear"),
+  ("retained", "replaced a retained Linear"),
+])
+def test_failed_conversion_requires_reloading_weights(monkeypatch, failure, error):
+  model = Transformer()
+
+  def convert(module, **kwargs):
+    if failure != "missing":
+      module.block.proj = FakeQuantLinear(module.block.proj)
+    if failure == "retained":
+      module.head = FakeQuantLinear(module.head)
+    if failure == "partial":
+      raise RuntimeError("conversion failed")
+    return module
+
+  fake_quantize = Mock(side_effect=convert)
+  monkeypatch.setattr(
+    mindiesd, "require_mindiesd_runtime", lambda:
+    (torch.device("cpu"), fake_quantize, SimpleNamespace, "W8A8_DYNAMIC", "W16A16"))
+  config = _config(exclude_layers=["mod", "extra"])
+
+  with pytest.raises(RuntimeError, match=error):
+    quantize(model, config)
+  assert not getattr(model, "_is_quantized", False)
+  with pytest.raises(ValueError, match="Reload the original weights"):
+    quantize(model, config)
+  fake_quantize.assert_called_once()
+
+
 def test_no_eligible_layers_keeps_transformer_unmodified(monkeypatch):
 
   def unexpected_quantize(*args, **kwargs):

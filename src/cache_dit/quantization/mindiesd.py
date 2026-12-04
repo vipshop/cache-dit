@@ -39,13 +39,16 @@ def quantize_mindiesd(module: nn.Module, config: QuantizeConfig) -> nn.Module:
 
   if not isinstance(module, nn.Module):
     raise TypeError(f"MindIE-SD W8A8 expects an nn.Module, got {type(module)}.")
+  if getattr(module, "_mindiesd_quantization_incomplete", False):
+    raise ValueError("MindIE-SD W8A8 conversion did not complete. Reload the original weights "
+                     "before retrying.")
   if check_quantized(module):
     raise ValueError("MindIE-SD W8A8 requires a floating-point Transformer.")
   if check_parallelized(module) or (torch.distributed.is_initialized()
                                     and torch.distributed.get_world_size() > 1):
     raise ValueError("MindIE-SD W8A8 requires an unsharded, single-device Transformer.")
 
-  device, quantize, online_config, dynamic, floating = require_mindiesd_runtime()
+  device, quantize, online_config_type, dynamic, floating = require_mindiesd_runtime()
   modules = dict(module.named_modules(remove_duplicate=False))
   for tensor in chain(module.parameters(), module.buffers()):
     if isinstance(tensor, DTensor):
@@ -94,11 +97,10 @@ def quantize_mindiesd(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   retained = {name: id(linears[name]) for name in fallback_layers}
   # Release references to the original modules before MindIE-SD installs the replacements.
   del child, linears, modules
-  module = quantize(
-    module,
-    online_config=online_config(quant_type=dynamic, fallback_layers=fallback_layers),
-    dtype=torch.bfloat16,
-  )
+  online_config = online_config_type(quant_type=dynamic, fallback_layers=fallback_layers)
+  source = module
+  source._mindiesd_quantization_incomplete = True
+  module = quantize(source, online_config=online_config, dtype=torch.bfloat16)
   for name, (original_id, training) in eligible.items():
     replacement = module.get_submodule(name)
     weight = getattr(replacement, "weight", None)
@@ -116,6 +118,7 @@ def quantize_mindiesd(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   module._quantize_config = config
   module._quantize_type = config.quant_type
   module._exclude_layers = list(config.exclude_layers)
+  del source._mindiesd_quantization_incomplete
   retained_count = len(set(retained.values()))
   logger.info("MindIE-SD W8A8 quantized %d Linear layers and retained %d in floating point.",
               len(eligible), retained_count)
