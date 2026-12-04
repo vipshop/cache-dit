@@ -140,7 +140,6 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
   const int nKt_total = K / kBK;
   const int kt_begin = blockIdx.y * tiles_per_split;
   const int kt_end = min(nKt_total, kt_begin + tiles_per_split);
-  if (kt_begin >= kt_end) return;
 
   extern __shared__ __align__(1024) uint8_t shm[];
   auto *x_bytes = reinterpret_cast<cutlass::bfloat16_t *>(shm);
@@ -275,40 +274,63 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
   if constexpr (kRank > 0) {
     auto cD = make_identity_tensor(Shape<Int<kBM>, Int<kRank>>{});
     auto tScD = thr_mma.partition_C(cD);
+    const int64_t split_offset = static_cast<int64_t>(blockIdx.y) * gridDim.x * kBM * kRank;
+    // SM80_16x8x16 C fragments store two adjacent columns per pair, so 64-bit float2 / 32-bit
+    // bf16x2 stores double write coalescing (full 32 B L2 sectors per 4-lane row group) and halve
+    // STGs.
 #pragma unroll
-    for (int i = 0; i < size(tCrD); ++i) {
+    for (int i = 0; i < size(tCrD); i += 2) {
       const int row = m0 + get<0>(tScD(i));
       const int col = get<1>(tScD(i));
       const int64_t index = static_cast<int64_t>(row) * kRank + col;
       if (lora_scratch != nullptr) {
-        // Split-K: partial D fragments are combined with relaxed FP32 atomics and rounded once by
-        // the finalize kernel, so D is still produced inside this operator.
-        atomicAdd(lora_scratch + index, tCrD(i));
+        // Split-K: each split writes to its own [M, rank] slice so finalize reduces in fixed
+        // ascending split order without atomicAdd nondeterminism.
+        *reinterpret_cast<float2 *>(lora_scratch + split_offset + index) =
+          make_float2(tCrD(i), tCrD(i + 1));
       } else {
-        lora_act[index] = cutlass::bfloat16_t(__float2bfloat16_rn(tCrD(i)));
+        *reinterpret_cast<__nv_bfloat162 *>(lora_act + index) =
+          __float22bfloat162_rn(make_float2(tCrD(i), tCrD(i + 1)));
       }
     }
   }
 }
 
-// Round the FP32 split-K scratch into the BF16 D tensor. Only used when more than one K split
-// contributes to the same row block.
+// Deterministically reduce [splits, M, rank] FP32 partial sums in ascending split order and round
+// once to BF16. `count = M * kRank` is always a multiple of 4096, so float4/uint2 vectorization is
+// exact and 16-byte aligned.
 static __global__ void quantize_w8a8_finalize_kernel(float const *__restrict__ lora_scratch,
                                                      cutlass::bfloat16_t *__restrict__ lora_act,
-                                                     int64_t count) {
-  const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index < count) {
-    lora_act[index] = cutlass::bfloat16_t(__float2bfloat16_rn(lora_scratch[index]));
+                                                     int64_t count, int splits) {
+  const int64_t vec_count = count >> 2;
+  const int64_t vidx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (vidx < vec_count) {
+    auto const *src = reinterpret_cast<float4 const *>(lora_scratch);
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int s = 0; s < splits; ++s) {
+      const float4 v = src[static_cast<int64_t>(s) * vec_count + vidx];
+      acc.x += v.x;
+      acc.y += v.y;
+      acc.z += v.z;
+      acc.w += v.w;
+    }
+    uint2 packed;
+    auto *halves = reinterpret_cast<__nv_bfloat162 *>(&packed);
+    halves[0] = __float22bfloat162_rn(make_float2(acc.x, acc.y));
+    halves[1] = __float22bfloat162_rn(make_float2(acc.z, acc.w));
+    reinterpret_cast<uint2 *>(lora_act)[vidx] = packed;
   }
 }
 
-/// Number of K splits for the fused producer, chosen to expose enough CTAs to hide HBM latency.
-/// This is shared with the host dispatcher, which allocates the split-K scratch when it exceeds 1.
+/// Number of active K splits for the fused producer, guaranteeing every launched split covers at
+/// least one K tile so its scratch slice is always initialized before finalize.
 inline int w8a8_quant_k_splits(int M, int K) {
   const int row_blocks = std::max(1, M / kW8A8QuantBM);
   const int nKt = std::max(1, K / kW8A8QuantBK);
   const int target = (256 + row_blocks - 1) / row_blocks;
-  return std::max(1, std::min(nKt, target));
+  const int splits = std::max(1, std::min(nKt, target));
+  const int tiles_per_split = (nKt + splits - 1) / splits;
+  return (nKt + tiles_per_split - 1) / tiles_per_split;
 }
 
 /**
@@ -346,9 +368,9 @@ void launch_quantize_w8a8(void const *input, void const *smooth, void const *lor
       static_cast<cutlass::bfloat16_t *>(lora_act), scratch, K, tiles_per_split);
   if (kRank > 0 && splits > 1) {
     const int64_t count = static_cast<int64_t>(M) * kRank;
-    const int blocks = static_cast<int>((count + kW8A8QuantThreads - 1) / kW8A8QuantThreads);
+    const int blocks = static_cast<int>(((count >> 2) + kW8A8QuantThreads - 1) / kW8A8QuantThreads);
     quantize_w8a8_finalize_kernel<<<blocks, kW8A8QuantThreads, 0, stream>>>(
-      lora_scratch, static_cast<cutlass::bfloat16_t *>(lora_act), count);
+      lora_scratch, static_cast<cutlass::bfloat16_t *>(lora_act), count, splits);
   }
 }
 

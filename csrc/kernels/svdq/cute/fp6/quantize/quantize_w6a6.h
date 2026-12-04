@@ -14,8 +14,8 @@ namespace svdq::cute_kernels {
 // `lora_down` is L2/s, so the low-rank branch consumes the raw activation while the quantized
 // output consumes the smoothed one. M must be a multiple of 128, K a multiple of 128, and the rank
 // must be 0, 32, 64 or 128. All tensors are contiguous CUDA tensors; `lora_down`/`lora_act` are
-// invalid exactly when the rank is 0. `lora_scratch` is an optional zero-initialized FP32 [M,rank]
-// buffer that selects the split-K schedule; the entry point rounds it into `lora_act` itself.
+// invalid exactly when the rank is 0. `lora_scratch` is an optional FP32 [splits,M,rank] buffer
+// that selects the deterministic split-K schedule; the entry point reduces and rounds it itself.
 
 /// Host-side mirror of the split-K schedule decision; used to allocate the FP32 scratch.
 int quantize_w6a6_k_splits(int M, int K);
