@@ -427,9 +427,9 @@ class _All2AllHeadChunkComm:
                          device=self._device)
     slots = merged.view(batch, seq_local, self._head_groups, self._world_size, head_chunk, head_dim)
     for chunk_id, work in enumerate(self._out_works):
-      slots[:, :, chunk_id] = (
-        work().reshape(batch, seq_local, self._world_size, head_chunk, head_dim)
-        if self.quantized else _wait_a2a(work).view(
-          self._world_size, batch, seq_local, head_chunk, head_dim).permute(1, 2, 0, 3, 4))
+      slots[:, :, chunk_id] = (work().reshape(batch, seq_local, self._world_size, head_chunk,
+                                              head_dim) if self.quantized else _wait_a2a(work).view(
+                                                self._world_size, batch, seq_local, head_chunk,
+                                                head_dim).permute(1, 2, 0, 3, 4))
     self._state = "done"
     return merged
