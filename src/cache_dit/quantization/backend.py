@@ -5,6 +5,7 @@ class QuantizeBackend(Enum):
   AUTO = "AUTO"
   TORCHAO = "TORCHAO"  # PyTorch TorchAo backend
   CACHE_DIT = "CACHE_DIT"  # Native quantization support in Cache-DiT
+  MINDIESD = "MINDIESD"  # MindIE-SD online quantization on Ascend
   NONE = "NONE"
 
   @classmethod
@@ -15,6 +16,8 @@ class QuantizeBackend(Enum):
       "cache_dit": cls.CACHE_DIT,
       "cache-dit": cls.CACHE_DIT,
       "cachedit": cls.CACHE_DIT,
+      "mindie-sd": cls.MINDIESD,
+      "mindie_sd": cls.MINDIESD,
       "auto": cls.AUTO,
       "none": cls.NONE,
     }
@@ -70,6 +73,16 @@ class QuantizeBackend(Enum):
 
         return cuda_ext_is_available()
       except ImportError:
+        return False
+    elif backend == cls.MINDIESD:
+      if quant_type != "w8a8_dynamic":
+        return False
+      try:
+        from .mindiesd import require_mindiesd_runtime
+
+        require_mindiesd_runtime()
+        return True
+      except (ImportError, RuntimeError):
         return False
     elif backend == cls.NONE:
       raise ValueError("QuantizeBackend.NONE is not a valid backend")

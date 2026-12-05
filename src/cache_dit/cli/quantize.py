@@ -1,5 +1,6 @@
 """`--quantize-config` / `--svdq-config` resolution and quantization application."""
 
+import os
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -174,6 +175,21 @@ def _resolve_cli_quantization(args) -> None:
     _resolve_svdq_kwargs(kwargs)
   args.svdq_kwargs = kwargs
 
+  backend = _resolve_cli_quantize_backend(args)
+  if backend == QuantizeBackend.MINDIESD or args.quantize_type == "w8a8_dynamic":
+    build_quantize_config(args)
+    if getattr(args, "executor", None) is not None:
+      raise ValueError("MindIE-SD W8A8 is supported by generate only.")
+    if (any(
+        getattr(args, flag, False)
+        for flag in ("parallel_type", "parallel_text_encoder", "parallel_vae",
+                     "parallel_controlnet")) or int(os.environ.get("WORLD_SIZE", "1")) > 1):
+      raise ValueError("MindIE-SD W8A8 requires single-device inference.")
+    if getattr(args, "compile", False) or getattr(args, "offload_type", None) is not None:
+      raise ValueError("MindIE-SD W8A8 requires eager Transformer inference without offload.")
+    if fields.get("text_encoder") is not None:
+      raise ValueError("MindIE-SD W8A8 supports Transformer quantization only.")
+
 
 def _should_defer_few_shot_pipeline_move(transformer) -> bool:
   return _should_defer_shared_move(transformer)
@@ -286,6 +302,11 @@ def maybe_quantize_transformer(
       assert pipe is not None, "Please quantize transformer manually if pipe is None."
     else:
       pipe = pipe_or_adapter
+
+    if backend == QuantizeBackend.MINDIESD:
+      transformers = iter_transformer_modules(pipe)
+      if len(transformers) != 1 or not isinstance(transformers[0][1], torch.nn.Module):
+        raise ValueError("MindIE-SD W8A8 requires a pipeline with one denoising Transformer.")
 
     # A pipeline may keep its denoising transformer under another name — MiniMax-H3 loads
     # `transformer_ref` for `ref2va` — and only ever one of the two exists.

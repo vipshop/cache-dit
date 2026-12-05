@@ -40,12 +40,15 @@ def quantize(
                      "quantize_config is specified, please use QuantizeConfig to "
                      "specify quantization configurations.")
 
-  # Dispatch to TorchAO, native SVDQuant, native FP8, or native FP4 according to
-  # the resolved backend and quant_type.
+  # Dispatch according to the resolved backend and quant_type.
   if quantize_config.backend == QuantizeBackend.TORCHAO:
     from .torchao import quantize_ao
 
     module = quantize_ao(module, quantize_config, **kwargs)
+  elif quantize_config.backend == QuantizeBackend.MINDIESD:
+    from .mindiesd import quantize_mindiesd
+
+    module = quantize_mindiesd(module, quantize_config)
   elif quantize_config.backend == QuantizeBackend.CACHE_DIT:
     if quantize_config.is_svdq():
       from .svdquant.wNaN import quantize_svdq_wNaN
