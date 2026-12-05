@@ -5,6 +5,8 @@ import copy
 import json
 import os
 
+import torch
+
 from ...logger import init_logger
 from ..entrypoint import get_base_args, maybe_postprocess_args
 from ..generate import add_selector_args, resolve_selector
@@ -64,6 +66,12 @@ def add_serve_args(parser) -> None:
   parser.add_argument("--max-image-mb", type=int, default=20)
   parser.add_argument("--public-url", default=None)
   parser.add_argument("--executor", choices=("ray", ), default="ray")
+  parser.add_argument(
+    "--ray-device",
+    choices=("cuda", "npu"),
+    default="cuda",
+    help="Accelerator requested by the Ray workers. NPU supports one text-to-image worker.",
+  )
   parser.add_argument("--ray-address", default=None)
   parser.add_argument("--ray-runtime-env", type=_json_object, default=None)
   parser.add_argument(
@@ -96,15 +104,26 @@ def entrypoint() -> None:
   if args.model is None:
     raise ValueError("Specify a model name or model path. Use `python -m cache_dit.serve list`.")
   supported_tasks = (TaskType.T2I, TaskType.IE2I, TaskType.T2V, TaskType.T2VA)
-  if ModelRegistry.get_task(args.model) not in supported_tasks:
+  task = ModelRegistry.get_task(args.model)
+  if task not in supported_tasks:
     raise ValueError("cache_dit.serve currently supports only T2I/IE2I/T2V/T2VA models.")
+
+  if args.ray_device == "npu":
+    if task != TaskType.T2I or args.parallel_type is not None:
+      raise ValueError("--ray-device npu requires a text-to-image model and one worker.")
+    if args.quantize_fields or args.quantized_pipeline_manifest is not None:
+      raise ValueError("--ray-device npu requires BF16 weights without quantization.")
+    if args.warmup < 1:
+      raise ValueError("--ray-device npu requires at least one warmup call.")
 
   args.init_distributed = False
   if args.executor == "ray" and args.ray_transfer_backend == "auto":
     args.ray_transfer_fn = _worker_pipeline_factory(args, args.model)
   model = ModelRegistry.get_model(args, args.model)
-  model.setup()
+  if args.ray_device == "npu" and model.init_config.torch_dtype != torch.bfloat16:
+    raise ValueError("--ray-device npu requires a BF16 model.")
   try:
+    model.setup()
     model.warmup()
     for _ in range(32):
       if few_shot_ready(model.pipe):
@@ -121,7 +140,10 @@ def entrypoint() -> None:
     uvicorn.run(app, host=args.host, port=args.port, workers=1, timeout_graceful_shutdown=30)
   except BaseException:
     if model.pipe is not None:
-      model.close()
+      try:
+        model.close()
+      except Exception:
+        logger.exception("Failed to close the inference engine after a server error.")
     raise
 
 

@@ -493,7 +493,7 @@ class RayPipelineEngine:
     self.cache_context_kwargs = cache_context_kwargs
     self.quantize_config = quantize_config
     self._source_pipe = pipe
-    self._source_device = _first_pipeline_module_device(pipe) if pipe is not None else None
+    self._source_device: torch.device | None = None
     self._source_dtype = _first_pipeline_module_dtype(pipe) if pipe is not None else None
     parallel_world_size = parallelism_config._get_world_size()
     self.world_size = parallelism_config.ray_num_workers or parallel_world_size
@@ -508,65 +508,96 @@ class RayPipelineEngine:
                        f"world_size={parallel_world_size}.")
 
     self._ray_initialized_by_engine = False
+    self._actors: list[Any] = []
     self._transfer_dir: Path | None = None
-    if not ray.is_initialized():
-      init_kwargs = dict(parallelism_config.ray_init_kwargs)
-      if parallelism_config.ray_address is not None:
-        init_kwargs["address"] = parallelism_config.ray_address
-      if parallelism_config.ray_runtime_env is not None:
-        init_kwargs["runtime_env"] = parallelism_config.ray_runtime_env
-      _init_ray(**init_kwargs)
-      self._ray_initialized_by_engine = True
+    self._worker_options = dict(parallelism_config.ray_worker_options)
+    requested_npus = (self._worker_options.get("resources") or {}).get("NPU", 0)
+    if requested_npus > 0:
+      if self.world_size != 1 or requested_npus != 1 or self._worker_options.get("num_gpus", 0):
+        raise ValueError("Ray NPU pipeline execution requires one worker requesting one NPU.")
+    else:
+      self._worker_options.setdefault("num_gpus", 1)
 
-    if pipe is not None:
-      _warn_if_ray_pre_initialized(
-        pipe.__class__,
-        self.parallelism_config,
-        ray_initialized_by_engine=self._ray_initialized_by_engine,
-      )
+    try:
+      if not ray.is_initialized():
+        init_kwargs = dict(parallelism_config.ray_init_kwargs)
+        if parallelism_config.ray_address is not None:
+          init_kwargs["address"] = parallelism_config.ray_address
+        if parallelism_config.ray_runtime_env is not None:
+          init_kwargs["runtime_env"] = parallelism_config.ray_runtime_env
+        _init_ray(**init_kwargs)
+        self._ray_initialized_by_engine = True
 
-    requested_gpus = float(parallelism_config.ray_worker_options.get("num_gpus", 1))
-    if requested_gpus > 0:
-      available_gpus = float(ray.cluster_resources().get("GPU", 0))
-      required_gpus = requested_gpus * self.world_size
-      if available_gpus < required_gpus:
-        raise ValueError(f"Ray reports {available_gpus:g} GPU(s), but {self.world_size} worker(s) "
-                         f"request {required_gpus:g} GPU(s).")
-    self.master_port = parallelism_config.ray_master_port or _get_free_port()
-    self._actors = self._create_workers(pipe)
+      if pipe is not None:
+        _warn_if_ray_pre_initialized(
+          pipe.__class__,
+          self.parallelism_config,
+          ray_initialized_by_engine=self._ray_initialized_by_engine,
+        )
 
-  def _create_workers(self, pipe: DiffusionPipeline) -> list[Any]:
-    # Init-fn fast path: user-provided function controls pipeline creation on workers.
-    transfer_fn = self.parallelism_config.ray_transfer_fn
-    if transfer_fn is not None:
-      return self._create_workers_with_init_fn(pipe, transfer_fn)
+      if requested_npus > 0:
+        if ray.cluster_resources().get("NPU", 0) < 1:
+          raise ValueError("Ray reports no NPU resources. Start Ray with Ascend NPU support and "
+                           "check ASCEND_RT_VISIBLE_DEVICES and the device mounts on its node.")
+        if ray.available_resources().get("NPU", 0) < 1:
+          raise ValueError("Ray reports that all NPU resources are in use.")
+      else:
+        requested_gpus = float(self._worker_options["num_gpus"])
+        if requested_gpus > 0:
+          available_gpus = float(ray.cluster_resources().get("GPU", 0))
+          required_gpus = requested_gpus * self.world_size
+          if available_gpus < required_gpus:
+            raise ValueError(
+              f"Ray reports {available_gpus:g} GPU(s), but {self.world_size} worker(s) "
+              f"request {required_gpus:g} GPU(s).")
+      self.master_port = parallelism_config.ray_master_port or _get_free_port()
+      self._load_workers(pipe)
+    except BaseException:
+      try:
+        self._kill_workers()
+        self.shutdown()
+      except Exception:
+        logger.exception("Failed to clean up after Ray pipeline startup.")
+      raise
 
-    remote_worker = ray.remote(RayPipelineWorker)
-    worker_options = {"num_gpus": 1}
-    worker_options.update(self.parallelism_config.ray_worker_options)
-    actors = [
-      remote_worker.options(**worker_options).remote(
-        rank,
-        self.world_size,
-        self.parallelism_config,
-        self.cache_context_kwargs,
-        self.quantize_config,
-        self.master_port,
-      ) for rank in range(self.world_size)
-    ]
-    ray.get([actor.ready.remote() for actor in actors])
-    device_infos = ray.get([actor.device_info.remote() for actor in actors])
+  def _spawn_workers(self, config: ParallelismConfig) -> None:
+    remote_worker = ray.remote(RayPipelineWorker).options(**self._worker_options)
+    for rank in range(self.world_size):
+      self._actors.append(
+        remote_worker.remote(
+          rank,
+          self.world_size,
+          config,
+          self.cache_context_kwargs,
+          self.quantize_config,
+          self.master_port,
+        ))
+    ray.get([actor.ready.remote() for actor in self._actors])
+    device_infos = ray.get([actor.device_info.remote() for actor in self._actors])
     logger.info(f"Ray pipeline worker placement before load: {device_infos}")
 
-    if self._source_device is not None and self._source_device.type != "cpu":
+  def _offload_source_pipeline(self) -> None:
+    pipe = self._source_pipe
+    device = _first_pipeline_module_device(pipe) if pipe is not None else None
+    if device is not None and device.type != "cpu":
       logger.info("Moving the main-process pipeline to CPU before Ray worker loading.")
       offload_start = time.perf_counter()
-      _move_pipeline_modules(pipe, "cpu")
+      self._source_device = device
+      _move_pipeline_modules(self._source_pipe, "cpu")
       maybe_empty_cache()
       logger.info(f"Moved the main-process pipeline to CPU in "
                   f"{time.perf_counter() - offload_start:.2f}s.")
     else:
       logger.info("The main-process pipeline is already on CPU before Ray worker loading.")
+
+  def _load_workers(self, pipe: DiffusionPipeline | None) -> None:
+    transfer_fn = self.parallelism_config.ray_transfer_fn
+    if transfer_fn is not None:
+      self._load_workers_with_init_fn(transfer_fn)
+      return
+
+    self._spawn_workers(self.parallelism_config)
+    self._offload_source_pipeline()
 
     transfer_backend = _resolve_pipeline_transfer_backend(
       pipe, self.parallelism_config.ray_transfer_backend)
@@ -609,7 +640,7 @@ class RayPipelineEngine:
           self._source_dtype,
           self.parallelism_config.ray_use_flashpack,
           custom_class_map,
-        ) for actor in actors
+        ) for actor in self._actors
       ])
       logger.info(f"Loaded saved pipeline snapshots on Ray workers in "
                   f"{time.perf_counter() - load_start:.2f}s.")
@@ -627,7 +658,7 @@ class RayPipelineEngine:
           self._source_dtype,
           self.parallelism_config.ray_use_flashpack,
           custom_class_map,
-        ) for actor in actors
+        ) for actor in self._actors
       ])
       logger.info(f"Loaded pretrained pipelines on Ray workers in "
                   f"{time.perf_counter() - load_start:.2f}s.")
@@ -637,25 +668,22 @@ class RayPipelineEngine:
       pipe_ref = ray.put(pipe)
       logger.info(f"Put the CPU pipeline into the Ray object store in "
                   f"{time.perf_counter() - put_start:.2f}s.")
-      load_infos = ray.get([actor.load_pipeline.remote(pipe_ref) for actor in actors])
+      load_infos = ray.get([actor.load_pipeline.remote(pipe_ref) for actor in self._actors])
       logger.info(f"Loaded the object-store pipeline on Ray workers in "
                   f"{time.perf_counter() - load_start:.2f}s.")
     else:
       raise ValueError(f"Unsupported Ray pipeline transfer backend: {transfer_backend!r}.")
     logger.info(f"Ray pipeline worker placement after load: {load_infos}")
-    return actors
 
-  def _create_workers_with_init_fn(self, pipe: DiffusionPipeline, transfer_fn) -> list[Any]:
+  def _load_workers_with_init_fn(self, transfer_fn) -> None:
     """Create workers that each call *transfer_fn* to obtain their own pipeline.
 
     This bypasses all serialization/deserialization logic.  The function is passed
     via the Ray object store separately from the parallelism config so that it is
     never serialized as part of the actor constructor arguments.
 
-    :param pipe: Main-process pipeline (used for metadata and device tracking only).
     :param transfer_fn: User-provided zero-argument function that returns a
       ``DiffusionPipeline`` on each worker.
-    :returns: List of Ray actor handles after pipeline loading.
     """
 
     logger.info(
@@ -673,33 +701,8 @@ class RayPipelineEngine:
       backend=worker_backend,
     )
 
-    remote_worker = ray.remote(RayPipelineWorker)
-    worker_options = {"num_gpus": 1}
-    worker_options.update(worker_config.ray_worker_options)
-    actors = [
-      remote_worker.options(**worker_options).remote(
-        rank,
-        self.world_size,
-        worker_config,
-        self.cache_context_kwargs,
-        self.quantize_config,
-        self.master_port,
-      ) for rank in range(self.world_size)
-    ]
-    ray.get([actor.ready.remote() for actor in actors])
-    device_infos = ray.get([actor.device_info.remote() for actor in actors])
-    logger.info(f"Ray pipeline worker placement before load: {device_infos}")
-
-    # Offload the main-process pipeline to CPU to free GPU memory for workers.
-    if self._source_device is not None and self._source_device.type != "cpu":
-      logger.info("Moving the main-process pipeline to CPU before Ray worker loading.")
-      offload_start = time.perf_counter()
-      _move_pipeline_modules(pipe, "cpu")
-      maybe_empty_cache()
-      logger.info(f"Moved the main-process pipeline to CPU in "
-                  f"{time.perf_counter() - offload_start:.2f}s.")
-    else:
-      logger.info("The main-process pipeline is already on CPU before Ray worker loading.")
+    self._spawn_workers(worker_config)
+    self._offload_source_pipeline()
 
     load_start = time.perf_counter()
     fn_ref = ray.put(transfer_fn)
@@ -708,12 +711,11 @@ class RayPipelineEngine:
         fn_ref,
         self.cache_context_kwargs,
         self.quantize_config,
-      ) for actor in actors
+      ) for actor in self._actors
     ])
     logger.info(f"Loaded pipelines via ray_transfer_fn on Ray workers in "
                 f"{time.perf_counter() - load_start:.2f}s.")
     logger.info(f"Ray pipeline worker placement after load: {load_infos}")
-    return actors
 
   def __call__(self, *args: Any, **kwargs: Any) -> Any:
     """Make the engine itself callable, proxying to :meth:`call`."""
@@ -744,6 +746,14 @@ class RayPipelineEngine:
 
     return all(ray.get([actor.few_shot_ready.remote() for actor in self._actors]))
 
+  def _kill_workers(self) -> None:
+    for actor in self._actors:
+      try:
+        ray.kill(actor)
+      except Exception:
+        logger.exception("Failed to kill a Ray pipeline worker.")
+    self._actors.clear()
+
   def shutdown(self) -> None:
     """Shutdown worker actors and optionally the Ray runtime initialized by this engine."""
 
@@ -766,18 +776,18 @@ class RayPipelineEngine:
                 len(pending_refs))
             ray.get(done_refs)
         finally:
-          for actor in self._actors:
-            ray.kill(actor)
-          self._actors = []
+          self._kill_workers()
     finally:
       if self._ray_initialized_by_engine and self.parallelism_config.ray_auto_shutdown:
         ray.shutdown()
-      if self._source_pipe is not None and self._source_device is not None and self._source_device.type != "cpu":
+        self._ray_initialized_by_engine = False
+      if self._source_device is not None:
         restore_start = time.perf_counter()
         _move_pipeline_modules(self._source_pipe, self._source_device)
         maybe_empty_cache()
         logger.info(f"Restored the main-process pipeline to {self._source_device} in "
                     f"{time.perf_counter() - restore_start:.2f}s.")
+        self._source_device = None
       if self._transfer_dir is not None and self._transfer_dir.exists():
         shutil.rmtree(self._transfer_dir)
         self._transfer_dir = None

@@ -423,12 +423,14 @@ workers, warmup, and SVDQ few-shot materialization complete before the HTTP list
 | `--max-image-mb` | Maximum upload size per image | Integer MiB; default `20` |
 | `--public-url` | URL prefix used behind a reverse proxy | URL; default request base URL |
 | `--executor` | Execution backend; the local server currently supports Ray only | `ray`; default `ray` |
+| `--ray-device` | Accelerator requested by Ray workers | `cuda`, `npu`; default `cuda` |
 | `--ray-address` | Existing Ray cluster address | Address string; default None |
 | `--ray-runtime-env` | JSON object forwarded to `ray.init` | JSON object; default None |
 | `--ray-transfer-backend` | Worker checkpoint transfer backend | `auto`, `save_pretrained`, `from_pretrained`, `object_store`; default `auto` |
 
 Single-GPU serving uses one Ray actor. Multi-GPU serving uses one actor per rank; the parallel degrees
-come from `--parallel-config`.
+come from `--parallel-config`. Ascend serving supports one NPU worker for BF16 text-to-image.
+See [Serve on one Ascend NPU](SERVING.md#serve-on-one-ascend-npu).
 
 ### Image endpoints
 
