@@ -93,6 +93,11 @@ class Magi2PreviewContextParallelismPlanner(ContextParallelismPlanner):
         "The released packed attention exchanges heads and sequence with a fused Ulysses all-to-all "
         "that carries uneven per-rank `split_sizes`; Ring attention would need a different kernel and a "
         "different RoPE/position bookkeeping. Use `--parallel-config ulysses=N`.")
+    if getattr(parallelism_config, "ulysses_head_chunk", False):
+      raise NotImplementedError(
+        f"Context parallelism for MAGI-2 Preview ({name}) does not support "
+        "`ulysses_head_chunk=true`: its packed attention runs model-owned Ulysses collectives "
+        "directly instead of the templated CP dispatcher.")
     _install_ulysses_group(parallelism_config)
     return {}
 

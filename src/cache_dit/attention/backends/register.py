@@ -265,6 +265,14 @@ def _maybe_register_diffusers_backend_proxy(backend: _AttnBackend) -> bool:
     _cp_config: Optional["_ContextParallelConfig"] = None,
     _parallel_config: Optional["_ContextParallelConfig"] = None,
   ) -> torch.Tensor:
+    cp_config = _resolve_cp_config(
+      _cp_config=_cp_config,
+      _parallel_config=_parallel_config,
+    )
+    if cp_config is not None and cp_config.ulysses_head_chunk:
+      raise ValueError(
+        f"Attention backend '{backend.value}' is proxied through diffusers and does not support "
+        "ulysses_head_chunk. Use a cache-dit registered attention backend instead.")
     return _diffusers_dispatch_attention_fn(
       query,
       key,
@@ -276,10 +284,7 @@ def _maybe_register_diffusers_backend_proxy(backend: _AttnBackend) -> bool:
       enable_gqa=enable_gqa,
       attention_kwargs=attention_kwargs,
       backend=diffusers_backend,
-      parallel_config=_resolve_cp_config(
-        _cp_config=_cp_config,
-        _parallel_config=_parallel_config,
-      ),
+      parallel_config=cp_config,
     )
 
   _AttnBackendRegistry._backends[backend] = _diffusers_attention_proxy

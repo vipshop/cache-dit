@@ -127,7 +127,7 @@ O send/recv:       [G, W, B, S_LOCAL, HC, D]        # 等长；ragged 时 1-D
 - B1 的 receive plane 用 `as_strided` 零拷贝变成 NHD；连续 NHD O 直接 view 成 send-major，非连续 O 显式物化。B>1 的 `(w,b,s)` 不能由一个 4-D stride 表示，输入 `permute+reshape`、输出 `reshape+permute+contiguous`，不要误写成 view。
 - 合并：`out_recv[G,W,B,S,HC,D].permute(2,3,0,1,4,5)` 后 reshape 为 `[B,S,H_GLOBAL,D]`，与 `(gi*W+dst)*HC` 互逆。旧交错约定的 `permute(2,3,1,0,4,5)` 已随约定一起改掉。
 - `G=1` 时该布局与标准 Ulysses 完全同构，是「约定改错」与「量化改错」的第一分离开关。
-- `_HeadChunkQKVHandle` 泛化为持有 `wait_fn`（bf16 用 `work.wait()+unbind`，量化直接用原语返回的闭包）；`_packed_send/_packed_recv` 仅 bf16 路径非 None，量化路径不分配任何 bf16 缓冲。communicator 持有 O Work、send、原 attention output 与 recv 直到最终 merge。异常路径不盲目 wait/finally。
+- `_HeadChunkQKVHandle` 消费后在 `wait()` 中立即清零 `_wait_fn`/`_send_buffer`/`_recv_buffer`；`_make_bf16_wait` 不捕获 `self`（避免循环引用）。输出侧仅 `_out_works` 与 bf16 `_out_sends` 持有待完成缓冲（不滞留原始 `out`），`wait_o()` 通过 `merged.view(...)` 直接写槽；异常路径不盲目 wait/finally。
 - `@torch.compiler.disable` 位于 `UlyssesAttentionHeadChunk.forward`，不支持 CUDA Graph capture。2026-12-03 实测不得贸然移除：最终 dist 版本的 PRO 5000 FLUX 28-step native CP2 compile standard / A2A 为 8.61 / 8.73s（0.9863x），收益不明确；fc functional collective + host-only 校验边界虽能通过小型 CP2 compile 数值用例，但 fc 实验的 standard / A2A eager 边界 / A2A 全追踪分别为 8.53 / 8.77 / 9.51s，CP2 4608-token compile 微基准最好的 G1 也只有 0.9449x、auto G3 为 0.8139x。用户已裁定不采用 fc 改写，恢复 `dist.all_to_all_single(async_op=True)` + `Work.wait()`，不要在没有端到端正收益证据时重开；`EXAMPLES.md` 现推荐 CP4 FFPA + head chunk 示例。
 
 `G` 解析：`_auto_head_chunk_groups` 使用 `blocks=ceil(W*S_LOCAL/128)`，CTA 总数包含 B。整组 attention 一波能放下且至少余出 `SM//8` 时直接用 G1；否则优先保留最后一波至少余出 `SM//8` 给 NCCL 的候选，再按 `heads_target=max(1, SM//blocks)` 取 `H_LOCAL/G` 最接近 target 者，并列取大 G。没有候选满足 headroom 时退回原距离规则；G 上限为 4。128 只是调度启发式，不是 backend 或序列合法性的约束；FP4 等场景要保留手工 G。外层 `_resolve_head_chunk_groups` 另有一条实测保守策略：仅 PRO 5000、B1、CP4、全局序列>4096 时，所有非 FFPA op auto 取 G1（4608-token eager：native/FA2/FlashInfer G1=1.0294/1.0334/1.0353x）；其他设备/B>1 和 FFPA 仍走上述 auto（FFPA G3=1.1663–1.2939x），手工 G 始终优先。`_FFPA_FORWARD_OP_NAME` 与真实 closure 名有单测守护。
@@ -136,7 +136,7 @@ O send/recv:       [G, W, B, S_LOCAL, HC, D]        # 等长；ragged 时 1-D
 
 首版正式验收的 backend：`native`（PyTorch SDPA）、`flash`（FA2）、普通 `ffpa` / `ffpa_fp8` / `ffpa_fp8_per_block` / `ffpa_fp4`；`flashinfer` 是独立 opt-in，走普通 FlashInfer FA2 API且只支持 B1。FFPA 的 FP8/FP4 是 attention 内部量化，和 `quant_communicate_kwargs` 的 QKVO 通信量化不同，两者正交可叠加。全局不再限制 sm_120、固定 D 或 `S_LOCAL%128`，由各 backend 普通 API 执行自身约束。
 
-硬拒绝（配置或运行时）：ring>1、`ulysses_async`、CP∉{2,4}、mask/causal/dropout/LSE/GQA/`cp_gqa_strategy`、非 fp16/bf16 通信 tensor、非 CUDA、`H_GLOBAL%(W*G)!=0`、量化通信配 fp16。**TP 不拒绝**：hybrid（先 CP 后 TP）下 head chunk 切的是 TP 分片后的 head 数，运行期约束变成 `(H_GLOBAL/tp) % (W*G) == 0`；纯 TP（`ulysses_size=1`）因「requires ulysses_size > 1」自然不支持。FlashInfer 另外拒绝 B>1、Ring/USP 和 CP-GQA。
+硬拒绝（配置或运行时）：ring>1、`ulysses_async`、CP∉{2,4}、diffusers 代理后端、6 个自持 all-to-all planner（`causvid`/`hy_nomas`/`longlive2`/`magi2`/`qwen_image21`/`wan_animate_2`）、mask/causal/dropout/LSE/GQA/`cp_gqa_strategy`、非 fp16/bf16 通信 tensor、非 CUDA、`H_GLOBAL%(W*G)!=0`、量化通信配 fp16、`groups` 非 `[0, 4]` 整数或为 `bool`。**TP 不拒绝**：hybrid（先 CP 后 TP）下 head chunk 切的是 TP 分片后的 head 数，运行期约束变成 `(H_GLOBAL/tp) % (W*G) == 0`；纯 TP（`ulysses_size=1`）因「requires ulysses_size > 1」自然不支持。FlashInfer 另外拒绝 B>1、Ring/USP 和 CP-GQA。
 
 ### 4.5 UAA × 量化通信 × Head Chunk（RFC-001 已完成）
 
