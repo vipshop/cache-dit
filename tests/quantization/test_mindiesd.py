@@ -211,6 +211,8 @@ def test_no_eligible_layers_keeps_transformer_unmodified(monkeypatch):
 def test_regional_quantization_without_declared_blocks(monkeypatch):
   model = Transformer()
   model._repeated_blocks = []
+  warning = Mock(wraps=mindiesd.logger.warning)
+  monkeypatch.setattr(mindiesd.logger, "warning", warning)
 
   def convert(module, *, online_config, dtype):
     assert "head" not in online_config.fallback_layers
@@ -223,6 +225,8 @@ def test_regional_quantization_without_declared_blocks(monkeypatch):
     (torch.device("cpu"), convert, SimpleNamespace, "W8A8_DYNAMIC", "W16A16"))
   assert quantize(model, _config(exclude_layers=["mod", "extra"])) is model
   assert model.head.weight.dtype == torch.int8
+  warning.assert_called_once()
+  assert "will consider the whole Transformer" in warning.call_args.args[0]
 
 
 def test_regional_quantization_rejects_unknown_block(monkeypatch):

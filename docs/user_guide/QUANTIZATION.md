@@ -619,20 +619,26 @@ with `exclude_layers=pattern1+pattern2`. Shared Linear modules, Linear subclasse
 non-BF16 weights or biases also retain their original implementation. Cache-DiT logs the number of
 converted and retained layers. Add `verbose=true` to list them by name.
 
-Dynamic activation quantization adds work on every Linear call. Latency depends on the matrix
-shapes: large projections may benefit from INT8 computation, while small projections may be
-slower. Benchmark the target resolution and workload. Use `exclude_layers` to keep small
-projections in BF16 when measurements show a benefit. For example, on an Ascend 950DT,
-Anima at 1024×1024 and 30 denoising steps (four prompt/seed pairs, three repeats each) reduced
-warmed median inference latency from 4.195 s to 3.684 s and peak allocated memory from 8.70 GiB
-to 6.89 GiB with the default W8A8 configuration and caching and compilation disabled.
-See [PR #1475](https://github.com/vipshop/cache-dit/pull/1475) for the measurement details.
-At 512×512, the same quantization configuration reduced memory but increased latency.
+Dynamic activation quantization adds work on every Linear call. Large matrix multiplications
+can amortize this cost. Benchmark the target workload and use `exclude_layers` to keep
+small projections in BF16 when measurements show a benefit.
+
+On Ascend 950DT, Anima at 1024×1024 and 30 steps ran in 4.197 s with BF16, 3.732 s with
+the default W8A8 configuration, and 3.576 s with AdaLN and text K/V projections kept in BF16.
+Peak NPU allocation was 8.70, 6.89, and 7.12 GiB, respectively. Each median covers four fixed
+prompt/seed pairs with three repeats after warmup, with caching and compilation disabled.
+At 512×512, default W8A8 reduced memory and increased latency. See
+[PR #1475](https://github.com/vipshop/cache-dit/pull/1475) for the benchmark environment,
+paired results, and sample images.
+
+For a single-prompt run of the selective configuration on Anima:
 
 ```bash
+quant='quant_type=w8a8_dynamic,backend=mindiesd'
+keep='.norm1.linear_+.norm2.linear_+.norm3.linear_+.attn2.to_k+.attn2.to_v'
 python3 -m cache_dit.generate anima --model-path /PATH/TO/ANIMA \
   --sampling-config H=1024,W=1024,steps=30,seed=1729 \
-  --quantize-config 'quant_type=w8a8_dynamic,backend=mindiesd' \
+  --quantize-config "$quant,exclude_layers=$keep" \
   --warmup 1 --repeat 3
 ```
 
