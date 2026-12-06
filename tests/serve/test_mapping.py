@@ -287,3 +287,24 @@ def test_mapping_rejects_mask_when_pipeline_has_no_mask_parameter(edit_model):
       mask=Image.new("L", (16, 16)),
     )
   assert error.value.status_code == 400
+
+
+def test_mapping_denoising_step_list_locks_steps(audio_video_model):
+  audio_video_model.pipe.config.denoising_step_list = [1000, 750, 500, 250, 100, 40, 0]
+  audio_video_model.input_data.use_num_inference_steps = False
+  audio_video_model.input_kwargs.pop("num_inference_steps", None)
+  mapper = RequestMapper(audio_video_model, "pika_h3_flex")
+
+  assert mapper.native_steps == 6
+  assert mapper.locked_steps == 6
+  with pytest.raises(ServeError, match="locked to 6") as error:
+    mapper.map_video({"prompt": "fox", "num_inference_steps": 4})
+  assert error.value.status_code == 400
+  assert error.value.code == "steps_locked"
+  assert error.value.param == "num_inference_steps"
+
+  kwargs, _, _, _, _ = mapper.map_video({"prompt": "fox", "num_inference_steps": 6})
+  assert "num_inference_steps" not in kwargs
+  kwargs, _, _, _, _ = mapper.map_video({"prompt": "fox"})
+  assert "num_inference_steps" not in kwargs
+

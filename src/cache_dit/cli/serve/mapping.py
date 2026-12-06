@@ -63,14 +63,20 @@ class RequestMapper:
                        "The selected IE2I pipeline does not accept an image input.",
                        code="unsupported_task")
 
-    sample_sigmas = getattr(getattr(self.pipe, "config", None), "sample_sigmas", None)
+    pipe_config = getattr(self.pipe, "config", None)
+    sample_sigmas = getattr(pipe_config, "sample_sigmas", None)
+    denoising_step_list = getattr(pipe_config, "denoising_step_list", None)
     configured_steps = getattr(self.args, "_serve_locked_steps", None)
-    native_steps = configured_steps or self.base_kwargs.get("num_inference_steps")
     if sample_sigmas is not None:
       native_steps = len(sample_sigmas)
+    elif denoising_step_list is not None:
+      native_steps = len(denoising_step_list) - 1
+    else:
+      native_steps = configured_steps or self.base_kwargs.get("num_inference_steps")
     self.native_steps = native_steps
-    self.locked_steps = (native_steps if (configured_steps is not None or self.args.steps_mask
-                                          or sample_sigmas is not None) else None)
+    self.locked_steps = (native_steps if
+                         (configured_steps is not None or self.args.steps_mask or sample_sigmas
+                          is not None or denoising_step_list is not None) else None)
     extensions = {
       "seed", "num_inference_steps", "guidance_scale", "true_cfg_scale", "negative_prompt"
     }

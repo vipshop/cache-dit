@@ -383,3 +383,28 @@ def test_disable_fuse_lora_is_a_boolean_flag():
   with pytest.raises(SystemExit):
     parser.parse_args(["--disable-fuse-lora", "false"])
 
+
+@pytest.mark.parametrize("model_name", [
+  "pika_h3_flex",
+  "pika_h3_flex_fl2va",
+  "pika_h3_flex_ref2va",
+])
+def test_pika_h3_flex_locks_steps_and_drops_num_inference_steps(model_name):
+  from cache_dit.cli.registers import ModelRegistry
+  from cache_dit.cli.utils import get_base_args, maybe_postprocess_args
+
+  parser = get_base_args(parse=False)
+  default_args = maybe_postprocess_args(
+    parser.parse_args(["--sampling-config", "generator_device=cpu"]))
+  model = ModelRegistry.get_model(default_args, model_name)
+  assert model.input_data.use_num_inference_steps is False
+  assert "num_inference_steps" not in model.input_data.data(default_args)
+
+  six_step_args = maybe_postprocess_args(
+    parser.parse_args(["--sampling-config", "steps=6,generator_device=cpu"]))
+  six_step_model = ModelRegistry.get_model(six_step_args, model_name)
+  assert "num_inference_steps" not in six_step_model.input_data.data(six_step_args)
+
+  bad_step_args = maybe_postprocess_args(parser.parse_args(["--sampling-config", "steps=4"]))
+  with pytest.raises(ValueError, match="fixed 6-step ladder"):
+    ModelRegistry.get_model(bad_step_args, model_name)
