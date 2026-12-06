@@ -9,14 +9,14 @@ namespace svdq::cute_kernels {
 
 // Rank-specialized entry points, one per translation unit so ranks compile in parallel.
 void quantize_w8a8_rank32(void const *input, void const *smooth, void const *lora_down,
-                          void *output, float *ascales, void *lora_act, float *lora_scratch, int M,
-                          int K, cudaStream_t stream);
+                          void *output, float *ascales, void *lora_act, float *lora_scratch,
+                          int M_in, int M, int K, cudaStream_t stream);
 void quantize_w8a8_rank64(void const *input, void const *smooth, void const *lora_down,
-                          void *output, float *ascales, void *lora_act, float *lora_scratch, int M,
-                          int K, cudaStream_t stream);
+                          void *output, float *ascales, void *lora_act, float *lora_scratch,
+                          int M_in, int M, int K, cudaStream_t stream);
 void quantize_w8a8_rank128(void const *input, void const *smooth, void const *lora_down,
-                           void *output, float *ascales, void *lora_act, float *lora_scratch, int M,
-                           int K, cudaStream_t stream);
+                           void *output, float *ascales, void *lora_act, float *lora_scratch,
+                           int M_in, int M, int K, cudaStream_t stream);
 
 int quantize_w8a8_k_splits(int M, int K) { return w8a8_quant_k_splits(M, K); }
 
@@ -33,9 +33,11 @@ void quantize_w8a8(Tensor input, Tensor output, Tensor ascales, Tensor lora_down
   require(smooth.valid() && smooth.ndims() == 1, "smooth must be a valid 1D tensor");
   require(!lora_down.valid() || lora_down.ndims() == 2, "lora_down must be a 2D tensor");
 
-  const int M = input.size(0);
+  const int M_in = input.size(0);
+  const int M = output.size(0);
   const int K = input.size(1);
-  require(M > 0 && K > 0, "input must have non-empty M and K dimensions");
+  require(M_in > 0 && M > 0 && K > 0, "input/output must have non-empty M and K dimensions");
+  require(M_in <= M, "input rows must not exceed padded output rows");
   const int rank = lora_down.valid() ? lora_down.size(0) : 0;
 
   require(input.dtype() == Tensor::BF16, "input must be BF16");
@@ -46,7 +48,7 @@ void quantize_w8a8(Tensor input, Tensor output, Tensor ascales, Tensor lora_down
           "input/output/ascales must be CUDA tensors");
   require(input.is_contiguous() && output.is_contiguous() && smooth.is_contiguous(),
           "input/output/smooth must be contiguous");
-  require(output.size(0) == M && output.size(1) == K, "output must have shape [M, K]");
+  require(output.size(1) == K, "output must have shape [M_pad, K]");
   require(ascales.numel() == M, "ascales must have one entry per row");
   require(smooth.numel() == K, "smooth must have one entry per input channel");
   require(M % 128 == 0, "M must be a multiple of 128");
@@ -73,23 +75,23 @@ void quantize_w8a8(Tensor input, Tensor output, Tensor ascales, Tensor lora_down
   switch (rank) {
     case 0:
       launch_quantize_w8a8<0>(input_ptr, smooth_ptr, down_ptr, output.data_ptr(),
-                              static_cast<float *>(ascales.data_ptr()), act_ptr, nullptr, M, K,
-                              stream);
+                              static_cast<float *>(ascales.data_ptr()), act_ptr, nullptr, M_in, M,
+                              K, stream);
       break;
     case 32:
       quantize_w8a8_rank32(input_ptr, smooth_ptr, down_ptr, output.data_ptr(),
-                           static_cast<float *>(ascales.data_ptr()), act_ptr, scratch_ptr, M, K,
-                           stream);
+                           static_cast<float *>(ascales.data_ptr()), act_ptr, scratch_ptr, M_in, M,
+                           K, stream);
       break;
     case 64:
       quantize_w8a8_rank64(input_ptr, smooth_ptr, down_ptr, output.data_ptr(),
-                           static_cast<float *>(ascales.data_ptr()), act_ptr, scratch_ptr, M, K,
-                           stream);
+                           static_cast<float *>(ascales.data_ptr()), act_ptr, scratch_ptr, M_in, M,
+                           K, stream);
       break;
     case 128:
       quantize_w8a8_rank128(input_ptr, smooth_ptr, down_ptr, output.data_ptr(),
-                            static_cast<float *>(ascales.data_ptr()), act_ptr, scratch_ptr, M, K,
-                            stream);
+                            static_cast<float *>(ascales.data_ptr()), act_ptr, scratch_ptr, M_in, M,
+                            K, stream);
       break;
   }
   checkCUDA(cudaGetLastError());
