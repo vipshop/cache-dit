@@ -72,6 +72,18 @@ projections; see
 [CPU weight requirements](user_guide/API_DOCS.md#parameter-description). A launch YAML sets
 `local_weight_shards: true` in its `parallel` section.
 
+On SM120 GPUs with native FP8 (`backend=cache_dit` or a native FP8 checkpoint), SVDQ W8A8
+(`svdq_fp8_*`), or unquantized BF16 `RowwiseParallel` layers, add `tp_overlap=true` (supports
+`tp=2` and `tp=4`, including hybrid CP+TP) to overlap rowwise GEMM with PCIe AllReduce:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate \
+  black-forest-labs/FLUX.1-dev \
+  --parallel-config 'tp=2,tp_overlap=true' \
+  --quantize-config 'float8_per_row,backend=cache_dit' \
+  --compile-config 'transformer'
+```
+
 For PRO 5000 FLUX workloads, prefer **FFPA + Generalize Async Ulysses with Head Chunk**. It does not
 need the model-specific async-QKV planner used by `ulysses_async`, and the two options are mutually
 exclusive. In our 28-step transformer-compile measurements, FFPA BF16 reached `1.0150x` on CP2 and

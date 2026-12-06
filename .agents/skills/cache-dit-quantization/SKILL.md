@@ -40,7 +40,7 @@ user-invocable: true
 三条互不相干的路径，**不要混用**：
 
 - **TorchAO online quantization**（`quant_type` 直接是 torchao 类型）：`float8_per_row`（推荐）、`float8_per_tensor`、`float8_per_block`、`float8_weight_only`、`int8_per_row`、`int8_per_tensor`、`int8_weight_only`、`int4_weight_only`、`nvfp4`、`nvfp4_weight_only`。
-- **cache-dit native FP8 / NVFP4**（`backend="cache_dit"` + 三种 `float8_*` 或 `nvfp4`）：自有量化与 CuTe GEMM；`per_row` = 激活 per-token + 权重 per-output-channel，`per_block` = 激活 `(1,128)` + 权重 `(128,128)` 且逐 K block 重标定。无 torchao runtime 依赖；online native 量化仍不接受 DTensor 权重，但已序列化的 native checkpoint 可在加载时反量化 → 按 TP 切 bf16 → 各 rank 本地重量化。`per_tensor_fallback` 对该后端无效。
+- **cache-dit native FP8 / NVFP4**（`backend="cache_dit"` + 三种 `float8_*` 或 `nvfp4`）：自有量化与 CuTe GEMM；`per_row` = 激活 per-token + 权重 per-output-channel，`per_block` = 激活 `(1,128)` + 权重 `(128,128)` 且逐 K block 重标定。无 torchao runtime 依赖；online native FP8 与已序列化的 native checkpoint 均支持 TP 本地分片重量化（`QW8A8ShardLinear` / `NVFP4ShardLinear`，在线 TP 下拒绝 `fp8_fused_mlp=True` 与 observer；SM120 TP2/TP4 可通过 `tp_overlap=true` 开启 GEMM + PCIe AllReduce 重叠）。`per_tensor_fallback` 对该后端无效。
 - **SVDQuant W4A4 / W8A8 / W4A8 / W1A4 / W2A4 / W3A4**（`svdq_{int4,nvfp4,fp8,w4a8,w1a4,w2a4,w3a4}_r{rank}[_dq]`，A8 格式 rank 为 32/64/128，W1/W2A4 为 0/32/64/128/256/512）：有 `_dq` 后缀是 DQ（无校准），无后缀是 PTQ（需要校准）。七者共用 `{quant_type}.safetensors + quant_config.json` 与 `cache_dit.load`；manifest 的 `precision` 决定运行时模块与解包路径，不能混用。W4A8 是 E4M3 激活 + packed E2M1 残差权重；W1/2/3A4 是 E2M1 激活 + 1/2/3-bit packed 残差权重，持久 checkpoint 保持低位宽，forward 用单层瞬时 E2M1 workspace 与 producer 双流并行，再走 W4A4。W1/W2 默认 `packed_a4_stages=3`，在 per-16 FP8 scale 之外增加 2-bit E2M1 exponent（`wmicroscales`）；`packed_a4_inner_group` 默认 4，可显式设 2 让每 2 个 K 元素共享 exponent（W1/W2 三阶段限定，micro 行宽翻倍）。显式 stages=2 回到标准 NVFP4，W3 固定 stages=2/inner_group=4。FLUX 实测 W2 r32+g2 可正常出图（约 5.15GiB/6.78s），但 W1 r32/r64+g2 仍无效。FLUX 实测 rank512 的 LoRA 占 23.2%，W2r512s3 总权重约 9.27GiB 高于 W4A4r32 6.53GiB，只承诺质量救援，不作为省显存配置。唯一公共模块级量化入口是 `wNaN.py::quantize_svdq_wNaN`，加载入口为 `load_svdq`；A4/A8 共用的 PTQ/DQ/checkpoint 家族实现是 `wNaN.py::_quantize_svdq_wNaN`。单层量化器均为私有语义函数：`wNa4.py` 提供 `_quantize_svdq_w1a4/_w2a4/_w3a4/_wNa4`，`wNa8.py` 提供 `_quantize_svdq_w8a8/_w4a8`；A4/A8 注册表统一返回 `(module, config) -> module` 处理器，INT4/NVFP4 由 `wNa4.py::_quantize_svdq_w4a4` 在同一函数内按 config 选择 DQ/PTQ，通用入口不再特判调用约定，也不包含格式量化逻辑；`partial` 仅存在于各格式注册表，用于把私有单层量化器绑定成模块处理器。`wNa4.py` 含 W4A4/W1A4/W2A4/W3A4，`wNa8.py` 含 W8A8/W4A8，`linear.py` 仅为所有 SVDQ Linear 的公共 facade；W8A8 明确拒绝 INT8 源权重。
 
 门槛与依赖（细节与最新版本要求见 `QUANTIZATION.md` 的 Overview）：
@@ -54,9 +54,10 @@ user-invocable: true
 | nvfp4 / nvfp4_weight_only | >=sm100 | torchao（nvfp4 kernel 走 mslk，需另装；Triton 激活量化 + 动态 per-tensor scale） |
 | svdq_int4_* | >=sm89 且排除 sm90（无 INT4 MMA；统一 `_C_ops` 扩展的门槛） | cache-dit CUDA 扩展 |
 | svdq_nvfp4_* | >=sm120 | cache-dit CUDA 扩展 |
-| svdq_fp8_* / svdq_w4a8_* / svdq_w{1,2,3}a4_* | >=sm120 | cache-dit CUDA 扩展；仅 BF16 源权重，不支持 TP/DTensor |
+| svdq_fp8_* | >=sm120 | cache-dit CUDA 扩展；仅 BF16 源权重，支持在线 TP/DTensor 本地分片与 SM120 `tp_overlap`（不支持 TP 下 `serialize_to`） |
+| svdq_w4a8_* / svdq_w{1,2,3}a4_* | >=sm120 | cache-dit CUDA 扩展；仅 BF16 源权重，不支持 TP/DTensor |
 
-分布式（CP/TP）场景优先 float8，避免 int4/nvfp4 的运行时不兼容；float8 内部还要避开 **`float8_per_block`**——文档明确它对 distributed inference 暂不支持。
+分布式（CP/TP）场景优先 float8，避免 int4/nvfp4 的运行时不兼容；TorchAO 路径下需避开 **`float8_per_block`**（TorchAO online/DTensor 分布式暂不支持），若需在 TP 下使用 `float8_per_block` 请改用 `backend="cache_dit"` 的 native FP8 路径（在线 `quantize_fp8` 或 `native_shard.py` checkpoint 加载后按 TP 本地重量化）。
 
 ## 3. 公共 API 表面
 
@@ -220,7 +221,7 @@ CLI：`--quantize-config "k=v,k=v"`（`quant_type`（省略时默认 `float8_per
 1. **`QuantizeConfig` 与旧 kwargs 混用**：同时传 `quantize_config` 和 kwargs 时 kwargs 被忽略（只 warn），会被误当成生效。
 2. **通用 `load` 的目录层级**：TorchAO/native/SVDQ 都可用 `cache_dit.load(module, cache_dit_quant/<component>)`；不要把完整 pipeline 根目录传给单组件 `load`，完整目录交给 generate/serve。TorchAO INT8/INT4、MXFP4 与 few-shot 仍不可离线转换。
 3. **`per_tensor_fallback` 只管 fp8**，且默认开启；关掉后排并行层可能直接报布局错误。
-4. **int4/nvfp4 对分布式不友好**，CP/TP 组合先降到 float8 验证框架再谈低比特；float8 里再避开 `float8_per_block`（distributed 暂不支持）。
+4. **int4/nvfp4 对分布式不友好**，CP/TP 组合先降到 float8 验证框架再谈低比特；TorchAO float8 下避开 `float8_per_block`（TorchAO 分布式暂不支持），native `backend="cache_dit"` 的 `float8_per_block` 已支持 TP 本地重量化。
 5. **`few_shot` 的 forward 计数是累积的**，同一模块多次 pipeline 调用会提前触发物化。
 6. **`svdq_int4_*` 在 Hopper（sm90）不可用**，构建期就会被 SKIP。
 7. **observer 默认关闭且不在质量门禁里**，别把它的 JSON 当成验收数据。

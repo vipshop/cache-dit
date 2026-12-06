@@ -225,6 +225,7 @@ requires Ulysses `> 1`.
 | `text` | False | Add the text encoder (TE-P) |
 | `controlnet` | False | Add ControlNet |
 | `local_weight_shards` | False | Initialize supported MiniMax-H3 video TP and Qwen3-VL TE-P weights from CPU slices |
+| `tp_overlap` | False | SM120 rowwise GEMM + PCIe AllReduce overlap (requires `tp=2` or `tp=4`, native FP8 `backend=cache_dit` / checkpoint, `svdq_fp8_*`, or BF16 `RowwiseParallel`; incompatible with `bitsandbytes_4bit`) |
 | `ulysses_anything` | False | Uneven Ulysses split (UAA) |
 | `ulysses_async` | False | Async Ulysses |
 | `ring_rotate_method` | `p2p` | `p2p` or `allgather` |
@@ -237,6 +238,7 @@ Component keys are modifiers: a value with only `vae=true`, `text=true`, `contro
 processes otherwise. CLI auto-launch reads degrees from `--parallel-config` or the `parallel` section
 of `--launch-config`. Set `local_weight_shards=true` in the same `--parallel-config` value, or under
 `parallel` in the launch YAML; it requires `tp > 1` or `text=true` with an active degree.
+`tp_overlap=true` requires `tp=2` or `tp=4` (including hybrid CP+TP) and supports `--launcher auto/ray/local`, `torchrun`, and Ray serve (peer GPUs stay visible in `CUDA_VISIBLE_DEVICES`).
 [Multi-GPU examples](../../../../docs/EXAMPLES.md#multi-gpu)
 
 ## Offload
