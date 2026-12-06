@@ -18,7 +18,7 @@ from diffusers.loaders.lora_base import LoraBaseMixin
 from diffusers.quantizers import PipelineQuantizationConfig
 
 from ..summary import summary
-from ..utils import is_modular_pipeline
+from ..utils import is_modular_pipeline, resolve_transformer
 from ..logger import init_logger
 from ..ray.tree import RayGeneratorSpec
 
@@ -812,6 +812,8 @@ class ModelConfig:
         local_files_only.update({name: True for name in local_components})
         load_kwargs["local_files_only"] = local_files_only
       pipe.load_components(**load_kwargs)
+      if self.has_lora:
+        self._load_modular_lora(pipe, args)
       if self.post_init_hook is not None:
         self.post_init_hook(pipe, **kwargs)
       return pipe
@@ -929,11 +931,45 @@ class ModelConfig:
       custom_components_kwargs[name] = None
     return custom_components_kwargs
 
+  def _load_modular_lora(self, pipe: Any, args: argparse.Namespace) -> None:
+    if not hasattr(pipe, "load_lora_weights"):
+      raise ValueError(f"{type(pipe).__name__} does not support loading LoRA weights.")
+    trunk_name, trunk = resolve_transformer(pipe)
+    if trunk_name is None:
+      raise ValueError(
+        f"{type(pipe).__name__} has no active transformer component to load LoRA weights into.")
+
+    lora_kwargs = {"weight_name": self.lora_weights_name} if self.lora_weights_name else {}
+    pipe.load_lora_weights(self.lora_weights_path, **lora_kwargs)
+
+    # Upstream load_lora_weights warns and returns silently on unmatched keys; verify attachment.
+    from peft.tuners.tuners_utils import BaseTunerLayer
+    if not any(isinstance(module, BaseTunerLayer) for module in trunk.modules()):
+      adapter_desc = (os.path.join(self.lora_weights_path, self.lora_weights_name)
+                      if self.lora_weights_name else self.lora_weights_path)
+      raise RuntimeError(
+        f"LoRA adapter {adapter_desc} did not land on {trunk_name}: no PEFT BaseTunerLayer "
+        "was attached.")
+
+    if getattr(args, "disable_fuse_lora", False):
+      logger.warning(
+        f"Keeping LoRA adapter on {trunk_name} as unfused PEFT layers (--disable-fuse-lora). "
+        "Tensor parallelism and regional quantization require fused weights.")
+      return
+
+    # Explicit component list avoids fuse_lora silently skipping an unloaded partition;
+    # safe_fusing merges in float32 before rounding back to the trunk dtype.
+    pipe.fuse_lora(components=[trunk_name], safe_fusing=True)
+    pipe.unload_lora_weights()
+    if any(isinstance(module, BaseTunerLayer) for module in trunk.modules()):
+      raise RuntimeError(
+        f"fuse_lora(components=[{trunk_name!r}]) left PEFT layers behind on {trunk_name}; "
+        "parallelism and regional quantization require unfused wrapper layers to be removed.")
+    logger.info(f"Fused and unloaded LoRA weights into {trunk_name}.")
+
   @property
   def has_lora(self) -> bool:
-    return (self.lora_weights_path is not None and os.path.exists(self.lora_weights_path)
-            and self.lora_weights_name is not None
-            and os.path.exists(os.path.join(self.lora_weights_path, self.lora_weights_name)))
+    return bool(self.lora_weights_path)
 
   def _pipeline_quantization_config(
       self, args: argparse.Namespace) -> Optional[PipelineQuantizationConfig]:
