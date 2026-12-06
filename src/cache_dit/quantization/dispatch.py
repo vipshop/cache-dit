@@ -40,6 +40,13 @@ def quantize(
                      "quantize_config is specified, please use QuantizeConfig to "
                      "specify quantization configurations.")
 
+  # Detach active TP overlap before quantization replaces layers, then rebind onto the new shards.
+  rebind_tp_overlap = bool(getattr(module, "_cache_dit_tp_overlap_sessions", None))
+  if rebind_tp_overlap:
+    from ..distributed.tp_overlap import release_tp_overlap
+
+    release_tp_overlap(module)
+
   # Dispatch to TorchAO, native SVDQuant, native FP8, or native FP4 according to
   # the resolved backend and quant_type.
   if quantize_config.backend == QuantizeBackend.TORCHAO:
@@ -50,7 +57,7 @@ def quantize(
     if quantize_config.is_svdq():
       from .svdquant.wNaN import quantize_svdq_wNaN
 
-      return quantize_svdq_wNaN(module, quantize_config)
+      module = quantize_svdq_wNaN(module, quantize_config)
     elif quantize_config.quant_type == "nvfp4":
       from .fp4 import quantize_fp4
 
@@ -65,6 +72,11 @@ def quantize(
       module = quantize_fp8(module, quantize_config)
   else:
     raise ValueError(f"backend: {quantize_config.backend} is not supported now!")
+
+  if rebind_tp_overlap:
+    from ..distributed.tp_overlap import enable_tp_overlap
+
+    enable_tp_overlap([module])
 
   return module
 

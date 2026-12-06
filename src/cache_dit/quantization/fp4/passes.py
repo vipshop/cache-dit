@@ -6,7 +6,12 @@ import types
 
 from torch import nn
 
+from ..shard import TpShardLinearMixin
 from .linear import NVFP4Linear
+
+
+def _is_plain_fp4_linear(layer: object) -> bool:
+  return isinstance(layer, NVFP4Linear) and not isinstance(layer, TpShardLinearMixin)
 
 
 def _skip_for_training_or_dropout(parent: nn.Module) -> bool:
@@ -36,8 +41,8 @@ def _patch_gelu_mlp(module: nn.Module) -> int:
     activation = net[0]
     fc1 = getattr(activation, "proj", None)
     fc2 = net[2]
-    if (activation.__class__.__name__ != "GELU" or not isinstance(fc1, NVFP4Linear)
-        or not isinstance(fc2, NVFP4Linear)):
+    if (activation.__class__.__name__ != "GELU" or not _is_plain_fp4_linear(fc1)
+        or not _is_plain_fp4_linear(fc2)):
       continue
     approximate = getattr(activation, "approximate", "none")
     parent._fp4_original_forward = parent.forward
@@ -70,7 +75,7 @@ def _patch_gelu_projection(module: nn.Module) -> int:
     for child in parent.children():
       if isinstance(child, nn.GELU):
         gelu_modules.append(child)
-      if isinstance(child, NVFP4Linear):
+      if _is_plain_fp4_linear(child):
         layers.append(child)
     if (len(gelu_modules) != 1 or len(layers) < 2 or _skip_for_training_or_dropout(parent)):
       continue
@@ -113,7 +118,7 @@ def _detect_swiglu(parent: nn.Module) -> tuple[NVFP4Linear, NVFP4Linear | None, 
   up = getattr(parent, "proj", None)
   gate = getattr(parent, "gate_layer", None)
   down = getattr(parent, "out", None)
-  if (all(isinstance(layer, NVFP4Linear) for layer in (up, gate, down))
+  if (all(_is_plain_fp4_linear(layer) for layer in (up, gate, down))
       and isinstance(getattr(parent, "activation_fn", None), nn.SiLU)):
     return up, gate, down
 
@@ -127,7 +132,7 @@ def _detect_swiglu(parent: nn.Module) -> tuple[NVFP4Linear, NVFP4Linear | None, 
     return None
   up = getattr(activation, "proj", None)
   down = net[2]
-  if isinstance(up, NVFP4Linear) and isinstance(down, NVFP4Linear):
+  if _is_plain_fp4_linear(up) and _is_plain_fp4_linear(down):
     return up, None, down
   return None
 

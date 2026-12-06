@@ -6,14 +6,14 @@ runtime W8A8 math. Supported public types map to :class:`QW8A8Linear` modes as
 ``float8_per_block -> per_block``. Weights are quantized once during module
 replacement; activations are quantized dynamically on every forward.
 
-The flow is: validate config/device -> capture optional observer references ->
-select repeated-block regions -> resolve each layer's precision mode -> replace
-eligible ``nn.Linear`` modules -> attach observers and metadata. Selection honors
-``exclude_layers``, ``filter_fn`` and the longest matching ``precision_plan``
-pattern. Non-BF16 and DTensor/TP weights are skipped with a reason. Shape
+The flow is: validate config/device -> select repeated-block regions -> resolve
+each layer's precision mode -> capture optional observer references -> replace
+eligible ``nn.Linear`` modules (via :mod:`fp8.dtensor` for TP-sharded DTensor
+weights) -> attach observers and metadata. Selection honors ``exclude_layers``,
+``filter_fn`` and the longest matching ``precision_plan`` pattern. Shape
 misalignment is not a skip reason: ``QW8A8Linear`` pads before quantization and
-depads after GEMM. This is an online-only backend, so calibration, serialized FP8
-checkpoints and loading quantized weights are intentionally rejected.
+depads after GEMM. This is an online-only backend, so calibration, serialized
+FP8 checkpoints and loading quantized weights are intentionally rejected.
 """
 
 import torch
@@ -22,6 +22,7 @@ from torch import nn
 from ...logger import init_logger
 from ..config import QuantizeConfig
 from ..observers import QuantizeObserver
+from .dtensor import quantize_fp8_linear
 from .linear import QW8A8Linear
 
 logger = init_logger(__name__)
@@ -36,16 +37,13 @@ def _mode_supported_reason(linear: nn.Linear, mode: str) -> str | None:
   mode. ``QW8A8Linear.from_linear`` zero-pads before quantization, and
   ``fp8_gemm`` depads output, so all ordinary Linear shapes remain on the
   requested recipe. Only structural/semantic incompatibilities skip a layer:
-  non-2D weights, DTensor/TP weights and non-BF16 weights. ``mode`` is retained
-  in this helper's interface for backend symmetry; it does not alter these hard
-  checks.
+  non-2D weights and non-BF16 weights. ``mode`` is retained in this helper's
+  interface for backend symmetry; it does not alter these hard checks.
   """
 
   weight = getattr(linear, "weight", None)
   if weight is None or weight.dim() != 2:
     return "weight is not 2D"
-  if type(weight).__name__ == "DTensor":
-    return "DTensor/TP weights are not supported by cache-dit FP8"
   if weight.dtype != torch.bfloat16:
     return f"weight dtype {weight.dtype} != bfloat16"
   return None
@@ -94,9 +92,9 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   Each replacement pads and quantizes the BF16 weight immediately. Activation
   quantization remains dynamic: no activation statistics are collected here.
   Shape alignment does not cause a skip because ``QW8A8Linear`` handles it.
-  DTensor/TP weights and non-BF16 weights are skipped with diagnostics; if every
-  candidate is excluded or unsupported, this function raises instead of
-  returning a deceptively unquantized module.
+  Non-BF16 weights are skipped with diagnostics; if every candidate is excluded
+  or unsupported, this function raises instead of returning a deceptively
+  unquantized module.
 
   :param module: Transformer or other module to modify. The function is not a
     functional/pure transformation: descendants are replaced in place.
@@ -130,9 +128,6 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
                    module.__class__.__name__)
     return module
 
-  observer = QuantizeObserver(getattr(quantize_config, "observer", None))
-  observer_refs = observer.capture_references(module)
-
   repeated_blocks = getattr(module, "_repeated_blocks", None) or quantize_config.repeated_blocks
   plan = dict(quantize_config.precision_plan or {})
   for quant_type in plan.values():
@@ -141,19 +136,28 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
                        f"only supports {sorted(_FP8_QUANT_TYPES)}.")
   excluded = list(quantize_config.exclude_layers or [])
   filter_fn = quantize_config.filter_fn
+  style_flags = getattr(module, "_tp_layer_style_flags", {})
 
-  quantized_layers: list[str] = []
+  if quantize_config.regional_quantize and not repeated_blocks:
+    logger.warning(
+      "%s declares no repeated blocks; cache-dit FP8 will quantize the whole "
+      "module. Set repeated_blocks explicitly to keep regional scoping.", module.__class__.__name__)
+    regions: list[tuple[str, nn.Module]] = [("", module)]
+  elif quantize_config.regional_quantize:
+    regions = [(name, submodule) for name, submodule in module.named_modules()
+               if submodule.__class__.__name__ in repeated_blocks]
+    if not regions:
+      raise ValueError(f"Regional cache-dit FP8 found no blocks matching {repeated_blocks}.")
+  else:
+    regions = [("", module)]
+
+  targets: list[tuple[nn.Module, str, str, nn.Linear, str]] = []
   skipped_layers: dict[str, str] = {}
   seen_linears: set[int] = set()
   num_linear = 0
-
-  def quantize_region(region: nn.Module, prefix: str) -> None:
-    nonlocal num_linear
-    candidates = list(region.named_modules())
-    for local_name, child in candidates:
-      if not isinstance(child, nn.Linear):
-        continue
-      if id(child) in seen_linears:
+  for prefix, region in regions:
+    for local_name, child in region.named_modules():
+      if not isinstance(child, nn.Linear) or id(child) in seen_linears:
         continue
       seen_linears.add(id(child))
       num_linear += 1
@@ -169,35 +173,38 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
         skipped_layers[full_name] = reason
         logger.warning("[FP8] skipping %s: %s", full_name, reason)
         continue
-      replacement = QW8A8Linear.from_linear(child, mode)
-      _replace_module(region, local_name, replacement)
-      quantized_layers.append(full_name)
+      targets.append((region, local_name, full_name, child, mode))
 
-  if quantize_config.regional_quantize:
-    if not repeated_blocks:
-      logger.warning(
-        "%s declares no repeated blocks; cache-dit FP8 will quantize the whole "
-        "module. Set repeated_blocks explicitly to keep regional scoping.",
-        module.__class__.__name__)
-      quantize_region(module, "")
-    else:
-      blocks = [(name, submodule) for name, submodule in module.named_modules()
-                if submodule.__class__.__name__ in repeated_blocks]
-      if not blocks:
-        raise ValueError(f"Regional cache-dit FP8 found no blocks matching {repeated_blocks}.")
-      for name, block in blocks:
-        quantize_region(block, name)
-  else:
-    quantize_region(module, "")
-
-  logger.info("[FP8] Quantized %d/%d linear layers with %s (cache_dit backend); "
-              "%d skipped.", len(quantized_layers), num_linear, quantize_config.quant_type,
-              len(skipped_layers))
-  if not quantized_layers:
+  if not targets:
     reasons = "; ".join(f"{name}: {reason}" for name, reason in list(skipped_layers.items())[:5])
     raise ValueError(
       "cache-dit FP8 did not quantize any linear layer. Check repeated_blocks/"
       f"exclude_layers/precision_plan. First skip reasons: {reasons or 'no linear found'}.")
+
+  observer = QuantizeObserver(getattr(quantize_config, "observer", None))
+  if quantize_config.fp8_fused_mlp or observer.enabled:
+    from torch.distributed.tensor import DTensor
+
+    if any(
+        isinstance(child.weight, DTensor) and child.weight.device_mesh.size() > 1
+        for _, _, _, child, _ in targets):
+      if quantize_config.fp8_fused_mlp:
+        raise ValueError("fp8_fused_mlp=True is not supported with TP-sharded native FP8 layers: "
+                         "fused MLP passes call quantized GEMMs directly and bypass the per-layer "
+                         "rowwise all-reduce.")
+      raise NotImplementedError("QuantizeObserver is not supported with TP-sharded native FP8 "
+                                "layers.")
+
+  observer_refs = observer.capture_references(module)
+  quantized_layers: list[str] = []
+  for region, local_name, full_name, child, mode in targets:
+    replacement = quantize_fp8_linear(child, mode, style_flags, full_name)
+    _replace_module(region, local_name, replacement)
+    quantized_layers.append(full_name)
+
+  logger.info("[FP8] Quantized %d/%d linear layers with %s (cache_dit backend); "
+              "%d skipped.", len(quantized_layers), num_linear, quantize_config.quant_type,
+              len(skipped_layers))
 
   module._is_quantized = True
   module._quantize_config = quantize_config
@@ -208,12 +215,12 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   if quantize_config.fp8_fused_mlp:
     from .passes import apply_fused_mlp_passes
 
-    targets = apply_fused_mlp_passes(module)
-    total = sum(targets.values())
+    fused_targets = apply_fused_mlp_passes(module)
+    total = sum(fused_targets.values())
     if total == 0:
       raise ValueError("fp8_fused_mlp=True found no supported GELU or SwiGLU MLP structures.")
-    module._fp8_fused_mlp_targets = targets
-    logger.info("[FP8] Applied fused MLP passes to %d target(s): %s.", total, targets)
+    module._fp8_fused_mlp_targets = fused_targets
+    logger.info("[FP8] Applied fused MLP passes to %d target(s): %s.", total, fused_targets)
   if observer_refs:
     observer.attach(module, observer_refs)
   return module

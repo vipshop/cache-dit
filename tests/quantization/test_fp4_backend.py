@@ -397,3 +397,117 @@ def test_fp4_fused_mlp_config_strify_and_validation() -> None:
     QuantizeConfig(backend="torchao", quant_type="nvfp4", fp4_fused_mlp=True)
   with pytest.raises(ValueError, match="fp4_fused_mlp=True requires"):
     QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", fp4_fused_mlp=True)
+
+
+def test_nvfp4_tp_shard_requantize_and_fused_pass_skip(monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch.distributed as dist
+  import torch.distributed.tensor as dtensor_mod
+  from types import SimpleNamespace
+  from cache_dit.quantization.fp4 import linear as fp4_linear_mod
+  from cache_dit.quantization.fp4.passes import apply_fused_mlp_passes
+  from cache_dit.quantization.native_shard import NVFP4ShardLinear, requantize_native_shards
+  from cache_dit.quantization.shard import TpShardLinearMixin
+
+  class _Placement:
+
+    def __init__(self, dim: int) -> None:
+      self._dim = dim
+
+    def is_shard(self, dim: int | None = None) -> bool:
+      return True if dim is None else self._dim == dim
+
+    def is_replicate(self) -> bool:
+      return False
+
+  class _FakeDTensor:
+
+    def __init__(self, tensor: torch.Tensor, mesh: object, dim: int) -> None:
+      self._t, self.device_mesh, self.placements = tensor, mesh, (_Placement(dim), )
+      self.dtype = tensor.dtype
+
+    def to_local(self) -> torch.Tensor:
+      return self._t
+
+  def _fake_from_linear(cls: type[NVFP4Linear], linear: nn.Linear) -> NVFP4Linear:
+    mod = cls(linear.in_features, linear.out_features, bias=linear.bias is not None)
+    if linear.bias is not None:
+      mod.bias.data.fill_(-999)
+      mod.bias.data[:linear.out_features].copy_(linear.bias.detach())
+    return mod
+
+  group = object()
+  mesh2 = SimpleNamespace(get_group=lambda: group, size=lambda: 2, get_local_rank=lambda: 1)
+  mesh1 = SimpleNamespace(get_group=lambda: group, size=lambda: 1, get_local_rank=lambda: 0)
+  row_dense = nn.Linear(12, 5, bias=True, dtype=torch.bfloat16)
+  row_dense._parameters["weight"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.ones(5, 6, dtype=torch.bfloat16), mesh2, 1)
+  row_dense._parameters["bias"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.arange(5, dtype=torch.bfloat16) + 1, mesh2, 1)
+  col_dense = nn.Linear(8, 10, bias=False, dtype=torch.bfloat16)
+  col_dense._parameters["weight"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.ones(5, 8, dtype=torch.bfloat16), mesh2, 0)
+  tp1_dense = nn.Linear(8, 5, bias=False, dtype=torch.bfloat16)
+  tp1_dense._parameters["weight"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.ones(5, 8, dtype=torch.bfloat16), mesh1, 1)
+  for mod in (row_dense, col_dense, tp1_dense):
+    mod._cache_dit_native_kind = "fp4"
+
+  model = nn.Module()
+  model.add_module("row", row_dense)
+  model.add_module("col", col_dense)
+  model.add_module("tp1", tp1_dense)
+  model._tp_layer_style_flags = {"col": (False, True)}
+
+  monkeypatch.setattr(dtensor_mod, "DTensor", _FakeDTensor)
+  monkeypatch.setattr(NVFP4Linear, "from_linear", classmethod(_fake_from_linear))
+  assert requantize_native_shards(model) == 3
+  assert isinstance(model.row, NVFP4ShardLinear) and isinstance(model.col, NVFP4ShardLinear)
+  assert isinstance(model.tp1, NVFP4Linear) and not isinstance(model.tp1, TpShardLinearMixin)
+
+  seen_biases: list[object] = []
+  reduce_calls: list[object] = []
+  orig_bias = model.row.bias
+  monkeypatch.setattr(fp4_linear_mod, "fp4_quantize", lambda flat:
+                      (flat, torch.ones(1), torch.ones(flat.shape[0])))
+  monkeypatch.setattr(fp4_linear_mod,
+                      "fp4_gemm",
+                      lambda qx, qw, *_a, bias=None, **_kw:
+                      (seen_biases.append(bias),
+                       torch.cat([
+                         qx[:, :6].sum(dim=-1, keepdim=True).expand(qx.shape[0], 5),
+                         torch.zeros(qx.shape[0], qw.shape[0] - 5, dtype=torch.bfloat16),
+                       ],
+                                 dim=-1))[1])
+  monkeypatch.setattr(dist,
+                      "all_reduce",
+                      lambda t, op=None, group=None: (reduce_calls.append(group), t.mul_(2)))
+  x_full = torch.cat(
+    [torch.ones(2, 3, 6, dtype=torch.bfloat16),
+     torch.full((2, 3, 6), 2.0, dtype=torch.bfloat16)],
+    dim=-1)
+  out = model.row(x_full)
+  assert seen_biases == [None] and model.row.bias is orig_bias and reduce_calls == [group]
+  torch.testing.assert_close(out,
+                             torch.full((2, 3, 5), 24.0, dtype=torch.bfloat16) + orig_bias[:5],
+                             rtol=0,
+                             atol=0)
+
+  monkeypatch.setattr(
+    fp4_linear_mod, "fp4_gemm", lambda qx, qw, *_a, **_kw: torch.cat([
+      torch.full((qx.shape[0], 5), 3.0, dtype=torch.bfloat16),
+      torch.zeros(qx.shape[0], qw.shape[0] - 5, dtype=torch.bfloat16)
+    ],
+                                                                     dim=-1))
+  monkeypatch.setattr(
+    dist,
+    "all_gather",
+    lambda parts, t, group=None: [buf.copy_(t + i) for i, buf in enumerate(parts)])
+  col_out = model.col(torch.ones(2, 8, dtype=torch.bfloat16))
+  assert col_out.shape == (2, 10)
+  torch.testing.assert_close(col_out[:, :5], torch.full((2, 5), 3.0, dtype=torch.bfloat16))
+  torch.testing.assert_close(col_out[:, 5:], torch.full((2, 5), 4.0, dtype=torch.bfloat16))
+
+  ff = _fused_mlp_model("gelu_mlp").block
+  ff.net[0].proj = NVFP4ShardLinear(16, 32, bias=False)
+  ff.net[2] = NVFP4ShardLinear(32, 16, bias=False)
+  assert apply_fused_mlp_passes(ff) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
