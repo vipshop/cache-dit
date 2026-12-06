@@ -372,3 +372,14 @@ def test_adapter_guard_fails_fast_instead_of_sampling_the_bare_trunk(tmp_path):
   assert _pika_h3_flex_adapter_name(str(tmp_path), "fl2va") == "fl2va/adapter.safetensors"
   assert _pika_h3_flex_adapter_name(str(tmp_path), "ref2va") == "ref2va/adapter.safetensors"
   assert os.path.exists(tmp_path / "fl2va" / "adapter.safetensors")
+
+
+def test_disable_fuse_lora_is_a_boolean_flag():
+  from cache_dit.cli.utils import get_base_args
+
+  parser = get_base_args(parse=False)
+  assert parser.parse_args([]).disable_fuse_lora is False
+  assert parser.parse_args(["--disable-fuse-lora"]).disable_fuse_lora is True
+  with pytest.raises(SystemExit):
+    parser.parse_args(["--disable-fuse-lora", "false"])
+
