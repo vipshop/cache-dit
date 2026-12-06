@@ -24,7 +24,7 @@ from .offload import (
   maybe_generic_module_offload,
   maybe_vae_tiling_or_slicing,
 )
-from ..utils import parse_text_encoder
+from ..utils import iter_transformer_modules, parse_text_encoder
 from .parallel import get_rank_device, prepare_extra_parallel_modules
 from .quantize import (
   _register_deferred_few_shot_pipeline_move_callbacks,
@@ -412,8 +412,8 @@ def maybe_apply_optimization(
   else:
     pipe = pipe_or_adapter
   should_skip_initial_pipeline_move = any(
-    _should_skip_initial_few_shot_pipeline_move(getattr(pipe, name, None))
-    for name in ("transformer", "transformer_2")) if pipe is not None else False
+    _should_skip_initial_few_shot_pipeline_move(transformer)
+    for _, transformer in iter_transformer_modules(pipe))
   _register_deferred_few_shot_pipeline_move_callbacks(args, pipe)
 
   # CPU Offload
