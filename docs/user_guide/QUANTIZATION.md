@@ -613,7 +613,8 @@ python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
 MindIE-SD converts eligible BF16 weights to INT8 during pipeline initialization. Each quantized
 Linear computes per-token activation scales and runs an INT8 matrix multiplication with BF16 output.
 By default, Cache-DiT limits conversion to the Transformer's declared repeated blocks when available.
-Layers outside the selected repeated blocks retain their floating-point weights. Add custom name substrings
+Layers outside selected repeated blocks retain their floating-point weights. Without declared
+repeated blocks, all eligible Transformer Linear layers are considered. Add custom name substrings
 with `exclude_layers=pattern1+pattern2`. Shared Linear modules, Linear subclasses, and layers with
 non-BF16 weights or biases also retain their original implementation. Cache-DiT logs the number of
 converted and retained layers. Add `verbose=true` to list them by name.
@@ -622,8 +623,10 @@ Dynamic activation quantization adds work on every Linear call. Latency depends 
 shapes: large projections may benefit from INT8 computation, while small projections may be
 slower. Benchmark the target resolution and workload. Use `exclude_layers` to keep small
 projections in BF16 when measurements show a benefit. For example, on an Ascend 950DT,
-Anima at 1024×1024 and 30 denoising steps (four prompt/seed pairs, three repeats each) reduced warmed median inference latency from
-4.195 s to 3.684 s and peak allocated memory from 8.70 GiB to 6.89 GiB with full regional W8A8.
+Anima at 1024×1024 and 30 denoising steps (four prompt/seed pairs, three repeats each) reduced
+warmed median inference latency from 4.195 s to 3.684 s and peak allocated memory from 8.70 GiB
+to 6.89 GiB with the default W8A8 configuration and caching and compilation disabled.
+See [PR #1475](https://github.com/vipshop/cache-dit/pull/1475) for the measurement details.
 At 512×512, the same quantization configuration reduced memory but increased latency.
 
 ```bash

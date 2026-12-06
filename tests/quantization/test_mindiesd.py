@@ -206,3 +206,33 @@ def test_no_eligible_layers_keeps_transformer_unmodified(monkeypatch):
     quantize(model, _config(exclude_layers=["block"]))
   assert not hasattr(model, "_is_quantized")
   assert isinstance(model.block.proj, nn.Linear)
+
+
+def test_regional_quantization_without_declared_blocks(monkeypatch):
+  model = Transformer()
+  model._repeated_blocks = []
+
+  def convert(module, *, online_config, dtype):
+    assert "head" not in online_config.fallback_layers
+    module.block.proj = FakeQuantLinear(module.block.proj)
+    module.head = FakeQuantLinear(module.head)
+    return module
+
+  monkeypatch.setattr(
+    mindiesd, "require_mindiesd_runtime", lambda:
+    (torch.device("cpu"), convert, SimpleNamespace, "W8A8_DYNAMIC", "W16A16"))
+  assert quantize(model, _config(exclude_layers=["mod", "extra"])) is model
+  assert model.head.weight.dtype == torch.int8
+
+
+def test_regional_quantization_rejects_unknown_block(monkeypatch):
+  model = Transformer()
+  model._repeated_blocks = ["MissingBlock"]
+  convert = Mock()
+  monkeypatch.setattr(
+    mindiesd, "require_mindiesd_runtime", lambda:
+    (torch.device("cpu"), convert, SimpleNamespace, "W8A8_DYNAMIC", "W16A16"))
+  with pytest.raises(ValueError, match="found no blocks matching"):
+    quantize(model, _config())
+  convert.assert_not_called()
+  assert not getattr(model, "_is_quantized", False)
