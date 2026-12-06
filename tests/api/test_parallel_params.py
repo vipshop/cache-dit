@@ -73,6 +73,7 @@ def test_default_is_no_parallelism() -> None:
   assert args.parallel_axes == ()
   assert (args.parallel_vae, args.parallel_text_encoder, args.parallel_controlnet) == (False, ) * 3
   assert args.local_weight_shards is False
+  assert args.tp_overlap is False
   assert (args.ulysses_anything, args.ulysses_async) == (False, False)
   assert (args.ring_rotate_method, args.ring_no_convert_to_fp32) == ("p2p", False)
 
@@ -131,6 +132,16 @@ def test_launch_config_parallel_section_supports_local_weight_shards() -> None:
   assert parallelism_config.local_weight_shards is True
   assert parallelism_config.tp_size == 2
 
+  ov_config = load_launch_config({
+    "parallel": {
+      "tp": 2,
+      "tp_overlap": True
+    }
+  }).cache_kwargs()["parallelism_config"]
+  assert ov_config.tp_overlap is True and ov_config.tp_size == 2
+  with pytest.raises(ValueError, match="requires tensor parallelism with tp_size in"):
+    load_launch_config({"parallel": {"tp_overlap": True}}).cache_kwargs()
+
 
 def test_local_weight_shards_is_rejected_by_the_ray_executor() -> None:
   args = parser.parse_args(["--parallel-config", "tp=2,local_weight_shards=true"])
@@ -144,6 +155,43 @@ def test_local_weight_shards_is_rejected_before_ray_serve_starts() -> None:
   args.executor = "ray"
   with pytest.raises(ValueError, match="parallel-config local_weight_shards=true"):
     optimize._validate_ray_flags(args, SimpleNamespace())
+
+
+def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
+  for text, expected in (
+    ("tp=2,tp_overlap=false", False),
+    ("tp=2,tp_overlap=true", True),
+    ("tp=4,tp_overlap=true", True),
+    ("ulysses=2,tp=2,tp_overlap=true", True),
+  ):
+    assert resolve(["--parallel-config", text]).tp_overlap is expected
+
+  with pytest.raises(ValueError, match="bitsandbytes 4-bit"):
+    resolve(["--parallel-config", "tp=2,tp_overlap=true", "--quantize-config", "bitsandbytes_4bit"])
+
+  # Native executor forwards tp_overlap=True and preserves standard post-enable_cache quantize order.
+  args = resolve(["--parallel-config", "tp=2,tp_overlap=true"])
+  monkeypatch.setattr(optimize.dist, "is_initialized", lambda: True)
+  monkeypatch.setattr(optimize.dist, "get_world_size", lambda: 2)
+  enable_cache = Mock(side_effect=RuntimeError("stop at Core API"))
+  monkeypatch.setattr(optimize, "enable_cache", enable_cache)
+  with pytest.raises(RuntimeError, match="stop at Core API"):
+    optimize.maybe_apply_optimization(args, SimpleNamespace())
+  par_cfg = enable_cache.call_args.kwargs["parallelism_config"]
+  assert par_cfg.tp_overlap is True and "quantize_config" not in enable_cache.call_args.kwargs
+
+  # Ray serve executor accepts tp_overlap=true and forwards it into ParallelismConfig(use_ray=True).
+  ray_args = parser.parse_args(["--parallel-config", "tp=2,tp_overlap=true"])
+  ray_args.executor = "ray"
+  ray_args.ray_address = None
+  ray_args.ray_runtime_env = None
+  ray_args.ray_transfer_backend = "auto"
+  ray_args = cli_utils.maybe_postprocess_args(ray_args)
+  enable_cache.reset_mock()
+  with pytest.raises(RuntimeError, match="stop at Core API"):
+    optimize.maybe_apply_optimization(ray_args, SimpleNamespace())
+  ray_cfg = enable_cache.call_args.kwargs["parallelism_config"]
+  assert ray_cfg.use_ray is True and ray_cfg.tp_overlap is True and ray_cfg.tp_size == 2
 
 
 def test_all_degrees_of_one_do_not_enable_parallel_groups(caplog, monkeypatch) -> None:
@@ -172,6 +220,9 @@ def test_syntax_errors_are_rejected_by_argparse(text, message, capsys) -> None:
   ("tp=1,local_weight_shards=true", "requires tp > 1 or text=true"),
   ("text=true,local_weight_shards=true", "requires tp > 1 or text=true"),
   ("ulysses=2,local_weight_shards=true", "requires tp > 1 or text=true"),
+  ("tp=2,tp_overlap=auto", "Invalid --parallel-config 'tp_overlap=auto'"),
+  ("tp_overlap=true", "requires tp=2 or tp=4"),
+  ("tp=8,tp_overlap=true", "requires tp=2 or tp=4"),
 ])
 def test_bad_values_are_rejected(text, message) -> None:
   with pytest.raises(ValueError, match=message):

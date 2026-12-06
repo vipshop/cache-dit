@@ -39,6 +39,18 @@ def _compile_options(args) -> Optional[Dict[str, Any]]:
   return None
 
 
+def _transformer_compile_options(args) -> Optional[Dict[str, Any]]:
+  if args.max_autotune:
+    return None
+  options = dict(_compile_options(args) or {})
+  # Keep Triton reduction tiling deterministic across repeated-block compiles so
+  # live GPU autotune jitter does not perturb FP32 reduction order across denoising
+  # steps. Passing it via `options` re-applies it on every frame compile even when
+  # Dynamo resets global `inductor_config.deterministic` after tracing a frame.
+  options["deterministic"] = True
+  return options
+
+
 def _resolve_compile_dynamic(args, pipe) -> bool:
   explicit_dynamic = getattr(args, "compile_dynamic", None)
   if explicit_dynamic is not None:
@@ -114,7 +126,7 @@ def _compile_transformer_module(args, pipe, transformer, name):
       fullgraph=args.compile_full_graph,
       mode=_compile_mode(args),
       dynamic=_resolve_compile_dynamic(args, pipe),
-      options=_compile_options(args),
+      options=_transformer_compile_options(args),
     )
     setattr(pipe, name, transformer)
     return transformer
@@ -128,7 +140,7 @@ def _compile_transformer_module(args, pipe, transformer, name):
     fullgraph=args.compile_full_graph,
     mode=_compile_mode(args),
     dynamic=_resolve_compile_dynamic(args, pipe),
-    options=_compile_options(args),
+    options=_transformer_compile_options(args),
   )
   setattr(pipe, name, transformer)
   return transformer

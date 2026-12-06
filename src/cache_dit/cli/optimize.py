@@ -225,6 +225,7 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     ulysses_size=sizes[0],
     ring_size=sizes[1],
     tp_size=sizes[2],
+    tp_overlap=getattr(args, "tp_overlap", False),
     backend=ParallelismBackend.AUTO,
     attention_backend=args.attn or "native",
     extra_parallel_modules=_extra_parallel_module_names(
@@ -368,6 +369,7 @@ def maybe_apply_optimization(
           ring_size=ring_size,
           tp_size=tp_size,
           local_weight_shards=args.local_weight_shards,
+          tp_overlap=args.tp_overlap,
           backend=ParallelismBackend.AUTO,
           attention_backend=("native" if not args.attn else args.attn),
           extra_parallel_modules=extra_parallel_modules,

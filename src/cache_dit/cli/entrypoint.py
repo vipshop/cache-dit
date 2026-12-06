@@ -208,7 +208,9 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     help="Enable parallelism; options as a comma separated key=value list. The degrees are "
     "'ulysses', 'ring' and 'tp' (their product must equal the number of processes). Components: "
     "'vae=true', 'text=true', 'controlnet=true'. 'local_weight_shards=true' initializes supported "
-    "TP weights from CPU slices. Ulysses and Ring options are accepted too.",
+    "TP weights from CPU slices. 'tp_overlap=true' enables SM120 GEMM + PCIe AllReduce "
+    "overlap on TP2/TP4 for native FP8, SVDQ W8A8, and BF16 rowwise layers. Ulysses and Ring "
+    "options are accepted too.",
   )
   parser.add_argument(
     "--launcher",
@@ -334,6 +336,10 @@ def maybe_postprocess_args(args: argparse.Namespace) -> argparse.Namespace:
   _resolve_cli_cache_params(args)
   _resolve_cli_parallelism(args)
   _resolve_cli_quantization(args)
+  if (args.tp_overlap and args.quantize
+      and args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit")):
+    raise ValueError(
+      "--parallel-config tp_overlap cannot be combined with bitsandbytes 4-bit quantization.")
   _resolve_cli_extra(args)
   _apply_attn_params(args)
 
