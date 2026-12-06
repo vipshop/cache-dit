@@ -24,6 +24,7 @@ except Exception:
 os.environ.setdefault("FFPA_CUDA_ALLOW_SMALL_D", "1")
 
 _SM120_MAJOR = 12
+_FFPA_OP_NAME = "cache_dit_ffpa_ops::forward"
 # CUDABackend instances are immutable config objects; cache to avoid the
 # per-call dataclass __post_init__ auto-resolve overhead.
 _ffpa_backend_cache: dict[tuple, "CUDABackend"] = {}
@@ -168,8 +169,7 @@ def _build_ffpa_cuda_backend(
 ) -> "CUDABackend":
   if enable_fp8 and enable_fp4:
     raise ValueError("enable_fp8 and enable_fp4 are mutually exclusive.")
-  is_geforce_50x0 = _is_geforce_5090_or_5080(device)
-  cache_key = (device.index, enable_fp8, enable_fp4, is_geforce_50x0, is_causal, fp8_preset,
+  cache_key = (device.index, enable_fp8, enable_fp4, is_causal, fp8_preset,
                _ffpa_hybrid_n_early_override, _ffpa_fp4_hadamard_override,
                _ffpa_fp8_hadamard_override, _ffpa_fp4_pv_mm_type_override,
                _ffpa_fp4_smooth_v_override, _ffpa_fp8_smooth_v_override, _ffpa_hybrid_override)
@@ -403,7 +403,74 @@ def _ffpa_attn_core(
   return out.permute(0, 2, 1, 3)
 
 
-def _make_ffpa_forward_op(backend: "CUDABackend", nhd_native: bool = False):
+if ffpa_attn_func is not None:
+  # Wrap FFPA CUDA dispatch as a torch.library black box (matching sol_attn/sage3) so upstream
+  # pybind11 backend-hint updates and short-sequence NHD->HND fallbacks do not break Dynamo graphs.
+  torch.library.define(
+    _FFPA_OP_NAME,
+    "(Tensor query, Tensor key, Tensor value, Tensor? attn_mask, "
+    "bool is_causal, float? scale, bool enable_gqa, "
+    "bool enable_fp8, bool enable_fp4, str fp8_preset, "
+    "bool nhd_native) -> Tensor",
+  )
+
+  @torch.library.impl(_FFPA_OP_NAME, "CUDA")
+  def _ffpa_attention_op_impl(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_mask: Optional[torch.Tensor],
+    is_causal: bool,
+    scale: Optional[float],
+    enable_gqa: bool,
+    enable_fp8: bool,
+    enable_fp4: bool,
+    fp8_preset: str,
+    nhd_native: bool,
+  ) -> torch.Tensor:
+    backend = _build_ffpa_cuda_backend(
+      query.device,
+      enable_fp8=enable_fp8,
+      enable_fp4=enable_fp4,
+      is_causal=is_causal,
+      fp8_preset=fp8_preset or None,
+    )
+    return _ffpa_attn_core(
+      query,
+      key,
+      value,
+      attn_mask,
+      is_causal,
+      scale,
+      enable_gqa,
+      backend,
+      nhd_native=nhd_native,
+    ).contiguous()
+
+  @torch.library.register_fake(_FFPA_OP_NAME)
+  def _ffpa_attention_op_fake(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_mask: Optional[torch.Tensor],
+    is_causal: bool,
+    scale: Optional[float],
+    enable_gqa: bool,
+    enable_fp8: bool,
+    enable_fp4: bool,
+    fp8_preset: str,
+    nhd_native: bool,
+  ) -> torch.Tensor:
+    return torch.empty(query.shape, dtype=query.dtype, device=query.device)
+
+
+def _make_ffpa_forward_op(
+  nhd_native: bool = False,
+  *,
+  enable_fp8: bool = False,
+  enable_fp4: bool = False,
+  fp8_preset: Optional[str] = None,
+):
 
   def _ffpa_attention_forward_op(
     ctx: torch.autograd.function.FunctionCtx,
@@ -419,24 +486,19 @@ def _make_ffpa_forward_op(backend: "CUDABackend", nhd_native: bool = False):
     _save_ctx: bool = True,
     _cp_config: Optional["_ContextParallelConfig"] = None,
   ):
-    # attn_mask never reaches this CP forward op: the templated-CP allowlist
-    # rejects ffpa with a mask (its shard/order semantics are out of the
-    # backend contract), and dropout_p / return_lse are rejected in
-    # _ffpa_attention_impl before the template runs. enable_gqa / is_causal
-    # are natively supported by FFPA and forwarded as-is. CP input shards
-    # arrive NHD packed (send_q/k/v materialize them), and the reassembly
-    # primitives (send_o) reshape/copy stride-agnostically — the same NHD
-    # contract sage uses — so the forward op keeps the native NHD output
-    # (nhd_out default).
-    return _ffpa_attn_core(query,
-                           key,
-                           value,
-                           None,
-                           is_causal,
-                           scale,
-                           enable_gqa,
-                           backend,
-                           nhd_native=nhd_native)
+    return torch.ops.cache_dit_ffpa_ops.forward(
+      query,
+      key,
+      value,
+      None,
+      is_causal,
+      scale,
+      enable_gqa,
+      enable_fp8,
+      enable_fp4,
+      fp8_preset or "",
+      nhd_native,
+    )
 
   return _ffpa_attention_forward_op
 
@@ -507,21 +569,20 @@ def _ffpa_attention_impl(
   # gate) and bias-free (see _ffpa_attn_core).
   nhd_native = capability[0] >= _SM120_MAJOR
 
-  backend = _build_ffpa_cuda_backend(query.device,
-                                     enable_fp8=enable_fp8,
-                                     enable_fp4=enable_fp4,
-                                     is_causal=is_causal,
-                                     fp8_preset=fp8_preset)
   if _cp_config is None:
-    return _ffpa_attn_core(query,
-                           key,
-                           value,
-                           attn_mask,
-                           is_causal,
-                           scale,
-                           enable_gqa,
-                           backend,
-                           nhd_native=nhd_native)
+    return torch.ops.cache_dit_ffpa_ops.forward(
+      query,
+      key,
+      value,
+      attn_mask,
+      is_causal,
+      scale,
+      enable_gqa,
+      enable_fp8,
+      enable_fp4,
+      fp8_preset or "",
+      nhd_native,
+    )
   # A non-None mask is rejected by the templated-CP allowlist (ffpa is not
   # a mask-enabled CP forward op): the mask shard/order semantics are out
   # of the backend contract, so this stays a loud error.
@@ -536,7 +597,12 @@ def _ffpa_attention_impl(
     enable_gqa,
     return_lse,
     cp_gqa_strategy,
-    forward_op=_make_ffpa_forward_op(backend, nhd_native),
+    forward_op=_make_ffpa_forward_op(
+      nhd_native,
+      enable_fp8=enable_fp8,
+      enable_fp4=enable_fp4,
+      fp8_preset=fp8_preset,
+    ),
     backward_op=_ffpa_attention_backward_op,
     _cp_config=_cp_config,
   )

@@ -509,7 +509,7 @@ class UlyssesAttentionHeadChunk(torch.autograd.Function):
         world_size=world_size,
         device=query.device,
         batch=batch,
-        forward_op_name=getattr(forward_op, "__name__", repr(forward_op)),
+        forward_op_name=getattr(forward_op, "__name__", None) or repr(forward_op),
       )
     # Before the G1 delegation below: a rank that resolves G1 issues the standard exchange while a
     # peer that resolves G>1 issues chunked exchanges plus this gather, which would deadlock instead
@@ -518,7 +518,7 @@ class UlyssesAttentionHeadChunk(torch.autograd.Function):
       _validate_head_chunk_schedule(
         group, query.device, batch,
         tuple(sizes) if sizes else seq_local, num_global_heads, head_dim, query.dtype,
-        getattr(forward_op, "__name__", repr(forward_op)), world_size, head_groups, quant,
+        getattr(forward_op, "__name__", None) or repr(forward_op), world_size, head_groups, quant,
         torch.compiler.is_compiling() and torch._inductor.config.triton.cudagraphs)
     if head_groups == 1:
       # One group is a single full-head exchange, i.e. exactly the standard Ulysses protocol. Reuse it
