@@ -27,7 +27,9 @@ vllm-omni's `MiniMaxH3RuntimeAdalnCache` ("exact AdaLN memoization ... reused on
 inputs and unchanged weights").
 """
 
-from typing import Dict, List, Sequence, Tuple
+from itertools import count
+import types
+from typing import Callable, Dict, List, Sequence, Tuple
 
 import torch
 from diffusers.models.modeling_utils import get_parameter_dtype
@@ -41,6 +43,50 @@ logger = init_logger(__name__)
 # that a mistaken grid keeps missing on.
 _MISS_REPORT_EVERY = 64
 _MISS_CACHE_LIMIT = 128
+
+# Slot registry for zero-graph-break torch.compile lookup of packed AdaLN modulation plans.
+# Each block stores its slot id in a non-persistent CPU int64 scalar buffer so all repeated blocks
+# share a single compiled FX graph without guarding on per-block Python integer constants.
+_ADALN_PLAN_SLOTS: Dict[int, Callable[[torch.Tensor], torch.Tensor]] = {}
+_ADALN_SLOT_IDS = count(1)
+
+
+@torch.library.custom_op("cache_dit_adaln_ops::lookup", mutates_args=())
+def _adaln_lookup(
+  temb: torch.Tensor,
+  slot_id: torch.Tensor,
+  num_chunks: int,
+  rows_per_t: int,
+  hidden_size: int,
+  out_dtype: torch.dtype,
+) -> torch.Tensor:
+  return _ADALN_PLAN_SLOTS[int(slot_id.item())](temb)
+
+
+@_adaln_lookup.register_fake
+def _adaln_lookup_fake(
+  temb: torch.Tensor,
+  slot_id: torch.Tensor,
+  num_chunks: int,
+  rows_per_t: int,
+  hidden_size: int,
+  out_dtype: torch.dtype,
+) -> torch.Tensor:
+  return torch.empty((num_chunks, temb.size(0) * rows_per_t, hidden_size),
+                     dtype=out_dtype,
+                     device=temb.device)
+
+
+def _adaln_cached_forward(self: torch.nn.Module, temb: torch.Tensor):
+  packed = _adaln_lookup(
+    temb,
+    self._adaln_slot_id,
+    self._adaln_num_chunks,
+    self._adaln_rows_per_t,
+    self._adaln_hidden_size,
+    self._adaln_out_dtype,
+  )
+  return packed.unbind(0) if self._adaln_is_tuple else packed[0]
 
 
 def _temb_key(temb: torch.Tensor) -> bytes:
@@ -131,17 +177,21 @@ def install_adaln_plan_cache(
     raise ValueError("No `adaln_proj` modulation table was found on this transformer; "
                      "--adaln-online only applies to the MiniMax-H3 family.")
   key_memo = _TembKeyMemo()
-  plans: Dict[int, Dict[bytes, Tuple[torch.Tensor, ...]]] = {
-    id(module): {}
-    for _, module in modules
-  }
+  plans: Dict[int, Dict[bytes, torch.Tensor]] = {id(module): {} for _, module in modules}
+  is_tuple_map: Dict[int, bool] = {}
   stats = {"hits": 0, "misses": 0}
   parked = 0
   for _, module in modules:
     if module.linear.weight.device != torch.device(compute_device):
       module.to(compute_device)
     for temb in tembeddings:
-      plans[id(module)][key_memo(temb)] = module(temb)
+      out = module(temb)
+      is_tuple = isinstance(out, tuple)
+      is_tuple_map[id(module)] = is_tuple
+      # Pack tuple outputs into one contiguous `(K, rows, hidden)` tensor so the custom op returns
+      # a single non-aliasing tensor and `unbind(0)` stays a zero-copy view inside Inductor.
+      plans[id(module)][key_memo(temb)] = (torch.stack(out, dim=0).contiguous()
+                                           if is_tuple else out.unsqueeze(0).contiguous())
     # A tensor-parallel plan shards the table, and a DTensor cannot be moved to the host: under TP
     # the shard stays resident (it is already divided by the TP size) and only the plans are reused.
     if not isinstance(module.linear.weight, DTensor):
@@ -149,16 +199,16 @@ def install_adaln_plan_cache(
       parked += 1
 
   device = torch.device(compute_device)
+  sample_temb = tembeddings[0]
+  sample_key = key_memo(sample_temb)
 
   def _install(module: torch.nn.Module) -> None:
     module_plans = plans[id(module)]
+    is_tuple = is_tuple_map[id(module)]
     original_forward = module.forward
     weight_device = module.linear.weight.device
 
-    # Keying on temb bytes and updating hit stats stay outside Dynamo so compiled blocks share
-    # one graph instead of guarding on the mutating counter.
-    @torch.compiler.disable
-    def new_forward(temb, *args, **kwargs):
+    def _lookup(temb: torch.Tensor) -> torch.Tensor:
       key = key_memo(temb)
       plan = module_plans.get(key)
       if plan is not None:
@@ -176,16 +226,30 @@ def install_adaln_plan_cache(
           "the one the pipeline runs, so --adaln-online is not saving anything.", stats["misses"],
           stats["hits"])
       if module.linear.weight.device != device:
-        module.to(device)
-      plan = original_forward(temb, *args, **kwargs)
+        module.linear.to(device)
+      out = original_forward(temb)
+      plan = torch.stack(out, dim=0).contiguous() if is_tuple else out.unsqueeze(0).contiguous()
       # Cap the table: a grid the caller did not announce would otherwise grow it without bound.
       if stats["misses"] <= _MISS_CACHE_LIMIT:
         module_plans[key] = plan
       if module.linear.weight.device != weight_device:
-        module.to(weight_device)
+        module.linear.to(weight_device)
       return plan
 
-    module.forward = new_forward
+    sample_plan = module_plans[sample_key]
+    slot_id = next(_ADALN_SLOT_IDS)
+    _ADALN_PLAN_SLOTS[slot_id] = _lookup
+    module.register_buffer(
+      "_adaln_slot_id",
+      torch.tensor(slot_id, dtype=torch.int64, device="cpu"),
+      persistent=False,
+    )
+    module._adaln_is_tuple = is_tuple
+    module._adaln_num_chunks = sample_plan.size(0)
+    module._adaln_rows_per_t = sample_plan.size(1) // sample_temb.size(0)
+    module._adaln_hidden_size = sample_plan.size(2)
+    module._adaln_out_dtype = sample_plan.dtype
+    module.forward = types.MethodType(_adaln_cached_forward, module)
 
   for _, module in modules:
     _install(module)

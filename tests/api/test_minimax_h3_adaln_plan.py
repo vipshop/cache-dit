@@ -190,5 +190,7 @@ def test_adaln_plan_cache_does_not_recompile_under_torch_compile(monkeypatch):
         assert torch.equal(_run(adaln_plan_tembeddings(transformer, [values])[0]), want)
       assert counters["frames"]["total"] == frames_after_warmup
       assert counters["stats"]["unique_graphs"] == graphs_after_warmup
+      assert sum(counters["graph_break"].values()) == 0
+      assert "_adaln_slot_id" not in transformer.blocks[0].adaln_proj.state_dict()
   finally:
     torch._dynamo.reset()
