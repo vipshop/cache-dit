@@ -717,3 +717,22 @@ def test_modular_get_pipe_rejects_unfused_or_cli_lora_on_quantized_checkpoint(
     config.get_pipe(_cli_args(model_path=str(checkpoint), lora_path=cli_lora_path))
   assert StubModularPipeline.calls == []
 
+
+@pytest.mark.parametrize("model_name", ["minimax_h3", "minimax_h3_fl2va", "minimax_h3_ref2va"])
+def test_minimax_h3_models_forward_lora_path(model_name: str) -> None:
+  """All MiniMax-H3 workflows forward --lora-path into ModelConfig.lora_weights_path."""
+  base_argv = [
+    "--image-path", "unused", "--last-image-path", "unused", "--reference-image-path", "unused"
+  ]
+
+  without_lora = ModelRegistry.get_model(_postprocess(base_argv), model_name)
+  assert without_lora.init_config.lora_weights_path is None
+  assert without_lora.init_config.has_lora is False
+
+  with_lora = ModelRegistry.get_model(
+    _postprocess([*base_argv, "--lora-path", "/tmp/turbo.safetensors"]),
+    model_name,
+  )
+  assert with_lora.init_config.lora_weights_path == "/tmp/turbo.safetensors"
+  assert with_lora.init_config.lora_weights_name is None
+  assert with_lora.init_config.has_lora is True

@@ -22,7 +22,13 @@ from unittest import mock
 import pytest
 import torch
 
-from cache_dit.cli.models.pika_h3_flex import _PIKA_H3_FLEX_CACHE_THRESHOLDS, _PIKA_H3_FLEX_STEPS, _pika_h3_flex_adapter_name, _pika_h3_flex_cache_config, _pika_h3_flex_init_hook
+from cache_dit.cli.models.pika_h3_flex import (
+  _PIKA_H3_FLEX_CACHE_THRESHOLDS,
+  _PIKA_H3_FLEX_STEPS,
+  _pika_h3_flex_adapter_name,
+  _pika_h3_flex_cache_config,
+  _pika_h3_flex_drop_lm_head,
+)
 from cache_dit.models.pipelines.pika_h3_flex import (
   PikaH3FlexBlocks,
   PikaH3FlexModularPipeline,
@@ -332,30 +338,41 @@ def test_cache_config_honours_an_explicit_threshold_and_can_be_disabled():
   assert _pika_h3_flex_cache_config(_cache_args(cache=False), "t2va") is None
 
 
-class _TrunklessPipe:
-  """Pipeline stub whose `load_lora_weights` does nothing, like a mis-routed adapter."""
+@pytest.mark.parametrize(
+  "model_name, expected_adapter",
+  [
+    ("pika_h3_flex", "fl2va/adapter.safetensors"),
+    ("pika_h3_flex_ref2va", "ref2va/adapter.safetensors"),
+  ],
+)
+def test_pika_h3_flex_wires_model_config_lora_and_accepts_quantized_dir(
+    tmp_path, model_name, expected_adapter):
+  import json
+  from cache_dit.cli.registers import ModelRegistry
+  from cache_dit.cli.utils import get_base_args, maybe_postprocess_args
 
-  _component_specs = {"transformer": None}
+  manifest = {
+    "format": "cache_dit_quantized_pipeline",
+    "version": 1,
+    "source_model": "Pika-Labs/Pika-H3-Flex",
+    "components": {
+      "transformer": {
+        "config": "cache_dit_quant/transformer/config.json",
+        "manifest": "cache_dit_quant/transformer/component_manifest.json",
+      }
+    },
+  }
+  (tmp_path / "quant_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-  def __init__(self):
-    self.transformer = SimpleNamespace(modules=lambda: iter(()))
-
-  def load_lora_weights(self, *args, **kwargs):
-    return None
-
-
-def test_init_hook_rejects_an_adapter_that_misses_the_trunk():
-  # `get_pipe` returns from the modular branch before the shared LoRA block, so the hook is the only
-  # thing that loads the adapter; a silent no-op there means the run samples the bare MiniMax-H3 trunk.
-  hook = _pika_h3_flex_init_hook("/tmp/model", "fl2va/adapter.safetensors", "fl2va")
-  with pytest.raises(RuntimeError, match="did not land"):
-    hook(_TrunklessPipe())
-
-
-def test_init_hook_requires_the_partition_of_its_workflow():
-  hook = _pika_h3_flex_init_hook("/tmp/model", "ref2va/adapter.safetensors", "ref2va")
-  with pytest.raises(ValueError, match="transformer_ref"):
-    hook(_TrunklessPipe())
+  # Quantized checkpoints need no raw adapter file, and Hub ids must still set `has_lora`.
+  parser = get_base_args(parse=False)
+  for model_path in (str(tmp_path), "Pika-Labs/Pika-H3-Flex"):
+    args = maybe_postprocess_args(parser.parse_args(["--model-path", model_path]))
+    model = ModelRegistry.get_model(args, model_name)
+    assert model.init_config.lora_weights_path == model_path
+    assert model.init_config.lora_weights_name == expected_adapter
+    assert model.init_config.has_lora is True
+    assert model.init_config.post_init_hook is _pika_h3_flex_drop_lm_head
 
 
 def test_adapter_guard_fails_fast_instead_of_sampling_the_bare_trunk(tmp_path):
