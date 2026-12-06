@@ -230,13 +230,14 @@ class RequestMapper:
 
     return kwargs, self._seed(data.get("seed")), size_text
 
-  def _align_num_frames(self, num_frames: int) -> int:
+  def _align_num_frames(self, num_frames: int, max_frames: Optional[int] = None) -> int:
     frames_per_chunk = getattr(self.pipe, "vae_frames_per_chunk", None)
     latents_per_chunk = getattr(self.pipe, "vae_latents_per_chunk", None)
     if frames_per_chunk is not None and latents_per_chunk is not None:
-      while num_frames % frames_per_chunk != latents_per_chunk:
-        num_frames += 1
-      return num_frames
+      aligned = num_frames + (latents_per_chunk - num_frames) % frames_per_chunk
+      if max_frames is not None and aligned > max_frames and aligned > frames_per_chunk:
+        aligned -= frames_per_chunk
+      return aligned
     temporal_scale = getattr(self.pipe, "vae_scale_factor_temporal", None)
     if temporal_scale and num_frames % temporal_scale != 1:
       num_frames = num_frames // temporal_scale * temporal_scale + 1
@@ -271,10 +272,15 @@ class RequestMapper:
         raise _bad_request("num_frames must be positive.", param="num_frames")
     else:
       num_frames = int(kwargs.get("num_frames", round(4 * fps)))
-    aligned_frames = self._align_num_frames(num_frames)
-    duration = aligned_frames / fps
     min_duration = getattr(self.pipe, "min_duration", None)
     max_duration = getattr(self.pipe, "max_duration", None)
+    # Only allow upward chunk alignment to step down by one chunk when the unaligned request is
+    # within max_duration (e.g. H3 15s/360 frames -> 362 -> 345); reject requests over the limit.
+    requested_duration = seconds if seconds_value is not None else num_frames / fps
+    max_frames = (math.floor(max_duration * fps)
+                  if max_duration is not None and requested_duration <= max_duration else None)
+    aligned_frames = self._align_num_frames(num_frames, max_frames=max_frames)
+    duration = aligned_frames / fps
     if min_duration is not None and duration < min_duration:
       raise _bad_request(
         f"The aligned duration {duration:g}s is shorter than this model's minimum "

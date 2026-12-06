@@ -308,3 +308,22 @@ def test_mapping_denoising_step_list_locks_steps(audio_video_model):
   kwargs, _, _, _, _ = mapper.map_video({"prompt": "fox"})
   assert "num_inference_steps" not in kwargs
 
+
+def test_mapping_video_aligns_max_duration_boundary_down_to_last_valid_chunk(audio_video_model):
+  mapper = RequestMapper(audio_video_model, "pika_h3_flex")
+
+  for key, value, expected_frames in (
+    ("seconds", "15", 345),
+    ("num_frames", 360, 345),
+    ("seconds", "5", 124),
+  ):
+    kwargs, _, _, num_frames, fps = mapper.map_video({"prompt": "fox", key: value})
+    assert num_frames == kwargs["num_frames"] == expected_frames
+    assert fps == 24.0
+
+  for key, value in (("seconds", "15.01"), ("num_frames", 361)):
+    with pytest.raises(ServeError) as error:
+      mapper.map_video({"prompt": "fox", key: value})
+    assert error.value.status_code == 400
+    assert error.value.param == key
+    assert error.value.code == "unsupported_value"
