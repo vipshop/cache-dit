@@ -18,7 +18,7 @@ from diffusers.loaders.lora_base import LoraBaseMixin
 from diffusers.quantizers import PipelineQuantizationConfig
 
 from ..summary import summary
-from ..utils import is_modular_pipeline, resolve_transformer
+from ..utils import TRANSFORMER_ATTR_NAMES, is_modular_pipeline, resolve_transformer
 from ..logger import init_logger
 from ..ray.tree import RayGeneratorSpec
 
@@ -753,9 +753,23 @@ class ModelConfig:
       raise ValueError(
         "device_map=balanced is not supported for pre-quantized pipeline components; "
         "use cpu_offload, sequential_cpu_offload or layerwise offload instead.")
-    if quantized_manifest is not None and self.has_lora:
+    # CLI --lora-path is an extra runtime adapter and cannot fuse into quantized weights;
+    # model-contract LoRAs are allowed only when quant_manifest.json marks them already fused.
+    if quantized_manifest is not None and getattr(args, "lora_path", None):
       raise ValueError("LoRA fusion into a pre-quantized checkpoint is not supported; fuse LoRA "
                        "before running cache_dit.convert.")
+    if quantized_manifest is not None and self.has_lora:
+      fused_adapters = quantized_manifest.get("fused_adapters")
+      if not (self.lora_weights_name and isinstance(fused_adapters, dict) and any(
+          fused_adapters.get(name) == self.lora_weights_name
+          for name in TRANSFORMER_ATTR_NAMES if name in quantized_manifest["components"])):
+        raise ValueError(
+          "LoRA fusion into a pre-quantized checkpoint is not supported; manifest does not record "
+          f"{self.lora_weights_name or self.lora_weights_path!r} in fused_adapters. Fuse LoRA "
+          "before running cache_dit.convert.")
+      logger.info(
+        f"Skipping LoRA fusion for pre-quantized checkpoint: {self.lora_weights_name} is already "
+        "fused.")
     offline_kwargs = {"local_files_only": True} if quantized_manifest is not None else {}
     if self.is_modular_pipeline:
       # diffusers modular pipelines load the pipeline class from the model config first, then
@@ -812,7 +826,7 @@ class ModelConfig:
         local_files_only.update({name: True for name in local_components})
         load_kwargs["local_files_only"] = local_files_only
       pipe.load_components(**load_kwargs)
-      if self.has_lora:
+      if self.has_lora and quantized_manifest is None:
         self._load_modular_lora(pipe, args)
       if self.post_init_hook is not None:
         self.post_init_hook(pipe, **kwargs)
@@ -854,7 +868,7 @@ class ModelConfig:
       self.post_init_hook(pipe, **kwargs)
 
     # Load lora and fuse if needed
-    if self.has_lora:
+    if self.has_lora and quantized_manifest is None:
       assert issubclass(
         type(pipe),
         LoraBaseMixin), "Pipeline class must inherit from LoraBaseMixin to load LoRA weights."

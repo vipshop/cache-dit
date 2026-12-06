@@ -66,6 +66,8 @@ class TinyPipeline(DiffusionPipeline):
 class StubModularPipeline(ModularPipeline):
   """Modular pipeline stub recording component injection before normal loading."""
 
+  calls: list[str] = []
+
   def __init__(self) -> None:
     self.updated_components = {}
     self.load_kwargs = None
@@ -86,6 +88,7 @@ class StubModularPipeline(ModularPipeline):
 
   @classmethod
   def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
+    StubModularPipeline.calls.append(pretrained_model_name_or_path)
     return cls()
 
   def update_components(self, **kwargs):
@@ -124,9 +127,11 @@ class StubPipeline:
 def _clear_recorders():
   RecordingAdapter.instances.clear()
   StubPipeline.calls.clear()
+  StubModularPipeline.calls.clear()
   yield
   RecordingAdapter.instances.clear()
   StubPipeline.calls.clear()
+  StubModularPipeline.calls.clear()
 
 
 @pytest.fixture()
@@ -163,7 +168,13 @@ def quantized_pipeline(tmp_path: Path) -> Path:
   return save_dir
 
 
-def _manifest_dir(root: Path, serialization: str) -> Path:
+def _manifest_dir(
+  root: Path,
+  serialization: str,
+  *,
+  component_name: str = "transformer",
+  fused_adapters: dict[str, str] | None = None,
+) -> Path:
   """Hand-written pipeline manifest for the pure argument-resolution cases."""
 
   path = root / f"checkpoint-{serialization}"
@@ -174,14 +185,16 @@ def _manifest_dir(root: Path, serialization: str) -> Path:
     "pipeline_class": "test:TinyPipeline",
     "source_model": SOURCE_MODEL,
     "components": {
-      "transformer": {
+      component_name: {
         "class": "test:TinyTransformer",
-        "config": "cache_dit_quant/transformer/config.json",
-        "manifest": "cache_dit_quant/transformer/component_manifest.json",
+        "config": f"cache_dit_quant/{component_name}/config.json",
+        "manifest": f"cache_dit_quant/{component_name}/component_manifest.json",
         "serialization": serialization,
       }
     },
   }
+  if fused_adapters is not None:
+    manifest["fused_adapters"] = fused_adapters
   (path / "quant_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
   return path
 
@@ -514,6 +527,7 @@ def test_qwen_turbo_cache_config_honors_explicit_threshold() -> None:
   assert default_config.residual_diff_threshold == 0.24
   assert default_config.max_warmup_steps == 2
 
+
 class _FakeTunerLayer(BaseTunerLayer, nn.Module):
 
   def __init__(self) -> None:
@@ -621,4 +635,85 @@ def test_modular_get_pipe_lora_guards(monkeypatch, pipe_cls, patch_attr, patch_v
     monkeypatch.setattr(pipe_cls, patch_attr, patch_value)
   with pytest.raises(exc_type, match=match):
     _modular_lora_config(pipe_cls).get_pipe(_cli_args())
+
+
+@pytest.mark.parametrize(
+  "component_name, workflow, adapter_name",
+  [
+    ("transformer", "fl2va", "fl2va/adapter.safetensors"),
+    ("transformer_ref", "ref2va", "ref2va/adapter.safetensors"),
+  ],
+)
+def test_modular_get_pipe_skips_lora_when_manifest_records_fused_adapter(
+    tmp_path: Path, monkeypatch, component_name: str, workflow: str, adapter_name: str) -> None:
+  """Pre-quantized checkpoints with matching fused_adapters skip LoRA fusion and run post_init."""
+  from cache_dit.cli.models.pika_h3_flex import _pika_h3_flex_drop_lm_head
+  from cache_dit.quantization import serialization
+
+  checkpoint = _manifest_dir(
+    tmp_path,
+    "torchao",
+    component_name=component_name,
+    fused_adapters={component_name: adapter_name},
+  )
+  monkeypatch.setattr(
+    serialization,
+    "load_quantized_pipeline_components",
+    lambda *args, **kwargs: {component_name: TinyTransformer()},
+  )
+  config = _modular_lora_config(
+    model_name_or_path=str(checkpoint),
+    modular_workflow=workflow,
+    lora_weights_path=str(checkpoint),
+    lora_weights_name=adapter_name,
+    post_init_hook=_pika_h3_flex_drop_lm_head,
+  )
+  pipe = config.get_pipe(_cli_args(model_path=str(checkpoint)))
+  assert [event[0] for event in pipe.events] == ["load_components"]
+  assert pipe.text_encoder.lm_head is None
+
+  non_modular = ModelConfig(
+    task_type=TaskType.T2I,
+    model_name_or_path=str(checkpoint),
+    pipeline_class=StubPipeline,
+    lora_weights_path=str(checkpoint),
+    lora_weights_name=adapter_name,
+  )
+  non_modular.get_pipe(_cli_args(model_path=str(checkpoint)))
+  assert len(StubPipeline.calls) == 1
+
+
+@pytest.mark.parametrize(
+  "fused_adapters, has_contract_lora, lora_weights_name, cli_lora_path",
+  [
+    (None, True, "fl2va/adapter.safetensors", None),
+    ({
+      "transformer": "other/adapter.safetensors"
+    }, True, "fl2va/adapter.safetensors", None),
+    ({
+      "transformer_ref": "fl2va/adapter.safetensors"
+    }, True, "fl2va/adapter.safetensors", None),
+    ({}, True, None, None),
+    ({
+      "transformer": "fl2va/adapter.safetensors"
+    }, True, "fl2va/adapter.safetensors", "/tmp/extra.safetensors"),
+    ({
+      "transformer": "fl2va/adapter.safetensors"
+    }, False, None, "/tmp/extra.safetensors"),
+  ],
+)
+def test_modular_get_pipe_rejects_unfused_or_cli_lora_on_quantized_checkpoint(
+    tmp_path: Path, fused_adapters: dict[str, str] | None, has_contract_lora: bool,
+    lora_weights_name: str | None, cli_lora_path: str | None) -> None:
+  """Quantized checkpoints fail fast on missing/mismatched fused_adapters or any --lora-path."""
+  checkpoint = _manifest_dir(tmp_path, "torchao", fused_adapters=fused_adapters)
+  config = _modular_lora_config(
+    StubModularPipeline,
+    model_name_or_path=str(checkpoint),
+    lora_weights_path=str(checkpoint) if has_contract_lora else None,
+    lora_weights_name=lora_weights_name,
+  )
+  with pytest.raises(ValueError, match="LoRA fusion into a pre-quantized checkpoint"):
+    config.get_pipe(_cli_args(model_path=str(checkpoint), lora_path=cli_lora_path))
+  assert StubModularPipeline.calls == []
 
