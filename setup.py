@@ -96,6 +96,10 @@ def _is_supported_cuda_sm_target(sm: str) -> bool:
   return capability >= 89 and capability != 90
 
 
+def _include_fp8_overlap(sm_targets: list[str] | tuple[str, ...]) -> bool:
+  return "120a" in sm_targets
+
+
 def _env_flag(name: str) -> bool:
   return os.getenv(name, "0").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -333,6 +337,17 @@ def _required_fp8_sources() -> list[str]:
   ]
 
 
+def _required_overlap_sources() -> list[str]:
+  return [
+    "csrc/kernels/overlap/overlap.cpp",
+    "csrc/kernels/overlap/gemm_bf16_lt.cpp",
+    "csrc/kernels/overlap/comm_tp2_ce.cu",
+    "csrc/kernels/overlap/comm_tp4_ce.cu",
+    "csrc/kernels/overlap/comm_flashinfer.cu",
+    "csrc/kernels/overlap/gemm_unit_e4m3.cu",
+  ]
+
+
 def _required_fp4_sources() -> list[str]:
   return [
     "csrc/kernels/fp4/fp4.cpp",
@@ -405,7 +420,7 @@ def _missing_models_sources() -> list[str]:
   ]
 
 
-def _required_cuda_sources() -> list[str]:
+def _required_cuda_sources(*, include_fp8_overlap: bool = True) -> list[str]:
   """Return every translation unit linked into `cache_dit._C_ops`.
 
   The per-family lists stay separate because `tests/kernels/test_svdquant_source_manifest.py`
@@ -419,6 +434,7 @@ def _required_cuda_sources() -> list[str]:
     "csrc/kernels/ops.cpp",
     *_required_svdquant_sources(),
     *_required_fp8_sources(),
+    *(_required_overlap_sources() if include_fp8_overlap else []),
     *_required_fp4_sources(),
     *_required_ulysses_sources(),
     *_required_attn_sources(),
@@ -679,24 +695,36 @@ def _get_cuda_extension():
   for sm_target in sm_targets:
     nvcc_flags += ["-gencode", f"arch=compute_{sm_target},code=sm_{sm_target}"]
 
+  include_fp8_overlap = _include_fp8_overlap(sm_targets)
+
+  # FlashInfer PCIe IPC ABI pinned at 26075a1331ff91530706567b59389c23cc143648.
+  flashinfer_include = ROOT_DIR / "csrc" / "third_party" / "flashinfer" / "include"
+  depends = [
+    str(path) for path in (ROOT_DIR / "csrc" / "kernels").rglob("*")
+    if path.suffix in {".h", ".cuh"}
+  ]
+  include_dirs = [
+    str(ROOT_DIR / "csrc" / "kernels"),
+    str(ROOT_DIR / "csrc" / "kernels" / "svdq"),
+    str(ROOT_DIR / "csrc" / "kernels" / "fp8"),
+    str(ROOT_DIR / "csrc" / "kernels" / "overlap"),
+    str(ROOT_DIR / "csrc" / "kernels" / "fp4"),
+    str(ROOT_DIR / "csrc" / "kernels" / "ulysses"),
+    str(ROOT_DIR / "csrc" / "kernels" / "attn"),
+    str(ROOT_DIR / "csrc" / "kernels" / "models"),
+    str(ROOT_DIR / "csrc" / "third_party" / "spdlog" / "include"),
+    _get_cutlass_include_dir(),
+  ]
+  if include_fp8_overlap:
+    depends.append(str(flashinfer_include / "flashinfer/comm/pcie_ipc_all_reduce.cuh"))
+    include_dirs.append(str(flashinfer_include))
+
   extension = CUDAExtension(
     name="cache_dit._C_ops",
-    sources=_required_cuda_sources(),
-    depends=[
-      str(path) for path in (ROOT_DIR / "csrc" / "kernels").rglob("*")
-      if path.suffix in {".h", ".cuh"}
-    ],
-    include_dirs=[
-      str(ROOT_DIR / "csrc" / "kernels"),
-      str(ROOT_DIR / "csrc" / "kernels" / "svdq"),
-      str(ROOT_DIR / "csrc" / "kernels" / "fp8"),
-      str(ROOT_DIR / "csrc" / "kernels" / "fp4"),
-      str(ROOT_DIR / "csrc" / "kernels" / "ulysses"),
-      str(ROOT_DIR / "csrc" / "kernels" / "attn"),
-      str(ROOT_DIR / "csrc" / "kernels" / "models"),
-      str(ROOT_DIR / "csrc" / "third_party" / "spdlog" / "include"),
-      _get_cutlass_include_dir(),
-    ],
+    sources=_required_cuda_sources(include_fp8_overlap=include_fp8_overlap),
+    define_macros=[("CACHE_DIT_FP8_OVERLAP", "1")] if include_fp8_overlap else [],
+    depends=depends,
+    include_dirs=include_dirs,
     extra_compile_args={
       "gcc": gcc_flags,
       "msvc": msvc_flags,
@@ -766,6 +794,10 @@ setup(
   package_dir={"": "src"},
   packages=find_packages(where="src"),
   include_package_data=True,
+  data_files=[("share/cache-dit/flashinfer",
+               ["csrc/third_party/flashinfer/LICENSE", "csrc/third_party/flashinfer/NOTICE"])]
+  if any(("CACHE_DIT_FP8_OVERLAP", "1") in getattr(ext, "define_macros", [])
+         for ext in EXT_MODULES) else [],
   python_requires=">=3.11",
   ext_modules=EXT_MODULES,
   cmdclass=_get_cmdclass(),
