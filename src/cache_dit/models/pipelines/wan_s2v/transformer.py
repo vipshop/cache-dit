@@ -570,6 +570,7 @@ class FramePackMotioner(nn.Module):
     ]]
 
     grid_sizes = grid_sizes + grid_sizes_2x + grid_sizes_4x
+    grid_sizes = [[v.expand(motion_lat.shape[0], -1) for v in group] for group in grid_sizes]
 
     motion_rope_emb = self.rope(
       motion_lat.detach().view(
