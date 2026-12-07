@@ -19,24 +19,25 @@ from cache_dit.quantization.converter import _get_args as get_convert_args
 
 
 def _config(**kwargs):
-  return QuantizeConfig(backend="mindiesd", quant_type="w8a8_dynamic", **kwargs)
+  return QuantizeConfig(backend="mindiesd", quant_type="w8a8_npu", **kwargs)
 
 
-def _args(text="w8a8_dynamic,mindiesd", **kwargs):
+def _args(text="w8a8_npu", **kwargs):
   return Namespace(quantize_params=parse_quantize_params(text), svdq_params=None, **kwargs)
 
 
 def test_explicit_backend_and_type():
-  args = _args("quant_type=w8a8_dynamic,backend=mindiesd,exclude_layers=keep")
+  args = _args("quant_type=w8a8_npu,backend=mindiesd,exclude_layers=keep")
   _resolve_cli_quantization(args)
   config = build_quantize_config(args)
   assert config.backend == QuantizeBackend.MINDIESD
-  assert config.quant_type == "w8a8_dynamic"
+  assert config.quant_type == "w8a8_npu"
   assert {"modulation", "keep"} <= set(config.exclude_layers)
 
-  with pytest.raises(ValueError, match="requires backend='mindiesd'"):
-    QuantizeConfig(quant_type="w8a8_dynamic")
-  with pytest.raises(ValueError, match="requires quant_type='w8a8_dynamic'"):
+  for backend in ("torchao", "cache_dit"):
+    with pytest.raises(ValueError, match="requires backend='auto' or backend='mindiesd'"):
+      QuantizeConfig(quant_type="w8a8_npu", backend=backend)
+  with pytest.raises(ValueError, match="requires quant_type='w8a8_npu'"):
     QuantizeConfig(backend="mindiesd")
   with pytest.raises(ValueError, match="serialization"):
     _config(serialize_to="unused")
@@ -59,7 +60,7 @@ def test_explicit_backend_and_type():
     "offload_type": "cpu_offload"
   }, "offload"),
   ({
-    "text": "w8a8_dynamic,mindiesd,text:float8_wo"
+    "text": "w8a8_npu,text:float8_wo"
   }, "Transformer quantization only"),
 ])
 def test_cli_rejects_unsupported_combinations(options, error):
@@ -84,13 +85,21 @@ def test_runtime_checks_optional_dependency(monkeypatch):
 def test_backend_probe_handles_unavailable_adapter(monkeypatch):
   """Treat a missing optional adapter as unsupported."""
   monkeypatch.setitem(sys.modules, mindiesd.__name__, None)
-  assert not QuantizeBackend.is_supported(QuantizeBackend.MINDIESD, "w8a8_dynamic")
+  assert not QuantizeBackend.is_supported(QuantizeBackend.MINDIESD, "w8a8_npu")
 
 
-@pytest.mark.parametrize("backend", ["mindie_sd", "mindie-sd"])
-def test_cli_backend_aliases_keep_runtime_and_conversion_guards(monkeypatch, capsys, backend):
-  """Normalize aliases before carrying out either CLI's backend check."""
-  config = f"quant_type=w8a8_dynamic,backend={backend}"
+@pytest.mark.parametrize("config", [
+  "w8a8_npu",
+  "quant_type=w8a8_npu,backend=auto",
+  "quant_type=w8a8_npu,backend=mindie_sd",
+  "quant_type=w8a8_npu,backend=mindie-sd",
+])
+def test_cli_backend_resolution_keeps_runtime_and_conversion_guards(monkeypatch, capsys, config):
+  """Resolve the default and explicit backends before either CLI's backend check."""
+  args = _args(config)
+  _resolve_cli_quantization(args)
+  assert build_quantize_config(args).backend == QuantizeBackend.MINDIESD
+
   check_runtime = Mock(side_effect=RuntimeError("runtime unavailable"))
   get_model = Mock()
   monkeypatch.setattr(mindiesd, "require_mindiesd_runtime", check_runtime)
@@ -152,7 +161,8 @@ def test_dispatch_preserves_regional_and_exclusion_semantics(monkeypatch):
   monkeypatch.setattr(
     mindiesd, "require_mindiesd_runtime", lambda:
     (torch.device("cpu"), fake_quantize, SimpleNamespace, "W8A8_DYNAMIC", "W16A16"))
-  config = _config(exclude_layers=["mod", "extra"])
+  config = QuantizeConfig(quant_type="w8a8_npu", exclude_layers=["mod", "extra"])
+  assert config.backend == QuantizeBackend.MINDIESD
   assert quantize(model, config) is model
   assert model._is_quantized
   assert model.block.proj.weight.dtype == torch.int8

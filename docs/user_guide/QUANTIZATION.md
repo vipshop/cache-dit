@@ -14,7 +14,7 @@ Quantization is a powerful technique to reduce the memory footprint and computat
 |<span style="color:#c77dff;">float8_weight_only</span>|quantize <span style="color:green;">only weights</span> to float8, keep activations in full precision|<span style="color:#c77dff;">>=sm89</span>, Ada, Hopper or newer|
 |<span style="color:#c77dff;">int8_per_row</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with rowwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |<span style="color:#c77dff;">int8_per_tensor</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with tensorwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
-|`w8a8_dynamic`|MindIE-SD online INT8 for BF16 Transformer Linear layers. Weights are quantized at startup and activations per token during inference.|Single Ascend NPU with MindIE-SD|
+|`w8a8_npu`|MindIE-SD online INT8 for BF16 Transformer Linear layers. Weights are quantized at startup and activations per token during inference.|Single Ascend NPU with MindIE-SD|
 |<span style="color:#c77dff;">int8_weight_only</span>|quantize <span style="color:green;">only weights</span> to int8, keep activations in full precision|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |<span style="color:#c77dff;">int4_weight_only</span>|quantize <span style="color:green;">only weights</span> to int4, keep activations in full precision|<span style="color:#c77dff;">>=sm90</span>, Hopper or newer, TMA required|
 |<span style="color:#c77dff;">nvfp4</span>|Dynamic activation and NVFP4 weight quantization. Available through TorchAO or cache-dit's native backend.|TorchAO: <span style="color:#c77dff;">>=sm100</span>; cache-dit: <span style="color:#c77dff;">>=sm120</span>|
@@ -607,11 +607,13 @@ installation must expose `OnlineQuantConfig` with `W8A8_DYNAMIC` and `W16A16`.
 
 ```bash
 python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
-  --quantize-config 'quant_type=w8a8_dynamic,backend=mindiesd'
+  --quantize-config w8a8_npu
 ```
 
-MindIE-SD converts eligible BF16 weights to INT8 during pipeline initialization. Each quantized
-Linear computes per-token activation scales and runs an INT8 matrix multiplication with BF16 output.
+With `w8a8_npu`, the default backend is MindIE-SD. You can also specify `backend=mindiesd`
+explicitly. MindIE-SD converts eligible BF16 weights to INT8 during pipeline initialization.
+Each quantized Linear computes per-token activation scales and runs an INT8 matrix multiplication
+with BF16 output.
 By default, Cache-DiT limits conversion to the Transformer's declared repeated blocks when available.
 Layers outside selected repeated blocks retain their floating-point weights. Without declared
 repeated blocks, all eligible Transformer Linear layers are considered. Add custom name substrings
@@ -634,7 +636,7 @@ paired results, and sample images.
 For a single-prompt run of the selective configuration on Anima:
 
 ```bash
-quant='quant_type=w8a8_dynamic,backend=mindiesd'
+quant='w8a8_npu'
 keep='.norm1.linear_+.norm2.linear_+.norm3.linear_+.attn2.to_k+.attn2.to_v'
 python3 -m cache_dit.generate anima --model-path /PATH/TO/ANIMA \
   --sampling-config H=1024,W=1024,steps=30,seed=1729 \
@@ -648,7 +650,7 @@ both runs, and compare the generated images as well as latency and memory.
 Use `generate` with one denoising Transformer on a single Ascend device in eager mode. This backend
 currently supports online Transformer quantization. Serving, checkpoint conversion and reload,
 sharding, Transformer compilation, and CPU offload are unsupported. The module-level API is
-`cache_dit.quantize(transformer, QuantizeConfig(backend="mindiesd", quant_type="w8a8_dynamic"))`.
+`cache_dit.quantize(transformer, QuantizeConfig(quant_type="w8a8_npu"))`.
 It accepts weights initially on CPU or the active NPU and returns the Transformer on that NPU.
 Conversion updates the Transformer in place. If conversion fails, reload the original weights
 before retrying.

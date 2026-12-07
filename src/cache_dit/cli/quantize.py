@@ -176,8 +176,9 @@ def _resolve_cli_quantization(args) -> None:
   args.svdq_kwargs = kwargs
 
   backend = _resolve_cli_quantize_backend(args)
-  if backend == QuantizeBackend.MINDIESD or args.quantize_type == "w8a8_dynamic":
-    build_quantize_config(args)
+  if backend == QuantizeBackend.MINDIESD or args.quantize_type == "w8a8_npu":
+    # Use the resolved backend for generate preflight and the converter guard.
+    fields["backend"] = build_quantize_config(args).backend.value.lower()
     if getattr(args, "executor", None) is not None:
       raise ValueError("MindIE-SD W8A8 is supported by generate only.")
     if (any(
