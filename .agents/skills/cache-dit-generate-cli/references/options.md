@@ -335,6 +335,7 @@ cache-dit-serve [task] [model] [generate options] [server options]
 | `--max-image-mb` | `20` | Upload size limit per image |
 | `--public-url` | Request base URL | URL prefix behind a reverse proxy |
 | `--executor {ray}` | `ray` | Execution backend; only Ray is supported |
+| `--ray-device {cuda,npu}` | `cuda` | Ray worker accelerator. `npu` enables single-worker Ascend text-to-image serving. |
 | `--ray-address` | None | Existing Ray cluster address |
 | `--ray-runtime-env` | None | JSON object forwarded to `ray.init` |
 | `--ray-transfer-backend` | `auto` | `auto`, `save_pretrained`, `from_pretrained`, `object_store` |
@@ -358,6 +359,12 @@ Single-GPU serving uses one Ray actor through `ray_allow_single_worker=True`; mu
 per rank. Component compile settings map to `ray_compile_*`, worker-local text-encoder quantization and
 offload settings map to serializable `ray_*` fields, and component names map to
 `extra_parallel_modules`; the driver never serializes component modules into the config.
+
+For `--ray-device npu`, use a BF16 text-to-image model on one Ray worker and at least one
+warmup (`--warmup 1`). Quantization, pre-quantized checkpoints, and parallel execution are
+rejected. Set `ASCEND_RT_VISIBLE_DEVICES` before starting Ray on the node hosting the worker.
+The worker binds its assigned card as local `npu:0` and defaults to CPU random generators.
+See [the Ascend recipe](../SKILL.md#34-ascend-单-npu-文生图) for the launch and HTTP requests.
 
 Serve rejects CUDA Graph, full graph, transformer/text/controlnet dynamic compile, max-autotune,
 disabling regional compile, device-map, and profiler/memory tracking. VAE tiling/slicing cannot be

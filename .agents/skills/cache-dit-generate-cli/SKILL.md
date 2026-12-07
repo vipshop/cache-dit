@@ -1,7 +1,7 @@
 ---
 name: cache-dit-generate-cli
-description: "Use when running, composing or debugging any Cache-DiT CLI: `cache_dit.generate` / `cache-dit-generate`, the OpenAI-compatible `cache_dit.serve` / `cache-dit-serve` server, or `cache-dit-convert` quantized-pipeline conversion. Covers model/example selection, cache and calibrators, TorchAO/native FP8/NVFP4/SVDQuant quantization, attention backends, parallel degrees, CPU/AdaLN offload, torch.compile, sampling, serving endpoints and conversion artifacts. 触发词：generate CLI、serve CLI、convert CLI、命令行推理、服务启动、模型转换、--sampling-config、--compile-config、FLUX e2e、多卡推理。"
-argument-hint: "说明要用的命令（generate/serve/convert）、模型或 example、GPU 数、显存预算和目标（速度、显存、精度、多卡、量化、服务、转换）。"
+description: "Use when running, composing or debugging any Cache-DiT CLI: `cache_dit.generate` / `cache-dit-generate`, the OpenAI-compatible `cache_dit.serve` / `cache-dit-serve` server, or `cache-dit-convert` quantized-pipeline conversion. Covers model/example selection, cache and calibrators, TorchAO/native FP8/NVFP4/SVDQuant quantization, attention backends, parallel degrees, CPU/AdaLN offload, torch.compile, sampling, serving endpoints, single-NPU Ascend serving (`--ray-device npu`) and conversion artifacts. 触发词：generate CLI、serve CLI、convert CLI、命令行推理、服务启动、Ascend 单 NPU 文生图、模型转换、--sampling-config、--compile-config、FLUX e2e、多卡推理。"
+argument-hint: "说明要用的命令（generate/serve/convert）、模型或 example、GPU 数或单 NPU 服务、显存预算和目标（速度、显存、精度、多卡、量化、服务、转换）。"
 user-invocable: true
 ---
 
@@ -100,6 +100,7 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 | `--max-image-mb` | `20` | 单图上传上限 |
 | `--public-url` | 请求 base URL | 反向代理后的外部 URL 前缀 |
 | `--executor {ray}` | `ray` | 执行后端；当前只支持 Ray |
+| `--ray-device {cuda,npu}` | `cuda` | Ray worker 使用的设备；`npu` 用于单卡 Ascend 文生图 |
 | `--ray-address` | None | 已有 Ray 集群地址 |
 | `--ray-runtime-env` | None | 传给 `ray.init` 的 JSON |
 | `--ray-transfer-backend` | `auto` | `auto`、`save_pretrained`、`from_pretrained`、`object_store` |
@@ -121,6 +122,27 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 - 支持组件并行与组件 compile、generic/diffusers offload、worker 内主 TE 量化、VAE tiling/slicing、SVDQ few-shot、AdaLN host/online。
 - 组件 modifier 必须配 >1 的并行轴；VAE tiling/slicing 不可与 VAE-P 组合；AdaLN 不可与 SVDQ few-shot layerwise offload 组合。
 - 启动即拒绝：CUDA Graph、full graph、transformer/text/controlnet 的 dynamic compile、max-autotune、关闭 regional compile、device-map、profiler/memory tracking。详细限制见 `docs/user_guide/SERVING.md`。
+
+### 3.4 Ascend 单 NPU 文生图
+
+按 `docs/user_guide/ASCEND_NPU.md` 准备 CANN 和匹配的 PyTorch / `torch_npu`，安装 `cache-dit[serving]`，并使用支持 Ascend NPU 的 Ray。使用 BF16 文生图模型，省略 `--quantize-config` 和 `--parallel-config`，至少预热一次。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve /path/to/FLUX.1-dev \
+  --ray-device npu --served-model-name flux --warmup 1 \
+  --sampling-config 'H=512,W=512,steps=4' --port 8000
+```
+
+在 Ray 启动前设置 `ASCEND_RT_VISIBLE_DEVICES`。使用 `--ray-address` 时，在承载 worker 的 Ray 节点上设置，按该节点的 CANN 可见编号选卡。Ray 分配一张 NPU，worker 绑定本地 `npu:0`，默认使用 CPU 随机数生成器。
+
+预热完成、HTTP 开始监听后，检查 `/health` 并发送文生图请求。接口返回 JSON，`data[0].b64_json` 包含 Base64 编码的 PNG：
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"flux","prompt":"a cat","size":"512x512","seed":0,"output_format":"png"}'
+```
 
 ## 4. `cache-dit-convert`：完整量化 pipeline 转换
 
