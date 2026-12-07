@@ -313,7 +313,12 @@ def __patch_transformer_forward__(
     if modulation_mask is not None:
       modulation_mask, mask_pad = _cp_shard(modulation_mask, cp_rank, cp_size, dim=0)
       assert mask_pad == cp_pad
-    cp_meta = (_cp_comm(self), cp_pad, cp_size)
+    head_groups = 0
+    if getattr(cp_config, "ulysses_head_chunk", False):
+      head_groups = int(getattr(cp_config, "ulysses_head_chunk_groups", 0) or 0)
+    comm = _cp_comm(self)
+    cp_meta = ((comm, cp_pad, cp_size, cp_config, head_groups) if head_groups > 1 else
+               (comm, cp_pad, cp_size))
 
   # Iterate the attribute, not the captured list: cache-dit swaps `transformer_blocks`
   # for the cached wrapper and the wrapper drives the real blocks internally.

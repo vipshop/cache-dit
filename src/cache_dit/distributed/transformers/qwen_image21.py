@@ -24,12 +24,218 @@ from .register import (
   TensorParallelismPlannerRegister,
 )
 from ..config import ParallelismConfig
+from ..communicate.head_chunk import _All2AllHeadChunkComm
+from ..communicate.primitives import _ensure_ordered_collective_effects
 from ...attention import _dispatch_attention_fn
 from ...logger import init_logger
 
 logger = init_logger(__name__)
 
 _ATTN_PROCESSOR_PATCHED = False
+
+
+def _qwen21_attention_dispatch(
+  query: torch.Tensor,
+  key: torch.Tensor,
+  value: torch.Tensor,
+  attention_mask,
+  segments: list,
+  key_valid: torch.Tensor,
+  backend,
+) -> torch.Tensor:
+  """Run the Qwen-Image 2.1 attention dispatch on already-gathered tensors.
+
+  Shared by the standard Ulysses path and the head-chunk path so the block-causal segments and the
+  padding mask keep one implementation. Every call opts out with ``parallel_config=None`` because
+  communication is explicit in the caller.
+
+  :param query: Query shaped ``(B, S_GLOBAL, H_LOCAL, D)``.
+  :param key: Key shaped like query, including any prefix KV.
+  :param value: Value shaped like key.
+  :param attention_mask: Optional dense target mask of the cached path.
+  :param segments: Optional block-causal segment list for the prefill path.
+  :param key_valid: Optional key padding mask.
+  :param backend: Attention backend for the dense target path; segment dispatches use the default.
+  :returns: Attention output shaped ``(B, S, H_LOCAL, D)``.
+  """
+  if segments is None:
+    return _dispatch_attention_fn(
+      query,
+      key,
+      value,
+      attn_mask=attention_mask,
+      dropout_p=0.0,
+      backend=backend,
+      parallel_config=None,
+    )
+  prefix_len = segments[-1][1] if segments else 0
+  outputs = []
+  for start, end, is_text in segments:
+    seg_mask = None
+    if is_text:
+      seg_len = end - start
+      seg_mask = torch.cat(
+        [
+          torch.ones(seg_len, start, dtype=torch.bool, device=query.device),
+          torch.tril(torch.ones(seg_len, seg_len, dtype=torch.bool, device=query.device)),
+        ],
+        dim=1,
+      )[None, None]
+    if key_valid is not None:
+      seg_key_valid = key_valid[:, None, None, :end]
+      seg_mask = seg_key_valid if seg_mask is None else (seg_mask & seg_key_valid)
+    outputs.append(
+      _dispatch_attention_fn(
+        query[:, start:end],
+        key[:, :end],
+        value[:, :end],
+        attn_mask=seg_mask,
+        dropout_p=0.0,
+        backend=None,
+        parallel_config=None,
+      ))
+  outputs.append(
+    _dispatch_attention_fn(
+      query[:, prefix_len:],
+      key,
+      value,
+      attn_mask=None if key_valid is None else key_valid[:, None, None, :],
+      dropout_p=0.0,
+      backend=None,
+      parallel_config=None,
+    ))
+  return torch.cat(outputs, dim=1)
+
+
+def _reject_head_chunk_capture() -> None:
+  """Reject CUDA Graph capture, which the head-chunk schedule cannot express.
+
+  :raises RuntimeError: When the caller captures a CUDA graph.
+  """
+  if torch.cuda.is_available(
+  ) and not torch.compiler.is_compiling() and torch.cuda.is_current_stream_capturing():
+    raise RuntimeError("Qwen-Image 2.1 ulysses_head_chunk does not support CUDA Graph capture.")
+
+
+# Qwen-Image 2.1 cannot use the generic `UlyssesAttentionHeadChunk` template: its processor drives
+# QKVO communication directly and its prefill needs block-causal segments, so the head chunks are
+# scheduled here by hand on top of `_All2AllHeadChunkComm`. The group count must be explicit:
+# `ulysses_head_chunk_groups=0` (auto) is rejected because the prefill and cached steps can resolve
+# different groups while the prefix KV head layout must stay fixed. CP2/CP4 only, CP+TP rejected,
+# and mutually exclusive with `ulysses_async`. Measured on CP2 with a 2-step distilled student,
+# G2 + quantized communication did not beat async Ulysses (0.589s vs 0.443s denoise). The whole QKVO
+# round is eager (`torch.compiler.disable`), so Inductor cannot fuse the head-chunk pack with the
+# projections; that is part of why this path stays slower than the async patch. Correctness is
+# covered by the tiny parity test (bit-exact).
+@torch.compiler.disable
+def _qwen21_head_chunk_attention(
+  processor,
+  attn: "torch.nn.Module",
+  hidden_states: torch.Tensor,
+  attention_mask,
+  rotary_emb,
+  layer_cache,
+  kv_cache_mode: str,
+  cache_write_slice: slice,
+  segments: list,
+  key_valid,
+  cp_pad: int,
+  cp_size: int,
+  cp_config,
+  head_groups: int,
+) -> torch.Tensor:
+  """Run one head-chunked QKVO round for Qwen-Image 2.1.
+
+  Every QKV collective is posted before the first wait, then each head group is consumed in order
+  (attention, output post). The block-causal segments and prefix KV use the same helper as the
+  standard path, so head chunk only changes the communication schedule.
+
+  :param processor: ``QwenImage21AttnProcessor`` instance (backend and output projection).
+  :param attn: Attention module that owns ``to_out``.
+  :param hidden_states: Modulated block input, ``(B, S_LOCAL, H_GLOBAL, D)`` after projection.
+  :param attention_mask: Dense target mask of the cached path.
+  :param rotary_emb: Rotary embedding of this step.
+  :param layer_cache: Prefix KV cache of this layer, or None.
+  :param kv_cache_mode: ``extract``, ``cached`` or None.
+  :param cache_write_slice: Prefix positions to store on extraction.
+  :param segments: Block-causal segments of the prefill path.
+  :param key_valid: Optional key padding mask.
+  :param cp_pad: Padding appended to the global sequence.
+  :param cp_size: Ulysses degree.
+  :param cp_config: Runtime CP config carrying the Ulysses mesh and quant options.
+  :param head_groups: Number of head groups; must be >= 2.
+  :returns: Attention output shaped ``(B, S_LOCAL, inner_dim)``.
+  """
+  _reject_head_chunk_capture()
+  _ensure_ordered_collective_effects()
+  query, key, value, _ = _qwenimage21_prepare_qkv(attn, hidden_states, rotary_emb, None, None, None)
+  local_heads = query.shape[2]
+  if local_heads % cp_size != 0:
+    raise NotImplementedError(
+      f"Qwen-Image 2.1 CP requires the local attention head count after TP ({local_heads}) "
+      f"to be divisible by ulysses_size ({cp_size}).")
+  divisor = cp_size * head_groups
+  if local_heads % divisor != 0:
+    raise ValueError(
+      f"ulysses_head_chunk_groups={head_groups} must divide the local head count after Ulysses "
+      f"({local_heads // cp_size}).")
+  head_chunk = local_heads // divisor
+  comm = _All2AllHeadChunkComm(cp_config, head_groups=head_groups)
+  if comm.quantized and query.dtype is not torch.bfloat16:
+    # RoPE under autocast can leave Q/K in fp32; the FP4/FP6/FP8 head-chunk quantizer only
+    # accepts bf16. This cast is confined to the quantized arm, matching the vomni async FP8 arm.
+    query = query.to(torch.bfloat16)
+    key = key.to(torch.bfloat16)
+    value = value.to(torch.bfloat16)
+  cached = None
+  if layer_cache is not None and kv_cache_mode == "cached":
+    cached = layer_cache.get()
+    stored_groups = getattr(layer_cache, "head_chunk_groups", None)
+    stored_chunk = getattr(layer_cache, "head_chunk_size", None)
+    if stored_groups != head_groups or stored_chunk != head_chunk:
+      raise RuntimeError("Prefix KV cache was extracted with a different head-chunk layout "
+                         f"(stored groups={stored_groups}, chunk={stored_chunk}; "
+                         f"requested groups={head_groups}, chunk={head_chunk}).")
+  handles = comm.send_qkv(query, key, value)
+  store_k, store_v = [], []
+  for chunk_id, handle in enumerate(handles):
+    q_chunk, k_chunk, v_chunk = handle.wait()
+    seq_len = q_chunk.shape[1] - cp_pad
+    q_chunk = q_chunk[:, :seq_len]
+    k_chunk = k_chunk[:, :seq_len]
+    v_chunk = v_chunk[:, :seq_len]
+    if layer_cache is not None:
+      if kv_cache_mode == "extract" and cache_write_slice is not None:
+        store_k.append(k_chunk[:, cache_write_slice])
+        store_v.append(v_chunk[:, cache_write_slice])
+      elif kv_cache_mode == "cached":
+        head_slice = slice(chunk_id * head_chunk, (chunk_id + 1) * head_chunk)
+        k_chunk = torch.cat([cached[0][:, :, head_slice], k_chunk], dim=1)
+        v_chunk = torch.cat([cached[1][:, :, head_slice], v_chunk], dim=1)
+    out = _qwen21_attention_dispatch(
+      q_chunk,
+      k_chunk,
+      v_chunk,
+      attention_mask,
+      segments,
+      key_valid,
+      processor._attention_backend,
+    )
+    out = out.type_as(q_chunk)
+    if cp_pad:
+      pad_shape = list(out.shape)
+      pad_shape[1] = cp_pad
+      out = torch.cat([out, out.new_zeros(pad_shape)], dim=1)
+    comm.send_o(chunk_id, out)
+  if store_k:
+    assert len(store_k) == head_groups
+    layer_cache.store(torch.cat(store_k, dim=2), torch.cat(store_v, dim=2))
+    layer_cache.head_chunk_groups = head_groups
+    layer_cache.head_chunk_size = head_chunk
+  hidden_states = comm.wait_o()
+  hidden_states = hidden_states.flatten(2, 3).type_as(query)
+  hidden_states = attn.to_out[0](hidden_states)
+  return attn.to_out[1](hidden_states)
 
 
 def _patch_attn_processor_for_cp() -> None:
@@ -40,7 +246,8 @@ def _patch_attn_processor_for_cp() -> None:
   their original global indices. The output all-to-all restores the block's local sequence layout.
 
   Every dispatch opts out with `parallel_config=None` because communication is explicit here.
-  `cp_meta` contains `(communicator, global_sequence_padding, ulysses_degree)`.
+  `cp_meta` is `(communicator, global_sequence_padding, ulysses_degree)` for the standard path and
+  carries two extra fields `(cp_config, head_groups)` when context parallelism runs head chunk.
   """
 
   global _ATTN_PROCESSOR_PATCHED
@@ -76,7 +283,31 @@ def _patch_attn_processor_for_cp() -> None:
         key_valid=key_valid,
       )
 
-    comm, cp_pad, cp_size = cp_meta
+    comm, cp_pad, cp_size = cp_meta[:3]
+    head_groups = int(cp_meta[4]) if len(cp_meta) >= 5 else 0
+    if head_groups > 1:
+      if torch.compiler.is_compiling():
+        import torch._inductor.config as inductor_config
+        if inductor_config.triton.cudagraphs:
+          raise RuntimeError(
+            "Qwen-Image 2.1 ulysses_head_chunk does not support CUDA Graph capture; "
+            "compile with cudagraphs disabled.")
+      return _qwen21_head_chunk_attention(
+        self,
+        attn,
+        hidden_states,
+        attention_mask,
+        rotary_emb,
+        layer_cache,
+        kv_cache_mode,
+        cache_write_slice,
+        segments,
+        key_valid,
+        cp_pad,
+        cp_size,
+        cp_meta[3],
+        head_groups,
+      )
     query, key, value, _ = _qwenimage21_prepare_qkv(attn, hidden_states, rotary_emb, None, None,
                                                     None)
     local_heads = query.shape[2]
@@ -104,58 +335,24 @@ def _patch_attn_processor_for_cp() -> None:
       if kv_cache_mode == "extract" and cache_write_slice is not None:
         layer_cache.store(key[:, cache_write_slice].clone(), value[:, cache_write_slice].clone())
       elif kv_cache_mode == "cached":
+        if getattr(layer_cache, "head_chunk_groups", None):
+          raise RuntimeError(
+            "Prefix KV cache was produced by the head-chunk path and is stored in a "
+            "partition-major head layout; enable ulysses_head_chunk for this run or "
+            "rebuild the cache with standard Ulysses.")
         cached_k, cached_v = layer_cache.get()
         key = torch.cat([cached_k, key], dim=1)
         value = torch.cat([cached_v, value], dim=1)
 
-    if segments is None:
-      hidden_states = _dispatch_attention_fn(
-        query,
-        key,
-        value,
-        attn_mask=attention_mask,
-        dropout_p=0.0,
-        backend=self._attention_backend,
-        parallel_config=None,
-      )
-    else:
-      prefix_len = segments[-1][1] if segments else 0
-      outputs = []
-      for start, end, is_text in segments:
-        seg_mask = None
-        if is_text:
-          seg_len = end - start
-          seg_mask = torch.cat(
-            [
-              torch.ones(seg_len, start, dtype=torch.bool, device=query.device),
-              torch.tril(torch.ones(seg_len, seg_len, dtype=torch.bool, device=query.device)),
-            ],
-            dim=1,
-          )[None, None]
-        if key_valid is not None:
-          seg_key_valid = key_valid[:, None, None, :end]
-          seg_mask = seg_key_valid if seg_mask is None else (seg_mask & seg_key_valid)
-        outputs.append(
-          _dispatch_attention_fn(
-            query[:, start:end],
-            key[:, :end],
-            value[:, :end],
-            attn_mask=seg_mask,
-            dropout_p=0.0,
-            backend=None,
-            parallel_config=None,
-          ))
-      outputs.append(
-        _dispatch_attention_fn(
-          query[:, prefix_len:],
-          key,
-          value,
-          attn_mask=None if key_valid is None else key_valid[:, None, None, :],
-          dropout_p=0.0,
-          backend=None,
-          parallel_config=None,
-        ))
-      hidden_states = torch.cat(outputs, dim=1)
+    hidden_states = _qwen21_attention_dispatch(
+      query,
+      key,
+      value,
+      attention_mask,
+      segments,
+      key_valid,
+      self._attention_backend,
+    )
 
     if cp_pad:
       pad_shape = list(hidden_states.shape)
@@ -209,9 +406,25 @@ class QwenImage21ContextParallelismPlanner(ContextParallelismPlanner):
         "ulysses_anything is not supported for Qwen-Image 2.1: use the standard padded Ulysses "
         "path with `--parallel-config ulysses=N` instead.")
     if parallelism_config.ulysses_head_chunk:
-      raise NotImplementedError(
-        "ulysses_head_chunk is not supported for Qwen-Image 2.1: its custom attention processor "
-        "drives `_All2AllComm` directly instead of the templated CP dispatcher.")
+      groups = int(getattr(parallelism_config, "ulysses_head_chunk_groups", 0) or 0)
+      if groups == 0:
+        raise ValueError(
+          "Qwen-Image 2.1 head chunk requires an explicit ulysses_head_chunk_groups (1..4). "
+          "Auto grouping is disabled because the prefill and cached steps can resolve different "
+          "groups while the prefix KV layout must stay fixed. Set e.g. "
+          "ulysses_head_chunk_groups=2.")
+      if groups > 1 and int(getattr(parallelism_config, "tp_size", 1) or 1) > 1:
+        raise NotImplementedError(
+          "Qwen-Image 2.1 head chunk does not support CP+TP: the local head count after TP "
+          "changes the head-group layout.")
+      if groups > 1 and len(transformer.transformer_blocks):
+        heads = int(transformer.transformer_blocks[0].attn.heads)
+        ulysses_size = int(parallelism_config.ulysses_size or 1)
+        if heads % (ulysses_size * groups) != 0:
+          raise ValueError(
+            f"ulysses_head_chunk_groups={groups} must divide the local head count after "
+            f"Ulysses ({heads // ulysses_size}); got {heads} heads with "
+            f"ulysses_size={ulysses_size}.")
     flex_blocks = [
       block for block in transformer.transformer_blocks
       if isinstance(block.attn.processor, QwenImage21FlexAttnProcessor)
