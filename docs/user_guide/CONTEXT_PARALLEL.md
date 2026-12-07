@@ -294,9 +294,9 @@ relayouts instead of using an incorrect view. The quantized path never allocates
 buffers: each chunk is packed by the FP4/FP6/FP8 kernel and dequantized on arrival.
 
 Let `beta` be the byte size of one rank's complete Q/K/V planes and `gamma` the byte size of its
-complete attention output. On the plain bf16 path the packed QKV send/receive buffers cost `2 * beta`;
-retained attention outputs and the packed output receive buffer account for another `2 * gamma` while
-the round is in flight. For FLUX.1-dev at 1024x1024 with CP2, B1, this is about 96 MiB per rank.
+complete attention output. On the plain bf16 path QKV send/receive buffers peak at `2 * beta`
+(`6 * gamma`); releasing consumed QKV send buffers keeps output send/receive/merge (`3 * gamma`)
+within that same `6 * gamma` peak (about 72 MiB per rank for FLUX.1-dev at 1024x1024 with CP2, B1).
 The quantized path replaces `beta` and `gamma` with their packed widths (FP8 halves them, FP4
 quarters them) and adds one dequantized bf16 chunk per in-flight group. B>1 additionally materializes
 relayout temporaries (up to roughly `beta + gamma`), and an uneven split re-materializes one

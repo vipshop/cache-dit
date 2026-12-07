@@ -185,6 +185,11 @@ def entrypoint():
         raise ValueError("--ray-device npu requires at least one inference call (--repeat >= 1).")
       args.executor = "ray"
     else:
+      if args.quantize_fields.get("backend") == "mindiesd":
+        from ..quantization.mindiesd import require_mindiesd_runtime
+
+        require_mindiesd_runtime()
+
       from .ray import maybe_launch_parallel
 
       if maybe_launch_parallel(args, sys.argv[1:]):

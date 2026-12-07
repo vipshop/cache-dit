@@ -248,6 +248,9 @@ class CachedAdapter:
                   **context_kwargs,
                 ), ))
           context_manager.reset_softcache()
+          for transformer in BlockAdapter.flatten(block_adapter.transformer):
+            if hasattr(transformer, "_cache_forward_marker"):
+              delattr(transformer, "_cache_forward_marker")
           outputs = original_call(self, *args, **kwargs)
           context_manager.reset_softcache_outputs()
           cls.apply_stats_hooks(block_adapter)

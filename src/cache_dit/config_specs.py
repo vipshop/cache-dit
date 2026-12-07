@@ -131,7 +131,7 @@ def _text_encoder(text: str) -> Any:
 # helpers.
 QUANTIZE_PARAM_SPECS: Dict[str, Caster] = {
   "quant_type": _quant_type,
-  "backend": _one_of(("torchao", "cache_dit")),
+  "backend": _one_of(("auto", "torchao", "cache_dit", "mindiesd")),
   "regional_quantize": _as_bool,
   "per_tensor_fallback": _as_bool,
   "exclude_layers": _plus_list,
@@ -523,6 +523,8 @@ _QUANT_BACKEND_TOKENS = {
   "ao": "torchao",
   "cache_dit": "cache_dit",
   "cachedit": "cache_dit",
+  "mindiesd": "mindiesd",
+  "mindie_sd": "mindiesd",
 }
 # `SVDQ,rank=N` expands to an SVDQ DQ type; NVFP4 needs the sm120 native kernels.
 _SVDQ_TOKENS = ("svdq", "svdq_dq")

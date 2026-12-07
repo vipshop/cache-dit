@@ -77,6 +77,10 @@ class LongLive2ContextParallelismPlanner(ContextParallelismPlanner):
         "UAA padding branch, so the flag is silently ignored (measured: bit-identical to plain "
         "Ulysses). Pick an Ulysses size that divides both the head count and the chunk's latent "
         "frame count instead.")
+    if getattr(parallelism_config, "ulysses_head_chunk", False):
+      raise NotImplementedError(
+        "LongLive 2.0 rejects `ulysses_head_chunk=true`: its custom causal attention processor "
+        "drives `_All2AllComm` directly instead of the templated CP dispatcher.")
 
     _cp_plan = {
       # The two RoPE tables: recomputed on the full chunk, then sliced to the local sequence.

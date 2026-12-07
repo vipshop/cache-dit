@@ -5,6 +5,7 @@ from typing import Any, Literal
 
 import torch
 
+from ..config import _MAX_HEAD_GROUPS
 from ..quant_utils import normalize_quant_communicate_kwargs
 
 
@@ -82,11 +83,15 @@ class _ContextParallelConfig:
     self._validate_ulysses_head_chunk()
 
   def _validate_ulysses_head_chunk(self) -> None:
-    if self.ulysses_head_chunk_groups < 0:
-      raise ValueError("ulysses_head_chunk_groups must be >= 0, where 0 auto-selects one.")
+    groups = self.ulysses_head_chunk_groups
+    if (isinstance(groups, bool) or not isinstance(groups, int)
+        or not 0 <= groups <= _MAX_HEAD_GROUPS):
+      raise ValueError(
+        f"ulysses_head_chunk_groups must be >= 0 and <= {_MAX_HEAD_GROUPS}, where 0 auto-selects "
+        f"one, got {groups!r}.")
+    if not self.ulysses_head_chunk and groups:
+      raise ValueError("ulysses_head_chunk_groups requires ulysses_head_chunk=True.")
     if not self.ulysses_head_chunk:
-      if self.ulysses_head_chunk_groups:
-        raise ValueError("ulysses_head_chunk_groups requires ulysses_head_chunk=True.")
       return
     if self.ring_degree > 1:
       raise ValueError(

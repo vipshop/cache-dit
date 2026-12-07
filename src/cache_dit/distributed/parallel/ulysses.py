@@ -391,7 +391,7 @@ def _validate_head_chunk_attention_options(
     raise ValueError("ulysses_head_chunk does not support attn_mask; it runs dense full attention.")
   if is_causal:
     raise ValueError("ulysses_head_chunk does not support causal attention.")
-  if dropout_p > 0.0:
+  if dropout_p != 0.0:
     raise ValueError("ulysses_head_chunk does not support dropout.")
   if return_lse:
     raise ValueError("ulysses_head_chunk does not support return_lse.")

@@ -136,4 +136,9 @@ def validate_context_parallel_attention_backend(
         f"Context parallelism is enabled but attention processor '{processor.__class__.__name__}' "
         f"uses backend '{attention_backend.value}' which does not support context parallelism. "
         f"Compatible backends: {compatible_backends}.")
+    if (parallel_config.ulysses_head_chunk
+        and attention_backend.value not in _AttnBackendRegistry._bridge_to_diffusers):
+      raise ValueError(
+        f"Attention backend '{attention_backend.value}' is proxied through diffusers and does not "
+        "support ulysses_head_chunk. Use a cache-dit registered attention backend instead.")
     break

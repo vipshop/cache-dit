@@ -41,6 +41,7 @@ def test_generate_routes_npu_to_ray_pipeline(monkeypatch):
   (["--warmup", "0"], "at least one warmup call"),
   (["--parallel-config", "ulysses=2"], "requires a text-to-image model and one worker"),
   (["--quantize-config", "float8_per_row"], "requires BF16 weights without quantization"),
+  (["--quantize-config", "w8a8_npu"], "requires BF16 weights without quantization"),
 ])
 def test_generate_rejects_incompatible_npu_options(monkeypatch, flags, message):
   """Reject incompatible settings before constructing a model or starting Ray."""
