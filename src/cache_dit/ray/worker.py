@@ -13,6 +13,7 @@ from diffusers.models.modeling_utils import ModelMixin
 from ..distributed import ParallelismBackend, ParallelismConfig
 from ..logger import init_logger
 from ..offload import get_layerwise_offload_handles
+from ..platforms import NPUPlatform
 from ..patches import maybe_patch_nucleus_moe_grouped_mm_offsets
 from ..quantization import QuantizeConfig
 from ..quantization.svdquant.deferred import (
@@ -316,6 +317,40 @@ class DiTTransformerWorker:
     destroy_worker_process_group()
 
 
+def _bind_ray_npu() -> tuple[torch.device, str]:
+  """Bind the single NPU assigned and isolated by Ray."""
+  import ray
+
+  get_accelerator_ids = getattr(ray.get_runtime_context(), "get_accelerator_ids", None)
+  if get_accelerator_ids is None:
+    raise RuntimeError("Ascend Ray execution requires a Ray version with NPU accelerator support.")
+  assigned = get_accelerator_ids().get("NPU", [])
+  visible = os.environ.get(NPUPlatform.device_control_env_var)
+  if len(assigned) != 1 or visible != str(assigned[0]):
+    raise RuntimeError(
+      f"Expected one Ray-assigned NPU isolated through {NPUPlatform.device_control_env_var}; "
+      f"Ray assigned {assigned}, worker visibility is {visible!r}.")
+
+  try:
+    import torch_npu  # noqa: F401
+  except ImportError as exc:
+    raise RuntimeError(
+      "Install torch_npu and its matching CANN runtime on the Ray worker.") from exc
+  device_count = NPUPlatform.device_count()
+  if device_count != 1:
+    raise RuntimeError(
+      f"Expected one worker-local NPU after Ray assigned {assigned[0]!r}, but torch_npu "
+      f"reported {device_count}. Check the CANN runtime and use device IDs visible to the Ray "
+      "node when setting ASCEND_RT_VISIBLE_DEVICES.")
+
+  # The assigned ID is relative to the Ray node. The isolated worker sees npu:0.
+  NPUPlatform.set_device(0)
+  device = torch.device("npu", NPUPlatform.current_device())
+  if device.index != 0:
+    raise RuntimeError(f"Expected worker-local npu:0 after binding, got {device}.")
+  return device, str(assigned[0])
+
+
 class DiTPipelineWorker:
   """Ray actor body that owns one full pipeline and one distributed rank.
 
@@ -336,15 +371,19 @@ class DiTPipelineWorker:
   ):
     self.rank = rank
     self.world_size = world_size
-    self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if self.device.type == "cuda":
-      torch.cuda.set_device(torch.cuda.current_device())
+    self._npu_id = None
+    if (parallelism_config.ray_worker_options.get("resources") or {}).get("NPU", 0) > 0:
+      self.device, self._npu_id = _bind_ray_npu()
+    else:
+      self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+      if self.device.type == "cuda":
+        torch.cuda.set_device(torch.cuda.current_device())
 
-    init_worker_process_group(
-      rank=rank,
-      world_size=world_size,
-      master_port=master_port,
-    )
+      init_worker_process_group(
+        rank=rank,
+        world_size=world_size,
+        master_port=master_port,
+      )
 
     self.parallelism_config = copy.deepcopy(parallelism_config)
     self.cache_context_kwargs = copy.deepcopy(cache_context_kwargs)
@@ -638,6 +677,11 @@ class DiTPipelineWorker:
     if self.device.type == "cuda":
       info["memory_allocated_mib"] = torch.cuda.memory_allocated() // 1024 // 1024
       info["memory_reserved_mib"] = torch.cuda.memory_reserved() // 1024 // 1024
+    elif self.device.type == "npu":
+      info["npu_id"] = self._npu_id
+      info["ascend_rt_visible_devices"] = os.environ.get(NPUPlatform.device_control_env_var)
+      info["memory_allocated_mib"] = torch.npu.memory_allocated(self.device) // 1024 // 1024
+      info["memory_reserved_mib"] = torch.npu.memory_reserved(self.device) // 1024 // 1024
     return info
 
   def few_shot_ready(self) -> bool:
