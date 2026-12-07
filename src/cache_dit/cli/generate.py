@@ -177,6 +177,11 @@ def entrypoint():
                    "'python3 -m cache_dit.generate list' to see all available models.")
       exit(1)
 
+    if args.quantize_fields.get("backend") == "mindiesd":
+      from ..quantization.mindiesd import require_mindiesd_runtime
+
+      require_mindiesd_runtime()
+
     from .ray import maybe_launch_parallel
 
     if maybe_launch_parallel(args, sys.argv[1:]):

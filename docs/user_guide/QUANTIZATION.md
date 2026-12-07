@@ -14,6 +14,7 @@ Quantization is a powerful technique to reduce the memory footprint and computat
 |<span style="color:#c77dff;">float8_weight_only</span>|quantize <span style="color:green;">only weights</span> to float8, keep activations in full precision|<span style="color:#c77dff;">>=sm89</span>, Ada, Hopper or newer|
 |<span style="color:#c77dff;">int8_per_row</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with rowwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |<span style="color:#c77dff;">int8_per_tensor</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with tensorwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
+|`w8a8_npu`|MindIE-SD online INT8 for BF16 Transformer Linear layers. Weights are quantized at startup and activations per token during inference.|Single Ascend NPU with MindIE-SD|
 |<span style="color:#c77dff;">int8_weight_only</span>|quantize <span style="color:green;">only weights</span> to int8, keep activations in full precision|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |<span style="color:#c77dff;">int4_weight_only</span>|quantize <span style="color:green;">only weights</span> to int4, keep activations in full precision|<span style="color:#c77dff;">>=sm90</span>, Hopper or newer, TMA required|
 |<span style="color:#c77dff;">nvfp4</span>|Dynamic activation and NVFP4 weight quantization. Available through TorchAO or cache-dit's native backend.|TorchAO: <span style="color:#c77dff;">>=sm100</span>; cache-dit: <span style="color:#c77dff;">>=sm120</span>|
@@ -37,7 +38,7 @@ VAE quantization is not available:
 
 | Option | Meaning |
 |:---|:---|
-| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback`, `exclude_layers` (`+`-separated), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. |
+| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`\|`mindiesd`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback`, `exclude_layers` (`+`-separated), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. |
 | `--svdq-config "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, ...). Layerwise enable, placement and transfer options belong to `--offload-config 'svdq,...'`. |
 
 Convenience aliases: `float8` / `fp8` expand to `float8_per_row`; append `torchao` or `cache_dit`
@@ -598,6 +599,61 @@ pip install --pre torch mslk --index-url https://download.pytorch.org/whl/nightl
 
 In the case of <span style="color:#c77dff;">distributed inference</span> (context parallelism or tensor parallelism), we recommend users to use <span style="color:#c77dff;">float8 quantization</span> to avoid potential compatibility issues.
 
+
+### MindIE-SD dynamic INT8 on Ascend
+
+Install `mindiesd` in an Ascend environment with matching CANN, PyTorch and `torch_npu`. The
+installation must expose `OnlineQuantConfig` with `W8A8_DYNAMIC` and `W16A16`.
+
+```bash
+python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
+  --quantize-config w8a8_npu
+```
+
+With `w8a8_npu`, the default backend is MindIE-SD. You can also specify `backend=mindiesd`
+explicitly. MindIE-SD converts eligible BF16 weights to INT8 during pipeline initialization.
+Each quantized Linear computes per-token activation scales and runs an INT8 matrix multiplication
+with BF16 output.
+By default, Cache-DiT limits conversion to the Transformer's declared repeated blocks when available.
+Layers outside selected repeated blocks retain their floating-point weights. Without declared
+repeated blocks, all eligible Transformer Linear layers are considered. Add custom name substrings
+with `exclude_layers=pattern1+pattern2`. Shared Linear modules, Linear subclasses, and layers with
+non-BF16 weights or biases also retain their original implementation. Cache-DiT logs the number of
+converted and retained layers. Add `verbose=true` to list them by name.
+
+Dynamic activation quantization adds work on every Linear call. Large matrix multiplications
+can amortize this cost. Benchmark the target workload and use `exclude_layers` to keep
+small projections in BF16 when measurements show a benefit.
+
+On Ascend 950DT, Anima at 1024×1024 and 30 steps ran in 4.197 s with BF16, 3.732 s with
+the default W8A8 configuration, and 3.576 s with AdaLN and text K/V projections kept in BF16.
+Peak NPU allocation was 8.70, 6.89, and 7.12 GiB, respectively. Each median covers four fixed
+prompt/seed pairs with three repeats after warmup, with caching and compilation disabled.
+At 512×512, default W8A8 reduced memory and increased latency. See
+[PR #1475](https://github.com/vipshop/cache-dit/pull/1475) for the benchmark environment,
+paired results, and sample images.
+
+For a single-prompt run of the selective configuration on Anima:
+
+```bash
+quant='w8a8_npu'
+keep='.norm1.linear_+.norm2.linear_+.norm3.linear_+.attn2.to_k+.attn2.to_v'
+python3 -m cache_dit.generate anima --model-path /PATH/TO/ANIMA \
+  --sampling-config H=1024,W=1024,steps=30,seed=1729 \
+  --quantize-config "$quant,exclude_layers=$keep" \
+  --warmup 1 --repeat 3
+```
+
+Omit the quantization option for the BF16 comparison. Use the same prompts and seeds for
+both runs, and compare the generated images as well as latency and memory.
+
+Use `generate` with one denoising Transformer on a single Ascend device in eager mode. This backend
+currently supports online Transformer quantization. Serving, checkpoint conversion and reload,
+sharding, Transformer compilation, and CPU offload are unsupported. The module-level API is
+`cache_dit.quantize(transformer, QuantizeConfig(quant_type="w8a8_npu"))`.
+It accepts weights initially on CPU or the active NPU and returns the Transformer on that NPU.
+Conversion updates the Transformer in place. If conversion fails, reload the original weights
+before retrying.
 
 ## TorchAO NVFP4 Quantization
 
