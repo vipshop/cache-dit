@@ -46,7 +46,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLU
   --compile-config 'transformer'
 ```
 
-<p align="justify"><b>Serve CLI</b>: To serve a model through the OpenAI-compatible API, use <b><i>cache_dit.serve</i></b>. The MiniMax-H3 command below is the validated eight-GPU full recipe for T2VA:</p>
+<p align="justify"><b>Serve CLI</b>: To serve a model through the OpenAI-compatible API, use <b><i>cache_dit.serve</i></b>. The MiniMax-H3 command below is the validated eight-GPU full recipe for T2VA and the simple serving recipe for  FLUX.1-dev with <b>Huawei Ascend NPUs</b>:</p>
 
 ```bash
 # TP2 + Ulysses4 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️53s).
@@ -58,6 +58,13 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.serve MiniMaxAI/MiniMa
   --attn-config 'FFPA,bits=4' \
   --compile-config 'transformer' \
   --port 8000
+
+# Simple serving recipe for Huawei Ascend NPUs. Required mindiesd and torch_npu library.
+# mindie-sd installation: https://mindie-sd.readthedocs.io/en/latest/zh/installation.html
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve black-forest-labs/FLUX.1-dev \
+  --cache-config 'DBCache,rdt=0.12' \
+  --quantize-config 'w8a8_npu' \
+  --ray-device npu 
 ```
 
 <p align="justify">Call the OpenAI-compatible videos endpoint with a prompt; size, frames, and sampling use the server defaults:</p>
