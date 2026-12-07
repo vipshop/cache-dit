@@ -323,7 +323,7 @@ def _bind_ray_npu() -> tuple[torch.device, str]:
 
   get_accelerator_ids = getattr(ray.get_runtime_context(), "get_accelerator_ids", None)
   if get_accelerator_ids is None:
-    raise RuntimeError("Ascend serving requires a Ray version with NPU accelerator support.")
+    raise RuntimeError("Ascend Ray execution requires a Ray version with NPU accelerator support.")
   assigned = get_accelerator_ids().get("NPU", [])
   visible = os.environ.get(NPUPlatform.device_control_env_var)
   if len(assigned) != 1 or visible != str(assigned[0]):

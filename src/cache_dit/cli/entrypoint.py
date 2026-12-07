@@ -219,6 +219,12 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "'ray' requires Ray, 'local' always spawns local processes.",
   )
   parser.add_argument(
+    "--ray-device",
+    choices=("cuda", "npu"),
+    default="cuda",
+    help="Accelerator for Ray workers. 'npu' runs BF16 text-to-image on one Ray NPU worker.",
+  )
+  parser.add_argument(
     "--attn-config",
     "--attn-params",
     dest="attn_params",

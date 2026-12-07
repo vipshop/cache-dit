@@ -92,7 +92,8 @@ For example, a Docker container with only host `/dev/davinci1` mounted may enume
 that card as device `0` and require `ASCEND_RT_VISIBLE_DEVICES=0`. Ray reserves one NPU
 and sets the worker's visibility.
 The startup log reports the Ray-assigned device ID and the worker-local device `npu:0`.
-The worker uses a CPU generator by default, as in local Ascend generation.
+The worker uses a CPU generator by default, as in local Ascend generation. For offline inference
+with the same Ray NPU executor, see [`generate --ray-device npu`](CLI.md#ray-accelerator).
 
 After warmup, check that the server is ready and submit one request:
 

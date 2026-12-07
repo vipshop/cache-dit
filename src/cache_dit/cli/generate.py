@@ -177,10 +177,18 @@ def entrypoint():
                    "'python3 -m cache_dit.generate list' to see all available models.")
       exit(1)
 
-    from .ray import maybe_launch_parallel
+    use_npu_ray = args.ray_device == "npu"
+    if use_npu_ray:
+      if args.launcher == "local":
+        raise ValueError("--ray-device npu requires Ray and cannot use --launcher local.")
+      if args.repeat < 1:
+        raise ValueError("--ray-device npu requires at least one inference call (--repeat >= 1).")
+      args.executor = "ray"
+    else:
+      from .ray import maybe_launch_parallel
 
-    if maybe_launch_parallel(args, sys.argv[1:]):
-      return
+      if maybe_launch_parallel(args, sys.argv[1:]):
+        return
 
     if args.cache_summary or args.model_summary:
       # Only logging all args when the 'summary' flag is set for better readability.
@@ -188,8 +196,14 @@ def entrypoint():
       for arg, value in vars(args).items():
         logger.info(f"- {arg}: {value}")
 
-    model = ModelRegistry.get_model(args, args.model)
-    model.run()
+    if use_npu_ray:
+      from .ray_pipeline import close_ray_model_on_error, prepare_ray_model
+
+      model = prepare_ray_model(args, ModelRegistry.get_task(args.model))
+      with close_ray_model_on_error(model):
+        model.run()
+    else:
+      ModelRegistry.get_model(args, args.model).run()
 
 
 __all__ = ["entrypoint"]

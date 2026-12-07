@@ -109,7 +109,7 @@ def _validate_ray_flags(args, pipe) -> None:
   ]
   enabled = [name for active, name in unsupported if active]
   if enabled:
-    raise ValueError("The following flags are not supported by the Ray serve executor: " +
+    raise ValueError("The following flags are not supported by the Ray pipeline executor: " +
                      ", ".join(enabled))
 
   if args.parallel_vae and (args.vae_tiling or args.vae_slicing):
@@ -255,9 +255,9 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
         "NPU": 1
       }
     } if getattr(args, "ray_device", "cuda") == "npu" else {}),
-    ray_address=args.ray_address,
-    ray_runtime_env=args.ray_runtime_env,
-    ray_transfer_backend=args.ray_transfer_backend,
+    ray_address=getattr(args, "ray_address", None),
+    ray_runtime_env=getattr(args, "ray_runtime_env", None),
+    ray_transfer_backend=getattr(args, "ray_transfer_backend", "auto"),
     ray_transfer_fn=getattr(args, "ray_transfer_fn", None),
     ray_allow_single_worker=True,
     ray_shutdown_timeout_s=30.0,

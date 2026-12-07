@@ -67,6 +67,13 @@ def test_ray_device_option_reaches_pipeline_configuration(monkeypatch):
   assert config.ray_worker_options == {"resources": {"NPU": 1}}
 
 
+def test_serve_defaults_to_cuda_with_the_shared_parser(monkeypatch):
+  """Keep the existing GPU executor when no accelerator is supplied."""
+  monkeypatch.setattr(sys, "argv", ["cache-dit-serve", "flux"])
+  args = cli.get_serve_args()
+  assert args.executor == "ray" and args.ray_device == "cuda"
+
+
 def test_npu_http_listens_after_setup_and_warmup(serve_startup):
   """Complete startup work before opening the HTTP listener."""
   cli.entrypoint()
