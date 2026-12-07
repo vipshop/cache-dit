@@ -1,0 +1,40 @@
+import pytest
+
+from comfyui.config import ConfigError, build_args, load_key, parse_launch_yaml
+
+
+def test_launch_yaml_fn_bn_roundtrip():
+  args = build_args(
+    "flux",
+    launch_yaml="cache:\n  type: DBCache\n  fn: 1\n  bn: 1\n",
+    warmup=0,
+  )
+  assert args.Fn_compute_blocks == 1
+  assert args.Bn_compute_blocks == 1
+
+
+def test_cache_none_is_rejected():
+  with pytest.raises(ConfigError, match="Unsupported cache type"):
+    parse_launch_yaml("cache:\n  type: none\n")
+
+
+def test_legacy_cache_schema_is_rejected():
+  with pytest.raises(ConfigError):
+    parse_launch_yaml("cache_config:\n  residual_diff_threshold: 0.1\n")
+
+
+def test_task_mismatch_is_node_error():
+  with pytest.raises(ConfigError):
+    build_args("minimax_h3", task="T2I")
+
+
+def test_load_key_ignores_sampling_fields():
+  args = build_args("flux", launch_yaml="cache:\n  type: DBCache\n  rdt: 0.12\n", warmup=0)
+  first = load_key(args)
+  args.prompt = "another prompt"
+  args.seed = 123
+  args.width = 512
+  args.num_inference_steps = 4
+  assert load_key(args) == first
+  args.residual_diff_threshold = 0.2
+  assert load_key(args) != first

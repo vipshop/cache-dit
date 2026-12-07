@@ -692,6 +692,33 @@ class DiTPipelineWorker:
 
     return local_few_shot_ready(self.pipe)
 
+  def cache_stats(self, logging: bool = False) -> dict[str, Any]:
+    """Return the rank-local cache counters as a serializable mapping.
+
+    :param logging: Whether the summary helper should log its table.
+    :returns: Cache step counters, or an empty mapping before the pipeline is loaded.
+    """
+
+    if self.pipe is None:
+      return {}
+    from ..summary import summary
+
+    stats = summary(self.pipe, logging=logging)
+    if not stats:
+      return {}
+    last = stats[-1]
+    return {
+      name: getattr(last, name)
+      for name in (
+        "accumulated_cached_steps",
+        "accumulated_executed_steps",
+        "accumulated_transformer_executed_steps",
+        "cfg_accumulated_cached_steps",
+        "cached_steps",
+        "cfg_cached_steps",
+      )
+    }
+
   def call(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any | None:
     """Run a full pipeline call on this Ray rank.
 
