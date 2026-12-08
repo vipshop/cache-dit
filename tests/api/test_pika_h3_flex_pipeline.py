@@ -345,8 +345,7 @@ def test_cache_config_honours_an_explicit_threshold_and_can_be_disabled():
     ("pika_h3_flex_ref2va", "ref2va/adapter.safetensors"),
   ],
 )
-def test_pika_h3_flex_wires_model_config_lora_and_accepts_quantized_dir(
-    tmp_path, model_name, expected_adapter):
+def test_pika_h3_flex_wires_model_config_lora(tmp_path, model_name, expected_adapter):
   import json
   from cache_dit.cli.registers import ModelRegistry
   from cache_dit.cli.utils import get_base_args, maybe_postprocess_args
@@ -364,7 +363,7 @@ def test_pika_h3_flex_wires_model_config_lora_and_accepts_quantized_dir(
   }
   (tmp_path / "quant_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-  # Quantized checkpoints need no raw adapter file, and Hub ids must still set `has_lora`.
+  # Quantized path resolution is manifest-based; Hub ids must still set `has_lora`.
   parser = get_base_args(parse=False)
   for model_path in (str(tmp_path), "Pika-Labs/Pika-H3-Flex"):
     args = maybe_postprocess_args(parser.parse_args(["--model-path", model_path]))

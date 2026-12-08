@@ -83,8 +83,8 @@ def _pika_h3_flex_adapter_name(model_path: str, workflow: str) -> str:
 
   The adapter is part of the model contract, not an optional accelerator, so a missing file has to be
   reported instead of silently sampling the bare MiniMax-H3 trunk. The check only applies to a local
-  float directory: Hub ids are fetched through the cache by `load_lora_weights`, and pre-quantized
-  checkpoints are validated against `quant_manifest.json` (`fused_adapters`) by `ModelConfig.get_pipe`.
+  floating-point directory: Hub ids are fetched through the cache by `load_lora_weights`.
+  Pre-quantized checkpoints with a contract LoRA are rejected by `ModelConfig.get_pipe`.
 
   :param model_path: Checkpoint root directory or Hub repo id.
   :param workflow: One of `t2va`, `fl2va`, `ref2va`.
