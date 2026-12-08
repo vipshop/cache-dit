@@ -12,12 +12,94 @@ checkpoint rejects other step counts, and cache-dit logs a warning and ignores t
 
 ## Prerequisites
 
-- ComfyUI with `cache-dit/comfyui` linked under `custom_nodes`.
-- Four visible CUDA devices.
-- Local `MiniMax-H3-Image` weights. The example workflow uses the registered name
-  `minimax_h3_image`; set `MINIMAX_H3_IMAGE_DIR` to the local checkpoint directory, or put
-  the local path directly in the `model` widget.
-- `cache-dit[core]` and its runtime dependencies installed in the ComfyUI Python environment.
+The node code lives in the cache-dit source checkout under `comfyui/`; it is not included
+in the cache-dit wheel. Keep the cache-dit checkout and the installed `cache_dit` package
+on the same revision.
+
+### 1. Prepare ComfyUI
+
+If ComfyUI is already installed, skip to step 2 and activate its existing environment.
+
+```bash
+git clone https://github.com/comfyanonymous/ComfyUI.git
+cd ComfyUI
+
+# Use the Python version required by the current ComfyUI release.
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+
+# Install ComfyUI's own dependencies first. For a CUDA-specific PyTorch build,
+# follow ComfyUI's install instructions before running this command.
+pip install -r requirements.txt
+```
+
+Do not install cache-dit into a different interpreter from the one that launches
+ComfyUI; `python -c "import cache_dit"` must work inside the ComfyUI environment.
+
+### 2. Install cache-dit and link the nodes
+
+Use the cache-dit checkout that contains `comfyui/`:
+
+```bash
+git clone https://github.com/vipshop/cache-dit.git
+cd cache-dit
+
+# Editable install, including Ray/quantization/serve dependencies.
+pip install -e ".[core]"
+
+# Link this checkout's node directory into ComfyUI.
+ln -sfn "$(pwd)/comfyui" /path/to/ComfyUI/custom_nodes/cache-dit
+```
+
+If cache-dit is already installed from PyPI, keep the source checkout only for the node
+directory and make sure its revision matches the installed package:
+
+```bash
+pip install -U "cache-dit[core]"
+ln -sfn /path/to/cache-dit/comfyui /path/to/ComfyUI/custom_nodes/cache-dit
+```
+
+Verify the link and imports:
+
+```bash
+ls -l /path/to/ComfyUI/custom_nodes/cache-dit
+python -c "import cache_dit; print(cache_dit.__file__)"
+```
+
+### 3. Set the local H3-Image checkpoint
+
+```bash
+export MINIMAX_H3_IMAGE_DIR=/path/to/MiniMax-H3-Image
+```
+
+The example workflow can also use the checkpoint path directly in the `model` widget.
+The model directory must contain the H3-Image `modular_model_index.json`, transformer,
+conditioner, VAE and scheduler assets.
+
+### 4. Check GPUs and start
+
+```bash
+nvidia-smi
+```
+
+At least four visible CUDA devices are required for this recipe. Start ComfyUI with the
+same Python environment where `cache_dit` is installed:
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5,6,7 \
+MINIMAX_H3_IMAGE_DIR=/path/to/MiniMax-H3-Image \
+python main.py --listen 127.0.0.1 --port 8199
+```
+
+Check that the custom nodes loaded:
+
+```bash
+curl -s http://127.0.0.1:8199/object_info/CacheDiTModel
+curl -s http://127.0.0.1:8199/object_info/CacheDiTSample
+```
+
+Both requests should return a JSON object containing the corresponding node name.
 
 ## Three steps
 
