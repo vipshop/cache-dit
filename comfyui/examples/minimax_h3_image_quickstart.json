@@ -23,7 +23,7 @@
         "Node name for S&R": "CacheDiTModel"
       },
       "widgets_values": [
-        "minimax_h3_image",
+        "/path/to/MiniMax-H3-Image",
         "T2I",
         "parallel:\n  ulysses: 2\n  tp: 2\n  ulysses_anything: true\n  text: true\nquant_communicate:\n  bits: 6\ncache:\n  type: DBCache\n  steps_mask: true\nquantize:\n  quant_type: float8_per_row\ncompile:\n  components: [transformer]\n",
         1,

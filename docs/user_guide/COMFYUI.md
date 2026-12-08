@@ -199,6 +199,101 @@ Check status from a terminal:
 curl http://127.0.0.1:8199/cache-dit/status
 ```
 
+## Quick Start: Qwen-Image-2.1-Turbo on one GPU
+
+![Configured Qwen-Image-2.1-Turbo ComfyUI workflow](../assets/comfyui_qwen_image_21_turbo_quickstart.png)
+
+This recipe uses one GPU, transformer NVFP4, a weight-only FP8 text encoder,
+transformer compile and FFPA FP8 attention. It does not enable DBCache; the point of
+this example is quantization + compile + attention.
+
+Use the example workflow
+[`comfyui/examples/qwen_image_21_turbo_quickstart.json`](../../comfyui/examples/qwen_image_21_turbo_quickstart.json)
+or set the Model node manually:
+
+```yaml
+quantize:
+  quant_type: nvfp4
+  text_encoder: float8_weight_only
+compile:
+  components: [transformer]
+attn:
+  type: ffpa
+  bits: 8
+```
+
+| Field | Value |
+|---|---|
+| `model` | `/path/to/Qwen-Image-2.1-Turbo` |
+| `task` | `T2I` |
+| `warmup` | `1` |
+| `warmup_num_inference_steps` | `0` |
+| Sample `width` / `height` | `1024` / `1024` |
+| Sample `num_inference_steps` | `8` (Qwen Turbo's fixed schedule) |
+| Sample `guidance_scale` / `true_cfg_scale` | `-1` / `-1` (auto) |
+
+`attn.bits=8` resolves to the `ffpa_fp8` backend. It is not weight quantization; the
+transformer uses `quant_type: nvfp4` and the text encoder uses `float8_weight_only`.
+
+Validated single-GPU result on RTX PRO 5000:
+
+```text
+load_time_s: 31.6
+warmup_time_s: 108.1
+last_inference_time_s: 1.61
+Quantized Linear Layers: 224 nvfp4
+Quantizing text encoder text_encoder to float8_weight_only
+Set attention backend to <ffpa_fp8> for module: QwenImage21Transformer2DModel
+```
+
+FFPA requires the `ffpa-attn` CUDA wheel in the ComfyUI environment. NVFP4 requires a
+Blackwell/sm120 GPU.
+
+## Scope of these nodes
+
+These are **cache-dit nodes**, not ComfyUI's native model path:
+
+- `Cache-DiT Model` loads and owns a cache-dit `ModelAdapter`; it does not produce a
+  ComfyUI `MODEL`, CLIP or VAE object.
+- `Cache-DiT Sample` runs cache-dit's own sampling pipeline through `RequestMapper` and
+  `ModelAdapter.infer`; it is not a ComfyUI KSampler/CFGGuider.
+- Model loading, text encoding, sampling, VAE decode, cache, quantization, parallelism,
+  compile and offload all happen in cache-dit/Ray workers.
+- Outputs are ComfyUI `IMAGE`/`VIDEO`; T2VA audio is carried by the video output.
+- One model is active per ComfyUI process. Prompt/seed/size/steps changes reuse it; model
+  path or optimization recipe changes rebuild it.
+
+### Launch configuration
+
+`launch_yaml` uses the same canonical `{xxx}-config` schema as `cache-dit-generate` and
+`cache-dit-serve`. See [CLI.md](CLI.md) for the authoritative keys and examples. Supported
+sections include:
+
+```text
+parallel
+quant_communicate
+cache
+calibrator
+quantize
+svdq
+attn
+compile
+sampling
+offload
+extra
+```
+
+Do not use the legacy `cache_config:` schema; that belongs to the Python API, not the
+launch YAML.
+
+## Supported model scope
+
+The nodes accept any cache-dit registered model whose task is `T2I`, `IE2I`, `T2V` or
+`T2VA`. At the time of writing the registry contains 121 models: 98 belong to these four
+tasks and 23 are rejected (`I2V`, `FL2VA`, `REF2VA`, `S2V`, `VACE`, `ANIMATE`, `T2A`).
+Other models can be tried through the `model` widget, but their cache, quantization,
+parallelism and offload recipes still need model-specific tuning.
+
 ## Nodes
 
 ### Cache-DiT Model
