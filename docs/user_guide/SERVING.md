@@ -88,9 +88,10 @@ ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve /path/to/FLUX.1-dev \
 ```
 
 To enable [MindIE-SD W8A8](QUANTIZATION.md#mindie-sd-dynamic-int8-on-ascend), install `mindiesd`
-in the worker environment and add `--quantize-config w8a8_npu` to the launch command. Use the
-default Ray transfer backend (`auto`). The worker quantizes the Transformer once at startup,
-before warmup, and logs the number of converted and retained Linear layers.
+in the worker environment and add `--quantize-config w8a8_npu` to the launch command. The
+initial W8A8 support is scoped to the default Ray transfer backend (`auto`). The worker
+quantizes the Transformer once at startup, before warmup, and logs the number of converted
+and retained Linear layers.
 
 Set `ASCEND_RT_VISIBLE_DEVICES` before starting Ray. With `--ray-address`, set it on the
 Ray node that hosts the worker. Use the IDs visible to that node's CANN runtime.
