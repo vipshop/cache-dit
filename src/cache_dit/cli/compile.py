@@ -4,6 +4,7 @@ from typing import Any, Dict, Optional
 
 import torch
 from diffusers import DiffusionPipeline
+from torch._inductor import config as inductor_config
 
 from ..caching import BlockAdapter
 from ..config_specs import resolve_compile_params
@@ -37,6 +38,19 @@ def _compile_options(args) -> Optional[Dict[str, Any]]:
   if args.cuda_graph and not args.max_autotune:
     return {"triton.cudagraphs": True}
   return None
+
+
+def _transformer_compile_options(args) -> Optional[Dict[str, Any]]:
+  if args.max_autotune:
+    return None
+  options = dict(_compile_options(args) or {})
+  # Keep Triton reduction tiling deterministic across repeated-block compiles so
+  # live GPU autotune jitter does not perturb FP32 reduction order across denoising
+  # steps. Passing it via `options` re-applies it on every frame compile even when
+  # Dynamo resets global `inductor_config.deterministic` after tracing a frame.
+  if hasattr(inductor_config, "deterministic"):
+    options["deterministic"] = True
+  return options
 
 
 def _resolve_compile_dynamic(args, pipe) -> bool:
@@ -114,7 +128,7 @@ def _compile_transformer_module(args, pipe, transformer, name):
       fullgraph=args.compile_full_graph,
       mode=_compile_mode(args),
       dynamic=_resolve_compile_dynamic(args, pipe),
-      options=_compile_options(args),
+      options=_transformer_compile_options(args),
     )
     setattr(pipe, name, transformer)
     return transformer
@@ -128,7 +142,7 @@ def _compile_transformer_module(args, pipe, transformer, name):
     fullgraph=args.compile_full_graph,
     mode=_compile_mode(args),
     dynamic=_resolve_compile_dynamic(args, pipe),
-    options=_compile_options(args),
+    options=_transformer_compile_options(args),
   )
   setattr(pipe, name, transformer)
   return transformer

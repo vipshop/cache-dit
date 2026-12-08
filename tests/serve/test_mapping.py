@@ -179,7 +179,9 @@ def test_ray_cli_branch_forwards_supplied_cache_config_once():
   assert args._serve_locked_steps == 4
 
 
-def test_serve_worker_factory_rebuilds_without_ray_parallelism(monkeypatch):
+def test_worker_factory_rebuilds_without_ray_parallelism(monkeypatch):
+  from cache_dit.cli.ray_pipeline import _worker_pipeline_factory
+
   marker = object()
   captured = {}
 
@@ -195,13 +197,13 @@ def test_serve_worker_factory_rebuilds_without_ray_parallelism(monkeypatch):
   args = SimpleNamespace(
     executor="ray",
     init_distributed=False,
-    parallel_type="ulysses",
-    parallel_degrees={"ulysses": 2},
+    parallel_type="tp",
+    parallel_degrees={"tp": 2},
     ray_transfer_fn=lambda: None,
     model="flux",
     load_path="/models/flux",
   )
-  factory = serve_cli._worker_pipeline_factory(args, "flux")
+  factory = _worker_pipeline_factory(args)
 
   assert factory() is marker
   assert captured["name"] == "flux"
@@ -210,7 +212,7 @@ def test_serve_worker_factory_rebuilds_without_ray_parallelism(monkeypatch):
   assert worker_args.executor == "local"
   assert worker_args.init_distributed is False
   assert worker_args.parallel_type is None
-  assert worker_args.parallel_degrees == {}
+  assert worker_args.parallel_degrees == {"tp": 2}
   assert worker_args.ray_transfer_fn is None
   assert worker_args.load_path == "/models/flux"
 
@@ -289,6 +291,23 @@ def test_mapping_rejects_mask_when_pipeline_has_no_mask_parameter(edit_model):
   assert error.value.status_code == 400
 
 
+@pytest.mark.parametrize(
+  "field,schedule,expected_steps",
+  [
+    ("sample_sigmas", [1.0, 0.5, 0.0], 2),
+    ("sample_sigmas", [1.0, 0.5], 2),
+    ("denoising_step_list", [1000, 750, 500, 250, 100, 40, 0], 6),
+    ("denoising_step_list", [0.999, 0.866, 0.634, 0.342], 4),
+  ],
+)
+def test_mapping_schedule_counts_only_terminal_zero_as_an_extra_point(audio_video_model, field,
+                                                                      schedule, expected_steps):
+  setattr(audio_video_model.pipe.config, field, schedule)
+  mapper = RequestMapper(audio_video_model, "fake")
+  assert mapper.native_steps == expected_steps
+  assert mapper.locked_steps == expected_steps
+
+
 def test_mapping_denoising_step_list_locks_steps(audio_video_model):
   audio_video_model.pipe.config.denoising_step_list = [1000, 750, 500, 250, 100, 40, 0]
   audio_video_model.input_data.use_num_inference_steps = False
@@ -309,20 +328,24 @@ def test_mapping_denoising_step_list_locks_steps(audio_video_model):
   assert "num_inference_steps" not in kwargs
 
 
-def test_mapping_video_aligns_max_duration_boundary_down_to_last_valid_chunk(audio_video_model):
+def test_mapping_video_aligns_max_duration_boundary_like_the_pipeline(audio_video_model):
   mapper = RequestMapper(audio_video_model, "pika_h3_flex")
 
   for key, value, expected_frames in (
-    ("seconds", "15", 345),
-    ("num_frames", 360, 345),
+    ("seconds", "15", 362),
+    ("num_frames", 360, 362),
+    ("num_frames", 340, 345),
+    ("num_frames", 345, 345),
     ("seconds", "5", 124),
   ):
     kwargs, _, _, num_frames, fps = mapper.map_video({"prompt": "fox", key: value})
-    assert num_frames == kwargs["num_frames"] == expected_frames
+    assert num_frames == expected_frames
+    # The pipeline validates then aligns its input; only the response reports the aligned count.
+    assert kwargs["num_frames"] == min(expected_frames, 360)
     assert fps == 24.0
 
   for key, value in (("seconds", "15.01"), ("num_frames", 361)):
-    with pytest.raises(ServeError) as error:
+    with pytest.raises(ServeError, match="requested duration") as error:
       mapper.map_video({"prompt": "fox", key: value})
     assert error.value.status_code == 400
     assert error.value.param == key

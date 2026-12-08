@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 
+import torch
+
 from ..logger import init_logger
 
 logger = init_logger(__name__)
@@ -104,17 +106,21 @@ def _run_rank_in_process(rank: int, argv: list[str]) -> None:
   entrypoint()
 
 
-def _run_local(argv: list[str],
-               world_size: int,
-               port: int,
-               module: str = "cache_dit.generate") -> None:
+def _run_local(
+  argv: list[str],
+  world_size: int,
+  port: int,
+  module: str = "cache_dit.generate",
+  *,
+  share_visible_devices: bool = False,
+) -> None:
   cwd = os.getcwd()
   devices = _visible_devices()
   processes = []
   for rank in range(world_size):
     env = os.environ.copy()
     env.update(_rank_env(rank, world_size, port, cwd))
-    env["CUDA_VISIBLE_DEVICES"] = devices[rank]
+    env["CUDA_VISIBLE_DEVICES"] = ",".join(devices) if share_visible_devices else devices[rank]
     logger.info("Launching rank %d/%d on GPU %s ...", rank, world_size, devices[rank])
     processes.append(subprocess.Popen([sys.executable, "-m", module, *argv], env=env))
   pending = list(enumerate(processes))
@@ -137,7 +143,13 @@ def _run_local(argv: list[str],
       process.wait()
 
 
-def _run_ray(argv: list[str], world_size: int, port: int) -> None:
+def _run_ray(
+  argv: list[str],
+  world_size: int,
+  port: int,
+  *,
+  share_visible_devices: bool = False,
+) -> None:
   try:
     import ray
   except ImportError as error:
@@ -154,13 +166,20 @@ def _run_ray(argv: list[str], world_size: int, port: int) -> None:
 
     @ray.remote(num_gpus=1)
     def DiTWorker(rank: int) -> None:
+      from ..ray.dist import resolve_worker_device
+
+      device = resolve_worker_device()
+      if device.type == "cuda":
+        torch.cuda.set_device(device)
       _run_rank_in_process(rank, argv)
 
-    tasks = [
-      DiTWorker.options(runtime_env={
-        "env_vars": _rank_env(rank, world_size, port, cwd)
-      }).remote(rank) for rank in range(world_size)
-    ]
+    tasks = []
+    for rank in range(world_size):
+      env_vars = _rank_env(rank, world_size, port, cwd)
+      if share_visible_devices:
+        # Keep peer GPUs visible in CUDA_VISIBLE_DEVICES for CUDA P2P and symmetric-memory IPC.
+        env_vars["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] = "1"
+      tasks.append(DiTWorker.options(runtime_env={"env_vars": env_vars}).remote(rank))
     try:
       ray.get(tasks)
     except Exception as error:  # RayTaskError carries the worker traceback in its message
@@ -200,19 +219,20 @@ def maybe_launch_parallel(args, argv: list[str]) -> bool:
 
   port = _free_port()
   launcher = getattr(args, "launcher", "auto")
+  launch_kwargs = {"share_visible_devices": True} if getattr(args, "tp_overlap", False) else {}
   if launcher == "local":
-    _run_local(argv, world_size, port)
+    _run_local(argv, world_size, port, **launch_kwargs)
     return True
   if launcher == "auto":
     try:
       import ray  # noqa: F401
     except ImportError:
       logger.info("Ray is not installed; launching %d local processes instead.", world_size)
-      _run_local(argv, world_size, port)
+      _run_local(argv, world_size, port, **launch_kwargs)
       return True
   for attempt in range(1, _RENDEZVOUS_ATTEMPTS + 1):
     try:
-      _run_ray(argv, world_size, port)
+      _run_ray(argv, world_size, port, **launch_kwargs)
       return True
     except _RendezvousCollision as error:
       if attempt == _RENDEZVOUS_ATTEMPTS:

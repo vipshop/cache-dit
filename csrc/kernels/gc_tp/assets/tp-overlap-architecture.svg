@@ -1,0 +1,199 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="860" viewBox="0 0 1600 860">
+  <defs>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#7C3AED"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#D97706"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1600" height="860" fill="#FFFFFF"/>
+
+  <!-- Header -->
+  <g id="header">
+    <text x="36" y="42" font-family="DejaVu Sans" font-size="24" font-weight="700" fill="#0F172A">SM120 Green-Context TP-Overlap — Architecture</text>
+    <text x="36" y="66" font-family="DejaVu Sans" font-size="13.5" fill="#475569">DTensor Adapters -&gt; Python Session &amp; R Planner -&gt; 10-File C++ Runtime &amp; GreenContextPair -&gt; 3 Comm Backends</text>
+    <line x1="36" y1="80" x2="1564" y2="80" stroke="#E2E8F0" stroke-width="1.2"/>
+  </g>
+
+  <!-- LAYER 1: Framework & DTensor Adapters -->
+  <g id="layer-1">
+    <rect x="36" y="92" width="1528" height="128" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4"/>
+    <text x="52" y="115" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#334155">LAYER 1 · DTENSOR ROWWISE ADAPTERS  (Python · src/cache_dit/)</text>
+
+    <rect x="52" y="126" width="420" height="80" rx="8" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+    <text x="68" y="150" font-family="DejaVu Sans" font-size="14" font-weight="700" fill="#0F172A">ParallelismConfig &amp; Session</text>
+    <text x="68" y="172" font-family="DejaVu Sans Mono" font-size="12" fill="#1E40AF">tp_overlap=True (TP2/4 · fail-fast)</text>
+    <text x="68" y="193" font-family="DejaVu Sans Mono" font-size="11.5" fill="#475569">distributed/tp_overlap.py · Mixin discovery</text>
+
+    <line x1="472" y1="166" x2="508" y2="166" stroke="#475569" stroke-width="2" marker-end="url(#arrowSlate)"/>
+
+    <rect x="516" y="126" width="334" height="80" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
+    <text x="532" y="150" font-family="DejaVu Sans Mono" font-size="13.5" font-weight="700" fill="#1E3A8A">QW8A8ShardLinear</text>
+    <text x="532" y="172" font-family="DejaVu Sans Mono" font-size="11.5" fill="#475569">quantization/fp8/dtensor.py</text>
+    <text x="532" y="193" font-family="DejaVu Sans" font-size="12" fill="#1E40AF">Native FP8 (row / tensor / block)</text>
+
+    <rect x="866" y="126" width="336" height="80" rx="8" fill="#F5F3FF" stroke="#7C3AED" stroke-width="1.5"/>
+    <text x="882" y="150" font-family="DejaVu Sans Mono" font-size="13.5" font-weight="700" fill="#5B21B6">SVDQW8A8ShardLinear</text>
+    <text x="882" y="172" font-family="DejaVu Sans Mono" font-size="11.5" fill="#475569">quantization/svdquant/dtensor.py</text>
+    <text x="882" y="193" font-family="DejaVu Sans" font-size="12" fill="#5B21B6">SVDQ W8A8 + LoRA · logical_m IPC</text>
+
+    <rect x="1218" y="126" width="330" height="80" rx="8" fill="#ECFDF5" stroke="#059669" stroke-width="1.5"/>
+    <text x="1234" y="150" font-family="DejaVu Sans Mono" font-size="13.5" font-weight="700" fill="#065F46">BF16 RowwiseParallel</text>
+    <text x="1234" y="172" font-family="DejaVu Sans Mono" font-size="11.5" fill="#475569">distributed/tp_overlap.py</text>
+    <text x="1234" y="193" font-family="DejaVu Sans" font-size="12" fill="#065F46">Plain BF16 Shard(1) · swap TP hooks</text>
+  </g>
+
+  <!-- Connector 1 -> 2 -->
+  <line x1="800" y1="220" x2="800" y2="246" stroke="#2563EB" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <text x="816" y="238" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#1E40AF">1 shared Fp8OverlapSession &amp; IPC workspace per TP group</text>
+
+  <!-- LAYER 2: Python Control Plane -->
+  <g id="layer-2">
+    <rect x="36" y="250" width="1528" height="122" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4"/>
+    <text x="52" y="273" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#334155">LAYER 2 · PYTHON CONTROL PLANE &amp; ORDERED OPS  (src/cache_dit/kernels/overlap.py)</text>
+
+    <rect x="52" y="284" width="486" height="74" rx="8" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
+    <text x="68" y="308" font-family="DejaVu Sans" font-size="14" font-weight="700" fill="#0F172A">Group Negotiation &amp; IPC</text>
+    <text x="68" y="329" font-family="DejaVu Sans Mono" font-size="11.8" fill="#1E293B">_negotiate_group() + symm.rendezvous()</text>
+    <text x="68" y="348" font-family="DejaVu Sans" font-size="11.8" fill="#475569">SM120 / P2P / !LOC check · double-barrier close()</text>
+
+    <rect x="554" y="284" width="494" height="74" rx="8" fill="#FFFBEB" stroke="#D97706" stroke-width="1.5"/>
+    <text x="570" y="308" font-family="DejaVu Sans" font-size="14" font-weight="700" fill="#92400E">Dimensionless R Planner (LRU-64)</text>
+    <text x="570" y="329" font-family="DejaVu Sans Mono" font-size="11.8" fill="#92400E">R = T_gemm / T_comm  (SM*clk vs 53 GB/s)</text>
+    <text x="570" y="348" font-family="DejaVu Sans" font-size="11.8" fill="#475569">Ramp (&lt;0.55) | Balanced | Taper (&gt;1.15)</text>
+
+    <rect x="1064" y="284" width="484" height="74" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
+    <text x="1080" y="308" font-family="DejaVu Sans" font-size="14" font-weight="700" fill="#1E3A8A">4 Ordered CustomOps</text>
+    <text x="1080" y="329" font-family="DejaVu Sans Mono" font-size="11.8" fill="#1E40AF">overlap_{fp8_scaled,bf16,svdq_w8a8,fp8}</text>
+    <text x="1080" y="348" font-family="DejaVu Sans Mono" font-size="11.5" font-weight="700" fill="#065F46">EffectType.ORDERED  (compile &amp; Graph safe)</text>
+  </g>
+
+  <!-- Connector 2 -> 3 -->
+  <line x1="800" y1="372" x2="800" y2="398" stroke="#2563EB" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <text x="816" y="390" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#1E40AF">Pybind11  cache_dit._C_ops  (SM120a build)</text>
+
+  <!-- LAYER 3: Modular C++ Runtime & GreenContextPair -->
+  <g id="layer-3">
+    <rect x="36" y="402" width="1528" height="236" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4"/>
+    <text x="52" y="425" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#334155">LAYER 3 · MODULAR 10-FILE C++ RUNTIME &amp; GREEN CONTEXT  (csrc/kernels/gc_tp/)</text>
+
+    <!-- Left Card: GreenContextPair -->
+    <rect x="52" y="438" width="738" height="186" rx="10" fill="#F5F3FF" stroke="#7C3AED" stroke-width="1.8"/>
+    <rect x="52" y="438" width="738" height="32" rx="10" fill="#EDE9FE"/>
+    <rect x="52" y="458" width="738" height="12" fill="#EDE9FE"/>
+    <text x="68" y="460" font-family="DejaVu Sans" font-size="14.5" font-weight="700" fill="#5B21B6">GreenContextPair — green_ctx.h</text>
+    <rect x="616" y="445" width="160" height="19" rx="9" fill="#7C3AED"/>
+    <text x="696" y="458" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.8" font-weight="700" fill="#FFFFFF">SM + WQ Isolation</text>
+
+    <!-- Reverse-aligned SM bars -->
+    <rect x="68" y="482" width="706" height="82" rx="7" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1.2"/>
+    <text x="82" y="502" font-family="DejaVu Sans Mono" font-size="11.5" font-weight="700" fill="#5B21B6">compute_sm_target = floor((total_sms - 4) / 8) * 8   (SM120 align = 8)</text>
+
+    <text x="82" y="527" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#0F172A">PRO 6000 (188):</text>
+    <rect x="206" y="512" width="424" height="21" rx="4" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="418" y="527" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.2" font-weight="700" fill="#1E40AF">184 SM Compute GC</text>
+    <rect x="636" y="512" width="126" height="21" rx="4" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="699" y="527" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#5B21B6">4 SM (8 CTA)</text>
+
+    <text x="82" y="554" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#0F172A">PRO 5000 (110):</text>
+    <rect x="206" y="539" width="376" height="21" rx="4" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="394" y="554" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.2" font-weight="700" fill="#1E40AF">104 SM Compute GC</text>
+    <rect x="588" y="539" width="174" height="21" rx="4" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.2"/>
+    <text x="675" y="554" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#5B21B6">6 SM (12 CTA)</text>
+
+    <!-- Bottom pill row -->
+    <rect x="68" y="574" width="706" height="38" rx="7" fill="#FFFFFF" stroke="#C4B5FD" stroke-width="1.2"/>
+    <text x="82" y="598" font-family="DejaVu Sans" font-size="12" fill="#334155">· X-macro <tspan font-family="DejaVu Sans Mono" fill="#5B21B6">dlopen(libcuda)</tspan>   · <tspan font-family="DejaVu Sans Mono" font-weight="700" fill="#5B21B6">GREEN_CTX_BALANCED</tspan>   · Drain-before-destroy</text>
+
+    <!-- Right Card: Thin Orchestrator -->
+    <rect x="806" y="438" width="742" height="186" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.8"/>
+    <rect x="806" y="438" width="742" height="32" rx="10" fill="#DBEAFE"/>
+    <rect x="806" y="458" width="742" height="12" fill="#DBEAFE"/>
+    <text x="822" y="460" font-family="DejaVu Sans" font-size="14.5" font-weight="700" fill="#1E3A8A">Thin Orchestrator — gc_tp.cpp + comm_common.h</text>
+    <rect x="1402" y="445" width="132" height="19" rx="9" fill="#2563EB"/>
+    <text x="1468" y="458" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.8" font-weight="700" fill="#FFFFFF">Zero __global__</text>
+
+    <!-- Plan::run_overlapped 4 pills -->
+    <rect x="822" y="482" width="710" height="82" rx="7" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
+    <text x="836" y="503" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#1E40AF">Plan::run_overlapped&lt;LaunchChunk&gt;()  -&gt;  4 GEMM paths</text>
+
+    <rect x="836" y="514" width="166" height="40" rx="6" fill="#EFF6FF" stroke="#60A5FA" stroke-width="1.2"/>
+    <text x="919" y="531" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.2" font-weight="700" fill="#1E40AF">Scaled FP8</text>
+    <text x="919" y="547" text-anchor="middle" font-family="DejaVu Sans" font-size="10.4" fill="#475569">fp8/gemm.cuh wave-cost</text>
+
+    <rect x="1012" y="514" width="166" height="40" rx="6" fill="#ECFDF5" stroke="#34D399" stroke-width="1.2"/>
+    <text x="1095" y="531" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.2" font-weight="700" fill="#065F46">Dense BF16</text>
+    <text x="1095" y="547" text-anchor="middle" font-family="DejaVu Sans" font-size="10.4" fill="#475569">Bf16LtGemm (splitK=1)</text>
+
+    <rect x="1188" y="514" width="172" height="40" rx="6" fill="#F5F3FF" stroke="#A78BFA" stroke-width="1.2"/>
+    <text x="1274" y="531" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.2" font-weight="700" fill="#5B21B6">SVDQ W8A8</text>
+    <text x="1274" y="547" text-anchor="middle" font-family="DejaVu Sans" font-size="10.4" fill="#475569">launch_gemm_w8a8_rows</text>
+
+    <rect x="1370" y="514" width="150" height="40" rx="6" fill="#FFFBEB" stroke="#FBBF24" stroke-width="1.2"/>
+    <text x="1445" y="531" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.2" font-weight="700" fill="#92400E">Unit E4M3</text>
+    <text x="1445" y="547" text-anchor="middle" font-family="DejaVu Sans" font-size="10.4" fill="#475569">gemm_unit_e4m3.cu</text>
+
+    <!-- PcieWorkspace bottom strip -->
+    <rect x="822" y="574" width="710" height="38" rx="7" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
+    <text x="836" y="598" font-family="DejaVu Sans" font-size="12" fill="#334155">· <tspan font-family="DejaVu Sans Mono" font-weight="700" fill="#1E40AF">PcieWorkspace</tspan>: IPC slab ([0..263] FI | [272..511] CE) + <tspan font-family="DejaVu Sans Mono" fill="#1E40AF">compute_sms()</tspan> -&gt; CUTLASS</text>
+  </g>
+
+  <!-- Connector 3 -> 4 -->
+  <g id="fanout">
+    <line x1="1177" y1="638" x2="1177" y2="660" stroke="#2563EB" stroke-width="2"/>
+    <line x1="316" y1="660" x2="1336" y2="660" stroke="#2563EB" stroke-width="2"/>
+    <line x1="316" y1="660" x2="316" y2="682" stroke="#059669" stroke-width="2" marker-end="url(#arrowEmerald)"/>
+    <line x1="852" y1="660" x2="852" y2="682" stroke="#7C3AED" stroke-width="2" marker-end="url(#arrowViolet)"/>
+    <line x1="1336" y1="660" x2="1336" y2="682" stroke="#D97706" stroke-width="2" marker-end="url(#arrowAmber)"/>
+  </g>
+
+  <!-- LAYER 4: 3 Isolated Comm Backends -->
+  <g id="layer-4">
+    <!-- Backend A -->
+    <rect x="36" y="688" width="560" height="148" rx="10" fill="#ECFDF5" stroke="#059669" stroke-width="2.2"/>
+    <rect x="36" y="688" width="560" height="32" rx="10" fill="#D1FAE5"/>
+    <rect x="36" y="708" width="560" height="12" fill="#D1FAE5"/>
+    <text x="52" y="710" font-family="DejaVu Sans" font-size="14" font-weight="700" fill="#065F46">Backend A · TP2 CE + Stream-MemOp</text>
+    <rect x="496" y="695" width="88" height="19" rx="9" fill="#059669"/>
+    <text x="540" y="708" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.5" font-weight="700" fill="#FFFFFF">PRIMARY</text>
+
+    <text x="52" y="742" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#065F46">comm_tp2_ce.cu  (0 FlashInfer include)</text>
+    <text x="52" y="766" font-family="DejaVu Sans" font-size="12.5" fill="#1E293B">· 3 Streams + 4 Events · 0-SM DMA (~53.5 GB/s)</text>
+    <text x="52" y="789" font-family="DejaVu Sans" font-size="12.5" fill="#1E293B">· cuStreamBatchMemOp_v2 3-slot ring (0 -&gt; 1 -&gt; 0)</text>
+    <text x="52" y="814" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#065F46">Zero spin kernels · 128-CTA tail · CUDA Graph safe</text>
+
+    <!-- Backend B -->
+    <rect x="616" y="688" width="472" height="148" rx="10" fill="#F5F3FF" stroke="#7C3AED" stroke-width="1.6"/>
+    <rect x="616" y="688" width="472" height="32" rx="10" fill="#EDE9FE"/>
+    <rect x="616" y="708" width="472" height="12" fill="#EDE9FE"/>
+    <text x="632" y="710" font-family="DejaVu Sans" font-size="14" font-weight="700" fill="#5B21B6">Backend B · TP4 Dual-Half CE</text>
+
+    <text x="632" y="742" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#5B21B6">comm_tp4_ce.cu  (0 FlashInfer include)</text>
+    <text x="632" y="766" font-family="DejaVu Sans" font-size="12.5" fill="#1E293B">· 4-slot x 3-ch bijection (Pair / Cross / Final)</text>
+    <text x="632" y="789" font-family="DejaVu Sans" font-size="12.5" fill="#1E293B">· barrier_stream (tp4_barrier4_kernel)</text>
+    <text x="632" y="814" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#5B21B6">Fixed order: (((r0 + r1) + r2) + r3)</text>
+
+    <!-- Backend C -->
+    <rect x="1108" y="688" width="456" height="148" rx="10" fill="#FFFBEB" stroke="#D97706" stroke-width="1.6"/>
+    <rect x="1108" y="688" width="456" height="32" rx="10" fill="#FEF3C7"/>
+    <rect x="1108" y="708" width="456" height="12" fill="#FEF3C7"/>
+    <text x="1124" y="710" font-family="DejaVu Sans" font-size="14" font-weight="700" fill="#92400E">Backend C · FlashInfer Fallback</text>
+
+    <text x="1124" y="742" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#92400E">comm_flashinfer.cu  (sole FlashInfer TU)</text>
+    <text x="1124" y="766" font-family="DejaVu Sans" font-size="12.5" fill="#1E293B">· Unit E4M3 / TP8 / non-CE (~40 GB/s)</text>
+    <text x="1124" y="789" font-family="DejaVu Sans" font-size="12.5" fill="#1E293B">· 4-CTA SM-push + FallbackCommSyncGuard</text>
+    <text x="1124" y="814" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#92400E">E4m3x4 / Bf16Pair zero-sentinel specs</text>
+  </g>
+</svg>

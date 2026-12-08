@@ -259,24 +259,27 @@ class QW8A8Linear(nn.Module):
       into the public shape.
     """
 
+    qx, sx = self.quantize_input(x)
+    return self.forward_quant(qx, sx, x.shape[:-1], activation=activation)
+
+  def quantize_input(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize the full local input with the layer's K alignment and scale granularity.
+
+    :param x: BF16 activation ``[..., in_features]`` on CUDA.
+    :returns: ``(qx, sx)`` quantized E4M3 activation and FP32 scale tensor.
+    """
     if x.dtype != torch.bfloat16:
       raise ValueError(f"QW8A8Linear expects bfloat16 activations, got {x.dtype}.")
     if self.qweight.dtype != torch.float8_e4m3fn or self.wscales.dtype != torch.float32:
       raise RuntimeError("QW8A8Linear buffers were cast after quantization; do not call "
                          "`.to(dtype)` on a quantized module.")
-    leading_shape = x.shape[:-1]
     flat = x.reshape(-1, self.in_features)
     if self.quantized_in_features != self.in_features:
       flat = F.pad(flat, (0, self.quantized_in_features - self.in_features))
-    # Both branches implement the same amax/448 recipe. Eager uses one custom-op
-    # boundary; compile uses ordinary torch ops so Inductor can fuse quantization
-    # with neighboring pointwise/reduction work. fp8_gemm below still selects
-    # the CUTLASS collective by default in either execution mode.
+    # Inductor can fuse the pure PyTorch quantizer with neighboring operations.
     if torch.compiler.is_compiling():
-      qx, sx = fp8_quantize_torch(flat, mode=self.mode)
-    else:
-      qx, sx = fp8_quantize(flat, mode=self.mode)
-    return self.forward_quant(qx, sx, leading_shape, activation=activation)
+      return fp8_quantize_torch(flat, mode=self.mode)
+    return fp8_quantize(flat, mode=self.mode)
 
   def dequantize_weight(self) -> torch.Tensor:
     """Reconstruct the dense FP32-equivalent weight for diagnostics.

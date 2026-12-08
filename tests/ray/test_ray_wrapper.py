@@ -11,6 +11,7 @@ from unittest.mock import call, patch
 import pytest
 import torch
 from diffusers import DiffusionPipeline
+from diffusers.models.modeling_utils import ModelMixin
 
 import cache_dit
 from cache_dit import ParallelismConfig
@@ -1059,3 +1060,149 @@ def test_ray_wrapper_flux_example_init_fn_psnr() -> None:
   psnr, count = compute_psnr(str(baseline_path), str(ray_path))
   assert count == 1
   assert psnr is not None and psnr > 20.0
+
+
+def test_ray_tp_overlap_options_device_compile_and_shutdown(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """Verify Ray tp_overlap keeps peer GPUs visible, maps gpu_ids, compiles deterministically, and
+  releases IPC sessions before destroying the worker process group."""
+  from cache_dit.ray import engine as ray_engine
+  from cache_dit.ray import worker as ray_worker
+
+  cfg = ParallelismConfig(
+    tp_size=2,
+    tp_overlap=True,
+    use_ray=True,
+    ray_use_compile=True,
+    ray_worker_options={
+      "num_cpus": 1,
+      "runtime_env": {
+        "env_vars": {
+          "CUSTOM": "1"
+        }
+      },
+    },
+  )
+  opts = ray_engine._worker_options(cfg)
+  assert opts["num_gpus"] == 1 and opts["num_cpus"] == 1
+  assert opts["runtime_env"]["env_vars"] == {
+    "CUSTOM": "1",
+    "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
+  }
+
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+  monkeypatch.setattr(ray, "is_initialized", lambda: True)
+  monkeypatch.setattr(ray, "get_gpu_ids", lambda: ["3"])
+  monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+  assert ray_worker._resolve_worker_device() == torch.device("cuda", 1)
+  monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+  monkeypatch.setattr(ray, "get_gpu_ids", lambda: [2])
+  assert ray_worker._resolve_worker_device() == torch.device("cuda", 2)
+
+  compile_calls: list[dict] = []
+  compilable = SimpleNamespace(compile_repeated_blocks=lambda **kw: compile_calls.append(kw))
+  ray_worker._maybe_compile_transformer(compilable, cfg)
+  assert compile_calls == [{"options": {"deterministic": True}}]
+
+  from torch._inductor import config as inductor_config
+
+  compile_calls.clear()
+  monkeypatch.delattr(inductor_config, "deterministic", raising=False)
+  ray_worker._maybe_compile_transformer(compilable, cfg)
+  assert compile_calls == [{}]
+
+  order: list[str] = []
+  monkeypatch.setattr("cache_dit.distributed.tp_overlap.release_tp_overlap",
+                      lambda _obj: order.append("release"))
+  monkeypatch.setattr(ray_worker, "destroy_worker_process_group", lambda: order.append("destroy"))
+
+  tf_worker = object.__new__(ray_worker.RayTransformerWorker)
+  tf_worker.transformer = torch.nn.Linear(4, 4)
+  tf_worker.shutdown()
+  assert order == ["release", "destroy"]
+
+  order.clear()
+  pipe_worker = object.__new__(ray_worker.RayPipelineWorker)
+  pipe_worker.pipe = ToyPipeline(_toy_transformer())
+  pipe_worker.shutdown()
+  assert order == ["release", "destroy"]
+
+
+class _ToyTpOverlapTransformer(ModelMixin):
+  """Minimal ModelMixin transformer with a colwise->rowwise TP pair for Ray overlap tests."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.fc1 = torch.nn.Linear(128, 256, bias=False, dtype=torch.bfloat16)
+    self.fc2 = torch.nn.Linear(256, 128, bias=True, dtype=torch.bfloat16)
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    return self.fc2(self.fc1(hidden_states))
+
+
+def _make_ray_tp_overlap_pipe() -> ToyPipeline:
+  from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+  from cache_dit.distributed.transformers.register import (
+    TensorParallelismPlanner,
+    TensorParallelismPlannerRegister,
+  )
+
+  if "_ToyTpOverlap" not in TensorParallelismPlannerRegister._tp_planner_registry:
+
+    @TensorParallelismPlannerRegister.register("_ToyTpOverlap")
+    class _ToyTpOverlapPlanner(TensorParallelismPlanner):
+
+      def _apply(self, transformer, parallelism_config, **kwargs):
+        plan = {"fc1": ColwiseParallel(), "fc2": RowwiseParallel()}
+        return parallelize_module(transformer, self.mesh(parallelism_config), plan), [plan]
+
+  torch.manual_seed(42)
+  return ToyPipeline(_ToyTpOverlapTransformer())
+
+
+@pytest.mark.skipif(not cache_dit.kernels.cuda_ext_is_available() or torch.cuda.device_count() < 2,
+                    reason="Requires CUDA extension and two SM120 GPUs")
+@pytest.mark.parametrize("quant_type", [None, "float8_per_row"])
+def test_ray_pipeline_tp2_overlap_bit_exact(quant_type: str | None) -> None:
+  sm120 = all(torch.cuda.get_device_capability(i) == (12, 0) for i in (0, 1))
+  if not sm120 or not all(torch.cuda.can_device_access_peer(i, 1 - i) for i in (0, 1)):
+    pytest.skip("Requires two peer-accessible SM120 GPUs")
+
+  runtime_env = {"env_vars": {"PYTHONPATH": f"{_REPO_ROOT / 'tests' / 'ray'}:{_REPO_ROOT / 'src'}"}}
+  qcfg = (None if quant_type is None else QuantizeConfig(
+    backend="cache_dit", quant_type=quant_type, regional_quantize=False))
+  torch.manual_seed(7)
+  hidden = torch.randn(1, 64, 128, dtype=torch.bfloat16) * 0.25
+
+  base_cfg = ParallelismConfig(
+    tp_size=2,
+    tp_overlap=False,
+    use_ray=True,
+    ray_runtime_env=runtime_env,
+    ray_transfer_fn=_make_ray_tp_overlap_pipe,
+  )
+  ov_cfg = ParallelismConfig(
+    tp_size=2,
+    tp_overlap=True,
+    use_ray=True,
+    ray_runtime_env=runtime_env,
+    ray_transfer_fn=_make_ray_tp_overlap_pipe,
+  )
+  base_engine = cache_dit.enable_cache(None, parallelism_config=base_cfg, quantize_config=qcfg)
+  try:
+    ref = base_engine(hidden)
+  finally:
+    base_engine.shutdown()
+
+  ov_engine = cache_dit.enable_cache(None, parallelism_config=ov_cfg, quantize_config=qcfg)
+  try:
+    actual = ov_engine(hidden)
+  finally:
+    ov_engine.shutdown()
+
+  if quant_type is None:
+    # DTensor fuses bias into rank-0 addmm before all_reduce; overlap adds bias once after SUM.
+    torch.testing.assert_close(actual, ref, rtol=1e-2, atol=1e-2)
+  else:
+    assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))

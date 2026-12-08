@@ -45,7 +45,10 @@ ONLINE_QUANT_TYPES = (
   "int8_weight_only",
   "int4_weight_only",
 )
-TRANSFORMER_QUANT_TYPES = ONLINE_QUANT_TYPES + SVDQ_DQ_QUANT_TYPES + ("bitsandbytes_4bit", )
+TRANSFORMER_QUANT_TYPES = ONLINE_QUANT_TYPES + SVDQ_DQ_QUANT_TYPES + (
+  "bitsandbytes_4bit",
+  "w8a8_npu",
+)
 # Text encoders are quantized online after loading (or by bitsandbytes at load time); low-bit and
 # SVDQ runtimes are transformer-only.
 TEXT_ENCODER_QUANT_TYPES = (
@@ -485,8 +488,8 @@ class QuantizeConfig:
   blocks, while `svdq_kwargs` contains backend-specific controls for the SVDQ path.
   """
 
-  # Quantization backend. AUTO keeps the historical routing (`svdq*` uses the native
-  # CACHE_DIT path, every other type uses TORCHAO). An explicit CACHE_DIT with one of
+  # Quantization backend. AUTO uses MINDIESD for W8A8 on NPU, CACHE_DIT for SVDQ/MXFP4,
+  # and TORCHAO otherwise. An explicit CACHE_DIT with one of
   # the three float8 types selects cache-dit's own FP8 kernels; quant_type="nvfp4"
   # selects cache-dit's online NVFP4 path (torch._scaled_mm by default).
   backend: str | QuantizeBackend | None = QuantizeBackend.AUTO
@@ -645,12 +648,24 @@ class QuantizeConfig:
     if isinstance(self.backend, str):
       self.backend = QuantizeBackend.from_str(self.backend)
     if self.backend == QuantizeBackend.AUTO:
-      if self.quant_type.lower().startswith("svdq"):
-        self.backend = QuantizeBackend.CACHE_DIT
-      elif self.quant_type.lower().startswith("mxfp4"):
+      if self.quant_type == "w8a8_npu":
+        self.backend = QuantizeBackend.MINDIESD
+      elif self.quant_type.startswith(("svdq", "mxfp4")):
         self.backend = QuantizeBackend.CACHE_DIT
       else:
         self.backend = QuantizeBackend.TORCHAO
+    if self.quant_type == "w8a8_npu" and self.backend != QuantizeBackend.MINDIESD:
+      raise ValueError("w8a8_npu requires backend='auto' or backend='mindiesd'.")
+    if self.backend == QuantizeBackend.MINDIESD:
+      if self.quant_type != "w8a8_npu":
+        raise ValueError("The MindIE-SD backend requires quant_type='w8a8_npu'.")
+      if self.calibrate_fn is not None or self.serialize_to is not None:
+        raise ValueError("MindIE-SD W8A8 is online-only; calibration and serialization are "
+                         "unsupported.")
+      if (self.components_to_quantize is not None or self.precision_plan is not None
+          or self.observer is not None):
+        raise ValueError("MindIE-SD W8A8 supports one Transformer without a precision plan "
+                         "or layer observers.")
     if (self.fp8_fused_mlp and
         (self.backend != QuantizeBackend.CACHE_DIT or self.quant_type not in _CACHE_DIT_FP8_TYPES)):
       raise ValueError("fp8_fused_mlp=True requires backend='cache_dit' and one of "
@@ -660,7 +675,8 @@ class QuantizeConfig:
         and (self.backend != QuantizeBackend.CACHE_DIT or self.quant_type != "nvfp4")):
       raise ValueError("fp4_fused_mlp=True requires backend='cache_dit' and quant_type='nvfp4'; "
                        f"got backend={self.backend}, quant_type={self.quant_type!r}.")
-    assert QuantizeBackend.is_supported(
+    # MindIE-SD checks its optional runtime before loading or modifying the model.
+    assert self.backend == QuantizeBackend.MINDIESD or QuantizeBackend.is_supported(
       self.backend, self.quant_type, raw_svdq_kwargs
     ), f"Quantization backend {self.backend} is not supported for quant_type " \
        f"{self.quant_type!r} in this environment."

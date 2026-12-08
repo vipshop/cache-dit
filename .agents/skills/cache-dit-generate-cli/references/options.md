@@ -42,6 +42,7 @@ cache-dit-generate [task] [model] [options]
 | `--lora-path` | None | Override LoRA weights |
 | `--transformer-path` | None | Override the transformer checkpoint |
 | `--launch-config` | None | Canonical launch YAML shared by generate and serve |
+| `--ray-device {cuda,npu}` | `cuda` | Shared with serve. `npu` runs BF16 text-to-image on one Ray NPU worker; `cuda` keeps the existing generate launcher behavior. |
 
 Model resolution: an exact registered name wins; otherwise the selector is matched as a model
 path against the registered default models. `list` prints every registered model.
@@ -225,6 +226,7 @@ requires Ulysses `> 1`.
 | `text` | False | Add the text encoder (TE-P) |
 | `controlnet` | False | Add ControlNet |
 | `local_weight_shards` | False | Initialize supported MiniMax-H3 video TP and Qwen3-VL TE-P weights from CPU slices |
+| `tp_overlap` | False | SM120 rowwise GEMM + PCIe AllReduce overlap (requires `tp=2` or `tp=4`, native FP8 `backend=cache_dit` / checkpoint, `svdq_fp8_*`, or BF16 `RowwiseParallel`; incompatible with `bitsandbytes_4bit`) |
 | `ulysses_anything` | False | Uneven Ulysses split (UAA) |
 | `ulysses_async` | False | Async Ulysses |
 | `ring_rotate_method` | `p2p` | `p2p` or `allgather` |
@@ -237,6 +239,7 @@ Component keys are modifiers: a value with only `vae=true`, `text=true`, `contro
 processes otherwise. CLI auto-launch reads degrees from `--parallel-config` or the `parallel` section
 of `--launch-config`. Set `local_weight_shards=true` in the same `--parallel-config` value, or under
 `parallel` in the launch YAML; it requires `tp > 1` or `text=true` with an active degree.
+`tp_overlap=true` requires `tp=2` or `tp=4` (including hybrid CP+TP) and supports `--launcher auto/ray/local`, `torchrun`, and Ray serve (peer GPUs stay visible in `CUDA_VISIBLE_DEVICES`).
 [Multi-GPU examples](../../../../docs/EXAMPLES.md#multi-gpu)
 
 ## Offload
@@ -358,6 +361,14 @@ Single-GPU serving uses one Ray actor through `ray_allow_single_worker=True`; mu
 per rank. Component compile settings map to `ray_compile_*`, worker-local text-encoder quantization and
 offload settings map to serializable `ray_*` fields, and component names map to
 `extra_parallel_modules`; the driver never serializes component modules into the config.
+
+For `--ray-device npu` in generate or serve, use a BF16 text-to-image model on one Ray worker and at least one
+warmup (`--warmup 1`). Quantization, pre-quantized checkpoints, and parallel execution are
+rejected. Set `ASCEND_RT_VISIBLE_DEVICES` before starting Ray on the node hosting the worker.
+The worker binds its assigned card as local `npu:0` and defaults to CPU random generators.
+In generate, use the default launcher or `--launcher ray` and `--repeat >= 1`.
+See the [offline recipe](../SKILL.md#22-ascend-单-npu-离线文生图) and
+[HTTP recipe](../SKILL.md#34-ascend-单-npu-文生图).
 
 Serve rejects CUDA Graph, full graph, transformer/text/controlnet dynamic compile, max-autotune,
 disabling regional compile, device-map, and profiler/memory tracking. VAE tiling/slicing cannot be

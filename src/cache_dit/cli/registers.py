@@ -469,7 +469,9 @@ class ModelInput:
           summary_str += f"- {k}: Not a valid list of frames\n"
       elif k == "generator":
         # Show seed and device info
-        if isinstance(v, torch.Generator):
+        if isinstance(v, RayGeneratorSpec):
+          summary_str += f"- {k}: Ray worker device {v.device or 'auto'}, seed {v.seed}\n"
+        elif isinstance(v, torch.Generator):
           gen_device = v.device if hasattr(v, "device") else "cpu"
           gen_seed = v.initial_seed() if hasattr(v, "initial_seed") else "N/A"
           summary_str += f"- {k}: device {gen_device}, seed {gen_seed}\n"
@@ -753,9 +755,15 @@ class ModelConfig:
       raise ValueError(
         "device_map=balanced is not supported for pre-quantized pipeline components; "
         "use cpu_offload, sequential_cpu_offload or layerwise offload instead.")
+    cli_lora_path = getattr(args, "lora_path", None)
+    if (quantized_manifest is not None and cli_lora_path
+        and cli_lora_path != self.lora_weights_path):
+      raise ValueError("--lora-path cannot be fused into a pre-quantized checkpoint; use the float "
+                       "checkpoint instead.")
     if quantized_manifest is not None and self.has_lora:
-      raise ValueError("LoRA fusion into a pre-quantized checkpoint is not supported; fuse LoRA "
-                       "before running cache_dit.convert.")
+      adapter = self.lora_weights_name or self.lora_weights_path
+      raise ValueError("LoRA fusion into a pre-quantized checkpoint is not supported "
+                       f"(configured LoRA: {adapter}); use the float checkpoint instead.")
     offline_kwargs = {"local_files_only": True} if quantized_manifest is not None else {}
     if self.is_modular_pipeline:
       # diffusers modular pipelines load the pipeline class from the model config first, then
@@ -812,6 +820,8 @@ class ModelConfig:
         local_files_only.update({name: True for name in local_components})
         load_kwargs["local_files_only"] = local_files_only
       pipe.load_components(**load_kwargs)
+      if self.has_lora:
+        self._load_modular_lora(pipe, args)
       if self.post_init_hook is not None:
         self.post_init_hook(pipe, **kwargs)
       return pipe
@@ -929,11 +939,47 @@ class ModelConfig:
       custom_components_kwargs[name] = None
     return custom_components_kwargs
 
+  def _load_modular_lora(self, pipe: Any, args: argparse.Namespace) -> None:
+    if not hasattr(pipe, "load_lora_weights"):
+      raise ValueError(f"{type(pipe).__name__} does not support loading LoRA weights.")
+    trunk_name = "transformer_ref" if self.modular_workflow == "ref2va" else "transformer"
+    trunk = getattr(pipe, trunk_name, None)
+    if trunk is None:
+      raise ValueError(
+        f"The `{self.modular_workflow}` workflow expects a `{trunk_name}` component, but "
+        f"{type(pipe).__name__} has none.")
+
+    lora_kwargs = {"weight_name": self.lora_weights_name} if self.lora_weights_name else {}
+    pipe.load_lora_weights(self.lora_weights_path, **lora_kwargs)
+
+    # Upstream load_lora_weights warns and returns silently on unmatched keys; verify attachment.
+    from peft.tuners.tuners_utils import BaseTunerLayer
+    if not any(isinstance(module, BaseTunerLayer) for module in trunk.modules()):
+      adapter_desc = (os.path.join(self.lora_weights_path, self.lora_weights_name)
+                      if self.lora_weights_name else self.lora_weights_path)
+      raise RuntimeError(
+        f"LoRA adapter {adapter_desc} did not land on {trunk_name}: no PEFT BaseTunerLayer "
+        "was attached.")
+
+    if getattr(args, "disable_fuse_lora", False):
+      logger.warning(
+        f"Keeping LoRA adapter on {trunk_name} as unfused PEFT layers (--disable-fuse-lora). "
+        "Tensor parallelism and regional quantization require fused weights.")
+      return
+
+    # Explicit component list avoids fuse_lora silently skipping an unloaded partition;
+    # safe_fusing checks the merged weights for NaN and Inf.
+    pipe.fuse_lora(components=[trunk_name], safe_fusing=True)
+    pipe.unload_lora_weights()
+    if any(isinstance(module, BaseTunerLayer) for module in trunk.modules()):
+      raise RuntimeError(
+        f"fuse_lora(components=[{trunk_name!r}]) left PEFT layers behind on {trunk_name}; "
+        "parallelism and regional quantization require unfused wrapper layers to be removed.")
+    logger.info(f"Fused and unloaded LoRA weights into {trunk_name}.")
+
   @property
   def has_lora(self) -> bool:
-    return (self.lora_weights_path is not None and os.path.exists(self.lora_weights_path)
-            and self.lora_weights_name is not None
-            and os.path.exists(os.path.join(self.lora_weights_path, self.lora_weights_name)))
+    return bool(self.lora_weights_path)
 
   def _pipeline_quantization_config(
       self, args: argparse.Namespace) -> Optional[PipelineQuantizationConfig]:
@@ -1237,6 +1283,9 @@ class ModelAdapter:
 
       disable_ray_pipeline_parallelism(self.pipe)
     else:
+      from ..distributed.tp_overlap import release_tp_overlap
+
+      release_tp_overlap(self.pipe)
       maybe_destroy_distributed()
 
   def run(self) -> None:

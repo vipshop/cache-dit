@@ -46,7 +46,7 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate black-forest-labs/FLU
   --compile-config 'transformer'
 ```
 
-<p align="justify"><b>Serve CLI</b>: To serve a model through the OpenAI-compatible API, use <b><i>cache_dit.serve</i></b>. The MiniMax-H3 command below is the validated eight-GPU full recipe for T2VA:</p>
+<p align="justify"><b>Serve CLI</b>: To serve a model through the OpenAI-compatible API, use <b><i>cache_dit.serve</i></b>. The MiniMax-H3 command below is the validated eight-GPU full recipe for T2VA and the simple serving recipe for  FLUX.1-dev with <b>Huawei Ascend NPUs</b>:</p>
 
 ```bash
 # TP2 + Ulysses4 + TE/VAE-P + Cache + FP8 GEMM + FP4 Attn + Compile (PRO 5000: 1027s -> ⚡️53s).
@@ -58,6 +58,13 @@ CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.serve MiniMaxAI/MiniMa
   --attn-config 'FFPA,bits=4' \
   --compile-config 'transformer' \
   --port 8000
+
+# Simple serving recipe for Huawei Ascend NPUs. Required mindiesd and torch_npu library.
+# mindie-sd installation: https://mindie-sd.readthedocs.io/en/latest/zh/installation.html
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve black-forest-labs/FLUX.1-dev \
+  --cache-config 'DBCache,rdt=0.12' \
+  --quantize-config 'w8a8_npu' \
+  --ray-device npu 
 ```
 
 <p align="justify">Call the OpenAI-compatible videos endpoint with a prompt; size, frames, and sampling use the server defaults:</p>
@@ -94,14 +101,14 @@ curl -s http://localhost:8000/v1/images/generations --json '{"prompt": "A glass 
   <img src=docs/assets/quantization_qwen21_turbo.png >
 </div>
 
-<p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">quick examples</a>. Detailed usage and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
+<p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">quick examples</a>. The <a href="https://cache-dit.readthedocs.io/en/latest/user_guide/COMFYUI/"> ComfyUI </a> usage and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
 
 ## 🌐Community Integration
 
 <p align="justify">Cache-DiT is integrated with 
   <a href="https://github.com/xdit-project/xDiT/tree/main/xfuser/model_executor/cache/adapters/cache_dit">xDiT</a>, 
   <a href="https://github.com/xLLM-AI/xllm/blob/main/xllm/python/dit/cache_dit/runtime.py">xLLM</a>,
-  <a href="https://github.com/Jasonzzt/ComfyUI-CacheDiT">ComfyUI</a>, 
+  <a href="https://cache-dit.readthedocs.io/en/latest/user_guide/COMFYUI/">ComfyUI</a>, 
   <a href="https://nvidia.github.io/TensorRT-LLM/models/visual-generation.html#cache-dit">TensorRT-LLM</a>, 
   <a href="https://github.com/sgl-project/sglang-omni/blob/abc7640446629a837d043355ff7a756eb2a0190a/sglang_omni/models/minimax_music3/dit.py#L329">SGLang Omni</a>, 
   <a href="https://docs.sglang.io/diffusion/performance/cache/cache_dit.html">SGLang Diffusion</a>, 

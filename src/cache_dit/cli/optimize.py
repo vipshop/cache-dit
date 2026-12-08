@@ -38,16 +38,23 @@ from .quantize import (
 logger = init_logger(__name__)
 
 
+def _steps_mask_total(args, cache_config, default_num_inference_steps):
+  """Resolve the number of denoising steps represented by a computation mask."""
+  if default_num_inference_steps is not None:
+    return default_num_inference_steps
+  cache_steps = getattr(cache_config, "num_inference_steps", None)
+  if cache_steps is not None:
+    return cache_steps
+  assert (args.num_inference_steps
+          is not None), "num_inference_steps (--steps) must be provided for steps mask."
+  return args.num_inference_steps
+
+
 def _build_dbcache_config(args, cache_config, default_num_inference_steps, **kwargs):
   steps_computation_mask = None
   if args.steps_mask and args.mask_policy is not None:
     logger.info(f"Using steps computation mask with policy: {args.mask_policy} for caching.")
-    if default_num_inference_steps is None:
-      assert (args.num_inference_steps
-              is not None), "num_inference_steps (--steps) must be provided for steps mask."
-      num_inference_steps = args.num_inference_steps
-    else:
-      num_inference_steps = default_num_inference_steps
+    num_inference_steps = _steps_mask_total(args, cache_config, default_num_inference_steps)
     steps_computation_mask = steps_mask(
       total_steps=num_inference_steps,
       mask_policy=args.mask_policy,
@@ -109,7 +116,7 @@ def _validate_ray_flags(args, pipe) -> None:
   ]
   enabled = [name for active, name in unsupported if active]
   if enabled:
-    raise ValueError("The following flags are not supported by the Ray serve executor: " +
+    raise ValueError("The following flags are not supported by the Ray pipeline executor: " +
                      ", ".join(enabled))
 
   if args.parallel_vae and (args.vae_tiling or args.vae_slicing):
@@ -225,6 +232,7 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     ulysses_size=sizes[0],
     ring_size=sizes[1],
     tp_size=sizes[2],
+    tp_overlap=getattr(args, "tp_overlap", False),
     backend=ParallelismBackend.AUTO,
     attention_backend=args.attn or "native",
     extra_parallel_modules=_extra_parallel_module_names(
@@ -250,9 +258,14 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     ray_offload_kwargs=_ray_adaln_kwargs(args),
     ray_vae_tiling=args.vae_tiling,
     ray_vae_slicing=args.vae_slicing,
-    ray_address=args.ray_address,
-    ray_runtime_env=args.ray_runtime_env,
-    ray_transfer_backend=args.ray_transfer_backend,
+    ray_worker_options=({
+      "resources": {
+        "NPU": 1
+      }
+    } if getattr(args, "ray_device", "cuda") == "npu" else {}),
+    ray_address=getattr(args, "ray_address", None),
+    ray_runtime_env=getattr(args, "ray_runtime_env", None),
+    ray_transfer_backend=getattr(args, "ray_transfer_backend", "auto"),
     ray_transfer_fn=getattr(args, "ray_transfer_fn", None),
     ray_allow_single_worker=True,
     ray_shutdown_timeout_s=30.0,
@@ -296,12 +309,7 @@ def maybe_apply_optimization(
       # Caching and Parallelism
       if args.steps_mask and args.mask_policy is not None:
         logger.info(f"Using steps computation mask with policy: {args.mask_policy} for caching.")
-        if default_num_inference_steps is None:
-          assert (args.num_inference_steps
-                  is not None), "num_inference_steps (--steps) must be provided for steps mask."
-          num_inference_steps = args.num_inference_steps
-        else:
-          num_inference_steps = default_num_inference_steps
+        num_inference_steps = _steps_mask_total(args, cache_config, default_num_inference_steps)
         steps_computation_mask = steps_mask(
           total_steps=num_inference_steps,
           mask_policy=args.mask_policy,
@@ -368,6 +376,7 @@ def maybe_apply_optimization(
           ring_size=ring_size,
           tp_size=tp_size,
           local_weight_shards=args.local_weight_shards,
+          tp_overlap=args.tp_overlap,
           backend=ParallelismBackend.AUTO,
           attention_backend=("native" if not args.attn else args.attn),
           extra_parallel_modules=extra_parallel_modules,

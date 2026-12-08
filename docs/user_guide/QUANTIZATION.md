@@ -14,6 +14,7 @@ Quantization is a powerful technique to reduce the memory footprint and computat
 |<span style="color:#c77dff;">float8_weight_only</span>|quantize <span style="color:green;">only weights</span> to float8, keep activations in full precision|<span style="color:#c77dff;">>=sm89</span>, Ada, Hopper or newer|
 |<span style="color:#c77dff;">int8_per_row</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with rowwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |<span style="color:#c77dff;">int8_per_tensor</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with tensorwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
+|`w8a8_npu`|MindIE-SD online INT8 for BF16 Transformer Linear layers. Weights are quantized at startup and activations per token during inference.|Single Ascend NPU with MindIE-SD|
 |<span style="color:#c77dff;">int8_weight_only</span>|quantize <span style="color:green;">only weights</span> to int8, keep activations in full precision|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |<span style="color:#c77dff;">int4_weight_only</span>|quantize <span style="color:green;">only weights</span> to int4, keep activations in full precision|<span style="color:#c77dff;">>=sm90</span>, Hopper or newer, TMA required|
 |<span style="color:#c77dff;">nvfp4</span>|Dynamic activation and NVFP4 weight quantization. Available through TorchAO or cache-dit's native backend.|TorchAO: <span style="color:#c77dff;">>=sm100</span>; cache-dit: <span style="color:#c77dff;">>=sm120</span>|
@@ -37,7 +38,7 @@ VAE quantization is not available:
 
 | Option | Meaning |
 |:---|:---|
-| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback`, `exclude_layers` (`+`-separated), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. |
+| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`\|`mindiesd`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback`, `exclude_layers` (`+`-separated), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. |
 | `--svdq-config "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, ...). Layerwise enable, placement and transfer options belong to `--offload-config 'svdq,...'`. |
 
 Convenience aliases: `float8` / `fp8` expand to `float8_per_row`; append `torchao` or `cache_dit`
@@ -80,6 +81,33 @@ python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
 ```
 
 The native backend keeps the exact TorchAO granularity semantics: `float8_per_row` means per-token activations and per-output-channel weights (per-col of the mathematical `B`), `float8_per_tensor` uses one scale for the whole tensor, and `float8_per_block` uses activation blocks of `(1, 128)` and weight blocks of `(128, 128)` with a rescale after every 128 K elements. The low-level `fp8_gemm` accepts `use_native`; leave it enabled for the default CUTLASS path, or disable it to compare per-row/per-tensor against `torch._scaled_mm`.
+
+### SM120 rowwise TP overlap
+
+Online native FP8 (`backend="cache_dit"`, `QW8A8ShardLinear`), serialized native FP8 checkpoints, SVDQ W8A8 (`SVDQW8A8ShardLinear`, `svdq_fp8_*`), and unquantized BF16 `RowwiseParallel` layers support SM120 rowwise GEMM + PCIe AllReduce overlap. Rowwise TP splits K across ranks; each rank computes row segments of its local GEMM concurrently with PCIe AllReduce over a shared 4 MiB chunked symmetric-memory workspace, crops to the logical width, and adds bias once on the reduced BF16 output (`all_reduce(x @ W_r^T) + bias`).
+
+On the CLI or in `ParallelismConfig`, enable it with the boolean flag `tp_overlap=true` (`ParallelismConfig(tp_size=2|4, tp_overlap=True)`, including hybrid CP+TP):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate flux \
+  --model-path /PATH/TO/FLUX.1-dev \
+  --parallel-config 'tp=2,tp_overlap=true' \
+  --quantize-config 'float8_per_row,backend=cache_dit' \
+  --compile-config 'transformer'
+```
+
+`tp_overlap=True` fails fast with `RuntimeError` if any prerequisite is unmet: non-SM120 GPU, missing SM120a CUDA extension or PyTorch ordered custom-op effects, TP ranks without distinct peer-accessible local GPUs, `NCCL_P2P_DISABLE=1`, `NCCL_P2P_LEVEL=LOC`, or symmetric-memory IPC failure. It uses a shared per-group `PcieWorkspace` with lazy per-`M` plan caching (supporting multi-stream models, dynamic shapes, `torch.compile(fullgraph=True)`, and CUDA Graph capture). It works with `torchrun`, `--launcher auto/ray/local`, and Ray (`use_ray=True` / `cache-dit-serve`, keeping peer GPUs visible via `RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1` and releasing sessions on worker shutdown). Online `fp8_fused_mlp=True` is rejected under TP, and `bitsandbytes_4bit` (`bnb_4bit`) is rejected with `tp_overlap=true`.
+
+After the TP planner has sharded the model, low-level callers can also enter `tp_overlap_context` with the flattened row counts M used by inference. When `group` is omitted, the unique TP process group installed on the model's rowwise `QW8A8ShardLinear`, `SVDQW8A8ShardLinear`, or BF16 `RowwiseParallel` layers is inferred automatically (pass `group` explicitly only if the model spans multiple TP groups). All ranks enter before compilation or CUDA Graph capture and exit after the last replay; unprepared row counts fall back to the layer's normal whole GEMM and NCCL SUM.
+
+```python
+from cache_dit.distributed.tp_overlap import tp_overlap_context
+
+with tp_overlap_context(transformer, row_sizes=[1, 97]):
+    output = transformer(**model_inputs)
+```
+
+Before enabling `tp_overlap=true` on dual-socket hosts, verify with `nvidia-smi topo -m` that the TP group does not cross `SYS`/inter-socket links. Call `remove_parallelism_stats(transformer)` or `release_tp_overlap(pipe)` before `dist.destroy_process_group()`.
 
 ### Native FP8 Fused MLP
 
@@ -598,6 +626,61 @@ pip install --pre torch mslk --index-url https://download.pytorch.org/whl/nightl
 
 In the case of <span style="color:#c77dff;">distributed inference</span> (context parallelism or tensor parallelism), we recommend users to use <span style="color:#c77dff;">float8 quantization</span> to avoid potential compatibility issues.
 
+
+### MindIE-SD dynamic INT8 on Ascend
+
+Install `mindiesd` in an Ascend environment with matching CANN, PyTorch and `torch_npu`. The
+installation must expose `OnlineQuantConfig` with `W8A8_DYNAMIC` and `W16A16`.
+
+```bash
+python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
+  --quantize-config w8a8_npu
+```
+
+With `w8a8_npu`, the default backend is MindIE-SD. You can also specify `backend=mindiesd`
+explicitly. MindIE-SD converts eligible BF16 weights to INT8 during pipeline initialization.
+Each quantized Linear computes per-token activation scales and runs an INT8 matrix multiplication
+with BF16 output.
+By default, Cache-DiT limits conversion to the Transformer's declared repeated blocks when available.
+Layers outside selected repeated blocks retain their floating-point weights. Without declared
+repeated blocks, all eligible Transformer Linear layers are considered. Add custom name substrings
+with `exclude_layers=pattern1+pattern2`. Shared Linear modules, Linear subclasses, and layers with
+non-BF16 weights or biases also retain their original implementation. Cache-DiT logs the number of
+converted and retained layers. Add `verbose=true` to list them by name.
+
+Dynamic activation quantization adds work on every Linear call. Large matrix multiplications
+can amortize this cost. Benchmark the target workload and use `exclude_layers` to keep
+small projections in BF16 when measurements show a benefit.
+
+On Ascend 950DT, Anima at 1024×1024 and 30 steps ran in 4.197 s with BF16, 3.732 s with
+the default W8A8 configuration, and 3.576 s with AdaLN and text K/V projections kept in BF16.
+Peak NPU allocation was 8.70, 6.89, and 7.12 GiB, respectively. Each median covers four fixed
+prompt/seed pairs with three repeats after warmup, with caching and compilation disabled.
+At 512×512, default W8A8 reduced memory and increased latency. See
+[PR #1475](https://github.com/vipshop/cache-dit/pull/1475) for the benchmark environment,
+paired results, and sample images.
+
+For a single-prompt run of the selective configuration on Anima:
+
+```bash
+quant='w8a8_npu'
+keep='.norm1.linear_+.norm2.linear_+.norm3.linear_+.attn2.to_k+.attn2.to_v'
+python3 -m cache_dit.generate anima --model-path /PATH/TO/ANIMA \
+  --sampling-config H=1024,W=1024,steps=30,seed=1729 \
+  --quantize-config "$quant,exclude_layers=$keep" \
+  --warmup 1 --repeat 3
+```
+
+Omit the quantization option for the BF16 comparison. Use the same prompts and seeds for
+both runs, and compare the generated images as well as latency and memory.
+
+Use `generate` with one denoising Transformer on a single Ascend device in eager mode. This backend
+currently supports online Transformer quantization. Serving, checkpoint conversion and reload,
+sharding, Transformer compilation, and CPU offload are unsupported. The module-level API is
+`cache_dit.quantize(transformer, QuantizeConfig(quant_type="w8a8_npu"))`.
+It accepts weights initially on CPU or the active NPU and returns the Transformer on that NPU.
+Conversion updates the Transformer in place. If conversion fails, reload the original weights
+before retrying.
 
 ## TorchAO NVFP4 Quantization
 

@@ -143,6 +143,67 @@ def test_fp8_converter_rejects_non_bf16_before_loading(tmp_path: Path) -> None:
     ])
 
 
+def _make_fake_rowwise_dtensor_cls():
+  from types import SimpleNamespace
+
+  mesh = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0, get_group=lambda: None)
+  placement = SimpleNamespace(
+    is_shard=lambda dim=None: True if dim is None else dim == 1,
+    is_replicate=lambda: False,
+  )
+
+  class _FakeDTensor:
+
+    def __init__(self, tensor: torch.Tensor) -> None:
+      self._tensor = tensor
+      self.device_mesh = mesh
+      self.placements = (placement, )
+      self.dtype = tensor.dtype
+      self.device = tensor.device
+
+    def to_local(self) -> torch.Tensor:
+      return self._tensor
+
+  return _FakeDTensor
+
+
+def test_svdq_fp8_tp_shard_subclass_and_serialize_rejection(tmp_path: Path, monkeypatch) -> None:
+  import torch.distributed.tensor as dtensor_mod
+
+  from cache_dit.quantization.shard import TpShardLinearMixin
+  from cache_dit.quantization.svdquant.dtensor import SVDQW8A8ShardLinear
+
+  fake_dtensor_cls = _make_fake_rowwise_dtensor_cls()
+  monkeypatch.setattr(dtensor_mod, "DTensor", fake_dtensor_cls)
+
+  model = nn.Sequential(nn.Linear(128, 64, bias=False, dtype=torch.bfloat16))
+  orig_linear = model[0]
+  orig_linear._parameters["weight"] = fake_dtensor_cls(  # type: ignore[assignment]
+    torch.randn(64, 64, dtype=torch.bfloat16))
+
+  # serialize_to rejects DTensor/TP layers before mutating the model.
+  with pytest.raises(NotImplementedError, match="serialization does not support DTensor/TP"):
+    cache_dit.quantize(
+      model,
+      QuantizeConfig(
+        quant_type="svdq_fp8_r32_dq",
+        serialize_to=str(tmp_path / "tp"),
+        svdq_kwargs={"quantize_device": "cpu"},
+      ),
+    )
+  assert model[0] is orig_linear and not (tmp_path / "tp" / "svdq_fp8_r32_dq.safetensors").exists()
+
+  quantized = cache_dit.quantize(
+    model,
+    QuantizeConfig(quant_type="svdq_fp8_r32_dq", svdq_kwargs={"quantize_device": "cpu"}),
+  )
+  layer = quantized[0]
+  assert isinstance(layer, SVDQW8A8ShardLinear) and isinstance(layer, TpShardLinearMixin)
+  assert layer.in_features == 64 and layer.out_features == 64
+  assert layer._cache_dit_tp_spec.is_rowwise and not layer.is_tp_overlap_active()
+  assert layer.tp_overlap_spec() == (128, 128, "svdq_w8a8")
+
+
 @requires_fp8_cuda
 @pytest.mark.parametrize("rank", [32, 64, 128])
 @pytest.mark.parametrize("load_kind", ["checkpoint", "directory", "config"])

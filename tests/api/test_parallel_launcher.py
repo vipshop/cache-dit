@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+import torch
 
 from cache_dit.cli import ray as launcher
 from cache_dit.cli import utils as cli_utils
@@ -133,3 +134,76 @@ def test_launcher_gives_up_after_repeated_rendezvous_collisions(monkeypatch):
   monkeypatch.setattr(launcher, "_run_ray", _run_ray)
   with pytest.raises(SystemExit, match="stayed occupied"):
     launcher.maybe_launch_parallel(_args(ulysses=2), [])
+
+
+@pytest.mark.parametrize("launcher_name, target", [
+  ("local", "local"),
+  ("ray", "ray"),
+  ("auto", "ray"),
+])
+def test_tp_overlap_shares_visible_devices_across_launchers(launcher_name, target, monkeypatch):
+  monkeypatch.delenv("WORLD_SIZE", raising=False)
+  monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+  monkeypatch.setattr(launcher, "_free_port", lambda: 29500)
+  run = Mock()
+  monkeypatch.setattr(launcher, "_run_local", run.local)
+  monkeypatch.setattr(launcher, "_run_ray", run.ray)
+  argv = ["--parallel-config", "tp=2,tp_overlap=true", "--launcher", launcher_name]
+  args = cli_utils.maybe_postprocess_args(parser.parse_args(argv))
+  assert launcher.maybe_launch_parallel(args, argv) is True
+  assert run.mock_calls == [getattr(call, target)(argv, 2, 29500, share_visible_devices=True)]
+
+
+def test_run_local_and_ray_share_cuda_visible_devices_when_requested(monkeypatch):
+  monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+  seen_local: list[tuple[str, str]] = []
+  proc = Mock(poll=Mock(return_value=0), wait=Mock(return_value=0))
+  monkeypatch.setattr(
+    launcher.subprocess,
+    "Popen",
+    lambda _cmd, env: seen_local.append((env["RANK"], env["CUDA_VISIBLE_DEVICES"])) or proc,
+  )
+  launcher._run_local([], 2, 29500, share_visible_devices=False)
+  assert seen_local == [("0", "4"), ("1", "5")]
+  seen_local.clear()
+  launcher._run_local([], 2, 29500, share_visible_devices=True)
+  assert seen_local == [("0", "4,5"), ("1", "4,5")]
+
+  seen_ray_envs: list[dict[str, str]] = []
+  seen_devices: list[torch.device] = []
+  seen_ranks: list[int] = []
+
+  class _FakeRemoteFn:
+
+    def __init__(self, fn):
+      self.fn = fn
+
+    def options(self, *, runtime_env):
+      seen_ray_envs.append(runtime_env["env_vars"])
+      return SimpleNamespace(remote=self._remote)
+
+    def _remote(self, rank):
+      self.fn(rank)
+      return rank
+
+  assigned_gpus = iter((["4"], ["5"]))
+  fake_ray = SimpleNamespace(
+    init=Mock(),
+    shutdown=Mock(),
+    is_initialized=lambda: True,
+    cluster_resources=lambda: {"GPU": 2},
+    remote=lambda **_kw: (lambda fn: _FakeRemoteFn(fn)),
+    get=lambda tasks: tasks,
+    get_gpu_ids=lambda: next(assigned_gpus),
+  )
+  monkeypatch.setitem(__import__("sys").modules, "ray", fake_ray)
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "set_device", seen_devices.append)
+  monkeypatch.setattr(launcher, "_run_rank_in_process", lambda rank, _argv: seen_ranks.append(rank))
+  launcher._run_ray([], 2, 29500, share_visible_devices=True)
+  assert [env.get("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES") for env in seen_ray_envs] == [
+    "1",
+    "1",
+  ]
+  assert seen_devices == [torch.device("cuda", 0), torch.device("cuda", 1)]
+  assert seen_ranks == [0, 1]

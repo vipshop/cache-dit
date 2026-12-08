@@ -1,0 +1,64 @@
+"""Shared setup for the CLI's pipeline-level Ray executor."""
+
+import copy
+import os
+from contextlib import contextmanager
+
+import torch
+
+from ..logger import init_logger
+from .registers import ModelRegistry, TaskType
+
+logger = init_logger(__name__)
+
+
+def _worker_pipeline_factory(args):
+  # Rebuild the pipeline in the worker to avoid copying it through the object store.
+  worker_args = copy.deepcopy(args)
+  worker_args.executor = "local"
+  worker_args.init_distributed = False
+  worker_args.parallel_type = None
+  # The copied parallel_degrees retain the TP degree for serialized checkpoint slices.
+  # Keep the driver-side transfer callback out of the worker.
+  worker_args.ray_transfer_fn = None
+
+  def build_pipeline():
+    adapter = ModelRegistry.get_model(worker_args, worker_args.model)
+    return adapter.init_config.get_pipe(worker_args)
+
+  return build_pipeline
+
+
+def prepare_ray_model(args, task):
+  """Configure Ray transport and validate the single-NPU model before loading weights."""
+  if args.ray_device == "npu":
+    if (task != TaskType.T2I or args.parallel_type is not None
+        or int(os.environ.get("WORLD_SIZE") or "1") > 1):
+      raise ValueError("--ray-device npu requires a text-to-image model and one worker.")
+    if args.quantize_fields or args.quantized_pipeline_manifest is not None:
+      raise ValueError("--ray-device npu requires BF16 weights without quantization.")
+    if args.warmup < 1:
+      raise ValueError("--ray-device npu requires at least one warmup call.")
+
+  args.init_distributed = False
+  if getattr(args, "ray_transfer_backend", "auto") == "auto":
+    args.ray_transfer_fn = _worker_pipeline_factory(args)
+  # Registry factories build the adapter; setup loads the pipeline and starts Ray.
+  model = ModelRegistry.get_model(args, args.model)
+  if args.ray_device == "npu" and model.init_config.torch_dtype != torch.bfloat16:
+    raise ValueError("--ray-device npu requires a BF16 model.")
+  return model
+
+
+@contextmanager
+def close_ray_model_on_error(model):
+  """Release a started Ray engine while preserving the original exception."""
+  try:
+    yield
+  except BaseException:
+    if model.pipe is not None:
+      try:
+        model.close()
+      except Exception:
+        logger.exception("Failed to close the Ray inference engine after a CLI error.")
+    raise

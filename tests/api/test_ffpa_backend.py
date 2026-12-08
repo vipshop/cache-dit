@@ -822,3 +822,30 @@ def test_nhd_fallback_still_raises_on_other_type_errors(monkeypatch):
   q = torch.randn(2, 48, 4, 128)
   with _pytest.raises(TypeError, match="unexpected keyword"), torch.no_grad():
     ffpa_backend._ffpa_attn_core(q, q, q, None, False, None, False, backend, nhd_native=True)
+
+
+@requires_sm120
+@pytest.mark.parametrize("name", _FFPA_BACKENDS)
+@pytest.mark.parametrize("seq_len", [352, 1024])
+def test_ffpa_opcheck_and_fullgraph_compile(name: str, seq_len: int):
+  """FFPA custom op passes opcheck and traces under fullgraph=True with bitwise parity."""
+  torch._dynamo.reset()
+  try:
+    q, k, v = _make_qkv(B=1, N=seq_len, H=6, D=128)
+    enable_fp8 = name in ("ffpa_fp8", "ffpa_fp8_per_block")
+    enable_fp4 = name == "ffpa_fp4"
+    fp8_preset = "per_block" if name == "ffpa_fp8_per_block" else ""
+    with torch.no_grad():
+      torch.library.opcheck(
+        torch.ops.cache_dit_ffpa_ops.forward,
+        (q, k, v, None, False, None, False, enable_fp8, enable_fp4, fp8_preset, True),
+      )
+      model = ToyAttentionModel(name).eval()
+      compiled = torch.compile(model, backend="eager", fullgraph=True)
+      out_compiled = compiled(q, k, v)
+      out_eager = model(q, k, v)
+    assert out_compiled.shape == q.shape
+    assert out_compiled.is_contiguous()
+    assert torch.equal(out_compiled, out_eager)
+  finally:
+    torch._dynamo.reset()

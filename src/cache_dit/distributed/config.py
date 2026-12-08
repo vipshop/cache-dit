@@ -35,6 +35,8 @@ class ParallelismConfig:
   tp_size: int = None
   # Use identical full CPU weights on every rank to initialize supported TP projections.
   local_weight_shards: bool = dataclasses.field(default=False, kw_only=True)
+  # Enable SM120 rowwise GEMM + PCIe AllReduce overlap (native FP8, SVDQ W8A8, BF16).
+  tp_overlap: bool = dataclasses.field(default=False, kw_only=True)
 
   # Ray wrapper config
   # use_ray (`bool`, *optional*):
@@ -228,6 +230,11 @@ class ParallelismConfig:
     if self.local_weight_shards and not self.tp_enabled() and not self._has_text_encoder_extra():
       raise ValueError("local_weight_shards requires tp_size > 1 or a text encoder in "
                        "extra_parallel_modules.")
+
+    if not isinstance(self.tp_overlap, bool):
+      raise ValueError(f"tp_overlap must be a bool, got {self.tp_overlap!r}.")
+    if self.tp_overlap and (not self.tp_enabled() or self.tp_size not in (2, 4)):
+      raise ValueError("tp_overlap=True requires tensor parallelism with tp_size in (2, 4).")
 
     self.quant_communicate_kwargs = normalize_quant_communicate_kwargs(
       self.quant_communicate_kwargs)
@@ -516,6 +523,8 @@ class ParallelismConfig:
         parallel_str += f"ring_size={self.ring_size}, "
       if self.tp_size is not None:
         parallel_str += f"tp_size={self.tp_size}, "
+      if self.tp_overlap:
+        parallel_str += "tp_overlap=True, "
       if self.local_weight_shards:
         parallel_str += "local_weight_shards=True, "
       parallel_str = parallel_str.rstrip(", ") + ")"
@@ -549,6 +558,8 @@ class ParallelismConfig:
           parallel_str += f"G{self.ulysses_head_chunk_groups}_"
       if self.tp_size is not None:
         parallel_str += f"TP{self.tp_size}_"
+      if self.tp_overlap:
+        parallel_str += "TPOV_"
       if self.local_weight_shards:
         parallel_str += "LWS_"
       if text_encoder or self._has_text_encoder:

@@ -13,6 +13,7 @@ from diffusers.models.modeling_utils import ModelMixin
 from ..distributed import ParallelismBackend, ParallelismConfig
 from ..logger import init_logger
 from ..offload import get_layerwise_offload_handles
+from ..platforms import NPUPlatform
 from ..patches import maybe_patch_nucleus_moe_grouped_mm_offsets
 from ..quantization import QuantizeConfig
 from ..quantization.svdquant.deferred import (
@@ -37,6 +38,7 @@ from .tree import cpu_tensor_tree
 from .tree import device_tensor_tree
 from .dist import destroy_worker_process_group
 from .dist import init_worker_process_group
+from .dist import resolve_worker_device as _resolve_worker_device
 
 logger = init_logger(__name__)
 
@@ -109,17 +111,24 @@ def _maybe_compile_transformer(
     return transformer
 
   maybe_patch_nucleus_moe_grouped_mm_offsets(transformer)
+  from torch._inductor import config as inductor_config
+
+  compile_kwargs = ({
+    "options": {
+      "deterministic": True
+    }
+  } if parallelism_config.tp_overlap and hasattr(inductor_config, "deterministic") else {})
 
   compile_repeated_blocks = getattr(transformer, "compile_repeated_blocks", None)
   if callable(compile_repeated_blocks):
     logger.info("Compiling Ray-owned transformer with compile_repeated_blocks().")
-    transformer.compile_repeated_blocks()
+    transformer.compile_repeated_blocks(**compile_kwargs)
     return transformer
 
   compile_module = getattr(transformer, "compile", None)
   if callable(compile_module):
     logger.info("Compiling Ray-owned transformer with nn.Module.compile().")
-    transformer.compile()
+    transformer.compile(**compile_kwargs)
     return transformer
 
   logger.warning("ray_use_compile=True, but transformer does not support "
@@ -147,14 +156,15 @@ class DiTTransformerWorker:
   ):
     self.rank = rank
     self.world_size = world_size
-    self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    self.device = _resolve_worker_device()
     if self.device.type == "cuda":
-      torch.cuda.set_device(torch.cuda.current_device())
+      torch.cuda.set_device(self.device)
 
     init_worker_process_group(
       rank=rank,
       world_size=world_size,
       master_port=master_port,
+      device=self.device,
     )
 
     self.parallelism_config = copy.deepcopy(parallelism_config)
@@ -313,7 +323,47 @@ class DiTTransformerWorker:
   def shutdown(self) -> None:
     """Release actor-local distributed state."""
 
-    destroy_worker_process_group()
+    try:
+      if self.transformer is not None:
+        from ..distributed.tp_overlap import release_tp_overlap
+
+        release_tp_overlap(self.transformer)
+    finally:
+      destroy_worker_process_group()
+
+
+def _bind_ray_npu() -> tuple[torch.device, str]:
+  """Bind the single NPU assigned and isolated by Ray."""
+  import ray
+
+  get_accelerator_ids = getattr(ray.get_runtime_context(), "get_accelerator_ids", None)
+  if get_accelerator_ids is None:
+    raise RuntimeError("Ascend Ray execution requires a Ray version with NPU accelerator support.")
+  assigned = get_accelerator_ids().get("NPU", [])
+  visible = os.environ.get(NPUPlatform.device_control_env_var)
+  if len(assigned) != 1 or visible != str(assigned[0]):
+    raise RuntimeError(
+      f"Expected one Ray-assigned NPU isolated through {NPUPlatform.device_control_env_var}; "
+      f"Ray assigned {assigned}, worker visibility is {visible!r}.")
+
+  try:
+    import torch_npu  # noqa: F401
+  except ImportError as exc:
+    raise RuntimeError(
+      "Install torch_npu and its matching CANN runtime on the Ray worker.") from exc
+  device_count = NPUPlatform.device_count()
+  if device_count != 1:
+    raise RuntimeError(
+      f"Expected one worker-local NPU after Ray assigned {assigned[0]!r}, but torch_npu "
+      f"reported {device_count}. Check the CANN runtime and use device IDs visible to the Ray "
+      "node when setting ASCEND_RT_VISIBLE_DEVICES.")
+
+  # The assigned ID is relative to the Ray node. The isolated worker sees npu:0.
+  NPUPlatform.set_device(0)
+  device = torch.device("npu", NPUPlatform.current_device())
+  if device.index != 0:
+    raise RuntimeError(f"Expected worker-local npu:0 after binding, got {device}.")
+  return device, str(assigned[0])
 
 
 class DiTPipelineWorker:
@@ -336,15 +386,20 @@ class DiTPipelineWorker:
   ):
     self.rank = rank
     self.world_size = world_size
-    self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if self.device.type == "cuda":
-      torch.cuda.set_device(torch.cuda.current_device())
+    self._npu_id = None
+    if (parallelism_config.ray_worker_options.get("resources") or {}).get("NPU", 0) > 0:
+      self.device, self._npu_id = _bind_ray_npu()
+    else:
+      self.device = _resolve_worker_device()
+      if self.device.type == "cuda":
+        torch.cuda.set_device(self.device)
 
-    init_worker_process_group(
-      rank=rank,
-      world_size=world_size,
-      master_port=master_port,
-    )
+      init_worker_process_group(
+        rank=rank,
+        world_size=world_size,
+        master_port=master_port,
+        device=self.device,
+      )
 
     self.parallelism_config = copy.deepcopy(parallelism_config)
     self.cache_context_kwargs = copy.deepcopy(cache_context_kwargs)
@@ -638,6 +693,11 @@ class DiTPipelineWorker:
     if self.device.type == "cuda":
       info["memory_allocated_mib"] = torch.cuda.memory_allocated() // 1024 // 1024
       info["memory_reserved_mib"] = torch.cuda.memory_reserved() // 1024 // 1024
+    elif self.device.type == "npu":
+      info["npu_id"] = self._npu_id
+      info["ascend_rt_visible_devices"] = os.environ.get(NPUPlatform.device_control_env_var)
+      info["memory_allocated_mib"] = torch.npu.memory_allocated(self.device) // 1024 // 1024
+      info["memory_reserved_mib"] = torch.npu.memory_reserved(self.device) // 1024 // 1024
     return info
 
   def few_shot_ready(self) -> bool:
@@ -647,6 +707,33 @@ class DiTPipelineWorker:
     """
 
     return local_few_shot_ready(self.pipe)
+
+  def cache_stats(self, logging: bool = False) -> dict[str, Any]:
+    """Return the rank-local cache counters as a serializable mapping.
+
+    :param logging: Whether the summary helper should log its table.
+    :returns: Cache step counters, or an empty mapping before the pipeline is loaded.
+    """
+
+    if self.pipe is None:
+      return {}
+    from ..summary import summary
+
+    stats = summary(self.pipe, logging=logging)
+    if not stats:
+      return {}
+    last = stats[-1]
+    return {
+      name: getattr(last, name)
+      for name in (
+        "accumulated_cached_steps",
+        "accumulated_executed_steps",
+        "accumulated_transformer_executed_steps",
+        "cfg_accumulated_cached_steps",
+        "cached_steps",
+        "cfg_cached_steps",
+      )
+    }
 
   def call(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any | None:
     """Run a full pipeline call on this Ray rank.
@@ -677,6 +764,9 @@ class DiTPipelineWorker:
     try:
       if self.pipe is not None:
         cleanup_pending_few_shot(self.pipe)
+        from ..distributed.tp_overlap import release_tp_overlap
+
+        release_tp_overlap(self.pipe)
     finally:
       destroy_worker_process_group()
 

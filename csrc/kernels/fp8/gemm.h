@@ -16,13 +16,13 @@ constexpr int64_t kActivationGeluTanh = 2;
 // the matching definitions in gemm/per_*.cu cast them back to collective types.
 void launch_fp8_gemm_per_row(const void* a, const void* b, const float* a_scale,
                              const float* b_scale, const void* bias, void* out, int M, int N, int K,
-                             cudaStream_t stream);
+                             cudaStream_t stream, int max_sm_count = 0);
 void launch_fp8_gemm_per_tensor(const void* a, const void* b, const float* a_scale,
                                 const float* b_scale, const void* bias, void* out, int M, int N,
-                                int K, cudaStream_t stream);
+                                int K, cudaStream_t stream, int max_sm_count = 0);
 void launch_fp8_gemm_per_block(const void* a, const void* b, const float* a_scale,
                                const float* b_scale, const void* bias, void* out, int M, int N,
-                               int K, int num_k_blocks, cudaStream_t stream);
+                               int K, int num_k_blocks, cudaStream_t stream, int max_sm_count = 0);
 void launch_fp8_gemm_per_row_activation(const void* a, const void* b, const float* a_scale,
                                         const float* b_scale, const void* bias, void* out, int M,
                                         int N, int K, int64_t activation, cudaStream_t stream);

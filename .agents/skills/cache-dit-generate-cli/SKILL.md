@@ -1,7 +1,7 @@
 ---
 name: cache-dit-generate-cli
-description: "Use when running, composing or debugging any Cache-DiT CLI: `cache_dit.generate` / `cache-dit-generate`, the OpenAI-compatible `cache_dit.serve` / `cache-dit-serve` server, or `cache-dit-convert` quantized-pipeline conversion. Covers model/example selection, cache and calibrators, TorchAO/native FP8/NVFP4/SVDQuant quantization, attention backends, parallel degrees, CPU/AdaLN offload, torch.compile, sampling, serving endpoints and conversion artifacts. 触发词：generate CLI、serve CLI、convert CLI、命令行推理、服务启动、模型转换、--sampling-config、--compile-config、FLUX e2e、多卡推理。"
-argument-hint: "说明要用的命令（generate/serve/convert）、模型或 example、GPU 数、显存预算和目标（速度、显存、精度、多卡、量化、服务、转换）。"
+description: "Use when running, composing or debugging any Cache-DiT CLI: `cache_dit.generate` / `cache-dit-generate`, the OpenAI-compatible `cache_dit.serve` / `cache-dit-serve` server, or `cache-dit-convert` quantized-pipeline conversion. Covers model/example selection, cache and calibrators, TorchAO/native FP8/NVFP4/SVDQuant quantization, attention backends, parallel degrees, CPU/AdaLN offload, torch.compile, sampling, serving endpoints, single-NPU Ascend generation and serving (`--ray-device npu`) and conversion artifacts. 触发词：generate CLI、serve CLI、convert CLI、命令行推理、服务启动、Ascend 单 NPU 文生图、模型转换、--sampling-config、--compile-config、FLUX e2e、多卡推理。"
+argument-hint: "说明要用的命令（generate/serve/convert）、模型或 example、GPU 数或单 Ascend NPU、显存预算和目标（速度、显存、精度、多卡、量化、服务、转换）。"
 user-invocable: true
 ---
 
@@ -72,6 +72,16 @@ python3 -m cache_dit.generate flux --sampling-config 'height=1024,width=1024'
 
 不是所有模型都在本地；上述位置都没有目标模型时，先确认是否已下载，或改用 `--model-path` 指向实际目录，不要用不存在的路径硬跑。
 
+### 2.2 Ascend 单 NPU 离线文生图
+
+`--ray-device npu` 启用与 serve 相同的单 NPU Ray worker。依赖和选卡方式见 [Ascend 服务示例](#34-ascend-单-npu-文生图)。使用 BF16 文生图模型和默认 launcher，省略量化与并行参数。至少预热和推理各一次。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b \
+  --model-path /path/to/FLUX.2-klein-4B --ray-device npu \
+  --sampling-config 'H=512,W=512,steps=4,seed=1729' --save-path ascend.png
+```
+
 ## 3. `cache_dit.serve`：本地 OpenAI 兼容服务
 
 ```bash
@@ -122,6 +132,27 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 - 组件 modifier 必须配 >1 的并行轴；VAE tiling/slicing 不可与 VAE-P 组合；AdaLN 不可与 SVDQ few-shot layerwise offload 组合。
 - 启动即拒绝：CUDA Graph、full graph、transformer/text/controlnet 的 dynamic compile、max-autotune、关闭 regional compile、device-map、profiler/memory tracking。详细限制见 `docs/user_guide/SERVING.md`。
 
+### 3.4 Ascend 单 NPU 文生图
+
+按 `docs/user_guide/ASCEND_NPU.md` 准备 CANN 和匹配的 PyTorch / `torch_npu`，安装 `cache-dit[serving]`，并使用支持 Ascend NPU 的 Ray。使用 BF16 文生图模型，省略 `--quantize-config` 和 `--parallel-config`，至少预热一次。
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve /path/to/FLUX.1-dev \
+  --ray-device npu --served-model-name flux --warmup 1 \
+  --sampling-config 'H=512,W=512,steps=4' --port 8000
+```
+
+在 Ray 启动前设置 `ASCEND_RT_VISIBLE_DEVICES`。使用 `--ray-address` 时，在承载 worker 的 Ray 节点上设置，按该节点的 CANN 可见编号选卡。Ray 分配一张 NPU，worker 绑定本地 `npu:0`，默认使用 CPU 随机数生成器。
+
+预热完成、HTTP 开始监听后，检查 `/health` 并发送文生图请求。接口返回 JSON，`data[0].b64_json` 包含 Base64 编码的 PNG：
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"flux","prompt":"a cat","size":"512x512","seed":0,"output_format":"png"}'
+```
+
 ## 4. `cache-dit-convert`：完整量化 pipeline 转换
 
 ```bash
@@ -153,7 +184,7 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 - 原地模式不复制、不删除、不改写任何源文件，只新增 `cache_dit_quant/` 与根 `quant_manifest.json`；原浮点权重保留，因此总磁盘占用增加，但运行时只加载量化组件。
 - 两种模式的量化 config、manifest 和权重都位于 `cache_dit_quant/<component>/`；非量化权重、配置、资产和自定义代码随完整目录保留。
 - 重载直接运行 `python3 -m cache_dit.generate ./FLUX.1-dev-fp8` 或 `python3 -m cache_dit.serve ./FLUX.1-dev-fp8`，不要再传 `--quantize-config`。目录可任意重命名，manifest 的 `source_model` 只用于模型选择与溯源，不提供运行时权重。
-- native FP8/NVFP4 重载后不可 TP/DTensor；预量化 checkpoint 不可再融合 LoRA 或用 `device_map=balanced`。SVDQ 只允许用 `--svdq-config` 覆盖 `runtime_kernel` 和 `lora_layout`。
+- native FP8 checkpoint 可经 `native_shard.py` 走 TP 本地重量化（支持 SM120 `tp_overlap`），native NVFP4 仍不可在线 DTensor；预量化 checkpoint 不可再融合 LoRA 或用 `device_map=balanced`。SVDQ 只允许用 `--svdq-config` 覆盖 `runtime_kernel` 和 `lora_layout`。
 - 单组件可用 `cache_dit.load(module, "./FLUX.1-dev-fp8/cache_dit_quant/transformer")`；旧 SVDQ 文件/目录加载保持兼容。
 
 ## 5. generate / serve 参数家族速查
@@ -165,7 +196,7 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 | 量化 | `--quantize-config` | 首个裸项或 `quant_type` 选 transformer 类型，`text:<type>` 选主 text encoder；`backend`、`exclude_layers`、`regional_quantize`、`per_tensor_fallback`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`；不支持 VAE |
 | SVDQuant | `--svdq-config` | `runtime_kernel`、`lora_layout`、`smooth_strategy`、`few_shot_*`、`fused_mlp`、`packed_a4_*`；offload/placement 走 `--offload-config svdq` |
 | 注意力 | `--attn-config` | `type=native|flash|flash_varlen|sage|sage3|ffpa[,bits=16|8|4]|sol_attn|...` + 后端专属键 |
-| 并行 | `--parallel-config` | `ulysses`、`ring`、`tp`、`vae`、`text`、`controlnet`、`ulysses_anything`、`ulysses_async`、`ring_rotate_method`、`ring_convert_to_fp32` |
+| 并行 | `--parallel-config` | `ulysses`、`ring`、`tp`、`vae`、`text`、`controlnet`、`tp_overlap`、`ulysses_anything`、`ulysses_async`、`ring_rotate_method`、`ring_convert_to_fp32` |
 | 通信量化 | `--quant-communicate-config` | `bits=8|6|4`、`quant_type=per_token|per_group_16|per_group_32`、`quantize_k` |
 | Offload | `--offload-config` | `layerwise`、`svdq`、`cpu_offload`、`sequential_cpu_offload`、`adaln_host`、`adaln_online`、`device_map`；layerwise 默认 `async_transfer=true,transfer_buckets=4` |
 
@@ -295,7 +326,7 @@ python3 -m cache_dit.generate flux --parallel-config 'tp=2,controlnet=true'
 
 `vae/text/controlnet` 是组件修饰键，必须和 `tp`/`ulysses`/`ring` 中的一个 >1 轴写在同一个 `--parallel-config` 里。
 
-MiniMax-H3 冷启动可用 `local_weight_shards=true`，多卡组合见 [多卡示例](../../../docs/EXAMPLES.md#multi-gpu)。
+MiniMax-H3 冷启动可用 `local_weight_shards=true`；SM120 TP2/TP4（原生 FP8 `backend=cache_dit` / checkpoint、`svdq_fp8_*` 或 BF16 `RowwiseParallel`）可加 `tp_overlap=true`（支持 `--launcher auto/ray/local`、`torchrun` 与 Ray serve，不支持 `bitsandbytes_4bit`）。多卡组合见 [多卡示例](../../../docs/EXAMPLES.md#multi-gpu)。
 
 ### 4.8 Offload / CUDA Graph / steps mask
 

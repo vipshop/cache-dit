@@ -102,8 +102,12 @@ struct W8A8QuantTraits {
 static __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
   quantize_w8a8_amax_kernel(cutlass::bfloat16_t const *__restrict__ input,
                             cutlass::bfloat16_t const *__restrict__ smooth,
-                            float *__restrict__ ascales, int K) {
+                            float *__restrict__ ascales, int M_in, int K) {
   const int tid = threadIdx.x;
+  if (static_cast<int>(blockIdx.x) >= M_in) {
+    if (tid == 0) ascales[blockIdx.x] = kW8A8QuantEps / 448.0f;
+    return;
+  }
   const int warp = tid / 32;
   const int lane = tid % 32;
   const auto *row_ptr = input + static_cast<int64_t>(blockIdx.x) * K;
@@ -137,7 +141,7 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
                        cutlass::bfloat16_t const *__restrict__ lora_down,
                        uint8_t *__restrict__ output, float *__restrict__ ascales,
                        cutlass::bfloat16_t *__restrict__ lora_act, float *__restrict__ lora_scratch,
-                       int K, int tiles_per_split) {
+                       int M_in, int K, int tiles_per_split) {
   using Traits = W8A8QuantTraits<kRank>;
   constexpr int kBM = Traits::kBM;
   constexpr int kBK = Traits::kBK;
@@ -212,8 +216,11 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
         if (chunk >= kXChunks) break;
       }
       const int row = chunk / kChunksPerRow;
+      const int g_row = m0 + row;
       x_regs[buf][i] =
-        *reinterpret_cast<uint4 const *>(input + static_cast<int64_t>(m0 + row) * K + k0 + s_col);
+        (g_row < M_in)
+          ? *reinterpret_cast<uint4 const *>(input + static_cast<int64_t>(g_row) * K + k0 + s_col)
+          : make_uint4(0u, 0u, 0u, 0u);
     }
     if constexpr (kRank > 0) {
 #pragma unroll
@@ -353,8 +360,8 @@ inline int w8a8_quant_k_splits(int M, int K) {
  */
 template <int kRank>
 void launch_quantize_w8a8(void const *input, void const *smooth, void const *lora_down,
-                          void *output, float *ascales, void *lora_act, float *lora_scratch, int M,
-                          int K, cudaStream_t stream) {
+                          void *output, float *ascales, void *lora_act, float *lora_scratch,
+                          int M_in, int M, int K, cudaStream_t stream) {
   using Traits = W8A8QuantTraits<kRank>;
   // Rank 0 has no D to reduce, so it always splits K for the extra CTAs; ranked runs split exactly
   // when the dispatcher supplied the FP32 scratch that the finalize pass reduces.
@@ -364,13 +371,13 @@ void launch_quantize_w8a8(void const *input, void const *smooth, void const *lor
   const int tiles_per_split = (nKt + splits - 1) / splits;
   quantize_w8a8_amax_kernel<<<M, kW8A8QuantThreads, 0, stream>>>(
     static_cast<cutlass::bfloat16_t const *>(input),
-    static_cast<cutlass::bfloat16_t const *>(smooth), ascales, K);
+    static_cast<cutlass::bfloat16_t const *>(smooth), ascales, M_in, K);
   quantize_w8a8_kernel<kRank>
     <<<dim3(M / kW8A8QuantBM, splits), kW8A8QuantThreads, Traits::kSmemBytes, stream>>>(
       static_cast<cutlass::bfloat16_t const *>(input),
       static_cast<cutlass::bfloat16_t const *>(smooth),
       static_cast<cutlass::bfloat16_t const *>(lora_down), static_cast<uint8_t *>(output), ascales,
-      static_cast<cutlass::bfloat16_t *>(lora_act), scratch, K, tiles_per_split);
+      static_cast<cutlass::bfloat16_t *>(lora_act), scratch, M_in, K, tiles_per_split);
   if (kRank > 0 && splits > 1) {
     const int64_t count = static_cast<int64_t>(M) * kRank;
     const int blocks = static_cast<int>(((count >> 2) + kW8A8QuantThreads - 1) / kW8A8QuantThreads);

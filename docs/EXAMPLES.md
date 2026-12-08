@@ -39,6 +39,16 @@ Attention takes the same `k=v` form: `--attn-config 'ffpa,bits=8'` is the ffpa f
 (`ffpa_fp8`), `'ffpa,bits=4'` is `ffpa_fp4`, and later keys belong to the selected family, e.g.
 `'ffpa,bits=8,fp8_hadamard=true'`.
 
+## Single Ascend NPU with Ray
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b \
+  --model-path /path/to/FLUX.2-klein-4B --ray-device npu \
+  --sampling-config 'H=512,W=512,steps=4,seed=1729' --save-path ascend.png
+```
+
+See [Ray accelerator options](user_guide/CLI.md#ray-accelerator) for setup and supported settings.
+
 ## Multi GPU
 
 The CLI starts the workers itself (`--launcher auto`), so no external `torchrun` is required. The
@@ -71,6 +81,18 @@ shards the Qwen3-VL text encoder. Every rank must load identical, complete CPU w
 projections; see
 [CPU weight requirements](user_guide/API_DOCS.md#parameter-description). A launch YAML sets
 `local_weight_shards: true` in its `parallel` section.
+
+On SM120 GPUs with native FP8 (`backend=cache_dit` or a native FP8 checkpoint), SVDQ W8A8
+(`svdq_fp8_*`), or unquantized BF16 `RowwiseParallel` layers, add `tp_overlap=true` (supports
+`tp=2` and `tp=4`, including hybrid CP+TP) to overlap rowwise GEMM with PCIe AllReduce:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate \
+  black-forest-labs/FLUX.1-dev \
+  --parallel-config 'tp=2,tp_overlap=true' \
+  --quantize-config 'float8_per_row,backend=cache_dit' \
+  --compile-config 'transformer'
+```
 
 For PRO 5000 FLUX workloads, prefer **FFPA + Generalize Async Ulysses with Head Chunk**. It does not
 need the model-specific async-QKV planner used by `ulysses_async`, and the two options are mutually

@@ -6,7 +6,12 @@ import types
 
 from torch import nn
 
+from ..shard import TpShardLinearMixin
 from .linear import QW8A8Linear
+
+
+def _is_plain_fp8_linear(layer: object) -> bool:
+  return isinstance(layer, QW8A8Linear) and not isinstance(layer, TpShardLinearMixin)
 
 
 def _patch_gelu_mlp(module: nn.Module) -> int:
@@ -24,8 +29,8 @@ def _patch_gelu_mlp(module: nn.Module) -> int:
     activation = net[0]
     fc1 = getattr(activation, "proj", None)
     fc2 = net[2]
-    if (activation.__class__.__name__ != "GELU" or not isinstance(fc1, QW8A8Linear)
-        or not isinstance(fc2, QW8A8Linear)):
+    if (activation.__class__.__name__ != "GELU" or not _is_plain_fp8_linear(fc1)
+        or not _is_plain_fp8_linear(fc2)):
       continue
     approximate = getattr(activation, "approximate", "none")
     parent._fp8_original_forward = parent.forward
@@ -58,7 +63,7 @@ def _patch_gelu_projection(module: nn.Module) -> int:
     for child in parent.children():
       if isinstance(child, nn.GELU):
         gelu = child
-      if isinstance(child, QW8A8Linear):
+      if _is_plain_fp8_linear(child):
         layers.append(child)
     if gelu is None or len(layers) < 2 or hasattr(gelu, "_fp8_original_forward"):
       continue
@@ -98,7 +103,7 @@ def _detect_swiglu(parent: nn.Module) -> tuple[QW8A8Linear, QW8A8Linear | None, 
   up = getattr(parent, "proj", None)
   gate = getattr(parent, "gate_layer", None)
   down = getattr(parent, "out", None)
-  if (all(isinstance(layer, QW8A8Linear) for layer in (up, gate, down))
+  if (all(_is_plain_fp8_linear(layer) for layer in (up, gate, down))
       and isinstance(getattr(parent, "activation_fn", None), nn.SiLU)):
     return up, gate, down
 
@@ -112,7 +117,7 @@ def _detect_swiglu(parent: nn.Module) -> tuple[QW8A8Linear, QW8A8Linear | None, 
     return None
   up = getattr(activation, "proj", None)
   down = net[2]
-  if isinstance(up, QW8A8Linear) and isinstance(down, QW8A8Linear):
+  if _is_plain_fp8_linear(up) and _is_plain_fp8_linear(down):
     return up, None, down
   return None
 

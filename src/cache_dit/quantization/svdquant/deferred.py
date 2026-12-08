@@ -86,12 +86,13 @@ def raise_deferred_svdq_error(pipe_or_adapter: Any) -> None:
 def register_deferred_few_shot_pipeline_move_callbacks(pipe: Any, device: Any) -> bool:
   """Register the pipeline move that must follow few-shot materialization.
 
-  :param pipe: Pipeline owning one or more transformers.
+  :param pipe: Pipeline or block adapter owning one or more transformers.
   :param device: Execution device used after quantization.
   :returns: True when at least one transformer needs a deferred move.
   """
   if pipe is None:
     return False
+  pipe = resolve_pipe(pipe) or pipe
   tracked_names = [
     name for name, transformer in iter_transformer_modules(pipe)
     if name is not None and should_defer_few_shot_pipeline_move(transformer)

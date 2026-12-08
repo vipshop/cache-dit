@@ -333,7 +333,12 @@ void fp8_quantize(const at::Tensor& input, at::Tensor& output, at::Tensor& scale
   const int64_t num_k_blocks = (cols + kScaleBlock - 1) / kScaleBlock;
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const auto* src = reinterpret_cast<const __nv_bfloat16*>(input.data_ptr<at::BFloat16>());
+  // A contiguous single-row TP shard can start at an odd BF16 storage offset.
+  // Vec8BF16 loads need a 16-byte-aligned base even when K is already padded.
+  const auto source = reinterpret_cast<std::uintptr_t>(input.data_ptr()) % alignof(Vec8BF16) == 0
+                        ? input
+                        : input.clone();
+  const auto* src = reinterpret_cast<const __nv_bfloat16*>(source.data_ptr<at::BFloat16>());
   auto* dst = reinterpret_cast<__nv_fp8_e4m3*>(output.data_ptr<at::Float8_e4m3fn>());
   auto* scales = scale.data_ptr<float>();
 

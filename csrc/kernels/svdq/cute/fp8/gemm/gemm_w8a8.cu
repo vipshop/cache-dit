@@ -83,4 +83,14 @@ void gemm_w8a8(Tensor act, Tensor wgt, Tensor out, Tensor ascales, Tensor wscale
   checkCUDA(cudaGetLastError());
 }
 
+void launch_gemm_w8a8_rows(void const *act, void const *wgt, void *out, float const *ascales,
+                           float const *wscales, void const *lora_act, void const *lora_up,
+                           void const *bias, int M, int N, int K, int rank, cudaStream_t stream) {
+  launch_gemm_w8a8<128, 2, 128>(
+    act, wgt, out, ascales, wscales, static_cast<cutlass::bfloat16_t const *>(lora_act),
+    static_cast<cutlass::bfloat16_t const *>(lora_up),
+    static_cast<cutlass::bfloat16_t const *>(bias), M, N, K, rank, stream);
+  checkCUDA(cudaGetLastError());
+}
+
 }  // namespace svdq::cute_kernels

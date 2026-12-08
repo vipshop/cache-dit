@@ -76,6 +76,23 @@ def test_local_weight_shards_requires_tp_or_a_text_encoder():
   assert config.strify(True).endswith("local_weight_shards=True)")
 
 
+def test_tp_overlap_validation_and_strify():
+  for tp_size in (2, 4):
+    cfg = ParallelismConfig(tp_size=tp_size, tp_overlap=True)
+    assert cfg.tp_overlap is True and cfg.strify() == f"TP{tp_size}_TPOV"
+    assert "tp_overlap=True" in cfg.strify(True)
+
+  assert ParallelismConfig(tp_size=2, tp_overlap=True, use_ray=True).tp_overlap is True
+  assert "TPOV" not in ParallelismConfig(tp_size=2).strify()
+
+  for bad in ("auto", None):
+    with pytest.raises(ValueError, match="tp_overlap must be a bool"):
+      ParallelismConfig(tp_size=2, tp_overlap=bad)  # type: ignore[arg-type]
+  for kwargs in ({"ulysses_size": 2}, {"tp_size": 8}):
+    with pytest.raises(ValueError, match="tp_size in"):
+      ParallelismConfig(tp_overlap=True, **kwargs)
+
+
 def test_parallelize_transformer_context_uses_custom_cp_plan(monkeypatch):
   transformer = torch.nn.Linear(4, 4)
   cp_plan = {"": {"hidden_states": object()}}

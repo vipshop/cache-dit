@@ -166,6 +166,14 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         every rank. If preflight fails, all ranks in the replica raise before Core installs CP or
         TP hooks. Fix the error and retry with the same pipeline and config.
         Core requires `use_ray=False` for this option. The CLI supports `--launcher ray`.
+    - <span style="color:#c77dff;">tp_overlap</span> (`bool`, *optional*, defaults to `False`):
+        Enable SM120 rowwise GEMM + PCIe AllReduce overlap for `QW8A8ShardLinear`,
+        `SVDQW8A8ShardLinear`, and unquantized BF16 `RowwiseParallel` layers (supports `tp_size in
+        (2, 4)`, hybrid CP+TP, and `use_ray=True`). Fails fast with `RuntimeError` if SM120,
+        SM120a CUDA extension, ordered custom-op effects, peer P2P access, or IPC setup is
+        unavailable, or when `NCCL_P2P_DISABLE=1` / `NCCL_P2P_LEVEL=LOC` is set. Call
+        `remove_parallelism_stats(transformer)` or `release_tp_overlap(pipe)` before
+        `dist.destroy_process_group()` (Ray workers release automatically on shutdown).
 
 - **<span style="color:#c77dff;">attention_backend</span>** (`str`, *optional*, defaults to None):  
   Custom attention backend in cache-dit for non-parallelism case. If attention_backend is 

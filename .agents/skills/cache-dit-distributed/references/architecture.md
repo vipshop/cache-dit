@@ -30,6 +30,7 @@
 |---|---|---|
 | 布局 | `ulysses_size`、`ring_size`、`tp_size` | >1 才生效；`None` 与 `1` 等价于关闭 |
 | 布局 | `backend` | `AUTO` 由布局推导，见 §3 |
+| TP 旋钮 | `tp_overlap` | SM120 行切 GEMM + PCIe AllReduce 重叠（`bool`，默认 `False`；支持 Native FP8 `QW8A8ShardLinear`、SVDQ W8A8 `SVDQW8A8ShardLinear` 与 BF16 `RowwiseParallel`，`tp_size in (2, 4)`，支持 hybrid CP+TP 与 `use_ray=True`；前置不满足 fail-fast，`strify` 标签 `TPOV_`） |
 | CP 旋钮 | `attention_backend` | 传给 `set_attn_backend`；缺省时 CP/TP 路径会补 `"native"` |
 | CP 旋钮 | `cp_plan` | 用户自定义 plan，绕过 planner 注册表 |
 | CP 旋钮 | `ulysses_anything`（UAA） | 任意序列长度/head 数；禁止与 ring 共存 |
@@ -101,6 +102,7 @@ self._flat_mesh = self._mesh._flatten()
 | `_cp_plan` | transformer | planner 产出的 plan（`ContextParallelismPlanner.apply` 写入） |
 | `_cp_requires_min_bn_blocks` | transformer | planner 声明的最小尾部块数，由 `caching/cache_interface.py::check_min_bn_blocks` 消费 |
 | `_rowwise_layers` / `_colwise_layers` | transformer / TE | TP planner 记录，供量化按布局选 kernel |
+| `_cache_dit_tp_overlap_sessions` | transformer | `tp_overlap=True` 活跃 IPC 会话（由 `distributed/tp_overlap.py` 管理）；`remove_parallelism_stats`、`quantize` 重绑前、`ModelAdapter.close` 及 Ray worker `shutdown` 均在销毁 PG 前有序释放 |
 
 ## 6. HookRegistry
 

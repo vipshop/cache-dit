@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cuda_runtime_api.h>
+
 #include "Tensor.h"
 
 namespace svdq::cute_kernels {
@@ -23,5 +25,10 @@ namespace svdq::cute_kernels {
 // M/N/K must be multiples of 128 and R must be 0, 32, 64 or 128.
 void gemm_w8a8(Tensor act, Tensor wgt, Tensor out, Tensor ascales, Tensor wscales,
                Tensor lora_act_in, Tensor lora_up, Tensor bias);
+
+// Launches one 128-row-aligned segment on `stream` without per-segment host Tensor wrapping.
+void launch_gemm_w8a8_rows(void const *act, void const *wgt, void *out, float const *ascales,
+                           float const *wscales, void const *lora_act, void const *lora_up,
+                           void const *bias, int M, int N, int K, int rank, cudaStream_t stream);
 
 }  // namespace svdq::cute_kernels

@@ -64,7 +64,7 @@ def _head_chunk_groups_are_chunked(_cp_config: "_ContextParallelConfig", forward
   # heterogeneous group fails the schedule check instead of sending mismatched collectives.
   if getattr(_cp_config, "ulysses_anything", False):
     return True
-  forward_op_name = getattr(forward_op, "__name__", repr(forward_op))
+  forward_op_name = getattr(forward_op, "__name__", None) or repr(forward_op)
   if forward_op_name == "_ffpa_attention_forward_op":
     return _cp_config.ulysses_degree == 4
   if forward_op_name == "_native_attention_forward_op":

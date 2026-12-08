@@ -75,6 +75,16 @@ def test_fixed_sample_sigmas_locks_steps(tmp_path):
   assert response.status_code == 200
 
 
+def test_terminal_zero_sigma_grid_locks_n_minus_one_steps(tmp_path):
+  model = FakeModelAdapter(sample_sigmas=[1.0, 0.97, 0.89, 0.75, 0.53, 0.23, 0.0])
+  client = TestClient(create_app(model, make_args(tmp_path)))
+  response = client.post("/v1/images/generations", json={"prompt": "x", "num_inference_steps": 7})
+  assert response.status_code == 400
+  assert response.json()["error"]["code"] == "steps_locked"
+  response = client.post("/v1/images/generations", json={"prompt": "x", "num_inference_steps": 6})
+  assert response.status_code == 200
+
+
 def test_actual_config_steps_mask_locks_steps(tmp_path):
   model = FakeModelAdapter(steps_mask=False)
   model.args._serve_locked_steps = 4
