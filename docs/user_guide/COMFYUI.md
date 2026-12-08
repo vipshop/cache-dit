@@ -4,7 +4,7 @@ ComfyUI nodes that run generation through cache-dit instead of ComfyUI's native 
 The nodes own model loading, sampling and VAE/TE execution; cache-dit applies cache,
 quantization, parallelism, compile and offload inside its Ray workers.
 
-![Configured H3-Image ComfyUI workflow](../assets/comfyui_h3_image_quickstart.png)
+![Configured H3-Image ComfyUI workflow](https://raw.githubusercontent.com/vipshop/cache-dit/main/docs/assets/comfyui_h3_image_quickstart.png)
 
 This guide starts with the four-GPU `MiniMax-H3-Image` recipe: `TP2 + Ulysses2`, UAA,
 text-encoder parallelism, FP6 communication quantization and the checkpoint's fixed
@@ -225,7 +225,7 @@ curl http://127.0.0.1:8199/cache-dit/status
 
 ## Quick Start: Qwen-Image-2.1-Turbo on one GPU
 
-![Configured Qwen-Image-2.1-Turbo ComfyUI workflow](../assets/comfyui_qwen_image_21_turbo_quickstart.png)
+![Configured Qwen-Image-2.1-Turbo ComfyUI workflow](https://raw.githubusercontent.com/vipshop/cache-dit/main/docs/assets/comfyui_qwen_image_21_turbo_quickstart.png)
 
 This recipe uses one GPU, transformer NVFP4, a weight-only FP8 text encoder,
 transformer compile and FFPA FP8 attention. It does not enable DBCache; the point of
