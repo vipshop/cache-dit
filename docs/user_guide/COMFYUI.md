@@ -97,6 +97,19 @@ For `comfyui/examples/minimax_h3_image_quickstart.json`, replace the first item 
 ]
 ```
 
+JSON does not support comments, so the array positions mean:
+
+| Index | Field | Meaning |
+|---:|---|---|
+| 0 | `model` | Local checkpoint directory; replace with your own absolute path. |
+| 1 | `task` | `T2I`; use `AUTO` only when the checkpoint maps to one task. |
+| 2 | `launch_yaml` | Full canonical launch YAML string, shown as `<launch_yaml>` here. |
+| 3 | `warmup` | Number of warmup pipeline calls; `1` is recommended. |
+| 4 | `warmup_num_inference_steps` | Optional shorter warmup steps; `0` keeps the model default. |
+| 5 | `ray_address` | Optional existing Ray address; empty means local Ray. |
+| 6 | `ray_runtime_env` | Optional Ray runtime-environment JSON; empty means none. |
+| 7 | `ray_transfer_backend` | `auto` selects the default transfer factory. |
+
 The same path can be entered in the ComfyUI Model node's `model` field. The model
 directory must contain the H3-Image `modular_model_index.json`, transformer, conditioner,
 VAE and scheduler assets.
