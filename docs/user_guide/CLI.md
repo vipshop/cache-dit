@@ -303,13 +303,15 @@ requires Ulysses > 1:
 The product of `ulysses × ring × tp` must equal the number of processes. Component modifiers require
 an active degree greater than one.
 
-`--launcher {auto,ray,local}` selects how extra workers are started. `auto` uses Ray when installed
-and local subprocesses otherwise.
+`--launcher {auto,ray,local}` selects how `generate` starts extra workers on one node. On CUDA,
+`auto` uses Ray when installed and local subprocesses otherwise. On Ascend, `auto` and `local`
+start local subprocesses. Select exactly one visible NPU per worker with
+`ASCEND_RT_VISIBLE_DEVICES`. See [Ascend distributed inference](ASCEND_NPU.md#distributed-inference).
 
 ### Ray accelerator
 
 `generate` and `serve` share `--ray-device {cuda,npu}` (default `cuda`). In `generate`, `cuda`
-keeps the existing local or multi-GPU launcher behavior. `npu` starts one Ray worker for a BF16
+keeps direct generation and the platform's multi-device launcher behavior. `npu` starts one Ray worker for a BF16
 text-to-image model with at least one warmup. The NPU path rejects quantization, pre-quantized
 checkpoints and distributed execution. For `generate`, it also rejects `--launcher local` and
 requires `--repeat >= 1`.

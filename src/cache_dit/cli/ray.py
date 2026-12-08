@@ -1,9 +1,9 @@
-"""Launch the generate CLI on several GPUs without torchrun.
+"""Launch the generate CLI on several GPUs or Ascend NPUs without torchrun.
 
 `--parallel-config` already carries the explicit degrees, so when the user does not start under
-torchrun this module derives the world size from them and starts one worker per visible GPU with the
-environment torchrun would have exported. Ray schedules the workers when it is installed (each task
-reserves one GPU); otherwise the same ranks run as local subprocesses.
+torchrun this module derives the world size from them and starts one worker per visible accelerator.
+On CUDA, Ray schedules the workers when it is installed (each task reserves one GPU). On Ascend,
+local subprocesses use the same visible devices and rank mapping as torchrun.
 """
 
 import os
@@ -15,6 +15,7 @@ import time
 import torch
 
 from ..logger import init_logger
+from ..platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -113,18 +114,24 @@ def _run_local(
   module: str = "cache_dit.generate",
   *,
   share_visible_devices: bool = False,
+  use_npu: bool = False,
 ) -> None:
   cwd = os.getcwd()
-  devices = _visible_devices()
-  processes = []
-  for rank in range(world_size):
-    env = os.environ.copy()
-    env.update(_rank_env(rank, world_size, port, cwd))
-    env["CUDA_VISIBLE_DEVICES"] = ",".join(devices) if share_visible_devices else devices[rank]
-    logger.info("Launching rank %d/%d on GPU %s ...", rank, world_size, devices[rank])
-    processes.append(subprocess.Popen([sys.executable, "-m", module, *argv], env=env))
-  pending = list(enumerate(processes))
+  cuda_devices = [] if use_npu else _visible_devices()
+  pending = []
   try:
+    for rank in range(world_size):
+      env = os.environ.copy()
+      env.update(_rank_env(rank, world_size, port, cwd))
+      if use_npu:
+        # Ascend workers inherit the parent's visibility, so LOCAL_RANK is the logical device.
+        logger.info("Launching rank %d/%d on logical NPU %d ...", rank, world_size, rank)
+      else:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(cuda_devices) if share_visible_devices else (
+          cuda_devices[rank])
+        logger.info("Launching rank %d/%d on GPU %s ...", rank, world_size, cuda_devices[rank])
+      process = subprocess.Popen([sys.executable, "-m", module, *argv], env=env)
+      pending.append((rank, process))
     while pending:
       for rank, process in list(pending):
         return_code = process.poll()
@@ -195,8 +202,8 @@ def maybe_launch_parallel(args, argv: list[str]) -> bool:
   """Start the parallel workers and return True when this process is only the launcher.
 
   Under torchrun the workers already exist (`WORLD_SIZE` is exported), so the normal single-process
-  path continues. Without it, the explicit degrees must match the number of visible GPUs: the same
-  rule `--parallel-config` enforces against `WORLD_SIZE`.
+  path continues. Without it, the explicit degrees must match the number of visible accelerators:
+  the same rule `--parallel-config` enforces against `WORLD_SIZE`.
 
   :param args: Parsed CLI namespace.
   :param argv: The original command line, replayed by every worker.
@@ -209,16 +216,31 @@ def maybe_launch_parallel(args, argv: list[str]) -> bool:
   if world_size <= 1:
     return False
 
-  devices = _visible_devices()
-  if len(devices) != world_size:
+  launcher = getattr(args, "launcher", "auto")
+  use_npu = current_platform.device_type == "npu"
+  if use_npu and launcher == "ray":
+    raise ValueError("--launcher ray does not support multi-NPU generation; use --launcher local "
+                     "or torchrun.")
+
+  if use_npu:
+    visible_count = current_platform.device_count()
+    device_label = "NPU"
+    visible_devices_var = current_platform.device_control_env_var
+  else:
+    visible_count = len(_visible_devices())
+    device_label = "GPU"
+    visible_devices_var = "CUDA_VISIBLE_DEVICES"
+  if visible_count != world_size:
     raise ValueError(
       f"--parallel-config degrees (ulysses={args.parallel_degrees['ulysses']},"
       f"ring={args.parallel_degrees['ring']},tp={args.parallel_degrees['tp']}) multiply to "
-      f"{world_size}, but {len(devices)} GPU(s) are visible; set CUDA_VISIBLE_DEVICES to exactly "
-      f"{world_size} devices or use torchrun.")
+      f"{world_size}, but {visible_count} {device_label}(s) are visible; set {visible_devices_var} "
+      f"to exactly {world_size} devices or use torchrun.")
 
   port = _free_port()
-  launcher = getattr(args, "launcher", "auto")
+  if use_npu:
+    _run_local(argv, world_size, port, use_npu=True)
+    return True
   launch_kwargs = {"share_visible_devices": True} if getattr(args, "tp_overlap", False) else {}
   if launcher == "local":
     _run_local(argv, world_size, port, **launch_kwargs)

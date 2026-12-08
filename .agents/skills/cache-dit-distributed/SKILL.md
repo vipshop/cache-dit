@@ -73,7 +73,7 @@ enable_cache(pipe, parallelism_config=...)
 
 `--parallel-config` 的度数就是各轴的真实度数（`ulysses` / `ring` / `tp`，默认 1，乘积必须等于进程数），没有旧的 `--parallel` 类型折算表；任意组合如 `ulysses=2,ring=2`、`tp=2,ulysses=2` 都直接给。
 
-没有 torchrun 时 CLI 会按 `CUDA_VISIBLE_DEVICES` 自己拉起 worker：`cli/ray.py` 优先用 Ray（每个 task 占 1 张卡），Ray 未安装则用本地子进程；`--launcher auto|ray|local` 选择启动方式，度数乘积必须等于可见 GPU 数。torchrun 路径完全保留（`WORLD_SIZE` 已导出时跳过自启动）。
+没有 torchrun 时，CLI 要求度数乘积等于可见设备数。CUDA 用 `CUDA_VISIBLE_DEVICES` 选卡，`--launcher auto` 优先用 Ray。Ascend 用 `ASCEND_RT_VISIBLE_DEVICES` 选卡，`auto` 和 `local` 都启动本地子进程。进程已设定 `WORLD_SIZE` 时跳过自启动。详见[昇腾多卡推理](../../../docs/user_guide/ASCEND_NPU.md#distributed-inference)。
 
 `--parallel-config text=true` / `--parallel-config vae=true` / `--parallel-config controlnet=true` **单独用是 no-op**：它们只在 `--parallel-config` 带度数键（`ulysses` / `ring` / `tp`）时被装进 `extra_parallel_modules`。
 

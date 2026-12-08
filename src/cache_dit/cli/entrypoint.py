@@ -218,8 +218,8 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     choices=["auto", "ray", "local"],
     default="auto",
     help="How to start workers when --parallel-config needs several processes and the run is not "
-    "already under torchrun: 'auto' uses Ray when installed and local subprocesses otherwise, "
-    "'ray' requires Ray, 'local' always spawns local processes.",
+    "already under torchrun: on CUDA, 'auto' prefers Ray when installed; on Ascend, it uses local "
+    "subprocesses. 'ray' is CUDA-only for multi-device launches. 'local' spawns local processes.",
   )
   parser.add_argument(
     "--ray-device",

@@ -235,8 +235,9 @@ requires Ulysses `> 1`.
 Component keys are modifiers: a value with only `vae=true`, `text=true`, `controlnet=true` or
 `ulysses_anything=true` builds no parallel config and is a silent no-op. Degree-1 axes are omitted.
 
-`--launcher` accepts `auto`, `ray`, and `local`. The default `auto` uses Ray if installed and local
-processes otherwise. CLI auto-launch reads degrees from `--parallel-config` or the `parallel` section
+`--launcher` accepts `auto`, `ray`, and `local`. On CUDA, `auto` prefers Ray when installed. On
+Ascend, `auto` and `local` start local workers, and `ray` is unavailable for multi-NPU generation.
+CLI auto-launch reads degrees from `--parallel-config` or the `parallel` section
 of `--launch-config`. Set `local_weight_shards=true` in the same `--parallel-config` value, or under
 `parallel` in the launch YAML; it requires `tp > 1` or `text=true` with an active degree.
 `tp_overlap=true` requires `tp=2` or `tp=4` (including hybrid CP+TP) and supports `--launcher auto/ray/local`, `torchrun`, and Ray serve (peer GPUs stay visible in `CUDA_VISIBLE_DEVICES`).

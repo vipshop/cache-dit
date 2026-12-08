@@ -9,8 +9,14 @@ import torch
 from cache_dit.cli import ray as launcher
 from cache_dit.cli import utils as cli_utils
 from cache_dit.cli.entrypoint import get_args
+from cache_dit.platforms.platform import CudaPlatform, NPUPlatform
 
 parser = get_args(parse=False)
+
+
+@pytest.fixture(autouse=True)
+def mock_cuda_platform(monkeypatch):
+  monkeypatch.setattr(launcher, "current_platform", CudaPlatform())
 
 
 def _args(ulysses=2, ring=1, tp=1):
@@ -77,6 +83,65 @@ def test_launcher_receives_rank_count_and_argv(launcher_name, monkeypatch):
   args = cli_utils.maybe_postprocess_args(parser.parse_args(argv))
   assert launcher.maybe_launch_parallel(args, argv) is True
   assert run.mock_calls == [getattr(call, launcher_name)(argv, 2, 29500)]
+
+
+@pytest.mark.parametrize("launcher_name", ["auto", "local"])
+def test_ascend_launch_preserves_visible_npus_and_rank(launcher_name, monkeypatch):
+  monkeypatch.delenv("WORLD_SIZE", raising=False)
+  monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "3,5")
+  monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+  monkeypatch.setattr(NPUPlatform, "device_count", staticmethod(lambda: 2))
+  monkeypatch.setattr(launcher, "current_platform", NPUPlatform())
+  monkeypatch.setattr(launcher, "_free_port", lambda: 29500)
+  spawn = Mock(return_value=Mock(poll=Mock(return_value=0)))
+  monkeypatch.setattr(launcher.subprocess, "Popen", spawn)
+  run_ray = Mock()
+  monkeypatch.setattr(launcher, "_run_ray", run_ray)
+  argv = ["--parallel-config", "ulysses=2", "--launcher", launcher_name]
+  args = cli_utils.maybe_postprocess_args(parser.parse_args(argv))
+
+  assert launcher.maybe_launch_parallel(args, argv) is True
+  assert spawn.call_count == 2
+  for rank, spawn_call in enumerate(spawn.call_args_list):
+    assert spawn_call.args[0][1:] == ["-m", "cache_dit.generate", *argv]
+    env = spawn_call.kwargs["env"]
+    assert env["ASCEND_RT_VISIBLE_DEVICES"] == "3,5"
+    assert env["CUDA_VISIBLE_DEVICES"] == ""
+    assert env["RANK"] == env["LOCAL_RANK"] == str(rank)
+    assert env["WORLD_SIZE"] == env["LOCAL_WORLD_SIZE"] == "2"
+  run_ray.assert_not_called()
+
+
+def test_ascend_launch_checks_runtime_device_count(monkeypatch):
+  monkeypatch.delenv("WORLD_SIZE", raising=False)
+  monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "3,5")
+  monkeypatch.setattr(NPUPlatform, "device_count", staticmethod(lambda: 1))
+  monkeypatch.setattr(launcher, "current_platform", NPUPlatform())
+
+  with pytest.raises(
+      ValueError,
+      match=r"multiply to 2, but 1 NPU\(s\) are visible; set ASCEND_RT_VISIBLE_DEVICES"):
+    launcher.maybe_launch_parallel(_args(), [])
+
+
+def test_ascend_launch_rejects_explicit_multi_rank_ray(monkeypatch):
+  monkeypatch.delenv("WORLD_SIZE", raising=False)
+  monkeypatch.setattr(launcher, "current_platform", NPUPlatform())
+  args = _args()
+  args.launcher = "ray"
+  with pytest.raises(ValueError, match="--launcher ray does not support multi-NPU"):
+    launcher.maybe_launch_parallel(args, [])
+
+
+def test_local_launch_reaps_worker_when_spawn_fails(monkeypatch):
+  monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5")
+  worker = Mock(poll=Mock(return_value=None))
+  spawn = Mock(side_effect=[worker, OSError("cannot spawn second worker")])
+  monkeypatch.setattr(launcher.subprocess, "Popen", spawn)
+  with pytest.raises(OSError, match="cannot spawn second worker"):
+    launcher._run_local([], 2, 29500)
+  worker.terminate.assert_called_once()
+  worker.wait.assert_called_once()
 
 
 def test_cli_accepts_auto_launcher():
