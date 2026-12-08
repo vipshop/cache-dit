@@ -269,6 +269,10 @@ class BlockAdapter:
       blocks_policy=adapter.blocks_policy,
       forward_pattern=adapter.forward_pattern,
       check_num_outputs=adapter.check_num_outputs,
+      # `None` means "not decided yet" for the adapter, and the selection stage must keep
+      # validating: passing it through would read as `not None` and silently skip the check.
+      check_forward_pattern=(True if adapter.check_forward_pattern is None else
+                             adapter.check_forward_pattern),
     )
 
     return BlockAdapter(
@@ -287,7 +291,7 @@ class BlockAdapter:
     :returns: `True` when the adapter contains enough information for cache installation.
     """
 
-    if getattr(adapter, "_is_normlized", False):
+    if getattr(adapter, "_is_normalized", False):
       return True
 
     def _check_warning(attr: str):
@@ -459,7 +463,10 @@ class BlockAdapter:
     in_matched = True
     out_matched = True
 
-    if kwargs.get("check_num_outputs", True):
+    # Default to the `BlockAdapter.check_num_outputs` field (False): a block's return annotation
+    # may claim a tuple while its forward returns a single tensor, so the annotation must not
+    # reject a pattern unless the caller opts into trusting it.
+    if kwargs.get("check_num_outputs", False):
       num_outputs = str(inspect.signature(block.forward).return_annotation).count("torch.Tensor")
 
       if num_outputs > 0 and len(forward_pattern.Out) != num_outputs:

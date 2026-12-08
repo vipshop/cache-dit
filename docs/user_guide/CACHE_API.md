@@ -28,7 +28,7 @@ cache_dit.disable_cache(pipe)
 
 ## Automatic Block Adapter
 
-But in some cases, you may have a **modified** Diffusion Pipeline or Transformer that is not located in the diffusers library or not officially supported by **cache-dit** at this time. The **<span style="color:#c77dff;">BlockAdapter</span>** can help you solve this problems. Please refer to [🔥Qwen-Image w/ BlockAdapter](https://github.com/vipshop/cache-dit/blob/main/examples/adapter/run_qwen_image_adapter.py) as an example.
+But in some cases, you may have a **modified** Diffusion Pipeline or Transformer that is not located in the diffusers library or not officially supported by **cache-dit** at this time. The **<span style="color:#c77dff;">BlockAdapter</span>** can help you solve this problems. Please refer to [🔥Transformer-only example](https://github.com/vipshop/cache-dit/blob/main/examples/api/run_transformer_only.py) as an example.
 
 ```python
 from cache_dit import ForwardPattern, BlockAdapter
@@ -55,6 +55,35 @@ cache_dit.enable_cache(
 )
 ```
 For such situations, **<span style="color:#c77dff;">BlockAdapter</span>** can help you quickly apply various cache acceleration features to your own Diffusion Pipelines and Transformers. 
+
+Note that `auto=True` still requires `forward_pattern`: it only discovers the block list, never the pattern. Use `AutoBlockAdapter` below when you want the pattern inferred as well.
+
+## AutoBlockAdapter (probe-based)
+
+`AutoBlockAdapter` discovers the block stacks **and** the `ForwardPattern` by probing the transformer once, so neither `blocks` nor `forward_pattern` has to be supplied. It reads the real I/O contract off the observed block calls, which is why it gets models right that signature inspection gets wrong: a block may annotate a tuple return while its forward returns a single tensor, and a signature cannot say which output carries the hidden states.
+
+```python
+import cache_dit
+from cache_dit import AutoBlockAdapter
+
+# `probe_fn` drives the pipeline, so the pipeline's own logic builds the transformer inputs.
+# The transformer's first forward is captured and the run is aborted right after, so no
+# denoising step actually executes.
+cache_dit.enable_cache(
+  AutoBlockAdapter(
+    pipe=pipe,
+    probe_fn=lambda: pipe(prompt="a photo of a cat", num_inference_steps=2),
+  ),
+  cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1, Bn_compute_blocks=1),
+)
+```
+
+- `probe_fn` (recommended): a zero-argument callable that runs the pipeline far enough to reach the denoising loop.
+- `probe_inputs`: a `dict` or a zero-argument callable returning the `transformer.forward` kwargs, for transformer-only use. When neither is given, inputs are synthesized from the transformer's signature and config; a required argument with no known rule raises instead of being guessed.
+- `probe_fake=False`: run the probe with real tensors. Needed for transformers that derive a tensor shape from tensor values (Qwen-Image-2.1 expands its image slots from `img_mask`), which fake tensors cannot represent.
+- `include_blocks_names` / `exclude_blocks_names`: restrict which discovered stacks are cached, by dotted attribute path (e.g. `mode_blocks.image`). FLUX.3 deliberately recomputes its per-modality stacks every step, so exclude them to match the handwritten adapter.
+- The probe never falls back to signature inspection, never guesses an ambiguous output order, and leaves the global RNG untouched, so same-seed comparisons stay valid. Anything it cannot describe raises with the stack name and the reason.
+- Limits: one transformer per pipeline (a second denoiser raises), and the block forward must declare a `hidden_states` parameter.
 
 ## Hybrid Forward Pattern
 
