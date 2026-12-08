@@ -418,7 +418,8 @@ different schedule and a matching set of heads; it is not a runtime parameter.
 ## Runtime behavior
 
 - One active model per ComfyUI process, matching `cache-dit-serve`.
-- Prompt, seed, size and sampling changes do not reload the model.
+- Prompt, seed and size changes do not reload the model.
+- `num_inference_steps` is part of the cache recipe and changes rebuild the runtime.
 - Model path or optimization recipe changes close and rebuild the runtime.
 - The model's first output is cached by the Model node, so repeated queues reuse the resident
   runtime until the load key changes.

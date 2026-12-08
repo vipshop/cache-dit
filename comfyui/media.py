@@ -146,12 +146,15 @@ def output_to_comfy(output_data: Any) -> tuple[Optional[torch.Tensor], Any]:
     getattr(output_data, "audio_sampling_rate", None),
   )
   try:
-    from comfy_api.latest._input_impl.video_types import VideoFromComponents
-    from comfy_api.latest._util.video_types import VideoComponents
-  except Exception as error:
-    raise RuntimeError(
-      "ComfyUI's video API is unavailable; generated frames cannot be returned as VIDEO."
-    ) from error
+    from comfy_api.latest import VideoComponents, VideoFromComponents
+  except Exception:
+    try:
+      from comfy_api.latest._input_impl.video_types import VideoFromComponents
+      from comfy_api.latest._util.video_types import VideoComponents
+    except Exception as error:
+      raise RuntimeError(
+        "ComfyUI's video API is unavailable; generated frames cannot be returned as VIDEO."
+      ) from error
   components = {"images": image_batch, "frame_rate": Fraction(int(fps), 1)}
   if audio is not None:
     components["audio"] = audio

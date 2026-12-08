@@ -171,6 +171,7 @@ init_env.sh
 *.err
 *.tsv
 *.json
+!comfyui/examples/*.json
 *.npy
 *.npz
 *.ckpt
@@ -185,6 +186,7 @@ CLAUDE.local.md
 *.ncu-rep
 *.sqlite
 *.png
+!docs/assets/comfyui_*.png
 *.jpg
 *.jpeg
 *.gif

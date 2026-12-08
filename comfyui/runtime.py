@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import time
 from typing import Any, Optional
 
 from .config import load_key
+
+LOGGER = logging.getLogger(__name__)
 
 
 class RuntimeFailure(RuntimeError):
@@ -30,6 +33,7 @@ class ModelRuntime:
     self.load_time = 0.0
     self.warmup_time = 0.0
     self.last_inference_time = 0.0
+    self.start_event = threading.Event()
     self._lock = threading.RLock()
 
   def start(self) -> None:
@@ -59,11 +63,16 @@ class ModelRuntime:
         self.mapper = RequestMapper(self.model, self.args.served_model_name)
         self.state = "READY"
         self.last_error = None
-      except BaseException as error:
+      except Exception as error:
         self.last_error = str(error)
         self.state = "FAILED"
         self._close_model()
         raise RuntimeFailure(str(error)) from error
+      finally:
+        if self.state == "STARTING":
+          self.state = "FAILED"
+          self._close_model()
+        self.start_event.set()
 
   def _wait_few_shot(self) -> None:
     from cache_dit.quantization.svdquant.deferred import few_shot_ready
@@ -105,10 +114,11 @@ class ModelRuntime:
         self.last_inference_time = time.perf_counter() - started
         metadata["inference_time_s"] = round(self.last_inference_time, 3)
         self.last_cache_stats = self._read_cache_stats()
+        self.last_error = None
         return output_data, self.last_cache_stats, metadata
       except ServeError as error:
         raise RuntimeFailure(error.message) from error
-      except BaseException as error:
+      except Exception as error:
         self.last_error = str(error)
         raise RuntimeFailure(str(error)) from error
       finally:
@@ -122,7 +132,8 @@ class ModelRuntime:
       return []
     try:
       return engine.cache_stats(logging=False)
-    except Exception:
+    except Exception as error:
+      LOGGER.warning("Unable to read cache statistics: %s", error)
       return []
 
   def close(self) -> None:
@@ -177,33 +188,49 @@ class RuntimeManager:
 
   def acquire(self, args, node_id: Optional[str] = None) -> ModelRuntime:
     key = load_key(args)
-    with self._lock:
-      current = self._runtime
-      if current is not None and current.key == key and current.state in ("READY", "RUNNING"):
-        current.node_id = node_id or current.node_id
+    while True:
+      wait_event = None
+      with self._lock:
+        current = self._runtime
+        if current is not None and current.key == key and current.state in ("READY", "RUNNING"):
+          current.node_id = node_id or current.node_id
+          return current
+        if current is not None and current.state == "STARTING":
+          wait_event = current.start_event
+        else:
+          if current is not None:
+            current.close()
+          runtime = ModelRuntime(args, node_id=node_id)
+          self._runtime = runtime
+          break
+
+      wait_event.wait()
+      current = self.current()
+      if current is None:
+        continue
+      if current.key == key and current.state in ("READY", "RUNNING"):
         return current
-      if current is not None:
-        current.close()
-      runtime = ModelRuntime(args, node_id=node_id)
-      self._runtime = runtime
-      try:
-        runtime.start()
-      except BaseException:
-        runtime.close()
-        self._runtime = None
-        raise
-      return runtime
+      if current.state == "FAILED":
+        raise RuntimeFailure(current.last_error or "Model failed to start.")
+
+    try:
+      runtime.start()
+    except Exception:
+      with self._lock:
+        if self._runtime is runtime:
+          self._runtime = None
+      runtime.close()
+      raise
+    return runtime
 
   def current(self) -> Optional[ModelRuntime]:
     with self._lock:
       return self._runtime
 
-  def unload(self, node_id: Optional[str] = None) -> bool:
+  def unload(self) -> bool:
     with self._lock:
       runtime = self._runtime
-      if runtime is None:
-        return False
-      if node_id is not None and runtime.node_id not in (None, node_id):
+      if runtime is None or runtime.state == "STARTING":
         return False
       runtime.close()
       self._runtime = None

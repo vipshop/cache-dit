@@ -28,13 +28,14 @@ def test_task_mismatch_is_node_error():
     build_args("minimax_h3", task="T2I")
 
 
-def test_load_key_ignores_sampling_fields():
+def test_load_key_tracks_steps_but_not_request_fields():
   args = build_args("flux", launch_yaml="cache:\n  type: DBCache\n  rdt: 0.12\n", warmup=0)
   first = load_key(args)
   args.prompt = "another prompt"
   args.seed = 123
   args.width = 512
-  args.num_inference_steps = 4
   assert load_key(args) == first
+  args.num_inference_steps = 4
+  assert load_key(args) != first
   args.residual_diff_threshold = 0.2
   assert load_key(args) != first

@@ -1,4 +1,5 @@
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -115,3 +116,39 @@ def test_runtime_removes_comfyui_allocator_env(fake_runtime, monkeypatch):
   monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "backend:cudaMallocAsync")
   manager.acquire(args)
   assert "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
+
+
+def test_status_visible_and_unload_rejected_while_starting(fake_runtime):
+  manager, args, _ = fake_runtime
+  runtime = runtime_module.ModelRuntime(args)
+  runtime.state = "STARTING"
+  manager._runtime = runtime
+  assert manager.status()["state"] == "STARTING"
+  assert manager.unload() is False
+
+
+def test_status_not_blocked_during_slow_start(fake_runtime, monkeypatch):
+  manager, args, _ = fake_runtime
+  entered = threading.Event()
+  release = threading.Event()
+
+  class SlowAdapter(_FakeAdapter):
+
+    def setup(self):
+      entered.set()
+      assert release.wait(5)
+
+  def make_slow(_args, _task):
+    return SlowAdapter()
+
+  monkeypatch.setattr("cache_dit.cli.ray_pipeline.prepare_ray_model", make_slow)
+  result = {}
+  worker = threading.Thread(target=lambda: result.setdefault("runtime", manager.acquire(args)))
+  worker.start()
+  assert entered.wait(2)
+  assert manager.status()["state"] == "STARTING"
+  assert manager.unload() is False
+  release.set()
+  worker.join(5)
+  assert not worker.is_alive()
+  assert result["runtime"].state == "READY"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 from typing import Any, Optional
 
@@ -11,6 +12,7 @@ import yaml
 
 _SUPPORTED_TASKS = {"T2I", "IE2I", "T2V", "T2VA"}
 _CACHE_TYPES = {"dbcache", "seacache", "softcache"}
+_DEFAULT_OUTPUT_DIR = os.path.join(tempfile.gettempdir(), "cache_dit_comfyui")
 _LOAD_KEY_IGNORED = {
   "cache_summary",
   "height",
@@ -18,7 +20,6 @@ _LOAD_KEY_IGNORED = {
   "model_summary",
   "negative_prompt",
   "num_frames",
-  "num_inference_steps",
   "output_dir",
   "profile",
   "profile_activities",
@@ -124,7 +125,9 @@ def build_args(
     argv.extend(["--ray-runtime-env", str(ray_runtime_env)])
   if ray_transfer_backend:
     argv.extend(["--ray-transfer-backend", str(ray_transfer_backend)])
-  argv.extend(["--output-dir", output_dir or tempfile.mkdtemp(prefix="cache_dit_comfyui_")])
+  output_dir = output_dir or _DEFAULT_OUTPUT_DIR
+  os.makedirs(output_dir, exist_ok=True)
+  argv.extend(["--output-dir", output_dir])
 
   try:
     args = parser.parse_args(argv)

@@ -27,14 +27,8 @@ def register_routes() -> None:
     return web.json_response(RUNTIMES.status())
 
   @routes.post("/cache-dit/unload")
-  async def cache_dit_unload(request):
-    payload = {}
-    try:
-      payload = await request.json()
-    except Exception:
-      pass
-    node_id = payload.get("node_id") if isinstance(payload, dict) else None
-    return web.json_response({"unloaded": RUNTIMES.unload(node_id)})
+  async def cache_dit_unload(_request):
+    return web.json_response({"unloaded": RUNTIMES.unload()})
 
   async def cache_dit_cleanup(_app):
     RUNTIMES.unload()
