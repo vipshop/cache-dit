@@ -174,7 +174,7 @@ def test_pybind_entry_point_registers_every_family():
   for registrar in (
       "cache_dit::attn::register_attn_ops",
       "cache_dit::fp8::register_fp8_ops",
-      "cache_dit::overlap::register_overlap_ops",
+      "cache_dit::gc_tp::register_gc_tp_ops",
       "cache_dit::fp4::register_fp4_ops",
       "cache_dit::ulysses::register_ulysses_ops",
       "cache_dit::models::register_models_ops",

@@ -1,4 +1,4 @@
-"""Unit, TP2, TP4, and hybrid CP2xTP2 tests for SM120 GEMM + PCIe AllReduce overlap."""
+"""Unit, TP2, TP4, and TP2-subgroup tests for SM120 GEMM + PCIe AllReduce overlap."""
 
 from __future__ import annotations
 
@@ -472,7 +472,7 @@ def test_tp_overlap_layer_discovery_guards_and_rebind(monkeypatch: pytest.Monkey
     )
 
   monkeypatch.setattr(tp_overlap_mod, "open_fp8_overlap_session", _fake_open)
-  enable_tp_overlap([model])
+  sessions = enable_tp_overlap([model])
   assert opened_specs == [(group_a, [(16, 16, "per_row"), (128, 128, "svdq_w8a8"),
                                      (16, 16, "bf16")])]
   assert tp_pre.id not in bf16_layer._forward_pre_hooks and tp_post.id not in bf16_layer._forward_hooks
@@ -480,10 +480,20 @@ def test_tp_overlap_layer_discovery_guards_and_rebind(monkeypatch: pytest.Monkey
   assert "_cache_dit_bf16_weight" in dict(bf16_layer.named_buffers())
   assert "_cache_dit_bf16_weight" not in bf16_layer.state_dict()
 
-  with pytest.raises(RuntimeError, match="already active"):
-    enable_tp_overlap([model])
+  assert enable_tp_overlap([model]) == sessions
+  assert len(opened_specs) == 1
+
+  incremental_layer = QW8A8ShardLinear(16, 16, mode="per_row", bias=False)
+  incremental_layer._init_tp_shard(spec_a)
+  incremental = nn.Sequential(incremental_layer)
+  combined = enable_tp_overlap([model, incremental])
+  assert len(combined) == 2 and len(opened_specs) == 2
+  assert opened_specs[-1] == (group_a, [(16, 16, "per_row")])
+  release_tp_overlap(incremental)
+  assert closed == 1 and hasattr(model, "_cache_dit_tp_overlap_sessions")
+
   release_tp_overlap(model)
-  assert closed == 1 and bf16_layer.forward == orig_forward and "forward" not in bf16_layer.__dict__
+  assert closed == 2 and bf16_layer.forward == orig_forward and "forward" not in bf16_layer.__dict__
   assert tp_pre.id in bf16_layer._forward_pre_hooks and tp_post.id in bf16_layer._forward_hooks
 
   # Static tp_overlap_context binds all three layer types and restores cleanly.
@@ -492,10 +502,10 @@ def test_tp_overlap_layer_discovery_guards_and_rebind(monkeypatch: pytest.Monkey
     yield list(range(10, 10 + len(reqs)))
 
   monkeypatch.setattr(tp_overlap_mod, "fp8_overlap_plans", _fake_plans)
-  with tp_overlap_context(model, row_sizes=[32, 64]):
-    assert fp8_layer._overlap_plan == {32: 10, 64: 11}
-    assert svdq_layer._overlap_plan == {32: 12, 64: 13}
-    assert bf16_layer._cache_dit_bf16_plan == {32: 14, 64: 15}
+  with tp_overlap_context(model, row_sizes=[1, 97]):
+    assert fp8_layer._overlap_plan == {1: 10, 97: 11}
+    assert svdq_layer._overlap_plan == {128: 12}
+    assert bf16_layer._cache_dit_bf16_plan == {1: 13, 97: 14}
   assert not fp8_layer.is_tp_overlap_active() and not hasattr(bf16_layer, "_cache_dit_bf16_plan")
 
   # enable_parallelism activates overlap; subsequent quantize() releases before mutating & rebinds.
@@ -515,6 +525,20 @@ def test_tp_overlap_layer_discovery_guards_and_rebind(monkeypatch: pytest.Monkey
   quant_dispatch.quantize(model, QuantizeConfig(backend="cache_dit", quant_type="float8_per_row"))
   assert len(opened_specs) == 2
   release_tp_overlap(model)
+
+  # Quantizing one root rebuilds the shared session for every original owner.
+  sibling_layer = QW8A8ShardLinear(16, 16, mode="per_row", bias=False)
+  sibling_layer._init_tp_shard(spec_a)
+  sibling = nn.Sequential(sibling_layer)
+  opened_specs.clear()
+  closed = 0
+  enable_tp_overlap([model, sibling])
+  quant_dispatch.quantize(model, QuantizeConfig(backend="cache_dit", quant_type="float8_per_row"))
+  assert len(opened_specs) == 2 and len(opened_specs[-1][1]) == 4
+  assert sibling_layer.is_tp_overlap_active()
+  release_tp_overlap(model)
+  assert not sibling_layer.is_tp_overlap_active()
+  assert not hasattr(sibling, "_cache_dit_tp_overlap_sessions")
 
   # Failure on a second group rolls back and closes the first group's session.
   fp8_b = QW8A8ShardLinear(16, 16, mode="per_row", bias=False)
@@ -554,7 +578,7 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
     group = dist.group.WORLD
     # 1. Exhaustive BF16 bit-exact reduce_ (including +/-0 sign preservation across all 65536 patterns).
     capacity = 2 * _BF16_PATTERNS
-    slab = symm.empty(_HEADER_BYTES + 4 * capacity, dtype=torch.uint8, device=device)
+    slab = symm.empty(_HEADER_BYTES + 8 * capacity, dtype=torch.uint8, device=device)
     slab.zero_()
     torch.cuda.synchronize(device)
     dist.barrier(group=group)
@@ -660,9 +684,17 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
       assert torch.equal(
         overlap_bf16_gemm_allreduce(x_bf16, w_bf16, bf16_p).view(torch.int16),
         ref_bf16.view(torch.int16))
+      unaligned_storage = torch.empty(m_bf16 * k_local + 1, dtype=torch.bfloat16, device=device)
+      unaligned_x = unaligned_storage[1:].view(m_bf16, k_local)
+      unaligned_x.copy_(x_bf16)
+      assert unaligned_x.data_ptr() % 16 != 0
+      assert torch.equal(
+        overlap_bf16_gemm_allreduce(unaligned_x, w_bf16, bf16_p).view(torch.int16),
+        ref_bf16.view(torch.int16))
       compiled_bf16 = torch.compile(lambda inp: overlap_bf16_gemm_allreduce(inp, w_bf16, bf16_p),
                                     fullgraph=True)
       assert torch.equal(compiled_bf16(x_bf16).view(torch.int16), ref_bf16.view(torch.int16))
+      assert torch.equal(compiled_bf16(unaligned_x).view(torch.int16), ref_bf16.view(torch.int16))
       static_x = x_bf16.clone()
       g_bf16 = torch.cuda.CUDAGraph()
       with torch.cuda.graph(g_bf16):
@@ -672,6 +704,12 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
         g_bf16.replay()
         assert torch.equal(cap_bf16.view(torch.int16), exp.view(torch.int16))
       del g_bf16
+
+      # Switching from CE to FlashInfer must not consume nonzero payloads left by CE.
+      dist.barrier(group=group)
+      reused_u_out = overlap_fp8_gemm_allreduce(x_fp8, w_fp8, e4m3_p)
+      assert torch.equal(reused_u_out.view(torch.uint8),
+                         torch.full_like(u_out, 3.0).view(torch.uint8))
 
       # SVDQ W8A8 across ranks {0, 32, 64, 128} + compile + CUDA Graph + early break + unaligned guard.
       for lora_rank in (0, 32, 64, 128):
@@ -786,16 +824,26 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
     assert reduce_spy.call_args.args[0].shape == (97, mixed[0].quantized_out_features)
     assert reduce_spy.call_args.args[0].dtype == torch.bfloat16
     ref_fp8_1row = mixed[0](x_257[:, :1])
+    ref_fp8_gelu = mixed[0](x_257, activation="gelu")
+    assert torch.equal(ref_fp8_gelu, torch.nn.functional.gelu(ref_fp8, approximate="none"))
     ref_bf16_nb = mixed[1](x_256_local)
     ref_bf16_post = x_256_local.reshape(-1, 128) @ mixed[2].weight.to_local().contiguous().t()
     dist.all_reduce(ref_bf16_post, group=group)
     ref_bf16_post = ref_bf16_post.view(1, 97, 24) + mixed[2].bias.to_local()
     ref_svdq = mixed[3](x_256_local)
 
+    with tp_overlap_context(mixed, row_sizes=[97]):
+      with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce_spy:
+        static_svdq = mixed[3](x_256_local)
+        reduce_spy.assert_not_called()
+      assert torch.equal(static_svdq.view(torch.int16), ref_svdq.view(torch.int16))
+
     hook_hits = 0
     sessions = enable_tp_overlap([mixed])
     assert len(sessions) == 1
     assert torch.equal(mixed[0](x_257).view(torch.int16), ref_fp8.view(torch.int16))
+    assert torch.equal(mixed[0](x_257, activation="gelu").view(torch.int16),
+                       ref_fp8_gelu.view(torch.int16))
     assert torch.equal(mixed[0](x_257[:, :1]).view(torch.int16), ref_fp8_1row.view(torch.int16))
     assert torch.equal(mixed[1](x_256_local).view(torch.int16), ref_bf16_nb.view(torch.int16))
     assert hook_hits == 1
@@ -839,7 +887,7 @@ def _check_tp4_overlap_suite(rank: int, path: Path) -> None:
   try:
     group = dist.group.WORLD
     # 1. TP4 rank-order bit-exact reduce_ across edge zero patterns and full 4 MiB chunks.
-    slab = symm.empty(_HEADER_BYTES + 8 * _FOUR_MIB, dtype=torch.uint8, device=device)
+    slab = symm.empty(_HEADER_BYTES + 16 * _FOUR_MIB, dtype=torch.uint8, device=device)
     slab.zero_()
     torch.cuda.synchronize(device)
     dist.barrier(group=group)
@@ -944,7 +992,8 @@ def _check_tp4_overlap_suite(rank: int, path: Path) -> None:
 
 
 @torch.no_grad()
-def _check_hybrid_cp2_tp2(rank: int, path: Path) -> None:
+def _check_tp2_subgroup_in_hybrid_mesh(rank: int, path: Path) -> None:
+  """Exercise TP2 subgroups of a CP2xTP2 mesh without driving CP collectives."""
   device = torch.device("cuda", rank)
   torch.cuda.set_device(device)
   dist.init_process_group("nccl",
@@ -980,7 +1029,7 @@ def _check_hybrid_cp2_tp2(rank: int, path: Path) -> None:
 
 @pytest.mark.skipif(not cuda_ext_is_available() or torch.cuda.device_count() < 4,
                     reason="Requires the CUDA extension and four GPUs")
-def test_tp4_and_hybrid_cp2_tp2_overlap(tmp_path: Path) -> None:
+def test_tp4_and_tp2_subgroup_overlap(tmp_path: Path) -> None:
   if not _has_peer_sm120_gpus(4):
     pytest.skip("Requires four peer-accessible SM120 GPUs")
   for mode in _MODES:
@@ -989,4 +1038,4 @@ def test_tp4_and_hybrid_cp2_tp2_overlap(tmp_path: Path) -> None:
 
   hybrid_dir = tmp_path / "hybrid"
   _save_rowwise_checkpoint(hybrid_dir / "per_row", "per_row", 257, 17, True)
-  torch.multiprocessing.spawn(_check_hybrid_cp2_tp2, args=(hybrid_dir, ), nprocs=4)
+  torch.multiprocessing.spawn(_check_tp2_subgroup_in_hybrid_mesh, args=(hybrid_dir, ), nprocs=4)

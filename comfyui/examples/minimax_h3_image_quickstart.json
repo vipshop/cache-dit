@@ -1,0 +1,129 @@
+{
+  "last_node_id": 3,
+  "last_link_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "CacheDiTModel",
+      "pos": [80, 120],
+      "size": [620, 620],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "CACHE_DIT_MODEL",
+          "links": [1],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CacheDiTModel"
+      },
+      "widgets_values": [
+        "/path/to/MiniMax-H3-Image",
+        "T2I",
+        "parallel:\n  ulysses: 2\n  tp: 2\n  ulysses_anything: true\n  text: true\nquant_communicate:\n  bits: 6\ncache:\n  type: DBCache\n  steps_mask: true\nquantize:\n  quant_type: float8_per_row\ncompile:\n  components: [transformer]\n",
+        1,
+        0,
+        "",
+        "",
+        "auto"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "CacheDiTSample",
+      "pos": [560, 120],
+      "size": [440, 520],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "CACHE_DIT_MODEL",
+          "link": 1
+        },
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "mask",
+          "type": "MASK",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [2],
+          "slot_index": 0
+        },
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": null,
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CacheDiTSample"
+      },
+      "widgets_values": [
+        "an overhead farm-to-table feast on a dark wooden table, editorial food photography, warm directional daylight, fine texture detail",
+        "",
+        1024,
+        1024,
+        6,
+        42,
+        -1,
+        -1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": 3,
+      "type": "SaveImage",
+      "pos": [1060, 120],
+      "size": [340, 360],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "cache_dit_h3_image_quickstart"
+      ]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "CACHE_DIT_MODEL"],
+    [2, 2, 0, 3, 0, "IMAGE"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.85,
+      "offset": [0, 0]
+    }
+  },
+  "version": 0.4
+}

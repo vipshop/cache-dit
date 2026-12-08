@@ -87,7 +87,7 @@
   <!-- LAYER 3: Modular C++ Runtime & GreenContextPair -->
   <g id="layer-3">
     <rect x="36" y="402" width="1528" height="236" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4"/>
-    <text x="52" y="425" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#334155">LAYER 3 · MODULAR 10-FILE C++ RUNTIME &amp; GREEN CONTEXT  (csrc/kernels/overlap/)</text>
+    <text x="52" y="425" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#334155">LAYER 3 · MODULAR 10-FILE C++ RUNTIME &amp; GREEN CONTEXT  (csrc/kernels/gc_tp/)</text>
 
     <!-- Left Card: GreenContextPair -->
     <rect x="52" y="438" width="738" height="186" rx="10" fill="#F5F3FF" stroke="#7C3AED" stroke-width="1.8"/>
@@ -121,7 +121,7 @@
     <rect x="806" y="438" width="742" height="186" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.8"/>
     <rect x="806" y="438" width="742" height="32" rx="10" fill="#DBEAFE"/>
     <rect x="806" y="458" width="742" height="12" fill="#DBEAFE"/>
-    <text x="822" y="460" font-family="DejaVu Sans" font-size="14.5" font-weight="700" fill="#1E3A8A">Thin Orchestrator — overlap.cpp + comm_common.h</text>
+    <text x="822" y="460" font-family="DejaVu Sans" font-size="14.5" font-weight="700" fill="#1E3A8A">Thin Orchestrator — gc_tp.cpp + comm_common.h</text>
     <rect x="1402" y="445" width="132" height="19" rx="9" fill="#2563EB"/>
     <text x="1468" y="458" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.8" font-weight="700" fill="#FFFFFF">Zero __global__</text>
 

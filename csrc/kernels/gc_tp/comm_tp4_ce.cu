@@ -6,7 +6,7 @@
 #include <cstring>
 #include <vector>
 
-namespace cache_dit::overlap {
+namespace cache_dit::gc_tp {
 namespace {
 
 // =================================================================================================
@@ -182,7 +182,7 @@ cudaError_t ce_tp4_reduce_spans(const Tp4SpanDesc* spans, int num_spans, const I
   char* slab_data[4];
   for (int i = 0; i < 4; ++i) {
     headers.ptr[i] = tp4_header(group.slabs[i]);
-    slab_data[i] = static_cast<char*>(group.slabs[i]) + kHeaderBytes;
+    slab_data[i] = ce_data_base(group.slabs[i], group);
   }
   const size_t slot_bytes = static_cast<size_t>(2) * group.capacity;
   auto channel_ptr = [&](int dst_rank, Tp4Channel channel, int slot) -> char* {
@@ -342,4 +342,4 @@ cudaError_t ce_tp4_reduce_spans(const Tp4SpanDesc* spans, int num_spans, const I
   return cudaGetLastError();
 }
 
-}  // namespace cache_dit::overlap
+}  // namespace cache_dit::gc_tp

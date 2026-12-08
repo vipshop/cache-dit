@@ -1105,6 +1105,13 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
   ray_worker._maybe_compile_transformer(compilable, cfg)
   assert compile_calls == [{"options": {"deterministic": True}}]
 
+  from torch._inductor import config as inductor_config
+
+  compile_calls.clear()
+  monkeypatch.delattr(inductor_config, "deterministic", raising=False)
+  ray_worker._maybe_compile_transformer(compilable, cfg)
+  assert compile_calls == [{}]
+
   order: list[str] = []
   monkeypatch.setattr("cache_dit.distributed.tp_overlap.release_tp_overlap",
                       lambda _obj: order.append("release"))

@@ -3,7 +3,7 @@
 #include <cublasLt.h>
 #include <cuda_runtime_api.h>
 
-namespace cache_dit::overlap {
+namespace cache_dit::gc_tp {
 
 // Cached splitK=1 (workspace=0) cuBLASLt matmul descriptor for BF16 overlap chunks.
 // Computes row-major D[M, N] = X[M, K] @ W[N, K]^T via col-major D^T[N, M] = W[K, N]^T @ X[K, M].
@@ -32,4 +32,4 @@ class Bf16LtGemm {
   cublasLtMatmulAlgo_t algo_{};
 };
 
-}  // namespace cache_dit::overlap
+}  // namespace cache_dit::gc_tp

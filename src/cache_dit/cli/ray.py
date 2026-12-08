@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 
+import torch
+
 from ..logger import init_logger
 
 logger = init_logger(__name__)
@@ -164,6 +166,11 @@ def _run_ray(
 
     @ray.remote(num_gpus=1)
     def DiTWorker(rank: int) -> None:
+      from ..ray.dist import resolve_worker_device
+
+      device = resolve_worker_device()
+      if device.type == "cuda":
+        torch.cuda.set_device(device)
       _run_rank_in_process(rank, argv)
 
     tasks = []

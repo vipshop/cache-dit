@@ -9,6 +9,7 @@ from collections.abc import Iterator
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from ..logger import init_logger
 from .fp4 import linear as fp4_linear_mod
@@ -122,7 +123,13 @@ class NVFP4ShardLinear(NVFP4Linear, TpShardLinearMixin):
                                      bias=None)
     dist.all_reduce(padded, op=dist.ReduceOp.SUM, group=spec.group)
     out = padded[:, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
-    return out if self.bias is None else out + self.bias[:self.out_features]
+    out = out if self.bias is None else out + self.bias[:self.out_features]
+    if activation is None:
+      return out
+    if activation not in ("gelu", "gelu_tanh"):
+      raise ValueError(
+        f"Unsupported FP4 activation {activation!r}; expected 'gelu' or 'gelu_tanh'.")
+    return F.gelu(out, approximate="tanh" if activation == "gelu_tanh" else "none")
 
 
 def requantize_native_shards(module: torch.nn.Module) -> int:

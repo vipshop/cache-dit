@@ -4,6 +4,7 @@ from typing import Any, Dict, Optional
 
 import torch
 from diffusers import DiffusionPipeline
+from torch._inductor import config as inductor_config
 
 from ..caching import BlockAdapter
 from ..config_specs import resolve_compile_params
@@ -47,7 +48,8 @@ def _transformer_compile_options(args) -> Optional[Dict[str, Any]]:
   # live GPU autotune jitter does not perturb FP32 reduction order across denoising
   # steps. Passing it via `options` re-applies it on every frame compile even when
   # Dynamo resets global `inductor_config.deterministic` after tracing a frame.
-  options["deterministic"] = True
+  if hasattr(inductor_config, "deterministic"):
+    options["deterministic"] = True
   return options
 
 

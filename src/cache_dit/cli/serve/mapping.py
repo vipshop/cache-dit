@@ -67,7 +67,10 @@ class RequestMapper:
     configured_steps = getattr(self.args, "_serve_locked_steps", None)
     native_steps = configured_steps or self.base_kwargs.get("num_inference_steps")
     if sample_sigmas is not None:
-      native_steps = len(sample_sigmas)
+      # Diffusers schedules store N+1 sigma points for N denoising steps; a
+      # terminal zero marks the end of the grid. Some model configs omit it.
+      sigmas = list(sample_sigmas)
+      native_steps = len(sigmas) - 1 if sigmas and float(sigmas[-1]) == 0 else len(sigmas)
     self.native_steps = native_steps
     self.locked_steps = (native_steps if (configured_steps is not None or self.args.steps_mask
                                           or sample_sigmas is not None) else None)

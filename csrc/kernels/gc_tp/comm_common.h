@@ -24,24 +24,26 @@ struct __nv_bfloat16;
     }                                \
   } while (0)
 
-namespace cache_dit::overlap {
+namespace cache_dit::gc_tp {
 
 // =================================================================================================
 // Shared IPC Slab Layout & Protocol Constants
 // =================================================================================================
 //
 // Each TP rank allocates one symmetric-memory IPC slab of
-//   kHeaderBytes + 2 * world_size * min(whole_bytes, kMaxWorkspaceCapacityBytes)
-// bytes and maps every peer's slab over PCIe P2P:
+//   kHeaderBytes + 4 * world_size * min(whole_bytes, kMaxWorkspaceCapacityBytes)
+// bytes and maps every peer's slab over PCIe P2P. The two payload arenas each contain
+// arena_bytes = 2 * world_size * capacity bytes:
 //
 //   [  0 .. 263]  FlashInfer SM-push header (64 epoch_slots + 2 scratch ints)
 //   [264 .. 271]  Alignment padding
 //   [272 .. 511]  Copy Engine protocol header (Tp2CeHeader 36 B or Tp4DualHalfHeader 20 B)
-//   [512 .. end]  16-byte aligned staging buffers (double-buffered for FlashInfer,
-//                 3-slot ring for TP2 CE, 4-slot x 3-channel ring for TP4 Dual-Half CE)
+//   [512 .. 512 + arena_bytes)                  FlashInfer double-buffered staging
+//   [512 + arena_bytes .. 512 + 2 * arena_bytes) CE staging (3-slot TP2 ring or
+//                                               4-slot x 3-channel TP4 ring)
 //
-// Disjoint header ranges allow unit-scale E4M3 (FlashInfer) and BF16/FP8/SVDQ (Copy Engine)
-// plans to share one PcieWorkspace safely.
+// Headers and payload arenas are disjoint, so nonzero CE payloads can never satisfy FlashInfer's
+// zero-word arrival sentinel when plans share one PcieWorkspace.
 
 constexpr int kCommCtas = 4;
 constexpr int kCommThreads = 1024;
@@ -67,6 +69,11 @@ struct IpcGroup {
   int capacity;
   void* slabs[8];
 };
+
+inline char* ce_data_base(void* slab, const IpcGroup& group) {
+  const int64_t arena_bytes = int64_t(2) * group.size * group.capacity;
+  return static_cast<char*>(slab) + kHeaderBytes + arena_bytes;
+}
 
 // Pre-allocated streams and disable-timing events owned by PcieWorkspace.
 // - TP2 uses: ce_stream (Copy Engine), comm_stream (Comm GC), compute_stream (Compute GC),
@@ -127,4 +134,4 @@ cudaError_t ce_tp4_reduce_spans(const Tp4SpanDesc* spans, int num_spans, const I
                                 const CeCommStreams& streams, cudaStream_t compute_stream,
                                 cudaEvent_t entry_event = nullptr);
 
-}  // namespace cache_dit::overlap
+}  // namespace cache_dit::gc_tp

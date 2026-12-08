@@ -6,6 +6,7 @@ PCIe IPC workspace across all eligible layers on the same TP process group.
 """
 
 import types
+import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -181,15 +182,45 @@ def _collect_entries(
   return groups
 
 
+def _attached_sessions(transformers: Sequence[torch.nn.Module], ) -> list[Fp8OverlapSession]:
+  sessions: dict[int, Fp8OverlapSession] = {}
+  for transformer in transformers:
+    for session in getattr(transformer, "_cache_dit_tp_overlap_sessions", None) or ():
+      sessions[id(session)] = session
+  return list(sessions.values())
+
+
+def _tp_overlap_rebind_roots(module: torch.nn.Module) -> list[torch.nn.Module]:
+  roots: dict[int, torch.nn.Module] = {id(module): module}
+  for session in _attached_sessions([module]):
+    for owner_ref in getattr(session, "_cache_dit_tp_overlap_owners", ()):
+      owner = owner_ref()
+      if owner is not None:
+        roots.setdefault(id(owner), owner)
+  return list(roots.values())
+
+
 def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[Fp8OverlapSession]:
   """Attach dynamic SM120 GEMM + PCIe AllReduce overlap sessions across TP rowwise layers.
 
   Supports TP-sharded native FP8, SVDQ W8A8, and unquantized BF16 ``RowwiseParallel`` layers on
-  the same TP group sharing one IPC workspace.
+  the same TP group sharing one IPC workspace. Repeating the same fully attached call is a no-op.
 
   :param transformers: Parallelized and optionally quantized transformer modules.
   :returns: Active sessions attached to ``transformers``.
   """
+  attached = [
+    getattr(transformer, "_cache_dit_tp_overlap_sessions", None) for transformer in transformers
+  ]
+  if any(attached):
+    sessions = _attached_sessions(transformers)
+    if any(session._closed for session in sessions):
+      raise RuntimeError("TP overlap has stale closed sessions; release them before re-enabling.")
+    pending = [transformer for transformer, current in zip(transformers, attached) if not current]
+    if not pending:
+      return sessions
+    return sessions + enable_tp_overlap(pending)
+
   groups = _collect_entries(transformers)
   if not groups:
     raise ValueError("tp_overlap requires TP rowwise native FP8 (QW8A8ShardLinear), SVDQ W8A8 "
@@ -209,6 +240,10 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[Fp8Overla
       session.close()
     raise
 
+  for session in sessions:
+    session._cache_dit_tp_overlap_owners = [
+      weakref.ref(transformer) for transformer in transformers
+    ]
   for transformer in transformers:
     transformer._cache_dit_tp_overlap_sessions = list(sessions)
   return sessions
@@ -234,6 +269,18 @@ def release_tp_overlap(pipe_or_module: object) -> None:
     for session in attached:
       sessions[id(session)] = session
   for session in sessions.values():
+    for owner_ref in getattr(session, "_cache_dit_tp_overlap_owners", ()):
+      owner = owner_ref()
+      if owner is None:
+        continue
+      attached = getattr(owner, "_cache_dit_tp_overlap_sessions", None)
+      if not attached:
+        continue
+      remaining = [item for item in attached if item is not session]
+      if remaining:
+        owner._cache_dit_tp_overlap_sessions = remaining
+      else:
+        delattr(owner, "_cache_dit_tp_overlap_sessions")
     session.close()
 
 
@@ -274,14 +321,18 @@ def tp_overlap_context(
   if any(entry.is_active for entry in entries):
     raise RuntimeError("Nested tp_overlap_context on the same layers is not supported.")
 
-  requests = [((m, entry.spec[0], entry.spec[1]), entry.spec[2], None) for entry in entries
-              for m in rows]
+  entry_rows = [(entry,
+                 tuple(
+                   dict.fromkeys((m + 127) // 128 * 128 if entry.spec[2] == "svdq_w8a8" else m
+                                 for m in rows))) for entry in entries]
+  requests = [((m, entry.spec[0], entry.spec[1]), entry.spec[2], None)
+              for entry, planned_rows in entry_rows for m in planned_rows]
   with fp8_overlap_plans(active_group, requests) as keys:
     detaches: list[Callable[[], None]] = []
     try:
       plan_ids = iter(keys)
-      for entry in entries:
-        detaches.append(entry.bind({m: next(plan_ids) for m in rows}))
+      for entry, planned_rows in entry_rows:
+        detaches.append(entry.bind({m: next(plan_ids) for m in planned_rows}))
       yield model
     finally:
       for detach in detaches:

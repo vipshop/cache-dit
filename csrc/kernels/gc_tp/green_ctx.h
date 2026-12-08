@@ -9,7 +9,7 @@
 #include <cstring>
 #include <type_traits>
 
-namespace cache_dit::overlap {
+namespace cache_dit::gc_tp {
 
 // =================================================================================================
 // Dynamically resolved CUDA Driver APIs (no link-time dependency on libcuda.so)
@@ -293,4 +293,4 @@ class GreenContextPair {
   int comm_sms_ = 0;
 };
 
-}  // namespace cache_dit::overlap
+}  // namespace cache_dit::gc_tp

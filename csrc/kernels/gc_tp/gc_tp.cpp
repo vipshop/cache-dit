@@ -1,7 +1,7 @@
 #include "comm_common.h"
 #include "gemm_bf16_lt.h"
 #include "green_ctx.h"
-#include "overlap.h"
+#include "gc_tp.h"
 
 #include "fp8/fp8.h"
 #include "fp8/gemm.h"
@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-namespace cache_dit::overlap {
+namespace cache_dit::gc_tp {
 namespace {
 
 namespace native_fp8 = ::cache_dit::fp8;
@@ -50,7 +50,7 @@ c10::Device checked_cuda_device(const std::vector<at::Tensor>& slabs, int rank) 
 int64_t workspace_bytes(int64_t whole_bytes, int world_size) {
   TORCH_CHECK(whole_bytes > 0 && whole_bytes % kPackBytes == 0, "Expected complete 16-byte packs");
   TORCH_CHECK(world_size == 2 || world_size == 4 || world_size == 8, "Expected a TP2/4/8 group");
-  return kHeaderBytes + 2 * world_size * std::min<int64_t>(whole_bytes, kMaxWorkspaceCapacityBytes);
+  return kHeaderBytes + 4 * world_size * std::min<int64_t>(whole_bytes, kMaxWorkspaceCapacityBytes);
 }
 
 // Ensures FlashInfer fallback reductions on `comm_stream` rejoin `compute_stream` even on throw.
@@ -95,10 +95,10 @@ class PcieWorkspace {
     device_sm_count = props->multiProcessorCount;
 
     const int64_t scratch_bytes = slabs[rank].numel() - kHeaderBytes;
-    TORCH_CHECK(scratch_bytes > 0 && scratch_bytes % (2 * world_size * kPackBytes) == 0 &&
-                  scratch_bytes / (2 * world_size) <= INT_MAX,
+    TORCH_CHECK(scratch_bytes > 0 && scratch_bytes % (4 * world_size * kPackBytes) == 0 &&
+                  scratch_bytes / (4 * world_size) <= INT_MAX,
                 "Invalid IPC slab capacity");
-    ipc = {rank, world_size, static_cast<int>(scratch_bytes / (2 * world_size)), {}};
+    ipc = {rank, world_size, static_cast<int>(scratch_bytes / (4 * world_size)), {}};
 
     std::set<void*> seen_addresses;
     for (int i = 0; i < world_size; ++i) {
@@ -334,7 +334,9 @@ class Plan {
     TORCH_CHECK(x.sizes() == at::IntArrayRef({m_, k_}) && w.sizes() == at::IntArrayRef({n_, k_}) &&
                   out.sizes() == at::IntArrayRef({m_, n_}),
                 "Expected X[M,K], W[N,K], D[M,N]");
-    for (const at::Tensor* tensor : {&x, &w, &out}) {
+    const at::Tensor aligned_x =
+      reinterpret_cast<uintptr_t>(x.data_ptr()) % kPackBytes == 0 ? x : x.clone();
+    for (const at::Tensor* tensor : {&aligned_x, &w, &out}) {
       TORCH_CHECK(tensor->device() == workspace_->device &&
                     tensor->scalar_type() == at::kBFloat16 && tensor->is_contiguous() &&
                     reinterpret_cast<uintptr_t>(tensor->data_ptr()) % kPackBytes == 0,
@@ -348,22 +350,22 @@ class Plan {
     const at::Tensor w_transposed = use_lt ? at::Tensor() : w.t();
     const int64_t out_row_bytes = int64_t(n_) * kBf16Bytes;
     const int64_t x_row_bytes = int64_t(k_) * kBf16Bytes;
-    const auto* x_base = static_cast<const char*>(x.data_ptr());
+    const auto* x_base = static_cast<const char*>(aligned_x.data_ptr());
     const void* w_ptr = w.data_ptr();
     auto* out_base = static_cast<char*>(out.data_ptr());
 
-    run_overlapped(out_base, out_row_bytes, m_, /*is_unit=*/false, /*allow_compute_gctx=*/use_lt,
-                   [&](size_t chunk_idx, int64_t row_offset, int chunk_rows, cudaStream_t stream) {
-                     if (use_lt) {
-                       bf16_lt_gemms_[chunk_idx].run(lt_handle, x_base + row_offset * x_row_bytes,
-                                                     w_ptr, out_base + row_offset * out_row_bytes,
-                                                     stream);
-                     } else {
-                       // allow_compute_gctx=false guarantees stream == caller_stream.
-                       auto out_seg = out.narrow(0, row_offset, chunk_rows);
-                       at::mm_out(out_seg, x.narrow(0, row_offset, chunk_rows), w_transposed);
-                     }
-                   });
+    run_overlapped(
+      out_base, out_row_bytes, m_, /*is_unit=*/false, /*allow_compute_gctx=*/use_lt,
+      [&](size_t chunk_idx, int64_t row_offset, int chunk_rows, cudaStream_t stream) {
+        if (use_lt) {
+          bf16_lt_gemms_[chunk_idx].run(lt_handle, x_base + row_offset * x_row_bytes, w_ptr,
+                                        out_base + row_offset * out_row_bytes, stream);
+        } else {
+          // allow_compute_gctx=false guarantees stream == caller_stream.
+          auto out_seg = out.narrow(0, row_offset, chunk_rows);
+          at::mm_out(out_seg, aligned_x.narrow(0, row_offset, chunk_rows), w_transposed);
+        }
+      });
   }
 
   void run_svdq_w8a8(const at::Tensor& act, const at::Tensor& wgt, const at::Tensor& ascales,
@@ -598,7 +600,7 @@ class Plan {
 // Pybind11 Registration
 // =================================================================================================
 
-void register_overlap_ops(pybind11::module_& ops) {
+void register_gc_tp_ops(pybind11::module_& ops) {
   pybind11::class_<PcieWorkspace, std::shared_ptr<PcieWorkspace>>(ops, "overlap_pcie_workspace")
     .def(pybind11::init<std::vector<at::Tensor>, int>())
     .def("reduce_", &PcieWorkspace::reduce_);
@@ -611,4 +613,4 @@ void register_overlap_ops(pybind11::module_& ops) {
     .def("run_svdq_w8a8", &Plan::run_svdq_w8a8);
 }
 
-}  // namespace cache_dit::overlap
+}  // namespace cache_dit::gc_tp

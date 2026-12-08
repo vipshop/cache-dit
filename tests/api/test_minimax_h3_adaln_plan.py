@@ -6,6 +6,9 @@ rather than answered with the wrong table. Both are silent failures in a benchma
 "same image, no speedup"), so they are checked numerically here.
 """
 
+import gc
+import weakref
+
 import torch
 import torch.nn as nn
 from torch._dynamo.utils import counters
@@ -92,6 +95,22 @@ def test_hits_are_bit_identical_and_pairs_do_not_collide():
   single = embeddings[0]
   pair = torch.cat([single, embeddings[0][:1] * 2.0], dim=0)
   assert tables[0](pair)[0].shape[0] == pair.shape[0] * MINIMAX_H3_MODALITY_NUM
+
+
+def test_plan_slot_registry_does_not_retain_modulation_modules():
+  from cache_dit.offload import adaln_plan as adaln_plan_mod
+
+  transformer = _TinyTransformer(num_blocks=1)
+  embeddings = adaln_plan_tembeddings(transformer, [[0.5]])
+  install_adaln_plan_cache(transformer, embeddings, compute_device="cpu", keep_weights_on="cpu")
+  slot_ids = [int(block.adaln_proj._adaln_slot_id) for block in transformer.blocks]
+  module_ref = weakref.ref(transformer.blocks[0].adaln_proj)
+  assert all(slot_id in adaln_plan_mod._ADALN_PLAN_SLOTS for slot_id in slot_ids)
+
+  del transformer
+  gc.collect()
+  assert module_ref() is None
+  assert all(slot_id not in adaln_plan_mod._ADALN_PLAN_SLOTS for slot_id in slot_ids)
 
 
 def test_unannounced_timestep_is_recomputed_not_answered_stale():

@@ -469,7 +469,9 @@ class ModelInput:
           summary_str += f"- {k}: Not a valid list of frames\n"
       elif k == "generator":
         # Show seed and device info
-        if isinstance(v, torch.Generator):
+        if isinstance(v, RayGeneratorSpec):
+          summary_str += f"- {k}: Ray worker device {v.device or 'auto'}, seed {v.seed}\n"
+        elif isinstance(v, torch.Generator):
           gen_device = v.device if hasattr(v, "device") else "cpu"
           gen_seed = v.initial_seed() if hasattr(v, "initial_seed") else "N/A"
           summary_str += f"- {k}: device {gen_device}, seed {gen_seed}\n"

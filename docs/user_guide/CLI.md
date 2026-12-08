@@ -306,6 +306,24 @@ an active degree greater than one.
 `--launcher {auto,ray,local}` selects how extra workers are started. `auto` uses Ray when installed
 and local subprocesses otherwise.
 
+### Ray accelerator
+
+`generate` and `serve` share `--ray-device {cuda,npu}` (default `cuda`). In `generate`, `cuda`
+keeps the existing local or multi-GPU launcher behavior. `npu` starts one Ray worker for a BF16
+text-to-image model with at least one warmup. The NPU path rejects quantization, pre-quantized
+checkpoints and distributed execution. For `generate`, it also rejects `--launcher local` and
+requires `--repeat >= 1`.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b \
+  --model-path /path/to/FLUX.2-klein-4B --ray-device npu \
+  --sampling-config 'H=512,W=512,steps=4,seed=1729' --save-path ascend.png
+```
+
+See [Ascend serving](SERVING.md#serve-on-one-ascend-npu) for the shared dependencies, device
+visibility, and HTTP recipe. The existing direct Ascend generation path remains available when
+`--ray-device npu` is omitted.
+
 ### Offload
 
 `--offload-config` selects exactly one mode:
@@ -429,7 +447,8 @@ workers, warmup, and SVDQ few-shot materialization complete before the HTTP list
 | `--ray-transfer-backend` | Worker checkpoint transfer backend | `auto`, `save_pretrained`, `from_pretrained`, `object_store`; default `auto` |
 
 Single-GPU serving uses one Ray actor. Multi-GPU serving uses one actor per rank; the parallel degrees
-come from `--parallel-config`.
+come from `--parallel-config`. Ascend serving supports one NPU worker for BF16 text-to-image.
+See [Serve on one Ascend NPU](SERVING.md#serve-on-one-ascend-npu).
 
 ### Image endpoints
 

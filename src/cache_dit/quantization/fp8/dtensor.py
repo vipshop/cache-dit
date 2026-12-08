@@ -2,10 +2,12 @@
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch import nn
 
 from ...kernels import fp8_gemm
 from ...kernels import overlap as overlap_ops
+from ...kernels.fp8 import _resolve_activation
 from ..shard import (
   TpShardLinearMixin,
   finalize_non_rowwise_output,
@@ -42,7 +44,13 @@ class QW8A8ShardLinear(QW8A8Linear, TpShardLinearMixin):
                                                              plan)
     # Cropping before SUM would leave gaps between successive rows.
     out = padded[:, :self.out_features].view(*local_x.shape[:-1], self.out_features)
-    return out if self.bias is None else out + self.bias[:self.out_features]
+    out = out if self.bias is None else out + self.bias[:self.out_features]
+    activation_id = _resolve_activation(activation)
+    if activation_id == 1:
+      return F.gelu(out, approximate="none")
+    if activation_id == 2:
+      return F.gelu(out, approximate="tanh")
+    return out
 
 
 def quantize_fp8_linear(

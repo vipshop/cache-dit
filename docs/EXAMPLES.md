@@ -39,6 +39,16 @@ Attention takes the same `k=v` form: `--attn-config 'ffpa,bits=8'` is the ffpa f
 (`ffpa_fp8`), `'ffpa,bits=4'` is `ffpa_fp4`, and later keys belong to the selected family, e.g.
 `'ffpa,bits=8,fp8_hadamard=true'`.
 
+## Single Ascend NPU with Ray
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b \
+  --model-path /path/to/FLUX.2-klein-4B --ray-device npu \
+  --sampling-config 'H=512,W=512,steps=4,seed=1729' --save-path ascend.png
+```
+
+See [Ray accelerator options](user_guide/CLI.md#ray-accelerator) for setup and supported settings.
+
 ## Multi GPU
 
 The CLI starts the workers itself (`--launcher auto`), so no external `torchrun` is required. The

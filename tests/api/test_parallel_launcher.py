@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+import torch
 
 from cache_dit.cli import ray as launcher
 from cache_dit.cli import utils as cli_utils
@@ -169,23 +170,40 @@ def test_run_local_and_ray_share_cuda_visible_devices_when_requested(monkeypatch
   assert seen_local == [("0", "4,5"), ("1", "4,5")]
 
   seen_ray_envs: list[dict[str, str]] = []
+  seen_devices: list[torch.device] = []
+  seen_ranks: list[int] = []
 
   class _FakeRemoteFn:
 
+    def __init__(self, fn):
+      self.fn = fn
+
     def options(self, *, runtime_env):
       seen_ray_envs.append(runtime_env["env_vars"])
-      return SimpleNamespace(remote=lambda rank: rank)
+      return SimpleNamespace(remote=self._remote)
 
+    def _remote(self, rank):
+      self.fn(rank)
+      return rank
+
+  assigned_gpus = iter((["4"], ["5"]))
   fake_ray = SimpleNamespace(
     init=Mock(),
     shutdown=Mock(),
+    is_initialized=lambda: True,
     cluster_resources=lambda: {"GPU": 2},
-    remote=lambda **_kw: (lambda _fn: _FakeRemoteFn()),
+    remote=lambda **_kw: (lambda fn: _FakeRemoteFn(fn)),
     get=lambda tasks: tasks,
+    get_gpu_ids=lambda: next(assigned_gpus),
   )
   monkeypatch.setitem(__import__("sys").modules, "ray", fake_ray)
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "set_device", seen_devices.append)
+  monkeypatch.setattr(launcher, "_run_rank_in_process", lambda rank, _argv: seen_ranks.append(rank))
   launcher._run_ray([], 2, 29500, share_visible_devices=True)
   assert [env.get("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES") for env in seen_ray_envs] == [
     "1",
     "1",
   ]
+  assert seen_devices == [torch.device("cuda", 0), torch.device("cuda", 1)]
+  assert seen_ranks == [0, 1]

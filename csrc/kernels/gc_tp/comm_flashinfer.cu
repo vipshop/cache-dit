@@ -18,7 +18,7 @@
 //   - BF16 (Bf16Pair / Bf16RsPair): offsets each 16-bit lane by +1 via saturating __vaddus2 on
 //     send and decodes via __vsub2 on receive (only negative quiet NaNs 0xfffe/0xffff alias).
 
-namespace cache_dit::overlap {
+namespace cache_dit::gc_tp {
 
 struct E4m3x4 {
   uint32_t bits;
@@ -114,7 +114,7 @@ cudaError_t reduce_pcie_chunk(void* partial, int bytes, const IpcGroup& group,
 
 }  // namespace
 
-}  // namespace cache_dit::overlap
+}  // namespace cache_dit::gc_tp
 
 // =================================================================================================
 // FlashInfer PCIe IPC Word Specializations (E4M3 & BF16)
@@ -122,10 +122,10 @@ cudaError_t reduce_pcie_chunk(void* partial, int bytes, const IpcGroup& group,
 
 namespace flashinfer::comm::pcie_ipc {
 
-using cache_dit::overlap::Bf16Pair;
-using cache_dit::overlap::Bf16RsPair;
-using cache_dit::overlap::E4m3RsWord;
-using cache_dit::overlap::E4m3x4;
+using cache_dit::gc_tp::Bf16Pair;
+using cache_dit::gc_tp::Bf16RsPair;
+using cache_dit::gc_tp::E4m3RsWord;
+using cache_dit::gc_tp::E4m3x4;
 
 // --- E4M3 TP2 (E4m3x4) ---
 
@@ -137,15 +137,15 @@ struct ZeroBits<E4m3x4> {
 
 template <>
 __device__ __forceinline__ void clear_pos_zero(E4m3x4& v) {
-  using cache_dit::overlap::kZeroEscape;
+  using cache_dit::gc_tp::kZeroEscape;
   v.bits = v.bits == 0 ? kZeroEscape : (v.bits == kZeroEscape ? 0xffffffffu : v.bits);
 }
 
 template <>
 __device__ __forceinline__ PackTraits<E4m3x4>::Pack add_pack<E4m3x4>(PackTraits<E4m3x4>::Pack a,
                                                                      PackTraits<E4m3x4>::Pack b) {
-  using cache_dit::overlap::kZeroEscape;
-  using cache_dit::overlap::sum_e4m3x2;
+  using cache_dit::gc_tp::kZeroEscape;
+  using cache_dit::gc_tp::sum_e4m3x2;
 #pragma unroll
   for (int i = 0; i < PackTraits<E4m3x4>::kPackElems; ++i) {
     const uint32_t local = a.data[i].bits;
@@ -166,20 +166,20 @@ struct ZeroBits<E4m3RsWord> {
 
 template <>
 __device__ __forceinline__ void clear_pos_zero(E4m3RsWord& v) {
-  using cache_dit::overlap::kCanonicalNaNs;
-  using cache_dit::overlap::kMissingWord;
+  using cache_dit::gc_tp::kCanonicalNaNs;
+  using cache_dit::gc_tp::kMissingWord;
   v.bits = v.bits == 0 ? kMissingWord : (v.bits == kMissingWord ? kCanonicalNaNs : v.bits);
 }
 
 template <>
 __device__ __forceinline__ bool is_pos_zero(E4m3RsWord v) {
-  return v.bits == cache_dit::overlap::kMissingWord;
+  return v.bits == cache_dit::gc_tp::kMissingWord;
 }
 
 template <>
 __device__ __forceinline__ PackTraits<E4m3RsWord>::Pack load_pack_volatile<E4m3RsWord>(
   const PackTraits<E4m3RsWord>::Pack* base, int idx) {
-  using cache_dit::overlap::kMissingWord;
+  using cache_dit::gc_tp::kMissingWord;
   const uint4 raw = load_u4_volatile(reinterpret_cast<const uint4*>(base), idx);
   PackTraits<E4m3RsWord>::Pack v{{{raw.x}, {raw.y}, {raw.z}, {raw.w}}};
 #pragma unroll
@@ -196,13 +196,13 @@ __device__ __forceinline__ PackTraits<E4m3RsWord>::Pack load_pack_volatile<E4m3R
 template <>
 __device__ __forceinline__ PackTraits<E4m3RsWord>::Pack reduce_loaded_packs<E4m3RsWord, 4>(
   const PackTraits<E4m3RsWord>::Pack (&v)[4]) {
-  return cache_dit::overlap::sum_e4m3_ranks(v);
+  return cache_dit::gc_tp::sum_e4m3_ranks(v);
 }
 
 template <>
 __device__ __forceinline__ PackTraits<E4m3RsWord>::Pack reduce_loaded_packs<E4m3RsWord, 8>(
   const PackTraits<E4m3RsWord>::Pack (&v)[8]) {
-  return cache_dit::overlap::sum_e4m3_ranks(v);
+  return cache_dit::gc_tp::sum_e4m3_ranks(v);
 }
 
 // --- BF16 TP2 (Bf16Pair) ---
@@ -275,7 +275,7 @@ __device__ __forceinline__ Bf16RsPack add_pack<Bf16RsPair>(Bf16RsPack a, Bf16RsP
 
 }  // namespace flashinfer::comm::pcie_ipc
 
-namespace cache_dit::overlap {
+namespace cache_dit::gc_tp {
 
 cudaError_t reduce_e4m3_chunk(void* partial, int bytes, const IpcGroup& group,
                               cudaStream_t stream) {
@@ -287,4 +287,4 @@ cudaError_t reduce_bf16_chunk(__nv_bfloat16* partial, int bytes, const IpcGroup&
   return reduce_pcie_chunk<Bf16Pair, Bf16RsPair>(partial, bytes, group, stream);
 }
 
-}  // namespace cache_dit::overlap
+}  // namespace cache_dit::gc_tp

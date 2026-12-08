@@ -10,7 +10,7 @@
 #include "cutlass/gemm/device/gemm_universal_adapter.h"
 #include "cutlass/gemm/kernel/gemm_universal.hpp"
 
-namespace cache_dit::overlap {
+namespace cache_dit::gc_tp {
 namespace {
 
 using Element = cutlass::float_e4m3_t;
@@ -97,4 +97,4 @@ void launch_unit_e4m3_gemm_rows(int rows, int n, int k, const void* a, const voi
   problem.launch<256, 128, 64, false, StaticScheduler>();
 }
 
-}  // namespace cache_dit::overlap
+}  // namespace cache_dit::gc_tp

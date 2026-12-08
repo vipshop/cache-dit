@@ -1,6 +1,6 @@
 # SM120 TP-Overlap 内核设计说明
 
-本目录实现 SM120 单机 TP2/TP4 的**行分段 GEMM + PCIe AllReduce 通算重叠算子**，统一覆盖 **Native FP8**、**SVDQ W8A8** 与原生 **BF16** 行并行层。仅在构建目标包含 `120a` 时由 `setup.py` 编入单一扩展 `cache_dit._C_ops`（经 `overlap.h` 注册进 `../ops.cpp`）。
+本目录实现 SM120 单机 TP2/TP4 的**行分段 GEMM + PCIe AllReduce 通算重叠算子**，统一覆盖 **Native FP8**、**SVDQ W8A8** 与原生 **BF16** 行并行层。仅在构建目标包含 `120a` 时由 `setup.py` 编入单一扩展 `cache_dit._C_ops`（经 `gc_tp.h` 注册进 `../ops.cpp`）。
 
 ---
 
@@ -24,7 +24,7 @@
 
 | 文件 | 职责 |
 | :--- | :--- |
-| `overlap.h` / `overlap.cpp` | 薄 Torch/pybind 编排层：`PcieWorkspace`、`Plan::run_overlapped` 统一调度模板与算子注册；不含任何 `__global__` 核函数 |
+| `gc_tp.h` / `gc_tp.cpp` | 薄 Torch/pybind 编排层：`PcieWorkspace`、`Plan::run_overlapped` 统一调度模板与算子注册；不含任何 `__global__` 核函数 |
 | `green_ctx.h` | X-macro 动态解析 CUDA Driver API；RAII 管理 `GreenContextPair` 及均衡工作队列回检 |
 | `comm_common.h` | 共享 IPC Slab 字节布局、`IpcGroup`、`CeCommStreams`、`Tp4SpanDesc`、状态检查宏与后端声明 |
 | `comm_tp2_ce.cu` | **TP2 主力**：Copy Engine + `cuStreamBatchMemOp_v2` 3 槽无自旋环协议 + 共享 `bf16_add_inplace_kernel`（无 FlashInfer 依赖） |
@@ -84,7 +84,7 @@ FlashInfer 不使用独立信号量，而是以全 `0` 作为空槽哨兵原地�
 
 #### 1.3 回退触发边界与共享 IPC 头隔离
 
-FlashInfer 仅在三类场景触发回退：调用无缩放的 Unit-scale E4M3（`mode=None`，输出为 FP8 E4M3 而 Copy Engine 归约核仅支持 BF16）、TP8（Copy Engine 仅覆盖 TP2/TP4，含 TP4 单槽 `< 256 B` 极小张量），或 TP2 运行时未能从 `libcuda.so.1` 加载 `cuStreamBatchMemOp_v2`/`cuMemcpyDtoDAsync_v2` 驱动符号时。为让两套后端安全复用同一份 `PcieWorkspace`，`comm_common.h` 将 IPC 头 512 字节错开划为 `[0..263]`（FlashInfer）与 `[272..511]`（Copy Engine），运行时互不覆盖。
+FlashInfer 仅在三类场景触发回退：调用无缩放的 Unit-scale E4M3（`mode=None`，输出为 FP8 E4M3 而 Copy Engine 归约核仅支持 BF16）、TP8（Copy Engine 仅覆盖 TP2/TP4，含 TP4 单槽 `< 256 B` 极小张量），或 TP2 运行时未能从 `libcuda.so.1` 加载 `cuStreamBatchMemOp_v2`/`cuMemcpyDtoDAsync_v2` 驱动符号时。两套后端共享一份 `PcieWorkspace`，但 IPC 头与 payload 都隔离：`[0..263]` 归 FlashInfer、`[272..511]` 归 Copy Engine，之后依次放置两个独立的 `2 * world_size * capacity` 字节数据 arena。CE 遗留的非零 payload 因此不会被 FlashInfer 的全零到达哨兵误判为新数据；代价是每 rank IPC slab 数据区相对单 arena 版本翻倍，chunk capacity 与协议分块不变。
 
 ### 2. Green Context 与多流同步
 
@@ -99,3 +99,35 @@ TP2 的锁槽、等数据与写标志全部由 GPU 前端命令处理器经 `cuS
 #### 2.3 排空在途任务后的逆序资源释放
 
 为避免 Green Context 上仍有在途异步任务时销毁流或上下文触发驱动报错，`~PcieWorkspace()` 先经 `GreenContextPair::destroy()` 用 `cuGreenCtxRecordEvent` 排空两个上下文，再严格按“流（`barrier` → `compute` → `comm`）→ Green Context → 事件与 `ce_stream`”的逆序释放资源。
+
+---
+
+## 五、端到端验收记录
+
+以下 2K/4K 数字沿用 PR #1481 的原始验收，并非每次 focused unit 回归都会重跑。环境为 **4× RTX PRO 6000（SM120，PCIe）**，`MiniMaxAI/MiniMax-H3-Image`，TP2×Ulysses2、head-chunk G2、FFPA-FP8、FP8 通信、online AdaLN、`transformer,vae` compile，CPU seed=123。`hot5` 是 steady-state denoiser step 延迟；每个开启/关闭对的 denoised latents 均逐位相同，PNG 差异来自 compiled VAE 的既有漂移。
+
+| 分辨率 | 精度 | `hot5` 关闭 → 开启 | step 加速 | E2E 关闭 → 开启 | PNG PSNR |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2048² | Native FP8 | 176.79 → 161.65 ms | 1.094× | 1.68 → 1.59 s | 70.83 dB |
+| 2048² | BF16 | 223.89 → 184.93 ms | 1.211× | 1.97 → 1.73 s | 73.60 dB |
+| 2048² | SVDQ W8A8 | 193.13 → 169.40 ms | 1.140× | 1.78 → 1.64 s | 69.31 dB |
+| 4096² | Native FP8 | 772.11 → 657.28 ms | 1.175× | 5.71 → 5.02 s | 74.77 dB |
+| 4096² | BF16 | 944.71 → 802.35 ms | 1.177× | 6.74 → 5.89 s | 74.98 dB |
+| 4096² | SVDQ W8A8 | 832.60 → 711.45 ms | 1.170× | 6.07 → 5.34 s | 74.77 dB |
+
+复现时用 `tp_overlap=false/true` 做 A/B，并将 `height/width` 设为 2048 或 4096；BF16 省略 `--quantize-config`，SVDQ W8A8 改传 `--quantize-config 'svdq_fp8_r128_dq'`：
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate \
+  MiniMaxAI/MiniMax-H3-Image \
+  --parallel-config 'tp=2,ulysses=2,ulysses_head_chunk=true,ulysses_head_chunk_groups=2,text=true,vae=true,tp_overlap=true' \
+  --quantize-config 'float8_per_row,backend=cache_dit' \
+  --attn-config 'ffpa,bits=8' \
+  --quant-communicate-config 'bits=8' \
+  --offload-config 'adaln_online' \
+  --compile-config 'transformer,vae' \
+  --sampling-config 'height=2048,width=2048,seed=123,generator_device=cpu' \
+  --prompt "$PROMPT" --warmup 2 --repeat 8
+```
+
+原始大模型矩阵未覆盖 PRO 5000 或 live 4-GPU Ray Serve；这些边界不能用 focused unit 结果替代。日常修复回归使用 `tests/kernels/test_tp_overlap.py`、SVDQ producer/alias 测试与 `tests/ray/test_ray_wrapper.py`，不要求每次重跑上述 2K/4K 模型。

@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace cache_dit::overlap {
+namespace cache_dit::gc_tp {
 namespace {
 
 // =================================================================================================
@@ -129,8 +129,8 @@ cudaError_t ce_tp2_submit_span(char* dst, int64_t bytes, int& sub_chunk_idx, int
   const int64_t slot_cap = tp2_ce_slot_cap(group.capacity);
   Tp2CeHeader* local_hdr = tp2_header(group.slabs[group.rank]);
   Tp2CeHeader* peer_hdr = tp2_header(group.slabs[peer_rank]);
-  char* local_data_base = static_cast<char*>(group.slabs[group.rank]) + kHeaderBytes;
-  char* peer_data_base = static_cast<char*>(group.slabs[peer_rank]) + kHeaderBytes;
+  char* local_data_base = ce_data_base(group.slabs[group.rank], group);
+  char* peer_data_base = ce_data_base(group.slabs[peer_rank], group);
 
   for (int64_t byte_offset = 0; byte_offset < bytes; byte_offset += slot_cap) {
     const int slice_bytes = static_cast<int>(std::min<int64_t>(bytes - byte_offset, slot_cap));
@@ -202,4 +202,4 @@ cudaError_t ce_tp2_finish(const CeCommStreams& streams, cudaStream_t caller_stre
   return cudaSuccess;
 }
 
-}  // namespace cache_dit::overlap
+}  // namespace cache_dit::gc_tp

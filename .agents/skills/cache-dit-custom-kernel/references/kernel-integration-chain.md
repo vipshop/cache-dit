@@ -45,11 +45,11 @@
 |---|---|---|---|---|---|---|---|
 | comm | `comm/comm.cpp` | `comm/comm.h` | `cache_dit::comm` | `comm.py` | 4 | `distributed/communicate/primitives.py` | impl 显式 dtype `ValueError`；fake 不复刻 reshape |
 | attn | `attn/attn.cpp` | `attn/attn.h` | `cache_dit::attn` | `attn.py` | 1 | `distributed/parallel/ring.py` | impl 无 dtype 校验；fake 复刻 view 链 |
-| overlap | `overlap/overlap.cpp` | `overlap/overlap.h` | `cache_dit::overlap` | `overlap.py` | 4（`@torch.library.custom_op`） | `distributed/tp_overlap.py`、`quantization/fp8/dtensor.py`、`quantization/svdquant/dtensor.py` | 仅目标含 `120a` 时编入 `_C_ops`；使用 `EffectType.ORDERED`；pybind 导出 `overlap_pcie_workspace` / `overlap_fp8_plan`；Python 控制面统一 fail-fast 准入，C++ 仅校显存、对齐与 4 MiB 分块归约 |
+| gc_tp | `gc_tp/gc_tp.cpp` | `gc_tp/gc_tp.h` | `cache_dit::gc_tp` | `overlap.py` | 4（`@torch.library.custom_op`） | `distributed/tp_overlap.py`、`quantization/fp8/dtensor.py`、`quantization/svdquant/dtensor.py` | 仅目标含 `120a` 时编入 `_C_ops`；使用 `EffectType.ORDERED`；pybind 导出保留 `overlap_pcie_workspace` / `overlap_fp8_plan`，Python 模块保留 `overlap.py` 以兼容既有 API；Python 控制面统一 fail-fast 准入，C++ 仅校显存、对齐与 4 MiB 分块归约 |
 | svdq | `svdq/svdq.cpp` | `svdq/svdq.h`（纯声明） | `cache_dit::svdq`（dispatcher）/ `svdq::native_kernels`、`svdq::cute_kernels`（实现，仍在全局 `svdq`） | `svdquant.py` | 2（`gemm_w4a4` / `quantize_w4a4`） | `quantization/svdquant/`（`linear.py`、`fused.py` 等） | 形状/通道校验在 Python，C++ 侧无 `TORCH_CHECK`；`runtime.h` 的 `RuntimeParams`/`LoraLayout` 仍属全局 `svdq`，`svdq.cpp` 里用 `using ::svdq::...` 引入 |
 | models | `models/models.cpp`（族级 registrar，各模型 `X.cpp` 只注册） | `models/models.h` + `models/X.h` | `cache_dit::models` | `models/X.py` | 每模型自定（boogu: 3） | `models/pipelines/X/fused_ops.py`（模型侧 wrapper） | 多一层模型侧 wrapper + 逐位等价 eager 回退 |
 
-**文件名契约统一为 `<族>/<族>.h` + `<族>/<族>.cpp`**（`comm.h`/`comm.cpp`、`attn.h`/`attn.cpp`、`overlap.h`/`overlap.cpp`、`models.h`/`models.cpp`、`svdq.h`/`svdq.cpp`）：头文件只声明、`.cpp` 里给定义并挂 registrar。**定义绝不能放头文件**——`ops.cpp` 会 include 四个族头，非 inline 定义会 `multiple definition` 链接失败（2026-11-11 实测）。
+**文件名契约统一为 `<族>/<族>.h` + `<族>/<族>.cpp`**（`comm.h`/`comm.cpp`、`attn.h`/`attn.cpp`、`gc_tp.h`/`gc_tp.cpp`、`models.h`/`models.cpp`、`svdq.h`/`svdq.cpp`）：头文件只声明、`.cpp` 里给定义并挂 registrar。**定义绝不能放头文件**——`ops.cpp` 会 include 四个族头，非 inline 定义会 `multiple definition` 链接失败（2026-11-11 实测）。
 
 `models` 是**模型级**族：文件名契约是 `<model>.h` / `<model>.cpp` / `<model>_<op>.cu`，`models.cpp` 是族级 registrar，各模型只提供 `register_<model>_ops(py::module_&)`；新增模型不加 extension、不改 `setup.py`（源清单在 `_required_models_sources()` 里显式列出）。因此它比框架级三族多一层 `models/pipelines/<model>/fused_ops.py`：算子是否启用、以及未启用时的等价表达式，都由模型侧决定。命名与硬规则见 `SKILL.md` §9。
 

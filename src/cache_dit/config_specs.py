@@ -131,7 +131,7 @@ def _text_encoder(text: str) -> Any:
 # helpers.
 QUANTIZE_PARAM_SPECS: Dict[str, Caster] = {
   "quant_type": _quant_type,
-  "backend": _one_of(("torchao", "cache_dit")),
+  "backend": _one_of(("auto", "torchao", "cache_dit", "mindiesd")),
   "regional_quantize": _as_bool,
   "per_tensor_fallback": _as_bool,
   "exclude_layers": _plus_list,
@@ -496,9 +496,10 @@ def resolve_cache_params(raw: Optional[Dict[str, str]]) -> Tuple[Optional[str], 
   cache_type = raw.get("type", "DBCache").lower()
   options = {key: text for key, text in raw.items() if key != "type"}
   fields: Dict[str, Any] = {}
-  for key, text in options.items():
+  for raw_key, text in options.items():
+    key = raw_key.strip().lower()
     if key not in CACHE_PARAM_SPECS:
-      raise ValueError(f"Unknown --cache-config key '{key}'. Expected one of "
+      raise ValueError(f"Unknown --cache-config key '{raw_key}'. Expected one of "
                        f"{sorted(CACHE_PARAM_SPECS)}.")
     canonical = CACHE_PARAM_ALIASES.get(key, key)
     if canonical in fields:
@@ -506,7 +507,7 @@ def resolve_cache_params(raw: Optional[Dict[str, str]]) -> Tuple[Optional[str], 
     try:
       fields[canonical] = CACHE_PARAM_SPECS[key](text)
     except (ValueError, argparse.ArgumentTypeError) as error:
-      raise ValueError(f"Invalid --cache-config '{key}={text}': {error}") from error
+      raise ValueError(f"Invalid --cache-config '{raw_key}={text}': {error}") from error
   return cache_type, fields
 
 
@@ -524,6 +525,8 @@ _QUANT_BACKEND_TOKENS = {
   "ao": "torchao",
   "cache_dit": "cache_dit",
   "cachedit": "cache_dit",
+  "mindiesd": "mindiesd",
+  "mindie_sd": "mindiesd",
 }
 # `SVDQ,rank=N` expands to an SVDQ DQ type; NVFP4 needs the sm120 native kernels.
 _SVDQ_TOKENS = ("svdq", "svdq_dq")

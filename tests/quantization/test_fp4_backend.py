@@ -491,6 +491,12 @@ def test_nvfp4_tp_shard_requantize_and_fused_pass_skip(monkeypatch: pytest.Monke
                              torch.full((2, 3, 5), 24.0, dtype=torch.bfloat16) + orig_bias[:5],
                              rtol=0,
                              atol=0)
+  activated = model.row(x_full, activation="gelu")
+  expected = torch.nn.functional.gelu(torch.full(
+    (2, 3, 5), 24.0, dtype=torch.bfloat16) + orig_bias[:5],
+                                      approximate="none")
+  torch.testing.assert_close(activated, expected, rtol=0, atol=0)
+  assert seen_biases == [None, None] and reduce_calls == [group, group]
 
   monkeypatch.setattr(
     fp4_linear_mod, "fp4_gemm", lambda qx, qw, *_a, **_kw: torch.cat([

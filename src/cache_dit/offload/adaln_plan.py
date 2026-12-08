@@ -29,7 +29,8 @@ inputs and unchanged weights").
 
 from itertools import count
 import types
-from typing import Callable, Dict, List, Sequence, Tuple
+import weakref
+from typing import Dict, List, Sequence, Tuple
 
 import torch
 from diffusers.models.modeling_utils import get_parameter_dtype
@@ -47,7 +48,7 @@ _MISS_CACHE_LIMIT = 128
 # Slot registry for zero-graph-break torch.compile lookup of packed AdaLN modulation plans.
 # Each block stores its slot id in a non-persistent CPU int64 scalar buffer so all repeated blocks
 # share a single compiled FX graph without guarding on per-block Python integer constants.
-_ADALN_PLAN_SLOTS: Dict[int, Callable[[torch.Tensor], torch.Tensor]] = {}
+_ADALN_PLAN_SLOTS: Dict[int, weakref.ReferenceType[torch.nn.Module]] = {}
 _ADALN_SLOT_IDS = count(1)
 
 
@@ -60,7 +61,12 @@ def _adaln_lookup(
   hidden_size: int,
   out_dtype: torch.dtype,
 ) -> torch.Tensor:
-  return _ADALN_PLAN_SLOTS[int(slot_id.item())](temb)
+  slot = int(slot_id.item())
+  module_ref = _ADALN_PLAN_SLOTS.get(slot)
+  module = module_ref() if module_ref is not None else None
+  if module is None:
+    raise RuntimeError(f"AdaLN plan slot {slot} is no longer active.")
+  return module._adaln_plan_lookup(temb)
 
 
 @_adaln_lookup.register_fake
@@ -238,7 +244,9 @@ def install_adaln_plan_cache(
 
     sample_plan = module_plans[sample_key]
     slot_id = next(_ADALN_SLOT_IDS)
-    _ADALN_PLAN_SLOTS[slot_id] = _lookup
+    module._adaln_plan_lookup = _lookup
+    _ADALN_PLAN_SLOTS[slot_id] = weakref.ref(
+      module, lambda _ref, slot_id=slot_id: _ADALN_PLAN_SLOTS.pop(slot_id, None))
     module.register_buffer(
       "_adaln_slot_id",
       torch.tensor(slot_id, dtype=torch.int64, device="cpu"),

@@ -14,7 +14,7 @@
 #include "fp4/fp4.h"
 #include "fp8/fp8.h"
 #ifdef CACHE_DIT_FP8_OVERLAP
-#include "overlap/overlap.h"
+#include "gc_tp/gc_tp.h"
 #endif
 #include "ulysses/ulysses.h"
 #include "models/models.h"
@@ -26,7 +26,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   cache_dit::fp4::register_fp4_ops(ops);
   cache_dit::fp8::register_fp8_ops(ops);
 #ifdef CACHE_DIT_FP8_OVERLAP
-  cache_dit::overlap::register_overlap_ops(ops);
+  cache_dit::gc_tp::register_gc_tp_ops(ops);
 #endif
   cache_dit::ulysses::register_ulysses_ops(ops);
   cache_dit::models::register_models_ops(ops);

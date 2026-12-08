@@ -1,5 +1,6 @@
 #include "quantize_w8a8.h"
 
+#include <cstdint>
 #include <stdexcept>
 
 #include "common.h"
@@ -65,7 +66,11 @@ void quantize_w8a8(Tensor input, Tensor output, Tensor ascales, Tensor lora_down
             "lora tensors must be contiguous");
   }
 
-  auto *input_ptr = static_cast<void const *>(input.data_ptr());
+  const auto aligned_input =
+    reinterpret_cast<std::uintptr_t>(input.data_ptr()) % alignof(uint4) == 0
+      ? input
+      : input.copy(input.device());
+  auto *input_ptr = static_cast<void const *>(aligned_input.data_ptr());
   auto *smooth_ptr = static_cast<void const *>(smooth.data_ptr());
   auto *down_ptr = rank > 0 ? static_cast<void const *>(lora_down.data_ptr()) : nullptr;
   auto *act_ptr = rank > 0 ? lora_act.data_ptr() : nullptr;

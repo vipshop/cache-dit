@@ -85,6 +85,14 @@ def test_w4a8_producer_matches_w8a8():
   assert torch.equal(actual[1], expected[1])
   assert torch.equal(actual[2], expected[2])
 
+  storage = torch.empty(256 * 512 + 1, device="cuda", dtype=torch.bfloat16)
+  unaligned = storage[1:].view(256, 512)
+  unaligned.copy_(x)
+  actual = svdq_quantize_w4a8(unaligned, smooth, down)
+  assert torch.equal(actual[0].view(torch.uint8), expected[0].view(torch.uint8))
+  assert torch.equal(actual[1], expected[1])
+  assert torch.equal(actual[2], expected[2])
+
 
 @pytest.mark.parametrize("rank", [0, 32, 64, 128])
 def test_w4a8_module_matches_dequantized_reference(rank):

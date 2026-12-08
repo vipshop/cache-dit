@@ -9,7 +9,7 @@ user-invocable: true
 
 ## 使用范围与路由
 
-本 skill 处理 `csrc/kernels/` 下**所有**算子族（现有 `comm`、`attn`、`fp8`、`overlap`、`svdq`、`models`，目前全部是 CUDA/CuTe C++ kernel）的接入、移植、构建、profile 与优化。读完本节再动手：
+本 skill 处理 `csrc/kernels/` 下**所有**算子族（现有 `comm`、`attn`、`fp8`、`gc_tp`、`svdq`、`models`，目前全部是 CUDA/CuTe C++ kernel）的接入、移植、构建、profile 与优化。读完本节再动手：
 
 | 任务 | 判据 | 读哪里 |
 |---|---|---|

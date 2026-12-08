@@ -179,7 +179,9 @@ def test_ray_cli_branch_forwards_supplied_cache_config_once():
   assert args._serve_locked_steps == 4
 
 
-def test_serve_worker_factory_rebuilds_without_ray_parallelism(monkeypatch):
+def test_worker_factory_rebuilds_without_ray_parallelism(monkeypatch):
+  from cache_dit.cli.ray_pipeline import _worker_pipeline_factory
+
   marker = object()
   captured = {}
 
@@ -195,13 +197,13 @@ def test_serve_worker_factory_rebuilds_without_ray_parallelism(monkeypatch):
   args = SimpleNamespace(
     executor="ray",
     init_distributed=False,
-    parallel_type="ulysses",
-    parallel_degrees={"ulysses": 2},
+    parallel_type="tp",
+    parallel_degrees={"tp": 2},
     ray_transfer_fn=lambda: None,
     model="flux",
     load_path="/models/flux",
   )
-  factory = serve_cli._worker_pipeline_factory(args, "flux")
+  factory = _worker_pipeline_factory(args)
 
   assert factory() is marker
   assert captured["name"] == "flux"
@@ -210,7 +212,7 @@ def test_serve_worker_factory_rebuilds_without_ray_parallelism(monkeypatch):
   assert worker_args.executor == "local"
   assert worker_args.init_distributed is False
   assert worker_args.parallel_type is None
-  assert worker_args.parallel_degrees == {}
+  assert worker_args.parallel_degrees == {"tp": 2}
   assert worker_args.ray_transfer_fn is None
   assert worker_args.load_path == "/models/flux"
 

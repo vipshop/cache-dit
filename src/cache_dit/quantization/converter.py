@@ -166,6 +166,8 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
   args.offload_type = None
   args.offload_fields = {}
   _resolve_cli_quantization(args)
+  if args.quantize_fields.get("backend") == "mindiesd":
+    parser.error("MindIE-SD W8A8 is online-only and is supported by generate.")
   _resolve_convert_parallelism(args, parser)
   if args.tp_size > 1:
     from .serialization import _serialization_kind

@@ -339,12 +339,12 @@ def _required_fp8_sources() -> list[str]:
 
 def _required_overlap_sources() -> list[str]:
   return [
-    "csrc/kernels/overlap/overlap.cpp",
-    "csrc/kernels/overlap/gemm_bf16_lt.cpp",
-    "csrc/kernels/overlap/comm_tp2_ce.cu",
-    "csrc/kernels/overlap/comm_tp4_ce.cu",
-    "csrc/kernels/overlap/comm_flashinfer.cu",
-    "csrc/kernels/overlap/gemm_unit_e4m3.cu",
+    "csrc/kernels/gc_tp/gc_tp.cpp",
+    "csrc/kernels/gc_tp/gemm_bf16_lt.cpp",
+    "csrc/kernels/gc_tp/comm_tp2_ce.cu",
+    "csrc/kernels/gc_tp/comm_tp4_ce.cu",
+    "csrc/kernels/gc_tp/comm_flashinfer.cu",
+    "csrc/kernels/gc_tp/gemm_unit_e4m3.cu",
   ]
 
 
@@ -707,7 +707,7 @@ def _get_cuda_extension():
     str(ROOT_DIR / "csrc" / "kernels"),
     str(ROOT_DIR / "csrc" / "kernels" / "svdq"),
     str(ROOT_DIR / "csrc" / "kernels" / "fp8"),
-    str(ROOT_DIR / "csrc" / "kernels" / "overlap"),
+    str(ROOT_DIR / "csrc" / "kernels" / "gc_tp"),
     str(ROOT_DIR / "csrc" / "kernels" / "fp4"),
     str(ROOT_DIR / "csrc" / "kernels" / "ulysses"),
     str(ROOT_DIR / "csrc" / "kernels" / "attn"),

@@ -7,7 +7,7 @@
 #include <mutex>
 #include <tuple>
 
-namespace cache_dit::overlap {
+namespace cache_dit::gc_tp {
 namespace {
 
 // Benchmarks candidate splitK=1 (workspace=0) cuBLASLt heuristics on a private non-blocking stream
@@ -183,4 +183,4 @@ void Bf16LtGemm::run(cublasLtHandle_t lt_handle, const void* x, const void* w, v
               "cuBLASLt BF16 overlap GEMM failed: ", static_cast<int>(status));
 }
 
-}  // namespace cache_dit::overlap
+}  // namespace cache_dit::gc_tp
