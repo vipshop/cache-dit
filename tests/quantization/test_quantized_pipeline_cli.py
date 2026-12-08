@@ -19,6 +19,7 @@ import torch
 from diffusers import DiffusionPipeline, ModelMixin, ModularPipeline
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.modular_pipelines.modular_pipeline_utils import ComponentSpec
+from peft.tuners.tuners_utils import BaseTunerLayer
 from torch import nn
 
 from cache_dit.cli import generate, ray
@@ -65,6 +66,8 @@ class TinyPipeline(DiffusionPipeline):
 class StubModularPipeline(ModularPipeline):
   """Modular pipeline stub recording component injection before normal loading."""
 
+  calls: list[str] = []
+
   def __init__(self) -> None:
     self.updated_components = {}
     self.load_kwargs = None
@@ -85,6 +88,7 @@ class StubModularPipeline(ModularPipeline):
 
   @classmethod
   def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
+    StubModularPipeline.calls.append(pretrained_model_name_or_path)
     return cls()
 
   def update_components(self, **kwargs):
@@ -123,9 +127,11 @@ class StubPipeline:
 def _clear_recorders():
   RecordingAdapter.instances.clear()
   StubPipeline.calls.clear()
+  StubModularPipeline.calls.clear()
   yield
   RecordingAdapter.instances.clear()
   StubPipeline.calls.clear()
+  StubModularPipeline.calls.clear()
 
 
 @pytest.fixture()
@@ -162,7 +168,13 @@ def quantized_pipeline(tmp_path: Path) -> Path:
   return save_dir
 
 
-def _manifest_dir(root: Path, serialization: str) -> Path:
+def _manifest_dir(
+  root: Path,
+  serialization: str,
+  *,
+  component_name: str = "transformer",
+  fused_adapters: dict[str, str] | None = None,
+) -> Path:
   """Hand-written pipeline manifest for the pure argument-resolution cases."""
 
   path = root / f"checkpoint-{serialization}"
@@ -173,14 +185,16 @@ def _manifest_dir(root: Path, serialization: str) -> Path:
     "pipeline_class": "test:TinyPipeline",
     "source_model": SOURCE_MODEL,
     "components": {
-      "transformer": {
+      component_name: {
         "class": "test:TinyTransformer",
-        "config": "cache_dit_quant/transformer/config.json",
-        "manifest": "cache_dit_quant/transformer/component_manifest.json",
+        "config": f"cache_dit_quant/{component_name}/config.json",
+        "manifest": f"cache_dit_quant/{component_name}/component_manifest.json",
         "serialization": serialization,
       }
     },
   }
+  if fused_adapters is not None:
+    manifest["fused_adapters"] = fused_adapters
   (path / "quant_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
   return path
 
@@ -512,3 +526,213 @@ def test_qwen_turbo_cache_config_honors_explicit_threshold() -> None:
                                                distilled=True)
   assert default_config.residual_diff_threshold == 0.24
   assert default_config.max_warmup_steps == 2
+
+
+class _FakeTunerLayer(BaseTunerLayer, nn.Module):
+
+  def __init__(self) -> None:
+    nn.Module.__init__(self)
+
+
+class LoraModularPipeline(StubModularPipeline):
+  """`StubModularPipeline` subclass tracking LoRA load/fuse/unload with PEFT tuner layers."""
+
+  trunk_name: str | None = "transformer"
+  attach_lora: bool = True
+  leave_tuner_layer: bool = False
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.events: list[tuple] = []
+    self.text_encoder = SimpleNamespace(lm_head=object())
+
+  def load_components(self, **kwargs):
+    super().load_components(**kwargs)
+    self.events.append(("load_components", kwargs))
+    if self.trunk_name is not None:
+      setattr(self, self.trunk_name, TinyTransformer())
+
+  def load_lora_weights(self, path, **kwargs):
+    self.events.append(("load_lora_weights", path, kwargs))
+    if self.attach_lora:
+      getattr(self, self.trunk_name).tuner = _FakeTunerLayer()
+
+  def fuse_lora(self, **kwargs):
+    self.events.append(("fuse_lora", kwargs))
+
+  def unload_lora_weights(self):
+    self.events.append(("unload_lora_weights", ))
+    if not self.leave_tuner_layer:
+      delattr(getattr(self, self.trunk_name), "tuner")
+
+
+def _modular_lora_config(pipe_cls=LoraModularPipeline, **overrides) -> ModelConfig:
+  kwargs = {
+    "task_type": TaskType.T2VA,
+    "model_name_or_path": "org/source",
+    "pipeline_class": pipe_cls,
+    "modular_workflow": "fl2va",
+    "lora_weights_path": "/tmp/lora-weights",
+    "lora_weights_name": "fl2va/adapter.safetensors",
+  }
+  kwargs.update(overrides)
+  return ModelConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+  "trunk_name, workflow, lora_name",
+  [
+    ("transformer", "fl2va", "fl2va/adapter.safetensors"),
+    ("transformer_ref", "ref2va", None),
+  ],
+)
+def test_modular_get_pipe_fuses_and_unloads_lora_before_post_init(monkeypatch, trunk_name: str,
+                                                                  workflow: str,
+                                                                  lora_name: str | None) -> None:
+  """Modular pipelines fuse and unload LoRA in fp32 and clear PEFT layers before post_init."""
+  monkeypatch.setattr(LoraModularPipeline, "trunk_name", trunk_name)
+  config = _modular_lora_config(
+    modular_workflow=workflow,
+    lora_weights_name=lora_name,
+    post_init_hook=lambda pipe: pipe.events.append(("post_init_hook", )),
+  )
+  pipe = config.get_pipe(_cli_args())
+
+  expected_load_kwargs = {"weight_name": lora_name} if lora_name is not None else {}
+  assert [event[0] for event in pipe.events] == [
+    "load_components",
+    "load_lora_weights",
+    "fuse_lora",
+    "unload_lora_weights",
+    "post_init_hook",
+  ]
+  assert pipe.events[1] == ("load_lora_weights", "/tmp/lora-weights", expected_load_kwargs)
+  assert pipe.events[2] == ("fuse_lora", {"components": [trunk_name], "safe_fusing": True})
+  assert not any(isinstance(m, BaseTunerLayer) for m in getattr(pipe, trunk_name).modules())
+
+
+def test_modular_get_pipe_disable_fuse_lora_keeps_tuner_layers() -> None:
+  """--disable-fuse-lora keeps the attached PEFT layers unfused on modular pipelines."""
+  pipe = _modular_lora_config().get_pipe(_cli_args(disable_fuse_lora=True))
+
+  assert [event[0] for event in pipe.events] == ["load_components", "load_lora_weights"]
+  assert any(isinstance(m, BaseTunerLayer) for m in pipe.transformer.modules())
+
+
+@pytest.mark.parametrize(
+  "pipe_cls, patch_attr, patch_value, exc_type, match",
+  [
+    (StubModularPipeline, None, None, ValueError, "does not support loading LoRA"),
+    (LoraModularPipeline, "trunk_name", None, ValueError, "no active transformer"),
+    (LoraModularPipeline, "attach_lora", False, RuntimeError, "did not land"),
+    (LoraModularPipeline, "leave_tuner_layer", True, RuntimeError, "left PEFT layers behind"),
+  ],
+)
+def test_modular_get_pipe_lora_guards(monkeypatch, pipe_cls, patch_attr, patch_value, exc_type,
+                                      match) -> None:
+  """Modular LoRA loading rejects unsupported pipes, missing trunks, and failed fuse/unload."""
+  if patch_attr is not None:
+    monkeypatch.setattr(pipe_cls, patch_attr, patch_value)
+  with pytest.raises(exc_type, match=match):
+    _modular_lora_config(pipe_cls).get_pipe(_cli_args())
+
+
+@pytest.mark.parametrize(
+  "component_name, workflow, adapter_name",
+  [
+    ("transformer", "fl2va", "fl2va/adapter.safetensors"),
+    ("transformer_ref", "ref2va", "ref2va/adapter.safetensors"),
+  ],
+)
+def test_modular_get_pipe_skips_lora_when_manifest_records_fused_adapter(
+    tmp_path: Path, monkeypatch, component_name: str, workflow: str, adapter_name: str) -> None:
+  """Pre-quantized checkpoints with matching fused_adapters skip LoRA fusion and run post_init."""
+  from cache_dit.cli.models.pika_h3_flex import _pika_h3_flex_drop_lm_head
+  from cache_dit.quantization import serialization
+
+  checkpoint = _manifest_dir(
+    tmp_path,
+    "torchao",
+    component_name=component_name,
+    fused_adapters={component_name: adapter_name},
+  )
+  monkeypatch.setattr(
+    serialization,
+    "load_quantized_pipeline_components",
+    lambda *args, **kwargs: {component_name: TinyTransformer()},
+  )
+  config = _modular_lora_config(
+    model_name_or_path=str(checkpoint),
+    modular_workflow=workflow,
+    lora_weights_path=str(checkpoint),
+    lora_weights_name=adapter_name,
+    post_init_hook=_pika_h3_flex_drop_lm_head,
+  )
+  pipe = config.get_pipe(_cli_args(model_path=str(checkpoint)))
+  assert [event[0] for event in pipe.events] == ["load_components"]
+  assert pipe.text_encoder.lm_head is None
+
+  non_modular = ModelConfig(
+    task_type=TaskType.T2I,
+    model_name_or_path=str(checkpoint),
+    pipeline_class=StubPipeline,
+    lora_weights_path=str(checkpoint),
+    lora_weights_name=adapter_name,
+  )
+  non_modular.get_pipe(_cli_args(model_path=str(checkpoint)))
+  assert len(StubPipeline.calls) == 1
+
+
+@pytest.mark.parametrize(
+  "fused_adapters, has_contract_lora, lora_weights_name, cli_lora_path",
+  [
+    (None, True, "fl2va/adapter.safetensors", None),
+    ({
+      "transformer": "other/adapter.safetensors"
+    }, True, "fl2va/adapter.safetensors", None),
+    ({
+      "transformer_ref": "fl2va/adapter.safetensors"
+    }, True, "fl2va/adapter.safetensors", None),
+    ({}, True, None, None),
+    ({
+      "transformer": "fl2va/adapter.safetensors"
+    }, True, "fl2va/adapter.safetensors", "/tmp/extra.safetensors"),
+    ({
+      "transformer": "fl2va/adapter.safetensors"
+    }, False, None, "/tmp/extra.safetensors"),
+  ],
+)
+def test_modular_get_pipe_rejects_unfused_or_cli_lora_on_quantized_checkpoint(
+    tmp_path: Path, fused_adapters: dict[str, str] | None, has_contract_lora: bool,
+    lora_weights_name: str | None, cli_lora_path: str | None) -> None:
+  """Quantized checkpoints fail fast on missing/mismatched fused_adapters or any --lora-path."""
+  checkpoint = _manifest_dir(tmp_path, "torchao", fused_adapters=fused_adapters)
+  config = _modular_lora_config(
+    StubModularPipeline,
+    model_name_or_path=str(checkpoint),
+    lora_weights_path=str(checkpoint) if has_contract_lora else None,
+    lora_weights_name=lora_weights_name,
+  )
+  with pytest.raises(ValueError, match="LoRA fusion into a pre-quantized checkpoint"):
+    config.get_pipe(_cli_args(model_path=str(checkpoint), lora_path=cli_lora_path))
+  assert StubModularPipeline.calls == []
+
+
+@pytest.mark.parametrize("model_name", ["minimax_h3", "minimax_h3_fl2va", "minimax_h3_ref2va"])
+def test_minimax_h3_models_forward_lora_path(model_name: str) -> None:
+  """All MiniMax-H3 workflows forward --lora-path into ModelConfig.lora_weights_path."""
+  base_argv = [
+    "--image-path", "unused", "--last-image-path", "unused", "--reference-image-path", "unused"
+  ]
+
+  without_lora = ModelRegistry.get_model(_postprocess(base_argv), model_name)
+  assert without_lora.init_config.lora_weights_path is None
+  assert without_lora.init_config.has_lora is False
+
+  with_lora = ModelRegistry.get_model(
+    _postprocess([*base_argv, "--lora-path", "/tmp/turbo.safetensors"]),
+    model_name,
+  )
+  assert with_lora.init_config.lora_weights_path == "/tmp/turbo.safetensors"
+  assert with_lora.init_config.lora_weights_name is None
+  assert with_lora.init_config.has_lora is True
