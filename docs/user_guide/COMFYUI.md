@@ -264,7 +264,13 @@ compile:
 
 Do not use the legacy `cache_config:` schema here; it belongs to a different Python API.
 
-## Model presets
+## First-round verified model presets
+
+This table lists the five recipes validated in the first round. It is **not** the full
+supported-model list. The ComfyUI nodes accept any cache-dit registered model whose task
+is `T2I`, `IE2I`, `T2V` or `T2VA`; other registered models can be tried through the `model`
+widget, but their cache, quantization, parallelism and offload recipes still need tuning.
+Tasks outside those four are rejected by the node.
 
 | Model | Notes |
 |---|---|
