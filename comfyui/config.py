@@ -150,19 +150,23 @@ def build_args(
   return args
 
 
-def load_key(args) -> str:
+def load_key(args, *, ignore_steps: bool = False) -> str:
   """Build a stable key for the resident model and optimization recipe.
 
   Prompt/seed/size are excluded so request-level sampling changes do not reload the model. Step
-  count is included because cache presets and warmup can depend on it.
+  count is included because cache presets and warmup can depend on it. Pass
+  ``ignore_steps=True`` to identify the model/recipe family without the step-dependent part.
 
   :param args: Resolved serve Namespace.
+  :param ignore_steps: Exclude the denoising step count from the key.
   :returns: Hex digest of the load-relevant fields.
   """
 
   payload: dict[str, Any] = {}
   for name, value in vars(args).items():
     if name.startswith("_") or name in _LOAD_KEY_IGNORED:
+      continue
+    if ignore_steps and name == "num_inference_steps":
       continue
     if callable(value):
       continue

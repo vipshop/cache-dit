@@ -435,6 +435,8 @@ different schedule and a matching set of heads; it is not a runtime parameter.
 - `num_inference_steps` is part of the cache recipe: for models without a fixed schedule,
   changing it rebuilds the runtime; fixed-step models reject non-native values.
 - Model path or optimization recipe changes close and rebuild the runtime.
+- Replacing the Model with a different model invalidates old Sample handles; reconnect the
+  Sample node. The runtime raises an explicit error instead of silently switching models.
 - The model's first output is cached by the Model node, so repeated queues reuse the resident
   runtime until the load key changes.
 - `release_after_run` is intentionally absent: one Model may feed several Sample nodes.

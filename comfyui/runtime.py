@@ -26,6 +26,7 @@ class ModelRuntime:
     self.args = args
     self.node_id = node_id
     self.key = load_key(args)
+    self.recipe_key = load_key(args, ignore_steps=True)
     self.model = None
     self.mapper = None
     self.state = "UNINITIALIZED"
@@ -127,19 +128,6 @@ class ModelRuntime:
         if self.state == "RUNNING":
           self.state = "READY"
 
-  def with_steps(self, steps: int) -> "ModelRuntime":
-    """Return a runtime whose loaded cache recipe matches the requested steps.
-
-    Fixed-step models return themselves; RequestMapper then rejects the mismatch. Models
-    without a fixed schedule are rebuilt through the manager so the cache preset and
-    warmup are derived from the new step count.
-
-    :param steps: Requested denoising steps; ``0`` keeps the current recipe.
-    :returns: This runtime or the rebuilt runtime.
-    """
-
-    return RUNTIMES.ensure_steps(self, steps)
-
   def _read_cache_stats(self) -> list[dict[str, Any]]:
     pipe = getattr(self.model, "pipe", None)
     engine = getattr(pipe, "_cache_dit_ray_pipeline_engine", None)
@@ -222,6 +210,11 @@ class RuntimeManager:
           break
 
       if not wait_event.wait(timeout=_START_TIMEOUT_S):
+        with self._lock:
+          if self._runtime is current:
+            self._runtime = None
+        current.state = "FAILED"
+        threading.Thread(target=current.close, daemon=True).start()
         raise RuntimeFailure("Timed out waiting for the model to finish starting.")
       current = self.current()
       if current is None:
@@ -250,15 +243,19 @@ class RuntimeManager:
     """
 
     requested = int(steps)
-    if requested <= 0 or runtime.mapper is None:
+    if requested <= 0:
       return runtime
+    if runtime.state not in ("READY", "RUNNING") or runtime.mapper is None:
+      raise RuntimeFailure("The Sample is attached to a stale model runtime; reconnect the nodes.")
+
     current = self.current()
-    if current is not None and current is not runtime and current.state in ("READY", "RUNNING"):
+    if current is not None and current is not runtime:
+      if current.state not in ("READY", "RUNNING") or current.recipe_key != runtime.recipe_key:
+        raise RuntimeFailure("The Model node was replaced; reconnect the Sample node.")
       current_steps = getattr(current.mapper, "native_steps", None)
       if current_steps is not None and int(current_steps) == requested:
         return current
-      # The Sample handle is stale (an earlier steps change replaced the runtime).
-      # Rebuild from the current model recipe instead of trusting the old handle.
+      # The Sample handle is stale after a step change on the same model recipe.
       args = copy.copy(current.args)
       args.num_inference_steps = requested
       return self.acquire(args)

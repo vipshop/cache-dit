@@ -175,24 +175,29 @@ def test_ensure_steps_keeps_fixed_step_runtime(fake_runtime):
   assert manager.ensure_steps(runtime, 7) is runtime
 
 
-def test_ensure_steps_does_not_reuse_stale_handle(fake_runtime, monkeypatch):
+def test_ensure_steps_rejects_closed_handle(fake_runtime):
   manager, args, _ = fake_runtime
   stale = runtime_module.ModelRuntime(args)
   stale.mapper = SimpleNamespace(native_steps=50, locked_steps=None)
   stale.state = "CLOSED"
-  current = runtime_module.ModelRuntime(args)
-  current.mapper = SimpleNamespace(native_steps=30, locked_steps=None)
+  manager._runtime = None
+  with pytest.raises(runtime_module.RuntimeFailure, match="stale"):
+    manager.ensure_steps(stale, 50)
+
+
+def test_ensure_steps_rejects_different_model_same_steps(fake_runtime):
+  manager, args, _ = fake_runtime
+  old = runtime_module.ModelRuntime(args)
+  old.mapper = SimpleNamespace(native_steps=8, locked_steps=None)
+  old.state = "READY"
+  new_args = SimpleNamespace(**vars(args))
+  new_args.model = "qwen_image_21_turbo"
+  current = runtime_module.ModelRuntime(new_args)
+  current.mapper = SimpleNamespace(native_steps=8, locked_steps=None)
   current.state = "READY"
   manager._runtime = current
-  captured = {}
-
-  def fake_acquire(new_args):
-    captured["args"] = new_args
-    return "rebuilt"
-
-  monkeypatch.setattr(manager, "acquire", fake_acquire)
-  assert manager.ensure_steps(stale, 50) == "rebuilt"
-  assert captured["args"].num_inference_steps == 50
+  with pytest.raises(runtime_module.RuntimeFailure, match="replaced"):
+    manager.ensure_steps(old, 8)
 
 
 def test_status_not_blocked_during_slow_start(fake_runtime, monkeypatch):
