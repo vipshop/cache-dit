@@ -155,7 +155,7 @@ Open `http://127.0.0.1:8199`.
 ### 2. Load the example workflow
 
 Use **Workflows → Open** and select
-[`comfyui/examples/minimax_h3_image_quickstart.json`](../../comfyui/examples/minimax_h3_image_quickstart.json),
+[`comfyui/examples/minimax_h3_image_quickstart.json`](https://github.com/vipshop/cache-dit/blob/main/comfyui/examples/minimax_h3_image_quickstart.json),
 or create the three nodes manually:
 
 `Cache-DiT Model → Cache-DiT Sample → Save Image`
@@ -232,7 +232,7 @@ transformer compile and FFPA FP8 attention. It does not enable DBCache; the poin
 this example is quantization + compile + attention.
 
 Use the example workflow
-[`comfyui/examples/qwen_image_21_turbo_quickstart.json`](../../comfyui/examples/qwen_image_21_turbo_quickstart.json)
+[`comfyui/examples/qwen_image_21_turbo_quickstart.json`](https://github.com/vipshop/cache-dit/blob/main/comfyui/examples/qwen_image_21_turbo_quickstart.json)
 or set the Model node manually:
 
 ```yaml
