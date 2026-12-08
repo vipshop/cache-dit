@@ -4,7 +4,7 @@
 
 - `cache/`: pipeline-level cache, distillation, plotting, metrics, prompts, and legacy benchmark assets.
 - `kernels/`: reusable kernel microbenchmarks. Scripts under this directory follow the `bench_xxx.py` naming style.
-- [`profile/`](profile/README.md): request/step profiling and explicit model instrumentation through a shared runner.
+- [`profile/`](profile/README.md): request/step profiling and explicit model instrumentation through a shared runner, plus [`profile/tp_overlap/`](profile/tp_overlap/README.md) for offline SM120 Green-Context TP-Overlap trace repair in Perfetto.
 - Full-clip H3 video VAE decode benchmark. [h3_media/](h3_media/bench_vae.py)
 
 Typical entry points:
