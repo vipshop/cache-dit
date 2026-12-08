@@ -362,8 +362,9 @@ per rank. Component compile settings map to `ray_compile_*`, worker-local text-e
 offload settings map to serializable `ray_*` fields, and component names map to
 `extra_parallel_modules`; the driver never serializes component modules into the config.
 
-For `--ray-device npu` in generate or serve, use a BF16 text-to-image model on one Ray worker and at least one
-warmup (`--warmup 1`). Quantization, pre-quantized checkpoints, and parallel execution are
+For `--ray-device npu` in generate or serve, use BF16 text-to-image weights on one Ray worker and
+at least one warmup (`--warmup 1`). `--quantize-config w8a8_npu` enables online MindIE-SD W8A8
+with the default Ray transfer backend. Pre-quantized checkpoints and parallel execution are
 rejected. Set `ASCEND_RT_VISIBLE_DEVICES` before starting Ray on the node hosting the worker.
 The worker binds its assigned card as local `npu:0` and defaults to CPU random generators.
 In generate, use the default launcher or `--launcher ray` and `--repeat >= 1`.

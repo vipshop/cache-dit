@@ -186,8 +186,8 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "selects the transformer type, e.g. 'float8_per_row,text:float8_wo'. Other keys include "
     "backend, exclude_layers, regional_quantize, per_tensor_fallback, fp8_fused_mlp and "
     "fp4_fused_mlp. Common values: 'float8' (= float8_per_row), 'float8,cache_dit', "
-    "'nvfp4', 'SVDQ,rank=32' (NVFP4 DQ on sm120, else INT4 DQ), and for single-device Ascend "
-    "generate, 'w8a8_npu'. VAE quantization is not supported.",
+    "'nvfp4', 'SVDQ,rank=32' (NVFP4 DQ on sm120, else INT4 DQ), and 'w8a8_npu' for "
+    "single-device Ascend generate or serve. VAE quantization is not supported.",
   )
   parser.add_argument(
     "--svdq-config",
@@ -225,7 +225,7 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "--ray-device",
     choices=("cuda", "npu"),
     default="cuda",
-    help="Accelerator for Ray workers. 'npu' runs BF16 text-to-image on one Ray NPU worker.",
+    help="Accelerator for Ray workers. 'npu' runs text-to-image on one NPU with BF16 source weights.",
   )
   parser.add_argument(
     "--attn-config",

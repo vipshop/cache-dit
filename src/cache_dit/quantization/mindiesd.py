@@ -13,6 +13,18 @@ from .config import QuantizeConfig
 logger = init_logger(__name__)
 
 
+def quantize_mindiesd_transformer(pipe, config: QuantizeConfig) -> None:
+  """Quantize the single denoising Transformer owned by a pipeline."""
+  from ..utils import assign_transformer, declare_repeated_blocks, iter_transformer_modules
+
+  transformers = iter_transformer_modules(pipe)
+  if len(transformers) != 1 or not isinstance(transformers[0][1], nn.Module):
+    raise ValueError("MindIE-SD W8A8 requires a pipeline with one denoising Transformer.")
+  name, transformer = transformers[0]
+  declare_repeated_blocks(transformer)
+  assign_transformer(pipe, quantize_mindiesd(transformer, config), name=name)
+
+
 def require_mindiesd_runtime():
   """Resolve the online API and active Ascend device before loading weights."""
   from ..platforms import current_platform

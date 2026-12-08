@@ -6,13 +6,22 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from diffusers import DiffusionPipeline
 
 ray = pytest.importorskip("ray")
 
-from cache_dit import ParallelismConfig  # noqa: E402
+from cache_dit import DBCacheConfig, ParallelismConfig, QuantizeConfig  # noqa: E402
+from cache_dit.quantization import mindiesd  # noqa: E402
 from cache_dit.ray import worker  # noqa: E402
 from cache_dit.ray.engine import RayPipelineEngine  # noqa: E402
 from cache_dit.ray.tree import RayGeneratorSpec  # noqa: E402
+
+
+class ToyPipeline(DiffusionPipeline):
+
+  def __init__(self, transformer, vae):
+    super().__init__()
+    self.register_modules(transformer=transformer, vae=vae)
 
 
 @pytest.fixture
@@ -168,3 +177,50 @@ def test_worker_reports_unavailable_npu_runtime(monkeypatch):
 
   with pytest.raises(RuntimeError, match="Expected one worker-local NPU"):
     worker._bind_ray_npu()
+
+
+@pytest.mark.parametrize("cache", [False, True], ids=["no-cache", "dbcache"])
+def test_pipeline_quantizes_once_after_binding_and_cache(monkeypatch, npu_config, cache):
+  device = torch.device("cpu")
+  bind = Mock(return_value=(device, "5"))
+  runtime = Mock(side_effect=lambda: bind.assert_called_once_with())
+  monkeypatch.setattr(worker, "_bind_ray_npu", bind)
+  monkeypatch.setattr(mindiesd, "require_mindiesd_runtime", runtime)
+  monkeypatch.setattr(worker.DiTPipelineWorker, "device_info", lambda self: {})
+  transformer = torch.nn.Linear(8, 8, dtype=torch.bfloat16)
+  vae = torch.nn.Linear(2, 2)
+  transformer_move = Mock(wraps=transformer.to)
+  vae_move = Mock(wraps=vae.to)
+  monkeypatch.setattr(transformer, "to", transformer_move)
+  monkeypatch.setattr(vae, "to", vae_move)
+  pipe = ToyPipeline(transformer, vae)
+  cache_context = {"cache_config": DBCacheConfig()} if cache else None
+
+  def apply_cache(current_pipe, **kwargs):
+    assert current_pipe is pipe
+    assert kwargs["cache_config"] == cache_context["cache_config"]
+    assert kwargs["quantize_config"] is None
+    return current_pipe
+
+  setup_cache = Mock(side_effect=apply_cache)
+  monkeypatch.setattr("cache_dit.caching.cache_interface._enable_cache_impl", setup_cache)
+
+  def quantize(module, config):
+    assert module is transformer
+    assert config.quant_type == "w8a8_npu"
+    assert setup_cache.call_count == int(cache)
+    transformer_move.assert_not_called()
+    vae_move.assert_not_called()
+    return module
+
+  convert = Mock(side_effect=quantize)
+  monkeypatch.setattr(mindiesd, "quantize_mindiesd", convert)
+  config = QuantizeConfig(quant_type="w8a8_npu")
+  actor = worker.DiTPipelineWorker(0, 1, npu_config, cache_context, config, 0)
+  runtime.assert_called_once_with()
+
+  actor.load_pipeline_with_init_fn(lambda: pipe, cache_context, config)
+
+  convert.assert_called_once()
+  transformer_move.assert_not_called()
+  vae_move.assert_called_once_with(device)
