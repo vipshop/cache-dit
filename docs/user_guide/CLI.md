@@ -305,14 +305,14 @@ an active degree greater than one.
 
 `--launcher {auto,ray,local}` selects how `generate` starts extra workers on one node. On CUDA,
 `auto` uses Ray when installed and local subprocesses otherwise. On Ascend, `auto` and `local`
-start local subprocesses. Select exactly one visible NPU per worker with
-`ASCEND_RT_VISIBLE_DEVICES`. See [Ascend distributed inference](ASCEND_NPU.md#distributed-inference).
+start local subprocesses. Each worker inherits the full `ASCEND_RT_VISIBLE_DEVICES` list and binds
+one logical NPU by rank. See [Ascend distributed inference](ASCEND_NPU.md#distributed-inference).
 
 ### Ray accelerator
 
 `generate` and `serve` share `--ray-device {cuda,npu}` (default `cuda`). In `generate`, `cuda`
-keeps direct generation and the platform's multi-device launcher behavior. `npu` starts one Ray worker for a BF16
-text-to-image model with at least one warmup. The NPU path rejects quantization, pre-quantized
+keeps direct generation and the platform's multi-device launcher behavior. `npu` starts one Ray
+worker for a BF16 text-to-image model with at least one warmup. The NPU path rejects quantization, pre-quantized
 checkpoints and distributed execution. For `generate`, it also rejects `--launcher local` and
 requires `--repeat >= 1`.
 
