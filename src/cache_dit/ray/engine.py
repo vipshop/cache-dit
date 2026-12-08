@@ -110,6 +110,20 @@ def _init_ray(**init_kwargs: Any) -> None:
     ray.init(**init_kwargs)
 
 
+def _worker_options(config: ParallelismConfig) -> dict[str, Any]:
+  options: dict[str, Any] = {"num_gpus": 1}
+  options.update(config.ray_worker_options)
+  if config.tp_overlap:
+    # Keep peer GPUs visible in CUDA_VISIBLE_DEVICES for CUDA P2P and symmetric-memory IPC while
+    # Ray still reserves one exclusive GPU per actor (resolved via ray.get_gpu_ids()).
+    runtime_env = dict(options.get("runtime_env") or {})
+    env_vars = dict(runtime_env.get("env_vars") or {})
+    env_vars["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] = "1"
+    runtime_env["env_vars"] = env_vars
+    options["runtime_env"] = runtime_env
+  return options
+
+
 def _get_free_port() -> int:
   with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
     sock.bind(("127.0.0.1", 0))
@@ -338,8 +352,7 @@ class RayParallelEngine:
 
   def _create_workers(self, transformer: torch.nn.Module | ModelMixin) -> list[Any]:
     remote_worker = ray.remote(RayTransformerWorker)
-    worker_options = {"num_gpus": 1}
-    worker_options.update(self.parallelism_config.ray_worker_options)
+    worker_options = _worker_options(self.parallelism_config)
     actors = [
       remote_worker.options(**worker_options).remote(
         rank,
@@ -561,7 +574,8 @@ class RayPipelineEngine:
       raise
 
   def _spawn_workers(self, config: ParallelismConfig) -> None:
-    remote_worker = ray.remote(RayPipelineWorker).options(**self._worker_options)
+    worker_options = _worker_options(config) if config.tp_overlap else self._worker_options
+    remote_worker = ray.remote(RayPipelineWorker).options(**worker_options)
     for rank in range(self.world_size):
       self._actors.append(
         remote_worker.remote(

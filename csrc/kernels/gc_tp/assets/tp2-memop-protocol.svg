@@ -1,0 +1,245 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="940" viewBox="0 0 1600 940">
+  <defs>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#7C3AED"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1600" height="940" fill="#FFFFFF"/>
+
+  <!-- Header -->
+  <g id="header">
+    <text x="36" y="42" font-family="DejaVu Sans" font-size="23" font-weight="700" fill="#0F172A">Shared IPC Slab, Reduction Kernel &amp; Cross-Rank Stateless MemOp Timeline</text>
+    <text x="36" y="66" font-family="DejaVu Sans" font-size="13.5" fill="#475569">comm_common.h + comm_tp2_ce.cu · Disjoint 512 B Header · 13-Line Vector Add · Symmetric 0 -&gt; 1 -&gt; 0 Hardware Protocol</text>
+    <line x1="36" y1="80" x2="1564" y2="80" stroke="#E2E8F0" stroke-width="1.2"/>
+  </g>
+
+  <!-- TOP ROW: PANEL B (B1 Slab Layout + B2 Kernel) -->
+  <g id="panel-b">
+    <!-- B1: Shared IPC Slab Layout -->
+    <rect x="36" y="94" width="820" height="218" rx="10" fill="#F8FAFC" stroke="#64748B" stroke-width="1.5"/>
+    <rect x="36" y="94" width="820" height="32" rx="10" fill="#F1F5F9"/>
+    <rect x="36" y="114" width="820" height="12" fill="#F1F5F9"/>
+    <text x="52" y="115" font-family="DejaVu Sans" font-size="14" font-weight="700" fill="#0F172A">B1. Shared IPC Slab Layout  (comm_common.h)</text>
+    <text x="840" y="115" text-anchor="end" font-family="DejaVu Sans Mono" font-size="11.2" fill="#475569">512 B + 2 * world_size * min(bytes, 4 MiB)</text>
+
+    <!-- Header bar -->
+    <rect x="52" y="138" width="236" height="62" rx="6" fill="#FFFBEB" stroke="#D97706" stroke-width="1.5"/>
+    <text x="170" y="159" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.5" font-weight="700" fill="#92400E">[0 .. 263]  FlashInfer</text>
+    <text x="170" y="179" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#475569">epoch_slots[64] + state[2]</text>
+    <text x="170" y="194" text-anchor="middle" font-family="DejaVu Sans" font-size="10" fill="#92400E">264 B (SM-push fallback)</text>
+
+    <rect x="294" y="138" width="48" height="62" rx="4" fill="#E2E8F0" stroke="#94A3B8" stroke-width="1.1"/>
+    <text x="318" y="166" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10" fill="#475569">pad</text>
+    <text x="318" y="182" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="9.8" fill="#475569">8 B</text>
+
+    <rect x="348" y="138" width="492" height="62" rx="6" fill="#ECFDF5" stroke="#059669" stroke-width="1.6"/>
+    <text x="594" y="159" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.5" font-weight="700" fill="#065F46">[272 .. 511]  Copy Engine Header (240 B)</text>
+    <text x="594" y="179" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.5" fill="#047857">Tp2CeHeader (36 B): slot_busy[3] | recv_ready[3] | dma_done[3]</text>
+    <text x="594" y="194" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10" fill="#475569">or Tp4DualHalfHeader (20 B): bar_seq | bar[4]</text>
+
+    <!-- 3-Slot Ring bar -->
+    <text x="52" y="222" font-family="DejaVu Sans Mono" font-size="11.5" font-weight="700" fill="#1E40AF">[512 .. end]  TP2 3-Slot Ring   (slot_cap = ((4 * cap) / 3) &amp; ~15  ~= 5.33 MiB / slot)</text>
+    <rect x="52" y="232" width="256" height="44" rx="6" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.4"/>
+    <text x="180" y="252" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#1E3A8A">Slot 0  (s = 0)</text>
+    <text x="180" y="269" text-anchor="middle" font-family="DejaVu Sans" font-size="10.8" fill="#1E40AF">DMA -&gt; Add -&gt; Wrap</text>
+
+    <rect x="318" y="232" width="256" height="44" rx="6" fill="#D1FAE5" stroke="#059669" stroke-width="1.4"/>
+    <text x="446" y="252" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#065F46">Slot 1  (s = 1)</text>
+    <text x="446" y="269" text-anchor="middle" font-family="DejaVu Sans" font-size="10.8" fill="#047857">In-flight P2P Push</text>
+
+    <rect x="584" y="232" width="256" height="44" rx="6" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.4"/>
+    <text x="712" y="252" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#5B21B6">Slot 2  (s = 2)</text>
+    <text x="712" y="269" text-anchor="middle" font-family="DejaVu Sans" font-size="10.8" fill="#6D28D9">Background Add</text>
+
+    <text x="52" y="299" font-family="DejaVu Sans" font-size="11.2" fill="#475569">Disjoint headers let Copy Engine &amp; FlashInfer safely share one PcieWorkspace.</text>
+
+    <!-- B2: 13-Line Pure-Bandwidth Kernel -->
+    <rect x="874" y="94" width="690" height="218" rx="10" fill="#F8FAFC" stroke="#7C3AED" stroke-width="1.5"/>
+    <rect x="874" y="94" width="690" height="32" rx="10" fill="#EDE9FE"/>
+    <rect x="874" y="114" width="690" height="12" fill="#EDE9FE"/>
+    <text x="890" y="115" font-family="DejaVu Sans" font-size="14" font-weight="700" fill="#5B21B6">B2. 13-Line Reduction Kernel  (comm_tp2_ce.cu:78-90)</text>
+
+    <rect x="890" y="138" width="658" height="96" rx="6" fill="#0F172A"/>
+    <text x="904" y="159" font-family="DejaVu Sans Mono" font-size="11" fill="#94A3B8">// bf16_add_inplace_kernel&lt;&lt;&lt;num_ctas, 512&gt;&gt;&gt;(dst, incoming, packs)</text>
+    <text x="904" y="178" font-family="DejaVu Sans Mono" font-size="11" fill="#E2E8F0">for (int i = tid; i &lt; packs; i += stride) {</text>
+    <text x="904" y="197" font-family="DejaVu Sans Mono" font-size="11" fill="#7DD3FC">  uint4 acc = dst[i], peer = incoming[i];  // 16 B = 8x BF16</text>
+    <text x="904" y="216" font-family="DejaVu Sans Mono" font-size="11" fill="#6EE7B7">  dst[i] = add_bf16x2_4x(acc, peer);       // __hadd2, 0 spin</text>
+
+    <text x="890" y="256" font-family="DejaVu Sans" font-size="12" fill="#1E293B">· <tspan font-weight="700" fill="#5B21B6">Background:</tspan> Comm GC, 8 CTA / 4 SM (418 GB/s) or 12 CTA / 6 SM</text>
+    <text x="890" y="278" font-family="DejaVu Sans" font-size="12" fill="#1E293B">· <tspan font-weight="700" fill="#1E40AF">Tail chunk:</tspan> Compute GC, 128 CTA (full HBM bandwidth)</text>
+    <text x="890" y="299" font-family="DejaVu Sans" font-size="11.2" fill="#64748B">Shared by comm_tp2_ce.cu &amp; comm_tp4_ce.cu via launch_bf16_add_inplace()</text>
+  </g>
+
+  <!-- BOTTOM: PANEL C (Cross-Rank Stateless 0 -> 1 -> 0 Swimlane Timeline) -->
+  <g id="panel-c-timeline">
+    <rect x="36" y="330" width="1528" height="592" rx="10" fill="#F8FAFC" stroke="#D97706" stroke-width="1.6"/>
+    <rect x="36" y="330" width="1528" height="34" rx="10" fill="#FFFBEB"/>
+    <rect x="36" y="352" width="1528" height="12" fill="#FFFBEB"/>
+    <text x="52" y="353" font-family="DejaVu Sans" font-size="14.5" font-weight="700" fill="#92400E">C. Cross-Rank Stateless 0 -&gt; 1 -&gt; 0 Stream-MemOp Timeline  (Single Slot s = idx % 3)</text>
+    <text x="1548" y="353" text-anchor="end" font-family="DejaVu Sans Mono" font-size="11.5" fill="#92400E">Time  ------&gt;</text>
+
+    <!-- Phase column headers -->
+    <rect x="262" y="376" width="214" height="26" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.1"/>
+    <text x="369" y="393" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#92400E">1. Acquire [W3]</text>
+
+    <rect x="488" y="376" width="320" height="26" rx="5" fill="#D1FAE5" stroke="#059669" stroke-width="1.1"/>
+    <text x="648" y="393" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#065F46">2. P2P DMA + Publish [S2]</text>
+
+    <rect x="822" y="376" width="322" height="26" rx="5" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.1"/>
+    <text x="983" y="393" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#5B21B6">3. HW Wait [W2] + Reduce</text>
+
+    <rect x="1156" y="376" width="214" height="26" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.1"/>
+    <text x="1263" y="393" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#92400E">4. Release [R3]</text>
+
+    <rect x="1384" y="376" width="164" height="26" rx="5" fill="#E2E8F0" stroke="#64748B" stroke-width="1.1"/>
+    <text x="1466" y="393" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#0F172A">Next Wrap (s)</text>
+
+    <!-- Vertical subtle phase guides -->
+    <line x1="482" y1="408" x2="482" y2="862" stroke="#E2E8F0" stroke-width="1.2" stroke-dasharray="4 4"/>
+    <line x1="815" y1="408" x2="815" y2="862" stroke="#E2E8F0" stroke-width="1.2" stroke-dasharray="4 4"/>
+    <line x1="1150" y1="408" x2="1150" y2="862" stroke="#E2E8F0" stroke-width="1.2" stroke-dasharray="4 4"/>
+    <line x1="1377" y1="408" x2="1377" y2="862" stroke="#E2E8F0" stroke-width="1.2" stroke-dasharray="4 4"/>
+
+    <!-- ==================== RANK 0 ==================== -->
+    <rect x="52" y="412" width="1496" height="196" rx="8" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.4"/>
+    <text x="64" y="432" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#1E3A8A">GPU RANK 0</text>
+
+    <!-- Lane R0.ce -->
+    <rect x="64" y="440" width="186" height="72" rx="7" fill="#ECFDF5" stroke="#059669" stroke-width="1.4"/>
+    <text x="76" y="464" font-family="DejaVu Sans" font-size="12.5" font-weight="700" fill="#065F46">R0 · ce_stream</text>
+    <text x="76" y="484" font-family="DejaVu Sans Mono" font-size="10.5" fill="#047857">Copy Engine (0 SM)</text>
+    <text x="76" y="502" font-family="DejaVu Sans Mono" font-size="10" fill="#64748B">batch_mem_op + DMA</text>
+    <rect x="262" y="444" width="1274" height="64" rx="6" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.1"/>
+
+    <!-- R0 W3 -->
+    <rect x="268" y="450" width="202" height="52" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="369" y="469" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" fill="#0F172A">WAIT R0.busy=0, R0.dma=0</text>
+    <text x="369" y="490" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.6" font-weight="700" fill="#B45309">WRITE R0.busy = 1</text>
+
+    <!-- R0 DMA -->
+    <rect x="492" y="450" width="166" height="52" rx="6" fill="#D1FAE5" stroke="#059669" stroke-width="1.6"/>
+    <text x="575" y="471" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#065F46">DMA Push</text>
+    <text x="575" y="491" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" fill="#047857">R0.dst -&gt; R1.slot[s]</text>
+
+    <!-- R0 S2 -->
+    <rect x="666" y="450" width="142" height="52" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="737" y="469" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" font-weight="700" fill="#059669">WRITE R1.recv=1</text>
+    <text x="737" y="490" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" font-weight="700" fill="#2563EB">WRITE R0.dma =1</text>
+
+    <!-- R0 W3 next wrap -->
+    <rect x="1390" y="450" width="140" height="52" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4" stroke-dasharray="4 2"/>
+    <text x="1460" y="471" text-anchor="middle" font-family="DejaVu Sans" font-size="11.5" font-weight="700" fill="#92400E">[W3] Unblocked</text>
+    <text x="1460" y="490" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#059669">R0.busy == 0</text>
+
+    <!-- Lane R0.comm -->
+    <rect x="64" y="524" width="186" height="72" rx="7" fill="#F5F3FF" stroke="#7C3AED" stroke-width="1.4"/>
+    <text x="76" y="548" font-family="DejaVu Sans" font-size="12.5" font-weight="700" fill="#5B21B6">R0 · comm / tail</text>
+    <text x="76" y="568" font-family="DejaVu Sans Mono" font-size="10.5" fill="#6D28D9">Comm GC / Compute</text>
+    <text x="76" y="586" font-family="DejaVu Sans Mono" font-size="10" fill="#64748B">Add + Reset flags</text>
+    <rect x="262" y="528" width="1274" height="64" rx="6" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.1"/>
+
+    <!-- R0 W2 -->
+    <rect x="826" y="534" width="166" height="52" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="909" y="553" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" font-weight="700" fill="#2563EB">WAIT R0.dma  == 1</text>
+    <text x="909" y="574" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" font-weight="700" fill="#059669">WAIT R0.recv == 1</text>
+
+    <!-- R0 Add -->
+    <rect x="1000" y="534" width="142" height="52" rx="6" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.6"/>
+    <text x="1071" y="555" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#5B21B6">BF16 Add</text>
+    <text x="1071" y="575" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#6D28D9">dst += R0.slot[s]</text>
+
+    <!-- R0 R3 -->
+    <rect x="1160" y="534" width="206" height="52" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="1263" y="553" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#0F172A">WRITE R0.dma=0, R0.recv=0</text>
+    <text x="1263" y="574" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" font-weight="700" fill="#059669">WRITE R1.busy = 0</text>
+
+    <!-- ==================== CENTER PCIE 5.0 BUS ==================== -->
+    <rect x="52" y="618" width="1496" height="36" rx="6" fill="#ECFDF5" stroke="#059669" stroke-width="1.5" stroke-dasharray="6 3"/>
+    <text x="486" y="641" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.5" font-weight="700" fill="#065F46">Bidirectional P2P Over PCIe Gen5 x16</text>
+    <text x="1096" y="641" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.5" font-weight="700" fill="#065F46">~53.5 GB/s Copy Engine DMA + Hardware Stream-MemOp Writes</text>
+
+    <!-- ==================== RANK 1 ==================== -->
+    <rect x="52" y="664" width="1496" height="196" rx="8" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.4"/>
+    <text x="64" y="684" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#5B21B6">GPU RANK 1  (Symmetric Mirror)</text>
+
+    <!-- Lane R1.comm -->
+    <rect x="64" y="692" width="186" height="72" rx="7" fill="#F5F3FF" stroke="#7C3AED" stroke-width="1.4"/>
+    <text x="76" y="716" font-family="DejaVu Sans" font-size="12.5" font-weight="700" fill="#5B21B6">R1 · comm / tail</text>
+    <text x="76" y="736" font-family="DejaVu Sans Mono" font-size="10.5" fill="#6D28D9">Comm GC / Compute</text>
+    <text x="76" y="754" font-family="DejaVu Sans Mono" font-size="10" fill="#64748B">Add + Reset flags</text>
+    <rect x="262" y="696" width="1274" height="64" rx="6" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.1"/>
+
+    <!-- R1 W2 -->
+    <rect x="826" y="702" width="166" height="52" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="909" y="721" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" font-weight="700" fill="#059669">WAIT R1.recv == 1</text>
+    <text x="909" y="742" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" font-weight="700" fill="#2563EB">WAIT R1.dma  == 1</text>
+
+    <!-- R1 Add -->
+    <rect x="1000" y="702" width="142" height="52" rx="6" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.6"/>
+    <text x="1071" y="723" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#5B21B6">BF16 Add</text>
+    <text x="1071" y="743" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#6D28D9">dst += R1.slot[s]</text>
+
+    <!-- R1 R3 -->
+    <rect x="1160" y="702" width="206" height="52" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="1263" y="721" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#0F172A">WRITE R1.dma=0, R1.recv=0</text>
+    <text x="1263" y="742" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" font-weight="700" fill="#059669">WRITE R0.busy = 0</text>
+
+    <!-- Lane R1.ce -->
+    <rect x="64" y="776" width="186" height="72" rx="7" fill="#ECFDF5" stroke="#059669" stroke-width="1.4"/>
+    <text x="76" y="800" font-family="DejaVu Sans" font-size="12.5" font-weight="700" fill="#065F46">R1 · ce_stream</text>
+    <text x="76" y="820" font-family="DejaVu Sans Mono" font-size="10.5" fill="#047857">Copy Engine (0 SM)</text>
+    <text x="76" y="838" font-family="DejaVu Sans Mono" font-size="10" fill="#64748B">batch_mem_op + DMA</text>
+    <rect x="262" y="780" width="1274" height="64" rx="6" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.1"/>
+
+    <!-- R1 W3 -->
+    <rect x="268" y="786" width="202" height="52" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="369" y="805" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" fill="#0F172A">WAIT R1.busy=0, R1.dma=0</text>
+    <text x="369" y="826" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.6" font-weight="700" fill="#B45309">WRITE R1.busy = 1</text>
+
+    <!-- R1 DMA -->
+    <rect x="492" y="786" width="166" height="52" rx="6" fill="#D1FAE5" stroke="#059669" stroke-width="1.6"/>
+    <text x="575" y="807" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#065F46">DMA Push</text>
+    <text x="575" y="827" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" fill="#047857">R1.dst -&gt; R0.slot[s]</text>
+
+    <!-- R1 S2 -->
+    <rect x="666" y="786" width="142" height="52" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="737" y="805" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" font-weight="700" fill="#059669">WRITE R0.recv=1</text>
+    <text x="737" y="826" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.4" font-weight="700" fill="#2563EB">WRITE R1.dma =1</text>
+
+    <!-- R1 W3 next wrap -->
+    <rect x="1390" y="786" width="140" height="52" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4" stroke-dasharray="4 2"/>
+    <text x="1460" y="807" text-anchor="middle" font-family="DejaVu Sans" font-size="11.5" font-weight="700" fill="#92400E">[W3] Unblocked</text>
+    <text x="1460" y="826" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#059669">R1.busy == 0</text>
+
+    <!-- ==================== ARROWS (Zero box collisions!) ==================== -->
+    <!-- Local dma_done=1: R0.S2 -> R0.W2 (blue) -->
+    <path d="M 808 486 L 860 486 L 860 531" fill="none" stroke="#2563EB" stroke-width="2" marker-end="url(#arrowBlue)"/>
+    <!-- Local dma_done=1: R1.S2 -> R1.W2 (blue) -->
+    <path d="M 808 822 L 860 822 L 860 757" fill="none" stroke="#2563EB" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+    <!-- Cross-rank DMA + recv_ready=1: R0.S2 -> PCIe -> R1.W2 (emerald) -->
+    <path d="M 730 502 L 730 718 L 822 718" fill="none" stroke="#059669" stroke-width="2.2" marker-end="url(#arrowEmerald)"/>
+    <!-- Cross-rank DMA + recv_ready=1: R1.S2 -> PCIe -> R0.W2 (emerald) -->
+    <path d="M 760 786 L 760 572 L 822 572" fill="none" stroke="#059669" stroke-width="2.2" marker-end="url(#arrowEmerald)"/>
+
+    <!-- Cross-rank release peer.slot_busy=0: R0.R3 -> PCIe -> R1.W3 next (emerald dashed) -->
+    <path d="M 1366 572 L 1378 572 L 1378 812 L 1386 812" fill="none" stroke="#059669" stroke-width="2" stroke-dasharray="5 2" marker-end="url(#arrowEmerald)"/>
+    <!-- Cross-rank release peer.slot_busy=0: R1.R3 -> PCIe -> R0.W3 next (emerald dashed) -->
+    <path d="M 1366 740 L 1408 740 L 1408 506" fill="none" stroke="#059669" stroke-width="2" stroke-dasharray="5 2" marker-end="url(#arrowEmerald)"/>
+
+    <!-- Bottom Flag Lifecycle & Invariant Bar -->
+    <rect x="52" y="872" width="1496" height="36" rx="6" fill="#ECFDF5" stroke="#059669" stroke-width="1.4"/>
+    <text x="68" y="895" font-family="DejaVu Sans" font-size="12" fill="#065F46"><tspan font-weight="700">Stateless Invariant:</tspan> (busy=0, dma=0, recv=0)  --[W3]--&gt;  busy=1  --[S2]--&gt;  dma=1 &amp; peer.recv=1  --[R3]--&gt;  <tspan font-weight="700">(0, 0, 0)</tspan>  ·  0 SM spin  ·  Unlimited chunks  ·  CUDA Graph safe</text>
+  </g>
+</svg>

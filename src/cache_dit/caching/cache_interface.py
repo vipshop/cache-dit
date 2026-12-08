@@ -498,6 +498,11 @@ def _enable_cache_impl(
             quantized_component = quantize(component, quantize_config=config)
             setattr(pipe, name, quantized_component)
 
+  if getattr(parallelism_config, "tp_overlap", False):
+    from ..distributed.tp_overlap import enable_tp_overlap
+
+    enable_tp_overlap(transformers)
+
   return pipe_or_adapter
 
 

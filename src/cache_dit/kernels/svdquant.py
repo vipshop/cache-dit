@@ -964,13 +964,11 @@ def _svdq_quantize_w8a8(
   rows, channels = input.shape
   rows_pad = _w8a8_padded_rows(rows)
   rank = 0 if lora_down is None else lora_down.shape[0]
-  padded = input.contiguous()
-  if rows_pad != rows:
-    padded = torch.nn.functional.pad(padded, (0, 0, 0, rows_pad - rows))
   output = torch.empty((rows_pad, channels), dtype=torch.float8_e4m3fn, device=input.device)
   ascales = torch.empty(rows_pad, dtype=torch.float32, device=input.device)
   lora_act = torch.empty((rows_pad, rank), dtype=torch.bfloat16, device=input.device)
-  _call_svdq_quantize_w8a8(padded, output, ascales, lora_down, lora_act if rank else None, smooth)
+  _call_svdq_quantize_w8a8(input.contiguous(), output, ascales, lora_down,
+                           lora_act if rank else None, smooth)
   return output, ascales, lora_act
 
 
@@ -1153,13 +1151,11 @@ def _svdq_quantize_w4a8(
   rows, channels = input.shape
   rows_pad = _w8a8_padded_rows(rows)
   rank = 0 if lora_down is None else lora_down.shape[0]
-  padded = input.contiguous()
-  if rows_pad != rows:
-    padded = torch.nn.functional.pad(padded, (0, 0, 0, rows_pad - rows))
   output = torch.empty((rows_pad, channels), dtype=torch.float8_e4m3fn, device=input.device)
   ascales = torch.empty(rows_pad, dtype=torch.float32, device=input.device)
   lora_act = torch.empty((rows_pad, rank), dtype=torch.bfloat16, device=input.device)
-  _call_svdq_quantize_w4a8(padded, output, ascales, lora_down, lora_act if rank else None, smooth)
+  _call_svdq_quantize_w4a8(input.contiguous(), output, ascales, lora_down,
+                           lora_act if rank else None, smooth)
   return output, ascales, lora_act
 
 

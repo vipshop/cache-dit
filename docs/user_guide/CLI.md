@@ -292,6 +292,7 @@ requires Ulysses > 1:
 | `vae` | Add the VAE to the parallel modules | Boolean; default False |
 | `text` | Add the primary text encoder (TE-P) | Boolean; default False |
 | `controlnet` | Add ControlNet | Boolean; default False |
+| `tp_overlap` | SM120 rowwise GEMM + PCIe AllReduce overlap | Boolean; default False (`tp=2` or `tp=4`, native FP8 / `svdq_fp8_*` / BF16 `RowwiseParallel`; supports Ray; incompatible with `bitsandbytes_4bit`) |
 | `ulysses_anything` | Uneven Ulysses split (UAA) | Boolean; default False |
 | `ulysses_async` | Async Ulysses QKV overlap (model-specific; incompatible with `ulysses_head_chunk`) | Boolean; default False |
 | `ulysses_head_chunk` | Generalize Async Ulysses with Head Chunk (FFPA recommended; no per-model async patch) | Boolean; default False |

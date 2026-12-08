@@ -220,6 +220,27 @@ class NVFP4Linear(nn.Module):
     out = out[:, :self.out_features]
     return out.reshape(*leading_shape, self.out_features)
 
+  def quantize_input(
+    self,
+    x: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize the local activation with the layer's K alignment.
+
+    :param x: BF16 activation ``[..., in_features]`` on CUDA.
+    :returns: ``(qx, sx, gx)`` quantized activation and two-level scales.
+    """
+
+    if x.dtype != torch.bfloat16:
+      raise ValueError(f"NVFP4Linear expects bfloat16 activations, got {x.dtype}.")
+    if (self.qweight.dtype != torch.float4_e2m1fn_x2 or self.wscales.dtype != torch.float8_e4m3fn
+        or self.wglobal_scales.dtype != torch.float32):
+      raise RuntimeError("NVFP4Linear buffers were cast after quantization; do not call "
+                         "`.to(dtype)` on a quantized module.")
+    flat = x.reshape(-1, self.in_features)
+    if self.quantized_in_features != self.in_features:
+      flat = F.pad(flat, (0, self.quantized_in_features - self.in_features))
+    return fp4_quantize(flat)
+
   def forward(self, x: torch.Tensor, activation: str | None = None) -> torch.Tensor:
     """Dynamically quantize activations and run the two-level NVFP4 GEMM.
 
@@ -232,18 +253,8 @@ class NVFP4Linear(nn.Module):
     :returns: BF16 output ``[..., out_features]``.
     """
 
-    if x.dtype != torch.bfloat16:
-      raise ValueError(f"NVFP4Linear expects bfloat16 activations, got {x.dtype}.")
-    if (self.qweight.dtype != torch.float4_e2m1fn_x2 or self.wscales.dtype != torch.float8_e4m3fn
-        or self.wglobal_scales.dtype != torch.float32):
-      raise RuntimeError("NVFP4Linear buffers were cast after quantization; do not call "
-                         "`.to(dtype)` on a quantized module.")
-    leading_shape = x.shape[:-1]
-    flat = x.reshape(-1, self.in_features)
-    if self.quantized_in_features != self.in_features:
-      flat = F.pad(flat, (0, self.quantized_in_features - self.in_features))
-    qx, sx, gx = fp4_quantize(flat)
-    return self.forward_quant(qx, sx, gx, leading_shape, activation=activation)
+    qx, sx, gx = self.quantize_input(x)
+    return self.forward_quant(qx, sx, gx, x.shape[:-1], activation=activation)
 
   def dequantize_weight(self) -> torch.Tensor:
     """Reconstruct the dense weight for diagnostics.

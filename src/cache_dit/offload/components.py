@@ -560,8 +560,8 @@ def maybe_adaln_host_residency(
       "the transformer stays resident (transformer quantization or `--parallel-config tp=N`).")
   if getattr(args, "compile", False) and online:
     logger.info(
-      "Compiling the repeated blocks with the AdaLN plans on the device: keying a plan is "
-      "a per-block graph break, so each block compiles around it.")
+      "Compiling the repeated blocks with the AdaLN plans on the device: packed plans are "
+      "looked up through a custom op so all repeated blocks share one compiled graph.")
   elif getattr(args, "compile", False) and not keep_transformer_resident:
     # The device move happens inside the layerwise hooks, which are `torch.compiler.disable`d, so
     # each streamed block shows up as a graph break instead of an error: the compiled region is

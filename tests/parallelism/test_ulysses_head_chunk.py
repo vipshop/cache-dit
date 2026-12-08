@@ -240,7 +240,7 @@ def test_auto_grouping_only_chunks_the_measured_paying_back_shapes(monkeypatch):
   properties = SimpleNamespace(multi_processor_count=110, name="NVIDIA RTX PRO 5000")
   monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: properties)
   common = dict(num_local_heads=6, seq_local=1152, world_size=4, device=torch.device("cpu"))
-  ffpa_name = ffpa_backend._make_ffpa_forward_op(SimpleNamespace(), True).__name__
+  ffpa_name = ffpa_backend._make_ffpa_forward_op(True).__name__
   native_name = "_native_attention_forward_op"
   assert ffpa_name == _FFPA_FORWARD_OP_NAME
 
@@ -407,7 +407,7 @@ def test_ulysses_head_chunk_rejects_cuda_graph_capture(monkeypatch):
 
 
 def test_ffpa_forward_op_has_no_special_head_group_capability():
-  forward_op = ffpa_backend._make_ffpa_forward_op(SimpleNamespace(), True)
+  forward_op = ffpa_backend._make_ffpa_forward_op(True)
   assert not hasattr(forward_op, "_a2a_head_group_op")
 
 

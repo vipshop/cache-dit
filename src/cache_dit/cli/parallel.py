@@ -43,6 +43,7 @@ def _resolve_cli_parallelism(args) -> None:
   args.ring_no_convert_to_fp32 = not fields.get("ring_convert_to_fp32", True)
   args.parallel_degrees = {axis: fields.get(axis, 1) for axis in ("ulysses", "ring", "tp")}
   args.local_weight_shards = bool(fields.get("local_weight_shards", False))
+  args.tp_overlap = bool(fields.get("tp_overlap", False))
   degrees = args.parallel_degrees
   product = degrees["ulysses"] * degrees["ring"] * degrees["tp"]
   if args.local_weight_shards and not (degrees["tp"] > 1 or
@@ -51,6 +52,9 @@ def _resolve_cli_parallelism(args) -> None:
   if args.local_weight_shards and getattr(args, "executor", None) == "ray":
     raise ValueError("--parallel-config local_weight_shards=true is not supported by the Ray "
                      "serve executor; use --launcher ray or a local launcher.")
+  if args.tp_overlap and degrees["tp"] not in (2, 4):
+    raise ValueError(
+      f"--parallel-config tp_overlap=true requires tp=2 or tp=4, got tp={degrees['tp']}.")
   if args.parallel_type is not None:
     # torchrun exports WORLD_SIZE; fail here rather than after the model has been loaded. Without it
     # (plain `python`), the world size is checked where the groups are built.

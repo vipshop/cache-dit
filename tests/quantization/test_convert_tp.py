@@ -38,8 +38,14 @@ def test_convert_rejects_context_parallel(tmp_path: Path) -> None:
     _get_args(_argv(tmp_path, "--parallel-config", "ulysses=2"))
 
 
-@pytest.mark.parametrize(
-  "extra", ["uaa=true", "uaqkv=true", "rotate=allgather", "ring_convert_to_fp32=true", "vae=true"])
+@pytest.mark.parametrize("extra", [
+  "uaa=true",
+  "uaqkv=true",
+  "rotate=allgather",
+  "ring_convert_to_fp32=true",
+  "vae=true",
+  "tp_overlap=true",
+])
 def test_convert_rejects_runtime_only_parallel_keys(tmp_path: Path, extra: str) -> None:
   with pytest.raises(SystemExit):
     _get_args(_argv(tmp_path, "--parallel-config", f"tp=2,{extra}"))
@@ -258,3 +264,137 @@ def test_tp_checkpoint_rejects_degree_mismatch(tmp_path: Path) -> None:
   (checkpoint / "quant_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
   with pytest.raises(ValueError, match="converted for tp=2"):
     load_quantized_pipeline_components(checkpoint, tp_size=4)
+
+
+def test_native_shard_dequantize_nvfp4_and_fused_mlp_skip(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Cover padded bias crop in dequantize_native_weights, NVFP4ShardLinear, and fused-MLP skip."""
+  from types import SimpleNamespace
+
+  import torch.distributed as dist
+  import torch.distributed.tensor as dtensor_mod
+
+  from cache_dit.kernels.fp8 import fp8_quantize_torch
+  from cache_dit.quantization.fp4 import linear as fp4_linear_mod
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.passes import apply_fused_mlp_passes as apply_fp4_passes
+  from cache_dit.quantization.fp8.dtensor import QW8A8ShardLinear
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+  from cache_dit.quantization.fp8.passes import apply_fused_mlp_passes as apply_fp8_passes
+  from cache_dit.quantization.native_shard import (
+    NVFP4ShardLinear,
+    dequantize_native_weights,
+    requantize_native_shards,
+  )
+  from cache_dit.quantization.shard import TpShardLinearMixin
+
+  # 1. dequantize_native_weights crops padded bias channels back to out_features.
+  fp8_layer = QW8A8Linear(256, 17, "per_row", bias=True)
+  w = torch.zeros(fp8_layer.qweight.shape, dtype=torch.bfloat16)
+  w[:17, :256] = 1
+  fp8_layer.qweight, fp8_layer.wscales = fp8_quantize_torch(w, mode="per_row", is_weight=True)
+  fp8_layer.bias.data.fill_(-123)
+  fp8_layer.bias.data[:17].copy_(torch.arange(17, dtype=torch.bfloat16) + 8)
+  fp8_seq = torch.nn.Sequential(fp8_layer)
+  assert dequantize_native_weights(fp8_seq) == 1
+  torch.testing.assert_close(fp8_seq[0].bias,
+                             torch.arange(17, dtype=torch.bfloat16) + 8,
+                             rtol=0,
+                             atol=0)
+
+  # 2. requantize_native_shards builds NVFP4ShardLinear for tp>1 and plain NVFP4Linear for tp==1.
+  group = object()
+  mesh2 = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 1, get_group=lambda: group)
+  mesh1 = SimpleNamespace(size=lambda: 1, get_local_rank=lambda: 0, get_group=lambda: group)
+
+  class _FakeDTensor:
+
+    def __init__(self, tensor: torch.Tensor, mesh: object, dim: int) -> None:
+      self._t = tensor
+      self.device_mesh = mesh
+      self.placements = (SimpleNamespace(is_shard=lambda d=None: d is None or d == dim,
+                                         is_replicate=lambda: False), )
+      self.dtype = tensor.dtype
+
+    def to_local(self) -> torch.Tensor:
+      return self._t
+
+  def _fake_from_linear(cls: type[NVFP4Linear], linear: torch.nn.Linear) -> NVFP4Linear:
+    mod = cls(linear.in_features, linear.out_features, bias=linear.bias is not None)
+    if linear.bias is not None:
+      mod.bias.data.fill_(-999)
+      mod.bias.data[:linear.out_features].copy_(linear.bias.detach())
+    return mod
+
+  row_dense = torch.nn.Linear(12, 5, bias=True, dtype=torch.bfloat16)
+  row_dense._parameters["weight"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.ones(5, 6, dtype=torch.bfloat16), mesh2, 1)
+  row_dense._parameters["bias"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.arange(5, dtype=torch.bfloat16) + 1, mesh2, 1)
+  col_dense = torch.nn.Linear(8, 10, bias=False, dtype=torch.bfloat16)
+  col_dense._parameters["weight"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.ones(5, 8, dtype=torch.bfloat16), mesh2, 0)
+  tp1_dense = torch.nn.Linear(8, 5, bias=False, dtype=torch.bfloat16)
+  tp1_dense._parameters["weight"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.ones(5, 8, dtype=torch.bfloat16), mesh1, 1)
+  model = torch.nn.Module()
+  for name, sub in (("row", row_dense), ("col", col_dense), ("tp1", tp1_dense)):
+    sub._cache_dit_native_kind = "fp4"
+    model.add_module(name, sub)
+  model._tp_layer_style_flags = {"col": (False, True)}
+
+  monkeypatch.setattr(dtensor_mod, "DTensor", _FakeDTensor)
+  monkeypatch.setattr(NVFP4Linear, "from_linear", classmethod(_fake_from_linear))
+  assert requantize_native_shards(model) == 3
+  assert isinstance(model.row, NVFP4ShardLinear) and isinstance(model.col, NVFP4ShardLinear)
+  assert isinstance(model.tp1, NVFP4Linear) and not isinstance(model.tp1, TpShardLinearMixin)
+
+  orig_bias = model.row.bias
+  monkeypatch.setattr(fp4_linear_mod, "fp4_quantize", lambda flat:
+                      (flat, torch.ones(1), torch.ones(flat.shape[0])))
+
+  def _fake_fp4_gemm(qx: torch.Tensor, qweight: torch.Tensor, *_a, bias=None, **_kw):
+    assert bias is None and model.row.bias is orig_bias
+    out = torch.zeros(qx.shape[0], qweight.shape[0], dtype=torch.bfloat16)
+    out[:, :5] = qx[:, :6].sum(dim=-1, keepdim=True)
+    return out
+
+  monkeypatch.setattr(fp4_linear_mod, "fp4_gemm", _fake_fp4_gemm)
+  monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: t.mul_(2))
+  x_full = torch.cat([
+    torch.ones(2, 3, 6, dtype=torch.bfloat16),
+    torch.full((2, 3, 6), 2.0, dtype=torch.bfloat16),
+  ],
+                     dim=-1)
+  expected = torch.full((2, 3, 5), 24.0, dtype=torch.bfloat16) + orig_bias[:5]
+  torch.testing.assert_close(model.row(x_full), expected, rtol=0, atol=0)
+
+  monkeypatch.setattr(
+    fp4_linear_mod,
+    "fp4_gemm",
+    lambda qx, qw, *_a, **_kw: torch.full((qx.shape[0], qw.shape[0]), 3.0, dtype=torch.bfloat16),
+  )
+  monkeypatch.setattr(
+    dist,
+    "all_gather",
+    lambda parts, t, group=None: [buf.copy_(t + idx) for idx, buf in enumerate(parts)],
+  )
+  col_out = model.col(torch.ones(2, 8, dtype=torch.bfloat16))
+  assert col_out.shape == (2, 10) and col_out[0, 0] == 3.0 and col_out[0, 5] == 4.0
+
+  # 3. Fused MLP passes skip TP shard subclasses (both FP8 and NVFP4).
+  class GELU(torch.nn.Module):
+
+    def __init__(self, proj: torch.nn.Module) -> None:
+      super().__init__()
+      self.proj, self.approximate = proj, "none"
+
+  class FeedForward(torch.nn.Module):
+
+    def __init__(self, fc1: torch.nn.Module, fc2: torch.nn.Module) -> None:
+      super().__init__()
+      self.net = torch.nn.ModuleList([GELU(fc1), torch.nn.Dropout(0.0), fc2])
+
+  fp8_ff = FeedForward(QW8A8ShardLinear(16, 32, bias=False), QW8A8ShardLinear(32, 16, bias=False))
+  fp4_ff = FeedForward(NVFP4ShardLinear(16, 32, bias=False), NVFP4ShardLinear(32, 16, bias=False))
+  assert apply_fp8_passes(fp8_ff) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert apply_fp4_passes(fp4_ff) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}

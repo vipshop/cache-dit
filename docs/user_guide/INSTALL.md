@@ -51,7 +51,8 @@ CACHE_DIT_BUILD_CUDA=1 MAX_JOBS=32 pip install -e ".[core]" --no-build-isolation
 
 `CACHE_DIT_BUILD_CUDA=1` is the only CUDA build switch, and it builds the single
 `cache_dit._C_ops` extension, which links every operator family into one module: the
-SVDQuant W4A4 kernels, the cache-dit FP8 quantize/GEMM kernels, the SM120 NVFP4 quantize
+SVDQuant W4A4 kernels, the cache-dit FP8 quantize/GEMM kernels, the SM120 TP-overlap
+operators (compiled when `120a` is targeted, via vendored FlashInfer PCIe IPC), the SM120 NVFP4 quantize
 and CuTe GEMM kernels, the communication operators used by FP8 Ulysses, the attention-state
 merge operator used by Ring Attention, and the model-specific fused operators. There is no
 per-family switch. Because SVDQuant is part of the same module, the spdlog and CUTLASS

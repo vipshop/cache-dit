@@ -36,6 +36,16 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
+from ...kernels import overlap as overlap_ops
+from ...kernels import svdq_gemm_w8a8
+from ...utils import check_quantized
+from ..shard import (
+  TpShardLinearMixin,
+  finalize_non_rowwise_output,
+  localize_linear,
+  prepare_non_rowwise_input,
+  slice_rowwise_input,
+)
 from .wNa4 import SVDQW4A4Linear
 
 if TYPE_CHECKING:
@@ -228,7 +238,94 @@ class SVDQW4A4ShardLinear(SVDQW4A4Linear):
       f"got {self._tp_spec.placement}.")
 
 
+# Imported after SVDQShardSpec/SVDQW4A4ShardLinear because wNa8 -> quantizer imports SVDQShardSpec.
+from .wNa8 import SVDQW8A8Linear, _quantize_svdq_w8a8
+
+
+class SVDQW8A8ShardLinear(SVDQW8A8Linear, TpShardLinearMixin):
+  """TP local-shard ``SVDQW8A8Linear`` with explicit collectives and optional SM120 overlap."""
+
+  def tp_overlap_spec(self) -> tuple[int, int, str] | None:
+    if not self._cache_dit_tp_spec.is_rowwise:
+      return None
+    return (self.quantized_out_features, self.quantized_in_features, "svdq_w8a8")
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    spec = self._cache_dit_tp_spec
+    if not spec.is_rowwise:
+      local_x = prepare_non_rowwise_input(x, spec)
+      out = super().forward(local_x)
+      return finalize_non_rowwise_output(out, spec)
+
+    local_x = slice_rowwise_input(x, spec)
+    rows = local_x.numel() // local_x.shape[-1]
+    if rows == 0:
+      return local_x.new_empty((*local_x.shape[:-1], self.out_features))
+    qact, ascales, lora_act = self._quantize_input(local_x)
+    lora_up = self.proj_up if self.rank else None
+    plan = self._active_overlap_plan(qact.size(0))
+    if plan is None:
+      out = svdq_gemm_w8a8(qact,
+                           self.qweight,
+                           ascales,
+                           self.wscales,
+                           lora_act_in=lora_act,
+                           lora_up=lora_up,
+                           bias=None)
+      # Reduce the full padded buffer (matching QW8A8ShardLinear) to avoid mutating a
+      # slice view, which triggers AOTAutograd slice_scatter and alters downstream fusion.
+      dist.all_reduce(out, op=dist.ReduceOp.SUM, group=spec.group)
+    else:
+      out = overlap_ops.overlap_svdq_w8a8_gemm_allreduce(qact, self.qweight, ascales, self.wscales,
+                                                         lora_act, lora_up, plan, rows)
+    out = out[:rows, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
+    return out if self.bias is None else out + self.bias[:self.out_features]
+
+
+def quantize_svdq_w8a8_module(
+  module: torch.nn.Module,
+  quantize_config,
+  *,
+  precision: str,
+) -> torch.nn.Module:
+  """Quantize plain or TP-sharded BF16 linears in ``module`` into SVDQ W8A8 modules."""
+  from .wNaN import _quantize_svdq_wNaN
+
+  if (quantize_config.serialize_to is not None and isinstance(module, torch.nn.Module)
+      and not check_quantized(module)):
+    from torch.distributed.tensor import DTensor
+
+    from .ptq import SVDQPTQContext, _get_named_submodule
+
+    context = SVDQPTQContext.from_config(module, quantize_config)
+    if any(
+        isinstance(weight := _get_named_submodule(module, name).weight, DTensor)
+        and weight.device_mesh.size() > 1 for name in context.candidate_layer_names):
+      raise NotImplementedError(f"SVDQ-{precision.upper()} checkpoint serialization does not "
+                                "support DTensor/TP layers.")
+
+  style_flags = getattr(module, "_tp_layer_style_flags", {})
+  id_to_name = ({
+    id(sub): name
+    for name, sub in module.named_modules()
+  } if style_flags and isinstance(module, torch.nn.Module) else {})
+
+  def _quantize_linear(linear: torch.nn.Linear, act_span=None, **kw) -> SVDQW8A8Linear:
+    source, spec = localize_linear(linear, style_flags, id_to_name.get(id(linear), ""))
+    if act_span is not None and spec is not None and spec.is_rowwise:
+      act_span = slice_rowwise_input(act_span, spec)
+    linear_cls = SVDQW8A8ShardLinear if spec is not None else SVDQW8A8Linear
+    packed = _quantize_svdq_w8a8(source, act_span, linear_cls=linear_cls, **kw)
+    if spec is not None:
+      packed._init_tp_shard(spec)
+    return packed
+
+  return _quantize_svdq_wNaN(module, quantize_config, _quantize_linear, precision)
+
+
 __all__ = [
   "SVDQShardSpec",
   "SVDQW4A4ShardLinear",
+  "SVDQW8A8ShardLinear",
+  "quantize_svdq_w8a8_module",
 ]

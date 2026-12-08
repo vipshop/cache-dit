@@ -256,7 +256,7 @@ void quantize_w8a8(std::optional<torch::Tensor> input, std::optional<torch::Tens
                    std::optional<torch::Tensor> lora_act, std::optional<torch::Tensor> smooth) {
   TorchOpContext ctx;
   torch::Tensor scratch =
-    allocate_lora_scratch(input, lora_down, &::svdq::cute_kernels::quantize_w8a8_k_splits);
+    allocate_lora_scratch(output, lora_down, &::svdq::cute_kernels::quantize_w8a8_k_splits);
   ::svdq::cute_kernels::quantize_w8a8(
     get_tensor(input), get_tensor(output), get_tensor(ascales), get_tensor(lora_down),
     get_tensor(lora_act), get_tensor(smooth), scratch.defined() ? from_torch(scratch) : ::Tensor{});
@@ -267,7 +267,7 @@ void quantize_w4a8(std::optional<torch::Tensor> input, std::optional<torch::Tens
                    std::optional<torch::Tensor> lora_act, std::optional<torch::Tensor> smooth) {
   TorchOpContext ctx;
   torch::Tensor scratch =
-    allocate_lora_scratch(input, lora_down, &::svdq::cute_kernels::quantize_w8a8_k_splits);
+    allocate_lora_scratch(output, lora_down, &::svdq::cute_kernels::quantize_w8a8_k_splits);
   ::svdq::cute_kernels::quantize_w4a8(
     get_tensor(input), get_tensor(output), get_tensor(ascales), get_tensor(lora_down),
     get_tensor(lora_act), get_tensor(smooth), scratch.defined() ? from_torch(scratch) : ::Tensor{});

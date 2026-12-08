@@ -360,6 +360,7 @@ PARALLEL_PARAM_SPECS: Dict[str, Caster] = {
   "text": _as_bool,
   "controlnet": _as_bool,
   "local_weight_shards": _as_bool,
+  "tp_overlap": _as_bool,
   "ulysses_anything": _as_bool,
   "ulysses_async": _as_bool,
   "ulysses_head_chunk": _as_bool,

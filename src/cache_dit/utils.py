@@ -1,4 +1,5 @@
 import gc
+import os
 import time
 import torch
 import torch.distributed as dist
@@ -430,6 +431,9 @@ def get_rank_device():
   device_type = current_platform.device_type
   if dist.is_initialized():
     rank = dist.get_rank()
+    if (os.environ.get("RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES") == "1"
+        and device_type == "cuda" and available and torch.cuda.is_initialized()):
+      return rank, torch.device(device_type, current_platform.current_device())
     device = torch.device(device_type, rank % current_platform.device_count())
     return rank, device
   return 0, torch.device(device_type if available else "cpu")

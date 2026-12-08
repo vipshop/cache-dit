@@ -180,6 +180,18 @@ class SVDQW8A8Linear(nn.Module):
       weight = weight + self.proj_up[:n].float() @ self.proj_down[:, :k].float()
     return weight
 
+  def _quantize_input(
+    self,
+    x: torch.Tensor,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    flat = x.reshape(-1, x.shape[-1])
+    if flat.shape[1] != self.quantized_in_features:
+      flat = torch.nn.functional.pad(flat, (0, self.quantized_in_features - flat.shape[1]))
+    return svdq_quantize_w8a8(flat.contiguous(),
+                              self.smooth_factor,
+                              self.proj_down if self.rank else None,
+                              pad_rows=True)
+
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     """Run the fused producer + GEMM chain.
 
@@ -190,14 +202,7 @@ class SVDQW8A8Linear(nn.Module):
     rows = x.numel() // shape[-1]
     if rows == 0:
       return x.new_empty((*shape[:-1], self.out_features))
-    flat = x.reshape(rows, shape[-1])
-    if flat.shape[1] != self.quantized_in_features:
-      flat = torch.nn.functional.pad(flat, (0, self.quantized_in_features - flat.shape[1]))
-    flat = flat.contiguous()
-    qact, ascales, lora_act = svdq_quantize_w8a8(flat,
-                                                 self.smooth_factor,
-                                                 self.proj_down if self.rank else None,
-                                                 pad_rows=True)
+    qact, ascales, lora_act = self._quantize_input(x)
     out = svdq_gemm_w8a8(qact,
                          self.qweight,
                          ascales,
@@ -205,8 +210,7 @@ class SVDQW8A8Linear(nn.Module):
                          lora_act_in=lora_act if self.rank else None,
                          lora_up=self.proj_up if self.rank else None,
                          bias=self.bias)
-    out = out[:rows, :self.out_features]
-    return out.reshape(*shape[:-1], self.out_features)
+    return out[:rows, :self.out_features].reshape(*shape[:-1], self.out_features)
 
 
 def _quantize_svdq_w8a8(
@@ -219,6 +223,7 @@ def _quantize_svdq_w8a8(
   torch_dtype: torch.dtype | None = None,
   device: str | torch.device | None = None,
   calibrate_precision: str = "low",
+  linear_cls: type[SVDQW8A8Linear] = SVDQW8A8Linear,
 ) -> SVDQW8A8Linear:
   """Quantize a linear layer into SVDQ-FP8, with or without calibration data.
 
@@ -232,6 +237,7 @@ def _quantize_svdq_w8a8(
   :param torch_dtype: Dtype for the packed module's floating-point tensors.
   :param device: Target device for the packed module.
   :param calibrate_precision: Precision policy for the low-rank SVD.
+  :param linear_cls: Target runtime module class (defaults to ``SVDQW8A8Linear``).
   :returns: The packed `SVDQW8A8Linear`.
   """
   if not isinstance(linear, nn.Linear):
@@ -275,13 +281,13 @@ def _quantize_svdq_w8a8(
                                                output_dtype=torch.float32)
   else:
     raise ValueError(f"Unsupported SVDQ-FP8 smooth strategy: {smooth_strategy!r}.")
-  return SVDQW8A8Linear.from_linear(linear,
-                                    rank=rank,
-                                    smooth_factor=smooth,
-                                    alpha=alpha,
-                                    torch_dtype=torch_dtype,
-                                    device=device,
-                                    calibrate_precision=calibrate_precision)
+  return linear_cls.from_linear(linear,
+                                rank=rank,
+                                smooth_factor=smooth,
+                                alpha=alpha,
+                                torch_dtype=torch_dtype,
+                                device=device,
+                                calibrate_precision=calibrate_precision)
 
 
 FP4_EPS = 1e-12
@@ -511,14 +517,15 @@ def _quantize_svdq_w4a8(
 
 def _get_svdq_wNa8_quantizer(precision: str):
   """Return the module-level quantizer for an A8 manifest precision or alias."""
+  from .dtensor import quantize_svdq_w8a8_module
   from .wNaN import _quantize_svdq_wNaN
 
   quantizers = {
     # FP8 is the encoding alias; W8A8 is the weight/activation semantic name.
     "fp8":
-    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w8a8, precision="fp8"),
+    functools.partial(quantize_svdq_w8a8_module, precision="fp8"),
     "w8a8":
-    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w8a8, precision="w8a8"),
+    functools.partial(quantize_svdq_w8a8_module, precision="w8a8"),
     "w4a8":
     functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w4a8, precision="w4a8"),
   }

@@ -82,6 +82,33 @@ python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
 
 The native backend keeps the exact TorchAO granularity semantics: `float8_per_row` means per-token activations and per-output-channel weights (per-col of the mathematical `B`), `float8_per_tensor` uses one scale for the whole tensor, and `float8_per_block` uses activation blocks of `(1, 128)` and weight blocks of `(128, 128)` with a rescale after every 128 K elements. The low-level `fp8_gemm` accepts `use_native`; leave it enabled for the default CUTLASS path, or disable it to compare per-row/per-tensor against `torch._scaled_mm`.
 
+### SM120 rowwise TP overlap
+
+Online native FP8 (`backend="cache_dit"`, `QW8A8ShardLinear`), serialized native FP8 checkpoints, SVDQ W8A8 (`SVDQW8A8ShardLinear`, `svdq_fp8_*`), and unquantized BF16 `RowwiseParallel` layers support SM120 rowwise GEMM + PCIe AllReduce overlap. Rowwise TP splits K across ranks; each rank computes row segments of its local GEMM concurrently with PCIe AllReduce over a shared 4 MiB chunked symmetric-memory workspace, crops to the logical width, and adds bias once on the reduced BF16 output (`all_reduce(x @ W_r^T) + bias`).
+
+On the CLI or in `ParallelismConfig`, enable it with the boolean flag `tp_overlap=true` (`ParallelismConfig(tp_size=2|4, tp_overlap=True)`, including hybrid CP+TP):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate flux \
+  --model-path /PATH/TO/FLUX.1-dev \
+  --parallel-config 'tp=2,tp_overlap=true' \
+  --quantize-config 'float8_per_row,backend=cache_dit' \
+  --compile-config 'transformer'
+```
+
+`tp_overlap=True` fails fast with `RuntimeError` if any prerequisite is unmet: non-SM120 GPU, missing SM120a CUDA extension or PyTorch ordered custom-op effects, TP ranks without distinct peer-accessible local GPUs, `NCCL_P2P_DISABLE=1`, `NCCL_P2P_LEVEL=LOC`, or symmetric-memory IPC failure. It uses a shared per-group `PcieWorkspace` with lazy per-`M` plan caching (supporting multi-stream models, dynamic shapes, `torch.compile(fullgraph=True)`, and CUDA Graph capture). It works with `torchrun`, `--launcher auto/ray/local`, and Ray (`use_ray=True` / `cache-dit-serve`, keeping peer GPUs visible via `RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1` and releasing sessions on worker shutdown). Online `fp8_fused_mlp=True` is rejected under TP, and `bitsandbytes_4bit` (`bnb_4bit`) is rejected with `tp_overlap=true`.
+
+After the TP planner has sharded the model, low-level callers can also enter `tp_overlap_context` with the flattened row counts M used by inference. When `group` is omitted, the unique TP process group installed on the model's rowwise `QW8A8ShardLinear`, `SVDQW8A8ShardLinear`, or BF16 `RowwiseParallel` layers is inferred automatically (pass `group` explicitly only if the model spans multiple TP groups). All ranks enter before compilation or CUDA Graph capture and exit after the last replay; unprepared row counts fall back to the layer's normal whole GEMM and NCCL SUM.
+
+```python
+from cache_dit.distributed.tp_overlap import tp_overlap_context
+
+with tp_overlap_context(transformer, row_sizes=[1, 97]):
+    output = transformer(**model_inputs)
+```
+
+Before enabling `tp_overlap=true` on dual-socket hosts, verify with `nvidia-smi topo -m` that the TP group does not cross `SYS`/inter-socket links. Call `remove_parallelism_stats(transformer)` or `release_tp_overlap(pipe)` before `dist.destroy_process_group()`.
+
 ### Native FP8 Fused MLP
 
 The cache-dit FP8 backend can fuse supported FeedForward structures after online module replacement. Set `QuantizeConfig(fp8_fused_mlp=True)` or pass `--quantize-config fp8_fused_mlp=true` together with `backend=cache_dit`. The option is disabled by default and is rejected for TorchAO, SVDQ, and native NVFP4 configurations.

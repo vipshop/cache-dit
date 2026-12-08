@@ -102,6 +102,25 @@ def test_producer_matches_reference(rank):
     assert d is None
 
 
+@pytest.mark.parametrize("rank", RANKS)
+def test_producer_accepts_unaligned_input(rank):
+  m, k = 256, 512
+  storage = torch.empty(m * k + 1, device="cuda", dtype=torch.bfloat16)
+  x = storage[1:].view(m, k)
+  x.copy_(torch.randn(m, k, device="cuda", dtype=torch.bfloat16))
+  assert x.data_ptr() % 16 != 0
+  smooth = torch.rand(k, device="cuda", dtype=torch.bfloat16) + 0.5
+  down = torch.randn(rank, k, device="cuda", dtype=torch.bfloat16) if rank else None
+  expected = svdq_quantize_w8a8(x.clone(), smooth, down)
+  actual = svdq_quantize_w8a8(x, smooth, down)
+  assert torch.equal(actual[0].view(torch.uint8), expected[0].view(torch.uint8))
+  assert torch.equal(actual[1], expected[1])
+  if rank:
+    assert torch.equal(actual[2], expected[2])
+  else:
+    assert actual[2] is None and expected[2] is None
+
+
 def test_producer_handles_zero_rows_and_padding():
   m, k, rank = 130, 256, 32
   x = torch.zeros(m, k, device="cuda", dtype=torch.bfloat16)

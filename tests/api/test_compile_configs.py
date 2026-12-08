@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch._inductor import config as inductor_config
 
+from cache_dit.cli.compile import _transformer_compile_options
 from cache_dit.cli.compile import maybe_compile_vae
 from cache_dit.compile.utils import set_compile_configs
 from cache_dit.envs import ENV
@@ -26,6 +27,17 @@ def test_epilogue_prologue_fusion_controls(monkeypatch, env_enabled, override, e
   assert inductor_config.epilogue_fusion is expected
   assert inductor_config.prologue_fusion is expected
   assert inductor_config.epilogue_fusion_first is expected
+
+
+def test_transformer_compile_options_guard_deterministic_capability(monkeypatch) -> None:
+  args = SimpleNamespace(max_autotune=False, cuda_graph=False)
+  monkeypatch.setattr("cache_dit.cli.compile.inductor_config", SimpleNamespace(deterministic=False))
+  assert _transformer_compile_options(args) == {"deterministic": True}
+
+  monkeypatch.setattr("cache_dit.cli.compile.inductor_config", SimpleNamespace())
+  assert _transformer_compile_options(args) == {}
+  args.cuda_graph = True
+  assert _transformer_compile_options(args) == {"triton.cudagraphs": True}
 
 
 @pytest.mark.parametrize("configured_dynamic,expected_dynamic", [

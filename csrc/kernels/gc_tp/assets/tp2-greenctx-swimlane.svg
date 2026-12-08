@@ -1,0 +1,202 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="590" viewBox="0 0 1600 590">
+  <defs>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#DC2626"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1600" height="590" fill="#FFFFFF"/>
+
+  <!-- Header -->
+  <g id="header">
+    <text x="36" y="42" font-family="DejaVu Sans" font-size="23" font-weight="700" fill="#0F172A">TP2 Green-Context 3-Engine Execution Swimlane</text>
+    <text x="36" y="66" font-family="DejaVu Sans" font-size="13.5" fill="#475569">comm_tp2_ce.cu: ce_tp2_begin() -&gt; ce_tp2_submit_span() -&gt; ce_tp2_finish() · 3 Streams · 4 Reusable Events · CUDA Graph Safe</text>
+
+    <!-- Legend -->
+    <rect x="978" y="26" width="15" height="15" rx="3" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.4"/>
+    <text x="999" y="39" font-family="DejaVu Sans" font-size="12" fill="#334155">Compute GC</text>
+    <rect x="1100" y="26" width="15" height="15" rx="3" fill="#D1FAE5" stroke="#059669" stroke-width="1.4"/>
+    <text x="1121" y="39" font-family="DejaVu Sans" font-size="12" fill="#334155">CE DMA (0 SM)</text>
+    <rect x="1234" y="26" width="15" height="15" rx="3" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.4"/>
+    <text x="1255" y="39" font-family="DejaVu Sans" font-size="12" fill="#334155">Comm GC</text>
+    <rect x="1338" y="26" width="15" height="15" rx="3" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="1359" y="39" font-family="DejaVu Sans" font-size="12" fill="#334155">HW MemOp</text>
+    <line x1="1464" y1="34" x2="1494" y2="34" stroke="#DC2626" stroke-width="2" stroke-dasharray="4 2" marker-end="url(#arrowRed)"/>
+    <text x="1502" y="39" font-family="DejaVu Sans" font-size="12" fill="#334155">Event</text>
+    <line x1="36" y1="80" x2="1564" y2="80" stroke="#E2E8F0" stroke-width="1.2"/>
+  </g>
+
+  <!-- Main Swimlane Container -->
+  <g id="swimlane">
+    <rect x="36" y="94" width="1528" height="476" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="54" y="120" font-family="DejaVu Sans" font-size="14.5" font-weight="700" fill="#0F172A">4-Chunk Fork-Join Pipeline (c0 .. c3 across 3-Slot Ring)</text>
+
+    <!-- Caller stream bar -->
+    <rect x="54" y="136" width="224" height="42" rx="7" fill="#F1F5F9" stroke="#64748B" stroke-width="1.4"/>
+    <text x="68" y="155" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#0F172A">Caller Stream</text>
+    <text x="68" y="171" font-family="DejaVu Sans Mono" font-size="10.8" fill="#475569">PyTorch / CUDA Graph</text>
+    <line x1="290" y1="157" x2="1546" y2="157" stroke="#CBD5E1" stroke-width="1.6" stroke-dasharray="6 4"/>
+
+    <rect x="292" y="142" width="142" height="30" rx="6" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.4"/>
+    <text x="363" y="161" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#991B1B">rec entry_event</text>
+
+    <rect x="1320" y="142" width="224" height="30" rx="6" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.4"/>
+    <text x="1432" y="161" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#991B1B">wait ce_done + gemm_done</text>
+
+    <!-- LANE 1: Compute GC -->
+    <rect x="54" y="194" width="224" height="96" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6"/>
+    <text x="68" y="217" font-family="DejaVu Sans" font-size="13.5" font-weight="700" fill="#1E3A8A">1. Compute GC</text>
+    <text x="68" y="236" font-family="DejaVu Sans Mono" font-size="11.2" fill="#1E40AF">compute_stream</text>
+    <text x="68" y="257" font-family="DejaVu Sans" font-size="11.5" fill="#334155">184 SM (6000) / 104 SM (5000)</text>
+    <text x="68" y="276" font-family="DejaVu Sans" font-size="11" fill="#64748B">FP8 Wave-Cost · BF16 · SVDQ</text>
+
+    <rect x="290" y="200" width="1256" height="84" rx="6" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+
+    <rect x="336" y="213" width="112" height="58" rx="6" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.6"/>
+    <text x="392" y="237" text-anchor="middle" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#1E3A8A">GEMM c0</text>
+    <text x="392" y="257" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.8" fill="#1E40AF">small 1st</text>
+
+    <rect x="462" y="213" width="154" height="58" rx="6" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.6"/>
+    <text x="539" y="237" text-anchor="middle" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#1E3A8A">GEMM c1</text>
+    <text x="539" y="257" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.8" fill="#1E40AF">overlapped</text>
+
+    <rect x="630" y="213" width="174" height="58" rx="6" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.6"/>
+    <text x="717" y="237" text-anchor="middle" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#1E3A8A">GEMM c2</text>
+    <text x="717" y="257" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.8" fill="#1E40AF">overlapped</text>
+
+    <rect x="818" y="213" width="176" height="58" rx="6" fill="#DBEAFE" stroke="#2563EB" stroke-width="1.6"/>
+    <text x="906" y="237" text-anchor="middle" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#1E3A8A">GEMM c3 (last)</text>
+    <text x="906" y="257" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.5" fill="#1E40AF">rec gemm_done</text>
+
+    <rect x="1202" y="213" width="58" height="58" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.5"/>
+    <text x="1231" y="238" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.5" font-weight="700" fill="#92400E">W2</text>
+    <text x="1231" y="256" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10" fill="#92400E">slot 0</text>
+
+    <rect x="1266" y="213" width="144" height="58" rx="6" fill="#7C3AED" stroke="#5B21B6" stroke-width="1.6"/>
+    <text x="1338" y="236" text-anchor="middle" font-family="DejaVu Sans" font-size="12.5" font-weight="700" fill="#FFFFFF">Tail Add c3</text>
+    <text x="1338" y="256" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.8" fill="#EDE9FE">128 CTA (full BW)</text>
+
+    <rect x="1416" y="213" width="56" height="58" rx="6" fill="#FEF3C7" stroke="#D97706" stroke-width="1.5"/>
+    <text x="1444" y="238" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11.5" font-weight="700" fill="#92400E">R3</text>
+    <text x="1444" y="256" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10" fill="#92400E">reset</text>
+
+    <!-- LANE 2: Copy Engine -->
+    <rect x="54" y="306" width="224" height="96" rx="8" fill="#ECFDF5" stroke="#059669" stroke-width="1.6"/>
+    <text x="68" y="329" font-family="DejaVu Sans" font-size="13.5" font-weight="700" fill="#065F46">2. Copy Engine</text>
+    <text x="68" y="348" font-family="DejaVu Sans Mono" font-size="11.2" fill="#065F46">ce_stream (0 SM)</text>
+    <text x="68" y="369" font-family="DejaVu Sans Mono" font-size="11.2" font-weight="700" fill="#059669">~53.5 GB/s (97.6%)</text>
+    <text x="68" y="388" font-family="DejaVu Sans" font-size="11" fill="#64748B">cuMemcpyDtoDAsync_v2</text>
+
+    <rect x="290" y="312" width="1256" height="84" rx="6" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+
+    <!-- DMA c0 -->
+    <rect x="448" y="325" width="40" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="468" y="350" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">W3</text>
+    <text x="468" y="368" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="9.8" fill="#92400E">s=0</text>
+    <rect x="492" y="325" width="84" height="58" rx="5" fill="#D1FAE5" stroke="#059669" stroke-width="1.6"/>
+    <text x="534" y="350" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#065F46">DMA c0</text>
+    <text x="534" y="368" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#047857">-&gt;peer[0]</text>
+    <rect x="580" y="325" width="36" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="598" y="358" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">S2</text>
+
+    <!-- DMA c1 -->
+    <rect x="622" y="325" width="40" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="642" y="350" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">W3</text>
+    <text x="642" y="368" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="9.8" fill="#92400E">s=1</text>
+    <rect x="666" y="325" width="106" height="58" rx="5" fill="#D1FAE5" stroke="#059669" stroke-width="1.6"/>
+    <text x="719" y="350" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#065F46">DMA c1</text>
+    <text x="719" y="368" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#047857">-&gt;peer[1]</text>
+    <rect x="776" y="325" width="36" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="794" y="358" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">S2</text>
+
+    <!-- DMA c2 -->
+    <rect x="818" y="325" width="40" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="838" y="350" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">W3</text>
+    <text x="838" y="368" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="9.8" fill="#92400E">s=2</text>
+    <rect x="862" y="325" width="108" height="58" rx="5" fill="#D1FAE5" stroke="#059669" stroke-width="1.6"/>
+    <text x="916" y="350" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#065F46">DMA c2</text>
+    <text x="916" y="368" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#047857">-&gt;peer[2]</text>
+    <rect x="974" y="325" width="36" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="992" y="358" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">S2</text>
+
+    <!-- DMA c3 -->
+    <rect x="1016" y="325" width="40" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="1036" y="350" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">W3</text>
+    <text x="1036" y="368" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="9.8" fill="#92400E">s=0</text>
+    <rect x="1060" y="325" width="102" height="58" rx="5" fill="#D1FAE5" stroke="#059669" stroke-width="1.6"/>
+    <text x="1111" y="350" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#065F46">DMA c3</text>
+    <text x="1111" y="368" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#047857">wrap [0]</text>
+    <rect x="1166" y="325" width="36" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="1184" y="358" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">S2</text>
+
+    <rect x="1256" y="339" width="152" height="30" rx="6" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.4"/>
+    <text x="1332" y="358" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.8" font-weight="700" fill="#991B1B">rec ce_done_event</text>
+
+    <!-- LANE 3: Comm GC -->
+    <rect x="54" y="418" width="224" height="96" rx="8" fill="#F5F3FF" stroke="#7C3AED" stroke-width="1.6"/>
+    <text x="68" y="441" font-family="DejaVu Sans" font-size="13.5" font-weight="700" fill="#5B21B6">3. Comm GC</text>
+    <text x="68" y="460" font-family="DejaVu Sans Mono" font-size="11.2" fill="#5B21B6">comm_stream</text>
+    <text x="68" y="481" font-family="DejaVu Sans" font-size="11.5" fill="#334155">4 SM (8 CTA) / 6 SM (12 CTA)</text>
+    <text x="68" y="500" font-family="DejaVu Sans" font-size="11" fill="#64748B">Background chunks c0..c2</text>
+
+    <rect x="290" y="424" width="1256" height="84" rx="6" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.2"/>
+
+    <!-- Add c0 -->
+    <rect x="596" y="437" width="38" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="615" y="470" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">W2</text>
+    <rect x="638" y="437" width="84" height="58" rx="5" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.6"/>
+    <text x="680" y="462" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#5B21B6">Add c0</text>
+    <text x="680" y="480" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#6D28D9">8/12 CTA</text>
+    <rect x="726" y="437" width="38" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="745" y="470" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">R3</text>
+
+    <!-- Add c1 -->
+    <rect x="792" y="437" width="38" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="811" y="470" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">W2</text>
+    <rect x="834" y="437" width="84" height="58" rx="5" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.6"/>
+    <text x="876" y="462" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#5B21B6">Add c1</text>
+    <text x="876" y="480" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#6D28D9">8/12 CTA</text>
+    <rect x="922" y="437" width="38" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="941" y="470" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">R3</text>
+
+    <!-- Add c2 -->
+    <rect x="990" y="437" width="38" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="1009" y="470" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">W2</text>
+    <rect x="1032" y="437" width="84" height="58" rx="5" fill="#EDE9FE" stroke="#7C3AED" stroke-width="1.6"/>
+    <text x="1074" y="462" text-anchor="middle" font-family="DejaVu Sans" font-size="12" font-weight="700" fill="#5B21B6">Add c2</text>
+    <text x="1074" y="480" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.2" fill="#6D28D9">8/12 CTA</text>
+    <rect x="1120" y="437" width="38" height="58" rx="5" fill="#FEF3C7" stroke="#D97706" stroke-width="1.4"/>
+    <text x="1139" y="470" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="11" font-weight="700" fill="#92400E">R3</text>
+
+    <rect x="1166" y="451" width="168" height="30" rx="6" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.4"/>
+    <text x="1250" y="470" text-anchor="middle" font-family="DejaVu Sans Mono" font-size="10.6" font-weight="700" fill="#991B1B">rec comm_done_event</text>
+
+    <!-- Dependency Arrows -->
+    <path d="M 363 172 L 363 209" fill="none" stroke="#DC2626" stroke-width="1.8" stroke-dasharray="4 2" marker-end="url(#arrowRed)"/>
+    <path d="M 448 271 L 448 298 L 468 298 L 468 322" fill="none" stroke="#DC2626" stroke-width="1.7" stroke-dasharray="4 2" marker-end="url(#arrowRed)"/>
+    <path d="M 616 271 L 616 298 L 642 298 L 642 322" fill="none" stroke="#DC2626" stroke-width="1.7" stroke-dasharray="4 2" marker-end="url(#arrowRed)"/>
+    <path d="M 804 271 L 804 298 L 838 298 L 838 322" fill="none" stroke="#DC2626" stroke-width="1.7" stroke-dasharray="4 2" marker-end="url(#arrowRed)"/>
+    <path d="M 994 271 L 994 298 L 1036 298 L 1036 322" fill="none" stroke="#DC2626" stroke-width="1.7" stroke-dasharray="4 2" marker-end="url(#arrowRed)"/>
+
+    <!-- HW MemOp S2 -> W2 -->
+    <path d="M 598 383 L 598 410 L 615 410 L 615 434" fill="none" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+    <path d="M 794 383 L 794 410 L 811 410 L 811 434" fill="none" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+    <path d="M 992 383 L 992 410 L 1009 410 L 1009 434" fill="none" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+    <path d="M 1184 325 L 1184 296 L 1236 296 L 1236 274" fill="none" stroke="#D97706" stroke-width="1.8" marker-end="url(#arrowAmber)"/>
+
+    <!-- comm_done_event -> Compute GC (clean vertical corridor x=1216) -->
+    <path d="M 1216 451 L 1216 274" fill="none" stroke="#DC2626" stroke-width="1.8" stroke-dasharray="4 2" marker-end="url(#arrowRed)"/>
+
+    <!-- Exit Joins -> Caller -->
+    <path d="M 1408 354 L 1514 354 L 1514 176" fill="none" stroke="#DC2626" stroke-width="1.8" stroke-dasharray="4 2" marker-end="url(#arrowRed)"/>
+    <path d="M 1472 242 L 1492 242 L 1492 176" fill="none" stroke="#DC2626" stroke-width="1.8" stroke-dasharray="4 2" marker-end="url(#arrowRed)"/>
+
+    <!-- Bottom summary strip -->
+    <rect x="54" y="526" width="1492" height="32" rx="6" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.2"/>
+    <text x="70" y="547" font-family="DejaVu Sans" font-size="12" fill="#1E3A8A"><tspan font-weight="700">4 Events:</tspan> entry_event (fork) · gemm_done_event (GEMM-&gt;CE &amp; exit) · comm_done_event (Graph join) · ce_done_event (CE-&gt;Caller) · <tspan font-weight="700">Tail Add on Compute GC (128 CTA)</tspan></text>
+  </g>
+</svg>

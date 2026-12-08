@@ -131,6 +131,8 @@ def set_compile_configs(
       inductor_config.conv_1x1_as_mm = True
       inductor_config.coordinate_descent_tuning = True
       inductor_config.coordinate_descent_check_all_directions = True
+      if hasattr(inductor_config, "deterministic"):
+        inductor_config.deterministic = True
 
       # Enable epilogue and prologue fusion by default. The environment variable
       # can disable it globally, while an explicit keyword takes precedence.

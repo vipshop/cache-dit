@@ -8,6 +8,7 @@ mirroring ``SVDQW4A4ShardLinear``.
 
 import dataclasses
 import types
+from collections.abc import Callable
 from typing import Optional
 
 import torch
@@ -58,6 +59,36 @@ class ShardSpec:
     return self.mode == "replicate"
 
 
+class TpShardLinearMixin:
+  """Protocol mixin for TP-sharded quantized linear subclasses supporting SM120 overlap."""
+
+  _cache_dit_tp_spec: ShardSpec
+  _overlap_plan: int | dict[int, int] | None
+
+  def _init_tp_shard(self, spec: ShardSpec) -> None:
+    self._cache_dit_tp_spec = spec
+    self._overlap_plan = None
+
+  def tp_overlap_spec(self) -> tuple[int, int, str] | None:
+    """Return ``(Npad, Kpad, mode)`` if this shard supports SM120 rowwise overlap."""
+    return None
+
+  def is_tp_overlap_active(self) -> bool:
+    return self._overlap_plan is not None
+
+  def bind_tp_overlap(self, plan: int | dict[int, int]) -> Callable[[], None]:
+    self._overlap_plan = plan
+
+    def _detach() -> None:
+      self._overlap_plan = None
+
+    return _detach
+
+  def _active_overlap_plan(self, rows: int) -> int | None:
+    plan = self._overlap_plan
+    return plan.get(rows) if isinstance(plan, dict) else plan
+
+
 def spec_from_dtensor(
   weight: "torch.distributed.tensor.DTensor",
   full_in_features: int,
@@ -96,28 +127,45 @@ def _all_gather_last_dim(tensor: torch.Tensor, spec: ShardSpec) -> torch.Tensor:
   return torch.cat(parts, dim=-1)
 
 
-def _local_shard_forward(self, x: torch.Tensor) -> torch.Tensor:
+def slice_rowwise_input(x: torch.Tensor, spec: ShardSpec) -> torch.Tensor:
+  """Return the rank-local input slice for a rowwise TP shard."""
   from torch.distributed.tensor import DTensor
 
-  spec: ShardSpec = self._cache_dit_tp_spec
   local_x = x.to_local() if isinstance(x, DTensor) else x
+  if local_x.shape[-1] == spec.full_in_features:
+    chunk = (spec.full_in_features + spec.tp_size - 1) // spec.tp_size
+    return local_x[..., spec.tp_rank * chunk:(spec.tp_rank + 1) * chunk]
+  return local_x
 
+
+def prepare_non_rowwise_input(x: torch.Tensor, spec: ShardSpec) -> torch.Tensor:
+  """Unwrap DTensor and all-gather sharded activations for colwise/replicate shards."""
+  from torch.distributed.tensor import DTensor
+
+  local_x = x.to_local() if isinstance(x, DTensor) else x
+  if local_x.shape[-1] != spec.full_in_features:
+    return _all_gather_last_dim(local_x, spec)
+  return local_x
+
+
+def finalize_non_rowwise_output(out: torch.Tensor, spec: ShardSpec) -> torch.Tensor:
+  """All-gather colwise shard outputs when the TP style requests Replicate output."""
+  if spec.is_colwise and spec.output_replicate:
+    return _all_gather_last_dim(out, spec)
+  return out
+
+
+def _local_shard_forward(self, x: torch.Tensor) -> torch.Tensor:
+  spec: ShardSpec = self._cache_dit_tp_spec
   if spec.is_rowwise:
-    if spec.input_replicate or local_x.shape[-1] == spec.full_in_features:
-      chunk = spec.full_in_features // spec.tp_size
-      local_x = local_x[..., spec.tp_rank * chunk:(spec.tp_rank + 1) * chunk].contiguous()
+    local_x = slice_rowwise_input(x, spec).contiguous()
     out = F.linear(local_x, self.weight, None)
     dist.all_reduce(out, op=dist.ReduceOp.SUM, group=spec.group)
-    if self.bias is not None:
-      out = out + self.bias
-    return out
+    return out if self.bias is None else out + self.bias
 
-  if local_x.shape[-1] != spec.full_in_features:
-    local_x = _all_gather_last_dim(local_x, spec)
+  local_x = prepare_non_rowwise_input(x, spec)
   out = F.linear(local_x, self.weight, self.bias)
-  if spec.is_colwise and spec.output_replicate:
-    out = _all_gather_last_dim(out, spec)
-  return out
+  return finalize_non_rowwise_output(out, spec)
 
 
 def resolve_style_flags(style_flags: dict, name: str) -> tuple[bool, bool]:
@@ -185,6 +233,31 @@ def clear_tp_hooks(module: torch.nn.Module) -> None:
     hooks = getattr(module, attr, None)
     if isinstance(hooks, dict):
       hooks.clear()
+
+
+def localize_linear(
+  linear: torch.nn.Linear,
+  style_flags: dict[str, tuple[bool, bool]],
+  full_name: str,
+) -> tuple[torch.nn.Linear, ShardSpec | None]:
+  """Return a rank-local ``nn.Linear`` shell and its ``ShardSpec`` when ``linear`` is sharded."""
+  resolved = resolve_local_weight(linear)
+  if resolved is None:
+    return linear, None
+  local_weight, local_bias, spec = resolved
+  local = torch.nn.Linear(
+    local_weight.shape[1],
+    local_weight.shape[0],
+    bias=False,
+    device="meta",
+  )
+  local.weight = torch.nn.Parameter(local_weight, requires_grad=False)
+  if local_bias is not None:
+    local.bias = torch.nn.Parameter(local_bias, requires_grad=False)
+  if spec.tp_size <= 1:
+    return local, None
+  spec.input_replicate, spec.output_replicate = resolve_style_flags(style_flags, full_name)
+  return local, spec
 
 
 def install_sharded_linear(module: torch.nn.Module, spec: ShardSpec) -> None:

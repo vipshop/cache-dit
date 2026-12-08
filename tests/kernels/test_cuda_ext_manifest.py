@@ -1,6 +1,6 @@
 """Guard the single `cache_dit._C_ops` source list and arch policy in `setup.py`.
 
-`_required_cuda_sources()` is what actually gets compiled, and it is assembled from six
+`_required_cuda_sources()` is what actually gets compiled, and it is assembled from seven
 hand-maintained lists. A family list that is never consulted, an entry point that is dropped,
 or a kernel TU that no list mentions would all compile silently wrong: the extension would
 just be missing operators at runtime. `csrc/kernels/ops.cpp` has the mirror-image failure: a
@@ -27,13 +27,18 @@ ENTRY = "csrc/kernels/ops.cpp"
 _HELPERS = (
   "_required_svdquant_sources",
   "_required_fp8_sources",
+  "_required_overlap_sources",
   "_required_fp4_sources",
   "_required_ulysses_sources",
   "_required_attn_sources",
   "_required_models_sources",
   "_required_cuda_sources",
 )
-_ARCH_HELPERS = ("_is_supported_cuda_sm_target", "_default_cuda_arch_targets")
+_ARCH_HELPERS = (
+  "_is_supported_cuda_sm_target",
+  "_default_cuda_arch_targets",
+  "_include_fp8_overlap",
+)
 _ARCH_CONSTANTS = ("DEFAULT_CUDA_ARCH_TARGETS", )
 
 
@@ -120,6 +125,23 @@ def test_cuda_sources_are_unique_and_exist():
   assert not missing, f"_required_cuda_sources() lists files that do not exist: {missing}"
 
 
+def test_overlap_sources_require_sm120a():
+  helpers = _load_helpers()
+  arch_helpers = _load_arch_helpers()
+  sources = helpers["_required_cuda_sources"]
+  include_overlap = arch_helpers["_include_fp8_overlap"]
+
+  assert include_overlap(["89"]) is False
+  assert include_overlap(["89", "100"]) is False
+  assert include_overlap(["120"]) is False
+  assert include_overlap(["120a"]) is True
+  assert include_overlap(["89", "120a"]) is True
+
+  overlap_sources = set(helpers["_required_overlap_sources"]())
+  assert overlap_sources <= set(sources(include_fp8_overlap=True))
+  assert overlap_sources.isdisjoint(sources(include_fp8_overlap=False))
+
+
 def test_cuda_sources_start_with_the_pybind_entry_point():
   sources = _load_helpers()["_required_cuda_sources"]()
 
@@ -132,6 +154,7 @@ def test_cuda_sources_are_the_union_of_the_family_lists():
   families = (
     "_required_svdquant_sources",
     "_required_fp8_sources",
+    "_required_overlap_sources",
     "_required_fp4_sources",
     "_required_ulysses_sources",
     "_required_attn_sources",
@@ -151,6 +174,7 @@ def test_pybind_entry_point_registers_every_family():
   for registrar in (
       "cache_dit::attn::register_attn_ops",
       "cache_dit::fp8::register_fp8_ops",
+      "cache_dit::gc_tp::register_gc_tp_ops",
       "cache_dit::fp4::register_fp4_ops",
       "cache_dit::ulysses::register_ulysses_ops",
       "cache_dit::models::register_models_ops",

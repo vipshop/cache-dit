@@ -1239,6 +1239,9 @@ class ModelAdapter:
 
       disable_ray_pipeline_parallelism(self.pipe)
     else:
+      from ..distributed.tp_overlap import release_tp_overlap
+
+      release_tp_overlap(self.pipe)
       maybe_destroy_distributed()
 
   def run(self) -> None:

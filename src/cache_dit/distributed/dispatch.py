@@ -25,8 +25,13 @@ def enable_parallelism(
   :returns: The parallelized transformer module.
   """
 
-  return _enable_parallelism([transformer], parallelism_config,
-                             parallelism_config.extra_parallel_modules)[0]
+  transformer = _enable_parallelism([transformer], parallelism_config,
+                                    parallelism_config.extra_parallel_modules)[0]
+  if getattr(parallelism_config, "tp_overlap", False):
+    from .tp_overlap import enable_tp_overlap
+
+    enable_tp_overlap([transformer])
+  return transformer
 
 
 def _prepare_tp_planners(
@@ -168,6 +173,10 @@ def remove_parallelism_stats(module: torch.nn.Module, ) -> torch.nn.Module:
   :param module: Module whose parallelism metadata should be cleared.
   :returns: The same module with cache-dit parallelism markers removed.
   """
+
+  from .tp_overlap import release_tp_overlap
+
+  release_tp_overlap(module)
 
   if not getattr(module, "_is_parallelized", False):
     return module

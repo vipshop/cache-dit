@@ -2,6 +2,12 @@
 
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAFunctions.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <limits>
 
 #include <cute/tensor.hpp>
 #include <cutlass/detail/blockwise_scale_layout.hpp>
@@ -181,6 +187,84 @@ struct FusionCallbacks<
           {},
         },
         {bias_ptr, ElementBias(0), dBias},
+        {},
+      };
+    }
+  };
+
+  using Impl::Impl;
+};
+
+// Lean bias-free EVT for per-row/per-tensor FP8 GEMM:
+//   D = b_scale * (a_scale * accumulator).
+// Used when bias == nullptr (including TP-Overlap) to eliminate bias broadcast loads and branches.
+// When Transposed=true, the kernel computes D^T[N,M] = B @ A^T while preserving the exact FP32
+// multiply order b_scale[n] * (a_scale[m] * acc) for bit-exact parity across all tile shapes.
+// Alignment=1 on a_scale RowBroadcast safely handles arbitrary unaligned row offsets (e.g. lo=1).
+template <class ElementOutput_, class ElementCompute_, bool Transposed = false>
+struct Fp8RowColScaleNoBias : FusionOperation {
+  using ElementOutput = ElementOutput_;
+  using ElementCompute = ElementCompute_;
+  using ElementScalar = ElementCompute_;
+  static constexpr int AlignmentScalar = 1;
+  static constexpr bool IsPerRowScaleSupported = true;
+  static constexpr bool IsPerColScaleSupported = true;
+};
+
+template <class CtaTileShapeMNK, class ElementOutput, class ElementCompute, bool Transposed>
+using Sm90Fp8RowColScaleNoBias = std::conditional_t<
+  Transposed,
+  Sm90EVT<
+    Sm90Compute<multiplies, ElementOutput, ElementCompute, FloatRoundStyle::round_to_nearest>,
+    Sm90ColBroadcast<0, CtaTileShapeMNK, float, ElementCompute, Stride<bool, _0, int64_t>, 1>,
+    Sm90EVT<
+      Sm90Compute<multiplies, ElementCompute, ElementCompute, FloatRoundStyle::round_to_nearest>,
+      Sm90RowBroadcast<0, CtaTileShapeMNK, float, ElementCompute, Stride<_0, bool, int64_t>, 1>,
+      Sm90AccFetch>>,
+  Sm90EVT<
+    Sm90Compute<multiplies, ElementOutput, ElementCompute, FloatRoundStyle::round_to_nearest>,
+    Sm90RowBroadcast<0, CtaTileShapeMNK, float, ElementCompute, Stride<_0, bool, int64_t>, 4>,
+    Sm90EVT<
+      Sm90Compute<multiplies, ElementCompute, ElementCompute, FloatRoundStyle::round_to_nearest>,
+      Sm90ColBroadcast<0, CtaTileShapeMNK, float, ElementCompute, Stride<bool, _0, int64_t>, 1>,
+      Sm90AccFetch>>>;
+
+template <int StagesC, int StagesD, int FragmentSize, bool ReuseSmemC, bool DelayTmaStore,
+          class ElementOutput, class ElementCompute, bool Transposed, class CtaTileShapeMNK,
+          class EpilogueTile>
+struct FusionCallbacks<
+  epilogue::Sm90TmaWarpSpecialized<StagesC, StagesD, FragmentSize, ReuseSmemC, DelayTmaStore>,
+  Fp8RowColScaleNoBias<ElementOutput, ElementCompute, Transposed>, CtaTileShapeMNK, EpilogueTile>
+    : Sm90Fp8RowColScaleNoBias<CtaTileShapeMNK, ElementOutput, ElementCompute, Transposed> {
+  using Impl = Sm90Fp8RowColScaleNoBias<CtaTileShapeMNK, ElementOutput, ElementCompute, Transposed>;
+  using Operation = Fp8RowColScaleNoBias<ElementOutput, ElementCompute, Transposed>;
+  using StrideAScale =
+    std::conditional_t<Transposed, Stride<_0, bool, int64_t>, Stride<bool, _0, int64_t>>;
+  using StrideBScale =
+    std::conditional_t<Transposed, Stride<bool, _0, int64_t>, Stride<_0, bool, int64_t>>;
+
+  struct Arguments {
+    float const* a_scale_ptr = nullptr;
+    float const* b_scale_ptr = nullptr;
+    StrideAScale dAScale = []() {
+      if constexpr (Transposed) {
+        return StrideAScale{_0{}, bool(1), 0};
+      } else {
+        return StrideAScale{bool(1), _0{}, 0};
+      }
+    }();
+    StrideBScale dBScale = []() {
+      if constexpr (Transposed) {
+        return StrideBScale{bool(1), _0{}, 0};
+      } else {
+        return StrideBScale{_0{}, bool(1), 0};
+      }
+    }();
+
+    operator typename Impl::Arguments() const {
+      return {
+        {b_scale_ptr, 1.0f, dBScale},
+        {{a_scale_ptr, 1.0f, dAScale}, {}, {}},
         {},
       };
     }
@@ -375,6 +459,128 @@ using Fp8RowGemmKernel = cutlass::gemm::kernel::GemmUniversal<cute::Shape<int, i
                                                               Fp8RowMainloop, Fp8RowEpilogue, void>;
 using Fp8RowGemm = cutlass::gemm::device::GemmUniversalAdapter<Fp8RowGemmKernel>;
 
+inline cutlass::KernelHardwareInfo fp8_hw_info(int max_sm_count = 0) {
+  const int device_id = c10::cuda::current_device();
+  const int device_sms = at::cuda::getDeviceProperties(device_id)->multiProcessorCount;
+  cutlass::KernelHardwareInfo hw_info{};
+  hw_info.device_id = device_id;
+  hw_info.sm_count = max_sm_count > 0 ? std::min(max_sm_count, device_sms) : device_sms;
+  return hw_info;
+}
+
+// Multi-tile SM120 SOL kernel family for bias-free per-row / per-tensor FP8 GEMM (ElementC=void,
+// Default PersistentTileSchedulerSm90; STACK:0 on all Cooperative tiles).
+template <int TileM, int TileN, int TileK, class EpiTile, bool Pingpong, bool Transposed>
+struct Fp8SolNoBiasKernel {
+  using Tile = cute::Shape<cute::Int<TileM>, cute::Int<TileN>, cute::Int<TileK>>;
+  using DLayout =
+    std::conditional_t<Transposed, cutlass::layout::ColumnMajor, cutlass::layout::RowMajor>;
+  using FusionOp = cutlass::epilogue::fusion::Fp8RowColScaleNoBias<Fp8ElementD, float, Transposed>;
+  using EpiSched = std::conditional_t<Pingpong, cutlass::epilogue::TmaWarpSpecialized,
+                                      cutlass::epilogue::TmaWarpSpecializedCooperative>;
+  using MainSched = std::conditional_t<Pingpong, cutlass::gemm::KernelTmaWarpSpecializedPingpong,
+                                       cutlass::gemm::KernelTmaWarpSpecializedCooperative>;
+  using Epilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
+    cutlass::arch::Sm120, cutlass::arch::OpClassTensorOp, Tile, Fp8ClusterShape, EpiTile, float,
+    float, void, DLayout, 8, Fp8ElementD, DLayout, 8, EpiSched, FusionOp>::CollectiveOp;
+  using Mainloop = typename cutlass::gemm::collective::CollectiveBuilder<
+    cutlass::arch::Sm120, cutlass::arch::OpClassTensorOp, Fp8ElementA, cutlass::layout::RowMajor,
+    16, Fp8ElementB, cutlass::layout::ColumnMajor, 16, float, Tile, Fp8ClusterShape,
+    cutlass::gemm::collective::StageCountAutoCarveout<static_cast<int>(
+      sizeof(typename Epilogue::SharedStorage))>,
+    MainSched>::CollectiveOp;
+  using GemmKernel =
+    cutlass::gemm::kernel::GemmUniversal<cute::Shape<int, int, int, int>, Mainloop, Epilogue, void>;
+  using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
+};
+
+template <class GemmKernel>
+inline void ensure_cutlass_smem_attr(int device_id) {
+  constexpr int kSmemSize = GemmKernel::SharedStorageSize;
+  if constexpr (kSmemSize >= (48 << 10)) {
+    static std::atomic<uint64_t> configured_mask{0};
+    const uint64_t bit = (device_id >= 0 && device_id < 64) ? (uint64_t{1} << device_id) : 0;
+    if (bit != 0 && (configured_mask.load(std::memory_order_acquire) & bit) != 0) {
+      return;
+    }
+    const cudaError_t err = cudaFuncSetAttribute(
+      cutlass::device_kernel<GemmKernel>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemSize);
+    TORCH_CHECK(err == cudaSuccess,
+                "cudaFuncSetAttribute failed for SM120 FP8 GEMM: ", cudaGetErrorString(err));
+    if (bit != 0) {
+      configured_mask.fetch_or(bit, std::memory_order_release);
+    }
+  }
+}
+
+template <class Gemm>
+inline void launch_cutlass_gemm_fast(const typename Gemm::Arguments& arguments, cudaStream_t stream,
+                                     const char* label) {
+  const size_t workspace_size = Gemm::get_workspace_size(arguments);
+  if (workspace_size == 0) {
+    ensure_cutlass_smem_attr<typename Gemm::GemmKernel>(arguments.hw_info.device_id);
+    auto params = Gemm::GemmKernel::to_underlying_arguments(arguments, nullptr);
+    const auto status = Gemm::run(params, stream);
+    TORCH_CHECK(status == cutlass::Status::kSuccess, label,
+                " launch failed: ", static_cast<int>(status));
+    return;
+  }
+  Gemm gemm;
+  at::Tensor workspace = at::empty({static_cast<int64_t>(workspace_size)},
+                                   at::TensorOptions().device(at::kCUDA).dtype(at::kByte));
+  auto status = gemm.initialize(arguments, workspace.data_ptr(), stream);
+  TORCH_CHECK(status == cutlass::Status::kSuccess, label,
+              " initialization failed: ", static_cast<int>(status));
+  status = gemm.run(stream);
+  TORCH_CHECK(status == cutlass::Status::kSuccess, label,
+              " launch failed: ", static_cast<int>(status));
+}
+
+template <int TileM, int TileN, int TileK, class EpiTile, bool Pingpong, bool Transposed,
+          bool kPerTensor>
+inline void launch_fp8_sol_nobias(const void* a, const void* b, const float* a_scale,
+                                  const float* b_scale, void* out, int M, int N, int K,
+                                  cudaStream_t stream, const cutlass::KernelHardwareInfo& hw_info) {
+  using Spec = Fp8SolNoBiasKernel<TileM, TileN, TileK, EpiTile, Pingpong, Transposed>;
+  using Gemm = typename Spec::Gemm;
+  using Kernel = typename Spec::GemmKernel;
+  using StrideA = typename Kernel::StrideA;
+  using StrideB = typename Kernel::StrideB;
+  using StrideC = typename Kernel::StrideC;
+  using StrideD = typename Kernel::StrideD;
+  using FusionArgs = typename Kernel::CollectiveEpilogue::FusionCallbacks::Arguments;
+
+  const int rows = Transposed ? N : M;
+  const int cols = Transposed ? M : N;
+  auto stride_a = cutlass::make_internal_packed_stride(StrideA{}, {rows, K, 1});
+  auto stride_b = cutlass::make_internal_packed_stride(StrideB{}, {cols, K, 1});
+  auto stride_c = cutlass::make_internal_packed_stride(StrideC{}, {rows, cols, 1});
+  auto stride_d = cutlass::make_internal_packed_stride(StrideD{}, {rows, cols, 1});
+
+  FusionArgs fusion_args{};
+  fusion_args.a_scale_ptr = a_scale;
+  fusion_args.b_scale_ptr = b_scale;
+  if constexpr (kPerTensor) {
+    if constexpr (Transposed) {
+      fusion_args.dAScale = {cute::_0{}, bool(0), 0};
+      fusion_args.dBScale = {bool(0), cute::_0{}, 0};
+    } else {
+      fusion_args.dAScale = {bool(0), cute::_0{}, 0};
+      fusion_args.dBScale = {cute::_0{}, bool(0), 0};
+    }
+  }
+
+  typename Gemm::Arguments arguments{
+    cutlass::gemm::GemmUniversalMode::kGemm,
+    {rows, cols, K, 1},
+    {static_cast<const Fp8ElementA*>(Transposed ? b : a), stride_a,
+     static_cast<const Fp8ElementB*>(Transposed ? a : b), stride_b},
+    {fusion_args, nullptr, stride_c, static_cast<Fp8ElementD*>(out), stride_d},
+    hw_info,
+  };
+  launch_cutlass_gemm_fast<Gemm>(arguments, stream, "CUTLASS SM120 FP8 SOL GEMM");
+}
+
 template <template <class> class ActivationFn>
 using Fp8RowActivationFusion =
   cutlass::epilogue::fusion::Fp8RowColScaleBiasActivation<ActivationFn, Fp8ElementD, float,
@@ -442,7 +648,7 @@ using Fp8LayoutSFA = decltype(Fp8BlockScaleConfig::deduce_layoutSFA());
 using Fp8LayoutSFB = decltype(Fp8BlockScaleConfig::deduce_layoutSFB());
 using Fp8BlockEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
   cutlass::arch::Sm120, cutlass::arch::OpClassTensorOp, Fp8TileShape, Fp8ClusterShape,
-  Fp8EpilogueTile, float, float, Fp8ElementD, cutlass::layout::RowMajor, 8, Fp8ElementD,
+  Fp8EpilogueTile, float, float, void, cutlass::layout::RowMajor, 8, Fp8ElementD,
   cutlass::layout::RowMajor, 8, cutlass::epilogue::collective::EpilogueScheduleAuto,
   Fp8BiasFusion>::CollectiveOp;
 using Fp8BlockMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
@@ -486,7 +692,65 @@ using Fp8BlockActivationGemm =
 template <bool kPerTensor>
 inline void fp8_gemm_cutlass_rowwise(const void* a, const void* b, const float* a_scale,
                                      const float* b_scale, const void* bias, void* out, int M,
-                                     int N, int K, cudaStream_t stream) {
+                                     int N, int K, cudaStream_t stream, int max_sm_count = 0) {
+  const auto hw_info = fp8_hw_info(max_sm_count);
+  if (bias == nullptr) {
+    using EpiAuto = cutlass::epilogue::collective::EpilogueTileAuto;
+    using Epi64x64 = cute::Shape<cute::_64, cute::_64>;
+    // SM-count- and wave-quantization-aware tile dispatch: pick the SM120 SOL tile minimizing
+    //   ceil(tiles(M, N) / active_sms) * per_wave_cost.
+    // Per-wave weights reflect SM120 CTA area and steady-state arithmetic intensity (measured on
+    // 104-SM PRO 5000 and 184-SM PRO 6000 Green Contexts; no GPU-model hardcoding). Ordering from
+    // largest to smallest tile breaks exact ties in favor of higher weight reuse.
+    struct SolTileCandidate {
+      int tile_m;
+      int tile_n;
+      int wave_cost;
+    };
+    static constexpr SolTileCandidate kSolTiles[5] = {
+      {128, 256, 100},  // <256, 128,  64> Cooperative, Transposed
+      {128, 128, 52},   // <128, 128,  64> Cooperative
+      {64, 128, 32},    // <128,  64, 128> Cooperative, Transposed
+      {64, 64, 22},     // < 64,  64, 128> Pingpong
+      {32, 128, 25},    // <128,  32, 128> Cooperative, Transposed
+    };
+    const int64_t active_sms = std::max(1, hw_info.sm_count);
+    int best_tile = 0;
+    int64_t best_cost = std::numeric_limits<int64_t>::max();
+    for (int i = 0; i < 5; ++i) {
+      const int64_t tiles = int64_t((M + kSolTiles[i].tile_m - 1) / kSolTiles[i].tile_m) *
+                            ((N + kSolTiles[i].tile_n - 1) / kSolTiles[i].tile_n);
+      const int64_t waves = (tiles + active_sms - 1) / active_sms;
+      const int64_t cost = waves * kSolTiles[i].wave_cost;
+      if (cost < best_cost) {
+        best_cost = cost;
+        best_tile = i;
+      }
+    }
+    switch (best_tile) {
+      case 0:
+        launch_fp8_sol_nobias<256, 128, 64, Epi64x64, false, true, kPerTensor>(
+          a, b, a_scale, b_scale, out, M, N, K, stream, hw_info);
+        return;
+      case 1:
+        launch_fp8_sol_nobias<128, 128, 64, Epi64x64, false, false, kPerTensor>(
+          a, b, a_scale, b_scale, out, M, N, K, stream, hw_info);
+        return;
+      case 2:
+        launch_fp8_sol_nobias<128, 64, 128, EpiAuto, false, true, kPerTensor>(
+          a, b, a_scale, b_scale, out, M, N, K, stream, hw_info);
+        return;
+      case 3:
+        launch_fp8_sol_nobias<64, 64, 128, EpiAuto, true, false, kPerTensor>(
+          a, b, a_scale, b_scale, out, M, N, K, stream, hw_info);
+        return;
+      default:
+        launch_fp8_sol_nobias<128, 32, 128, EpiAuto, false, true, kPerTensor>(
+          a, b, a_scale, b_scale, out, M, N, K, stream, hw_info);
+        return;
+    }
+  }
+
   using StrideA = typename Fp8RowGemm::GemmKernel::StrideA;
   using StrideB = typename Fp8RowGemm::GemmKernel::StrideB;
   using StrideC = typename Fp8RowGemm::GemmKernel::StrideC;
@@ -515,6 +779,7 @@ inline void fp8_gemm_cutlass_rowwise(const void* a, const void* b, const float* 
     {M, N, K, 1},
     {static_cast<const Fp8ElementA*>(a), stride_a, static_cast<const Fp8ElementB*>(b), stride_b},
     {fusion_args, out_ptr, stride_c, out_ptr, stride_d},
+    hw_info,
   };
 
   Fp8RowGemm gemm;
@@ -536,13 +801,14 @@ inline void fp8_gemm_cutlass_rowwise(const void* a, const void* b, const float* 
 
 inline void fp8_gemm_cutlass_blockwise(const void* a, const void* b, const float* a_scale,
                                        const float* b_scale, const void* bias, void* out, int M,
-                                       int N, int K, int num_k_blocks, cudaStream_t stream) {
-  using StrideA = typename Fp8BlockGemm::GemmKernel::StrideA;
-  using StrideB = typename Fp8BlockGemm::GemmKernel::StrideB;
-  using StrideC = typename Fp8BlockGemm::GemmKernel::StrideC;
-  using StrideD = typename Fp8BlockGemm::GemmKernel::StrideD;
-  using FusionArguments =
-    typename Fp8BlockGemm::GemmKernel::CollectiveEpilogue::FusionCallbacks::Arguments;
+                                       int N, int K, int num_k_blocks, cudaStream_t stream,
+                                       int max_sm_count = 0) {
+  using Gemm = Fp8BlockGemm;
+  using StrideA = typename Gemm::GemmKernel::StrideA;
+  using StrideB = typename Gemm::GemmKernel::StrideB;
+  using StrideC = typename Gemm::GemmKernel::StrideC;
+  using StrideD = typename Gemm::GemmKernel::StrideD;
+  using FusionArguments = typename Gemm::GemmKernel::CollectiveEpilogue::FusionCallbacks::Arguments;
 
   auto stride_a = cutlass::make_internal_packed_stride(StrideA{}, {M, K, 1});
   auto stride_b = cutlass::make_internal_packed_stride(StrideB{}, {N, K, 1});
@@ -553,7 +819,7 @@ inline void fp8_gemm_cutlass_blockwise(const void* a, const void* b, const float
   FusionArguments fusion_args{};
   fusion_args.bias_ptr = static_cast<const Fp8ElementD*>(bias);
   auto* out_ptr = static_cast<Fp8ElementD*>(out);
-  typename Fp8BlockGemm::Arguments arguments{
+  typename Gemm::Arguments arguments{
     cutlass::gemm::GemmUniversalMode::kGemm,
     {M, N, K, 1},
     {
@@ -566,25 +832,11 @@ inline void fp8_gemm_cutlass_blockwise(const void* a, const void* b, const float
       b_scale,
       layout_sfb,
     },
-    {fusion_args, out_ptr, stride_c, out_ptr, stride_d},
+    {fusion_args, nullptr, stride_c, out_ptr, stride_d},
+    fp8_hw_info(max_sm_count),
   };
   (void)num_k_blocks;  // The scale layout derives K/128 from logical K.
-
-  Fp8BlockGemm gemm;
-  const size_t workspace_size = Fp8BlockGemm::get_workspace_size(arguments);
-  at::Tensor workspace;
-  void* workspace_ptr = nullptr;
-  if (workspace_size != 0) {
-    workspace = at::empty({static_cast<int64_t>(workspace_size)},
-                          at::TensorOptions().device(at::kCUDA).dtype(at::kByte));
-    workspace_ptr = workspace.data_ptr();
-  }
-  auto status = gemm.initialize(arguments, workspace_ptr, stream);
-  TORCH_CHECK(status == cutlass::Status::kSuccess,
-              "CUTLASS SM120 FP8 blockwise GEMM initialization failed: ", static_cast<int>(status));
-  status = gemm.run(stream);
-  TORCH_CHECK(status == cutlass::Status::kSuccess,
-              "CUTLASS SM120 FP8 blockwise GEMM launch failed: ", static_cast<int>(status));
+  launch_cutlass_gemm_fast<Gemm>(arguments, stream, "CUTLASS SM120 FP8 blockwise GEMM");
 }
 
 template <bool kPerTensor, template <class> class ActivationFn>

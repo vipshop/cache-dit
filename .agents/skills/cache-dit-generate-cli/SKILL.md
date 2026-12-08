@@ -184,7 +184,7 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 - 原地模式不复制、不删除、不改写任何源文件，只新增 `cache_dit_quant/` 与根 `quant_manifest.json`；原浮点权重保留，因此总磁盘占用增加，但运行时只加载量化组件。
 - 两种模式的量化 config、manifest 和权重都位于 `cache_dit_quant/<component>/`；非量化权重、配置、资产和自定义代码随完整目录保留。
 - 重载直接运行 `python3 -m cache_dit.generate ./FLUX.1-dev-fp8` 或 `python3 -m cache_dit.serve ./FLUX.1-dev-fp8`，不要再传 `--quantize-config`。目录可任意重命名，manifest 的 `source_model` 只用于模型选择与溯源，不提供运行时权重。
-- native FP8/NVFP4 重载后不可 TP/DTensor；预量化 checkpoint 不可再融合 LoRA 或用 `device_map=balanced`。SVDQ 只允许用 `--svdq-config` 覆盖 `runtime_kernel` 和 `lora_layout`。
+- native FP8 checkpoint 可经 `native_shard.py` 走 TP 本地重量化（支持 SM120 `tp_overlap`），native NVFP4 仍不可在线 DTensor；预量化 checkpoint 不可再融合 LoRA 或用 `device_map=balanced`。SVDQ 只允许用 `--svdq-config` 覆盖 `runtime_kernel` 和 `lora_layout`。
 - 单组件可用 `cache_dit.load(module, "./FLUX.1-dev-fp8/cache_dit_quant/transformer")`；旧 SVDQ 文件/目录加载保持兼容。
 
 ## 5. generate / serve 参数家族速查
@@ -196,7 +196,7 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 | 量化 | `--quantize-config` | 首个裸项或 `quant_type` 选 transformer 类型，`text:<type>` 选主 text encoder；`backend`、`exclude_layers`、`regional_quantize`、`per_tensor_fallback`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`；不支持 VAE |
 | SVDQuant | `--svdq-config` | `runtime_kernel`、`lora_layout`、`smooth_strategy`、`few_shot_*`、`fused_mlp`、`packed_a4_*`；offload/placement 走 `--offload-config svdq` |
 | 注意力 | `--attn-config` | `type=native|flash|flash_varlen|sage|sage3|ffpa[,bits=16|8|4]|sol_attn|...` + 后端专属键 |
-| 并行 | `--parallel-config` | `ulysses`、`ring`、`tp`、`vae`、`text`、`controlnet`、`ulysses_anything`、`ulysses_async`、`ring_rotate_method`、`ring_convert_to_fp32` |
+| 并行 | `--parallel-config` | `ulysses`、`ring`、`tp`、`vae`、`text`、`controlnet`、`tp_overlap`、`ulysses_anything`、`ulysses_async`、`ring_rotate_method`、`ring_convert_to_fp32` |
 | 通信量化 | `--quant-communicate-config` | `bits=8|6|4`、`quant_type=per_token|per_group_16|per_group_32`、`quantize_k` |
 | Offload | `--offload-config` | `layerwise`、`svdq`、`cpu_offload`、`sequential_cpu_offload`、`adaln_host`、`adaln_online`、`device_map`；layerwise 默认 `async_transfer=true,transfer_buckets=4` |
 
@@ -326,7 +326,7 @@ python3 -m cache_dit.generate flux --parallel-config 'tp=2,controlnet=true'
 
 `vae/text/controlnet` 是组件修饰键，必须和 `tp`/`ulysses`/`ring` 中的一个 >1 轴写在同一个 `--parallel-config` 里。
 
-MiniMax-H3 冷启动可用 `local_weight_shards=true`，多卡组合见 [多卡示例](../../../docs/EXAMPLES.md#multi-gpu)。
+MiniMax-H3 冷启动可用 `local_weight_shards=true`；SM120 TP2/TP4（原生 FP8 `backend=cache_dit` / checkpoint、`svdq_fp8_*` 或 BF16 `RowwiseParallel`）可加 `tp_overlap=true`（支持 `--launcher auto/ray/local`、`torchrun` 与 Ray serve，不支持 `bitsandbytes_4bit`）。多卡组合见 [多卡示例](../../../docs/EXAMPLES.md#multi-gpu)。
 
 ### 4.8 Offload / CUDA Graph / steps mask
 

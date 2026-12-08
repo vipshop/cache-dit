@@ -38,6 +38,7 @@ from .tree import cpu_tensor_tree
 from .tree import device_tensor_tree
 from .dist import destroy_worker_process_group
 from .dist import init_worker_process_group
+from .dist import resolve_worker_device as _resolve_worker_device
 
 logger = init_logger(__name__)
 
@@ -110,17 +111,24 @@ def _maybe_compile_transformer(
     return transformer
 
   maybe_patch_nucleus_moe_grouped_mm_offsets(transformer)
+  from torch._inductor import config as inductor_config
+
+  compile_kwargs = ({
+    "options": {
+      "deterministic": True
+    }
+  } if parallelism_config.tp_overlap and hasattr(inductor_config, "deterministic") else {})
 
   compile_repeated_blocks = getattr(transformer, "compile_repeated_blocks", None)
   if callable(compile_repeated_blocks):
     logger.info("Compiling Ray-owned transformer with compile_repeated_blocks().")
-    transformer.compile_repeated_blocks()
+    transformer.compile_repeated_blocks(**compile_kwargs)
     return transformer
 
   compile_module = getattr(transformer, "compile", None)
   if callable(compile_module):
     logger.info("Compiling Ray-owned transformer with nn.Module.compile().")
-    transformer.compile()
+    transformer.compile(**compile_kwargs)
     return transformer
 
   logger.warning("ray_use_compile=True, but transformer does not support "
@@ -148,14 +156,15 @@ class DiTTransformerWorker:
   ):
     self.rank = rank
     self.world_size = world_size
-    self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    self.device = _resolve_worker_device()
     if self.device.type == "cuda":
-      torch.cuda.set_device(torch.cuda.current_device())
+      torch.cuda.set_device(self.device)
 
     init_worker_process_group(
       rank=rank,
       world_size=world_size,
       master_port=master_port,
+      device=self.device,
     )
 
     self.parallelism_config = copy.deepcopy(parallelism_config)
@@ -314,7 +323,13 @@ class DiTTransformerWorker:
   def shutdown(self) -> None:
     """Release actor-local distributed state."""
 
-    destroy_worker_process_group()
+    try:
+      if self.transformer is not None:
+        from ..distributed.tp_overlap import release_tp_overlap
+
+        release_tp_overlap(self.transformer)
+    finally:
+      destroy_worker_process_group()
 
 
 def _bind_ray_npu() -> tuple[torch.device, str]:
@@ -375,14 +390,15 @@ class DiTPipelineWorker:
     if (parallelism_config.ray_worker_options.get("resources") or {}).get("NPU", 0) > 0:
       self.device, self._npu_id = _bind_ray_npu()
     else:
-      self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+      self.device = _resolve_worker_device()
       if self.device.type == "cuda":
-        torch.cuda.set_device(torch.cuda.current_device())
+        torch.cuda.set_device(self.device)
 
       init_worker_process_group(
         rank=rank,
         world_size=world_size,
         master_port=master_port,
+        device=self.device,
       )
 
     self.parallelism_config = copy.deepcopy(parallelism_config)
@@ -748,6 +764,9 @@ class DiTPipelineWorker:
     try:
       if self.pipe is not None:
         cleanup_pending_few_shot(self.pipe)
+        from ..distributed.tp_overlap import release_tp_overlap
+
+        release_tp_overlap(self.pipe)
     finally:
       destroy_worker_process_group()
 
