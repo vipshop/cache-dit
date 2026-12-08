@@ -193,6 +193,8 @@ ASCEND_RT_VISIBLE_DEVICES=3,5 python3 -m cache_dit.generate flux \
   --parallel-config 'ulysses=2' --attn-config type=_native_npu --launcher local
 ```
 
+If the container remaps two mounted NPUs to device IDs 0 and 1, set `ASCEND_RT_VISIBLE_DEVICES=0,1` inside the container.
+
 The multi-device `--launcher ray` mode is CUDA-only. The separate `--ray-device npu` option
 selects the [single-worker Ray path](SERVING.md#serve-on-one-ascend-npu). You can still start ranks
 with `torchrun`; in that case the built-in launcher is skipped.
