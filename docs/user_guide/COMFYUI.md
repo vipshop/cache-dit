@@ -10,7 +10,15 @@ This guide starts with the four-GPU `MiniMax-H3-Image` recipe: `TP2 + Ulysses2`,
 text-encoder parallelism, FP6 communication quantization and the checkpoint's fixed
 **6-step** schedule.
 
-## Install
+## Prerequisites
+
+Before starting, verify:
+
+- ComfyUI is installed and its Python environment is active.
+- `cache-dit[core]` is installed in that same environment.
+- `cache-dit/comfyui` is linked under ComfyUI's `custom_nodes`.
+- The local `MiniMax-H3-Image` checkpoint directory exists.
+- At least four CUDA devices are visible.
 
 The node code lives in the cache-dit source checkout under `comfyui/`; it is not included
 in the cache-dit wheel. Keep the cache-dit checkout and the installed `cache_dit` package
