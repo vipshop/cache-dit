@@ -78,86 +78,28 @@ def _pika_h3_flex_drop_lm_head(pipe) -> None:
     text_encoder.lm_head = None
 
 
-def _pika_h3_flex_init_hook(model_path: str, weight_name: str, workflow: str, fuse: bool = True):
-  """Build the `post_init_hook` that applies the released adapter to its trunk partition.
-
-  `ModelConfig.get_pipe` returns from the modular branch **before** the shared LoRA block
-  (`registers.py:706-707` vs `:719-745`), so `lora_weights_path` / `lora_weights_name` never load
-  anything for a modular pipeline: the run would silently sample the bare MiniMax-H3 trunk. The hook
-  is the injection point that exists for modular pipelines, and it runs after `load_components` and
-  before caching, tensor parallelism or quantization touch the block stack.
-
-  Fusing here is not an optimization. With `peft.tuners.lora.Linear` still in place, every
-  `ColwiseParallel` / `RowwiseParallel` shard of the six target linears misses its key, and
-  `--quantize-config exclude_layers` substring matching sees the PEFT wrapper names instead of the diffusers
-  ones. Both fail without an exception, so the hook asserts the end state instead of trusting it.
-
-  :param model_path: Checkpoint root the adapter lives under.
-  :param weight_name: Adapter file name, relative to `model_path`.
-  :param workflow: One of `t2va`, `fl2va`, `ref2va`; selects the trunk partition.
-  :param fuse: Fuse and unload the adapter; `--disable-fuse-lora` keeps the PEFT layers instead.
-  :returns: The hook, with the `(pipe, **kwargs)` signature `get_pipe` calls it with.
-  """
-  trunk_name = "transformer_ref" if workflow == "ref2va" else "transformer"
-
-  def hook(pipe, **kwargs) -> None:
-    from peft.tuners.tuners_utils import BaseTunerLayer
-
-    _pika_h3_flex_drop_lm_head(pipe)
-    trunk = getattr(pipe, trunk_name, None)
-    if trunk is None:
-      raise ValueError(
-        f"The `{workflow}` workflow expects a `{trunk_name}` component, but the loaded pipeline has "
-        f"none. Components: {sorted(pipe._component_specs)}.")
-    # `MiniMaxH3LoraLoaderMixin.load_lora_weights` routes to `transformer_ref` when the pipeline has no
-    # `transformer` attribute, so `ref2va` needs no extra flag; the check below catches a mis-route.
-    pipe.load_lora_weights(model_path, weight_name=weight_name)
-    if not any(isinstance(module, BaseTunerLayer) for module in trunk.modules()):
-      raise RuntimeError(
-        f"The released adapter {os.path.join(model_path, weight_name)} did not land on "
-        f"`{trunk_name}`: the run would sample the bare MiniMax-H3 trunk.")
-
-    if not fuse:
-      logger.warning(
-        "Keeping the Pika H3 Flex adapter as PEFT layers (`--disable-fuse-lora`). This is a "
-        "diagnostic configuration only: tensor parallelism shards the `lora_A` rank axis and "
-        "rowwise sharding registers a shadow `weight`, both silently.")
-      return
-
-    # Explicit component list: `fuse_lora` skips a component the pipeline does not have without
-    # raising, which is exactly the silent no-op this hook has to rule out.
-    # `safe_fusing` merges in float32 and rounds back once; the released adapters are float32 PEFT
-    # factors (rank = alpha = 128) and the reference recipe merges them in float32, so a bf16 merge
-    # would add a rounding the trained weights never saw.
-    pipe.fuse_lora(components=[trunk_name], safe_fusing=True)
-    pipe.unload_lora_weights()
-    if any(isinstance(module, BaseTunerLayer) for module in trunk.modules()):
-      raise RuntimeError(
-        f"`fuse_lora(components=['{trunk_name}'])` left PEFT layers behind; the target linears are "
-        "still wrapped, so parallelism and regional quantization would silently miss them.")
-    logger.info(f"Fused and unloaded the Pika H3 Flex adapter into `{trunk_name}`.")
-
-  return hook
-
-
 def _pika_h3_flex_adapter_name(model_path: str, workflow: str) -> str:
   """Resolve a workflow's released adapter and fail fast when a local copy is incomplete.
 
   The adapter is part of the model contract, not an optional accelerator, so a missing file has to be
   reported instead of silently sampling the bare MiniMax-H3 trunk. The check only applies to a local
-  directory: for a Hub id the file is fetched through the cache by `load_lora_weights`, and testing
-  `os.path.exists` on a repo id would reject every download that has not run yet.
+  floating-point directory: Hub ids are fetched through the cache by `load_lora_weights`.
+  Pre-quantized checkpoints with a contract LoRA are rejected by `ModelConfig.get_pipe`.
 
   :param model_path: Checkpoint root directory or Hub repo id.
   :param workflow: One of `t2va`, `fl2va`, `ref2va`.
   :returns: The adapter file name, relative to the checkpoint root.
-  :raises FileNotFoundError: When a local checkpoint directory lacks the adapter.
+  :raises FileNotFoundError: When a local float checkpoint directory lacks the adapter.
   """
   weight_name = _PIKA_H3_FLEX_ADAPTERS[workflow]
   if not os.path.isdir(model_path):
     logger.info(
       f"`{model_path}` is not a local directory, so the `{workflow}` adapter is resolved through the "
       "Hugging Face cache when it is loaded.")
+    return weight_name
+  from ...quantization.serialization import detect_quantized_pipeline
+
+  if detect_quantized_pipeline(model_path) is not None:
     return weight_name
   adapter_path = os.path.join(model_path, weight_name)
   if not os.path.exists(adapter_path):
@@ -303,16 +245,9 @@ def _pika_h3_flex_model(
         "text_encoder": torch.bfloat16,
         "default": torch.float32,
       },
-      # Not `lora_weights_path`: `get_pipe` returns from the modular branch before the shared LoRA
-      # block, so those fields would be dead config and the run would sample the bare trunk. The hook
-      # loads the adapter, fuses it, unloads the PEFT layers and asserts that state, all before
-      # caching / TP / quantization see the block stack.
-      post_init_hook=_pika_h3_flex_init_hook(
-        model_path,
-        weight_name,
-        workflow,
-        fuse=not getattr(args, "disable_fuse_lora", False),
-      ),
+      lora_weights_path=model_path,
+      lora_weights_name=weight_name,
+      post_init_hook=_pika_h3_flex_drop_lm_head,
       extra_optimize_kwargs={"cache_config": _pika_h3_flex_cache_config(args, workflow)},
     ),
   ), binding.reference_package
