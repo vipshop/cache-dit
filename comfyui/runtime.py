@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import threading
@@ -11,6 +12,7 @@ from typing import Any, Optional
 from .config import load_key
 
 LOGGER = logging.getLogger(__name__)
+_START_TIMEOUT_S = 1800
 
 
 class RuntimeFailure(RuntimeError):
@@ -125,6 +127,19 @@ class ModelRuntime:
         if self.state == "RUNNING":
           self.state = "READY"
 
+  def with_steps(self, steps: int) -> "ModelRuntime":
+    """Return a runtime whose loaded cache recipe matches the requested steps.
+
+    Fixed-step models return themselves; RequestMapper then rejects the mismatch. Models
+    without a fixed schedule are rebuilt through the manager so the cache preset and
+    warmup are derived from the new step count.
+
+    :param steps: Requested denoising steps; ``0`` keeps the current recipe.
+    :returns: This runtime or the rebuilt runtime.
+    """
+
+    return RUNTIMES.ensure_steps(self, steps)
+
   def _read_cache_stats(self) -> list[dict[str, Any]]:
     pipe = getattr(self.model, "pipe", None)
     engine = getattr(pipe, "_cache_dit_ray_pipeline_engine", None)
@@ -160,9 +175,10 @@ class ModelRuntime:
   def status(self) -> dict[str, Any]:
     """Return JSON-serializable runtime status."""
 
-    cache_hits = 0
-    if self.last_cache_stats:
-      cache_hits = int(self.last_cache_stats[0].get("accumulated_cached_steps", 0))
+    cache_steps_by_rank = [
+      int(stats.get("accumulated_cached_steps", 0)) for stats in self.last_cache_stats
+    ]
+    cache_hits = cache_steps_by_rank[0] if cache_steps_by_rank else 0
     task = getattr(getattr(self.model, "init_config", None), "task_type", None)
     return {
       "node_id": self.node_id,
@@ -175,6 +191,7 @@ class ModelRuntime:
       "warmup_time_s": round(self.warmup_time, 3),
       "last_inference_time_s": round(self.last_inference_time, 3),
       "cache_steps": cache_hits,
+      "cache_steps_by_rank": cache_steps_by_rank,
       "last_error": self.last_error,
     }
 
@@ -204,7 +221,8 @@ class RuntimeManager:
           self._runtime = runtime
           break
 
-      wait_event.wait()
+      if not wait_event.wait(timeout=_START_TIMEOUT_S):
+        raise RuntimeFailure("Timed out waiting for the model to finish starting.")
       current = self.current()
       if current is None:
         continue
@@ -222,6 +240,38 @@ class RuntimeManager:
       runtime.close()
       raise
     return runtime
+
+  def ensure_steps(self, runtime: ModelRuntime, steps: int) -> ModelRuntime:
+    """Reuse or rebuild the runtime so its cache recipe matches ``steps``.
+
+    :param runtime: Runtime handle held by the Sample node.
+    :param steps: Requested denoising steps; ``0`` keeps the current recipe.
+    :returns: A runtime with the requested step-dependent cache recipe.
+    """
+
+    requested = int(steps)
+    if requested <= 0 or runtime.mapper is None:
+      return runtime
+    current = self.current()
+    if current is not None and current is not runtime and current.state in ("READY", "RUNNING"):
+      current_steps = getattr(current.mapper, "native_steps", None)
+      if current_steps is not None and int(current_steps) == requested:
+        return current
+      # The Sample handle is stale (an earlier steps change replaced the runtime).
+      # Rebuild from the current model recipe instead of trusting the old handle.
+      args = copy.copy(current.args)
+      args.num_inference_steps = requested
+      return self.acquire(args)
+
+    native_steps = getattr(runtime.mapper, "native_steps", None)
+    if native_steps is not None and requested == int(native_steps):
+      return runtime
+    if getattr(runtime.mapper, "locked_steps", None) is not None:
+      return runtime
+
+    args = copy.copy(runtime.args)
+    args.num_inference_steps = requested
+    return self.acquire(args)
 
   def current(self) -> Optional[ModelRuntime]:
     with self._lock:

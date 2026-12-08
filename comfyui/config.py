@@ -153,7 +153,8 @@ def build_args(
 def load_key(args) -> str:
   """Build a stable key for the resident model and optimization recipe.
 
-  Sampling fields are intentionally excluded so prompt/seed/size/steps do not reload the model.
+  Prompt/seed/size are excluded so request-level sampling changes do not reload the model. Step
+  count is included because cache presets and warmup can depend on it.
 
   :param args: Resolved serve Namespace.
   :returns: Hex digest of the load-relevant fields.

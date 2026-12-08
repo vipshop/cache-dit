@@ -13,7 +13,16 @@ class _FakeEngine:
 
   def cache_stats(self, logging=False):
     del logging
-    return [{"accumulated_cached_steps": 2, "accumulated_executed_steps": 4}]
+    return [
+      {
+        "accumulated_cached_steps": 2,
+        "accumulated_executed_steps": 4
+      },
+      {
+        "accumulated_cached_steps": 1,
+        "accumulated_executed_steps": 4
+      },
+    ]
 
 
 class _FakePipe:
@@ -96,6 +105,7 @@ def test_runtime_reuses_and_infers(fake_runtime):
   assert stats[0]["accumulated_cached_steps"] == 2
   assert metadata["size"] == "8x8"
   assert manager.status()["cache_steps"] == 2
+  assert manager.status()["cache_steps_by_rank"] == [2, 1]
 
 
 def test_runtime_reloads_on_recipe_change_and_closes(fake_runtime):
@@ -125,6 +135,64 @@ def test_status_visible_and_unload_rejected_while_starting(fake_runtime):
   manager._runtime = runtime
   assert manager.status()["state"] == "STARTING"
   assert manager.unload() is False
+
+
+def test_ensure_steps_rebuilds_non_fixed_runtime(fake_runtime, monkeypatch):
+  manager, args, _ = fake_runtime
+  runtime = runtime_module.ModelRuntime(args)
+  runtime.mapper = SimpleNamespace(native_steps=50, locked_steps=None)
+  runtime.state = "READY"
+  manager._runtime = runtime
+  captured = {}
+
+  def fake_acquire(new_args):
+    captured["args"] = new_args
+    return "rebuilt"
+
+  monkeypatch.setattr(manager, "acquire", fake_acquire)
+  assert manager.ensure_steps(runtime, 30) == "rebuilt"
+  assert captured["args"].num_inference_steps == 30
+
+
+def test_ensure_steps_reuses_matching_current_runtime(fake_runtime):
+  manager, args, _ = fake_runtime
+  runtime = runtime_module.ModelRuntime(args)
+  runtime.mapper = SimpleNamespace(native_steps=50, locked_steps=None)
+  runtime.state = "READY"
+  current = runtime_module.ModelRuntime(args)
+  current.mapper = SimpleNamespace(native_steps=30, locked_steps=None)
+  current.state = "READY"
+  manager._runtime = current
+  assert manager.ensure_steps(runtime, 30) is current
+
+
+def test_ensure_steps_keeps_fixed_step_runtime(fake_runtime):
+  manager, args, _ = fake_runtime
+  runtime = runtime_module.ModelRuntime(args)
+  runtime.mapper = SimpleNamespace(native_steps=6, locked_steps=6)
+  runtime.state = "READY"
+  manager._runtime = runtime
+  assert manager.ensure_steps(runtime, 7) is runtime
+
+
+def test_ensure_steps_does_not_reuse_stale_handle(fake_runtime, monkeypatch):
+  manager, args, _ = fake_runtime
+  stale = runtime_module.ModelRuntime(args)
+  stale.mapper = SimpleNamespace(native_steps=50, locked_steps=None)
+  stale.state = "CLOSED"
+  current = runtime_module.ModelRuntime(args)
+  current.mapper = SimpleNamespace(native_steps=30, locked_steps=None)
+  current.state = "READY"
+  manager._runtime = current
+  captured = {}
+
+  def fake_acquire(new_args):
+    captured["args"] = new_args
+    return "rebuilt"
+
+  monkeypatch.setattr(manager, "acquire", fake_acquire)
+  assert manager.ensure_steps(stale, 50) == "rebuilt"
+  assert captured["args"].num_inference_steps == 50
 
 
 def test_status_not_blocked_during_slow_start(fake_runtime, monkeypatch):

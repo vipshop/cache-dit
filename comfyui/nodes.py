@@ -191,6 +191,10 @@ class CacheDiTSample:
     images=None,
     mask=None,
   ):
+    requested_steps = int(num_inference_steps)
+    if requested_steps > 0 and hasattr(RUNTIMES, "ensure_steps"):
+      model = RUNTIMES.ensure_steps(model, requested_steps)
+
     data: dict[str, Any] = {"prompt": prompt, "seed": int(seed)}
     if negative_prompt:
       data["negative_prompt"] = negative_prompt
@@ -198,8 +202,8 @@ class CacheDiTSample:
       data["width"] = int(width)
     if int(height) > 0:
       data["height"] = int(height)
-    if int(num_inference_steps) > 0:
-      data["num_inference_steps"] = int(num_inference_steps)
+    if requested_steps > 0:
+      data["num_inference_steps"] = requested_steps
     if float(guidance_scale) >= 0:
       data["guidance_scale"] = float(guidance_scale)
     if float(true_cfg_scale) >= 0:
