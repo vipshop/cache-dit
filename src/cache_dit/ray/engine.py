@@ -746,6 +746,17 @@ class RayPipelineEngine:
 
     return all(ray.get([actor.few_shot_ready.remote() for actor in self._actors]))
 
+  def cache_stats(self, logging: bool = False) -> list[dict[str, Any]]:
+    """Collect cache counters from every pipeline actor.
+
+    :param logging: Whether each actor should log its cache summary.
+    :returns: One serializable counter mapping per rank.
+    """
+
+    if not self._actors:
+      return []
+    return ray.get([actor.cache_stats.remote(logging) for actor in self._actors])
+
   def _kill_workers(self) -> None:
     for actor in self._actors:
       try:

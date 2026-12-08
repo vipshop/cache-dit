@@ -495,9 +495,10 @@ def resolve_cache_params(raw: Optional[Dict[str, str]]) -> Tuple[Optional[str], 
   cache_type = raw.get("type", "DBCache").lower()
   options = {key: text for key, text in raw.items() if key != "type"}
   fields: Dict[str, Any] = {}
-  for key, text in options.items():
+  for raw_key, text in options.items():
+    key = raw_key.strip().lower()
     if key not in CACHE_PARAM_SPECS:
-      raise ValueError(f"Unknown --cache-config key '{key}'. Expected one of "
+      raise ValueError(f"Unknown --cache-config key '{raw_key}'. Expected one of "
                        f"{sorted(CACHE_PARAM_SPECS)}.")
     canonical = CACHE_PARAM_ALIASES.get(key, key)
     if canonical in fields:
@@ -505,7 +506,7 @@ def resolve_cache_params(raw: Optional[Dict[str, str]]) -> Tuple[Optional[str], 
     try:
       fields[canonical] = CACHE_PARAM_SPECS[key](text)
     except (ValueError, argparse.ArgumentTypeError) as error:
-      raise ValueError(f"Invalid --cache-config '{key}={text}': {error}") from error
+      raise ValueError(f"Invalid --cache-config '{raw_key}={text}': {error}") from error
   return cache_type, fields
 
 

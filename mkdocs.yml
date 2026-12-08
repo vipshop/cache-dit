@@ -77,6 +77,7 @@ nav:
       - Config with YAML: user_guide/LOAD_CONFIGS.md
       - Environment Variables: user_guide/ENV.md
       - Serving Deployment: user_guide/SERVING.md
+      - ComfyUI Integration: user_guide/COMFYUI.md
       - Metrics Tools: user_guide/METRICS.md
       - Profiler Usage: user_guide/PROFILER.md
       - API Docmentation: user_guide/API_DOCS.md
