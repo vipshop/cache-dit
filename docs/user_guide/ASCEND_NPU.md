@@ -190,20 +190,23 @@ same visibility and selects its logical NPU by rank.
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=3,5 python3 -m cache_dit.generate flux \
-  --parallel-config 'ulysses=2' --attn-config type=_native_npu --launcher local
+  --parallel-config 'ulysses=2' --attn-config type=native --launcher local
 ```
 
 If the container remaps two mounted NPUs to device IDs 0 and 1, set `ASCEND_RT_VISIBLE_DEVICES=0,1` inside the container.
+
+Use the `native` attention backend for Ulysses on Ascend. The `_native_npu` context-parallel path
+currently lacks the attention callback that Ulysses requires.
 
 The multi-device `--launcher ray` mode is CUDA-only. The separate `--ray-device npu` option
 selects the [single-worker Ray path](SERVING.md#serve-on-one-ascend-npu). You can still start ranks
 with `torchrun`; in that case the built-in launcher is skipped.
 
 ```bash
-torchrun --nproc_per_node=4 -m cache_dit.generate flux --parallel-config 'ulysses=4' --attn-config type=_native_npu
-torchrun --nproc_per_node=4 -m cache_dit.generate zimage --parallel-config 'ulysses=4' --attn-config type=_native_npu
-torchrun --nproc_per_node=4 -m cache_dit.generate qwen_image --parallel-config 'ulysses=4' --attn-config type=_native_npu
-torchrun --nproc_per_node=4 -m cache_dit.generate flux --parallel-config 'ulysses=4' --cache-config 'type=DBCache' --attn-config type=_native_npu
-torchrun --nproc_per_node=4 -m cache_dit.generate zimage --parallel-config 'ulysses=4' --cache-config 'type=DBCache' --attn-config type=_native_npu
-torchrun --nproc_per_node=4 -m cache_dit.generate qwen_image --parallel-config 'ulysses=4' --cache-config 'type=DBCache' --attn-config type=_native_npu
+torchrun --nproc_per_node=4 -m cache_dit.generate flux --parallel-config 'ulysses=4' --attn-config type=native
+torchrun --nproc_per_node=4 -m cache_dit.generate zimage --parallel-config 'ulysses=4' --attn-config type=native
+torchrun --nproc_per_node=4 -m cache_dit.generate qwen_image --parallel-config 'ulysses=4' --attn-config type=native
+torchrun --nproc_per_node=4 -m cache_dit.generate flux --parallel-config 'ulysses=4' --cache-config 'type=DBCache' --attn-config type=native
+torchrun --nproc_per_node=4 -m cache_dit.generate zimage --parallel-config 'ulysses=4' --cache-config 'type=DBCache' --attn-config type=native
+torchrun --nproc_per_node=4 -m cache_dit.generate qwen_image --parallel-config 'ulysses=4' --cache-config 'type=DBCache' --attn-config type=native
 ```
