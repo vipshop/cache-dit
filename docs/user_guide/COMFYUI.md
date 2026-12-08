@@ -4,7 +4,7 @@ ComfyUI nodes that run generation through cache-dit instead of ComfyUI's native 
 The nodes own model loading, sampling and VAE/TE execution; cache-dit applies cache,
 quantization, parallelism, compile and offload inside its Ray workers.
 
-![Configured H3-Image ComfyUI workflow](https://raw.githubusercontent.com/vipshop/cache-dit/dev/docs/assets/comfyui_h3_image_quickstart.png)
+![Configured H3-Image ComfyUI workflow](../assets/comfyui_h3_image_quickstart.png)
 
 This guide starts with the four-GPU `MiniMax-H3-Image` recipe: `TP2 + Ulysses2`, UAA,
 text-encoder parallelism, FP6 communication quantization and the checkpoint's fixed
@@ -131,7 +131,7 @@ Open `http://127.0.0.1:8199`.
 ### 2. Load the example workflow
 
 Use **Workflows → Open** and select
-[`comfyui/examples/minimax_h3_image_quickstart.json`](https://github.com/vipshop/cache-dit/blob/dev/comfyui/examples/minimax_h3_image_quickstart.json),
+[`comfyui/examples/minimax_h3_image_quickstart.json`](../../comfyui/examples/minimax_h3_image_quickstart.json),
 or create the three nodes manually:
 
 `Cache-DiT Model → Cache-DiT Sample → Save Image`
