@@ -78,15 +78,28 @@ python -c "import cache_dit; print(cache_dit.__file__)"
 Restart ComfyUI after linking. The node pack itself is source-only; it is not installed by
 the cache-dit wheel.
 
-### 3. Set the local H3-Image checkpoint
+### 3. Put the local checkpoint path in the workflow JSON
 
-```bash
-export MINIMAX_H3_IMAGE_DIR=/path/to/MiniMax-H3-Image
+The example workflows use the local path directly in the Model node's `model` widget.
+For `comfyui/examples/minimax_h3_image_quickstart.json`, replace the first item of node
+`id: 1`'s `widgets_values` array:
+
+```json
+"widgets_values": [
+  "/path/to/MiniMax-H3-Image",
+  "T2I",
+  "<launch_yaml>",
+  1,
+  0,
+  "",
+  "",
+  "auto"
+]
 ```
 
-The example workflow can also use the checkpoint path directly in the `model` widget.
-The model directory must contain the H3-Image `modular_model_index.json`, transformer,
-conditioner, VAE and scheduler assets.
+The same path can be entered in the ComfyUI Model node's `model` field. The model
+directory must contain the H3-Image `modular_model_index.json`, transformer, conditioner,
+VAE and scheduler assets.
 
 ### 4. Check GPUs and start
 
@@ -99,7 +112,6 @@ same Python environment where `cache_dit` is installed:
 
 ```bash
 CUDA_VISIBLE_DEVICES=4,5,6,7 \
-MINIMAX_H3_IMAGE_DIR=/path/to/MiniMax-H3-Image \
 python main.py --listen 127.0.0.1 --port 8199
 ```
 
@@ -122,7 +134,6 @@ checkpoint rejects other step counts, and cache-dit logs a warning and ignores t
 
 ```bash
 CUDA_VISIBLE_DEVICES=4,5,6,7 \
-MINIMAX_H3_IMAGE_DIR=/path/to/MiniMax-H3-Image \
 python main.py --listen 127.0.0.1 --port 8199
 ```
 
