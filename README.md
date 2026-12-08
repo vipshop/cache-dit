@@ -101,6 +101,12 @@ curl -s http://localhost:8000/v1/images/generations --json '{"prompt": "A glass 
   <img src=docs/assets/quantization_qwen21_turbo.png >
 </div>
 
+<p align="justify"><b>ComfyUI Integration</b>: Cache-DiT is integrated with ComfyUI. The nodes own model loading, sampling and VAE/TE execution; cache-dit applies cache, quantization, parallelism, compile and offload inside its Ray workers. </p>
+
+<div align="center">
+  <img src=https://raw.githubusercontent.com/vipshop/cache-dit/main/docs/assets/comfyui_h3_image_quickstart.png >
+</div>
+
 <p align="justify">More commands: 📘<a href="https://cache-dit.readthedocs.io/en/latest/EXAMPLES/">quick examples</a>. The <a href="https://cache-dit.readthedocs.io/en/latest/user_guide/COMFYUI/"> ComfyUI </a> usage and the full documentation are available at 📘<a href="https://cache-dit.readthedocs.io/en/latest/">cache-dit.io</a>.</p>
 
 ## 🌐Community Integration
