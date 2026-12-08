@@ -134,7 +134,7 @@ def _pika_h3_flex_input_data(reference_package: Optional[str] = None, **kwargs) 
   :param kwargs: Forwarded to `ModelInput`.
   :returns: The input holder, pointed at that package's reference classes.
   """
-  input_data = ModelInput(**kwargs)
+  input_data = ModelInput(use_num_inference_steps=False, **kwargs)
   input_data.reference_package = reference_package or _PIKA_H3_FLEX_REFERENCE_PACKAGE
   input_data.reference_class_names = dict(_PIKA_H3_FLEX_REFERENCE_CLASSES)
   return input_data
@@ -223,6 +223,12 @@ def _pika_h3_flex_model(
   """
   from ...models.pipelines.pika_h3_flex import resolve_pika_h3_flex
 
+  if args.num_inference_steps not in (None, _PIKA_H3_FLEX_STEPS):
+    raise ValueError(
+      f"Pika H3 Flex samples on a fixed {_PIKA_H3_FLEX_STEPS}-step ladder "
+      f"(`denoising_step_list`) and cannot run {args.num_inference_steps} steps; omit steps or "
+      f"pass {_PIKA_H3_FLEX_STEPS}.")
+
   _minimax_h3_quantize_exclusions(args)
   model_path = _path(_PIKA_H3_FLEX_DEFAULT, args=args)
   weight_name = _pika_h3_flex_adapter_name(model_path, workflow)
@@ -289,7 +295,6 @@ def _pika_h3_flex_t2va_input_data(reference_package: Optional[str]) -> ModelInpu
     height=448,
     width=768,
     num_frames=124,
-    num_inference_steps=_PIKA_H3_FLEX_STEPS,
   )
 
 
@@ -315,7 +320,6 @@ def _pika_h3_flex_fl2va_input_data(args: argparse.Namespace,
     height=448,
     width=768,
     num_frames=124,
-    num_inference_steps=_PIKA_H3_FLEX_STEPS,
   )
 
 
@@ -333,7 +337,6 @@ def _pika_h3_flex_ref2va_input_data(args: argparse.Namespace,
     height=448,
     width=768,
     num_frames=124,
-    num_inference_steps=_PIKA_H3_FLEX_STEPS,
   )
   if not any(
       getattr(args, attr, None)
@@ -356,14 +359,7 @@ def pika_h3_flex_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
   :returns: The Pika H3 Flex t2va model, on the official pipeline when it is importable.
   """
   model, reference_package = _pika_h3_flex_model(args, workflow="t2va", task_type=TaskType.T2VA)
-  model.input_data = _pika_h3_flex_input_data(
-    reference_package=reference_package,
-    prompt=_PIKA_H3_FLEX_T2VA_PROMPT,
-    height=448,
-    width=768,
-    num_frames=124,
-    num_inference_steps=_PIKA_H3_FLEX_STEPS,
-  )
+  model.input_data = _pika_h3_flex_t2va_input_data(reference_package)
   return model
 
 

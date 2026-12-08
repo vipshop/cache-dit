@@ -289,3 +289,64 @@ def test_mapping_rejects_mask_when_pipeline_has_no_mask_parameter(edit_model):
       mask=Image.new("L", (16, 16)),
     )
   assert error.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+  "field,schedule,expected_steps",
+  [
+    ("sample_sigmas", [1.0, 0.5, 0.0], 2),
+    ("sample_sigmas", [1.0, 0.5], 2),
+    ("denoising_step_list", [1000, 750, 500, 250, 100, 40, 0], 6),
+    ("denoising_step_list", [0.999, 0.866, 0.634, 0.342], 4),
+  ],
+)
+def test_mapping_schedule_counts_only_terminal_zero_as_an_extra_point(audio_video_model, field,
+                                                                      schedule, expected_steps):
+  setattr(audio_video_model.pipe.config, field, schedule)
+  mapper = RequestMapper(audio_video_model, "fake")
+  assert mapper.native_steps == expected_steps
+  assert mapper.locked_steps == expected_steps
+
+
+def test_mapping_denoising_step_list_locks_steps(audio_video_model):
+  audio_video_model.pipe.config.denoising_step_list = [1000, 750, 500, 250, 100, 40, 0]
+  audio_video_model.input_data.use_num_inference_steps = False
+  audio_video_model.input_kwargs.pop("num_inference_steps", None)
+  mapper = RequestMapper(audio_video_model, "pika_h3_flex")
+
+  assert mapper.native_steps == 6
+  assert mapper.locked_steps == 6
+  with pytest.raises(ServeError, match="locked to 6") as error:
+    mapper.map_video({"prompt": "fox", "num_inference_steps": 4})
+  assert error.value.status_code == 400
+  assert error.value.code == "steps_locked"
+  assert error.value.param == "num_inference_steps"
+
+  kwargs, _, _, _, _ = mapper.map_video({"prompt": "fox", "num_inference_steps": 6})
+  assert "num_inference_steps" not in kwargs
+  kwargs, _, _, _, _ = mapper.map_video({"prompt": "fox"})
+  assert "num_inference_steps" not in kwargs
+
+
+def test_mapping_video_aligns_max_duration_boundary_like_the_pipeline(audio_video_model):
+  mapper = RequestMapper(audio_video_model, "pika_h3_flex")
+
+  for key, value, expected_frames in (
+    ("seconds", "15", 362),
+    ("num_frames", 360, 362),
+    ("num_frames", 340, 345),
+    ("num_frames", 345, 345),
+    ("seconds", "5", 124),
+  ):
+    kwargs, _, _, num_frames, fps = mapper.map_video({"prompt": "fox", key: value})
+    assert num_frames == expected_frames
+    # The pipeline validates then aligns its input; only the response reports the aligned count.
+    assert kwargs["num_frames"] == min(expected_frames, 360)
+    assert fps == 24.0
+
+  for key, value in (("seconds", "15.01"), ("num_frames", 361)):
+    with pytest.raises(ServeError, match="requested duration") as error:
+      mapper.map_video({"prompt": "fox", key: value})
+    assert error.value.status_code == 400
+    assert error.value.param == key
+    assert error.value.code == "unsupported_value"

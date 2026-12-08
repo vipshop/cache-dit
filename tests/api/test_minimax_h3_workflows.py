@@ -547,6 +547,74 @@ def test_cache_teardown_visits_the_partition_the_pipeline_actually_has(monkeypat
   assert released == [module]
 
 
+def test_svdq_few_shot_deferred_move_tracks_transformer_ref(monkeypatch):
+  """`ref2va` owns `transformer_ref`, so SVDQ few-shot must defer pipe.to() and clean up handles."""
+  from cache_dit.cli import optimize as optimize_mod
+  from cache_dit.cli import quantize as quantize_mod
+  from cache_dit.cli import utils as utils_mod
+
+  target_device = torch.device("cpu")
+  monkeypatch.setattr(optimize_mod, "get_rank_device", lambda: (0, target_device))
+  monkeypatch.setattr(quantize_mod, "get_rank_device", lambda: (0, target_device))
+
+  transformer_ref = torch.nn.Linear(2, 2)
+  transformer_ref._svdq_pending_quantization = True
+  transformer_ref._svdq_few_shot_controller = SimpleNamespace(context=SimpleNamespace(
+    svdq_kwargs={
+      "smooth_strategy": "few_shot",
+      "layerwise_offload": True,
+      "defer_move_to_execution_device": True,
+    }))
+  move_calls = []
+  pipe = SimpleNamespace(transformer_ref=transformer_ref)
+  pipe.pipe = pipe
+  pipe.to = lambda device: move_calls.append(torch.device(device))
+
+  args = utils_mod.maybe_postprocess_args(get_args(parse=False).parse_args([]))
+  optimize_mod.maybe_apply_optimization(args, pipe)
+
+  assert move_calls == []
+  callbacks = getattr(transformer_ref, "_svdq_post_quantize_callbacks", [])
+  assert len(callbacks) == 1
+
+  removed = []
+  transformer_ref._svdq_pending_quantization = False
+  transformer_ref._svdq_runtime_layerwise_offload_handle = SimpleNamespace(
+    remove=lambda: removed.append("removed"))
+  callbacks[0](transformer_ref)
+
+  assert move_calls == []
+  assert pipe._svdq_move_to_device_after_forward == target_device
+  assert utils_mod.maybe_finalize_deferred_svdq_pipe_move(pipe) is True
+  assert removed == ["removed"]
+  assert move_calls == [target_device]
+  assert not hasattr(transformer_ref, "_svdq_runtime_layerwise_offload_handle")
+  assert not hasattr(pipe, "_svdq_move_to_device_after_forward")
+
+
+def test_svdq_few_shot_deferred_move_accepts_block_adapter():
+  """Ray passes a BlockAdapter; callback registration must still reach the underlying pipeline."""
+  from cache_dit.caching import BlockAdapter
+  from cache_dit.quantization.svdquant.deferred import (
+    register_deferred_few_shot_pipeline_move_callbacks, )
+
+  transformer_ref = torch.nn.Linear(2, 2)
+  transformer_ref._svdq_pending_quantization = True
+  transformer_ref._svdq_few_shot_controller = SimpleNamespace(context=SimpleNamespace(
+    svdq_kwargs={
+      "smooth_strategy": "few_shot",
+      "layerwise_offload": True,
+      "defer_move_to_execution_device": True,
+    }))
+  pipe = SimpleNamespace(transformer_ref=transformer_ref)
+  pipe.pipe = pipe
+  pipe.to = lambda device: None
+  adapter = BlockAdapter(pipe=pipe, transformer=transformer_ref)
+
+  assert register_deferred_few_shot_pipeline_move_callbacks(adapter, "cpu") is True
+  assert len(getattr(transformer_ref, "_svdq_post_quantize_callbacks", [])) == 1
+
+
 @pytest.mark.parametrize("flags,collector,stack,nvtx,layerwise", [
   ([], "torch", True, False, False),
   (["--profile-with-stack"], "torch", True, False, False),

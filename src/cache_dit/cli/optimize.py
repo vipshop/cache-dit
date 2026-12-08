@@ -24,7 +24,7 @@ from .offload import (
   maybe_generic_module_offload,
   maybe_vae_tiling_or_slicing,
 )
-from ..utils import parse_text_encoder
+from ..utils import iter_transformer_modules, parse_text_encoder
 from .parallel import get_rank_device, prepare_extra_parallel_modules
 from .quantize import (
   _register_deferred_few_shot_pipeline_move_callbacks,
@@ -38,16 +38,23 @@ from .quantize import (
 logger = init_logger(__name__)
 
 
+def _steps_mask_total(args, cache_config, default_num_inference_steps):
+  """Resolve the number of denoising steps represented by a computation mask."""
+  if default_num_inference_steps is not None:
+    return default_num_inference_steps
+  cache_steps = getattr(cache_config, "num_inference_steps", None)
+  if cache_steps is not None:
+    return cache_steps
+  assert (args.num_inference_steps
+          is not None), "num_inference_steps (--steps) must be provided for steps mask."
+  return args.num_inference_steps
+
+
 def _build_dbcache_config(args, cache_config, default_num_inference_steps, **kwargs):
   steps_computation_mask = None
   if args.steps_mask and args.mask_policy is not None:
     logger.info(f"Using steps computation mask with policy: {args.mask_policy} for caching.")
-    if default_num_inference_steps is None:
-      assert (args.num_inference_steps
-              is not None), "num_inference_steps (--steps) must be provided for steps mask."
-      num_inference_steps = args.num_inference_steps
-    else:
-      num_inference_steps = default_num_inference_steps
+    num_inference_steps = _steps_mask_total(args, cache_config, default_num_inference_steps)
     steps_computation_mask = steps_mask(
       total_steps=num_inference_steps,
       mask_policy=args.mask_policy,
@@ -302,12 +309,7 @@ def maybe_apply_optimization(
       # Caching and Parallelism
       if args.steps_mask and args.mask_policy is not None:
         logger.info(f"Using steps computation mask with policy: {args.mask_policy} for caching.")
-        if default_num_inference_steps is None:
-          assert (args.num_inference_steps
-                  is not None), "num_inference_steps (--steps) must be provided for steps mask."
-          num_inference_steps = args.num_inference_steps
-        else:
-          num_inference_steps = default_num_inference_steps
+        num_inference_steps = _steps_mask_total(args, cache_config, default_num_inference_steps)
         steps_computation_mask = steps_mask(
           total_steps=num_inference_steps,
           mask_policy=args.mask_policy,
@@ -419,8 +421,8 @@ def maybe_apply_optimization(
   else:
     pipe = pipe_or_adapter
   should_skip_initial_pipeline_move = any(
-    _should_skip_initial_few_shot_pipeline_move(getattr(pipe, name, None))
-    for name in ("transformer", "transformer_2")) if pipe is not None else False
+    _should_skip_initial_few_shot_pipeline_move(transformer)
+    for _, transformer in iter_transformer_modules(pipe))
   _register_deferred_few_shot_pipeline_move_callbacks(args, pipe)
 
   # CPU Offload

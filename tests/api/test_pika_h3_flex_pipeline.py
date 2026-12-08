@@ -314,6 +314,19 @@ def test_cache_config_is_a_six_step_single_forward_ladder():
     assert config.max_continuous_cached_steps == 1
 
 
+def test_pipeline_declares_the_fixed_terminal_zero_schedule():
+  pipe = PikaH3FlexModularPipeline(blocks=PikaH3FlexBlocks())
+  assert list(pipe.config.denoising_step_list) == [1000, 750, 500, 250, 100, 40, 0]
+
+
+def test_steps_mask_uses_the_fixed_ladder_without_num_inference_steps():
+  from cache_dit.cli.optimize import _steps_mask_total
+
+  config = _pika_h3_flex_cache_config(_cache_args(), "t2va")
+  args = SimpleNamespace(num_inference_steps=None)
+  assert _steps_mask_total(args, config, None) == _PIKA_H3_FLEX_STEPS
+
+
 def test_cache_config_passes_the_block_counts_through():
   config = _pika_h3_flex_cache_config(_cache_args(Fn_compute_blocks=2, Bn_compute_blocks=4), "t2va")
   # Hardcoding these would make the threshold sweep silently ignore the `Fn` / `Bn` keys.
@@ -388,3 +401,39 @@ def test_adapter_guard_fails_fast_instead_of_sampling_the_bare_trunk(tmp_path):
   assert _pika_h3_flex_adapter_name(str(tmp_path), "fl2va") == "fl2va/adapter.safetensors"
   assert _pika_h3_flex_adapter_name(str(tmp_path), "ref2va") == "ref2va/adapter.safetensors"
   assert os.path.exists(tmp_path / "fl2va" / "adapter.safetensors")
+
+
+def test_disable_fuse_lora_is_a_boolean_flag():
+  from cache_dit.cli.utils import get_base_args
+
+  parser = get_base_args(parse=False)
+  assert parser.parse_args([]).disable_fuse_lora is False
+  assert parser.parse_args(["--disable-fuse-lora"]).disable_fuse_lora is True
+  with pytest.raises(SystemExit):
+    parser.parse_args(["--disable-fuse-lora", "false"])
+
+
+@pytest.mark.parametrize("model_name", [
+  "pika_h3_flex",
+  "pika_h3_flex_fl2va",
+  "pika_h3_flex_ref2va",
+])
+def test_pika_h3_flex_locks_steps_and_drops_num_inference_steps(model_name):
+  from cache_dit.cli.registers import ModelRegistry
+  from cache_dit.cli.utils import get_base_args, maybe_postprocess_args
+
+  parser = get_base_args(parse=False)
+  default_args = maybe_postprocess_args(
+    parser.parse_args(["--sampling-config", "generator_device=cpu"]))
+  model = ModelRegistry.get_model(default_args, model_name)
+  assert model.input_data.use_num_inference_steps is False
+  assert "num_inference_steps" not in model.input_data.data(default_args)
+
+  six_step_args = maybe_postprocess_args(
+    parser.parse_args(["--sampling-config", "steps=6,generator_device=cpu"]))
+  six_step_model = ModelRegistry.get_model(six_step_args, model_name)
+  assert "num_inference_steps" not in six_step_model.input_data.data(six_step_args)
+
+  bad_step_args = maybe_postprocess_args(parser.parse_args(["--sampling-config", "steps=4"]))
+  with pytest.raises(ValueError, match="fixed 6-step ladder"):
+    ModelRegistry.get_model(bad_step_args, model_name)

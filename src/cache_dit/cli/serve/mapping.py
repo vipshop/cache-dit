@@ -63,17 +63,21 @@ class RequestMapper:
                        "The selected IE2I pipeline does not accept an image input.",
                        code="unsupported_task")
 
-    sample_sigmas = getattr(getattr(self.pipe, "config", None), "sample_sigmas", None)
+    pipe_config = getattr(self.pipe, "config", None)
+    sample_sigmas = getattr(pipe_config, "sample_sigmas", None)
+    denoising_step_list = getattr(pipe_config, "denoising_step_list", None)
     configured_steps = getattr(self.args, "_serve_locked_steps", None)
-    native_steps = configured_steps or self.base_kwargs.get("num_inference_steps")
-    if sample_sigmas is not None:
-      # Diffusers schedules store N+1 sigma points for N denoising steps; a
-      # terminal zero marks the end of the grid. Some model configs omit it.
-      sigmas = list(sample_sigmas)
-      native_steps = len(sigmas) - 1 if sigmas and float(sigmas[-1]) == 0 else len(sigmas)
+    schedule = sample_sigmas if sample_sigmas is not None else denoising_step_list
+    if schedule is not None:
+      # Schedules store N+1 points for N denoising steps only when a terminal zero marks the end.
+      values = list(schedule)
+      native_steps = len(values) - 1 if values and float(values[-1]) == 0 else len(values)
+    else:
+      native_steps = configured_steps or self.base_kwargs.get("num_inference_steps")
     self.native_steps = native_steps
-    self.locked_steps = (native_steps if (configured_steps is not None or self.args.steps_mask
-                                          or sample_sigmas is not None) else None)
+    self.locked_steps = (native_steps if
+                         (configured_steps is not None or self.args.steps_mask or sample_sigmas
+                          is not None or denoising_step_list is not None) else None)
     extensions = {
       "seed", "num_inference_steps", "guidance_scale", "true_cfg_scale", "negative_prompt"
     }
@@ -231,9 +235,7 @@ class RequestMapper:
     frames_per_chunk = getattr(self.pipe, "vae_frames_per_chunk", None)
     latents_per_chunk = getattr(self.pipe, "vae_latents_per_chunk", None)
     if frames_per_chunk is not None and latents_per_chunk is not None:
-      while num_frames % frames_per_chunk != latents_per_chunk:
-        num_frames += 1
-      return num_frames
+      return num_frames + (latents_per_chunk - num_frames) % frames_per_chunk
     temporal_scale = getattr(self.pipe, "vae_scale_factor_temporal", None)
     if temporal_scale and num_frames % temporal_scale != 1:
       num_frames = num_frames // temporal_scale * temporal_scale + 1
@@ -268,23 +270,28 @@ class RequestMapper:
         raise _bad_request("num_frames must be positive.", param="num_frames")
     else:
       num_frames = int(kwargs.get("num_frames", round(4 * fps)))
-    aligned_frames = self._align_num_frames(num_frames)
-    duration = aligned_frames / fps
     min_duration = getattr(self.pipe, "min_duration", None)
     max_duration = getattr(self.pipe, "max_duration", None)
+    # Match the pipeline contract: bound the request, then align it up to the next valid chunk.
+    requested_duration = seconds if seconds_value is not None else num_frames / fps
+    if max_duration is not None and requested_duration > max_duration:
+      raise _bad_request(
+        f"The requested duration {requested_duration:g}s exceeds this model's maximum "
+        f"{max_duration:g}s at {fps:g} fps.",
+        param="seconds" if seconds_value is not None else "num_frames",
+        code="unsupported_value")
+    aligned_frames = self._align_num_frames(num_frames)
+    duration = aligned_frames / fps
     if min_duration is not None and duration < min_duration:
       raise _bad_request(
         f"The aligned duration {duration:g}s is shorter than this model's minimum "
         f"{min_duration:g}s at {fps:g} fps.",
         param="seconds" if seconds_value is not None else "num_frames",
         code="unsupported_value")
-    if max_duration is not None and duration > max_duration:
-      raise _bad_request(
-        f"The aligned duration {duration:g}s exceeds this model's maximum "
-        f"{max_duration:g}s at {fps:g} fps.",
-        param="seconds" if seconds_value is not None else "num_frames",
-        code="unsupported_value")
-    kwargs["num_frames"] = aligned_frames
+    # The pipeline validates its input before aligning it, so do not feed back an aligned value
+    # above the input ceiling; it will produce the same aligned frame count internally.
+    kwargs["num_frames"] = (min(aligned_frames, math.floor(max_duration * fps))
+                            if max_duration is not None else aligned_frames)
     return aligned_frames, fps
 
   def map_video(self, data: dict[str, Any]) -> tuple[dict[str, Any], int, str, int, float]:

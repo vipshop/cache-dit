@@ -318,7 +318,7 @@ the AdaLN tables are actually streamed (no transformer quantization and no `tp`)
 | `--profile-activities` | `CPU GPU` | Any of `CPU`, `GPU`, `MEM` |
 | `--profile-with-stack` | True | Record stacks |
 | `--profile-record-shapes` | True | Record tensor shapes |
-| `--disable-fuse-lora` | None | Skip `fuse_lora` even when LoRA weights are given |
+| `--disable-fuse-lora` | False | Skip `fuse_lora` even when LoRA weights are given |
 
 ## `cache_dit.serve`
 

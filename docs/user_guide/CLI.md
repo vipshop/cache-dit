@@ -123,7 +123,7 @@ has been renamed.
 | `--profile-activities` | Profiler activities | One or more of `CPU`, `GPU`, `MEM`; default `CPU GPU` |
 | `--profile-with-stack` | Record stacks | Boolean; default True |
 | `--profile-record-shapes` | Record tensor shapes | Boolean; default True |
-| `--disable-fuse-lora` | Skip `fuse_lora` even when LoRA weights are supplied | Boolean; default None (fuse when provided) |
+| `--disable-fuse-lora` | Skip `fuse_lora` even when LoRA weights are supplied | Flag; default False |
 
 ### Cache and calibrator
 

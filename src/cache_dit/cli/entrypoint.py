@@ -318,8 +318,8 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
                       default=True,
                       help="profile record shapes for better analysis")
   parser.add_argument("--disable-fuse-lora",
-                      type=str,
-                      default=None,
+                      action="store_true",
+                      default=False,
                       help="Disable fuse_lora even if lora weights are provided.")
 
   args_or_parser = parser.parse_args() if parse else parser
