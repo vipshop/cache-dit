@@ -4,19 +4,44 @@
 
 ---
 
-## 一、核心设计理念
+## 一、为什么做 TP-Overlap
+
+在多卡张量并行（TP）里，每个**按行切分（RowwiseParallel）**的线性层（如 `attn.to_out`、`ffn.down_proj`）都要按顺序做两件事：**本地算完 GEMM → 跨卡做一次 AllReduce 求和**。
+
+在 RTX PRO 5000 / 6000 这类 SM120 工作站上，这一步的开销会被明显放大：
+
+1. **计算快、通信慢且串行执行**：SM120 的 FP8 算力高，但卡间走 PCIe 而非 NVLink。基线实测中，单次串行 NCCL `AllReduce` 耗时是本地 FP8 GEMM 的 **3.5–3.7 倍**；默认在同一 CUDA 上下文里串行执行，计算期间 PCIe 链路空闲，通信期间上百个 SM 又处于等待状态。
+2. **多精度缺少统一的 DTensor 适配层**：Cache-DiT 中 Native FP8、SVDQ W8A8 和普通 BF16 的行并行层此前各自实现，无法在混合精度部署下复用同一套通算重叠机制。
+3. **PyTorch 原生 Async TP 不适用**：PyTorch Async TP 要求把整个模型改成 Sequence Parallelism（改张量布局、拆 `ReduceScatter`/`AllGather`），且只支持 `torch.compile` 下的原生 `mm` / `_scaled_mm`，无法覆盖 Cache-DiT 的自定义 FP8 和 SVDQ 算子，在 FP8 下还容易因 Python 派发开销反而变慢。
+
+因此，本实现采用**不改模型结构、按行分段流水**的方案：将整块 GEMM 沿行（token）维度切成多段，算完第一段就立即启动 PCIe 传输，同时继续算下一段并对已到达的数据做归约，把计算和归约隐藏进 PCIe 通信时间里。
+
+---
+
+## 二、核心设计理念
+
+### 1. 架构选型：DMA 搬运 + 本地累加 + 硬件 MemOp 无自旋握手
+
+在 PCIe 拓扑下，TP Row Parallel linear 层的 `GEMM + AllReduce` 瓶颈在于**通信大于计算**，overlap 的核心是先把通信做快，再用通信窗口去掩盖计算。围绕“压低通信耗时、最大程度复用既有量化内核”这一目标，本实现采用如下选型：
+
+- **拆分 AllReduce，用 Copy Engine + 硬件 MemOp 替代 SM-Push**：数据量充足时，实测 TP2、PCIe 5.0 ×16 下 NCCL `RING_LL` 有效带宽约 `36.0–38.9 GB/s`，FlashInfer PCIe AllReduce 上限仅 `~40 GB/s`，而硬件 Copy Engine DMA 可达 `~53.5 GB/s`。为此将 AllReduce 拆成“Copy Engine 跨卡搬运”与“独立本地归约 kernel 累加”两步，并由硬件 `cuStreamBatchMemOp_v2` 完成无自旋握手，让高带宽 DMA 与分段 GEMM 严丝合缝地咬合。
+- **双流并发用 Green Context 隔离资源，4 SM 归约即可不阻塞流水**：分段 GEMM 与本地归约走双流并发，通过 Green Context 做 SM 物理分区，即可将两者的 SMEM、寄存器与硬件工作队列等资源隔离开。SM120 要求按 8 SM 向下对齐划分算力分区；归约 kernel 只要本地吞吐高于 PCIe DMA 搬运带宽，流水线就不会阻塞——本地显存带宽远超 PCIe，加上前序 GEMM 刚写完 `dst`、CE DMA 刚写入 `local_slot`，单遍读写的累加算子可充分吃满大容量 L2 Cache（如 PRO 6000 的 `128 MiB` L2）的命中优势，因此归约区只需 4 个 SM，其余 SM 全部留给 GEMM。
+- **非侵入复用既有计算核，靠“挪指针”驱动分段流水**：Cache-DiT 已集成大量 CUDA/CUTLASS 量化 kernel，为不破坏现有编译与生态、并解耦“硬件 × 负载 × PCIe 拓扑”的调优复杂度，不对既有算子做侵入式修改。类比 GEMM 内部在 SMEM/TMEM 上开缓冲做流水，这里直接在行维和 IPC 环槽上分段推进：底层所有 GEMM kernel 内部都不加 `for (chunk)` 循环，也无需感知分段重叠，只通过计算行偏移修改传入的裸指针。所有“按行推进与并发编排”统一收进 `Plan::run_overlapped()`，各 GEMM 侧仅靠“挪裸指针 + 限 SM / 锁 `split-K` + 考虑 wave quantization 的 tile 选取”即可无痛接入整套流水。
+- **基于既有 DTensor TP 做薄适配，“零模型侵入”**：框架层直接在原有 PyTorch DTensor TP 架构上构建 DTensor 适配器，通过薄 `TpShardLinearMixin` 协议解耦各量化后端，并对未量化 BF16 层直接复用已有 `RowwiseParallel` hook，不改动任何模型代码即可统一接入。
+
+### 2. 核心设计原则
 
 1. **Green Context 隔离换确定性**：让 GEMM 与 AllReduce 独占各自的物理 SM 和独立硬件工作队列（`GREEN_CTX_BALANCED`），以资源隔离换取低干扰、可预期的计算与通信性能。
 2. **少量专用 SM + 按负载权衡通信开销**：
    - **少量 SM 保通信**：按 8 SM 对齐保住计算区，余数给通信（PRO 6000 `184+4`、PRO 5000 `104+6`）——4 SM 归约即达 `418 GB/s`，远超 PCIe 5.0 传输速率，多切反而触发 GEMM wave 掉速（`176+12` 慢 `22.6%`）。
-   - **主力走 Copy Engine**：SM-Push 在 PCIe 5.0 仅 `~40 GB/s` 且占 SM 自旋；换用零 SM 占用的 Copy Engine + 硬件 `cuStreamBatchMemOp_v2`，消灭自旋并打到 `~53.5 GB/s`（折合 97.6% PCIe 5.0 线速）。
+   - **特化实现走 Copy Engine**：TP2/TP4 特化路径采用零 SM 占用的 Copy Engine + 硬件 `cuStreamBatchMemOp_v2`（TP4 辅以 1-CTA 设备屏障），消灭 SM-Push 自旋并打到 `~53.5 GB/s`（折合 97.6% PCIe 5.0 线速）。
    - **FlashInfer 仅复用两模板**：只在 Unit E4M3、TP8 或无 MemOp 时回退，绕过顶层分发，仅直调 `ipc_tp2_remote_push_kernel`（TP2）与 `ipc_rsag_push_param_kernel`（TP4/8）两个 SM-Push 模板。
 3. **CUTLASS 模板解耦“硬件 × 负载 × PCIe 拓扑”调优**：C++ 侧通过 5 档 CUTLASS SM120 SOL 模板与 active SM wave 代价模型（`ceil(tiles / active_sms) × wave_cost`）自动选型，Python 侧按无量纲通算比 $R = T_{\text{gemm}} / T_{\text{comm}}$ 动态分块，将硬件规模、算子形状和 PCIe 拓扑彻底解耦，一套代码泛化 PRO 5000 / PRO 6000。
-4. **协议解耦 + DTensor 薄适配收口**：Torch/pybind 编排与纯 CUDA 通信协议拆分（2,400 行 FlashInfer 头文件锁死在单一回退 TU），计算核直接复用既有 `../fp8/`、`../svdq/` 与 `cuBLASLt`；框架层经 DTensor 薄适配层统一接入，仅暴露布尔开关 `tp_overlap`。
+4. **协议解耦 + DTensor 薄适配收口**：Torch/pybind 编排与纯 CUDA 通信协议拆分（2,400 行 FlashInfer 头文件锁死在单一回退 TU），计算 kernel 直接复用既有 `../fp8/`、`../svdq/` 与 `cuBLASLt`；框架层经 DTensor 薄适配层统一接入，仅暴露布尔开关 `tp_overlap`。
 
 ---
 
-## 二、整体架构与模块组织
+## 三、整体架构与模块组织
 
 ![SM120 Green-Context TP-Overlap 端到端架构](assets/tp-overlap-architecture.svg)
 
@@ -27,8 +52,8 @@
 | `gc_tp.h` / `gc_tp.cpp` | 薄 Torch/pybind 编排层：`PcieWorkspace`、`Plan::run_overlapped` 统一调度模板与算子注册；不含任何 `__global__` 核函数 |
 | `green_ctx.h` | X-macro 动态解析 CUDA Driver API；RAII 管理 `GreenContextPair` 及均衡工作队列回检 |
 | `comm_common.h` | 共享 IPC Slab 字节布局、`IpcGroup`、`CeCommStreams`、`Tp4SpanDesc`、状态检查宏与后端声明 |
-| `comm_tp2_ce.cu` | **TP2 主力**：Copy Engine + `cuStreamBatchMemOp_v2` 3 槽无自旋环协议 + 共享 `bf16_add_inplace_kernel`（无 FlashInfer 依赖） |
-| `comm_tp4_ce.cu` | **TP4 主力**：Dual-Half Bijection Copy Engine 协议 + `tp4_barrier4_kernel`（复用 `launch_bf16_add_inplace`，无 FlashInfer 依赖） |
+| `comm_tp2_ce.cu` | **TP2 特化实现**：Copy Engine + `cuStreamBatchMemOp_v2` 3 槽无自旋环协议 + 共享 `bf16_add_inplace_kernel`（无 FlashInfer 依赖） |
+| `comm_tp4_ce.cu` | **TP4 特化实现**：Dual-Half Bijection Copy Engine 协议 + `tp4_barrier4_kernel`（复用 `launch_bf16_add_inplace`，无 FlashInfer 依赖） |
 | `comm_flashinfer.cu` | **回退与 E4M3**：唯一 `#include <flashinfer/comm/pcie_ipc_all_reduce.cuh>` 的 TU，封装 `reduce_e4m3_chunk` 与 `reduce_bf16_chunk` |
 | `gemm_bf16_lt.{h,cpp}` | `Bf16LtGemm`：按 `(device, m, n, k)` 预基准选优并缓存 `splitK=1, workspace=0` cuBLASLt 执行器 |
 | `gemm_unit_e4m3.cu` | Unit-scale SM120 CUTLASS E4M3 行分段 GEMM（配对 FlashInfer） |
@@ -37,7 +62,7 @@
 
 ---
 
-## 三、通信后端、执行流水线与正确性保证
+## 四、通信后端、执行流水线与正确性保证
 
 | 后端 | 适用场景 | 核心做法 |
 | :--- | :--- | :--- |
@@ -51,9 +76,9 @@
 
 > 可编辑矢量源：[tp2-greenctx-swimlane.svg](assets/tp2-greenctx-swimlane.svg)
 
-### 2. 共享 IPC 内存、归约核与无状态 MemOp 时序
+### 2. 共享 IPC 内存、归约 kernel 与无状态 MemOp 时序
 
-![共享 IPC 内存、归约核与无状态 MemOp 时序](assets/tp2-memop-protocol.svg)
+![共享 IPC 内存、归约 kernel 与无状态 MemOp 时序](assets/tp2-memop-protocol.svg)
 
 > 可编辑矢量源：[tp2-memop-protocol.svg](assets/tp2-memop-protocol.svg)
 
@@ -70,7 +95,7 @@
 
 ---
 
-## 四、设计
+## 五、设计
 
 ### 1. FlashInfer PCIe All-Reduce 接入
 
@@ -84,7 +109,7 @@ FlashInfer 不使用独立信号量，而是以全 `0` 作为空槽哨兵原地�
 
 #### 1.3 回退触发边界与共享 IPC 头隔离
 
-FlashInfer 仅在三类场景触发回退：调用无缩放的 Unit-scale E4M3（`mode=None`，输出为 FP8 E4M3 而 Copy Engine 归约核仅支持 BF16）、TP8（Copy Engine 仅覆盖 TP2/TP4，含 TP4 单槽 `< 256 B` 极小张量），或 TP2 运行时未能从 `libcuda.so.1` 加载 `cuStreamBatchMemOp_v2`/`cuMemcpyDtoDAsync_v2` 驱动符号时。两套后端共享一份 `PcieWorkspace`，但 IPC 头与 payload 都隔离：`[0..263]` 归 FlashInfer、`[272..511]` 归 Copy Engine，之后依次放置两个独立的 `2 * world_size * capacity` 字节数据 arena。CE 遗留的非零 payload 因此不会被 FlashInfer 的全零到达哨兵误判为新数据；代价是每 rank IPC slab 数据区相对单 arena 版本翻倍，chunk capacity 与协议分块不变。
+FlashInfer 仅在三类场景触发回退：调用无缩放的 Unit-scale E4M3（`mode=None`，输出为 FP8 E4M3 而 Copy Engine 归约 kernel 仅支持 BF16）、TP8（Copy Engine 仅覆盖 TP2/TP4，含 TP4 单槽 `< 256 B` 极小张量），或 TP2 运行时未能从 `libcuda.so.1` 加载 `cuStreamBatchMemOp_v2`/`cuMemcpyDtoDAsync_v2` 驱动符号时。两套后端共享一份 `PcieWorkspace`，但 IPC 头与 payload 都隔离：`[0..263]` 归 FlashInfer、`[272..511]` 归 Copy Engine，之后依次放置两个独立的 `2 * world_size * capacity` 字节数据 arena。CE 遗留的非零 payload 因此不会被 FlashInfer 的全零到达哨兵误判为新数据；代价是每 rank IPC slab 数据区相对单 arena 版本翻倍，chunk capacity 与协议分块不变。
 
 ### 2. Green Context 与多流同步
 
@@ -102,20 +127,43 @@ TP2 的锁槽、等数据与写标志全部由 GPU 前端命令处理器经 `cuS
 
 ---
 
-## 五、端到端验收记录
+## 六、端到端验收记录
 
-以下 2K/4K 数字沿用 PR #1481 的原始验收，并非每次 focused unit 回归都会重跑。环境为 **4× RTX PRO 6000（SM120，PCIe）**，`MiniMaxAI/MiniMax-H3-Image`，TP2×Ulysses2、head-chunk G2、FFPA-FP8、FP8 通信、online AdaLN、`transformer,vae` compile，CPU seed=123。`hot5` 是 steady-state denoiser step 延迟；每个开启/关闭对的 denoised latents 均逐位相同，PNG 差异来自 compiled VAE 的既有漂移。
+模型：`MiniMaxAI/MiniMax-H3-Image`，TP2×Ulysses2、head-chunk G2、FFPA-FP8、FP8 通信、online AdaLN、`transformer,vae` compile，CPU `seed=123`。
+
+### 1. 4× RTX PRO 6000（SM120 PCIe，`184+4` SM）
+
+`hot5` 为稳态单步延迟（`--warmup 2 --repeat 8/6`）；全部开启/关闭对的 denoised latents 逐位一致（eager VAE `PSNR=inf`），PNG 差异来自 compiled VAE 漂移（`max_diff<=1`）。
 
 | 分辨率 | 精度 | `hot5` 关闭 → 开启 | step 加速 | E2E 关闭 → 开启 | PNG PSNR |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 2048² | Native FP8 | 176.79 → 161.65 ms | 1.094× | 1.68 → 1.59 s | 70.83 dB |
-| 2048² | BF16 | 223.89 → 184.93 ms | 1.211× | 1.97 → 1.73 s | 73.60 dB |
-| 2048² | SVDQ W8A8 | 193.13 → 169.40 ms | 1.140× | 1.78 → 1.64 s | 69.31 dB |
-| 4096² | Native FP8 | 772.11 → 657.28 ms | 1.175× | 5.71 → 5.02 s | 74.77 dB |
-| 4096² | BF16 | 944.71 → 802.35 ms | 1.177× | 6.74 → 5.89 s | 74.98 dB |
-| 4096² | SVDQ W8A8 | 832.60 → 711.45 ms | 1.170× | 6.07 → 5.34 s | 74.77 dB |
+| 2048² | Native FP8 (`float8_per_row`) | `176.79 → 161.65 ms` | `1.094×` (`-8.6%`) | `1.68 → 1.59 s` (`1.057×`) | `70.83 dB` |
+| 2048² | BF16 | `223.89 → 184.93 ms` | `1.211×` (`-17.4%`) | `1.97 → 1.73 s` (`1.136×`) | `73.60 dB` |
+| 2048² | SVDQ W8A8 (`svdq_fp8_r128_dq`) | `193.13 → 169.40 ms` | `1.140×` (`-12.3%`) | `1.78 → 1.64 s` (`1.085×`) | `69.31 dB` |
+| 4096² | Native FP8 (`float8_per_row`) | `772.11 → 657.28 ms` | `1.175×` (`-14.9%`) | `5.71 → 5.02 s` (`1.137×`) | `74.77 dB` |
+| 4096² | BF16 | `944.71 → 802.35 ms` | `1.177×` (`-15.1%`) | `6.74 → 5.89 s` (`1.145×`) | `74.98 dB` |
+| 4096² | SVDQ W8A8 (`svdq_fp8_r128_dq`) | `832.60 → 711.45 ms` | `1.170×` (`-14.6%`) | `6.07 → 5.34 s` (`1.136×`) | `74.77 dB` |
 
-复现时用 `tp_overlap=false/true` 做 A/B，并将 `height/width` 设为 2048 或 4096；BF16 省略 `--quantize-config`，SVDQ W8A8 改传 `--quantize-config 'svdq_fp8_r128_dq'`：
+#### 4096² Native FP8 单层 Profiler 对比
+
+| 层 | `tp_overlap=false`（串行） | `tp_overlap=true`（三流重叠） |
+| --- | --- | --- |
+| **`attn.to_out`**<br>`2.811 → 1.880 ms`<br>(`1.50×`, `-33.1%`) | <img src="assets/4k-tp-non-overlap-attn-out.png" width="420" alt="4K attn.to_out tp_overlap=false" /> | <img src="assets/4k-tp-overlap-attn-out.png" width="420" alt="4K attn.to_out tp_overlap=true" /> |
+| **`ffn.down_proj`**<br>`3.196 → 1.831 ms`<br>(`1.75×`, `-42.7%`) | <img src="assets/4k-tp-non-overlap-down-proj.png" width="420" alt="4K ffn.down_proj tp_overlap=false" /> | <img src="assets/4k-tp-overlap-down-proj.png" width="420" alt="4K ffn.down_proj tp_overlap=true" /> |
+
+### 2. 4× RTX PRO 5000（SM120 PCIe，`104+6` SM）
+
+2048² BF16（`--warmup 1 --repeat 2`），验证 `local` A/B 与 `--launcher auto`（4× Ray `DiTWorker`）；三份原图 SHA-256 逐位一致（`PSNR=inf, SSIM=1.0, max_diff=0`）。
+
+| Launcher | `tp_overlap` | 推理耗时 | 加速比 | 精度 |
+| --- | --- | ---: | ---: | --- |
+| `local` | `false` | `2.74 s` | `1.000×` | 基线 |
+| `local` | `true` | `2.41 s` | `1.137×` (`-12.0%`) | 逐位一致 |
+| `auto` → Ray | `true` | `2.40 s` | `1.142×` (`-12.4%`) | 逐位一致 |
+
+### 3. 复现与回归
+
+切换 `tp_overlap=false/true`（`height/width` 设为 `2048/4096`；BF16 省略 `--quantize-config`；SVDQ 改传 `svdq_fp8_r128_dq`；Ray 路径加 `--launcher auto`）：
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate \
@@ -130,4 +178,4 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate \
   --prompt "$PROMPT" --warmup 2 --repeat 8
 ```
 
-原始大模型矩阵未覆盖 PRO 5000 或 live 4-GPU Ray Serve；这些边界不能用 focused unit 结果替代。日常修复回归使用 `tests/kernels/test_tp_overlap.py`、SVDQ producer/alias 测试与 `tests/ray/test_ray_wrapper.py`，不要求每次重跑上述 2K/4K 模型。
+日常回归跑 `tests/kernels/test_tp_overlap.py`、SVDQ 对齐测试与 `tests/ray/test_ray_wrapper.py`。
