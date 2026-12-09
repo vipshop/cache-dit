@@ -1,3 +1,6 @@
+import threading
+import time
+
 import pytest
 import torch
 
@@ -248,7 +251,8 @@ def test_unreached_stack_must_be_excluded_explicitly():
   """A stack the probe never entered has no observable contract.
 
   Silently caching only the stacks that happened to run would leave part of the model uncached
-  without saying so, so the adapter reports it and asks for an explicit decision.
+  without saying so, so the adapter reports it and asks for an explicit decision. That only bites
+  with `stacks_policy="all"`: the default longest-stack policy would not have selected it anyway.
   """
 
   class TwoStack(torch.nn.Module):
@@ -272,13 +276,47 @@ def test_unreached_stack_must_be_excluded_explicitly():
   probe = dict(hidden_states=torch.randn(1, 8, 16))
 
   with pytest.raises(ValueError, match="extra_blocks"):
-    AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe)
+    AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe, stacks_policy="all")
 
   adapter = AutoBlockAdapter(transformer=TwoStack(),
                              probe_inputs=probe,
                              exclude_blocks_names=["extra_blocks"])
   assert adapter.blocks_name == ["transformer_blocks"]
   assert adapter.forward_pattern == [ForwardPattern.Pattern_3]
+
+
+def test_default_policy_caches_only_the_longest_stack():
+  """The default caches the longest homogeneous stack, not every discovered stack.
+
+  MiniMax-H3's two-block `token_refiner` carries no AdaLN parameters, so caching it would only add
+  noise to the residual statistics; the 50-block main stack is the one worth caching.
+  """
+
+  class TwoStack(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.transformer_blocks = torch.nn.ModuleList([_SimpleBlock() for _ in range(4)])
+      self.extra_blocks = torch.nn.ModuleList([_SimpleBlock() for _ in range(2)])
+
+    def forward(self, hidden_states: torch.Tensor, return_dict: bool = False):
+      for block in self.transformer_blocks:
+        hidden_states = block(hidden_states)
+      for block in self.extra_blocks:
+        hidden_states = block(hidden_states)
+      return hidden_states
+
+  probe = dict(hidden_states=torch.randn(1, 8, 16))
+
+  adapter = AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe)
+  assert adapter.blocks_name == ["transformer_blocks"]
+  assert adapter.forward_pattern == [ForwardPattern.Pattern_3]
+
+  every = AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe, stacks_policy="all")
+  assert every.blocks_name == ["transformer_blocks", "extra_blocks"]
+
+  with pytest.raises(ValueError, match="stacks_policy"):
+    AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe, stacks_policy="bogus")
 
 
 def test_include_and_exclude_blocks_names():
@@ -299,7 +337,7 @@ def test_include_and_exclude_blocks_names():
 
   probe = dict(hidden_states=torch.randn(1, 8, 16))
 
-  both = AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe)
+  both = AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe, stacks_policy="all")
   assert both.blocks_name == ["transformer_blocks", "extra_blocks"]
 
   only = AutoBlockAdapter(transformer=TwoStack(),
@@ -390,7 +428,7 @@ def test_unknown_required_forward_argument_raises():
       return hidden_states
 
   with pytest.raises(ValueError, match="mystery"):
-    AutoBlockAdapter(transformer=NeedsUnknown())
+    AutoBlockAdapter(transformer=NeedsUnknown(), probe_now=True)
 
 
 def test_auto_adapter_is_not_registered_in_the_adapter_registry():
@@ -438,7 +476,11 @@ def test_cache_runs_end_to_end_with_the_inferred_adapter():
 
 
 def test_tiny_flux1_matches_the_handwritten_adapter():
-  """The auto result must equal what `flux_adapter` declares for FLUX.1."""
+  """The auto result must equal what `flux_adapter` declares for FLUX.1.
+
+  The handwritten adapter caches both the double and the single stacks, so the comparison needs
+  `stacks_policy="all"`; the default longest policy caches only the single stack.
+  """
   from diffusers import FluxTransformer2DModel
 
   transformer = FluxTransformer2DModel(patch_size=1,
@@ -452,10 +494,14 @@ def test_tiny_flux1_matches_the_handwritten_adapter():
                                        axes_dims_rope=[2, 2, 4],
                                        guidance_embeds=True).eval()
 
-  adapter = AutoBlockAdapter(transformer=transformer)
+  adapter = AutoBlockAdapter(transformer=transformer, probe_now=True, stacks_policy="all")
 
   assert adapter.blocks_name == ["transformer_blocks", "single_transformer_blocks"]
   assert adapter.forward_pattern == [ForwardPattern.Pattern_1, ForwardPattern.Pattern_1]
+
+  longest = AutoBlockAdapter(transformer=transformer, probe_now=True)
+  # Both stacks hold two blocks here, so `max` keeps the first one in discovery order.
+  assert longest.blocks_name == ["transformer_blocks"]
 
 
 def test_tiny_flux2_matches_the_handwritten_adapter():
@@ -475,7 +521,7 @@ def test_tiny_flux2_matches_the_handwritten_adapter():
                                                   mlp_ratio=2.0,
                                                   axes_dims_rope=(4, 4, 4, 4)).eval()
 
-  adapter = AutoBlockAdapter(transformer=transformer)
+  adapter = AutoBlockAdapter(transformer=transformer, probe_now=True, stacks_policy="all")
 
   assert adapter.blocks_name == ["transformer_blocks", "single_transformer_blocks"]
   assert adapter.forward_pattern == [ForwardPattern.Pattern_1, ForwardPattern.Pattern_3]
@@ -500,6 +546,7 @@ def test_tiny_flux3_per_mode_stacks_can_be_excluded():
 
   adapter = AutoBlockAdapter(
     transformer=transformer,
+    probe_now=True,
     exclude_blocks_names=["mode_blocks.image", "mode_blocks.image_cond", "txt_mode_blocks"],
   )
 
@@ -507,18 +554,42 @@ def test_tiny_flux3_per_mode_stacks_can_be_excluded():
   assert adapter.forward_pattern == [ForwardPattern.Pattern_1]
 
 
-def test_legacy_auto_mode_still_requires_a_forward_pattern():
-  """`BlockAdapter(auto=True)` keeps its old contract: the pattern is never inferred there."""
+def test_block_adapter_auto_no_longer_requires_a_forward_pattern():
+  """`BlockAdapter(auto=True)` infers the pattern instead of asserting it.
+
+  The legacy mode asserted `forward_pattern is not None` and selected one stack by name prefix.
+  `auto=True` now routes to the probe, which discovers the stacks and infers the pattern, so
+  supplying `forward_pattern` is neither required nor used.
+
+  A transformer-only adapter has no pipeline call to defer the probe to, so it probes now; the
+  cache must actually engage, not merely avoid raising.
+  """
   import cache_dit
 
-  transformer = _SimpleTransformer()
+  calls = []
 
-  # The assertion lives in `auto_block_adapter`, which `enable_cache` reaches through `cachify`.
-  with pytest.raises(AssertionError, match="forward_pattern"):
-    cache_dit.enable_cache(
-      BlockAdapter(transformer=transformer, auto=True),
-      cache_config=cache_dit.DBCacheConfig(),
-    )
+  class CountingBlock(torch.nn.Module):
+
+    def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+      calls.append(1)
+      return hidden_states * 0.9
+
+  transformer = _SimpleTransformer()
+  transformer.transformer_blocks = torch.nn.ModuleList([CountingBlock() for _ in range(4)])
+
+  adapter = BlockAdapter(transformer=transformer, auto=True)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+
+  # The probe ran on the adapter `enable_cache` built, so the legacy one keeps its empty fields.
+  assert adapter.forward_pattern is None
+  for _ in range(4):
+    transformer(hidden_states=torch.randn(1, 8, 16))
+  # Four steps of four blocks would be 16 calls; a cache hit on the later steps means fewer.
+  assert len(calls) < 16, f"cache never engaged: {len(calls)} block calls"
 
 
 def test_module_dict_stack_installs_and_runs():
@@ -623,7 +694,7 @@ def test_synthesized_inputs_follow_the_transformer_device():
   """A GPU transformer-only probe must not fail on a device mismatch."""
   transformer = _SimpleTransformer().to("cuda")
 
-  adapter = AutoBlockAdapter(transformer=transformer)
+  adapter = AutoBlockAdapter(transformer=transformer, probe_now=True)
 
   assert adapter.blocks_name == ["transformer_blocks"]
   assert adapter.forward_pattern == [ForwardPattern.Pattern_3]
@@ -691,7 +762,8 @@ def test_module_dict_key_order_survives_a_cached_forward():
       return hidden_states
 
   adapter = AutoBlockAdapter(transformer=TwoModeTransformer(),
-                             probe_inputs=dict(hidden_states=torch.randn(1, 8, 16)))
+                             probe_inputs=dict(hidden_states=torch.randn(1, 8, 16)),
+                             stacks_policy="all")
   assert adapter.blocks_name == ["mode_blocks.image", "mode_blocks.image_cond"]
 
   cache_dit.enable_cache(adapter,
@@ -796,3 +868,1005 @@ def test_positional_probe_keeps_only_the_hidden_states_reference():
 
   # 3 blocks x (1 hidden input + 1 output); `temb` and `rotary` must not be retained.
   assert len(result.refs) == 6
+
+
+def test_deferred_probe_wires_the_cache_on_the_first_inference():
+  """Without `probe_fn` the probe is deferred, and the cache must actually engage.
+
+  The adapter has no blocks at `enable_cache` time; `AutoCacheAdapter` probes inside the first
+  inference and applies the cache before the inference body runs.
+  """
+  import cache_dit
+
+  calls = []
+
+  class CountingBlock(torch.nn.Module):
+
+    def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+      calls.append(1)
+      return hidden_states * 0.9
+
+  class Pipe:
+
+    def __init__(self):
+      self.transformer = _SimpleTransformer()
+      self.transformer.transformer_blocks = torch.nn.ModuleList([CountingBlock() for _ in range(4)])
+      self.per_step = []
+
+    def __call__(self, steps: int = 1):
+      for _ in range(steps):
+        before = len(calls)
+        self.transformer(hidden_states=torch.randn(1, 8, 16))
+        self.per_step.append(len(calls) - before)
+
+  pipe = Pipe()
+  adapter = AutoBlockAdapter(pipe=pipe)
+  assert adapter._deferred_transformer is not None
+
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  # Still nothing to cache until the first inference runs.
+  assert adapter.blocks_name is None
+
+  pipe(steps=4)
+
+  assert adapter._deferred_transformer is None
+  assert adapter.blocks_name == [["transformer_blocks"]]
+  assert pipe.per_step == [4, 2, 2, 2], f"unexpected per-step trace: {pipe.per_step}"
+
+
+def _deferred_pipe():
+  """A tiny pipeline whose blocks count their calls, so a cache hit is observable.
+
+  `per_step` holds the block calls of each denoising step, which is what a cache hit changes: a
+  counting assertion on the total alone would still pass if only half the stack were wrapped.
+  """
+  calls = []
+
+  class CountingBlock(torch.nn.Module):
+
+    def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+      calls.append(1)
+      return hidden_states * 0.9
+
+  class Pipe:
+
+    def __init__(self):
+      self.transformer = _SimpleTransformer()
+      self.transformer.transformer_blocks = torch.nn.ModuleList([CountingBlock() for _ in range(4)])
+      self.per_step = []
+
+    def __call__(self, steps: int = 1):
+      for _ in range(steps):
+        before = len(calls)
+        self.transformer(hidden_states=torch.randn(1, 8, 16))
+        self.per_step.append(len(calls) - before)
+
+  return Pipe(), calls
+
+
+# The probe itself runs the stack once under fake tensors, so a four-block stack adds four calls
+# before the first real step.
+_PROBE_CALLS = 4
+
+
+def test_enable_cache_auto_probes_on_the_first_inference():
+  """`enable_cache(pipe, auto=True)` bypasses the registry and probes on the first inference."""
+  import cache_dit
+
+  pipe, calls = _deferred_pipe()
+  cache_dit.enable_cache(pipe,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1),
+                         auto=True)
+
+  pipe(steps=4)
+
+  # Step 0 computes all four blocks; every later step reuses the cache and only runs the Fn and Bn
+  # heads, i.e. two blocks.
+  assert pipe.per_step == [4, 2, 2, 2], f"unexpected per-step trace: {pipe.per_step}"
+  assert len(calls) == _PROBE_CALLS + sum(pipe.per_step)
+
+
+def test_block_adapter_auto_routes_to_the_probe():
+  """`BlockAdapter(auto=True)` no longer uses the legacy prefix search."""
+  import cache_dit
+
+  pipe, calls = _deferred_pipe()
+  adapter = BlockAdapter(pipe=pipe, auto=True)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+
+  pipe(steps=4)
+
+  assert pipe.per_step == [4, 2, 2, 2], f"unexpected per-step trace: {pipe.per_step}"
+  assert len(calls) == _PROBE_CALLS + sum(pipe.per_step)
+
+
+def test_legacy_auto_helpers_are_kept_but_unused():
+  """The legacy prefix-based helpers stay for reference but must not run for `auto=True`."""
+  import cache_dit
+
+  assert hasattr(BlockAdapter, "auto_block_adapter")
+  assert hasattr(BlockAdapter, "find_match_blocks")
+
+  pipe, _ = _deferred_pipe()
+  # A legacy adapter without forward_pattern would hit its own assertion; routing through the
+  # probe means it works instead.
+  adapter = BlockAdapter(pipe=pipe, auto=True)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  pipe(steps=2)
+
+
+def test_deferred_probe_survives_an_early_normalize():
+  """`enable_cache` may normalize the adapter for parallelism before the probe has run.
+
+  That normalize happens while `blocks` is still empty, so the deferred hook must drop the
+  normalized state before handing the adapter to `cachify`; otherwise `cachify` sees an adapter
+  marked normalized with no blocks and raises `IndexError`.
+  """
+  import cache_dit
+
+  pipe, calls = _deferred_pipe()
+  adapter = AutoBlockAdapter(pipe=pipe)
+
+  # Stand in for the parallelism/quantization branch of `enable_cache`, which normalizes first.
+  adapter = BlockAdapter.normalize(adapter, unique=False)
+  assert adapter._deferred_transformer is not None
+  assert adapter.blocks is None
+
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  pipe(steps=4)
+
+  assert pipe.per_step == [4, 2, 2, 2], f"unexpected per-step trace: {pipe.per_step}"
+  assert len(calls) == _PROBE_CALLS + sum(pipe.per_step)
+
+
+def test_auto_block_adapter_routes_to_the_probe():
+  """`BlockAdapter.auto_block_adapter` probes instead of matching names by prefix.
+
+  `CachedAdapter.cachify` is its only production caller and keeps installing the cache from the
+  returned adapter, so it must come back already probed.
+  """
+  from cache_dit.caching.block_adapters.auto_block_adapters import AutoBlockAdapter
+
+  pipe, _ = _deferred_pipe()
+  legacy = BlockAdapter(pipe=pipe, auto=True)
+
+  adapter = BlockAdapter.auto_block_adapter(legacy)
+
+  assert isinstance(adapter, AutoBlockAdapter)
+  assert adapter.blocks_name == ["transformer_blocks"]
+  assert adapter.forward_pattern == [ForwardPattern.Pattern_3]
+  # The legacy implementation is retained, just no longer the default.
+  assert hasattr(BlockAdapter, "_legacy_auto_block_adapter")
+
+
+def test_after_probe_callbacks_run_on_the_first_inference():
+  """A callback registered after `enable_cache` must still run.
+
+  `enable_cache` returns before its caller registers deferred work (compilation does exactly
+  that), so reading the callback list when `apply` runs would see an empty list and the work
+  would never happen.
+  """
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+  adapter = AutoBlockAdapter(pipe=pipe)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+
+  ran = []
+  adapter._after_probe_callbacks = [lambda: ran.append("compiled")]
+
+  pipe(steps=2)
+
+  assert ran == ["compiled"]
+
+
+def test_enable_cache_auto_returns_the_pipeline_it_was_given():
+  """`enable_cache(pipe, auto=True)` must hand back a callable pipeline, not the adapter.
+
+  Callers do `pipe = cache_dit.enable_cache(pipe, ...)` and then call it, and the adapter is a
+  plain dataclass with no `__call__`.
+  """
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+  returned = cache_dit.enable_cache(pipe,
+                                    cache_config=cache_dit.DBCacheConfig(
+                                      Fn_compute_blocks=1,
+                                      Bn_compute_blocks=1,
+                                      residual_diff_threshold=1e9,
+                                      max_warmup_steps=1),
+                                    auto=True)
+
+  assert returned is pipe
+  returned(steps=1)
+
+
+def test_deferred_probe_does_not_advance_the_global_rng():
+  """The deferred probe runs the pipeline front half, which samples latents.
+
+  A probe that consumed the caller's random stream would make every later same-seed generation
+  differ from a run without auto. The comparison is against a plain run of the same pipeline under
+  the same seed, so only the probe's own consumption shows up.
+  """
+  import cache_dit
+
+  class SamplingPipe:
+
+    def __init__(self):
+      self.transformer = _SimpleTransformer()
+
+    def __call__(self):
+      # Stand in for `prepare_latents`: this is what the probe would otherwise consume for real.
+      sampled = torch.randn(4)
+      self.transformer(hidden_states=torch.zeros(1, 8, 16))
+      return sampled
+
+  # Baseline: no adapter, so nothing probes.
+  plain = SamplingPipe()
+  torch.manual_seed(1234)
+  expected = plain()
+
+  probed = SamplingPipe()
+  adapter = AutoBlockAdapter(pipe=probed)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  torch.manual_seed(1234)
+  actual = probed()
+
+  assert torch.equal(expected, actual), "the probe consumed the caller's random stream"
+
+
+def test_deferred_probe_does_not_advance_an_explicit_generator():
+  """`fork_rng` does not cover an explicit `torch.Generator`, which the CLI always passes.
+
+  The capture run reaches `prepare_latents` before the hook aborts it, so a generator left advanced
+  would silently change every later same-seed generation. The baseline is a plain run driven by a
+  generator seeded identically.
+  """
+  import cache_dit
+
+  class GeneratorPipe:
+
+    def __init__(self):
+      self.transformer = _SimpleTransformer()
+
+    def __call__(self, generator):
+      sampled = torch.randn(4, generator=generator)
+      self.transformer(hidden_states=torch.zeros(1, 8, 16))
+      return sampled
+
+  plain = GeneratorPipe()
+  expected = plain(torch.Generator().manual_seed(1234))
+
+  probed = GeneratorPipe()
+  adapter = AutoBlockAdapter(pipe=probed)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  actual = probed(torch.Generator().manual_seed(1234))
+
+  assert torch.equal(expected, actual), "the probe advanced the caller's explicit generator"
+
+
+def test_deferred_probe_restores_a_generator_passed_in_a_list():
+  """Diffusers accepts one generator per batch item, so a list must be restored too."""
+  import cache_dit
+
+  class ListGeneratorPipe:
+
+    def __init__(self):
+      self.transformer = _SimpleTransformer()
+
+    def __call__(self, generators):
+      sampled = torch.stack([torch.randn(2, generator=gen) for gen in generators])
+      self.transformer(hidden_states=torch.zeros(1, 8, 16))
+      return sampled
+
+  plain = ListGeneratorPipe()
+  expected = plain([torch.Generator().manual_seed(7), torch.Generator().manual_seed(8)])
+
+  probed = ListGeneratorPipe()
+  adapter = AutoBlockAdapter(pipe=probed)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  actual = probed([torch.Generator().manual_seed(7), torch.Generator().manual_seed(8)])
+
+  assert torch.equal(expected, actual), "the probe advanced a generator inside a list"
+
+
+def test_disable_cache_in_the_deferred_window_never_installs_the_cache():
+  """`disable_cache` before the first inference must cancel the deferred probe.
+
+  The deferred wrapper owns `pipe.__class__.__call__` without recording an `_original_call`, so the
+  regular release path cannot see it; without an explicit release the next inference would still
+  probe and install the cache.
+  """
+  import cache_dit
+
+  pipe, calls = _deferred_pipe()
+  cache_dit.enable_cache(pipe,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1),
+                         auto=True)
+  cache_dit.disable_cache(pipe)
+
+  pipe(steps=4)
+
+  # Every step runs all four blocks: nothing was cached and nothing probed.
+  assert len(calls) == 16, f"the cache was installed after disable_cache: {len(calls)} block calls"
+  assert not hasattr(pipe, "_cache_dit_auto_adapter")
+  assert not hasattr(pipe, "_cache_dit_auto_release")
+
+
+def test_disable_cache_after_the_probe_restores_the_original_call():
+  """Releasing after the probe must put the real `__call__` back, not the deferred wrapper.
+
+  `cachify` stores the deferred wrapper as `_original_call`, so the regular release hands the
+  wrapper back; only the explicit release can unwrap it. The fixture has to be a real
+  `DiffusionPipeline`, because `CachedAdapter.release_hooks` dispatches on `is_pipeline()` and
+  would be a no-op on a plain object, leaving `_original_call` in place and hiding the bug.
+  """
+  import cache_dit
+
+  config = dict(Fn_compute_blocks=1,
+                Bn_compute_blocks=1,
+                residual_diff_threshold=1e9,
+                max_warmup_steps=1)
+
+  pipe = RandPipeline(pattern=ForwardPattern.Pattern_3)
+  original_call = type(pipe).__call__
+  adapter = AutoBlockAdapter(pipe=pipe, probe_fake=False)
+  cache_dit.enable_cache(adapter, cache_config=cache_dit.DBCacheConfig(**config))
+
+  pipe(hidden_states=torch.randn(1, 8, 16),
+       encoder_hidden_states=torch.randn(1, 8, 16),
+       num_inference_steps=2)
+  assert adapter.blocks_name == [["transformer_blocks"]]
+  assert type(pipe).__call__ is not original_call, "the deferred wrapper was never installed"
+
+  cache_dit.disable_cache(pipe)
+
+  assert type(pipe).__call__ is original_call, "the deferred wrapper is still installed"
+  assert not hasattr(type(pipe), "_original_call")
+  assert not hasattr(pipe, "_cache_dit_auto_adapter")
+  assert not hasattr(pipe, "_cache_dit_auto_release")
+
+
+def test_a_self_calling_pipeline_does_not_wedge_the_probe():
+  """A pipeline that calls itself during its own probe must run uncached, not raise or deadlock.
+
+  The lock is not reentrant, so the nested call cannot wait on it, and reporting "the probe did not
+  install the cache" would be a false failure that also leaves the pipe permanently unusable. The
+  recursion has to live on the class: `pipe(...)` resolves `__call__` on the type, so an instance
+  attribute would never run and the test would prove nothing.
+  """
+  import cache_dit
+
+  calls = []
+
+  class Pipe:
+
+    def __init__(self):
+      self.transformer = _SimpleTransformer()
+      self.transformer.transformer_blocks = torch.nn.ModuleList([_SimpleBlock() for _ in range(4)])
+      self.nested_calls = 0
+      self.per_step = []
+
+    def __call__(self, steps: int = 1):
+      if self.nested_calls == 0:
+        # Same-thread re-entry while the probe holds the lock.
+        self.nested_calls += 1
+        self(steps=1)
+      for _ in range(steps):
+        before = len(calls)
+        self.transformer(hidden_states=torch.randn(1, 8, 16))
+        self.per_step.append(len(calls) - before)
+
+  pipe = Pipe()
+  for block in pipe.transformer.transformer_blocks:
+    block.register_forward_hook(lambda *_: calls.append(1))
+  cache_dit.enable_cache(pipe,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1),
+                         auto=True)
+
+  pipe(steps=2)
+
+  assert pipe.nested_calls == 1, "the pipeline never re-entered itself"
+  assert pipe.per_step[-2:] == [4, 2], f"unexpected per-step trace: {pipe.per_step}"
+
+
+def test_a_second_enable_cache_on_a_deferred_pipeline_is_rejected():
+  """Two deferred wrappers on one pipeline would probe twice and leave a dead wrapper chain."""
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+  config = cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                   Bn_compute_blocks=1,
+                                   residual_diff_threshold=1e9,
+                                   max_warmup_steps=1)
+  cache_dit.enable_cache(pipe, cache_config=config, auto=True)
+
+  with pytest.raises(RuntimeError, match="already carries a deferred AutoBlockAdapter"):
+    cache_dit.enable_cache(pipe, cache_config=config, auto=True)
+
+
+def test_auto_rejects_a_pipeline_without_a_denoising_transformer():
+  """A pipeline with no `transformer` would make `cachify` warn and install nothing at all."""
+  import cache_dit
+
+  class UnetPipe:
+
+    def __init__(self):
+      self.unet = torch.nn.Linear(2, 2)
+
+    def __call__(self, steps: int = 1):
+      return self.unet(torch.zeros(1, 2))
+
+  with pytest.raises(ValueError, match="no denoising transformer"):
+    cache_dit.enable_cache(UnetPipe(),
+                           cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                                Bn_compute_blocks=1),
+                           auto=True)
+
+
+def test_enable_cache_returns_the_probed_adapter_for_a_block_adapter():
+  """The legacy `BlockAdapter(auto=True)` shape must hand back the populated adapter.
+
+  `main` returned the probed, normalized adapter; returning the caller's un-probed one would break
+  `disable_cache(returned)` and `summary(returned)`.
+  """
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+  legacy = BlockAdapter(pipe=pipe, auto=True)
+  returned = cache_dit.enable_cache(legacy,
+                                    cache_config=cache_dit.DBCacheConfig(
+                                      Fn_compute_blocks=1,
+                                      Bn_compute_blocks=1,
+                                      residual_diff_threshold=1e9,
+                                      max_warmup_steps=1))
+
+  assert isinstance(returned, AutoBlockAdapter)
+  # `enable_cache` normalizes the adapter, so the names and patterns come back nested per
+  # transformer / per stack.
+  assert returned.blocks_name == [["transformer_blocks"]]
+  assert returned.forward_pattern == [[ForwardPattern.Pattern_3]]
+  # The caller-supplied adapter stays untouched, so the returned one is the only usable handle.
+  assert legacy.blocks is None
+  cache_dit.disable_cache(returned)
+
+
+def test_the_attention_backend_selector_receives_the_pipeline():
+  """An adapter has no `.device` / `.parameters()`, so device detection must see the pipeline."""
+  import cache_dit
+  from cache_dit.attention import AttnBackendSelector
+
+  seen = []
+  original = AttnBackendSelector.auto_select
+  AttnBackendSelector.auto_select = classmethod(lambda cls, target: seen.append(target))
+  try:
+    pipe, _ = _deferred_pipe()
+    cache_dit.enable_cache(pipe,
+                           cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                                Bn_compute_blocks=1,
+                                                                residual_diff_threshold=1e9,
+                                                                max_warmup_steps=1),
+                           auto=True)
+    assert seen and seen[-1] is pipe, f"auto_select got {seen[-1]!r} instead of the pipeline"
+
+    seen.clear()
+    pipe2, _ = _deferred_pipe()
+    adapter = AutoBlockAdapter(pipe=pipe2)
+    cache_dit.enable_cache(adapter,
+                           cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                                Bn_compute_blocks=1,
+                                                                residual_diff_threshold=1e9,
+                                                                max_warmup_steps=1))
+    assert seen and seen[-1] is pipe2, f"auto_select got {seen[-1]!r} instead of the pipeline"
+  finally:
+    AttnBackendSelector.auto_select = original
+
+
+def test_auto_without_a_cache_config_is_rejected():
+  """`auto=True` needs a cache config; silently doing nothing would be worse than failing.
+
+  The auto branch sits inside the `cache_config is not None` path, so a call that passes only
+  `parallelism_config` / `attention_backend` would never read `auto` at all.
+  """
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+
+  with pytest.raises(ValueError, match="auto=True discovers the block stacks"):
+    cache_dit.enable_cache(pipe, attention_backend="native", auto=True)
+
+  with pytest.raises(ValueError, match="auto=True discovers the block stacks"):
+    cache_dit.enable_cache(BlockAdapter(pipe=pipe, auto=True), attention_backend="native")
+
+
+def test_enable_cache_without_a_cache_config_still_returns():
+  """`auto_return` must be bound on every path, not only inside the cache branch.
+
+  `enable_cache(pipe, parallelism_config=...)` leaves `cache_config` None, which is a supported
+  call; reading an unbound name there would raise `UnboundLocalError`.
+  """
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+  returned = cache_dit.enable_cache(pipe, attention_backend="native")
+
+  assert returned is pipe
+
+
+def test_a_failing_probe_does_not_recurse_or_wedge_the_pipeline():
+  """A probe that raises must leave the pipeline usable, not recursing or silently uncached.
+
+  The wrapper re-reads `self.__class__.__call__` after probing, so a probe that failed without
+  installing a context wrapper would land back in itself forever.
+  """
+  pipe, _ = _deferred_pipe()
+
+  class BoomPipe:
+
+    def __init__(self):
+      self.transformer = pipe.transformer
+      self.fail = True
+
+    def __call__(self):
+      if self.fail:
+        raise RuntimeError("front half blew up")
+      self.transformer(hidden_states=torch.randn(1, 8, 16))
+
+  boom = BoomPipe()
+  adapter = AutoBlockAdapter(pipe=boom)
+  import cache_dit
+
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+
+  with pytest.raises(RuntimeError, match="front half blew up"):
+    boom()
+
+  # Retrying must reach the probe again and raise the same way, never recurse and never run
+  # uncached.
+  boom.fail = False
+  boom()
+  assert adapter.blocks_name == [["transformer_blocks"]]
+
+
+class _WeightedBlock(torch.nn.Module):
+  """A parameterized block, so a wrong pattern changes the numbers instead of the shapes."""
+
+  def __init__(self):
+    super().__init__()
+    self.proj = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    return torch.tanh(self.proj(hidden_states))
+
+
+class _WeightedTransformer(torch.nn.Module):
+
+  def __init__(self, num_blocks: int = 4):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_WeightedBlock() for _ in range(num_blocks)])
+
+  def forward(self, hidden_states: torch.Tensor, return_dict: bool = False):
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+    return hidden_states
+
+
+def _ab_pipe():
+  """A deterministic pipeline with real weights, so two runs are comparable bit for bit.
+
+  Block calls are counted with forward hooks rather than by wrapping `forward`, which would hide
+  the `hidden_states` parameter the probe looks for.
+  """
+
+  class Pipe:
+
+    def __init__(self):
+      torch.manual_seed(0)
+      self.transformer = _WeightedTransformer()
+      self.calls = []
+      self.per_step = []
+      for block in self.transformer.transformer_blocks:
+        block.register_forward_hook(lambda *_: self.calls.append(1))
+
+    def __call__(self, hidden_states: torch.Tensor, steps: int = 4):
+      out = None
+      for _ in range(steps):
+        before = len(self.calls)
+        out = self.transformer(hidden_states=hidden_states)
+        self.per_step.append(len(self.calls) - before)
+      return out
+
+  return Pipe()
+
+
+def test_auto_matches_a_handwritten_adapter_bit_exact():
+  """The probed adapter must produce exactly what the equivalent handwritten adapter produces.
+
+  `_finish_post_init` forces `check_forward_pattern=False`, and the pattern matcher returns True
+  unconditionally in that mode, so a mis-inferred pattern installs a wrong block wrapper without
+  any error. Only a bit-exact A/B against a handwritten adapter with the same blocks, pattern and
+  config can catch that.
+  """
+  import cache_dit
+
+  config = dict(Fn_compute_blocks=1,
+                Bn_compute_blocks=1,
+                residual_diff_threshold=1e9,
+                max_warmup_steps=1)
+  hidden = torch.arange(8, dtype=torch.float32).reshape(1, 1, 8)
+
+  manual = _ab_pipe()
+  manual_adapter = BlockAdapter(pipe=manual,
+                                transformer=manual.transformer,
+                                blocks=[manual.transformer.transformer_blocks],
+                                forward_pattern=[ForwardPattern.Pattern_3])
+  cache_dit.enable_cache(manual_adapter, cache_config=cache_dit.DBCacheConfig(**config))
+  expected = manual(hidden, steps=4)
+
+  auto = _ab_pipe()
+  cache_dit.enable_cache(auto, cache_config=cache_dit.DBCacheConfig(**config), auto=True)
+  actual = auto(hidden, steps=4)
+
+  assert auto.per_step == manual.per_step, "the two adapters executed different block traces"
+  assert auto.per_step == [4, 2, 2, 2], f"the cache never engaged: {auto.per_step}"
+  assert torch.equal(expected, actual), "the probed adapter does not match the handwritten one"
+
+
+class _MixingBlock(torch.nn.Module):
+  """A two-output block whose streams interact, so execution order changes the result.
+
+  `_DeterministicBlock` scales each stream independently, which makes its four blocks commute: a
+  wrapper that ran them in the wrong order would still produce identical tensors and the A/B would
+  silently pass. Both streams keep their own width, so no concatenation is involved.
+  """
+
+  def __init__(self, seed: int):
+    super().__init__()
+    torch.manual_seed(seed)
+    self.hid = torch.nn.Linear(8, 8)
+    self.enc = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor, *args,
+              **kwargs):
+    hidden = self.hid(hidden_states) + self.enc(encoder_hidden_states)
+    encoder = self.enc(encoder_hidden_states) - self.hid(hidden_states)
+    return encoder, hidden
+
+
+class _MixingTransformer(torch.nn.Module):
+  """Runs the mixing blocks as a real transformer, so the deferred capture hook fires."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_MixingBlock(seed) for seed in range(4)])
+
+  def forward(self,
+              hidden_states: torch.Tensor,
+              encoder_hidden_states: torch.Tensor = None,
+              return_dict: bool = False):
+    for block in self.transformer_blocks:
+      encoder_hidden_states, hidden_states = block(hidden_states, encoder_hidden_states)
+    return hidden_states
+
+
+def _two_output_pipe(hidden, encoder):
+  """A two-output (Pattern_1) pipeline whose block calls are counted by forward hooks."""
+
+  class Pipe:
+
+    def __init__(self):
+      self.transformer = _MixingTransformer()
+      self.calls = []
+      self.per_step = []
+      for block in self.transformer.transformer_blocks:
+        block.register_forward_hook(lambda *_: self.calls.append(1))
+
+    def __call__(self, steps: int = 4):
+      out = None
+      for _ in range(steps):
+        before = len(self.calls)
+        out = self.transformer(hidden_states=hidden, encoder_hidden_states=encoder)
+        self.per_step.append(len(self.calls) - before)
+      return out
+
+  return Pipe()
+
+
+def test_auto_matches_a_handwritten_adapter_for_a_two_output_pattern():
+  """The deferred path must infer a two-output pattern as exactly as the eager one does."""
+  import cache_dit
+
+  config = dict(Fn_compute_blocks=1,
+                Bn_compute_blocks=1,
+                residual_diff_threshold=1e9,
+                max_warmup_steps=1)
+  hidden = torch.arange(64, dtype=torch.float32).reshape(1, 8, 8)
+  encoder = torch.full((1, 8, 8), 0.25)
+
+  manual = _two_output_pipe(hidden, encoder)
+  manual_adapter = BlockAdapter(pipe=manual,
+                                transformer=manual.transformer,
+                                blocks=[manual.transformer.transformer_blocks],
+                                forward_pattern=[ForwardPattern.Pattern_1])
+  cache_dit.enable_cache(manual_adapter, cache_config=cache_dit.DBCacheConfig(**config))
+  expected = manual(steps=4)
+
+  auto = _two_output_pipe(hidden, encoder)
+  auto_adapter = AutoBlockAdapter(pipe=auto)
+  cache_dit.enable_cache(auto_adapter, cache_config=cache_dit.DBCacheConfig(**config))
+  actual = auto(steps=4)
+
+  assert auto_adapter.forward_pattern == [[ForwardPattern.Pattern_1]]
+  assert auto.per_step == manual.per_step, "the two adapters executed different block traces"
+  assert auto.per_step == [4, 2, 2, 2], f"the cache never engaged: {auto.per_step}"
+  assert torch.equal(expected, actual), "the probed two-output pattern does not match"
+
+
+def test_after_probe_callbacks_run_in_order_after_the_cache_is_installed():
+  """Callbacks must run in registration order, and only once the cache is really wired."""
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+  adapter = AutoBlockAdapter(pipe=pipe)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+
+  ran = []
+  adapter._after_probe_callbacks = [
+    lambda: ran.append(("first", adapter.blocks_name is not None)),
+    lambda: ran.append(("second", pipe.per_step == [])),
+  ]
+
+  pipe(steps=2)
+
+  assert ran == [("first", True), ("second", True)]
+
+
+def test_cli_cache_config_parses_auto():
+  """`--cache-config 'auto=true'` must reach `args.auto`.
+
+  Parsing only: `optimize.py` forwarding `args.auto` into `enable_cache` is not covered here.
+  """
+  from cache_dit.cli import utils as cli_utils
+
+  parser = cli_utils.get_args(parse=False)
+
+  args = cli_utils.maybe_postprocess_args(parser.parse_args(["--cache-config",
+                                                             "DBCache,auto=true"]))
+  assert args.auto is True
+  assert args.cache is True
+
+  args = cli_utils.maybe_postprocess_args(parser.parse_args(["--cache-config", "DBCache"]))
+  assert args.auto is False
+
+  args = cli_utils.maybe_postprocess_args(parser.parse_args(["--cache-config", "auto=True"]))
+  assert args.auto is True
+
+
+def test_cli_cache_config_parses_probe_knobs():
+  """`probe_fake` and `stacks_policy` must be accepted and reach the parsed args."""
+  from cache_dit.cli import utils as cli_utils
+
+  parser = cli_utils.get_args(parse=False)
+  args = cli_utils.maybe_postprocess_args(
+    parser.parse_args(["--cache-config", "DBCache,auto=true,probe_fake=false,stacks_policy=all"]))
+
+  assert (args.auto, args.probe_fake, args.stacks_policy) == (True, False, "all")
+
+  args = cli_utils.maybe_postprocess_args(parser.parse_args(["--cache-config",
+                                                             "DBCache,auto=true"]))
+  assert (args.probe_fake, args.stacks_policy) == (True, "longest")
+
+  with pytest.raises(Exception):
+    cli_utils.maybe_postprocess_args(
+      parser.parse_args(["--cache-config", "DBCache,stacks_policy=bogus"]))
+
+
+def test_optimize_forwards_auto_and_defers_transformer_compile(monkeypatch):
+  """`maybe_apply_optimization` must forward `args.auto` and defer compilation past the probe.
+
+  Compiling before the probe would compile a transformer whose repeated blocks have not been
+  discovered yet, and the result would then be thrown away by `mock_blocks`.
+  """
+  from cache_dit.cli import optimize
+  from cache_dit.cli import utils as cli_utils
+
+  parser = cli_utils.get_args(parse=False)
+  args = cli_utils.maybe_postprocess_args(
+    parser.parse_args([
+      "--cache-config",
+      "DBCache,Fn=1,Bn=1,rdt=1e9,ws=1,auto=true",
+      "--compile-config",
+      "transformer",
+    ]))
+
+  compiled = []
+  monkeypatch.setattr(optimize, "maybe_compile_transformer",
+                      lambda _args, target: compiled.append(target))
+
+  pipe, calls = _deferred_pipe()
+  # `maybe_apply_optimization` ends with a pipeline move, which the bare fixture does not have.
+  pipe.to = lambda *args, **kwargs: pipe
+  optimize.maybe_apply_optimization(args, pipe)
+
+  adapter = pipe._cache_dit_auto_adapter
+  assert adapter._deferred_transformer is not None
+  assert compiled == [], "the transformer was compiled before the probe ran"
+  assert len(adapter._after_probe_callbacks) == 1
+
+  pipe(steps=2)
+
+  assert adapter._deferred_transformer is None
+  assert pipe.per_step == [4, 2], f"the cache never engaged: {pipe.per_step}"
+  assert len(compiled) == 1, f"compilation did not run after the probe: {compiled}"
+  assert len(calls) == _PROBE_CALLS + sum(pipe.per_step)
+
+
+def test_optimize_reports_a_missing_deferred_adapter():
+  """`auto=true` without a deferred adapter must fail loudly, not silently skip compilation."""
+  from cache_dit.cli import optimize
+
+  pipe, _ = _deferred_pipe()
+  with pytest.raises(ValueError, match="did not install a deferred adapter"):
+    optimize._auto_adapter_of(pipe)
+
+
+def test_meta_device_parameters_force_a_real_tensor_probe(monkeypatch):
+  """Layerwise offload parks weights on meta, where fake activations cannot mix.
+
+  The fallback has to be automatic so the default `probe_fake=True` also works under layerwise
+  offload; callers can independently force a real probe through `enable_cache` or `--cache-config`.
+  Without the fallback, the probe fails with `FakeTensorDeviceMismatchError` on MiniMax-H3 with
+  `--offload-config layerwise`.
+  """
+  from cache_dit.caching.block_adapters import auto_block_adapters as aba
+
+  seen = {}
+
+  def _record(transformer, inputs, block_fqns, fake=True):
+    seen["fake"] = fake
+    raise RuntimeError("probe-stub")
+
+  monkeypatch.setattr(aba, "probe_transformer", _record)
+
+  transformer = _WeightedTransformer()
+  transformer.to("meta")
+  with pytest.raises(RuntimeError, match="probe-stub"):
+    AutoBlockAdapter(transformer=transformer, probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)))
+
+  assert seen["fake"] is False, "meta-device weights did not force a real-tensor probe"
+
+
+def test_offloaded_parameters_on_real_devices_keep_the_fake_probe(monkeypatch):
+  """Weights on CPU or CUDA are fine for a fake probe; only the meta device is not."""
+  from cache_dit.caching.block_adapters import auto_block_adapters as aba
+
+  seen = {}
+
+  def _record(transformer, inputs, block_fqns, fake=True):
+    seen["fake"] = fake
+    raise RuntimeError("probe-stub")
+
+  monkeypatch.setattr(aba, "probe_transformer", _record)
+
+  with pytest.raises(RuntimeError, match="probe-stub"):
+    AutoBlockAdapter(transformer=_WeightedTransformer(),
+                     probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)))
+
+  assert seen["fake"] is True
+
+
+def test_two_threads_share_a_single_probe():
+  """A second thread must wait for the probe instead of racing it.
+
+  Returning early would make the second caller report a bogus "probe did not install the cache"
+  error, and probing twice would install two cache contexts. The waiter uses `steps=0` because
+  concurrent inference on one pipeline is not safe for reasons unrelated to this change.
+  """
+  import cache_dit
+
+  entered = threading.Event()
+  release = threading.Event()
+  calls = []
+
+  class SlowBlock(torch.nn.Module):
+
+    def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+      calls.append(1)
+      return hidden_states * 0.9
+
+  class Pipe:
+
+    def __init__(self):
+      self.transformer = _SimpleTransformer()
+      self.transformer.transformer_blocks = torch.nn.ModuleList([SlowBlock() for _ in range(4)])
+      self.block_first = True
+
+    def __call__(self, steps: int = 1):
+      if self.block_first:
+        # Hold the capture run open so the second thread is guaranteed to hit the probe.
+        self.block_first = False
+        entered.set()
+        release.wait(timeout=30)
+      for _ in range(steps):
+        self.transformer(hidden_states=torch.randn(1, 8, 16))
+
+  pipe = Pipe()
+  cache_dit.enable_cache(pipe,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1),
+                         auto=True)
+
+  errors = []
+
+  def run(steps: int) -> None:
+    try:
+      pipe(steps=steps)
+    except BaseException as exc:  # noqa: BLE001 - any exception is a failure
+      errors.append(exc)
+
+  first = threading.Thread(target=run, args=(2, ))
+  first.start()
+  assert entered.wait(timeout=30), "the probe never started"
+  second = threading.Thread(target=run, args=(0, ))
+  second.start()
+  time.sleep(0.5)
+  waited = second.is_alive()
+  release.set()
+  first.join(timeout=60)
+  second.join(timeout=60)
+
+  assert waited, "the second thread did not wait for the probe"
+  assert not errors, f"a thread failed: {errors!r}"
+  # One fake probe over four blocks, then the first thread's warmup step (4) and cached step (2).
+  assert len(calls) == _PROBE_CALLS + 6, f"the probe ran more than once: {len(calls)} block calls"

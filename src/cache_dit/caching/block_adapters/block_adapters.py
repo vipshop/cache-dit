@@ -234,10 +234,29 @@ class BlockAdapter:
 
   @staticmethod
   def auto_block_adapter(adapter: "BlockAdapter", ) -> "BlockAdapter":
-    """Auto-populate block metadata from a pipeline transformer.
+    """Populate block metadata by probing the transformer.
 
-    This helper is intended for models whose block lists follow common naming conventions so users
-    do not need to manually specify `blocks` and `blocks_name`.
+    `auto=True` now routes to `AutoBlockAdapter`, which discovers every block stack and infers the
+    forward pattern from the observed block calls, so `forward_pattern` is no longer required. The
+    adapter is returned already probed, because `CachedAdapter.cachify` continues to install the
+    cache from the returned adapter.
+
+    The prefix-based selection this replaced is kept in `_legacy_auto_block_adapter` for reference.
+
+    :param adapter: Adapter with `auto=True`.
+    :returns: An `AutoBlockAdapter` with inferred blocks, names and patterns.
+    """
+
+    from .auto_block_adapters import AutoBlockAdapter
+
+    return AutoBlockAdapter.from_legacy(adapter, probe_now=True)
+
+  @staticmethod
+  def _legacy_auto_block_adapter(adapter: "BlockAdapter", ) -> "BlockAdapter":
+    """Select one block list by name prefix and validate it against a declared pattern.
+
+    Superseded by :meth:`auto_block_adapter`, which probes instead of matching names. Kept so the
+    old behaviour stays readable and can be restored.
 
     :param adapter: Partially configured adapter whose pipeline and forward pattern are already set.
     :returns: A new adapter with inferred transformer block metadata.

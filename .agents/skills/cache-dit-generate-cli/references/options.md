@@ -126,6 +126,31 @@ these startup defaults per request.
 | `softcache` | False | Enable SoftCache |
 | `softcache_tau` | 0.5 | SoftCache threshold |
 | `softcache_jf_max` | 8 | SoftCache JF cap |
+| `auto` | False | Probe the transformer instead of using a registered adapter |
+| `probe_fake` | True | Probe with fake tensors; set false for forwards that read tensor values |
+| `stacks_policy` | longest | Which discovered stacks to cache: `longest` or `all` |
+
+`auto=true` adapts the model itself: the first inference probes the transformer, discovers every
+block stack and infers the forward pattern. It bypasses the adapter registry, so it is the entry
+point for a model cache-dit has no registered adapter for. Nothing is probed at startup: the first
+inference runs the pipeline front half (text encoding, latent preparation) twice -- once for the
+aborted capture run, once for real -- while the denoising loop executes once, so it costs one extra
+text-encoder pass. Transformer compilation is deferred until the probe has found the repeated
+blocks. `probe_fake=false` runs the probe with real tensors for value-dependent forwards (for
+example, Qwen-Image-2.1 derives `repeat_interleave` lengths from `img_mask`); the validated 8-GPU
+MiniMax-H3 recipe also uses a real probe. Weights on the meta device force that automatically. `stacks_policy=longest` caches only the longest
+homogeneous stack, so MiniMax-H3's 2-block `token_refiner` stays uncached; FLUX.1 needs
+`stacks_policy=all` to cache both its double and single stacks.
+
+```bash
+python3 -m cache_dit.generate /path/to/custom-model --task T2I \
+  --cache-config 'DBCache,rdt=0.12,auto=True' \
+  --sampling-config 'height=1024,width=1024,steps=28,seed=0'
+```
+
+Experimental: a warning is logged on the first inference, and the output quality should be checked.
+The probe never falls back to signature inspection -- an undecidable output order, an undescribable
+stack, a second denoiser, or a block whose forward has no `hidden_states` parameter all raise.
 
 `--calibrator-config` — requires `--cache-config`; `type` can be the first
 bare entry.

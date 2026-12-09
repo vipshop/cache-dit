@@ -14,6 +14,48 @@ cache-dit's caching engine works by intercepting the forward pass of DiT transfo
 
 All of this is described by a single `BlockAdapter` dataclass instance.
 
+### 1.1a Skip the adapter entirely: AutoBlockAdapter
+
+For a quick smoke test, or a model whose stacks follow plain conventions, you do not have to write
+an adapter at all. `AutoBlockAdapter` probes the transformer and infers both the block stacks and
+the `ForwardPattern` from the observed block calls:
+
+```python
+import cache_dit
+from cache_dit import AutoBlockAdapter, DBCacheConfig
+
+cache_dit.enable_cache(AutoBlockAdapter(pipe=pipe), cache_config=DBCacheConfig())
+pipe(prompt="...")     # probes here, then caches
+```
+
+`enable_cache(pipe, cache_config=..., auto=True)` does the same and bypasses the adapter registry,
+which is what you want for a model cache-dit has no registered adapter for. The generate CLI exposes
+it as `--cache-config 'DBCache,rdt=0.12,auto=True'`.
+
+The probe runs on the first inference, not at `enable_cache` time: that first call runs the pipeline
+front half (text encoding, latent preparation) twice -- once for the aborted capture run, once for
+real -- while the denoising loop executes once, so it costs one extra text-encoder pass. The
+`cache_dit.generate` CLI and the Ray worker defer transformer compilation until the probe has found
+the repeated blocks; a library caller must compile after the first inference itself.
+
+**Why a probe and not signature inspection:** a block's annotation can lie. FLUX.2's
+`Flux2SingleTransformerBlock.forward` annotates `tuple[Tensor, Tensor]` but returns a single
+tensor, so a signature-based check puts it in the two-output family; the probe sees one tensor and
+picks `Pattern_3`, matching the handwritten adapter.
+
+**Limits — when you still need a handwritten adapter:**
+
+- The block forward must declare a `hidden_states` parameter. A model that names it `x` (Z-Image,
+  Ming-Image, Bria Fibo 2.0) is rejected.
+- One transformer per pipeline; a second denoiser (`transformer_2`) raises.
+- Anything needing a `PatchFunctor`, a dummy-blocks trick, or an externally injected stack.
+- The probe never guesses: an undecidable output order (two same-shaped outputs with no in-stack
+  identity chain), a stack it cannot describe, or a probe failure all raise with the stack name and
+  the reason. It never falls back to signature inspection.
+
+It is **experimental** — a warning is logged on the first inference and the output quality must be
+checked before relying on it. A production model still gets a registered adapter.
+
 ### 1.2 ForwardPattern — The 6 Block I/O Contracts
 
 `ForwardPattern` is an enum in `src/cache_dit/caching/forward_pattern.py`. It captures the hidden-state ordering and forward-signature shape of a family of transformer blocks. Choose the pattern that matches your block's `forward()` signature:

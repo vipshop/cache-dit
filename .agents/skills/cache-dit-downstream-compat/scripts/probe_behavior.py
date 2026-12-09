@@ -23,7 +23,7 @@ def record(check, status, detail):
 
 class _Block(nn.Module):
 
-  def forward(self, hidden_states, encoder_hidden_states, temb):
+  def forward(self, hidden_states, encoder_hidden_states):
     return hidden_states + 1, encoder_hidden_states
 
 
@@ -34,6 +34,9 @@ class _Transformer(nn.Module):
     self.transformer_blocks = nn.ModuleList([_Block() for _ in range(n)])
 
   def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
+    # The probe reads the real block contract off observed calls, so the forward has to run them.
+    for block in self.transformer_blocks:
+      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states)
     return (hidden_states, )
 
 
@@ -158,10 +161,15 @@ def check_auto_without_pattern():
 
   block = BlockAdapter(transformer=_Transformer())
   try:
-    BlockAdapter.auto_block_adapter(block)
-    record("BlockAdapter(auto=True) 缺 forward_pattern", "CHANGED", "不再断言，需复核派发结果")
+    adapter = BlockAdapter.auto_block_adapter(block)
+    record(
+      "BlockAdapter(auto=True) 缺 forward_pattern", "CHANGED",
+      f"不再断言；现在返回 {type(adapter).__name__}，探针发现全部栈 "
+      f"{adapter.blocks_name} / {[p.name for p in adapter.forward_pattern]}")
   except AssertionError as exc:
     record("BlockAdapter(auto=True) 缺 forward_pattern", "PASS", f"AssertionError: {exc}")
+  except Exception as exc:  # noqa: BLE001 - a probe failure is itself the finding
+    record("BlockAdapter(auto=True) 缺 forward_pattern", "CHANGED", f"{type(exc).__name__}: {exc}")
 
 
 def check_registry_owned():

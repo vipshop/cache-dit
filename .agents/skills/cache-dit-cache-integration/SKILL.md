@@ -102,6 +102,9 @@ user-invocable: true
 - **`max_cached_steps=0` → 逐比特**回归用例，每个新预测器/策略都要有。
 - **与 `--compile-config 'transformer'` 组合 run-to-run 不收敛**，只能报区间，不能与其他行共用同一 `rdt` 工作点。
 - **不许跨模型搬参照物**：不同模型/分辨率/指标各是各的尺。
+- **`--cache-config '...,auto=True'`（`AutoBlockAdapter`）**：auto 走延迟探针，cache 命中证据仍只认
+  `Cache Steps`（`Executed Steps` 不减前向、`-1.0` 是 `rdt>=1` 短路标记）。必须配 `rdt=1e9` 接线正对照，
+  否则 auto 装上但零命中时 PSNR=inf 是平凡相等，不构成证据。
 
 ## 7. 找候选论文（外部索引）
 

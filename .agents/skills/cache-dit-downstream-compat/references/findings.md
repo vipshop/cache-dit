@@ -65,8 +65,8 @@ sglang's `_CUSTOM_BLOCK_ADAPTER_SPECS`, vllm-omni's `_cache_dit_adapter_config` 
   (2026-11-13).
 - sglang docs still reference `svdq_is_available()`, removed from cache-dit.
 - vllm-omni: the Bagel `create_context` fork shape.
-- xDiT: `BlockAdapter(pipe=pipe, auto=True)` without `forward_pattern` asserts; `scm_policy` with
-  `--num_inference_steps ∈ {5, 7}` asserts.
+- xDiT: `BlockAdapter(pipe=pipe, auto=True)` without `forward_pattern` used to assert; it now probes
+  (see SKILL.md Step 4). `scm_policy` with `--num_inference_steps ∈ {5, 7}` still asserts.
 
 ## Legacy module map (for grepping old downstreams)
 

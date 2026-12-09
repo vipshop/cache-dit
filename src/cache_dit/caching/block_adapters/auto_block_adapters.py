@@ -469,8 +469,9 @@ class AutoBlockAdapter(BlockAdapter):
   Nothing about the existing `BlockAdapter` or the adapter registry changes: this class is opt-in
   and never widens `BlockAdapterRegister.is_supported()`.
 
-  The recommended way to feed the probe is `probe_fn`, a callable that drives the pipeline so the
-  pipeline's own logic builds the transformer inputs::
+  By default the probe is deferred to the first inference and captures the transformer's real inputs
+  from it. `probe_fn`, `probe_inputs` and `probe_now=True` force an eager probe at construction time
+  instead; `probe_fn` is the eager form that lets the pipeline build every derived input itself::
 
     AutoBlockAdapter(pipe=pipe, probe_fn=lambda: pipe(prompt="a cat", num_inference_steps=2))
 
@@ -478,35 +479,48 @@ class AutoBlockAdapter(BlockAdapter):
   after, so no denoising step executes. `probe_inputs` remains available for transformer-only use.
   """
 
-  # Probe inputs for `transformer.forward`: a dict of kwargs or a callable returning one. Prefer
-  # `probe_fn`, which lets the pipeline build its own derived inputs.
+  # Probe inputs for `transformer.forward`: a dict of kwargs or a callable returning one. Only
+  # needed to probe eagerly; by default the probe is deferred to the first forward and captures
+  # the real inputs from it.
   probe_inputs: Optional[Union[Dict[str, Any], Callable[[], Dict[str, Any]]]] = None
 
   # Zero-argument callable that drives the pipeline, e.g.
-  # `lambda: pipe(prompt="a cat", num_inference_steps=2)`. The transformer's first forward call is
-  # captured from it and the run is aborted right after, so no denoising step executes.
+  # `lambda: pipe(prompt="a cat", num_inference_steps=2)`. Setting it probes eagerly at
+  # construction time instead of deferring to the first forward.
   probe_fn: Optional[Callable[[], Any]] = None
 
   # Whether the probe runs under FakeTensorMode. Set False for transformers that derive a tensor
   # shape from tensor values, which fake tensors can not represent.
   probe_fake: bool = True
 
+  # Probe at construction time with synthesized inputs instead of deferring to the first
+  # inference. The result is only available when the transformer's real inputs do not matter, e.g.
+  # for a transformer whose forward shape is fully described by its signature and config.
+  probe_now: bool = False
+
   # Stack selection. The name filters take precedence so a model that must recompute a stack
   # every step (FLUX.3's per-modality stacks) can opt it out.
   include_blocks_names: Optional[List[str]] = None
   exclude_blocks_names: Optional[List[str]] = None
 
+  # How many discovered stacks to cache when neither filter is given. `longest` caches only the
+  # longest homogeneous stack, so a short auxiliary stack (MiniMax-H3's two-block `token_refiner`)
+  # does not pollute the residual statistics; `all` caches every discovered stack (FLUX.1's double
+  # and single stacks are both cached by the handwritten adapter).
+  stacks_policy: str = dataclasses.field(default="longest",
+                                         metadata={"allowed_values": ["longest", "all"]})
+
   def __post_init__(self):
     if self.skip_post_init:
       return
 
-    if self.auto:
-      raise ValueError("AutoBlockAdapter always probes; the legacy `auto=True` mode belongs to "
-                       "BlockAdapter and would re-run block discovery on the probe's result.")
+    # `auto=True` is the legacy spelling of "discover the blocks for me". It now routes here, so it
+    # defers to the first inference like every other AutoBlockAdapter.
+    self.auto = False
 
     # Snapshot what the caller asked for before anything overwrites these fields, so the override
     # below can be reported instead of silently applied.
-    requested_checks = {
+    self._requested_checks = {
       attr: bool(getattr(self, attr, False))
       for attr in ("check_forward_pattern", "check_num_outputs")
     }
@@ -526,20 +540,95 @@ class AutoBlockAdapter(BlockAdapter):
     # The functor rewrites block forwards, so it must be applied before the probe reads the
     # contract: probing the stock forwards would describe a contract the wrapper never sees.
     self.maybe_patchify()
-    self._auto_populate(transformer)
 
-    # `maybe_patchify` already ran above, so the base post-init is replayed without it.
+    if self.probe_fn is None and self.probe_inputs is None and not self.probe_now:
+      # Deferred probing wraps the pipeline's `__call__`. A transformer-only adapter has no
+      # callable pipeline -- `maybe_fake_pipe` substitutes a `FakeDiffusionPipeline` placeholder
+      # that nothing ever calls -- so the probe would never fire and the cache would silently never
+      # be installed. Probe eagerly instead, which is all a transformer-only adapter can do.
+      if isinstance(self.pipe, FakeDiffusionPipeline):
+        logger.info("Transformer-only adapter: probing now, since there is no pipeline call to "
+                    "defer the probe to.")
+        self._auto_populate(transformer)
+        self._finish_post_init()
+        return
+      # Deferred: the first inference carries the real transformer inputs, so no separate probe
+      # run is needed. `enable_cache` routes this to `AutoCacheAdapter`, which probes and wires
+      # the cache from inside that first call.
+      self._deferred_transformer = transformer
+      # Backfill the field so later stages that read `adapter.transformer` -- parallelism and
+      # quantization dispatch in particular -- see the real module before the probe has run.
+      self.transformer = transformer
+      return
+
+    self._auto_populate(transformer)
+    self._finish_post_init()
+
+  @classmethod
+  def from_pipe(cls, pipe_or_transformer: Any, **kwargs: Any) -> "AutoBlockAdapter":
+    """Build a deferred adapter from a pipeline or a bare transformer.
+
+    This is what `enable_cache(..., auto=True)` uses: it bypasses the adapter registry, because
+    the point is to adapt a model cache-dit has no registered adapter for.
+
+    :param pipe_or_transformer: A pipeline, or a transformer module for transformer-only use.
+    :param kwargs: Forwarded to `AutoBlockAdapter`, e.g. `exclude_blocks_names`.
+    :returns: An adapter that probes on the first inference.
+    """
+
+    if isinstance(pipe_or_transformer,
+                  torch.nn.Module) and not hasattr(pipe_or_transformer, "transformer"):
+      return cls(transformer=pipe_or_transformer, **kwargs)
+    return cls(pipe=pipe_or_transformer, **kwargs)
+
+  @classmethod
+  def from_legacy(cls, adapter: BlockAdapter, **kwargs: Any) -> "AutoBlockAdapter":
+    """Rebuild a legacy `BlockAdapter(auto=True)` as a probing adapter.
+
+    The legacy `auto` mode selected one stack by name prefix and required `forward_pattern` up
+    front. Both are replaced by the probe, which discovers every stack and infers the pattern, so
+    only the pipeline and transformer are carried over.
+
+    :param adapter: The legacy adapter with `auto=True`.
+    :param kwargs: Forwarded to `AutoBlockAdapter`, e.g. `exclude_blocks_names` or `probe_now`.
+    :returns: An adapter that probes, eagerly when `probe_now=True`, otherwise on the first
+      inference.
+    """
+
+    logger.warning("`BlockAdapter(auto=True)` now probes the transformer and infers the forward "
+                   "pattern; the legacy prefix-based block selection is no longer used.")
+    if adapter.forward_pattern is not None:
+      logger.warning("The `forward_pattern` passed with `auto=True` is ignored: the probe infers "
+                     "it from the observed block calls.")
+    # Fields the probe cannot reproduce, so they are carried over rather than silently dropped.
+    if adapter.blocks_policy != "max":
+      logger.warning(f"`blocks_policy={adapter.blocks_policy}` is ignored: stack selection uses "
+                     "`stacks_policy` or `include_blocks_names` / `exclude_blocks_names`.")
+    return cls(
+      pipe=adapter.pipe,
+      transformer=adapter.transformer,
+      patch_functor=adapter.patch_functor,
+      params_modifiers=adapter.params_modifiers,
+      dummy_blocks_names=adapter.dummy_blocks_names,
+      has_separate_cfg=adapter.has_separate_cfg,
+      **kwargs,
+    )
+
+  def _finish_post_init(self) -> None:
+    """Run the base post-init steps that follow block discovery."""
+
+    # `maybe_patchify` already ran, so the base post-init is replayed without it.
     self.maybe_fill_attrs()
     self.maybe_skip_checks()
     # `maybe_skip_checks` re-enables the signature check for diffusers transformers, but the probe
     # already verified the real contract, so both checks stay off.
-    for attr, requested in requested_checks.items():
+    for attr, requested in self._requested_checks.items():
       if requested:
         logger.warning(f"AutoBlockAdapter forces {attr}=False although it was set to True: the "
                        "probe already observed the real block contract, and the signature and "
-                       "annotation checks would reject contracts it verified (a block may name its "
-                       "parameter differently from the call site, and may annotate a tuple while "
-                       "returning one tensor).")
+                       "annotation checks would reject contracts it verified (a block may name "
+                       "its parameter differently from the call site, and may annotate a tuple "
+                       "while returning one tensor).")
     self.check_forward_pattern = False
     self.check_num_outputs = False
 
@@ -561,7 +650,9 @@ class AutoBlockAdapter(BlockAdapter):
     _, transformer = resolve_transformer(self.pipe)
     return transformer
 
-  def _auto_populate(self, transformer: torch.nn.Module) -> None:
+  def _auto_populate(self,
+                     transformer: torch.nn.Module,
+                     captured_inputs: Optional[Dict[str, Any]] = None) -> None:
     stacks, rejected = _collect_stacks(transformer)
     if rejected:
       # A real DiT builds one `to_out` ModuleList per attention layer, so listing every rejected
@@ -587,9 +678,13 @@ class AutoBlockAdapter(BlockAdapter):
                        f"(include={self.include_blocks_names}, "
                        f"exclude={self.exclude_blocks_names}); set the block adapter manually.")
 
-    probe_inputs = self._resolve_probe_inputs(transformer)
+    probe_inputs = captured_inputs if captured_inputs is not None else \
+        self._resolve_probe_inputs(transformer)
     block_fqns = [fqn for stack in selected for fqn in stack.block_fqns]
-    probe = probe_transformer(transformer, probe_inputs, block_fqns, fake=self.probe_fake)
+    probe = probe_transformer(transformer,
+                              probe_inputs,
+                              block_fqns,
+                              fake=self._probe_fake_for(transformer, probe_inputs))
 
     blocks: List[torch.nn.ModuleList] = []
     blocks_name: List[str] = []
@@ -631,7 +726,12 @@ class AutoBlockAdapter(BlockAdapter):
       self.has_separate_cfg = BlockAdapterRegister.has_separate_cfg(self.pipe)
 
   def _select_stacks(self, stacks: List[BlockStack], rejected: Dict[str, str]) -> List[BlockStack]:
-    """Apply the `include`/`exclude_blocks_names` filters.
+    """Choose which discovered stacks to cache.
+
+    Explicit `include` / `exclude_blocks_names` win. By default only the **longest** homogeneous
+    stack is cached: a short auxiliary stack (MiniMax-H3's two-block `token_refiner`, which carries
+    no AdaLN parameters and only processes the text stream) adds noise to the residual statistics
+    instead of paying for itself. `max` keeps the first stack on a tie, so the choice is stable.
 
     :param stacks: Candidate stacks that passed discovery.
     :param rejected: Stacks discovery rejected, keyed by name with the reason. Naming one of them is
@@ -656,7 +756,46 @@ class AutoBlockAdapter(BlockAdapter):
       _unknown(self.exclude_blocks_names, "exclude_blocks_names")
       excluded = set(self.exclude_blocks_names)
       return [stack for stack in stacks if stack.name not in excluded]
+
+    if self.stacks_policy not in ("longest", "all"):
+      raise ValueError(f"stacks_policy must be 'longest' or 'all', got {self.stacks_policy!r}.")
+    if self.stacks_policy == "all":
+      return stacks
+    if len(stacks) > 1:
+      longest = max(stacks, key=lambda stack: len(stack.blocks))
+      logger.info(
+        "Multiple block stacks discovered; caching only the longest one "
+        f"('{longest.name}', {len(longest.blocks)} blocks). The others "
+        f"({[stack.name for stack in stacks if stack is not longest]}) are left uncached; "
+        "pass `stacks_policy='all'` or `include_blocks_names` to cache more than one.")
+      return [longest]
     return stacks
+
+  def _probe_fake_for(self, transformer: torch.nn.Module, probe_inputs: Dict[str, Any]) -> bool:
+    """Decide whether the probe can run under FakeTensorMode.
+
+    An offloaded transformer keeps its weights on the meta device, and fake activations on the real
+    execution device then fail with `FakeTensorDeviceMismatchError`. A real-tensor probe is the only
+    option there: the offload hooks stream each block's weights in as it executes. This is automatic
+    so leaving `probe_fake` at its default still works under layerwise offload.
+
+    :param transformer: Transformer about to be probed.
+    :param probe_inputs: Inputs the probe will run with.
+    :returns: Whether the probe may use fake tensors.
+    """
+
+    if not self.probe_fake:
+      return False
+    meta_params = [
+      name for name, param in transformer.named_parameters() if param.device.type == "meta"
+    ]
+    if not meta_params:
+      return True
+    logger.warning(
+      f"{transformer.__class__.__name__} has {len(meta_params)} parameter(s) on the "
+      "meta device (layerwise offload), so the probe runs with real tensors instead of "
+      "fake ones: fake activations cannot mix with meta weights.")
+    return False
 
   def _resolve_probe_inputs(self, transformer: torch.nn.Module) -> Dict[str, Any]:
     if self.probe_fn is not None:

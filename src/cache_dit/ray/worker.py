@@ -500,20 +500,50 @@ class DiTPipelineWorker:
       place_components(self.pipe)
 
     if self.parallelism_config.ray_use_compile:
-      for name, current_transformer in iter_transformer_modules(self.pipe):
-        if should_defer_few_shot_compile(current_transformer):
-          register_deferred_few_shot_compile_callback(
-            self.pipe,
-            current_transformer,
-            name,
-            self._compile_transformer_after_quantize,
-          )
-        else:
-          assign_transformer(
-            self.pipe,
-            _maybe_compile_transformer(current_transformer, self.parallelism_config),
-            name=name,
-          )
+      auto_adapter = getattr(self.pipe, "_cache_dit_auto_adapter", None)
+      if auto_adapter is not None and getattr(auto_adapter, "_deferred_transformer",
+                                              None) is not None:
+        # A deferred auto probe has not discovered the repeated blocks yet, so compiling now would
+        # compile an empty structure and the result would then be thrown away by `mock_blocks`.
+        # Register the same work as an after-probe callback instead.
+        logger.info("Deferring Ray transformer compilation until the auto probe has run.")
+        callbacks = getattr(auto_adapter, "_after_probe_callbacks", None)
+        if callbacks is None:
+          callbacks = []
+          auto_adapter._after_probe_callbacks = callbacks
+
+        def _compile_after_probe() -> None:
+          for name, current_transformer in iter_transformer_modules(self.pipe):
+            if should_defer_few_shot_compile(current_transformer):
+              register_deferred_few_shot_compile_callback(
+                self.pipe,
+                current_transformer,
+                name,
+                self._compile_transformer_after_quantize,
+              )
+            else:
+              assign_transformer(
+                self.pipe,
+                _maybe_compile_transformer(current_transformer, self.parallelism_config),
+                name=name,
+              )
+
+        callbacks.append(_compile_after_probe)
+      else:
+        for name, current_transformer in iter_transformer_modules(self.pipe):
+          if should_defer_few_shot_compile(current_transformer):
+            register_deferred_few_shot_compile_callback(
+              self.pipe,
+              current_transformer,
+              name,
+              self._compile_transformer_after_quantize,
+            )
+          else:
+            assign_transformer(
+              self.pipe,
+              _maybe_compile_transformer(current_transformer, self.parallelism_config),
+              name=name,
+            )
     register_deferred_few_shot_pipeline_move_callbacks(self.pipe, self.device)
 
     from ..compile.components import compile_controlnet, compile_text_encoder, compile_vae

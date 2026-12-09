@@ -39,6 +39,26 @@ Attention takes the same `k=v` form: `--attn-config 'ffpa,bits=8'` is the ffpa f
 (`ffpa_fp8`), `'ffpa,bits=4'` is `ffpa_fp4`, and later keys belong to the selected family, e.g.
 `'ffpa,bits=8,fp8_hadamard=true'`.
 
+### Automatic adaptation for an unregistered model
+
+`auto=true` probes the transformer on the first inference and infers the block stacks and forward
+pattern, so no `BlockAdapter` has to be written for a model cache-dit has no registered adapter for.
+It composes with parallelism, quantization and compile.
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate \
+  /path/to/custom-model --task T2I \
+  --cache-config 'DBCache,rdt=0.12,auto=True' \
+  --parallel-config 'ulysses=2' \
+  --quantize-config 'float8_per_row' \
+  --compile-config 'transformer' \
+  --sampling-config 'height=1024,width=1024,steps=28,seed=0'
+```
+
+> **Experimental.** Check the output quality; set a `BlockAdapter` manually if it is off. The probe
+> raises rather than guessing when it cannot describe a stack. See
+> [AutoBlockAdapter](./user_guide/CACHE_API.md#autoblockadapter).
+
 ## Single Ascend NPU with Ray
 
 ```bash

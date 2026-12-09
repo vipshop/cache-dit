@@ -302,6 +302,11 @@ Phase 0 — Prerequisites
 - [ ] Planning complete and reviewed (use Review Plan agent)
 
 Phase 1 — Cache (BlockAdapter)
+- [ ] 1.0 (Optional) Smoke-test without an adapter: `--cache-config 'DBCache,auto=True'`
+        - `AutoBlockAdapter` probes the transformer and infers the stacks + pattern; see
+          `./references/cache.md` §1.1a for its limits (needs a `hidden_states` parameter, one
+          transformer per pipeline, experimental). Useful to confirm cache works before writing
+          the real adapter; a production model still needs 1.1–1.3.
 - [ ] 1.1 Write BlockAdapter function in adapters.py
         - register name, _relaxed_assert, blocks, forward_pattern, check_forward_pattern=True
 - [ ] 1.2 Evaluate PatchFunctor need

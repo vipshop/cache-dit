@@ -112,8 +112,15 @@ def enable_cache(
   :param quantize_config: Optional quantization configuration applied after cache and parallelism.
   :param kwargs: Deprecated cache-context keyword arguments kept for backward compatibility, and
     `residual_motion_scheduler`, the flow-matching scheduler Residual Motion reads sigmas from when
-    caching a transformer without its pipeline.
-  :returns: The original object with cache-dit hooks and optional optimizations applied.
+    caching a transformer without its pipeline. Also accepts `auto` (bool, default False): discover
+    the block stacks and forward pattern by probing the transformer on the first inference instead
+    of using a registered adapter; and `probe_fake` (bool, default True): whether that probe runs
+    under FakeTensorMode. Pass `probe_fake=False` for a transformer whose forward derives shapes
+    from tensor values (Qwen-Image-2.1 uses `img_mask` to derive `repeat_interleave` lengths),
+    which fake tensors cannot represent; the probe then runs a real forward.
+  :returns: The object that was passed in, with cache-dit hooks and optional optimizations applied.
+    `auto=True` on a pipeline still returns that pipeline, but `BlockAdapter(auto=True)` returns the
+    probed, normalized `AutoBlockAdapter` instead, because the caller's own adapter stays empty.
 
   Example::
 
@@ -125,6 +132,21 @@ def enable_cache(
     >>> stats = cache_dit.summary(pipe)
   """
   ray_enabled = isinstance(parallelism_config, ParallelismConfig) and parallelism_config.use_ray
+  auto = kwargs.pop("auto", False)
+  probe_fake = kwargs.pop("probe_fake", True)
+  # Stack selection for the probe, forwarded through the Ray ctx as well.
+  auto_probe_kwargs = {
+    name: kwargs.pop(name)
+    for name in ("include_blocks_names", "exclude_blocks_names", "stacks_policy") if name in kwargs
+  }
+
+  if auto and cache_config is None and (parallelism_config is not None or attention_backend
+                                        is not None or quantize_config is not None):
+    # The guard lives here as well as in `_enable_cache_impl` so the Ray path fails on the driver
+    # with a readable message instead of only inside a worker actor.
+    raise ValueError("auto=True discovers the block stacks for the cache, so it needs a "
+                     "cache_config. Pass one (e.g. `cache_config=DBCacheConfig()`), or drop "
+                     "auto=True to apply only parallelism, the attention backend or quantization.")
 
   if not ray_enabled and isinstance(
       parallelism_config, ParallelismConfig) and parallelism_config.ray_transfer_fn is not None:
@@ -148,6 +170,9 @@ def enable_cache(
       parallelism_config=parallelism_config,
       attention_backend=attention_backend,
       quantize_config=quantize_config,
+      auto=auto,
+      probe_fake=probe_fake,
+      **auto_probe_kwargs,
       **kwargs,
     )
 
@@ -159,6 +184,9 @@ def enable_cache(
     parallelism_config=parallelism_config,
     attention_backend=attention_backend,
     quantize_config=quantize_config,
+    auto=auto,
+    probe_fake=probe_fake,
+    **auto_probe_kwargs,
     **kwargs,
   )
 
@@ -209,8 +237,14 @@ def _enable_cache_with_ray_impl(
     ctx["calibrator_config"] = calibrator_config
   if params_modifiers is not None:
     ctx["params_modifiers"] = params_modifiers
-  # Forward deprecated kwargs so _enable_cache_impl on the worker can process them.
+  # `auto` and `probe_fake` travel through the kwargs, so they reach the worker unchanged.
   ctx.update(kwargs)
+  if not ctx.get("auto", False):
+    # Defaults for the deferred probe must not turn an otherwise empty context into a truthy one:
+    # quantization-only Ray calls historically pass `cache_context_kwargs=None` to the engine.
+    for name in ("auto", "probe_fake", "stacks_policy", "include_blocks_names",
+                 "exclude_blocks_names"):
+      ctx.pop(name, None)
 
   ray_kwargs = copy.deepcopy(ctx) if ctx else None
   ray_qconfig = copy.deepcopy(quantize_config) if quantize_config is not None else None
@@ -250,7 +284,7 @@ def _enable_cache_impl(
   attention_backend: Optional[str] = None,
   # Quantize config
   quantize_config: Optional[QuantizeConfig] = None,
-  # Other cache context kwargs: Deprecated cache kwargs
+  # Other cache context kwargs: Deprecated cache kwargs, plus `auto` and `probe_fake`.
   **kwargs,
 ) -> Union[
     DiffusionPipeline,
@@ -281,8 +315,15 @@ def _enable_cache_impl(
     installed.
   :param attention_backend: Optional attention backend override for non-parallel execution.
   :param quantize_config: Optional quantization configuration applied after cache and parallelism.
-  :param kwargs: Deprecated cache-context keyword arguments kept for backward compatibility.
-  :returns: The original object with cache-dit hooks and optional optimizations applied.
+  :param kwargs: Deprecated cache-context keyword arguments kept for backward compatibility. Also
+    accepts `auto` (bool, default False): discover the block stacks and forward pattern by probing
+    the transformer on the first inference instead of using a registered adapter; and `probe_fake`
+    (bool, default True): whether that probe runs under FakeTensorMode. Pass `probe_fake=False` for
+    value-dependent forwards (Qwen-Image-2.1 derives `repeat_interleave` lengths from `img_mask`),
+    which fake tensors cannot represent; the probe then runs a real forward.
+  :returns: The object that was passed in, with cache-dit hooks and optional optimizations applied.
+    `auto=True` on a pipeline still returns that pipeline, but `BlockAdapter(auto=True)` returns the
+    probed, normalized `AutoBlockAdapter` instead, because the caller's own adapter stays empty.
 
   Example::
 
@@ -294,6 +335,13 @@ def _enable_cache_impl(
     >>> stats = cache_dit.summary(pipe)
   """
   # Precheck for compatibility of different configurations
+  auto = kwargs.pop("auto", False)
+  probe_fake = kwargs.pop("probe_fake", True)
+  # Stack selection for the probe, e.g. `exclude_blocks_names=["token_refiner.refiner_blocks"]`.
+  auto_probe_kwargs = {
+    name: kwargs.pop(name)
+    for name in ("include_blocks_names", "exclude_blocks_names", "stacks_policy") if name in kwargs
+  }
   if cache_config is None:
     # Allow empty cache_config when other optimization configs are provided, but
     # log a info to remind users to set up cache_config later for better performance.
@@ -306,6 +354,14 @@ def _enable_cache_impl(
 
   # Collect cache context kwargs
   context_kwargs = {}
+  # What the caller passed, kept so the auto path can hand it back: `enable_cache` must return the
+  # object it was given, because callers do `pipe = cache_dit.enable_cache(pipe, ...)` and then
+  # call it, while a `BlockAdapter` is a plain dataclass with no `__call__`. Declared here rather
+  # than in the cache branch below, which is skipped when `cache_config` is None.
+  auto_return = None
+  # What the caller passed, kept so the attention-backend selector can read a real device off it:
+  # the auto path swaps in an adapter, which has neither `.device` nor `.parameters()`.
+  auto_input = None
   if (cache_type := context_kwargs.get("cache_type", None)) is not None:
     if cache_type == CacheType.NONE:
       return pipe_or_adapter
@@ -338,6 +394,15 @@ def _enable_cache_impl(
   if cache_config is not None:
     context_kwargs["cache_config"] = cache_config
 
+  # `auto` only means something together with a cache config: the probe discovers the block stacks
+  # the cache wraps. Without one the branch below is never reached, so `auto=True` would silently do
+  # nothing at all -- refuse instead of degrading.
+  auto_requested = auto or (isinstance(pipe_or_adapter, BlockAdapter) and pipe_or_adapter.auto)
+  if auto_requested and cache_config is None:
+    raise ValueError("auto=True discovers the block stacks for the cache, so it needs a "
+                     "cache_config. Pass one (e.g. `cache_config=DBCacheConfig()`), or drop "
+                     "auto=True to apply only parallelism, the attention backend or quantization.")
+
   # NOTE: Deprecated taylorseer params. These parameters are now retained
   # for backward compatibility but will be removed in the future.
   if cache_config is not None and (kwargs.get("enable_taylorseer", None) is not None
@@ -369,14 +434,69 @@ def _enable_cache_impl(
                       QuantizeConfig), "quantize_config should be of type QuantizeConfig."
 
   if cache_config is not None:
+    # Both spellings of "discover the blocks for me" end up as a deferred AutoBlockAdapter:
+    # `enable_cache(..., auto=True)`, and the legacy `BlockAdapter(auto=True)`. The legacy
+    # prefix-based selection in `CachedAdapter.cachify` stays in place but is no longer reached
+    # from here, so `cache_adapter.py` is untouched for every other caller.
+    if auto_requested:
+      from .block_adapters.auto_block_adapters import AutoBlockAdapter
+
+      if not isinstance(pipe_or_adapter,
+                        BlockAdapter) and BlockAdapterRegister.is_supported(pipe_or_adapter):
+        # `auto` deliberately bypasses the registry, so a registered adapter's `patch_functor`,
+        # `dummy_blocks_names` and hand-picked `blocks` are dropped. Say so instead of letting the
+        # output drift silently.
+        logger.warning(f"auto=True bypasses the registered BlockAdapter for "
+                       f"{pipe_or_adapter.__class__.__name__}: its patch functor, dummy blocks and "
+                       "block selection are not applied. Drop auto=True to use it.")
+      if isinstance(pipe_or_adapter, BlockAdapter):
+        # A caller that builds the adapter itself inspects it as soon as `enable_cache` returns
+        # (xDiT reads `transformer._context_manager` right away), so the hooks have to be in place
+        # by then. Deferring is only safe when the caller holds a pipeline and calls it later.
+        auto_input = resolve_pipe(pipe_or_adapter) or getattr(pipe_or_adapter, "transformer", None)
+        pipe_or_adapter = AutoBlockAdapter.from_legacy(pipe_or_adapter,
+                                                       probe_now=True,
+                                                       probe_fake=probe_fake,
+                                                       **auto_probe_kwargs)
+        # An adapter is not callable, so handing back the probed one is what the caller needs:
+        # `main` returned the populated, normalized adapter and `disable_cache` asserts on it.
+        auto_return = None
+      else:
+        auto_input = auto_return = pipe_or_adapter
+        pipe_or_adapter = AutoBlockAdapter.from_pipe(pipe_or_adapter,
+                                                     probe_fake=probe_fake,
+                                                     **auto_probe_kwargs)
+        if getattr(pipe_or_adapter, "transformer", None) is None:
+          # No denoising transformer to probe: `cachify` would only warn and install nothing, which
+          # is a silent no-op rather than a failure.
+          raise ValueError(f"{pipe_or_adapter.pipe.__class__.__name__} exposes no denoising "
+                           "transformer ('transformer' / 'transformer_ref'), so there is nothing "
+                           "to probe. Set the block adapter manually.")
+        if (getattr(pipe_or_adapter, "_deferred_transformer", None) is not None
+            and (parallelism_config is not None or quantize_config is not None)):
+          logger.warning("auto=True probes on the first inference, i.e. after parallelism and "
+                         "quantization have been applied. If the probe fails, set the block "
+                         "adapter manually.")
+
     if isinstance(
         pipe_or_adapter,
       (DiffusionPipeline, BlockAdapter, torch.nn.Module, ModelMixin),
     ) or is_pipeline(pipe_or_adapter):
-      pipe_or_adapter = CachedAdapter.apply(
-        pipe_or_adapter,
-        **context_kwargs,
-      )
+      # A deferred AutoBlockAdapter has no blocks yet, so nothing can be installed here. It goes
+      # through `AutoCacheAdapter`, which probes on the first inference and then applies the cache.
+      # `CachedAdapter` stays untouched for every other caller.
+      if getattr(pipe_or_adapter, "_deferred_transformer", None) is not None:
+        from .cache_adapters.auto_cache_adapter import AutoCacheAdapter
+
+        AutoCacheAdapter.apply(
+          pipe_or_adapter,
+          **context_kwargs,
+        )
+      else:
+        pipe_or_adapter = CachedAdapter.apply(
+          pipe_or_adapter,
+          **context_kwargs,
+        )
     else:
       raise ValueError(f"type: {type(pipe_or_adapter)} is not valid, "
                        "Please pass DiffusionPipeline or BlockAdapter"
@@ -387,7 +507,18 @@ def _enable_cache_impl(
 
   # Auto-select attention backend when none specified
   if attention_backend is None and parallelism_config is None:
-    attention_backend = AttnBackendSelector.auto_select(pipe_or_adapter)
+    # `_detect_device` reads `.device` / `.parameters()` off whatever it gets, and an adapter has
+    # neither, so an NPU run would fall back to CPU and pick the wrong backend. Hand it the pipeline
+    # (or the bare transformer) instead -- this covers a caller-supplied `BlockAdapter` too.
+    attn_target = pipe_or_adapter
+    if isinstance(pipe_or_adapter, BlockAdapter):
+      # A `FakeDiffusionPipeline` has no real device either, so it must not shadow the transformer.
+      candidate = auto_input or resolve_pipe(pipe_or_adapter)
+      if candidate is not None and type(candidate).__name__ != "FakeDiffusionPipeline":
+        attn_target = candidate
+      else:
+        attn_target = getattr(pipe_or_adapter, "transformer", None) or pipe_or_adapter
+    attention_backend = AttnBackendSelector.auto_select(attn_target)
 
   # Set custom attention backend for non-parallelism case
   if attention_backend is not None:
@@ -432,7 +563,7 @@ def _enable_cache_impl(
     if len(transformers) == 0:
       logger.warning("No transformer is detected in the BlockAdapter, skip enabling "
                      "parallelism or quantization.")
-      return pipe_or_adapter
+      return auto_return if auto_return is not None else pipe_or_adapter
 
     if len(transformers) > 1:
       logger.warning("Multiple transformers are detected in the BlockAdapter, all "
@@ -503,7 +634,8 @@ def _enable_cache_impl(
 
     enable_tp_overlap(transformers)
 
-  return pipe_or_adapter
+  # The auto path swapped in an adapter; hand back what the caller passed instead.
+  return auto_return if auto_return is not None else pipe_or_adapter
 
 
 def refresh_context(
@@ -590,6 +722,13 @@ def disable_cache(
 
   cls_name = pipe_or_adapter.__class__.__name__
   CachedAdapter.maybe_release_hooks(pipe_or_adapter)
+  # A deferred `AutoBlockAdapter` owns `pipe.__class__.__call__` without recording an
+  # `_original_call`, so the release above cannot see it. Run after, not before: once the probe has
+  # installed the cache, the regular release restores the deferred wrapper as `__call__` and this
+  # then puts the real one back.
+  from .cache_adapters.auto_cache_adapter import AutoCacheAdapter
+
+  AutoCacheAdapter.release_deferred(pipe_or_adapter)
   logger.warning(f"Acceleration hooks is disabled for: {cls_name}.")
 
 
