@@ -80,10 +80,10 @@
   \draw[flow, draw=green] (restart) -- (later);
 
   \node[detail, text width=2.25cm] at (1.55,5.23) {Resolve transformer\\defer block discovery};
-  \node[detail, text width=2.30cm] at (4.25,5.23) {Front half only\\stop before denoise};
-  \node[detail, text width=2.30cm] at (6.95,5.23) {Captured kwargs\\fake or real tensors};
+  \node[detail, text width=2.30cm] at (4.25,5.23) {Front half only\\0 denoise steps};
+  \node[detail, text width=2.30cm] at (6.95,5.23) {Extra probe forward\\fake or real tensors};
   \node[detail, text width=2.30cm] at (9.65,5.23) {\texttt{CachedAdapter}\\deferred compile};
-  \node[detail, text width=2.30cm] at (12.35,5.23) {Front half repeats\\denoising runs once};
+  \node[detail, text width=2.30cm] at (12.35,5.23) {Front half repeats\\full denoising loop};
   \node[detail, text width=2.10cm] at (15.05,5.23) {No re-probe\\cache stays active};
 
   % Pattern-recognition panel.

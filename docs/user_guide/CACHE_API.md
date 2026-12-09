@@ -34,9 +34,9 @@ It reads the real I/O contract off the observed block calls, which is why it get
 
 ### Deferred probing (default)
 
-The probe needs the transformer's real inputs, which only exist once the pipeline runs. So by default nothing is probed at `enable_cache` time: the first inference runs the pipeline up to the transformer's first forward, captures its inputs, and aborts. The cache is wired and the real inference then runs the whole pipeline again.
+The probe needs the transformer's real inputs, which only exist once the pipeline runs. So by default nothing is probed at `enable_cache` time: the first inference starts a capture run that executes the pipeline front half and stops in the transformer's forward pre-hook, before any denoising step. The cache is wired and the real inference then runs the whole pipeline again.
 
-The denoising loop therefore executes once, but the front half (text encoding, latent preparation) runs twice, which costs one extra text-encoder pass. The probe runs under `torch.random.fork_rng` and restores any `torch.Generator` the caller passed (including a list of them), so the duplicated sampling draws the same latents and does not shift the caller's random stream.
+The real scheduler-driven denoising loop executes once, while the probe adds one separate transformer forward outside that loop. The front half (text encoding, latent preparation) runs twice, which costs one extra text-encoder pass. The probe runs under `torch.random.fork_rng` and restores any `torch.Generator` the caller passed (including a list of them), so the duplicated sampling draws the same latents and does not shift the caller's random stream.
 
 ![AutoBlockAdapter deferred cache adaptation and automatic forward-pattern recognition](../assets/auto_block_adapter.png)
 
