@@ -52,8 +52,8 @@
   safety/.style={font=\sffamily\fontsize{7}{8.2}\selectfont, text=red, align=center}
 ]
 
-  \path[use as bounding box] (-0.10,-0.05) rectangle (23.25,9.35);
-  \fill[white, rounded corners=0.18cm] (0,0) rectangle (23.15,9.25);
+  \path[use as bounding box] (-0.10,0.78) rectangle (23.25,9.65);
+  \fill[white, rounded corners=0.18cm] (0,0.86) rectangle (23.15,9.55);
 
   \node[title, anchor=west] at (0.42,8.92) {AutoCache: Automatic Cache for Diffusion Transformers via AutoBlockAdapter};
 
@@ -87,8 +87,8 @@
   \node[detail, text width=2.10cm] at (15.05,5.23) {No re-probe\\cache stays active};
 
   % Pattern-recognition panel.
-  \fill[panelwarm, rounded corners=0.14cm] (0.25,0.35) rectangle (16.80,4.10);
-  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (0.25,0.35) rectangle (16.80,4.10);
+  \fill[panelwarm, rounded corners=0.14cm] (0.25,1.02) rectangle (16.80,4.10);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (0.25,1.02) rectangle (16.80,4.10);
   \node[paneltitle] at (0.52,3.79) {2. Pattern recognition: observed data flow, not annotations};
 
   \node[infer] (stacks) at (2.05,2.64) {Discover\\block stacks};
@@ -106,8 +106,8 @@
   \node[detail, text width=3.20cm] at (14.35,1.49) {Blocks, names, patterns\\ready for cache installation};
 
   % Minimal user-facing API panel.
-  \fill[panel, rounded corners=0.14cm] (17.10,0.35) rectangle (22.85,8.48);
-  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (17.10,0.35) rectangle (22.85,8.48);
+  \fill[panel, rounded corners=0.14cm] (17.10,1.02) rectangle (22.85,8.48);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (17.10,1.02) rectangle (22.85,8.48);
   \node[paneltitle] at (17.40,8.16) {3. Minimal example};
 
   \fill[white, rounded corners=0.10cm] (17.42,4.62) rectangle (22.53,7.74);
@@ -134,7 +134,6 @@
         font=\ttfamily\fontsize{7.8}{9}\selectfont, text=ink] at (19.98,2.30) {blocks\_name};
   \node[draw=rule, fill=white, rounded corners=2pt, minimum width=3.65cm, minimum height=0.58cm,
         font=\ttfamily\fontsize{7.8}{9}\selectfont, text=ink] at (19.98,1.48) {forward\_pattern};
-  \node[detail, text width=4.55cm] at (19.98,0.76) {No handwritten block adapter required};
 
 \end{tikzpicture}
 \end{document}
