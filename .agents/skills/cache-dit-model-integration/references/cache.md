@@ -215,7 +215,7 @@ Read the pipeline __call__ denoising loop.
 #### Template A: Single block list (most common)
 
 ```python
-# In src/cache_dit/caching/block_adapters/adapters.py
+# In src/cache_dit/caching/block_adapters/model_adapters/<series>.py
 
 @BlockAdapterRegister.register("MyModel")
 def mymodel_adapter(pipe, **kwargs) -> BlockAdapter:
@@ -286,14 +286,18 @@ def wan_adapter(pipe, **kwargs) -> BlockAdapter:
 
 ### 1.5 Registration
 
-After implementing the adapter function, register it in `src/cache_dit/caching/block_adapters/__init__.py`:
+After implementing the adapter function, import its series module in `src/cache_dit/caching/block_adapters/model_adapters/__init__.py`:
 
 ```python
-# Add this line:
-mymodel_adapter = _safe_import(".adapters", "mymodel_adapter")
+# Add this line (new series file only; keep the list order, the registry is first-match):
+from . import mymodel
 ```
 
-The `BlockAdapterRegister.register("MyModel")` decorator on your function already links the model name. The `__init__.py` import ensures the adapter is discovered at runtime.
+The `BlockAdapterRegister.register("MyModel")` decorator on your function already links the model name. The `model_adapters/__init__.py` import ensures the adapter is discovered at runtime. Optionally expose a package-level name in `src/cache_dit/caching/block_adapters/__init__.py`:
+
+```python
+mymodel_adapter = _safe_import(".model_adapters.mymodel", "mymodel_adapter")
+```
 
 ### 1.6 Third-Party (Non-Diffusers) Models
 
@@ -309,7 +313,7 @@ If your model does **not** come from the official `diffusers` library (e.g., it 
 
 **Do NOT hardcode `from diffusers import ...`.** Instead, use `_safe_import` with name-based matching, or simply skip the diffusers-specific import entirely.
 
-**`_relaxed_assert` is NOT mandatory.** The function (`src/cache_dit/caching/block_adapters/adapters.py`) checks `transformer.__module__` — if it does not start with `"diffusers"`, the function logs a warning and skips the strict type check automatically. For third-party models, you can:
+**`_relaxed_assert` is NOT mandatory.** The function (`src/cache_dit/caching/block_adapters/model_adapters/common.py`) checks `transformer.__module__` — if it does not start with `"diffusers"`, the function logs a warning and skips the strict type check automatically. For third-party models, you can:
 
 - Omit `_relaxed_assert` entirely, or
 - Call it with `allow_classes=None` to rely on the automatic skip behavior.

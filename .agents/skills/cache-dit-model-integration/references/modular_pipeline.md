@@ -77,7 +77,7 @@ Two constraints decide the adapter:
    and recomputing them every step keeps the cached joint residuals anchored to the current
    per-mode features.
 
-Adapter (shipped as `flux3_adapter` in `adapters.py`):
+Adapter (shipped as `flux3_adapter` in `model_adapters/flux.py`):
 
 ```python
 @BlockAdapterRegister.register("Flux3")
@@ -104,7 +104,7 @@ def flux3_adapter(pipe, **kwargs) -> BlockAdapter:
 **Registry ordering**: `BlockAdapterRegister` returns the *first* class-name prefix that matches,
 so `"Flux3"` must be registered **before** `"Flux"` (a `Flux3*` class name also starts with
 `Flux`, and the Flux adapter's `_relaxed_assert` would reject it). The Flux3 adapter therefore sits
-above `flux_adapter` in `adapters.py`.
+above `flux_adapter` in `model_adapters/flux.py`.
 
 ### 3.1 The signature pitfall (silent, corrupts every step)
 

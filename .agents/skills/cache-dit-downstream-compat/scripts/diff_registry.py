@@ -17,13 +17,58 @@ import subprocess
 import sys
 from pathlib import Path
 
-ADAPTERS = "src/cache_dit/caching/block_adapters/adapters.py"
+LEGACY_ADAPTERS = "src/cache_dit/caching/block_adapters/adapters.py"
+MODEL_ADAPTERS_DIR = "src/cache_dit/caching/block_adapters/model_adapters"
 REGISTERS = "src/cache_dit/caching/block_adapters/block_registers.py"
 TOP_LEVEL = re.compile(r"(Transformer3DModel|Transformer2DModel|DiTModel|DiT|Pipeline)$")
 
 
 def read(repo: Path, revision: str, path: str) -> str:
   return subprocess.check_output(["git", "-C", str(repo), "show", f"{revision}:{path}"], text=True)
+
+
+def read_opt(repo: Path, revision: str, path: str):
+  """`read` that returns `None` when the path does not exist at the revision (stderr suppressed:
+
+  a missing legacy path on a split-layout revision is normal).
+  """
+  proc = subprocess.run(["git", "-C", str(repo), "show", f"{revision}:{path}"],
+                        capture_output=True,
+                        text=True,
+                        check=False)
+  if proc.returncode != 0:
+    return None
+  return proc.stdout
+
+
+def adapter_registrations(repo: Path, revision: str):
+  """Name -> owned flag for a revision under either layout: the legacy single `adapters.py`, the
+  split `model_adapters/*.py` modules, or both during a transition."""
+  # Fail loud on an unreadable revision (typo'd name, missing object): an empty registry here
+  # would masquerade as "everything added/removed".
+  subprocess.run(
+    ["git", "-C", str(repo), "rev-parse", "--verify", f"{revision}^{{commit}}"],
+    check=True,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL)
+  found = {}
+  sources = []
+  legacy = read_opt(repo, revision, LEGACY_ADAPTERS)
+  if legacy is not None:
+    sources.append(legacy)
+  listing = subprocess.run(
+    ["git", "-C",
+     str(repo), "ls-tree", "-r", "--name-only", revision, MODEL_ADAPTERS_DIR],
+    capture_output=True,
+    text=True,
+    check=False).stdout
+  for path in listing.splitlines():
+    if path.endswith(".py"):
+      sources.append(read(repo, revision, path))
+  for source in sources:
+    for name, owned in registrations(source).items():
+      found[name] = found.get(name, False) or owned
+  return found
 
 
 def registrations(source: str):
@@ -60,8 +105,8 @@ def main() -> int:
     return 2
 
   try:
-    base = registrations(read(args.repo, args.base, ADAPTERS))
-    target = registrations(read(args.repo, args.target, ADAPTERS))
+    base = adapter_registrations(args.repo, args.base)
+    target = adapter_registrations(args.repo, args.target)
   except subprocess.CalledProcessError as exc:
     print(f"cannot read revisions: {exc}", file=sys.stderr)
     return 2

@@ -4,9 +4,9 @@ Please make sure you have install and initialize pre-commit before adding any ne
 
 ## Cache Acceleration
 
-In order to support <span style="color:#c77dff;">cache acceleration</span> for new model, we have to register it's BlockAdapter at [caching/block_adapters/adapter.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/block_adapters/adapters.py) and use `_safe_import` func to import it at [caching/block_adapters/\_\_init\_\_.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/block_adapters/__init__.py). For example:
+In order to support <span style="color:#c77dff;">cache acceleration</span> for new model, we have to register it's BlockAdapter in the model-series module under [caching/block_adapters/model_adapters/](https://github.com/vipshop/cache-dit/tree/main/src/cache_dit/caching/block_adapters/model_adapters) and import the series module at [caching/block_adapters/model_adapters/\_\_init\_\_.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/block_adapters/model_adapters/__init__.py) so its registration side effect runs. For example:
 
-- step 1: Implement the `qwenimage_adapter` at [caching/block_adapters/adapters.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/block_adapters/adapters.py)
+- step 1: Implement the `qwenimage_adapter` at [caching/block_adapters/model_adapters/qwen_image.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/block_adapters/model_adapters/qwen_image.py)
 
 ```python
 @BlockAdapterRegister.register("QwenImage")
@@ -29,10 +29,10 @@ def qwenimage_adapter(pipe, **kwargs) -> BlockAdapter:
   )
 ```
 
-- step 2: use `_safe_import` to import it at [caching/block_adapters/\_\_init\_\_.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/block_adapters/__init__.py).
+- step 2: import the series module at [caching/block_adapters/model_adapters/\_\_init\_\_.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/block_adapters/model_adapters/__init__.py) (`from . import qwen_image`) — this is what triggers the `@BlockAdapterRegister.register(...)` side effect. Keep the list order: the registry dispatches by the **first** matching class-name prefix, and the file header lists the ordering constraints. Optionally expose a package-level name at [caching/block_adapters/\_\_init\_\_.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/block_adapters/__init__.py):
 
 ```python
-qwenimage_adapter = _safe_import(".adapters", "qwenimage_adapter")
+qwenimage_adapter = _safe_import(".model_adapters.qwen_image", "qwenimage_adapter")
 ```
 
 
@@ -57,7 +57,7 @@ amount of extra care:
   `output="images"`.
 
 Reference implementation: `flux3_adapter` in
-[caching/block_adapters/adapters.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/block_adapters/adapters.py),
+[caching/block_adapters/model_adapters/flux.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/block_adapters/model_adapters/flux.py),
 the `flux3` / `flux3_edit` registrations in
 [cli/models/flux3.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/cli/models/flux3.py),
 and the TP planner in
