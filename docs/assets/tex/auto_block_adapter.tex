@@ -1,0 +1,143 @@
+\documentclass[border=6pt]{standalone}
+% Source of docs/assets/auto_block_adapter.png.
+% Reusable cache-dit diagram style: Inter typography, light panels, rounded nodes,
+% and the semantic blue/teal/gold/green palette defined below.
+% Build: xelatex auto_block_adapter.tex
+%        pdftocairo -png -transp -r 240 -singlefile auto_block_adapter.pdf auto_block_adapter
+\usepackage{fontspec}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,backgrounds,calc,positioning}
+
+\setsansfont{Inter}[UprightFont={*-Regular}, BoldFont={*-SemiBold}, Ligatures=TeX]
+\renewcommand{\familydefault}{\sfdefault}
+
+\definecolor{ink}{HTML}{20242B}
+\definecolor{muted}{HTML}{657080}
+\definecolor{panel}{HTML}{F7F8FA}
+\definecolor{panelwarm}{HTML}{FFF9EF}
+\definecolor{rule}{HTML}{D9DEE7}
+\definecolor{blue}{HTML}{4263A8}
+\definecolor{bluefill}{HTML}{EAF0FB}
+\definecolor{teal}{HTML}{2A7F8F}
+\definecolor{tealfill}{HTML}{E8F5F5}
+\definecolor{gold}{HTML}{D97706}
+\definecolor{goldfill}{HTML}{FFF2D9}
+\definecolor{green}{HTML}{438A64}
+\definecolor{greenfill}{HTML}{EAF5ED}
+\definecolor{red}{HTML}{B94A48}
+
+\begin{document}
+\begin{tikzpicture}[
+  x=1cm, y=1cm,
+  font=\sffamily,
+  title/.style={font=\sffamily\bfseries\fontsize{15}{17}\selectfont, text=ink},
+  paneltitle/.style={font=\sffamily\bfseries\fontsize{9.5}{11}\selectfont, text=ink, anchor=west},
+  phase/.style={font=\sffamily\bfseries\fontsize{6.8}{8}\selectfont, text=muted},
+  stage/.style={
+    draw=blue, line width=0.75pt, fill=white, rounded corners=3pt,
+    text=ink, align=center, text width=2.12cm, minimum height=1.28cm,
+    font=\sffamily\bfseries\fontsize{8}{11.2}\selectfont, inner sep=3pt
+  },
+  capture/.style={stage, draw=gold, fill=goldfill},
+  probe/.style={stage, draw=teal, fill=tealfill},
+  ready/.style={stage, draw=green, fill=greenfill},
+  detail/.style={font=\sffamily\fontsize{6.8}{8.1}\selectfont, text=muted, align=center},
+  infer/.style={
+    draw=teal, line width=0.7pt, fill=white, rounded corners=3pt,
+    text=ink, align=center, text width=2.85cm, minimum height=1.02cm,
+    font=\sffamily\bfseries\fontsize{8}{11.2}\selectfont, inner sep=3pt
+  },
+  flow/.style={-{Stealth[length=2.3mm,width=1.8mm]}, line width=0.8pt, draw=muted},
+  inferflow/.style={-{Stealth[length=2.1mm,width=1.6mm]}, line width=0.7pt, draw=teal},
+  safety/.style={font=\sffamily\fontsize{7}{8.2}\selectfont, text=red, align=center}
+]
+
+  \path[use as bounding box] (-0.10,-0.05) rectangle (23.25,9.35);
+  \fill[white, rounded corners=0.18cm] (0,0) rectangle (23.15,9.25);
+
+  \node[title, anchor=west] at (0.42,8.92) {AutoBlockAdapter: deferred cache adaptation};
+
+  % Lifecycle panel.
+  \fill[panel, rounded corners=0.14cm] (0.25,4.48) rectangle (16.80,8.48);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (0.25,4.48) rectangle (16.80,8.48);
+  \node[paneltitle] at (0.52,8.16) {1. Lifecycle: recognize once, then reuse};
+
+  \node[phase] at (1.55,7.63) {SETUP};
+  \node[phase, text=gold] at (8.00,7.63) {FIRST CALL · ONE-TIME ADAPTATION};
+  \node[phase, text=green] at (14.75,7.63) {STEADY STATE};
+
+  \node[stage] (enable) at (1.55,6.48) {\texttt{enable\_cache}\\\texttt{auto=True}};
+  \node[capture] (capture) at (4.25,6.48) {Capture real\\transformer inputs};
+  \node[probe] (probe) at (6.95,6.48) {Probe blocks\\and infer contract};
+  \node[ready] (install) at (9.65,6.48) {Install cache\\and run callbacks};
+  \node[ready] (restart) at (12.35,6.48) {Restart call\\with cache context};
+  \node[ready] (later) at (15.05,6.48) {Later calls\\reuse adapter};
+
+  \draw[flow] (enable) -- (capture);
+  \draw[flow, draw=gold] (capture) -- (probe);
+  \draw[flow, draw=teal] (probe) -- (install);
+  \draw[flow, draw=green] (install) -- (restart);
+  \draw[flow, draw=green] (restart) -- (later);
+
+  \node[detail, text width=2.25cm] at (1.55,5.23) {Resolve transformer\\defer block discovery};
+  \node[detail, text width=2.30cm] at (4.25,5.23) {Front half only\\stop before denoise};
+  \node[detail, text width=2.30cm] at (6.95,5.23) {Captured kwargs\\fake or real tensors};
+  \node[detail, text width=2.30cm] at (9.65,5.23) {\texttt{CachedAdapter}\\deferred compile};
+  \node[detail, text width=2.30cm] at (12.35,5.23) {Front half repeats\\denoising runs once};
+  \node[detail, text width=2.10cm] at (15.05,5.23) {No re-probe\\cache stays active};
+
+  % Pattern-recognition panel.
+  \fill[panelwarm, rounded corners=0.14cm] (0.25,0.35) rectangle (16.80,4.10);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (0.25,0.35) rectangle (16.80,4.10);
+  \node[paneltitle] at (0.52,3.79) {2. Pattern recognition: observed data flow, not annotations};
+
+  \node[infer] (stacks) at (2.05,2.64) {Discover\\block stacks};
+  \node[infer] (calls) at (6.15,2.64) {Observe\\block calls};
+  \node[infer, fill=tealfill] (pattern) at (10.25,2.64) {Infer\\\texttt{ForwardPattern}};
+  \node[infer, draw=green, fill=greenfill] (adapter) at (14.35,2.64) {Normalized\\block adapter};
+
+  \draw[inferflow] (stacks) -- (calls);
+  \draw[inferflow] (calls) -- (pattern);
+  \draw[inferflow, draw=green] (pattern) -- (adapter);
+
+  \node[detail, text width=3.20cm] at (2.05,1.49) {\texttt{ModuleList} / \texttt{ModuleDict}\\filter and select stacks};
+  \node[detail, text width=3.20cm] at (6.15,1.49) {Inputs, outputs, call order\\each block exactly once};
+  \node[detail, text width=3.35cm] at (10.25,1.49) {Tensor identity and shapes\\\texttt{Pattern\_0}--\texttt{Pattern\_5}};
+  \node[detail, text width=3.20cm] at (14.35,1.49) {Blocks, names, patterns\\ready for cache installation};
+
+  \node[safety, text width=15.5cm] at (8.52,0.67)
+    {Ambiguous order, unsupported I/O, or probe failure \(\Rightarrow\) explicit error; never a silent no-cache fallback};
+
+  % Minimal user-facing API panel.
+  \fill[panel, rounded corners=0.14cm] (17.10,0.35) rectangle (22.85,8.48);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (17.10,0.35) rectangle (22.85,8.48);
+  \node[paneltitle] at (17.40,8.16) {3. Minimal example};
+
+  \fill[white, rounded corners=0.10cm] (17.42,4.62) rectangle (22.53,7.74);
+  \draw[rule, line width=0.55pt, rounded corners=0.10cm] (17.42,4.62) rectangle (22.53,7.74);
+  \node[
+    anchor=north west, align=left, text=ink,
+    font=\ttfamily\fontsize{8.3}{11.4}\selectfont, inner sep=0pt
+  ] at (17.68,7.46) {%
+    {\color{blue}\textbf{import}} cache\_dit\\[0.55em]
+    cache\_dit.\textcolor{teal}{\textbf{enable\_cache}}(\\
+    \hspace*{1.2em}pipe,\\
+    \hspace*{1.2em}\textcolor{gold}{\textbf{auto=True}},\\
+    )\\[0.55em]
+    output = pipe(...)%
+  };
+
+  \node[detail, text width=4.75cm] at (19.98,4.20)
+    {First call: probe and install\\Later calls: reuse the adapter};
+
+  \node[phase, text=teal] at (19.98,3.72) {AUTO-FILLED METADATA};
+  \node[draw=rule, fill=white, rounded corners=2pt, minimum width=3.65cm, minimum height=0.58cm,
+        font=\ttfamily\fontsize{7.8}{9}\selectfont, text=ink] at (19.98,3.12) {blocks};
+  \node[draw=rule, fill=white, rounded corners=2pt, minimum width=3.65cm, minimum height=0.58cm,
+        font=\ttfamily\fontsize{7.8}{9}\selectfont, text=ink] at (19.98,2.30) {blocks\_name};
+  \node[draw=rule, fill=white, rounded corners=2pt, minimum width=3.65cm, minimum height=0.58cm,
+        font=\ttfamily\fontsize{7.8}{9}\selectfont, text=ink] at (19.98,1.48) {forward\_pattern};
+  \node[detail, text width=4.55cm] at (19.98,0.76) {No handwritten block adapter required};
+
+\end{tikzpicture}
+\end{document}

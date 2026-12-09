@@ -38,6 +38,10 @@ The probe needs the transformer's real inputs, which only exist once the pipelin
 
 The denoising loop therefore executes once, but the front half (text encoding, latent preparation) runs twice, which costs one extra text-encoder pass. The probe runs under `torch.random.fork_rng` and restores any `torch.Generator` the caller passed (including a list of them), so the duplicated sampling draws the same latents and does not shift the caller's random stream.
 
+![AutoBlockAdapter deferred cache adaptation and automatic forward-pattern recognition](../assets/auto_block_adapter.png)
+
+The figure separates **one-time adaptation** from **steady-state inference**. The probe turns observed stack order and tensor data flow into the same `blocks`, `blocks_name`, and `forward_pattern` metadata used by a handwritten adapter. Cache installation and deferred compilation happen only after this metadata exists; later calls reuse it without probing again.
+
 ```python
 import cache_dit
 from cache_dit import AutoBlockAdapter, DBCacheConfig
