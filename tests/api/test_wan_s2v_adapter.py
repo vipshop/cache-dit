@@ -125,7 +125,7 @@ def test_transformer_loop_has_no_per_layer_logic():
 
 
 def test_adapter_uses_pattern_2_with_separate_cfg():
-  from cache_dit.caching.block_adapters.adapters import wan_s2v_adapter
+  from cache_dit.caching.block_adapters.model_adapters.wan import wan_s2v_adapter
 
   transformer = _tiny_transformer()
   adapter = wan_s2v_adapter(types.SimpleNamespace(transformer=transformer))
@@ -140,7 +140,7 @@ def test_adapter_uses_pattern_2_with_separate_cfg():
 
 
 def test_adapter_rejects_a_foreign_transformer():
-  from cache_dit.caching.block_adapters.adapters import wan_s2v_adapter
+  from cache_dit.caching.block_adapters.model_adapters.wan import wan_s2v_adapter
 
   with torch.no_grad():
     foreign = torch.nn.Module()
@@ -163,7 +163,7 @@ def test_registry_prefers_wan_s2v_over_the_wan_family():
 def test_pipeline_and_transformer_names_resolve_to_the_s2v_adapter():
   """The registry matches the *class name* prefix, so both names must hit this factory first."""
   from cache_dit.caching.block_adapters import BlockAdapterRegister
-  from cache_dit.caching.block_adapters.adapters import wan_s2v_adapter
+  from cache_dit.caching.block_adapters.model_adapters.wan import wan_s2v_adapter
   from cache_dit.models.pipelines.wan_s2v import (
     WanS2VTransformer3DModel,
     WanSpeechToVideoPipeline,

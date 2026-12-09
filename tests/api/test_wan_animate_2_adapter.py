@@ -188,7 +188,7 @@ def test_extract_bypasses_cached_wrapper():
 
 def test_adapter_uses_pattern_3_and_reads_guider():
   """The adapter must use the single-stream pattern and derive separate-CFG from the guider."""
-  from cache_dit.caching.block_adapters.adapters import wan_animate_2_adapter
+  from cache_dit.caching.block_adapters.model_adapters.wan import wan_animate_2_adapter
 
   transformer = _tiny_transformer()
   base_stub = types.SimpleNamespace(

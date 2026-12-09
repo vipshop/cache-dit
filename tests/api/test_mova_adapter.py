@@ -11,7 +11,7 @@ import inspect
 import pytest
 import torch
 
-from cache_dit.caching.block_adapters.adapters import mova_adapter
+from cache_dit.caching.block_adapters.model_adapters.mova import mova_adapter
 from cache_dit.caching.forward_pattern import ForwardPattern
 from cache_dit.models.pipelines.mova.bridge import DualTowerConditionalBridge
 from cache_dit.models.pipelines.mova.stack import MOVAFusedBlock, MOVAStack
