@@ -96,7 +96,30 @@ downstreams depend on:
   refreshes) — never index `[0]`.
 - `steps_mask` on short schedules: `total_steps < 8` accepts only `4` and `6`; anything else asserts.
   Check whether the downstream guards it (TRT-LLM does, xDiT does not).
-- `BlockAdapter(auto=True)` without `forward_pattern` asserts inside `auto_block_adapter`.
+- `BlockAdapter(auto=True)` no longer requires `forward_pattern`. It routes to `AutoBlockAdapter`,
+  which probes the transformer and infers the pattern, so a downstream that relied on the old
+  `AssertionError` (or on the prefix-based single-stack selection) sees different behaviour: the
+  probe runs **eagerly** with inputs synthesized from the transformer's signature and config
+  (`probe_now=True`), because a caller that builds the adapter itself inspects it as soon as
+  `enable_cache` returns. A model whose forward has a required argument with no synthesis rule now
+  raises where the prefix match used to work. The old selection is kept as
+  `BlockAdapter._legacy_auto_block_adapter` but is no longer reached. Which stacks get cached is
+  configurable via `stacks_policy` (`"longest"` by default, `"all"` to cache every stack).
+- `enable_cache(..., auto=True)` and `--cache-config 'DBCache,rdt=0.12,auto=True'` are new opt-in
+  entry points. `BlockAdapterRegister.is_supported()` is unchanged, so a downstream gating on it is
+  unaffected. `auto` only means something together with a cache: passing only `parallelism_config` /
+  `attention_backend` / `quantize_config` now raises `ValueError` where it previously just enabled
+  those, while passing nothing at all still gets the default `DBCacheConfig`. `auto` also bypasses
+  the adapter registry on purpose, so a registered adapter's `patch_functor`, `dummy_blocks_names`
+  and block selection are not applied (a warning says so), and it can only be installed once per
+  pipeline -- call `disable_cache` before reconfiguring. `probe_fake=False` (real-tensor probe) and
+  `stacks_policy` are accepted both as `enable_cache` keywords and as `--cache-config` keys;
+  `include_blocks_names` / `exclude_blocks_names` are accepted as `enable_cache` keywords.
+- `enable_cache(BlockAdapter(..., auto=True), cache_config=...)` now returns the **probed,
+  normalized** `AutoBlockAdapter`, not the adapter the caller passed in. The caller's own object
+  stays unpopulated (`blocks is None`), so a downstream that keeps using its own reference must
+  switch to the return value. `disable_cache(returned)` and `summary(returned)` need the returned
+  adapter.
 
 ## Step 5 — run the downstream's own tests, cheapest first
 

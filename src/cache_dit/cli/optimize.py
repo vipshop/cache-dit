@@ -38,6 +38,28 @@ from .quantize import (
 logger = init_logger(__name__)
 
 
+def _auto_adapter_of(pipe_or_adapter):
+  """Find the deferred `AutoBlockAdapter` that `enable_cache(..., auto=True)` built.
+
+  `enable_cache` builds the adapter internally and hands its caller back what was passed, so the
+  adapter is parked on the pipeline by `AutoCacheAdapter.apply`. When the caller passed a
+  `BlockAdapter`, the marker sits on that adapter's pipeline rather than on the adapter itself, so
+  both are checked.
+
+  :param pipe_or_adapter: The pipeline or adapter the optimization is being applied to.
+  :returns: The deferred adapter.
+  :raises ValueError: When no deferred adapter was installed.
+  """
+
+  adapter = getattr(pipe_or_adapter, "_cache_dit_auto_adapter", None)
+  if adapter is None:
+    adapter = getattr(getattr(pipe_or_adapter, "pipe", None), "_cache_dit_auto_adapter", None)
+  if adapter is None:
+    raise ValueError("--cache-config 'auto=true' did not install a deferred adapter; check that "
+                     "the cache was enabled.")
+  return adapter
+
+
 def _steps_mask_total(args, cache_config, default_num_inference_steps):
   """Resolve the number of denoising steps represented by a computation mask."""
   if default_num_inference_steps is not None:
@@ -280,6 +302,9 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     params_modifiers=kwargs.get("params_modifiers"),
     parallelism_config=parallelism_config,
     quantize_config=quantize_config,
+    auto=getattr(args, "auto", False),
+    probe_fake=getattr(args, "probe_fake", True),
+    stacks_policy=getattr(args, "stacks_policy", "longest"),
   )
 
 
@@ -391,6 +416,9 @@ def maybe_apply_optimization(
         # Allow attention backend for non-parallelism case
         attention_backend=(("native" if not args.attn else args.attn)
                            if args.parallel_type is None else None),
+        auto=getattr(args, "auto", False),
+        probe_fake=getattr(args, "probe_fake", True),
+        stacks_policy=getattr(args, "stacks_policy", "longest"),
       )
   else:
     logger.info("No caching or parallelism is applied.")
@@ -411,7 +439,20 @@ def maybe_apply_optimization(
   maybe_vae_tiling_or_slicing(args, pipe_or_adapter)
 
   # Compilation
-  maybe_compile_transformer(args, pipe_or_adapter)
+  if getattr(args, "auto", False):
+    # The probe has not run yet, so the transformer has no repeated blocks to compile. Defer it
+    # until the probe has discovered them; compiling the empty structure crashes the kernel.
+    # `enable_cache` built the adapter internally, so reach it through the pipeline rather than
+    # the local `pipe_or_adapter`, which still holds the pipeline.
+    logger.info("Deferring transformer compilation until the auto probe has run.")
+    adapter = _auto_adapter_of(pipe_or_adapter)
+    callbacks = getattr(adapter, "_after_probe_callbacks", None)
+    if callbacks is None:
+      callbacks = []
+      adapter._after_probe_callbacks = callbacks
+    callbacks.append(lambda: maybe_compile_transformer(args, adapter))
+  else:
+    maybe_compile_transformer(args, pipe_or_adapter)
   maybe_compile_text_encoder(args, pipe_or_adapter)
   maybe_compile_controlnet(args, pipe_or_adapter)
   maybe_compile_vae(args, pipe_or_adapter)

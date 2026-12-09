@@ -2,6 +2,7 @@ import copy
 import torch
 import inspect
 import unittest
+import unittest.mock
 import functools
 from contextlib import ExitStack
 from typing import Dict, List, Tuple, Any, Union, Callable, Optional
@@ -518,15 +519,42 @@ class CachedAdapter:
     transformer._context_manager = context_manager  # instance level
     transformer._context_names = unique_blocks_name  # instance level
 
+    def _patch_blocks(stack: ExitStack, owner: torch.nn.Module, name: str, value: Any):
+      # A stack nested in an `nn.ModuleDict` is addressed by a dotted path (e.g.
+      # `mode_blocks.image`), which `patch.object` rejects because it treats the whole string as one
+      # attribute. Resolve the parent module and patch the leaf instead.
+      parent: Any = owner
+      leaf = name
+      if "." in name:
+        parent_name, _, leaf = name.rpartition(".")
+        for part in parent_name.split("."):
+          if isinstance(parent, torch.nn.ModuleDict):
+            parent = parent[part]
+          else:
+            parent = getattr(parent, part)
+
+      modules = getattr(parent, "_modules", None)
+      if modules is None or leaf not in modules:
+        stack.enter_context(unittest.mock.patch.object(parent, leaf, value))
+        return
+
+      # `patch.object` on an `nn.Module` child deletes and re-adds the entry, which rotates the
+      # parent's `_modules` order. A transformer that iterates a multi-key `ModuleDict` would then
+      # run its modes in a different order, and `state_dict()` keys would move. Overwriting the
+      # entry in place keeps the order and is restored on exit.
+      original = modules[leaf]
+      modules[leaf] = value
+      stack.callback(modules.__setitem__, leaf, original)
+
     def new_forward(self, *args, **kwargs):
       with ExitStack() as stack:
         for name, context_name in zip(
             blocks_name,
             unique_blocks_name,
         ):
-          stack.enter_context(unittest.mock.patch.object(self, name, unified_blocks[context_name]))
+          _patch_blocks(stack, self, name, unified_blocks[context_name])
         for dummy_name in dummy_blocks_names:
-          stack.enter_context(unittest.mock.patch.object(self, dummy_name, dummy_blocks))
+          _patch_blocks(stack, self, dummy_name, dummy_blocks)
         outputs = original_forward(*args, **kwargs)
         context_manager.softcache_record_outputs(outputs)
 

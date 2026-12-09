@@ -249,6 +249,13 @@ def _resolve_cli_cache_params(args) -> None:
   args.softcache = fields.get("softcache", cache_type == "softcache")
   args.softcache_tau = fields.get("softcache_tau", 0.5)
   args.softcache_jf_max = fields.get("softcache_jf_max", 8.0)
+  # Probe the transformer on the first inference and infer the forward pattern, instead of using a
+  # registered adapter. Read by the `enable_cache` call sites in `optimize.py`.
+  args.auto = fields.get("auto", False)
+  # Run the probe with real tensors instead of fake ones for value-dependent forwards.
+  args.probe_fake = fields.get("probe_fake", True)
+  # Which discovered stacks to cache: only the longest (default) or all of them (FLUX.1).
+  args.stacks_policy = fields.get("stacks_policy", "longest")
 
   if args.seacache_feature_shape is not None:
     if not args.seacache:

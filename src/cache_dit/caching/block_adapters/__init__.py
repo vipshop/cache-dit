@@ -3,6 +3,7 @@ from typing import Callable
 from .block_adapters import BlockAdapter
 from .block_adapters import FakeDiffusionPipeline
 from .block_adapters import ParamsModifier
+from .auto_block_adapters import AutoBlockAdapter
 from .block_registers import BlockAdapterRegister
 from cache_dit.logger import init_logger
 

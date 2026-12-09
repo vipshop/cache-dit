@@ -191,7 +191,7 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 
 | 目标 | flag / 别名 | 主要键 |
 |---|---|---|
-| 缓存 | `--cache-config` | `type=DBCache|SeaCache|SoftCache`、`Fn`、`Bn`、`rdt`、`ws`、`wi`、`mc`、`mcc`、`scm`、`steps_mask`、`seacache_*`、`softcache_*` |
+| 缓存 | `--cache-config` | `type=DBCache|SeaCache|SoftCache`、`Fn`、`Bn`、`rdt`、`ws`、`wi`、`mc`、`mcc`、`scm`、`steps_mask`、`seacache_*`、`softcache_*`、`auto` |
 | 校准器 | `--calibrator-config` | `type=taylorseer|dmd|foca|svd|hicache|brace|bezicast|residual_motion` + 各自键 |
 | 量化 | `--quantize-config` | 首个裸项或 `quant_type` 选 transformer 类型，`text:<type>` 选主 text encoder；`backend`、`exclude_layers`、`regional_quantize`、`per_tensor_fallback`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`；不支持 VAE |
 | SVDQuant | `--svdq-config` | `runtime_kernel`、`lora_layout`、`smooth_strategy`、`few_shot_*`、`fused_mlp`、`packed_a4_*`；offload/placement 走 `--offload-config svdq` |
@@ -341,6 +341,58 @@ python3 -m cache_dit.generate flux --compile-config 'transformer,repeated_blocks
 python3 -m cache_dit.generate flux --cache-config 'DBCache,steps_mask=true,scm=fast' \
   --sampling-config 'steps=28'
 ```
+
+### 4.9 自动适配（未注册模型）
+
+`--cache-config 'auto=True'` 让 cache-dit 自己适配模型：第一次推理时探针扫 transformer，自动发现
+block 栈并推断 forward pattern，无需手写 `BlockAdapter`。它**绕过注册表**，正是给「cache-dit 没有注册
+adapter 的模型」用的。启动时不探针：首次推理会把 pipeline 前半段（text encode、取 latent）跑两遍
+（一次是被中止的 capture run，一次是真跑），去噪循环只跑一次，即多付一次 text-encoder 开销；transformer
+compile 推迟到探针找到 repeated blocks 之后。
+
+默认 `stacks_policy=longest` 只缓存最长栈，同长度保留发现顺序的第一条；`stacks_policy=all` 缓存全部已发现
+栈。显式 `include_blocks_names` / `exclude_blocks_names` 优先于该策略。`probe_fake=false` 用真张量探针，
+适用于 forward 读取张量值（如 `.item()`）的模型；meta-device 权重会自动使用真张量。
+
+```bash
+# 未注册的单栈模型：使用默认 longest。
+python3 -m cache_dit.generate /path/to/custom-model --task T2I \
+  --cache-config 'DBCache,rdt=0.12,auto=True' \
+  --sampling-config 'height=1024,width=1024,steps=28,seed=0'
+
+# MiniMax-H3：真张量探针，默认只选 50-block transformer_blocks。
+python3 -m cache_dit.serve /path/to/MiniMax-H3 \
+  --cache-config 'DBCache,rdt=0.12,auto=True,probe_fake=false' --port 8000
+
+# FLUX.1-dev：同时缓存 double 与 single 栈。
+python3 -m cache_dit.serve /path/to/FLUX.1-dev \
+  --cache-config 'DBCache,rdt=0.12,auto=True,stacks_policy=all' --port 8000
+```
+
+与并行 / 量化 / compile 组合（FLUX.1-dev 与 FLUX.2-klein-9B 已冒烟跑通）：
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate /path/to/FLUX.1-dev --task T2I \
+  --cache-config 'DBCache,rdt=0.12,auto=True,stacks_policy=all' \
+  --parallel-config 'ulysses=2' \
+  --quantize-config 'float8_per_row' \
+  --compile-config 'transformer' \
+  --sampling-config 'height=512,width=512,steps=12,seed=0'
+```
+
+实测 `Optimization` 标签：`C1_DBCache_F1B0_W8I1M0MC3_R0.12_CFG0_T0O0_Ulysses2_float8_per_row_S1`
+（`Ulysses2`、`float8_per_row`、`S1` = 命中 1 步）。
+
+⚠️ **`C1` 只是 flag 回显**（`cli/utils.py` 的 `f"C{int(args.compile)}"`），**不能证明 compile 真的跑了**。
+要证明必须看日志：`Deferring transformer compilation until the auto probe has run.` 之后紧跟
+`Compiling repeated blocks in transformer` 之类的行，或用 `torch._dynamo.utils.counters` 核对。
+
+**实验性功能**：第一次推理会打 Experimental 警告，必须自行核对出图质量；有问题就改回手写
+`BlockAdapter`。探针**绝不回退到签名推断**——输出顺序不可判定、栈不可描述、有第二个 denoiser、
+或 block forward 没有 `hidden_states` 参数，一律 raise。这里要求字面参数名：`forward(x, y, ...)`
+即使 `x` 是主流也会在发现栈时被拒绝，需改用手写 `BlockAdapter`。它不是全部注册 adapter 的通用替代：
+手写 `PatchFunctor` 承担逐层状态、额外流或 control hints 等模型语义时，以及多 denoiser 场景，仍必须
+使用注册/手写 adapter；`stacks_policy` 只能选择已发现的栈，无法补回这些语义。
 
 ## 7. 三个 CLI 的通用交互与常见错误
 
