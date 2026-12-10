@@ -34,7 +34,6 @@ from typing import Dict, List, Sequence, Tuple
 
 import torch
 from diffusers.models.modeling_utils import get_parameter_dtype
-from torch.distributed.tensor import DTensor
 
 from ..logger import init_logger
 
@@ -183,17 +182,18 @@ def install_adaln_plan_cache(
   if not modules:
     raise ValueError("No `adaln_proj` modulation table was found on this transformer; "
                      "--adaln-online only applies to the MiniMax-H3 family.")
+  device = torch.device(compute_device)
+  park_device = torch.device(keep_weights_on)
   key_memo = _TembKeyMemo()
   plans: Dict[int, Dict[bytes, torch.Tensor]] = {id(module): {} for _, module in modules}
   is_tuple_map: Dict[int, bool] = {}
   stats = {"hits": 0, "misses": 0}
-  parked = 0
   # Run without autograd: local CLI calls outside no_grad would otherwise retain saved CUDA
   # weights (~24.2 GiB) through the cached plan tensors even after parking on host.
   with torch.no_grad():
     for _, module in modules:
-      if module.linear.weight.device != torch.device(compute_device):
-        module.to(compute_device)
+      if module.linear.weight.device != device:
+        module.to(device)
       for temb in tembeddings:
         out = module(temb)
         is_tuple = isinstance(out, tuple)
@@ -202,13 +202,12 @@ def install_adaln_plan_cache(
         # a single non-aliasing tensor and `unbind(0)` stays a zero-copy view inside Inductor.
         plans[id(module)][key_memo(temb)] = (torch.stack(out, dim=0).contiguous()
                                              if is_tuple else out.unsqueeze(0).contiguous())
-      # A tensor-parallel plan shards the table, and a DTensor cannot be moved to the host: under TP
-      # the shard stays resident (it is already divided by the TP size) and only the plans are reused.
-      if not isinstance(module.linear.weight, DTensor):
-        module.to(keep_weights_on)
-        parked += 1
+      # Native .to() also parks TP-sharded DTensor weights off CUDA.
+      module.to(park_device)
+  if device.type == "cuda" and park_device.type != "cuda":
+    # Return freed CUDA allocator segments (e.g. parked TP shards) before later allocations.
+    torch.cuda.empty_cache()
 
-  device = torch.device(compute_device)
   sample_temb = tembeddings[0]
   sample_key = key_memo(sample_temb)
 
@@ -267,9 +266,8 @@ def install_adaln_plan_cache(
   for _, module in modules:
     _install(module)
 
-  logger.info(
-    "Installed %d AdaLN plans per block over %d modulation tables; %d tables parked on %s "
-    "(the rest stay resident).", len(tembeddings), len(modules), parked, keep_weights_on)
+  logger.info("Installed %d AdaLN plans per block over %d modulation tables; parked on %s.",
+              len(tembeddings), len(modules), park_device)
   return len(tembeddings) * len(modules), len(modules)
 
 
