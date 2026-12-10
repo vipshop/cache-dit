@@ -198,7 +198,8 @@ python3 -m cache_dit.generate qwen_image_21 --model-path "$MODEL_DIR" \
 
 For offline editing, place the [example reference image](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/fc13ba1986fcb905854dc8de2f52eee395f49b5b/assets/turbo-boat-input.png)
 in the `assets` subdirectory created below. The editing command uses the same base checkpoint.
-The first denoising step stores text and reference-image keys and values for subsequent steps.
+With `use_kv_cache=true`, the first denoising step stores text and reference-image keys and
+values for subsequent steps. The `false` run bypasses prefix KV reuse.
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0
