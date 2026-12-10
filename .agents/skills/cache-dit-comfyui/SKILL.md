@@ -44,7 +44,8 @@ cache-dit/comfyui/
 ├── api.py            # /cache-dit/status and /cache-dit/unload
 └── examples/
     ├── minimax_h3_image_quickstart.json
-    └── qwen_image_21_turbo_quickstart.json
+    ├── qwen_image_21_turbo_quickstart.json
+    └── flux2_klein_4b_ascend_quickstart.json
 ```
 
 `comfyui/README.md -> ../docs/user_guide/COMFYUI.md`.
@@ -58,7 +59,8 @@ cache-dit/comfyui/
   `ModelAdapter.output_from_output`.
 - Model loading, text encoding, sampling, VAE, cache, quantization, parallelism, compile
   and offload execute in cache-dit/Ray workers.
-- One active model per ComfyUI process; bs=1; local Ray; NVIDIA CUDA.
+- One active model per ComfyUI process; bs=1; local Ray. CUDA is the default;
+  `ray_device=npu` selects the single-worker Ascend text-to-image path.
 - The driver retains a full CPU source pipeline in the auto Ray path. This is inherited
   from serve and is a known memory cost.
 
@@ -73,6 +75,9 @@ cache-dit/comfyui/
 - `warmup`: warmup calls; keep at least one for SVDQ few-shot.
 - `warmup_num_inference_steps`: optional shorter warmup.
 - `ray_address` / `ray_runtime_env` / `ray_transfer_backend`: advanced Ray options.
+- `ray_device`: optional, appended after the existing widgets. Use `npu` with
+  BF16 source weights, one warmup call and a single worker. To enable MindIE-SD
+  dynamic INT8, keep transfer `auto` and set `quantize: {quant_type: w8a8_npu}`.
 
 `Cache-DiT Sample`:
 

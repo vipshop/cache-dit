@@ -1,0 +1,130 @@
+{
+  "last_node_id": 3,
+  "last_link_id": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "CacheDiTModel",
+      "pos": [80, 120],
+      "size": [600, 500],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "model",
+          "type": "CACHE_DIT_MODEL",
+          "links": [1],
+          "slot_index": 0
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CacheDiTModel"
+      },
+      "widgets_values": [
+        "/path/to/FLUX.2-klein-4B",
+        "T2I",
+        "",
+        1,
+        0,
+        "",
+        "",
+        "auto",
+        "npu"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "CacheDiTSample",
+      "pos": [740, 120],
+      "size": [440, 500],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "CACHE_DIT_MODEL",
+          "link": 1
+        },
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "mask",
+          "type": "MASK",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "links": [2],
+          "slot_index": 0
+        },
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": null,
+          "slot_index": 1
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "CacheDiTSample"
+      },
+      "widgets_values": [
+        "a photograph of a red bicycle parked beside a cafe, morning light",
+        "",
+        1024,
+        1024,
+        4,
+        1729,
+        -1,
+        -1,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "id": 3,
+      "type": "SaveImage",
+      "pos": [1240, 120],
+      "size": [340, 340],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "Node name for S&R": "SaveImage"
+      },
+      "widgets_values": [
+        "cache_dit_flux2_klein_4b_ascend"
+      ]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "CACHE_DIT_MODEL"],
+    [2, 2, 0, 3, 0, "IMAGE"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.8,
+      "offset": [0, 0]
+    }
+  },
+  "version": 0.4
+}

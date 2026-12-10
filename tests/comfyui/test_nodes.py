@@ -44,3 +44,13 @@ def test_sample_keeps_auto_fields_out(monkeypatch):
 def test_node_mappings():
   assert nodes.NODE_CLASS_MAPPINGS["CacheDiTModel"] is nodes.CacheDiTModel
   assert nodes.NODE_CLASS_MAPPINGS["CacheDiTSample"] is nodes.CacheDiTSample
+
+
+def test_model_passes_explicit_device_and_accepts_legacy_inputs(monkeypatch):
+  monkeypatch.setattr(nodes, "RUNTIMES", SimpleNamespace(acquire=lambda args: args))
+  node = nodes.CacheDiTModel()
+  legacy_inputs = ("flux2_klein_4b", "T2I", "", 1, 0, "", "", "auto")
+
+  assert node.INPUT_TYPES()["optional"]["ray_device"][0] == ["cuda", "npu"]
+  assert node.load(*legacy_inputs)[0].ray_device == "cuda"
+  assert node.load(*legacy_inputs, ray_device="npu")[0].ray_device == "npu"
