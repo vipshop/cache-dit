@@ -151,6 +151,8 @@ CLI：`--quantize-config "k=v,k=v"`（`quant_type`（省略时默认 `float8_per
 | `layer_name_patterns` | `None`（观察全部量化 linear） | 正则（`re.search`）过滤层名，过滤发生在快照之前 |
 
 用途是定位"哪个层掉精度"，不是质量门禁；报告产物不要写进 pass/fail 判据。
+MindIE-SD W8A8 通过 Python API 启用观察器，按量化资格和层名正则共同过滤。
+运行方法见 [MindIE-SD dynamic INT8 on Ascend](../../../docs/user_guide/QUANTIZATION.md#mindie-sd-dynamic-int8-on-ascend)。
 
 ## 7. 接入新量化后端 / 新 PTQ 工作流：设计原则
 

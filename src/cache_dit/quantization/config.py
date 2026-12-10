@@ -630,7 +630,7 @@ class QuantizeConfig:
     # Accept a plain dict from CLI/JSON callers; `None` keeps the feature off.
     if isinstance(self.observer, dict):
       self.observer = QuantizationObserverConfig(**self.observer)
-    if self.observer is not None:
+    if self.observer is not None and self.observer.enabled:
       logger.warning("[observer] per-layer quantization observers are ENABLED: the "
                      "transformer forward gets ~1.5-2x slower. Use it for analysis only, "
                      "never for benchmarks or production.")
@@ -662,10 +662,8 @@ class QuantizeConfig:
       if self.calibrate_fn is not None or self.serialize_to is not None:
         raise ValueError("MindIE-SD W8A8 is online-only; calibration and serialization are "
                          "unsupported.")
-      if (self.components_to_quantize is not None or self.precision_plan is not None
-          or self.observer is not None):
-        raise ValueError("MindIE-SD W8A8 supports one Transformer without a precision plan "
-                         "or layer observers.")
+      if self.components_to_quantize is not None or self.precision_plan is not None:
+        raise ValueError("MindIE-SD W8A8 supports one Transformer without a precision plan.")
     if (self.fp8_fused_mlp and
         (self.backend != QuantizeBackend.CACHE_DIT or self.quant_type not in _CACHE_DIT_FP8_TYPES)):
       raise ValueError("fp8_fused_mlp=True requires backend='cache_dit' and one of "
