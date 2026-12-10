@@ -183,30 +183,38 @@ python3 -m cache_dit.generate qwen_image --cache-config 'type=DBCache' --attn-co
 
 Text-to-image and single-reference image editing were verified with BF16 weights on one
 Ascend 950DT using Diffusers 0.42.0, Transformers 5.19.0, PyTorch 2.10.0, and
-torch_npu 2.10.0.post7. Use the complete [Qwen-Image-2.1 checkpoint](https://huggingface.co/Qwen/Qwen-Image-2.1/tree/790c92633540aa0cb11d9abf19eb46d861714758)
-and make one NPU visible to the process. These commands use the pipeline's default attention path.
+torch_npu 2.10.0.post7. The verified inputs used 1024×1024, 40 steps and seed 1729.
+Use the complete [Qwen-Image-2.1 checkpoint](https://huggingface.co/Qwen/Qwen-Image-2.1/tree/790c92633540aa0cb11d9abf19eb46d861714758)
+and select one visible NPU for the process. The commands below use selector `0` as an example.
+They use the pipeline's default attention path.
 
 ```bash
-export MODEL_DIR=/path/to/Qwen-Image-2.1
+export ASCEND_RT_VISIBLE_DEVICES=0
+MODEL_DIR=/path/to/Qwen-Image-2.1
 python3 -m cache_dit.generate qwen_image_21 --model-path "$MODEL_DIR" \
   --sampling-config 'height=1024,width=1024,steps=40,seed=1729' \
   --warmup 0 --save-path qwen-image-2.1-t2i.png
 ```
 
 For offline editing, place the [example reference image](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/fc13ba1986fcb905854dc8de2f52eee395f49b5b/assets/turbo-boat-input.png)
-at `$QWEN_IMAGE_21_TURBO_DIR/assets/turbo-boat-input.png`. Only this image is needed from the Turbo
-repository. The editing command uses the same base checkpoint and keeps the model's prefix KV cache
-enabled. The first denoising step stores text and reference-image keys and values for subsequent steps.
+in the `assets` subdirectory created below. The editing command uses the same base checkpoint.
+The first denoising step stores text and reference-image keys and values for subsequent steps.
 
 ```bash
-export QWEN_IMAGE_21_TURBO_DIR=/path/to/reference-directory
-python3 -m cache_dit.generate qwen_image_21_edit --model-path "$MODEL_DIR" \
-  --image-path "$QWEN_IMAGE_21_TURBO_DIR/assets/turbo-boat-input.png" \
-  --sampling-config 'height=1024,width=1024,steps=40,seed=1729' \
-  --warmup 0 --save-path qwen-image-2.1-edit.png
-```
+export ASCEND_RT_VISIBLE_DEVICES=0
+MODEL_DIR=/path/to/Qwen-Image-2.1
+REFERENCE_DIR=/path/to/reference-directory
+mkdir -p "$REFERENCE_DIR/assets"
+# Copy turbo-boat-input.png to "$REFERENCE_DIR/assets/" before running the loop.
+export QWEN_IMAGE_21_TURBO_DIR="$REFERENCE_DIR"
 
-Add `use_kv_cache=false` to the sampling configuration to run the same edit with prefix KV reuse disabled.
+for kv in true false; do
+  python3 -m cache_dit.generate qwen_image_21_edit --model-path "$MODEL_DIR" \
+    --image-path "$REFERENCE_DIR/assets/turbo-boat-input.png" \
+    --sampling-config "height=1024,width=1024,steps=40,seed=1729,use_kv_cache=$kv" \
+    --warmup 0 --save-path "qwen-image-2.1-edit-kv-$kv.png"
+done
+```
 
 ### Distributed Inference 
 
