@@ -12,13 +12,14 @@ text-encoder parallelism, FP6 communication quantization and the checkpoint's fi
 
 ## Prerequisites
 
-Before starting, verify:
+For all workflows, verify:
 
 - ComfyUI is installed and its Python environment is active.
 - `cache-dit[core]` is installed in that same environment.
 - `cache-dit/comfyui` is linked under ComfyUI's `custom_nodes`.
-- The local `MiniMax-H3-Image` checkpoint directory exists.
-- At least four CUDA devices are visible.
+
+The four-GPU H3-Image recipe also requires its local checkpoint and four visible CUDA
+devices. See the single-device quick starts for other recipes.
 
 The node code lives in the cache-dit source checkout under `comfyui/`; it is not included
 in the cache-dit wheel. Keep the cache-dit checkout and the installed `cache_dit` package
@@ -278,6 +279,13 @@ Blackwell/sm120 GPU.
 
 Use an environment with matching CANN, PyTorch and `torch_npu`. See the
 [Ascend setup guide](ASCEND_NPU.md) and link the Cache-DiT nodes as above.
+
+Start ComfyUI with its own execution on the CPU so the Cache-DiT Ray worker
+can own the NPU. If the container maps the exposed device to logical index 0:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python main.py --cpu --listen 127.0.0.1 --port 8199
+```
 
 Open `comfyui/examples/flux2_klein_4b_ascend_quickstart.json` in ComfyUI and
 set the Model node's `model` to your local FLUX.2-klein-4B checkpoint. The
