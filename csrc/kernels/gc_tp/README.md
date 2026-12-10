@@ -6,7 +6,7 @@
 
 ## 一、为什么做 TP-Overlap
 
-在多卡张量并行（TP）里，每个**按行切分（RowwiseParallel）**的线性层（如 `attn.to_out`、`ffn.down_proj`）都要按顺序做两件事：**本地算完 GEMM → 跨卡做一次 AllReduce 求和**。
+在多卡张量并行（TP）里，每个 **按行切分（RowwiseParallel）** 的线性层（如 `attn.to_out`、`ffn.down_proj`）都要按顺序做两件事：**本地算完 GEMM → 跨卡做一次 AllReduce 求和**。
 
 在 RTX PRO 5000 / 6000 这类 SM120 工作站上，这一步的开销会被明显放大：
 
