@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 from PIL import Image
@@ -54,3 +56,16 @@ def test_model_passes_explicit_device_and_accepts_legacy_inputs(monkeypatch):
   assert node.INPUT_TYPES()["optional"]["ray_device"][0] == ["cuda", "npu"]
   assert node.load(*legacy_inputs)[0].ray_device == "cuda"
   assert node.load(*legacy_inputs, ray_device="npu")[0].ray_device == "npu"
+
+
+def test_ascend_example_widget_positions():
+  path = Path(
+    __file__).resolve().parents[2] / "comfyui/examples/flux2_klein_4b_ascend_quickstart.json"
+  workflow = json.loads(path.read_text())
+  model_node = next(node for node in workflow["nodes"] if node["type"] == "CacheDiTModel")
+  schema = nodes.CacheDiTModel.INPUT_TYPES()
+  widget_names = [*schema["required"], *schema["optional"]]
+  inputs = dict(zip(widget_names, model_node["widgets_values"], strict=True))
+  assert inputs["ray_device"] == "npu"
+  assert inputs["ray_transfer_backend"] == "auto"
+  assert inputs["warmup"] >= 1

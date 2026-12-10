@@ -59,6 +59,7 @@ def test_npu_recipe_uses_existing_w8a8_backend():
   assert args.quantize_fields["backend"] == "mindiesd"
 
 
-def test_invalid_ray_device_is_node_error():
+@pytest.mark.parametrize("ray_device", ["cpu", None])
+def test_invalid_ray_device_is_node_error(ray_device):
   with pytest.raises(ConfigError):
-    build_args("flux2_klein_4b", ray_device="cpu")
+    build_args("flux2_klein_4b", ray_device=ray_device)

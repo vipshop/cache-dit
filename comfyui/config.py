@@ -112,7 +112,9 @@ def build_args(
   parser = get_base_args(parse=False)
   add_selector_args(parser)
   add_serve_args(parser)
-  argv = [str(model), "--warmup", str(max(0, int(warmup))), "--ray-device", ray_device]
+  argv = [str(model), "--warmup", str(max(0, int(warmup)))]
+  if ray_device != "cuda":
+    argv.extend(["--ray-device", str(ray_device)])
   if task != "AUTO":
     argv.extend(["--task", task])
   if warmup_num_inference_steps and int(warmup_num_inference_steps) > 0:
