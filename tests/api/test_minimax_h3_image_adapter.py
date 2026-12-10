@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import torch
 
-from cache_dit.caching.block_adapters.adapters import minimax_h3_image_adapter
+from cache_dit.caching.block_adapters.model_adapters.minimax_h3 import minimax_h3_image_adapter
 from cache_dit.caching.block_adapters.block_registers import BlockAdapterRegister
 from cache_dit.caching.forward_pattern import ForwardPattern
 

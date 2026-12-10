@@ -9,7 +9,7 @@ import types
 import pytest
 import torch
 
-from cache_dit.caching.block_adapters.adapters import longcat_video_avatar_adapter
+from cache_dit.caching.block_adapters.model_adapters.longcat import longcat_video_avatar_adapter
 from cache_dit.caching.forward_pattern import ForwardPattern
 from cache_dit.models.pipelines.longcat_video_avatar import (
   LongCatAvatarSingleStreamBlock,

@@ -216,7 +216,7 @@ class LTX2DFRPipeline:
 
 
 def test_adapter_registers_ltx2_5_patch_functor():
-  from cache_dit.caching.block_adapters.adapters import ltxvideo_adapter
+  from cache_dit.caching.block_adapters.model_adapters.ltx import ltxvideo_adapter
 
   # `LTX2DFRPipeline` is not a `DiffusionPipeline`, so the registry cannot resolve it directly;
   # the adapter itself only relies on the `LTX` class prefix, which the registry applies.

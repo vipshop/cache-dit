@@ -307,12 +307,12 @@ Phase 1 — Cache (BlockAdapter)
           `./references/cache.md` §1.1a for its limits (needs a `hidden_states` parameter, one
           transformer per pipeline, experimental). Useful to confirm cache works before writing
           the real adapter; a production model still needs 1.1–1.3.
-- [ ] 1.1 Write BlockAdapter function in adapters.py
+- [ ] 1.1 Write BlockAdapter function in the model-series module under `caching/block_adapters/model_adapters/`
         - register name, _relaxed_assert, blocks, forward_pattern, check_forward_pattern=True
 - [ ] 1.2 Evaluate PatchFunctor need
         - Check: keyword args in block call? extra ops in loop body?
         - If needed: write PatchFunctor in patch_functors/ → wire in BlockAdapter
-- [ ] 1.3 Register in block_adapters/__init__.py
+- [ ] 1.3 Register: `from . import <series>` in model_adapters/__init__.py (order matters, see its header); optional `_safe_import` in block_adapters/__init__.py
 - [ ] 1.4 Install editable cache-dit using `./references/install.md`
 - [ ] 1.5 BASELINE TEST: python3 -m cache_dit.generate <model> --save-path .tmp/<task>/base.png
         - Verify: image loads, inference completes, output looks correct
@@ -581,8 +581,8 @@ All paths are relative to the cache-dit repository root.
 
 | Module                       | File                                                        | Purpose                                       |
 | ---------------------------- | ----------------------------------------------------------- | --------------------------------------------- |
-| BlockAdapter implementations | `src/cache_dit/caching/block_adapters/adapters.py`        | Model-specific adapter functions (30+ models) |
-| BlockAdapter registration    | `src/cache_dit/caching/block_adapters/__init__.py`        | `_safe_import` registration of all adapters |
+| BlockAdapter implementations | `src/cache_dit/caching/block_adapters/model_adapters/`    | Model-specific adapter functions, one module per model series |
+| BlockAdapter registration    | `src/cache_dit/caching/block_adapters/model_adapters/__init__.py` + `block_adapters/__init__.py` | importing every series module registers all adapters (first-match prefix dispatch); `_safe_import` exposes selected package-level names |
 | BlockAdapter class           | `src/cache_dit/caching/block_adapters/block_adapters.py`  | `BlockAdapter` dataclass definition         |
 | ForwardPattern enum          | `src/cache_dit/caching/forward_pattern.py`                | 6 block I/O contract patterns                 |
 | BlockAdapterRegister         | `src/cache_dit/caching/block_adapters/block_registers.py` | Registration decorator                        |
