@@ -151,10 +151,11 @@ def adaln_plan_tembeddings(
   embedder_dtype = get_parameter_dtype(transformer.time_embedder)
   device = next(transformer.time_embedder.parameters()).device
   embeddings = []
-  for values in timestep_sets:
-    timesteps = torch.tensor(list(values), dtype=torch.float32, device=device)
-    embeddings.append(transformer.time_embedder(
-      transformer.time_proj(timesteps).to(embedder_dtype)))
+  with torch.no_grad():
+    for values in timestep_sets:
+      timesteps = torch.tensor(list(values), dtype=torch.float32, device=device)
+      embeddings.append(
+        transformer.time_embedder(transformer.time_proj(timesteps).to(embedder_dtype)))
   return embeddings
 
 
@@ -187,22 +188,25 @@ def install_adaln_plan_cache(
   is_tuple_map: Dict[int, bool] = {}
   stats = {"hits": 0, "misses": 0}
   parked = 0
-  for _, module in modules:
-    if module.linear.weight.device != torch.device(compute_device):
-      module.to(compute_device)
-    for temb in tembeddings:
-      out = module(temb)
-      is_tuple = isinstance(out, tuple)
-      is_tuple_map[id(module)] = is_tuple
-      # Pack tuple outputs into one contiguous `(K, rows, hidden)` tensor so the custom op returns
-      # a single non-aliasing tensor and `unbind(0)` stays a zero-copy view inside Inductor.
-      plans[id(module)][key_memo(temb)] = (torch.stack(out, dim=0).contiguous()
-                                           if is_tuple else out.unsqueeze(0).contiguous())
-    # A tensor-parallel plan shards the table, and a DTensor cannot be moved to the host: under TP
-    # the shard stays resident (it is already divided by the TP size) and only the plans are reused.
-    if not isinstance(module.linear.weight, DTensor):
-      module.to(keep_weights_on)
-      parked += 1
+  # Run without autograd: local CLI calls outside no_grad would otherwise retain saved CUDA
+  # weights (~24.2 GiB) through the cached plan tensors even after parking on host.
+  with torch.no_grad():
+    for _, module in modules:
+      if module.linear.weight.device != torch.device(compute_device):
+        module.to(compute_device)
+      for temb in tembeddings:
+        out = module(temb)
+        is_tuple = isinstance(out, tuple)
+        is_tuple_map[id(module)] = is_tuple
+        # Pack tuple outputs into one contiguous `(K, rows, hidden)` tensor so the custom op returns
+        # a single non-aliasing tensor and `unbind(0)` stays a zero-copy view inside Inductor.
+        plans[id(module)][key_memo(temb)] = (torch.stack(out, dim=0).contiguous()
+                                             if is_tuple else out.unsqueeze(0).contiguous())
+      # A tensor-parallel plan shards the table, and a DTensor cannot be moved to the host: under TP
+      # the shard stays resident (it is already divided by the TP size) and only the plans are reused.
+      if not isinstance(module.linear.weight, DTensor):
+        module.to(keep_weights_on)
+        parked += 1
 
   device = torch.device(compute_device)
   sample_temb = tembeddings[0]
@@ -233,8 +237,9 @@ def install_adaln_plan_cache(
           stats["hits"])
       if module.linear.weight.device != device:
         module.linear.to(device)
-      out = original_forward(temb)
-      plan = torch.stack(out, dim=0).contiguous() if is_tuple else out.unsqueeze(0).contiguous()
+      with torch.no_grad():
+        out = original_forward(temb)
+        plan = torch.stack(out, dim=0).contiguous() if is_tuple else out.unsqueeze(0).contiguous()
       # Cap the table: a grid the caller did not announce would otherwise grow it without bound.
       if stats["misses"] <= _MISS_CACHE_LIMIT:
         module_plans[key] = plan

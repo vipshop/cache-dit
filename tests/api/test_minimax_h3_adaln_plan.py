@@ -75,6 +75,7 @@ def test_hits_are_bit_identical_and_pairs_do_not_collide():
     transformer,
     minimax_h3_adaln_timestep_sets([1.0, 0.968, 0.888, 0.75, 0.533, 0.232, 0.0],
                                    reference_level=0.999))
+  assert all(not temb.requires_grad and temb.grad_fn is None for temb in embeddings)
 
   expected = [[table(temb) for temb in embeddings] for table in tables]
   plans, count = install_adaln_plan_cache(transformer,
@@ -90,6 +91,7 @@ def test_hits_are_bit_identical_and_pairs_do_not_collide():
       assert len(got) == 6
       for chunk, reference in zip(got, want):
         assert chunk.shape == reference.shape
+        assert not chunk.requires_grad and chunk.grad_fn is None
         assert torch.equal(chunk, reference), "a memoized table must be bit-identical"
   # A single-row embedding and a two-row one sharing the first value must not share a plan.
   single = embeddings[0]
@@ -128,6 +130,7 @@ def test_unannounced_timestep_is_recomputed_not_answered_stale():
     want = reference(unseen)
   got = table(unseen)
   for chunk, expected in zip(got, want):
+    assert not chunk.requires_grad and chunk.grad_fn is None
     assert torch.equal(chunk, expected), "a miss must recompute the table, not reuse another one"
 
 
