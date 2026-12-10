@@ -18,7 +18,8 @@ from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, 
 from torchao.prototype.mx_formats.inference_workflow import NVFP4WeightOnlyConfig
 from torchao.quantization import quantize_
 
-from cache_dit.quantization.shard import install_sharded_linear, resolve_local_weight
+from cache_dit.quantization.shard import (install_sharded_linear, is_torchao_quantized_weight,
+                                          resolve_local_weight)
 
 pytestmark = pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
 
@@ -191,3 +192,135 @@ def test_excluded_layer_stays_a_plain_local_shard() -> None:
 
 def test_torchao_local_shard_bf16_exact() -> None:
   torch.multiprocessing.spawn(_run_bf16, args=(2, ), nprocs=2, join=True)
+
+
+def _run_perrow_quantize_ao(rank: int, world_size: int) -> None:
+  """quantize_ao + float8_per_row under TP localizes shards; no per-tensor fallback."""
+  os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+  os.environ.setdefault("MASTER_PORT", "29621")
+  dist.init_process_group("nccl", rank=rank, world_size=world_size)
+  torch.cuda.set_device(rank)
+  mesh = DeviceMesh("cuda", list(range(world_size)))
+
+  from torch.distributed.tensor import DTensor
+
+  from cache_dit.quantization.config import QuantizeConfig
+  from cache_dit.quantization.torchao.quantize_ao import quantize_ao
+
+  torch.manual_seed(0)
+  N, K = 256, 256
+  module = nn.Module()
+  module.row = nn.Linear(K, N, bias=False).cuda().to(torch.bfloat16)
+  module.col = nn.Linear(K, N, bias=False).cuda().to(torch.bfloat16)
+  with torch.no_grad():
+    module.row.weight.normal_()
+    module.col.weight.normal_()
+  full_row = module.row.weight.detach().clone()
+  full_col = module.col.weight.detach().clone()
+
+  parallelize_module(module, mesh, {"row": RowwiseParallel(), "col": ColwiseParallel()})
+  # Mirrors what TensorParallelismPlanner.record_plans records for the default styles:
+  # RowwiseParallel -> (False, True), ColwiseParallel -> (True, False).
+  module._tp_layer_style_flags = {"row": (False, True), "col": (True, False)}
+  module._rowwise_layers = ["row"]
+  module._colwise_layers = ["col"]
+
+  module = quantize_ao(
+    module, QuantizeConfig(quant_type="float8_per_row", backend="torchao", regional_quantize=False))
+
+  # Local-shard path took effect: the sharded weights were replaced by quantized contiguous
+  # per-rank shards and the flag was cleared. Without the local-shard fix the weights stay
+  # DTensors (the rowwise layout crashes torch._scaled_mm or silently skips quantization),
+  # so the assertions below fail.
+  assert not isinstance(module.row.weight, DTensor), "rowwise weight must be localized"
+  assert not isinstance(module.col.weight, DTensor), "colwise weight must be localized"
+  assert is_torchao_quantized_weight(module.row.weight), "rowwise weight must be quantized"
+  assert is_torchao_quantized_weight(module.col.weight), "colwise weight must be quantized"
+  assert getattr(module, "_cache_dit_requantize_shards", False) is False
+
+  # Same input on every rank (CPU RNG) so the rowwise partial sums tile the full GEMM.
+  gen = torch.Generator().manual_seed(42)
+  x = torch.randn(8, K, generator=gen, dtype=torch.bfloat16).cuda()
+  with torch.no_grad():
+    out_row = module.row(x)
+    out_col = module.col(x)
+  chunk = N // world_size
+  assert out_row.shape == (8, N), f"rowwise output {tuple(out_row.shape)}"
+  assert out_col.shape == (8, chunk), f"colwise output {tuple(out_col.shape)}"
+
+  # Rowwise all-reduce approximates the bf16 full linear; colwise keeps its output shard.
+  # Per-row fp8 noise on N(0,1) weights is ~2-5%, so 0.1 is a loose-but-structural bound:
+  # a dropped all-reduce or wrong sharding direction pushes rel far above it.
+  ref_row = F.linear(x, full_row)
+  ref_col = F.linear(x, full_col)[:, rank * chunk:(rank + 1) * chunk]
+  rel_row = _rel_error(out_row, ref_row)
+  rel_col = _rel_error(out_col, ref_col)
+  assert rel_row < 0.1, f"rowwise TP per_row rel_err={rel_row:.4f}"
+  assert rel_col < 0.1, f"colwise TP per_row rel_err={rel_col:.4f}"
+
+  if rank == 0:
+    print("torchao per_row TP local-shard quantize_ao: ok")
+  dist.destroy_process_group()
+
+
+def test_torchao_per_row_tp_local_shard() -> None:
+  torch.multiprocessing.spawn(_run_perrow_quantize_ao, args=(2, ), nprocs=2, join=True)
+
+
+def _run_nvfp4_quantize_ao(rank: int, world_size: int) -> None:
+  """quantize_ao + nvfp4 under TP auto-localizes even without recorded style flags.
+
+  NVFP4 has no per-tensor fallback, so the gate must keep its legacy unconditional
+  auto-localize for modules lacking ``_tp_layer_style_flags`` (text encoders, native torch TP).
+  """
+  os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+  os.environ.setdefault("MASTER_PORT", "29623")
+  dist.init_process_group("nccl", rank=rank, world_size=world_size)
+  torch.cuda.set_device(rank)
+  mesh = DeviceMesh("cuda", list(range(world_size)))
+
+  from torch.distributed.tensor import DTensor
+
+  from cache_dit.quantization.config import QuantizeConfig
+  from cache_dit.quantization.torchao.quantize_ao import quantize_ao
+
+  torch.manual_seed(0)
+  N, K = 256, 256
+  module = nn.Module()
+  module.row = nn.Linear(K, N, bias=False).cuda().to(torch.bfloat16)
+  with torch.no_grad():
+    module.row.weight.normal_()
+  full_row = module.row.weight.detach().clone()
+
+  parallelize_module(module, mesh, {"row": RowwiseParallel()})
+  # Deliberately no _tp_layer_style_flags: this is the flagless case the gate must still
+  # localize for NVFP4.
+
+  module = quantize_ao(
+    module,
+    QuantizeConfig(quant_type="nvfp4_weight_only", backend="torchao", regional_quantize=False))
+
+  assert not isinstance(module.row.weight, DTensor), "nvfp4 weight must be localized"
+  assert is_torchao_quantized_weight(module.row.weight), "nvfp4 weight must be quantized"
+
+  gen = torch.Generator().manual_seed(42)
+  x = torch.randn(8, K, generator=gen, dtype=torch.bfloat16).cuda()
+  with torch.no_grad():
+    out_row = module.row(x)
+  assert out_row.shape == (8, N), f"rowwise output {tuple(out_row.shape)}"
+
+  # NVFP4 4-bit noise on N(0,1) weights is larger than fp8 per-row; 0.3 stays far above the
+  # noise floor while a dropped all-reduce (rel >= 0.4) or wrong sharding stays visible.
+  ref_row = F.linear(x, full_row)
+  rel_row = _rel_error(out_row, ref_row)
+  assert rel_row < 0.3, f"nvfp4 TP rel_err={rel_row:.4f}"
+
+  if rank == 0:
+    print("torchao nvfp4 flagless TP auto-localize: ok")
+  dist.destroy_process_group()
+
+
+def test_torchao_nvfp4_tp_auto_localize_flagless() -> None:
+  if torch.cuda.is_available() and torch.cuda.get_device_capability(0) < (10, 0):
+    pytest.skip("NVFP4 requires Blackwell or newer GPUs (>=sm100)")
+  torch.multiprocessing.spawn(_run_nvfp4_quantize_ao, args=(2, ), nprocs=2, join=True)

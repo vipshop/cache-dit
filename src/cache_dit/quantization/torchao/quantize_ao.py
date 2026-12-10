@@ -27,6 +27,24 @@ _ALLOWED_QUANTIZE_TYPES = [
   "int4_weight_only",
 ]
 
+# Quantization types whose TorchAO inference tensor subclasses cannot be sharded by DTensor
+# and must be quantized as contiguous per-rank shards under tensor parallelism. They share the
+# rowwise ``torch._scaled_mm`` layout constraint that motivates the local-shard path.
+# float8_per_tensor, weight-only, and int8/int4 variants are excluded: they lack the rowwise
+# layout constraint or never activate the per-tensor fallback.
+_LOCAL_SHARD_QUANT_TYPES = frozenset({
+  "float8_per_row",
+  "nvfp4",
+  "nvfp4_weight_only",
+})
+
+# NVFP4 has no per-tensor fallback to rescue modules without recorded TP style flags, so it
+# keeps auto-localizing unconditionally; float8_per_row relies on that fallback instead.
+_NVFP4_TYPES = frozenset({
+  "nvfp4",
+  "nvfp4_weight_only",
+})
+
 _PREFERRED_PRECISION_PLAN_ORDER = [
   "float8_per_tensor",  # prefer per_tensor for better compatibility (included fallback layers)
   "float8_per_row",
@@ -134,19 +152,39 @@ def quantize_ao(
   observer = QuantizeObserver(getattr(quantize_config, "observer", None))
   observer_refs = observer.capture_references(module)
 
-  quant_ctx = QuantizeAOContext.from_config(quantize_config, module, **kwargs)
-  auto_localize = False
-  if (not getattr(module, "_cache_dit_requantize_shards", False)
-      and quant_ctx.quant_type in ("nvfp4", "nvfp4_weight_only")):
+  # Tensor parallelism leaves DTensor weights behind, and TorchAO's per-row FP8 and NVFP4
+  # inference tensor subclasses cannot be sharded by DTensor: ``torch._scaled_mm`` rejects the
+  # rowwise weight layout (``Expected b.stride(0) == 1``). Replace every sharded linear with a
+  # contiguous per-rank shard running explicit TP collectives. This must run before
+  # ``from_config`` so ``_prepare_extra_layers_info`` observes the flag and skips the per-tensor
+  # fallback / exclude for the rowwise layers.
+  localized_shards = []
+  if not getattr(module, "_cache_dit_requantize_shards", False):
     from torch.distributed.tensor import DTensor
 
-    auto_localize = any(
-      isinstance(getattr(submodule, "weight", None), DTensor) for submodule in module.modules())
-    if auto_localize:
+    quant_types = {quantize_config.quant_type.lower()}
+    quant_types.update(t.lower() for t in (quantize_config.precision_plan or {}).values())
+    local_shard_types = quant_types & _LOCAL_SHARD_QUANT_TYPES
+    has_dtensor_linear = any(
+      isinstance(getattr(submodule, "weight", None), DTensor) for submodule in module.modules()
+      if isinstance(submodule, torch.nn.Linear))
+    # Modules with recorded TP style flags (transformers) are always eligible. Without them
+    # (e.g. text encoders, native torch TP), float8_per_row relies on the per-tensor fallback
+    # while NVFP4 has no fallback and keeps auto-localizing unconditionally as before.
+    if local_shard_types and has_dtensor_linear and (
+      (local_shard_types & _NVFP4_TYPES) or getattr(module, "_tp_layer_style_flags", None)):
       module._cache_dit_requantize_shards = True
-  localized_shards = []
+
   if getattr(module, "_cache_dit_requantize_shards", False):
     localized_shards = _localize_dtensor_linears(module)
+
+  quant_ctx = QuantizeAOContext.from_config(quantize_config, module, **kwargs)
+  # ``_prepare_extra_layers_info`` (reached through from_config above) is the flag's only
+  # consumer inside this call; register.py also toggles it across the requantize flow. Clear
+  # it here (before the quantize pass) so a failure partway through quantization cannot leak
+  # stale local-shard state into a later call on the same module.
+  if getattr(module, "_cache_dit_requantize_shards", False):
+    module._cache_dit_requantize_shards = False
   # Regional quantization for transformer modules in Diffusers, users can
   # set regional_quantize to False to disable this behavior and quantize
   # the whole module directly. For models outside of diffusers, users can specify
@@ -222,8 +260,6 @@ def quantize_ao(
 
   if localized_shards:
     _finalize_local_shards(localized_shards)
-  if auto_localize:
-    module._cache_dit_requantize_shards = False
 
   maybe_empty_cache()
   quant_ctx.summary()
@@ -488,10 +524,12 @@ class QuantizeAOContext:
     exclude_layers = copy.deepcopy(self.exclude_layers)
     fallback_layers = copy.deepcopy(self.fallback_layers)
     # Case 0: TP + torchao FP8 per-row quantization.
-    # Workaround for case: TP -> FP8 DQ per row, make torch._scaled_mm happy.
-    # Avoid error: "RuntimeError: Expected b.stride(0) == 1 to be true, but got false"
-    # RowwiseParallel (TP) will cause the layout of the linear weights to change after
-    # '_dispatch_get_local_results_slow_path', Why??? Need further investigation.
+    # The primary fix is local-shard quantization: quantize_ao replaces DTensor weights with
+    # contiguous per-rank shards before from_config (gated by _LOCAL_SHARD_QUANT_TYPES) and
+    # sets _cache_dit_requantize_shards, so the branch below is skipped for localizable
+    # modules. This fallback is the safety net for modules that cannot be localized (e.g.
+    # text encoders, which lack _tp_layer_style_flags): their rowwise layers would otherwise
+    # hit "RuntimeError: Expected b.stride(0) == 1" from the RowwiseParallel weight layout.
     rowwise_layers = copy.deepcopy(self.rowwise_layers)
     # The major quantization type may not be float8 per-row when precision_plan is specified,
     # we also enable the fallback for rowwise layers when precision_plan is specified since
