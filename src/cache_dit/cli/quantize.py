@@ -179,8 +179,9 @@ def _resolve_cli_quantization(args) -> None:
   if backend == QuantizeBackend.MINDIESD or args.quantize_type == "w8a8_npu":
     # Use the resolved backend for generate preflight and the converter guard.
     fields["backend"] = build_quantize_config(args).backend.value.lower()
-    if getattr(args, "executor", None) is not None:
-      raise ValueError("MindIE-SD W8A8 is supported by generate only.")
+    executor = getattr(args, "executor", None)
+    if executor is not None and (executor != "ray" or getattr(args, "ray_device", None) != "npu"):
+      raise ValueError("MindIE-SD W8A8 requires native Ascend generate or --ray-device npu.")
     if (any(
         getattr(args, flag, False)
         for flag in ("parallel_type", "parallel_text_encoder", "parallel_vae",
@@ -305,9 +306,10 @@ def maybe_quantize_transformer(
       pipe = pipe_or_adapter
 
     if backend == QuantizeBackend.MINDIESD:
-      transformers = iter_transformer_modules(pipe)
-      if len(transformers) != 1 or not isinstance(transformers[0][1], torch.nn.Module):
-        raise ValueError("MindIE-SD W8A8 requires a pipeline with one denoising Transformer.")
+      from ..quantization.mindiesd import quantize_mindiesd_transformer
+
+      quantize_mindiesd_transformer(pipe, build_quantize_config(args))
+      return pipe_or_adapter
 
     # A pipeline may keep its denoising transformer under another name — MiniMax-H3 loads
     # `transformer_ref` for `ref2va` — and only ever one of the two exists.

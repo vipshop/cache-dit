@@ -11,6 +11,7 @@ import torch
 from cache_dit.cli import optimize
 from cache_dit.cli.registers import TaskType
 from cache_dit.cli.serve import cli
+from cache_dit.quantization.backend import QuantizeBackend
 
 
 @pytest.fixture
@@ -55,9 +56,12 @@ def serve_startup(monkeypatch):
                          run=run)
 
 
-def test_ray_device_option_reaches_pipeline_configuration(monkeypatch):
+@pytest.mark.parametrize("quantize", [False, True], ids=["bf16", "w8a8"])
+def test_ray_device_option_reaches_pipeline_configuration(monkeypatch, quantize):
   """Translate the serving switch to the Ray scheduler's resource name."""
-  monkeypatch.setattr(sys, "argv", ["cache-dit-serve", "flux", "--ray-device", "npu"])
+  quantize_flags = ["--quantize-config", "w8a8_npu,backend=mindiesd"] if quantize else []
+  monkeypatch.setattr(sys, "argv",
+                      ["cache-dit-serve", "flux", "--ray-device", "npu", *quantize_flags])
   enable_cache = Mock()
   monkeypatch.setattr(optimize, "enable_cache", enable_cache)
 
@@ -65,6 +69,22 @@ def test_ray_device_option_reaches_pipeline_configuration(monkeypatch):
 
   config = enable_cache.call_args.kwargs["parallelism_config"]
   assert config.ray_worker_options == {"resources": {"NPU": 1}}
+  quantize_config = enable_cache.call_args.kwargs["quantize_config"]
+  if quantize:
+    assert quantize_config.backend == QuantizeBackend.MINDIESD
+    assert quantize_config.quant_type == "w8a8_npu"
+  else:
+    assert quantize_config is None
+
+
+def test_w8a8_requires_the_default_ray_transfer(serve_startup):
+  """Keep W8A8 on the worker-side pipeline factory."""
+  serve_startup.args.quantize_fields = {"backend": "mindiesd"}
+  serve_startup.args.ray_transfer_backend = "object_store"
+  with pytest.raises(ValueError, match="requires --ray-transfer-backend auto"):
+    cli.entrypoint()
+  serve_startup.get_model.assert_not_called()
+  serve_startup.run.assert_not_called()
 
 
 def test_serve_defaults_to_cuda_with_the_shared_parser(monkeypatch):
@@ -74,8 +94,10 @@ def test_serve_defaults_to_cuda_with_the_shared_parser(monkeypatch):
   assert args.executor == "ray" and args.ray_device == "cuda"
 
 
-def test_npu_http_listens_after_setup_and_warmup(serve_startup):
+@pytest.mark.parametrize("quantize_fields", [{}, {"backend": "mindiesd"}], ids=["bf16", "w8a8"])
+def test_npu_http_listens_after_setup_and_warmup(serve_startup, quantize_fields):
   """Complete startup work before opening the HTTP listener."""
+  serve_startup.args.quantize_fields = quantize_fields
   cli.entrypoint()
   assert [call[0] for call in serve_startup.lifecycle.mock_calls
           ] == ["setup", "warmup", "create_app", "run"]
@@ -131,6 +153,6 @@ def test_npu_http_rejects_non_bf16_model(serve_startup):
 def test_npu_http_rejects_quantized_weights(serve_startup, field, value):
   """Reject CLI quantization and quantized checkpoints before creating the model."""
   setattr(serve_startup.args, field, value)
-  with pytest.raises(ValueError, match="requires BF16 weights without quantization"):
+  with pytest.raises(ValueError, match="only supports online w8a8_npu"):
     cli.entrypoint()
   serve_startup.get_model.assert_not_called()

@@ -74,7 +74,7 @@ python3 -m cache_dit.generate flux --sampling-config 'height=1024,width=1024'
 
 ### 2.2 Ascend 单 NPU 离线文生图
 
-`--ray-device npu` 启用与 serve 相同的单 NPU Ray worker。依赖和选卡方式见 [Ascend 服务示例](#34-ascend-单-npu-文生图)。使用 BF16 文生图模型和默认 launcher，省略量化与并行参数。至少预热和推理各一次。
+`--ray-device npu` 启用与 serve 相同的单 NPU Ray worker。依赖和选卡方式见 [Ascend 服务示例](#34-ascend-单-npu-文生图)。使用 BF16 文生图权重和默认 launcher，至少预热和推理各一次。可选 `--quantize-config w8a8_npu`，由 worker 在预热前在线量化 Transformer。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b \
@@ -134,7 +134,7 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 
 ### 3.4 Ascend 单 NPU 文生图
 
-按 `docs/user_guide/ASCEND_NPU.md` 准备 CANN 和匹配的 PyTorch / `torch_npu`，安装 `cache-dit[serving]`，并使用支持 Ascend NPU 的 Ray。使用 BF16 文生图模型，省略 `--quantize-config` 和 `--parallel-config`，至少预热一次。
+按 `docs/user_guide/ASCEND_NPU.md` 准备 CANN 和匹配的 PyTorch / `torch_npu`，安装 `cache-dit[serving]`，并使用支持 Ascend NPU 的 Ray。使用 BF16 文生图权重，至少预热一次。启用 `--quantize-config w8a8_npu` 时，worker 环境需要安装 `mindiesd` 并使用默认 `--ray-transfer-backend auto`。完整约束见 `docs/user_guide/SERVING.md`。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve /path/to/FLUX.1-dev \

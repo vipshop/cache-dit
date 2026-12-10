@@ -674,9 +674,11 @@ python3 -m cache_dit.generate anima --model-path /PATH/TO/ANIMA \
 Omit the quantization option for the BF16 comparison. Use the same prompts and seeds for
 both runs, and compare the generated images as well as latency and memory.
 
-Use `generate` with one denoising Transformer on a single Ascend device in eager mode. This backend
-currently supports online Transformer quantization. Serving, checkpoint conversion and reload,
-sharding, Transformer compilation, and CPU offload are unsupported. The module-level API is
+Use one denoising Transformer on a single Ascend device in eager mode. For Ray `generate` or
+[HTTP serving](SERVING.md#serve-on-one-ascend-npu), pass `--ray-device npu` and
+`--quantize-config w8a8_npu` with the default Ray transfer backend. The worker applies online
+quantization before warmup. Checkpoint conversion and reload, sharding, Transformer compilation,
+and CPU offload are unsupported. The module-level API is
 `cache_dit.quantize(transformer, QuantizeConfig(quant_type="w8a8_npu"))`.
 It accepts weights initially on CPU or the active NPU and returns the Transformer on that NPU.
 Conversion updates the Transformer in place. If conversion fails, reload the original weights

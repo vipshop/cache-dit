@@ -16,6 +16,7 @@ from ..offload import get_layerwise_offload_handles
 from ..platforms import NPUPlatform
 from ..patches import maybe_patch_nucleus_moe_grouped_mm_offsets
 from ..quantization import QuantizeConfig
+from ..quantization.backend import QuantizeBackend
 from ..quantization.svdquant.deferred import (
   cleanup_pending_few_shot,
   few_shot_ready as local_few_shot_ready,
@@ -387,9 +388,17 @@ class DiTPipelineWorker:
     self.rank = rank
     self.world_size = world_size
     self._npu_id = None
+    use_mindiesd = (quantize_config is not None
+                    and quantize_config.backend == QuantizeBackend.MINDIESD)
     if (parallelism_config.ray_worker_options.get("resources") or {}).get("NPU", 0) > 0:
       self.device, self._npu_id = _bind_ray_npu()
+      if use_mindiesd:
+        from ..quantization.mindiesd import require_mindiesd_runtime
+
+        require_mindiesd_runtime()
     else:
+      if use_mindiesd:
+        raise ValueError("MindIE-SD W8A8 requires an NPU Ray worker.")
       self.device = _resolve_worker_device()
       if self.device.type == "cuda":
         torch.cuda.set_device(self.device)
@@ -432,6 +441,7 @@ class DiTPipelineWorker:
     *,
     preserve_factory_offload: bool = False,
   ) -> dict[str, Any]:
+    use_mindiesd = getattr(self.quantize_config, "backend", None) == QuantizeBackend.MINDIESD
     skip_initial_move = should_skip_initial_few_shot_pipeline_move_from_config(self.quantize_config)
     adaln_enabled = (self.parallelism_config.ray_adaln_host_residency
                      or self.parallelism_config.ray_adaln_online)
@@ -461,13 +471,13 @@ class DiTPipelineWorker:
           continue
         if preserve_factory_offload and get_layerwise_offload_handles(component):
           continue
-        if skip_initial_move and name in transformer_names:
+        if (skip_initial_move or use_mindiesd) and name in transformer_names:
           continue
         component.to(self.device)
 
-    if par_config is None:
+    if par_config is None and not use_mindiesd:
       place_components(pipe)
-    else:
+    elif par_config is not None:
       logger.info("Deferring pipeline component placement until after worker-local parallelism.")
     if adaln_enabled:
       logger.info("Deferring all pipeline component placement to the AdaLN residency helper.")
@@ -481,22 +491,29 @@ class DiTPipelineWorker:
     if transformer is None:
       raise ValueError("The pipeline has no transformer to set up.")
     transformer.eval()
-    if self.cache_context_kwargs or par_config is not None or self.quantize_config is not None:
+    # MindIE-SD moves the quantized Transformer itself. Keep its BF16 weights
+    # on CPU during setup and preserve the native CLI's single-Transformer scope.
+    quantize_config = None if use_mindiesd else self.quantize_config
+    if self.cache_context_kwargs or par_config is not None or quantize_config is not None:
       from ..caching.cache_interface import _enable_cache_impl
       self.pipe = _enable_cache_impl(
         self.pipe,
         parallelism_config=par_config,
-        quantize_config=self.quantize_config,
+        quantize_config=quantize_config,
         attention_backend=self.parallelism_config.attention_backend,
         **(self.cache_context_kwargs or {}),
       )
     elif self.parallelism_config.attention_backend not in (None, "native"):
       from ..attention import set_attn_backend
       set_attn_backend(self.pipe, self.parallelism_config.attention_backend)
+    if use_mindiesd:
+      from ..quantization.mindiesd import quantize_mindiesd_transformer
+
+      quantize_mindiesd_transformer(self.pipe, self.quantize_config)
     if self.parallelism_config.ray_text_encoder_quantize_config is not None:
       from ..quantization.components import quantize_text_encoder
       quantize_text_encoder(self.pipe, self.parallelism_config.ray_text_encoder_quantize_config)
-    if par_config is not None:
+    if par_config is not None or use_mindiesd:
       place_components(self.pipe)
 
     if self.parallelism_config.ray_use_compile:
