@@ -577,9 +577,9 @@ predicts how badly a per-token fp8 scale rounds the bulk of a row) and
 substring to see, for example, that FFN layers are more sensitive than the
 adaLN modulation projections.
 
-For SVDQuant and MindIE-SD W8A8, `w_rel_err` is `null` because the observer
-does not reconstruct those backends' runtime weights. `rel_err` and `cos` still
-measure the quantized output against the BF16 reference.
+The observer reports `w_rel_err` when it can reconstruct the dequantized weight.
+MindIE-SD W8A8 reports `null` for this field. `rel_err` and `cos` still measure
+the quantized output against the BF16 reference.
 The lifecycle is owned by one class, `QuantizeObserver`:
 
 ```python

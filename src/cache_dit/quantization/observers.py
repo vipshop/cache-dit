@@ -13,7 +13,7 @@ The statistics accumulated per layer are:
 - ``w_rel_err``: relative L2 error of the *weight* alone
   (``||dequant(quant(W))||`` vs the original ``W``), measured once. Only
   available when the runtime layer exposes a dequantized weight or a compatible
-  weight representation. The field is ``null`` for SVDQuant and MindIE-SD.
+  weight representation. The field is ``null`` for MindIE-SD W8A8.
 
 **Disabled by default.** The only switch is
 :attr:`cache_dit.QuantizeConfig.observer`; it is ``None`` unless the caller
