@@ -114,7 +114,7 @@ of them before declaring the migration done:
 | Check site | Before (diffusers) | After (owned copy) | Required action |
 |---|---|---|---|
 | `BlockAdapter.maybe_skip_checks()` (`caching/block_adapters/block_adapters.py`) | `check_forward_pattern` auto-True | auto-**False** (logs "NOT from diffusers") | pass `check_forward_pattern=True` explicitly in the adapter |
-| `_relaxed_assert()` (`caching/block_adapters/adapters.py`) | strict `isinstance` check | skipped with a warning | keep the call for documentation, or assert the stack/class directly |
+| `_relaxed_assert()` (`caching/block_adapters/model_adapters/common.py`) | strict `isinstance` check | skipped with a warning | keep the call for documentation, or assert the stack/class directly |
 | `PatchFunctor.apply()` / `is_from_diffusers()` (`caching/patch_functors/functor_base.py`) | functor runs | **functor is skipped** (one warning line) | fold the patch into the owned `forward()` and delete the functor — this is the point of migrating |
 | `check_text_encoder()` / `check_auto_encoder()` (`utils.py`, used by `distributed/dispatch.py`) | matches `transformers` / `diffusers.models.autoencoder` module paths | a locally copied TE/VAE no longer matches, so `--parallel-config text=true` / `--parallel-config vae=true` are skipped | do **not** move the text encoder or VAE (§3.2) |
 | CP/TP planner registry (`get_planner`) | keyed by class name | unchanged | keep the class name identical (§3.3) |
@@ -614,7 +614,7 @@ Prefix registries match with `cls_name.startswith(name)` and take the **first** 
 
 | Site | Entry to add | Symptom when missing |
 |---|---|---|
-| `caching/block_adapters/adapters.py` | `@BlockAdapterRegister.register("_<Model>")` **above** the plain name | `enable_cache` finds no adapter → cache silently off |
+| `caching/block_adapters/model_adapters/<series>.py` | `@BlockAdapterRegister.register("_<Model>")` **above** the plain name | `enable_cache` finds no adapter → cache silently off |
 | same file | pick the fused `PatchFunctor` when `pipe.__class__.__name__.startswith("_")` | cache path installs the stock forward and drops the fusion |
 | CP planner | `ContextParallelismPlannerRegister.register("_<Model>")`, plus a `patch_functor()` hook so CP installs the *fused* functor | CP splits/gathers never installed, or installed over the fused forward |
 | TP planner | `TensorParallelismPlannerRegister.register("_<Model>Transformer2DModel")` | TP falls back to a generic plan |

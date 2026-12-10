@@ -33,6 +33,7 @@ listener/transport options, and `convert` is an independent offline conversion t
 | Sampling | `--sampling-config 'height=1024,width=1024,steps=28,seed=0'` |
 | Compile | `--compile-config 'transformer,vae'` |
 | Cache | `--cache-config 'DBCache,rdt=0.12'` |
+| Automatic adaptation | `--cache-config 'DBCache,rdt=0.12,auto=True'` |
 | Calibrator | `--calibrator-config 'taylorseer,order=1'` |
 | Quantization | `--quantize-config 'float8_per_row,text:float8_wo'` |
 | SVDQuant | `--quantize-config 'svdq_nvfp4_r32_dq' --svdq-config 'smooth_strategy=few_shot' --offload-config 'svdq'` |
@@ -151,6 +152,62 @@ has been renamed.
 | `softcache` | Enable SoftCache | Boolean; default False |
 | `softcache_tau` | SoftCache threshold | Float; default 0.5 |
 | `softcache_jf_max` | SoftCache JF cap | Integer; default 8 |
+| `auto` | Probe the transformer instead of using a registered adapter | Boolean; default False |
+| `probe_fake` | Probe with fake tensors; set false for forwards that read tensor values | Boolean; default True |
+| `stacks_policy` | Which discovered stacks to cache | `longest` / `all`; default `longest` |
+
+#### Automatic adaptation
+
+`auto=true` makes cache-dit adapt the model itself: the first inference probes the transformer,
+discovers every block stack and infers the forward pattern, so no `BlockAdapter` has to be written.
+It bypasses the adapter registry, which is the point -- use it for a model cache-dit has no
+registered adapter for.
+
+```bash
+python3 -m cache_dit.generate /path/to/model --task T2I \
+  --cache-config 'DBCache,rdt=0.12,auto=True' \
+  --sampling-config 'height=1024,width=1024,steps=28,seed=0'
+```
+
+Nothing is probed at startup: the first inference runs the pipeline up to the transformer's first forward, captures its inputs and aborts, then the real inference runs the whole pipeline again. The denoising loop executes once, but text encoding and latent preparation run twice. The probe runs under `torch.random.fork_rng` and restores any `torch.Generator` the caller passed, so the duplicated sampling does not shift the caller's random stream. Transformer compilation is deferred until the probe has found the repeated blocks.
+
+Two knobs matter for real models:
+
+- `probe_fake=false` runs the probe with real tensors. Use this for value-dependent forwards that fake tensors cannot represent (for example, Qwen-Image-2.1 derives `repeat_interleave` lengths from `img_mask`). The validated 8-GPU MiniMax-H3 recipe below also uses a real probe; weights on the meta device (layerwise offload) force one automatically.
+- `stacks_policy=longest` (default) caches only the longest homogeneous stack, so MiniMax-H3's 2-block `token_refiner` stays uncached while its 50-block main stack is cached. FLUX.1 needs `stacks_policy=all` to cache both its double and single stacks.
+
+```bash
+# MiniMax-H3 (8 GPUs, the README recipe) with automatic adaptation.
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m cache_dit.serve /path/to/MiniMax-H3 \
+  --parallel-config 'ulysses=4,tp=2,ulysses_anything=true,text=true,vae=true' \
+  --quant-communicate-config 'bits=6' \
+  --cache-config 'DBCache,rdt=0.12,auto=True,probe_fake=false' \
+  --quantize-config 'float8_per_row' \
+  --attn-config 'FFPA,bits=4' \
+  --compile-config 'transformer' \
+  --port 8000
+
+# FLUX.1-dev: cache both the double and single stacks.
+python3 -m cache_dit.serve /path/to/FLUX.1-dev \
+  --cache-config 'DBCache,rdt=0.12,auto=True,stacks_policy=all' --port 8000
+```
+
+> **Experimental.** Automatic adaptation logs a warning on the first inference. Check the output
+> quality; if it is off, set a `BlockAdapter` manually. The probe never falls back to signature
+> inspection: an undecidable output order, an undescribable stack, a second denoiser, or a block
+> whose forward has no `hidden_states` parameter all raise.
+
+It combines with the other optimizations; smoke-tested on FLUX.1-dev and FLUX.2-klein-9B:
+
+```bash
+CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate /path/to/FLUX.1-dev --task T2I \
+  --cache-config 'DBCache,rdt=0.12,auto=True,stacks_policy=all' \
+  --parallel-config 'ulysses=2' \
+  --quantize-config 'float8_per_row' \
+  --compile-config 'transformer'
+```
+
+See [AutoBlockAdapter](./CACHE_API.md#autoblockadapter) for the probe's rules and limits.
 
 `--calibrator-config` requires cache and selects one type:
 
@@ -312,9 +369,11 @@ one logical NPU by rank. See [Ascend distributed inference](ASCEND_NPU.md#distri
 
 `generate` and `serve` share `--ray-device {cuda,npu}` (default `cuda`). In `generate`, `cuda`
 keeps direct generation and the platform's multi-device launcher behavior. `npu` starts one Ray
-worker for a BF16 text-to-image model with at least one warmup. The NPU path rejects quantization, pre-quantized
-checkpoints and distributed execution. For `generate`, it also rejects `--launcher local` and
-requires `--repeat >= 1`.
+worker for a text-to-image model with BF16 source weights and at least one warmup. Optionally add
+`--quantize-config w8a8_npu` for
+[MindIE-SD online quantization](QUANTIZATION.md#mindie-sd-dynamic-int8-on-ascend) inside the worker.
+Pre-quantized checkpoints and distributed execution remain unsupported. For `generate`, use the
+default launcher or `--launcher ray` and set `--repeat >= 1`.
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b \
@@ -449,7 +508,8 @@ workers, warmup, and SVDQ few-shot materialization complete before the HTTP list
 | `--ray-transfer-backend` | Worker checkpoint transfer backend | `auto`, `save_pretrained`, `from_pretrained`, `object_store`; default `auto` |
 
 Single-GPU serving uses one Ray actor. Multi-GPU serving uses one actor per rank; the parallel degrees
-come from `--parallel-config`. Ascend serving supports one NPU worker for BF16 text-to-image.
+come from `--parallel-config`. Ascend serving supports one NPU worker for text-to-image with BF16
+source weights and optional MindIE-SD W8A8.
 See [Serve on one Ascend NPU](SERVING.md#serve-on-one-ascend-npu).
 
 ### Image endpoints

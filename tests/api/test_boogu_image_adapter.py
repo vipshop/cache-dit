@@ -1,6 +1,6 @@
 import pytest
 
-from cache_dit.caching.block_adapters.adapters import boogu_image_adapter
+from cache_dit.caching.block_adapters.model_adapters.boogu_image import boogu_image_adapter
 from cache_dit.caching.forward_pattern import ForwardPattern
 from cache_dit.models.pipelines.boogu_image.transformer_boogu import (
   BooguImageTransformer2DModel, )

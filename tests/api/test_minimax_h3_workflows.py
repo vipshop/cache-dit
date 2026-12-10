@@ -36,7 +36,7 @@ from cache_dit.cli.registers import (
   ModelAdapter,
   parse_audio_video_output,
 )
-from cache_dit.caching.block_adapters.adapters import minimax_h3_adapter
+from cache_dit.caching.block_adapters.model_adapters.minimax_h3 import minimax_h3_adapter
 from cache_dit.cli.utils import create_profiler_from_args, get_args
 from cache_dit.profile.nvtx import stage_range
 from cache_dit.profile import ProfilerContext, profile_steps

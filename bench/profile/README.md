@@ -184,6 +184,14 @@ direct `forward()` calls and graph replay can reduce visible labels. See the
 before interpreting other compile or graph combinations. Warmup with different shapes or too few
 steps may still leave compilation in formal requests.
 
+## TP-Overlap Trace Post-Processing
+
+For SM120 Green-Context TP-Overlap (`tp_overlap=true`) Torch traces, see
+[`tp_overlap/README.md`](tp_overlap/README.md) to align Compute GC / CE DMA / Comm GC tracks next
+to the main compute stream, remove bridging `Tmid` annotations, spill same-stream PDL overlaps, and
+optionally reconstruct `cuStreamBatchMemOp_v2` wait intervals offline via
+`bench/profile/tp_overlap/convert_tp_overlap_trace.py`.
+
 ## Validation Scope
 
 The existing regression suites cover all three H3 workflows with real CPU/CUDA tiny loops, output

@@ -8,11 +8,15 @@ import pytest
 import torch
 
 from cache_dit.cli import generate, optimize, ray
+from cache_dit.quantization.backend import QuantizeBackend
 
 
-def test_generate_routes_npu_to_ray_pipeline(monkeypatch):
+@pytest.mark.parametrize("quantize", [False, True], ids=["bf16", "w8a8"])
+def test_generate_routes_npu_to_ray_pipeline(monkeypatch, quantize):
   """Exercise the real CLI and optimization dispatch up to the Ray wrapper."""
-  monkeypatch.setattr(sys, "argv", ["cache-dit-generate", "flux", "--ray-device", "npu"])
+  quantize_flags = ["--quantize-config", "w8a8_npu"] if quantize else []
+  monkeypatch.setattr(sys, "argv",
+                      ["cache-dit-generate", "flux", "--ray-device", "npu", *quantize_flags])
   monkeypatch.setattr(ray, "maybe_launch_parallel", Mock(side_effect=AssertionError))
   enable_cache = Mock()
   monkeypatch.setattr(optimize, "enable_cache", enable_cache)
@@ -33,6 +37,12 @@ def test_generate_routes_npu_to_ray_pipeline(monkeypatch):
   assert config.use_ray and config.ray_allow_single_worker
   assert config.ray_worker_options == {"resources": {"NPU": 1}}
   assert config.ray_transfer_backend == "auto" and callable(config.ray_transfer_fn)
+  quantize_config = enable_cache.call_args.kwargs["quantize_config"]
+  if quantize:
+    assert quantize_config.backend == QuantizeBackend.MINDIESD
+    assert quantize_config.quant_type == "w8a8_npu"
+  else:
+    assert quantize_config is None
 
 
 @pytest.mark.parametrize(("flags", "message"), [
@@ -40,8 +50,7 @@ def test_generate_routes_npu_to_ray_pipeline(monkeypatch):
   (["--repeat", "0"], "at least one inference call"),
   (["--warmup", "0"], "at least one warmup call"),
   (["--parallel-config", "ulysses=2"], "requires a text-to-image model and one worker"),
-  (["--quantize-config", "float8_per_row"], "requires BF16 weights without quantization"),
-  (["--quantize-config", "w8a8_npu"], "requires BF16 weights without quantization"),
+  (["--quantize-config", "float8_per_row"], "only supports online w8a8_npu"),
 ])
 def test_generate_rejects_incompatible_npu_options(monkeypatch, flags, message):
   """Reject incompatible settings before constructing a model or starting Ray."""

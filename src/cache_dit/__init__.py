@@ -37,6 +37,7 @@ from .caching import cache_type
 from .caching import block_range
 from .caching import CacheType
 from .caching import BlockAdapter
+from .caching import AutoBlockAdapter
 from .caching import ParamsModifier
 from .caching import ForwardPattern
 from .caching import PatchFunctor

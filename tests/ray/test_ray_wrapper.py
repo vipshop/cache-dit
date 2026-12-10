@@ -520,6 +520,97 @@ def test_ray_worker_component_compile_order(monkeypatch: pytest.MonkeyPatch) -> 
   assert calls == ["transformer", "text_encoder", "controlnet", "vae"]
 
 
+class ToyProbeBlock(torch.nn.Module):
+  """Block whose forward declares `hidden_states`, which is what the auto probe requires."""
+
+  def forward(self, hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    return hidden_states * 0.9
+
+
+class ToyProbeTransformer(torch.nn.Module):
+  """Transformer with a real repeated block stack, so the auto probe can describe it."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([ToyProbeBlock() for _ in range(4)])
+    self.repeated_blocks_compiled = False
+
+  def compile_repeated_blocks(self, **kwargs) -> None:
+    self.repeated_blocks_compiled = True
+
+  def forward(self, hidden_states: torch.Tensor, return_dict: bool = False) -> torch.Tensor:
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+    return hidden_states
+
+
+def test_ray_worker_defers_compile_until_the_auto_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+  """`ray_use_compile` must not compile a transformer whose blocks the probe has not found yet.
+
+  Compiling the empty structure would be thrown away by `mock_blocks`, so the worker registers the
+  same work as an after-probe callback instead.
+  """
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  worker.parallelism_config.ray_use_compile = True
+  worker.cache_context_kwargs = {
+    "cache_config":
+    DBCacheConfig(Fn_compute_blocks=1,
+                  Bn_compute_blocks=1,
+                  residual_diff_threshold=1e9,
+                  max_warmup_steps=1),
+    "auto":
+    True,
+  }
+  worker.quantize_config = None
+  calls = []
+  monkeypatch.setattr(
+    "cache_dit.ray.worker._maybe_compile_transformer",
+    lambda transformer, config: calls.append(transformer) or transformer,
+  )
+
+  pipe = ToyPipeline(ToyProbeTransformer())
+  worker.load_pipeline(pipe)
+
+  adapter = worker.pipe._cache_dit_auto_adapter
+  assert calls == [], "the transformer was compiled before the probe ran"
+  assert adapter._deferred_transformer is not None
+  assert len(adapter._after_probe_callbacks) == 1
+
+  worker.pipe(hidden_states=torch.ones(1, 4))
+
+  assert adapter._deferred_transformer is None
+  assert len(calls) == 1, f"compilation did not run after the probe: {calls}"
+  # The normalized adapter holds a list, so compare against what the pipeline actually runs.
+  assert calls[0] is worker.pipe.transformer
+
+
+def test_ray_worker_compiles_immediately_without_auto(monkeypatch: pytest.MonkeyPatch) -> None:
+  """The non-auto path keeps compiling inside `_setup_pipeline`."""
+  from cache_dit.ray.worker import RayPipelineWorker
+
+  worker = object.__new__(RayPipelineWorker)
+  worker.rank = 0
+  worker.device = torch.device("cpu")
+  worker.parallelism_config = _toy_single_worker_config()
+  worker.parallelism_config.ray_use_compile = True
+  worker.cache_context_kwargs = worker.quantize_config = None
+  calls = []
+  monkeypatch.setattr(
+    "cache_dit.ray.worker._maybe_compile_transformer",
+    lambda transformer, config: calls.append(transformer) or transformer,
+  )
+
+  worker.load_pipeline(ToyPipeline(ToyCompilableTransformer()))
+
+  assert len(calls) == 1
+  assert not hasattr(worker.pipe, "_cache_dit_auto_adapter")
+
+
 def test_ray_worker_from_pretrained_ignores_null_component_entries(monkeypatch: pytest.MonkeyPatch,
                                                                    tmp_path: Path) -> None:
   import json
@@ -922,6 +1013,42 @@ def test_ray_wrapper_defers_quantize_to_workers(monkeypatch: pytest.MonkeyPatch)
   assert captured["cache_context_kwargs"] is None
   assert isinstance(captured["quantize_config"], QuantizeConfig)
   assert captured["quantize_config"] is not quantize_config
+
+
+def test_ray_wrapper_forwards_explicit_auto_probe_options(monkeypatch: pytest.MonkeyPatch) -> None:
+  transformer = _toy_transformer()
+  captured: dict[str, object] = {}
+
+  def fake_enable_ray_parallelism(
+    pipe_or_adapter,
+    parallelism_config_arg,
+    cache_context_kwargs=None,
+    quantize_config=None,
+  ):
+    captured["cache_context_kwargs"] = cache_context_kwargs
+    return pipe_or_adapter
+
+  monkeypatch.setattr(
+    "cache_dit.ray.enable_ray_parallelism",
+    fake_enable_ray_parallelism,
+  )
+
+  returned = cache_dit.enable_cache(
+    transformer,
+    cache_config=DBCacheConfig(),
+    parallelism_config=_toy_parallel_config(),
+    auto=True,
+    probe_fake=False,
+    stacks_policy="all",
+    include_blocks_names=["transformer_blocks"],
+  )
+
+  assert returned is transformer
+  context = captured["cache_context_kwargs"]
+  assert context["auto"] is True
+  assert context["probe_fake"] is False
+  assert context["stacks_policy"] == "all"
+  assert context["include_blocks_names"] == ["transformer_blocks"]
 
 
 @pytest.mark.skipif(

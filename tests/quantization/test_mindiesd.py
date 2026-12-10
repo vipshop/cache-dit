@@ -46,10 +46,10 @@ def test_explicit_backend_and_type():
 @pytest.mark.parametrize(("options", "error"), [
   ({
     "executor": "ray"
-  }, "generate only"),
+  }, "requires native Ascend generate or --ray-device npu"),
   ({
     "executor": "local"
-  }, "generate only"),
+  }, "requires native Ascend generate or --ray-device npu"),
   ({
     "parallel_type": "tp"
   }, "single-device"),

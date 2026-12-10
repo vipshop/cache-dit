@@ -35,8 +35,12 @@ def prepare_ray_model(args, task):
     if (task != TaskType.T2I or args.parallel_type is not None
         or int(os.environ.get("WORLD_SIZE") or "1") > 1):
       raise ValueError("--ray-device npu requires a text-to-image model and one worker.")
-    if args.quantize_fields or args.quantized_pipeline_manifest is not None:
-      raise ValueError("--ray-device npu requires BF16 weights without quantization.")
+    use_mindiesd = args.quantize_fields.get("backend") == "mindiesd"
+    if args.quantized_pipeline_manifest is not None or (args.quantize_fields and not use_mindiesd):
+      raise ValueError("--ray-device npu requires BF16 source weights and only supports "
+                       "online w8a8_npu quantization.")
+    if use_mindiesd and getattr(args, "ray_transfer_backend", "auto") != "auto":
+      raise ValueError("MindIE-SD W8A8 requires --ray-transfer-backend auto.")
     if args.warmup < 1:
       raise ValueError("--ray-device npu requires at least one warmup call.")
 

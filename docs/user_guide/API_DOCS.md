@@ -200,5 +200,20 @@ This function seamlessly integrates with both standard diffusion pipelines and c
 - **<span style="color:#c77dff;">quantize_config</span>** (`QuantizeConfig`, *optional*, defaults to None):   
   Config for quantization. If quantize_config is not None, it means the user wants to quantize the model for better performance. Supported quantization types include: float8_per_row, float8_per_tensor, float8_per_block, float8_weight_only, int8_per_row, int8_per_tensor, int8_weight_only, int4_weight_only, etc. Please check [config.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/quantization/config.py) for more details.
 
+- **<span style="color:#c77dff;">auto</span>** (`bool`, *optional*, defaults to False, passed through `kwargs`):
+  Discover the block stacks and forward pattern by probing the transformer instead of using a
+  registered adapter. The probe runs on the first inference, so the cache hooks are installed then
+  rather than before this call returns, and the registered adapter (with its `patch_functor`,
+  `dummy_blocks_names` and block selection) is bypassed. Passing only `parallelism_config` /
+  `attention_backend` / `quantize_config` raises `ValueError`, because `auto` needs a cache to wire;
+  passing nothing at all still gets the default `DBCacheConfig`. It can only be installed once per
+  pipeline: call `disable_cache` before reconfiguring. `kwargs` also accepts `probe_fake` (bool,
+  default True) for forwards that read tensor values, `stacks_policy` (`"longest"`, default, or
+  `"all"`), and `include_blocks_names` / `exclude_blocks_names` (list of dotted stack paths). By
+  default only the longest homogeneous stack is cached, so an auxiliary stack such as MiniMax-H3's
+  `token_refiner` is left uncached; FLUX.1 needs `stacks_policy="all"` to cache both its double and
+  single stacks. A pipeline returns itself, but `BlockAdapter(auto=True)` returns the probed,
+  normalized `AutoBlockAdapter`, so use the return value. Please check [CACHE_API.md](https://github.com/vipshop/cache-dit/blob/main/docs/user_guide/CACHE_API.md#autoblockadapter) for more details.
+
 - **<span style="color:#c77dff;">kwargs</span>** (`dict`, *optional*, defaults to {}):   
   Other cache context keyword arguments. Please check [cache_contexts/cache_context.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_context.py) for more details.

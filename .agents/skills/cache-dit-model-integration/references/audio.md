@@ -376,7 +376,7 @@ file names.
 
 | Concern | Path |
 |---|---|
-| BlockAdapter | `src/cache_dit/caching/block_adapters/adapters.py` (`longcat_audio_dit_adapter`) |
+| BlockAdapter | `src/cache_dit/caching/block_adapters/model_adapters/longcat.py` (`longcat_audio_dit_adapter`) |
 | CP + TP planners | `src/cache_dit/distributed/transformers/longcat_audio_dit.py` (+ `planners.py`) |
 | T2A task + wav writer | `src/cache_dit/cli/registers.py` (`TaskType.T2A`, `_save_audio`, `parse_audio_output`) |
 | CLI model | `src/cache_dit/cli/models/` (`longcat_audio_dit_model`) |

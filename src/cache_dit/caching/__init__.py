@@ -7,6 +7,7 @@ from .params_modifier import ParamsModifier
 from .patch_functors import PatchFunctor
 
 from .block_adapters import BlockAdapter
+from .block_adapters import AutoBlockAdapter
 from .block_adapters import BlockAdapterRegister
 from .block_adapters import FakeDiffusionPipeline
 
