@@ -149,7 +149,8 @@ python3 -m cache_dit.generate minimax_h3 \
 
 The transformer stays resident minus its AdaLN tables (~38 GiB for MiniMax-H3), so the per-step
 host-to-device traffic drops by that share. Under `--parallel-config tp=2` the tables are already
-sharded across the ranks, so the transformer stays resident; when `--parallel-config text=true` is
+sharded across the ranks, so `adaln_host` keeps them resident while `adaln_online` parks them on the
+host (and skips loading `adaln_proj` up front when quantized); when `--parallel-config text=true` is
 also enabled, the parallelized text encoder stays resident on device too instead of falling back to
 whole-module CPU streaming.
 `--compile-config 'transformer'` composes with both `--offload-config adaln_host` and `adaln_online`:
