@@ -360,14 +360,17 @@ requires Ulysses > 1:
 The product of `ulysses × ring × tp` must equal the number of processes. Component modifiers require
 an active degree greater than one.
 
-`--launcher {auto,ray,local}` selects how extra workers are started. `auto` uses Ray when installed
-and local subprocesses otherwise.
+`--launcher {auto,ray,local}` selects how `generate` starts extra workers on one node. On CUDA,
+`auto` uses Ray when installed and local subprocesses otherwise. On Ascend, `auto` and `local`
+start local subprocesses. Each worker inherits the full `ASCEND_RT_VISIBLE_DEVICES` list and binds
+one logical NPU by rank. See [Ascend distributed inference](ASCEND_NPU.md#distributed-inference).
 
 ### Ray accelerator
 
 `generate` and `serve` share `--ray-device {cuda,npu}` (default `cuda`). In `generate`, `cuda`
-keeps the existing local or multi-GPU launcher behavior. `npu` starts one Ray worker for a BF16
-text-to-image model with at least one warmup. Optionally add `--quantize-config w8a8_npu` for
+keeps direct generation and the platform's multi-device launcher behavior. `npu` starts one Ray
+worker for a text-to-image model with BF16 source weights and at least one warmup. Optionally add
+`--quantize-config w8a8_npu` for
 [MindIE-SD online quantization](QUANTIZATION.md#mindie-sd-dynamic-int8-on-ascend) inside the worker.
 Pre-quantized checkpoints and distributed execution remain unsupported. For `generate`, use the
 default launcher or `--launcher ray` and set `--repeat >= 1`.
