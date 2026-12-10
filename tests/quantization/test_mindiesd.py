@@ -176,7 +176,8 @@ def test_dispatch_preserves_regional_and_exclusion_semantics(monkeypatch):
   assert model.block.alias is model.block.shared
 
 
-def test_dispatch_observes_only_selected_int8_replacements(monkeypatch, tmp_path):
+@pytest.mark.parametrize("keyword_call", [False, True])
+def test_dispatch_observes_only_selected_int8_replacements(monkeypatch, tmp_path, keyword_call):
   model = Transformer().eval()
   original = model.block.proj
   with torch.no_grad():
@@ -215,7 +216,7 @@ def test_dispatch_observes_only_selected_int8_replacements(monkeypatch, tmp_path
   model.block.modulation(x)
   model.block.extra(x)
   assert not output.exists()
-  actual = model.block.proj(x)
+  actual = model.block.proj(x=x) if keyword_call else model.block.proj(x)
   rows = json.loads(output.read_text())
   assert [row["name"] for row in rows] == ["block.proj"]
   assert rows[0]["n"] == expected.numel()

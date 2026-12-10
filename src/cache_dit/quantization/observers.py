@@ -270,7 +270,8 @@ class QuantizeObserver:
         device = device or torch.device("cuda")
         ref_w = ref_w.to(device)
         ref_b = None if ref_b is None else ref_b.to(device)
-      self._hooks.append(module.register_forward_hook(self._make_hook(name, ref_w, ref_b)))
+      self._hooks.append(
+        module.register_forward_hook(self._make_hook(name, ref_w, ref_b), with_kwargs=True))
       self._sentinel = name
       installed += 1
       if quantized_linears is None:
@@ -285,10 +286,11 @@ class QuantizeObserver:
 
   def _make_hook(self, key: str, ref_weight, ref_bias):
 
-    def hook(module, inputs, output):
-      if not isinstance(output, torch.Tensor) or not isinstance(inputs[0], torch.Tensor):
+    def hook(module, inputs, kwargs, output):
+      value = inputs[0] if inputs else kwargs.get("x", kwargs.get("input"))
+      if not isinstance(output, torch.Tensor) or not isinstance(value, torch.Tensor):
         return None
-      x = inputs[0].detach()
+      x = value.detach()
       # Attention / FFN linears see [B, S, D] and packed varlen inputs; both
       # the reference GEMM and the statistics work on any leading shape.
       weight = ref_weight
