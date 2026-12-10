@@ -245,3 +245,48 @@ def test_adaln_residency_respects_parallelized_text_encoder(
     expected_applied.append(text_encoder)
   assert applied == expected_applied
   assert moved_to == ([device] if parallel_text_encoder else [])
+
+
+@pytest.mark.parametrize("overrides", [{"quantize": True}, {"parallel_type": "tp"}])
+def test_adaln_online_skips_adaln_proj_and_uses_module_to(monkeypatch, overrides):
+  """Quantized and TP `adaln_online` skip `adaln_proj` and move sibling subtrees via `.to()`."""
+  from cache_dit.offload import adaln_plan
+
+  transformer = _TinyAdalnTransformer()
+  pipe = _fake_modular_pipeline({"transformer": transformer})
+  pipe._internal_dict = argparse.Namespace(sample_sigmas=[1.0, 0.5, 0.0])
+  calls = []
+  for name in ("time_embedder", "adaln_proj"):
+    mod = getattr(transformer, name)
+    orig = mod.to
+    monkeypatch.setattr(mod,
+                        "to",
+                        lambda *a, _n=name, _o=orig, **k: calls.append(_n) or _o(*a, **k))
+  monkeypatch.setattr(offload_components, "get_rank_device", lambda: (0, torch.device("cpu")))
+  monkeypatch.setattr(adaln_plan, "install_adaln_plan_cache", lambda *a, **k: (1, 1))
+
+  assert offload_components.maybe_adaln_host_residency(
+    _offload_args(adaln_online=True, **overrides), pipe)
+  assert calls == ["time_embedder"]
+
+
+@pytest.mark.skipif(
+  not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+  reason="torchao fp8 _scaled_mm requires sm89+ CUDA",
+)
+def test_move_to_device_without_adaln_preserves_torchao_quantized_weights():
+  """Subtree `.to()` keeps TorchAO `Float8Tensor` runnable and leaves `adaln_proj` on CPU."""
+  pytest.importorskip("torchao")
+  from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, quantize_
+
+  torch.manual_seed(0)
+  module = _TinyAdalnTransformer()
+  module.proj = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+  quantize_(module.proj, Float8DynamicActivationFloat8WeightConfig())
+  offload_components._move_to_device_without_adaln(module, torch.device("cuda", 0))
+
+  assert module.adaln_proj.linear.weight.device.type == "cpu"
+  assert module.time_embedder.weight.device.type == module.proj.weight.device.type == "cuda"
+  assert type(module.proj.weight.data).__module__.startswith("torchao")
+  with torch.no_grad():
+    assert module.proj(torch.randn(4, 64, device="cuda:0", dtype=torch.bfloat16)).shape == (4, 64)
