@@ -1,0 +1,1060 @@
+"""Lifecycle tests for the cache-dit wiring: enable, release, re-enable and refresh.
+
+The cache lives partly on the pipeline class (`__call__`) and partly on instances (the context
+manager, the mocked transformer). These tests pin the ownership rules that keep sibling instances,
+downstream `CachedAdapter` subclasses and repeated enable/disable cycles from crashing, or from
+silently leaving the cache disabled.
+"""
+import functools
+from contextlib import ExitStack, contextmanager
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
+import torch
+from diffusers import FlowMatchEulerDiscreteScheduler
+
+import cache_dit
+from cache_dit import (
+  BlockAdapter,
+  DBCacheConfig,
+  ForwardPattern,
+  ResidualMotionCalibratorConfig,
+)
+from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+from cache_dit.caching.cache_contexts.context_manager import ContextManager
+from utils import (
+  RandPipeline,
+  RandPipelineOutput,
+  RandTransformer2DModel_Pattern_0_1_2,
+  RandTransformer2DModel_Pattern_3_4_5,
+)
+
+# With `max_warmup_steps=1` and identical inputs every step, step 0 computes (nothing to reuse
+# yet) and steps 1..3 are cached.
+CACHED_STEPS = [1, 2, 3]
+# A full step runs all four blocks; a cached step only runs the first one.
+FULL_STEP_CALLS = 4
+CACHED_STEP_CALLS = 1
+NUM_BLOCKS = 4
+STEPS = 4
+
+
+class _ScaleBlock(torch.nn.Module):
+  """Deterministic Pattern_0 block, so equal inputs give bit-equal outputs."""
+
+  def __init__(self, with_norm: bool = False):
+    super().__init__()
+    if with_norm:
+      # SoftCache reads its probe from the first block's `norm1`.
+      self.norm1 = torch.nn.Identity()
+
+  def forward(self, hidden_states, encoder_hidden_states, *args, **kwargs):
+    if hasattr(self, "norm1"):
+      hidden_states = self.norm1(hidden_states)
+    return hidden_states * 0.7, encoder_hidden_states * 0.7
+
+
+class _RampPipeline(RandPipeline):
+  """Pipeline whose transformer input grows by 10% every step.
+
+  Consecutive Fn residuals then differ by a relative 0.1..0.08, so a threshold of 0.05 never
+  caches while 0.3 does.
+  """
+
+  def __call__(
+    self,
+    hidden_states: torch.Tensor,
+    encoder_hidden_states: torch.Tensor = None,
+    num_inference_steps: int = STEPS,
+    return_dict: bool = True,
+  ):
+    noise_pred = None
+    for step in range(num_inference_steps):
+      scale = 1.0 + 0.1 * step
+      noise_pred = self.transformer(
+        hidden_states=hidden_states * scale,
+        encoder_hidden_states=encoder_hidden_states * scale,
+        return_dict=False,
+      )
+    return RandPipelineOutput(sample=noise_pred)
+
+
+class _InnerStack(torch.nn.Module):
+  """A block stack nested inside the module the pipeline exposes as `transformer`."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(torch.nn.Identity() for _ in range(NUM_BLOCKS))
+
+  def forward(self, hidden_states, *args, **kwargs):
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states, *args, **kwargs)
+    return hidden_states
+
+
+class _OuterModule(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.inner = _InnerStack()
+
+  def forward(self, hidden_states, **kwargs):
+    kwargs.pop("encoder_hidden_states", None)
+    kwargs.pop("return_dict", None)
+    return self.inner(hidden_states=hidden_states, **kwargs)
+
+
+class _NestedPipeline(RandPipeline):
+  """Pipeline whose cached transformer (`transformer.inner`) is not a canonical attribute."""
+
+  def __init__(self):
+    self.is_pattern_0_1_2 = False
+    self.transformer = _OuterModule()
+
+
+class _LegacyForkAdapter(CachedAdapter):
+  """Mirror of a downstream `create_context` override.
+
+  vllm-omni's Bagel adapter installs its own wrapper on the pipeline class and only records
+  `__class__._original_call`, with none of cache-dit's own bookkeeping, and returns the pipeline
+  itself when the pipeline is already cached.
+  """
+
+  @classmethod
+  def create_context(
+    cls,
+    block_adapter: BlockAdapter,
+    **context_kwargs,
+  ):
+    BlockAdapter.assert_normalized(block_adapter)
+
+    if BlockAdapter.is_cached(block_adapter.pipe):
+      return block_adapter.pipe
+
+    context_kwargs = cls.check_context_kwargs(block_adapter, **context_kwargs)
+    cache_config = context_kwargs["cache_config"]
+    context_manager = ContextManager(
+      name="legacy_fork",
+      cache_type=cache_config.cache_type,
+      persistent_context=False,
+    )
+    flatten_contexts, contexts_kwargs = cls.modify_context_params(block_adapter, **context_kwargs)
+
+    block_adapter.pipe._context_manager = context_manager
+
+    original_call = block_adapter.pipe.__class__.__call__
+
+    @functools.wraps(original_call)
+    def new_call(self, *args, **kwargs):
+      with ExitStack() as stack:
+        for context_name, context_kwargs in zip(flatten_contexts, contexts_kwargs):
+          stack.enter_context(
+            context_manager.enter_context(
+              context_manager.reset_context(context_name, **context_kwargs), ))
+        outputs = original_call(self, *args, **kwargs)
+        cls.apply_stats_hooks(block_adapter)
+        return outputs
+
+    block_adapter.pipe.__class__.__call__ = new_call
+    block_adapter.pipe.__class__._original_call = original_call
+    block_adapter.pipe.__class__._is_cached = True
+
+    cls.apply_params_hooks(block_adapter, contexts_kwargs)
+
+    return flatten_contexts, contexts_kwargs
+
+
+class _TupleEarlyReturnForkAdapter(_LegacyForkAdapter):
+  """Same as above, but early-returns the `(None, pipe)` shape cache-dit itself used to return."""
+
+  @classmethod
+  def create_context(cls, block_adapter: BlockAdapter, **context_kwargs):
+    if BlockAdapter.is_cached(block_adapter.pipe):
+      return None, block_adapter.pipe
+    return super().create_context(block_adapter, **context_kwargs)
+
+
+def _pipeline_cls(base=RandPipeline):
+  # cache-dit patches `pipe.__class__.__call__`: every test needs a class of its own.
+  return type("LifecyclePipeline", (base, ), {})
+
+
+def _blocks(**kwargs):
+  return torch.nn.ModuleList(_ScaleBlock(**kwargs) for _ in range(NUM_BLOCKS))
+
+
+def _small_pipe(pipeline_cls, **kwargs):
+  pipe = pipeline_cls(pattern=ForwardPattern.Pattern_0)
+  pipe.transformer.transformer_blocks = _blocks(**kwargs)
+  return pipe
+
+
+def _adapter(pipe) -> BlockAdapter:
+  return BlockAdapter(
+    pipe=pipe,
+    transformer=pipe.transformer,
+    blocks=pipe.transformer.transformer_blocks,
+    forward_pattern=ForwardPattern.Pattern_0,
+  )
+
+
+def _config(**overrides) -> DBCacheConfig:
+  values = dict(
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    residual_diff_threshold=0.05,
+    num_inference_steps=STEPS,
+  )
+  values.update(overrides)
+  return DBCacheConfig(**values)
+
+
+def _run(pipe, steps: int = STEPS) -> torch.Tensor:
+  torch.manual_seed(0)
+  with torch.no_grad():
+    output = pipe(
+      hidden_states=torch.ones(1, 4, 8),
+      encoder_hidden_states=torch.ones(1, 4, 8),
+      num_inference_steps=steps,
+    )
+  return output.sample
+
+
+def _forward_steps(transformer, steps: int = STEPS) -> None:
+  """Drive a transformer-only cache the way a sampling loop would."""
+
+  torch.manual_seed(0)
+  with torch.no_grad():
+    for _ in range(steps):
+      transformer(
+        hidden_states=torch.ones(1, 4, 8),
+        encoder_hidden_states=torch.ones(1, 4, 8),
+        return_dict=False,
+      )
+
+
+@contextmanager
+def _block_call_counter(transformer):
+  """Count real block forward calls; a full step runs every block, a cached step only Fn."""
+
+  calls = []
+  handles = [
+    block.register_forward_pre_hook(lambda module, args: calls.append(1))
+    for block in transformer.transformer_blocks
+  ]
+  try:
+    yield calls
+  finally:
+    for handle in handles:
+      handle.remove()
+
+
+def _expected_calls(cached_steps):
+  return FULL_STEP_CALLS * (STEPS - len(cached_steps)) + CACHED_STEP_CALLS * len(cached_steps)
+
+
+def _cached_steps(transformer) -> list:
+  return list(getattr(transformer, "_cached_steps", []))
+
+
+def _record_context_resets(manager) -> list:
+  """Record every context reset; one pipeline call resets once per installed wrapper."""
+
+  recorded = []
+  original_reset = manager.reset_context
+
+  def reset_context(*args, **kwargs):
+    recorded.append(args[0] if args else kwargs.get("name"))
+    return original_reset(*args, **kwargs)
+
+  manager.reset_context = reset_context
+  return recorded
+
+
+def _transformer(num_blocks: int = NUM_BLOCKS,
+                 pattern=ForwardPattern.Pattern_0) -> RandTransformer2DModel_Pattern_0_1_2:
+  transformer = RandTransformer2DModel_Pattern_0_1_2(num_blocks=num_blocks, pattern=pattern)
+  transformer.transformer_blocks = torch.nn.ModuleList(_ScaleBlock() for _ in range(num_blocks))
+  return transformer
+
+
+def _transformer_only(**config_overrides):
+  """A transformer-only adapter: its fake pipeline holds a persistent context manager."""
+
+  transformer = _transformer()
+  adapter = BlockAdapter(
+    transformer=transformer,
+    blocks=transformer.transformer_blocks,
+    forward_pattern=ForwardPattern.Pattern_0,
+  )
+  cache_dit.enable_cache(adapter, cache_config=_config(**config_overrides))
+  return adapter, transformer
+
+
+def _cache_dit_attributes(module) -> list:
+  """Every `_cache_dit*` attribute of `module`: anchors included, whatever they are named."""
+
+  return [name for name in vars(module) if name.startswith("_cache_dit")]
+
+
+def _assert_fully_released(pipeline_cls, original_call, *pipes):
+  assert pipeline_cls.__call__ is original_call
+  # Set-style on purpose: an anchor that is renamed or added later has to fail here as well,
+  # instead of slipping through a check for one particular name.
+  assert not _cache_dit_attributes(pipeline_cls)
+  assert "_original_call" not in pipeline_cls.__dict__
+  assert "_is_cached" not in pipeline_cls.__dict__
+  for pipe in pipes:
+    assert not _cache_dit_attributes(pipe)
+    assert not hasattr(pipe, "_context_manager")
+    assert not hasattr(pipe.transformer, "_is_cached")
+
+
+# R02: instance ownership of the class-level `__call__` patch.
+
+
+def test_sibling_release_keeps_the_other_instance_cached():
+  pipeline_cls = _pipeline_cls()
+  original_call = pipeline_cls.__call__
+  first = _small_pipe(pipeline_cls)
+  second = _small_pipe(pipeline_cls)
+  adapter_a = _adapter(first)
+  config = _config()
+  cache_dit.enable_cache(adapter_a, cache_config=config)
+  cache_dit.enable_cache(_adapter(second), cache_config=config)
+  manager_a = first._context_manager
+
+  cache_dit.disable_cache(second)
+  # Releasing the sibling must neither unlink this instance's wrapper nor clear the class flag.
+  assert BlockAdapter.is_cached(adapter_a)
+  resets = _record_context_resets(manager_a)
+  with _block_call_counter(first.transformer) as calls:
+    _run(first)
+  assert _cached_steps(first.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+  assert len(resets) == 1
+
+  # Enabling the still-cached instance again is a no-op: same manager, still one wrapper.
+  cache_dit.enable_cache(adapter_a, cache_config=config)
+  assert first._context_manager is manager_a
+  resets.clear()
+  with _block_call_counter(first.transformer) as calls:
+    _run(first)
+  assert _cached_steps(first.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+  assert len(resets) == 1
+
+  cache_dit.disable_cache(first)
+  _assert_fully_released(pipeline_cls, original_call, first, second)
+  with _block_call_counter(first.transformer) as calls:
+    uncached = _run(first)
+  assert len(calls) == _expected_calls([])
+  with _block_call_counter(second.transformer) as calls:
+    assert torch.equal(_run(second), uncached)
+  assert len(calls) == _expected_calls([])
+
+
+def test_sibling_release_in_reverse_order_restores_the_original_call():
+  pipeline_cls = _pipeline_cls()
+  original_call = pipeline_cls.__call__
+  first = _small_pipe(pipeline_cls)
+  second = _small_pipe(pipeline_cls)
+  adapter_a = _adapter(first)
+  adapter_b = _adapter(second)
+  config = _config()
+  cache_dit.enable_cache(adapter_a, cache_config=config)
+  cache_dit.enable_cache(adapter_b, cache_config=config)
+
+  cache_dit.disable_cache(first)
+  assert BlockAdapter.is_cached(adapter_b)
+  with _block_call_counter(second.transformer) as calls:
+    _run(second)
+  assert _cached_steps(second.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+
+  cache_dit.disable_cache(second)
+  _assert_fully_released(pipeline_cls, original_call, first, second)
+  with _block_call_counter(second.transformer) as calls:
+    uncached = _run(second)
+  assert len(calls) == _expected_calls([])
+  assert torch.equal(_run(first), uncached)
+
+
+def test_sibling_call_does_not_rebuild_the_other_instance_context():
+  pipeline_cls = _pipeline_cls()
+  first = _small_pipe(pipeline_cls)
+  second = _small_pipe(pipeline_cls)
+  cache_dit.enable_cache(_adapter(first), cache_config=_config())
+  cache_dit.enable_cache(_adapter(second), cache_config=_config())
+
+  with _block_call_counter(first.transformer) as calls:
+    _run(second)
+
+  # The sibling's wrapper must not run for another instance.
+  assert calls == []
+  assert first._context_manager._cached_context_manager == {}
+  assert not hasattr(first.transformer, "_cached_steps")
+  cache_dit.disable_cache(first)
+  cache_dit.disable_cache(second)
+
+
+def test_releasing_a_sibling_that_was_never_enabled_keeps_the_cache_installed():
+  pipeline_cls = _pipeline_cls()
+  original_call = pipeline_cls.__call__
+  first = _small_pipe(pipeline_cls)
+  adapter_a = _adapter(first)
+  cache_dit.enable_cache(adapter_a, cache_config=_config())
+
+  cache_dit.disable_cache(_small_pipe(pipeline_cls))
+
+  assert BlockAdapter.is_cached(adapter_a)
+  with _block_call_counter(first.transformer) as calls:
+    _run(first)
+  assert _cached_steps(first.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+
+  cache_dit.disable_cache(first)
+  _assert_fully_released(pipeline_cls, original_call, first)
+
+
+def test_repeated_release_of_one_instance_keeps_the_others_cached():
+  pipeline_cls = _pipeline_cls()
+  original_call = pipeline_cls.__call__
+  first, second, third = (_small_pipe(pipeline_cls) for _ in range(3))
+  config = _config()
+  for pipe in (first, second, third):
+    cache_dit.enable_cache(_adapter(pipe), cache_config=config)
+
+  cache_dit.disable_cache(second)
+  cache_dit.disable_cache(second)
+  # A released instance runs uncached while its siblings keep a wrapper on the very same class.
+  with _block_call_counter(second.transformer) as calls:
+    released = _run(second)
+  assert len(calls) == _expected_calls([])
+  assert not hasattr(second.transformer, "_cached_steps")
+
+  for pipe in (first, third):
+    with _block_call_counter(pipe.transformer) as calls:
+      _run(pipe)
+    assert _cached_steps(pipe.transformer) == CACHED_STEPS
+    assert len(calls) == _expected_calls(CACHED_STEPS)
+
+  for pipe in (third, first, second):
+    cache_dit.disable_cache(pipe)
+  _assert_fully_released(pipeline_cls, original_call, first, second, third)
+  with _block_call_counter(first.transformer) as calls:
+    uncached = _run(first)
+  assert len(calls) == _expected_calls([])
+  assert torch.equal(_run(third), uncached)
+  assert torch.equal(released, uncached)
+
+
+def test_releasing_a_sibling_lets_its_pipeline_be_collected():
+  import gc
+  import weakref
+
+  pipeline_cls = _pipeline_cls()
+  first = _small_pipe(pipeline_cls)
+  second = _small_pipe(pipeline_cls)
+  config = _config()
+  cache_dit.enable_cache(_adapter(first), cache_config=config)
+  cache_dit.enable_cache(_adapter(second), cache_config=config)
+  reference = weakref.ref(first)
+
+  cache_dit.disable_cache(first)
+  del first
+  gc.collect()
+
+  # The sibling's wrapper no longer calls through the released one, so nothing on the class
+  # holds the released pipeline (weights included) anymore.
+  assert reference() is None
+  with _block_call_counter(second.transformer) as calls:
+    _run(second)
+  assert _cached_steps(second.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+  cache_dit.disable_cache(second)
+
+
+def _cached_and_deferred_siblings(probe: bool):
+  """A cached instance and an auto-deferred one of one class; the deferred wrapper is on top."""
+
+  pipeline_cls = _pipeline_cls()
+  cached = _small_pipe(pipeline_cls)
+  deferred = _small_pipe(pipeline_cls)
+  cache_dit.enable_cache(_adapter(cached), cache_config=_config())
+  wrapper = pipeline_cls.__call__
+  cache_dit.enable_cache(deferred, cache_config=_config(), auto=True)
+  if probe:
+    _run(deferred)
+    assert _cached_steps(deferred.transformer) == CACHED_STEPS
+  return pipeline_cls, cached, deferred, wrapper
+
+
+def _assert_cached_instance_untouched(pipeline_cls, cached, deferred, wrapper):
+  # Releasing the deferred instance must neither unlink the cached instance's wrapper nor drop
+  # the class flags that instance still runs with.
+  assert pipeline_cls.__call__ is wrapper
+  with _block_call_counter(cached.transformer) as calls:
+    _run(cached)
+  assert _cached_steps(cached.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+  with _block_call_counter(deferred.transformer) as calls:
+    _run(deferred)
+  assert len(calls) == _expected_calls([])
+
+
+@pytest.mark.parametrize("probe", [False, True], ids=["before-probe", "after-probe"])
+def test_disabling_a_deferred_sibling_keeps_the_cached_instance_installed(probe):
+  # `_pipeline_cls` has no `__call__` of its own: the inherited one is what a release restores.
+  original_call = RandPipeline.__call__
+  pipeline_cls, cached, deferred, wrapper = _cached_and_deferred_siblings(probe)
+
+  cache_dit.disable_cache(deferred)
+
+  _assert_cached_instance_untouched(pipeline_cls, cached, deferred, wrapper)
+  cache_dit.disable_cache(cached)
+  _assert_fully_released(pipeline_cls, original_call, cached, deferred)
+
+
+def test_releasing_the_cached_sibling_first_still_ends_at_the_original_call():
+  pipeline_cls, cached, deferred, wrapper = _cached_and_deferred_siblings(probe=True)
+
+  cache_dit.disable_cache(cached)
+  assert pipeline_cls.__call__ is not wrapper
+  with _block_call_counter(deferred.transformer) as calls:
+    _run(deferred)
+  assert _cached_steps(deferred.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+
+  cache_dit.disable_cache(deferred)
+  assert pipeline_cls.__call__ is RandPipeline.__call__
+  assert not _cache_dit_attributes(pipeline_cls)
+  assert not _cache_dit_attributes(deferred)
+  for pipe in (cached, deferred):
+    with _block_call_counter(pipe.transformer) as calls:
+      _run(pipe)
+    assert len(calls) == _expected_calls([])
+
+
+def test_releasing_the_cached_sibling_before_the_deferred_one_ends_at_the_original_call():
+  original_call = RandPipeline.__call__
+  pipeline_cls, cached, deferred, wrapper = _cached_and_deferred_siblings(probe=True)
+
+  cache_dit.disable_cache(cached)
+
+  # The deferred instance keeps its own wrapper and keeps caching.
+  with _block_call_counter(deferred.transformer) as calls:
+    _run(deferred)
+  assert _cached_steps(deferred.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+
+  cache_dit.disable_cache(deferred)
+  # The deferred wrapper was installed above the cached instance's wrapper, so releasing it
+  # hands that wrapper back: released by now, it must not remain the class `__call__`.
+  assert pipeline_cls.__call__ is original_call
+  assert not _cache_dit_attributes(pipeline_cls)
+  for pipe in (cached, deferred):
+    with _block_call_counter(pipe.transformer) as calls:
+      _run(pipe)
+    assert len(calls) == _expected_calls([])
+
+
+def test_release_hooks_alone_settle_the_pipeline_class():
+  # Downstream frameworks call this entry point directly instead of `disable_cache`.
+  pipeline_cls = _pipeline_cls()
+  original_call = pipeline_cls.__call__
+  first = _small_pipe(pipeline_cls)
+  second = _small_pipe(pipeline_cls)
+  config = _config()
+  cache_dit.enable_cache(_adapter(first), cache_config=config)
+  cache_dit.enable_cache(_adapter(second), cache_config=config)
+
+  CachedAdapter.maybe_release_hooks(first)
+  CachedAdapter.maybe_release_hooks(second)
+
+  _assert_fully_released(pipeline_cls, original_call, first, second)
+
+
+# A lock rather than a red test: a lone legacy instance was released the same way before. The gate
+# that keeps a legacy release off a cached sibling's wrapper is exercised by
+# `test_releasing_a_sibling_that_was_never_enabled_keeps_the_cache_installed`.
+def test_downstream_legacy_wrapper_is_still_released():
+  pipeline_cls = _pipeline_cls()
+  original_call = pipeline_cls.__call__
+  pipe = _small_pipe(pipeline_cls)
+  _LegacyForkAdapter.cachify(_adapter(pipe), cache_config=_config())
+  _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+
+  cache_dit.disable_cache(pipe)
+
+  _assert_fully_released(pipeline_cls, original_call, pipe)
+  with _block_call_counter(pipe.transformer) as calls:
+    _run(pipe)
+  assert len(calls) == _expected_calls([])
+
+
+# R03: re-enabling after a partial release.
+
+
+def test_reenable_after_a_transformer_release_rewires_the_transformer():
+  pipeline_cls = _pipeline_cls()
+  pipe = _small_pipe(pipeline_cls)
+  adapter = _adapter(pipe)
+  config = _config()
+  cache_dit.enable_cache(adapter, cache_config=config)
+  first = _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+
+  cache_dit.disable_cache(pipe.transformer)
+  cache_dit.enable_cache(adapter, cache_config=config)
+
+  second = _run(pipe)
+  assert torch.equal(second, first)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+  cache_dit.disable_cache(pipe)
+
+
+def test_reenable_rewires_only_the_released_transformer():
+  transformer_a = _transformer()
+  transformer_b = _transformer()
+  adapter = BlockAdapter(
+    transformer=[transformer_a, transformer_b],
+    blocks=[transformer_a.transformer_blocks, transformer_b.transformer_blocks],
+    forward_pattern=[ForwardPattern.Pattern_0, ForwardPattern.Pattern_0],
+  )
+  config = _config()
+  cache_dit.enable_cache(adapter, cache_config=config)
+  wired_a, wired_b = transformer_a.forward, transformer_b.forward
+  _forward_steps(transformer_a)
+  _forward_steps(transformer_b)
+  assert _cached_steps(transformer_a) == CACHED_STEPS
+  assert _cached_steps(transformer_b) == CACHED_STEPS
+
+  cache_dit.disable_cache(transformer_b)
+  cache_dit.enable_cache(adapter, cache_config=config)
+
+  # Only the released transformer is wired again; the live one keeps the forward it runs.
+  assert transformer_a.forward is wired_a
+  assert transformer_b.forward is not wired_b
+  assert BlockAdapter.is_cached(transformer_a)
+  assert BlockAdapter.is_cached(transformer_b)
+  _forward_steps(transformer_a)
+  _forward_steps(transformer_b)
+  assert _cached_steps(transformer_a) == CACHED_STEPS
+  assert _cached_steps(transformer_b) == CACHED_STEPS
+  cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("fork", [_LegacyForkAdapter, _TupleEarlyReturnForkAdapter])
+def test_legacy_fork_early_return_shapes_are_tolerated_on_reenable(fork):
+  pipeline_cls = _pipeline_cls()
+  pipe = _small_pipe(pipeline_cls)
+  adapter = _adapter(pipe)
+  config = _config()
+  fork.cachify(adapter, cache_config=config)
+  _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+
+  cache_dit.disable_cache(pipe.transformer)
+  fork.cachify(adapter, cache_config=config)
+
+  with _block_call_counter(pipe.transformer) as calls:
+    _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+  cache_dit.disable_cache(pipe)
+
+
+PROVIDER_CONFIGS = {
+  "seacache":
+  dict(
+    max_warmup_steps=0,
+    enable_seacache=True,
+    seacache_feature_shape=(2, 2),
+    seacache_ab_schedule=((0.9, 0.1), (0.8, 0.2), (0.7, 0.3), (0.6, 0.4)),
+  ),
+  "residual_motion":
+  dict(calibrator_config=ResidualMotionCalibratorConfig()),
+  "softcache":
+  dict(
+    enable_seacache=True,
+    seacache_feature_shape=(2, 2),
+    enable_softcache=True,
+  ),
+}
+PROVIDER_UNBOUND = {
+  "seacache": lambda manager: manager._seacache_transformers == [],
+  "residual_motion": lambda manager: manager._residual_motion_scheduler is None,
+  "softcache": lambda manager: manager._softcache_pipe is None,
+}
+# SeaCache and Residual Motion reuse steps on this fixture. SoftCache's jump rule never fires for
+# it, so its sub-cases pin the wiring only; the hits are covered by `test_softcache.py`.
+PROVIDER_CACHES = {"seacache": True, "residual_motion": True, "softcache": False}
+
+
+def _provider_case(provider):
+  """A pipeline for `provider`, with the keyword arguments its enable call needs."""
+
+  pipe = _small_pipe(_pipeline_cls(), with_norm=(provider == "softcache"))
+  kwargs = {}
+  if provider == "softcache":
+    # SoftCache reads the scheduler off the pipeline. diffusers refuses a plain attribute on
+    # a pipeline without a registered config, hence the direct assignment.
+    object.__setattr__(pipe, "scheduler",
+                       FlowMatchEulerDiscreteScheduler(use_dynamic_shifting=True))
+  if provider == "residual_motion":
+    # A bare sigma holder: `calibrator_sigma` reads index 0 off it.
+    kwargs["residual_motion_scheduler"] = SimpleNamespace(
+      step_index=None,
+      begin_index=0,
+      sigmas=torch.linspace(1.0, 0.0, STEPS + 1),
+    )
+  return pipe, _adapter(pipe), kwargs
+
+
+def _enable_with_provider(adapter, provider, **kwargs):
+  config_overrides = dict(PROVIDER_CONFIGS[provider])
+  calibrator_config = config_overrides.pop("calibrator_config", None)
+  cache_dit.enable_cache(
+    adapter,
+    cache_config=_config(**config_overrides),
+    calibrator_config=calibrator_config,
+    **kwargs,
+  )
+
+
+def _softcache_probe_is_installed(pipe) -> bool:
+  return (pipe._context_manager._softcache_probe_module
+          is pipe.transformer.transformer_blocks[0].norm1)
+
+
+@pytest.mark.parametrize("provider", list(PROVIDER_CONFIGS))
+def test_partial_rewire_rebinds_the_context_providers(provider):
+  pipe, adapter, scheduler_kwargs = _provider_case(provider)
+  unbound = PROVIDER_UNBOUND[provider]
+  _enable_with_provider(adapter, provider, **scheduler_kwargs)
+  first = _run(pipe)
+  first_steps = _cached_steps(pipe.transformer)
+  manager = pipe._context_manager
+  assert not unbound(manager)
+  assert bool(first_steps) is PROVIDER_CACHES[provider]
+
+  # Releasing the transformer clears the manager's contexts together with these bindings.
+  cache_dit.disable_cache(pipe.transformer)
+  assert unbound(manager)
+
+  _enable_with_provider(adapter, provider, **scheduler_kwargs)
+  assert pipe._context_manager is manager
+  assert not unbound(manager)
+  if provider == "softcache":
+    assert _softcache_probe_is_installed(pipe)
+  assert torch.equal(_run(pipe), first)
+  assert _cached_steps(pipe.transformer) == first_steps
+  cache_dit.disable_cache(pipe)
+
+
+@pytest.mark.parametrize("provider", list(PROVIDER_CONFIGS))
+def test_partial_rewire_binds_the_providers_of_the_configuration_that_runs(provider):
+  pipe, adapter, scheduler_kwargs = _provider_case(provider)
+  unbound = PROVIDER_UNBOUND[provider]
+  _enable_with_provider(adapter, provider, **scheduler_kwargs)
+  first = _run(pipe)
+  first_steps = _cached_steps(pipe.transformer)
+  manager = pipe._context_manager
+  cache_dit.disable_cache(pipe.transformer)
+  assert unbound(manager)
+
+  # The configuration passed now is not the one that runs, so it must not decide either whether
+  # the providers are bound again. The scheduler is an argument of the enable call rather than
+  # part of that configuration, so it is passed again.
+  cache_dit.enable_cache(adapter, cache_config=_config(), **scheduler_kwargs)
+
+  assert pipe._context_manager is manager
+  assert not unbound(manager)
+  if provider == "softcache":
+    assert _softcache_probe_is_installed(pipe)
+  assert torch.equal(_run(pipe), first)
+  assert _cached_steps(pipe.transformer) == first_steps
+  cache_dit.disable_cache(pipe)
+
+
+def test_partial_rewire_keeps_the_configuration_that_actually_runs():
+  pipeline_cls = _pipeline_cls(_RampPipeline)
+  # Positive control for the empty results below: the looser threshold does cache on this pipeline.
+  control = _small_pipe(pipeline_cls)
+  cache_dit.enable_cache(_adapter(control), cache_config=_config(residual_diff_threshold=0.3))
+  _run(control)
+  assert _cached_steps(control.transformer) == CACHED_STEPS
+  cache_dit.disable_cache(control)
+
+  pipe = _small_pipe(pipeline_cls)
+  adapter = _adapter(pipe)
+  cache_dit.enable_cache(adapter, cache_config=_config(residual_diff_threshold=0.05))
+  _run(pipe)
+  assert _cached_steps(pipe.transformer) == []
+
+  cache_dit.disable_cache(pipe.transformer)
+  # A non-persistent pipeline resets its contexts from the wrapper it was installed with, so
+  # this looser threshold must not take effect, and the summary must not claim it did.
+  cache_dit.enable_cache(adapter, cache_config=_config(residual_diff_threshold=0.3))
+  _run(pipe)
+
+  assert _cached_steps(pipe.transformer) == []
+  stats = cache_dit.summary(pipe.transformer, logging=False)[0]
+  assert stats.cache_options["cache_config"].residual_diff_threshold == 0.05
+  cache_dit.disable_cache(pipe)
+
+
+def _reported_threshold(transformer) -> float:
+  return cache_dit.summary(transformer,
+                           logging=False)[0].cache_options["cache_config"].residual_diff_threshold
+
+
+def test_transformer_only_reenable_through_another_adapter_is_a_no_op():
+  transformer = _transformer()
+  first_adapter = BlockAdapter(
+    transformer=transformer,
+    blocks=transformer.transformer_blocks,
+    forward_pattern=ForwardPattern.Pattern_0,
+  )
+  cache_dit.enable_cache(first_adapter, cache_config=_config())
+  _forward_steps(transformer)
+  first_steps = _cached_steps(transformer)
+  manager = transformer._context_manager
+
+  # Every transformer-only adapter gets a placeholder pipeline of its own. A second one must
+  # neither build a manager nor relabel a transformer that keeps running the first configuration.
+  second_adapter = BlockAdapter(
+    transformer=transformer,
+    blocks=transformer.transformer_blocks,
+    forward_pattern=ForwardPattern.Pattern_0,
+  )
+  cache_dit.enable_cache(second_adapter, cache_config=_config(residual_diff_threshold=0.3))
+
+  assert transformer._context_manager is manager
+  assert not hasattr(second_adapter.pipe, "_context_manager")
+  assert _reported_threshold(transformer) == pytest.approx(0.05)
+  _forward_steps(transformer)
+  assert _cached_steps(transformer) == first_steps
+  cache_dit.disable_cache(first_adapter)
+
+
+def test_an_adapter_leaves_the_parameters_of_a_transformer_it_does_not_rewire():
+  shared, added = _transformer(), _transformer()
+  cache_dit.enable_cache(
+    BlockAdapter(
+      transformer=shared,
+      blocks=shared.transformer_blocks,
+      forward_pattern=ForwardPattern.Pattern_0,
+    ),
+    cache_config=_config(residual_diff_threshold=0.05),
+  )
+  # A wider adapter reaches the transformer that is already wired and a new one.
+  wider = BlockAdapter(
+    transformer=[shared, added],
+    blocks=[shared.transformer_blocks, added.transformer_blocks],
+    forward_pattern=[ForwardPattern.Pattern_0, ForwardPattern.Pattern_0],
+  )
+  cache_dit.enable_cache(wider, cache_config=_config(residual_diff_threshold=0.3))
+
+  # The first transformer stays on its own manager, so it also keeps the parameters reported
+  # for it; the new one runs the new configuration.
+  assert _reported_threshold(shared) == pytest.approx(0.05)
+  assert _reported_threshold(added) == pytest.approx(0.3)
+  for transformer in (shared, added):
+    _forward_steps(transformer)
+    assert _cached_steps(transformer) == CACHED_STEPS
+  cache_dit.disable_cache(wider)
+  cache_dit.disable_cache(shared)
+
+
+# R04: the transformer-only entry point returns the transformer it was given.
+
+
+def test_transformer_only_enable_cache_returns_the_transformer():
+  # The class name has to hit a family the adapter registry knows: `enable_cache` looks the
+  # adapter up by name and rejects anything else, which would fail for a reason unrelated to R04.
+  transformer_cls = type("DiTTransformer2DModel", (RandTransformer2DModel_Pattern_3_4_5, ), {})
+  transformer = transformer_cls(num_blocks=NUM_BLOCKS, pattern=ForwardPattern.Pattern_3)
+  returned = cache_dit.enable_cache(transformer, cache_config=_config())
+  assert returned is transformer
+  cache_dit.disable_cache(transformer)
+
+
+def test_enable_cache_returns_the_adapter_it_was_given():
+  adapter = _adapter(_small_pipe(_pipeline_cls()))
+  assert cache_dit.enable_cache(adapter, cache_config=_config()) is adapter
+  cache_dit.disable_cache(adapter)
+
+
+def test_enable_cache_returns_the_pipeline_it_was_given():
+  # A lock: the pipeline entry point always handed the pipeline back.
+  pipe = _small_pipe(_pipeline_cls())
+  returned = cache_dit.enable_cache(pipe, cache_config=_config(), auto=True)
+
+  assert returned is pipe
+  cache_dit.disable_cache(pipe)
+
+
+# R11: `refresh_context` is transactional and keeps the current context in sync.
+
+
+def test_failed_refresh_merge_keeps_the_old_context_registered():
+  adapter, transformer = _transformer_only()
+  _forward_steps(transformer)
+  manager = transformer._context_manager
+  name = transformer._context_names[0]
+  old_context = manager.get_context(name)
+
+  # The exception type is the implementation's choice; the message names what was rejected.
+  with pytest.raises((AssertionError, TypeError, ValueError), match="cache_config must be"):
+    cache_dit.refresh_context(transformer, cache_config="not a config")
+
+  assert manager.get_context(name) is old_context
+  assert list(manager._cached_context_manager) == [name]
+  _forward_steps(transformer)
+  assert _cached_steps(transformer) == CACHED_STEPS
+  cache_dit.disable_cache(adapter)
+
+
+def test_failed_refresh_construction_keeps_the_old_context_registered():
+  adapter, transformer = _transformer_only()
+  _forward_steps(transformer)
+  manager = transformer._context_manager
+  name = transformer._context_names[0]
+  old_context = manager.get_context(name)
+  invalid = _config(
+    enable_separate_cfg=True,
+    cfg_diff_compute_separate=True,
+    cfg_compute_first=True,
+  )
+
+  with pytest.raises((AssertionError, TypeError, ValueError),
+                     match="cfg_compute_first must set as False"):
+    cache_dit.refresh_context(transformer, cache_config=invalid)
+
+  assert manager.get_context(name) is old_context
+  assert old_context.get_residual_diff_threshold() == pytest.approx(0.05)
+  _forward_steps(transformer)
+  assert _cached_steps(transformer) == CACHED_STEPS
+  cache_dit.disable_cache(adapter)
+
+
+def test_refresh_switches_the_current_context_to_the_new_one():
+  adapter, transformer = _transformer_only()
+  _forward_steps(transformer)
+  manager = transformer._context_manager
+  old_context = manager.get_context()
+
+  cache_dit.refresh_context(
+    transformer,
+    cache_config=_config(residual_diff_threshold=0.3),
+    verbose=False,
+  )
+
+  new_context = manager.get_context()
+  assert new_context is not old_context
+  assert new_context.get_residual_diff_threshold() == pytest.approx(0.3)
+  assert manager.current_context is new_context
+  assert all(context is not old_context for context in manager._cached_context_manager.values())
+  cache_dit.disable_cache(adapter)
+
+
+def test_implicit_refresh_uses_the_last_explicit_refresh():
+  adapter, transformer = _transformer_only()
+  _forward_steps(transformer)
+  manager = transformer._context_manager
+  name = transformer._context_names[0]
+  for threshold in (0.2, 0.3):
+    cache_dit.refresh_context(
+      transformer,
+      cache_config=_config(residual_diff_threshold=threshold),
+      verbose=False,
+    )
+  refreshed = manager.get_context(name)
+  assert refreshed.cache_config.residual_diff_threshold == pytest.approx(0.3)
+
+  # Two more forwards than `num_inference_steps`: `set_context` rebuilds the context itself.
+  _forward_steps(transformer, steps=STEPS + 2)
+
+  assert manager.get_context(name) is not refreshed
+  assert manager.get_context(name).cache_config.residual_diff_threshold == pytest.approx(0.3)
+  cache_dit.disable_cache(adapter)
+
+
+def test_incremental_refresh_only_changes_the_given_fields():
+  adapter, transformer = _transformer_only()
+  _forward_steps(transformer)
+  manager = transformer._context_manager
+  name = transformer._context_names[0]
+
+  cache_dit.refresh_context(transformer, num_inference_steps=2, verbose=False)
+
+  config = manager.get_context(name).cache_config
+  assert config.num_inference_steps == 2
+  assert config.residual_diff_threshold == pytest.approx(0.05)
+  assert config.Fn_compute_blocks == 1
+  cache_dit.disable_cache(adapter)
+
+
+def test_persistent_rewire_points_the_manager_at_the_rebuilt_context():
+  adapter, transformer = _transformer_only()
+  _forward_steps(transformer)
+  manager = transformer._context_manager
+  name = transformer._context_names[0]
+
+  cache_dit.disable_cache(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_config())
+
+  # The release cleared the context the manager held as current; `get_context()` must not hand
+  # out that dead object until a forward happens to rebind it.
+  assert manager.get_context() is manager.get_context(name)
+  _forward_steps(transformer)
+  assert _cached_steps(transformer) == CACHED_STEPS
+  cache_dit.disable_cache(adapter)
+
+
+# R13: `disable_cache(pipe)` must reach transformers the canonical attribute walk misses.
+
+
+def test_disable_through_the_pipeline_releases_a_nested_transformer():
+  pipe = _pipeline_cls(_NestedPipeline)()
+  inner = pipe.transformer.inner
+  adapter = BlockAdapter(
+    pipe=pipe,
+    transformer=inner,
+    blocks=inner.transformer_blocks,
+    forward_pattern=ForwardPattern.Pattern_3,
+  )
+  config = _config(Fn_compute_blocks=1,
+                   max_warmup_steps=0,
+                   residual_diff_threshold=1.0,
+                   num_inference_steps=2)
+
+  cache_dit.enable_cache(adapter, cache_config=config)
+  _run(pipe, steps=2)
+  assert _cached_steps(inner) == [1]
+
+  with mock.patch(
+      "cache_dit.quantization.remove_quantization_stats",
+      wraps=cache_dit.quantization.remove_quantization_stats,
+  ) as quantized, mock.patch(
+      "cache_dit.distributed.remove_parallelism_stats",
+      wraps=cache_dit.distributed.remove_parallelism_stats,
+  ) as parallelized:
+    cache_dit.disable_cache(pipe)
+
+  for attr in ("_is_cached", "_original_forward", "_context_manager", "_context_names",
+               "_forward_pattern", "_context_kwargs", "_cached_steps", "_residual_diffs"):
+    assert not hasattr(inner, attr), attr
+  assert any(call.args[0] is inner for call in quantized.call_args_list)
+  assert any(call.args[0] is inner for call in parallelized.call_args_list)
+  assert "_cache_dit_cached_transformers" not in vars(pipe)
+
+  cache_dit.enable_cache(adapter, cache_config=config)
+  _run(pipe, steps=2)
+  assert _cached_steps(inner) == [1]
+  cache_dit.disable_cache(pipe)

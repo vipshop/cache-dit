@@ -225,23 +225,24 @@ import cache_dit
 from cache_dit import DBCacheConfig
 from diffusers import DiffusionPipeline
 
-# Init cache context with num_inference_steps=None (default)
+# Init cache context with num_inference_steps=None (default).
+# Transformer-only: `enable_cache` returns the transformer it was given; the pipeline is not wrapped.
 pipe = DiffusionPipeline.from_pretrained("Qwen/Qwen-Image")
-pipe = cache_dit.enable_cache(pipe.transformer, cache_config=DBCacheConfig(num_inference_steps=None))
+transformer = cache_dit.enable_cache(pipe.transformer, cache_config=DBCacheConfig(num_inference_steps=None))
 
 # Assume num_inference_steps is 28, and we want to refresh the context
-cache_dit.refresh_context(pipe.transformer, num_inference_steps=28, verbose=True)
+cache_dit.refresh_context(transformer, num_inference_steps=28, verbose=True)
 output = pipe(...) # Just call the pipe as normal.
-stats = cache_dit.summary(pipe.transformer) # Then, get the summary
+stats = cache_dit.summary(transformer) # Then, get the summary
 
 # Update the cache context with new num_inference_steps=50.
-cache_dit.refresh_context(pipe.transformer, num_inference_steps=50, verbose=True)
+cache_dit.refresh_context(transformer, num_inference_steps=50, verbose=True)
 output = pipe(...) # Just call the pipe as normal.
-stats = cache_dit.summary(pipe.transformer) # Then, get the summary
+stats = cache_dit.summary(transformer) # Then, get the summary
 
 # Update the cache context with new cache_config.
 cache_dit.refresh_context(
-  pipe.transformer,
+  transformer,
   cache_config=DBCacheConfig(
     residual_diff_threshold=0.1,
     max_warmup_steps=10,
@@ -254,7 +255,7 @@ cache_dit.refresh_context(
   verbose=True,
 )
 output = pipe(...) # Just call the pipe as normal.
-stats = cache_dit.summary(pipe.transformer) # Then, get the summary
+stats = cache_dit.summary(transformer) # Then, get the summary
 ```
 
 ## How to use ParamsModifier
@@ -328,6 +329,8 @@ import cache_dit
 # Disable all acceleration and run the original pipe.
 cache_dit.disable_cache(pipe_or_adapter)
 ```
+
+The hooks are tracked per instance: instances of one pipeline class are enabled and disabled independently, and `disable_cache` only touches what it is given. Calling `enable_cache` again on a pipeline that is already cached changes nothing; the cache keeps running the configuration it was enabled with, so call `disable_cache` first to apply another one.
 
 ## DBCache: Dual Block Cache  
 
