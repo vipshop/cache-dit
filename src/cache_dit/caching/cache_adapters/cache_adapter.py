@@ -325,6 +325,31 @@ class CachedAdapter:
       and getattr(transformer, "_context_manager", None) is not None
       for transformer in transformers)
 
+  @staticmethod
+  def _adopt_context_names(block_adapter: BlockAdapter, flatten_contexts: List[str]) -> None:
+    """Point an adapter that wires transformers again at the contexts the pipeline keeps.
+
+    A context is named after the identity of its block list, and every adapter built for a pipeline
+    (each `enable_cache(pipe)` call) carries a new block list, hence new names. The wrapper of an
+    already cached pipeline enters the contexts it was installed with, so blocks wired under other
+    names would find no context and skip the cache on every step.
+
+    :param block_adapter: Normalized adapter about to wire transformers of a cached pipeline.
+    :param flatten_contexts: Context names the installed wrapper enters.
+    :raises ValueError: When the adapter has other block groups than the wrapper enters.
+    """
+
+    names = BlockAdapter.flatten(block_adapter.unique_blocks_name)
+    if len(names) != len(flatten_contexts):
+      raise ValueError(
+        f"The adapter has {len(names)} block group(s) where the pipeline was enabled with "
+        f"{len(flatten_contexts)}, which the cache context it keeps cannot serve. Release the "
+        "pipeline with `disable_cache(pipe)` before enabling it again with other block groups.")
+    kept = iter(flatten_contexts)
+    for groups in block_adapter.unique_blocks_name:
+      for j, _ in enumerate(groups):
+        groups[j] = next(kept)
+
   @classmethod
   def check_context_kwargs(
     cls,
@@ -410,6 +435,7 @@ class CachedAdapter:
     if keeps_first_config:
       flatten_contexts, contexts_kwargs = copy.deepcopy(
         pipe._cache_dit_call_wrapper._cache_dit_contexts)
+      cls._adopt_context_names(block_adapter, flatten_contexts)
       cache_config = contexts_kwargs[0]["cache_config"]
       # The provider schedulers are bound at enable time and are not part of the stored
       # configuration, so one passed explicitly by this call still names the one to bind.

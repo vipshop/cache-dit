@@ -199,6 +199,22 @@ def _adapter(pipe) -> BlockAdapter:
   )
 
 
+def _fresh_adapter(pipe) -> BlockAdapter:
+  """What `enable_cache(pipe)` gets from the registry: a new adapter with a new block list.
+
+  A registered adapter builds its block list on every call (FLUX concatenates its two stacks), and
+  the context names are derived from the identity of that list.
+  """
+
+  return BlockAdapter(
+    pipe=pipe,
+    transformer=pipe.transformer,
+    blocks=torch.nn.ModuleList(pipe.transformer.transformer_blocks),
+    blocks_name="transformer_blocks",
+    forward_pattern=ForwardPattern.Pattern_0,
+  )
+
+
 def _config(**overrides) -> DBCacheConfig:
   values = dict(
     Fn_compute_blocks=1,
@@ -614,6 +630,57 @@ def test_reenable_after_a_transformer_release_rewires_the_transformer():
   second = _run(pipe)
   assert torch.equal(second, first)
   assert _cached_steps(pipe.transformer) == CACHED_STEPS
+  cache_dit.disable_cache(pipe)
+
+
+def test_reenable_through_a_fresh_adapter_after_a_transformer_release():
+  """`enable_cache(pipe)` builds a new adapter on every call, and so new context names.
+
+  The wrapper the pipeline keeps enters the contexts it was installed with, so the blocks wired
+  again have to point at those names; with their own they would find no context and, step after
+  step, silently skip the cache.
+  """
+
+  pipeline_cls = _pipeline_cls()
+  pipe = _small_pipe(pipeline_cls)
+  cache_dit.enable_cache(_fresh_adapter(pipe), cache_config=_config())
+  first = _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+
+  cache_dit.disable_cache(pipe.transformer)
+  cache_dit.enable_cache(_fresh_adapter(pipe), cache_config=_config())
+
+  with _block_call_counter(pipe.transformer) as calls:
+    second = _run(pipe)
+  assert torch.equal(second, first)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+  cache_dit.disable_cache(pipe)
+
+
+def test_reenable_with_other_block_groups_is_refused_after_a_transformer_release():
+  """The kept wrapper only enters the block groups it was installed with."""
+
+  pipeline_cls = _pipeline_cls()
+  pipe = _small_pipe(pipeline_cls)
+  cache_dit.enable_cache(_adapter(pipe), cache_config=_config())
+  _run(pipe)
+  cache_dit.disable_cache(pipe.transformer)
+  other = BlockAdapter(
+    pipe=pipe,
+    transformer=[pipe.transformer, _transformer()],
+    blocks=[pipe.transformer.transformer_blocks, _blocks()],
+    blocks_name=["transformer_blocks", "transformer_blocks"],
+    forward_pattern=[ForwardPattern.Pattern_0, ForwardPattern.Pattern_0],
+  )
+
+  with pytest.raises(ValueError, match="disable_cache"):
+    cache_dit.enable_cache(other, cache_config=_config())
+
+  # Nothing was wired for the refused call: the pipeline still runs, uncached.
+  with _block_call_counter(pipe.transformer) as calls:
+    _run(pipe)
+  assert len(calls) == _expected_calls([])
   cache_dit.disable_cache(pipe)
 
 
