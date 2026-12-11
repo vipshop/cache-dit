@@ -1,5 +1,6 @@
 """CPU regression tests for the MindIE-SD W8A8 integration boundary."""
 
+import json
 import sys
 from argparse import Namespace
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ import pytest
 import torch
 from torch import nn
 
-from cache_dit import QuantizeConfig, quantize
+from cache_dit import QuantizationObserverConfig, QuantizeConfig, quantize
 from cache_dit.cli import generate
 from cache_dit.cli.quantize import _resolve_cli_quantization, build_quantize_config
 from cache_dit.config_specs import parse_quantize_params
@@ -144,6 +145,9 @@ class FakeQuantLinear(nn.Module):
     super().__init__()
     self.register_buffer("weight", linear.weight.detach().to(torch.int8))
 
+  def forward(self, x):
+    return nn.functional.linear(x, self.weight.to(x.dtype))
+
 
 def test_dispatch_preserves_regional_and_exclusion_semantics(monkeypatch):
   model = Transformer().eval()
@@ -170,6 +174,72 @@ def test_dispatch_preserves_regional_and_exclusion_semantics(monkeypatch):
   for name in ("block.modulation", "block.extra", "block.float_proj", "block.shared", "head"):
     assert model.get_submodule(name) is before[name]
   assert model.block.alias is model.block.shared
+
+
+@pytest.mark.parametrize("keyword_call", [False, True])
+def test_dispatch_observes_only_selected_int8_replacements(monkeypatch, tmp_path, keyword_call):
+  model = Transformer().eval()
+  original = model.block.proj
+  with torch.no_grad():
+    original.weight.fill_(0.25)
+    original.bias.fill_(0.5)
+  x = torch.ones(2, 3, 8, dtype=torch.bfloat16)
+  expected = original(x)
+
+  def convert(module, **kwargs):
+    module.block.proj = FakeQuantLinear(module.block.proj)
+    module.block.extra = FakeQuantLinear(module.block.extra)
+    return module
+
+  monkeypatch.setattr(
+    mindiesd, "require_mindiesd_runtime", lambda:
+    (torch.device("cpu"), convert, SimpleNamespace, "W8A8_DYNAMIC", "W16A16"))
+  capture = mindiesd.QuantizeObserver.capture_references
+  captured_names = []
+
+  def capture_names(observer, *args, **kwargs):
+    references = capture(observer, *args, **kwargs)
+    captured_names.extend(references)
+    return references
+
+  monkeypatch.setattr(mindiesd.QuantizeObserver, "capture_references", capture_names)
+  output = tmp_path / "observer.json"
+  config = _config(
+    exclude_layers=["modulation"],
+    observer=QuantizationObserverConfig(enabled=True,
+                                        layer_name_patterns=[r"proj$", r"modulation"],
+                                        json_path=str(output)),
+  )
+  quantize(model, config)
+
+  assert captured_names == ["block.proj"]
+  model.block.modulation(x)
+  model.block.extra(x)
+  assert not output.exists()
+  actual = model.block.proj(x=x) if keyword_call else model.block.proj(x)
+  rows = json.loads(output.read_text())
+  assert [row["name"] for row in rows] == ["block.proj"]
+  assert rows[0]["n"] == expected.numel()
+  assert rows[0]["rel_err"] == pytest.approx(
+    ((actual - expected).float().norm() / expected.float().norm()).item())
+  assert rows[0]["w_rel_err"] is None
+
+
+@pytest.mark.parametrize("observer", [None, QuantizationObserverConfig()])
+def test_disabled_observer_does_not_capture_references(monkeypatch, observer):
+  model = Transformer()
+  build_observer = Mock(side_effect=AssertionError("disabled observer was created"))
+  monkeypatch.setattr(mindiesd, "QuantizeObserver", build_observer)
+
+  def convert(module, **kwargs):
+    module.block.proj = FakeQuantLinear(module.block.proj)
+    return module
+
+  monkeypatch.setattr(
+    mindiesd, "require_mindiesd_runtime", lambda:
+    (torch.device("cpu"), convert, SimpleNamespace, "W8A8_DYNAMIC", "W16A16"))
+  quantize(model, _config(exclude_layers=["modulation", "extra"], observer=observer))
+  build_observer.assert_not_called()
 
 
 @pytest.mark.parametrize(("failure", "error"), [

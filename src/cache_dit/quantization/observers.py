@@ -1,11 +1,8 @@
 r"""Opt-in per-layer accuracy observers for quantization analysis.
 
 The observers answer one question: *which* linear layers does a quantization
-type hurt? They work for both quantization backends: TorchAO float8 (the weight
-becomes a ``Float8Tensor``) and cache-dit's SVDQuant W4A4 runtime layer (the
-module becomes ``SVDQW4A4Linear`` with packed 4-bit weights). For every
-quantized linear they keep the pre-quantization bf16 weight and, on each
-forward, recompute the same GEMM in bf16 to get a reference output.
+type hurt? For each observed quantized linear they keep the pre-quantization
+bf16 weight and recompute the same GEMM in bf16 on each forward pass.
 The statistics accumulated per layer are:
 
 - ``rel_err``: ``||y_q - y_ref|| / ||y_ref||`` over all observed tokens,
@@ -15,8 +12,8 @@ The statistics accumulated per layer are:
   badly a per-token fp8 scale rounds the bulk of the row,
 - ``w_rel_err``: relative L2 error of the *weight* alone
   (``||dequant(quant(W))||`` vs the original ``W``), measured once. Only
-  available for backends that expose a dense weight; SVDQuant keeps its
-  weights packed, so the field is ``null`` there.
+  available when the runtime layer exposes a dequantized weight or a compatible
+  weight representation. The field is ``null`` for MindIE-SD W8A8.
 
 **Disabled by default.** The only switch is
 :attr:`cache_dit.QuantizeConfig.observer`; it is ``None`` unless the caller
@@ -53,6 +50,7 @@ import dataclasses
 import json
 import os
 import re
+from collections.abc import Collection, Mapping
 from typing import Dict, List, Optional
 
 import torch
@@ -184,15 +182,19 @@ class QuantizeObserver:
     self._sentinel = ""
     self._steps = 0
     self._dumped = False
-    if self.enabled:
-      _INSTANCES.append(self)
 
   # -- capture ---------------------------------------------------------------
 
-  def capture_references(self, model: torch.nn.Module) -> dict:
-    """Snapshot bf16 weights of every linear layer before quantization.
+  def capture_references(
+    self,
+    model: torch.nn.Module,
+    *,
+    layer_names: Optional[Collection[str]] = None,
+  ) -> dict:
+    """Snapshot bf16 weights of selected linear layers before quantization.
 
     :param model: Module about to be quantized in place.
+    :param layer_names: Optional names selected by the quantization backend.
     :returns: Mapping ``fqn -> (weight_cpu, bias_cpu)``; empty when disabled.
     """
     if not self.enabled:
@@ -201,6 +203,8 @@ class QuantizeObserver:
     filtered = 0
     for name, module in model.named_modules():
       if not isinstance(module, torch.nn.Linear):
+        continue
+      if layer_names is not None and name not in layer_names:
         continue
       if not self.config.matches(name):
         filtered += 1
@@ -223,12 +227,20 @@ class QuantizeObserver:
 
   # -- attach ---------------------------------------------------------------
 
-  def attach(self, model: torch.nn.Module, refs: Optional[dict] = None) -> int:
+  def attach(
+    self,
+    model: torch.nn.Module,
+    refs: Optional[dict] = None,
+    *,
+    quantized_linears: Optional[Mapping[str, torch.nn.Module]] = None,
+  ) -> int:
     """Register a reference-recomputing forward hook on quantized linears.
 
     :param model: The already quantized module.
     :param refs: Output of :meth:`capture_references`; defaults to the
         references captured by this instance.
+    :param quantized_linears: Runtime layers verified by the backend. For these
+        layers, skip generic weight reconstruction and only compare outputs.
     :returns: Number of hooks installed.
     """
     if not self.enabled:
@@ -238,8 +250,11 @@ class QuantizeObserver:
       return 0
     self.model_name = model.__class__.__name__
     installed = 0
-    for name, module in model.named_modules():
-      if name not in references or not _is_quantized_linear(module):
+    linears = model.named_modules() if quantized_linears is None else quantized_linears.items()
+    for name, module in linears:
+      if name not in references:
+        continue
+      if quantized_linears is None and not _is_quantized_linear(module):
         continue
       ref_w, ref_b = references[name]
       if self.config.keep_refs_on_gpu:
@@ -255,10 +270,14 @@ class QuantizeObserver:
         device = device or torch.device("cuda")
         ref_w = ref_w.to(device)
         ref_b = None if ref_b is None else ref_b.to(device)
-      self._hooks.append(module.register_forward_hook(self._make_hook(name, ref_w, ref_b)))
+      self._hooks.append(
+        module.register_forward_hook(self._make_hook(name, ref_w, ref_b), with_kwargs=True))
       self._sentinel = name
       installed += 1
-      self._record_weight_error(name, references, module)
+      if quantized_linears is None:
+        self._record_weight_error(name, references, module)
+    if installed and self not in _INSTANCES:
+      _INSTANCES.append(self)
     logger.info(f"[observer] attached {installed} hooks on {model.__class__.__name__} "
                 f"(diag mode, +1.5~2x forward cost)")
     return installed
@@ -267,14 +286,11 @@ class QuantizeObserver:
 
   def _make_hook(self, key: str, ref_weight, ref_bias):
 
-    def hook(module, inputs, output):
-      if key == self._sentinel and self.config.max_steps > 0:
-        self._steps += 1
-        if self._steps >= self.config.max_steps:
-          self.dump()
-      if not isinstance(output, torch.Tensor) or not isinstance(inputs[0], torch.Tensor):
+    def hook(module, inputs, kwargs, output):
+      value = inputs[0] if inputs else kwargs.get("x", kwargs.get("input"))
+      if not isinstance(output, torch.Tensor) or not isinstance(value, torch.Tensor):
         return None
-      x = inputs[0].detach()
+      x = value.detach()
       # Attention / FFN linears see [B, S, D] and packed varlen inputs; both
       # the reference GEMM and the statistics work on any leading shape.
       weight = ref_weight
@@ -299,6 +315,10 @@ class QuantizeObserver:
             "out_amax": float(y_ref.float().abs().max()),
             "in_outlier": float((amax_tok / mean_tok).mean()),
           })
+      if key == self._sentinel and self.config.max_steps > 0:
+        self._steps += 1
+        if self._steps >= self.config.max_steps:
+          self.dump()
       return None
 
     return hook

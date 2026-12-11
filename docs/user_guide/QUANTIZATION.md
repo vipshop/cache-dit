@@ -539,7 +539,7 @@ Linear           Layers: 144   (total)                                          
 
 When a quantized model loses precision and you need to know *which* layers are
 responsible, `QuantizeConfig.observer` attaches a per-layer observer that
-recomputes every quantized linear in bf16 and reports the fp8 error. The switch
+recomputes selected quantized Linear layers in BF16 and reports output error. The switch
 is **`QuantizeConfig(observer=...)`, default `None` = disabled**:
 
 ```python
@@ -570,17 +570,16 @@ With `observer=None` (the default) the quantization path skips the feature
 completely — no module walk, no bf16 weight snapshot, no forward hooks — so
 `quantize()` and inference behave exactly as before, with zero overhead.
 
-Each observed layer reports `rel_err` (`||y_fp8 - y_bf16|| / ||y_bf16||`),
+Each observed layer reports `rel_err` (`||y_quantized - y_bf16|| / ||y_bf16||`),
 `cos` similarity, `out_amax`, `in_outlier` (`amax/mean(|x|)` per token, which
 predicts how badly a per-token fp8 scale rounds the bulk of a row) and
 `w_rel_err` (weight-only quantization error). Group the results by layer name
 substring to see, for example, that FFN layers are more sensitive than the
 adaLN modulation projections.
 
-Both quantization backends are covered: TorchAO float8 (the weight becomes a
-`Float8Tensor`) and cache-dit's SVDQuant W4A4 runtime layer (the module becomes
-`SVDQW4A4Linear` with packed 4-bit weights). For SVDQuant the weight is kept
-packed, so `w_rel_err` is `null` while `rel_err` and `cos` are still reported.
+The observer reports `w_rel_err` when it can reconstruct the dequantized weight.
+MindIE-SD W8A8 reports `null` for this field. `rel_err` and `cos` still measure
+the quantized output against the BF16 reference.
 The lifecycle is owned by one class, `QuantizeObserver`:
 
 ```python
@@ -683,6 +682,28 @@ and CPU offload are unsupported. The module-level API is
 It accepts weights initially on CPU or the active NPU and returns the Transformer on that NPU.
 Conversion updates the Transformer in place. If conversion fails, reload the original weights
 before retrying.
+
+For per-layer diagnostics on Ascend, set `observer` through the Python API:
+
+```python
+from cache_dit import QuantizationObserverConfig, QuantizeConfig, quantize
+
+transformer = quantize(
+    transformer,
+    QuantizeConfig(
+        quant_type="w8a8_npu",
+        observer=QuantizationObserverConfig(
+            enabled=True,
+            json_path="./w8a8_observers.json",
+            layer_name_patterns=[r"to_q$", r"to_k$"],
+        ),
+    ),
+)
+```
+
+The observer snapshots only the eligible BF16 layers selected by the regex.
+Run a forward pass with the returned Transformer to collect samples. Use a separate run
+with diagnostics disabled to measure latency, throughput, or memory.
 
 ## TorchAO NVFP4 Quantization
 

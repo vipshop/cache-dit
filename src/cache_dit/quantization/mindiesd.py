@@ -9,6 +9,7 @@ from torch.distributed.tensor import DTensor
 
 from ..logger import init_logger
 from .config import QuantizeConfig
+from .observers import QuantizeObserver
 
 logger = init_logger(__name__)
 
@@ -106,6 +107,11 @@ def quantize_mindiesd(module: nn.Module, config: QuantizeConfig) -> nn.Module:
     raise ValueError("MindIE-SD W8A8 found no eligible BF16 Linear layers. Check the model, "
                      "repeated_blocks and exclude_layers.")
 
+  observer = None
+  if config.observer is not None and config.observer.enabled:
+    observer = QuantizeObserver(config.observer)
+    observer.capture_references(module, layer_names=eligible)
+
   retained = {name: id(linears[name]) for name in fallback_layers}
   # Release references to the original modules before MindIE-SD installs the replacements.
   del child, linears, modules
@@ -125,6 +131,11 @@ def quantize_mindiesd(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   # MindIE-SD creates INT8 weights on the active NPU but keeps bias on the
   # original device. Co-locate both with the retained floating-point layers.
   module.to(device)
+
+  if observer is not None:
+    observer.attach(module,
+                    quantized_linears={name: module.get_submodule(name)
+                                       for name in eligible})
 
   module._is_quantized = True
   module._quantize_config = config
