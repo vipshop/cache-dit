@@ -1,17 +1,21 @@
 ---
 name: cache-dit-cache-integration
-description: "Decide whether a new feature-caching / cache-then-forecast paper is worth integrating into cache-dit, and if so which extension seam it lands on (DBCache / CalibratorBase / steps_computation_mask). Use when evaluating a caching paper (TaylorSeer, FoCa, DMD, HiCache, MagCache, SVD-Cache, DiCache, TeaCache, EasyCache, Delta-DiT class), when asked 'is X worth integrating', when triaging a whole cache-paper list, when adding a new skip policy or feature predictor, or when reviewing such a PR for the right seam and the right acceptance gate. 触发词：cache 算法调研、缓存论文对比、要不要集成 cache 算法、新增 calibrator、新增 CacheType、跳过策略、cache 集成优先级、Awesome-DIT-Cache."
+description: "Decide whether a new feature-caching / cache-then-forecast paper is worth integrating into cache-dit, and if so which extension seam it lands on (DBCache / CalibratorBase / steps_computation_mask). Also use for caching-module robustness and stability maintenance: lifecycle, config/reset, block adapters, patch functors, and calibrator finite-value failures. Use for paper evaluation (TaylorSeer, FoCa, DMD, HiCache, MagCache, SVD-Cache, DiCache, TeaCache, EasyCache, Delta-DiT class), paper triage, predictor/skip-policy additions, PR seam and acceptance review, robustness audits, and stability fixes. 触发词：cache 算法调研、缓存论文对比、要不要集成 cache 算法、新增 calibrator、新增 CacheType、跳过策略、cache 集成优先级、Awesome-DIT-Cache、caching 稳定性、鲁棒性审查、生命周期、enable/disable/refresh、静默失效。"
 user-invocable: true
 ---
 
-# 新 cache 算法的集成裁决
+# Cache 算法集成与 caching 稳定性维护
 
-只回答一个问题：**这篇 cache 论文是否值得进 cache-dit；值得的话落在哪个槽位。**
+本 skill 回答两类问题：
+
+- **新 cache 算法集成**：这篇论文是否值得进 cache-dit；值得的话落在哪个槽位。
+- **caching 稳定性维护**：如何在不改公共接口、不破坏社区兼容的前提下，识别并修复 `src/cache_dit/caching` 的生命周期、配置、数值和跨模型维护风险。
 
 ## ROUTE FIRST
 
 | 你在做什么 | 读哪里 |
 |---|---|
+| 做 caching 生命周期、崩溃、静默失效、判定边界或 calibrator 数值问题 | 本文件“路线 B” → `references/caching-stability.md` |
 | 判"要不要接" | 本文件 §0-§4（交付按 §6/§8） |
 | 已知要接，找代码落点 | `references/extension-points.md` |
 | 要现有算法 / 已评论文的完整对比与数字 | `references/landscape.md` |
@@ -19,6 +23,22 @@ user-invocable: true
 | 查 2026 调研原始长报告归档 | `references/recent_dit_cache_algorithms_analysis.md` |
 | 手上有新 paper，要逐条过 | `references/paper-triage.md` |
 | 要找候选论文 | 本文件 §7 |
+| 要做下游版本升级、接口断裂或发版 blast-radius 审计 | 路由到 `cache-dit-downstream-compat`；本 skill 只管 caching 内部不变量 |
+| 要新增模型/adapter 或设计 CP/TP 通信 | 分别路由到 `cache-dit-model-integration`、`cache-dit-distributed`；仅 caching 兼容面留在这里 |
+
+## 路线 B：caching 稳定性维护
+
+先读 `references/caching-stability.md`：基线 `3e0e9abc`，110 个 Python 文件，32 项发现。它是**历史审查证据，不是当前 bug 清单**；使用前必须重新核对当前 HEAD。
+
+1. **先复核，再分类。** 按“CPU 复现 / 静态可证 / 条件性风险”标注每条结论。只有前两类允许直接进入修复；条件性风险先产出最小复现方案，不得写成“不支持”或“已损坏”。P0/P1/P2 不混批。
+2. **先跑基线，再动代码。** 执行 `caching-stability.md` §8.3 的两批 pytest，修改后再跑一次；同时保留 `cached_steps > 0` 的正对照和 `max_cached_steps=0` 的逐比特回归。只报“未抛异常”不算通过。报告 §8.1/§8.3 的绝对路径按本地环境替换。
+3. **兼容约束引用报告 §3，不在本文件复制一套。** 重点是不移动文件/改类名、不改默认阈值、不放宽 `update()` 跳过 None 的语义、不破坏类级 patch 的可释放性；vllm-omni fork 的 wrapper 必须仍能 disable。
+4. **注意 reset 的边界。** `reset()` 只能作为增量/替换片段（`refresh_context` 的增量入参，或 `ParamsModifier` 的 replacement config），靠 `update()` 跳过 None 与既有配置合并；其返回值含大量 None，**不是可直接交给 `enable_cache` 或 `ContextManager` 的完整 config**。
+5. **算法验收与生命周期验收分开。** 本文件 §6 的 PSNR、seed 和跨配置比较用于算法集成；生命周期修复还要断言函数身份、真实 block 调用数、重新 enable 后真实命中和有限性。重新 enable 要覆盖**新 adapter**（`enable_cache(pipe)` 每次新建 adapter，context 名字随之改变），只测复用同一个 adapter 会漏掉整类静默失效；每步输入相同的 fixture 上 `torch.equal` 区分不了命中与未命中。
+6. **不要重走已纠正的误判。** R05 限定为未文档化 kwarg；R14 常规 CFG 不误 patch；R16 并行跳过是刻意保护；R24 最长前缀默认不做；force-refresh 统计不会被清空。详见报告 §5。
+7. **单测全绿不等于真实入口修好了。** 生命周期改动合入前，在默认尺寸的真实模型上跑一遍 lifecycle：`enable → disable → enable`、同类双实例、`disable_cache(pipe.transformer)` 后重入、`load_configs` 入口。`caching-stability.md` §11 记录了单测通过、真实模型上缓存却逐步静默跳过的先例；context 命名与下游 fork 的行为见 `extension-points.md` §9。
+
+只做分析时不改实现。进入修复时按报告 §6 的 A→B→C→D 拆分：先红测试，再修已复现问题，再补公共不变量，最后才做结构性收敛；实现走仓库正常 review 流程。
 
 ## 0. 三条铁律
 
@@ -123,13 +143,30 @@ user-invocable: true
 
 ## 8. 交付与落盘
 
-**结论模板只有一份**：`references/paper-triage.md` §5（A/B/C/D 判据 + 落点 + 裁定 + "若接的第一步证伪实验"）。填不满就说明没查完。
+**算法集成的结论模板只有一份**：`references/paper-triage.md` §5（A/B/C/D 判据 + 落点 + 裁定 + "若接的第一步证伪实验"）。填不满就说明没查完。稳定性维护则使用 `references/caching-stability.md` 的证据分级、分阶段方案和状态回写格式。
 
-落盘分两处，**都要写**：
+落盘按模式选择版本化目标，**草稿和版本化都要写**：
 
 | 去向 | 路径 | 性质 |
 |---|---|---|
 | 草稿 | `cache-dit/.tmp/research/<topic>_analysis.md`（扁平 snake_case，不建日期子目录；`.tmp/` 被 gitignore） | 可丢弃 |
-| **版本化** | 本 skill 的 `references/landscape.md`：§2 补算法骨架、§3 补候选裁定、§4 补来源内数字；完整长报告可另存 `references/<year-or-topic>.md` 并加入 ROUTE FIRST | 随 PR 提交，是下次评估的第一手依据 |
+| **算法版本化** | 本 skill 的 `references/landscape.md`：§2 补算法骨架、§3 补候选裁定、§4 补来源内数字；完整算法长报告可另存 `references/<year-or-topic>.md` 并加入 ROUTE FIRST | 随 PR 提交，是下次评估的第一手依据 |
+| **稳定性版本化** | 本 skill 的 `references/caching-stability.md`；探针保存为 `scripts/caching_robustness_probes.py`，日志不随 skill 分发 | 固定文件名，不按年份另开；`.tmp` 中的报告和日志只是当时证据 |
 
-只写 `.tmp` 而不回写 `landscape.md`，结论会跟临时目录一起消失——这是最容易漏的一步。
+**稳定性报告的状态回写协议：**
+
+- 不覆盖 `caching-stability.md` 的基线正文。后续在文末追加“复核与状态记录”，按 R ID 记录 `open / fixed <PR#> / wontfix / conditional`、复核 HEAD、日期和证据，避免已修项被当成现存 bug。
+- 任何触碰 `src/cache_dit/caching/**` 的 PR，如果涉及报告中的 R 条目，必须同步更新对应状态；新主题另建 `references/<topic>-stability.md` 并加入 ROUTE FIRST，不覆盖历史基线。
+- 报告中的 `.tmp` 探针和日志会被 gitignore。需要复核时运行 skill 内的 `scripts/caching_robustness_probes.py`，不要依赖临时日志仍存在。
+
+在 cache-dit 仓库内、装有依赖的环境中复跑（动态定位仓库根，脚本自行校验）：
+
+```bash
+ROOT="$(git rev-parse --show-toplevel)"
+mkdir -p "$ROOT/.tmp/research" && cd "$ROOT/.tmp/research"
+env CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  PYTHONPATH="$ROOT/src" python \
+  "$ROOT/.agents/skills/cache-dit-cache-integration/scripts/caching_robustness_probes.py"
+```
+
+只写 `.tmp` 而不回写对应的版本化文件，结论会跟临时目录一起消失——这是最容易漏的一步。

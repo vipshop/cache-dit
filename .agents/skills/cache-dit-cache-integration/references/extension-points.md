@@ -177,7 +177,11 @@ for gamma in ratios:
 ## 9. 已知坑
 
 - `--warmup` 是 perf 预热，不是 cache warmup；cache warmup 是 `--cache-config ws=...`（默认 8）。少步模型配 `ws=8` 会全程 warmup ⇒ 零缓存。
-- `rdt >= 1.0` 是"永远命中"的短路分支，不是"放宽阈值"，不能拿来证明 cache 有效。
+- `rdt >= 1.0` 是"永远命中"的短路分支，不是"放宽阈值"，不能拿来证明 cache 有效。前提是两次 probe 的 shape/device 一致；不一致时记 `-2.0` 并判为不命中（SeaCache 入口自己回答 `-0.0` / `-1.0` 两个阈值哨兵，不受此限）。
 - `--compile-config 'transformer'` 会改变命中序列（数值扰动变了决策），所以 compile 行与非 compile 行不能共用同一工作点。
-- **`residual_diffs` 里有 sentinel**：`-0.0`（阈值关闭）/`-1.0`（永远命中）/`-2.0`（shape 不匹配）都会写进同一个 dict。统计 diff 均值/画曲线前必须过滤负值，否则得到无意义的数。
+- **`residual_diffs` 里有 sentinel**：`-0.0`（阈值关闭）/`-1.0`（永远命中）/`-2.0`（shape 或 device 不匹配）都会写进同一个 dict。shape/device 的比较排在"永远命中"之前，所以 `rdt >= 1.0` 遇到形状不同的 probe 记的也是 `-2.0`。非 SeaCache 路径下这个 `-2.0` 由 `can_cache` 的前置守卫记录，被类级替换的 `similarity` 根本不会被调用；直接调用 `similarity` 时 `threshold <= 0.0` 的短路更早，形状不一致记的是 `-0.0`。统计 diff 均值/画曲线前必须过滤负值，否则得到无意义的数。
+- **context 名字来自 block 列表的 `id()`**：`unique_blocks_name` 是 `f"{blocks_name}_{hash(id(blocks))}"`，而注册表 adapter 每次调用都新建列表（FLUX 默认分支把两个 stack 相加成新的 `ModuleList`），所以每次 `enable_cache(pipe)` 得到的 context 名字都不同。`disable_cache(pipe.transformer)` 后重新 enable 时，新 adapter 必须接到 pipeline 保留的那组 context 上（`CachedAdapter._adopt_context_names` 自动完成）；persistent pipeline 没有这层 wrapper，重入时直接重建 contexts：走 cache-dit 自己的入口用本次调用的配置，经下游 fork 重入用记录下来的配置。因此 **enable 之后 `BlockAdapter.unique_blocks_name` 不一定还是本 adapter 派生的名字**，不要拿它反推 block 身份。块组集合或顺序不同的 adapter 会被 `ValueError` 拒绝，而不是接到别的 context 上。
+- **重写 `create_context` 的下游 fork**：它在"pipeline 已缓存"时返回 pipeline 本身，cache-dit 靠 `cachify` 记在 `pipe._cache_dit_kept_contexts` 里的安装信息（进入的 contexts 与块组结构）把重新接线的 transformer 接回去。两条限制：不经 `cachify`、直接 `create_context` + `mock_blocks` 安装的 fork 没有记录，重入必须复用安装时的那个 adapter；早退判断 `BlockAdapter.is_cached(pipe)` 读的是类级 `_is_cached`，同类的第二个实例装不上（vllm-omni 的做法是先删掉 placeholder 上的类标记）。
+- **部分释放会清空共享 manager 的 contexts 和 provider 绑定**：`disable_cache(transformer)` 调 `clear_contexts()`，SeaCache / Residual Motion / SoftCache 的 scheduler 与探针一并被摘掉。任何"重新接线"的路径都要重绑 provider，否则 enable 成功、下一次 forward 才崩。
+- **diffusers pipeline 上重写已存在的属性会查 `self.config`**：`DiffusionPipeline.__setattr__` 对已经在 `__dict__` 里的名字会访问 `self.config`，未经 `from_pretrained` 构建的 pipeline 没有它，直接 `AttributeError`。cache-dit 的私有簿记属性要么只在首次安装时写（wrapper 锚点、`_context_manager`），要么直接写 `pipe.__dict__`；测试里的 `RandPipeline` 正是没有 config 的 pipeline。
 - 行号/默认值有 2 处文档与代码不一致，**一律以代码为准**：`max_warmup_steps` 文档说 0 实际 8；CLI `rdt` 默认 0.12 而 dataclass 默认 0.08。
