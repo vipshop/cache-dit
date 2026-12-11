@@ -456,7 +456,7 @@ env CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 - `cache_contexts/calibrators/`（10）：`__init__.py`、`base.py`、`bezicast.py`、`brace.py`、`dmd.py`、`foca.py`、`hicache.py`、`residual_motion.py`、`svd.py`、`taylorseer.py`。
 - `cache_adapters/`（3）：`__init__.py`、`auto_cache_adapter.py`、`cache_adapter.py`。
 - `block_adapters/`（5）：`__init__.py`、`auto_block_adapters.py`、`auto_probe.py`、`block_adapters.py`、`block_registers.py`。
-- `block_adapters/model_adapters/`（53）：`__init__.py`、`common.py`，以及 `allegro`、`amused`、`anyflow`、`auraflow`、`boogu_image`、`bria`、`chroma`、`chronoedit`、`cogvideox`、`cogview`、`consisid`、`cosmos`、`dit`、`easyanimate`、`echo`、`ernie_image`、`flux`、`glm_image`、`helios`、`hidream`、`hunyuan`、`ideogram4`、`joy_image`、`kandinsky`、`krea2`、`lingbot_video`、`longcat`、`ltx`、`lumina`、`magi2`、`ming_image`、`minimax_h3`、`mochi`、`moss_image`、`motif_video`、`mova`、`nomas`、`nucleus_moe`、`omnigen`、`ovis_image`、`pixart`、`prx`、`qwen_image`、`sana`、`sd3`、`shape_e`、`skyreelsv2`、`stable_audio`、`visualcloze`、`wan`、`zimage` 对应的 `.py`。
+- `block_adapters/model_adapters/`（53）：`__init__.py`、`common.py`，以及 `allegro`、`amused`、`anyflow`、`auraflow`、`bria`、`chroma`、`chronoedit`、`cogvideox`、`cogview`、`consisid`、`cosmos`、`dit`、`easyanimate`、`echo`、`ernie_image`、`flux`、`glm_image`、`helios`、`hidream`、`hunyuan`、`ideogram4`、`joy_image`、`kandinsky`、`krea2`、`lingbot_video`、`longcat`、`ltx`、`lumina`、`magi2`、`ming_image`、`minimax_h3`、`mochi`、`moss_image`、`motif_video`、`mova`、`nomas`、`nucleus_moe`、`omnigen`、`ovis_image`、`pixart`、`prx`、`qwen_image`、`sana`、`sd3`、`shape_e`、`skyreelsv2`、`stable_audio`、`visualcloze`、`wan`、`zimage` 对应的 `.py`。
 - `patch_functors/`（20）：`__init__.py`、`functor_base.py`、`functor_bria_fibo.py`、`functor_bria_fibo2.py`、`functor_chroma.py`、`functor_cosmos3.py`、`functor_dit.py`、`functor_ernie_image.py`、`functor_flux.py`、`functor_glm_image.py`、`functor_hidream.py`、`functor_hunyuan_dit.py`、`functor_ltx2.py`、`functor_motif_video.py`、`functor_qwen_image_21.py`、`functor_qwen_image_controlnet.py`、`functor_sana_wm_refiner.py`、`functor_wan_animate_2.py`、`functor_wan_vace.py`、`functor_zimage_controlnet.py`。
 
 ## 10. 未解决项
@@ -471,7 +471,7 @@ env CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 
 > 本节是阶段 A 修复后的回写。§1–§10 的基线正文保持 `3e0e9abc` 当时的审查结论原样不动；下表的“fixed”只表示在所列提交与证据下复核通过，使用前仍须对照当前 HEAD。
 > §8 命令里的绝对路径与解释器路径是当时机器上的记录；复跑探针请用 `SKILL.md` §8 里从 `$ROOT` 推导的写法。
-> 复核 HEAD：`5110eaf4`（分支 `fix/caching-phase-a-robustness`，基于 `3e0e9abc`）；日期：2026-12-11；PR 号待建 PR 后补。
+> 复核 HEAD：`d13e5c50`（分支 `fix/caching-phase-a-robustness`，基于 `3e0e9abc`）；日期：2026-12-11；PR #1508，关联 issue #1507。
 
 ### 11.1 提交
 
@@ -481,6 +481,8 @@ env CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 | `0dadb2c6` | fix(caching): guard static-mask, similarity and calibrator numeric edges | R06、R07、R08、R09、R10 |
 | `cc13d850` | fix(caching): keep re-wired blocks on the contexts the pipeline wrapper enters | R03、R13（新 adapter 重入） |
 | `5110eaf4` | fix(caching): wire re-enabled transformers onto the contexts a cached pipeline keeps | R03、R13（下游 fork 重入、块组结构校验） |
+| `416e3ab2` | docs(skills): add the caching stability baseline and probe script | 基线审查记录、探针脚本、本节 |
+| `d13e5c50` | fix(caching): refuse a partially reset calibrator config for every calibrator | R09（部分 reset 扩到全部 calibrator） |
 
 ### 11.2 按 R ID 的状态
 
@@ -494,7 +496,7 @@ env CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 | R06 | fixed | `0dadb2c6` | static mask 在本 CFG 分支尚无 Bn 值时完整计算一次并一次性告警；步索引越过 mask 末尾回落动态判定并告警；`clear_buffers` 复位已存标记。static 分支仍绕过 `max_cached_steps` / `max_continuous_cached_steps` 两个上限，基线未把这一点收录为独立条目，本次未改。 |
 | R07 | fixed | `0dadb2c6` | shape/device 比较先于“永远命中”短路；参考为零分三态；非有限 diff 不进统计；`can_cache` 在 shape/device 不一致时不调用被替换的 `similarity`，对 sglang 的真实类级补丁已验证。sglang 并行分支的独立实现不自动获得修复。 |
 | R08 | fixed | `0dadb2c6` | 拟合时记录退化基，唯一的 `1 / sigma` 溢出点加守卫；退化时精确复用锚，EMA / Taylor / `_fallback()` 的中间量全部有限。 |
-| R09 | fixed | `0dadb2c6` | `DMDState`、`DMDCalibrator`、`DMDCalibratorConfig`（YAML 同路）与 `enable_cache` 入口校验 DMD 参数；拟合中的 OOM 抛出；拟合失败与非有限预测各告警一次；部分 reset 的 `DMDCalibratorConfig` 在 `enable_cache` 入口被拒；`strify()` 把 None 打成 `?`（仅 DMD；其余 calibrator 的部分 reset 仍未处理，基线未收录）。 |
+| R09 | fixed | `0dadb2c6` | `DMDState`、`DMDCalibrator`、`DMDCalibratorConfig`（YAML 同路）与 `enable_cache` 入口校验 DMD 参数；拟合中的 OOM 抛出；拟合失败与非有限预测各告警一次；部分 reset 的 calibrator 配置在 `enable_cache` 入口被拒，`d13e5c50` 起覆盖全部 8 个 calibrator（只看两个开关，文案带类名与未设置的开关）；`strify()` 把 None 打成 `?`。残留边界见 §11.4。 |
 | R10 | fixed | `0dadb2c6` | Pattern 4/5 的非 residual 分支保存 encoder hidden states。 |
 | R11 | fixed | `d393a8e9` | `refresh_context` 先构造成功再替换，失败时旧 context 原样保留；替换以原名登记并同步 current context；隐式 refresh 不回退。 |
 | R12 | open | — | 重复 enable 现为 no-op 且不改变配置，但“明确提示并指向 `refresh_context`”与 `is_cached` 改用 `all()` 未做。 |
@@ -515,7 +517,9 @@ env CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 | R08 SVD | 退化基产生 NaN 预测 | 精确复用锚；推理中途退化的从该步起复用锚 |
 | R09 DMD 参数 | 非法 precision 被吞、静默复用快照 | `DMDState`、`DMDCalibrator`、`DMDCalibratorConfig`（YAML 同路）与 `enable_cache` 入口 `ValueError` |
 | R09 DMD 拟合 | OOM 与普通异常同样静默降级 | OOM 抛出；其余失败首次告警 |
-| R09 部分 reset | 单独交给 `enable_cache` 时首次 update 抛 `TypeError` | 带解释的 `ValueError`；作为 `refresh_context` 增量与 `ParamsModifier` 片段仍合法 |
+| R09 部分 reset | 只有 DMD 在 `enable_cache` 入口被拒；其余 calibrator 静默不建 calibrator、按纯 DBCache 跑却仍打 calibrator 标签，或在日志行抛 `TypeError` | 全部 calibrator 都在安装任何 hook 之前被拒，`ValueError` 带类名与未设置的开关；作为 `refresh_context` 增量与 `ParamsModifier` 片段（合并进已有的 calibrator 配置）仍合法 |
+| R09 废弃 kwargs | `enable_cache(..., enable_taylorseer=True)` 缺省的开关留 `None` | 缺省或显式 `None` 都表示关闭；输出不变 |
+| R09 配置文件显式 null | `enable_encoder_taylorseer:` 空值被静默当作关闭 | 在 `enable_cache` 被拒（DMD 自 `0dadb2c6` 起已如此） |
 | R10 Pattern 4/5 | `calibrator_cache_type="hidden_states"` 时存的是残差 | 存实际 encoder hidden states |
 | R04 返回值 | transformer-only 返回 `[transformer]` | 返回该 transformer；attention backend、NPU、parallelism 分支随之由崩溃变正常（NPU 未验证） |
 | R02/R03 生命周期 | 同类多实例全部释放后调用抛 `AttributeError`；重复 enable 静默 | 正常调用；重复 enable 为 no-op；partial 重入沿用首次配置并告警 |
@@ -525,7 +529,7 @@ env CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 | R11 refresh | 失败后 context 丢失；成功后 current 仍是旧对象 | 失败保留旧 context；成功后 `get_context()` 立即返回新对象 |
 | R01 YAML | `dbcache` 等别名在 loader 处被拒；合法的 `DBCache` 字符串通过 loader，到 `ContextManager` 才以 `Unsupported cache_type: DBCache.` 失败 | 别名归一化为 `CacheType.DBCache`；loader 对不支持的值报错并带原始输入 |
 | R01 调用方 dict | `load_cache_options_from_dict` 只读传入的 dict | 归一化后把 `cache_type` 枚举写回传入的 dict，原地修改 |
-| 新增接口 | — | `CachedAdapter.settle_call_chain`；`CachedAdapter.apply_params_hooks` 多一个 keyword-only 形参 `set_pipe_kwargs`（默认 `True`，重写该方法的下游子类要接受它）；`CachedContext` 及 manager 上的 `has_stored_Bn_value`、`is_step_covered_by_mask`、`mark_Bn_value_stored` |
+| 新增接口 | — | `CachedAdapter.settle_call_chain`；`CachedAdapter.apply_params_hooks` 多一个 keyword-only 形参 `set_pipe_kwargs`（默认 `True`，重写该方法的下游子类要接受它）；`CachedContext` 及 manager 上的 `has_stored_Bn_value`、`is_step_covered_by_mask`、`mark_Bn_value_stored`；`calibrators.validate_calibrator_config` 与 `calibrators.base.PARTIAL_RESET_HINT_TEMPLATE`（带 `{config}` 占位，使用时必须 `.format(config=类名)`） |
 | 新增私有状态 | — | `pipe._cache_dit_kept_contexts`（安装时进入的 contexts 与块组结构）、`pipe._cache_dit_cached_transformers`（被装配的 transformer 锚点），均随 pipeline 释放清除；enable 之后 `BlockAdapter.unique_blocks_name` 可能不再等于本 adapter 派生的名字 |
 
 ### 11.4 已知边界（未修，有意保留）
@@ -534,8 +538,9 @@ env CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 - 第三方在 enable 之后把类 `__call__` 再包一层时，释放只摘 cache-dit 自己的 wrapper。
 - legacy fork 与 cache-dit 的 sync wrapper 混用于同类兄弟实例不受支持；legacy fork 的早退读类级 `_is_cached`，同类的第二个实例装不上。
 - 不经 `cachify`、直接 `create_context` + `mock_blocks` 安装的 fork 没有安装记录，重入必须复用安装时的 adapter。
-- 非 DMD calibrator 的部分 reset 仍静默（本次新发现，基线未收录）。`mark_step_begin` 的 step-0 复位只在新 context 的第一次 block 调用可达，不能当作跨请求的复位，这是 R18 仍然成立的原因。
-- vllm-omni 的真实导入因缺 `aenum` 记为 N/A：只有静态形态核对与仓内替身测试，运行时未验证。
+- calibrator 片段有三个残留边界，`d13e5c50` 只管 `enable_cache` 入口：(1) `refresh_context` / `ParamsModifier` 带 `reset()` 片段而 context 里还没有 calibrator 配置时，`_modify_context_params` 整体替换、原样装入，结果仍是不建 calibrator 或在日志处抛 `TypeError`，`examples/api/run_cache_refresh_flux.py` 的 `--refresh-use-cache-config` 就是这个形状；(2) 两个开关都已设置、超参仍为 `None` 的片段能通过开关检查，之后只有 DMD 给出清晰报错，TaylorSeer 要到首次 forward 才失败；(3) 只带 `calibrator_config`、不带 `cache_config` 的 `ParamsModifier` 被整块忽略。另外 `params_modifier.py` 废弃 kwargs 产出的 `None` 开关是有意的（合并时表示“不覆盖”），不要改成 `False`。
+- `mark_step_begin` 的 step-0 复位只在新 context 的第一次 block 调用可达，不能当作跨请求的复位，这是 R18 仍然成立的原因。
+- vllm-omni 整包导入缺 `aenum`。`d13e5c50` 的 A/B 改为按命名空间包直接加载其真实的 `cachedit/config.py`、`backend.py`、`cache/base.py`（只替换 `vllm.logger`、`DiffusionCacheConfig`、`parallel_state` 三个依赖），`CacheDiTBackend` 的 enable / refresh / CFG 切换 / disable 生命周期已实跑；`model_specific.py` 仍只有静态核对。
 
 ### 11.5 证据
 
@@ -547,7 +552,9 @@ env CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 | 回归（HEAD `5110eaf4`） | caching 相关 21 个文件 `508 passed, 1 skipped`；`tests/ray/test_ray_wrapper.py` `46 passed, 4 skipped` |
 | 回归集之外 | `tests/api` 全目录与 `utils` / `metrics` / `data` / `loaders` 做 before/after 对扫：失败集合与跳过集合和基线相同（`tests/api` 两边各 3 条、其余目录两边各 3 条，均为基线即失败）；改动的 5 个测试文件连跑 3 次并倒序排列，均 `169 passed` |
 | 变异检查 | C1 `12/12`、C2 `14/14`、C2b+C2c `15/15` 被抓。测试审查者为 C2b+C2c 另补 8 个变异，补强测试前 6 个存活；其中 5 个在 `5110eaf4` 上重跑被抓住，只有“去掉 fork 分支的 warning”仍存活，因为它只删一条日志 |
-| Code Review | C1、C2、C2b+C2c 各四路并行（正确性 / 兼容与下游 / 测试强度 / 健壮性与风格），无 P0；C2b+C2c 的 3 个 P1（块组结构校验、fork 分支重绑 provider、新 adapter 测试缺口）已在 `5110eaf4` 处理 |
+| Code Review | C1、C2、C2b+C2c 各四路并行（正确性 / 兼容与下游 / 测试强度 / 健壮性与风格），无 P0；C2b+C2c 的 3 个 P1（块组结构校验、fork 分支重绑 provider、新 adapter 测试缺口）已在 `5110eaf4` 处理；`d13e5c50` 四路并行，无 blocker，两路同时指出的“废弃 kwargs 显式传 `None` 仍被误拒”已修 |
+| calibrator 配置校验（`d13e5c50`） | 新用例在未改源码上 `22 failed / 46 passed`（`red2_cal_reset_base.log`），修复后 caching 22 个文件 `573 passed, 1 skipped`，`tests/ray` `46 passed, 4 skipped`；下游 17 个真实配置路径 before/after 完全一致（`downstream_cal_ab.summary.log`），3 项预期变化；FLUX e2e 未在 `d13e5c50` 上重跑（该提交不触数值路径） |
+| 更正 | 上一行“`tests/api` 两边各 3 条、均为基线即失败”不成立：那 3 条 `test_minimax_h3.py` profiler 用例是对扫时未把仓库根目录放进 `sys.path`（`from bench.profile import ...`）所致。带上根目录后最终树 `tests/api` 为 `1850 passed, 99 skipped, 0 failed`；`utils` / `metrics` / `loaders` 的 3 条失败与基线相同 |
 | 探针 | R01/R02/R03/R04/R06/R07/R08/R09/R13 达到 §8.2 期望；`foca_reentry`、`force_refresh_stats`、`maybe_refresh_default`、`cache_type_none` 与基线相同（范围外） |
 | 下游 A/B | 12 项 OK、1 项 N/A：sglang 真实 `similarity` 补丁下 shape 漂移记 `-2.0` 且不缓存；顶层导出 93 个、四个 dataclass 字段、`similarity` 签名均未变 |
 | FLUX.1-dev e2e | 默认尺寸 `1024×1024`、28 步、seed 0；A/A 一致；见下表 |
