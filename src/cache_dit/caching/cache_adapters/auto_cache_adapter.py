@@ -108,7 +108,10 @@ class AutoCacheAdapter(CachedAdapter):
     :returns: The adapter, completed on the first inference.
     """
 
-    transformer = pipe_or_adapter._deferred_transformer
+    transformers = getattr(pipe_or_adapter, "_deferred_transformers", None)
+    if not transformers:
+      transformers = [pipe_or_adapter._deferred_transformer]
+    transformer = transformers[0]
     pipe = pipe_or_adapter.pipe
     if getattr(pipe, "_cache_dit_auto_release", None) is not None:
       raise RuntimeError("This pipeline already carries a deferred AutoBlockAdapter. Call "
@@ -127,27 +130,39 @@ class AutoCacheAdapter(CachedAdapter):
 
     def _capture_transformer_inputs(call_args: Tuple[Any, ...],
                                     call_kwargs: Dict[str, Any]) -> Dict[str, Any]:
-      """Run the pipeline far enough to capture the transformer's real forward inputs."""
+      """Run the pipeline far enough to capture a transformer's real forward inputs.
+
+      Every denoiser is hooked and whichever one the pipeline reaches first aborts the run. A staged
+      pipeline such as Wan 2.2 only calls its second denoiser once the schedule passes the boundary,
+      so waiting for a particular one would mean running a large part of the denoising loop; the
+      probe only reads the block I/O contract, so one transformer's inputs describe the others as
+      well.
+      """
 
       captured: Dict[str, Any] = {}
 
-      def _capture(module: torch.nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
-        if captured:
-          return
-        inputs = dict(kwargs)
-        names = [
-          name for name, param in inspect.signature(module.forward).parameters.items()
-          if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
-        ]
-        for name, value in zip(names, args):
-          inputs[name] = value
-        captured.update(inputs)
-        raise _ProbeCaptured()
+      def _make_capture():
 
-      handle = None
+        def _capture(module: torch.nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
+          if captured:
+            return
+          inputs = dict(kwargs)
+          names = [
+            name for name, param in inspect.signature(module.forward).parameters.items()
+            if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
+          ]
+          for name, value in zip(names, args):
+            inputs[name] = value
+          captured.update(inputs)
+          raise _ProbeCaptured()
+
+        return _capture
+
+      handles = []
       states: List[Tuple[Any, Any]] = []
       try:
-        handle = transformer.register_forward_pre_hook(_capture, with_kwargs=True)
+        for candidate in transformers:
+          handles.append(candidate.register_forward_pre_hook(_make_capture(), with_kwargs=True))
         # An explicit generator is not covered by `fork_rng_for`, so its state is snapshotted and
         # restored around the capture run: without this, `enable_cache(..., auto=True)` would
         # silently change the output of every later same-seed call.
@@ -163,7 +178,7 @@ class AutoCacheAdapter(CachedAdapter):
       finally:
         # Inside `finally`, and the snapshot lives inside `try`, so a hook can never outlive the
         # capture run -- a leaked pre-hook would raise `_ProbeCaptured` on every later forward.
-        if handle is not None:
+        for handle in handles:
           handle.remove()
         for generator, state in states:
           generator.set_state(state)
@@ -199,10 +214,11 @@ class AutoCacheAdapter(CachedAdapter):
             raise ValueError("The first inference never reached "
                              f"{transformer.__class__.__name__}.forward, so no transformer inputs "
                              "could be captured for the probe.")
-          pipe_or_adapter._auto_populate(transformer, captured_inputs=captured)
+          pipe_or_adapter._auto_populate(transformers, captured_inputs=captured)
           pipe_or_adapter._finish_post_init()
-          # Clear the marker before recursing, otherwise `apply` would defer again.
+          # Clear the markers before recursing, otherwise `apply` would defer again.
           pipe_or_adapter._deferred_transformer = None
+          pipe_or_adapter._deferred_transformers = None
           # `enable_cache` may already have normalized this adapter for parallelism or
           # quantization, which happened while `blocks` was still empty. Drop that state so `apply`
           # normalizes again against the blocks the probe just found.
@@ -221,6 +237,7 @@ class AutoCacheAdapter(CachedAdapter):
             # `cachify` with an unrelated error, so the partial state is rolled back.
             CachedAdapter.maybe_release_hooks(pipe_or_adapter)
             pipe_or_adapter._deferred_transformer = transformer
+            pipe_or_adapter._deferred_transformers = transformers
             pipe_or_adapter._is_normalized = False
             raise
           # `cancelled` is checked again because `apply` takes long enough for a release to land in
@@ -296,7 +313,8 @@ class AutoCacheAdapter(CachedAdapter):
       # Any surviving reference to `new_call` (e.g. a stored `_original_call`) must pass straight
       # through instead of probing again.
       state["installed"] = state["ready"] = True
-      for holder in (pipe, transformer):
+      # Every denoiser carries the release, so `disable_cache(pipe.transformer_2)` finds it too.
+      for holder in (pipe, *transformers):
         for attr in ("_cache_dit_auto_adapter", "_cache_dit_auto_release"):
           if hasattr(holder, attr):
             delattr(holder, attr)
@@ -304,11 +322,13 @@ class AutoCacheAdapter(CachedAdapter):
     pipe.__class__.__call__ = new_call
     # `enable_cache` builds this adapter internally and does not hand it back to its caller, so
     # park it on the pipeline for later stages (e.g. deferred compilation) to reach. The release is
-    # parked on the transformer too, so `disable_cache(transformer)` can find it.
+    # parked on every transformer too, so `disable_cache(transformer)` can find it.
     pipe._cache_dit_auto_adapter = pipe_or_adapter
     pipe._cache_dit_auto_release = _release
-    transformer._cache_dit_auto_release = _release
-    logger.info(f"Deferred AutoBlockAdapter on {transformer.__class__.__name__}: the cache is "
+    for candidate in transformers:
+      candidate._cache_dit_auto_release = _release
+    logger.info(f"Deferred AutoBlockAdapter on "
+                f"{', '.join(t.__class__.__name__ for t in transformers)}: the cache is "
                 "wired from the first inference.")
     return pipe_or_adapter
 
@@ -323,9 +343,15 @@ class AutoCacheAdapter(CachedAdapter):
     :param pipe_or_adapter: Pipeline, adapter or transformer that may carry a deferred wrapper.
     """
 
-    for candidate in (pipe_or_adapter, getattr(pipe_or_adapter, "pipe",
-                                               None), getattr(pipe_or_adapter, "transformer",
-                                                              None)):
+    transformer = getattr(pipe_or_adapter, "transformer", None)
+    candidates = [pipe_or_adapter, getattr(pipe_or_adapter, "pipe", None)]
+    # An adapter's `transformer` is a list once several denoisers were probed, and `disable_cache`
+    # may be called with any single one of them.
+    if isinstance(transformer, list):
+      candidates.extend(transformer)
+    else:
+      candidates.append(transformer)
+    for candidate in candidates:
       release = getattr(candidate, "_cache_dit_auto_release", None)
       if release is not None:
         logger.info("Releasing the deferred AutoBlockAdapter wrapper.")

@@ -59,7 +59,7 @@ pipe(prompt="a photo of a cat", num_inference_steps=20)
 
 > **Experimental.** Automatic adaptation logs a warning on the first inference. Check the output quality; if it is off, set a `BlockAdapter` manually.
 
-This is not a wholesale replacement for every registered adapter. Keep the registered/manual adapter when its `PatchFunctor` carries model semantics (per-layer state, extra streams or control hints), when the pipeline owns multiple denoisers, or when its blocks use names such as `x` / `vis` instead of `hidden_states`. `stacks_policy` only chooses among discoverable stacks; it cannot recreate those model-specific semantics.
+This is not a wholesale replacement for every registered adapter. Keep the registered/manual adapter when its `PatchFunctor` carries model semantics (per-layer state, extra streams or control hints), or when its blocks use names such as `x` / `vis` instead of `hidden_states`. `stacks_policy` only chooses among discoverable stacks; it cannot recreate those model-specific semantics. A pipeline that owns several denoisers is probed in full, one cache context per denoiser; see the limits below.
 
 ### Eager probing
 
@@ -85,7 +85,7 @@ cache_dit.enable_cache(
 `probe_fake` and `stacks_policy` reach the deferred probe as `enable_cache(..., auto=True, probe_fake=False)` keywords or `--cache-config 'auto=true,probe_fake=false,stacks_policy=all'` keys. `include_blocks_names` / `exclude_blocks_names` are Python API / `AutoBlockAdapter` constructor arguments only; the CLI does not accept them. All four are valid constructor arguments. `auto` can only be installed once per pipeline; call `disable_cache` before reconfiguring. A pipeline returns itself, while `BlockAdapter(auto=True)` returns the probed, normalized `AutoBlockAdapter`, so use the return value.
 
 - The probe never falls back to signature inspection and never guesses an ambiguous output order. It runs under `torch.random.fork_rng`, so it leaves the global RNG untouched and same-seed comparisons stay valid. Deferred probing additionally snapshots and restores every explicit `torch.Generator` the caller passed; if you drive an eager probe with `probe_fn`, snapshot your own generator around it. Anything the probe cannot describe raises with the stack name and the reason.
-- Limits: one transformer per pipeline (a second denoiser raises), and the block forward must declare a literal `hidden_states` parameter. `forward(x, y, ...)` is rejected during stack discovery even when `x` is semantically the main stream; use a manual `BlockAdapter` for that contract. A pipeline with no `transformer` / `transformer_ref` raises, because there is nothing to probe.
+- Limits: the block forward must declare a literal `hidden_states` parameter. `forward(x, y, ...)` is rejected during stack discovery even when `x` is semantically the main stream; use a manual `BlockAdapter` for that contract. A pipeline with no `transformer` / `transformer_ref` raises, because there is nothing to probe. A pipeline that owns several denoisers (`transformer` + `transformer_2`, as Wan 2.2 does) is probed in full: every denoiser gets its own block stacks and its own cache context, and a denoiser the probe cannot describe raises rather than leaving that half of the model uncached. The probe runs each denoiser with the inputs captured from the first one the pipeline calls, so a staged pipeline does not have to run past its boundary to be adapted.
 
 ### Manual configuration
 

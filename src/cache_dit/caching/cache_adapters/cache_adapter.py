@@ -578,6 +578,7 @@ class CachedAdapter:
             outputs = new_call._cache_dit_call_original(self, *args, **kwargs)
             context_manager.reset_softcache_outputs()
             cls.apply_stats_hooks(block_adapter)
+            cls._warn_zero_cache(block_adapter, context_manager)
             return outputs
 
         # Assigned after `functools.wraps`, which copies the wrapped call's `__dict__` over.
@@ -744,7 +745,19 @@ class CachedAdapter:
         cls._config_messages(**contexts_kwargs[i])
       return flatten_contexts, contexts_kwargs
 
-    flatten_modifiers: List[ParamsModifier] = BlockAdapter.flatten(block_adapter.params_modifiers, )
+    # `flatten` returns a bare modifier unchanged, so it is wrapped first: an adapter that was
+    # already normalized reaches this point with `params_modifiers=ParamsModifier(...)`.
+    flatten_modifiers: List[ParamsModifier] = BlockAdapter.flatten([block_adapter.params_modifiers])
+
+    if len(flatten_modifiers) < len(contexts_kwargs):
+      # Silently dropping the tail would leave the remaining contexts on the base config, which
+      # reads as "configured" while it is not: the classic Wan2.2 case is a per-transformer warmup
+      # that only reaches the first denoiser.
+      logger.warning(f"params_modifiers supplies {len(flatten_modifiers)} modifier(s) for "
+                     f"{len(contexts_kwargs)} cache context(s); context(s) "
+                     f"{flatten_contexts[len(flatten_modifiers):]} keep the base cache config. "
+                     "Pass one ParamsModifier per cache context (per block group) to configure "
+                     "them all.")
 
     for i in range(min(len(contexts_kwargs), len(flatten_modifiers)), ):
       contexts_kwargs[i] = cls._modify_context_params(
@@ -754,6 +767,84 @@ class CachedAdapter:
       cls._config_messages(**contexts_kwargs[i])
 
     return flatten_contexts, contexts_kwargs
+
+  @classmethod
+  @torch.compiler.disable
+  def _warn_zero_cache(cls,
+                       block_adapter: BlockAdapter,
+                       context_manager: Any,
+                       only_when_run_finished: bool = False) -> None:
+    """Warn once per context that ran denoising steps without ever hitting the cache.
+
+    A zero-hit context is not an error -- a strict threshold, an all-compute mask or an explicit
+    ``max_cached_steps=0`` all produce one -- but two of its causes are silent misconfigurations
+    that look like a working cache: a warmup window longer than the steps a transformer actually
+    runs (Wan2.2's high-noise denoiser runs only the first slice of the schedule), and a
+    ``steps_computation_mask`` that marks every step as compute. Both are reported here with the
+    numbers, because nothing downstream prints them: the summary shows cached steps, and zero of
+    them reads the same as "cache disabled on purpose".
+
+    :param block_adapter: Normalized adapter whose contexts are inspected.
+    :param context_manager: Manager that owns the contexts.
+    :param only_when_run_finished: Judge only once the run is over. The persistent path calls this
+      after every single forward, where a healthy run is indistinguishable from a misconfigured
+      one for as long as it is still inside its warmup window. It therefore needs a configured
+      ``num_inference_steps`` to know when a run ended: a transformer-only context whose step count
+      is unknown is never judged here.
+    """
+
+    warned = getattr(context_manager, "_cache_dit_zero_cache_warned", None)
+    if warned is None:
+      warned = set()
+      context_manager._cache_dit_zero_cache_warned = warned
+
+    contexts = getattr(context_manager, "_cached_context_manager", None)
+    if not isinstance(contexts, dict):
+      # A diagnostic must never fail a generation: a downstream manager that keeps its contexts
+      # somewhere else is not worth raising over.
+      return
+    for name in BlockAdapter.flatten(block_adapter.unique_blocks_name):
+      if name in warned:
+        continue
+      context = contexts.get(name)
+      if context is None:
+        # A diagnostic must never fail a generation: a context name that drifted after a partial
+        # release is not worth raising over.
+        continue
+      cache_config = context.cache_config
+      executed = context.executed_steps
+      if only_when_run_finished:
+        steps = cache_config.num_inference_steps
+        if steps is None or executed < steps:
+          # This path runs after every single forward, and without a known run length there is no
+          # signal that says "the run is over": a healthy run and a misconfigured one look the same
+          # while it is still inside its warmup window, and past it a single missed step says
+          # nothing about the rest. Judging here would report every transformer-only inference, so
+          # the persistent path only reports what a configured step count can prove. A staged
+          # denoiser that runs part of the schedule must therefore set its own `num_inference_steps`.
+          continue
+      # Both CFG branches count: a context whose conditional branch hits while the unconditional
+      # one never does is a hit, and one where neither does is a miss.
+      hits = (context.get_accumulated_cached_steps() + context.get_cfg_accumulated_cached_steps())
+      if executed <= 0 or hits > 0:
+        continue
+      warned.add(name)
+      if cache_config.max_cached_steps == 0:
+        # An explicit opt-out: zero hits is the requested behaviour, not a misconfiguration.
+        continue
+      warmup = set(context.warmup_steps)
+      if all(step in warmup for step in range(executed)):
+        logger.warning(f"Cache context '{name}' ran {executed} step(s) and hit the cache 0 times: "
+                       f"every step fell inside max_warmup_steps={cache_config.max_warmup_steps}, "
+                       "which is a warmup window rather than a cache. Lower it "
+                       "(DBCacheConfig(max_warmup_steps=...) / --cache-config 'ws=...'), or give "
+                       "this transformer its own ParamsModifier when it runs only part of the "
+                       "schedule.")
+      else:
+        logger.warning(f"Cache context '{name}' ran {executed} step(s) and hit the cache 0 times "
+                       f"(residual_diff_threshold={cache_config.residual_diff_threshold}, "
+                       f"max_cached_steps={cache_config.max_cached_steps}). The threshold may be "
+                       "too strict, or steps_computation_mask may mark every step as compute.")
 
   @classmethod
   def _modify_context_params(
@@ -928,6 +1019,11 @@ class CachedAdapter:
 
         if context_manager.persistent_context and context_manager.is_pre_refreshed():
           cls.apply_stats_hooks(block_adapter)
+          # A transformer-only adapter has no per-call wrapper, so this is the only place its
+          # contexts are seen after a run -- and it is exactly where a too-long warmup silently
+          # produces a zero-hit context. It runs after every single forward, so it may only judge
+          # once the run is over.
+          cls._warn_zero_cache(block_adapter, context_manager, only_when_run_finished=True)
 
       return outputs
 

@@ -194,8 +194,9 @@ python3 -m cache_dit.serve /path/to/FLUX.1-dev \
 
 > **Experimental.** Automatic adaptation logs a warning on the first inference. Check the output
 > quality; if it is off, set a `BlockAdapter` manually. The probe never falls back to signature
-> inspection: an undecidable output order, an undescribable stack, a second denoiser, or a block
-> whose forward has no `hidden_states` parameter all raise.
+> inspection: an undecidable output order, an undescribable stack, or a block whose forward has no
+> `hidden_states` parameter all raise. A pipeline with several denoisers (`transformer` +
+> `transformer_2`, as Wan 2.2 does) is probed in full, one cache context per denoiser.
 
 It combines with the other optimizations; smoke-tested on FLUX.1-dev and FLUX.2-klein-9B:
 
