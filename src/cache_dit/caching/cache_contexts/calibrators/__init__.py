@@ -1,7 +1,7 @@
 from .base import CalibratorBase
 from .taylorseer import TaylorSeerCalibrator
 from .foca import FoCaCalibrator
-from .dmd import DMDCalibrator
+from .dmd import DMDCalibrator, validate_dmd_params, PARTIAL_RESET_HINT
 from .svd import SVDCalibrator, validate_svd_params
 from .hicache import HiCacheCalibrator, validate_hicache_params
 from .brace import BRACECalibrator, validate_brace_params
@@ -206,17 +206,39 @@ class DMDCalibratorConfig(CalibratorConfig):
   #    ``driver="gesvd"``.
   dmd_svd_precision: str = "medium"
 
+  def __post_init__(self):
+    """Validate the DMD fields that are already filled in.
+
+    A partially reset config (any of the four DMD fields is `None`) is skipped here: `reset()`
+    is how `refresh_context` and `ParamsModifier` express "only override these fields", and the
+    merged config is validated at the calibrator entry point instead.
+
+    :raises ValueError: When every DMD field carries a value and one of them is out of range.
+    """
+
+    values = (self.dmd_history, self.dmd_rank, self.dmd_ridge, self.dmd_svd_precision)
+    if any(value is None for value in values):
+      return
+    validate_dmd_params(*values)
+
   def strify(self, **kwargs) -> str:
     """Return a compact tag that includes the snapshot-history length and SVD precision.
 
-    :param kwargs: Additional keyword arguments forwarded to the underlying implementation.
+    Fields left as `None` by `reset()` print as `?` instead of raising, because every context
+    logs its config (including a partially reset one) while it is being built.
+
+    :param kwargs: Set `details=True` for a human-readable summary tag.
     :returns: A compact DMD tag for logs, summaries, or filenames.
     """
 
-    prec = self.dmd_svd_precision[0]
+    history = self.dmd_history if self.dmd_history is not None else "?"
+    precision = self.dmd_svd_precision
     if kwargs.get("details", False):
-      return f"DMD_H({self.dmd_history}, {self.dmd_svd_precision})"
-    return f"DMDH{self.dmd_history}{prec}" if prec != "m" else f"DMDH{self.dmd_history}"
+      return f"DMD_H({history}, {precision if precision is not None else '?'})"
+    if precision is None:
+      return f"DMDH{history}"
+    prec = precision[0]
+    return f"DMDH{history}{prec}" if prec != "m" else f"DMDH{history}"
 
   def to_kwargs(self) -> Dict:
     """Translate config fields into `DMDCalibrator` init kwargs.
@@ -230,6 +252,23 @@ class DMDCalibratorConfig(CalibratorConfig):
     kwargs["ridge"] = self.dmd_ridge
     kwargs["svd_precision"] = self.dmd_svd_precision
     return kwargs
+
+
+def validate_calibrator_config(config: Optional[CalibratorConfig]) -> None:
+  """Reject a calibrator configuration that only `reset()` could have produced.
+
+  `enable_cache` is handed the final configuration, so a fragment left by `reset()` has nothing to
+  merge with there: its `None` switches would simply build no calibrator. `refresh_context` and a
+  `ParamsModifier` do not pass through here, they merge the fragment first.
+
+  :param config: Calibrator configuration handed to `enable_cache`, if any.
+  :raises ValueError: When the configuration is a partially reset `DMDCalibratorConfig`.
+  """
+
+  if isinstance(config, DMDCalibratorConfig) and any(
+      switch is None for switch in (config.enable_calibrator, config.enable_encoder_calibrator)):
+    raise ValueError("calibrator_config is not a complete config, "
+                     f"{PARTIAL_RESET_HINT}.")
 
 
 @dataclasses.dataclass

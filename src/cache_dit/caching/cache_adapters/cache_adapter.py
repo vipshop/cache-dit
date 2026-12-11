@@ -17,6 +17,7 @@ from ..block_adapters import BlockAdapterRegister
 from ..cache_contexts import ContextManager
 from ..cache_contexts import BasicCacheConfig
 from ..cache_contexts import CalibratorConfig
+from ..cache_contexts.calibrators import validate_calibrator_config
 from ..cache_blocks import UnifiedBlocks
 from ...utils import is_pipeline
 from ...utils import iter_transformer_modules
@@ -356,6 +357,11 @@ class CachedAdapter:
       assert cache_type == cache_config.cache_type, (
         f"cache_type from context_kwargs ({cache_type}) must be the same "
         f"as that from cache_config ({cache_config.cache_type}).")
+
+    calibrator_config: CalibratorConfig = context_kwargs.get("calibrator_config", None)
+    if calibrator_config is not None:
+      # Nothing merges a `reset()` fragment at this entry, so it must not pass as a config.
+      validate_calibrator_config(calibrator_config)
 
     return context_kwargs
 

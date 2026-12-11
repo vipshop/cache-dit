@@ -147,6 +147,10 @@ class SVDState:
     self._dc_cur: List[Optional[torch.Tensor]] = [None] * self.order
     self._ema_step: Optional[int] = None
     self._warned = False
+    # Whether the fitted basis lost every usable direction (an all-zero first anchor, or an
+    # overflow of the 1 / sigma normalisation). A degenerate basis reuses the anchor directly.
+    self._degenerate = False
+    self._warned_degenerate = False
 
   def mark_step_begin(self):
     """Advance the logical step counter by one."""
@@ -189,6 +193,13 @@ class SVDState:
     V = Vh[:rank].mT.contiguous()
     sigma = S[:rank].clone()
     retained = float(energy[:rank].sum() / total) if total > 0 else 1.0
+    # Only an all-zero anchor leaves a zero singular value here: the `valid` bound above keeps
+    # every other rank-deficient spectrum strictly positive, so this is the sole trigger.
+    self._degenerate = bool((sigma <= 0).any().item())
+    if self._degenerate and not self._warned_degenerate:
+      logger.warning("SVD-Cache basis is degenerate (a retained singular value is zero, e.g. "
+                     "from an all-zero first anchor); this stream reuses the anchor directly.")
+      self._warned_degenerate = True
     logger.info(f"SVD-Cache basis fitted: rank={rank}/{S.numel()} "
                 f"(tau={self.tau}, max_rank={self.max_rank}), "
                 f"retained_energy={retained:.4f}")
@@ -196,6 +207,12 @@ class SVDState:
 
   def _split(self, Y: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split a block tensor into its principal part, residual, and coefficients.
+
+    A degenerate basis skips the projection: the principal part and the coefficients stay zero
+    and the residual keeps the whole anchor. A basis that is degenerate from its first anchor
+    (all-zero anchor) thereby makes every predictor reuse the anchor exactly, with every
+    intermediate finite; a basis that turns degenerate later (a 1 / sigma overflow) drops its
+    Taylor ladder at that point, so it reuses the anchor from then on.
 
     :param Y: Full-compute block tensor in the reference shape.
     :returns: ``(principal, residual, coeff)`` — the first two in the reference shape and
@@ -210,7 +227,27 @@ class SVDState:
     sigma = sigma.clamp_min(torch.finfo(sigma.dtype).tiny)
     X = Y.reshape(-1, Y.shape[-1]).to(torch.float32)
     coeff = X @ V  # [M, k]
-    principal = ((coeff / sigma) * sigma) @ V.mT
+    if self._degenerate:
+      return (torch.zeros_like(Y), Y.clone(), torch.zeros_like(coeff))
+
+    scaled = coeff / sigma  # [M, k]
+    # This runs on every update (a full compute step) and never on a cached step, and it reads
+    # back one value per update; unlike a full-tensor isfinite it adds no [B, S, D] reduction
+    # to every cached step.
+    if not torch.isfinite(scaled).all():
+      if not self._warned_degenerate:
+        logger.warning("SVD-Cache projection overflowed (1 / sigma); reusing the anchor "
+                       "directly for the rest of this inference.")
+        self._warned_degenerate = True
+      self._degenerate = True
+      # Start over exactly like a basis that was degenerate from its first anchor: the ladder
+      # and the EMA of the intact basis would keep forecasting from the zeroed coefficients.
+      self._dc_prev = [None] * self.order
+      self._dc_cur = [None] * self.order
+      self.ema = None
+      return (torch.zeros_like(Y), Y.clone(), torch.zeros_like(coeff))
+
+    principal = (scaled * sigma) @ V.mT
     residual = X - principal
     return (principal.to(Y.dtype).reshape(Y.shape), residual.to(Y.dtype).reshape(Y.shape), coeff)
 

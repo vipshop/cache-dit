@@ -55,6 +55,8 @@ class CachedContextManager:
     self._softcache_probe_installed = None
     self._softcache_warned_no_probe = False
     self._softcache_warned_unconditioned_probe = False
+    self._warned_step_mask_past_end = False
+    self._warned_static_mask_cold_start = False
     self.reset_softcache()
 
   def configure_seacache(self, scheduler=None, parallelism_config=None, transformers=()):
@@ -557,6 +559,8 @@ class CachedContextManager:
     self._softcache_pipe = None
     self._remove_softcache_probe()
     self.reset_softcache()
+    self._warned_step_mask_past_end = False
+    self._warned_static_mask_cold_start = False
 
   @contextlib.contextmanager
   def enter_context(self, cached_context: CachedContext | str):
@@ -803,6 +807,18 @@ class CachedContextManager:
     return cached_context.is_in_full_compute_steps()
 
   @torch.compiler.disable
+  def is_step_covered_by_mask(self) -> bool:
+    cached_context = self.get_context()
+    assert cached_context is not None, "cached_context must be set before"
+    return cached_context.is_step_covered_by_mask()
+
+  @torch.compiler.disable
+  def has_stored_Bn_value(self) -> bool:
+    cached_context = self.get_context()
+    assert cached_context is not None, "cached_context must be set before"
+    return cached_context.has_stored_Bn_value()
+
+  @torch.compiler.disable
   def is_steps_computation_mask_enabled(self) -> bool:
     cached_context = self.get_context()
     assert cached_context is not None, "cached_context must be set before"
@@ -872,22 +888,28 @@ class CachedContextManager:
       parallelized: bool = False,
       prefix: str = "Fn",  # for debugging
   ) -> bool:
-    # Special case for threshold, 0.0 means the threshold is disabled, -1.0 means
-    # the threshold is always enabled, -2.0 means the shape is not matched.
+    # Recorded diff sentinels: -0.0 means the threshold is disabled, -2.0 means the two probes do
+    # not share a shape and a device, -1.0 means the threshold is always enabled. The probes are
+    # compared first, so a mismatching pair answers -2.0 even for a threshold of 1.0 or more.
     if threshold <= 0.0:
       self.add_residual_diff(-0.0)
+      return False
+
+    if t1.shape != t2.shape or t1.device != t2.device:
+      # The shape/device comparison has to run before the "always similar" bypass below,
+      # otherwise a mismatched pair would be reported as cacheable.
+      if logger.isEnabledFor(logging.DEBUG):
+        if t1.shape != t2.shape:
+          logger.debug(f"{prefix}, shape error: {t1.shape} != {t2.shape}")
+        else:
+          logger.debug(f"{prefix}, device error: {t1.device} != {t2.device}")
+      self.add_residual_diff(-2.0)
       return False
 
     if threshold >= 1.0:
       # If threshold is 1.0 or more, we consider them always similar.
       self.add_residual_diff(-1.0)
       return True
-
-    if t1.shape != t2.shape:
-      if logger.isEnabledFor(logging.DEBUG):
-        logger.debug(f"{prefix}, shape error: {t1.shape} != {t2.shape}")
-      self.add_residual_diff(-2.0)
-      return False
 
     if all((
         self.enable_separate_cfg(),
@@ -906,8 +928,11 @@ class CachedContextManager:
         raw_diff = (t1 - t2).abs()  # [B, seq_len, d]
         token_m_df = raw_diff.mean(dim=-1)  # [B, seq_len]
         token_m_t1 = t1.abs().mean(dim=-1)  # [B, seq_len]
-        # D = (t1 - t2) / t1 = 1 - (t2 / t1), if D = 0, then t1 = t2.
-        token_diff = token_m_df / token_m_t1  # [B, seq_len]
+        # D = (t1 - t2) / t1 = 1 - (t2 / t1), if D = 0, then t1 = t2. The divisor is clamped so
+        # that an unchanged zero reference token gives 0 instead of nan. A zero reference token
+        # that did change has an unbounded relative diff: it stays selected as an important
+        # token, and the zero-reference rule below then answers for the whole step.
+        token_diff = token_m_df / token_m_t1.clamp_min(torch.finfo(token_m_t1.dtype).tiny)
         condition: torch.Tensor = token_diff > condition_thresh  # [B, seq_len]
         if condition.sum() > 0:
           condition = condition.unsqueeze(-1)  # [B, seq_len, 1]
@@ -926,10 +951,25 @@ class CachedContextManager:
         dist.all_reduce(mean_diff, op=dist.ReduceOp.AVG)
         dist.all_reduce(mean_t1, op=dist.ReduceOp.AVG)
 
-      # D = (t1 - t2) / t1 = 1 - (t2 / t1), if D = 0, then t1 = t2.
-      # Futher, if we assume that (H(t,  0) - H(t-1,0)) ~ 0, then,
-      # H(t-1,n) ~ H(t  ,n), which means the hidden states are similar.
-      diff = (mean_diff / mean_t1).item()
+      # One read-back for both means: this runs on every dynamic decision.
+      mean_diff_v, mean_t1_v = torch.stack([mean_diff, mean_t1]).tolist()
+      if mean_t1_v > 0.0:
+        # D = (t1 - t2) / t1 = 1 - (t2 / t1), if D = 0, then t1 = t2.
+        # Futher, if we assume that (H(t,  0) - H(t-1,0)) ~ 0, then,
+        # H(t-1,n) ~ H(t  ,n), which means the hidden states are similar.
+        diff = mean_diff_v / mean_t1_v
+        if logger.isEnabledFor(logging.DEBUG):
+          logger.debug(f"{prefix}, diff: {diff:.6f}, threshold: {threshold:.6f}")
+        self.add_residual_diff(diff)
+        return diff < threshold
+
+      # A zero reference has no relative diff. Two bit-identical all-zero tensors carry no
+      # change at all, so they are similar; anything else is explicitly not cacheable and
+      # must not be folded into the residual statistics.
+      if mean_diff_v == 0.0:
+        self.add_residual_diff(0.0)
+        return True
+      return False
 
     if logger.isEnabledFor(logging.DEBUG):
       logger.debug(f"{prefix}, diff: {diff:.6f}, threshold: {threshold:.6f}")
@@ -937,6 +977,28 @@ class CachedContextManager:
     self.add_residual_diff(diff)
 
     return diff < threshold
+
+  @torch.compiler.disable
+  def _states_comparable(self, prev: torch.Tensor, cur: torch.Tensor) -> bool:
+    """Check that two probe tensors may be handed to `similarity` at all.
+
+    This is the only guard a class-level `similarity` patch cannot bypass, so it records the
+    `-2.0` sentinel itself instead of relying on the threshold comparison. It returns before any
+    collective of `similarity`, so under `parallelized=True` every rank has to reach the same
+    verdict, which holds because the ranks compare shards of one shape on one device.
+
+    :param prev: Probe tensor stored by the previous full compute step.
+    :param cur: Probe tensor of the current step.
+    :returns: Whether both tensors share a shape and a device.
+    """
+
+    if prev.shape != cur.shape or prev.device != cur.device:
+      if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(f"probe states not comparable: {tuple(prev.shape)}@{prev.device} vs "
+                     f"{tuple(cur.shape)}@{cur.device}")
+      self.add_residual_diff(-2.0)
+      return False
+    return True
 
   @torch.compiler.disable
   def seacache_similarity(
@@ -958,14 +1020,15 @@ class CachedContextManager:
     :returns: Whether the filtered probes satisfy the existing threshold.
     """
 
-    if threshold <= 0.0 or threshold >= 1.0:
-      return self.similarity(
-        t1,
-        t2,
-        threshold=threshold,
-        parallelized=parallelized,
-        prefix=prefix,
-      )
+    if threshold >= 1.0:
+      # Always similar, answered here rather than through `similarity`: the anchor and the raw
+      # probe legitimately differ in shape (a context-parallel probe is a local shard), which
+      # `similarity` would report as not comparable.
+      self.add_residual_diff(-1.0)
+      return True
+    if threshold <= 0.0:
+      self.add_residual_diff(-0.0)
+      return False
     if all((
         self.enable_separate_cfg(),
         self.is_separate_cfg_step(),
@@ -1102,6 +1165,9 @@ class CachedContextManager:
       else:
         self._debugging_set_buffer(f"{prefix}_buffer")
         self.set_buffer(f"{prefix}_buffer", buffer)
+    # This method is the only write point of a full compute step, so a static step mask
+    # reads its "is there anything to reuse" answer from here.
+    self.get_context().mark_Bn_value_stored()
 
   @torch.compiler.disable
   def get_Bn_buffer(self, prefix: str = "Bn") -> torch.Tensor:
@@ -1258,9 +1324,27 @@ class CachedContextManager:
     if self.is_steps_computation_mask_enabled():
       if self.is_in_full_compute_steps():
         return False
-      else:  # In cache steps, dynaimic/static cache allowed
-        if self.get_steps_computation_policy() == "static":
-          return True
+      # In cache steps, dynaimic/static cache allowed
+      if not self.is_step_covered_by_mask():
+        # Past the end of the mask nothing declares the step cacheable, so judge it exactly
+        # like a dynamic step instead of caching it forever.
+        if not self._warned_step_mask_past_end:
+          mask = self.get_context().cache_config.steps_computation_mask
+          logger.warning(f"{prefix}, step {self.get_current_step()} is past the end of "
+                         f"steps_computation_mask ({len(mask)} entries), falling back to "
+                         "the dynamic residual-diff judgement.")
+          self._warned_step_mask_past_end = True
+      elif self.get_steps_computation_policy() == "static":
+        if not self.has_stored_Bn_value():
+          # This branch has nothing to reuse yet, e.g. a mask whose first entry is 0
+          # truncates warmup to nothing, or the first step after a refresh. Compute it.
+          if not self._warned_static_mask_cold_start:
+            logger.warning(f"{prefix}, static steps_computation_mask has no stored Bn value "
+                           "for the current CFG branch yet, so the step is computed instead "
+                           "of reusing a missing buffer.")
+            self._warned_static_mask_cold_start = True
+          return False
+        return True
 
     # max cached steps
     max_cached_steps = self.get_max_cached_steps()
@@ -1331,14 +1415,29 @@ class CachedContextManager:
       prev_states_tensor = self.get_Fn_buffer(prefix)
 
     # Dynamic cache according to the residual diff
-    similarity = self.seacache_similarity if self.is_seacache_enabled() else self.similarity
-    can_cache = prev_states_tensor is not None and similarity(
-      prev_states_tensor,
-      states_tensor,
-      threshold=threshold,
-      parallelized=parallelized,
-      prefix=prefix,
-    )
+    if self.is_seacache_enabled():
+      # SeaCache compares a probe against a filtered anchor of another shape on purpose, so the
+      # comparability guard must not run here (it would skip the SeaCache bookkeeping too).
+      can_cache = prev_states_tensor is not None and self.seacache_similarity(
+        prev_states_tensor,
+        states_tensor,
+        threshold=threshold,
+        parallelized=parallelized,
+        prefix=prefix,
+      )
+    else:
+      # Short-circuit in the original order: no previous value, then comparability, then diff.
+      can_cache = prev_states_tensor is not None
+      if can_cache:
+        can_cache = self._states_comparable(prev_states_tensor, states_tensor)
+      if can_cache:
+        can_cache = self.similarity(
+          prev_states_tensor,
+          states_tensor,
+          threshold=threshold,
+          parallelized=parallelized,
+          prefix=prefix,
+        )
     if can_cache and self.is_seacache_enabled():
       self.remove_buffer(self._seacache_current_key(prefix))
     return can_cache

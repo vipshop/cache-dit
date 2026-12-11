@@ -181,7 +181,7 @@ class CachedBlocks_Pattern_3_4_5(CachedBlocks_Pattern_Base):
       else:
         if new_encoder_hidden_states is not None:
           self.context_manager.set_Bn_encoder_buffer(
-            new_encoder_hidden_states_residual,
+            new_encoder_hidden_states,
             prefix=f"{self.cache_prefix}_Bn_hidden_states",
           )
 
