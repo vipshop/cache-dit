@@ -418,9 +418,11 @@ def _enable_cache_impl(
                    "`calibrator_config` parameter instead!")
     from .cache_contexts.calibrators import TaylorSeerCalibratorConfig
 
+    # This config is final, so a switch that was not passed, or passed as `None`, means off. Left
+    # as `None` it would read as a `reset()` fragment, which `enable_cache` refuses.
     calibrator_config = TaylorSeerCalibratorConfig(
-      enable_calibrator=kwargs.get("enable_taylorseer"),
-      enable_encoder_calibrator=kwargs.get("enable_encoder_taylorseer"),
+      enable_calibrator=kwargs.get("enable_taylorseer") or False,
+      enable_encoder_calibrator=kwargs.get("enable_encoder_taylorseer") or False,
       calibrator_cache_type=kwargs.get("taylorseer_cache_type", "residual"),
       taylorseer_order=kwargs.get("taylorseer_order", 1),
     )

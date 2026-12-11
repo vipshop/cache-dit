@@ -1,7 +1,7 @@
-from .base import CalibratorBase
+from .base import CalibratorBase, PARTIAL_RESET_HINT_TEMPLATE
 from .taylorseer import TaylorSeerCalibrator
 from .foca import FoCaCalibrator
-from .dmd import DMDCalibrator, validate_dmd_params, PARTIAL_RESET_HINT
+from .dmd import DMDCalibrator, validate_dmd_params
 from .svd import SVDCalibrator, validate_svd_params
 from .hicache import HiCacheCalibrator, validate_hicache_params
 from .brace import BRACECalibrator, validate_brace_params
@@ -255,20 +255,33 @@ class DMDCalibratorConfig(CalibratorConfig):
 
 
 def validate_calibrator_config(config: Optional[CalibratorConfig]) -> None:
-  """Reject a calibrator configuration that only `reset()` could have produced.
+  """Reject a calibrator configuration that was only partially reset, for any calibrator.
 
-  `enable_cache` is handed the final configuration, so a fragment left by `reset()` has nothing to
-  merge with there: its `None` switches would simply build no calibrator. `refresh_context` and a
-  `ParamsModifier` do not pass through here, they merge the fragment first.
+  `reset()` leaves the enable switches as `None`. `enable_cache` is handed the final configuration,
+  so a fragment has nothing to merge with there: with both switches unset it builds no calibrator
+  and runs as plain DBCache under the calibrator's name, and a tag that formats a `None`
+  hyper-parameter raises a `TypeError` in the first log line. `refresh_context` and a
+  `ParamsModifier` do not pass through here; they merge the fragment into the existing config.
 
-  :param config: Calibrator configuration handed to `enable_cache`, if any.
-  :raises ValueError: When the configuration is a partially reset `DMDCalibratorConfig`.
+  Only the two switches are inspected. An explicit `False` is a value, and a `None` elsewhere is
+  left to the calibrator's own validation (the loader's reset path leaves `calibrator_kwargs`
+  unset, BeziCast's `rho` is optional).
+
+  :param config: Calibrator configuration handed to `enable_cache`. `None` is a no-op, and so is
+      any value that is not a `CalibratorConfig`: it fails where it is used, not here.
+  :raises ValueError: When the configuration is a partially reset `CalibratorConfig`.
   """
 
-  if isinstance(config, DMDCalibratorConfig) and any(
-      switch is None for switch in (config.enable_calibrator, config.enable_encoder_calibrator)):
-    raise ValueError("calibrator_config is not a complete config, "
-                     f"{PARTIAL_RESET_HINT}.")
+  if not isinstance(config, CalibratorConfig):
+    return
+  switches = ("enable_calibrator", "enable_encoder_calibrator")
+  unset = [switch for switch in switches if getattr(config, switch) is None]
+  if unset:
+    config_name = type(config).__name__
+    raise ValueError(f"calibrator_config is not a complete config: "
+                     f"{'/'.join(unset)} of {config_name} "
+                     f"{'is' if len(unset) == 1 else 'are'} None; "
+                     f"{PARTIAL_RESET_HINT_TEMPLATE.format(config=config_name)}.")
 
 
 @dataclasses.dataclass

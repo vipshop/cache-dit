@@ -70,7 +70,7 @@ from typing import Dict, List, Tuple
 
 import torch
 
-from .base import CalibratorBase
+from .base import CalibratorBase, PARTIAL_RESET_HINT_TEMPLATE
 
 from ....logger import init_logger
 
@@ -80,10 +80,8 @@ _SVD_PRECISIONS = ("low", "medium", "high")
 _SVD_LOWRANK_NITER = 1
 _SVD_LOWRANK_SEED = 0
 
-PARTIAL_RESET_HINT = (
-  "a partially reset DMDCalibratorConfig (fields left as None) is only an increment for "
-  "`refresh_context` or a `ParamsModifier` override fragment, where the unset fields are merged "
-  "from the existing config; it cannot be used on its own")
+# Names the config class by hand: importing it here would be circular.
+_DMD_PARTIAL_RESET_HINT = PARTIAL_RESET_HINT_TEMPLATE.format(config="DMDCalibratorConfig")
 
 
 def validate_dmd_params(
@@ -107,7 +105,7 @@ def validate_dmd_params(
   for name, value in (("dmd_history", history), ("dmd_rank", rank), ("dmd_ridge", ridge),
                       ("dmd_svd_precision", svd_precision)):
     if value is None:
-      raise ValueError(f"{name} is None: {PARTIAL_RESET_HINT}.")
+      raise ValueError(f"{name} is None: {_DMD_PARTIAL_RESET_HINT}.")
   if svd_precision not in _SVD_PRECISIONS:
     raise ValueError(f"dmd_svd_precision must be one of {_SVD_PRECISIONS}, "
                      f"got {svd_precision!r}.")
