@@ -470,22 +470,26 @@ def _adaln_offload_target_names(transformer: torch.nn.Module) -> list[str]:
 
 
 def _move_to_device_without_adaln(module: torch.nn.Module, device: torch.device) -> None:
-  """Move every leaf of `module` to `device`, leaving the `adaln_proj` tables on the host.
+  """Move `module` to `device`, leaving `adaln_proj` submodules on the host.
 
-  `module.to(device)` would take the whole 62 GiB of a MiniMax-H3 checkpoint up even when the
-  memoized AdaLN tables make 24 GiB of it dead weight; moving the leaves one by one keeps the device
-  peak at the resident size. Only used without tensor parallelism and quantization, where every leaf
-  is a plain tensor.
+  `module.to(device)` would pull all 24.2 GiB of MiniMax-H3 `adaln_proj` projections onto the
+  device even when `--adaln-online` makes them dead weight after plan precomputation. Subtrees
+  without `adaln_proj` move via `nn.Module.to(device)` so quantized tensor subclasses (such as
+  TorchAO FP8/NVFP4 or bitsandbytes weights) keep their `.to()` semantics intact.
 
-  :param module: Transformer whose leaves are moved.
+  :param module: Transformer (or subtree) to move.
   :param device: Execution device.
   """
-  for name, parameter in module.named_parameters():
-    if "adaln_proj" not in name:
-      parameter.data = parameter.data.to(device)
-  for name, buffer in module.named_buffers():
-    if "adaln_proj" not in name:
-      buffer.data = buffer.data.to(device)
+  if not any("adaln_proj" in name for name, _ in module.named_modules()):
+    module.to(device)
+    return
+  for parameter in module.parameters(recurse=False):
+    parameter.data = parameter.data.to(device)
+  for buffer in module.buffers(recurse=False):
+    buffer.data = buffer.data.to(device)
+  for child_name, child in module.named_children():
+    if "adaln_proj" not in child_name:
+      _move_to_device_without_adaln(child, device)
 
 
 def maybe_adaln_host_residency(
@@ -580,13 +584,13 @@ def maybe_adaln_host_residency(
   # rebinds `parameter.data`, so a `module.to()` afterwards would copy those tables back and leave
   # the mirror stale. `--parallel-config tp=N` only places the sharded projections, so the
   # replicated parts (`proj_in`, `token_refiner`, the rope buffer) still need this move.
-  # (`proj_in`, `token_refiner`, the rope buffer) still need this move.
   for name, module in targets:
-    if _is_transformer(name, module):
-      if online and not keep_transformer_resident:
-        _move_to_device_without_adaln(module, device)
-      else:
-        module.to(device)
+    if not _is_transformer(name, module):
+      continue
+    if online:
+      _move_to_device_without_adaln(module, device)
+    else:
+      module.to(device)
 
   installed = False
   for name, module in targets:
@@ -605,8 +609,8 @@ def maybe_adaln_host_residency(
       plans, tables = install_adaln_plan_cache(module, embeddings, compute_device=device)
       logger.info(
         "AdaLN online for module %s: %d plans over %d modulation tables for %d "
-        "timestep vectors; projection weights that are not tensor-parallel shards are "
-        "parked on the host.", name, plans, tables, len(timestep_sets))
+        "timestep vectors; projection weights are parked on the host.", name, plans, tables,
+        len(timestep_sets))
       installed = True
       continue
     if keep_transformer_resident:

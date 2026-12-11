@@ -9,6 +9,7 @@ rather than answered with the wrong table. Both are silent failures in a benchma
 import gc
 import weakref
 
+import pytest
 import torch
 import torch.nn as nn
 from torch._dynamo.utils import counters
@@ -75,6 +76,7 @@ def test_hits_are_bit_identical_and_pairs_do_not_collide():
     transformer,
     minimax_h3_adaln_timestep_sets([1.0, 0.968, 0.888, 0.75, 0.533, 0.232, 0.0],
                                    reference_level=0.999))
+  assert all(not temb.requires_grad and temb.grad_fn is None for temb in embeddings)
 
   expected = [[table(temb) for temb in embeddings] for table in tables]
   plans, count = install_adaln_plan_cache(transformer,
@@ -90,6 +92,7 @@ def test_hits_are_bit_identical_and_pairs_do_not_collide():
       assert len(got) == 6
       for chunk, reference in zip(got, want):
         assert chunk.shape == reference.shape
+        assert not chunk.requires_grad and chunk.grad_fn is None
         assert torch.equal(chunk, reference), "a memoized table must be bit-identical"
   # A single-row embedding and a two-row one sharing the first value must not share a plan.
   single = embeddings[0]
@@ -128,6 +131,7 @@ def test_unannounced_timestep_is_recomputed_not_answered_stale():
     want = reference(unseen)
   got = table(unseen)
   for chunk, expected in zip(got, want):
+    assert not chunk.requires_grad and chunk.grad_fn is None
     assert torch.equal(chunk, expected), "a miss must recompute the table, not reuse another one"
 
 
@@ -213,3 +217,42 @@ def test_adaln_plan_cache_does_not_recompile_under_torch_compile(monkeypatch):
       assert "_adaln_slot_id" not in transformer.blocks[0].adaln_proj.state_dict()
   finally:
     torch._dynamo.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="TP DTensor parking requires CUDA")
+def test_tp_dtensor_adaln_weights_park_on_cpu_and_recompute_on_miss(tmp_path):
+  """TP-sharded `adaln_proj` DTensor weights park on CPU and survive cache hits and misses."""
+  import torch.distributed as dist
+  from torch.distributed.device_mesh import DeviceMesh
+  from torch.distributed.tensor import DTensor, Replicate
+  from torch.distributed.tensor.parallel import ColwiseParallel, parallelize_module
+
+  store = dist.FileStore(str(tmp_path / "store"), 1)
+  dist.init_process_group("nccl", store=store, rank=0, world_size=1)
+  try:
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    torch.manual_seed(0)
+    transformer = _TinyTransformer(num_blocks=1).to(device=device, dtype=torch.bfloat16).eval()
+    table = transformer.blocks[0].adaln_proj
+    parallelize_module(
+      transformer.blocks[0],
+      DeviceMesh("cuda", [0]),
+      {"adaln_proj.linear": ColwiseParallel(output_layouts=Replicate())},
+    )
+    announced = adaln_plan_tembeddings(transformer, [[0.0]])
+    unseen = adaln_plan_tembeddings(transformer, [[0.25]])[0]
+    with torch.no_grad():
+      refs = [(announced[0], table(announced[0])), (unseen, table(unseen))]
+
+    install_adaln_plan_cache(transformer, announced, compute_device=device, keep_weights_on="cpu")
+
+    assert isinstance(table.linear.weight, DTensor)
+    assert table.linear.weight.device.type == table.linear.weight._local_tensor.device.type == "cpu"
+    assert table.linear.bias.device.type == table._adaln_slot_id.device.type == "cpu"
+    for temb, want in refs:
+      for chunk, ref in zip(table(temb), want):
+        assert not chunk.requires_grad and chunk.grad_fn is None and torch.equal(chunk, ref)
+    assert table.linear.weight.device.type == table._adaln_slot_id.device.type == "cpu"
+  finally:
+    dist.destroy_process_group()
