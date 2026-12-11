@@ -4,6 +4,14 @@ from ....logger import init_logger
 
 logger = init_logger(__name__)
 
+# Template of the explanation `validate_calibrator_config` and `validate_dmd_params` share:
+# `str.format(config=<class name>)` turns it into a sentence. It lives here because `dmd.py`
+# cannot import the package that imports it.
+PARTIAL_RESET_HINT_TEMPLATE = (
+  "a partially reset {config} (fields left as None) is only an increment for "
+  "`refresh_context` or a `ParamsModifier` override, to be merged into a calibrator config that "
+  "is already complete; it cannot be used on its own")
+
 
 class CalibratorBase:
   """Abstract interface implemented by all cache calibrator backends."""

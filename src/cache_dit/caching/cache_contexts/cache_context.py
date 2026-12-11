@@ -1,7 +1,8 @@
 # The cache context codebase is adapted from FBCache. Over time its codebase
 # diverged a lot, and context API is no longer compatible with FBCache.
-import logging
 import dataclasses
+import logging
+import math
 from collections import defaultdict
 from typing import Any, DefaultDict, Dict, List, Optional, Union, Tuple
 
@@ -95,6 +96,11 @@ class CachedContext:
         if self.cache_config.enable_separate_cfg:
           self.cfg_encoder_calibrator = Calibrator(self.calibrator_config)
 
+    # Whether a full compute step already stored this branch's Bn value. Kept per CFG branch,
+    # and as plain attributes rather than dataclass fields, so the config surface is unchanged.
+    self._bn_value_stored = False
+    self._bn_value_stored_cfg = False
+
   def enable_calibrator(self):
     if self.calibrator_config is not None:
       return self.calibrator_config.enable_calibrator
@@ -142,6 +148,32 @@ class CachedContext:
 
   def clear_buffers(self):
     self.buffers.clear()
+    # Without the buffers there is nothing left to reuse, so the static step mask has to see
+    # the flags go with them.
+    self._bn_value_stored = False
+    self._bn_value_stored_cfg = False
+
+  def mark_Bn_value_stored(self):
+    """Record that a full compute step stored a reusable Bn value for the current branch."""
+
+    if self.is_separate_cfg_step():
+      self._bn_value_stored_cfg = True
+    else:
+      self._bn_value_stored = True
+
+  def has_stored_Bn_value(self) -> bool:
+    """Return whether the current CFG branch stored a reusable Bn value in this inference.
+
+    A static step computation mask may only reuse a Bn value that a full compute step of the same
+    branch already wrote, e.g. not when `mask[0] == 0` truncates warmup to nothing. The answer is
+    per context and CFG branch: every block group owns a context of its own.
+
+    :returns: Whether the current branch has a stored Bn value.
+    """
+
+    if self.is_separate_cfg_step():
+      return self._bn_value_stored_cfg
+    return self._bn_value_stored
 
   def mark_step_begin(self):
     """Advance step counters and reset per-inference state when needed."""
@@ -174,6 +206,8 @@ class CachedContext:
       self.residual_diffs.clear()
       self.cfg_cached_steps.clear()
       self.cfg_residual_diffs.clear()
+      self._bn_value_stored = False
+      self._bn_value_stored_cfg = False
       # Reset the calibrators cache at the beginning of each inference.
       # reset_cache will set the current step to -1 for calibrator,
       if self.has_calibrators():
@@ -229,6 +263,10 @@ class CachedContext:
   def add_residual_diff(self, diff: float | torch.Tensor):
     if isinstance(diff, torch.Tensor):
       diff = diff.item()
+    if not math.isfinite(diff):
+      # A non-finite diff has no meaning for the accumulated threshold, so it neither
+      # enters the per-step statistics nor the accumulation.
+      return
     # step: executed_steps - 1, not transformer_steps - 1
     step = str(self.get_current_step())
     # Only add the diff if it is not already recorded for this step
@@ -345,6 +383,16 @@ class CachedContext:
     if current_step < len(self.cache_config.steps_computation_mask):
       return self.cache_config.steps_computation_mask[current_step] == 1
     return False
+
+  def is_step_covered_by_mask(self) -> bool:
+    """Return whether the step computation mask addresses the current executed step.
+
+    :returns: Whether `steps_computation_mask` has an entry for the current step index.
+    """
+
+    if self.cache_config.steps_computation_mask is None:
+      return False
+    return self.get_current_step() < len(self.cache_config.steps_computation_mask)
 
   def get_steps_computation_policy(self):
     # If enabled steps_computation_mask w/ static cache, maybe use at the very

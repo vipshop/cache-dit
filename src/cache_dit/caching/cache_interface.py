@@ -119,8 +119,13 @@ def enable_cache(
     from tensor values (Qwen-Image-2.1 uses `img_mask` to derive `repeat_interleave` lengths),
     which fake tensors cannot represent; the probe then runs a real forward.
   :returns: The object that was passed in, with cache-dit hooks and optional optimizations applied.
-    `auto=True` on a pipeline still returns that pipeline, but `BlockAdapter(auto=True)` returns the
-    probed, normalized `AutoBlockAdapter` instead, because the caller's own adapter stays empty.
+    A single transformer module comes back as that module. `auto=True` on a pipeline still returns
+    that pipeline, but `BlockAdapter(auto=True)` returns the probed, normalized `AutoBlockAdapter`
+    instead, because the caller's own adapter stays empty.
+
+  Calling it again on a pipeline that is already cached changes nothing: the cache keeps running
+  the configuration it was enabled with. Release the pipeline with `disable_cache(pipe)` first to
+  apply another one.
 
   Example::
 
@@ -321,9 +326,10 @@ def _enable_cache_impl(
     (bool, default True): whether that probe runs under FakeTensorMode. Pass `probe_fake=False` for
     value-dependent forwards (Qwen-Image-2.1 derives `repeat_interleave` lengths from `img_mask`),
     which fake tensors cannot represent; the probe then runs a real forward.
-  :returns: The object that was passed in, with cache-dit hooks and optional optimizations applied.
-    `auto=True` on a pipeline still returns that pipeline, but `BlockAdapter(auto=True)` returns the
-    probed, normalized `AutoBlockAdapter` instead, because the caller's own adapter stays empty.
+
+  Calling it again on a pipeline that is already cached changes nothing: the cache keeps running
+  the configuration it was enabled with. Release the pipeline with `disable_cache(pipe)` first to
+  apply another one.
 
   Example::
 
@@ -412,9 +418,11 @@ def _enable_cache_impl(
                    "`calibrator_config` parameter instead!")
     from .cache_contexts.calibrators import TaylorSeerCalibratorConfig
 
+    # This config is final, so a switch that was not passed, or passed as `None`, means off. Left
+    # as `None` it would read as a `reset()` fragment, which `enable_cache` refuses.
     calibrator_config = TaylorSeerCalibratorConfig(
-      enable_calibrator=kwargs.get("enable_taylorseer"),
-      enable_encoder_calibrator=kwargs.get("enable_encoder_taylorseer"),
+      enable_calibrator=kwargs.get("enable_taylorseer") or False,
+      enable_encoder_calibrator=kwargs.get("enable_encoder_taylorseer") or False,
       calibrator_cache_type=kwargs.get("taylorseer_cache_type", "residual"),
       taylorseer_order=kwargs.get("taylorseer_order", 1),
     )
@@ -653,20 +661,22 @@ def refresh_context(
     >>> import cache_dit
     >>> from cache_dit import DBCacheConfig
     >>> from diffusers import DiffusionPipeline
-    >>> # Init cache context with num_inference_steps=None (default)
     >>> pipe = DiffusionPipeline.from_pretrained("Qwen/Qwen-Image")
-    >>> pipe = cache_dit.enable_cache(pipe.transformer, cache_config=DBCacheConfig(...))
+    >>> # Transformer-only: `enable_cache` returns the transformer it was given, here with
+    >>> # num_inference_steps=None (default). The pipeline itself is not wrapped.
+    >>> transformer = cache_dit.enable_cache(
+    ...   pipe.transformer, cache_config=DBCacheConfig(num_inference_steps=None))
     >>> # Assume num_inference_steps is 28, and we want to refresh the context
-    >>> cache_dit.refresh_context(pipe.transformer, num_inference_steps=28, verbose=True)
-    >>> output = pipe(...)
-    >>> stats = cache_dit.summary(pipe.transformer)
+    >>> cache_dit.refresh_context(transformer, num_inference_steps=28, verbose=True)
+    >>> output = pipe(...)  # call the pipeline as normal
+    >>> stats = cache_dit.summary(transformer)
     >>> # Update the cache context with new num_inference_steps=50.
-    >>> cache_dit.refresh_context(pipe.transformer, num_inference_steps=50, verbose=True)
+    >>> cache_dit.refresh_context(transformer, num_inference_steps=50, verbose=True)
     >>> output = pipe(...)
-    >>> stats = cache_dit.summary(pipe.transformer)
+    >>> stats = cache_dit.summary(transformer)
     >>> # Update the cache context with new cache_config.
     >>> cache_dit.refresh_context(
-    ...   pipe.transformer,
+    ...   transformer,
     ...   cache_config=DBCacheConfig(
     ...     residual_diff_threshold=0.1,
     ...     max_warmup_steps=10,
@@ -677,7 +687,7 @@ def refresh_context(
     ...   verbose=True,
     ... )
     >>> output = pipe(...)
-    >>> stats = cache_dit.summary(pipe.transformer)
+    >>> stats = cache_dit.summary(transformer)
 
   :param transformer: Transformer module previously passed to `enable_cache`.
   :param force_refresh_kwargs: Either a full `cache_config` / `calibrator_config` pair or shorthand
@@ -729,6 +739,8 @@ def disable_cache(
   from .cache_adapters.auto_cache_adapter import AutoCacheAdapter
 
   AutoCacheAdapter.release_deferred(pipe_or_adapter)
+  # Both releases done, the `__call__` chain can be judged as a whole.
+  CachedAdapter.settle_call_chain(pipe_or_adapter)
   logger.warning(f"Acceleration hooks is disabled for: {cls_name}.")
 
 

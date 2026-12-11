@@ -1,6 +1,7 @@
 import yaml
 import copy
 from typing import Tuple, Optional, Union, Dict
+from .cache_types import CacheType
 from .cache_contexts import (
   DBCacheConfig,
   TaylorSeerCalibratorConfig,
@@ -187,14 +188,20 @@ def load_cache_options_from_dict(cache_kwargs: dict, reset: bool = False) -> dic
                                               if not reset else DBCacheConfig().reset())
       cache_context_kwargs["cache_config"].update(**kwargs)
     else:
-      cache_type = str(kwargs.get("cache_type", None))
-      if cache_type == "DBCache":
-
+      # A config file carries `cache_type` as text, while the runtime compares it against the
+      # `CacheType` enum (`ContextManager`, the summary tag): store the enum, not the string.
+      raw_cache_type = kwargs.get("cache_type", None)
+      cache_type = (CacheType.type(raw_cache_type) if isinstance(raw_cache_type,
+                                                                 (str,
+                                                                  CacheType)) else CacheType.NONE)
+      if cache_type == CacheType.DBCache:
+        kwargs["cache_type"] = cache_type
         cache_context_kwargs["cache_config"] = (DBCacheConfig()
                                                 if not reset else DBCacheConfig().reset())
         cache_context_kwargs["cache_config"].update(**kwargs)
       else:
-        raise ValueError(f"Unsupported cache_type: {cache_type}.")
+        raise ValueError(f"Unsupported cache_type: {raw_cache_type!r} for cache_config, "
+                         "only DBCache is supported here.")
 
     return cache_context_kwargs
 

@@ -1,7 +1,7 @@
-from .base import CalibratorBase
+from .base import CalibratorBase, PARTIAL_RESET_HINT_TEMPLATE
 from .taylorseer import TaylorSeerCalibrator
 from .foca import FoCaCalibrator
-from .dmd import DMDCalibrator
+from .dmd import DMDCalibrator, validate_dmd_params
 from .svd import SVDCalibrator, validate_svd_params
 from .hicache import HiCacheCalibrator, validate_hicache_params
 from .brace import BRACECalibrator, validate_brace_params
@@ -206,17 +206,39 @@ class DMDCalibratorConfig(CalibratorConfig):
   #    ``driver="gesvd"``.
   dmd_svd_precision: str = "medium"
 
+  def __post_init__(self):
+    """Validate the DMD fields that are already filled in.
+
+    A partially reset config (any of the four DMD fields is `None`) is skipped here: `reset()`
+    is how `refresh_context` and `ParamsModifier` express "only override these fields", and the
+    merged config is validated at the calibrator entry point instead.
+
+    :raises ValueError: When every DMD field carries a value and one of them is out of range.
+    """
+
+    values = (self.dmd_history, self.dmd_rank, self.dmd_ridge, self.dmd_svd_precision)
+    if any(value is None for value in values):
+      return
+    validate_dmd_params(*values)
+
   def strify(self, **kwargs) -> str:
     """Return a compact tag that includes the snapshot-history length and SVD precision.
 
-    :param kwargs: Additional keyword arguments forwarded to the underlying implementation.
+    Fields left as `None` by `reset()` print as `?` instead of raising, because every context
+    logs its config (including a partially reset one) while it is being built.
+
+    :param kwargs: Set `details=True` for a human-readable summary tag.
     :returns: A compact DMD tag for logs, summaries, or filenames.
     """
 
-    prec = self.dmd_svd_precision[0]
+    history = self.dmd_history if self.dmd_history is not None else "?"
+    precision = self.dmd_svd_precision
     if kwargs.get("details", False):
-      return f"DMD_H({self.dmd_history}, {self.dmd_svd_precision})"
-    return f"DMDH{self.dmd_history}{prec}" if prec != "m" else f"DMDH{self.dmd_history}"
+      return f"DMD_H({history}, {precision if precision is not None else '?'})"
+    if precision is None:
+      return f"DMDH{history}"
+    prec = precision[0]
+    return f"DMDH{history}{prec}" if prec != "m" else f"DMDH{history}"
 
   def to_kwargs(self) -> Dict:
     """Translate config fields into `DMDCalibrator` init kwargs.
@@ -230,6 +252,36 @@ class DMDCalibratorConfig(CalibratorConfig):
     kwargs["ridge"] = self.dmd_ridge
     kwargs["svd_precision"] = self.dmd_svd_precision
     return kwargs
+
+
+def validate_calibrator_config(config: Optional[CalibratorConfig]) -> None:
+  """Reject a calibrator configuration that was only partially reset, for any calibrator.
+
+  `reset()` leaves the enable switches as `None`. `enable_cache` is handed the final configuration,
+  so a fragment has nothing to merge with there: with both switches unset it builds no calibrator
+  and runs as plain DBCache under the calibrator's name, and a tag that formats a `None`
+  hyper-parameter raises a `TypeError` in the first log line. `refresh_context` and a
+  `ParamsModifier` do not pass through here; they merge the fragment into the existing config.
+
+  Only the two switches are inspected. An explicit `False` is a value, and a `None` elsewhere is
+  left to the calibrator's own validation (the loader's reset path leaves `calibrator_kwargs`
+  unset, BeziCast's `rho` is optional).
+
+  :param config: Calibrator configuration handed to `enable_cache`. `None` is a no-op, and so is
+      any value that is not a `CalibratorConfig`: it fails where it is used, not here.
+  :raises ValueError: When the configuration is a partially reset `CalibratorConfig`.
+  """
+
+  if not isinstance(config, CalibratorConfig):
+    return
+  switches = ("enable_calibrator", "enable_encoder_calibrator")
+  unset = [switch for switch in switches if getattr(config, switch) is None]
+  if unset:
+    config_name = type(config).__name__
+    raise ValueError(f"calibrator_config is not a complete config: "
+                     f"{'/'.join(unset)} of {config_name} "
+                     f"{'is' if len(unset) == 1 else 'are'} None; "
+                     f"{PARTIAL_RESET_HINT_TEMPLATE.format(config=config_name)}.")
 
 
 @dataclasses.dataclass

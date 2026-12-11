@@ -425,3 +425,104 @@ def test_max_cached_steps_zero_is_bit_exact():
   ref_sample = reference.sample if hasattr(reference, "sample") else reference
   cached_sample = cached.sample if hasattr(cached, "sample") else cached
   assert torch.equal(ref_sample, cached_sample)
+
+
+@pytest.mark.parametrize("predictor", ["ema", "taylor"])
+def test_zero_first_anchor_degrades_to_anchor_reuse(predictor):
+  """An all-zero first anchor yields a degenerate basis, not a NaN forecast.
+
+  The zero anchor leaves a zero singular value, so the ``1 / sigma`` normalisation of the next,
+  nonzero anchor used to overflow. The degenerate basis must fall back to reusing the anchor.
+  """
+  torch.manual_seed(0)
+  cal = SVDCalibrator(tau=0.9, beta=0.5, predictor=predictor)
+  cal.mark_step_begin()
+  cal.update(torch.zeros(1, 4, 8))
+  anchor = torch.randn(1, 4, 8) * 10.0
+  cal.mark_step_begin()
+  cal.update(anchor)
+  cal.mark_step_begin()
+  pred = cal.approximate()
+  assert torch.isfinite(pred).all()
+  assert torch.allclose(pred, anchor, atol=1e-5, rtol=1e-4)
+
+
+def test_degenerate_split_is_an_all_zero_principal_with_the_full_residual():
+  """A degenerate basis keeps the whole anchor in the residual and zeroes the coefficients."""
+  state = SVDState(tau=0.9)
+  state.mark_step_begin()
+  state.update(torch.zeros(1, 4, 8))
+  torch.manual_seed(0)
+  Y = torch.randn(1, 4, 8) * 10.0
+  principal, residual, coeff = state._split(Y)
+  assert torch.equal(principal, torch.zeros_like(Y))
+  assert torch.equal(residual, Y)
+  assert torch.equal(coeff, torch.zeros_like(coeff))
+  assert state._degenerate is True
+
+  state.principal, state.residual = principal, residual
+  fallback = state._fallback()
+  assert torch.isfinite(fallback).all()
+  assert torch.allclose(fallback, Y, atol=1e-5, rtol=1e-4)
+
+
+def test_zero_first_anchor_is_flagged_while_the_basis_is_fitted(caplog):
+  """The fit itself recognises the degenerate basis, before any split could overflow."""
+
+  state = SVDState(tau=0.9)
+  with caplog.at_level("WARNING"):
+    state._fit_basis(torch.zeros(1, 4, 8))
+
+  assert state._degenerate is True
+  assert sum("degenerate" in record.message for record in caplog.records) == 1
+
+
+def test_injected_zero_singular_value_keeps_the_split_finite():
+  """A basis carrying a zero singular value must not overflow the 1 / sigma normalisation."""
+  torch.manual_seed(0)
+  state = SVDState(tau=0.9)
+  state.mark_step_begin()
+  state.basis = (torch.eye(8)[:, :2].contiguous(), torch.tensor([1.0, 0.0]))
+  state.ref_shape = (1, 4, 8)
+  state.ref_dtype = torch.float32
+  principal, residual, coeff = state._split(torch.randn(1, 4, 8) * 10.0)
+  assert torch.isfinite(principal).all()
+  assert torch.isfinite(residual).all()
+  assert torch.isfinite(coeff).all()
+  # It is the overflow guard that answered here: the basis was not flagged when it was fitted.
+  assert state._degenerate is True
+
+
+@pytest.mark.parametrize("predictor", ["ema", "taylor"])
+def test_a_basis_that_turns_degenerate_reuses_the_anchor_from_then_on(predictor):
+  """An overflow mid-inference drops the ladder and the EMA of the intact basis with it."""
+
+  torch.manual_seed(0)
+  state = SVDState(tau=0.9, beta=0.5, predictor=predictor)
+  for _ in range(2):
+    state.mark_step_begin()
+    state.update(torch.randn(1, 4, 8) * 10.0)
+  assert state._degenerate is False
+  # A zero singular value makes the next 1 / sigma normalisation overflow.
+  V, sigma = state.basis
+  state.basis = (V, torch.cat([sigma[1:], torch.zeros_like(sigma[:1])]))
+  anchor = torch.randn(1, 4, 8) * 10.0
+  state.mark_step_begin()
+  state.update(anchor)
+
+  assert state._degenerate is True
+  state.mark_step_begin()
+  assert torch.equal(state.approximate(), anchor)
+
+
+def test_non_degenerate_split_matches_the_low_rank_projection():
+  """The non-degenerate split stays the plain rank-k projection plus its complement."""
+  torch.manual_seed(0)
+  state = SVDState(tau=0.9, beta=0.0)
+  state.mark_step_begin()
+  Y = torch.randn(1, 8, 16)
+  state.update(Y)
+  principal, residual, coeff = state._split(Y)
+  V = state.basis[0]
+  assert torch.allclose(principal, (coeff @ V.mT).reshape(Y.shape), atol=1e-5)
+  assert torch.allclose(principal + residual, Y, atol=1e-5)

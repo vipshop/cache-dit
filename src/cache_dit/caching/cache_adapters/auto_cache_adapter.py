@@ -270,7 +270,10 @@ class AutoCacheAdapter(CachedAdapter):
           pass
       return original_call(self, *args, **kwargs)
 
+    # The pointer to itself is what tells the release in `cache_adapter.py` that this is one of
+    # cache-dit's wrappers: `functools.wraps` copies every other attribute onto whoever wraps it.
     new_call._cache_dit_deferred_original = original_call
+    new_call._cache_dit_deferred_self = new_call
 
     def _release() -> None:
       """Undo the deferred wrapper, so `disable_cache` is not a silent no-op.

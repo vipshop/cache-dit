@@ -70,7 +70,7 @@ from typing import Dict, List, Tuple
 
 import torch
 
-from .base import CalibratorBase
+from .base import CalibratorBase, PARTIAL_RESET_HINT_TEMPLATE
 
 from ....logger import init_logger
 
@@ -79,6 +79,42 @@ logger = init_logger(__name__)
 _SVD_PRECISIONS = ("low", "medium", "high")
 _SVD_LOWRANK_NITER = 1
 _SVD_LOWRANK_SEED = 0
+
+# Names the config class by hand: importing it here would be circular.
+_DMD_PARTIAL_RESET_HINT = PARTIAL_RESET_HINT_TEMPLATE.format(config="DMDCalibratorConfig")
+
+
+def validate_dmd_params(
+  history: int,
+  rank: int,
+  ridge: float,
+  svd_precision: str,
+):
+  """Validate the DMD hyper-parameters, raising `ValueError` on the first offender.
+
+  Called both by the config dataclass (so YAML/CLI mistakes fail at parse time) and by the
+  calibrator itself (so a hand-built instance cannot slip through).
+
+  :param history: Snapshot window length retained per stream, >= 1.
+  :param rank: SVD truncation rank, 0 selects it from the spectrum.
+  :param ridge: Tikhonov regulariser added to the inverted singular values, finite and >= 0.
+  :param svd_precision: One of ``_SVD_PRECISIONS``.
+  :raises ValueError: When any parameter is `None` or out of range.
+  """
+
+  for name, value in (("dmd_history", history), ("dmd_rank", rank), ("dmd_ridge", ridge),
+                      ("dmd_svd_precision", svd_precision)):
+    if value is None:
+      raise ValueError(f"{name} is None: {_DMD_PARTIAL_RESET_HINT}.")
+  if svd_precision not in _SVD_PRECISIONS:
+    raise ValueError(f"dmd_svd_precision must be one of {_SVD_PRECISIONS}, "
+                     f"got {svd_precision!r}.")
+  if not isinstance(history, int) or history < 1:
+    raise ValueError(f"dmd_history must be an int >= 1, got {history!r}.")
+  if not isinstance(rank, int) or rank < 0:
+    raise ValueError(f"dmd_rank must be an int >= 0, got {rank!r}.")
+  if not isinstance(ridge, (int, float)) or not math.isfinite(ridge) or ridge < 0.0:
+    raise ValueError(f"dmd_ridge must be a finite number >= 0, got {ridge!r}.")
 
 
 def _svd_rng_devices(X: torch.Tensor) -> list[int]:
@@ -106,10 +142,12 @@ def _dmd_svd(
   :param svd_precision: One of ``("low", "medium", "high")``.
   :returns: ``(U, S, Vh)`` — economy decomposition where ``U`` is ``[d, n]``,
       ``S`` is ``[n]``, and ``Vh`` is ``[n, n]``.
+  :raises ValueError: When `svd_precision` is unknown. `validate_dmd_params` already rejects
+      that upstream; inside `_dmd_fit_one` the caller treats this as a degenerate fit.
   """
 
-  assert svd_precision in _SVD_PRECISIONS, (
-    f"svd_precision must be one of {_SVD_PRECISIONS}, got {svd_precision!r}")
+  if svd_precision not in _SVD_PRECISIONS:
+    raise ValueError(f"svd_precision must be one of {_SVD_PRECISIONS}, got {svd_precision!r}")
   n = X.shape[-1]
   if svd_precision == "low":
     with torch.random.fork_rng(devices=_svd_rng_devices(X)):
@@ -154,7 +192,12 @@ def _dmd_fit_one(
   X, Xp = traj[:, :-1], traj[:, 1:]
   try:
     U, S, Vh = _dmd_svd(X, svd_precision)
-  except Exception:  # noqa: BLE001 — degenerate fit: caller falls back to reuse
+  except torch.OutOfMemoryError:
+    # An OOM is not a degenerate fit: silently reusing the newest snapshot here would hide
+    # the real cause for the rest of the run.
+    raise
+  except Exception as e:  # noqa: BLE001 — degenerate fit: caller falls back to reuse
+    logger.debug(f"DMD fit failed: {type(e).__name__}: {e}")
     return None
   r = rank
   if r <= 0:
@@ -167,7 +210,10 @@ def _dmd_fit_one(
     evals, W = torch.linalg.eig(Atil)
     Phi = ((Xp @ Vr).to(torch.complex128) * Sinv.unsqueeze(0)) @ W
     b = torch.linalg.lstsq(Phi, traj[:, -1].to(torch.complex128).unsqueeze(1)).solution.squeeze(1)
-  except Exception:  # noqa: BLE001 — degenerate fit: caller falls back to reuse
+  except torch.OutOfMemoryError:
+    raise
+  except Exception as e:  # noqa: BLE001 — degenerate fit: caller falls back to reuse
+    logger.debug(f"DMD fit failed: {type(e).__name__}: {e}")
     return None
   return (Phi, evals, b)
 
@@ -252,8 +298,10 @@ class DMDState:
     :param svd_precision: SVD precision mode; ``"low"`` uses randomised
         ``torch.svd_lowrank`` (fastest), ``"medium"`` uses default ``gesdd``,
         ``"high"`` uses ``driver="gesvd"``.
+    :raises ValueError: When a parameter is `None` or out of range.
     """
 
+    validate_dmd_params(history, rank, ridge, svd_precision)
     self.history = history
     self.rank = rank
     self.ridge = ridge
@@ -271,6 +319,12 @@ class DMDState:
       "dY_prev": [None] * self.order,
       "dY_current": [None] * self.order,
     }
+    # Diagnostics for a degrading stream: a degenerate fit or a non-finite forecast falls back to
+    # the newest snapshot. Each is counted, and reported once by a warning.
+    self._fit_failures = 0
+    self._fallback_count = 0
+    self._warned_fit_failure = False
+    self._warned_forecast_fallback = False
 
   def reset(self):
     """Reset snapshot history, fallback buffers, and step counters."""
@@ -280,6 +334,10 @@ class DMDState:
     self.snapshots = []
     self._fit = None
     self._fit_key = None
+    self._fit_failures = 0
+    self._fallback_count = 0
+    self._warned_fit_failure = False
+    self._warned_forecast_fallback = False
     self.state = {
       "dY_prev": [None] * self.order,
       "dY_current": [None] * self.order,
@@ -390,11 +448,26 @@ class DMDState:
                              ridge=self.ridge,
                              svd_precision=self.svd_precision)
         self._fit_key = key
-      if self._fit is not None:
-        pred = _dmd_eval(self._fit, k)
-        if pred is not None:
-          return pred
-      return self.snapshots[-1][1].clone()
+        if any(fit is None for fit in self._fit[0]):
+          self._fit_failures += 1
+          if not self._warned_fit_failure:
+            logger.warning("DMD fit failed on this snapshot window, reusing the newest "
+                           "snapshot instead of a forecast.")
+            self._warned_fit_failure = True
+      newest = self.snapshots[-1][1]
+      if any(fit is None for fit in self._fit[0]):
+        # A window whose fit failed was reported when it was fitted.
+        self._fallback_count += 1
+        return newest.clone()
+      pred = _dmd_eval(self._fit, k)
+      if pred is not None:
+        return pred
+      self._fallback_count += 1
+      if not self._warned_forecast_fallback:
+        logger.warning("DMD forecast is not finite on this step, reusing the newest "
+                       "snapshot instead.")
+        self._warned_forecast_fallback = True
+      return newest.clone()
     return self._approximate_taylor()
 
   def step(self, Y: torch.Tensor):
@@ -434,8 +507,14 @@ class DMDCalibrator(CalibratorBase):
         ``torch.svd_lowrank`` (fastest), ``"medium"`` uses default ``gesdd``,
         ``"high"`` uses ``driver="gesvd"``.
     :param kwargs: Additional keyword arguments forwarded to the underlying implementation.
+    :raises ValueError: When a parameter is `None` or out of range.
     """
 
+    # Validate eagerly and with ValueError: the per-stream `DMDState` is created lazily on the
+    # first full-compute step, so an assert there would only fire in the middle of a diffusion
+    # run. A partially reset config (fields left as None) is also caught here, where the merge
+    # was expected to have happened already.
+    validate_dmd_params(history, rank, ridge, svd_precision)
     self.history = history
     self.rank = rank
     self.ridge = ridge
