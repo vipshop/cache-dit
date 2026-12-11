@@ -12,13 +12,14 @@ text-encoder parallelism, FP6 communication quantization and the checkpoint's fi
 
 ## Prerequisites
 
-Before starting, verify:
+For all workflows, verify:
 
 - ComfyUI is installed and its Python environment is active.
 - `cache-dit[core]` is installed in that same environment.
 - `cache-dit/comfyui` is linked under ComfyUI's `custom_nodes`.
-- The local `MiniMax-H3-Image` checkpoint directory exists.
-- At least four CUDA devices are visible.
+
+The four-GPU H3-Image recipe also requires its local checkpoint and four visible CUDA
+devices. See the single-device quick starts for other recipes.
 
 The node code lives in the cache-dit source checkout under `comfyui/`; it is not included
 in the cache-dit wheel. Keep the cache-dit checkout and the installed `cache_dit` package
@@ -109,6 +110,7 @@ JSON does not support comments, so the array positions mean:
 | 5 | `ray_address` | Optional existing Ray address; empty means local Ray. |
 | 6 | `ray_runtime_env` | Optional Ray runtime-environment JSON; empty means none. |
 | 7 | `ray_transfer_backend` | `auto` selects the default transfer factory. |
+| 8 | `ray_device` | Optional. `cuda` is the default, and `npu` selects the single-device Ascend route. |
 
 The same path can be entered in the ComfyUI Model node's `model` field. The model
 directory must contain the H3-Image `modular_model_index.json`, transformer, conditioner,
@@ -273,6 +275,36 @@ Set attention backend to <ffpa_fp8> for module: QwenImage21Transformer2DModel
 FFPA requires the `ffpa-attn` CUDA wheel in the ComfyUI environment. NVFP4 requires a
 Blackwell/sm120 GPU.
 
+## Quick Start: FLUX.2-klein-4B on one Ascend NPU
+
+Use an environment with matching CANN, PyTorch and `torch_npu`. See the
+[Ascend setup guide](ASCEND_NPU.md) and link the Cache-DiT nodes as above.
+
+Start ComfyUI with its own execution on the CPU so the Cache-DiT Ray worker
+can own the NPU. If the container maps the exposed device to logical index 0:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python main.py --cpu --listen 127.0.0.1 --port 8199
+```
+
+Open `comfyui/examples/flux2_klein_4b_ascend_quickstart.json` in ComfyUI and
+set the Model node's `model` to your local FLUX.2-klein-4B checkpoint. The
+workflow sets `ray_device=npu`, `task=T2I` and one warmup call. Use
+`ASCEND_RT_VISIBLE_DEVICES` to expose the intended device and keep
+`ray_transfer_backend=auto`. Click **Run** to generate a BF16 image.
+
+For MindIE-SD dynamic INT8, install MindIE-SD in the Ray worker environment
+and set the Model node's launch YAML:
+
+```yaml
+quantize:
+  quant_type: w8a8_npu
+```
+
+The NPU route uses the same single-worker text-to-image, BF16 source and
+warmup requirements as [Cache-DiT Serve](SERVING.md). To unload the resident
+model, use the unload endpoint `POST /cache-dit/unload`.
+
 ## Scope of these nodes
 
 These are **cache-dit nodes**, not ComfyUI's native model path:
@@ -326,6 +358,7 @@ Loads one model and keeps it resident until the recipe changes or it is explicit
 
 - `model`: registered cache-dit name, local model directory, or repository id.
 - `task`: `AUTO`, `T2I`, `IE2I`, `T2V`, `T2VA`.
+- `ray_device`: `cuda` by default, or `npu` for single-device `T2I`.
 - `launch_yaml`: canonical launch YAML shared with `cache-dit-generate` / `cache-dit-serve`.
 - `warmup`: warmup pipeline calls; use at least one for SVDQ few-shot.
 - `warmup_num_inference_steps`: optional shorter warmup step count.

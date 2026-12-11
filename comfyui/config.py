@@ -79,6 +79,7 @@ def build_args(
   ray_address: Optional[str] = None,
   ray_runtime_env: Optional[str] = None,
   ray_transfer_backend: str = "auto",
+  ray_device: str = "cuda",
   output_dir: Optional[str] = None,
 ):
   """Build the resolved serve Namespace used by ``ModelAdapter``.
@@ -91,6 +92,7 @@ def build_args(
   :param ray_address: Optional existing Ray address.
   :param ray_runtime_env: Optional JSON runtime environment for Ray.
   :param ray_transfer_backend: Ray transfer backend.
+  :param ray_device: Accelerator for the Ray worker.
   :param output_dir: Optional output directory used by the serve parser.
   :returns: Fully resolved ``argparse.Namespace``.
   """
@@ -111,6 +113,8 @@ def build_args(
   add_selector_args(parser)
   add_serve_args(parser)
   argv = [str(model), "--warmup", str(max(0, int(warmup)))]
+  if ray_device != "cuda":
+    argv.extend(["--ray-device", str(ray_device)])
   if task != "AUTO":
     argv.extend(["--task", task])
   if warmup_num_inference_steps and int(warmup_num_inference_steps) > 0:

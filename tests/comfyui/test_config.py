@@ -39,3 +39,27 @@ def test_load_key_tracks_steps_but_not_request_fields():
   assert load_key(args) != first
   args.residual_diff_threshold = 0.2
   assert load_key(args) != first
+
+
+def test_ray_device_defaults_and_load_key():
+  cuda = build_args("flux2_klein_4b")
+  npu = build_args("flux2_klein_4b", ray_device="npu")
+  assert cuda.ray_device == "cuda"
+  assert npu.ray_device == "npu"
+  assert load_key(cuda) != load_key(npu)
+
+
+def test_npu_recipe_uses_existing_w8a8_backend():
+  args = build_args(
+    "flux2_klein_4b",
+    ray_device="npu",
+    launch_yaml="quantize:\n  quant_type: w8a8_npu\n",
+  )
+  assert args.executor == "ray"
+  assert args.quantize_fields["backend"] == "mindiesd"
+
+
+@pytest.mark.parametrize("ray_device", ["cpu", None])
+def test_invalid_ray_device_is_node_error(ray_device):
+  with pytest.raises(ConfigError):
+    build_args("flux2_klein_4b", ray_device=ray_device)

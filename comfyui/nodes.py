@@ -48,7 +48,12 @@ class CacheDiTModel:
           "multiline": True
         }),
         "ray_transfer_backend": (["auto", "save_pretrained", "from_pretrained", "object_store"], ),
-      }
+      },
+      "optional": {
+        "ray_device": (["cuda", "npu"], {
+          "default": "cuda"
+        }),
+      },
     }
 
   RETURN_TYPES = ("CACHE_DIT_MODEL", )
@@ -72,6 +77,7 @@ class CacheDiTModel:
     ray_address,
     ray_runtime_env,
     ray_transfer_backend,
+    ray_device="cuda",
   ):
     args = build_args(
       model,
@@ -82,6 +88,7 @@ class CacheDiTModel:
       ray_address=ray_address or None,
       ray_runtime_env=ray_runtime_env or None,
       ray_transfer_backend=ray_transfer_backend,
+      ray_device=ray_device,
     )
     runtime = RUNTIMES.acquire(args)
     return (runtime, )
