@@ -332,6 +332,8 @@ cache_dit.disable_cache(pipe_or_adapter)
 
 The hooks are tracked per instance: instances of one pipeline class are enabled and disabled independently, and `disable_cache` only touches what it is given. Calling `enable_cache` again on a pipeline that is already cached changes nothing; the cache keeps running the configuration it was enabled with, so call `disable_cache` first to apply another one.
 
+After a single transformer was released with `disable_cache(pipe.transformer)`, enabling the cache again wires it back into the contexts the pipeline keeps, with any adapter built for the same block groups (a fresh `enable_cache(pipe)` included). An adapter for other block groups, or for the same ones in another order, is refused with a `ValueError` until the pipeline itself is released.
+
 ## DBCache: Dual Block Cache  
 
 <div id="dbcache"></div>

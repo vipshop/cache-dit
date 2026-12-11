@@ -33,6 +33,14 @@ except ImportError:
 
 logger = init_logger(__name__)
 
+_KEPT_CONTEXT_HINT = ("The cache context of this pipeline is kept with the configuration it was "
+                      "enabled with; only the transformers are wired again. Release the pipeline "
+                      "with `disable_cache(pipe)` before enabling it again to apply the new "
+                      "configuration.")
+# The context providers read a scheduler that is an argument of the enable call rather than part
+# of the stored configuration.
+PROVIDER_SCHEDULERS = ("seacache_scheduler", "residual_motion_scheduler")
+
 
 def _is_sync_call_wrapper(call: Any) -> bool:
   """Return whether `call` is a per-call cache wrapper installed by `create_context`.
@@ -259,16 +267,44 @@ class CachedAdapter:
         block_adapter,
         **context_kwargs,
       )
-      contexts_kwargs = created[1] if (isinstance(created, tuple) and len(created) == 2
-                                       and isinstance(created[1], list)) else None
-      if contexts_kwargs is None:
+      pipe = block_adapter.pipe
+      installed = (isinstance(created, tuple) and len(created) == 2
+                   and isinstance(created[0], list) and isinstance(created[1], list))
+      if installed:
+        flatten_contexts, contexts_kwargs = created
+        # A `create_context` override may answer a later call for this cached pipeline with the
+        # pipeline itself: keep what this installation entered, for the call that wires again.
+        # Written through `__dict__`: rewriting an attribute makes diffusers look the name up in
+        # the pipeline config, which a pipeline built without one does not have.
+        pipe.__dict__["_cache_dit_kept_contexts"] = (flatten_contexts, contexts_kwargs,
+                                                     cls._block_groups(block_adapter))
+      else:
         # A `create_context` override in a downstream framework returns the pipeline itself
-        # when the pipeline already carries a context. The manager stays in place, so only the
-        # per-context kwargs the transformers are wired with have to be rebuilt.
-        contexts_kwargs = cls.modify_context_params(
-          block_adapter,
-          **cls.check_context_kwargs(block_adapter, **context_kwargs),
-        )[1]
+        # when the pipeline already carries a context. What it installed keeps entering the
+        # contexts recorded for that installation, so the transformers are wired with those. The
+        # configuration of this call is checked and, as with cache-dit's own wrapper, not applied.
+        context_kwargs = cls.check_context_kwargs(block_adapter, **context_kwargs)
+        kept_contexts = getattr(pipe, "__dict__", {}).get("_cache_dit_kept_contexts", None)
+        if kept_contexts is None:
+          # Installed without `cachify`: nothing knows the contexts the wrapper enters, so the
+          # blocks are wired under their own adapter's names, as before.
+          contexts_kwargs = cls.modify_context_params(block_adapter, **context_kwargs)[1]
+        else:
+          flatten_contexts, contexts_kwargs = copy.deepcopy(kept_contexts[:2])
+          cls._adopt_context_names(block_adapter, flatten_contexts, kept_contexts[2])
+          context_manager = pipe._context_manager
+          # The release cleared the providers together with the contexts, as on cache-dit's own path.
+          cache_config = contexts_kwargs[0]["cache_config"]
+          provider_kwargs = cls._providers_of_the_call(contexts_kwargs[0], context_kwargs)
+          cls._maybe_configure_seacache(block_adapter, context_manager, cache_config,
+                                        provider_kwargs)
+          cls._maybe_configure_residual_motion(block_adapter, context_manager, cache_config,
+                                               provider_kwargs)
+          cls._maybe_configure_softcache(block_adapter, context_manager, cache_config)
+          if context_manager.persistent_context:
+            cls._rebuild_contexts(context_manager, flatten_contexts, contexts_kwargs)
+          cls.apply_params_hooks(block_adapter, contexts_kwargs, set_pipe_kwargs=False)
+          logger.warning(_KEPT_CONTEXT_HINT)
 
       # 2. Apply cache on transformer: mock cached blocks
       cls.mock_blocks(
@@ -326,29 +362,88 @@ class CachedAdapter:
       for transformer in transformers)
 
   @staticmethod
-  def _adopt_context_names(block_adapter: BlockAdapter, flatten_contexts: List[str]) -> None:
+  def _block_groups(block_adapter: BlockAdapter) -> List[Tuple[torch.nn.Module, str, int]]:
+    """Describe the block groups a normalized adapter wires, in the order of its context names.
+
+    The transformer a group belongs to, the attribute it was read from and its number of blocks
+    tell a group apart across adapters: an adapter built again for the same pipeline describes the
+    same groups, only under new context names.
+
+    :param block_adapter: Normalized adapter to describe.
+    :returns: One `(transformer, blocks_name, number of blocks)` per block group.
+    """
+
+    groups = []
+    for transformer, names, stacks in zip(block_adapter.transformer, block_adapter.blocks_name,
+                                          block_adapter.blocks):
+      groups.extend((transformer, name, len(blocks)) for name, blocks in zip(names, stacks))
+    return groups
+
+  @classmethod
+  def _adopt_context_names(
+    cls,
+    block_adapter: BlockAdapter,
+    flatten_contexts: List[str],
+    groups: List[Tuple[torch.nn.Module, str, int]],
+  ) -> None:
     """Point an adapter that wires transformers again at the contexts the pipeline keeps.
 
     A context is named after the identity of its block list, and every adapter built for a pipeline
-    (each `enable_cache(pipe)` call) carries a new block list, hence new names. The wrapper of an
-    already cached pipeline enters the contexts it was installed with, so blocks wired under other
-    names would find no context and skip the cache on every step.
+    (each `enable_cache(pipe)` call) carries a new block list, hence new names. What the cached
+    pipeline keeps entering is the contexts it was enabled with, so blocks wired under other
+    names would find no context and skip the cache on every step. Only an adapter for the same
+    block groups can take those names: the contexts hold what was computed for exactly those.
 
-    :param block_adapter: Normalized adapter about to wire transformers of a cached pipeline.
-    :param flatten_contexts: Context names the installed wrapper enters.
-    :raises ValueError: When the adapter has other block groups than the wrapper enters.
+    :param block_adapter: Normalized adapter about to wire transformers of a cached pipeline. Its
+      `unique_blocks_name` is replaced with `flatten_contexts`.
+    :param flatten_contexts: Context names the pipeline keeps entering, one per block group.
+    :param groups: Block groups the pipeline was enabled with, as `_block_groups` describes them.
+    :raises ValueError: When the adapter wires other block groups than the pipeline was enabled
+      with.
     """
 
-    names = BlockAdapter.flatten(block_adapter.unique_blocks_name)
-    if len(names) != len(flatten_contexts):
+    wired = cls._block_groups(block_adapter)
+    if wired != groups:
       raise ValueError(
-        f"The adapter has {len(names)} block group(s) where the pipeline was enabled with "
-        f"{len(flatten_contexts)}, which the cache context it keeps cannot serve. Release the "
-        "pipeline with `disable_cache(pipe)` before enabling it again with other block groups.")
+        f"The adapter wires {len(wired)} block group(s), not the {len(groups)} the pipeline was "
+        "enabled with, which the cache context it keeps cannot serve. Release the pipeline with "
+        "`disable_cache(pipe)` before enabling it again with other block groups.")
     kept = iter(flatten_contexts)
-    for groups in block_adapter.unique_blocks_name:
-      for j, _ in enumerate(groups):
-        groups[j] = next(kept)
+    block_adapter.unique_blocks_name = [[next(kept) for _ in group]
+                                        for group in block_adapter.unique_blocks_name]
+
+  @staticmethod
+  def _rebuild_contexts(context_manager, flatten_contexts: List[str],
+                        contexts_kwargs: List[Dict[str, Any]]) -> None:
+    """(Re)create the contexts of a manager that no per-call wrapper enters on every call.
+
+    :param context_manager: Manager that owns the contexts.
+    :param flatten_contexts: Context names, in the order of `contexts_kwargs`.
+    :param contexts_kwargs: Per-context keyword arguments.
+    """
+
+    for context_name, context_kwargs in zip(flatten_contexts, contexts_kwargs):
+      context_manager.reset_context(context_name, **context_kwargs)
+    _repoint_current_context(context_manager, flatten_contexts[0])
+
+  @staticmethod
+  def _providers_of_the_call(kept: Dict[str, Any], call: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the arguments the context providers are bound from when a kept configuration runs.
+
+    :param kept: Per-context arguments of the configuration that runs.
+    :param call: Arguments of the call that wires the transformers again. A provider scheduler
+      found there is an argument of the enable call rather than part of the stored configuration,
+      so it still names the scheduler to bind.
+    :returns: `kept` with the provider schedulers of the call.
+    """
+
+    return {
+      **kept,
+      **{
+        key: call[key]
+        for key in PROVIDER_SCHEDULERS if key in call
+      },
+    }
 
   @classmethod
   def check_context_kwargs(
@@ -433,23 +528,12 @@ class CachedAdapter:
     # parameters reported for the transformers.
     keeps_first_config = pipe_has_context and not context_manager.persistent_context
     if keeps_first_config:
-      flatten_contexts, contexts_kwargs = copy.deepcopy(
-        pipe._cache_dit_call_wrapper._cache_dit_contexts)
-      cls._adopt_context_names(block_adapter, flatten_contexts)
+      kept_contexts = pipe._cache_dit_call_wrapper._cache_dit_contexts
+      flatten_contexts, contexts_kwargs = copy.deepcopy(kept_contexts[:2])
+      cls._adopt_context_names(block_adapter, flatten_contexts, kept_contexts[2])
       cache_config = contexts_kwargs[0]["cache_config"]
-      # The provider schedulers are bound at enable time and are not part of the stored
-      # configuration, so one passed explicitly by this call still names the one to bind.
-      context_kwargs = {
-        **contexts_kwargs[0],
-        **{
-          key: context_kwargs[key]
-          for key in ("seacache_scheduler", "residual_motion_scheduler") if key in context_kwargs
-        },
-      }
-      logger.warning("The cache context of this pipeline is kept with the configuration it was "
-                     "enabled with; only the transformers are wired again. Release the "
-                     "pipeline with `disable_cache(pipe)` before enabling it again to apply "
-                     "the new configuration.")
+      context_kwargs = cls._providers_of_the_call(contexts_kwargs[0], context_kwargs)
+      logger.warning(_KEPT_CONTEXT_HINT)
 
     # These providers live on the manager, and releasing a transformer clears them together
     # with its contexts: bind them on a fresh manager and on a reused one alike, from the
@@ -499,7 +583,8 @@ class CachedAdapter:
         # Assigned after `functools.wraps`, which copies the wrapped call's `__dict__` over.
         new_call._cache_dit_call_original = original_call
         new_call._cache_dit_call_released = False
-        new_call._cache_dit_contexts = (flatten_contexts, contexts_kwargs)
+        new_call._cache_dit_contexts = (flatten_contexts, contexts_kwargs,
+                                        cls._block_groups(block_adapter))
         new_call._cache_dit_call_self = new_call
 
         pipe.__class__.__call__ = new_call
@@ -509,12 +594,7 @@ class CachedAdapter:
     if context_manager.persistent_context:
       # Init persistent cache context for transformer. A reused manager has lost its
       # contexts together with the released transformer, so they are rebuilt here as well.
-      for context_name, context_kwargs in zip(flatten_contexts, contexts_kwargs):
-        context_manager.reset_context(
-          context_name,
-          **context_kwargs,
-        )
-      _repoint_current_context(context_manager, flatten_contexts[0])
+      cls._rebuild_contexts(context_manager, flatten_contexts, contexts_kwargs)
 
     pipe.__class__._is_cached = True
 
@@ -1065,6 +1145,8 @@ class CachedAdapter:
         if isinstance(context_manager, ContextManager._supported_managers):
           context_manager.clear_contexts()
         del pipe._context_manager
+      # The contexts kept for a re-wiring belong to the installation that just ended.
+      getattr(pipe, "__dict__", {}).pop("_cache_dit_kept_contexts", None)
       cls._settle_class_call(pipeline_cls)
 
     cls.release_hooks(

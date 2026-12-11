@@ -18,7 +18,9 @@ import cache_dit
 from cache_dit import (
   BlockAdapter,
   DBCacheConfig,
+  DMDCalibratorConfig,
   ForwardPattern,
+  ParamsModifier,
   ResidualMotionCalibratorConfig,
 )
 from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
@@ -113,6 +115,28 @@ class _NestedPipeline(RandPipeline):
     self.transformer = _OuterModule()
 
 
+class _DualStackModule(torch.nn.Module):
+  """One transformer running two block stacks, the shape FLUX has without its dummy blocks."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = _blocks()
+    self.single_transformer_blocks = _blocks()
+
+  def forward(self, hidden_states, encoder_hidden_states, *args, **kwargs):
+    for stack in (self.transformer_blocks, self.single_transformer_blocks):
+      for block in stack:
+        hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states)
+    return hidden_states
+
+
+class _DualStackPipeline(RandPipeline):
+
+  def __init__(self):
+    self.is_pattern_0_1_2 = False
+    self.transformer = _DualStackModule()
+
+
 class _LegacyForkAdapter(CachedAdapter):
   """Mirror of a downstream `create_context` override.
 
@@ -120,6 +144,8 @@ class _LegacyForkAdapter(CachedAdapter):
   `__class__._original_call`, with none of cache-dit's own bookkeeping, and returns the pipeline
   itself when the pipeline is already cached.
   """
+
+  persistent_context = False
 
   @classmethod
   def create_context(
@@ -137,32 +163,42 @@ class _LegacyForkAdapter(CachedAdapter):
     context_manager = ContextManager(
       name="legacy_fork",
       cache_type=cache_config.cache_type,
-      persistent_context=False,
+      persistent_context=cls.persistent_context,
     )
     flatten_contexts, contexts_kwargs = cls.modify_context_params(block_adapter, **context_kwargs)
 
     block_adapter.pipe._context_manager = context_manager
 
-    original_call = block_adapter.pipe.__class__.__call__
+    if cls.persistent_context:
+      for context_name, context_kwargs in zip(flatten_contexts, contexts_kwargs):
+        context_manager.reset_context(context_name, **context_kwargs)
+    else:
+      original_call = block_adapter.pipe.__class__.__call__
 
-    @functools.wraps(original_call)
-    def new_call(self, *args, **kwargs):
-      with ExitStack() as stack:
-        for context_name, context_kwargs in zip(flatten_contexts, contexts_kwargs):
-          stack.enter_context(
-            context_manager.enter_context(
-              context_manager.reset_context(context_name, **context_kwargs), ))
-        outputs = original_call(self, *args, **kwargs)
-        cls.apply_stats_hooks(block_adapter)
-        return outputs
+      @functools.wraps(original_call)
+      def new_call(self, *args, **kwargs):
+        with ExitStack() as stack:
+          for context_name, context_kwargs in zip(flatten_contexts, contexts_kwargs):
+            stack.enter_context(
+              context_manager.enter_context(
+                context_manager.reset_context(context_name, **context_kwargs), ))
+          outputs = original_call(self, *args, **kwargs)
+          cls.apply_stats_hooks(block_adapter)
+          return outputs
 
-    block_adapter.pipe.__class__.__call__ = new_call
-    block_adapter.pipe.__class__._original_call = original_call
+      block_adapter.pipe.__class__.__call__ = new_call
+      block_adapter.pipe.__class__._original_call = original_call
     block_adapter.pipe.__class__._is_cached = True
 
     cls.apply_params_hooks(block_adapter, contexts_kwargs)
 
     return flatten_contexts, contexts_kwargs
+
+
+class _PersistentLegacyForkAdapter(_LegacyForkAdapter):
+  """Same override around a persistent manager, which is entered by no wrapper at all."""
+
+  persistent_context = True
 
 
 class _TupleEarlyReturnForkAdapter(_LegacyForkAdapter):
@@ -173,6 +209,31 @@ class _TupleEarlyReturnForkAdapter(_LegacyForkAdapter):
     if BlockAdapter.is_cached(block_adapter.pipe):
       return None, block_adapter.pipe
     return super().create_context(block_adapter, **context_kwargs)
+
+
+class _DelegatingForkAdapter(CachedAdapter):
+  """An override that only adds the early return and leaves the installation to cache-dit.
+
+  The installation is then cache-dit's own, per-call wrapper and context providers included, and the
+  override still answers a later call for the cached pipeline with the pipeline itself.
+  """
+
+  @classmethod
+  def create_context(cls, block_adapter: BlockAdapter, **context_kwargs):
+    if BlockAdapter.is_cached(block_adapter.pipe):
+      return block_adapter.pipe
+    return super().create_context(block_adapter, **context_kwargs)
+
+
+# Every shape of a `create_context` override that answers a cached pipeline with the pipeline.
+FORKS = [_LegacyForkAdapter, _TupleEarlyReturnForkAdapter, _DelegatingForkAdapter]
+# The entry points a re-wiring can come through: cache-dit's own, and each of those shapes.
+ENTRIES = [
+  pytest.param(cache_dit.enable_cache, id="native"),
+  pytest.param(_LegacyForkAdapter.cachify, id="legacy-fork"),
+  pytest.param(_TupleEarlyReturnForkAdapter.cachify, id="tuple-fork"),
+  pytest.param(_DelegatingForkAdapter.cachify, id="delegating-fork"),
+]
 
 
 def _pipeline_cls(base=RandPipeline):
@@ -215,6 +276,41 @@ def _fresh_adapter(pipe) -> BlockAdapter:
   )
 
 
+def _fresh_two_transformer_adapter(pipe, other, *, swapped=False) -> BlockAdapter:
+  """A fresh adapter for two transformers, the second one last unless `swapped`."""
+
+  transformers = [other, pipe.transformer] if swapped else [pipe.transformer, other]
+  return BlockAdapter(
+    pipe=pipe,
+    transformer=transformers,
+    blocks=[torch.nn.ModuleList(transformer.transformer_blocks) for transformer in transformers],
+    blocks_name=["transformer_blocks", "transformer_blocks"],
+    forward_pattern=[ForwardPattern.Pattern_0, ForwardPattern.Pattern_0],
+  )
+
+
+def _fresh_dual_stack_adapter(pipe) -> BlockAdapter:
+  """A fresh adapter for the two stacks of a `_DualStackPipeline`, with a configuration each."""
+
+  transformer = pipe.transformer
+  return BlockAdapter(
+    pipe=pipe,
+    transformer=transformer,
+    blocks=[
+      torch.nn.ModuleList(transformer.transformer_blocks),
+      torch.nn.ModuleList(transformer.single_transformer_blocks),
+    ],
+    blocks_name=["transformer_blocks", "single_transformer_blocks"],
+    forward_pattern=[ForwardPattern.Pattern_0, ForwardPattern.Pattern_0],
+    # The first stack starts caching one step later than the second, so a stack that ran on the
+    # other's context shows in the number of blocks it executes.
+    params_modifiers=[[
+      ParamsModifier(cache_config=_config(max_warmup_steps=2)),
+      ParamsModifier(cache_config=_config()),
+    ]],
+  )
+
+
 def _config(**overrides) -> DBCacheConfig:
   values = dict(
     Fn_compute_blocks=1,
@@ -252,19 +348,26 @@ def _forward_steps(transformer, steps: int = STEPS) -> None:
 
 
 @contextmanager
-def _block_call_counter(transformer):
-  """Count real block forward calls; a full step runs every block, a cached step only Fn."""
+def _stack_call_counter(stack):
+  """Count the forward calls of the blocks in a block stack."""
 
   calls = []
   handles = [
-    block.register_forward_pre_hook(lambda module, args: calls.append(1))
-    for block in transformer.transformer_blocks
+    block.register_forward_pre_hook(lambda module, args: calls.append(1)) for block in stack
   ]
   try:
     yield calls
   finally:
     for handle in handles:
       handle.remove()
+
+
+@contextmanager
+def _block_call_counter(transformer):
+  """Count real block forward calls; a full step runs every block, a cached step only Fn."""
+
+  with _stack_call_counter(transformer.transformer_blocks) as calls:
+    yield calls
 
 
 def _expected_calls(cached_steps):
@@ -658,30 +761,147 @@ def test_reenable_through_a_fresh_adapter_after_a_transformer_release():
   cache_dit.disable_cache(pipe)
 
 
-def test_reenable_with_other_block_groups_is_refused_after_a_transformer_release():
-  """The kept wrapper only enters the block groups it was installed with."""
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_reenable_with_other_block_groups_is_refused_after_a_transformer_release(entry):
+  """What the cached pipeline keeps enters only the block groups it was enabled with."""
 
   pipeline_cls = _pipeline_cls()
   pipe = _small_pipe(pipeline_cls)
-  cache_dit.enable_cache(_adapter(pipe), cache_config=_config())
+  entry(_fresh_adapter(pipe), cache_config=_config())
   _run(pipe)
   cache_dit.disable_cache(pipe.transformer)
-  other = BlockAdapter(
-    pipe=pipe,
-    transformer=[pipe.transformer, _transformer()],
-    blocks=[pipe.transformer.transformer_blocks, _blocks()],
-    blocks_name=["transformer_blocks", "transformer_blocks"],
-    forward_pattern=[ForwardPattern.Pattern_0, ForwardPattern.Pattern_0],
-  )
+  other = _transformer()
 
   with pytest.raises(ValueError, match="disable_cache"):
-    cache_dit.enable_cache(other, cache_config=_config())
+    entry(_fresh_two_transformer_adapter(pipe, other), cache_config=_config())
 
-  # Nothing was wired for the refused call: the pipeline still runs, uncached.
+  # Nothing was wired for the refused call: the pipeline still runs, uncached ...
+  with _block_call_counter(pipe.transformer) as calls:
+    _run(pipe)
+  assert len(calls) == _expected_calls([])
+  # ... and the contexts it keeps still serve the block groups they were enabled for.
+  entry(_fresh_adapter(pipe), cache_config=_config())
+  with _block_call_counter(pipe.transformer) as calls:
+    _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+  cache_dit.disable_cache(pipe)
+  cache_dit.disable_cache(other)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_reenable_with_the_same_block_groups_in_another_order_is_refused(entry):
+  """As many block groups as before, but not in the same order: their contexts would be swapped.
+
+  The released transformer would take the context of the one that stayed wired, and cache by its
+  configuration.
+  """
+
+  pipeline_cls = _pipeline_cls()
+  pipe = _small_pipe(pipeline_cls)
+  other = _transformer()
+  entry(_fresh_two_transformer_adapter(pipe, other), cache_config=_config())
+  _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+  cache_dit.disable_cache(pipe.transformer)
+
+  with pytest.raises(ValueError, match="disable_cache"):
+    entry(_fresh_two_transformer_adapter(pipe, other, swapped=True), cache_config=_config())
+
   with _block_call_counter(pipe.transformer) as calls:
     _run(pipe)
   assert len(calls) == _expected_calls([])
   cache_dit.disable_cache(pipe)
+  cache_dit.disable_cache(other)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_reenable_through_a_fresh_adapter_reproduces_the_first_cached_output(entry):
+  """On a pipeline whose steps differ, a cached run is told from a full one by its output.
+
+  Every other fixture feeds the same input on every step, where reusing a residual and computing it
+  give the same output, so an output comparison could not tell a hit from a miss there.
+  """
+
+  pipeline_cls = _pipeline_cls(_RampPipeline)
+  uncached = _run(_small_pipe(pipeline_cls))
+
+  pipe = _small_pipe(pipeline_cls)
+  entry(_fresh_adapter(pipe), cache_config=_config(residual_diff_threshold=0.3))
+  first = _run(pipe)
+  cached_steps = _cached_steps(pipe.transformer)
+  assert cached_steps
+  assert not torch.equal(first, uncached)
+
+  cache_dit.disable_cache(pipe.transformer)
+  entry(_fresh_adapter(pipe), cache_config=_config(residual_diff_threshold=0.3))
+
+  with _block_call_counter(pipe.transformer) as calls:
+    second = _run(pipe)
+  assert torch.equal(second, first)
+  assert _cached_steps(pipe.transformer) == cached_steps
+  assert len(calls) == _expected_calls(cached_steps)
+  cache_dit.disable_cache(pipe)
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_reenable_through_a_fresh_adapter_keeps_each_stack_on_its_own_context(entry):
+  """Two block groups of one transformer, each enabled with a configuration of its own.
+
+  Both take the names of the installation, in its order: a stack left on a name of its own finds no
+  context, and one put on the other's context caches by the other's configuration.
+  """
+
+  pipe = _DualStackPipeline()
+  transformer = pipe.transformer
+  entry(_fresh_dual_stack_adapter(pipe), cache_config=_config())
+  _run(pipe)
+  cache_dit.disable_cache(pipe.transformer)
+  entry(_fresh_dual_stack_adapter(pipe), cache_config=_config())
+
+  with _stack_call_counter(transformer.transformer_blocks) as late, \
+      _stack_call_counter(transformer.single_transformer_blocks) as eager:
+    _run(pipe)
+  # The first stack caches steps 2 and 3, the second one steps 1 to 3.
+  assert len(late) == _expected_calls([2, 3])
+  assert len(eager) == _expected_calls(CACHED_STEPS)
+  cache_dit.disable_cache(pipe)
+
+
+def test_reenable_through_a_fresh_adapter_leaves_a_sibling_untouched():
+  """The contexts a re-wiring takes are those of its own pipeline, never of another of its class.
+
+  Only cache-dit's own entry can cache a sibling: the early return of a downstream override reads
+  the class-level flag, which the first instance of a class sets for all of them.
+  """
+
+  pipeline_cls = _pipeline_cls()
+  first, second = _small_pipe(pipeline_cls), _small_pipe(pipeline_cls)
+  cache_dit.enable_cache(_fresh_adapter(first), cache_config=_config())
+  second_adapter = _fresh_adapter(second)
+  cache_dit.enable_cache(second_adapter, cache_config=_config())
+  _run(first)
+  _run(second)
+  assert _cached_steps(first.transformer) == CACHED_STEPS
+  assert _cached_steps(second.transformer) == CACHED_STEPS
+  wired_second = second.transformer.forward
+  names_second = list(second_adapter.unique_blocks_name[0])
+
+  cache_dit.disable_cache(first.transformer)
+  rewired = _fresh_adapter(first)
+  cache_dit.enable_cache(rewired, cache_config=_config())
+
+  assert rewired.unique_blocks_name[0] != names_second
+  assert second_adapter.unique_blocks_name[0] == names_second
+  assert second.transformer.forward is wired_second
+  with _block_call_counter(first.transformer) as calls_first, \
+      _block_call_counter(second.transformer) as calls_second:
+    _run(first)
+    _run(second)
+  assert len(calls_first) == _expected_calls(CACHED_STEPS)
+  assert len(calls_second) == _expected_calls(CACHED_STEPS)
+  cache_dit.disable_cache(first)
+  cache_dit.disable_cache(second)
 
 
 def test_reenable_rewires_only_the_released_transformer():
@@ -715,7 +935,7 @@ def test_reenable_rewires_only_the_released_transformer():
   cache_dit.disable_cache(adapter)
 
 
-@pytest.mark.parametrize("fork", [_LegacyForkAdapter, _TupleEarlyReturnForkAdapter])
+@pytest.mark.parametrize("fork", FORKS)
 def test_legacy_fork_early_return_shapes_are_tolerated_on_reenable(fork):
   pipeline_cls = _pipeline_cls()
   pipe = _small_pipe(pipeline_cls)
@@ -730,6 +950,101 @@ def test_legacy_fork_early_return_shapes_are_tolerated_on_reenable(fork):
 
   with _block_call_counter(pipe.transformer) as calls:
     _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+  cache_dit.disable_cache(pipe)
+
+
+@pytest.mark.parametrize("fork", FORKS)
+def test_fork_reenable_through_a_fresh_adapter_keeps_the_configuration_that_runs(fork):
+  """An override answers an already cached pipeline with the pipeline, not with its contexts.
+
+  What it installed keeps entering the contexts of the adapter that was enabled first, so the
+  transformer wired again has to point at those. The configuration of this call is checked and, as
+  with cache-dit's own wrapper, not applied.
+  """
+
+  pipeline_cls = _pipeline_cls()
+  pipe = _small_pipe(pipeline_cls)
+  fork.cachify(_fresh_adapter(pipe), cache_config=_config())
+  first = _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+  manager = pipe._context_manager
+
+  cache_dit.disable_cache(pipe.transformer)
+  with pytest.raises(ValueError, match="refresh_context"):
+    fork.cachify(
+      _fresh_adapter(pipe),
+      cache_config=_config(),
+      calibrator_config=DMDCalibratorConfig().reset(dmd_rank=8),
+    )
+  fork.cachify(_fresh_adapter(pipe), cache_config=_config(max_warmup_steps=STEPS))
+
+  with _block_call_counter(pipe.transformer) as calls:
+    second = _run(pipe)
+  assert pipe._context_manager is manager
+  assert torch.equal(second, first)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+  assert _reported_threshold(pipe.transformer) == pytest.approx(0.05)
+  assert pipe.transformer._context_kwargs["cache_config"].max_warmup_steps == 1
+  # The transformers report a copy, so what they show cannot drift into what the wrapper enters.
+  assert pipe.transformer._context_kwargs is not pipe.__dict__["_cache_dit_kept_contexts"][1][0]
+
+  # What was recorded for the installation goes with it.
+  cache_dit.disable_cache(pipe)
+  assert "_cache_dit_kept_contexts" not in pipe.__dict__
+
+
+def test_fork_pipeline_installed_outside_cachify_is_rewired_with_its_own_contexts():
+  """A wrapper installed without `cachify` leaves no record of the contexts it enters.
+
+  A re-wiring then has nothing to take but the names of its own adapter, which only serve the
+  adapter that did the installation.
+  """
+
+  # A lock: this path wired the same adapter the same way before.
+  pipeline_cls = _pipeline_cls()
+  pipe = _small_pipe(pipeline_cls)
+  adapter = BlockAdapter.normalize(_adapter(pipe))
+  _, contexts_kwargs = _LegacyForkAdapter.create_context(adapter, cache_config=_config())
+  _LegacyForkAdapter.mock_blocks(adapter, contexts_kwargs)
+  assert "_cache_dit_kept_contexts" not in pipe.__dict__
+  _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+
+  cache_dit.disable_cache(pipe.transformer)
+  _LegacyForkAdapter.cachify(adapter, cache_config=_config())
+
+  with _block_call_counter(pipe.transformer) as calls:
+    _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+  assert len(calls) == _expected_calls(CACHED_STEPS)
+  cache_dit.disable_cache(pipe)
+
+
+def test_persistent_fork_reenable_through_a_fresh_adapter_rebuilds_the_kept_contexts():
+  """No wrapper enters the contexts of a persistent manager on every call.
+
+  Releasing the transformer empties the manager, and the override answers the cached pipeline
+  without building them again, so the re-wiring has to.
+  """
+
+  pipeline_cls = _pipeline_cls()
+  pipe = _small_pipe(pipeline_cls)
+  _PersistentLegacyForkAdapter.cachify(_fresh_adapter(pipe), cache_config=_config())
+  first = _run(pipe)
+  assert _cached_steps(pipe.transformer) == CACHED_STEPS
+  manager = pipe._context_manager
+
+  cache_dit.disable_cache(pipe.transformer)
+  assert not manager._cached_context_manager
+  _PersistentLegacyForkAdapter.cachify(_fresh_adapter(pipe), cache_config=_config())
+
+  with _block_call_counter(pipe.transformer) as calls:
+    second = _run(pipe)
+  assert pipe._context_manager is manager
+  assert torch.equal(second, first)
   assert _cached_steps(pipe.transformer) == CACHED_STEPS
   assert len(calls) == _expected_calls(CACHED_STEPS)
   cache_dit.disable_cache(pipe)
@@ -782,10 +1097,10 @@ def _provider_case(provider):
   return pipe, _adapter(pipe), kwargs
 
 
-def _enable_with_provider(adapter, provider, **kwargs):
+def _enable_with_provider(adapter, provider, entry=cache_dit.enable_cache, **kwargs):
   config_overrides = dict(PROVIDER_CONFIGS[provider])
   calibrator_config = config_overrides.pop("calibrator_config", None)
-  cache_dit.enable_cache(
+  entry(
     adapter,
     cache_config=_config(**config_overrides),
     calibrator_config=calibrator_config,
@@ -814,6 +1129,34 @@ def test_partial_rewire_rebinds_the_context_providers(provider):
   assert unbound(manager)
 
   _enable_with_provider(adapter, provider, **scheduler_kwargs)
+  assert pipe._context_manager is manager
+  assert not unbound(manager)
+  if provider == "softcache":
+    assert _softcache_probe_is_installed(pipe)
+  assert torch.equal(_run(pipe), first)
+  assert _cached_steps(pipe.transformer) == first_steps
+  cache_dit.disable_cache(pipe)
+
+
+@pytest.mark.parametrize("provider", list(PROVIDER_CONFIGS))
+def test_fork_reenable_through_a_fresh_adapter_rebinds_the_context_providers(provider):
+  """An override that leaves the installation to cache-dit loses the providers on a release too.
+
+  It answers the re-wiring with the pipeline itself, so that branch has to bind them again.
+  """
+
+  pipe, _, scheduler_kwargs = _provider_case(provider)
+  unbound = PROVIDER_UNBOUND[provider]
+  entry = _DelegatingForkAdapter.cachify
+  _enable_with_provider(_fresh_adapter(pipe), provider, entry, **scheduler_kwargs)
+  first = _run(pipe)
+  first_steps = _cached_steps(pipe.transformer)
+  manager = pipe._context_manager
+  cache_dit.disable_cache(pipe.transformer)
+  assert unbound(manager)
+
+  _enable_with_provider(_fresh_adapter(pipe), provider, entry, **scheduler_kwargs)
+
   assert pipe._context_manager is manager
   assert not unbound(manager)
   if provider == "softcache":
