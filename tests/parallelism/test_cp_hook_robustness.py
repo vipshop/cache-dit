@@ -32,18 +32,6 @@ class _TransformerLike(torch.nn.Module):
     return hidden_states
 
 
-class _PassThroughHook(ModelHook):
-
-  def __init__(self):
-    super().__init__()
-
-  def pre_forward(self, module, *args, **kwargs):
-    return args, kwargs
-
-  def post_forward(self, module, output):
-    return output
-
-
 def test_absent_optional_input_resolves_to_none():
   metadata = _ModuleForwardMetadata(_cls=_TransformerLike)
 
@@ -121,19 +109,86 @@ def test_flux3_cp_plan_matches_forward_signature():
 
 
 def test_hook_registry_preserves_forward_signature():
-  module = _TransformerLike()
-  signature_before = tuple(inspect.signature(module.forward).parameters)
+  from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+  from cache_dit.distributed.tp.sharding import replace_submodule
 
-  HookRegistry.check_if_exists_or_initialize(module).register_hook(
-    _PassThroughHook(),
-    "test_hook",
-  )
+  events: list[str] = []
 
-  assert tuple(inspect.signature(module.forward).parameters) == signature_before
-  # a fixed input still works through the hook
-  out = module(
+  class _TagHook(ModelHook):
+
+    def __init__(self, tag: str) -> None:
+      super().__init__()
+      self.tag = tag
+
+    def pre_forward(self, module, *args, **kwargs):
+      events.append(f"pre:{self.tag}")
+      return args, kwargs
+
+    def post_forward(self, module, output):
+      events.append(f"post:{self.tag}")
+      return output
+
+  sample = dict(
     hidden_states=torch.zeros(1, 4, 8),
     encoder_hidden_states=torch.zeros(1, 2, 8),
     img_ids=torch.zeros(4, 4),
   )
-  assert out.shape == (1, 4, 8)
+
+  for remove_order in (("inner", "outer"), ("outer", "inner")):
+    events.clear()
+    module = _TransformerLike()
+    sig_before = tuple(inspect.signature(module.forward).parameters)
+    reg = HookRegistry.check_if_exists_or_initialize(module)
+    reg.register_hook(_TagHook("outer"), "outer")
+    reg.register_hook(_TagHook("inner"), "inner", inner=True)
+    assert tuple(inspect.signature(module.forward).parameters) == sig_before
+
+    assert module(**sample).shape == (1, 4, 8)
+    assert events == ["pre:outer", "pre:inner", "post:inner", "post:outer"]
+
+    reg.remove_hook(remove_order[0])
+    assert tuple(inspect.signature(module.forward).parameters) == sig_before
+    events.clear()
+    assert module(**sample).shape == (1, 4, 8)
+    assert events == [f"pre:{remove_order[1]}", f"post:{remove_order[1]}"]
+
+    reg.remove_hook(remove_order[1])
+    assert tuple(inspect.signature(module.forward).parameters) == sig_before
+    events.clear()
+    assert module(**sample).shape == (1, 4, 8)
+    assert events == []
+
+  # Submodule replacement transfers nested hooks in order; maybe_release_hooks clears state.
+  holder = torch.nn.Module()
+  holder.proj = _TransformerLike()
+  reg = HookRegistry.check_if_exists_or_initialize(holder.proj)
+  reg.register_hook(_TagHook("outer"), "outer")
+  reg.register_hook(_TagHook("inner"), "inner", inner=True)
+  replace_submodule(holder, "proj", _TransformerLike())
+  events.clear()
+  holder.proj(**sample)
+  assert events == ["pre:outer", "pre:inner", "post:inner", "post:outer"]
+
+  holder.proj._original_forward = holder.proj.forward
+  CachedAdapter.maybe_release_hooks(holder.proj)
+  assert not hasattr(holder.proj, "_original_forward")
+
+  # inner=True under an outer new_forward hook preserves order and restores forward on removal.
+  class _NewFwdHook(ModelHook):
+
+    def new_forward(self, module, *args, **kwargs):
+      events.append("nf:pre")
+      out = self.fn_ref.original_forward(*args, **kwargs)
+      events.append("nf:post")
+      return out
+
+  nf_mod = _TransformerLike()
+  nf_reg = HookRegistry.check_if_exists_or_initialize(nf_mod)
+  nf_reg.register_hook(_NewFwdHook(), "nf")
+  nf_reg.register_hook(_TagHook("inner"), "inner", inner=True)
+  for remove_name, expected in ((None, ["nf:pre", "pre:inner", "post:inner", "nf:post"]),
+                                ("inner", ["nf:pre", "nf:post"]), ("nf", [])):
+    if remove_name:
+      nf_reg.remove_hook(remove_name)
+    events.clear()
+    assert nf_mod(**sample).shape == (1, 4, 8) and events == expected

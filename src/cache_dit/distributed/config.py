@@ -8,6 +8,43 @@ from ..logger import init_logger
 
 logger = init_logger(__name__)
 _MAX_HEAD_GROUPS = 4
+_TP_OVERLAP_DISALLOWED_OFFLOADS = ("cpu_offload", "sequential_cpu_offload", "layerwise", "svdq")
+_TP_SP_DISALLOWED_OFFLOADS = ("layerwise", "sequential_cpu_offload", "svdq")
+
+
+def validate_tp_compatibility(
+  *,
+  tp_overlap: bool = False,
+  tp_sequence_parallel: bool = False,
+  tp_size: int | None = None,
+  ulysses_async: bool = False,
+  quant_type: str | None = None,
+  offload_type: str | None = None,
+) -> None:
+  """Fail fast on unsupported TP overlap and TP sequence-parallel combinations."""
+
+  quant_lower = (quant_type or "").lower()
+  if tp_overlap and tp_sequence_parallel and tp_size is not None and tp_size != 2:
+    raise ValueError(
+      f"tp_sequence_parallel=True with tp_overlap=True requires tp_size=2, got tp_size={tp_size}.")
+  if (tp_overlap or tp_sequence_parallel) and quant_lower in ("bitsandbytes_4bit", "bnb_4bit"):
+    raise ValueError(
+      "tp_overlap=True / tp_sequence_parallel=True cannot be combined with bitsandbytes 4-bit "
+      "quantization.")
+  if tp_overlap and tp_sequence_parallel and quant_lower.startswith("svdq"):
+    raise ValueError(
+      f"tp_sequence_parallel=True with tp_overlap=True is not yet supported for {quant_type!r}.")
+  if tp_sequence_parallel and quant_lower == "float8_per_tensor":
+    raise ValueError("tp_sequence_parallel=True cannot be combined with float8_per_tensor "
+                     "quantization; use float8_per_row or float8_per_block.")
+  if tp_sequence_parallel and ulysses_async:
+    raise ValueError("tp_sequence_parallel=True cannot be combined with ulysses_async=True; "
+                     "use ulysses_head_chunk=True instead.")
+  if tp_overlap and offload_type in _TP_OVERLAP_DISALLOWED_OFFLOADS:
+    raise ValueError(f"tp_overlap=True cannot be combined with offload type {offload_type!r}.")
+  if tp_sequence_parallel and offload_type in _TP_SP_DISALLOWED_OFFLOADS:
+    raise ValueError(
+      f"tp_sequence_parallel=True cannot be combined with offload type {offload_type!r}.")
 
 
 @dataclasses.dataclass
@@ -37,6 +74,8 @@ class ParallelismConfig:
   local_weight_shards: bool = dataclasses.field(default=False, kw_only=True)
   # Enable SM120 rowwise GEMM + PCIe AllReduce overlap (native FP8, SVDQ W8A8, BF16).
   tp_overlap: bool = dataclasses.field(default=False, kw_only=True)
+  # Enable 2D sequence parallelism inside the TP group (normalized to sequence_layout).
+  tp_sequence_parallel: bool = dataclasses.field(default=False, kw_only=True)
 
   # Ray wrapper config
   # use_ray (`bool`, *optional*):
@@ -235,12 +274,25 @@ class ParallelismConfig:
       raise ValueError(f"tp_overlap must be a bool, got {self.tp_overlap!r}.")
     if self.tp_overlap and (not self.tp_enabled() or self.tp_size not in (2, 4)):
       raise ValueError("tp_overlap=True requires tensor parallelism with tp_size in (2, 4).")
+    if not isinstance(self.tp_sequence_parallel, bool):
+      raise ValueError(f"tp_sequence_parallel must be a bool, got {self.tp_sequence_parallel!r}.")
+    if self.tp_sequence_parallel and not self.tp_enabled():
+      raise ValueError("tp_sequence_parallel=True requires tensor parallelism with tp_size > 1.")
+    validate_tp_compatibility(
+      tp_overlap=self.tp_overlap,
+      tp_sequence_parallel=self.tp_sequence_parallel,
+      tp_size=self.tp_size,
+      ulysses_async=bool(self.ulysses_async),
+      offload_type=self.ray_offload_type,
+    )
 
     self.quant_communicate_kwargs = normalize_quant_communicate_kwargs(
       self.quant_communicate_kwargs)
     if self.quant_communicate_kwargs and (self.ulysses_size is None or self.ulysses_size <= 1):
       raise ValueError(
         "quant_communicate_kwargs requires Ulysses parallelism with ulysses_size > 1.")
+    if self.ulysses_async and (self.ulysses_size is None or self.ulysses_size <= 1):
+      raise ValueError("ulysses_async=True requires Ulysses parallelism with ulysses_size > 1.")
     self._validate_ulysses_head_chunk()
 
     if isinstance(self.backend, str):
@@ -446,6 +498,12 @@ class ParallelismConfig:
     return (self.ulysses_size is not None and self.ulysses_size > 1) or (self.ring_size is not None
                                                                          and self.ring_size > 1)
 
+  @property
+  def sequence_layout(self) -> str:
+    """Normalized TP activation sequence layout ('token_sharded' or 'replicated')."""
+
+    return "token_sharded" if self.tp_sequence_parallel else "replicated"
+
   def tp_enabled(self) -> bool:
     """Return whether tensor parallelism is enabled.
 
@@ -525,6 +583,8 @@ class ParallelismConfig:
         parallel_str += f"tp_size={self.tp_size}, "
       if self.tp_overlap:
         parallel_str += "tp_overlap=True, "
+      if self.tp_sequence_parallel:
+        parallel_str += "tp_sequence_parallel=True, "
       if self.local_weight_shards:
         parallel_str += "local_weight_shards=True, "
       parallel_str = parallel_str.rstrip(", ") + ")"
@@ -560,6 +620,8 @@ class ParallelismConfig:
         parallel_str += f"TP{self.tp_size}_"
       if self.tp_overlap:
         parallel_str += "TPOV_"
+      if self.tp_sequence_parallel:
+        parallel_str += "TPSP_"
       if self.local_weight_shards:
         parallel_str += "LWS_"
       if text_encoder or self._has_text_encoder:

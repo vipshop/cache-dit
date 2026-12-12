@@ -980,10 +980,25 @@ def test_ulysses_head_chunk_combinations_match_standard_ulysses_cp4():
   mp.spawn(_combination_worker, args=(4, _free_port()), nprocs=4, join=True)
 
 
-def test_auto_uaa_stays_on_chunked_entry_for_rank_invariant_resolution():
+def test_auto_uaa_stays_on_chunked_entry_for_rank_invariant_resolution(monkeypatch):
   config = _ContextParallelConfig(ulysses_degree=2, ulysses_head_chunk=True, ulysses_anything=True)
   query = torch.empty(1, 4, 8, 32)
   assert attn_register._head_chunk_groups_are_chunked(config, lambda: None, query)
+
+  # Uneven post-TP heads (7 % 2 != 0) fall back to standard UAA Ulysses even with attn_mask/GQA,
+  # identically on both dispatched and direct UlyssesAttentionHeadChunk.forward entries.
+  import types
+  from cache_dit.distributed.parallel import ulysses as ulysses_mod
+
+  uneven_q = torch.empty(1, 4, 7, 32)
+  assert not attn_register._head_chunk_groups_are_chunked(config, lambda: None, uneven_q)
+  sentinel = object()
+  monkeypatch.setattr(ulysses_mod.UlyssesAttention, "forward", staticmethod(lambda *a, **k: sentinel))
+  ctx = types.SimpleNamespace()
+  out = ulysses_mod.UlyssesAttentionHeadChunk.forward(
+    ctx, uneven_q, uneven_q, uneven_q, torch.ones(1, 1, 4, 4), 0.0, False, None, True, False, None,
+    lambda *a, **k: None, None, config)
+  assert out is sentinel
 
 
 def test_auto_dispatch_uses_only_rank_invariant_inputs():
@@ -1094,6 +1109,90 @@ def test_uaa_explicit_groups_gather_sizes_before_schedule_validation(monkeypatch
     "sizes": [3, 5],
     "head_groups": 2,
   }
+
+
+def test_uaa_head_chunk_reuses_lockstep_cache(monkeypatch):
+  calls = [0]
+
+  def fake_gather(seq_local, group):
+    calls[0] += 1
+    return [seq_local, seq_local + 1]
+
+  monkeypatch.setattr(ulysses_module, "_gather_size_for_head_chunk", fake_gather)
+  uaa_cache = [("shape_a", ), {}]
+  config = SimpleNamespace(_uaa_cache=uaa_cache, _uaa_slot="transformer_blocks.*.attn")
+  group = SimpleNamespace(group_name="fake")
+
+  assert ulysses_module._resolve_head_chunk_uaa_sizes(config, 3, group) == [3, 4]
+  assert ulysses_module._resolve_head_chunk_uaa_sizes(config, 3, group) == [3, 4]
+  assert calls[0] == 1
+  assert uaa_cache[1]["transformer_blocks.*.attn"] == ([3, 4], [3, 4], [3, 4])
+
+  # Disarming the lockstep cache (e.g. remove_parallelism_stats) must resume fresh gathers.
+  uaa_cache[0] = None
+  assert ulysses_module._resolve_head_chunk_uaa_sizes(config, 3, group) == [3, 4]
+  assert calls[0] == 2
+
+
+def test_uaa_head_chunk_uneven_post_tp_heads_fallback(monkeypatch):
+  uneven_q = SimpleNamespace(dim=lambda: 4,
+                             shape=(1, 3, 3, 8),
+                             dtype=torch.bfloat16,
+                             device=SimpleNamespace(type="cuda"))
+  even_q = SimpleNamespace(dim=lambda: 4,
+                           shape=(1, 3, 4, 8),
+                           dtype=torch.bfloat16,
+                           device=SimpleNamespace(type="cuda"))
+  auto_cfg = _ContextParallelConfig(ulysses_degree=2,
+                                    ulysses_anything=True,
+                                    ulysses_head_chunk=True)
+  explicit_cfg = _ContextParallelConfig(ulysses_degree=2,
+                                        ulysses_anything=True,
+                                        ulysses_head_chunk=True,
+                                        ulysses_head_chunk_groups=2)
+  assert attn_register._head_chunk_groups_are_chunked(auto_cfg, lambda: None, uneven_q) is False
+  assert attn_register._head_chunk_groups_are_chunked(auto_cfg, lambda: None, even_q) is True
+  assert attn_register._head_chunk_groups_are_chunked(explicit_cfg, lambda: None, uneven_q) is True
+
+  group = SimpleNamespace(group_name="fake")
+  monkeypatch.setattr(ulysses_module, "_ulysses_process_group", lambda cfg: group)
+  monkeypatch.setattr(ulysses_module.dist, "get_world_size", lambda grp: 2)
+  delegated = []
+  monkeypatch.setattr(ulysses_module.UlyssesAttention, "forward",
+                      staticmethod(lambda *args: delegated.append(args[1].shape) or "delegated"))
+  res = ulysses_module.UlyssesAttentionHeadChunk.forward(SimpleNamespace(), uneven_q, uneven_q,
+                                                         uneven_q, None, 0.0, False, None, False,
+                                                         False, None, lambda: None, None, auto_cfg)
+  assert res == "delegated" and delegated == [(1, 3, 3, 8)]
+
+  with pytest.raises(ValueError, match="divisible by the Ulysses degree"):
+    ulysses_module.UlyssesAttentionHeadChunk.forward(SimpleNamespace(), uneven_q, uneven_q,
+                                                     uneven_q, None, 0.0, False, None, False,
+                                                     False, None, lambda: None, None, explicit_cfg)
+
+
+def test_head_chunk_rejects_compiled_cudagraphs_after_eager_validation(monkeypatch):
+  config = SimpleNamespace(ulysses_head_chunk=True,
+                           ulysses_head_chunk_groups=2,
+                           ulysses_anything=False,
+                           quant_communicate_kwargs={})
+  query = torch.empty(1, 4, 4, 8, dtype=torch.bfloat16)
+  group = SimpleNamespace(group_name="already_validated_group")
+  monkeypatch.setattr(ulysses_module, "_ulysses_process_group", lambda cfg: group)
+  monkeypatch.setattr(ulysses_module, "_validate_head_chunk_qkv",
+                      lambda q, k, v, world: (q.shape[0], q.shape[1], q.shape[2], q.shape[3]))
+  monkeypatch.setattr(ulysses_module.dist, "get_world_size", lambda grp: 2)
+  monkeypatch.setattr(ulysses_module, "_resolve_head_chunk_groups", lambda *args, **kwargs: 2)
+  monkeypatch.setattr(ulysses_module, "_ensure_ordered_collective_effects", lambda: None)
+  monkeypatch.setattr(ulysses_module, "_validated_groups", {group.group_name})
+  monkeypatch.setattr(ulysses_module, "_head_chunk_schedule_validated", True)
+  monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+  monkeypatch.setattr(torch._inductor.config.triton, "cudagraphs", True)
+
+  with pytest.raises(RuntimeError, match="CUDA Graph capture"):
+    ulysses_module.UlyssesAttentionHeadChunk.forward(SimpleNamespace(), query, query, query, None,
+                                                     0.0, False, None, False, False, None,
+                                                     lambda: None, None, config)
 
 
 def _compiled_head_chunk_worker(rank: int, world_size: int, port: int) -> None:

@@ -11,7 +11,7 @@ logger = init_logger(__name__)
 
 
 def unwrap_module(module: torch.nn.Module) -> torch.nn.Module:
-  """Return the innermost wrapped module when wrappers expose `.module`.
+  """Return the innermost wrapped module across `_orig_mod` and `.module` wrappers.
 
   :param module: Candidate wrapped module.
   :returns: The innermost module.
@@ -19,10 +19,14 @@ def unwrap_module(module: torch.nn.Module) -> torch.nn.Module:
 
   current = module
   visited: set[int] = set()
-  while hasattr(current, "module") and id(current) not in visited:
+  while id(current) not in visited:
     visited.add(id(current))
-    next_module = getattr(current, "module")
-    if not isinstance(next_module, torch.nn.Module):
+    next_module = next(
+      (cand for attr in ("_orig_mod", "module")
+       if isinstance((cand := getattr(current, attr, None)), torch.nn.Module)),
+      None,
+    )
+    if next_module is None:
       break
     current = next_module
   return current
@@ -73,7 +77,7 @@ class HookRegistry:
     self._hook_order: list[str] = []
     self._fn_refs: list[HookFunctionReference] = []
 
-  def register_hook(self, hook: ModelHook, name: str) -> None:
+  def register_hook(self, hook: ModelHook, name: str, *, inner: bool = False) -> None:
     if name in self.hooks:
       raise ValueError(f"Hook with name {name} already exists in the registry.")
 
@@ -88,7 +92,11 @@ class HookRegistry:
 
       return new_forward
 
-    forward = self._module_ref.forward
+    insert_inner = inner and bool(self._fn_refs)
+    outer_ref = self._fn_refs[0] if insert_inner else None
+    outer_attr = ("original_forward" if outer_ref is not None
+                  and outer_ref.original_forward is not None else "forward")
+    forward = getattr(outer_ref, outer_attr) if outer_ref is not None else self._module_ref.forward
 
     # Keep the wrapped forward signature discoverable. Modular pipelines (e.g. FLUX.3) build the
     # transformer kwargs by inspecting `transformer.forward`, so a `(*args, **kwargs)` wrapper
@@ -115,12 +123,17 @@ class HookRegistry:
     # Must be set after `update_wrapper`, which merges the wrapped function's `__dict__`.
     if forward_signature is not None:
       patched_forward.__signature__ = forward_signature
-    self._module_ref.forward = patched_forward
 
     hook.fn_ref = fn_ref
     self.hooks[name] = hook
-    self._hook_order.append(name)
-    self._fn_refs.append(fn_ref)
+    if outer_ref is not None:
+      setattr(outer_ref, outer_attr, patched_forward)
+      self._hook_order.insert(0, name)
+      self._fn_refs.insert(0, fn_ref)
+    else:
+      self._module_ref.forward = patched_forward
+      self._hook_order.append(name)
+      self._fn_refs.append(fn_ref)
 
   def get_hook(self, name: str) -> ModelHook | None:
     return self.hooks.get(name)
@@ -136,7 +149,9 @@ class HookRegistry:
       if index == num_hooks - 1:
         self._module_ref.forward = old_forward
       else:
-        self._fn_refs[index + 1].forward = old_forward
+        outer_ref = self._fn_refs[index + 1]
+        outer_attr = "original_forward" if outer_ref.original_forward is not None else "forward"
+        setattr(outer_ref, outer_attr, old_forward)
 
       self._module_ref = hook.deinitalize_hook(self._module_ref)
       del self.hooks[name]
@@ -156,6 +171,19 @@ class HookRegistry:
     if not hasattr(module, cls._registry_attr):
       setattr(module, cls._registry_attr, cls(module))
     return getattr(module, cls._registry_attr)
+
+  @classmethod
+  def transfer_hooks(cls, old_module: torch.nn.Module, new_module: torch.nn.Module) -> None:
+    old_registry: HookRegistry | None = getattr(old_module, cls._registry_attr, None)
+    if old_registry is None or not old_registry._hook_order:
+      return
+    new_registry = cls.check_if_exists_or_initialize(new_module)
+    for name in list(old_registry._hook_order):
+      hook = old_registry.hooks[name]
+      old_registry.remove_hook(name, recurse=False)
+      new_registry.register_hook(hook, name)
+    if not old_registry._hook_order and cls._registry_attr in old_module.__dict__:
+      delattr(old_module, cls._registry_attr)
 
   def __repr__(self) -> str:
     registry_repr = ""

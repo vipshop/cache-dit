@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Optional
 
 import torch
 import torch.distributed
+
+ATTR_SHARD_LISTENERS: list[Callable[[object, str, int], None]] = []
 
 
 def _divisors(n: int) -> list[int]:
@@ -70,6 +73,8 @@ def shard_div_attr(
 
   new_value = value // tp_size
   setattr(obj, attr, new_value)
+  for listener in ATTR_SHARD_LISTENERS:
+    listener(obj, attr, tp_size)
   return new_value
 
 
