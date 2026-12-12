@@ -370,3 +370,122 @@ def test_cli_seacache_validation_and_options():
     maybe_postprocess_args(parser.parse_args(["--cache-params", "type=SoftCache,seacache_mode=vp"]))
   with pytest.raises(ValueError, match="must be positive"):
     maybe_postprocess_args(parser.parse_args(["--cache-params", "type=SoftCache,softcache_tau=0"]))
+
+
+def test_seacache_and_softcache_parallel_resolution_rewire_and_sentinels():
+  """Verify pure CP vs hybrid CP+TP-SP precedence, missing-group error, 2-step API, sentinels."""
+  from cache_dit import ParallelismConfig, ParamsModifier
+  from cache_dit.distributed.transformers.register import TensorParallelismPlanner
+
+  cp_mesh, tp_grp = object(), object()
+  pure_cp = torch.nn.Module()
+  pure_cp._cp_config = SimpleNamespace(_flattened_mesh=cp_mesh)
+  pure_cp._parallelism_config = SimpleNamespace(_flat_cp_mesh=None, tp_sequence_parallel=False)
+  cp_mgr = _manager(_sea_config())
+  cp_mgr.configure_seacache(transformers=(pure_cp, ))
+  assert cp_mgr._get_seacache_parallelism_config() is pure_cp._cp_config
+  assert cp_mgr._get_seacache_tp_group() is None
+
+  missing = torch.nn.Module()
+  missing._parallelism_config = SimpleNamespace(tp_sequence_parallel=True)
+  sea_mgr = _manager(_sea_config())
+  sea_mgr.configure_seacache(transformers=(missing, ))
+  sea_mgr.mark_step_begin()
+  with pytest.raises(ValueError, match="no TP process group or mesh is initialized"):
+    sea_mgr.set_Fn_buffer(torch.randn(1, 2, 3))
+
+  pipe_stub = type(
+    "_P", (), {"scheduler": SimpleNamespace(step_index=0, sigmas=torch.tensor([1.0, 0.5, 0.0]))})()
+  soft_mgr = _manager(_sea_config(enable_softcache=True, softcache_tau=0.5))
+  soft_mgr.configure_seacache(transformers=(missing, ))
+  soft_mgr.configure_softcache(pipe_stub)
+  soft_mgr._softcache_probe = torch.randn(1, 2, 3)
+  with pytest.raises(ValueError, match="no TP process group or mesh is initialized"):
+    soft_mgr._softcache_observe()
+
+  # Hybrid CP+TP-SP precedence survives partial rewire, cross-shape sentinels, and 2-step TP.
+  class _SpStubPlanner(TensorParallelismPlanner):
+    _supports_tp_sp = True
+
+    def _apply(self, transformer, parallelism_config, **kwargs):
+      return transformer, []
+
+  pipe = RandPipeline(pattern=ForwardPattern.Pattern_0)
+  hybrid_cfg = ParallelismConfig(ulysses_size=2, tp_size=2, tp_sequence_parallel=True, use_ray=True)
+  pipe.transformer._cp_config = ParallelismConfig(ulysses_size=2, use_ray=True)
+  pipe.transformer._parallelism_config = hybrid_cfg
+  pipe.transformer._cache_dit_tp_runtime = SimpleNamespace(tp_group=tp_grp)
+  adapter = BlockAdapter(
+    pipe=pipe,
+    transformer=pipe.transformer,
+    blocks=pipe.transformer.transformer_blocks,
+    forward_pattern=ForwardPattern.Pattern_0,
+  )
+  cache_dit.enable_cache(adapter, cache_config=_pipeline_sea_config())
+  mgr = pipe._context_manager
+  assert mgr._get_seacache_parallelism_config() is hybrid_cfg
+  assert mgr._get_seacache_tp_group() is tp_grp
+  assert _SpStubPlanner().apply(pipe.transformer,
+                                ParallelismConfig(tp_size=2,
+                                                  tp_sequence_parallel=True)) is pipe.transformer
+
+  cache_dit.disable_cache(pipe.transformer)
+  assert mgr._seacache_parallelism_config is None
+  cache_dit.enable_cache(adapter, cache_config=DBCacheConfig())
+  assert mgr._get_seacache_parallelism_config() is hybrid_cfg
+
+  ctx = mgr.new_context(name="sentinels", cache_config=_pipeline_sea_config())
+  with mgr.enter_context(ctx):
+    mgr.mark_step_begin()
+    assert mgr.seacache_similarity(torch.zeros(1, 16, 4), torch.zeros(1, 4, 4), threshold=1.0)
+    assert ctx.residual_diffs["0"] == -1.0
+    mgr.mark_step_begin()
+    assert not mgr.seacache_similarity(torch.zeros(1, 16, 4), torch.zeros(1, 4, 4), threshold=0.0)
+    assert ctx.residual_diffs["1"] == -0.0
+  cache_dit.disable_cache(pipe)
+
+  # Legacy per-block parallelize_module backfills root _cache_dit_tp_runtime, standalone
+  # configure_seacache falls back to _tp_mesh, and softcache_rel_l1 uses a single all_reduce.
+  from unittest.mock import patch
+  import torch.distributed as dist
+  from cache_dit.caching.cache_contexts.softcache_utils import softcache_rel_l1
+
+  class _PerBlockPlanner(TensorParallelismPlanner):
+    def _apply(self, transformer, parallelism_config, **kwargs):
+      transformer.block._cache_dit_tp_runtime = SimpleNamespace(tp_group=tp_grp)
+      return transformer, []
+
+  legacy_tx = torch.nn.Module()
+  legacy_tx.block = torch.nn.Linear(4, 4)
+  _PerBlockPlanner().apply(legacy_tx, ParallelismConfig(tp_size=2))
+  assert legacy_tx._cache_dit_tp_runtime.tp_group is tp_grp
+  legacy_mgr = _manager(_sea_config(enable_softcache=True))
+  legacy_mgr.configure_seacache(transformers=(legacy_tx, ))
+  assert legacy_mgr._get_seacache_tp_group() is tp_grp
+
+  standalone_mgr = _manager(_sea_config())
+  standalone_mgr.configure_seacache(
+    parallelism_config=SimpleNamespace(_tp_mesh=SimpleNamespace(get_group=lambda: tp_grp)))
+  assert standalone_mgr._get_seacache_tp_group() is tp_grp
+
+  with patch.object(dist, "is_initialized", return_value=True), \
+       patch.object(dist, "get_world_size", return_value=2), \
+       patch.object(dist, "all_reduce") as ar_mock:
+    softcache_rel_l1(torch.ones(1, 2, 4), torch.zeros(1, 2, 4), group=(tp_grp, ))
+  assert ar_mock.call_count == 1
+
+  # Two-step enable_cache (ParamsModifier SoftCache) -> TensorParallelismPlanner.apply succeeds.
+  cache_dit.enable_cache(
+    BlockAdapter(pipe=pipe, transformer=pipe.transformer,
+                 blocks=pipe.transformer.transformer_blocks,
+                 forward_pattern=ForwardPattern.Pattern_0),
+    cache_config=DBCacheConfig(),
+    params_modifiers=ParamsModifier(
+      cache_config=_pipeline_sea_config(enable_softcache=True, softcache_tau=0.5)),
+  )
+  try:
+    assert _SpStubPlanner().apply(pipe.transformer,
+                                  ParallelismConfig(tp_size=2,
+                                                    tp_sequence_parallel=True)) is pipe.transformer
+  finally:
+    cache_dit.disable_cache(pipe)

@@ -91,12 +91,12 @@ def _normalize_feature_shape(feature_shape) -> Tuple[int, ...]:
   return tuple(feature_shape)
 
 
-def _all_gather_uneven_tokens(tensor: torch.Tensor, mesh) -> torch.Tensor:
+def _all_gather_uneven_tokens(tensor: torch.Tensor, mesh_or_group) -> torch.Tensor:
   """Gather uneven token shards with padding for both Gloo and NCCL process groups."""
 
   from ...distributed.communicate.primitives import _gather_size
 
-  group = mesh.get_group()
+  group = mesh_or_group.get_group() if hasattr(mesh_or_group, "get_group") else mesh_or_group
   sizes = _gather_size(tensor.shape[1], group)
   max_size = max(sizes)
   if tensor.shape[1] < max_size:
@@ -109,9 +109,46 @@ def _all_gather_uneven_tokens(tensor: torch.Tensor, mesh) -> torch.Tensor:
   return torch.cat([value[:, :size] for value, size in zip(gathered, sizes)], dim=1)
 
 
-def _gather_cp_tokens(tensor: torch.Tensor, global_tokens: int, parallelism_config) -> torch.Tensor:
-  """Restore packed tokens using the existing context-parallel mesh, if necessary."""
+def _gather_tp_sp_tokens(
+  tensor: torch.Tensor,
+  parallelism_config,
+  tp_group=None,
+) -> torch.Tensor:
+  """Restore inner TP sequence-parallel token shards before outer CP gathering."""
 
+  if not getattr(parallelism_config, "tp_sequence_parallel", False):
+    return tensor
+  tp_source = next(
+    (src for src in (
+      tp_group,
+      getattr(parallelism_config, "_flat_tp_mesh", None),
+      getattr(parallelism_config, "_tp_mesh", None),
+    ) if src is not None),
+    None,
+  )
+  if tp_source is None:
+    raise ValueError(
+      f"SeaCache received {tensor.shape[1]} tokens with tp_sequence_parallel=True, "
+      "but no TP process group or mesh is initialized.")
+  return _all_gather_uneven_tokens(tensor, tp_source)
+
+
+def _gather_cp_tokens(
+  tensor: torch.Tensor,
+  global_tokens: int,
+  parallelism_config,
+  *,
+  tp_group=None,
+) -> torch.Tensor:
+  """Restore packed tokens across inner TP-SP and outer CP meshes, if necessary."""
+
+  local_tokens = tensor.shape[1]
+  if local_tokens == global_tokens:
+    return tensor
+  if local_tokens > global_tokens:
+    raise ValueError(f"SeaCache token count {local_tokens} exceeds global feature geometry "
+                     f"{global_tokens}.")
+  tensor = _gather_tp_sp_tokens(tensor, parallelism_config, tp_group=tp_group)
   local_tokens = tensor.shape[1]
   if local_tokens == global_tokens:
     return tensor
@@ -219,12 +256,14 @@ def restore_seacache_geometry(
   *,
   feature_shape: Optional[Sequence[int]] = None,
   parallelism_config=None,
+  tp_group=None,
 ) -> torch.Tensor:
   """Restore a complete probe layout without applying FFT, for CFG diff reuse.
 
   :param tensor: Local dense tensor or packed token shard.
   :param feature_shape: Global spatial or temporal-spatial geometry.
   :param parallelism_config: Existing cache-dit parallel configuration, when available.
+  :param tp_group: Optional TP process group for pure TP sequence-parallel gathering.
   :returns: A tensor with complete spatial/token geometry.
   """
 
@@ -232,7 +271,7 @@ def restore_seacache_geometry(
     if feature_shape is None:
       raise ValueError("Packed [B, S, C] tensors require seacache_feature_shape.")
     shape = _normalize_feature_shape(feature_shape)
-    return _gather_cp_tokens(tensor, math.prod(shape), parallelism_config)
+    return _gather_cp_tokens(tensor, math.prod(shape), parallelism_config, tp_group=tp_group)
   if tensor.ndim not in (4, 5):
     raise ValueError(f"SeaCache cannot restore geometry for shape {tuple(tensor.shape)}.")
   if feature_shape is not None and _normalize_feature_shape(feature_shape) != tuple(
@@ -249,8 +288,9 @@ def build_seacache_indicator(
   feature_shape: Optional[Sequence[int]] = None,
   power_exp: float = 2.0,
   parallelism_config=None,
+  tp_group=None,
 ) -> torch.Tensor:
-  """Build one DBCache probe indicator, restoring CP token geometry before filtering.
+  """Build one DBCache probe indicator, restoring CP/TP-SP token geometry before filtering.
 
   :param tensor: Local dense tensor or packed token shard.
   :param a: Signal coefficient for the current tensor.
@@ -258,13 +298,15 @@ def build_seacache_indicator(
   :param feature_shape: Global spatial or temporal-spatial geometry.
   :param power_exp: Exponent of the clean-signal power prior.
   :param parallelism_config: Existing cache-dit parallel configuration, when available.
-  :returns: The complete filtered indicator; CP outputs intentionally have global token length.
+  :param tp_group: Optional TP process group for pure TP sequence-parallel gathering.
+  :returns: The complete filtered indicator; distributed outputs intentionally have global tokens.
   """
 
   tensor = restore_seacache_geometry(
     tensor,
     feature_shape=feature_shape,
     parallelism_config=parallelism_config,
+    tp_group=tp_group,
   )
   return apply_sea_filter(
     tensor,

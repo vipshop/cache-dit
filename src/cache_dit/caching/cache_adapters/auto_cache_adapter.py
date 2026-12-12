@@ -108,9 +108,8 @@ class AutoCacheAdapter(CachedAdapter):
     :returns: The adapter, completed on the first inference.
     """
 
-    transformers = getattr(pipe_or_adapter, "_deferred_transformers", None)
-    if not transformers:
-      transformers = [pipe_or_adapter._deferred_transformer]
+    transformers = (getattr(pipe_or_adapter, "_deferred_transformers", None)
+                    or [pipe_or_adapter._deferred_transformer])
     transformer = transformers[0]
     pipe = pipe_or_adapter.pipe
     if getattr(pipe, "_cache_dit_auto_release", None) is not None:
@@ -132,37 +131,29 @@ class AutoCacheAdapter(CachedAdapter):
                                     call_kwargs: Dict[str, Any]) -> Dict[str, Any]:
       """Run the pipeline far enough to capture a transformer's real forward inputs.
 
-      Every denoiser is hooked and whichever one the pipeline reaches first aborts the run. A staged
-      pipeline such as Wan 2.2 only calls its second denoiser once the schedule passes the boundary,
-      so waiting for a particular one would mean running a large part of the denoising loop; the
-      probe only reads the block I/O contract, so one transformer's inputs describe the others as
-      well.
+      Every denoiser is hooked and whichever one the pipeline reaches first aborts the run.
       """
 
       captured: Dict[str, Any] = {}
 
-      def _make_capture():
-
-        def _capture(module: torch.nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
-          if captured:
-            return
-          inputs = dict(kwargs)
-          names = [
-            name for name, param in inspect.signature(module.forward).parameters.items()
-            if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
-          ]
-          for name, value in zip(names, args):
-            inputs[name] = value
-          captured.update(inputs)
-          raise _ProbeCaptured()
-
-        return _capture
+      def _capture(module: torch.nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
+        if captured:
+          return
+        inputs = dict(kwargs)
+        names = [
+          name for name, param in inspect.signature(module.forward).parameters.items()
+          if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
+        ]
+        for name, value in zip(names, args):
+          inputs[name] = value
+        captured.update(inputs)
+        raise _ProbeCaptured()
 
       handles = []
       states: List[Tuple[Any, Any]] = []
       try:
         for candidate in transformers:
-          handles.append(candidate.register_forward_pre_hook(_make_capture(), with_kwargs=True))
+          handles.append(candidate.register_forward_pre_hook(_capture, with_kwargs=True))
         # An explicit generator is not covered by `fork_rng_for`, so its state is snapshotted and
         # restored around the capture run: without this, `enable_cache(..., auto=True)` would
         # silently change the output of every later same-seed call.
@@ -172,7 +163,7 @@ class AutoCacheAdapter(CachedAdapter):
         # it, and a shifted stream would change every later same-seed generation.
         with fork_rng_for(transformer, all_devices=True):
           with torch.no_grad():
-            original_call(pipe, *call_args, **call_kwargs)
+            new_call._cache_dit_deferred_original(pipe, *call_args, **call_kwargs)
       except _ProbeCaptured:
         pass
       finally:
@@ -266,12 +257,12 @@ class AutoCacheAdapter(CachedAdapter):
       # The wrapper is installed on the class, so a second instance of the same pipeline class
       # reaches it too. Only this instance may probe; anything else runs untouched.
       if self is not pipe:
-        return original_call(self, *args, **kwargs)
+        return new_call._cache_dit_deferred_original(self, *args, **kwargs)
       if not state["installed"]:
         # A pipeline that calls itself while its own probe runs cannot install anything yet, and
         # waiting on the lock would deadlock. The nested call just runs uncached.
         if state["probing"] and state["owner"] == threading.get_ident():
-          return original_call(self, *args, **kwargs)
+          return new_call._cache_dit_deferred_original(self, *args, **kwargs)
         _probe_and_cachify(args, kwargs)
         if not state["installed"]:
           # The probe raised, so no context wrapper was installed. Re-reading the class `__call__`
@@ -285,8 +276,13 @@ class AutoCacheAdapter(CachedAdapter):
         # and they may swap modules on the pipeline. Wait for them instead of racing them.
         with probe_lock:
           pass
-      return original_call(self, *args, **kwargs)
+      return new_call._cache_dit_deferred_original(self, *args, **kwargs)
 
+    # Strip inherited cache-dit internal keys copied by `functools.wraps` so unlinking a sibling
+    # wrapper releases its GC edge while preserving user attributes on `original_call`.
+    for key in list(new_call.__dict__):
+      if key.startswith("_cache_dit_"):
+        del new_call.__dict__[key]
     # The pointer to itself is what tells the release in `cache_adapter.py` that this is one of
     # cache-dit's wrappers: `functools.wraps` copies every other attribute onto whoever wraps it.
     new_call._cache_dit_deferred_original = original_call
@@ -309,7 +305,7 @@ class AutoCacheAdapter(CachedAdapter):
       # leaving a dead chain on the class, which would pin the released pipeline in its closure.
       new_call._cache_dit_deferred_released = True
       if pipe.__class__.__call__ is new_call:
-        pipe.__class__.__call__ = _live_call(original_call)
+        pipe.__class__.__call__ = _live_call(new_call._cache_dit_deferred_original)
       # Any surviving reference to `new_call` (e.g. a stored `_original_call`) must pass straight
       # through instead of probing again.
       state["installed"] = state["ready"] = True
@@ -327,7 +323,7 @@ class AutoCacheAdapter(CachedAdapter):
     pipe._cache_dit_auto_release = _release
     for candidate in transformers:
       candidate._cache_dit_auto_release = _release
-    logger.info(f"Deferred AutoBlockAdapter on "
+    logger.info("Deferred AutoBlockAdapter on "
                 f"{', '.join(t.__class__.__name__ for t in transformers)}: the cache is "
                 "wired from the first inference.")
     return pipe_or_adapter

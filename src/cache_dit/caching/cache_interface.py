@@ -10,12 +10,14 @@ from .cache_contexts import DBCacheConfig
 from .cache_contexts import CalibratorConfig
 from .params_modifier import ParamsModifier
 from ..distributed import ParallelismConfig
+from ..distributed.config import validate_tp_compatibility
 from ..distributed.dispatch import _enable_parallelism
 from ..quantization import QuantizeConfig
 from ..quantization import quantize
 from ..utils import check_controlnet
 from ..utils import parse_extra_modules
 from ..utils import is_pipeline
+from ..utils import iter_transformer_modules
 from ..utils import resolve_pipe
 from ..logger import init_logger
 from ..attention import set_attn_backend
@@ -56,6 +58,43 @@ def check_min_bn_blocks(
         f"`Bn_compute_blocks >= {min_bn}` (got {bn_compute_blocks}): the plan gathers a module "
         "output on the last block, which the cached path only executes inside the Bn group. Set "
         "`DBCacheConfig(Bn_compute_blocks=1)` or disable the cache.")
+
+
+def _validate_tp_quantize_configs(
+  pipe_or_adapter: Any,
+  parallelism_config: Optional[ParallelismConfig],
+  quantize_config: Optional[QuantizeConfig],
+) -> None:
+  if parallelism_config is None and quantize_config is None:
+    return
+  attached_mods = (BlockAdapter.flatten([pipe_or_adapter.transformer]) if isinstance(
+    pipe_or_adapter, BlockAdapter) and pipe_or_adapter.transformer is not None else
+                   [mod for _, mod in iter_transformer_modules(pipe_or_adapter)])
+  par_configs = [
+    pc for pc in (
+      parallelism_config,
+      *(getattr(mod, "_parallelism_config", None) for mod in attached_mods),
+    ) if isinstance(pc, ParallelismConfig) and (pc.tp_overlap or pc.tp_sequence_parallel)
+  ]
+  if not par_configs:
+    return
+  quant_types = {
+    qt for qt in (
+      getattr(quantize_config, "quant_type", None),
+      *(getattr(getattr(mod, "_quantize_config", None), "quant_type", None)
+        for mod in attached_mods),
+    ) if isinstance(qt, str)
+  }
+  for pc in par_configs:
+    for qt in quant_types:
+      validate_tp_compatibility(
+        tp_overlap=pc.tp_overlap,
+        tp_sequence_parallel=pc.tp_sequence_parallel,
+        tp_size=pc.tp_size,
+        ulysses_async=bool(pc.ulysses_async),
+        quant_type=qt,
+        offload_type=pc.ray_offload_type,
+      )
 
 
 def enable_cache(
@@ -137,6 +176,8 @@ def enable_cache(
     >>> stats = cache_dit.summary(pipe)
   """
   ray_enabled = isinstance(parallelism_config, ParallelismConfig) and parallelism_config.use_ray
+  if ray_enabled:
+    _validate_tp_quantize_configs(pipe_or_adapter, parallelism_config, quantize_config)
   auto = kwargs.pop("auto", False)
   probe_fake = kwargs.pop("probe_fake", True)
   # Stack selection for the probe, forwarded through the Ray ctx as well.
@@ -340,7 +381,8 @@ def _enable_cache_impl(
     >>> output = pipe(...)
     >>> stats = cache_dit.summary(pipe)
   """
-  # Precheck for compatibility of different configurations
+  # Precheck for TP and quantization configuration compatibility
+  _validate_tp_quantize_configs(pipe_or_adapter, parallelism_config, quantize_config)
   auto = kwargs.pop("auto", False)
   probe_fake = kwargs.pop("probe_fake", True)
   # Stack selection for the probe, e.g. `exclude_blocks_names=["token_refiner.refiner_blocks"]`.
@@ -551,11 +593,13 @@ def _enable_cache_impl(
       adapter = BlockAdapterRegister.get_adapter(pipe_or_adapter,
                                                  skip_post_init=cache_config is None)
       if adapter is None:
-        assert hasattr(pipe_or_adapter,
-                       "transformer"), ("The given DiffusionPipeline does not have "
-                                        "a 'transformer' attribute, cannot enable "
-                                        "parallelism.")
-        transformers = [pipe_or_adapter.transformer]
+        transformers = [
+          transformer for _, transformer in iter_transformer_modules(pipe_or_adapter)
+          if isinstance(transformer, torch.nn.Module)
+        ]
+        assert transformers, ("The given DiffusionPipeline does not have "
+                              "a 'transformer' attribute, cannot enable "
+                              "parallelism.")
       else:
         adapter = BlockAdapter.normalize(adapter, unique=False)
         transformers = BlockAdapter.flatten(adapter.transformer)
@@ -638,9 +682,14 @@ def _enable_cache_impl(
             setattr(pipe, name, quantized_component)
 
   if getattr(parallelism_config, "tp_overlap", False):
-    from ..distributed.tp_overlap import enable_tp_overlap
+    from ..distributed.tp.sharding import is_tp_device_move_deferred
+    if is_tp_device_move_deferred():
+      for transformer in transformers:
+        transformer._cache_dit_tp_overlap_pending = True
+    else:
+      from ..distributed.tp_overlap import enable_tp_overlap
 
-    enable_tp_overlap(transformers)
+      enable_tp_overlap(transformers)
 
   # The auto path swapped in an adapter; hand back what the caller passed instead.
   return auto_return if auto_return is not None else pipe_or_adapter

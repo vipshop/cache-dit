@@ -103,13 +103,66 @@ class CachedContextManager:
 
     for transformer_ref in self._seacache_transformers:
       transformer = transformer_ref()
-      if transformer is not None:
-        cp_config = getattr(transformer, "_cp_config", None)
-        parallel_config = getattr(transformer, "_parallelism_config", None)
-        config = cp_config if cp_config is not None else parallel_config
-        if config is not None:
-          return config
+      if transformer is None:
+        continue
+      parallel_config = getattr(transformer, "_parallelism_config", None)
+      if getattr(parallel_config, "tp_sequence_parallel", False):
+        return parallel_config
+      cp_config = getattr(transformer, "_cp_config", None)
+      config = cp_config if cp_config is not None else parallel_config
+      if config is not None:
+        return config
     return self._seacache_parallelism_config
+
+  def _get_seacache_tp_group(self):
+    """Resolve the TP process group attached by zero-DTensor TP, if present."""
+
+    for transformer_ref in self._seacache_transformers:
+      runtime = getattr(transformer_ref(), "_cache_dit_tp_runtime", None)
+      tp_group = getattr(runtime, "tp_group", None)
+      if tp_group is not None:
+        return tp_group
+    tp_mesh = getattr(self._seacache_parallelism_config, "_tp_mesh", None)
+    return tp_mesh.get_group() if tp_mesh is not None else None
+
+  def _get_softcache_reduce_groups(
+    self,
+    parallelism_config,
+    tp_group,
+  ) -> Tuple[dist.ProcessGroup, ...]:
+    """Resolve explicit CP/TP process groups for SoftCache reduction without touching WORLD."""
+
+    if not dist.is_initialized():
+      return ()
+    flat_mesh = getattr(parallelism_config, "_flat_mesh", None)
+    if flat_mesh is not None:
+      group = flat_mesh.get_group()
+      return (group, ) if dist.get_world_size(group) > 1 else ()
+    cp_source = next(
+      (src for src in (
+        getattr(parallelism_config, "_flat_cp_mesh", None),
+        getattr(parallelism_config, "_flattened_mesh", None),
+        *(getattr(getattr(ref(), "_cp_config", None), "_flattened_mesh", None)
+          for ref in self._seacache_transformers),
+      ) if src is not None),
+      None,
+    )
+    tp_source = next(
+      (src for src in (
+        tp_group,
+        getattr(parallelism_config, "_flat_tp_mesh", None),
+        getattr(parallelism_config, "_tp_mesh", None),
+      ) if src is not None),
+      None,
+    )
+    groups: List[dist.ProcessGroup] = []
+    for src in (tp_source, cp_source):
+      if src is None:
+        continue
+      group = src.get_group() if hasattr(src, "get_group") else src
+      if group not in groups and dist.get_world_size(group) > 1:
+        groups.append(group)
+    return tuple(groups)
 
   def configure_softcache(self, pipe, probe_module: Optional[torch.nn.Module] = None):
     """Bind the pipeline whose live `scheduler` SoftCache reads sigmas from and regrids, and wrap
@@ -245,9 +298,17 @@ class CachedContextManager:
       return
     sigma = self.softcache_sigma(scheduler, index)
     config = self.get_context().cache_config
+    parallelism_config = self._get_seacache_parallelism_config()
+    tp_group = self._get_seacache_tp_group()
     if index == 0 or self._softcache_prev is None:
       # At sigma = 1 the filter output is ~0, so the next step compares against the raw input.
-      raw, prev = 0.0, probe
+      raw = 0.0
+      prev = restore_seacache_geometry(
+        probe,
+        feature_shape=config.seacache_feature_shape,
+        parallelism_config=parallelism_config,
+        tp_group=tp_group,
+      )
     else:
       # Same clamp SeaCache applies to flow sigmas, so a schedule that repeats an endpoint sigma
       # cannot push a zero coefficient into the filter.
@@ -258,9 +319,11 @@ class CachedContextManager:
         signal_sigma,
         feature_shape=config.seacache_feature_shape,
         power_exp=config.seacache_power_exp,
-        parallelism_config=self._get_seacache_parallelism_config(),
+        parallelism_config=parallelism_config,
+        tp_group=tp_group,
       )
-      raw = softcache_rel_l1(prev, self._softcache_prev)
+      reduce_groups = self._get_softcache_reduce_groups(parallelism_config, tp_group)
+      raw = softcache_rel_l1(prev, self._softcache_prev, group=reduce_groups or None)
     self._softcache_prev = prev
     self._softcache_accumulated += raw
     self._softcache_decision = softcache_decide(
@@ -329,6 +392,7 @@ class CachedContextManager:
       feature_shape=config.seacache_feature_shape,
       power_exp=config.seacache_power_exp,
       parallelism_config=self._get_seacache_parallelism_config(),
+      tp_group=self._get_seacache_tp_group(),
     )
 
   @property
@@ -1041,6 +1105,7 @@ class CachedContextManager:
           t2,
           feature_shape=config.seacache_feature_shape,
           parallelism_config=self._get_seacache_parallelism_config(),
+          tp_group=self._get_seacache_tp_group(),
         )
       return self.similarity(
         t1,
