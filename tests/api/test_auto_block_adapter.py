@@ -1870,3 +1870,82 @@ def test_two_threads_share_a_single_probe():
   assert not errors, f"a thread failed: {errors!r}"
   # One fake probe over four blocks, then the first thread's warmup step (4) and cached step (2).
   assert len(calls) == _PROBE_CALLS + 6, f"the probe ran more than once: {len(calls)} block calls"
+
+
+def test_probe_forks_the_rng_of_the_devices_the_probe_runs_on(monkeypatch):
+  """The probe must fork the generators of the devices it actually draws on.
+
+  Under layerwise offload every weight sits on the meta device, so the parameter-derived device
+  list is empty and `fork_rng` would cover only the CPU generator -- while a real-tensor probe
+  still samples on the accelerator that holds the probe inputs. Reading the RNG state cannot catch
+  this (the CPU generator is forked either way), so the forked device list is asserted instead.
+  """
+
+  from cache_dit.caching.block_adapters import auto_probe
+
+  accelerator = torch.accelerator.current_accelerator()
+  if accelerator is None:
+    pytest.skip("no accelerator available")
+
+  forked = {}
+  real_fork = torch.random.fork_rng
+
+  def _record_fork(devices=None, device_type="cuda", enabled=True):
+    forked["devices"] = list(devices) if devices is not None else None
+    return real_fork(devices=devices, device_type=device_type, enabled=enabled)
+
+  monkeypatch.setattr(torch.random, "fork_rng", _record_fork)
+
+  transformer = _WeightedTransformer()
+  transformer.to("meta")
+  # Layerwise offload parks the weights on meta while the activations stay on the accelerator, so
+  # the probe inputs are what says where the real-tensor probe draws.
+  inputs = dict(hidden_states=torch.randn(1, 8, 8, device=accelerator))
+  expected = auto_probe._probe_devices(transformer, inputs)
+  assert expected, "the probe inputs carry no accelerator device, so this test proves nothing"
+  forked.clear()
+
+  with pytest.raises(RuntimeError):
+    auto_probe.probe_transformer(transformer, inputs, ["transformer_blocks.0"], fake=False)
+
+  assert forked["devices"] == expected, "the probe did not fork the devices it runs on"
+
+
+def test_probe_devices_cover_parameters_and_inputs():
+  """`_probe_devices` is the union of where the weights and the probe inputs live."""
+
+  from cache_dit.caching.block_adapters import auto_probe
+
+  accelerator = torch.accelerator.current_accelerator()
+  if accelerator is None:
+    pytest.skip("no accelerator available")
+
+  on_cpu_inputs = dict(hidden_states=torch.randn(1, 8, 8))
+  device = torch.device(accelerator.type, 0)
+
+  # Weights on the accelerator, inputs on CPU: only the parameter half contributes, so an
+  # implementation that ignored the inputs entirely would still be right here.
+  on_device = _WeightedTransformer().to(device)
+  assert auto_probe._probe_devices(on_device, on_cpu_inputs) == sorted(
+    {param.device.index
+     for param in on_device.parameters()})
+
+  # Weights on meta (layerwise offload), inputs on the accelerator: only the input half
+  # contributes, which is the case a parameter-only list gets wrong.
+  offloaded = _WeightedTransformer().to("meta")
+  on_device_inputs = dict(hidden_states=torch.randn(1, 8, 8, device=device))
+  assert auto_probe._probe_devices(offloaded, on_device_inputs) == [0]
+
+  # A tensor nested in a container counts too: a pipeline may pass a list of latents.
+  nested = dict(latents=[torch.randn(1, 8, 8, device=device)])
+  assert auto_probe._probe_devices(offloaded, nested) == [0]
+
+
+def test_probe_devices_is_empty_without_an_accelerator(monkeypatch):
+  """No accelerator means nothing to fork, and the probe must not fail on that."""
+
+  from cache_dit.caching.block_adapters import auto_probe
+
+  monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
+  assert auto_probe._probe_devices(_WeightedTransformer(),
+                                   dict(hidden_states=torch.randn(1, 8, 8))) == []

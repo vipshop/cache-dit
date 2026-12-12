@@ -99,7 +99,7 @@ class BlockAdapter:
   has_separate_cfg: bool = False
 
   # Flags to control auto block adapter
-  # NOTE: NOT support for multi-transformers.
+  # NOTE: `auto=True` routes to `AutoBlockAdapter`, which probes every denoiser the pipeline owns.
   auto: bool = False
   allow_prefixes: List[str] = dataclasses.field(default_factory=lambda: [
     "transformer",
@@ -585,6 +585,20 @@ class BlockAdapter:
     adapter.blocks_name = _normalize_attr(adapter.blocks_name)
     adapter.forward_pattern = _normalize_attr(adapter.forward_pattern)
     adapter.dummy_blocks_names = _normalize_attr(adapter.dummy_blocks_names)
+    if adapter.params_modifiers is not None:
+      # A modifier list shorter than the transformer list collapses to one entry per transformer
+      # and then trips the length assert inside `_normalize_attr`, which says nothing about what to
+      # pass. Say it here instead. `flatten` returns a bare modifier unchanged, so it is wrapped
+      # first: `params_modifiers=ParamsModifier(...)` is a documented single-transformer spelling.
+      # An already grouped list (`[[PM], []]`) states per transformer which groups it configures, so
+      # its length is not compared here -- an empty inner list legitimately leaves a transformer on
+      # the base config.
+      modifiers = BlockAdapter.flatten([adapter.params_modifiers])
+      grouped = BlockAdapter.nested_depth(adapter.params_modifiers) > 1
+      if not grouped and 0 < len(modifiers) < len(adapter.transformer):
+        raise ValueError(f"params_modifiers supplies {len(modifiers)} modifier(s) for "
+                         f"{len(adapter.transformer)} transformer(s); pass one ParamsModifier "
+                         "per cache context (one per block group), or none at all.")
     adapter.params_modifiers = _normalize_attr(adapter.params_modifiers)
     # Some times, the cache_config will be None.
     # So we do not perform unique check here.

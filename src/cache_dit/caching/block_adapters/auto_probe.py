@@ -2,7 +2,7 @@ import torch
 
 import dataclasses
 import inspect
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ...logger import init_logger
 
@@ -25,7 +25,11 @@ def _accelerator_devices() -> List[int]:
   return list(range(torch.accelerator.device_count()))
 
 
-def fork_rng_for(module: torch.nn.Module, all_devices: bool = False):
+def fork_rng_for(
+  module: torch.nn.Module,
+  all_devices: bool = False,
+  devices: Optional[List[int]] = None,
+):
   """Fork the global RNG so a probe never shifts the caller's random stream.
 
   A real-tensor probe samples tensors, and a `probe_fn` runs the pipeline front half (latent
@@ -36,9 +40,20 @@ def fork_rng_for(module: torch.nn.Module, all_devices: bool = False):
   :param all_devices: Fork every visible accelerator instead of only the module's own devices.
     Needed when the random draws happen outside the module, e.g. inside a pipeline that keeps the
     transformer on CPU under offload while sampling latents on the accelerator.
+  :param devices: Explicit accelerator indices to fork, which wins over both other modes. Needed
+    when the module's own parameters say nothing about where the draws happen: an offloaded
+    transformer parks its weights on the meta device, so the parameter-derived list is empty while
+    the probe still samples on a real accelerator.
   :returns: A `torch.random.fork_rng` context manager.
   """
 
+  if devices is not None:
+    # `fork_rng` defaults to `device_type="cuda"`, so the accelerator's own type has to be passed:
+    # on an Ascend NPU the indices mean NPU devices, and reading them as CUDA raises a misleading
+    # "Torch not compiled with CUDA enabled" from inside the probe.
+    accelerator = torch.accelerator.current_accelerator()
+    device_type = accelerator.type if accelerator is not None else "cuda"
+    return torch.random.fork_rng(devices=sorted(set(devices)), device_type=device_type)
   if all_devices:
     devices = _accelerator_devices()
   else:
@@ -48,6 +63,50 @@ def fork_rng_for(module: torch.nn.Module, all_devices: bool = False):
       {param.device.index
        for param in module.parameters() if param.device.type == acc_type})
   return torch.random.fork_rng(devices=devices)
+
+
+def _probe_devices(
+  transformer: torch.nn.Module,
+  probe_inputs: Dict[str, Any],
+) -> List[int]:
+  """Accelerator indices a probe forward can draw from.
+
+  The probe runs `transformer(**probe_inputs)` on its own, so the draws happen where the probe
+  inputs live and where the weights live. Reading only the parameters misses the offloaded case:
+  layerwise offload parks every weight on the meta device, which leaves the parameter-derived list
+  empty even though a real-tensor probe still samples on the accelerator. The inputs are therefore
+  part of the answer.
+
+  :param transformer: Transformer about to be probed.
+  :param probe_inputs: Keyword arguments the probe forward will run with.
+  :returns: Accelerator device indices, empty when no accelerator is involved.
+  """
+
+  accelerator = torch.accelerator.current_accelerator()
+  if accelerator is None:
+    return []
+  acc_type = accelerator.type
+  devices = {
+    param.device.index
+    for param in transformer.parameters() if param.device.type == acc_type
+  }
+
+  def _visit(value: Any) -> None:
+    if torch.is_tensor(value):
+      if value.device.type == acc_type:
+        devices.add(value.device.index)
+    elif isinstance(value, (list, tuple, set)):
+      for item in value:
+        _visit(item)
+    elif isinstance(value, dict):
+      for item in value.values():
+        _visit(item)
+
+  # A pipeline may nest tensors in a container (a list of latents per batch item, a dict of
+  # conditioning tensors), so the inputs are walked rather than only read at the top level.
+  for value in probe_inputs.values():
+    _visit(value)
+  return sorted(d for d in devices if d is not None)
 
 
 @dataclasses.dataclass
@@ -263,8 +322,11 @@ def probe_transformer(
       handles.append(module.register_forward_hook(_post_hook, with_kwargs=True))
 
   try:
-    # Fork the RNG so the probe never shifts the caller's random stream.
-    with fork_rng_for(transformer):
+    # Fork the RNG so the probe never shifts the caller's random stream. The device list comes from
+    # the probe inputs as well as the parameters: under layerwise offload every weight sits on the
+    # meta device, so a parameter-only list would fork nothing but the CPU generator while a
+    # real-tensor probe still samples on the accelerator.
+    with fork_rng_for(transformer, devices=_probe_devices(transformer, probe_inputs)):
       with torch.no_grad():
         if fake:
           with torch._subclasses.fake_tensor.FakeTensorMode(

@@ -17,7 +17,7 @@ from .block_adapters import BlockAdapter, FakeDiffusionPipeline
 from .block_registers import BlockAdapterRegister
 
 from ...logger import init_logger
-from ...utils import iter_transformer_modules, resolve_transformer
+from ...utils import iter_transformer_modules
 
 logger = init_logger(__name__)
 
@@ -276,16 +276,20 @@ class _ProbeCaptured(Exception):
 
 
 def _capture_transformer_inputs(
-  transformer: torch.nn.Module,
+  transformers: List[torch.nn.Module],
   probe_fn: Callable[[], Any],
 ) -> Dict[str, Any]:
-  """Run `probe_fn` far enough to capture the transformer's real forward arguments.
+  """Run `probe_fn` far enough to capture a transformer's real forward arguments.
 
   The pipeline's own logic builds every derived input (latents, ids, rope tables, masks), so this
   avoids asking the user to hand-assemble tensors. The run is aborted right after the capture, so
   no denoising step executes and no activations are kept.
 
-  :param transformer: Transformer whose first forward call is captured.
+  Every denoiser is hooked and whichever one the pipeline reaches first aborts the run. A staged
+  pipeline such as Wan 2.2 only calls its second denoiser once the schedule passes the boundary, so
+  waiting for a particular one would mean running a large part of the denoising loop.
+
+  :param transformers: Transformers to capture from, in execution order.
   :param probe_fn: Zero-argument callable that drives the pipeline, e.g.
     `lambda: pipe(prompt="a cat", num_inference_steps=2)`.
   :returns: Keyword arguments of the captured `transformer.forward` call.
@@ -293,35 +297,43 @@ def _capture_transformer_inputs(
 
   captured: Dict[str, Any] = {}
 
-  def _capture_hook(module: torch.nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
-    if captured:
-      return
-    inputs = dict(kwargs)
-    signature = inspect.signature(module.forward)
-    names = [
-      name for name, param in signature.parameters.items()
-      if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
-    ]
-    for name, value in zip(names, args):
-      inputs[name] = value
-    captured.update(inputs)
-    raise _ProbeCaptured()
+  def _make_capture_hook():
 
-  handle = transformer.register_forward_pre_hook(_capture_hook, with_kwargs=True)
+    def _capture_hook(module: torch.nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
+      if captured:
+        return
+      inputs = dict(kwargs)
+      signature = inspect.signature(module.forward)
+      names = [
+        name for name, param in signature.parameters.items()
+        if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
+      ]
+      for name, value in zip(names, args):
+        inputs[name] = value
+      captured.update(inputs)
+      raise _ProbeCaptured()
+
+    return _capture_hook
+
+  handles = [
+    transformer.register_forward_pre_hook(_make_capture_hook(), with_kwargs=True)
+    for transformer in transformers
+  ]
   try:
     # `probe_fn` runs the pipeline's front half for real (text encoder, latent sampling), which
     # draws from the global RNG on the pipeline's own device, not necessarily the transformer's.
-    with fork_rng_for(transformer, all_devices=True):
+    with fork_rng_for(transformers[0], all_devices=True):
       with torch.no_grad():
         probe_fn()
   except _ProbeCaptured:
     pass
   finally:
-    handle.remove()
+    for handle in handles:
+      handle.remove()
 
   if not captured:
-    raise ValueError("probe_fn never called "
-                     f"{transformer.__class__.__name__}.forward, so no transformer inputs could "
+    names = ", ".join(transformer.__class__.__name__ for transformer in transformers)
+    raise ValueError(f"probe_fn never called {names}.forward, so no transformer inputs could "
                      "be captured. Make sure probe_fn runs the pipeline far enough to reach the "
                      "denoising loop.")
   return captured
@@ -526,16 +538,17 @@ class AutoBlockAdapter(BlockAdapter):
     }
 
     self.maybe_fake_pipe()
-    transformer = self._resolve_transformer()
-    if transformer is None:
+    transformers = self._resolve_transformers()
+    if not transformers:
       # Nothing to probe yet (registry probing, cfg-only lookup): keep the base behaviour.
       super().__post_init__()
       return
 
-    if getattr(transformer, "_is_cached", False):
-      raise ValueError("This transformer already has cache wrappers installed, so a probe would "
-                       "read the wrapper's contract instead of the block's. Build the adapter "
-                       "before enabling cache.")
+    for transformer in transformers:
+      if getattr(transformer, "_is_cached", False):
+        raise ValueError(f"{transformer.__class__.__name__} already has cache wrappers installed, "
+                         "so a probe would read the wrapper's contract instead of the block's. "
+                         "Build the adapter before enabling cache.")
 
     # The functor rewrites block forwards, so it must be applied before the probe reads the
     # contract: probing the stock forwards would describe a contract the wrapper never sees.
@@ -549,19 +562,24 @@ class AutoBlockAdapter(BlockAdapter):
       if isinstance(self.pipe, FakeDiffusionPipeline):
         logger.info("Transformer-only adapter: probing now, since there is no pipeline call to "
                     "defer the probe to.")
-        self._auto_populate(transformer)
+        self._auto_populate(transformers)
         self._finish_post_init()
         return
       # Deferred: the first inference carries the real transformer inputs, so no separate probe
       # run is needed. `enable_cache` routes this to `AutoCacheAdapter`, which probes and wires
       # the cache from inside that first call.
-      self._deferred_transformer = transformer
+      self._deferred_transformers = transformers
+      # The first denoiser is what `enable_cache`, the Ray worker and the release path have always
+      # read; it stays as the marker that a probe is still pending.
+      self._deferred_transformer = transformers[0]
       # Backfill the field so later stages that read `adapter.transformer` -- parallelism and
-      # quantization dispatch in particular -- see the real module before the probe has run.
-      self.transformer = transformer
+      # quantization dispatch in particular -- see the real modules before the probe has run. Every
+      # denoiser is listed, otherwise `auto=True` with a parallel or quantize config would only
+      # reach the first one.
+      self.transformer = transformers[0] if len(transformers) == 1 else list(transformers)
       return
 
-    self._auto_populate(transformer)
+    self._auto_populate(transformers)
     self._finish_post_init()
 
   @classmethod
@@ -632,27 +650,98 @@ class AutoBlockAdapter(BlockAdapter):
     self.check_forward_pattern = False
     self.check_num_outputs = False
 
-  def _resolve_transformer(self) -> Optional[torch.nn.Module]:
+  def _resolve_transformers(self) -> List[torch.nn.Module]:
+    """Every denoising transformer this adapter has to probe, in execution order.
+
+    A pipeline may own a second denoiser (`transformer_2` / `unconditional_transformer`), as Wan
+    2.2 does for its high-noise and low-noise stages. Probing only the primary one would cache
+    half the model and say nothing about it, so all of them are returned.
+
+    :returns: The transformers to probe, empty when there is nothing to probe yet.
+    """
+
     if self.transformer is not None:
       if isinstance(self.transformer, list):
-        raise ValueError("AutoBlockAdapter does not support multi-transformer models yet; "
-                         "set the block adapter manually.")
-      return self.transformer
+        return list(self.transformer)
+      return [self.transformer]
     if isinstance(self.pipe, FakeDiffusionPipeline):
-      return self.pipe.transformer
-    # A pipeline may own a second denoiser (`transformer_2` / `unconditional_transformer`).
-    # Probing only the primary one would cache half the model and say nothing about it.
-    names = [name for name, _ in iter_transformer_modules(self.pipe)]
-    if len(names) > 1:
-      raise ValueError(f"{self.pipe.__class__.__name__} owns more than one denoising "
-                       f"transformer ({names}); AutoBlockAdapter probes a single transformer. "
-                       "Set the block adapter manually.")
-    _, transformer = resolve_transformer(self.pipe)
-    return transformer
+      transformer = self.pipe.transformer
+      return [] if transformer is None else [transformer]
+    modules = [module for _, module in iter_transformer_modules(self.pipe)]
+    if len(modules) > 1:
+      logger.info(f"{self.pipe.__class__.__name__} owns {len(modules)} denoising transformers; "
+                  "the probe describes every one of them.")
+    return modules
 
   def _auto_populate(self,
-                     transformer: torch.nn.Module,
+                     transformers: List[torch.nn.Module],
                      captured_inputs: Optional[Dict[str, Any]] = None) -> None:
+    """Discover the block stacks and forward patterns of every transformer.
+
+    :param transformers: Transformers to probe, in execution order.
+    :param captured_inputs: Real `transformer.forward` kwargs captured from the first inference,
+      used for every transformer. A probe only reads the block I/O contract, so the inputs one
+      denoiser was called with describe the others as well when their forward signatures match --
+      which is what a staged pipeline such as Wan 2.2 needs, since reaching the second denoiser
+      would otherwise mean running the schedule past its boundary.
+    """
+
+    all_blocks: List[List[torch.nn.ModuleList]] = []
+    all_blocks_name: List[List[str]] = []
+    all_patterns: List[List[ForwardPattern]] = []
+    if self.probe_fn is not None:
+      # `probe_fn` drives the pipeline once and captures whichever denoiser it reaches first, the
+      # same way the deferred path does. Capturing per transformer would run the pipeline once per
+      # denoiser and fail outright on a staged one, whose second denoiser is never reached in a
+      # short probe run.
+      if self.probe_inputs is not None:
+        raise ValueError("Pass either `probe_fn` or `probe_inputs`, not both: `probe_fn` lets the "
+                         "pipeline build the transformer inputs itself.")
+      captured_inputs = _capture_transformer_inputs(transformers, self.probe_fn)
+    for index, transformer in enumerate(transformers):
+      try:
+        blocks, blocks_name, patterns = self._probe_one(transformer, captured_inputs)
+      except (ValueError, RuntimeError) as e:
+        # The denoisers of a staged pipeline usually share one class, so the probe's own message
+        # cannot say which half failed.
+        if len(transformers) > 1:
+          raise type(e)(f"denoiser {index + 1} of {len(transformers)} "
+                        f"({transformer.__class__.__name__}): {e}") from e
+        raise
+      all_blocks.append(blocks)
+      all_blocks_name.append(blocks_name)
+      all_patterns.append(patterns)
+
+    single = len(transformers) == 1
+    self.transformer = transformers[0] if single else list(transformers)
+    # A single transformer keeps the flat layout the handwritten adapters use; several transformers
+    # use one stack list per transformer, which is what `BlockAdapter.normalize` reads as "already
+    # grouped". A flat list of every stack would be read as one transformer's stacks instead, and
+    # its length assert would reject the adapter.
+    self.blocks = all_blocks[0] if single else all_blocks
+    self.blocks_name = all_blocks_name[0] if single else all_blocks_name
+    self.forward_pattern = all_patterns[0] if single else all_patterns
+    # The probe observed the real contract, so neither signature- nor annotation-based check may
+    # run afterwards: both would reject a contract the probe already verified (a block may name
+    # its parameter differently from the call site, and may annotate a tuple while returning one
+    # tensor).
+    self.check_num_outputs = False
+    self.check_forward_pattern = False
+    if self.has_separate_cfg is False:
+      self.has_separate_cfg = BlockAdapterRegister.has_separate_cfg(self.pipe)
+
+  def _probe_one(
+    self,
+    transformer: torch.nn.Module,
+    captured_inputs: Optional[Dict[str, Any]] = None,
+  ) -> Tuple[List[torch.nn.ModuleList], List[str], List[ForwardPattern]]:
+    """Discover the block stacks and forward patterns of one transformer.
+
+    :param transformer: Transformer to probe.
+    :param captured_inputs: Real `transformer.forward` kwargs captured from the first inference.
+    :returns: The selected stacks, their names and their inferred patterns.
+    """
+
     stacks, rejected = _collect_stacks(transformer)
     if rejected:
       # A real DiT builds one `to_out` ModuleList per attention layer, so listing every rejected
@@ -678,8 +767,7 @@ class AutoBlockAdapter(BlockAdapter):
                        f"(include={self.include_blocks_names}, "
                        f"exclude={self.exclude_blocks_names}); set the block adapter manually.")
 
-    probe_inputs = captured_inputs if captured_inputs is not None else \
-        self._resolve_probe_inputs(transformer)
+    probe_inputs = self._resolve_probe_inputs(transformer, captured_inputs)
     block_fqns = [fqn for stack in selected for fqn in stack.block_fqns]
     probe = probe_transformer(transformer,
                               probe_inputs,
@@ -712,18 +800,7 @@ class AutoBlockAdapter(BlockAdapter):
         "order. Pass `probe_inputs`/`probe_fn` that exercise them, add them to "
         "`exclude_blocks_names` to leave them uncached, or set the block adapter manually.")
 
-    self.transformer = transformer
-    self.blocks = blocks
-    self.blocks_name = blocks_name
-    self.forward_pattern = patterns
-    # The probe observed the real contract, so neither signature- nor annotation-based check may
-    # run afterwards: both would reject a contract the probe already verified (a block may name
-    # its parameter differently from the call site, and may annotate a tuple while returning one
-    # tensor).
-    self.check_num_outputs = False
-    self.check_forward_pattern = False
-    if self.has_separate_cfg is False:
-      self.has_separate_cfg = BlockAdapterRegister.has_separate_cfg(self.pipe)
+    return blocks, blocks_name, patterns
 
   def _select_stacks(self, stacks: List[BlockStack], rejected: Dict[str, str]) -> List[BlockStack]:
     """Choose which discovered stacks to cache.
@@ -797,16 +874,29 @@ class AutoBlockAdapter(BlockAdapter):
       "fake ones: fake activations cannot mix with meta weights.")
     return False
 
-  def _resolve_probe_inputs(self, transformer: torch.nn.Module) -> Dict[str, Any]:
+  def _resolve_probe_inputs(self,
+                            transformer: torch.nn.Module,
+                            captured_inputs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Decide which inputs one transformer's probe forward runs with.
+
+    Explicit inputs win over captured ones, so a caller can still override the probe for a
+    transformer whose signature the captured kwargs do not fit.
+
+    :param transformer: Transformer about to be probed.
+    :param captured_inputs: Real `transformer.forward` kwargs captured from the first inference.
+    :returns: Keyword arguments for `transformer.forward`.
+    """
+
     if self.probe_fn is not None:
-      if self.probe_inputs is not None:
-        raise ValueError("Pass either `probe_fn` or `probe_inputs`, not both: `probe_fn` lets the "
-                         "pipeline build the transformer inputs itself.")
-      return _capture_transformer_inputs(transformer, self.probe_fn)
+      # Already captured once in `_auto_populate`, so every denoiser reuses it. Capturing again
+      # here would run the pipeline once per denoiser and fail on a staged one.
+      return captured_inputs if captured_inputs is not None else {}
     if callable(self.probe_inputs):
       # The callable may sample tensors, so it runs under the same forked RNG as the probe.
       with fork_rng_for(transformer, all_devices=True):
         return self.probe_inputs()
     if isinstance(self.probe_inputs, dict):
       return self.probe_inputs
+    if captured_inputs is not None:
+      return captured_inputs
     return _synthesize_probe_inputs(transformer)
