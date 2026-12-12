@@ -1,6 +1,6 @@
 # SM120 TP-Overlap 内核设计说明
 
-本目录实现 SM120 单机 TP2/TP4 的**行分段 GEMM + PCIe AllReduce 通算重叠算子**，统一覆盖 **Native FP8**、**SVDQ W8A8** 与原生 **BF16** 行并行层。仅在构建目标包含 `120a` 时由 `setup.py` 编入单一扩展 `cache_dit._C_ops`（经 `gc_tp.h` 注册进 `../ops.cpp`）。
+本目录实现 SM120 单机 TP2/TP4 的**行分段 GEMM + PCIe AllReduce / TP2 2D SP ReduceScatter & AllGather 通算重叠算子**，统一覆盖 **Native FP8**、**SVDQ W8A8（AR）** 与原生 **BF16** 并行层。仅在构建目标包含 `120a` 时由 `setup.py` 编入单一扩展 `cache_dit._C_ops`（经 `gc_tp.h` 注册进 `../ops.cpp`）。
 
 ---
 
@@ -27,7 +27,7 @@
 - **拆分 AllReduce，用 Copy Engine + 硬件 MemOp 替代 SM-Push**：数据量充足时，实测 TP2、PCIe 5.0 ×16 下 NCCL `RING_LL` 有效带宽约 `36.0–38.9 GB/s`，FlashInfer PCIe AllReduce 上限仅 `~40 GB/s`，而硬件 Copy Engine DMA 可达 `~53.5 GB/s`。为此将 AllReduce 拆成“Copy Engine 跨卡搬运”与“独立本地归约 kernel 累加”两步，并由硬件 `cuStreamBatchMemOp_v2` 完成无自旋握手，让高带宽 DMA 与分段 GEMM 严丝合缝地咬合。
 - **双流并发用 Green Context 隔离资源，4 SM 归约即可不阻塞流水**：分段 GEMM 与本地归约走双流并发，通过 Green Context 做 SM 物理分区，即可将两者的 SMEM、寄存器与硬件工作队列等资源隔离开。SM120 要求按 8 SM 向下对齐划分算力分区；归约 kernel 只要本地吞吐高于 PCIe DMA 搬运带宽，流水线就不会阻塞——本地显存带宽远超 PCIe，加上前序 GEMM 刚写完 `dst`、CE DMA 刚写入 `local_slot`，单遍读写的累加算子可充分吃满大容量 L2 Cache（如 PRO 6000 的 `128 MiB` L2）的命中优势，因此归约区只需 4 个 SM，其余 SM 全部留给 GEMM。
 - **非侵入复用既有计算核，靠“挪指针”驱动分段流水**：Cache-DiT 已集成大量 CUDA/CUTLASS 量化 kernel，为不破坏现有编译与生态、并解耦“硬件 × 负载 × PCIe 拓扑”的调优复杂度，不对既有算子做侵入式修改。类比 GEMM 内部在 SMEM/TMEM 上开缓冲做流水，这里直接在行维和 IPC 环槽上分段推进：底层所有 GEMM kernel 内部都不加 `for (chunk)` 循环，也无需感知分段重叠，只通过计算行偏移修改传入的裸指针。所有“按行推进与并发编排”统一收进 `Plan::run_overlapped()`，各 GEMM 侧仅靠“挪裸指针 + 限 SM / 锁 `split-K` + 考虑 wave quantization 的 tile 选取”即可无痛接入整套流水。
-- **基于既有 DTensor TP 做薄适配，“零模型侵入”**：框架层直接在原有 PyTorch DTensor TP 架构上构建 DTensor 适配器，通过薄 `TpShardLinearMixin` 协议解耦各量化后端，并对未量化 BF16 层直接复用已有 `RowwiseParallel` hook，不改动任何模型代码即可统一接入。
+- **基于零 `DTensor` 自持 TP 基座做协议解耦，“零模型侵入”**：框架层直接在 `distributed/tp/` 纯本地 `TensorParallelLinear`（`ColumnParallelLinear` / `RowParallelLinear`）上通过 `TpOverlapLayerSpec` 协议统一接入 Native FP8（`QW8A8Linear`）、SVDQ W8A8（`SVDQW8A8Linear`，仅 AR）与未量化 BF16，覆盖 AR 及 TP2 2D SP 的 RS/AG 重叠，不改动任何模型代码即可统一接入。
 
 ### 2. 核心设计原则
 
@@ -37,7 +37,7 @@
    - **特化实现走 Copy Engine**：TP2/TP4 特化路径采用零 SM 占用的 Copy Engine + 硬件 `cuStreamBatchMemOp_v2`（TP4 辅以 1-CTA 设备屏障），消灭 SM-Push 自旋并打到 `~53.5 GB/s`（折合 97.6% PCIe 5.0 线速）。
    - **FlashInfer 仅复用两模板**：只在 Unit E4M3、TP8 或无 MemOp 时回退，绕过顶层分发，仅直调 `ipc_tp2_remote_push_kernel`（TP2）与 `ipc_rsag_push_param_kernel`（TP4/8）两个 SM-Push 模板。
 3. **CUTLASS 模板解耦“硬件 × 负载 × PCIe 拓扑”调优**：C++ 侧通过 5 档 CUTLASS SM120 SOL 模板与 active SM wave 代价模型（`ceil(tiles / active_sms) × wave_cost`）自动选型，Python 侧按无量纲通算比 $R = T_{\text{gemm}} / T_{\text{comm}}$ 动态分块，将硬件规模、算子形状和 PCIe 拓扑彻底解耦，一套代码泛化 PRO 5000 / PRO 6000。
-4. **协议解耦 + DTensor 薄适配收口**：Torch/pybind 编排与纯 CUDA 通信协议拆分（2,400 行 FlashInfer 头文件锁死在单一回退 TU），计算 kernel 直接复用既有 `../fp8/`、`../svdq/` 与 `cuBLASLt`；框架层经 DTensor 薄适配层统一接入，仅暴露布尔开关 `tp_overlap`。
+4. **协议解耦 + 零 `DTensor` 收口**：Torch/pybind 编排与纯 CUDA 通信协议拆分（2,400 行 FlashInfer 头文件锁死在单一回退 TU），计算 kernel 直接复用既有 `../fp8/`、`../svdq/` 与 `cuBLASLt`；框架层经纯本地 `TensorParallelLinear` 协议统一接入，仅暴露布尔开关 `tp_overlap`（叠加 `tp_sequence_parallel` 开启 B2 RS/AG）。
 
 ---
 
@@ -52,7 +52,7 @@
 | `gc_tp.h` / `gc_tp.cpp` | 薄 Torch/pybind 编排层：`PcieWorkspace`、`Plan::run_overlapped` 统一调度模板与算子注册；不含任何 `__global__` 核函数 |
 | `green_ctx.h` | X-macro 动态解析 CUDA Driver API；RAII 管理 `GreenContextPair` 及均衡工作队列回检 |
 | `comm_common.h` | 共享 IPC Slab 字节布局、`IpcGroup`、`CeCommStreams`、`Tp4SpanDesc`、状态检查宏与后端声明 |
-| `comm_tp2_ce.cu` | **TP2 特化实现**：Copy Engine + `cuStreamBatchMemOp_v2` 3 槽无自旋环协议 + 共享 `bf16_add_inplace_kernel`（无 FlashInfer 依赖） |
+| `comm_tp2_ce.cu` | **TP2 AR / RS / 2D SP AG 特化实现**：Copy Engine + `cuStreamBatchMemOp_v2` 3 槽无自旋环协议（AR、无 `dma_done` 交错环 RS，以及 0-SM 推送 + 188-SM 单槽/满区直读 GEMM 的 AG）+ 共享 `bf16_add_inplace_kernel`（无 FlashInfer 依赖） |
 | `comm_tp4_ce.cu` | **TP4 特化实现**：Dual-Half Bijection Copy Engine 协议 + `tp4_barrier4_kernel`（复用 `launch_bf16_add_inplace`，无 FlashInfer 依赖） |
 | `comm_flashinfer.cu` | **回退与 E4M3**：唯一 `#include <flashinfer/comm/pcie_ipc_all_reduce.cuh>` 的 TU，封装 `reduce_e4m3_chunk` 与 `reduce_bf16_chunk` |
 | `gemm_bf16_lt.{h,cpp}` | `Bf16LtGemm`：按 `(device, m, n, k)` 预基准选优并缓存 `splitK=1, workspace=0` cuBLASLt 执行器 |
@@ -109,7 +109,7 @@ FlashInfer 不使用独立信号量，而是以全 `0` 作为空槽哨兵原地�
 
 #### 1.3 回退触发边界与共享 IPC 头隔离
 
-FlashInfer 仅在三类场景触发回退：调用无缩放的 Unit-scale E4M3（`mode=None`，输出为 FP8 E4M3 而 Copy Engine 归约 kernel 仅支持 BF16）、TP8（Copy Engine 仅覆盖 TP2/TP4，含 TP4 单槽 `< 256 B` 极小张量），或 TP2 运行时未能从 `libcuda.so.1` 加载 `cuStreamBatchMemOp_v2`/`cuMemcpyDtoDAsync_v2` 驱动符号时。两套后端共享一份 `PcieWorkspace`，但 IPC 头与 payload 都隔离：`[0..263]` 归 FlashInfer、`[272..511]` 归 Copy Engine，之后依次放置两个独立的 `2 * world_size * capacity` 字节数据 arena。CE 遗留的非零 payload 因此不会被 FlashInfer 的全零到达哨兵误判为新数据；代价是每 rank IPC slab 数据区相对单 arena 版本翻倍，chunk capacity 与协议分块不变。
+FlashInfer 仅在三类场景触发回退：调用无缩放的 Unit-scale E4M3（`mode=None`，输出为 FP8 E4M3 而 Copy Engine 归约 kernel 仅支持 BF16）、TP8（Copy Engine 仅覆盖 TP2/TP4，含 TP4 单槽 `< 256 B` 极小张量），或 TP2 运行时未能从 `libcuda.so.1` 加载 `cuStreamBatchMemOp_v2`/`cuMemcpyDtoDAsync_v2` 驱动符号时。动态 TP2/TP4 会话默认仅启用单 arena CE slab（`include_flashinfer=False`，TP2 下 12 MiB capacity 对应 48 MiB 单 arena）；仅在启用 FlashInfer 回退时按双 arena 分配（`[0..263]` 归 FlashInfer、`[272..511]` 归 Copy Engine，后接两个独立 `2 * world_size * capacity` 字节数据区），隔离 CE 非零 payload 与 FlashInfer 全零哨兵。
 
 ### 2. Green Context 与多流同步
 

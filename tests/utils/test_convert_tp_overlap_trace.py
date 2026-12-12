@@ -238,3 +238,55 @@ def test_cli_roundtrip_trace_json_gz(tmp_path):
   with gzip.open(expected_out, "rb") as f:
     loaded = json.loads(f.read().decode("utf-8"))
   assert verify_invariants(tr, loaded)["all_ok"]
+
+
+def test_b2_classification_and_cuda_graph_shared_correlation_ac2g():
+  """Verify B2 AG/RS tags and shared cudaGraphLaunch correlation ac2g rewriting."""
+  cpu = lambda name, ext, ts: {
+    "ph": "X", "cat": "cpu_op", "name": name, "pid": 100, "tid": 1,
+    "ts": ts, "dur": 5.0, "args": {"External id": ext},
+  }
+  ag, rs = "cache_dit_cuda_ops::overlap_fp8_allgather_gemm", (
+    "cache_dit_cuda_ops::overlap_fp8_scaled_gemm_reducescatter")
+  tr = _base_trace([
+    cpu(ag, 1, 5.0), cpu(rs, 2, 40.0), cpu(ag, 3, 95.0), cpu(rs, 4, 150.0),
+    _ev("triton_per_fused_rms_norm", 7, 1.0, 5.0, context=1),
+    _ev("GemmUniversal", 7, 10.0, 20.0, context=1),
+    _ev("Memcpy PtoP (Device -> Device)", 145, 11.0, 12.0, cat="gpu_memcpy", **{"External id": 1}),
+    _ev("persist_d_ws_fwd_cute_fp8_sm120", 7, 32.0, 10.0, context=1),
+    _ev("GemmUniversal", 151, 45.0, 20.0, context=5, **{"External id": 2}),
+    _ev("Memcpy PtoP (Device -> Device)", 145, 55.0, 20.0, cat="gpu_memcpy", **{"External id": 2}),
+    _ev("cache_dit::gc_tp::bf16_add_inplace_kernel", 151, 80.0, 2.0, context=5, grid=[128, 1, 1],
+        **{"External id": 2}),
+    _ev("triton_per_fused_rms_norm", 7, 88.0, 8.0, context=1),
+    _ev("GemmUniversal", 7, 100.0, 30.0, context=1),
+    _ev("Memcpy PtoP (Device -> Device)", 145, 101.0, 12.0, cat="gpu_memcpy", **{"External id": 3}),
+    _ev("quantize_swiglu_per_row_kernel", 7, 135.0, 8.0, context=1),
+    _ev("GemmUniversal", 151, 155.0, 20.0, context=5, **{"External id": 4}),
+    _ev("Memcpy PtoP (Device -> Device)", 145, 165.0, 20.0, cat="gpu_memcpy", **{"External id": 4}),
+    _ev("cache_dit::gc_tp::bf16_add_inplace_kernel", 151, 190.0, 2.0, context=5, grid=[128, 1, 1],
+        **{"External id": 4}),
+  ])
+  out, summ = convert_trace(tr, mode="merge-compute", annotate_sync=True)
+  assert verify_invariants(tr, out)["all_ok"] and summ["invocations_detected"]["0"] == 4
+  anns = {e["name"] for e in out["traceEvents"] if e.get("cat") == "gpu_user_annotation"}
+  assert {
+    "TP-Overlap [attn.to_qkv] CE-DMA (overlap_fp8_allgather_gemm)",
+    "TP-Overlap [attn.to_out] GC-Compute (overlap_fp8_scaled_gemm_reducescatter)",
+    "TP-Overlap [ffn.up_proj] CE-DMA (overlap_fp8_allgather_gemm)",
+    "TP-Overlap [ffn.down_proj] GC-Compute (overlap_fp8_scaled_gemm_reducescatter)",
+  }.issubset(anns)
+
+  corr = 777
+  tr_cg = _base_trace([
+    _ev("triton_per_fused_rms_norm", 7, 10.0, 20.0, context=1, correlation=corr),
+    _ev("GemmUniversal", 151, 20.0, 20.0, context=5, correlation=corr),
+    _ev("Memcpy PtoP (Device -> Device)", 145, 25.0, 10.0, cat="gpu_memcpy", correlation=corr),
+    *({"ph": "f", "cat": "ac2g", "id": corr, "pid": 0, "tid": t, "ts": ts, "bp": "e"}
+      for t, ts in ((7, 10.0), (151, 20.0), (145, 25.0))),
+  ])
+  out_cg, summ_cg = convert_trace(tr_cg, mode="merge-compute", annotate_sync=False)
+  inv = verify_invariants(tr_cg, out_cg)
+  assert inv["all_ok"] and inv["ac2g_checked"] == 3 and summ_cg["rewritten_ac2g_flows"] == 1
+  flow = {e["ts"]: e["tid"] for e in out_cg["traceEvents"] if e.get("cat") == "ac2g"}
+  assert flow == {10.0: 7, 20.0: "7_ov1", 25.0: 145}
