@@ -30,7 +30,7 @@
 |---|---|---|
 | 布局 | `ulysses_size`、`ring_size`、`tp_size` | >1 才生效；`None` 与 `1` 等价于关闭 |
 | 布局 | `backend` | `AUTO` 由布局推导，见 §3 |
-| TP 旋钮 | `tp_overlap` | SM120 行切 GEMM + PCIe AllReduce 重叠（`bool`，默认 `False`；支持 Native FP8 `QW8A8ShardLinear`、SVDQ W8A8 `SVDQW8A8ShardLinear` 与 BF16 `RowwiseParallel`，`tp_size in (2, 4)`，支持 hybrid CP+TP 与 `use_ray=True`；前置不满足 fail-fast，`strify` 标签 `TPOV_`） |
+| TP 旋钮 | `tp_overlap` | SM120 行切 GEMM + PCIe AR/RS/AG 重叠（`bool`，默认 `False`；支持 Native FP8 `QW8A8Linear`、SVDQ W8A8 `SVDQW8A8Linear`（非 SP AR）与 BF16 `nn.Linear` 包装于 `TensorParallelLinear`，`tp_size in (2, 4)` AR / `tp_size=2` 2D SP RS+AG，支持 hybrid CP+TP 与 `use_ray=True`；前置不满足 fail-fast，`strify` 标签 `TPOV_`） |
 | CP 旋钮 | `attention_backend` | 传给 `set_attn_backend`；缺省时 CP/TP 路径会补 `"native"` |
 | CP 旋钮 | `cp_plan` | 用户自定义 plan，绕过 planner 注册表 |
 | CP 旋钮 | `ulysses_anything`（UAA） | 任意序列长度/head 数；禁止与 ring 共存 |

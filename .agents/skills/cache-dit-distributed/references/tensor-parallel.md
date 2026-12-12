@@ -66,7 +66,7 @@ for _, block in transformer.transformer_blocks.named_children():
 
 - `record_plans` 写下 `_rowwise_layers` / `_colwise_layers` 就是为了让量化按布局选 kernel；少了这两个属性，量化会按未切分的形状假设走，容易在 `torch._scaled_mm` 处报 stride 错。
 - 代码里有一条明确注释：`RowwiseParallel` 会把 linear 权重布局变成非连续（`_dispatch_get_local_results_slow_path`），这是 `float8` 路径必须先处理的已知问题。
-- `float8_per_row` + TP 在带 bias 的 Linear 上会被 `_scaled_mm` 的 "DTensor + bias NOT supported" 过滤**整层跳过**（exit 0，日志里是 `Quantized Linear Layers: 0 / Skipped N`）；`float8_weight_only` 则会 `NotImplementedError: triton.quantize_fp8_row 无 sharding strategy`。要真实量化数字就单卡不 TP，或改用 `backend="cache_dit"` 原生 FP8 / `svdq_fp8_*` SVDQ W8A8（在线 `fp8/dtensor.py`、`svdquant/dtensor.py` 与 native FP8 checkpoint `native_shard.py` 均经 `TpShardLinearMixin` 子类本地分片量化并以显式集合通信执行；SM120 TP2/TP4 可通过 `ParallelismConfig(tp_overlap=True)` 或 `--parallel-config 'tp=2,tp_overlap=true'` 为 Native FP8、SVDQ W8A8 与未量化 BF16 `RowwiseParallel` 启用行切 GEMM + PCIe AllReduce 重叠，由 `distributed/tp_overlap.py` 统一编排）。
+- `float8_per_row` + TP 在带 bias 的 Linear 上会被 TorchAO 的 DTensor 规则过滤或需使用零 DTensor 本地分片；原生 FP8（`backend="cache_dit"`）/ `svdq_fp8_*` SVDQ W8A8 均统一由 `distributed/tp/` 的纯本地 `TensorParallelLinear`（`ColumnParallelLinear` / `RowParallelLinear`）与 `quantization/shard.py` 承载，不再依赖 DTensor；SM120 TP2/TP4 可通过 `ParallelismConfig(tp_overlap=True)` 或 `--parallel-config 'tp=2,tp_overlap=true'` 为 Native FP8、SVDQ W8A8（AR）与未量化 BF16 启用行切 GEMM + PCIe AR/RS/AG 重叠，由 `distributed/tp_overlap.py` 统一编排。
 
 ## 5. hybrid（CP + TP）
 
