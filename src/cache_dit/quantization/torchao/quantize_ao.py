@@ -5,11 +5,11 @@ import dataclasses
 from functools import partial
 from typing import Optional, List
 from torchao.core.config import AOBaseConfig
+from ...distributed.tp.layers import TensorParallelLinear
 from ..config import QuantizeConfig
 from ..observers import QuantizeObserver
 from ...utils import maybe_empty_cache
 from ...platforms import current_platform
-from ...envs import ENV
 from ...logger import init_logger
 
 logger = init_logger(__name__)
@@ -27,26 +27,8 @@ _ALLOWED_QUANTIZE_TYPES = [
   "int4_weight_only",
 ]
 
-# Quantization types whose TorchAO inference tensor subclasses cannot be sharded by DTensor
-# and must be quantized as contiguous per-rank shards under tensor parallelism. They share the
-# rowwise ``torch._scaled_mm`` layout constraint that motivates the local-shard path.
-# float8_per_tensor, weight-only, and int8/int4 variants are excluded: they lack the rowwise
-# layout constraint or never activate the per-tensor fallback.
-_LOCAL_SHARD_QUANT_TYPES = frozenset({
-  "float8_per_row",
-  "nvfp4",
-  "nvfp4_weight_only",
-})
-
-# NVFP4 has no per-tensor fallback to rescue modules without recorded TP style flags, so it
-# keeps auto-localizing unconditionally; float8_per_row relies on that fallback instead.
-_NVFP4_TYPES = frozenset({
-  "nvfp4",
-  "nvfp4_weight_only",
-})
-
 _PREFERRED_PRECISION_PLAN_ORDER = [
-  "float8_per_tensor",  # prefer per_tensor for better compatibility (included fallback layers)
+  "float8_per_tensor",
   "float8_per_row",
   "float8_per_block",
   "float8_weight_only",
@@ -90,48 +72,27 @@ def _patch_torchao_zero_row_scale() -> None:
   qp._cache_dit_zero_scale_patched = True
 
 
-def _localize_dtensor_linears(module: torch.nn.Module):
-  """Replace DTensor bf16 weights with their local shards before quantization."""
-  from torch.distributed.tensor import DTensor
+def _check_tp_sp_per_tensor_guard(
+  module: torch.nn.Module,
+  quantize_config: QuantizeConfig,
+) -> None:
+  sp_layers = [
+    (name, *submod._source_layer_names)
+    for name, submod in module.named_modules()
+    if isinstance(submod, TensorParallelLinear)
+    and (submod.layout.input_layout == "shard_seq" or submod.layout.output_layout == "shard_seq")
+  ]
+  is_text_encoder = getattr(module, "_parallelized_component", None) == "text_encoder"
+  if not sp_layers and (
+      is_text_encoder
+      or not getattr(getattr(module, "_parallelism_config", None), "tp_sequence_parallel", False)):
+    return
+  from ...distributed.config import validate_tp_compatibility
 
-  from ..shard import resolve_local_weight, resolve_style_flags
-
-  style_flags = getattr(module, "_tp_layer_style_flags", {})
-  localized = []
-  for name, submodule in module.named_modules():
-    if not isinstance(submodule, torch.nn.Linear):
-      continue
-    if not isinstance(getattr(submodule, "weight", None), DTensor):
-      continue
-    resolved = resolve_local_weight(submodule)
-    if resolved is None:
-      continue
-    local_weight, local_bias, spec = resolved
-    spec.input_replicate, spec.output_replicate = resolve_style_flags(style_flags, name)
-    submodule.weight = torch.nn.Parameter(local_weight, requires_grad=False)
-    if local_bias is not None:
-      submodule.bias = torch.nn.Parameter(local_bias, requires_grad=False)
-    submodule.in_features = local_weight.shape[1]
-    submodule.out_features = local_weight.shape[0]
-    localized.append((name, submodule, spec))
-  return localized
-
-
-def _finalize_local_shards(localized) -> None:
-  """Run every localized layer as a local shard with explicit TP collectives.
-
-  Layers excluded from quantization keep their bf16 shard. They must not be turned back into
-  DTensors: a per-rank checkpoint stores plain tensors, and ``flatten_tensor_state_dict`` cannot
-  unwrap DTensor weights.
-  """
-  from ..shard import install_sharded_linear, is_torchao_quantized_weight
-
-  for name, submodule, spec in localized:
-    if not is_torchao_quantized_weight(submodule.weight):
-      logger.debug("Layer %s is not quantized; running its bf16 TP shard.", name)
-    submodule.in_features = spec.full_in_features
-    submodule.out_features = spec.full_out_features
-    install_sharded_linear(submodule, spec)
+  validate_tp_compatibility(tp_sequence_parallel=True, quant_type=quantize_config.quant_type)
+  for pattern, qtype in (quantize_config.precision_plan or {}).items():
+    if any(pattern in alias for aliases in sp_layers for alias in aliases):
+      validate_tp_compatibility(tp_sequence_parallel=True, quant_type=qtype)
 
 
 def quantize_ao(
@@ -142,6 +103,7 @@ def quantize_ao(
   # Check if already quantized by checking the _is_quantized attribute.
   # This is to avoid redundant quantization which may cause performance
   # regression and other issues. If you want to quantize an already quantized.
+  _check_tp_sp_per_tensor_guard(module, quantize_config)
   _patch_torchao_zero_row_scale()
   if not _check_if_module_can_quantized(module):
     return module
@@ -152,39 +114,7 @@ def quantize_ao(
   observer = QuantizeObserver(getattr(quantize_config, "observer", None))
   observer_refs = observer.capture_references(module)
 
-  # Tensor parallelism leaves DTensor weights behind, and TorchAO's per-row FP8 and NVFP4
-  # inference tensor subclasses cannot be sharded by DTensor: ``torch._scaled_mm`` rejects the
-  # rowwise weight layout (``Expected b.stride(0) == 1``). Replace every sharded linear with a
-  # contiguous per-rank shard running explicit TP collectives. This must run before
-  # ``from_config`` so ``_prepare_extra_layers_info`` observes the flag and skips the per-tensor
-  # fallback / exclude for the rowwise layers.
-  localized_shards = []
-  if not getattr(module, "_cache_dit_requantize_shards", False):
-    from torch.distributed.tensor import DTensor
-
-    quant_types = {quantize_config.quant_type.lower()}
-    quant_types.update(t.lower() for t in (quantize_config.precision_plan or {}).values())
-    local_shard_types = quant_types & _LOCAL_SHARD_QUANT_TYPES
-    has_dtensor_linear = any(
-      isinstance(getattr(submodule, "weight", None), DTensor) for submodule in module.modules()
-      if isinstance(submodule, torch.nn.Linear))
-    # Modules with recorded TP style flags (transformers) are always eligible. Without them
-    # (e.g. text encoders, native torch TP), float8_per_row relies on the per-tensor fallback
-    # while NVFP4 has no fallback and keeps auto-localizing unconditionally as before.
-    if local_shard_types and has_dtensor_linear and (
-      (local_shard_types & _NVFP4_TYPES) or getattr(module, "_tp_layer_style_flags", None)):
-      module._cache_dit_requantize_shards = True
-
-  if getattr(module, "_cache_dit_requantize_shards", False):
-    localized_shards = _localize_dtensor_linears(module)
-
   quant_ctx = QuantizeAOContext.from_config(quantize_config, module, **kwargs)
-  # ``_prepare_extra_layers_info`` (reached through from_config above) is the flag's only
-  # consumer inside this call; register.py also toggles it across the requantize flow. Clear
-  # it here (before the quantize pass) so a failure partway through quantization cannot leak
-  # stale local-shard state into a later call on the same module.
-  if getattr(module, "_cache_dit_requantize_shards", False):
-    module._cache_dit_requantize_shards = False
   # Regional quantization for transformer modules in Diffusers, users can
   # set regional_quantize to False to disable this behavior and quantize
   # the whole module directly. For models outside of diffusers, users can specify
@@ -234,32 +164,15 @@ def quantize_ao(
           _quantize_module(submod, basic_ao_config, basic_filter_fn, device=quantize_device)
           has_quantized_region = True
     else:
-      # First, quantize non exclude layers with basic config, and skip layers that are
-      # in fallback_layers if fallback is enabled, we will quantize those layers in
-      # the second pass with fallback config.
       for submod in module.modules():
         if submod.__class__.__name__ in quant_ctx.repeated_blocks:
           _quantize_module(submod, basic_ao_config, basic_filter_fn, device=quantize_device)
           has_quantized_region = True
-      quant_ctx.first_quantize_pass_applied = True
-      # Second, quantize the fallback layers with fallback config if fallback is enabled and
-      # the layers are not quantized in the first pass. Currently, only support float8 per-tensor
-      # fallback for rowwise layers in TP, and the fallback config is set to per-tensor quantization.
-      if quant_ctx.required_fallback():
-        fallback_ao_config = _get_torchao_config("float8_per_tensor", **quant_ctx.kwargs)
-        fallback_filter_fn = partial(_fallback_filter_fn, quant_ctx=quant_ctx)
-        for submod in module.modules():
-          if submod.__class__.__name__ in quant_ctx.repeated_blocks:
-            _quantize_module(submod, fallback_ao_config, fallback_filter_fn, device=quantize_device)
-            has_quantized_region = True
     if not has_quantized_region:
       raise ValueError(f"Regional quantization failed because {quant_ctx.repeated_blocks} "
                        "classes are not found in the module.")
   else:
     _quantize_module(module, basic_ao_config, basic_filter_fn, device=quantize_device)
-
-  if localized_shards:
-    _finalize_local_shards(localized_shards)
 
   maybe_empty_cache()
   quant_ctx.summary()
@@ -298,17 +211,11 @@ class QuantizeAOContext:
   regional_quantize: bool = True
   repeated_blocks: Optional[List[str]] = None
   exclude_layers: List[str] = dataclasses.field(default_factory=list)
-  per_tensor_fallback: bool = True
   # e.g., {"block1": "float8_per_row", "block2": "float8_per_tensor"}
   precision_plan: Optional[dict] = None
   verbose: bool = False
   # stats for summary
   num_linear_layers: int = 0
-  # e.g, for rowwise TP -> FP8 per-row -> fallback -> FP8 per-tensor
-  fallback_layers: List[str] = dataclasses.field(default_factory=list)  # all fallback layers
-  # rowwise layers that may cause issue with FP8 per-row quantization,
-  # recorded for better summary and analysis.
-  rowwise_layers: List[str] = dataclasses.field(default_factory=list)
   # Extra kwargs for trival usage, e.g, weight_dtype and activation_dtype
   # for float8 quantization, etc.
   kwargs: dict = dataclasses.field(default_factory=dict)
@@ -323,16 +230,14 @@ class QuantizeAOContext:
   # Reverse precision plan to make it easier to use, the format is
   # {quant_type: [layer_name1, layer_name2, ...], ...}
   reverse_precision_plan: dict = dataclasses.field(default_factory=dict)
-  # A list of layers that are allowed to be quantized, used for better summary
-  # and analysis, it will be filled based on the exclude_layers and fallback_layers,
-  # etc. The format is [layer_name1, layer_name2, ...]. Helpers for precision plan.
-  # This list will be dynamically updated during the quantization process, and it
-  # will be used to determine whether a layer is quantized or skipped, etc.
+  # Layers allowed to be quantized during the current precision_plan pass.
   layers_allowed_to_quantize: List[str] = dataclasses.field(default_factory=list)
   # whether the precision plan is applied, used for better summary and analysis.
   precision_plan_pass_applied: bool = False
-  # To determine whether it's the first pass of quantization or the fallback pass, etc.
+  # Count linear layers once across multi-pass precision_plan quantization.
   first_quantize_pass_applied: bool = False
+  # Maps id(tp_layer.linear) -> (parent_logical_name, *source_layer_names) for zero-DTensor TP.
+  tp_linear_names: dict[int, tuple[str, ...]] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self):
     self.quant_type = self.quant_type.lower()
@@ -377,7 +282,6 @@ class QuantizeAOContext:
       repeated_blocks=quantize_config.repeated_blocks,
       exclude_layers=quantize_config.exclude_layers,
       precision_plan=quantize_config.precision_plan,
-      per_tensor_fallback=quantize_config.per_tensor_fallback,
       verbose=quantize_config.verbose,
       kwargs=copy.deepcopy(kwargs),
     ).normalize(**kwargs)
@@ -449,6 +353,10 @@ class QuantizeAOContext:
     # in the _normalize (staticmethod) function. We can do some normalization work here,
     # such as checking the quantization type and setting the quantization config for
     # different quantization types.
+    if self.module_ref is not None:
+      for parent_name, submod in self.module_ref.named_modules():
+        if isinstance(submod, TensorParallelLinear):
+          self.tp_linear_names[id(submod.linear)] = (parent_name, *submod._source_layer_names)
     if self.precision_plan:
       for layer_name, quant_type in self.precision_plan.items():
         quant_type = quant_type.lower()
@@ -463,8 +371,7 @@ class QuantizeAOContext:
       for quant_type in self.reverse_precision_plan:
         self.reverse_precision_plan[quant_type] = list(set(self.reverse_precision_plan[quant_type]))
 
-    # Preprocess exclude layers and fallback layers.
-    self._prepare_extra_layers_info()
+    self.exclude_layers = copy.deepcopy(self.exclude_layers)
 
     self.repeated_blocks = getattr(
       self.module_ref,
@@ -491,69 +398,14 @@ class QuantizeAOContext:
       for name, submod in self.module_ref.named_modules():
         if not isinstance(submod, torch.nn.Linear):
           continue
-        if self.is_exclude_layer(name):
+        if self.is_exclude_layer(name, submod):
           continue
         assert submod.weight.dtype == torch.bfloat16, (
           f"Per-row quantization is only supported for linear layers with "
           f"weight dtype of bfloat16, but found dtype {submod.weight.dtype} "
           f"in layer {name}. Add it to `exclude_layers` to keep it in its own dtype.")
 
-    # Merged the fallback layers into the precision plan if precision_plan is specified,
-    # to make sure those layers will be quantized with the fallback quantization type.
-    if self.required_fallback() and self.fallback_layers:
-      if self.precision_plan is not None:
-        # Also add the fallback layers to the reverse_precision_plan.
-        self.reverse_precision_plan["float8_per_tensor"] = (
-          self.reverse_precision_plan.get("float8_per_tensor", []) + self.fallback_layers)
-        self.reverse_precision_plan["float8_per_tensor"] = list(
-          set(self.reverse_precision_plan["float8_per_tensor"]))
-        # Fallback layers will merged into precision_plan if precision_plan is specified,
-        # otherwise they will be added to the fallback_layers list directly, and they
-        # will be quantized in the second pass with fallback config.
-        # Clear fallback layers since they are merged into precision_plan now.
-        # require_fallback() will always return False after this since fallback_layers
-        # will be empty, so it won't cause issue for the logic that checks whether to
-        # apply fallback quantization in the second pass.
-        self.fallback_layers = []  # IMPORTANT!
-        logger.info("precision_plan is specified, the fallback layers will be merged "
-                    "into the float8_per_tensor plan.")
-
     return self
-
-  def _prepare_extra_layers_info(self):
-    exclude_layers = copy.deepcopy(self.exclude_layers)
-    fallback_layers = copy.deepcopy(self.fallback_layers)
-    # Case 0: TP + torchao FP8 per-row quantization.
-    # The primary fix is local-shard quantization: quantize_ao replaces DTensor weights with
-    # contiguous per-rank shards before from_config (gated by _LOCAL_SHARD_QUANT_TYPES) and
-    # sets _cache_dit_requantize_shards, so the branch below is skipped for localizable
-    # modules. This fallback is the safety net for modules that cannot be localized (e.g.
-    # text encoders, which lack _tp_layer_style_flags): their rowwise layers would otherwise
-    # hit "RuntimeError: Expected b.stride(0) == 1" from the RowwiseParallel weight layout.
-    rowwise_layers = copy.deepcopy(self.rowwise_layers)
-    # The major quantization type may not be float8 per-row when precision_plan is specified,
-    # we also enable the fallback for rowwise layers when precision_plan is specified since
-    # some of the layers in the precision_plan may be quantized to float8 per-row, and we don't
-    # want those layers to cause error due to the layout issue,.
-    if (self.module_ref is not None
-        and (self.is_float8_per_row() or self.precision_plan is not None)
-        and not getattr(self.module_ref, "_cache_dit_requantize_shards", False)):
-      if not ENV.CACHE_DIT_DISABLE_EXCLUDE_FOR_QUANTIZE_AFTER_TP:
-        rowwise_layers = getattr(self.module_ref, "_rowwise_layers", [])
-        if rowwise_layers:
-          if self.per_tensor_fallback:
-            fallback_layers = fallback_layers + rowwise_layers
-            logger.debug(f"Add fallback layers: {rowwise_layers}.")
-          else:
-            exclude_layers = exclude_layers + rowwise_layers
-            logger.debug(f"Add exclude layers: {rowwise_layers}.")
-    self.rowwise_layers = copy.deepcopy(rowwise_layers)
-    # Case 1/2/3/...: Future cases ...
-    # We may add more cases in the future where we need to automatically fill the
-    # fallback layers based on the module's attributes or other conditions, so we
-    # put this logic in a separate function for better maintainability and readability.
-    self.exclude_layers = copy.deepcopy(exclude_layers)
-    self.fallback_layers = copy.deepcopy(fallback_layers)
 
   def is_int8(self) -> bool:
     return "int8" in self.quant_type
@@ -594,46 +446,27 @@ class QuantizeAOContext:
   def is_nvfp4_weight_only(self) -> bool:
     return self.quant_type == "nvfp4_weight_only"
 
-  def required_fallback(self) -> bool:
-    # Currently, only support float8 per-tensor fallback for rowwise layers if
-    # regional quantiztion is enabled. Not support fallback for int8/int4/weight-only
-    # quantization for now, we may add more fallback options in the future.
-    _required_fallback = (self.per_tensor_fallback
-                          and (self.is_float8_per_row() or self.is_float8_per_tensor()
-                               or self.is_float8_per_block()) and
-                          (not self.is_weight_only() and not self.is_int8() and not self.is_int4())
-                          and self.regional_quantize and bool(self.fallback_layers))
-    return _required_fallback
+  def resolve_candidate_names(
+    self,
+    module: torch.nn.Module | None,
+    name: str,
+  ) -> tuple[str, ...]:
+    aliases = self.tp_linear_names.get(id(module)) if module is not None else None
+    if aliases is None:
+      return (name, )
+    logical = name[:-7] if name.endswith(".linear") else name
+    return (logical, *aliases)
 
-  def is_fallback_layer(self, name: str) -> bool:
-    if not self.required_fallback():
-      return False
-    fallback_layers = self.fallback_layers if self.fallback_layers else []
-    for fallback_name in fallback_layers:
-      if fallback_name in name:
-        return True
-    return False
-
-  def is_exclude_layer(self, name: str) -> bool:
-    for exclude_name in self.exclude_layers:
-      if exclude_name in name:
-        return True
-    return False
+  def is_exclude_layer(self, name: str, module: torch.nn.Module | None = None) -> bool:
+    return self.get_exclude_name(name, module) is not None
 
   def is_quantized_layer(self, m: torch.nn.Module) -> bool:
     return getattr(m, "_is_inner_quantized", False)
 
-  def is_rowwise_layer(self, name: str) -> bool:
-    for rowwise_name in self.rowwise_layers:
-      if rowwise_name in name:
-        return True
-    return False
-
-  def get_exclude_name(self, name: str) -> Optional[str]:
-    if self.is_rowwise_layer(name):
-      return "RowwiseParallel"
+  def get_exclude_name(self, name: str, module: torch.nn.Module | None = None) -> Optional[str]:
+    names = self.resolve_candidate_names(module, name)
     for exclude_name in self.exclude_layers:
-      if exclude_name in name:
+      if any(exclude_name in cand for cand in names):
         return exclude_name
     return None
 
@@ -813,43 +646,24 @@ def _basic_filter_fn(
     skip_reason = msg_template.format(name=name, pattern=pattern)
     return skip_reason
 
-  # If layers_allowed_to_quantize is not specified, it means all layers are allowed to
-  # quantize by default.
-  def _is_curr_plan_allow_to_quantize(name: str) -> bool:  # precision plan
-    if quant_ctx.layers_allowed_to_quantize:
-      for allow_name in quant_ctx.layers_allowed_to_quantize:
-        if allow_name in name:
-          return True
-      return False
-    return True
-
   if isinstance(m, torch.nn.Linear) and not isinstance(m, Float8Linear):
+    candidate_names = quant_ctx.resolve_candidate_names(m, name)
     # NOTE: We should only record this stats in the first quantize pass.
     if not quant_ctx.first_quantize_pass_applied:
       quant_ctx.num_linear_layers += 1
 
-    # If precision_plan is specified, only quantize the layers that are specified in
-    # the precision_plan, and skip the layers that are not in the precision_plan.
-    if quant_ctx.precision_plan is not None and not quant_ctx.precision_plan_pass_applied:
-      if not _is_curr_plan_allow_to_quantize(name):  # skip quantization for curr plan
-        # DON'T record the skip reason for layers that are not in the current plan,
-        # since the layers that are not in any plan will be skipped in all precison
-        # plan passes, but still be quantized in the end with the basic config, and
-        # we only want to record it in the basic quantization pass just 1 time.
-        return False
+    # If precision_plan is specified, only quantize the layers allowed by the current plan pass.
+    if (quant_ctx.precision_plan is not None and not quant_ctx.precision_plan_pass_applied
+        and quant_ctx.layers_allowed_to_quantize and not any(
+          allow_name in cand for allow_name in quant_ctx.layers_allowed_to_quantize
+          for cand in candidate_names)):
+      return False
 
-    # The fallback layers should be skipped in the basic filter function,
-    # and they will be quantized in the fallback filter function.
-    if quant_ctx.is_exclude_layer(name) or quant_ctx.is_fallback_layer(name):
-      # Only record the skip reason for layers that are not in fallback layers,
-      # if fallback is enabled, because we will quantize those layers in the
-      # second pass with fallback config, and we only want to record the skip
-      # reason here for layers that are skipped in basic filter fn, not the layers
-      # that are skipped in fallback filter fn.
-      if not quant_ctx.is_fallback_layer(name):
-        skip_reason = _skip_reason(quant_ctx.get_exclude_name(name))
-        quant_ctx.skipped_map[curr_quant_type].append(skip_reason)
-        logger.debug(skip_reason)
+    exclude_name = quant_ctx.get_exclude_name(name, m)
+    if exclude_name is not None:
+      skip_reason = _skip_reason(exclude_name)
+      quant_ctx.skipped_map[curr_quant_type].append(skip_reason)
+      logger.debug(skip_reason)
       return False
 
     # Check for weight dtype for float8 per-row
@@ -884,66 +698,10 @@ def _basic_filter_fn(
       logger.debug(skip_reason)
       return False
 
-    if curr_quant_type in [
-        "float8_per_row",
-        "float8_per_tensor",
-        "float8_per_block",
-    ] and not _check_if_linear_with_bias_fp8_can_support(m):
-      skip_reason = _skip_reason("torch._scaled_mm: DTensor + bias NOT supported")
-      quant_ctx.skipped_map[curr_quant_type].append(skip_reason)
-      logger.debug(skip_reason)
-      return False
-
     # Set this attribute to avoid redundant quantization, which may cause
     # performance regression and other issues.
     m._is_inner_quantized = True  # type: ignore
     quant_ctx.quantized_map[curr_quant_type] += 1
-    return True
-
-  return False
-
-
-def _fallback_filter_fn(
-  m: torch.nn.Module,
-  name: str,
-  quant_ctx: QuantizeAOContext,
-) -> bool:
-  from torchao.float8.float8_linear import Float8Linear
-
-  # Fallback to quant_type: float8_per_tensor.
-  msg_template = "fallback: {name} -> pattern<{pattern}>"
-  fallback_quant_type = "float8_per_tensor"
-
-  if quant_ctx.is_quantized_layer(m):
-    return False
-
-  def _fallback_reason(pattern: str) -> str:
-    fallback_reason = msg_template.format(name=name, pattern=pattern)
-    return fallback_reason
-
-  # Some stats like num_layers and num_linear_layers will be counted in basic_filter_fn,
-  # so here we only count the number of quantized and skipped layers for fallback filter fn.
-  if isinstance(m, torch.nn.Linear) and not isinstance(m, Float8Linear):
-    if not quant_ctx.is_fallback_layer(name):
-      # Only record the skip reason for layers that are both not in fallback layers and
-      # exclude layers, because the layers in exclude layers will be skipped in basic filter
-      # fn, and we no longer want to record the skip reason for layers in exclude layers here.
-      if not quant_ctx.is_exclude_layer(name) and not quant_ctx.is_quantized_layer(m):
-        skip_reason = _fallback_reason("NOT in fallback layers")
-        quant_ctx.skipped_map[fallback_quant_type].append(skip_reason)
-        logger.debug(skip_reason)
-      return False
-
-    if not _check_if_linear_with_bias_fp8_can_support(m):
-      skip_reason = _fallback_reason("torch._scaled_mm: DTensor + bias NOT supported")
-      quant_ctx.skipped_map[fallback_quant_type].append(skip_reason)
-      logger.debug(skip_reason)
-      return False
-
-    # Set this attribute to avoid redundant quantization, which may cause
-    # performance regression and other issues.
-    m._is_inner_quantized = True  # type: ignore
-    quant_ctx.quantized_map[fallback_quant_type] += 1
     return True
 
   return False
@@ -975,25 +733,3 @@ def _check_if_linear_fp8_blockwise_can_support(module: torch.nn.Linear) -> bool:
   except Exception as e:
     logger.debug(f"Failed to get block size for module {module}: {e}")
     return False
-
-
-def _check_if_linear_with_bias_fp8_can_support(module: torch.nn.Linear) -> bool:
-  # Avoid: AssertionError("_scaled_mm on DTensors doesn't support bias")
-  # Check we are in distributed environment and the linear layer has bias,
-  # and if the weight is DTensor, if all conditions are met, we will skip
-  # quantization for that layer to avoid potential issues.
-  if not torch.distributed.is_initialized():
-    return True
-  # If the linear layer doesn't have bias, we can quantize it without issues.
-  if not hasattr(module, "bias") or module.bias is None:
-    return True
-  # For the case where the linear layer has bias, we need to check if the weight
-  # or bias is DTensor. We only quantize the linear layer when both weight and
-  # bias are not DTensor.
-  from torch.distributed._tensor import DTensor
-
-  weight_tensor = getattr(module, "weight", None)
-  bias_tensor = getattr(module, "bias", None)
-  if weight_tensor is None or bias_tensor is None:
-    return False
-  return not isinstance(weight_tensor, DTensor) and not isinstance(bias_tensor, DTensor)

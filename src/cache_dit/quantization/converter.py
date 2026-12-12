@@ -517,7 +517,7 @@ def entrypoint(argv: list[str] | None = None) -> None:
     for name, transformer in iter_transformer_modules(pipe):
       if name in collectors:
         tp_plans[name] = collectors[name].plan(transformer, args.tp_size)
-        if not tp_plans[name]["layers"]:
+        if not tp_plans[name]["layers"] and not tp_plans[name].get("fused_projections"):
           raise ValueError(f"The TP planner of {name} ({type(transformer).__name__}) recorded no "
                            "sharded layer, so the per-rank checkpoint would not be replayable. "
                            "Convert without --parallel-config and use runtime TP for it.")
@@ -581,16 +581,10 @@ def entrypoint(argv: list[str] | None = None) -> None:
 
   if not component_configs:
     raise ValueError("The quantization config did not select any pipeline component.")
-  sharded_components = []
-  if args.tp_size > 1:
-    from .presharded import check_no_dtensor_shards
-
-    for name, transformer in iter_transformer_modules(pipe):
-      if name not in tp_plans:
-        continue
-      check_no_dtensor_shards(transformer)
-      if name in component_configs:
-        sharded_components.append(name)
+  sharded_components = [
+    name for name, _ in iter_transformer_modules(pipe)
+    if args.tp_size > 1 and name in tp_plans and name in component_configs
+  ]
   if dist is not None:
     dist.barrier()
   manifest = save_quantized_pipeline(

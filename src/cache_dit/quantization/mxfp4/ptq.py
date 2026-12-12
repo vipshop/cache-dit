@@ -12,19 +12,13 @@ from typing import Dict, List, Optional, Set
 
 import torch
 
+from ...logger import init_logger
 from ..config import QuantizeConfig
 from ..observers import QuantizeObserver
 from .linear import MXFP4Linear
 from .tensor import MXFP4_BLOCK_SIZE, resolve_mxfp4_quantize_device
-from ...logger import init_logger
 
 logger = init_logger(__name__)
-
-
-def _replace_module(root: torch.nn.Module, local_name: str, replacement: torch.nn.Module) -> None:
-  parent_path, _, attr = local_name.rpartition(".")
-  parent = root.get_submodule(parent_path) if parent_path else root
-  setattr(parent, attr, replacement)
 
 
 def quantize_mxfp4(
@@ -67,44 +61,43 @@ def quantize_mxfp4(
   quantized_layers: List[str] = []
   skipped_layers: Dict[str, str] = {}
   packing_devices: Set[str] = set()
+  from ...distributed.tp.layers import TensorParallelLinear
+  from ...distributed.tp.sharding import replace_submodule
+  from ..shard import iter_quantizable_linears
+
   seen_linears: Set[int] = set()
   num_linear = 0
 
   def quantize_region(region: torch.nn.Module, prefix: str) -> None:
     nonlocal num_linear
-    for local_name, child in list(region.named_modules()):
-      if not isinstance(child, torch.nn.Linear):
-        continue
-      if id(child) in seen_linears:
-        continue
-      seen_linears.add(id(child))
+    for local_name, full_name, child, inner, candidate_names in iter_quantizable_linears(
+        region, prefix, seen_linears):
       num_linear += 1
-      full_name = f"{prefix}.{local_name}" if prefix and local_name else (local_name or prefix)
-      if any(pattern in full_name for pattern in excluded):
+      if any(pattern in name for pattern in excluded for name in candidate_names):
         skipped_layers[full_name] = "exclude_layers"
         continue
-      if filter_fn is not None and not filter_fn(child, full_name):
+      if filter_fn is not None and not filter_fn(inner, full_name):
         skipped_layers[full_name] = "filter_fn"
         continue
-      weight = child.weight
+      weight = inner.weight
       if weight.dim() != 2:
         skipped_layers[full_name] = "weight is not 2D"
         continue
-      if type(weight).__name__ == "DTensor":
-        skipped_layers[full_name] = "DTensor/TP weights are not supported by cache-dit MXFP4"
-        continue
       # The E8M0 scale group is block_size elements wide, so K must be a multiple
       # of it, and two codes share a byte so K must also be even.
-      if child.in_features % block_size != 0 or child.in_features % 2 != 0:
+      if inner.in_features % block_size != 0 or inner.in_features % 2 != 0:
         skipped_layers[full_name] = (
-          f"in_features={child.in_features} is not a multiple of block_size={block_size} / even")
+          f"in_features={inner.in_features} is not a multiple of block_size={block_size} / even")
         continue
       # Pack on the accelerator when one is available and keep the packed buffers
       # on the weight's original device, so quantization never moves the module.
-      quantize_device = resolve_mxfp4_quantize_device(child.weight, requested_device)
+      quantize_device = resolve_mxfp4_quantize_device(inner.weight, requested_device)
       packing_devices.add(str(quantize_device))
-      replacement = MXFP4Linear(child, block_size=block_size, quantize_device=quantize_device)
-      _replace_module(region, local_name, replacement)
+      replacement = MXFP4Linear(inner, block_size=block_size, quantize_device=quantize_device)
+      if isinstance(child, TensorParallelLinear):
+        child.replace_local_linear(replacement)
+      else:
+        replace_submodule(region, local_name, replacement)
       quantized_layers.append(full_name)
 
   if quantize_config.regional_quantize and repeated_blocks:

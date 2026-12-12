@@ -9,8 +9,10 @@ import time
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
+from ...distributed.parallel.hooks import HookRegistry
 from ...offload import LayerwiseOffloadHandle
 from ...offload import _apply_layerwise_offload
 from ...offload import _find_offload_related_hf_hook
@@ -21,10 +23,11 @@ from ..config import _get_svdq_precision
 from ..config import _parse_svdq_quant_type
 from ..config import _resolve_svdq_kwargs
 from ..config import _SVDQ_PACKED_A4_RANKS
-from .dtensor import SVDQW4A4ShardLinear
 from .linear import SVDQW4A4Linear
+from .passes import _is_tp_linear
 from .quantizer import _ActivationSpanAccumulator
 from .quantizer import _apply_few_shot_relaxation
+from .quantizer import _compute_weight_span
 from .quantizer import _normalize_dtype
 from .quantizer import _quantize_from_activation_span
 from .quantizer import _quantize_from_smooth_scale
@@ -40,6 +43,104 @@ _SVDQ_QUANT_CONFIG_VERSION = 2
 _SVDQ_QUANT_CONFIG_FILENAME = "quant_config.json"
 _ROOT_LAYER_NAME = "__root__"
 _RUNTIME_LAYERWISE_OFFLOAD_HANDLE_ATTR = "_svdq_runtime_layerwise_offload_handle"
+
+
+def _unwrap_linear(module: nn.Module) -> nn.Linear | None:
+  inner = module.linear if _is_tp_linear(module) else module
+  return inner if isinstance(inner, nn.Linear) else None
+
+
+_SVDQ_COLWISE_RULES: dict[str, tuple[str, int | None]] = {
+  "qweight": ("cat", 0),
+  "wscales": ("cat", 1),
+  "proj_up": ("cat", 0),
+  "bias": ("cat", 0),
+  "wcscales": ("cat", 0),
+  "proj_down": ("stack", 0),
+}
+_SVDQ_ROWWISE_RULES: dict[str, tuple[str, int | None]] = {
+  "qweight": ("cat", 1),
+  "wscales": ("cat", 0),
+  "proj_down": ("cat", 0),
+  "smooth_factor": ("cat", 0),
+  "smooth_factor_orig": ("cat", 0),
+  "proj_up": ("stack", 0),
+}
+
+
+def _svdq_rule_for_mode(mode: str, param_name: str) -> tuple[str, int | None]:
+  if mode == "colwise":
+    return _SVDQ_COLWISE_RULES.get(param_name, ("replicate", None))
+  if mode == "rowwise":
+    return _SVDQ_ROWWISE_RULES.get(param_name, ("replicate", None))
+  raise NotImplementedError(
+    f"SVDQ TP checkpoint support only handles colwise and rowwise layers, got {mode!r}.")
+
+
+def gather_tp_svdq_w4a4_state_dict(
+  tp_layer: TensorParallelLinear,
+) -> tuple[dict[str, torch.Tensor], bool]:
+  """Gather rank-local SVDQW4A4 tensors inside a ``TensorParallelLinear`` for full save."""
+
+  if len(tp_layer.shard_spec.packed_blocks) > 1:
+    raise NotImplementedError(
+      "SVDQ W4A4 TP checkpoint gather does not support packed_blocks "
+      f"{tp_layer.shard_spec.packed_blocks!r}; un-fuse the projection before saving.")
+  mode = tp_layer.shard_spec.mode
+  tp_size = tp_layer.runtime.tp_size
+  tp_rank = tp_layer.runtime.tp_rank
+  state_dict: dict[str, torch.Tensor] = {}
+  for key, tensor in tp_layer.linear.state_dict().items():
+    shard_kind, shard_dim = _svdq_rule_for_mode(mode, key)
+    local_tensor = tensor.detach().cpu().contiguous()
+    if tp_size == 1 or not dist.is_initialized():
+      state_dict[key] = local_tensor
+      continue
+    gathered: list[torch.Tensor] = [local_tensor] * tp_size
+    dist.all_gather_object(gathered, local_tensor, group=tp_layer.runtime.tp_group)
+    if tp_rank != 0:
+      continue
+    if shard_kind == "replicate":
+      state_dict[key] = gathered[0]
+    elif shard_kind == "stack":
+      state_dict[key] = torch.stack(gathered, dim=0).contiguous()
+    else:
+      assert shard_dim is not None
+      state_dict[key] = torch.cat(gathered, dim=shard_dim).contiguous()
+  if _is_tp_linear(tp_layer, "RowParallelLinear") and tp_layer.bias is not None and tp_rank == 0:
+    state_dict["bias"] = tp_layer.bias.detach().cpu().contiguous()
+  return state_dict, tp_rank == 0
+
+
+def shard_tp_svdq_w4a4_state_dict(
+  state_dict: dict[str, torch.Tensor],
+  tp_layer: TensorParallelLinear,
+) -> tuple[dict[str, torch.Tensor], torch.Tensor | None]:
+  """Slice a full SVDQW4A4 layer state dict for one ``TensorParallelLinear`` rank."""
+
+  if len(tp_layer.shard_spec.packed_blocks) > 1:
+    raise NotImplementedError(
+      "SVDQ W4A4 TP checkpoint sharding does not support packed_blocks "
+      f"{tp_layer.shard_spec.packed_blocks!r}; un-fuse the projection before loading.")
+  mode = tp_layer.shard_spec.mode
+  tp_size = tp_layer.runtime.tp_size
+  tp_rank = tp_layer.runtime.tp_rank
+  local_state_dict: dict[str, torch.Tensor] = {}
+  outer_bias: torch.Tensor | None = None
+  for key, tensor in state_dict.items():
+    if _is_tp_linear(tp_layer, "RowParallelLinear") and key == "bias":
+      outer_bias = tensor.detach().contiguous()
+      continue
+    shard_kind, shard_dim = _svdq_rule_for_mode(mode, key)
+    if shard_kind == "replicate":
+      local_state_dict[key] = tensor
+    elif shard_kind == "stack":
+      local_state_dict[key] = tensor[tp_rank].contiguous()
+    else:
+      assert shard_dim is not None
+      shards = tensor.chunk(tp_size, dim=shard_dim)
+      local_state_dict[key] = shards[tp_rank].contiguous()
+  return local_state_dict, outer_bias
 
 
 def _validate_svdq_manifest_rank(precision: str, rank: Any, path: str) -> None:
@@ -585,64 +686,55 @@ class SVDQPTQContext:
         return True
     return False
 
-  def _iter_modules_in_scope(self):
-    if not self.regional_quantize or not self.repeated_blocks:
-      yield from self.root_module.named_modules()
-      return
+  def _collect_candidate_layer_names(self) -> list[str]:
+    from ..shard import iter_quantizable_linears
 
-    region_found = False
-    seen_names: set[str] = set()
-    for block_name, block in self.root_module.named_modules():
-      if not block_name or block.__class__.__name__ not in self.repeated_blocks:
-        continue
-      region_found = True
-      for local_name, submodule in block.named_modules():
-        full_name = block_name if local_name == "" else f"{block_name}.{local_name}"
-        if full_name in seen_names:
-          continue
-        seen_names.add(full_name)
-        yield full_name, submodule
-
-    if not region_found:
+    regions = (
+      [(block_name, block) for block_name, block in self.root_module.named_modules()
+       if block_name and block.__class__.__name__ in self.repeated_blocks]
+      if self.regional_quantize and self.repeated_blocks else [("", self.root_module)]
+    )
+    if not regions:
       raise ValueError(
         f"Regional SVDQ PTQ failed because repeated block classes {self.repeated_blocks} "
         "were not found in the target module.")
 
-  def _collect_candidate_layer_names(self) -> list[str]:
     candidate_layer_names: list[str] = []
     seen_names: set[str] = set()
-    for layer_name, submodule in self._iter_modules_in_scope():
-      if layer_name in seen_names or not isinstance(submodule, nn.Linear):
-        continue
-      seen_names.add(layer_name)
-      self.linear_layer_names.append(layer_name)
+    seen_linears: set[int] = set()
+    for prefix, region in regions:
+      for _, layer_name, _, inner, candidate_names in iter_quantizable_linears(
+          region, prefix, seen_linears):
+        if layer_name in seen_names:
+          continue
+        seen_names.add(layer_name)
+        self.linear_layer_names.append(layer_name)
 
-      if self.filter_fn is not None:
-        if not bool(
+        if self.filter_fn is not None and not bool(
             _call_with_supported_kwargs(
               self.filter_fn,
-              m=submodule,
-              module=submodule,
+              m=inner,
+              module=inner,
               name=layer_name,
             )):
           self._record_skip(layer_name, "filtered by filter_fn")
           continue
-      elif self._is_excluded(layer_name):
-        self._record_skip(layer_name, "excluded by exclude_layers")
-        continue
+        if self.filter_fn is None and any(self._is_excluded(name) for name in candidate_names):
+          self._record_skip(layer_name, "excluded by exclude_layers")
+          continue
 
-      try:
-        validate_linear_geometry(
-          submodule.in_features,
-          submodule.out_features,
-          rank=self.rank,
-          precision=self.precision,
-        )
-      except (NotImplementedError, ValueError) as exc:
-        self._record_skip(layer_name, str(exc))
-        continue
+        try:
+          validate_linear_geometry(
+            inner.in_features,
+            inner.out_features,
+            rank=self.rank,
+            precision=self.precision,
+          )
+        except (NotImplementedError, ValueError) as exc:
+          self._record_skip(layer_name, str(exc))
+          continue
 
-      candidate_layer_names.append(layer_name)
+        candidate_layer_names.append(layer_name)
 
     if not candidate_layer_names:
       raise ValueError("SVDQ PTQ found no quantizable Linear layers in the target module. "
@@ -735,10 +827,10 @@ class SVDQPTQCalibrator:
       )
 
     for layer_name in self.context.candidate_layer_names:
-      submodule = _get_named_submodule(self.context.root_module, layer_name)
-      if not isinstance(submodule, nn.Linear):
+      submodule = _unwrap_linear(_get_named_submodule(self.context.root_module, layer_name))
+      if submodule is None:
         raise TypeError(
-          f"Expected nn.Linear during calibration registration, got {type(submodule)}.")
+          f"Expected nn.Linear during calibration registration for {layer_name!r}.")
       accumulator_device = observation_device or submodule.weight.device
       torch_dtype = _normalize_dtype(None, accumulator_device)
       math_dtype = _resolve_math_dtype(torch_dtype, calibrate_precision)
@@ -861,9 +953,9 @@ class SVDQFewShotRuntimeController:
       )
 
     for layer_name in self.context.candidate_layer_names:
-      submodule = _get_named_submodule(self.context.root_module, layer_name)
-      if not isinstance(submodule, nn.Linear):
-        raise TypeError(f"Expected nn.Linear during few-shot registration, got {type(submodule)}.")
+      submodule = _unwrap_linear(_get_named_submodule(self.context.root_module, layer_name))
+      if submodule is None:
+        raise TypeError(f"Expected nn.Linear during few-shot registration for {layer_name!r}.")
       torch_dtype = _normalize_dtype(None, self.quantize_device)
       math_dtype = _resolve_math_dtype(torch_dtype, calibrate_precision)
       self._accumulators[layer_name] = _ActivationSpanAccumulator(
@@ -1105,16 +1197,22 @@ def _save_quantized_module(
     expected_linear_type = SVDQWNA4Linear
   for layer_name in quantized_layer_names:
     submodule = _get_named_submodule(module, layer_name)
-    if not isinstance(submodule, expected_linear_type):
-      raise TypeError(f"Expected {expected_linear_type.__name__} at "
-                      f"{layer_name or _ROOT_LAYER_NAME}, got {type(submodule)}.")
     serialized_name = _serialize_layer_name(layer_name)
-    if isinstance(submodule, SVDQW4A4ShardLinear):
-      layer_state_dict, layer_should_write = submodule.gather_for_save()
+    is_tp = _is_tp_linear(submodule)
+    if is_tp and precision not in ("int4", "nvfp4", "w4a4"):
+      raise NotImplementedError(
+        f"SVDQ-{precision.upper()} checkpoint serialization does not support tensor-parallel "
+        "layers.")
+    inner = submodule.linear if is_tp else submodule
+    if not isinstance(inner, expected_linear_type):
+      raise TypeError(f"Expected {expected_linear_type.__name__} at "
+                      f"{layer_name or _ROOT_LAYER_NAME}, got {type(inner)}.")
+    if is_tp:
+      layer_state_dict, layer_should_write = gather_tp_svdq_w4a4_state_dict(submodule)
     else:
       layer_state_dict = {
         key: tensor.detach().cpu().contiguous()
-        for key, tensor in submodule.state_dict().items()
+        for key, tensor in inner.state_dict().items()
       }
       layer_should_write = True
     should_write = should_write and layer_should_write
@@ -1369,14 +1467,17 @@ def _resolve_few_shot_smooth_scales(
   for layer_name, activation_span in activation_spans.items():
     if layer_name not in context.candidate_layer_names:
       continue
-    float_module = _get_named_submodule(module, layer_name)
-    if not isinstance(float_module, nn.Linear):
-      raise TypeError(
-        f"Expected nn.Linear at {layer_name or _ROOT_LAYER_NAME}, got {type(float_module)}.")
+    target_module = _get_named_submodule(module, layer_name)
+    float_module = _unwrap_linear(target_module)
+    if float_module is None:
+      raise TypeError(f"Expected nn.Linear at {layer_name or _ROOT_LAYER_NAME}.")
     torch_dtype = _normalize_dtype(None, quantize_device)
     math_dtype = _resolve_math_dtype(torch_dtype, calibrate_precision)
     weight = float_module.weight.detach().to(device=quantize_device, dtype=torch_dtype)
-    weight_span = weight.to(dtype=math_dtype).abs().amax(dim=0)
+    colwise_tp_group = (target_module.runtime.tp_group
+                        if _is_tp_linear(target_module, "ColumnParallelLinear")
+                        and target_module.runtime.tp_size > 1 else None)
+    weight_span = _compute_weight_span(weight, math_dtype, colwise_tp_group)
     smooth_scale, smooth_scale_orig = _apply_few_shot_relaxation(
       activation_span,
       weight_span,
@@ -1415,47 +1516,55 @@ def _quantize_context_layers(
       context._record_skip(layer_name, "not observed during calibration")
       continue
 
-    float_module = _get_named_submodule(module, layer_name)
-    if not isinstance(float_module, nn.Linear):
-      raise TypeError(
-        f"Expected nn.Linear at {layer_name or _ROOT_LAYER_NAME}, got {type(float_module)}.")
+    target_module = _get_named_submodule(module, layer_name)
+    is_tp = _is_tp_linear(target_module)
+    float_module = _unwrap_linear(target_module)
+    if float_module is None:
+      raise TypeError(f"Expected nn.Linear at {layer_name or _ROOT_LAYER_NAME}.")
     float_module_device = float_module.weight.device
     quantized_torch_dtype = _normalize_dtype(None, quantize_device)
 
-    if smooth_scales is not None:
+    if is_tp and context.precision in ("w1a4", "w2a4", "w3a4"):
+      raise NotImplementedError(
+        f"SVDQ-{context.precision.upper()} quantization does not support tensor-parallel layers.")
+
+    if smooth_scales is not None and context.precision in ("w1a4", "w2a4", "w3a4"):
+      smooth_scale, _ = smooth_scales
+      # Packed A4 uses _quantize_linear instead of the W4A4 quantizer. Few-shot has already
+      # resolved the activation-derived smooth vector, so pass it through directly.
+      from .wNa4 import _quantize_linear
+      bits = {"w1a4": 1, "w2a4": 2, "w3a4": 3}[context.precision]
+      quantized_module = _quantize_linear(
+        float_module,
+        bits,
+        rank=context.rank,
+        smooth_factor=smooth_scale,
+        torch_dtype=quantized_torch_dtype,
+        device=quantize_device,
+        calibrate_precision=context.svdq_kwargs["calibrate_precision"],
+        stages=int(context.svdq_kwargs["packed_a4_stages"]),
+        inner_group=int(context.svdq_kwargs["packed_a4_inner_group"]),
+      )
+    elif smooth_scales is not None:
       smooth_scale, smooth_scale_orig = smooth_scales
-      if context.precision in ("w1a4", "w2a4", "w3a4"):
-        # Packed A4 uses _quantize_linear instead of the W4A4 quantizer. Few-shot has already
-        # resolved the activation-derived smooth vector, so pass it through directly.
-        from .wNa4 import _quantize_linear
-        bits = {"w1a4": 1, "w2a4": 2, "w3a4": 3}[context.precision]
-        quantized_module = _quantize_linear(
-          float_module,
-          bits,
-          rank=context.rank,
-          smooth_factor=smooth_scale,
-          torch_dtype=quantized_torch_dtype,
-          device=quantize_device,
-          calibrate_precision=context.svdq_kwargs["calibrate_precision"],
-          stages=int(context.svdq_kwargs["packed_a4_stages"]),
-          inner_group=int(context.svdq_kwargs["packed_a4_inner_group"]),
-        )
-      else:
-        quantized_module = _quantize_from_smooth_scale(
-          float_module,
-          smooth_scale,
-          smooth_scale_orig=smooth_scale_orig,
-          quant_type=context.quantize_config.quant_type,
-          rank=context.rank,
-          precision=context.precision,
-          torch_dtype=quantized_torch_dtype,
-          device=quantize_device,
-          calibrate_precision=context.svdq_kwargs["calibrate_precision"],
-          runtime_kernel=context.svdq_kwargs["runtime_kernel"],
-          lora_layout=context.svdq_kwargs["lora_layout"],
-          svd_refine_iters=context.svdq_kwargs["svd_refine_iters"],
-        )
+      quantized_module = _quantize_from_smooth_scale(
+        float_module,
+        smooth_scale,
+        smooth_scale_orig=smooth_scale_orig,
+        quant_type=context.quantize_config.quant_type,
+        rank=context.rank,
+        precision=context.precision,
+        torch_dtype=quantized_torch_dtype,
+        device=quantize_device,
+        calibrate_precision=context.svdq_kwargs["calibrate_precision"],
+        runtime_kernel=context.svdq_kwargs["runtime_kernel"],
+        lora_layout=context.svdq_kwargs["lora_layout"],
+        svd_refine_iters=context.svdq_kwargs["svd_refine_iters"],
+      )
     else:
+      colwise_tp_group = (target_module.runtime.tp_group
+                          if _is_tp_linear(target_module, "ColumnParallelLinear")
+                          and target_module.runtime.tp_size > 1 else None)
       quantized_module = _quantize_from_activation_span(
         float_module,
         activation_span,
@@ -1469,17 +1578,19 @@ def _quantize_context_layers(
         runtime_kernel=context.svdq_kwargs["runtime_kernel"],
         lora_layout=context.svdq_kwargs["lora_layout"],
         svd_refine_iters=context.svdq_kwargs["svd_refine_iters"],
+        colwise_tp_group=colwise_tp_group,
       )
 
     if quantized_layer_device != quantize_device:
       quantized_module = quantized_module.to(device=quantized_layer_device)
 
-    if ".norm" in layer_name and isinstance(quantized_module, SVDQW4A4ShardLinear):
-      quantized_module.mark_replicate()
-
-    if layer_name == "":
+    if is_tp:
+      target_module.replace_local_linear(quantized_module)
+    elif layer_name == "":
+      HookRegistry.transfer_hooks(target_module, quantized_module)
       module = quantized_module
     else:
+      HookRegistry.transfer_hooks(target_module, quantized_module)
       parent, child_name = _get_parent_and_child(module, layer_name)
       setattr(parent, child_name, quantized_module)
     quantized_layer_names.append(layer_name)
@@ -1586,14 +1697,19 @@ def load_svdq(
     if not layer_state_dict:
       raise ValueError(f"No serialized tensors found for SVDQ layer {layer_name!r}.")
 
-    float_module = _get_named_submodule(module, layer_name)
+    target_module = _get_named_submodule(module, layer_name)
+    is_tp_layer = _is_tp_linear(target_module)
+    float_module = target_module.linear if is_tp_layer else target_module
     if not isinstance(float_module, nn.Linear):
       raise TypeError(
         f"Expected a float nn.Linear at {layer_name or _ROOT_LAYER_NAME} when loading SVDQ PTQ, "
-        f"got {type(float_module)}.")
+        f"got {type(target_module)}.")
 
     torch_dtype = layer_state_dict["smooth_factor"].dtype
-    local_weight, tp_spec = SVDQW4A4ShardLinear.resolve_local(float_module.weight)
+    if is_tp_layer and precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
+      raise NotImplementedError(
+        f"SVDQ-{precision.upper()} checkpoint loading does not support TP layers.")
+    outer_bias = None
     if precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
       if precision == "fp8":
         from .linear import SVDQW8A8Linear
@@ -1617,9 +1733,6 @@ def load_svdq(
           "w2a4": SVDQW2A4Linear,
           "w3a4": SVDQW3A4Linear
         }[precision]
-      if tp_spec is not None:
-        raise NotImplementedError(f"SVDQ-{precision.upper()} checkpoint loading does not support "
-                                  "DTensor/TP layers.")
       if torch_dtype != torch.bfloat16:
         raise ValueError(f"SVDQ-{precision.upper()} checkpoints require BF16 LoRA/smooth tensors, "
                          f"got {torch_dtype}.")
@@ -1637,38 +1750,43 @@ def load_svdq(
         **constructor_kwargs,
       )
       local_layer_state_dict = layer_state_dict
+    elif is_tp_layer:
+      local_layer_state_dict, outer_bias = shard_tp_svdq_w4a4_state_dict(
+        layer_state_dict, target_module)
+      quantized_module = SVDQW4A4Linear(
+        in_features=float_module.in_features,
+        out_features=float_module.out_features,
+        rank=rank,
+        bias="bias" in local_layer_state_dict,
+        precision=precision,
+        runtime_kernel=svdq_kwargs["runtime_kernel"],
+        lora_layout=svdq_kwargs.get("lora_layout"),
+        torch_dtype=torch_dtype,
+        device=load_device,
+      )
     else:
-      local_layer_state_dict = SVDQW4A4ShardLinear.shard_for_load(layer_state_dict, tp_spec)
-      if tp_spec is None:
-        quantized_module = SVDQW4A4Linear.from_linear(
-          float_module,
-          rank=rank,
-          precision=precision,
-          runtime_kernel=svdq_kwargs["runtime_kernel"],
-          lora_layout=svdq_kwargs.get("lora_layout"),
-          torch_dtype=torch_dtype,
-          device=load_device,
-        )
-      else:
-        quantized_module = SVDQW4A4ShardLinear(
-          in_features=int(local_weight.shape[1]),
-          out_features=int(local_weight.shape[0]),
-          rank=rank,
-          bias=float_module.bias is not None,
-          precision=precision,
-          runtime_kernel=svdq_kwargs["runtime_kernel"],
-          lora_layout=svdq_kwargs.get("lora_layout"),
-          torch_dtype=torch_dtype,
-          device=load_device,
-          tp_spec=tp_spec,
-        )
-        if ".norm" in layer_name:
-          quantized_module.mark_replicate()
+      local_layer_state_dict = layer_state_dict
+      quantized_module = SVDQW4A4Linear.from_linear(
+        float_module,
+        rank=rank,
+        precision=precision,
+        runtime_kernel=svdq_kwargs["runtime_kernel"],
+        lora_layout=svdq_kwargs.get("lora_layout"),
+        torch_dtype=torch_dtype,
+        device=load_device,
+      )
+    if outer_bias is not None:
+      target_module.bias = nn.Parameter(outer_bias.to(device=load_device, dtype=torch_dtype),
+                                        requires_grad=False)
     quantized_module.load_state_dict(local_layer_state_dict, strict=True)
 
-    if layer_name == "":
+    if is_tp_layer:
+      target_module.replace_local_linear(quantized_module)
+    elif layer_name == "":
+      HookRegistry.transfer_hooks(target_module, quantized_module)
       module = quantized_module
     else:
+      HookRegistry.transfer_hooks(target_module, quantized_module)
       parent, child_name = _get_parent_and_child(module, layer_name)
       setattr(parent, child_name, quantized_module)
     loaded_layer_names.append(layer_name)

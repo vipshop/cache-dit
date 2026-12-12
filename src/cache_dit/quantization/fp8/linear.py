@@ -1,5 +1,7 @@
 """Online quantize + W8A8 linear layer backed by cache-dit's native operators."""
 
+from __future__ import annotations
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -274,12 +276,96 @@ class QW8A8Linear(nn.Module):
       raise RuntimeError("QW8A8Linear buffers were cast after quantization; do not call "
                          "`.to(dtype)` on a quantized module.")
     flat = x.reshape(-1, self.in_features)
+    if flat.size(0) == 0:
+      qx = flat.new_empty((0, self.quantized_in_features), dtype=torch.float8_e4m3fn)
+      sx_shapes = {"per_block": (0, self.quantized_in_features // 128), "per_tensor": (1, )}
+      sx = flat.new_zeros(sx_shapes.get(self.mode, (0, )), dtype=torch.float32)
+      return qx, sx
     if self.quantized_in_features != self.in_features:
       flat = F.pad(flat, (0, self.quantized_in_features - self.in_features))
     # Inductor can fuse the pure PyTorch quantizer with neighboring operations.
     if torch.compiler.is_compiling():
       return fp8_quantize_torch(flat, mode=self.mode)
     return fp8_quantize(flat, mode=self.mode)
+
+  def build_fp8_gather_payload(self, x: torch.Tensor) -> Fp8GatherPayload:
+    """Quantize a local sequence shard into an ``Fp8GatherPayload`` for FP8 AllGather.
+
+    :param x: Local BF16 activation shard ``[..., in_features]``.
+    :returns: ``Fp8GatherPayload`` containing E4M3 quantized activations, FP32 scales, and mode.
+    """
+    if self.mode not in ("per_row", "per_block"):
+      raise ValueError(
+        f"Pre-quantized FP8 AllGather requires per_row or per_block mode, got {self.mode!r}.")
+    from ...distributed.tp.collectives import Fp8GatherPayload
+
+    qx, sx = self.quantize_input(x)
+    return Fp8GatherPayload(qx=qx, sx=sx, mode=self.mode)
+
+  def tp_overlap_spec(self, collective: str) -> TpOverlapLayerSpec | None:
+    """Return the SM120 overlap spec for ``collective``, or ``None`` if not on CUDA."""
+
+    if not self.qweight.is_cuda:
+      return None
+    from ...distributed.tp.layers import TpOverlapLayerSpec
+
+    return TpOverlapLayerSpec(
+      n_pad=self.quantized_out_features,
+      k_pad=self.quantized_in_features,
+      mode=self.mode,
+      collective=collective,
+    )
+
+  def forward_overlap_colwise(
+    self,
+    x_local: torch.Tensor,
+    plan: int,
+    global_m: int,
+    batch_size: int,
+  ) -> torch.Tensor:
+    """Evaluate colwise FP8 AllGather + GEMM overlap and add local bias."""
+
+    from ...kernels import overlap as overlap_ops
+
+    qx, sx = self.quantize_input(x_local)
+    padded = overlap_ops.overlap_fp8_allgather_gemm(qx, self.qweight, sx, self.wscales, plan,
+                                                    global_m, batch_size)
+    out = padded[:, :self.out_features].reshape(batch_size, global_m, self.out_features)
+    return out if self.bias is None else out + self.bias[:self.out_features]
+
+  def forward_overlap_rowwise_quant(
+    self,
+    qx: torch.Tensor,
+    sx: torch.Tensor,
+    leading_shape: tuple[int, ...],
+    plan: int,
+    *,
+    geom: SequenceShardGeometry | None = None,
+  ) -> torch.Tensor:
+    """Evaluate pre-quantized rowwise W8A8 GEMM + AR/RS overlap without adding bias."""
+
+    from ...kernels import overlap as overlap_ops
+
+    if geom is not None:
+      padded = overlap_ops.overlap_fp8_scaled_gemm_reducescatter(qx, self.qweight, sx, self.wscales,
+                                                                 plan, geom.batch_size,
+                                                                 geom.local_seq_len)
+      return padded[:, :self.out_features].reshape(geom.batch_size, geom.local_seq_len,
+                                                   self.out_features)
+    padded = overlap_ops.overlap_fp8_scaled_gemm_allreduce(qx, self.qweight, sx, self.wscales, plan)
+    return padded[:, :self.out_features].reshape(*leading_shape, self.out_features)
+
+  def forward_overlap_rowwise(
+    self,
+    local_x: torch.Tensor,
+    plan: int,
+    *,
+    geom: SequenceShardGeometry | None = None,
+  ) -> torch.Tensor:
+    """Evaluate rowwise W8A8 GEMM + AR/RS overlap."""
+
+    qx, sx = self.quantize_input(local_x)
+    return self.forward_overlap_rowwise_quant(qx, sx, local_x.shape[:-1], plan, geom=geom)
 
   def dequantize_weight(self) -> torch.Tensor:
     """Reconstruct the dense FP32-equivalent weight for diagnostics.

@@ -9,8 +9,12 @@ import torch
 from torch import nn
 
 from cache_dit.kernels import cuda_ext_is_available
-from cache_dit.quantization.svdquant.dtensor import SVDQShardSpec
-from cache_dit.quantization.svdquant.dtensor import SVDQW4A4ShardLinear
+from cache_dit.distributed.tp import (
+  ActivationLayout,
+  ColumnParallelLinear,
+  LinearShardSpec,
+  TPGroupRuntime,
+)
 from cache_dit.quantization.svdquant.linear import SVDQW4A4Linear
 from cache_dit.quantization.svdquant.passes import apply_passes
 from cache_dit.quantization.svdquant.quantizer import _quantize_svdq_w4a4_layer
@@ -534,23 +538,25 @@ def test_fused_geometry_is_checked_before_patching() -> None:
              for reason in geglu._svdq_fused_mlp_skipped["fused_geglu_mlp"])
 
 
-def test_all_passes_skip_tp_shards_before_kernel_use() -> None:
-  spec = SVDQShardSpec(
-    mesh=object(),  # type: ignore[arg-type]
-    placement=object(),  # type: ignore[arg-type]
-    tp_size=2,
-    tp_rank=0,
-  )
-  shard = SVDQW4A4ShardLinear(
+def test_all_passes_skip_tp_shards_before_kernel_use(monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch.distributed as dist
+
+  from types import SimpleNamespace
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  rt = TPGroupRuntime(SimpleNamespace(group_name="tp"))
+  inner = SVDQW4A4Linear(
     128,
     256,
     rank=32,
-    tp_spec=spec,
     bias=False,
     precision="nvfp4",
     runtime_kernel="cute",
     lora_layout="row_major",
   )
+  shard = ColumnParallelLinear(inner, rt, LinearShardSpec(mode="colwise"),
+                               ActivationLayout("replicate", "shard_last"))
 
   gelu = FeedForward(256, 512, "tanh").eval()
   gelu.net[0].proj = shard

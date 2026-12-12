@@ -478,34 +478,101 @@ def _save_torchao_component(module: nn.Module, component_dir: Path) -> dict[str,
   }
 
 
-def _check_shard_shape(module: nn.Module, plan: Mapping[str, Any], name: str,
-                       tensor: torch.Tensor) -> None:
+def _check_shard_shape(
+  module: nn.Module,
+  plan: Mapping[str, Any],
+  name: str,
+  tensor: torch.Tensor,
+  tp_rank: int = 0,
+) -> None:
   """Verify a saved local shard has the shape the recorded plan implies."""
 
   path, _, leaf = name.rpartition(".")
   if leaf not in ("weight", "bias"):
     return
-  layer = (plan.get("layers") or {}).get(path)
+  layer = (plan.get("layers") or {}).get(path) or next(
+    (fused for fused in (plan.get("fused_projections") or ()) if fused.get("target_path") == path),
+    None,
+  )
   if layer is None:
     return
-  mode = layer.get("mode", "replicate")
+  from ..distributed.tp.layers import local_chunk_bounds
+
+  raw_mode = str(layer.get("mode", "replicate"))
+  mode = {"colwise": "col", "rowwise": "row"}.get(raw_mode, raw_mode)
   tp_size = max(int(plan.get("tp_size", 1)), 1)
+  packed_blocks = tuple(int(v) for v in (layer.get("packed_blocks") or (1, )))
+
+  def _local_len(full_size: int, use_packed: bool = False) -> int:
+    total_units = sum(packed_blocks)
+    if (not use_packed or len(packed_blocks) <= 1 or total_units <= 0
+        or full_size % total_units != 0):
+      return local_chunk_bounds(full_size, tp_size, tp_rank)[1]
+    unit = full_size // total_units
+    return sum(local_chunk_bounds(unit * b, tp_size, tp_rank)[1] for b in packed_blocks)
+
+  source_outs = tuple(int(v) for v in (layer.get("source_out_features") or ()))
+
+  def _col_local_len(full_out: int) -> int:
+    if source_outs:
+      return sum(_local_len(src_out, use_packed=True) for src_out in source_outs)
+    return _local_len(full_out, use_packed=True)
+
   submodule = module.get_submodule(path) if path else module
-  full_in = int(getattr(submodule, "in_features", 0))
-  full_out = int(getattr(submodule, "out_features", 0))
-  if leaf == "weight":
-    expected = (full_out // tp_size if mode == "col" else full_out,
-                full_in // tp_size if mode == "row" else full_in)
+  if mode == "embedding_colwise":
+    full_rows = int(getattr(submodule, "num_embeddings", 0))
+    full_cols = int(getattr(submodule, "embedding_dim", 0))
+    expected = (full_rows, _local_len(full_cols))
+  elif leaf == "weight":
+    full_in = int(layer.get("full_in_features") or getattr(submodule, "in_features", 0))
+    full_out = int(layer.get("full_out_features") or getattr(submodule, "out_features", 0))
+    expected = (_col_local_len(full_out) if mode == "col" else full_out,
+                _local_len(full_in) if mode == "row" else full_in)
   else:
-    expected = (full_out // tp_size, ) if mode == "col" else (full_out, )
+    full_out = int(layer.get("full_out_features") or getattr(submodule, "out_features", 0))
+    expected = (_col_local_len(full_out), ) if mode == "col" else (full_out, )
   if tuple(tensor.shape) != expected:
     raise ValueError(f"TP shard {name!r} has shape {tuple(tensor.shape)}, but the recorded plan "
-                     f"({mode}-sharded, tp={tp_size}) expects {expected}.")
+                     f"({mode}-sharded, tp={tp_size}, rank={tp_rank}) expects {expected}.")
 
 
-def _assign_state_entries(module: nn.Module,
-                          state: Mapping[str, torch.Tensor],
-                          plan: Mapping[str, Any] | None = None) -> None:
+def _prepare_fused_shells(
+  module: nn.Module,
+  state: Mapping[str, torch.Tensor],
+  plan: Mapping[str, Any],
+) -> None:
+  for fused in plan.get("fused_projections") or ():
+    target_path = str(fused["target_path"])
+    parent_path, _, child_name = target_path.rpartition(".")
+    parent = module.get_submodule(parent_path) if parent_path else module
+    if hasattr(parent, child_name):
+      continue
+    in_features = int(fused.get("full_in_features") or 0)
+    out_features = int(fused.get("full_out_features") or 0)
+    inferred_out = 0
+    has_bias = (f"{target_path}.linear.bias" in state or f"{target_path}.bias" in state)
+    for src_path in fused.get("source_paths") or ():
+      src_parent_path, _, src_attr = str(src_path).rpartition(".")
+      src_parent = module.get_submodule(src_parent_path) if src_parent_path else module
+      src_mod = getattr(src_parent, src_attr, None)
+      if isinstance(src_mod, nn.Linear):
+        in_features = in_features or src_mod.in_features
+        inferred_out += src_mod.out_features
+      if hasattr(src_parent, src_attr):
+        delattr(src_parent, src_attr)
+    out_features = out_features or inferred_out
+    setattr(parent, child_name, nn.Linear(in_features, out_features, bias=has_bias, device="meta"))
+    flag_attr = fused.get("flag_attr")
+    if flag_attr:
+      setattr(parent, str(flag_attr), True)
+
+
+def _assign_state_entries(
+  module: nn.Module,
+  state: Mapping[str, torch.Tensor],
+  plan: Mapping[str, Any] | None = None,
+  tp_rank: int = 0,
+) -> None:
   """Assign saved tensors by name, skipping the shape check of ``load_state_dict``.
 
   Per-rank TP checkpoints hold local shards whose shapes differ from the float shell built from
@@ -514,21 +581,38 @@ def _assign_state_entries(module: nn.Module,
   checked against the recorded plan.
   """
 
+  if plan is not None:
+    _prepare_fused_shells(module, state, plan)
+  tp_paths = (set((plan.get("layers") or {}).keys())
+              | {str(f["target_path"]) for f in (plan.get("fused_projections") or ())}
+              if plan is not None else set())
+
+  normalized_state: dict[str, torch.Tensor] = {}
   for name, tensor in state.items():
+    mapped = name
+    for suffix, flat_leaf in ((".linear.weight", ".weight"), (".linear.bias", ".bias")):
+      if not name.endswith(suffix):
+        continue
+      prefix = name[:-len(suffix)]
+      if prefix in tp_paths and isinstance(module.get_submodule(prefix), nn.Linear):
+        mapped = f"{prefix}{flat_leaf}"
+        break
+    normalized_state[mapped] = tensor
+
+  for name, tensor in normalized_state.items():
     parent_name, _, child_name = name.rpartition(".")
     parent = module.get_submodule(parent_name) if parent_name else module
     tensor = tensor.detach()
     if plan is not None:
-      _check_shard_shape(module, plan, name, tensor)
+      _check_shard_shape(module, plan, name, tensor, tp_rank=tp_rank)
     if child_name in parent._parameters:
-      if not isinstance(tensor, nn.Parameter):
-        tensor = nn.Parameter(tensor, requires_grad=False)
-      parent._parameters[child_name] = tensor
+      parent._parameters[child_name] = (tensor if isinstance(tensor, nn.Parameter) else
+                                        nn.Parameter(tensor, requires_grad=False))
     elif child_name in parent._buffers:
       parent._buffers[child_name] = tensor
     else:
       raise ValueError(f"Checkpoint entry {name!r} does not match a parameter or buffer.")
-  missing = set(module.state_dict()) - set(state)
+  missing = set(module.state_dict()) - set(normalized_state)
   if missing:
     raise ValueError(f"TP shard checkpoint is missing tensors: {sorted(missing)[:8]}")
 
@@ -539,6 +623,7 @@ def _load_torchao_component(
   manifest: Mapping[str, Any],
   device: torch.device,
   assign_local: bool = False,
+  tp_rank: int = 0,
 ) -> nn.Module:
   from importlib.metadata import version
 
@@ -570,7 +655,7 @@ def _load_torchao_component(
     if plan is None:
       raise ValueError("Per-rank TP component manifest has no tp_plan, so its local shard shapes "
                        "cannot be validated. Re-convert the checkpoint.")
-    _assign_state_entries(module, restored, plan)
+    _assign_state_entries(module, restored, plan, tp_rank=tp_rank)
   else:
     module.load_state_dict(restored, assign=True, strict=True)
   module._is_quantized = True
@@ -716,6 +801,7 @@ def load_quantized_component(
   *,
   svdq_overrides: Mapping[str, Any] | None = None,
   assign_local: bool = False,
+  tp_rank: int = 0,
 ) -> nn.Module:
   """Load a quantized component into a float module shell.
 
@@ -743,7 +829,8 @@ def load_quantized_component(
                                      component_dir,
                                      manifest,
                                      device,
-                                     assign_local=assign_local)
+                                     assign_local=assign_local,
+                                     tp_rank=tp_rank)
   elif kind in {"native_fp8", "native_fp4"}:
     module = _load_native_component(module, component_dir, manifest, device)
   elif kind == "svdq":
@@ -1093,6 +1180,7 @@ def load_quantized_pipeline_components(
       component_dir,
       svdq_overrides=svdq_overrides if entry.get("serialization") == "svdq" else None,
       assign_local=sharded,
+      tp_rank=tp_rank if sharded else 0,
     )
   return components
 

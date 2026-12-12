@@ -28,6 +28,7 @@ Usage::
 
 from __future__ import annotations
 
+import sys
 import types
 from typing import Any
 
@@ -35,9 +36,13 @@ from torch import nn
 from torch.nn import functional as F
 
 from ...logger import init_logger
-from .dtensor import SVDQW4A4ShardLinear
 
 logger = init_logger(__name__)
+
+
+def _is_tp_linear(module: object, kind: str = "TensorParallelLinear") -> bool:
+  tp_layers = sys.modules.get("cache_dit.distributed.tp.layers")
+  return tp_layers is not None and isinstance(module, getattr(tp_layers, kind))
 
 _REGISTRY: dict[str, type[BasePass]] = {}
 
@@ -57,6 +62,14 @@ _TARGET_GROUPS = {
   "fused_swiglu_mlp": "swiglu",
   "fused_geglu_mlp": "geglu_mlp",
 }
+
+
+def _is_svdq_w4a4_or_tp(layer: object) -> bool:
+  from .linear import SVDQW4A4Linear
+
+  return isinstance(layer, SVDQW4A4Linear) or (
+    _is_tp_linear(layer) and isinstance(layer.linear, SVDQW4A4Linear)
+  )
 
 
 def _is_gelu_module(module: nn.Module) -> bool:
@@ -195,7 +208,7 @@ def _select_named_gated(parent: nn.Module):
     up = getattr(parent, up_name, None)
     gate = getattr(parent, gate_name, None)
     down = getattr(parent, down_name, None)
-    if not all(isinstance(layer, SVDQW4A4Linear) for layer in (up, gate, down)):
+    if not all(_is_svdq_w4a4_or_tp(layer) for layer in (up, gate, down)):
       continue
     if activation is not None and not _is_silu_activation(activation):
       return None, f"non_silu_activation:{activation_name}"
@@ -217,15 +230,13 @@ def _select_named_gated(parent: nn.Module):
 def _detect_sequential_gelu(parent: nn.Sequential):
   """Detect ``Sequential(Linear, GELU, [Dropout], Linear)``."""
 
-  from .linear import SVDQW4A4Linear
-
   children = list(parent.children())
   if len(children) not in (3, 4):
     return None
   fc1 = children[0]
   act = children[1]
   fc2 = children[-1]
-  if not isinstance(fc1, SVDQW4A4Linear) or not isinstance(fc2, SVDQW4A4Linear):
+  if not _is_svdq_w4a4_or_tp(fc1) or not _is_svdq_w4a4_or_tp(fc2):
     return None
   if not _is_gelu_module(act):
     return None
@@ -245,12 +256,10 @@ def _detect_sequential_gelu(parent: nn.Sequential):
 def _detect_attribute_gelu(parent: nn.Module):
   """Detect an MLP whose fc1/activation/fc2 are direct module attributes."""
 
-  from .linear import SVDQW4A4Linear
-
   for fc1_name, fc2_name in _GELU_CHAIN_ALIASES:
     fc1 = getattr(parent, fc1_name, None)
     fc2 = getattr(parent, fc2_name, None)
-    if not isinstance(fc1, SVDQW4A4Linear) or not isinstance(fc2, SVDQW4A4Linear):
+    if not _is_svdq_w4a4_or_tp(fc1) or not _is_svdq_w4a4_or_tp(fc2):
       continue
     activation_name, activation = _activation_spec(parent)
     if not _is_gelu_module(activation):
@@ -273,9 +282,7 @@ def _gelu_chain_reason(parent: nn.Module, fc1: nn.Module, fc2: nn.Module,
                        activation: nn.Module) -> str | None:
   """Validate a non-gated fused GELU chain independent of its container type."""
 
-  from .dtensor import SVDQW4A4ShardLinear
-
-  if isinstance(fc1, SVDQW4A4ShardLinear) or isinstance(fc2, SVDQW4A4ShardLinear):
+  if _is_tp_linear(fc1) or _is_tp_linear(fc2):
     return "tp_sharded"
   guard = _inference_guard(parent)
   if guard is not None:
@@ -558,8 +565,6 @@ class FusedGeluMlpPass(BasePass):
   name = "fused_gelu_mlp"
 
   def detect(self, module: nn.Module) -> list[dict[str, Any]]:
-    from .linear import SVDQW4A4Linear
-
     targets: list[dict[str, Any]] = []
     for parent_name, parent in module.named_modules():
       if hasattr(parent, _PASS_MARKER):
@@ -575,8 +580,8 @@ class FusedGeluMlpPass(BasePass):
         act_mod = net[0]
         fc1 = getattr(act_mod, "proj", None)
         fc2 = net[2]
-        if (not _is_gelu_module(act_mod) or not isinstance(fc1, SVDQW4A4Linear)
-            or not isinstance(fc2, SVDQW4A4Linear)):
+        if (not _is_gelu_module(act_mod) or not _is_svdq_w4a4_or_tp(fc1)
+            or not _is_svdq_w4a4_or_tp(fc2)):
           continue
         target = {
           "parent": parent,
@@ -762,7 +767,7 @@ class FusedGeluProjPass(BasePass):
       for child_name, child in parent.named_children():
         if isinstance(child, nn.GELU):
           gelu_modules.append(child)
-        if isinstance(child, SVDQW4A4Linear):
+        if _is_svdq_w4a4_or_tp(child):
           svdq_layers.append((child_name, child))
 
       if len(gelu_modules) != 1 or len(svdq_layers) < 2:
@@ -776,10 +781,10 @@ class FusedGeluProjPass(BasePass):
         self._skip(f"fused_gelu_proj:{guard}")
         continue
 
-      if any(isinstance(layer, SVDQW4A4ShardLinear) for _, layer in svdq_layers):
+      if any(_is_tp_linear(layer) for _, layer in svdq_layers):
         self._skip("fused_gelu_proj:tp_sharded")
-        logger.debug("Single-block %s uses TP-sharded SVDQ layers — skipping fused GELU proj.",
-                     parent_name)
+        logger.debug(
+          f"Single-block {parent_name} uses TP-sharded SVDQ layers -- skipping fused GELU proj.")
         continue
 
       # The single-block concat pattern implies
@@ -923,11 +928,11 @@ class FusedSwiGluMlpPass(BasePass):
         self._skip(f"fused_swiglu_mlp:{guard}")
         continue
 
-      # The fused chain bypasses the TP collectives inside SVDQW4A4ShardLinear.forward.
-      if any(isinstance(layer, SVDQW4A4ShardLinear) for layer in (up, gate, down) if layer):
+      # The fused chain bypasses the TP collectives inside TensorParallelLinear.forward.
+      if any(_is_tp_linear(layer) for layer in (up, gate, down) if layer):
         self._skip("fused_swiglu_mlp:tp_sharded")
-        logger.debug("Gated MLP %s uses TP-sharded SVDQ layers — skipping fused SwiGLU.",
-                     parent_name)
+        logger.debug(
+          f"Gated MLP {parent_name} uses TP-sharded SVDQ layers -- skipping fused SwiGLU.")
         continue
 
       geometry = _fused_swiglu_geometry(up, gate, down)
@@ -949,8 +954,6 @@ class FusedSwiGluMlpPass(BasePass):
   @staticmethod
   def _detect_gated_projection(
     parent: nn.Module, ) -> tuple[nn.Module, nn.Module | None, nn.Module] | None:
-    from .linear import SVDQW4A4Linear
-
     if parent.__class__.__name__ != "FeedForward":
       return None
     net = getattr(parent, "net", None)
@@ -965,7 +968,7 @@ class FusedSwiGluMlpPass(BasePass):
       return None
     up = getattr(activation, "proj", None)
     down = net[2]
-    if not isinstance(up, SVDQW4A4Linear) or not isinstance(down, SVDQW4A4Linear):
+    if not _is_svdq_w4a4_or_tp(up) or not _is_svdq_w4a4_or_tp(down):
       return None
     return up, None, down
 
@@ -973,8 +976,6 @@ class FusedSwiGluMlpPass(BasePass):
   def _detect_flux_gated_projection(
     parent: nn.Module, ) -> tuple[nn.Module, None, nn.Module] | None:
     """Detect FLUX.2/3's standalone ``[gate | value]`` SwiGLU feed-forward."""
-
-    from .linear import SVDQW4A4Linear
 
     if parent.__class__.__name__ not in ("Flux2FeedForward", "Flux3FeedForward"):
       return None
@@ -985,7 +986,7 @@ class FusedSwiGluMlpPass(BasePass):
       return None
     up = getattr(parent, "linear_in", None)
     down = getattr(parent, "linear_out", None)
-    if not isinstance(up, SVDQW4A4Linear) or not isinstance(down, SVDQW4A4Linear):
+    if not _is_svdq_w4a4_or_tp(up) or not _is_svdq_w4a4_or_tp(down):
       return None
     if not _is_standalone_mlp(parent, (up, down), activation):
       return None
@@ -1054,8 +1055,6 @@ class FusedGegluMlpPass(FusedSwiGluMlpPass):
   name = "fused_geglu_mlp"
 
   def detect(self, module: nn.Module) -> list[dict[str, Any]]:
-    from .linear import SVDQW4A4Linear
-
     targets: list[dict[str, Any]] = []
     for parent_name, parent in module.named_modules():
       if hasattr(parent, _PASS_MARKER) or parent.__class__.__name__ != "FeedForward":
@@ -1074,14 +1073,14 @@ class FusedGegluMlpPass(FusedSwiGluMlpPass):
       gate_act = "gelu_tanh" if approximate == "tanh" else "gelu"
       up = getattr(activation, "proj", None)
       down = net[2]
-      if not isinstance(up, SVDQW4A4Linear) or not isinstance(down, SVDQW4A4Linear):
+      if not _is_svdq_w4a4_or_tp(up) or not _is_svdq_w4a4_or_tp(down):
         continue
 
       guard = _inference_guard(parent)
       if guard is not None:
         self._skip(f"fused_geglu_mlp:{guard}")
         continue
-      if isinstance(up, SVDQW4A4ShardLinear) or isinstance(down, SVDQW4A4ShardLinear):
+      if _is_tp_linear(up) or _is_tp_linear(down):
         self._skip("fused_geglu_mlp:tp_sharded")
         continue
       geometry = _fused_swiglu_geometry(up, None, down)

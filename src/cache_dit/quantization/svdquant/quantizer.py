@@ -6,13 +6,12 @@ import typing as tp
 import warnings
 
 import torch
+import torch.distributed as dist
 from torch import nn
 import torch.nn.functional as F
 
 from ..config import _SVDQ_PACKED_A4_RANKS
 from ..config import _SVDQ_RUNTIME_KERNELS
-from .dtensor import SVDQShardSpec
-from .dtensor import SVDQW4A4ShardLinear
 from .lowrank import decompose_lowrank_residual
 from .packing import adapt_svdq_module_state_dict
 from .packing import export_raw_svdq_w4a4_state_dict
@@ -970,6 +969,17 @@ def _compute_activation_span(
   return activation_span
 
 
+def _compute_weight_span(
+  weight: torch.Tensor,
+  math_dtype: torch.dtype,
+  colwise_tp_group: dist.ProcessGroup | None = None,
+) -> torch.Tensor:
+  weight_span = weight.to(dtype=math_dtype).abs().amax(dim=0)
+  if colwise_tp_group is not None and dist.is_initialized():
+    dist.all_reduce(weight_span, op=dist.ReduceOp.MAX, group=colwise_tp_group)
+  return weight_span
+
+
 @torch.inference_mode()
 def _resolve_svdq_smooth_scale(
   weight: torch.Tensor,
@@ -982,6 +992,7 @@ def _resolve_svdq_smooth_scale(
   device: torch.device,
   torch_dtype: torch.dtype,
   math_dtype: torch.dtype,
+  colwise_tp_group: dist.ProcessGroup | None = None,
 ) -> torch.Tensor:
   """Resolve the per-input-channel smoothing factor for PTQ or DQ.
 
@@ -1016,7 +1027,7 @@ def _resolve_svdq_smooth_scale(
   if smooth_strategy == "weight":
     if quant_mode != "dq":
       raise ValueError("Weight-only SVDQ smoothing is currently only supported for DQ workflows.")
-    weight_span = weight.to(dtype=math_dtype).abs().amax(dim=0)
+    weight_span = _compute_weight_span(weight, math_dtype, colwise_tp_group)
     return _compute_weight_only_smooth_scale(
       weight_span,
       alpha=alpha,
@@ -1028,7 +1039,7 @@ def _resolve_svdq_smooth_scale(
     if quant_mode != "dq":
       raise ValueError(
         "Weight-inverse SVDQ smoothing is currently only supported for DQ workflows.")
-    weight_span = weight.to(dtype=math_dtype).abs().amax(dim=0)
+    weight_span = _compute_weight_span(weight, math_dtype, colwise_tp_group)
     return _compute_weight_only_smooth_scale(
       weight_span,
       alpha=alpha,
@@ -1048,7 +1059,7 @@ def _resolve_svdq_smooth_scale(
                      f"got shape {tuple(activation_span.shape)} for in_features={in_features}.")
 
   activation_span = activation_span.to(device=device, dtype=math_dtype)
-  weight_span = weight.to(dtype=math_dtype).abs().amax(dim=0)
+  weight_span = _compute_weight_span(weight, math_dtype, colwise_tp_group)
   return compute_smooth_scale(
     activation_span,
     weight_span,
@@ -1091,7 +1102,6 @@ def _quantize_from_smooth_scale(
   smooth_scale: torch.Tensor,
   *,
   smooth_scale_orig: torch.Tensor | None = None,
-  tp_info: SVDQShardSpec | None = None,
   quant_type: str | None = None,
   rank: int = 32,
   precision: str = "int4",
@@ -1117,10 +1127,7 @@ def _quantize_from_smooth_scale(
   math_dtype = _resolve_math_dtype(torch_dtype, calibrate_precision)
   _validate_svdq_runtime_kernel(precision, runtime_kernel)
   _validate_svdq_lora_layout(runtime_kernel, lora_layout)
-  local_weight, resolved_tp_info = SVDQW4A4ShardLinear.resolve_local(linear.weight)
-  if tp_info is None:
-    tp_info = resolved_tp_info
-  weight = local_weight.detach().to(device=device, dtype=torch_dtype)
+  weight = linear.weight.detach().to(device=device, dtype=torch_dtype)
   local_in_features = int(weight.shape[1])
   local_out_features = int(weight.shape[0])
   validate_linear_geometry(
@@ -1141,8 +1148,6 @@ def _quantize_from_smooth_scale(
       "smooth_scale_orig must be a 1D tensor with length equal to linear.in_features, "
       f"got shape {tuple(smooth_scale_orig.shape)} for in_features={linear.in_features}.")
 
-  smooth_scale = SVDQW4A4ShardLinear.slice_input(smooth_scale, tp_info)
-  smooth_scale_orig = SVDQW4A4ShardLinear.slice_input(smooth_scale_orig, tp_info)
   smooth_scale = _repair_invalid_scale(smooth_scale.to(device=device, dtype=torch_dtype))
   smooth_scale_orig = _repair_invalid_scale(smooth_scale_orig.to(device=device, dtype=torch_dtype))
 
@@ -1177,8 +1182,7 @@ def _quantize_from_smooth_scale(
       **scale_kwargs,
     )
 
-  local_bias, _ = SVDQW4A4ShardLinear.resolve_local(linear.bias)
-  bias = None if local_bias is None else local_bias.detach().to(device=device, dtype=torch_dtype)
+  bias = None if linear.bias is None else linear.bias.detach().to(device=device, dtype=torch_dtype)
 
   padded_in = _pad_to_multiple_128(local_in_features)
   padded_out = _pad_to_multiple_128(local_out_features)
@@ -1250,11 +1254,9 @@ def _quantize_from_smooth_scale(
     "torch_dtype": torch_dtype,
     "device": device,
   }
-  if tp_info is None:
-    from .wNa4 import SVDQW4A4Linear
-    quantized = SVDQW4A4Linear(**quantized_kwargs)
-  else:
-    quantized = SVDQW4A4ShardLinear(tp_spec=tp_info, **quantized_kwargs)
+  from .wNa4 import SVDQW4A4Linear
+
+  quantized = SVDQW4A4Linear(**quantized_kwargs)
   incompatible = quantized.load_state_dict(module_state_dict, strict=True)
   del module_state_dict
   if incompatible.missing_keys or incompatible.unexpected_keys:
@@ -1283,6 +1285,7 @@ def _quantize_from_activation_span(
   runtime_kernel: str | None = None,
   lora_layout: str | None = None,
   svd_refine_iters: int = 0,
+  colwise_tp_group: dist.ProcessGroup | None = None,
 ) -> SVDQW4A4Linear | dict[str, torch.Tensor]:
   """Quantize a linear layer from either PTQ activation spans or DQ mode.
 
@@ -1332,16 +1335,13 @@ def _quantize_from_activation_span(
   quant_mode = _resolve_svdq_quant_mode(quant_type)
   calibrate_precision = _normalize_calibrate_precision(calibrate_precision)
   math_dtype = _resolve_math_dtype(torch_dtype, calibrate_precision)
-  local_weight, tp_info = SVDQW4A4ShardLinear.resolve_local(linear.weight)
-  weight = local_weight.detach().to(device=device, dtype=torch_dtype)
+  weight = linear.weight.detach().to(device=device, dtype=torch_dtype)
   validate_linear_geometry(
     int(weight.shape[1]),
     int(weight.shape[0]),
     rank=rank,
     precision=precision,
   )
-  if activation_span is not None:
-    activation_span = SVDQW4A4ShardLinear.slice_input(activation_span, tp_info)
   smooth_scale = _resolve_svdq_smooth_scale(
     weight,
     activation_span,
@@ -1352,6 +1352,7 @@ def _quantize_from_activation_span(
     device=device,
     torch_dtype=torch_dtype,
     math_dtype=math_dtype,
+    colwise_tp_group=colwise_tp_group,
   )
   return _quantize_from_smooth_scale(
     linear,
@@ -1368,7 +1369,6 @@ def _quantize_from_activation_span(
     runtime_kernel=runtime_kernel,
     lora_layout=lora_layout,
     svd_refine_iters=svd_refine_iters,
-    tp_info=tp_info,
   )
 
 

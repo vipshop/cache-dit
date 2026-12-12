@@ -2,6 +2,7 @@
 import torch
 from torch import nn
 
+from ...distributed.parallel.hooks import HookRegistry
 from ...logger import init_logger
 from ...utils import check_quantized
 
@@ -27,6 +28,7 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
     logger.warning("Module %s is already quantized, skipping SVDQ-%s quantization.",
                    module.__class__.__name__, precision.upper())
     return module
+  from ...distributed.tp.layers import TensorParallelLinear
   from .ptq import SVDQPTQContext
   from .ptq import _attach_quantization_metadata
   from .ptq import _build_quant_config_snapshot
@@ -40,6 +42,15 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
   from .ptq import _save_quantized_module
 
   context = SVDQPTQContext.from_config(module, quantize_config)
+  has_tp_candidate = any(
+    isinstance(_get_named_submodule(module, name), TensorParallelLinear)
+    for name in context.candidate_layer_names)
+  if has_tp_candidate and precision not in ("fp8", "w8a8"):
+    raise NotImplementedError(
+      f"SVDQ-{precision.upper()} quantization does not support tensor-parallel layers.")
+  if has_tp_candidate and quantize_config.serialize_to is not None:
+    raise NotImplementedError(
+      f"SVDQ-{precision.upper()} checkpoint serialization does not support TP layers.")
   kwargs = context.svdq_kwargs
   quantize_device = _resolve_svdq_quantize_device(module, kwargs)
   is_dq = quantize_config.is_svdq_dq()
@@ -78,10 +89,11 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
 
       return hook
 
-    handles = [
-      _get_named_submodule(module, name).register_forward_pre_hook(make_hook(name))
-      for name in context.candidate_layer_names
-    ]
+    handles = []
+    for name in context.candidate_layer_names:
+      target = _get_named_submodule(module, name)
+      inner = target.linear if isinstance(target, TensorParallelLinear) else target
+      handles.append(inner.register_forward_pre_hook(make_hook(name)))
     try:
       _call_with_supported_kwargs(quantize_config.calibrate_fn, module=module, model=module)
     finally:
@@ -94,7 +106,9 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
     if not is_dq and captured.get(name) is None:
       context._record_skip(name, "not observed during calibration")
       continue
-    linear = _get_named_submodule(module, name)
+    target = _get_named_submodule(module, name)
+    is_tp = isinstance(target, TensorParallelLinear)
+    linear = target.linear if is_tp else target
     packed = quantize_linear(linear,
                              captured.get(name),
                              rank=context.rank,
@@ -103,9 +117,13 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
                              device=quantize_device,
                              calibrate_precision=calibrate_precision,
                              **format_kwargs)
-    if name == "":
+    if is_tp:
+      target.replace_local_linear(packed)
+    elif name == "":
+      HookRegistry.transfer_hooks(target, packed)
       result = packed
     else:
+      HookRegistry.transfer_hooks(target, packed)
       parent, child = _get_parent_and_child(module, name)
       setattr(parent, child, packed)
     quantized_layer_names.append(name)

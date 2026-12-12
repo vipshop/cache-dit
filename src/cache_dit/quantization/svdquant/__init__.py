@@ -38,7 +38,6 @@ Notes:
     kernel layout, not to define an arbitrary checkpoint packing format.
 """
 
-from .dtensor import SVDQW4A4ShardLinear
 from .fused import fused_gelu_mlp
 from .fused import fused_gelu_proj
 from .fused import fused_swiglu_mlp
@@ -85,7 +84,6 @@ __all__ = [
   "get_pass",
   "register_pass",
   "CalibrationInputs",
-  "SVDQW4A4ShardLinear",
   "SVDQW4A4Linear",
   "compute_smooth_scale",
   "SVDQWNA4Linear",
