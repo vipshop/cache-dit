@@ -1,0 +1,101 @@
+# CPU-only coverage for the caching robustness/stability suites: test_cache_lifecycle,
+# test_cache_boundaries, test_cache_params and test_calibrator_reset. Another caching stability
+# file belongs here too (keep the list above in sync with the steps below); non-caching coverage
+# gets its own workflow. This file is deliberately narrower than cpu-tests.yml: source install
+# instead of a wheel artifact, a hard job timeout, and an offline HF environment.
+# pytest >= 9.1 is required: caplog only captures loggers with propagate=False from 9.1.0 on
+# (pytest#3697), and cache-dit sets propagate=False on every logger.
+# No -x on purpose: each file reports every failure instead of stopping at the first one.
+name: Run Cache Stability Tests
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '.assets/**'
+      - '**.md'
+      - '.gitignore'
+      - '.gitattributes'
+      - 'LICENSE'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '.assets/**'
+      - '**.md'
+      - '.gitignore'
+      - '.gitattributes'
+      - 'LICENSE'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  Cache_Stability_CPU_Tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+    env:
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+    steps:
+      - name: Checkout code (for test files)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+
+      - name: Install dependencies
+        id: install_deps
+        run: |
+          pip install -U pip
+          pip install "pytest>=9.1"
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install packaging wheel ninja cmake setuptools setuptools_scm
+          pip install -e . --no-build-isolation
+
+      - name: Verify cache_dit installation
+        id: verify
+        run: |
+          python -c "import cache_dit; print(f'cache_dit imported successfully, version: {cache_dit.__version__}')"
+
+      - name: Run Cache Lifecycle CPU Tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        run: |
+          cd tests
+          pytest api/test_cache_lifecycle.py -v -s
+
+      - name: Run Cache Boundaries CPU Tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        run: |
+          cd tests
+          pytest api/test_cache_boundaries.py -v -s
+
+      - name: Run Cache Params CPU Tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        run: |
+          cd tests
+          pytest api/test_cache_params.py -v -s
+
+      - name: Run Calibrator Reset CPU Tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        run: |
+          cd tests
+          pytest api/test_calibrator_reset.py -v -s
