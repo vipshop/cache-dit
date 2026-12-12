@@ -508,10 +508,25 @@ class FastH3Transformer3DModel(MiniMaxH3Transformer3DModel):
     """
     if not self.enable_vsa:
       return
+    tp_group = None
+    flags: list[int] = []
     for block in self.transformer_blocks:
-      attn = block.attn
-      weight = getattr(attn, "to_gate_compress", None)
-      attn._vsa_gate_active = weight is not None and bool(torch.count_nonzero(weight.weight).item())
+      proj = getattr(block.attn, "to_gate_compress", None)
+      runtime = getattr(proj, "runtime", None)
+      if tp_group is None and runtime is not None and runtime.tp_size > 1:
+        tp_group = runtime.tp_group
+      inner = getattr(proj, "linear", proj)
+      weight = getattr(inner, "weight", None)
+      is_active = proj is not None and (weight is None or bool(torch.count_nonzero(weight).item()))
+      flags.append(int(is_active))
+    if tp_group is not None and torch.distributed.is_initialized():
+      device = (torch.device("cpu") if torch.distributed.get_backend(tp_group) == "gloo" else
+                next((p.device for p in self.parameters()), torch.device("cpu")))
+      reduced = torch.tensor(flags, dtype=torch.int32, device=device)
+      torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.MAX, group=tp_group)
+      flags = reduced.tolist()
+    for block, is_active in zip(self.transformer_blocks, flags):
+      block.attn._vsa_gate_active = bool(is_active)
     self._vsa_state_resolved = True
     active = sum(1 for block in self.transformer_blocks if block.attn._vsa_gate_active)
     logger.info(f"FastH3 VSA gates: {active}/{len(self.transformer_blocks)} blocks carry a "

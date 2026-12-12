@@ -27,13 +27,13 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from ...attention.backends.register import _AttnBackendRegistry
 from ...logger import init_logger
 from ..config import ParallelismConfig
 from ..parallel import _ContextParallelInput, _ContextParallelModelPlan, _ContextParallelOutput
+from ..tp import parallelize_module
 from ..utils import _DistributedRMSNorm, shard_div_attr
 from .register import (
   ContextParallelismPlanner,
@@ -270,7 +270,7 @@ class MOVATensorParallelismPlanner(TensorParallelismPlanner):
       layer_plans.append(plan)
 
     first = transformer.blocks[0].video_block.self_attn
-    local_rows = first.q.weight.to_local().shape[0]
+    local_rows = first.q.local_out_features
     expected = (transformer.video_dit.config.dim // tp_size)
     if local_rows != expected:
       raise ValueError(

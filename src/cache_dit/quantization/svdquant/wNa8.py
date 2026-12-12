@@ -14,6 +14,8 @@ into the same FP32 accumulator. There is no standalone BF16 GEMM and no second p
 output.
 """
 
+from __future__ import annotations
+
 import functools
 
 import torch
@@ -212,6 +214,45 @@ class SVDQW8A8Linear(nn.Module):
                          bias=self.bias)
     return out[:rows, :self.out_features].reshape(*shape[:-1], self.out_features)
 
+  def tp_overlap_spec(self, collective: str) -> TpOverlapLayerSpec | None:
+    """Return the SM120 overlap spec for ``collective``, rejecting unsupported SP overlap."""
+
+    if not self.qweight.is_cuda:
+      return None
+    if collective in ("reduce_scatter", "all_gather"):
+      raise ValueError(
+        "SVDQ W8A8 with tp_sequence_parallel=True and tp_overlap=True is not yet supported.")
+    from ...distributed.tp.layers import TpOverlapLayerSpec
+
+    return TpOverlapLayerSpec(
+      n_pad=self.quantized_out_features,
+      k_pad=self.quantized_in_features,
+      mode="svdq_w8a8",
+      collective="all_reduce",
+    )
+
+  def forward_overlap_rowwise(
+    self,
+    local_x: torch.Tensor,
+    plan: int,
+    *,
+    geom: object = None,
+  ) -> torch.Tensor:
+    """Evaluate rowwise SVDQ W8A8 GEMM + AllReduce overlap."""
+
+    _ = geom
+
+    rows = local_x.numel() // local_x.shape[-1]
+    if rows == 0:
+      return local_x.new_empty((*local_x.shape[:-1], self.out_features))
+    qact, ascales, lora_act = self._quantize_input(local_x)
+    lora_up = self.proj_up if self.rank else None
+    from ...kernels import overlap as overlap_ops
+
+    out = overlap_ops.overlap_svdq_w8a8_gemm_allreduce(
+      qact, self.qweight, ascales, self.wscales, lora_act, lora_up, plan, rows)
+    return out[:rows, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
+
 
 def _quantize_svdq_w8a8(
   linear: nn.Linear,
@@ -242,8 +283,6 @@ def _quantize_svdq_w8a8(
   """
   if not isinstance(linear, nn.Linear):
     raise TypeError(f"Expected nn.Linear, got {type(linear)}.")
-  if type(linear.weight).__name__ == "DTensor":
-    raise NotImplementedError("SVDQ-FP8 quantization does not support DTensor/TP weights.")
   if linear.weight.dtype == torch.int8:
     raise ValueError(
       "SVDQ-W8A8 does not support INT8; provide BF16 source weights for FP8 quantization.")
@@ -469,8 +508,6 @@ def _quantize_svdq_w4a8(
   """Quantize one BF16 linear into W4A8 using DQ or activation-calibrated PTQ."""
   if not isinstance(linear, nn.Linear):
     raise TypeError(f"Expected nn.Linear, got {type(linear)}.")
-  if type(linear.weight).__name__ == "DTensor":
-    raise NotImplementedError("SVDQ-W4A8 quantization does not support DTensor/TP weights.")
   if linear.weight.dtype != torch.bfloat16:
     raise ValueError(f"SVDQ-W4A8 requires BF16 source weights, got {linear.weight.dtype}.")
   if linear.in_features % 2:
@@ -517,15 +554,14 @@ def _quantize_svdq_w4a8(
 
 def _get_svdq_wNa8_quantizer(precision: str):
   """Return the module-level quantizer for an A8 manifest precision or alias."""
-  from .dtensor import quantize_svdq_w8a8_module
   from .wNaN import _quantize_svdq_wNaN
 
   quantizers = {
     # FP8 is the encoding alias; W8A8 is the weight/activation semantic name.
     "fp8":
-    functools.partial(quantize_svdq_w8a8_module, precision="fp8"),
+    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w8a8, precision="fp8"),
     "w8a8":
-    functools.partial(quantize_svdq_w8a8_module, precision="w8a8"),
+    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w8a8, precision="w8a8"),
     "w4a8":
     functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w4a8, precision="w4a8"),
   }

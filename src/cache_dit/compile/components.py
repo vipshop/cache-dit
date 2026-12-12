@@ -129,6 +129,19 @@ def compile_vae(
     logger.warning("Cannot compile VAE module %s: not a torch.nn.Module.", vae.__class__.__name__)
     return pipe_or_adapter
 
+  vae_tiled_or_sliced = getattr(vae, "use_tiling", False) or getattr(vae, "use_slicing", False)
+  # Tiled/sliced VAEs retain all tile outputs in Python before stitching, causing CUDAGraphTrees
+  # to record a deep per-tile graph tree (60+ tiles on 2K). Compile VAE without CUDA Graphs.
+  if vae_tiled_or_sliced and mode == "max-autotune":
+    mode = "max-autotune-no-cudagraphs"
+  elif vae_tiled_or_sliced and mode == "reduce-overhead":
+    mode = None
+    options = {**(options or {}), "triton.cudagraphs": False}
+  elif vae_tiled_or_sliced and mode is None and (
+      (options or {}).get("triton.cudagraphs")
+      or getattr(torch._inductor.config.triton, "cudagraphs", False)):
+    options = {**(options or {}), "triton.cudagraphs": False}
+
   if hasattr(vae, "encoder"):
     if isinstance(vae.encoder, torch.nn.Module):
       logger.info("Compiling VAE encoder module: %s.encoder ...", vae.__class__.__name__)

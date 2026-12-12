@@ -4,7 +4,7 @@ from typing import Any, Dict, Optional
 
 import torch
 from diffusers import DiffusionPipeline
-from torch._inductor import config as inductor_config
+from torch._inductor import config as inductor_config, list_mode_options
 
 from ..caching import BlockAdapter
 from ..config_specs import resolve_compile_params
@@ -41,9 +41,18 @@ def _compile_options(args) -> Optional[Dict[str, Any]]:
 
 
 def _transformer_compile_options(args) -> Optional[Dict[str, Any]]:
+  disable_graph_partition = (args.cuda_graph and getattr(args, "tp_overlap", False)
+                             and hasattr(inductor_config, "graph_partition"))
+  if args.max_autotune and disable_graph_partition:
+    return {**list_mode_options("max-autotune"), "graph_partition": False}
   if args.max_autotune:
     return None
   options = dict(_compile_options(args) or {})
+  # PyTorch Inductor's graph_partition misclassifies EffectType.ORDERED custom ops (tp_overlap) as
+  # cross-device due to their synthetic CPU effect token, shattering 50 blocks into 401 fragments.
+  # Disabling graph_partition captures the full transformer including overlap ops into one graph.
+  if disable_graph_partition:
+    options["graph_partition"] = False
   # Keep Triton reduction tiling deterministic across repeated-block compiles so
   # live GPU autotune jitter does not perturb FP32 reduction order across denoising
   # steps. Passing it via `options` re-applies it on every frame compile even when
@@ -92,10 +101,9 @@ def _compile_transformer_module(args, pipe, transformer, name):
   # warning is the only hint a user gets for why the compile failed.
   maybe_patch_nucleus_moe_grouped_mm_offsets(transformer)
 
-  if transformer is None or isinstance(
-      transformer,
-      torch._dynamo.OptimizedModule,  # already compiled
-  ):
+  if (transformer is None
+      or isinstance(transformer, torch._dynamo.OptimizedModule)
+      or getattr(transformer, "_compiled_call_impl", None) is not None):
     logger.warning(f"{name} module is already compiled or None, skipping compilation.")
     return transformer
 
@@ -122,13 +130,15 @@ def _compile_transformer_module(args, pipe, transformer, name):
   if args.cuda_graph and use_regional_compile:
     use_regional_compile = False
 
+  compile_options = _transformer_compile_options(args)
+  compile_mode = None if compile_options is not None else _compile_mode(args)
   if use_regional_compile:
     logger.info(f"Compiling repeated blocks in {name}: {transformer_cls_name} ...")
     transformer.compile_repeated_blocks(
       fullgraph=args.compile_full_graph,
-      mode=_compile_mode(args),
+      mode=compile_mode,
       dynamic=_resolve_compile_dynamic(args, pipe),
-      options=_transformer_compile_options(args),
+      options=compile_options,
     )
     setattr(pipe, name, transformer)
     return transformer
@@ -137,12 +147,13 @@ def _compile_transformer_module(args, pipe, transformer, name):
     logger.info(f"Compiling full {name}: {transformer_cls_name} with CUDA Graph enabled ...")
   else:
     logger.info(f"Compiling full {name}: {transformer_cls_name} ...")
-  transformer = torch.compile(
-    transformer,
+  # Compile in place so `inspect.signature(transformer.forward)`, modular pipeline component
+  # identity, and `_compiled_call_impl` (used by `--layerwise-nvtx`) stay intact.
+  transformer.compile(
     fullgraph=args.compile_full_graph,
-    mode=_compile_mode(args),
+    mode=compile_mode,
     dynamic=_resolve_compile_dynamic(args, pipe),
-    options=_transformer_compile_options(args),
+    options=compile_options,
   )
   setattr(pipe, name, transformer)
   return transformer

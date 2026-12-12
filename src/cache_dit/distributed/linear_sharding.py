@@ -4,10 +4,8 @@ from collections.abc import Iterable
 from hashlib import sha256
 
 import torch.distributed as dist
-from torch import Tensor, nn
+from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import DTensor, Replicate, Shard
-from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel
 
 
 def validate_local_weight_shards(
@@ -58,75 +56,7 @@ def _projection_metadata(
     for name, param in linear.named_parameters(recurse=False):
       metadata = (path, name, param.shape, param.dtype)
       if initialize_locally:
-        if type(param) is not nn.Parameter or not param.is_cpu or not param.is_contiguous():
-          raise ValueError(f"{path}.{name} must be a contiguous CPU parameter.")
-        metadata += (param.stride(), param.requires_grad)
+        if type(param) is not nn.Parameter or not param.is_cpu:
+          raise ValueError(f"{path}.{name} must be a CPU parameter.")
+        metadata += (param.requires_grad, )
       yield metadata
-
-
-def local_shard(tensor: Tensor, mesh: DeviceMesh, dim: int) -> Tensor:
-  """Select one chunk using DTensor's chunk sizes, including trailing empty shards.
-
-  :param tensor: Global CPU tensor to slice.
-  :param mesh: One-dimensional mesh whose local rank selects the chunk.
-  :param dim: Dimension to shard.
-  :returns: This rank's contiguous slice of ``tensor``.
-  """
-
-  size = tensor.size(dim)
-  chunk = (size + mesh.size() - 1) // mesh.size()
-  start = min(chunk * mesh.get_local_rank(), size)
-  return tensor.narrow(dim, start, min(chunk, size - start))
-
-
-def local_parameter(
-  param: nn.Parameter,
-  local: Tensor,
-  mesh: DeviceMesh,
-  placement: Shard | Replicate,
-) -> nn.Parameter:
-  """Create a DTensor parameter on the mesh with the original global shape and stride.
-
-  :param param: Original parameter carrying the global metadata and ``requires_grad``.
-  :param local: This rank's already-sliced tensor.
-  :param mesh: Mesh the DTensor is placed on.
-  :param placement: Placement of ``local`` on ``mesh``.
-  :returns: A parameter wrapping the local DTensor.
-  """
-
-  dtensor = DTensor.from_local(
-    local,
-    mesh,
-    (placement, ),
-    run_check=False,
-    shape=param.shape,
-    stride=param.stride(),
-  )
-  return nn.Parameter(dtensor, requires_grad=param.requires_grad)
-
-
-def shard_linear_weights(
-  linear: nn.Linear,
-  mesh: DeviceMesh,
-  style: ColwiseParallel | RowwiseParallel,
-) -> None:
-  """Materialize the placements expected by the native linear TP style.
-
-  The placements mirror `_partition_linear_fn` so the subsequent ``parallelize_module`` call sees
-  matching DTensors and keeps them as-is instead of redistributing the full weight.
-
-  :param linear: Linear layer whose parameters are replaced in place.
-  :param mesh: One-dimensional TP mesh.
-  :param style: Native parallel style driving the placement of each parameter.
-  """
-
-  colwise = isinstance(style, ColwiseParallel)
-  for name, param in linear.named_parameters(recurse=False):
-    local = param.detach()
-    if not colwise and name == "bias":
-      placement = Replicate()
-    else:
-      placement = Shard(0 if colwise else 1)
-      local = local_shard(local, mesh, placement.dim)
-    local = local.contiguous()
-    linear.register_parameter(name, local_parameter(param, local, mesh, placement))

@@ -150,19 +150,19 @@ python3 -m cache_dit.generate minimax_h3 \
 The transformer stays resident minus its AdaLN tables (~38 GiB for MiniMax-H3), so the per-step
 host-to-device traffic drops by that share. Under `--parallel-config tp=2` the tables are already
 sharded across the ranks, so `adaln_host` keeps them resident while `adaln_online` parks them on the
-host (and skips loading `adaln_proj` up front when quantized); when `--parallel-config text=true` is
-also enabled, the parallelized text encoder stays resident on device too instead of falling back to
-whole-module CPU streaming.
-`--compile-config 'transformer'` composes with both `--offload-config adaln_host` and `adaln_online`:
-the per-block host-to-device copy (or plan lookup) runs under `torch.compiler.disable`, so each
-block compiles around that graph break (measured 1.10–1.13× for `adaln_host` instead of the
-1.18–1.59× a resident transformer gets).
-`--compile-config 'transformer,full_graph=true'` and `'transformer,cuda_graph=true'` are rejected
-while the tables are streamed or memoized — `fullgraph` refuses the break by construction, and a
-CUDA graph cannot replay rebound host-mirror pointers or per-step D2H plan keying. A
-transformer-quantized (`--quantize-config` with a transformer key) or tensor-parallel
-(`--parallel-config tp=2`) run keeps the transformer resident (streaming only an unparallelized text
-encoder), so under `adaln_host` all three knobs compose.
+host (and skips loading `adaln_proj` up front when quantized). When `--parallel-config text=true` is
+also enabled, the parallelized text encoder stays resident by default to avoid H2D latency on
+high-VRAM GPUs; pass `--offload-config 'adaln_online,text=true,prefetch_limit=true'` (or
+`'adaln_host,text=true,prefetch_limit=true'`) to stream its pure-local TP weights asynchronously
+through pinned CPU mirrors with bounded lookahead VRAM.
+`--compile-config 'transformer'` composes with both `--offload-config adaln_host` and `adaln_online`.
+Under `adaln_online`, precomputed plans live in fixed-address GPU banks indexed on device with zero
+graph breaks and zero per-step D2H, so `--compile-config 'transformer,full_graph=true'` and
+`'transformer,cuda_graph=true'` compose across single-GPU, quantized, and TP runs.
+Under `adaln_host`, the per-block host-to-device copy runs under `torch.compiler.disable`, so each
+block compiles around that graph break (measured 1.10–1.13× instead of the 1.18–1.59× a resident
+transformer gets), and `'transformer,full_graph=true'` / `'transformer,cuda_graph=true'` are
+rejected unless the transformer stays resident (`--quantize-config` or `--parallel-config tp=N`).
 `--offload-config device_map` is rejected outright.
 
 An unparallelized vision-language conditioner is streamed with one exception: the vision tower stays

@@ -15,29 +15,12 @@ from ...distributed.parallel import (
   UlyssesAttentionHeadChunk,
   USPAttention,
 )
-from ...distributed.quant_utils import normalize_quant_communicate_kwargs
+from ...distributed.parallel.ulysses import _validate_head_chunk_quantized_dtype
 
 logger = init_logger(__name__)
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _CACHE_DIT_ATTN_BACKEND_ENV = "CACHE_DIT_ATTN_BACKEND"
 _CACHE_DIT_ATTN_CHECKS_ENV = "CACHE_DIT_ATTN_CHECKS"
-
-
-def _validate_head_chunk_quantized_dtype(_cp_config: "_ContextParallelConfig",
-                                         query: torch.Tensor) -> None:
-  """Reject non-bf16 Q/K/V when head-chunk quantized communication is configured.
-
-  The FP4/FP6/FP8 communication quantizer only accepts bf16. This runs before the G1 short-circuit
-  so the contract holds whether or not the resolved grouping actually chunks.
-
-  :param _cp_config: Runtime context parallel config.
-  :param query: Query tensor supplying the dtype.
-  :raises ValueError: When quantized communication is configured with a non-bf16 dtype.
-  """
-  quant = normalize_quant_communicate_kwargs(getattr(_cp_config, "quant_communicate_kwargs", {}))
-  if quant.get("bits", 0) in (4, 6, 8) and query.dtype is not torch.bfloat16:
-    raise ValueError("ulysses_head_chunk quantized communication requires bf16 Q/K/V, got "
-                     f"{query.dtype}; the FP4/FP6/FP8 communication quantizer only accepts bf16.")
 
 
 def _head_chunk_groups_are_chunked(_cp_config: "_ContextParallelConfig", forward_op,
@@ -60,10 +43,10 @@ def _head_chunk_groups_are_chunked(_cp_config: "_ContextParallelConfig", forward
     return False
   if requested > 1:
     return True
-  # Auto UAA depends on gathered per-rank sizes. Device-dependent auto grouping also stays here so a
-  # heterogeneous group fails the schedule check instead of sending mismatched collectives.
+  # Auto UAA depends on gathered per-rank sizes, except when post-TP heads do not divide the
+  # Ulysses degree: head-chunk cannot chunk uneven heads, so fall back to standard UAA Ulysses.
   if getattr(_cp_config, "ulysses_anything", False):
-    return True
+    return query.dim() != 4 or query.shape[2] % _cp_config.ulysses_degree == 0
   forward_op_name = getattr(forward_op, "__name__", None) or repr(forward_op)
   if forward_op_name == "_ffpa_attention_forward_op":
     return _cp_config.ulysses_degree == 4

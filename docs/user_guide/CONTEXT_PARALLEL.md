@@ -269,12 +269,12 @@ Constraints, all enforced with a loud error instead of a fallback:
 
 | Item | Supported |
 |---|---|
-| Parallelism | Pure Ulysses with `ulysses_size` 2 or 4; hybrid Ulysses x TP also works, and the head count it splits is then the TP-sharded `H_GLOBAL / tp_size` |
+| Parallelism | Pure Ulysses with `ulysses_size` 2 or 4; hybrid Ulysses x TP (including `tp_sequence_parallel=True`) also works, and the head count it splits is then the TP-sharded `H_GLOBAL / tp_size` |
 | Communication tensors | fp16/bf16 CUDA Q/K/V with identical shapes; `quant_communicate_kwargs` requires bf16 |
 | Validated regular backends | `native` (PyTorch SDPA), `flash` (FA2), `ffpa`, `ffpa_fp8`, `ffpa_fp8_per_block`, `ffpa_fp4`; `flashinfer` FA2 is a separate B1-only opt-in |
-| Heads | `H_GLOBAL % (ulysses_size * head_groups) == 0` (with TP: `(H_GLOBAL / tp_size) % (ulysses_size * head_groups) == 0`), one KV head per query head (dense MHA); `ulysses_anything` does not relax the head divisibility |
-| Attention options | For `G>1`, no `attn_mask`, causal, dropout, `return_lse`, GQA, or CP GQA strategy; the G1 delegation follows standard Ulysses |
-| Mutually exclusive with | `ring_size > 1`, `ulysses_async`; TP alone (no Ulysses) cannot use it |
+| Heads | `(H_GLOBAL / tp_size) % (ulysses_size * head_groups) == 0` for chunked execution, one KV head per query head (dense MHA). With `ulysses_anything=True` and `ulysses_head_chunk_groups in (0, 1)`, uneven post-TP head counts automatically fall back to standard UAA Ulysses; explicit `G > 1` still requires divisibility |
+| Attention options | For `G>1`, no `attn_mask`, causal, dropout, `return_lse`, GQA, or CP GQA strategy; the G1 and uneven-head UAA delegations follow standard Ulysses |
+| Mutually exclusive with | `ring_size > 1`, `ulysses_async` (which is also mutually exclusive with `tp_sequence_parallel=True`); TP alone (no Ulysses) cannot use it |
 
 There is no global sm_120, fixed-head-dim, or `S_LOCAL % 128 == 0` restriction. Each regular backend
 still enforces its own hardware, dtype, head-dim, and sequence constraints. In particular, FA2 keeps
@@ -352,11 +352,13 @@ python3 -m cache_dit.generate flux \
 ```
 
 Additional constraints, on top of the table above: the quantized path requires **bf16** Q/K/V
-(the FP4/FP6/FP8 communication quantizer does not accept fp16), and `ulysses_anything` does not relax
-`H_GLOBAL % (W * G) == 0`. When the split is uneven, the auto group count consumes the average local
-length so every rank resolves the same `G`; the split sizes are gathered once per forward and reused
-by every chunk. The quantized head-chunk path always uses one fused QKV collective per chunk, so
-`CACHE_DIT_DISABLE_ULYSSES_FUSED_QKV` (which only affects standard UAA) does not apply to it.
+(the FP4/FP6/FP8 communication quantizer does not accept fp16). Under `ulysses_anything=True`,
+explicit `G > 1` still requires `(H_GLOBAL / tp_size) % (W * G) == 0`, while auto (`G = 0`) and
+`G = 1` fall back to standard UAA Ulysses when post-TP heads are not divisible by `W`. When the split
+is uneven, the auto group count consumes the average local length so every rank resolves the same `G`;
+the split sizes are gathered once per forward and reused by every chunk. The quantized head-chunk path
+always uses one fused QKV collective per chunk, so `CACHE_DIT_DISABLE_ULYSSES_FUSED_QKV` (which only
+affects standard UAA) does not apply to it.
 
 On PRO 5000 with FLUX.1-dev (1024x1024, 28 steps, FFPA, transformer compile), the two optimizations
 stack almost additively and the combined arm is the fastest measured configuration: CP2

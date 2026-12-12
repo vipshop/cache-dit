@@ -8,8 +8,8 @@ replacement; activations are quantized dynamically on every forward.
 
 The flow is: validate config/device -> select repeated-block regions -> resolve
 each layer's precision mode -> capture optional observer references -> replace
-eligible ``nn.Linear`` modules (via :mod:`fp8.dtensor` for TP-sharded DTensor
-weights) -> attach observers and metadata. Selection honors ``exclude_layers``,
+eligible ``nn.Linear`` modules (including rank-local inner linears inside
+``TensorParallelLinear``) -> attach observers and metadata. Selection honors ``exclude_layers``,
 ``filter_fn`` and the longest matching ``precision_plan`` pattern. Shape
 misalignment is not a skip reason: ``QW8A8Linear`` pads before quantization and
 depads after GEMM. This is an online-only backend, so calibration, serialized
@@ -22,7 +22,6 @@ from torch import nn
 from ...logger import init_logger
 from ..config import QuantizeConfig
 from ..observers import QuantizeObserver
-from .dtensor import quantize_fp8_linear
 from .linear import QW8A8Linear
 
 logger = init_logger(__name__)
@@ -47,37 +46,6 @@ def _mode_supported_reason(linear: nn.Linear, mode: str) -> str | None:
   if weight.dtype != torch.bfloat16:
     return f"weight dtype {weight.dtype} != bfloat16"
   return None
-
-
-def _resolve_layer_mode(full_name: str, base_mode: str,
-                        precision_plan: dict[str, str] | None) -> str:
-  """Resolve the effective granularity for one layer.
-
-  :param full_name: Fully qualified module name.
-  :param base_mode: Config-level granularity.
-  :param precision_plan: Optional per-layer overrides.
-  :returns: Effective granularity.
-  """
-
-  if not precision_plan:
-    return base_mode
-  matches = [(pattern, mode) for pattern, mode in precision_plan.items() if pattern in full_name]
-  if not matches:
-    return base_mode
-  return max(matches, key=lambda item: len(item[0]))[1]
-
-
-def _replace_module(root: nn.Module, local_name: str, replacement: nn.Module) -> None:
-  """Replace a descendant module in place.
-
-  :param root: Region root.
-  :param local_name: Dot-separated descendant name.
-  :param replacement: New module.
-  """
-
-  parent_name, _, child_name = local_name.rpartition(".")
-  parent = root.get_submodule(parent_name) if parent_name else root
-  setattr(parent, child_name, replacement)
 
 
 def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Module:
@@ -136,7 +104,6 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
                        f"only supports {sorted(_FP8_QUANT_TYPES)}.")
   excluded = list(quantize_config.exclude_layers or [])
   filter_fn = quantize_config.filter_fn
-  style_flags = getattr(module, "_tp_layer_style_flags", {})
 
   if quantize_config.regional_quantize and not repeated_blocks:
     logger.warning(
@@ -151,24 +118,30 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   else:
     regions = [("", module)]
 
-  targets: list[tuple[nn.Module, str, str, nn.Linear, str]] = []
+  from ...distributed.tp.layers import TensorParallelLinear
+  from ...distributed.tp.sharding import replace_submodule
+  from ..shard import (
+    iter_quantizable_linears,
+    reject_tp_sp_per_tensor_fp8,
+    resolve_layer_quant_type,
+  )
+
+  targets: list[tuple[nn.Module, str, str, nn.Module, str]] = []
   skipped_layers: dict[str, str] = {}
   seen_linears: set[int] = set()
   num_linear = 0
   for prefix, region in regions:
-    for local_name, child in region.named_modules():
-      if not isinstance(child, nn.Linear) or id(child) in seen_linears:
-        continue
-      seen_linears.add(id(child))
+    for local_name, full_name, child, inner, candidate_names in iter_quantizable_linears(
+        region, prefix, seen_linears):
       num_linear += 1
-      full_name = f"{prefix}.{local_name}" if prefix and local_name else (local_name or prefix)
-      if any(pattern in full_name for pattern in excluded):
+      if any(pattern in name for pattern in excluded for name in candidate_names):
         continue
-      if filter_fn is not None and not filter_fn(child, full_name):
+      if filter_fn is not None and not filter_fn(inner, full_name):
         continue
-      quant_type = _resolve_layer_mode(full_name, quantize_config.quant_type, plan)
+      quant_type = resolve_layer_quant_type(candidate_names, quantize_config.quant_type, plan)
       mode = quant_type.removeprefix("float8_")
-      reason = _mode_supported_reason(child, mode)
+      reject_tp_sp_per_tensor_fp8(child, mode)
+      reason = _mode_supported_reason(inner, mode)
       if reason is not None:
         skipped_layers[full_name] = reason
         logger.warning("[FP8] skipping %s: %s", full_name, reason)
@@ -182,24 +155,14 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
       f"exclude_layers/precision_plan. First skip reasons: {reasons or 'no linear found'}.")
 
   observer = QuantizeObserver(getattr(quantize_config, "observer", None))
-  if quantize_config.fp8_fused_mlp or observer.enabled:
-    from torch.distributed.tensor import DTensor
-
-    if any(
-        isinstance(child.weight, DTensor) and child.weight.device_mesh.size() > 1
-        for _, _, _, child, _ in targets):
-      if quantize_config.fp8_fused_mlp:
-        raise ValueError("fp8_fused_mlp=True is not supported with TP-sharded native FP8 layers: "
-                         "fused MLP passes call quantized GEMMs directly and bypass the per-layer "
-                         "rowwise all-reduce.")
-      raise NotImplementedError("QuantizeObserver is not supported with TP-sharded native FP8 "
-                                "layers.")
-
   observer_refs = observer.capture_references(module)
   quantized_layers: list[str] = []
   for region, local_name, full_name, child, mode in targets:
-    replacement = quantize_fp8_linear(child, mode, style_flags, full_name)
-    _replace_module(region, local_name, replacement)
+    if isinstance(child, TensorParallelLinear):
+      child.replace_local_linear(QW8A8Linear.from_linear(child.linear, mode))
+    else:
+      replacement = QW8A8Linear.from_linear(child, mode)
+      replace_submodule(region, local_name, replacement)
     quantized_layers.append(full_name)
 
   logger.info("[FP8] Quantized %d/%d linear layers with %s (cache_dit backend); "

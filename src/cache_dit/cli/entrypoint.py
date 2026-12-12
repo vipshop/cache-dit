@@ -4,6 +4,7 @@ import argparse
 
 from ..caching.cache_contexts.calibrators import normalize_calibrator_type
 from ..config_specs import parse_compile_params, parse_quantize_params
+from ..distributed.config import validate_tp_compatibility
 from ..launch_config import LaunchConfig, load_launch_config
 from .attention import _apply_attn_params
 from .cache import (
@@ -344,10 +345,17 @@ def maybe_postprocess_args(args: argparse.Namespace) -> argparse.Namespace:
   _resolve_cli_cache_params(args)
   _resolve_cli_parallelism(args)
   _resolve_cli_quantization(args)
-  if (args.tp_overlap and args.quantize
-      and args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit")):
-    raise ValueError(
-      "--parallel-config tp_overlap cannot be combined with bitsandbytes 4-bit quantization.")
+  validate_tp_compatibility(
+    tp_overlap=args.tp_overlap,
+    tp_sequence_parallel=args.tp_sequence_parallel,
+    tp_size=args.parallel_degrees["tp"],
+    ulysses_async=args.ulysses_async,
+    quant_type=args.quantize_type if args.quantize else None,
+    offload_type=args.offload_type,
+  )
+  if args.ulysses_head_chunk and args.ulysses_head_chunk_groups != 1 and args.cuda_graph:
+    raise ValueError("ulysses_head_chunk=True does not support cuda_graph=True unless "
+                     "ulysses_head_chunk_groups=1.")
   _resolve_cli_extra(args)
   _apply_attn_params(args)
 

@@ -247,9 +247,14 @@ def test_adaln_residency_respects_parallelized_text_encoder(
   assert moved_to == ([device] if parallel_text_encoder else [])
 
 
-@pytest.mark.parametrize("overrides", [{"quantize": True}, {"parallel_type": "tp"}])
-def test_adaln_online_skips_adaln_proj_and_uses_module_to(monkeypatch, overrides):
-  """Quantized and TP `adaln_online` skip `adaln_proj` and move sibling subtrees via `.to()`."""
+@pytest.mark.parametrize("overrides", [
+  {"quantize": False, "parallel_type": ""},
+  {"quantize": True, "parallel_type": ""},
+  {"quantize": False, "parallel_type": "tp"},
+])
+@pytest.mark.parametrize("flag", ["cuda_graph", "compile_full_graph"])
+def test_adaln_online_skips_adaln_proj_and_allows_compile_graphs(monkeypatch, overrides, flag):
+  """`adaln_online` moves sibling subtrees via `.to()`, skips `adaln_proj`, and permits graphs."""
   from cache_dit.offload import adaln_plan
 
   transformer = _TinyAdalnTransformer()
@@ -265,8 +270,8 @@ def test_adaln_online_skips_adaln_proj_and_uses_module_to(monkeypatch, overrides
   monkeypatch.setattr(offload_components, "get_rank_device", lambda: (0, torch.device("cpu")))
   monkeypatch.setattr(adaln_plan, "install_adaln_plan_cache", lambda *a, **k: (1, 1))
 
-  assert offload_components.maybe_adaln_host_residency(
-    _offload_args(adaln_online=True, **overrides), pipe)
+  args = _offload_args(adaln_online=True, compile=True, **{flag: True, **overrides})
+  assert offload_components.maybe_adaln_host_residency(args, pipe) is True
   assert calls == ["time_embedder"]
 
 
@@ -290,3 +295,107 @@ def test_move_to_device_without_adaln_preserves_torchao_quantized_weights():
   assert type(module.proj.weight.data).__module__.startswith("torchao")
   with torch.no_grad():
     assert module.proj(torch.randn(4, 64, device="cuda:0", dtype=torch.bfloat16)).shape == (4, 64)
+
+
+def test_adaln_online_text_flag_streams_parallelized_tp_text_encoder(monkeypatch):
+  """`adaln_online,text=true` streams TP text encoders while blocking SP/overlap transformers."""
+  from cache_dit.cli.offload import _resolve_cli_offload, parse_offload_params
+  from cache_dit.distributed.config import ParallelismConfig
+  from cache_dit.distributed.tp import (
+    ActivationLayout,
+    ColumnParallelLinear,
+    LinearShardSpec,
+    SequenceGatherSpec,
+    TPGroupRuntime,
+  )
+  from cache_dit.distributed.tp.sequence_parallel import (
+    install_sequence_parallel_hooks,
+    remove_sequence_parallel_hooks,
+  )
+  from cache_dit.offload.layerwise import _supports_tensor_state_mirror
+
+  class _StubGroup:
+    group_name = "tp_te_test"
+
+  monkeypatch.setattr(torch.distributed, "get_world_size", lambda _g=None: 1)
+  monkeypatch.setattr(torch.distributed, "get_rank", lambda _g=None: 0)
+
+  cli_true = argparse.Namespace(offload_params=parse_offload_params("adaln_online,text=true"))
+  _resolve_cli_offload(cli_true)
+  assert cli_true.offload_text_encoder is True
+  assert _ray_adaln_kwargs(cli_true)["offload_text_encoder"] is True
+
+  cli_false = argparse.Namespace(offload_params=parse_offload_params("adaln_online,text=false"))
+  _resolve_cli_offload(cli_false)
+  assert cli_false.offload_text_encoder is False
+
+  runtime = TPGroupRuntime(_StubGroup())
+  shared_par_cfg = ParallelismConfig(tp_size=2, tp_overlap=True, tp_sequence_parallel=True)
+  text_encoder = torch.nn.Sequential(
+    ColumnParallelLinear(
+      torch.nn.Linear(4, 4, bias=False),
+      runtime,
+      LinearShardSpec(mode="colwise"),
+      ActivationLayout("replicate", "replicate"),
+    ))
+  text_encoder._is_parallelized = True
+  text_encoder._parallelism_config = shared_par_cfg
+  text_encoder._parallelized_component = "text_encoder"
+
+  transformer = _TinyAdalnTransformer()
+  transformer._is_parallelized = True
+  transformer._parallelism_config = shared_par_cfg
+  pipe = _fake_modular_pipeline({"transformer": transformer, "text_encoder": text_encoder})
+  pipe._internal_dict = argparse.Namespace(sample_sigmas=[1.0, 0.5, 0.0])
+
+  monkeypatch.setattr(offload_components, "get_rank_device", lambda: (0, torch.device("cpu")))
+  args = _offload_args(adaln_online=True, offload_text_encoder=True, parallel_type="tp")
+  assert offload_components.maybe_adaln_host_residency(args, pipe) is True
+
+  handles = get_layerwise_offload_handles(text_encoder)
+  assert len(handles) == 1
+  assert _supports_tensor_state_mirror(text_encoder[0].linear) is True
+  assert all(len(target.tensor_states) > 0 for target in handles[0].targets)
+  fired: list[bool] = []
+  text_encoder[0].linear.register_forward_pre_hook(lambda _m, _a: fired.append(True))
+  assert text_encoder(torch.randn(1, 4)).shape == (1, 4)
+  assert fired == [True]
+  remove_layerwise_offload(text_encoder)
+
+  # A transformer carrying tp_overlap or TP-SP hooks is rejected by layerwise/sequential offload.
+  with pytest.raises(ValueError, match="tp_overlap"):
+    layerwise_offload(transformer, onload_device="cpu")
+
+  sp_mod = torch.nn.Module()
+  sp_mod.fc = torch.nn.Linear(4, 4)
+  sp_mod._is_parallelized = True
+  sp_mod._parallelism_config = shared_par_cfg
+  sp_mod._cache_dit_tp_runtime = runtime
+  install_sequence_parallel_hooks(sp_mod, {"fc": SequenceGatherSpec()}, runtime)
+  with pytest.raises(ValueError, match="offload type 'layerwise'"):
+    layerwise_offload(sp_mod, onload_device="cpu")
+  with pytest.raises(ValueError, match="offload type 'sequential_cpu_offload'"):
+    offload_components.maybe_cpu_offload(
+      _offload_args(sequential_cpu_offload=True),
+      _fake_modular_pipeline({"transformer": sp_mod}),
+    )
+
+  # Removing parallel stats clears metadata while preserving structural SP hooks; explicit
+  # remove_sequence_parallel_hooks detaches SP hooks on an OptimizedModule cleanly.
+  from cache_dit.distributed.dispatch import remove_parallelism_stats
+
+  compiled_sp = torch.compile(sp_mod, backend="eager")
+  remove_parallelism_stats(compiled_sp)
+  assert not hasattr(sp_mod, "_is_parallelized") and hasattr(sp_mod, "_cache_dit_tp_sp_hooks")
+  assert hasattr(sp_mod, "_cache_dit_tp_runtime")
+  remove_sequence_parallel_hooks(compiled_sp)
+  assert not hasattr(sp_mod, "_cache_dit_tp_sp_hooks")
+  assert not hasattr(sp_mod, "_cache_dit_hook") and not hasattr(sp_mod.fc, "_cache_dit_hook")
+
+  # Removing SP hooks installed directly on an already-compiled OptimizedModule restores forward.
+  compiled_first = torch.compile(torch.nn.Linear(4, 4), backend="eager")
+  install_sequence_parallel_hooks(compiled_first, {"": SequenceGatherSpec()}, runtime)
+  remove_sequence_parallel_hooks(compiled_first)
+  assert "_cache_dit_tp_sp_hooks" not in compiled_first.__dict__
+  assert "_cache_dit_hook" not in compiled_first.__dict__
+  assert compiled_first(torch.randn(1, 2, 4)).shape == (1, 2, 4)

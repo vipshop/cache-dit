@@ -1255,6 +1255,38 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
   pipe_worker.shutdown()
   assert order == ["release", "destroy"]
 
+  # DiTTransformerWorker.load_transformer defers `.to(device)` only for TP, not pure CP.
+  class _TrackMod(torch.nn.Module):
+
+    def __init__(self, log: list[str]) -> None:
+      super().__init__()
+      self._log = log
+      self.p = torch.nn.Parameter(torch.zeros(2, 2))
+
+    def to(self, *args, **kwargs):
+      self._log.append(f"to:{args[0]}")
+      self.p = torch.nn.Parameter(self.p.to(args[0]), requires_grad=False)
+      return self
+
+  for par_cfg, expected_order in (
+      (ParallelismConfig(tp_size=2), ["enable_cache:cpu", "to:meta"]),
+      (ParallelismConfig(ulysses_size=2), ["to:meta", "enable_cache:meta"]),
+  ):
+    worker = object.__new__(ray_worker.DiTTransformerWorker)
+    worker.device = torch.device("meta")
+    worker.parallelism_config = par_cfg
+    worker.cache_context_kwargs = None
+    worker.quantize_config = None
+    worker.device_info = lambda: {}
+    log: list[str] = []
+    monkeypatch.setattr(
+      "cache_dit.caching.cache_interface._enable_cache_impl",
+      lambda mod, _log=log, **_kw: _log.append(f"enable_cache:{mod.p.device.type}") or mod,
+    )
+    monkeypatch.setattr(ray_worker, "_maybe_compile_transformer", lambda m, _c: m)
+    worker.load_transformer(_TrackMod(log))
+    assert log == expected_order
+
 
 class _ToyTpOverlapTransformer(ModelMixin):
   """Minimal ModelMixin transformer with a colwise->rowwise TP pair for Ray overlap tests."""
@@ -1269,7 +1301,9 @@ class _ToyTpOverlapTransformer(ModelMixin):
 
 
 def _make_ray_tp_overlap_pipe() -> ToyPipeline:
-  from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+  from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel
+
+  from cache_dit.distributed.tp import parallelize_module
   from cache_dit.distributed.transformers.register import (
     TensorParallelismPlanner,
     TensorParallelismPlannerRegister,

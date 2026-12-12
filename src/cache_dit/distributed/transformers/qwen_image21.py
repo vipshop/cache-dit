@@ -14,7 +14,6 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from .register import (
@@ -26,6 +25,7 @@ from .register import (
 from ..config import ParallelismConfig
 from ..communicate.head_chunk import _All2AllHeadChunkComm
 from ..communicate.primitives import _ensure_ordered_collective_effects
+from ..tp import parallelize_module
 from ...attention import _dispatch_attention_fn
 from ...logger import init_logger
 

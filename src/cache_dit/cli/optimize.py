@@ -1,5 +1,7 @@
 """Top-level optimization pipeline: cache + parallelism, quantization, compile and offload."""
 
+from contextlib import nullcontext
+
 import torch.distributed as dist
 
 from ..attention import set_attn_backend
@@ -33,6 +35,7 @@ from .quantize import (
   build_quantize_config,
   maybe_quantize_text_encoder,
   maybe_quantize_transformer,
+  prepare_cli_transformer_quantize_config,
 )
 
 logger = init_logger(__name__)
@@ -200,6 +203,7 @@ _ADALN_RAY_ARG_NAMES = (
   "cuda_graph",
   "compile_full_graph",
   "compile",
+  "offload_text_encoder",
   "layerwise_async_transfer",
   "layerwise_text_async_transfer",
   "layerwise_transfer_buckets",
@@ -255,6 +259,7 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     ring_size=sizes[1],
     tp_size=sizes[2],
     tp_overlap=getattr(args, "tp_overlap", False),
+    tp_sequence_parallel=getattr(args, "tp_sequence_parallel", False),
     backend=ParallelismBackend.AUTO,
     attention_backend=args.attn or "native",
     extra_parallel_modules=_extra_parallel_module_names(
@@ -319,81 +324,52 @@ def maybe_apply_optimization(
   quantize_config = None
   default_num_inference_steps = kwargs.pop("default_num_inference_steps", None)
   if args.cache or args.parallel_type is not None:
+    # Construct acceleration configs from the unified CLI/launch arguments.
+    cache_config = kwargs.pop("cache_config", None)
+    parallelism_config = kwargs.pop("parallelism_config", None)
+    quantize_config = prepare_cli_transformer_quantize_config(args, pipe_or_adapter)
 
-    if args.cache or args.parallel_type is not None:
-      # Construct acceleration configs from the unified CLI/launch arguments.
-      cache_config = kwargs.pop("cache_config", None)
-      parallelism_config = kwargs.pop("parallelism_config", None)
+    extra_parallel_modules = prepare_extra_parallel_modules(
+      args,
+      pipe_or_adapter,
+      custom_extra_modules=kwargs.get("extra_parallel_modules", None),
+    )
 
-      extra_parallel_modules = prepare_extra_parallel_modules(
-        args,
-        pipe_or_adapter,
-        custom_extra_modules=kwargs.get("extra_parallel_modules", None),
-      )
+    def _prepare_distributed_size():
+      if args.parallel_type is not None:
+        world_size = dist.get_world_size() if dist.is_initialized() else 1
+        degrees = args.parallel_degrees
+        product = degrees["ulysses"] * degrees["ring"] * degrees["tp"]
+        assert product == world_size, (
+          f"--parallel-config degrees (ulysses={degrees['ulysses']},ring={degrees['ring']},"
+          f"tp={degrees['tp']}) multiply to {product}, which must equal the world size "
+          f"{world_size}.")
+        # Inactive axes stay None so the pipeline does not build 1-rank groups for them.
+        return tuple(degrees[axis] if axis in args.parallel_axes else None
+                     for axis in ("ulysses", "ring", "tp"))
+      return None, None, None
 
-      # Caching and Parallelism
-      if args.steps_mask and args.mask_policy is not None:
-        logger.info(f"Using steps computation mask with policy: {args.mask_policy} for caching.")
-        num_inference_steps = _steps_mask_total(args, cache_config, default_num_inference_steps)
-        steps_computation_mask = steps_mask(
-          total_steps=num_inference_steps,
-          mask_policy=args.mask_policy,
-        )
-      else:
-        steps_computation_mask = None
+    ulysses_size, ring_size, tp_size = _prepare_distributed_size()
+    resolved_cache_config = _build_dbcache_config(
+      args, cache_config, default_num_inference_steps, **kwargs)
+    offload_defers_tp = bool(
+      (parallelism_config is not None or args.parallel_type is not None) and (
+        getattr(args, "adaln_online", False)
+        or getattr(args, "adaln_host_residency", False)
+        or getattr(args, "module_layerwise_cpu_offload", False)
+        or getattr(args, "cpu_offload", False)
+        or getattr(args, "sequential_cpu_offload", False)
+      ))
+    if offload_defers_tp:
+      from ..distributed.tp.sharding import defer_tp_device_move
+      device_cm = defer_tp_device_move(True)
+    else:
+      device_cm = nullcontext()
 
-      def _prepare_distributed_size():
-        if args.parallel_type is not None:
-          world_size = dist.get_world_size() if dist.is_initialized() else 1
-          degrees = args.parallel_degrees
-          product = degrees["ulysses"] * degrees["ring"] * degrees["tp"]
-          assert product == world_size, (
-            f"--parallel-config degrees (ulysses={degrees['ulysses']},ring={degrees['ring']},"
-            f"tp={degrees['tp']}) multiply to {product}, which must equal the world size "
-            f"{world_size}.")
-          # Inactive axes stay None so the pipeline does not build 1-rank groups for them.
-          return tuple(degrees[axis] if axis in args.parallel_axes else None
-                       for axis in ("ulysses", "ring", "tp"))
-        return None, None, None
-
-      ulysses_size, ring_size, tp_size = _prepare_distributed_size()
-
-      if cache_config is not None and args.seacache:
-        cache_config.update(
-          enable_seacache=True,
-          seacache_mode=args.seacache_mode,
-          seacache_feature_shape=args.seacache_feature_shape,
-          seacache_power_exp=args.seacache_power_exp,
-        )
-        if args.softcache:
-          cache_config.update(
-            enable_softcache=True,
-            softcache_tau=args.softcache_tau,
-            softcache_jf_max=args.softcache_jf_max,
-          )
-
+    with device_cm:
       enable_cache(
         pipe_or_adapter,
-        cache_config=(DBCacheConfig(
-          Fn_compute_blocks=args.Fn_compute_blocks,
-          Bn_compute_blocks=args.Bn_compute_blocks,
-          max_warmup_steps=args.max_warmup_steps,
-          warmup_interval=args.warmup_interval,
-          max_cached_steps=args.max_cached_steps,
-          max_continuous_cached_steps=args.max_continuous_cached_steps,
-          residual_diff_threshold=args.residual_diff_threshold,
-          enable_separate_cfg=kwargs.get("enable_separate_cfg", None),
-          steps_computation_mask=steps_computation_mask,
-          force_refresh_step_hint=kwargs.get("force_refresh_step_hint", None),
-          force_refresh_step_policy=kwargs.get("force_refresh_step_policy", "once"),
-          enable_seacache=args.seacache,
-          seacache_mode=args.seacache_mode,
-          seacache_feature_shape=args.seacache_feature_shape,
-          seacache_power_exp=args.seacache_power_exp,
-          enable_softcache=args.softcache,
-          softcache_tau=args.softcache_tau,
-          softcache_jf_max=args.softcache_jf_max,
-        ) if cache_config is None and args.cache else cache_config),
+        cache_config=resolved_cache_config,
         calibrator_config=build_calibrator_config(args),
         params_modifiers=kwargs.get("params_modifiers", None),
         parallelism_config=(ParallelismConfig(
@@ -402,6 +378,7 @@ def maybe_apply_optimization(
           tp_size=tp_size,
           local_weight_shards=args.local_weight_shards,
           tp_overlap=args.tp_overlap,
+          tp_sequence_parallel=getattr(args, "tp_sequence_parallel", False),
           backend=ParallelismBackend.AUTO,
           attention_backend=("native" if not args.attn else args.attn),
           extra_parallel_modules=extra_parallel_modules,
@@ -413,9 +390,9 @@ def maybe_apply_optimization(
           ring_rotate_method=args.ring_rotate_method,
           ring_convert_to_fp32=not args.ring_no_convert_to_fp32,
         ) if parallelism_config is None and args.parallel_type is not None else parallelism_config),
+        quantize_config=quantize_config,
         # Allow attention backend for non-parallelism case
-        attention_backend=(("native" if not args.attn else args.attn)
-                           if args.parallel_type is None else None),
+        attention_backend=(None if args.parallel_type is not None else (args.attn or "native")),
         auto=getattr(args, "auto", False),
         probe_fake=getattr(args, "probe_fake", True),
         stacks_policy=getattr(args, "stacks_policy", "longest"),
@@ -426,14 +403,11 @@ def maybe_apply_optimization(
       logger.info(f"Applying custom attention backend: {args.attn} ...")
       set_attn_backend(pipe_or_adapter, attention_backend=args.attn)
 
-  # Quantization
-  # WARN: Must apply quantization after tensor parallelism is applied.
-  # torchao is compatible with tensor parallelism but requires to be
-  # applied after TP.
-  # Avoid quantization if quant_config is already applied via config file.
+  # Quantization: transformer quantization already ran inside enable_cache() when quantize_config
+  # was prepared above (so TP -> Quantize -> enable_tp_overlap opens one IPC session).
   if quantize_config is None:
     maybe_quantize_transformer(args, pipe_or_adapter)
-    maybe_quantize_text_encoder(args, pipe_or_adapter)
+  maybe_quantize_text_encoder(args, pipe_or_adapter)
 
   # VAE Tiling or Slicing
   maybe_vae_tiling_or_slicing(args, pipe_or_adapter)

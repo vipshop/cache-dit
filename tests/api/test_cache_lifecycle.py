@@ -1468,3 +1468,46 @@ def test_disable_through_the_pipeline_releases_a_nested_transformer():
   _run(pipe, steps=2)
   assert _cached_steps(inner) == [1]
   cache_dit.disable_cache(pipe)
+
+
+def test_deferred_auto_sibling_unlinks_released_pipeline_and_preserves_call_attrs():
+  """Releasing a sibling wrapped by a deferred auto pipeline must allow GC and keep user attrs."""
+  import gc
+  import weakref
+
+  pipe_cls = _pipeline_cls(_RampPipeline)
+  pipe_cls.__call__.user_marker = "keep_me"
+  p1 = _small_pipe(pipe_cls)
+  p_auto = _small_pipe(pipe_cls)
+  cfg = _config(Fn_compute_blocks=1, max_warmup_steps=0, residual_diff_threshold=1.0)
+
+  cache_dit.enable_cache(_adapter(p1), cache_config=cfg)
+  assert getattr(pipe_cls.__call__, "user_marker", None) == "keep_me"
+  cache_dit.enable_cache(p_auto, cache_config=cfg, auto=True)
+  assert getattr(pipe_cls.__call__, "user_marker", None) == "keep_me"
+
+  ref_p1 = weakref.ref(p1)
+  cache_dit.disable_cache(p1)
+  del p1
+  gc.collect()
+  assert ref_p1() is None
+
+  _run(p_auto, steps=2)
+  cache_dit.disable_cache(p_auto)
+  assert getattr(pipe_cls.__call__, "user_marker", None) == "keep_me"
+
+
+def test_import_cache_dit_does_not_eagerly_load_tp_or_overlap():
+  """Plain `import cache_dit` must stay lightweight and avoid loading TP or overlap custom ops."""
+  import subprocess
+  import sys
+
+  code = (
+    "import sys, cache_dit, torch\n"
+    "leaked = [m for m in sys.modules if 'distributed.tp' in m or 'kernels.overlap' in m]\n"
+    "assert not leaked, leaked\n"
+    "ops = [n for n in dir(torch.ops.cache_dit_cuda_ops) if 'overlap' in n]\n"
+    "assert not ops, ops\n"
+  )
+  proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+  assert proc.returncode == 0, proc.stdout + proc.stderr

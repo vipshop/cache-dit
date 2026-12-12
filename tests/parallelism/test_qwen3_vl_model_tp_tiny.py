@@ -122,9 +122,11 @@ def _rel_l2(got: torch.Tensor, ref: torch.Tensor) -> float:
   return ((got - ref).norm() / ref.norm().clamp_min(1e-12)).item()
 
 
-def _local_shape(param: torch.Tensor) -> tuple:
-  # A sharded parameter is a DTensor: `.shape` stays global, `.to_local()` is the rank's shard.
-  return tuple(param.to_local().shape) if hasattr(param, "to_local") else tuple(param.shape)
+def _local_shape(module: torch.nn.Module) -> tuple:
+  from cache_dit.distributed.tp import TensorParallelLinear
+
+  weight = module.linear.weight if isinstance(module, TensorParallelLinear) else module.weight
+  return tuple(weight.shape)
 
 
 def _check_planner_contract(rank: int, world: int, device: str) -> None:
@@ -169,25 +171,26 @@ def _check_planner_contract(rank: int, world: int, device: str) -> None:
     got = {name: style.__class__.__name__ for name, style in layer_plan.items()}
     assert got == expected, f"unexpected layer plan: {got}"
 
-  # Every layer, not just the first one, must actually hold sharded weights.
+  # Every layer, not just the first one, must actually hold pure-local sharded weights.
+  from cache_dit.distributed.tp import ColumnParallelLinear
+
   q_local = (_HEADS * _HEAD_DIM // world, _TEXT_HIDDEN_SIZE)
   kv_local = (_KV_HEADS * _HEAD_DIM // world, _TEXT_HIDDEN_SIZE)
   down_local = (_TEXT_HIDDEN_SIZE, _INTERMEDIATE // world)
   for index, block in enumerate(language_model.layers):
-    assert _local_shape(block.self_attn.q_proj.weight) == q_local, f"layer {index} q_proj"
-    assert _local_shape(block.self_attn.k_proj.weight) == kv_local, f"layer {index} k_proj"
-    assert _local_shape(block.self_attn.v_proj.weight) == kv_local, f"layer {index} v_proj"
-    assert _local_shape(block.self_attn.o_proj.weight) == (_TEXT_HIDDEN_SIZE, _HEADS * _HEAD_DIM //
-                                                           world), f"layer {index} o_proj"
-    assert _local_shape(
-      block.mlp.gate_proj.weight) == (_INTERMEDIATE // world,
-                                      _TEXT_HIDDEN_SIZE), f"layer {index} gate_proj"
-    assert _local_shape(block.mlp.down_proj.weight) == down_local, f"layer {index} down_proj"
-    # `.shape` of a DTensor stays global, so the shard above is not a re-shaped copy.
-    assert tuple(block.self_attn.q_proj.weight.shape) == (
+    assert _local_shape(block.self_attn.q_proj) == q_local, f"layer {index} q_proj"
+    assert _local_shape(block.self_attn.k_proj) == kv_local, f"layer {index} k_proj"
+    assert _local_shape(block.self_attn.v_proj) == kv_local, f"layer {index} v_proj"
+    assert _local_shape(block.self_attn.o_proj) == (_TEXT_HIDDEN_SIZE, _HEADS * _HEAD_DIM //
+                                                    world), f"layer {index} o_proj"
+    assert _local_shape(block.mlp.gate_proj) == (_INTERMEDIATE // world,
+                                                 _TEXT_HIDDEN_SIZE), f"layer {index} gate_proj"
+    assert _local_shape(block.mlp.down_proj) == down_local, f"layer {index} down_proj"
+    assert isinstance(block.self_attn.q_proj, ColumnParallelLinear), f"layer {index} q_proj"
+    assert (block.self_attn.q_proj.out_features, block.self_attn.q_proj.in_features) == (
       _HEADS * _HEAD_DIM, _TEXT_HIDDEN_SIZE), f"layer {index} q_proj global shape"
   # The embedding stays replicated: vocabulary sharding would need a gather before the taps.
-  assert not hasattr(language_model.embed_tokens.weight, "to_local")
+  assert type(language_model.embed_tokens.weight) is torch.nn.Parameter
 
   if rank == 0:
     print(f"[qwen3vl-te-tp] planner={planner_cls.__name__} layer_plans={len(layer_plans)} "
@@ -228,17 +231,21 @@ def _run_rank(rank: int, world: int, dtype_name: str) -> None:
     assert getattr(
       parallelized, "_is_parallelized",
       False) is True, ("_is_parallelized was not set, so the flag lives on a different object")
-    # `record_plans` runs on whatever the planner returns: if the plan had been recorded on the
-    # nested text stack these attributes would be missing from the wrapper.
-    assert set(parallelized._colwise_layers) == {
+    from cache_dit.distributed.tp.layers import ColumnParallelLinear, RowParallelLinear
+
+    layer0 = parallelized.language_model.layers[0]
+    col_layers = {
+      name for name, m in layer0.named_modules() if isinstance(m, ColumnParallelLinear)
+    }
+    row_layers = {name for name, m in layer0.named_modules() if isinstance(m, RowParallelLinear)}
+    assert col_layers == {
       "self_attn.q_proj",
       "self_attn.k_proj",
       "self_attn.v_proj",
       "mlp.gate_proj",
       "mlp.up_proj",
-    }, parallelized._colwise_layers
-    assert set(parallelized._rowwise_layers) == {"self_attn.o_proj",
-                                                 "mlp.down_proj"}, parallelized._rowwise_layers
+    }, col_layers
+    assert row_layers == {"self_attn.o_proj", "mlp.down_proj"}, row_layers
 
     got = [_tapped_hidden_states(parallelized, inputs), _last_hidden_state(parallelized, inputs)]
 

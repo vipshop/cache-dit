@@ -67,8 +67,8 @@ class NVFP4Linear(nn.Module):
   ``from_linear`` quantizes the BF16 weight once and stores three derived,
   non-persistent buffers: packed E2M1 ``qweight[N,K/2]``, canonical UE4M3
   ``wscales``, and per-output-channel FP32 ``wglobal_scales[N]``. Bias remains
-  BF16. No serialized FP4 checkpoint, calibration data, TP/DTensor weight, or
-  persistent FP4 state is supported.
+  BF16. Calibration data, DTensor weights, and persistent FP4 state are not
+  supported; TP layers quantize their plain local linear shards directly.
 
   Every forward flattens arbitrary leading dimensions to ``[M,K]``, dynamically
   quantizes the activation into ``qx/sx/gx``, and evaluates::

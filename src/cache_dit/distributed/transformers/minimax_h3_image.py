@@ -19,11 +19,7 @@ six per-step heads, and TP reuses the video block plan verbatim (same attention,
 FFN, same `adaln_proj` / `norm_out` modulation tables).
 """
 
-from typing import Dict, List, Tuple
-
 import torch
-from torch.distributed import DeviceMesh
-from torch.distributed.tensor.parallel import ParallelStyle
 
 from ...logger import init_logger
 from ..config import ParallelismConfig
@@ -132,41 +128,8 @@ class MiniMaxH3ImageContextParallelismPlanner(ContextParallelismPlanner):
     }
 
 
-@TensorParallelismPlannerRegister.register("MiniMaxH3ImageTransformer2DModel")
+@TensorParallelismPlannerRegister.register("MiniMaxH3ImageTransformer2DModel", supports_tp_sp=True)
 class MiniMaxH3ImageTensorParallelismPlanner(MiniMaxH3TensorParallelismPlanner):
-  r"""Tensor parallelism planner for `MiniMaxH3ImageTransformer2DModel`.
+  r"""Tensor parallelism planner for `MiniMaxH3ImageTransformer2DModel`."""
 
-  The block stack is identical to MiniMax-H3's (same attention, same fused SwiGLU feed-forward, same
-  `adaln_proj` modulation table), so the video plan is reused as-is: `to_q` / `to_k` / `to_v` and
-  `ff.net.0.proj` colwise, `to_out.0` and `ff.net.2` rowwise, and the `(timestep, modality)` table
-  colwise with a replicated output because the block does `view(-1, 6 * hidden).chunk(6)` and then
-  `index_select`s rows by `adaln_indices`.
-
-  `token_refiner`, `proj_in`, `context_embedder`, `time_embedder` and the per-step output heads stay
-  replicated. The real reason is that the residual stream is always `Replicate` under this plan —
-  `to_out.0` and `ff.net.2` are both `RowwiseParallel`, which all-reduces — so `norm_out` and the
-  heads can read the full-width hidden state; the six heads being 3.1M parameters each is only an
-  extra argument. Do not turn `to_out.0` into a colwise projection without revisiting this.
-
-  `shard_div_attr(attn, "heads", tp_size)` comes along from the inherited plan for property
-  consistency only: this model's attention processor reshapes Q/K/V with
-  `unflatten(-1, (-1, attn.head_dim))` and never reads `attn.heads`.
-  """
-
-  def _apply(
-    self,
-    transformer: torch.nn.Module,
-    parallelism_config: ParallelismConfig,
-    **kwargs,
-  ) -> Tuple[torch.nn.Module, List[Dict[str, ParallelStyle]]]:
-    # The inherited plan shards the separate `to_q` / `to_k` / `to_v` projections, and its own guard
-    # names the video transformer; fail here with this model's name instead of leaking that one.
-    if getattr(transformer.transformer_blocks[0].attn, "fused_projections", False):
-      raise ValueError(
-        f"{type(transformer).__name__} has `attn.fused_projections` set (by "
-        "`fuse_qkv_projections()`), which this plan does not shard: the block runs one `to_qkv` "
-        "projection and would reshape Q/K/V with the already-sharded `heads`. Keep the projections "
-        "separate.")
-
-    tp_mesh: DeviceMesh = self.mesh(parallelism_config=parallelism_config)
-    return self.parallelize_transformer(transformer=transformer, tp_mesh=tp_mesh)
+  _sp_gather_targets: tuple[str, ...] = ("pdd_proj_out.*", )

@@ -199,6 +199,11 @@ class QuantizeObserver:
     """
     if not self.enabled:
       return {}
+    from ..distributed.tp.layers import TensorParallelLinear
+
+    if any(isinstance(module, TensorParallelLinear) for module in model.modules()):
+      raise NotImplementedError(
+        "QuantizeObserver is not supported with TensorParallelLinear layers.")
     refs = {}
     filtered = 0
     for name, module in model.named_modules():

@@ -24,10 +24,10 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from ..config import ParallelismConfig
+from ..tp import parallelize_module
 from ..utils import shard_div_attr
 from .register import (
   TensorParallelismPlanner,
@@ -119,7 +119,7 @@ class NucleusMoETensorParallelismPlanner(TensorParallelismPlanner):
     parallelize_module(module=transformer, device_mesh=tp_mesh, parallelize_plan=transformer_plan)
     layer_plans.append(transformer_plan)
 
-    local_q_rows = transformer.transformer_blocks[0].attn.to_q.weight.to_local().shape[0]
+    local_q_rows = transformer.transformer_blocks[0].attn.to_q.local_out_features
     if local_q_rows != (heads // tp_size) * transformer.config.attention_head_dim:
       raise ValueError(f"Sharded Q projection has {local_q_rows} rows per rank, expected "
                        f"{heads // tp_size} heads x {transformer.config.attention_head_dim} "

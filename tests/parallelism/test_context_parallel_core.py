@@ -11,12 +11,32 @@ from cache_dit.distributed.parallel import (
 )
 
 
-def test_cp_split_hook_import_is_not_silently_degraded():
-  """Guard the optional import so a wrong module path cannot pass silently."""
+def test_cp_split_hook_import_is_not_silently_degraded(monkeypatch):
+  """Guard optional split-hook imports for both normal load and ImportError fallback."""
+  import importlib.util
+  import sys
 
   from cache_dit.caching.cache_blocks import pattern_base
+  from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
 
   assert pattern_base._CacheDiTContextParallelSplitHook is not None
+  assert pattern_base.SequenceParallelSplitHook is not None
+
+  monkeypatch.setitem(sys.modules, "cache_dit.distributed.tp.sequence_parallel", None)
+  spec = importlib.util.spec_from_file_location(
+    "cache_dit.caching.cache_blocks._isolated_pattern_base",
+    pattern_base.__file__,
+  )
+  isolated = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(isolated)
+  assert isolated.SequenceParallelSplitHook is None
+
+  # When both optional split hooks are unavailable, hook iteration stays a safe no-op.
+  isolated._CacheDiTContextParallelSplitHook = None
+  mod = torch.nn.Linear(4, 4)
+  HookRegistry.check_if_exists_or_initialize(mod).register_hook(ModelHook(), "noop")
+  probe = isolated.CachedBlocks_Pattern_Base.__new__(isolated.CachedBlocks_Pattern_Base)
+  assert list(probe._iter_cp_split_hooks(mod)) == []
 
 
 class _DiffusersLikeContextParallelConfig:

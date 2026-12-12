@@ -262,7 +262,7 @@ The `SVDQ,rank=N` shorthand is CLI-only; in launch YAML write the full `quant_ty
 | `quant_type` | Transformer quantization type | `float8_per_row` (default), `float8_per_tensor`, `float8_per_block`, `int8_per_row`, `int8_per_tensor`, `nvfp4`, `mxfp4_weight_only`, `svdq_int4_r{32,64,128,256}_dq`, `svdq_nvfp4_r{32,64,128,256}_dq`, `svdq_fp8_r{32,64,128}_dq`, `svdq_w4a8_*`, `svdq_w6a6_*`, `svdq_fp6_*`, `svdq_w1a4_*`, `svdq_w2a4_*`, `svdq_w3a4_*` |
 | `backend` | Quantization backend | `auto`, `torchao`, `cache_dit`; default `auto` |
 | `regional_quantize` | Quantize only repeated regions | Boolean; default True |
-| `per_tensor_fallback` | Fall back unsupported layers to FP8 per-tensor | Boolean; default True |
+| `per_tensor_fallback` | Deprecated no-op kept for backward compatibility (zero-DTensor TP quantizes all layers directly) | Boolean; default True |
 | `exclude_layers` | Substrings appended to the built-in exclusion list | `+`-separated strings; default built-ins `embedder`, `embed`, `modulation`, `mod` |
 | `text`, `text_encoder` | Quantize the primary text encoder | Boolean, or a text-encoder type; default absent (no TE quantization) |
 | `verbose` | Per-layer quantization logging | Boolean; default False |
@@ -350,7 +350,8 @@ requires Ulysses > 1:
 | `vae` | Add the VAE to the parallel modules | Boolean; default False |
 | `text` | Add the primary text encoder (TE-P) | Boolean; default False |
 | `controlnet` | Add ControlNet | Boolean; default False |
-| `tp_overlap` | SM120 rowwise GEMM + PCIe AllReduce overlap | Boolean; default False (`tp=2` or `tp=4`, native FP8 / `svdq_fp8_*` / BF16 `RowwiseParallel`; supports Ray; incompatible with `bitsandbytes_4bit`) |
+| `tp_sequence_parallel` | Enable 2D sequence parallelism inside the TP group | Boolean; default False (requires `tp > 1` on a planner with SP support; incompatible with `ulysses_async`, `float8_per_tensor`, `bitsandbytes_4bit`, `layerwise`/`sequential_cpu_offload`/`svdq` offload) |
+| `tp_overlap` | SM120 GEMM + PCIe AR / 2D SP RS & AG overlap | Boolean; default False (`tp=2` or `tp=4` for AR, `tp=2` for 2D SP RS/AG; native FP8 / `svdq_fp8_*` AR / BF16; supports Ray; incompatible with `bitsandbytes_4bit`) |
 | `ulysses_anything` | Uneven Ulysses split (UAA) | Boolean; default False |
 | `ulysses_async` | Async Ulysses QKV overlap (model-specific; incompatible with `ulysses_head_chunk`) | Boolean; default False |
 | `ulysses_head_chunk` | Generalize Async Ulysses with Head Chunk (FFPA recommended; no per-model async patch) | Boolean; default False |

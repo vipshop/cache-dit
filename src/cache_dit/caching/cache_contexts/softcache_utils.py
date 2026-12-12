@@ -12,6 +12,7 @@ are skipped without any compute.
 from typing import List, Optional, Tuple
 
 import torch
+import torch.distributed as dist
 
 
 def regrid_tail(sigmas: List[float], i: int, target: float) -> List[float]:
@@ -31,10 +32,25 @@ def regrid_tail(sigmas: List[float], i: int, target: float) -> List[float]:
   return sigmas[:i + 1] + tail
 
 
-def softcache_rel_l1(current: torch.Tensor, previous: torch.Tensor, eps: float = 1e-16) -> float:
+def softcache_rel_l1(
+  current: torch.Tensor,
+  previous: torch.Tensor,
+  eps: float = 1e-16,
+  *,
+  group: Optional[dist.ProcessGroup | Tuple[dist.ProcessGroup, ...]] = None,
+) -> float:
   """Relative L1 change of the probe, exactly as the official SeaCache `rel_l1`."""
 
-  return float(((current - previous).abs().mean() / (previous.abs().mean() + eps)).detach().cpu())
+  mean_diff = (current - previous).abs().mean()
+  mean_prev = previous.abs().mean()
+  if group is None or not dist.is_initialized():
+    return float((mean_diff / (mean_prev + eps)).detach().cpu())
+  groups = group if isinstance(group, tuple) else (group, )
+  stats = torch.stack((mean_diff, mean_prev))
+  for pg in groups:
+    if dist.get_world_size(pg) > 1:
+      dist.all_reduce(stats, op=dist.ReduceOp.AVG, group=pg)
+  return float((stats[0] / (stats[1] + eps)).detach().cpu())
 
 
 def softcache_decide(

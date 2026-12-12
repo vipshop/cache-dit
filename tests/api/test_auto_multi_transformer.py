@@ -11,7 +11,6 @@ import cache_dit
 from cache_dit import AutoBlockAdapter, ForwardPattern
 
 NUM_BLOCKS = 4
-# The probe runs every stack once under fake tensors before the first real step.
 PROBE_CALLS = NUM_BLOCKS
 
 
@@ -80,22 +79,24 @@ def test_both_denoisers_are_probed_and_wired():
 
   cache_dit.enable_cache(
     adapter,
-    cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
-                                         Bn_compute_blocks=1,
-                                         residual_diff_threshold=1e9,
-                                         max_warmup_steps=1),
+    cache_config=cache_dit.DBCacheConfig(
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=1,
+      residual_diff_threshold=1e9,
+      max_warmup_steps=1,
+    ),
   )
   pipe(steps=4)
 
   assert adapter._deferred_transformer is None
   assert adapter.transformer == [pipe.transformer, pipe.transformer_2]
-  # One stack list per transformer, which is what `BlockAdapter.normalize` reads as already grouped.
-  assert adapter.blocks == [[pipe.transformer.transformer_blocks],
-                            [pipe.transformer_2.transformer_blocks]]
+  assert adapter.blocks == [
+    [pipe.transformer.transformer_blocks],
+    [pipe.transformer_2.transformer_blocks],
+  ]
   assert adapter.blocks_name == [["transformer_blocks"], ["transformer_blocks"]]
   assert adapter.forward_pattern == [[ForwardPattern.Pattern_3], [ForwardPattern.Pattern_3]]
 
-  # Each context is named after its own block list, so the two never collapse into one.
   names = [name for group in adapter.unique_blocks_name for name in group]
   assert len(set(names)) == 2, f"the two denoisers share a context name: {names}"
 
@@ -107,11 +108,7 @@ def test_both_denoisers_cache_their_own_steps():
   _enable(pipe)
   pipe(steps=4)
 
-  # Two probes (one per denoiser) run before the first real step. Each denoiser then computes its
-  # whole stack on its own first step -- the second one must not reuse the first one's residual --
-  # and only `Fn + Bn` blocks on the steps after it.
-  assert pipe.per_step == [NUM_BLOCKS, 2, NUM_BLOCKS,
-                           2], (f"unexpected per-step trace: {pipe.per_step}")
+  assert pipe.per_step == [NUM_BLOCKS, 2, NUM_BLOCKS, 2], f"unexpected trace: {pipe.per_step}"
   assert len(pipe.calls) == 2 * PROBE_CALLS + sum(pipe.per_step)
 
 
@@ -128,8 +125,7 @@ def test_disable_through_the_second_denoiser_releases_the_deferred_wrapper():
 
 
 def test_several_stacks_per_denoiser_keep_the_grouped_layout():
-  """A flat list of every stack would be read as one transformer's stacks and trip the length
-  assert."""
+  """A flat list of every stack would be read as one transformer's stacks and trip the assert."""
 
   class _TwoStackTransformer(torch.nn.Module):
 
@@ -162,24 +158,22 @@ def test_several_stacks_per_denoiser_keep_the_grouped_layout():
   pipe = _Pipe()
   cache_dit.enable_cache(
     AutoBlockAdapter(pipe=pipe, stacks_policy="all"),
-    cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
-                                         Bn_compute_blocks=1,
-                                         residual_diff_threshold=1e9,
-                                         max_warmup_steps=1),
+    cache_config=cache_dit.DBCacheConfig(
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=1,
+      residual_diff_threshold=1e9,
+      max_warmup_steps=1,
+    ),
   )
   pipe(steps=2)
 
-  assert len(adapter_groups := pipe._cache_dit_auto_adapter.blocks) == 2
+  adapter_groups = pipe._cache_dit_auto_adapter.blocks
+  assert len(adapter_groups) == 2
   assert all(len(group) == 2 for group in adapter_groups), adapter_groups
 
 
 def test_probe_fn_captures_once_for_every_denoiser():
-  """An eager `probe_fn` must not run the pipeline once per denoiser.
-
-  A staged pipeline never reaches its second denoiser in a short probe run, so capturing per
-  denoiser would raise "probe_fn never called"; and running the pipeline twice would double the
-  probe cost and shift the RNG semantics.
-  """
+  """An eager `probe_fn` must run the pipeline once and reuse captured inputs across denoisers."""
 
   pipe = _StagedPipe(boundary=2)
   runs = []
@@ -196,8 +190,7 @@ def test_probe_fn_captures_once_for_every_denoiser():
 
 
 def test_a_denoiser_the_probe_cannot_describe_raises():
-  """A second denoiser that cannot be described must fail loudly, not leave half the model
-  uncached."""
+  """A second denoiser that cannot be described must fail loudly, naming which denoiser failed."""
 
   class _NoStackTransformer(torch.nn.Module):
 
@@ -219,7 +212,7 @@ def test_a_denoiser_the_probe_cannot_describe_raises():
     cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1, Bn_compute_blocks=1),
   )
 
-  with pytest.raises(ValueError, match="No repeated block stack found"):
+  with pytest.raises(ValueError, match="denoiser 2 of 2.*No repeated block stack found"):
     pipe(steps=1)
 
 
@@ -231,3 +224,28 @@ def test_an_already_cached_second_denoiser_is_rejected():
 
   with pytest.raises(ValueError, match="already has cache wrappers installed"):
     AutoBlockAdapter(pipe=pipe)
+
+
+def test_multi_denoiser_tp_runtime_forces_real_probe(monkeypatch):
+  """Zero-DTensor TP runtime on both denoisers must force real-tensor probing and wire cleanly."""
+  from cache_dit.caching.block_adapters import auto_block_adapters as aba
+
+  pipe = _StagedPipe(boundary=2)
+  pipe.transformer._cache_dit_tp_runtime = object()
+  pipe.transformer_2._cache_dit_tp_runtime = object()
+
+  observed_fakes = []
+  real_probe = aba.probe_transformer
+
+  def _spy_probe(transformer, probe_inputs, block_fqns, fake=True):
+    observed_fakes.append(fake)
+    return real_probe(transformer, probe_inputs, block_fqns, fake=fake)
+
+  monkeypatch.setattr(aba, "probe_transformer", _spy_probe)
+  _enable(pipe)
+  pipe(steps=4)
+
+  assert observed_fakes == [False, False]
+  assert pipe.per_step == [NUM_BLOCKS, 2, NUM_BLOCKS, 2]
+  cache_dit.disable_cache(pipe.transformer_2)
+  assert not hasattr(pipe, "_cache_dit_auto_release")

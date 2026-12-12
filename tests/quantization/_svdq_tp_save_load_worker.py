@@ -8,9 +8,9 @@ import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor.parallel import ColwiseParallel
-from torch.distributed.tensor.parallel import parallelize_module
 
-from cache_dit.quantization.svdquant.dtensor import SVDQW4A4ShardLinear
+from cache_dit.distributed.tp import ColumnParallelLinear, parallelize_module
+from cache_dit.quantization.svdquant.linear import SVDQW4A4Linear
 from cache_dit.quantization.svdquant.ptq import _save_quantized_module
 from cache_dit.quantization.svdquant.ptq import load_svdq
 from cache_dit.quantization.svdquant.quantizer import _quantize_from_smooth_scale
@@ -37,10 +37,11 @@ def main() -> None:
 
   model = ToyModule(device, dtype).eval()
   parallelize_module(model, mesh, {"proj": ColwiseParallel()})
+  assert isinstance(model.proj, ColumnParallelLinear)
 
   smooth = torch.ones(256, device=device, dtype=dtype)
   quantized = _quantize_from_smooth_scale(
-    model.proj,
+    model.proj.linear,
     smooth,
     smooth_scale_orig=smooth,
     rank=32,
@@ -48,8 +49,8 @@ def main() -> None:
     torch_dtype=dtype,
     device=device,
   )
-  assert isinstance(quantized, SVDQW4A4ShardLinear)
-  model.proj = quantized
+  assert isinstance(quantized, SVDQW4A4Linear)
+  model.proj.replace_local_linear(quantized)
 
   writer_rank = _save_quantized_module(
     model,
@@ -71,7 +72,8 @@ def main() -> None:
   loaded_model = ToyModule(device, dtype).eval()
   parallelize_module(loaded_model, mesh, {"proj": ColwiseParallel()})
   loaded_model = load_svdq(loaded_model, str(checkpoint_path))
-  assert isinstance(loaded_model.proj, SVDQW4A4ShardLinear)
+  assert isinstance(loaded_model.proj, ColumnParallelLinear)
+  assert isinstance(loaded_model.proj.linear, SVDQW4A4Linear)
 
   original_state = model.proj.state_dict()
   loaded_state = loaded_model.proj.state_dict()

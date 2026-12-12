@@ -1,35 +1,28 @@
-"""SM120 TP-Overlap session orchestration and BF16 RowwiseParallel adapter.
+"""SM120 TP-Overlap session orchestration over pure-local ``TensorParallelLinear`` layers.
 
-Discovers TP-sharded rowwise quantized layers via :class:`TpShardLinearMixin` (without backend
-imports) and unquantized BF16 ``RowwiseParallel`` ``nn.Linear`` layers, sharing one group-scoped
-PCIe IPC workspace across all eligible layers on the same TP process group.
+Discovers eligible ``ColumnParallelLinear`` (AG) and ``RowParallelLinear`` (AR / RS) layers
+without importing quantization backends or DTensor, merging all eligible AR/RS/AG layers on the
+same TP process group into one shared PCIe IPC workspace and session.
 """
 
-import types
+from __future__ import annotations
+
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import partial
 
 import torch
 import torch.distributed as dist
-from torch.distributed.tensor import DTensor, Replicate, Shard
-from torch.distributed.tensor.parallel import RowwiseParallel
 
 from ..kernels.overlap import (
   Fp8OverlapSession,
   fp8_overlap_plans,
   open_fp8_overlap_session,
-  overlap_bf16_gemm_allreduce,
-)
-from ..quantization.shard import (
-  ShardSpec,
-  TpShardLinearMixin,
-  slice_rowwise_input,
-  spec_from_dtensor,
 )
 from ..utils import iter_transformer_modules
+from .parallel.hooks import unwrap_module
+from .tp.layers import ColumnParallelLinear, RowParallelLinear, TensorParallelLinear
 
 __all__ = [
   "enable_tp_overlap",
@@ -37,138 +30,62 @@ __all__ = [
   "tp_overlap_context",
 ]
 
-_DTENSOR_HOOK_MODULE = "torch.distributed.tensor._api"
-
 
 @dataclass(frozen=True)
 class _OverlapEntry:
-  spec: tuple[int, int, str]
+  spec: tuple[int, int, str, str]
   is_active: bool
   bind: Callable[[int | dict[int, int]], Callable[[], None]]
 
 
-def _tp_hook_partial(hook: object) -> partial | None:
-  for cell in getattr(hook, "__closure__", None) or ():
-    if isinstance(cell.cell_contents, partial):
-      return cell.cell_contents
+def _layer_collective(layer: TensorParallelLinear) -> str | None:
+  if layer.runtime.tp_size <= 1:
+    return None
+  if isinstance(layer, RowParallelLinear) and layer.layout.output_layout == "replicate":
+    return "all_reduce"
+  if (isinstance(layer, RowParallelLinear) and layer.layout.output_layout == "shard_seq"
+      and layer.runtime.tp_size == 2):
+    return "reduce_scatter"
+  if (isinstance(layer, ColumnParallelLinear) and layer.runtime.tp_size == 2
+      and layer.layout.input_layout == "shard_seq"
+      and layer.layout.output_layout == "shard_last"):
+    return "all_gather"
   return None
 
 
-def _bf16_rowwise_hooks_supported(layer: torch.nn.Linear) -> bool:
-  """Verify PyTorch RowwiseParallel hooks produce a replicated local tensor (not SequenceParallel
-  Shard(1) or DTensor output), which is the exact collective semantics overlap replaces."""
-  has_output_hook = False
-  for hook in layer._forward_hooks.values():
-    if getattr(hook, "__module__", "") != _DTENSOR_HOOK_MODULE:
-      continue
-    fn = _tp_hook_partial(hook)
-    if (fn is None or fn.func is not RowwiseParallel._prepare_output_fn
-        or fn.args != ((Replicate(), ), True)):
-      return False
-    has_output_hook = True
-  for hook in layer._forward_pre_hooks.values():
-    if getattr(hook, "__module__", "") != _DTENSOR_HOOK_MODULE:
-      continue
-    fn = _tp_hook_partial(hook)
-    if (fn is None or fn.func is not RowwiseParallel._prepare_input_fn
-        or fn.args[0] not in ((Shard(-1), ), (Replicate(), ))):
-      return False
-  return has_output_hook
-
-
-def _bf16_rowwise_linear_forward(self: torch.nn.Linear, x: torch.Tensor) -> torch.Tensor:
-  spec: ShardSpec = self._cache_dit_tp_spec
-  local_x = slice_rowwise_input(x, spec)
-  weight = self._cache_dit_bf16_weight
-  rows = local_x.numel() // local_x.shape[-1]
-  if rows == 0:
-    return local_x.new_empty((*local_x.shape[:-1], weight.shape[0]))
-  flat = local_x.reshape(rows, local_x.shape[-1]).contiguous()
-  plan = self._cache_dit_bf16_plan
-  plan = plan.get(rows) if isinstance(plan, dict) else plan
-  if plan is None:
-    out = torch.nn.functional.linear(flat, weight, None)
-    dist.all_reduce(out, op=dist.ReduceOp.SUM, group=spec.group)
-  else:
-    out = overlap_bf16_gemm_allreduce(flat, weight, plan)
-  out = out.view(*local_x.shape[:-1], weight.shape[0])
-  bias = self._cache_dit_bf16_bias
-  return out if bias is None else out + bias
-
-
-def _bind_bf16_linear(
-  layer: torch.nn.Linear,
-  spec: ShardSpec,
-  plan: int | dict[int, int],
-) -> Callable[[], None]:
-  saved_hooks: list[tuple[dict[int, object], int, object]] = []
-  for hook_dict in (layer._forward_pre_hooks, layer._forward_hooks):
-    tp_ids = [
-      hid for hid, hook in hook_dict.items()
-      if getattr(hook, "__module__", "") == _DTENSOR_HOOK_MODULE
-    ]
-    for hid in tp_ids:
-      saved_hooks.append((hook_dict, hid, hook_dict.pop(hid)))
-  saved_forward = layer.__dict__.get("forward")
-  local_w = layer.weight.to_local().detach().contiguous()
-  bias = layer.bias
-  local_b = (None if bias is None else
-             (bias.to_local() if isinstance(bias, DTensor) else bias).detach().contiguous())
-  layer._cache_dit_tp_spec = spec
-  # Register contiguous local shards as non-persistent buffers so .to()/offload tracks them
-  # without entering state_dict(), and delete them in _detach() to release VRAM immediately.
-  layer.register_buffer("_cache_dit_bf16_weight", local_w, persistent=False)
-  layer.register_buffer("_cache_dit_bf16_bias", local_b, persistent=False)
-  layer._cache_dit_bf16_plan = plan
-  layer.forward = types.MethodType(_bf16_rowwise_linear_forward, layer)
-
-  def _detach() -> None:
-    if saved_forward is None:
-      del layer.forward
-    else:
-      layer.forward = saved_forward
-    for hook_dict, hid, hook in saved_hooks:
-      hook_dict[hid] = hook
-    delattr(layer, "_cache_dit_bf16_weight")
-    delattr(layer, "_cache_dit_bf16_bias")
-    delattr(layer, "_cache_dit_tp_spec")
-    delattr(layer, "_cache_dit_bf16_plan")
-
-  return _detach
-
-
 def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _OverlapEntry] | None:
-  if isinstance(layer, TpShardLinearMixin):
-    ov_spec = layer.tp_overlap_spec()
-    if ov_spec is None:
-      return None
-    return layer._cache_dit_tp_spec.group, _OverlapEntry(
-      spec=ov_spec,
-      is_active=layer.is_tp_overlap_active(),
-      bind=layer.bind_tp_overlap,
+  if not isinstance(layer, TensorParallelLinear):
+    return None
+  collective = _layer_collective(layer)
+  if collective is None:
+    return None
+  inner = layer.linear
+  spec_fn = getattr(inner, "tp_overlap_spec", None)
+  if callable(spec_fn):
+    ov_spec = spec_fn(collective)
+    return None if ov_spec is None else (
+      layer.runtime.tp_group,
+      _OverlapEntry(
+        spec=(ov_spec.n_pad, ov_spec.k_pad, ov_spec.mode, ov_spec.collective),
+        is_active=layer.is_overlap_active(),
+        bind=layer.bind_overlap_comm,
+      ),
     )
-
-  if not isinstance(layer, torch.nn.Linear) or getattr(layer, "_is_inner_quantized", False):
-    return None
-  weight = layer.weight
-  if (not isinstance(weight, DTensor) or not weight.is_cuda or len(weight.placements) != 1
-      or not weight.placements[0].is_shard(1) or weight.dtype != torch.bfloat16
-      or weight.device_mesh.size() <= 1 or not _bf16_rowwise_hooks_supported(layer)):
-    return None
-  local_w = weight.to_local()
-  # TorchAO tensor subclasses (e.g. Float8Tensor wrapped in DTensor) still report dtype==bfloat16.
-  if type(local_w) is not torch.Tensor or local_w.shape[0] % 8 != 0:
-    return None
-  lin_spec = spec_from_dtensor(weight, layer.in_features, layer.out_features)
-  return lin_spec.group, _OverlapEntry(
-    spec=(local_w.shape[0], local_w.shape[1], "bf16"),
-    is_active=hasattr(layer, "_cache_dit_bf16_plan"),
-    bind=partial(_bind_bf16_linear, layer, lin_spec),
-  )
+  if (isinstance(inner, torch.nn.Linear) and inner.weight.is_cuda
+      and inner.weight.dtype == torch.bfloat16 and type(inner.weight.data) is torch.Tensor
+      and inner.weight.shape[0] % 8 == 0
+      and (collective != "all_gather" or inner.weight.shape[1] % 8 == 0)):
+    return layer.runtime.tp_group, _OverlapEntry(
+      spec=(inner.weight.shape[0], inner.weight.shape[1], "bf16", collective),
+      is_active=layer.is_overlap_active(),
+      bind=layer.bind_overlap_comm,
+    )
+  return None
 
 
 def _collect_entries(
-  modules: Sequence[torch.nn.Module], ) -> dict[dist.ProcessGroup, list[_OverlapEntry]]:
+  modules: Sequence[torch.nn.Module],
+) -> dict[dist.ProcessGroup, list[_OverlapEntry]]:
   seen: set[int] = set()
   groups: dict[dist.ProcessGroup, list[_OverlapEntry]] = {}
   for root in modules:
@@ -182,29 +99,12 @@ def _collect_entries(
   return groups
 
 
-def _attached_sessions(transformers: Sequence[torch.nn.Module], ) -> list[Fp8OverlapSession]:
-  sessions: dict[int, Fp8OverlapSession] = {}
-  for transformer in transformers:
-    for session in getattr(transformer, "_cache_dit_tp_overlap_sessions", None) or ():
-      sessions[id(session)] = session
-  return list(sessions.values())
-
-
-def _tp_overlap_rebind_roots(module: torch.nn.Module) -> list[torch.nn.Module]:
-  roots: dict[int, torch.nn.Module] = {id(module): module}
-  for session in _attached_sessions([module]):
-    for owner_ref in getattr(session, "_cache_dit_tp_overlap_owners", ()):
-      owner = owner_ref()
-      if owner is not None:
-        roots.setdefault(id(owner), owner)
-  return list(roots.values())
-
-
 def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[Fp8OverlapSession]:
-  """Attach dynamic SM120 GEMM + PCIe AllReduce overlap sessions across TP rowwise layers.
+  """Attach dynamic SM120 GEMM + PCIe AR/RS/AG overlap sessions across eligible TP layers.
 
-  Supports TP-sharded native FP8, SVDQ W8A8, and unquantized BF16 ``RowwiseParallel`` layers on
-  the same TP group sharing one IPC workspace. Repeating the same fully attached call is a no-op.
+  Merges all eligible native FP8, SVDQ W8A8, and BF16 ``RowParallelLinear`` /
+  ``ColumnParallelLinear`` layers on the same TP process group into one shared IPC workspace.
+  Repeating the same fully attached call is a no-op.
 
   :param transformers: Parallelized and optionally quantized transformer modules.
   :returns: Active sessions attached to ``transformers``.
@@ -212,21 +112,23 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[Fp8Overla
   attached = [
     getattr(transformer, "_cache_dit_tp_overlap_sessions", None) for transformer in transformers
   ]
-  if any(attached):
-    sessions = _attached_sessions(transformers)
-    if any(session._closed for session in sessions):
-      raise RuntimeError("TP overlap has stale closed sessions; release them before re-enabling.")
+  existing = list({
+    id(session): session
+    for current in attached
+    for session in (current or ())
+  }.values())
+  if any(session._closed for session in existing):
+    raise RuntimeError("TP overlap has stale closed sessions; release them before re-enabling.")
+  if existing:
     pending = [transformer for transformer, current in zip(transformers, attached) if not current]
-    if not pending:
-      return sessions
-    return sessions + enable_tp_overlap(pending)
+    return existing + enable_tp_overlap(pending) if pending else existing
 
   groups = _collect_entries(transformers)
   if not groups:
-    raise ValueError("tp_overlap requires TP rowwise native FP8 (QW8A8ShardLinear), SVDQ W8A8 "
-                     "(SVDQW8A8ShardLinear), or BF16 RowwiseParallel layers, but none were found.")
+    raise ValueError("tp_overlap requires TP native FP8, SVDQ W8A8, or BF16 "
+                     "TensorParallelLinear layers, but none were found.")
   if any(entry.is_active for entries in groups.values() for entry in entries):
-    raise RuntimeError("TP overlap is already active on one or more rowwise layers.")
+    raise RuntimeError("TP overlap is already active on one or more layers.")
 
   sessions: list[Fp8OverlapSession] = []
   try:
@@ -262,10 +164,12 @@ def release_tp_overlap(pipe_or_module: object) -> None:
   ]
   sessions: dict[int, Fp8OverlapSession] = {}
   for module in modules:
-    attached = getattr(module, "_cache_dit_tp_overlap_sessions", None)
+    owner = (module if "_cache_dit_tp_overlap_sessions" in module.__dict__
+             else unwrap_module(module))
+    attached = owner.__dict__.get("_cache_dit_tp_overlap_sessions")
     if not attached:
       continue
-    delattr(module, "_cache_dit_tp_overlap_sessions")
+    delattr(owner, "_cache_dit_tp_overlap_sessions")
     for session in attached:
       sessions[id(session)] = session
   for session in sessions.values():
@@ -273,7 +177,9 @@ def release_tp_overlap(pipe_or_module: object) -> None:
       owner = owner_ref()
       if owner is None:
         continue
-      attached = getattr(owner, "_cache_dit_tp_overlap_sessions", None)
+      owner = (owner if "_cache_dit_tp_overlap_sessions" in owner.__dict__
+               else unwrap_module(owner))
+      attached = owner.__dict__.get("_cache_dit_tp_overlap_sessions")
       if not attached:
         continue
       remaining = [item for item in attached if item is not session]
@@ -290,15 +196,14 @@ def tp_overlap_context(
   group: dist.ProcessGroup | None = None,
   row_sizes: Sequence[int] | None = None,
 ) -> Iterator[torch.nn.Module]:
-  """Prepare static SM120 TP-Overlap plans for explicit flattened M values on one TP group.
+  """Prepare static SM120 TP-Overlap plans for explicit row counts on one TP group.
 
   Every rank enters before compilation/capture and exits after its last graph replay. Unprepared
-  row counts fall back to the layer's normal whole-GEMM + NCCL path. Supports TP-sharded native
-  FP8, SVDQ W8A8, and BF16 ``RowwiseParallel`` layers.
+  row counts fall back to the layer's normal whole-GEMM + collective path.
 
-  :param model: TP-sharded module containing eligible rowwise layers.
-  :param group: Optional TP process group; inferred from the model's rowwise layers when omitted.
-  :param row_sizes: Flattened token row counts ``M`` to prepare overlap plans for.
+  :param model: TP-sharded module containing eligible ``TensorParallelLinear`` layers.
+  :param group: Optional TP process group; inferred from the model's layers when omitted.
+  :param row_sizes: Flattened token row counts ``M`` (or per-batch global sequence lengths for SP).
   :returns: Context manager yielding ``model`` with static overlap plans attached.
   """
   if not row_sizes:
@@ -307,15 +212,14 @@ def tp_overlap_context(
   rows = tuple(dict.fromkeys(row_sizes))
   groups = _collect_entries([model])
   if not groups:
-    raise ValueError("No eligible TP rowwise layers found for tp_overlap_context.")
+    raise ValueError("No eligible TP layers found for tp_overlap_context.")
 
   if group is None and len(groups) > 1:
-    raise ValueError(
-      "Model has eligible rowwise layers on multiple TP groups; pass group explicitly.")
+    raise ValueError("Model has eligible layers on multiple TP groups; pass group explicitly.")
   active_group = next(iter(groups)) if group is None else group
   entries = groups.get(active_group)
   if not entries:
-    raise ValueError("No eligible rowwise layers match the provided TP process group; "
+    raise ValueError("No eligible layers match the provided TP process group; "
                      "pass the model's TP group or omit group to infer it.")
 
   if any(entry.is_active for entry in entries):
@@ -325,14 +229,17 @@ def tp_overlap_context(
                  tuple(
                    dict.fromkeys((m + 127) // 128 * 128 if entry.spec[2] == "svdq_w8a8" else m
                                  for m in rows))) for entry in entries]
-  requests = [((m, entry.spec[0], entry.spec[1]), entry.spec[2], None)
+  requests = [((m, entry.spec[0], entry.spec[1]), entry.spec[2], None, entry.spec[3])
               for entry, planned_rows in entry_rows for m in planned_rows]
   with fp8_overlap_plans(active_group, requests) as keys:
     detaches: list[Callable[[], None]] = []
     try:
       plan_ids = iter(keys)
       for entry, planned_rows in entry_rows:
-        detaches.append(entry.bind({m: next(plan_ids) for m in planned_rows}))
+        by_planned = {m: next(plan_ids) for m in planned_rows}
+        if entry.spec[2] == "svdq_w8a8":
+          by_planned.update({m: by_planned[(m + 127) // 128 * 128] for m in rows})
+        detaches.append(entry.bind(by_planned))
       yield model
     finally:
       for detach in detaches:

@@ -8,7 +8,7 @@ error anywhere — the failure this test exists for.
 
 The test pins, on a two-layer fp32 transformer compared against the unsharded output on rank 0:
 
-* the block stack is really sharded (weights are `DTensor`s with sharded placements), because a
+* the block stack is really sharded into pure-local `TensorParallelLinear` layers, because a
   planner that silently skips sharding would also match bit for bit;
 * the fused SwiGLU projection keeps its documented `(up_i, gate_i)` layout, since a missed
   interleave keeps every shape valid while each rank multiplies a gate half with itself;
@@ -19,6 +19,7 @@ Usage:
 """
 
 import os
+import socket
 
 import pytest
 import torch
@@ -46,15 +47,19 @@ def _build(
   device,
   dtype=torch.float32,
   num_refiner_layers: int = 1,
+  num_heads: int = _HEADS,
+  head_dim: int = _HEAD_DIM,
+  hidden_size: int = _HIDDEN,
+  ffn_dim: int = _FFN,
 ) -> MiniMaxH3ImageTransformer2DModel:
   torch.manual_seed(0)
   transformer = MiniMaxH3ImageTransformer2DModel(
-    num_attention_heads=_HEADS,
-    attention_head_dim=_HEAD_DIM,
-    hidden_size=_HIDDEN,
+    num_attention_heads=num_heads,
+    attention_head_dim=head_dim,
+    hidden_size=hidden_size,
     num_layers=2,
     num_refiner_layers=num_refiner_layers,
-    ffn_dim=_FFN,
+    ffn_dim=ffn_dim,
     in_channels=_IN_CHANNELS,
     patch_size=_PATCH,
     text_dim=_TEXT_DIM,
@@ -122,27 +127,29 @@ def _relative(out, reference) -> float:
 
 
 def _assert_sharded(transformer: MiniMaxH3ImageTransformer2DModel, tp_size: int) -> None:
-  """Fail when the planner did not actually shard the block stack."""
-  from torch.distributed.tensor import DTensor
+  """Fail when the planner did not shard the block stack into pure-local TP layers."""
+  from cache_dit.distributed.tp import RowParallelLinear, TensorParallelLinear
 
   block = transformer.transformer_blocks[0]
-  for name, module in (("attn.to_q", block.attn.to_q), ("attn.to_out.0", block.attn.to_out[0]),
+  assert getattr(block.attn, "fused_projections", False)
+  for name, module in (("attn.to_qkv", block.attn.to_qkv), ("attn.to_out.0", block.attn.to_out[0]),
                        ("ff.net.0.proj", block.ff.net[0].proj), ("ff.net.2", block.ff.net[2]),
                        ("adaln_proj.linear", block.adaln_proj.linear)):
-    weight = module.weight
-    assert isinstance(weight, DTensor), f"{name}.weight is not a DTensor: the stack was not sharded"
-    local = weight.to_local()
-    if name in ("attn.to_out.0", "ff.net.2"):
-      # Rowwise shards the input columns.
-      assert local.shape[1] * tp_size == weight.shape[1], (name, local.shape, weight.shape)
+    assert isinstance(module, TensorParallelLinear), f"{name} is not a TensorParallelLinear"
+    local = module.linear.weight
+    assert type(local) is torch.nn.Parameter, name
+    if isinstance(module, RowParallelLinear):
+      assert local.shape[1] * tp_size == module.in_features, (name, local.shape, module.in_features)
     else:
-      assert local.shape[0] * tp_size == weight.shape[0], (name, local.shape, weight.shape)
+      assert local.shape[0] * tp_size == module.out_features, (name, local.shape,
+                                                               module.out_features)
   # Replicated on purpose: `forward` scatters the packed rows with global indices, and the residual
   # stream stays full-width, so `norm_out` and the per-step heads read a complete tensor.
   for name, module in (("proj_in", transformer.proj_in), ("context_embedder",
                                                           transformer.context_embedder),
                        ("pdd_proj_out.0", transformer.pdd_proj_out[0])):
-    assert not isinstance(module.weight, DTensor), f"{name} must stay replicated"
+    assert not isinstance(module, TensorParallelLinear), f"{name} must stay replicated"
+    assert type(module.weight) is torch.nn.Parameter, f"{name} must stay replicated"
 
 
 def _run_rank(rank: int, world: int, mode: str) -> None:
@@ -334,3 +341,172 @@ def test_minimax_h3_image_uaa_lockstep_cache_alternating_sequences_and_bitwise_p
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
 def test_minimax_h3_image_uaa_compile_repeated_blocks_alternating_shapes():
   mp.spawn(_run_uaa_lockstep_rank, args=(2, True), nprocs=2, join=True)
+
+
+def _check_hybrid_cp2_tp2_sp_dbcache(_rank: int, device: torch.device) -> None:
+  import cache_dit
+
+  ref_dit, hybrid_dit = _build(device), _build(device)
+  # 5 text + 9 image = 14 tokens: equal S_cp=7 across CP=2 (Gloo), odd 7 -> (4, 3) across TP2 SP.
+  inputs = _inputs(device, image_rows=9)
+  ref_out = ref_dit(**inputs)[0]
+  cache_dit.enable_cache(
+    BlockAdapterRegister.get_adapter(hybrid_dit),
+    cache_config=DBCacheConfig(
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=0,
+      max_warmup_steps=1,
+      residual_diff_threshold=1.0,
+      num_inference_steps=2,
+      enable_separate_cfg=False,
+    ),
+    parallelism_config=ParallelismConfig(
+      ulysses_size=2,
+      ulysses_anything=True,
+      tp_size=2,
+      tp_sequence_parallel=True,
+    ),
+  )
+  # Step 0 verifies outer-CP + inner-TP-SP hook order; step 1 exercises cached split-hook replay.
+  for step in range(2):
+    out = hybrid_dit(**inputs)[0]
+    ok = out.shape == ref_out.shape and _relative(out, ref_out) < 1e-5
+    flag = torch.tensor([int(ok)], dtype=torch.int32)
+    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
+    assert int(flag.item()) == 1, f"Hybrid CP2xTP2-SP step {step} mismatch"
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="needs Gloo")
+def test_minimax_h3_image_hybrid_cp2_tp2_sp_dbcache_gloo(tmp_path):
+  from test_minimax_h3_tp_tiny import _run_gloo
+
+  mp.spawn(
+    _run_gloo,
+    args=(4, f"file://{tmp_path}/hybrid-cp2-tp2-sp", _check_hybrid_cp2_tp2_sp_dbcache),
+    nprocs=4,
+  )
+
+
+def _run_hybrid_tp_sp_ulysses_cuda(rank: int, port: int) -> None:
+  import cache_dit
+  import torch._dynamo as dynamo
+  from cache_dit import QuantizeConfig
+  from cache_dit.compile import set_compile_configs
+  import cache_dit.distributed.communicate.primitives as primitives
+  from cache_dit.distributed.tp_overlap import release_tp_overlap
+
+  os.environ["MASTER_ADDR"] = "127.0.0.1"
+  os.environ["MASTER_PORT"] = str(port)
+  torch.cuda.set_device(rank)
+  torch.distributed.init_process_group("cpu:gloo,cuda:nccl", rank=rank, world_size=4)
+  device = torch.device(f"cuda:{rank}")
+  try:
+    base_pc = ParallelismConfig(ulysses_size=2, tp_size=2, tp_sequence_parallel=True)
+
+    def _clone_pc(**kwargs) -> ParallelismConfig:
+      pc = ParallelismConfig(ulysses_size=2, tp_size=2, tp_sequence_parallel=True, use_ray=True,
+                             **kwargs)
+      pc.use_ray = False
+      for attr in ("_mesh", "_cp_mesh", "_tp_mesh", "_flat_mesh", "_flat_cp_mesh", "_flat_tp_mesh",
+                   "_rank", "_cp_rank", "_tp_rank", "_world_size", "_cp_world_size",
+                   "_tp_world_size", "_device", "_device_type", "_device_module"):
+        setattr(pc, attr, getattr(base_pc, attr))
+      return pc
+
+    def _assert_all(cond: bool, msg: str) -> None:
+      flag = torch.tensor([int(cond)], device=device, dtype=torch.int32)
+      torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
+      assert int(flag.item()) == 1, msg
+
+    # 1. Head-chunk + UAA + FP8 quant comm + TP-SP + tp_overlap + FP8 fused MLP + lockstep cache.
+    inputs = _inputs(device, dtype=torch.bfloat16, image_rows=8, text_tokens=5)
+    ref = _build(device, dtype=torch.bfloat16, num_heads=8, head_dim=32, hidden_size=64,
+                 ffn_dim=128)
+    with torch.no_grad():
+      ref_out = ref(**inputs)[0]
+    dit = _build(device, dtype=torch.bfloat16, num_heads=8, head_dim=32, hidden_size=64,
+                 ffn_dim=128)
+    cache_dit.enable_cache(
+      dit,
+      parallelism_config=_clone_pc(
+        tp_overlap=True,
+        ulysses_anything=True,
+        ulysses_head_chunk=True,
+        ulysses_head_chunk_groups=2,
+        quant_communicate_kwargs={"bits": 8, "quant_type": "per_group_16"},
+      ),
+      quantize_config=QuantizeConfig(quant_type="float8_per_row", backend="cache_dit",
+                                     fp8_fused_mlp=True),
+    )
+    orig_gather = primitives._gather_sizes
+    gathers = [0]
+
+    def _count(sizes, group):
+      gathers[0] += 1
+      return orig_gather(sizes, group)
+
+    primitives._gather_sizes = _count
+    try:
+      with torch.no_grad():
+        out0 = dit(**inputs)[0]
+        g0 = gathers[0]
+        out1 = dit(**inputs)[0]
+        g1 = gathers[0] - g0
+      _assert_all(g0 == 3 and g1 == 0, f"expected lockstep gathers (3, 0), got ({g0}, {g1})")
+      _assert_all(_relative(out0, ref_out) < 0.05 and torch.equal(out0, out1),
+                  f"head_chunk+UAA+FP8+overlap parity failed: rel={_relative(out0, ref_out):.3e}")
+    finally:
+      primitives._gather_sizes = orig_gather
+      release_tp_overlap(dit)
+
+    # 2. Auto head-chunk + UAA with uneven post-TP heads (6 / tp2 = 3, indivisible by ulysses=2).
+    ref_uh = _build(device, dtype=torch.bfloat16, num_heads=6, head_dim=32, hidden_size=64,
+                    ffn_dim=128)
+    with torch.no_grad():
+      ref_uh_out = ref_uh(**inputs)[0]
+    dit_uh = _build(device, dtype=torch.bfloat16, num_heads=6, head_dim=32, hidden_size=64,
+                    ffn_dim=128)
+    cache_dit.enable_cache(
+      dit_uh,
+      parallelism_config=_clone_pc(ulysses_anything=True, ulysses_head_chunk=True),
+    )
+    with torch.no_grad():
+      out_uh = dit_uh(**inputs)[0]
+    _assert_all(_relative(out_uh, ref_uh_out) < 0.02,
+                f"uneven post-TP head fallback failed: rel={_relative(out_uh, ref_uh_out):.3e}")
+
+    # 3. Eager forward before compile_repeated_blocks(triton.cudagraphs=True) must still fail fast.
+    dynamo.reset()
+    dit_cg = _build(device, dtype=torch.bfloat16, num_heads=8, head_dim=32, hidden_size=64,
+                    ffn_dim=128)
+    cache_dit.enable_cache(
+      dit_cg,
+      parallelism_config=_clone_pc(ulysses_head_chunk=True, ulysses_head_chunk_groups=2),
+    )
+    even_inputs = _inputs(device, dtype=torch.bfloat16, image_rows=8, text_tokens=8)
+    with torch.no_grad():
+      dit_cg(**even_inputs)
+    set_compile_configs(cuda_graphs=False, descent_tuning=False)
+    prev_cg = torch._inductor.config.triton.cudagraphs
+    torch._inductor.config.triton.cudagraphs = True
+    try:
+      dit_cg.compile_repeated_blocks(fullgraph=False, dynamic=False)
+      caught = False
+      try:
+        with torch.no_grad():
+          dit_cg(**even_inputs)
+      except RuntimeError as exc:
+        caught = "CUDA Graph capture" in str(exc)
+      _assert_all(caught, "expected CUDA Graph guard to fire after eager warmup")
+    finally:
+      torch._inductor.config.triton.cudagraphs = prev_cg
+  finally:
+    torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs four GPUs")
+def test_minimax_h3_image_hybrid_tp_sp_ulysses_strategies_cuda():
+  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+  mp.spawn(_run_hybrid_tp_sp_ulysses_cuda, args=(port, ), nprocs=4, join=True)

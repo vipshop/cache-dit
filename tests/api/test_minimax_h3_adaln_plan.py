@@ -50,6 +50,13 @@ class _TinyTransformer(nn.Module):
     self.time_embedder = TimestepEmbedding(in_channels=8, time_embed_dim=16, out_dim=12)
     self.blocks = nn.ModuleList([_TinyBlock() for _ in range(num_blocks)])
 
+  def forward(self, x: torch.Tensor, timesteps: torch.Tensor) -> torch.Tensor:
+    temb = self.time_embedder(
+      self.time_proj(timesteps).to(self.time_embedder.linear_1.weight.dtype))
+    for block in self.blocks:
+      x = block(x, temb)
+    return x
+
 
 def _tables(transformer: _TinyTransformer) -> list[MiniMaxH3ImageAdaLayerNormModulation]:
   return [block.adaln_proj for block in transformer.blocks]
@@ -100,20 +107,23 @@ def test_hits_are_bit_identical_and_pairs_do_not_collide():
   assert tables[0](pair)[0].shape[0] == pair.shape[0] * MINIMAX_H3_MODALITY_NUM
 
 
-def test_plan_slot_registry_does_not_retain_modulation_modules():
+def test_plan_cache_does_not_retain_modulation_modules():
   from cache_dit.offload import adaln_plan as adaln_plan_mod
 
   transformer = _TinyTransformer(num_blocks=1)
   embeddings = adaln_plan_tembeddings(transformer, [[0.5]])
   install_adaln_plan_cache(transformer, embeddings, compute_device="cpu", keep_weights_on="cpu")
-  slot_ids = [int(block.adaln_proj._adaln_slot_id) for block in transformer.blocks]
-  module_ref = weakref.ref(transformer.blocks[0].adaln_proj)
-  assert all(slot_id in adaln_plan_mod._ADALN_PLAN_SLOTS for slot_id in slot_ids)
+  table = transformer.blocks[0].adaln_proj
+  module_ref = weakref.ref(table)
+  ctx_ref = weakref.ref(table._adaln_plan_ctx)
+  assert not hasattr(adaln_plan_mod, "_ADALN_PLAN_SLOTS")
+  assert "_adaln_bank_1" not in table.state_dict()
+  assert "_adaln_active_idx" not in table.state_dict()
+  assert "_adaln_known_tembs_1" not in transformer.time_embedder.state_dict()
 
-  del transformer
+  del table, transformer
   gc.collect()
-  assert module_ref() is None
-  assert all(slot_id not in adaln_plan_mod._ADALN_PLAN_SLOTS for slot_id in slot_ids)
+  assert module_ref() is None and ctx_ref() is None
 
 
 def test_unannounced_timestep_is_recomputed_not_answered_stale():
@@ -214,45 +224,162 @@ def test_adaln_plan_cache_does_not_recompile_under_torch_compile(monkeypatch):
       assert counters["frames"]["total"] == frames_after_warmup
       assert counters["stats"]["unique_graphs"] == graphs_after_warmup
       assert sum(counters["graph_break"].values()) == 0
-      assert "_adaln_slot_id" not in transformer.blocks[0].adaln_proj.state_dict()
+      state_keys = set(transformer.state_dict())
+      assert not any("_adaln_" in key for key in state_keys)
   finally:
     torch._dynamo.reset()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="TP DTensor parking requires CUDA")
-def test_tp_dtensor_adaln_weights_park_on_cpu_and_recompute_on_miss(tmp_path):
-  """TP-sharded `adaln_proj` DTensor weights park on CPU and survive cache hits and misses."""
-  import torch.distributed as dist
-  from torch.distributed.device_mesh import DeviceMesh
-  from torch.distributed.tensor import DTensor, Replicate
-  from torch.distributed.tensor.parallel import ColwiseParallel, parallelize_module
+def test_adaln_plan_compile_fullgraph_graph_break_nan_and_reinstall():
+  """Verify fullgraph=True NaN sentinel, fullgraph=False breaks, and idempotent reinstall."""
 
-  store = dist.FileStore(str(tmp_path / "store"), 1)
-  dist.init_process_group("nccl", store=store, rank=0, world_size=1)
+  class _BreakTr(_TinyTransformer):
+
+    @torch.compiler.disable
+    def _break(self, x: torch.Tensor) -> torch.Tensor:
+      return x
+
+    def forward(self, x: torch.Tensor, timesteps: torch.Tensor) -> torch.Tensor:
+      temb = self.time_embedder(
+        self.time_proj(timesteps).to(self.time_embedder.linear_1.weight.dtype))
+      x = self._break(self.blocks[0](x, temb))
+      for block in self.blocks[1:]:
+        x = block(x, temb)
+      return x
+
+  t_steps = [[0.0], [0.25], [0.75]]
+  x0 = torch.randn(1, 4, 4)
+  for cls, fullgraph in ((_TinyTransformer, True), (_BreakTr, False)):
+    torch._dynamo.reset()
+    counters.clear()
+    try:
+      torch.manual_seed(0)
+      tr = cls(num_blocks=3).eval()
+      with torch.no_grad():
+        expected = [tr(x0, torch.tensor(step)) for step in t_steps]
+        tembs = adaln_plan_tembeddings(tr, t_steps)
+        compiled = (torch.compile(tr, fullgraph=True, backend="eager", dynamic=False)
+                    if fullgraph else tr)
+        if not fullgraph:
+          tr.compile(fullgraph=False, backend="eager", dynamic=False)
+        install_adaln_plan_cache(compiled, tembs, compute_device="cpu", keep_weights_on="cpu")
+        for step, want in zip(t_steps, expected):
+          assert torch.equal(compiled(x0, torch.tensor(step)), want)
+        if fullgraph:
+          assert tr.blocks[0].adaln_proj._adaln_plan_ctx.compiled_lookup is True
+          assert sum(counters["graph_break"].values()) == 0
+          assert counters["stats"]["unique_graphs"] == 1
+          assert torch.isnan(compiled(x0, torch.tensor([0.33]))).all()
+          # Only time_embedder owns _adaln_known_tembs_*; full-graph compile emits 1 isclose.
+          assert hasattr(tr.time_embedder, "_adaln_known_tembs_1")
+          assert not any(hasattr(b.adaln_proj, "_adaln_known_tembs_1") for b in tr.blocks)
+          isclose_counts = []
+
+          def _count_isclose(gm, _example_inputs):
+            isclose_counts.append(
+              sum("isclose" in str(n.target) for n in gm.graph.nodes if n.op == "call_function"))
+            return gm.forward
+
+          torch._dynamo.reset()
+          spy_compiled = torch.compile(tr, fullgraph=True, backend=_count_isclose, dynamic=False)
+          assert torch.equal(spy_compiled(x0, torch.tensor(t_steps[0])), expected[0])
+          assert isclose_counts == [1]
+        else:
+          frames = counters["frames"]["total"]
+          for step, want in zip(t_steps, expected):
+            assert torch.equal(compiled(x0, torch.tensor(step)), want)
+          assert counters["frames"]["total"] == frames
+          assert not torch.equal(expected[0], expected[-1])
+    finally:
+      torch._dynamo.reset()
+
+  # Second install drops stale num_rows and active_idx buffers and does not leak eager temb.
+  torch.manual_seed(1)
+  reinstall_tr = _TinyTransformer(num_blocks=2).eval()
+  with torch.no_grad():
+    unseen = adaln_plan_tembeddings(reinstall_tr, [[0.25]])[0]
+    want_miss = reinstall_tr.blocks[0].adaln_proj(unseen)
+    for steps in ([[0.0], [0.0, 0.999]], [[0.5]]):
+      install_adaln_plan_cache(reinstall_tr, adaln_plan_tembeddings(reinstall_tr, steps),
+                               compute_device="cpu", keep_weights_on="cpu")
+    table = reinstall_tr.blocks[0].adaln_proj
+    assert not hasattr(table, "_adaln_bank_2")
+    assert not hasattr(reinstall_tr.time_embedder, "_adaln_known_tembs_2")
+    assert all(torch.equal(g, w) for g, w in zip(table(unseen), want_miss))
+    ephemeral_temb = adaln_plan_tembeddings(reinstall_tr, [[0.5]])[0]
+    temb_ref = weakref.ref(ephemeral_temb)
+    _ = table(ephemeral_temb)
+    del ephemeral_temb
+    gc.collect()
+    assert temb_ref() is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="AdaLN CUDA Graph replay requires CUDA")
+def test_adaln_plan_single_cuda_graph_multistep_replay():
+  """Single shared CUDA Graph selects per-step GPU bank rows with 0 cudagraph skips."""
+  torch._dynamo.reset()
+  counters.clear()
   try:
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
     torch.manual_seed(0)
-    transformer = _TinyTransformer(num_blocks=1).to(device=device, dtype=torch.bfloat16).eval()
-    table = transformer.blocks[0].adaln_proj
-    parallelize_module(
-      transformer.blocks[0],
-      DeviceMesh("cuda", [0]),
-      {"adaln_proj.linear": ColwiseParallel(output_layouts=Replicate())},
-    )
-    announced = adaln_plan_tembeddings(transformer, [[0.0]])
-    unseen = adaln_plan_tembeddings(transformer, [[0.25]])[0]
+    tr = _TinyTransformer(num_blocks=4).to(device=device, dtype=torch.bfloat16).eval()
+    tr.time_embedder.float()
+    t_steps = [[0.0], [0.25], [0.5], [0.9]]
+    x0 = torch.randn(1, 4, 4, device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+      eager_ref = [tr(x0, torch.tensor(s, device=device)).clone() for s in t_steps]
+      tembs = adaln_plan_tembeddings(tr, t_steps)
+      compiled = torch.compile(tr, fullgraph=True, dynamic=False,
+                               options={"triton.cudagraphs": True, "deterministic": True})
+      install_adaln_plan_cache(compiled, tembs, compute_device=device, keep_weights_on="cpu")
+      first_outs = [compiled(x0, torch.tensor(s, device=device)).clone() for s in t_steps]
+      second_outs = [compiled(x0, torch.tensor(s, device=device)).clone() for s in t_steps]
+      for g1, g2, ref in zip(first_outs, second_outs, eager_ref):
+        assert torch.equal(g1, g2)
+        torch.testing.assert_close(g2, ref, rtol=2e-2, atol=2e-3)
+      assert not torch.equal(second_outs[0], second_outs[-1])
+      assert sum(counters["graph_break"].values()) == 0
+      assert counters["inductor"]["cudagraph_skips"] == 0
+      assert all(b.adaln_proj.linear.weight.device.type == "cpu" for b in tr.blocks)
+      assert torch.isnan(compiled(x0, torch.tensor([0.33], device=device))).all()
+  finally:
+    torch._dynamo.reset()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="TP AdaLN parking requires CUDA")
+def test_tp_adaln_weights_park_on_cpu_and_recompute_on_miss(tmp_path):
+  """TP-sharded `adaln_proj` weights park on CPU and survive cache hits and misses."""
+  import torch.distributed as dist
+  from torch.distributed.device_mesh import DeviceMesh
+  from torch.distributed.tensor import Replicate
+  from torch.distributed.tensor.parallel import ColwiseParallel
+
+  from cache_dit.distributed.tp import ColumnParallelLinear, parallelize_module
+
+  dist.init_process_group("nccl", store=dist.FileStore(str(tmp_path / "store"), 1), rank=0,
+                          world_size=1)
+  try:
+    device = torch.device("cuda", 0)
+    torch.cuda.set_device(device)
+    torch.manual_seed(0)
+    tr = _TinyTransformer(num_blocks=1).to(device=device, dtype=torch.bfloat16).eval()
+    table = tr.blocks[0].adaln_proj
+    parallelize_module(tr.blocks[0], DeviceMesh("cuda", [0]),
+                       {"adaln_proj.linear": ColwiseParallel(output_layouts=Replicate())})
+    announced = adaln_plan_tembeddings(tr, [[0.0]])
+    unseen = adaln_plan_tembeddings(tr, [[0.25]])[0]
     with torch.no_grad():
       refs = [(announced[0], table(announced[0])), (unseen, table(unseen))]
+    install_adaln_plan_cache(tr, announced, compute_device=device, keep_weights_on="cpu")
 
-    install_adaln_plan_cache(transformer, announced, compute_device=device, keep_weights_on="cpu")
-
-    assert isinstance(table.linear.weight, DTensor)
-    assert table.linear.weight.device.type == table.linear.weight._local_tensor.device.type == "cpu"
-    assert table.linear.bias.device.type == table._adaln_slot_id.device.type == "cpu"
+    assert isinstance(table.linear, ColumnParallelLinear)
+    assert type(table.linear.linear.weight) is nn.Parameter
+    assert table.linear.linear.weight.device.type == table.linear.linear.bias.device.type == "cpu"
+    assert table._adaln_bank_1.device.type == table._adaln_active_idx.device.type == "cuda"
     for temb, want in refs:
-      for chunk, ref in zip(table(temb), want):
-        assert not chunk.requires_grad and chunk.grad_fn is None and torch.equal(chunk, ref)
-    assert table.linear.weight.device.type == table._adaln_slot_id.device.type == "cpu"
+      assert all(not c.requires_grad and c.grad_fn is None and torch.equal(c, r)
+                 for c, r in zip(table(temb), want))
+    assert table.linear.linear.weight.device.type == "cpu"
   finally:
     dist.destroy_process_group()

@@ -166,3 +166,27 @@ def test_observer_skips_plain_float_linears() -> None:
 
   # Nothing is quantized yet, so no hook must be installed.
   assert observer.attach(model, refs) == 0
+
+
+def test_observer_rejects_tp_layers(monkeypatch: pytest.MonkeyPatch) -> None:
+  from types import SimpleNamespace
+  import torch.distributed as dist
+
+  from cache_dit.distributed.tp import (
+    ActivationLayout,
+    ColumnParallelLinear,
+    LinearShardSpec,
+    TPGroupRuntime,
+  )
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  holder = torch.nn.Sequential(
+    ColumnParallelLinear(
+      torch.nn.Linear(8, 4, dtype=torch.bfloat16),
+      TPGroupRuntime(SimpleNamespace(group_name="tp")),
+      LinearShardSpec(mode="colwise"),
+      ActivationLayout(),
+    ))
+  with pytest.raises(NotImplementedError, match="QuantizeObserver"):
+    QuantizeObserver(QuantizationObserverConfig(enabled=True)).capture_references(holder)

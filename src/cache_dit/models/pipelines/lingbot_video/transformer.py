@@ -265,7 +265,9 @@ class LingBotVideoBlock(nn.Module):
     # (fp8 / int4) projection reports its storage dtype, and casting the modulated activations to it
     # would quantize them a second time without a scale, in front of torchao's own dynamic
     # quantization. Fall back to the residual-stream dtype in that case.
-    bulk_dtype = self.attn.to_q.weight.dtype
+    to_q = getattr(self.attn.to_q, "linear", self.attn.to_q)
+    to_q_weight = getattr(to_q, "weight", None)
+    bulk_dtype = to_q_weight.dtype if to_q_weight is not None else hidden_states.dtype
     if not bulk_dtype.is_floating_point or bulk_dtype.itemsize < 2:
       bulk_dtype = hidden_states.dtype
     attn_in = (self.norm1(hidden_states) * scale_msa + shift_msa).to(bulk_dtype)

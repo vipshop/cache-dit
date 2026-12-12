@@ -18,7 +18,6 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from .register import (
@@ -28,6 +27,7 @@ from .register import (
   TensorParallelismPlannerRegister,
 )
 from ..config import ParallelismConfig
+from ..tp import parallelize_module
 from ..utils import shard_div_attr
 from ...attention import _dispatch_attention_fn
 from ...logger import init_logger

@@ -528,15 +528,10 @@ class QuantizeConfig:
   # The 'quant_type' will be ignored in this case, each module will quantized to
   # it's specified quantization type.
   components_to_quantize: Optional[Union[List[str], Dict[str, Dict[str, str]]]] = None
-  # Whether to fallback to float8 quantization when float8 per-row or per-block
-  # quantization is not supported for some layers. This is useful for cases when
-  # tensor parallelism is applied, and some layers cannot be quantized to float8
-  # per-row or per-block, e.g, layers applied RowwiseParallel may not support
-  # float8 per-row quantization currently, torch._scaled_mm will raise memory layout
-  # mismatch error when quantized to float8 per-row, setting this flag to True
-  # will fallback to float8 per tensor quantization for those layers, instead of
-  # raising error. (Only support for float8 quantization for now, int8 fallback
-  # is not supported yet.)
+  # Deprecated compatibility no-op. Historical DTensor RowwiseParallel layers
+  # needed a float8 per-tensor fallback to work around torch._scaled_mm stride
+  # mismatches; zero-DTensor TP shards plain contiguous local nn.Linear weights
+  # and quantizes them directly without fallback.
   per_tensor_fallback: bool = True
   # Precision plan is a dict specifying the quantization type for each layer, it will
   # override the quant_type and components_to_quantize. The layers not contained in
@@ -701,8 +696,6 @@ class QuantizeConfig:
                          f"got {self.mxfp4_quantize_device!r}.")
       if self.precision_plan is not None:
         raise ValueError("precision_plan is not supported for MXFP4 quantization yet.")
-      if self.per_tensor_fallback is not True:
-        raise ValueError("per_tensor_fallback is not applicable to MXFP4 quantization.")
 
     # Validate SVDQuant PTQ workflow configuration
     if self.is_svdq():
@@ -716,8 +709,6 @@ class QuantizeConfig:
         raise ValueError("components_to_quantize is not supported for SVDQuant PTQ yet.")
       if self.precision_plan is not None:
         raise ValueError("precision_plan is not supported for SVDQuant PTQ yet.")
-      if self.per_tensor_fallback is not True:
-        raise ValueError("per_tensor_fallback is not supported for SVDQuant PTQ yet.")
       self.svdq_kwargs = _resolve_svdq_kwargs(self.svdq_kwargs)
       stages_unspecified = raw_svdq_kwargs is None or "packed_a4_stages" not in raw_svdq_kwargs
       if precision in ("w1a4", "w2a4") and stages_unspecified:

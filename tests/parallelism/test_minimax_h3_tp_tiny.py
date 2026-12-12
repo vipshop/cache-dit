@@ -9,8 +9,8 @@ This test pins the plumbing itself: one forward of a two-layer fp32 transformer,
 unsharded output on rank 0, with the relative error required to be ≤ 1e-6. Two things make it able to
 fail for the right reason:
 
-* the weights are asserted to be `DTensor`s with sharded placements, because a planner that silently
-  skips sharding would also match bit for bit;
+* the weights are asserted to be pure-local `TensorParallelLinear` shards, because a planner that
+  silently skips sharding would also match bit for bit;
 * the fused SwiGLU projection is checked against its documented layout. The planner interleaves
   `[up, gate]` into one `(up_i, gate_i)` pair per rank, and a missed interleave keeps every shape
   valid while each rank multiplies a gate half with itself — exactly the silent failure this test
@@ -23,19 +23,22 @@ Usage:
 import os
 from datetime import timedelta
 from functools import partial
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from torch.distributed.tensor import DTensor, Replicate
 
-from cache_dit import BlockAdapter, DBCacheConfig, ForwardPattern, enable_cache
+from cache_dit import BlockAdapter, DBCacheConfig, ForwardPattern, QuantizeConfig, enable_cache
 from cache_dit.caching.block_adapters import BlockAdapterRegister
-from cache_dit.distributed import linear_sharding
 from cache_dit.distributed.config import ParallelismConfig
 from cache_dit.distributed.text_encoders import dispatch as text_encoder_dispatch
+from cache_dit.distributed.tp import (
+  ColumnParallelLinear,
+  RowParallelLinear,
+  TensorParallelLinear,
+)
 from cache_dit.distributed.transformers import dispatch as transformer_dispatch
 from diffusers import MiniMaxH3Transformer3DModel
 
@@ -132,23 +135,25 @@ def _relative(out, reference) -> float:
 
 
 def _assert_sharded(transformer: MiniMaxH3Transformer3DModel, tp_size: int) -> None:
-  """Fail when the planner did not actually shard the block stack."""
+  """Fail when the planner did not shard the block stack into pure-local TP layers."""
   block = transformer.transformer_blocks[0]
-  for name, module in (("attn.to_q", block.attn.to_q), ("attn.to_out.0", block.attn.to_out[0]),
+  assert getattr(block.attn, "fused_projections", False)
+  for name, module in (("attn.to_qkv", block.attn.to_qkv), ("attn.to_out.0", block.attn.to_out[0]),
                        ("ff.net.0.proj", block.ff.net[0].proj), ("ff.net.2", block.ff.net[2]),
                        ("adaln_proj.linear", block.adaln_proj.linear)):
-    weight = module.weight
-    assert isinstance(weight, DTensor), f"{name}.weight is not a DTensor: the stack was not sharded"
-    local = weight.to_local()
-    if name == "attn.to_out.0" or name == "ff.net.2":
-      # Rowwise shards the input columns.
-      assert local.shape[1] * tp_size == weight.shape[1], (name, local.shape, weight.shape)
+    assert isinstance(module, TensorParallelLinear), f"{name} is not a TensorParallelLinear"
+    local = module.linear.weight
+    assert type(local) is torch.nn.Parameter, name
+    if isinstance(module, RowParallelLinear):
+      assert local.shape[1] * tp_size == module.in_features, (name, local.shape, module.in_features)
     else:
-      assert local.shape[0] * tp_size == weight.shape[0], (name, local.shape, weight.shape)
+      assert local.shape[0] * tp_size == module.out_features, (name, local.shape,
+                                                               module.out_features)
   # Replicated on purpose: `forward` scatters the packed rows with global indices.
   for name, module in (("proj_in", transformer.proj_in), ("proj_out", transformer.proj_out),
                        ("context_embedder", transformer.context_embedder)):
-    assert not isinstance(module.weight, DTensor), f"{name} must stay replicated"
+    assert not isinstance(module, TensorParallelLinear), f"{name} must stay replicated"
+    assert type(module.weight) is torch.nn.Parameter, f"{name} must stay replicated"
 
 
 def _run_rank(rank: int, world: int) -> None:
@@ -251,8 +256,6 @@ def _build_text_encoder():
 
 
 def _assert_parameters_match(reference, candidate):
-  assert set(candidate._rowwise_layers) == set(reference._rowwise_layers)
-  assert set(candidate._colwise_layers) == set(reference._colwise_layers)
   reference_params = dict(reference.named_parameters())
   candidate_params = dict(candidate.named_parameters())
   assert candidate_params.keys() == reference_params.keys()
@@ -261,11 +264,7 @@ def _assert_parameters_match(reference, candidate):
     assert actual.shape == expected.shape, name
     assert actual.stride() == expected.stride(), name
     assert actual.requires_grad == expected.requires_grad, name
-    assert isinstance(actual, DTensor) == isinstance(expected, DTensor), name
-    if isinstance(expected, DTensor):
-      assert actual.placements == expected.placements, name
-      assert actual.device_mesh == expected.device_mesh, name
-      expected, actual = expected.to_local(), actual.to_local()
+    assert type(actual) is torch.nn.Parameter and type(expected) is torch.nn.Parameter, name
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=lambda msg: f"{name}: {msg}")
 
 
@@ -294,8 +293,6 @@ def _run_gloo(rank, world_size, rendezvous, check):
 
 
 def _check_hybrid_local_weight_shards(rank, device):
-  from cache_dit.distributed.transformers import minimax_h3
-
   native_dit, local_dit = _build(device), _build(device)
   native_te, local_te = _build_text_encoder(), _build_text_encoder()
   for dit in (native_dit, local_dit):
@@ -307,22 +304,12 @@ def _check_hybrid_local_weight_shards(rank, device):
   enable_cache(native_dit,
                parallelism_config=ParallelismConfig(**degrees, extra_parallel_modules=[native_te]))
   config = ParallelismConfig(**degrees, local_weight_shards=True, extra_parallel_modules=[local_te])
-  block = local_dit.transformer_blocks[-1]
-  weights = {
-    "attn.to_q": block.attn.to_q.weight,
-    "ff.net.0.proj": block.ff.net[0].proj.weight,
-    "ff.net.2": block.ff.net[2].weight,
-    "text_encoder.q_proj": local_te.model.language_model.layers[-1].self_attn.q_proj.weight,
-  }
-  initialize = Mock(wraps=linear_sharding.local_parameter)
-  with (
-      patch.object(linear_sharding, "local_parameter", initialize),
-      patch.object(minimax_h3, "local_parameter", initialize),
-  ):
-    enable_cache(local_dit, parallelism_config=config)
-  initialized = {id(call.args[0]) for call in initialize.call_args_list}
-  local_weights = {name for name, weight in weights.items() if id(weight) in initialized}
-  assert local_weights == {"attn.to_q", "ff.net.0.proj", "text_encoder.q_proj"}, local_weights
+  enable_cache(local_dit, parallelism_config=config)
+  _assert_sharded(local_dit, 2)
+  assert isinstance(local_te.model.language_model.layers[-1].self_attn.q_proj,
+                    ColumnParallelLinear)
+  assert all(type(p) is torch.nn.Parameter for p in local_dit.parameters())
+  assert all(type(p) is torch.nn.Parameter for p in local_te.parameters())
 
   _assert_parameters_match(native_dit, local_dit)
   _assert_parameters_match(native_te, local_te)
@@ -404,12 +391,28 @@ def test_local_weight_shards_uses_planner_registration(prepare, register, regist
     assert apply(module, config) is expected_mesh
 
 
-def test_local_weight_shards_rejects_a_baked_tp_plan():
+def test_local_weight_shards_and_tp_sp_planner_guards():
+  from cache_dit.distributed.transformers.minimax_h3 import MiniMaxH3TensorParallelismPlanner
+  from cache_dit.models.pipelines.fast_h3 import FastH3Transformer3DModel
+
   transformer = _build("cpu")
   transformer._cache_dit_tp_plan = {"tp_size": 2, "layers": {}}
   with pytest.raises(ValueError, match="baked TP shard plan"):
     transformer_dispatch._prepare_transformer_tp(
       transformer, ParallelismConfig(tp_size=2, local_weight_shards=True))
+
+  transformer_dispatch._activate_tp_planners()
+  fast_h3_stub = FastH3Transformer3DModel.__new__(FastH3Transformer3DModel)
+  with pytest.raises(ValueError, match="supports_tp_sp=True"):
+    transformer_dispatch._prepare_transformer_tp(
+      fast_h3_stub, ParallelismConfig(tp_size=2, tp_sequence_parallel=True))
+
+  per_tensor_ckpt = torch.nn.Module()
+  per_tensor_ckpt._is_quantized = True
+  per_tensor_ckpt._quantize_config = QuantizeConfig(quant_type="float8_per_tensor")
+  with pytest.raises(ValueError, match="float8_per_tensor"):
+    MiniMaxH3TensorParallelismPlanner().apply(
+      per_tensor_ckpt, ParallelismConfig(tp_size=2, tp_sequence_parallel=True))
 
 
 def _check_local_weight_retry(rank, device):
@@ -443,13 +446,15 @@ def _check_local_weight_retry(rank, device):
   assert enable() is pipe
   assert pipe._context_manager is context
   assert dit._is_parallelized and te._is_parallelized
-  assert isinstance(projection.weight, DTensor)
+  sharded_proj = te.model.language_model.layers[-1].self_attn.q_proj
+  assert isinstance(sharded_proj, ColumnParallelLinear)
+  assert type(sharded_proj.linear.weight) is torch.nn.Parameter
   assert dit(**_inputs(device, video_rows=8))[0].numel()
   assert _text_hidden_state(te).numel()
 
-  sharded = projection.weight
+  sharded = sharded_proj.linear.weight
   enable()
-  assert projection.weight is sharded
+  assert te.model.language_model.layers[-1].self_attn.q_proj.linear.weight is sharded
 
 
 def _check_multi_transformer_preflight(rank, device):
@@ -470,8 +475,8 @@ def _check_multi_transformer_preflight(rank, device):
   if rank == 1:
     projection.weight = weight
   enable_cache(adapter, parallelism_config=config)
-  assert isinstance(first.transformer_blocks[0].attn.to_q.weight, DTensor)
-  assert isinstance(second.transformer_blocks[0].attn.to_q.weight, DTensor)
+  assert isinstance(first.transformer_blocks[0].attn.to_qkv, ColumnParallelLinear)
+  assert isinstance(second.transformer_blocks[0].attn.to_qkv, ColumnParallelLinear)
 
 
 def _check_planner_scope(device):
@@ -490,35 +495,53 @@ def _check_planner_scope(device):
   te = _build_text_encoder()
   config.extra_parallel_modules = [te]
   enable_parallelism(dit, config)
-  assert isinstance(dit.transformer_blocks[0].attn.to_q.weight, DTensor)
-  assert isinstance(te.model.language_model.layers[0].self_attn.q_proj.weight, DTensor)
+  assert isinstance(dit.transformer_blocks[0].attn.to_q, ColumnParallelLinear)
+  assert isinstance(te.model.language_model.layers[0].self_attn.q_proj, ColumnParallelLinear)
 
   config = ParallelismConfig(tp_size=2, local_weight_shards=True)
   dit = parallelize_transformer(_build(device), config)
-  assert isinstance(dit.transformer_blocks[0].attn.to_q.weight, DTensor)
+  assert isinstance(dit.transformer_blocks[0].attn.to_qkv, ColumnParallelLinear)
   te = parallelize_text_encoder(_build_text_encoder(), config)
-  assert isinstance(te.model.language_model.layers[0].self_attn.q_proj.weight, DTensor)
+  assert isinstance(te.model.language_model.layers[0].self_attn.q_proj, ColumnParallelLinear)
+
+
+def _check_2d_sp_parity_and_consensus(rank, device):
+  # Odd (5+7+5=17) and even (5+7+6=18) packed sequence lengths under 2D SP.
+  for video_rows in (5, 6):
+    ref_dit, sp_dit = _build(device), _build(device)
+    inputs = _inputs(device, video_rows=video_rows)
+    ref_out = ref_dit(**inputs)
+    enable_cache(sp_dit,
+                 parallelism_config=ParallelismConfig(tp_size=2, tp_sequence_parallel=True))
+    sp_out = sp_dit(**inputs)
+    ok = all(o.shape == r.shape and _relative(o, r) < 1e-5 for o, r in zip(sp_out, ref_out))
+    flag = torch.tensor([int(ok)], dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+    assert int(flag.item()) == 1, f"MiniMax-H3 2D SP mismatch (video_rows={video_rows})"
+
+  mismatch_dit = _build(device)
+  enable_cache(mismatch_dit,
+               parallelism_config=ParallelismConfig(tp_size=2, tp_sequence_parallel=True))
+  raised = False
+  try:
+    mismatch_dit(**_inputs(device, video_rows=6 if rank == 0 else 8))
+  except ValueError as exc:
+    raised = "mismatched" in str(exc)
+  flag = torch.tensor([int(raised)], dtype=torch.int32)
+  dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+  assert int(flag.item()) == 1, "Expected ValueError on mismatched per-rank sequence lengths"
 
 
 def _check_preflight_retry(rank, device):
   _check_planner_scope(device)
   _check_local_weight_retry(rank, device)
   _check_multi_transformer_preflight(rank, device)
-
-  local_parameter = linear_sharding.local_parameter
-
-  def wrong_placement(param, local, mesh, _placement):
-    return local_parameter(param, local, mesh, Replicate())
-
-  with patch.object(linear_sharding, "local_parameter", wrong_placement):
-    with pytest.raises(ValueError, match="Cannot distribute a DTensor with placements"):
-      enable_cache(_build(device),
-                   parallelism_config=ParallelismConfig(tp_size=2, local_weight_shards=True))
+  _check_2d_sp_parity_and_consensus(rank, device)
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
 def test_minimax_h3_local_weight_preflight_retry(tmp_path):
-  """Check the selected planners, retry a preflight failure, and propagate DTensor errors."""
+  """Check planner scope, preflight retry, and 2D SP parity/shape consensus on Gloo."""
   mp.spawn(_run_gloo,
            args=(2, f"file://{tmp_path}/local-weight-preflight", _check_preflight_retry),
            nprocs=2)

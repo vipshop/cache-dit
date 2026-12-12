@@ -581,7 +581,12 @@ class CachedAdapter:
             cls._warn_zero_cache(block_adapter, context_manager)
             return outputs
 
-        # Assigned after `functools.wraps`, which copies the wrapped call's `__dict__` over.
+        # Assigned after `functools.wraps`, which copies the wrapped call's `__dict__` over;
+        # strip inherited cache-dit internal keys so unlinking a sibling wrapper releases its GC
+        # edge while preserving any user attributes on `original_call`.
+        for key in list(new_call.__dict__):
+          if key.startswith("_cache_dit_"):
+            del new_call.__dict__[key]
         new_call._cache_dit_call_original = original_call
         new_call._cache_dit_call_released = False
         new_call._cache_dit_contexts = (flatten_contexts, contexts_kwargs,
@@ -632,8 +637,11 @@ class CachedAdapter:
                          "seacache_ab_schedule so later requests cannot run past the schedule.")
     parallelism_config = None
     for transformer in BlockAdapter.flatten(block_adapter.transformer):
-      cp_config = getattr(transformer, "_cp_config", None)
       parallel_config = getattr(transformer, "_parallelism_config", None)
+      if getattr(parallel_config, "tp_sequence_parallel", False):
+        parallelism_config = parallel_config
+        break
+      cp_config = getattr(transformer, "_cp_config", None)
       parallelism_config = cp_config if cp_config is not None else parallel_config
       if parallelism_config is not None:
         break
@@ -745,14 +753,10 @@ class CachedAdapter:
         cls._config_messages(**contexts_kwargs[i])
       return flatten_contexts, contexts_kwargs
 
-    # `flatten` returns a bare modifier unchanged, so it is wrapped first: an adapter that was
-    # already normalized reaches this point with `params_modifiers=ParamsModifier(...)`.
+    # Wrap before flattening so a bare ParamsModifier on an already-normalized adapter stays a list.
     flatten_modifiers: List[ParamsModifier] = BlockAdapter.flatten([block_adapter.params_modifiers])
 
     if len(flatten_modifiers) < len(contexts_kwargs):
-      # Silently dropping the tail would leave the remaining contexts on the base config, which
-      # reads as "configured" while it is not: the classic Wan2.2 case is a per-transformer warmup
-      # that only reaches the first denoiser.
       logger.warning(f"params_modifiers supplies {len(flatten_modifiers)} modifier(s) for "
                      f"{len(contexts_kwargs)} cache context(s); context(s) "
                      f"{flatten_contexts[len(flatten_modifiers):]} keep the base cache config. "
@@ -770,27 +774,18 @@ class CachedAdapter:
 
   @classmethod
   @torch.compiler.disable
-  def _warn_zero_cache(cls,
-                       block_adapter: BlockAdapter,
-                       context_manager: Any,
-                       only_when_run_finished: bool = False) -> None:
+  def _warn_zero_cache(
+    cls,
+    block_adapter: BlockAdapter,
+    context_manager: Any,
+    only_when_run_finished: bool = False,
+  ) -> None:
     """Warn once per context that ran denoising steps without ever hitting the cache.
-
-    A zero-hit context is not an error -- a strict threshold, an all-compute mask or an explicit
-    ``max_cached_steps=0`` all produce one -- but two of its causes are silent misconfigurations
-    that look like a working cache: a warmup window longer than the steps a transformer actually
-    runs (Wan2.2's high-noise denoiser runs only the first slice of the schedule), and a
-    ``steps_computation_mask`` that marks every step as compute. Both are reported here with the
-    numbers, because nothing downstream prints them: the summary shows cached steps, and zero of
-    them reads the same as "cache disabled on purpose".
 
     :param block_adapter: Normalized adapter whose contexts are inspected.
     :param context_manager: Manager that owns the contexts.
-    :param only_when_run_finished: Judge only once the run is over. The persistent path calls this
-      after every single forward, where a healthy run is indistinguishable from a misconfigured
-      one for as long as it is still inside its warmup window. It therefore needs a configured
-      ``num_inference_steps`` to know when a run ended: a transformer-only context whose step count
-      is unknown is never judged here.
+    :param only_when_run_finished: Judge only once configured `num_inference_steps` have completed
+      (used on the persistent transformer-only path, which runs after every forward).
     """
 
     warned = getattr(context_manager, "_cache_dit_zero_cache_warned", None)
@@ -800,37 +795,23 @@ class CachedAdapter:
 
     contexts = getattr(context_manager, "_cached_context_manager", None)
     if not isinstance(contexts, dict):
-      # A diagnostic must never fail a generation: a downstream manager that keeps its contexts
-      # somewhere else is not worth raising over.
       return
     for name in BlockAdapter.flatten(block_adapter.unique_blocks_name):
       if name in warned:
         continue
       context = contexts.get(name)
       if context is None:
-        # A diagnostic must never fail a generation: a context name that drifted after a partial
-        # release is not worth raising over.
         continue
       cache_config = context.cache_config
       executed = context.executed_steps
-      if only_when_run_finished:
-        steps = cache_config.num_inference_steps
-        if steps is None or executed < steps:
-          # This path runs after every single forward, and without a known run length there is no
-          # signal that says "the run is over": a healthy run and a misconfigured one look the same
-          # while it is still inside its warmup window, and past it a single missed step says
-          # nothing about the rest. Judging here would report every transformer-only inference, so
-          # the persistent path only reports what a configured step count can prove. A staged
-          # denoiser that runs part of the schedule must therefore set its own `num_inference_steps`.
-          continue
-      # Both CFG branches count: a context whose conditional branch hits while the unconditional
-      # one never does is a hit, and one where neither does is a miss.
-      hits = (context.get_accumulated_cached_steps() + context.get_cfg_accumulated_cached_steps())
+      steps = cache_config.num_inference_steps
+      if only_when_run_finished and (steps is None or executed < steps):
+        continue
+      hits = context.get_accumulated_cached_steps() + context.get_cfg_accumulated_cached_steps()
       if executed <= 0 or hits > 0:
         continue
       warned.add(name)
       if cache_config.max_cached_steps == 0:
-        # An explicit opt-out: zero hits is the requested behaviour, not a misconfiguration.
         continue
       warmup = set(context.warmup_steps)
       if all(step in warmup for step in range(executed)):
@@ -1019,10 +1000,6 @@ class CachedAdapter:
 
         if context_manager.persistent_context and context_manager.is_pre_refreshed():
           cls.apply_stats_hooks(block_adapter)
-          # A transformer-only adapter has no per-call wrapper, so this is the only place its
-          # contexts are seen after a run -- and it is exactly where a too-long warmup silently
-          # produces a zero-hit context. It runs after every single forward, so it may only judge
-          # once the run is over.
           cls._warn_zero_cache(block_adapter, context_manager, only_when_run_finished=True)
 
       return outputs
@@ -1199,7 +1176,8 @@ class CachedAdapter:
       disable_ray_module_parallelism(transformer)
       if hasattr(transformer, "_original_forward"):
         original_forward = transformer._original_forward
-        transformer.forward = original_forward.__get__(transformer)
+        transformer.forward = (original_forward.__get__(transformer)
+                               if hasattr(original_forward, "__get__") else original_forward)
         del transformer._original_forward
       if hasattr(transformer, "_is_cached"):
         del transformer._is_cached
@@ -1290,14 +1268,17 @@ class CachedAdapter:
       remove_stats,
     )
 
-    # maybe release parallelism stats
+    # maybe release parallelism stats without tearing down persistent tp_overlap sessions
     from ...distributed import remove_parallelism_stats
+
+    def _release_parallelism_stats(module):
+      return remove_parallelism_stats(module, release_overlap=False)
 
     cls.release_hooks(
       pipe_or_adapter,
-      remove_parallelism_stats,
-      remove_parallelism_stats,
-      remove_parallelism_stats,
+      _release_parallelism_stats,
+      _release_parallelism_stats,
+      _release_parallelism_stats,
     )
 
     # maybe release quantization stats

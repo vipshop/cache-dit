@@ -11,11 +11,9 @@ from .wNa4 import SVDQWNA4Linear
 from .wNa8 import SVDQW4A8Linear
 from .wNa8 import SVDQW8A8Linear
 from .w6a6 import SVDQW6A6Linear
-from .dtensor import SVDQW4A4ShardLinear
 
 __all__ = [
   "SVDQW4A4Linear",
-  "SVDQW4A4ShardLinear",
   "SVDQW1A4Linear",
   "SVDQW2A4Linear",
   "SVDQW3A4Linear",

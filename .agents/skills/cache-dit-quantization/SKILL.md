@@ -42,7 +42,7 @@ user-invocable: true
 
 - **TorchAO online quantization**（`quant_type` 直接是 torchao 类型）：`float8_per_row`（推荐）、`float8_per_tensor`、`float8_per_block`、`float8_weight_only`、`int8_per_row`、`int8_per_tensor`、`int8_weight_only`、`int4_weight_only`、`nvfp4`、`nvfp4_weight_only`。
 - **MindIE-SD online INT8**（`quant_type="w8a8_npu"`，默认选择 MindIE-SD）：Ascend 单卡原生 `generate`、Ray `generate` 与 `serve`。适用范围和示例见 `QUANTIZATION.md` 的 “MindIE-SD dynamic INT8 on Ascend”。
-- **cache-dit native FP8 / NVFP4**（`backend="cache_dit"` + 三种 `float8_*` 或 `nvfp4`）：自有量化与 CuTe GEMM；`per_row` = 激活 per-token + 权重 per-output-channel，`per_block` = 激活 `(1,128)` + 权重 `(128,128)` 且逐 K block 重标定。无 torchao runtime 依赖；online native FP8 与已序列化的 native checkpoint 均支持 TP 本地分片重量化（`QW8A8ShardLinear` / `NVFP4ShardLinear`，在线 TP 下拒绝 `fp8_fused_mlp=True` 与 observer；SM120 TP2/TP4 可通过 `tp_overlap=true` 开启 GEMM + PCIe AllReduce 重叠）。`per_tensor_fallback` 对该后端无效。
+- **cache-dit native FP8 / NVFP4**（`backend="cache_dit"` + 三种 `float8_*` 或 `nvfp4`）：自有量化与 CuTe GEMM；`per_row` = 激活 per-token + 权重 per-output-channel，`per_block` = 激活 `(1,128)` + 权重 `(128,128)` 且逐 K block 重标定。无 torchao runtime 依赖；online native FP8/NVFP4 与已序列化的 native checkpoint 均经纯本地 `TensorParallelLinear` + `quantization/shard.py` 支持 TP 本地分片重量化（在线 TP/2D SP 支持 `fp8_fused_mlp=True`；SM120 TP2/TP4 可通过 `tp_overlap=true` 开启 GEMM + PCIe AR/RS/AG 重叠）。`per_tensor_fallback` 对该后端无效。
 - **SVDQuant W4A4 / W8A8 / W4A8 / W1A4 / W2A4 / W3A4**（`svdq_{int4,nvfp4,fp8,w4a8,w1a4,w2a4,w3a4}_r{rank}[_dq]`，A8 格式 rank 为 32/64/128，W1/W2A4 为 0/32/64/128/256/512）：有 `_dq` 后缀是 DQ（无校准），无后缀是 PTQ（需要校准）。七者共用 `{quant_type}.safetensors + quant_config.json` 与 `cache_dit.load`；manifest 的 `precision` 决定运行时模块与解包路径，不能混用。W4A8 是 E4M3 激活 + packed E2M1 残差权重；W1/2/3A4 是 E2M1 激活 + 1/2/3-bit packed 残差权重，持久 checkpoint 保持低位宽，forward 用单层瞬时 E2M1 workspace 与 producer 双流并行，再走 W4A4。W1/W2 默认 `packed_a4_stages=3`，在 per-16 FP8 scale 之外增加 2-bit E2M1 exponent（`wmicroscales`）；`packed_a4_inner_group` 默认 4，可显式设 2 让每 2 个 K 元素共享 exponent（W1/W2 三阶段限定，micro 行宽翻倍）。显式 stages=2 回到标准 NVFP4，W3 固定 stages=2/inner_group=4。FLUX 实测 W2 r32+g2 可正常出图（约 5.15GiB/6.78s），但 W1 r32/r64+g2 仍无效。FLUX 实测 rank512 的 LoRA 占 23.2%，W2r512s3 总权重约 9.27GiB 高于 W4A4r32 6.53GiB，只承诺质量救援，不作为省显存配置。唯一公共模块级量化入口是 `wNaN.py::quantize_svdq_wNaN`，加载入口为 `load_svdq`；A4/A8 共用的 PTQ/DQ/checkpoint 家族实现是 `wNaN.py::_quantize_svdq_wNaN`。单层量化器均为私有语义函数：`wNa4.py` 提供 `_quantize_svdq_w1a4/_w2a4/_w3a4/_wNa4`，`wNa8.py` 提供 `_quantize_svdq_w8a8/_w4a8`；A4/A8 注册表统一返回 `(module, config) -> module` 处理器，INT4/NVFP4 由 `wNa4.py::_quantize_svdq_w4a4` 在同一函数内按 config 选择 DQ/PTQ，通用入口不再特判调用约定，也不包含格式量化逻辑；`partial` 仅存在于各格式注册表，用于把私有单层量化器绑定成模块处理器。`wNa4.py` 含 W4A4/W1A4/W2A4/W3A4，`wNa8.py` 含 W8A8/W4A8，`linear.py` 仅为所有 SVDQ Linear 的公共 facade；W8A8 明确拒绝 INT8 源权重。
 
 门槛与依赖（细节与最新版本要求见 `QUANTIZATION.md` 的 Overview）：
@@ -59,7 +59,7 @@ user-invocable: true
 | svdq_fp8_* | >=sm120 | cache-dit CUDA 扩展；仅 BF16 源权重，支持在线 TP/DTensor 本地分片与 SM120 `tp_overlap`（不支持 TP 下 `serialize_to`） |
 | svdq_w4a8_* / svdq_w{1,2,3}a4_* | >=sm120 | cache-dit CUDA 扩展；仅 BF16 源权重，不支持 TP/DTensor |
 
-分布式（CP/TP）场景优先 float8，避免 int4/nvfp4 的运行时不兼容；TorchAO 路径下需避开 **`float8_per_block`**（TorchAO online/DTensor 分布式暂不支持），若需在 TP 下使用 `float8_per_block` 请改用 `backend="cache_dit"` 的 native FP8 路径（在线 `quantize_fp8` 或 `native_shard.py` checkpoint 加载后按 TP 本地重量化）。
+分布式（CP/TP）场景优先 float8，避免 int4/nvfp4 的运行时不兼容；TorchAO 路径下需避开 **`float8_per_block`**，若需在 TP 下使用 `float8_per_block` 请改用 `backend="cache_dit"` 的 native FP8 路径（在线 `quantize_fp8` 或 `quantization/shard.py` 按纯本地 TP 分片重量化）。
 
 ## 3. 公共 API 表面
 

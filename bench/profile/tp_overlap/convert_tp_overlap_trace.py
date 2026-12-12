@@ -46,6 +46,7 @@ _STREAM_PATTERNS = (
   ("gemm", GEMM_HINTS),
   ("non_gemm_main", NON_GEMM_MAIN_HINTS),
 )
+_OVERLAP_OP_HINTS = ("gemm_allreduce", "gemm_reducescatter", "allgather_gemm")
 _SYNC_PROTOCOL = "csrc/kernels/gc_tp/comm_tp2_ce.cu"
 _SYNC_NOTE = ("Synthetic interval inferred from csrc/kernels/gc_tp/comm_tp2_ce.cu; "
               "CUPTI does not emit GPU activity records for cuStreamBatchMemOp_v2.")
@@ -214,7 +215,7 @@ def _infer_projection_tag(inv_start: float, prev_end: float, main_evs: Sequence[
   names = " ".join(e.get("name", "").lower() for e in between)
   if any(h in names for h in ATTN_OUT_HINTS):
     return "attn.to_out"
-  if ("silu" in names or "gelu" in names
+  if (any(h in names for h in ("silu", "gelu", "swiglu"))
       or (prev_end > 0 and 1 <= len(between) <= 20 and any(h in names for h in GEMM_HINTS))):
     return "ffn.down_proj"
   return {0: "attn.to_out", 1: "ffn.down_proj"}.get(seq_in_fx, "tp_overlap")
@@ -263,7 +264,7 @@ def cluster_tp_overlap_invocations(
     (e["ts"], e["ts"] + e["dur"]) for e in events
     if e.get("pid") == roles.pid and e.get("tid") == roles.main_compute and e.get("ph") == "X"
     and e.get("cat") == "gpu_user_annotation" and "CompiledFxGraph" in e.get("name", ""))
-  fx_counts, invocations, prev_end = Counter(), [], -1.0
+  fx_counts, invocations, prev_end, prev_tag = Counter(), [], -1.0, ""
   for idx, (ext_id, evs) in enumerate(raw_clusters):
     inv_start, inv_end = min(e["ts"] for e in evs), max(e["ts"] + e["dur"] for e in evs)
     fx_idx = next(
@@ -272,10 +273,15 @@ def cluster_tp_overlap_invocations(
     if fx_idx is not None:
       seq_in_fx = fx_counts[fx_idx]
       fx_counts[fx_idx] += 1
-    proj_tag = _infer_projection_tag(inv_start, prev_end, main_evs, main_starts, seq_in_fx)
-    prev_end = inv_end
     op_name = (overlap_cpu_ops[ext_id]["name"].split("::")[-1]
                if ext_id in overlap_cpu_ops else "tp_overlap") or "tp_overlap"
+    is_ag = ("allgather_gemm" in op_name or (roles.compute_gc is not None and all(
+      e["tid"] == roles.ce_dma for e in evs)))
+    if is_ag:
+      proj_tag = "ffn.up_proj" if prev_tag == "attn.to_out" else "attn.to_qkv"
+    else:
+      proj_tag = _infer_projection_tag(inv_start, prev_end, main_evs, main_starts, seq_in_fx)
+    prev_end, prev_tag = inv_end, proj_tag
     inv = Invocation(idx, proj_tag, op_name)
     for ev in evs:
       (inv.compute if ev["tid"] == roles.compute_gc else inv.ce if ev["tid"] == roles.ce_dma else
@@ -384,9 +390,12 @@ def _build_inferred_sync_and_flows(
               "entry_event_fork",
               inv,
               delay_after=20.0)
+    gemm_gap_label = ("send_buf_free / CPU launch gap"
+                      if "reducescatter" in inv.op_name else "CPU launch starvation gap")
+    gemm_gap_reason = ("rs_send_buf_or_cpu_gap"
+                       if "reducescatter" in inv.op_name else "cpu_launch_starvation")
     for a, b in pairwise(gemms):
-      add_gap(a, b, a, starvation_threshold_us, math.inf, "CPU launch starvation gap",
-              "cpu_launch_starvation", inv)
+      add_gap(a, b, a, starvation_threshold_us, math.inf, gemm_gap_label, gemm_gap_reason, inv)
     if gemms and tails:
       add_gap(gemms[-1], tails[0], tails[0], 1.0, math.inf, "comm_done + MemOp[W2] PCIe drain",
               "pcie_dma_drain_wait", inv)
@@ -493,8 +502,9 @@ def convert_trace(
   overlap_cpu_ops = {
     ext_id: ev
     for ev in orig_events if ev.get("ph") == "X" and ev.get("cat") == "cpu_op"
-    and "overlap_" in ev.get("name", "") and "gemm_allreduce" in ev.get("name", "") and isinstance((
-      ext_id := ev.get("args", {}).get("External id")), int)
+    and "overlap_" in ev.get("name", "")
+    and any(h in ev.get("name", "") for h in _OVERLAP_OP_HINTS)
+    and isinstance((ext_id := ev.get("args", {}).get("External id")), int)
   }
 
   roles_by_pid = {pid: detect_stream_roles(orig_events, pid) for pid in gpu_pids}
@@ -544,7 +554,7 @@ def convert_trace(
       out_events.append(ev)
 
   spill_counts, relocated_counts = Counter(), Counter()
-  corr_to_new_tid, orig_id_to_new_tid = {}, {}
+  corr_to_new_tid, corr_ts_to_new_tid, orig_id_to_new_tid = {}, {}, {}
   exec_by_final_tid = defaultdict(list)
   active_tids, spill_lanes = defaultdict(set), defaultdict(set)
 
@@ -580,10 +590,14 @@ def convert_trace(
       orig_id_to_new_tid[orig_id] = new_tid
       if (corr := ev["args"].get("correlation")) is not None:
         corr_to_new_tid[(pid, orig_tid, corr)] = new_tid
+        corr_ts_to_new_tid[(pid, orig_tid, corr, ev["ts"])] = new_tid
 
   rewritten_ac2g = 0
   for f_ev in ac2g_f_events:
-    new_tid = corr_to_new_tid.get((f_ev["pid"], f_ev["tid"], f_ev.get("id")))
+    corr = f_ev.get("id")
+    new_tid = corr_ts_to_new_tid.get((f_ev["pid"], f_ev["tid"], corr, f_ev.get("ts")))
+    if new_tid is None:
+      new_tid = corr_to_new_tid.get((f_ev["pid"], f_ev["tid"], corr))
     if new_tid is not None and new_tid != f_ev["tid"]:
       f_ev["tid"] = new_tid
       rewritten_ac2g += 1
@@ -762,7 +776,8 @@ def verify_invariants(orig_trace: dict[str, Any], out_trace: dict[str, Any]) -> 
   orig_exec, out_exec = count_exec(orig_evs), count_exec(out_evs)
   exec_conserved = orig_exec == out_exec
 
-  by_lane, ann_by_lane, exec_corr_tid = defaultdict(list), defaultdict(list), {}
+  by_lane, ann_by_lane = defaultdict(list), defaultdict(list)
+  exec_corr_tids, exec_corr_ts_tids = defaultdict(set), defaultdict(set)
   gpu_pids = _discover_gpu_pids(out_evs)
   for ev in out_evs:
     if ev.get("pid") not in gpu_pids or ev.get("ph") != "X":
@@ -771,7 +786,8 @@ def verify_invariants(orig_trace: dict[str, Any], out_trace: dict[str, Any]) -> 
     if cat in GPU_EXEC_CATS or cat == "tp_overlap_inferred_sync":
       by_lane[(ev["pid"], ev["tid"])].append((ev["ts"], ev["ts"] + ev["dur"]))
       if cat in GPU_EXEC_CATS and (corr := ev.get("args", {}).get("correlation")) is not None:
-        exec_corr_tid[(ev["pid"], corr)] = ev["tid"]
+        exec_corr_tids[(ev["pid"], corr)].add(ev["tid"])
+        exec_corr_ts_tids[(ev["pid"], corr, ev["ts"])].add(ev["tid"])
     elif cat == "gpu_user_annotation":
       ann_by_lane[(ev["pid"], ev["tid"])].append((ev["ts"], ev["ts"] + ev["dur"]))
 
@@ -797,10 +813,14 @@ def verify_invariants(orig_trace: dict[str, Any], out_trace: dict[str, Any]) -> 
 
   ac2g_checked = ac2g_mismatches = 0
   for ev in out_evs:
-    if (ev.get("pid") in gpu_pids and ev.get("ph") == "f" and ev.get("cat") == "ac2g"
-        and (exp_tid := exec_corr_tid.get((ev["pid"], ev.get("id")))) is not None):
+    if ev.get("pid") not in gpu_pids or ev.get("ph") != "f" or ev.get("cat") != "ac2g":
+      continue
+    corr = ev.get("id")
+    exp_tids = exec_corr_ts_tids.get((ev["pid"], corr, ev.get("ts"))) or exec_corr_tids.get(
+      (ev["pid"], corr))
+    if exp_tids:
       ac2g_checked += 1
-      ac2g_mismatches += int(exp_tid != ev["tid"])
+      ac2g_mismatches += int(ev["tid"] not in exp_tids)
 
   return {
     "exec_conserved":

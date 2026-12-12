@@ -810,7 +810,7 @@ class SVDQW4A4Linear(nn.Module):
     return self._forward_plain(x, output)
 
   def _forward_plain(self, x: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
-    """Run forward without DTensor awareness."""
+    """Run forward on a plain local tensor."""
     if x.ndim < 2:
       raise ValueError(f"input must have shape [..., in_features], got {tuple(x.shape)}.")
     *leading_shape, channels = x.shape
@@ -1311,8 +1311,6 @@ def _quantize_svdq_wNa4(
   from .quantizer import compute_smooth_scale
   if not isinstance(linear, nn.Linear):
     raise TypeError(f"Expected nn.Linear, got {type(linear)}.")
-  if type(linear.weight).__name__ == "DTensor":
-    raise NotImplementedError("Packed W1/W2/W3 quantization does not support DTensor/TP weights.")
   if linear.weight.dtype != torch.bfloat16:
     raise ValueError(f"Packed W1/W2/W3 requires BF16 source weights, got {linear.weight.dtype}.")
   device = torch.device(device or linear.weight.device)

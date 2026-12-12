@@ -7,12 +7,12 @@ from torch.distributed.tensor.parallel import (
   ParallelStyle,
   ColwiseParallel,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from ...utils import maybe_empty_cache
 from ..config import ParallelismConfig
-from ..linear_sharding import shard_linear_weights, validate_local_weight_shards
+from ..linear_sharding import validate_local_weight_shards
+from ..tp import parallelize_module
 
 from .register import (
   TextEncoderTensorParallelismPlanner,
@@ -41,10 +41,7 @@ def _parallelize_layers(
   layer_plans = []
   # Visit shared decoder blocks once in the same order as preflight.
   for _, block in layers.named_children():
-    if local_weight_shards:
-      for path, style in layer_plan.items():
-        shard_linear_weights(block.get_submodule(path), tp_mesh, style)
-    else:
+    if not local_weight_shards:
       assert isinstance(block, decoder_layer_type)
     parallelize_module(module=block, device_mesh=tp_mesh, parallelize_plan=layer_plan)
     layer_plans.append(layer_plan)

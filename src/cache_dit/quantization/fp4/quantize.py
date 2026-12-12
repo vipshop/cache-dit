@@ -3,9 +3,12 @@
 import torch
 from torch import nn
 
+from ...distributed.tp.layers import TensorParallelLinear
+from ...distributed.tp.sharding import replace_submodule
 from ...logger import init_logger
 from ..config import QuantizeConfig
 from ..observers import QuantizeObserver
+from ..shard import iter_quantizable_linears, resolve_layer_quant_type
 from .linear import NVFP4Linear
 
 logger = init_logger(__name__)
@@ -21,41 +24,9 @@ def _supported_reason(linear: nn.Linear) -> str | None:
   weight = getattr(linear, "weight", None)
   if weight is None or weight.dim() != 2:
     return "weight is not 2D"
-  if type(weight).__name__ == "DTensor":
-    return "DTensor/TP weights are not supported by cache-dit NVFP4"
   if weight.dtype != torch.bfloat16:
     return f"weight dtype {weight.dtype} != bfloat16"
   return None
-
-
-def _resolve_layer_quant_type(full_name: str, precision_plan: dict[str, str] | None) -> str:
-  """Resolve the effective quantization type for one layer.
-
-  :param full_name: Fully qualified module name.
-  :param precision_plan: Optional per-layer overrides.
-  :returns: Effective quantization type.
-  """
-
-  if not precision_plan:
-    return "nvfp4"
-  matches = [(pattern, quant_type) for pattern, quant_type in precision_plan.items()
-             if pattern in full_name]
-  if not matches:
-    return "nvfp4"
-  return max(matches, key=lambda item: len(item[0]))[1]
-
-
-def _replace_module(root: nn.Module, local_name: str, replacement: nn.Module) -> None:
-  """Replace a descendant module in place.
-
-  :param root: Region root.
-  :param local_name: Dot-separated descendant name.
-  :param replacement: New module.
-  """
-
-  parent_name, _, child_name = local_name.rpartition(".")
-  parent = root.get_submodule(parent_name) if parent_name else root
-  setattr(parent, child_name, replacement)
 
 
 def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Module:
@@ -88,6 +59,12 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
                    module.__class__.__name__)
     return module
 
+  if quantize_config.fp4_fused_mlp and any(
+      isinstance(submod, TensorParallelLinear) for submod in module.modules()):
+    raise ValueError("fp4_fused_mlp=True is not supported with TP-sharded native NVFP4 layers: "
+                     "fused MLP passes call quantized GEMMs directly and bypass the per-layer "
+                     "rowwise all-reduce.")
+
   observer = QuantizeObserver(getattr(quantize_config, "observer", None))
   observer_refs = observer.capture_references(module)
   repeated_blocks = getattr(module, "_repeated_blocks", None) or quantize_config.repeated_blocks
@@ -105,28 +82,25 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
 
   def quantize_region(region: nn.Module, prefix: str) -> None:
     nonlocal num_linear
-    candidates = list(region.named_modules())
-    for local_name, child in candidates:
-      if not isinstance(child, nn.Linear):
-        continue
-      if id(child) in seen_linears:
-        continue
-      seen_linears.add(id(child))
+    for local_name, full_name, child, inner, candidate_names in iter_quantizable_linears(
+        region, prefix, seen_linears):
       num_linear += 1
-      full_name = f"{prefix}.{local_name}" if prefix and local_name else (local_name or prefix)
-      if any(pattern in full_name for pattern in excluded):
+      if any(pattern in name for pattern in excluded for name in candidate_names):
         continue
-      if filter_fn is not None and not filter_fn(child, full_name):
+      if filter_fn is not None and not filter_fn(inner, full_name):
         continue
-      if _resolve_layer_quant_type(full_name, plan) != "nvfp4":
+      if resolve_layer_quant_type(candidate_names, "nvfp4", plan) != "nvfp4":
         continue
-      reason = _supported_reason(child)
+      reason = _supported_reason(inner)
       if reason is not None:
         skipped_layers[full_name] = reason
         logger.warning("[FP4] skipping %s: %s", full_name, reason)
         continue
-      replacement = NVFP4Linear.from_linear(child)
-      _replace_module(region, local_name, replacement)
+      replacement = NVFP4Linear.from_linear(inner)
+      if isinstance(child, TensorParallelLinear):
+        child.replace_local_linear(replacement)
+      else:
+        replace_submodule(region, local_name, replacement)
       quantized_layers.append(full_name)
 
   if quantize_config.regional_quantize:

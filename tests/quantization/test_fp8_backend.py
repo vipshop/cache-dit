@@ -346,13 +346,22 @@ def test_native_fp8_fused_mlp_rejects_zero_targets() -> None:
 
 @pytest.mark.parametrize("mode", ["per_row", "per_tensor", "per_block"])
 @pytest.mark.parametrize("bias", [False, True])
-def test_native_fp8_dequantize_restore_and_fused_pass_skip(tmp_path, mode: str, bias: bool) -> None:
+def test_native_fp8_dequantize_restore_and_fused_pass_tp(tmp_path, monkeypatch, mode: str,
+                                                         bias: bool) -> None:
+  import torch.distributed as dist
+
+  from cache_dit.distributed.tp import (
+    ActivationLayout,
+    ColumnParallelLinear,
+    LinearShardSpec,
+    RowParallelLinear,
+    TPGroupRuntime,
+  )
   from cache_dit.kernels.fp8 import fp8_quantize_torch
-  from cache_dit.quantization.fp8.dtensor import QW8A8ShardLinear
   from cache_dit.quantization.fp8.linear import QW8A8Linear
   from cache_dit.quantization.fp8.passes import apply_fused_mlp_passes
-  from cache_dit.quantization.native_shard import dequantize_native_weights
   from cache_dit.quantization.serialization import save_quantized_component
+  from cache_dit.quantization.shard import dequantize_native_weights
 
   layer = QW8A8Linear(256, 17, mode, bias)
   weight = torch.zeros(layer.qweight.shape, dtype=torch.bfloat16)
@@ -378,7 +387,18 @@ def test_native_fp8_dequantize_restore_and_fused_pass_skip(tmp_path, mode: str, 
   else:
     assert restored[0].bias is None
 
-  ff = _fused_mlp_model("gelu_mlp").block
-  ff.net[0].proj = QW8A8ShardLinear(16, 32, mode=mode, bias=False)
-  ff.net[2] = QW8A8ShardLinear(32, 16, mode=mode, bias=False)
-  assert apply_fused_mlp_passes(ff) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  from types import SimpleNamespace
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  rt = TPGroupRuntime(SimpleNamespace(group_name="tp"))
+
+  for col_out, expected in (("shard_last", 1), ("replicate", 0)):
+    ff = _fused_mlp_model("gelu_mlp").block
+    ff.net[0].proj = ColumnParallelLinear(QW8A8Linear(16, 32, mode=mode, bias=bias), rt,
+                                          LinearShardSpec(mode="colwise"),
+                                          ActivationLayout("replicate", col_out))
+    ff.net[2] = RowParallelLinear(QW8A8Linear(32, 16, mode=mode, bias=bias), rt,
+                                  LinearShardSpec(mode="rowwise"),
+                                  ActivationLayout("shard_last", "replicate"))
+    assert apply_fused_mlp_passes(ff) == {"gelu_mlp": expected, "gelu_proj": 0, "swiglu": 0}

@@ -105,12 +105,11 @@ def _tiny_packed_inputs(video_rows=4, audio_rows=2, text_rows=2):
 
 def test_minimax_h3_ffn_weight_rearrange_keeps_swiglu_aligned():
   from diffusers.models.attention import FeedForward
+  from cache_dit.distributed.tp.sharding import _slice_packed_dim0
 
   torch.manual_seed(0)
   dim, tp_size = 8, 2
   ff = FeedForward(dim, inner_dim=4 * dim, activation_fn="swiglu", bias=False)
-  block = torch.nn.Module()
-  block.ff = ff
 
   x = torch.randn(2, 3, dim)
   reference = ff(x)
@@ -118,31 +117,27 @@ def test_minimax_h3_ffn_weight_rearrange_keeps_swiglu_aligned():
   original_in_weight = ff.net[0].proj.weight.data.clone()
   original_out_weight = ff.net[2].weight.data.clone()
 
-  planner = MiniMaxH3TensorParallelismPlanner()
-  planner.rearrange_ffn_weight(block, tp_size)
-
-  # simulate ColwiseParallel(ff.net[0].proj): a contiguous chunk of output rows per rank
-  in_shards = ff.net[0].proj.weight.data.chunk(tp_size, dim=0)
-  # simulate RowwiseParallel(ff.net[2]): a contiguous chunk of input columns per rank
+  # Zero-DTensor TP slices packed (up, gate) blocks per rank directly without mutating the source.
+  in_shards = [
+    _slice_packed_dim0(original_in_weight, tp_size, rank, (1, 1), 1, "ff.net.0.proj")
+    for rank in range(tp_size)
+  ]
   out_shards = original_out_weight.chunk(tp_size, dim=1)
 
   partial = []
   for in_shard, out_shard in zip(in_shards, out_shards):
     local = torch.nn.functional.linear(x, in_shard)
-    # diffusers SwiGLU: `hidden_states, gate = chunk(2, -1)` then `hidden_states * silu(gate)`
     up, gate = local.chunk(2, dim=-1)
     partial.append(torch.nn.functional.linear(up * torch.nn.functional.silu(gate), out_shard))
-  # the row-wise shards are all-reduced (summed) into the full output
   sharded = sum(partial)
 
   assert torch.allclose(
     sharded, reference,
-    atol=1e-6), ("SwiGLU up/gate halves are misaligned after the TP weight rearrangement: "
+    atol=1e-6), ("SwiGLU up/gate halves are misaligned after packed TP sharding: "
                  f"max abs diff {(sharded - reference).abs().max().item():.6e}")
 
-  # the rearrangement has to be a pure row permutation of the original weight
   assert torch.equal(
-    ff.net[0].proj.weight.data.sort(dim=0).values,
+    torch.cat(in_shards, dim=0).sort(dim=0).values,
     original_in_weight.sort(dim=0).values,
   )
 
@@ -265,18 +260,11 @@ def test_minimax_h3_tp_plan_rejects_fused_qkv():
 
 
 def test_minimax_h3_ffn_rearrange_is_guarded_against_a_second_call():
-  from diffusers.models.attention import FeedForward
-
-  torch.manual_seed(0)
-  ff = FeedForward(8, inner_dim=32, activation_fn="swiglu", bias=False)
-  block = torch.nn.Module()
-  block.ff = ff
+  transformer = _tiny_minimax_h3_transformer()
   planner = MiniMaxH3TensorParallelismPlanner()
-
-  planner.rearrange_ffn_weight(block, tp_size=2)
-  # the interleave is an involution: applying it twice would silently restore gate x gate
-  with pytest.raises(RuntimeError, match="already rearranged"):
-    planner.rearrange_ffn_weight(block, tp_size=2)
+  plan = planner.build_tp_plan(transformer, tp_size=2)
+  spec = plan.weight_plan.linear_specs["transformer_blocks.0.ff.net.0.proj"]
+  assert spec.mode == "colwise" and spec.packed_blocks == (1, 1)
 
 
 _CUDA_PROFILER_CASES = [
