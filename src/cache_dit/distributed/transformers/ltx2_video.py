@@ -9,7 +9,6 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 from diffusers.models.transformers.transformer_ltx2 import (
   LTX2AudioVideoAttnProcessor,
@@ -18,6 +17,7 @@ from diffusers.models.transformers.transformer_ltx2 import (
 
 from ...logger import init_logger
 from ..config import ParallelismConfig
+from ..tp import parallelize_module
 from ..utils import shard_div_attr
 from .register import TensorParallelismPlanner, TensorParallelismPlannerRegister
 

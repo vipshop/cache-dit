@@ -22,7 +22,6 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from ...logger import init_logger
@@ -32,6 +31,7 @@ from ..parallel import (
   _ContextParallelModelPlan,
   _ContextParallelOutput,
 )
+from ..tp import parallelize_module
 from .register import (
   ContextParallelismPlanner,
   ContextParallelismPlannerRegister,

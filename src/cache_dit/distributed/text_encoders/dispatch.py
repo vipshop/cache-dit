@@ -68,6 +68,7 @@ def parallelize_text_encoder(
 
   text_encoder._is_parallelized = True  # type: ignore[attr-defined]
   text_encoder._parallelism_config = parallelism_config  # type: ignore[attr-defined]
+  text_encoder._parallelized_component = "text_encoder"
 
   logger.info(f"Parallelize Text Encoder: {text_encoder.__class__.__name__}, "
               f"id:{id(text_encoder)}, {parallelism_config.strify(True, text_encoder=True)}")

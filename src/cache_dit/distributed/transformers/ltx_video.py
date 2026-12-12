@@ -7,12 +7,12 @@ from torch.distributed.tensor.parallel import (
   ParallelStyle,
   ColwiseParallel,
   RowwiseParallel,
-  parallelize_module,
 )
 from diffusers.models.transformers.transformer_ltx import LTXVideoAttnProcessor
 
 from ...logger import init_logger
 from ..config import ParallelismConfig
+from ..tp import parallelize_module
 from ..utils import shard_div_attr
 from .register import (
   TensorParallelismPlanner,

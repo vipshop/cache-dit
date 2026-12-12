@@ -33,7 +33,6 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from ...logger import init_logger
@@ -43,6 +42,7 @@ from ..parallel import (
   _ContextParallelModelPlan,
   _ContextParallelOutput,
 )
+from ..tp import parallelize_module
 from ..utils import shard_div_attr
 from .register import (
   ContextParallelismPlanner,
@@ -365,7 +365,7 @@ class Kandinsky6TensorParallelismPlanner(TensorParallelismPlanner):
         layer_plans.append(layer_plan)
 
     first_block = transformer.visual_transformer_blocks[0]
-    local_q_rows = first_block.video_dec_block.self_attention.to_query.weight.to_local().shape[0]
+    local_q_rows = first_block.video_dec_block.self_attention.to_query.local_out_features
     expected = (transformer.config.model_dim // head_dim // tp_size) * head_dim
     if local_q_rows != expected:
       raise ValueError(f"Sharded video Q projection has {local_q_rows} rows per rank, expected "

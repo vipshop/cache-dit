@@ -16,7 +16,6 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from ...distributed.parallel import (
@@ -28,6 +27,7 @@ from .async_ulysses import AsyncUlyssesRegistry
 from ...logger import init_logger
 from ...platforms import current_platform
 from ..config import ParallelismConfig
+from ..tp import parallelize_module
 from ...utils import maybe_empty_cache
 from ..utils import shard_div_attr
 from .register import (

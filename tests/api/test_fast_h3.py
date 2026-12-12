@@ -153,6 +153,31 @@ def test_transformer_builds_the_gate_before_loading():
   model.refresh_vsa_gate_state()
   assert attn._vsa_gate_active, "a trained gate must switch the branch on"
 
+  # TP-wrapped gate linear unwraps `.linear` and reduces non-zero flag across the TP group.
+  from types import SimpleNamespace
+  from unittest.mock import patch
+  import torch.distributed as dist
+  from cache_dit.distributed.tp.layers import ColumnParallelLinear
+  from cache_dit.distributed.tp.plans import ActivationLayout, LinearShardSpec
+
+  local_gate = torch.nn.Linear(32, 16, bias=False)
+  torch.nn.init.zeros_(local_gate.weight)
+  attn.to_gate_compress = ColumnParallelLinear(
+    local_gate,
+    SimpleNamespace(tp_size=2, tp_rank=0, tp_group="tp_grp"),
+    LinearShardSpec(mode="colwise"),
+    ActivationLayout("replicate", "shard_last"),
+  )
+
+  def _peer_active(tensor, op=None, group=None):
+    tensor.fill_(1)
+
+  with patch.object(dist, "is_initialized", return_value=True), \
+       patch.object(dist, "get_backend", return_value="gloo"), \
+       patch.object(dist, "all_reduce", side_effect=_peer_active) as reduce_mock:
+    model.refresh_vsa_gate_state()
+  assert reduce_mock.call_count == 1 and attn._vsa_gate_active is True
+
   dense = FastH3Transformer3DModel.from_config(config, enable_vsa=False)
   assert not hasattr(dense.transformer_blocks[0].attn, "to_gate_compress")
 

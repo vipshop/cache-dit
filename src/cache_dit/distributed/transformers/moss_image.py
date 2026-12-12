@@ -7,7 +7,6 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from ...distributed.parallel import (
@@ -17,6 +16,7 @@ from ...distributed.parallel import (
 )
 from ...logger import init_logger
 from ..config import ParallelismConfig
+from ..tp import parallelize_module
 from ..utils import shard_div_attr
 from .register import (
   ContextParallelismPlanner,
@@ -130,7 +130,7 @@ class MOSSImageTensorParallelismPlanner(TensorParallelismPlanner):
         raise ValueError(
           f"[TP] Unsupported tp_size={tp_size}: the fused `ffn_up_gate` output dimension "
           f"{ffn_up_gate.weight.shape[0]} must be divisible by 2 * tp_size.")
-      # Rearrange before parallelize_module: afterwards the weight is a DTensor shard.
+      # Rearrange before parallelize_module: afterwards the weight is sharded per TP rank.
       rearrange_ffn_0_swiglu_proj_weight(ffn_up_gate, tp_size)
       # `heads` drives `unflatten(-1, (heads, -1))`, so it must follow the local shard.
       shard_div_attr(block, "heads", tp_size)

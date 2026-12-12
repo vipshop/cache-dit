@@ -19,7 +19,11 @@ from ...logger import init_logger
 from ..backend import ParallelismBackend
 from ..config import ParallelismConfig
 from .planners import _activate_cp_planners, _activate_tp_planners
-from .register import ContextParallelismPlannerRegister, TensorParallelismPlannerRegister
+from .register import (
+  ContextParallelismPlannerRegister,
+  TensorParallelismPlannerRegister,
+  validate_planner_tp_sp,
+)
 
 logger = init_logger(__name__)
 
@@ -105,6 +109,7 @@ def _prepare_transformer_tp(
 ) -> tuple[Callable[..., torch.nn.Module], bool]:
   _ensure_tp_planners_activated()
   planner_cls = TensorParallelismPlannerRegister.get_planner(transformer)
+  validate_planner_tp_sp(planner_cls, parallelism_config)
   planner = planner_cls()
   if parallelism_config.local_weight_shards and planner_cls._supports_local_weight_shards:
     if getattr(transformer, "_cache_dit_tp_plan", None):
@@ -277,7 +282,8 @@ def _parallelize_transformer_hybrid(
   tp_apply: Callable[..., torch.nn.Module] | None = None,
 ) -> torch.nn.Module:
   assert parallelism_config.hybrid_enabled(), "hybrid_enabled() must be True for HYBRID backend."
-  if tp_apply is None and parallelism_config.local_weight_shards:
+  if tp_apply is None and (parallelism_config.local_weight_shards
+                           or parallelism_config.tp_sequence_parallel):
     tp_apply, _ = _prepare_transformer_tp(transformer, parallelism_config)
   transformer = _parallelize_transformer_cp(transformer, parallelism_config)
   return _parallelize_transformer_tp(transformer, parallelism_config, tp_apply=tp_apply)

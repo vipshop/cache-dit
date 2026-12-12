@@ -6,12 +6,12 @@ from torch.distributed._tensor import Replicate
 from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
-  parallelize_module,
 )
 
 from ...logger import init_logger
 from ...utils import maybe_empty_cache
 from ..config import ParallelismConfig
+from ..tp import parallelize_module
 from .register import (
   TextEncoderTensorParallelismPlanner,
   TextEncoderTensorParallelismPlannerRegister,
