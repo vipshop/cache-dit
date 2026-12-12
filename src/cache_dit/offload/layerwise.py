@@ -56,7 +56,10 @@ from typing import Any, Callable, Iterable
 import torch
 from torch import nn
 
+from ..distributed.config import validate_tp_compatibility
 from ..logger import init_logger
+
+_TP_SP_HOOKS_ATTR = "_cache_dit_tp_sp_hooks"
 
 try:
   from diffusers import DiffusionPipeline
@@ -673,7 +676,7 @@ def _move_unmanaged_direct_state(
       continue
     for kind, name, _tensor, requires_grad in _iter_direct_state_entries(module):
       # Read `parameter.data` rather than the `Parameter` wrapper, the same way the mirror path
-      # does, so a wrapper subclass (quantized or DTensor state) is left alone.
+      # does, so a quantized wrapper subclass is left alone.
       tensor = _get_direct_state_tensor(module, kind=kind, name=name)
       if type(tensor) is not torch.Tensor or tensor.device == device:
         continue
@@ -696,8 +699,7 @@ def _supports_tensor_state_mirror(module: nn.Module) -> bool:
   subclasses keep device bookkeeping of their own (torchao ``Float8Tensor`` does not even implement
   ``aten.empty_like`` during packing, and reading ``.data`` after a cross-device bind raises
   ``Attempted to set the storage of a tensor on device cuda:0 to a storage on different device
-  cpu``; DTensor fails the same way). Those targets fall back to a whole-module
-  ``module.to(device)`` move instead.
+  cpu``). Those targets fall back to a whole-module ``module.to(device)`` move instead.
 
   A target that owns submodules is streamed as a whole subtree (`module.to(device)`); the mirror only
   covers *direct* state, so a subtree target would leave its children's weights on the offload
@@ -2106,6 +2108,19 @@ def _apply_public_layerwise_offload(
   )
 
 
+def module_tp_offload_flags(module: nn.Module) -> tuple[bool, bool]:
+  """Return ``(tp_overlap, tp_sequence_parallel)`` flags active on ``module``."""
+  has_overlap = bool(getattr(module, "_cache_dit_tp_overlap_sessions", None))
+  has_sp = bool(getattr(module, _TP_SP_HOOKS_ATTR, None))
+  if getattr(module, "_parallelized_component", None) == "text_encoder":
+    return has_overlap, has_sp
+  parallelism_config = getattr(module, "_parallelism_config", None)
+  return (
+    has_overlap or bool(getattr(parallelism_config, "tp_overlap", False)),
+    has_sp or bool(getattr(parallelism_config, "tp_sequence_parallel", False)),
+  )
+
+
 def _apply_layerwise_offload(
   root_module: nn.Module,
   *,
@@ -2164,6 +2179,13 @@ def _apply_layerwise_offload(
   :returns: A handle that can remove the registered hooks. The same handle is also attached to
     ``root_module`` and can be removed later with ``remove_layerwise_offload(root_module)``.
   """
+
+  tp_overlap, tp_sequence_parallel = module_tp_offload_flags(root_module)
+  validate_tp_compatibility(
+    tp_overlap=tp_overlap,
+    tp_sequence_parallel=tp_sequence_parallel,
+    offload_type="layerwise",
+  )
 
   resolved_onload_device = torch.device(onload_device)
   resolved_offload_device = torch.device(offload_device)

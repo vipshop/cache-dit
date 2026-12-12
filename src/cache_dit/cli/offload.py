@@ -37,6 +37,7 @@ def _resolve_cli_offload(args) -> None:
   args.module_layerwise_cpu_offload = mode == "layerwise"
   args.adaln_host_residency = mode == "adaln_host"
   args.adaln_online = mode == "adaln_online"
+  args.offload_text_encoder = fields.get("text")
   args.device_map_balance = mode == "device_map"
   args.layerwise_async_transfer = fields.get("async_transfer", True)
   args.layerwise_transfer_buckets = fields.get("transfer_buckets", 4)

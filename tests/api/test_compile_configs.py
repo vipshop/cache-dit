@@ -1,3 +1,4 @@
+import inspect
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -5,8 +6,12 @@ import pytest
 import torch
 from torch._inductor import config as inductor_config
 
-from cache_dit.cli.compile import _transformer_compile_options
-from cache_dit.cli.compile import maybe_compile_vae
+from cache_dit.cli.compile import (
+  _compile_transformer_module,
+  _transformer_compile_options,
+  maybe_compile_vae,
+)
+from cache_dit.compile.components import compile_vae
 from cache_dit.compile.utils import set_compile_configs
 from cache_dit.envs import ENV
 
@@ -39,6 +44,31 @@ def test_transformer_compile_options_guard_deterministic_capability(monkeypatch)
   args.cuda_graph = True
   assert _transformer_compile_options(args) == {"triton.cudagraphs": True}
 
+  # cuda_graph + tp_overlap disables graph_partition to avoid splitting on ORDERED CPU tokens.
+  monkeypatch.setattr(
+    "cache_dit.cli.compile.inductor_config",
+    SimpleNamespace(graph_partition=True, deterministic=False),
+  )
+  args.tp_overlap = True
+  assert _transformer_compile_options(args) == {
+    "triton.cudagraphs": True,
+    "graph_partition": False,
+    "deterministic": True,
+  }
+  args.tp_overlap = False
+  assert _transformer_compile_options(args) == {
+    "triton.cudagraphs": True,
+    "deterministic": True,
+  }
+  # max_autotune + cuda_graph + tp_overlap expands mode options so graph_partition stays False.
+  args.max_autotune = True
+  assert _transformer_compile_options(args) is None
+  args.tp_overlap = True
+  assert _transformer_compile_options(args) == {
+    **torch._inductor.list_mode_options("max-autotune"),
+    "graph_partition": False,
+  }
+
 
 @pytest.mark.parametrize("configured_dynamic,expected_dynamic", [
   (None, False),
@@ -67,3 +97,71 @@ def test_vae_compile_uses_static_low_tuning_defaults(configured_dynamic, expecte
       "coordinate_descent_tuning": False,
       "coordinate_descent_check_all_directions": False,
     }
+
+
+def test_full_transformer_compile_runs_in_place_preserving_signature() -> None:
+
+  class _Tiny(torch.nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.linear = torch.nn.Linear(4, 4)
+
+    def forward(self, hidden_states: torch.Tensor, *, token_tags: torch.Tensor) -> torch.Tensor:
+      return self.linear(hidden_states) + token_tags
+
+  tr = _Tiny()
+  args = SimpleNamespace(max_autotune=False, cuda_graph=True, compile_full_graph=True,
+                         disable_compile_repeated_blocks=False, compile_dynamic=False,
+                         parallel_type=None, tp_overlap=False)
+  with patch.object(tr, "compile", wraps=tr.compile) as spy:
+    assert _compile_transformer_module(args, SimpleNamespace(transformer=tr), tr,
+                                       "transformer") is tr
+    assert spy.call_count == 1 and tr._compiled_call_impl is not None
+    assert list(inspect.signature(tr.forward).parameters) == ["hidden_states", "token_tags"]
+    assert _compile_transformer_module(args, SimpleNamespace(transformer=tr), tr,
+                                       "transformer") is tr
+    assert spy.call_count == 1
+
+  tr2 = _Tiny()
+  args.max_autotune = args.tp_overlap = True
+  with patch.object(tr2, "compile", wraps=tr2.compile) as spy2:
+    _compile_transformer_module(args, SimpleNamespace(transformer=tr2), tr2, "transformer")
+    assert spy2.call_count == 1 and spy2.call_args.kwargs["mode"] is None
+    assert spy2.call_args.kwargs["options"] == {
+      **torch._inductor.list_mode_options("max-autotune"),
+      "graph_partition": False,
+    }
+
+
+@pytest.mark.parametrize("use_tiling,use_slicing,expected_cg", [
+  (True, False, False),
+  (False, True, False),
+  (False, False, True),
+])
+def test_compile_vae_disables_cudagraphs_for_tiled_or_sliced_vae(
+  use_tiling: bool,
+  use_slicing: bool,
+  expected_cg: bool,
+) -> None:
+  vae = torch.nn.Module()
+  vae.encoder, vae.decoder = torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)
+  vae.use_tiling, vae.use_slicing = use_tiling, use_slicing
+  pipe = SimpleNamespace(vae=vae)
+  with patch("cache_dit.compile.components.torch.compile",
+             side_effect=lambda module, **_: module) as mock_c:
+    compile_vae(pipe, options={"triton.cudagraphs": True})
+  assert mock_c.call_count == 2
+  assert all(c.kwargs["options"]["triton.cudagraphs"] is expected_cg for c in mock_c.call_args_list)
+
+  if use_tiling:
+    with patch("cache_dit.compile.components.torch.compile",
+               side_effect=lambda module, **_: module) as mock_m:
+      compile_vae(pipe, mode="max-autotune")
+    assert all(c.kwargs["mode"] == "max-autotune-no-cudagraphs" and c.kwargs["options"] is None
+               for c in mock_m.call_args_list)
+    with patch("cache_dit.compile.components.torch.compile",
+               side_effect=lambda m, **_: m) as mock_r:
+      compile_vae(pipe, mode="reduce-overhead")
+    assert all(c.kwargs["mode"] is None and c.kwargs["options"] == {"triton.cudagraphs": False}
+               for c in mock_r.call_args_list)

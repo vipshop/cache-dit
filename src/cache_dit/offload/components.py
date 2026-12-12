@@ -7,11 +7,14 @@ import torch
 from diffusers import DiffusionPipeline
 
 from ..caching import BlockAdapter
+from ..distributed.config import validate_tp_compatibility
+from ..distributed.parallel.hooks import unwrap_module
 from ..logger import init_logger
 from ..utils import check_parallelized, get_rank_device, is_modular_pipeline, resolve_pipe
 from .layerwise import _default_module_filter
 from .layerwise import _find_offload_related_hf_hook
 from .layerwise import layerwise_cpu_offload
+from .layerwise import module_tp_offload_flags
 from .layerwise import remove_layerwise_offload
 
 logger = init_logger(__name__)
@@ -65,6 +68,14 @@ def maybe_cpu_offload(
       assert pipe is not None, "Please enable cpu offload manually if pipe is None."
     else:
       pipe = pipe_or_adapter
+
+    for _, target in _resolve_generic_offload_targets(pipe):
+      tp_overlap, tp_sp = module_tp_offload_flags(target)
+      validate_tp_compatibility(
+        tp_overlap=tp_overlap,
+        tp_sequence_parallel=tp_sp,
+        offload_type="sequential_cpu_offload" if args.sequential_cpu_offload else "cpu_offload",
+      )
 
     pipe_cls_name = pipe.__class__.__name__
     if is_modular_pipeline(pipe):
@@ -536,36 +547,27 @@ def maybe_adaln_host_residency(
     raise ValueError("--adaln-host-residency/--adaln-online found no nn.Module components to "
                      "manage.")
 
-  # Tensor parallelism already divides the AdaLN tables across the ranks, and a sharded table is a
-  # DTensor, which the offload mirror cannot stream per tensor: it would fall back to moving the
-  # whole module on every block. A quantized transformer is small enough to stay resident, so
-  # streaming a bf16 AdaLN table out of it would cost more than it saves. In both cases only an
-  # unparallelized text encoder is streamed.
+  # Under `adaln_host`, TP already shards the AdaLN tables across ranks and a quantized transformer
+  # is small enough to stay resident, so only an unparallelized text encoder streams by default.
+  # Under `adaln_online`, the precomputed GPU banks have fixed addresses and zero per-step D2H, so
+  # `cuda_graph` and `compile_full_graph` compose across single-GPU, quantized, and TP runs.
   tp_enabled = "tp" in (getattr(args, "parallel_type", "") or "")
   keep_transformer_resident = tp_enabled or getattr(args, "quantize", False)
-  if online and getattr(args, "cuda_graph", False):
-    # The plan lookup keys on the timestep embedding's bytes, i.e. a device-to-host copy on every
-    # step, which a capture cannot replay.
-    raise ValueError("--adaln-online cannot be combined with --cuda-graph: keying the plan copies "
-                     "the timestep embedding to the host on every step.")
-  if online and getattr(args, "compile_full_graph", False):
-    raise ValueError("--adaln-online cannot be combined with --compile-full-graph: keying the plan "
-                     "is a graph break, which `fullgraph=True` refuses by construction.")
-  if getattr(args, "cuda_graph", False) and not keep_transformer_resident:
+  if not online and getattr(args, "cuda_graph", False) and not keep_transformer_resident:
     # CUDA Graph capture bakes the parameter pointers into the graph, and the host mirror rebinds
     # `parameter.data` on every block, so the capture would replay stale device buffers.
     raise ValueError(
       "--adaln-host-residency cannot be combined with --cuda-graph unless the "
       "transformer stays resident (transformer quantization or `--parallel-config tp=N`).")
-  if getattr(args, "compile_full_graph", False) and not keep_transformer_resident:
+  if not online and getattr(args, "compile_full_graph", False) and not keep_transformer_resident:
     # `fullgraph=True` refuses the graph break the streaming hook causes by construction.
     raise ValueError(
       "--adaln-host-residency cannot be combined with --compile-full-graph unless "
       "the transformer stays resident (transformer quantization or `--parallel-config tp=N`).")
   if getattr(args, "compile", False) and online:
     logger.info(
-      "Compiling the repeated blocks with the AdaLN plans on the device: packed plans are "
-      "looked up through a custom op so all repeated blocks share one compiled graph.")
+      "Compiling the transformer with GPU-banked AdaLN plans: timestep lookup stays on device "
+      "with zero graph breaks for repeated blocks, full-graph compile, and CUDA Graph capture.")
   elif getattr(args, "compile", False) and not keep_transformer_resident:
     # The device move happens inside the layerwise hooks, which are `torch.compiler.disable`d, so
     # each streamed block shows up as a graph break instead of an error: the compiled region is
@@ -584,6 +586,7 @@ def maybe_adaln_host_residency(
   # rebinds `parameter.data`, so a `module.to()` afterwards would copy those tables back and leave
   # the mirror stale. `--parallel-config tp=N` only places the sharded projections, so the
   # replicated parts (`proj_in`, `token_refiner`, the rope buffer) still need this move.
+  overlap_transformers: list[torch.nn.Module] = []
   for name, module in targets:
     if not _is_transformer(name, module):
       continue
@@ -591,6 +594,14 @@ def maybe_adaln_host_residency(
       _move_to_device_without_adaln(module, device)
     else:
       module.to(device)
+    root = unwrap_module(module)
+    if getattr(root, "_cache_dit_tp_overlap_pending", False):
+      delattr(root, "_cache_dit_tp_overlap_pending")
+      overlap_transformers.append(root)
+  if overlap_transformers:
+    from ..distributed.tp_overlap import enable_tp_overlap
+
+    enable_tp_overlap(overlap_transformers)
 
   installed = False
   for name, module in targets:
@@ -640,11 +651,14 @@ def maybe_adaln_host_residency(
                      "tables (or, under TP, any transformer); none of the resolved components has "
                      "one.")
 
+  offload_text = getattr(args, "offload_text_encoder", None)
   for name, module in targets:
     if _is_transformer(name, module):
       continue
     is_text_encoder = _is_text_encoder_offload_target(name)
-    if is_text_encoder and not check_parallelized(module):
+    should_offload_text = (offload_text
+                           if offload_text is not None else not check_parallelized(module))
+    if is_text_encoder and should_offload_text:
       logger.info(
         "Enabling cache-dit layerwise CPU offload for module %s: %s ...",
         name,
@@ -662,10 +676,10 @@ def maybe_adaln_host_residency(
       )
       continue
     if is_text_encoder:
-      # Parallelized text encoders already shard DTensor weights across ranks and cannot use the
-      # pinned host mirror; keep them resident and move replicated leaves onto the target device.
+      # Keep parallelized text encoders resident by default to avoid H2D latency on high-VRAM GPUs;
+      # pass `--offload-config 'adaln_online,text=true'` to stream them via pinned CPU mirrors.
       logger.info(
-        "Keeping parallelized text encoder %s (%s) resident on %s.",
+        "Keeping text encoder %s (%s) resident on %s.",
         name,
         module.__class__.__name__,
         device,

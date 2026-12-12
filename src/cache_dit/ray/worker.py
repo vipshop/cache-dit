@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import copy
 import importlib
 import json
@@ -184,11 +185,12 @@ class DiTTransformerWorker:
     :returns: Device placement and memory information after loading.
     """
 
-    self.transformer = transformer.to(self.device)
-    _restore_output_capture_registry(self.transformer)
-    self.transformer.eval()
     par_config = (self.parallelism_config
                   if not self.parallelism_config._ray_skip_native_parallelism else None)
+    defer_tp_placement = par_config is not None and par_config.tp_enabled()
+    self.transformer = transformer if defer_tp_placement else transformer.to(self.device)
+    _restore_output_capture_registry(self.transformer)
+    self.transformer.eval()
     if self.cache_context_kwargs or par_config is not None or self.quantize_config is not None:
       from ..caching.cache_interface import _enable_cache_impl
       self.transformer = _enable_cache_impl(
@@ -198,6 +200,8 @@ class DiTTransformerWorker:
         attention_backend=self.parallelism_config.attention_backend,
         **(self.cache_context_kwargs or {}),
       )
+    if defer_tp_placement:
+      self.transformer = self.transformer.to(self.device)
     self.transformer = _maybe_compile_transformer(self.transformer, self.parallelism_config)
     return self.device_info()
 
@@ -235,23 +239,12 @@ class DiTTransformerWorker:
     transformer_cls = _resolve_class(transformer_cls_ref)
     with torch.device("meta"):
       transformer = transformer_cls.from_config(transformer_config)
-    state_dict = load_file(path, device=str(self.device))
+    defer_tp_placement = (not self.parallelism_config._ray_skip_native_parallelism
+                          and self.parallelism_config.tp_enabled())
+    load_device = "cpu" if defer_tp_placement else str(self.device)
+    state_dict = load_file(path, device=load_device)
     transformer.load_state_dict(state_dict, assign=True)
-    self.transformer = transformer.eval()
-    _restore_output_capture_registry(self.transformer)
-    par_config = (self.parallelism_config
-                  if not self.parallelism_config._ray_skip_native_parallelism else None)
-    if self.cache_context_kwargs or par_config is not None or self.quantize_config is not None:
-      from ..caching.cache_interface import _enable_cache_impl
-      self.transformer = _enable_cache_impl(
-        self.transformer,
-        parallelism_config=par_config,
-        quantize_config=self.quantize_config,
-        attention_backend=self.parallelism_config.attention_backend,
-        **(self.cache_context_kwargs or {}),
-      )
-    self.transformer = _maybe_compile_transformer(self.transformer, self.parallelism_config)
-    return self.device_info()
+    return self.load_transformer(transformer)
 
   def load_transformer_from_pretrained(
     self,
@@ -496,13 +489,19 @@ class DiTPipelineWorker:
     quantize_config = None if use_mindiesd else self.quantize_config
     if self.cache_context_kwargs or par_config is not None or quantize_config is not None:
       from ..caching.cache_interface import _enable_cache_impl
-      self.pipe = _enable_cache_impl(
-        self.pipe,
-        parallelism_config=par_config,
-        quantize_config=quantize_config,
-        attention_backend=self.parallelism_config.attention_backend,
-        **(self.cache_context_kwargs or {}),
-      )
+      if offload_enabled and par_config is not None:
+        from ..distributed.tp.sharding import defer_tp_device_move
+        device_cm = defer_tp_device_move(True)
+      else:
+        device_cm = nullcontext()
+      with device_cm:
+        self.pipe = _enable_cache_impl(
+          self.pipe,
+          parallelism_config=par_config,
+          quantize_config=quantize_config,
+          attention_backend=self.parallelism_config.attention_backend,
+          **(self.cache_context_kwargs or {}),
+        )
     elif self.parallelism_config.attention_backend not in (None, "native"):
       from ..attention import set_attn_backend
       set_attn_backend(self.pipe, self.parallelism_config.attention_backend)
