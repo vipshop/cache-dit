@@ -37,7 +37,7 @@ jobs:
       - name: Parse, authorize, dedupe
         id: gate
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_PATH: ${{ github.event_path }}
           REPOSITORY: ${{ github.repository }}
@@ -63,7 +63,7 @@ jobs:
 
       - name: Preflight
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           REPOSITORY: ${{ github.repository }}
           TRUSTED_ROOT: ${{ github.workspace }}
           MODEL: ${{ vars.PR_REVIEW_MODEL }}
@@ -74,7 +74,7 @@ jobs:
 
       - name: Run review
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           REPOSITORY: ${{ github.repository }}
           PR: ${{ needs.gate.outputs.pr }}
           HEAD_SHA: ${{ needs.gate.outputs.sha }}
@@ -103,7 +103,7 @@ jobs:
       - name: Finalize
         if: always()
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           REPOSITORY: ${{ github.repository }}
           PR: ${{ needs.gate.outputs.pr }}
           TRUSTED_ROOT: ${{ github.workspace }}

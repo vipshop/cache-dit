@@ -1,7 +1,7 @@
 ---
 name: cache-dit-code-review
 description: >-
-  This skill should be used when reviewing cache-dit pull requests end to end without editing tracked code: select an explicitly requested PR or enumerate open PRs and ask which ones to review, inspect diffs with specialized Code-Review agents, build an isolated conda environment in a review workspace outside any git worktree, run risk-based CPU/GPU and real-model A/B validation with default-path regression checks, then submit an English GitHub review (APPROVE, REQUEST_CHANGES, or COMMENT). Covers code review, local verification, DTensor/default-path compatibility, docs-only mkdocs checks, open PR selection, and publishing review conclusions. 触发词：cache-dit PR review、代码审查、Request changes、Approve、Comment、默认路径回归、DTensor、本地模型验证、PR review env、open PRs、docs-only。
+  This skill should be used when reviewing cache-dit pull requests end to end without editing tracked code: select an explicitly requested PR or enumerate open PRs and ask which ones to review, inspect diffs with specialized Code-Review agents, build an isolated conda environment in a review workspace outside any git worktree, run risk-based CPU/GPU and real-model A/B validation with default-path regression checks, then submit an English GitHub review (APPROVE, REQUEST_CHANGES, or COMMENT). Covers code review, local verification, DTensor/default-path compatibility, docs-only mkdocs checks, open PR selection, publishing review conclusions, and wiring a comment-triggered review bot. 触发词：cache-dit PR review、代码审查、Request changes、Approve、Comment、默认路径回归、DTensor、本地模型验证、PR review env、open PRs、docs-only、review bot 接入、自动化审查机器人。
 argument-hint: '可选：PR 编号或 URL、验证范围、模型和卡位；不指定 PR 时先列 open PRs 并询问用户选择或 all。'
 user-invocable: true
 ---
@@ -29,6 +29,7 @@ user-invocable: true
 | 风险分级、A/A 噪声地板、默认路径、模型和数值矩阵 | `references/validation.md` |
 | verdict、英文 review 模板、幂等发布、self-authored PR | `references/review-publish.md` |
 | 只读静态 reviewer 的输入输出规范 | `--agents` 注入的 `Code-Review` 定义，见 `.github/scripts/pr-review/agents.json` |
+| 给仓库接入评论触发的自动化 review bot（触发/闸门/runner/上线顺序） | `references/automation-bot.md` |
 
 ## 1. 选择并锁定 PR
 

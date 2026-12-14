@@ -153,8 +153,10 @@ if [ "$pr_draft" = "true" ]; then
   skip "PR #${PR} is a draft"
 fi
 
+# Fork PRs are allowed: an allowlisted repository admin is the trust anchor for
+# executing external code on the self-hosted runner. Log it so the run is auditable.
 if [ "$pr_fork" = "true" ]; then
-  skip "PR #${PR} comes from a fork; refusing to run untrusted code on a self-hosted runner"
+  echo "PR #${PR} comes from a fork; continuing because an allowlisted admin triggered the review"
 fi
 
 # --- dedupe: a conclusion review for this exact head SHA already exists -------

@@ -183,7 +183,7 @@ run_review() {
       --output-format json \
       --json-schema "${SCRIPT_DIR}/verdict-schema.json" \
       --agents "$(cat "${SCRIPT_DIR}/agents.json")" \
-      --max-turns 200 \
+      --max-turns 1000 \
       --no-session-persistence \
       > "${WORK}/logs/codebuddy.json" 2> "${WORK}/logs/codebuddy.err" || rc=$?
 
