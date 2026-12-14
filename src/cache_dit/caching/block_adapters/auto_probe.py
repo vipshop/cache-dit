@@ -48,11 +48,11 @@ def fork_rng_for(
   """
 
   if devices is not None:
-    # `fork_rng` defaults to `device_type="cuda"`, so the accelerator's own type has to be passed:
-    # on an Ascend NPU the indices mean NPU devices, and reading them as CUDA raises a misleading
-    # "Torch not compiled with CUDA enabled" from inside the probe.
+    # The indices have to be read in the accelerator's own device type: passing them as CUDA on an
+    # Ascend NPU would raise a misleading "Torch not compiled with CUDA enabled" from inside the
+    # probe. Without an accelerator the type is left to `fork_rng`, which infers it.
     accelerator = torch.accelerator.current_accelerator()
-    device_type = accelerator.type if accelerator is not None else "cuda"
+    device_type = accelerator.type if accelerator is not None else None
     return torch.random.fork_rng(devices=sorted(set(devices)), device_type=device_type)
   if all_devices:
     devices = _accelerator_devices()
