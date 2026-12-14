@@ -74,7 +74,9 @@ __all__ = [
   "overlap_fp8_gemm_allreduce",
   "overlap_fp8_scaled_gemm_allreduce",
   "overlap_fp8_scaled_gemm_reducescatter",
+  "overlap_svdq_w8a8_allgather_gemm",
   "overlap_svdq_w8a8_gemm_allreduce",
+  "overlap_svdq_w8a8_gemm_reducescatter",
   "ulysses_fN_o_permute_quant",
   "ulysses_fN_o_permute_dequant",
   "ulysses_fN_per_token_quant",
@@ -150,7 +152,9 @@ _LAZY_OVERLAP_EXPORTS = frozenset({
   "overlap_fp8_gemm_allreduce",
   "overlap_fp8_scaled_gemm_allreduce",
   "overlap_fp8_scaled_gemm_reducescatter",
+  "overlap_svdq_w8a8_allgather_gemm",
   "overlap_svdq_w8a8_gemm_allreduce",
+  "overlap_svdq_w8a8_gemm_reducescatter",
 })
 
 

@@ -28,7 +28,9 @@ __all__ = [
   "overlap_fp8_gemm_allreduce",
   "overlap_fp8_scaled_gemm_allreduce",
   "overlap_fp8_scaled_gemm_reducescatter",
+  "overlap_svdq_w8a8_allgather_gemm",
   "overlap_svdq_w8a8_gemm_allreduce",
+  "overlap_svdq_w8a8_gemm_reducescatter",
 ]
 
 Shape = tuple[int, int, int]
@@ -179,6 +181,7 @@ def _compute_to_comm_ratio(
   if k_pad is None or device is None or not torch.cuda.is_available():
     return None
   props = torch.cuda.get_device_properties(device)
+  # TODO(tp-sp): parameterize per-SM FLOPS and PCIe/NVLink bandwidth across NVGPU architectures.
   flops_per_cycle = (_SM120_FLOPS_PER_SM_CYCLE_BF16
                      if mode == "bf16" else _SM120_FLOPS_PER_SM_CYCLE_FP8)
   # props.clock_rate is in kHz; multi_processor_count * (clock_khz * 1e-9) * flops_per_cycle = TFLOPS.
@@ -286,10 +289,15 @@ def _rs_row_plans(
   rank: int,
   device: torch.device | None,
   capacity_bytes: int,
+  *,
+  batch_size: int = 1,
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
   m0 = (m + 1) // 2
   m1 = m - m0
   m_local, m_peer = (m0, m1) if rank == 0 else (m1, m0)
+  if mode == "svdq_w8a8":
+    m_local = ((batch_size * m_local + 127) // 128) * 128
+    m_peer = ((batch_size * m_peer + 127) // 128) * 128
   local_rows = _select_row_counts(
     mode,
     m_local,
@@ -379,6 +387,7 @@ class _DynamicScaledPlan:
         self._rank,
         self._device,
         self._capacity_bytes,
+        batch_size=batch_size,
       )
     else:
       rows, peer_rows = (), ()
@@ -440,6 +449,60 @@ class _DynamicScaledPlan:
   def run_bf16_ag(self, x_local: torch.Tensor, weight: torch.Tensor, out: torch.Tensor,
                   global_m: int, batch_size: int) -> None:
     self._plan_for(global_m, batch_size).run_bf16_ag(x_local, weight, out)
+
+  def run_svdq_w8a8_rs(
+    self,
+    act_local: torch.Tensor,
+    ascales_local: torch.Tensor,
+    lora_local: torch.Tensor | None,
+    act_peer: torch.Tensor,
+    ascales_peer: torch.Tensor,
+    lora_peer: torch.Tensor | None,
+    wgt: torch.Tensor,
+    wscales: torch.Tensor,
+    lora_up: torch.Tensor | None,
+    out: torch.Tensor,
+    global_m: int,
+    batch_size: int,
+  ) -> None:
+    self._plan_for(global_m, batch_size).run_svdq_w8a8_rs(
+      act_local,
+      ascales_local,
+      lora_local,
+      act_peer,
+      ascales_peer,
+      lora_peer,
+      wgt,
+      wscales,
+      lora_up,
+      out,
+    )
+
+  def run_svdq_w8a8_ag(
+    self,
+    x_local: torch.Tensor,
+    wgt: torch.Tensor,
+    wscales: torch.Tensor,
+    smooth: torch.Tensor,
+    lora_down: torch.Tensor | None,
+    lora_up: torch.Tensor | None,
+    bias: torch.Tensor | None,
+    out_local: torch.Tensor,
+    out_peer: torch.Tensor,
+    global_m: int,
+    batch_size: int,
+  ) -> None:
+    self._plan_for(global_m, batch_size).run_svdq_w8a8_ag(
+      x_local,
+      wgt,
+      wscales,
+      smooth,
+      lora_down,
+      lora_up,
+      bias,
+      out_local,
+      out_peer,
+    )
 
   def clear(self) -> None:
     self._cache.clear()
@@ -662,6 +725,7 @@ def _negotiate_group(
   p2p_level = (os.getenv("NCCL_P2P_LEVEL") or "").strip().upper()
 
   env_error: str | None = None
+  # TODO(tp-sp): relax BF16 tp_overlap gate to >=SM80/SM121 once multi-arch gc_tp is split.
   if device is None or torch.cuda.get_device_capability(device) != (12, 0):
     env_error = "SM120 required"
   elif not _HAS_ORDERED_EFFECTS:
@@ -710,8 +774,9 @@ def _validate_sp_collective(
   tp_size: int,
 ) -> str | None:
   if tp_size != 2:
+    # TODO(tp-sp): extend RS/AG overlap beyond TP2 (e.g. TP4 Copy Engine).
     return f"tp_overlap with {collective!r} requires TP2, got TP{tp_size}"
-  if mode not in ("per_row", "per_block", "bf16"):
+  if mode not in ("per_row", "per_block", "bf16", "svdq_w8a8"):
     return f"Unsupported mode {mode!r} for {collective!r} overlap"
   if collective == "all_gather" and mode == "bf16" and k_pad % 8:
     return f"BF16 all_gather overlap requires K multiple of 8, got K={k_pad}"
@@ -961,18 +1026,30 @@ def fp8_overlap_plans(
       )
       specs.append((shape, mode, rows, (), collective, batch_size))
     elif collective == "reduce_scatter":
-      local_rows, peer_rows = _rs_row_plans(mode, m, n, k, size, rank, device, max_cap)
+      local_rows, peer_rows = _rs_row_plans(mode,
+                                            m,
+                                            n,
+                                            k,
+                                            size,
+                                            rank,
+                                            device,
+                                            max_cap,
+                                            batch_size=batch_size)
       specs.append((shape, mode, local_rows, peer_rows, collective, batch_size))
     else:
       specs.append((shape, mode, (), (), collective, batch_size))
 
   unique_specs = list(dict.fromkeys(specs))
   need_whole_bytes = []
-  for shape, mode, _, _, collective, _ in unique_specs:
+  for shape, mode, _, _, collective, batch_size in unique_specs:
     if collective != "all_gather":
-      need_whole_bytes.append(shape[0] * shape[1] * _MODE_SPECS[mode].elem_bytes)
+      rows_need = (max(128, ((batch_size * ((shape[0] + 1) // 2) + 127) // 128) *
+                       128) if collective == "reduce_scatter" and mode == "svdq_w8a8" else shape[0])
+      need_whole_bytes.append(rows_need * shape[1] * _MODE_SPECS[mode].elem_bytes)
       continue
     m_half = (shape[0] + 1) // 2
+    if mode == "svdq_w8a8":
+      m_half = max(128, batch_size * m_half)
     row_bytes = int(native_plan.ag_row_pack_bytes(shape[2], _MODE_SPECS[mode].mode_id))
     need_whole_bytes.append(max(16, ((m_half * row_bytes + 15) // 16) * 16))
   max_whole = max(need_whole_bytes)
@@ -1188,6 +1265,26 @@ def overlap_svdq_w8a8_gemm_allreduce(
   return out
 
 
+def _check_svdq_lora(
+  device: torch.device,
+  n_pad: int,
+  lora_up: torch.Tensor | None,
+  *act_pairs: tuple[torch.Tensor | None, int],
+) -> None:
+  for lora_act, _ in act_pairs:
+    torch._check((lora_act is None) == (lora_up is None))
+  if lora_up is None:
+    return
+  torch._check(lora_up.device == device and lora_up.dtype == torch.bfloat16
+               and lora_up.is_contiguous() and lora_up.dim() == 2)
+  rank = lora_up.size(1)
+  torch._check(lora_up.size(0) == n_pad and rank in (32, 64, 128))
+  for lora_act, rows in act_pairs:
+    torch._check(lora_act is not None and lora_act.device == device
+                 and lora_act.dtype == torch.bfloat16 and lora_act.is_contiguous()
+                 and lora_act.dim() == 2 and lora_act.size(0) == rows and lora_act.size(1) == rank)
+
+
 @overlap_svdq_w8a8_gemm_allreduce.register_fake
 def _fake_svdq_w8a8(
   act: torch.Tensor,
@@ -1203,14 +1300,7 @@ def _fake_svdq_w8a8(
   torch._check(act.size(0) % 128 == 0 and act.size(1) % 128 == 0)
   torch._check(0 < logical_m <= act.size(0))
   _check_fp8_scales(act.device, ascales, wscales)
-  torch._check((lora_act is None) == (lora_up is None))
-  if lora_act is not None and lora_up is not None:
-    torch._check(lora_act.device == act.device and lora_up.device == act.device)
-    torch._check(lora_act.dtype == torch.bfloat16 and lora_up.dtype == torch.bfloat16)
-    torch._check(lora_act.is_contiguous() and lora_up.is_contiguous())
-    torch._check(lora_act.dim() == 2 and lora_up.dim() == 2)
-    torch._check(lora_act.size(0) == act.size(0) and lora_up.size(0) == wgt.size(0))
-    torch._check(lora_act.size(1) == lora_up.size(1) and lora_up.size(1) in (32, 64, 128))
+  _check_svdq_lora(act.device, wgt.size(0), lora_up, (lora_act, act.size(0)))
   return act.new_empty((act.size(0), wgt.size(0)), dtype=torch.bfloat16)
 
 
@@ -1365,6 +1455,143 @@ def _fake_bf16_ag(
   return x_local.new_empty((batch_size * global_m, weight.size(0)), dtype=torch.bfloat16)
 
 
+@torch.library.custom_op("cache_dit_cuda_ops::overlap_svdq_w8a8_gemm_reducescatter",
+                         mutates_args=(),
+                         device_types="cuda")
+def overlap_svdq_w8a8_gemm_reducescatter(
+  act_local: torch.Tensor,
+  ascales_local: torch.Tensor,
+  lora_local: torch.Tensor | None,
+  act_peer: torch.Tensor,
+  ascales_peer: torch.Tensor,
+  lora_peer: torch.Tensor | None,
+  wgt: torch.Tensor,
+  wscales: torch.Tensor,
+  lora_up: torch.Tensor | None,
+  plan: int,
+  global_m: int,
+  batch_size: int = 1,
+  local_m: int = -1,
+) -> torch.Tensor:
+  """Compute SVDQ W8A8 GEMM + TP2 BF16 ReduceScatter returning ``[B * m_local, Npad]``."""
+  plan_obj = _require_plan(plan, "SVDQ W8A8 RS")
+  out_m = _resolve_rs_local_m(batch_size * global_m, batch_size, plan, local_m)
+  out_pad = act_local.new_empty((act_local.size(0), wgt.size(0)), dtype=torch.bfloat16)
+  plan_obj.run_svdq_w8a8_rs(act_local, ascales_local, lora_local, act_peer, ascales_peer, lora_peer,
+                            wgt, wscales, lora_up, out_pad, global_m, batch_size)
+  return out_pad[:batch_size * out_m]
+
+
+@overlap_svdq_w8a8_gemm_reducescatter.register_fake
+def _fake_svdq_w8a8_rs(
+  act_local: torch.Tensor,
+  ascales_local: torch.Tensor,
+  lora_local: torch.Tensor | None,
+  act_peer: torch.Tensor,
+  ascales_peer: torch.Tensor,
+  lora_peer: torch.Tensor | None,
+  wgt: torch.Tensor,
+  wscales: torch.Tensor,
+  lora_up: torch.Tensor | None,
+  plan: int,
+  global_m: int,
+  batch_size: int = 1,
+  local_m: int = -1,
+) -> torch.Tensor:
+  _check_matrices(act_local, wgt, 128, allow_empty_m=True)
+  _check_matrices(act_peer, wgt, 128, allow_empty_m=True)
+  torch._check(
+    act_local.size(0) % 128 == 0 and act_peer.size(0) % 128 == 0 and act_local.size(1) % 128 == 0)
+  _check_fp8_scales(act_local.device, ascales_local, ascales_peer, wscales)
+  torch._check(ascales_local.numel() == act_local.size(0)
+               and ascales_peer.numel() == act_peer.size(0) and wscales.numel() == wgt.size(0))
+  out_m = _resolve_rs_local_m(batch_size * global_m, batch_size, plan, local_m)
+  peer_m = global_m - out_m
+  torch._check(act_local.size(0) == ((batch_size * out_m + 127) // 128) * 128)
+  torch._check(act_peer.size(0) == ((batch_size * peer_m + 127) // 128) * 128)
+  _check_svdq_lora(act_local.device, wgt.size(0), lora_up, (lora_local, act_local.size(0)),
+                   (lora_peer, act_peer.size(0)))
+  return act_local.new_empty((batch_size * out_m, wgt.size(0)), dtype=torch.bfloat16)
+
+
+@torch.library.custom_op("cache_dit_cuda_ops::overlap_svdq_w8a8_allgather_gemm",
+                         mutates_args=(),
+                         device_types="cuda")
+def overlap_svdq_w8a8_allgather_gemm(
+  x_local: torch.Tensor,
+  wgt: torch.Tensor,
+  wscales: torch.Tensor,
+  smooth: torch.Tensor,
+  lora_down: torch.Tensor | None,
+  lora_up: torch.Tensor | None,
+  bias: torch.Tensor | None,
+  plan: int,
+  global_m: int,
+  batch_size: int = 1,
+) -> torch.Tensor:
+  """Overlap TP2 0-SM CE-DMA BF16 AllGather with full-width SVDQ W8A8 quantize + GEMM."""
+  plan_obj = _require_plan(plan, "SVDQ W8A8 AG")
+  rank = _plan_ranks[plan]
+  n_pad = wgt.size(0)
+  m0 = (global_m + 1) // 2
+  m1 = global_m - m0
+  m_local, m_peer = (m0, m1) if rank == 0 else (m1, m0)
+  if batch_size == 1 and m0 % 128 == 0:
+    out_buf = x_local.new_empty((m0 + ((m1 + 127) // 128) * 128, n_pad), dtype=torch.bfloat16)
+    plan_obj.run_svdq_w8a8_ag(x_local, wgt, wscales, smooth, lora_down, lora_up, bias, out_buf,
+                              out_buf, global_m, batch_size)
+    return out_buf[:global_m]
+  local_pad = ((batch_size * m_local + 127) // 128) * 128
+  peer_pad = ((batch_size * m_peer + 127) // 128) * 128
+  out_local = x_local.new_empty((local_pad, n_pad), dtype=torch.bfloat16)
+  out_peer = x_local.new_empty((peer_pad, n_pad), dtype=torch.bfloat16)
+  plan_obj.run_svdq_w8a8_ag(x_local, wgt, wscales, smooth, lora_down, lora_up, bias, out_local,
+                            out_peer, global_m, batch_size)
+  out_local_v = out_local[:batch_size * m_local].view(batch_size, m_local, n_pad)
+  out_peer_v = out_peer[:batch_size * m_peer].view(batch_size, m_peer, n_pad)
+  halves = (out_local_v, out_peer_v) if rank == 0 else (out_peer_v, out_local_v)
+  return torch.cat(halves, dim=1).reshape(batch_size * global_m, n_pad)
+
+
+@overlap_svdq_w8a8_allgather_gemm.register_fake
+def _fake_svdq_w8a8_ag(
+  x_local: torch.Tensor,
+  wgt: torch.Tensor,
+  wscales: torch.Tensor,
+  smooth: torch.Tensor,
+  lora_down: torch.Tensor | None,
+  lora_up: torch.Tensor | None,
+  bias: torch.Tensor | None,
+  plan: int,
+  global_m: int,
+  batch_size: int = 1,
+) -> torch.Tensor:
+  torch._check(x_local.dim() == 2 and wgt.dim() == 2)
+  torch._check(x_local.device == wgt.device and x_local.device.type == "cuda")
+  torch._check(x_local.dtype == torch.bfloat16 and wgt.dtype == torch.float8_e4m3fn)
+  torch._check(x_local.is_contiguous() and wgt.is_contiguous())
+  torch._check(wgt.size(0) > 0 and x_local.size(1) == wgt.size(1))
+  torch._check(wgt.size(0) % 128 == 0 and x_local.size(1) % 128 == 0)
+  _check_ag_local_rows(x_local.size(0), global_m, batch_size)
+  _check_fp8_scales(x_local.device, wscales)
+  torch._check(wscales.numel() == wgt.size(0))
+  torch._check(smooth.device == x_local.device and smooth.dtype == torch.bfloat16
+               and smooth.is_contiguous() and smooth.numel() == x_local.size(1))
+  torch._check((lora_down is None) == (lora_up is None))
+  if lora_down is not None and lora_up is not None:
+    torch._check(lora_down.device == x_local.device and lora_up.device == x_local.device)
+    torch._check(lora_down.dtype == torch.bfloat16 and lora_up.dtype == torch.bfloat16)
+    torch._check(lora_down.is_contiguous() and lora_up.is_contiguous())
+    torch._check(lora_down.dim() == 2 and lora_up.dim() == 2)
+    rank = lora_up.size(1)
+    torch._check(rank in (32, 64, 128) and lora_down.size(0) == rank
+                 and lora_down.size(1) == x_local.size(1) and lora_up.size(0) == wgt.size(0))
+  if bias is not None:
+    torch._check(bias.device == x_local.device and bias.dtype == torch.bfloat16
+                 and bias.is_contiguous() and bias.numel() == wgt.size(0))
+  return x_local.new_empty((batch_size * global_m, wgt.size(0)), dtype=torch.bfloat16)
+
+
 # Guard import on torch>=2.7.1: CustomOpDef.register_effect requires newer PyTorch,
 # and without EffectType.ORDERED torch.compile may reorder or eliminate these collectives.
 _HAS_ORDERED_EFFECTS = hasattr(overlap_fp8_gemm_allreduce, "register_effect")
@@ -1376,7 +1603,9 @@ if _HAS_ORDERED_EFFECTS:
       overlap_svdq_w8a8_gemm_allreduce,
       overlap_fp8_scaled_gemm_reducescatter,
       overlap_bf16_gemm_reducescatter,
+      overlap_svdq_w8a8_gemm_reducescatter,
       overlap_fp8_allgather_gemm,
       overlap_bf16_allgather_gemm,
+      overlap_svdq_w8a8_allgather_gemm,
   ):
     op.register_effect(torch.library.EffectType.ORDERED)

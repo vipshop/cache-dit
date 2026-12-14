@@ -50,8 +50,11 @@ from cache_dit.kernels import (
   overlap_fp8_gemm_allreduce,
   overlap_fp8_scaled_gemm_allreduce,
   overlap_fp8_scaled_gemm_reducescatter,
+  overlap_svdq_w8a8_allgather_gemm,
   overlap_svdq_w8a8_gemm_allreduce,
+  overlap_svdq_w8a8_gemm_reducescatter,
   svdq_gemm_w8a8,
+  svdq_quantize_w8a8,
 )
 from cache_dit.kernels import overlap as overlap_mod
 from cache_dit.kernels.cuda_ext import _get_required_ops_module
@@ -224,6 +227,21 @@ def test_overlap_fake_registration_and_metadata_guards() -> None:
     svdq_out = overlap_svdq_w8a8_gemm_allreduce(act, wgt, scales, scales, lora, lora, 4, 97)
     svdq_no_lora = overlap_svdq_w8a8_gemm_allreduce(act, wgt, scales, scales, None, None, 4, 97)
     assert isinstance(svdq_out, FakeTensor) and svdq_out.shape == svdq_no_lora.shape == (128, 128)
+    svdq_rs = overlap_svdq_w8a8_gemm_reducescatter(act, scales, lora, act, scales, lora, wgt,
+                                                   scales, lora, 4, 33, 1, 17)
+    svdq_rs_m1 = overlap_svdq_w8a8_gemm_reducescatter(act[:0], scales[:0], None, act, scales, None,
+                                                      wgt, scales, None, 4, 1, 1, 0)
+    x_svdq_ag = torch.empty((34, 128), dtype=torch.bfloat16, device="cuda")
+    smooth_svdq = torch.empty((128, ), dtype=torch.bfloat16, device="cuda")
+    lora_down_svdq = torch.empty((32, 128), dtype=torch.bfloat16, device="cuda")
+    svdq_ag = overlap_svdq_w8a8_allgather_gemm(x_svdq_ag, wgt, scales, smooth_svdq, lora_down_svdq,
+                                               lora, smooth_svdq, 4, 33, 2)
+    svdq_ag_m1 = overlap_svdq_w8a8_allgather_gemm(x_svdq_ag[:0], wgt, scales, smooth_svdq, None,
+                                                  None, None, 4, 1, 1)
+    assert isinstance(svdq_rs, FakeTensor) and svdq_rs.shape == (17, 128)
+    assert isinstance(svdq_rs_m1, FakeTensor) and svdq_rs_m1.shape == (0, 128)
+    assert isinstance(svdq_ag, FakeTensor) and svdq_ag.shape == (66, 128)
+    assert isinstance(svdq_ag_m1, FakeTensor) and svdq_ag_m1.shape == (1, 128)
 
     for bad_call in (
         lambda: overlap_fp8_gemm_allreduce(a.to(torch.bfloat16), w, 1),
@@ -548,6 +566,8 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
   fp8_rs = _row(QW8A8Linear(16, 16, mode="per_row", bias=False), out_l="shard_seq")
   fp8_ag = _col(QW8A8Linear(16, 16, mode="per_row", bias=False))
   svdq_ar = _row(SVDQW8A8Linear(128, 128, rank=32, bias=False))
+  svdq_rs = _row(SVDQW8A8Linear(128, 128, rank=32, bias=False), out_l="shard_seq")
+  svdq_ag = _col(SVDQW8A8Linear(128, 128, rank=32, bias=False))
   bf16_inner = nn.Linear(16, 16, bias=False, dtype=torch.bfloat16)
   bf16_inner.weight.data = bf16_inner.weight.detach().t().contiguous().t()
   assert not bf16_inner.weight.is_contiguous()
@@ -557,11 +577,19 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
     nn.Linear(16, 16, bias=False, dtype=torch.bfloat16),
   )
 
+  monkeypatch.setattr(tp_overlap_mod, "current_platform", SimpleNamespace(device_type="npu"))
+  with pytest.raises(RuntimeError, match="CUDA SM120 GPUs.*npu"):
+    enable_tp_overlap([nn.Sequential(bf16_ar)])
+  with pytest.raises(RuntimeError, match="CUDA SM120 GPUs.*npu"):
+    with tp_overlap_context(nn.Sequential(bf16_ar), row_sizes=[16]):
+      pass
+  monkeypatch.setattr(tp_overlap_mod, "current_platform", SimpleNamespace(device_type="cuda"))
+
   with patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)):
     with pytest.raises(ValueError, match="requires TP native FP8"):
       enable_tp_overlap([nn.Sequential(*ineligible)])
 
-    model = nn.Sequential(fp8_ar, fp8_rs, fp8_ag, svdq_ar, bf16_ar, *ineligible)
+    model = nn.Sequential(fp8_ar, fp8_rs, fp8_ag, svdq_ar, svdq_rs, svdq_ag, bf16_ar, *ineligible)
     opened_specs: list[tuple[object, list[tuple[int, int, str, str]]]] = []
     closed = 0
 
@@ -583,6 +611,8 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
       (16, 16, "per_row", "reduce_scatter"),
       (16, 16, "per_row", "all_gather"),
       (128, 128, "svdq_w8a8", "all_reduce"),
+      (128, 128, "svdq_w8a8", "reduce_scatter"),
+      (128, 128, "svdq_w8a8", "all_gather"),
       (16, 16, "bf16", "all_reduce"),
     ])]
     assert enable_tp_overlap([model]) == sessions and len(opened_specs) == 1
@@ -618,7 +648,9 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
       assert fp8_rs._overlap_plan == {64: 12, 128: 13}
       assert fp8_ag._overlap_plan == {64: 14, 128: 15}
       assert svdq_ar._overlap_plan == {64: 16, 128: 16}
-      assert bf16_ar._overlap_plan == {64: 17, 128: 18}
+      assert svdq_rs._overlap_plan == {64: 17, 128: 18}
+      assert svdq_ag._overlap_plan == {64: 19, 128: 20}
+      assert bf16_ar._overlap_plan == {64: 21, 128: 22}
     assert not fp8_ar.is_overlap_active() and not bf16_ar.is_overlap_active()
 
     # Failure on a second group rolls back and closes the first group's session.
@@ -634,10 +666,41 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
       enable_tp_overlap([nn.Sequential(fp8_ar, fp8_b)])
     assert closed == 1 and not fp8_ar.is_overlap_active()
 
-    # SVDQ W8A8 rejects SP RS/AG overlap, and TP4 skips SP RS/AG discovery.
-    with pytest.raises(ValueError, match="is not yet supported"):
-      tp_overlap_mod._entry_for_layer(
-        _row(SVDQW8A8Linear(128, 128, rank=32, bias=False), out_l="shard_seq"))
+    # Direct binding rejects pending few_shot, deferred callback waits for all transformers, and TP4 skips SP.
+    pending_mod = nn.Sequential(fp8_ar)
+    pending_mod._svdq_pending_quantization = True
+    with pytest.raises(ValueError, match="few_shot"):
+      enable_tp_overlap([pending_mod])
+    with pytest.raises(ValueError, match="few_shot"):
+      with tp_overlap_context(pending_mod, row_sizes=[16]):
+        pass
+
+    from cache_dit.quantization.svdquant.deferred import (
+      register_deferred_few_shot_tp_overlap_callbacks, )
+    from cache_dit.quantization.svdquant.ptq import (
+      _register_post_quantize_callback,
+      _run_post_quantize_callbacks,
+    )
+
+    m1, m2 = nn.Sequential(fp8_ar), nn.Sequential(svdq_rs)
+    m1._svdq_pending_quantization = m2._svdq_pending_quantization = True
+    events_cb: list[str] = []
+    monkeypatch.setattr(
+      tp_overlap_mod,
+      "enable_tp_overlap",
+      lambda mods: events_cb.append(f"overlap:{len(mods)}") or [],
+    )
+    assert register_deferred_few_shot_tp_overlap_callbacks([m1, m2]) is True
+    _register_post_quantize_callback(m2,
+                                     lambda _m: events_cb.append("compile"),
+                                     callback_name="compile:transformer_2")
+    m1._svdq_pending_quantization = False
+    _run_post_quantize_callbacks(m1, few_shot_auto_compile=False)
+    assert events_cb == []
+    m2._svdq_pending_quantization = False
+    _run_post_quantize_callbacks(m2, few_shot_auto_compile=False)
+    assert events_cb == ["overlap:2", "compile"]
+
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 4)
     assert tp_overlap_mod._entry_for_layer(
       _row(nn.Linear(16, 16, bias=False, dtype=torch.bfloat16),
@@ -1004,6 +1067,371 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
 
 
 @torch.no_grad()
+def _check_tp2_svdq_sp_and_few_shot(rank: int, device: torch.device,
+                                    group: dist.ProcessGroup) -> None:
+  from cache_dit.distributed.tp import collectives as tp_collectives
+
+  n_pad, k_pad = 128, 256
+  session = overlap_mod.open_fp8_overlap_session(group, [
+    (n_pad, k_pad, "svdq_w8a8", "reduce_scatter"),
+    (n_pad, k_pad, "svdq_w8a8", "all_gather"),
+    (128, 4096, "svdq_w8a8", "all_gather"),
+  ])
+  try:
+    p_rs, p_ag, p_ag_super = session.bindings
+    torch.manual_seed(2100 + rank)
+    wgt = (torch.randn(n_pad, k_pad, dtype=torch.bfloat16, device=device) * 0.25).to(
+      torch.float8_e4m3fn)
+    wscales = torch.rand(n_pad, dtype=torch.float32, device=device) * 0.5 + 0.25
+
+    def _pad128(v: int) -> int:
+      return ((v + 127) // 128) * 128
+
+    # 1. Bit-exact SVDQ W8A8 RS & AG across ranks 0/32/64/128, odd/M=1/aligned/B=2, compile + Graph.
+    for lora_rank in (0, 32, 64, 128):
+      torch.manual_seed(2200 + rank + lora_rank)
+      lu = (torch.randn(n_pad, lora_rank, dtype=torch.bfloat16, device=device) *
+            0.1 if lora_rank else None)
+      cases = ((1, 1), (1, 17), (1, 129), (1, 256), (1, 1024), (2, 17),
+               (2, 129)) if lora_rank in (0, 32) else ((1, 129), (2, 17))
+      for batch_size, m in cases:
+        m0 = (m + 1) // 2
+        m1 = m - m0
+        m_loc, m_peer = (m0, m1) if rank == 0 else (m1, m0)
+        lp, pp = _pad128(batch_size * m_loc), _pad128(batch_size * m_peer)
+
+        torch.manual_seed(2300 + rank + m + batch_size + lora_rank)
+        act_l = (torch.randn(lp, k_pad, dtype=torch.bfloat16, device=device) * 0.25).to(
+          torch.float8_e4m3fn)
+        sc_l = torch.rand(lp, dtype=torch.float32, device=device) * 0.5 + 0.25
+        la_l = (torch.randn(lp, lora_rank, dtype=torch.bfloat16, device=device) *
+                0.1 if lora_rank else None)
+        act_p = (torch.randn(pp, k_pad, dtype=torch.bfloat16, device=device) * 0.25).to(
+          torch.float8_e4m3fn)
+        sc_p = torch.rand(pp, dtype=torch.float32, device=device) * 0.5 + 0.25
+        la_p = (torch.randn(pp, lora_rank, dtype=torch.bfloat16, device=device) *
+                0.1 if lora_rank else None)
+
+        ref_l = (svdq_gemm_w8a8(act_l, wgt, sc_l, wscales, lora_act_in=la_l,
+                                lora_up=lu)[:batch_size * m_loc] if lp else torch.empty(
+                                  (0, n_pad), dtype=torch.bfloat16, device=device))
+        ref_p = (svdq_gemm_w8a8(act_p, wgt, sc_p, wscales, lora_act_in=la_p,
+                                lora_up=lu)[:batch_size * m_peer] if pp else torch.empty(
+                                  (0, n_pad), dtype=torch.bfloat16, device=device))
+        ref_full = torch.cat(
+          (ref_l.view(batch_size, m_loc, n_pad),
+           ref_p.view(batch_size, m_peer, n_pad)) if rank == 0 else
+          (ref_p.view(batch_size, m_peer, n_pad), ref_l.view(batch_size, m_loc, n_pad)),
+          dim=1,
+        )
+        dist.all_reduce(ref_full, group=group)
+        ref_rs = _split_seq_chunk(ref_full, rank, 2).reshape(-1, n_pad)
+        out_rs = overlap_svdq_w8a8_gemm_reducescatter(act_l, sc_l, la_l, act_p, sc_p, la_p, wgt,
+                                                      wscales, lu, p_rs, m, batch_size, m_loc)
+        assert torch.equal(out_rs.view(torch.int16), ref_rs.view(torch.int16))
+
+        # Bit-exact AG: independent per-rank smooth/proj_down/bias over raw BF16 local input.
+        torch.manual_seed(2400 + m + batch_size + lora_rank)
+        x_full_ag = torch.randn(batch_size, m, k_pad, dtype=torch.bfloat16, device=device) * 0.25
+        x_loc_ag = _split_seq_chunk(x_full_ag, rank, 2).reshape(-1, k_pad)
+        torch.manual_seed(2450 + rank + lora_rank)
+        smooth_r = torch.rand(k_pad, dtype=torch.bfloat16, device=device) * 0.5 + 0.5
+        ld_r = (torch.randn(lora_rank, k_pad, dtype=torch.bfloat16, device=device) *
+                0.1 if lora_rank else None)
+        bias_r = torch.randn(n_pad, dtype=torch.bfloat16, device=device) * 0.1
+        out_ag = overlap_svdq_w8a8_allgather_gemm(x_loc_ag, wgt, wscales, smooth_r, ld_r, lu,
+                                                  bias_r, p_ag, m, batch_size)
+        q0, s0, d0 = svdq_quantize_w8a8(x_full_ag[:, :m0].reshape(-1, k_pad).contiguous(),
+                                        smooth_r,
+                                        ld_r,
+                                        pad_rows=True)
+        g0 = svdq_gemm_w8a8(q0, wgt, s0, wscales, lora_act_in=d0, lora_up=lu,
+                            bias=bias_r)[:batch_size * m0].view(batch_size, m0, n_pad)
+        if m1 > 0:
+          q1, s1, d1 = svdq_quantize_w8a8(x_full_ag[:, m0:].reshape(-1, k_pad).contiguous(),
+                                          smooth_r,
+                                          ld_r,
+                                          pad_rows=True)
+          g1 = svdq_gemm_w8a8(q1, wgt, s1, wscales, lora_act_in=d1, lora_up=lu,
+                              bias=bias_r)[:batch_size * m1].view(batch_size, m1, n_pad)
+        else:
+          g1 = torch.empty((batch_size, 0, n_pad), dtype=torch.bfloat16, device=device)
+        ref_ag = torch.cat((g0, g1), dim=1).reshape(batch_size * m, n_pad)
+        assert torch.equal(out_ag.view(torch.int16), ref_ag.view(torch.int16))
+
+        if lora_rank == 32 and batch_size == 1 and m == 129:
+          for lm in (m_loc, -1):
+            comp_rs = torch.compile(
+              lambda xl, sl_, ll, xp, sp_, lp_, pid, lm_=lm: overlap_svdq_w8a8_gemm_reducescatter(
+                xl, sl_, ll, xp, sp_, lp_, wgt, wscales, lu, pid, m, 1, lm_),
+              fullgraph=True,
+              dynamic=True,
+            )
+            assert torch.equal(
+              comp_rs(act_l, sc_l, la_l, act_p, sc_p, la_p, p_rs).view(torch.int16),
+              ref_rs.view(torch.int16))
+          comp_ag = torch.compile(
+            lambda xl, pid: overlap_svdq_w8a8_allgather_gemm(xl, wgt, wscales, smooth_r, ld_r, lu,
+                                                             bias_r, pid, m, 1),
+            fullgraph=True,
+            dynamic=True,
+          )
+          assert torch.equal(comp_ag(x_loc_ag, p_ag).view(torch.int16), ref_ag.view(torch.int16))
+          torch._dynamo.reset()
+
+          st_xl = x_loc_ag.clone()
+          g_svdq = torch.cuda.CUDAGraph()
+          with torch.cuda.graph(g_svdq):
+            cap_ag = overlap_svdq_w8a8_allgather_gemm(st_xl, wgt, wscales, smooth_r, ld_r, lu,
+                                                      bias_r, p_ag, m, 1)
+          g_svdq.replay()
+          assert torch.equal(cap_ag.view(torch.int16), ref_ag.view(torch.int16))
+          del g_svdq
+
+    # Super-slot (32 MiB in (16, 48] MiB) and >48 MiB streaming multi-slot AG (64 MiB).
+    torch.manual_seed(2500 + rank)
+    w_sup = (torch.randn(128, 4096, dtype=torch.bfloat16, device=device) * 0.25).to(
+      torch.float8_e4m3fn)
+    ws_sup = torch.rand(128, dtype=torch.float32, device=device) * 0.5 + 0.25
+    sm_sup = torch.rand(4096, dtype=torch.bfloat16, device=device) * 0.5 + 0.5
+    ld_sup = torch.randn(32, 4096, dtype=torch.bfloat16, device=device) * 0.1
+    lu_sup = torch.randn(128, 32, dtype=torch.bfloat16, device=device) * 0.1
+    for m_big in (8192, 16384):
+      torch.manual_seed(2550 + m_big)
+      x_big = torch.randn(m_big, 4096, dtype=torch.bfloat16, device=device) * 0.25
+      half = m_big // 2
+      out_big = overlap_svdq_w8a8_allgather_gemm(x_big[rank * half:(rank + 1) * half].contiguous(),
+                                                 w_sup, ws_sup, sm_sup, ld_sup, lu_sup, None,
+                                                 p_ag_super, m_big, 1)
+      q_big, s_big, d_big = svdq_quantize_w8a8(x_big, sm_sup, ld_sup, pad_rows=True)
+      ref_big = svdq_gemm_w8a8(q_big, w_sup, s_big, ws_sup, lora_act_in=d_big, lora_up=lu_sup)
+      torch.testing.assert_close(out_big, ref_big, rtol=1e-2, atol=1e-2)
+  finally:
+    session.close()
+
+  # 2. End-to-end 2D SP SVDQ W8A8 block (AG -> GELU -> RS, non-128 logical width, 1-Graph capture).
+  from diffusers import ModelMixin
+
+  class _TinySvdqMlp(ModelMixin):
+
+    def __init__(self, out_dim: int) -> None:
+      super().__init__()
+      self.up = nn.Linear(256, 512, bias=True, dtype=torch.bfloat16, device=device)
+      self.down = nn.Linear(512, out_dim, bias=True, dtype=torch.bfloat16, device=device)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+      return self.down(F.gelu(self.up(x), approximate="tanh"))
+
+  def _shard_sp_mlp(mod: _TinySvdqMlp, tp_rt: TPGroupRuntime) -> None:
+    ul = nn.Linear(256, 256, bias=True, dtype=torch.bfloat16, device=device)
+    ul.weight.data.copy_(mod.up.weight.data.chunk(2, dim=0)[rank])
+    ul.bias.data.copy_(mod.up.bias.data.chunk(2, dim=0)[rank])
+    dl = nn.Linear(256, mod.down.out_features, bias=True, dtype=torch.bfloat16, device=device)
+    dl.weight.data.copy_(mod.down.weight.data.chunk(2, dim=1)[rank])
+    dl.bias.data.copy_(mod.down.bias.data)
+    mod.up = ColumnParallelLinear(ul, tp_rt, LinearShardSpec(mode="colwise"),
+                                  ActivationLayout("shard_seq", "shard_last"))
+    mod.down = RowParallelLinear(dl, tp_rt, LinearShardSpec(mode="rowwise"),
+                                 ActivationLayout("shard_last", "shard_seq"))
+
+  rt = TPGroupRuntime(group)
+  torch.manual_seed(2600)
+  blk = _TinySvdqMlp(192).eval()
+  _shard_sp_mlp(blk, rt)
+  blk._is_parallelized = True
+  cache_dit.quantize(blk, QuantizeConfig(quant_type="svdq_fp8_r32_dq", regional_quantize=False))
+  assert isinstance(blk.up.linear, SVDQW8A8Linear) and isinstance(blk.down.linear, SVDQW8A8Linear)
+
+  refs_sp = {}
+  xs_sp = {}
+  for batch_size, m in ((1, 1), (1, 17), (1, 129), (1, 256), (2, 17)):
+    torch.manual_seed(2700 + m + batch_size)
+    x_loc = _split_seq_chunk(
+      torch.randn(batch_size, m, 256, dtype=torch.bfloat16, device=device) * 0.25, rank, 2)
+    rt.set_active_geometry(batch_size, m)
+    xs_sp[(batch_size, m)] = x_loc
+    refs_sp[(batch_size, m)] = blk(x_loc)
+
+  with tp_overlap_context(blk, row_sizes=[129, 256]):
+    for m in (129, 256):
+      rt.set_active_geometry(1, m)
+      with (
+          patch.object(tp_collectives,
+                       "all_gather_sequence",
+                       wraps=tp_collectives.all_gather_sequence) as s_ag,
+          patch.object(tp_collectives,
+                       "reduce_scatter_sequence",
+                       wraps=tp_collectives.reduce_scatter_sequence) as s_rs,
+      ):
+        out_ctx = blk(xs_sp[(1, m)])
+        s_ag.assert_not_called()
+        s_rs.assert_not_called()
+      torch.testing.assert_close(out_ctx, refs_sp[(1, m)], rtol=2e-2, atol=2e-2)
+
+  enable_tp_overlap([blk])
+  try:
+    for (batch_size, m), x_loc in xs_sp.items():
+      rt.set_active_geometry(batch_size, m)
+      with (
+          patch.object(tp_collectives,
+                       "all_gather_sequence",
+                       wraps=tp_collectives.all_gather_sequence) as s_ag,
+          patch.object(tp_collectives,
+                       "reduce_scatter_sequence",
+                       wraps=tp_collectives.reduce_scatter_sequence) as s_rs,
+      ):
+        out_ovl = blk(x_loc)
+        s_ag.assert_not_called()
+        s_rs.assert_not_called()
+      torch.testing.assert_close(out_ovl, refs_sp[(batch_size, m)], rtol=2e-2, atol=2e-2)
+
+    # Single CUDA Graph capture for 4-block 2D SP SVDQ W8A8 stack.
+    rt.set_active_geometry(1, 256)
+    torch.manual_seed(2750)
+    x_cg = _split_seq_chunk(
+      torch.randn(1, 256, 256, dtype=torch.bfloat16, device=device) * 0.25, rank, 2)
+    blk.down = RowParallelLinear(
+      SVDQW8A8Linear.from_linear(nn.Linear(256, 256, bias=True, dtype=torch.bfloat16,
+                                           device=device),
+                                 rank=32),
+      rt,
+      LinearShardSpec(mode="rowwise"),
+      ActivationLayout("shard_last", "shard_seq"),
+    )
+    release_tp_overlap(blk)
+    enable_tp_overlap([blk])
+
+    def _run_4(x: torch.Tensor) -> torch.Tensor:
+      for _ in range(4):
+        x = x + blk(x)
+      return x
+
+    has_gp = hasattr(inductor_config, "graph_partition")
+    restore = {
+      "triton.cudagraphs": False,
+      "coordinate_descent_tuning": False,
+      "coordinate_descent_check_all_directions": False,
+      **({
+        "graph_partition": False
+      } if has_gp else {}),
+    }
+    ref_4 = _run_4(x_cg)
+    torch._dynamo.reset()
+    with inductor_config.patch(restore):
+      cache_dit.set_compile_configs(cuda_graphs=True, tp_overlap=True)
+      inductor_config.coordinate_descent_tuning = False
+      inductor_config.coordinate_descent_check_all_directions = False
+      comp_4 = torch.compile(_run_4, fullgraph=True)
+      out_w = comp_4(x_cg).clone()
+      out_c = comp_4(x_cg).clone()
+      out_r = comp_4(x_cg).clone()
+      torch.testing.assert_close(out_w, ref_4, rtol=2e-2, atol=2e-2)
+      assert torch.equal(out_c.view(torch.int16), out_r.view(torch.int16))
+      roots = [
+        r for rs in cudagraph_trees.get_container(rank).tree_manager.roots.values() for r in rs
+      ]
+      assert len(roots) == 1 and not any(roots[0].children.values())
+    torch._dynamo.reset()
+  finally:
+    release_tp_overlap(blk)
+
+  # 3. Stage 1: SVDQ W8A8 few_shot + tp_overlap + few_shot_auto_compile (1D TP + 2D SP).
+  class _TinySvdqPlanner(TensorParallelismPlanner):
+    _supports_tp_sp = True
+
+    def _apply(self, transformer, parallelism_config, **kwargs):
+      from torch.distributed.tensor.parallel import ColwiseParallel
+
+      mesh = self.mesh(parallelism_config)
+      if parallelism_config.tp_sequence_parallel:
+        tp_rt = TPGroupRuntime(mesh.get_group())
+        transformer._cache_dit_tp_runtime = tp_rt
+        _shard_sp_mlp(transformer, tp_rt)
+        return transformer, []
+      plan = {"up": ColwiseParallel(), "down": RowwiseParallel()}
+      parallelize_module(transformer, mesh, plan)
+      return transformer, [plan]
+
+  from cache_dit.distributed.transformers import register as tr_reg
+
+  for use_sp in (False, True):
+    torch.manual_seed(2800 + int(use_sp))
+    fs_model = _TinySvdqMlp(256).eval()
+    par_cfg = ParallelismConfig(tp_size=2, tp_sequence_parallel=use_sp, tp_overlap=True)
+    q_cfg = QuantizeConfig(
+      quant_type="svdq_fp8_r32_dq",
+      regional_quantize=False,
+      svdq_kwargs={
+        "smooth_strategy": "few_shot",
+        "few_shot_steps": 1,
+        "few_shot_auto_compile": True,
+        "quantize_device": "cuda",
+      },
+    )
+    torch._dynamo.reset()
+    has_gp = hasattr(inductor_config, "graph_partition")
+    restore_fs = {
+      "triton.cudagraphs": False,
+      "coordinate_descent_tuning": False,
+      "coordinate_descent_check_all_directions": False,
+      **({
+        "graph_partition": True
+      } if has_gp else {}),
+    }
+    with (
+        patch.object(tr_reg.TensorParallelismPlannerRegister,
+                     "get_planner",
+                     return_value=_TinySvdqPlanner),
+        inductor_config.patch(restore_fs),
+    ):
+      cache_dit.set_compile_configs(cuda_graphs=True, tp_overlap=True)
+      inductor_config.coordinate_descent_tuning = False
+      inductor_config.coordinate_descent_check_all_directions = False
+      cache_dit.enable_cache(fs_model, parallelism_config=par_cfg, quantize_config=q_cfg)
+      assert getattr(fs_model, "_svdq_pending_quantization", False) is True
+      assert not fs_model.down.is_overlap_active()
+
+      torch.manual_seed(2900 + int(use_sp))
+      x_full = torch.randn(1, 256, 256, dtype=torch.bfloat16, device=device) * 0.25
+      x_in = _split_seq_chunk(x_full, rank, 2) if use_sp else x_full
+      if use_sp:
+        fs_model._cache_dit_tp_runtime.set_active_geometry(1, 256)
+
+      # Step 1: calibration -> materializes all layers, binds tp_overlap, then auto-compiles.
+      out_step1 = fs_model(x_in)
+      assert torch.isfinite(out_step1).all()
+      assert not getattr(fs_model, "_svdq_pending_quantization", False)
+      assert isinstance(fs_model.up.linear, SVDQW8A8Linear)
+      assert isinstance(fs_model.down.linear, SVDQW8A8Linear)
+      assert fs_model.down.is_overlap_active()
+      if use_sp:
+        assert fs_model.up.is_overlap_active()
+      assert getattr(fs_model, "_compiled_call_impl", None) is not None
+
+      # Step 2..4: warmup -> capture -> CUDA Graph replay matches sync TP.
+      out_step2 = fs_model(x_in).clone()
+      out_step3 = fs_model(x_in).clone()
+      out_step4 = fs_model(x_in).clone()
+      roots = [
+        r for rs in cudagraph_trees.get_container(rank).tree_manager.roots.values() for r in rs
+      ]
+      assert len(roots) == 1 and not any(roots[0].children.values())
+
+      release_tp_overlap(fs_model)
+      torch._dynamo.reset()
+      fs_model._compiled_call_impl = None
+      if use_sp:
+        fs_model._cache_dit_tp_runtime.set_active_geometry(1, 256)
+      ref_sync = fs_model(x_in)
+      rel_l2 = (out_step4.float() -
+                ref_sync.float()).norm() / ref_sync.float().norm().clamp_min(1e-6)
+      assert rel_l2.item() < 1e-3
+      assert torch.equal(out_step2.view(torch.int16), out_step3.view(torch.int16))
+      assert torch.equal(out_step3.view(torch.int16), out_step4.view(torch.int16))
+    torch._dynamo.reset()
+
+
+@torch.no_grad()
 def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
   ops = _get_required_ops_module()
   device = torch.device("cuda", rank)
@@ -1293,6 +1721,9 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
 
     # 4. B2 ReduceScatter, 0-SM CE-DMA AllGather, mixed AG->RS->AR session, and FP8 fused MLP.
     _check_tp2_b2_rs_ag_and_fused_mlp(rank, device, group)
+
+    # 5. SVDQ W8A8 TP-SP RS/AG overlap + few_shot deferred binding & auto-compile CUDA Graph.
+    _check_tp2_svdq_sp_and_few_shot(rank, device, group)
   finally:
     dist.destroy_process_group()
 

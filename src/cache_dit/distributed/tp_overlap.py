@@ -20,7 +20,9 @@ from ..kernels.overlap import (
   fp8_overlap_plans,
   open_fp8_overlap_session,
 )
+from ..platforms import current_platform
 from ..utils import iter_transformer_modules
+from .config import validate_tp_compatibility
 from .parallel.hooks import unwrap_module
 from .tp.layers import ColumnParallelLinear, RowParallelLinear, TensorParallelLinear
 
@@ -43,6 +45,7 @@ def _layer_collective(layer: TensorParallelLinear) -> str | None:
     return None
   if isinstance(layer, RowParallelLinear) and layer.layout.output_layout == "replicate":
     return "all_reduce"
+  # TODO(tp-sp): extend ReduceScatter/AllGather overlap discovery beyond TP2.
   if (isinstance(layer, RowParallelLinear) and layer.layout.output_layout == "shard_seq"
       and layer.runtime.tp_size == 2):
     return "reduce_scatter"
@@ -70,6 +73,7 @@ def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _Overla
         bind=layer.bind_overlap_comm,
       ),
     )
+  # TODO(tp-sp): add tp_overlap_spec support for TorchAO, native NVFP4, and MXFP4 TP layers.
   if (isinstance(inner, torch.nn.Linear) and inner.weight.is_cuda
       and inner.weight.dtype == torch.bfloat16 and type(inner.weight.data) is torch.Tensor
       and inner.weight.shape[0] % 8 == 0
@@ -84,9 +88,16 @@ def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _Overla
 
 def _collect_entries(
   modules: Sequence[torch.nn.Module], ) -> dict[dist.ProcessGroup, list[_OverlapEntry]]:
+  # TODO(tp-sp): add non-CUDA (e.g. Ascend NPU) or multi-arch fallback for tp_overlap.
+  if current_platform.device_type != "cuda":
+    raise RuntimeError("tp_overlap=True requires CUDA SM120 GPUs, got "
+                       f"device_type={current_platform.device_type!r}.")
   seen: set[int] = set()
   groups: dict[dist.ProcessGroup, list[_OverlapEntry]] = {}
   for root in modules:
+    if getattr(root, "_svdq_pending_quantization", False):
+      # TODO(tp-sp): remove runtime pending guard only if overlap can bind without bypassing hooks.
+      validate_tp_compatibility(tp_overlap=True, svdq_few_shot=True)
     for layer in root.modules():
       if id(layer) in seen:
         continue
@@ -223,8 +234,9 @@ def tp_overlap_context(
 
   entry_rows = [(entry,
                  tuple(
-                   dict.fromkeys((m + 127) // 128 * 128 if entry.spec[2] == "svdq_w8a8" else m
-                                 for m in rows))) for entry in entries]
+                   dict.fromkeys(
+                     (m + 127) // 128 * 128 if entry.spec[2:] == ("svdq_w8a8", "all_reduce") else m
+                     for m in rows))) for entry in entries]
   requests = [((m, entry.spec[0], entry.spec[1]), entry.spec[2], None, entry.spec[3])
               for entry, planned_rows in entry_rows for m in planned_rows]
   with fp8_overlap_plans(active_group, requests) as keys:
@@ -233,7 +245,7 @@ def tp_overlap_context(
       plan_ids = iter(keys)
       for entry, planned_rows in entry_rows:
         by_planned = {m: next(plan_ids) for m in planned_rows}
-        if entry.spec[2] == "svdq_w8a8":
+        if entry.spec[2:] == ("svdq_w8a8", "all_reduce"):
           by_planned.update({m: by_planned[(m + 127) // 128 * 128] for m in rows})
         detaches.append(entry.bind(by_planned))
       yield model
