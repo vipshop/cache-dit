@@ -48,8 +48,10 @@ def softcache_rel_l1(
   groups = group if isinstance(group, tuple) else (group, )
   stats = torch.stack((mean_diff, mean_prev))
   for pg in groups:
-    if dist.get_world_size(pg) > 1:
-      dist.all_reduce(stats, op=dist.ReduceOp.AVG, group=pg)
+    world_size = dist.get_world_size(pg)
+    if world_size > 1:
+      dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=pg)
+      stats.div_(world_size)
   return float((stats[0] / (stats[1] + eps)).detach().cpu())
 
 

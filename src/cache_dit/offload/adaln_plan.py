@@ -41,6 +41,7 @@ from diffusers.models.modeling_utils import get_parameter_dtype
 
 from ..distributed.parallel.hooks import unwrap_module
 from ..logger import init_logger
+from ..platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -271,9 +272,10 @@ def install_adaln_plan_cache(
           grouped_plans[id(module)][num_rows].append(packed)
       # Native .to() parks both plain and TP-sharded weights off CUDA.
       module.to(park_device)
-  if device.type == "cuda" and park_device.type != "cuda":
-    # Return freed CUDA allocator segments (e.g. parked TP shards) before later allocations.
-    torch.cuda.empty_cache()
+  if (current_platform.is_accelerator_available() and device.type == current_platform.device_type
+      and park_device.type != device.type):
+    # Return freed accelerator allocator segments (e.g. parked TP shards) before later allocations.
+    current_platform.empty_cache()
 
   active_idx_buf = (torch.zeros(1, dtype=torch.int64, device=device) if has_time_embedder else None)
   ctx = _AdalnPlanContext(

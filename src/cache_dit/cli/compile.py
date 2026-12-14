@@ -15,6 +15,7 @@ from ..compile.utils import (
   mindiesd_compile,
 )
 from ..logger import init_logger
+from ..platforms import current_platform
 from ..patches import maybe_patch_nucleus_moe_grouped_mm_offsets
 from ..quantization.svdquant.deferred import (
   register_deferred_few_shot_compile_callback as _register_shared_compile_callback,
@@ -56,7 +57,7 @@ def _transformer_compile_options(args) -> Optional[Dict[str, Any]]:
   # live GPU autotune jitter does not perturb FP32 reduction order across denoising
   # steps. Passing it via options re-applies it on every frame compile even when
   # Dynamo resets global inductor_config.deterministic after tracing a frame.
-  if hasattr(inductor_config, "deterministic"):
+  if current_platform.device_type != "npu" and hasattr(inductor_config, "deterministic"):
     options["deterministic"] = True
   return options
 
@@ -160,7 +161,11 @@ def _compile_transformer_module(args, pipe, transformer, name):
 def _register_deferred_few_shot_compile_callback(args, pipe, transformer, name) -> None:
 
   def _compile_after_quantize(pipe, name, current_transformer):
-    set_compile_configs(cuda_graphs=args.cuda_graph, ulysses_anything=args.ulysses_anything)
+    set_compile_configs(
+      cuda_graphs=args.cuda_graph,
+      ulysses_anything=args.ulysses_anything,
+      tp_overlap=getattr(args, "tp_overlap", False),
+    )
     torch.set_float32_matmul_precision("high")
     _compile_transformer_module(args, pipe, current_transformer, name)
 
@@ -178,7 +183,11 @@ def maybe_compile_transformer(
   few_shot_auto_compile = bool((getattr(args, "svdq_kwargs", None)
                                 or {}).get("few_shot_auto_compile"))
   if args.compile or few_shot_auto_compile:
-    set_compile_configs(cuda_graphs=args.cuda_graph, ulysses_anything=args.ulysses_anything)
+    set_compile_configs(
+      cuda_graphs=args.cuda_graph,
+      ulysses_anything=args.ulysses_anything,
+      tp_overlap=getattr(args, "tp_overlap", False),
+    )
     torch.set_float32_matmul_precision("high")
 
     if isinstance(pipe_or_adapter, BlockAdapter):

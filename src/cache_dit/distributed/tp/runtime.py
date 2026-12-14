@@ -8,6 +8,8 @@ import torch
 import torch.distributed as dist
 from torch._guards import detect_fake_mode
 
+from ...platforms import current_platform
+
 _MAX_GEOMETRY_CACHE = 256
 
 
@@ -135,7 +137,9 @@ class TPGroupRuntime:
       return True, None
     if not torch.compiler.is_compiling() and detect_fake_mode() is not None:
       return False, None
-    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+    backend = (getattr(torch, current_platform.device_type, None)
+               if current_platform.is_accelerator_available() else None)
+    if getattr(backend, "is_current_stream_capturing", lambda: False)():
       return False, None
     key = (int(batch_size), int(global_seq_len))
     gathered: list[tuple[int, int] | None] = [None] * self.tp_size

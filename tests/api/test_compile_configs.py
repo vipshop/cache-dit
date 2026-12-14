@@ -78,6 +78,13 @@ def test_transformer_compile_options_guard_deterministic_capability(monkeypatch)
     "graph_partition": False,
   }
 
+  # NPU must skip CUDA/Triton deterministic inductor option injection.
+  from cache_dit.platforms.platform import NPUPlatform
+
+  monkeypatch.setattr("cache_dit.cli.compile.inductor_config", SimpleNamespace(deterministic=False))
+  monkeypatch.setattr("cache_dit.cli.compile.current_platform", NPUPlatform())
+  assert _transformer_compile_options(SimpleNamespace(max_autotune=False, cuda_graph=False)) == {}
+
 
 def test_set_compile_configs_graph_partition(monkeypatch) -> None:
   fake = SimpleNamespace(triton=SimpleNamespace(), graph_partition=True)

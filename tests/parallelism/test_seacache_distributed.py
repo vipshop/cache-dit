@@ -250,6 +250,36 @@ def test_seacache_distributed_matches_full_tensor(world, mode):
   assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_softcache_and_dbcache_avoid_reduce_op_avg(monkeypatch: pytest.MonkeyPatch) -> None:
+  """HCCL (Ascend NPU) rejects ReduceOp.AVG; verify SoftCache and DBCache use one SUM + div."""
+  import torch.distributed as dist
+
+  from cache_dit.caching.cache_contexts import CachedContextManager, DBCacheConfig
+  from cache_dit.caching.cache_contexts.softcache_utils import softcache_rel_l1
+
+  ops: list[object] = []
+
+  def _hccl_all_reduce(tensor: torch.Tensor, op=dist.ReduceOp.SUM, group=None):
+    assert op == dist.ReduceOp.SUM
+    ops.append(op)
+    tensor.mul_(2.0)
+
+  monkeypatch.setattr(dist, "is_initialized", lambda: True)
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "all_reduce", _hccl_all_reduce)
+
+  prev, curr = torch.tensor([1.0, 2.0, 3.0, 4.0]), torch.tensor([1.5, 2.0, 2.5, 4.5])
+  expected = float((curr - prev).abs().mean() / (prev.abs().mean() + 1e-16))
+  assert softcache_rel_l1(curr, prev, group=object()) == pytest.approx(expected, rel=1e-6)
+
+  mgr = CachedContextManager(persistent_context=True)
+  mgr.set_context(mgr.new_context(name="hccl", cache_config=DBCacheConfig(max_warmup_steps=0)))
+  mgr.mark_step_begin()
+  assert mgr.similarity(prev, curr, threshold=0.5, parallelized=True) is True
+  assert mgr.current_context.residual_diffs["0"] == pytest.approx(expected, rel=1e-6)
+  assert len(ops) == 2
+
+
 if __name__ == "__main__":
   parser = argparse.ArgumentParser()
   parser.add_argument("--worker", action="store_true")

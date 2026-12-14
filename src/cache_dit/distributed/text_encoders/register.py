@@ -6,6 +6,7 @@ from torch.distributed import DeviceMesh, init_device_mesh
 from torch.distributed.tensor.parallel import ParallelStyle
 from ..config import ParallelismConfig
 from ...logger import init_logger
+from ...platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -33,8 +34,7 @@ class TextEncoderTensorParallelismPlanner:
   def mesh(self, parallelism_config: ParallelismConfig, **kwargs):
     text_encoder_world_size = parallelism_config.text_encoder_world_size
     device_type = ("cpu" if torch.distributed.is_initialized()
-                   and torch.distributed.get_backend() == "gloo" else
-                   torch.accelerator.current_accelerator().type)
+                   and torch.distributed.get_backend() == "gloo" else current_platform.device_type)
     tp_mesh = init_device_mesh(
       device_type=device_type,
       mesh_shape=[text_encoder_world_size],

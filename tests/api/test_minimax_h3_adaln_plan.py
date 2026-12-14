@@ -392,3 +392,34 @@ def test_tp_adaln_weights_park_on_cpu_and_recompute_on_miss(tmp_path):
     assert table.linear.linear.weight.device.type == "cpu"
   finally:
     dist.destroy_process_group()
+
+
+def test_adaln_plan_empty_cache_uses_current_platform(monkeypatch):
+  """Parking off an accelerator clears cache via current_platform (supports NPU and CUDA)."""
+  from types import SimpleNamespace
+
+  from cache_dit.offload import adaln_plan as adaln_plan_mod
+
+  table = MiniMaxH3ImageAdaLayerNormModulation(time_embed_dim=12, hidden_size=4)
+  table.to = lambda *_a, **_kw: table
+  root = nn.Module()
+  root.adaln_proj = table
+  cleared: list[str] = []
+  monkeypatch.setattr(
+    adaln_plan_mod,
+    "current_platform",
+    SimpleNamespace(
+      device_type="privateuseone",
+      is_accelerator_available=lambda: True,
+      empty_cache=lambda: cleared.append("npu"),
+    ),
+  )
+  monkeypatch.setattr(
+    torch.cuda,
+    "empty_cache",
+    lambda: (_ for _ in ()).throw(AssertionError("must not call torch.cuda.empty_cache on NPU")),
+  )
+  install_adaln_plan_cache(root, [torch.zeros(1, 12)],
+                           compute_device="privateuseone:0",
+                           keep_weights_on="cpu")
+  assert cleared == ["npu"]

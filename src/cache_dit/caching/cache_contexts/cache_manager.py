@@ -1011,12 +1011,12 @@ class CachedContextManager:
         mean_diff = (t1 - t2).abs().mean()
         mean_t1 = t1.abs().mean()
 
+      # One collective and one read-back for both means: runs on every dynamic decision.
+      stats = torch.stack([mean_diff, mean_t1])
       if parallelized:
-        dist.all_reduce(mean_diff, op=dist.ReduceOp.AVG)
-        dist.all_reduce(mean_t1, op=dist.ReduceOp.AVG)
-
-      # One read-back for both means: this runs on every dynamic decision.
-      mean_diff_v, mean_t1_v = torch.stack([mean_diff, mean_t1]).tolist()
+        dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+        stats.div_(dist.get_world_size())
+      mean_diff_v, mean_t1_v = stats.tolist()
       if mean_t1_v > 0.0:
         # D = (t1 - t2) / t1 = 1 - (t2 / t1), if D = 0, then t1 = t2.
         # Futher, if we assume that (H(t,  0) - H(t-1,0)) ~ 0, then,
