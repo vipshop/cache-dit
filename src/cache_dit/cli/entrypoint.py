@@ -225,8 +225,8 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "--ray-device",
     choices=("cuda", "npu"),
     default="cuda",
-    help=
-    "Accelerator for Ray workers. 'npu' runs text-to-image on one NPU with BF16 source weights.",
+    help="Accelerator for Ray workers. 'npu' runs text-to-image or flux2_klein_4b_edit "
+    "on one NPU with BF16 source weights.",
   )
   parser.add_argument(
     "--attn-config",
