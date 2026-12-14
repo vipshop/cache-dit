@@ -1,8 +1,9 @@
 # CPU-only coverage for the caching robustness/stability suites: test_cache_lifecycle,
-# test_cache_boundaries, test_cache_params and test_calibrator_reset. Another caching stability
-# file belongs here too (keep the list above in sync with the steps below); non-caching coverage
-# gets its own workflow. This file is deliberately narrower than cpu-tests.yml: source install
-# instead of a wheel artifact, a hard job timeout, and an offline HF environment.
+# test_cache_boundaries, test_cache_params, test_calibrator_reset, test_zero_cache_warnings and
+# test_auto_multi_transformer. Another caching stability file belongs here too (keep the list above
+# in sync with the steps below); non-caching coverage gets its own workflow. This file is
+# deliberately narrower than cpu-tests.yml: source install instead of a wheel artifact, a hard job
+# timeout, and an offline HF environment.
 # pytest >= 9.1 is required: caplog only captures loggers with propagate=False from 9.1.0 on
 # (pytest#3697), and cache-dit sets propagate=False on every logger.
 # No -x on purpose: each file reports every failure instead of stopping at the first one.
@@ -99,3 +100,15 @@ jobs:
         run: |
           cd tests
           pytest api/test_calibrator_reset.py -v -s
+
+      - name: Run Zero Cache Warnings CPU Tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        run: |
+          cd tests
+          pytest api/test_zero_cache_warnings.py -v -s
+
+      - name: Run Auto Multi Transformer CPU Tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        run: |
+          cd tests
+          pytest api/test_auto_multi_transformer.py -v -s
