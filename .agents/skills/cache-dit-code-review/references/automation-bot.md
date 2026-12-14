@@ -134,3 +134,50 @@ codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
 - 触发命令前缀（gate 脚本里的正则）。
 - skill 名与审查路径（ROUTE FIRST 表）。
 - 模型名与卡位变量。
+
+## 12. 以后要把 GPU CI 也放到这台 runner（思路存档，未实施）
+
+当前 workflow 全部是 `ubuntu-latest`，没有真正跑 GPU 的 CI。要补的是**新建 GPU CI**，不是迁移现有 job。
+
+### 12.1 不值得迁的
+
+lint、docs、build、CPU 单测：托管 runner 免费、干净、可并行。搬过来只会和 review 抢同一台机器，还要自己维护环境。
+
+### 12.2 值得做的
+
+独立 workflow + 独立 runner 实例 + 独立标签，与 review 完全隔开：
+
+```yaml
+name: GPU Tests
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+jobs:
+  gpu:
+    if: github.event.label.name == 'run-gpu-ci' || github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, x64, <gpu-ci-label>]
+    timeout-minutes: 120
+    concurrency:
+      group: gpu-ci-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+```
+
+四条硬约束：
+
+1. **用 label 审批触发**，不要 `pull_request: [opened, synchronize]` 自动跑。public 仓库上自动触发等于任何 fork PR 都能在自托管机器执行代码；label 需要 triage 以上权限，是天然的人工闸门。
+2. **独立 runner 实例**：同一目录不能再起第二个 runner，另开目录注册成第二个标签，在它的 `.env` 里固定 `CUDA_VISIBLE_DEVICES`，与 review 的卡位不重叠，避免 `nvidia-smi` 看到邻居而等待。
+3. **并发按 PR** 且 `cancel-in-progress: true`：push 新提交时放弃旧 job，别占着卡跑过期代码。
+4. **清理**：job 只在 `_work` 里工作，结束时删临时 env、`build/`、`dist/`；CUDA 构建产物几十 GB，容器磁盘很快见底。
+
+### 12.3 上线顺序
+
+1. 注册第二个 runner（新标签、独立卡位），确认 `online`。
+2. 先加一个 10 分钟内跑完的单卡冒烟用例，验证调度、卡位与清理。
+3. 稳定后再加矩阵（bf16/fp8、TP2、cache 命中）。
+
+### 12.4 风险
+
+- 这台机器通常同时是开发机：CI job 能读到 `$HOME/.codebuddy` 登录态、内部权重目录与 conda env。只跑经 label 批准的任务，并考虑专用账号或一次性 runner。
+- review 与 CI 共用 CPU/内存/磁盘，各自设 timeout 与清理，避免互相拖慢。

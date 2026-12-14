@@ -106,9 +106,10 @@ GitHub 会在每个 step 开头把 workflow 里定义的 `env:` 打印进日志�
 
 | 现象 | 排查 |
 |---|---|
-| 评论后没有任何反应 | workflow 是否已合入默认分支；评论者角色是否 ≥ write；命令是否在行首 |
+| 评论后没有任何反应 | workflow 是否已合入默认分支；评论者是否在 `PR_REVIEW_ALLOWED_USERS` 名单内且为仓库 `admin`；命令是否在行首 |
 | 一直 `queued` | runner 是否在线且四个标签齐全 |
 | `codebuddy is not logged in` | 在 runner 上交互执行 `codebuddy` → `/login` |
 | review 未发布但 run 成功 | 看 `job-status.md` 的 `reason` 与 `logs/codebuddy.err` |
 | job 日志出现 `comes from a fork` | 正常：说明这是 fork PR，已由名单内管理员授权执行 |
+| job 日志仍打印 `HF_MODELS` / `MIRROR_REPO` 等变量 | 触发时的默认分支还是旧 workflow；或改了 runner `.env` 但没重启 runner |
 | 同一个 head 反复跳过 | 已有结论 review；如需复审请推新 commit 或换 head |
