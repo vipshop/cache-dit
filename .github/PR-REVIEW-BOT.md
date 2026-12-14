@@ -16,7 +16,7 @@
 | 评论者不在触发名单（默认只有仓库管理员 `DefTruth`） | 忽略，并在 job 日志说明 |
 | 评论者是名单用户但不是仓库 `admin` | 忽略 |
 | PR 已关闭、处于 draft 状态 | 忽略 |
-| PR 来自 fork | 忽略：自托管 runner 不执行外部 PR 代码 |
+| PR 来自 fork | 允许；只有名单内管理员触发时才执行，日志标注 fork |
 | 当前 head 已有 bot 的 `APPROVED` / `CHANGES_REQUESTED` review | 回复既有 review 链接并跳过 |
 | 其他情况 | 在 PR 上回一条受理评论（同一 bot 账号复用同一条），然后排队 |
 
@@ -39,7 +39,7 @@ mkdir -p ~/actions-runner-cache-dit && cd ~/actions-runner-cache-dit
 
 - 默认标签 `self-hosted` / `linux` / `x64` 由 runner 自动带上，`--labels` 只追加自定义标签；`runs-on` 的四个标签要能同时命中。
 - 在没有 systemd 的容器里以 root 运行，两条命令都要加 `RUNNER_ALLOW_RUNASROOT=1` 前缀；有 systemd 的机器改用 `./svc.sh install && ./svc.sh start`。
-- 优先用一次性 runner（`config.sh --ephemeral`，或每次跑完重新注册）。公开仓库加自托管 runner 意味着获批的 workflow 会在这台机器上执行；闸门已禁止 fork PR 且只允许管理员触发，但仍建议专用机器、专用 unix 用户。
+- 优先用一次性 runner（`config.sh --ephemeral`，或每次跑完重新注册）。公开仓库加自托管 runner 意味着获批的 workflow 会在这台机器上执行；闸门只允许名单内管理员触发（fork PR 同样允许，信任锚点是触发者本人），但仍建议专用机器、专用 unix 用户。
 - 用专用账号在 runner 上登录 CodeBuddy（见 §4），不要复用个人 OAuth 凭据；`$HOME/.codebuddy` 权限设为 `600`。当前部署直接复用了已登录的 `$HOME/.codebuddy`（root），如果这台机器同时是工作机，job 环境能读到该登录态，建议改成专用账号。
 - 不建议把生产密钥、内部凭据或共享 home 目录挂进这台 runner。
 
@@ -89,5 +89,5 @@ REPOSITORY=vipshop/cache-dit TRUSTED_ROOT="$(pwd)" GH_TOKEN="$(gh auth token)" \
 | 一直 `queued` | runner 是否在线且四个标签齐全 |
 | `codebuddy is not logged in` | 在 runner 上交互执行 `codebuddy` → `/login` |
 | review 未发布但 run 成功 | 看 `job-status.md` 的 `reason` 与 `logs/codebuddy.err` |
-| 提示 `comes from a fork` | 预期行为；在本地用 skill 手工审 |
+| job 日志出现 `comes from a fork` | 正常：说明这是 fork PR，已由名单内管理员授权执行 |
 | 同一个 head 反复跳过 | 已有结论 review；如需复审请推新 commit 或换 head |

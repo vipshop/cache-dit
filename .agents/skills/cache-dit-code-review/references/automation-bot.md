@@ -28,11 +28,12 @@
 | 命令不在行首，或位于 fenced code block 内 | 忽略 |
 | 评论者是 bot 自身 | 忽略（workflow 层 `user.type != 'Bot'`） |
 | 评论者不在名单，或不是仓库 `admin` | 忽略，job 日志写明原因 |
-| PR 已关闭、draft，或来自 fork | 忽略 |
+| PR 已关闭或 draft | 忽略 |
+| PR 来自 fork | 允许，但只有名单内管理员触发时才执行；日志标注 fork |
 | 该 head 已有结论 review | 回复既有链接并跳过 |
 | 其余 | 回复受理评论，排队执行 |
 
-实测结论：**fork PR 必须拒绝**（`isCrossRepository`）。自托管 runner 会执行 PR 代码，即使评论者有 admin 权限也不能放过；这条比「谁能触发」更关键。
+安全模型是「名单内管理员触发即授权」：fork PR 同样可以跑，因为外部代码只在管理员主动发起时执行。信任锚点因此落在触发者身上——名单必须只包含仓库 admin，且 runner 要按不可信环境对待（见 §8）。把 fork PR 全部拒掉会让大量外部贡献的 PR 用不了自动审查，得不偿失。
 
 ## 4. workflow 骨架
 
@@ -76,7 +77,7 @@ jobs:
 ```bash
 codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
   --output-format json --json-schema verdict-schema.json \
-  --agents "$(cat agents.json)" --max-turns 200 --no-session-persistence
+  --agents "$(cat agents.json)" --max-turns 1000 --no-session-persistence
 ```
 
 - 输出是**事件数组**，取末条 `type == "result"` 的 `structured_output`；同时兼容对象形态。
@@ -96,7 +97,7 @@ codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
 | 面 | 做法 |
 |---|---|
 | token | 默认 `GITHUB_TOKEN`；不写进 argv 或 git remote（匿名 clone），日志用 env 读 token 后脱敏 |
-| 执行面 | fork PR 拒绝；PR 代码只在隔离目录跑；带 token 的 checkout 只放默认分支脚本 |
+| 执行面 | fork PR 允许但仅在名单内 admin 触发时执行；PR 代码只在隔离目录跑；带 token 的 checkout 只放默认分支脚本 |
 | 触发面 | 名单登录名 **且** 仓库 `admin`；`vars` 只能追加名字，不能绕过 admin |
 | 日志 | artifact 只传总结与 review body；评论里不放 runner 本地绝对路径 |
 | 输入 | 评论正文经 `env` 传入、进 prompt 的 untrusted 区块，禁止扩大权限或跳过验证 |
@@ -116,7 +117,7 @@ codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
 1. 合入 workflow、脚本与 skill（commit / PR 用英文）。
 2. 注册 runner，确认 GitHub 侧 `online`。
 3. 配 `vars`：模型、卡位、模型根、baseline env。
-4. 用 `workflow_dispatch` 挑**同仓、非 draft、体量小**的 PR 做首次验证；fork PR 会按设计被跳过。
+4. 用 `workflow_dispatch` 挑**非 draft、体量小**的 PR 做首次验证；fork PR 也可以，日志会标注 `comes from a fork`。
 5. 观察三处：gate 的受理评论、review job 的 preflight 指纹、最终 review 的 verdict。
 6. 验证后清理 PR 上的受理评论。
 
