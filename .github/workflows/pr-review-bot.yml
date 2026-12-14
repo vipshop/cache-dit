@@ -97,18 +97,6 @@ jobs:
           BOT_LOGIN: ${{ vars.PR_REVIEW_BOT_LOGIN }}
         run: bash .github/scripts/pr-review/run-review.sh
 
-      - name: Upload review summary
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pr-review-${{ needs.gate.outputs.pr }}
-          path: |
-            ${{ runner.workspace }}/pr-review-ws/.review/pr-${{ needs.gate.outputs.pr }}/job-status.md
-            ${{ runner.workspace }}/pr-review-ws/.review/pr-${{ needs.gate.outputs.pr }}/agent-summary.md
-            ${{ runner.workspace }}/pr-review-ws/.review/pr-${{ needs.gate.outputs.pr }}/review.md
-          if-no-files-found: ignore
-          retention-days: 7
-
       - name: Finalize
         if: always()
         env:
