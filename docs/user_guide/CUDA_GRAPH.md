@@ -15,6 +15,8 @@ pipe.transformer = torch.compile(pipe.transformer, options={"triton.cudagraphs":
 pipe.transformer = torch.compile(pipe.transformer, mode="max-autotune")
 ```
 
+> With SM120 `tp_overlap=True` via the Python API, also disable `graph_partition` so ordered overlap ops stay in one CUDA Graph: use `cache_dit.set_compile_configs(cuda_graphs=True, tp_overlap=True)`, `options={"triton.cudagraphs": True, "graph_partition": False}`, or `options={**torch._inductor.list_mode_options("max-autotune"), "graph_partition": False}`.
+
 Quick start for Cache-DiT generate CLI: NVIDIA L20 x 1, FLUX.1-dev, 28 steps, 1024x1024.
 
 ```bash

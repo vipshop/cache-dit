@@ -87,6 +87,7 @@
 - **组内统一校验**：初始化时全组同步检查 SM120、P2P 连通和互斥配置，任一卡不满足即同步报错，不静默回退也不死锁。
 - **BF16 累加序一致**：cuBLASLt 锁定 `workspace=0`（`splitK=1`），既不抢通信 SM，也保证分段结果与整块 `torch.mm` 逐位一致。
 - **FP8 跨 tile 位精确**：正/转置 tile 统一按 `b_scale * (a_scale * acc)` 相乘，单行量化遇到非 16B 对齐的切片会先克隆再加载。
+- **Bias 位精确边界**：Rowwise（AR / RS，含 bias）与无 bias 的 Colwise AG 逐位一致；带 `bias=True` 的 FP8 Colwise AG 在 BF16 输出后核外加 bias，与 FP32 epilogue 融合路径存在 ≤1 ULP BF16 差。
 - **TP4 固定顺序归约**：严格按 `(((r0 + r1) + r2) + r3)` 累加，消除多卡浮点结合律差异。
 - **FlashInfer 哨兵无损转义**：发送前通过模板特化把真实 `0` 临时转义（E4M3 用保留 NaN，BF16 按位偏置 `+1`），避开全 `0` 空槽哨兵并完整保留 `±0.0`。
 - **SVDQ 与编译零漂移**：SVDQ 只对有效行通信，回退时改用整张量归约避免提前舍入；编译侧透传 `deterministic=True` 与有序副作用标记，防止重排或精度漂移。
