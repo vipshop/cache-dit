@@ -33,6 +33,9 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            .github/scripts
 
       - name: Parse, authorize, dedupe
         id: gate
@@ -60,6 +63,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            .github/scripts
+            .agents/skills
 
       - name: Preflight
         env:
