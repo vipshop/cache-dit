@@ -72,7 +72,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           REPOSITORY: ${{ github.repository }}
-          MODEL: ${{ vars.PR_REVIEW_MODEL }}
         run: bash .github/scripts/pr-review/run-review.sh --preflight
 
       - name: Run review
@@ -83,7 +82,6 @@ jobs:
           HEAD_SHA: ${{ needs.gate.outputs.sha }}
           ACTOR: ${{ needs.gate.outputs.actor }}
           INSTRUCTION: ${{ needs.gate.outputs.instruction }}
-          MODEL: ${{ vars.PR_REVIEW_MODEL }}
         run: bash .github/scripts/pr-review/run-review.sh
 
       - name: Finalize

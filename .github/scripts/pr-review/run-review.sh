@@ -119,7 +119,6 @@ link_skills() {
     name="$(basename "$dir")"
     ln -sfn "${dir%/}" "$HOME/.codebuddy/skills/$name"
   done
-  say "linked $(find "$HOME/.codebuddy/skills" -maxdepth 1 -type l | wc -l) skills into codebuddy home"
 }
 
 sync_base_repo() {
@@ -243,7 +242,6 @@ run_review() {
   export CACHE_DIT_WORKSPACE="$REVIEW_WS"
 
   render_prompt
-  say "prompt rendered"
 
   local rc=0
   timeout --kill-after=60s "${REVIEW_TIMEOUT_MIN}m" \
@@ -366,7 +364,6 @@ write_summary() {
     echo "- review: ${url:-none}"
     echo "- reason: ${reason}"
   } > "$out"
-  say "summary written"
 }
 
 finalize() {
@@ -404,8 +401,6 @@ finalize() {
   fi
 
   cleanup_workdir
-
-  say "finalize done"
 }
 
 case "$MODE" in
