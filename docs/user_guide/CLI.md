@@ -389,7 +389,11 @@ ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b \
   --sampling-config 'H=512,W=512,steps=4,seed=1729' --save-path ascend.png
 ```
 
-To edit a single image, use the editing model and override its demo inputs with `--image-path`:
+For FLUX.2-klein-4B edits, model setup loads two demo images. For offline use, set
+`CACHE_DIT_FORCE_USE_LOCAL_DATA=1` and point `CACHE_DIT_DIR` to a Cache-DiT checkout
+with `examples/data`. The checkout must be accessible to the driver and, when using
+`--ray-device npu`, to the local Ray worker.
+Use `--image-path` to replace the two demo images with one input for inference:
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b_edit \

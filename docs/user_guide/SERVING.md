@@ -114,12 +114,13 @@ curl -fsS http://127.0.0.1:8000/v1/images/generations \
   > serve-ascend.png
 ```
 
-For image editing, start a separate server with the FLUX.2-klein-4B checkpoint and `--task IE2I`.
+For image editing, start a separate server with `flux2_klein_4b_edit`. The equivalent
+directory selector is `/path/to/FLUX.2-klein-4B --task IE2I` when the basename matches.
 Use the edits endpoint with one or two `image` fields. For example, with MindIE-SD W8A8:
 
 ```bash
-ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve /path/to/FLUX.2-klein-4B \
-  --task IE2I --ray-device npu --quantize-config w8a8_npu --port 8001
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve flux2_klein_4b_edit \
+  --model-path /path/to/FLUX.2-klein-4B --ray-device npu --quantize-config w8a8_npu --port 8001
 ```
 
 ```bash
@@ -132,7 +133,7 @@ curl -fsS http://127.0.0.1:8001/v1/images/edits \
 
 For offline startup, set `CACHE_DIT_FORCE_USE_LOCAL_DATA=1` and `CACHE_DIT_DIR` to a
 Cache-DiT checkout containing `examples/data` on the driver and worker. The editing model
-loads its demo images during setup. Each edit request supplies its own images.
+loads its demo images when building the adapter. Each edit request supplies its own images.
 
 ## OpenAI-compatible API
 
