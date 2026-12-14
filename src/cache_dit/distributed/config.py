@@ -20,29 +20,41 @@ def validate_tp_compatibility(
   ulysses_async: bool = False,
   quant_type: str | None = None,
   offload_type: str | None = None,
+  svdq_few_shot: bool = False,
 ) -> None:
   """Fail fast on unsupported TP overlap and TP sequence-parallel combinations."""
 
   quant_lower = (quant_type or "").lower()
   if tp_overlap and tp_sequence_parallel and tp_size is not None and tp_size != 2:
+    # TODO(tp-sp): extend RS/AG overlap beyond TP2 (e.g. TP4 Copy Engine).
     raise ValueError(
       f"tp_sequence_parallel=True with tp_overlap=True requires tp_size=2, got tp_size={tp_size}.")
   if (tp_overlap or tp_sequence_parallel) and quant_lower in ("bitsandbytes_4bit", "bnb_4bit"):
+    # TODO(tp-sp): bitsandbytes 4-bit conflicts with TP-SP / tp_overlap weight layout.
     raise ValueError(
       "tp_overlap=True / tp_sequence_parallel=True cannot be combined with bitsandbytes 4-bit "
       "quantization.")
-  if tp_overlap and tp_sequence_parallel and quant_lower.startswith("svdq"):
+  is_svdq_w8a8 = quant_lower.startswith(("svdq_fp8", "svdq_w8a8"))
+  if tp_overlap and tp_sequence_parallel and quant_lower.startswith("svdq") and not is_svdq_w8a8:
+    # TODO(tp-sp): add row-segmented W4A4/NVFP4/W4A8/W6A6 overlap kernels for non-W8A8 SVDQ.
     raise ValueError(
       f"tp_sequence_parallel=True with tp_overlap=True is not yet supported for {quant_type!r}.")
+  if tp_overlap and svdq_few_shot and not is_svdq_w8a8:
+    # TODO(tp-sp): enable deferred few_shot tp_overlap once non-W8A8 SVDQ overlap kernels exist.
+    raise ValueError("tp_overlap=True cannot be combined with SVDQ few_shot quantization.")
   if tp_sequence_parallel and quant_lower == "float8_per_tensor":
+    # TODO(tp-sp): float8_per_tensor conflicts with TP-SP local shards without global amax reduce.
     raise ValueError("tp_sequence_parallel=True cannot be combined with float8_per_tensor "
                      "quantization; use float8_per_row or float8_per_block.")
   if tp_sequence_parallel and ulysses_async:
+    # TODO(tp-sp): legacy per-model ulysses_async conflicts with fused to_qkv TP-SP.
     raise ValueError("tp_sequence_parallel=True cannot be combined with ulysses_async=True; "
                      "use ulysses_head_chunk=True instead.")
   if tp_overlap and offload_type in _TP_OVERLAP_DISALLOWED_OFFLOADS:
+    # TODO(tp-sp): offload_type conflicts with resident GPU pointers required by tp_overlap.
     raise ValueError(f"tp_overlap=True cannot be combined with offload type {offload_type!r}.")
   if tp_sequence_parallel and offload_type in _TP_SP_DISALLOWED_OFFLOADS:
+    # TODO(tp-sp): layerwise/CPU/SVDQ offload conflicts with TP-SP pre-quantized AG hooks.
     raise ValueError(
       f"tp_sequence_parallel=True cannot be combined with offload type {offload_type!r}.")
 

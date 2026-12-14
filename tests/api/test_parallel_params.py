@@ -199,8 +199,16 @@ def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
     ], "float8_per_tensor"),
     ([
       "--parallel-config", "tp=2,tp_sequence_parallel=true,tp_overlap=true", "--quantize-config",
-      "svdq_fp8_r32_dq"
+      "svdq_nvfp4_r32_dq"
     ], "not yet supported"),
+    ([
+      "--parallel-config", "tp=2,tp_overlap=true", "--quantize-config", "svdq_nvfp4_r32_dq",
+      "--svdq-config", "smooth_strategy=FEW_SHOT"
+    ], "few_shot"),
+    ([
+      "--parallel-config", "tp=2,tp_overlap=true", "--quantize-config", "svdq_fp8_r32_dq",
+      "--svdq-config", "smooth_strategy=few_shot", "--offload-config", "type=svdq"
+    ], "offload type"),
     ([
       "--parallel-config", "ulysses=2,ulysses_head_chunk=true", "--compile-config",
       "transformer,cuda_graph=true"
@@ -208,6 +216,16 @@ def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
   ):
     with pytest.raises(ValueError, match=pat):
       resolve(argv)
+  # SVDQ W8A8/FP8 supports TP-SP + tp_overlap and few_shot deferred tp_overlap binding.
+  svdq_sp_ov = resolve([
+    "--parallel-config",
+    "tp=2,tp_sequence_parallel=true,tp_overlap=true",
+    "--quantize-config",
+    "svdq_fp8_r32_dq",
+    "--svdq-config",
+    "smooth_strategy=FEW_SHOT",
+  ])
+  assert svdq_sp_ov.tp_sequence_parallel is True and svdq_sp_ov.tp_overlap is True
   # Explicit G=1 delegates to standard Ulysses and remains compatible with cuda_graph=True.
   g1_cg = resolve([
     "--parallel-config",
@@ -218,8 +236,8 @@ def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
   assert g1_cg.ulysses_head_chunk is True and g1_cg.cuda_graph is True
 
   from cache_dit.launch_config import load_launch_config
-  with pytest.raises(ValueError, match="cuda_graph=True"):
-    load_launch_config({
+  for payload, pat in (
+    ({
       "parallel": {
         "ulysses": 2,
         "ulysses_head_chunk": True
@@ -228,7 +246,50 @@ def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
         "components": ["transformer"],
         "cuda_graph": True
       },
-    })
+    }, "cuda_graph=True"),
+    ({
+      "parallel": {
+        "tp": 2,
+        "tp_overlap": True
+      },
+      "quantize": {
+        "quant_type": "svdq_nvfp4_r32_dq"
+      },
+      "svdq": {
+        "smooth_strategy": "few_shot"
+      },
+    }, "few_shot"),
+    ({
+      "parallel": {
+        "tp": 2,
+        "tp_overlap": True
+      },
+      "quantize": {
+        "quant_type": "svdq_fp8_r32_dq"
+      },
+      "svdq": {
+        "smooth_strategy": "few_shot"
+      },
+      "offload": {
+        "type": "svdq"
+      },
+    }, "offload type"),
+  ):
+    with pytest.raises(ValueError, match=pat):
+      load_launch_config(payload)
+  assert load_launch_config({
+    "parallel": {
+      "tp": 2,
+      "tp_sequence_parallel": True,
+      "tp_overlap": True
+    },
+    "quantize": {
+      "quant_type": "svdq_fp8_r32_dq"
+    },
+    "svdq": {
+      "smooth_strategy": "few_shot"
+    },
+  }).parallel["tp_overlap"] is True
 
   sea_sp_args = resolve(
     ["--parallel-config", "tp=2,tp_sequence_parallel=true", "--cache-config", "seacache=true"])
@@ -254,6 +315,28 @@ def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
   for target, kw in ((torch.nn.Linear(4, 4), dict(parallelism_config=sp_cfg)), (par_tr, {})):
     with pytest.raises(ValueError, match="float8_per_tensor"):
       ec(target, quantize_config=q_pt, **kw)
+  ov_cfg = ParallelismConfig(tp_size=2, tp_overlap=True)
+  sp_ov_cfg = ParallelismConfig(tp_size=2, tp_sequence_parallel=True, tp_overlap=True)
+  q_fs_fp8 = QuantizeConfig(quant_type="svdq_fp8_r32_dq",
+                            svdq_kwargs={"smooth_strategy": "few_shot"})
+  q_fs_fp4 = QuantizeConfig(quant_type="svdq_nvfp4_r32_dq",
+                            svdq_kwargs={"smooth_strategy": "few_shot"})
+  q_fs_off = QuantizeConfig(quant_type="svdq_nvfp4_r32_dq", svdq_kwargs={"layerwise_offload": True})
+  pending_tr = torch.nn.Linear(4, 4)
+  pending_tr._svdq_pending_quantization = True
+  for target, p_cfg, q_cfg, pat in (
+    (torch.nn.Linear(4, 4), ov_cfg, q_fs_fp4, "few_shot"),
+    (torch.nn.Linear(4, 4), sp_ov_cfg, q_fs_fp4, "not yet supported"),
+    (torch.nn.Linear(4, 4), ov_cfg, q_fs_off, "offload type"),
+    (pending_tr, ov_cfg, None, "few_shot"),
+  ):
+    with pytest.raises(ValueError, match=pat):
+      ec(target, parallelism_config=p_cfg, quantize_config=q_cfg)
+  from cache_dit.caching.cache_interface import _validate_tp_quantize_configs
+  _validate_tp_quantize_configs(torch.nn.Linear(4, 4), sp_ov_cfg, q_fs_fp8)
+  materialized_tr = torch.nn.Linear(4, 4)
+  materialized_tr._quantize_config = q_fs_fp4
+  _validate_tp_quantize_configs(materialized_tr, ov_cfg, None)
 
   # Native executor forwards tp_overlap=True and unifies quantize_config inside enable_cache.
   args = resolve(["--parallel-config", "tp=2,tp_overlap=true"])

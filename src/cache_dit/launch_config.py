@@ -393,7 +393,9 @@ def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchCo
     tp_size=parallel.get("tp"),
     ulysses_async=bool(parallel.get("ulysses_async", False)),
     quant_type=quant_type,
+    # TODO(tp-sp): also forward svdq offload flags into YAML validate_tp_compatibility.
     offload_type=offload.get("type"),
+    svdq_few_shot=str(svdq.get("smooth_strategy", "")).lower() == "few_shot",
   )
   if (parallel.get("ulysses_head_chunk")
       and int(parallel.get("ulysses_head_chunk_groups", 0) or 0) != 1

@@ -272,9 +272,55 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
   out_after_disable = sp_tx(sample_x)
   assert tuple(out_after_disable.shape) == (1, 6, 8)
 
-  # 3. Slice on CPU then move only the 1/tp shard to target device (fused, rowwise, embedding).
+  # 3. Slice on CPU then move only the 1/tp shard to target device (fused, rowwise, embedding),
+  # and ensure single-segment slices own tight storages instead of viewing the unsharded buffer.
   monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
   rt2 = TPGroupRuntime(group)
+  tight_mod = nn.Module()
+  tight_mod.col = nn.Linear(8, 8, bias=True)
+  tight_mod.row = nn.Linear(8, 1, bias=True)
+  tight_mod.emb = nn.Embedding(1, 8)
+  apply_tensor_parallel_plan(
+    tight_mod,
+    TPPlan(
+      TPWeightPlan(
+        linear_specs={
+          "col": LinearShardSpec(mode="colwise"),
+          "row": LinearShardSpec(mode="rowwise"),
+          "emb": LinearShardSpec(mode="embedding_colwise"),
+        })),
+    group,
+    runtime=rt2,
+  )
+  for param in (
+      tight_mod.col.linear.weight,
+      tight_mod.col.linear.bias,
+      tight_mod.row.linear.weight,
+      tight_mod.emb.weight,
+  ):
+    assert param.untyped_storage().nbytes() == param.nbytes
+  # TensorParallelLinear exposes read-only .weight without duplicating parameters/state_dict,
+  # and dequantize_torchao_weights skips the wrapper to dequantize inner self.linear.
+  assert tight_mod.col.weight is tight_mod.col.linear.weight
+  assert "col.weight" not in tight_mod.state_dict() and "col.linear.weight" in tight_mod.state_dict(
+  )
+  from cache_dit.quantization.shard import dequantize_torchao_weights
+
+  class _FakeAoWeight(torch.Tensor):
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+      return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+    def dequantize(self) -> torch.Tensor:
+      return torch.ones(self.shape, dtype=torch.bfloat16)
+
+  _FakeAoWeight.__module__ = "torchao.fake"
+  tight_mod.col.linear.weight = nn.Parameter(_FakeAoWeight(torch.zeros(4, 8)), requires_grad=False)
+  assert dequantize_torchao_weights(tight_mod) == 1
+  assert type(tight_mod.col.linear.weight.data) is torch.Tensor
+  assert tight_mod.col.linear.weight.dtype == torch.bfloat16
+
   dev_mod = nn.Module()
   dev_mod.to_q, dev_mod.to_k, dev_mod.to_v = nn.Linear(8, 4), nn.Linear(8, 4), nn.Linear(8, 4)
   dev_mod.proj, dev_mod.emb = nn.Linear(8, 8), nn.Embedding(6, 8)
@@ -325,15 +371,72 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
                        {"fc": ColwiseParallel()})
     assert holder.fc.linear.weight.device.type == mesh_dev
 
-  # Deferred TP device move keeps CPU weights on CPU even for a CUDA/meta device mesh.
-  from cache_dit.distributed.tp.sharding import defer_tp_device_move
+  # Deferred TP device move keeps CPU weights on CPU even for a CUDA/meta device mesh
+  # while still cloning tight 1/tp storage.
+  from cache_dit.distributed.tp.sharding import defer_tp_device_move, mesh_target_device
   deferred_holder = nn.Module()
-  deferred_holder.fc = nn.Linear(8, 8)
+  deferred_holder.fc = nn.Linear(8, 8, bias=True)
   with defer_tp_device_move(True):
     parallelize_module(deferred_holder, SimpleNamespace(device_type="meta",
                                                         get_group=lambda: group),
                        {"fc": ColwiseParallel()})
   assert deferred_holder.fc.linear.weight.device.type == "cpu"
+  assert (deferred_holder.fc.linear.weight.untyped_storage().nbytes() ==
+          deferred_holder.fc.linear.weight.nbytes)
+  assert (deferred_holder.fc.linear.bias.untyped_storage().nbytes() ==
+          deferred_holder.fc.linear.bias.nbytes)
+
+  # NPU platform discovery: mesh() uses current_platform, mesh_target_device includes device index,
+  # replicate embedding reuses same-device Parameter, and runtime skips consensus on NPU capture.
+  from cache_dit.distributed.config import ParallelismConfig
+  from cache_dit.distributed.text_encoders import register as te_reg
+  from cache_dit.distributed.tp import runtime as runtime_mod, sharding as sharding_mod
+  from cache_dit.distributed.transformers import register as tr_reg
+  from cache_dit.platforms.platform import NPUPlatform
+
+  npu_platform = NPUPlatform()
+  with pytest.MonkeyPatch.context() as mp_npu:
+    seen_mesh: list[tuple[str, list[int]]] = []
+    for mod in (tr_reg, te_reg):
+      mp_npu.setattr(mod, "current_platform", npu_platform)
+      mp_npu.setattr(mod, "init_device_mesh", lambda device_type, mesh_shape: seen_mesh.append(
+        (device_type, mesh_shape)))
+    tr_reg.TensorParallelismPlanner().mesh(ParallelismConfig(tp_size=2))
+    te_reg.TextEncoderTensorParallelismPlanner().mesh(ParallelismConfig(tp_size=2))
+    assert seen_mesh == [("npu", [2]), ("npu", [2])]
+    mp_npu.setattr(sharding_mod, "current_platform",
+                   SimpleNamespace(device_type="privateuseone", current_device=lambda: 2))
+    assert (mesh_target_device(SimpleNamespace(device_type="privateuseone")) == torch.device(
+      "privateuseone", 2))
+    mp_npu.setattr(runtime_mod, "current_platform", npu_platform)
+    mp_npu.setattr(
+      torch,
+      "npu",
+      SimpleNamespace(is_available=lambda: True, is_current_stream_capturing=lambda: True),
+      raising=False,
+    )
+    mp_npu.setattr(dist, "all_gather_object", lambda *_a, **_kw:
+                   (_ for _ in ()).throw(AssertionError("should skip capture")))
+    assert rt2.check_sequence_shape_consensus(1, 8) == (False, None)
+  if torch.cuda.is_available():
+    cuda_dev = torch.device("cuda", torch.cuda.current_device())
+    cuda_mod = nn.Module()
+    cuda_mod.emb, cuda_mod.fc = nn.Embedding(4, 8).to(cuda_dev), nn.Linear(8, 8).to(cuda_dev)
+    orig_emb_weight = cuda_mod.emb.weight
+    apply_tensor_parallel_plan(
+      cuda_mod,
+      TPPlan(
+        TPWeightPlan(linear_specs={
+          "emb": LinearShardSpec(mode="replicate"),
+          "fc": LinearShardSpec(mode="colwise"),
+        })),
+      group,
+      runtime=rt2,
+      device=mesh_target_device(SimpleNamespace(device_type="cuda")),
+    )
+    assert cuda_mod.emb.weight is orig_emb_weight
+    assert (
+      cuda_mod.fc.linear.weight.untyped_storage().nbytes() == cuda_mod.fc.linear.weight.nbytes)
 
   # Hook transfer preserves 'input' kwarg name on TP layers; fused QKV rejects hooked sources.
   from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
@@ -648,6 +751,59 @@ def _check_sp_collectives_gloo(rank: int, _device: torch.device) -> None:
   full_w = torch.arange(1, world_size * 16 + 1, dtype=torch.float32).reshape(world_size * 2, 8)
   synced = _compute_weight_span(full_w.chunk(world_size, dim=0)[rank], torch.float32, group)
   _check(torch.equal(synced, full_w.abs().amax(dim=0)), "SVDQ weight_span MAX mismatch", group)
+
+  if world_size == 2:
+    # (D) RowParallelLinear under torch.autocast(bfloat16) keeps bfloat16 output with FP32 bias.
+    torch.manual_seed(31)
+    ref_lin = nn.Linear(8, 8, bias=True, dtype=torch.float32)
+    tp_holder = nn.Module()
+    tp_holder.row = nn.Linear(8, 8, bias=True, dtype=torch.float32)
+    tp_holder.row.load_state_dict(ref_lin.state_dict())
+    from torch.distributed.tensor.parallel import RowwiseParallel
+    from torch.distributed.tensor import Replicate
+
+    mesh = dist.device_mesh.init_device_mesh("cpu", (world_size, ))
+    parallelize_module(tp_holder, mesh, {"row": RowwiseParallel(input_layouts=Replicate())})
+    x_ac = torch.randn(2, 4, 8, dtype=torch.float32)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+      ref_ac = ref_lin(x_ac)
+      tp_ac = tp_holder.row(x_ac)
+    _check(tp_ac.dtype == torch.bfloat16 and ref_ac.dtype == torch.bfloat16,
+           f"autocast promoted RowParallelLinear output to {tp_ac.dtype}", group)
+    _check(torch.allclose(tp_ac.float(), ref_ac.float(), atol=5e-2, rtol=5e-2),
+           "autocast RowParallelLinear numerical mismatch", group)
+
+    # (E) T5EncoderModel and UMT5EncoderModel TP forward parity (reads self.wo.weight).
+    from transformers import T5Config, T5EncoderModel, UMT5Config, UMT5EncoderModel
+    from cache_dit.distributed.text_encoders.t5_encoder import T5EncoderTensorParallelismPlanner
+    from cache_dit.distributed.text_encoders.umt5_encoder import UMT5EncoderTensorParallelismPlanner
+
+    input_ids = torch.tensor([[1, 5, 9, 2]])
+    for name, cfg_cls, model_cls, planner_cls, extra in (
+      ("T5-gated", T5Config, T5EncoderModel, T5EncoderTensorParallelismPlanner,
+       dict(is_gated_act=True, feed_forward_proj="gated-gelu")),
+      ("T5-act", T5Config, T5EncoderModel, T5EncoderTensorParallelismPlanner,
+       dict(is_gated_act=False, feed_forward_proj="relu")),
+      ("UMT5", UMT5Config, UMT5EncoderModel, UMT5EncoderTensorParallelismPlanner,
+       dict(is_gated_act=True, feed_forward_proj="gated-gelu")),
+    ):
+      torch.manual_seed(41)
+      cfg = cfg_cls(vocab_size=32,
+                    d_model=16,
+                    d_kv=4,
+                    d_ff=32,
+                    num_layers=1,
+                    num_heads=4,
+                    dropout_rate=0.0,
+                    **extra)
+      ref_te, tp_te = model_cls(cfg).eval(), model_cls(cfg).eval()
+      tp_te.load_state_dict(ref_te.state_dict())
+      planner_cls().parallelize_text_encoder(tp_te, mesh)
+      with torch.no_grad():
+        ref_out = ref_te(input_ids=input_ids).last_hidden_state
+        tp_out = tp_te(input_ids=input_ids).last_hidden_state
+      _check(torch.allclose(tp_out, ref_out, atol=1e-4, rtol=1e-4),
+             f"{name} TP forward mismatch: max={(tp_out - ref_out).abs().max().item()}", group)
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")

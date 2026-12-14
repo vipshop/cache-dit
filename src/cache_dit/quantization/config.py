@@ -738,9 +738,8 @@ class QuantizeConfig:
           "activation_buffer_flush_cpu_bytes": None,
         }
         for key, default in unsupported.items():
-          if precision == "w1a4" and key == "few_shot_auto_compile":
-            # Experimental packed few-shot path: defer the compile until the controller has
-            # materialized the W1 layers.
+          if precision in ("fp8", "w1a4") and key == "few_shot_auto_compile":
+            # Few-shot runtime path: defer compile until the controller materializes the layers.
             continue
           if self.svdq_kwargs[key] != default:
             raise ValueError(f"svdq_kwargs[{key!r}]={self.svdq_kwargs[key]!r} is not supported "

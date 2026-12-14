@@ -82,6 +82,7 @@ def gather_tp_svdq_w4a4_state_dict(
   """Gather rank-local SVDQW4A4 tensors inside a ``TensorParallelLinear`` for full save."""
 
   if len(tp_layer.shard_spec.packed_blocks) > 1:
+    # TODO(tp-sp): support SVDQ TP checkpoint gather for fused packed_blocks projections.
     raise NotImplementedError(
       "SVDQ W4A4 TP checkpoint gather does not support packed_blocks "
       f"{tp_layer.shard_spec.packed_blocks!r}; un-fuse the projection before saving.")
@@ -107,7 +108,9 @@ def gather_tp_svdq_w4a4_state_dict(
       assert shard_dim is not None
       state_dict[key] = torch.cat(gathered, dim=shard_dim).contiguous()
   if _is_tp_linear(tp_layer, "RowParallelLinear") and tp_layer.bias is not None and tp_rank == 0:
-    state_dict["bias"] = tp_layer.bias.detach().cpu().contiguous()
+    bias = tp_layer.bias.detach().cpu().contiguous()
+    pad = tp_layer.linear._padded_out_features - bias.numel()
+    state_dict["bias"] = torch.nn.functional.pad(bias, (0, pad)) if pad > 0 else bias
   return state_dict, tp_rank == 0
 
 
@@ -118,6 +121,7 @@ def shard_tp_svdq_w4a4_state_dict(
   """Slice a full SVDQW4A4 layer state dict for one ``TensorParallelLinear`` rank."""
 
   if len(tp_layer.shard_spec.packed_blocks) > 1:
+    # TODO(tp-sp): support SVDQ TP checkpoint sharding for fused packed_blocks projections.
     raise NotImplementedError(
       "SVDQ W4A4 TP checkpoint sharding does not support packed_blocks "
       f"{tp_layer.shard_spec.packed_blocks!r}; un-fuse the projection before loading.")
@@ -128,7 +132,7 @@ def shard_tp_svdq_w4a4_state_dict(
   outer_bias: torch.Tensor | None = None
   for key, tensor in state_dict.items():
     if _is_tp_linear(tp_layer, "RowParallelLinear") and key == "bias":
-      outer_bias = tensor.detach().contiguous()
+      outer_bias = tensor[:tp_layer.linear.out_features].detach().contiguous()
       continue
     shard_kind, shard_dim = _svdq_rule_for_mode(mode, key)
     if shard_kind == "replicate":
@@ -446,13 +450,14 @@ def _register_post_quantize_callback(
   callbacks.append(callback)
 
 
-def _pop_post_quantize_callbacks(module: nn.Module) -> list[Any]:
+def _pop_post_quantize_callbacks(module: nn.Module) -> tuple[list[Any], set[str]]:
   callbacks = list(getattr(module, "_svdq_post_quantize_callbacks", []))
+  callback_names = set(getattr(module, "_svdq_post_quantize_callback_names", ()))
   if hasattr(module, "_svdq_post_quantize_callbacks"):
     del module._svdq_post_quantize_callbacks
   if hasattr(module, "_svdq_post_quantize_callback_names"):
     del module._svdq_post_quantize_callback_names
-  return callbacks
+  return callbacks, callback_names
 
 
 def _run_post_quantize_callbacks(
@@ -460,14 +465,26 @@ def _run_post_quantize_callbacks(
   *,
   few_shot_auto_compile: bool,
 ) -> None:
-  """Run root-level post-quantize callbacks or use a generic in-place compile fallback."""
+  """Run root-level post-quantize callbacks and any generic in-place compile fallback."""
 
-  callbacks = _pop_post_quantize_callbacks(module)
-  if not callbacks and few_shot_auto_compile:
+  callbacks, callback_names = _pop_post_quantize_callbacks(module)
+  for callback in callbacks:
     try:
+      callback(module)
+    except Exception as exc:
+      logger.warning("Deferred post-quantize callback failed with %s: %s", type(exc).__name__, exc)
+
+  has_compile_callback = any(name.startswith("compile:") for name in callback_names)
+  # TODO(tp-sp): defer few_shot_auto_compile until multi-transformer tp_overlap callback binds.
+  if few_shot_auto_compile and not has_compile_callback:
+    try:
+      from torch._inductor import config as inductor_config
+
       from ...compile.utils import set_compile_configs
 
-      set_compile_configs()
+      use_cudagraphs = bool(getattr(getattr(inductor_config, "triton", None), "cudagraphs", False))
+      has_tp_overlap = bool(getattr(module, "_cache_dit_tp_overlap_sessions", None))
+      set_compile_configs(cuda_graphs=use_cudagraphs, tp_overlap=has_tp_overlap)
       torch.set_float32_matmul_precision("high")
       compile_device = _infer_module_execution_device(module)
       if compile_device.type != "cuda":
@@ -478,7 +495,8 @@ def _run_post_quantize_callbacks(
           cuda_device,
         )
         module.to(cuda_device)
-      if hasattr(module, "compile_repeated_blocks") and callable(module.compile_repeated_blocks):
+      if (not use_cudagraphs and hasattr(module, "compile_repeated_blocks")
+          and callable(module.compile_repeated_blocks)):
         logger.info("Few-shot runtime quantization completed; compiling repeated blocks in-place.")
         module.compile_repeated_blocks()
       elif hasattr(module, "compile") and callable(module.compile):
@@ -496,13 +514,6 @@ def _run_post_quantize_callbacks(
         type(exc).__name__,
         exc,
       )
-    return
-
-  for callback in callbacks:
-    try:
-      callback(module)
-    except Exception as exc:
-      logger.warning("Deferred post-quantize callback failed with %s: %s", type(exc).__name__, exc)
 
 
 def _clear_pending_quantization_state(module: nn.Module) -> None:
@@ -1196,6 +1207,7 @@ def _save_quantized_module(
     serialized_name = _serialize_layer_name(layer_name)
     is_tp = _is_tp_linear(submodule)
     if is_tp and precision not in ("int4", "nvfp4", "w4a4"):
+      # TODO(tp-sp): support TP checkpoint gather/save for non-W4A4 SVDQ formats (e.g. W8A8).
       raise NotImplementedError(
         f"SVDQ-{precision.upper()} checkpoint serialization does not support tensor-parallel "
         "layers.")
@@ -1521,6 +1533,7 @@ def _quantize_context_layers(
     quantized_torch_dtype = _normalize_dtype(None, quantize_device)
 
     if is_tp and context.precision in ("w1a4", "w2a4", "w3a4"):
+      # TODO(tp-sp): support TP-sharded quantization for packed W1/W2/W3A4 SVDQ formats.
       raise NotImplementedError(
         f"SVDQ-{context.precision.upper()} quantization does not support tensor-parallel layers.")
 
@@ -1540,6 +1553,18 @@ def _quantize_context_layers(
         calibrate_precision=context.svdq_kwargs["calibrate_precision"],
         stages=int(context.svdq_kwargs["packed_a4_stages"]),
         inner_group=int(context.svdq_kwargs["packed_a4_inner_group"]),
+      )
+    elif smooth_scales is not None and context.precision in ("fp8", "w8a8"):
+      smooth_scale, _ = smooth_scales
+      from .wNa8 import SVDQW8A8Linear
+
+      quantized_module = SVDQW8A8Linear.from_linear(
+        float_module,
+        rank=context.rank,
+        smooth_factor=smooth_scale,
+        torch_dtype=quantized_torch_dtype,
+        device=quantize_device,
+        calibrate_precision=context.svdq_kwargs["calibrate_precision"],
       )
     elif smooth_scales is not None:
       smooth_scale, smooth_scale_orig = smooth_scales
@@ -1703,6 +1728,7 @@ def load_svdq(
 
     torch_dtype = layer_state_dict["smooth_factor"].dtype
     if is_tp_layer and precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
+      # TODO(tp-sp): support TP checkpoint sharded loading for non-W4A4 SVDQ formats (e.g. W8A8).
       raise NotImplementedError(
         f"SVDQ-{precision.upper()} checkpoint loading does not support TP layers.")
     outer_bias = None

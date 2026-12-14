@@ -12,6 +12,7 @@ from .params_modifier import ParamsModifier
 from ..distributed import ParallelismConfig
 from ..distributed.config import validate_tp_compatibility
 from ..distributed.dispatch import _enable_parallelism
+from ..distributed.tp.sharding import is_tp_device_move_deferred
 from ..quantization import QuantizeConfig
 from ..quantization import quantize
 from ..utils import check_controlnet
@@ -87,15 +88,23 @@ def _validate_tp_quantize_configs(
         for mod in attached_mods),
     ) if isinstance(qt, str)
   }
+  svdq_kwargs = (quantize_config.get_svdq_kwargs() if isinstance(quantize_config, QuantizeConfig)
+                 and quantize_config.is_svdq() else {})
+  svdq_offload = bool(
+    svdq_kwargs.get("layerwise_offload") or svdq_kwargs.get("offload_quantized_layers_to_cpu"))
+  svdq_few_shot = (
+    isinstance(quantize_config, QuantizeConfig) and quantize_config.is_svdq_dq_few_shot()
+    or any(getattr(mod, "_svdq_pending_quantization", False) for mod in attached_mods))
   for pc in par_configs:
-    for qt in quant_types:
+    for qt in quant_types or ((None, ) if svdq_few_shot or svdq_offload else ()):
       validate_tp_compatibility(
         tp_overlap=pc.tp_overlap,
         tp_sequence_parallel=pc.tp_sequence_parallel,
         tp_size=pc.tp_size,
         ulysses_async=bool(pc.ulysses_async),
         quant_type=qt,
-        offload_type=pc.ray_offload_type,
+        offload_type=pc.ray_offload_type or ("svdq" if svdq_offload else None),
+        svdq_few_shot=svdq_few_shot,
       )
 
 
@@ -652,6 +661,18 @@ def _enable_cache_impl(
 
   # Enable quantization if quantize_config is provided.
   if quantize_config is not None:
+    align_tp_device = (parallelism_config is not None and parallelism_config.tp_enabled()
+                       and not is_tp_device_move_deferred())
+
+    def _quantize_module(module: torch.nn.Module, config: QuantizeConfig) -> torch.nn.Module:
+      if align_tp_device and not (config.is_svdq_dq_few_shot()
+                                  and config.get_svdq_kwargs().get("layerwise_offload", False)):
+        target_device = next((p.device for p in module.parameters() if p.device.type != "cpu"),
+                             None)
+        if target_device is not None:
+          module.to(target_device)
+      return quantize(module, quantize_config=config)
+
     # By default, we will try to apply quantization to transformer module(s)
     # for better performance. User can specify the quantization modules more
     # precisely with quantize_config.components_to_quantize. For example,
@@ -661,7 +682,7 @@ def _enable_cache_impl(
     if quantize_config.components_to_quantize is None:
       for i, transformer in enumerate(transformers):
         # Enable quantization for the transformer inplace
-        transformers[i] = quantize(transformer, quantize_config=quantize_config)
+        transformers[i] = _quantize_module(transformer, quantize_config)
     else:
       # Expand the quantize_config with multiple components to multiple simple
       # configs with single component.
@@ -680,12 +701,17 @@ def _enable_cache_impl(
             # _actual_module_name attribute if exists.
             name = getattr(component, "_actual_module_name", name)
             # Enable quantization for the specified component inplace
-            quantized_component = quantize(component, quantize_config=config)
+            quantized_component = _quantize_module(component, config)
             setattr(pipe, name, quantized_component)
 
   if getattr(parallelism_config, "tp_overlap", False):
-    from ..distributed.tp.sharding import is_tp_device_move_deferred
-    if is_tp_device_move_deferred():
+    if any(
+        getattr(transformer, "_svdq_pending_quantization", False) for transformer in transformers):
+      from ..quantization.svdquant.deferred import (
+        register_deferred_few_shot_tp_overlap_callbacks, )
+
+      register_deferred_few_shot_tp_overlap_callbacks(transformers, pipe=pipe)
+    elif is_tp_device_move_deferred():
       for transformer in transformers:
         transformer._cache_dit_tp_overlap_pending = True
     else:

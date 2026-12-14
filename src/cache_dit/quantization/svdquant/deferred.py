@@ -237,6 +237,42 @@ def register_deferred_few_shot_compile_callback(
   logger.info("Deferring compile for %s until SVDQ few-shot quantization finishes.", name)
 
 
+def register_deferred_few_shot_tp_overlap_callbacks(
+  transformers: list[torch.nn.Module] | tuple[torch.nn.Module, ...],
+  *,
+  pipe: Any = None,
+) -> bool:
+  """Register ``enable_tp_overlap`` to run once all pending few-shot transformers materialize.
+
+  :param transformers: Transformer modules sharing the deferred overlap session.
+  :param pipe: Optional owning pipeline for deferred error recording.
+  :returns: True when at least one pending transformer received the callback.
+  """
+  tracked = tuple(transformers)
+  pending = [t for t in tracked if getattr(t, "_svdq_pending_quantization", False)]
+  if not pending:
+    return False
+  owner = resolve_pipe(pipe) if pipe is not None else None
+
+  def _callback(_quantized_module: torch.nn.Module) -> None:
+    # TODO(tp-sp): coordinate multi-transformer few_shot compile so compile waits for tp_overlap.
+    if any(getattr(t, "_svdq_pending_quantization", False) for t in tracked):
+      return
+    try:
+      from ...distributed.tp_overlap import enable_tp_overlap
+
+      enable_tp_overlap(tracked)
+    except Exception as exc:
+      if owner is not None:
+        _record_deferred_error(owner, exc)
+      raise
+
+  for transformer in pending:
+    _register_post_quantize_callback(transformer, _callback, callback_name="tp_overlap")
+  logger.info("Deferring tp_overlap until SVDQ few-shot quantization finishes.")
+  return True
+
+
 def pending_few_shot_transformers(pipe_or_adapter: Any) -> list[str]:
   """Return transformer attribute names whose few-shot quantization is pending.
 

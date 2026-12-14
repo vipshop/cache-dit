@@ -351,7 +351,9 @@ def maybe_postprocess_args(args: argparse.Namespace) -> argparse.Namespace:
     tp_size=args.parallel_degrees["tp"],
     ulysses_async=args.ulysses_async,
     quant_type=args.quantize_type if args.quantize else None,
+    # TODO(tp-sp): also forward svdq_kwargs offload flags into CLI validate_tp_compatibility.
     offload_type=args.offload_type,
+    svdq_few_shot=str((args.svdq_kwargs or {}).get("smooth_strategy", "")).lower() == "few_shot",
   )
   if args.ulysses_head_chunk and args.ulysses_head_chunk_groups != 1 and args.cuda_graph:
     raise ValueError("ulysses_head_chunk=True does not support cuda_graph=True unless "

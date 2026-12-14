@@ -9,6 +9,7 @@ from torch.distributed.tensor.parallel import ParallelStyle
 
 from ...distributed.parallel import _ContextParallelModelPlan
 from ...logger import init_logger
+from ...platforms import current_platform
 from ..config import ParallelismConfig, validate_tp_compatibility
 
 logger = init_logger(__name__)
@@ -111,6 +112,7 @@ def validate_planner_tp_sp(
   """Fail fast when ``tp_sequence_parallel`` is requested for a planner without SP support."""
 
   if parallelism_config.tp_sequence_parallel and not getattr(planner_cls, "_supports_tp_sp", False):
+    # TODO(tp-sp): opt remaining transformer planners into supports_tp_sp=True after auditing SP layouts.
     raise ValueError(
       f"{planner_cls.__name__} does not support tp_sequence_parallel=True; only planners "
       "registered with supports_tp_sp=True support token-sharded sequence parallelism.")
@@ -143,6 +145,7 @@ class TensorParallelismPlanner:
     recorded_plan,
   ):
     """Overlay token-sharded activation layouts and SP hooks onto a replicated presharded plan."""
+    # TODO(tp-sp): add runtime token_sharded overlay for additional presharded TP planners.
     raise ValueError(
       f"Checkpoint was converted with sequence_layout={recorded_plan.sequence_layout!r}, and "
       f"{type(self).__name__} does not define a runtime 'token_sharded' overlay.")
@@ -163,6 +166,7 @@ class TensorParallelismPlanner:
         ulysses_async=bool(parallelism_config.ulysses_async),
         quant_type=getattr(quant_config, "quant_type", None),
         offload_type=parallelism_config.ray_offload_type,
+        svdq_few_shot=bool(getattr(transformer, "_svdq_pending_quantization", False)),
       )
     tp_plan = getattr(transformer, "_cache_dit_tp_plan", None)
     if tp_plan:
@@ -239,8 +243,7 @@ class TensorParallelismPlanner:
       return parallelism_config._tp_mesh
 
     device_type = ("cpu" if torch.distributed.is_initialized()
-                   and torch.distributed.get_backend() == "gloo" else
-                   torch.accelerator.current_accelerator().type)
+                   and torch.distributed.get_backend() == "gloo" else current_platform.device_type)
     return init_device_mesh(
       device_type=device_type,
       mesh_shape=[parallelism_config.tp_size],
