@@ -112,6 +112,7 @@ codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
 5. `CUDA_VISIBLE_DEVICES` 为空时按「无 GPU」处理并写 `Not covered`；无人值守不能追问。
 6. 同一并发组只保留 1 running + 1 pending，第三次触发会替换排队中的那次。
 7. `issue_comment` 类 workflow 只在**默认分支**版本生效：先合 main 才能触发，PR 内改 workflow 不会被自己触发。
+8. checkout 大仓库时 `git` 协议可能只有几十 KB/s（实测 `ghfast`：tarball 2.7 MB/s，git 协议约 80 KB/s），全量工作树会卡十几分钟。用 `filter: blob:none` + `sparse-checkout` 只取 `.github/scripts` 与 `.agents/skills`，实测 3 秒、480 KB；runner 侧 clone 也加 `--filter=blob:none`。
 
 ## 10. 上线顺序
 

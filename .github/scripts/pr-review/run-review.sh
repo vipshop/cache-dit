@@ -118,7 +118,7 @@ sync_base_repo() {
   # Anonymous clone: the repository is public and the runner must not persist the token in .git/config.
   if [ ! -d "${BASE_REPO}/.git" ]; then
     say "cloning ${REPOSITORY} into ${BASE_REPO}"
-    git clone --quiet "https://github.com/${REPOSITORY}.git" "$BASE_REPO"
+    git clone --quiet --filter=blob:none "https://github.com/${REPOSITORY}.git" "$BASE_REPO"
   else
     git -C "$BASE_REPO" fetch --quiet origin
   fi
