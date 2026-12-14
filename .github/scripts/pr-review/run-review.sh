@@ -151,9 +151,12 @@ reap_stale() {
   # A review leaves tens of GB behind (env clone, head/base trees, build products),
   # so reclaim space before starting a new one.
   local env_dir day_old=-3
+  mkdir -p "$REVIEW_ROOT"
   for dir in "$REVIEW_ROOT"/pr-*; do
     [ -d "$dir" ] || continue
-    [ "$dir" = "${REVIEW_ROOT}/pr-${PR}" ] && continue
+    if [ "$dir" = "${REVIEW_ROOT}/pr-${PR}" ]; then
+      continue
+    fi
     if [ -n "$(find "$dir" -maxdepth 0 -mtime +3 2> /dev/null)" ]; then
       say "reaping stale workspace ${dir}"
       rm -rf "$dir"
@@ -172,7 +175,7 @@ reap_stale() {
   fi
 
   local avail
-  avail="$(df -BG "$REVIEW_ROOT" 2> /dev/null | awk 'NR==2 {gsub("G", "", $4); print $4}')"
+  avail="$(df -BG "$REVIEW_ROOT" 2> /dev/null | awk 'NR==2 {gsub("G", "", $4); print $4}' || true)"
   if [ -n "$avail" ] && [ "$avail" -lt 40 ]; then
     say "low disk space (${avail}G): dropping every review workspace and the base clone"
     rm -rf "$REVIEW_ROOT"/pr-*
@@ -374,7 +377,9 @@ finalize() {
 
   if ! grep -q '^- status: done' "${WORK}/job-status.md" 2> /dev/null; then
     local tail_text=""
-    [ -f "${WORK}/logs/tail.txt" ] && tail_text="$(head -20 "${WORK}/logs/tail.txt")"
+    if [ -f "${WORK}/logs/tail.txt" ]; then
+      tail_text="$(head -20 "${WORK}/logs/tail.txt")"
+    fi
     local body
     body="$(printf '%s\nReview for head `%s` did not finish.\n\nRun: %s/%s/actions/runs/%s\nLogs stay on the runner machine; the summary is printed in the job log.\n\n```\n%s\n```\n' \
       "$INCOMPLETE_MARKER" "${HEAD_SHA:-unknown}" "$GITHUB_SERVER_URL" "$REPOSITORY" "${GITHUB_RUN_ID:-unknown}" "$tail_text")"
