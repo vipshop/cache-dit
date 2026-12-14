@@ -67,7 +67,6 @@ REPOSITORY=vipshop/cache-dit TRUSTED_ROOT="$(pwd)" GH_TOKEN="$(gh auth token)" \
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `PR_REVIEW_MODEL` | `deepseek-v4.1-flash` | 传给 `codebuddy --model`。内置模型名直接用；走自定义服务时写 `custom-local:<id>`。reasoning effort 在脚本里固定为 `--effort max` |
 | `PR_REVIEW_ALLOWED_USERS` | `DefTruth` | 允许触发 review 的登录名，逗号分隔，大小写不敏感；每一项仍必须同时是仓库 `admin` |
 | `PR_REVIEW_BOT_LOGIN` | `github-actions[bot]` | 发布 review 的账号，用于去重；换成 PAT 时同步修改 |
 
@@ -80,7 +79,8 @@ GitHub 会在每个 step 开头把 workflow 里定义的 `env:` 打印进日志�
 | `HF_MODELS` | 模型权重根，只读引用 |
 | `SOURCE_ENV` | conda 基线 env |
 | `MIRROR_REPO` | review 专用 bare mirror 路径 |
-| `CUDA_VISIBLE_DEVICES` | 审查可用卡位 |
+| `CUDA_VISIBLE_DEVICES` | 审查可用卡位（卡号可在日志里展示） |
+| `MODEL` | 审查使用的模型，例如 `deepseek-v4.1-flash`；不放在 workflow env 里，避免逐行打印 |
 
 改完 `.env` 需要重启 runner（`pkill -x Runner.Listener` 后重新 `./run.sh`）。脚本自身的输出也不再打印绝对路径。
 
