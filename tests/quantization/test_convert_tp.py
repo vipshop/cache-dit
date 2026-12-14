@@ -380,13 +380,52 @@ def test_presharded_fused_qkv_embedding_and_layout_guard(monkeypatch: pytest.Mon
   blk_online = h3_online.transformer_blocks[0]
   blk_reload = h3_reload.transformer_blocks[0]
   assert blk_reload.attn.heads == blk_online.attn.heads == 2
-  assert blk_reload.attn.to_qkv.layout == blk_online.attn.to_qkv.layout
+  assert not getattr(blk_reload.attn, "fused_projections", False)
+  assert getattr(blk_online.attn, "fused_projections", False)
+  for proj in (blk_reload.attn.to_q, blk_reload.attn.to_k, blk_reload.attn.to_v):
+    assert proj.layout == blk_online.attn.to_qkv.layout
   assert blk_reload.attn.to_out[0].layout == blk_online.attn.to_out[0].layout
   assert blk_reload.ff.net[0].proj.layout == blk_online.ff.net[0].proj.layout
   assert blk_reload.ff.net[2].layout == blk_online.ff.net[2].layout
   assert blk_reload.adaln_proj.linear.layout == blk_online.adaln_proj.linear.layout
   assert hasattr(h3_reload, "_cache_dit_tp_sp_hooks")
-  assert torch.equal(blk_reload.attn.to_qkv.linear.weight, blk_online.attn.to_qkv.linear.weight)
+  assert torch.equal(
+    torch.cat(
+      (blk_reload.attn.to_q.linear.weight, blk_reload.attn.to_k.linear.weight,
+       blk_reload.attn.to_v.linear.weight),
+      dim=0,
+    ),
+    blk_online.attn.to_qkv.linear.weight,
+  )
+
+  # Legacy presharded manifest omitting full_in_features must preserve shell global width on
+  # RowwiseParallel(input_replicate=True) and fall back to input width when spec has full_in=0.
+  legacy_shell = torch.nn.Module()
+  legacy_shell.proj = torch.nn.Linear(16, 8, bias=True)
+  legacy_plan = {
+    "tp_size": 2,
+    "layers": {
+      "proj": {
+        "mode": "row",
+        "input_replicate": True
+      }
+    },
+    "attrs": []
+  }
+  _assign_state_entries(legacy_shell, {
+    "proj.weight": torch.randn(8, 8),
+    "proj.bias": torch.randn(8)
+  }, legacy_plan)
+  assert apply_tp_plan(legacy_shell, legacy_plan, mesh) == 1
+  assert legacy_shell.proj.in_features == 16 and legacy_shell.proj.shard_spec.full_in_features == 16
+  from cache_dit.distributed.tp import collectives as tp_collectives
+
+  monkeypatch.setattr(tp_collectives, "all_reduce_sum", lambda tensor, _group: tensor)
+  x_rep = torch.randn(2, 16)
+  out_shell = legacy_shell.proj(x_rep)
+  assert tuple(out_shell.shape) == (2, 8)
+  legacy_shell.proj.shard_spec = LinearShardSpec(mode="rowwise", full_in_features=0)
+  assert torch.equal(legacy_shell.proj(x_rep), out_shell)
 
 
 def test_restore_fused_mlp_forwards_undoes_patches() -> None:

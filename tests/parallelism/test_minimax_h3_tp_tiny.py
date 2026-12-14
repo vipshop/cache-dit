@@ -134,13 +134,27 @@ def _relative(out, reference) -> float:
   return ((out - reference).abs().mean() / reference.abs().mean().clamp_min(1e-6)).item()
 
 
-def _assert_sharded(transformer: MiniMaxH3Transformer3DModel, tp_size: int) -> None:
+def _assert_sharded(
+  transformer: MiniMaxH3Transformer3DModel,
+  tp_size: int,
+  *,
+  expect_fused: bool = False,
+) -> None:
   """Fail when the planner did not shard the block stack into pure-local TP layers."""
   block = transformer.transformer_blocks[0]
-  assert getattr(block.attn, "fused_projections", False)
-  for name, module in (("attn.to_qkv", block.attn.to_qkv), ("attn.to_out.0", block.attn.to_out[0]),
-                       ("ff.net.0.proj", block.ff.net[0].proj), ("ff.net.2", block.ff.net[2]),
-                       ("adaln_proj.linear", block.adaln_proj.linear)):
+  assert bool(getattr(block.attn, "fused_projections", False)) is expect_fused
+  qkv_entries = ((("attn.to_qkv", block.attn.to_qkv), ) if expect_fused else (
+    ("attn.to_q", block.attn.to_q),
+    ("attn.to_k", block.attn.to_k),
+    ("attn.to_v", block.attn.to_v),
+  ))
+  for name, module in (
+      *qkv_entries,
+    ("attn.to_out.0", block.attn.to_out[0]),
+    ("ff.net.0.proj", block.ff.net[0].proj),
+    ("ff.net.2", block.ff.net[2]),
+    ("adaln_proj.linear", block.adaln_proj.linear),
+  ):
     assert isinstance(module, TensorParallelLinear), f"{name} is not a TensorParallelLinear"
     local = module.linear.weight
     assert type(local) is torch.nn.Parameter, name
@@ -474,8 +488,9 @@ def _check_multi_transformer_preflight(rank, device):
   if rank == 1:
     projection.weight = weight
   enable_cache(adapter, parallelism_config=config)
-  assert isinstance(first.transformer_blocks[0].attn.to_qkv, ColumnParallelLinear)
-  assert isinstance(second.transformer_blocks[0].attn.to_qkv, ColumnParallelLinear)
+  assert isinstance(first.transformer_blocks[0].attn.to_q, ColumnParallelLinear)
+  assert isinstance(second.transformer_blocks[0].attn.to_q, ColumnParallelLinear)
+  assert not hasattr(first.transformer_blocks[0].attn, "to_qkv")
 
 
 def _check_planner_scope(device):
@@ -499,7 +514,8 @@ def _check_planner_scope(device):
 
   config = ParallelismConfig(tp_size=2, local_weight_shards=True)
   dit = parallelize_transformer(_build(device), config)
-  assert isinstance(dit.transformer_blocks[0].attn.to_qkv, ColumnParallelLinear)
+  assert isinstance(dit.transformer_blocks[0].attn.to_q, ColumnParallelLinear)
+  assert not hasattr(dit.transformer_blocks[0].attn, "to_qkv")
   te = parallelize_text_encoder(_build_text_encoder(), config)
   assert isinstance(te.model.language_model.layers[0].self_attn.q_proj, ColumnParallelLinear)
 
@@ -511,6 +527,7 @@ def _check_2d_sp_parity_and_consensus(rank, device):
     inputs = _inputs(device, video_rows=video_rows)
     ref_out = ref_dit(**inputs)
     enable_cache(sp_dit, parallelism_config=ParallelismConfig(tp_size=2, tp_sequence_parallel=True))
+    _assert_sharded(sp_dit, 2, expect_fused=True)
     sp_out = sp_dit(**inputs)
     ok = all(o.shape == r.shape and _relative(o, r) < 1e-5 for o, r in zip(sp_out, ref_out))
     flag = torch.tensor([int(ok)], dtype=torch.int32)

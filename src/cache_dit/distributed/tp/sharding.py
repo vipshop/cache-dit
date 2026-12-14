@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from ...platforms import current_platform
 from ..utils import ATTR_SHARD_LISTENERS, shard_div_attr
 from ..parallel.hooks import HookRegistry
 from .layers import (
@@ -174,7 +175,7 @@ def _slice_packed_dim0(
   if len(packed_blocks) == 1:
     _check_quant_block_alignment(path, tensor.shape[0], tp_size, quant_block_size)
     start, length = local_chunk_bounds(tensor.shape[0], tp_size, tp_rank)
-    return tensor.narrow(0, start, length).contiguous()
+    return tensor.narrow(0, start, length).clone(memory_format=torch.contiguous_format)
   total_weight = sum(packed_blocks)
   if tensor.shape[0] % total_weight != 0:
     raise ValueError(f"Cannot split packed projection {path!r} with rows={tensor.shape[0]} using "
@@ -229,6 +230,8 @@ def mesh_target_device(device_mesh: dist.DeviceMesh) -> torch.device | None:
   device_type = getattr(device_mesh, "device_type", None)
   if not device_type or device_type == "cpu":
     return None
+  if device_type == current_platform.device_type:
+    return torch.device(device_type, current_platform.current_device())
   return torch.device(device_type)
 
 
@@ -248,8 +251,10 @@ def _shard_single_linear(
 
   weight = linear.weight.detach()
   bias = linear.bias.detach() if linear.bias is not None else None
-  full_in = spec.full_in_features or (0 if already_sharded else linear.in_features)
-  full_out = spec.full_out_features or (0 if already_sharded else linear.out_features)
+  full_in = spec.full_in_features or (linear.in_features if not already_sharded
+                                      or linear.in_features != weight.shape[1] else 0)
+  full_out = spec.full_out_features or (linear.out_features if not already_sharded
+                                        or linear.out_features != weight.shape[0] else 0)
   resolved_spec = LinearShardSpec(
     mode=spec.mode,
     packed_blocks=spec.packed_blocks,
@@ -284,7 +289,7 @@ def _shard_single_linear(
   else:
     _check_quant_block_alignment(path, weight.shape[1], runtime.tp_size, spec.quant_block_size)
     start, length = local_chunk_bounds(weight.shape[1], runtime.tp_size, runtime.tp_rank)
-    local_w = weight.narrow(1, start, length).contiguous()
+    local_w = weight.narrow(1, start, length).clone(memory_format=torch.contiguous_format)
   local_w = local_w if device is None else local_w.to(device)
   local_linear = _build_local_linear(local_w, None, requires_grad=linear.weight.requires_grad)
   outer_bias = None
@@ -331,7 +336,7 @@ def _shard_embedding(
   else:
     _check_quant_block_alignment(path, weight.shape[1], runtime.tp_size, spec.quant_block_size)
     start, length = local_chunk_bounds(weight.shape[1], runtime.tp_size, runtime.tp_rank)
-    local_w = weight.narrow(1, start, length).contiguous()
+    local_w = weight.narrow(1, start, length).clone(memory_format=torch.contiguous_format)
   if device is not None:
     local_w = local_w.to(device)
   if local_w is not weight:
@@ -373,6 +378,7 @@ def _apply_fused_projection(
       raise TypeError(
         f"Fused projection source {src_path!r} must be nn.Linear, got {type(src_mod)}.")
     registry = getattr(src_mod, HookRegistry._registry_attr, None)
+    # TODO(tp-sp): support hook transfer or preservation when fusing hooked source QKV linears.
     if registry is not None and getattr(registry, "hooks", None):
       raise ValueError(f"Fused projection source {src_path!r} has registered hooks "
                        f"{list(registry.hooks.keys())} that cannot be preserved when fusing into "
@@ -540,6 +546,7 @@ def apply_tensor_parallel_plan(
       continue
     if not isinstance(target, nn.Linear):
       raise TypeError(f"Expected nn.Linear or nn.Embedding at {path!r}, got {type(target)}.")
+    # TODO(tp-sp): support bare root nn.Linear wrapping if callers invoke TP without a parent.
     if not path:
       raise ValueError(
         "apply_tensor_parallel_plan cannot replace a bare root nn.Linear in place (path=''); "

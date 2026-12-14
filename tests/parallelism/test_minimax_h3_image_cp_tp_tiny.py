@@ -131,8 +131,9 @@ def _assert_sharded(transformer: MiniMaxH3ImageTransformer2DModel, tp_size: int)
   from cache_dit.distributed.tp import RowParallelLinear, TensorParallelLinear
 
   block = transformer.transformer_blocks[0]
-  assert getattr(block.attn, "fused_projections", False)
-  for name, module in (("attn.to_qkv", block.attn.to_qkv), ("attn.to_out.0", block.attn.to_out[0]),
+  assert not getattr(block.attn, "fused_projections", False)
+  for name, module in (("attn.to_q", block.attn.to_q), ("attn.to_k", block.attn.to_k),
+                       ("attn.to_v", block.attn.to_v), ("attn.to_out.0", block.attn.to_out[0]),
                        ("ff.net.0.proj", block.ff.net[0].proj), ("ff.net.2", block.ff.net[2]),
                        ("adaln_proj.linear", block.adaln_proj.linear)):
     assert isinstance(module, TensorParallelLinear), f"{name} is not a TensorParallelLinear"

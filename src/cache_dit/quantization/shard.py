@@ -102,6 +102,7 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
   config = getattr(module, "_quantize_config", None)
   if config is not None and config.fp8_fused_mlp:
     module._fp8_fused_mlp_targets = apply_fp8_fused_mlp_passes(module)
+  # TODO(tp-sp): support TP-sharded native NVFP4 layers in requantize_native_shards fp4_fused_mlp.
   if config is not None and config.fp4_fused_mlp and sharded:
     logger.warning(
       "FP4 fused MLP passes are disabled for TP-sharded native layers: they call quantized "
@@ -122,6 +123,8 @@ def dequantize_torchao_weights(module: torch.nn.Module) -> int:
   """Replace quantized TorchAO linear weights with dense bf16 parameters."""
   count = 0
   for submodule in module.modules():
+    if isinstance(submodule, TensorParallelLinear):
+      continue
     weight = getattr(submodule, "weight", None)
     if not is_torchao_quantized_weight(weight):
       continue

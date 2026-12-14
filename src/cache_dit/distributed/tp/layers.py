@@ -47,6 +47,12 @@ def _call_local_linear(
   return linear(x, activation=activation)
 
 
+def _add_bias(out: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+  if bias is None:
+    return out
+  return out + (bias if bias.dtype == out.dtype else bias.to(dtype=out.dtype))
+
+
 def _require_3d_seq_dim_1(tensor: torch.Tensor, seq_dim: int, op_name: str) -> None:
   if tensor.ndim != 3 or seq_dim != 1:
     raise ValueError(f"{op_name} expects 3D input with seq_dim=1, got shape={tuple(tensor.shape)} "
@@ -61,6 +67,11 @@ def local_chunk_bounds(size: int, tp_size: int, tp_rank: int) -> tuple[int, int]
   return start, min(chunk, size - start)
 
 
+def _has_lora_adapters(linear: nn.Module) -> bool:
+  return bool(
+    getattr(linear, "active_adapters", None) or getattr(linear, "lora_A", None) is not None)
+
+
 def supports_prequantized_all_gather(linear: nn.Module) -> bool:
   """Return whether ``linear`` can pre-quantize a sequence shard into an FP8 gather payload."""
 
@@ -68,7 +79,8 @@ def supports_prequantized_all_gather(linear: nn.Module) -> bool:
     return False
   if getattr(linear, "mode", None) not in ("per_row", "per_block"):
     return False
-  if getattr(linear, "active_adapters", None) or getattr(linear, "lora_A", None) is not None:
+  # TODO(tp-sp): support PEFT LoRA adapters with pre-quantized AllGather.
+  if _has_lora_adapters(linear):
     return False
   return True
 
@@ -92,6 +104,10 @@ class TensorParallelLinear(nn.Module):
     self.layout = layout
     self._source_layer_names: tuple[str, ...] = tuple(source_layer_names)
     self._overlap_plan: int | dict[int, int] | None = None
+
+  @property
+  def weight(self) -> torch.Tensor | None:
+    return getattr(self.linear, "weight", None)
 
   @property
   def in_features(self) -> int:
@@ -161,6 +177,7 @@ class ColumnParallelLinear(TensorParallelLinear):
     )
     if layout.input_layout == "shard_last":
       raise ValueError("ColumnParallelLinear does not support input_layout='shard_last'.")
+    # TODO(tp-sp): support uneven full_out_features % tp_size != 0 for Colwise(output='replicate').
     if (layout.output_layout == "replicate" and runtime.tp_size > 1
         and shard_spec.full_out_features > 0
         and shard_spec.full_out_features % runtime.tp_size != 0):
@@ -176,9 +193,10 @@ class ColumnParallelLinear(TensorParallelLinear):
   ) -> torch.Tensor:
     geom = self.runtime.resolve_local_sequence_geometry(x.shape[0], x.shape[self.layout.seq_dim])
     active_plan = self._active_overlap_plan(geom.global_seq_len)
+    # TODO(tp-sp): support PEFT LoRA adapters on overlap AllGather column-parallel layers.
     overlap_fn = getattr(self.linear, "forward_overlap_colwise", None)
     if (active_plan is not None and prequantize and callable(overlap_fn)
-        and supports_prequantized_all_gather(self.linear)):
+        and not _has_lora_adapters(self.linear)):
       _require_3d_seq_dim_1(x, self.layout.seq_dim, "Overlap AllGather")
       out = overlap_fn(x, active_plan, geom.global_seq_len, geom.batch_size)
       return apply_linear_activation(out, activation)
@@ -190,7 +208,7 @@ class ColumnParallelLinear(TensorParallelLinear):
       out = overlap_ops.overlap_bf16_allgather_gemm(flat, self.linear.weight, active_plan,
                                                     geom.global_seq_len, geom.batch_size)
       out = out.reshape(geom.batch_size, geom.global_seq_len, self.linear.weight.shape[0])
-      out = out if self.linear.bias is None else out + self.linear.bias
+      out = _add_bias(out, self.linear.bias)
       return apply_linear_activation(out, activation)
     if prequantize and supports_prequantized_all_gather(self.linear):
       _require_3d_seq_dim_1(x, self.layout.seq_dim, "Pre-quantized FP8 AllGather")
@@ -272,8 +290,7 @@ class RowParallelLinear(TensorParallelLinear):
     return partial_out
 
   def _finalize_output(self, out: torch.Tensor, activation: str | None) -> torch.Tensor:
-    out = out if self.bias is None else out + self.bias
-    return apply_linear_activation(out, activation)
+    return apply_linear_activation(_add_bias(out, self.bias), activation)
 
   def _forward_bf16_overlap(
     self,
@@ -326,8 +343,8 @@ class RowParallelLinear(TensorParallelLinear):
   def forward(self, input: torch.Tensor, activation: str | None = None) -> torch.Tensor:
     local_x = input
     if self.layout.input_layout == "replicate" and self.runtime.tp_size > 1:
-      start, length = local_chunk_bounds(self.in_features, self.runtime.tp_size,
-                                         self.runtime.tp_rank)
+      full_in = self.shard_spec.full_in_features or input.shape[-1]
+      start, length = local_chunk_bounds(full_in, self.runtime.tp_size, self.runtime.tp_rank)
       local_x = input.narrow(-1, start, length)
     if self._overlap_plan is None:
       return self._finalize_output(self._reduce_partial(self.linear(local_x), local_x.shape),

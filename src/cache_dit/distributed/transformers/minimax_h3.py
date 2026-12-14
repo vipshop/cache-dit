@@ -167,7 +167,6 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
       transformer,
       tp_mesh,
       sequence_layout=parallelism_config.sequence_layout,
-      fuse_qkv=self._default_fuse_qkv,
     )
 
   @classmethod
@@ -251,10 +250,10 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
   ) -> TPPlan:
     """Build the single-source weight + activation layout ``TPPlan``."""
 
-    use_fuse_qkv = self._default_fuse_qkv if fuse_qkv is None else fuse_qkv
+    is_sp = sequence_layout == "token_sharded"
+    use_fuse_qkv = (self._default_fuse_qkv and is_sp) if fuse_qkv is None else fuse_qkv
     weight_plan = TPWeightPlan()
     activation_layouts: Dict[str, ActivationLayout] = {}
-    is_sp = sequence_layout == "token_sharded"
     col_in: TensorLayout = "shard_seq" if is_sp else "replicate"
     row_out: TensorLayout = "shard_seq" if is_sp else "replicate"
 
@@ -365,13 +364,12 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
     :param fuse_qkv: Whether to fuse ``to_q``/``to_k``/``to_v`` into ``to_qkv``.
     :returns: The sharded transformer and the applied ``TPPlan``.
     """
-    use_fuse_qkv = self._default_fuse_qkv if fuse_qkv is None else fuse_qkv
     tp_size = tp_mesh.size()
     tp_plan = self.build_tp_plan(
       transformer,
       tp_size,
       sequence_layout=sequence_layout,
-      fuse_qkv=use_fuse_qkv,
+      fuse_qkv=fuse_qkv,
     )
     apply_tensor_parallel_plan(
       transformer,
@@ -384,9 +382,10 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
     head_dim = transformer.config.attention_head_dim
     expected_q_rows = (heads // tp_size) * head_dim
     attn0 = transformer.transformer_blocks[0].attn
-    proj = attn0.to_qkv if use_fuse_qkv else attn0.to_q
-    expected_rows = (3 if use_fuse_qkv else 1) * expected_q_rows
+    fused = bool(tp_plan.weight_plan.fused_projections)
+    proj = attn0.to_qkv if fused else attn0.to_q
+    expected_rows = (3 if fused else 1) * expected_q_rows
     if proj.local_out_features != expected_rows:
-      raise ValueError(f"Sharded {'fused QKV' if use_fuse_qkv else 'Q'} projection has "
+      raise ValueError(f"Sharded {'fused QKV' if fused else 'Q'} projection has "
                        f"{proj.local_out_features} rows per rank, expected {expected_rows}.")
     return transformer, tp_plan
