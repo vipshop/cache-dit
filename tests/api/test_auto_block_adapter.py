@@ -20,8 +20,8 @@ class _DeterministicBlock(torch.nn.Module):
     super().__init__()
     self.pattern = pattern
 
-  def forward(self, hidden_states: torch.Tensor, *args, **kwargs):
-    encoder = kwargs.get("encoder_hidden_states", args[0] if args else None)
+  def forward(self, hidden_states: torch.Tensor, encoder_hidden_states=None, **kwargs):
+    encoder = encoder_hidden_states
     p = self.pattern
     if p == ForwardPattern.Pattern_0:
       return hidden_states * 0.5, (encoder if encoder is not None else hidden_states) * 0.7
@@ -58,7 +58,7 @@ class _DeterministicTransformer(torch.nn.Module):
         else:
           hidden_states = out
       else:
-        out = block(hidden_states, encoder_hidden_states=encoder_hidden_states)
+        out = block(hidden_states, encoder_hidden_states)
         if isinstance(out, tuple):
           if self.pattern.Return_H_First:
             hidden_states, encoder_hidden_states = out
@@ -834,8 +834,13 @@ def test_explicit_pattern_checks_are_reported_as_overridden(caplog, monkeypatch)
   assert "check_num_outputs" in caplog.text
 
 
-def test_positional_probe_keeps_only_the_hidden_states_reference():
-  """A positionally called stack must not retain every positional tensor."""
+def test_positional_probe_keeps_every_compared_tensor_reference():
+  """A positionally called stack compares every tensor argument by identity, so it keeps them.
+
+  A temporary the loop builds inline is freed as soon as the block returns, and the next layer's
+  temporary can land on the same address; holding the arguments is what keeps two different per-
+  layer tensors from reading as one.
+  """
 
   class PositionalBlock(torch.nn.Module):
 
@@ -866,7 +871,8 @@ def test_positional_probe_keeps_only_the_hidden_states_reference():
     fake=False,
   )
 
-  # 3 blocks x (1 hidden input + 1 output); `temb` and `rotary` must not be retained.
+  # The original hidden states, the three outputs (each one is the next block's input), and `temb`
+  # and `rotary`, which are the same object in every call and are therefore held once.
   assert len(result.refs) == 6
 
 
@@ -1949,3 +1955,1127 @@ def test_probe_devices_is_empty_without_an_accelerator(monkeypatch):
   monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
   assert auto_probe._probe_devices(_WeightedTransformer(),
                                    dict(hidden_states=torch.randn(1, 8, 8))) == []
+
+
+class _LoopBodyBlock(torch.nn.Module):
+  """A Pattern_0 block that also takes a scalar and an object, so the loop-body cases can pass
+  one."""
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states, encoder_hidden_states, temb=None, scale=1.0, kv_cache=None):
+    return hidden_states * 0.9 + self.lin(hidden_states) * 0.1 * scale, encoder_hidden_states * 0.9
+
+
+class _SecondStreamBlock(torch.nn.Module):
+  """A block whose second output is a second evolving stream, not an encoder (the LTX-2 shape)."""
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states, audio_hidden_states, temb=None):
+    return hidden_states * 0.9 + self.lin(hidden_states) * 0.1, audio_hidden_states * 0.9
+
+
+class _SecondStreamTransformer(torch.nn.Module):
+  """A loop carrying two evolving streams, neither of which is named `encoder_hidden_states`."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_SecondStreamBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    audio_hidden_states = encoder_hidden_states
+    for block in self.transformer_blocks:
+      hidden_states, audio_hidden_states = block(hidden_states, audio_hidden_states)
+    return hidden_states
+
+
+class _KeywordStreamTransformer(torch.nn.Module):
+  """A loop that evolves two streams and passes both by keyword (unpatched LTX-2)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_ConstantEncoderBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    audio_hidden_states = encoder_hidden_states.clone()
+    for block in self.transformer_blocks:
+      hidden_states, audio_hidden_states = block(hidden_states=hidden_states,
+                                                 audio_hidden_states=audio_hidden_states,
+                                                 encoder_hidden_states=encoder_hidden_states)
+    return hidden_states
+
+
+class _TempInLoopTransformer(torch.nn.Module):
+  """A loop that binds a name it then passes to the block (the Ernie-Image shape)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    for block in self.transformer_blocks:
+      scale = 2.0
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   scale=scale)
+    return hidden_states
+
+
+class _StateAccumulatingTransformer(torch.nn.Module):
+  """A loop that accumulates state between blocks (the skip-stack shape)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    skips = []
+    for block in self.transformer_blocks:
+      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, temb=temb)
+      skips.append(hidden_states)
+    return hidden_states
+
+
+class _CleanLoopTransformer(torch.nn.Module):
+  """A loop that only calls the block and unpacks its outputs."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    for block in self.transformer_blocks:
+      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, temb=temb)
+    return hidden_states
+
+
+class _PerLayerObjectTransformer(torch.nn.Module):
+  """A loop that hands each block a different KV-cache object (the Qwen-Image-2.1 shape)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    for index, block in enumerate(self.transformer_blocks):
+      layer_cache = {"layer": index}
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   kv_cache=layer_cache)
+    return hidden_states
+
+
+class _PerLayerTensorTransformer(torch.nn.Module):
+  """A loop that hands each block a different tensor (the per-layer KV cache shape)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+    self.tables = torch.nn.ParameterList([torch.nn.Parameter(torch.zeros(1, 8)) for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    for index, block in enumerate(self.transformer_blocks):
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=self.tables[index])
+    return hidden_states
+
+
+class _PerLayerScalarTransformer(torch.nn.Module):
+  """A loop that hands each block a different flag (the Wan-Animate-2 / LTX-2 shape)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    for index, block in enumerate(self.transformer_blocks):
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   scale=float(index))
+    return hidden_states
+
+
+class _BetweenBlocksTransformer(torch.nn.Module):
+  """A loop that rewrites the hidden stream between two blocks (the controlnet residual shape)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    for index, block in enumerate(self.transformer_blocks):
+      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, temb=temb)
+      hidden_states = hidden_states + float(index) * 0.0
+    return hidden_states
+
+
+class _SecondModuleTransformer(torch.nn.Module):
+  """A loop that calls a module besides the block (the temporal-block shape)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+    self.mixer = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    for block in self.transformer_blocks:
+      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, temb=temb)
+      # Called for its side effect only, so the hidden stream stays intact and the stream check
+      # does not fire first.
+      self.mixer(hidden_states)
+    return hidden_states
+
+
+class _CheckpointBranchTransformer(torch.nn.Module):
+  """A loop whose gradient-checkpointing branch wraps the block call."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+    self.gradient_checkpointing = False
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    for block in self.transformer_blocks:
+      if torch.is_grad_enabled() and self.gradient_checkpointing:
+        hidden_states, encoder_hidden_states = self._gradient_checkpointing_func(
+          block, hidden_states, encoder_hidden_states, temb)
+      else:
+        hidden_states, encoder_hidden_states = block(hidden_states,
+                                                     encoder_hidden_states,
+                                                     temb=temb)
+    return hidden_states
+
+  def _gradient_checkpointing_func(self, block, hidden_states, encoder_hidden_states, temb):
+    return block(hidden_states, encoder_hidden_states, temb=temb)
+
+
+class _ConditionalWriteTransformer(torch.nn.Module):
+  """A loop whose per-layer write is guarded by a branch the default path never takes."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False, kv_cache=None):
+    temb = torch.zeros(1, 8)
+    for index, block in enumerate(self.transformer_blocks):
+      if kv_cache is not None:
+        temb = kv_cache[index]
+      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, temb=temb)
+    return hidden_states
+
+
+def _loop_body_inputs():
+  return dict(hidden_states=torch.randn(1, 4, 8), encoder_hidden_states=torch.randn(1, 4, 8))
+
+
+class _ConstantEncoderBlock(torch.nn.Module):
+  """A two-output block that never returns the constant encoder stream it receives (LTX-2)."""
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states, audio_hidden_states, encoder_hidden_states, temb=None):
+    return hidden_states * 0.9 + self.lin(hidden_states) * 0.1, audio_hidden_states * 0.9
+
+
+class _ConstantEncoderTransformer(torch.nn.Module):
+  """A loop evolving two streams while handing every block the same encoder (patched LTX-2).
+
+  `encoder_hidden_states` is read-only here, so the collapsed loop loses nothing by not threading
+  it: block i and block i+1 receive the very same object. The audio stream sits on the block's
+  second positional parameter, which is the slot the wrapper threads as its encoder stream --
+  the call form `LTX2PatchFunctor` rewrites upstream LTX-2 into.
+  """
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_ConstantEncoderBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    audio_hidden_states = encoder_hidden_states.clone()
+    for block in self.transformer_blocks:
+      hidden_states, audio_hidden_states = block(hidden_states, audio_hidden_states,
+                                                 encoder_hidden_states)
+    return hidden_states
+
+
+class _SingleOutputBlock(torch.nn.Module):
+  """A block returning the hidden states alone (the Bria-Fibo2 shape)."""
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states, encoder_hidden_states=None, temb=None):
+    return hidden_states * 0.9 + self.lin(hidden_states) * 0.1
+
+
+class _PerLayerEncoderSliceTransformer(torch.nn.Module):
+  """A loop that re-slices the encoder stream per layer, with `None` in between (Bria-Fibo2).
+
+  Only the injection layers read a bundle, so most blocks receive `None` -- both the slice and the
+  `None` are per-layer values the collapsed loop would freeze at layer 0's.
+  """
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_SingleOutputBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    bundle_index = {1: 1, 3: 2}
+    for layer_id, block in enumerate(self.transformer_blocks):
+      text = encoder_hidden_states[:, bundle_index[layer_id]] if layer_id in bundle_index else None
+      hidden_states = block(hidden_states, encoder_hidden_states=text)
+    return hidden_states
+
+
+class _MutatedDictTransformer(torch.nn.Module):
+  """A loop that rewrites one entry of a dict it built outside the loop (FLUX.2).
+
+  The write sits behind a flag so the source check leaves it alone, and the replacement object is
+  freshly allocated while the previous one is dropped, which is what makes holding every observed
+  leaf necessary: a freed object can hand its id to the next one.
+  """
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False, use_kv_cache=False):
+    temb = torch.zeros(1, 8)
+    kv_attn_kwargs = {"kv_cache": None, "kv_cache_mode": "cached"}
+    for block in self.transformer_blocks:
+      if use_kv_cache:
+        kv_attn_kwargs["kv_cache"] = object()
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   kv_cache=kv_attn_kwargs)
+    return hidden_states
+
+
+class _RebuiltTupleTransformer(torch.nn.Module):
+  """A loop that rebuilds an equal tuple per layer out of tensors built outside it (Joy-Image)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    vis_freqs = torch.zeros(1, 4, 8)
+    txt_freqs = torch.zeros(1, 4, 8)
+    for block in self.transformer_blocks:
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   kv_cache=(vis_freqs, txt_freqs))
+    return hidden_states
+
+
+class _KindSwitchBlock(torch.nn.Module):
+  """A block whose optional argument is a tensor on some layers and `None` on others."""
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states, encoder_hidden_states, temb=None, perturbation_mask=None):
+    return hidden_states * 0.9 + self.lin(hidden_states) * 0.1, encoder_hidden_states * 0.9
+
+
+class _KindSwitchTransformer(torch.nn.Module):
+  """A loop that hands half the blocks a tensor and the other half `None` (LTX-2 STG)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_KindSwitchBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    mask = torch.zeros(1, 4, 8)
+    for index, block in enumerate(self.transformer_blocks):
+      perturbation_mask = mask if index % 2 == 0 else None
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   perturbation_mask=perturbation_mask)
+    return hidden_states
+
+
+class _SelfReferencingTransformer(torch.nn.Module):
+  """A loop handing every block the same self-referencing container."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    cyclic = []
+    cyclic.append(cyclic)
+    for block in self.transformer_blocks:
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   kv_cache=cyclic)
+    return hidden_states
+
+
+class _PositionalPerLayerTransformer(torch.nn.Module):
+  """A loop passing a per-layer scalar and a per-layer object positionally."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    for index, block in enumerate(self.transformer_blocks):
+      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, temb,
+                                                   float(index), {"layer": index})
+    return hidden_states
+
+
+class _PartiallyBoundStreamTransformer(torch.nn.Module):
+  """A loop that hands the stream to half the blocks and leaves it to the default on the others."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_SingleOutputBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    for index, block in enumerate(self.transformer_blocks):
+      if index % 2 == 0:
+        hidden_states = block(hidden_states, encoder_hidden_states=encoder_hidden_states)
+      else:
+        hidden_states = block(hidden_states)
+    return hidden_states
+
+
+class _DeepRewrittenTransformer(torch.nn.Module):
+  """A loop that rewrites one entry of a deeply nested container it built outside the loop."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    nested = {"a": {"b": {"c": {"d": {"e": torch.zeros(1, 8)}}}}}
+    for index, block in enumerate(self.transformer_blocks):
+      if index:
+        nested["a"]["b"]["c"]["d"]["e"] = object()
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   kv_cache=nested)
+    return hidden_states
+
+
+class _DeepRebuiltTransformer(torch.nn.Module):
+  """A loop that rebuilds a deeply nested container per layer out of the same leaves."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    shared = torch.zeros(1, 8)
+    for block in self.transformer_blocks:
+      nested = {"a": {"b": {"c": {"d": {"e": shared}}}}}
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   kv_cache=nested)
+    return hidden_states
+
+
+class _ReorderedKeysTransformer(torch.nn.Module):
+  """A loop that rebuilds a tensor-keyed dict per layer, in a different insertion order each
+  time."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    first_key = torch.zeros(1, 2)
+    second_key = torch.zeros(1, 2)
+    value = torch.zeros(1, 8)
+    for index, block in enumerate(self.transformer_blocks):
+      if index % 2 == 0:
+        kv_cache = {first_key: value, second_key: value}
+      else:
+        kv_cache = {second_key: value, first_key: value}
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   kv_cache=kv_cache)
+    return hidden_states
+
+
+class _AuxiliaryLoopTransformer(torch.nn.Module):
+  """A transformer that also runs a loop over the stack's length to build a per-layer table."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    masks = {}
+    for index in range(len(self.transformer_blocks)):
+      masks[index] = torch.zeros(1, 8)
+    for block in self.transformer_blocks:
+      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, temb=temb)
+    return hidden_states
+
+
+class _ShiftedSignatureBlock(torch.nn.Module):
+  """A block whose hidden states are not its first positional parameter."""
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  def forward(self, temb, hidden_states, encoder_hidden_states):
+    return hidden_states * 0.9 + self.lin(hidden_states) * 0.1 + temb * 0.0, \
+        encoder_hidden_states * 0.9
+
+
+class _ShiftedSignatureTransformer(torch.nn.Module):
+  """A loop that hands the hidden stream over at the second positional index."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_ShiftedSignatureBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    for block in self.transformer_blocks:
+      hidden_states, encoder_hidden_states = block(temb, hidden_states, encoder_hidden_states)
+    return hidden_states
+
+
+class _SingleOutputKeywordEncoderBlock(torch.nn.Module):
+  """A single-output block whose encoder sits behind a keyword-only call."""
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states, temb=None, encoder_hidden_states=None):
+    return hidden_states * 0.9 + self.lin(hidden_states) * 0.1
+
+
+class _SingleOutputKeywordEncoderTransformer(torch.nn.Module):
+  """A loop that passes the encoder by keyword to a single-output block (the Pattern_2 shape)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_SingleOutputKeywordEncoderBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states, encoder_hidden_states=encoder_hidden_states)
+    return hidden_states
+
+
+class _PerIndexFlagTransformer(torch.nn.Module):
+  """A loop that derives a per-layer flag from a forward argument (the SD3 shape)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False, skip_layers=None):
+    for index_block, block in enumerate(self.transformer_blocks):
+      is_skip = True if skip_layers is not None and index_block in skip_layers else False
+      if not is_skip:
+        hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states)
+    return hidden_states
+
+
+class _SharedSubtreeTransformer(torch.nn.Module):
+  """A loop that rebuilds a container per layer with the same sub-container under two keys."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    shared = torch.zeros(1, 8)
+    for block in self.transformer_blocks:
+      sub = {"e": shared}
+      kv_cache = {"a": sub, "b": sub}
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   kv_cache=kv_cache)
+    return hidden_states
+
+
+class _FalsyArgumentTransformer(torch.nn.Module):
+  """A loop that reads an optional argument inside a branch, which the probe leaves off."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False, kv_cache=None):
+    temb = torch.zeros(1, 8)
+    for block in self.transformer_blocks:
+      if kv_cache:
+        temb = kv_cache[0]
+      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, temb=temb)
+    return hidden_states
+
+
+class _InjectionBlock(torch.nn.Module):
+  """A block that adds an injection to its output when one is given."""
+
+  def __init__(self):
+    super().__init__()
+    self.lin = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states, encoder_hidden_states, injection=None):
+    out = hidden_states * 0.9 + self.lin(hidden_states) * 0.1
+    return (out + injection if injection is not None else out), encoder_hidden_states * 0.9
+
+
+class _PartialInjectionTransformer(torch.nn.Module):
+  """A loop that hands an extra argument to half the blocks only."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_InjectionBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    text = encoder_hidden_states[:, :4]
+    for index, block in enumerate(self.transformer_blocks):
+      if index % 2:
+        hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, text)
+      else:
+        hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states)
+    return hidden_states
+
+
+class _MutatedAliasTransformer(torch.nn.Module):
+  """A loop that copies a parameter into a local and writes per layer into that local (FLUX.2)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+
+  def forward(self,
+              hidden_states,
+              encoder_hidden_states,
+              return_dict=False,
+              joint_attention_kwargs=None,
+              kv_cache=None):
+    temb = torch.zeros(1, 8)
+    kv_attn_kwargs = joint_attention_kwargs
+    for index_block, block in enumerate(self.transformer_blocks):
+      if kv_cache is not None:
+        kv_attn_kwargs["kv_cache"] = kv_cache[index_block]
+      hidden_states, encoder_hidden_states = block(hidden_states,
+                                                   encoder_hidden_states,
+                                                   temb=temb,
+                                                   kv_cache=kv_attn_kwargs)
+    return hidden_states
+
+
+class _TernaryCheckpointTransformer(torch.nn.Module):
+  """A loop whose block call sits in the other arm of a conditional expression."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+    self.gradient_checkpointing = False
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False, attention_mask=None):
+    temb = torch.zeros(1, 8)
+    for block in self.transformer_blocks:
+      hidden_states, encoder_hidden_states = (self._gradient_checkpointing_func(
+        block, hidden_states, encoder_hidden_states,
+        temb) if self.gradient_checkpointing else block(
+          hidden_states, encoder_hidden_states, temb=temb, kv_cache=attention_mask))
+    return hidden_states
+
+  def _gradient_checkpointing_func(self, block, hidden_states, encoder_hidden_states, temb):
+    return block(hidden_states, encoder_hidden_states, temb=temb)
+
+
+def test_a_temporary_bound_inside_the_loop_is_accepted():
+  """A name the loop binds is still bound after the collapse, so binding it is not a problem.
+
+  The wrapper replaces the block list with a single element, so the loop body runs exactly once --
+  not zero times. A temporary the body binds is therefore defined; what it loses is its per-layer
+  value, which the probe's own argument check sees. Cosmos binds `controlnet_residual` per layer
+  and Qwen-Image-2.1 binds `layer_cache` per layer, both of which are `None` on the default path,
+  so rejecting the binding itself would break two models that cache correctly.
+  """
+
+  adapter = AutoBlockAdapter(transformer=_TempInLoopTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_a_per_layer_object_argument_is_rejected():
+  """A per-layer KV cache is neither a tensor nor a scalar, so only its identity can be compared.
+
+  Every block would otherwise read and write layer 0's cache, which is what
+  `QwenImage21PatchFunctor` exists to prevent.
+  """
+
+  with pytest.raises(ValueError, match="is a different object in each of the 4 block calls"):
+    AutoBlockAdapter(transformer=_PerLayerObjectTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_second_evolving_stream_is_rejected():
+  """A second evolving stream outside the wrapper's two slots is frozen at layer 0's value.
+
+  `CachedBlocks_Pattern_3_4_5.call_blocks` hands the block the same `*args` every layer and drops
+  the second output, so a block that evolves a stream the wrapper does not thread would be cached
+  into a silently wrong result. LTX-2 is this shape, which is what `LTX2PatchFunctor` exists for:
+  it calls the blocks positionally so the audio stream lands on the wrapper's encoder slot.
+  """
+
+  with pytest.raises(ValueError, match="evolves from block to block but the wrapper only threads"):
+    AutoBlockAdapter(transformer=_SecondStreamTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_keyword_stream_outside_the_positional_slot_is_rejected():
+  """A keyword call can not satisfy the wrapper's positional contract.
+
+  Upstream LTX-2 passes every block argument by keyword, so the wrapper's positional re-call would
+  hand the audio stream to `encoder_hidden_states` and hand it a second time by keyword.
+  """
+
+  with pytest.raises(ValueError,
+                     match="is passed by keyword while the wrapper calls the block "
+                     "positionally"):
+    AutoBlockAdapter(transformer=_KeywordStreamTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_per_layer_tensor_argument_is_rejected():
+  """A tensor argument that differs per layer would reach every block as layer 0's value."""
+
+  with pytest.raises(ValueError, match="is a different tensor in each of the 4 block calls"):
+    AutoBlockAdapter(transformer=_PerLayerTensorTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_per_layer_scalar_argument_is_rejected():
+  """A flag that differs per layer is invisible to the tensor check, so its value is compared."""
+
+  with pytest.raises(ValueError, match="has a different value in each of the 4 block calls"):
+    AutoBlockAdapter(transformer=_PerLayerScalarTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_stream_rebuilt_between_blocks_is_rejected():
+  """A per-layer rewrite of the hidden stream between two blocks happens once after the collapse."""
+
+  with pytest.raises(ValueError, match=r"'hidden_states' is rebuilt between block 0 and block 1"):
+    AutoBlockAdapter(transformer=_BetweenBlocksTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_state_accumulated_between_blocks_is_rejected():
+  """`skips.append(...)` runs once instead of once per block, and leaves no runtime trace."""
+
+  with pytest.raises(ValueError, match=r"mutates a container per layer through `\.append\(\)`"):
+    AutoBlockAdapter(transformer=_StateAccumulatingTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_second_module_call_inside_the_loop_is_rejected():
+  """A module the loop calls besides the block never runs for the skipped layers."""
+
+  with pytest.raises(ValueError, match="calls a second module inside the loop"):
+    AutoBlockAdapter(transformer=_SecondModuleTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_gradient_checkpointing_branch_is_accepted():
+  """The checkpointing helper is not a second module, and its branch is not unconditional."""
+
+  adapter = AutoBlockAdapter(transformer=_CheckpointBranchTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_a_conditional_per_layer_write_is_accepted():
+  """A per-layer effect guarded by a branch the probe never takes must not reject the stack.
+
+  FLUX.2 writes `kv_attn_kwargs['kv_cache']` only when a KV cache is passed, and Wan-Animate-2 skips
+  a layer only on the unconditional CFG branch.
+  """
+
+  adapter = AutoBlockAdapter(transformer=_ConditionalWriteTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_a_loop_that_only_calls_the_block_is_accepted():
+  """The loop-body check must not reject a stack whose body is just the call and its unpack."""
+
+  adapter = AutoBlockAdapter(transformer=_CleanLoopTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_an_unreadable_forward_falls_back_to_the_probe_checks():
+  """A dynamically built forward has no source to read, so only the probe checks apply."""
+
+  namespace = {}
+  exec(
+    "import torch\n"
+    "class Generated(torch.nn.Module):\n"
+    "  def __init__(self):\n"
+    "    super().__init__()\n"
+    "    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])\n"
+    "  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):\n"
+    "    temb = torch.zeros(1, 8)\n"
+    "    for block in self.transformer_blocks:\n"
+    "      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states,\n"
+    "                                                   temb=temb)\n"
+    "    return hidden_states\n",
+    {
+      "torch": torch,
+      "_LoopBodyBlock": _LoopBodyBlock
+    },
+    namespace,
+  )
+  adapter = AutoBlockAdapter(transformer=namespace["Generated"](),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_a_constant_encoder_on_a_two_output_stack_is_accepted():
+  """A stream the block never returns reaches the next block unchanged, so nothing is lost.
+
+  LTX-2 evolves `hidden_states` and `audio_hidden_states` and keeps handing every block the same
+  `encoder_hidden_states`. Judging the stream by the number of outputs read that as a broken chain.
+  """
+
+  adapter = AutoBlockAdapter(transformer=_ConstantEncoderTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_a_per_layer_encoder_slice_is_rejected():
+  """A stream re-sliced per layer reaches every block as layer 0's slice after the collapse.
+
+  Bria-Fibo2 reads `encoder_hidden_states[:, bundle_index[layer_id]]`, or `None` on the layers that
+  inject nothing, so the value changes even though the block returns the hidden states alone.
+  """
+
+  with pytest.raises(ValueError,
+                     match=r"'encoder_hidden_states' is rebuilt between block 0 and block 1"):
+    AutoBlockAdapter(transformer=_PerLayerEncoderSliceTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_dict_rewritten_inside_the_loop_is_rejected():
+  """The same dict object with a different entry per layer is per-layer state all the same.
+
+  FLUX.2 builds `kv_attn_kwargs` outside the loop and writes `kv_cache` into it per layer, behind a
+  flag. Comparing the container's identity alone sees one object in every call and lets it through.
+  """
+
+  inputs = dict(_loop_body_inputs(), use_kv_cache=True)
+  with pytest.raises(ValueError, match="is a different object in each of the 4 block calls"):
+    AutoBlockAdapter(transformer=_MutatedDictTransformer(), probe_inputs=inputs, probe_now=True)
+
+
+def test_a_tuple_rebuilt_from_the_same_tensors_is_accepted():
+  """A container rebuilt per layer out of the same elements carries no per-layer state.
+
+  Joy-Image passes `image_rotary_emb=(vis_freqs, txt_freqs)` with both tensors computed once before
+  the loop, and its adapter needs no PatchFunctor.
+  """
+
+  adapter = AutoBlockAdapter(transformer=_RebuiltTupleTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_an_argument_alternating_between_a_tensor_and_none_is_rejected():
+  """A tensor on some layers and `None` on others is per-layer state, even though each bucket alone
+  looks constant.
+
+  LTX-2 passes `perturbation_mask` only to the STG layers.
+  """
+
+  with pytest.raises(ValueError, match="changes kind across the 4 block calls"):
+    AutoBlockAdapter(transformer=_KindSwitchTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_self_referencing_container_does_not_break_the_probe():
+  """Walking a container's contents must terminate, so the fingerprint depth is bounded."""
+
+  adapter = AutoBlockAdapter(transformer=_SelfReferencingTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_per_layer_positional_arguments_are_rejected():
+  """A stack called positionally hides a per-layer scalar and object behind the block signature."""
+
+  with pytest.raises(ValueError, match="has a different value in each of the 4 block calls"):
+    AutoBlockAdapter(transformer=_PositionalPerLayerTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_stream_some_layers_leave_unbound_is_rejected():
+  """An argument the wrapper keeps passing would reach the layers that never asked for it."""
+
+  with pytest.raises(ValueError,
+                     match=r"'encoder_hidden_states' is rebuilt between block 0 and "
+                     "block 1"):
+    AutoBlockAdapter(transformer=_PartiallyBoundStreamTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_deeply_nested_rewrite_is_rejected():
+  """A rewrite nested deeper than any fixed depth is still per-layer state."""
+
+  with pytest.raises(ValueError, match="is a different object in each of the 4 block calls"):
+    AutoBlockAdapter(transformer=_DeepRewrittenTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_deeply_nested_rebuild_of_the_same_leaves_is_accepted():
+  """A container rebuilt per layer out of the same leaves carries no per-layer state."""
+
+  adapter = AutoBlockAdapter(transformer=_DeepRebuiltTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_a_dict_rebuilt_in_another_key_order_is_accepted():
+  """Insertion order does not make two equal dicts different."""
+
+  adapter = AutoBlockAdapter(transformer=_ReorderedKeysTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_a_loop_that_only_reads_the_stack_length_is_not_the_block_loop():
+  """A per-layer table built from `len(blocks)` belongs to no block loop, so it is not judged."""
+
+  adapter = AutoBlockAdapter(transformer=_AuxiliaryLoopTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_a_stream_handed_over_at_another_positional_index_is_rejected():
+  """The wrapper binds its hidden slot to the block's first positional parameter.
+
+  A block whose hidden states sit at the second index would receive the threaded hidden output in
+  its first parameter, so the collapsed loop hands every layer a different value than the original.
+  """
+
+  with pytest.raises(ValueError, match="is not the block's first positional parameter"):
+    AutoBlockAdapter(transformer=_ShiftedSignatureTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_forward_that_turns_on_an_unprobed_argument_is_refused():
+  """The probe runs once, so a branch it never took would otherwise freeze a per-layer value.
+
+  `kv_cache` is read inside `if kv_cache is not None`, which the probe's inputs leave off; passing
+  it later would hand every block the first block's entry.
+  """
+
+  transformer = _ConditionalWriteTransformer()
+  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+
+  with pytest.raises(RuntimeError, match="without 'kv_cache'"):
+    transformer(hidden_states=torch.randn(1, 4, 8),
+                encoder_hidden_states=torch.randn(1, 4, 8),
+                kv_cache=[torch.zeros(1, 8) for _ in range(4)])
+
+
+def test_a_per_index_flag_derived_from_a_forward_argument_is_refused():
+  """A flag the loop derives from the layer index is per-layer state, branch or no branch.
+
+  SD3 computes `is_skip = index_block in skip_layers` unconditionally and calls the block only when
+  it is false, so the probe's default call exercises every layer while an SLG run would skip some.
+  """
+
+  transformer = _PerIndexFlagTransformer()
+  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+
+  with pytest.raises(RuntimeError, match="without 'skip_layers'"):
+    transformer(hidden_states=torch.randn(1, 4, 8),
+                encoder_hidden_states=torch.randn(1, 4, 8),
+                skip_layers=[0])
+
+
+def test_an_empty_argument_does_not_turn_a_branch_on():
+  """An empty container leaves the branch off, exactly as not passing it would.
+
+  Pipelines hand `joint_attention_kwargs={}` to every forward, which must not read as switching a
+  per-layer path on.
+  """
+
+  transformer = _FalsyArgumentTransformer()
+  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+
+  transformer(hidden_states=torch.randn(1, 4, 8),
+              encoder_hidden_states=torch.randn(1, 4, 8),
+              kv_cache=[])
+
+
+def test_a_keyword_encoder_on_a_single_output_stack_is_a_pattern_3():
+  """A single-output block feeds nothing back, so the wrapper only has to thread the hidden states.
+
+  `StableAudioDiTBlock` takes `attention_mask` second and passes its encoder by keyword: binding an
+  encoder slot would hand the encoder to `attention_mask`, so the stack is inferred as `Pattern_3`.
+  """
+
+  adapter = AutoBlockAdapter(transformer=_SingleOutputKeywordEncoderTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+  assert adapter.forward_pattern == [ForwardPattern.Pattern_3]
+
+
+def test_a_container_sharing_one_sub_container_under_two_keys_is_accepted():
+  """Two keys holding the same sub-container is structure, not a cycle."""
+
+  adapter = AutoBlockAdapter(transformer=_SharedSubtreeTransformer(),
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_an_argument_handed_to_half_the_blocks_is_rejected():
+  """The wrapper passes what the one collapsed iteration built, so blocks that never asked for the
+  argument would receive it."""
+
+  with pytest.raises(ValueError, match="is not passed to every block call"):
+    AutoBlockAdapter(transformer=_PartialInjectionTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True)
+
+
+def test_a_parameter_copied_into_a_local_the_loop_writes_is_not_watched():
+  """FLUX.2 copies `joint_attention_kwargs` into a local it writes per layer.
+
+  The local is mutated inside the loop, so aliasing it back onto the parameter would refuse a LoRA
+  run that only changes a scale; the per-layer switch is `kv_cache`, which stays watched.
+  """
+
+  transformer = _MutatedAliasTransformer()
+  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+
+  transformer(hidden_states=torch.randn(1, 4, 8),
+              encoder_hidden_states=torch.randn(1, 4, 8),
+              joint_attention_kwargs={"scale": 0.8})
+  with pytest.raises(RuntimeError, match="without 'kv_cache'"):
+    transformer(hidden_states=torch.randn(1, 4, 8),
+                encoder_hidden_states=torch.randn(1, 4, 8),
+                kv_cache=[torch.zeros(1, 8) for _ in range(4)])
+
+
+def test_a_block_call_inside_a_conditional_expression_keeps_its_plain_arguments_unwatched():
+  """`checkpoint(...) if ckpt else block(...)` must not put the block's plain arguments under the
+  guard: a conditional around the call says nothing about the arguments inside it."""
+
+  transformer = _TernaryCheckpointTransformer()
+  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+
+  transformer(hidden_states=torch.randn(1, 4, 8),
+              encoder_hidden_states=torch.randn(1, 4, 8),
+              attention_mask={"a": 1})
+
+
+def test_a_patched_transformer_gets_no_probe_guard():
+  """A PatchFunctor already moved the per-layer work into the block, so the loop the guard would
+  watch no longer runs as written; refusing a forward on its behalf would undo the functor."""
+
+  transformer = _ConditionalWriteTransformer()
+  transformer._is_patched = True
+  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+
+  assert not hasattr(transformer, "_cache_dit_probe_guards")
+  transformer(hidden_states=torch.randn(1, 4, 8),
+              encoder_hidden_states=torch.randn(1, 4, 8),
+              kv_cache=[torch.zeros(1, 8) for _ in range(4)])
+
+
+def test_a_released_guard_is_installed_again():
+  """Releasing the cache takes the guard with it; wiring the cache again has to bring it back."""
+
+  transformer = _ConditionalWriteTransformer()
+  adapter = AutoBlockAdapter(transformer=transformer,
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert hasattr(transformer, "_cache_dit_probe_guards")
+
+  for handle in transformer._cache_dit_probe_guards:
+    handle.remove()
+  del transformer._cache_dit_probe_guards
+  adapter.reinstall_probe_guards()
+
+  with pytest.raises(RuntimeError, match="without 'kv_cache'"):
+    transformer(hidden_states=torch.randn(1, 4, 8),
+                encoder_hidden_states=torch.randn(1, 4, 8),
+                kv_cache=[torch.zeros(1, 8) for _ in range(4)])

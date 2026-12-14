@@ -1059,6 +1059,12 @@ class CachedAdapter:
     transformer._original_forward = original_forward
     transformer._is_cached = True
 
+    # Releasing the cache takes the auto adapter's probe guard with it, so wiring the cache again
+    # has to bring it back; otherwise a per-layer switch the probe never saw would freeze silently.
+    reinstall = getattr(block_adapter, "reinstall_probe_guards", None)
+    if callable(reinstall):
+      reinstall()
+
     # Remember the module that was actually wired: `disable_cache(pipe)` walks the canonical
     # pipeline attributes, which miss a nested stack or a transformer registered under another
     # name. This adds no reference of its own: the adapter wired around the module holds it for
@@ -1197,6 +1203,13 @@ class CachedAdapter:
       from ...ray import disable_ray_module_parallelism
 
       disable_ray_module_parallelism(transformer)
+      # The auto adapter's probe guard refuses forwards that turn on an argument the probe never
+      # exercised. Once the cache is off the loop runs every layer again, so keeping the guard
+      # would refuse a forward that is now correct.
+      for handle in getattr(transformer, "_cache_dit_probe_guards", []):
+        handle.remove()
+      if hasattr(transformer, "_cache_dit_probe_guards"):
+        del transformer._cache_dit_probe_guards
       if hasattr(transformer, "_original_forward"):
         original_forward = transformer._original_forward
         transformer.forward = original_forward.__get__(transformer)
