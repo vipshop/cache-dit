@@ -73,6 +73,15 @@ REPOSITORY=vipshop/cache-dit TRUSTED_ROOT="$(pwd)" GH_TOKEN="$(gh auth token)" \
 | `PR_REVIEW_CUDA_VISIBLE_DEVICES` | 空 | 注入给审查进程的卡位，例如 `0,1`；为空时按“没有可用 GPU”处理，GPU 层写进 `Not covered` |
 | `PR_REVIEW_HF_MODELS` / `PR_REVIEW_SOURCE_ENV` | 空 | 模型权重根与 conda 基线 env，分别作为 `HF_MODELS` / `SOURCE_ENV` 传给脚本；为空时相应验证层写进 `Not covered` |
 
+### 发布身份与头像
+
+`GITHUB_TOKEN` 的发布身份是 `github-actions[bot]`，头像是 GitHub 固定的，**无法自定义**。要显示自定义头像（例如 🤖），需要换发布身份：
+
+- **GitHub App**（推荐）：创建 App、上传头像、安装到本仓库，用 `actions/create-github-app-token` 生成 installation token 写入 secret `PR_REVIEW_TOKEN`；身份是 `<app-slug>[bot]`。
+- **独立账号 + PAT**：新建账号并把头像设为 🤖，生成对该仓库有 `pull-requests: write` 与 `issues: write` 的 fine-grained PAT，存为 secret `PR_REVIEW_TOKEN`；身份是该账号。
+
+两种方式都要同步把 `PR_REVIEW_BOT_LOGIN` 改成对应登录名，因为去重按发布者匹配。workflow 读取 `secrets.PR_REVIEW_TOKEN`，未设置时回落到 `GITHUB_TOKEN`，所以不配也能继续用。
+
 ## 6. 安全边界
 
 - **bot 不发布 `APPROVE`**：批准 event 由 maintainer 本人决定。结论是通过时 bot 发 `COMMENT`，正文首行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`；结构化输出只有 `COMMENT` / `REQUEST_CHANGES` 两种值，出现其它值按失败处理。

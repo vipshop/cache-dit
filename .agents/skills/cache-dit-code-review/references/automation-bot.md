@@ -91,6 +91,7 @@ codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
 - 失败或未完成走 **issue comment**（带 `<!-- <name>: incomplete -->`），不写 review，避免毒化「已审」判定。
 - 去重键是 `(bot login, head SHA)`；gate 与执行脚本用同一口径：`APPROVED` / `CHANGES_REQUESTED`，或 `COMMENTED` 且正文含 `## Validation`。
 - 发布后核对 review 的 `commit_id` 等于被验证 SHA；head 已移动就停止并说明，不为未授权的 head 出结论。
+- 发布身份决定头像与 review 归属：`GITHUB_TOKEN` 的 `github-actions[bot]` 头像**不可改**；要自定义头像就用 GitHub App 或独立账号的 token（存 `PR_REVIEW_TOKEN`），并把 `BOT_LOGIN` 换成对应登录名。workflow 未设置该 secret 时回落 `GITHUB_TOKEN`。
 
 ## 8. 安全边界
 
