@@ -22,6 +22,7 @@ user-invocable: true
 | 查 2026 纯 calibrator / 探针调研 | `references/2026-cache-algorithms.md`（BRACE、BeziCast、SeaCache、RACER 等 30 项） |
 | 查 2026 调研原始长报告归档 | `references/recent_dit_cache_algorithms_analysis.md` |
 | 手上有新 paper，要逐条过 | `references/paper-triage.md` |
+| 要做 caching 基础设施的 v2 重写（逐 block 调度、拿掉 PatchFunctor） | `references/cache_design_v2.md` |
 | 要找候选论文 | 本文件 §7 |
 | 要做下游版本升级、接口断裂或发版 blast-radius 审计 | 路由到 `cache-dit-downstream-compat`；本 skill 只管 caching 内部不变量 |
 | 要新增模型/adapter 或设计 CP/TP 通信 | 分别路由到 `cache-dit-model-integration`、`cache-dit-distributed`；仅 caching 兼容面留在这里 |
