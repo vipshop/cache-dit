@@ -321,6 +321,11 @@ PY
     return 1
   fi
 
+  if [ -z "$verdict" ]; then
+    write_summary "failed" "agent returned no structured verdict" "none" "$published"
+    return 1
+  fi
+
   case "$verdict" in
     REQUEST_CHANGES|COMMENT) ;;
     *)
@@ -330,8 +335,9 @@ PY
   esac
 
   if [ "$reviewed_sha" != "$HEAD_SHA" ]; then
-    write_summary "failed" "agent reviewed ${reviewed_sha:-unknown} but the queued head is ${HEAD_SHA}" "$verdict" "$published"
-    return 1
+    echo "::warning::agent reviewed ${reviewed_sha:-unknown} but the queued head is ${HEAD_SHA}; nothing was published for the queued head - re-trigger when the PR is stable"
+    write_summary "skipped" "queued head ${HEAD_SHA}, agent reported ${reviewed_sha:-unknown}" "$verdict" "$published"
+    return 0
   fi
 
   local url
@@ -341,7 +347,15 @@ PY
     | grep -v '^$' | tail -1 || true)"
 
   if [ -z "$url" ]; then
-    write_summary "failed" "no review found for ${HEAD_SHA} after the agent finished" "$verdict" "$published"
+    # Decide on the PR state itself, not on what the agent claims it did.
+    local live_sha
+    live_sha="$(gh api "repos/${REPOSITORY}/pulls/${PR}" --jq .head.sha 2> /dev/null || true)"
+    if [ -n "$live_sha" ] && [ "$live_sha" != "$HEAD_SHA" ]; then
+      echo "::warning::PR head is now ${live_sha} instead of ${HEAD_SHA}; nothing was published for the queued head - re-trigger when the PR is stable"
+      write_summary "skipped" "no review for the queued head (head moved to ${live_sha})" "$verdict" "$published"
+      return 0
+    fi
+    write_summary "failed" "no review published for the queued head" "$verdict" "$published"
     return 1
   fi
 
@@ -370,7 +384,13 @@ finalize() {
   : "${PR:?PR is required}"
   WORK="${REVIEW_ROOT}/pr-${PR}"
 
-  if ! grep -q '^- status: done' "${WORK}/job-status.md" 2> /dev/null; then
+  local status=""
+  if [ -f "${WORK}/job-status.md" ]; then
+    status="$(sed -n 's/^- status: //p' "${WORK}/job-status.md" | head -1)"
+  fi
+
+  # A skipped run is a deliberate no-op, not a crash, so it does not get the incomplete notice.
+  if [ "$status" != "done" ] && [ "$status" != "skipped" ]; then
     local tail_text=""
     if [ -f "${WORK}/logs/tail.txt" ]; then
       tail_text="$(head -20 "${WORK}/logs/tail.txt")"
