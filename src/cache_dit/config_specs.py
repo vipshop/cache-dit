@@ -447,6 +447,8 @@ CACHE_PARAM_SPECS: Dict[str, Caster] = {
   "softcache": _as_bool,
   "softcache_tau": float,
   "softcache_jf_max": float,
+  # Cache implementation: v1/stacks collapse each stack; v2/block dispatch individual blocks.
+  "mode": _one_of(("v1", "stacks", "v2", "block"), _snake),
   # Probe the transformer and infer the forward pattern instead of using a registered adapter.
   "auto": _as_bool,
   # Probe with real tensors instead of fake ones, for forwards that read tensor values.

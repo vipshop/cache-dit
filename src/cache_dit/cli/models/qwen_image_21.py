@@ -44,9 +44,12 @@ def _qwen_image_21_cache_config(
   warmup = explicit.get("max_warmup_steps", min(4, max(1, steps // 4)))
   threshold = explicit.get("residual_diff_threshold", 0.24 if distilled else 0.12)
   return DBCacheConfig(
-    Fn_compute_blocks=1,
-    Bn_compute_blocks=0,
+    Fn_compute_blocks=explicit.get("Fn_compute_blocks", 1),
+    Bn_compute_blocks=explicit.get("Bn_compute_blocks", 0),
     max_warmup_steps=warmup,
+    warmup_interval=explicit.get("warmup_interval", 1),
+    max_cached_steps=explicit.get("max_cached_steps", -1),
+    max_continuous_cached_steps=explicit.get("max_continuous_cached_steps", -1),
     num_inference_steps=steps,
     enable_separate_cfg=separate_cfg,
     residual_diff_threshold=threshold,

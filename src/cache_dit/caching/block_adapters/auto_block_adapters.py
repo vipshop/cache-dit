@@ -8,6 +8,7 @@ import textwrap
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from ..forward_pattern import ForwardPattern
+from ..cache_contexts.cache_config import normalize_cache_mode
 from .auto_probe import (
   HIDDEN_STATES_KEY,
   ProbeCall,
@@ -1230,6 +1231,9 @@ class AutoBlockAdapter(BlockAdapter):
   stacks_policy: str = dataclasses.field(default="longest",
                                          metadata={"allowed_values": ["longest", "all"]})
 
+  # Effective cache implementation, supplied by the assembly entry point before probing.
+  cache_mode: Optional[str] = None
+
   def __post_init__(self):
     if self.skip_post_init:
       return
@@ -1258,9 +1262,8 @@ class AutoBlockAdapter(BlockAdapter):
                          "so a probe would read the wrapper's contract instead of the block's. "
                          "Build the adapter before enabling cache.")
 
-    # The functor rewrites block forwards, so it must be applied before the probe reads the
-    # contract: probing the stock forwards would describe a contract the wrapper never sees.
-    self.maybe_patchify()
+    # The effective mode is known before probing; v2 observes stock block contracts.
+    self.apply_patch_functor(self.cache_mode, transformers)
 
     if self.probe_fn is None and self.probe_inputs is None and not self.probe_now:
       # Deferred probing wraps the pipeline's `__call__`. A transformer-only adapter has no
@@ -1337,13 +1340,14 @@ class AutoBlockAdapter(BlockAdapter):
       params_modifiers=adapter.params_modifiers,
       dummy_blocks_names=adapter.dummy_blocks_names,
       has_separate_cfg=adapter.has_separate_cfg,
+      v2_contract=adapter.v2_contract,
       **kwargs,
     )
 
   def _finish_post_init(self) -> None:
     """Run the base post-init steps that follow block discovery."""
 
-    # `maybe_patchify` already ran, so the base post-init is replayed without it.
+    # Block discovery and any v1 functor have already run.
     self.maybe_fill_attrs()
     self.maybe_skip_checks()
     # `maybe_skip_checks` re-enables the signature check for diffusers transformers, but the probe
@@ -1394,6 +1398,7 @@ class AutoBlockAdapter(BlockAdapter):
       would otherwise mean running the schedule past its boundary.
     """
 
+    self.apply_patch_functor(self.cache_mode, transformers)
     all_blocks: List[List[torch.nn.ModuleList]] = []
     all_blocks_name: List[List[str]] = []
     all_patterns: List[List[ForwardPattern]] = []
@@ -1492,12 +1497,11 @@ class AutoBlockAdapter(BlockAdapter):
       if calls is None:
         skipped.append(stack.name)
         continue
-      # A loop body that carries per-layer state would be dropped by the wrapper, so it is
-      # rejected here rather than cached into a silently wrong result. The probe checks what the
-      # blocks receive and return; the source check covers the Python around the call, which
-      # leaves no trace in the observed calls.
-      _check_loop_body_invariants(calls, stack.name)
-      branch_names |= _check_loop_body_source(transformer, stack.name)
+      if normalize_cache_mode(self.cache_mode) != "v2":
+        _check_loop_body_invariants(calls, stack.name)
+        branch_names |= _check_loop_body_source(transformer, stack.name)
+      # V2 keeps the original loop and per-index arguments; output inference still proves the
+      # hidden-stream chain needed for cached reconstruction.
       pattern = _infer_pattern(calls, stack.name)
       logger.info(f"Auto selected stack '{stack.name}': {stack.blocks[0].__class__.__name__} "
                   f"x{len(stack.blocks)}, pattern {pattern}, "
@@ -1517,7 +1521,8 @@ class AutoBlockAdapter(BlockAdapter):
 
     # Installed only once the adapter is known to be usable: a hook left behind by a failed probe
     # would refuse every later forward of a transformer that is not cached at all.
-    spec = self._resolve_probe_guard(transformer, probe_inputs, branch_names)
+    spec = (None if normalize_cache_mode(self.cache_mode) == "v2" else self._resolve_probe_guard(
+      transformer, probe_inputs, branch_names))
     self._remember_probe_guard(transformer, spec)
     if spec is not None:
       self._install_probe_guard(transformer, spec[0], spec[1])

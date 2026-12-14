@@ -26,6 +26,68 @@ output = pipe(...)
 cache_dit.disable_cache(pipe)
 ```
 
+## Per-block cache v2
+
+`DBCacheConfig(mode="v2")` selects the per-block scheduler. The default remains v1 (`mode="v1"`,
+or the alias `"stacks"`); `"block"` is an alias for `"v2"`. V1 keeps its existing `PatchFunctor`
+implementations. V2 never applies a functor and never silently falls back to v1: it wraps each
+physical block while preserving the stock `transformer.forward`, block-loop order, per-layer KV
+lookup, conditional branches and module/state-dict layout.
+
+```python
+import cache_dit
+from cache_dit import DBCacheConfig
+
+cache_dit.enable_cache(
+  pipe,
+  cache_config=DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    residual_diff_threshold=0.12,
+  ),
+)
+output = pipe(...)
+```
+
+V2 currently supports DBCache, ordinary transformer compilation, context-parallel residual
+reduction, offload and the existing cache lifecycle. SoftCache's padded transformer-level calls,
+full-graph compilation and CUDA Graph are rejected explicitly. Use the registered adapter for
+models with a functor: its internal `V2Contract` declares stock stream names and special-pass
+semantics that generic automatic probing cannot infer safely.
+
+Functional coverage does not imply a cache hit on every pass. A loop update outside a block call
+must not be applied a different number of times after blocks are skipped. V2 therefore computes
+control/KV-writing/STG passes in full and reports them through `forced_compute_passes`; auxiliary
+passes do not advance the sampled cache history. Zero hits on these paths are intentional, not an
+acceleration claim.
+
+| Functor family | V2 behavior on the stock loop |
+|---|---|
+| DiT | Ordinary passes cache normally. |
+| Flux / Chroma | Ordinary passes cache; passes carrying ControlNet block or single-block samples compute fully. |
+| Cosmos3-Omni | Caches the denoised `gen_seq` stream and the `und_seq` encoder stream with their stock output order. |
+| HiDream | Safe full-compute passthrough: the stock loop always concatenates/slices streams between blocks. |
+| HunyuanDiT | Ordinary passes cache; ControlNet sample passes compute fully. |
+| QwenImage-ControlNet | Passes without ControlNet samples cache; sample-carrying passes compute fully. |
+| QwenImage21 | Ordinary and prefix-KV passes cache; `extract` and the first `cached` pass for a prefix compute fully. The custom parallel planner is rejected. |
+| WanVACE | Control-hint passes compute fully so every hint is applied exactly once. |
+| WanAnimate2 | Sampled passes cache with CFG-stable layer-9 skips; reference `extract` is auxiliary full compute. The custom parallel planner is rejected. |
+| LTX2 / Echo | Video and audio streams cache together. STG, modality-isolation and changed-coordinate tile passes are auxiliary full compute. |
+| BriaFibo | Safe full-compute passthrough because both stock loops rewrite streams between block calls. |
+| BriaFibo2 | Caches `x` while the stock loop preserves each injection layer's text bundle. |
+| MotifVideo | Every non-empty stock block group caches through shared, unregistered `ModuleList` slices; the custom parallel planner is rejected. |
+| ZImage-ControlNet | Ordinary ZImage passes cache; ControlNet sample passes compute fully and the ControlNet parallel planner is rejected. |
+| GLM-Image | KV `write` computes every layer; the first `read` refreshes residual history, then read/skip branches can cache. |
+| Ernie-Image | Caches the stock hidden-only `x` stream. |
+| SANA-WM stage 1 | Caches the stock `x` stream with all positional conditioning left in the original loop. |
+| SANA-WM-Refiner | `inject` passes cache; pre/post-RoPE captures compute fully and chunk-boundary reads refresh history. |
+
+The API regression suite exercises all 18 concrete v1 functor families with real tiny diffusers
+classes and random CPU weights. It requires no checkpoint or network access, checks `mc=0` against
+stock outputs, verifies real dispatch/compute/cache counters, and spies that v2 applies no functor
+while a fresh v1 instance still does. See `tests/api/test_cache_v2*.py`.
+
 ## AutoBlockAdapter
 
 But in some cases, you may have a **modified** Diffusion Pipeline or Transformer that is not located in the diffusers library or not officially supported by **cache-dit** at this time. **<span style="color:#c77dff;">AutoBlockAdapter</span>** can help you solve this problems: it discovers the block stacks **and** the `ForwardPattern` by probing the transformer, so neither `blocks` nor `forward_pattern` has to be supplied.

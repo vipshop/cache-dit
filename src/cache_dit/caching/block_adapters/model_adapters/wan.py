@@ -1,6 +1,7 @@
 from ..block_adapters import BlockAdapter
 from ..block_registers import BlockAdapterRegister
 from ...forward_pattern import ForwardPattern
+from ...v2.contracts import V2Contract
 from .common import _relaxed_assert
 
 
@@ -55,6 +56,23 @@ def wan_animate_2_adapter(pipe, **kwargs) -> BlockAdapter:
   # single call per step. The two cases need different cond/uncond cache bookkeeping.
   guider = getattr(pipe, "guider", None)
   has_separate_cfg = bool(guider is not None and getattr(guider, "num_conditions", 1) > 1)
+
+  # Wan-Animate-2 runs two stock passes v2 must be told about: a reference pass with
+  # `kv_cache_mode="extract"` that only populates the per-layer KV cache (so it must compute every
+  # block and must not advance the sampled cache history), and the sampled `"cached"` passes that
+  # consume it. Layer 9 is skipped on the unconditional CFG branch, so a CFG-branch-local skip
+  # signature is allowed. Its custom parallel planner is not implemented in v2.
+  kwargs.setdefault(
+    "v2_contract",
+    V2Contract(
+      encoder_name=None,
+      allow_conditional_skips=True,
+      allowed_kv_modes=frozenset({"extract", "cached"}),
+      force_compute_kv_modes=frozenset({"extract"}),
+      auxiliary_kv_modes=frozenset({"extract"}),
+      reject_parallel=True,
+    ),
+  )
 
   return BlockAdapter(
     pipe=pipe,
@@ -139,6 +157,14 @@ def wan_adapter(pipe, **kwargs) -> BlockAdapter:
   )
   cls_name = pipe.transformer.__class__.__name__  # type: str
   patch_functor = WanVACEPatchFunctor() if cls_name.startswith("WanVACE") else None
+  if patch_functor is not None:
+    # WanVACE pops one `control_hidden_states` per VACE layer from a list that the loop consumes
+    # outside the block call, so a cached pass would apply the hints a different number of times;
+    # every pass must recompute the stack. Plain Wan keeps the default contract.
+    kwargs.setdefault(
+      "v2_contract",
+      V2Contract(force_compute_inputs=frozenset({"control_hidden_states"})),
+    )
 
   if getattr(pipe, "transformer_2", None):
     _relaxed_assert(

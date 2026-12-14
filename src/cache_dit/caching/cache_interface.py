@@ -8,6 +8,7 @@ from .block_adapters import BlockAdapterRegister
 from .cache_adapters import CachedAdapter
 from .cache_contexts import DBCacheConfig
 from .cache_contexts import CalibratorConfig
+from .cache_contexts.cache_config import normalize_cache_mode
 from .params_modifier import ParamsModifier
 from ..distributed import ParallelismConfig
 from ..distributed.dispatch import _enable_parallelism
@@ -22,6 +23,23 @@ from ..attention import set_attn_backend
 from ..attention import AttnBackendSelector
 
 logger = init_logger(__name__)
+
+
+def _apply_cache_mode(cache_config: Optional[DBCacheConfig],
+                      mode: Optional[str]) -> Optional[DBCacheConfig]:
+  """Apply an explicit CLI/API override and materialize the default v1 implementation.
+
+  :param cache_config: Cache config that remains the sole runtime carrier of the mode.
+  :param mode: Explicit mode override, or None to preserve a model-provided preset.
+  :returns: The input config with a canonical effective mode.
+  """
+  if cache_config is None:
+    if mode is not None:
+      raise ValueError("cache mode requires caching to be enabled; pass a DBCacheConfig as well.")
+    return None
+  cache_config.mode = (normalize_cache_mode(mode) or normalize_cache_mode(cache_config.mode)
+                       or "v1")
+  return cache_config
 
 
 def check_min_bn_blocks(
@@ -117,15 +135,17 @@ def enable_cache(
     of using a registered adapter; and `probe_fake` (bool, default True): whether that probe runs
     under FakeTensorMode. Pass `probe_fake=False` for a transformer whose forward derives shapes
     from tensor values (Qwen-Image-2.1 uses `img_mask` to derive `repeat_interleave` lengths),
-    which fake tensors cannot represent; the probe then runs a real forward.
+    which fake tensors cannot represent; the probe then runs a real forward. `mode` selects `v1`
+    (default), `stacks`, `v2` or `block`; specifying it without a cache config creates a default
+    `DBCacheConfig` even when parallelism, attention or quantization options are also present.
   :returns: The object that was passed in, with cache-dit hooks and optional optimizations applied.
     A single transformer module comes back as that module. `auto=True` on a pipeline still returns
     that pipeline, but `BlockAdapter(auto=True)` returns the probed, normalized `AutoBlockAdapter`
     instead, because the caller's own adapter stays empty.
 
-  Calling it again on a pipeline that is already cached changes nothing: the cache keeps running
-  the configuration it was enabled with. Release the pipeline with `disable_cache(pipe)` first to
-  apply another one.
+  Calling it again with the same mode on a pipeline that is already cached changes nothing: the
+  cache keeps running the configuration it was enabled with. Requesting a different mode raises;
+  release the pipeline with `disable_cache(pipe)` first to apply another one.
 
   Example::
 
@@ -139,6 +159,10 @@ def enable_cache(
   ray_enabled = isinstance(parallelism_config, ParallelismConfig) and parallelism_config.use_ray
   auto = kwargs.pop("auto", False)
   probe_fake = kwargs.pop("probe_fake", True)
+  cache_mode = kwargs.pop("mode", None)
+  if cache_config is None and cache_mode is not None:
+    cache_config = DBCacheConfig()
+  cache_config = _apply_cache_mode(cache_config, cache_mode)
   # Stack selection for the probe, forwarded through the Ray ctx as well.
   auto_probe_kwargs = {
     name: kwargs.pop(name)
@@ -327,9 +351,9 @@ def _enable_cache_impl(
     value-dependent forwards (Qwen-Image-2.1 derives `repeat_interleave` lengths from `img_mask`),
     which fake tensors cannot represent; the probe then runs a real forward.
 
-  Calling it again on a pipeline that is already cached changes nothing: the cache keeps running
-  the configuration it was enabled with. Release the pipeline with `disable_cache(pipe)` first to
-  apply another one.
+  Calling it again with the same mode on a pipeline that is already cached changes nothing: the
+  cache keeps running the configuration it was enabled with. Requesting a different mode raises;
+  release the pipeline with `disable_cache(pipe)` first to apply another one.
 
   Example::
 
@@ -343,6 +367,7 @@ def _enable_cache_impl(
   # Precheck for compatibility of different configurations
   auto = kwargs.pop("auto", False)
   probe_fake = kwargs.pop("probe_fake", True)
+  cache_mode = kwargs.pop("mode", None)
   # Stack selection for the probe, e.g. `exclude_blocks_names=["token_refiner.refiner_blocks"]`.
   auto_probe_kwargs = {
     name: kwargs.pop(name)
@@ -357,6 +382,8 @@ def _enable_cache_impl(
       # Set default cache config only when parallelism is not enabled
       logger.info("cache_config is None, using default DBCacheConfig")
       cache_config = DBCacheConfig()
+
+  cache_config = _apply_cache_mode(cache_config, cache_mode)
 
   # Collect cache context kwargs
   context_kwargs = {}
@@ -465,6 +492,7 @@ def _enable_cache_impl(
         pipe_or_adapter = AutoBlockAdapter.from_legacy(pipe_or_adapter,
                                                        probe_now=True,
                                                        probe_fake=probe_fake,
+                                                       cache_mode=cache_config.mode,
                                                        **auto_probe_kwargs)
         # An adapter is not callable, so handing back the probed one is what the caller needs:
         # `main` returned the populated, normalized adapter and `disable_cache` asserts on it.
@@ -473,6 +501,7 @@ def _enable_cache_impl(
         auto_input = auto_return = pipe_or_adapter
         pipe_or_adapter = AutoBlockAdapter.from_pipe(pipe_or_adapter,
                                                      probe_fake=probe_fake,
+                                                     cache_mode=cache_config.mode,
                                                      **auto_probe_kwargs)
         if getattr(pipe_or_adapter, "transformer", None) is None:
           # No denoising transformer to probe: `cachify` would only warn and install nothing, which

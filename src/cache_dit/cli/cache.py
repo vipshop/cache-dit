@@ -15,6 +15,7 @@ from ..caching import (
   TaylorSeerCalibratorConfig,
 )
 from ..caching.cache_contexts.calibrators import normalize_calibrator_type
+from ..caching.cache_contexts.cache_config import normalize_cache_mode
 from ..logger import init_logger
 from .params import (
   parse_param_pairs,
@@ -249,6 +250,8 @@ def _resolve_cli_cache_params(args) -> None:
   args.softcache = fields.get("softcache", cache_type == "softcache")
   args.softcache_tau = fields.get("softcache_tau", 0.5)
   args.softcache_jf_max = fields.get("softcache_jf_max", 8.0)
+  # None means the model preset keeps its configured implementation; enable_cache resolves v1.
+  args.cache_mode = normalize_cache_mode(fields.get("mode"))
   # Probe the transformer on the first inference and infer the forward pattern, instead of using a
   # registered adapter. Read by the `enable_cache` call sites in `optimize.py`.
   args.auto = fields.get("auto", False)

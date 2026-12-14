@@ -2,6 +2,7 @@ from ..block_adapters import BlockAdapter
 from ..block_registers import BlockAdapterRegister
 from ....utils import declare_repeated_blocks
 from ...forward_pattern import ForwardPattern
+from ...v2.contracts import V2Contract
 from .common import _relaxed_assert
 
 
@@ -135,9 +136,24 @@ def sana_wm_adapter(pipe, **kwargs) -> BlockAdapter:
   if isinstance(transformer, SanaWMLTX2RefinerTransformer3DModel):
     from ...patch_functors import SanaWMRefinerPatchFunctor
 
-    # The functor only rebinds `forward` (it keeps the `ModuleList` object), so letting
-    # `__post_init__` apply it is enough -- `blocks` below is the same list either way.
+    # The functor only rebinds `forward` and keeps the `ModuleList` object; enable_cache applies
+    # it during assembly before pattern checks, after this factory has captured the same list.
     patch_functor = SanaWMRefinerPatchFunctor()
+    # Only the `inject` passes read the sliding-window K/V, so they are the ones block caching may
+    # skip. `capture_pre_rope` seeds the sink once outside the sampled history (forced, auxiliary),
+    # while `inject_and_capture_post_rope` writes the refined K/V every chunk, so it must compute
+    # every block and also breaks the history; each chunk's first `inject` after a capture pass
+    # therefore refreshes the residual buffers.
+    kwargs.setdefault(
+      "v2_contract",
+      V2Contract(
+        allowed_kv_modes=frozenset(
+          {None, "inject", "capture_pre_rope", "inject_and_capture_post_rope"}),
+        force_compute_kv_modes=frozenset({"capture_pre_rope", "inject_and_capture_post_rope"}),
+        auxiliary_kv_modes=frozenset({"capture_pre_rope"}),
+        refresh_on_mode_transition=True,
+      ),
+    )
     return BlockAdapter(
       pipe=pipe,
       transformer=transformer,
@@ -150,6 +166,7 @@ def sana_wm_adapter(pipe, **kwargs) -> BlockAdapter:
     )
 
   _relaxed_assert(transformer, SanaWMTransformer3DModel)
+  kwargs.setdefault("v2_contract", V2Contract(hidden_name="x", encoder_name=None))
   return BlockAdapter(
     pipe=pipe,
     transformer=transformer,
