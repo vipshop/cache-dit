@@ -1,9 +1,11 @@
 import torch
 
+import ast
 import inspect
 import dataclasses
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+import textwrap
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from ..forward_pattern import ForwardPattern
 from .auto_probe import (
@@ -25,6 +27,10 @@ logger = init_logger(__name__)
 # second stream uses `encoder_hidden_states`; the joint FLUX-style blocks name theirs differently
 # but still return both.
 ENCODER_STATES_KEY = "encoder_hidden_states"
+
+# The arguments that carry a stream evolving from block to block. Everything else a block receives
+# is loop-invariant in a cacheable stack, so it has to look the same in every call.
+_STREAM_ARGS = (HIDDEN_STATES_KEY, ENCODER_STATES_KEY)
 
 
 @dataclasses.dataclass
@@ -151,8 +157,686 @@ def _tensor_inputs(call: ProbeCall) -> Dict[str, int]:
   return inputs
 
 
+def _object_inputs(call: ProbeCall) -> Dict[str, Any]:
+  """All non-tensor, non-scalar inputs of a call, keyed by the block's own parameter name.
+
+  A per-layer KV cache is such an object, and its structure plus leaf ids are what can be compared.
+
+  :param call: Probe call to read.
+  :returns: Mapping of parameter name to object fingerprint.
+  """
+
+  inputs = dict(call.bound_object_args)
+  inputs.update(call.object_kwargs)
+  return inputs
+
+
 def _hidden_states_id(call: ProbeCall) -> Optional[int]:
   return _tensor_inputs(call).get(HIDDEN_STATES_KEY)
+
+
+def _scalar_inputs(call: ProbeCall) -> Dict[str, Any]:
+  """All comparable scalar inputs of a call, keyed by the block's own parameter name.
+
+  Positional and keyword scalars are merged so a stack called either way reads the same. A
+  positional `None` or flag is otherwise invisible, which is how a per-layer control flag slips
+  through.
+
+  :param call: Probe call to read.
+  :returns: Mapping of parameter name to scalar value.
+  """
+
+  inputs = dict(call.bound_scalar_args)
+  inputs.update(call.scalar_kwargs)
+  return inputs
+
+
+# Methods that mutate a container the loop carries state in. Calling one inside the loop means the
+# loop accumulates or consumes something per layer, which a collapsed loop never runs.
+_MUTATING_METHODS = frozenset({
+  "append",
+  "extend",
+  "insert",
+  "pop",
+  "remove",
+  "clear",
+  "update",
+  "setdefault",
+  "sort",
+  "reverse",
+})
+
+
+def _iterates_stack(node: ast.AST, stack_name: str) -> bool:
+  """Whether an expression iterates the block list named `stack_name`.
+
+  A stack nested in a `ModuleDict` is addressed by its dotted path (`mode_blocks.image`), which is
+  also how the loop reads it: `for block in self.mode_blocks["image"]`. Both spellings have to
+  match, otherwise the check never fires on a per-modality stack.
+
+  :param node: Expression to inspect, usually a `for` loop's `iter`.
+  :param stack_name: Dotted attribute path of the block list, e.g. `mode_blocks.image`.
+  :returns: Whether the expression reads that attribute.
+  """
+
+  def _attribute_path(sub: ast.AST) -> Optional[str]:
+    parts = []
+    current = sub
+    while isinstance(current, ast.Attribute):
+      parts.append(current.attr)
+      current = current.value
+    if isinstance(current, ast.Name) and current.id == "self":
+      return ".".join(reversed(parts))
+    return None
+
+  for sub in ast.walk(node):
+    if isinstance(sub, ast.Attribute):
+      if _attribute_path(sub) == stack_name:
+        return True
+    elif isinstance(sub, ast.Subscript):
+      # `self.mode_blocks["image"]` names the same stack as `mode_blocks.image`.
+      base = _attribute_path(sub.value) if isinstance(sub.value, ast.Attribute) else None
+      if base is None:
+        continue
+      index = sub.slice
+      if isinstance(index, ast.Constant) and isinstance(index.value, str):
+        if f"{base}.{index.value}" == stack_name:
+          return True
+      elif base == stack_name:
+        # A slice of the stack itself (`self.blocks[:n]`) still iterates this stack.
+        return True
+  return False
+
+
+def _callee_root(node: ast.AST) -> Optional[str]:
+  """Name a call's callee ultimately resolves to, looking through attribute and index access.
+
+  `self.proj(x)` and `self.a.b(x)` and `self.blocks[i](x)` all resolve to `self`; without walking
+  the chain only the first shape is recognised.
+
+  :param node: The `func` of a call.
+  :returns: The root name, or `None` when it is not a plain name.
+  """
+
+  current = node
+  while isinstance(current, (ast.Attribute, ast.Subscript)):
+    current = current.value
+  return current.id if isinstance(current, ast.Name) else None
+
+
+def _is_checkpoint_call(node: ast.Call) -> bool:
+  """Whether a call is a gradient-checkpointing wrapper rather than a second module.
+
+  :param node: Call to inspect.
+  :returns: Whether the callee is a checkpointing helper.
+  """
+
+  func = node.func
+  return isinstance(func, ast.Attribute) and "checkpoint" in func.attr
+
+
+def _loop_target_names(loop: ast.For) -> set:
+  """Names the `for` loop binds, including every element of a tuple target.
+
+  :param loop: The `for` loop to read.
+  :returns: The bound names.
+  """
+
+  return {node.id for node in ast.walk(loop.target) if isinstance(node, ast.Name)}
+
+
+def _loop_element_name(loop: ast.For) -> Optional[str]:
+  """Name the loop binds the block itself to.
+
+  :param loop: The `for` loop to read.
+  :returns: The name, or `None` when the target is not a plain name or a tuple of them.
+  """
+
+  target = loop.target
+  if isinstance(target, ast.Name):
+    return target.id
+  if isinstance(target, ast.Tuple) and target.elts:
+    last = target.elts[-1]
+    if isinstance(last, ast.Name):
+      return last.id
+  return None
+
+
+def _loop_read_names(loop: ast.For) -> Set[str]:
+  """Names the loop body reads per layer, which a runtime guard has to watch.
+
+  A per-layer value the loop derives -- `is_skip = index_block in skip_layers`, `layer_cache =
+  kv_cache.get_layer(i)`, `temb = kv_cache[index]` -- is built from a name the forward was given,
+  and a branch the probe never took leaves no trace in the observed calls. Only a statement that
+  mentions the loop's own binding counts: `if kv_cache_mode is not None and kv_cache is not None`
+  reads no index, so the flag it tests is the same on every layer and must not be watched, while
+  `kv_cache.get_double(index_block)` on the next line does.
+
+  A call that forwards to the block -- `block(...)` itself, or a checkpointing helper that takes the
+  block as an argument -- is different: the names it passes plainly are what the probe's argument
+  checks already cover, and watching them would refuse forwards that merely hand a mask or a kwargs
+  dict to every layer. Only the names such a call reads *per layer* (inside a subscript or a
+  conditional expression, as in `kv=kv_cache[i] if use_cache else None`) are reported.
+
+  :param loop: The `for` loop to scan.
+  :returns: Names read per layer and not bound anywhere in the loop.
+  """
+
+  bound = _loop_target_names(loop)
+  mutated = set()
+  for node in ast.walk(loop):
+    if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+      targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+      for target in targets:
+        # A container in `values[index] = x` is read, not bound, so it stays a watched name; it is
+        # however mutated per layer, which is why a local that forwards a parameter is not aliased
+        # onto it -- FLUX.2's `kv_attn_kwargs = joint_attention_kwargs` is written every layer, and
+        # watching the parameter behind it would refuse a LoRA run that changes nothing per layer.
+        bound |= {
+          sub.id
+          for sub in ast.walk(target)
+          if isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load)
+        }
+        mutated |= {sub.id for sub in ast.walk(target) if isinstance(sub, ast.Name)}
+    elif isinstance(node, (ast.For, ast.AsyncFor)):
+      bound |= {sub.id for sub in ast.walk(node.target) if isinstance(sub, ast.Name)}
+    elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+      bound |= {sub.id for sub in ast.walk(node.optional_vars) if isinstance(sub, ast.Name)}
+    elif isinstance(node, ast.ExceptHandler) and node.name:
+      bound.add(node.name)
+
+  element = _loop_element_name(loop)
+  targets = _loop_target_names(loop)
+  reads: Set[str] = set()
+
+  def _visit(node: ast.AST, forwarded: bool, per_layer: bool) -> None:
+    for child in ast.iter_child_nodes(node):
+      if isinstance(child, ast.Call):
+        root = _callee_root(child.func)
+        if root == element or _is_checkpoint_call(child):
+          # A call that forwards to the block starts a fresh scope: the names it passes plainly are
+          # the probe's argument checks' business, and only what it reads per layer inside its own
+          # arguments counts. Inheriting `per_layer` from a conditional *around* the call would put
+          # every plain argument of a `checkpoint(...) if ckpt else block(...)` back under the guard.
+          _visit(child, True, False)
+        else:
+          _visit(child, forwarded, per_layer)
+      else:
+        _visit(child, forwarded, per_layer or isinstance(child, (ast.Subscript, ast.IfExp)))
+    if (not forwarded or per_layer) and isinstance(node, ast.Name) \
+        and isinstance(node.ctx, ast.Load) and node.id not in bound:
+      reads.add(node.id)
+
+  # Only a statement that mentions the loop's own binding can produce a per-layer value: a branch
+  # testing a flag that is the same on every layer carries nothing the collapsed loop would lose.
+  for statement in ast.walk(loop):
+    if not isinstance(statement, ast.stmt):
+      continue
+    if any(isinstance(sub, ast.Name) and sub.id in targets for sub in ast.walk(statement)):
+      _visit(statement, False, False)
+  return reads - mutated
+
+
+def _switched_on(value: Any) -> bool:
+  """Whether a forward argument counts as turning a branch on.
+
+  An empty container, `False`, `0` and `None` all leave a branch off, so passing them explicitly is
+  the same as not passing them at all -- a pipeline that hands `joint_attention_kwargs={}` to
+  every forward must not be read as turning a per-layer path on.
+
+  :param value: Argument value to classify.
+  :returns: Whether the value switches a branch on.
+  """
+
+  if value is None:
+    return False
+  if torch.is_tensor(value):
+    return True
+  if isinstance(value, (bool, int, float, str, bytes)):
+    return bool(value)
+  if isinstance(value, (list, tuple, set, frozenset, dict)):
+    return len(value) > 0
+  return True
+
+
+def _uses_loop_target(loop: ast.For) -> bool:
+  """Whether the loop body calls the variable the loop binds.
+
+  A loop that only reads the stack's length builds a mask or a table and never calls a block, so its
+  statements are not the block loop's and must not be judged as such.
+
+  :param loop: The `for` loop to scan.
+  :returns: Whether the loop target is called, or handed to a call such as a checkpointing helper.
+  """
+
+  if not isinstance(loop.target, ast.Name):
+    return True
+  name = loop.target.id
+  for node in ast.walk(loop):
+    if not isinstance(node, ast.Call):
+      continue
+    if _callee_root(node.func) == name:
+      return True
+    if any(isinstance(argument, ast.Name) and argument.id == name for argument in node.args):
+      return True
+  return False
+
+
+def _loop_body_violations(loop: ast.For) -> List[Tuple[int, str, str]]:
+  """Statements in a loop body whose effect a collapsed loop would lose.
+
+  The wrapper replaces the block list with a single element, so the upstream loop body runs exactly
+  once. Not every statement around the block call is a problem: rebinding the streams a block
+  returns is what the wrapper's own `_process_block_outputs` does, and a temporary the loop binds
+  is still bound -- the body did run. What a collapsed loop cannot reproduce is state and control
+  flow that live in the body: a container mutated per layer, a `continue`, or a second module call.
+
+  Arguments that differ per layer are deliberately not judged here. The probe's own invariant check
+  sees those at run time, and a statically visible per-index read inside a branch the probe never
+  takes would reject a model that is correct on its default path.
+
+  Only statements the loop executes unconditionally are judged. A per-layer effect guarded by an
+  `if` may belong to a branch the probe never takes -- FLUX.2 writes `kv_attn_kwargs['kv_cache']`
+  only when a KV cache is passed, and Wan-Animate-2 skips a layer only on the unconditional CFG
+  branch -- so rejecting those would break models that are correct on their default path. The
+  probe's own invariant check covers the branches it does take.
+
+  :param loop: The `for` loop to scan.
+  :returns: `(lineno, source, reason)` for every violation.
+  """
+
+  violations: List[Tuple[int, str, str]] = []
+  for statement in loop.body:
+    source = ast.unparse(statement)
+    if isinstance(statement, (ast.Continue, ast.Break)):
+      violations.append(
+        (statement.lineno, source, "skips a layer, which the collapsed loop would run"))
+      continue
+    if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+      call = statement.value
+      func_node = call.func
+      if isinstance(func_node, ast.Attribute) and func_node.attr in _MUTATING_METHODS:
+        violations.append((statement.lineno, source,
+                           f"mutates a container per layer through `.{func_node.attr}()`"))
+      elif _callee_root(func_node) == "self" and not _is_checkpoint_call(call):
+        violations.append((statement.lineno, source, "calls a second module inside the loop"))
+      continue
+    if isinstance(statement, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+      # `values[i] = x` mutates a container per layer just as `values.append(x)` does.
+      targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+      if any(isinstance(target, ast.Subscript) for target in targets):
+        violations.append((statement.lineno, source, "mutates a container per layer by index"))
+  return violations
+
+
+def _stack_methods(transformer: torch.nn.Module) -> List[Any]:
+  """Every function of the transformer that could hold the block loop.
+
+  A class-level method the instance has replaced is skipped: a PatchFunctor swaps `forward` for a
+  version that moves the per-layer work into the block, and reading the original would make the
+  guard contradict the functor that is already installed (Wan-Animate-2's `is_uncondtion`,
+  Qwen-Image-2.1's `kv_cache`).
+
+  :param transformer: Transformer to scan.
+  :returns: The bound forward plus every plain method of its class, deduplicated.
+  """
+
+  overridden = set(vars(transformer))
+  functions = [transformer.forward]
+  for klass in type(transformer).__mro__:
+    for name, value in vars(klass).items():
+      if name in overridden or name.startswith("__") or not inspect.isfunction(value):
+        continue
+      functions.append(value)
+
+  unique: List[Any] = []
+  seen = set()
+  for function in functions:
+    if id(function) not in seen:
+      seen.add(id(function))
+      unique.append(function)
+  return unique
+
+
+def _parameter_aliases(transformer: torch.nn.Module) -> Dict[str, str]:
+  """Map a local name of the forward to the parameter it was derived from.
+
+  A loop reads `controlnet_block_index_map`, which the forward built from
+  `block_controlnet_hidden_states` before the loop; resolving one level of aliasing is what lets a
+  guard watch the parameter the caller actually controls.
+
+  :param transformer: Transformer whose forward is read.
+  :returns: Mapping of local name to parameter name, empty when the source can not be read.
+  """
+
+  try:
+    signature = inspect.signature(transformer.forward)
+    source = inspect.getsource(transformer.forward)
+  except (OSError, TypeError, ValueError):
+    return {}
+  try:
+    tree = ast.parse(textwrap.dedent(source))
+  except SyntaxError:
+    return {}
+
+  parameters = set(signature.parameters)
+  aliases: Dict[str, str] = {}
+  for node in ast.walk(tree):
+    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+      continue
+    target = node.targets[0]
+    if not isinstance(target, ast.Name):
+      continue
+    referenced = {
+      sub.id
+      for sub in ast.walk(node.value)
+      if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load)
+    }
+    hits = referenced & parameters
+    if len(hits) == 1:
+      aliases[target.id] = next(iter(hits))
+  return aliases
+
+
+def _check_loop_body_source(transformer: torch.nn.Module, stack_name: str) -> Set[str]:
+  """Reject a stack whose loop body carries statements beyond calling the block.
+
+  The probe sees the tensors a block receives and returns, but not the Python around the call:
+  state accumulated between blocks (`skips.append(...)`) simply never runs once the wrapper
+  collapses the loop. Nothing of that leaves a trace in the observed calls, so the loop body itself
+  is read. The loop does not have to live in `forward`: AnyFlow-FAR and Wan-Animate-2 run theirs in
+  a helper, so every method of the transformer is scanned.
+
+  :param transformer: Transformer whose methods are inspected.
+  :param stack_name: Dotted attribute path of the block list.
+  :returns: Names the loop body reads from outside the loop, which the probe may never have taken.
+  :raises ValueError: When the loop body does more than call the block and unpack its outputs.
+  """
+
+  loops: List[ast.For] = []
+  for function in _stack_methods(transformer):
+    try:
+      source = inspect.getsource(function)
+    except (OSError, TypeError):
+      continue
+    try:
+      tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+      continue
+    loops += [
+      node for node in ast.walk(tree) if isinstance(node, ast.For)
+      and _iterates_stack(node.iter, stack_name) and _uses_loop_target(node)
+    ]
+
+  if not loops:
+    logger.info(f"No `for` loop over '{stack_name}' found in "
+                f"{transformer.__class__.__name__}, so its loop body is not checked statically.")
+    return set()
+
+  branch_names: Set[str] = set()
+  for loop in loops:
+    branch_names |= _loop_read_names(loop)
+
+  violations = [violation for loop in loops for violation in _loop_body_violations(loop)]
+  if not violations:
+    return branch_names
+
+  details = "; ".join(f"line {lineno} `{code}` {reason}" for lineno, code, reason in violations)
+  raise ValueError(
+    f"Stack '{stack_name}' cannot be cached: the `for` loop over it carries work that a "
+    f"cached-blocks wrapper would drop -- {details}. The wrapper replaces the block list with a "
+    "single element, so the loop body runs exactly once and every per-layer effect in it happens "
+    "once instead of once per block. Register a PatchFunctor that moves the operation into the "
+    "block forward, exclude the stack with `exclude_blocks_names`, or set the block adapter "
+    "manually.")
+
+
+def _check_loop_body_invariants(calls: List[ProbeCall], stack_name: str) -> None:
+  """Reject a stack whose block loop carries operations a cached-blocks wrapper cannot reproduce.
+
+  The wrapper replaces the whole block list with a single element, so the upstream
+  `for block in blocks:` runs once and everything else in its body -- per-layer arguments, state
+  accumulated between blocks -- never executes. Such a loop does not fail loudly: every block then
+  receives the first layer's value and the output is silently wrong.
+
+  An argument that is loop-invariant in a cacheable stack therefore has to look the same in every
+  call. Only the evolving streams (`hidden_states`, `encoder_hidden_states`) are exempt, and only
+  scalar arguments are compared by value: a tensor by its id, anything else by the structure and
+  leaf ids of :func:`auto_probe._object_fingerprint`, which tells a container rebuilt per layer out
+  of the same elements from one the loop rewrites per layer.
+
+  The three kinds share one bucket per argument name. An argument that is a tensor on some layers and
+  `None` on others would otherwise look constant in each bucket alone, which is how LTX-2's
+  `perturbation_mask` reaches only its STG layers.
+
+  :param calls: Probe calls of the stack, in container order.
+  :param stack_name: Stack name, used in error messages.
+  :raises ValueError: When a non-stream argument changes from block to block.
+  """
+
+  # A stream is exempt from the argument checks and judged by its identity chain instead. The
+  # named streams always qualify; a second evolving stream is discovered from the calls, so LTX-2's
+  # `audio_hidden_states` is exempted too while a constant `encoder_hidden_states` is not a stream
+  # by name alone and has to stay constant.
+  discovered = _chain_stream_names(calls)
+  streams = discovered | set(_STREAM_ARGS)
+
+  # The slots the wrapper binds are judged from the call form alone, so a single-block stack is
+  # checked too: the wrapper re-calls it positionally whatever its length.
+  details = _unthreaded_streams(calls, discovered)
+  if len(calls) < 2:
+    if details:
+      raise ValueError(
+        f"Stack '{stack_name}' cannot be cached: the wrapper can not call its blocks the way the "
+        f"loop does -- {'; '.join(details)}. Set the block adapter manually.")
+    return
+
+  # An argument the loop hands to some blocks and not to others is per-layer state too: the wrapper
+  # passes what the single collapsed iteration built, so a block that never asked for the argument
+  # would receive it. The ledger therefore records "not bound at all" as a value of its own.
+  names = set()
+  for call in calls:
+    names |= set(_tensor_inputs(call)) | set(_scalar_inputs(call)) | set(_object_inputs(call))
+
+  entries: Dict[str, set] = {}
+  for name in names - streams:
+    values = set()
+    for call in calls:
+      marker = _received_argument(call, name)
+      values.add(marker if marker is not None else ("unbound", ))
+    entries[name] = values
+
+  for name in sorted(entries):
+    values = entries[name]
+    if len(values) < 2:
+      continue
+    kinds = {value[0] for value in values}
+    if "unbound" in kinds:
+      details.append(f"argument '{name}' is not passed to every block call, so the wrapper would "
+                     "hand it to blocks that never asked for it")
+      continue
+    if len(kinds) > 1:
+      details.append(f"argument '{name}' changes kind across the {len(calls)} block calls "
+                     f"({', '.join(sorted(kinds))})")
+    elif kinds == {"tensor"}:
+      details.append(f"argument '{name}' is a different tensor in each of the {len(calls)} block "
+                     "calls")
+    elif kinds == {"scalar"}:
+      details.append(f"argument '{name}' has a different value in each of the {len(calls)} block "
+                     f"calls ({sorted(values, key=repr)!r})")
+    else:
+      # A per-layer KV cache is neither a tensor nor a scalar, so its structure and leaf ids are
+      # what is compared. Two calls handing the block different ones is the shape that collapses
+      # every layer onto layer 0's cache.
+      details.append(f"argument '{name}' is a different object in each of the {len(calls)} block "
+                     "calls")
+
+  # A stream is exempt from the checks above, so its identity chain is checked instead: whatever
+  # block i returns must be what block i+1 receives. Bria-Fibo rebuilds `encoder_hidden_states`
+  # from a per-layer slice, which no argument-level check sees.
+  details += _broken_stream_chains(calls, streams)
+
+  if not details:
+    return
+
+  raise ValueError(
+    f"Stack '{stack_name}' cannot be cached: its block loop carries per-layer state that a "
+    f"cached-blocks wrapper would drop -- {'; '.join(details)}. The wrapper replaces the block "
+    "list with a single element, so the loop body runs exactly once and every block would receive "
+    "the first layer's value. Register a PatchFunctor that moves the operation into the block "
+    "forward, exclude the stack with `exclude_blocks_names`, or set the block adapter manually.")
+
+
+def _chain_stream_names(calls: List[ProbeCall]) -> set:
+  """Names of arguments a block hands straight to the next one.
+
+  :param calls: Probe calls of the stack, in container order.
+  :returns: The argument names that flow from one block's output into the next block's input.
+  """
+
+  names = set()
+  for current, following in zip(calls, calls[1:]):
+    for name, tensor_id in _tensor_inputs(following).items():
+      if tensor_id in current.outputs:
+        names.add(name)
+  return names
+
+
+def _received_argument(call: ProbeCall, name: str) -> Optional[Tuple]:
+  """What one call bound to `name`, as a marker two calls can be compared by.
+
+  `None` means the block does not take that argument at all. An argument bound to `None` reads as
+  `("scalar", "NoneType", None)`, and the two must not be conflated: Bria-Fibo2 hands most blocks
+  `None` and only its injection layers a slice, so treating both as "absent" would drop the pair
+  that carries the per-layer change.
+
+  :param call: Probe call to read.
+  :param name: Block parameter name.
+  :returns: A comparable marker, or `None` when the call does not bind the parameter.
+  """
+
+  tensors = _tensor_inputs(call)
+  if name in tensors:
+    return ("tensor", tensors[name])
+  objects = _object_inputs(call)
+  if name in objects:
+    return ("object", objects[name])
+  scalars = _scalar_inputs(call)
+  if name in scalars:
+    return ("scalar", type(scalars[name]).__name__, scalars[name])
+  return None
+
+
+def _broken_stream_chains(calls: List[ProbeCall], streams: set) -> List[str]:
+  """Pairs of adjacent calls where a stream does not flow straight from one block to the next.
+
+  Every stream is traced, including the hidden states of a single-output stack: a loop that rewrites
+  the stream between two blocks loses that operation once collapsed, and Sana's controlnet residual
+  does exactly that on a block that returns the hidden states alone. A stream the loop never touches
+  is skipped -- the next block receives the very object the previous one received, so the collapsed
+  loop drops nothing, whether or not the block returns that stream. LTX-2 keeps handing its blocks
+  the same `encoder_hidden_states` while returning two other streams, and Bria-Fibo2 re-slices that
+  same argument per layer, which no argument-level check sees.
+
+  :param calls: Probe calls of the stack, in container order.
+  :param streams: Argument names treated as streams.
+  :returns: One message per broken pair.
+  """
+
+  messages = []
+  for index, (current, following) in enumerate(zip(calls, calls[1:])):
+    for name in sorted(streams):
+      received = _received_argument(following, name)
+      if received == _received_argument(current, name):
+        # Handed straight through, so collapsing the loop loses nothing. An argument the next block
+        # does not bind at all compares equal only when this block did not bind it either, which
+        # keeps a stream some layers pass and others leave to the default out of the exemption.
+        continue
+      if received is not None and received[0] == "tensor" and received[1] in current.outputs:
+        continue
+      messages.append(f"'{name}' is rebuilt between block {index} and block {index + 1}: the "
+                      f"next block does not receive what the previous one returned")
+  return messages
+
+
+def _encoder_slot_binds(call: ProbeCall) -> bool:
+  """Whether the wrapper's encoder slot lands on the block's own encoder parameter.
+
+  The base wrapper re-calls a block as `block(hidden_slot, encoder_slot, *args, **kwargs)`. A
+  positional call is safe whatever the block's parameter names are, because the slot takes the very
+  argument the loop put at that index and hands it back at the same index. A keyword call is only
+  safe when the parameter at that index is the encoder itself -- otherwise the value lands on a
+  different parameter.
+
+  :param call: Probe call to read.
+  :returns: Whether binding the encoder slot reproduces the original call.
+  """
+
+  positional = call.positional_names
+  keyword = set(call.tensor_kwargs) | set(call.scalar_kwargs) | set(call.object_kwargs)
+  if ENCODER_STATES_KEY not in keyword:
+    return True
+  return len(positional) > 1 and positional[1] == ENCODER_STATES_KEY
+
+
+def _unthreaded_streams(calls: List[ProbeCall], discovered: set) -> List[str]:
+  """What the collapsed loop can not carry from one block to the next.
+
+  The wrapper replaces the block list with a single element and re-calls that element as
+  `block(hidden_slot, encoder_slot, *args, **kwargs)`. `CachedBlocks_Pattern_Base` hands the block
+  its encoder slot whenever the block takes an encoder at all, so the slot has to exist and to be
+  the right parameter even for a single-output stack; only a two-output stack has that slot fed
+  back, which is what makes an evolving stream outside it fatal. Every other argument is passed
+  through unchanged, so an argument that evolves from block to block would reach every block as the
+  first block's value. A stack whose second evolving stream sits outside those slots is therefore
+  rejected rather than cached -- that is what `LTX2PatchFunctor` exists for, and what the plain
+  wrapper would freeze instead.
+
+  A slot the upstream call passes by keyword lands on the right parameter only when that parameter
+  is also the block's positional one at the same index, since the wrapper re-calls positionally.
+  LTX-2 passes everything by keyword, which is why its functor rewrites the call. The same holds
+  for a positional call that hands the stream over at another index: the wrapper binds its first
+  slot to whatever the upstream call put first.
+
+  :param calls: Probe calls of the stack, in container order.
+  :param discovered: Argument names that evolve from one block's output into the next block's input.
+  :returns: One message per stream the wrapper can not thread.
+  """
+
+  first = calls[0]
+  positional = first.positional_names
+  keyword = set(first.tensor_kwargs) | set(first.scalar_kwargs) | set(first.object_kwargs)
+  has_encoder = ENCODER_STATES_KEY in _tensor_inputs(first)
+  threads_encoder = has_encoder and len(first.outputs) == 2
+  # A single-output stack whose encoder slot would land on another parameter is inferred as
+  # `Pattern_3`, which binds no encoder slot at all, so there is nothing to check there.
+  binds_encoder_slot = has_encoder and (threads_encoder or _encoder_slot_binds(first))
+
+  messages = []
+  # Without a readable signature there is nothing to check the slots against; the argument-level
+  # checks still run.
+  if positional:
+    if positional[0] != HIDDEN_STATES_KEY:
+      messages.append(f"'{HIDDEN_STATES_KEY}' is not the block's first positional parameter "
+                      f"({positional}), which is where the wrapper binds the hidden slot")
+    if binds_encoder_slot:
+      if len(positional) < 2 and not first.has_var_args:
+        messages.append(f"the wrapper binds an encoder slot but the block takes only {positional} "
+                        "positionally and has no `*args`, so its second argument does not exist")
+      elif (len(positional) > 1 and ENCODER_STATES_KEY in keyword
+            and positional[1] != ENCODER_STATES_KEY):
+        messages.append(f"'{ENCODER_STATES_KEY}' is passed by keyword while the wrapper calls the "
+                        f"block positionally, so it would land on '{positional[1]}'")
+
+  # The wrapper threads whatever sits in its two slots, which for a positional call is the
+  # parameter at that index and for a keyword call is the name the wrapper itself binds.
+  threaded = {positional[0] if positional else HIDDEN_STATES_KEY}
+  if threads_encoder:
+    threaded.add(positional[1] if len(positional) > 1 else ENCODER_STATES_KEY)
+  for name in sorted(discovered - threaded):
+    messages.append(f"'{name}' evolves from block to block but the wrapper only threads "
+                    f"{sorted(threaded)}, so every block would receive the first block's value")
+  return messages
 
 
 def _infer_hidden_output_index(
@@ -161,28 +845,48 @@ def _infer_hidden_output_index(
 ) -> int:
   """Decide which of a block's two tensor outputs carries the hidden states.
 
-  Two independent signals are tried in order. The first is the tensor identity chain inside the
-  stack: whatever the next block receives as `hidden_states` is the hidden output. The second is
-  shape matching against the block's own `hidden_states` input, which covers single-block stacks
-  and stacks whose id chain is broken by a `torch.cat` between stacks. When neither is
-  conclusive the pattern is ambiguous and must not be guessed.
+  The tensor identity chain inside the stack is the signal: whatever the next block receives as
+  `hidden_states` is the hidden output. A single-block stack has no next block, so shape matching
+  against the block's own `hidden_states` input decides there. In a multi-block stack a broken
+  chain means the loop body reshapes or combines the stream between two blocks, which a
+  cached-blocks wrapper cannot reproduce, so it is rejected rather than guessed. When neither
+  signal is conclusive the pattern is ambiguous and must not be guessed either.
 
   :param calls: Probe calls of the stack, in container order.
   :param stack_name: Stack name, used in error messages.
   :returns: Index of the hidden-states output.
   """
 
-  for current, following in zip(calls, calls[1:]):
+  broken = []
+  hidden_index = None
+  for index, (current, following) in enumerate(zip(calls, calls[1:])):
     next_hidden_id = _hidden_states_id(following)
     if next_hidden_id is None:
+      broken.append(f"block {index + 1} receives no '{HIDDEN_STATES_KEY}'")
       continue
     matching = [
-      index for index, output_id in enumerate(current.outputs) if output_id == next_hidden_id
+      position for position, output_id in enumerate(current.outputs) if output_id == next_hidden_id
     ]
     # The same tensor object in both slots carries no ordering information: a block that returns
     # `encoder_hidden_states = hidden_states` would otherwise be read as "hidden first".
     if len(matching) == 1:
-      return matching[0]
+      if hidden_index is None:
+        hidden_index = matching[0]
+      continue
+    broken.append(f"block {index + 1} does not receive what block {index} returned")
+
+  # Every pair is judged before anything is returned: a loop that rewrites the stream between two
+  # blocks loses that operation once collapsed, even when the rest of the chain is intact.
+  if broken and len(calls) > 1:
+    raise ValueError(
+      f"Stack '{stack_name}' cannot be cached: the loop body transforms '{HIDDEN_STATES_KEY}' "
+      f"between blocks ({'; '.join(broken)}). The wrapper replaces the block list with a single "
+      "element, so the loop body runs exactly once and that per-layer operation would happen "
+      "once instead of once per block. Register a PatchFunctor that moves it into the block "
+      "forward, exclude the stack with `exclude_blocks_names`, or set the block adapter manually.")
+
+  if hidden_index is not None:
+    return hidden_index
 
   first = calls[0]
   input_hidden_id = _hidden_states_id(first)
@@ -233,7 +937,11 @@ def _infer_pattern(calls: List[ProbeCall], stack_name: str) -> ForwardPattern:
       raise ValueError(f"Stack '{stack_name}' returned a sequence with one tensor output "
                        f"({first.output_kinds}), which the cached-blocks wrapper can not unpack. "
                        "Use a PatchFunctor or set the block adapter manually.")
-    if has_encoder:
+    # A single-output block feeds nothing back, so the wrapper only has to thread the hidden states.
+    # `Pattern_2` additionally hands the block an encoder slot, which is only correct when that slot
+    # lands on the block's encoder parameter; `StableAudioDiTBlock` takes `attention_mask` second and
+    # passes its encoder by keyword, so it is a `Pattern_3` stack.
+    if has_encoder and _encoder_slot_binds(first):
       return ForwardPattern.Pattern_2
     return ForwardPattern.Pattern_3
 
@@ -778,11 +1486,18 @@ class AutoBlockAdapter(BlockAdapter):
     blocks_name: List[str] = []
     patterns: List[ForwardPattern] = []
     skipped: List[str] = []
+    branch_names: set = set()
     for stack in selected:
       calls = _calls_for_stack(probe, stack)
       if calls is None:
         skipped.append(stack.name)
         continue
+      # A loop body that carries per-layer state would be dropped by the wrapper, so it is
+      # rejected here rather than cached into a silently wrong result. The probe checks what the
+      # blocks receive and return; the source check covers the Python around the call, which
+      # leaves no trace in the observed calls.
+      _check_loop_body_invariants(calls, stack.name)
+      branch_names |= _check_loop_body_source(transformer, stack.name)
       pattern = _infer_pattern(calls, stack.name)
       logger.info(f"Auto selected stack '{stack.name}': {stack.blocks[0].__class__.__name__} "
                   f"x{len(stack.blocks)}, pattern {pattern}, "
@@ -800,7 +1515,135 @@ class AutoBlockAdapter(BlockAdapter):
         "order. Pass `probe_inputs`/`probe_fn` that exercise them, add them to "
         "`exclude_blocks_names` to leave them uncached, or set the block adapter manually.")
 
+    # Installed only once the adapter is known to be usable: a hook left behind by a failed probe
+    # would refuse every later forward of a transformer that is not cached at all.
+    spec = self._resolve_probe_guard(transformer, probe_inputs, branch_names)
+    self._remember_probe_guard(transformer, spec)
+    if spec is not None:
+      self._install_probe_guard(transformer, spec[0], spec[1])
+
     return blocks, blocks_name, patterns
+
+  def _resolve_probe_guard(
+    self,
+    transformer: torch.nn.Module,
+    probe_inputs: Dict[str, Any],
+    read_names: Set[str],
+  ) -> Optional[Tuple[List[str], List[str]]]:
+    """Decide which parameters a guard has to watch, while the forward is still the original one.
+
+    The probe runs once, so a per-layer value the loop derives from an argument it left at its
+    default -- SD3's `is_skip = index_block in skip_layers`, FLUX.2's `kv_attn_kwargs['kv_cache']`,
+    Qwen-Image-2.1's `layer_cache`, LTX-2's STG mask -- leaves no trace at install time and would
+    be frozen at the first block's value once the wrapper collapses the loop. Watching those names
+    and refusing the forward that switches one on turns a silently wrong image into a message that
+    names the argument.
+
+    An argument counts as switched on only when it actually carries something: an empty container,
+    `False` and `None` leave the branch off, so a pipeline that hands `joint_attention_kwargs={}` to
+    every forward is not refused.
+
+    The names are settled here, not at install time: the cache replaces `transformer.forward`, and
+    re-deriving them afterwards would read the wrapper instead of the model.
+
+    :param transformer: Transformer the guard belongs to.
+    :param probe_inputs: Inputs the probe ran with.
+    :param read_names: Names the block loops read per layer.
+    :returns: `(watched, positional)`, or `None` when no guard is warranted.
+    """
+
+    # A PatchFunctor has already moved the per-layer work into the block, so the loop this guard
+    # would watch no longer runs as written; refusing a forward on its behalf would undo the functor.
+    if getattr(transformer, "_is_patched", False) or not read_names:
+      return None
+    try:
+      signature = inspect.signature(transformer.forward)
+    except (TypeError, ValueError):
+      return None
+
+    positional = [
+      name for name, param in signature.parameters.items()
+      if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
+    ]
+    # A loop may read a local the forward built from a parameter, as Cosmos does with
+    # `controlnet_block_index_map`; one level of aliasing is what makes the parameter watchable.
+    aliases = _parameter_aliases(transformer)
+    watched = []
+    for read_name in sorted(read_names):
+      # A read name that is already a parameter is watched as itself; only a local is aliased.
+      name = (read_name if read_name in signature.parameters else aliases.get(read_name, read_name))
+      param = signature.parameters.get(name)
+      # A variadic parameter absorbs whatever the caller passes, so it can not be judged by name.
+      if param is None or param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+        continue
+      probe_value = probe_inputs.get(name,
+                                     param.default if param.default is not param.empty else None)
+      if not _switched_on(probe_value) and name not in watched:
+        watched.append(name)
+    if not watched:
+      return None
+    return watched, positional
+
+  def _install_probe_guard(
+    self,
+    transformer: torch.nn.Module,
+    watched: List[str],
+    positional: List[str],
+  ) -> None:
+    """Register the hook that refuses a forward switching one of `watched` on.
+
+    :param transformer: Transformer the guard is installed on.
+    :param watched: Parameter names the probe left off, settled by `_resolve_probe_guard`.
+    :param positional: Positional parameter names of the original forward, in order.
+    """
+
+    def _pre_hook(module: torch.nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
+      bound = dict(zip(positional, args))
+      bound.update(kwargs)
+      for name in watched:
+        if name in bound and _switched_on(bound[name]):
+          raise RuntimeError(
+            f"AutoBlockAdapter probed {transformer.__class__.__name__} without '{name}', but this "
+            "forward switches it on. A block loop derives per-layer values from it, so caching "
+            "would hand every block the first block's value. Pass `probe_inputs` that exercise it, "
+            "or set the block adapter manually.")
+
+    for handle in getattr(transformer, "_cache_dit_probe_guards", []):
+      handle.remove()
+    handle = transformer.register_forward_pre_hook(_pre_hook, with_kwargs=True)
+    # Kept on the transformer, so releasing the cache hooks can take the guard with them.
+    transformer._cache_dit_probe_guards = [handle]
+    logger.info(f"Probe guard installed on {transformer.__class__.__name__} for {watched}.")
+
+  def _remember_probe_guard(
+    self,
+    transformer: torch.nn.Module,
+    spec: Optional[Tuple[List[str], List[str]]],
+  ) -> None:
+    """Keep what a guard watches, so a released cache can install it again.
+
+    :param transformer: Transformer the guard belongs to.
+    :param spec: `(watched, positional)` from `_resolve_probe_guard`, or `None`.
+    """
+
+    specs = getattr(self, "_probe_guard_specs", None)
+    if specs is None:
+      specs = self._probe_guard_specs = []
+    specs[:] = [entry for entry in specs if entry[0] is not transformer]
+    if spec is not None:
+      specs.append((transformer, spec[0], spec[1]))
+
+  def reinstall_probe_guards(self) -> None:
+    """Install the guards again after the cache hooks released them.
+
+    Releasing the cache takes the guard with it, because the loop runs every layer again; enabling
+    the cache on the same adapter must bring it back, or a per-layer switch the probe never saw
+    would freeze silently. The names were settled while the forward was still the model's own, so
+    replaying them does not depend on what the cache wrapper replaced it with.
+    """
+
+    for transformer, watched, positional in list(getattr(self, "_probe_guard_specs", [])):
+      self._install_probe_guard(transformer, watched, positional)
 
   def _select_stacks(self, stacks: List[BlockStack], rejected: Dict[str, str]) -> List[BlockStack]:
     """Choose which discovered stacks to cache.
