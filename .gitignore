@@ -172,6 +172,7 @@ init_env.sh
 *.tsv
 *.json
 !comfyui/examples/*.json
+!.github/scripts/pr-review/*.json
 *.npy
 *.npz
 *.ckpt
