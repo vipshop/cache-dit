@@ -128,6 +128,7 @@ class _DistributedRMSNorm(nn.Module):
 
     input_dtype = hidden_states.dtype
     variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
+    # TODO(tp-sp): replace ReduceOp.AVG with SUM + div(world_size) for Ascend HCCL / Gloo TP.
     dist.all_reduce(variance, op=dist.ReduceOp.AVG, group=self.tp_mesh.get_group())
     hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
     if self.weight is None:

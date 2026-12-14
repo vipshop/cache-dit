@@ -46,9 +46,11 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
     isinstance(_get_named_submodule(module, name), TensorParallelLinear)
     for name in context.candidate_layer_names)
   if has_tp_candidate and precision not in ("fp8", "w8a8"):
+    # TODO(tp-sp): support TP-sharded quantization for non-W8A8 SVDQ formats (W4A8/W6A6/W1-3A4).
     raise NotImplementedError(
       f"SVDQ-{precision.upper()} quantization does not support tensor-parallel layers.")
   if has_tp_candidate and quantize_config.serialize_to is not None:
+    # TODO(tp-sp): support TP checkpoint gather/slice serialization for SVDQ-W8A8.
     raise NotImplementedError(
       f"SVDQ-{precision.upper()} checkpoint serialization does not support TP layers.")
   kwargs = context.svdq_kwargs

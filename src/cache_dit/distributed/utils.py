@@ -142,6 +142,7 @@ class _DistributedRMSNorm(torch.nn.Module):
         f"Expected the local feature width to match the sharded weight "
         f"({hidden_states.shape[-1]} vs {self.weight.shape[0]}).")
     variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
+    # TODO(tp-sp): replace ReduceOp.AVG with SUM + div(world_size) for Ascend HCCL / Gloo TP.
     torch.distributed.all_reduce(
       variance,
       op=torch.distributed.ReduceOp.AVG,

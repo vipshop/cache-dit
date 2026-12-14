@@ -202,6 +202,7 @@ class DiTTransformerWorker:
       )
     if defer_tp_placement:
       self.transformer = self.transformer.to(self.device)
+    # TODO(tp-sp): defer DiTTransformerWorker compile when _svdq_pending_quantization is active.
     self.transformer = _maybe_compile_transformer(self.transformer, self.parallelism_config)
     return self.device_info()
 

@@ -300,6 +300,7 @@ def apply_tp_plan(
   recorded = plan.get("classes") or {}
   for name, module in transformer.named_modules():
     expected = recorded.get(name)
+    # TODO(tp-sp): support baked TP checkpoint replay for planners that replace module classes.
     if expected is not None and expected != type(module).__name__:
       raise ValueError(
         f"TP checkpoint was built with {expected} at {name!r}, but loading rebuilt "

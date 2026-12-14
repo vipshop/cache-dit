@@ -91,6 +91,7 @@ def _patch_gelu_projection(module: nn.Module) -> int:
     for child in parent.children():
       if isinstance(child, nn.GELU):
         gelu = child
+      # TODO(tp-sp): support TensorParallelLinear pairs in single-stream FP8 fused gelu_proj pass.
       if isinstance(child, QW8A8Linear):
         layers.append(child)
     if gelu is None or len(layers) < 2 or hasattr(gelu, "_fp8_original_forward"):

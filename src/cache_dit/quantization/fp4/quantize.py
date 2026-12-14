@@ -59,6 +59,7 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
                    module.__class__.__name__)
     return module
 
+  # TODO(tp-sp): support TP-sharded native NVFP4 layers in fp4_fused_mlp passes.
   if quantize_config.fp4_fused_mlp and any(
       isinstance(submod, TensorParallelLinear) for submod in module.modules()):
     raise ValueError("fp4_fused_mlp=True is not supported with TP-sharded native NVFP4 layers: "

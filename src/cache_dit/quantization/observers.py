@@ -201,6 +201,7 @@ class QuantizeObserver:
       return {}
     from ..distributed.tp.layers import TensorParallelLinear
 
+    # TODO(tp-sp): support per-rank QuantizeObserver on TensorParallelLinear layers.
     if any(isinstance(module, TensorParallelLinear) for module in model.modules()):
       raise NotImplementedError(
         "QuantizeObserver is not supported with TensorParallelLinear layers.")

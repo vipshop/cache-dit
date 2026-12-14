@@ -117,6 +117,7 @@ class DistributedRMSNorm(nn.Module):
     if self.elementwise_affine:
       assert x.shape[-1] == self.weight.shape[0]
     mean_square = torch.mean(x * x, dim=-1, keepdim=True)
+    # TODO(tp-sp): replace ReduceOp.AVG with SUM + div(world_size) for Ascend HCCL / Gloo TP.
     torch.distributed.all_reduce(
       mean_square,
       op=torch.distributed.ReduceOp.AVG,
