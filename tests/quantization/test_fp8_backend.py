@@ -11,9 +11,9 @@ from cache_dit.quantization import quantize
 from cache_dit.quantization.backend import QuantizeBackend
 
 requires_native_fp8 = pytest.mark.skipif(
-  not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0)
+  not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0)
   or not cuda_ext_is_available(),
-  reason="cache-dit native FP8 requires sm100 or newer and the compiled extension",
+  reason="cache-dit native FP8 requires sm120 and the compiled extension",
 )
 
 
@@ -402,3 +402,18 @@ def test_native_fp8_dequantize_restore_and_fused_pass_tp(tmp_path, monkeypatch, 
                                   LinearShardSpec(mode="rowwise"),
                                   ActivationLayout("shard_last", "replicate"))
     assert apply_fused_mlp_passes(ff) == {"gelu_mlp": expected, "gelu_proj": 0, "swiglu": 0}
+
+
+@pytest.mark.parametrize("capability", [(8, 9), (10, 0), (12, 1)])
+def test_native_fp8_rejects_non_sm120_architectures(
+  monkeypatch: pytest.MonkeyPatch,
+  capability: tuple[int, int],
+) -> None:
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kw: capability)
+  model = nn.Linear(128, 128, dtype=torch.bfloat16)
+  with pytest.raises(RuntimeError, match="require sm120.*backend=torchao"):
+    quantize(
+      model,
+      QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False),
+    )

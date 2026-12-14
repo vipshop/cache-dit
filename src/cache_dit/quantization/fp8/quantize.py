@@ -85,8 +85,9 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   if not torch.cuda.is_available():
     raise RuntimeError("cache-dit FP8 quantization requires CUDA.")
   capability = torch.cuda.get_device_capability()
-  if capability < (10, 0):
-    raise RuntimeError(f"cache-dit FP8 kernels require sm100 or newer, got sm{capability[0]}"
+  # TODO(tp-sp): add SM100/SM121 CUTLASS FP8 mainloops to enable native FP8 TP-SP/overlap there.
+  if capability != (12, 0):
+    raise RuntimeError(f"cache-dit FP8 kernels require sm120, got sm{capability[0]}"
                        f"{capability[1]}. Use --quantize-config backend=torchao on this device.")
 
   from ...utils import check_quantized
