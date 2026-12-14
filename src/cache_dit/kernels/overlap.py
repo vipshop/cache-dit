@@ -1219,7 +1219,9 @@ def _resolve_rs_local_m(total_rows: int, batch_size: int, plan: int, local_m: in
   m_seq = total_rows // batch_size
   m0 = (m_seq + 1) // 2
   m1 = m_seq - m0
-  rank = _plan_ranks.get(plan)
+  # dynamic=True turns a free plan id into a non-hashable SymInt; skip lookup when local_m is
+  # explicit and specialize the handle only when rank is needed to infer local_m.
+  rank = _plan_ranks.get(int(plan)) if (isinstance(plan, int) or local_m < 0) else None
   if rank is not None:
     expected = m0 if rank == 0 else m1
     torch._check(local_m < 0 or local_m == expected)

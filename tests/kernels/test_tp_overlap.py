@@ -13,10 +13,14 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
+from torch._dynamo.source import ConstantSource
+from torch._inductor import config as inductor_config
+from torch._inductor import cudagraph_trees
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.distributed import _symmetric_memory as symm
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor.parallel import ParallelStyle, RowwiseParallel
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import cache_dit
 from cache_dit.distributed import dispatch as dist_dispatch
@@ -489,6 +493,17 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
     overlap_mod._resolve_rs_local_m(5, 1, plan_id, 2)
   with pytest.raises(RuntimeError, match="Unknown tp_overlap plan id"):
     overlap_mod._resolve_rs_local_m(5, 1, 999999, -1)
+  shape_env = ShapeEnv(duck_shape=False)
+  sym = lambda v, k: shape_env.create_symintnode(
+    shape_env.create_symbol(v, source=ConstantSource(k)), hint=v)
+  sym_m, sym_plan, sym_lm = sym(65, "m"), sym(plan_id, "plan"), sym(33, "lm")
+  plan_sym = sym_plan.node.expr
+  assert overlap_mod._resolve_rs_local_m(sym_m, 1, sym_plan, sym_lm) == sym_lm
+  assert plan_sym not in shape_env.replacements
+  assert int(overlap_mod._resolve_rs_local_m(sym_m, 1, sym_plan, -1)) == 33
+  assert shape_env.replacements[plan_sym] == plan_id
+  with pytest.raises(RuntimeError, match="Unknown tp_overlap plan id"):
+    overlap_mod._resolve_rs_local_m(sym_m, 1, sym(999999, "bad"), -1)
   overlap_mod._plans[plan_id]._pinned_keys.add((64, 1))
   events.clear()
   monkeypatch.setattr(torch._dynamo, "reset", lambda: events.append("dynamo_reset"))
@@ -707,6 +722,18 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
           g_rs.replay()
           assert torch.equal(cap_rs.view(torch.int16), want.view(torch.int16))
         del g_rs
+        x_flat = x_bf16.reshape(m, k_pad)
+        for lm in (local_m, -1):
+          for fn, call_args in (
+            (lambda a, lm=lm: overlap_bf16_gemm_reducescatter(a, w_bf16, p_rs_bf16, 1, lm),
+             (x_flat, )),
+            (lambda a, pid, lm: overlap_bf16_gemm_reducescatter(a, w_bf16, pid, 1, lm),
+             (x_flat, p_rs_bf16, lm)),
+          ):
+            torch.testing.assert_close(torch.compile(fn, fullgraph=True, dynamic=True)(*call_args),
+                                       out_bf16,
+                                       rtol=2e-2,
+                                       atol=6.5e-2)
 
       for mode, plan_id in (("per_row", p_rs_row), ("per_block", p_rs_blk)):
         qx, sx = fp8_quantize_torch(x_bf16.reshape(-1, k_pad), mode=mode, is_weight=False)
@@ -716,6 +743,18 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
         out = overlap_fp8_scaled_gemm_reducescatter(qx, qw, sx, sw, plan_id, batch_size, local_m)
         assert torch.equal(out.view(torch.int16),
                            _split_seq_chunk(ref_fp8, rank, 2).reshape(-1, n_pad).view(torch.int16))
+        if m == 4273 and batch_size == 1 and mode == "per_row":
+          for lm in (local_m, -1):
+            for fn, call_args in (
+              (lambda a, s, lm=lm: overlap_fp8_scaled_gemm_reducescatter(
+                a, qw, s, sw, plan_id, 1, lm), (qx, sx)),
+              (lambda a, s, pid, lm: overlap_fp8_scaled_gemm_reducescatter(
+                a, qw, s, sw, pid, 1, lm), (qx, sx, plan_id, lm)),
+            ):
+              assert torch.equal(
+                torch.compile(fn, fullgraph=True, dynamic=True)(*call_args).view(torch.int16),
+                out.view(torch.int16))
+          torch._dynamo.reset()
 
     # Protocol B (0-SM CE-DMA AllGather): odd and B=2 across BF16 / per_row / per_block.
     for batch_size, m in ((1, 4273), (2, 4273)):
@@ -894,6 +933,71 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
     assert torch.equal(out_ovl.view(torch.int16), ref_sync.view(torch.int16))
     rt.set_active_geometry(1, 1)
     assert torch.equal(ff(x_m1).view(torch.int16), ref_m1.view(torch.int16))
+
+    # Python API 4-block 2D-SP single CUDA Graph capture (set_compile_configs + explicit options).
+    rt.set_active_geometry(1, 257)
+
+    def _run_4blocks(x: torch.Tensor) -> torch.Tensor:
+      for _ in range(4):
+        x = x + ff(x)
+      return x
+
+    ref_fn = torch.compile(_run_4blocks,
+                           fullgraph=True,
+                           options={
+                             "triton.cudagraphs": False,
+                             "deterministic": True
+                           })
+    refs = {s: ref_fn(x_local * s).clone() for s in (1.0, 1.25, 0.75)}
+    has_gp = hasattr(inductor_config, "graph_partition")
+    orig_plan_for = overlap_mod._DynamicScaledPlan._plan_for
+    restore = {
+      "triton.cudagraphs": False,
+      "coordinate_descent_tuning": False,
+      "coordinate_descent_check_all_directions": False,
+      **({
+        "graph_partition": True
+      } if has_gp else {}),
+    }
+    for use_set_configs in (True, False):
+      torch._dynamo.reset()
+      for pid in sessions[0]._plan_ids:
+        overlap_mod._plans[pid]._cache.clear()
+        overlap_mod._plans[pid]._pinned_keys.clear()
+      with inductor_config.patch(restore):
+        opts = None
+        if use_set_configs:
+          cache_dit.set_compile_configs(cuda_graphs=True, tp_overlap=True)
+          inductor_config.coordinate_descent_tuning = False
+          inductor_config.coordinate_descent_check_all_directions = False
+        else:
+          opts = {
+            "triton.cudagraphs": True,
+            "deterministic": True,
+            **({
+              "graph_partition": False
+            } if has_gp else {}),
+          }
+        compiled = torch.compile(_run_4blocks, fullgraph=True, options=opts)
+        with patch.object(overlap_mod._DynamicScaledPlan,
+                          "_plan_for",
+                          autospec=True,
+                          side_effect=orig_plan_for) as plan_spy:
+          assert torch.equal(
+            compiled(x_local * 1.0).clone().view(torch.int16), refs[1.0].view(torch.int16))
+          assert plan_spy.call_count > 0
+          assert torch.equal(
+            compiled(x_local * 1.25).clone().view(torch.int16), refs[1.25].view(torch.int16))
+          assert any(overlap_mod._plans[pid]._pinned_keys for pid in sessions[0]._plan_ids)
+          plan_spy.reset_mock()
+          assert torch.equal(
+            compiled(x_local * 0.75).clone().view(torch.int16), refs[0.75].view(torch.int16))
+          assert plan_spy.call_count == 0
+        roots = [
+          r for rs in cudagraph_trees.get_container(rank).tree_manager.roots.values() for r in rs
+        ]
+        assert len(roots) == 1 and not any(roots[0].children.values())
+    torch._dynamo.reset()
   finally:
     release_tp_overlap(ff)
     assert len(sessions) == 1
