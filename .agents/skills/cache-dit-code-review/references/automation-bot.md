@@ -113,6 +113,8 @@ codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
 6. 同一并发组只保留 1 running + 1 pending，第三次触发会替换排队中的那次。
 7. `issue_comment` 类 workflow 只在**默认分支**版本生效：先合 main 才能触发，PR 内改 workflow 不会被自己触发。
 8. checkout 大仓库时 `git` 协议可能只有几十 KB/s（实测 `ghfast`：tarball 2.7 MB/s，git 协议约 80 KB/s），全量工作树会卡十几分钟。用 `filter: blob:none` + `sparse-checkout` 只取 `.github/scripts` 与 `.agents/skills`，实测 3 秒、480 KB；runner 侧 clone 也加 `--filter=blob:none`。
+9. base 仓库首次 clone 仍是几百 MB 级（`blob:none` 只省 blob，commit/tree 图本身很大）。若 runner 与开发机同机，把 `PR_REVIEW_MIRROR_REPO` 指向已有的完整仓库，脚本会用 `git clone --shared` 硬链接对象，秒级完成；否则首次会跑十几分钟。
+10. 单次 review 会留下几十 GB（env clone、head/base 树、构建产物），必须自动回收：job 收尾删 `head/`、`base/`、`outputs/` 与临时 env；开跑前回收 3 天前的旧目录与 `cache-dit-pr-*`；磁盘低于阈值时清空全部 review 目录与 base clone。只保留日志与 review body。
 
 ## 10. 上线顺序
 
