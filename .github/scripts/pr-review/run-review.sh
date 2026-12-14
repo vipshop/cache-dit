@@ -94,10 +94,10 @@ preflight() {
   fi
 
   if [ -n "$MIRROR_REPO" ]; then
-    if [ -d "${MIRROR_REPO}/.git" ]; then
+    if git -C "$MIRROR_REPO" rev-parse --git-dir > /dev/null 2>&1; then
       say "mirror repo: ${MIRROR_REPO}"
     else
-      say "MIRROR_REPO is not a git repo: ${MIRROR_REPO}; falling back to a network clone"
+      say "MIRROR_REPO is not a git repository: ${MIRROR_REPO}; falling back to a network clone"
     fi
   fi
 
@@ -125,9 +125,12 @@ link_skills() {
 sync_base_repo() {
   mkdir -p "$REVIEW_WS"
   if [ ! -d "${BASE_REPO}/.git" ]; then
-    if [ -n "$MIRROR_REPO" ] && [ -d "${MIRROR_REPO}/.git" ]; then
-      # A local mirror already holds every object, so share them instead of
-      # downloading a few hundred MB over git smart HTTP.
+    if [ -n "$MIRROR_REPO" ] && git -C "$MIRROR_REPO" rev-parse --git-dir > /dev/null 2>&1; then
+      # A local mirror already holds almost every object; refresh its main/dev then
+      # share the object store instead of downloading the history again.
+      say "refreshing local mirror ${MIRROR_REPO}"
+      git -C "$MIRROR_REPO" fetch --quiet --prune origin > /dev/null 2>&1 \
+        || say "mirror refresh failed; using its current state"
       say "cloning from local mirror ${MIRROR_REPO}"
       git clone --quiet --shared "$MIRROR_REPO" "$BASE_REPO"
       git -C "$BASE_REPO" remote set-url origin "https://github.com/${REPOSITORY}.git"

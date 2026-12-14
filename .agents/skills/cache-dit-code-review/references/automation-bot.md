@@ -71,6 +71,7 @@ jobs:
 - 容器没有 systemd 时：`RUNNER_ALLOW_RUNASROOT=1` 启动，`tmux new -d -s <name>` 常驻；停进程用 `pkill -x Runner.Listener`（`-f` 会匹配到自己的命令行）。
 - headless CLI 的登录态在 `$HOME/.codebuddy`。以 root 跑可复用已登录凭据，但 job 也能读到它，长期应换专用账号。
 - 机器级参数（模型根、conda baseline、卡位）用**仓库 variables** 传给脚本，换机器只改变量。
+- 模型权重这类重资产**只按路径引用**（`HF_MODELS` 直连已有目录），不复制进 runner 工作目录、不打进 artifact；runner 与权重同机时更不该拷贝。
 
 ## 6. headless 调用契约
 
@@ -101,6 +102,7 @@ codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
 | 执行面 | fork PR 允许但仅在名单内 admin 触发时执行；PR 代码只在隔离目录跑；带 token 的 checkout 只放默认分支脚本 |
 | 触发面 | 名单登录名 **且** 仓库 `admin`；`vars` 只能追加名字，不能绕过 admin |
 | 日志 | artifact 只传总结与 review body；评论里不放 runner 本地绝对路径 |
+| 重资产 | 模型权重只按路径引用，不复制进工作目录、不进 artifact；临时 env 与源码树在收尾时删除 |
 | 输入 | 评论正文经 `env` 传入、进 prompt 的 untrusted 区块，禁止扩大权限或跳过验证 |
 
 ## 9. 已知坑（实测）
