@@ -376,7 +376,7 @@ finalize() {
     local tail_text=""
     [ -f "${WORK}/logs/tail.txt" ] && tail_text="$(head -20 "${WORK}/logs/tail.txt")"
     local body
-    body="$(printf '%s\nReview for head `%s` did not finish.\n\nRun: %s/%s/actions/runs/%s\nLogs stay on the runner machine; only the summary is uploaded as an artifact.\n\n```\n%s\n```\n' \
+    body="$(printf '%s\nReview for head `%s` did not finish.\n\nRun: %s/%s/actions/runs/%s\nLogs stay on the runner machine; the summary is printed in the job log.\n\n```\n%s\n```\n' \
       "$INCOMPLETE_MARKER" "${HEAD_SHA:-unknown}" "$GITHUB_SERVER_URL" "$REPOSITORY" "${GITHUB_RUN_ID:-unknown}" "$tail_text")"
     printf '%s' "$body" | redact > "${RUNNER_TEMP:-/tmp}/incomplete-${PR}.md" || true
     gh api -X POST "repos/${REPOSITORY}/issues/${PR}/comments" \
@@ -387,6 +387,17 @@ finalize() {
   if command -v conda > /dev/null 2>&1 && conda env list | awk '{print $1}' | grep -qx "$env_name"; then
     say "removing temporary env ${env_name}"
     conda env remove -y -n "$env_name" > /dev/null 2>&1 || say "failed to remove ${env_name}"
+  fi
+
+  if [ -f "${WORK}/job-status.md" ]; then
+    echo "::group::job status"
+    cat "${WORK}/job-status.md"
+    echo "::endgroup::"
+  fi
+  if [ -f "${WORK}/agent-summary.md" ]; then
+    echo "::group::agent summary"
+    head -200 "${WORK}/agent-summary.md" | redact
+    echo "::endgroup::"
   fi
 
   cleanup_workdir
