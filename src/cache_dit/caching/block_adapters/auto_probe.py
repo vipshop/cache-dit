@@ -47,19 +47,22 @@ def fork_rng_for(
   :returns: A `torch.random.fork_rng` context manager.
   """
 
-  # Pass the active accelerator type explicitly so non-CUDA backends (e.g. Ascend NPU) do not fall
-  # back to `device_type="cuda"` on PyTorch releases where `fork_rng` defaults to CUDA.
-  accelerator = torch.accelerator.current_accelerator()
-  device_type = accelerator.type if accelerator is not None else "cuda"
   if devices is not None:
-    target_devices = sorted(set(devices))
-  elif all_devices:
-    target_devices = _accelerator_devices()
+    # The indices have to be read in the accelerator's own device type: passing them as CUDA on an
+    # Ascend NPU would raise a misleading "Torch not compiled with CUDA enabled" from inside the
+    # probe. Without an accelerator the type is left to `fork_rng`, which infers it.
+    accelerator = torch.accelerator.current_accelerator()
+    device_type = accelerator.type if accelerator is not None else None
+    return torch.random.fork_rng(devices=sorted(set(devices)), device_type=device_type)
+  if all_devices:
+    devices = _accelerator_devices()
   else:
-    target_devices = sorted(
+    accelerator = torch.accelerator.current_accelerator()
+    acc_type = accelerator.type if accelerator is not None else "cuda"
+    devices = sorted(
       {param.device.index
-       for param in module.parameters() if param.device.type == device_type})
-  return torch.random.fork_rng(devices=target_devices, device_type=device_type)
+       for param in module.parameters() if param.device.type == acc_type})
+  return torch.random.fork_rng(devices=devices)
 
 
 def _probe_devices(
