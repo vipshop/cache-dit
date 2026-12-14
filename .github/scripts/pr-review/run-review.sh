@@ -9,7 +9,7 @@
 set -euo pipefail
 
 : "${REPOSITORY:?REPOSITORY is required}"
-: "${TRUSTED_ROOT:?TRUSTED_ROOT is required}"
+TRUSTED_ROOT="${TRUSTED_ROOT:-${GITHUB_WORKSPACE:-$(pwd)}}"
 : "${GH_TOKEN:?GH_TOKEN is required}"
 
 MODE="${1:-run}"
@@ -71,7 +71,7 @@ preflight() {
   [ -f "${SCRIPT_DIR}/agents.json" ] || fail "missing reviewer agent definition"
 
   if [ -d "$HOME/.codebuddy" ]; then
-    say "codebuddy home found: $HOME/.codebuddy"
+    say "codebuddy home found"
   else
     fail "codebuddy is not logged in on this runner; run 'codebuddy' then '/login' once"
   fi
@@ -95,14 +95,14 @@ preflight() {
 
   if [ -n "$MIRROR_REPO" ]; then
     if git -C "$MIRROR_REPO" rev-parse --git-dir > /dev/null 2>&1; then
-      say "mirror repo: ${MIRROR_REPO}"
+      say "local mirror: available"
     else
-      say "MIRROR_REPO is not a git repository: ${MIRROR_REPO}; falling back to a network clone"
+      say "MIRROR_REPO is not a git repository; falling back to a network clone"
     fi
   fi
 
   if [ -n "$HF_MODELS" ]; then
-    [ -d "$HF_MODELS" ] || say "HF_MODELS=$HF_MODELS is not a directory"
+    [ -d "$HF_MODELS" ] || say "HF_MODELS is not a directory"
   else
     say "HF_MODELS is unset; real-model validation will be reported as not covered"
   fi
@@ -128,14 +128,14 @@ sync_base_repo() {
     if [ -n "$MIRROR_REPO" ] && git -C "$MIRROR_REPO" rev-parse --git-dir > /dev/null 2>&1; then
       # A local mirror already holds almost every object; refresh its main/dev then
       # share the object store instead of downloading the history again.
-      say "refreshing local mirror ${MIRROR_REPO}"
+      say "refreshing the local mirror"
       git -C "$MIRROR_REPO" fetch --quiet --prune origin > /dev/null 2>&1 \
         || say "mirror refresh failed; using its current state"
-      say "cloning from local mirror ${MIRROR_REPO}"
+      say "cloning from the local mirror"
       git clone --quiet --shared "$MIRROR_REPO" "$BASE_REPO"
       git -C "$BASE_REPO" remote set-url origin "https://github.com/${REPOSITORY}.git"
     else
-      say "cloning ${REPOSITORY} into ${BASE_REPO}"
+      say "cloning ${REPOSITORY} from the network"
       git clone --quiet --filter=blob:none "https://github.com/${REPOSITORY}.git" "$BASE_REPO"
     fi
   else
@@ -158,7 +158,7 @@ reap_stale() {
       continue
     fi
     if [ -n "$(find "$dir" -maxdepth 0 -mtime +3 2> /dev/null)" ]; then
-      say "reaping stale workspace ${dir}"
+      say "reaping a stale review workspace"
       rm -rf "$dir"
     fi
   done
@@ -168,8 +168,8 @@ reap_stale() {
       env_dir="${CONDA_BASE}/envs/${env_name}"
       [ -d "$env_dir" ] || continue
       if [ -n "$(find "$env_dir" -maxdepth 0 -mtime "$day_old" 2> /dev/null)" ]; then
-        say "reaping stale env ${env_name}"
-        conda env remove -y -n "$env_name" > /dev/null 2>&1 || say "could not remove ${env_name}"
+        say "reaping a stale review env"
+        conda env remove -y -n "$env_name" > /dev/null 2>&1 || say "could not remove a stale review env"
       fi
     done
   fi
@@ -193,7 +193,7 @@ cleanup_workdir() {
   if [ -d "${BASE_REPO}/.git" ]; then
     git -C "$BASE_REPO" worktree prune > /dev/null 2>&1 || true
   fi
-  say "removed head/base trees; kept logs, review body and status in ${work}"
+  say "removed head/base trees; kept logs, review body and status"
 }
 
 render_prompt() {
@@ -243,7 +243,7 @@ run_review() {
   export CACHE_DIT_WORKSPACE="$REVIEW_WS"
 
   render_prompt
-  say "prompt rendered at ${WORK}/prompt.md"
+  say "prompt rendered"
 
   local rc=0
   timeout --kill-after=60s "${REVIEW_TIMEOUT_MIN}m" \
@@ -258,7 +258,7 @@ run_review() {
       > "${WORK}/logs/codebuddy.json" 2> "${WORK}/logs/codebuddy.err" || rc=$?
 
   if [ "$rc" -ne 0 ]; then
-    say "codebuddy exited with ${rc}; see ${WORK}/logs/codebuddy.err"
+    say "codebuddy exited with ${rc}; see the run log"
     redact < "${WORK}/logs/codebuddy.err" | tail -40 > "${WORK}/logs/tail.txt" || true
     write_summary "failed" "codebuddy exit ${rc}" "" ""
     return 1
@@ -365,10 +365,8 @@ write_summary() {
     echo "- published: ${published}"
     echo "- review: ${url:-none}"
     echo "- reason: ${reason}"
-    echo "- workspace: ${WORK}"
-    echo "- logs: ${WORK}/logs"
   } > "$out"
-  say "summary written to ${out}"
+  say "summary written"
 }
 
 finalize() {
@@ -390,7 +388,7 @@ finalize() {
 
   local env_name="cache-dit-pr-${PR}"
   if command -v conda > /dev/null 2>&1 && conda env list | awk '{print $1}' | grep -qx "$env_name"; then
-    say "removing temporary env ${env_name}"
+    say "removing the temporary review env"
     conda env remove -y -n "$env_name" > /dev/null 2>&1 || say "failed to remove ${env_name}"
   fi
 

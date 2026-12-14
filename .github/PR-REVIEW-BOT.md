@@ -70,9 +70,19 @@ REPOSITORY=vipshop/cache-dit TRUSTED_ROOT="$(pwd)" GH_TOKEN="$(gh auth token)" \
 | `PR_REVIEW_MODEL` | `deepseek-v4.1-flash` | 传给 `codebuddy --model`。内置模型名直接用；走自定义服务时写 `custom-local:<id>`。reasoning effort 在脚本里固定为 `--effort max` |
 | `PR_REVIEW_ALLOWED_USERS` | `DefTruth` | 允许触发 review 的登录名，逗号分隔，大小写不敏感；每一项仍必须同时是仓库 `admin` |
 | `PR_REVIEW_BOT_LOGIN` | `github-actions[bot]` | 发布 review 的账号，用于去重；换成 PAT 时同步修改 |
-| `PR_REVIEW_CUDA_VISIBLE_DEVICES` | 空 | 注入给审查进程的卡位，例如 `0,1`；为空时按“没有可用 GPU”处理，GPU 层写进 `Not covered` |
-| `PR_REVIEW_HF_MODELS` / `PR_REVIEW_SOURCE_ENV` | 空 | 模型权重根与 conda 基线 env，分别作为 `HF_MODELS` / `SOURCE_ENV` 传给脚本；为空时相应验证层写进 `Not covered` |
-| `PR_REVIEW_MIRROR_REPO` | 空 | 同机上供 review 专用的完整仓库（如 `cdit-team/pr-review/cache-dit`，bare mirror）。可用时 base 仓库用 `git clone --shared` 秒级建立，并在开跑前 `fetch --prune` 只更新 `main`/`dev`；不可用则回退网络 clone |
+
+### 机器本地变量（放 runner 的 `.env`，不要放 workflow env）
+
+GitHub 会在每个 step 开头把 workflow 里定义的 `env:` 打印进日志。公开仓库下，凡是含内部路径的变量都不能出现在那里，改由 runner 的 `/root/actions-runner/.env` 注入（runner 启动时加载）：
+
+| runner `.env` | 含义 |
+|---|---|
+| `HF_MODELS` | 模型权重根，只读引用 |
+| `SOURCE_ENV` | conda 基线 env |
+| `MIRROR_REPO` | review 专用 bare mirror 路径 |
+| `CUDA_VISIBLE_DEVICES` | 审查可用卡位 |
+
+改完 `.env` 需要重启 runner（`pkill -x Runner.Listener` 后重新 `./run.sh`）。脚本自身的输出也不再打印绝对路径。
 
 ### 发布身份与头像
 

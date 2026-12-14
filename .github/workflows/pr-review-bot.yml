@@ -72,12 +72,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           REPOSITORY: ${{ github.repository }}
-          TRUSTED_ROOT: ${{ github.workspace }}
           MODEL: ${{ vars.PR_REVIEW_MODEL }}
-          CUDA_VISIBLE_DEVICES: ${{ vars.PR_REVIEW_CUDA_VISIBLE_DEVICES }}
-          HF_MODELS: ${{ vars.PR_REVIEW_HF_MODELS }}
-          SOURCE_ENV: ${{ vars.PR_REVIEW_SOURCE_ENV }}
-          MIRROR_REPO: ${{ vars.PR_REVIEW_MIRROR_REPO }}
         run: bash .github/scripts/pr-review/run-review.sh --preflight
 
       - name: Run review
@@ -89,12 +84,6 @@ jobs:
           ACTOR: ${{ needs.gate.outputs.actor }}
           INSTRUCTION: ${{ needs.gate.outputs.instruction }}
           MODEL: ${{ vars.PR_REVIEW_MODEL }}
-          CUDA_VISIBLE_DEVICES: ${{ vars.PR_REVIEW_CUDA_VISIBLE_DEVICES }}
-          HF_MODELS: ${{ vars.PR_REVIEW_HF_MODELS }}
-          SOURCE_ENV: ${{ vars.PR_REVIEW_SOURCE_ENV }}
-          MIRROR_REPO: ${{ vars.PR_REVIEW_MIRROR_REPO }}
-          TRUSTED_ROOT: ${{ github.workspace }}
-          BOT_LOGIN: ${{ vars.PR_REVIEW_BOT_LOGIN }}
         run: bash .github/scripts/pr-review/run-review.sh
 
       - name: Finalize
@@ -103,6 +92,4 @@ jobs:
           GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           REPOSITORY: ${{ github.repository }}
           PR: ${{ needs.gate.outputs.pr }}
-          TRUSTED_ROOT: ${{ github.workspace }}
-          BOT_LOGIN: ${{ vars.PR_REVIEW_BOT_LOGIN }}
         run: bash .github/scripts/pr-review/run-review.sh --finalize
