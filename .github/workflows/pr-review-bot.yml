@@ -1,0 +1,111 @@
+name: PR Review Bot
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to review"
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  gate:
+    if: github.event_name == 'workflow_dispatch' || github.event.comment.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      pr: ${{ steps.gate.outputs.pr }}
+      sha: ${{ steps.gate.outputs.sha }}
+      actor: ${{ steps.gate.outputs.actor }}
+      instruction: ${{ steps.gate.outputs.instruction }}
+    steps:
+      - name: Checkout trusted gate script
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Parse, authorize, dedupe
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PATH: ${{ github.event_path }}
+          REPOSITORY: ${{ github.repository }}
+          INPUT_PR: ${{ inputs.pr }}
+          ALLOWED_USERS: ${{ vars.PR_REVIEW_ALLOWED_USERS }}
+          BOT_LOGIN: ${{ vars.PR_REVIEW_BOT_LOGIN }}
+        run: bash .github/scripts/pr-review/gate.sh
+
+  review:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: [self-hosted, linux, x64, cache-dit-review]
+    timeout-minutes: 350
+    concurrency:
+      group: pr-review-${{ needs.gate.outputs.pr }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout trusted review scripts
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          TRUSTED_ROOT: ${{ github.workspace }}
+          MODEL: ${{ vars.PR_REVIEW_MODEL }}
+          CUDA_VISIBLE_DEVICES: ${{ vars.PR_REVIEW_CUDA_VISIBLE_DEVICES }}
+          HF_MODELS: ${{ vars.PR_REVIEW_HF_MODELS }}
+          SOURCE_ENV: ${{ vars.PR_REVIEW_SOURCE_ENV }}
+        run: bash .github/scripts/pr-review/run-review.sh --preflight
+
+      - name: Run review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR: ${{ needs.gate.outputs.pr }}
+          HEAD_SHA: ${{ needs.gate.outputs.sha }}
+          ACTOR: ${{ needs.gate.outputs.actor }}
+          INSTRUCTION: ${{ needs.gate.outputs.instruction }}
+          MODEL: ${{ vars.PR_REVIEW_MODEL }}
+          CUDA_VISIBLE_DEVICES: ${{ vars.PR_REVIEW_CUDA_VISIBLE_DEVICES }}
+          HF_MODELS: ${{ vars.PR_REVIEW_HF_MODELS }}
+          SOURCE_ENV: ${{ vars.PR_REVIEW_SOURCE_ENV }}
+          TRUSTED_ROOT: ${{ github.workspace }}
+          BOT_LOGIN: ${{ vars.PR_REVIEW_BOT_LOGIN }}
+        run: bash .github/scripts/pr-review/run-review.sh
+
+      - name: Upload review summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-review-${{ needs.gate.outputs.pr }}
+          path: |
+            ${{ runner.workspace }}/pr-review-ws/.review/pr-${{ needs.gate.outputs.pr }}/job-status.md
+            ${{ runner.workspace }}/pr-review-ws/.review/pr-${{ needs.gate.outputs.pr }}/agent-summary.md
+            ${{ runner.workspace }}/pr-review-ws/.review/pr-${{ needs.gate.outputs.pr }}/review.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Finalize
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR: ${{ needs.gate.outputs.pr }}
+          TRUSTED_ROOT: ${{ github.workspace }}
+          BOT_LOGIN: ${{ vars.PR_REVIEW_BOT_LOGIN }}
+        run: bash .github/scripts/pr-review/run-review.sh --finalize
