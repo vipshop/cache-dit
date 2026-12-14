@@ -171,7 +171,10 @@ def _run_tp_torchao_suite(rank: int, world_size: int) -> None:
       parallelize_module(
         module,
         mesh,
-        {"row": RowwiseParallel(input_layouts=Replicate()), "col": ColwiseParallel()},
+        {
+          "row": RowwiseParallel(input_layouts=Replicate()),
+          "col": ColwiseParallel()
+        },
       )
       module = quantize_ao(
         module, QuantizeConfig(quant_type=quant_type, backend="torchao", regional_quantize=False))

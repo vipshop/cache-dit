@@ -44,6 +44,7 @@ def _is_tp_linear(module: object, kind: str = "TensorParallelLinear") -> bool:
   tp_layers = sys.modules.get("cache_dit.distributed.tp.layers")
   return tp_layers is not None and isinstance(module, getattr(tp_layers, kind))
 
+
 _REGISTRY: dict[str, type[BasePass]] = {}
 
 # Default pass list applied when ``fused_mlp`` is enabled.  Callers that
@@ -67,9 +68,8 @@ _TARGET_GROUPS = {
 def _is_svdq_w4a4_or_tp(layer: object) -> bool:
   from .linear import SVDQW4A4Linear
 
-  return isinstance(layer, SVDQW4A4Linear) or (
-    _is_tp_linear(layer) and isinstance(layer.linear, SVDQW4A4Linear)
-  )
+  return isinstance(layer, SVDQW4A4Linear) or (_is_tp_linear(layer)
+                                               and isinstance(layer.linear, SVDQW4A4Linear))
 
 
 def _is_gelu_module(module: nn.Module) -> bool:

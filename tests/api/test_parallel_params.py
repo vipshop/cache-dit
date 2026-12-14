@@ -143,12 +143,21 @@ def test_launch_config_parallel_section_supports_local_weight_shards() -> None:
     load_launch_config({"parallel": {"tp_overlap": True}}).cache_kwargs()
   with pytest.raises(ValueError, match="requires tp_size=2, got tp_size=4"):
     load_launch_config({
-      "parallel": {"tp": 4, "tp_overlap": True, "tp_sequence_parallel": True},
+      "parallel": {
+        "tp": 4,
+        "tp_overlap": True,
+        "tp_sequence_parallel": True
+      },
     })
   with pytest.raises(ValueError, match="offload type"):
     load_launch_config({
-      "parallel": {"tp": 2, "tp_sequence_parallel": True},
-      "offload": {"type": "layerwise"},
+      "parallel": {
+        "tp": 2,
+        "tp_sequence_parallel": True
+      },
+      "offload": {
+        "type": "layerwise"
+      },
     })
 
 
@@ -176,38 +185,53 @@ def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
     assert resolve(["--parallel-config", text]).tp_overlap is expected
 
   for argv, pat in (
-    (["--parallel-config", "tp=2,tp_overlap=true", "--quantize-config", "bitsandbytes_4bit"],
-     "bitsandbytes 4-bit"),
-    (["--parallel-config", "tp=4,tp_overlap=true,tp_sequence_parallel=true"],
-     "requires tp_size=2, got tp_size=4"),
-    (["--parallel-config", "tp=2,tp_sequence_parallel=true", "--quantize-config",
+    (["--parallel-config", "tp=2,tp_overlap=true", "--quantize-config",
       "bitsandbytes_4bit"], "bitsandbytes 4-bit"),
-    (["--parallel-config", "tp=2,tp_sequence_parallel=true", "--quantize-config",
-      "float8_per_tensor"], "float8_per_tensor"),
-    (["--parallel-config", "tp=2,tp_sequence_parallel=true,tp_overlap=true", "--quantize-config",
-      "svdq_fp8_r32_dq"], "not yet supported"),
-    (["--parallel-config", "ulysses=2,ulysses_head_chunk=true", "--compile-config",
-      "transformer,cuda_graph=true"], "cuda_graph=True"),
+    (["--parallel-config",
+      "tp=4,tp_overlap=true,tp_sequence_parallel=true"], "requires tp_size=2, got tp_size=4"),
+    ([
+      "--parallel-config", "tp=2,tp_sequence_parallel=true", "--quantize-config",
+      "bitsandbytes_4bit"
+    ], "bitsandbytes 4-bit"),
+    ([
+      "--parallel-config", "tp=2,tp_sequence_parallel=true", "--quantize-config",
+      "float8_per_tensor"
+    ], "float8_per_tensor"),
+    ([
+      "--parallel-config", "tp=2,tp_sequence_parallel=true,tp_overlap=true", "--quantize-config",
+      "svdq_fp8_r32_dq"
+    ], "not yet supported"),
+    ([
+      "--parallel-config", "ulysses=2,ulysses_head_chunk=true", "--compile-config",
+      "transformer,cuda_graph=true"
+    ], "cuda_graph=True"),
   ):
     with pytest.raises(ValueError, match=pat):
       resolve(argv)
   # Explicit G=1 delegates to standard Ulysses and remains compatible with cuda_graph=True.
   g1_cg = resolve([
-    "--parallel-config", "ulysses=2,ulysses_head_chunk=true,ulysses_head_chunk_groups=1",
-    "--compile-config", "transformer,cuda_graph=true",
+    "--parallel-config",
+    "ulysses=2,ulysses_head_chunk=true,ulysses_head_chunk_groups=1",
+    "--compile-config",
+    "transformer,cuda_graph=true",
   ])
   assert g1_cg.ulysses_head_chunk is True and g1_cg.cuda_graph is True
 
   from cache_dit.launch_config import load_launch_config
   with pytest.raises(ValueError, match="cuda_graph=True"):
     load_launch_config({
-      "parallel": {"ulysses": 2, "ulysses_head_chunk": True},
-      "compile": {"components": ["transformer"], "cuda_graph": True},
+      "parallel": {
+        "ulysses": 2,
+        "ulysses_head_chunk": True
+      },
+      "compile": {
+        "components": ["transformer"],
+        "cuda_graph": True
+      },
     })
 
-  sea_sp_args = resolve([
-    "--parallel-config", "tp=2,tp_sequence_parallel=true", "--cache-config", "seacache=true"
-  ])
+  sea_sp_args = resolve(
+    ["--parallel-config", "tp=2,tp_sequence_parallel=true", "--cache-config", "seacache=true"])
   assert sea_sp_args.tp_sequence_parallel is True and sea_sp_args.seacache is True
 
   import torch
@@ -216,8 +240,8 @@ def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
   for kwargs, pat in (
     (dict(tp_size=4, tp_sequence_parallel=True, tp_overlap=True), "requires tp_size=2"),
     (dict(tp_size=2, ulysses_async=True), "ulysses_size > 1"),
-    (dict(tp_size=2, tp_sequence_parallel=True, ulysses_size=2, ulysses_async=True),
-     "ulysses_head_chunk"),
+    (dict(tp_size=2, tp_sequence_parallel=True, ulysses_size=2,
+          ulysses_async=True), "ulysses_head_chunk"),
     (dict(tp_size=2, tp_overlap=True, ray_offload_type="layerwise"), "offload type"),
     (dict(tp_size=2, tp_sequence_parallel=True, ray_offload_type="layerwise"), "offload type"),
   ):
@@ -350,10 +374,12 @@ def test_unregistered_pipeline_and_bare_adapter_transformer_discovery(monkeypatc
   seen: list[torch.nn.Module] = []
   monkeypatch.setattr(cache_interface, "is_pipeline", lambda obj: obj is pipe)
   monkeypatch.setattr(cache_interface.BlockAdapterRegister, "get_adapter", lambda *a, **kw: None)
-  monkeypatch.setattr(cache_interface, "quantize",
+  monkeypatch.setattr(cache_interface,
+                      "quantize",
                       lambda mod, quantize_config=None: seen.append(mod) or mod)
-  cache_interface._enable_cache_impl(
-    pipe, quantize_config=QuantizeConfig(quant_type="float8_per_row", backend="cache_dit"))
+  cache_interface._enable_cache_impl(pipe,
+                                     quantize_config=QuantizeConfig(quant_type="float8_per_row",
+                                                                    backend="cache_dit"))
   assert seen == [pipe.transformer_ref, pipe.transformer_2]
 
   prx_cls = type("PRXTransformer2DModel", (torch.nn.Module, ), {})

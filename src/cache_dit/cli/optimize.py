@@ -350,16 +350,13 @@ def maybe_apply_optimization(
       return None, None, None
 
     ulysses_size, ring_size, tp_size = _prepare_distributed_size()
-    resolved_cache_config = _build_dbcache_config(
-      args, cache_config, default_num_inference_steps, **kwargs)
+    resolved_cache_config = _build_dbcache_config(args, cache_config, default_num_inference_steps,
+                                                  **kwargs)
     offload_defers_tp = bool(
-      (parallelism_config is not None or args.parallel_type is not None) and (
-        getattr(args, "adaln_online", False)
-        or getattr(args, "adaln_host_residency", False)
-        or getattr(args, "module_layerwise_cpu_offload", False)
-        or getattr(args, "cpu_offload", False)
-        or getattr(args, "sequential_cpu_offload", False)
-      ))
+      (parallelism_config is not None or args.parallel_type is not None) and
+      (getattr(args, "adaln_online", False) or getattr(args, "adaln_host_residency", False)
+       or getattr(args, "module_layerwise_cpu_offload", False)
+       or getattr(args, "cpu_offload", False) or getattr(args, "sequential_cpu_offload", False)))
     if offload_defers_tp:
       from ..distributed.tp.sharding import defer_tp_device_move
       device_cm = defer_tp_device_move(True)

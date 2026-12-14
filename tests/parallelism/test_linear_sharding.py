@@ -10,9 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
 from torch.distributed.tensor import DTensor, Shard
-from torch.distributed.tensor.parallel import ColwiseParallel
 
-from cache_dit.distributed import linear_sharding
 from cache_dit.distributed.tp import (
   ActivationLayout,
   ColumnParallelLinear,
@@ -53,12 +51,12 @@ class _MockFp8Linear(nn.Module):
   def build_fp8_gather_payload(self, x: torch.Tensor) -> Fp8GatherPayload:
     flat = x.reshape(-1, self.in_features).float()
     scale = flat.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6) / 448.0
-    return Fp8GatherPayload((flat / scale).to(torch.float8_e4m3fn), scale.squeeze(-1).float(),
-                            self.mode)
+    return Fp8GatherPayload((flat / scale).to(torch.float8_e4m3fn),
+                            scale.squeeze(-1).float(), self.mode)
 
   def forward_quant(self, qx, sx, leading_shape, activation=None) -> torch.Tensor:
-    return ((qx.float() * sx[:, None]) @ self.weight_fp32.t()).reshape(*leading_shape,
-                                                                       self.out_features)
+    return ((qx.float() * sx[:, None]) @ self.weight_fp32.t()).reshape(
+      *leading_shape, self.out_features)
 
   def forward(self, x: torch.Tensor, activation=None) -> torch.Tensor:
     return x.float() @ self.weight_fp32.t()
@@ -104,16 +102,19 @@ def _build_tiny_sp_model_and_plan(*, dual_exit: bool = False) -> tuple[nn.Module
       return (out_a, self.proj_b(h)) if dual_exit else out_a
 
   boundary = {
-    "blocks.0": {"hidden_states": SequenceSplitSpec(split_dim=1, expected_dims=3, is_primary=True)},
+    "blocks.0": {
+      "hidden_states": SequenceSplitSpec(split_dim=1, expected_dims=3, is_primary=True)
+    },
     "pdd_proj_out": SequenceGatherSpec(gather_dim=1, expected_dims=3),
   }
   if dual_exit:
     boundary["proj_b"] = SequenceGatherSpec(gather_dim=1, expected_dims=3)
   plan = TPPlan(
-    weight_plan=TPWeightPlan(linear_specs={
-      "blocks.0.qkv": LinearShardSpec(mode="colwise"),
-      "blocks.0.proj": LinearShardSpec(mode="rowwise"),
-    }),
+    weight_plan=TPWeightPlan(
+      linear_specs={
+        "blocks.0.qkv": LinearShardSpec(mode="colwise"),
+        "blocks.0.proj": LinearShardSpec(mode="rowwise"),
+      }),
     sequence_layout="token_sharded",
     activation_layouts={
       "blocks.0.qkv": ActivationLayout("shard_seq", "shard_last", seq_dim=1),
@@ -157,11 +158,13 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
     apply_tensor_parallel_plan(
       nn.Sequential(nn.Linear(128, 5376)),
       TPPlan(TPWeightPlan(linear_specs={"0": LinearShardSpec("colwise", quant_block_size=128)})),
-      group, runtime=rt4)
+      group,
+      runtime=rt4)
   with pytest.raises(ValueError, match="bare root nn.Linear"):
-    apply_tensor_parallel_plan(
-      nn.Linear(8, 8), TPPlan(TPWeightPlan(linear_specs={"": LinearShardSpec("colwise")})),
-      group, runtime=rt4)
+    apply_tensor_parallel_plan(nn.Linear(8, 8),
+                               TPPlan(TPWeightPlan(linear_specs={"": LinearShardSpec("colwise")})),
+                               group,
+                               runtime=rt4)
 
   def _make_blk(row_out: str = "replicate", col_in: str = "shard_seq") -> nn.Module:
     blk = nn.Module()
@@ -217,9 +220,9 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
       runtime=rt4,
     )
   with pytest.raises(ValueError, match="divisible by tp_size"):
-    ColumnParallelLinear(
-      nn.Linear(8, 2), rt4, LinearShardSpec("colwise", full_in_features=8, full_out_features=5),
-      ActivationLayout("replicate", "replicate"))
+    ColumnParallelLinear(nn.Linear(8, 2), rt4,
+                         LinearShardSpec("colwise", full_in_features=8, full_out_features=5),
+                         ActivationLayout("replicate", "replicate"))
   with pytest.raises(ValueError, match="use_local_output=False"):
     convert_legacy_parallel_styles({"fc": ColwiseParallel(use_local_output=False)})
   with pytest.raises(ValueError, match="Unsupported RowwiseParallel output_layouts"):
@@ -256,7 +259,9 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
   )
   cache_dit.enable_cache(
     adapter,
-    cache_config=DBCacheConfig(Fn_compute_blocks=1, Bn_compute_blocks=0, max_warmup_steps=0,
+    cache_config=DBCacheConfig(Fn_compute_blocks=1,
+                               Bn_compute_blocks=0,
+                               max_warmup_steps=0,
                                residual_diff_threshold=1.0),
   )
   sample_x = torch.randn(1, 6, 8)
@@ -325,12 +330,12 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
   deferred_holder = nn.Module()
   deferred_holder.fc = nn.Linear(8, 8)
   with defer_tp_device_move(True):
-    parallelize_module(deferred_holder, SimpleNamespace(device_type="meta", get_group=lambda: group),
+    parallelize_module(deferred_holder, SimpleNamespace(device_type="meta",
+                                                        get_group=lambda: group),
                        {"fc": ColwiseParallel()})
   assert deferred_holder.fc.linear.weight.device.type == "cpu"
 
   # Hook transfer preserves 'input' kwarg name on TP layers; fused QKV rejects hooked sources.
-  from cache_dit.distributed.parallel.context_parallel import _ContextParallelInput
   from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
   hooked_holder = nn.Module()
   hooked_holder.fc = nn.Linear(8, 8)
@@ -376,8 +381,8 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
 
   # 4. SP Split/Gather hook consensus and missing-geometry fast-fail.
   with pytest.raises(RuntimeError, match="without an active sequence-parallel geometry"):
-    SequenceParallelGatherHook(SequenceGatherSpec(), rt2).post_forward(dev_mod,
-                                                                       torch.zeros(1, 4, 8))
+    SequenceParallelGatherHook(SequenceGatherSpec(),
+                               rt2).post_forward(dev_mod, torch.zeros(1, 4, 8))
 
   split_hook = SequenceParallelSplitHook(
     {"hidden_states": SequenceSplitSpec(split_dim=1, expected_dims=3, is_primary=True)}, rt2)
@@ -421,8 +426,8 @@ def test_compiled_fx_graph_has_zero_dtensor_and_zero_graph_breaks() -> None:
     torch.manual_seed(7)
     model, tp_plan = _build_tiny_sp_model_and_plan()
     apply_tensor_parallel_plan(model, tp_plan, dist.group.WORLD)
-    model.blocks[0].qkv.replace_local_linear(
-      _MockFp8Linear(8, 4, model.blocks[0].qkv.linear.weight))
+    model.blocks[0].qkv.replace_local_linear(_MockFp8Linear(8, 4,
+                                                            model.blocks[0].qkv.linear.weight))
 
     captured: list[torch.fx.GraphModule] = []
 
@@ -476,7 +481,6 @@ def test_compiled_fx_graph_has_zero_dtensor_and_zero_graph_breaks() -> None:
     # never double-splitting when a 3D auxiliary per-block hook is also present on block 0.
     from cache_dit.caching.cache_blocks.pattern_base import CachedBlocks_Pattern_Base
     from cache_dit.distributed.parallel.context_parallel import (
-      _ContextParallelConfig,
       _ContextParallelInput,
       _ContextParallelSplitHook,
     )
@@ -484,25 +488,27 @@ def test_compiled_fx_graph_has_zero_dtensor_and_zero_graph_breaks() -> None:
     from cache_dit.distributed.tp.sequence_parallel import SequenceParallelSplitHook
 
     blk0 = nn.Module()
-    cp_cfg_stub = SimpleNamespace(_flattened_mesh=SimpleNamespace(get_group=lambda: dist.group.WORLD,
-                                                                  get_local_rank=lambda: 0,
-                                                                  size=lambda: 2),
+    cp_cfg_stub = SimpleNamespace(_flattened_mesh=SimpleNamespace(
+      get_group=lambda: dist.group.WORLD, get_local_rank=lambda: 0, size=lambda: 2),
                                   ulysses_anything=False)
     reg = HookRegistry.check_if_exists_or_initialize(blk0)
     reg.register_hook(
-      _ContextParallelSplitHook({"hidden_states": _ContextParallelInput(split_dim=1, expected_dims=3)},
-                                cp_cfg_stub), "cp_input---blocks.0")
+      _ContextParallelSplitHook(
+        {"hidden_states": _ContextParallelInput(split_dim=1, expected_dims=3)}, cp_cfg_stub),
+      "cp_input---blocks.0")
     reg.register_hook(
       _ContextParallelSplitHook({"freqs_cis": _ContextParallelInput(split_dim=1, expected_dims=3)},
                                 cp_cfg_stub), "cp_input---blocks.*")
-    reg.register_hook(
-      SequenceParallelSplitHook(
-        {"hidden_states": SequenceSplitSpec(split_dim=1, expected_dims=3, is_primary=True)},
-        model._cache_dit_tp_runtime), "tp_sp_input---blocks.0", inner=True)
-    reg.register_hook(
-      SequenceParallelSplitHook(
-        {"aux_3d": SequenceSplitSpec(split_dim=1, expected_dims=3, is_primary=False)},
-        model._cache_dit_tp_runtime), "tp_sp_input---blocks.*", inner=True)
+    reg.register_hook(SequenceParallelSplitHook(
+      {"hidden_states": SequenceSplitSpec(split_dim=1, expected_dims=3, is_primary=True)},
+      model._cache_dit_tp_runtime),
+                      "tp_sp_input---blocks.0",
+                      inner=True)
+    reg.register_hook(SequenceParallelSplitHook(
+      {"aux_3d": SequenceSplitSpec(split_dim=1, expected_dims=3, is_primary=False)},
+      model._cache_dit_tp_runtime),
+                      "tp_sp_input---blocks.*",
+                      inner=True)
     dummy_base = CachedBlocks_Pattern_Base.__new__(CachedBlocks_Pattern_Base)
     dummy_base.transformer_blocks = [blk0]
     orig_h = torch.arange(16, dtype=torch.float32).view(1, 16, 1)
@@ -556,11 +562,12 @@ def _check_sp_collectives_gloo(rank: int, _device: torch.device) -> None:
     _check(
       torch.equal(fp8_full.qx.view(torch.uint8), fp8_ref.qx.view(torch.uint8))
       and torch.equal(fp8_full.sx, fp8_ref.sx), "poisoned pad leaked in FP8 AG", group)
-    rs = collectives.reduce_scatter_sequence(full_x * float(rank + 1), runtime.group_name, geom,
+    rs = collectives.reduce_scatter_sequence(full_x * float(rank + 1),
+                                             runtime.group_name,
+                                             geom,
                                              seq_dim=1)
-    _check(
-      torch.allclose(rs, local_x * float(sum(range(1, world_size + 1))), atol=1e-5, rtol=1e-5),
-      "poisoned pad leaked in RS", group)
+    _check(torch.allclose(rs, local_x * float(sum(range(1, world_size + 1))), atol=1e-5, rtol=1e-5),
+           "poisoned pad leaked in RS", group)
 
   # (B) Anti-silent-fallback spy for FP8 pre-quantized AllGather + escape hatches.
   torch.manual_seed(13)
@@ -578,12 +585,12 @@ def _check_sp_collectives_gloo(rank: int, _device: torch.device) -> None:
   small_loc = torch.randn(1, 17, 8).narrow(1, small_g.local_offset,
                                            small_g.local_seq_len).contiguous()
   with (
-      patch.object(collectives, "all_gather_fp8_sequence",
+      patch.object(collectives,
+                   "all_gather_fp8_sequence",
                    wraps=collectives.all_gather_fp8_sequence) as fp8_spy,
-      patch.object(collectives, "all_gather_sequence",
-                   wraps=collectives.all_gather_sequence) as bf16_spy,
-      patch.object(collectives, "_wait_collective",
-                   wraps=collectives._wait_collective) as wait_spy,
+      patch.object(collectives, "all_gather_sequence", wraps=collectives.all_gather_sequence) as
+      bf16_spy,
+      patch.object(collectives, "_wait_collective", wraps=collectives._wait_collective) as wait_spy,
   ):
     _ = holder.fc(small_loc, prequantize=True)
     _check(fp8_spy.call_count == 1 and wait_spy.call_count >= 2, "FP8 AG spy missed", group)
@@ -625,8 +632,10 @@ def _check_sp_collectives_gloo(rank: int, _device: torch.device) -> None:
     torch.manual_seed(17 + test_s)
     x_full = torch.randn(1, test_s, 8)
     x_shard = x_full.narrow(1, g.local_offset, g.local_seq_len).contiguous()
-    sp_full = collectives.all_gather_sequence(
-      sp_pair.fc2(sp_pair.fc1(x_shard)), runtime.group_name, g, seq_dim=1)
+    sp_full = collectives.all_gather_sequence(sp_pair.fc2(sp_pair.fc1(x_shard)),
+                                              runtime.group_name,
+                                              g,
+                                              seq_dim=1)
     with patch.object(
         collectives,
         "all_reduce_sum",

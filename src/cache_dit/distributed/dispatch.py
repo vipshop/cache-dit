@@ -199,9 +199,9 @@ def remove_parallelism_stats(
     owners = (module, target) if target is not module else (module, )
     for owner in owners:
       for attr in (
-        "_is_parallelized",
-        "_parallelism_config",
-        "_parallelized_component",
+          "_is_parallelized",
+          "_parallelism_config",
+          "_parallelized_component",
       ):
         if attr in owner.__dict__:
           delattr(owner, attr)

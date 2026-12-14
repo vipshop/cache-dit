@@ -47,8 +47,7 @@ def _layer_collective(layer: TensorParallelLinear) -> str | None:
       and layer.runtime.tp_size == 2):
     return "reduce_scatter"
   if (isinstance(layer, ColumnParallelLinear) and layer.runtime.tp_size == 2
-      and layer.layout.input_layout == "shard_seq"
-      and layer.layout.output_layout == "shard_last"):
+      and layer.layout.input_layout == "shard_seq" and layer.layout.output_layout == "shard_last"):
     return "all_gather"
   return None
 
@@ -84,8 +83,7 @@ def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _Overla
 
 
 def _collect_entries(
-  modules: Sequence[torch.nn.Module],
-) -> dict[dist.ProcessGroup, list[_OverlapEntry]]:
+  modules: Sequence[torch.nn.Module], ) -> dict[dist.ProcessGroup, list[_OverlapEntry]]:
   seen: set[int] = set()
   groups: dict[dist.ProcessGroup, list[_OverlapEntry]] = {}
   for root in modules:
@@ -112,11 +110,9 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[Fp8Overla
   attached = [
     getattr(transformer, "_cache_dit_tp_overlap_sessions", None) for transformer in transformers
   ]
-  existing = list({
-    id(session): session
-    for current in attached
-    for session in (current or ())
-  }.values())
+  existing = list({id(session): session
+                   for current in attached
+                   for session in (current or ())}.values())
   if any(session._closed for session in existing):
     raise RuntimeError("TP overlap has stale closed sessions; release them before re-enabling.")
   if existing:
@@ -164,8 +160,8 @@ def release_tp_overlap(pipe_or_module: object) -> None:
   ]
   sessions: dict[int, Fp8OverlapSession] = {}
   for module in modules:
-    owner = (module if "_cache_dit_tp_overlap_sessions" in module.__dict__
-             else unwrap_module(module))
+    owner = (module
+             if "_cache_dit_tp_overlap_sessions" in module.__dict__ else unwrap_module(module))
     attached = owner.__dict__.get("_cache_dit_tp_overlap_sessions")
     if not attached:
       continue
@@ -177,8 +173,8 @@ def release_tp_overlap(pipe_or_module: object) -> None:
       owner = owner_ref()
       if owner is None:
         continue
-      owner = (owner if "_cache_dit_tp_overlap_sessions" in owner.__dict__
-               else unwrap_module(owner))
+      owner = (owner
+               if "_cache_dit_tp_overlap_sessions" in owner.__dict__ else unwrap_module(owner))
       attached = owner.__dict__.get("_cache_dit_tp_overlap_sessions")
       if not attached:
         continue

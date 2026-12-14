@@ -248,9 +248,18 @@ def test_adaln_residency_respects_parallelized_text_encoder(
 
 
 @pytest.mark.parametrize("overrides", [
-  {"quantize": False, "parallel_type": ""},
-  {"quantize": True, "parallel_type": ""},
-  {"quantize": False, "parallel_type": "tp"},
+  {
+    "quantize": False,
+    "parallel_type": ""
+  },
+  {
+    "quantize": True,
+    "parallel_type": ""
+  },
+  {
+    "quantize": False,
+    "parallel_type": "tp"
+  },
 ])
 @pytest.mark.parametrize("flag", ["cuda_graph", "compile_full_graph"])
 def test_adaln_online_skips_adaln_proj_and_allows_compile_graphs(monkeypatch, overrides, flag):

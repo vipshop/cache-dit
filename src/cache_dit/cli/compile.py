@@ -101,8 +101,7 @@ def _compile_transformer_module(args, pipe, transformer, name):
   # warning is the only hint a user gets for why the compile failed.
   maybe_patch_nucleus_moe_grouped_mm_offsets(transformer)
 
-  if (transformer is None
-      or isinstance(transformer, torch._dynamo.OptimizedModule)
+  if (transformer is None or isinstance(transformer, torch._dynamo.OptimizedModule)
       or getattr(transformer, "_compiled_call_impl", None) is not None):
     logger.warning(f"{name} module is already compiled or None, skipping compilation.")
     return transformer

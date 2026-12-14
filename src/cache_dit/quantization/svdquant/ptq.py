@@ -78,8 +78,7 @@ def _svdq_rule_for_mode(mode: str, param_name: str) -> tuple[str, int | None]:
 
 
 def gather_tp_svdq_w4a4_state_dict(
-  tp_layer: TensorParallelLinear,
-) -> tuple[dict[str, torch.Tensor], bool]:
+  tp_layer: TensorParallelLinear, ) -> tuple[dict[str, torch.Tensor], bool]:
   """Gather rank-local SVDQW4A4 tensors inside a ``TensorParallelLinear`` for full save."""
 
   if len(tp_layer.shard_spec.packed_blocks) > 1:
@@ -689,11 +688,9 @@ class SVDQPTQContext:
   def _collect_candidate_layer_names(self) -> list[str]:
     from ..shard import iter_quantizable_linears
 
-    regions = (
-      [(block_name, block) for block_name, block in self.root_module.named_modules()
-       if block_name and block.__class__.__name__ in self.repeated_blocks]
-      if self.regional_quantize and self.repeated_blocks else [("", self.root_module)]
-    )
+    regions = ([(block_name, block) for block_name, block in self.root_module.named_modules()
+                if block_name and block.__class__.__name__ in self.repeated_blocks]
+               if self.regional_quantize and self.repeated_blocks else [("", self.root_module)])
     if not regions:
       raise ValueError(
         f"Regional SVDQ PTQ failed because repeated block classes {self.repeated_blocks} "
@@ -829,8 +826,7 @@ class SVDQPTQCalibrator:
     for layer_name in self.context.candidate_layer_names:
       submodule = _unwrap_linear(_get_named_submodule(self.context.root_module, layer_name))
       if submodule is None:
-        raise TypeError(
-          f"Expected nn.Linear during calibration registration for {layer_name!r}.")
+        raise TypeError(f"Expected nn.Linear during calibration registration for {layer_name!r}.")
       accumulator_device = observation_device or submodule.weight.device
       torch_dtype = _normalize_dtype(None, accumulator_device)
       math_dtype = _resolve_math_dtype(torch_dtype, calibrate_precision)

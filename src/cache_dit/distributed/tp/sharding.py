@@ -83,8 +83,10 @@ def record_applied_tp_plans(root: nn.Module) -> Iterator[TPPlan]:
 
   recorder = _PlanRecorder(
     root=root,
-    paths={id(mod): name
-           for name, mod in root.named_modules()},
+    paths={
+      id(mod): name
+      for name, mod in root.named_modules()
+    },
     plan=TPPlan(weight_plan=TPWeightPlan()),
   )
   _ACTIVE_PLAN_RECORDERS.append(recorder)
@@ -113,10 +115,10 @@ def _record_applied_plan(module: nn.Module, tp_plan: TPPlan) -> None:
     combined.weight_plan.linear_specs[full_path] = recorded_spec
     combined.activation_layouts[full_path] = tp_plan.layout_for(rel_path, recorded_spec.mode)
   for fused in tp_plan.weight_plan.fused_projections:
-    full_target = (f"{prefix}.{fused.target_path}"
-                   if prefix and fused.target_path else (fused.target_path or prefix))
-    full_sources = tuple(
-      f"{prefix}.{src}" if prefix and src else (src or prefix) for src in fused.source_paths)
+    full_target = (f"{prefix}.{fused.target_path}" if prefix and fused.target_path else
+                   (fused.target_path or prefix))
+    full_sources = tuple(f"{prefix}.{src}" if prefix and src else (src or prefix)
+                         for src in fused.source_paths)
     installed = module.get_submodule(fused.target_path) if fused.target_path else module
     recorded_spec = (installed.shard_spec
                      if isinstance(installed, TensorParallelLinear) else fused.shard_spec)
@@ -175,9 +177,8 @@ def _slice_packed_dim0(
     return tensor.narrow(0, start, length).contiguous()
   total_weight = sum(packed_blocks)
   if tensor.shape[0] % total_weight != 0:
-    raise ValueError(
-      f"Cannot split packed projection {path!r} with rows={tensor.shape[0]} using "
-      f"packed_blocks={packed_blocks}.")
+    raise ValueError(f"Cannot split packed projection {path!r} with rows={tensor.shape[0]} using "
+                     f"packed_blocks={packed_blocks}.")
   unit = tensor.shape[0] // total_weight
   chunks: list[torch.Tensor] = []
   offset = 0
@@ -315,13 +316,12 @@ def _shard_embedding(
 ) -> nn.Embedding:
   if spec.mode == "replicate":
     if device is not None and embedding.weight.device != device:
-      embedding.weight = nn.Parameter(
-        embedding.weight.detach().to(device), requires_grad=embedding.weight.requires_grad)
+      embedding.weight = nn.Parameter(embedding.weight.detach().to(device),
+                                      requires_grad=embedding.weight.requires_grad)
     return embedding
   if spec.mode not in ("embedding_colwise", "colwise"):
-    raise ValueError(
-      f"Unsupported nn.Embedding shard mode {spec.mode!r} at {path!r}; expected "
-      "'embedding_colwise', 'colwise', or 'replicate'.")
+    raise ValueError(f"Unsupported nn.Embedding shard mode {spec.mode!r} at {path!r}; expected "
+                     "'embedding_colwise', 'colwise', or 'replicate'.")
   if layout.output_layout == "replicate":
     raise ValueError(
       f"Embedding colwise sharding at {path!r} does not support output_layout='replicate'.")
@@ -374,10 +374,9 @@ def _apply_fused_projection(
         f"Fused projection source {src_path!r} must be nn.Linear, got {type(src_mod)}.")
     registry = getattr(src_mod, HookRegistry._registry_attr, None)
     if registry is not None and getattr(registry, "hooks", None):
-      raise ValueError(
-        f"Fused projection source {src_path!r} has registered hooks "
-        f"{list(registry.hooks.keys())} that cannot be preserved when fusing into "
-        f"{fused_spec.target_path!r}.")
+      raise ValueError(f"Fused projection source {src_path!r} has registered hooks "
+                       f"{list(registry.hooks.keys())} that cannot be preserved when fusing into "
+                       f"{fused_spec.target_path!r}.")
   in_features = sources[0].in_features
   if any(src.in_features != in_features for src in sources):
     raise ValueError(
@@ -386,8 +385,8 @@ def _apply_fused_projection(
   if any(has_bias) and not all(has_bias):
     raise ValueError(
       f"Fused projection {fused_spec.target_path!r} sources disagree on bias presence.")
-  quant_tags = [(getattr(src, "_cache_dit_native_kind", None),
-                 getattr(src, "_cache_dit_native_mode", None)) for src in sources]
+  quant_tags = [(getattr(src, "_cache_dit_native_kind",
+                         None), getattr(src, "_cache_dit_native_mode", None)) for src in sources]
   if len(set(quant_tags)) > 1:
     details = dict(zip(fused_spec.source_paths, quant_tags))
     raise ValueError(f"Fused projection {fused_spec.target_path!r} sources have mismatched native "
@@ -414,8 +413,9 @@ def _apply_fused_projection(
   if device is not None:
     fused_w = fused_w.to(device)
     fused_b = None if fused_b is None else fused_b.to(device)
-  local_linear = _build_local_linear(
-    fused_w, fused_b, requires_grad=sources[0].weight.requires_grad)
+  local_linear = _build_local_linear(fused_w,
+                                     fused_b,
+                                     requires_grad=sources[0].weight.requires_grad)
   resolved_spec = LinearShardSpec(
     mode=spec.mode,
     packed_blocks=spec.packed_blocks,
@@ -448,9 +448,9 @@ def _group_sp_blocks(module: nn.Module) -> dict[str, list[tuple[str, nn.Module]]
   stacks: dict[str, list[tuple[str, nn.Module]]] = {}
 
   def _walk(curr: nn.Module, prefix: str) -> None:
-    children = ([(f"{prefix}.{idx}" if prefix else str(idx), block)
-                 for idx, block in enumerate(curr)]
-                if isinstance(curr, nn.ModuleList) and len(curr) > 0 else [])
+    children = ([
+      (f"{prefix}.{idx}" if prefix else str(idx), block) for idx, block in enumerate(curr)
+    ] if isinstance(curr, nn.ModuleList) and len(curr) > 0 else [])
     if children and any(
         isinstance(m, TensorParallelLinear) for _, block in children for m in block.modules()):
       stacks[prefix] = children
@@ -468,8 +468,8 @@ def validate_sequence_parallel_plan(module: nn.Module, tp_plan: TPPlan) -> None:
   if tp_plan.sequence_layout != "token_sharded":
     return
   stacks = _group_sp_blocks(module)
-  blocks_to_check: list[tuple[str, list[tuple[str, nn.Module]]]] = (
-    list(stacks.items()) if stacks else [("", [("", module)])])
+  blocks_to_check: list[tuple[str, list[tuple[str, nn.Module]]]] = (list(stacks.items()) if stacks
+                                                                    else [("", [("", module)])])
 
   for stack_name, blocks in blocks_to_check:
     signatures: list[tuple[tuple[str, str, str, str], ...]] = []
@@ -488,9 +488,8 @@ def validate_sequence_parallel_plan(module: nn.Module, tp_plan: TPPlan) -> None:
         if submod.layout.output_layout == "shard_seq":
           has_rs_row = True
         elif rel_name not in tp_plan.exceptions and full_name not in tp_plan.exceptions:
-          raise ValueError(
-            f"SP block {block_path!r} contains residual AllReduce RowParallelLinear "
-            f"{rel_name!r} not declared in TPPlan.exceptions.")
+          raise ValueError(f"SP block {block_path!r} contains residual AllReduce RowParallelLinear "
+                           f"{rel_name!r} not declared in TPPlan.exceptions.")
       if not has_rs_row:
         raise ValueError(
           f"SP block {block_path!r} has no RowParallelLinear with output_layout='shard_seq'.")
@@ -582,9 +581,8 @@ def convert_legacy_parallel_styles(
     input_layouts = getattr(style, "input_layouts", ()) or ()
     output_layouts = getattr(style, "output_layouts", ()) or ()
     if len(input_layouts) > 1 or len(output_layouts) > 1:
-      raise ValueError(
-        f"Unsupported multi-mesh placements at {path!r}: "
-        f"input_layouts={input_layouts!r}, output_layouts={output_layouts!r}.")
+      raise ValueError(f"Unsupported multi-mesh placements at {path!r}: "
+                       f"input_layouts={input_layouts!r}, output_layouts={output_layouts!r}.")
     in_rep = any(placement.is_replicate() for placement in input_layouts)
     out_rep = any(placement.is_replicate() for placement in output_layouts)
 

@@ -180,12 +180,11 @@ class PcieWorkspace {
         if (ev) cudaEventDestroy(ev);
       }
       tp4_gemm_events.clear();
-      for (cudaEvent_t ev :
-           {ce_streams.entry_event, ce_streams.gemm_done_event, ce_streams.comm_done_event,
-            ce_streams.ce_done_event, ce_streams.send_buf_free_event[0],
-            ce_streams.send_buf_free_event[1], ce_streams.local_gemm_done_event,
-            ce_streams.barrier_ce_event, ce_streams.barrier_comm_event,
-            ce_streams.barrier_done_event}) {
+      for (cudaEvent_t ev : {ce_streams.entry_event, ce_streams.gemm_done_event,
+                             ce_streams.comm_done_event, ce_streams.ce_done_event,
+                             ce_streams.send_buf_free_event[0], ce_streams.send_buf_free_event[1],
+                             ce_streams.local_gemm_done_event, ce_streams.barrier_ce_event,
+                             ce_streams.barrier_comm_event, ce_streams.barrier_done_event}) {
         if (ev) cudaEventDestroy(ev);
       }
       if (ce_streams.ce_stream) cudaStreamDestroy(ce_streams.ce_stream);
@@ -319,9 +318,9 @@ class PcieWorkspace {
       C10_CUDA_CHECK(cudaEventCreateWithFlags(ev, cudaEventDisableTiming));
     }
     if (!is_tp4) {
-      for (cudaEvent_t* ev : {&ce_streams.send_buf_free_event[0],
-                              &ce_streams.send_buf_free_event[1],
-                              &ce_streams.local_gemm_done_event}) {
+      for (cudaEvent_t* ev :
+           {&ce_streams.send_buf_free_event[0], &ce_streams.send_buf_free_event[1],
+            &ce_streams.local_gemm_done_event}) {
         C10_CUDA_CHECK(cudaEventCreateWithFlags(ev, cudaEventDisableTiming));
       }
     }
@@ -380,9 +379,9 @@ class Plan {
 
     TORCH_CHECK(workspace_->use_ce_tp2(),
                 "ReduceScatter/AllGather overlap requires a TP2 Copy Engine workspace");
-    TORCH_CHECK(mode_ == native_fp8::kPerRow || mode_ == native_fp8::kPerBlock ||
-                  mode_ == kModeBf16,
-                "TP2 ReduceScatter/AllGather overlap supports per_row, per_block, and bf16 only");
+    TORCH_CHECK(
+      mode_ == native_fp8::kPerRow || mode_ == native_fp8::kPerBlock || mode_ == kModeBf16,
+      "TP2 ReduceScatter/AllGather overlap supports per_row, per_block, and bf16 only");
 
     const int m0 = (m_ + 1) / 2;
     const int m1 = m_ - m0;
@@ -416,7 +415,8 @@ class Plan {
     const int64_t max_half_bytes = int64_t(m0) * row_pack_bytes;
     // When a rank's entire half-sequence fits in the 3-slot contiguous CE region (e.g. 4K FP8
     // 42.5 MiB <= 48 MiB), transfer it in one super-slot so the peer runs 1 GEMM instead of 3.
-    ag_full_region_ = (max_half_bytes > slot_cap && max_half_bytes <= int64_t(kTp2CeSlots) * slot_cap);
+    ag_full_region_ =
+      (max_half_bytes > slot_cap && max_half_bytes <= int64_t(kTp2CeSlots) * slot_cap);
     if (ag_full_region_) {
       if (m_local_ > 0) ag_local_chunks_.push_back(m_local_);
       if (m_peer_ > 0) ag_peer_chunks_.push_back(m_peer_);
@@ -459,7 +459,8 @@ class Plan {
     TORCH_CHECK(collective_ == kCollectiveAllReduce && mode_ == kModeBf16,
                 "Expected a BF16 AllReduce overlap plan");
     const c10::cuda::CUDAGuard guard(workspace_->device);
-    const Bf16LaunchCtx ctx = prepare_bf16_launch(x, w, out, m_, m_, "Expected X[M,K], W[N,K], D[M,N]");
+    const Bf16LaunchCtx ctx =
+      prepare_bf16_launch(x, w, out, m_, m_, "Expected X[M,K], W[N,K], D[M,N]");
 
     run_overlapped(
       ctx.out_base, ctx.out_row_bytes, m_, /*is_unit=*/false, /*allow_compute_gctx=*/ctx.use_lt,
@@ -477,9 +478,9 @@ class Plan {
                 "Expected a scaled FP8 ReduceScatter plan");
     const int64_t total_in_rows = int64_t(batch_size_) * m_;
     const int64_t total_out_rows = int64_t(batch_size_) * m_local_;
-    const at::Tensor aligned_a = prepare_fp8_operands(
-      a, b, out, total_in_rows, total_out_rows, at::kBFloat16,
-      "Expected A[B*M,K], W[N,K], D[B*m_local,N]");
+    const at::Tensor aligned_a =
+      prepare_fp8_operands(a, b, out, total_in_rows, total_out_rows, at::kBFloat16,
+                           "Expected A[B*M,K], W[N,K], D[B*m_local,N]");
     check_fp8_scales(a_scale, w_scale, total_in_rows);
 
     const c10::cuda::CUDAGuard guard(workspace_->device);
@@ -505,9 +506,9 @@ class Plan {
     TORCH_CHECK(collective_ == kCollectiveReduceScatter && mode_ == kModeBf16,
                 "Expected a BF16 ReduceScatter plan");
     const c10::cuda::CUDAGuard guard(workspace_->device);
-    const Bf16LaunchCtx ctx = prepare_bf16_launch(
-      x, w, out, int64_t(batch_size_) * m_, int64_t(batch_size_) * m_local_,
-      "Expected X[B*M,K], W[N,K], D[B*m_local,N]");
+    const Bf16LaunchCtx ctx =
+      prepare_bf16_launch(x, w, out, int64_t(batch_size_) * m_, int64_t(batch_size_) * m_local_,
+                          "Expected X[B*M,K], W[N,K], D[B*m_local,N]");
 
     run_reducescatter_overlapped(
       ctx.out_base, ctx.out_row_bytes, /*allow_compute_gctx=*/ctx.use_lt,
@@ -526,9 +527,9 @@ class Plan {
                 "Expected a scaled FP8 AllGather plan");
     const int64_t total_local_rows = int64_t(batch_size_) * m_local_;
     const int64_t total_out_rows = int64_t(batch_size_) * m_;
-    const at::Tensor aligned_a = prepare_fp8_operands(
-      a_local, b, out, total_local_rows, total_out_rows, at::kBFloat16,
-      "Expected A_local[B*m_local,K], W[N,K], D[B*M,N]");
+    const at::Tensor aligned_a =
+      prepare_fp8_operands(a_local, b, out, total_local_rows, total_out_rows, at::kBFloat16,
+                           "Expected A_local[B*m_local,K], W[N,K], D[B*M,N]");
     check_fp8_scales(a_scale_local, w_scale, total_local_rows);
 
     const c10::cuda::CUDAGuard guard(workspace_->device);
@@ -652,9 +653,10 @@ class Plan {
   }
 
   void check_tensor_device_contig_aligned(const at::Tensor& tensor, bool check_align) const {
-    TORCH_CHECK(tensor.device() == workspace_->device && tensor.is_contiguous() &&
-                  (!check_align || reinterpret_cast<uintptr_t>(tensor.data_ptr()) % kPackBytes == 0),
-                "Expected aligned contiguous tensor on the plan device");
+    TORCH_CHECK(
+      tensor.device() == workspace_->device && tensor.is_contiguous() &&
+        (!check_align || reinterpret_cast<uintptr_t>(tensor.data_ptr()) % kPackBytes == 0),
+      "Expected aligned contiguous tensor on the plan device");
   }
 
   struct Bf16LaunchCtx {
@@ -873,9 +875,9 @@ class Plan {
           char* dst_local = batch_out_base + local_row_off * row_bytes;
           launch_chunk(batch_in_base + local_row_offset_ + local_row_off, l_rows, dst_local,
                        exec_compute);
-          C10_CUDA_CHECK(ce_tp2_rs_reduce_span(
-            dst_local, int64_t(l_rows) * row_bytes, recv_slot, /*is_last_local=*/c + 1 == k_local,
-            /*has_prev_bg=*/c > 0, ipc, streams, exec_compute));
+          C10_CUDA_CHECK(ce_tp2_rs_reduce_span(dst_local, int64_t(l_rows) * row_bytes, recv_slot,
+                                               /*is_last_local=*/c + 1 == k_local,
+                                               /*has_prev_bg=*/c > 0, ipc, streams, exec_compute));
           local_row_off += l_rows;
         }
       }
@@ -901,10 +903,9 @@ class Plan {
         sx_local_base ? sx_local_base + int64_t(b) * m_local_ * sx_row_bytes : nullptr;
       char* out_batch = out_base + int64_t(b) * m_ * out_row_bytes;
 
-      C10_CUDA_CHECK(ce_tp2_ag_push_local(x_batch, x_row_bytes, sx_batch, sx_row_bytes,
-                                          ag_local_chunks_.data(),
-                                          static_cast<int>(ag_local_chunks_.size()),
-                                          ag_full_region_, ipc, streams, caller_stream));
+      C10_CUDA_CHECK(ce_tp2_ag_push_local(
+        x_batch, x_row_bytes, sx_batch, sx_row_bytes, ag_local_chunks_.data(),
+        static_cast<int>(ag_local_chunks_.size()), ag_full_region_, ipc, streams, caller_stream));
 
       if (m_local_ > 0) {
         launch_gemm(x_batch, sx_batch, out_batch + local_row_offset_ * out_row_bytes, m_local_,
@@ -916,7 +917,8 @@ class Plan {
         const int rows = ag_peer_chunks_[c];
         const int slot = static_cast<int>(c % kTp2CeSlots);
         const int64_t x_bytes = int64_t(rows) * x_row_bytes;
-        char* local_slot = local_data_base + static_cast<size_t>(slot) * static_cast<size_t>(slot_cap);
+        char* local_slot =
+          local_data_base + static_cast<size_t>(slot) * static_cast<size_t>(slot_cap);
         const char* slot_sx = sx_row_bytes > 0 ? (local_slot + x_bytes) : nullptr;
 
         C10_CUDA_CHECK(ce_tp2_ag_wait_slot(slot, ipc, caller_stream));
@@ -1005,9 +1007,9 @@ class Plan {
   void run_fp8_rows(const at::Tensor& a, const at::Tensor& b, const at::Tensor& out,
                     const float* a_scale_ptr, const float* w_scale_ptr) const {
     const bool is_unit = mode_ == kModeUnitE4m3;
-    const at::Tensor aligned_a = prepare_fp8_operands(
-      a, b, out, m_, m_, is_unit ? at::kFloat8_e4m3fn : at::kBFloat16,
-      "Expected A[M,K], W[N,K], D[M,N]");
+    const at::Tensor aligned_a =
+      prepare_fp8_operands(a, b, out, m_, m_, is_unit ? at::kFloat8_e4m3fn : at::kBFloat16,
+                           "Expected A[M,K], W[N,K], D[M,N]");
 
     const c10::cuda::CUDAGuard guard(workspace_->device);
     const int64_t out_row_bytes = int64_t(n_) * (is_unit ? kE4m3Bytes : kBf16Bytes);
@@ -1038,8 +1040,8 @@ class Plan {
       });
   }
 
-  void launch_bf16_chunk(const void* x_ptr, const void* w_ptr, void* dst_ptr, int rows,
-                         bool use_lt, cublasLtHandle_t lt_handle, const at::Tensor& w_transposed,
+  void launch_bf16_chunk(const void* x_ptr, const void* w_ptr, void* dst_ptr, int rows, bool use_lt,
+                         cublasLtHandle_t lt_handle, const at::Tensor& w_transposed,
                          const at::TensorOptions& bf16_opts, cudaStream_t stream) const {
     if (use_lt) {
       find_bf16_lt(rows)->run(lt_handle, x_ptr, w_ptr, dst_ptr, stream);
@@ -1112,9 +1114,8 @@ void register_gc_tp_ops(pybind11::module_& ops) {
       "run_scaled_ag",
       [](const Plan& self, const at::Tensor& a_local, const at::Tensor& b,
          const at::Tensor& a_scale_local, const at::Tensor& w_scale, const at::Tensor& out,
-         int /*global_m*/, int /*batch_size*/) {
-        self.run_scaled_ag(a_local, b, a_scale_local, w_scale, out);
-      },
+         int /*global_m*/,
+         int /*batch_size*/) { self.run_scaled_ag(a_local, b, a_scale_local, w_scale, out); },
       pybind11::arg("a_local"), pybind11::arg("b"), pybind11::arg("a_scale_local"),
       pybind11::arg("w_scale"), pybind11::arg("out"), pybind11::arg("global_m") = 0,
       pybind11::arg("batch_size") = 1)

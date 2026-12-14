@@ -127,9 +127,8 @@ def _gather_tp_sp_tokens(
     None,
   )
   if tp_source is None:
-    raise ValueError(
-      f"SeaCache received {tensor.shape[1]} tokens with tp_sequence_parallel=True, "
-      "but no TP process group or mesh is initialized.")
+    raise ValueError(f"SeaCache received {tensor.shape[1]} tokens with tp_sequence_parallel=True, "
+                     "but no TP process group or mesh is initialized.")
   return _all_gather_uneven_tokens(tensor, tp_source)
 
 

@@ -234,9 +234,7 @@ def _run_rank(rank: int, world: int, dtype_name: str) -> None:
     from cache_dit.distributed.tp.layers import ColumnParallelLinear, RowParallelLinear
 
     layer0 = parallelized.language_model.layers[0]
-    col_layers = {
-      name for name, m in layer0.named_modules() if isinstance(m, ColumnParallelLinear)
-    }
+    col_layers = {name for name, m in layer0.named_modules() if isinstance(m, ColumnParallelLinear)}
     row_layers = {name for name, m in layer0.named_modules() if isinstance(m, RowParallelLinear)}
     assert col_layers == {
       "self_attn.q_proj",

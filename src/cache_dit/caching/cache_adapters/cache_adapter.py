@@ -1176,8 +1176,8 @@ class CachedAdapter:
       disable_ray_module_parallelism(transformer)
       if hasattr(transformer, "_original_forward"):
         original_forward = transformer._original_forward
-        transformer.forward = (original_forward.__get__(transformer)
-                               if hasattr(original_forward, "__get__") else original_forward)
+        transformer.forward = (original_forward.__get__(transformer) if hasattr(
+          original_forward, "__get__") else original_forward)
         del transformer._original_forward
       if hasattr(transformer, "_is_cached"):
         del transformer._is_cached

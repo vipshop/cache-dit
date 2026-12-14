@@ -220,13 +220,13 @@ def _ratio_row_counts(
     return None if m < 768 + align else _progressive_row_counts(m, (256, 512), wide_step, align)
   if ratio < 0.55:
     prefix = (64, 256, 512) if ratio < 0.25 else (128, 256, 512)
-    return (None if m < sum(prefix) + align else _progressive_row_counts(
-      m, prefix, wide_step, align))
+    return (None if m < sum(prefix) +
+            align else _progressive_row_counts(m, prefix, wide_step, align))
 
   # Balanced (T_gemm ~= T_comm): steady single-slot chunks align GEMM and DMA 1:1.
   if ratio <= 1.15:
-    first = (max(tile_align, 384)
-             if is_rs else max(tile_align, ((slot_rows * 3) // 4) // tile_align * tile_align))
+    first = (max(tile_align, 384) if is_rs else max(tile_align, ((slot_rows * 3) // 4) //
+                                                    tile_align * tile_align))
     return (None if m < first + slot_rows + align else _progressive_row_counts(
       m, (first, ), slot_rows, align, merge_limit=rs_merge_limit))
 
@@ -270,8 +270,11 @@ def _select_row_counts(
     m, n_pad, spec.row_align, ratio, capacity_bytes=cap, collective=collective))
   if counts is not None:
     return counts
-  return _chunked_row_counts(
-    m, n_pad, align=spec.row_align, target_segs=spec.target_segs, capacity_bytes=cap)
+  return _chunked_row_counts(m,
+                             n_pad,
+                             align=spec.row_align,
+                             target_segs=spec.target_segs,
+                             capacity_bytes=cap)
 
 
 def _rs_row_plans(
@@ -379,9 +382,8 @@ class _DynamicScaledPlan:
       )
     else:
       rows, peer_rows = (), ()
-    return self._native_plan(
-      *_native_plan_args(workspace, (m, self._n_pad, self._k_pad), self._mode_id, rows, peer_rows,
-                         self._collective, batch_size))
+    return self._native_plan(*_native_plan_args(workspace, (
+      m, self._n_pad, self._k_pad), self._mode_id, rows, peer_rows, self._collective, batch_size))
 
   def _plan_for(self, m: int, batch_size: int = 1) -> object:
     key = (m, batch_size)
@@ -423,16 +425,16 @@ class _DynamicScaledPlan:
 
   def run_scaled_rs(self, a: torch.Tensor, weight: torch.Tensor, a_scale: torch.Tensor,
                     w_scale: torch.Tensor, out: torch.Tensor, batch_size: int) -> None:
-    self._plan_for(a.size(0) // batch_size, batch_size).run_scaled_rs(
-      a, weight, a_scale, w_scale, out)
+    self._plan_for(a.size(0) // batch_size, batch_size).run_scaled_rs(a, weight, a_scale, w_scale,
+                                                                      out)
 
   def run_bf16_rs(self, x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor,
                   batch_size: int) -> None:
     self._plan_for(x.size(0) // batch_size, batch_size).run_bf16_rs(x, weight, out)
 
-  def run_scaled_ag(self, a_local: torch.Tensor, weight: torch.Tensor,
-                    a_scale_local: torch.Tensor, w_scale: torch.Tensor, out: torch.Tensor,
-                    global_m: int, batch_size: int) -> None:
+  def run_scaled_ag(self, a_local: torch.Tensor, weight: torch.Tensor, a_scale_local: torch.Tensor,
+                    w_scale: torch.Tensor, out: torch.Tensor, global_m: int,
+                    batch_size: int) -> None:
     self._plan_for(global_m, batch_size).run_scaled_ag(a_local, weight, a_scale_local, w_scale, out)
 
   def run_bf16_ag(self, x_local: torch.Tensor, weight: torch.Tensor, out: torch.Tensor,
@@ -855,8 +857,7 @@ def open_fp8_overlap_session(
 
 
 def _unpack_plan_request(
-  req: PlanRequest,
-) -> tuple[Shape, str | None, Sequence[int] | None, str, int]:
+  req: PlanRequest, ) -> tuple[Shape, str | None, Sequence[int] | None, str, int]:
   if len(req) == 3:
     shape, mode, counts = req
     return shape, mode, counts, "all_reduce", 1
@@ -913,15 +914,15 @@ def fp8_overlap_plans(
     if mode == "svdq_w8a8" and m % 128:
       request_error = "SVDQ W8A8 overlap requires M multiple of 128"
       break
-    if counts is not None and (any(type(r) is not int or r <= 0 for r in counts)
-                               or sum(counts) != m):
+    if counts is not None and (any(type(r) is not int or r <= 0
+                                   for r in counts) or sum(counts) != m):
       request_error = "Positive row counts must cover M"
       break
     if mode == "svdq_w8a8" and counts is not None and any(r % 128 for r in counts):
       request_error = "SVDQ W8A8 row segments must be multiples of 128"
       break
-    parsed.append(((m, n, k), mode, None if counts is None else tuple(counts), collective,
-                   batch_size))
+    parsed.append(
+      ((m, n, k), mode, None if counts is None else tuple(counts), collective, batch_size))
 
   # Unit-scale E4M3 requires equal local Kpad; AG requires equal global M & Kpad.
   signatures: list[tuple[tuple[int, ...], str | None, object]] = []

@@ -993,11 +993,13 @@ def test_auto_uaa_stays_on_chunked_entry_for_rank_invariant_resolution(monkeypat
   uneven_q = torch.empty(1, 4, 7, 32)
   assert not attn_register._head_chunk_groups_are_chunked(config, lambda: None, uneven_q)
   sentinel = object()
-  monkeypatch.setattr(ulysses_mod.UlyssesAttention, "forward", staticmethod(lambda *a, **k: sentinel))
+  monkeypatch.setattr(ulysses_mod.UlyssesAttention, "forward",
+                      staticmethod(lambda *a, **k: sentinel))
   ctx = types.SimpleNamespace()
-  out = ulysses_mod.UlyssesAttentionHeadChunk.forward(
-    ctx, uneven_q, uneven_q, uneven_q, torch.ones(1, 1, 4, 4), 0.0, False, None, True, False, None,
-    lambda *a, **k: None, None, config)
+  out = ulysses_mod.UlyssesAttentionHeadChunk.forward(ctx, uneven_q, uneven_q, uneven_q,
+                                                      torch.ones(1, 1, 4,
+                                                                 4), 0.0, False, None, True, False,
+                                                      None, lambda *a, **k: None, None, config)
   assert out is sentinel
 
 
@@ -1167,8 +1169,8 @@ def test_uaa_head_chunk_uneven_post_tp_heads_fallback(monkeypatch):
 
   with pytest.raises(ValueError, match="divisible by the Ulysses degree"):
     ulysses_module.UlyssesAttentionHeadChunk.forward(SimpleNamespace(), uneven_q, uneven_q,
-                                                     uneven_q, None, 0.0, False, None, False,
-                                                     False, None, lambda: None, None, explicit_cfg)
+                                                     uneven_q, None, 0.0, False, None, False, False,
+                                                     None, lambda: None, None, explicit_cfg)
 
 
 def test_head_chunk_rejects_compiled_cudagraphs_after_eager_validation(monkeypatch):
@@ -1179,8 +1181,8 @@ def test_head_chunk_rejects_compiled_cudagraphs_after_eager_validation(monkeypat
   query = torch.empty(1, 4, 4, 8, dtype=torch.bfloat16)
   group = SimpleNamespace(group_name="already_validated_group")
   monkeypatch.setattr(ulysses_module, "_ulysses_process_group", lambda cfg: group)
-  monkeypatch.setattr(ulysses_module, "_validate_head_chunk_qkv",
-                      lambda q, k, v, world: (q.shape[0], q.shape[1], q.shape[2], q.shape[3]))
+  monkeypatch.setattr(ulysses_module, "_validate_head_chunk_qkv", lambda q, k, v, world:
+                      (q.shape[0], q.shape[1], q.shape[2], q.shape[3]))
   monkeypatch.setattr(ulysses_module.dist, "get_world_size", lambda grp: 2)
   monkeypatch.setattr(ulysses_module, "_resolve_head_chunk_groups", lambda *args, **kwargs: 2)
   monkeypatch.setattr(ulysses_module, "_ensure_ordered_collective_effects", lambda: None)

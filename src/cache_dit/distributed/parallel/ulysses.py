@@ -511,11 +511,11 @@ class UlyssesAttentionHeadChunk(torch.autograd.Function):
     requested_groups = int(getattr(_cp_config, "ulysses_head_chunk_groups", 0) or 0)
     quant = _validate_head_chunk_quantized_dtype(_cp_config, query)
     ulysses_degree = int(getattr(_cp_config, "ulysses_degree", 1) or 1)
-    if (uneven and requested_groups in (0, 1) and query.dim() == 4
-        and ulysses_degree > 1 and query.shape[2] % ulysses_degree != 0):
-      return UlyssesAttention.forward(
-        ctx, query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa, return_lse,
-        cp_gqa_strategy, forward_op, backward_op, _cp_config)
+    if (uneven and requested_groups in (0, 1) and query.dim() == 4 and ulysses_degree > 1
+        and query.shape[2] % ulysses_degree != 0):
+      return UlyssesAttention.forward(ctx, query, key, value, attn_mask, dropout_p, is_causal,
+                                      scale, enable_gqa, return_lse, cp_gqa_strategy, forward_op,
+                                      backward_op, _cp_config)
     _validate_head_chunk_attention_options(attn_mask, dropout_p, is_causal, enable_gqa, return_lse,
                                            cp_gqa_strategy)
     group = _ulysses_process_group(_cp_config)
@@ -546,11 +546,11 @@ class UlyssesAttentionHeadChunk(torch.autograd.Function):
     # of reporting the disagreement.
     reject_cudagraphs = torch.compiler.is_compiling() and torch._inductor.config.triton.cudagraphs
     if reject_cudagraphs or _needs_head_chunk_schedule_validation(group):
-      _validate_head_chunk_schedule(
-        group, query.device, batch,
-        tuple(sizes) if sizes else seq_local, num_global_heads, head_dim, query.dtype,
-        getattr(forward_op, "__name__", None) or repr(forward_op), world_size, head_groups, quant,
-        reject_cudagraphs)
+      _validate_head_chunk_schedule(group, query.device, batch,
+                                    tuple(sizes) if sizes else seq_local, num_global_heads,
+                                    head_dim, query.dtype,
+                                    getattr(forward_op, "__name__", None) or repr(forward_op),
+                                    world_size, head_groups, quant, reject_cudagraphs)
     if head_groups == 1:
       # One group is a single full-head exchange, i.e. exactly the standard Ulysses protocol. Reuse it
       # instead of paying the pack/unpack of the chunked path for no chunking benefit.

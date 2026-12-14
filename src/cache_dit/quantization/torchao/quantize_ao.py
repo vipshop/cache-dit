@@ -77,15 +77,13 @@ def _check_tp_sp_per_tensor_guard(
   quantize_config: QuantizeConfig,
 ) -> None:
   sp_layers = [
-    (name, *submod._source_layer_names)
-    for name, submod in module.named_modules()
-    if isinstance(submod, TensorParallelLinear)
-    and (submod.layout.input_layout == "shard_seq" or submod.layout.output_layout == "shard_seq")
+    (name, *submod._source_layer_names) for name, submod in module.named_modules()
+    if isinstance(submod, TensorParallelLinear) and (
+      submod.layout.input_layout == "shard_seq" or submod.layout.output_layout == "shard_seq")
   ]
   is_text_encoder = getattr(module, "_parallelized_component", None) == "text_encoder"
-  if not sp_layers and (
-      is_text_encoder
-      or not getattr(getattr(module, "_parallelism_config", None), "tp_sequence_parallel", False)):
+  if not sp_layers and (is_text_encoder or not getattr(getattr(module, "_parallelism_config", None),
+                                                       "tp_sequence_parallel", False)):
     return
   from ...distributed.config import validate_tp_compatibility
 
@@ -654,9 +652,9 @@ def _basic_filter_fn(
 
     # If precision_plan is specified, only quantize the layers allowed by the current plan pass.
     if (quant_ctx.precision_plan is not None and not quant_ctx.precision_plan_pass_applied
-        and quant_ctx.layers_allowed_to_quantize and not any(
-          allow_name in cand for allow_name in quant_ctx.layers_allowed_to_quantize
-          for cand in candidate_names)):
+        and quant_ctx.layers_allowed_to_quantize
+        and not any(allow_name in cand for allow_name in quant_ctx.layers_allowed_to_quantize
+                    for cand in candidate_names)):
       return False
 
     exclude_name = quant_ctx.get_exclude_name(name, m)

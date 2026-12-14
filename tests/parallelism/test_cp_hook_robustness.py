@@ -186,8 +186,8 @@ def test_hook_registry_preserves_forward_signature():
   nf_reg = HookRegistry.check_if_exists_or_initialize(nf_mod)
   nf_reg.register_hook(_NewFwdHook(), "nf")
   nf_reg.register_hook(_TagHook("inner"), "inner", inner=True)
-  for remove_name, expected in ((None, ["nf:pre", "pre:inner", "post:inner", "nf:post"]),
-                                ("inner", ["nf:pre", "nf:post"]), ("nf", [])):
+  for remove_name, expected in ((None, ["nf:pre", "pre:inner", "post:inner",
+                                        "nf:post"]), ("inner", ["nf:pre", "nf:post"]), ("nf", [])):
     if remove_name:
       nf_reg.remove_hook(remove_name)
     events.clear()

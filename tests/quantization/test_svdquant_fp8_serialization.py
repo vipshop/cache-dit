@@ -186,8 +186,7 @@ def test_svdq_fp8_tp_layer_quantize_and_serialize_rejection(tmp_path: Path, monk
     with pytest.raises(NotImplementedError, match="SVDQ-W4A8"):
       quantize_svdq_wNaN(
         model,
-        QuantizeConfig(quant_type="svdq_w4a8_r32_dq", backend="cache_dit",
-                       regional_quantize=False),
+        QuantizeConfig(quant_type="svdq_w4a8_r32_dq", backend="cache_dit", regional_quantize=False),
       )
 
   quantized = cache_dit.quantize(
@@ -205,16 +204,16 @@ def test_svdq_fp8_tp_layer_quantize_and_serialize_rejection(tmp_path: Path, monk
   # Non-TP leaf quantization preserves HookRegistry entries.
   hook_mod = nn.Module()
   hook_mod.proj_out = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
-  HookRegistry.check_if_exists_or_initialize(hook_mod.proj_out).register_hook(ModelHook(),
-                                                                              "cp_keep")
+  HookRegistry.check_if_exists_or_initialize(hook_mod.proj_out).register_hook(
+    ModelHook(), "cp_keep")
   _quantize_svdq_wNaN(
     hook_mod,
     QuantizeConfig(quant_type="svdq_fp8_r32_dq", backend="cache_dit", regional_quantize=False),
     lambda lin, *_a, **_kw: nn.Linear(lin.in_features, lin.out_features, bias=False),
     precision="fp8",
   )
-  assert HookRegistry.check_if_exists_or_initialize(hook_mod.proj_out).get_hook(
-    "cp_keep") is not None
+  assert HookRegistry.check_if_exists_or_initialize(
+    hook_mod.proj_out).get_hook("cp_keep") is not None
 
 
 @requires_fp8_cuda

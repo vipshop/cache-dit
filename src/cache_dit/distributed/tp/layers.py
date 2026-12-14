@@ -49,9 +49,8 @@ def _call_local_linear(
 
 def _require_3d_seq_dim_1(tensor: torch.Tensor, seq_dim: int, op_name: str) -> None:
   if tensor.ndim != 3 or seq_dim != 1:
-    raise ValueError(
-      f"{op_name} expects 3D input with seq_dim=1, got shape={tuple(tensor.shape)} "
-      f"and seq_dim={seq_dim}.")
+    raise ValueError(f"{op_name} expects 3D input with seq_dim=1, got shape={tuple(tensor.shape)} "
+                     f"and seq_dim={seq_dim}.")
 
 
 def local_chunk_bounds(size: int, tp_size: int, tp_rank: int) -> tuple[int, int]:
@@ -78,13 +77,13 @@ class TensorParallelLinear(nn.Module):
   """Base module composing a plain local ``self.linear`` with explicit TP collectives."""
 
   def __init__(
-    self,
-    linear: nn.Module,
-    runtime: TPGroupRuntime,
-    shard_spec: LinearShardSpec,
-    layout: ActivationLayout,
-    *,
-    source_layer_names: tuple[str, ...] = (),
+      self,
+      linear: nn.Module,
+      runtime: TPGroupRuntime,
+      shard_spec: LinearShardSpec,
+      layout: ActivationLayout,
+      *,
+      source_layer_names: tuple[str, ...] = (),
   ) -> None:
     super().__init__()
     self.linear = linear
@@ -145,13 +144,13 @@ class ColumnParallelLinear(TensorParallelLinear):
   """Column-parallel linear layer keeping ``bias_local`` inside ``self.linear``."""
 
   def __init__(
-    self,
-    linear: nn.Module,
-    runtime: TPGroupRuntime,
-    shard_spec: LinearShardSpec,
-    layout: ActivationLayout,
-    *,
-    source_layer_names: tuple[str, ...] = (),
+      self,
+      linear: nn.Module,
+      runtime: TPGroupRuntime,
+      shard_spec: LinearShardSpec,
+      layout: ActivationLayout,
+      *,
+      source_layer_names: tuple[str, ...] = (),
   ) -> None:
     super().__init__(
       linear=linear,
@@ -213,9 +212,8 @@ class ColumnParallelLinear(TensorParallelLinear):
     *,
     prequantize: bool = True,
   ) -> torch.Tensor:
-    out = (self._forward_shard_seq(input, activation, prequantize)
-           if self.layout.input_layout == "shard_seq" else
-           _call_local_linear(self.linear, input, activation))
+    out = (self._forward_shard_seq(input, activation, prequantize) if self.layout.input_layout
+           == "shard_seq" else _call_local_linear(self.linear, input, activation))
     if self.layout.output_layout == "replicate" and self.runtime.tp_size > 1:
       return collectives.all_gather_features(out, self.runtime.group_name)
     return out
@@ -225,14 +223,14 @@ class RowParallelLinear(TensorParallelLinear):
   """Row-parallel linear layer adding full ``self.bias`` once after cross-rank reduction."""
 
   def __init__(
-    self,
-    linear: nn.Module,
-    runtime: TPGroupRuntime,
-    shard_spec: LinearShardSpec,
-    layout: ActivationLayout,
-    *,
-    bias: nn.Parameter | torch.Tensor | None = None,
-    source_layer_names: tuple[str, ...] = (),
+      self,
+      linear: nn.Module,
+      runtime: TPGroupRuntime,
+      shard_spec: LinearShardSpec,
+      layout: ActivationLayout,
+      *,
+      bias: nn.Parameter | torch.Tensor | None = None,
+      source_layer_names: tuple[str, ...] = (),
   ) -> None:
     if layout.input_layout == "shard_seq":
       raise ValueError("RowParallelLinear does not support input_layout='shard_seq'.")
@@ -289,14 +287,14 @@ class RowParallelLinear(TensorParallelLinear):
     if geom is not None:
       _require_3d_seq_dim_1(local_x, self.layout.seq_dim, "Overlap ReduceScatter")
     rows = local_x.numel() // local_x.shape[-1]
-    out_shape = ((geom.batch_size, geom.local_seq_len, weight.shape[0])
-                 if geom is not None else (*local_x.shape[:-1], weight.shape[0]))
+    out_shape = ((geom.batch_size, geom.local_seq_len, weight.shape[0]) if geom is not None else
+                 (*local_x.shape[:-1], weight.shape[0]))
     if rows == 0:
       return local_x.new_empty(out_shape)
     flat = local_x.reshape(rows, local_x.shape[-1]).contiguous()
     if geom is not None:
-      out = overlap_ops.overlap_bf16_gemm_reducescatter(flat, weight, active_plan,
-                                                        geom.batch_size, geom.local_seq_len)
+      out = overlap_ops.overlap_bf16_gemm_reducescatter(flat, weight, active_plan, geom.batch_size,
+                                                        geom.local_seq_len)
       return out.reshape(out_shape)
     out = overlap_ops.overlap_bf16_gemm_allreduce(flat, weight, active_plan)
     return out.reshape(out_shape)
@@ -320,8 +318,7 @@ class RowParallelLinear(TensorParallelLinear):
     plan_key = geom.global_seq_len if geom is not None else qx.size(0)
     active_plan = self._active_overlap_plan(plan_key)
     if active_plan is not None:
-      out = self.linear.forward_overlap_rowwise_quant(qx, sx, leading_shape, active_plan,
-                                                      geom=geom)
+      out = self.linear.forward_overlap_rowwise_quant(qx, sx, leading_shape, active_plan, geom=geom)
       return self._finalize_output(out, activation)
     partial_out = self.linear.forward_quant(qx, sx, leading_shape)
     return self._finalize_output(self._reduce_partial(partial_out, leading_shape), activation)

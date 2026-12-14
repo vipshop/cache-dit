@@ -148,8 +148,7 @@ def _adaln_cached_forward(self: torch.nn.Module, temb: torch.Tensor):
   num_rows = temb.size(0)
   bank = getattr(self, f"_adaln_bank_{num_rows}", None)
   if bank is None:
-    raise RuntimeError(
-      f"AdaLN online plan has no precomputed tables for num_timesteps={num_rows}.")
+    raise RuntimeError(f"AdaLN online plan has no precomputed tables for num_timesteps={num_rows}.")
   packed = bank.index_select(0, self._adaln_active_idx).squeeze(0)
   return packed.unbind(0) if self._adaln_is_tuple else packed[0]
 
@@ -243,13 +242,16 @@ def install_adaln_plan_cache(
     if orig_forward is not None:
       target.forward = orig_forward
     for buf_name in [
-      name for name in list(target._buffers)
-      if name.startswith(("_adaln_bank_", "_adaln_known_tembs_")) or name == "_adaln_active_idx"
+        name for name in list(target._buffers)
+        if name.startswith(("_adaln_bank_", "_adaln_known_tembs_")) or name == "_adaln_active_idx"
     ]:
       del target._buffers[buf_name]
 
   grouped_plans: Dict[int, Dict[int, List[torch.Tensor]]] = {
-    id(module): {num_rows: [] for num_rows in grouped_tembs}
+    id(module): {
+      num_rows: []
+      for num_rows in grouped_tembs
+    }
     for _, module in modules
   }
   is_tuple_map: Dict[int, bool] = {}
@@ -273,11 +275,13 @@ def install_adaln_plan_cache(
     # Return freed CUDA allocator segments (e.g. parked TP shards) before later allocations.
     torch.cuda.empty_cache()
 
-  active_idx_buf = (torch.zeros(1, dtype=torch.int64, device=device)
-                    if has_time_embedder else None)
+  active_idx_buf = (torch.zeros(1, dtype=torch.int64, device=device) if has_time_embedder else None)
   ctx = _AdalnPlanContext(
     key_to_idx=key_to_idx,
-    sentinel_by_rows={num_rows: len(group) for num_rows, group in grouped_tembs.items()},
+    sentinel_by_rows={
+      num_rows: len(group)
+      for num_rows, group in grouped_tembs.items()
+    },
     active_idx_buf=active_idx_buf,
   )
   old_hook = getattr(root, "_adaln_time_embedder_hook", None)
@@ -286,9 +290,9 @@ def install_adaln_plan_cache(
   if has_time_embedder:
     with torch.no_grad():
       for num_rows, group in grouped_tembs.items():
-        known = torch.stack([
-          t.detach().to(device=device, dtype=torch.float32).contiguous() for t in group
-        ], dim=0).contiguous()
+        known = torch.stack(
+          [t.detach().to(device=device, dtype=torch.float32).contiguous() for t in group],
+          dim=0).contiguous()
         time_embedder.register_buffer(f"_adaln_known_tembs_{num_rows}", known, persistent=False)
     time_embedder.register_buffer("_adaln_active_idx", active_idx_buf, persistent=False)
     root._adaln_time_embedder_hook = time_embedder.register_forward_hook(

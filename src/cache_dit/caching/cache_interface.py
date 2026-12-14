@@ -67,8 +67,9 @@ def _validate_tp_quantize_configs(
 ) -> None:
   if parallelism_config is None and quantize_config is None:
     return
-  attached_mods = (BlockAdapter.flatten([pipe_or_adapter.transformer]) if isinstance(
-    pipe_or_adapter, BlockAdapter) and pipe_or_adapter.transformer is not None else
+  attached_mods = (BlockAdapter.flatten([
+    pipe_or_adapter.transformer
+  ]) if isinstance(pipe_or_adapter, BlockAdapter) and pipe_or_adapter.transformer is not None else
                    [mod for _, mod in iter_transformer_modules(pipe_or_adapter)])
   par_configs = [
     pc for pc in (
@@ -79,7 +80,8 @@ def _validate_tp_quantize_configs(
   if not par_configs:
     return
   quant_types = {
-    qt for qt in (
+    qt
+    for qt in (
       getattr(quantize_config, "quant_type", None),
       *(getattr(getattr(mod, "_quantize_config", None), "quant_type", None)
         for mod in attached_mods),

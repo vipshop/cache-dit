@@ -404,7 +404,10 @@ def _run_hybrid_tp_sp_ulysses_cuda(rank: int, port: int) -> None:
     base_pc = ParallelismConfig(ulysses_size=2, tp_size=2, tp_sequence_parallel=True)
 
     def _clone_pc(**kwargs) -> ParallelismConfig:
-      pc = ParallelismConfig(ulysses_size=2, tp_size=2, tp_sequence_parallel=True, use_ray=True,
+      pc = ParallelismConfig(ulysses_size=2,
+                             tp_size=2,
+                             tp_sequence_parallel=True,
+                             use_ray=True,
                              **kwargs)
       pc.use_ray = False
       for attr in ("_mesh", "_cp_mesh", "_tp_mesh", "_flat_mesh", "_flat_cp_mesh", "_flat_tp_mesh",
@@ -420,11 +423,19 @@ def _run_hybrid_tp_sp_ulysses_cuda(rank: int, port: int) -> None:
 
     # 1. Head-chunk + UAA + FP8 quant comm + TP-SP + tp_overlap + FP8 fused MLP + lockstep cache.
     inputs = _inputs(device, dtype=torch.bfloat16, image_rows=8, text_tokens=5)
-    ref = _build(device, dtype=torch.bfloat16, num_heads=8, head_dim=32, hidden_size=64,
+    ref = _build(device,
+                 dtype=torch.bfloat16,
+                 num_heads=8,
+                 head_dim=32,
+                 hidden_size=64,
                  ffn_dim=128)
     with torch.no_grad():
       ref_out = ref(**inputs)[0]
-    dit = _build(device, dtype=torch.bfloat16, num_heads=8, head_dim=32, hidden_size=64,
+    dit = _build(device,
+                 dtype=torch.bfloat16,
+                 num_heads=8,
+                 head_dim=32,
+                 hidden_size=64,
                  ffn_dim=128)
     cache_dit.enable_cache(
       dit,
@@ -433,9 +444,13 @@ def _run_hybrid_tp_sp_ulysses_cuda(rank: int, port: int) -> None:
         ulysses_anything=True,
         ulysses_head_chunk=True,
         ulysses_head_chunk_groups=2,
-        quant_communicate_kwargs={"bits": 8, "quant_type": "per_group_16"},
+        quant_communicate_kwargs={
+          "bits": 8,
+          "quant_type": "per_group_16"
+        },
       ),
-      quantize_config=QuantizeConfig(quant_type="float8_per_row", backend="cache_dit",
+      quantize_config=QuantizeConfig(quant_type="float8_per_row",
+                                     backend="cache_dit",
                                      fp8_fused_mlp=True),
     )
     orig_gather = primitives._gather_sizes
@@ -453,18 +468,27 @@ def _run_hybrid_tp_sp_ulysses_cuda(rank: int, port: int) -> None:
         out1 = dit(**inputs)[0]
         g1 = gathers[0] - g0
       _assert_all(g0 == 3 and g1 == 0, f"expected lockstep gathers (3, 0), got ({g0}, {g1})")
-      _assert_all(_relative(out0, ref_out) < 0.05 and torch.equal(out0, out1),
-                  f"head_chunk+UAA+FP8+overlap parity failed: rel={_relative(out0, ref_out):.3e}")
+      _assert_all(
+        _relative(out0, ref_out) < 0.05 and torch.equal(out0, out1),
+        f"head_chunk+UAA+FP8+overlap parity failed: rel={_relative(out0, ref_out):.3e}")
     finally:
       primitives._gather_sizes = orig_gather
       release_tp_overlap(dit)
 
     # 2. Auto head-chunk + UAA with uneven post-TP heads (6 / tp2 = 3, indivisible by ulysses=2).
-    ref_uh = _build(device, dtype=torch.bfloat16, num_heads=6, head_dim=32, hidden_size=64,
+    ref_uh = _build(device,
+                    dtype=torch.bfloat16,
+                    num_heads=6,
+                    head_dim=32,
+                    hidden_size=64,
                     ffn_dim=128)
     with torch.no_grad():
       ref_uh_out = ref_uh(**inputs)[0]
-    dit_uh = _build(device, dtype=torch.bfloat16, num_heads=6, head_dim=32, hidden_size=64,
+    dit_uh = _build(device,
+                    dtype=torch.bfloat16,
+                    num_heads=6,
+                    head_dim=32,
+                    hidden_size=64,
                     ffn_dim=128)
     cache_dit.enable_cache(
       dit_uh,
@@ -472,12 +496,17 @@ def _run_hybrid_tp_sp_ulysses_cuda(rank: int, port: int) -> None:
     )
     with torch.no_grad():
       out_uh = dit_uh(**inputs)[0]
-    _assert_all(_relative(out_uh, ref_uh_out) < 0.02,
-                f"uneven post-TP head fallback failed: rel={_relative(out_uh, ref_uh_out):.3e}")
+    _assert_all(
+      _relative(out_uh, ref_uh_out) < 0.02,
+      f"uneven post-TP head fallback failed: rel={_relative(out_uh, ref_uh_out):.3e}")
 
     # 3. Eager forward before compile_repeated_blocks(triton.cudagraphs=True) must still fail fast.
     dynamo.reset()
-    dit_cg = _build(device, dtype=torch.bfloat16, num_heads=8, head_dim=32, hidden_size=64,
+    dit_cg = _build(device,
+                    dtype=torch.bfloat16,
+                    num_heads=8,
+                    head_dim=32,
+                    hidden_size=64,
                     ffn_dim=128)
     cache_dit.enable_cache(
       dit_cg,

@@ -520,8 +520,8 @@ class FastH3Transformer3DModel(MiniMaxH3Transformer3DModel):
       is_active = proj is not None and (weight is None or bool(torch.count_nonzero(weight).item()))
       flags.append(int(is_active))
     if tp_group is not None and torch.distributed.is_initialized():
-      device = (torch.device("cpu") if torch.distributed.get_backend(tp_group) == "gloo" else
-                next((p.device for p in self.parameters()), torch.device("cpu")))
+      device = (torch.device("cpu") if torch.distributed.get_backend(tp_group) == "gloo" else next(
+        (p.device for p in self.parameters()), torch.device("cpu")))
       reduced = torch.tensor(flags, dtype=torch.int32, device=device)
       torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.MAX, group=tp_group)
       flags = reduced.tolist()

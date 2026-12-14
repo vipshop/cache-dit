@@ -56,10 +56,9 @@ def fork_rng_for(
   elif all_devices:
     target_devices = _accelerator_devices()
   else:
-    target_devices = sorted({
-      param.device.index
-      for param in module.parameters() if param.device.type == device_type
-    })
+    target_devices = sorted(
+      {param.device.index
+       for param in module.parameters() if param.device.type == device_type})
   return torch.random.fork_rng(devices=target_devices, device_type=device_type)
 
 

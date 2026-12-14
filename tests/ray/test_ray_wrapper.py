@@ -1269,8 +1269,8 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
       return self
 
   for par_cfg, expected_order in (
-      (ParallelismConfig(tp_size=2), ["enable_cache:cpu", "to:meta"]),
-      (ParallelismConfig(ulysses_size=2), ["to:meta", "enable_cache:meta"]),
+    (ParallelismConfig(tp_size=2), ["enable_cache:cpu", "to:meta"]),
+    (ParallelismConfig(ulysses_size=2), ["to:meta", "enable_cache:meta"]),
   ):
     worker = object.__new__(ray_worker.DiTTransformerWorker)
     worker.device = torch.device("meta")

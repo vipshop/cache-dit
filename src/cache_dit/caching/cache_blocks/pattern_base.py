@@ -223,8 +223,8 @@ class CachedBlocks_Pattern_Base(torch.nn.Module):
         return sharded
       if (fallback is None and sharded.shape != hidden_states.shape
           and sharded.ndim == len(target_shape)
-          and all(t <= s <= h for t, s, h in zip(target_shape, sharded.shape,
-                                                 hidden_states.shape))):
+          and all(t <= s <= h
+                  for t, s, h in zip(target_shape, sharded.shape, hidden_states.shape))):
         fallback = sharded
     return fallback
 

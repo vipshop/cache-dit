@@ -473,9 +473,8 @@ def test_nvfp4_tp_shard_requantize_and_fused_pass_skip(monkeypatch: pytest.Monke
                                  dim=-1))[1])
   from cache_dit.distributed.tp import collectives as tp_collectives
 
-  monkeypatch.setattr(tp_collectives,
-                      "all_reduce_sum",
-                      lambda t, group_name: (reduce_calls.append(group_name), t * 2)[1])
+  monkeypatch.setattr(tp_collectives, "all_reduce_sum", lambda t, group_name:
+                      (reduce_calls.append(group_name), t * 2)[1])
   x_full = torch.cat(
     [torch.ones(2, 3, 6, dtype=torch.bfloat16),
      torch.full((2, 3, 6), 2.0, dtype=torch.bfloat16)],
@@ -521,6 +520,8 @@ def test_nvfp4_tp_shard_requantize_and_fused_pass_skip(monkeypatch: pytest.Monke
   with pytest.raises(ValueError, match="fp4_fused_mlp=True is not supported"):
     quantize_fp4(
       ff,
-      QuantizeConfig(quant_type="nvfp4", backend="cache_dit", regional_quantize=False,
+      QuantizeConfig(quant_type="nvfp4",
+                     backend="cache_dit",
+                     regional_quantize=False,
                      fp4_fused_mlp=True),
     )

@@ -300,8 +300,10 @@ def test_adaln_plan_compile_fullgraph_graph_break_nan_and_reinstall():
     unseen = adaln_plan_tembeddings(reinstall_tr, [[0.25]])[0]
     want_miss = reinstall_tr.blocks[0].adaln_proj(unseen)
     for steps in ([[0.0], [0.0, 0.999]], [[0.5]]):
-      install_adaln_plan_cache(reinstall_tr, adaln_plan_tembeddings(reinstall_tr, steps),
-                               compute_device="cpu", keep_weights_on="cpu")
+      install_adaln_plan_cache(reinstall_tr,
+                               adaln_plan_tembeddings(reinstall_tr, steps),
+                               compute_device="cpu",
+                               keep_weights_on="cpu")
     table = reinstall_tr.blocks[0].adaln_proj
     assert not hasattr(table, "_adaln_bank_2")
     assert not hasattr(reinstall_tr.time_embedder, "_adaln_known_tembs_2")
@@ -330,8 +332,13 @@ def test_adaln_plan_single_cuda_graph_multistep_replay():
     with torch.no_grad():
       eager_ref = [tr(x0, torch.tensor(s, device=device)).clone() for s in t_steps]
       tembs = adaln_plan_tembeddings(tr, t_steps)
-      compiled = torch.compile(tr, fullgraph=True, dynamic=False,
-                               options={"triton.cudagraphs": True, "deterministic": True})
+      compiled = torch.compile(tr,
+                               fullgraph=True,
+                               dynamic=False,
+                               options={
+                                 "triton.cudagraphs": True,
+                                 "deterministic": True
+                               })
       install_adaln_plan_cache(compiled, tembs, compute_device=device, keep_weights_on="cpu")
       first_outs = [compiled(x0, torch.tensor(s, device=device)).clone() for s in t_steps]
       second_outs = [compiled(x0, torch.tensor(s, device=device)).clone() for s in t_steps]
@@ -357,7 +364,9 @@ def test_tp_adaln_weights_park_on_cpu_and_recompute_on_miss(tmp_path):
 
   from cache_dit.distributed.tp import ColumnParallelLinear, parallelize_module
 
-  dist.init_process_group("nccl", store=dist.FileStore(str(tmp_path / "store"), 1), rank=0,
+  dist.init_process_group("nccl",
+                          store=dist.FileStore(str(tmp_path / "store"), 1),
+                          rank=0,
                           world_size=1)
   try:
     device = torch.device("cuda", 0)

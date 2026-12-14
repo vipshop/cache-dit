@@ -202,7 +202,8 @@ cudaError_t ce_tp2_rs_send_span(const char* src_scratch, int64_t bytes, int send
                                               reinterpret_cast<CUdeviceptr>(src_scratch),
                                               static_cast<size_t>(bytes), streams.ce_stream));
 
-  CACHE_DIT_CUDA_CHECK_RTN(cudaEventRecord(streams.send_buf_free_event[buf_idx], streams.ce_stream));
+  CACHE_DIT_CUDA_CHECK_RTN(
+    cudaEventRecord(streams.send_buf_free_event[buf_idx], streams.ce_stream));
 
   CUstreamBatchMemOpParams publish_op = make_write_u32(&peer_hdr->recv_ready[send_slot], 1u);
   CACHE_DIT_CU_CHECK_RTN(api.batch_mem_op(streams.ce_stream, 1, &publish_op, 0));
@@ -290,10 +291,10 @@ cudaError_t ce_tp2_ag_push_local(const char* x_local, int64_t x_row_bytes, const
       reinterpret_cast<CUdeviceptr>(peer_slot),
       reinterpret_cast<CUdeviceptr>(x_local + row_off * x_row_bytes), x_bytes, streams.ce_stream));
     if (sx_bytes > 0) {
-      CACHE_DIT_CU_CHECK_RTN(api.memcpy_d2d_async(
-        reinterpret_cast<CUdeviceptr>(peer_slot + x_bytes),
-        reinterpret_cast<CUdeviceptr>(sx_local + row_off * sx_row_bytes), sx_bytes,
-        streams.ce_stream));
+      CACHE_DIT_CU_CHECK_RTN(
+        api.memcpy_d2d_async(reinterpret_cast<CUdeviceptr>(peer_slot + x_bytes),
+                             reinterpret_cast<CUdeviceptr>(sx_local + row_off * sx_row_bytes),
+                             sx_bytes, streams.ce_stream));
     }
 
     CUstreamBatchMemOpParams publish_op = make_write_u32(&peer_hdr->recv_ready[slot], 1u);

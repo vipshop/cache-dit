@@ -85,9 +85,9 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
     if kind == "fp8":
       reject_tp_sp_per_tensor_fp8(child, child._cache_dit_native_mode)
     if is_tp:
-      quantized: QW8A8Linear | NVFP4Linear = (
-        QW8A8Linear.from_linear(child.linear, child._cache_dit_native_mode)
-        if kind == "fp8" else NVFP4Linear.from_linear(child.linear))
+      quantized: QW8A8Linear | NVFP4Linear = (QW8A8Linear.from_linear(
+        child.linear, child._cache_dit_native_mode) if kind == "fp8" else NVFP4Linear.from_linear(
+          child.linear))
       child.replace_local_linear(quantized)
       delattr(child, "_cache_dit_native_kind")
       delattr(child, "_cache_dit_native_mode")

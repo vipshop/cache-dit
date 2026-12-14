@@ -72,8 +72,8 @@ class FastH3TensorParallelismPlanner(MiniMaxH3TensorParallelismPlanner):
     sequence_layout: SequenceLayout = "replicated",
     fuse_qkv: bool | None = None,
   ) -> TPPlan:
-    if getattr(transformer, "enable_vsa", False) and not getattr(transformer,
-                                                                 "_vsa_state_resolved", False):
+    if getattr(transformer, "enable_vsa",
+               False) and not getattr(transformer, "_vsa_state_resolved", False):
       transformer.refresh_vsa_gate_state()
     tp_plan = super().build_tp_plan(
       transformer,

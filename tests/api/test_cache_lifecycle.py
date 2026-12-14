@@ -1502,12 +1502,10 @@ def test_import_cache_dit_does_not_eagerly_load_tp_or_overlap():
   import subprocess
   import sys
 
-  code = (
-    "import sys, cache_dit, torch\n"
-    "leaked = [m for m in sys.modules if 'distributed.tp' in m or 'kernels.overlap' in m]\n"
-    "assert not leaked, leaked\n"
-    "ops = [n for n in dir(torch.ops.cache_dit_cuda_ops) if 'overlap' in n]\n"
-    "assert not ops, ops\n"
-  )
+  code = ("import sys, cache_dit, torch\n"
+          "leaked = [m for m in sys.modules if 'distributed.tp' in m or 'kernels.overlap' in m]\n"
+          "assert not leaked, leaked\n"
+          "ops = [n for n in dir(torch.ops.cache_dit_cuda_ops) if 'overlap' in n]\n"
+          "assert not ops, ops\n")
   proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
   assert proc.returncode == 0, proc.stdout + proc.stderr

@@ -1883,23 +1883,55 @@ def test_auto_block_adapter_parallel_probe_and_sp_split_output_index():
   assert AutoBlockAdapter()._probe_fake_for(par_mod, {}) is False
 
   mk = lambda rows: [
-    ProbeCall(fqn=f"blocks.{i}", cls_name="Block", tensor_args=(),
-              bound_tensor_args={"hidden_states": h}, tensor_kwargs={}, non_tensor_kwargs=(),
-              outputs=outs, shapes=shapes, output_is_sequence=True,
+    ProbeCall(fqn=f"blocks.{i}",
+              cls_name="Block",
+              tensor_args=(),
+              bound_tensor_args={"hidden_states": h},
+              tensor_kwargs={},
+              non_tensor_kwargs=(),
+              outputs=outs,
+              shapes=shapes,
+              output_is_sequence=True,
               output_kinds=("tensor", "tensor")) for i, h, outs, shapes in rows
   ]
-  for rows in (
-    ((0, 1, (2, 3), {1: (1, 16, 8), 2: (1, 8, 8), 3: (1, 5, 8)}),
-     (1, 4, (5, 6), {4: (1, 8, 8), 5: (1, 5, 8), 6: (1, 8, 8)})),
-    ((0, 1, (2, 3), {1: (1, 16, 8), 2: (1, 5, 8), 3: (1, 8, 8)}),
-     (1, 4, (5, 6), {4: (1, 8, 8), 5: (1, 5, 8), 6: (1, 16, 8)})),
-  ):
+  case_1 = (
+    (0, 1, (2, 3), {
+      1: (1, 16, 8),
+      2: (1, 8, 8),
+      3: (1, 5, 8)
+    }),
+    (1, 4, (5, 6), {
+      4: (1, 8, 8),
+      5: (1, 5, 8),
+      6: (1, 8, 8)
+    }),
+  )
+  case_2 = (
+    (0, 1, (2, 3), {
+      1: (1, 16, 8),
+      2: (1, 5, 8),
+      3: (1, 8, 8)
+    }),
+    (1, 4, (5, 6), {
+      4: (1, 8, 8),
+      5: (1, 5, 8),
+      6: (1, 16, 8)
+    }),
+  )
+  for rows in (case_1, case_2):
     assert _infer_hidden_output_index(mk(rows), "blocks") == 1
 
   with pytest.raises(ValueError, match=r"\(1, 7, 8\)"):
     _infer_hidden_output_index(
-      mk(((0, 1, (2, 3), {1: (1, 16, 8), 2: (1, 4, 8), 3: (1, 4, 8)}),
-          (1, 4, (5, 6), {4: (1, 8, 8), 5: (1, 7, 8), 6: (1, 7, 8)}))), "blocks")
+      mk(((0, 1, (2, 3), {
+        1: (1, 16, 8),
+        2: (1, 4, 8),
+        3: (1, 4, 8)
+      }), (1, 4, (5, 6), {
+        4: (1, 8, 8),
+        5: (1, 7, 8),
+        6: (1, 7, 8)
+      }))), "blocks")
 
 
 def test_probe_forks_the_rng_of_the_devices_the_probe_runs_on(monkeypatch):

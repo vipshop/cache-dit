@@ -249,8 +249,8 @@ class SVDQW8A8Linear(nn.Module):
     lora_up = self.proj_up if self.rank else None
     from ...kernels import overlap as overlap_ops
 
-    out = overlap_ops.overlap_svdq_w8a8_gemm_allreduce(
-      qact, self.qweight, ascales, self.wscales, lora_act, lora_up, plan, rows)
+    out = overlap_ops.overlap_svdq_w8a8_gemm_allreduce(qact, self.qweight, ascales, self.wscales,
+                                                       lora_act, lora_up, plan, rows)
     return out[:rows, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
 
 

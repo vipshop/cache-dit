@@ -138,7 +138,7 @@ def compile_vae(
     mode = None
     options = {**(options or {}), "triton.cudagraphs": False}
   elif vae_tiled_or_sliced and mode is None and (
-      (options or {}).get("triton.cudagraphs")
+    (options or {}).get("triton.cudagraphs")
       or getattr(torch._inductor.config.triton, "cudagraphs", False)):
     options = {**(options or {}), "triton.cudagraphs": False}
 

@@ -451,6 +451,7 @@ def test_seacache_and_softcache_parallel_resolution_rewire_and_sentinels():
   from cache_dit.caching.cache_contexts.softcache_utils import softcache_rel_l1
 
   class _PerBlockPlanner(TensorParallelismPlanner):
+
     def _apply(self, transformer, parallelism_config, **kwargs):
       transformer.block._cache_dit_tp_runtime = SimpleNamespace(tp_group=tp_grp)
       return transformer, []
@@ -464,8 +465,8 @@ def test_seacache_and_softcache_parallel_resolution_rewire_and_sentinels():
   assert legacy_mgr._get_seacache_tp_group() is tp_grp
 
   standalone_mgr = _manager(_sea_config())
-  standalone_mgr.configure_seacache(
-    parallelism_config=SimpleNamespace(_tp_mesh=SimpleNamespace(get_group=lambda: tp_grp)))
+  standalone_mgr.configure_seacache(parallelism_config=SimpleNamespace(_tp_mesh=SimpleNamespace(
+    get_group=lambda: tp_grp)))
   assert standalone_mgr._get_seacache_tp_group() is tp_grp
 
   with patch.object(dist, "is_initialized", return_value=True), \
@@ -476,7 +477,8 @@ def test_seacache_and_softcache_parallel_resolution_rewire_and_sentinels():
 
   # Two-step enable_cache (ParamsModifier SoftCache) -> TensorParallelismPlanner.apply succeeds.
   cache_dit.enable_cache(
-    BlockAdapter(pipe=pipe, transformer=pipe.transformer,
+    BlockAdapter(pipe=pipe,
+                 transformer=pipe.transformer,
                  blocks=pipe.transformer.transformer_blocks,
                  forward_pattern=ForwardPattern.Pattern_0),
     cache_config=DBCacheConfig(),

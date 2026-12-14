@@ -179,9 +179,8 @@ class TensorParallelismPlanner:
           and parallelism_config.sequence_layout == "token_sharded"):
         override_plan = self._build_sp_runtime_plan(transformer, tp_plan_from_dict(tp_plan))
       elif recorded_layout != parallelism_config.sequence_layout:
-        raise ValueError(
-          f"Checkpoint was converted with sequence_layout={recorded_layout!r}, but "
-          f"{parallelism_config.sequence_layout!r} was requested.")
+        raise ValueError(f"Checkpoint was converted with sequence_layout={recorded_layout!r}, but "
+                         f"{parallelism_config.sequence_layout!r} was requested.")
       apply_tp_plan(
         transformer,
         tp_plan,

@@ -111,9 +111,13 @@ def test_full_transformer_compile_runs_in_place_preserving_signature() -> None:
       return self.linear(hidden_states) + token_tags
 
   tr = _Tiny()
-  args = SimpleNamespace(max_autotune=False, cuda_graph=True, compile_full_graph=True,
-                         disable_compile_repeated_blocks=False, compile_dynamic=False,
-                         parallel_type=None, tp_overlap=False)
+  args = SimpleNamespace(max_autotune=False,
+                         cuda_graph=True,
+                         compile_full_graph=True,
+                         disable_compile_repeated_blocks=False,
+                         compile_dynamic=False,
+                         parallel_type=None,
+                         tp_overlap=False)
   with patch.object(tr, "compile", wraps=tr.compile) as spy:
     assert _compile_transformer_module(args, SimpleNamespace(transformer=tr), tr,
                                        "transformer") is tr

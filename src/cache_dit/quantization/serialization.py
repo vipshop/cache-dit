@@ -584,8 +584,8 @@ def _assign_state_entries(
   if plan is not None:
     _prepare_fused_shells(module, state, plan)
   tp_paths = (set((plan.get("layers") or {}).keys())
-              | {str(f["target_path"]) for f in (plan.get("fused_projections") or ())}
-              if plan is not None else set())
+              | {str(f["target_path"])
+                 for f in (plan.get("fused_projections") or ())} if plan is not None else set())
 
   normalized_state: dict[str, torch.Tensor] = {}
   for name, tensor in state.items():

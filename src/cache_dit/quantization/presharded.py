@@ -98,8 +98,7 @@ def _spec_from_dict(
 
 
 def _boundary_plan_to_dict(
-  plan: Mapping[str, dict[str, SequenceSplitSpec] | SequenceGatherSpec],
-) -> dict[str, object]:
+  plan: Mapping[str, dict[str, SequenceSplitSpec] | SequenceGatherSpec], ) -> dict[str, object]:
   serialized: dict[str, object] = {}
   for pattern, entry in plan.items():
     if isinstance(entry, SequenceGatherSpec):
@@ -124,8 +123,7 @@ def _boundary_plan_to_dict(
 
 
 def _boundary_plan_from_dict(
-  raw: Mapping[str, object],
-) -> dict[str, dict[str, SequenceSplitSpec] | SequenceGatherSpec]:
+  raw: Mapping[str, object], ) -> dict[str, dict[str, SequenceSplitSpec] | SequenceGatherSpec]:
   result: dict[str, dict[str, SequenceSplitSpec] | SequenceGatherSpec] = {}
   for pattern, entry in raw.items():
     if not isinstance(entry, Mapping):
@@ -141,7 +139,8 @@ def _boundary_plan_from_dict(
       raise ValueError(f"Unknown SP boundary entry kind {kind!r} at {pattern!r}.")
     inputs = entry.get("inputs") or {}
     result[str(pattern)] = {
-      str(name): SequenceSplitSpec(
+      str(name):
+      SequenceSplitSpec(
         split_dim=int(spec.get("split_dim", 1)),
         expected_dims=int(spec.get("expected_dims", 3)),
         is_primary=bool(spec.get("is_primary", False)),
@@ -158,16 +157,18 @@ def tp_plan_to_dict(plan: TPPlan, tp_size: int) -> dict[str, object]:
     path: _spec_to_dict(spec, plan.layout_for(path, spec.mode))
     for path, spec in plan.weight_plan.linear_specs.items()
   }
-  fused = [
-    {
-      "target_path": spec.target_path,
-      "source_paths": list(spec.source_paths),
-      "flag_attr": spec.flag_attr,
-      **({"source_out_features": list(spec.source_out_features)}
-         if spec.source_out_features else {}),
-      **_spec_to_dict(spec.shard_spec, plan.layout_for(spec.target_path, spec.shard_spec.mode)),
-    } for spec in plan.weight_plan.fused_projections
-  ]
+  fused = [{
+    "target_path":
+    spec.target_path,
+    "source_paths":
+    list(spec.source_paths),
+    "flag_attr":
+    spec.flag_attr,
+    **({
+      "source_out_features": list(spec.source_out_features)
+    } if spec.source_out_features else {}),
+    **_spec_to_dict(spec.shard_spec, plan.layout_for(spec.target_path, spec.shard_spec.mode)),
+  } for spec in plan.weight_plan.fused_projections]
   attrs = [[a.module_path, a.attr_name, a.divisor] for a in plan.weight_plan.attr_shards]
   data: dict[str, object] = {
     "tp_size": int(tp_size),
@@ -311,8 +312,7 @@ def apply_tp_plan(
 
   tp_plan = tp_plan_override if tp_plan_override is not None else tp_plan_from_dict(plan)
   sharded_paths = [
-    path for path, spec in tp_plan.weight_plan.linear_specs.items()
-    if spec.mode != "replicate"
+    path for path, spec in tp_plan.weight_plan.linear_specs.items() if spec.mode != "replicate"
   ]
   fused_paths = [spec.target_path for spec in tp_plan.weight_plan.fused_projections]
   for path in (*sharded_paths, *fused_paths):

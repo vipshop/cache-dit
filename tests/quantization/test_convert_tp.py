@@ -101,7 +101,8 @@ def test_shard_shape_check_matches_the_recorded_plan() -> None:
   _check_shard_shape(module, _plan("col", tp_size=3), "proj.weight", torch.empty(0, 8), tp_rank=2)
   # Non-divisible fused_projections sums per-source local_chunk_bounds (3*3=9 on r0, 3*2=6 on r1).
   fused_plan = {
-    "tp_size": 2,
+    "tp_size":
+    2,
     "layers": {},
     "fused_projections": [{
       "target_path": "proj",
@@ -306,7 +307,8 @@ def test_presharded_fused_qkv_embedding_and_layout_guard(monkeypatch: pytest.Mon
       linear_specs={"rel_bias": LinearShardSpec(mode="embedding_colwise")},
       fused_projections=[
         FusedProjectionSpec("attn.to_qkv", ("attn.to_q", "attn.to_k", "attn.to_v"),
-                            LinearShardSpec(mode="colwise"), flag_attr="fused_projections"),
+                            LinearShardSpec(mode="colwise"),
+                            flag_attr="fused_projections"),
       ],
       attr_shards=[AttrShardSpec("attn", "heads", 2)],
     ))

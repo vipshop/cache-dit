@@ -31,7 +31,8 @@ namespace cache_dit::gc_tp {
 // =================================================================================================
 //
 // Each TP rank allocates one symmetric-memory IPC slab of
-//   kHeaderBytes + 2 * arena_count * world_size * min(whole_bytes, max_workspace_capacity_bytes(world_size))
+//   kHeaderBytes + 2 * arena_count * world_size * min(whole_bytes,
+//   max_workspace_capacity_bytes(world_size))
 // bytes and maps every peer's slab over PCIe P2P. Each payload arena contains
 // arena_bytes = 2 * world_size * capacity bytes (arena_count is 2 when FlashInfer fallback is
 // enabled, or 1 for Copy-Engine-only sessions):

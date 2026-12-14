@@ -306,8 +306,7 @@ def _check_hybrid_local_weight_shards(rank, device):
   config = ParallelismConfig(**degrees, local_weight_shards=True, extra_parallel_modules=[local_te])
   enable_cache(local_dit, parallelism_config=config)
   _assert_sharded(local_dit, 2)
-  assert isinstance(local_te.model.language_model.layers[-1].self_attn.q_proj,
-                    ColumnParallelLinear)
+  assert isinstance(local_te.model.language_model.layers[-1].self_attn.q_proj, ColumnParallelLinear)
   assert all(type(p) is torch.nn.Parameter for p in local_dit.parameters())
   assert all(type(p) is torch.nn.Parameter for p in local_te.parameters())
 
@@ -511,8 +510,7 @@ def _check_2d_sp_parity_and_consensus(rank, device):
     ref_dit, sp_dit = _build(device), _build(device)
     inputs = _inputs(device, video_rows=video_rows)
     ref_out = ref_dit(**inputs)
-    enable_cache(sp_dit,
-                 parallelism_config=ParallelismConfig(tp_size=2, tp_sequence_parallel=True))
+    enable_cache(sp_dit, parallelism_config=ParallelismConfig(tp_size=2, tp_sequence_parallel=True))
     sp_out = sp_dit(**inputs)
     ok = all(o.shape == r.shape and _relative(o, r) < 1e-5 for o, r in zip(sp_out, ref_out))
     flag = torch.tensor([int(ok)], dtype=torch.int32)

@@ -330,11 +330,11 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
     for i in range(len(transformer.transformer_blocks)):
       prefix = f"transformer_blocks.{i}"
       for path in (
-        f"{prefix}.attn.to_qkv",
-        f"{prefix}.attn.to_q",
-        f"{prefix}.attn.to_k",
-        f"{prefix}.attn.to_v",
-        f"{prefix}.ff.net.0.proj",
+          f"{prefix}.attn.to_qkv",
+          f"{prefix}.attn.to_q",
+          f"{prefix}.attn.to_k",
+          f"{prefix}.attn.to_v",
+          f"{prefix}.ff.net.0.proj",
       ):
         if path in layouts:
           layouts[path] = ActivationLayout("shard_seq", "shard_last")

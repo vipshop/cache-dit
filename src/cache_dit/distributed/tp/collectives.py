@@ -55,8 +55,8 @@ def _unpad_gathered_sequence(
   shape = gathered.shape
   unflat = gathered.reshape(*shape[:seq_dim], geom.tp_size, padded_local, *shape[seq_dim + 1:])
   head = unflat.narrow(seq_dim, 0, rem).flatten(seq_dim, seq_dim + 1)
-  tail = unflat.narrow(seq_dim, rem, geom.tp_size - rem).narrow(
-    seq_dim + 1, 0, base).flatten(seq_dim, seq_dim + 1)
+  tail = unflat.narrow(seq_dim, rem, geom.tp_size - rem).narrow(seq_dim + 1, 0,
+                                                                base).flatten(seq_dim, seq_dim + 1)
   return torch.cat((head, tail), dim=seq_dim)
 
 
@@ -76,8 +76,9 @@ def _pad_sequence_for_reduce_scatter(
   shape = tensor.shape
   head_len = rem * padded_local
   head = tensor.narrow(seq_dim, 0, head_len)
-  tail = tensor.narrow(seq_dim, head_len, geom.global_seq_len - head_len).reshape(
-    *shape[:seq_dim], geom.tp_size - rem, base, *shape[seq_dim + 1:])
+  tail = tensor.narrow(seq_dim, head_len,
+                       geom.global_seq_len - head_len).reshape(*shape[:seq_dim], geom.tp_size - rem,
+                                                               base, *shape[seq_dim + 1:])
   tail = _pad_dim(tail, seq_dim + 1, padded_local - base).flatten(seq_dim, seq_dim + 1)
   return torch.cat((head, tail), dim=seq_dim).contiguous()
 
@@ -113,11 +114,9 @@ def all_gather_fp8_sequence(
     raise ValueError(f"Unsupported FP8 gather mode: {payload.mode!r}.")
   expected_rows = geom.batch_size * geom.local_seq_len
   if payload.qx.ndim != 2 or payload.qx.shape[0] != expected_rows:
-    raise ValueError(
-      f"Expected qx shape ({expected_rows}, Kpad), got {tuple(payload.qx.shape)}.")
+    raise ValueError(f"Expected qx shape ({expected_rows}, Kpad), got {tuple(payload.qx.shape)}.")
   if payload.sx.shape[0] != expected_rows:
-    raise ValueError(
-      f"Expected sx leading dim {expected_rows}, got {tuple(payload.sx.shape)}.")
+    raise ValueError(f"Expected sx leading dim {expected_rows}, got {tuple(payload.sx.shape)}.")
   if geom.tp_size <= 1:
     return payload
 
