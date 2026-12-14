@@ -1,4 +1,5 @@
 import inspect
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -60,14 +61,39 @@ def test_transformer_compile_options_guard_deterministic_capability(monkeypatch)
     "triton.cudagraphs": True,
     "deterministic": True,
   }
-  # max_autotune + cuda_graph + tp_overlap expands mode options so graph_partition stays False.
+  # max_autotune + cuda_graph + tp_overlap expands mode options so graph_partition stays False
+  # while keeping deterministic=True when supported.
   args.max_autotune = True
   assert _transformer_compile_options(args) is None
   args.tp_overlap = True
   assert _transformer_compile_options(args) == {
     **torch._inductor.list_mode_options("max-autotune"),
     "graph_partition": False,
+    "deterministic": True,
   }
+  monkeypatch.setattr("cache_dit.cli.compile.inductor_config",
+                      SimpleNamespace(graph_partition=True))
+  assert _transformer_compile_options(args) == {
+    **torch._inductor.list_mode_options("max-autotune"),
+    "graph_partition": False,
+  }
+
+
+def test_set_compile_configs_graph_partition(monkeypatch) -> None:
+  fake = SimpleNamespace(triton=SimpleNamespace(), graph_partition=True)
+  monkeypatch.setitem(sys.modules, "torch._inductor.config", fake)
+  monkeypatch.setattr(torch._inductor, "config", fake)
+  set_compile_configs(cuda_graphs=False, tp_overlap=True, descent_tuning=False)
+  assert fake.graph_partition is True
+  set_compile_configs(cuda_graphs=True, tp_overlap=True, descent_tuning=False)
+  assert fake.graph_partition is False
+  set_compile_configs(cuda_graphs=True, tp_overlap=True, graph_partition=True, descent_tuning=False)
+  assert fake.graph_partition is True
+  set_compile_configs(cuda_graphs=False, graph_partition=False, descent_tuning=False)
+  assert fake.graph_partition is False
+  delattr(fake, "graph_partition")
+  set_compile_configs(cuda_graphs=True, tp_overlap=True, descent_tuning=False)
+  assert not hasattr(fake, "graph_partition")
 
 
 @pytest.mark.parametrize("configured_dynamic,expected_dynamic", [
@@ -135,6 +161,9 @@ def test_full_transformer_compile_runs_in_place_preserving_signature() -> None:
     assert spy2.call_args.kwargs["options"] == {
       **torch._inductor.list_mode_options("max-autotune"),
       "graph_partition": False,
+      **({
+        "deterministic": True
+      } if hasattr(inductor_config, "deterministic") else {}),
     }
 
 

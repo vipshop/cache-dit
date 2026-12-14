@@ -41,22 +41,21 @@ def _compile_options(args) -> Optional[Dict[str, Any]]:
 
 
 def _transformer_compile_options(args) -> Optional[Dict[str, Any]]:
-  disable_graph_partition = (args.cuda_graph and getattr(args, "tp_overlap", False)
-                             and hasattr(inductor_config, "graph_partition"))
-  if args.max_autotune and disable_graph_partition:
-    return {**list_mode_options("max-autotune"), "graph_partition": False}
-  if args.max_autotune:
-    return None
-  options = dict(_compile_options(args) or {})
   # PyTorch Inductor's graph_partition misclassifies EffectType.ORDERED custom ops (tp_overlap) as
   # cross-device due to their synthetic CPU effect token, shattering 50 blocks into 401 fragments.
   # Disabling graph_partition captures the full transformer including overlap ops into one graph.
+  disable_graph_partition = (args.cuda_graph and getattr(args, "tp_overlap", False)
+                             and hasattr(inductor_config, "graph_partition"))
+  if args.max_autotune and not disable_graph_partition:
+    return None
+  options = (dict(list_mode_options("max-autotune")) if args.max_autotune else dict(
+    _compile_options(args) or {}))
   if disable_graph_partition:
     options["graph_partition"] = False
   # Keep Triton reduction tiling deterministic across repeated-block compiles so
   # live GPU autotune jitter does not perturb FP32 reduction order across denoising
-  # steps. Passing it via `options` re-applies it on every frame compile even when
-  # Dynamo resets global `inductor_config.deterministic` after tracing a frame.
+  # steps. Passing it via options re-applies it on every frame compile even when
+  # Dynamo resets global inductor_config.deterministic after tracing a frame.
   if hasattr(inductor_config, "deterministic"):
     options["deterministic"] = True
   return options

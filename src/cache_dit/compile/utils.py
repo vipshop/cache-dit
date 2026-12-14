@@ -21,6 +21,8 @@ def set_compile_configs(
     capture_scalar_outputs: Optional[bool] = None,
     capture_dynamic_output_shape_ops: Optional[bool] = None,
     cutedsl_enable_autotuning: Optional[bool] = None,  # >= PyTorch 2.11
+    tp_overlap: bool = False,
+    graph_partition: Optional[bool] = None,
     **kwargs,  # other kwargs
 ):
   """Apply cache-dit's recommended global `torch.compile` configuration tweaks.
@@ -45,6 +47,10 @@ def set_compile_configs(
     `torch._dynamo.config.capture_dynamic_output_shape_ops`.
   :param cutedsl_enable_autotuning: Optional override for CUTE DSL autotuning on
     newer PyTorch releases.
+  :param tp_overlap: Whether SM120 TP-Overlap is enabled; with `cuda_graphs=True`,
+    disables Inductor `graph_partition` unless explicitly overridden so ordered
+    overlap ops stay inside one CUDA Graph.
+  :param graph_partition: Optional override for `torch._inductor.config.graph_partition`.
   :param kwargs: Extra compile-related toggles reserved for forward compatibility.
   """
 
@@ -103,6 +109,11 @@ def set_compile_configs(
         "cutedsl_enable_autotuning",
     ):
       inductor_config.cutedsl_enable_autotuning = cutedsl_enable_autotuning
+
+    if graph_partition is None and cuda_graphs and tp_overlap:
+      graph_partition = False
+    if graph_partition is not None and hasattr(inductor_config, "graph_partition"):
+      inductor_config.graph_partition = graph_partition
 
     if not descent_tuning:
       return
