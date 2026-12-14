@@ -247,6 +247,21 @@ class BlockAdapter:
       return
     if self.skip_post_init or self.patch_functor is None:
       return
+    installed = transformers
+    if installed is None:
+      installed = self.transformer
+      if installed is None:
+        installed = getattr(self.pipe, "transformer", None)
+    if isinstance(installed, list):
+      installed = BlockAdapter.flatten(installed)
+    elif installed is not None:
+      installed = [installed]
+    else:
+      installed = []
+    if any(
+        getattr(transformer, "_cache_dit_cache_mode", None) == "v2"
+        or hasattr(transformer, "_cache_dit_v2_installer") for transformer in installed):
+      return
     if transformers is None:
       self.maybe_patchify()
       return
@@ -573,16 +588,24 @@ class BlockAdapter:
   def normalize(
     adapter: "BlockAdapter",
     unique: bool = True,
+    cache_mode: Optional[str] = None,
   ) -> "BlockAdapter":
     """Normalize nested adapter fields into a predictable internal layout.
 
     :param adapter: Adapter to normalize.
     :param unique: Whether duplicated nested entries should be deduplicated.
+    :param cache_mode: Effective cache implementation used to select the signature contract.
     :returns: The normalized adapter.
     """
 
     if getattr(adapter, "_is_normalized", False):
       return adapter
+
+    if normalize_cache_mode(cache_mode) != "v2" and adapter.patch_functor is not None:
+      targets = (adapter.transformer
+                 if isinstance(adapter.transformer, list) else [adapter.transformer])
+      if any(not getattr(transformer, "_is_patched", False) for transformer in targets):
+        adapter.apply_patch_functor("v1")
 
     if BlockAdapter.nested_depth(adapter.transformer) == 0:
       adapter.transformer = [adapter.transformer]
@@ -628,14 +651,14 @@ class BlockAdapter:
     # Some times, the cache_config will be None.
     # So we do not perform unique check here.
     if unique:
-      BlockAdapter.unique(adapter)
+      BlockAdapter.unique(adapter, cache_mode=cache_mode)
 
     adapter._is_normalized = True
 
     return adapter
 
   @classmethod
-  def unique(cls, adapter: "BlockAdapter"):
+  def unique(cls, adapter: "BlockAdapter", cache_mode: Optional[str] = None):
     # NOTE: Users should never call this function
     for i in range(len(adapter.blocks)):
       assert len(adapter.blocks[i]) == len(adapter.blocks_name[i])
@@ -661,7 +684,7 @@ class BlockAdapter:
           forward_pattern=forward_pattern,
           check_num_outputs=adapter.check_num_outputs,
           check_forward_pattern=adapter.check_forward_pattern,
-          v2_contract=adapter.v2_contract,
+          v2_contract=(adapter.v2_contract if normalize_cache_mode(cache_mode) == "v2" else None),
         ), ("No block forward pattern matched, "
             f"supported lists: {ForwardPattern.supported_patterns()}")
 

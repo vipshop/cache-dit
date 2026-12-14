@@ -32,7 +32,9 @@ cache_dit.disable_cache(pipe)
 or the alias `"stacks"`); `"block"` is an alias for `"v2"`. V1 keeps its existing `PatchFunctor`
 implementations. V2 never applies a functor and never silently falls back to v1: it wraps each
 physical block while preserving the stock `transformer.forward`, block-loop order, per-layer KV
-lookup, conditional branches and module/state-dict layout.
+lookup, conditional branches and module/state-dict layout. A v1 `PatchFunctor` rewrites the model
+irreversibly: after using v1 on a functor-based model, create a fresh model before switching to v2;
+`disable_cache` alone cannot restore the pre-functor forward.
 
 ```python
 import cache_dit
@@ -50,11 +52,13 @@ cache_dit.enable_cache(
 output = pipe(...)
 ```
 
-V2 currently supports DBCache, ordinary transformer compilation, context-parallel residual
-reduction, offload and the existing cache lifecycle. SoftCache's padded transformer-level calls,
-full-graph compilation and CUDA Graph are rejected explicitly. Use the registered adapter for
-models with a functor: its internal `V2Contract` declares stock stream names and special-pass
-semantics that generic automatic probing cannot infer safely.
+V2 supports DBCache, ordinary transformer compilation and the existing cache lifecycle. It shares
+CP residual handling with v1 and preserves offload `_old_forward` wrapping. Keep the standard
+enable-before-offload ordering so an external forward wrapper cannot hide positional contract
+inputs. SoftCache's padded transformer-level calls are unsupported; the CLI explicitly rejects
+full-graph compilation and CUDA Graph. Use the registered adapter for models with a functor: its
+internal `V2Contract` declares stock stream names and special-pass semantics that generic automatic
+probing cannot infer safely.
 
 Functional coverage does not imply a cache hit on every pass. A loop update outside a block call
 must not be applied a different number of times after blocks are skipped. V2 therefore computes

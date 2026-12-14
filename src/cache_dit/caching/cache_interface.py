@@ -27,18 +27,18 @@ logger = init_logger(__name__)
 
 def _apply_cache_mode(cache_config: Optional[DBCacheConfig],
                       mode: Optional[str]) -> Optional[DBCacheConfig]:
-  """Apply an explicit CLI/API override and materialize the default v1 implementation.
+  """Apply an explicit CLI/API override while preserving an unspecified mode.
 
   :param cache_config: Cache config that remains the sole runtime carrier of the mode.
   :param mode: Explicit mode override, or None to preserve a model-provided preset.
-  :returns: The input config with a canonical effective mode.
+  :returns: The input config with any explicitly requested mode normalized.
   """
   if cache_config is None:
     if mode is not None:
       raise ValueError("cache mode requires caching to be enabled; pass a DBCacheConfig as well.")
     return None
-  cache_config.mode = (normalize_cache_mode(mode) or normalize_cache_mode(cache_config.mode)
-                       or "v1")
+  explicit_mode = normalize_cache_mode(mode)
+  cache_config.mode = explicit_mode or normalize_cache_mode(cache_config.mode)
   return cache_config
 
 
@@ -145,7 +145,8 @@ def enable_cache(
 
   Calling it again with the same mode on a pipeline that is already cached changes nothing: the
   cache keeps running the configuration it was enabled with. Requesting a different mode raises;
-  release the pipeline with `disable_cache(pipe)` first to apply another one.
+  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor is irreversible, so a
+  functor-based model must be recreated before switching it to v2.
 
   Example::
 
@@ -353,7 +354,8 @@ def _enable_cache_impl(
 
   Calling it again with the same mode on a pipeline that is already cached changes nothing: the
   cache keeps running the configuration it was enabled with. Requesting a different mode raises;
-  release the pipeline with `disable_cache(pipe)` first to apply another one.
+  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor is irreversible, so a
+  functor-based model must be recreated before switching it to v2.
 
   Example::
 
@@ -586,13 +588,17 @@ def _enable_cache_impl(
                                         "parallelism.")
         transformers = [pipe_or_adapter.transformer]
       else:
-        adapter = BlockAdapter.normalize(adapter, unique=False)
+        adapter = BlockAdapter.normalize(adapter,
+                                         unique=False,
+                                         cache_mode=getattr(cache_config, "mode", None))
         transformers = BlockAdapter.flatten(adapter.transformer)
     else:
       if isinstance(pipe_or_adapter, (torch.nn.Module, ModelMixin)):
         transformers = [pipe_or_adapter]
       elif not BlockAdapter.is_normalized(pipe_or_adapter):
-        pipe_or_adapter = BlockAdapter.normalize(pipe_or_adapter, unique=False)
+        pipe_or_adapter = BlockAdapter.normalize(pipe_or_adapter,
+                                                 unique=False,
+                                                 cache_mode=getattr(cache_config, "mode", None))
         transformers = BlockAdapter.flatten(pipe_or_adapter.transformer)
       else:
         transformers = BlockAdapter.flatten(pipe_or_adapter.transformer)

@@ -482,4 +482,4 @@ inject 在 pass 边界 refresh。LTX2 的 STG/modality isolation/坐标变化 ti
 tiny/random CPU 实例覆盖 18 个具体 functor 家族及 Echo 复用路径。每族检查 `mc=0` 对 stock
 逐比特等价、v2 零 functor、v1 仍 patch；可缓存路径必须 `cached_steps>0` 且
 `compute<dispatch`，forced-only 路径必须 `compute=dispatch` 且零命中。通用 v2 与四组模型矩阵
-合计 147 项通过；完整 API 回归还必须从仓库根目录运行，避免工作区同名源码目录遮蔽已安装包。
+合计 153 项通过；完整 API 回归还必须从仓库根目录运行，避免工作区同名源码目录遮蔽已安装包。

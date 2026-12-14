@@ -178,7 +178,13 @@ class CachedBlocks_Pattern_Base(torch.nn.Module):
     original_hidden_states: torch.Tensor,
     hidden_states: torch.Tensor,
   ) -> torch.Tensor:
-    return get_fn_residual(self.transformer_blocks, original_hidden_states, hidden_states)
+    return get_fn_residual(
+      self.transformer_blocks,
+      original_hidden_states,
+      hidden_states,
+      iter_hooks=getattr(self, "_iter_cp_split_hooks", None),
+      shard_fn=getattr(self, "_shard_with_cp_split_hook", None),
+    )
 
   def forward(
     self,

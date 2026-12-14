@@ -782,6 +782,52 @@ def test_enable_cache_mode_alone_creates_the_default_cache_config():
   assert not hasattr(transformer, "_context_kwargs")
 
 
+def test_registered_functor_pipeline_v2_parallelism_never_applies_the_functor():
+  from diffusers import DiffusionPipeline, DiTTransformer2DModel
+  from cache_dit.distributed import ParallelismConfig
+
+  class DiTV2ParallelPipeline(DiffusionPipeline):
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self, steps=2, **kwargs):
+      output = None
+      for _ in range(steps):
+        output = self.transformer(**kwargs)
+      return output
+
+  torch.manual_seed(0)
+  transformer = DiTTransformer2DModel(
+    num_attention_heads=2,
+    attention_head_dim=4,
+    in_channels=4,
+    out_channels=4,
+    num_layers=2,
+    num_embeds_ada_norm=8,
+    norm_type="ada_norm_zero",
+    norm_elementwise_affine=False,
+  ).eval()
+  transformer._is_parallelized = True
+  pipe = DiTV2ParallelPipeline(transformer)
+  inputs = {
+    "hidden_states": torch.randn(1, 4, 8, 8),
+    "timestep": torch.tensor([1]),
+    "class_labels": torch.tensor([3]),
+  }
+
+  cache_dit.enable_cache(
+    pipe,
+    cache_config=_config("v2"),
+    parallelism_config=ParallelismConfig(ulysses_size=2),
+  )
+
+  assert not getattr(transformer, "_is_patched", False)
+  pipe(steps=2, **inputs)
+  assert _coordinator(transformer).total_apply_cache_calls == 1
+  cache_dit.disable_cache(pipe)
+
+
 @pytest.mark.parametrize("installed, requested", [("v1", "v2"), ("v2", "v1")])
 def test_active_installation_refuses_a_mode_switch_in_either_direction(installed, requested):
   """A live installation keeps its contract; the refused switch must not degrade it silently."""
@@ -800,6 +846,64 @@ def test_active_installation_refuses_a_mode_switch_in_either_direction(installed
   assert transformer._is_cached
   for _ in range(2):
     transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
+
+
+def test_reenable_without_a_mode_preserves_the_installed_v2_contract():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  manager = transformer._context_manager
+  installer = transformer._cache_dit_v2_installer
+
+  cache_dit.enable_cache(adapter, cache_config=DBCacheConfig(max_warmup_steps=4))
+  assert transformer._context_manager is manager
+  assert transformer._cache_dit_v2_installer is installer
+
+  for _ in range(2):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
+
+
+def test_fresh_adapter_without_a_mode_inherits_v2_without_applying_a_functor():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  functor = _SpyFunctor()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, functor=functor)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  installer = transformer._cache_dit_v2_installer
+
+  fresh = _adapter(transformer, ForwardPattern.Pattern_3, functor=functor)
+  cache_dit.enable_cache(fresh, cache_config=DBCacheConfig(max_warmup_steps=4))
+  assert transformer._cache_dit_v2_installer is installer
+  assert functor.calls == 0
+  assert not getattr(transformer, "_is_patched", False)
+
+  rejected = _adapter(transformer, ForwardPattern.Pattern_3, functor=functor)
+  with pytest.raises(ValueError, match="from v2 to v1"):
+    cache_dit.enable_cache(rejected, cache_config=_config("v1"))
+  assert functor.calls == 0
+  assert not getattr(transformer, "_is_patched", False)
+  cache_dit.disable_cache(adapter)
+
+
+def test_partial_release_rewire_without_a_mode_reinstalls_v2():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  cache_dit.disable_cache(transformer)
+
+  config = _config("v2")
+  config.mode = None
+  config.max_warmup_steps = 1
+  cache_dit.enable_cache(adapter, cache_config=config)
+
+  assert transformer._cache_dit_cache_mode == "v2"
+  assert transformer._cache_dit_v2_installer is not None
+  for _ in range(2):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert transformer._cache_dit_v2_installed
   assert _cached_steps(transformer) == [1]
   cache_dit.disable_cache(adapter)
 
@@ -831,6 +935,46 @@ def test_mixed_params_modifier_modes_fail_before_any_patch_functor(base, modifie
   assert not hasattr(transformer, "_is_patched")
   assert not hasattr(transformer, "_cache_dit_v2_installer")
   assert not hasattr(transformer, "_is_cached")
+
+
+def test_v1_normalize_patches_before_pattern_checks_and_direct_mock_reuses_it(monkeypatch):
+  from cache_dit.caching.cache_adapters import CachedAdapter
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  functor = _SpyFunctor()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, functor=functor)
+  checked = []
+  original = BlockAdapter.match_blocks_pattern
+
+  def match(blocks, *args, **kwargs):
+    checked.append(getattr(transformer, "_is_patched", False))
+    return original(blocks, *args, **kwargs)
+
+  monkeypatch.setattr(BlockAdapter, "match_blocks_pattern", match)
+  adapter = BlockAdapter.normalize(adapter)
+  assert checked == [True]
+  assert functor.calls == 1
+
+  _, contexts_kwargs = CachedAdapter.create_context(adapter, cache_config=_config("v1"))
+  CachedAdapter.mock_blocks(adapter, contexts_kwargs)
+  assert functor.calls == 1
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  cache_dit.disable_cache(adapter)
+
+
+def test_delegating_cached_adapter_subclass_can_install_v2():
+  from cache_dit.caching.cache_adapters import CachedAdapter
+
+  class DelegatingAdapter(CachedAdapter):
+    pass
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  DelegatingAdapter.cachify(adapter, cache_config=_config("v2"))
+  for _ in range(2):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert _coordinator(transformer).total_apply_cache_calls == 1
+  cache_dit.disable_cache(adapter)
 
 
 def test_pending_v2_install_rejects_a_patch_functor_marker_without_leftovers():

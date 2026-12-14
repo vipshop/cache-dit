@@ -56,12 +56,25 @@ def shard_with_cp_split_hook(hook, hidden_states: torch.Tensor,
   return None
 
 
-def get_fn_residual(transformer_blocks: torch.nn.ModuleList, original_hidden_states: torch.Tensor,
-                    hidden_states: torch.Tensor) -> torch.Tensor:
-  """Compute an Fn residual with the same CP sharding semantics in cache v1 and v2."""
-  cp_split_hook = next(iter_cp_split_hooks(transformer_blocks[0]), None)
+def get_fn_residual(transformer_blocks: torch.nn.ModuleList,
+                    original_hidden_states: torch.Tensor,
+                    hidden_states: torch.Tensor,
+                    iter_hooks=None,
+                    shard_fn=None) -> torch.Tensor:
+  """Compute an Fn residual with the same CP sharding semantics in cache v1 and v2.
+
+  :param transformer_blocks: Physical block stack owning the first block's CP hooks.
+  :param original_hidden_states: Full-sequence input to the Fn blocks.
+  :param hidden_states: Output of the Fn blocks.
+  :param iter_hooks: Optional overridable CP hook iterator; defaults to the shared implementation.
+  :param shard_fn: Optional overridable shard helper paired with ``iter_hooks``.
+  :returns: The hidden-state residual in the Fn output geometry.
+  """
+  iter_hooks = iter_cp_split_hooks if iter_hooks is None else iter_hooks
+  shard_fn = shard_with_cp_split_hook if shard_fn is None else shard_fn
+  cp_split_hook = next(iter_hooks(transformer_blocks[0]), None)
   if cp_split_hook is not None and original_hidden_states.shape != hidden_states.shape:
-    sharded_original = shard_with_cp_split_hook(
+    sharded_original = shard_fn(
       cp_split_hook,
       original_hidden_states,
       hidden_states.shape,

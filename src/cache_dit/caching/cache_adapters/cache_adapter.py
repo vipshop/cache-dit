@@ -253,25 +253,58 @@ class CachedAdapter:
   ) -> BlockAdapter:
 
     cache_config = context_kwargs.get("cache_config")
-    mode = normalize_cache_mode(getattr(cache_config, "mode", None)) or "v1"
+    requested_mode = normalize_cache_mode(getattr(cache_config, "mode", None))
+    transformers = block_adapter.transformer
+    if transformers is None:
+      transformers = getattr(block_adapter.pipe, "transformer", None)
+    if isinstance(transformers, list):
+      transformers = BlockAdapter.flatten(transformers)
+    elif transformers is not None:
+      transformers = [transformers]
+    else:
+      transformers = []
+    installed_modes = set()
+    for transformer in transformers:
+      installed_mode = normalize_cache_mode(getattr(transformer, "_cache_dit_cache_mode", None))
+      if installed_mode is not None:
+        installed_modes.add(installed_mode)
+      elif getattr(transformer, "_is_cached", False):
+        installed_modes.add("v1")
     kept_contexts = getattr(block_adapter.pipe, "__dict__", {}).get("_cache_dit_kept_contexts")
     if kept_contexts is not None:
-      installed_mode = normalize_cache_mode(kept_contexts[1][0]["cache_config"].mode) or "v1"
-      if getattr(cache_config, "mode", None) is not None and mode != installed_mode:
-        raise ValueError(f"Cannot change cache mode from {installed_mode} to {mode} while rewiring "
-                         "an existing installation; disable_cache first and use a fresh contract.")
-      mode = installed_mode
-    if mode == "v2" and (cls.mock_transformer != CachedAdapter.mock_transformer
-                         or cls.collect_unified_blocks != CachedAdapter.collect_unified_blocks):
+      installed_modes.add(normalize_cache_mode(kept_contexts[1][0]["cache_config"].mode) or "v1")
+    if len(installed_modes) > 1:
+      raise ValueError(f"Conflicting installed cache modes on one adapter: {installed_modes}.")
+    installed_mode = next(iter(installed_modes), None)
+    if (requested_mode is not None and installed_mode is not None
+        and requested_mode != installed_mode):
+      raise ValueError(f"Cannot change cache mode from {installed_mode} to {requested_mode}; "
+                       "disable_cache first and use a fresh model contract.")
+    mode = requested_mode or installed_mode or "v1"
+    if cache_config is not None:
+      cache_config.mode = mode
+      context_kwargs["cache_config"] = cache_config
+    if mode == "v2" and (
+        cls.mock_transformer.__func__ is not CachedAdapter.mock_transformer.__func__ or
+        cls.collect_unified_blocks.__func__ is not CachedAdapter.collect_unified_blocks.__func__):
       raise NotImplementedError("cache v2 cannot preserve downstream UnifiedBlocks overrides; "
                                 "use the stock per-block contract or mode=v1.")
     if block_adapter.auto:
       block_adapter = BlockAdapter.auto_block_adapter(block_adapter, cache_mode=mode)
 
+    modifiers = (BlockAdapter.flatten([block_adapter.params_modifiers])
+                 if block_adapter.params_modifiers is not None else [])
+    for modifier in modifiers:
+      modifier_config = modifier._context_kwargs.get("cache_config")
+      modifier_mode = normalize_cache_mode(getattr(modifier_config, "mode", None))
+      if modifier_mode is not None and modifier_mode != mode:
+        raise ValueError(f"Cannot change cache mode from {mode} to {modifier_mode} in one "
+                         "installation; use a consistent mode for every cache context.")
+
     if BlockAdapter.check_block_adapter(block_adapter):
 
       # 0. Must normalize block_adapter before apply cache
-      block_adapter = BlockAdapter.normalize(block_adapter)
+      block_adapter = BlockAdapter.normalize(block_adapter, cache_mode=mode)
       if cls._is_fully_cached(block_adapter):
         transformers = (block_adapter.transformer if isinstance(block_adapter.transformer, list)
                         else [block_adapter.transformer])
@@ -279,7 +312,7 @@ class CachedAdapter:
           "v2" if getattr(transformer, "_cache_dit_cache_mode", None) == "v2" else "v1"
           for transformer in transformers if getattr(transformer, "_is_cached", False)
         }
-        if installed_modes and mode not in installed_modes:
+        if requested_mode is not None and installed_modes and mode not in installed_modes:
           installed_mode = sorted(installed_modes)[0]
           raise ValueError(f"Cannot change cache mode from {installed_mode} to {mode} on an active "
                            "installation; disable_cache first and use a fresh contract.")
@@ -343,8 +376,6 @@ class CachedAdapter:
           cls.maybe_release_hooks(block_adapter)
           raise
       else:
-        if not block_adapter.auto:
-          block_adapter.apply_patch_functor(mode)
         cls.mock_blocks(
           block_adapter,
           contexts_kwargs,
@@ -968,6 +999,11 @@ class CachedAdapter:
   ) -> List[torch.nn.Module]:
 
     BlockAdapter.assert_normalized(block_adapter)
+    if block_adapter.patch_functor is not None:
+      targets = (block_adapter.transformer
+                 if isinstance(block_adapter.transformer, list) else [block_adapter.transformer])
+      if any(not getattr(transformer, "_is_patched", False) for transformer in targets):
+        block_adapter.apply_patch_functor("v1")
 
     # Apply cache on transformer: mock cached transformer blocks
     for (
