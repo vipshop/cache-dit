@@ -51,7 +51,7 @@ mkdir -p ~/actions-runner-cache-dit && cd ~/actions-runner-cache-dit
 | `gh` | 已登录可用（workflow 用 `GH_TOKEN` 注入，无需 `gh auth login`），版本 ≥ 2.40 |
 | `conda` | 存在可 clone 的基线 env，由仓库变量 `PR_REVIEW_SOURCE_ENV` 映射到 `SOURCE_ENV` |
 | `nvidia-smi` | GPU 验证需要；纯 docs 审查可无 |
-| 模型权重 | 由仓库变量 `PR_REVIEW_HF_MODELS` 映射到 `HF_MODELS` |
+| 模型权重 | 由仓库变量 `PR_REVIEW_HF_MODELS` 映射到 `HF_MODELS`。**只按路径只读引用，不复制、不打包、不进 artifact**；runner 应直接挂载已有本地权重目录 |
 | 磁盘 | 双份 CUDA 构建与 env clone，建议 ≥ 100 GB 可用 |
 
 预检命令（不触碰 PR）：
@@ -72,6 +72,7 @@ REPOSITORY=vipshop/cache-dit TRUSTED_ROOT="$(pwd)" GH_TOKEN="$(gh auth token)" \
 | `PR_REVIEW_BOT_LOGIN` | `github-actions[bot]` | 发布 review 的账号，用于去重；换成 PAT 时同步修改 |
 | `PR_REVIEW_CUDA_VISIBLE_DEVICES` | 空 | 注入给审查进程的卡位，例如 `0,1`；为空时按“没有可用 GPU”处理，GPU 层写进 `Not covered` |
 | `PR_REVIEW_HF_MODELS` / `PR_REVIEW_SOURCE_ENV` | 空 | 模型权重根与 conda 基线 env，分别作为 `HF_MODELS` / `SOURCE_ENV` 传给脚本；为空时相应验证层写进 `Not covered` |
+| `PR_REVIEW_MIRROR_REPO` | 空 | 同机上供 review 专用的完整仓库（如 `cdit-team/pr-review/cache-dit`，bare mirror）。可用时 base 仓库用 `git clone --shared` 秒级建立，并在开跑前 `fetch --prune` 只更新 `main`/`dev`；不可用则回退网络 clone |
 
 ### 发布身份与头像
 
@@ -89,6 +90,7 @@ REPOSITORY=vipshop/cache-dit TRUSTED_ROOT="$(pwd)" GH_TOKEN="$(gh auth token)" \
 - PR head 只在 `$REVIEW_WS` 内 checkout 与执行；带 token 的 checkout 目录只放默认分支的可信脚本。
 - 失败与未完成状态用 issue comment（带 `<!-- pr-review-bot: incomplete -->` 标记）通知，不会被误判成「已审」。
 - 审查日志与产物留在 runner 的 `$REVIEW_WS/.review/pr-<n>/`；上传到 artifact 的只有 `job-status.md`、`agent-summary.md` 与 `review.md`，保留 7 天。
+- **临时资产会自动回收**，避免容器膨胀：job 收尾（含失败）删除该 PR 的 `head/`、`base/`、`outputs/` 与 `cache-dit-pr-<n>` env；每次开跑前回收超过 3 天的旧 PR 目录与 `cache-dit-pr-*` env；可用磁盘低于 40G 时清空所有 review 目录与 base clone（下次从 mirror 秒级重建）。日志与 review body 始终保留。
 
 ## 7. 排障
 

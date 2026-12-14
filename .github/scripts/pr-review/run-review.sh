@@ -22,6 +22,7 @@ REVIEW_ROOT="${REVIEW_ROOT:-${REVIEW_WS}/.review}"
 HF_MODELS="${HF_MODELS:-}"
 SOURCE_ENV="${SOURCE_ENV:-}"
 REVIEW_TIMEOUT_MIN="${REVIEW_TIMEOUT_MIN:-280}"
+MIRROR_REPO="${MIRROR_REPO:-}"
 GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
 INCOMPLETE_MARKER="<!-- pr-review-bot: incomplete -->"
 
@@ -92,6 +93,14 @@ preflight() {
     say "conda not found; env cloning is unavailable"
   fi
 
+  if [ -n "$MIRROR_REPO" ]; then
+    if git -C "$MIRROR_REPO" rev-parse --git-dir > /dev/null 2>&1; then
+      say "mirror repo: ${MIRROR_REPO}"
+    else
+      say "MIRROR_REPO is not a git repository: ${MIRROR_REPO}; falling back to a network clone"
+    fi
+  fi
+
   if [ -n "$HF_MODELS" ]; then
     [ -d "$HF_MODELS" ] || say "HF_MODELS=$HF_MODELS is not a directory"
   else
@@ -115,10 +124,20 @@ link_skills() {
 
 sync_base_repo() {
   mkdir -p "$REVIEW_WS"
-  # Anonymous clone: the repository is public and the runner must not persist the token in .git/config.
   if [ ! -d "${BASE_REPO}/.git" ]; then
-    say "cloning ${REPOSITORY} into ${BASE_REPO}"
-    git clone --quiet --filter=blob:none "https://github.com/${REPOSITORY}.git" "$BASE_REPO"
+    if [ -n "$MIRROR_REPO" ] && git -C "$MIRROR_REPO" rev-parse --git-dir > /dev/null 2>&1; then
+      # A local mirror already holds almost every object; refresh its main/dev then
+      # share the object store instead of downloading the history again.
+      say "refreshing local mirror ${MIRROR_REPO}"
+      git -C "$MIRROR_REPO" fetch --quiet --prune origin > /dev/null 2>&1 \
+        || say "mirror refresh failed; using its current state"
+      say "cloning from local mirror ${MIRROR_REPO}"
+      git clone --quiet --shared "$MIRROR_REPO" "$BASE_REPO"
+      git -C "$BASE_REPO" remote set-url origin "https://github.com/${REPOSITORY}.git"
+    else
+      say "cloning ${REPOSITORY} into ${BASE_REPO}"
+      git clone --quiet --filter=blob:none "https://github.com/${REPOSITORY}.git" "$BASE_REPO"
+    fi
   else
     git -C "$BASE_REPO" fetch --quiet origin
   fi
@@ -126,6 +145,52 @@ sync_base_repo() {
     git -C "$BASE_REPO" remote set-url origin "https://github.com/${REPOSITORY}.git"
     say "removed credentials from the base repo remote"
   fi
+}
+
+reap_stale() {
+  # A review leaves tens of GB behind (env clone, head/base trees, build products),
+  # so reclaim space before starting a new one.
+  local env_dir day_old=-3
+  for dir in "$REVIEW_ROOT"/pr-*; do
+    [ -d "$dir" ] || continue
+    [ "$dir" = "${REVIEW_ROOT}/pr-${PR}" ] && continue
+    if [ -n "$(find "$dir" -maxdepth 0 -mtime +3 2> /dev/null)" ]; then
+      say "reaping stale workspace ${dir}"
+      rm -rf "$dir"
+    fi
+  done
+
+  if command -v conda > /dev/null 2>&1 && [ -n "${CONDA_BASE:-}" ]; then
+    for env_name in $(conda env list 2> /dev/null | awk '$1 ~ /^cache-dit-pr-[0-9]+$/ {print $1}'); do
+      env_dir="${CONDA_BASE}/envs/${env_name}"
+      [ -d "$env_dir" ] || continue
+      if [ -n "$(find "$env_dir" -maxdepth 0 -mtime "$day_old" 2> /dev/null)" ]; then
+        say "reaping stale env ${env_name}"
+        conda env remove -y -n "$env_name" > /dev/null 2>&1 || say "could not remove ${env_name}"
+      fi
+    done
+  fi
+
+  local avail
+  avail="$(df -BG "$REVIEW_ROOT" 2> /dev/null | awk 'NR==2 {gsub("G", "", $4); print $4}')"
+  if [ -n "$avail" ] && [ "$avail" -lt 40 ]; then
+    say "low disk space (${avail}G): dropping every review workspace and the base clone"
+    rm -rf "$REVIEW_ROOT"/pr-*
+    rm -rf "$BASE_REPO"
+  fi
+}
+
+cleanup_workdir() {
+  local work="${REVIEW_ROOT}/pr-${PR}"
+  if [ -d "${work}/head" ]; then
+    git -C "${work}/head" worktree remove --force "${work}/base" > /dev/null 2>&1 || true
+    git -C "${work}/head" worktree prune > /dev/null 2>&1 || true
+  fi
+  rm -rf "${work}/head" "${work}/base" "${work}/outputs" 2> /dev/null || true
+  if [ -d "${BASE_REPO}/.git" ]; then
+    git -C "$BASE_REPO" worktree prune > /dev/null 2>&1 || true
+  fi
+  say "removed head/base trees; kept logs, review body and status in ${work}"
 }
 
 render_prompt() {
@@ -160,6 +225,8 @@ run_review() {
   : "${HEAD_SHA:?HEAD_SHA is required}"
 
   WORK="${REVIEW_ROOT}/pr-${PR}"
+  CONDA_BASE="${CONDA_BASE:-$(conda info --base 2> /dev/null || true)}"
+  reap_stale
   mkdir -p "$WORK"/{logs,outputs}
   # A leftover status file from an earlier run must never be read as this run's result.
   rm -f "${WORK}/job-status.md"
@@ -321,6 +388,8 @@ finalize() {
     say "removing temporary env ${env_name}"
     conda env remove -y -n "$env_name" > /dev/null 2>&1 || say "failed to remove ${env_name}"
   fi
+
+  cleanup_workdir
 
   say "finalize done"
 }
