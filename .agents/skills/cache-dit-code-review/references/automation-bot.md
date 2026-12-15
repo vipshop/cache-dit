@@ -89,7 +89,7 @@ codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
 
 ## 7. 发布与幂等
 
-- bot 不发布 `APPROVE`：所有 review 正文第一行固定为 `🤖[cache-dit-bot]:`，空一行后写正文；可通过结论用 `COMMENT` + header 后第一条内容行 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`；schema 的 `verdict` 只允许 `REQUEST_CHANGES` / `COMMENT`，脚本对其它值判失败。
+- bot 不发布 `APPROVE`：所有 review 正文第一行固定为 `🤖[cache-dit-bot]: Thanks for your contribution! Here are the review comments for this PR.`（感谢贡献并说明以下是本次 review 意见），空一行后写正文；可通过结论用 `COMMENT` + header 行后第一条内容行 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`；schema 的 `verdict` 只允许 `REQUEST_CHANGES` / `COMMENT`，脚本对其它值判失败。
 - 失败或未完成走 **issue comment**（带 `<!-- <name>: incomplete -->`），不写 review，避免毒化「已审」判定。
 - 去重键是 `(bot login, head SHA)`；gate 与执行脚本用同一口径：`APPROVED` / `CHANGES_REQUESTED`，或 `COMMENTED` 且正文含 `## Validation`。`BOT_LOGIN` 必须同时传给 gate 与执行/收尾步骤，否则自定义发布身份会被脚本当成「找不到 review」。
 - 发布后核对 review 的 `commit_id` 等于被验证 SHA；head 已移动就停止并说明，不为未授权的 head 出结论。
