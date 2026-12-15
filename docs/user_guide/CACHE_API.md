@@ -28,6 +28,8 @@ cache_dit.disable_cache(pipe)
 
 ## Per-block cache v2
 
+For design details, runtime architecture, pass lifecycles and the full coverage matrix, see [Per-block Cache V2](./CACHE_API_V2.md).
+
 `DBCacheConfig(mode="v2")` selects the per-block scheduler. The default remains v1 (`mode="v1"`,
 or the alias `"stacks"`); `"block"` is an alias for `"v2"`. V1 keeps its existing `PatchFunctor`
 implementations. V2 never applies a functor and never silently falls back to v1: it wraps each

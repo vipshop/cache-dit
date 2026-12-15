@@ -1,0 +1,268 @@
+# Per-Block Cache V2
+
+Cache v2 is an opt-in DBCache execution model that moves cache control from a collapsed stack wrapper to per-block dispatch while preserving the stock transformer loop.
+
+It is selected with `DBCacheConfig(mode="v2")`. The default implementation remains v1 (`mode="v1"` or the alias `"stacks"`), and `"block"` is an alias for `"v2"`.
+
+## Why Cache V2
+
+Cache v1 wraps a group of transformer blocks in one `CachedBlocks_*` module and replaces the transformer loop. This creates a compact call path, but it also removes per-index execution context from the original loop:
+
+- block arguments that depend on the layer index must be moved into the cached wrapper or into each block by a `PatchFunctor`;
+- per-layer KV lookup, conditional skips, auxiliary streams and loop-side control updates must be absorbed by the patch;
+- when upstream model code changes, the patched copy of the loop must be maintained in lockstep;
+- block signatures and loop behavior differ between models, so model-specific patching grows with every new family.
+
+Cache v2 keeps the original `transformer.forward` and loop. It installs a dispatcher around each physical block call and lets the stock loop continue to provide per-index arguments, layer ordering, KV lookup, branches and output structure. Model-specific semantics that the dispatcher cannot infer from a block signature alone are declared explicitly through `V2Contract`.
+
+![V1 stack collapse versus V2 per-block dispatch](../assets/cache_v2_v1_vs_v2.png)
+
+The key shift is the scheduling unit:
+
+- **v1**: one stack-level cache wrapper owns the loop; a `PatchFunctor` rewrites the model forward and block signatures before caching.
+- **v2**: each block forward is dispatched independently; the stock loop stays intact, and no v1 `PatchFunctor` is applied.
+
+V2 does not silently fall back to v1. If an operation cannot be represented safely, v2 either computes that pass in full or raises an explicit error.
+
+## Runtime Architecture
+
+V2 is assembled through `CachedAdapter.cachify` and uses one `BlockCacheInstaller` per transformer plus one `BlockCoordinator` per logical block stack.
+
+![Cache V2 runtime architecture](../assets/cache_v2_runtime_architecture.png)
+
+### Assembly and lifecycle
+
+1. `CachedAdapter.cachify` resolves the effective mode from an explicit request, an already installed mode, or the default v1. Mixed explicit modes are rejected before any model rewrite.
+2. For `mode="v2"`, the adapter metadata and `V2Contract` are passed to `install_block_cache`. No `PatchFunctor` is called.
+3. `BlockCacheInstaller` registers transformer pre/post hooks and creates one `BlockCoordinator` per block stack. Installation is pending until the first transformer forward, so it runs after external setup such as parallelism, quantization or compilation.
+4. On the first forward, the installer wraps each physical block's `forward` (or `_old_forward` when accelerate offload owns the outer forward). It saves the original callable and signature, preserves `transformer.forward`, and starts the coordinator for that stack.
+5. `disable_cache` calls the installer's `release()` path, restoring only wrappers still owned by the installer and removing its hooks. A v1 `PatchFunctor` rewrite is irreversible and cannot be undone by `disable_cache`.
+
+### Stock pass
+
+Each transformer pass runs through the original loop:
+
+- the pre-hook calls `coordinator.begin(inputs)`;
+- every block call enters its dispatcher with the original arguments and keyword arguments;
+- the dispatcher binds the evolving streams through `BlockContract`, advances the stack cursor, and either runs the original block forward or reconstructs its output from cached residual state;
+- the post-hook calls `coordinator.finish()` to validate decisions, cache injection, residual storage and special-pass bookkeeping.
+
+`BlockContract` isolates model I/O differences from scheduling. It resolves the hidden and optional encoder streams by name, validates read-only inputs, replaces streams for a computed block, and rebuilds the stock return template. `BlockCoordinator` owns the phase machine (`prefix`, `skipping`, `computing`, `tailing`), stream transport checks, residual buffers and cumulative counters.
+
+## Pass Lifecycle and Contracts
+
+A single v2 transformer pass first passes through a contract gate, then enters the ordinary DBCache state machine when the pass is cacheable.
+
+![Inside one V2 transformer pass](../assets/cache_v2_pass_lifecycle.png)
+
+### Ordinary DBCache flow
+
+Let a stack have `N` blocks, `F = Fn_compute_blocks`, and `B = Bn_compute_blocks`.
+
+1. **Fn prefix**: blocks `0 .. F-1` always compute. At the Fn decision boundary, the coordinator forms the Fn residual relative to the input hidden state:
+   `rFn = hF - h0`.
+2. **Decision**: the shared context policy evaluates `can_cache` using the Fn residual (or hidden-state diff when L1 mode is enabled), warmup and cached-step limits, residual threshold, step mask and any forcing reason.
+3. **Miss**: the Mn region computes, both residuals are stored (`rFn` and `rBn = hMn - hF`), and the Bn tail computes normally. The pass records a normal denoising step.
+4. **Hit**: block kernels in the Mn region are skipped. At the Bn boundary the coordinator replays `hF + rBn`, counts one cached step, and lets the Bn tail compute from the reconstructed state.
+5. **Finish**: the pass must contain exactly one Fn decision; a cache hit must perform exactly one replay; a computed pass must store its Bn boundary; and conditional skip signatures must remain stable.
+
+The residual equations and `Fn`/`Bn` roles are the same as v1 DBCache. V2 changes where the decisions are applied, not the residual-caching policy. Cache hits reconstruct with a few floating-point reassociation operations, so hit outputs are numerically close to a full-compute pass rather than guaranteed bitwise identical; forced full-compute passes remain exact.
+
+### Contract gate
+
+The pre-forward gate translates model-level inputs into one of four execution classes:
+
+| Gate outcome | Triggered by | Pass behavior |
+|---|---|---|
+| Ordinary | No forcing reason | Normal Fn/Mn/Bn cache policy |
+| Forced denoising | `force_compute_all`, `force_compute_inputs`, forced KV-write mode | Compute every block; invalidate residual history; record the step |
+| Auxiliary | `auxiliary_inputs`, auxiliary geometry/KV modes | Compute every block; do not advance the sampled step history; state-changing forced passes still invalidate old residual history |
+| Rejected | Unknown KV mode, unsafe control input, custom parallel planner, geometry or stream contract violation | Raise before cached reconstruction |
+
+A control or hint input must not be applied a different number of times when Mn blocks are skipped. V2 therefore does not treat loop-side side effects as cacheable: affected passes compute fully instead of risking a wrong result. `forced_compute_passes` and zero `cached_steps` on those passes are intentional.
+
+### `V2Contract`
+
+`V2Contract` declares the stock-model semantics that are not encoded by a `ForwardPattern` alone:
+
+| Area | Fields | Purpose |
+|---|---|---|
+| Streams and output template | `hidden_name`, `encoder_name`, `hidden_output_index`, `readonly_names` | Identify the evolving streams, support aliases such as `x`, `gen_seq` or `audio_hidden_states`, choose the hidden output slot, and assert that conditioning tensors keep identity across blocks |
+| Conditional control flow | `allow_conditional_skips` | Permit a stable, CFG-branch-local skip signature across the Fn/Bn boundary; the decision block must remain the same physical block in every branch |
+| Forced and auxiliary passes | `force_compute_all`, `force_compute_inputs`, `auxiliary_inputs`, `geometry_inputs`, `auxiliary_geometry_inputs` | Route full-compute passes, distinguish normal denoising steps from auxiliary history, and detect token-geometry changes |
+| KV state | `allowed_kv_modes`, `force_compute_kv_modes`, `auxiliary_kv_modes`, `kv_mode_input`, `kv_mode_attribute`, `refresh_on_mode_transition`, `refresh_kv_modes` | Declare extract/write/capture/inject/read protocols, KV-writing passes, one-shot refresh at read transitions and KV mode stored on an object instead of a kwarg |
+| Parallelism | `reject_parallel` | Reject models whose custom parallel planner is not implemented by v2 instead of guessing |
+
+A model adapter keeps its existing `PatchFunctor` for v1 and attaches `v2_contract=V2Contract(...)` for v2. For ordinary stock models, the default contract is sufficient.
+
+### Safety invariants
+
+V2 checks the assumptions required for cached identity replay:
+
+- the Fn and replay streams must retain object identity between block calls;
+- tensor `_version` checks reject in-place mutation of cached streams by the stock loop;
+- read-only conditioning tensors must keep identity across blocks;
+- repeated, out-of-order or reentrant block indices are rejected;
+- a cached pass cannot cross Fn without a decision or perform replay more than once;
+- conditional skip signatures are validated per CFG branch, and the Fn decision block cannot move between branches;
+- duplicate modules in one stack and models rewritten by an external `PatchFunctor` are rejected before block wrappers are installed.
+
+## Usage
+
+### Python pipeline API
+
+```python
+import cache_dit
+from cache_dit import DBCacheConfig
+
+cache_config = DBCacheConfig(
+  mode="v2",
+  Fn_compute_blocks=1,
+  Bn_compute_blocks=0,
+  residual_diff_threshold=0.12,
+  max_warmup_steps=1,
+)
+
+cache_dit.enable_cache(pipe, cache_config=cache_config)
+output = pipe(...)
+cache_dit.disable_cache(pipe)
+```
+
+The explicit shortcut also works and creates a default `DBCacheConfig` when no cache config is supplied:
+
+```python
+cache_dit.enable_cache(pipe, mode="v2")
+```
+
+`mode="block"` is an alias for `"v2"`. The aliases `"v1"` and `"stacks"` select the default stack-collapsed implementation.
+
+### Re-enable and mode switching
+
+- Calling `enable_cache` again without an explicit mode inherits the installed mode, including v2.
+- Explicitly requesting a different mode on an active or rewired installation raises an error.
+- After disabling a model that has already been rewritten by a v1 `PatchFunctor`, create a fresh model before enabling v2. The v1 patch is not reversible through `disable_cache`.
+- Explicit mixed modes through `ParamsModifier` are rejected before any patch functor is applied.
+
+### CLI and YAML
+
+```bash
+python3 -m cache_dit.generate \
+  black-forest-labs/FLUX.1-dev \
+  --cache-config 'DBCache,rdt=0.12,ws=1,mode=v2' \
+  --sampling-config 'height=1024,width=1024,steps=28,seed=0'
+```
+
+For the Python `load_configs()` YAML schema:
+
+```yaml
+cache_config:
+  mode: v2
+  Fn_compute_blocks: 1
+  Bn_compute_blocks: 0
+  max_warmup_steps: 1
+  residual_diff_threshold: 0.12
+```
+
+The `mode` field is also passed through the launch configuration, `cache_dit.serve`, and Ray worker configuration.
+
+### Transformer-only use
+
+For a transformer-only integration, create and normalize an adapter and provide a known inference step count for context refresh:
+
+```python
+from cache_dit import BlockAdapter, DBCacheConfig, ForwardPattern
+
+adapter = BlockAdapter(
+  transformer=transformer,
+  blocks=transformer.transformer_blocks,
+  forward_pattern=ForwardPattern.Pattern_3,
+)
+
+cache_dit.enable_cache(
+  adapter,
+  cache_config=DBCacheConfig(mode="v2", num_inference_steps=50),
+)
+```
+
+Keep cache enablement before offload so the positional contract of the stock forward remains visible.
+
+### Logs and statistics
+
+V2 logs and reports physical scheduling counters per context:
+
+| Counter | Meaning |
+|---|---|
+| `dispatch_blocks` | Block calls that entered a v2 dispatcher |
+| `compute_blocks` | Dispatches that executed the original block forward |
+| `decisions` | Fn cache decisions performed |
+| `cached_steps` | Cache-hit replays applied |
+| `forced_compute_passes` | Passes forced to full computation by the contract gate |
+
+In Ray workers, cumulative context counters are exposed as `dispatch_blocks_total`, `compute_blocks_total`, `decisions_total`, `cached_steps_total` and `forced_compute_passes_total`. The per-request `cached_step_indices` and `cfg_cached_step_indices` fields describe the current request and restart for each request.
+
+## V1 vs V2
+
+| Dimension | V1 (default) | V2 (`mode="v2"`) |
+|---|---|---|
+| Scheduling unit | One collapsed stack wrapper | One dispatcher per physical block |
+| Transformer forward | Rewritten by stack wrapper / patch functor | Stock `transformer.forward` preserved |
+| Block loop | Collapsed by cached wrapper | Stock loop order and per-index calls preserved |
+| Model-specific hooks | `PatchFunctor` rewrites signatures and loop-side state | `V2Contract` declares stock streams, output order, KV and special passes |
+| Loop-side side effects | Moved into block or wrapper | Left in stock loop; unsafe cached passes become forced or auxiliary full compute |
+| Module layout | Wrapped block list | Original modules and `state_dict` layout preserved |
+| Installation | At cache assembly | Pending until first forward; restores owned wrappers on release |
+| Per-layer KV / branches | Must be preserved through patching | Naturally retained by stock loop |
+| Statistics | Context step cache statistics | Context counters plus per-block dispatch/compute counters |
+| Mode fallback | N/A | Never falls back to v1 silently |
+| Primary scope | General existing cache implementations and model patches | DBCache stock-loop scheduler with explicit per-model contracts |
+
+The two implementations share cache contexts, calibrator configuration, residual buffer policy, summary hooks and the public `enable_cache` / `disable_cache` lifecycle.
+
+## Coverage
+
+Cache v2 currently covers all 18 concrete v1 functor families plus related shared-contract paths:
+
+| Family | V2 stock contract | Normal pass | Special-pass behavior |
+|---|---|---|---|
+| DiT | Default two-stream/Pattern_3 adapter | Caches normally | None |
+| Flux | Default streams; ControlNet samples force compute | Caches normally | ControlNet block/single samples compute fully |
+| Chroma | Same as Flux across dual/single stacks | Caches normally | ControlNet samples compute fully |
+| Cosmos3-Omni | `gen_seq` hidden, `und_seq` encoder, output slot 1 | Caches denoised generation stream and encoder stream | None |
+| HiDream | `force_compute_all=True` | Safe full-compute passthrough | Never claims a hit when stock loop concatenates/slices streams |
+| HunyuanDiT | Hidden-only, control samples force compute | Caches normally | ControlNet samples compute fully |
+| QwenImage-ControlNet | Default streams, ControlNet samples force compute | Caches without samples | ControlNet sample passes compute fully |
+| QwenImage21 | Default extract/cached KV lifecycle | Normal and prefix-KV passes cache | `extract` and first `cached` pass compute fully; custom parallel planner is rejected |
+| WanVACE | `control_hidden_states` forces compute | Full-compute passthrough | Every hint is applied exactly once outside skipped blocks |
+| WanAnimate2 | Conditional layer skip, extract/cached KV | Sampled passes cache with CFG-local layer-9 skip | `extract` is auxiliary full compute and invalidates old residuals; custom parallel planner is rejected |
+| LTX2 | `audio_hidden_states` as second stream; text conditioning read-only | Video and audio streams cache together | STG, modality isolation and changed-coordinate tiles are auxiliary full compute |
+| Echo | Reuses LTX2 contract | Caches normally | Same auxiliary semantics as LTX2 |
+| BriaFibo | `force_compute_all=True` | Safe full-compute passthrough | Stock loops rewrite streams between block calls |
+| BriaFibo2 | `x` hidden stream, per-layer text bundles retained | Caches normally | Injection bundles stay inside stock loop |
+| MotifVideo | Three local block stacks over shared module lists | All non-empty groups cache | Custom parallel planner is rejected |
+| ZImage-ControlNet | `x` hidden stream, ControlNet samples force compute | Ordinary ZImage caches normally | ControlNet samples compute fully; ControlNet parallel planner is rejected |
+| GLM-Image | KV mode read from `kv_caches[layer].mode` | Read and skip branches cache after refresh | `write` computes every layer; first `read` refreshes history |
+| Ernie-Image | `x` hidden-only stack | Caches normally | None |
+| SANA-WM stage 1 | `x` hidden-only stack, no functor needed | Caches normally | Positional conditioning remains in stock loop |
+| SANA-WM Refiner | Per-layer sliding-window KV | `inject` passes cache | Pre/post-RoPE captures compute fully; chunk-boundary `inject` refreshes history |
+
+The coverage is verified by CPU tests that instantiate tiny real diffusers classes with random weights, without loading checkpoints or accessing the network:
+
+- `tests/api/test_cache_v2.py`: scheduler math, lifecycle, mode inheritance, mixed-mode guards, in-place checks, CP residual compatibility and Ray statistics.
+- `tests/api/test_cache_v2_basic_functors.py`: DiT, Flux, Chroma, Cosmos3, HiDream and HunyuanDiT.
+- `tests/api/test_cache_v2_kv_functors.py`: QwenImage ControlNet/2.1, WanVACE/WanAnimate2, LTX2/Echo.
+- `tests/api/test_cache_v2_stream_functors.py`: BriaFibo/BriaFibo2, MotifVideo, ZImage-ControlNet.
+- `tests/api/test_cache_v2_state_functors.py`: GLM-Image, Ernie-Image, SANA-WM stage 1/refiner.
+
+The v2 regression matrix currently reports **153 passed**. It checks `mc=0` bit-exactness against stock output, verifies that v2 never applies a functor while a fresh v1 model still does, asserts real `cached_steps > 0` with `compute_blocks < dispatch_blocks` for cacheable paths, requires `compute_blocks == dispatch_blocks` for forced paths, and validates per-layer KV population and output numerics on hit passes.
+
+## Compatibility and Limits
+
+- **Cache type**: v2 currently implements DBCache scheduling. SoftCache's transformer-level padded calls are explicitly rejected.
+- **Compile and graphs**: ordinary transformer compilation is supported; the CLI rejects full-graph compilation and CUDA Graph for v2. Per-block scheduling contains a Python dispatch boundary and is not a full-graph compiled path.
+- **Parallelism**: v2 shares CP residual handling with v1 and preserves offload `_old_forward` wrapping. Models with custom parallel planners that rewrite blocks (QwenImage21, WanAnimate2, MotifVideo, ZImage-ControlNet) explicitly reject v2 parallel use and should use v1.
+- **Model semantics**: do not rely on automatic generic probing to invent KV, control or auxiliary semantics. Registered adapters carry the required `V2Contract`; complex custom models should provide an explicit contract.
+- **Zero-hit passes are intentional**: HiDream, BriaFibo, WanVACE and control/KV-writing/auxiliary passes may always report zero cached steps because their stock loop requires full computation.
+- **V1 patch irreversibility**: a model already rewritten by a v1 patch functor must be recreated before using v2.
+- **Floating point**: cached hit reconstruction can differ from full computation by a few ulps due to reassociation; `mc=0` and forced full-compute passes are exact against stock execution.
+
+For general cache APIs and AutoBlockAdapter usage, see [Unified Cache APIs](./CACHE_API.md). For the base residual-caching algorithm, see [DBCache Design](./DBCACHE_DESIGN.md).

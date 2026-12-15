@@ -1,0 +1,143 @@
+\documentclass[border=6pt]{standalone}
+% Source of docs/assets/cache_v2_pass_lifecycle.png.
+% Build: xelatex cache_v2_pass_lifecycle.tex
+%        pdftocairo -png -transp -r 240 -singlefile cache_v2_pass_lifecycle.pdf cache_v2_pass_lifecycle
+\usepackage{fontspec}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,backgrounds,calc,fit,positioning}
+
+\setsansfont{Inter}[UprightFont={*-Regular}, BoldFont={*-SemiBold}, Ligatures=TeX]
+\renewcommand{\familydefault}{\sfdefault}
+\hyphenpenalty=10000
+\exhyphenpenalty=10000
+
+\definecolor{ink}{HTML}{20242B}
+\definecolor{muted}{HTML}{657080}
+\definecolor{panel}{HTML}{F7F8FA}
+\definecolor{panelwarm}{HTML}{FFF9EF}
+\definecolor{rule}{HTML}{D9DEE7}
+\definecolor{blue}{HTML}{4263A8}
+\definecolor{bluefill}{HTML}{EAF0FB}
+\definecolor{teal}{HTML}{2A7F8F}
+\definecolor{tealfill}{HTML}{E8F5F5}
+\definecolor{gold}{HTML}{D97706}
+\definecolor{goldfill}{HTML}{FFF2D9}
+\definecolor{green}{HTML}{438A64}
+\definecolor{greenfill}{HTML}{EAF5ED}
+\definecolor{red}{HTML}{B94A48}
+\definecolor{redfill}{HTML}{FCEBEA}
+
+\begin{document}
+\begin{tikzpicture}[
+  x=1cm, y=1cm,
+  font=\sffamily,
+  title/.style={font=\sffamily\bfseries\fontsize{14}{17}\selectfont, text=ink},
+  paneltitle/.style={font=\sffamily\bfseries\fontsize{9.5}{11}\selectfont, text=ink, anchor=west},
+  gate/.style={
+    draw=blue, line width=0.65pt, fill=white, rounded corners=3pt,
+    text=ink, align=center, font=\sffamily\fontsize{7.0}{8.7}\selectfont,
+    inner sep=4pt
+  },
+  gateordinary/.style={gate, draw=blue, fill=bluefill},
+  gateforce/.style={gate, draw=gold, fill=goldfill},
+  gateaux/.style={gate, draw=teal, fill=tealfill},
+  gatereject/.style={gate, draw=red, fill=redfill},
+  stage/.style={
+    draw=blue, line width=0.7pt, fill=bluefill, rounded corners=3pt,
+    text=ink, align=center, font=\sffamily\fontsize{7.2}{9}\selectfont,
+    inner sep=4pt, minimum height=1.05cm
+  },
+  stageteal/.style={stage, draw=teal, fill=tealfill},
+  stagegold/.style={stage, draw=gold, fill=goldfill},
+  stageplain/.style={stage, fill=white},
+  stagegreen/.style={stage, draw=green, fill=greenfill},
+  detail/.style={font=\sffamily\fontsize{6.7}{8.2}\selectfont, text=muted, align=center},
+  branchlabel/.style={font=\sffamily\bfseries\fontsize{7}{8.5}\selectfont, fill=panel, inner sep=2pt, text=ink},
+  flow/.style={-{Stealth[length=2.2mm,width=1.7mm]}, line width=0.8pt, draw=muted},
+  flowteal/.style={flow, draw=teal},
+  flowgold/.style={flow, draw=gold},
+  flowred/.style={flow, draw=red}
+]
+
+  \path[use as bounding box] (-0.05,0.12) rectangle (24.08,11.42);
+  \fill[white, rounded corners=0.16cm] (0,0.22) rectangle (23.98,11.32);
+
+  \node[title, anchor=west] at (0.35,10.88) {Inside One V2 Transformer Pass};
+
+  % Contract gate panel.
+  \fill[panelwarm, rounded corners=0.14cm] (0.25,7.15) rectangle (23.72,10.28);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (0.25,7.15) rectangle (23.72,10.28);
+  \node[paneltitle] at (0.52,9.90) {1. Contract gate at \texttt{begin(inputs)}};
+
+  \node[gateordinary, text width=1.55cm] (begin) at (1.45,8.55)
+    {\texttt{begin}\\\texttt{(inputs)}};
+
+  \node[gateordinary, text width=3.15cm] (ordinary) at (4.98,8.45)
+    {\textbf{ordinary pass}\\normal cache history};
+  \node[gateforce, text width=3.75cm] (forced) at (9.22,8.45)
+    {\textbf{\texttt{force\_compute\_all/inputs}}\\or KV write\\clear history, record step};
+  \node[gateaux, text width=3.75cm] (aux) at (13.68,8.45)
+    {\textbf{\texttt{auxiliary\_*}}\\or tile / capture\\full compute, no step history};
+  \node[gatereject, text width=3.75cm] (reject) at (19.12,8.45)
+    {\textbf{contract violation}\\unknown KV / control without rule\\custom planner in v2};
+
+  % Shared dispatch bus from begin above the branch boxes.
+  \draw[flow] (begin.north) -- (1.45,9.36) -- (19.12,9.36);
+  \draw[flow] (4.98,9.36) -- (ordinary.north);
+  \draw[flow] (9.22,9.36) -- (forced.north);
+  \draw[flow] (13.68,9.36) -- (aux.north);
+  \draw[flowred] (19.12,9.36) -- (reject.north);
+
+  \node[detail, text width=3.75cm] at (9.22,7.58) {no block may be skipped};
+  \node[detail, text width=3.75cm] at (13.68,7.58) {outside nominal denoise history};
+  \node[detail, text width=3.75cm] at (19.12,7.58) {raise before block 0 computes};
+
+  % Ordinary pass state machine.
+  \fill[panel, rounded corners=0.14cm] (0.25,0.40) rectangle (23.72,6.92);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (0.25,0.40) rectangle (23.72,6.92);
+  \node[paneltitle, anchor=east] at (23.20,6.55) {2. DBCache scheduler for an ordinary pass};
+
+  \node[branchlabel, fill=panelwarm] at (4.98,7.03) {ordinary};
+
+  \node[stage, text width=3.20cm] (fn) at (2.35,4.98)
+    {\textbf{Fn prefix}\\compute \texttt{B0 .. B\textsubscript{F-1}}\\save \texttt{rFn = hF - h0}};
+  \draw[flow] (ordinary.south) -- (4.98,5.95) -- (2.35,5.95) -- (fn.north);
+
+  \node[stagegold, text width=3.00cm] (decision) at (6.93,4.98)
+    {\textbf{\texttt{can\_cache}}\\residual / hidden diff\\exact one decision};
+
+  \node[stage, text width=4.55cm] (compute) at (12.08,5.50)
+    {\textbf{miss: compute Mn}\\\texttt{B\textsubscript{F} .. B\textsubscript{N-B-1}}\\save \texttt{rBn = hMn - hF}};
+
+  \node[stageteal, text width=4.35cm] (hit) at (12.08,2.45)
+    {\textbf{hit: replay state}\\\texttt{hF + rBn}, skip Mn kernels\\count one cached step};
+
+  \node[stage, text width=3.15cm] (tail) at (18.16,4.10)
+    {\textbf{Bn tail recompute}\\\texttt{B\textsubscript{N-B} .. B\textsubscript{N-1}}\\from current state};
+
+  \node[stagegreen, text width=2.25cm] (finish) at (21.75,4.10)
+    {\textbf{\texttt{finish()}}\\validate\\cache state};
+
+  \draw[flow] (fn) -- (decision);
+  \draw[flow] (decision.east) -- node[branchlabel, above=2pt] {miss} (compute.west);
+  \draw[flowteal] (decision.south) -- (6.93,2.45) -- (hit.west);
+  \node[branchlabel, text=teal] at (7.05,3.63) {hit};
+
+  \coordinate (tailmerge) at (15.60,4.10);
+  \draw[flow] (compute.east) -- (15.60,5.50) -- (tailmerge);
+  \draw[flowteal] (hit.east) -- (15.60,2.45) -- (tailmerge);
+  \draw[flow] (tailmerge) -- (tail.west);
+  \draw[flow] (tail) -- (finish);
+
+  \node[
+    draw=rule, line width=0.55pt, fill=white, rounded corners=3pt,
+    minimum width=10.85cm, minimum height=0.72cm
+  ] (equation) at (6.80,1.65) {};
+  \node[font=\sffamily\fontsize{7.0}{8.4}\selectfont, text=ink, align=center] at (6.80,1.65)
+    {\texttt{Fn residual = hF - h0}\quad\textperiodcentered\quad\texttt{Bn residual = hMn - hF}\quad\textperiodcentered\quad\texttt{replay = hF + Bn residual}};
+
+  \node[detail, text width=10.40cm] at (19.15,1.30)
+    {\texttt{finish()} requires exactly one decision, one replay on a hit, a stored Bn boundary and a stable CFG-local skip signature.};
+
+\end{tikzpicture}
+\end{document}

@@ -61,6 +61,7 @@ nav:
       - CLI Reference: user_guide/CLI.md
       - Built-in Pipelines: user_guide/PIPELINES.md
       - Unified Cache APIs: user_guide/CACHE_API.md
+      - Per-block Cache V2: user_guide/CACHE_API_V2.md
       - DBCache Design: user_guide/DBCACHE_DESIGN.md
       - Context Parallelism: user_guide/CONTEXT_PARALLEL.md
       - Tensor Parallelism: user_guide/TENSOR_PARALLEL.md
