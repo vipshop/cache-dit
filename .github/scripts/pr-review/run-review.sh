@@ -26,6 +26,8 @@ MIRROR_REPO="${MIRROR_REPO:-}"
 GITHUB_SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
 INCOMPLETE_MARKER="<!-- pr-review-bot: incomplete -->"
 
+export REVIEW_WS REVIEW_ROOT BASE_REPO HF_MODELS SOURCE_ENV MIRROR_REPO
+
 say() {
   echo "[pr-review] $*"
 }
@@ -38,20 +40,66 @@ fail() {
 redact() {
   # The token is read from the environment, never from argv, so it cannot be seen in `ps`.
   python3 -c '
-import os, sys
+import os, re, sys
+
 data = sys.stdin.read()
 token = os.environ.get("GH_TOKEN") or ""
-home = os.environ.get("HOME") or ""
 if token:
   data = data.replace(token, "<redacted-token>")
-if home:
-  data = data.replace(home + "/.codebuddy", "<codebuddy-home>")
+for key, label in (
+  ("WORK", "<review-work>"),
+  ("REVIEW_ROOT", "<review-root>"),
+  ("REVIEW_WS", "<review-ws>"),
+  ("BASE_REPO", "<base-repo>"),
+  ("MIRROR_REPO", "<mirror-repo>"),
+  ("HF_MODELS", "<models-root>"),
+  ("GITHUB_WORKSPACE", "<workspace>"),
+  ("RUNNER_WORKSPACE", "<runner-workspace>"),
+  ("HOME", "<home>"),
+):
+  value = os.environ.get(key) or ""
+  if value and value != "/":
+    data = data.replace(value, label)
+source_env = os.environ.get("SOURCE_ENV") or ""
+if source_env:
+  data = re.sub(r"(?<![A-Za-z0-9_.-])" + re.escape(source_env) + r"(?![A-Za-z0-9_.-])", "<baseline-env>", data)
+data = data.replace("<home>/.codebuddy", "<codebuddy-home>")
 sys.stdout.write(data)
 '
 }
 
+warn_if_public_leak() {
+  local url="$1"
+  local id="${url##*#pullrequestreview-}"
+  case "$id" in
+    ""|*[!0-9]*) return 0 ;;
+  esac
+  local body=""
+  if ! body="$(gh api "repos/${REPOSITORY}/pulls/${PR}/reviews/${id}" --jq .body 2> /dev/null)"; then
+    return 0
+  fi
+  if printf '%s' "$body" | python3 -c '
+import os, re, sys
+text = sys.stdin.read()
+if re.search(r"(?<![\w:/])/(?:root|home|workspace)/", text):
+  sys.exit(1)
+for key in ("WORK", "REVIEW_ROOT", "REVIEW_WS", "BASE_REPO", "MIRROR_REPO", "HF_MODELS", "SOURCE_ENV"):
+  value = os.environ.get(key) or ""
+  if len(value) >= 4 and value in text:
+    sys.exit(1)
+'; then
+    return 0
+  fi
+  echo "::warning::the published review mentions a runner-local path or environment value; clean it up by hand"
+}
+
 preflight() {
   local missing=0
+
+  if [ -n "${PR:-}" ]; then
+    local stale="${REVIEW_ROOT}/pr-${PR}"
+    rm -f "${stale}/job-status.md" "${stale}/agent-summary.md" "${stale}/logs/tail.txt"
+  fi
 
   for cmd in gh git python3 jq codebuddy; do
     if ! command -v "$cmd" > /dev/null 2>&1; then
@@ -87,7 +135,7 @@ preflight() {
     say "conda: $(conda --version)"
     [ -n "$SOURCE_ENV" ] || say "SOURCE_ENV is unset; GPU/CPU validation will be reported as not covered"
     if [ -n "$SOURCE_ENV" ] && ! conda env list | awk '{print $1}' | grep -qx "$SOURCE_ENV"; then
-      say "SOURCE_ENV=$SOURCE_ENV does not exist on this runner"
+      say "SOURCE_ENV is set but does not exist on this runner"
     fi
   else
     say "conda not found; env cloning is unavailable"
@@ -112,12 +160,29 @@ preflight() {
 }
 
 link_skills() {
-  mkdir -p "$HOME/.codebuddy/skills"
-  local dir name
+  local dest="${HOME}/.codebuddy/skills"
+  mkdir -p "$dest"
+  local dir name entry target
+  for entry in "$dest"/*; do
+    [ -L "$entry" ] || continue
+    target="$(readlink "$entry" || true)"
+    case "$target" in
+      "${TRUSTED_ROOT}/.agents/skills/"*)
+        [ -d "$target" ] || rm -f "$entry"
+        ;;
+      *)
+        [ -e "$entry" ] || rm -f "$entry"
+        ;;
+    esac
+  done
   for dir in "${TRUSTED_ROOT}"/.agents/skills/*/; do
     [ -d "$dir" ] || continue
     name="$(basename "$dir")"
-    ln -sfn "${dir%/}" "$HOME/.codebuddy/skills/$name"
+    if [ -e "$dest/$name" ] && [ ! -L "$dest/$name" ]; then
+      say "skills: skipping ${name}; a non-symlink entry already exists"
+      continue
+    fi
+    ln -sfn "${dir%/}" "$dest/$name"
   done
 }
 
@@ -138,7 +203,16 @@ sync_base_repo() {
       git clone --quiet --filter=blob:none "https://github.com/${REPOSITORY}.git" "$BASE_REPO"
     fi
   else
-    git -C "$BASE_REPO" fetch --quiet origin
+    local attempt
+    for attempt in 1 2 3; do
+      if git -C "$BASE_REPO" fetch --quiet origin; then
+        break
+      fi
+      if [ "$attempt" -eq 3 ]; then
+        fail "could not fetch origin into the base clone after 3 attempts"
+      fi
+      sleep 5
+    done
   fi
   if git -C "$BASE_REPO" remote get-url origin | grep -q 'x-access-token'; then
     git -C "$BASE_REPO" remote set-url origin "https://github.com/${REPOSITORY}.git"
@@ -163,7 +237,7 @@ reap_stale() {
   done
 
   if command -v conda > /dev/null 2>&1 && [ -n "${CONDA_BASE:-}" ]; then
-    for env_name in $(conda env list 2> /dev/null | awk '$1 ~ /^cache-dit-pr-[0-9]+$/ {print $1}'); do
+    for env_name in $(conda env list 2> /dev/null | awk '$1 ~ /^cache-dit-pr-[0-9]+$/ {print $1}' || true); do
       env_dir="${CONDA_BASE}/envs/${env_name}"
       [ -d "$env_dir" ] || continue
       if [ -n "$(find "$env_dir" -maxdepth 0 -mtime "$day_old" 2> /dev/null)" ]; then
@@ -199,9 +273,13 @@ render_prompt() {
   local template="${SCRIPT_DIR}/prompt.md"
   python3 - "$template" "$WORK/prompt.md" <<'PY'
 import os
+import re
 import sys
 
 template_path, out_path = sys.argv[1], sys.argv[2]
+instruction = os.environ.get("INSTRUCTION", "")
+runs = [len(m.group(0)) for m in re.finditer(r"`+", instruction)]
+fence = "`" * max(3, (max(runs) if runs else 0) + 1)
 values = {
   "PR": os.environ.get("PR", ""),
   "HEAD_SHA": os.environ.get("HEAD_SHA", ""),
@@ -213,7 +291,8 @@ values = {
   "HF_MODELS": os.environ.get("HF_MODELS", ""),
   "SOURCE_ENV": os.environ.get("SOURCE_ENV", ""),
   "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
-  "INSTRUCTION": os.environ.get("INSTRUCTION", ""),
+  "INSTRUCTION_FENCE": fence,
+  "INSTRUCTION": instruction,
 }
 text = open(template_path, encoding="utf-8").read()
 for key, value in values.items():
@@ -227,11 +306,11 @@ run_review() {
   : "${HEAD_SHA:?HEAD_SHA is required}"
 
   WORK="${REVIEW_ROOT}/pr-${PR}"
+  # Anything from an earlier run must never be shown as this run's result.
+  rm -f "${WORK}/job-status.md" "${WORK}/agent-summary.md" "${WORK}/logs/tail.txt"
   CONDA_BASE="${CONDA_BASE:-$(conda info --base 2> /dev/null || true)}"
   reap_stale
   mkdir -p "$WORK"/{logs,outputs}
-  # A leftover status file from an earlier run must never be read as this run's result.
-  rm -f "${WORK}/job-status.md"
   export WORK REVIEW_ROOT HF_MODELS SOURCE_ENV
 
   link_skills
@@ -279,14 +358,19 @@ if stripped.startswith("{"):
   except json.JSONDecodeError:
     candidates = []
 if not candidates:
-  start = raw.find("[")
-  if start != -1:
+  index = 0
+  while True:
+    start = raw.find("[", index)
+    if start == -1:
+      break
+    index = start + 1
     try:
       events = json.loads(raw[start:])
-      if isinstance(events, list):
-        candidates = events
     except json.JSONDecodeError:
-      candidates = []
+      continue
+    if isinstance(events, list):
+      candidates = events
+      break
 finals = [e for e in candidates if isinstance(e, dict) and e.get("type") == "result"]
 if finals:
   result = finals[-1]
@@ -300,11 +384,14 @@ if isinstance(structured, dict) and "verdict" not in structured:
   inner = structured.get("data")
   if isinstance(inner, dict):
     structured = inner
+def one_line(value, limit=200):
+  return " ".join(str(value).split())[:limit]
+
 values = [
   str(result.get("is_error", True)).lower(),
-  str(structured.get("verdict", "")),
-  str(structured.get("head_sha", "")),
-  str(structured.get("published", False)).lower(),
+  one_line(structured.get("verdict", "")),
+  one_line(structured.get("head_sha", "")),
+  one_line(structured.get("published", False)).lower(),
   str(structured.get("summary", "") or "")[:4000],
 ]
 for value in values:
@@ -345,16 +432,26 @@ PY
     return 0
   fi
 
-  local url
+  local reviews_out=""
   # --jq runs per page, so stream the matches and take the last one across pages.
-  url="$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR}/reviews" \
-    --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and .commit_id == \"${HEAD_SHA}\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or .state == \"COMMENTED\")) | .html_url" \
-    | grep -v '^$' | tail -1 || true)"
+  if ! reviews_out="$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR}/reviews" \
+    --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and .commit_id == \"${HEAD_SHA}\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or (.state == \"COMMENTED\" and ((.body // \"\") | contains(\"## Validation\"))))) | .html_url")"; then
+    say "could not list reviews for PR #${PR}; the published state is unknown"
+    write_summary "failed" "could not query PR reviews" "$verdict" "$published"
+    return 1
+  fi
+  local url
+  url="$(printf '%s\n' "$reviews_out" | grep -v '^$' | tail -1 || true)"
 
   if [ -z "$url" ]; then
     # Decide on the PR state itself, not on what the agent claims it did.
-    local live_sha
-    live_sha="$(gh api "repos/${REPOSITORY}/pulls/${PR}" --jq .head.sha 2> /dev/null || true)"
+    local live_out="" live_sha=""
+    if ! live_out="$(gh api "repos/${REPOSITORY}/pulls/${PR}" --jq .head.sha 2> /dev/null)"; then
+      say "could not read the PR head; the published state is unknown"
+      write_summary "failed" "could not query the PR head" "$verdict" "$published"
+      return 1
+    fi
+    live_sha="$(printf '%s' "$live_out" | tr -d '[:space:]')"
     if [ -n "$live_sha" ] && [ "$live_sha" != "$HEAD_SHA" ]; then
       echo "::warning::PR head is now ${live_sha} instead of ${HEAD_SHA}; nothing was published for the queued head - re-trigger when the PR is stable"
       write_summary "skipped" "no review for the queued head (head moved to ${live_sha})" "$verdict" "$published"
@@ -365,6 +462,7 @@ PY
   fi
 
   say "published review: ${url}"
+  warn_if_public_leak "$url" || true
   write_summary "done" "review published" "$verdict" "true" "$url"
 }
 
@@ -388,25 +486,38 @@ write_summary() {
 finalize() {
   : "${PR:?PR is required}"
   WORK="${REVIEW_ROOT}/pr-${PR}"
+  export WORK
 
-  local status=""
+  local status="" status_head="" stale_status=0
   if [ -f "${WORK}/job-status.md" ]; then
     status="$(sed -n 's/^- status: //p' "${WORK}/job-status.md" | head -1)"
+    status_head="$(sed -n 's/^- head SHA: //p' "${WORK}/job-status.md" | head -1)"
+  fi
+  if [ -n "${HEAD_SHA:-}" ] && [ -n "$status_head" ] && [ "$status_head" != "$HEAD_SHA" ]; then
+    if [ -n "$status" ] || [ -f "${WORK}/agent-summary.md" ]; then
+      say "ignoring job artifacts from a different head"
+      stale_status=1
+    fi
+    status=""
   fi
 
   # A skipped run is a deliberate no-op, not a crash, so it does not get the incomplete notice.
   if [ "$status" != "done" ] && [ "$status" != "skipped" ]; then
     local existing=""
     if [ -n "${HEAD_SHA:-}" ]; then
-      existing="$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR}/reviews" \
-        --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and .commit_id == \"${HEAD_SHA}\") | .html_url" \
-        | grep -v '^$' | tail -1 || true)"
+      local reviews_out=""
+      if reviews_out="$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR}/reviews" \
+        --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and .commit_id == \"${HEAD_SHA}\") | .html_url" 2> /dev/null)"; then
+        existing="$(printf '%s\n' "$reviews_out" | grep -v '^$' | tail -1 || true)"
+      else
+        say "could not query reviews for PR #${PR}; posting the incomplete notice"
+      fi
     fi
     if [ -n "$existing" ]; then
       say "a review for ${HEAD_SHA} exists despite the run status: ${existing}"
     else
       local tail_text=""
-      if [ -f "${WORK}/logs/tail.txt" ]; then
+      if [ "$stale_status" -eq 0 ] && [ -f "${WORK}/logs/tail.txt" ]; then
         tail_text="$(head -20 "${WORK}/logs/tail.txt")"
       fi
       local body
@@ -424,12 +535,12 @@ finalize() {
     conda env remove -y -n "$env_name" > /dev/null 2>&1 || say "failed to remove ${env_name}"
   fi
 
-  if [ -f "${WORK}/job-status.md" ]; then
+  if [ "$stale_status" -eq 0 ] && [ -f "${WORK}/job-status.md" ]; then
     echo "::group::job status"
-    cat "${WORK}/job-status.md"
+    redact < "${WORK}/job-status.md"
     echo "::endgroup::"
   fi
-  if [ -f "${WORK}/agent-summary.md" ]; then
+  if [ "$stale_status" -eq 0 ] && [ -f "${WORK}/agent-summary.md" ]; then
     echo "::group::agent summary"
     head -200 "${WORK}/agent-summary.md" | redact
     echo "::endgroup::"
