@@ -90,4 +90,5 @@ jobs:
           GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           REPOSITORY: ${{ github.repository }}
           PR: ${{ needs.gate.outputs.pr }}
+          HEAD_SHA: ${{ needs.gate.outputs.sha }}
         run: bash .github/scripts/pr-review/run-review.sh --finalize
