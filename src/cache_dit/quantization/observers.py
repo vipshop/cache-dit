@@ -199,6 +199,14 @@ class QuantizeObserver:
     """
     if not self.enabled:
       return {}
+    # TODO(tp-sp): QuantizeObserver is not yet supported on native TensorParallelLinear layers.
+    from ..distributed.config import tp_linear_class
+
+    tp_linear_cls = tp_linear_class()
+    if tp_linear_cls is not None and any(
+        isinstance(module, tp_linear_cls) for module in model.modules()):
+      raise NotImplementedError(
+        "QuantizeObserver is not supported with TensorParallelLinear layers.")
     refs = {}
     filtered = 0
     for name, module in model.named_modules():

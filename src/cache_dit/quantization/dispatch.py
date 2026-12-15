@@ -1,12 +1,44 @@
-import torch
 import copy
 from pathlib import Path
 from typing import Optional
+import torch
 from .backend import QuantizeBackend
 from .config import QuantizeConfig
 from ..logger import init_logger
 
 logger = init_logger(__name__)
+
+
+# TODO(tp-sp): Gate unsupported quantization configs (SVDQ, FP4/MXFP4, bnb_4bit, SP per-tensor) on
+# zero-DTensor native TP / TP-SP modules before dispatching to backend quantizers.
+def _validate_module_tp_quantize(
+  module: torch.nn.Module,
+  quantize_config: QuantizeConfig,
+) -> bool:
+  from ..distributed.config import module_tp_flags, validate_tp_compatibility
+
+  tp_backend, has_overlap, has_sp = module_tp_flags(module)
+  if tp_backend != "native" and not has_overlap:
+    return False
+  svdq_kwargs = quantize_config.get_svdq_kwargs() if quantize_config.is_svdq() else {}
+  svdq_offload = bool(
+    svdq_kwargs.get("layerwise_offload") or svdq_kwargs.get("offload_quantized_layers_to_cpu"))
+  validate_tp_compatibility(
+    tp_backend=tp_backend,
+    tp_overlap=has_overlap,
+    tp_sequence_parallel=has_sp,
+    quant_type=quantize_config.quant_type,
+    offload_type="svdq" if svdq_offload else None,
+    svdq_few_shot=quantize_config.is_svdq_dq_few_shot(),
+  )
+  for qtype in (quantize_config.precision_plan or {}).values():
+    validate_tp_compatibility(
+      tp_backend=tp_backend,
+      tp_overlap=has_overlap,
+      tp_sequence_parallel=False,
+      quant_type=qtype,
+    )
+  return tp_backend == "native"
 
 
 def quantize(
@@ -40,11 +72,21 @@ def quantize(
                      "quantize_config is specified, please use QuantizeConfig to "
                      "specify quantization configurations.")
 
-  # Detach active TP overlap before quantization replaces layers, then rebind every original owner.
+  is_native_tp = _validate_module_tp_quantize(module, quantize_config)
+
+  # Detach active TP overlap before quantization replaces layers, then rebind every original owner
+  # on the legacy DTensor path.
+  # TODO(tp-sp): Hot detach+rebind of an active IPC overlap session during late quantize() is not
+  # yet supported on native TensorParallelLinear (TP-SP) modules; callers must quantize via
+  # enable_cache() or release_tp_overlap() first.
   original_module = module
   rebind_tp_overlap = bool(getattr(module, "_cache_dit_tp_overlap_sessions", None))
   rebind_roots = [module]
   if rebind_tp_overlap:
+    if is_native_tp:
+      raise RuntimeError(
+        "Cannot quantize a module while TP overlap is active; pass quantize_config to "
+        "enable_cache() or call release_tp_overlap() before quantize().")
     from ..distributed.tp_overlap import _tp_overlap_rebind_roots, release_tp_overlap
 
     rebind_roots = _tp_overlap_rebind_roots(module)

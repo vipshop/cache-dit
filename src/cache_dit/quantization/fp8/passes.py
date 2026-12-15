@@ -6,12 +6,46 @@ import types
 
 from torch import nn
 
+from ...distributed.config import tp_linear_class
 from ..shard import TpShardLinearMixin
 from .linear import QW8A8Linear
 
 
 def _is_plain_fp8_linear(layer: object) -> bool:
   return isinstance(layer, QW8A8Linear) and not isinstance(layer, TpShardLinearMixin)
+
+
+# TODO(tp-sp): Patch for zero-DTensor TP-SP fused GELU/SwiGLU MLPs (ColumnParallelLinear ->
+# RowParallelLinear with shard_last handoff). Single-stream `_patch_gelu_projection` is not yet
+# supported on TensorParallelLinear.
+def _match_fp8_mlp_layers(
+  up_or_fc1: object,
+  down_or_fc2: object,
+  *,
+  gate: object = None,
+) -> bool:
+  if _is_plain_fp8_linear(up_or_fc1) and _is_plain_fp8_linear(down_or_fc2):
+    return gate is None or _is_plain_fp8_linear(gate)
+
+  if tp_linear_class() is None:
+    return False
+  from ...distributed.tp.layers import ColumnParallelLinear as col_cls
+  from ...distributed.tp.layers import RowParallelLinear as row_cls
+
+  if not (isinstance(up_or_fc1, col_cls) and isinstance(down_or_fc2, row_cls)
+          and _is_plain_fp8_linear(up_or_fc1.linear) and _is_plain_fp8_linear(down_or_fc2.linear)):
+    return False
+  if up_or_fc1.layout.output_layout != "shard_last" or down_or_fc2.layout.input_layout != "shard_last":
+    return False
+  down_group = (down_or_fc2.runtime.tp_group, down_or_fc2.runtime.tp_size)
+  if (up_or_fc1.runtime.tp_group, up_or_fc1.runtime.tp_size) != down_group:
+    return False
+  if gate is None:
+    return True
+  return (isinstance(gate, col_cls) and _is_plain_fp8_linear(gate.linear)
+          and gate.layout.output_layout == "shard_last"
+          and gate.layout.input_layout == up_or_fc1.layout.input_layout
+          and (gate.runtime.tp_group, gate.runtime.tp_size) == down_group)
 
 
 def _patch_gelu_mlp(module: nn.Module) -> int:
@@ -29,8 +63,7 @@ def _patch_gelu_mlp(module: nn.Module) -> int:
     activation = net[0]
     fc1 = getattr(activation, "proj", None)
     fc2 = net[2]
-    if (activation.__class__.__name__ != "GELU" or not _is_plain_fp8_linear(fc1)
-        or not _is_plain_fp8_linear(fc2)):
+    if (activation.__class__.__name__ != "GELU" or not _match_fp8_mlp_layers(fc1, fc2)):
       continue
     approximate = getattr(activation, "approximate", "none")
     parent._fp8_original_forward = parent.forward
@@ -97,13 +130,13 @@ def _patch_gelu_projection(module: nn.Module) -> int:
   return count
 
 
-def _detect_swiglu(parent: nn.Module) -> tuple[QW8A8Linear, QW8A8Linear | None, QW8A8Linear] | None:
+def _detect_swiglu(parent: nn.Module) -> tuple[nn.Module, nn.Module | None, nn.Module] | None:
   """Return up/gate/down for separate-gate or diffusers half-split SwiGLU."""
 
   up = getattr(parent, "proj", None)
   gate = getattr(parent, "gate_layer", None)
   down = getattr(parent, "out", None)
-  if (all(_is_plain_fp8_linear(layer) for layer in (up, gate, down))
+  if (_match_fp8_mlp_layers(up, down, gate=gate)
       and isinstance(getattr(parent, "activation_fn", None), nn.SiLU)):
     return up, gate, down
 
@@ -117,7 +150,7 @@ def _detect_swiglu(parent: nn.Module) -> tuple[QW8A8Linear, QW8A8Linear | None, 
     return None
   up = getattr(activation, "proj", None)
   down = net[2]
-  if _is_plain_fp8_linear(up) and _is_plain_fp8_linear(down):
+  if _match_fp8_mlp_layers(up, down):
     return up, None, down
   return None
 

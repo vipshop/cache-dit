@@ -49,19 +49,17 @@ def _mode_supported_reason(linear: nn.Linear, mode: str) -> str | None:
   return None
 
 
-def _resolve_layer_mode(full_name: str, base_mode: str,
-                        precision_plan: dict[str, str] | None) -> str:
-  """Resolve the effective granularity for one layer.
-
-  :param full_name: Fully qualified module name.
-  :param base_mode: Config-level granularity.
-  :param precision_plan: Optional per-layer overrides.
-  :returns: Effective granularity.
-  """
+def _resolve_layer_mode(
+  candidate_names: tuple[str, ...],
+  base_mode: str,
+  precision_plan: dict[str, str] | None,
+) -> str:
+  """Resolve the longest matching ``precision_plan`` override across ``candidate_names``."""
 
   if not precision_plan:
     return base_mode
-  matches = [(pattern, mode) for pattern, mode in precision_plan.items() if pattern in full_name]
+  matches = [(pattern, mode) for pattern, mode in precision_plan.items()
+             if any(pattern in name for name in candidate_names)]
   if not matches:
     return base_mode
   return max(matches, key=lambda item: len(item[0]))[1]
@@ -151,24 +149,40 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   else:
     regions = [("", module)]
 
-  targets: list[tuple[nn.Module, str, str, nn.Linear, str]] = []
+  # TODO(tp-sp): Zero-DTensor native TP wraps local nn.Linear inside TensorParallelLinear; unwrap it
+  # here so native FP8 quantizes child.linear in place and matches pre-fusion source layer names.
+  from ...distributed.config import tp_linear_class, validate_tp_compatibility
+
+  tp_linear_cls = tp_linear_class()
+  targets: list[tuple[nn.Module, str, str, nn.Module, str]] = []
   skipped_layers: dict[str, str] = {}
   seen_linears: set[int] = set()
   num_linear = 0
   for prefix, region in regions:
     for local_name, child in region.named_modules():
-      if not isinstance(child, nn.Linear) or id(child) in seen_linears:
+      is_tp_linear = tp_linear_cls is not None and isinstance(child, tp_linear_cls)
+      inner = child.linear if is_tp_linear else child
+      if not isinstance(inner, nn.Linear) or id(inner) in seen_linears:
         continue
-      seen_linears.add(id(child))
-      num_linear += 1
+      seen_linears.add(id(inner))
       full_name = f"{prefix}.{local_name}" if prefix and local_name else (local_name or prefix)
-      if any(pattern in full_name for pattern in excluded):
+      candidate_names = (
+        (full_name, *child._source_layer_names) if is_tp_linear else (full_name, ))
+      num_linear += 1
+      if any(pattern in name for pattern in excluded for name in candidate_names):
         continue
-      if filter_fn is not None and not filter_fn(child, full_name):
+      if filter_fn is not None and not filter_fn(inner, full_name):
         continue
-      quant_type = _resolve_layer_mode(full_name, quantize_config.quant_type, plan)
+      quant_type = _resolve_layer_mode(candidate_names, quantize_config.quant_type, plan)
+      # TODO(tp-sp): float8_per_tensor is not yet supported on shard_seq TP-SP layers.
+      if is_tp_linear and child.is_sequence_parallel:
+        validate_tp_compatibility(
+          tp_backend="native",
+          tp_sequence_parallel=True,
+          quant_type=quant_type,
+        )
       mode = quant_type.removeprefix("float8_")
-      reason = _mode_supported_reason(child, mode)
+      reason = _mode_supported_reason(inner, mode)
       if reason is not None:
         skipped_layers[full_name] = reason
         logger.warning("[FP8] skipping %s: %s", full_name, reason)
@@ -198,8 +212,12 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   observer_refs = observer.capture_references(module)
   quantized_layers: list[str] = []
   for region, local_name, full_name, child, mode in targets:
-    replacement = quantize_fp8_linear(child, mode, style_flags, full_name)
-    _replace_module(region, local_name, replacement)
+    if tp_linear_cls is not None and isinstance(child, tp_linear_cls):
+      # TODO(tp-sp): Replace the inner local linear on TensorParallelLinear without DTensor wrapping.
+      child.replace_local_linear(QW8A8Linear.from_linear(child.linear, mode))
+    else:
+      replacement = quantize_fp8_linear(child, mode, style_flags, full_name)
+      _replace_module(region, local_name, replacement)
     quantized_layers.append(full_name)
 
   logger.info("[FP8] Quantized %d/%d linear layers with %s (cache_dit backend); "

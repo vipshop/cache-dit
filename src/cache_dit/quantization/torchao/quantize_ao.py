@@ -134,6 +134,56 @@ def _finalize_local_shards(localized) -> None:
     install_sharded_linear(submodule, spec)
 
 
+# TODO(tp-sp): Reject unsupported TorchAO quant types (FP4, and float8_per_tensor on shard_seq SP
+# layers including precision_plan overrides) when quantize_ao() is invoked on native TP-SP modules.
+def _check_tp_sp_per_tensor_guard(
+  module: torch.nn.Module,
+  quantize_config: QuantizeConfig,
+) -> None:
+  from ...distributed.config import module_tp_flags, tp_linear_class, validate_tp_compatibility
+  from ...distributed.parallel.hooks import unwrap_module
+
+  tp_backend, _, is_tp_sp = module_tp_flags(module)
+  if tp_backend != "native":
+    return
+  validate_tp_compatibility(
+    tp_backend="native",
+    tp_sequence_parallel=is_tp_sp,
+    quant_type=quantize_config.quant_type,
+  )
+  plan = quantize_config.precision_plan
+  if not plan:
+    return
+  tp_linear_cls = tp_linear_class()
+  sp_layers = ([] if tp_linear_cls is None else [
+    (name, *submod._source_layer_names) for name, submod in unwrap_module(module).named_modules()
+    if isinstance(submod, tp_linear_cls) and submod.is_sequence_parallel
+  ])
+  for pattern, qtype in plan.items():
+    matches_sp = (any(pattern in alias for aliases in sp_layers for alias in aliases)
+                  if sp_layers else is_tp_sp)
+    validate_tp_compatibility(
+      tp_backend="native",
+      tp_sequence_parallel=matches_sp,
+      quant_type=qtype,
+    )
+
+
+# TODO(tp-sp): Map inner local nn.Linear ids back to their TensorParallelLinear wrapper + pre-fusion
+# source names (e.g., to_q/to_k/to_v -> to_qkv) so exclude_layers/precision_plan still match.
+def _collect_tp_source_names(module: torch.nn.Module) -> dict[int, tuple[str, ...]]:
+  from ...distributed.config import tp_linear_class
+
+  tp_linear_cls = tp_linear_class()
+  if tp_linear_cls is None:
+    return {}
+  return {
+    id(submod.linear): (name, *submod._source_layer_names)
+    for name, submod in module.named_modules()
+    if isinstance(submod, tp_linear_cls) and isinstance(submod.linear, torch.nn.Linear)
+  }
+
+
 def quantize_ao(
   module: torch.nn.Module,
   quantize_config: QuantizeConfig,
@@ -142,6 +192,7 @@ def quantize_ao(
   # Check if already quantized by checking the _is_quantized attribute.
   # This is to avoid redundant quantization which may cause performance
   # regression and other issues. If you want to quantize an already quantized.
+  _check_tp_sp_per_tensor_guard(module, quantize_config)
   _patch_torchao_zero_row_scale()
   if not _check_if_module_can_quantized(module):
     return module
@@ -333,12 +384,15 @@ class QuantizeAOContext:
   precision_plan_pass_applied: bool = False
   # To determine whether it's the first pass of quantization or the fallback pass, etc.
   first_quantize_pass_applied: bool = False
+  _tp_source_names: dict[int, tuple[str, ...]] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self):
     self.quant_type = self.quant_type.lower()
     assert self.quant_type in _ALLOWED_QUANTIZE_TYPES, (
       f"quant_type {self.quant_type} is not supported, allowed quantization "
       f"types: {_ALLOWED_QUANTIZE_TYPES}.")
+    if self.module_ref is not None:
+      self._tp_source_names = _collect_tp_source_names(self.module_ref)
     if self.is_float8():
       assert current_platform.get_device_capability() >= (
         8,
@@ -491,7 +545,7 @@ class QuantizeAOContext:
       for name, submod in self.module_ref.named_modules():
         if not isinstance(submod, torch.nn.Linear):
           continue
-        if self.is_exclude_layer(name):
+        if any(self.is_exclude_layer(cand) for cand in self.candidate_names(submod, name)):
           continue
         assert submod.weight.dtype == torch.bfloat16, (
           f"Per-row quantization is only supported for linear layers with "
@@ -554,6 +608,9 @@ class QuantizeAOContext:
     # put this logic in a separate function for better maintainability and readability.
     self.exclude_layers = copy.deepcopy(exclude_layers)
     self.fallback_layers = copy.deepcopy(fallback_layers)
+
+  def candidate_names(self, module: torch.nn.Module, name: str) -> tuple[str, ...]:
+    return (name, *self._tp_source_names.get(id(module), ()))
 
   def is_int8(self) -> bool:
     return "int8" in self.quant_type
@@ -815,13 +872,7 @@ def _basic_filter_fn(
 
   # If layers_allowed_to_quantize is not specified, it means all layers are allowed to
   # quantize by default.
-  def _is_curr_plan_allow_to_quantize(name: str) -> bool:  # precision plan
-    if quant_ctx.layers_allowed_to_quantize:
-      for allow_name in quant_ctx.layers_allowed_to_quantize:
-        if allow_name in name:
-          return True
-      return False
-    return True
+  candidate_names = quant_ctx.candidate_names(m, name)
 
   if isinstance(m, torch.nn.Linear) and not isinstance(m, Float8Linear):
     # NOTE: We should only record this stats in the first quantize pass.
@@ -830,24 +881,30 @@ def _basic_filter_fn(
 
     # If precision_plan is specified, only quantize the layers that are specified in
     # the precision_plan, and skip the layers that are not in the precision_plan.
-    if quant_ctx.precision_plan is not None and not quant_ctx.precision_plan_pass_applied:
-      if not _is_curr_plan_allow_to_quantize(name):  # skip quantization for curr plan
-        # DON'T record the skip reason for layers that are not in the current plan,
-        # since the layers that are not in any plan will be skipped in all precison
-        # plan passes, but still be quantized in the end with the basic config, and
-        # we only want to record it in the basic quantization pass just 1 time.
-        return False
+    if (quant_ctx.precision_plan is not None and not quant_ctx.precision_plan_pass_applied
+        and quant_ctx.layers_allowed_to_quantize
+        and not any(allow_name in cand
+                    for allow_name in quant_ctx.layers_allowed_to_quantize
+                    for cand in candidate_names)):
+      # DON'T record the skip reason for layers that are not in the current plan,
+      # since the layers that are not in any plan will be skipped in all precison
+      # plan passes, but still be quantized in the end with the basic config, and
+      # we only want to record it in the basic quantization pass just 1 time.
+      return False
 
     # The fallback layers should be skipped in the basic filter function,
     # and they will be quantized in the fallback filter function.
-    if quant_ctx.is_exclude_layer(name) or quant_ctx.is_fallback_layer(name):
+    excluded_match = next((cand for cand in candidate_names if quant_ctx.is_exclude_layer(cand)),
+                          None)
+    is_fallback = any(quant_ctx.is_fallback_layer(cand) for cand in candidate_names)
+    if excluded_match is not None or is_fallback:
       # Only record the skip reason for layers that are not in fallback layers,
       # if fallback is enabled, because we will quantize those layers in the
       # second pass with fallback config, and we only want to record the skip
       # reason here for layers that are skipped in basic filter fn, not the layers
       # that are skipped in fallback filter fn.
-      if not quant_ctx.is_fallback_layer(name):
-        skip_reason = _skip_reason(quant_ctx.get_exclude_name(name))
+      if not is_fallback:
+        skip_reason = _skip_reason(quant_ctx.get_exclude_name(excluded_match))
         quant_ctx.skipped_map[curr_quant_type].append(skip_reason)
         logger.debug(skip_reason)
       return False
@@ -924,11 +981,13 @@ def _fallback_filter_fn(
   # Some stats like num_layers and num_linear_layers will be counted in basic_filter_fn,
   # so here we only count the number of quantized and skipped layers for fallback filter fn.
   if isinstance(m, torch.nn.Linear) and not isinstance(m, Float8Linear):
-    if not quant_ctx.is_fallback_layer(name):
+    candidate_names = quant_ctx.candidate_names(m, name)
+    if not any(quant_ctx.is_fallback_layer(cand) for cand in candidate_names):
       # Only record the skip reason for layers that are both not in fallback layers and
       # exclude layers, because the layers in exclude layers will be skipped in basic filter
       # fn, and we no longer want to record the skip reason for layers in exclude layers here.
-      if not quant_ctx.is_exclude_layer(name) and not quant_ctx.is_quantized_layer(m):
+      if (not any(quant_ctx.is_exclude_layer(cand) for cand in candidate_names)
+          and not quant_ctx.is_quantized_layer(m)):
         skip_reason = _fallback_reason("NOT in fallback layers")
         quant_ctx.skipped_map[fallback_quant_type].append(skip_reason)
         logger.debug(skip_reason)

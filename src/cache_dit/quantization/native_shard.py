@@ -139,12 +139,36 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
     :func:`dequantize_native_weights` and then sharded by the TP plan.
   :returns: Number of re-quantized modules.
   """
+  # TODO(tp-sp): Zero-DTensor native TP stores local nn.Linear inside TensorParallelLinear;
+  # re-quantize child.linear in place (FP4 requantization on tp_backend='native' not yet supported).
+  from ..distributed.config import tp_linear_class, validate_tp_compatibility
+
+  tp_linear_cls = tp_linear_class()
   style_flags = getattr(module, "_tp_layer_style_flags", {})
   replaced = 0
-  sharded = False
+  sharded_dtensor = False
   for full_name, parent, child_name, child in _iter_named_children(module):
     kind = getattr(child, "_cache_dit_native_kind", None)
     if kind is None:
+      continue
+    if tp_linear_cls is not None and isinstance(child, tp_linear_cls):
+      if kind != "fp8":
+        # TODO(tp-sp): Support native FP4 checkpoint requantization on tp_backend='native'.
+        raise ValueError(
+          f"tp_backend='native' does not yet support {kind!r} requantization; use "
+          "tp_backend='dtensor' instead.")
+      mode = child._cache_dit_native_mode
+      # TODO(tp-sp): float8_per_tensor is not yet supported on shard_seq TP-SP layers.
+      if child.is_sequence_parallel:
+        validate_tp_compatibility(
+          tp_backend="native",
+          tp_sequence_parallel=True,
+          quant_type=f"float8_{mode}",
+        )
+      child.replace_local_linear(QW8A8Linear.from_linear(child.linear, mode))
+      delattr(child, "_cache_dit_native_kind")
+      delattr(child, "_cache_dit_native_mode")
+      replaced += 1
       continue
     if kind == "fp8":
       quantized: QW8A8Linear | NVFP4Linear = quantize_fp8_linear(child,
@@ -156,13 +180,13 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
                    if spec is None else NVFP4ShardLinear.from_linear(source))
       if spec is not None:
         quantized._init_tp_shard(spec)
-    sharded = sharded or isinstance(quantized, TpShardLinearMixin)
+    sharded_dtensor = sharded_dtensor or isinstance(quantized, TpShardLinearMixin)
     setattr(parent, child_name, quantized)
     replaced += 1
 
   config = getattr(module, "_quantize_config", None)
   if config is not None and (config.fp8_fused_mlp or config.fp4_fused_mlp):
-    if sharded:
+    if sharded_dtensor:
       # Fused passes call quantized GEMMs directly and would bypass the per-layer rowwise all-reduce.
       logger.warning("Fused MLP passes are disabled for TP-sharded native layers: they call the "
                      "quantized GEMMs directly and bypass the per-layer all-reduce.")
