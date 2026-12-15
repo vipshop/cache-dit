@@ -26,14 +26,28 @@ gh pr view <N> --repo "${CACHE_DIT_REPO:-vipshop/cache-dit}" \
 
 ## 3. 英文 review body 模板
 
+Findings 与 `Code-Review` agent 使用同一套优先级，按 🔴 → 🟡 → 🟢 排序，每条都落到被审 head 的 `file:line`：
+
+| Priority | 含义 |
+|---|---|
+| `🔴 Severe` | 阻塞：错误结果、崩溃/挂死、静默失效、默认路径契约破坏，或承诺的验证被悄悄降级 |
+| `🟡 Medium` | 逻辑可疑、明显测试缺口、规范违反，合入前应修复 |
+| `🟢 Suggestion` | 可选改进，不阻塞 |
+
 ```markdown
 Thanks for the work on this PR. I reviewed <head SHA> and ran targeted local validation.
 
 ## Findings
 
-### 1. <Blocking title>
+| # | Priority | Location | Category | Finding | Requested change |
+|---|----------|----------|----------|---------|------------------|
+| 1 | 🔴 Severe | [`src/foo.py:123-130`](<permanent link to this head>) | Correctness | <one-line defect> | <minimal fix> |
+| 2 | 🟡 Medium | [`src/foo.py:88`](<permanent link to this head>) | Test gap | <...> | <...> |
+| 3 | 🟢 Suggestion | [`tests/test_foo.py:45`](<permanent link to this head>) | Convention | <...> | <...> |
 
-<file:line with a permanent GitHub link to this head>
+### 1. 🔴 Severe — <Blocking title>
+
+`src/foo.py:123-130` ([link](<permanent link to this head>))
 
 <Trigger, actual behavior, expected behavior, and user impact.>
 
@@ -62,7 +76,10 @@ Please <minimal requested change> and add <specific regression test>.
 <non-blocking numerical semantics, CI status, and any follow-up questions>
 ```
 
-每项 blocking finding 都要有永久链接到被审 head 的 `file#Lx-Ly`，不要只给本地临时路径。若问题已在讨论中解释，更新 finding，不重复堆叠同一根因。
+- 表格列出全部 findings，行序严格按优先级（🔴 → 🟡 → 🟢），同级按文件与行号排序；没有 finding 时写 `No findings.`。
+- `Priority` 只能取 `🔴 Severe`、`🟡 Medium`、`🟢 Suggestion`；`Location` 必须写出 `path:line` 或 `path:start-end`，并附指向被审 head 的永久链接，只给文件名或只给链接都不算。
+- 每个 🔴/🟡 finding 在表后用 `### <n>. <Priority> — <title>` 展开触发条件、actual/expected、用户影响、证据和最小修改要求，编号与优先级必须和表格对应。
+- 不要只给本地临时路径；若问题已在讨论中解释，更新 finding，不重复堆叠同一根因。
 
 ## 4. 提交到 PR
 

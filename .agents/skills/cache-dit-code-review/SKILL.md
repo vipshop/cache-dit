@@ -98,7 +98,7 @@ gh pr list --repo "${CACHE_DIT_REPO:-vipshop/cache-dit}" --state open --limit 50
 
 ## 4. Finding 与 verdict 标准
 
-每条 finding 至少包含：`file:line`、触发配置、实际行为、预期行为、用户影响、最小修改要求、复现证据。优先给最小复现和 base 对照，不只引用作者自述或 agent 推断。
+每条 finding 至少包含：优先级（`🔴 Severe` / `🟡 Medium` / `🟢 Suggestion`，与 `Code-Review` agent 同一口径，定义见 `references/review-publish.md`）、`file:line`、触发配置、实际行为、预期行为、用户影响、最小修改要求、复现证据。findings 按 🔴 → 🟡 → 🟢 排序，`file:line` 必须写到具体行号或行区间；优先给最小复现和 base 对照，不只引用作者自述或 agent 推断。
 
 | 结论 | 使用条件 |
 |---|---|
