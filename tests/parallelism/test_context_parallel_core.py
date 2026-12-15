@@ -168,3 +168,32 @@ def test_apply_context_parallel_treats_output_tuple_as_single_gather_hook(monkey
   assert registered_hooks == [
     ("_ContextParallelGatherHook", "cp_output---proj"),
   ]
+
+
+def test_v1_fn_residual_uses_overridable_cp_hook_methods():
+  from cache_dit.caching.cache_blocks.pattern_base import CachedBlocks_Pattern_Base
+
+  wrapper = object.__new__(CachedBlocks_Pattern_Base)
+  torch.nn.Module.__init__(wrapper)
+  wrapper.transformer_blocks = torch.nn.ModuleList([torch.nn.Identity()])
+  hook = object()
+  calls = []
+
+  def iter_hooks(module):
+    calls.append(("iter", module))
+    return iter([hook])
+
+  def shard_fn(actual_hook, hidden_states, target_shape):
+    calls.append(("shard", actual_hook, target_shape))
+    return hidden_states[:, :1] * 3
+
+  wrapper._iter_cp_split_hooks = iter_hooks
+  wrapper._shard_with_cp_split_hook = shard_fn
+  original = torch.arange(6, dtype=torch.float32).reshape(1, 2, 3)
+  hidden = torch.ones(1, 1, 3)
+
+  actual = wrapper._get_Fn_residual(original, hidden)
+
+  assert torch.equal(actual, hidden - original[:, :1] * 3)
+  assert calls[0] == ("iter", wrapper.transformer_blocks[0])
+  assert calls[1] == ("shard", hook, hidden.shape)

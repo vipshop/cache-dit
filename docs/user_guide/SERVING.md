@@ -176,6 +176,14 @@ The driver is a normal uvicorn process; model ranks are Ray actors managed only 
 
 Supported: DBCache/calibrators, transformer and primary text-encoder quantization, attention backends, Ulysses/Ring/TP, TE-P/VAE-P/ControlNet-P, transformer and component compilation, generic pipeline CPU/sequential/layerwise offload, VAE tiling/slicing, SVDQ few-shot including its own layerwise offload, and AdaLN host residency/online plans. Component parallelism must be written with an active degree greater than one, for example `--parallel-config 'tp=2,text=true'`; a modifier by itself is rejected instead of silently doing nothing. Each worker applies offload after cache/parallelism, quantization, compile and VAE extras instead of moving the full pipeline first. AdaLN cannot be combined with SVDQ few-shot layerwise offload because that quantization controller must own initial placement.
 
+`--cache-config 'DBCache,mode=v2'` selects per-block scheduling on every Ray worker; `mode=block` is
+an alias. V2 retains the stock model loops and reports `dispatch_blocks_total`,
+`compute_blocks_total`, `cached_steps_total` and other lifetime counters per context; the separate
+`cached_step_indices` / `cfg_cached_step_indices` lists describe the current request. Control,
+KV-writing and STG passes may intentionally have zero hits because their side effects require full
+computation; do not interpret those requests as accelerated. The default remains v1, and v2 never
+falls back to a v1 `PatchFunctor` implicitly.
+
 Rejected at startup: CUDA Graph, full-graph compile, forced dynamic compile for transformer/text/controlnet, max-autotune, disabling repeated-block compile, device-map balance, profiler/memory tracking, and VAE tiling/slicing together with VAE parallelism. A VAE-only `dynamic=true` is supported because it is forwarded to the VAE decoder/encoder without affecting the transformer. By default, each Ray worker creates a generator on its local CUDA device, matching `cache_dit.generate`; `--sampling-config 'generator_device=cpu'` explicitly selects CPU sampling instead. The driver transports only the seed and device policy, not a CUDA generator object. Per-request cache/quantization/parallelism changes, request-level LoRA, multi-model routing, multi-replica scaling, and multi-node operation are outside this version. Per-request cache summaries are not available because cache statistics live in the workers.
 
 Generated images and `videos/*.mp4` files are kept in `--output-dir`. On shutdown, uvicorn cancels queued video jobs, waits for active inference, closes the Ray engine and kills remaining actors after a bounded wait. No TLS, tenant isolation, rate limiting, or persistent output database is provided; use a reverse proxy if those are required.

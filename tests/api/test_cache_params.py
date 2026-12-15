@@ -1,7 +1,8 @@
-"""CLI coverage for `--cache-config`."""
+"""Coverage for `--cache-config` and the cache-config string it produces."""
 
 import pytest
 
+from cache_dit import DBCacheConfig
 from cache_dit.cli import utils as cli_utils
 
 parser = cli_utils.get_args(parse=False)
@@ -124,3 +125,50 @@ def test_invalid_options_are_rejected(argv, match):
 
   with pytest.raises(ValueError, match=match):
     resolve(argv)
+
+
+@pytest.mark.parametrize("value,expected", [
+  ("v1", "v1"),
+  ("stacks", "v1"),
+  ("v2", "v2"),
+  ("block", "v2"),
+])
+def test_cache_mode_aliases(value, expected):
+  args = resolve(["--cache-config", f"DBCache,rdt=0.12,mode={value}"])
+  assert args.cache_mode == expected
+  assert args.residual_diff_threshold == 0.12
+
+
+def test_cache_mode_is_unspecified_without_an_explicit_value():
+  assert resolve([]).cache_mode is None
+  assert resolve(["--cache-config", "DBCache"]).cache_mode is None
+
+
+def test_invalid_cache_mode_is_rejected_before_model_loading():
+  with pytest.raises(ValueError, match="mode=v3"):
+    resolve(["--cache-config", "DBCache,mode=v3"])
+
+
+@pytest.mark.parametrize("argv, tagged", [
+  (["--cache-config", "DBCache"], False),
+  (["--cache-config", "DBCache,mode=v1"], False),
+  (["--cache-config", "DBCache,mode=stacks"], False),
+  (["--cache-config", "DBCache,mode=v2"], True),
+  (["--cache-config", "DBCache,mode=block"], True),
+])
+def test_resolved_cache_mode_is_what_marks_the_config_string(argv, tagged):
+  """`enable_cache(mode=args.cache_mode)` is the only thing that tags a run `_V2`."""
+
+  args = resolve(argv)
+  assert DBCacheConfig(mode=args.cache_mode).strify().endswith("_V2") == tagged
+
+
+def test_only_v2_changes_the_default_config_string():
+  """The default v1 string is untouched; both v2 spellings add exactly `_V2`."""
+
+  v1_string = DBCacheConfig().strify()
+  assert "_V2" not in v1_string
+  assert DBCacheConfig(mode="v1").strify() == v1_string
+  assert DBCacheConfig(mode="stacks").strify() == v1_string
+  assert DBCacheConfig(mode="v2").strify() == f"{v1_string}_V2"
+  assert DBCacheConfig(mode="block").strify() == f"{v1_string}_V2"

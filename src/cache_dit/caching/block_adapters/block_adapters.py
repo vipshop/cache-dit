@@ -10,6 +10,8 @@ from diffusers import DiffusionPipeline, ModelMixin
 from ..patch_functors import PatchFunctor
 from ..forward_pattern import ForwardPattern
 from ..params_modifier import ParamsModifier
+from ..cache_contexts.cache_config import normalize_cache_mode
+from ..v2.contracts import V2Contract
 
 from ...logger import init_logger
 from ...utils import resolve_transformer, TRANSFORMER_ATTR_NAMES
@@ -116,6 +118,7 @@ class BlockAdapter:
 
   # Other Flags
   skip_post_init: bool = False
+  v2_contract: V2Contract = V2Contract()
 
   def __post_init__(self):
     if self.skip_post_init:
@@ -124,7 +127,6 @@ class BlockAdapter:
     self.maybe_fake_pipe()
     if any((self.pipe is not None, self.transformer is not None)):
       self.maybe_fill_attrs()
-      self.maybe_patchify()
       self.maybe_skip_checks()
 
   def maybe_fake_pipe(self):
@@ -232,8 +234,44 @@ class BlockAdapter:
                                         "is provided and transformer is None.")
         self.patch_functor.apply(self.pipe.transformer, *args, **kwargs)
 
+  def apply_patch_functor(self, mode: Optional[str] = None, transformers=None) -> None:
+    """Apply the v1 forward rewrite during assembly, never for per-block cache v2.
+
+    :param mode: Effective cache mode; None preserves the v1 default.
+    :param transformers: Optional explicit denoiser list used by auto probing.
+    """
+    if normalize_cache_mode(mode) == "v2":
+      if self.patch_functor is not None:
+        logger.info(
+          f"Cache v2 keeps the stock contract; skip {self.patch_functor.__class__.__name__}.")
+      return
+    if self.skip_post_init or self.patch_functor is None:
+      return
+    installed = transformers
+    if installed is None:
+      installed = self.transformer
+      if installed is None:
+        installed = getattr(self.pipe, "transformer", None)
+    if isinstance(installed, list):
+      installed = BlockAdapter.flatten(installed)
+    elif installed is not None:
+      installed = [installed]
+    else:
+      installed = []
+    if any(
+        getattr(transformer, "_cache_dit_cache_mode", None) == "v2"
+        or hasattr(transformer, "_cache_dit_v2_installer") for transformer in installed):
+      return
+    if transformers is None:
+      self.maybe_patchify()
+      return
+    for transformer in transformers:
+      if not getattr(transformer, "_is_patched", False):
+        self.patch_functor.apply(transformer)
+
   @staticmethod
-  def auto_block_adapter(adapter: "BlockAdapter", ) -> "BlockAdapter":
+  def auto_block_adapter(adapter: "BlockAdapter",
+                         cache_mode: Optional[str] = None) -> "BlockAdapter":
     """Populate block metadata by probing the transformer.
 
     `auto=True` now routes to `AutoBlockAdapter`, which discovers every block stack and infers the
@@ -249,7 +287,7 @@ class BlockAdapter:
 
     from .auto_block_adapters import AutoBlockAdapter
 
-    return AutoBlockAdapter.from_legacy(adapter, probe_now=True)
+    return AutoBlockAdapter.from_legacy(adapter, probe_now=True, cache_mode=cache_mode)
 
   @staticmethod
   def _legacy_auto_block_adapter(adapter: "BlockAdapter", ) -> "BlockAdapter":
@@ -447,7 +485,7 @@ class BlockAdapter:
     total_blocks = []
     for attr in dir(transformer):
       if (blocks := getattr(transformer, attr, None)) is not None:
-        if isinstance(blocks, torch.nn.ModuleList):
+        if isinstance(blocks, torch.nn.ModuleList) and len(blocks) > 0:
           if isinstance(blocks[0], torch.nn.Module):
             total_blocks.append(blocks)
     return total_blocks
@@ -479,7 +517,13 @@ class BlockAdapter:
 
     forward_parameters = set(inspect.signature(block.forward).parameters.keys())
 
-    in_matched = True
+    in_matched = all(name in forward_parameters for name in forward_pattern.In)
+    contract = kwargs.get("v2_contract")
+    if not in_matched and contract is not None:
+      stock_names = [contract.hidden_name]
+      if not forward_pattern.Forward_H_only and contract.encoder_name is not None:
+        stock_names.append(contract.encoder_name)
+      in_matched = all(name in forward_parameters for name in stock_names)
     out_matched = True
 
     # Default to the `BlockAdapter.check_num_outputs` field (False): a block's return annotation
@@ -491,10 +535,6 @@ class BlockAdapter:
       if num_outputs > 0 and len(forward_pattern.Out) != num_outputs:
         # output pattern not match
         out_matched = False
-
-    for required_param in forward_pattern.In:
-      if required_param not in forward_parameters:
-        in_matched = False
 
     return in_matched and out_matched
 
@@ -548,16 +588,24 @@ class BlockAdapter:
   def normalize(
     adapter: "BlockAdapter",
     unique: bool = True,
+    cache_mode: Optional[str] = None,
   ) -> "BlockAdapter":
     """Normalize nested adapter fields into a predictable internal layout.
 
     :param adapter: Adapter to normalize.
     :param unique: Whether duplicated nested entries should be deduplicated.
+    :param cache_mode: Effective cache implementation used to select the signature contract.
     :returns: The normalized adapter.
     """
 
     if getattr(adapter, "_is_normalized", False):
       return adapter
+
+    if normalize_cache_mode(cache_mode) != "v2" and adapter.patch_functor is not None:
+      targets = (adapter.transformer
+                 if isinstance(adapter.transformer, list) else [adapter.transformer])
+      if any(not getattr(transformer, "_is_patched", False) for transformer in targets):
+        adapter.apply_patch_functor("v1")
 
     if BlockAdapter.nested_depth(adapter.transformer) == 0:
       adapter.transformer = [adapter.transformer]
@@ -603,14 +651,14 @@ class BlockAdapter:
     # Some times, the cache_config will be None.
     # So we do not perform unique check here.
     if unique:
-      BlockAdapter.unique(adapter)
+      BlockAdapter.unique(adapter, cache_mode=cache_mode)
 
     adapter._is_normalized = True
 
     return adapter
 
   @classmethod
-  def unique(cls, adapter: "BlockAdapter"):
+  def unique(cls, adapter: "BlockAdapter", cache_mode: Optional[str] = None):
     # NOTE: Users should never call this function
     for i in range(len(adapter.blocks)):
       assert len(adapter.blocks[i]) == len(adapter.blocks_name[i])
@@ -636,6 +684,7 @@ class BlockAdapter:
           forward_pattern=forward_pattern,
           check_num_outputs=adapter.check_num_outputs,
           check_forward_pattern=adapter.check_forward_pattern,
+          v2_contract=(adapter.v2_contract if normalize_cache_mode(cache_mode) == "v2" else None),
         ), ("No block forward pattern matched, "
             f"supported lists: {ForwardPattern.supported_patterns()}")
 

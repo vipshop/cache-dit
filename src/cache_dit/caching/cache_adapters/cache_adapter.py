@@ -17,6 +17,7 @@ from ..block_adapters import BlockAdapterRegister
 from ..cache_contexts import ContextManager
 from ..cache_contexts import BasicCacheConfig
 from ..cache_contexts import CalibratorConfig
+from ..cache_contexts.cache_config import normalize_cache_mode
 from ..cache_contexts.calibrators import validate_calibrator_config
 from ..cache_blocks import UnifiedBlocks
 from ...utils import is_pipeline
@@ -251,14 +252,70 @@ class CachedAdapter:
     **context_kwargs,
   ) -> BlockAdapter:
 
+    cache_config = context_kwargs.get("cache_config")
+    requested_mode = normalize_cache_mode(getattr(cache_config, "mode", None))
+    transformers = block_adapter.transformer
+    if transformers is None:
+      transformers = getattr(block_adapter.pipe, "transformer", None)
+    if isinstance(transformers, list):
+      transformers = BlockAdapter.flatten(transformers)
+    elif transformers is not None:
+      transformers = [transformers]
+    else:
+      transformers = []
+    installed_modes = set()
+    for transformer in transformers:
+      installed_mode = normalize_cache_mode(getattr(transformer, "_cache_dit_cache_mode", None))
+      if installed_mode is not None:
+        installed_modes.add(installed_mode)
+      elif getattr(transformer, "_is_cached", False):
+        installed_modes.add("v1")
+    kept_contexts = getattr(block_adapter.pipe, "__dict__", {}).get("_cache_dit_kept_contexts")
+    if kept_contexts is not None:
+      installed_modes.add(normalize_cache_mode(kept_contexts[1][0]["cache_config"].mode) or "v1")
+    if len(installed_modes) > 1:
+      raise ValueError(f"Conflicting installed cache modes on one adapter: {installed_modes}.")
+    installed_mode = next(iter(installed_modes), None)
+    if (requested_mode is not None and installed_mode is not None
+        and requested_mode != installed_mode):
+      raise ValueError(f"Cannot change cache mode from {installed_mode} to {requested_mode}; "
+                       "disable_cache first and use a fresh model contract.")
+    mode = requested_mode or installed_mode or "v1"
+    if cache_config is not None:
+      cache_config.mode = mode
+      context_kwargs["cache_config"] = cache_config
+    if mode == "v2" and (
+        cls.mock_transformer.__func__ is not CachedAdapter.mock_transformer.__func__ or
+        cls.collect_unified_blocks.__func__ is not CachedAdapter.collect_unified_blocks.__func__):
+      raise NotImplementedError("cache v2 cannot preserve downstream UnifiedBlocks overrides; "
+                                "use the stock per-block contract or mode=v1.")
     if block_adapter.auto:
-      block_adapter = BlockAdapter.auto_block_adapter(block_adapter, )
+      block_adapter = BlockAdapter.auto_block_adapter(block_adapter, cache_mode=mode)
+
+    modifiers = (BlockAdapter.flatten([block_adapter.params_modifiers])
+                 if block_adapter.params_modifiers is not None else [])
+    for modifier in modifiers:
+      modifier_config = modifier._context_kwargs.get("cache_config")
+      modifier_mode = normalize_cache_mode(getattr(modifier_config, "mode", None))
+      if modifier_mode is not None and modifier_mode != mode:
+        raise ValueError(f"Cannot change cache mode from {mode} to {modifier_mode} in one "
+                         "installation; use a consistent mode for every cache context.")
 
     if BlockAdapter.check_block_adapter(block_adapter):
 
       # 0. Must normalize block_adapter before apply cache
-      block_adapter = BlockAdapter.normalize(block_adapter)
+      block_adapter = BlockAdapter.normalize(block_adapter, cache_mode=mode)
       if cls._is_fully_cached(block_adapter):
+        transformers = (block_adapter.transformer if isinstance(block_adapter.transformer, list)
+                        else [block_adapter.transformer])
+        installed_modes = {
+          "v2" if getattr(transformer, "_cache_dit_cache_mode", None) == "v2" else "v1"
+          for transformer in transformers if getattr(transformer, "_is_cached", False)
+        }
+        if requested_mode is not None and installed_modes and mode not in installed_modes:
+          installed_mode = sorted(installed_modes)[0]
+          raise ValueError(f"Cannot change cache mode from {installed_mode} to {mode} on an active "
+                           "installation; disable_cache first and use a fresh contract.")
         return block_adapter
 
       # 1. Apply cache on pipeline: wrap cache context, must
@@ -306,11 +363,23 @@ class CachedAdapter:
           cls.apply_params_hooks(block_adapter, contexts_kwargs, set_pipe_kwargs=False)
           logger.warning(_KEPT_CONTEXT_HINT)
 
-      # 2. Apply cache on transformer: mock cached blocks
-      cls.mock_blocks(
-        block_adapter,
-        contexts_kwargs,
-      )
+      # 2. Apply the selected implementation without ever falling back between modes.
+      modes = {item["cache_config"].mode or "v1" for item in contexts_kwargs}
+      if len(modes) != 1:
+        raise ValueError(f"All cache contexts in one installation must use one mode, got {modes}.")
+      if modes == {"v2"}:
+        from ..v2 import install_block_cache
+
+        try:
+          install_block_cache(block_adapter, contexts_kwargs)
+        except BaseException:
+          cls.maybe_release_hooks(block_adapter)
+          raise
+      else:
+        cls.mock_blocks(
+          block_adapter,
+          contexts_kwargs,
+        )
 
     return block_adapter
 
@@ -454,6 +523,7 @@ class CachedAdapter:
     # Check context_kwargs
     cache_config: BasicCacheConfig = context_kwargs["cache_config"]  # ref
     assert cache_config is not None, "cache_config can not be None."
+    cache_config.mode = normalize_cache_mode(cache_config.mode) or "v1"
     if cache_config.enable_separate_cfg is None:
       # Check cfg for some specific case if users don't set it as True
       if BlockAdapterRegister.has_separate_cfg(block_adapter):
@@ -803,6 +873,14 @@ class CachedAdapter:
       # A diagnostic must never fail a generation: a downstream manager that keeps its contexts
       # somewhere else is not worth raising over.
       return
+    coordinators = {}
+    transformers = (block_adapter.transformer
+                    if isinstance(block_adapter.transformer, list) else [block_adapter.transformer])
+    for transformer in transformers:
+      installer = getattr(transformer, "_cache_dit_v2_installer", None)
+      if installer is not None:
+        coordinators.update({item.context_name: item for item in installer.coordinators})
+
     for name in BlockAdapter.flatten(block_adapter.unique_blocks_name):
       if name in warned:
         continue
@@ -831,6 +909,12 @@ class CachedAdapter:
       warned.add(name)
       if cache_config.max_cached_steps == 0:
         # An explicit opt-out: zero hits is the requested behaviour, not a misconfiguration.
+        continue
+      coordinator = coordinators.get(name)
+      if (coordinator is not None and coordinator.total_decision_calls > 0
+          and coordinator.total_forced_compute_passes >= coordinator.total_decision_calls):
+        logger.info(f"Cache context '{name}' computed all {coordinator.total_decision_calls} "
+                    "pass(es) under its stock-loop contract; zero cache hits are intentional.")
         continue
       warmup = set(context.warmup_steps)
       if all(step in warmup for step in range(executed)):
@@ -861,13 +945,21 @@ class CachedAdapter:
         assert isinstance(new_cache_config,
                           BasicCacheConfig), (f"cache_config must be BasicCacheConfig, but got "
                                               f"{type(new_cache_config)}.")
-        if modified_context_kwargs.get("cache_config", None) is None:
+        current_config = modified_context_kwargs.get("cache_config", None)
+        if current_config is not None and new_cache_config.mode is not None:
+          current_mode = current_config.mode or "v1"
+          requested_mode = normalize_cache_mode(new_cache_config.mode)
+          if requested_mode != current_mode:
+            raise ValueError(f"Cannot change cache mode from {current_mode} to {requested_mode} "
+                             "through refresh_context or ParamsModifier. Call disable_cache and "
+                             "enable_cache again to reinstall the block wrappers.")
+        if current_config is None:
           modified_context_kwargs["cache_config"] = new_cache_config
         else:
-          assert isinstance(modified_context_kwargs["cache_config"],
+          assert isinstance(current_config,
                             BasicCacheConfig), (f"cache_config must be BasicCacheConfig, but got "
-                                                f"{type(modified_context_kwargs['cache_config'])}.")
-          modified_context_kwargs["cache_config"].update(**new_cache_config.as_dict())
+                                                f"{type(current_config)}.")
+          current_config.update(**new_cache_config.as_dict())
       # Modify calibrator_config
       if new_calibrator_config is not None:
         assert isinstance(
@@ -907,6 +999,11 @@ class CachedAdapter:
   ) -> List[torch.nn.Module]:
 
     BlockAdapter.assert_normalized(block_adapter)
+    if block_adapter.patch_functor is not None:
+      targets = (block_adapter.transformer
+                 if isinstance(block_adapter.transformer, list) else [block_adapter.transformer])
+      if any(not getattr(transformer, "_is_patched", False) for transformer in targets):
+        block_adapter.apply_patch_functor("v1")
 
     # Apply cache on transformer: mock cached transformer blocks
     for (
@@ -1176,6 +1273,12 @@ class CachedAdapter:
         cache_context=block_adapter.unique_blocks_name[i][-1],
         context_manager=context_manager,
       )
+      installer = getattr(block_adapter.transformer[i], "_cache_dit_v2_installer", None)
+      if installer is not None:
+        for coordinator in installer.coordinators:
+          stats = ", ".join(f"{key}={value}" for key, value in coordinator.stats().items())
+          logger.info(f"Cache V2 Stats: {block_adapter.transformer[i].__class__.__name__}, "
+                      f"context={coordinator.context_name}, {stats}")
       for blocks, unique_name in zip(
           block_adapter.blocks[i],
           block_adapter.unique_blocks_name[i],
@@ -1210,6 +1313,11 @@ class CachedAdapter:
         handle.remove()
       if hasattr(transformer, "_cache_dit_probe_guards"):
         del transformer._cache_dit_probe_guards
+      installer = getattr(transformer, "_cache_dit_v2_installer", None)
+      if installer is not None:
+        installer.release()
+      if hasattr(transformer, "_cache_dit_cache_mode"):
+        del transformer._cache_dit_cache_mode
       if hasattr(transformer, "_original_forward"):
         original_forward = transformer._original_forward
         transformer.forward = original_forward.__get__(transformer)

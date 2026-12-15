@@ -1,6 +1,7 @@
 from ..block_adapters import BlockAdapter
 from ..block_registers import BlockAdapterRegister
 from ...forward_pattern import ForwardPattern
+from ...v2.contracts import V2Contract
 from .common import _relaxed_assert
 
 
@@ -28,6 +29,26 @@ def echo_adapter(pipe, **kwargs) -> BlockAdapter:
 
   guider = getattr(pipe, "guider", None)
   has_separate_cfg = bool(guider is not None and getattr(guider, "num_conditions", 1) > 1)
+
+  # Same contract as the LTX-2 backbone it reuses: `audio_hidden_states` is the second cached
+  # stream, both conditioning tensors stay read-only, the STG / modality-isolation switches mark
+  # passes outside the nominal cache history, and `video_coords` owns the token geometry.
+  kwargs.setdefault(
+    "v2_contract",
+    V2Contract(
+      encoder_name="audio_hidden_states",
+      readonly_names=frozenset({
+        "encoder_hidden_states",
+        "audio_encoder_hidden_states",
+      }),
+      auxiliary_inputs=frozenset({
+        "isolate_modalities",
+        "spatio_temporal_guidance_blocks",
+        "perturbation_mask",
+      }),
+      auxiliary_geometry_inputs=frozenset({"video_coords"}),
+    ),
+  )
 
   return BlockAdapter(
     pipe=pipe,

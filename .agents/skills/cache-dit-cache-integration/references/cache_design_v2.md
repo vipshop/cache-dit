@@ -460,3 +460,26 @@ FBC 的残差数学与 v1 `similarity()` **同式**：`diff = |r_t − r_prev|.m
 ### 11.4 外部约束：diffusers 已把 cache-dit 写进官方文档
 
 `docs/source/en/optimization/cache_dit.md` 对外承诺了 cache-dit 的字段名与默认值（`Fn_compute_blocks` / `Bn_compute_blocks` / `residual_diff_threshold` / `max_warmup_steps` / `TaylorSeerCalibratorConfig` / `enable_separate_cfg`），并写明「先 `enable_cache` 再 compile」。§4 的 API 兼容契约表应把这篇文档列为外部承诺面。
+
+## 12. 实现状态：声明式 stock contract 与全 functor CPU 验收
+
+当前实现选择 `DBCacheConfig(mode="v2")`（别名 `block`），默认仍是 v1；v1 的全部
+`PatchFunctor` 保留，v2 在装配与运行中均不调用 functor，也不静默回退。与 §5 的早期分类相比，
+最终实现没有把「循环体照跑」等同于「一定可以命中」：只要循环在 block 调用外对演变流做
+add/cat/slice，跳块就会改变作用次数，因此必须由 adapter 的 `V2Contract` 声明 forced-only。
+HiDream、BriaFibo 和 WanVACE 的常规路径因此是安全全算；Flux/Chroma/HunyuanDiT/
+QwenImage-ControlNet/ZImage 只在 control samples 存在时全算。
+
+流别名和输出模板由 contract 显式描述：Cosmos3 跟踪 `gen_seq`/`und_seq`，LTX2/Echo 的第二
+缓存流是 `audio_hidden_states`，BriaFibo2/ZImage/Ernie 使用 `x`。Motif 使用未注册到
+transformer 的局部 `ModuleList` 切片共享原 block，v1 仍在 cachify 时应用原 functor，v2 不改变
+`state_dict`。QwenImage21 沿用默认 extract/cached 生命周期；WanAnimate2 的 extract 是不推进
+step 的辅助 pass，且换段后旧 residual 失效；SANA capture 与 GLM KV write 必须全算，后续 read /
+inject 在 pass 边界 refresh。LTX2 的 STG/modality isolation/坐标变化 tile 都是辅助全算。
+
+验收不依赖真实权重：`tests/api/test_cache_v2_basic_functors.py`、`test_cache_v2_kv_functors.py`、
+`test_cache_v2_stream_functors.py`、`test_cache_v2_state_functors.py` 用真实 diffusers 类的
+tiny/random CPU 实例覆盖 18 个具体 functor 家族及 Echo 复用路径。每族检查 `mc=0` 对 stock
+逐比特等价、v2 零 functor、v1 仍 patch；可缓存路径必须 `cached_steps>0` 且
+`compute<dispatch`，forced-only 路径必须 `compute=dispatch` 且零命中。通用 v2 与四组模型矩阵
+合计 153 项通过；完整 API 回归还必须从仓库根目录运行，避免工作区同名源码目录遮蔽已安装包。

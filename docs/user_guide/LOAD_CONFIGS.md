@@ -73,6 +73,8 @@ Define a cache only config yaml `cache.yaml` file that contains:
 
 ```yaml
 cache_config:
+  # Optional: per-block scheduling without a PatchFunctor. Omit for the default v1.
+  mode: v2
   max_warmup_steps: 8 
   warmup_interval: 2  
   max_cached_steps: -1

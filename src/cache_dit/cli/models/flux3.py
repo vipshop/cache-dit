@@ -6,6 +6,7 @@ from diffusers.utils import load_image
 
 from ...caching import DBCacheConfig
 from ...logger import init_logger
+from ..params import resolve_cache_params
 from ..registers import ModelAdapter, ModelConfig, ModelInput, ModelRegistry, TaskType
 from ._paths import CACHE_DIT_DIR, FLUX2_SKIP_INPUT_IMAGE2, _force_use_local_data, _path
 
@@ -46,14 +47,18 @@ def _flux3_cache_config(
   if not args.cache:
     return None
   steps = 16 if args.num_inference_steps is None else args.num_inference_steps
+  _, explicit = resolve_cache_params(getattr(args, "cache_params", None) or {})
   return DBCacheConfig(
-    Fn_compute_blocks=4,
-    Bn_compute_blocks=0,
-    max_warmup_steps=min(max_warmup_steps, max(1, steps // 2)),
+    Fn_compute_blocks=explicit.get("Fn_compute_blocks", 4),
+    Bn_compute_blocks=explicit.get("Bn_compute_blocks", 0),
+    max_warmup_steps=explicit.get("max_warmup_steps", min(max_warmup_steps, max(1, steps // 2))),
+    warmup_interval=explicit.get("warmup_interval", 1),
+    max_cached_steps=explicit.get("max_cached_steps", -1),
+    max_continuous_cached_steps=explicit.get("max_continuous_cached_steps", -1),
     num_inference_steps=steps,
     # no classifier-free guidance for the step-distilled (flow-map) checkpoint
     enable_separate_cfg=False,
-    residual_diff_threshold=0.30,
+    residual_diff_threshold=explicit.get("residual_diff_threshold", 0.30),
   )
 
 

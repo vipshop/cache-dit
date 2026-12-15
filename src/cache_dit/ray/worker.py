@@ -770,7 +770,7 @@ class DiTPipelineWorker:
     if not stats:
       return {}
     last = stats[-1]
-    return {
+    result = {
       name: getattr(last, name)
       for name in (
         "accumulated_cached_steps",
@@ -781,6 +781,34 @@ class DiTPipelineWorker:
         "cfg_cached_steps",
       )
     }
+    transformers = [module for _, module in iter_transformer_modules(self.pipe)]
+    for transformer in getattr(self.pipe, "__dict__", {}).get("_cache_dit_cached_transformers", []):
+      if all(transformer is not wired for wired in transformers):
+        transformers.append(transformer)
+    contexts = []
+    for transformer in transformers:
+      installer = getattr(transformer, "_cache_dit_v2_installer", None)
+      if installer is None:
+        continue
+      for coordinator in installer.coordinators:
+        context = coordinator.context_manager._cached_context_manager.get(coordinator.context_name)
+        totals = {f"{name}_total": value for name, value in coordinator.stats().items()}
+        contexts.append({
+          "transformer":
+          transformer.__class__.__name__,
+          "blocks_name":
+          coordinator.blocks_name,
+          "context":
+          coordinator.context_name,
+          **totals,
+          "cached_step_indices":
+          list(context.get_cached_steps()) if context is not None else [],
+          "cfg_cached_step_indices":
+          (list(context.get_cfg_cached_steps()) if context is not None else []),
+        })
+    if contexts:
+      result["v2_contexts"] = contexts
+    return result
 
   def call(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any | None:
     """Run a full pipeline call on this Ray rank.

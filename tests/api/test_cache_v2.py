@@ -1,0 +1,1175 @@
+import pytest
+import torch
+
+import cache_dit
+from cache_dit import BlockAdapter, DBCacheConfig, ForwardPattern
+
+PATTERNS = list(ForwardPattern.supported_patterns())
+
+
+class _ToyBlock(torch.nn.Module):
+
+  def __init__(self, pattern, index):
+    super().__init__()
+    self.pattern = pattern
+    self.scale = 0.8 + index * 0.025
+    self.offset = 0.01 * (index + 1)
+    self.compute_calls = 0
+
+  def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
+    self.compute_calls += 1
+    hidden = hidden_states * self.scale + self.offset
+    if self.pattern in (ForwardPattern.Pattern_0, ForwardPattern.Pattern_1,
+                        ForwardPattern.Pattern_2):
+      hidden = hidden + encoder_hidden_states * 0.01
+      encoder = encoder_hidden_states * self.scale
+      if self.pattern == ForwardPattern.Pattern_0:
+        return hidden, encoder
+      if self.pattern == ForwardPattern.Pattern_1:
+        return encoder, hidden
+      return hidden
+    if self.pattern == ForwardPattern.Pattern_3:
+      return hidden
+    encoder = hidden * 0.5
+    if self.pattern == ForwardPattern.Pattern_4:
+      return hidden, encoder
+    return encoder, hidden
+
+
+class _ToyTransformer(torch.nn.Module):
+
+  def __init__(self, pattern, num_blocks=4):
+    super().__init__()
+    self.pattern = pattern
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_ToyBlock(pattern, index) for index in range(num_blocks)])
+
+  def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
+    hidden = hidden_states
+    encoder = encoder_hidden_states
+    for block in self.transformer_blocks:
+      if self.pattern in (ForwardPattern.Pattern_0, ForwardPattern.Pattern_1,
+                          ForwardPattern.Pattern_2):
+        output = block(hidden_states=hidden, encoder_hidden_states=encoder)
+      else:
+        output = block(hidden_states=hidden)
+      if isinstance(output, torch.Tensor):
+        hidden = output
+      elif self.pattern.Return_H_First:
+        hidden, encoder = output
+      else:
+        encoder, hidden = output
+    return hidden if encoder is None else hidden + encoder
+
+
+class _SpyFunctor:
+
+  def __init__(self):
+    self.calls = 0
+
+  def apply(self, transformer, *args, **kwargs):
+    self.calls += 1
+    transformer._is_patched = True
+
+
+def _adapter(transformer, pattern, functor=None, **kwargs):
+  return BlockAdapter(
+    transformer=transformer,
+    blocks=transformer.transformer_blocks,
+    blocks_name="transformer_blocks",
+    forward_pattern=pattern,
+    patch_functor=functor,
+    **kwargs,
+  )
+
+
+def _config(mode, bn=0, max_cached_steps=-1):
+  return DBCacheConfig(
+    mode=mode,
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=bn,
+    max_warmup_steps=1,
+    max_cached_steps=max_cached_steps,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+  )
+
+
+def _inputs(pattern):
+  hidden = torch.linspace(-1.0, 1.0, 24, dtype=torch.float32).reshape(1, 6, 4)
+  encoder = torch.linspace(0.5, 1.5, 24, dtype=torch.float32).reshape(1, 6, 4)
+  if pattern in (ForwardPattern.Pattern_0, ForwardPattern.Pattern_1, ForwardPattern.Pattern_2):
+    return {"hidden_states": hidden, "encoder_hidden_states": encoder}
+  return {"hidden_states": hidden}
+
+
+def _coordinator(transformer):
+  return transformer._cache_dit_v2_installer.coordinators[0]
+
+
+def _cached_steps(transformer):
+  context = transformer._context_manager.get_context(transformer._context_names[0])
+  return list(context.get_cached_steps())
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+@pytest.mark.parametrize("bn", [0, 1, 2])
+def test_v2_matches_v1_and_counts_real_block_compute(pattern, bn):
+  v1 = _ToyTransformer(pattern)
+  v2 = _ToyTransformer(pattern)
+  v1_adapter = _adapter(v1, pattern)
+  v2_adapter = _adapter(v2, pattern)
+  cache_dit.enable_cache(v1_adapter, cache_config=_config("v1", bn))
+  cache_dit.enable_cache(v2_adapter, cache_config=_config("v2", bn))
+
+  for _ in range(3):
+    expected = v1(**_inputs(pattern))
+    actual = v2(**_inputs(pattern))
+    assert torch.equal(actual, expected)
+
+  coordinator = _coordinator(v2)
+  assert _cached_steps(v2) == [1, 2]
+  assert coordinator.total_dispatch_calls == 12
+  assert coordinator.total_compute_calls == 4 + 2 * (1 + bn)
+  assert coordinator.total_decision_calls == 3
+  assert coordinator.total_apply_cache_calls == 2
+  assert sum(block.compute_calls
+             for block in v2.transformer_blocks) == coordinator.total_compute_calls
+  assert v2.transformer_blocks is v2_adapter.blocks[0][0]
+  assert not hasattr(v2, "_original_forward")
+
+  cache_dit.disable_cache(v1_adapter)
+  cache_dit.disable_cache(v2_adapter)
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_v2_zero_cached_steps_is_bit_exact_with_uncached(pattern):
+  cached = _ToyTransformer(pattern)
+  uncached = _ToyTransformer(pattern)
+  adapter = _adapter(cached, pattern)
+  cache_dit.enable_cache(adapter, cache_config=_config("block", bn=1, max_cached_steps=0))
+
+  for _ in range(3):
+    assert torch.equal(cached(**_inputs(pattern)), uncached(**_inputs(pattern)))
+
+  coordinator = _coordinator(cached)
+  assert _cached_steps(cached) == []
+  assert coordinator.total_compute_calls == 12
+  assert coordinator.total_apply_cache_calls == 0
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_pending_release_and_reenable_restore_ownership():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  original_transformer_forward = transformer.forward
+  original_blocks = transformer.transformer_blocks
+  original_block_forwards = [block.forward for block in original_blocks]
+
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  assert transformer.forward == original_transformer_forward
+  assert transformer.transformer_blocks is original_blocks
+  assert not hasattr(transformer, "_cache_dit_v2_installed")
+
+  cache_dit.disable_cache(adapter)
+  assert not hasattr(transformer, "_cache_dit_v2_installer")
+  assert [block.forward for block in original_blocks] == original_block_forwards
+
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert transformer._cache_dit_v2_installed
+  assert [block.compute_calls for block in original_blocks] == [1, 1, 1, 1]
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert [block.compute_calls for block in original_blocks] == [2, 1, 1, 1]
+
+  cache_dit.disable_cache(adapter)
+  assert [block.forward for block in original_blocks] == original_block_forwards
+  assert transformer.forward == original_transformer_forward
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert [block.compute_calls for block in original_blocks] == [3, 2, 2, 2]
+
+
+def test_v2_never_applies_functor_while_v1_applies_during_enable():
+  v2 = _ToyTransformer(ForwardPattern.Pattern_3)
+  v2_functor = _SpyFunctor()
+  v2_adapter = _adapter(v2, ForwardPattern.Pattern_3, v2_functor)
+  assert v2_functor.calls == 0
+  cache_dit.enable_cache(v2_adapter, cache_config=_config("v2"))
+  v2(**_inputs(ForwardPattern.Pattern_3))
+  assert v2_functor.calls == 0
+  assert not hasattr(v2, "_is_patched")
+  cache_dit.disable_cache(v2_adapter)
+
+  v1 = _ToyTransformer(ForwardPattern.Pattern_3)
+  v1_functor = _SpyFunctor()
+  v1_adapter = _adapter(v1, ForwardPattern.Pattern_3, v1_functor)
+  assert v1_functor.calls == 0
+  cache_dit.enable_cache(v1_adapter, cache_config=_config("v1"))
+  assert v1_functor.calls == 1
+  cache_dit.disable_cache(v1_adapter)
+
+
+def test_generate_optimization_forwards_v2_mode_to_the_real_installer():
+  from cache_dit.cli import optimize
+  from cache_dit.cli import utils as cli_utils
+
+  parser = cli_utils.get_args(parse=False)
+  args = cli_utils.maybe_postprocess_args(
+    parser.parse_args(["--cache-config", "DBCache,rdt=1e9,ws=1,Fn=1,Bn=1,mode=v2"]))
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  functor = _SpyFunctor()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, functor)
+  adapter.pipe.to = lambda *args, **kwargs: adapter.pipe
+
+  optimize.maybe_apply_optimization(args, adapter)
+
+  assert adapter.pipe._context_kwargs["cache_config"].mode == "v2"
+  assert transformer._cache_dit_cache_mode == "v2"
+  assert functor.calls == 0
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert _cached_steps(transformer) == [1]
+  assert _coordinator(transformer).total_compute_calls == 6
+  cache_dit.disable_cache(adapter)
+
+
+def test_flux3_preset_respects_explicit_cache_controls():
+  from cache_dit.cli import utils as cli_utils
+  from cache_dit.cli.models.flux3 import _flux3_cache_config
+
+  parser = cli_utils.get_args(parse=False)
+  args = cli_utils.maybe_postprocess_args(
+    parser.parse_args([
+      "--cache-config",
+      "DBCache,Fn=2,Bn=1,rdt=1e9,ws=1,wi=2,mc=0,mcc=1,mode=v2",
+    ]))
+  config = _flux3_cache_config(args)
+
+  assert config.Fn_compute_blocks == 2
+  assert config.Bn_compute_blocks == 1
+  assert config.residual_diff_threshold == 1e9
+  assert config.max_warmup_steps == 1
+  assert config.warmup_interval == 2
+  assert config.max_cached_steps == 0
+  assert config.max_continuous_cached_steps == 1
+
+
+class _DualStackTransformer(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_ToyBlock(ForwardPattern.Pattern_0, index) for index in range(4)])
+    self.single_transformer_blocks = torch.nn.ModuleList(
+      [_ToyBlock(ForwardPattern.Pattern_3, index) for index in range(3)])
+
+  def forward(self, hidden_states, encoder_hidden_states, **kwargs):
+    hidden = hidden_states
+    encoder = encoder_hidden_states
+    for block in self.transformer_blocks:
+      hidden, encoder = block(hidden_states=hidden, encoder_hidden_states=encoder)
+    for block in self.single_transformer_blocks:
+      hidden = block(hidden_states=hidden)
+    return hidden + encoder
+
+
+class _PerIndexTransformer(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_ToyBlock(ForwardPattern.Pattern_3, index) for index in range(4)])
+
+  def forward(self, hidden_states, **kwargs):
+    for index, block in enumerate(self.transformer_blocks):
+      hidden_states = block(hidden_states=hidden_states, layer_index=index)
+    return hidden_states
+
+
+def test_v2_dual_stacks_keep_independent_contexts_and_counts():
+  transformer = _DualStackTransformer()
+  adapter = BlockAdapter(
+    transformer=transformer,
+    blocks=[transformer.transformer_blocks, transformer.single_transformer_blocks],
+    blocks_name=["transformer_blocks", "single_transformer_blocks"],
+    forward_pattern=[ForwardPattern.Pattern_0, ForwardPattern.Pattern_3],
+  )
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  inputs = _inputs(ForwardPattern.Pattern_0)
+  transformer(**inputs)
+  transformer(**inputs)
+
+  first, second = transformer._cache_dit_v2_installer.coordinators
+  assert first.stats() == {
+    "dispatch_blocks": 8,
+    "compute_blocks": 5,
+    "decisions": 2,
+    "cached_steps": 1,
+    "forced_compute_passes": 0,
+  }
+  assert second.stats() == {
+    "dispatch_blocks": 6,
+    "compute_blocks": 4,
+    "decisions": 2,
+    "cached_steps": 1,
+    "forced_compute_passes": 0,
+  }
+  contexts = transformer._context_manager._cached_context_manager
+  assert [contexts[name].get_cached_steps() for name in transformer._context_names] == [[1], [1]]
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_separate_cfg_uses_both_cache_sequences():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  config = _config("v2")
+  config.enable_separate_cfg = True
+  cache_dit.enable_cache(adapter, cache_config=config)
+  inputs = _inputs(ForwardPattern.Pattern_3)
+  for scale in (1.0, 2.0, 1.0, 2.0):
+    transformer(hidden_states=inputs["hidden_states"] * scale)
+
+  context = transformer._context_manager.get_context(transformer._context_names[0])
+  assert context.get_cached_steps() == [1]
+  assert context.get_cfg_cached_steps() == [1]
+  assert _coordinator(transformer).total_compute_calls == 10
+  assert _coordinator(transformer).total_apply_cache_calls == 2
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_static_steps_mask_reuses_the_existing_policy():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  config = _config("v2")
+  config.steps_computation_mask = [1, 0, 0, 1]
+  config.steps_computation_policy = "static"
+  cache_dit.enable_cache(adapter, cache_config=config)
+  for _ in range(4):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert _cached_steps(transformer) == [1, 2]
+  assert _coordinator(transformer).total_compute_calls == 10
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_refresh_reads_new_fn_bn_and_still_rejects_mode_changes():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  cache_dit.refresh_context(
+    transformer,
+    cache_config=DBCacheConfig().reset(Fn_compute_blocks=2, Bn_compute_blocks=1),
+  )
+  with pytest.raises(ValueError, match="Cannot change cache mode"):
+    cache_dit.refresh_context(transformer, cache_config=DBCacheConfig().reset(mode="v1"))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  coordinator = _coordinator(transformer)
+  assert (coordinator.fn, coordinator.bn) == (2, 1)
+  assert coordinator.total_compute_calls == 11
+  assert coordinator.total_apply_cache_calls == 1
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_controlnet_inputs_fail_before_block_compute():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+
+  with pytest.raises(RuntimeError, match="controlnet_block_samples"):
+    transformer(**_inputs(ForwardPattern.Pattern_3), controlnet_block_samples=[torch.ones(1)])
+
+  assert sum(block.compute_calls for block in transformer.transformer_blocks) == 0
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_prefix_kv_extract_and_first_cached_pass_force_compute():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  inputs = _inputs(ForwardPattern.Pattern_3)
+  kv_cache = torch.nn.Module()
+
+  with pytest.raises(RuntimeError, match="requires a successful extract"):
+    transformer(**inputs, kv_cache=kv_cache, kv_cache_mode="cached")
+  transformer(**inputs, kv_cache_mode="extract")
+  transformer(**inputs, kv_cache=kv_cache, kv_cache_mode="cached")
+  transformer(**inputs, kv_cache=kv_cache, kv_cache_mode="cached")
+
+  coordinator = _coordinator(transformer)
+  assert coordinator.total_dispatch_calls == 12
+  assert coordinator.total_compute_calls == 9
+  assert coordinator.total_apply_cache_calls == 1
+  assert coordinator.total_forced_compute_passes == 2
+  with pytest.raises(RuntimeError, match="object changed without a new extract"):
+    transformer(**inputs, kv_cache=torch.nn.Module(), kv_cache_mode="cached")
+  with pytest.raises(RuntimeError, match="unknown kv_cache_mode"):
+    transformer(**inputs, kv_cache_mode="bogus")
+  cache_dit.disable_cache(adapter)
+
+
+def test_auto_v2_keeps_per_index_arguments_without_a_functor():
+  from cache_dit.caching.block_adapters.auto_block_adapters import AutoBlockAdapter
+
+  transformer = _PerIndexTransformer()
+  adapter = AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=_inputs(ForwardPattern.Pattern_3),
+    cache_mode="v2",
+  )
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert transformer._cache_dit_cache_mode == "v2"
+  assert _cached_steps(transformer) == [1]
+  assert _coordinator(transformer).total_compute_calls == 5
+  assert not hasattr(transformer, "_is_patched")
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_calibrator_matches_v1_and_applies_once_per_hit():
+  from cache_dit import TaylorSeerCalibratorConfig
+
+  v1 = _ToyTransformer(ForwardPattern.Pattern_3)
+  v2 = _ToyTransformer(ForwardPattern.Pattern_3)
+  a1 = _adapter(v1, ForwardPattern.Pattern_3)
+  a2 = _adapter(v2, ForwardPattern.Pattern_3)
+  calibrator = TaylorSeerCalibratorConfig(enable_calibrator=True, taylorseer_order=1)
+  cache_dit.enable_cache(a1, cache_config=_config("v1"), calibrator_config=calibrator)
+  cache_dit.enable_cache(a2, cache_config=_config("v2"), calibrator_config=calibrator)
+
+  for _ in range(3):
+    assert torch.equal(v2(**_inputs(ForwardPattern.Pattern_3)),
+                       v1(**_inputs(ForwardPattern.Pattern_3)))
+
+  assert _cached_steps(v2) == [1, 2]
+  assert _coordinator(v2).total_apply_cache_calls == 2
+  assert _coordinator(v2).total_compute_calls == 6
+  cache_dit.disable_cache(a1)
+  cache_dit.disable_cache(a2)
+
+
+def test_v2_uses_the_v1_cp_residual_split_contract(monkeypatch):
+  from types import SimpleNamespace
+  from cache_dit.caching.cache_blocks import cp_residual
+  from cache_dit.caching.cache_blocks.pattern_base import CachedBlocks_Pattern_Base
+
+  class _SplitHook:
+
+    def __init__(self):
+      self.metadata = {"hidden_states": SimpleNamespace(split_dim=1, split_output=False)}
+
+    def _prepare_cp_input(self, hidden_states, cpm):
+      return hidden_states[:, ::2]
+
+  monkeypatch.setattr(cp_residual, "_CacheDiTContextParallelSplitHook", _SplitHook)
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  transformer.transformer_blocks[0]._cache_dit_hook = SimpleNamespace(hooks={"cp": _SplitHook()})
+  original = _inputs(ForwardPattern.Pattern_3)["hidden_states"]
+  current = original[:, ::2] + 0.25
+
+  expected = CachedBlocks_Pattern_Base._get_Fn_residual(
+    SimpleNamespace(transformer_blocks=transformer.transformer_blocks), original, current)
+  actual = _coordinator(transformer)._fn_residual(original, current)
+
+  assert torch.equal(actual, expected)
+  torch.testing.assert_close(actual, torch.full_like(current, 0.25))
+  cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("option", ["full_graph=true", "cuda_graph=true"])
+def test_v2_rejects_full_graph_and_cuda_graph_before_install(option):
+  from cache_dit.cli import optimize
+  from cache_dit.cli import utils as cli_utils
+
+  parser = cli_utils.get_args(parse=False)
+  args = cli_utils.maybe_postprocess_args(
+    parser.parse_args([
+      "--cache-config",
+      "DBCache,mode=v2",
+      "--compile-config",
+      f"transformer,{option}",
+    ]))
+  with pytest.raises(ValueError, match="does not support CUDA Graph or"):
+    optimize.maybe_apply_optimization(args, None)
+
+
+def test_v2_lazy_install_failure_rolls_back_and_can_be_retried():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  original_transformer_forward = transformer.forward
+  original_block_forwards = [block.forward for block in transformer.transformer_blocks]
+  transformer.transformer_blocks[1].forward = None
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+
+  with pytest.raises((TypeError, ValueError)):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert transformer.forward == original_transformer_forward
+  assert not hasattr(transformer, "_cache_dit_v2_installer")
+  assert not hasattr(transformer, "_is_cached")
+  assert not hasattr(transformer, "_context_manager")
+  assert transformer.transformer_blocks[0].forward == original_block_forwards[0]
+
+  transformer.transformer_blocks[1].forward = original_block_forwards[1]
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
+
+
+def test_qwen21_preset_respects_explicit_cache_controls():
+  from cache_dit.cli import utils as cli_utils
+  from cache_dit.cli.models.qwen_image_21 import _qwen_image_21_cache_config
+
+  parser = cli_utils.get_args(parse=False)
+  args = cli_utils.maybe_postprocess_args(
+    parser.parse_args([
+      "--cache-config",
+      "DBCache,Fn=2,Bn=1,rdt=1e9,ws=1,wi=2,mc=0,mcc=1,mode=v2",
+    ]))
+  config = _qwen_image_21_cache_config(args, 8, separate_cfg=False, distilled=True)
+
+  assert config.Fn_compute_blocks == 2
+  assert config.Bn_compute_blocks == 1
+  assert config.residual_diff_threshold == 1e9
+  assert config.max_warmup_steps == 1
+  assert config.warmup_interval == 2
+  assert config.max_cached_steps == 0
+  assert config.max_continuous_cached_steps == 1
+
+
+def test_ray_worker_cache_stats_reports_cumulative_totals_and_per_request_indices():
+  """The worker serializes `BlockCoordinator.stats()` under `<name>_total`.
+
+  Those counters accumulate over the actor's lifetime, while `cached_step_indices` is the step
+  list of the request the context currently holds: two pipeline calls of two steps each cache
+  step 1 twice, so the totals read 2 and the index list stays `[1]`.
+  """
+
+  from types import SimpleNamespace
+  from diffusers import DiffusionPipeline
+  from cache_dit.ray.worker import DiTPipelineWorker
+
+  class _Pipeline(DiffusionPipeline):
+
+    def __init__(self):
+      self.transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+
+    def __call__(self, hidden_states, steps=2, **kwargs):
+      for _ in range(steps):
+        output = self.transformer(hidden_states=hidden_states)
+      return output
+
+  pipe = _Pipeline()
+  adapter = BlockAdapter(
+    pipe=pipe,
+    transformer=pipe.transformer,
+    blocks=pipe.transformer.transformer_blocks,
+    blocks_name="transformer_blocks",
+    forward_pattern=ForwardPattern.Pattern_3,
+  )
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+
+  for expected_dispatch, expected_cached in ((8, 1), (16, 2)):
+    pipe(**_inputs(ForwardPattern.Pattern_3))
+    stats = DiTPipelineWorker.cache_stats(SimpleNamespace(pipe=pipe))
+    context = stats["v2_contexts"][0]
+    # The per-request list restarts with every pipeline call ...
+    assert context["cached_step_indices"] == [1]
+    assert context["cfg_cached_step_indices"] == []
+    # ... while the renamed counters keep accumulating over the actor's passes.
+    assert context["dispatch_blocks_total"] == expected_dispatch
+    assert context["cached_steps_total"] == expected_cached
+
+  assert context["compute_blocks_total"] == 10
+  assert context["decisions_total"] == 4
+  assert context["forced_compute_passes_total"] == 0
+  assert "cached_steps" not in context
+  assert (context["transformer"], context["blocks_name"]) == ("_ToyTransformer",
+                                                              "transformer_blocks")
+  assert context["context"] == pipe.transformer._context_names[0]
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_real_residual_diff_path_matches_v1():
+  v1_config = _config("v1")
+  v1_config.residual_diff_threshold = 0.05
+  v1 = _ToyTransformer(ForwardPattern.Pattern_3)
+  a1 = _adapter(v1, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(a1, cache_config=v1_config)
+  v2 = _ToyTransformer(ForwardPattern.Pattern_3)
+  v2_config = _config("v2")
+  v2_config.residual_diff_threshold = 0.05
+  a2 = _adapter(v2, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(a2, cache_config=v2_config)
+
+  for _ in range(3):
+    assert torch.equal(v2(**_inputs(ForwardPattern.Pattern_3)),
+                       v1(**_inputs(ForwardPattern.Pattern_3)))
+
+  c1 = v1._context_manager.get_context(v1._context_names[0])
+  c2 = v2._context_manager.get_context(v2._context_names[0])
+  assert c1.get_cached_steps() == c2.get_cached_steps() == [1, 2]
+  assert c1.get_residual_diffs() == c2.get_residual_diffs()
+  assert set(c2.get_residual_diffs()) == {"1", "2"}
+  assert all(value >= 0 for value in c2.get_residual_diffs().values())
+  cache_dit.disable_cache(a1)
+  cache_dit.disable_cache(a2)
+
+
+def test_v2_num_inference_steps_refresh_happens_only_at_pass_boundary():
+  config = _config("v2")
+  config.num_inference_steps = 2
+  config.max_warmup_steps = 0
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=config)
+
+  for _ in range(5):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert _cached_steps(transformer) == [1]
+  assert _coordinator(transformer).total_apply_cache_calls == 3
+  stats = cache_dit.summary(transformer, logging=False)
+  assert any(item.accumulated_cached_steps > 0 for item in stats)
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_force_refresh_matches_v1():
+  v1_config = _config("v1")
+  v1_config.max_warmup_steps = 0
+  v1_config.force_refresh_step_hint = 2
+  v1 = _ToyTransformer(ForwardPattern.Pattern_3)
+  a1 = _adapter(v1, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(a1, cache_config=v1_config)
+  v2_config = _config("v2")
+  v2_config.max_warmup_steps = 0
+  v2_config.force_refresh_step_hint = 2
+  v2 = _ToyTransformer(ForwardPattern.Pattern_3)
+  a2 = _adapter(v2, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(a2, cache_config=v2_config)
+
+  for _ in range(5):
+    assert torch.equal(v2(**_inputs(ForwardPattern.Pattern_3)),
+                       v1(**_inputs(ForwardPattern.Pattern_3)))
+
+  c1 = v1._context_manager.get_context(v1._context_names[0])
+  c2 = v2._context_manager.get_context(v2._context_names[0])
+  assert c1.get_cached_steps() == c2.get_cached_steps()
+  cache_dit.disable_cache(a1)
+  cache_dit.disable_cache(a2)
+
+
+def test_v2_fn_plus_bn_can_cover_the_whole_stack():
+  v1 = _ToyTransformer(ForwardPattern.Pattern_3)
+  v2 = _ToyTransformer(ForwardPattern.Pattern_3)
+  a1 = _adapter(v1, ForwardPattern.Pattern_3)
+  a2 = _adapter(v2, ForwardPattern.Pattern_3)
+  c1 = _config("v1")
+  c2 = _config("v2")
+  c1.Fn_compute_blocks = c2.Fn_compute_blocks = 2
+  c1.Bn_compute_blocks = c2.Bn_compute_blocks = 2
+  cache_dit.enable_cache(a1, cache_config=c1)
+  cache_dit.enable_cache(a2, cache_config=c2)
+
+  for _ in range(2):
+    assert torch.equal(v2(**_inputs(ForwardPattern.Pattern_3)),
+                       v1(**_inputs(ForwardPattern.Pattern_3)))
+
+  assert _coordinator(v2).total_compute_calls == 8
+  assert _coordinator(v2).total_apply_cache_calls == 1
+  cache_dit.disable_cache(a1)
+  cache_dit.disable_cache(a2)
+
+
+def test_v2_full_module_compile_uses_the_same_scheduler():
+  eager = _ToyTransformer(ForwardPattern.Pattern_3)
+  compiled = _ToyTransformer(ForwardPattern.Pattern_3)
+  eager_adapter = _adapter(eager, ForwardPattern.Pattern_3)
+  compiled_adapter = _adapter(compiled, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(eager_adapter, cache_config=_config("v2"))
+  cache_dit.enable_cache(compiled_adapter, cache_config=_config("v2"))
+  compiled_call = torch.compile(compiled, backend="eager", fullgraph=False)
+
+  for _ in range(3):
+    expected = eager(**_inputs(ForwardPattern.Pattern_3))
+    actual = compiled_call(**_inputs(ForwardPattern.Pattern_3))
+    assert torch.equal(actual, expected)
+
+  assert _coordinator(compiled).total_apply_cache_calls == 2
+  cache_dit.disable_cache(eager_adapter)
+  cache_dit.disable_cache(compiled_adapter)
+
+
+def test_v2_old_forward_wrapper_is_owned_and_restored():
+  from types import SimpleNamespace
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  block = transformer.transformer_blocks[1]
+  original = block.forward
+  block._old_forward = original
+  block._hf_hook = SimpleNamespace(pre_forward=object())
+
+  def hooked_forward(*args, **kwargs):
+    return block._old_forward(*args, **kwargs)
+
+  block.forward = hooked_forward
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert _cached_steps(transformer) == [1]
+  assert _coordinator(transformer).total_compute_calls == 5
+  cache_dit.disable_cache(adapter)
+  assert block._old_forward == original
+
+
+def test_model_presets_keep_original_continuous_cache_default():
+  from cache_dit.cli import utils as cli_utils
+  from cache_dit.cli.models.flux3 import _flux3_cache_config
+  from cache_dit.cli.models.qwen_image_21 import _qwen_image_21_cache_config
+
+  parser = cli_utils.get_args(parse=False)
+  args = cli_utils.maybe_postprocess_args(parser.parse_args(["--cache-config", "DBCache"]))
+  for config in (
+      _flux3_cache_config(args),
+      _qwen_image_21_cache_config(args, 8, separate_cfg=False, distilled=True),
+  ):
+    assert config.max_continuous_cached_steps == -1
+    assert config.max_cached_steps == -1
+    assert config.warmup_interval == 1
+
+
+def test_enable_cache_mode_alone_creates_the_default_cache_config():
+  """`mode='v2'` is the switch: it builds a DBCacheConfig even next to parallelism.
+
+  Without a mode, a call that only carries another optimization config installs no cache at all.
+  The toy stack carries `_is_parallelized` because it has no registered CP planner, and that flag
+  makes `_apply_parallelism` take its "already parallelized" path instead of the planner lookup.
+  """
+
+  from cache_dit.distributed import ParallelismConfig
+
+  parallelism_config = ParallelismConfig(ulysses_size=2)
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=8)
+  transformer._is_parallelized = True
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, mode="v2", parallelism_config=parallelism_config)
+
+  cache_config = adapter.pipe._context_kwargs["cache_config"]
+  assert isinstance(cache_config, DBCacheConfig)
+  assert cache_config.mode == "v2"
+  assert cache_config.strify().endswith("_V2")
+  assert transformer._cache_dit_cache_mode == "v2"
+  assert transformer._cache_dit_v2_installer.installed is False
+  cache_dit.disable_cache(adapter)
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=8)
+  transformer._is_parallelized = True
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, parallelism_config=ParallelismConfig(ulysses_size=2))
+  assert not hasattr(transformer, "_is_cached")
+  assert not hasattr(transformer, "_cache_dit_v2_installer")
+  assert not hasattr(transformer, "_context_kwargs")
+
+
+def test_registered_functor_pipeline_v2_parallelism_never_applies_the_functor():
+  from diffusers import DiffusionPipeline, DiTTransformer2DModel
+  from cache_dit.distributed import ParallelismConfig
+
+  class DiTV2ParallelPipeline(DiffusionPipeline):
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self, steps=2, **kwargs):
+      output = None
+      for _ in range(steps):
+        output = self.transformer(**kwargs)
+      return output
+
+  torch.manual_seed(0)
+  transformer = DiTTransformer2DModel(
+    num_attention_heads=2,
+    attention_head_dim=4,
+    in_channels=4,
+    out_channels=4,
+    num_layers=2,
+    num_embeds_ada_norm=8,
+    norm_type="ada_norm_zero",
+    norm_elementwise_affine=False,
+  ).eval()
+  transformer._is_parallelized = True
+  pipe = DiTV2ParallelPipeline(transformer)
+  inputs = {
+    "hidden_states": torch.randn(1, 4, 8, 8),
+    "timestep": torch.tensor([1]),
+    "class_labels": torch.tensor([3]),
+  }
+
+  cache_dit.enable_cache(
+    pipe,
+    cache_config=_config("v2"),
+    parallelism_config=ParallelismConfig(ulysses_size=2),
+  )
+
+  assert not getattr(transformer, "_is_patched", False)
+  pipe(steps=2, **inputs)
+  assert _coordinator(transformer).total_apply_cache_calls == 1
+  cache_dit.disable_cache(pipe)
+
+
+@pytest.mark.parametrize("installed, requested", [("v1", "v2"), ("v2", "v1")])
+def test_active_installation_refuses_a_mode_switch_in_either_direction(installed, requested):
+  """A live installation keeps its contract; the refused switch must not degrade it silently."""
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config(installed))
+  installed_state = (getattr(transformer, "_cache_dit_cache_mode",
+                             None), hasattr(transformer, "_cache_dit_v2_installer"))
+
+  with pytest.raises(ValueError, match=f"from {installed} to {requested}"):
+    cache_dit.enable_cache(adapter, cache_config=_config(requested))
+
+  assert (getattr(transformer, "_cache_dit_cache_mode",
+                  None), hasattr(transformer, "_cache_dit_v2_installer")) == installed_state
+  assert transformer._is_cached
+  for _ in range(2):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
+
+
+def test_reenable_without_a_mode_preserves_the_installed_v2_contract():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  manager = transformer._context_manager
+  installer = transformer._cache_dit_v2_installer
+
+  cache_dit.enable_cache(adapter, cache_config=DBCacheConfig(max_warmup_steps=4))
+  assert transformer._context_manager is manager
+  assert transformer._cache_dit_v2_installer is installer
+
+  for _ in range(2):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
+
+
+def test_fresh_adapter_without_a_mode_inherits_v2_without_applying_a_functor():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  functor = _SpyFunctor()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, functor=functor)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  installer = transformer._cache_dit_v2_installer
+
+  fresh = _adapter(transformer, ForwardPattern.Pattern_3, functor=functor)
+  cache_dit.enable_cache(fresh, cache_config=DBCacheConfig(max_warmup_steps=4))
+  assert transformer._cache_dit_v2_installer is installer
+  assert functor.calls == 0
+  assert not getattr(transformer, "_is_patched", False)
+
+  rejected = _adapter(transformer, ForwardPattern.Pattern_3, functor=functor)
+  with pytest.raises(ValueError, match="from v2 to v1"):
+    cache_dit.enable_cache(rejected, cache_config=_config("v1"))
+  assert functor.calls == 0
+  assert not getattr(transformer, "_is_patched", False)
+  cache_dit.disable_cache(adapter)
+
+
+def test_partial_release_rewire_without_a_mode_reinstalls_v2():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  cache_dit.disable_cache(transformer)
+
+  config = _config("v2")
+  config.mode = None
+  config.max_warmup_steps = 1
+  cache_dit.enable_cache(adapter, cache_config=config)
+
+  assert transformer._cache_dit_cache_mode == "v2"
+  assert transformer._cache_dit_v2_installer is not None
+  for _ in range(2):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert transformer._cache_dit_v2_installed
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("base, modifier", [("v2", "v1"), ("v1", "v2")])
+def test_mixed_params_modifier_modes_fail_before_any_patch_functor(base, modifier):
+  """Per-context `ParamsModifier` modes are checked before a model loop is rewritten."""
+
+  from cache_dit import ParamsModifier
+
+  transformer = _DualStackTransformer()
+  functor = _SpyFunctor()
+  adapter = BlockAdapter(
+    transformer=transformer,
+    blocks=[transformer.transformer_blocks, transformer.single_transformer_blocks],
+    blocks_name=["transformer_blocks", "single_transformer_blocks"],
+    forward_pattern=[ForwardPattern.Pattern_0, ForwardPattern.Pattern_3],
+    patch_functor=functor,
+  )
+  modifiers = [
+    ParamsModifier(cache_config=_config(base)),
+    ParamsModifier(cache_config=_config(modifier)),
+  ]
+
+  with pytest.raises(ValueError, match=f"Cannot change cache mode from {base} to {modifier}"):
+    cache_dit.enable_cache(adapter, cache_config=_config(base), params_modifiers=modifiers)
+
+  assert functor.calls == 0
+  assert not hasattr(transformer, "_is_patched")
+  assert not hasattr(transformer, "_cache_dit_v2_installer")
+  assert not hasattr(transformer, "_is_cached")
+
+
+def test_v1_normalize_patches_before_pattern_checks_and_direct_mock_reuses_it(monkeypatch):
+  from cache_dit.caching.cache_adapters import CachedAdapter
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  functor = _SpyFunctor()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, functor=functor)
+  checked = []
+  original = BlockAdapter.match_blocks_pattern
+
+  def match(blocks, *args, **kwargs):
+    checked.append(getattr(transformer, "_is_patched", False))
+    return original(blocks, *args, **kwargs)
+
+  monkeypatch.setattr(BlockAdapter, "match_blocks_pattern", match)
+  adapter = BlockAdapter.normalize(adapter)
+  assert checked == [True]
+  assert functor.calls == 1
+
+  _, contexts_kwargs = CachedAdapter.create_context(adapter, cache_config=_config("v1"))
+  CachedAdapter.mock_blocks(adapter, contexts_kwargs)
+  assert functor.calls == 1
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  cache_dit.disable_cache(adapter)
+
+
+def test_delegating_cached_adapter_subclass_can_install_v2():
+  from cache_dit.caching.cache_adapters import CachedAdapter
+
+  class DelegatingAdapter(CachedAdapter):
+    pass
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  DelegatingAdapter.cachify(adapter, cache_config=_config("v2"))
+  for _ in range(2):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert _coordinator(transformer).total_apply_cache_calls == 1
+  cache_dit.disable_cache(adapter)
+
+
+def test_pending_v2_install_rejects_a_patch_functor_marker_without_leftovers():
+  """A functor that rewrote the module after assembly must not leave dispatchers behind."""
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  original_forward = transformer.forward
+  original_block_forwards = [block.forward for block in transformer.transformer_blocks]
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  installer = transformer._cache_dit_v2_installer
+  assert installer.installed is False
+  assert installer.records == []
+
+  transformer._is_patched = True
+  with pytest.raises(ValueError, match="applied after cache assembly"):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert installer.records == []
+  assert installer.released
+  assert not hasattr(transformer, "_cache_dit_v2_installer")
+  assert not hasattr(transformer, "_cache_dit_v2_installed")
+  assert not hasattr(transformer, "_is_cached")
+  assert not hasattr(transformer, "_context_manager")
+  assert transformer.forward == original_forward
+  assert [block.forward for block in transformer.transformer_blocks] == original_block_forwards
+  assert [block.compute_calls for block in transformer.transformer_blocks] == [0, 0, 0, 0]
+
+
+def test_v2_reject_parallel_contract_stops_the_first_forward_before_installing():
+  """A model with its own parallel planner is refused before any block callable is replaced."""
+
+  from cache_dit.caching.v2.contracts import V2Contract
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer,
+                     ForwardPattern.Pattern_3,
+                     v2_contract=V2Contract(reject_parallel=True))
+  original_block_forwards = [block.forward for block in transformer.transformer_blocks]
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  installer = transformer._cache_dit_v2_installer
+  transformer._is_parallelized = True
+
+  with pytest.raises(RuntimeError, match="custom parallel planner is not available in v2"):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert installer.records == []
+  assert installer.released
+  assert [block.forward for block in transformer.transformer_blocks] == original_block_forwards
+  assert [block.compute_calls for block in transformer.transformer_blocks] == [0, 0, 0, 0]
+
+
+class _MutatingLoopTransformer(torch.nn.Module):
+
+  def __init__(self, update):
+    super().__init__()
+    self.update = update
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_ToyBlock(ForwardPattern.Pattern_3, index) for index in range(4)])
+
+  def forward(self, hidden_states, **kwargs):
+    hidden = hidden_states
+    for block in self.transformer_blocks:
+      hidden = block(hidden_states=hidden)
+      if self.update == "inplace":
+        hidden.add_(0.5)
+      else:
+        hidden = hidden + 0.5
+    return hidden
+
+
+@pytest.mark.parametrize("update, match", [
+  ("inplace", "mutated a cached stream in place"),
+  ("rebind", "transformed hidden_states"),
+])
+def test_v2_rejects_a_loop_that_moves_the_cached_stream(update, match):
+  """The first cache hit replays residuals by identity, so a loop update has to fail loudly."""
+
+  transformer = _MutatingLoopTransformer(update)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  coordinator = _coordinator(transformer)
+  assert coordinator.stats()["compute_blocks"] == 4
+
+  with pytest.raises(RuntimeError, match=match):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert coordinator.stats()["cached_steps"] == 0
+  assert coordinator.stats()["compute_blocks"] == 5
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_refresh_rebuilds_the_skip_signature_after_fn_bn_change():
+  """A new Fn moves the decision block, so the recorded skip signature has to be rebuilt."""
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  coordinator = _coordinator(transformer)
+  assert coordinator._skip_decision_index == 0
+  assert coordinator._skip_signatures == {None: ((0, 1, 2, 3), 0)}
+
+  cache_dit.refresh_context(
+    transformer,
+    cache_config=DBCacheConfig().reset(Fn_compute_blocks=2, Bn_compute_blocks=1),
+  )
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert coordinator._skip_decision_index == 1
+  assert coordinator._skip_signatures == {None: ((0, 1, 2, 3), 1)}
+  assert coordinator.stats() == {
+    "dispatch_blocks": 16,
+    "compute_blocks": 12,
+    "decisions": 4,
+    "cached_steps": 2,
+    "forced_compute_passes": 0,
+  }
+  cache_dit.disable_cache(adapter)
+
+
+class _KvModeTransformer(torch.nn.Module):
+
+  def __init__(self, num_blocks=4):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_ToyBlock(ForwardPattern.Pattern_3, index) for index in range(num_blocks)])
+
+  def forward(self, hidden_states, kv_cache_mode=None, **kwargs):
+    hidden = hidden_states
+    for block in self.transformer_blocks:
+      hidden = block(hidden_states=hidden, kv_cache_mode=kv_cache_mode)
+    return hidden
+
+
+def _kv_transition_contract():
+  from cache_dit.caching.v2.contracts import V2Contract
+
+  return V2Contract(
+    allowed_kv_modes=frozenset({None, "extract", "inject"}),
+    force_compute_kv_modes=frozenset({"extract"}),
+    auxiliary_kv_modes=frozenset({"extract"}),
+    refresh_on_mode_transition=True,
+    refresh_kv_modes=frozenset({"inject"}),
+  )
+
+
+def _stats_delta(coordinator, before):
+  after = coordinator.stats()
+  return {name: value - before[name] for name, value in after.items()}
+
+
+@pytest.mark.parametrize("policy, hint_after", [("repeat", 7), ("once", 7)])
+def test_v2_mode_transition_refresh_keeps_the_user_force_refresh_hint(policy, hint_after):
+  """The chunk refresh after a forced pass is one pass, and never rewrites the user's hint."""
+
+  transformer = _KvModeTransformer()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, v2_contract=_kv_transition_contract())
+  config = _config("v2")
+  config.max_warmup_steps = 0
+  config.force_refresh_step_hint = 7
+  config.force_refresh_step_policy = policy
+  cache_dit.enable_cache(adapter, cache_config=config)
+  coordinator = _coordinator(transformer)
+
+  def step(mode):
+    before = coordinator.stats()
+    transformer(**_inputs(ForwardPattern.Pattern_3), kv_cache_mode=mode)
+    return _stats_delta(coordinator, before)
+
+  assert step(None)["compute_blocks"] == 4
+  extracted = step("extract")
+  assert extracted["forced_compute_passes"] == 1
+  assert extracted["compute_blocks"] == 4
+  assert extracted["cached_steps"] == 0
+  # The first `inject` of the chunk refreshes: it recomputes every block and caches nothing.
+  refreshed = step("inject")
+  assert refreshed["compute_blocks"] == 4
+  assert refreshed["cached_steps"] == 0
+  # The next passes are not refreshed again, whatever the hint policy is.
+  for _ in range(2):
+    assert step("inject") == {
+      "dispatch_blocks": 4,
+      "compute_blocks": 1,
+      "decisions": 1,
+      "cached_steps": 1,
+      "forced_compute_passes": 0,
+    }
+  context = transformer._context_manager.get_context(transformer._context_names[0])
+  assert context.get_cached_steps() == [1, 2]
+  assert context.cache_config is not config
+  assert context.cache_config.force_refresh_step_hint == hint_after
+  assert context.cache_config.force_refresh_step_policy == policy
+  assert (config.force_refresh_step_hint, config.force_refresh_step_policy) == (7, policy)
+  cache_dit.disable_cache(adapter)

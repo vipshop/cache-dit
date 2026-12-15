@@ -4,6 +4,7 @@ from ..block_adapters import BlockAdapter
 from ..block_registers import BlockAdapterRegister
 from ....logger import init_logger
 from ...forward_pattern import ForwardPattern
+from ...v2.contracts import V2Contract
 from .common import _default_call_float, _relaxed_assert
 
 logger = init_logger(__name__)
@@ -67,6 +68,10 @@ def qwenimage21_adapter(pipe, **kwargs) -> BlockAdapter:
       "forward per step; separate CFG bookkeeping is disabled. Set `enable_separate_cfg=True` in "
       "the cache config if you pass `true_cfg_scale > 1` together with a negative prompt.")
 
+  # The transformer ships a custom parallel planner that v2 does not implement, so v2 must reject
+  # it instead of guessing. The default None/extract/cached KV lifecycle is left untouched.
+  kwargs.setdefault("v2_contract", V2Contract(reject_parallel=True))
+
   return BlockAdapter(
     pipe=pipe,
     transformer=pipe.transformer,
@@ -103,6 +108,10 @@ def qwenimage_adapter(pipe, **kwargs) -> BlockAdapter:
       patch_functor=QwenImageControlNetPatchFunctor(),
       check_forward_pattern=True,
       has_separate_cfg=True,
+      # The ControlNet residuals are injected into every block's stream from outside the block
+      # call, so a cached pass would apply them a different number of times; v2 must recompute.
+      v2_contract=V2Contract(force_compute_inputs=frozenset(
+        {"controlnet_block_samples", "controlnet_single_block_samples"}), ),
     )
   else:
     return BlockAdapter(
