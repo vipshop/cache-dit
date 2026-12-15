@@ -208,7 +208,7 @@ def test_has_separate_cfg_survives_a_pipe_without_call_defaults():
 
 
 def test_patch_functor_routes_one_bundle_per_injection_layer():
-  from cache_dit.caching.patch_functors import BriaFibo2PatchFunctor
+  from cache_dit.caching.v1.lowering import BriaFibo2PatchFunctor
 
   transformer = _tiny_transformer()
   inputs = _inputs()
@@ -243,8 +243,8 @@ def _positional_call_args(block, kwargs):
 
 
 def test_positional_block_call_uses_the_stash_when_the_loop_is_collapsed():
-  from cache_dit.caching.patch_functors.functor_bria_fibo2 import _FORWARD_TAIL_ARGS
-  from cache_dit.caching.patch_functors import BriaFibo2PatchFunctor
+  from cache_dit.normalization.passes.bria_fibo2 import _FORWARD_TAIL_ARGS
+  from cache_dit.caching.v1.lowering import BriaFibo2PatchFunctor
 
   layer_id = _INJECTION_LAYER_IDS[-1]
   transformer = _tiny_transformer()
@@ -268,7 +268,7 @@ def test_positional_block_call_uses_the_stash_when_the_loop_is_collapsed():
 
 
 def test_positional_block_call_passes_through_when_the_loop_is_not_collapsed():
-  from cache_dit.caching.patch_functors import BriaFibo2PatchFunctor
+  from cache_dit.caching.v1.lowering import BriaFibo2PatchFunctor
 
   # Without the collapse the upstream loop hands each block its own text, and a gradient-checkpointing
   # recompute must re-read *those* values, not the live stash of some later forward.

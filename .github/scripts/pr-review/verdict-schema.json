@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["REQUEST_CHANGES", "COMMENT"],
+      "description": "Event actually published. The bot never approves: every review body starts with the literal first line '🤖[cache-dit-bot]: Thanks for your contribution! Here are the review comments for this PR.'; a mergeable conclusion is published as COMMENT whose first content line after that header reads 'Verdict: APPROVE - recommendation only'."
+    },
+    "head_sha": {
+      "type": "string",
+      "description": "The commit SHA actually reviewed."
+    },
+    "published": {
+      "type": "boolean",
+      "description": "True only if a review for head_sha exists on GitHub."
+    },
+    "review_url": {
+      "type": "string",
+      "description": "URL of the published review, or an empty string."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Short handover summary: findings, validation performed, and what was not covered."
+    },
+    "not_covered": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Validation items that were skipped, with the reason."
+    }
+  },
+  "required": ["verdict", "head_sha", "published", "summary"]
+}

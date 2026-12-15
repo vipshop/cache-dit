@@ -54,7 +54,7 @@ class BriaFibo2ContextParallelismPlanner(ContextParallelismPlanner):
     # and the per-block text bundles are lost once a cache is enabled on top of it. The functor is
     # idempotent (`_is_patched`), so the cache path can apply it as well.
     if not getattr(transformer, "_is_patched", False):
-      from ...caching.patch_functors import BriaFibo2PatchFunctor
+      from ...caching.v1.lowering import BriaFibo2PatchFunctor
 
       BriaFibo2PatchFunctor().apply(transformer)
 
@@ -112,7 +112,7 @@ class BriaFibo2TensorParallelismPlanner(TensorParallelismPlanner):
     # Same reason as the CP planner: sharding first would make `PatchFunctor.apply` skip the model,
     # and a later `enable_cache` would then collapse the loop without the per-block text bundles.
     if not getattr(transformer, "_is_patched", False):
-      from ...caching.patch_functors import BriaFibo2PatchFunctor
+      from ...caching.v1.lowering import BriaFibo2PatchFunctor
 
       BriaFibo2PatchFunctor().apply(transformer)
 

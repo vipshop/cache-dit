@@ -1,0 +1,345 @@
+\documentclass[border=0pt]{standalone}
+% Source of assets/patterns-v1.png (layout mirrors the original v1 diagram).
+% Build: xelatex patterns-v1.tex
+%        pdftocairo -png -transp -r 240 -singlefile patterns-v1.pdf patterns-v1
+\usepackage{fontspec}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,calc}
+
+\setsansfont{Comic Neue}[UprightFont={*-Bold}, BoldFont={*-Bold}]
+\newfontfamily\symbolfont{DejaVu Sans}
+\renewcommand{\familydefault}{\sfdefault}
+
+\definecolor{ink}{HTML}{20242B}
+\definecolor{muted}{HTML}{657080}
+\definecolor{panel}{HTML}{F7F8FA}
+\definecolor{rule}{HTML}{D9DEE7}
+\definecolor{blue}{HTML}{4263A8}
+\definecolor{bluefill}{HTML}{EAF0FB}
+\definecolor{teal}{HTML}{2A7F8F}
+\definecolor{tealfill}{HTML}{E8F5F5}
+\definecolor{gold}{HTML}{D97706}
+\definecolor{goldfill}{HTML}{FFF2D9}
+\definecolor{green}{HTML}{438A64}
+\definecolor{greenfill}{HTML}{EAF5ED}
+\colorlet{purple}{teal}
+\colorlet{red}{green}
+\colorlet{orange}{gold}
+\colorlet{lightblue}{muted}
+\colorlet{geargray}{muted}
+\colorlet{checkgray}{green}
+\colorlet{bookgreen}{green}
+\colorlet{bookred}{gold}
+\colorlet{bookblue}{blue}
+
+\newcommand{\codeat}[3]{%
+  \node[anchor=base west,inner sep=0pt,outer sep=0pt,
+        font=\fontsize{20pt}{24pt}\selectfont,text=ink] at (#1,#2) {#3};%
+}
+\newcommand{\labelnode}[3]{%
+  \node[anchor=center,inner sep=0pt,outer sep=0pt,
+        font=\fontsize{19pt}{22pt}\selectfont,text=ink] at (#1,#2) {#3};%
+}
+
+\newcommand{\sketchcard}[6]{%
+  \fill[#5,rounded corners=30pt] (#1,#2) rectangle (#3,#4);
+  \draw[#6,line width=2.0pt,rounded corners=30pt] (#1,#2) rectangle (#3,#4);
+  \begin{scope}[shift={(4,3)}]
+    \draw[#6,line width=0.5pt,rounded corners=32pt,opacity=0.8] (#1,#2) rectangle (#3,#4);
+  \end{scope}%
+}
+
+\newcommand{\dashframe}[4]{%
+  \fill[white,rounded corners=6pt] (#1,#2) rectangle (#3,#4);
+  \draw[ink,line width=1.9pt,dash pattern=on 5.2pt off 4.4pt,rounded corners=6pt]
+    (#1,#2) rectangle (#3,#4);
+}
+
+% Stack of three books, centred on local (0,0), about 44 x 60 px.
+\newcommand{\booksicon}{%
+  \begin{scope}
+    \filldraw[fill=bookblue,draw=ink,line width=1.0pt,rotate around={-8:(0,17)}]
+      (-22,8) rectangle (21,24);
+    \fill[white,rotate around={-8:(0,17)}] (-17,19) rectangle (17,23);
+    \filldraw[fill=bookred,draw=ink,line width=1.0pt,rotate around={-4:(0,0)}]
+      (-23,-7) rectangle (20,10);
+    \fill[white,rotate around={-4:(0,0)}] (-17,4) rectangle (15,8);
+    \filldraw[fill=bookgreen,draw=ink,line width=1.0pt,rotate around={-11:(0,-17)}]
+      (-21,-22) rectangle (18,-6);
+    \fill[white,rotate around={-11:(0,-17)}] (-15,-11) rectangle (13,-7);
+    \draw[ink,line width=0.5pt,rotate around={-11:(0,-17)}] (-12,-15) -- (10,-15);
+  \end{scope}%
+}
+
+% Gear icon centred on local (0,0).
+\newcommand{\gearicon}{%
+  \begin{scope}
+    \foreach \a in {0,45,...,315}
+      \fill[geargray,draw=ink,line width=0.45pt,rotate around={\a:(0,0)}]
+        (-4.5,-27) rectangle (4.5,-17);
+    \filldraw[fill=geargray,draw=ink,line width=0.7pt] (0,0) circle (18.5);
+    \draw[white!80!muted,line width=0.7pt] (-8,-8) arc (225:315:11);
+    \fill[white,draw=ink,line width=0.6pt] (0,0) circle (7.5);
+    \fill[geargray] (-2.2,-2.2) rectangle (2.2,2.2);
+  \end{scope}%
+}
+
+\newcommand{\smiley}{%
+  \begin{scope}
+    % open hands
+    \filldraw[fill=gold!35!white,draw=gold,line width=0.7pt,rotate around={28:(-82,72)}]
+      (-108,55) ellipse (23 and 14);
+    \filldraw[fill=gold!35!white,draw=gold,line width=0.7pt,rotate around={-28:(82,72)}]
+      (108,55) ellipse (23 and 14);
+    % face
+    \shade[top color=goldfill,bottom color=gold!45!white,draw=gold,line width=1.0pt]
+      (0,0) circle (94);
+    % closed happy eyes
+    \draw[ink,line width=4.2pt,line cap=round] (-54,-20) -- (-38,-34) -- (-22,-20);
+    \draw[ink,line width=4.2pt,line cap=round] (22,-20) -- (38,-34) -- (54,-20);
+    % cheeks
+    \fill[gold!35!white,opacity=0.75] (-62,12) ellipse (16 and 9);
+    \fill[gold!35!white,opacity=0.75] (62,12) ellipse (16 and 9);
+    % smile
+    \fill[white,draw=ink,line width=3.2pt]
+      (-45,18) .. controls (-26,48) and (26,48) .. (45,18)
+      .. controls (24,30) and (-24,30) .. cycle;
+    \fill[gold!75!ink] (-24,30) .. controls (-10,40) and (10,40) .. (24,30)
+      .. controls (10,22) and (-10,22) .. cycle;
+  \end{scope}%
+}
+
+\begin{document}
+\begin{tikzpicture}[x=0.010585cm,y=-0.010585cm]
+  \path[use as bounding box] (0,0) rectangle (5088,3168);
+  \fill[white,rounded corners=12pt] (16,16) rectangle (5072,3152);
+
+  % ---------------------------------------------------------------
+  % Cards (soft-tinted rounded cards with coordinated sketch outlines)
+  % ---------------------------------------------------------------
+  \sketchcard{314}{190}{1465}{1374}{bluefill}{blue}
+  \sketchcard{1520}{197}{2657}{1384}{tealfill}{teal}
+  \sketchcard{2720}{190}{3858}{1383}{goldfill}{gold}
+  \sketchcard{3921}{199}{5053}{1385}{greenfill}{green}
+  \sketchcard{312}{1794}{1452}{2981}{bluefill}{blue}
+  \sketchcard{1504}{1785}{2659}{2972}{tealfill}{teal}
+  \sketchcard{2711}{1794}{5059}{2979}{panel}{ink}
+
+  % ---------------------------------------------------------------
+  % Dashed labels, title strip, headers, badges, footer
+  % ---------------------------------------------------------------
+  \dashframe{42}{822}{250}{2310}
+  \dashframe{402}{42}{1370}{170}
+  \dashframe{1602}{42}{2570}{170}
+  \dashframe{2802}{42}{3770}{170}
+  \dashframe{4002}{42}{4970}{170}
+  \dashframe{402}{1642}{1370}{1770}
+  \dashframe{1602}{1642}{2570}{1770}
+  \dashframe{2802}{1642}{4970}{1770}
+
+  \dashframe{402}{1402}{1370}{1530}
+  \dashframe{1602}{1402}{2570}{1530}
+  \dashframe{2802}{1402}{3770}{1530}
+  \dashframe{4002}{1402}{4970}{1530}
+  \dashframe{402}{3002}{1370}{3130}
+  \dashframe{1602}{3002}{2570}{3130}
+  \dashframe{2822}{3002}{4970}{3130}
+
+  % Six candidate pattern boxes inside the UNKNOWN pattern card.
+  \dashframe{4242}{1922}{4929}{2049}
+  \dashframe{4242}{2082}{4929}{2209}
+  \dashframe{4242}{2250}{4929}{2377}
+  \dashframe{4242}{2402}{4929}{2529}
+  \dashframe{4242}{2562}{4929}{2689}
+  \dashframe{4242}{2722}{4929}{2849}
+
+  % Normalize Pass box inside the UNKNOWN pattern card.
+  \fill[tealfill,rounded corners=6pt] (3522,2370) rectangle (3929,2617);
+  \draw[teal,line width=1.9pt,dash pattern=on 5.2pt off 4.4pt,rounded corners=6pt]
+    (3522,2370) rectangle (3929,2617);
+
+  % ---------------------------------------------------------------
+  % Vertical title strip
+  % ---------------------------------------------------------------
+  \begin{scope}[shift={(143,929)},rotate=-90,scale=1.28]
+    \booksicon
+  \end{scope}
+  \node[anchor=center,inner sep=0pt,outer sep=0pt,rotate=-90,
+        font=\fontsize{30pt}{34pt}\selectfont,text=blue]
+    at (136,1594) {Forward\quad Pattern\quad Matching};
+
+  % ---------------------------------------------------------------
+  % Pattern headers, badges and footer (icons + text)
+  % ---------------------------------------------------------------
+  \foreach \cx/\cy/\i in {
+    886/106/0, 2086/106/1, 3286/106/2, 4486/106/3,
+    886/1706/4, 2086/1706/5
+  } {
+    \begin{scope}[shift={(\cx-315,\cy)}]
+      \booksicon
+    \end{scope}
+    \node[anchor=west,inner sep=0pt,outer sep=0pt,
+          font=\fontsize{19pt}{22pt}\selectfont,text=blue]
+      at (\cx-275,\cy) {FORWARD\_PATTERN\_\i};
+  }
+
+  \labelnode{3886}{1706}
+    {{\color{gold}?} {\color{blue}UN\_KNOWN\_PATTERN}}
+
+  \foreach \cx/\cy in {
+    886/1466, 2086/1466, 3286/1466, 4486/1466,
+    886/3066, 2086/3066
+  } {
+    \begin{scope}[shift={(\cx-188,\cy)}]
+      \gearicon
+    \end{scope}
+    \node[anchor=west,inner sep=0pt,outer sep=0pt,
+          font=\fontsize{19pt}{22pt}\selectfont,text=lightblue]
+      at (\cx-148,\cy) {BlockAdapter};
+  }
+
+  \labelnode{3896}{3066}{%
+    {\color{gold}?}~{\color{blue}UN\_KNOWN}~{\color{muted}->}~
+    {\fontsize{22pt}{22pt}\selectfont\symbolfont\textcolor{geargray}{⚙}}~    {\color{teal}Normalize Pass}~
+    {\color{muted}->}~{\fontsize{22pt}{22pt}\selectfont\symbolfont\textcolor{green}{✓}}~
+    {\color{blue}PATTERN\_\{0,...,5\}}%
+  }
+
+  % Double Normalize Pass label inside its dashed box.
+  \labelnode{3725}{2468}{\textcolor{teal}{Normalize}}
+  \labelnode{3725}{2548}{\textcolor{teal}{Pass}}
+
+  % six candidate labels
+  \foreach \cy/\i in {
+    1986/0, 2146/1, 2314/2, 2466/3, 2626/4, 2786/5
+  } {
+    \labelnode{4586}{\cy}{\textcolor{blue}{FORWARD\_PATTERN\_\i}}
+  }
+
+  % ---------------------------------------------------------------
+  % Code snippets: six ForwardPattern cards
+  % ---------------------------------------------------------------
+  % Pattern 0
+  \codeat{388}{383}{{\color{blue}class} xxx{\color{purple}TransformerBlock}:}
+  \codeat{483}{455}{...}
+  \codeat{478}{527}{def {\color{orange}forward(}}
+  \codeat{584}{599}{self,}
+  \codeat{585}{671}{\color{red}hidden\_states,}
+  \codeat{580}{743}{\color{red}encoder\_hidden\_states,}
+  \codeat{590}{815}{...}
+  \codeat{496}{887}{);}
+  \codeat{590}{959}{...}
+  \codeat{586}{1031}{return (}
+  \codeat{657}{1103}{\color{blue}hidden\_states,}
+  \codeat{660}{1175}{\color{blue}encoder\_hidden\_states}
+  \codeat{586}{1247}{)}
+
+  % Pattern 1
+  \codeat{1588}{383}{{\color{blue}class} xxx{\color{purple}TransformerBlock}:}
+  \codeat{1683}{455}{...}
+  \codeat{1678}{527}{def {\color{orange}forward(}}
+  \codeat{1784}{599}{self,}
+  \codeat{1785}{671}{\color{red}hidden\_states,}
+  \codeat{1780}{743}{\color{red}encoder\_hidden\_states,}
+  \codeat{1790}{815}{...}
+  \codeat{1696}{887}{);}
+  \codeat{1790}{959}{...}
+  \codeat{1786}{1031}{return (}
+  \codeat{1860}{1103}{\color{blue}encoder\_hidden\_states,}
+  \codeat{1864}{1175}{\color{blue}hidden\_states}
+  \codeat{1786}{1247}{)}
+
+  % Pattern 2
+  \codeat{2788}{419}{{\color{blue}class} xxx{\color{purple}TransformerBlock}:}
+  \codeat{2883}{491}{...}
+  \codeat{2878}{563}{def {\color{orange}forward(}}
+  \codeat{2984}{635}{self,}
+  \codeat{2985}{707}{\color{red}hidden\_states,}
+  \codeat{2980}{779}{\color{red}encoder\_hidden\_states,}
+  \codeat{2990}{851}{...}
+  \codeat{2896}{923}{);}
+  \codeat{2990}{995}{...}
+  \codeat{2986}{1067}{return (}
+  \codeat{3064}{1139}{\color{blue}hidden\_states}
+  \codeat{2986}{1211}{)}
+
+  % Pattern 3
+  \codeat{3988}{455}{{\color{blue}class} xxx{\color{purple}TransformerBlock}:}
+  \codeat{4083}{527}{...}
+  \codeat{4078}{599}{def {\color{orange}forward(}}
+  \codeat{4184}{671}{self,}
+  \codeat{4185}{743}{\color{red}hidden\_states,}
+  \codeat{4190}{815}{...}
+  \codeat{4096}{887}{);}
+  \codeat{4190}{959}{...}
+  \codeat{4186}{1031}{return (}
+  \codeat{4264}{1103}{\color{blue}hidden\_states}
+  \codeat{4186}{1175}{)}
+
+  % Pattern 4
+  \codeat{388}{2019}{{\color{blue}class} xxx{\color{purple}TransformerBlock}:}
+  \codeat{483}{2091}{...}
+  \codeat{478}{2163}{def {\color{orange}forward(}}
+  \codeat{584}{2235}{self,}
+  \codeat{585}{2307}{\color{red}hidden\_states,}
+  \codeat{590}{2379}{...}
+  \codeat{496}{2451}{);}
+  \codeat{590}{2523}{...}
+  \codeat{586}{2595}{return (}
+  \codeat{660}{2667}{\color{blue}hidden\_states,}
+  \codeat{662}{2739}{\color{blue}encoder\_hidden\_states}
+  \codeat{586}{2811}{)}
+
+  % Pattern 5
+  \codeat{1588}{2019}{{\color{blue}class} xxx{\color{purple}TransformerBlock}:}
+  \codeat{1683}{2091}{...}
+  \codeat{1678}{2163}{def {\color{orange}forward(}}
+  \codeat{1784}{2235}{self,}
+  \codeat{1785}{2307}{\color{red}hidden\_states,}
+  \codeat{1790}{2379}{...}
+  \codeat{1696}{2451}{);}
+  \codeat{1790}{2523}{...}
+  \codeat{1786}{2595}{return (}
+  \codeat{1860}{2667}{\color{blue}encoder\_hidden\_states,}
+  \codeat{1864}{2739}{\color{blue}hidden\_states}
+  \codeat{1786}{2811}{)}
+
+  % ---------------------------------------------------------------
+  % UNKNOWN_PATTERN card code + Normalize Pass box + candidates
+  % ---------------------------------------------------------------
+  \codeat{2788}{2128}{{\color{blue}class} xxx{\color{purple}TransformerBlock}:}
+  \codeat{2883}{2199}{...}
+  \codeat{2878}{2271}{def {\color{orange}forward(}}
+  \codeat{2984}{2343}{self,}
+  \codeat{2985}{2415}{{\color{gold}?},}
+  \codeat{2990}{2487}{...}
+  \codeat{2896}{2559}{);}
+  \codeat{2990}{2631}{...}
+  \codeat{2986}{2703}{return ({\color{gold}?})}
+
+  % Block arrow from code to Normalize Pass.
+  \filldraw[fill=white,draw=ink,line width=1.7pt,line join=round]
+    (3244,2458) -- (3348,2458) -- (3348,2428) -- (3445,2492) --
+    (3348,2555) -- (3348,2526) -- (3244,2526) -- cycle;
+
+  % Smiley emoji above the Normalize Pass box.
+  \begin{scope}[shift={(3718,2249)}]
+    \smiley
+  \end{scope}
+
+  % Curly brace grouping the six candidate pattern boxes.
+  \draw[ink,line width=2.0pt,line cap=round,line join=round]
+    (4218,1904) .. controls (4168,1904) and (4162,1918) .. (4162,1950)
+    -- (4162,2420)
+    .. controls (4162,2462) and (4140,2488) .. (4084,2492)
+    .. controls (4140,2496) and (4162,2522) .. (4162,2564)
+    -- (4162,2798)
+    .. controls (4162,2834) and (4172,2858) .. (4218,2864);
+
+  % Curved arrow from Normalize Pass box to brace cusp.
+  \draw[ink,line width=1.8pt,-{Stealth[length=15pt,width=11pt]}]
+    (3929,2492) .. controls (3972,2492) and (3978,2438) .. (4018,2446)
+    .. controls (4042,2451) and (4058,2464) .. (4076,2478);
+
+\end{tikzpicture}
+\end{document}

@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Tuple
 
 from ..block_adapters import BlockAdapter
 from ..block_adapters.auto_block_adapters import _ProbeCaptured, fork_rng_for
+from ..cache_contexts.cache_config import normalize_cache_mode
 from .cache_adapter import CachedAdapter
 
 from ...logger import init_logger
@@ -108,8 +109,28 @@ class AutoCacheAdapter(CachedAdapter):
     :returns: The adapter, completed on the first inference.
     """
 
-    transformers = (getattr(pipe_or_adapter, "_deferred_transformers", None)
-                    or [pipe_or_adapter._deferred_transformer])
+    cache_config = context_kwargs.get("cache_config")
+    cache_mode = None
+    if cache_config is not None:
+      cache_mode = normalize_cache_mode(getattr(cache_config, "mode", None)) or "v1"
+      adapter_mode = normalize_cache_mode(pipe_or_adapter.cache_mode)
+      if adapter_mode is not None and adapter_mode != cache_mode:
+        raise ValueError(f"AutoBlockAdapter was probed for cache mode '{adapter_mode}' but "
+                         f"enable_cache requested '{cache_mode}'.")
+      # The deferred probe runs on first inference while the mode is resolved here. Carry the
+      # effective mode before probing so v1's loop-body rejection and v2's per-block dispatch are
+      # selected from the actual installation mode.
+      pipe_or_adapter.cache_mode = cache_mode
+
+    transformers = getattr(pipe_or_adapter, "_deferred_transformers", None)
+    if not transformers:
+      transformers = [pipe_or_adapter._deferred_transformer]
+    if (cache_mode == "v2" and getattr(pipe_or_adapter, "patch_functor", None) is not None
+        and any(getattr(item, "_is_patched", False) for item in transformers)):
+      raise ValueError(
+        "AutoBlockAdapter applied a legacy v1 patch_functor before the effective cache mode was "
+        "known; cache v2 requires the stock transformer contract. Recreate the model without a "
+        "patch_functor for v2, or use mode=v1.")
     transformer = transformers[0]
     pipe = pipe_or_adapter.pipe
     if getattr(pipe, "_cache_dit_auto_release", None) is not None:

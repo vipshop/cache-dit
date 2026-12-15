@@ -1,6 +1,6 @@
 # Cache Integration Reference
 
-When to read this: read this file when implementing Cache support, selecting a `BlockAdapter`, handling third-party models, or deciding whether a `PatchFunctor` is required. Return to `../SKILL.md` for the high-level workflow.
+When to read this: read this file when implementing Cache support, selecting a `BlockAdapter`, handling third-party models, or deciding whether a Normalize Pass is required. Return to `../SKILL.md` for the high-level workflow.
 
 ## 1. Cache Integration: BlockAdapter + ForwardPattern
 
@@ -48,7 +48,11 @@ picks `Pattern_3`, matching the handwritten adapter.
 - The block forward must declare a `hidden_states` parameter. A model that names it `x` (Z-Image,
   Ming-Image, Bria Fibo 2.0) is rejected.
 - One transformer per pipeline; a second denoiser (`transformer_2`) raises.
-- Anything needing a `PatchFunctor`, a dummy-blocks trick, or an externally injected stack.
+- Anything needing a legacy v1 lowering pass, a dummy-blocks trick, or an externally injected stack.
+  Cache v2 keeps the stock loop and the auto probe skips the v1-only loop-body rejection/probe guard,
+  so loop-body operations and per-layer state are cacheable in `mode=v2`; the v1-only caveat applies
+  only when an eager probe/default v1 adapter targets v1. Target v2 with an eager probe
+  (`probe_now=True`, `probe_inputs`, `probe_fn`) requires `cache_mode="v2"` explicitly.
 - The probe never guesses: an undecidable output order (two same-shaped outputs with no in-stack
   identity chain), a stack it cannot describe, or a probe failure all raise with the stack name and
   the reason. It never falls back to signature inspection.
@@ -89,7 +93,8 @@ Defined in `src/cache_dit/caching/block_adapters/block_adapters.py`. Key paramet
 | `check_forward_pattern` | `Optional[bool]`                                 | Validate that each block's I/O matches the declared pattern. If left `None` (default), cache-dit **auto-detects**: `True` for `diffusers` transformers, `False` for third-party ones (`maybe_skip_checks()`); it is also forced `False` when the transformer already has an `_hf_hook` / `_diffusers_hook`. Set explicitly for new models.                                                             |
 | `check_num_outputs`     | `bool`                                           | If`True`, cache-dit additionally validates that each block returns the exact number of outputs the pattern declares. Needed for models whose blocks can return a variable tuple (e.g., HiDream, HunyuanVideo 1.0). Default `False`.                                             |
 | `has_separate_cfg`      | `bool`                                           | Set `True` if the pipeline runs **two separate `transformer.forward()` calls** for the conditional and unconditional passes of Classifier-Free Guidance (CFG). Set `False` if the pipeline concatenates cond+uncond into a single batch and calls `transformer.forward()` **once**. See §1.3.1 for the decision guide and code patterns. |
-| `patch_functor`         | `PatchFunctor` or `None`                       | Optional pre-patch logic. Used when the model needs structural modification before caching hooks are installed (e.g., Flux dummy block merging, DiT re-patching).           |
+| `v2_contract`          | `V2Contract`                                         | Declares stock-loop streams, KV policy, forced/auxiliary passes and parallel restrictions for cache v2.                                                                                    |
+| `v2_normalization`     | `NormalizationRecipe` or `None`                      | Opt-in Normalize Pass recipe for a special normalized-v2 surface; ordinary cache v2 needs no pass. Legacy v1 lowering still uses the deprecated adapter path under `caching/v1/lowering`. |
 | `blocks_name`           | `str` or `List[str]`                           | Override block attribute names (advanced).                                                                                                                                  |
 | `dummy_blocks_names`    | `List[str]`                                      | Names of blocks that should be treated as dummy/merged (advanced, e.g., Flux single_transformer_blocks when merged into transformer_blocks).                                |
 
@@ -306,7 +311,7 @@ mymodel_adapter = _safe_import(".model_adapters.mymodel", "mymodel_adapter")
 > source into cache-dit** to own it, the rules below are necessary but not sufficient: read
 > [`./custom_models.md`](./custom_models.md) first for the vendor-vs-depend decision, the dispatch
 > contracts the owned code must keep, the block-level placement of skip/branch state, and (for a
-> migration) the `__module__`-flip audit — a leftover `PatchFunctor` stops running once the class is
+> migration) the `__module__`-flip audit — a leftover v1 lowering pass stops running once the class is
 > no longer a diffusers module.
 
 If your model does **not** come from the official `diffusers` library (e.g., it is defined in `sglang` or another third-party package), follow these rules:
@@ -343,15 +348,17 @@ def mythirdparty_adapter(pipe, **kwargs) -> BlockAdapter:
 - **Prefer importing optional dependencies lazily** (inside adapter/planner functions) rather than at module level, so the model integration does not force all users to install extra packages.
 - If the third-party model requires a newer version of a core dependency, work with the cache-dit maintainers to upgrade it centrally rather than changing it unilaterally.
 
-### 1.7 PatchFunctor — When the Default BlockAdapter Is Not Enough
+### 1.7 Normalize Pass / legacy v1 lowering — When the Default BlockAdapter Is Not Enough
 
 > ⚠️ **Always check for these pitfalls before declaring the cache integration "done."** A BlockAdapter that looks correct on paper can silently produce wrong results if the `transformer.forward()` has any of the structural issues below. When in doubt, run a full inference with caching enabled and compare PSNR/SSIM against the uncached baseline.
 
-The `BlockAdapter` works by intercepting the block-loop inside `transformer.forward()`. It replaces the original `ModuleList` (e.g., `self.transformer_blocks`) with `UnifiedBlocks` — a wrapper that injects cache look-up/save logic around each block call. This interception is mechanical: it relies on `inspect.signature` to bind arguments and on the assumption that the for-loop body contains **nothing but a single block call**. When the model's `forward()` violates these assumptions, the cache produces wrong results silently (no crash, just corrupted output).
+> **Where these passes live now:** model-specific transformations are unified as `NormalizationPass` implementations under `src/cache_dit/normalization/passes/<model>.py`. Most of them only exist for legacy v1 stack-collapse lowering; cache v2 keeps the stock loop and usually does not need a pass. The legacy v1 lowering wrappers (`*PatchFunctor` compatibility classes) are generated dynamically by the explicit path map in `src/cache_dit/caching/v1/lowering/__init__.py` (base class in `functor_base.py`); registering a new pass does not add a v1 wrapper automatically. The old public normalization-functor compatibility package has been removed.
 
-A **`PatchFunctor`** is a monkey-patch that rewrites `transformer.forward()` *before* the `BlockAdapter` is applied. It exists solely to fix structural incompatibilities that would otherwise break the caching interceptor.
+The v1 `BlockAdapter` works by intercepting the block-loop inside `transformer.forward()`. It replaces the original `ModuleList` (e.g., `self.transformer_blocks`) with `UnifiedBlocks` — a wrapper that injects cache look-up/save logic around each block call. This interception is mechanical: it relies on `inspect.signature` to bind arguments and on the assumption that the for-loop body contains **nothing but a single block call**. When the model's `forward()` violates these assumptions, the cache produces wrong results silently (no crash, just corrupted output).
 
-Two categories of pitfalls require a `PatchFunctor`:
+A legacy v1 **`PatchFunctor`** wrapper calls a `NormalizationPass.legacy_apply` that rewrites `transformer.forward()` *before* the v1 `BlockAdapter` is applied. It exists solely to fix structural incompatibilities for v1; cache v2 must not rely on it.
+
+Two categories of pitfalls require a v1 lowering pass:
 
 #### Pitfall A: Block call argument mismatch (keyword vs positional)
 
@@ -359,9 +366,9 @@ Two categories of pitfalls require a `PatchFunctor`:
 
 **Symptom**: `TypeError` from `inspect.signature.bind()`, or the cache silently feeds wrong tensors to the block.
 
-**Solution**: Write a `PatchFunctor` that rewrites the call site to pass positional arguments as positional (matching the block's actual signature), keeping only truly keyword-only parameters as keyword args.
+**Solution**: Implement the normalization for legacy v1 lowering so it rewrites the call site to pass positional arguments as positional (matching the block's actual signature), keeping only truly keyword-only parameters as keyword args.
 
-**Canonical example — `LTX2PatchFunctor`** (`src/cache_dit/caching/patch_functors/functor_ltx2.py`):
+**Canonical example — `LTX2CacheNormalizer`** (`src/cache_dit/normalization/passes/ltx2.py`; legacy wrapper `LTX2PatchFunctor`):
 
 The original diffusers code for LTX-2.0 passes all block arguments as keywords:
 
@@ -393,7 +400,7 @@ hidden_states, audio_hidden_states = block(
 )
 ```
 
-**How to detect this pitfall**: Read the block's `forward()` signature in the diffusers source. Count how many parameters are positional (before any `*` or `*args`). Then check how `transformer.forward()` invokes the block — if it passes any of those positional params as keyword args, you need a PatchFunctor.
+**How to detect this pitfall**: Read the block's `forward()` signature in the diffusers source. Count how many parameters are positional (before any `*` or `*args`). Then check how `transformer.forward()` invokes the block — if it passes any of those positional params as keyword args, you need a v1 lowering Normalize Pass.
 
 #### Pitfall B: For-loop body has extra operations
 
@@ -401,9 +408,9 @@ hidden_states, audio_hidden_states = block(
 
 **Symptom**: Cache-enabled output is corrupted (low PSNR/SSIM, visual artifacts) because modulation parameters or intermediate tensors are stale or missing.
 
-**Solution**: Write a `PatchFunctor` that moves the extra operations **outside** (before or after) the for-loop, so the loop body contains only the block call.
+**Solution**: Register a `NormalizationPass` (legacy v1 lowering wrapper if needed) that moves the extra operations **outside** (before or after) the for-loop, so the loop body contains only the block call for v1; cache v2 keeps the stock loop and needs no such pass.
 
-**Canonical example — `ErnieImagePatchFunctor`** (`src/cache_dit/caching/patch_functors/functor_ernie_image.py`):
+**Canonical example — `ErnieImageCacheNormalizer`** (`src/cache_dit/normalization/passes/ernie_image.py`; legacy wrapper `ErnieImagePatchFunctor`):
 
 The original diffusers code reconstructs `temb` inside the loop body:
 
@@ -423,60 +430,51 @@ for layer in self.layers:
     x = layer(x, rotary_pos_emb, temb, attention_mask=attention_mask)
 ```
 
-**How to detect this pitfall**: Inspect the for-loop body in `transformer.forward()`. If *any* line between `for ... in self.XXX:` and the actual block call does something other than a trivial `if torch.is_grad_enabled()` guard, you likely need a PatchFunctor.
+**How to detect this pitfall**: Inspect the for-loop body in `transformer.forward()`. If *any* line between `for ... in self.XXX:` and the actual block call does something other than a trivial `if torch.is_grad_enabled()` guard, you likely need a v1 lowering Normalize Pass.
 
 #### Beyond the two canonical pitfalls
 
-Pitfalls A and B are the two simplest cases (fix at the call site, or hoist one line out of the loop). Real models often need heavier PatchFunctors. Browse `src/cache_dit/caching/patch_functors/` (13+ functors) before writing your own — recurring patterns include:
+Pitfalls A and B are the two simplest cases (fix at the call site, or hoist one line out of the loop). Real models often need heavier normalization passes. Browse `src/cache_dit/normalization/passes/` (18 model passes; legacy v1 wrappers in `src/cache_dit/caching/v1/lowering/`) before writing your own — recurring patterns include:
 
-- **Per-block `forward()` replacement + block-id injection** — when the loop body has *per-block* extra operations that cannot simply be hoisted (they depend on the block index). The functor patches `transformer.forward()` **and** each block's `forward()`, and injects a `_block_id` / `_layer_id` onto every block so the patched block can look up per-block data (skip-connection lists, per-block encoder states, control hints). Examples: `HiDreamPatchFunctor`, `HunyuanDiTPatchFunctor`, `WanVACEPatchFunctor`, `ChromaPatchFunctor`, `GlmImagePatchFunctor`, `BriaFiboPatchFunctor`.
-- **Block signature modification** — rewriting a block's `forward()` signature so the caching wrapper can bind it (e.g. `FluxPatchFunctor` adds an `encoder_hidden_states` parameter to `FluxSingleTransformerBlock` in older diffusers).
-- **Block-list merge / dummy blocks** — structurally merging two `ModuleList`s into one for unified caching (e.g. `FluxPatchFunctor` merging `transformer_blocks` + `single_transformer_blocks` when `dummy_blocks_names` is set).
+- **Per-block `forward()` replacement + block-id injection** — when the loop body has *per-block* extra operations that cannot simply be hoisted (they depend on the block index). The pass patches `transformer.forward()` **and** each block's `forward()`, and injects a `_block_id` / `_layer_id` onto every block so the patched block can look up per-block data (skip-connection lists, per-block encoder states, control hints). Examples: `HiDreamCacheNormalizer`, `HunyuanDiTCacheNormalizer`, `WanVACECacheNormalizer`, `ChromaCacheNormalizer`, `GlmImageCacheNormalizer`, `BriaFiboCacheNormalizer`.
+- **Block signature modification** — rewriting a block's `forward()` signature so the caching wrapper can bind it (e.g. `FluxCacheNormalizer` adds an `encoder_hidden_states` parameter to `FluxSingleTransformerBlock` in older diffusers).
+- **Block-list merge / dummy blocks** — structurally merging two `ModuleList`s into one for unified caching (e.g. `FluxCacheNormalizer` merging `transformer_blocks` + `single_transformer_blocks` when `dummy_blocks_names` is set).
 
 The rules below (identical signature, identical output when cache is disabled, minimal changes) apply to all of these.
 
-#### Implementing a PatchFunctor (template)
+#### Implementing a Normalize Pass (v1 lowering template)
 
 ```python
-# In src/cache_dit/caching/patch_functors/functor_my_model.py
+# In src/cache_dit/normalization/passes/my_model.py
 
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 
-class MyModelPatchFunctor(PatchFunctor):
 
-    def _apply(self, transformer, **kwargs):
-        # Always check the transformer type if importing from diffusers:
-        # from diffusers.models.transformers.transformer_xxx import MyTransformer
-        # assert isinstance(transformer, MyTransformer)
+class MyModelCacheNormalizer(LegacyCacheNormalizer):
 
-        # Replace transformer.forward with the patched version:
-        transformer.forward = _patched_forward.__get__(transformer)
-        transformer._is_patched = True
-        return transformer
+  def _apply(self, transformer, **kwargs):
+    # Always check the transformer type if importing from diffusers:
+    # from diffusers.models.transformers.transformer_xxx import MyTransformer
+    # assert isinstance(transformer, MyTransformer)
+
+    # Replace transformer.forward with the patched version:
+    transformer.forward = _patched_forward.__get__(transformer)
+    transformer._is_patched = True
+    return transformer
 
 
 def _patched_forward(self, hidden_states, ...):
-    """Patched forward — same logic as original, with structural fixes applied."""
-    ...  # Copy the original forward body and apply fixes at the affected sites.
+  """Patched forward — same logic as original, with structural fixes applied."""
+  ...  # Copy the original forward body and apply fixes at the affected sites.
 ```
 
-Then reference it in your `BlockAdapter`:
+`LegacyCacheNormalizer` is a `NormalizationPass` whose `apply()` stores the normalized pass marker and
+whose `legacy_apply()` is the v1 lowering hook; the legacy v1 wrapper classes under
+`caching/v1/lowering` forward to it. For an opt-in normalized-v2 surface, provide a full
+`NormalizationPass` plus a `NormalizationRecipe` and `NormalizedModelContract`; ordinary cache v2
+keeps the stock loop and usually needs no pass at all.
 
-```python
-@BlockAdapterRegister.register("MyModel")
-def mymodel_adapter(pipe, **kwargs) -> BlockAdapter:
-    return BlockAdapter(
-        pipe=pipe,
-        transformer=pipe.transformer,
-        blocks=pipe.transformer.transformer_blocks,
-        forward_pattern=ForwardPattern.Pattern_0,
-        check_forward_pattern=True,
-        patch_functor=MyModelPatchFunctor(),    # ← wire up the patch
-        **kwargs,
-    )
-```
-
-**Key rules for PatchFunctor:**
+**Key rules for Normalize Passes:**
 
 - The patched `forward()` **must** keep the exact same signature (parameter names, types, defaults) as the original — the pipeline calls it with the same arguments.
 - The patched `forward()` **must** produce identical output to the original when caching is disabled — verify with PSNR/SSIM before enabling the cache.
@@ -498,7 +496,7 @@ step builds the transformer kwargs by introspecting `transformer.forward`. Two c
 For a transformer with several block stacks (per-mode + joint), cache the **joint** stack that
 carries the whole sequence, and keep the per-mode stacks recomputed. A nested list such as
 `mode_blocks["image"]` cannot be passed as `blocks_name` (the wrapper is installed with
-`patch.object(self, name, ...)`), so caching it needs a `PatchFunctor` that aliases the list and
+`patch.object(self, name, ...)`), so caching it needs a legacy v1 lowering Normalize Pass that aliases the list and
 rewrites the loop.
 
 Full template, FLUX.3 numbers and the CP/TP analysis: [`./modular_pipeline.md`](./modular_pipeline.md).

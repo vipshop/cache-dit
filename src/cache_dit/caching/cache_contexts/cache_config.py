@@ -6,6 +6,28 @@ from ...logger import init_logger
 
 logger = init_logger(__name__)
 
+_CACHE_MODE_ALIASES = {
+  "v1": "v1",
+  "stacks": "v1",
+  "v2": "v2",
+  "block": "v2",
+}
+
+
+def normalize_cache_mode(mode: Optional[str]) -> Optional[str]:
+  """Normalize a cache implementation selector while preserving an unspecified ``None``.
+
+  :param mode: ``v1``/``stacks`` or ``v2``/``block``, case-insensitive.
+  :returns: Canonical ``v1``/``v2``, or ``None`` when no mode was specified.
+  """
+  if mode is None:
+    return None
+  key = str(mode).strip().lower()
+  if key not in _CACHE_MODE_ALIASES:
+    raise ValueError(
+      f"Unknown cache mode {mode!r}. Expected one of ['v1', 'stacks', 'v2', 'block'].")
+  return _CACHE_MODE_ALIASES[key]
+
 
 @dataclasses.dataclass
 class BasicCacheConfig:
@@ -126,6 +148,12 @@ class BasicCacheConfig:
   softcache_sigma_hi: float = 0.90  # No jump in the volatile early sigmas above this
   softcache_raw_rel_l1_max: float = 0.18  # No jump when the probe changed sharply since last step
 
+  # Cache implementation: None/v1/stacks select stack collapsing; v2/block selects per-block dispatch.
+  mode: Optional[str] = None
+
+  def __post_init__(self):
+    self.mode = normalize_cache_mode(self.mode)
+
   def update(self, **kwargs) -> "BasicCacheConfig":
     """Update non-`None` fields in place.
 
@@ -136,7 +164,7 @@ class BasicCacheConfig:
     for key, value in kwargs.items():
       if hasattr(self, key):
         if value is not None:
-          setattr(self, key, value)
+          setattr(self, key, normalize_cache_mode(value) if key == "mode" else value)
     return self
 
   def empty(self, **kwargs) -> "BasicCacheConfig":
@@ -211,6 +239,9 @@ class BasicCacheConfig:
       base_str += (f"_SOFT_T{self.softcache_tau:g}_J{self.softcache_jf_max:g}"
                    f"_S{self.softcache_sigma_hi:g}"
                    f"_R{self.softcache_raw_rel_l1_max:g}")
+
+    if normalize_cache_mode(self.mode) == "v2":
+      base_str += "_V2"
 
     return base_str
 

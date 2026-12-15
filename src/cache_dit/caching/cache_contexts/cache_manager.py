@@ -461,6 +461,9 @@ class CachedContextManager:
         raise ContextNotExistError("Context not exist!")
       _context = self._cached_context_manager[cached_context]
 
+    if getattr(_context, "_cache_dit_v2_refresh", False):
+      return True, "v2_mode_transition"
+
     num_inference_steps = _context.cache_config.num_inference_steps
     if num_inference_steps is not None:
       current_step = _context.get_current_step()  # e.g, 0~49,50~99,...
@@ -484,6 +487,19 @@ class CachedContextManager:
         return True, "force_refresh_step_hint"
 
     return False, ""
+
+  @torch.compiler.disable
+  def activate_context(self, cached_context: CachedContext | str) -> CachedContext:
+    """Activate an existing context without running pass-boundary refresh policies.
+
+    :param cached_context: Existing context instance or logical context name.
+    :returns: The activated current context.
+    """
+    if isinstance(cached_context, CachedContext):
+      self._current_context = cached_context
+    else:
+      self._current_context = self.get_context(cached_context)
+    return self._current_context
 
   @torch.compiler.disable
   def set_context(
@@ -538,7 +554,7 @@ class CachedContextManager:
         self._current_context.get_accumulated_transformer_executed_steps())
 
       self._current_context = self.reset_context(self._current_context, *args, **kwargs)
-      if reason == "force_refresh_step_hint":
+      if reason in ("force_refresh_step_hint", "v2_mode_transition"):
         # For force_refresh_step_hint, we will keep the accumulated_cached_steps before refresh,
         # as the steps before refresh and after refresh are in the same inference context.
         self._current_context.accumulated_cached_steps = prev_accumulated_cached_steps
@@ -553,7 +569,8 @@ class CachedContextManager:
         # Set force_refresh_step_hint to None after refresh once. Use deepcopy to avoid
         # modifying original cache_config (may shared across different users' requests).
         self._current_context.cache_config = copy.deepcopy(self._current_context.cache_config)
-        if self._current_context.cache_config.force_refresh_step_policy == "once":
+        if (reason == "force_refresh_step_hint"
+            and self._current_context.cache_config.force_refresh_step_policy == "once"):
           self._current_context.cache_config.force_refresh_step_hint = None
 
       self._current_step_refreshed = True

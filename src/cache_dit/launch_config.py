@@ -186,6 +186,7 @@ class LaunchConfig:
         "max_cached_steps",
         "max_continuous_cached_steps",
         "residual_diff_threshold",
+        "mode",
       ) if key in fields
     }
     kwargs["steps_computation_mask"] = computation_mask

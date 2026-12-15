@@ -21,7 +21,7 @@ Do **not** use a loader for:
 | Need | Correct layer |
 |---|---|
 | Adjusting runtime inputs or outputs | Pipeline wrapper / example |
-| Caching or skipping transformer blocks | `BlockAdapter` / `PatchFunctor` |
+| Caching or skipping transformer blocks | `BlockAdapter` / `NormalizationPass` |
 | CP, TP, TE-P, VAE-P | Distributed planners |
 | Torch-native or bitsandbytes quantization after a normal load | Existing quantize path |
 | Rewriting a published bfloat16 checkpoint that already loads cleanly | No loader |

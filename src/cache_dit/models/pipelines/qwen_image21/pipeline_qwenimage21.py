@@ -17,6 +17,10 @@ logger = init_logger(__name__)
 class _QwenImage21Pipeline(QwenImage21Pipeline):
   """`QwenImage21Pipeline` whose transformer runs cache-dit's fused operators."""
 
+  _cache_dit_v2_unsupported_reason = (
+    "cache v2 does not support cache-dit's fused Qwen-Image 2.1 pipeline; use the stock "
+    "QwenImage21Pipeline for mode=v2 or use mode=v1.")
+
   @classmethod
   def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
     """Load the pipeline, then upgrade the transformer in place.

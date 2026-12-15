@@ -310,6 +310,7 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     auto=getattr(args, "auto", False),
     probe_fake=getattr(args, "probe_fake", True),
     stacks_policy=getattr(args, "stacks_policy", "longest"),
+    mode=getattr(args, "cache_mode", None),
   )
 
 
@@ -318,6 +319,11 @@ def maybe_apply_optimization(
   pipe_or_adapter,
   **kwargs,
 ):
+  mode = getattr(args, "cache_mode", None) or getattr(kwargs.get("cache_config"), "mode", None)
+  if str(mode).lower() in ("v2", "block") and (getattr(args, "cuda_graph", False)
+                                               or getattr(args, "compile_full_graph", False)):
+    raise ValueError("cache v2 requires Python block dispatch and does not support CUDA Graph or "
+                     "full_graph=True; use regional compile or mode=v1.")
   if getattr(args, "executor", None) == "ray":
     return _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs)
 
@@ -393,6 +399,7 @@ def maybe_apply_optimization(
         auto=getattr(args, "auto", False),
         probe_fake=getattr(args, "probe_fake", True),
         stacks_policy=getattr(args, "stacks_policy", "longest"),
+        mode=getattr(args, "cache_mode", None),
       )
   else:
     logger.info("No caching or parallelism is applied.")

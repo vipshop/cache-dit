@@ -56,6 +56,9 @@ class ENV(object):
   CACHE_DIT_PATCH_FUNCTOR_DISABLE_DIFFUSERS_CHECK: bool = bool(
     int(os.environ.get("CACHE_DIT_PATCH_FUNCTOR_DISABLE_DIFFUSERS_CHECK", "0")))
 
+  # Opt-in normalized model surface for cache v2. Default off keeps the existing stock-v2 path.
+  CACHE_DIT_NORMALIZED_V2: bool = bool(int(os.environ.get("CACHE_DIT_NORMALIZED_V2", "0")))
+
   # Logger ENVs
 
   # Force only rank 0 logging in cache-dit by setting the environment variable to 1.

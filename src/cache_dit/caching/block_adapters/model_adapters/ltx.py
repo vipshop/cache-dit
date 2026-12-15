@@ -2,6 +2,7 @@ from ..block_adapters import BlockAdapter
 from ..block_registers import BlockAdapterRegister
 from ....logger import init_logger
 from ...forward_pattern import ForwardPattern
+from ...v2.contracts import V2Contract
 from .common import _relaxed_assert
 
 logger = init_logger(__name__)
@@ -18,7 +19,7 @@ def ltxvideo_adapter(pipe, **kwargs) -> BlockAdapter:
   cls_name: str = pipe.transformer.__class__.__name__
   try:
     from diffusers import LTX2VideoTransformer3DModel
-    from ...patch_functors import LTX2PatchFunctor
+    from ...v1.lowering import LTX2PatchFunctor
   except ImportError:
     LTX2VideoTransformer3DModel = None  # requires newer diffusers
     LTX2PatchFunctor = None
@@ -37,6 +38,27 @@ def ltxvideo_adapter(pipe, **kwargs) -> BlockAdapter:
                      "upstream keyword-argument form and caching will not be applied.")
     else:
       patch_functor = LTX2PatchFunctor()
+    # LTX-2 caches `audio_hidden_states` alongside the video latents, so that is the second stream
+    # instead of `encoder_hidden_states`; both text/audio conditioning tensors are bound once per
+    # forward and must keep their identity. The STG / modality-isolation switches mark passes that
+    # sit outside the nominal cache history, and `video_coords` owns the token geometry, so a new
+    # origin (per-tile DFM rebasing) forces a recompute. LTX-1 keeps the default contract.
+    kwargs.setdefault(
+      "v2_contract",
+      V2Contract(
+        encoder_name="audio_hidden_states",
+        readonly_names=frozenset({
+          "encoder_hidden_states",
+          "audio_encoder_hidden_states",
+        }),
+        auxiliary_inputs=frozenset({
+          "isolate_modalities",
+          "spatio_temporal_guidance_blocks",
+          "perturbation_mask",
+        }),
+        auxiliary_geometry_inputs=frozenset({"video_coords"}),
+      ),
+    )
 
   supported_transformers = (LTXVideoTransformer3DModel, )
   if LTX2VideoTransformer3DModel is not None:

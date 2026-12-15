@@ -6,7 +6,7 @@
 
 Currently, for any **Diffusion** models with **Transformer Blocks** that match the specific **<span style="color:#c77dff;">Forward Patterns</span>**, we can use the **Unified Cache APIs** from **cache-dit**, namely, the <span style="color:#c77dff;">enable_cache</span> API. The **Unified Cache APIs** are currently in the experimental phase; please stay tuned for updates. The supported patterns are listed as follows:
 
-![](https://github.com/vipshop/cache-dit/raw/main/assets/patterns-v1.png)
+![Forward Pattern Matching and v1 normalization pass architecture](../assets/patterns-v1.png)
 
 ## Cache Acceleration with One-line Code
 
@@ -25,6 +25,76 @@ output = pipe(...)
 # Disable cache and run original pipe.
 cache_dit.disable_cache(pipe)
 ```
+
+## Per-Block Cache Dispatch (mode: v2)
+
+For design details, runtime architecture, pass lifecycles and the full coverage matrix, see [Per-block Cache V2](./CACHE_API_V2.md).
+
+`DBCacheConfig(mode="v2")` selects the per-block scheduler. The default remains v1 (`mode="v1"`,
+or the alias `"stacks"`); `"block"` is an alias for `"v2"`. V1 still applies its legacy normalization
+passes through the `caching.v1.lowering` compatibility layer to fit the collapsed stack wrapper.
+V2 never applies a v1 lowering pass and never silently falls back to v1: it wraps each
+physical block while preserving the stock `transformer.forward`, block-loop order, per-layer KV
+lookup, conditional branches and module/state-dict layout. A v1 normalization pass can rewrite the
+model irreversibly: after using v1 on such a model, create a fresh model before switching to v2;
+`disable_cache` alone cannot restore the pre-pass forward.
+
+```python
+import cache_dit
+from cache_dit import DBCacheConfig
+
+cache_dit.enable_cache(
+  pipe,
+  cache_config=DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    residual_diff_threshold=0.12,
+  ),
+)
+output = pipe(...)
+```
+
+V2 supports DBCache, ordinary transformer compilation and the existing cache lifecycle. It shares
+CP residual handling with v1 and preserves offload `_old_forward` wrapping. Keep the standard
+enable-before-offload ordering so an external forward wrapper cannot hide positional contract
+inputs. SoftCache's padded transformer-level calls are unsupported; the CLI explicitly rejects
+full-graph compilation and CUDA Graph. Use the registered adapter when a model needs explicit
+`V2Contract` declarations or a legacy v1 normalization pass: its internal contract captures stock
+stream names and special-pass semantics that generic automatic probing cannot infer safely.
+
+Functional coverage does not imply a cache hit on every pass. A loop update outside a block call
+must not be applied a different number of times after blocks are skipped. V2 therefore computes
+control/KV-writing/STG passes in full and reports them through `forced_compute_passes`; auxiliary
+passes do not advance the sampled cache history. Zero hits on these paths are intentional, not an
+acceleration claim.
+
+| Model family | V2 behavior on the stock loop |
+|---|---|
+| DiT | Ordinary passes cache normally. |
+| Flux / Chroma | Ordinary passes cache; passes carrying ControlNet block or single-block samples compute fully. |
+| Cosmos3-Omni | Caches the denoised `gen_seq` stream and the `und_seq` encoder stream with their stock output order. |
+| HiDream | Safe full-compute passthrough: the stock loop always concatenates/slices streams between blocks. |
+| HunyuanDiT | Ordinary passes cache; ControlNet sample passes compute fully. |
+| QwenImage-ControlNet | Passes without ControlNet samples cache; sample-carrying passes compute fully. |
+| QwenImage21 | Ordinary and prefix-KV passes cache; `extract` and the first `cached` pass for a prefix compute fully. The custom parallel planner is rejected. |
+| WanVACE | Control-hint passes compute fully so every hint is applied exactly once. |
+| WanAnimate2 | Sampled passes cache with CFG-stable layer-9 skips; reference `extract` is auxiliary full compute. The custom parallel planner is rejected. |
+| LTX2 / Echo | Video and audio streams cache together. STG, modality-isolation and changed-coordinate tile passes are auxiliary full compute. |
+| BriaFibo | Safe full-compute passthrough because both stock loops rewrite streams between block calls. |
+| BriaFibo2 | Caches `x` while the stock loop preserves each injection layer's text bundle. |
+| MotifVideo | Every non-empty stock block group caches through shared, unregistered `ModuleList` slices; the custom parallel planner is rejected. |
+| ZImage-ControlNet | Ordinary ZImage passes cache; ControlNet sample passes compute fully and the ControlNet parallel planner is rejected. |
+| GLM-Image | KV `write` computes every layer; the first `read` refreshes residual history, then read/skip branches can cache. |
+| Ernie-Image | Caches the stock hidden-only `x` stream. |
+| SANA-WM stage 1 | Caches the stock `x` stream with all positional conditioning left in the original loop. |
+| SANA-WM-Refiner | `inject` passes cache; pre/post-RoPE captures compute fully and chunk-boundary reads refresh history. |
+
+The API regression suite exercises all 18 concrete v1 normalization-pass families with real tiny
+diffusers classes and random CPU weights. It requires no checkpoint or network access, checks
+`mc=0` against stock outputs, verifies real dispatch/compute/cache counters, and spies that v2
+applies no v1 lowering pass while a fresh v1 instance still applies its normalization pass. See
+`tests/api/test_cache_v2*.py`.
 
 ## AutoBlockAdapter
 
@@ -59,7 +129,12 @@ pipe(prompt="a photo of a cat", num_inference_steps=20)
 
 > **Experimental.** Automatic adaptation logs a warning on the first inference. Check the output quality; if it is off, set a `BlockAdapter` manually.
 
-This is not a wholesale replacement for every registered adapter. Keep the registered/manual adapter when its `PatchFunctor` carries model semantics (per-layer state, extra streams or control hints), or when its blocks use names such as `x` / `vis` instead of `hidden_states`. `stacks_policy` only chooses among discoverable stacks; it cannot recreate those model-specific semantics. A pipeline that owns several denoisers is probed in full, one cache context per denoiser; see the limits below.
+This is not a wholesale replacement for every registered adapter. Keep the registered/manual adapter
+when the model needs a legacy v1 normalization pass to carry model semantics (per-layer state, extra
+streams or control hints), needs explicit `V2Contract` declarations, or when its blocks use names
+such as `x` / `vis` instead of `hidden_states`. `stacks_policy` only chooses among discoverable
+stacks; it cannot recreate those model-specific semantics. A pipeline that owns several denoisers
+is probed in full, one cache context per denoiser; see the limits below.
 
 ### Eager probing
 
@@ -168,37 +243,50 @@ cache_dit.enable_cache(
 )
 ```
 
-## Implement Patch Functor
+## Model Normalization Passes
 
-For any PATTERN not in <span style="color:#c77dff;">{0...5}</span>, we introduced the simple abstract concept of **<span style="color:#c77dff;">Patch Functor</span>**. Users can implement a subclass of Patch Functor to convert an unknown Pattern into a known PATTERN, and for some models, users may also need to fuse the operations within the blocks for loop into block forward. 
-
-![](https://github.com/vipshop/cache-dit/raw/main/assets/patch-functor.png)
-
-Some Patch functors have already been provided in cache-dit: [📚HiDreamPatchFunctor](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/patch_functors/functor_hidream.py), [📚ChromaPatchFunctor](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/patch_functors/functor_chroma.py), etc. After implementing Patch Functor, users need to set the `patch_functor` property of **<span style="color:#c77dff;">BlockAdapter</span>**.
+Model-specific compatibility belongs to the unified **<span style="color:#c77dff;">Normalization Pass</span>** layer in `cache_dit.normalization`. A pass is a `NormalizationPass` with a versioned `PassRef` (`name@version`); passes that can be selected through the normalized-v2 registry also declare an exact `ModelTargetSpec` and are registered in the default registry. `PassCapabilities` declares the supported modes (`v1-lowering`, `v2-normalized`, `parallel`), usage tags (`cache`, `cp`), topology and `state_dict` policy, plus any conflicts or dependencies. Built-in implementations live under `src/cache_dit/normalization/passes/<model>.py`; examples include [HiDreamCacheNormalizer](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/normalization/passes/hidream.py), [ChromaCacheNormalizer](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/normalization/passes/chroma.py) and [QwenImage21CacheNormalizer](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/normalization/passes/qwen_image21.py). Legacy v1 lowering wrappers resolve their built-in pass modules directly and do not require registry registration.
 
 ```python
-@BlockAdapterRegister.register("HiDream")
-def hidream_adapter(pipe, **kwargs) -> BlockAdapter:
-  from diffusers import HiDreamImageTransformer2DModel
-  from cache_dit.caching.patch_functors import HiDreamPatchFunctor
+from cache_dit.normalization import (
+  ModelTargetSpec,
+  NormalizationPass,
+  NormalizationToken,
+  PassCapabilities,
+  register_normalization_pass,
+)
 
-  assert isinstance(pipe.transformer, HiDreamImageTransformer2DModel)
-  return BlockAdapter(
-    pipe=pipe,
-    transformer=pipe.transformer,
-    blocks=[
-      pipe.transformer.double_stream_blocks,
-      pipe.transformer.single_stream_blocks,
-    ],
-    forward_pattern=[
-      ForwardPattern.Pattern_0,
-      ForwardPattern.Pattern_3,
-    ],
-    # NOTE: Setup your custom patch functor here.
-    patch_functor=HiDreamPatchFunctor(),
-    **kwargs,
+@register_normalization_pass
+class MyModelCacheNormalizer(NormalizationPass):
+  name = "my_model.cache"
+  version = 1
+  target = ModelTargetSpec(
+    source_package="diffusers",
+    module_path="diffusers.models.transformers.transformer_my_model",
+    qualified_class="MyModelTransformer2DModel",
   )
+  capabilities = PassCapabilities(
+    modes=frozenset({"v1-lowering", "v2-normalized"}),
+    uses=frozenset({"cache"}),
+    reversible=False,
+  )
+
+  def preflight(self, model, ctx):
+    ...
+
+  def apply(self, model, ctx):
+    ...
+    return NormalizationToken(self.ref)
+
+  def postflight(self, model, ctx, token):
+    ...
 ```
+
+For an explicit normalized v2 surface, attach `NormalizedModelContract` to `V2Contract.normalized_surface` and provide the matching `NormalizationRecipe` through `BlockAdapter.v2_normalization`; the built-in Qwen-Image 2.1 adapter in `model_adapters/qwen_image.py` shows the complete wiring.
+
+The compatibility wrappers in `cache_dit.caching.v1.lowering` are generated only for the built-in pass map; registering a new `NormalizationPass` does not automatically add a v1 lowering wrapper. The legacy `cache_dit.caching.patch_functors` module has been removed: import the compatibility classes from `cache_dit.caching.v1.lowering`, or the model pass class from `cache_dit.normalization.passes`. A custom model that still needs the legacy collapsed-wrapper v1 path must provide a `PatchFunctor` subclass through `BlockAdapter.patch_functor`. New v2 integrations should register their passes with `cache_dit.normalization` and consume them through a `NormalizationRecipe`.
+
+**Most passes are only needed by v1.** Cache v1 collapses a block stack into one cached wrapper, so v1 lowering needs passes that rewrite `transformer.forward`, block signatures or per-layer arguments to fit that collapsed wrapper; the legacy v1 lowering wrappers in `cache_dit.caching.v1.lowering` forward to those built-in pass implementations. Cache v2 instead dispatches each physical block on the stock loop, preserving per-layer indices, KV lookup, conditional branches and loop-side state, so most of these passes are unnecessary in v2. V2 normally only needs an explicit `V2Contract` (stream names, output order, KV protocol, forced/auxiliary passes and parallel rejection), plus a `NormalizationPass` only for a special normalized surface that actually changes the stock model contract.
 
 ## Transformer-Only Interface
 

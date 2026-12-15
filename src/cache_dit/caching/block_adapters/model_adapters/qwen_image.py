@@ -2,8 +2,16 @@ from typing import Optional
 
 from ..block_adapters import BlockAdapter
 from ..block_registers import BlockAdapterRegister
+from ....envs import ENV
 from ....logger import init_logger
+from ....normalization import (
+  QWEN_IMAGE21_CACHE_PASS,
+  QWEN_IMAGE21_CP_PASS,
+  NormalizationRecipe,
+  NormalizedModelContract,
+)
 from ...forward_pattern import ForwardPattern
+from ...v2.contracts import V2Contract
 from .common import _default_call_float, _relaxed_assert
 
 logger = init_logger(__name__)
@@ -46,9 +54,11 @@ def qwenimage21_adapter(pipe, **kwargs) -> BlockAdapter:
 
   _relaxed_assert(pipe.transformer, QwenImage21Transformer2DModel)
 
-  from ...patch_functors import QwenImage21PatchFunctor
+  from ...v1.lowering import QwenImage21PatchFunctor
 
-  if pipe.__class__.__name__.startswith("_QwenImage21"):
+  fused_reason = getattr(pipe.transformer, "_cache_dit_v2_unsupported_reason", None)
+  fused_pipeline = (pipe.__class__.__name__.startswith("_QwenImage21") or fused_reason is not None)
+  if fused_pipeline:
     # cache-dit's own optimisation pass: install the fused forwards instead of the stock ones.
     from ....models.pipelines.qwen_image21.functor import _QwenImage21PatchFunctor
 
@@ -67,11 +77,35 @@ def qwenimage21_adapter(pipe, **kwargs) -> BlockAdapter:
       "forward per step; separate CFG bookkeeping is disabled. Set `enable_separate_cfg=True` in "
       "the cache config if you pass `true_cfg_scale > 1` together with a negative prompt.")
 
-  return BlockAdapter(
+  # Opt-in normalized-v2 surface uses the shared Qwen21 CP normalizer. Stock-v2 stays the
+  # default and continues to reject the custom parallel planner.
+  if ENV.CACHE_DIT_NORMALIZED_V2 and not fused_pipeline:
+    normalized_surface = NormalizedModelContract(
+      surface_id="qwen_image21.cp",
+      required_passes=(QWEN_IMAGE21_CACHE_PASS, ),
+      allowed_parallel_axes=frozenset({"cp_ulysses"}),
+      required_passes_by_axis=(("cp_ulysses", QWEN_IMAGE21_CP_PASS), ),
+    )
+    kwargs.setdefault("v2_contract", V2Contract(normalized_surface=normalized_surface))
+    kwargs.setdefault(
+      "v2_normalization",
+      NormalizationRecipe(surface=normalized_surface, passes=(QWEN_IMAGE21_CACHE_PASS, )),
+    )
+  else:
+    kwargs.setdefault("v2_contract", V2Contract(reject_parallel=True))
+
+  if fused_pipeline:
+    kwargs.setdefault(
+      "v2_unsupported_reason",
+      fused_reason
+      or ("cache v2 does not support cache-dit's fused Qwen-Image 2.1 pipeline; use the stock "
+          "QwenImage21Pipeline for mode=v2 or use mode=v1."),
+    )
+  adapter = BlockAdapter(
     pipe=pipe,
     transformer=pipe.transformer,
-    # Single-stream blocks; the transformer forward is patched by the functor so that the
-    # per-layer prefix KV cache survives the cached-blocks wrapper.
+    # Single-stream blocks; the v1 functor patches the forward for the collapsed wrapper while
+    # normalized-v2 uses the shared normalization pass.
     blocks=pipe.transformer.transformer_blocks,
     forward_pattern=ForwardPattern.Pattern_3,
     patch_functor=patch_functor,
@@ -79,6 +113,7 @@ def qwenimage21_adapter(pipe, **kwargs) -> BlockAdapter:
     has_separate_cfg=has_separate_cfg,
     **kwargs,
   )
+  return adapter
 
 
 @BlockAdapterRegister.register("QwenImage")
@@ -92,7 +127,7 @@ def qwenimage_adapter(pipe, **kwargs) -> BlockAdapter:
 
   pipe_cls_name: str = pipe.__class__.__name__
   if pipe_cls_name.startswith("QwenImageControlNet"):
-    from ...patch_functors import (
+    from ...v1.lowering import (
       QwenImageControlNetPatchFunctor, )
 
     return BlockAdapter(
@@ -103,6 +138,10 @@ def qwenimage_adapter(pipe, **kwargs) -> BlockAdapter:
       patch_functor=QwenImageControlNetPatchFunctor(),
       check_forward_pattern=True,
       has_separate_cfg=True,
+      # The ControlNet residuals are injected into every block's stream from outside the block
+      # call, so a cached pass would apply them a different number of times; v2 must recompute.
+      v2_contract=V2Contract(force_compute_inputs=frozenset(
+        {"controlnet_block_samples", "controlnet_single_block_samples"}), ),
     )
   else:
     return BlockAdapter(
