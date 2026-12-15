@@ -32,9 +32,11 @@ def _worker_pipeline_factory(args):
 def prepare_ray_model(args, task):
   """Configure Ray transport and validate the single-NPU model before loading weights."""
   if args.ray_device == "npu":
-    if (task != TaskType.T2I or args.parallel_type is not None
-        or int(os.environ.get("WORLD_SIZE") or "1") > 1):
-      raise ValueError("--ray-device npu requires a text-to-image model and one worker.")
+    if args.parallel_type is not None or int(os.environ.get("WORLD_SIZE") or "1") > 1:
+      raise ValueError("--ray-device npu requires one worker.")
+    is_klein_edit = task == TaskType.IE2I and args.model == "flux2_klein_4b_edit"
+    if task != TaskType.T2I and not is_klein_edit:
+      raise ValueError("--ray-device npu requires a text-to-image model or flux2_klein_4b_edit.")
     use_mindiesd = args.quantize_fields.get("backend") == "mindiesd"
     if args.quantized_pipeline_manifest is not None or (args.quantize_fields and not use_mindiesd):
       raise ValueError("--ray-device npu requires BF16 source weights and only supports "

@@ -378,7 +378,7 @@ one logical NPU by rank. See [Ascend distributed inference](ASCEND_NPU.md#distri
 
 `generate` and `serve` share `--ray-device {cuda,npu}` (default `cuda`). In `generate`, `cuda`
 keeps direct generation and the platform's multi-device launcher behavior. `npu` starts one Ray
-worker for a text-to-image model with BF16 source weights and at least one warmup. Optionally add
+worker for text-to-image or `flux2_klein_4b_edit` with BF16 source weights and at least one warmup. Optionally add
 `--quantize-config w8a8_npu` for
 [MindIE-SD online quantization](QUANTIZATION.md#mindie-sd-dynamic-int8-on-ascend) inside the worker.
 Pre-quantized checkpoints and distributed execution remain unsupported. For `generate`, use the
@@ -388,6 +388,18 @@ default launcher or `--launcher ray` and set `--repeat >= 1`.
 ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b \
   --model-path /path/to/FLUX.2-klein-4B --ray-device npu \
   --sampling-config 'H=512,W=512,steps=4,seed=1729' --save-path ascend.png
+```
+
+For FLUX.2-klein-4B edits, model setup loads two demo images. For offline use, set
+`CACHE_DIT_FORCE_USE_LOCAL_DATA=1` and point `CACHE_DIT_DIR` to a Cache-DiT checkout
+with `examples/data`. The checkout must be accessible to the driver and, when using
+`--ray-device npu`, to the local Ray worker.
+Use `--image-path` to replace the two demo images with one input for inference:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b_edit \
+  --model-path /path/to/FLUX.2-klein-4B --ray-device npu --image-path input.png \
+  --prompt 'Change the background to a snowy forest' --save-path edited.png
 ```
 
 See [Ascend serving](SERVING.md#serve-on-one-ascend-npu) for the shared dependencies, device
@@ -517,7 +529,7 @@ workers, warmup, and SVDQ few-shot materialization complete before the HTTP list
 | `--ray-transfer-backend` | Worker checkpoint transfer backend | `auto`, `save_pretrained`, `from_pretrained`, `object_store`; default `auto` |
 
 Single-GPU serving uses one Ray actor. Multi-GPU serving uses one actor per rank; the parallel degrees
-come from `--parallel-config`. Ascend serving supports one NPU worker for text-to-image with BF16
+come from `--parallel-config`. Ascend serving supports one NPU worker for text-to-image or `flux2_klein_4b_edit` with BF16
 source weights and optional MindIE-SD W8A8.
 See [Serve on one Ascend NPU](SERVING.md#serve-on-one-ascend-npu).
 

@@ -60,7 +60,8 @@ cache-dit/comfyui/
 - Model loading, text encoding, sampling, VAE, cache, quantization, parallelism, compile
   and offload execute in cache-dit/Ray workers.
 - One active model per ComfyUI process; bs=1; local Ray. CUDA is the default;
-  `ray_device=npu` selects the single-worker Ascend text-to-image path.
+  `ray_device=npu` selects single-worker Ascend text-to-image or `flux2_klein_4b_edit`.
+  For FLUX.2-klein-4B edits, select `IE2I` and connect an IMAGE batch to `images`.
 - The driver retains a full CPU source pipeline in the auto Ray path. This is inherited
   from serve and is a known memory cost.
 
