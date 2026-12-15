@@ -49,12 +49,18 @@ def test_ray_device_defaults_and_load_key():
   assert load_key(cuda) != load_key(npu)
 
 
-def test_npu_recipe_uses_existing_w8a8_backend():
+@pytest.mark.parametrize(("task", "model"), [("T2I", "flux2_klein_4b"),
+                                             ("IE2I", "flux2_klein_4b_edit")])
+def test_npu_recipe_uses_existing_w8a8_backend(tmp_path, task, model):
+  checkpoint = tmp_path / "FLUX.2-klein-4B"
+  checkpoint.mkdir()
   args = build_args(
-    "flux2_klein_4b",
+    str(checkpoint),
+    task=task,
     ray_device="npu",
     launch_yaml="quantize:\n  quant_type: w8a8_npu\n",
   )
+  assert args.model == model
   assert args.executor == "ray"
   assert args.quantize_fields["backend"] == "mindiesd"
 

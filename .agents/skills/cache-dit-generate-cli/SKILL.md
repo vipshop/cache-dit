@@ -1,6 +1,6 @@
 ---
 name: cache-dit-generate-cli
-description: "Use when running, composing or debugging any Cache-DiT CLI: `cache_dit.generate` / `cache-dit-generate`, the OpenAI-compatible `cache_dit.serve` / `cache-dit-serve` server, or `cache-dit-convert` quantized-pipeline conversion. Covers model/example selection, cache and calibrators, TorchAO/native FP8/NVFP4/SVDQuant quantization, attention backends, parallel degrees, CPU/AdaLN offload, torch.compile, sampling, serving endpoints, single-NPU Ascend generation and serving (`--ray-device npu`) and conversion artifacts. 触发词：generate CLI、serve CLI、convert CLI、命令行推理、服务启动、Ascend 单 NPU 文生图、模型转换、--sampling-config、--compile-config、FLUX e2e、多卡推理。"
+description: "Use when running, composing or debugging any Cache-DiT CLI: `cache_dit.generate` / `cache-dit-generate`, the OpenAI-compatible `cache_dit.serve` / `cache-dit-serve` server, or `cache-dit-convert` quantized-pipeline conversion. Covers model/example selection, cache and calibrators, TorchAO/native FP8/NVFP4/SVDQuant quantization, attention backends, parallel degrees, CPU/AdaLN offload, torch.compile, sampling, serving endpoints, single-NPU Ascend generation and serving (`--ray-device npu`) and conversion artifacts. 触发词：generate CLI、serve CLI、convert CLI、命令行推理、服务启动、Ascend 单 NPU 文生图与图像编辑、模型转换、--sampling-config、--compile-config、FLUX e2e、多卡推理。"
 argument-hint: "说明要用的命令（generate/serve/convert）、模型或 example、GPU 数或单 Ascend NPU、显存预算和目标（速度、显存、精度、多卡、量化、服务、转换）。"
 user-invocable: true
 ---
@@ -72,9 +72,9 @@ python3 -m cache_dit.generate flux --sampling-config 'height=1024,width=1024'
 
 不是所有模型都在本地；上述位置都没有目标模型时，先确认是否已下载，或改用 `--model-path` 指向实际目录，不要用不存在的路径硬跑。
 
-### 2.2 Ascend 单 NPU 离线文生图
+### 2.2 Ascend 单 NPU 离线生成与编辑
 
-`--ray-device npu` 启用与 serve 相同的单 NPU Ray worker。依赖和选卡方式见 [Ascend 服务示例](#34-ascend-单-npu-文生图)。使用 BF16 文生图权重和默认 launcher，至少预热和推理各一次。可选 `--quantize-config w8a8_npu`，由 worker 在预热前在线量化 Transformer。
+`--ray-device npu` 启用与 serve 相同的单 NPU Ray worker。依赖和选卡方式见 [Ascend 服务示例](#34-ascend-单-npu-生成与编辑)。使用 BF16 源权重和默认 launcher，至少预热和推理各一次。除文生图外，支持 `flux2_klein_4b_edit`，可用 `--image-path` 指定单张输入图。可选 `--quantize-config w8a8_npu`，由 worker 在预热前在线量化 Transformer。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b \
@@ -132,9 +132,9 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 - 组件 modifier 必须配 >1 的并行轴；VAE tiling/slicing 不可与 VAE-P 组合；AdaLN 不可与 SVDQ few-shot layerwise offload 组合。
 - 启动即拒绝：CUDA Graph、full graph、transformer/text/controlnet 的 dynamic compile、max-autotune、关闭 regional compile、device-map、profiler/memory tracking。详细限制见 `docs/user_guide/SERVING.md`。
 
-### 3.4 Ascend 单 NPU 文生图
+### 3.4 Ascend 单 NPU 生成与编辑
 
-按 `docs/user_guide/ASCEND_NPU.md` 准备 CANN 和匹配的 PyTorch / `torch_npu`，安装 `cache-dit[serving]`，并使用支持 Ascend NPU 的 Ray。使用 BF16 文生图权重，至少预热一次。启用 `--quantize-config w8a8_npu` 时，worker 环境需要安装 `mindiesd` 并使用默认 `--ray-transfer-backend auto`。完整约束见 `docs/user_guide/SERVING.md`。
+按 `docs/user_guide/ASCEND_NPU.md` 准备 CANN 和匹配的 PyTorch / `torch_npu`，安装 `cache-dit[serving]`，并使用支持 Ascend NPU 的 Ray。使用 BF16 源权重，至少预热一次。编辑 FLUX.2-klein-4B 时用模型路径加 `--task IE2I` 启动，向 `/v1/images/edits` 上传参考图。启用 `--quantize-config w8a8_npu` 时，worker 环境需要安装 `mindiesd` 并使用默认 `--ray-transfer-backend auto`。完整约束见 `docs/user_guide/SERVING.md`。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve /path/to/FLUX.1-dev \

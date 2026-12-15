@@ -69,7 +69,7 @@ Common server flags:
 | `--api-key` | `$CACHE_DIT_API_KEY` | Optional bearer token; `/health` remains public |
 | `--max-image-mb` | `20` | Per-upload size limit |
 | `--public-url` | Request base URL | URL prefix used behind a reverse proxy |
-| `--ray-device` | `cuda` | Accelerator for Ray workers. `npu` enables single-worker Ascend text-to-image serving. |
+| `--ray-device` | `cuda` | Accelerator for Ray workers. `npu` enables single-worker Ascend text-to-image serving or `flux2_klein_4b_edit`. |
 | `--ray-address` | None | Existing Ray cluster address |
 | `--ray-runtime-env` | None | JSON object forwarded to `ray.init` |
 | `--ray-transfer-backend` | `auto` | `auto` rebuilds a pipeline from the model directory inside each worker, avoiding a full-pipeline object-store copy; the other values are `save_pretrained`, `from_pretrained`, and `object_store` |
@@ -78,7 +78,7 @@ Common server flags:
 
 Prepare the driver, CANN and matching PyTorch/`torch_npu` as described in the
 [Ascend NPU guide](ASCEND_NPU.md), then install `cache-dit[serving]` with a Ray version
-that supports Ascend NPU accelerators. The single-NPU path serves text-to-image models with BF16
+that supports Ascend NPU accelerators. The single-NPU path serves text-to-image models and `flux2_klein_4b_edit` with BF16
 source weights.
 
 ```bash
@@ -113,6 +113,27 @@ curl -fsS http://127.0.0.1:8000/v1/images/generations \
   | python3 -c 'import base64, json, sys; sys.stdout.buffer.write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))' \
   > serve-ascend.png
 ```
+
+For image editing, start a separate server with `flux2_klein_4b_edit`. The equivalent
+directory selector is `/path/to/FLUX.2-klein-4B --task IE2I` when the basename matches.
+Use the edits endpoint with one or two `image` fields. For example, with MindIE-SD W8A8:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve flux2_klein_4b_edit \
+  --model-path /path/to/FLUX.2-klein-4B --ray-device npu --quantize-config w8a8_npu --port 8001
+```
+
+```bash
+curl -fsS http://127.0.0.1:8001/v1/images/edits \
+  -F image=@subject.png -F image=@style.png -F output_format=png \
+  -F prompt='Paint the subject in the style of the second image' \
+  | python3 -c 'import base64, json, sys; sys.stdout.buffer.write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))' \
+  > edited.png
+```
+
+For offline startup, set `CACHE_DIT_FORCE_USE_LOCAL_DATA=1` and `CACHE_DIT_DIR` to a
+Cache-DiT checkout containing `examples/data` on the driver and worker. The editing model
+loads its demo images when building the adapter. Each edit request supplies its own images.
 
 ## OpenAI-compatible API
 

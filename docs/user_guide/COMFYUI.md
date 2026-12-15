@@ -301,8 +301,10 @@ quantize:
   quant_type: w8a8_npu
 ```
 
-The NPU route uses the same single-worker text-to-image, BF16 source and
-warmup requirements as [Cache-DiT Serve](SERVING.md). To unload the resident
+For FLUX.2-klein-4B editing, set the Model node's task to `IE2I` and connect
+an IMAGE or IMAGE batch to the Sample node's `images` input. The NPU route uses
+the same single-worker, BF16 source and warmup requirements as
+[Cache-DiT Serve](SERVING.md#serve-on-one-ascend-npu). To unload the resident
 model, use the unload endpoint `POST /cache-dit/unload`.
 
 ## Scope of these nodes
@@ -358,7 +360,7 @@ Loads one model and keeps it resident until the recipe changes or it is explicit
 
 - `model`: registered cache-dit name, local model directory, or repository id.
 - `task`: `AUTO`, `T2I`, `IE2I`, `T2V`, `T2VA`.
-- `ray_device`: `cuda` by default, or `npu` for single-device `T2I`.
+- `ray_device`: `cuda` by default, or `npu` for single-device `T2I` or `flux2_klein_4b_edit`.
 - `launch_yaml`: canonical launch YAML shared with `cache-dit-generate` / `cache-dit-serve`.
 - `warmup`: warmup pipeline calls; use at least one for SVDQ few-shot.
 - `warmup_num_inference_steps`: optional shorter warmup step count.
