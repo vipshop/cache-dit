@@ -1814,14 +1814,17 @@ def test_two_threads_share_a_single_probe():
   """A second thread must wait for the probe instead of racing it.
 
   Returning early would make the second caller report a bogus "probe did not install the cache"
-  error, and probing twice would install two cache contexts. The waiter uses `steps=0` because
-  concurrent inference on one pipeline is not safe for reasons unrelated to this change.
+  error, and probing twice would install two cache contexts. Both threads ask for zero steps -- the
+  first triggers the probe, the second waits for it -- because a zero-step call still enters the
+  cache wrapper, which resets the shared cache context (`CachedAdapter.cachify`), making concurrent
+  steps timing-dependent. Once both calls have returned, a sequential call checks the cache.
   """
   import cache_dit
 
   entered = threading.Event()
   release = threading.Event()
   calls = []
+  per_step = []
 
   class SlowBlock(torch.nn.Module):
 
@@ -1838,12 +1841,17 @@ def test_two_threads_share_a_single_probe():
 
     def __call__(self, steps: int = 1):
       if self.block_first:
-        # Hold the capture run open so the second thread is guaranteed to hit the probe.
+        # Hold the capture run open so the second thread is guaranteed to hit the probe. The
+        # capture finishes via the transformer pre-hook, so this call has to reach the transformer.
         self.block_first = False
         entered.set()
         release.wait(timeout=30)
-      for _ in range(steps):
         self.transformer(hidden_states=torch.randn(1, 8, 16))
+        return
+      for _ in range(steps):
+        before = len(calls)
+        self.transformer(hidden_states=torch.randn(1, 8, 16))
+        per_step.append(len(calls) - before)
 
   pipe = Pipe()
   cache_dit.enable_cache(pipe,
@@ -1861,10 +1869,10 @@ def test_two_threads_share_a_single_probe():
     except BaseException as exc:  # noqa: BLE001 - any exception is a failure
       errors.append(exc)
 
-  first = threading.Thread(target=run, args=(2, ))
+  first = threading.Thread(target=run, args=(0, ), daemon=True)
   first.start()
   assert entered.wait(timeout=30), "the probe never started"
-  second = threading.Thread(target=run, args=(0, ))
+  second = threading.Thread(target=run, args=(0, ), daemon=True)
   second.start()
   time.sleep(0.5)
   waited = second.is_alive()
@@ -1872,10 +1880,18 @@ def test_two_threads_share_a_single_probe():
   first.join(timeout=60)
   second.join(timeout=60)
 
-  assert waited, "the second thread did not wait for the probe"
+  assert waited, f"the second thread did not wait for the probe: {errors!r}"
+  assert not first.is_alive() and not second.is_alive(), "a thread did not finish"
   assert not errors, f"a thread failed: {errors!r}"
-  # One fake probe over four blocks, then the first thread's warmup step (4) and cached step (2).
-  assert len(calls) == _PROBE_CALLS + 6, f"the probe ran more than once: {len(calls)} block calls"
+  # No real step ran yet; the only block calls come from the fake probe over four blocks.
+  assert len(calls) == _PROBE_CALLS, (
+    f"expected one probe of {_PROBE_CALLS} blocks, got {len(calls)}")
+  # A sequential call computes all four blocks on step 0, then only the Fn and Bn heads on step 1.
+  pipe(steps=2)
+  assert per_step == [4, 2], f"unexpected per-step trace: {per_step}"
+  assert len(calls) == _PROBE_CALLS + sum(per_step), (
+    f"expected one probe ({_PROBE_CALLS}) plus {sum(per_step)} step calls, "
+    f"got {len(calls)} block calls")
 
 
 def test_probe_forks_the_rng_of_the_devices_the_probe_runs_on(monkeypatch):
