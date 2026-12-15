@@ -280,67 +280,78 @@ def build_quantize_config(args, **overrides) -> QuantizeConfig:
     })
 
 
+def prepare_cli_transformer_quantize_config(
+  args,
+  pipe_or_adapter: DiffusionPipeline | BlockAdapter,
+) -> Optional[QuantizeConfig]:
+  """Prepare transformer quantization metadata and return a ``QuantizeConfig`` for ``enable_cache``.
+
+  Returns ``None`` for loaders/backends handled outside ``quantize()`` (bitsandbytes, MindIE-SD) or
+  when transformer quantization is disabled.
+  """
+  if not getattr(args, "quantize", False):
+    return None
+  if args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit"):
+    return None
+  backend = _resolve_cli_quantize_backend(args)
+  if backend == QuantizeBackend.MINDIESD:
+    return None
+  if (args.compile and args.cuda_graph and args.quantize_type == "float8_per_row"
+      and backend == QuantizeBackend.TORCHAO):
+    from ..quantization.torchao.scaled_mm import enable_opaque_torchao_float8_scaled_mm
+
+    enable_opaque_torchao_float8_scaled_mm()
+  if isinstance(pipe_or_adapter, BlockAdapter) and pipe_or_adapter.transformer is not None:
+    transformers = BlockAdapter.flatten(pipe_or_adapter.transformer)
+  else:
+    transformers = [transformer for _, transformer in iter_transformer_modules(pipe_or_adapter)]
+  for transformer in transformers:
+    if isinstance(transformer, torch.nn.Module):
+      declare_repeated_blocks(transformer)
+  return build_quantize_config(args)
+
+
 def maybe_quantize_transformer(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
 ) -> DiffusionPipeline | BlockAdapter:
-  # Quantize transformer by default if quantization is enabled
-  if args.quantize:
-    backend = _resolve_cli_quantize_backend(args)
-    if (args.compile and args.cuda_graph and args.quantize_type == "float8_per_row"
-        and backend == QuantizeBackend.TORCHAO):
-      from ..quantization.torchao.scaled_mm import (
-        enable_opaque_torchao_float8_scaled_mm, )
+  if not args.quantize:
+    return pipe_or_adapter
+  if args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit"):
+    logger.debug("bitsandbytes_4bit quantization should be handled by"
+                 " PipelineQuantizationConfig in from_pretrained.")
+    return pipe_or_adapter
 
-      enable_opaque_torchao_float8_scaled_mm()
+  pipe = pipe_or_adapter.pipe if isinstance(pipe_or_adapter, BlockAdapter) else pipe_or_adapter
+  assert pipe is not None, "Please quantize transformer manually if pipe is None."
 
-    if args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit"):
-      logger.debug("bitsandbytes_4bit quantization should be handled by"
-                   " PipelineQuantizationConfig in from_pretrained.")
-      return pipe_or_adapter
+  backend = _resolve_cli_quantize_backend(args)
+  if backend == QuantizeBackend.MINDIESD:
+    from ..quantization.mindiesd import quantize_mindiesd_transformer
 
-    if isinstance(pipe_or_adapter, BlockAdapter):
-      pipe = pipe_or_adapter.pipe
-      assert pipe is not None, "Please quantize transformer manually if pipe is None."
-    else:
-      pipe = pipe_or_adapter
+    quantize_mindiesd_transformer(pipe, build_quantize_config(args))
+    return pipe_or_adapter
 
-    if backend == QuantizeBackend.MINDIESD:
-      from ..quantization.mindiesd import quantize_mindiesd_transformer
+  quantize_config = prepare_cli_transformer_quantize_config(args, pipe)
+  # A pipeline may keep its denoising transformer under another name — MiniMax-H3 loads
+  # `transformer_ref` for `ref2va` — and only ever one of the two exists.
+  transformer_name, transformer = resolve_transformer(pipe)
+  if transformer is None:
+    logger.warning("quantize is set but no transformer found in the pipeline.")
+  elif not isinstance(transformer, torch.nn.Module):
+    logger.warning("Cannot quantize %s: %s is not a torch.nn.Module.", transformer_name,
+                   transformer.__class__.__name__)
+  else:
+    logger.info("Quantizing transformer module '%s' (%s) to %s (backend=%s) ...", transformer_name,
+                transformer.__class__.__name__, args.quantize_type, backend.name)
+    transformer = quantize(transformer, quantize_config=quantize_config)
+    assign_transformer(pipe, transformer, name=transformer_name)
 
-      quantize_mindiesd_transformer(pipe, build_quantize_config(args))
-      return pipe_or_adapter
-
-    # A pipeline may keep its denoising transformer under another name — MiniMax-H3 loads
-    # `transformer_ref` for `ref2va` — and only ever one of the two exists.
-    transformer_name, transformer = resolve_transformer(pipe)
-    # Regional scoping needs `_repeated_blocks`, which a few diffusers models never declare.
-    declare_repeated_blocks(transformer)
-    if transformer is None:
-      logger.warning("quantize is set but no transformer found in the pipeline.")
-    elif not isinstance(transformer, torch.nn.Module):
-      logger.warning("Cannot quantize %s: %s is not a torch.nn.Module.", transformer_name,
-                     transformer.__class__.__name__)
-    else:
-      logger.info("Quantizing transformer module '%s' (%s) to %s (backend=%s) ...",
-                  transformer_name, transformer.__class__.__name__, args.quantize_type,
-                  backend.name)
-      transformer = quantize(
-        transformer,
-        quantize_config=build_quantize_config(args),
-      )
-      assign_transformer(pipe, transformer, name=transformer_name)
-
-    for secondary_name, secondary in iter_transformer_modules(pipe)[1:]:
-      declare_repeated_blocks(secondary)
-      logger.info("Quantizing transformer module '%s' (%s) to %s (backend=%s) ...", secondary_name,
-                  secondary.__class__.__name__, args.quantize_type, backend.name)
-      secondary = quantize(
-        secondary,
-        quantize_config=build_quantize_config(args),
-      )
-      assign_transformer(pipe, secondary, name=secondary_name)
-
+  for secondary_name, secondary in iter_transformer_modules(pipe)[1:]:
+    logger.info("Quantizing transformer module '%s' (%s) to %s (backend=%s) ...", secondary_name,
+                secondary.__class__.__name__, args.quantize_type, backend.name)
+    secondary = quantize(secondary, quantize_config=build_quantize_config(args))
+    assign_transformer(pipe, secondary, name=secondary_name)
   return pipe_or_adapter
 
 

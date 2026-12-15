@@ -86,6 +86,7 @@ def run(model):
   :param model: Registered model with its ordinary initialization and input configuration.
   """
   args = model.args
+  pipe = None
   try:
     model.check_valid()
     input_kwargs, extra_optimize_kwargs = model.prepare_input_data()
@@ -145,6 +146,10 @@ def run(model):
         memory_usage=memory_tracker.report() if memory_tracker else None,
       ))
   finally:
+    if pipe is not None:
+      from cache_dit.distributed.tp_overlap import release_tp_overlap
+
+      release_tp_overlap(pipe)
     maybe_destroy_distributed()
 
 

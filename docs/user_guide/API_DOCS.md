@@ -166,12 +166,33 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         every rank. If preflight fails, all ranks in the replica raise before Core installs CP or
         TP hooks. Fix the error and retry with the same pipeline and config.
         Core requires `use_ray=False` for this option. The CLI supports `--launcher ray`.
+    - <span style="color:#c77dff;">tp_backend</span> (`Literal["dtensor", "native"]`, *optional*, defaults to `"dtensor"`):
+        Select the tensor parallelism runtime backend. `"dtensor"` (default) keeps the existing
+        PyTorch `DTensor` path unchanged (including DTensor AllReduce `tp_overlap=True` and
+        presharded checkpoints). `"native"` explicitly opts into the zero-DTensor pure-local
+        `TensorParallelLinear` fast path on planners registered with `supports_tp_sp=True` (such as
+        MiniMax-H3 and MiniMax-H3-Image; requires `tp_size > 1`). Note that `TensorParallelLinear`
+        composes a local `self.linear` module rather than subclassing `nn.Linear`, and currently
+        rejects SVDQ, native FP4/MXFP4, `bitsandbytes_4bit`, non-AdaLN offload modes
+        (`cpu_offload`, `sequential_cpu_offload`, `layerwise`, `svdq`), SeaCache/SoftCache, and
+        presharded checkpoints (`_cache_dit_tp_plan`).
+    - <span style="color:#c77dff;">tp_sequence_parallel</span> (`bool`, *optional*, defaults to `False`):
+        Enable 2D sequence parallelism inside the TP group (`token_sharded` activation layout).
+        Requires `tp_backend="native"` (passing `tp_sequence_parallel=True` under default
+        `tp_backend="dtensor"` raises `ValueError` immediately). Uses synchronous
+        `_functional_collectives` when `tp_overlap=False` or the SM120 TP2 ReduceScatter/AllGather
+        overlap fast path when `tp_overlap=True` (`tp_size=2`). Supports hybrid Ulysses × TP-SP
+        (`ulysses_head_chunk`, `ulysses_anything`, and `quant_communicate_kwargs`), and fails fast
+        with `ulysses_async=True`, `float8_per_tensor`, `bitsandbytes_4bit`, or non-AdaLN offload
+        modes (`cpu_offload`, `sequential_cpu_offload`, `layerwise`, `svdq`).
     - <span style="color:#c77dff;">tp_overlap</span> (`bool`, *optional*, defaults to `False`):
-        Enable SM120 rowwise GEMM + PCIe AllReduce overlap for `QW8A8ShardLinear`,
-        `SVDQW8A8ShardLinear`, and unquantized BF16 `RowwiseParallel` layers (supports `tp_size in
-        (2, 4)`, hybrid CP+TP, and `use_ray=True`). Fails fast with `RuntimeError` if SM120,
-        SM120a CUDA extension, ordered custom-op effects, peer P2P access, or IPC setup is
-        unavailable, or when `NCCL_P2P_DISABLE=1` / `NCCL_P2P_LEVEL=LOC` is set. Call
+        Enable SM120 GEMM + PCIe AllReduce overlap on the default `"dtensor"` path
+        (`QW8A8ShardLinear`, `SVDQW8A8ShardLinear`, and BF16 `RowwiseParallel`, `tp_size in (2, 4)`),
+        or on `"native"` (`TensorParallelLinear` native FP8 / `fp8_fused_mlp` / BF16: AllReduce for
+        `tp_sequence_parallel=False`, TP2 ReduceScatter + AllGather for `tp_sequence_parallel=True`).
+        Supports hybrid CP+TP and `use_ray=True`. Fails fast with `RuntimeError` if SM120, SM120a
+        CUDA extension, ordered custom-op effects, peer P2P access, or IPC addressing verification
+        is unavailable, or when `NCCL_P2P_DISABLE=1` / `NCCL_P2P_LEVEL=LOC` is set. Call
         `remove_parallelism_stats(transformer)` or `release_tp_overlap(pipe)` before
         `dist.destroy_process_group()` (Ray workers release automatically on shutdown).
 

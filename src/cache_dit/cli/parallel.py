@@ -43,7 +43,9 @@ def _resolve_cli_parallelism(args) -> None:
   args.ring_no_convert_to_fp32 = not fields.get("ring_convert_to_fp32", True)
   args.parallel_degrees = {axis: fields.get(axis, 1) for axis in ("ulysses", "ring", "tp")}
   args.local_weight_shards = bool(fields.get("local_weight_shards", False))
+  args.tp_backend = fields.get("tp_backend", "dtensor")
   args.tp_overlap = bool(fields.get("tp_overlap", False))
+  args.tp_sequence_parallel = bool(fields.get("tp_sequence_parallel", False))
   degrees = args.parallel_degrees
   product = degrees["ulysses"] * degrees["ring"] * degrees["tp"]
   if args.local_weight_shards and not (degrees["tp"] > 1 or

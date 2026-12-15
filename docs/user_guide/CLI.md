@@ -357,7 +357,9 @@ requires Ulysses > 1:
 | `vae` | Add the VAE to the parallel modules | Boolean; default False |
 | `text` | Add the primary text encoder (TE-P) | Boolean; default False |
 | `controlnet` | Add ControlNet | Boolean; default False |
-| `tp_overlap` | SM120 rowwise GEMM + PCIe AllReduce overlap | Boolean; default False (`tp=2` or `tp=4`, native FP8 / `svdq_fp8_*` / BF16 `RowwiseParallel`; supports Ray; incompatible with `bitsandbytes_4bit`) |
+| `tp_backend` | Tensor parallelism runtime backend | `dtensor`, `native`; default `dtensor` (`native` requires `tp > 1` on a planner with `supports_tp_sp=True`; replaces sharded layers with `TensorParallelLinear`, not `nn.Linear`; rejects SVDQ, FP4/MXFP4, `bitsandbytes_4bit`, non-AdaLN offload, SeaCache/SoftCache, and presharded checkpoints) |
+| `tp_sequence_parallel` | Enable 2D TP-SP (`token_sharded`) on the native TP fast path | Boolean; default False (requires `tp_backend=native` and `tp > 1`; incompatible with `ulysses_async`, `float8_per_tensor`, `bitsandbytes_4bit`, and non-AdaLN offload) |
+| `tp_overlap` | SM120 GEMM + PCIe AllReduce (`tp=2,4`) or TP2 ReduceScatter/AllGather overlap (`tp_backend=native,tp_sequence_parallel=true`) | Boolean; default False (default `dtensor`: native FP8 / `svdq_fp8_*` / BF16 AR; `native`: native FP8 / BF16 AR or TP2 RS/AG; supports Ray; incompatible with `bitsandbytes_4bit`, `svdq` few-shot, and non-AdaLN offload) |
 | `ulysses_anything` | Uneven Ulysses split (UAA) | Boolean; default False |
 | `ulysses_async` | Async Ulysses QKV overlap (model-specific; incompatible with `ulysses_head_chunk`) | Boolean; default False |
 | `ulysses_head_chunk` | Generalize Async Ulysses with Head Chunk (FFPA recommended; no per-model async patch) | Boolean; default False |

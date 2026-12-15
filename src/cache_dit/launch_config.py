@@ -38,6 +38,7 @@ from .config_specs import (
   resolve_sampling_params,
 )
 from .distributed import ParallelismBackend, ParallelismConfig
+from .distributed.config import validate_tp_compatibility
 from .quantization import QuantizeConfig
 from .quantization.config import DEFAULT_EXCLUDE_LAYERS, _resolve_svdq_kwargs
 
@@ -157,7 +158,9 @@ class LaunchConfig:
       ring_rotate_method=self.parallel.get("ring_rotate_method", "p2p"),
       ring_convert_to_fp32=self.parallel.get("ring_convert_to_fp32", True),
       local_weight_shards=self.parallel.get("local_weight_shards", False),
+      tp_backend=self.parallel.get("tp_backend", "dtensor"),
       tp_overlap=self.parallel.get("tp_overlap", False),
+      tp_sequence_parallel=self.parallel.get("tp_sequence_parallel", False),
     )
 
   def _cache_config(self) -> Optional[DBCacheConfig]:
@@ -381,6 +384,20 @@ def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchCo
   offload = resolve_offload_params(_raw_mapping(_yaml_mapping(source.get("offload"), "offload")))
   if offload.get("type") == "svdq" and not (quant_type or "").startswith("svdq"):
     raise ValueError("launch.offload type=svdq requires quantize.quant_type to be an svdq_* type.")
+  validate_tp_compatibility(
+    tp_backend=parallel.get("tp_backend", "dtensor"),
+    tp_overlap=bool(parallel.get("tp_overlap", False)),
+    tp_sequence_parallel=bool(parallel.get("tp_sequence_parallel", False)),
+    tp_size=parallel.get("tp", 1),
+    ulysses_async=bool(parallel.get("ulysses_async", False)),
+    quant_type=quant_type,
+    offload_type=offload.get("type"),
+    svdq_few_shot=str(svdq.get("smooth_strategy", "")).lower() == "few_shot",
+    enable_seacache=bool(
+      cache_fields.get("seacache", cache_type in ("seacache", "softcache"))) if cache else False,
+    enable_softcache=bool(
+      cache_fields.get("softcache", cache_type == "softcache")) if cache else False,
+  )
   attn_type, attn_fields = resolve_attn_params(
     _raw_mapping(_yaml_mapping(source.get("attn"), "attn")))
   attn = {"type": attn_type, **attn_fields} if attn_type is not None else {}
