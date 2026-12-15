@@ -9,7 +9,7 @@ from diffusers.models.transformers.transformer_wan_animate_2 import (
   WanAnimate2TransformerBlock,
 )
 
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
@@ -20,7 +20,7 @@ logger = init_logger(__name__)
 _UNCOND_SKIP_LAYER = 9
 
 
-class WanAnimate2PatchFunctor(PatchFunctor):
+class WanAnimate2CacheNormalizer(LegacyCacheNormalizer):
   """Make Wan-Animate-2 compatible with cache-dit's cached blocks.
 
   The model keeps one reference K/V cache per transformer layer and resolves it inside the block
@@ -302,9 +302,11 @@ def wan_animate_2_cp_comm(transformer: WanAnimate2Transformer3DModel):
   if comm is None or getattr(transformer, "_wan_animate2_cp_comm_config", None) is not cp_config:
     # The communicator binds to one process group: rebuilding the parallelism config must rebuild it
     # too, otherwise the shard size and the group disagree.
-    from ...distributed.communicate.primitives import _All2AllComm
-
-    comm = _All2AllComm(cp_config)
+    factory = getattr(transformer, "_wan_animate2_cp_comm_factory", None)
+    if factory is None:
+      raise RuntimeError(
+        "Wan-Animate-2 CP requires a communicator factory injected by the parallel planner.")
+    comm = factory(cp_config)
     transformer._wan_animate2_cp_comm = comm
     transformer._wan_animate2_cp_comm_config = cp_config
   return comm

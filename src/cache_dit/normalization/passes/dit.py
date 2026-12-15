@@ -6,13 +6,13 @@ from diffusers.models.transformers.dit_transformer_2d import (
   DiTTransformer2DModel,
   Transformer2DModelOutput,
 )
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
 
 
-class DiTPatchFunctor(PatchFunctor):
+class DiTCacheNormalizer(LegacyCacheNormalizer):
 
   def _apply(
     self,

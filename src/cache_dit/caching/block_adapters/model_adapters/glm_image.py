@@ -12,7 +12,7 @@ def glm_image_adapter(pipe, **kwargs) -> BlockAdapter:
   except ImportError:
     GlmImageTransformer2DModel = None  # requires diffusers>=0.37.dev
 
-  from ...patch_functors import GlmImagePatchFunctor
+  from ...v1.lowering import GlmImagePatchFunctor
 
   _relaxed_assert(pipe.transformer, GlmImageTransformer2DModel)
   # The reference/generation loop drives the caller-owned KV cache through `kv_caches[layer].mode`:

@@ -13,13 +13,13 @@ from diffusers.utils import (
   unscale_lora_layers,
 )
 
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
 
 
-class ChromaPatchFunctor(PatchFunctor):
+class ChromaCacheNormalizer(LegacyCacheNormalizer):
 
   def _apply(
     self,

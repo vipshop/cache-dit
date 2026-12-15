@@ -19,13 +19,13 @@ import torch
 import torch.nn.functional as F
 from typing import Any, Dict, Optional, Union
 
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
 
 
-class MotifVideoPatchFunctor(PatchFunctor):
+class MotifVideoCacheNormalizer(LegacyCacheNormalizer):
   """Split Motif-Video's sliced single-stream loops into cacheable block lists."""
 
   def _apply(

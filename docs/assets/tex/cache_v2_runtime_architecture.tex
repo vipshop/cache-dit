@@ -55,8 +55,8 @@
   flowgreen/.style={flow, draw=green}
 ]
 
-  \path[use as bounding box] (-0.05,0.18) rectangle (23.18,9.72);
-  \fill[white, rounded corners=0.16cm] (0,0.28) rectangle (23.08,9.62);
+  \path[use as bounding box] (-0.05,-5.10) rectangle (23.18,9.72);
+  \fill[white, rounded corners=0.16cm] (0,-5.00) rectangle (23.08,9.62);
 
   \node[title, anchor=west] at (0.35,9.26) {Cache V2 Runtime Architecture};
 
@@ -67,8 +67,8 @@
 
   \node[boxblue, text width=2.90cm] (config) at (1.95,7.82) {\texttt{DBCacheConfig}\\\texttt{mode="v2"}};
   \node[box, text width=3.45cm] (cachify) at (5.55,7.82) {\texttt{CachedAdapter.cachify}\\resolve one installed mode};
-  \node[boxgold, text width=3.35cm] (adapter) at (9.55,7.82) {\texttt{BlockAdapter} + \texttt{V2Contract}\\stacks, streams, pass rules};
-  \node[boxgreen, text width=4.25cm] (installer) at (14.55,7.82) {\texttt{BlockCacheInstaller} (pending)\\hook per transformer, wrapper per block};
+  \node[boxgold, text width=3.35cm] (adapter) at (9.55,7.82) {\texttt{BlockAdapter} + \texttt{V2Contract}\\stacks, streams, normalize recipe};
+  \node[boxgreen, text width=4.25cm] (installer) at (14.55,7.82) {\texttt{BlockDispatchInstaller} (pending)\\hook per transformer, wrapper per block};
   \node[boxteal, text width=3.10cm] (release) at (20.18,7.82) {\texttt{release()}\\restore owned callables};
 
   \draw[flow] (config) -- (cachify);
@@ -77,8 +77,8 @@
   \draw[flowgreen] (installer) -- node[detail, above=1pt] {on disable} (release);
 
   \node[detail, text width=3.75cm] at (1.95,7.03) {explicit, inherited or default v1};
-  \node[detail, text width=3.15cm] at (5.55,7.03) {mixing explicit modes fails before patch};
-  \node[detail, text width=3.40cm] at (9.55,7.03) {no v1 functor is applied};
+  \node[detail, text width=3.15cm] at (5.55,7.03) {mixing explicit modes fails before rewrite};
+  \node[detail, text width=3.75cm] at (9.55,7.03) {optional v2 normalize pass; no v1 functor};
   \node[detail, text width=4.35cm] at (14.55,7.03) {lazy install on the first forward};
   \node[detail, text width=3.15cm] at (20.18,7.03) {original \texttt{forward} or \texttt{\_old\_forward}};
 
@@ -95,11 +95,11 @@
     \node[\style] (blk\i) at (\x,3.47) {B\i};
   }
   \node[font=\sffamily\bfseries\fontsize{10}{10}\selectfont, text=muted] at (10.24,3.47) {...};
-  \node[boxteal, text width=8.80cm] (post) at (6.13,1.55) {\texttt{\_post\_forward} \textperiodcentered\ \texttt{coordinator.finish()}};
+  \node[boxteal, text width=8.80cm] (post) at (6.13,1.78) {\texttt{\_post\_forward} \textperiodcentered\ \texttt{coordinator.finish()}};
 
   \draw[flowgold] (pre) -- (loop);
   \draw[flow] (loop) -- (post);
-  \node[detail, text width=9.35cm] at (6.13,1.04) {Every physical block call enters its dispatcher; block order and per-index arguments are never rewritten.};
+  \node[detail, text width=9.35cm] at (6.13,0.88) {Every physical block call enters its dispatcher; block order and per-index arguments are never rewritten.};
 
   % Coordinator and state panel.
   \fill[panel, rounded corners=0.14cm] (12.32,0.52) rectangle (22.82,6.40);
@@ -130,6 +130,49 @@
   % Installer lazy-wrap connection.
   \draw[flowgreen] (installer.south) -- (14.55,6.58) -- (11.42,6.58) -- (11.42,4.22) -- (10.78,4.22);
   \node[detail, fill=white, inner sep=1.5pt] at (12.85,6.58) {lazy wrap};
+
+  % Opt-in normalize pass panel.
+  \fill[panelwarm, rounded corners=0.14cm] (0.25,-4.78) rectangle (22.82,0.05);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (0.25,-4.78) rectangle (22.82,0.05);
+  \node[paneltitle] at (0.52,-0.28)
+    {4. Opt-in Normalize Pass (assembly-time; v2 optional, v1 lowering required)};
+  \draw[rule, line width=0.45pt] (7.95,-0.58) -- (7.95,-4.50);
+  \draw[rule, line width=0.45pt] (15.05,-0.58) -- (15.05,-4.50);
+
+  \node[phase, anchor=west] at (0.54,-0.72) {Cache v2 --- opt-in};
+  \node[boxgold, text width=6.65cm] (recipe) at (4.08,-1.48)
+    {\texttt{BlockAdapter.v2\_normalization}\\
+     \texttt{NormalizationRecipe(surface, passes)}};
+  \node[boxteal, text width=6.65cm, minimum height=1.18cm] (apply) at (4.08,-2.95)
+    {\texttt{ModelNormalizer} applies passes (e.g. \texttt{qwen\_image21.cache})\\
+     then cache v2 instrumentation runs};
+  \draw[flowteal] (recipe) -- (apply);
+  \node[detail, text width=6.65cm] at (4.08,-4.02)
+    {with recipe the pass runs first; without a recipe stock cache v2 still runs};
+
+  \node[phase, anchor=west] at (8.14,-0.72) {What the pass layer handles};
+  \node[boxteal, text width=6.45cm, minimum height=2.55cm] (what) at (11.48,-2.38)
+    {\textbf{explicit normalized surface}\\
+     streams, KV mode, topology / state\_dict policy\\
+     \textbf{makes CP feasible}\\
+     required per-axis pass (e.g. Qwen-Image 2.1 CP)\\
+     \textbf{many passes are v1-only}\\
+     cache v2 keeps the stock loop: most need no pass};
+
+  \node[phase, anchor=west] at (15.24,-0.72) {Cache v1 compatibility --- required path};
+  \node[boxblue, text width=6.65cm] (v1pass) at (18.55,-1.36)
+    {\texttt{LegacyCacheNormalizer.legacy\_apply}\\
+     model normalization (e.g. \texttt{qwen\_image21.cache})};
+  \node[boxgold, text width=6.65cm] (compat) at (18.55,-2.55)
+    {\texttt{caching.v1.lowering}\\
+     legacy \texttt{PatchFunctor} compatibility layer};
+  \node[boxteal, text width=6.65cm] (v1cache) at (18.55,-3.74)
+    {Cache v1 stack-collapse wrapper\\
+     pass semantics required before caching};
+  \draw[flow] (v1pass) -- (compat);
+  \draw[flow] (compat) -- (v1cache);
+  \node[detail, text width=6.65cm] at (18.55,-4.45)
+    {v1: pass $\rightarrow$ compat layer $\rightarrow$ cache};
 
 \end{tikzpicture}
 \end{document}

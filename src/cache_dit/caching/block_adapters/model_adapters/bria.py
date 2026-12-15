@@ -17,7 +17,7 @@ def bria_fibo2_adapter(pipe, **kwargs) -> BlockAdapter:
   except ImportError:
     BriaFibo2Transformer2DModel = None  # requires a diffusers build with Bria Fibo 2.0
 
-  from ...patch_functors import BriaFibo2PatchFunctor
+  from ...v1.lowering import BriaFibo2PatchFunctor
 
   _relaxed_assert(pipe.transformer, BriaFibo2Transformer2DModel)
 
@@ -54,7 +54,7 @@ def bria_fibo2_adapter(pipe, **kwargs) -> BlockAdapter:
 @BlockAdapterRegister.register("BriaFibo")
 def bria_fibo_adapter(pipe, **kwargs) -> BlockAdapter:
   from diffusers import BriaFiboTransformer2DModel
-  from ...patch_functors import BriaFiboPatchFunctor
+  from ...v1.lowering import BriaFiboPatchFunctor
 
   _relaxed_assert(pipe.transformer, BriaFiboTransformer2DModel)
   return BlockAdapter(

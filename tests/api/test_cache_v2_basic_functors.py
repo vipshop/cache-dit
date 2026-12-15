@@ -22,7 +22,7 @@ import torch
 import cache_dit
 from cache_dit import DBCacheConfig
 from cache_dit.caching.block_adapters import BlockAdapterRegister
-from cache_dit.caching.patch_functors import PatchFunctor
+from cache_dit.caching.v1.lowering import PatchFunctor
 from cache_dit.envs import ENV
 
 # Absolute tolerance for a cache-hit pass: a few float32 ulp of reassociation only.

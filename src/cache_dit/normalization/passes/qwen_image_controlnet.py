@@ -13,7 +13,7 @@ from diffusers.utils import (
   scale_lora_layers,
   unscale_lora_layers,
 )
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
@@ -29,7 +29,7 @@ def _forward_slot(module):
   return "forward"
 
 
-class QwenImageControlNetPatchFunctor(PatchFunctor):
+class QwenImageControlNetCacheNormalizer(LegacyCacheNormalizer):
 
   def _apply(
     self,

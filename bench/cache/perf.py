@@ -112,7 +112,7 @@ def main():
         BlockAdapter,
         DBCacheConfig,
       )
-      from cache_dit.caching.patch_functors import FluxPatchFunctor
+      from cache_dit.caching.v1.lowering import FluxPatchFunctor
 
       if args.cache_config is None:
 

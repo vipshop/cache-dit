@@ -15,13 +15,13 @@ This follows the `BriaFiboPatchFunctor` pattern.
 import torch
 from typing import Optional
 
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
 
 
-class BriaFibo2PatchFunctor(PatchFunctor):
+class BriaFibo2CacheNormalizer(LegacyCacheNormalizer):
   """Distribute Fibo 2.0's per-injection-layer text bundles before the cached block loop."""
 
   def _apply(

@@ -110,8 +110,8 @@ downstreams depend on:
   unaffected. `auto` only means something together with a cache: passing only `parallelism_config` /
   `attention_backend` / `quantize_config` now raises `ValueError` where it previously just enabled
   those, while passing nothing at all still gets the default `DBCacheConfig`. `auto` also bypasses
-  the adapter registry on purpose, so a registered adapter's `patch_functor`, `dummy_blocks_names`
-  and block selection are not applied (a warning says so), and it can only be installed once per
+  the adapter registry on purpose, so a registered adapter's `patch_functor`, `dummy_blocks_names`,
+  `v2_normalization` / `v2_contract` and block selection are not applied (a warning says so), and it can only be installed once per
   pipeline -- call `disable_cache` before reconfiguring. `probe_fake=False` (real-tensor probe) and
   `stacks_policy` are accepted both as `enable_cache` keywords and as `--cache-config` keys;
   `include_blocks_names` / `exclude_blocks_names` are accepted as `enable_cache` keywords.

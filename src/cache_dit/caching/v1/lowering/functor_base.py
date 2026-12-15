@@ -1,10 +1,10 @@
 import torch
 from abc import abstractmethod
 
-from ...logger import init_logger
-from ...envs import ENV
-from ...utils import check_parallelized
-from ...utils import check_patched
+from ....envs import ENV
+from ....logger import init_logger
+from ....utils import check_parallelized
+from ....utils import check_patched
 
 logger = init_logger(__name__)
 
@@ -30,6 +30,10 @@ class PatchFunctor:
     :returns: The patched transformer, or the original module when patching is skipped.
     """
 
+    if getattr(transformer, "_cache_dit_normalization", None) is not None:
+      raise ValueError(
+        "cannot apply a legacy v1 PatchFunctor to a normalized model; use a fresh model because "
+        "disabled normalized surfaces are not reversible.")
     if check_patched(transformer):
       logger.warning("Transformer is already patched. Skipping patch functor. "
                      f"Transformer: {transformer.__class__.__name__}, "

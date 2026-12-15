@@ -112,7 +112,7 @@ these startup defaults per request.
 |---|---|---|
 | `Fn` / `Fn_compute_blocks` | 1 | First N blocks always computed |
 | `Bn` / `Bn_compute_blocks` | 0 | Last N blocks always computed |
-| `mode` | None (v1) | `v1` / `stacks`, or per-block `v2` / `block` without applying a PatchFunctor |
+| `mode` | None (v1) | `v1` / `stacks`, or per-block `v2` / `block`; v2 keeps the stock loop and skips the v1 lowering pass |
 | `rdt` / `residual_diff_threshold` | 0.12 | Cache reuse threshold |
 | `ws` / `max_warmup_steps` | 8 | Steps always computed at the start |
 | `wi` / `warmup_interval` | 1 | Warmup interval |

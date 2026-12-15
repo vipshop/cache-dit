@@ -82,7 +82,7 @@ STOP — Does this task either
         (a) Decide the ownership model (vendor into `src/cache_dit/models/pipelines/` vs. depend on
             the third-party package), then keep every dispatch contract it lists.
         (b) Follow the migration runbook in that file (§3): audit the diffusers-detection flips
-            (`check_forward_pattern`, `_relaxed_assert`, leftover `PatchFunctor` silently skipped),
+            (`check_forward_pattern`, `_relaxed_assert`, leftover v1 lowering pass silently skipped),
             keep class / attribute / state-dict names, fold the patches into the owned code and
             delete them.
         Both: vendored `DiffusionPipeline` / `ModelMixin`, diffusers VAE and transformers text
@@ -116,7 +116,7 @@ STOP — Is the model audio-only (TTS / text-to-audio: the pipeline returns a wa
 > gates in `./references/testing.md` §7.6 — it needs neither model source paths nor an approved plan.
 
 - **⚠️ MANDATORY: Local model path and code info.** If the user has not explicitly provided (a) the local model path and (b) the pipeline/transformer class names with source file paths (diffusers or third-party), you **MUST** ask the user to specify them via ``vscode_askQuestions`` before any code changes.  Do NOT search the codebase or assume default paths — the user knows their setup best.
-- **⚠️ MANDATORY: `./references/custom_models.md` for BOTH ownership cases.** Read it **before** writing the plan whenever either holds: **(a)** the model is **not part of the diffusers library** (own `pipeline_<model>.py` / transformer code, a `model_index.json` module diffusers cannot import, or code from a third-party package); **(b)** the task **moves a diffusers model's source into cache-dit** (owning the model instead of patching it — the required path when an optimization touches attention/kernel math or the block loop itself, where no hook point is left). Follow its ownership decision (vendor / absorb / depend), its contract checklist and, for (b), its migration runbook: the diffusers-detection branches flip once `__module__` is `cache_dit.*` — `check_forward_pattern` defaults to False, `_relaxed_assert` stops checking, and a leftover `PatchFunctor` is **silently skipped** — while class, block-attribute and state-dict names must stay unchanged. Reference integrations: MOSS-Image (vendored, case a); Boogu-Image (third-party package, case a, adapter only). No case-(b) precedent exists yet — treat its runbook as authoritative.
+- **⚠️ MANDATORY: `./references/custom_models.md` for BOTH ownership cases.** Read it **before** writing the plan whenever either holds: **(a)** the model is **not part of the diffusers library** (own `pipeline_<model>.py` / transformer code, a `model_index.json` module diffusers cannot import, or code from a third-party package); **(b)** the task **moves a diffusers model's source into cache-dit** (owning the model instead of patching it — the required path when an optimization touches attention/kernel math or the block loop itself, where no hook point is left). Follow its ownership decision (vendor / absorb / depend), its contract checklist and, for (b), its migration runbook: the diffusers-detection branches flip once `__module__` is `cache_dit.*` — `check_forward_pattern` defaults to False, `_relaxed_assert` stops checking, and a leftover v1 lowering pass is **silently skipped** — while class, block-attribute and state-dict names must stay unchanged. Reference integrations: MOSS-Image (vendored, case a); Boogu-Image (third-party package, case a, adapter only). No case-(b) precedent exists yet — treat its runbook as authoritative.
 - **⚠️ MANDATORY: Plan before code.** Before writing ANY implementation code, you **MUST**: (1) thoroughly analyze the model's pipeline and transformer source code, (2) create a detailed integration plan following this skill's workflow and read the relevant references (Cache → CP → TP → TE-P → VAE-P → CLI → Testing), (3) present the plan to the user for review and approval.  **Do NOT start implementing until the user explicitly approves the plan.**  This prevents wasted effort from incorrect assumptions about the model architecture.
 - ALWAYS set up local model paths via environment variables BEFORE testing — downloading from HuggingFace Hub is extremely slow. Download flows (ModelScope first, HF fallback): [`./references/model_download.md`](./references/model_download.md).
 - ALWAYS compute BOTH PSNR and SSIM when verifying correctness — PSNR alone cannot detect image corruption (garbled output). For **audio** models the equivalent pair is a spectrogram metric (`mel_psnr` / `mel_ssim` via `cache_dit.metrics`) plus `si_sdr` on the waveform, and the gate must be calibrated against a **same-configuration rerun** (a diffusion TTS run is chaotic; measured floor: mel PSNR ≈ 21 dB / SSIM ≈ 0.75 / SI-SDR ≈ −5 dB). See [`./references/audio.md`](./references/audio.md) §6.
@@ -149,7 +149,7 @@ flowchart TD
         PL --> C1["Cache: BlockAdapter + ForwardPattern - cache.md"]
         C1 -->|"Parallel: CLI"| CLI["Register generate CLI + env mapping - cli.md"]
     C1 --> CQ{"Block loop: keyword/positional mismatch, or extra ops in loop body?"}
-    CQ -->|Yes| CF["Write a PatchFunctor - cache.md"]
+    CQ -->|Yes| CF["Add Normalize Pass / v1 lowering - cache.md"]
     CQ -->|No| CA["Pick ForwardPattern, build BlockAdapter - cache.md"]
     CF --> CA
     CA --> TST1["TEST: baseline + cache. PSNR > 30, SSIM > 0.90"]
@@ -240,8 +240,8 @@ flowchart TD
 | Audio: a "bad" SI-SDR next to audio that sounds fine (which metric decides) | `./references/audio.md` §6 — SI-SDR vs SNR vs mel PSNR/SSIM, the chaos noise floor, and the gate table |
 | Audio: `cache_dit.generate` runs but saves nothing (pure-audio output dropped) | `./references/audio.md` §4.3 — `TaskType.T2A` + `_save_audio` + `parse_audio_output` |
 | Choosing the block I/O pattern | `./references/cache.md` and the ForwardPattern table below |
-| Block loop calls blocks with keyword args, or has extra ops inside the loop | `./references/cache.md` PatchFunctor pitfalls |
-| More complex structural patch (per-block forward, block-id injection, block-list merge) | `./references/cache.md` advanced PatchFunctor cases |
+| Block loop calls blocks with keyword args, or has extra ops inside the loop | `./references/cache.md` Normalize Pass / v1 lowering pitfalls |
+| More complex structural patch (per-block forward, block-id injection, block-list merge) | `./references/cache.md` advanced Normalize Pass cases |
 | **The model is NOT in the diffusers library** (own `pipeline_<model>.py`, `trust_remote_code`, or a third-party package owns the code) | **`./references/custom_models.md`** — vendor-vs-depend decision, vendored-code contracts, `from_pretrained` contract, block-level skip state, CP identity markers, TP fused FFN, CPU tests |
 | **Moving a diffusers model's source into cache-dit** (own the model instead of patching it, for custom-kernel / deep optimization) | **`./references/custom_models.md` §3** — diffusers-detection flips, scope (what not to move), name/state-dict compatibility, fold-and-delete the patches, drift control, stricter verification |
 | **Second-pass optimization of a diffusers model without vendoring** (`_<Model>Pipeline` subclass + fused ops, e.g. `_QwenImage21`) | **`./references/custom_models.md` §15** (entry-point decision in §1.3) — `from_pretrained` class swap, `_NAME` registry checklist, seam choice (module-level QKV helper vs processor subclass under CP), fast-math numerical contract, fold-per-sample-constants rule, compile traps, validation protocol, measured expectations |
@@ -273,7 +273,7 @@ These are the traps that pass without crashing but produce wrong images. Each is
 1. **Skipping SSIM.** PSNR alone cannot detect garbled output — a garbled image can still score PSNR > 25 dB. Always compute both. → `./references/testing.md` correctness verification
 2. **CP + `attention_mask` misalignment.** Ulysses all-to-all reorders the sequence; a position-indexed mask no longer lines up → localized **top-left corruption**, PSNR stuck ~28–30. → `./references/cp.md` attention mask reorder
 3. **Missing `shard_div_attr` in TP.** The attention processor reshapes with a stale head count → garbled output (the #1 TP bug). → `./references/tp.md` shard_div_attr
-4. **PatchFunctor drops loop-body ops.** Extra operations inside the block loop are silently skipped after the cache wrapper takes over → stale `temb` / modulation. → `./references/cache.md` PatchFunctor Pitfall B
+4. **Legacy v1 lowering pass drops loop-body ops.** Extra operations inside the block loop are silently skipped after the v1 cache wrapper takes over → stale `temb` / modulation. → `./references/cache.md` Normalize Pass Pitfall B
 5. **GQA attention TP via `Replicate` is *correct* but often *slower* than a single GPU** (all-gather on Q dominates). Benchmark against FFN-only TP before shipping. → `./references/tp.md` GQA strategy
 6. **DTensor-unsafe fused kernels** (flash_attn SwiGLU, triton RMSNorm) crash with illegal-memory-access under TP → patch them to PyTorch ops first. → `./references/tp.md` DTensor-unsafe ops
 7. **Choosing pure patch-based CP when hybrid (hook + method patch) suffices.** If the ONLY obstacle is a method like `get_rotary_pos_embed` or `pos_embed` that returns a sequence-length-dependent tensor not reachable by hooks, patch that ONE method — do NOT patch the entire `forward()`. Pure patch-based CP is a maintenance burden that should never be green-lit without proving hybrid is truly impossible. → `./references/cp.md` implementation approaches and hybrid CP
@@ -307,11 +307,15 @@ Phase 1 — Cache (BlockAdapter)
           `./references/cache.md` §1.1a for its limits (needs a `hidden_states` parameter, one
           transformer per pipeline, experimental). Useful to confirm cache works before writing
           the real adapter; a production model still needs 1.1–1.3.
+        - Cache v1 rejects loop-body extra ops in the probe (verified by v1-only invariants/AST);
+          cache v2 dispatches per block and preserves the stock loop, so `mode=v2` accepts them.
+          An eager probe targeting v2 must pass `cache_mode="v2"`; deferred probes receive the
+          mode from `enable_cache`.
 - [ ] 1.1 Write BlockAdapter function in the model-series module under `caching/block_adapters/model_adapters/`
         - register name, _relaxed_assert, blocks, forward_pattern, check_forward_pattern=True
-- [ ] 1.2 Evaluate PatchFunctor need
+- [ ] 1.2 Evaluate Normalize Pass need (legacy v1 lowering; most v2 models need none)
         - Check: keyword args in block call? extra ops in loop body?
-        - If needed: write PatchFunctor in patch_functors/ → wire in BlockAdapter
+        - If needed: register Normalize Pass in normalization/passes/ and wire the legacy v1 lowering / v2 recipe as appropriate
 - [ ] 1.3 Register: `from . import <series>` in model_adapters/__init__.py (order matters, see its header); optional `_safe_import` in block_adapters/__init__.py
 - [ ] 1.4 Install editable cache-dit using `./references/install.md`
 - [ ] 1.5 BASELINE TEST: python3 -m cache_dit.generate <model> --save-path .tmp/<task>/base.png
@@ -450,7 +454,7 @@ All of this is described by a single `BlockAdapter` dataclass instance.
 3. Check the return statement: does it return one tensor or two? In what order? This determines `Return_H_Only` / `Return_H_First`.
 4. Match against the table above. If none fits exactly, open an issue.
 
-> Detailed BlockAdapter parameters, implementation templates, registration, third-party model guidance, and PatchFunctor cases live in [`./references/cache.md`](./references/cache.md).
+> Detailed BlockAdapter parameters, implementation templates, registration, third-party model guidance, and Normalize Pass cases live in [`./references/cache.md`](./references/cache.md).
 
 ## 2. Context Parallelism (CP)
 
@@ -656,7 +660,7 @@ Read these only when the current phase needs them:
 | Custom / owned model | [`./references/custom_models.md`](./references/custom_models.md) | **Three entry points**: (a) the model is **not in the diffusers library** — vendor-vs-depend decision, dispatch contracts, `from_pretrained` contract, block-level skip/branch state, CP identity markers, TP fused-FFN rearrangement, CLI, CPU tests; (b) **absorbing a diffusers model into cache-dit** — migration runbook, diffusers-detection flips, name/state-dict compatibility, fold-and-delete patches, drift control; (c) **second-pass optimization of a diffusers model in place** (`_<Model>Pipeline` + fused ops, §15) — class swap, `_NAME` registries, seam selection, fast-math numerics, constant folding, compile traps, acceptance protocol. **Mandatory before the Cache chapter.** |
 | Modular pipeline | [`./references/modular_pipeline.md`](./references/modular_pipeline.md) | The model ships only as a diffusers `ModularPipeline` (FLUX.3): core plumbing, which block list to cache, CLI template, CP/TP status, verification checklist. |
 | Audio-only model | [`./references/audio.md`](./references/audio.md) | Integrating a TTS / text-to-audio DiT (LongCat-AudioDiT is the worked case): how audio differs from image/video, checkpoint layout for waveform-latent TTS, the Pattern_3 adapter, the T2A CLI writer, the three CP obstacles, the TP sharding pair, the VAE-P N/A rule, and the audio metrics (`si_sdr` / `snr` / `mel_psnr` / `mel_ssim`) with their measured noise floor. |
-| Cache | [`./references/cache.md`](./references/cache.md) | Implementing `BlockAdapter`, selecting `ForwardPattern`, handling third-party models, or writing `PatchFunctor`. |
+| Cache | [`./references/cache.md`](./references/cache.md) | Implementing `BlockAdapter`, selecting `ForwardPattern`, handling third-party models, or adding a Normalize Pass (v1 lowering / normalized-v2 recipe). |
 | Attention | [`./references/attention.md`](./references/attention.md) | Writing a model-specific attention processor, selecting a backend, using `_dispatch_attention_fn`, or implementing CP attention without duplicate communication. |
 | CP | [`./references/cp.md`](./references/cp.md) | Implementing hook-based or hybrid CP, UAA, attention processor patches, or mask permutation fixes. |
 | TP | [`./references/tp.md`](./references/tp.md) | Implementing TP planners, `shard_div_attr`, GQA handling, fused QKV, `Replicate()`, or DTensor-unsafe op patches. |

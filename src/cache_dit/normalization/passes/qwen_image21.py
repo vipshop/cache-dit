@@ -14,7 +14,10 @@ from diffusers.models.transformers.transformer_qwenimage21 import (
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.utils.peft_utils import apply_lora_scale
 
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
+from ..base import PassCapabilities
+from ..contracts import ModelTargetSpec, QWEN_IMAGE21_CACHE_PASS
+from ..registry import register_normalization_pass
 from ...logger import init_logger
 
 logger = init_logger(__name__)
@@ -51,9 +54,11 @@ def _cp_comm(transformer: QwenImage21Transformer2DModel):
   if comm is None or getattr(transformer, "_qwenimage21_cp_comm_config", None) is not cp_config:
     # The communicator binds to one process group: rebuilding the parallelism config must
     # rebuild it too, otherwise the shard size and the group disagree.
-    from ...distributed.communicate.primitives import _All2AllComm
-
-    comm = _All2AllComm(cp_config)
+    factory = getattr(transformer, "_qwenimage21_cp_comm_factory", None)
+    if factory is None:
+      raise RuntimeError(
+        "Qwen-Image 2.1 CP requires a communicator factory injected by the parallel planner.")
+    comm = factory(cp_config)
     transformer._qwenimage21_cp_comm = comm
     transformer._qwenimage21_cp_comm_config = cp_config
     logger.info(f"Qwen-Image 2.1 context parallelism: cp_size={cp_config.ulysses_degree}, "
@@ -92,7 +97,7 @@ def _cp_gather(x: torch.Tensor, seq_len: int, comm) -> torch.Tensor:
   return comm.all_gather_tensor_dim(x, dim=1)[:, :seq_len]
 
 
-class QwenImage21PatchFunctor(PatchFunctor):
+class QwenImage21CacheNormalizer(LegacyCacheNormalizer):
   """Make Qwen-Image 2.1 compatible with cache-dit's cached blocks.
 
   The model keeps a prefix (text and condition-image) KV cache that is indexed by the
@@ -135,7 +140,8 @@ class QwenImage21PatchFunctor(PatchFunctor):
       # and silently reuse layer 0 for every block.
       transformer._old_forward = transformer.forward
 
-    transformer._is_patched = True
+    if getattr(self, "_legacy_context", True):
+      transformer._is_patched = True
     return transformer
 
 
@@ -364,3 +370,40 @@ def __patch_transformer_forward__(
     return (output, )
 
   return Transformer2DModelOutput(sample=output)
+
+
+_QWEN21_TARGET = ModelTargetSpec(
+  source_package="diffusers",
+  module_path="diffusers.models.transformers.transformer_qwenimage21",
+  qualified_class="QwenImage21Transformer2DModel",
+  surface_fingerprint="c1acdaf35ef36140e3321351275f531463844e6a53c89f31f0030ffea0484b32",
+)
+QwenImage21CacheNormalizer.target = _QWEN21_TARGET
+QwenImage21CacheNormalizer.name = "qwen_image21.cache"
+QwenImage21CacheNormalizer.version = 1
+QwenImage21CacheNormalizer.capabilities = PassCapabilities(
+  modes=frozenset({"v1-lowering", "v2-normalized"}),
+  uses=frozenset({"cache"}),
+  topology="preserve",
+  reversible=False,
+  state_dict_policy="unchanged",
+)
+register_normalization_pass(QwenImage21CacheNormalizer)
+
+
+class QwenImage21CPNormalizer(QwenImage21CacheNormalizer):
+  """Normalize Qwen-Image 2.1 for context-parallel execution on normalized-v2."""
+
+  name = "qwen_image21.cp"
+  version = 1
+  capabilities = PassCapabilities(
+    modes=frozenset({"v2-normalized", "parallel"}),
+    uses=frozenset({"cp"}),
+    topology="preserve",
+    reversible=False,
+    requires=(QWEN_IMAGE21_CACHE_PASS, ),
+    state_dict_policy="unchanged",
+  )
+
+
+register_normalization_pass(QwenImage21CPNormalizer)

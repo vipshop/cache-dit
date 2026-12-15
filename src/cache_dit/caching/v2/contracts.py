@@ -6,6 +6,7 @@ from typing import Any, Callable, Optional
 
 import torch
 
+from ...normalization.contracts import NormalizedModelContract
 from ..forward_pattern import ForwardPattern
 
 
@@ -36,6 +37,7 @@ class V2Contract:
   :param refresh_on_mode_transition: Refresh before a cacheable read following a forced pass.
   :param refresh_kv_modes: Read modes that trigger the transition refresh; defaults to ``inject``.
   :param reject_parallel: Whether the model has a custom parallel planner that v2 does not implement.
+  :param normalized_surface: Optional normalized model surface contract consumed instead of stock fields.
   """
 
   hidden_name: str = "hidden_states"
@@ -56,6 +58,8 @@ class V2Contract:
   refresh_on_mode_transition: bool = False
   refresh_kv_modes: Optional[frozenset[str]] = None
   reject_parallel: bool = False
+  normalized_surface: NormalizedModelContract = dataclasses.field(
+    default_factory=NormalizedModelContract)
 
 
 @dataclasses.dataclass
@@ -80,35 +84,75 @@ class BlockContract:
   def __init__(self, pattern: ForwardPattern, spec: Optional[V2Contract] = None):
     self.pattern = pattern
     self.spec = spec or V2Contract()
+    normalized = getattr(self.spec, "normalized_surface", None)
+    self.surface = (normalized
+                    if normalized is not None and normalized.surface_id != "stock" else None)
+
+  @property
+  def hidden_name(self) -> str:
+    return self.surface.hidden_name if self.surface is not None else self.spec.hidden_name
+
+  @property
+  def encoder_name(self) -> Optional[str]:
+    return self.surface.encoder_name if self.surface is not None else self.spec.encoder_name
+
+  @property
+  def hidden_output_index(self) -> Optional[int]:
+    return (self.surface.hidden_output_index
+            if self.surface is not None else self.spec.hidden_output_index)
+
+  @property
+  def readonly_names(self) -> frozenset[str]:
+    return self.surface.readonly_names if self.surface is not None else self.spec.readonly_names
+
+  @property
+  def allow_conditional_skips(self) -> bool:
+    return (self.surface.allow_conditional_skips
+            if self.surface is not None else self.spec.allow_conditional_skips)
+
+  @property
+  def allowed_kv_modes(self) -> Optional[frozenset[Optional[str]]]:
+    return (self.surface.allowed_kv_modes
+            if self.surface is not None else self.spec.allowed_kv_modes)
+
+  @property
+  def kv_mode_input(self) -> Optional[str]:
+    return self.surface.kv_mode_input if self.surface is not None else self.spec.kv_mode_input
+
+  @property
+  def kv_mode_attribute(self) -> str:
+    return (self.surface.kv_mode_attribute
+            if self.surface is not None else self.spec.kv_mode_attribute)
 
   def bind(self, call: BlockCall, args, kwargs) -> tuple[Any, Any]:
     """Bind the hidden and optional encoder streams from one block invocation."""
     bound = call.signature.bind_partial(*args, **kwargs)
-    hidden = bound.arguments.get(self.spec.hidden_name)
+    hidden = bound.arguments.get(self.hidden_name)
     if hidden is None:
       raise ValueError(f"v2 block {call.index} did not receive required "
-                       f"'{self.spec.hidden_name}'.")
+                       f"'{self.hidden_name}'.")
     encoder = None
-    if not self.pattern.Forward_H_only and self.spec.encoder_name is not None:
-      encoder = bound.arguments.get(self.spec.encoder_name)
+    if not self.pattern.Forward_H_only and self.encoder_name is not None:
+      encoder = bound.arguments.get(self.encoder_name)
     return hidden, encoder
 
   def replace(self, call: BlockCall, args, kwargs, hidden, encoder):
     """Replace cached streams in an invocation that must still execute its block."""
     bound = call.signature.bind_partial(*args, **kwargs)
-    bound.arguments[self.spec.hidden_name] = hidden
-    if (not self.pattern.Forward_H_only and self.spec.encoder_name is not None
-        and self.spec.encoder_name in call.signature.parameters):
-      bound.arguments[self.spec.encoder_name] = encoder
+    bound.arguments[self.hidden_name] = hidden
+    if (not self.pattern.Forward_H_only and self.encoder_name is not None
+        and self.encoder_name in call.signature.parameters):
+      bound.arguments[self.encoder_name] = encoder
     return bound.args, bound.kwargs
 
   def validate_readonly(self, call: BlockCall, args, kwargs, cursor) -> None:
     """Check that auxiliary read-only streams are not rebuilt between block calls."""
-    if not self.spec.readonly_names:
+    readonly_names = self.readonly_names
+    if not readonly_names:
       return
     bound = call.signature.bind_partial(*args, **kwargs)
     identities = cursor.metadata.setdefault("readonly_stream_ids", {})
-    for name in self.spec.readonly_names:
+    for name in readonly_names:
       value = bound.arguments.get(name)
       marker = None if value is None else id(value)
       if call.index == 0:
@@ -137,8 +181,8 @@ class BlockContract:
         return output, encoder_input
       if not isinstance(output, (tuple, list)) or len(output) != 2:
         raise ValueError(f"v2 expected two block outputs for {self.pattern}, got {type(output)}.")
-      hidden_index = (self.spec.hidden_output_index if self.spec.hidden_output_index is not None
-                      else (0 if self.pattern.Return_H_First else 1))
+      hidden_index = (self.hidden_output_index if self.hidden_output_index is not None else
+                      (0 if self.pattern.Return_H_First else 1))
       if hidden_index not in (0, 1):
         raise ValueError(f"v2 hidden_output_index must be 0 or 1, got {hidden_index}.")
       self._record_output(call, output, "tuple2", hidden_index)
@@ -155,8 +199,8 @@ class BlockContract:
     if len(output) != 2:
       raise ValueError(f"v2 expected at most two outputs for {self.pattern}, got {len(output)}.")
     if isinstance(output[1], torch.Tensor):
-      hidden_index = (self.spec.hidden_output_index if self.spec.hidden_output_index is not None
-                      else (0 if self.pattern.Return_H_First else 1))
+      hidden_index = (self.hidden_output_index if self.hidden_output_index is not None else
+                      (0 if self.pattern.Return_H_First else 1))
       self._record_output(call, output, "tuple2", hidden_index)
       return output[hidden_index], output[1 - hidden_index]
     if isinstance(output[0], torch.Tensor):

@@ -36,7 +36,7 @@ import torch
 import cache_dit
 from cache_dit import DBCacheConfig, ForwardPattern
 from cache_dit.caching.block_adapters import BlockAdapterRegister
-from cache_dit.caching.patch_functors.functor_base import PatchFunctor
+from cache_dit.caching.v1.lowering import PatchFunctor
 from diffusers import (
   ErnieImageTransformer2DModel,
   GlmImageTransformer2DModel,

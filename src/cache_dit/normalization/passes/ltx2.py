@@ -15,13 +15,13 @@ from diffusers.utils import (
   scale_lora_layers,
   unscale_lora_layers,
 )
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
 
 
-class LTX2PatchFunctor(PatchFunctor):
+class LTX2CacheNormalizer(LegacyCacheNormalizer):
 
   def _apply(
     self,

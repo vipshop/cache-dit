@@ -82,7 +82,7 @@
   \node[badge] at (10.86,8.05) {REWRITES THE MODEL};
 
   \node[codebox, text width=2.05cm] (v1forward) at (1.52,6.92) {\texttt{transformer}\\\texttt{.forward}};
-  \node[patch, text width=2.25cm] (v1functor) at (4.58,6.92) {PatchFunctor\\rewrites loop};
+  \node[patch, text width=2.25cm] (v1functor) at (4.58,6.92) {Normalize Pass\\v1 lowering};
   \node[cache, text width=2.75cm] (v1wrapper) at (8.44,6.92) {CachedBlocks\\wrapper};
 
   \draw[flow] (v1forward) -- (v1functor);
@@ -109,7 +109,7 @@
   \node[phasetag] at (8.955,3.335) {Bn compute};
 
   \node[note, draw=gold, fill=goldfill, line width=0.55pt, text width=9.45cm]
-    at (5.70,1.92) {\textbf{Loop semantics move into the patch.} Per-index arguments, KV lookup, conditional branches and block-side effects must be absorbed by the functor or cached wrapper.};
+    at (5.70,1.92) {\textbf{Loop semantics move into the v1 lowering pass.} Per-index arguments, KV lookup, conditional branches and block-side effects must be absorbed by the pass or cached wrapper.};
   \node[footer] at (5.70,0.88) {Block signatures and \texttt{transformer.forward} are rewritten before caching.};
 
   % V2 panel.
@@ -148,7 +148,7 @@
 
   \node[note, draw=teal, fill=tealfill, line width=0.55pt, text width=9.65cm]
     at (17.15,1.92) {\textbf{The loop remains the source of truth.} Per-index KV, conditional branches and module layout stay in stock code; \texttt{V2Contract} declares only stream names, output order and special-pass safety.};
-  \node[footer] at (17.15,0.88) {No PatchFunctor, no loop rewrite and no silent fallback from v2 to v1.};
+  \node[footer] at (17.15,0.88) {No v1 lowering pass, no loop rewrite and no silent fallback from v2 to v1.};
 
 \end{tikzpicture}
 \end{document}

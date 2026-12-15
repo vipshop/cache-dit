@@ -18,7 +18,7 @@ import torch
 import cache_dit
 from cache_dit import DBCacheConfig
 from cache_dit.caching.forward_pattern import ForwardPattern
-from cache_dit.caching.patch_functors import WanAnimate2PatchFunctor
+from cache_dit.caching.v1.lowering import WanAnimate2PatchFunctor
 
 diffusers = pytest.importorskip("diffusers")
 
