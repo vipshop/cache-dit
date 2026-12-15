@@ -37,9 +37,13 @@ from .fp8 import fp8_quantize
 from .fp8 import fp8_quantize_gemm
 from .fp8 import fp8_quantize_swiglu
 from .overlap import fp8_overlap_plans
+from .overlap import overlap_bf16_allgather_gemm
 from .overlap import overlap_bf16_gemm_allreduce
+from .overlap import overlap_bf16_gemm_reducescatter
+from .overlap import overlap_fp8_allgather_gemm
 from .overlap import overlap_fp8_gemm_allreduce
 from .overlap import overlap_fp8_scaled_gemm_allreduce
+from .overlap import overlap_fp8_scaled_gemm_reducescatter
 from .overlap import overlap_svdq_w8a8_gemm_allreduce
 from .models import boogu_fused_qk_norm_rope
 from .models import boogu_gated_rms_norm
@@ -72,9 +76,13 @@ from .svdquant import svdq_quantize_w6a6
 
 __all__ = [
   "fp8_overlap_plans",
+  "overlap_bf16_allgather_gemm",
   "overlap_bf16_gemm_allreduce",
+  "overlap_bf16_gemm_reducescatter",
+  "overlap_fp8_allgather_gemm",
   "overlap_fp8_gemm_allreduce",
   "overlap_fp8_scaled_gemm_allreduce",
+  "overlap_fp8_scaled_gemm_reducescatter",
   "overlap_svdq_w8a8_gemm_allreduce",
   "ulysses_fN_o_permute_quant",
   "ulysses_fN_o_permute_dequant",
