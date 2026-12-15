@@ -98,6 +98,7 @@ GitHub 会在每个 step 开头把 workflow 里定义的 `env:` 打印进日志�
 - **bot 不发布 `APPROVE`**：批准 event 由 maintainer 本人决定。所有发布的 review 正文第一行固定为 `🤖[cache-dit-bot]:`，空一行后写正文；结论是通过时 bot 发 `COMMENT`，header 后的第一条内容行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`；结构化输出只有 `COMMENT` / `REQUEST_CHANGES` 两种值，出现其它值按失败处理。
 - `REQUEST_CHANGES` 由 bot 发出后作者无法自行 dismiss，会长期卡住 merge gate；非阻塞结论一律用 `COMMENT`。
 - PR head 只在 `$REVIEW_WS` 内 checkout 与执行；带 token 的 checkout 目录只放默认分支的可信脚本。
+- **token 不放进 workflow 的 `env:`**：GitHub 会把每个 run step 的 `env:` 逐行打印进日志（值掩码为 `***`，但会出现 `GH_TOKEN` 一行）。两个 checkout 步骤改用 `persist-credentials: true` + `token: ${{ secrets.PR_REVIEW_TOKEN || github.token }}` 持久化凭证；脚本在 `GH_TOKEN` 为空时从本地 git config 的 `http.https://github.com/.extraheader` 解码，只在进程内 export 给 `gh`/codebuddy，checkout 的 post step 在 job 结束时移除凭证。
 - 失败与未完成状态用 issue comment（带 `<!-- pr-review-bot: incomplete -->` 标记）通知，不会被误判成「已审」。
 - 审查日志与产物留在 runner 的 `$REVIEW_WS/.review/pr-<n>/`；收尾时把 `job-status.md` 与 `agent-summary.md` 打进 job 日志（可折叠分组），不再依赖 `upload-artifact`——runner 下载该 action 要直连 `codeload.github.com`，100 秒就超时。
 - **临时资产会自动回收**，避免容器膨胀：job 收尾（含失败）删除该 PR 的 `head/`、`base/`、`outputs/` 与 `cache-dit-pr-<n>` env；每次开跑前回收超过 3 天的旧 PR 目录与 `cache-dit-pr-*` env；可用磁盘低于 40G 时清空所有 review 目录与 base clone（下次从 mirror 秒级重建）。日志与 review body 默认保留，但受上述 3 天和低磁盘回收约束。

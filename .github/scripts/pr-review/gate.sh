@@ -7,7 +7,6 @@ set -euo pipefail
 : "${EVENT_PATH:?EVENT_PATH is required}"
 : "${EVENT_NAME:?EVENT_NAME is required}"
 : "${REPOSITORY:?REPOSITORY is required}"
-: "${GH_TOKEN:?GH_TOKEN is required}"
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 : "${GITHUB_SERVER_URL:=https://github.com}"
 : "${GITHUB_RUN_ID:=local}"
@@ -44,6 +43,31 @@ trim() {
 jqr() {
   jq -r "$1" "$EVENT_PATH"
 }
+
+resolve_gh_token() {
+  local repo_root="$1"
+  if [ -n "${GH_TOKEN:-}" ]; then
+    export GH_TOKEN
+    return 0
+  fi
+  local header="" cred=""
+  header="$(git -C "$repo_root" config --local --get-all 'http.https://github.com/.extraheader' 2> /dev/null | head -1 || true)"
+  case "$header" in
+    AUTHORIZATION:\ basic\ *)
+      cred="$(printf '%s' "${header##* }" | base64 -d 2> /dev/null || true)"
+      case "$cred" in
+        *:*) GH_TOKEN="${cred#*:}" ;;
+      esac
+      ;;
+  esac
+  if [ -z "${GH_TOKEN:-}" ]; then
+    echo "error: no GitHub token: set GH_TOKEN or keep the checkout credentials persisted" >&2
+    exit 1
+  fi
+  export GH_TOKEN
+}
+
+resolve_gh_token "${GITHUB_WORKSPACE:-$(pwd)}"
 
 # --- resolve PR number and comment metadata -----------------------------------
 

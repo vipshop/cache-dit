@@ -31,7 +31,8 @@ jobs:
       - name: Checkout trusted gate script
         uses: actions/checkout@v5
         with:
-          persist-credentials: false
+          persist-credentials: true
+          token: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           fetch-depth: 1
           filter: blob:none
           sparse-checkout: |
@@ -40,7 +41,6 @@ jobs:
       - name: Parse, authorize, dedupe
         id: gate
         env:
-          GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           EVENT_NAME: ${{ github.event_name }}
           EVENT_PATH: ${{ github.event_path }}
           REPOSITORY: ${{ github.repository }}
@@ -61,7 +61,8 @@ jobs:
       - name: Checkout trusted review scripts
         uses: actions/checkout@v5
         with:
-          persist-credentials: false
+          persist-credentials: true
+          token: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           fetch-depth: 1
           filter: blob:none
           sparse-checkout: |
@@ -70,14 +71,12 @@ jobs:
 
       - name: Preflight
         env:
-          GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           REPOSITORY: ${{ github.repository }}
           PR: ${{ needs.gate.outputs.pr }}
         run: bash .github/scripts/pr-review/run-review.sh --preflight
 
       - name: Run review
         env:
-          GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           REPOSITORY: ${{ github.repository }}
           PR: ${{ needs.gate.outputs.pr }}
           HEAD_SHA: ${{ needs.gate.outputs.sha }}
@@ -89,7 +88,6 @@ jobs:
       - name: Finalize
         if: always()
         env:
-          GH_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
           REPOSITORY: ${{ github.repository }}
           PR: ${{ needs.gate.outputs.pr }}
           HEAD_SHA: ${{ needs.gate.outputs.sha }}
