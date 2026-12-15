@@ -393,6 +393,11 @@ CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate /path/to/FLUX.1-dev --tas
 即使 `x` 是主流也会在发现栈时被拒绝，需改用手写 `BlockAdapter`。它不是全部注册 adapter 的通用替代：
 手写 `PatchFunctor` 承担逐层状态、额外流或 control hints 等模型语义时，以及多 denoiser 场景，仍必须
 使用注册/手写 adapter；`stacks_policy` 只能选择已发现的栈，无法补回这些语义。
+`auto=True` 还会绕过 registry，因而丢掉已注册 adapter 的 `v2_normalization` / `v2_contract`
+（例如 Qwen-Image 2.1 normalized v2 recipe）与并行 planner 契约；需要这些字段时请显式使用注册 adapter
+（不传 `auto`，或 `BlockAdapterRegister.get_adapter(pipe)`）。cache v1 下 auto 探针会拒绝循环体内额外操作，
+`mode=v2` 逐 block 调度保留原循环，因此这类模型在 v2 下可通过 auto 缓存（eager probe 需显式 `cache_mode="v2"`，
+延迟探针由 `enable_cache` 传入模式）。
 
 ## 7. 三个 CLI 的通用交互与常见错误
 

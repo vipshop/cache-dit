@@ -15,13 +15,13 @@ from diffusers.models.transformers.transformer_bria_fibo import (
   Transformer2DModelOutput,
 )
 
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
 
 
-class BriaFiboPatchFunctor(PatchFunctor):
+class BriaFiboCacheNormalizer(LegacyCacheNormalizer):
 
   def _apply(
     self,

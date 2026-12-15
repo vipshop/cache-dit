@@ -95,9 +95,9 @@ def _config(mode, bn=0, max_cached_steps=-1):
   )
 
 
-def _inputs(pattern):
-  hidden = torch.linspace(-1.0, 1.0, 24, dtype=torch.float32).reshape(1, 6, 4)
-  encoder = torch.linspace(0.5, 1.5, 24, dtype=torch.float32).reshape(1, 6, 4)
+def _inputs(pattern, scale=1.0):
+  hidden = torch.linspace(-1.0, 1.0, 24, dtype=torch.float32).reshape(1, 6, 4) * scale
+  encoder = torch.linspace(0.5, 1.5, 24, dtype=torch.float32).reshape(1, 6, 4) * scale
   if pattern in (ForwardPattern.Pattern_0, ForwardPattern.Pattern_1, ForwardPattern.Pattern_2):
     return {"hidden_states": hidden, "encoder_hidden_states": encoder}
   return {"hidden_states": hidden}
@@ -110,6 +110,110 @@ def _coordinator(transformer):
 def _cached_steps(transformer):
   context = transformer._context_manager.get_context(transformer._context_names[0])
   return list(context.get_cached_steps())
+
+
+_COMPILE_FACTOR = 10.0
+
+
+def _compile_probe_output(pattern, hidden_states, encoder_hidden_states, factor):
+  hidden = (hidden_states * 0.9 + 0.01) * factor
+  if pattern in (ForwardPattern.Pattern_0, ForwardPattern.Pattern_1, ForwardPattern.Pattern_2):
+    hidden = hidden + encoder_hidden_states * 0.01
+    encoder = (encoder_hidden_states * 0.8 + 0.02) * factor
+    if pattern == ForwardPattern.Pattern_0:
+      return hidden, encoder
+    if pattern == ForwardPattern.Pattern_1:
+      return encoder, hidden
+    return hidden
+  if pattern == ForwardPattern.Pattern_3:
+    return hidden
+  encoder = hidden * 0.5
+  if pattern == ForwardPattern.Pattern_4:
+    return hidden, encoder
+  return encoder, hidden
+
+
+class _CompileProbeBlock(torch.nn.Module):
+  """Block whose output encodes whether forward ran inside a Dynamo-traced compiled graph."""
+
+  def __init__(self, pattern):
+    super().__init__()
+    self.pattern = pattern
+
+  def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
+    factor = _COMPILE_FACTOR if torch.compiler.is_compiling() else 1.0
+    return _compile_probe_output(self.pattern, hidden_states, encoder_hidden_states, factor)
+
+
+class _CompileProbeListBlock(_CompileProbeBlock):
+  """Tuple-output probe block that returns its output template as a list."""
+
+  def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
+    output = super().forward(hidden_states, encoder_hidden_states, **kwargs)
+    return list(output) if isinstance(output, tuple) else output
+
+
+class _CompiledReferenceBlock(torch.nn.Module):
+  """Same block math as if every block forward ran compiled, executed eagerly."""
+
+  def __init__(self, pattern):
+    super().__init__()
+    self.pattern = pattern
+
+  def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
+    return _compile_probe_output(self.pattern, hidden_states, encoder_hidden_states,
+                                 _COMPILE_FACTOR)
+
+
+class _CompileProbeTransformer(torch.nn.Module):
+
+  def __init__(self, pattern, num_blocks=4, block_cls=_CompileProbeBlock):
+    super().__init__()
+    self.pattern = pattern
+    self.transformer_blocks = torch.nn.ModuleList([block_cls(pattern) for _ in range(num_blocks)])
+
+  def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
+    hidden = hidden_states
+    encoder = encoder_hidden_states
+    for block in self.transformer_blocks:
+      if self.pattern in (ForwardPattern.Pattern_0, ForwardPattern.Pattern_1,
+                          ForwardPattern.Pattern_2):
+        output = block(hidden_states=hidden, encoder_hidden_states=encoder)
+      else:
+        output = block(hidden_states=hidden)
+      if isinstance(output, torch.Tensor):
+        hidden = output
+      elif self.pattern.Return_H_First:
+        hidden, encoder = output
+      else:
+        encoder, hidden = output
+    return hidden if encoder is None else hidden + encoder
+
+
+def _compile_probe_blocks(transformer):
+  for block in transformer.transformer_blocks:
+    block.compile(backend="eager", fullgraph=False)
+
+
+def _compile_probe_config(max_continuous_cached_steps=-1, max_cached_steps=-1):
+  return DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=1,
+    max_warmup_steps=1,
+    max_cached_steps=max_cached_steps,
+    max_continuous_cached_steps=max_continuous_cached_steps,
+    residual_diff_threshold=1e9,
+  )
+
+
+@pytest.fixture
+def _clean_dynamo():
+  torch._dynamo.reset()
+  try:
+    yield
+  finally:
+    torch._dynamo.reset()
 
 
 @pytest.mark.parametrize("pattern", PATTERNS)
@@ -707,6 +811,136 @@ def test_v2_full_module_compile_uses_the_same_scheduler():
   assert _coordinator(compiled).total_apply_cache_calls == 2
   cache_dit.disable_cache(eager_adapter)
   cache_dit.disable_cache(compiled_adapter)
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+@pytest.mark.parametrize("compile_kind", ["regional", "whole"])
+def test_v2_compile_traces_block_bodies(pattern, compile_kind, _clean_dynamo):
+  reference = _CompileProbeTransformer(pattern, block_cls=_CompiledReferenceBlock)
+  compiled = _CompileProbeTransformer(pattern)
+  eager = _CompileProbeTransformer(pattern)
+  reference_adapter = _adapter(reference, pattern)
+  compiled_adapter = _adapter(compiled, pattern)
+  eager_adapter = _adapter(eager, pattern)
+  cache_dit.enable_cache(reference_adapter, cache_config=_compile_probe_config())
+  cache_dit.enable_cache(compiled_adapter, cache_config=_compile_probe_config())
+  cache_dit.enable_cache(eager_adapter, cache_config=_compile_probe_config())
+  if compile_kind == "regional":
+    _compile_probe_blocks(compiled)
+    compiled_call = compiled
+  else:
+    compiled_call = torch.compile(compiled, backend="eager", fullgraph=False)
+  try:
+    for step in range(2):
+      scale = 1.0 + 0.1 * step
+      expected = reference(**_inputs(pattern, scale))
+      actual = compiled_call(**_inputs(pattern, scale))
+      eager_output = eager(**_inputs(pattern, scale))
+      assert torch.equal(actual, expected)
+      if step == 0:
+        assert not torch.equal(expected, eager_output)
+    # Counters are identical for eager and traced block bodies; the is_compiling probe is the
+    # regression guard, while these counters also assert hit/skip bookkeeping stays intact.
+    coordinator = _coordinator(compiled)
+    assert coordinator.total_dispatch_calls == 8
+    assert coordinator.total_compute_calls == 6
+    assert coordinator.total_apply_cache_calls == 1
+  finally:
+    cache_dit.disable_cache(reference_adapter)
+    cache_dit.disable_cache(compiled_adapter)
+    cache_dit.disable_cache(eager_adapter)
+
+
+def test_v2_compile_handles_list_block_outputs(_clean_dynamo):
+  pattern = ForwardPattern.Pattern_1
+  reference = _CompileProbeTransformer(pattern, block_cls=_CompiledReferenceBlock)
+  compiled = _CompileProbeTransformer(pattern, block_cls=_CompileProbeListBlock)
+  reference_adapter = _adapter(reference, pattern)
+  compiled_adapter = _adapter(compiled, pattern)
+  cache_dit.enable_cache(reference_adapter, cache_config=_compile_probe_config())
+  cache_dit.enable_cache(compiled_adapter, cache_config=_compile_probe_config())
+  _compile_probe_blocks(compiled)
+  try:
+    for step in range(2):
+      scale = 1.0 + 0.1 * step
+      assert torch.equal(compiled(**_inputs(pattern, scale)), reference(**_inputs(pattern, scale)))
+    coordinator = _coordinator(compiled)
+    assert coordinator.total_compute_calls == 6
+    assert coordinator.total_apply_cache_calls == 1
+  finally:
+    cache_dit.disable_cache(reference_adapter)
+    cache_dit.disable_cache(compiled_adapter)
+
+
+def test_v2_compile_after_install_keeps_block_bodies_compiled(_clean_dynamo):
+  reference = _CompileProbeTransformer(ForwardPattern.Pattern_3, block_cls=_CompiledReferenceBlock)
+  compiled = _CompileProbeTransformer(ForwardPattern.Pattern_3)
+  reference_adapter = _adapter(reference, ForwardPattern.Pattern_3)
+  compiled_adapter = _adapter(compiled, ForwardPattern.Pattern_3)
+  config = _compile_probe_config(max_cached_steps=0)
+  cache_dit.enable_cache(reference_adapter, cache_config=_compile_probe_config(max_cached_steps=0))
+  cache_dit.enable_cache(compiled_adapter, cache_config=config)
+  try:
+    compiled(**_inputs(ForwardPattern.Pattern_3, 1.0))
+    _compile_probe_blocks(compiled)
+    scale = 1.2
+    assert torch.equal(compiled(**_inputs(ForwardPattern.Pattern_3, scale)),
+                       reference(**_inputs(ForwardPattern.Pattern_3, scale)))
+    coordinator = _coordinator(compiled)
+    assert coordinator.total_dispatch_calls == 8
+    assert coordinator.total_compute_calls == 8
+    assert coordinator.total_apply_cache_calls == 0
+  finally:
+    cache_dit.disable_cache(reference_adapter)
+    cache_dit.disable_cache(compiled_adapter)
+
+
+def test_v2_compile_does_not_recompile_across_blocks_and_hit_cycles(_clean_dynamo):
+  num_blocks = 12
+  reference = _CompileProbeTransformer(ForwardPattern.Pattern_3,
+                                       num_blocks=num_blocks,
+                                       block_cls=_CompiledReferenceBlock)
+  compiled = _CompileProbeTransformer(ForwardPattern.Pattern_3, num_blocks=num_blocks)
+  reference_adapter = _adapter(reference, ForwardPattern.Pattern_3)
+  compiled_adapter = _adapter(compiled, ForwardPattern.Pattern_3)
+  config = _compile_probe_config(max_continuous_cached_steps=1)
+  cache_dit.enable_cache(reference_adapter,
+                         cache_config=_compile_probe_config(max_continuous_cached_steps=1))
+  cache_dit.enable_cache(compiled_adapter, cache_config=config)
+  _compile_probe_blocks(compiled)
+  try:
+    with torch._dynamo.config.patch(recompile_limit=8):
+      for step in range(6):
+        scale = 1.0 + 0.1 * step
+        assert torch.equal(compiled(**_inputs(ForwardPattern.Pattern_3, scale)),
+                           reference(**_inputs(ForwardPattern.Pattern_3, scale)))
+    coordinator = _coordinator(compiled)
+    assert coordinator.total_apply_cache_calls >= 2
+    assert coordinator.total_compute_calls < coordinator.total_dispatch_calls
+  finally:
+    cache_dit.disable_cache(reference_adapter)
+    cache_dit.disable_cache(compiled_adapter)
+
+
+@pytest.mark.parametrize("compile_kind", ["regional", "whole"])
+def test_v2_compile_zero_cached_steps_is_bit_exact_with_uncached(compile_kind, _clean_dynamo):
+  stock = _CompileProbeTransformer(ForwardPattern.Pattern_3, block_cls=_CompiledReferenceBlock)
+  compiled = _CompileProbeTransformer(ForwardPattern.Pattern_3)
+  compiled_adapter = _adapter(compiled, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(compiled_adapter, cache_config=_compile_probe_config(max_cached_steps=0))
+  if compile_kind == "regional":
+    _compile_probe_blocks(compiled)
+    compiled_call = compiled
+  else:
+    compiled_call = torch.compile(compiled, backend="eager", fullgraph=False)
+  try:
+    for step in range(2):
+      scale = 1.0 + 0.1 * step
+      assert torch.equal(compiled_call(**_inputs(ForwardPattern.Pattern_3, scale)),
+                         stock(**_inputs(ForwardPattern.Pattern_3, scale)))
+    assert _cached_steps(compiled) == []
+  finally:
+    cache_dit.disable_cache(compiled_adapter)
 
 
 def test_v2_old_forward_wrapper_is_owned_and_restored():

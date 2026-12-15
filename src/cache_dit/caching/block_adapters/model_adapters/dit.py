@@ -8,7 +8,7 @@ from .common import _relaxed_assert
 @BlockAdapterRegister.register("DiT")
 def dit_adapter(pipe, **kwargs) -> BlockAdapter:
   from diffusers import DiTTransformer2DModel
-  from ...patch_functors import DiTPatchFunctor
+  from ...v1.lowering import DiTPatchFunctor
 
   _relaxed_assert(pipe.transformer, DiTTransformer2DModel)
   return BlockAdapter(

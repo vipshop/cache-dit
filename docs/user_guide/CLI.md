@@ -158,7 +158,7 @@ has been renamed.
 | `stacks_policy` | Which discovered stacks to cache | `longest` / `all`; default `longest` |
 
 Use `--cache-config 'DBCache,mode=v2,rdt=0.12'` for per-block scheduling on the stock model loop.
-V2 does not apply a v1 `PatchFunctor`; v1 remains the default and `mode=block` aliases v2. Special
+V2 does not apply a v1 lowering pass; v1 remains the default and `mode=block` aliases v2. Special
 control/KV-writing/STG passes compute fully by contract, so check cache-hit and forced-compute
 counters instead of assuming every request is accelerated. See
 [Per-block cache v2](./CACHE_API_V2.md) for model-family semantics and limits.

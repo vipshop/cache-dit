@@ -48,7 +48,7 @@ def wan_animate_2_adapter(pipe, **kwargs) -> BlockAdapter:
 
   _relaxed_assert(pipe.transformer, WanAnimate2Transformer3DModel)
 
-  from ...patch_functors import WanAnimate2PatchFunctor
+  from ...v1.lowering import WanAnimate2PatchFunctor
 
   # Wan-Animate-2 guides with `ClassifierFreeGuidance`: `num_conditions == 2` runs the conditional
   # and unconditional passes as two sequential transformer calls (the base checkpoint uses
@@ -149,7 +149,7 @@ def wan_adapter(pipe, **kwargs) -> BlockAdapter:
     WanTransformer3DModel,
     WanVACETransformer3DModel,
   )
-  from ...patch_functors import WanVACEPatchFunctor
+  from ...v1.lowering import WanVACEPatchFunctor
 
   _relaxed_assert(
     pipe.transformer,

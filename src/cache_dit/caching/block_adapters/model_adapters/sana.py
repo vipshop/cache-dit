@@ -134,7 +134,7 @@ def sana_wm_adapter(pipe, **kwargs) -> BlockAdapter:
 
   transformer = getattr(pipe, "transformer", None)
   if isinstance(transformer, SanaWMLTX2RefinerTransformer3DModel):
-    from ...patch_functors import SanaWMRefinerPatchFunctor
+    from ...v1.lowering import SanaWMRefinerPatchFunctor
 
     # The functor only rebinds `forward` and keeps the `ModuleList` object; enable_cache applies
     # it during assembly before pattern checks, after this factory has captured the same list.

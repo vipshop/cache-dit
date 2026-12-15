@@ -5,13 +5,13 @@ from diffusers.models.transformers.hunyuan_transformer_2d import (
   HunyuanDiTBlock,
   Transformer2DModelOutput,
 )
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
 
 
-class HunyuanDiTPatchFunctor(PatchFunctor):
+class HunyuanDiTCacheNormalizer(LegacyCacheNormalizer):
 
   def _apply(
     self,

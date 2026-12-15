@@ -7,13 +7,13 @@ from diffusers.models.transformers.transformer_glm_image import (
   Transformer2DModelOutput,
 )
 
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
 
 
-class GlmImagePatchFunctor(PatchFunctor):
+class GlmImageCacheNormalizer(LegacyCacheNormalizer):
 
   def _apply(
     self,

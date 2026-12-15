@@ -9,7 +9,7 @@ from diffusers import QwenImageControlNetInpaintPipeline, QwenImageTransformer2D
 
 import cache_dit
 from cache_dit import DBCacheConfig
-from cache_dit.caching.patch_functors import QwenImageControlNetPatchFunctor
+from cache_dit.caching.v1.lowering import QwenImageControlNetPatchFunctor
 
 
 def _tiny_transformer():

@@ -109,7 +109,7 @@ a single stream) while ModelScope serves the official checkpoints at ≈5–8 MB
 `model.safetensors` from ModelScope and only the few-KB configs from the mirror
 (`./model_download.md`).
 
-### 4.2 Cache: a plain `Pattern_3` adapter, no PatchFunctor
+### 4.2 Cache: a plain `Pattern_3` adapter, no Normalize Pass needed
 
 `AudioDiTBlock.forward(hidden_states, timestep_embed, cond, mask, cond_mask, rope, cond_rope,
 adaln_global_out) -> Tensor` is called with **keywords only**, and every extra argument is computed

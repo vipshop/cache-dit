@@ -13,7 +13,7 @@ logger = init_logger(__name__)
 @BlockAdapterRegister.register("MotifVideo")
 def motif_video_adapter(pipe, **kwargs) -> BlockAdapter:
   from diffusers import MotifVideoTransformer3DModel
-  from ...patch_functors import MotifVideoPatchFunctor
+  from ...v1.lowering import MotifVideoPatchFunctor
 
   _relaxed_assert(pipe.transformer, MotifVideoTransformer3DModel)
 

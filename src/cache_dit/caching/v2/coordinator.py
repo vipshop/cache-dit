@@ -16,6 +16,20 @@ from .cursor import BlockCursor
 logger = init_logger(__name__)
 
 
+class BlockDispatchHandle:
+  """Opaque handle connecting a traceable block wrapper to its v2 coordinator state.
+
+  The wrapper only forwards this object to disabled helpers; reading its attributes inside a traced
+  block body would make Dynamo guard on Python state and recompile per call.
+  """
+
+  __slots__ = ("coordinator", "record")
+
+  def __init__(self, coordinator: "BlockCoordinator", record: BlockCall):
+    self.coordinator = coordinator
+    self.record = record
+
+
 class BlockCoordinator:
   """Drive one logical block stack without collapsing its module list or loop."""
 
@@ -117,18 +131,53 @@ class BlockCoordinator:
     return True
 
   def _kv_mode(self, inputs: dict):
-    input_name = self.contract.spec.kv_mode_input
+    input_name = self.contract.kv_mode_input
     if input_name is None:
       return inputs.get("kv_cache_mode")
     container = inputs.get(input_name)
     if container is None:
       return None
-    attribute = self.contract.spec.kv_mode_attribute
+    attribute = self.contract.kv_mode_attribute
     owner = container if hasattr(container, attribute) else container[0]
     return getattr(owner, attribute)
 
+  def _parallel_axes(self) -> set[str]:
+    axes = set()
+    cp_config = getattr(self.transformer, "_cp_config", None)
+    if cp_config is not None:
+      if int(getattr(cp_config, "ulysses_degree", 1) or 1) > 1:
+        axes.add("cp_ulysses")
+      if int(getattr(cp_config, "ring_degree", 1) or 1) > 1:
+        axes.add("cp_ring")
+    parallel_config = getattr(self.transformer, "_parallelism_config", None)
+    if int(getattr(parallel_config, "tp_size", 1) or 1) > 1:
+      axes.add("tp")
+    if self._is_parallelized() and not axes:
+      axes.add("unknown")
+    return axes
+
   def validate_parallel(self) -> None:
     """Reject a custom parallel planner before any block callable is replaced."""
+    surface = self.contract.surface
+    if surface is not None:
+      actual = self._parallel_axes()
+      allowed = surface.allowed_parallel_axes or frozenset()
+      disallowed = actual - set(allowed)
+      if disallowed:
+        raise self._error(
+          f"parallel axes {sorted(disallowed)} are not allowed for normalized surface "
+          f"'{surface.surface_id}'.")
+      record = getattr(self.transformer, "_cache_dit_normalization", None)
+      applied = set(record.applied_passes) if record is not None else set()
+      required = dict(surface.required_passes_by_axis)
+      for axis in sorted(actual):
+        ref = required.get(axis)
+        if ref is None or ref not in applied:
+          raise self._error(
+            f"parallel axis '{axis}' requires normalization pass "
+            f"{ref.name if ref is not None else '<missing>'}@"
+            f"{ref.version if ref is not None else '-'} on surface '{surface.surface_id}'.")
+      return
     cp_config = getattr(self.transformer, "_cp_config", None)
     cp_degree = int(getattr(cp_config, "ulysses_degree", 1) or 1) if cp_config else 1
     if self.contract.spec.reject_parallel and (cp_degree > 1 or self._is_parallelized()):
@@ -235,13 +284,14 @@ class BlockCoordinator:
           record_step = False
         else:
           preserve_history = False
-    if spec.allowed_kv_modes is None:
+    allowed_kv_modes = self.contract.allowed_kv_modes
+    if allowed_kv_modes is None:
       reason = self._default_kv_reason(inputs, kv_mode)
       if reason is not None:
         reasons.append(reason)
     else:
-      if kv_mode not in spec.allowed_kv_modes:
-        raise self._error(f"unknown kv_cache_mode={kv_mode!r}; expected {spec.allowed_kv_modes}.")
+      if kv_mode not in allowed_kv_modes:
+        raise self._error(f"unknown kv_cache_mode={kv_mode!r}; expected {allowed_kv_modes}.")
       if kv_mode == "extract":
         self._kv_extracted = False
         self._kv_cache_ref = None
@@ -410,9 +460,8 @@ class BlockCoordinator:
     self._record_output(hidden, encoder)
     return self.contract.make_output(hidden, encoder, call)
 
-  @torch.compiler.disable
-  def dispatch(self, call: BlockCall, args, kwargs):
-    """Dispatch one physical block while keeping Python scheduling outside compiled graphs."""
+  def _prepare_dispatch(self, call: BlockCall, args, kwargs):
+    """Run all pre-compute scheduling and return either a cached output or compute arguments."""
     cursor = self.cursor
     if not cursor.active:
       raise self._error("block dispatch occurred without an active transformer pass.")
@@ -427,7 +476,7 @@ class BlockCoordinator:
       raise self._error(f"the first dispatched block is {call.index}, not 0; the Fn probe cannot "
                         "be reconstructed from a partial prefix.")
     if (cursor.phase == "prefix" and call.index > self.fn_index
-        and not self.contract.spec.allow_conditional_skips):
+        and not self.contract.allow_conditional_skips):
       raise self._error(f"block {call.index} crossed the Fn boundary {self.fn_index} before a "
                         "decision; model control flow bypassed the probe boundary.")
 
@@ -447,7 +496,7 @@ class BlockCoordinator:
         output = self._apply_cached(call, None, hidden, encoder)
         if call.index <= self.store_index:
           cursor.last_index = call.index
-          return output
+          return True, output, None, None, None
         args, kwargs = self.contract.replace(call, args, kwargs, cursor.skip_hidden,
                                              cursor.skip_encoder)
       else:
@@ -455,7 +504,8 @@ class BlockCoordinator:
         if call.index <= self.store_index:
           cursor.last_index = call.index
           self._record_output(cursor.skip_hidden, cursor.skip_encoder)
-          return self.contract.make_output(cursor.skip_hidden, cursor.skip_encoder, call)
+          return True, self.contract.make_output(cursor.skip_hidden, cursor.skip_encoder,
+                                                 call), None, None, None
         args, kwargs = self.contract.replace(call, args, kwargs, cursor.skip_hidden,
                                              cursor.skip_encoder)
       cursor.phase = "tailing"
@@ -466,7 +516,11 @@ class BlockCoordinator:
     if cursor.phase == "tailing" and self.forward_pattern == ForwardPattern.Pattern_2:
       args, kwargs = self.contract.replace(call, args, kwargs, hidden, cursor.skip_encoder)
 
-    output = call.original_forward(*args, **kwargs)
+    return False, None, args, kwargs, encoder
+
+  def _finish_dispatch(self, call: BlockCall, output, encoder):
+    """Record one computed block output and return its possibly cache-reconstructed result."""
+    cursor = self.cursor
     cursor.compute_calls += 1
     self.total_compute_calls += 1
     hidden_out, encoder_out = self.contract.split_output(output, encoder, call)
@@ -494,8 +548,8 @@ class BlockCoordinator:
     previous = self._skip_signatures.get(cursor.cfg_branch)
     if previous is not None and previous != signature:
       cfg_hint = (" Enable enable_separate_cfg so conditional and unconditional branches keep "
-                  "independent signatures." if self.contract.spec.allow_conditional_skips
-                  and cursor.cfg_branch is None else "")
+                  "independent signatures."
+                  if self.contract.allow_conditional_skips and cursor.cfg_branch is None else "")
       raise self._error(
         f"conditional skip signature changed within CFG branch {cursor.cfg_branch}: "
         f"{previous} -> {signature}; residual histories would be incomparable.{cfg_hint}")
@@ -534,3 +588,15 @@ class BlockCoordinator:
     for name in ("original_hidden", "original_encoder", "fn_hidden", "fn_encoder", "last_hidden",
                  "last_encoder", "skip_hidden", "skip_encoder"):
       setattr(cursor, name, None)
+
+
+@torch.compiler.disable
+def prepare_block_dispatch(handle: BlockDispatchHandle, args, kwargs):
+  """Run v2 scheduling for one block call without tracing its Python state into Dynamo."""
+  return handle.coordinator._prepare_dispatch(handle.record, args, kwargs)
+
+
+@torch.compiler.disable
+def finish_block_dispatch(handle: BlockDispatchHandle, output, encoder):
+  """Finalize one computed block output outside the compiled block region."""
+  return handle.coordinator._finish_dispatch(handle.record, output, encoder)

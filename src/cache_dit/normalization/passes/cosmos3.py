@@ -1,7 +1,7 @@
 import torch
 from typing import Optional
 
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
@@ -16,7 +16,7 @@ except ImportError:
                     "Please install diffusers from source.")
 
 
-class Cosmos3OmniPatchFunctor(PatchFunctor):
+class Cosmos3OmniCacheNormalizer(LegacyCacheNormalizer):
   """Adapt Cosmos3OmniTransformer (MoT: joint und/gen dual-stream) to cache-dit.
 
   Cosmos3's decoder layers take/return ``(und_seq, gen_seq)`` — the causal

@@ -23,7 +23,7 @@ import torch
 
 import cache_dit
 from cache_dit import DBCacheConfig
-from cache_dit.caching.patch_functors import MotifVideoPatchFunctor
+from cache_dit.caching.v1.lowering import MotifVideoPatchFunctor
 from cache_dit.distributed.transformers import motif_video as motif_video_module
 from cache_dit.distributed.transformers.motif_video import (
   MotifVideoContextParallelismPlanner,

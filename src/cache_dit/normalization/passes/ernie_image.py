@@ -4,13 +4,13 @@ from diffusers.models.transformers.transformer_ernie_image import (
   ErnieImageTransformer2DModel,
   ErnieImageTransformer2DModelOutput,
 )
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
 
 
-class ErnieImagePatchFunctor(PatchFunctor):
+class ErnieImageCacheNormalizer(LegacyCacheNormalizer):
   """Patch ErnieImageTransformer2DModel.forward to move ``temb`` assignment outside the ``for layer
   in self.layers`` loop.
 

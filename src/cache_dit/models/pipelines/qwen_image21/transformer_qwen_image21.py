@@ -28,6 +28,10 @@ class _QwenImage21Transformer2DModel(QwenImage21Transformer2DModel):
   (`kv_cache` + `kv_cache_mode`) that the pipeline drives.
   """
 
+  _cache_dit_v2_unsupported_reason = (
+    "cache v2 does not support cache-dit's fused Qwen-Image 2.1 transformer; use the stock "
+    "QwenImage21Transformer2DModel for mode=v2 or use mode=v1.")
+
   def apply_fused_ops(self) -> None:
     """Bind the fused block forward on every block. Safe to call more than once.
 

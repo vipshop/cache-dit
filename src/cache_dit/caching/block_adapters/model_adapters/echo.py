@@ -23,7 +23,7 @@ def echo_adapter(pipe, **kwargs) -> BlockAdapter:
   except ImportError:
     LTX2VideoTransformer3DModel = None  # requires a diffusers build with the LTX-2 backbone
 
-  from ...patch_functors import LTX2PatchFunctor
+  from ...v1.lowering import LTX2PatchFunctor
 
   _relaxed_assert(pipe.transformer, LTX2VideoTransformer3DModel)
 

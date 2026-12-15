@@ -7,7 +7,7 @@ from .common import _relaxed_assert
 
 @BlockAdapterRegister.register("ZImage")
 def zimage_adapter(pipe, **kwargs) -> BlockAdapter:
-  from ...patch_functors import ZImageControlNetPatchFunctor
+  from ...v1.lowering import ZImageControlNetPatchFunctor
 
   try:
     from diffusers import ZImageTransformer2DModel

@@ -20,7 +20,7 @@ def cosmos_adapter(pipe, **kwargs) -> BlockAdapter:
     # Cosmos3 Omni (Cosmos3-Nano/Super): MoT dual-stream (und/gen) DiT.
     # Needs a patch functor to reorder the block contract so the cache
     # decision tracks the denoised gen stream (see functor docstring).
-    from ...patch_functors import Cosmos3OmniPatchFunctor
+    from ...v1.lowering import Cosmos3OmniPatchFunctor
 
     return BlockAdapter(
       pipe=pipe,

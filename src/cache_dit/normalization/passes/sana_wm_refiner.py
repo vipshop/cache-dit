@@ -24,7 +24,7 @@ the generic cached wrapper can drive this model:
    with `force_refresh_step_hint` right before the first `inject` forward of each chunk, which
    clears the stored residuals and restarts the step counters.
 
-`patch_functors/functor_ltx2.py` solves (2) the same way for the LTX-2 pipelines, and its
+`normalization/passes/ltx2.py` solves (2) the same way for the LTX-2 pipelines, and its
 `off_cache` replay is the template used here.
 """
 
@@ -35,7 +35,7 @@ from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.transformers.transformer_sana_wm_refiner import SanaWMRefinerKVCache
 from diffusers.utils import apply_lora_scale
 
-from .functor_base import PatchFunctor
+from ._legacy import LegacyCacheNormalizer
 from ...logger import init_logger
 
 logger = init_logger(__name__)
@@ -207,7 +207,7 @@ def _patched_forward(
   return Transformer2DModelOutput(sample=output)
 
 
-class SanaWMRefinerPatchFunctor(PatchFunctor):
+class SanaWMRefinerCacheNormalizer(LegacyCacheNormalizer):
   """Make the SANA-WM stage-2 refiner compatible with block-level caching.
 
   Patches are instance-level (each block's `forward`, the transformer's `forward`) so the class

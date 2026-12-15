@@ -281,6 +281,19 @@ class CachedAdapter:
       raise ValueError(f"Cannot change cache mode from {installed_mode} to {requested_mode}; "
                        "disable_cache first and use a fresh model contract.")
     mode = requested_mode or installed_mode or "v1"
+    adapter_mode = normalize_cache_mode(getattr(block_adapter, "cache_mode", None))
+    if adapter_mode is not None and adapter_mode != mode:
+      raise ValueError(f"AutoBlockAdapter was probed for cache mode '{adapter_mode}' but "
+                       f"enable_cache requested '{mode}'.")
+    if mode == "v2":
+      unsupported_reason = getattr(block_adapter, "v2_unsupported_reason", None)
+      if not unsupported_reason:
+        for transformer in transformers:
+          unsupported_reason = getattr(transformer, "_cache_dit_v2_unsupported_reason", None)
+          if unsupported_reason:
+            break
+      if unsupported_reason:
+        raise NotImplementedError(unsupported_reason)
     if cache_config is not None:
       cache_config.mode = mode
       context_kwargs["cache_config"] = cache_config
@@ -317,6 +330,42 @@ class CachedAdapter:
           raise ValueError(f"Cannot change cache mode from {installed_mode} to {mode} on an active "
                            "installation; disable_cache first and use a fresh contract.")
         return block_adapter
+
+      if mode == "v2":
+        from ...normalization import ModelNormalizer, NormalizationContext
+        from ...normalization.guards import (
+          resolve_normalized_contract,
+          validate_surface_compatibility,
+        )
+
+        recipe = block_adapter.v2_normalization
+        normalized = resolve_normalized_contract(block_adapter.v2_contract)
+        if normalized is not None and recipe is None:
+          raise ValueError(
+            f"normalized v2 contract '{normalized.surface_id}' requires a v2_normalization recipe.")
+        if recipe is not None:
+          if normalized is None or recipe.surface != normalized:
+            raise ValueError(
+              "v2_normalization recipe must match v2_contract.normalized_surface exactly; "
+              f"recipe='{recipe.surface.surface_id}', contract="
+              f"'{normalized.surface_id if normalized is not None else 'stock'}'.")
+          validate_surface_compatibility(block_adapter.v2_contract)
+          normalizer = ModelNormalizer()
+          for transformer in BlockAdapter.flatten(block_adapter.transformer):
+            if not isinstance(transformer, torch.nn.Module):
+              continue
+            context = NormalizationContext(
+              mode="v2-normalized",
+              surface_id=recipe.surface.surface_id,
+              reason="cache-v2 normalized surface",
+              metadata={},
+            )
+            normalizer.normalize(
+              transformer,
+              recipe.passes,
+              surface_id=recipe.surface.surface_id,
+              context=context,
+            )
 
       # 1. Apply cache on pipeline: wrap cache context, must
       # call create_context before mock_blocks.

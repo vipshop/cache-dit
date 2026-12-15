@@ -8,7 +8,7 @@ from .common import _relaxed_assert
 @BlockAdapterRegister.register("ErnieImage")
 def ernie_image_adapter(pipe, **kwargs) -> BlockAdapter:
   from diffusers import ErnieImageTransformer2DModel
-  from ...patch_functors import ErnieImagePatchFunctor
+  from ...v1.lowering import ErnieImagePatchFunctor
 
   _relaxed_assert(pipe.transformer, ErnieImageTransformer2DModel)
   # The block is `forward(x, rotary_pos_emb, temb, attention_mask=None)`: a hidden-only (Pattern_3)
