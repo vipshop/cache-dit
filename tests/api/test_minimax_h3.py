@@ -279,6 +279,41 @@ def test_minimax_h3_ffn_rearrange_is_guarded_against_a_second_call():
     planner.rearrange_ffn_weight(block, tp_size=2)
 
 
+def test_minimax_h3_tp_sp_packed_swiglu_and_build_tp_plan():
+  from diffusers.models.attention import FeedForward
+  from cache_dit.distributed.tp.sharding import _slice_packed_dim0
+
+  torch.manual_seed(0)
+  dim, tp_size = 8, 2
+  ff = FeedForward(dim, inner_dim=4 * dim, activation_fn="swiglu", bias=False)
+  x = torch.randn(2, 3, dim)
+  reference = ff(x)
+
+  original_in_weight = ff.net[0].proj.weight.data.clone()
+  original_out_weight = ff.net[2].weight.data.clone()
+  in_shards = [
+    _slice_packed_dim0(original_in_weight, tp_size, rank, (1, 1), "ff.net.0.proj")
+    for rank in range(tp_size)
+  ]
+  out_shards = original_out_weight.chunk(tp_size, dim=1)
+  partial = []
+  for in_shard, out_shard in zip(in_shards, out_shards):
+    local = torch.nn.functional.linear(x, in_shard)
+    up, gate = local.chunk(2, dim=-1)
+    partial.append(torch.nn.functional.linear(up * torch.nn.functional.silu(gate), out_shard))
+  sharded = sum(partial)
+  assert torch.allclose(sharded, reference, atol=1e-6)
+  assert torch.equal(
+    torch.cat(in_shards, dim=0).sort(dim=0).values,
+    original_in_weight.sort(dim=0).values,
+  )
+
+  transformer = _tiny_minimax_h3_transformer()
+  plan = MiniMaxH3TensorParallelismPlanner().build_tp_plan(transformer, tp_size=2)
+  spec = plan.weight_plan.linear_specs["transformer_blocks.0.ff.net.0.proj"]
+  assert spec.mode == "colwise" and spec.packed_blocks == (1, 1)
+
+
 _CUDA_PROFILER_CASES = [
   pytest.param(workflow,
                "cuda",

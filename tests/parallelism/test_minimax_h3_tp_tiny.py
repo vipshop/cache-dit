@@ -522,3 +522,104 @@ def test_minimax_h3_local_weight_preflight_retry(tmp_path):
   mp.spawn(_run_gloo,
            args=(2, f"file://{tmp_path}/local-weight-preflight", _check_preflight_retry),
            nprocs=2)
+
+
+def _assert_sharded_tp_sp(
+  transformer: MiniMaxH3Transformer3DModel,
+  tp_size: int,
+  *,
+  expect_fused: bool = True,
+) -> None:
+  """Fail when the TP-SP fast path did not shard the stack into pure-local TensorParallelLinear."""
+  from cache_dit.distributed.tp import RowParallelLinear, TensorParallelLinear
+
+  block = transformer.transformer_blocks[0]
+  assert bool(getattr(block.attn, "fused_projections", False)) is expect_fused
+  qkv_entries = ((("attn.to_qkv", block.attn.to_qkv), ) if expect_fused else (
+    ("attn.to_q", block.attn.to_q),
+    ("attn.to_k", block.attn.to_k),
+    ("attn.to_v", block.attn.to_v),
+  ))
+  for name, module in (
+      *qkv_entries,
+    ("attn.to_out.0", block.attn.to_out[0]),
+    ("ff.net.0.proj", block.ff.net[0].proj),
+    ("ff.net.2", block.ff.net[2]),
+    ("adaln_proj.linear", block.adaln_proj.linear),
+  ):
+    assert isinstance(module, TensorParallelLinear), f"{name} is not a TensorParallelLinear"
+    local = module.linear.weight
+    assert type(local) is torch.nn.Parameter, name
+    if isinstance(module, RowParallelLinear):
+      assert local.shape[1] * tp_size == module.in_features, (name, local.shape, module.in_features)
+    else:
+      assert local.shape[0] * tp_size == module.out_features, (name, local.shape,
+                                                               module.out_features)
+  for name, module in (("proj_in", transformer.proj_in), ("proj_out", transformer.proj_out),
+                       ("context_embedder", transformer.context_embedder)):
+    assert not isinstance(module, TensorParallelLinear), f"{name} must stay replicated"
+    assert type(module.weight) is torch.nn.Parameter, f"{name} must stay replicated"
+
+
+def test_tp_sp_planner_guards():
+  from cache_dit import QuantizeConfig
+  from cache_dit.distributed.transformers.minimax_h3 import MiniMaxH3TensorParallelismPlanner
+  from cache_dit.models.pipelines.fast_h3 import FastH3Transformer3DModel
+
+  transformer_dispatch._activate_tp_planners()
+  fast_h3_stub = FastH3Transformer3DModel.__new__(FastH3Transformer3DModel)
+  with pytest.raises(ValueError, match="supports_tp_sp=True"):
+    transformer_dispatch._prepare_transformer_tp(
+      fast_h3_stub, ParallelismConfig(tp_size=2, tp_backend="native", tp_sequence_parallel=True))
+
+  per_tensor_ckpt = torch.nn.Module()
+  per_tensor_ckpt._is_quantized = True
+  per_tensor_ckpt._quantize_config = QuantizeConfig(quant_type="float8_per_tensor")
+  with pytest.raises(ValueError, match="float8_per_tensor"):
+    MiniMaxH3TensorParallelismPlanner().apply(
+      per_tensor_ckpt, ParallelismConfig(tp_size=2, tp_backend="native", tp_sequence_parallel=True))
+
+
+def _check_2d_sp_parity_and_consensus(rank, device):
+  # Native 1D TP (replicated, unfused) and 2D SP (odd/even sequence lengths) parity.
+  for tp_sp, video_rows in ((False, 6), (True, 5), (True, 6)):
+    ref_dit, nat_dit = _build(device), _build(device)
+    inputs = _inputs(device, video_rows=video_rows)
+    ref_out = ref_dit(**inputs)
+    enable_cache(
+      nat_dit,
+      parallelism_config=ParallelismConfig(
+        tp_size=2,
+        tp_backend="native",
+        tp_sequence_parallel=tp_sp,
+      ),
+    )
+    _assert_sharded_tp_sp(nat_dit, 2, expect_fused=tp_sp)
+    nat_out = nat_dit(**inputs)
+    ok = all(o.shape == r.shape and _relative(o, r) < 1e-5 for o, r in zip(nat_out, ref_out))
+    flag = torch.tensor([int(ok)], dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+    assert int(flag.item()) == 1, (
+      f"MiniMax-H3 native TP mismatch (tp_sp={tp_sp}, video_rows={video_rows})")
+
+  mismatch_dit = _build(device)
+  enable_cache(
+    mismatch_dit,
+    parallelism_config=ParallelismConfig(tp_size=2, tp_backend="native", tp_sequence_parallel=True),
+  )
+  raised = False
+  try:
+    mismatch_dit(**_inputs(device, video_rows=6 if rank == 0 else 8))
+  except ValueError as exc:
+    raised = "mismatched" in str(exc)
+  flag = torch.tensor([int(raised)], dtype=torch.int32)
+  dist.all_reduce(flag, op=dist.ReduceOp.MIN)
+  assert int(flag.item()) == 1, "Expected ValueError on mismatched per-rank sequence lengths"
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
+def test_minimax_h3_2d_sp_parity_and_consensus_gloo(tmp_path):
+  """Check opt-in zero-DTensor 2D SP parity and shape consensus on Gloo."""
+  mp.spawn(_run_gloo,
+           args=(2, f"file://{tmp_path}/minimax-h3-2d-sp", _check_2d_sp_parity_and_consensus),
+           nprocs=2)

@@ -1468,3 +1468,29 @@ def test_disable_through_the_pipeline_releases_a_nested_transformer():
   _run(pipe, steps=2)
   assert _cached_steps(inner) == [1]
   cache_dit.disable_cache(pipe)
+
+
+def test_disable_cache_releases_tp_overlap_session():
+  """`disable_cache` must close active TP overlap sessions on default DTensor modules."""
+  closed: list[int] = []
+  model = torch.nn.Linear(4, 4)
+  model._cache_dit_tp_overlap_sessions = [
+    SimpleNamespace(_closed=False, close=lambda: closed.append(1))
+  ]
+  cache_dit.disable_cache(model)
+  assert closed == [1] and not hasattr(model, "_cache_dit_tp_overlap_sessions")
+
+
+def test_import_cache_dit_does_not_eagerly_load_native_tp():
+  """Plain `import cache_dit` must avoid loading native TP modules or the compiled CUDA extension."""
+  import subprocess
+  import sys
+
+  code = (
+    "import sys, cache_dit\n"
+    "leaked = [m for m in sys.modules if m == 'cache_dit.distributed.tp' "
+    "or m.startswith('cache_dit.distributed.tp.') or m == 'cache_dit._C_ops']\n"
+    "assert not leaked, leaked\n"
+  )
+  proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+  assert proc.returncode == 0, proc.stdout + proc.stderr

@@ -19,6 +19,7 @@ Usage:
 """
 
 import os
+import socket
 
 import pytest
 import torch
@@ -46,15 +47,19 @@ def _build(
   device,
   dtype=torch.float32,
   num_refiner_layers: int = 1,
+  num_heads: int = _HEADS,
+  head_dim: int = _HEAD_DIM,
+  hidden_size: int = _HIDDEN,
+  ffn_dim: int = _FFN,
 ) -> MiniMaxH3ImageTransformer2DModel:
   torch.manual_seed(0)
   transformer = MiniMaxH3ImageTransformer2DModel(
-    num_attention_heads=_HEADS,
-    attention_head_dim=_HEAD_DIM,
-    hidden_size=_HIDDEN,
+    num_attention_heads=num_heads,
+    attention_head_dim=head_dim,
+    hidden_size=hidden_size,
     num_layers=2,
     num_refiner_layers=num_refiner_layers,
-    ffn_dim=_FFN,
+    ffn_dim=ffn_dim,
     in_channels=_IN_CHANNELS,
     patch_size=_PATCH,
     text_dim=_TEXT_DIM,
@@ -334,3 +339,134 @@ def test_minimax_h3_image_uaa_lockstep_cache_alternating_sequences_and_bitwise_p
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
 def test_minimax_h3_image_uaa_compile_repeated_blocks_alternating_shapes():
   mp.spawn(_run_uaa_lockstep_rank, args=(2, True), nprocs=2, join=True)
+
+
+def _check_hybrid_cp2_tp2_sp_dbcache(_rank: int, device: torch.device) -> None:
+  import cache_dit
+
+  ref_dit, hybrid_dit = _build(device), _build(device)
+  # 5 text + 9 image = 14 tokens: equal S_cp=7 across CP=2 (Gloo), odd 7 -> (4, 3) across TP2 SP.
+  inputs = _inputs(device, image_rows=9)
+  ref_out = ref_dit(**inputs)[0]
+  cache_dit.enable_cache(
+    BlockAdapterRegister.get_adapter(hybrid_dit),
+    cache_config=DBCacheConfig(
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=0,
+      max_warmup_steps=1,
+      residual_diff_threshold=1.0,
+      num_inference_steps=2,
+      enable_separate_cfg=False,
+    ),
+    parallelism_config=ParallelismConfig(
+      ulysses_size=2,
+      ulysses_anything=True,
+      tp_size=2,
+      tp_backend="native",
+      tp_sequence_parallel=True,
+    ),
+  )
+  # Step 0 verifies outer-CP + inner-TP-SP hook order; step 1 exercises cached split-hook replay.
+  for step in range(2):
+    out = hybrid_dit(**inputs)[0]
+    ok = out.shape == ref_out.shape and _relative(out, ref_out) < 1e-5
+    flag = torch.tensor([int(ok)], dtype=torch.int32)
+    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
+    assert int(flag.item()) == 1, f"Hybrid CP2xTP2-SP step {step} mismatch"
+  assert cache_dit.summary(hybrid_dit)[-1].cached_steps == [1]
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="needs Gloo")
+def test_minimax_h3_image_hybrid_cp2_tp2_sp_dbcache_gloo(tmp_path):
+  from test_minimax_h3_tp_tiny import _run_gloo
+
+  mp.spawn(
+    _run_gloo,
+    args=(4, f"file://{tmp_path}/hybrid-cp2-tp2-sp", _check_hybrid_cp2_tp2_sp_dbcache),
+    nprocs=4,
+  )
+
+
+def _run_hybrid_tp_sp_ulysses_cuda(rank: int, port: int) -> None:
+  import cache_dit
+  from cache_dit import QuantizeConfig
+  from cache_dit.distributed.tp_overlap import release_tp_overlap
+
+  os.environ["MASTER_ADDR"] = "127.0.0.1"
+  os.environ["MASTER_PORT"] = str(port)
+  torch.cuda.set_device(rank)
+  torch.distributed.init_process_group("cpu:gloo,cuda:nccl", rank=rank, world_size=4)
+  device = torch.device(f"cuda:{rank}")
+  try:
+
+    def _assert_all(cond: bool, msg: str) -> None:
+      flag = torch.tensor([int(cond)], device=device, dtype=torch.int32)
+      torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
+      assert int(flag.item()) == 1, msg
+
+    # Head-chunk + UAA + FP8 quant comm + Native TP-SP + tp_overlap + FP8 fused MLP.
+    inputs = _inputs(device, dtype=torch.bfloat16, image_rows=8, text_tokens=5)
+    ref = _build(device,
+                 dtype=torch.bfloat16,
+                 num_heads=8,
+                 head_dim=32,
+                 hidden_size=64,
+                 ffn_dim=128)
+    with torch.no_grad():
+      ref_out = ref(**inputs)[0]
+    dit = _build(device,
+                 dtype=torch.bfloat16,
+                 num_heads=8,
+                 head_dim=32,
+                 hidden_size=64,
+                 ffn_dim=128)
+    cache_dit.enable_cache(
+      dit,
+      parallelism_config=ParallelismConfig(
+        ulysses_size=2,
+        tp_size=2,
+        tp_backend="native",
+        tp_sequence_parallel=True,
+        tp_overlap=True,
+        ulysses_anything=True,
+        ulysses_head_chunk=True,
+        ulysses_head_chunk_groups=2,
+        quant_communicate_kwargs={
+          "bits": 8,
+          "quant_type": "per_group_16"
+        },
+      ),
+      quantize_config=QuantizeConfig(quant_type="float8_per_row",
+                                     backend="cache_dit",
+                                     fp8_fused_mlp=True),
+    )
+    try:
+      with torch.no_grad():
+        out0 = dit(**inputs)[0]
+        out1 = dit(**inputs)[0]
+      _assert_all(
+        _relative(out0, ref_out) < 0.05 and torch.equal(out0, out1),
+        f"head_chunk+UAA+FP8+overlap parity failed: rel={_relative(out0, ref_out):.3e}")
+    finally:
+      release_tp_overlap(dit)
+  finally:
+    torch.distributed.destroy_process_group()
+
+
+def _has_peer_sm120_gpus(count: int) -> bool:
+  from cache_dit.kernels import cuda_ext_is_available
+
+  if not cuda_ext_is_available() or torch.cuda.device_count() < count:
+    return False
+  if any(torch.cuda.get_device_capability(i) != (12, 0) for i in range(count)):
+    return False
+  return all(
+    torch.cuda.can_device_access_peer(i, j) for i in range(count) for j in range(count) if i != j)
+
+
+@pytest.mark.skipif(not _has_peer_sm120_gpus(4), reason="needs four peer SM120 GPUs and _C_ops")
+def test_minimax_h3_image_hybrid_tp_sp_ulysses_strategies_cuda():
+  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+  mp.spawn(_run_hybrid_tp_sp_ulysses_cuda, args=(port, ), nprocs=4, join=True)
