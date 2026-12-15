@@ -7,6 +7,8 @@ import torch
 from diffusers import DiffusionPipeline
 
 from ..caching import BlockAdapter
+from ..distributed.config import module_tp_flags, validate_tp_compatibility
+from ..distributed.parallel.hooks import unwrap_module
 from ..logger import init_logger
 from ..utils import check_parallelized, get_rank_device, is_modular_pipeline, resolve_pipe
 from .layerwise import _default_module_filter
@@ -65,6 +67,17 @@ def maybe_cpu_offload(
       assert pipe is not None, "Please enable cpu offload manually if pipe is None."
     else:
       pipe = pipe_or_adapter
+
+    # TODO(tp-sp): cpu_offload / sequential_cpu_offload are not yet supported with native TP-SP
+    # or active TP overlap.
+    for _, target in _resolve_generic_offload_targets(pipe):
+      tp_backend, tp_overlap, tp_sp = module_tp_flags(target)
+      validate_tp_compatibility(
+        tp_backend=tp_backend,
+        tp_overlap=tp_overlap,
+        tp_sequence_parallel=tp_sp,
+        offload_type="sequential_cpu_offload" if args.sequential_cpu_offload else "cpu_offload",
+      )
 
     pipe_cls_name = pipe.__class__.__name__
     if is_modular_pipeline(pipe):
@@ -584,6 +597,7 @@ def maybe_adaln_host_residency(
   # rebinds `parameter.data`, so a `module.to()` afterwards would copy those tables back and leave
   # the mirror stale. `--parallel-config tp=N` only places the sharded projections, so the
   # replicated parts (`proj_in`, `token_refiner`, the rope buffer) still need this move.
+  overlap_transformers: list[torch.nn.Module] = []
   for name, module in targets:
     if not _is_transformer(name, module):
       continue
@@ -591,6 +605,15 @@ def maybe_adaln_host_residency(
       _move_to_device_without_adaln(module, device)
     else:
       module.to(device)
+    # TODO(tp-sp): Activate deferred native TP overlap once resident transformer weights are on GPU.
+    root = unwrap_module(module)
+    if getattr(root, "_cache_dit_tp_overlap_pending", False):
+      delattr(root, "_cache_dit_tp_overlap_pending")
+      overlap_transformers.append(root)
+  if overlap_transformers:
+    from ..distributed.tp_overlap import enable_tp_overlap
+
+    enable_tp_overlap(overlap_transformers)
 
   installed = False
   for name, module in targets:

@@ -1,4 +1,5 @@
 import copy
+import sys
 import torch
 from typing import Any, Tuple, List, Union, Optional
 from diffusers import DiffusionPipeline, ModelMixin
@@ -11,12 +12,14 @@ from .cache_contexts import CalibratorConfig
 from .cache_contexts.cache_config import normalize_cache_mode
 from .params_modifier import ParamsModifier
 from ..distributed import ParallelismConfig
+from ..distributed.config import validate_tp_compatibility
 from ..distributed.dispatch import _enable_parallelism
 from ..quantization import QuantizeConfig
 from ..quantization import quantize
 from ..utils import check_controlnet
 from ..utils import parse_extra_modules
 from ..utils import is_pipeline
+from ..utils import iter_transformer_modules
 from ..utils import resolve_pipe
 from ..logger import init_logger
 from ..attention import set_attn_backend
@@ -40,6 +43,12 @@ def _apply_cache_mode(cache_config: Optional[DBCacheConfig],
   explicit_mode = normalize_cache_mode(mode)
   cache_config.mode = explicit_mode or normalize_cache_mode(cache_config.mode)
   return cache_config
+
+
+# TODO(tp-sp): Zero-import check for the temporary AdaLN deferred-device-move patch on native TP.
+def _is_tp_device_move_deferred() -> bool:
+  sharding = sys.modules.get("cache_dit.distributed.tp.sharding")
+  return bool(sharding is not None and sharding.is_tp_device_move_deferred())
 
 
 def check_min_bn_blocks(
@@ -74,6 +83,88 @@ def check_min_bn_blocks(
         f"`Bn_compute_blocks >= {min_bn}` (got {bn_compute_blocks}): the plan gathers a module "
         "output on the last block, which the cached path only executes inside the Bn group. Set "
         "`DBCacheConfig(Bn_compute_blocks=1)` or disable the cache.")
+
+
+# TODO(tp-sp): Cross-config compatibility gate rejecting unsupported quantization/cache/offload
+# combinations on tp_backend='native' / tp_sequence_parallel=True / tp_overlap=True.
+def _validate_tp_quantize_configs(
+  pipe_or_adapter: Any,
+  cache_config: Optional[DBCacheConfig],
+  parallelism_config: Optional[ParallelismConfig],
+  quantize_config: Optional[QuantizeConfig],
+  params_modifiers: Any = None,
+) -> None:
+  if (parallelism_config is None and quantize_config is None and cache_config is None
+      and params_modifiers is None):
+    return
+  attached_mods = (BlockAdapter.flatten([
+    pipe_or_adapter.transformer
+  ]) if isinstance(pipe_or_adapter, BlockAdapter) and pipe_or_adapter.transformer is not None else
+                   [mod for _, mod in iter_transformer_modules(pipe_or_adapter)])
+  par_configs = [
+    pc for pc in (
+      parallelism_config,
+      *(getattr(mod, "_parallelism_config", None) for mod in attached_mods),
+    ) if isinstance(pc, ParallelismConfig) and (
+      pc.tp_backend == "native" or pc.tp_overlap or pc.tp_sequence_parallel)
+  ]
+  if not par_configs:
+    return
+
+  cache_configs = [cache_config] if cache_config is not None else []
+  if params_modifiers is not None:
+    for modifier in BlockAdapter.flatten([params_modifiers]):
+      mod_cache = getattr(modifier, "_context_kwargs", {}).get("cache_config")
+      if mod_cache is not None:
+        cache_configs.append(mod_cache)
+  for obj in (pipe_or_adapter, *attached_mods):
+    ctx_mgr = getattr(obj, "_context_manager", None)
+    for ctx in getattr(ctx_mgr, "_cached_context_manager", {}).values():
+      if getattr(ctx, "cache_config", None) is not None:
+        cache_configs.append(ctx.cache_config)
+  enable_seacache = any(getattr(cfg, "enable_seacache", False) for cfg in cache_configs)
+  enable_softcache = any(getattr(cfg, "enable_softcache", False) for cfg in cache_configs)
+
+  quant_configs = [
+    qc for qc in (
+      quantize_config,
+      *(getattr(mod, "_quantize_config", None) for mod in attached_mods),
+    ) if isinstance(qc, QuantizeConfig)
+  ]
+  primary_quant_types = {qc.quant_type for qc in quant_configs if isinstance(qc.quant_type, str)}
+  plan_quant_types = {
+    qt
+    for qc in quant_configs
+    for qt in (qc.precision_plan or {}).values() if isinstance(qt, str)
+  }
+  svdq_offload = any(
+    bool(
+      qc.get_svdq_kwargs().get("layerwise_offload")
+      or qc.get_svdq_kwargs().get("offload_quantized_layers_to_cpu")) for qc in quant_configs
+    if qc.is_svdq())
+  svdq_few_shot = (
+    isinstance(quantize_config, QuantizeConfig) and quantize_config.is_svdq_dq_few_shot()
+    or any(getattr(mod, "_svdq_pending_quantization", False) for mod in attached_mods))
+
+  quant_checks = [(qt, True) for qt in (primary_quant_types or (None, ))] + [
+    (qt, False) for qt in plan_quant_types
+  ]
+  for pc in par_configs:
+    offload_types = [t for t in (pc.ray_offload_type, "svdq" if svdq_offload else None) if t]
+    for offload_type in offload_types or [None]:
+      for qt, check_sp in quant_checks:
+        validate_tp_compatibility(
+          tp_backend=pc.tp_backend,
+          tp_overlap=pc.tp_overlap,
+          tp_sequence_parallel=pc.tp_sequence_parallel if check_sp else False,
+          tp_size=pc.tp_size,
+          ulysses_async=bool(pc.ulysses_async),
+          quant_type=qt,
+          offload_type=offload_type,
+          svdq_few_shot=svdq_few_shot,
+          enable_seacache=enable_seacache,
+          enable_softcache=enable_softcache,
+        )
 
 
 def enable_cache(
@@ -158,6 +249,9 @@ def enable_cache(
     >>> stats = cache_dit.summary(pipe)
   """
   ray_enabled = isinstance(parallelism_config, ParallelismConfig) and parallelism_config.use_ray
+  if ray_enabled:
+    _validate_tp_quantize_configs(pipe_or_adapter, cache_config, parallelism_config,
+                                  quantize_config, params_modifiers=params_modifiers)
   auto = kwargs.pop("auto", False)
   probe_fake = kwargs.pop("probe_fake", True)
   cache_mode = kwargs.pop("mode", None)
@@ -366,7 +460,12 @@ def _enable_cache_impl(
     >>> output = pipe(...)
     >>> stats = cache_dit.summary(pipe)
   """
-  # Precheck for compatibility of different configurations
+  # Precheck for TP and quantization configuration compatibility
+  _validate_tp_quantize_configs(pipe_or_adapter,
+                                cache_config,
+                                parallelism_config,
+                                quantize_config,
+                                params_modifiers=params_modifiers)
   auto = kwargs.pop("auto", False)
   probe_fake = kwargs.pop("probe_fake", True)
   cache_mode = kwargs.pop("mode", None)
@@ -582,11 +681,13 @@ def _enable_cache_impl(
       adapter = BlockAdapterRegister.get_adapter(pipe_or_adapter,
                                                  skip_post_init=cache_config is None)
       if adapter is None:
-        assert hasattr(pipe_or_adapter,
-                       "transformer"), ("The given DiffusionPipeline does not have "
-                                        "a 'transformer' attribute, cannot enable "
-                                        "parallelism.")
-        transformers = [pipe_or_adapter.transformer]
+        transformers = [
+          transformer for _, transformer in iter_transformer_modules(pipe_or_adapter)
+          if isinstance(transformer, torch.nn.Module)
+        ]
+        assert transformers, ("The given DiffusionPipeline does not have "
+                              "a 'transformer' attribute, cannot enable "
+                              "parallelism.")
       else:
         adapter = BlockAdapter.normalize(adapter,
                                          unique=False,
@@ -641,6 +742,21 @@ def _enable_cache_impl(
 
   # Enable quantization if quantize_config is provided.
   if quantize_config is not None:
+    # TODO(tp-sp): Native TP places sharded TensorParallelLinear weights on GPU during sharding
+    # while unsharded replicated layers may still sit on CPU; align the whole module to the rank
+    # device before quantize() unless AdaLN offload deferred device moves.
+    align_tp_device = (parallelism_config is not None
+                       and parallelism_config.tp_backend == "native"
+                       and not _is_tp_device_move_deferred())
+
+    def _quantize_module(module: torch.nn.Module, config: QuantizeConfig) -> torch.nn.Module:
+      if align_tp_device and getattr(module, "_cache_dit_tp_runtime", None) is not None:
+        target_device = next((p.device for p in module.parameters() if p.device.type != "cpu"),
+                             None)
+        if target_device is not None:
+          module.to(target_device)
+      return quantize(module, quantize_config=config)
+
     # By default, we will try to apply quantization to transformer module(s)
     # for better performance. User can specify the quantization modules more
     # precisely with quantize_config.components_to_quantize. For example,
@@ -650,7 +766,7 @@ def _enable_cache_impl(
     if quantize_config.components_to_quantize is None:
       for i, transformer in enumerate(transformers):
         # Enable quantization for the transformer inplace
-        transformers[i] = quantize(transformer, quantize_config=quantize_config)
+        transformers[i] = _quantize_module(transformer, quantize_config)
     else:
       # Expand the quantize_config with multiple components to multiple simple
       # configs with single component.
@@ -669,13 +785,19 @@ def _enable_cache_impl(
             # _actual_module_name attribute if exists.
             name = getattr(component, "_actual_module_name", name)
             # Enable quantization for the specified component inplace
-            quantized_component = quantize(component, quantize_config=config)
+            quantized_component = _quantize_module(component, config)
             setattr(pipe, name, quantized_component)
 
-  if getattr(parallelism_config, "tp_overlap", False):
-    from ..distributed.tp_overlap import enable_tp_overlap
+  if parallelism_config is not None and parallelism_config.tp_overlap:
+    # TODO(tp-sp): Defer enable_tp_overlap() until maybe_adaln_host_residency() moves resident
+    # native-TP weights onto GPU.
+    if parallelism_config.tp_backend == "native" and _is_tp_device_move_deferred():
+      for transformer in transformers:
+        transformer._cache_dit_tp_overlap_pending = True
+    else:
+      from ..distributed.tp_overlap import enable_tp_overlap
 
-    enable_tp_overlap(transformers)
+      enable_tp_overlap(transformers)
 
   # The auto path swapped in an adapter; hand back what the caller passed instead.
   return auto_return if auto_return is not None else pipe_or_adapter

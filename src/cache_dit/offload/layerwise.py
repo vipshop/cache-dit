@@ -56,6 +56,7 @@ from typing import Any, Callable, Iterable
 import torch
 from torch import nn
 
+from ..distributed.config import module_tp_flags, validate_tp_compatibility
 from ..logger import init_logger
 
 try:
@@ -2164,6 +2165,15 @@ def _apply_layerwise_offload(
   :returns: A handle that can remove the registered hooks. The same handle is also attached to
     ``root_module`` and can be removed later with ``remove_layerwise_offload(root_module)``.
   """
+
+  # TODO(tp-sp): Layerwise offload is not yet supported with native TP / TP-SP or TP overlap.
+  tp_backend, tp_overlap, tp_sequence_parallel = module_tp_flags(root_module)
+  validate_tp_compatibility(
+    tp_backend=tp_backend,
+    tp_overlap=tp_overlap,
+    tp_sequence_parallel=tp_sequence_parallel,
+    offload_type="layerwise",
+  )
 
   resolved_onload_device = torch.device(onload_device)
   resolved_offload_device = torch.device(offload_device)
