@@ -13,7 +13,6 @@ from .params_modifier import ParamsModifier
 from ..distributed import ParallelismConfig
 from ..distributed.config import validate_tp_compatibility
 from ..distributed.dispatch import _enable_parallelism
-from ..distributed.tp.sharding import is_tp_device_move_deferred
 from ..quantization import QuantizeConfig
 from ..quantization import quantize
 from ..utils import check_controlnet
@@ -696,6 +695,8 @@ def _enable_cache_impl(
 
   # Enable quantization if quantize_config is provided.
   if quantize_config is not None:
+    from ..distributed.tp.sharding import is_tp_device_move_deferred
+
     align_tp_device = (parallelism_config is not None and parallelism_config.tp_enabled()
                        and not is_tp_device_move_deferred())
 
@@ -740,6 +741,8 @@ def _enable_cache_impl(
             setattr(pipe, name, quantized_component)
 
   if getattr(parallelism_config, "tp_overlap", False):
+    from ..distributed.tp.sharding import is_tp_device_move_deferred
+
     if any(
         getattr(transformer, "_svdq_pending_quantization", False) for transformer in transformers):
       from ..quantization.svdquant.deferred import (

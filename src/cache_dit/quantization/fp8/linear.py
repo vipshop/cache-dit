@@ -204,11 +204,10 @@ class QW8A8Linear(nn.Module):
       dtype=torch.bfloat16,
     )
     quant_weight = weight.to(device=quantize_device, dtype=torch.bfloat16).contiguous()
-    quant_weight = F.pad(
-      quant_weight,
-      (0, module.quantized_in_features - in_features, 0,
-       module.quantized_out_features - out_features),
-    )
+    pad_in = module.quantized_in_features - in_features
+    pad_out = module.quantized_out_features - out_features
+    if pad_in or pad_out:
+      quant_weight = F.pad(quant_weight, (0, pad_in, 0, pad_out))
     qweight, wscales = fp8_quantize(quant_weight, mode=mode, is_weight=True)
     module.qweight.copy_(qweight.to(weight.device))
     module.wscales.copy_(wscales.to(weight.device))

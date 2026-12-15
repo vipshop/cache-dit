@@ -119,7 +119,9 @@ class NucleusMoETensorParallelismPlanner(TensorParallelismPlanner):
     parallelize_module(module=transformer, device_mesh=tp_mesh, parallelize_plan=transformer_plan)
     layer_plans.append(transformer_plan)
 
-    local_q_rows = transformer.transformer_blocks[0].attn.to_q.local_out_features
+    q_proj = transformer.transformer_blocks[0].attn.to_q
+    local_q_rows = (q_proj.local_out_features
+                    if hasattr(q_proj, "local_out_features") else q_proj.weight.to_local().shape[0])
     if local_q_rows != (heads // tp_size) * transformer.config.attention_head_dim:
       raise ValueError(f"Sharded Q projection has {local_q_rows} rows per rank, expected "
                        f"{heads // tp_size} heads x {transformer.config.attention_head_dim} "

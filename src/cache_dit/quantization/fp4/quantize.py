@@ -24,6 +24,8 @@ def _supported_reason(linear: nn.Linear) -> str | None:
   weight = getattr(linear, "weight", None)
   if weight is None or weight.dim() != 2:
     return "weight is not 2D"
+  if type(weight).__name__ == "DTensor":
+    return "DTensor/TP weights are not supported by cache-dit NVFP4"
   if weight.dtype != torch.bfloat16:
     return f"weight dtype {weight.dtype} != bfloat16"
   return None

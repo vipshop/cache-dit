@@ -365,7 +365,9 @@ class Kandinsky6TensorParallelismPlanner(TensorParallelismPlanner):
         layer_plans.append(layer_plan)
 
     first_block = transformer.visual_transformer_blocks[0]
-    local_q_rows = first_block.video_dec_block.self_attention.to_query.local_out_features
+    q_proj = first_block.video_dec_block.self_attention.to_query
+    local_q_rows = (q_proj.local_out_features
+                    if hasattr(q_proj, "local_out_features") else q_proj.weight.to_local().shape[0])
     expected = (transformer.config.model_dim // head_dim // tp_size) * head_dim
     if local_q_rows != expected:
       raise ValueError(f"Sharded video Q projection has {local_q_rows} rows per rank, expected "

@@ -185,10 +185,12 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     default=None,
     help="Quantize the transformer and optionally the primary text encoder. The first bare entry "
     "selects the transformer type, e.g. 'float8_per_row,text:float8_wo'. Other keys include "
-    "backend, exclude_layers, regional_quantize, per_tensor_fallback, fp8_fused_mlp and "
-    "fp4_fused_mlp. Common values: 'float8' (= float8_per_row), 'float8,cache_dit', "
-    "'nvfp4', 'SVDQ,rank=32' (NVFP4 DQ on sm120, else INT4 DQ), and 'w8a8_npu' for "
-    "single-device Ascend generate or serve. VAE quantization is not supported.",
+    "backend, exclude_layers, regional_quantize, per_tensor_fallback (TorchAO FP8 on the default "
+    "PyTorch DTensor TP path; ignored by native zero-DTensor TP), fp8_fused_mlp (TP only on the "
+    "explicit native zero-DTensor runtime) and fp4_fused_mlp. Common values: 'float8' "
+    "(= float8_per_row), 'float8,cache_dit', 'nvfp4', 'SVDQ,rank=32' (NVFP4 DQ on sm120, else "
+    "INT4 DQ), and 'w8a8_npu' for single-device Ascend generate or serve. VAE quantization is "
+    "not supported.",
   )
   parser.add_argument(
     "--svdq-config",
@@ -209,10 +211,12 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     default=None,
     help="Enable parallelism; options as a comma separated key=value list. The degrees are "
     "'ulysses', 'ring' and 'tp' (their product must equal the number of processes). Components: "
-    "'vae=true', 'text=true', 'controlnet=true'. 'local_weight_shards=true' initializes supported "
-    "TP weights from CPU slices. 'tp_overlap=true' enables SM120 GEMM + PCIe AllReduce "
-    "overlap on TP2/TP4 for native FP8, SVDQ W8A8, and BF16 rowwise layers. Ulysses and Ring "
-    "options are accepted too.",
+    "'vae=true', 'text=true', 'controlnet=true'. Plain 'tp=N' keeps the default PyTorch DTensor "
+    "TP path. 'tp_overlap=true' or 'tp_sequence_parallel=true' explicitly opts into the native "
+    "zero-DTensor TP runtime: 'tp_overlap=true' enables SM120 GEMM + PCIe AllReduce/RS/AG "
+    "overlap on TP2/TP4, and 'tp_sequence_parallel=true' enables 2D sequence parallelism inside "
+    "the TP group. 'local_weight_shards=true' initializes supported TP weights from CPU slices. "
+    "Ulysses and Ring options are accepted too.",
   )
   parser.add_argument(
     "--launcher",

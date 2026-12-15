@@ -814,3 +814,33 @@ def test_zero_dtensor_sp_collectives_and_emulated_ar_gloo(tmp_path, tp_size: int
     args=(tp_size, f"file://{tmp_path}/sp-gloo-tp{tp_size}", _check_sp_collectives_gloo),
     nprocs=tp_size,
   )
+
+
+def test_text_encoder_record_plans_records_replicate_style_flags() -> None:
+  from torch.distributed.tensor import Replicate
+  from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel
+
+  from cache_dit.distributed.text_encoders.register import TextEncoderTensorParallelismPlanner
+
+  planner = TextEncoderTensorParallelismPlanner()
+  encoder = nn.Module()
+  encoder.proj = nn.Linear(4, 4)
+  planner.record_plans(
+    encoder,
+    [{
+      "proj": ColwiseParallel(output_layouts=Replicate()),
+      "out": RowwiseParallel(),
+    }],
+  )
+  assert encoder._tp_layer_style_flags == {"proj": (True, True), "out": (False, True)}
+  assert encoder._colwise_layers == ["proj"]
+  assert encoder._rowwise_layers == ["out"]
+  with pytest.raises(ValueError, match="conflicting replicate layouts"):
+    planner.record_plans(
+      encoder,
+      [{
+        "proj": ColwiseParallel(output_layouts=Replicate()),
+      }, {
+        "proj": ColwiseParallel(),
+      }],
+    )

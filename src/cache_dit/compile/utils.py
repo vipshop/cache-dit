@@ -7,6 +7,9 @@ from ..logger import init_logger
 
 logger = init_logger(__name__)
 
+_UNSET = object()
+_AUTO_GRAPH_PARTITION_STATE: tuple[int, object] | None = None
+
 
 def set_compile_configs(
     descent_tuning: bool = True,  # more compiling times but may get better performance.
@@ -110,10 +113,27 @@ def set_compile_configs(
     ):
       inductor_config.cutedsl_enable_autotuning = cutedsl_enable_autotuning
 
+    global _AUTO_GRAPH_PARTITION_STATE
+    auto_graph_partition = False
     if graph_partition is None and cuda_graphs and tp_overlap:
       graph_partition = False
-    if graph_partition is not None and hasattr(inductor_config, "graph_partition"):
-      inductor_config.graph_partition = graph_partition
+      auto_graph_partition = True
+    saved_state = _AUTO_GRAPH_PARTITION_STATE
+    saved_previous = (saved_state[1] if saved_state is not None
+                      and saved_state[0] == id(inductor_config) else _UNSET)
+    if graph_partition is not None:
+      if hasattr(inductor_config, "graph_partition"):
+        if auto_graph_partition:
+          if saved_previous is _UNSET:
+            saved_previous = getattr(inductor_config, "graph_partition", _UNSET)
+          _AUTO_GRAPH_PARTITION_STATE = (id(inductor_config), saved_previous)
+        else:
+          _AUTO_GRAPH_PARTITION_STATE = None
+        inductor_config.graph_partition = graph_partition
+    elif saved_previous is not _UNSET:
+      if hasattr(inductor_config, "graph_partition"):
+        inductor_config.graph_partition = saved_previous
+      _AUTO_GRAPH_PARTITION_STATE = None
 
     if not descent_tuning:
       return

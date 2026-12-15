@@ -195,3 +195,171 @@ def _run_tp_torchao_suite(rank: int, world_size: int) -> None:
 @_NEEDS_2_GPUS
 def test_torchao_tp_shard_suite() -> None:
   torch.multiprocessing.spawn(_run_tp_torchao_suite, args=(2, ), nprocs=2, join=True)
+
+
+def _run_excluded_bf16(rank: int, world_size: int) -> None:
+  """A layer excluded from quantization keeps its bf16 shard, without any DTensor left."""
+  from torch.distributed.tensor import DTensor
+
+  from cache_dit.distributed.tp.sharding import use_legacy_dtensor_tp
+  from cache_dit.quantization.torchao.quantize_ao import (_finalize_local_shards,
+                                                          _localize_dtensor_linears)
+
+  os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+  os.environ.setdefault("MASTER_PORT", "29595")
+  dist.init_process_group("nccl", rank=rank, world_size=world_size)
+  torch.cuda.set_device(rank)
+  mesh = DeviceMesh("cuda", list(range(world_size)))
+
+  torch.manual_seed(0)
+  holder = nn.Module()
+  holder.fc = nn.Linear(256, 256, bias=True).cuda()
+  with torch.no_grad():
+    holder.fc.weight.normal_()
+    holder.fc.bias.normal_()
+  full_weight = holder.fc.weight.detach().clone()
+  full_bias = holder.fc.bias.detach().clone()
+  holder._tp_layer_style_flags = {"fc": (False, True)}
+  with use_legacy_dtensor_tp():
+    parallelize_module(holder, mesh, {"fc": ColwiseParallel(output_layouts=Replicate())})
+
+  localized = _localize_dtensor_linears(holder)
+  assert localized, "the sharded layer must be localized"
+  _finalize_local_shards(localized)
+
+  assert not isinstance(holder.fc.weight, DTensor)
+  assert holder.fc.in_features == 256 and holder.fc.out_features == 256
+  x = torch.randn(8, 256, device="cuda")
+  torch.testing.assert_close(holder.fc(x),
+                             F.linear(x, full_weight, full_bias),
+                             rtol=1e-4,
+                             atol=1e-4)
+
+  if rank == 0:
+    print("excluded bf16 TP shard: ok")
+  dist.destroy_process_group()
+
+
+@_NEEDS_2_GPUS
+def test_excluded_layer_stays_a_plain_local_shard() -> None:
+  torch.multiprocessing.spawn(_run_excluded_bf16, args=(2, ), nprocs=2, join=True)
+
+
+def _run_perrow_quantize_ao(rank: int, world_size: int) -> None:
+  """quantize_ao + float8_per_row under TP localizes shards; no per-tensor fallback."""
+  os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+  os.environ.setdefault("MASTER_PORT", "29621")
+  dist.init_process_group("nccl", rank=rank, world_size=world_size)
+  torch.cuda.set_device(rank)
+  mesh = DeviceMesh("cuda", list(range(world_size)))
+
+  from torch.distributed.tensor import DTensor
+
+  from cache_dit.distributed.tp.sharding import use_legacy_dtensor_tp
+  from cache_dit.quantization.config import QuantizeConfig
+  from cache_dit.quantization.torchao.quantize_ao import quantize_ao
+
+  torch.manual_seed(0)
+  N, K = 256, 256
+  module = nn.Module()
+  module.row = nn.Linear(K, N, bias=False).cuda().to(torch.bfloat16)
+  module.col = nn.Linear(K, N, bias=False).cuda().to(torch.bfloat16)
+  with torch.no_grad():
+    module.row.weight.normal_()
+    module.col.weight.normal_()
+  full_row = module.row.weight.detach().clone()
+  full_col = module.col.weight.detach().clone()
+
+  with use_legacy_dtensor_tp():
+    parallelize_module(module, mesh, {"row": RowwiseParallel(), "col": ColwiseParallel()})
+  module._tp_layer_style_flags = {"row": (False, True), "col": (True, False)}
+  module._rowwise_layers = ["row"]
+  module._colwise_layers = ["col"]
+
+  module = quantize_ao(
+    module, QuantizeConfig(quant_type="float8_per_row", backend="torchao", regional_quantize=False))
+
+  assert not isinstance(module.row.weight, DTensor), "rowwise weight must be localized"
+  assert not isinstance(module.col.weight, DTensor), "colwise weight must be localized"
+  assert is_torchao_quantized_weight(module.row.weight), "rowwise weight must be quantized"
+  assert is_torchao_quantized_weight(module.col.weight), "colwise weight must be quantized"
+  assert getattr(module, "_cache_dit_requantize_shards", False) is False
+
+  gen = torch.Generator().manual_seed(42)
+  x = torch.randn(8, K, generator=gen, dtype=torch.bfloat16).cuda()
+  with torch.no_grad():
+    out_row = module.row(x)
+    out_col = module.col(x)
+  chunk = N // world_size
+  assert out_row.shape == (8, N), f"rowwise output {tuple(out_row.shape)}"
+  assert out_col.shape == (8, chunk), f"colwise output {tuple(out_col.shape)}"
+
+  ref_row = F.linear(x, full_row)
+  ref_col = F.linear(x, full_col)[:, rank * chunk:(rank + 1) * chunk]
+  rel_row = _rel_error(out_row, ref_row)
+  rel_col = _rel_error(out_col, ref_col)
+  assert rel_row < 0.1, f"rowwise TP per_row rel_err={rel_row:.4f}"
+  assert rel_col < 0.1, f"colwise TP per_row rel_err={rel_col:.4f}"
+
+  if rank == 0:
+    print("torchao per_row TP local-shard quantize_ao: ok")
+  dist.destroy_process_group()
+
+
+@_NEEDS_2_GPUS
+def test_torchao_per_row_tp_local_shard() -> None:
+  torch.multiprocessing.spawn(_run_perrow_quantize_ao, args=(2, ), nprocs=2, join=True)
+
+
+def _run_nvfp4_quantize_ao(rank: int, world_size: int) -> None:
+  """quantize_ao + nvfp4 under TP auto-localizes even without recorded style flags."""
+  os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+  os.environ.setdefault("MASTER_PORT", "29623")
+  dist.init_process_group("nccl", rank=rank, world_size=world_size)
+  torch.cuda.set_device(rank)
+  mesh = DeviceMesh("cuda", list(range(world_size)))
+
+  from torch.distributed.tensor import DTensor
+
+  from cache_dit.distributed.tp.sharding import use_legacy_dtensor_tp
+  from cache_dit.quantization.config import QuantizeConfig
+  from cache_dit.quantization.torchao.quantize_ao import quantize_ao
+
+  torch.manual_seed(0)
+  N, K = 256, 256
+  module = nn.Module()
+  module.row = nn.Linear(K, N, bias=False).cuda().to(torch.bfloat16)
+  with torch.no_grad():
+    module.row.weight.normal_()
+  full_row = module.row.weight.detach().clone()
+
+  with use_legacy_dtensor_tp():
+    parallelize_module(module, mesh, {"row": RowwiseParallel()})
+
+  module = quantize_ao(
+    module,
+    QuantizeConfig(quant_type="nvfp4_weight_only", backend="torchao", regional_quantize=False))
+
+  assert not isinstance(module.row.weight, DTensor), "nvfp4 weight must be localized"
+  assert is_torchao_quantized_weight(module.row.weight), "nvfp4 weight must be quantized"
+
+  gen = torch.Generator().manual_seed(42)
+  x = torch.randn(8, K, generator=gen, dtype=torch.bfloat16).cuda()
+  with torch.no_grad():
+    out_row = module.row(x)
+  assert out_row.shape == (8, N), f"rowwise output {tuple(out_row.shape)}"
+  ref_row = F.linear(x, full_row)
+  rel_row = _rel_error(out_row, ref_row)
+  assert rel_row < 0.3, f"nvfp4 TP rel_err={rel_row:.4f}"
+
+  if rank == 0:
+    print("torchao nvfp4 flagless TP auto-localize: ok")
+  dist.destroy_process_group()
+
+
+def test_torchao_nvfp4_tp_auto_localize_flagless() -> None:
+  if torch.cuda.device_count() < 2:
+    pytest.skip("needs two GPUs")
+  if torch.cuda.is_available() and torch.cuda.get_device_capability(0) < (10, 0):
+    pytest.skip("NVFP4 requires Blackwell or newer GPUs (>=sm100)")
+  torch.multiprocessing.spawn(_run_nvfp4_quantize_ao, args=(2, ), nprocs=2, join=True)

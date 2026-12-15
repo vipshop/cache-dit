@@ -889,36 +889,24 @@ def _infer_hidden_output_index(
   if hidden_index is not None:
     return hidden_index
 
-  # Interior blocks preserve matching in/out hidden shape under CP/TP-SP (block 0 splits, last
-  # block may gather); if none match (e.g. a 2-block split+gather stack), compare each block's
-  # outputs against the following block's hidden_states input shape.
-  self_probes = (*calls[1:-1], calls[-1], calls[0]) if len(calls) > 1 else (calls[0], )
-  shape_probes = [
-    *((sample, sample.shapes.get(_hidden_states_id(sample))) for sample in self_probes),
-    *((current, following.shapes.get(_hidden_states_id(following)))
-      for current, following in zip(calls, calls[1:])),
-  ]
-  observed_shapes: list[list[object]] = []
-  for sample, target_shape in shape_probes:
-    sample_output_shapes = [sample.shapes.get(output_id) for output_id in sample.outputs]
-    if sample_output_shapes not in observed_shapes:
-      observed_shapes.append(sample_output_shapes)
-    if target_shape is None or len(sample.outputs) != 2:
-      continue
+  first = calls[0]
+  input_hidden_id = _hidden_states_id(first)
+  output_shapes = [first.shapes.get(output_id) for output_id in first.outputs]
+  if input_hidden_id is not None and len(first.outputs) == 2:
+    input_shape = first.shapes.get(input_hidden_id)
     # Shape matching only carries information when the two outputs actually differ. Two
     # same-shaped outputs make the order unobservable, and picking one would install a wrapper
     # that swaps the streams.
-    if sample_output_shapes[0] == sample_output_shapes[1]:
-      continue
-    matching = [index for index, shape in enumerate(sample_output_shapes) if shape == target_shape]
-    if len(matching) == 1:
-      return matching[0]
+    if output_shapes[0] != output_shapes[1]:
+      matching = [index for index, shape in enumerate(output_shapes) if shape == input_shape]
+      if len(matching) == 1:
+        return matching[0]
 
   raise ValueError(
     f"Can not decide which output of stack '{stack_name}' carries the hidden states: "
-    f"no unambiguous in-stack tensor identity chain and observed output shapes {observed_shapes} "
-    f"do not identify one output against the hidden-states input. Set the block adapter manually, "
-    f"or pass `probe_inputs` that exercise the full stack.")
+    f"no unambiguous in-stack tensor identity chain and output shapes {output_shapes} do not "
+    f"identify one output against the hidden-states input. Set the block adapter manually, or "
+    f"pass `probe_inputs` that exercise the full stack.")
 
 
 def _infer_pattern(calls: List[ProbeCall], stack_name: str) -> ForwardPattern:

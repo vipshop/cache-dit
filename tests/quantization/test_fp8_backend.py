@@ -144,6 +144,40 @@ def test_native_fp8_quantizes_only_supported_repeated_blocks(mode: str) -> None:
 
 
 @requires_native_fp8
+def test_native_fp8_releases_replaced_linears_during_quantization(
+  monkeypatch: pytest.MonkeyPatch, ) -> None:
+  import gc
+  import weakref
+
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  torch.manual_seed(4)
+  model = nn.Sequential(*[nn.Linear(128, 128, bias=False)
+                          for _ in range(4)]).cuda().to(torch.bfloat16)
+  refs = [weakref.ref(layer) for layer in model]
+  alive_at_call: list[list[bool]] = []
+  original = QW8A8Linear.from_linear
+
+  def _wrapped(cls, linear: nn.Linear, mode: str) -> QW8A8Linear:
+    gc.collect()
+    alive_at_call.append([ref() is not None for ref in refs])
+    return original(linear, mode)
+
+  monkeypatch.setattr(QW8A8Linear, "from_linear", classmethod(_wrapped))
+  out = quantize(
+    model,
+    QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False),
+  )
+  assert len(out) == 4
+  assert len(alive_at_call) == 4
+  # Old BF16 linears must be released progressively; otherwise every original weight
+  # stays alive until the last replacement and doubles peak quantization memory.
+  assert alive_at_call[1][0] is False
+  assert alive_at_call[2][:2] == [False, False]
+  assert alive_at_call[3][:3] == [False, False, False]
+
+
+@requires_native_fp8
 def test_native_fp8_forward_tracks_bf16_reference() -> None:
   torch.manual_seed(1)
   model = _Transformer().cuda().to(torch.bfloat16).eval()

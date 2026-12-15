@@ -1509,3 +1509,34 @@ def test_import_cache_dit_does_not_eagerly_load_tp_or_overlap():
           "assert not ops, ops\n")
   proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
   assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_disable_cache_preserves_tp_overlap_sessions_until_explicit_release():
+  """Sharded TP layers depend on persistent overlap sessions; disable_cache keeps them alive."""
+  from cache_dit.distributed.tp_overlap import release_tp_overlap
+
+  pipe = _small_pipe(_RampPipeline)
+  closed = []
+
+  class _FakeOverlapSession:
+
+    def __init__(self) -> None:
+      self._closed = False
+
+    def close(self) -> None:
+      if not self._closed:
+        self._closed = True
+        closed.append(1)
+
+  session = _FakeOverlapSession()
+  pipe.transformer._cache_dit_tp_overlap_sessions = [session]
+  cfg = _config(Fn_compute_blocks=1, max_warmup_steps=0, residual_diff_threshold=1.0)
+  cache_dit.enable_cache(_adapter(pipe), cache_config=cfg)
+  cache_dit.disable_cache(pipe)
+  assert pipe.transformer.__dict__.get("_cache_dit_tp_overlap_sessions") == [session]
+  assert closed == []
+  release_tp_overlap(pipe)
+  assert closed == [1]
+  assert "_cache_dit_tp_overlap_sessions" not in pipe.transformer.__dict__
+  release_tp_overlap(pipe)
+  assert closed == [1]

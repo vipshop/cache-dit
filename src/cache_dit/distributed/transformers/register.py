@@ -5,12 +5,12 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from diffusers.models.modeling_utils import ModelMixin
 from torch.distributed import DeviceMesh, init_device_mesh
-from torch.distributed.tensor.parallel import ParallelStyle
+from torch.distributed.tensor.parallel import ColwiseParallel, ParallelStyle, RowwiseParallel
 
 from ...distributed.parallel import _ContextParallelModelPlan
 from ...logger import init_logger
 from ...platforms import current_platform
-from ..config import ParallelismConfig, validate_tp_compatibility
+from ..config import ParallelismConfig, native_tp_enabled, validate_tp_compatibility
 
 logger = init_logger(__name__)
 
@@ -122,6 +122,9 @@ class TensorParallelismPlanner:
   _supports_local_weight_shards = False
   _supports_tp_sp = False
 
+  def __init__(self):
+    self.layer_plan_records = {}
+
   @abstractmethod
   def _apply(
     self,
@@ -157,6 +160,12 @@ class TensorParallelismPlanner:
     **kwargs,
   ) -> torch.nn.Module:
     validate_planner_tp_sp(type(self), parallelism_config)
+    if not native_tp_enabled(parallelism_config):
+      return self._apply_legacy(
+        transformer=transformer,
+        parallelism_config=parallelism_config,
+        **kwargs,
+      )
     if parallelism_config.tp_overlap or parallelism_config.tp_sequence_parallel:
       quant_config = getattr(transformer, "_quantize_config", None)
       validate_tp_compatibility(
@@ -218,12 +227,7 @@ class TensorParallelismPlanner:
       parallelism_config=parallelism_config,
       **kwargs,
     )
-    if getattr(transformer, "_cache_dit_tp_runtime", None) is None:
-      for submod in transformer.modules():
-        runtime = getattr(submod, "_cache_dit_tp_runtime", None)
-        if runtime is not None:
-          transformer._cache_dit_tp_runtime = runtime
-          break
+    self._backfill_tp_runtime(transformer)
 
     if pending_quantize is not None:
       from ...quantization import quantize
@@ -235,6 +239,139 @@ class TensorParallelismPlanner:
       requantize_native_shards(transformer)
 
     return transformer
+
+  def _apply_legacy(
+    self,
+    transformer: torch.nn.Module,
+    parallelism_config: ParallelismConfig,
+    **kwargs,
+  ) -> torch.nn.Module:
+    """Preserve the legacy PyTorch DTensor planner path by default."""
+    from ...quantization.presharded import apply_tp_plan
+
+    tp_plan = getattr(transformer, "_cache_dit_tp_plan", None)
+    if tp_plan:
+      tp_size = parallelism_config.tp_size or 1
+      recorded_tp = int(tp_plan.get("tp_size", 1))
+      if tp_size != recorded_tp:
+        raise ValueError(f"Checkpoint was converted for tp={recorded_tp}, but tp={tp_size} was "
+                         "requested. Re-convert the checkpoint with the TP degree used at runtime.")
+      recorded_layout = tp_plan.get("sequence_layout", "replicated")
+      if recorded_layout != parallelism_config.sequence_layout:
+        raise ValueError(
+          f"Checkpoint was converted with sequence_layout={recorded_layout!r}, but "
+          f"{parallelism_config.sequence_layout!r} was requested. Reload the checkpoint with "
+          "the sequence layout it was converted for.")
+      apply_tp_plan(transformer, tp_plan, self.mesh(parallelism_config))
+      transformer._rowwise_layers = [
+        path for path, layer in tp_plan.get("layers", {}).items() if layer.get("mode") == "row"
+      ]
+      transformer._colwise_layers = [
+        path for path, layer in tp_plan.get("layers", {}).items() if layer.get("mode") == "col"
+      ]
+      return transformer
+
+    pending_quantize = None
+    pending_native = False
+    if getattr(transformer, "_is_quantized", False):
+      from ...quantization.backend import QuantizeBackend
+      from ...quantization.shard import dequantize_torchao_weights
+
+      config = getattr(transformer, "_quantize_config", None)
+      if config is not None and getattr(config, "backend", None) == QuantizeBackend.TORCHAO:
+        import copy
+
+        pending_quantize = copy.deepcopy(config)
+        dequantize_torchao_weights(transformer)
+        transformer._cache_dit_requantize_shards = True
+        transformer._is_quantized = False
+      elif (config is not None and getattr(config, "backend", None) == QuantizeBackend.CACHE_DIT
+            and getattr(config, "quant_type", "")
+            in ("float8_per_row", "float8_per_tensor", "float8_per_block", "nvfp4")):
+        from ...quantization.native_shard import dequantize_native_weights
+
+        if dequantize_native_weights(transformer):
+          pending_native = True
+          transformer._is_quantized = False
+
+    if getattr(transformer, "_is_quantized", False) and (pending_quantize is None
+                                                         and not pending_native):
+      config = getattr(transformer, "_quantize_config", None)
+      raise ValueError(
+        f"Runtime tensor parallelism cannot re-shard a transformer quantized with "
+        f"quant_type={getattr(config, 'quant_type', None)!r}. Re-quantize after applying TP "
+        "(pass quantize_config to enable_cache with parallelism_config), or load an unquantized "
+        "or pre-sharded checkpoint.")
+
+    from ..tp.sharding import use_legacy_dtensor_tp
+
+    with use_legacy_dtensor_tp():
+      transformer, layer_plans = self._apply(
+        transformer=transformer,
+        parallelism_config=parallelism_config,
+        **kwargs,
+      )
+    self.record_plans(transformer, layer_plans)
+    self._backfill_tp_runtime(transformer)
+
+    if pending_quantize is not None:
+      from ...quantization import quantize
+
+      quantize(transformer, pending_quantize)
+      transformer._cache_dit_requantize_shards = False
+    elif pending_native:
+      from ...quantization.native_shard import requantize_native_shards
+
+      requantize_native_shards(transformer)
+    return transformer
+
+  @staticmethod
+  def _backfill_tp_runtime(transformer: torch.nn.Module) -> None:
+    if getattr(transformer, "_cache_dit_tp_runtime", None) is not None:
+      return
+    for submod in transformer.modules():
+      runtime = getattr(submod, "_cache_dit_tp_runtime", None)
+      if runtime is not None:
+        transformer._cache_dit_tp_runtime = runtime
+        return
+
+  def record_plans(self, transformer: torch.nn.Module, layer_plans: List[Dict[str, ParallelStyle]]):
+    unique_layer_plans = []
+    unique_plan_ids = []
+    seen_plans = set()
+    for layer_plan in layer_plans:
+      plan_id = hash(frozenset(layer_plan.keys()))
+      if plan_id not in seen_plans:
+        seen_plans.add(plan_id)
+        unique_layer_plans.append(layer_plan)
+        unique_plan_ids.append(plan_id)
+
+    rowwise_layers = set()
+    colwise_layers = set()
+    style_flags = {}
+    for plan_id, layer_plan in zip(unique_plan_ids, unique_layer_plans):
+      self.layer_plan_records[plan_id] = layer_plan
+      for layer, parallel_style in layer_plan.items():
+        if isinstance(parallel_style, RowwiseParallel):
+          rowwise_layers.add(layer)
+        elif isinstance(parallel_style, ColwiseParallel):
+          colwise_layers.add(layer)
+        input_layouts = getattr(parallel_style, "input_layouts", ()) or ()
+        output_layouts = getattr(parallel_style, "output_layouts", ()) or ()
+        flags = (
+          any(placement.is_replicate() for placement in input_layouts),
+          any(placement.is_replicate() for placement in output_layouts),
+        )
+        previous = style_flags.setdefault(layer, flags)
+        if previous != flags:
+          raise ValueError(
+            f"Layer plan {layer!r} is recorded with conflicting replicate layouts {previous} and "
+            f"{flags} ({input_layouts} vs {output_layouts}). A quantized TP shard would gather or "
+            "keep the wrong width, so every block must use one layout per layer name.")
+
+    transformer._rowwise_layers = list(rowwise_layers)
+    transformer._colwise_layers = list(colwise_layers)
+    transformer._tp_layer_style_flags = style_flags
 
   def mesh(self, parallelism_config: ParallelismConfig, **kwargs):
     assert (parallelism_config.tp_enabled()

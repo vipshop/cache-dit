@@ -334,6 +334,8 @@ def _quantize_svdq_w8a8(
   """
   if not isinstance(linear, nn.Linear):
     raise TypeError(f"Expected nn.Linear, got {type(linear)}.")
+  if type(linear.weight).__name__ == "DTensor":
+    raise NotImplementedError("SVDQ-FP8 quantization does not support DTensor/TP weights.")
   if linear.weight.dtype == torch.int8:
     raise ValueError(
       "SVDQ-W8A8 does not support INT8; provide BF16 source weights for FP8 quantization.")
@@ -559,6 +561,8 @@ def _quantize_svdq_w4a8(
   """Quantize one BF16 linear into W4A8 using DQ or activation-calibrated PTQ."""
   if not isinstance(linear, nn.Linear):
     raise TypeError(f"Expected nn.Linear, got {type(linear)}.")
+  if type(linear.weight).__name__ == "DTensor":
+    raise NotImplementedError("SVDQ-W4A8 quantization does not support DTensor/TP weights.")
   if linear.weight.dtype != torch.bfloat16:
     raise ValueError(f"SVDQ-W4A8 requires BF16 source weights, got {linear.weight.dtype}.")
   if linear.in_features % 2:
@@ -605,14 +609,15 @@ def _quantize_svdq_w4a8(
 
 def _get_svdq_wNa8_quantizer(precision: str):
   """Return the module-level quantizer for an A8 manifest precision or alias."""
+  from .dtensor import quantize_svdq_w8a8_module
   from .wNaN import _quantize_svdq_wNaN
 
   quantizers = {
     # FP8 is the encoding alias; W8A8 is the weight/activation semantic name.
     "fp8":
-    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w8a8, precision="fp8"),
+    functools.partial(quantize_svdq_w8a8_module, precision="fp8"),
     "w8a8":
-    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w8a8, precision="w8a8"),
+    functools.partial(quantize_svdq_w8a8_module, precision="w8a8"),
     "w4a8":
     functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w4a8, precision="w4a8"),
   }

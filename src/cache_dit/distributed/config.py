@@ -1,6 +1,8 @@
 import torch
 import dataclasses
 import torch.distributed as dist
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional, Dict, Any, List, Union
 from .backend import ParallelismBackend
 from .quant_utils import normalize_quant_communicate_kwargs
@@ -10,6 +12,37 @@ logger = init_logger(__name__)
 _MAX_HEAD_GROUPS = 4
 _TP_OVERLAP_DISALLOWED_OFFLOADS = ("cpu_offload", "sequential_cpu_offload", "layerwise", "svdq")
 _TP_SP_DISALLOWED_OFFLOADS = ("layerwise", "sequential_cpu_offload", "svdq")
+_FORCE_NATIVE_TP: ContextVar[bool] = ContextVar("_FORCE_NATIVE_TP", default=False)
+
+
+def native_tp_enabled(parallelism_config: Optional["ParallelismConfig"]) -> bool:
+  """Return whether the explicit native zero-DTensor TP runtime is selected.
+
+  Plain tensor parallelism keeps the legacy PyTorch DTensor path. The native runtime is
+  opt-in through ``tp_overlap=True`` or ``tp_sequence_parallel=True`` (the latter also enables
+  token-sharded 2D sequence parallelism without overlap). ``force_native_tp_runtime`` is an
+  internal hook for ``cache-dit-convert`` plan recording.
+
+  :param parallelism_config: Parallelism configuration to inspect.
+  :returns: ``True`` when native zero-DTensor TP should be used.
+  """
+
+  if parallelism_config is None:
+    return _FORCE_NATIVE_TP.get()
+  return bool(
+    getattr(parallelism_config, "tp_overlap", False)
+    or getattr(parallelism_config, "tp_sequence_parallel", False) or _FORCE_NATIVE_TP.get())
+
+
+@contextmanager
+def force_native_tp_runtime(enabled: bool = True):
+  """Temporarily select the native zero-DTensor TP runtime for internal plan recording."""
+
+  token = _FORCE_NATIVE_TP.set(bool(enabled))
+  try:
+    yield
+  finally:
+    _FORCE_NATIVE_TP.reset(token)
 
 
 def validate_tp_compatibility(
@@ -84,9 +117,11 @@ class ParallelismConfig:
   tp_size: int = None
   # Use identical full CPU weights on every rank to initialize supported TP projections.
   local_weight_shards: bool = dataclasses.field(default=False, kw_only=True)
-  # Enable SM120 rowwise GEMM + PCIe AllReduce overlap (native FP8, SVDQ W8A8, BF16).
+  # Explicit opt-in to the native zero-DTensor TP runtime with SM120 rowwise GEMM + PCIe
+  # AllReduce / ReduceScatter / AllGather overlap (native FP8, SVDQ W8A8, BF16).
   tp_overlap: bool = dataclasses.field(default=False, kw_only=True)
-  # Enable 2D sequence parallelism inside the TP group (normalized to sequence_layout).
+  # Explicit opt-in to the native zero-DTensor TP runtime with 2D sequence parallelism inside
+  # the TP group (``token_sharded`` activation layout); also selects native TP without overlap.
   tp_sequence_parallel: bool = dataclasses.field(default=False, kw_only=True)
 
   # Ray wrapper config

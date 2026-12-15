@@ -497,11 +497,12 @@ def entrypoint(argv: list[str] | None = None) -> None:
 
     from ..caching import enable_cache
     from ..distributed import ParallelismBackend, ParallelismConfig
+    from ..distributed.config import force_native_tp_runtime
     from ..quantization.presharded import TpPlanCollector
 
     logger.info("Sharding the transformer for TP=%d before quantization ...", args.tp_size)
     collectors = {}
-    with ExitStack() as stack:
+    with force_native_tp_runtime(), ExitStack() as stack:
       for name, transformer in iter_transformer_modules(pipe):
         if hasattr(transformer, "config"):
           global_configs[name] = copy.deepcopy(transformer.config)

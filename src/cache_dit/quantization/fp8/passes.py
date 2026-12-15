@@ -7,6 +7,7 @@ import types
 
 from torch import nn
 
+from ..shard import TpShardLinearMixin
 from .linear import QW8A8Linear
 
 
@@ -17,8 +18,10 @@ def _match_fp8_mlp_layers(
 ) -> bool:
   """Return whether MLP layers are either all plain or a valid Colwise/Rowwise TP pair."""
 
-  if (isinstance(up_or_fc1, QW8A8Linear) and isinstance(down_or_fc2, QW8A8Linear)
-      and (gate is None or isinstance(gate, QW8A8Linear))):
+  if (isinstance(up_or_fc1, QW8A8Linear) and not isinstance(up_or_fc1, TpShardLinearMixin)
+      and isinstance(down_or_fc2, QW8A8Linear) and not isinstance(down_or_fc2, TpShardLinearMixin)
+      and (gate is None or
+           (isinstance(gate, QW8A8Linear) and not isinstance(gate, TpShardLinearMixin)))):
     return True
   tp_layers = sys.modules.get("cache_dit.distributed.tp.layers")
   if tp_layers is None:
@@ -92,7 +95,7 @@ def _patch_gelu_projection(module: nn.Module) -> int:
       if isinstance(child, nn.GELU):
         gelu = child
       # TODO(tp-sp): support TensorParallelLinear pairs in single-stream FP8 fused gelu_proj pass.
-      if isinstance(child, QW8A8Linear):
+      if isinstance(child, QW8A8Linear) and not isinstance(child, TpShardLinearMixin):
         layers.append(child)
     if gelu is None or len(layers) < 2 or hasattr(gelu, "_fp8_original_forward"):
       continue

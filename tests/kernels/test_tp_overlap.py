@@ -1816,7 +1816,7 @@ def _check_tp4_overlap_suite(rank: int, path: Path) -> None:
                                                logical_m)
       assert torch.equal(out_s[:logical_m].view(torch.int16), ref_svdq.view(torch.int16))
 
-    config = ParallelismConfig(tp_size=4)
+    config = ParallelismConfig(tp_size=4, tp_overlap=True)
     for mode in _MODES:
       model = cache_dit.load(nn.Sequential(nn.Linear(515, 17, dtype=torch.bfloat16, device=device)),
                              str(path / mode))
@@ -1868,7 +1868,7 @@ def _check_tp2_subgroup_in_hybrid_mesh(rank: int, path: Path) -> None:
                           world_size=4,
                           device_id=device)
   try:
-    config = ParallelismConfig(ulysses_size=2, tp_size=2)
+    config = ParallelismConfig(ulysses_size=2, tp_size=2, tp_overlap=True)
     model = cache_dit.load(nn.Sequential(nn.Linear(257, 17, dtype=torch.bfloat16, device=device)),
                            str(path / "per_row"))
     model = _RowwiseSeqPlanner().apply(model, config)

@@ -33,7 +33,7 @@ from .runtime import TPGroupRuntime
 from .sequence_parallel import install_sequence_parallel_hooks
 
 
-@dataclass
+@dataclass(eq=False)
 class _PlanRecorder:
   root: nn.Module
   paths: dict[int, str]
@@ -42,6 +42,27 @@ class _PlanRecorder:
 
 _ACTIVE_PLAN_RECORDERS: list[_PlanRecorder] = []
 _DEFER_TP_DEVICE_MOVE: ContextVar[bool] = ContextVar("_DEFER_TP_DEVICE_MOVE", default=False)
+_LEGACY_DTENSOR_TP: ContextVar[bool] = ContextVar("_LEGACY_DTENSOR_TP", default=False)
+
+
+@contextmanager
+def use_legacy_dtensor_tp(enabled: bool = True) -> Iterator[None]:
+  """Route legacy planner ``parallelize_module`` calls to PyTorch DTensor styles."""
+
+  if not enabled:
+    yield
+    return
+  token = _LEGACY_DTENSOR_TP.set(True)
+  try:
+    yield
+  finally:
+    _LEGACY_DTENSOR_TP.reset(token)
+
+
+def legacy_dtensor_tp_enabled() -> bool:
+  """Return whether the current planner context routes to legacy PyTorch DTensor TP."""
+
+  return _LEGACY_DTENSOR_TP.get()
 
 
 def is_tp_device_move_deferred() -> bool:
@@ -64,18 +85,22 @@ def defer_tp_device_move(enabled: bool = True) -> Iterator[None]:
     _DEFER_TP_DEVICE_MOVE.reset(token)
 
 
-def _find_recorder(target: object) -> tuple[_PlanRecorder, str] | None:
+def _path_in_recorder(recorder: _PlanRecorder, target: object) -> str | None:
   target_id = id(target)
+  path = recorder.paths.get(target_id)
+  if path is not None:
+    return path
+  recorder.paths.update({id(mod): name for name, mod in recorder.root.named_modules()})
+  return recorder.paths.get(target_id)
+
+
+def _find_recorders(target: object) -> list[tuple[_PlanRecorder, str]]:
+  matches = []
   for recorder in reversed(_ACTIVE_PLAN_RECORDERS):
-    path = recorder.paths.get(target_id)
+    path = _path_in_recorder(recorder, target)
     if path is not None:
-      return recorder, path
-  for recorder in reversed(_ACTIVE_PLAN_RECORDERS):
-    recorder.paths.update({id(mod): name for name, mod in recorder.root.named_modules()})
-    path = recorder.paths.get(target_id)
-    if path is not None:
-      return recorder, path
-  return None
+      matches.append((recorder, path))
+  return matches
 
 
 @contextmanager
@@ -91,22 +116,37 @@ def record_applied_tp_plans(root: nn.Module) -> Iterator[TPPlan]:
     plan=TPPlan(weight_plan=TPWeightPlan()),
   )
   _ACTIVE_PLAN_RECORDERS.append(recorder)
-  ATTR_SHARD_LISTENERS.append(_record_attr_shard)
+
+  def _recorder_attr_listener(obj: object, attr: str, divisor: int) -> None:
+    path = _path_in_recorder(recorder, obj)
+    if path is None:
+      return
+    entry = AttrShardSpec(path, attr, int(divisor))
+    shards = recorder.plan.weight_plan.attr_shards
+    if not any(existing.module_path == entry.module_path and existing.attr_name == entry.attr_name
+               for existing in shards):
+      shards.append(entry)
+
+  ATTR_SHARD_LISTENERS.append(_recorder_attr_listener)
   try:
     yield recorder.plan
   finally:
-    ATTR_SHARD_LISTENERS.pop()
-    _ACTIVE_PLAN_RECORDERS.pop()
+    if _recorder_attr_listener in ATTR_SHARD_LISTENERS:
+      ATTR_SHARD_LISTENERS.remove(_recorder_attr_listener)
+    for index, active in enumerate(_ACTIVE_PLAN_RECORDERS):
+      if active is recorder:
+        del _ACTIVE_PLAN_RECORDERS[index]
+        break
 
 
 def _record_applied_plan(module: nn.Module, tp_plan: TPPlan) -> None:
   if not _ACTIVE_PLAN_RECORDERS:
     return
-  matched = _find_recorder(module)
-  if matched is None:
-    return
-  recorder, prefix = matched
-  combined = recorder.plan
+  for recorder, prefix in _find_recorders(module):
+    _merge_applied_plan(recorder.plan, module, prefix, tp_plan)
+
+
+def _merge_applied_plan(combined: TPPlan, module: nn.Module, prefix: str, tp_plan: TPPlan) -> None:
   if tp_plan.sequence_layout == "token_sharded":
     combined.sequence_layout = "token_sharded"
   for rel_path, spec in tp_plan.weight_plan.linear_specs.items():
@@ -136,15 +176,6 @@ def _record_applied_plan(module: nn.Module, tp_plan: TPPlan) -> None:
   combined.exceptions.update(tp_plan.exceptions)
   if tp_plan.sp_boundary_plan:
     combined.sp_boundary_plan = dict(tp_plan.sp_boundary_plan)
-
-
-def _record_attr_shard(obj: object, attr: str, divisor: int) -> None:
-  """Notify active TPPlan recorder when ``shard_div_attr`` mutates an attribute."""
-
-  matched = _find_recorder(obj)
-  if matched is not None:
-    recorder, path = matched
-    recorder.plan.weight_plan.attr_shards.append(AttrShardSpec(path, attr, int(divisor)))
 
 
 def _check_quant_block_alignment(
@@ -648,7 +679,20 @@ def parallelize_module(
   device_mesh: dist.DeviceMesh,
   parallelize_plan: Mapping[str, object],
 ) -> nn.Module:
-  """Drop-in zero-DTensor replacement for PyTorch ``parallelize_module`` in legacy TP planners."""
+  """Drop-in PyTorch ``parallelize_module`` compatible legacy TP planner hook.
+
+  Legacy planners (no ``tp_overlap`` / ``tp_sequence_parallel``) run inside
+  :func:`use_legacy_dtensor_tp` and delegate to PyTorch's DTensor ``parallelize_module`` so
+  weights, ``DTensor`` placements, ``.bias`` / assignable ``.weight`` and state-dict keys keep
+  their existing behavior. Explicit native opt-in paths keep the zero-DTensor ``TPPlan`` runtime.
+  """
+
+  if _LEGACY_DTENSOR_TP.get():
+    from torch.distributed.tensor.parallel import parallelize_module as torch_parallelize_module
+
+    return torch_parallelize_module(module,
+                                    device_mesh=device_mesh,
+                                    parallelize_plan=parallelize_plan)
 
   plan = convert_legacy_parallel_styles(parallelize_plan, module)
   apply_tensor_parallel_plan(module,
@@ -663,9 +707,11 @@ __all__ = [
   "convert_legacy_parallel_styles",
   "defer_tp_device_move",
   "is_tp_device_move_deferred",
+  "legacy_dtensor_tp_enabled",
   "mesh_target_device",
   "parallelize_module",
   "record_applied_tp_plans",
   "replace_submodule",
+  "use_legacy_dtensor_tp",
   "validate_sequence_parallel_plan",
 ]

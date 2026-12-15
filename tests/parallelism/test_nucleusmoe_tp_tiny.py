@@ -129,11 +129,10 @@ def _run_rank(rank: int, world: int) -> None:
     )
 
     # Guard against a no-op parallelization: a silently unsharded transformer would also "match".
-    from cache_dit.distributed.tp import ColumnParallelLinear
+    from torch.distributed._tensor import DTensor
 
-    to_q = transformer.transformer_blocks[0].attn.to_q
-    assert isinstance(to_q, ColumnParallelLinear), "the TP plan did not shard `to_q`"
-    assert type(to_q.linear.weight) is torch.nn.Parameter
+    to_q_weight = transformer.transformer_blocks[0].attn.to_q.weight
+    assert isinstance(to_q_weight, DTensor), "the TP plan did not shard `to_q`"
 
     with torch.no_grad():
       out = transformer(**_to_device(inputs, device), return_dict=False)[0].float().cpu()

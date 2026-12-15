@@ -1102,6 +1102,7 @@ def _quantize_from_smooth_scale(
   smooth_scale: torch.Tensor,
   *,
   smooth_scale_orig: torch.Tensor | None = None,
+  tp_info=None,
   quant_type: str | None = None,
   rank: int = 32,
   precision: str = "int4",
@@ -1127,7 +1128,12 @@ def _quantize_from_smooth_scale(
   math_dtype = _resolve_math_dtype(torch_dtype, calibrate_precision)
   _validate_svdq_runtime_kernel(precision, runtime_kernel)
   _validate_svdq_lora_layout(runtime_kernel, lora_layout)
-  weight = linear.weight.detach().to(device=device, dtype=torch_dtype)
+  from .dtensor import SVDQW4A4ShardLinear
+
+  local_weight, resolved_tp_info = SVDQW4A4ShardLinear.resolve_local(linear.weight)
+  if tp_info is None:
+    tp_info = resolved_tp_info
+  weight = local_weight.detach().to(device=device, dtype=torch_dtype)
   local_in_features = int(weight.shape[1])
   local_out_features = int(weight.shape[0])
   validate_linear_geometry(
@@ -1148,6 +1154,8 @@ def _quantize_from_smooth_scale(
       "smooth_scale_orig must be a 1D tensor with length equal to linear.in_features, "
       f"got shape {tuple(smooth_scale_orig.shape)} for in_features={linear.in_features}.")
 
+  smooth_scale = SVDQW4A4ShardLinear.slice_input(smooth_scale, tp_info)
+  smooth_scale_orig = SVDQW4A4ShardLinear.slice_input(smooth_scale_orig, tp_info)
   smooth_scale = _repair_invalid_scale(smooth_scale.to(device=device, dtype=torch_dtype))
   smooth_scale_orig = _repair_invalid_scale(smooth_scale_orig.to(device=device, dtype=torch_dtype))
 
@@ -1182,7 +1190,8 @@ def _quantize_from_smooth_scale(
       **scale_kwargs,
     )
 
-  bias = None if linear.bias is None else linear.bias.detach().to(device=device, dtype=torch_dtype)
+  local_bias, _ = SVDQW4A4ShardLinear.resolve_local(linear.bias)
+  bias = None if local_bias is None else local_bias.detach().to(device=device, dtype=torch_dtype)
 
   padded_in = _pad_to_multiple_128(local_in_features)
   padded_out = _pad_to_multiple_128(local_out_features)
@@ -1256,7 +1265,10 @@ def _quantize_from_smooth_scale(
   }
   from .wNa4 import SVDQW4A4Linear
 
-  quantized = SVDQW4A4Linear(**quantized_kwargs)
+  if tp_info is None:
+    quantized = SVDQW4A4Linear(**quantized_kwargs)
+  else:
+    quantized = SVDQW4A4ShardLinear(tp_spec=tp_info, **quantized_kwargs)
   incompatible = quantized.load_state_dict(module_state_dict, strict=True)
   del module_state_dict
   if incompatible.missing_keys or incompatible.unexpected_keys:
@@ -1335,13 +1347,18 @@ def _quantize_from_activation_span(
   quant_mode = _resolve_svdq_quant_mode(quant_type)
   calibrate_precision = _normalize_calibrate_precision(calibrate_precision)
   math_dtype = _resolve_math_dtype(torch_dtype, calibrate_precision)
-  weight = linear.weight.detach().to(device=device, dtype=torch_dtype)
+  from .dtensor import SVDQW4A4ShardLinear
+
+  local_weight, tp_info = SVDQW4A4ShardLinear.resolve_local(linear.weight)
+  weight = local_weight.detach().to(device=device, dtype=torch_dtype)
   validate_linear_geometry(
     int(weight.shape[1]),
     int(weight.shape[0]),
     rank=rank,
     precision=precision,
   )
+  if activation_span is not None:
+    activation_span = SVDQW4A4ShardLinear.slice_input(activation_span, tp_info)
   smooth_scale = _resolve_svdq_smooth_scale(
     weight,
     activation_span,
@@ -1369,6 +1386,7 @@ def _quantize_from_activation_span(
     runtime_kernel=runtime_kernel,
     lora_layout=lora_layout,
     svd_refine_iters=svd_refine_iters,
+    tp_info=tp_info,
   )
 
 

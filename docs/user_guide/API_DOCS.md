@@ -158,7 +158,9 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         auxiliary pack/unpack round grows with `G`, so measure an explicit `G` per backend and shape.
     - <span style="color:#c77dff;">tp_size</span>: (`int`, *optional*, defaults to None):  
         The size of tensor parallelism. If tp_size is not None, enable tensor parallelism.
-    This setting is only valid when backend is `NATIVE_PYTORCH`.
+    This setting is only valid when backend is `NATIVE_PYTORCH`. Plain `tp_size > 1` (without
+    `tp_overlap` or `tp_sequence_parallel`) keeps the default PyTorch DTensor TP path; set either
+    explicit opt-in flag to use the native zero-DTensor TP runtime.
     - <span style="color:#c77dff;">local_weight_shards</span> (`bool`, *optional*, defaults to `False`).
         Initialize eligible TP projections from CPU slices for MiniMax-H3 video DiT (`tp_size > 1`)
         and `Qwen3VLForConditionalGeneration` in `extra_parallel_modules`, including with CP-only DiT.
@@ -167,20 +169,26 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         TP hooks. Fix the error and retry with the same pipeline and config.
         Core requires `use_ray=False` for this option. The CLI supports `--launcher ray`.
     - <span style="color:#c77dff;">tp_sequence_parallel</span> (`bool`, *optional*, defaults to `False`):
-        Enable 2D sequence parallelism inside the TP group (`token_sharded` activation layout) for
-        planners registered with `supports_tp_sp=True` (such as MiniMax-H3 / MiniMax-H3-Image).
-        Supports hybrid Ulysses × TP-SP (`ulysses_head_chunk`, `ulysses_anything`, and
-        `quant_communicate_kwargs`), and fails fast with `ulysses_async=True`,
-        `float8_per_tensor`, `bitsandbytes_4bit`, or unsupported offload modes (`layerwise`,
-        `sequential_cpu_offload`, `svdq`).
+        Explicitly opt into the native zero-DTensor TP runtime and enable 2D sequence parallelism
+        inside the TP group (`token_sharded` activation layout) for planners registered with
+        `supports_tp_sp=True` (such as MiniMax-H3 / MiniMax-H3-Image). With
+        `tp_overlap=False` this selects the synchronous native TP-SP path; with `tp_overlap=True`
+        it adds SM120 communication overlap. Supports hybrid Ulysses × TP-SP (`ulysses_head_chunk`,
+        `ulysses_anything`, and `quant_communicate_kwargs`), and fails fast with
+        `ulysses_async=True`, `float8_per_tensor`, `bitsandbytes_4bit`, or unsupported offload
+        modes (`layerwise`, `sequential_cpu_offload`, `svdq`). 2D sequence parallelism applies to
+        the DiT transformer's packed sequence; text encoders parallelized by `text=true` still
+        use replicated-sequence TP plans.
     - <span style="color:#c77dff;">tp_overlap</span> (`bool`, *optional*, defaults to `False`):
-        Enable SM120 GEMM + PCIe AllReduce / ReduceScatter / AllGather overlap for native FP8,
-        SVDQ W8A8 (non-SP AR only), or unquantized BF16 TP layers (supports `tp_size in (2, 4)`
+        Explicitly opt into the native zero-DTensor TP runtime with SM120 GEMM + PCIe
+        AllReduce / ReduceScatter / AllGather overlap for native FP8, SVDQ W8A8 (AR and TP2 2D SP
+        ReduceScatter / AllGather), or unquantized BF16 TP layers (supports `tp_size in (2, 4)`
         for AR, `tp_size=2` for 2D SP RS/AG, hybrid CP+TP, and `use_ray=True`). Fails fast with
         `RuntimeError` if SM120, SM120a CUDA extension, ordered custom-op effects, peer P2P access,
         or IPC addressing verification is unavailable, or when `NCCL_P2P_DISABLE=1` /
-        `NCCL_P2P_LEVEL=LOC` is set. Call `remove_parallelism_stats(transformer)` or
-        `release_tp_overlap(pipe)` before `dist.destroy_process_group()` (Ray workers release
+        `NCCL_P2P_LEVEL=LOC` is set. `disable_cache` releases cache hooks but keeps active persistent
+        `tp_overlap` sessions alive for `TensorParallelLinear`; call `remove_parallelism_stats(transformer)`
+        or `release_tp_overlap(pipe)` before `dist.destroy_process_group()` (Ray workers release
         automatically on shutdown).
 
 - **<span style="color:#c77dff;">attention_backend</span>** (`str`, *optional*, defaults to None):  

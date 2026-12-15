@@ -276,6 +276,8 @@ Constraints, all enforced with a loud error instead of a fallback:
 | Attention options | For `G>1`, no `attn_mask`, causal, dropout, `return_lse`, GQA, or CP GQA strategy; the G1 and uneven-head UAA delegations follow standard Ulysses |
 | Mutually exclusive with | `ring_size > 1`, `ulysses_async` (which is also mutually exclusive with `tp_sequence_parallel=True`); TP alone (no Ulysses) cannot use it |
 
+`tp_sequence_parallel=True` explicitly opts into the native zero-DTensor TP runtime and shards the packed sequence inside the TP group (`token_sharded` activation layout). Plain `tp_size > 1` without `tp_overlap=True` or `tp_sequence_parallel=True` keeps the default PyTorch DTensor TP path.
+
 There is no global sm_120, fixed-head-dim, or `S_LOCAL % 128 == 0` restriction. Each regular backend
 still enforces its own hardware, dtype, head-dim, and sequence constraints. In particular, FA2 keeps
 its vendor limits, and FlashInfer currently accepts only B1 dense non-causal MHA with fp16/bf16.

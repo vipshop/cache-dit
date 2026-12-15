@@ -50,6 +50,24 @@ def _unwrap_linear(module: nn.Module) -> nn.Linear | None:
   return inner if isinstance(inner, nn.Linear) else None
 
 
+def _svdq_w4a4_output_replicate(module: nn.Module, layer_name: str) -> bool:
+  """Return whether a W4A4 colwise shard must all-gather its output.
+
+  Uses the TP planner's recorded style flags (matched by the longest suffix, like
+  ``resolve_style_flags``), falling back to the historical ``.norm`` layer-name rule only when no
+  recorded style matches the layer.
+  """
+  style_flags = getattr(module, "_tp_layer_style_flags", None) or {}
+  matched = None
+  for key in style_flags:
+    if key and (layer_name == key or layer_name.endswith(f".{key}")):
+      if matched is None or len(key) > len(matched):
+        matched = key
+  if matched is not None:
+    return bool(style_flags[matched][1])
+  return ".norm" in layer_name
+
+
 _SVDQ_COLWISE_RULES: dict[str, tuple[str, int | None]] = {
   "qweight": ("cat", 0),
   "wscales": ("cat", 1),
@@ -1202,11 +1220,14 @@ def _save_quantized_module(
     from .linear import SVDQWNA4Linear
 
     expected_linear_type = SVDQWNA4Linear
+  from .dtensor import SVDQW4A4ShardLinear
+
   for layer_name in quantized_layer_names:
     submodule = _get_named_submodule(module, layer_name)
     serialized_name = _serialize_layer_name(layer_name)
     is_tp = _is_tp_linear(submodule)
-    if is_tp and precision not in ("int4", "nvfp4", "w4a4"):
+    is_legacy_shard = isinstance(submodule, SVDQW4A4ShardLinear)
+    if (is_tp or is_legacy_shard) and precision not in ("int4", "nvfp4", "w4a4"):
       # TODO(tp-sp): support TP checkpoint gather/save for non-W4A4 SVDQ formats (e.g. W8A8).
       raise NotImplementedError(
         f"SVDQ-{precision.upper()} checkpoint serialization does not support tensor-parallel "
@@ -1215,7 +1236,9 @@ def _save_quantized_module(
     if not isinstance(inner, expected_linear_type):
       raise TypeError(f"Expected {expected_linear_type.__name__} at "
                       f"{layer_name or _ROOT_LAYER_NAME}, got {type(inner)}.")
-    if is_tp:
+    if is_legacy_shard:
+      layer_state_dict, layer_should_write = submodule.gather_for_save()
+    elif is_tp:
       layer_state_dict, layer_should_write = gather_tp_svdq_w4a4_state_dict(submodule)
     else:
       layer_state_dict = {
@@ -1605,6 +1628,12 @@ def _quantize_context_layers(
     if quantized_layer_device != quantize_device:
       quantized_module = quantized_module.to(device=quantized_layer_device)
 
+    if _svdq_w4a4_output_replicate(module, layer_name):
+      from .dtensor import SVDQW4A4ShardLinear
+
+      if isinstance(quantized_module, SVDQW4A4ShardLinear):
+        quantized_module.mark_replicate()
+
     if is_tp:
       target_module.replace_local_linear(quantized_module)
     elif layer_name == "":
@@ -1727,10 +1756,17 @@ def load_svdq(
         f"got {type(target_module)}.")
 
     torch_dtype = layer_state_dict["smooth_factor"].dtype
-    if is_tp_layer and precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
-      # TODO(tp-sp): support TP checkpoint sharded loading for non-W4A4 SVDQ formats (e.g. W8A8).
-      raise NotImplementedError(
-        f"SVDQ-{precision.upper()} checkpoint loading does not support TP layers.")
+    legacy_weight = None
+    legacy_tp_spec = None
+    if not is_tp_layer:
+      from .dtensor import SVDQW4A4ShardLinear
+
+      legacy_weight, legacy_tp_spec = SVDQW4A4ShardLinear.resolve_local(float_module.weight)
+    if precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
+      if is_tp_layer or legacy_tp_spec is not None:
+        # TODO(tp-sp): support TP checkpoint sharded loading for non-W4A4 SVDQ formats (e.g. W8A8).
+        raise NotImplementedError(
+          f"SVDQ-{precision.upper()} checkpoint loading does not support DTensor/TP layers.")
     outer_bias = None
     if precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
       if precision == "fp8":
@@ -1786,6 +1822,24 @@ def load_svdq(
         torch_dtype=torch_dtype,
         device=load_device,
       )
+    elif legacy_tp_spec is not None:
+      from .dtensor import SVDQW4A4ShardLinear
+
+      local_layer_state_dict = SVDQW4A4ShardLinear.shard_for_load(layer_state_dict, legacy_tp_spec)
+      quantized_module = SVDQW4A4ShardLinear(
+        in_features=int(legacy_weight.shape[1]),
+        out_features=int(legacy_weight.shape[0]),
+        rank=rank,
+        bias=float_module.bias is not None,
+        precision=precision,
+        runtime_kernel=svdq_kwargs["runtime_kernel"],
+        lora_layout=svdq_kwargs.get("lora_layout"),
+        torch_dtype=torch_dtype,
+        device=load_device,
+        tp_spec=legacy_tp_spec,
+      )
+      if _svdq_w4a4_output_replicate(module, layer_name):
+        quantized_module.mark_replicate()
     else:
       local_layer_state_dict = layer_state_dict
       quantized_module = SVDQW4A4Linear.from_linear(

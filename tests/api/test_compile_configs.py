@@ -102,6 +102,22 @@ def test_set_compile_configs_graph_partition(monkeypatch) -> None:
   set_compile_configs(cuda_graphs=True, tp_overlap=True, descent_tuning=False)
   assert not hasattr(fake, "graph_partition")
 
+  # Auto-disabling graph_partition for one tp_overlap call must not leak into later calls.
+  fake2 = SimpleNamespace(triton=SimpleNamespace(), graph_partition=True)
+  monkeypatch.setitem(sys.modules, "torch._inductor.config", fake2)
+  monkeypatch.setattr(torch._inductor, "config", fake2)
+  set_compile_configs(cuda_graphs=True, tp_overlap=True, descent_tuning=False)
+  assert fake2.graph_partition is False
+  set_compile_configs(cuda_graphs=True, tp_overlap=False, descent_tuning=False)
+  assert fake2.graph_partition is True
+  # Explicit values keep priority over the restore bookkeeping.
+  set_compile_configs(cuda_graphs=True,
+                      tp_overlap=True,
+                      graph_partition=False,
+                      descent_tuning=False)
+  set_compile_configs(cuda_graphs=False, descent_tuning=False)
+  assert fake2.graph_partition is False
+
 
 @pytest.mark.parametrize("configured_dynamic,expected_dynamic", [
   (None, False),

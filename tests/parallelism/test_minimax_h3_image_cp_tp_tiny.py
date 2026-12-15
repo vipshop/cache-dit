@@ -127,30 +127,27 @@ def _relative(out, reference) -> float:
 
 
 def _assert_sharded(transformer: MiniMaxH3ImageTransformer2DModel, tp_size: int) -> None:
-  """Fail when the planner did not shard the block stack into pure-local TP layers."""
-  from cache_dit.distributed.tp import RowParallelLinear, TensorParallelLinear
+  """Fail when the planner did not actually shard the block stack."""
+  from torch.distributed.tensor import DTensor
 
   block = transformer.transformer_blocks[0]
-  assert not getattr(block.attn, "fused_projections", False)
-  for name, module in (("attn.to_q", block.attn.to_q), ("attn.to_k", block.attn.to_k),
-                       ("attn.to_v", block.attn.to_v), ("attn.to_out.0", block.attn.to_out[0]),
+  for name, module in (("attn.to_q", block.attn.to_q), ("attn.to_out.0", block.attn.to_out[0]),
                        ("ff.net.0.proj", block.ff.net[0].proj), ("ff.net.2", block.ff.net[2]),
                        ("adaln_proj.linear", block.adaln_proj.linear)):
-    assert isinstance(module, TensorParallelLinear), f"{name} is not a TensorParallelLinear"
-    local = module.linear.weight
-    assert type(local) is torch.nn.Parameter, name
-    if isinstance(module, RowParallelLinear):
-      assert local.shape[1] * tp_size == module.in_features, (name, local.shape, module.in_features)
+    weight = module.weight
+    assert isinstance(weight, DTensor), f"{name}.weight is not a DTensor: the stack was not sharded"
+    local = weight.to_local()
+    if name == "attn.to_out.0" or name == "ff.net.2":
+      # Rowwise shards the input columns.
+      assert local.shape[1] * tp_size == weight.shape[1], (name, local.shape, weight.shape)
     else:
-      assert local.shape[0] * tp_size == module.out_features, (name, local.shape,
-                                                               module.out_features)
+      assert local.shape[0] * tp_size == weight.shape[0], (name, local.shape, weight.shape)
   # Replicated on purpose: `forward` scatters the packed rows with global indices, and the residual
   # stream stays full-width, so `norm_out` and the per-step heads read a complete tensor.
   for name, module in (("proj_in", transformer.proj_in), ("context_embedder",
                                                           transformer.context_embedder),
                        ("pdd_proj_out.0", transformer.pdd_proj_out[0])):
-    assert not isinstance(module, TensorParallelLinear), f"{name} must stay replicated"
-    assert type(module.weight) is torch.nn.Parameter, f"{name} must stay replicated"
+    assert not isinstance(module.weight, DTensor), f"{name} must stay replicated"
 
 
 def _run_rank(rank: int, world: int, mode: str) -> None:

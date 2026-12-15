@@ -12,7 +12,7 @@ from cache_dit.distributed.parallel import (
 
 
 def test_cp_split_hook_import_is_not_silently_degraded(monkeypatch):
-  """Guard optional split-hook imports for both normal load and ImportError fallback."""
+  """Guard optional split-hook imports for both normal load and missing-module fallback."""
   import importlib.util
   import sys
 
@@ -20,8 +20,10 @@ def test_cp_split_hook_import_is_not_silently_degraded(monkeypatch):
   from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
 
   assert pattern_base._CacheDiTContextParallelSplitHook is not None
-  assert pattern_base.SequenceParallelSplitHook is not None
+  assert not hasattr(pattern_base, "SequenceParallelSplitHook")
 
+  # The inner TP-SP hook is resolved through sys.modules only when present, keeping eager imports
+  # of cache_dit free of distributed.tp.sequence_parallel.
   monkeypatch.setitem(sys.modules, "cache_dit.distributed.tp.sequence_parallel", None)
   spec = importlib.util.spec_from_file_location(
     "cache_dit.caching.cache_blocks._isolated_pattern_base",
@@ -29,9 +31,8 @@ def test_cp_split_hook_import_is_not_silently_degraded(monkeypatch):
   )
   isolated = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(isolated)
-  assert isolated.SequenceParallelSplitHook is None
 
-  # When both optional split hooks are unavailable, hook iteration stays a safe no-op.
+  # When all optional split hooks are unavailable, hook iteration stays a safe no-op.
   isolated._CacheDiTContextParallelSplitHook = None
   mod = torch.nn.Linear(4, 4)
   HookRegistry.check_if_exists_or_initialize(mod).register_hook(ModelHook(), "noop")

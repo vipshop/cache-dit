@@ -366,7 +366,9 @@ def test_presharded_fused_qkv_embedding_and_layout_guard(monkeypatch: pytest.Mon
   planner = MiniMaxH3TensorParallelismPlanner()
   monkeypatch.setattr(planner, "mesh", lambda cfg, **kw: mesh)
 
-  with TpPlanCollector(h3_src) as h3_collector:
+  from cache_dit.distributed.config import force_native_tp_runtime
+
+  with force_native_tp_runtime(), TpPlanCollector(h3_src) as h3_collector:
     planner.apply(h3_src, ParallelismConfig(tp_size=2, tp_sequence_parallel=False))
   h3_recorded = h3_collector.plan(h3_src, tp_size=2)
   assert h3_recorded["sequence_layout"] == "replicated"
@@ -549,3 +551,277 @@ def test_native_shard_dequantize_and_requantize_tp(monkeypatch: pytest.MonkeyPat
     not hasattr(sub, "_cache_dit_native_kind") and not hasattr(sub, "_cache_dit_native_mode")
     for sub in (model.row, model.col, model.plain))
   assert HookRegistry.check_if_exists_or_initialize(model.plain).get_hook("sp_keep") is not None
+
+
+def test_nested_tp_plan_collectors_record_attr_shards_once(
+  monkeypatch: pytest.MonkeyPatch, ) -> None:
+  """Nested collectors must not duplicate `shard_div_attr` replay entries."""
+  import torch.distributed as dist
+
+  from cache_dit.distributed.utils import shard_div_attr
+  from cache_dit.quantization.presharded import TpPlanCollector, apply_tp_plan
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+
+  def _shell() -> torch.nn.Module:
+    root = torch.nn.Module()
+    root.block = torch.nn.Module()
+    root.block.attn = torch.nn.Module()
+    root.block.attn.heads = 8
+    return root
+
+  src = _shell()
+  with TpPlanCollector(src) as outer, TpPlanCollector(src) as inner:
+    shard_div_attr(src.block.attn, "heads", 2)
+  assert src.block.attn.heads == 4
+
+  outer_plan = outer.plan(src, tp_size=2)
+  inner_plan = inner.plan(src, tp_size=2)
+  assert outer_plan["attrs"] == [["block.attn", "heads", 2]]
+  assert inner_plan["attrs"] == [["block.attn", "heads", 2]]
+
+  # Exiting the inner collector must leave the outer collector as the sole active recorder and
+  # keep receiving plan records (removal must be identity-based, not dataclass value equality).
+  from cache_dit.distributed.tp import sharding as tp_sharding
+  from cache_dit.distributed.tp.plans import LinearShardSpec, TPPlan, TPWeightPlan
+  from cache_dit.quantization.presharded import TpPlanCollector
+
+  root = _shell()
+  root.block.attn.proj = torch.nn.Linear(4, 4)
+  outer = TpPlanCollector(root)
+  outer.__enter__()
+  inner = TpPlanCollector(root)
+  inner.__enter__()
+  inner.__exit__(None, None, None)
+  assert len(tp_sharding._ACTIVE_PLAN_RECORDERS) == 1
+  tp_sharding._record_applied_plan(
+    root.block.attn,
+    TPPlan(weight_plan=TPWeightPlan(linear_specs={"proj": LinearShardSpec(mode="colwise")})))
+  outer.__exit__(None, None, None)
+  assert not tp_sharding._ACTIVE_PLAN_RECORDERS
+  assert "block.attn.proj" in outer.plan(root, tp_size=2)["layers"]
+
+  reloaded = _shell()
+  mesh = _FakeMesh(2)
+  assert apply_tp_plan(reloaded, outer_plan, mesh) == 0
+  assert reloaded.block.attn.heads == 4
+  assert apply_tp_plan(reloaded, outer_plan, mesh) == 0
+  assert reloaded.block.attn.heads == 4
+
+
+def test_native_shard_dequantize_nvfp4_and_fused_mlp_skip(
+  monkeypatch: pytest.MonkeyPatch, ) -> None:
+  """Cover padded bias crop in dequantize_native_weights, NVFP4ShardLinear, and fused-MLP skip."""
+  from types import SimpleNamespace
+
+  import torch.distributed as dist
+  import torch.distributed.tensor as dtensor_mod
+
+  from cache_dit.kernels.fp8 import fp8_quantize_torch
+  from cache_dit.quantization.fp4 import linear as fp4_linear_mod
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.passes import apply_fused_mlp_passes as apply_fp4_passes
+  from cache_dit.quantization.fp8.dtensor import QW8A8ShardLinear
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+  from cache_dit.quantization.fp8.passes import apply_fused_mlp_passes as apply_fp8_passes
+  from cache_dit.quantization.native_shard import (
+    NVFP4ShardLinear,
+    dequantize_native_weights,
+    requantize_native_shards,
+  )
+  from cache_dit.quantization.shard import TpShardLinearMixin
+
+  from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
+  fp8_layer = QW8A8Linear(256, 17, "per_row", bias=True)
+  w = torch.zeros(fp8_layer.qweight.shape, dtype=torch.bfloat16)
+  w[:17, :256] = 1
+  fp8_layer.qweight, fp8_layer.wscales = fp8_quantize_torch(w, mode="per_row", is_weight=True)
+  fp8_layer.bias.data.fill_(-123)
+  fp8_layer.bias.data[:17].copy_(torch.arange(17, dtype=torch.bfloat16) + 8)
+  fp8_seq = torch.nn.Sequential(fp8_layer)
+  HookRegistry.check_if_exists_or_initialize(fp8_seq[0]).register_hook(ModelHook(), "tp_keep")
+  assert dequantize_native_weights(fp8_seq) == 1
+  assert HookRegistry.check_if_exists_or_initialize(fp8_seq[0]).get_hook("tp_keep") is not None
+  torch.testing.assert_close(fp8_seq[0].bias,
+                             torch.arange(17, dtype=torch.bfloat16) + 8,
+                             rtol=0,
+                             atol=0)
+
+  group = object()
+  mesh2 = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 1, get_group=lambda: group)
+  mesh1 = SimpleNamespace(size=lambda: 1, get_local_rank=lambda: 0, get_group=lambda: group)
+
+  class _FakeDTensor:
+
+    def __init__(self, tensor: torch.Tensor, mesh: object, dim: int) -> None:
+      self._t = tensor
+      self.device_mesh = mesh
+      self.placements = (SimpleNamespace(is_shard=lambda d=None: d is None or d == dim,
+                                         is_replicate=lambda: False), )
+      self.dtype = tensor.dtype
+
+    def to_local(self) -> torch.Tensor:
+      return self._t
+
+  def _fake_from_linear(cls: type[NVFP4Linear], linear: torch.nn.Linear) -> NVFP4Linear:
+    mod = cls(linear.in_features, linear.out_features, bias=linear.bias is not None)
+    if linear.bias is not None:
+      mod.bias.data.fill_(-999)
+      mod.bias.data[:linear.out_features].copy_(linear.bias.detach())
+    return mod
+
+  row_dense = torch.nn.Linear(12, 5, bias=True, dtype=torch.bfloat16)
+  row_dense._parameters["weight"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.ones(5, 6, dtype=torch.bfloat16), mesh2, 1)
+  row_dense._parameters["bias"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.arange(5, dtype=torch.bfloat16) + 1, mesh2, 1)
+  col_dense = torch.nn.Linear(8, 10, bias=False, dtype=torch.bfloat16)
+  col_dense._parameters["weight"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.ones(5, 8, dtype=torch.bfloat16), mesh2, 0)
+  tp1_dense = torch.nn.Linear(8, 5, bias=False, dtype=torch.bfloat16)
+  tp1_dense._parameters["weight"] = _FakeDTensor(  # type: ignore[assignment]
+    torch.ones(5, 8, dtype=torch.bfloat16), mesh1, 1)
+  model = torch.nn.Module()
+  for name, sub in (("row", row_dense), ("col", col_dense), ("tp1", tp1_dense)):
+    sub._cache_dit_native_kind = "fp4"
+    model.add_module(name, sub)
+  model._tp_layer_style_flags = {"col": (False, True)}
+
+  monkeypatch.setattr(dtensor_mod, "DTensor", _FakeDTensor)
+  monkeypatch.setattr(NVFP4Linear, "from_linear", classmethod(_fake_from_linear))
+  assert requantize_native_shards(model) == 3
+  assert isinstance(model.row, NVFP4ShardLinear) and isinstance(model.col, NVFP4ShardLinear)
+  assert isinstance(model.tp1, NVFP4Linear) and not isinstance(model.tp1, TpShardLinearMixin)
+
+  orig_bias = model.row.bias
+  monkeypatch.setattr(fp4_linear_mod, "fp4_quantize", lambda flat:
+                      (flat, torch.ones(1), torch.ones(flat.shape[0])))
+
+  def _fake_fp4_gemm(qx: torch.Tensor, qweight: torch.Tensor, *_a, bias=None, **_kw):
+    assert bias is None and model.row.bias is orig_bias
+    out = torch.zeros(qx.shape[0], qweight.shape[0], dtype=torch.bfloat16)
+    out[:, :5] = qx[:, :6].sum(dim=-1, keepdim=True)
+    return out
+
+  monkeypatch.setattr(fp4_linear_mod, "fp4_gemm", _fake_fp4_gemm)
+  monkeypatch.setattr(dist, "all_reduce", lambda t, op=None, group=None: t.mul_(2))
+  x_full = torch.cat([
+    torch.ones(2, 3, 6, dtype=torch.bfloat16),
+    torch.full((2, 3, 6), 2.0, dtype=torch.bfloat16),
+  ],
+                     dim=-1)
+  expected = torch.full((2, 3, 5), 24.0, dtype=torch.bfloat16) + orig_bias[:5]
+  torch.testing.assert_close(model.row(x_full), expected, rtol=0, atol=0)
+
+  monkeypatch.setattr(
+    fp4_linear_mod,
+    "fp4_gemm",
+    lambda qx, qw, *_a, **_kw: torch.full((qx.shape[0], qw.shape[0]), 3.0, dtype=torch.bfloat16),
+  )
+  monkeypatch.setattr(
+    dist,
+    "all_gather",
+    lambda parts, t, group=None: [buf.copy_(t + idx) for idx, buf in enumerate(parts)],
+  )
+  col_out = model.col(torch.ones(2, 8, dtype=torch.bfloat16))
+  assert col_out.shape == (2, 10) and col_out[0, 0] == 3.0 and col_out[0, 5] == 4.0
+
+  class GELU(torch.nn.Module):
+
+    def __init__(self, proj: torch.nn.Module) -> None:
+      super().__init__()
+      self.proj, self.approximate = proj, "none"
+
+  class FeedForward(torch.nn.Module):
+
+    def __init__(self, fc1: torch.nn.Module, fc2: torch.nn.Module) -> None:
+      super().__init__()
+      self.net = torch.nn.ModuleList([GELU(fc1), torch.nn.Dropout(0.0), fc2])
+
+  fp8_ff = FeedForward(QW8A8ShardLinear(16, 32, bias=False), QW8A8ShardLinear(32, 16, bias=False))
+  fp4_ff = FeedForward(NVFP4ShardLinear(16, 32, bias=False), NVFP4ShardLinear(32, 16, bias=False))
+  assert apply_fp8_passes(fp8_ff) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert apply_fp4_passes(fp4_ff) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+
+
+def test_svdq_w4a4_output_replicate_uses_tp_style_flags() -> None:
+  """W4A4 legacy shard replication comes from recorded plan styles, not just '.norm' names."""
+  from cache_dit.quantization.svdquant import ptq
+
+  root = torch.nn.Module()
+  root._tp_layer_style_flags = {
+    "adaln_proj.linear": (False, True),
+    "attn.to_q": (True, False),
+    "to_q": (True, True),
+  }
+  assert ptq._svdq_w4a4_output_replicate(root, "transformer_blocks.0.adaln_proj.linear")
+  assert not ptq._svdq_w4a4_output_replicate(root, "transformer_blocks.0.attn.to_q")
+  assert not ptq._svdq_w4a4_output_replicate(root, "encoder.attn.to_q")
+  assert ptq._svdq_w4a4_output_replicate(root, "encoder.final.norm.linear")
+  assert not ptq._svdq_w4a4_output_replicate(root, "encoder.final.proj")
+  bare = torch.nn.Module()
+  assert ptq._svdq_w4a4_output_replicate(bare, "encoder.final.norm.linear")
+  assert not ptq._svdq_w4a4_output_replicate(bare, "encoder.final.proj")
+
+
+def test_svdq_w4a4_legacy_tp_marks_non_norm_replicate_output(
+  monkeypatch: pytest.MonkeyPatch, ) -> None:
+  """A planned colwise Replicate layer without '.norm' keeps its width under W4A4 DTensor TP."""
+  import torch.distributed.tensor as dtensor_mod
+  from torch.distributed.tensor import Shard
+
+  from cache_dit import QuantizeConfig
+  from cache_dit.quantization import quantize as quantize_module
+  from cache_dit.quantization.svdquant.dtensor import SVDQW4A4ShardLinear
+
+  class _FakeMesh:
+
+    def size(self) -> int:
+      return 2
+
+    def get_local_rank(self) -> int:
+      return 0
+
+    def get_group(self) -> None:
+      return None
+
+  class _FakeDTensor:
+
+    def __init__(self, local: torch.Tensor) -> None:
+      self._local = local
+      self.device_mesh = _FakeMesh()
+      self.placements = (Shard(0), )
+      self.dtype = local.dtype
+      self.device = local.device
+      self.shape = local.shape
+
+    def to_local(self) -> torch.Tensor:
+      return self._local
+
+  monkeypatch.setattr(dtensor_mod, "DTensor", _FakeDTensor)
+  torch.manual_seed(0)
+
+  def _quantize_weight(style_flags: dict) -> SVDQW4A4ShardLinear:
+    model = torch.nn.Module()
+    model.adaln_proj = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+    model.adaln_proj._parameters["weight"] = _FakeDTensor(  # type: ignore[assignment]
+      torch.randn(32, 64, dtype=torch.bfloat16))
+    model._tp_layer_style_flags = style_flags
+    quantized = quantize_module(
+      model,
+      QuantizeConfig(quant_type="svdq_int4_r32_dq",
+                     regional_quantize=False,
+                     svdq_kwargs={
+                       "smooth_strategy": "identity",
+                       "quantize_device": "cpu",
+                     }),
+    )
+    return quantized.adaln_proj
+
+  replicate = _quantize_weight({"adaln_proj": (False, True)})
+  assert isinstance(replicate, SVDQW4A4ShardLinear)
+  assert replicate._tp_output_replicate is True
+  plain = _quantize_weight({"adaln_proj": (True, False)})
+  assert isinstance(plain, SVDQW4A4ShardLinear)
+  assert plain._tp_output_replicate is False

@@ -1941,9 +1941,34 @@ def test_auto_block_adapter_parallel_probe_and_sp_split_output_index():
     }),
   )
   for rows in (case_1, case_2):
-    assert _infer_hidden_output_index(mk(rows), "blocks") == 1
+    with pytest.raises(ValueError, match="loop body transforms 'hidden_states' between blocks"):
+      _infer_hidden_output_index(mk(rows), "blocks")
 
-  with pytest.raises(ValueError, match=r"\(1, 7, 8\)"):
+  # A single-block stack keeps shape-based ordering because it has no next block to carry identity.
+  single_block_classes = (
+    0,
+    1,
+    (2, 3),
+    {
+      1: (1, 16, 8),
+      2: (1, 16, 8),
+      3: (1, 5, 8)
+    },
+  )
+  assert _infer_hidden_output_index(mk((single_block_classes, )), "blocks") == 0
+  single_block_swapped = (
+    0,
+    1,
+    (2, 3),
+    {
+      1: (1, 16, 8),
+      2: (1, 5, 8),
+      3: (1, 16, 8)
+    },
+  )
+  assert _infer_hidden_output_index(mk((single_block_swapped, )), "blocks") == 1
+
+  with pytest.raises(ValueError, match="loop body transforms 'hidden_states' between blocks"):
     _infer_hidden_output_index(
       mk(((0, 1, (2, 3), {
         1: (1, 16, 8),

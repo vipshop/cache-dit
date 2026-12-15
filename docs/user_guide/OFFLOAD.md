@@ -153,7 +153,7 @@ sharded across the ranks, so `adaln_host` keeps them resident while `adaln_onlin
 host (and skips loading `adaln_proj` up front when quantized). When `--parallel-config text=true` is
 also enabled, the parallelized text encoder stays resident by default to avoid H2D latency on
 high-VRAM GPUs; pass `--offload-config 'adaln_online,text=true,prefetch_limit=true'` (or
-`'adaln_host,text=true,prefetch_limit=true'`) to stream its pure-local TP weights asynchronously
+`'adaln_host,text=true,prefetch_limit=true'`) to stream its TP weights asynchronously
 through pinned CPU mirrors with bounded lookahead VRAM.
 `--compile-config 'transformer'` composes with both `--offload-config adaln_host` and `adaln_online`.
 Under `adaln_online`, precomputed plans live in fixed-address GPU banks indexed on device with zero

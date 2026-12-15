@@ -528,10 +528,11 @@ class QuantizeConfig:
   # The 'quant_type' will be ignored in this case, each module will quantized to
   # it's specified quantization type.
   components_to_quantize: Optional[Union[List[str], Dict[str, Dict[str, str]]]] = None
-  # Deprecated compatibility no-op. Historical DTensor RowwiseParallel layers
-  # needed a float8 per-tensor fallback to work around torch._scaled_mm stride
-  # mismatches; zero-DTensor TP shards plain contiguous local nn.Linear weights
-  # and quantizes them directly without fallback.
+  # Compatibility switch for TorchAO FP8 on the default PyTorch DTensor TP path: when
+  # enabled, TP rowwise layers that cannot run float8 per-row fall back to
+  # float8 per-tensor; when disabled those layers are skipped. The explicit native
+  # zero-DTensor TP path (tp_overlap / tp_sequence_parallel) quantizes plain local
+  # layers directly and ignores this flag.
   per_tensor_fallback: bool = True
   # Precision plan is a dict specifying the quantization type for each layer, it will
   # override the quant_type and components_to_quantize. The layers not contained in

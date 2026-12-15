@@ -15,18 +15,30 @@ The two planners follow that shape:
   all-gathering their output.
 """
 
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 import torch
 from torch.distributed import DeviceMesh
+from torch.distributed.tensor import Replicate, Shard
+from torch.distributed.tensor.parallel import (
+  ColwiseParallel,
+  ParallelStyle,
+  RowwiseParallel,
+)
 
 from ...logger import init_logger
-from ..config import ParallelismConfig
-from ..linear_sharding import validate_local_weight_shards
+from ..config import ParallelismConfig, native_tp_enabled
+from ..linear_sharding import (
+  local_parameter,
+  local_shard,
+  shard_linear_weights,
+  validate_local_weight_shards,
+)
 from ..parallel import (
   _ContextParallelInput,
   _ContextParallelOutput,
 )
+from ..utils import shard_div_attr
 from ..tp import (
   ActivationLayout,
   AttrShardSpec,
@@ -161,13 +173,111 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
     *,
     local_shard_mesh: DeviceMesh | None = None,
     **kwargs,
-  ) -> Tuple[torch.nn.Module, TPPlan]:
+  ) -> Tuple[torch.nn.Module, TPPlan | List[Dict[str, ParallelStyle]]]:
+    if not native_tp_enabled(parallelism_config):
+      tp_mesh = self.mesh(parallelism_config) if local_shard_mesh is None else local_shard_mesh
+      return self._legacy_parallelize_transformer(
+        transformer,
+        tp_mesh,
+        local_weight_shards=local_shard_mesh is not None,
+      )
     tp_mesh = self.mesh(parallelism_config) if local_shard_mesh is None else local_shard_mesh
     return self.parallelize_transformer(
       transformer,
       tp_mesh,
       sequence_layout=parallelism_config.sequence_layout,
     )
+
+  def _legacy_parallelize_transformer(
+    self,
+    transformer: torch.nn.Module,
+    tp_mesh: DeviceMesh,
+    *,
+    local_weight_shards: bool = False,
+  ) -> Tuple[torch.nn.Module, List[Dict[str, ParallelStyle]]]:
+    """Legacy PyTorch DTensor planner used when neither native opt-in key is set."""
+    from torch.distributed.tensor.parallel import parallelize_module
+
+    tp_size = tp_mesh.size()
+    blocks = transformer.transformer_blocks
+    layer_plan = self._legacy_block_plan()
+    norm_out_plan = {"linear": ColwiseParallel(output_layouts=Replicate())}
+
+    for block in blocks:
+      if not local_weight_shards:
+        self._check_attention(block)
+        self.rearrange_ffn_weight(block, tp_size)
+        shard_div_attr(block.attn, "heads", tp_size)
+        parallelize_module(module=block, device_mesh=tp_mesh, parallelize_plan=layer_plan)
+        continue
+
+      shard_div_attr(block.attn, "heads", tp_size)
+      for path, style in layer_plan.items():
+        linear = block.get_submodule(path)
+        if path == "ff.net.0.proj":
+          self._legacy_shard_swiglu(linear, tp_mesh)
+        elif self._legacy_initialize_locally(path):
+          shard_linear_weights(linear, tp_mesh, style)
+        parallelize_module(linear, tp_mesh, style)
+
+    if local_weight_shards:
+      shard_linear_weights(transformer.norm_out.linear, tp_mesh, norm_out_plan["linear"])
+    parallelize_module(module=transformer.norm_out,
+                       device_mesh=tp_mesh,
+                       parallelize_plan=norm_out_plan)
+
+    if not local_weight_shards:
+      heads = transformer.config.num_attention_heads
+      head_dim = transformer.config.attention_head_dim
+      local_q_rows = blocks[0].attn.to_q.weight.to_local().shape[0]
+      if local_q_rows != (heads // tp_size) * head_dim:
+        raise ValueError(f"Sharded Q projection has {local_q_rows} rows per rank, expected "
+                         f"{heads // tp_size} heads x {head_dim} channels.")
+    return transformer, [layer_plan] * len(blocks) + [norm_out_plan]
+
+  @staticmethod
+  def _legacy_block_plan() -> Dict[str, ParallelStyle]:
+    return {
+      "attn.to_q": ColwiseParallel(),
+      "attn.to_k": ColwiseParallel(),
+      "attn.to_v": ColwiseParallel(),
+      "attn.to_out.0": RowwiseParallel(),
+      "ff.net.0.proj": ColwiseParallel(),
+      "ff.net.2": RowwiseParallel(),
+      "adaln_proj.linear": ColwiseParallel(output_layouts=Replicate()),
+    }
+
+  @staticmethod
+  def _legacy_initialize_locally(path: str) -> bool:
+    return path != "ff.net.2"
+
+  def rearrange_ffn_weight(self, block: torch.nn.Module, tp_size: int) -> None:
+    """Interleave the fused SwiGLU projection into one (up, gate) pair per TP chunk."""
+    proj = block.ff.net[0].proj
+    if getattr(proj, "_cache_dit_swiglu_rearranged", False):
+      raise RuntimeError("The fused SwiGLU projection of this block was already rearranged for "
+                         "tensor parallelism.")
+    self._check_swiglu(proj, tp_size)
+    proj._cache_dit_swiglu_rearranged = True
+    for param in proj.parameters(recurse=False):
+      up, gate = param.data.chunk(2, dim=0)
+      shards = []
+      for up_shard, gate_shard in zip(up.chunk(tp_size, dim=0), gate.chunk(tp_size, dim=0)):
+        shards.extend((up_shard, gate_shard))
+      param.data = torch.cat(shards, dim=0)
+
+  @staticmethod
+  def _legacy_shard_swiglu(proj: torch.nn.Linear, tp_mesh: DeviceMesh) -> None:
+    proj._cache_dit_swiglu_rearranged = True
+    for name, param in proj.named_parameters(recurse=False):
+      up, gate = param.detach().chunk(2, dim=0)
+      up = local_shard(up, tp_mesh, dim=0)
+      gate = local_shard(gate, tp_mesh, dim=0)
+      rows = up.size(0)
+      local = torch.empty((2 * rows, *up.shape[1:]), dtype=param.dtype, device=param.device)
+      local[:rows].copy_(up)
+      local[rows:].copy_(gate)
+      proj.register_parameter(name, local_parameter(param, local, tp_mesh, Shard(0)))
 
   @classmethod
   def _sp_boundary_plan(cls) -> dict[str, dict[str, SequenceSplitSpec] | SequenceGatherSpec]:
@@ -218,7 +328,7 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
           raise ValueError(f"transformer_blocks.{i}.attn.to_q has {rows} rows, "
                            f"expected {heads * head_dim}.")
         for path in paths:
-          yield f"transformer_blocks.{i}.{path}", True
+          yield f"transformer_blocks.{i}.{path}", self._legacy_initialize_locally(path)
       yield "norm_out.linear", True
 
     validate_local_weight_shards(transformer, projections(), replica_mesh)
@@ -235,6 +345,9 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
 
   @staticmethod
   def _check_swiglu(proj: torch.nn.Linear, tp_size: int) -> None:
+    if getattr(proj, "_cache_dit_swiglu_rearranged", False):
+      raise RuntimeError("The fused SwiGLU projection of this block was already rearranged for "
+                         "tensor parallelism.")
     if proj.weight.shape[0] % (2 * tp_size) != 0:
       raise ValueError(
         f"Cannot split the fused SwiGLU projection of shape {tuple(proj.weight.shape)} "

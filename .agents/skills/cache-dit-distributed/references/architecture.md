@@ -28,9 +28,10 @@
 
 | 组 | 字段 | 说明 |
 |---|---|---|
-| 布局 | `ulysses_size`、`ring_size`、`tp_size` | >1 才生效；`None` 与 `1` 等价于关闭 |
+| 布局 | `ulysses_size`、`ring_size`、`tp_size` | >1 才生效；`None` 与 `1` 等价于关闭。普通 `tp_size > 1`（`tp_overlap=False` 且 `tp_sequence_parallel=False`）默认保留 PyTorch DTensor TP 路径 |
 | 布局 | `backend` | `AUTO` 由布局推导，见 §3 |
-| TP 旋钮 | `tp_overlap` | SM120 行切 GEMM + PCIe AR/RS/AG 重叠（`bool`，默认 `False`；支持 Native FP8 `QW8A8Linear`、SVDQ W8A8 `SVDQW8A8Linear`（非 SP AR）与 BF16 `nn.Linear` 包装于 `TensorParallelLinear`，`tp_size in (2, 4)` AR / `tp_size=2` 2D SP RS+AG，支持 hybrid CP+TP 与 `use_ray=True`；前置不满足 fail-fast，`strify` 标签 `TPOV_`） |
+| TP 旋钮 | `tp_overlap` | 显式 opt-in 到原生 zero-DTensor TP 运行时并启用 SM120 GEMM + PCIe AR/RS/AG 重叠（`bool`，默认 `False`；支持 Native FP8 `QW8A8Linear`、SVDQ W8A8 `SVDQW8A8Linear`（AR 与 TP2 2D SP RS/AG）与 BF16 `TensorParallelLinear`，`tp_size in (2, 4)` AR / `tp_size=2` 2D SP RS+AG，支持 hybrid CP+TP 与 `use_ray=True`；前置不满足 fail-fast，`strify` 标签 `TPOV_`） |
+| TP 旋钮 | `tp_sequence_parallel` | 显式 opt-in 到原生 zero-DTensor TP 运行时并启用 TP 组内 2D 序列并行（`token_sharded`；`tp_overlap=False` 为同步 native TP-SP，`tp_overlap=True` 叠加 SM120 通信重叠），`strify` 标签含 `TPSP` |
 | CP 旋钮 | `attention_backend` | 传给 `set_attn_backend`；缺省时 CP/TP 路径会补 `"native"` |
 | CP 旋钮 | `cp_plan` | 用户自定义 plan，绕过 planner 注册表 |
 | CP 旋钮 | `ulysses_anything`（UAA） | 任意序列长度/head 数；禁止与 ring 共存 |

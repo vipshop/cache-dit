@@ -83,6 +83,9 @@ def quantize_mxfp4(
       if weight.dim() != 2:
         skipped_layers[full_name] = "weight is not 2D"
         continue
+      if type(weight).__name__ == "DTensor":
+        skipped_layers[full_name] = "DTensor/TP weights are not supported by cache-dit MXFP4"
+        continue
       # The E8M0 scale group is block_size elements wide, so K must be a multiple
       # of it, and two codes share a byte so K must also be even.
       if inner.in_features % block_size != 0 or inner.in_features % 2 != 0:

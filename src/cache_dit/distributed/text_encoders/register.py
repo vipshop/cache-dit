@@ -3,7 +3,7 @@ import logging
 from abc import abstractmethod
 from typing import Dict, List, Tuple
 from torch.distributed import DeviceMesh, init_device_mesh
-from torch.distributed.tensor.parallel import ParallelStyle
+from torch.distributed.tensor.parallel import ColwiseParallel, ParallelStyle, RowwiseParallel
 from ..config import ParallelismConfig
 from ...logger import init_logger
 from ...platforms import current_platform
@@ -13,6 +13,10 @@ logger = init_logger(__name__)
 
 class TextEncoderTensorParallelismPlanner:
   _supports_local_weight_shards = False
+
+  def __init__(self):
+    # Record the unique planned layer plans for later quantization/inspection.
+    self.layer_plan_records = {}
 
   @abstractmethod
   def _apply(
@@ -47,6 +51,20 @@ class TextEncoderTensorParallelismPlanner:
     parallelism_config: ParallelismConfig,
     **kwargs,
   ) -> torch.nn.Module:
+    from ..config import native_tp_enabled
+
+    if not native_tp_enabled(parallelism_config):
+      from ..tp.sharding import use_legacy_dtensor_tp
+
+      with use_legacy_dtensor_tp():
+        text_encoder, layer_plans = self._apply(
+          text_encoder=text_encoder,
+          parallelism_config=parallelism_config,
+          **kwargs,
+        )
+      self.record_plans(text_encoder, layer_plans)
+      return text_encoder
+
     text_encoder, _ = self._apply(
       text_encoder=text_encoder,
       parallelism_config=parallelism_config,
@@ -54,6 +72,39 @@ class TextEncoderTensorParallelismPlanner:
     )
 
     return text_encoder
+
+  def record_plans(self, text_encoder: torch.nn.Module, layer_plans: List[Dict[str,
+                                                                               ParallelStyle]]):
+    seen_plans = set()
+    for layer_plan in layer_plans:
+      plan_id = hash(frozenset(layer_plan.keys()))
+      if plan_id not in seen_plans:
+        seen_plans.add(plan_id)
+        self.layer_plan_records[plan_id] = layer_plan
+    rowwise_layers = set()
+    colwise_layers = set()
+    style_flags = {}
+    for layer_plan in layer_plans:
+      for layer, parallel_style in layer_plan.items():
+        if isinstance(parallel_style, RowwiseParallel):
+          rowwise_layers.add(layer)
+        elif isinstance(parallel_style, ColwiseParallel):
+          colwise_layers.add(layer)
+        input_layouts = getattr(parallel_style, "input_layouts", ()) or ()
+        output_layouts = getattr(parallel_style, "output_layouts", ()) or ()
+        flags = (
+          any(placement.is_replicate() for placement in input_layouts),
+          any(placement.is_replicate() for placement in output_layouts),
+        )
+        previous = style_flags.setdefault(layer, flags)
+        if previous != flags:
+          raise ValueError(
+            f"Layer plan {layer!r} is recorded with conflicting replicate layouts {previous} and "
+            f"{flags} ({input_layouts} vs {output_layouts}). A quantized TP shard would gather or "
+            "keep the wrong width, so every block must use one layout per layer name.")
+    text_encoder._rowwise_layers = list(rowwise_layers)
+    text_encoder._colwise_layers = list(colwise_layers)
+    text_encoder._tp_layer_style_flags = style_flags
 
 
 class TextEncoderTensorParallelismPlannerRegister:

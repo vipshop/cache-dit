@@ -4,8 +4,10 @@ from collections.abc import Iterable
 from hashlib import sha256
 
 import torch.distributed as dist
-from torch import nn
+from torch import Tensor, nn
 from torch.distributed import DeviceMesh
+from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel
 
 
 def validate_local_weight_shards(
@@ -56,7 +58,54 @@ def _projection_metadata(
     for name, param in linear.named_parameters(recurse=False):
       metadata = (path, name, param.shape, param.dtype)
       if initialize_locally:
-        if type(param) is not nn.Parameter or not param.is_cpu:
-          raise ValueError(f"{path}.{name} must be a CPU parameter.")
-        metadata += (param.requires_grad, )
+        if type(param) is not nn.Parameter or not param.is_cpu or not param.is_contiguous():
+          raise ValueError(f"{path}.{name} must be a contiguous CPU parameter.")
+        metadata += (param.stride(), param.requires_grad)
       yield metadata
+
+
+def local_shard(tensor: Tensor, mesh: DeviceMesh, dim: int) -> Tensor:
+  """Select one chunk using DTensor's chunk sizes, including trailing empty shards."""
+
+  size = tensor.size(dim)
+  chunk = (size + mesh.size() - 1) // mesh.size()
+  start = min(chunk * mesh.get_local_rank(), size)
+  return tensor.narrow(dim, start, min(chunk, size - start))
+
+
+def local_parameter(
+  param: nn.Parameter,
+  local: Tensor,
+  mesh: DeviceMesh,
+  placement: Shard | Replicate,
+) -> nn.Parameter:
+  """Create a DTensor parameter on the mesh with the original global shape and stride."""
+
+  dtensor = DTensor.from_local(
+    local,
+    mesh,
+    (placement, ),
+    run_check=False,
+    shape=param.shape,
+    stride=param.stride(),
+  )
+  return nn.Parameter(dtensor, requires_grad=param.requires_grad)
+
+
+def shard_linear_weights(
+  linear: nn.Linear,
+  mesh: DeviceMesh,
+  style: ColwiseParallel | RowwiseParallel,
+) -> None:
+  """Materialize the placements expected by the native linear TP style."""
+
+  colwise = isinstance(style, ColwiseParallel)
+  for name, param in linear.named_parameters(recurse=False):
+    local = param.detach()
+    if not colwise and name == "bias":
+      placement = Replicate()
+    else:
+      placement = Shard(0 if colwise else 1)
+      local = local_shard(local, mesh, placement.dim)
+    local = local.contiguous()
+    linear.register_parameter(name, local_parameter(param, local, mesh, placement))

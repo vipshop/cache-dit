@@ -127,7 +127,9 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
     resolve_layer_quant_type,
   )
 
-  targets: list[tuple[nn.Module, str, str, nn.Module, str]] = []
+  from torch.distributed.tensor import DTensor
+
+  targets: list[tuple[nn.Module, str, str, bool, bool, bool, str]] = []
   skipped_layers: dict[str, str] = {}
   seen_linears: set[int] = set()
   num_linear = 0
@@ -147,7 +149,13 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
         skipped_layers[full_name] = reason
         logger.warning("[FP8] skipping %s: %s", full_name, reason)
         continue
-      targets.append((region, local_name, full_name, child, mode))
+      is_tp = isinstance(child, TensorParallelLinear)
+      weight = getattr(inner, "weight", None)
+      is_dtensor = isinstance(weight, DTensor)
+      is_sharded_dtensor = is_dtensor and weight.device_mesh.size() > 1
+      # Keep only paths/metadata here: holding old linear modules in this list keeps every
+      # original BF16 weight alive until the last layer is replaced and doubles peak memory.
+      targets.append((region, local_name, full_name, is_tp, is_dtensor, is_sharded_dtensor, mode))
 
   if not targets:
     reasons = "; ".join(f"{name}: {reason}" for name, reason in list(skipped_layers.items())[:5])
@@ -156,13 +164,30 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
       f"exclude_layers/precision_plan. First skip reasons: {reasons or 'no linear found'}.")
 
   observer = QuantizeObserver(getattr(quantize_config, "observer", None))
+
+  style_flags = getattr(module, "_tp_layer_style_flags", {})
+  if quantize_config.fp8_fused_mlp or observer.enabled:
+    if any(is_sharded for _, _, _, _, _, is_sharded, _ in targets):
+      if quantize_config.fp8_fused_mlp:
+        raise ValueError("fp8_fused_mlp=True is not supported with TP-sharded native FP8 layers: "
+                         "fused MLP passes call quantized GEMMs directly and bypass the per-layer "
+                         "rowwise all-reduce.")
+      raise NotImplementedError("QuantizeObserver is not supported with TP-sharded native FP8 "
+                                "layers.")
   observer_refs = observer.capture_references(module)
   quantized_layers: list[str] = []
-  for region, local_name, full_name, child, mode in targets:
-    if isinstance(child, TensorParallelLinear):
+  for region, local_name, full_name, is_tp, is_dtensor, _, mode in targets:
+    if is_tp:
+      child = region.get_submodule(local_name)
       child.replace_local_linear(QW8A8Linear.from_linear(child.linear, mode))
     else:
-      replacement = QW8A8Linear.from_linear(child, mode)
+      source = region.get_submodule(local_name)
+      if is_dtensor:
+        from .dtensor import quantize_fp8_linear
+
+        replacement = quantize_fp8_linear(source, mode, style_flags, full_name)
+      else:
+        replacement = QW8A8Linear.from_linear(source, mode)
       replace_submodule(region, local_name, replacement)
     quantized_layers.append(full_name)
 

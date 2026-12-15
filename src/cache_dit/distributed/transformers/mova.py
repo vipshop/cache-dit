@@ -270,7 +270,8 @@ class MOVATensorParallelismPlanner(TensorParallelismPlanner):
       layer_plans.append(plan)
 
     first = transformer.blocks[0].video_block.self_attn
-    local_rows = first.q.local_out_features
+    local_rows = (first.q.local_out_features
+                  if hasattr(first.q, "local_out_features") else first.q.weight.to_local().shape[0])
     expected = (transformer.video_dit.config.dim // tp_size)
     if local_rows != expected:
       raise ValueError(

@@ -72,6 +72,13 @@ def _is_svdq_w4a4_or_tp(layer: object) -> bool:
                                                and isinstance(layer.linear, SVDQW4A4Linear))
 
 
+def _is_svdq_tp_sharded(layer: object) -> bool:
+  if _is_tp_linear(layer):
+    return True
+  dtensor = sys.modules.get("cache_dit.quantization.svdquant.dtensor")
+  return dtensor is not None and isinstance(layer, dtensor.SVDQW4A4ShardLinear)
+
+
 def _is_gelu_module(module: nn.Module) -> bool:
   """Return whether *module* is a plain, non-gated GELU wrapper."""
 
@@ -283,7 +290,7 @@ def _gelu_chain_reason(parent: nn.Module, fc1: nn.Module, fc2: nn.Module,
   """Validate a non-gated fused GELU chain independent of its container type."""
 
   # TODO(tp-sp): support TP-sharded SVDQ layers in fused GELU MLP pass.
-  if _is_tp_linear(fc1) or _is_tp_linear(fc2):
+  if _is_svdq_tp_sharded(fc1) or _is_svdq_tp_sharded(fc2):
     return "tp_sharded"
   guard = _inference_guard(parent)
   if guard is not None:
@@ -783,7 +790,7 @@ class FusedGeluProjPass(BasePass):
         continue
 
       # TODO(tp-sp): support TP-sharded SVDQ layers in fused GELU proj pass.
-      if any(_is_tp_linear(layer) for _, layer in svdq_layers):
+      if any(_is_svdq_tp_sharded(layer) for _, layer in svdq_layers):
         self._skip("fused_gelu_proj:tp_sharded")
         logger.debug(
           f"Single-block {parent_name} uses TP-sharded SVDQ layers -- skipping fused GELU proj.")
@@ -932,7 +939,7 @@ class FusedSwiGluMlpPass(BasePass):
 
       # TODO(tp-sp): support TP-sharded SVDQ layers in fused SwiGLU MLP pass.
       # The fused chain bypasses the TP collectives inside TensorParallelLinear.forward.
-      if any(_is_tp_linear(layer) for layer in (up, gate, down) if layer):
+      if any(_is_svdq_tp_sharded(layer) for layer in (up, gate, down) if layer):
         self._skip("fused_swiglu_mlp:tp_sharded")
         logger.debug(
           f"Gated MLP {parent_name} uses TP-sharded SVDQ layers -- skipping fused SwiGLU.")
@@ -1084,7 +1091,7 @@ class FusedGegluMlpPass(FusedSwiGluMlpPass):
         self._skip(f"fused_geglu_mlp:{guard}")
         continue
       # TODO(tp-sp): support TP-sharded SVDQ layers in fused GEGLU MLP pass.
-      if _is_tp_linear(up) or _is_tp_linear(down):
+      if _is_svdq_tp_sharded(up) or _is_svdq_tp_sharded(down):
         self._skip("fused_geglu_mlp:tp_sharded")
         continue
       geometry = _fused_swiglu_geometry(up, None, down)

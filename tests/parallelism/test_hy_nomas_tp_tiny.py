@@ -114,12 +114,11 @@ def _run_rank(rank: int, world: int, port: int) -> None:
 
     transformer = _parallelize_transformer_tensor(model, ParallelismConfig(tp_size=world))
     # Guard against a no-op parallelization: an unsharded transformer would also "match".
-    from cache_dit.distributed.tp import ColumnParallelLinear
+    from torch.distributed._tensor import DTensor
 
     block0 = transformer.double_blocks[0]
-    assert isinstance(block0.img_attn_q, ColumnParallelLinear), "the Q projection was not sharded"
-    assert isinstance(block0.img_mlp.fc1, ColumnParallelLinear), "the MLP was not sharded"
-    assert type(block0.img_attn_q.linear.weight) is torch.nn.Parameter
+    assert isinstance(block0.img_attn_q.weight, DTensor), "the Q projection was not sharded"
+    assert isinstance(block0.img_mlp.fc1.weight, DTensor), "the MLP was not sharded"
     local_heads = transformer.config.num_attention_heads // world
     for block in transformer.double_blocks:
       assert block.heads == local_heads, f"heads metadata not divided: {block.heads}"
