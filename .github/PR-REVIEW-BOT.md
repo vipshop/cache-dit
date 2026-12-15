@@ -95,7 +95,7 @@ GitHub 会在每个 step 开头把 workflow 里定义的 `env:` 打印进日志�
 
 ## 6. 安全边界
 
-- **bot 不发布 `APPROVE`**：批准 event 由 maintainer 本人决定。结论是通过时 bot 发 `COMMENT`，正文首行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`；结构化输出只有 `COMMENT` / `REQUEST_CHANGES` 两种值，出现其它值按失败处理。
+- **bot 不发布 `APPROVE`**：批准 event 由 maintainer 本人决定。所有发布的 review 正文第一行固定为 `🤖[cache-dit-bot]:`，空一行后写正文；结论是通过时 bot 发 `COMMENT`，header 后的第一条内容行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`；结构化输出只有 `COMMENT` / `REQUEST_CHANGES` 两种值，出现其它值按失败处理。
 - `REQUEST_CHANGES` 由 bot 发出后作者无法自行 dismiss，会长期卡住 merge gate；非阻塞结论一律用 `COMMENT`。
 - PR head 只在 `$REVIEW_WS` 内 checkout 与执行；带 token 的 checkout 目录只放默认分支的可信脚本。
 - 失败与未完成状态用 issue comment（带 `<!-- pr-review-bot: incomplete -->` 标记）通知，不会被误判成「已审」。
