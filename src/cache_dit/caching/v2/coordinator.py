@@ -16,6 +16,20 @@ from .cursor import BlockCursor
 logger = init_logger(__name__)
 
 
+class BlockDispatchHandle:
+  """Opaque handle connecting a traceable block wrapper to its v2 coordinator state.
+
+  The wrapper only forwards this object to disabled helpers; reading its attributes inside a traced
+  block body would make Dynamo guard on Python state and recompile per call.
+  """
+
+  __slots__ = ("coordinator", "record")
+
+  def __init__(self, coordinator: "BlockCoordinator", record: BlockCall):
+    self.coordinator = coordinator
+    self.record = record
+
+
 class BlockCoordinator:
   """Drive one logical block stack without collapsing its module list or loop."""
 
@@ -446,9 +460,8 @@ class BlockCoordinator:
     self._record_output(hidden, encoder)
     return self.contract.make_output(hidden, encoder, call)
 
-  @torch.compiler.disable
-  def dispatch(self, call: BlockCall, args, kwargs):
-    """Dispatch one physical block while keeping Python scheduling outside compiled graphs."""
+  def _prepare_dispatch(self, call: BlockCall, args, kwargs):
+    """Run all pre-compute scheduling and return either a cached output or compute arguments."""
     cursor = self.cursor
     if not cursor.active:
       raise self._error("block dispatch occurred without an active transformer pass.")
@@ -483,7 +496,7 @@ class BlockCoordinator:
         output = self._apply_cached(call, None, hidden, encoder)
         if call.index <= self.store_index:
           cursor.last_index = call.index
-          return output
+          return True, output, None, None, None
         args, kwargs = self.contract.replace(call, args, kwargs, cursor.skip_hidden,
                                              cursor.skip_encoder)
       else:
@@ -491,7 +504,8 @@ class BlockCoordinator:
         if call.index <= self.store_index:
           cursor.last_index = call.index
           self._record_output(cursor.skip_hidden, cursor.skip_encoder)
-          return self.contract.make_output(cursor.skip_hidden, cursor.skip_encoder, call)
+          return True, self.contract.make_output(cursor.skip_hidden, cursor.skip_encoder,
+                                                 call), None, None, None
         args, kwargs = self.contract.replace(call, args, kwargs, cursor.skip_hidden,
                                              cursor.skip_encoder)
       cursor.phase = "tailing"
@@ -502,7 +516,11 @@ class BlockCoordinator:
     if cursor.phase == "tailing" and self.forward_pattern == ForwardPattern.Pattern_2:
       args, kwargs = self.contract.replace(call, args, kwargs, hidden, cursor.skip_encoder)
 
-    output = call.original_forward(*args, **kwargs)
+    return False, None, args, kwargs, encoder
+
+  def _finish_dispatch(self, call: BlockCall, output, encoder):
+    """Record one computed block output and return its possibly cache-reconstructed result."""
+    cursor = self.cursor
     cursor.compute_calls += 1
     self.total_compute_calls += 1
     hidden_out, encoder_out = self.contract.split_output(output, encoder, call)
@@ -570,3 +588,15 @@ class BlockCoordinator:
     for name in ("original_hidden", "original_encoder", "fn_hidden", "fn_encoder", "last_hidden",
                  "last_encoder", "skip_hidden", "skip_encoder"):
       setattr(cursor, name, None)
+
+
+@torch.compiler.disable
+def prepare_block_dispatch(handle: BlockDispatchHandle, args, kwargs):
+  """Run v2 scheduling for one block call without tracing its Python state into Dynamo."""
+  return handle.coordinator._prepare_dispatch(handle.record, args, kwargs)
+
+
+@torch.compiler.disable
+def finish_block_dispatch(handle: BlockDispatchHandle, output, encoder):
+  """Finalize one computed block output outside the compiled block region."""
+  return handle.coordinator._finish_dispatch(handle.record, output, encoder)

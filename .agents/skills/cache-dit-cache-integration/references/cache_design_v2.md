@@ -253,6 +253,10 @@ class BlockCoordinator:
     if cursor.index >= self.N:
       self.end_step()
     return outputs
+
+> 注：上面是设计原型；最终实现把判定/簿记拆成 `prepare_block_dispatch` /
+> `finish_block_dispatch` 两个 `@torch.compiler.disable` helper，block 计算留在被 trace 的 wrapper 路径里
+> （§6.4、§12），`coordinator.dispatch` 已不存在。
 ```
 
 ### 6.3 装配与卸载
@@ -267,6 +271,10 @@ def install(transformer, stack_name, coordinator):
   return originals          # disable_cache 时原样恢复
 ```
 
+> 注：上面的 `lambda` 骨架已被 §6.4 / §12 的最终实现取代（`dispatch` 整体被 `@torch.compiler.disable`
+> 包住会让 block body 退化为 eager）。最终 installer 用不透明 `BlockDispatchHandle` 默认参数 +
+> captured `original_forward`，只把调度/判定交给两个 disabled helper。
+
 要点：
 - **逐 block 包装，不动 `ModuleList`**，`state_dict()` 键不变、`len(blocks)` 不变。
 - 必须同步 `_old_forward`（accelerate offload 会替换 forward），参照 `functor_qwen_image_21.py:132-136`。
@@ -277,7 +285,7 @@ def install(transformer, stack_name, coordinator):
 - **CP**：v1 要求 `Bn >= 1`（`cache_interface.py::check_min_bn_blocks`）且 Fn 残差按 split hook 切分。v2 的跳过区间不变，但「被跳过的 block 不执行」意味着 CP 的 per-block 通信也一并跳过——需要确认这与 v1 的整段跳过在数值上等价。
 - **TP**：v1 的 `similarity()` 里 `mean_diff / mean_t1` 走 `all_reduce(AVG)`。v2 决策点仍在 Fn 段之后，语义不变。
 - **量化**：无显式耦合，但 per-block wrapper 与 TorchAO / SVDQ 替换 Linear 的顺序需要验证。
-- **compile**：v1 的判定路径全部 `@torch.compiler.disable`。v2 每 block 一次 Python 调度，**图断裂数量从「每 step 1 次」变成「每 step N 次」**，需要实测 Inductor 收益是否被吃掉（v1 已有 `cache-dit-compile-config.md` 记录 fullgraph×cache 不兼容）。
+- **compile**：v2 的调度与判定状态机放在 `@torch.compiler.disable` 的 `prepare_block_dispatch` / `finish_block_dispatch` 里（每次 block 两个 graph break），`original_forward` 留在被 trace 的 wrapper 路径中；regional compile（`compile_repeated_blocks` / `--compile-config 'transformer'`）与 whole-module `torch.compile(..., fullgraph=False)` 均可把 block 计算编进图（`full_graph=True` / CUDA Graph 仍拒绝）。wrapper 默认参数只放不透明 `__slots__` `BlockDispatchHandle` 与 captured `original_forward`：实测把可变容器/per-block int 默认参数或 bound-method `self` 放进被 trace 路径会生成 guard，撞默认 `recompile_limit=8` 后静默退回 eager；`self` 经 `_forward.__self__` 走结构化 guard 无 ID_MATCH。真正的重编译风险在逐 block 不同 tensor shape（按 shape 特化，默认 limit=8 时第 9 个起退回 eager；cache-dit CLI `set_compile_configs` 会把 limit 抬到 1024/8192）；当前验收只覆盖同构 stack。
 
 ## 7. 迁移与验证计划
 
@@ -313,7 +321,7 @@ def install(transformer, stack_name, coordinator):
 ## 8. 风险与未决问题
 
 1. **跳过区间内的循环体副作用（首要风险）**。diffusers 的 FBC 已用实际代价证明：被跳过的 block 返回恒等后，循环体里的 per-index 加法残差会被施加 N−1 次（`transformer_flux.py:757-787`），数值错且不报错。取舍见 §2.3.1。**这是 v2 能否成立的前提问题，不是实现细节。**
-2. **per-block hook 的 Python 开销**。40 层 × 30 步 = 1200 次调度/图；与 compile 的交互未知，可能吃掉 Inductor 收益。diffusers 的答案是「`@torch.compiler.disable` 只包判定、block 本体照常进图」（§11.2 第 7 条），需要实测再决定是否默认启用。
+2. **per-block hook 的 Python 开销**。40 层 × 30 步 = 1200 次调度/图；与 compile 的交互未知，可能吃掉 Inductor 收益。diffusers 的答案是「`@torch.compiler.disable` 只包判定、block 本体照常进图」（§11.2 第 7 条），需要实测再决定是否默认启用。**2026-12-15 已按该模式落地**（见 §6.4 与 §12）：每 block 两次 disabled helper 调用对应两个 graph break，block 本体在默认 inductor 下进图；默认尺寸 GPU 端到端 v2+compile 相对 v2 eager 在各模型约快 10%，`Cache V2 Stats` 与 eager 一致。异构 per-block shape 栈的 Dynamo 退化风险仍待排查。
 3. **step 边界判定**。transformer-only 路径没有 pipeline 层的 reset，条件跳过又让「调用次数 == N」不成立。§3.3 的 (a)/(b) 双策略需要实测确认；diffusers 用 `CacheContext` 显式传参解决了它（§11.2 第 1 条），但它的 reset 责任在调用方，漏调即静默复用上一条 prompt 的 cache（§11.3 第 7 条）——v2 需要自动护栏。
 4. **切片循环**（Motif-Video）与**多 stack 交错**（FLUX.3 per-modality）的协调器语义未定。v1 的 `_calls_for_stack` 用「恰好一次、连续、容器序」拒绝这类 stack；FBC 把所有 stack 摊平成一条链（`first_block_cache.py:229-236`），对交错双流不感知。v2 要么支持要么继续拒绝。
 5. **CP / TP 下的决策一致性与通信簿记**。v1 的 `similarity` 走 `all_reduce(AVG)` 但没有分歧处理；FBC 干脆没有 `all_reduce`（各 rank 判决可能分叉）。应借鉴 SeaCache 的双票同步 + 分歧即全算（§11.2 第 5 条），并明确规定「跳过 block 时 offload/CP 簿记是否仍执行」（§11.3 第 3 条）。
@@ -485,3 +493,21 @@ tiny/random CPU 实例覆盖 18 个具体 functor 家族及 Echo 复用路径。
 逐比特等价、v2 零 functor、v1 仍 patch；可缓存路径必须 `cached_steps>0` 且
 `compute<dispatch`，forced-only 路径必须 `compute=dispatch` 且零命中。通用 v2 与四组模型矩阵
 合计 153 项通过；完整 API 回归还必须从仓库根目录运行，避免工作区同名源码目录遮蔽已安装包。
+
+### compile 状态（2026-12-15）
+
+- `BlockCoordinator.dispatch` 拆为 `_prepare_dispatch` / `_finish_dispatch`，由 `BlockDispatchHandle`
+  经模块级 `@torch.compiler.disable` `prepare_block_dispatch` / `finish_block_dispatch` 调用；`encoder`
+  作为准备返回值显式传给 finish，不再用 coordinator 实例状态。installer wrapper 只持有 slots handle
+  与 captured `original_forward`，计算调用在被 trace 路径中。
+- `tests/api/test_cache_v2.py` 新增编译回归（纯 CPU、`backend="eager"` 只验 Dynamo trace/`is_compiling()`，
+  CPU CI 无 GPU 依赖）：全 6 个 pattern × regional/whole-module、list 输出、pending/post-install compile、
+  `mc=0` 逐比特（regional/whole）、12 block × `recompile_limit=8` 交替命中/计算不退回 eager、输入随步变化。
+  完整 v2 CPU 矩阵 170 passed（含 18 个 compile 相关）。
+- GPU 默认 inductor E2E（`.tmp/v2_compile_accept/`，6/7 号卡，warmup=2 repeat=3，1024² 默认步数）：
+  FLUX.1-dev 28 步 v2+compile 8.80s vs v2 eager 9.85s（−10.7%，复跑 8.81s）；Qwen-Image-2.1 40 步
+  5.73s vs 6.38s（−10.2%，复跑 5.72s）；两模型 v2+compile 的 `Cache V2 Stats` 与 v2 eager 完全一致
+  （`cached_steps>0`、`compute<dispatch`）；无 cache 的 compile-vs-eager 差异与 v2 compile-vs-eager 差异
+  同量级（PSNR 基线），且同配置复跑逐像素一致。
+- 仍需注意：逐 block 不同 tensor shape 的栈可能按 shape 特化，耗尽 `recompile_limit`（默认 8；CLI 抬到
+  1024）后静默退回 eager；`fullgraph=True` / CUDA Graph 仍不支持。

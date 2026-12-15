@@ -275,7 +275,7 @@ Cache v2 currently covers all 18 concrete v1 functor families plus related share
 
 The coverage is verified by CPU tests that instantiate tiny real diffusers classes with random weights, without loading checkpoints or accessing the network:
 
-- `tests/api/test_cache_v2.py`: scheduler math, lifecycle, mode inheritance, mixed-mode guards, in-place checks, CP residual compatibility and Ray statistics.
+- `tests/api/test_cache_v2.py`: scheduler math, lifecycle, mode inheritance, mixed-mode guards, in-place checks, CP residual compatibility, Ray statistics, and compiled block tracing (regional and whole-module).
 - `tests/api/test_cache_v2_basic_functors.py`: DiT, Flux, Chroma, Cosmos3, HiDream and HunyuanDiT.
 - `tests/api/test_cache_v2_kv_functors.py`: QwenImage ControlNet/2.1, WanVACE/WanAnimate2, LTX2/Echo.
 - `tests/api/test_cache_v2_stream_functors.py`: BriaFibo/BriaFibo2, MotifVideo, ZImage-ControlNet.
@@ -286,7 +286,7 @@ The v2 regression matrix is exercised by the files above. It checks `mc=0` bit-e
 ## Compatibility and Limits
 
 - **Cache type**: v2 currently implements DBCache scheduling. SoftCache's transformer-level padded calls are explicitly rejected.
-- **Compile and graphs**: ordinary transformer compilation is supported; the CLI rejects full-graph compilation and CUDA Graph for v2. Per-block scheduling contains a Python dispatch boundary and is not a full-graph compiled path.
+- **Compile and graphs**: regional `compile_repeated_blocks` (`--compile-config 'transformer'`) and whole-module `torch.compile(..., fullgraph=False)` are supported: per-block Python scheduling and cache decisions stay outside compiled graphs, computed block bodies are traced into compiled regions, and skipped blocks are reconstructed from cached state. Per-block scheduling requires Python graph breaks, so `fullgraph=True` and CUDA Graph are rejected for v2 (use `fullgraph=False` / regional compile, or mode=v1). Stacks whose blocks hold per-layer tensors of differing shapes may trigger per-shape Dynamo specializations past `recompile_limit` and fall back to eager with numerically correct output.
 - **Parallelism**: v2 shares CP residual handling with v1 and preserves offload `_old_forward` wrapping. Models with custom parallel planners that rewrite blocks (QwenImage21, WanAnimate2, MotifVideo, ZImage-ControlNet) explicitly reject v2 parallel use on the stock surface and should use v1; the opt-in exception is Qwen-Image 2.1 normalized v2 (`CACHE_DIT_NORMALIZED_V2=1`), whose `qwen_image21.cp` pass enables `cp_ulysses`.
 - **Fused Qwen-Image 2.1**: cache-dit's fused `_QwenImage21Pipeline` / fused transformer explicitly rejects `mode="v2"`; use the stock `QwenImage21Pipeline` with v2 or use v1.
 - **Model semantics**: do not rely on automatic generic probing to invent KV, control or auxiliary semantics. Registered adapters carry the required `V2Contract`; complex custom models should provide an explicit contract.

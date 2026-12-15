@@ -10,7 +10,12 @@ from ...logger import init_logger
 from ...normalization.guards import validate_normalization_record, validate_surface_compatibility
 from ...normalization.records import InstrumentationRecord
 from .contracts import BlockCall
-from .coordinator import BlockCoordinator
+from .coordinator import (
+  BlockCoordinator,
+  BlockDispatchHandle,
+  finish_block_dispatch,
+  prepare_block_dispatch,
+)
 
 logger = init_logger(__name__)
 
@@ -142,8 +147,15 @@ class BlockDispatchInstaller:
             attribute=attribute,
           )
 
-          def dispatch(*args, _record=record, _coordinator=coordinator, **kwargs):
-            return _coordinator.dispatch(_record, args, kwargs)
+          handle = BlockDispatchHandle(coordinator, record)
+
+          def dispatch(*args, _cache_dit_handle=handle, _cache_dit_forward=original, **kwargs):
+            skip, cached, compute_args, compute_kwargs, encoder = prepare_block_dispatch(
+              _cache_dit_handle, args, kwargs)
+            if skip:
+              return cached
+            output = _cache_dit_forward(*compute_args, **compute_kwargs)
+            return finish_block_dispatch(_cache_dit_handle, output, encoder)
 
           wrapped = functools.partial(dispatch)
           functools.update_wrapper(wrapped, original)
