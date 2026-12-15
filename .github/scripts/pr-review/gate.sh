@@ -139,9 +139,19 @@ role="$(gh api "repos/${REPOSITORY}/collaborators/${ACTOR}/permission" --jq .rol
 
 # --- inspect the PR -----------------------------------------------------------
 
-info="$(gh pr view "$PR" --repo "$REPOSITORY" \
-  --json state,isDraft,isCrossRepository,headRefOid,author \
-  --jq '[.state, (.isDraft|tostring), (.isCrossRepository|tostring), .headRefOid, .author.login] | @tsv')"
+info=""
+for attempt in 1 2 3; do
+  if info="$(gh pr view "$PR" --repo "$REPOSITORY" \
+    --json state,isDraft,isCrossRepository,headRefOid,author \
+    --jq '[.state, (.isDraft|tostring), (.isCrossRepository|tostring), .headRefOid, .author.login] | @tsv')"; then
+    break
+  fi
+  if [ "$attempt" -eq 3 ]; then
+    echo "error: could not read PR #${PR} after 3 attempts" >&2
+    exit 1
+  fi
+  sleep 2
+done
 IFS=$'\t' read -r pr_state pr_draft pr_fork pr_sha pr_author <<< "$info"
 
 case "$pr_state" in
@@ -162,7 +172,7 @@ fi
 # --- dedupe: a conclusion review for this exact head SHA already exists -------
 
 existing_url="$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR}/reviews" \
-  --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and .commit_id == \"${pr_sha}\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or (.state == \"COMMENTED\" and (.body | contains(\"## Validation\"))))) | .html_url" \
+  --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and .commit_id == \"${pr_sha}\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or (.state == \"COMMENTED\" and ((.body // \"\") | contains(\"## Validation\"))))) | .html_url" \
   | grep -v '^$' | tail -1 || true)"
 
 if [ -n "$existing_url" ]; then
@@ -184,7 +194,7 @@ ack_file="${RUNNER_TEMP:-/tmp}/pr-review-ack-${PR}.md"
 } > "$ack_file"
 
 ack_id="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR}/comments" \
-  --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and (.body | contains(\"${ACK_MARKER}\"))) | .id" \
+  --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and ((.body // \"\") | contains(\"${ACK_MARKER}\"))) | .id" \
   | grep -v '^$' | tail -1 || true)"
 
 if [ -n "$ack_id" ]; then
