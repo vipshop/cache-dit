@@ -295,6 +295,11 @@ elif candidates and isinstance(candidates[-1], dict):
 else:
   result = {}
 structured = result.get("structured_output") or {}
+# codebuddy wraps the schema object in {"data": {...}}; accept both shapes.
+if isinstance(structured, dict) and "verdict" not in structured:
+  inner = structured.get("data")
+  if isinstance(inner, dict):
+    structured = inner
 values = [
   str(result.get("is_error", True)).lower(),
   str(structured.get("verdict", "")),
@@ -391,16 +396,26 @@ finalize() {
 
   # A skipped run is a deliberate no-op, not a crash, so it does not get the incomplete notice.
   if [ "$status" != "done" ] && [ "$status" != "skipped" ]; then
-    local tail_text=""
-    if [ -f "${WORK}/logs/tail.txt" ]; then
-      tail_text="$(head -20 "${WORK}/logs/tail.txt")"
+    local existing=""
+    if [ -n "${HEAD_SHA:-}" ]; then
+      existing="$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR}/reviews" \
+        --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and .commit_id == \"${HEAD_SHA}\") | .html_url" \
+        | grep -v '^$' | tail -1 || true)"
     fi
-    local body
-    body="$(printf '%s\nReview for head `%s` did not finish.\n\nRun: %s/%s/actions/runs/%s\nLogs stay on the runner machine; the summary is printed in the job log.\n\n```\n%s\n```\n' \
-      "$INCOMPLETE_MARKER" "${HEAD_SHA:-unknown}" "$GITHUB_SERVER_URL" "$REPOSITORY" "${GITHUB_RUN_ID:-unknown}" "$tail_text")"
-    printf '%s' "$body" | redact > "${RUNNER_TEMP:-/tmp}/incomplete-${PR}.md" || true
-    gh api -X POST "repos/${REPOSITORY}/issues/${PR}/comments" \
-      -F "body=@${RUNNER_TEMP:-/tmp}/incomplete-${PR}.md" > /dev/null || say "could not post the incomplete notice"
+    if [ -n "$existing" ]; then
+      say "a review for ${HEAD_SHA} exists despite the run status: ${existing}"
+    else
+      local tail_text=""
+      if [ -f "${WORK}/logs/tail.txt" ]; then
+        tail_text="$(head -20 "${WORK}/logs/tail.txt")"
+      fi
+      local body
+      body="$(printf '%s\nReview for head `%s` did not finish.\n\nRun: %s/%s/actions/runs/%s\nLogs stay on the runner machine; the summary is printed in the job log.\n\n```\n%s\n```\n' \
+        "$INCOMPLETE_MARKER" "${HEAD_SHA:-unknown}" "$GITHUB_SERVER_URL" "$REPOSITORY" "${GITHUB_RUN_ID:-unknown}" "$tail_text")"
+      printf '%s' "$body" | redact > "${RUNNER_TEMP:-/tmp}/incomplete-${PR}.md" || true
+      gh api -X POST "repos/${REPOSITORY}/issues/${PR}/comments" \
+        -F "body=@${RUNNER_TEMP:-/tmp}/incomplete-${PR}.md" > /dev/null || say "could not post the incomplete notice"
+    fi
   fi
 
   local env_name="cache-dit-pr-${PR}"
