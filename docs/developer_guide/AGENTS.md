@@ -65,6 +65,9 @@ gh skill install vipshop/cache-dit cache-dit-model-integration --allow-hidden-di
 /cache-dit-comfyui "Link cache-dit/comfyui into ComfyUI and run the H3-Image 4-GPU workflow."
 /cache-dit-comfyui "Why is Cache-DiT Model missing after linking custom_nodes?"
 /cache-dit-comfyui "Fix OOM when running MiniMax-H3-Image on one GPU."
+
+# Review a pull request end to end.
+/cache-dit-code-review "Review PR #1234 and check the default path for regressions."
 ```
 
 The prompt does not need to spell out the procedure: each skill starts with a route check (is this a new model, a second-pass optimization of a model diffusers already ships, a benchmark, or a fix?), then loads only the references that route needs.
