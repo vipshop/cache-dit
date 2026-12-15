@@ -318,6 +318,9 @@ def install(transformer, stack_name, coordinator):
 | 生命周期 | enable → disable → enable、同类双实例、`disable_cache(transformer)` 后重入 |
 | 下游 | vllm-omni / sglang 风格 fork 的 `create_context` 重写仍可用 |
 
+> 并行（CP/TP/USP/CP+TP）、量化、layerwise offload 与更多模型 E2E 的覆盖性支持、现状缺口与
+> 后续验收矩阵统一维护在 `references/cache_v2_coverage_matrix.md`。
+
 ## 8. 风险与未决问题
 
 1. **跳过区间内的循环体副作用（首要风险）**。diffusers 的 FBC 已用实际代价证明：被跳过的 block 返回恒等后，循环体里的 per-index 加法残差会被施加 N−1 次（`transformer_flux.py:757-787`），数值错且不报错。取舍见 §2.3.1。**这是 v2 能否成立的前提问题，不是实现细节。**
@@ -511,3 +514,5 @@ tiny/random CPU 实例覆盖 18 个具体 functor 家族及 Echo 复用路径。
   同量级（PSNR 基线），且同配置复跑逐像素一致。
 - 仍需注意：逐 block 不同 tensor shape 的栈可能按 shape 特化，耗尽 `recompile_limit`（默认 8；CLI 抬到
   1024）后静默退回 eager；`fullgraph=True` / CUDA Graph 仍不支持。
+- 后续覆盖性支持与测试矩阵（CP、TP、USP、CP+TP、量化、layerwise offload、更多模型 E2E）见
+  `references/cache_v2_coverage_matrix.md`。
