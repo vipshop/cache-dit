@@ -69,12 +69,17 @@ __all__ = [
   "validate_target",
 ]
 
-# Built-in model passes are registered lazily so older diffusers builds can still import
-# cache_dit without Qwen-Image 2.1 symbols. Import them when the optional dependency exists.
+# Built-in model passes are loaded lazily so older diffusers builds can still import
+# cache_dit without Qwen-Image 2.1 symbols. Only optional upstream dependency failures are
+# downgraded; any other import error is a real defect and must surface.
 from ..logger import init_logger as _init_logger  # noqa: E402
 
 _normalization_logger = _init_logger(__name__)
 try:
-  from . import passes as _passes  # noqa: E402,F401
+  from .passes import qwen_image21 as _qwen_image21  # noqa: E402,F401
 except ImportError as _exc:  # pragma: no cover - older diffusers compatibility
-  _normalization_logger.debug(f"Built-in normalization passes are unavailable: {_exc}")
+  _optional_root = (getattr(_exc, "name", None) or "").split(".", 1)[0]
+  if _optional_root not in ("", "diffusers", "transformers", "torch"):
+    raise
+  _normalization_logger.warning(
+    f"Built-in Qwen-Image 2.1 normalization passes are unavailable: {_exc}")

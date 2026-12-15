@@ -82,19 +82,20 @@ def test_qwen21_cp_normalizer_matches_stock_single_rank_and_preserves_state_keys
   inputs = _inputs()
 
   stock_outputs = _run_steps(stock, inputs)
+  from cache_dit.normalization import QWEN_IMAGE21_CACHE_PASS
   record = ModelNormalizer().normalize(
     normalized,
-    (_PASS, ),
+    (QWEN_IMAGE21_CACHE_PASS, _PASS),
     surface_id="qwen_image21.cp",
     context=NormalizationContext(mode="v2-normalized", surface_id="qwen_image21.cp"),
   )
-  assert record.applied_passes == (_PASS, )
+  assert record.applied_passes == (QWEN_IMAGE21_CACHE_PASS, _PASS)
   assert not hasattr(normalized, "_is_patched")
   assert sorted(normalized.state_dict().keys()) == keys_before
 
   contract = V2Contract(normalized_surface=NormalizedModelContract(
     surface_id="qwen_image21.cp",
-    required_passes=(_PASS, ),
+    required_passes=(QWEN_IMAGE21_CACHE_PASS, _PASS),
   ))
   validate_normalization_record(normalized, contract)
   normalized_outputs = _run_steps(normalized, inputs)
@@ -230,16 +231,51 @@ def test_qwen21_cache_and_cp_passes_compose_single_rank():
 
 
 def test_qwen21_normalized_v2_is_opt_in(monkeypatch):
-  monkeypatch.setattr(ENV, "CACHE_DIT_NORMALIZED_V2", False)
-  transformer = _tiny_transformer()
-  from cache_dit.caching.block_adapters import BlockAdapter
-  from cache_dit.caching.forward_pattern import ForwardPattern
+  from diffusers import DiffusionPipeline
 
-  adapter = BlockAdapter(
-    transformer=transformer,
-    blocks=transformer.transformer_blocks,
-    forward_pattern=ForwardPattern.Pattern_3,
-    v2_contract=V2Contract(reject_parallel=True),
-  )
+  class QwenImage21TinyStockPipeline(DiffusionPipeline):
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self):
+      return None
+
+  monkeypatch.setattr(ENV, "CACHE_DIT_NORMALIZED_V2", False)
+  pipe = QwenImage21TinyStockPipeline(_tiny_transformer())
+  adapter = BlockAdapterRegister.get_adapter(pipe)
   assert adapter.v2_normalization is None
+  assert adapter.v2_contract.reject_parallel is True
   assert adapter.v2_contract.normalized_surface.surface_id == "stock"
+
+
+def test_qwen21_incremental_parallel_normalization_preserves_record_and_keys():
+  from cache_dit.normalization import (
+    QWEN_IMAGE21_CACHE_PASS,
+    QWEN_IMAGE21_CP_PASS,
+    ensure_parallel_normalization,
+  )
+
+  model = _tiny_transformer()
+  keys_before = sorted(model.state_dict().keys())
+  record = ModelNormalizer().normalize(
+    model,
+    (QWEN_IMAGE21_CACHE_PASS, ),
+    surface_id="qwen_image21.cp",
+    context=NormalizationContext(mode="v2-normalized", surface_id="qwen_image21.cp"),
+  )
+  assert record.applied_passes == (QWEN_IMAGE21_CACHE_PASS, )
+
+  updated = ensure_parallel_normalization(
+    model,
+    QWEN_IMAGE21_CP_PASS,
+    legacy_fallback=lambda: pytest.fail("legacy fallback must not run for a normalized model"),
+  )
+  assert updated is model._cache_dit_normalization
+  assert updated is not record
+  assert updated.surface_id == "qwen_image21.cp"
+  assert updated.applied_passes == (QWEN_IMAGE21_CACHE_PASS, QWEN_IMAGE21_CP_PASS)
+  assert updated.target_key == record.target_key
+  assert updated.state_dict_key_digest_before == record.state_dict_key_digest_before
+  assert sorted(model.state_dict().keys()) == keys_before
+  assert not hasattr(model, "_is_patched")

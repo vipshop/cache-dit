@@ -33,7 +33,7 @@ import cache_dit
 from cache_dit import DBCacheConfig
 from cache_dit.caching.block_adapters import BlockAdapterRegister
 from cache_dit.caching.forward_pattern import ForwardPattern
-from cache_dit.caching.patch_functors import (
+from cache_dit.caching.v1.lowering import (
   LTX2PatchFunctor,
   QwenImage21PatchFunctor,
   QwenImageControlNetPatchFunctor,

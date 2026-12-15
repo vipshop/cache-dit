@@ -16,7 +16,7 @@ from diffusers.utils.peft_utils import apply_lora_scale
 
 from ._legacy import LegacyCacheNormalizer
 from ..base import PassCapabilities
-from ..contracts import ModelTargetSpec
+from ..contracts import ModelTargetSpec, QWEN_IMAGE21_CACHE_PASS
 from ..registry import register_normalization_pass
 from ...logger import init_logger
 
@@ -401,6 +401,7 @@ class QwenImage21CPNormalizer(QwenImage21CacheNormalizer):
     uses=frozenset({"cp"}),
     topology="preserve",
     reversible=False,
+    requires=(QWEN_IMAGE21_CACHE_PASS, ),
     state_dict_policy="unchanged",
   )
 

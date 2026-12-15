@@ -48,7 +48,7 @@ is true:
 
 * the optimization changes **math or tensor layout inside the block** (fused/quantized kernel, a
   different attention layout, changed RoPE), i.e. there is no hook point left to patch;
-* several patches target the same class — `PatchFunctor` rewriting `forward`, a class-level attention
+* several patches target the same class — a Normalize Pass rewriting `forward`, a class-level attention
   processor patch, a loader patch for checkpoint conversion, `declare_repeated_blocks()` shims — and
   they now interact;
 * you need to change the **block loop itself** (extra per-step state, different traversal order,
@@ -68,7 +68,7 @@ to upstream so a re-sync stays a small diff.
 The model is in diffusers, runs through cache-dit, and the optimization touches **only seams**: the
 block forward, the FFN forward, the attention QKV preparation, the transformer forward. No attention
 math, no block-loop change, no checkpoint conversion. Then do **not** absorb it (§3) and do not pile
-`PatchFunctor`s on it — subclass in place:
+`Normalize Pass`es on it — subclass in place:
 
 ```python
 # src/cache_dit/models/pipelines/<model>/pipeline_<model>.py
@@ -115,7 +115,7 @@ of them before declaring the migration done:
 |---|---|---|---|
 | `BlockAdapter.maybe_skip_checks()` (`caching/block_adapters/block_adapters.py`) | `check_forward_pattern` auto-True | auto-**False** (logs "NOT from diffusers") | pass `check_forward_pattern=True` explicitly in the adapter |
 | `_relaxed_assert()` (`caching/block_adapters/model_adapters/common.py`) | strict `isinstance` check | skipped with a warning | keep the call for documentation, or assert the stack/class directly |
-| `PatchFunctor.apply()` / `is_from_diffusers()` (`caching/patch_functors/functor_base.py`) | functor runs | **functor is skipped** (one warning line) | fold the patch into the owned `forward()` and delete the functor — this is the point of migrating |
+| `PatchFunctor.apply()` / `is_from_diffusers()` (`caching/v1/lowering/functor_base.py`) | legacy v1 normalization pass runs | **v1 lowering pass is skipped** (one warning line) | fold the patch into the owned `forward()` and remove the legacy pass — this is the point of migrating |
 | `check_text_encoder()` / `check_auto_encoder()` (`utils.py`, used by `distributed/dispatch.py`) | matches `transformers` / `diffusers.models.autoencoder` module paths | a locally copied TE/VAE no longer matches, so `--parallel-config text=true` / `--parallel-config vae=true` are skipped | do **not** move the text encoder or VAE (§3.2) |
 | CP/TP planner registry (`get_planner`) | keyed by class name | unchanged | keep the class name identical (§3.3) |
 | Adapter registry (`BlockAdapterRegister`) | keyed by class-name prefix | unchanged | keep the class name identical (§3.3) |
@@ -156,7 +156,7 @@ Renaming is only justified when the name collides with another adapter prefix (�
 In one migration commit:
 
 ```
-- [ ] inline the PatchFunctor's forward rewrite into the owned forward() (and delete the functor)
+- [ ] inline the legacy v1 lowering pass's forward rewrite into the owned forward() (and remove the legacy pass)
 - [ ] inline the class-level attention-processor patch; call `_dispatch_attention_fn` directly if the
       model has no diffusers `Attention` module ([`./attention.md`](./attention.md))
 - [ ] inline the loader conversion, or keep `BaseLoader` if it is genuinely checkpoint-specific
@@ -324,7 +324,7 @@ Inside the patched `forward`, `for layer in self.layers:` therefore runs once an
 
 3. Any other tensor that varies per step (modulation, per-block cache, extra ids) has to arrive as a
    block **argument**. Loop-body operations are lost after the wrapper takes over; if the model has
-   several of them, write a `PatchFunctor` (see [`./cache.md`](./cache.md)) instead of contorting the
+   several of them, write a Normalize Pass (see [`./cache.md`](./cache.md)) instead of contorting the
    block signature.
 
 ### 6.2 Guard the pipeline entry point
@@ -478,7 +478,7 @@ doubles as the §3.6 "did the copy change anything?" gate.
 
 1. **`len(self.layers)` under cache is 1.** Any depth/index logic in `forward` must use
    `config.num_layers` and `block.index`.
-2. **Skip/branch state in the loop body is lost.** Move it into the block (§6.1); a `PatchFunctor` is
+2. **Skip/branch state in the loop body is lost.** Move it into the block (§6.1); a legacy v1 Normalize Pass is
    the fallback, not the default.
 3. **Attention layout under CP.** `_dispatch_attention_fn` wants `[B, S, H, D]`; a wrong layout gives
    a coherent-looking-but-wrong image, not a crash.
@@ -496,7 +496,7 @@ doubles as the §3.6 "did the copy change anything?" gate.
    multi-site edits serially and re-read the registry after editing.
 10. **`--compile-config 'transformer'` compiles one graph per skip-set value** when the block branches on `skip_layers`
     (cond vs uncond), which explains a long first-run warmup (MOSS: 162 s) and is not a bug.
-11. **(Migration) A leftover `PatchFunctor` stops running** once the class moves into `cache_dit.*`:
+11. **(Migration) A leftover legacy v1 lowering pass stops running** once the class moves into `cache_dit.*`:
     `is_from_diffusers()` returns False, the functor returns the module untouched, and the run
     continues with the unpatched forward — correct shapes, wrong output. Delete the functor in the
     same commit and grep for its registration line.
@@ -578,7 +578,7 @@ src/cache_dit/models/pipelines/<model>/
   block.py                     # fused block / FFN forwards + install_fused_modules()
   fused_ops.py                 # apply_* helpers: preconditions + literal eager fallback + switches
   attention_processor.py       # fusion installed on the QKV seam (name it after what it patches)
-  functor.py                   # cache-dit PatchFunctor subclass used when enable_cache runs
+  functor.py                   # optional legacy v1 Normalize Pass subclass / v1 lowering example
 csrc/kernels/models/<model>_*.{h,cpp,cu}          # kernel family, linked into the single _C_ops extension
 src/cache_dit/kernels/models/<model>.py          # six-section bridge (see cache-dit-custom-kernel)
 ```

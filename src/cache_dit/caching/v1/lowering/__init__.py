@@ -1,14 +1,22 @@
 """Compatibility layer for legacy v1 ``PatchFunctor`` APIs.
 
 All model-specific transformations live in :mod:`cache_dit.normalization.passes`. This package
-only keeps the old public classes and forwarding semantics. It will be removed after cache-dit
-v2.0.0.
+only keeps the old public classes and forwarding semantics.
+
+TODO(cache-dit v2.0.0): Remove this package together with ``PatchFunctor``,
+``BlockAdapter.patch_functor`` and
+:class:`cache_dit.normalization.passes._legacy.LegacyCacheNormalizer`. Migrate model adapters,
+CLI/distributed callers and tests to :mod:`cache_dit.normalization` first.
 """
 
 import importlib
 import importlib.util
 
 from .functor_base import PatchFunctor
+
+from ....logger import init_logger
+
+logger = init_logger(__name__)
 
 _LEGACY_MAP = {
   "BriaFiboPatchFunctor": ("bria_fibo", "BriaFiboCacheNormalizer"),
@@ -61,14 +69,17 @@ def _build_legacy_functor(name: str, module_name: str, pass_name: str):
 
 
 def __getattr__(name: str):
-  if name == "PatchFunctor":
-    return PatchFunctor
-  if name == "ImportErrorPatchFunctor":
-    return ImportErrorPatchFunctor
   entry = _LEGACY_MAP.get(name)
   if entry is None:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-  functor = _build_legacy_functor(name, *entry)
+  try:
+    functor = _build_legacy_functor(name, *entry)
+  except ImportError as exc:
+    optional_root = (getattr(exc, "name", None) or "").split(".", 1)[0]
+    if optional_root not in ("", "diffusers", "transformers", "torch"):
+      raise
+    logger.debug(f"Failed to import legacy lowering wrapper {name}: {exc}")
+    return ImportErrorPatchFunctor
   globals()[name] = functor
   return functor
 

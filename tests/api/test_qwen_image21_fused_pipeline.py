@@ -19,7 +19,7 @@ from diffusers.models.transformers.transformer_qwenimage21 import (  # noqa: E40
 
 from cache_dit.caching.block_adapters.block_registers import BlockAdapterRegister  # noqa: E402
 from cache_dit.caching.forward_pattern import ForwardPattern  # noqa: E402
-from cache_dit.caching.patch_functors import QwenImage21PatchFunctor  # noqa: E402
+from cache_dit.caching.v1.lowering import QwenImage21PatchFunctor  # noqa: E402
 from cache_dit.distributed.transformers.register import (  # noqa: E402
   ContextParallelismPlannerRegister, TensorParallelismPlannerRegister,
 )

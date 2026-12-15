@@ -9,7 +9,15 @@ from ..base import (
   PassCapabilities,
 )
 
-_PARALLEL_USES_MODELS = frozenset({
+# Models whose single legacy pass is shared by cache and CP: when one of these
+# subclasses omits ``capabilities``, ``LegacyCacheNormalizer.__init_subclass__`` infers
+# ``uses={"cache", "cp"}`` from this set.
+#
+# Models with separately registered cache and CP passes (for example ``qwen_image21``,
+# with ``QwenImage21CacheNormalizer`` declaring ``uses={"cache"}`` and
+# ``QwenImage21CPNormalizer`` declaring ``uses={"cp"}``) declare capabilities explicitly
+# and are wired per axis, so they must not be listed here.
+_MODELS_SHARED_PASSES_FOR_PARALLEL = frozenset({
   "bria_fibo2",
   "motif_video",
   "wan_animate_2",
@@ -44,8 +52,9 @@ class LegacyCacheNormalizer(NormalizationPass):
     if "version" not in cls.__dict__:
       cls.version = 1
     if "capabilities" not in cls.__dict__:
-      uses = frozenset({"cache", "cp"}) if model_name in _PARALLEL_USES_MODELS else frozenset(
-        {"cache"})
+      uses = frozenset({
+        "cache", "cp"
+      }) if model_name in _MODELS_SHARED_PASSES_FOR_PARALLEL else frozenset({"cache"})
       cls.capabilities = PassCapabilities(
         modes=frozenset({"v1-lowering"}),
         uses=uses,

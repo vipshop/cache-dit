@@ -281,6 +281,10 @@ class CachedAdapter:
       raise ValueError(f"Cannot change cache mode from {installed_mode} to {requested_mode}; "
                        "disable_cache first and use a fresh model contract.")
     mode = requested_mode or installed_mode or "v1"
+    adapter_mode = normalize_cache_mode(getattr(block_adapter, "cache_mode", None))
+    if adapter_mode is not None and adapter_mode != mode:
+      raise ValueError(f"AutoBlockAdapter was probed for cache mode '{adapter_mode}' but "
+                       f"enable_cache requested '{mode}'.")
     if mode == "v2":
       unsupported_reason = getattr(block_adapter, "v2_unsupported_reason", None)
       if not unsupported_reason:

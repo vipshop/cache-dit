@@ -1,8 +1,8 @@
 # Cache V2：逐 block 调度的 caching 基础设施重写
 
-> 状态：**设计提案，未实施**。原型代码计划落在 `src/cache_dit/caching/v2/`，由专门任务推进。
+> 状态：**已落地**（`src/cache_dit/caching/v2/`；模型特定改写已统一为 `src/cache_dit/normalization/passes/` 的 Normalize Pass，旧 v1 兼容入口为 `src/cache_dit/caching/v1/lowering/`）。
 > 范围：**整个 `src/cache_dit/caching/` 基础设施的 v2 重写**，不是 `AutoBlockAdapter` 的补丁。
-> 目标：在功能不回退的前提下，**彻底拿掉 `PatchFunctor`**。
+> 目标：在功能不回退的前提下，评分粒度从整组 blocks 变为逐 block，使 v2 多数模型不再需要 v1 归一化 pass。
 > 硬约束：**公开 API 兼容**（`enable_cache` / `BlockAdapter` / `DBCacheConfig` / `summary` / CLI 全部不变）。
 > 基线：`cache-dit` `dev`，HEAD `6cda58d1`（2026-12-14）。
 
@@ -27,9 +27,9 @@ cache_adapter.py:981-1017    mock_transformer 在每次 forward 期间替换 _mo
 | 第二个 module 调用（`temporal_block`、`time_mixer`、`face_adapter[i]`） | 完全消失 → 分支逻辑丢失 |
 | `continue` / 条件跳过 | 失效 → 多跑一层 |
 
-### 1.2 PatchFunctor 是这个代价的补偿口
+### 1.2 v1 归一化 pass（旧 PatchFunctor）是这个代价的补偿口
 
-`patch_functors/` 下 18 个 functor（`__init__.py:31-50`）做的都是同一件事：把循环体里的操作**下沉进 block forward**，或**复制并改写 transformer.forward**，好让模型退回「均匀 block 序列 + 单一 I/O 契约」的可缓存形态。
+`normalization/passes/` 下的模型 Normalize Pass（旧 functor 已迁移；v1 兼容包装位于 `caching/v1/lowering/`）做的都是同一件事：把循环体里的操作**下沉进 block forward**，或**复制并改写 transformer.forward**，好让模型退回「均匀 block 序列 + 单一 I/O 契约」的可缓存形态。
 
 这导致三个结构性问题：
 
@@ -56,6 +56,8 @@ v2:  transformer.blocks           → 原样（N 个 block）               # �
 ```
 
 `for block in blocks:` 照常跑 N 圈，循环体内的一切（per-index 取值、状态累积、`continue`、临时量、第二个 module 调用）全部照常执行。
+
+**AutoBlockAdapter 与 cache mode（2026-12-15 实测）**：v1 的塌缩语义决定了 auto 在 v1 下必须继续拒绝循环体操作、状态累积、逐层参数和循环内第二个 module（probe invariants + AST + probe guard）。v2 不塌缩循环，`AutoBlockAdapter` 在这些点跳过 v1-only 检查与 probe guard，循环体内操作仍按层执行且可正常缓存（实测 loop-body `append` 每层调用、`cached_steps > 0`）；pattern inference 仍保留，block 之间改写 hidden stream 这类无法证明逐 block I/O 契约的栈仍被拒绝。`enable_cache` 会把实际 `cache_config.mode` 传给延迟探针（与预置 `cache_mode` 冲突即报错）；目标 v2 的 eager probe 必须显式传 `cache_mode="v2"`。
 
 ### 2.2 协调器状态机
 
@@ -166,7 +168,7 @@ class BlockCursor:
 | 公开面 | v2 要求 |
 |---|---|
 | `cache_dit.enable_cache(pipe / transformer / adapter, ...)` | 签名与返回类型不变（pipeline 返回自身，transformer-only 返回 module 或 list） |
-| `BlockAdapter` / `AutoBlockAdapter` | 字段不变；`patch_functor` 字段**保留但被忽略**（见 §5） |
+| `BlockAdapter` / `AutoBlockAdapter` | 字段不变；`patch_functor` 字段**保留**：v1 仍应用，v2 安装时跳过并打日志（见 §5） |
 | `DBCacheConfig` / `BasicCacheConfig` / `CalibratorConfig` | 字段与默认值不变 |
 | `summary()` / `strify()` / CLI `--cache-config` / `--calibrator-config` | 输出格式与语义不变 |
 | `disable_cache` / `refresh_context` / `load_configs` | 行为不变 |
@@ -408,7 +410,7 @@ conda run -n cdit python -m pytest tests/api/test_auto_block_adapter.py -q
 - v1 装配：`src/cache_dit/caching/cache_adapters/cache_adapter.py:981-1114`
 - v1 判定与缓冲：`src/cache_dit/caching/cache_contexts/cache_manager.py:1076-1370`
 - v1 block 模板：`src/cache_dit/caching/cache_blocks/pattern_base.py`、`pattern_3_4_5.py`
-- functor 清单：`src/cache_dit/caching/patch_functors/__init__.py:31-50`
+- Normalize Pass 清单：`src/cache_dit/normalization/passes/`（旧 v1 兼容 wrapper：`src/cache_dit/caching/v1/lowering/__init__.py`）
 - 稳定性基线：本 skill 的 `references/caching-stability.md`
 - 扩展点：本 skill 的 `references/extension-points.md`
 

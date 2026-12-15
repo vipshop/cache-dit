@@ -22,6 +22,8 @@ def ensure_parallel_normalization(
 
   Existing normalized models must already contain the requested pass; mixing a legacy
   PatchFunctor into a normalized model is rejected instead of producing a contradictory surface.
+  An unnormalized model requires either ``legacy_fallback`` or an explicit ``surface_id`` so a
+  parallel-only pass is not silently recorded on the implicit ``stock`` surface.
 
   :param model: Transformer whose parallel surface is being prepared.
   :param pass_ref: Normalization pass required by the active parallel axis.
@@ -61,7 +63,12 @@ def ensure_parallel_normalization(
   if legacy_fallback is not None:
     legacy_fallback()
     return getattr(model, "_cache_dit_normalization", None)
-  resolved_surface = surface_id or "stock"
+  if not surface_id:
+    raise NormalizationGuardError(
+      "cannot ensure a normalization pass for an unnormalized model without a "
+      "`legacy_fallback` or an explicit `surface_id`; normalize the model with "
+      "`ModelNormalizer` first.")
+  resolved_surface = surface_id
   ctx = context or NormalizationContext(mode="parallel", surface_id=resolved_surface)
   return ModelNormalizer(get_default_registry()).normalize(
     model,

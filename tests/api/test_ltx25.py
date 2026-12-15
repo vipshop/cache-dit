@@ -38,7 +38,7 @@ import cache_dit
 from cache_dit import DBCacheConfig
 from cache_dit.caching.block_adapters import BlockAdapterRegister
 from cache_dit.caching.forward_pattern import ForwardPattern
-from cache_dit.caching.patch_functors import LTX2PatchFunctor
+from cache_dit.caching.v1.lowering import LTX2PatchFunctor
 from cache_dit.distributed.transformers.ltx2 import LTX2ContextParallelismPlanner
 from cache_dit.distributed.transformers.ltx2_video import (
   ShardRotaryEmbProcessor,

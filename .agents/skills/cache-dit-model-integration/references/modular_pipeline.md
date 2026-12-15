@@ -69,7 +69,7 @@ Two constraints decide the adapter:
 1. **`blocks_name` must be an attribute of the transformer.** `mock_transformer()` installs the
    wrapper with `unittest.mock.patch.object(self, name, ...)`, so a nested list such as
    `mode_blocks["image"]` cannot be named. Only top-level `nn.ModuleList` attributes can be cached
-   without a `PatchFunctor` that first aliases them (`self.image_mode_blocks = ...`) **and** rewrites
+   without a v1 lowering Normalize Pass that first aliases them (`self.image_mode_blocks = ...`) **and** rewrites
    the loop in `forward()` to iterate the alias.
 2. **Cache the stack that carries the whole sequence.** The joint stack is where text and image
    tokens attend to each other, and it holds most of the FLOPs (28/43 blocks, `text + image`

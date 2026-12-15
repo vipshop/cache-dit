@@ -1,6 +1,6 @@
 ---
 name: cache-dit-cache-integration
-description: "Decide whether a new feature-caching / cache-then-forecast paper is worth integrating into cache-dit, and if so which extension seam it lands on (DBCache / CalibratorBase / steps_computation_mask). Also use for caching-module robustness and stability maintenance: lifecycle, config/reset, block adapters, patch functors, and calibrator finite-value failures. Use for paper evaluation (TaylorSeer, FoCa, DMD, HiCache, MagCache, SVD-Cache, DiCache, TeaCache, EasyCache, Delta-DiT class), paper triage, predictor/skip-policy additions, PR seam and acceptance review, robustness audits, and stability fixes. 触发词：cache 算法调研、缓存论文对比、要不要集成 cache 算法、新增 calibrator、新增 CacheType、跳过策略、cache 集成优先级、Awesome-DIT-Cache、caching 稳定性、鲁棒性审查、生命周期、enable/disable/refresh、静默失效。"
+description: "Decide whether a new feature-caching / cache-then-forecast paper is worth integrating into cache-dit, and if so which extension seam it lands on (DBCache / CalibratorBase / steps_computation_mask). Also use for caching-module robustness and stability maintenance: lifecycle, config/reset, block adapters, normalization passes, and calibrator finite-value failures. Use for paper evaluation (TaylorSeer, FoCa, DMD, HiCache, MagCache, SVD-Cache, DiCache, TeaCache, EasyCache, Delta-DiT class), paper triage, predictor/skip-policy additions, PR seam and acceptance review, robustness audits, and stability fixes. 触发词：cache 算法调研、缓存论文对比、要不要集成 cache 算法、新增 calibrator、新增 CacheType、跳过策略、cache 集成优先级、Awesome-DIT-Cache、caching 稳定性、鲁棒性审查、生命周期、enable/disable/refresh、静默失效。"
 user-invocable: true
 ---
 
@@ -22,7 +22,7 @@ user-invocable: true
 | 查 2026 纯 calibrator / 探针调研 | `references/2026-cache-algorithms.md`（BRACE、BeziCast、SeaCache、RACER 等 30 项） |
 | 查 2026 调研原始长报告归档 | `references/recent_dit_cache_algorithms_analysis.md` |
 | 手上有新 paper，要逐条过 | `references/paper-triage.md` |
-| 要做 caching 基础设施的 v2 重写（逐 block 调度、拿掉 PatchFunctor） | `references/cache_design_v2.md` |
+| 要做 caching 基础设施的 v2 重写（逐 block 调度；模型特定改写统一为 Normalize Pass，v2 多数不需要） | `references/cache_design_v2.md` |
 | 要找候选论文 | 本文件 §7 |
 | 要做下游版本升级、接口断裂或发版 blast-radius 审计 | 路由到 `cache-dit-downstream-compat`；本 skill 只管 caching 内部不变量 |
 | 要新增模型/adapter 或设计 CP/TP 通信 | 分别路由到 `cache-dit-model-integration`、`cache-dit-distributed`；仅 caching 兼容面留在这里 |
@@ -126,6 +126,14 @@ user-invocable: true
 - **`--cache-config '...,auto=True'`（`AutoBlockAdapter`）**：auto 走延迟探针，cache 命中证据仍只认
   `Cache Steps`（`Executed Steps` 不减前向、`-1.0` 是 `rdt>=1` 短路标记）。必须配 `rdt=1e9` 接线正对照，
   否则 auto 装上但零命中时 PSNR=inf 是平凡相等，不构成证据。
+  - **AutoBlockAdapter × cache v1/v2（2026-12-15 实测）**：v1 把 block 列表塌缩成单元素 wrapper，上游
+    for-loop 只跑一次，所以 auto 在 v1 下会直接拒绝循环体内有额外操作/状态累积/逐层参数/第二个 module 的栈
+    （probe invariants + AST scan + probe guard），不能靠 auto 绕过 v1 lowering pass。v2 逐 block 原地包装、
+    保留上游 for-loop，循环体操作照常执行，因此 auto 跳过上述 v1-only 检查与 guard，可以直接缓存这类栈
+    （已验证 loop-body `append`/局部状态每层仍执行且 `cached_steps > 0`）。v2 仍要求 pattern inference 证明
+    逐 block I/O 契约，例如 block 之间改写 hidden stream 仍拒绝。延迟探针从 `enable_cache` 的
+    `cache_config.mode` 接收实际模式（与预置 `cache_mode` 冲突会报错）；eager 探针（`probe_now=True` /
+    `probe_inputs` / `probe_fn`）若目标是 v2，必须在构造时显式传 `cache_mode="v2"`，否则按默认 v1 检查。
 
 ## 7. 找候选论文（外部索引）
 

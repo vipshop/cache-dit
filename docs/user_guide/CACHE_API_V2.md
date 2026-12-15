@@ -8,7 +8,7 @@ It is selected with `DBCacheConfig(mode="v2")`. The default implementation remai
 
 Cache v1 wraps a group of transformer blocks in one `CachedBlocks_*` module and replaces the transformer loop. This creates a compact call path, but it also removes per-index execution context from the original loop:
 
-- block arguments that depend on the layer index must be moved into the cached wrapper or into each block by a `PatchFunctor`;
+- block arguments that depend on the layer index must be moved into the cached wrapper or into each block by a legacy v1 normalization pass;
 - per-layer KV lookup, conditional skips, auxiliary streams and loop-side control updates must be absorbed by the patch;
 - when upstream model code changes, the patched copy of the loop must be maintained in lockstep;
 - block signatures and loop behavior differ between models, so model-specific patching grows with every new family.
@@ -19,8 +19,8 @@ Cache v2 keeps the original `transformer.forward` and loop. It installs a dispat
 
 The key shift is the scheduling unit:
 
-- **v1**: one stack-level cache wrapper owns the loop; a `PatchFunctor` rewrites the model forward and block signatures before caching.
-- **v2**: each block forward is dispatched independently; the stock loop stays intact, and no v1 `PatchFunctor` is applied.
+- **v1**: one stack-level cache wrapper owns the loop; legacy normalization passes rewrite the model forward and block signatures before caching.
+- **v2**: each block forward is dispatched independently; the stock loop stays intact, and no v1 lowering pass is applied.
 
 V2 does not silently fall back to v1. If an operation cannot be represented safely, v2 either computes that pass in full or raises an explicit error.
 
@@ -35,10 +35,10 @@ stack.
 ### Assembly and lifecycle
 
 1. `CachedAdapter.cachify` resolves the effective mode from an explicit request, an already installed mode, or the default v1. Mixed explicit modes are rejected before any model rewrite.
-2. For `mode="v2"`, the adapter metadata and `V2Contract` are passed to `install_block_cache`. No `PatchFunctor` is called.
+2. For `mode="v2"`, the adapter metadata and `V2Contract` are passed to `install_block_cache`. No v1 lowering pass is called.
 3. `BlockDispatchInstaller` registers transformer pre/post hooks and creates one `BlockCoordinator` per block stack. Installation is pending until the first transformer forward, so it runs after external setup such as parallelism, quantization or compilation.
 4. On the first forward, the installer wraps each physical block's `forward` (or `_old_forward` when accelerate offload owns the outer forward). It saves the original callable and signature, preserves `transformer.forward`, and starts the coordinator for that stack.
-5. `disable_cache` calls the installer's `release()` path, restoring only wrappers still owned by the installer and removing its hooks. A v1 `PatchFunctor` rewrite is irreversible and cannot be undone by `disable_cache`.
+5. `disable_cache` calls the installer's `release()` path, restoring only wrappers still owned by the installer and removing its hooks. A v1 lowering pass rewrite is irreversible and cannot be undone by `disable_cache`.
 
 ### Stock pass
 
@@ -95,7 +95,7 @@ A control or hint input must not be applied a different number of times when Mn 
 | KV state | `allowed_kv_modes`, `force_compute_kv_modes`, `auxiliary_kv_modes`, `kv_mode_input`, `kv_mode_attribute`, `refresh_on_mode_transition`, `refresh_kv_modes` | Declare extract/write/capture/inject/read protocols, KV-writing passes, one-shot refresh at read transitions and KV mode stored on an object instead of a kwarg |
 | Parallelism | `reject_parallel` | Reject models whose custom parallel planner is not implemented by v2 instead of guessing |
 
-A model adapter keeps its existing `PatchFunctor` for v1 and attaches `v2_contract=V2Contract(...)` for v2. For ordinary stock models, the default contract is sufficient.
+A model adapter keeps the legacy v1 normalization pass it needs for v1 lowering and attaches `v2_contract=V2Contract(...)` for v2. For ordinary stock models, the default contract is sufficient.
 
 ### Safety invariants
 
@@ -107,7 +107,7 @@ V2 checks the assumptions required for cached identity replay:
 - repeated, out-of-order or reentrant block indices are rejected;
 - a cached pass cannot cross Fn without a decision or perform replay more than once;
 - conditional skip signatures are validated per CFG branch, and the Fn decision block cannot move between branches;
-- duplicate modules in one stack and models rewritten by an external `PatchFunctor` are rejected before block wrappers are installed.
+- duplicate modules in one stack and models rewritten by an external v1 lowering pass are rejected before block wrappers are installed.
 
 ## Usage
 
@@ -157,19 +157,19 @@ Registered passes are declared by `BlockAdapter.v2_normalization` together with 
 forward and validates the `NormalizationRecord` before wrapping blocks. Normalization passes must
 finish before cache-v2 instrumentation; normalization after instrumentation is rejected.
 
-The old `cache_dit.caching.patch_functors` package is a deprecated compatibility facade scheduled
-for removal **after cache-dit v2.0.0**. New integrations should use `cache_dit.normalization` for
-shared model normalization passes or `cache_dit.caching.v1.lowering` for v1-only stack-collapse
-lowering. Legacy `patch_functors` imports emit `DeprecationWarning`, and using a custom
-non-cache-dit functor via `BlockAdapter.patch_functor` warns during v1 setup; built-in v1 adapters
-forward without warning.
+Most normalization passes exist only to make v1's collapsed stack wrapper see a uniform forward
+contract; v1 lowering still applies them through `cache_dit.caching.v1.lowering`. Cache v2 keeps
+the stock loop and dispatches each physical block, so most passes are unnecessary there: v2
+normally needs only an explicit `V2Contract`, plus an opt-in `NormalizationRecipe` when a special
+normalized surface requires a pass (for example Qwen-Image 2.1 context parallelism). New
+integrations should register passes with `cache_dit.normalization` instead of legacy wrappers.
 
 ### Re-enable and mode switching
 
 - Calling `enable_cache` again without an explicit mode inherits the installed mode, including v2.
 - Explicitly requesting a different mode on an active or rewired installation raises an error.
-- After disabling a model that has already been rewritten by a v1 `PatchFunctor`, create a fresh model before enabling v2. The v1 patch is not reversible through `disable_cache`.
-- Explicit mixed modes through `ParamsModifier` are rejected before any patch functor is applied.
+- After disabling a model that has already been rewritten by a v1 lowering pass, create a fresh model before enabling v2. The v1 rewrite is not reversible through `disable_cache`.
+- Explicit mixed modes through `ParamsModifier` are rejected before any v1 lowering pass is applied.
 
 ### CLI and YAML
 
@@ -233,9 +233,9 @@ In Ray workers, cumulative context counters are exposed as `dispatch_blocks_tota
 | Dimension | V1 (default) | V2 (`mode="v2"`) |
 |---|---|---|
 | Scheduling unit | One collapsed stack wrapper | One dispatcher per physical block |
-| Transformer forward | Rewritten by stack wrapper / patch functor | Stock `transformer.forward` preserved |
+| Transformer forward | Rewritten by stack wrapper / v1 lowering pass | Stock `transformer.forward` preserved |
 | Block loop | Collapsed by cached wrapper | Stock loop order and per-index calls preserved |
-| Model-specific hooks | `PatchFunctor` rewrites signatures and loop-side state | `V2Contract` declares stock streams, output order, KV and special passes |
+| Model-specific hooks | Legacy v1 normalization passes rewrite signatures and loop-side state | `V2Contract` declares stock streams, output order, KV and special passes |
 | Loop-side side effects | Moved into block or wrapper | Left in stock loop; unsafe cached passes become forced or auxiliary full compute |
 | Module layout | Wrapped block list | Original modules and `state_dict` layout preserved |
 | Installation | At cache assembly | Pending until first forward; restores owned wrappers on release |
@@ -281,16 +281,17 @@ The coverage is verified by CPU tests that instantiate tiny real diffusers class
 - `tests/api/test_cache_v2_stream_functors.py`: BriaFibo/BriaFibo2, MotifVideo, ZImage-ControlNet.
 - `tests/api/test_cache_v2_state_functors.py`: GLM-Image, Ernie-Image, SANA-WM stage 1/refiner.
 
-The v2 regression matrix currently reports **153 passed**. It checks `mc=0` bit-exactness against stock output, verifies that v2 never applies a functor while a fresh v1 model still does, asserts real `cached_steps > 0` with `compute_blocks < dispatch_blocks` for cacheable paths, requires `compute_blocks == dispatch_blocks` for forced paths, and validates per-layer KV population and output numerics on hit passes.
+The v2 regression matrix is exercised by the files above. It checks `mc=0` bit-exactness against stock output, verifies that v2 never applies a v1 lowering wrapper (PatchFunctor) while a fresh v1 model still does, asserts real `cached_steps > 0` with `compute_blocks < dispatch_blocks` for cacheable paths, requires `compute_blocks == dispatch_blocks` for forced paths, and validates per-layer KV population and output numerics on hit passes.
 
 ## Compatibility and Limits
 
 - **Cache type**: v2 currently implements DBCache scheduling. SoftCache's transformer-level padded calls are explicitly rejected.
 - **Compile and graphs**: ordinary transformer compilation is supported; the CLI rejects full-graph compilation and CUDA Graph for v2. Per-block scheduling contains a Python dispatch boundary and is not a full-graph compiled path.
-- **Parallelism**: v2 shares CP residual handling with v1 and preserves offload `_old_forward` wrapping. Models with custom parallel planners that rewrite blocks (QwenImage21, WanAnimate2, MotifVideo, ZImage-ControlNet) explicitly reject v2 parallel use and should use v1.
+- **Parallelism**: v2 shares CP residual handling with v1 and preserves offload `_old_forward` wrapping. Models with custom parallel planners that rewrite blocks (QwenImage21, WanAnimate2, MotifVideo, ZImage-ControlNet) explicitly reject v2 parallel use on the stock surface and should use v1; the opt-in exception is Qwen-Image 2.1 normalized v2 (`CACHE_DIT_NORMALIZED_V2=1`), whose `qwen_image21.cp` pass enables `cp_ulysses`.
+- **Fused Qwen-Image 2.1**: cache-dit's fused `_QwenImage21Pipeline` / fused transformer explicitly rejects `mode="v2"`; use the stock `QwenImage21Pipeline` with v2 or use v1.
 - **Model semantics**: do not rely on automatic generic probing to invent KV, control or auxiliary semantics. Registered adapters carry the required `V2Contract`; complex custom models should provide an explicit contract.
 - **Zero-hit passes are intentional**: HiDream, BriaFibo, WanVACE and control/KV-writing/auxiliary passes may always report zero cached steps because their stock loop requires full computation.
-- **V1 patch irreversibility**: a model already rewritten by a v1 patch functor must be recreated before using v2.
+- **V1 rewrite irreversibility**: a model already rewritten by a v1 lowering pass must be recreated before using v2.
 - **Floating point**: cached hit reconstruction can differ from full computation by a few ulps due to reassociation; `mc=0` and forced full-compute passes are exact against stock execution.
 
 For general cache APIs and AutoBlockAdapter usage, see [Unified Cache APIs](./CACHE_API.md). For the base residual-caching algorithm, see [DBCache Design](./DBCACHE_DESIGN.md).

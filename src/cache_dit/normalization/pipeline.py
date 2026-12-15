@@ -78,8 +78,7 @@ class ModelNormalizer:
     if not pending:
       if existing is not None:
         return existing
-      if existing is None:
-        validate_stock_surface(model)
+      validate_stock_surface(model)
       # A normalized surface without passes still gets a record so validation is explicit.
       record = NormalizationRecord(
         target_key=target_key,
@@ -97,7 +96,6 @@ class ModelNormalizer:
       validate_stock_surface(model)
     state_before = (existing.state_dict_key_digest_before if existing is not None
                     and existing.state_dict_key_digest_before else state_dict_key_digest(model))
-    topology_before = block_topology_digest(model)
     applied_tokens = []
     new_refs: list[PassRef] = []
     try:
@@ -120,6 +118,7 @@ class ModelNormalizer:
               f"{requirement.version}.")
         pass_obj.preflight(model, ctx)
         pass_state_before = state_dict_key_digest(model)
+        topology_before = block_topology_digest(model)
         logger.info(f"Applying model normalization pass {pass_obj.ref.name}@{pass_obj.ref.version} "
                     f"on {model.__class__.__name__} for surface '{surface_id}'.")
         token = pass_obj.apply(model, ctx)

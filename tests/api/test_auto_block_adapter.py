@@ -3079,3 +3079,169 @@ def test_a_released_guard_is_installed_again():
     transformer(hidden_states=torch.randn(1, 4, 8),
                 encoder_hidden_states=torch.randn(1, 4, 8),
                 kv_cache=[torch.zeros(1, 8) for _ in range(4)])
+
+
+class _SideEffectLoopTransformer(torch.nn.Module):
+  """A transformer whose block loop accumulates state and records every iteration."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+    self.loop_body_runs = []
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    skips = []
+    for index, block in enumerate(self.transformer_blocks):
+      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, temb=temb)
+      skips.append(hidden_states)
+      self.loop_body_runs.append(index)
+    return hidden_states
+
+
+def test_v2_auto_keeps_loop_body_operations_and_caches():
+  """V2 wraps each block in place, so loop-body state and side effects still run per block."""
+
+  import cache_dit
+
+  transformer = _SideEffectLoopTransformer()
+  config = cache_dit.DBCacheConfig(mode="v2",
+                                   Fn_compute_blocks=1,
+                                   Bn_compute_blocks=1,
+                                   residual_diff_threshold=1e9,
+                                   max_warmup_steps=1)
+  with pytest.raises(ValueError, match=r"mutates a container per layer through `\.append\(\)`"):
+    AutoBlockAdapter(transformer=transformer,
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True,
+                     cache_mode="v1")
+
+  adapter = AutoBlockAdapter(transformer=transformer,
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True,
+                             cache_mode="v2")
+  assert adapter.blocks_name == ["transformer_blocks"]
+  assert not hasattr(transformer, "_cache_dit_probe_guards")
+
+  cache_dit.enable_cache(adapter, cache_config=config)
+  transformer.loop_body_runs.clear()
+  inputs = _loop_body_inputs()
+  for _ in range(3):
+    transformer(**inputs)
+
+  assert transformer.loop_body_runs == [0, 1, 2, 3] * 3
+  stats = cache_dit.summary(adapter, details=True, logging=False)
+  assert any(getattr(entry, "accumulated_cached_steps", 0) > 0 for entry in stats), (
+    "v2 auto never cached, so the loop-body test did not exercise cache dispatch")
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_deferred_auto_probe_receives_the_mode_from_enable_cache():
+  """The deferred probe must use the mode `enable_cache` resolved, not default to v1."""
+
+  import cache_dit
+
+  class Pipe:
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self, hidden_states, encoder_hidden_states, steps=3):
+      out = None
+      for _ in range(steps):
+        out = self.transformer(hidden_states=hidden_states,
+                               encoder_hidden_states=encoder_hidden_states)
+      return out
+
+  transformer = _SideEffectLoopTransformer()
+  pipe = Pipe(transformer)
+  adapter = AutoBlockAdapter(pipe=pipe)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(mode="v2",
+                                                              Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  inputs = _loop_body_inputs()
+  pipe(**inputs, steps=1)
+  transformer.loop_body_runs.clear()
+  pipe(**inputs, steps=3)
+
+  assert adapter.cache_mode == "v2"
+  assert adapter.blocks_name == [["transformer_blocks"]]
+  assert transformer.loop_body_runs == [0, 1, 2, 3] * 3
+  stats = cache_dit.summary(adapter, details=True, logging=False)
+  assert any(getattr(entry, "accumulated_cached_steps", 0) > 0 for entry in stats)
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_auto_still_rejects_a_hidden_stream_rewritten_between_blocks():
+  """V2 dispatches per block, but the per-block I/O contract still has to be inferable."""
+
+  with pytest.raises(ValueError, match=r"loop body transforms 'hidden_states' between blocks"):
+    AutoBlockAdapter(transformer=_BetweenBlocksTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True,
+                     cache_mode="v2")
+
+
+def test_auto_adapter_rejects_a_cache_mode_conflict():
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+  adapter = AutoBlockAdapter(pipe=pipe, cache_mode="v1")
+  with pytest.raises(ValueError, match="probed for cache mode 'v1'.*requested 'v2'"):
+    cache_dit.enable_cache(adapter,
+                           cache_config=cache_dit.DBCacheConfig(mode="v2",
+                                                                Fn_compute_blocks=1,
+                                                                Bn_compute_blocks=1,
+                                                                residual_diff_threshold=1e9,
+                                                                max_warmup_steps=1))
+
+
+def test_eager_auto_adapter_rejects_a_cache_mode_conflict():
+  import cache_dit
+
+  transformer = _SideEffectLoopTransformer()
+  adapter = AutoBlockAdapter(transformer=transformer,
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True,
+                             cache_mode="v2")
+  with pytest.raises(ValueError, match="probed for cache mode 'v2'.*requested 'v1'"):
+    cache_dit.enable_cache(adapter,
+                           cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                                Bn_compute_blocks=1,
+                                                                residual_diff_threshold=1e9,
+                                                                max_warmup_steps=1))
+
+
+def test_deferred_auto_rejects_v2_after_a_v1_patch_functor_was_applied():
+  import cache_dit
+
+  class _Patch:
+
+    def apply(self, transformer):
+      transformer._is_patched = True
+      return transformer
+
+  class Pipe:
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self, hidden_states, encoder_hidden_states, steps=3):
+      out = None
+      for _ in range(steps):
+        out = self.transformer(hidden_states=hidden_states,
+                               encoder_hidden_states=encoder_hidden_states)
+      return out
+
+  transformer = _SideEffectLoopTransformer()
+  adapter = AutoBlockAdapter(pipe=Pipe(transformer), patch_functor=_Patch())
+  with pytest.raises(ValueError, match="legacy v1 patch_functor.*stock transformer contract"):
+    cache_dit.enable_cache(adapter,
+                           cache_config=cache_dit.DBCacheConfig(mode="v2",
+                                                                Fn_compute_blocks=1,
+                                                                Bn_compute_blocks=1,
+                                                                residual_diff_threshold=1e9,
+                                                                max_warmup_steps=1))

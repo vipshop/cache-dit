@@ -26,6 +26,9 @@ class NormalizationRegistry:
     :raises ValueError: If the pass reference is already registered.
     """
     target = pass_cls.target
+    if target is None:
+      raise ValueError(f"normalization pass {pass_cls.name}@{pass_cls.version} has no "
+                       "ModelTargetSpec and cannot be registered.")
     key = target.key
     ref = PassRef(pass_cls.name, pass_cls.version)
     if ref in self._by_ref:

@@ -206,6 +206,10 @@ def validate_surface_compatibility(contract) -> None:
   surface = resolve_normalized_contract(contract)
   if surface is None:
     return
+  if getattr(contract, "reject_parallel", False):
+    raise NormalizationGuardError(
+      "normalized surface cannot be combined with V2Contract.reject_parallel=True; declare "
+      "allowed_parallel_axes on the NormalizedModelContract instead.")
   defaults = {
     "hidden_name": "hidden_states",
     "encoder_name": "encoder_hidden_states",
@@ -277,6 +281,9 @@ def validate_normalization_record(model, contract) -> None:
         f"required normalization pass {ref.name}@{ref.version} is missing from model record.")
   if record.block_topology_digest and record.block_topology_digest != block_topology_digest(model):
     raise NormalizationGuardError("block topology changed after model normalization.")
+  if (record.state_dict_key_digest_after
+      and record.state_dict_key_digest_after != state_dict_key_digest(model)):
+    raise NormalizationGuardError("state_dict keys changed after model normalization.")
   if record.post_surface_signature_digest:
     observed = surface_signature_digest(model)
     if observed != record.post_surface_signature_digest:

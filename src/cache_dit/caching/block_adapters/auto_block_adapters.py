@@ -1198,6 +1198,21 @@ class AutoBlockAdapter(BlockAdapter):
 
   The transformer's first forward call is captured from that run and the run is aborted right
   after, so no denoising step executes. `probe_inputs` remains available for transformer-only use.
+
+  Cache mode decides whether extra work in the transformer's block loop is allowed. Cache v1
+  collapses the block list into a one-element wrapper, so the upstream `for block in blocks:` loop
+  runs once and any other loop-body operations, per-layer arguments or accumulated state would be
+  lost. In v1 this adapter therefore rejects such stacks from the probe invariants and AST scan
+  (`_check_loop_body_invariants`, `_check_loop_body_source`) and installs a probe guard for
+  optional per-layer switches. Cache v2 wraps each block call in place and leaves the transformer
+  loop untouched, so loop-body operations keep executing and are not a rejection reason; those
+  v1-only checks and the probe guard are skipped. Pattern inference still has to prove the
+  per-block I/O contract (for example, a loop that rewrites the hidden stream between blocks
+  cannot identify the evolving stream and is still rejected). The deferred probe receives the
+  effective mode from `enable_cache` before running; an eager probe (`probe_now=True`,
+  `probe_inputs` or `probe_fn`) that targets v2 must pass `cache_mode="v2"` at construction. A
+  deferred adapter carrying a legacy `patch_functor` applies it for v1 during construction, so
+  targeting v2 requires a fresh model/adapter without that functor.
   """
 
   # Probe inputs for `transformer.forward`: a dict of kwargs or a callable returning one. Only
@@ -1231,7 +1246,8 @@ class AutoBlockAdapter(BlockAdapter):
   stacks_policy: str = dataclasses.field(default="longest",
                                          metadata={"allowed_values": ["longest", "all"]})
 
-  # Effective cache implementation, supplied by the assembly entry point before probing.
+  # Effective cache implementation, set before probing. Deferred probes receive it from
+  # `enable_cache`; eager probes targeting v2 must pass `cache_mode="v2"` explicitly.
   cache_mode: Optional[str] = None
 
   def __post_init__(self):
@@ -1308,10 +1324,16 @@ class AutoBlockAdapter(BlockAdapter):
     if isinstance(pipe_or_transformer,
                   torch.nn.Module) and not hasattr(pipe_or_transformer, "transformer"):
       reason = getattr(pipe_or_transformer, "_cache_dit_v2_unsupported_reason", None)
-      return cls(transformer=pipe_or_transformer, v2_unsupported_reason=reason, **kwargs)
+      obj = cls(transformer=pipe_or_transformer, **kwargs)
+      if reason and kwargs.get("v2_unsupported_reason") is None:
+        obj.v2_unsupported_reason = reason
+      return obj
     reason = getattr(pipe_or_transformer, "_cache_dit_v2_unsupported_reason", None)
+    if reason is None:
+      reason = getattr(getattr(pipe_or_transformer, "transformer", None),
+                       "_cache_dit_v2_unsupported_reason", None)
     obj = cls(pipe=pipe_or_transformer, **kwargs)
-    if reason:
+    if reason and kwargs.get("v2_unsupported_reason") is None:
       obj.v2_unsupported_reason = reason
     return obj
 
@@ -1505,11 +1527,16 @@ class AutoBlockAdapter(BlockAdapter):
       if calls is None:
         skipped.append(stack.name)
         continue
+      # These two gates belong to cache v1 only. V1 replaces the ModuleList with a one-element
+      # wrapper, so the upstream loop runs once and extra loop-body statements, per-layer values
+      # or accumulated state would be lost -- reject them instead of caching a wrong surface.
+      # Cache v2 wraps each block call in place and leaves transformer.forward and the loop
+      # untouched, so all loop-body work still executes and must not reject the stack. Pattern
+      # inference below still verifies the per-block I/O contract (an evolving hidden stream
+      # rewritten between blocks stays ambiguous and is rejected in both modes).
       if normalize_cache_mode(self.cache_mode) != "v2":
         _check_loop_body_invariants(calls, stack.name)
         branch_names |= _check_loop_body_source(transformer, stack.name)
-      # V2 keeps the original loop and per-index arguments; output inference still proves the
-      # hidden-stream chain needed for cached reconstruction.
       pattern = _infer_pattern(calls, stack.name)
       logger.info(f"Auto selected stack '{stack.name}': {stack.blocks[0].__class__.__name__} "
                   f"x{len(stack.blocks)}, pattern {pattern}, "
@@ -1528,7 +1555,9 @@ class AutoBlockAdapter(BlockAdapter):
         "`exclude_blocks_names` to leave them uncached, or set the block adapter manually.")
 
     # Installed only once the adapter is known to be usable: a hook left behind by a failed probe
-    # would refuse every later forward of a transformer that is not cached at all.
+    # would refuse every later forward of a transformer that is not cached at all. The runtime
+    # guard is also v1-only: it protects the collapsed loop from an optional per-layer argument
+    # the probe left off, while v2 preserves the stock loop and needs no guard.
     spec = (None if normalize_cache_mode(self.cache_mode) == "v2" else self._resolve_probe_guard(
       transformer, probe_inputs, branch_names))
     self._remember_probe_guard(transformer, spec)

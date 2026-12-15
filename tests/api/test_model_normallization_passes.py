@@ -271,6 +271,21 @@ def test_normalized_contract_validation_rejects_missing_or_stale_record():
   with pytest.raises(NormalizationGuardError, match="surface mismatch"):
     validate_normalization_record(transformer, wrong)
 
+  stale = _NormTransformer()
+  ModelNormalizer().normalize(stale, (PassRef("test.signature", 1), ), surface_id="test.surface")
+  stale.register_buffer("extra_buffer", torch.zeros(1))
+  with pytest.raises(NormalizationGuardError, match="state_dict keys changed"):
+    validate_normalization_record(stale, contract)
+
+
+def test_normalization_passes_package_does_not_eagerly_import_qwen21(monkeypatch):
+  import sys
+
+  from cache_dit.normalization import passes as passes_package
+
+  monkeypatch.setitem(sys.modules, "cache_dit.normalization.passes.qwen_image21", None)
+  assert importlib.reload(passes_package) is passes_package
+
 
 def test_normalization_package_has_no_dependency_on_caching_or_distributed():
   package_root = pathlib.Path(cache_dit.normalization.__file__).resolve().parent
@@ -341,20 +356,128 @@ def test_normalizer_uses_tags_stale_record_and_missing_parallel_pass():
     )
   assert fallback_calls == []
 
+  with pytest.raises(NormalizationGuardError, match="legacy_fallback.*surface_id"):
+    ensure_parallel_normalization(_NormTransformer(), ref)
 
-def test_legacy_patch_functors_warn_and_v1_lowering_is_silent():
-  legacy = importlib.import_module("cache_dit.caching.patch_functors")
-  with pytest.warns(DeprecationWarning, match="after cache-dit v2.0.0"):
-    importlib.reload(legacy)
-    getattr(legacy, "ChromaPatchFunctor")
+
+def test_legacy_patch_functors_module_removed_and_v1_lowering_is_silent():
+  for module_name in (
+      "cache_dit.caching.patch_functors",
+      "cache_dit.caching.patch_functors._shim",
+      "cache_dit.caching.patch_functors.functor_flux",
+  ):
+    with pytest.raises(ModuleNotFoundError, match="cache_dit.caching.patch_functors"):
+      importlib.import_module(module_name)
   with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
     from cache_dit.caching.v1.lowering import FluxPatchFunctor
-  assert not any("patch_functors is deprecated" in str(item.message) for item in caught)
+  assert not any("patch_functors" in str(item.message) for item in caught)
   assert FluxPatchFunctor.__name__ == "FluxPatchFunctor"
   from cache_dit.normalization.passes.flux import FluxCacheNormalizer
 
   assert FluxPatchFunctor.normalizer_cls is FluxCacheNormalizer
+
+
+def test_v1_lowering_falls_back_when_a_pass_module_import_fails(monkeypatch):
+  from cache_dit.caching.v1 import lowering
+
+  monkeypatch.delitem(lowering.__dict__, "FluxPatchFunctor", raising=False)
+
+  def fail_build(*args, **kwargs):
+    raise ImportError("requires latest diffusers")
+
+  monkeypatch.setattr(lowering, "_build_legacy_functor", fail_build)
+  functor_cls = lowering.FluxPatchFunctor
+  assert functor_cls is lowering.ImportErrorPatchFunctor
+
+  class _DiffusersNormTransformer(_NormTransformer):
+    pass
+
+  _DiffusersNormTransformer.__module__ = "diffusers.models.transformers.transformer_test"
+  with pytest.raises(ImportError, match="requires latest diffusers"):
+    functor_cls().apply(_DiffusersNormTransformer())
+
+
+def test_v1_lowering_unknown_attribute_raises_attribute_error():
+  from cache_dit.caching.v1 import lowering
+
+  with pytest.raises(AttributeError, match="has no attribute 'MissingPatchFunctor'"):
+    getattr(lowering, "MissingPatchFunctor")
+
+
+def test_v1_lowering_exports_every_legacy_class_forwarding_to_normalization_passes():
+  from cache_dit.caching.v1 import lowering
+
+  assert cache_dit.PatchFunctor is lowering.PatchFunctor
+  legacy_names = {
+    name
+    for name in lowering.__all__ if name not in {"PatchFunctor", "ImportErrorPatchFunctor"}
+  }
+  assert legacy_names == {
+    "BriaFiboPatchFunctor",
+    "BriaFibo2PatchFunctor",
+    "ChromaPatchFunctor",
+    "Cosmos3OmniPatchFunctor",
+    "DiTPatchFunctor",
+    "ErnieImagePatchFunctor",
+    "FluxPatchFunctor",
+    "GlmImagePatchFunctor",
+    "HiDreamPatchFunctor",
+    "HunyuanDiTPatchFunctor",
+    "LTX2PatchFunctor",
+    "MotifVideoPatchFunctor",
+    "QwenImage21PatchFunctor",
+    "QwenImageControlNetPatchFunctor",
+    "SanaWMRefinerPatchFunctor",
+    "WanAnimate2PatchFunctor",
+    "WanVACEPatchFunctor",
+    "ZImageControlNetPatchFunctor",
+  }
+  with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    for name in sorted(legacy_names):
+      legacy_cls = getattr(lowering, name)
+      assert legacy_cls.__name__ == name
+      assert legacy_cls.__module__ == lowering.__name__
+      assert issubclass(legacy_cls, lowering.PatchFunctor)
+      pass_cls = legacy_cls.normalizer_cls
+      assert issubclass(pass_cls, NormalizationPass)
+      assert pass_cls.__module__.startswith("cache_dit.normalization.passes.")
+      assert "v1-lowering" in pass_cls.capabilities.modes
+      assert pass_cls.capabilities.uses
+  assert not caught
+  assert issubclass(lowering.ImportErrorPatchFunctor, lowering.PatchFunctor)
+
+
+def test_legacy_cache_normalizer_infers_shared_parallel_uses_and_explicit_axes():
+  from cache_dit.normalization import QWEN_IMAGE21_CACHE_PASS
+  from cache_dit.normalization.passes.bria_fibo2 import BriaFibo2CacheNormalizer
+  from cache_dit.normalization.passes.flux import FluxCacheNormalizer
+  from cache_dit.normalization.passes.motif_video import MotifVideoCacheNormalizer
+  from cache_dit.normalization.passes.qwen_image21 import (
+    QwenImage21CPNormalizer,
+    QwenImage21CacheNormalizer,
+  )
+  from cache_dit.normalization.passes.wan_animate_2 import WanAnimate2CacheNormalizer
+  from cache_dit.normalization.passes.zimage_controlnet import ZImageControlNetCacheNormalizer
+
+  for pass_cls in (
+      BriaFibo2CacheNormalizer,
+      MotifVideoCacheNormalizer,
+      WanAnimate2CacheNormalizer,
+      ZImageControlNetCacheNormalizer,
+  ):
+    assert pass_cls.capabilities.modes == frozenset({"v1-lowering"})
+    assert pass_cls.capabilities.uses == frozenset({"cache", "cp"})
+
+  assert FluxCacheNormalizer.capabilities.modes == frozenset({"v1-lowering"})
+  assert FluxCacheNormalizer.capabilities.uses == frozenset({"cache"})
+  assert QwenImage21CacheNormalizer.capabilities.modes == frozenset(
+    {"v1-lowering", "v2-normalized"})
+  assert QwenImage21CacheNormalizer.capabilities.uses == frozenset({"cache"})
+  assert QwenImage21CPNormalizer.capabilities.modes == frozenset({"v2-normalized", "parallel"})
+  assert QwenImage21CPNormalizer.capabilities.uses == frozenset({"cp"})
+  assert QwenImage21CPNormalizer.capabilities.requires == (QWEN_IMAGE21_CACHE_PASS, )
 
 
 def test_block_adapter_patch_functor_field_warns_on_legacy_use():
@@ -476,6 +599,10 @@ def test_normalized_contract_surface_compatibility_and_recipe_equality():
   )
   with pytest.raises(NormalizationGuardError, match="hidden_name"):
     validate_surface_compatibility(conflict)
+  with pytest.raises(NormalizationGuardError, match="reject_parallel"):
+    validate_surface_compatibility(
+      V2Contract(reject_parallel=True,
+                 normalized_surface=NormalizedModelContract(surface_id="test.surface")))
 
   ref = PassRef("test.signature", 1)
   contract_surface = NormalizedModelContract(surface_id="test.surface", required_passes=(ref, ))
