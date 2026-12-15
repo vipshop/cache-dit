@@ -9,7 +9,7 @@ from torch.distributed.tensor.parallel import ColwiseParallel, ParallelStyle, Ro
 
 from ...distributed.parallel import _ContextParallelModelPlan
 from ...logger import init_logger
-from ..config import ParallelismConfig
+from ..config import ParallelismConfig, validate_tp_compatibility
 
 logger = init_logger(__name__)
 
@@ -104,8 +104,25 @@ class ContextParallelismPlannerRegister:
     return len(val_planners), [planner for planner in val_planners]
 
 
+# TODO(tp-sp): Only planners registered with supports_tp_sp=True (currently MiniMax-H3 and
+# MiniMax-H3-Image) support tp_backend='native' / tp_sequence_parallel=True; other DiT TP planners
+# still run on default tp_backend='dtensor'.
+def validate_planner_tp_sp(
+  planner_cls: type["TensorParallelismPlanner"],
+  parallelism_config: ParallelismConfig,
+) -> None:
+  """Fail fast when ``tp_backend='native'`` lacks planner support."""
+
+  if parallelism_config.tp_backend == "native" and not getattr(planner_cls, "_supports_tp_sp",
+                                                               False):
+    raise ValueError(
+      f"{planner_cls.__name__} does not support tp_backend='native' / tp_sequence_parallel=True; "
+      "only planners registered with supports_tp_sp=True support the native TP / TP-SP fast path.")
+
+
 class TensorParallelismPlanner:
   _supports_local_weight_shards = False
+  _supports_tp_sp = False
 
   def __init__(self):
     # Record the planned parallelization for each layer, which can be used for
@@ -140,8 +157,23 @@ class TensorParallelismPlanner:
     parallelism_config: ParallelismConfig,
     **kwargs,
   ) -> torch.nn.Module:
+    validate_planner_tp_sp(type(self), parallelism_config)
+    if parallelism_config.tp_backend == "native" or parallelism_config.tp_overlap:
+      quant_config = getattr(transformer, "_quantize_config", None)
+      validate_tp_compatibility(
+        tp_backend=parallelism_config.tp_backend,
+        tp_overlap=parallelism_config.tp_overlap,
+        tp_sequence_parallel=parallelism_config.tp_sequence_parallel,
+        quant_type=getattr(quant_config, "quant_type", None),
+        svdq_few_shot=bool(getattr(transformer, "_svdq_pending_quantization", False)),
+      )
     tp_plan = getattr(transformer, "_cache_dit_tp_plan", None)
     if tp_plan:
+      # TODO(tp-sp): Support presharded TP checkpoints (_cache_dit_tp_plan) on tp_backend='native'.
+      if parallelism_config.tp_backend == "native":
+        raise ValueError(
+          "Presharded TP checkpoints (_cache_dit_tp_plan) do not yet support "
+          "tp_backend='native'; use tp_backend='dtensor' instead.")
       from ...quantization.presharded import apply_tp_plan
 
       tp_size = parallelism_config.tp_size or 1
@@ -170,7 +202,10 @@ class TensorParallelismPlanner:
 
         pending_quantize = copy.deepcopy(config)
         dequantize_torchao_weights(transformer)
-        transformer._cache_dit_requantize_shards = True
+        # TODO(tp-sp): Native TP stores plain local nn.Linear shards instead of DTensors, so skip
+        # DTensor-specific `_cache_dit_requantize_shards` localization and `record_plans()`.
+        if parallelism_config.tp_backend != "native":
+          transformer._cache_dit_requantize_shards = True
         transformer._is_quantized = False
       elif (config is not None and getattr(config, "backend", None) == QuantizeBackend.CACHE_DIT
             and getattr(config, "quant_type", "")
@@ -187,11 +222,12 @@ class TensorParallelismPlanner:
       **kwargs,
     )
 
-    # Workaround for case: TP -> FP8 DQ per row, make torch._scaled_mm happy.
-    # Avoid error: "RuntimeError: Expected b.stride(0) == 1 to be true, but got false"
-    # RowwiseParallel (TP) will cause the layout of the linear weights to change after
-    # '_dispatch_get_local_results_slow_path', Why??? Need further investigation.
-    self.record_plans(transformer, layer_plans)
+    if parallelism_config.tp_backend != "native":
+      # Workaround for case: TP -> FP8 DQ per row, make torch._scaled_mm happy.
+      # Avoid error: "RuntimeError: Expected b.stride(0) == 1 to be true, but got false"
+      # RowwiseParallel (TP) will cause the layout of the linear weights to change after
+      # '_dispatch_get_local_results_slow_path', Why??? Need further investigation.
+      self.record_plans(transformer, layer_plans)
 
     if pending_quantize is not None:
       from ...quantization import quantize
@@ -211,7 +247,9 @@ class TensorParallelismPlanner:
     if parallelism_config.hybrid_enabled() and parallelism_config._tp_mesh is not None:
       return parallelism_config._tp_mesh
 
-    device_type = torch.accelerator.current_accelerator().type
+    device_type = ("cpu" if torch.distributed.is_initialized()
+                   and torch.distributed.get_backend() == "gloo" else
+                   torch.accelerator.current_accelerator().type)
     return init_device_mesh(
       device_type=device_type,
       mesh_shape=[parallelism_config.tp_size],
@@ -260,7 +298,13 @@ class TensorParallelismPlannerRegister:
   _tp_planner_registry: Dict[str, type[TensorParallelismPlanner]] = {}
 
   @classmethod
-  def register(cls, name: str, *, local_weight_shards: bool = False):
+  def register(
+    cls,
+    name: str,
+    *,
+    local_weight_shards: bool = False,
+    supports_tp_sp: bool = False,
+  ):
 
     def decorator(planner_cls: type[TensorParallelismPlanner]):
       assert (name not in cls._tp_planner_registry
@@ -270,6 +314,8 @@ class TensorParallelismPlannerRegister:
       # Aliases share the class's opt-in. Subclasses opt in independently.
       already_enabled = vars(planner_cls).get("_supports_local_weight_shards", False)
       planner_cls._supports_local_weight_shards = already_enabled or local_weight_shards
+      already_sp = vars(planner_cls).get("_supports_tp_sp", False)
+      planner_cls._supports_tp_sp = already_sp or supports_tp_sp
       cls._tp_planner_registry[name] = planner_cls
       return planner_cls
 

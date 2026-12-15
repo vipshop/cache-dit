@@ -15,7 +15,7 @@ The two planners follow that shape:
   all-gathering their output.
 """
 
-from typing import Dict, List, Tuple
+from typing import Dict, List, Literal, Tuple
 
 import torch
 from torch.distributed import DeviceMesh
@@ -138,9 +138,18 @@ class MiniMaxH3ContextParallelismPlanner(ContextParallelismPlanner):
     }
 
 
-@TensorParallelismPlannerRegister.register("MiniMaxH3Transformer3DModel", local_weight_shards=True)
+@TensorParallelismPlannerRegister.register(
+  "MiniMaxH3Transformer3DModel",
+  local_weight_shards=True,
+  supports_tp_sp=True,
+)
 class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
   r"""Tensor parallelism planner for `MiniMaxH3Transformer3DModel`.
+
+  Default TP (`tp_backend="dtensor"`) preserves the PyTorch DTensor path. Opting into
+  `tp_backend="native"` switches to the pure-local zero-DTensor TP / 2D sequence-parallel fast
+  path (adding fused `to_qkv`, packed SwiGLU sharding, and inner SP boundary hooks when
+  `tp_sequence_parallel=True`).
 
   Only the block stack is sharded. `token_refiner` stays replicated because `forward` scatters its
   output with `index_copy` over the full packed sequence, so sharding the text stream would only
@@ -156,6 +165,9 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
   `chunk(2)`.
   """
 
+  _default_fuse_qkv: bool = True
+  _sp_gather_targets: tuple[str, ...] = ("proj_out", "audio_proj_out")
+
   def _apply(
     self,
     transformer: torch.nn.Module,
@@ -163,10 +175,39 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
     *,
     local_shard_mesh: DeviceMesh | None = None,
     **kwargs,
-  ) -> Tuple[torch.nn.Module, List[Dict[str, ParallelStyle]]]:
+  ):
+    # TODO(tp-sp): Explicit zero-DTensor TP / 2D TP-SP fast path; default tp_backend='dtensor'
+    # keeps the untouched PyTorch DTensor path below.
+    if parallelism_config.tp_backend == "native":
+      tp_mesh = self.mesh(parallelism_config) if local_shard_mesh is None else local_shard_mesh
+      return self.parallelize_transformer_tp_sp(
+        transformer,
+        tp_mesh,
+        sequence_layout="token_sharded" if parallelism_config.tp_sequence_parallel else
+        "replicated",
+      )
     if local_shard_mesh is None:
       return self.parallelize_transformer(transformer, self.mesh(parallelism_config))
     return self.parallelize_transformer(transformer, local_shard_mesh, local_weight_shards=True)
+
+  @classmethod
+  def _sp_boundary_plan(cls) -> dict:
+    from ..tp import SequenceGatherSpec, SequenceSplitSpec
+
+    plan: dict = {
+      "transformer_blocks.0": {
+        "hidden_states": SequenceSplitSpec(split_dim=1, expected_dims=3, is_primary=True),
+      },
+      "transformer_blocks.*": {
+        "adaln_indices": SequenceSplitSpec(split_dim=0, expected_dims=1, is_primary=False),
+      },
+      "norm_out": {
+        "timestep_indices": SequenceSplitSpec(split_dim=0, expected_dims=1, is_primary=False),
+      },
+    }
+    for target in cls._sp_gather_targets:
+      plan[target] = SequenceGatherSpec(gather_dim=1, expected_dims=3)
+    return plan
 
   @staticmethod
   def _block_plan() -> Dict[str, ParallelStyle]:
@@ -209,7 +250,11 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
           raise ValueError(f"transformer_blocks.{i}.attn.to_q has {rows} rows, "
                            f"expected {heads * head_dim}.")
         for path in paths:
-          yield f"transformer_blocks.{i}.{path}", self._initialize_locally(path)
+          # TODO(tp-sp): Native TP shards every projection locally from CPU (including ff.net.2)
+          # without DTensor redistribution.
+          init_local = (True if parallelism_config.tp_backend == "native" else
+                        self._initialize_locally(path))
+          yield f"transformer_blocks.{i}.{path}", init_local
       yield "norm_out.linear", True
 
     validate_local_weight_shards(transformer, projections(), replica_mesh)
@@ -321,3 +366,110 @@ class MiniMaxH3TensorParallelismPlanner(TensorParallelismPlanner):
         raise ValueError(f"Sharded Q projection has {local_q_rows} rows per rank, expected "
                          f"{heads // tp_size} heads x {head_dim} channels.")
     return transformer, [layer_plan] * len(blocks) + [norm_out_plan]
+
+  def build_tp_plan(
+    self,
+    transformer: torch.nn.Module,
+    tp_size: int,
+    *,
+    sequence_layout: Literal["replicated", "token_sharded"] = "token_sharded",
+    fuse_qkv: bool | None = None,
+  ):
+    """Build the single-source zero-DTensor weight + activation layout ``TPPlan``."""
+
+    from ..tp import (
+      ActivationLayout,
+      AttrShardSpec,
+      FusedProjectionSpec,
+      LinearShardSpec,
+      TPPlan,
+      TPWeightPlan,
+    )
+
+    is_sp = sequence_layout == "token_sharded"
+    use_fuse_qkv = (self._default_fuse_qkv and is_sp) if fuse_qkv is None else fuse_qkv
+    weight_plan = TPWeightPlan()
+    activation_layouts: Dict[str, ActivationLayout] = {}
+    col_in: Literal["replicate", "shard_seq"] = "shard_seq" if is_sp else "replicate"
+    row_out: Literal["replicate", "shard_seq"] = "shard_seq" if is_sp else "replicate"
+
+    def _add(
+      path: str,
+      mode: Literal["colwise", "rowwise"],
+      in_layout: Literal["replicate", "shard_last", "shard_seq"],
+      out_layout: Literal["replicate", "shard_last", "shard_seq"],
+      packed_blocks: Tuple[int, ...] = (1, ),
+    ) -> None:
+      weight_plan.linear_specs[path] = LinearShardSpec(mode=mode, packed_blocks=packed_blocks)
+      activation_layouts[path] = ActivationLayout(input_layout=in_layout, output_layout=out_layout)
+
+    for i, block in enumerate(transformer.transformer_blocks):
+      self._check_attention(block)
+      self._check_swiglu(block.ff.net[0].proj, tp_size)
+      prefix = f"transformer_blocks.{i}"
+      weight_plan.attr_shards.append(AttrShardSpec(f"{prefix}.attn", "heads", tp_size))
+      if use_fuse_qkv:
+        qkv_path = f"{prefix}.attn.to_qkv"
+        weight_plan.fused_projections.append(
+          FusedProjectionSpec(
+            target_path=qkv_path,
+            source_paths=(f"{prefix}.attn.to_q", f"{prefix}.attn.to_k", f"{prefix}.attn.to_v"),
+            shard_spec=LinearShardSpec(mode="colwise"),
+            flag_attr="fused_projections",
+          ))
+        activation_layouts[qkv_path] = ActivationLayout(input_layout=col_in,
+                                                        output_layout="shard_last")
+      else:
+        for proj in ("to_q", "to_k", "to_v"):
+          _add(f"{prefix}.attn.{proj}", "colwise", col_in, "shard_last")
+      _add(f"{prefix}.attn.to_out.0", "rowwise", "shard_last", row_out)
+      _add(f"{prefix}.ff.net.0.proj", "colwise", col_in, "shard_last", packed_blocks=(1, 1))
+      _add(f"{prefix}.ff.net.2", "rowwise", "shard_last", row_out)
+      _add(f"{prefix}.adaln_proj.linear", "colwise", "replicate", "replicate")
+
+    _add("norm_out.linear", "colwise", "replicate", "replicate")
+    return TPPlan(
+      weight_plan=weight_plan,
+      sequence_layout=sequence_layout,
+      activation_layouts=activation_layouts,
+      sp_boundary_plan=self._sp_boundary_plan() if is_sp else None,
+    )
+
+  def parallelize_transformer_tp_sp(
+    self,
+    transformer: torch.nn.Module,
+    tp_mesh: DeviceMesh,
+    *,
+    sequence_layout: Literal["replicated", "token_sharded"] = "token_sharded",
+    fuse_qkv: bool | None = None,
+  ):
+    """Shard the block stack and output modulation on the zero-DTensor TP / TP-SP fast path."""
+
+    from ..tp import apply_tensor_parallel_plan
+    from ..tp.sharding import mesh_target_device
+
+    tp_size = tp_mesh.size()
+    tp_plan = self.build_tp_plan(
+      transformer,
+      tp_size,
+      sequence_layout=sequence_layout,
+      fuse_qkv=fuse_qkv,
+    )
+    apply_tensor_parallel_plan(
+      transformer,
+      tp_plan,
+      tp_mesh.get_group(),
+      device=mesh_target_device(tp_mesh),
+    )
+
+    heads = transformer.config.num_attention_heads
+    head_dim = transformer.config.attention_head_dim
+    expected_q_rows = (heads // tp_size) * head_dim
+    attn0 = transformer.transformer_blocks[0].attn
+    fused = bool(tp_plan.weight_plan.fused_projections)
+    proj = attn0.to_qkv if fused else attn0.to_q
+    expected_rows = (3 if fused else 1) * expected_q_rows
+    if proj.local_out_features != expected_rows:
+      raise ValueError(f"Sharded {'fused QKV' if fused else 'Q'} projection has "
+                       f"{proj.local_out_features} rows per rank, expected {expected_rows}.")
+    return transformer, tp_plan

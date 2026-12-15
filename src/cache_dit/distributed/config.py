@@ -1,13 +1,134 @@
+import sys
 import torch
 import dataclasses
 import torch.distributed as dist
-from typing import Optional, Dict, Any, List, Union
+from typing import Optional, Dict, Any, List, Literal, Union
 from .backend import ParallelismBackend
 from .quant_utils import normalize_quant_communicate_kwargs
 from ..logger import init_logger
 
 logger = init_logger(__name__)
 _MAX_HEAD_GROUPS = 4
+_TP_BACKENDS = ("dtensor", "native")
+_TP_DISALLOWED_OFFLOADS = ("cpu_offload", "sequential_cpu_offload", "layerwise", "svdq")
+_TP_NATIVE_DISALLOWED_FP4_PREFIXES = ("float4", "nvfp4", "nfp4", "mxfp4")
+
+
+# TODO(tp-sp): Zero-import probe for DTensor-free native TensorParallelLinear layers so default
+# tp_backend='dtensor' runs never import cache_dit.distributed.tp.
+def tp_linear_class() -> type[torch.nn.Module] | None:
+  """Return ``TensorParallelLinear`` when already imported, else ``None`` (zero-import probe)."""
+
+  mod = sys.modules.get("cache_dit.distributed.tp.layers")
+  return None if mod is None else mod.TensorParallelLinear
+
+
+# TODO(tp-sp): Single-source module probe used by quantization/offload guards to distinguish
+# zero-DTensor native TP / TP-SP modules from default DTensor TP modules.
+def module_tp_flags(module: torch.nn.Module) -> tuple[str, bool, bool]:
+  """Return ``(tp_backend, tp_overlap, tp_sequence_parallel)`` active on ``module``."""
+
+  from .parallel.hooks import unwrap_module
+  from ..utils import check_text_encoder
+
+  target = unwrap_module(module)
+  tp_linear_cls = tp_linear_class()
+  has_tp_linear = False
+  has_sp_linear = False
+  if tp_linear_cls is not None:
+    for sub in target.modules():
+      if isinstance(sub, tp_linear_cls):
+        has_tp_linear = True
+        if sub.is_sequence_parallel:
+          has_sp_linear = True
+          break
+  is_te = check_text_encoder(target)
+  par_cfg = None if is_te else getattr(target, "_parallelism_config", None)
+  has_overlap = bool(
+    getattr(module, "_cache_dit_tp_overlap_sessions", None)
+    or getattr(target, "_cache_dit_tp_overlap_sessions", None)
+    or getattr(target, "_cache_dit_tp_overlap_pending", False)
+    or getattr(par_cfg, "tp_overlap", False))
+  has_sp = has_sp_linear or bool(
+    getattr(target, "_cache_dit_tp_sp_hooks", None)
+    or getattr(par_cfg, "tp_sequence_parallel", False))
+  has_native = has_tp_linear or has_sp or (
+    not is_te and (getattr(target, "_cache_dit_tp_runtime", None) is not None
+                   or getattr(par_cfg, "tp_backend", "dtensor") == "native"))
+  return "native" if has_native else "dtensor", has_overlap, has_sp
+
+
+def validate_tp_compatibility(
+  *,
+  tp_backend: str = "dtensor",
+  tp_overlap: bool = False,
+  tp_sequence_parallel: bool = False,
+  tp_size: int | None = None,
+  ulysses_async: bool = False,
+  quant_type: str | None = None,
+  offload_type: str | None = None,
+  svdq_few_shot: bool = False,
+  enable_seacache: bool = False,
+  enable_softcache: bool = False,
+) -> None:
+  """Fail fast on unsupported TP backend, overlap, and sequence-parallel combinations."""
+
+  if tp_backend not in _TP_BACKENDS:
+    raise ValueError(f"tp_backend must be one of {_TP_BACKENDS}, got {tp_backend!r}.")
+  if tp_backend == "native" and tp_size is not None and tp_size <= 1:
+    raise ValueError(
+      f"tp_backend='native' requires tensor parallelism with tp_size > 1, got tp_size={tp_size}.")
+  if tp_sequence_parallel and tp_backend != "native":
+    raise ValueError("tp_sequence_parallel=True is not supported by the default DTensor TP "
+                     "backend; pass tp_backend='native' explicitly to opt into the zero-DTensor "
+                     "TP-SP fast path.")
+  if tp_overlap and tp_size is not None and tp_size not in (2, 4):
+    raise ValueError(
+      f"tp_overlap=True requires tensor parallelism with tp_size in (2, 4), got tp_size={tp_size}.")
+  # TODO(tp-sp): TP-SP ReduceScatter/AllGather overlap currently supports tp_size=2 only (tp_size=4
+  # RS/AG CUDA overlap kernels are not yet implemented).
+  if tp_overlap and tp_sequence_parallel and tp_size is not None and tp_size != 2:
+    raise ValueError(
+      f"tp_sequence_parallel=True with tp_overlap=True requires tp_size=2, got tp_size={tp_size}.")
+
+  quant_lower = (quant_type or "").lower()
+  # TODO(tp-sp): bitsandbytes 4-bit quantization is not yet supported with native TP or tp_overlap.
+  if (tp_backend == "native" or tp_overlap) and quant_lower in ("bitsandbytes_4bit", "bnb_4bit"):
+    raise ValueError(
+      "tp_backend='native' / tp_overlap=True cannot be combined with bitsandbytes 4-bit "
+      "quantization.")
+  # TODO(tp-sp): SVDQuant layers are not yet supported on tp_backend='native'.
+  if tp_backend == "native" and quant_lower.startswith("svdq"):
+    raise ValueError(
+      f"tp_backend='native' does not yet support SVDQuant quantization ({quant_type!r}); use "
+      "tp_backend='dtensor' instead.")
+  # TODO(tp-sp): Deferred SVDQ few_shot materialization is not yet supported with tp_overlap=True.
+  if tp_overlap and svdq_few_shot:
+    raise ValueError("tp_overlap=True cannot be combined with SVDQ few_shot quantization.")
+  # TODO(tp-sp): FP4/MXFP4 quantization is not yet supported on tp_backend='native'.
+  if tp_backend == "native" and quant_lower.startswith(_TP_NATIVE_DISALLOWED_FP4_PREFIXES):
+    raise ValueError(
+      f"tp_backend='native' does not yet support FP4/MXFP4 quantization ({quant_type!r}); use "
+      "tp_backend='dtensor' instead.")
+  # TODO(tp-sp): float8_per_tensor activation all-gather is not yet supported under TP-SP.
+  if tp_sequence_parallel and quant_lower == "float8_per_tensor":
+    raise ValueError("tp_sequence_parallel=True cannot be combined with float8_per_tensor "
+                     "quantization; use float8_per_row or float8_per_block.")
+  # TODO(tp-sp): Model-specific ulysses_async patches are not compatible with TP-SP; use
+  # ulysses_head_chunk instead.
+  if tp_sequence_parallel and ulysses_async:
+    raise ValueError("tp_sequence_parallel=True cannot be combined with ulysses_async=True; "
+                     "use ulysses_head_chunk=True instead.")
+  # TODO(tp-sp): SeaCache/SoftCache are not yet supported on tp_backend='native'.
+  if tp_backend == "native" and (enable_seacache or enable_softcache):
+    raise ValueError(
+      "tp_backend='native' does not yet support SeaCache/SoftCache; use tp_backend='dtensor' or "
+      "standard DBCache.")
+  # TODO(tp-sp): Non-AdaLN offload modes (cpu_offload, sequential_cpu_offload, layerwise, svdq)
+  # are not yet supported with tp_backend='native' or tp_overlap=True.
+  if (tp_backend == "native" or tp_overlap) and offload_type in _TP_DISALLOWED_OFFLOADS:
+    mode = "tp_backend='native'" if tp_backend == "native" else "tp_overlap=True"
+    raise ValueError(f"{mode} cannot be combined with offload type {offload_type!r}.")
 
 
 @dataclasses.dataclass
@@ -35,8 +156,17 @@ class ParallelismConfig:
   tp_size: int = None
   # Use identical full CPU weights on every rank to initialize supported TP projections.
   local_weight_shards: bool = dataclasses.field(default=False, kw_only=True)
-  # Enable SM120 rowwise GEMM + PCIe AllReduce overlap (native FP8, SVDQ W8A8, BF16).
+  # Select tensor parallelism implementation: "dtensor" keeps PyTorch DTensor TP (default),
+  # while "native" opts into the zero-DTensor pure-local TP / 2D TP-SP fast path on planners
+  # registered with supports_tp_sp=True.
+  tp_backend: Literal["dtensor", "native"] = dataclasses.field(default="dtensor", kw_only=True)
+  # Enable SM120 rowwise GEMM + PCIe AllReduce overlap (native FP8, SVDQ W8A8, BF16), or
+  # TP2 ReduceScatter + AllGather overlap when combined with tp_backend="native" and
+  # tp_sequence_parallel=True.
   tp_overlap: bool = dataclasses.field(default=False, kw_only=True)
+  # Enable 2D TP + Sequence Parallelism on the explicit native TP fast path (requires
+  # tp_backend="native" and a planner registered with supports_tp_sp=True).
+  tp_sequence_parallel: bool = dataclasses.field(default=False, kw_only=True)
 
   # Ray wrapper config
   # use_ray (`bool`, *optional*):
@@ -233,8 +363,16 @@ class ParallelismConfig:
 
     if not isinstance(self.tp_overlap, bool):
       raise ValueError(f"tp_overlap must be a bool, got {self.tp_overlap!r}.")
-    if self.tp_overlap and (not self.tp_enabled() or self.tp_size not in (2, 4)):
-      raise ValueError("tp_overlap=True requires tensor parallelism with tp_size in (2, 4).")
+    if not isinstance(self.tp_sequence_parallel, bool):
+      raise ValueError(f"tp_sequence_parallel must be a bool, got {self.tp_sequence_parallel!r}.")
+    validate_tp_compatibility(
+      tp_backend=self.tp_backend,
+      tp_overlap=self.tp_overlap,
+      tp_sequence_parallel=self.tp_sequence_parallel,
+      tp_size=self.tp_size or 1,
+      ulysses_async=bool(self.ulysses_async),
+      offload_type=self.ray_offload_type,
+    )
 
     self.quant_communicate_kwargs = normalize_quant_communicate_kwargs(
       self.quant_communicate_kwargs)
@@ -523,8 +661,12 @@ class ParallelismConfig:
         parallel_str += f"ring_size={self.ring_size}, "
       if self.tp_size is not None:
         parallel_str += f"tp_size={self.tp_size}, "
+      if self.tp_backend == "native":
+        parallel_str += "tp_backend='native', "
       if self.tp_overlap:
         parallel_str += "tp_overlap=True, "
+      if self.tp_sequence_parallel:
+        parallel_str += "tp_sequence_parallel=True, "
       if self.local_weight_shards:
         parallel_str += "local_weight_shards=True, "
       parallel_str = parallel_str.rstrip(", ") + ")"
@@ -558,8 +700,12 @@ class ParallelismConfig:
           parallel_str += f"G{self.ulysses_head_chunk_groups}_"
       if self.tp_size is not None:
         parallel_str += f"TP{self.tp_size}_"
+      if self.tp_backend == "native":
+        parallel_str += "TPNAT_"
       if self.tp_overlap:
         parallel_str += "TPOV_"
+      if self.tp_sequence_parallel:
+        parallel_str += "TPSP_"
       if self.local_weight_shards:
         parallel_str += "LWS_"
       if text_encoder or self._has_text_encoder:

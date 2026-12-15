@@ -132,7 +132,7 @@ class MiniMaxH3ImageContextParallelismPlanner(ContextParallelismPlanner):
     }
 
 
-@TensorParallelismPlannerRegister.register("MiniMaxH3ImageTransformer2DModel")
+@TensorParallelismPlannerRegister.register("MiniMaxH3ImageTransformer2DModel", supports_tp_sp=True)
 class MiniMaxH3ImageTensorParallelismPlanner(MiniMaxH3TensorParallelismPlanner):
   r"""Tensor parallelism planner for `MiniMaxH3ImageTransformer2DModel`.
 
@@ -151,7 +151,12 @@ class MiniMaxH3ImageTensorParallelismPlanner(MiniMaxH3TensorParallelismPlanner):
   `shard_div_attr(attn, "heads", tp_size)` comes along from the inherited plan for property
   consistency only: this model's attention processor reshapes Q/K/V with
   `unflatten(-1, (-1, attn.head_dim))` and never reads `attn.heads`.
+
+  Opting into `tp_backend="native"` uses the inherited zero-DTensor TP / 2D TP-SP fast path (with
+  output gathers installed on `pdd_proj_out.*` when `tp_sequence_parallel=True`).
   """
+
+  _sp_gather_targets: tuple[str, ...] = ("pdd_proj_out.*", )
 
   def _apply(
     self,
@@ -167,6 +172,11 @@ class MiniMaxH3ImageTensorParallelismPlanner(MiniMaxH3TensorParallelismPlanner):
         "`fuse_qkv_projections()`), which this plan does not shard: the block runs one `to_qkv` "
         "projection and would reshape Q/K/V with the already-sharded `heads`. Keep the projections "
         "separate.")
+
+    # TODO(tp-sp): Delegate explicit tp_backend='native' to inherited zero-DTensor TP / TP-SP path;
+    # default tp_backend='dtensor' keeps the untouched PyTorch DTensor path below.
+    if parallelism_config.tp_backend == "native":
+      return super()._apply(transformer, parallelism_config, **kwargs)
 
     tp_mesh: DeviceMesh = self.mesh(parallelism_config=parallelism_config)
     return self.parallelize_transformer(transformer=transformer, tp_mesh=tp_mesh)

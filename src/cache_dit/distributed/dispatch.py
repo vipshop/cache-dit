@@ -167,37 +167,50 @@ def _apply_parallelism(
   return transformer
 
 
-def remove_parallelism_stats(module: torch.nn.Module, ) -> torch.nn.Module:
+def remove_parallelism_stats(module: torch.nn.Module) -> torch.nn.Module:
   """Remove cache-dit parallelism bookkeeping attributes from a module tree.
+
+  Structural TP-SP hooks and ``_cache_dit_tp_runtime`` are intentionally preserved because
+  sharded ``TensorParallelLinear`` layers still depend on them for uncached inference; call
+  :func:`remove_sequence_parallel_hooks` explicitly to strip them.
 
   :param module: Module whose parallelism metadata should be cleared.
   :returns: The same module with cache-dit parallelism markers removed.
   """
 
+  from .parallel.hooks import unwrap_module
   from .tp_overlap import release_tp_overlap
 
   release_tp_overlap(module)
 
-  if not getattr(module, "_is_parallelized", False):
+  # TODO(tp-sp): Clear pending native TP-overlap markers on both wrapper and unwrapped module;
+  # structural `_cache_dit_tp_sp_hooks` and `_cache_dit_tp_runtime` stay attached because native
+  # `TensorParallelLinear` has no in-place unsharding back to dense `nn.Linear`.
+  root_target = unwrap_module(module)
+  root_owners = (module, root_target) if root_target is not module else (module, )
+  for owner in root_owners:
+    owner.__dict__.pop("_cache_dit_tp_overlap_pending", None)
+
+  if not any(getattr(owner, "_is_parallelized", False) for owner in root_owners):
     return module
 
   from .parallel.context_parallel import _remove_uaa_split_hook
 
-  def _remove_parallel_stats(module: torch.nn.Module) -> None:
-    if hasattr(module, "_is_parallelized"):
-      del module._is_parallelized
-    if hasattr(module, "_parallelism_config"):
-      del module._parallelism_config
-    _remove_uaa_split_hook(module)
+  def _remove_parallel_stats(mod: torch.nn.Module) -> None:
+    target = unwrap_module(mod)
+    owners = (mod, target) if target is not mod else (mod, )
+    for owner in owners:
+      for attr in ("_is_parallelized", "_parallelism_config", "_cache_dit_tp_overlap_pending"):
+        owner.__dict__.pop(attr, None)
+    _remove_uaa_split_hook(target)
 
     # Only use 1 depth for the recursion of removing parallel stats in extra sub modules,
     # since the extra parallel modules should not have nested extra parallel modules.
-    extra_parallel_modules = getattr(module, "_extra_parallel_modules", [])
-    for extra_module in extra_parallel_modules:
+    for extra_module in getattr(target, "_extra_parallel_modules", ()):
       _remove_parallel_stats(extra_module)
 
-    if hasattr(module, "_extra_parallel_modules"):
-      del module._extra_parallel_modules
+    for owner in owners:
+      owner.__dict__.pop("_extra_parallel_modules", None)
 
   _remove_parallel_stats(module)
 
