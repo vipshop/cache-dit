@@ -1,5 +1,7 @@
 import torch
 import numpy as np
+import inspect
+from functools import wraps
 from typing import Tuple, Optional, Dict, Any, Union, List
 from diffusers import QwenImageTransformer2DModel
 from diffusers.models.transformers.transformer_qwenimage import (
@@ -15,6 +17,16 @@ from .functor_base import PatchFunctor
 from ...logger import init_logger
 
 logger = init_logger(__name__)
+_CONTROLNET_RESIDUALS = "_cache_dit_controlnet_residuals"
+
+
+def _forward_slot(module):
+  hook = getattr(module, "_hf_hook", None)
+  # A real Accelerate hook calls _old_forward from its wrapper. Cache-DiT
+  # also uses that slot when installing cache around a hooked transformer.
+  if hasattr(hook, "pre_forward") and hasattr(module, "_old_forward"):
+    return "_old_forward"
+  return "forward"
 
 
 class QwenImageControlNetPatchFunctor(PatchFunctor):
@@ -25,19 +37,91 @@ class QwenImageControlNetPatchFunctor(PatchFunctor):
     **kwargs,
   ) -> QwenImageTransformer2DModel:
 
-    _index_block = 0
-    _num_blocks = len(transformer.transformer_blocks)
-    for block in transformer.transformer_blocks:
+    blocks = transformer.transformer_blocks
+    transformer_slot = _forward_slot(transformer)
+    transformer_forward = getattr(transformer, transformer_slot)
+    forward_signature = inspect.signature(transformer_forward)
+    # Diffusers 0.36's checkpoint path doesn't forward joint attention kwargs.
+    # Keep its existing block loop, and delegate mask and RoPE handling on
+    # versions with the newer forward contract.
+    use_legacy_forward = "additional_t_cond" not in forward_signature.parameters
+    for index, block in enumerate(blocks):
       assert isinstance(block, QwenImageTransformerBlock)
-      block._index_block = _index_block
-      block._num_blocks = _num_blocks
-      block.forward = __patch_block_forward__.__get__(block)
-      _index_block += 1
+      block._index_block = index
+      block._num_blocks = len(blocks)
+      block_slot = _forward_slot(block)
+      if use_legacy_forward:
+        setattr(block, block_slot, __patch_block_forward__.__get__(block))
+      else:
+        block._controlnet_original_forward = getattr(block, block_slot)
+        setattr(block, block_slot, _controlnet_block_forward.__get__(block))
 
-    transformer.forward = __patch_transformer_forward__.__get__(transformer)
+    if use_legacy_forward:
+      setattr(transformer, transformer_slot, __patch_transformer_forward__.__get__(transformer))
+    else:
+      transformer._controlnet_original_forward = transformer_forward
+      transformer._controlnet_forward_signature = forward_signature
+      transformer._controlnet_attention_index = list(
+        forward_signature.parameters).index("attention_kwargs")
+      setattr(transformer, transformer_slot, _controlnet_transformer_forward.__get__(transformer))
     transformer._is_patched = True
 
     return transformer
+
+
+@wraps(QwenImageTransformer2DModel.forward)
+def _controlnet_transformer_forward(self, *args, **kwargs):
+  # A cached transformer sees a one-element wrapper list. The original
+  # transformer loop would apply just one residual after that wrapper.
+  if len(args) <= self._controlnet_attention_index:
+    residuals = kwargs.pop("controlnet_block_samples", None)
+    if residuals is not None:
+      kwargs["attention_kwargs"] = {
+        **(kwargs.get("attention_kwargs") or {}),
+        _CONTROLNET_RESIDUALS: residuals,
+      }
+    return self._controlnet_original_forward(*args, **kwargs)
+
+  bound = self._controlnet_forward_signature.bind(*args, **kwargs)
+  residuals = bound.arguments.pop("controlnet_block_samples", None)
+  if residuals is not None:
+    bound.arguments["attention_kwargs"] = {
+      **(bound.arguments.get("attention_kwargs") or {}),
+      _CONTROLNET_RESIDUALS: residuals,
+    }
+  return self._controlnet_original_forward(*bound.args, **bound.kwargs)
+
+
+@wraps(QwenImageTransformerBlock.forward)
+def _controlnet_block_forward(
+  self,
+  hidden_states,
+  encoder_hidden_states,
+  encoder_hidden_states_mask,
+  temb,
+  image_rotary_emb=None,
+  joint_attention_kwargs=None,
+  *args,
+  **kwargs,
+):
+  residuals = None
+  if joint_attention_kwargs and _CONTROLNET_RESIDUALS in joint_attention_kwargs:
+    joint_attention_kwargs = joint_attention_kwargs.copy()
+    residuals = joint_attention_kwargs.pop(_CONTROLNET_RESIDUALS)
+  encoder_hidden_states, hidden_states = self._controlnet_original_forward(
+    hidden_states,
+    encoder_hidden_states,
+    encoder_hidden_states_mask,
+    temb,
+    image_rotary_emb,
+    joint_attention_kwargs,
+    *args,
+    **kwargs,
+  )
+  if residuals is not None:
+    interval = (self._num_blocks + len(residuals) - 1) // len(residuals)
+    hidden_states = hidden_states + residuals[self._index_block // interval]
+  return encoder_hidden_states, hidden_states
 
 
 def __patch_block_forward__(
