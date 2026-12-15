@@ -80,17 +80,34 @@ warn_if_public_leak() {
   fi
   if printf '%s' "$body" | python3 -c '
 import os, re, sys
+
 text = sys.stdin.read()
-if re.search(r"(?<![\w:/])/(?:root|home|workspace)/", text):
+if re.search(r"(?<![\w:/])(?:/(?:root|home|workspace|mnt|opt|data|srv)/|~/)", text):
   sys.exit(1)
-for key in ("WORK", "REVIEW_ROOT", "REVIEW_WS", "BASE_REPO", "MIRROR_REPO", "HF_MODELS", "SOURCE_ENV"):
+if re.search(r"\$(?:\{HOME\}|HOME)\b", text):
+  sys.exit(1)
+for key in ("WORK", "REVIEW_ROOT", "REVIEW_WS", "BASE_REPO", "MIRROR_REPO", "HF_MODELS", "HOME", "GITHUB_WORKSPACE", "RUNNER_WORKSPACE"):
   value = os.environ.get(key) or ""
-  if len(value) >= 4 and value in text:
+  if len(value) >= 4 and value.startswith("/") and value in text:
     sys.exit(1)
+source_env = os.environ.get("SOURCE_ENV") or ""
+if len(source_env) >= 4 and re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(source_env) + r"(?![A-Za-z0-9_.-])", text):
+  sys.exit(1)
 '; then
     return 0
   fi
   echo "::warning::the published review mentions a runner-local path or environment value; clean it up by hand"
+  return 1
+}
+
+fetch_live_sha() {
+  local out=""
+  if ! out="$(gh api "repos/${REPOSITORY}/pulls/${PR}" --jq .head.sha 2> /dev/null)"; then
+    return 1
+  fi
+  out="$(printf '%s' "$out" | tr -d '[:space:]')"
+  [ -n "$out" ] || return 1
+  printf '%s' "$out"
 }
 
 preflight() {
@@ -155,7 +172,14 @@ preflight() {
     say "HF_MODELS is unset; real-model validation will be reported as not covered"
   fi
 
-  df -h "$REVIEW_WS" 2> /dev/null | tail -1 || df -h "$HOME" | tail -1
+  local free_gb=""
+  free_gb="$(df -BG "$REVIEW_WS" 2> /dev/null | awk 'NR==2 {gsub("G", "", $4); print $4}' || true)"
+  if [ -z "$free_gb" ]; then
+    free_gb="$(df -BG "$HOME" 2> /dev/null | awk 'NR==2 {gsub("G", "", $4); print $4}' || true)"
+  fi
+  if [ -n "$free_gb" ]; then
+    say "disk free: ${free_gb}G"
+  fi
   say "preflight done"
 }
 
@@ -223,7 +247,7 @@ sync_base_repo() {
 reap_stale() {
   # A review leaves tens of GB behind (env clone, head/base trees, build products),
   # so reclaim space before starting a new one.
-  local env_dir day_old=-3
+  local env_dir
   mkdir -p "$REVIEW_ROOT"
   for dir in "$REVIEW_ROOT"/pr-*; do
     [ -d "$dir" ] || continue
@@ -240,7 +264,7 @@ reap_stale() {
     for env_name in $(conda env list 2> /dev/null | awk '$1 ~ /^cache-dit-pr-[0-9]+$/ {print $1}' || true); do
       env_dir="${CONDA_BASE}/envs/${env_name}"
       [ -d "$env_dir" ] || continue
-      if [ -n "$(find "$env_dir" -maxdepth 0 -mtime "$day_old" 2> /dev/null)" ]; then
+      if [ -n "$(find "$env_dir" -maxdepth 0 -mtime +3 2> /dev/null)" ]; then
         say "reaping a stale review env"
         conda env remove -y -n "$env_name" > /dev/null 2>&1 || say "could not remove a stale review env"
       fi
@@ -427,9 +451,20 @@ PY
   esac
 
   if [ "$reviewed_sha" != "$HEAD_SHA" ]; then
-    echo "::warning::agent reviewed ${reviewed_sha:-unknown} but the queued head is ${HEAD_SHA}; nothing was published for the queued head - re-trigger when the PR is stable"
-    write_summary "skipped" "queued head ${HEAD_SHA}, agent reported ${reviewed_sha:-unknown}" "$verdict" "$published"
-    return 0
+    local live_sha=""
+    if ! live_sha="$(fetch_live_sha)"; then
+      say "could not read the PR head; the published state is unknown"
+      write_summary "failed" "could not query the PR head" "$verdict" "$published"
+      return 1
+    fi
+    if [ "$live_sha" != "$HEAD_SHA" ]; then
+      echo "::warning::agent reported head ${reviewed_sha:-unknown} but the PR head is now ${live_sha} (queued ${HEAD_SHA}); nothing was published for the queued head - re-trigger when the PR is stable"
+      write_summary "skipped" "queued head ${HEAD_SHA}, agent reported ${reviewed_sha:-unknown} (head moved to ${live_sha})" "$verdict" "$published"
+      return 0
+    fi
+    say "agent reported head ${reviewed_sha:-unknown} but the PR head is still ${HEAD_SHA}"
+    write_summary "failed" "agent reported ${reviewed_sha:-unknown}, queued head is ${HEAD_SHA}" "$verdict" "$published"
+    return 1
   fi
 
   local reviews_out=""
@@ -445,14 +480,13 @@ PY
 
   if [ -z "$url" ]; then
     # Decide on the PR state itself, not on what the agent claims it did.
-    local live_out="" live_sha=""
-    if ! live_out="$(gh api "repos/${REPOSITORY}/pulls/${PR}" --jq .head.sha 2> /dev/null)"; then
+    local live_sha=""
+    if ! live_sha="$(fetch_live_sha)"; then
       say "could not read the PR head; the published state is unknown"
       write_summary "failed" "could not query the PR head" "$verdict" "$published"
       return 1
     fi
-    live_sha="$(printf '%s' "$live_out" | tr -d '[:space:]')"
-    if [ -n "$live_sha" ] && [ "$live_sha" != "$HEAD_SHA" ]; then
+    if [ "$live_sha" != "$HEAD_SHA" ]; then
       echo "::warning::PR head is now ${live_sha} instead of ${HEAD_SHA}; nothing was published for the queued head - re-trigger when the PR is stable"
       write_summary "skipped" "no review for the queued head (head moved to ${live_sha})" "$verdict" "$published"
       return 0
@@ -462,8 +496,11 @@ PY
   fi
 
   say "published review: ${url}"
-  warn_if_public_leak "$url" || true
-  write_summary "done" "review published" "$verdict" "true" "$url"
+  if warn_if_public_leak "$url"; then
+    write_summary "done" "review published" "$verdict" "true" "$url"
+  else
+    write_summary "done" "review published; warning: review body mentions a runner-local path or env value" "$verdict" "true" "$url"
+  fi
 }
 
 write_summary() {

@@ -68,7 +68,7 @@ REPOSITORY=vipshop/cache-dit TRUSTED_ROOT="$(pwd)" GH_TOKEN="$(gh auth token)" \
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `PR_REVIEW_ALLOWED_USERS` | `DefTruth` | 允许触发 review 的登录名，逗号分隔，大小写不敏感；每一项仍必须同时是仓库 `admin` |
-| `PR_REVIEW_BOT_LOGIN` | `github-actions[bot]` | 发布 review 的账号，用于去重；换成 PAT 时同步修改 |
+| `PR_REVIEW_BOT_LOGIN` | `github-actions[bot]` | 发布 review 的账号；gate 去重、run-review 核对已发布 review 与 finalize 都使用该值，workflow 会把它传给 gate 与执行/收尾步骤，换成 PAT 时同步修改 |
 
 ### 机器本地变量（放 runner 的 `.env`，不要放 workflow env）
 

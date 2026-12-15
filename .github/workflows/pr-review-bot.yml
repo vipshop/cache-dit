@@ -83,6 +83,7 @@ jobs:
           HEAD_SHA: ${{ needs.gate.outputs.sha }}
           ACTOR: ${{ needs.gate.outputs.actor }}
           INSTRUCTION: ${{ needs.gate.outputs.instruction }}
+          BOT_LOGIN: ${{ vars.PR_REVIEW_BOT_LOGIN }}
         run: bash .github/scripts/pr-review/run-review.sh
 
       - name: Finalize
@@ -92,4 +93,5 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           PR: ${{ needs.gate.outputs.pr }}
           HEAD_SHA: ${{ needs.gate.outputs.sha }}
+          BOT_LOGIN: ${{ vars.PR_REVIEW_BOT_LOGIN }}
         run: bash .github/scripts/pr-review/run-review.sh --finalize
