@@ -94,13 +94,25 @@ def test_serve_defaults_to_cuda_with_the_shared_parser(monkeypatch):
   assert args.executor == "ray" and args.ray_device == "cuda"
 
 
+@pytest.mark.parametrize(("name", "task"), [("flux", TaskType.T2I),
+                                            ("flux2_klein_4b_edit", TaskType.IE2I)])
 @pytest.mark.parametrize("quantize_fields", [{}, {"backend": "mindiesd"}], ids=["bf16", "w8a8"])
-def test_npu_http_listens_after_setup_and_warmup(serve_startup, quantize_fields):
+def test_npu_http_listens_after_setup_and_warmup(serve_startup, quantize_fields, name, task):
   """Complete startup work before opening the HTTP listener."""
+  serve_startup.args.model = name
+  serve_startup.task.return_value = task
   serve_startup.args.quantize_fields = quantize_fields
   cli.entrypoint()
   assert [call[0] for call in serve_startup.lifecycle.mock_calls
           ] == ["setup", "warmup", "create_app", "run"]
+
+
+def test_npu_http_rejects_other_edit_models(serve_startup):
+  serve_startup.args.model = "flux2_klein_9b_edit"
+  serve_startup.task.return_value = TaskType.IE2I
+  with pytest.raises(ValueError, match="flux2_klein_4b_edit"):
+    cli.entrypoint()
+  serve_startup.get_model.assert_not_called()
 
 
 @pytest.mark.parametrize("step", ["setup", "warmup"])
