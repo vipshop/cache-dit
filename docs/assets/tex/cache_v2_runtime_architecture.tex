@@ -1,0 +1,135 @@
+\documentclass[border=6pt]{standalone}
+% Source of docs/assets/cache_v2_runtime_architecture.png.
+% Build: xelatex cache_v2_runtime_architecture.tex
+%        pdftocairo -png -transp -r 240 -singlefile cache_v2_runtime_architecture.pdf cache_v2_runtime_architecture
+\usepackage{fontspec}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,backgrounds,calc,fit,positioning}
+
+\setsansfont{Inter}[UprightFont={*-Regular}, BoldFont={*-SemiBold}, Ligatures=TeX]
+\renewcommand{\familydefault}{\sfdefault}
+\hyphenpenalty=10000
+\exhyphenpenalty=10000
+
+\definecolor{ink}{HTML}{20242B}
+\definecolor{muted}{HTML}{657080}
+\definecolor{panel}{HTML}{F7F8FA}
+\definecolor{panelwarm}{HTML}{FFF9EF}
+\definecolor{rule}{HTML}{D9DEE7}
+\definecolor{blue}{HTML}{4263A8}
+\definecolor{bluefill}{HTML}{EAF0FB}
+\definecolor{teal}{HTML}{2A7F8F}
+\definecolor{tealfill}{HTML}{E8F5F5}
+\definecolor{gold}{HTML}{D97706}
+\definecolor{goldfill}{HTML}{FFF2D9}
+\definecolor{green}{HTML}{438A64}
+\definecolor{greenfill}{HTML}{EAF5ED}
+
+\begin{document}
+\begin{tikzpicture}[
+  x=1cm, y=1cm,
+  font=\sffamily,
+  title/.style={font=\sffamily\bfseries\fontsize{14}{17}\selectfont, text=ink},
+  paneltitle/.style={font=\sffamily\bfseries\fontsize{9}{10.5}\selectfont, text=ink, anchor=west},
+  phase/.style={font=\sffamily\bfseries\fontsize{6.3}{7.2}\selectfont, text=muted},
+  box/.style={
+    draw=blue, line width=0.65pt, fill=white, rounded corners=3pt,
+    text=ink, align=center, font=\sffamily\fontsize{7.1}{8.8}\selectfont,
+    inner sep=4pt
+  },
+  boxblue/.style={box, fill=bluefill},
+  boxteal/.style={box, draw=teal, fill=tealfill},
+  boxgold/.style={box, draw=gold, fill=goldfill},
+  boxgreen/.style={box, draw=green, fill=greenfill},
+  codebox/.style={box, font=\ttfamily\fontsize{6.8}{8.5}\selectfont},
+  smallbox/.style={
+    draw=blue, line width=0.6pt, fill=bluefill, rounded corners=2.5pt,
+    text=ink, align=center, font=\sffamily\bfseries\fontsize{7.1}{8.4}\selectfont,
+    minimum width=1.35cm, minimum height=0.62cm, inner sep=2pt
+  },
+  cacheblock/.style={smallbox, draw=teal, fill=tealfill},
+  detail/.style={font=\sffamily\fontsize{6.5}{7.9}\selectfont, text=muted, align=center},
+  flow/.style={-{Stealth[length=2.1mm,width=1.6mm]}, line width=0.75pt, draw=muted},
+  flowteal/.style={flow, draw=teal},
+  flowgold/.style={flow, draw=gold},
+  flowgreen/.style={flow, draw=green}
+]
+
+  \path[use as bounding box] (-0.05,0.18) rectangle (23.18,9.72);
+  \fill[white, rounded corners=0.16cm] (0,0.28) rectangle (23.08,9.62);
+
+  \node[title, anchor=west] at (0.35,9.26) {Cache V2 Runtime Architecture};
+
+  % Top assembly band.
+  \fill[panel, rounded corners=0.14cm] (0.25,6.74) rectangle (22.82,8.78);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (0.25,6.74) rectangle (22.82,8.78);
+  \node[paneltitle] at (0.52,8.50) {1. Assembly and lifecycle};
+
+  \node[boxblue, text width=2.90cm] (config) at (1.95,7.82) {\texttt{DBCacheConfig}\\\texttt{mode="v2"}};
+  \node[box, text width=3.45cm] (cachify) at (5.55,7.82) {\texttt{CachedAdapter.cachify}\\resolve one installed mode};
+  \node[boxgold, text width=3.35cm] (adapter) at (9.55,7.82) {\texttt{BlockAdapter} + \texttt{V2Contract}\\stacks, streams, pass rules};
+  \node[boxgreen, text width=4.25cm] (installer) at (14.55,7.82) {\texttt{BlockCacheInstaller} (pending)\\hook per transformer, wrapper per block};
+  \node[boxteal, text width=3.10cm] (release) at (20.18,7.82) {\texttt{release()}\\restore owned callables};
+
+  \draw[flow] (config) -- (cachify);
+  \draw[flow] (cachify) -- (adapter);
+  \draw[flowgold] (adapter) -- (installer);
+  \draw[flowgreen] (installer) -- node[detail, above=1pt] {on disable} (release);
+
+  \node[detail, text width=3.75cm] at (1.95,7.03) {explicit, inherited or default v1};
+  \node[detail, text width=3.15cm] at (5.55,7.03) {mixing explicit modes fails before patch};
+  \node[detail, text width=3.40cm] at (9.55,7.03) {no v1 functor is applied};
+  \node[detail, text width=4.35cm] at (14.55,7.03) {lazy install on the first forward};
+  \node[detail, text width=3.15cm] at (20.18,7.03) {original \texttt{forward} or \texttt{\_old\_forward}};
+
+  % Stock pass panel.
+  \fill[panelwarm, rounded corners=0.14cm] (0.25,0.52) rectangle (12.02,6.40);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (0.25,0.52) rectangle (12.02,6.40);
+  \node[paneltitle] at (0.52,6.10) {2. One stock transformer pass};
+
+  \node[boxgold, text width=8.80cm] (pre) at (6.13,5.32) {\texttt{\_pre\_forward} \textperiodcentered\ \texttt{coordinator.begin(inputs)}};
+  \node[box, text width=9.30cm, minimum height=2.05cm] (loop) at (6.13,3.47) {};
+  \node[font=\sffamily\bfseries\fontsize{7.0}{8.4}\selectfont, text=blue, anchor=west]
+    at (1.66,4.23) {\texttt{stock transformer.forward} \textperiodcentered\ \texttt{for i, block in enumerate(...)}};
+  \foreach \i/\x/\style in {0/2.40/smallbox,1/4.10/smallbox,2/5.80/cacheblock,3/7.50/cacheblock,4/9.20/smallbox} {
+    \node[\style] (blk\i) at (\x,3.47) {B\i};
+  }
+  \node[font=\sffamily\bfseries\fontsize{10}{10}\selectfont, text=muted] at (10.24,3.47) {...};
+  \node[boxteal, text width=8.80cm] (post) at (6.13,1.55) {\texttt{\_post\_forward} \textperiodcentered\ \texttt{coordinator.finish()}};
+
+  \draw[flowgold] (pre) -- (loop);
+  \draw[flow] (loop) -- (post);
+  \node[detail, text width=9.35cm] at (6.13,1.04) {Every physical block call enters its dispatcher; block order and per-index arguments are never rewritten.};
+
+  % Coordinator and state panel.
+  \fill[panel, rounded corners=0.14cm] (12.32,0.52) rectangle (22.82,6.40);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (12.32,0.52) rectangle (22.82,6.40);
+  \node[paneltitle] at (12.59,6.10) {3. Per-stack scheduling and state};
+
+  \node[boxteal, text width=8.95cm, minimum height=1.02cm] (coord) at (17.57,5.20)
+    {\texttt{BlockCoordinator}\\one per logical stack \textperiodcentered\ begin / dispatch / finish};
+
+  \node[boxgold, text width=4.22cm, minimum height=1.35cm] (contract) at (15.08,3.60)
+    {\texttt{BlockContract} + \texttt{V2Contract}\\bind streams, replace inputs,\\rebuild output template};
+  \node[boxblue, text width=4.30cm, minimum height=1.35cm] (context) at (20.06,3.60)
+    {\texttt{CachedContextManager}\\Fn/Bn residual buffers,\\step policy, calibrators};
+
+  \node[box, text width=8.95cm, minimum height=0.95cm] (cursor) at (17.57,1.78)
+    {\texttt{BlockCursor} \textperiodcentered\ phase, seen indices, stream versions\\\texttt{dispatch\_blocks / compute\_blocks / cached\_steps / forced\_compute\_passes}};
+
+  \draw[flowteal] (coord.south) -- (contract.north);
+  \draw[flowteal] (coord.south) -- (context.north);
+  \draw[flow] (coord.south) -- (coord.south |- cursor.north);
+  \node[detail] at (14.40,4.46) {bind / output};
+  \node[detail] at (20.74,4.46) {can\_cache / replay};
+  \node[detail, anchor=west] at (17.74,2.78) {phase + counters};
+
+  % Dispatcher-to-coordinator connection.
+  \draw[flowteal] (loop.east) -- (12.15,3.47) -- (12.15,5.20) -- (coord.west);
+
+  % Installer lazy-wrap connection.
+  \draw[flowgreen] (installer.south) -- (14.55,6.58) -- (11.42,6.58) -- (11.42,4.22) -- (10.78,4.22);
+  \node[detail, fill=white, inner sep=1.5pt] at (12.85,6.58) {lazy wrap};
+
+\end{tikzpicture}
+\end{document}

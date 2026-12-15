@@ -1,0 +1,154 @@
+\documentclass[border=6pt]{standalone}
+% Source of docs/assets/cache_v2_v1_vs_v2.png.
+% Build: xelatex cache_v2_v1_vs_v2.tex
+%        pdftocairo -png -transp -r 240 -singlefile cache_v2_v1_vs_v2.pdf cache_v2_v1_vs_v2
+\usepackage{fontspec}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,backgrounds,calc,positioning}
+
+\setsansfont{Inter}[UprightFont={*-Regular}, BoldFont={*-SemiBold}, Ligatures=TeX]
+\renewcommand{\familydefault}{\sfdefault}
+\hyphenpenalty=10000
+\exhyphenpenalty=10000
+
+\definecolor{ink}{HTML}{20242B}
+\definecolor{muted}{HTML}{657080}
+\definecolor{panel}{HTML}{F7F8FA}
+\definecolor{panelwarm}{HTML}{FFF9EF}
+\definecolor{rule}{HTML}{D9DEE7}
+\definecolor{blue}{HTML}{4263A8}
+\definecolor{bluefill}{HTML}{EAF0FB}
+\definecolor{teal}{HTML}{2A7F8F}
+\definecolor{tealfill}{HTML}{E8F5F5}
+\definecolor{gold}{HTML}{D97706}
+\definecolor{goldfill}{HTML}{FFF2D9}
+\definecolor{green}{HTML}{438A64}
+\definecolor{greenfill}{HTML}{EAF5ED}
+
+\begin{document}
+\begin{tikzpicture}[
+  x=1cm, y=1cm,
+  font=\sffamily,
+  title/.style={font=\sffamily\bfseries\fontsize{14}{17}\selectfont, text=ink},
+  paneltitle/.style={font=\sffamily\bfseries\fontsize{9.5}{11}\selectfont, text=ink, anchor=west},
+  badge/.style={font=\sffamily\bfseries\fontsize{6.7}{8}\selectfont, text=muted, anchor=east},
+  codebox/.style={
+    draw=rule, line width=0.55pt, fill=white, rounded corners=3pt,
+    text=ink, align=center, font=\ttfamily\fontsize{7.2}{9}\selectfont,
+    inner sep=4pt, minimum height=0.78cm
+  },
+  stage/.style={
+    draw=blue, line width=0.7pt, fill=white, rounded corners=3pt,
+    text=ink, align=center, font=\sffamily\bfseries\fontsize{7.5}{9.2}\selectfont,
+    inner sep=4pt, minimum height=0.78cm
+  },
+  patch/.style={stage, draw=gold, fill=goldfill},
+  cache/.style={stage, draw=blue, fill=bluefill},
+  dispatch/.style={stage, draw=teal, fill=tealfill},
+  block/.style={
+    draw=blue, line width=0.65pt, fill=bluefill, rounded corners=2.5pt,
+    text=ink, align=center, font=\sffamily\bfseries\fontsize{7.2}{8.5}\selectfont,
+    minimum width=1.15cm, minimum height=0.62cm, inner sep=2pt
+  },
+  cacheblock/.style={block, draw=teal, fill=tealfill},
+  pill/.style={
+    draw=teal, line width=0.5pt, fill=white, rounded corners=2pt,
+    text=teal, align=center, font=\ttfamily\fontsize{5.7}{6.5}\selectfont,
+    minimum width=1.02cm, minimum height=0.38cm, inner sep=1pt
+  },
+  phasetag/.style={
+    rounded corners=2pt, minimum height=0.34cm, inner sep=2pt,
+    font=\sffamily\bfseries\fontsize{6.3}{7.2}\selectfont, text=ink, align=center
+  },
+  note/.style={
+    rounded corners=3pt, align=center, inner sep=4pt,
+    font=\sffamily\fontsize{6.8}{8.3}\selectfont, text=ink
+  },
+  footer/.style={font=\sffamily\fontsize{6.8}{8.1}\selectfont, text=muted, align=center},
+  flow/.style={-{Stealth[length=2.1mm,width=1.6mm]}, line width=0.75pt, draw=muted},
+  flowgold/.style={flow, draw=gold},
+  flowteal/.style={flow, draw=teal}
+]
+
+  \path[use as bounding box] (-0.05,0.20) rectangle (23.10,9.35);
+  \fill[white, rounded corners=0.16cm] (0,0.30) rectangle (23.00,9.25);
+
+  \node[title, anchor=west] at (0.35,8.82) {V1 Stack Collapse vs. V2 Per-Block Dispatch};
+
+  % V1 panel.
+  \fill[panel, rounded corners=0.14cm] (0.25,0.55) rectangle (11.15,8.38);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (0.25,0.55) rectangle (11.15,8.38);
+  \node[paneltitle] at (0.52,8.05) {V1 / stack-level cache};
+  \node[badge] at (10.86,8.05) {REWRITES THE MODEL};
+
+  \node[codebox, text width=2.05cm] (v1forward) at (1.52,6.92) {\texttt{transformer}\\\texttt{.forward}};
+  \node[patch, text width=2.25cm] (v1functor) at (4.58,6.92) {PatchFunctor\\rewrites loop};
+  \node[cache, text width=2.75cm] (v1wrapper) at (8.44,6.92) {CachedBlocks\\wrapper};
+
+  \draw[flow] (v1forward) -- (v1functor);
+  \draw[flowgold] (v1functor) -- (v1wrapper);
+
+  \node[
+    draw=blue, line width=0.7pt, rounded corners=4pt, fill=white,
+    minimum width=9.95cm, minimum height=2.95cm
+  ] (v1box) at (5.70,4.02) {};
+  \node[font=\sffamily\bfseries\fontsize{7.4}{8.7}\selectfont, text=blue, anchor=west]
+    at (0.93,5.22) {one collapsed Python call owns the full loop};
+  \draw[flow] (v1wrapper.south) -- (v1wrapper.south |- v1box.north);
+
+  \foreach \i/\x/\style in {
+    0/1.62/block,1/3.25/block,2/4.88/cacheblock,
+    3/6.51/cacheblock,4/8.14/block,5/9.77/block} {
+    \node[\style] (v1b\i) at (\x,4.42) {B\i};
+  }
+  \fill[bluefill, rounded corners=2pt] (1.03,3.14) rectangle (3.84,3.53);
+  \node[phasetag] at (2.435,3.335) {Fn compute};
+  \fill[tealfill, rounded corners=2pt] (4.29,3.14) rectangle (7.10,3.53);
+  \node[phasetag] at (5.695,3.335) {Mn skipped as a group};
+  \fill[bluefill, rounded corners=2pt] (7.55,3.14) rectangle (10.36,3.53);
+  \node[phasetag] at (8.955,3.335) {Bn compute};
+
+  \node[note, draw=gold, fill=goldfill, line width=0.55pt, text width=9.45cm]
+    at (5.70,1.92) {\textbf{Loop semantics move into the patch.} Per-index arguments, KV lookup, conditional branches and block-side effects must be absorbed by the functor or cached wrapper.};
+  \node[footer] at (5.70,0.88) {Block signatures and \texttt{transformer.forward} are rewritten before caching.};
+
+  % V2 panel.
+  \fill[panelwarm, rounded corners=0.14cm] (11.55,0.55) rectangle (22.75,8.38);
+  \draw[rule, line width=0.55pt, rounded corners=0.14cm] (11.55,0.55) rectangle (22.75,8.38);
+  \node[paneltitle] at (11.82,8.05) {V2 / per-block dispatch};
+  \node[badge, text=teal] at (22.45,8.05) {PRESERVES THE STOCK MODEL};
+
+  \node[codebox, text width=2.05cm] (v2forward) at (13.02,6.92) {\texttt{transformer}\\\texttt{.forward}};
+  \node[stage, draw=blue, fill=white, text width=2.15cm] (v2loop) at (15.96,6.92) {stock for-loop\\per-index calls};
+  \node[dispatch, text width=2.55cm] (v2dispatch) at (19.43,6.92) {block dispatcher\\decide or replay};
+
+  \draw[flow] (v2forward) -- (v2loop);
+  \draw[flowteal] (v2loop) -- (v2dispatch);
+
+  \node[
+    draw=teal, line width=0.7pt, rounded corners=4pt, fill=white,
+    minimum width=10.15cm, minimum height=2.95cm
+  ] (v2box) at (17.15,4.02) {};
+  \node[font=\sffamily\bfseries\fontsize{7.4}{8.7}\selectfont, text=teal, anchor=west]
+    at (12.28,5.22) {same stock \texttt{ModuleList} and loop order};
+  \draw[flowteal] (v2dispatch.south) -- (v2dispatch.south |- v2box.north);
+
+  \foreach \i/\x/\style in {
+    0/12.86/block,1/14.49/block,2/16.12/cacheblock,
+    3/17.75/cacheblock,4/19.38/block,5/21.01/block} {
+    \node[\style] (v2b\i) at (\x,4.55) {B\i};
+    \node[pill] (v2p\i) at (\x,3.81) {dispatch};
+  }
+  \fill[bluefill, rounded corners=2pt] (12.27,3.14) rectangle (15.08,3.53);
+  \node[phasetag] at (13.675,3.335) {Fn compute};
+  \fill[tealfill, rounded corners=2pt] (15.53,3.14) rectangle (18.34,3.53);
+  \node[phasetag] at (16.935,3.335) {Mn replay, no kernels};
+  \fill[bluefill, rounded corners=2pt] (18.79,3.14) rectangle (21.60,3.53);
+  \node[phasetag] at (20.195,3.335) {Bn compute};
+
+  \node[note, draw=teal, fill=tealfill, line width=0.55pt, text width=9.65cm]
+    at (17.15,1.92) {\textbf{The loop remains the source of truth.} Per-index KV, conditional branches and module layout stay in stock code; \texttt{V2Contract} declares only stream names, output order and special-pass safety.};
+  \node[footer] at (17.15,0.88) {No PatchFunctor, no loop rewrite and no silent fallback from v2 to v1.};
+
+\end{tikzpicture}
+\end{document}

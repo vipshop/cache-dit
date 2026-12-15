@@ -30,6 +30,7 @@ Cache-DiT is compatible with compilation, CPU Offloading, and quantization, full
 - [🧩Built-in Pipelines](./PIPELINES.md)
 - [🚀Quick Examples](../EXAMPLES.md)
 - [🛠️Unified Cache APIs](./CACHE_API.md)
+- [🧱Per-block Cache V2](./CACHE_API_V2.md)
 - [🏗️DBCache Design](./DBCACHE_DESIGN.md)
 - [🔄Context Parallelism](./CONTEXT_PARALLEL.md)
 - [⚡️Tensor Parallelism](./TENSOR_PARALLEL.md)
