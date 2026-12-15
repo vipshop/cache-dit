@@ -5,6 +5,7 @@ imports) and unquantized BF16 ``RowwiseParallel`` ``nn.Linear`` layers, sharing 
 PCIe IPC workspace across all eligible layers on the same TP process group.
 """
 
+import sys
 import types
 import weakref
 from collections.abc import Callable, Iterator, Sequence
@@ -30,6 +31,8 @@ from ..quantization.shard import (
   spec_from_dtensor,
 )
 from ..utils import iter_transformer_modules
+from .config import validate_tp_compatibility
+from .parallel.hooks import unwrap_module
 
 __all__ = [
   "enable_tp_overlap",
@@ -42,9 +45,45 @@ _DTENSOR_HOOK_MODULE = "torch.distributed.tensor._api"
 
 @dataclass(frozen=True)
 class _OverlapEntry:
-  spec: tuple[int, int, str]
+  spec: tuple[int, int, str, str]
   is_active: bool
   bind: Callable[[int | dict[int, int]], Callable[[], None]]
+
+
+# TODO(tp-sp): Zero-import probes for DTensor-free native TensorParallelLinear and QW8A8Linear.
+def _tp_layer_classes():
+  mod = sys.modules.get("cache_dit.distributed.tp.layers")
+  if mod is None:
+    return None
+  return mod.TensorParallelLinear, mod.ColumnParallelLinear, mod.RowParallelLinear
+
+
+def _native_fp8_overlap_spec(
+  inner: torch.nn.Module,
+  collective: str,
+) -> tuple[int, int, str, str] | None:
+  fp8_mod = sys.modules.get("cache_dit.quantization.fp8.linear")
+  if fp8_mod is None or not isinstance(inner, fp8_mod.QW8A8Linear):
+    return None
+  # TODO(tp-sp): per_tensor FP8 only supports AllReduce overlap, not TP-SP RS/AG overlap.
+  if not inner.qweight.is_cuda or (inner.mode == "per_tensor" and collective != "all_reduce"):
+    return None
+  return (inner.quantized_out_features, inner.quantized_in_features, inner.mode, collective)
+
+
+def _layer_collective(layer: torch.nn.Module, col_cls: type, row_cls: type) -> str | None:
+  if layer.runtime.tp_size <= 1:
+    return None
+  if isinstance(layer, row_cls) and layer.layout.output_layout == "replicate":
+    return "all_reduce"
+  # TODO(tp-sp): TP-SP ReduceScatter/AllGather overlap currently supports tp_size == 2 only.
+  if (isinstance(layer, row_cls) and layer.layout.output_layout == "shard_seq"
+      and layer.runtime.tp_size == 2):
+    return "reduce_scatter"
+  if (isinstance(layer, col_cls) and layer.runtime.tp_size == 2
+      and layer.layout.input_layout == "shard_seq" and layer.layout.output_layout == "shard_last"):
+    return "all_gather"
+  return None
 
 
 def _tp_hook_partial(hook: object) -> partial | None:
@@ -137,13 +176,41 @@ def _bind_bf16_linear(
   return _detach
 
 
-def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _OverlapEntry] | None:
+def _entry_for_layer(
+  layer: torch.nn.Module,
+  tp_classes: tuple[type, type, type] | None = None,
+) -> tuple[dist.ProcessGroup, _OverlapEntry] | None:
+  # TODO(tp-sp): Native zero-DTensor TensorParallelLinear overlap discovery (QW8A8Linear + BF16
+  # only; SVDQ/FP4/TorchAO layers on TensorParallelLinear are not yet supported for overlap).
+  if tp_classes is not None and isinstance(layer, tp_classes[0]):
+    collective = _layer_collective(layer, tp_classes[1], tp_classes[2])
+    if collective is None:
+      return None
+    inner = layer.linear
+    ov_spec = _native_fp8_overlap_spec(inner, collective)
+    if ov_spec is not None:
+      return layer.runtime.tp_group, _OverlapEntry(
+        spec=ov_spec,
+        is_active=layer.is_overlap_active(),
+        bind=layer.bind_overlap_comm,
+      )
+    if (isinstance(inner, torch.nn.Linear) and inner.weight.is_cuda
+        and inner.weight.dtype == torch.bfloat16 and type(inner.weight.data) is torch.Tensor
+        and inner.weight.shape[0] % 8 == 0
+        and (collective != "all_gather" or inner.weight.shape[1] % 8 == 0)):
+      return layer.runtime.tp_group, _OverlapEntry(
+        spec=(inner.weight.shape[0], inner.weight.shape[1], "bf16", collective),
+        is_active=layer.is_overlap_active(),
+        bind=layer.bind_overlap_comm,
+      )
+    return None
+
   if isinstance(layer, TpShardLinearMixin):
     ov_spec = layer.tp_overlap_spec()
     if ov_spec is None:
       return None
     return layer._cache_dit_tp_spec.group, _OverlapEntry(
-      spec=ov_spec,
+      spec=(*ov_spec, "all_reduce"),
       is_active=layer.is_tp_overlap_active(),
       bind=layer.bind_tp_overlap,
     )
@@ -161,7 +228,7 @@ def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _Overla
     return None
   lin_spec = spec_from_dtensor(weight, layer.in_features, layer.out_features)
   return lin_spec.group, _OverlapEntry(
-    spec=(local_w.shape[0], local_w.shape[1], "bf16"),
+    spec=(local_w.shape[0], local_w.shape[1], "bf16", "all_reduce"),
     is_active=hasattr(layer, "_cache_dit_bf16_plan"),
     bind=partial(_bind_bf16_linear, layer, lin_spec),
   )
@@ -169,14 +236,19 @@ def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _Overla
 
 def _collect_entries(
   modules: Sequence[torch.nn.Module], ) -> dict[dist.ProcessGroup, list[_OverlapEntry]]:
+  tp_classes = _tp_layer_classes()
   seen: set[int] = set()
   groups: dict[dist.ProcessGroup, list[_OverlapEntry]] = {}
   for root in modules:
+    if getattr(root, "_svdq_pending_quantization", False):
+      validate_tp_compatibility(tp_overlap=True, svdq_few_shot=True)
     for layer in root.modules():
       if id(layer) in seen:
         continue
       seen.add(id(layer))
-      matched = _entry_for_layer(layer)
+      if tp_classes is not None and isinstance(layer, tp_classes[0]):
+        seen.add(id(layer.linear))
+      matched = _entry_for_layer(layer, tp_classes)
       if matched is not None:
         groups.setdefault(matched[0], []).append(matched[1])
   return groups
@@ -223,8 +295,9 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[Fp8Overla
 
   groups = _collect_entries(transformers)
   if not groups:
-    raise ValueError("tp_overlap requires TP rowwise native FP8 (QW8A8ShardLinear), SVDQ W8A8 "
-                     "(SVDQW8A8ShardLinear), or BF16 RowwiseParallel layers, but none were found.")
+    raise ValueError(
+      "tp_overlap requires TP native FP8 (QW8A8ShardLinear / TensorParallelLinear), SVDQ W8A8 "
+      "(SVDQW8A8ShardLinear), or BF16 rowwise/TP-SP layers, but none were found.")
   if any(entry.is_active for entries in groups.values() for entry in entries):
     raise RuntimeError("TP overlap is already active on one or more rowwise layers.")
 
@@ -262,10 +335,12 @@ def release_tp_overlap(pipe_or_module: object) -> None:
   ]
   sessions: dict[int, Fp8OverlapSession] = {}
   for module in modules:
-    attached = getattr(module, "_cache_dit_tp_overlap_sessions", None)
+    owner = (module
+             if "_cache_dit_tp_overlap_sessions" in module.__dict__ else unwrap_module(module))
+    attached = owner.__dict__.get("_cache_dit_tp_overlap_sessions")
     if not attached:
       continue
-    delattr(module, "_cache_dit_tp_overlap_sessions")
+    delattr(owner, "_cache_dit_tp_overlap_sessions")
     for session in attached:
       sessions[id(session)] = session
   for session in sessions.values():
@@ -273,7 +348,9 @@ def release_tp_overlap(pipe_or_module: object) -> None:
       owner = owner_ref()
       if owner is None:
         continue
-      attached = getattr(owner, "_cache_dit_tp_overlap_sessions", None)
+      owner = (owner
+               if "_cache_dit_tp_overlap_sessions" in owner.__dict__ else unwrap_module(owner))
+      attached = owner.__dict__.get("_cache_dit_tp_overlap_sessions")
       if not attached:
         continue
       remaining = [item for item in attached if item is not session]
@@ -294,7 +371,8 @@ def tp_overlap_context(
 
   Every rank enters before compilation/capture and exits after its last graph replay. Unprepared
   row counts fall back to the layer's normal whole-GEMM + NCCL path. Supports TP-sharded native
-  FP8, SVDQ W8A8, and BF16 ``RowwiseParallel`` layers.
+  FP8, SVDQ W8A8 (AllReduce), and BF16 layers; ``reduce_scatter`` / ``all_gather`` plans assume
+  ``batch_size=1``.
 
   :param model: TP-sharded module containing eligible rowwise layers.
   :param group: Optional TP process group; inferred from the model's rowwise layers when omitted.
@@ -321,11 +399,14 @@ def tp_overlap_context(
   if any(entry.is_active for entry in entries):
     raise RuntimeError("Nested tp_overlap_context on the same layers is not supported.")
 
+  # TODO(tp-sp): Static tp_overlap_context RS/AG plans assume batch_size=1; SVDQ W8A8 only supports
+  # AllReduce overlap.
   entry_rows = [(entry,
                  tuple(
-                   dict.fromkeys((m + 127) // 128 * 128 if entry.spec[2] == "svdq_w8a8" else m
-                                 for m in rows))) for entry in entries]
-  requests = [((m, entry.spec[0], entry.spec[1]), entry.spec[2], None)
+                   dict.fromkeys(
+                     (m + 127) // 128 * 128 if entry.spec[2:] == ("svdq_w8a8", "all_reduce") else m
+                     for m in rows))) for entry in entries]
+  requests = [((m, entry.spec[0], entry.spec[1]), entry.spec[2], None, entry.spec[3])
               for entry, planned_rows in entry_rows for m in planned_rows]
   with fp8_overlap_plans(active_group, requests) as keys:
     detaches: list[Callable[[], None]] = []
