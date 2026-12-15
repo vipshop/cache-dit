@@ -18,7 +18,7 @@ user-invocable: true
 4. **默认路径单独验收**：无新增 flag 的 CLI/API/YAML、运行时类型、状态生命周期和数值行为都要检查。PSNR/SSIM 不能替代后端类型、placement、实际 kernel、量化层数或 cache 命中证据。
 5. **验证按风险分级**：docs-only 不跑 GPU；纯 CPU 改动不强求真实模型；distributed/quantization/kernel/e2e 改动必须做相应 GPU 数值验证。skip 不算 pass，环境失败不算代码回归。
 6. **GPU 由调用方授权**：只使用 `CUDA_VISIBLE_DEVICES` 显式给出的卡，不自行选择、扩大或改用其他卡。目标卡存在其他计算进程时等待空闲，不 kill、不抢占；开跑前记录 `nvidia-smi` 与 `CUDA_VISIBLE_DEVICES`。卡位为空时按“没有可用 GPU”处理并写进 `Not covered`；无人值守场景不得提问，交互场景可以问用户要卡位。
-7. **最后必须发布 GitHub review**：明确回归用 `REQUEST_CHANGES`；覆盖不足或待作者答复用 `COMMENT`；结论是通过时仍发 `COMMENT`，正文首行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`。**不发布 `APPROVE` event**：批准由 maintainer 本人决定。公开 review 一律英文；交互场景给用户的总结用中文，无人值守场景把摘要写进 `$WORK/agent-summary.md`。self-authored PR 与 CI token 的 event 限制按 `references/review-publish.md` 处理，不得声称 event 已成功。
+7. **最后必须发布 GitHub review**：明确回归用 `REQUEST_CHANGES`；覆盖不足或待作者答复用 `COMMENT`；结论是通过时仍发 `COMMENT`，正文第一行固定为 `🤖[cache-dit-bot]:`，通过结论在 header 后的第一条内容行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`。**不发布 `APPROVE` event**：批准由 maintainer 本人决定。公开 review 一律英文；交互场景给用户的总结用中文，无人值守场景把摘要写进 `$WORK/agent-summary.md`。self-authored PR 与 CI token 的 event 限制按 `references/review-publish.md` 处理，不得声称 event 已成功。
 8. **临时 env 发布后清理**：只删除本次创建且通过名称护栏的临时 env；可选择常驻 env 复用。工作目录、日志、review body 和生成资产默认保留，是否删除由调用方决定；无人值守流程把清理放进任务收尾步骤。
 
 ## ROUTE FIRST
