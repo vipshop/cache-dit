@@ -35,9 +35,9 @@ Findings 与 `Code-Review` agent 使用同一套优先级，按 🔴 → 🟡 �
 | `🟢 Suggestion` | 可选改进，不阻塞 |
 
 ```markdown
-🤖[cache-dit-bot]:
+🤖[cache-dit-bot]: Thanks for your contribution! Here are the review comments for this PR.
 
-Thanks for the work on this PR. I reviewed <head SHA> and ran targeted local validation.
+I reviewed <head SHA> and ran targeted local validation.
 
 ## Findings
 
@@ -82,7 +82,7 @@ Please <minimal requested change> and add <specific regression test>.
 - `Priority` 只能取 `🔴 Severe`、`🟡 Medium`、`🟢 Suggestion`；`Location` 必须写出 `path:line` 或 `path:start-end`，并附指向被审 head 的永久链接，只给文件名或只给链接都不算。
 - 每个 🔴/🟡 finding 在表后用 `### <n>. <Priority> — <title>` 展开触发条件、actual/expected、用户影响、证据和最小修改要求，编号与优先级必须和表格对应。
 - 不要只给本地临时路径；若问题已在讨论中解释，更新 finding，不重复堆叠同一根因。
-- 所有 review 正文第一行固定为 `🤖[cache-dit-bot]:`，空一行后再写正文；通过结论时在 header 后的第一条内容行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`（放在 `Thanks...` 之前）。
+- 所有 review 正文第一行固定为 `🤖[cache-dit-bot]: Thanks for your contribution! Here are the review comments for this PR.`（感谢贡献并说明以下是本次 review 意见），空一行后再写正文；通过结论时在 header 行后的第一条内容行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`。
 
 ## 4. 提交到 PR
 
@@ -92,7 +92,7 @@ gh pr review <N> --repo "${CACHE_DIT_REPO:-vipshop/cache-dit}" --request-changes
 gh pr review <N> --repo "${CACHE_DIT_REPO:-vipshop/cache-dit}" --comment --body-file "$WORK/review.md"
 ```
 
-不要用 `--approve`：批准 event 由 maintainer 本人决定，无人值守流程不发布 `APPROVE`。结论是通过时发 `COMMENT`，header（`🤖[cache-dit-bot]:`）后的第一条内容行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`。
+不要用 `--approve`：批准 event 由 maintainer 本人决定，无人值守流程不发布 `APPROVE`。结论是通过时发 `COMMENT`，header 行后的第一条内容行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`。
 
 保存工具返回的 review URL。不要只运行 `gh pr comment`，因为那不是带 verdict 的 pull request review。
 
@@ -102,8 +102,8 @@ GitHub 不允许作者对自己的 PR 提交 `APPROVE` 或 `REQUEST_CHANGES`，�
 
 | 实际结论 | 发布方式 |
 |---|---|
-| 通过 | 用 `--comment`，header（`🤖[cache-dit-bot]:`）后的第一条内容行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval` |
-| 明确回归 | 用 `--request-changes`；若被拒绝则用 `--comment`，header（`🤖[cache-dit-bot]:`）后的第一条内容行写 `Verdict: REQUEST CHANGES — blocking (event not available)`，并完整列出 blocking findings |
+| 通过 | 用 `--comment`，header 行后的第一条内容行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval` |
+| 明确回归 | 用 `--request-changes`；若被拒绝则用 `--comment`，header 行后的第一条内容行写 `Verdict: REQUEST CHANGES — blocking (event not available)`，并完整列出 blocking findings |
 | 非阻塞/待答复 | 正常 `--comment` |
 
 中文报告必须说明 event 降级及原因。批准 event 一律由 maintainer 本人发布，不要伪造第二个账号或重复尝试 422。
@@ -112,7 +112,7 @@ GitHub 不允许作者对自己的 PR 提交 `APPROVE` 或 `REQUEST_CHANGES`，�
 
 `github-actions[bot]` 的 `APPROVE` 还受仓库设置 `Allow GitHub Actions to create and approve pull requests` 控制，且即使放开也不代表人工审批。因此无人值守流程**不发布 `APPROVE`**：
 
-- 通过结论用 `--comment`，header（`🤖[cache-dit-bot]:`）后的第一条内容行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`；
+- 通过结论用 `--comment`，header 行后的第一条内容行写 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`；
 - `APPROVE` event 由 maintainer 在看到 review 后自行发布，收尾报告里说明这一点，不得声称 bot 已批准。
 
 `REQUEST_CHANGES` 由 bot 发出后作者无法自行 dismiss，会长期卡住 merge gate；只有确实存在阻塞项时才用，非阻塞结论一律 `COMMENT`。
