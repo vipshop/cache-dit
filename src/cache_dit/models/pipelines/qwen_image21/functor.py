@@ -15,7 +15,7 @@ write layer 0's KV cache and collapsing the image to noise.
 import torch
 from diffusers import QwenImage21Transformer2DModel
 
-from ....caching.patch_functors.functor_qwen_image_21 import QwenImage21PatchFunctor
+from ....caching.v1.lowering import QwenImage21PatchFunctor
 from ....logger import init_logger
 from .block import install_fused_modules
 

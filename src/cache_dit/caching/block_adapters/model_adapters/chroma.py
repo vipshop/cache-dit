@@ -8,7 +8,7 @@ from .common import _relaxed_assert
 @BlockAdapterRegister.register("Chroma")
 def chroma_adapter(pipe, **kwargs) -> BlockAdapter:
   from diffusers import ChromaTransformer2DModel
-  from ...patch_functors import ChromaPatchFunctor
+  from ...v1.lowering import ChromaPatchFunctor
 
   _relaxed_assert(pipe.transformer, ChromaTransformer2DModel)
   return BlockAdapter(

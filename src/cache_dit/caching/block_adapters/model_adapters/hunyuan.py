@@ -57,7 +57,7 @@ def hunyuanvideo_adapter(pipe, **kwargs) -> BlockAdapter:
 @BlockAdapterRegister.register("HunyuanDiT")
 def hunyuandit_adapter(pipe, **kwargs) -> BlockAdapter:
   from diffusers import HunyuanDiT2DModel, HunyuanDiT2DControlNetModel
-  from ...patch_functors import HunyuanDiTPatchFunctor
+  from ...v1.lowering import HunyuanDiTPatchFunctor
 
   _relaxed_assert(
     pipe.transformer,
@@ -80,7 +80,7 @@ def hunyuandit_adapter(pipe, **kwargs) -> BlockAdapter:
 @BlockAdapterRegister.register("HunyuanDiTPAG")
 def hunyuanditpag_adapter(pipe, **kwargs) -> BlockAdapter:
   from diffusers import HunyuanDiT2DModel
-  from ...patch_functors import HunyuanDiTPatchFunctor
+  from ...v1.lowering import HunyuanDiTPatchFunctor
 
   _relaxed_assert(pipe.transformer, HunyuanDiT2DModel)
   return BlockAdapter(

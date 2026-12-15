@@ -1,50 +1,59 @@
-import importlib
-from .functor_base import PatchFunctor
+"""Deprecated compatibility facade for legacy v1 PatchFunctor classes.
+
+New code must use ``cache_dit.normalization`` or ``cache_dit.caching.v1.lowering``.
+This module will be removed after cache-dit v2.0.0.
+"""
+
+import warnings
+
 from ...logger import init_logger
+from ..v1.lowering import ImportErrorPatchFunctor
 
 logger = init_logger(__name__)
 
+_DEPRECATION_MESSAGE = (
+  "cache_dit.caching.patch_functors is deprecated and will be removed after cache-dit v2.0.0. "
+  "Use cache_dit.normalization for shared normalization passes or "
+  "cache_dit.caching.v1.lowering for v1 stack-collapse lowering.")
 
-class ImportErrorPatchFunctor(PatchFunctor):
+_EXPORTS = {
+  "PatchFunctor",
+  "DiTPatchFunctor",
+  "FluxPatchFunctor",
+  "ChromaPatchFunctor",
+  "Cosmos3OmniPatchFunctor",
+  "HiDreamPatchFunctor",
+  "HunyuanDiTPatchFunctor",
+  "QwenImageControlNetPatchFunctor",
+  "QwenImage21PatchFunctor",
+  "WanVACEPatchFunctor",
+  "WanAnimate2PatchFunctor",
+  "LTX2PatchFunctor",
+  "BriaFiboPatchFunctor",
+  "BriaFibo2PatchFunctor",
+  "MotifVideoPatchFunctor",
+  "ZImageControlNetPatchFunctor",
+  "GlmImagePatchFunctor",
+  "ErnieImagePatchFunctor",
+  "SanaWMRefinerPatchFunctor",
+}
 
-  def _apply(
-    self,
-    transformer,
-    **kwargs,
-  ):
-    raise ImportError("This PatchFunctor requires latest diffusers to be installed. "
-                      "Please install diffusers from source.")
 
-
-def _safe_import(module_name: str, class_name: str) -> type[PatchFunctor]:
-  try:
-    # e.g., module_name = ".functor_dit", class_name = "DiTPatchFunctor"
-    package = __package__ if __package__ is not None else ""
-    module = importlib.import_module(module_name, package=package)
-    target_class = getattr(module, class_name)
-    return target_class
-  except (ImportError, AttributeError) as e:
-    logger.debug(f"Warning: Failed to import {class_name} from {module_name}: {e}")
+def __getattr__(name: str):
+  if name == "ImportErrorPatchFunctor":
     return ImportErrorPatchFunctor
+  if name not in _EXPORTS:
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+  warnings.warn(_DEPRECATION_MESSAGE, DeprecationWarning, stacklevel=3)
+  from ..v1 import lowering as _lowering
+
+  value = getattr(_lowering, name)
+  globals()[name] = value
+  return value
 
 
-DiTPatchFunctor = _safe_import(".functor_dit", "DiTPatchFunctor")
-FluxPatchFunctor = _safe_import(".functor_flux", "FluxPatchFunctor")
-ChromaPatchFunctor = _safe_import(".functor_chroma", "ChromaPatchFunctor")
-Cosmos3OmniPatchFunctor = _safe_import(".functor_cosmos3", "Cosmos3OmniPatchFunctor")
-HiDreamPatchFunctor = _safe_import(".functor_hidream", "HiDreamPatchFunctor")
-HunyuanDiTPatchFunctor = _safe_import(".functor_hunyuan_dit", "HunyuanDiTPatchFunctor")
-QwenImageControlNetPatchFunctor = _safe_import(".functor_qwen_image_controlnet",
-                                               "QwenImageControlNetPatchFunctor")
-QwenImage21PatchFunctor = _safe_import(".functor_qwen_image_21", "QwenImage21PatchFunctor")
-WanVACEPatchFunctor = _safe_import(".functor_wan_vace", "WanVACEPatchFunctor")
-WanAnimate2PatchFunctor = _safe_import(".functor_wan_animate_2", "WanAnimate2PatchFunctor")
-LTX2PatchFunctor = _safe_import(".functor_ltx2", "LTX2PatchFunctor")
-BriaFiboPatchFunctor = _safe_import(".functor_bria_fibo", "BriaFiboPatchFunctor")
-BriaFibo2PatchFunctor = _safe_import(".functor_bria_fibo2", "BriaFibo2PatchFunctor")
-MotifVideoPatchFunctor = _safe_import(".functor_motif_video", "MotifVideoPatchFunctor")
-ZImageControlNetPatchFunctor = _safe_import(".functor_zimage_controlnet",
-                                            "ZImageControlNetPatchFunctor")
-GlmImagePatchFunctor = _safe_import(".functor_glm_image", "GlmImagePatchFunctor")
-ErnieImagePatchFunctor = _safe_import(".functor_ernie_image", "ErnieImagePatchFunctor")
-SanaWMRefinerPatchFunctor = _safe_import(".functor_sana_wm_refiner", "SanaWMRefinerPatchFunctor")
+def __dir__():
+  return sorted(__all__)
+
+
+__all__ = list(_EXPORTS)

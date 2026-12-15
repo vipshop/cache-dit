@@ -242,13 +242,13 @@ For any PATTERN not in <span style="color:#c77dff;">{0...5}</span>, we introduce
 
 ![](https://github.com/vipshop/cache-dit/raw/main/assets/patch-functor.png)
 
-Some Patch functors have already been provided in cache-dit: [📚HiDreamPatchFunctor](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/patch_functors/functor_hidream.py), [📚ChromaPatchFunctor](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/patch_functors/functor_chroma.py), etc. After implementing Patch Functor, users need to set the `patch_functor` property of **<span style="color:#c77dff;">BlockAdapter</span>**.
+Some model normalization passes have already been provided in cache-dit: [📚HiDreamCacheNormalizer](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/normalization/passes/hidream.py), [📚ChromaCacheNormalizer](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/normalization/passes/chroma.py), etc. Legacy PatchFunctor wrappers remain available through `cache_dit.caching.v1.lowering`.
 
 ```python
 @BlockAdapterRegister.register("HiDream")
 def hidream_adapter(pipe, **kwargs) -> BlockAdapter:
   from diffusers import HiDreamImageTransformer2DModel
-  from cache_dit.caching.patch_functors import HiDreamPatchFunctor
+  from cache_dit.caching.v1.lowering import HiDreamPatchFunctor
 
   assert isinstance(pipe.transformer, HiDreamImageTransformer2DModel)
   return BlockAdapter(

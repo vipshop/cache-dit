@@ -37,7 +37,7 @@ from ...distributed.parallel import (
   _ContextParallelOutput,
 )
 from ...attention import _dispatch_attention_fn
-from ...caching.patch_functors import MotifVideoPatchFunctor
+from ...caching.v1.lowering import MotifVideoPatchFunctor
 from ..config import ParallelismConfig
 from ..utils import shard_div_attr
 from .register import (

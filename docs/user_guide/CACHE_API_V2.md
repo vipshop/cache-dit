@@ -26,7 +26,9 @@ V2 does not silently fall back to v1. If an operation cannot be represented safe
 
 ## Runtime Architecture
 
-V2 is assembled through `CachedAdapter.cachify` and uses one `BlockCacheInstaller` per transformer plus one `BlockCoordinator` per logical block stack.
+V2 is assembled through `CachedAdapter.cachify` and uses one `BlockDispatchInstaller`
+(alias `BlockCacheInstaller`) per transformer plus one `BlockCoordinator` per logical block
+stack.
 
 ![Cache V2 runtime architecture](../assets/cache_v2_runtime_architecture.png)
 
@@ -34,7 +36,7 @@ V2 is assembled through `CachedAdapter.cachify` and uses one `BlockCacheInstalle
 
 1. `CachedAdapter.cachify` resolves the effective mode from an explicit request, an already installed mode, or the default v1. Mixed explicit modes are rejected before any model rewrite.
 2. For `mode="v2"`, the adapter metadata and `V2Contract` are passed to `install_block_cache`. No `PatchFunctor` is called.
-3. `BlockCacheInstaller` registers transformer pre/post hooks and creates one `BlockCoordinator` per block stack. Installation is pending until the first transformer forward, so it runs after external setup such as parallelism, quantization or compilation.
+3. `BlockDispatchInstaller` registers transformer pre/post hooks and creates one `BlockCoordinator` per block stack. Installation is pending until the first transformer forward, so it runs after external setup such as parallelism, quantization or compilation.
 4. On the first forward, the installer wraps each physical block's `forward` (or `_old_forward` when accelerate offload owns the outer forward). It saves the original callable and signature, preserves `transformer.forward`, and starts the coordinator for that stack.
 5. `disable_cache` calls the installer's `release()` path, restoring only wrappers still owned by the installer and removing its hooks. A v1 `PatchFunctor` rewrite is irreversible and cannot be undone by `disable_cache`.
 
@@ -135,6 +137,32 @@ cache_dit.enable_cache(pipe, mode="v2")
 ```
 
 `mode="block"` is an alias for `"v2"`. The aliases `"v1"` and `"stacks"` select the default stack-collapsed implementation.
+
+### Opt-in normalized model surfaces
+
+Normalized-v2 is an opt-in model preparation layer implemented under `cache_dit.normalization`. It
+uses registered `NormalizationPass` implementations to prepare a cache-friendly model surface before
+block instrumentation is installed. Stock-v2 stays the default (`CACHE_DIT_NORMALIZED_V2=0`).
+
+```python
+# Qwen-Image 2.1: normalized-v2 surface (add `--parallel-config 'ulysses=2'` for two-GPU CP)
+CACHE_DIT_NORMALIZED_V2=1 cache-dit-generate qwen_image_21 \
+  --cache-config 'DBCache,mode=v2,rdt=0.12,ws=1'
+```
+
+Registered passes are declared by `BlockAdapter.v2_normalization` together with a
+`NormalizedModelContract` on `V2Contract.normalized_surface`. Model implementations live in
+`cache_dit.normalization.passes.<model_name>.py`; each pass declares `PassCapabilities.uses`
+(`cache`, `cp`, or both). The installer captures the final forward signature at the first
+forward and validates the `NormalizationRecord` before wrapping blocks. Normalization passes must
+finish before cache-v2 instrumentation; normalization after instrumentation is rejected.
+
+The old `cache_dit.caching.patch_functors` package is a deprecated compatibility facade scheduled
+for removal **after cache-dit v2.0.0**. New integrations should use `cache_dit.normalization` for
+shared model normalization passes or `cache_dit.caching.v1.lowering` for v1-only stack-collapse
+lowering. Legacy `patch_functors` imports emit `DeprecationWarning`, and using a custom
+non-cache-dit functor via `BlockAdapter.patch_functor` warns during v1 setup; built-in v1 adapters
+forward without warning.
 
 ### Re-enable and mode switching
 

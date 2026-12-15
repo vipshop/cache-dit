@@ -53,7 +53,7 @@ def hidream_adapter(pipe, **kwargs) -> BlockAdapter:
   # https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_hidream_image.py#L893
   # https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_hidream_image.py#L927
   from diffusers import HiDreamImageTransformer2DModel
-  from ...patch_functors import HiDreamPatchFunctor
+  from ...v1.lowering import HiDreamPatchFunctor
 
   _relaxed_assert(pipe.transformer, HiDreamImageTransformer2DModel)
   return BlockAdapter(

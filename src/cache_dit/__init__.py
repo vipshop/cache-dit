@@ -55,6 +55,16 @@ from .caching import ResidualMotionCalibratorConfig
 from .caching import supported_pipelines
 from .caching import get_adapter
 from .caching import BlockAdapterRegister
+
+from .normalization import (
+  ModelNormalizer,
+  NormalizationContext,
+  NormalizationPass,
+  NormalizationRecipe,
+  NormalizedModelContract,
+  PassRef,
+  register_normalization_pass,
+)
 from .distributed import ParallelismBackend
 from .distributed import ParallelismConfig
 from .compile import set_compile_configs

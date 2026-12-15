@@ -2,16 +2,18 @@ import torch
 
 import inspect
 import dataclasses
+import warnings
 from collections.abc import Iterable
 
 from typing import Any, Tuple, List, Optional, Union
 
 from diffusers import DiffusionPipeline, ModelMixin
-from ..patch_functors import PatchFunctor
+from ..v1.lowering import PatchFunctor
 from ..forward_pattern import ForwardPattern
 from ..params_modifier import ParamsModifier
 from ..cache_contexts.cache_config import normalize_cache_mode
 from ..v2.contracts import V2Contract
+from ...normalization.contracts import NormalizationRecipe
 
 from ...logger import init_logger
 from ...utils import resolve_transformer, TRANSFORMER_ATTR_NAMES
@@ -119,6 +121,8 @@ class BlockAdapter:
   # Other Flags
   skip_post_init: bool = False
   v2_contract: V2Contract = V2Contract()
+  v2_normalization: Optional[NormalizationRecipe] = None
+  v2_unsupported_reason: Optional[str] = None
 
   def __post_init__(self):
     if self.skip_post_init:
@@ -247,6 +251,14 @@ class BlockAdapter:
       return
     if self.skip_post_init or self.patch_functor is None:
       return
+    if not type(self.patch_functor).__module__.startswith("cache_dit."):
+      warnings.warn(
+        "BlockAdapter.patch_functor is deprecated and will be removed after cache-dit v2.0.0. "
+        "Use cache_dit.normalization / BlockAdapter.v2_normalization for v2, or "
+        "cache_dit.caching.v1.lowering for v1 lowering.",
+        DeprecationWarning,
+        stacklevel=3,
+      )
     installed = transformers
     if installed is None:
       installed = self.transformer
@@ -520,9 +532,16 @@ class BlockAdapter:
     in_matched = all(name in forward_parameters for name in forward_pattern.In)
     contract = kwargs.get("v2_contract")
     if not in_matched and contract is not None:
-      stock_names = [contract.hidden_name]
-      if not forward_pattern.Forward_H_only and contract.encoder_name is not None:
-        stock_names.append(contract.encoder_name)
+      surface = getattr(contract, "normalized_surface", None)
+      if surface is not None and surface.surface_id != "stock":
+        hidden_name = surface.hidden_name
+        encoder_name = surface.encoder_name
+      else:
+        hidden_name = contract.hidden_name
+        encoder_name = contract.encoder_name
+      stock_names = [hidden_name]
+      if not forward_pattern.Forward_H_only and encoder_name is not None:
+        stock_names.append(encoder_name)
       in_matched = all(name in forward_parameters for name in stock_names)
     out_matched = True
 

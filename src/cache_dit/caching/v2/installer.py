@@ -7,14 +7,16 @@ from typing import Any
 import torch
 
 from ...logger import init_logger
+from ...normalization.guards import validate_normalization_record, validate_surface_compatibility
+from ...normalization.records import InstrumentationRecord
 from .contracts import BlockCall
 from .coordinator import BlockCoordinator
 
 logger = init_logger(__name__)
 
 
-class BlockCacheInstaller:
-  """Own all wrappers and pass hooks for one transformer."""
+class BlockDispatchInstaller:
+  """Own all block wrappers and pass hooks for one transformer (cache v2 instrumentation)."""
 
   def __init__(self, block_adapter, transformer_index: int, contexts_kwargs, context_offset: int):
     self.block_adapter = block_adapter
@@ -24,11 +26,16 @@ class BlockCacheInstaller:
     self.records: list[BlockCall] = []
     self.installed = False
     self.released = False
+    self._instrumentation_record = None
+    self._forward_signature = None
+    self._positional_names: list[str] = []
 
     transformer = self.transformer
     if getattr(transformer, "_is_patched", False):
       raise ValueError("cache v2 requires the stock transformer contract; a PatchFunctor has "
                        "already rewritten this module. Use a fresh model or mode=v1.")
+    validate_surface_compatibility(block_adapter.v2_contract)
+    validate_normalization_record(transformer, block_adapter.v2_contract)
     names = block_adapter.unique_blocks_name[transformer_index]
     for stack_index, (blocks, blocks_name, pattern, context_name) in enumerate(
         zip(block_adapter.blocks[transformer_index], block_adapter.blocks_name[transformer_index],
@@ -48,11 +55,6 @@ class BlockCacheInstaller:
           contract=block_adapter.v2_contract,
         ))
 
-    self._forward_signature = inspect.signature(transformer.forward)
-    self._positional_names = [
-      name for name, parameter in self._forward_signature.parameters.items()
-      if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
-    ]
     self._pre_handle = transformer.register_forward_pre_hook(self._pre_forward, with_kwargs=True)
     self._post_handle = transformer.register_forward_hook(self._post_forward)
 
@@ -67,7 +69,16 @@ class BlockCacheInstaller:
     logger.info(f"Cache V2 pending on {transformer.__class__.__name__}: "
                 f"stacks={block_adapter.blocks_name[transformer_index]}, contexts={names}.")
 
+  def _capture_forward_signature(self) -> None:
+    self._forward_signature = inspect.signature(self.transformer.forward)
+    self._positional_names = [
+      name for name, parameter in self._forward_signature.parameters.items()
+      if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+    ]
+
   def _inputs(self, args, kwargs) -> dict[str, Any]:
+    if self._forward_signature is None:
+      raise RuntimeError("cache v2 inputs requested before instrumentation was finalized.")
     if len(args) > len(self._positional_names):
       raise RuntimeError("cache v2 cannot map positional transformer inputs after an external "
                          "forward wrapper changed the signature; enable cache before offload.")
@@ -99,13 +110,18 @@ class BlockCacheInstaller:
 
   @torch.compiler.disable
   def install(self) -> None:
-    """Wrap the current compute callables after compile/parallel/quantization setup."""
+    """Validate the final normalized surface and wrap current block callables."""
     if self.installed:
       return
+    if self.released:
+      raise RuntimeError("A released cache v2 installer cannot be installed again.")
     try:
       if getattr(self.transformer, "_is_patched", False):
         raise ValueError("cache v2 requires the stock transformer contract; a PatchFunctor was "
                          "applied after cache assembly. Use a fresh model or mode=v1.")
+      validate_surface_compatibility(self.block_adapter.v2_contract)
+      validate_normalization_record(self.transformer, self.block_adapter.v2_contract)
+      self._capture_forward_signature()
       for coordinator in self.coordinators:
         coordinator.validate_parallel()
         if len({id(block) for block in coordinator.blocks}) != len(coordinator.blocks):
@@ -135,6 +151,12 @@ class BlockCacheInstaller:
           record.wrapper = wrapped
           setattr(block, attribute, wrapped)
           self.records.append(record)
+      normalized = getattr(self.block_adapter.v2_contract, "normalized_surface", None)
+      surface_id = normalized.surface_id if normalized is not None else "stock"
+      self._instrumentation_record = InstrumentationRecord(mode="v2",
+                                                           surface_id=surface_id,
+                                                           installer_generation=1)
+      self.transformer._cache_dit_instrumentation = self._instrumentation_record
       self.installed = True
       self.transformer._cache_dit_v2_installed = True
       logger.info(f"Cache V2 active on {self.transformer.__class__.__name__}: "
@@ -148,6 +170,8 @@ class BlockCacheInstaller:
 
   def release(self) -> None:
     """Restore every owned callable and remove this installer's pass hooks."""
+    if self.released:
+      return
     for record in reversed(self.records):
       current = record.block.__dict__.get(record.attribute)
       if current is not record.wrapper:
@@ -161,22 +185,29 @@ class BlockCacheInstaller:
       handle.remove()
     self.installed = False
     self.released = True
+    if (self._instrumentation_record is not None
+        and self.transformer.__dict__.get("_cache_dit_instrumentation")
+        is self._instrumentation_record):
+      del self.transformer._cache_dit_instrumentation
     if self.transformer.__dict__.get("_cache_dit_v2_installer") is self:
       del self.transformer._cache_dit_v2_installer
-    if hasattr(self.transformer, "_cache_dit_v2_installed"):
-      del self.transformer._cache_dit_v2_installed
+      if self.transformer.__dict__.get("_cache_dit_v2_installed"):
+        del self.transformer._cache_dit_v2_installed
 
 
-def install_block_cache(block_adapter, contexts_kwargs) -> list[BlockCacheInstaller]:
-  """Create one pending installer per transformer in a normalized adapter."""
-  installers = []
+BlockCacheInstaller = BlockDispatchInstaller
+
+
+def install_block_cache(block_adapter, contexts_kwargs) -> list[BlockDispatchInstaller]:
+  """Create one pending instrumentation installer per transformer in a normalized adapter."""
+  installers: list[BlockDispatchInstaller] = []
   offset = 0
   try:
     for index, stacks in enumerate(block_adapter.blocks):
       if getattr(block_adapter.transformer[index], "_is_cached", False):
         offset += len(stacks)
         continue
-      installers.append(BlockCacheInstaller(block_adapter, index, contexts_kwargs, offset))
+      installers.append(BlockDispatchInstaller(block_adapter, index, contexts_kwargs, offset))
       offset += len(stacks)
   except BaseException:
     for installer in reversed(installers):

@@ -19,7 +19,7 @@ def ltxvideo_adapter(pipe, **kwargs) -> BlockAdapter:
   cls_name: str = pipe.transformer.__class__.__name__
   try:
     from diffusers import LTX2VideoTransformer3DModel
-    from ...patch_functors import LTX2PatchFunctor
+    from ...v1.lowering import LTX2PatchFunctor
   except ImportError:
     LTX2VideoTransformer3DModel = None  # requires newer diffusers
     LTX2PatchFunctor = None

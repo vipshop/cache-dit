@@ -59,7 +59,7 @@ def flux3_adapter(pipe, **kwargs) -> BlockAdapter:
 @BlockAdapterRegister.register("Flux")
 def flux_adapter(pipe, **kwargs) -> BlockAdapter:
   from diffusers import FluxTransformer2DModel
-  from ...patch_functors import FluxPatchFunctor
+  from ...v1.lowering import FluxPatchFunctor
 
   supported_transformers = (FluxTransformer2DModel, )
   try:

@@ -1307,8 +1307,13 @@ class AutoBlockAdapter(BlockAdapter):
 
     if isinstance(pipe_or_transformer,
                   torch.nn.Module) and not hasattr(pipe_or_transformer, "transformer"):
-      return cls(transformer=pipe_or_transformer, **kwargs)
-    return cls(pipe=pipe_or_transformer, **kwargs)
+      reason = getattr(pipe_or_transformer, "_cache_dit_v2_unsupported_reason", None)
+      return cls(transformer=pipe_or_transformer, v2_unsupported_reason=reason, **kwargs)
+    reason = getattr(pipe_or_transformer, "_cache_dit_v2_unsupported_reason", None)
+    obj = cls(pipe=pipe_or_transformer, **kwargs)
+    if reason:
+      obj.v2_unsupported_reason = reason
+    return obj
 
   @classmethod
   def from_legacy(cls, adapter: BlockAdapter, **kwargs: Any) -> "AutoBlockAdapter":
@@ -1333,7 +1338,7 @@ class AutoBlockAdapter(BlockAdapter):
     if adapter.blocks_policy != "max":
       logger.warning(f"`blocks_policy={adapter.blocks_policy}` is ignored: stack selection uses "
                      "`stacks_policy` or `include_blocks_names` / `exclude_blocks_names`.")
-    return cls(
+    obj = cls(
       pipe=adapter.pipe,
       transformer=adapter.transformer,
       patch_functor=adapter.patch_functor,
@@ -1341,8 +1346,11 @@ class AutoBlockAdapter(BlockAdapter):
       dummy_blocks_names=adapter.dummy_blocks_names,
       has_separate_cfg=adapter.has_separate_cfg,
       v2_contract=adapter.v2_contract,
+      v2_normalization=adapter.v2_normalization,
+      v2_unsupported_reason=adapter.v2_unsupported_reason,
       **kwargs,
     )
+    return obj
 
   def _finish_post_init(self) -> None:
     """Run the base post-init steps that follow block discovery."""
