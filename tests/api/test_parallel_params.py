@@ -204,8 +204,14 @@ def test_cli_tp_compatibility_rejects_invalid_combinations(argv: list[str], pat:
   ({"parallel": {"tp_backend": "native"}}, "tp_size > 1"),
   ({"parallel": {"tp_overlap": True}}, "tp_size in"),
   ({"parallel": {"tp": 2, "tp_sequence_parallel": True}}, "tp_backend='native'"),
-  ({"parallel": {"tp": 4, "tp_backend": "native", "tp_overlap": True, "tp_sequence_parallel": True}},
-   "requires tp_size=2, got tp_size=4"),
+  ({
+    "parallel": {
+      "tp": 4,
+      "tp_backend": "native",
+      "tp_overlap": True,
+      "tp_sequence_parallel": True
+    }
+  }, "requires tp_size=2, got tp_size=4"),
   ({"parallel": {"tp": 2, "tp_backend": "native"}, "quantize": {"quant_type": "nvfp4"}},
    "FP4/MXFP4"),
   ({"parallel": {"tp": 2, "tp_backend": "native"}, "quantize": {"quant_type": "svdq_fp8_r32_dq"}},
@@ -219,7 +225,10 @@ def test_cli_tp_compatibility_rejects_invalid_combinations(argv: list[str], pat:
   ({"parallel": {"tp": 2, "tp_overlap": True}, "quantize": {"quant_type": "svdq_fp8_r32_dq"},
     "offload": {"type": "svdq"}}, "offload type"),
 ])
-def test_launch_config_tp_compatibility_rejects_invalid_combinations(payload: dict, pat: str) -> None:
+def test_launch_config_tp_compatibility_rejects_invalid_combinations(
+  payload: dict,
+  pat: str,
+) -> None:
   from cache_dit.launch_config import load_launch_config
 
   with pytest.raises(ValueError, match=pat):
@@ -229,7 +238,7 @@ def test_launch_config_tp_compatibility_rejects_invalid_combinations(payload: di
 def test_core_api_and_direct_quantize_tp_compatibility_guards() -> None:
   import torch
   from cache_dit import DBCacheConfig, ParallelismConfig, ParamsModifier, QuantizeConfig
-  from cache_dit import enable_cache as ec, quantize
+  from cache_dit import enable_cache, quantize
   from cache_dit.caching.cache_interface import _validate_tp_quantize_configs
 
   for kwargs, pat in (
@@ -273,12 +282,13 @@ def test_core_api_and_direct_quantize_tp_compatibility_guards() -> None:
     (pending_tr, ov_cfg, None, None, None, "few_shot"),
   ):
     with pytest.raises(ValueError, match=pat):
-      ec(target,
-         cache_config=c_cfg,
-         params_modifiers=pm,
-         parallelism_config=p_cfg,
-         quantize_config=q_cfg)
+      enable_cache(target,
+                   cache_config=c_cfg,
+                   params_modifiers=pm,
+                   parallelism_config=p_cfg,
+                   quantize_config=q_cfg)
 
+  # An already-materialized few-shot SVDQ module (no `_svdq_pending_quantization`) allows overlap.
   materialized_tr = torch.nn.Linear(4, 4)
   materialized_tr._quantize_config = q_fs
   _validate_tp_quantize_configs(materialized_tr, None, ov_cfg, None)
@@ -323,7 +333,7 @@ def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
   par_cfg = enable_cache.call_args.kwargs["parallelism_config"]
   assert par_cfg.tp_overlap is True and enable_cache.call_args.kwargs["quantize_config"] is None
 
-  # Under TP, transformer quantization runs inside enable_cache; single-GPU keeps maybe_quantize_transformer.
+  # Under TP, transformer quantization runs inside enable_cache; single-GPU keeps the CLI fallback.
   q_tp_args = resolve([
     "--parallel-config",
     "tp=2,tp_overlap=true",
@@ -455,7 +465,9 @@ def test_unregistered_pipeline_and_bare_adapter_transformer_discovery(monkeypatc
   assert seen == [pipe.transformer_ref, pipe.transformer_2]
 
   prx_cls = type("PRXTransformer2DModel", (torch.nn.Module, ), {})
-  t1, t2 = prx_cls(), prx_cls()
+  t1, t2, t3 = prx_cls(), prx_cls(), prx_cls()
   q_args = resolve(["--quantize-config", "float8_per_row,backend=cache_dit"])
   assert prepare_cli_transformer_quantize_config(q_args, BlockAdapter(transformer=[t1, t2]))
+  assert prepare_cli_transformer_quantize_config(q_args, BlockAdapter(transformer=t3))
   assert t1._repeated_blocks == ["PRXBlock"] and t2._repeated_blocks == ["PRXBlock"]
+  assert t3._repeated_blocks == ["PRXBlock"]

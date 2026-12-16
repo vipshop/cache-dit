@@ -297,7 +297,7 @@ def test_minimax_h3_tp_sp_packed_swiglu_and_build_tp_plan():
   ]
   out_shards = original_out_weight.chunk(tp_size, dim=1)
   partial = []
-  for in_shard, out_shard in zip(in_shards, out_shards):
+  for in_shard, out_shard in zip(in_shards, out_shards, strict=True):
     local = torch.nn.functional.linear(x, in_shard)
     up, gate = local.chunk(2, dim=-1)
     partial.append(torch.nn.functional.linear(up * torch.nn.functional.silu(gate), out_shard))

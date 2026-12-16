@@ -1255,7 +1255,12 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
   pipe_worker.shutdown()
   assert order == ["release", "destroy"]
 
-  # DiTTransformerWorker.load_transformer defers `.to(device)` only for tp_backend="native".
+
+def test_ray_native_tp_deferred_placement_and_adaln_residency() -> None:
+  """Native TP Ray workers defer GPU moves cleanly and pass parallel_type into AdaLN residency."""
+  from cache_dit.caching import cache_interface as ci_mod
+  from cache_dit.ray import worker as ray_worker
+
   class _TrackMod(torch.nn.Module):
 
     def __init__(self, log: list[str]) -> None:
@@ -1268,6 +1273,7 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
       self.p = torch.nn.Parameter(self.p.to(args[0]), requires_grad=False)
       return self
 
+  # 1. DiTTransformerWorker.load_transformer defers `.to(device)` only for tp_backend="native".
   for par_cfg, expected_order in (
     (ParallelismConfig(tp_size=2, tp_backend="native",
                        tp_sequence_parallel=True), ["enable_cache:cpu", "to:meta"]),
@@ -1291,11 +1297,8 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
       worker.load_transformer(_TrackMod(log))
     assert log == expected_order
 
-  # Native TP + quantize_config aligns remaining unsharded params on modules carrying
+  # 2. Native TP + quantize_config aligns remaining unsharded params on modules carrying
   # `_cache_dit_tp_runtime`; default DTensor TP skips alignment even with mixed CPU/meta params.
-  from cache_dit.caching import cache_interface as ci_mod
-
-  monkeypatch.setattr(ray_worker, "_maybe_compile_transformer", lambda m, _c: m)
   for par_cfg, q_cfg, is_native, expected_events in (
     (ParallelismConfig(tp_size=2, tp_backend="native", tp_sequence_parallel=True),
      QuantizeConfig(quant_type="float8_per_row"), True, ["tp:cpu", "quant:meta"]),
@@ -1307,12 +1310,6 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
     ),
   ):
     events: list[str] = []
-    worker = object.__new__(ray_worker.DiTTransformerWorker)
-    worker.device = torch.device("meta")
-    worker.parallelism_config = par_cfg
-    worker.cache_context_kwargs = None
-    worker.quantize_config = q_cfg
-    worker.device_info = lambda: {}
 
     def _fake_enable_parallelism(transformers, *_a, _ev=events, _native=is_native, **_kw):
       _ev.append("tp:" + ",".join(sorted({p.device.type for p in transformers[0].parameters()})))
@@ -1325,17 +1322,25 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
       _ev.append("quant:" + ",".join(sorted({p.device.type for p in mod.parameters()})))
       return mod
 
-    monkeypatch.setattr(ci_mod, "_enable_parallelism", _fake_enable_parallelism)
-    monkeypatch.setattr(ci_mod, "quantize", _fake_quantize)
     mod = torch.nn.Sequential(torch.nn.Linear(4, 4, bias=False), torch.nn.Linear(4, 4, bias=False))
-    if is_native:
-      worker.load_transformer(mod)
-    else:
-      ci_mod._enable_cache_impl(mod, parallelism_config=par_cfg, quantize_config=q_cfg)
+    with pytest.MonkeyPatch.context() as mp_align:
+      mp_align.setattr(ray_worker, "_maybe_compile_transformer", lambda m, _c: m)
+      mp_align.setattr(ci_mod, "_enable_parallelism", _fake_enable_parallelism)
+      mp_align.setattr(ci_mod, "quantize", _fake_quantize)
+      if is_native:
+        worker = object.__new__(ray_worker.DiTTransformerWorker)
+        worker.device = torch.device("meta")
+        worker.parallelism_config = par_cfg
+        worker.cache_context_kwargs = None
+        worker.quantize_config = q_cfg
+        worker.device_info = lambda: {}
+        worker.load_transformer(mod)
+      else:
+        ci_mod._enable_cache_impl(mod, parallelism_config=par_cfg, quantize_config=q_cfg)
     assert events == expected_events
 
-  # DiTPipelineWorker enters defer_tp_device_move only on tp_backend="native" + AdaLN offload,
-  # and setting ray_offload_type="adaln_host" alone activates maybe_adaln_host_residency.
+  # 3. DiTPipelineWorker enters defer_tp_device_move only on tp_backend="native" + AdaLN offload,
+  # clears it on exit, and forwards parallel_type="tp" when ray_offload_type="adaln_host" alone.
   for par_cfg, expect_deferred in (
     (ParallelismConfig(tp_size=2, use_ray=True, ray_adaln_host_residency=True), False),
     (ParallelismConfig(tp_size=2, tp_backend="native", use_ray=True,
@@ -1373,8 +1378,12 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
       mp_pipe.setattr("cache_dit.offload.components.maybe_adaln_host_residency",
                       lambda args, _p, _out=adaln_args: _out.append(args))
       pipe_w._setup_pipeline(fake_pipe)
+    sharding_mod = sys.modules.get("cache_dit.distributed.tp.sharding")
+    assert not (sharding_mod is not None and sharding_mod.is_tp_device_move_deferred())
     assert deferred_seen == [expect_deferred]
-    assert len(adaln_args) == 1 and adaln_args[0].adaln_host_residency is True
+    assert len(adaln_args) == 1
+    assert adaln_args[0].adaln_host_residency is True
+    assert adaln_args[0].parallel_type == "tp"
 
 
 class _ToyTpOverlapTransformer(ModelMixin):

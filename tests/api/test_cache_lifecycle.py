@@ -1482,7 +1482,7 @@ def test_disable_cache_releases_tp_overlap_session():
 
 
 def test_import_cache_dit_does_not_eagerly_load_native_tp():
-  """Plain `import cache_dit` must avoid loading native TP modules or the compiled CUDA extension."""
+  """Plain `import cache_dit` must not eagerly load native TP modules or `_C_ops`."""
   import subprocess
   import sys
 

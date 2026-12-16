@@ -596,7 +596,8 @@ def _check_2d_sp_parity_and_consensus(rank, device):
     )
     _assert_sharded_tp_sp(nat_dit, 2, expect_fused=tp_sp)
     nat_out = nat_dit(**inputs)
-    ok = all(o.shape == r.shape and _relative(o, r) < 1e-5 for o, r in zip(nat_out, ref_out))
+    ok = all(
+      o.shape == r.shape and _relative(o, r) < 1e-5 for o, r in zip(nat_out, ref_out, strict=True))
     flag = torch.tensor([int(ok)], dtype=torch.int32)
     dist.all_reduce(flag, op=dist.ReduceOp.MIN)
     assert int(flag.item()) == 1, (

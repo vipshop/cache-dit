@@ -155,6 +155,12 @@ def test_tp_plan_static_audits_and_layout_guards(monkeypatch: pytest.MonkeyPatch
   with pytest.raises(ValueError, match="inconsistent per-block TP layout signatures"):
     validate_sequence_parallel_plan(mod, TPPlan(TPWeightPlan(), sequence_layout="token_sharded"))
 
+  with pytest.raises(ValueError, match="Unsupported shard mode"):
+    LinearShardSpec("bad_mode")  # type: ignore[arg-type]
+  with pytest.raises(ValueError, match="mode='colwise'"):
+    FusedProjectionSpec("to_qkv", ("to_q", "to_k"), LinearShardSpec("rowwise"))
+  with pytest.raises(ValueError, match="must not appear in source_paths"):
+    FusedProjectionSpec("to_q", ("to_q", "to_k"), LinearShardSpec("colwise"))
   with pytest.raises(ValueError, match="divisible by tp_size"):
     ColumnParallelLinear(nn.Linear(8, 2), rt4,
                          LinearShardSpec("colwise", full_in_features=8, full_out_features=5),
@@ -163,8 +169,31 @@ def test_tp_plan_static_audits_and_layout_guards(monkeypatch: pytest.MonkeyPatch
     ColumnParallelLinear(nn.Linear(8, 4), rt4, LinearShardSpec("colwise"),
                          ActivationLayout("shard_last", "shard_last"))
   with pytest.raises(ValueError, match="shard_seq"):
+    ColumnParallelLinear(nn.Linear(8, 4), rt4, LinearShardSpec("colwise"),
+                         ActivationLayout("replicate", "shard_seq"))
+  with pytest.raises(ValueError, match="shard_seq"):
     RowParallelLinear(nn.Linear(4, 8), rt4, LinearShardSpec("rowwise"),
                       ActivationLayout("shard_seq", "replicate"))
+  with pytest.raises(ValueError, match="shard_last"):
+    RowParallelLinear(nn.Linear(4, 8), rt4, LinearShardSpec("rowwise"),
+                      ActivationLayout("shard_last", "shard_last"))
+
+  # Failed replace_local_linear under active overlap must not clear candidate.bias; NVFP4 duck-type
+  # objects must not match _is_fp8_overlap_linear.
+  from cache_dit.distributed.tp.layers import _is_fp8_overlap_linear
+
+  row_ov = RowParallelLinear(nn.Linear(4, 8, bias=False), rt4, LinearShardSpec("rowwise"),
+                             ActivationLayout("shard_last", "replicate"))
+  row_ov.bind_overlap_comm(1)
+  cand_lin = nn.Linear(4, 8, bias=True)
+  with pytest.raises(RuntimeError, match="TP overlap is active"):
+    row_ov.replace_local_linear(cand_lin)
+  assert cand_lin.bias is not None
+  fake_nvfp4 = SimpleNamespace(qweight=torch.empty(1),
+                               wscales=torch.empty(1),
+                               quantize_input=lambda x: x,
+                               mode="nvfp4")
+  assert not _is_fp8_overlap_linear(fake_nvfp4)
 
 
 def test_tp_sharding_storage_device_and_fused_tags(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -247,7 +276,7 @@ def test_tp_sharding_storage_device_and_fused_tags(monkeypatch: pytest.MonkeyPat
   def _tagged_qkv(tags):
     m = nn.Module()
     m.to_q, m.to_k, m.to_v = nn.Linear(8, 4), nn.Linear(8, 4), nn.Linear(8, 4)
-    for src, (kind, mode) in zip((m.to_q, m.to_k, m.to_v), tags):
+    for src, (kind, mode) in zip((m.to_q, m.to_k, m.to_v), tags, strict=True):
       if kind is not None:
         src._cache_dit_native_kind, src._cache_dit_native_mode = kind, mode
     return m
@@ -379,16 +408,42 @@ def test_quantize_ao_sp_precision_plan_and_fused_source_exclusion(
                                               tp_backend="native",
                                               tp_sequence_parallel=True)
 
-  # Non-SP layer per-tensor override passes; SP layer (by fused or pre-fusion name) is rejected.
+  # Non-SP layer per-tensor override passes; SP layer (wrapper, inner .linear, or pre-fusion) fails.
   qao._check_tp_sp_per_tensor_guard(
     mod,
     QuantizeConfig(quant_type="float8_per_row", precision_plan={"norm_out": "float8_per_tensor"}))
-  for bad_pattern in ("to_q", "to_qkv"):
+  for bad_pattern in ("to_q", "to_qkv", "to_qkv.linear", "linear"):
     with pytest.raises(ValueError, match="float8_per_tensor"):
       qao._check_tp_sp_per_tensor_guard(
         mod,
         QuantizeConfig(quant_type="float8_per_row",
                        precision_plan={bad_pattern: "float8_per_tensor"}))
+
+  # Native FP8 shares candidate-name matching for inner .linear patterns (guard + exclude_layers).
+  fp8_q = importlib.import_module("cache_dit.quantization.fp8.quantize")
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+  for bad_pattern in ("to_qkv.linear", "linear"):
+    with pytest.raises(ValueError, match="float8_per_tensor"):
+      fp8_q.quantize_fp8(
+        mod,
+        QuantizeConfig(
+          backend="cache_dit",
+          quant_type="float8_per_row",
+          regional_quantize=False,
+          precision_plan={bad_pattern: "float8_per_tensor"},
+        ),
+      )
+  with pytest.raises(ValueError, match="did not quantize any linear layer"):
+    fp8_q.quantize_fp8(
+      mod,
+      QuantizeConfig(
+        backend="cache_dit",
+        quant_type="float8_per_row",
+        regional_quantize=False,
+        exclude_layers=["to_qkv.linear", "to_out.linear", "norm_out"],
+      ),
+    )
 
   # Excluding pre-fusion fp32 source `"to_q"` skips the bf16 assert in normalize() and fallback.
   q_cfg = QuantizeConfig(quant_type="float8_per_row",
@@ -396,6 +451,7 @@ def test_quantize_ao_sp_precision_plan_and_fused_source_exclusion(
                          exclude_layers=["to_q"])
   ctx = qao.QuantizeAOContext.from_config(q_cfg, mod)
   assert id(mod.to_qkv.linear) in ctx._tp_source_names
+  assert "to_qkv.linear" in ctx.candidate_names(mod.to_qkv.linear, "to_qkv.linear")
   assert qao._basic_filter_fn(mod.to_qkv.linear, "to_qkv.linear", ctx) is False
   assert qao._fallback_filter_fn(mod.to_qkv.linear, "to_qkv.linear", ctx) is False
   assert not ctx.skipped_map["float8_per_tensor"]
@@ -708,6 +764,8 @@ def test_default_dtensor_tp_does_not_import_native_tp_package() -> None:
     "import cache_dit\n"
     "from cache_dit.distributed.config import ParallelismConfig\n"
     "from tests.parallelism.test_minimax_h3_tp_tiny import _build\n"
+    "if not torch.cuda.is_available():\n"
+    "  torch.accelerator.current_accelerator = lambda *a, **kw: torch.device('cpu')\n"
     "store = torch.testing._internal.distributed.fake_pg.FakeStore()\n"
     "dist.init_process_group('fake', rank=0, world_size=2, store=store)\n"
     "try:\n"

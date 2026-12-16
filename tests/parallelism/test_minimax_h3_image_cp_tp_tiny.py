@@ -366,13 +366,17 @@ def _check_hybrid_cp2_tp2_sp_dbcache(_rank: int, device: torch.device) -> None:
       tp_sequence_parallel=True,
     ),
   )
+  from cache_dit.distributed.tp import TensorParallelLinear
+
   # Step 0 verifies outer-CP + inner-TP-SP hook order; step 1 exercises cached split-hook replay.
+  assert isinstance(hybrid_dit.transformer_blocks[0].attn.to_qkv, TensorParallelLinear)
   for step in range(2):
     out = hybrid_dit(**inputs)[0]
-    ok = out.shape == ref_out.shape and _relative(out, ref_out) < 1e-5
+    rel = _relative(out, ref_out)
+    ok = out.shape == ref_out.shape and rel < 1e-5
     flag = torch.tensor([int(ok)], dtype=torch.int32)
     torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MIN)
-    assert int(flag.item()) == 1, f"Hybrid CP2xTP2-SP step {step} mismatch"
+    assert int(flag.item()) == 1, f"Hybrid CP2xTP2-SP step {step} mismatch (rel={rel:.3e})"
   assert cache_dit.summary(hybrid_dit)[-1].cached_steps == [1]
 
 
@@ -441,6 +445,18 @@ def _run_hybrid_tp_sp_ulysses_cuda(rank: int, port: int) -> None:
                                      fp8_fused_mlp=True),
     )
     try:
+      from cache_dit.distributed.tp import TensorParallelLinear
+      from cache_dit.quantization.fp8.linear import QW8A8Linear
+      from torch.distributed.tensor import DTensor
+
+      blk0 = dit.transformer_blocks[0]
+      _assert_all(
+        bool(getattr(dit, "_cache_dit_tp_overlap_sessions", None))
+        and isinstance(blk0.attn.to_qkv, TensorParallelLinear)
+        and isinstance(blk0.attn.to_qkv.linear, QW8A8Linear)
+        and getattr(dit, "_fp8_fused_mlp_targets", {}).get("swiglu", 0) > 0
+        and not any(isinstance(p, DTensor) for p in dit.parameters()),
+        "Expected active native TP-SP overlap, FP8 fused SwiGLU, and zero DTensor parameters")
       with torch.no_grad():
         out0 = dit(**inputs)[0]
         out1 = dit(**inputs)[0]
@@ -464,8 +480,11 @@ def _has_peer_sm120_gpus(count: int) -> bool:
     torch.cuda.can_device_access_peer(i, j) for i in range(count) for j in range(count) if i != j)
 
 
-@pytest.mark.skipif(not _has_peer_sm120_gpus(4), reason="needs four peer SM120 GPUs and _C_ops")
+# Gate collection only on device_count() so pytest collection does not initialize CUDA or _C_ops.
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs four GPUs")
 def test_minimax_h3_image_hybrid_tp_sp_ulysses_strategies_cuda():
+  if not _has_peer_sm120_gpus(4):
+    pytest.skip("needs four peer SM120 GPUs and _C_ops")
   with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]

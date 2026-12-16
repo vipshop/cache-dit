@@ -138,11 +138,16 @@ def test_full_transformer_compile_runs_in_place_preserving_signature() -> None:
   args.max_autotune = args.tp_overlap = True
   with patch.object(tr2, "compile", wraps=tr2.compile) as spy2:
     _compile_transformer_module(args, SimpleNamespace(transformer=tr2), tr2, "transformer")
-    assert spy2.call_count == 1 and spy2.call_args.kwargs["mode"] is None
-    assert spy2.call_args.kwargs["options"] == {
-      **torch._inductor.list_mode_options("max-autotune"),
-      "graph_partition": False,
-      **({
-        "deterministic": True
-      } if hasattr(inductor_config, "deterministic") else {}),
-    }
+    assert spy2.call_count == 1
+    if hasattr(inductor_config, "graph_partition"):
+      assert spy2.call_args.kwargs["mode"] is None
+      assert spy2.call_args.kwargs["options"] == {
+        **torch._inductor.list_mode_options("max-autotune"),
+        "graph_partition": False,
+        **({
+          "deterministic": True
+        } if hasattr(inductor_config, "deterministic") else {}),
+      }
+    else:
+      assert spy2.call_args.kwargs["mode"] == "max-autotune"
+      assert spy2.call_args.kwargs["options"] is None

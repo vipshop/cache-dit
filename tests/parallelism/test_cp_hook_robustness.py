@@ -172,6 +172,9 @@ def test_hook_registry_preserves_forward_signature():
   holder.proj._original_forward = holder.proj.forward
   CachedAdapter.maybe_release_hooks(holder.proj)
   assert not hasattr(holder.proj, "_original_forward")
+  events.clear()
+  assert holder.proj(**sample).shape == (1, 4, 8)
+  assert events == ["pre:outer", "pre:inner", "post:inner", "post:outer"]
 
   # inner=True under an outer new_forward hook preserves order and restores forward on removal.
   class _NewFwdHook(ModelHook):
