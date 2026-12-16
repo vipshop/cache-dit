@@ -234,12 +234,32 @@ def _exercise_uncached(kind, device, rank, batch=1, parallel_kwargs=None):
   pipe = _build_pipeline(kind, device)
   trace = _Trace(pipe)
   args = _inputs(kind, device, batch=batch, masked=True)
+  if kind == "qwen" and not parallel_kwargs:
+    # Native Qwen accepts independent mask dtypes in either direction.
+    key = "negative_prompt_embeds_mask" if batch == 1 else "prompt_embeds_mask"
+    args[key] = args[key].long()
   with torch.inference_mode():
     expected = _image(pipe(**_clone(args))).clone()
     reference = trace.snapshot()
     trace.clear()
     config = cache_dit.ParallelismConfig(cfg_size=2, **(parallel_kwargs or {}))
     cache_dit.enable_cache(pipe, parallelism_config=config, attention_backend="native")
+    if kind == "qwen" and batch == 1:
+      # A failed re-enable must leave the original CFG-only pipeline usable
+      # and must not leave a stale CFG forward after disable_cache below.
+      handle, cls, forward = pipe._cache_dit_cfg_parallel_handle, type(
+        pipe), pipe.transformer.forward
+      with pytest.raises(ValueError, match="already enabled"):
+        cache_dit.enable_cache(pipe,
+                               cache_config=cache_dit.DBCacheConfig(),
+                               parallelism_config=config)
+      for incompatible in (dict(enable_seacache=True), dict(enable_softcache=True),
+                           dict(mode="v2")):
+        with pytest.raises(ValueError, match="SeaCache or SoftCache|mode=v1"):
+          cache_dit.enable_cache(pipe, cache_config=cache_dit.DBCacheConfig(**incompatible))
+      assert pipe._cache_dit_cfg_parallel_handle is handle
+      assert type(pipe) is cls and pipe.transformer.forward is forward
+      assert not hasattr(pipe, "_cache_dit_call_wrapper")
     # MP siblings deliberately start with different latents as well as opposite CFG branches.
     actual_args = _clone(args)
     actual_args["latents"] += rank * 0.125
@@ -346,6 +366,15 @@ def _parallel_layout(pipe):
 
 
 def _exercise_cached(kind, device, parallel_kwargs=None, reduce_guard=None):
+  reference, stats = _run_cached(kind, device, parallel_kwargs, reduce_guard, "together")
+  if kind == "qwen":
+    for order in ("cache_first", "cfg_first"):
+      result, staged_stats = _run_cached(kind, device, parallel_kwargs, reduce_guard, order)
+      assert staged_stats == stats
+      torch.testing.assert_close(result, reference, rtol=3e-4, atol=3e-4)
+
+
+def _run_cached(kind, device, parallel_kwargs, reduce_guard, order):
   import cache_dit
 
   pipe = _build_pipeline(kind, device)
@@ -361,10 +390,20 @@ def _exercise_cached(kind, device, parallel_kwargs=None, reduce_guard=None):
     num_inference_steps=_STEPS,
     enable_separate_cfg=True,
   )
-  cache_dit.enable_cache(pipe,
-                         cache_config=user_cache,
-                         parallelism_config=config,
-                         attention_backend="native")
+  if order == "cache_first":
+    cache_dit.enable_cache(pipe, cache_config=user_cache, attention_backend="native")
+    cache_dit.enable_cache(pipe, parallelism_config=config, attention_backend="native")
+  elif order == "cfg_first":
+    cache_dit.enable_cache(pipe, parallelism_config=config, attention_backend="native")
+    handle = pipe._cache_dit_cfg_parallel_handle
+    group = handle.control_group
+    cache_dit.enable_cache(pipe, cache_config=user_cache)
+    assert pipe._cache_dit_cfg_parallel_handle is handle and handle.control_group is group
+  else:
+    cache_dit.enable_cache(pipe,
+                           cache_config=user_cache,
+                           parallelism_config=config,
+                           attention_backend="native")
   assert user_cache.enable_separate_cfg is True
   context = reduce_guard(config) if reduce_guard is not None else None
   try:
@@ -413,10 +452,30 @@ def _exercise_cached(kind, device, parallel_kwargs=None, reduce_guard=None):
         assert len(trace.forward) == _STEPS
         assert _cache_stats(pipe) == first_stats
         torch.testing.assert_close(third, first, rtol=3e-4, atol=3e-4)
-      return stats
+      return first, stats
   finally:
     if context is not None:
       context.__exit__(None, None, None)
+    cache_dit.disable_cache(pipe)
+
+
+def _exercise_incompatible_cache(device):
+  import cache_dit
+
+  pipe = _build_pipeline("qwen", device)
+  cache = cache_dit.DBCacheConfig(enable_seacache=True,
+                                  seacache_feature_shape=(2, 2),
+                                  enable_separate_cfg=False)
+  config = cache_dit.ParallelismConfig(cfg_size=2)
+  cache_dit.enable_cache(pipe, cache_config=cache, attention_backend="native")
+  try:
+    forward = pipe.transformer.forward
+    with pytest.raises(ValueError, match="SeaCache or SoftCache"):
+      cache_dit.enable_cache(pipe, parallelism_config=config)
+    assert config._mesh is None
+    assert pipe.transformer.forward is forward
+    assert not hasattr(pipe, "_cache_dit_cfg_parallel_handle")
+  finally:
     cache_dit.disable_cache(pipe)
 
 
@@ -487,6 +546,7 @@ def _run_model_rank(rank, init_file, cuda, kind):
     _exercise_uncached(kind, device, rank, batch=2)
     if kind == "qwen":
       _exercise_text_prompt_capture(device)
+      _exercise_incompatible_cache(device)
     _exercise_cached(kind, device)
   finally:
     dist.destroy_process_group()

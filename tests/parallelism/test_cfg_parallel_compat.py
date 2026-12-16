@@ -144,6 +144,35 @@ def test_invalid_cfg_cache_does_not_allocate_mesh(incompatible):
   assert cache.mode == DBCacheConfig().mode
 
 
+@pytest.mark.parametrize("source", ["wrapper", "kept"])
+@pytest.mark.parametrize("bad",
+                         [dict(enable_seacache=True),
+                          dict(enable_softcache=True),
+                          dict(mode="v2")])
+def test_cfg_checks_all_installed_contexts_before_mesh(source, bad):
+  from cache_dit import BlockAdapter, DBCacheConfig, ParallelismConfig, enable_cache
+
+  pipe = QwenImagePipeline(_MaskQwen())
+  adapter = BlockAdapter(pipe=pipe, skip_post_init=True)
+  config = ParallelismConfig(cfg_size=2, tp_size=2)
+  contexts = (["first", "second"], [{
+    "cache_config": DBCacheConfig()
+  }, {
+    "cache_config": DBCacheConfig(**bad)
+  }], [])
+  if source == "wrapper":
+    pipe._cache_dit_call_wrapper = SimpleNamespace(_cache_dit_contexts=contexts)
+  else:
+    pipe._cache_dit_kept_contexts = contexts
+  with patch("torch.distributed.is_initialized", return_value=True), \
+       patch("torch.distributed.get_world_size", return_value=4), \
+       patch.object(config, "_maybe_init_cfg_meshes") as init_mesh:
+    with pytest.raises(ValueError, match="SeaCache or SoftCache|mode=v1"):
+      enable_cache(adapter, parallelism_config=config)
+    init_mesh.assert_not_called()
+  assert contexts[1][0]["cache_config"].enable_separate_cfg is None
+
+
 def test_cfg_rejects_async_ulysses():
   from cache_dit import ParallelismConfig
   from cache_dit.cli.parallel import _validate_cfg_parallel_args

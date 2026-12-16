@@ -123,11 +123,8 @@ class CFGAdapter:
     # their actual positive call, without changing the negative token length.
     result["encoder_hidden_states"] = negative.to(device=positive.device, dtype=positive.dtype)
     if self.family == "qwen":
-      positive_mask = arguments.get("encoder_hidden_states_mask")
-      if negative_mask is not None:
-        mask_dtype = positive_mask.dtype if isinstance(positive_mask,
-                                                       torch.Tensor) else negative_mask.dtype
-        negative_mask = negative_mask.to(device=positive.device, dtype=mask_dtype)
+      # Qwen forwards each captured mask unchanged. Its negative mask may
+      # have a different dtype from the positive one, including on replay.
       result["encoder_hidden_states_mask"] = negative_mask
     return result
 

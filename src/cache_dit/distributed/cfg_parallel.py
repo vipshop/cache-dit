@@ -28,6 +28,27 @@ _BATCH_FIELDS = {
 }
 
 
+def validate_cfg_cache_config(cache_config: Any) -> None:
+  from ..caching.cache_contexts.cache_config import normalize_cache_mode
+
+  if cache_config.enable_seacache or cache_config.enable_softcache:
+    raise ValueError("CFG parallelism supports DBCache without SeaCache or SoftCache.")
+  if normalize_cache_mode(cache_config.mode) == "v2":
+    raise ValueError("CFG parallelism requires DBCache mode=v1.")
+
+
+def _installed_cache_configs(pipe: Any):
+  # A re-wired transformer may hold a copy of the contexts. The pipeline
+  # wrapper still resets each request from the original captured configs.
+  wrapper = getattr(pipe, "_cache_dit_call_wrapper", None)
+  contexts = getattr(wrapper, "_cache_dit_contexts", None)
+  kept = vars(pipe).get("_cache_dit_kept_contexts")
+  for record in (contexts, kept if kept is not contexts else None):
+    if record is not None:
+      for kwargs in record[1]:
+        yield kwargs["cache_config"]
+
+
 def validate_cfg_parallel_pipeline(pipe: Any, parallelism_config: Any = None) -> None:
   """Validate before cache/MP hooks, and again before installing CFG wrappers."""
   if not dist.is_available() or not dist.is_initialized():
@@ -45,9 +66,18 @@ def validate_cfg_parallel_pipeline(pipe: Any, parallelism_config: Any = None) ->
       raise RuntimeError("CFG combined with context parallelism requires PyTorch >= 2.10 "
                          "for nested DeviceMesh subgroups.")
   adapter = get_cfg_adapter(pipe)
+  if getattr(pipe, "_cache_dit_auto_adapter", None) is not None:
+    raise ValueError("CFG parallelism does not support auto=True block probing.")
+  installed = list(_installed_cache_configs(pipe))
+  for cache_config in installed:
+    validate_cfg_cache_config(cache_config)
   for model in adapter.models(pipe).values():
     if getattr(model, "_cache_dit_v2_installer", None) is not None:
       raise ValueError("CFG parallelism requires DBCache mode=v1.")
+    if getattr(model, "_is_cached", False) and (not installed or getattr(
+        model, "_context_manager", None) is not getattr(pipe, "_context_manager", None)):
+      raise ValueError(
+        "CFG parallelism requires caching on the pipeline, not a separate transformer.")
     if adapter.family == "qwen" and "txt_seq_lens" in inspect.signature(model.forward).parameters:
       raise ValueError(
         "This Qwen transformer uses the legacy txt_seq_lens CFG contract. "
@@ -175,6 +205,15 @@ class CFGParallelHandle:
                                         timeout=timedelta(minutes=5))
     self.models = self.adapter.models(pipe)
     self.original_class = type(pipe)
+    self.original_prepare_latents = pipe.prepare_latents
+    self.scheduler = pipe.scheduler
+    self.original_scheduler_step = self.scheduler.step
+    self.original_encode_prompt = getattr(pipe, "encode_prompt", None)
+    self.request: _Request | None = None
+    self._saved_instance_attrs = []
+    self._removed = False
+
+  def _capture_forwards(self) -> None:
     self.original_call = self.original_class.__call__
     self.call_signature = inspect.signature(self.original_call)
     self.original_forwards = {name: model.forward for name, model in self.models.items()}
@@ -184,15 +223,8 @@ class CFGParallelHandle:
     }
     self.original_forward = self.original_forwards["transformer"]
     self.forward_signature = self.forward_signatures["transformer"]
-    self.original_prepare_latents = pipe.prepare_latents
-    self.scheduler = pipe.scheduler
-    self.original_scheduler_step = self.scheduler.step
-    self.original_encode_prompt = getattr(pipe, "encode_prompt", None)
-    self.request: _Request | None = None
-    self._saved_instance_attrs = []
-    self._removed = False
 
-  def _replace_method(self, obj: Any, name: str, value: Any) -> None:
+  def _replace_attr(self, obj: Any, name: str, value: Any) -> None:
     self._saved_instance_attrs.append((obj, name, name in obj.__dict__, obj.__dict__.get(name)))
     setattr(obj, name, value)
 
@@ -214,6 +246,12 @@ class CFGParallelHandle:
     return f"rank {self.global_rank}: {type(exc).__name__}: {exc}"
 
   def install(self) -> None:
+    self._capture_forwards()
+    # Each rank executes one branch per step, even when the cache was
+    # installed first and inherited the pipeline's sequential CFG default.
+    for config in _installed_cache_configs(self.pipe):
+      if config.enable_separate_cfg is not False:
+        self._replace_attr(config, "enable_separate_cfg", False)
     handle = self
 
     @functools.wraps(self.original_call)
@@ -257,8 +295,8 @@ class CFGParallelHandle:
       handle.request.scheduler_steps += 1
       return output
 
-    self._replace_method(self.pipe, "prepare_latents", prepare_latents)
-    self._replace_method(self.scheduler, "step", scheduler_step)
+    self._replace_attr(self.pipe, "prepare_latents", prepare_latents)
+    self._replace_attr(self.scheduler, "step", scheduler_step)
     if self.adapter.mode == "sequential":
 
       @functools.wraps(self.original_encode_prompt)
@@ -274,7 +312,7 @@ class CFGParallelHandle:
         handle._sync(error, ("encode_prompt", _layout(output)))
         return output
 
-      self._replace_method(self.pipe, "encode_prompt", encode_prompt)
+      self._replace_attr(self.pipe, "encode_prompt", encode_prompt)
 
     cfg_only = self.config._flat_mesh.size() == 1
     for model_name, model in self.models.items():
@@ -289,16 +327,16 @@ class CFGParallelHandle:
 
         return transformer_forward
 
-      self._replace_method(model, "forward", make_forward(model_name, original))
+      self._replace_attr(model, "forward", make_forward(model_name, original))
       if self.adapter.mode == "sequential" and callable(getattr(model, "cache_context", None)):
         self._install_cache_context(model_name, model)
-      self._replace_method(model, "_cfg_parallel_only", cfg_only)
-      self._replace_method(model, "_is_parallelized", True)
-      self._replace_method(model, "_parallelism_config", self.config)
+      self._replace_attr(model, "_cfg_parallel_only", cfg_only)
+      self._replace_attr(model, "_is_parallelized", True)
+      self._replace_attr(model, "_parallelism_config", self.config)
       manager = getattr(model, "_context_manager", None)
       if manager is not None and not any(obj is manager and name == "_cfg_parallel_only"
                                          for obj, name, _, _ in self._saved_instance_attrs):
-        self._replace_method(manager, "_cfg_parallel_only", cfg_only)
+        self._replace_attr(manager, "_cfg_parallel_only", cfg_only)
     cls = type(self.original_class.__name__, (self.original_class, ), {
       "__call__": pipeline_call,
       "__module__": self.original_class.__module__,
@@ -332,7 +370,7 @@ class CFGParallelHandle:
         else:
           request.contexts[model_name] = previous
 
-    self._replace_method(model, "cache_context", cache_context)
+    self._replace_attr(model, "cache_context", cache_context)
 
   def _request_metadata(self, args, kwargs):
     bound = self.call_signature.bind(self.pipe, *args, **kwargs)
@@ -583,9 +621,16 @@ class CFGParallelHandle:
     request.replay = _Replay(_model_name, request.scheduler_steps, expected, (branches[1][0], ))
     return (branches[0][0], )
 
-  def remove(self) -> None:
-    if self._removed:
-      return
+  @contextmanager
+  def install_cache(self):
+    """Insert DBCache underneath CFG without rebuilding distributed groups."""
+    self._detach()
+    try:
+      yield
+    finally:
+      self.install()
+
+  def _detach(self) -> None:
     if self.request is not None:
       raise RuntimeError("Cannot remove CFG parallelism during an active request.")
     self.pipe.__class__ = self.original_class
@@ -596,6 +641,12 @@ class CFGParallelHandle:
         delattr(obj, name)
     if getattr(self.pipe, "_cache_dit_cfg_parallel_handle", None) is self:
       delattr(self.pipe, "_cache_dit_cfg_parallel_handle")
+    self._saved_instance_attrs.clear()
+
+  def remove(self) -> None:
+    if self._removed:
+      return
+    self._detach()
     if dist.is_initialized():
       dist.destroy_process_group(self.control_group)
     self._removed = True

@@ -36,6 +36,14 @@ rank in each sharded sequence. To enable block caching, pass a `DBCacheConfig` a
 Every rank must run the same request with matching inputs, weights, scheduler, and
 random-state setup. Save output on rank 0.
 
+You can enable DBCache v1 and CFG in one call or in either order on the same
+pipeline. When adding DBCache to an active CFG pipeline, pass only
+`cache_config` in the second call. Each rank counts one forward per denoising
+step, including for pipelines that normally run two sequential CFG branches.
+To change the parallel configuration, call `disable_cache(pipe)` first and
+observe the TP/CP restrictions below. An existing SeaCache, SoftCache or v2
+installation must be disabled before enabling CFG.
+
 ## Supported pipelines
 
 | Pipeline families | CFG execution |
