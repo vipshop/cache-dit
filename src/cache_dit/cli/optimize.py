@@ -384,13 +384,13 @@ def maybe_apply_optimization(
              or resolved_parallelism_config.tp_overlap)):
       quantize_config = prepare_cli_transformer_quantize_config(args, pipe_or_adapter)
     # TODO(tp-sp): Defer native-TP GPU moves until maybe_adaln_host_residency parks AdaLN weights.
-    offload_defers_tp = bool(
+    offload_defers_tp = (
       resolved_parallelism_config is not None
       and resolved_parallelism_config.tp_backend == "native"
       and (getattr(args, "adaln_online", False) or getattr(args, "adaln_host_residency", False)))
     if offload_defers_tp:
       from ..distributed.tp.sharding import defer_tp_device_move
-      device_cm = defer_tp_device_move(True)
+      device_cm = defer_tp_device_move()
     else:
       device_cm = nullcontext()
 

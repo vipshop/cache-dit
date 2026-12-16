@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
 import copy
 import importlib
 import json
 import os
+from contextlib import nullcontext
 from typing import Any, Callable
 
 import torch
@@ -495,7 +495,7 @@ class DiTPipelineWorker:
       # TODO(tp-sp): Defer native-TP GPU moves until AdaLN host/online offload parks AdaLN weights.
       if adaln_enabled and par_config is not None and par_config.tp_backend == "native":
         from ..distributed.tp.sharding import defer_tp_device_move
-        device_cm = defer_tp_device_move(True)
+        device_cm = defer_tp_device_move()
       else:
         device_cm = nullcontext()
       with device_cm:
@@ -586,6 +586,12 @@ class DiTPipelineWorker:
         **(self.parallelism_config.ray_adaln_kwargs or {}),
         **(self.parallelism_config.ray_offload_kwargs or {}),
       }
+      # Core API callers passing ray_offload_type="adaln_host" may omit ray_adaln_kwargs; supply
+      # parallel_type/quantize so maybe_adaln_host_residency keeps TP transformers resident.
+      if self.parallelism_config.tp_enabled():
+        offload_kwargs.setdefault("parallel_type", "tp")
+      if self.quantize_config is not None:
+        offload_kwargs.setdefault("quantize", True)
       args = argparse.Namespace(
         adaln_host_residency=adaln_host,
         adaln_online=adaln_online,

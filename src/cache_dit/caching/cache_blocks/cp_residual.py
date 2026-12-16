@@ -43,7 +43,7 @@ def iter_cp_split_hooks(module: torch.nn.Module):
   # TODO(tp-sp): Patch yielding inner zero-DTensor TP-SP split hooks after outer CP split hooks
   # until CP and TP-SP share a unified sequence-split hook base class.
   tp_sp = sys.modules.get("cache_dit.distributed.tp.sequence_parallel")
-  sp_hook_cls = getattr(tp_sp, "SequenceParallelSplitHook", None)
+  sp_hook_cls = None if tp_sp is None else tp_sp.SequenceParallelSplitHook
   if sp_hook_cls is not None:
     for hook in registry.hooks.values():
       if isinstance(hook, sp_hook_cls):
@@ -78,9 +78,9 @@ def shard_with_cp_split_hook(hook, hidden_states: torch.Tensor,
     if sharded.shape == target_shape:
       return sharded
     if (fallback is None and sharded.shape != hidden_states.shape
-        and sharded.ndim == len(target_shape)
+        and sharded.ndim == hidden_states.ndim == len(target_shape)
         and all(t <= s <= h
-                for t, s, h in zip(target_shape, sharded.shape, hidden_states.shape))):
+                for t, s, h in zip(target_shape, sharded.shape, hidden_states.shape, strict=True))):
       fallback = sharded
   return fallback
 
@@ -95,7 +95,7 @@ def get_fn_residual(transformer_blocks: torch.nn.ModuleList,
   :param transformer_blocks: Physical block stack owning the first block's split hooks.
   :param original_hidden_states: Full-sequence input to the Fn blocks.
   :param hidden_states: Output of the Fn blocks.
-  :param iter_hooks: Optional overridable split-hook iterator; defaults to the shared implementation.
+  :param iter_hooks: Optional overridable split-hook iterator (defaults to shared iterator).
   :param shard_fn: Optional overridable shard helper paired with ``iter_hooks``.
   :returns: The hidden-state residual in the Fn output geometry.
   """

@@ -1,6 +1,7 @@
 """Profile registered pipelines without adding instrumentation to the generate CLI."""
 
 import importlib
+import sys
 import time
 from contextlib import ExitStack, nullcontext
 
@@ -146,11 +147,13 @@ def run(model):
         memory_usage=memory_tracker.report() if memory_tracker else None,
       ))
   finally:
-    if pipe is not None:
-      from cache_dit.distributed.tp_overlap import release_tp_overlap
-
-      release_tp_overlap(pipe)
-    maybe_destroy_distributed()
+    try:
+      # Only release if tp_overlap was imported so non-overlap runs avoid loading kernel modules.
+      tp_overlap_mod = sys.modules.get("cache_dit.distributed.tp_overlap")
+      if pipe is not None and tp_overlap_mod is not None:
+        tp_overlap_mod.release_tp_overlap(pipe)
+    finally:
+      maybe_destroy_distributed()
 
 
 def _warmup(model, pipe, input_kwargs):

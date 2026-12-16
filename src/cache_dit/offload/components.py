@@ -68,15 +68,16 @@ def maybe_cpu_offload(
     else:
       pipe = pipe_or_adapter
 
-    # TODO(tp-sp): cpu_offload / sequential_cpu_offload are not yet supported with native TP-SP
+    # TODO(tp-sp): cpu_offload / sequential_cpu_offload are not yet supported with native TP
     # or active TP overlap.
+    offload_type = "sequential_cpu_offload" if args.sequential_cpu_offload else "cpu_offload"
     for _, target in _resolve_generic_offload_targets(pipe):
       tp_backend, tp_overlap, tp_sp = module_tp_flags(target)
       validate_tp_compatibility(
         tp_backend=tp_backend,
         tp_overlap=tp_overlap,
         tp_sequence_parallel=tp_sp,
-        offload_type="sequential_cpu_offload" if args.sequential_cpu_offload else "cpu_offload",
+        offload_type=offload_type,
       )
 
     pipe_cls_name = pipe.__class__.__name__

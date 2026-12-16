@@ -394,9 +394,8 @@ def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchCo
     offload_type=offload.get("type"),
     svdq_few_shot=str(svdq.get("smooth_strategy", "")).lower() == "few_shot",
     enable_seacache=bool(
-      cache_fields.get("seacache", cache_type in ("seacache", "softcache"))) if cache else False,
-    enable_softcache=bool(
-      cache_fields.get("softcache", cache_type == "softcache")) if cache else False,
+      cache_fields.get("seacache", cache_type in ("seacache", "softcache"))),
+    enable_softcache=bool(cache_fields.get("softcache", cache_type == "softcache")),
   )
   attn_type, attn_fields = resolve_attn_params(
     _raw_mapping(_yaml_mapping(source.get("attn"), "attn")))

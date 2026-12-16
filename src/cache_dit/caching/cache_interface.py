@@ -45,12 +45,6 @@ def _apply_cache_mode(cache_config: Optional[DBCacheConfig],
   return cache_config
 
 
-# TODO(tp-sp): Zero-import check for the temporary AdaLN deferred-device-move patch on native TP.
-def _is_tp_device_move_deferred() -> bool:
-  sharding = sys.modules.get("cache_dit.distributed.tp.sharding")
-  return bool(sharding is not None and sharding.is_tp_device_move_deferred())
-
-
 def check_min_bn_blocks(
   transformers: List[torch.nn.Module],
   cache_config: Optional[DBCacheConfig],
@@ -89,17 +83,18 @@ def check_min_bn_blocks(
 # combinations on tp_backend='native' / tp_sequence_parallel=True / tp_overlap=True.
 def _validate_tp_quantize_configs(
   pipe_or_adapter: Any,
-  cache_config: Optional[DBCacheConfig],
-  parallelism_config: Optional[ParallelismConfig],
-  quantize_config: Optional[QuantizeConfig],
+  cache_config: DBCacheConfig | None,
+  parallelism_config: ParallelismConfig | None,
+  quantize_config: QuantizeConfig | None,
   params_modifiers: Any = None,
 ) -> None:
   if (parallelism_config is None and quantize_config is None and cache_config is None
       and params_modifiers is None):
     return
-  attached_mods = (BlockAdapter.flatten([
-    pipe_or_adapter.transformer
-  ]) if isinstance(pipe_or_adapter, BlockAdapter) and pipe_or_adapter.transformer is not None else
+  # Wrap in a list because BlockAdapter.flatten returns a single non-list module unchanged.
+  attached_mods = (BlockAdapter.flatten([pipe_or_adapter.transformer])
+                   if isinstance(pipe_or_adapter, BlockAdapter)
+                   and pipe_or_adapter.transformer is not None else
                    [mod for _, mod in iter_transformer_modules(pipe_or_adapter)])
   par_configs = [
     pc for pc in (
@@ -142,15 +137,20 @@ def _validate_tp_quantize_configs(
       qc.get_svdq_kwargs().get("layerwise_offload")
       or qc.get_svdq_kwargs().get("offload_quantized_layers_to_cpu")) for qc in quant_configs
     if qc.is_svdq())
+  # Reject only unmaterialized few-shot quantization (incoming config or pending marker); already
+  # materialized modules retain their historical `_quantize_config` and still allow tp_overlap.
   svdq_few_shot = (
-    isinstance(quantize_config, QuantizeConfig) and quantize_config.is_svdq_dq_few_shot()
+    (isinstance(quantize_config, QuantizeConfig) and quantize_config.is_svdq_dq_few_shot())
     or any(getattr(mod, "_svdq_pending_quantization", False) for mod in attached_mods))
 
+  # precision_plan entries may target non-SP layers (e.g. norm_out), so defer per-layer SP
+  # float8_per_tensor checks to quantize_fp8 / quantize_ao while still rejecting unsupported types.
   quant_checks = [(qt, True) for qt in (primary_quant_types or (None, ))] + [
     (qt, False) for qt in plan_quant_types
   ]
   for pc in par_configs:
-    offload_types = [t for t in (pc.ray_offload_type, "svdq" if svdq_offload else None) if t]
+    offload_types = list(
+      dict.fromkeys(t for t in (pc.ray_offload_type, "svdq" if svdq_offload else None) if t))
     for offload_type in offload_types or [None]:
       for qt, check_sp in quant_checks:
         validate_tp_compatibility(
@@ -740,14 +740,19 @@ def _enable_cache_impl(
     # a cache hit never gathers and a computed step mixes a gathered tensor with a local one.
     check_min_bn_blocks(transformers, cache_config, parallelism_config)
 
+  # Zero-import check for AdaLN deferred device moves on native TP (shared by quant + overlap).
+  sharding_mod = (sys.modules.get("cache_dit.distributed.tp.sharding")
+                  if parallelism_config is not None and parallelism_config.tp_backend == "native"
+                  else None)
+  defer_tp_move = bool(sharding_mod is not None and sharding_mod.is_tp_device_move_deferred())
+
   # Enable quantization if quantize_config is provided.
   if quantize_config is not None:
     # TODO(tp-sp): Native TP places sharded TensorParallelLinear weights on GPU during sharding
     # while unsharded replicated layers may still sit on CPU; align the whole module to the rank
     # device before quantize() unless AdaLN offload deferred device moves.
     align_tp_device = (parallelism_config is not None
-                       and parallelism_config.tp_backend == "native"
-                       and not _is_tp_device_move_deferred())
+                       and parallelism_config.tp_backend == "native" and not defer_tp_move)
 
     def _quantize_module(module: torch.nn.Module, config: QuantizeConfig) -> torch.nn.Module:
       if align_tp_device and getattr(module, "_cache_dit_tp_runtime", None) is not None:
@@ -791,7 +796,7 @@ def _enable_cache_impl(
   if parallelism_config is not None and parallelism_config.tp_overlap:
     # TODO(tp-sp): Defer enable_tp_overlap() until maybe_adaln_host_residency() moves resident
     # native-TP weights onto GPU.
-    if parallelism_config.tp_backend == "native" and _is_tp_device_move_deferred():
+    if defer_tp_move:
       for transformer in transformers:
         transformer._cache_dit_tp_overlap_pending = True
     else:

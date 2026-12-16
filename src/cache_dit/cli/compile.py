@@ -42,7 +42,7 @@ def _compile_options(args) -> Optional[Dict[str, Any]]:
 
 def _transformer_compile_options(args) -> Optional[Dict[str, Any]]:
   # PyTorch Inductor's graph_partition misclassifies EffectType.ORDERED custom ops (tp_overlap) as
-  # cross-device due to their synthetic CPU effect token, shattering 50 blocks into 401 fragments.
+  # cross-device due to their synthetic CPU effect token, shattering blocks into graph fragments.
   # Disabling graph_partition captures the full transformer including overlap ops into one graph.
   disable_graph_partition = (args.cuda_graph and getattr(args, "tp_overlap", False)
                              and hasattr(inductor_config, "graph_partition"))

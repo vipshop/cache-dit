@@ -302,7 +302,8 @@ def prepare_cli_transformer_quantize_config(
 
     enable_opaque_torchao_float8_scaled_mm()
   if isinstance(pipe_or_adapter, BlockAdapter) and pipe_or_adapter.transformer is not None:
-    transformers = BlockAdapter.flatten(pipe_or_adapter.transformer)
+    # Wrap in a list because BlockAdapter.flatten returns a single non-list module unchanged.
+    transformers = BlockAdapter.flatten([pipe_or_adapter.transformer])
   else:
     transformers = [transformer for _, transformer in iter_transformer_modules(pipe_or_adapter)]
   for transformer in transformers:
