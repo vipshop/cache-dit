@@ -594,3 +594,38 @@ def test_v2_keeps_a_non_fullgraph_compilation(style):
   assert any(getattr(entry, "accumulated_cached_steps", 0) > 0
              for entry in stats), ("a non-fullgraph compile left v2 unable to cache")
   cache_dit.disable_cache(adapter)
+
+
+def test_v2_auto_refuses_a_parallel_model_before_installing_the_cache():
+  """A deferred probe inherits the contract first, so the refusal happens before any dispatcher.
+
+  `enable_cache` cannot see the contract of a deferred adapter -- the probe has not run yet -- so
+  the refusal has to be repeated where the contract is finally known. Waiting for the first forward
+  would leave the dispatchers installed on an already parallel transformer.
+  """
+
+  import cache_dit
+
+  transformer = _UnusedAccumulationTransformer()
+
+  class _DeferredPipe:
+
+    def __init__(self, inner):
+      self.transformer = inner
+
+    def __call__(self, **kwargs):
+      return self.transformer(**kwargs)
+
+  pipe = _DeferredPipe(transformer)
+  transformer._is_parallelized = True
+
+  adapter = AutoBlockAdapter(pipe=pipe, cache_mode="v2")
+  adapter.v2_contract = V2Contract(reject_parallel=True)
+  cache_dit.enable_cache(adapter, cache_config=_v2_config())
+
+  with pytest.raises(ValueError, match="rejects parallel use"):
+    pipe(hidden_states=torch.randn(1, 8))
+
+  assert getattr(transformer, "_cache_dit_v2_installer",
+                 None) is None, ("the refusal installed the dispatchers anyway")
+  assert not getattr(transformer, "_is_cached", False)

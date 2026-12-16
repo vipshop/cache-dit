@@ -1283,6 +1283,67 @@ def test_v2_reject_parallel_contract_fails_while_enable_cache_runs():
                            parallelism_config=ParallelismConfig(ulysses_size=2))
 
 
+def test_v2_reject_parallel_contract_fails_on_a_cp_config_without_the_marker():
+  """A CP config alone is parallel too; the enable-time refusal has to read what the coordinator
+  does.
+
+  The forward-time check reads `_cp_config` / `_parallelism_config` as well as the `_is_parallelized`
+  marker, so an enable-time check that only looked at the marker would refuse later than it claims.
+  The contract is read from the installer the cache installed, so this goes through `enable_cache`.
+  """
+
+  from cache_dit.caching.v2.contracts import V2Contract
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer,
+                     ForwardPattern.Pattern_3,
+                     v2_contract=V2Contract(reject_parallel=True))
+
+  # `enable_cache` applies parallelism before the refusal, and a toy stack has no registered
+  # planner, so the config has to be one that resolves without one. A TP degree is read by the
+  # same `_parallel_axes` the coordinator uses, which is what this case is about.
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+
+  class _TpOnlyConfig:
+
+    ulysses_degree = 1
+    ring_degree = 1
+    tp_size = 2
+
+  transformer._cp_config = _TpOnlyConfig()
+  transformer._parallelism_config = _TpOnlyConfig()
+
+  from cache_dit.caching.cache_interface import check_v2_reject_parallel
+
+  with pytest.raises(ValueError, match="rejects parallel use"):
+    check_v2_reject_parallel(adapter, [transformer], _config("v2"))
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_reject_parallel_contract_is_read_from_the_installed_installer():
+  """The refusal must not depend on the caller's variable still being an adapter.
+
+  `enable_cache(pipe, ...)` hands `pipe_or_adapter` back as the pipeline, so a type check on that
+  variable never passes and the refusal would silently never fire. The contract is read from the
+  installer the cache already created on each transformer instead.
+  """
+
+  from cache_dit.caching.cache_interface import check_v2_reject_parallel
+  from cache_dit.caching.v2.contracts import V2Contract
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer,
+                     ForwardPattern.Pattern_3,
+                     v2_contract=V2Contract(reject_parallel=True))
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  transformer._is_parallelized = True
+
+  # A plain pipeline object stands in for what `enable_cache(pipe, ...)` passes down.
+  with pytest.raises(ValueError, match="rejects parallel use"):
+    check_v2_reject_parallel(object(), [transformer], _config("v2"))
+  cache_dit.disable_cache(adapter)
+
+
 def test_v2_reject_parallel_contract_stops_a_ring_only_config():
   """A ring-only config is parallel too, and `reject_parallel` has to see it.
 
