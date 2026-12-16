@@ -1,37 +1,27 @@
-"""Local-shard runtime for quantized linear layers under tensor parallelism.
+"""Pure-local quantization helpers for TorchAO and cache-dit native checkpoints under TP.
 
-TorchAO inference tensor subclasses (``Float8Tensor`` / ``NVFP4Tensor``) and the
-native FP8/NVFP4 modules cannot be sharded by DTensor. Quantized checkpoints are
-therefore sharded on the local rank and run with explicit TP collectives,
-mirroring ``SVDQW4A4ShardLinear``.
+This module serves the native zero-DTensor TP runtime (`TensorParallelLinear`); the default legacy
+PyTorch DTensor TP path uses ``quantization/native_shard.py`` for its native checkpoint
+dequantize/requantize entry points.
 """
 
 import dataclasses
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Optional
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from ..logger import init_logger
+
+logger = init_logger(__name__)
+
 
 @dataclasses.dataclass
 class ShardSpec:
-  """TP placement of a quantized linear whose weight is a local shard.
-
-  :param mesh: TP device mesh.
-  :param tp_size: TP world size.
-  :param tp_rank: Rank inside ``mesh``.
-  :param mode: ``col`` (weight sharded on output features), ``row`` (weight
-    sharded on input features) or ``replicate``.
-  :param input_replicate: Whether the incoming activation is full-width even
-    for a rowwise layer (``RowwiseParallel(input_layouts=Replicate())``).
-  :param output_replicate: Whether a colwise output must be all-gathered
-    (``ColwiseParallel(output_layouts=Replicate())``).
-  :param full_in_features: Global input width before TP sharding.
-  :param full_out_features: Global output width before TP sharding.
-  """
+  """TP placement of a quantized linear whose weight is a local shard."""
 
   mesh: object
   tp_size: int
@@ -60,7 +50,7 @@ class ShardSpec:
 
 
 class TpShardLinearMixin:
-  """Protocol mixin for TP-sharded quantized linear subclasses supporting SM120 overlap."""
+  """Protocol mixin for legacy DTensor-localized quantized TP layers."""
 
   _cache_dit_tp_spec: ShardSpec
   _overlap_plan: int | dict[int, int] | None
@@ -70,7 +60,6 @@ class TpShardLinearMixin:
     self._overlap_plan = None
 
   def tp_overlap_spec(self) -> tuple[int, int, str] | None:
-    """Return ``(Npad, Kpad, mode)`` if this shard supports SM120 rowwise overlap."""
     return None
 
   def is_tp_overlap_active(self) -> bool:
@@ -169,17 +158,7 @@ def _local_shard_forward(self, x: torch.Tensor) -> torch.Tensor:
 
 
 def resolve_style_flags(style_flags: dict, name: str) -> tuple[bool, bool]:
-  """Resolve ``(input_replicate, output_replicate)`` for an absolute module path.
-
-  Planners record ``_tp_layer_style_flags`` per block, keyed by names relative to the block, so
-  the longest key matching ``name`` on a boundary wins. This keeps ``to_q`` from shadowing
-  ``attn.to_q`` when both are present.
-
-  :param style_flags: ``{relative_layer_name: (input_replicate, output_replicate)}``.
-  :param name: Absolute module path inside the transformer.
-  :returns: The replicate flags, or ``(False, False)`` when no key matches.
-  """
-
+  """Resolve ``(input_replicate, output_replicate)`` for an absolute module path."""
   matched = None
   for key in style_flags:
     if name == key or name.endswith(f".{key}"):
@@ -190,49 +169,24 @@ def resolve_style_flags(style_flags: dict, name: str) -> tuple[bool, bool]:
   return style_flags[matched]
 
 
-def is_torchao_quantized_weight(weight: object) -> bool:
-  """Whether ``weight`` is a TorchAO inference tensor subclass."""
-  return (type(weight).__module__.startswith("torchao") and hasattr(weight, "dequantize"))
+def resolve_local_weight(
+  module: torch.nn.Module,
+) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor], Optional[ShardSpec]]]:
+  """Return the local bf16 shard of a DTensor weight, or ``None`` for plain weights."""
+  from torch.distributed.tensor import DTensor
 
-
-def dequantize_torchao_weights(module: torch.nn.Module) -> int:
-  """Replace quantized TorchAO linear weights with dense bf16 parameters.
-
-  Quantized checkpoints are restored with tensor-subclass weights, which DTensor cannot shard.
-  Dequantizing before the TP plan lets PyTorch shard ordinary parameters; the quantizer re-quantizes
-  the local shards afterwards.
-
-  :param module: Transformer whose linear weights should be densified.
-  :returns: Number of dequantized layers.
-  """
-  count = 0
-  for submodule in module.modules():
-    weight = getattr(submodule, "weight", None)
-    if not is_torchao_quantized_weight(weight):
-      continue
-    dense = weight.dequantize()
-    dtype = getattr(weight, "orig_dtype", dense.dtype)
-    submodule.weight = torch.nn.Parameter(dense.to(dtype=dtype).contiguous(), requires_grad=False)
-    if hasattr(submodule, "_is_inner_quantized"):
-      del submodule._is_inner_quantized
-    count += 1
-  return count
-
-
-def clear_tp_hooks(module: torch.nn.Module) -> None:
-  """Remove the hooks ``distribute_module`` installed on a tensor-parallel layer."""
-  for attr in (
-      "_forward_pre_hooks",
-      "_forward_hooks",
-      "_backward_pre_hooks",
-      "_backward_hooks",
-      "_full_backward_hooks",
-      "_state_dict_hooks",
-      "_load_state_dict_pre_hooks",
-  ):
-    hooks = getattr(module, attr, None)
-    if isinstance(hooks, dict):
-      hooks.clear()
+  weight = getattr(module, "weight", None)
+  if not isinstance(weight, DTensor):
+    return None
+  full_in = getattr(module, "in_features", 0)
+  full_out = getattr(module, "out_features", 0)
+  spec = spec_from_dtensor(weight, full_in, full_out)
+  local_w = weight.to_local().contiguous()
+  bias = getattr(module, "bias", None)
+  local_b = None
+  if bias is not None:
+    local_b = bias.to_local().contiguous() if isinstance(bias, DTensor) else bias.contiguous()
+  return local_w, local_b, spec
 
 
 def localize_linear(
@@ -260,14 +214,28 @@ def localize_linear(
   return local, spec
 
 
+def clear_tp_hooks(module: torch.nn.Module) -> None:
+  """Remove the hooks ``distribute_module`` installed on a tensor-parallel layer."""
+  for attr in (
+      "_forward_pre_hooks",
+      "_forward_hooks",
+      "_backward_pre_hooks",
+      "_backward_hooks",
+      "_full_backward_hooks",
+      "_state_dict_hooks",
+      "_load_state_dict_pre_hooks",
+  ):
+    hooks = getattr(module, attr, None)
+    if isinstance(hooks, dict):
+      hooks.clear()
+
+
 def install_sharded_linear(module: torch.nn.Module, spec: ShardSpec) -> None:
   """Run ``module`` as a local quantized shard with explicit TP collectives."""
-  from ..logger import init_logger
-
   previous = getattr(module, "forward", None)
   if previous is not None and getattr(previous, "__func__",
                                       None) not in (torch.nn.Linear.forward, None):
-    init_logger(__name__).warning(
+    logger.warning(
       "Overriding a patched forward on a quantized TP layer (%s); check that no CP/offload hook "
       "depends on it.", module.__class__.__name__)
   clear_tp_hooks(module)
@@ -275,21 +243,190 @@ def install_sharded_linear(module: torch.nn.Module, spec: ShardSpec) -> None:
   module.forward = types.MethodType(_local_shard_forward, module)
 
 
-def resolve_local_weight(
-  module: torch.nn.Module,
-) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor], Optional[ShardSpec]]]:
-  """Return the local bf16 shard of a DTensor weight, or ``None`` for plain weights."""
-  from torch.distributed.tensor import DTensor
+def _restore_fused_mlp_forwards(module: torch.nn.Module) -> int:
+  """Undo native fused-MLP forward patches before replacing quantized layers."""
+  restored = 0
+  for submodule in module.modules():
+    for prefix in ("fp8", "fp4"):
+      original = getattr(submodule, f"_{prefix}_original_forward", None)
+      if original is None:
+        continue
+      submodule.forward = original
+      delattr(submodule, f"_{prefix}_original_forward")
+      restored += 1
+  for prefix in ("fp8", "fp4"):
+    if hasattr(module, f"_{prefix}_fused_mlp_targets"):
+      delattr(module, f"_{prefix}_fused_mlp_targets")
+  return restored
 
-  weight = getattr(module, "weight", None)
-  if not isinstance(weight, DTensor):
-    return None
-  full_in = getattr(module, "in_features", 0)
-  full_out = getattr(module, "out_features", 0)
-  spec = spec_from_dtensor(weight, full_in, full_out)
-  local_w = weight.to_local().contiguous()
-  bias = getattr(module, "bias", None)
-  local_b = None
-  if bias is not None:
-    local_b = bias.to_local().contiguous() if isinstance(bias, DTensor) else bias.contiguous()
-  return local_w, local_b, spec
+
+def dequantize_native_weights(module: torch.nn.Module) -> int:
+  """Replace native FP8/NVFP4 modules with dense bf16 ``nn.Linear`` layers."""
+  from .fp4.linear import NVFP4Linear
+  from .fp8.linear import QW8A8Linear
+  from ..distributed.tensor_parallel.sharding import replace_submodule
+
+  _restore_fused_mlp_forwards(module)
+  replaced = 0
+  for name, child in list(module.named_modules()):
+    if not name or not isinstance(child, (QW8A8Linear, NVFP4Linear)):
+      continue
+    dense_weight = child.dequantize_weight()
+    dense = torch.nn.Linear(
+      child.in_features,
+      child.out_features,
+      bias=child.bias is not None,
+      device=dense_weight.device,
+      dtype=torch.bfloat16,
+    )
+    with torch.no_grad():
+      dense.weight.copy_(dense_weight)
+      if child.bias is not None:
+        dense.bias.copy_(child.bias[:child.out_features])
+    is_fp8 = isinstance(child, QW8A8Linear)
+    dense._cache_dit_native_kind = "fp8" if is_fp8 else "fp4"
+    dense._cache_dit_native_mode = child.mode if is_fp8 else None
+    replace_submodule(module, name, dense)
+    replaced += 1
+  return replaced
+
+
+def reject_tp_sp_per_tensor_fp8(layer: torch.nn.Module, mode: str) -> None:
+  """Fail fast when a sequence-parallel TP layer is assigned per-tensor FP8."""
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  if (mode == "per_tensor" and isinstance(layer, TensorParallelLinear)
+      and (layer.layout.input_layout == "shard_seq" or layer.layout.output_layout == "shard_seq")):
+    from ..distributed.config import validate_tp_compatibility
+
+    validate_tp_compatibility(tp_sequence_parallel=True, quant_type="float8_per_tensor")
+
+
+def requantize_native_shards(module: torch.nn.Module) -> int:
+  """Re-quantize rank-local bf16 shards of densified native FP8/NVFP4 layers."""
+  from .fp4.linear import NVFP4Linear
+  from .fp4.passes import apply_fused_mlp_passes as apply_fp4_fused_mlp_passes
+  from .fp8.linear import QW8A8Linear
+  from .fp8.passes import apply_fused_mlp_passes as apply_fp8_fused_mlp_passes
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+  from ..distributed.tensor_parallel.sharding import replace_submodule
+
+  replaced = 0
+  sharded = False
+  for name, child in list(module.named_modules()):
+    kind = getattr(child, "_cache_dit_native_kind", None) if name else None
+    if kind is None:
+      continue
+    is_tp = isinstance(child, TensorParallelLinear)
+    if kind == "fp8":
+      reject_tp_sp_per_tensor_fp8(child, child._cache_dit_native_mode)
+    if is_tp:
+      quantized: QW8A8Linear | NVFP4Linear = (QW8A8Linear.from_linear(
+        child.linear, child._cache_dit_native_mode) if kind == "fp8" else NVFP4Linear.from_linear(
+          child.linear))
+      child.replace_local_linear(quantized)
+      delattr(child, "_cache_dit_native_kind")
+      delattr(child, "_cache_dit_native_mode")
+      sharded = True
+      replaced += 1
+      continue
+    quantized = (QW8A8Linear.from_linear(child, child._cache_dit_native_mode)
+                 if kind == "fp8" else NVFP4Linear.from_linear(child))
+    replace_submodule(module, name, quantized)
+    replaced += 1
+
+  config = getattr(module, "_quantize_config", None)
+  if config is not None and config.fp8_fused_mlp:
+    module._fp8_fused_mlp_targets = apply_fp8_fused_mlp_passes(module)
+  # TODO(tp-sp): support TP-sharded native NVFP4 layers in requantize_native_shards fp4_fused_mlp.
+  if config is not None and config.fp4_fused_mlp and sharded:
+    logger.warning(
+      "FP4 fused MLP passes are disabled for TP-sharded native layers: they call quantized "
+      "GEMMs directly and bypass the per-layer collective.")
+  elif config is not None and config.fp4_fused_mlp:
+    module._fp4_fused_mlp_targets = apply_fp4_fused_mlp_passes(module)
+  if replaced:
+    module._is_quantized = True
+  return replaced
+
+
+def is_torchao_quantized_weight(weight: object) -> bool:
+  """Whether ``weight`` is a TorchAO inference tensor subclass."""
+  return type(weight).__module__.startswith("torchao") and hasattr(weight, "dequantize")
+
+
+def dequantize_torchao_weights(module: torch.nn.Module) -> int:
+  """Replace quantized TorchAO linear weights with dense bf16 parameters."""
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  count = 0
+  for submodule in module.modules():
+    if isinstance(submodule, TensorParallelLinear):
+      continue
+    weight = getattr(submodule, "weight", None)
+    if not is_torchao_quantized_weight(weight):
+      continue
+    dense = weight.dequantize()
+    dtype = getattr(weight, "orig_dtype", dense.dtype)
+    submodule.weight = torch.nn.Parameter(dense.to(dtype=dtype).contiguous(), requires_grad=False)
+    if hasattr(submodule, "_is_inner_quantized"):
+      del submodule._is_inner_quantized
+    count += 1
+  return count
+
+
+def iter_quantizable_linears(
+  region: torch.nn.Module,
+  prefix: str,
+  seen_linears: set[int],
+) -> Iterator[tuple[str, str, torch.nn.Module, torch.nn.Linear, tuple[str, ...]]]:
+  """Yield ``(local_name, full_name, target, inner_linear, candidate_names)`` once per linear."""
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  for local_name, child in list(region.named_modules()):
+    is_tp = isinstance(child, TensorParallelLinear)
+    inner = child.linear if is_tp else child
+    if not isinstance(inner, torch.nn.Linear) or id(inner) in seen_linears:
+      continue
+    seen_linears.add(id(inner))
+    full_name = f"{prefix}.{local_name}" if prefix and local_name else (local_name or prefix)
+    candidate_names = (full_name, *child._source_layer_names) if is_tp else (full_name, )
+    yield local_name, full_name, child, inner, candidate_names
+
+
+def resolve_layer_quant_type(
+  full_name: str | tuple[str, ...],
+  base_type: str,
+  precision_plan: dict[str, str] | None,
+) -> str:
+  """Resolve the effective quantization type for one layer using longest pattern match."""
+  if not precision_plan:
+    return base_type
+  names = (full_name, ) if isinstance(full_name, str) else full_name
+  matches = [(pattern, qtype) for pattern, qtype in precision_plan.items()
+             if any(pattern in name for name in names)]
+  if not matches:
+    return base_type
+  return max(matches, key=lambda item: len(item[0]))[1]
+
+
+__all__ = [
+  "ShardSpec",
+  "TpShardLinearMixin",
+  "clear_tp_hooks",
+  "dequantize_native_weights",
+  "dequantize_torchao_weights",
+  "finalize_non_rowwise_output",
+  "install_sharded_linear",
+  "is_torchao_quantized_weight",
+  "iter_quantizable_linears",
+  "localize_linear",
+  "prepare_non_rowwise_input",
+  "reject_tp_sp_per_tensor_fp8",
+  "requantize_native_shards",
+  "resolve_layer_quant_type",
+  "resolve_local_weight",
+  "resolve_style_flags",
+  "slice_rowwise_input",
+  "spec_from_dtensor",
+]

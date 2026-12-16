@@ -96,6 +96,7 @@ def _is_supported_cuda_sm_target(sm: str) -> bool:
   return capability >= 89 and capability != 90
 
 
+# TODO(tp-sp): decouple BF16 gc_tp from SM120a FP8/SVDQ and add SM121a/SM90 family filtering.
 def _include_fp8_overlap(sm_targets: list[str] | tuple[str, ...]) -> bool:
   return "120a" in sm_targets
 

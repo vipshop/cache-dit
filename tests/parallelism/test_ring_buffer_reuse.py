@@ -7,8 +7,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from cache_dit.distributed.communicate.primitives import _RingP2PComm
-from cache_dit.distributed.parallel.ring import RingAttention
-import cache_dit.distributed.parallel.ring as ring_module
+from cache_dit.distributed.context_parallel.ring import RingAttention
+import cache_dit.distributed.context_parallel.ring as ring_module
 
 
 class _FakeMesh:

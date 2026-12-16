@@ -8,6 +8,7 @@ import textwrap
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 from ..forward_pattern import ForwardPattern
+from ..cache_contexts.cache_config import normalize_cache_mode
 from .auto_probe import (
   HIDDEN_STATES_KEY,
   ProbeCall,
@@ -1005,26 +1006,22 @@ def _capture_transformer_inputs(
 
   captured: Dict[str, Any] = {}
 
-  def _make_capture_hook():
-
-    def _capture_hook(module: torch.nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
-      if captured:
-        return
-      inputs = dict(kwargs)
-      signature = inspect.signature(module.forward)
-      names = [
-        name for name, param in signature.parameters.items()
-        if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
-      ]
-      for name, value in zip(names, args):
-        inputs[name] = value
-      captured.update(inputs)
-      raise _ProbeCaptured()
-
-    return _capture_hook
+  def _capture_hook(module: torch.nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
+    if captured:
+      return
+    inputs = dict(kwargs)
+    signature = inspect.signature(module.forward)
+    names = [
+      name for name, param in signature.parameters.items()
+      if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
+    ]
+    for name, value in zip(names, args):
+      inputs[name] = value
+    captured.update(inputs)
+    raise _ProbeCaptured()
 
   handles = [
-    transformer.register_forward_pre_hook(_make_capture_hook(), with_kwargs=True)
+    transformer.register_forward_pre_hook(_capture_hook, with_kwargs=True)
     for transformer in transformers
   ]
   try:
@@ -1197,6 +1194,21 @@ class AutoBlockAdapter(BlockAdapter):
 
   The transformer's first forward call is captured from that run and the run is aborted right
   after, so no denoising step executes. `probe_inputs` remains available for transformer-only use.
+
+  Cache mode decides whether extra work in the transformer's block loop is allowed. Cache v1
+  collapses the block list into a one-element wrapper, so the upstream `for block in blocks:` loop
+  runs once and any other loop-body operations, per-layer arguments or accumulated state would be
+  lost. In v1 this adapter therefore rejects such stacks from the probe invariants and AST scan
+  (`_check_loop_body_invariants`, `_check_loop_body_source`) and installs a probe guard for
+  optional per-layer switches. Cache v2 wraps each block call in place and leaves the transformer
+  loop untouched, so loop-body operations keep executing and are not a rejection reason; those
+  v1-only checks and the probe guard are skipped. Pattern inference still has to prove the
+  per-block I/O contract (for example, a loop that rewrites the hidden stream between blocks
+  cannot identify the evolving stream and is still rejected). The deferred probe receives the
+  effective mode from `enable_cache` before running; an eager probe (`probe_now=True`,
+  `probe_inputs` or `probe_fn`) that targets v2 must pass `cache_mode="v2"` at construction. A
+  deferred adapter carrying a legacy `patch_functor` applies it for v1 during construction, so
+  targeting v2 requires a fresh model/adapter without that functor.
   """
 
   # Probe inputs for `transformer.forward`: a dict of kwargs or a callable returning one. Only
@@ -1230,6 +1242,10 @@ class AutoBlockAdapter(BlockAdapter):
   stacks_policy: str = dataclasses.field(default="longest",
                                          metadata={"allowed_values": ["longest", "all"]})
 
+  # Effective cache implementation, set before probing. Deferred probes receive it from
+  # `enable_cache`; eager probes targeting v2 must pass `cache_mode="v2"` explicitly.
+  cache_mode: Optional[str] = None
+
   def __post_init__(self):
     if self.skip_post_init:
       return
@@ -1258,9 +1274,8 @@ class AutoBlockAdapter(BlockAdapter):
                          "so a probe would read the wrapper's contract instead of the block's. "
                          "Build the adapter before enabling cache.")
 
-    # The functor rewrites block forwards, so it must be applied before the probe reads the
-    # contract: probing the stock forwards would describe a contract the wrapper never sees.
-    self.maybe_patchify()
+    # The effective mode is known before probing; v2 observes stock block contracts.
+    self.apply_patch_functor(self.cache_mode, transformers)
 
     if self.probe_fn is None and self.probe_inputs is None and not self.probe_now:
       # Deferred probing wraps the pipeline's `__call__`. A transformer-only adapter has no
@@ -1277,13 +1292,9 @@ class AutoBlockAdapter(BlockAdapter):
       # run is needed. `enable_cache` routes this to `AutoCacheAdapter`, which probes and wires
       # the cache from inside that first call.
       self._deferred_transformers = transformers
-      # The first denoiser is what `enable_cache`, the Ray worker and the release path have always
-      # read; it stays as the marker that a probe is still pending.
+      # The first denoiser stays as the pending-probe marker for `enable_cache` and Ray workers.
       self._deferred_transformer = transformers[0]
-      # Backfill the field so later stages that read `adapter.transformer` -- parallelism and
-      # quantization dispatch in particular -- see the real modules before the probe has run. Every
-      # denoiser is listed, otherwise `auto=True` with a parallel or quantize config would only
-      # reach the first one.
+      # Backfill all denoisers so downstream parallelism and quantization dispatch reach every one.
       self.transformer = transformers[0] if len(transformers) == 1 else list(transformers)
       return
 
@@ -1304,8 +1315,19 @@ class AutoBlockAdapter(BlockAdapter):
 
     if isinstance(pipe_or_transformer,
                   torch.nn.Module) and not hasattr(pipe_or_transformer, "transformer"):
-      return cls(transformer=pipe_or_transformer, **kwargs)
-    return cls(pipe=pipe_or_transformer, **kwargs)
+      reason = getattr(pipe_or_transformer, "_cache_dit_v2_unsupported_reason", None)
+      obj = cls(transformer=pipe_or_transformer, **kwargs)
+      if reason and kwargs.get("v2_unsupported_reason") is None:
+        obj.v2_unsupported_reason = reason
+      return obj
+    reason = getattr(pipe_or_transformer, "_cache_dit_v2_unsupported_reason", None)
+    if reason is None:
+      reason = getattr(getattr(pipe_or_transformer, "transformer", None),
+                       "_cache_dit_v2_unsupported_reason", None)
+    obj = cls(pipe=pipe_or_transformer, **kwargs)
+    if reason and kwargs.get("v2_unsupported_reason") is None:
+      obj.v2_unsupported_reason = reason
+    return obj
 
   @classmethod
   def from_legacy(cls, adapter: BlockAdapter, **kwargs: Any) -> "AutoBlockAdapter":
@@ -1330,20 +1352,24 @@ class AutoBlockAdapter(BlockAdapter):
     if adapter.blocks_policy != "max":
       logger.warning(f"`blocks_policy={adapter.blocks_policy}` is ignored: stack selection uses "
                      "`stacks_policy` or `include_blocks_names` / `exclude_blocks_names`.")
-    return cls(
+    obj = cls(
       pipe=adapter.pipe,
       transformer=adapter.transformer,
       patch_functor=adapter.patch_functor,
       params_modifiers=adapter.params_modifiers,
       dummy_blocks_names=adapter.dummy_blocks_names,
       has_separate_cfg=adapter.has_separate_cfg,
+      v2_contract=adapter.v2_contract,
+      v2_normalization=adapter.v2_normalization,
+      v2_unsupported_reason=adapter.v2_unsupported_reason,
       **kwargs,
     )
+    return obj
 
   def _finish_post_init(self) -> None:
     """Run the base post-init steps that follow block discovery."""
 
-    # `maybe_patchify` already ran, so the base post-init is replayed without it.
+    # Block discovery and any v1 functor have already run.
     self.maybe_fill_attrs()
     self.maybe_skip_checks()
     # `maybe_skip_checks` re-enables the signature check for diffusers transformers, but the probe
@@ -1368,9 +1394,9 @@ class AutoBlockAdapter(BlockAdapter):
     :returns: The transformers to probe, empty when there is nothing to probe yet.
     """
 
+    if isinstance(self.transformer, list):
+      return list(self.transformer)
     if self.transformer is not None:
-      if isinstance(self.transformer, list):
-        return list(self.transformer)
       return [self.transformer]
     if isinstance(self.pipe, FakeDiffusionPipeline):
       transformer = self.pipe.transformer
@@ -1388,30 +1414,23 @@ class AutoBlockAdapter(BlockAdapter):
 
     :param transformers: Transformers to probe, in execution order.
     :param captured_inputs: Real `transformer.forward` kwargs captured from the first inference,
-      used for every transformer. A probe only reads the block I/O contract, so the inputs one
-      denoiser was called with describe the others as well when their forward signatures match --
-      which is what a staged pipeline such as Wan 2.2 needs, since reaching the second denoiser
-      would otherwise mean running the schedule past its boundary.
+      reused across denoisers so a staged pipeline does not have to run past its boundary.
     """
 
+    self.apply_patch_functor(self.cache_mode, transformers)
+    if self.probe_fn is not None and self.probe_inputs is not None:
+      raise ValueError("Pass either `probe_fn` or `probe_inputs`, not both: `probe_fn` lets the "
+                       "pipeline build the transformer inputs itself.")
+    if self.probe_fn is not None:
+      captured_inputs = _capture_transformer_inputs(transformers, self.probe_fn)
     all_blocks: List[List[torch.nn.ModuleList]] = []
     all_blocks_name: List[List[str]] = []
     all_patterns: List[List[ForwardPattern]] = []
-    if self.probe_fn is not None:
-      # `probe_fn` drives the pipeline once and captures whichever denoiser it reaches first, the
-      # same way the deferred path does. Capturing per transformer would run the pipeline once per
-      # denoiser and fail outright on a staged one, whose second denoiser is never reached in a
-      # short probe run.
-      if self.probe_inputs is not None:
-        raise ValueError("Pass either `probe_fn` or `probe_inputs`, not both: `probe_fn` lets the "
-                         "pipeline build the transformer inputs itself.")
-      captured_inputs = _capture_transformer_inputs(transformers, self.probe_fn)
     for index, transformer in enumerate(transformers):
       try:
         blocks, blocks_name, patterns = self._probe_one(transformer, captured_inputs)
       except (ValueError, RuntimeError) as e:
-        # The denoisers of a staged pipeline usually share one class, so the probe's own message
-        # cannot say which half failed.
+        # Denoisers in a staged pipeline usually share a class, so name which half failed.
         if len(transformers) > 1:
           raise type(e)(f"denoiser {index + 1} of {len(transformers)} "
                         f"({transformer.__class__.__name__}): {e}") from e
@@ -1422,10 +1441,8 @@ class AutoBlockAdapter(BlockAdapter):
 
     single = len(transformers) == 1
     self.transformer = transformers[0] if single else list(transformers)
-    # A single transformer keeps the flat layout the handwritten adapters use; several transformers
-    # use one stack list per transformer, which is what `BlockAdapter.normalize` reads as "already
-    # grouped". A flat list of every stack would be read as one transformer's stacks instead, and
-    # its length assert would reject the adapter.
+    # Single denoiser keeps the flat layout; multiple denoisers use one stack list per transformer
+    # so `BlockAdapter.normalize` reads them as already grouped.
     self.blocks = all_blocks[0] if single else all_blocks
     self.blocks_name = all_blocks_name[0] if single else all_blocks_name
     self.forward_pattern = all_patterns[0] if single else all_patterns
@@ -1443,12 +1460,7 @@ class AutoBlockAdapter(BlockAdapter):
     transformer: torch.nn.Module,
     captured_inputs: Optional[Dict[str, Any]] = None,
   ) -> Tuple[List[torch.nn.ModuleList], List[str], List[ForwardPattern]]:
-    """Discover the block stacks and forward patterns of one transformer.
-
-    :param transformer: Transformer to probe.
-    :param captured_inputs: Real `transformer.forward` kwargs captured from the first inference.
-    :returns: The selected stacks, their names and their inferred patterns.
-    """
+    """Discover the block stacks and forward patterns of one transformer."""
 
     stacks, rejected = _collect_stacks(transformer)
     if rejected:
@@ -1492,12 +1504,16 @@ class AutoBlockAdapter(BlockAdapter):
       if calls is None:
         skipped.append(stack.name)
         continue
-      # A loop body that carries per-layer state would be dropped by the wrapper, so it is
-      # rejected here rather than cached into a silently wrong result. The probe checks what the
-      # blocks receive and return; the source check covers the Python around the call, which
-      # leaves no trace in the observed calls.
-      _check_loop_body_invariants(calls, stack.name)
-      branch_names |= _check_loop_body_source(transformer, stack.name)
+      # These two gates belong to cache v1 only. V1 replaces the ModuleList with a one-element
+      # wrapper, so the upstream loop runs once and extra loop-body statements, per-layer values
+      # or accumulated state would be lost -- reject them instead of caching a wrong surface.
+      # Cache v2 wraps each block call in place and leaves transformer.forward and the loop
+      # untouched, so all loop-body work still executes and must not reject the stack. Pattern
+      # inference below still verifies the per-block I/O contract (an evolving hidden stream
+      # rewritten between blocks stays ambiguous and is rejected in both modes).
+      if normalize_cache_mode(self.cache_mode) != "v2":
+        _check_loop_body_invariants(calls, stack.name)
+        branch_names |= _check_loop_body_source(transformer, stack.name)
       pattern = _infer_pattern(calls, stack.name)
       logger.info(f"Auto selected stack '{stack.name}': {stack.blocks[0].__class__.__name__} "
                   f"x{len(stack.blocks)}, pattern {pattern}, "
@@ -1516,8 +1532,11 @@ class AutoBlockAdapter(BlockAdapter):
         "`exclude_blocks_names` to leave them uncached, or set the block adapter manually.")
 
     # Installed only once the adapter is known to be usable: a hook left behind by a failed probe
-    # would refuse every later forward of a transformer that is not cached at all.
-    spec = self._resolve_probe_guard(transformer, probe_inputs, branch_names)
+    # would refuse every later forward of a transformer that is not cached at all. The runtime
+    # guard is also v1-only: it protects the collapsed loop from an optional per-layer argument
+    # the probe left off, while v2 preserves the stock loop and needs no guard.
+    spec = (None if normalize_cache_mode(self.cache_mode) == "v2" else self._resolve_probe_guard(
+      transformer, probe_inputs, branch_names))
     self._remember_probe_guard(transformer, spec)
     if spec is not None:
       self._install_probe_guard(transformer, spec[0], spec[1])
@@ -1706,6 +1725,12 @@ class AutoBlockAdapter(BlockAdapter):
 
     if not self.probe_fake:
       return False
+    if (getattr(transformer, "_parallelism_config", None) is not None
+        or getattr(transformer, "_cache_dit_tp_runtime", None) is not None):
+      logger.info(
+        f"{transformer.__class__.__name__} is parallelized, so the auto probe runs with real "
+        "tensors instead of FakeTensorMode.")
+      return False
     meta_params = [
       name for name, param in transformer.named_parameters() if param.device.type == "meta"
     ]
@@ -1717,22 +1742,15 @@ class AutoBlockAdapter(BlockAdapter):
       "fake ones: fake activations cannot mix with meta weights.")
     return False
 
-  def _resolve_probe_inputs(self,
-                            transformer: torch.nn.Module,
-                            captured_inputs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Decide which inputs one transformer's probe forward runs with.
-
-    Explicit inputs win over captured ones, so a caller can still override the probe for a
-    transformer whose signature the captured kwargs do not fit.
-
-    :param transformer: Transformer about to be probed.
-    :param captured_inputs: Real `transformer.forward` kwargs captured from the first inference.
-    :returns: Keyword arguments for `transformer.forward`.
-    """
+  def _resolve_probe_inputs(
+    self,
+    transformer: torch.nn.Module,
+    captured_inputs: Optional[Dict[str, Any]] = None,
+  ) -> Dict[str, Any]:
+    """Decide which inputs one transformer's probe forward runs with."""
 
     if self.probe_fn is not None:
-      # Already captured once in `_auto_populate`, so every denoiser reuses it. Capturing again
-      # here would run the pipeline once per denoiser and fail on a staged one.
+      # Already captured once in `_auto_populate` so every denoiser reuses it.
       return captured_inputs if captured_inputs is not None else {}
     if callable(self.probe_inputs):
       # The callable may sample tensors, so it runs under the same forked RNG as the probe.

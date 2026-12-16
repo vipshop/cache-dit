@@ -31,15 +31,15 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from ...attention import _dispatch_attention_fn
-from ..parallel import (
+from ..context_parallel import (
   _ContextParallelInput,
   _ContextParallelModelPlan,
   _ContextParallelOutput,
 )
+from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
 from .register import (
   ContextParallelismPlanner,

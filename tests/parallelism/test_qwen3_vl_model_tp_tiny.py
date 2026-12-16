@@ -143,10 +143,13 @@ def _check_planner_contract(rank: int, world: int, device: str) -> None:
   assert planner_cls is Qwen3VLModelTensorParallelismPlanner, (
     f"Qwen3VLModel resolved to {planner_cls.__name__}")
 
-  parallelized, layer_plans = planner_cls()._apply(
-    text_encoder=model,
-    parallelism_config=ParallelismConfig(tp_size=world),
-  )
+  from cache_dit.distributed.tensor_parallel.sharding import use_legacy_dtensor_tp
+
+  with use_legacy_dtensor_tp():
+    parallelized, layer_plans = planner_cls()._apply(
+      text_encoder=model,
+      parallelism_config=ParallelismConfig(tp_size=world),
+    )
   # The wrapper must survive: callers keep using `pipe.text_encoder` and rely on
   # `.language_model`, and `TextEncoderParallelismPlanner.apply` records the plans on it.
   assert parallelized is model, "planner replaced the Qwen3VLModel wrapper"

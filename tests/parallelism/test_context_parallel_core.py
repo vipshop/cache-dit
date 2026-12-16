@@ -1,7 +1,7 @@
 import torch
-import cache_dit.distributed.parallel.context_parallel as cp_context
+import cache_dit.distributed.context_parallel.sharding as cp_context
 
-from cache_dit.distributed.parallel import (
+from cache_dit.distributed.context_parallel import (
   _ContextParallelConfig,
   _ContextParallelInput,
   _ContextParallelOutput,
@@ -11,12 +11,33 @@ from cache_dit.distributed.parallel import (
 )
 
 
-def test_cp_split_hook_import_is_not_silently_degraded():
-  """Guard the optional import so a wrong module path cannot pass silently."""
+def test_cp_split_hook_import_is_not_silently_degraded(monkeypatch):
+  """Guard optional split-hook imports for both normal load and missing-module fallback."""
+  import importlib.util
+  import sys
 
   from cache_dit.caching.cache_blocks import pattern_base
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
 
   assert pattern_base._CacheDiTContextParallelSplitHook is not None
+  assert not hasattr(pattern_base, "SequenceParallelSplitHook")
+
+  # The inner TP-SP hook is resolved through sys.modules only when present, keeping eager imports
+  # of cache_dit free of distributed.tensor_parallel.sequence_parallel.
+  monkeypatch.setitem(sys.modules, "cache_dit.distributed.tensor_parallel.sequence_parallel", None)
+  spec = importlib.util.spec_from_file_location(
+    "cache_dit.caching.cache_blocks._isolated_pattern_base",
+    pattern_base.__file__,
+  )
+  isolated = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(isolated)
+
+  # When all optional split hooks are unavailable, hook iteration stays a safe no-op.
+  isolated._CacheDiTContextParallelSplitHook = None
+  mod = torch.nn.Linear(4, 4)
+  HookRegistry.check_if_exists_or_initialize(mod).register_hook(ModelHook(), "noop")
+  probe = isolated.CachedBlocks_Pattern_Base.__new__(isolated.CachedBlocks_Pattern_Base)
+  assert list(probe._iter_cp_split_hooks(mod)) == []
 
 
 class _DiffusersLikeContextParallelConfig:
@@ -168,3 +189,32 @@ def test_apply_context_parallel_treats_output_tuple_as_single_gather_hook(monkey
   assert registered_hooks == [
     ("_ContextParallelGatherHook", "cp_output---proj"),
   ]
+
+
+def test_v1_fn_residual_uses_overridable_cp_hook_methods():
+  from cache_dit.caching.cache_blocks.pattern_base import CachedBlocks_Pattern_Base
+
+  wrapper = object.__new__(CachedBlocks_Pattern_Base)
+  torch.nn.Module.__init__(wrapper)
+  wrapper.transformer_blocks = torch.nn.ModuleList([torch.nn.Identity()])
+  hook = object()
+  calls = []
+
+  def iter_hooks(module):
+    calls.append(("iter", module))
+    return iter([hook])
+
+  def shard_fn(actual_hook, hidden_states, target_shape):
+    calls.append(("shard", actual_hook, target_shape))
+    return hidden_states[:, :1] * 3
+
+  wrapper._iter_cp_split_hooks = iter_hooks
+  wrapper._shard_with_cp_split_hook = shard_fn
+  original = torch.arange(6, dtype=torch.float32).reshape(1, 2, 3)
+  hidden = torch.ones(1, 1, 3)
+
+  actual = wrapper._get_Fn_residual(original, hidden)
+
+  assert torch.equal(actual, hidden - original[:, :1] * 3)
+  assert calls[0] == ("iter", wrapper.transformer_blocks[0])
+  assert calls[1] == ("shard", hook, hidden.shape)

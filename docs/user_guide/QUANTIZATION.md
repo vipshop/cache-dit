@@ -8,9 +8,9 @@ Quantization is a powerful technique to reduce the memory footprint and computat
 
 |Quantization Types| Description|Devices|
 |:---|:---|:---| 
-|<span style="color:#c77dff;">float8_per_row</span> |quantize weights and activations to float8 (<span style="color:green;">dynamic quantization</span>) with rowwise method. (**<span style="color:#c77dff;">recommended</span>**)|TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">>=sm100</span>|
-|<span style="color:#c77dff;">float8_per_tensor</span>|quantize weights and activations to float8 (<span style="color:green;">dynamic quantization</span>) with tensorwise method.|TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">>=sm100</span>|
-|<span style="color:#c77dff;">float8_per_block</span>|block-wise quantization weights and activations (<span style="color:green;">dynamic quantization</span>) to float8, which can provide better precision, activations's blocksize: (1, 128), weight's blocksize: (128, 128) |TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">>=sm100</span>|
+|<span style="color:#c77dff;">float8_per_row</span> |quantize weights and activations to float8 (<span style="color:green;">dynamic quantization</span>) with rowwise method. (**<span style="color:#c77dff;">recommended</span>**)|TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">sm120</span>|
+|<span style="color:#c77dff;">float8_per_tensor</span>|quantize weights and activations to float8 (<span style="color:green;">dynamic quantization</span>) with tensorwise method.|TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">sm120</span>|
+|<span style="color:#c77dff;">float8_per_block</span>|block-wise quantization weights and activations (<span style="color:green;">dynamic quantization</span>) to float8, which can provide better precision, activations's blocksize: (1, 128), weight's blocksize: (128, 128) |TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">float8_weight_only</span>|quantize <span style="color:green;">only weights</span> to float8, keep activations in full precision|<span style="color:#c77dff;">>=sm89</span>, Ada, Hopper or newer|
 |<span style="color:#c77dff;">int8_per_row</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with rowwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |<span style="color:#c77dff;">int8_per_tensor</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with tensorwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
@@ -38,7 +38,7 @@ VAE quantization is not available:
 
 | Option | Meaning |
 |:---|:---|
-| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`\|`mindiesd`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback`, `exclude_layers` (`+`-separated), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. |
+| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`\|`mindiesd`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback` (legacy PyTorch DTensor TP fallback; native zero-DTensor TP ignores it), `exclude_layers` (`+`-separated), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. |
 | `--svdq-config "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, ...). Layerwise enable, placement and transfer options belong to `--offload-config 'svdq,...'`. |
 
 Convenience aliases: `float8` / `fp8` expand to `float8_per_row`; append `torchao` or `cache_dit`
@@ -59,7 +59,7 @@ python3 -m cache_dit.generate flux \
 The three online FP8 types can run on two independent backends:
 
 - <span style="color:#c77dff;">torchao</span>: the historical path, using TorchAO's Float8Tensor. `per_row` and `per_tensor` use `torch._scaled_mm`; `per_block` uses TorchAO's Triton blockwise GEMM. Requires torchao and works on <span style="color:#c77dff;">>=sm89</span>.
-- <span style="color:#c77dff;">cache_dit</span>: Cache-DiT's own E4M3 quantize plus a GEMM selected by `use_native`. It has no torchao runtime dependency, supports the same three granularities, and currently requires <span style="color:#c77dff;">sm100 or newer</span>. CUDA Graph-safe; pre-quantized native checkpoints can be tensor-parallelized by densifying and re-quantizing local shards, while online native quantization still does not accept DTensor weights. `cache-dit-convert` can serialize all three native FP8 granularities into a complete pipeline checkpoint. `per_tensor_fallback` is a TorchAO/TP compatibility switch and has no effect on this backend. Under `torch.compile`, activation quantization switches to an equivalent pure-Torch implementation so Inductor can fuse it; eager keeps the custom quantize kernel.
+- <span style="color:#c77dff;">cache_dit</span>: Cache-DiT's own E4M3 quantize plus a GEMM selected by `use_native`. It has no torchao runtime dependency, supports the same three granularities, and currently requires <span style="color:#c77dff;">sm120</span>. CUDA Graph-safe; both online quantization and pre-quantized native checkpoints support the default PyTorch DTensor TP path and the explicit native zero-DTensor TP path (`tp_overlap=true` / `tp_sequence_parallel=true`, including TP2 2D sequence parallelism and SM120 overlap). `cache-dit-convert` can serialize all three native FP8 granularities into a complete pipeline checkpoint. `per_tensor_fallback` is a TorchAO-backend compatibility switch for the default DTensor TP path and this native FP8 backend ignores it; native zero-DTensor TP quantizes plain local layers directly. Under `torch.compile`, activation quantization switches to an equivalent pure-Torch implementation so Inductor can fuse it; eager keeps the custom quantize kernel.
 
 For the cache-dit FP8 backend, `fp8_gemm` uses the native CUTLASS collective by default for all three modes. `use_native=False` selects the `torch._scaled_mm` reference path for per-row and per-tensor; per-block always uses the native blockwise path. Unsupported Linear shapes are handled through automatic padding and output slicing, so users do not need to align layer dimensions manually.
 
@@ -82,9 +82,9 @@ python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
 
 The native backend keeps the exact TorchAO granularity semantics: `float8_per_row` means per-token activations and per-output-channel weights (per-col of the mathematical `B`), `float8_per_tensor` uses one scale for the whole tensor, and `float8_per_block` uses activation blocks of `(1, 128)` and weight blocks of `(128, 128)` with a rescale after every 128 K elements. The low-level `fp8_gemm` accepts `use_native`; leave it enabled for the default CUTLASS path, or disable it to compare per-row/per-tensor against `torch._scaled_mm`.
 
-### SM120 rowwise TP overlap
+### SM120 TP overlap (AR / 2D SP RS & AG)
 
-Online native FP8 (`backend="cache_dit"`, `QW8A8ShardLinear`), serialized native FP8 checkpoints, SVDQ W8A8 (`SVDQW8A8ShardLinear`, `svdq_fp8_*`), and unquantized BF16 `RowwiseParallel` layers support SM120 rowwise GEMM + PCIe AllReduce overlap. Rowwise TP splits K across ranks; each rank computes row segments of its local GEMM concurrently with PCIe AllReduce over a shared 4 MiB chunked symmetric-memory workspace, crops to the logical width, and adds bias once on the reduced BF16 output (`all_reduce(x @ W_r^T) + bias`).
+Online native FP8 (`backend="cache_dit"`), serialized native FP8 checkpoints, SVDQ W8A8 (`svdq_fp8_*`, AR and TP2 2D SP ReduceScatter / AllGather), and unquantized BF16 TP layers support SM120 GEMM + PCIe communication overlap. For rowwise TP (`all_reduce` / `reduce_scatter`), each rank overlaps row-segmented GEMM with PCIe copy-engine transfer over a shared symmetric-memory workspace and adds bias once after reduction. Under TP2 2D sequence parallelism (`tp_sequence_parallel=true`), colwise layers also overlap copy-engine AllGather with full-SM local GEMM. Rowwise AR/RS layers (with or without bias) and bias-free colwise AG layers are bit-exact against the non-overlap path; FP8 colwise AG with `bias=True` adds bias after BF16 GEMM (≤1 ULP BF16 vs. FP32 epilogue). Both `tp_overlap=true` and `tp_sequence_parallel=true` explicitly opt into the native zero-DTensor TP runtime; plain `tp=N` keeps the default PyTorch DTensor TP path.
 
 On the CLI or in `ParallelismConfig`, enable it with the boolean flag `tp_overlap=true` (`ParallelismConfig(tp_size=2|4, tp_overlap=True)`, including hybrid CP+TP):
 
@@ -96,9 +96,9 @@ CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate flux \
   --compile-config 'transformer'
 ```
 
-`tp_overlap=True` fails fast with `RuntimeError` if any prerequisite is unmet: non-SM120 GPU, missing SM120a CUDA extension or PyTorch ordered custom-op effects, TP ranks without distinct peer-accessible local GPUs, `NCCL_P2P_DISABLE=1`, `NCCL_P2P_LEVEL=LOC`, or symmetric-memory IPC failure. It uses a shared per-group `PcieWorkspace` with lazy per-`M` plan caching (supporting multi-stream models, dynamic shapes, `torch.compile(fullgraph=True)`, and CUDA Graph capture). It works with `torchrun`, `--launcher auto/ray/local`, and Ray (`use_ray=True` / `cache-dit-serve`, keeping peer GPUs visible via `RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1` and releasing sessions on worker shutdown). Online `fp8_fused_mlp=True` is rejected under TP, and `bitsandbytes_4bit` (`bnb_4bit`) is rejected with `tp_overlap=true`.
+`tp_overlap=True` fails fast with `RuntimeError` if any prerequisite is unmet (non-SM120 GPU, missing SM120a CUDA extension or ordered custom-op effects, unavailable peer P2P access, `NCCL_P2P_DISABLE=1`, `NCCL_P2P_LEVEL=LOC`, or IPC verification failure). It supports dynamic shapes, `torch.compile(fullgraph=True)`, CUDA Graph capture, `torchrun`, `--launcher auto/ray/local`, and Ray (`use_ray=True` / `cache-dit-serve`). Online native FP8 `fp8_fused_mlp=True` and native FP8 `QuantizeObserver` require the explicit native zero-DTensor TP runtime (`tp_overlap=true` / `tp_sequence_parallel=true`) and are rejected on the default PyTorch DTensor TP path; `fp8_fused_mlp=True` supports native TP, 2D SP, and `tp_overlap=True` for supported SwiGLU / GELU MLPs. `bitsandbytes_4bit` (`bnb_4bit`) is rejected with `tp_overlap=true` or `tp_sequence_parallel=true`. For Python API CUDA Graph capture, disable `graph_partition` via `cache_dit.set_compile_configs(cuda_graphs=True, tp_overlap=True)` or `options={"triton.cudagraphs": True, "graph_partition": False}` (see [CUDA_GRAPH.md](CUDA_GRAPH.md)).
 
-After the TP planner has sharded the model, low-level callers can also enter `tp_overlap_context` with the flattened row counts M used by inference. When `group` is omitted, the unique TP process group installed on the model's rowwise `QW8A8ShardLinear`, `SVDQW8A8ShardLinear`, or BF16 `RowwiseParallel` layers is inferred automatically (pass `group` explicitly only if the model spans multiple TP groups). All ranks enter before compilation or CUDA Graph capture and exit after the last replay; unprepared row counts fall back to the layer's normal whole GEMM and NCCL SUM.
+After the TP planner has sharded the model, low-level callers can also enter `tp_overlap_context` with the flattened row counts M used by inference. When `group` is omitted, the unique TP process group installed on the model is inferred automatically (pass `group` explicitly only if the model spans multiple TP groups). All ranks enter before compilation or CUDA Graph capture and exit after the last replay; unprepared row counts fall back to the layer's normal whole GEMM and collective.
 
 ```python
 from cache_dit.distributed.tp_overlap import tp_overlap_context
@@ -107,7 +107,7 @@ with tp_overlap_context(transformer, row_sizes=[1, 97]):
     output = transformer(**model_inputs)
 ```
 
-Before enabling `tp_overlap=true` on dual-socket hosts, verify with `nvidia-smi topo -m` that the TP group does not cross `SYS`/inter-socket links. Call `remove_parallelism_stats(transformer)` or `release_tp_overlap(pipe)` before `dist.destroy_process_group()`.
+Before enabling `tp_overlap=true` on dual-socket hosts, verify with `nvidia-smi topo -m` that the TP group does not cross `SYS`/inter-socket links. `disable_cache` releases cache hooks but keeps active persistent `tp_overlap` sessions alive because sharded `TensorParallelLinear` layers still depend on them for uncached inference. Call `remove_parallelism_stats(transformer)` or `release_tp_overlap(pipe)` before `dist.destroy_process_group()` (Ray workers release automatically on shutdown).
 
 ### Native FP8 Fused MLP
 
@@ -148,7 +148,7 @@ For GPUs with low memory capacity, we recommend using <span style="color:#c77dff
 
   - <span style="color:#c77dff;">float8_per_row</span>: quantize both weights and activations to float8 (dynamic quantization) with rowwise method.  
   - <span style="color:#c77dff;">float8_per_tensor</span>: quantize both weights and activations to float8 (dynamic quantization) with tensorwise method.  
-  - <span style="color:#c77dff;">float8_per_block</span>: block-wise quantization weights and activations (dynamic quantization) to float8, which can provide better precision, activations's blocksize: (1, 128), weight's blocksize: (128, 128). **NOT** supported for distributed inference for now.
+  - <span style="color:#c77dff;">float8_per_block</span>: block-wise quantization weights and activations (dynamic quantization) to float8, which can provide better precision, activations's blocksize: (1, 128), weight's blocksize: (128, 128). Supports CP and TP on both the default PyTorch DTensor path and the explicit native zero-DTensor TP path; `backend="cache_dit"` and SM120 overlap require the native opt-in (`tp_overlap=true` / `tp_sequence_parallel=true`). On the default TorchAO DTensor path, `float8_per_block` skips DTensor+bias layers and does not use `per_tensor_fallback` unless the layer is covered by `float8_per_row` or an explicit `precision_plan`.
   - <span style="color:#c77dff;">float8_weight_only</span>: quantize only weights to float8, keep activations in full precision.  
 
 Here are some examples of how to use quantization with cache-dit. You can directly specify the quantization config in the <span style="color:#c77dff;">enable_cache</span> API.
@@ -354,8 +354,13 @@ Requirements and limits:
 - Weight-only: activations are not quantized, so `mxfp4_weight_only` is the only
   public MXFP4 type (there is no W4A4 `mxfp4` entry, unlike `nvfp4`); select it with
   `--quantize-config quant_type=mxfp4_weight_only`.
-- Online-only: `calibrate_fn`, `serialize_to`, `precision_plan`, TP/DTensor
-  weights and MXFP4 checkpoint loading/serialization are not supported.
+- Online-only: `calibrate_fn`, `serialize_to`, `precision_plan`, and MXFP4
+  checkpoint loading/serialization are not supported. Online pure-local TP
+  quantization is supported on the explicit native zero-DTensor TP runtime
+  (`tp_overlap=true` / `tp_sequence_parallel=true`, each rank packs its local
+  `TensorParallelLinear` shard directly); on the default PyTorch DTensor TP path
+  MXFP4 refuses DTensor weights, skips those layers, and raises if no layer is
+  quantized.
 - `mxfp4_quantize_device` (`auto`/`cpu`/`cuda`, or `--quantize-config mxfp4_quantize_device=...`)
   selects where the one-time packing math runs. `auto` packs on the current
   accelerator when one is available and falls back to the weight's device; the
@@ -416,9 +421,9 @@ cache_dit.enable_cache(
 
 ## FP8 Per-Tensor Fallback
 
-The <span style="color:green;">per_tensor_fallback</span> option in Cache-DiT's quantization configuration allows users to enable a fallback mechanism for layers that do not support float8 per-row or per-block quantization. This is particularly useful in scenarios where tensor parallelism is applied, and certain layers (e.g., those applied with RowwiseParallel) may encounter memory layout mismatch errors when quantized to float8 per-row.
+The <span style="color:green;">per_tensor_fallback</span> option in Cache-DiT's quantization configuration allows users to enable a fallback mechanism for layers that do not support float8 per-row quantization on the default PyTorch DTensor TP path. This is particularly useful in scenarios where tensor parallelism is applied, and certain layers (e.g., those applied with `RowwiseParallel` producing DTensor weights) may encounter memory layout mismatch errors when quantized to float8 per-row. On the explicit native zero-DTensor TP path (`tp_overlap=true` or `tp_sequence_parallel=true`), TP layers hold plain contiguous local `nn.Linear` modules, so TorchAO `float8_per_row` and `float8_per_block` quantize all TP layers directly and `per_tensor_fallback` has no effect.
 
-When <span style="color:green;">per_tensor_fallback</span> is set to True, if a layer cannot be quantized to float8 per-row or per-block, it will automatically fall back to float8 per-tensor quantization instead of raising an error. This ensures that the quantization process can continue smoothly without interruption, while still providing the benefits of reduced precision for supported layers.  
+When <span style="color:green;">per_tensor_fallback</span> is set to True, if a TP rowwise layer cannot be quantized with the requested per-row layout (for example a `RowwiseParallel` DTensor layer whose layout `torch._scaled_mm` cannot accept), it automatically falls back to float8 per-tensor quantization instead of raising an error. The fallback only applies to legacy DTensor layers recorded as TP `_rowwise_layers` on the default TP path when the base type is `float8_per_row` or when an explicit `precision_plan` is present, and with `regional_quantize=True`; plain `float8_per_block` is not covered by this fallback, and skipped layers outside those conditions stay unquantized with a warning. This ensures that the quantization process can continue smoothly without interruption, while still providing the benefits of reduced precision for supported layers.  
 
 To enable this feature, simply set the <span style="color:green;">per_tensor_fallback</span> flag to <span style="color:#c77dff;">True (default)</span> in the <span style="color:#c77dff;">QuantizeConfig</span> when calling the <span style="color:#c77dff;">enable_cache</span> API. Only support for float8 quantization for now. For example:
 
@@ -442,50 +447,7 @@ cache_dit.enable_cache(
 )
 ```
 
-For examples, without fp8 per-tensor fallback, the cache-dit will auto skip the layers that do not support float8 per-row quantization, and raise warning for those layers. The performance will be worse due to less layers being quantized. (<span style="color:#c77dff;">quantize 88 layers, skip 56 layers</span>)
-
-```bash
-# w/o fp8 per-tensor fallback, quantize 88 layers, skip 56 layers, performance downgrade.
-CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate flux2_klein_9b_kv_edit \
- --parallel-config 'tp=2' --compile-config 'transformer' --quantize-config \
- quant_type=float8_per_row,verbose=true,per_tensor_fallback=false
-```
-
-```bash
------------------------------------------------------------------------------------
-Quantized        Region: ['Flux2TransformerBlock', 'Flux2SingleTransformerBlock']  |
-Quantized Linear Layers: 88    float8_per_row     56 (skipped)                     |
-Quantized Linear Layers: 88    (total)                                             |
-Skipped   Linear Layers: 56    (total)                                             |
-Linear           Layers: 144   (total)                                             |
------------------------------------------------------------------------------------
-------------------------------------------------------------------------------------
-float8_per_row, skip: attn.to_out.0        : pattern<RowwiseParallel>: 8    layers  |
-float8_per_row, skip: attn.to_add_out      : pattern<RowwiseParallel>: 8    layers  |
-float8_per_row, skip: ff.linear_out        : pattern<RowwiseParallel>: 8    layers  |
-float8_per_row, skip: ff_context.linear_out: pattern<RowwiseParallel>: 8    layers  |
-float8_per_row, skip: attn.to_out          : pattern<RowwiseParallel>: 24   layers  |
-------------------------------------------------------------------------------------
-```
-
-With fp8 per-tensor fallback enabled, those layers that do not support float8 per-row quantization will be quantized to float8 per-tensor instead, and the performance will be better due to more layers being quantized. (<span style="color:#c77dff;">quantize 144 layers, skip 0 layer</span>)
-
-```bash
-# w/ fp8 per-tensor fallback enabled, quantize 144 layers, skip 0 layer, better performance.
-CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate flux2_klein_9b_kv_edit \
- --parallel-config 'tp=2' --compile-config 'transformer' --quantize-config quant_type=float8_per_row,verbose=true
-```
-```bash
-# Default, enabled fp8 per-tensor fallback
------------------------------------------------------------------------------------
-Quantized        Region: ['Flux2TransformerBlock', 'Flux2SingleTransformerBlock']  |
-Quantized Linear Layers: 88    float8_per_row     0 (skipped)                      |
-Quantized Linear Layers: 56    float8_per_tensor  0 (skipped)                      |
-Quantized Linear Layers: 144   (total)                                             |
-Skipped   Linear Layers: 0     (total)                                             |
-Linear           Layers: 144   (total)                                             |
------------------------------------------------------------------------------------
-```
+With fallback disabled, cache-dit skips layers that do not support `float8_per_row` quantization and logs a warning for them; fewer layers are quantized and performance degrades (for example, `quantize 88 layers, skip 56 layers`). With `per_tensor_fallback=True` (the default), those layers fall back to `float8_per_tensor` quantization instead (`quantize 144 layers, skip 0 layer`). Use `per_tensor_fallback=false` in `--quantize-config` to evaluate the no-fallback behavior on the default DTensor TP path; native zero-DTensor TP ignores the flag.
 
 ## (Hybrid) Precision Plan
 
@@ -493,7 +455,7 @@ The <span style="color:green;">precision_plan</span> option in <span style="colo
 
 - Layers not matched by <span style="color:green;">precision_plan</span> continue to use the base <span style="color:#c77dff;">quant_type</span>.
 - <span style="color:green;">precision_plan</span> is only valid when <span style="color:#c77dff;">regional_quantize=True</span>. If regional quantization is disabled, precision plan will be ignored.
-- <span style="color:green;">precision_plan</span> is compatible with <span style="color:#c77dff;">per_tensor_fallback</span>. If a selected plan type is not supported by a specific layer/hardware path (case: rowwise tensor parallel is used and the basic quantize type is float8_per_row), fallback logic still works automatically when enabled.
+- <span style="color:green;">precision_plan</span> is compatible with <span style="color:#c77dff;">per_tensor_fallback</span> on the default DTensor TP path. If a selected plan type is not supported by a specific layer/hardware path (case: rowwise tensor parallel is used and the basic quantize type is float8_per_row), fallback logic still works automatically when enabled. Native zero-DTensor TP quantizes local layers directly.
 
 For example: (FLUX.2-Klein-9b-kv)
 
@@ -509,7 +471,6 @@ cache_dit.enable_cache(
     quant_type="float8_per_row",
     regional_quantize=True,
     repeated_blocks=['Flux2TransformerBlock', 'Flux2SingleTransformerBlock'],
-    per_tensor_fallback=True,
     precision_plan={
       "attn.to_q": "float8_per_tensor",  # match: **attn.to_q**, best performance. 
       "attn.to_k": "float8_weight_only", # match: **attn.to_k**, best precision.
@@ -988,7 +949,7 @@ pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
 pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.1-dev-svdq-fp8-r128/")
 ```
 
-The converter CLI also accepts FP8 DQ types, for example <span style="color:#c77dff;">python3 -m cache_dit.convert --quantize-config svdq_fp8_r128_dq ...</span>. Checkpoint loading currently supports ordinary single-GPU modules; DTensor/TP and layerwise-offload checkpoint paths are rejected. The W4A4 fused-MLP epilogue is not yet implemented for SVDQ-FP8, so <span style="color:#c77dff;">fused_mlp=True</span> is explicitly rejected.
+The converter CLI also accepts FP8 DQ types, for example <span style="color:#c77dff;">python3 -m cache_dit.convert --quantize-config svdq_fp8_r128_dq ...</span>. Checkpoint loading currently supports ordinary single-GPU modules; default PyTorch DTensor/TP serialization and checkpoint loading, plus layerwise-offload checkpoint paths, are rejected. Online SVDQ-FP8 quantization supports the default PyTorch DTensor TP path (`SVDQW8A8ShardLinear`, row-wise all-reduce) and the explicit native zero-DTensor TP path (including TP2 2D SP and SM120 TP overlap); checkpoint save/load still rejects DTensor/TP weights. The W4A4 fused-MLP epilogue is not yet implemented for SVDQ-FP8, so <span style="color:#c77dff;">fused_mlp=True</span> is explicitly rejected.
 
 ## SVDQuant-W4A8
 

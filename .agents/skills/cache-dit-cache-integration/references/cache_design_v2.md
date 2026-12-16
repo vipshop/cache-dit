@@ -1,8 +1,8 @@
 # Cache V2：逐 block 调度的 caching 基础设施重写
 
-> 状态：**设计提案，未实施**。原型代码计划落在 `src/cache_dit/caching/v2/`，由专门任务推进。
+> 状态：**已落地**（`src/cache_dit/caching/v2/`；模型特定改写已统一为 `src/cache_dit/normalization/passes/` 的 Normalize Pass，旧 v1 兼容入口为 `src/cache_dit/caching/v1/lowering/`）。
 > 范围：**整个 `src/cache_dit/caching/` 基础设施的 v2 重写**，不是 `AutoBlockAdapter` 的补丁。
-> 目标：在功能不回退的前提下，**彻底拿掉 `PatchFunctor`**。
+> 目标：在功能不回退的前提下，评分粒度从整组 blocks 变为逐 block，使 v2 多数模型不再需要 v1 归一化 pass。
 > 硬约束：**公开 API 兼容**（`enable_cache` / `BlockAdapter` / `DBCacheConfig` / `summary` / CLI 全部不变）。
 > 基线：`cache-dit` `dev`，HEAD `6cda58d1`（2026-12-14）。
 
@@ -27,9 +27,9 @@ cache_adapter.py:981-1017    mock_transformer 在每次 forward 期间替换 _mo
 | 第二个 module 调用（`temporal_block`、`time_mixer`、`face_adapter[i]`） | 完全消失 → 分支逻辑丢失 |
 | `continue` / 条件跳过 | 失效 → 多跑一层 |
 
-### 1.2 PatchFunctor 是这个代价的补偿口
+### 1.2 v1 归一化 pass（旧 PatchFunctor）是这个代价的补偿口
 
-`patch_functors/` 下 18 个 functor（`__init__.py:31-50`）做的都是同一件事：把循环体里的操作**下沉进 block forward**，或**复制并改写 transformer.forward**，好让模型退回「均匀 block 序列 + 单一 I/O 契约」的可缓存形态。
+`normalization/passes/` 下的模型 Normalize Pass（旧 functor 已迁移；v1 兼容包装位于 `caching/v1/lowering/`）做的都是同一件事：把循环体里的操作**下沉进 block forward**，或**复制并改写 transformer.forward**，好让模型退回「均匀 block 序列 + 单一 I/O 契约」的可缓存形态。
 
 这导致三个结构性问题：
 
@@ -56,6 +56,8 @@ v2:  transformer.blocks           → 原样（N 个 block）               # �
 ```
 
 `for block in blocks:` 照常跑 N 圈，循环体内的一切（per-index 取值、状态累积、`continue`、临时量、第二个 module 调用）全部照常执行。
+
+**AutoBlockAdapter 与 cache mode（2026-12-15 实测）**：v1 的塌缩语义决定了 auto 在 v1 下必须继续拒绝循环体操作、状态累积、逐层参数和循环内第二个 module（probe invariants + AST + probe guard）。v2 不塌缩循环，`AutoBlockAdapter` 在这些点跳过 v1-only 检查与 probe guard，循环体内操作仍按层执行且可正常缓存（实测 loop-body `append` 每层调用、`cached_steps > 0`）；pattern inference 仍保留，block 之间改写 hidden stream 这类无法证明逐 block I/O 契约的栈仍被拒绝。`enable_cache` 会把实际 `cache_config.mode` 传给延迟探针（与预置 `cache_mode` 冲突即报错）；目标 v2 的 eager probe 必须显式传 `cache_mode="v2"`。
 
 ### 2.2 协调器状态机
 
@@ -166,7 +168,7 @@ class BlockCursor:
 | 公开面 | v2 要求 |
 |---|---|
 | `cache_dit.enable_cache(pipe / transformer / adapter, ...)` | 签名与返回类型不变（pipeline 返回自身，transformer-only 返回 module 或 list） |
-| `BlockAdapter` / `AutoBlockAdapter` | 字段不变；`patch_functor` 字段**保留但被忽略**（见 §5） |
+| `BlockAdapter` / `AutoBlockAdapter` | 字段不变；`patch_functor` 字段**保留**：v1 仍应用，v2 安装时跳过并打日志（见 §5） |
 | `DBCacheConfig` / `BasicCacheConfig` / `CalibratorConfig` | 字段与默认值不变 |
 | `summary()` / `strify()` / CLI `--cache-config` / `--calibrator-config` | 输出格式与语义不变 |
 | `disable_cache` / `refresh_context` / `load_configs` | 行为不变 |
@@ -251,6 +253,10 @@ class BlockCoordinator:
     if cursor.index >= self.N:
       self.end_step()
     return outputs
+
+> 注：上面是设计原型；最终实现把判定/簿记拆成 `prepare_block_dispatch` /
+> `finish_block_dispatch` 两个 `@torch.compiler.disable` helper，block 计算留在被 trace 的 wrapper 路径里
+> （§6.4、§12），`coordinator.dispatch` 已不存在。
 ```
 
 ### 6.3 装配与卸载
@@ -265,6 +271,10 @@ def install(transformer, stack_name, coordinator):
   return originals          # disable_cache 时原样恢复
 ```
 
+> 注：上面的 `lambda` 骨架已被 §6.4 / §12 的最终实现取代（`dispatch` 整体被 `@torch.compiler.disable`
+> 包住会让 block body 退化为 eager）。最终 installer 用不透明 `BlockDispatchHandle` 默认参数 +
+> captured `original_forward`，只把调度/判定交给两个 disabled helper。
+
 要点：
 - **逐 block 包装，不动 `ModuleList`**，`state_dict()` 键不变、`len(blocks)` 不变。
 - 必须同步 `_old_forward`（accelerate offload 会替换 forward），参照 `functor_qwen_image_21.py:132-136`。
@@ -275,7 +285,7 @@ def install(transformer, stack_name, coordinator):
 - **CP**：v1 要求 `Bn >= 1`（`cache_interface.py::check_min_bn_blocks`）且 Fn 残差按 split hook 切分。v2 的跳过区间不变，但「被跳过的 block 不执行」意味着 CP 的 per-block 通信也一并跳过——需要确认这与 v1 的整段跳过在数值上等价。
 - **TP**：v1 的 `similarity()` 里 `mean_diff / mean_t1` 走 `all_reduce(AVG)`。v2 决策点仍在 Fn 段之后，语义不变。
 - **量化**：无显式耦合，但 per-block wrapper 与 TorchAO / SVDQ 替换 Linear 的顺序需要验证。
-- **compile**：v1 的判定路径全部 `@torch.compiler.disable`。v2 每 block 一次 Python 调度，**图断裂数量从「每 step 1 次」变成「每 step N 次」**，需要实测 Inductor 收益是否被吃掉（v1 已有 `cache-dit-compile-config.md` 记录 fullgraph×cache 不兼容）。
+- **compile**：v2 的调度与判定状态机放在 `@torch.compiler.disable` 的 `prepare_block_dispatch` / `finish_block_dispatch` 里（每次 block 两个 graph break），`original_forward` 留在被 trace 的 wrapper 路径中；regional compile（`compile_repeated_blocks` / `--compile-config 'transformer'`）与 whole-module `torch.compile(..., fullgraph=False)` 均可把 block 计算编进图（`full_graph=True` / CUDA Graph 仍拒绝）。wrapper 默认参数只放不透明 `__slots__` `BlockDispatchHandle` 与 captured `original_forward`：实测把可变容器/per-block int 默认参数或 bound-method `self` 放进被 trace 路径会生成 guard，撞默认 `recompile_limit=8` 后静默退回 eager；`self` 经 `_forward.__self__` 走结构化 guard 无 ID_MATCH。真正的重编译风险在逐 block 不同 tensor shape（按 shape 特化，默认 limit=8 时第 9 个起退回 eager；cache-dit CLI `set_compile_configs` 会把 limit 抬到 1024/8192）；当前验收只覆盖同构 stack。
 
 ## 7. 迁移与验证计划
 
@@ -308,10 +318,13 @@ def install(transformer, stack_name, coordinator):
 | 生命周期 | enable → disable → enable、同类双实例、`disable_cache(transformer)` 后重入 |
 | 下游 | vllm-omni / sglang 风格 fork 的 `create_context` 重写仍可用 |
 
+> 并行（CP/TP/USP/CP+TP）、量化、layerwise offload 与更多模型 E2E 的覆盖性支持、现状缺口与
+> 后续验收矩阵统一维护在 `references/cache_v2_coverage_matrix.md`。
+
 ## 8. 风险与未决问题
 
 1. **跳过区间内的循环体副作用（首要风险）**。diffusers 的 FBC 已用实际代价证明：被跳过的 block 返回恒等后，循环体里的 per-index 加法残差会被施加 N−1 次（`transformer_flux.py:757-787`），数值错且不报错。取舍见 §2.3.1。**这是 v2 能否成立的前提问题，不是实现细节。**
-2. **per-block hook 的 Python 开销**。40 层 × 30 步 = 1200 次调度/图；与 compile 的交互未知，可能吃掉 Inductor 收益。diffusers 的答案是「`@torch.compiler.disable` 只包判定、block 本体照常进图」（§11.2 第 7 条），需要实测再决定是否默认启用。
+2. **per-block hook 的 Python 开销**。40 层 × 30 步 = 1200 次调度/图；与 compile 的交互未知，可能吃掉 Inductor 收益。diffusers 的答案是「`@torch.compiler.disable` 只包判定、block 本体照常进图」（§11.2 第 7 条），需要实测再决定是否默认启用。**2026-12-15 已按该模式落地**（见 §6.4 与 §12）：每 block 两次 disabled helper 调用对应两个 graph break，block 本体在默认 inductor 下进图；默认尺寸 GPU 端到端 v2+compile 相对 v2 eager 在各模型约快 10%，`Cache V2 Stats` 与 eager 一致。异构 per-block shape 栈的 Dynamo 退化风险仍待排查。
 3. **step 边界判定**。transformer-only 路径没有 pipeline 层的 reset，条件跳过又让「调用次数 == N」不成立。§3.3 的 (a)/(b) 双策略需要实测确认；diffusers 用 `CacheContext` 显式传参解决了它（§11.2 第 1 条），但它的 reset 责任在调用方，漏调即静默复用上一条 prompt 的 cache（§11.3 第 7 条）——v2 需要自动护栏。
 4. **切片循环**（Motif-Video）与**多 stack 交错**（FLUX.3 per-modality）的协调器语义未定。v1 的 `_calls_for_stack` 用「恰好一次、连续、容器序」拒绝这类 stack；FBC 把所有 stack 摊平成一条链（`first_block_cache.py:229-236`），对交错双流不感知。v2 要么支持要么继续拒绝。
 5. **CP / TP 下的决策一致性与通信簿记**。v1 的 `similarity` 走 `all_reduce(AVG)` 但没有分歧处理；FBC 干脆没有 `all_reduce`（各 rank 判决可能分叉）。应借鉴 SeaCache 的双票同步 + 分歧即全算（§11.2 第 5 条），并明确规定「跳过 block 时 offload/CP 簿记是否仍执行」（§11.3 第 3 条）。
@@ -408,7 +421,7 @@ conda run -n cdit python -m pytest tests/api/test_auto_block_adapter.py -q
 - v1 装配：`src/cache_dit/caching/cache_adapters/cache_adapter.py:981-1114`
 - v1 判定与缓冲：`src/cache_dit/caching/cache_contexts/cache_manager.py:1076-1370`
 - v1 block 模板：`src/cache_dit/caching/cache_blocks/pattern_base.py`、`pattern_3_4_5.py`
-- functor 清单：`src/cache_dit/caching/patch_functors/__init__.py:31-50`
+- Normalize Pass 清单：`src/cache_dit/normalization/passes/`（旧 v1 兼容 wrapper：`src/cache_dit/caching/v1/lowering/__init__.py`）
 - 稳定性基线：本 skill 的 `references/caching-stability.md`
 - 扩展点：本 skill 的 `references/extension-points.md`
 
@@ -460,3 +473,46 @@ FBC 的残差数学与 v1 `similarity()` **同式**：`diff = |r_t − r_prev|.m
 ### 11.4 外部约束：diffusers 已把 cache-dit 写进官方文档
 
 `docs/source/en/optimization/cache_dit.md` 对外承诺了 cache-dit 的字段名与默认值（`Fn_compute_blocks` / `Bn_compute_blocks` / `residual_diff_threshold` / `max_warmup_steps` / `TaylorSeerCalibratorConfig` / `enable_separate_cfg`），并写明「先 `enable_cache` 再 compile」。§4 的 API 兼容契约表应把这篇文档列为外部承诺面。
+
+## 12. 实现状态：声明式 stock contract 与全 functor CPU 验收
+
+当前实现选择 `DBCacheConfig(mode="v2")`（别名 `block`），默认仍是 v1；v1 的全部
+`PatchFunctor` 保留，v2 在装配与运行中均不调用 functor，也不静默回退。与 §5 的早期分类相比，
+最终实现没有把「循环体照跑」等同于「一定可以命中」：只要循环在 block 调用外对演变流做
+add/cat/slice，跳块就会改变作用次数，因此必须由 adapter 的 `V2Contract` 声明 forced-only。
+HiDream、BriaFibo 和 WanVACE 的常规路径因此是安全全算；Flux/Chroma/HunyuanDiT/
+QwenImage-ControlNet/ZImage 只在 control samples 存在时全算。
+
+流别名和输出模板由 contract 显式描述：Cosmos3 跟踪 `gen_seq`/`und_seq`，LTX2/Echo 的第二
+缓存流是 `audio_hidden_states`，BriaFibo2/ZImage/Ernie 使用 `x`。Motif 使用未注册到
+transformer 的局部 `ModuleList` 切片共享原 block，v1 仍在 cachify 时应用原 functor，v2 不改变
+`state_dict`。QwenImage21 沿用默认 extract/cached 生命周期；WanAnimate2 的 extract 是不推进
+step 的辅助 pass，且换段后旧 residual 失效；SANA capture 与 GLM KV write 必须全算，后续 read /
+inject 在 pass 边界 refresh。LTX2 的 STG/modality isolation/坐标变化 tile 都是辅助全算。
+
+验收不依赖真实权重：`tests/api/test_cache_v2_basic_functors.py`、`test_cache_v2_kv_functors.py`、
+`test_cache_v2_stream_functors.py`、`test_cache_v2_state_functors.py` 用真实 diffusers 类的
+tiny/random CPU 实例覆盖 18 个具体 functor 家族及 Echo 复用路径。每族检查 `mc=0` 对 stock
+逐比特等价、v2 零 functor、v1 仍 patch；可缓存路径必须 `cached_steps>0` 且
+`compute<dispatch`，forced-only 路径必须 `compute=dispatch` 且零命中。通用 v2 与四组模型矩阵
+合计 153 项通过；完整 API 回归还必须从仓库根目录运行，避免工作区同名源码目录遮蔽已安装包。
+
+### compile 状态（2026-12-15）
+
+- `BlockCoordinator.dispatch` 拆为 `_prepare_dispatch` / `_finish_dispatch`，由 `BlockDispatchHandle`
+  经模块级 `@torch.compiler.disable` `prepare_block_dispatch` / `finish_block_dispatch` 调用；`encoder`
+  作为准备返回值显式传给 finish，不再用 coordinator 实例状态。installer wrapper 只持有 slots handle
+  与 captured `original_forward`，计算调用在被 trace 路径中。
+- `tests/api/test_cache_v2.py` 新增编译回归（纯 CPU、`backend="eager"` 只验 Dynamo trace/`is_compiling()`，
+  CPU CI 无 GPU 依赖）：全 6 个 pattern × regional/whole-module、list 输出、pending/post-install compile、
+  `mc=0` 逐比特（regional/whole）、12 block × `recompile_limit=8` 交替命中/计算不退回 eager、输入随步变化。
+  完整 v2 CPU 矩阵 170 passed（含 18 个 compile 相关）。
+- GPU 默认 inductor E2E（`.tmp/v2_compile_accept/`，6/7 号卡，warmup=2 repeat=3，1024² 默认步数）：
+  FLUX.1-dev 28 步 v2+compile 8.80s vs v2 eager 9.85s（−10.7%，复跑 8.81s）；Qwen-Image-2.1 40 步
+  5.73s vs 6.38s（−10.2%，复跑 5.72s）；两模型 v2+compile 的 `Cache V2 Stats` 与 v2 eager 完全一致
+  （`cached_steps>0`、`compute<dispatch`）；无 cache 的 compile-vs-eager 差异与 v2 compile-vs-eager 差异
+  同量级（PSNR 基线），且同配置复跑逐像素一致。
+- 仍需注意：逐 block 不同 tensor shape 的栈可能按 shape 特化，耗尽 `recompile_limit`（默认 8；CLI 抬到
+  1024）后静默退回 eager；`fullgraph=True` / CUDA Graph 仍不支持。
+- 后续覆盖性支持与测试矩阵（CP、TP、USP、CP+TP、量化、layerwise offload、更多模型 E2E）见
+  `references/cache_v2_coverage_matrix.md`。

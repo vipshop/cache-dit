@@ -11,10 +11,9 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
-from ...distributed.parallel import (
+from ...distributed.context_parallel import (
   _ContextParallelInput,
   _ContextParallelModelPlan,
   _ContextParallelOutput,
@@ -22,6 +21,7 @@ from ...distributed.parallel import (
 from ...logger import init_logger
 from .async_ulysses import AsyncUlyssesRegistry
 from ..config import ParallelismConfig
+from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
 from .register import (
   ContextParallelismPlanner,

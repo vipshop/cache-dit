@@ -314,9 +314,9 @@ void check_quantize_inputs(const at::Tensor& input, const at::Tensor& output,
   TORCH_CHECK(mode == kPerRow || mode == kPerTensor || mode == kPerBlock,
               "fp8_quantize mode must be 0 (per_row), 1 (per_tensor), or 2 (per_block).");
   const cudaDeviceProp* properties = at::cuda::getDeviceProperties(input.get_device());
-  TORCH_CHECK(properties->major >= 10,
-              "cache-dit FP8 kernels require sm100 or newer; this device is sm", properties->major,
-              properties->minor, ". Use --quantize-backend torchao on Ada or Hopper.");
+  TORCH_CHECK(properties->major == 12 && properties->minor == 0,
+              "cache-dit FP8 kernels require sm120; this device is sm", properties->major,
+              properties->minor, ". Use --quantize-config backend=torchao on this device.");
 }
 
 }  // namespace
@@ -599,7 +599,8 @@ void fp8_quantize_swiglu(const at::Tensor& value, const std::optional<at::Tensor
     TORCH_CHECK(input_cols == 2 * cols, "fp8_quantize_swiglu without gate expects value [M, 2H].");
   }
   const cudaDeviceProp* properties = at::cuda::getDeviceProperties(value.get_device());
-  TORCH_CHECK(properties->major >= 10, "cache-dit FP8 kernels require sm100 or newer.");
+  TORCH_CHECK(properties->major == 12 && properties->minor == 0,
+              "cache-dit FP8 kernels require sm120.");
 
   const c10::cuda::CUDAGuard device_guard(value.device());
   const int64_t num_k_blocks = cols / kScaleBlock;

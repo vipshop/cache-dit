@@ -18,7 +18,6 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from .register import (
@@ -28,6 +27,7 @@ from .register import (
   TensorParallelismPlannerRegister,
 )
 from ..config import ParallelismConfig
+from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
 from ...attention import _dispatch_attention_fn
 from ...logger import init_logger
@@ -260,10 +260,12 @@ class WanAnimate2ContextParallelismPlanner(ContextParallelismPlanner):
         "ulysses_head_chunk is not supported for Wan-Animate-2: its custom attention processor "
         "drives `_All2AllComm` directly instead of the templated CP dispatcher.")
 
-    from ...caching.patch_functors import WanAnimate2PatchFunctor
+    from ...caching.v1.lowering import WanAnimate2PatchFunctor
+    from ..communicate.primitives import _All2AllComm
 
-    # The split/gather lives in the patch functor, so context parallelism needs it even when the
-    # cache engine is disabled; the functor is idempotent for the cache path.
+    transformer._wan_animate2_cp_comm_factory = _All2AllComm
+    # The split/gather lives in the patch functor's normalization pass, so context parallelism
+    # needs it even when the cache engine is disabled; it is idempotent for the cache path.
     if not getattr(transformer, "_is_patched", False):
       WanAnimate2PatchFunctor().apply(transformer)
     if not getattr(transformer, "_is_patched", False):

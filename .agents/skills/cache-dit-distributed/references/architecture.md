@@ -12,14 +12,14 @@
 | `utils.py` | 148 | TP 小工具 | `shard_div_attr`、`_DistributedRMSNorm` |
 | `quant_utils.py` | 55 | 通信量化参数归一化 | `normalize_quant_communicate_kwargs`、`quant_communicate_group_size` |
 | `topology.py` | 121 | NUMA 诊断 | `_parse_topology`、`warn_if_cross_numa` |
-| `parallel/config.py` | 201 | 内部 CP 配置与 plan 类型 | `_ContextParallelConfig`、`_ContextParallelInput`、`_ContextParallelOutput`、`_ContextParallelModelPlan` |
-| `parallel/runtime.py` | 98 | CP 挂载入口 | `_enable_context_parallelism` |
-| `parallel/context_parallel.py` | 490 | plan → hook、split/gather 实现 | `_apply_context_parallel`、`_ContextParallelSplitHook`、`_ContextParallelGatherHook`、`_EquipartitionSharder`、`_PartitionAnythingSharder` |
-| `parallel/hooks.py` | 169 | 前/后向 hook 栈 | `ModelHook`、`HookRegistry` |
-| `parallel/ring.py` | 121 | Ring attention | `RingAttention` |
-| `parallel/ulysses.py` | 120 | Ulysses attention | `UlyssesAttention` |
-| `parallel/usp.py` | 83 | USP = Ulysses + Ring | `USPAttention` |
-| `parallel/diffusers_bridge.py` | 137 | 配置归一化 + 后端校验 | `_normalize_parallel_config`、`get_diffusers_attention_classes`、`validate_context_parallel_attention_backend` |
+| `context_parallel/config.py` | 201 | 内部 CP 配置与 plan 类型 | `_ContextParallelConfig`、`_ContextParallelInput`、`_ContextParallelOutput`、`_ContextParallelModelPlan` |
+| `context_parallel/runtime.py` | 98 | CP 挂载入口 | `_enable_context_parallelism` |
+| `context_parallel/sharding.py` | 490 | plan → hook、split/gather 实现 | `_apply_context_parallel`、`_ContextParallelSplitHook`、`_ContextParallelGatherHook`、`_EquipartitionSharder`、`_PartitionAnythingSharder` |
+| `context_parallel/hooks.py` | 169 | 前/后向 hook 栈 | `ModelHook`、`HookRegistry` |
+| `context_parallel/ring.py` | 121 | Ring attention | `RingAttention` |
+| `context_parallel/ulysses.py` | 120 | Ulysses attention | `UlyssesAttention` |
+| `context_parallel/usp.py` | 83 | USP = Ulysses + Ring | `USPAttention` |
+| `context_parallel/diffusers_bridge.py` | 137 | 配置归一化 + 后端校验 | `_normalize_parallel_config`、`get_diffusers_attention_classes`、`validate_context_parallel_attention_backend` |
 | `communicate/primitives.py` | 1418 | 通信原语 | `_All2AllComm`、`_FusedAll2AllComm`、`_RingP2PComm`、`_gather_size`、一组 `_all_to_all_single_*_async` |
 
 ## 2. `ParallelismConfig` 字段
@@ -28,9 +28,10 @@
 
 | 组 | 字段 | 说明 |
 |---|---|---|
-| 布局 | `ulysses_size`、`ring_size`、`tp_size` | >1 才生效；`None` 与 `1` 等价于关闭 |
+| 布局 | `ulysses_size`、`ring_size`、`tp_size` | >1 才生效；`None` 与 `1` 等价于关闭。普通 `tp_size > 1`（`tp_overlap=False` 且 `tp_sequence_parallel=False`）默认保留 PyTorch DTensor TP 路径 |
 | 布局 | `backend` | `AUTO` 由布局推导，见 §3 |
-| TP 旋钮 | `tp_overlap` | SM120 行切 GEMM + PCIe AllReduce 重叠（`bool`，默认 `False`；支持 Native FP8 `QW8A8ShardLinear`、SVDQ W8A8 `SVDQW8A8ShardLinear` 与 BF16 `RowwiseParallel`，`tp_size in (2, 4)`，支持 hybrid CP+TP 与 `use_ray=True`；前置不满足 fail-fast，`strify` 标签 `TPOV_`） |
+| TP 旋钮 | `tp_overlap` | 显式 opt-in 到原生 zero-DTensor TP 运行时并启用 SM120 GEMM + PCIe AR/RS/AG 重叠（`bool`，默认 `False`；支持 Native FP8 `QW8A8Linear`、SVDQ W8A8 `SVDQW8A8Linear`（AR 与 TP2 2D SP RS/AG）与 BF16 `TensorParallelLinear`，`tp_size in (2, 4)` AR / `tp_size=2` 2D SP RS+AG，支持 hybrid CP+TP 与 `use_ray=True`；前置不满足 fail-fast，`strify` 标签 `TPOV_`） |
+| TP 旋钮 | `tp_sequence_parallel` | 显式 opt-in 到原生 zero-DTensor TP 运行时并启用 TP 组内 2D 序列并行（`token_sharded`；`tp_overlap=False` 为同步 native TP-SP，`tp_overlap=True` 叠加 SM120 通信重叠），`strify` 标签含 `TPSP` |
 | CP 旋钮 | `attention_backend` | 传给 `set_attn_backend`；缺省时 CP/TP 路径会补 `"native"` |
 | CP 旋钮 | `cp_plan` | 用户自定义 plan，绕过 planner 注册表 |
 | CP 旋钮 | `ulysses_anything`（UAA） | 任意序列长度/head 数；禁止与 ring 共存 |

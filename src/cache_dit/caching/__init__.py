@@ -4,7 +4,7 @@ from .cache_types import block_range
 
 from .forward_pattern import ForwardPattern
 from .params_modifier import ParamsModifier
-from .patch_functors import PatchFunctor
+from .v1.lowering import PatchFunctor
 
 from .block_adapters import BlockAdapter
 from .block_adapters import AutoBlockAdapter

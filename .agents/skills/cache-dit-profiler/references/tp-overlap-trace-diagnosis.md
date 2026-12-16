@@ -4,7 +4,7 @@
 
 ## 1. 四条流、算子特征与同步链路
 
-TP-Overlap 由 `src/cache_dit/distributed/tp_overlap.py` 编排，经 `src/cache_dit/kernels/overlap.py`（CPU 侧算子名 `overlap_*_gemm_allreduce`）进入 `csrc/kernels/gc_tp/gc_tp.cpp`。CUDA stream 号会随精度和初始化顺序变化，看 trace 应按算子名认流：
+TP-Overlap 由 `src/cache_dit/distributed/tp_overlap.py` 编排，经 `src/cache_dit/kernels/gc_tp.py`（CPU 侧算子名 `gc_tp_*_gemm_allreduce`）进入 `csrc/kernels/gc_tp/gc_tp.cpp`。CUDA stream 号会随精度和初始化顺序变化，看 trace 应按算子名认流：
 
 | 角色 / 流 | 常见算子名 | 说明 |
 |---|---|---|
@@ -24,7 +24,7 @@ caller_stream ─[entry_event fork]─► compute_stream : GEMM_0 ─► ... ─
 ```
 
 - **硬件 MemOp 含义**：`[W3]` 等槽空闲并占位、`[S2]` 发布 DMA 完成与对端就绪、`[W2]` 等本端发完且对端到达、`[R3]` 清零标志并释放对端槽位。
-- **读图前两项确认**：① 所有 GEMM、`Memcpy PtoP`、归约与 NCCL 核计数与 `nsys` 1:1 吻合，唯独 `cuStreamBatchMemOp_v2` 没有 CUPTI GPU 切片，在 GPU 轨上显示为空隙；② 开启 `ulysses_head_chunk` 时 `src/cache_dit/distributed/parallel/ulysses.py` 会拒绝 `triton.cudagraphs`，不存在 CUDA Graph 虚拟子流展开（其他启用 CUDA Graph 的组合需按 graph capture/replay 解读）。
+- **读图前两项确认**：① 所有 GEMM、`Memcpy PtoP`、归约与 NCCL 核计数与 `nsys` 1:1 吻合，唯独 `cuStreamBatchMemOp_v2` 没有 CUPTI GPU 切片，在 GPU 轨上显示为空隙；② 开启 `ulysses_head_chunk` 时 `src/cache_dit/distributed/context_parallel/ulysses.py` 会拒绝 `triton.cudagraphs`，不存在 CUDA Graph 虚拟子流展开（其他启用 CUDA Graph 的组合需按 graph capture/replay 解读）。
 
 ## 2. 四类视觉空隙的真假拆解
 
@@ -43,7 +43,7 @@ caller_stream ─[entry_event fork]─► compute_stream : GEMM_0 ─► ... ─
 
 在小分辨率（如 2K）对比 `tp_overlap=false/true` 时，单看一个 rank 常出现“关掉不重叠、打开反而重叠”（或相反）的错觉。这并非 TP-Overlap 影响了 Ulysses 调度：
 
-- **图结构不变**：开关 TP-Overlap 时，`src/cache_dit/distributed/parallel/ulysses.py` 与 `src/cache_dit/distributed/communicate/head_chunk.py` 生成的算子顺序（如 `G=2` 量化通信中按 `QKV_c0/c1`、`Attn_c0/c1`、`O_c0/c1` 交替下发与等待）和流分配完全相同；高分辨率（GPU-bound）下所有 rank 表现一致。
+- **图结构不变**：开关 TP-Overlap 时，`src/cache_dit/distributed/context_parallel/ulysses.py` 与 `src/cache_dit/distributed/communicate/head_chunk.py` 生成的算子顺序（如 `G=2` 量化通信中按 `QKV_c0/c1`、`Attn_c0/c1`、`O_c0/c1` 交替下发与等待）和流分配完全相同；高分辨率（GPU-bound）下所有 rank 表现一致。
 - **单端饿死制造对端“假重叠”**：小分辨率叠加 `torch.profiler` 开销、TP-Overlap 更多主机驱动调用和 CPU 频率抖动后，容易让某一 rank 掉入 CPU 发射瓶颈：
   - **慢 rank（瓶颈端）**：对端已在等通信，本端 `QKV_c1` / `O_c0` 线速跑完，但 CPU 还没把 `Attn_c0` / `Attn_c1` 送进流，GPU 呈现真实串行（重叠率接近 `0%`）。
   - **快对端（等慢端）**：本端 GPU 卡在 `QKV_c0` / `O_c0` 里等慢对端数毫秒，CPU 借机把后续整块算子提前入队，返回后主计算流无缝启动 `Attn`，呈现出 `60%–80%` 的“假重叠”。

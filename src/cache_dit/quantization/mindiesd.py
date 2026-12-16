@@ -57,6 +57,7 @@ def quantize_mindiesd(module: nn.Module, config: QuantizeConfig) -> nn.Module:
                      "before retrying.")
   if check_quantized(module):
     raise ValueError("MindIE-SD W8A8 requires a floating-point Transformer.")
+  # TODO(tp-sp): support Ascend MindIE-SD W8A8 quantization on TensorParallelLinear layers.
   if check_parallelized(module) or (torch.distributed.is_initialized()
                                     and torch.distributed.get_world_size() > 1):
     raise ValueError("MindIE-SD W8A8 requires an unsharded, single-device Transformer.")

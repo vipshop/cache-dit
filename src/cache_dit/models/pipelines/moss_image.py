@@ -193,7 +193,11 @@ class _Block(nn.Module):
     shift_a, scale_a, gate_a, shift_f, scale_f, gate_f = modulation.unbind(1)
     x = hidden_states
     y = self.norm1(x) * (1 + scale_a[:, None]) + shift_a[:, None]
-    dtype = self.proj['q'].weight.dtype
+    q_proj = getattr(self.proj['q'], 'linear', self.proj['q'])
+    q_weight = getattr(q_proj, 'weight', None)
+    dtype = q_weight.dtype if q_weight is not None else hidden_states.dtype
+    if not dtype.is_floating_point or dtype.itemsize < 2:
+      dtype = hidden_states.dtype
     y = y.to(dtype)
     q = self.q_norm(self.proj['q'](y).unflatten(-1, (self.heads, -1))).flatten(2)
     k = self.k_norm(self.proj['k'](y).unflatten(-1, (self.heads, -1))).flatten(2)

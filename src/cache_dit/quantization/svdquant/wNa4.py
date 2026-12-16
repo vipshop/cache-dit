@@ -810,7 +810,7 @@ class SVDQW4A4Linear(nn.Module):
     return self._forward_plain(x, output)
 
   def _forward_plain(self, x: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
-    """Run forward without DTensor awareness."""
+    """Run forward on a plain local tensor."""
     if x.ndim < 2:
       raise ValueError(f"input must have shape [..., in_features], got {tuple(x.shape)}.")
     *leading_shape, channels = x.shape

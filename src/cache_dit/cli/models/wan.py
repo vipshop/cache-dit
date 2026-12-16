@@ -367,7 +367,7 @@ def _wan_animate_2_post_init_hook(pipe) -> None:
   :param pipe: The freshly constructed modular pipeline.
   """
 
-  from ...caching.patch_functors import WanAnimate2PatchFunctor
+  from ...caching.v1.lowering import WanAnimate2PatchFunctor
 
   transformer = getattr(pipe, "transformer", None)
   if transformer is not None and not getattr(transformer, "_is_patched", False):

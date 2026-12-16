@@ -75,6 +75,7 @@ def _resolve_cli_parallelism(args) -> None:
   args.parallel_degrees = {axis: fields.get(axis, 1) for axis in ("ulysses", "ring", "tp")}
   args.local_weight_shards = bool(fields.get("local_weight_shards", False))
   args.tp_overlap = bool(fields.get("tp_overlap", False))
+  args.tp_sequence_parallel = bool(fields.get("tp_sequence_parallel", False))
   degrees = args.parallel_degrees
   product = degrees["ulysses"] * degrees["ring"] * degrees["tp"]
   if args.local_weight_shards and not (degrees["tp"] > 1 or
@@ -86,6 +87,9 @@ def _resolve_cli_parallelism(args) -> None:
   if args.tp_overlap and degrees["tp"] not in (2, 4):
     raise ValueError(
       f"--parallel-config tp_overlap=true requires tp=2 or tp=4, got tp={degrees['tp']}.")
+  if args.tp_sequence_parallel and degrees["tp"] <= 1:
+    raise ValueError(
+      f"--parallel-config tp_sequence_parallel=true requires tp > 1, got tp={degrees['tp']}.")
   cfg_size = getattr(args, "cfg_parallel_size", 1)
   if cfg_size == 2 and os.environ.get("WORLD_SIZE") is None:
     raise ValueError("--cfg-parallel-size 2 requires torchrun with an explicit WORLD_SIZE.")

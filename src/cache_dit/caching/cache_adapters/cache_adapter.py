@@ -17,6 +17,7 @@ from ..block_adapters import BlockAdapterRegister
 from ..cache_contexts import ContextManager
 from ..cache_contexts import BasicCacheConfig
 from ..cache_contexts import CalibratorConfig
+from ..cache_contexts.cache_config import normalize_cache_mode
 from ..cache_contexts.calibrators import validate_calibrator_config
 from ..cache_blocks import UnifiedBlocks
 from ...utils import is_pipeline
@@ -251,15 +252,120 @@ class CachedAdapter:
     **context_kwargs,
   ) -> BlockAdapter:
 
+    cache_config = context_kwargs.get("cache_config")
+    requested_mode = normalize_cache_mode(getattr(cache_config, "mode", None))
+    transformers = block_adapter.transformer
+    if transformers is None:
+      transformers = getattr(block_adapter.pipe, "transformer", None)
+    if isinstance(transformers, list):
+      transformers = BlockAdapter.flatten(transformers)
+    elif transformers is not None:
+      transformers = [transformers]
+    else:
+      transformers = []
+    installed_modes = set()
+    for transformer in transformers:
+      installed_mode = normalize_cache_mode(getattr(transformer, "_cache_dit_cache_mode", None))
+      if installed_mode is not None:
+        installed_modes.add(installed_mode)
+      elif getattr(transformer, "_is_cached", False):
+        installed_modes.add("v1")
+    kept_contexts = getattr(block_adapter.pipe, "__dict__", {}).get("_cache_dit_kept_contexts")
+    if kept_contexts is not None:
+      installed_modes.add(normalize_cache_mode(kept_contexts[1][0]["cache_config"].mode) or "v1")
+    if len(installed_modes) > 1:
+      raise ValueError(f"Conflicting installed cache modes on one adapter: {installed_modes}.")
+    installed_mode = next(iter(installed_modes), None)
+    if (requested_mode is not None and installed_mode is not None
+        and requested_mode != installed_mode):
+      raise ValueError(f"Cannot change cache mode from {installed_mode} to {requested_mode}; "
+                       "disable_cache first and use a fresh model contract.")
+    mode = requested_mode or installed_mode or "v1"
+    adapter_mode = normalize_cache_mode(getattr(block_adapter, "cache_mode", None))
+    if adapter_mode is not None and adapter_mode != mode:
+      raise ValueError(f"AutoBlockAdapter was probed for cache mode '{adapter_mode}' but "
+                       f"enable_cache requested '{mode}'.")
+    if mode == "v2":
+      unsupported_reason = getattr(block_adapter, "v2_unsupported_reason", None)
+      if not unsupported_reason:
+        for transformer in transformers:
+          unsupported_reason = getattr(transformer, "_cache_dit_v2_unsupported_reason", None)
+          if unsupported_reason:
+            break
+      if unsupported_reason:
+        raise NotImplementedError(unsupported_reason)
+    if cache_config is not None:
+      cache_config.mode = mode
+      context_kwargs["cache_config"] = cache_config
+    if mode == "v2" and (
+        cls.mock_transformer.__func__ is not CachedAdapter.mock_transformer.__func__ or
+        cls.collect_unified_blocks.__func__ is not CachedAdapter.collect_unified_blocks.__func__):
+      raise NotImplementedError("cache v2 cannot preserve downstream UnifiedBlocks overrides; "
+                                "use the stock per-block contract or mode=v1.")
     if block_adapter.auto:
-      block_adapter = BlockAdapter.auto_block_adapter(block_adapter, )
+      block_adapter = BlockAdapter.auto_block_adapter(block_adapter, cache_mode=mode)
+
+    modifiers = (BlockAdapter.flatten([block_adapter.params_modifiers])
+                 if block_adapter.params_modifiers is not None else [])
+    for modifier in modifiers:
+      modifier_config = modifier._context_kwargs.get("cache_config")
+      modifier_mode = normalize_cache_mode(getattr(modifier_config, "mode", None))
+      if modifier_mode is not None and modifier_mode != mode:
+        raise ValueError(f"Cannot change cache mode from {mode} to {modifier_mode} in one "
+                         "installation; use a consistent mode for every cache context.")
 
     if BlockAdapter.check_block_adapter(block_adapter):
 
       # 0. Must normalize block_adapter before apply cache
-      block_adapter = BlockAdapter.normalize(block_adapter)
+      block_adapter = BlockAdapter.normalize(block_adapter, cache_mode=mode)
       if cls._is_fully_cached(block_adapter):
+        transformers = (block_adapter.transformer if isinstance(block_adapter.transformer, list)
+                        else [block_adapter.transformer])
+        installed_modes = {
+          "v2" if getattr(transformer, "_cache_dit_cache_mode", None) == "v2" else "v1"
+          for transformer in transformers if getattr(transformer, "_is_cached", False)
+        }
+        if requested_mode is not None and installed_modes and mode not in installed_modes:
+          installed_mode = sorted(installed_modes)[0]
+          raise ValueError(f"Cannot change cache mode from {installed_mode} to {mode} on an active "
+                           "installation; disable_cache first and use a fresh contract.")
         return block_adapter
+
+      if mode == "v2":
+        from ...normalization import ModelNormalizer, NormalizationContext
+        from ...normalization.guards import (
+          resolve_normalized_contract,
+          validate_surface_compatibility,
+        )
+
+        recipe = block_adapter.v2_normalization
+        normalized = resolve_normalized_contract(block_adapter.v2_contract)
+        if normalized is not None and recipe is None:
+          raise ValueError(
+            f"normalized v2 contract '{normalized.surface_id}' requires a v2_normalization recipe.")
+        if recipe is not None:
+          if normalized is None or recipe.surface != normalized:
+            raise ValueError(
+              "v2_normalization recipe must match v2_contract.normalized_surface exactly; "
+              f"recipe='{recipe.surface.surface_id}', contract="
+              f"'{normalized.surface_id if normalized is not None else 'stock'}'.")
+          validate_surface_compatibility(block_adapter.v2_contract)
+          normalizer = ModelNormalizer()
+          for transformer in BlockAdapter.flatten(block_adapter.transformer):
+            if not isinstance(transformer, torch.nn.Module):
+              continue
+            context = NormalizationContext(
+              mode="v2-normalized",
+              surface_id=recipe.surface.surface_id,
+              reason="cache-v2 normalized surface",
+              metadata={},
+            )
+            normalizer.normalize(
+              transformer,
+              recipe.passes,
+              surface_id=recipe.surface.surface_id,
+              context=context,
+            )
 
       # 1. Apply cache on pipeline: wrap cache context, must
       # call create_context before mock_blocks.
@@ -306,11 +412,23 @@ class CachedAdapter:
           cls.apply_params_hooks(block_adapter, contexts_kwargs, set_pipe_kwargs=False)
           logger.warning(_KEPT_CONTEXT_HINT)
 
-      # 2. Apply cache on transformer: mock cached blocks
-      cls.mock_blocks(
-        block_adapter,
-        contexts_kwargs,
-      )
+      # 2. Apply the selected implementation without ever falling back between modes.
+      modes = {item["cache_config"].mode or "v1" for item in contexts_kwargs}
+      if len(modes) != 1:
+        raise ValueError(f"All cache contexts in one installation must use one mode, got {modes}.")
+      if modes == {"v2"}:
+        from ..v2 import install_block_cache
+
+        try:
+          install_block_cache(block_adapter, contexts_kwargs)
+        except BaseException:
+          cls.maybe_release_hooks(block_adapter)
+          raise
+      else:
+        cls.mock_blocks(
+          block_adapter,
+          contexts_kwargs,
+        )
 
     return block_adapter
 
@@ -454,6 +572,7 @@ class CachedAdapter:
     # Check context_kwargs
     cache_config: BasicCacheConfig = context_kwargs["cache_config"]  # ref
     assert cache_config is not None, "cache_config can not be None."
+    cache_config.mode = normalize_cache_mode(cache_config.mode) or "v1"
     if cache_config.enable_separate_cfg is None:
       # Check cfg for some specific case if users don't set it as True
       if BlockAdapterRegister.has_separate_cfg(block_adapter):
@@ -581,7 +700,12 @@ class CachedAdapter:
             cls._warn_zero_cache(block_adapter, context_manager)
             return outputs
 
-        # Assigned after `functools.wraps`, which copies the wrapped call's `__dict__` over.
+        # Assigned after `functools.wraps`, which copies the wrapped call's `__dict__` over;
+        # strip inherited cache-dit internal keys so unlinking a sibling wrapper releases its GC
+        # edge while preserving any user attributes on `original_call`.
+        for key in list(new_call.__dict__):
+          if key.startswith("_cache_dit_"):
+            del new_call.__dict__[key]
         new_call._cache_dit_call_original = original_call
         new_call._cache_dit_call_released = False
         new_call._cache_dit_contexts = (flatten_contexts, contexts_kwargs,
@@ -632,8 +756,11 @@ class CachedAdapter:
                          "seacache_ab_schedule so later requests cannot run past the schedule.")
     parallelism_config = None
     for transformer in BlockAdapter.flatten(block_adapter.transformer):
-      cp_config = getattr(transformer, "_cp_config", None)
       parallel_config = getattr(transformer, "_parallelism_config", None)
+      if getattr(parallel_config, "tp_sequence_parallel", False):
+        parallelism_config = parallel_config
+        break
+      cp_config = getattr(transformer, "_cp_config", None)
       parallelism_config = cp_config if cp_config is not None else parallel_config
       if parallelism_config is not None:
         break
@@ -745,14 +872,10 @@ class CachedAdapter:
         cls._config_messages(**contexts_kwargs[i])
       return flatten_contexts, contexts_kwargs
 
-    # `flatten` returns a bare modifier unchanged, so it is wrapped first: an adapter that was
-    # already normalized reaches this point with `params_modifiers=ParamsModifier(...)`.
+    # Wrap before flattening so a bare ParamsModifier on an already-normalized adapter stays a list.
     flatten_modifiers: List[ParamsModifier] = BlockAdapter.flatten([block_adapter.params_modifiers])
 
     if len(flatten_modifiers) < len(contexts_kwargs):
-      # Silently dropping the tail would leave the remaining contexts on the base config, which
-      # reads as "configured" while it is not: the classic Wan2.2 case is a per-transformer warmup
-      # that only reaches the first denoiser.
       logger.warning(f"params_modifiers supplies {len(flatten_modifiers)} modifier(s) for "
                      f"{len(contexts_kwargs)} cache context(s); context(s) "
                      f"{flatten_contexts[len(flatten_modifiers):]} keep the base cache config. "
@@ -770,27 +893,18 @@ class CachedAdapter:
 
   @classmethod
   @torch.compiler.disable
-  def _warn_zero_cache(cls,
-                       block_adapter: BlockAdapter,
-                       context_manager: Any,
-                       only_when_run_finished: bool = False) -> None:
+  def _warn_zero_cache(
+    cls,
+    block_adapter: BlockAdapter,
+    context_manager: Any,
+    only_when_run_finished: bool = False,
+  ) -> None:
     """Warn once per context that ran denoising steps without ever hitting the cache.
-
-    A zero-hit context is not an error -- a strict threshold, an all-compute mask or an explicit
-    ``max_cached_steps=0`` all produce one -- but two of its causes are silent misconfigurations
-    that look like a working cache: a warmup window longer than the steps a transformer actually
-    runs (Wan2.2's high-noise denoiser runs only the first slice of the schedule), and a
-    ``steps_computation_mask`` that marks every step as compute. Both are reported here with the
-    numbers, because nothing downstream prints them: the summary shows cached steps, and zero of
-    them reads the same as "cache disabled on purpose".
 
     :param block_adapter: Normalized adapter whose contexts are inspected.
     :param context_manager: Manager that owns the contexts.
-    :param only_when_run_finished: Judge only once the run is over. The persistent path calls this
-      after every single forward, where a healthy run is indistinguishable from a misconfigured
-      one for as long as it is still inside its warmup window. It therefore needs a configured
-      ``num_inference_steps`` to know when a run ended: a transformer-only context whose step count
-      is unknown is never judged here.
+    :param only_when_run_finished: Judge only once configured `num_inference_steps` have completed
+      (used on the persistent transformer-only path, which runs after every forward).
     """
 
     warned = getattr(context_manager, "_cache_dit_zero_cache_warned", None)
@@ -800,37 +914,37 @@ class CachedAdapter:
 
     contexts = getattr(context_manager, "_cached_context_manager", None)
     if not isinstance(contexts, dict):
-      # A diagnostic must never fail a generation: a downstream manager that keeps its contexts
-      # somewhere else is not worth raising over.
       return
+    coordinators = {}
+    transformers = (block_adapter.transformer
+                    if isinstance(block_adapter.transformer, list) else [block_adapter.transformer])
+    for transformer in transformers:
+      installer = getattr(transformer, "_cache_dit_v2_installer", None)
+      if installer is not None:
+        coordinators.update({item.context_name: item for item in installer.coordinators})
+
     for name in BlockAdapter.flatten(block_adapter.unique_blocks_name):
       if name in warned:
         continue
       context = contexts.get(name)
       if context is None:
-        # A diagnostic must never fail a generation: a context name that drifted after a partial
-        # release is not worth raising over.
         continue
       cache_config = context.cache_config
       executed = context.executed_steps
-      if only_when_run_finished:
-        steps = cache_config.num_inference_steps
-        if steps is None or executed < steps:
-          # This path runs after every single forward, and without a known run length there is no
-          # signal that says "the run is over": a healthy run and a misconfigured one look the same
-          # while it is still inside its warmup window, and past it a single missed step says
-          # nothing about the rest. Judging here would report every transformer-only inference, so
-          # the persistent path only reports what a configured step count can prove. A staged
-          # denoiser that runs part of the schedule must therefore set its own `num_inference_steps`.
-          continue
-      # Both CFG branches count: a context whose conditional branch hits while the unconditional
-      # one never does is a hit, and one where neither does is a miss.
-      hits = (context.get_accumulated_cached_steps() + context.get_cfg_accumulated_cached_steps())
+      steps = cache_config.num_inference_steps
+      if only_when_run_finished and (steps is None or executed < steps):
+        continue
+      hits = context.get_accumulated_cached_steps() + context.get_cfg_accumulated_cached_steps()
       if executed <= 0 or hits > 0:
         continue
       warned.add(name)
       if cache_config.max_cached_steps == 0:
-        # An explicit opt-out: zero hits is the requested behaviour, not a misconfiguration.
+        continue
+      coordinator = coordinators.get(name)
+      if (coordinator is not None and coordinator.total_decision_calls > 0
+          and coordinator.total_forced_compute_passes >= coordinator.total_decision_calls):
+        logger.info(f"Cache context '{name}' computed all {coordinator.total_decision_calls} "
+                    "pass(es) under its stock-loop contract; zero cache hits are intentional.")
         continue
       warmup = set(context.warmup_steps)
       if all(step in warmup for step in range(executed)):
@@ -861,13 +975,21 @@ class CachedAdapter:
         assert isinstance(new_cache_config,
                           BasicCacheConfig), (f"cache_config must be BasicCacheConfig, but got "
                                               f"{type(new_cache_config)}.")
-        if modified_context_kwargs.get("cache_config", None) is None:
+        current_config = modified_context_kwargs.get("cache_config", None)
+        if current_config is not None and new_cache_config.mode is not None:
+          current_mode = current_config.mode or "v1"
+          requested_mode = normalize_cache_mode(new_cache_config.mode)
+          if requested_mode != current_mode:
+            raise ValueError(f"Cannot change cache mode from {current_mode} to {requested_mode} "
+                             "through refresh_context or ParamsModifier. Call disable_cache and "
+                             "enable_cache again to reinstall the block wrappers.")
+        if current_config is None:
           modified_context_kwargs["cache_config"] = new_cache_config
         else:
-          assert isinstance(modified_context_kwargs["cache_config"],
+          assert isinstance(current_config,
                             BasicCacheConfig), (f"cache_config must be BasicCacheConfig, but got "
-                                                f"{type(modified_context_kwargs['cache_config'])}.")
-          modified_context_kwargs["cache_config"].update(**new_cache_config.as_dict())
+                                                f"{type(current_config)}.")
+          current_config.update(**new_cache_config.as_dict())
       # Modify calibrator_config
       if new_calibrator_config is not None:
         assert isinstance(
@@ -907,6 +1029,11 @@ class CachedAdapter:
   ) -> List[torch.nn.Module]:
 
     BlockAdapter.assert_normalized(block_adapter)
+    if block_adapter.patch_functor is not None:
+      targets = (block_adapter.transformer
+                 if isinstance(block_adapter.transformer, list) else [block_adapter.transformer])
+      if any(not getattr(transformer, "_is_patched", False) for transformer in targets):
+        block_adapter.apply_patch_functor("v1")
 
     # Apply cache on transformer: mock cached transformer blocks
     for (
@@ -1019,10 +1146,6 @@ class CachedAdapter:
 
         if context_manager.persistent_context and context_manager.is_pre_refreshed():
           cls.apply_stats_hooks(block_adapter)
-          # A transformer-only adapter has no per-call wrapper, so this is the only place its
-          # contexts are seen after a run -- and it is exactly where a too-long warmup silently
-          # produces a zero-hit context. It runs after every single forward, so it may only judge
-          # once the run is over.
           cls._warn_zero_cache(block_adapter, context_manager, only_when_run_finished=True)
 
       return outputs
@@ -1177,6 +1300,12 @@ class CachedAdapter:
         cache_context=block_adapter.unique_blocks_name[i][-1],
         context_manager=context_manager,
       )
+      installer = getattr(block_adapter.transformer[i], "_cache_dit_v2_installer", None)
+      if installer is not None:
+        for coordinator in installer.coordinators:
+          stats = ", ".join(f"{key}={value}" for key, value in coordinator.stats().items())
+          logger.info(f"Cache V2 Stats: {block_adapter.transformer[i].__class__.__name__}, "
+                      f"context={coordinator.context_name}, {stats}")
       for blocks, unique_name in zip(
           block_adapter.blocks[i],
           block_adapter.unique_blocks_name[i],
@@ -1211,6 +1340,11 @@ class CachedAdapter:
         handle.remove()
       if hasattr(transformer, "_cache_dit_probe_guards"):
         del transformer._cache_dit_probe_guards
+      installer = getattr(transformer, "_cache_dit_v2_installer", None)
+      if installer is not None:
+        installer.release()
+      if hasattr(transformer, "_cache_dit_cache_mode"):
+        del transformer._cache_dit_cache_mode
       if hasattr(transformer, "_original_forward"):
         original_forward = transformer._original_forward
         cached_forward = getattr(transformer, "_cache_dit_cached_forward", None)
@@ -1226,8 +1360,8 @@ class CachedAdapter:
               restored_in_chain = True
               break
         if not restored_in_chain:
-          # original_forward is already bound (and may be functools.partial).
-          transformer.forward = original_forward
+          transformer.forward = (original_forward.__get__(transformer) if hasattr(
+          original_forward, "__get__") else original_forward)
         del transformer._original_forward
       if hasattr(transformer, "_cache_dit_cached_forward"):
         del transformer._cache_dit_cached_forward
@@ -1320,14 +1454,17 @@ class CachedAdapter:
       remove_stats,
     )
 
-    # maybe release parallelism stats
+    # maybe release parallelism stats without tearing down persistent tp_overlap sessions
     from ...distributed import remove_parallelism_stats
+
+    def _release_parallelism_stats(module):
+      return remove_parallelism_stats(module, release_overlap=False)
 
     cls.release_hooks(
       pipe_or_adapter,
-      remove_parallelism_stats,
-      remove_parallelism_stats,
-      remove_parallelism_stats,
+      _release_parallelism_stats,
+      _release_parallelism_stats,
+      _release_parallelism_stats,
     )
 
     # maybe release quantization stats

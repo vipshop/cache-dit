@@ -3,6 +3,9 @@
 The native quantized modules (``QW8A8Linear`` / ``NVFP4Linear``) keep packed buffers instead of a
 ``weight`` parameter, so DTensor cannot shard them. The loader densifies them to bf16, the regular
 TP plan shards those weights, and each rank re-quantizes its local shard with the native kernels.
+
+This module serves the default legacy PyTorch DTensor TP path; the native zero-DTensor TP runtime
+uses ``quantization/shard.py`` for its corresponding helpers.
 """
 
 from collections.abc import Iterator
@@ -46,16 +49,7 @@ def _iter_named_children(
 
 
 def _restore_fused_mlp_forwards(module: torch.nn.Module) -> int:
-  """Undo the native fused-MLP patches before the layers are replaced.
-
-  The passes overwrite ``forward`` on the block and on the quantized GEMMs (including turning a
-  ``GELU`` into an identity) and keep closures over the modules they were installed with. Densifying
-  the layers replaces those modules, so the old patches would keep calling the replaced ones (or
-  drop the activation entirely) instead of the TP shards.
-
-  :param module: Transformer loaded from a fused-MLP native checkpoint.
-  :returns: Number of restored forwards.
-  """
+  """Undo the native fused-MLP patches before the layers are replaced."""
   restored = 0
   for submodule in module.modules():
     for prefix in ("fp8", "fp4"):
@@ -78,8 +72,10 @@ def dequantize_native_weights(module: torch.nn.Module) -> int:
   :returns: Number of replaced modules.
   """
   _restore_fused_mlp_forwards(module)
+  from ..distributed.tensor_parallel.sharding import replace_submodule
+
   replaced = 0
-  for _, parent, child_name, child in _iter_named_children(module):
+  for full_name, parent, child_name, child in _iter_named_children(module):
     if not isinstance(child, (QW8A8Linear, NVFP4Linear)):
       continue
     dense_weight = child.dequantize_weight()
@@ -97,7 +93,7 @@ def dequantize_native_weights(module: torch.nn.Module) -> int:
     is_fp8 = isinstance(child, QW8A8Linear)
     dense._cache_dit_native_kind = "fp8" if is_fp8 else "fp4"
     dense._cache_dit_native_mode = child.mode if is_fp8 else None
-    setattr(parent, child_name, dense)
+    replace_submodule(module, full_name, dense)
     replaced += 1
   return replaced
 
@@ -140,6 +136,8 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
   :returns: Number of re-quantized modules.
   """
   style_flags = getattr(module, "_tp_layer_style_flags", {})
+  from ..distributed.tensor_parallel.sharding import replace_submodule
+
   replaced = 0
   sharded = False
   for full_name, parent, child_name, child in _iter_named_children(module):
@@ -157,7 +155,7 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
       if spec is not None:
         quantized._init_tp_shard(spec)
     sharded = sharded or isinstance(quantized, TpShardLinearMixin)
-    setattr(parent, child_name, quantized)
+    replace_submodule(module, full_name, quantized)
     replaced += 1
 
   config = getattr(module, "_quantize_config", None)

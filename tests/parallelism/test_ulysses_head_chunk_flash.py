@@ -8,8 +8,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from cache_dit.attention.backends import flash as flash_backend
-from cache_dit.distributed.parallel.config import _ContextParallelConfig
-from cache_dit.distributed.parallel.ulysses import _resolve_head_chunk_groups
+from cache_dit.distributed.context_parallel.config import _ContextParallelConfig
+from cache_dit.distributed.context_parallel.ulysses import _resolve_head_chunk_groups
 
 
 def _free_port() -> int:

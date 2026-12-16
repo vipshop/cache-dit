@@ -130,7 +130,7 @@ def test_echo_is_registered_as_a_verified_modular_pipeline():
 
 def test_adapter_wiring():
   from cache_dit.caching.block_adapters import echo_adapter
-  from cache_dit.caching.patch_functors import LTX2PatchFunctor
+  from cache_dit.caching.v1.lowering import LTX2PatchFunctor
 
   pipe = _EchoLikePipe(_tiny_transformer())
   adapter = echo_adapter(pipe)

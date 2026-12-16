@@ -1,6 +1,7 @@
 from ..block_adapters import BlockAdapter
 from ..block_registers import BlockAdapterRegister
 from ...forward_pattern import ForwardPattern
+from ...v2.contracts import V2Contract
 from .common import _relaxed_assert
 
 
@@ -52,7 +53,7 @@ def hidream_adapter(pipe, **kwargs) -> BlockAdapter:
   # https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_hidream_image.py#L893
   # https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_hidream_image.py#L927
   from diffusers import HiDreamImageTransformer2DModel
-  from ...patch_functors import HiDreamPatchFunctor
+  from ...v1.lowering import HiDreamPatchFunctor
 
   _relaxed_assert(pipe.transformer, HiDreamImageTransformer2DModel)
   return BlockAdapter(
@@ -70,5 +71,9 @@ def hidream_adapter(pipe, **kwargs) -> BlockAdapter:
     # NOTE: The type hint in diffusers is wrong
     check_forward_pattern=True,
     check_num_outputs=True,
+    # The stock loop concatenates the encoder stream into `hidden_states` before every block and
+    # slices it back afterwards, i.e. it holds functional updates outside the block calls, so v2
+    # must never claim a cache hit for this stack.
+    v2_contract=V2Contract(force_compute_all=True),
     **kwargs,
   )

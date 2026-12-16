@@ -13,10 +13,10 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from ..config import ParallelismConfig
+from ..tensor_parallel import parallelize_module
 from .register import (
   ContextParallelismPlanner,
   ContextParallelismPlannerRegister,

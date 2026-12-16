@@ -14,7 +14,6 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from .register import (
@@ -26,6 +25,7 @@ from .register import (
 from ..config import ParallelismConfig
 from ..communicate.head_chunk import _All2AllHeadChunkComm
 from ..communicate.primitives import _ensure_ordered_collective_effects
+from ..tensor_parallel import parallelize_module
 from ...attention import _dispatch_attention_fn
 from ...logger import init_logger
 
@@ -387,7 +387,7 @@ class QwenImage21ContextParallelismPlanner(ContextParallelismPlanner):
     :returns: The stock Qwen-Image 2.1 patch functor.
     """
 
-    from ...caching.patch_functors import QwenImage21PatchFunctor
+    from ...caching.v1.lowering import QwenImage21PatchFunctor
 
     return QwenImage21PatchFunctor()
 
@@ -436,10 +436,20 @@ class QwenImage21ContextParallelismPlanner(ContextParallelismPlanner):
         "`transformer.set_attn_processor(QwenImage21AttnProcessor())` before enabling parallelism.")
 
     if not getattr(transformer, "_is_patched", False):
-      # The split/gather lives in the patch functor, so context parallelism needs it even when the
-      # cache engine is not enabled. The functor is idempotent (`_is_patched`) for the cache path.
-      self.patch_functor().apply(transformer)
+      # Keep the legacy functor path for v1 / standalone CP, while normalized-v2 reuses the
+      # pass already applied before cache instrumentation.
+      from ...normalization import QWEN_IMAGE21_CP_PASS
+      from ...normalization.parallel import ensure_parallel_normalization
 
+      ensure_parallel_normalization(
+        transformer,
+        QWEN_IMAGE21_CP_PASS,
+        legacy_fallback=lambda: self.patch_functor().apply(transformer),
+      )
+
+    from ..communicate.primitives import _All2AllComm
+
+    transformer._qwenimage21_cp_comm_factory = _All2AllComm
     _patch_attn_processor_for_cp()
     logger.info("Enabled Qwen-Image 2.1 context parallelism: full-sequence shards with "
                 f"head-sharded prefix KV cache (ulysses_size={parallelism_config.ulysses_size}).")

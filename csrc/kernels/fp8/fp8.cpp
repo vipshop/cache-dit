@@ -15,9 +15,10 @@ void check_runtime_device(const at::Tensor& tensor) {
   TORCH_CHECK(tensor.is_cuda(), "FP8 operators require CUDA tensors.");
   TORCH_CHECK(tensor.get_device() >= 0, "FP8 operators require a concrete CUDA device.");
   const cudaDeviceProp* properties = at::cuda::getDeviceProperties(tensor.get_device());
-  TORCH_CHECK(properties->major >= 10,
-              "cache-dit FP8 kernels require sm100 or newer; this device is sm", properties->major,
-              properties->minor, ". Use --quantize-backend torchao on Ada or Hopper.");
+  // TODO(tp-sp): add SM100/SM121 CUTLASS FP8 mainloops to relax this SM120 runtime gate.
+  TORCH_CHECK(properties->major == 12 && properties->minor == 0,
+              "cache-dit FP8 kernels require sm120; this device is sm", properties->major,
+              properties->minor, ". Use --quantize-config backend=torchao on this device.");
 }
 
 void check_gemm_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scale,

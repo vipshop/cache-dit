@@ -42,7 +42,7 @@ cache-dit-generate [task] [model] [options]
 | `--lora-path` | None | Override LoRA weights |
 | `--transformer-path` | None | Override the transformer checkpoint |
 | `--launch-config` | None | Canonical launch YAML shared by generate and serve |
-| `--ray-device {cuda,npu}` | `cuda` | Shared with serve. `npu` runs BF16 text-to-image on one Ray NPU worker; `cuda` keeps the existing generate launcher behavior. |
+| `--ray-device {cuda,npu}` | `cuda` | Shared with serve. `npu` runs text-to-image or `flux2_klein_4b_edit` on one Ray NPU worker; `cuda` keeps the existing generate launcher behavior. |
 
 Model resolution: an exact registered name wins; otherwise the selector is matched as a model
 path against the registered default models. `list` prints every registered model.
@@ -112,6 +112,7 @@ these startup defaults per request.
 |---|---|---|
 | `Fn` / `Fn_compute_blocks` | 1 | First N blocks always computed |
 | `Bn` / `Bn_compute_blocks` | 0 | Last N blocks always computed |
+| `mode` | None (v1) | `v1` / `stacks`, or per-block `v2` / `block`; v2 keeps the stock loop and skips the v1 lowering pass |
 | `rdt` / `residual_diff_threshold` | 0.12 | Cache reuse threshold |
 | `ws` / `max_warmup_steps` | 8 | Steps always computed at the start |
 | `wi` / `warmup_interval` | 1 | Warmup interval |
@@ -388,14 +389,15 @@ per rank. Component compile settings map to `ray_compile_*`, worker-local text-e
 offload settings map to serializable `ray_*` fields, and component names map to
 `extra_parallel_modules`; the driver never serializes component modules into the config.
 
-For `--ray-device npu` in generate or serve, use BF16 text-to-image weights on one Ray worker and
+For `--ray-device npu` in generate or serve, use BF16 source weights for text-to-image
+or `flux2_klein_4b_edit` on one Ray worker and
 at least one warmup (`--warmup 1`). `--quantize-config w8a8_npu` enables online MindIE-SD W8A8
 with the default Ray transfer backend. Pre-quantized checkpoints and parallel execution are
 rejected. Set `ASCEND_RT_VISIBLE_DEVICES` before starting Ray on the node hosting the worker.
 The worker binds its assigned card as local `npu:0` and defaults to CPU random generators.
 In generate, use the default launcher or `--launcher ray` and `--repeat >= 1`.
-See the [offline recipe](../SKILL.md#22-ascend-单-npu-离线文生图) and
-[HTTP recipe](../SKILL.md#34-ascend-单-npu-文生图).
+See the [offline recipe](../SKILL.md#22-ascend-单-npu-离线生成与编辑) and
+[HTTP recipe](../SKILL.md#34-ascend-单-npu-生成与编辑).
 
 Serve rejects CUDA Graph, full graph, transformer/text/controlnet dynamic compile, max-autotune,
 disabling regional compile, device-map, and profiler/memory tracking. VAE tiling/slicing cannot be

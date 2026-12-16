@@ -17,6 +17,10 @@ Each skill is a `SKILL.md` router plus a `references/` folder, and works with an
 | [`cache-dit-distributed`](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-distributed) | Understanding or extending `src/cache_dit/distributed/`: `ParallelismConfig` / `ParallelismBackend` derivation, the CP plan DSL and split/gather hooks, Ring / Ulysses / USP attention, the all-to-all and P2P primitives (FP4/FP6/FP8 Ulysses communication, async Ulysses), tensor-parallel planners and the CP+TP hybrid 3D mesh, plus the text-encoder / VAE / ControlNet parallelism paths. Includes the per-model planner inventory and the add-a-planner runbook. |
 | [`cache-dit-comfyui`](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-comfyui) | Installing and linking the ComfyUI custom node, running `Cache-DiT Model` / `Cache-DiT Sample` workflows with local model paths, composing cache/quantization/parallel/compile/offload YAML, checking `/cache-dit/status`, and debugging Ray/FFPA/NVFP4/H3 OOM and step-lock issues. Also covers the supported model/task boundary and the planned V3/progress/UI enhancements. |
 | [`cache-dit-ci-workflows`](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-ci-workflows) | The GitHub Actions CI: the six workflows and what each one runs, how to reproduce a CI job locally in a CPU-only venv, and how to add a new workflow without touching the existing ones. Covers why a CPU runner must install torch from the CPU index (the default wheel pulls the whole CUDA stack), the trigger / `paths-ignore` / concurrency / timeout conventions, fork-PR approval, and the `pytest >= 9.1` requirement of the `caplog`-based cache tests. |
+| [`cache-dit-code-review`](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-code-review) | End-to-end PR review: read the diff with read-only `Code-Review` agents, build an isolated review env, run risk-based CPU/GPU/real-model A/B validation with default-path regression checks, and publish an English GitHub review verdict without editing tracked code. |
+| [`cache-dit-downstream-compat`](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-downstream-compat) | Auditing downstream frameworks that call cache-dit: which symbols, signatures and runtime semantics they pin, and whether a refactor, registry change or bump breaks them. |
+| [`cache-dit-profiler`](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-profiler) | Profiling Cache-DiT pipelines with `ProfilerContext`, `cache_dit.generate --profile` or Nsight Systems, diagnosing common trace pitfalls, and repairing SM120 TP-Overlap / PDL traces. |
+| [`cache-dit-build-release`](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-build-release) | Cutting a release: build the pure-Python wheel and the `+cu13` CUDA-extension wheel, publish the PEP 503 wheel index and GitHub Release assets, upload to PyPI, and verify installs. |
 
 ## Install
 
@@ -61,6 +65,9 @@ gh skill install vipshop/cache-dit cache-dit-model-integration --allow-hidden-di
 /cache-dit-comfyui "Link cache-dit/comfyui into ComfyUI and run the H3-Image 4-GPU workflow."
 /cache-dit-comfyui "Why is Cache-DiT Model missing after linking custom_nodes?"
 /cache-dit-comfyui "Fix OOM when running MiniMax-H3-Image on one GPU."
+
+# Review a pull request end to end.
+/cache-dit-code-review "Review PR #1234 and check the default path for regressions."
 ```
 
 The prompt does not need to spell out the procedure: each skill starts with a route check (is this a new model, a second-pass optimization of a model diffusers already ships, a benchmark, or a fix?), then loads only the references that route needs.

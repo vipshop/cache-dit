@@ -91,7 +91,7 @@ def _flux3() -> torch.nn.Module:
 
 
 CASES: List[Case] = [
-  Case("Flux", _flux1, note="handwritten merges both stacks into one list + FluxPatchFunctor"),
+  Case("Flux", _flux1, note="handwritten merges both stacks into one list + legacy v1 Flux pass"),
   Case("_Flux2Klein", _flux2, note="single block annotates a tuple but returns one tensor"),
   Case(
     "Flux3",
@@ -132,9 +132,9 @@ def _describe(adapter) -> Dict[str, Any]:
 
 
 def _compare(prefix: str, case: Case) -> Dict[str, Any]:
-  # Each side gets its own transformer: a registered adapter may install a PatchFunctor that
-  # rewrites block forwards in place, and probing that rewritten model would compare against a
-  # contract the auto path never sees.
+  # Each side gets its own transformer: a registered adapter may install a legacy v1 lowering
+  # pass that rewrites block forwards in place, and probing that rewritten model would compare
+  # against a contract the auto path never sees.
   manual = _handwritten(prefix, case.build())
   auto = AutoBlockAdapter(transformer=case.build(), **case.kwargs)
 

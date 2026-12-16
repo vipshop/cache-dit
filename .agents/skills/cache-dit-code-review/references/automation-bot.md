@@ -81,16 +81,17 @@ codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
   --agents "$(cat agents.json)" --max-turns 1000 --no-session-persistence
 ```
 
-- 输出是**事件数组**，取末条 `type == "result"` 的 `structured_output`；同时兼容对象形态。
+- 输出是**事件数组**，取末条 `type == "result"` 的 `structured_output`；`codebuddy` 会把 schema 对象包一层 `{"data": {...}}`，解析时要同时兼容平铺与 `data` 两种形态。
 - skill 只从 `~/.codebuddy/skills` 或 cwd 的 `.codebuddy/skills` 注册，先把 checkout 里的 skill 软链过去。
-- 磁盘上的 project agent 不会注册，必须用 `--agents` 内联。
+- 磁盘上的 project agent 不会注册，必须用 `--agents` 内联；软链已存在时不要 `ln -sfn` 直接盖真实目录（会在目录内建嵌套链接），先判断再替换并清理失效链接。
 - `-y` 不可省，否则工具调用会被拒；`--effort max` 用于长链推理审查。
+- head 在 review 期间移动时，agent 返回结构化 no-op（`verdict=COMMENT`、`published=false`、`head_sha` 为队列 SHA）；脚本以 `gh api` 查到的队列 head 是否还存在 review 为准：确实移动则标记 `skipped` 而不是失败，否则仍按失败处理。API 调用失败要单独报错，不要与“空结果”混为一谈。
 
 ## 7. 发布与幂等
 
-- bot 不发布 `APPROVE`：可通过结论用 `COMMENT` + 首行 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`；schema 的 `verdict` 只允许 `REQUEST_CHANGES` / `COMMENT`，脚本对其它值判失败。
+- bot 不发布 `APPROVE`：所有 review 正文第一行固定为 `🤖[cache-dit-bot]: Thanks for your contribution! Here are the review comments for this PR.`（感谢贡献并说明以下是本次 review 意见），空一行后写正文；可通过结论用 `COMMENT` + header 行后第一条内容行 `Verdict: APPROVE — recommendation only; a maintainer decides the actual approval`；schema 的 `verdict` 只允许 `REQUEST_CHANGES` / `COMMENT`，脚本对其它值判失败。
 - 失败或未完成走 **issue comment**（带 `<!-- <name>: incomplete -->`），不写 review，避免毒化「已审」判定。
-- 去重键是 `(bot login, head SHA)`；gate 与执行脚本用同一口径：`APPROVED` / `CHANGES_REQUESTED`，或 `COMMENTED` 且正文含 `## Validation`。
+- 去重键是 `(bot login, head SHA)`；gate 与执行脚本用同一口径：`APPROVED` / `CHANGES_REQUESTED`，或 `COMMENTED` 且正文含 `## Validation`。`BOT_LOGIN` 必须同时传给 gate 与执行/收尾步骤，否则自定义发布身份会被脚本当成「找不到 review」。
 - 发布后核对 review 的 `commit_id` 等于被验证 SHA；head 已移动就停止并说明，不为未授权的 head 出结论。
 - 发布身份决定头像与 review 归属：`GITHUB_TOKEN` 的 `github-actions[bot]` 头像**不可改**；要自定义头像就用 GitHub App 或独立账号的 token（存 `PR_REVIEW_TOKEN`），并把 `BOT_LOGIN` 换成对应登录名。workflow 未设置该 secret 时回落 `GITHUB_TOKEN`。
 
@@ -98,10 +99,10 @@ codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
 
 | 面 | 做法 |
 |---|---|
-| token | 默认 `GITHUB_TOKEN`；不写进 argv 或 git remote（匿名 clone），日志用 env 读 token 后脱敏 |
+| token | workflow 不把 `GH_TOKEN` 放进 step 的 `env:`（GitHub 会把 step env 逐行打印，出现 `GH_TOKEN: ***`）；用 checkout 的 `persist-credentials: true` 持久化凭证，脚本在进程内从 git config 解码并 export，不写进 argv 或 git remote（匿名 clone），输出前脱敏 |
 | 执行面 | fork PR 允许但仅在名单内 admin 触发时执行；PR 代码只在隔离目录跑；带 token 的 checkout 只放默认分支脚本 |
 | 触发面 | 名单登录名 **且** 仓库 `admin`；`vars` 只能追加名字，不能绕过 admin |
-| 日志 | 摘要打进 job 日志（`::group::`）；评论里不放 runner 本地绝对路径。少用额外 `uses:`——runner 下载 action 直连 `codeload.github.com`，很容易 100 秒超时 |
+| 日志 | 摘要打进 job 日志（`::group::`）；评论与日志都不得出现 runner 本地绝对路径或 env 取值。脚本统一脱敏 token、`HOME`/workspace/`WORK`/`REVIEW_ROOT`/`HF_MODELS`/`MIRROR_REPO` 路径以及 `SOURCE_ENV` 名称（`agent-summary.md` 也会进公开日志，不能只靠 prompt 约束）；发布 review 后扫描正文，命中本地路径或环境值给 warning。少用额外 `uses:`——runner 下载 action 直连 `codeload.github.com`，很容易 100 秒超时 |
 | 重资产 | 模型权重只按路径引用，不复制进工作目录；临时 env 与源码树在收尾时删除 |
 | 输入 | 评论正文经 `env` 传入、进 prompt 的 untrusted 区块，禁止扩大权限或跳过验证 |
 
@@ -117,12 +118,13 @@ codebuddy -p "$(cat prompt.md)" -y --model "$MODEL" --effort max \
 8. checkout 大仓库时 `git` 协议可能只有几十 KB/s（实测 `ghfast`：tarball 2.7 MB/s，git 协议约 80 KB/s），全量工作树会卡十几分钟。用 `filter: blob:none` + `sparse-checkout` 只取 `.github/scripts` 与 `.agents/skills`，实测 3 秒、480 KB；runner 侧 clone 也加 `--filter=blob:none`。
 9. base 仓库首次 clone 仍是几百 MB 级（`blob:none` 只省 blob，commit/tree 图本身很大）。若 runner 与开发机同机，在 runner 的 `.env` 里把 `MIRROR_REPO` 指向已有的完整仓库，脚本会用 `git clone --shared` 硬链接对象，秒级完成；否则首次会跑十几分钟。
 10. 单次 review 会留下几十 GB（env clone、head/base 树、构建产物），必须自动回收：job 收尾删 `head/`、`base/`、`outputs/` 与临时 env；开跑前回收 3 天前的旧目录与 `cache-dit-pr-*`；磁盘低于阈值时清空全部 review 目录与 base clone。只保留日志与 review body。
+11. 不要把 `GH_TOKEN` 放进 workflow 的 step `env:`：GitHub 会把 step env 逐行打印（值显示 `***`，变量名仍出现）。改为 checkout `persist-credentials: true` + `token: secrets.PR_REVIEW_TOKEN || github.token`，脚本在进程内从 `http.https://github.com/.extraheader` 解码并 export；checkout post step 会在 job 结束清理。
 
 ## 10. 上线顺序
 
 1. 合入 workflow、脚本与 skill（commit / PR 用英文）。
 2. 注册 runner，确认 GitHub 侧 `online`。
-3. 配 `vars`：模型、卡位、模型根、baseline env。
+3. 在 runner 的 `.env` 配 `MODEL`、`CUDA_VISIBLE_DEVICES`、`HF_MODELS`、`SOURCE_ENV`（可选 `MIRROR_REPO`）；仓库 `vars` 只配 `PR_REVIEW_ALLOWED_USERS` / `PR_REVIEW_BOT_LOGIN`。
 4. 用 `workflow_dispatch` 挑**非 draft、体量小**的 PR 做首次验证；fork PR 也可以，日志会标注 `comes from a fork`。
 5. 观察三处：gate 的受理评论、review job 的 preflight 指纹、最终 review 的 verdict。
 6. 验证后清理 PR 上的受理评论。

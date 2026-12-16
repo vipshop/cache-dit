@@ -1,6 +1,6 @@
 ---
 name: cache-dit-generate-cli
-description: "Use when running, composing or debugging any Cache-DiT CLI: `cache_dit.generate` / `cache-dit-generate`, the OpenAI-compatible `cache_dit.serve` / `cache-dit-serve` server, or `cache-dit-convert` quantized-pipeline conversion. Covers model/example selection, cache and calibrators, TorchAO/native FP8/NVFP4/SVDQuant quantization, attention backends, parallel degrees, CPU/AdaLN offload, torch.compile, sampling, serving endpoints, single-NPU Ascend generation and serving (`--ray-device npu`) and conversion artifacts. 触发词：generate CLI、serve CLI、convert CLI、命令行推理、服务启动、Ascend 单 NPU 文生图、模型转换、--sampling-config、--compile-config、FLUX e2e、多卡推理。"
+description: "Use when running, composing or debugging any Cache-DiT CLI: `cache_dit.generate` / `cache-dit-generate`, the OpenAI-compatible `cache_dit.serve` / `cache-dit-serve` server, or `cache-dit-convert` quantized-pipeline conversion. Covers model/example selection, cache and calibrators, TorchAO/native FP8/NVFP4/SVDQuant quantization, attention backends, parallel degrees, CPU/AdaLN offload, torch.compile, sampling, serving endpoints, single-NPU Ascend generation and serving (`--ray-device npu`) and conversion artifacts. 触发词：generate CLI、serve CLI、convert CLI、命令行推理、服务启动、Ascend 单 NPU 文生图与图像编辑、模型转换、--sampling-config、--compile-config、FLUX e2e、多卡推理。"
 argument-hint: "说明要用的命令（generate/serve/convert）、模型或 example、GPU 数或单 Ascend NPU、显存预算和目标（速度、显存、精度、多卡、量化、服务、转换）。"
 user-invocable: true
 ---
@@ -72,9 +72,9 @@ python3 -m cache_dit.generate flux --sampling-config 'height=1024,width=1024'
 
 不是所有模型都在本地；上述位置都没有目标模型时，先确认是否已下载，或改用 `--model-path` 指向实际目录，不要用不存在的路径硬跑。
 
-### 2.2 Ascend 单 NPU 离线文生图
+### 2.2 Ascend 单 NPU 离线生成与编辑
 
-`--ray-device npu` 启用与 serve 相同的单 NPU Ray worker。依赖和选卡方式见 [Ascend 服务示例](#34-ascend-单-npu-文生图)。使用 BF16 文生图权重和默认 launcher，至少预热和推理各一次。可选 `--quantize-config w8a8_npu`，由 worker 在预热前在线量化 Transformer。
+`--ray-device npu` 启用与 serve 相同的单 NPU Ray worker。依赖和选卡方式见 [Ascend 服务示例](#34-ascend-单-npu-生成与编辑)。使用 BF16 源权重和默认 launcher，至少预热和推理各一次。除文生图外，支持 `flux2_klein_4b_edit`，可用 `--image-path` 指定单张输入图。可选 `--quantize-config w8a8_npu`，由 worker 在预热前在线量化 Transformer。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.generate flux2_klein_4b \
@@ -132,9 +132,9 @@ curl -s http://127.0.0.1:8000/v1/images/generations \
 - 组件 modifier 必须配 >1 的并行轴；VAE tiling/slicing 不可与 VAE-P 组合；AdaLN 不可与 SVDQ few-shot layerwise offload 组合。
 - 启动即拒绝：CUDA Graph、full graph、transformer/text/controlnet 的 dynamic compile、max-autotune、关闭 regional compile、device-map、profiler/memory tracking。详细限制见 `docs/user_guide/SERVING.md`。
 
-### 3.4 Ascend 单 NPU 文生图
+### 3.4 Ascend 单 NPU 生成与编辑
 
-按 `docs/user_guide/ASCEND_NPU.md` 准备 CANN 和匹配的 PyTorch / `torch_npu`，安装 `cache-dit[serving]`，并使用支持 Ascend NPU 的 Ray。使用 BF16 文生图权重，至少预热一次。启用 `--quantize-config w8a8_npu` 时，worker 环境需要安装 `mindiesd` 并使用默认 `--ray-transfer-backend auto`。完整约束见 `docs/user_guide/SERVING.md`。
+按 `docs/user_guide/ASCEND_NPU.md` 准备 CANN 和匹配的 PyTorch / `torch_npu`，安装 `cache-dit[serving]`，并使用支持 Ascend NPU 的 Ray。使用 BF16 源权重，至少预热一次。编辑 FLUX.2-klein-4B 时用模型路径加 `--task IE2I` 启动，向 `/v1/images/edits` 上传参考图。启用 `--quantize-config w8a8_npu` 时，worker 环境需要安装 `mindiesd` 并使用默认 `--ray-transfer-backend auto`。完整约束见 `docs/user_guide/SERVING.md`。
 
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve /path/to/FLUX.1-dev \
@@ -184,14 +184,14 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 - 原地模式不复制、不删除、不改写任何源文件，只新增 `cache_dit_quant/` 与根 `quant_manifest.json`；原浮点权重保留，因此总磁盘占用增加，但运行时只加载量化组件。
 - 两种模式的量化 config、manifest 和权重都位于 `cache_dit_quant/<component>/`；非量化权重、配置、资产和自定义代码随完整目录保留。
 - 重载直接运行 `python3 -m cache_dit.generate ./FLUX.1-dev-fp8` 或 `python3 -m cache_dit.serve ./FLUX.1-dev-fp8`，不要再传 `--quantize-config`。目录可任意重命名，manifest 的 `source_model` 只用于模型选择与溯源，不提供运行时权重。
-- native FP8 checkpoint 可经 `native_shard.py` 走 TP 本地重量化（支持 SM120 `tp_overlap`），native NVFP4 仍不可在线 DTensor；预量化 checkpoint 不可再融合 LoRA 或用 `device_map=balanced`。SVDQ 只允许用 `--svdq-config` 覆盖 `runtime_kernel` 和 `lora_layout`。
+- native FP8/NVFP4 checkpoint 的 TP 加载通过 `quantization/presharded.py::apply_tp_plan` 重放转换时录制的 plan；`quantization/native_shard.py` 处理默认 legacy DTensor 分片的 dequantize/requantize，`quantization/shard.py` 处理 native `TensorParallelLinear` 路径（FP8 支持 SM120 `tp_overlap`）；预量化 checkpoint 不可再融合 LoRA 或用 `device_map=balanced`。SVDQ 只允许用 `--svdq-config` 覆盖 `runtime_kernel` 和 `lora_layout`。
 - 单组件可用 `cache_dit.load(module, "./FLUX.1-dev-fp8/cache_dit_quant/transformer")`；旧 SVDQ 文件/目录加载保持兼容。
 
 ## 5. generate / serve 参数家族速查
 
 | 目标 | flag / 别名 | 主要键 |
 |---|---|---|
-| 缓存 | `--cache-config` | `type=DBCache|SeaCache|SoftCache`、`Fn`、`Bn`、`rdt`、`ws`、`wi`、`mc`、`mcc`、`scm`、`steps_mask`、`seacache_*`、`softcache_*`、`auto` |
+| 缓存 | `--cache-config` | `type=DBCache|SeaCache|SoftCache`、`mode=v1|stacks|v2|block`、`Fn`、`Bn`、`rdt`、`ws`、`wi`、`mc`、`mcc`、`scm`、`steps_mask`、`seacache_*`、`softcache_*`、`auto` |
 | 校准器 | `--calibrator-config` | `type=taylorseer|dmd|foca|svd|hicache|brace|bezicast|residual_motion` + 各自键 |
 | 量化 | `--quantize-config` | 首个裸项或 `quant_type` 选 transformer 类型，`text:<type>` 选主 text encoder；`backend`、`exclude_layers`、`regional_quantize`、`per_tensor_fallback`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`；不支持 VAE |
 | SVDQuant | `--svdq-config` | `runtime_kernel`、`lora_layout`、`smooth_strategy`、`few_shot_*`、`fused_mlp`、`packed_a4_*`；offload/placement 走 `--offload-config svdq` |
@@ -393,6 +393,11 @@ CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate /path/to/FLUX.1-dev --tas
 即使 `x` 是主流也会在发现栈时被拒绝，需改用手写 `BlockAdapter`。它不是全部注册 adapter 的通用替代：
 手写 `PatchFunctor` 承担逐层状态、额外流或 control hints 等模型语义时，以及多 denoiser 场景，仍必须
 使用注册/手写 adapter；`stacks_policy` 只能选择已发现的栈，无法补回这些语义。
+`auto=True` 还会绕过 registry，因而丢掉已注册 adapter 的 `v2_normalization` / `v2_contract`
+（例如 Qwen-Image 2.1 normalized v2 recipe）与并行 planner 契约；需要这些字段时请显式使用注册 adapter
+（不传 `auto`，或 `BlockAdapterRegister.get_adapter(pipe)`）。cache v1 下 auto 探针会拒绝循环体内额外操作，
+`mode=v2` 逐 block 调度保留原循环，因此这类模型在 v2 下可通过 auto 缓存（eager probe 需显式 `cache_mode="v2"`，
+延迟探针由 `enable_cache` 传入模式）。
 
 ## 7. 三个 CLI 的通用交互与常见错误
 

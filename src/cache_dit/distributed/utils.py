@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Optional
 
 import torch
 import torch.distributed
+
+ATTR_SHARD_LISTENERS: list[Callable[[object, str, int], None]] = []
 
 
 def _divisors(n: int) -> list[int]:
@@ -70,6 +73,8 @@ def shard_div_attr(
 
   new_value = value // tp_size
   setattr(obj, attr, new_value)
+  for listener in ATTR_SHARD_LISTENERS:
+    listener(obj, attr, tp_size)
   return new_value
 
 
@@ -137,6 +142,7 @@ class _DistributedRMSNorm(torch.nn.Module):
         f"Expected the local feature width to match the sharded weight "
         f"({hidden_states.shape[-1]} vs {self.weight.shape[0]}).")
     variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
+    # TODO(tp-sp): replace ReduceOp.AVG with SUM + div(world_size) for Ascend HCCL / Gloo TP.
     torch.distributed.all_reduce(
       variance,
       op=torch.distributed.ReduceOp.AVG,

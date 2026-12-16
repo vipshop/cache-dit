@@ -4,7 +4,7 @@
     "verdict": {
       "type": "string",
       "enum": ["REQUEST_CHANGES", "COMMENT"],
-      "description": "Event actually published. The bot never approves: a mergeable conclusion is published as COMMENT whose first body line reads 'Verdict: APPROVE - recommendation only'."
+      "description": "Event actually published. The bot never approves: every review body starts with the literal first line '🤖[cache-dit-bot]: Thanks for your contribution! Here are the review comments for this PR.'; a mergeable conclusion is published as COMMENT whose first content line after that header reads 'Verdict: APPROVE - recommendation only'."
     },
     "head_sha": {
       "type": "string",

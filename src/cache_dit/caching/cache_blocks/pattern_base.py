@@ -1,5 +1,4 @@
 import inspect
-import logging
 import torch
 import torch.distributed as dist
 from ..cache_contexts.cache_context import CachedContext
@@ -13,21 +12,13 @@ from ...logger import init_logger
 
 logger = init_logger(__name__)
 
-try:
-  from diffusers.hooks.context_parallel import ContextParallelSplitHook
-except ImportError:
-  ContextParallelSplitHook = None
-  logger.debug("Context parallelism in cache-dit requires 'diffusers>=0.36.dev0.\n"
-               "Please install latest version of diffusers from source via: \n"
-               "pip install git+https://github.com/huggingface/diffusers.git")
-
-try:
-  from ...distributed.parallel.context_parallel import (
-    _ContextParallelSplitHook as _CacheDiTContextParallelSplitHook, )
-except ImportError:
-  _CacheDiTContextParallelSplitHook = None
-  logger.debug("cache-dit context parallelism hooks are unavailable; the "
-               "cache residual will not be sharded under context parallelism.")
+from .cp_residual import ContextParallelSplitHook as ContextParallelSplitHook  # noqa: F401
+from .cp_residual import _CacheDiTContextParallelSplitHook as _CacheDiTContextParallelSplitHook  # noqa: F401
+from .cp_residual import (
+  get_fn_residual,
+  iter_cp_split_hooks,
+  shard_with_cp_split_hook,
+)
 
 
 class CachedBlocks_Pattern_Base(torch.nn.Module):
@@ -164,18 +155,7 @@ class CachedBlocks_Pattern_Base(torch.nn.Module):
 
   @torch.compiler.disable
   def _iter_cp_split_hooks(self, module: torch.nn.Module):
-    # Yield context-parallel split hooks from both diffusers' native registry
-    # (`_diffusers_hook`) and cache-dit's own CP runtime registry (`_cache_dit_hook`).
-    if hasattr(module, "_diffusers_hook"):
-      for hook in module._diffusers_hook.hooks.values():
-        if ContextParallelSplitHook is not None and isinstance(hook, ContextParallelSplitHook):
-          yield hook
-    if _CacheDiTContextParallelSplitHook is not None:
-      registry = getattr(module, "_cache_dit_hook", None)
-      if registry is not None:
-        for hook in registry.hooks.values():
-          if isinstance(hook, _CacheDiTContextParallelSplitHook):
-            yield hook
+    return iter_cp_split_hooks(module)
 
   @torch.compiler.disable
   def _check_if_context_parallel_enabled(
@@ -191,46 +171,20 @@ class CachedBlocks_Pattern_Base(torch.nn.Module):
     hidden_states: torch.Tensor,
     target_shape: torch.Size,
   ) -> torch.Tensor | None:
-    # Replay the block's own CP split on the full-sequence tensor so the Fn residual
-    # compares two equally-sharded states; both hook runtimes expose `metadata` and
-    # `_prepare_cp_input` with the same contract.
-    metadata = getattr(hook, "metadata", None)
-    if not metadata:
-      return None
-    for cpm in metadata.values():
-      if not hasattr(cpm, "split_dim") or getattr(cpm, "split_output", False):
-        continue
-      sharded = hook._prepare_cp_input(hidden_states, cpm)
-      if sharded is not None and sharded.shape == target_shape:
-        return sharded
-    return None
+    return shard_with_cp_split_hook(hook, hidden_states, target_shape)
 
   def _get_Fn_residual(
     self,
     original_hidden_states: torch.Tensor,
     hidden_states: torch.Tensor,
   ) -> torch.Tensor:
-    # NOTE: context parallelism (ulysses/ring) splits the sequence inside the first Fn
-    # block, so the wrapper-level `original_hidden_states` stays full-length while
-    # `hidden_states` is already sharded. Shard the original with that same CP hook
-    # before subtracting; fall back to using `hidden_states` when no split hook matches.
-    cp_split_hook = next(self._iter_cp_split_hooks(self.transformer_blocks[0]), None)
-    if cp_split_hook is not None and original_hidden_states.shape != hidden_states.shape:
-      sharded_original = self._shard_with_cp_split_hook(
-        cp_split_hook,
-        original_hidden_states,
-        hidden_states.shape,
-      )
-      if sharded_original is not None and sharded_original.shape == hidden_states.shape:
-        return hidden_states - sharded_original.to(hidden_states.device)
-      if logger.isEnabledFor(logging.DEBUG):
-        logger.debug(f"Context parallelism is enabled in Fn blocks, and the shape of "
-                     f"original_hidden_states {original_hidden_states.shape} and "
-                     f"hidden_states {hidden_states.shape} are different after Fn blocks, "
-                     f"but no matching CP split hook was found. Use hidden_states as "
-                     f"Fn_hidden_states_residual directly.")
-      return hidden_states
-    return hidden_states - original_hidden_states.to(hidden_states.device)
+    return get_fn_residual(
+      self.transformer_blocks,
+      original_hidden_states,
+      hidden_states,
+      iter_hooks=getattr(self, "_iter_cp_split_hooks", None),
+      shard_fn=getattr(self, "_shard_with_cp_split_hook", None),
+    )
 
   def forward(
     self,

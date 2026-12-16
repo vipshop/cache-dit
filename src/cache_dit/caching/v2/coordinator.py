@@ -1,0 +1,602 @@
+"""Per-block DBCache scheduling with the existing context manager as its policy engine."""
+
+import weakref
+from typing import Optional
+
+import torch
+import torch.distributed as dist
+
+from ..cache_types import CacheType
+from ..cache_blocks.cp_residual import get_fn_residual
+from ..forward_pattern import ForwardPattern
+from ...logger import init_logger
+from .contracts import BlockCall, BlockContract, V2Contract
+from .cursor import BlockCursor
+
+logger = init_logger(__name__)
+
+
+class BlockDispatchHandle:
+  """Opaque handle connecting a traceable block wrapper to its v2 coordinator state.
+
+  The wrapper only forwards this object to disabled helpers; reading its attributes inside a traced
+  block body would make Dynamo guard on Python state and recompile per call.
+  """
+
+  __slots__ = ("coordinator", "record")
+
+  def __init__(self, coordinator: "BlockCoordinator", record: BlockCall):
+    self.coordinator = coordinator
+    self.record = record
+
+
+class BlockCoordinator:
+  """Drive one logical block stack without collapsing its module list or loop."""
+
+  def __init__(self,
+               *,
+               transformer,
+               blocks,
+               blocks_name: str,
+               context_name: str,
+               context_manager,
+               cache_config,
+               forward_pattern: ForwardPattern,
+               contract: Optional[V2Contract] = None):
+    self.transformer = transformer
+    self.blocks = blocks
+    self.blocks_name = blocks_name
+    self.context_name = context_name
+    self.context_manager = context_manager
+    self.cache_config = cache_config
+    self.contract = BlockContract(forward_pattern, contract)
+    self.forward_pattern = forward_pattern
+    self.num_blocks = len(blocks)
+    self.fn = cache_config.Fn_compute_blocks
+    self.bn = cache_config.Bn_compute_blocks
+    self.fn_index = self.fn - 1
+    self.store_index = self.num_blocks - self.bn - 1
+    self.cursor = BlockCursor(active=False)
+    self.total_dispatch_calls = 0
+    self.total_compute_calls = 0
+    self.total_decision_calls = 0
+    self.total_apply_cache_calls = 0
+    self.total_forced_compute_passes = 0
+    self._kv_extracted = False
+    self._kv_cache_ref = None
+    self._kv_needs_refresh = False
+    self._last_kv_mode = None
+    self._skip_signatures = {}
+    self._skip_decision_index = None
+    self._geometry_markers = {}
+
+    self._validate_cache_config()
+
+  def _validate_cache_config(self) -> None:
+    if self.cache_config.cache_type != CacheType.DBCache:
+      raise ValueError(f"cache v2 requires DBCache, got {self.cache_config.cache_type}.")
+    if self.cache_config.enable_softcache:
+      raise ValueError("cache v2 does not support SoftCache's transformer-level padded calls.")
+    if self.num_blocks == 0:
+      raise ValueError(f"cache v2 cannot install an empty stack '{self.blocks_name}'.")
+    if self.fn < 1 or self.bn < 0 or self.fn + self.bn > self.num_blocks:
+      raise ValueError(
+        f"Invalid cache v2 Fn/Bn for '{self.blocks_name}': Fn={self.fn}, Bn={self.bn}, "
+        f"N={self.num_blocks}; require Fn >= 1, Bn >= 0 and Fn + Bn <= N.")
+
+  def _refresh_cache_config(self) -> None:
+    self._set_context()
+    previous_layout = (self.fn, self.bn)
+    self.cache_config = self.context_manager.get_context().cache_config
+    self.fn = self.cache_config.Fn_compute_blocks
+    self.bn = self.cache_config.Bn_compute_blocks
+    self.fn_index = self.fn - 1
+    self.store_index = self.num_blocks - self.bn - 1
+    self._validate_cache_config()
+    if previous_layout != (self.fn, self.bn):
+      self._skip_signatures.clear()
+      self._skip_decision_index = None
+    if self.context_manager.current_step_refreshed:
+      self._kv_extracted = False
+      self._kv_cache_ref = None
+      self._kv_needs_refresh = False
+      self._skip_signatures.clear()
+      self._skip_decision_index = None
+
+  def stats(self) -> dict[str, int]:
+    """Return cumulative physical scheduling counters for this context.
+
+    :returns: Dispatch, compute, decision, cache-application and forced-compute counts.
+    """
+    return {
+      "dispatch_blocks": self.total_dispatch_calls,
+      "compute_blocks": self.total_compute_calls,
+      "decisions": self.total_decision_calls,
+      "cached_steps": self.total_apply_cache_calls,
+      "forced_compute_passes": self.total_forced_compute_passes,
+    }
+
+  def _error(self, message: str) -> RuntimeError:
+    return RuntimeError(f"cache v2 stack '{self.blocks_name}', context '{self.context_name}': "
+                        f"{message}")
+
+  @staticmethod
+  def _enabled(value) -> bool:
+    if value is None:
+      return False
+    if isinstance(value, bool):
+      return value
+    if isinstance(value, (list, tuple, dict, set, frozenset)):
+      return len(value) > 0
+    return True
+
+  def _kv_mode(self, inputs: dict):
+    input_name = self.contract.kv_mode_input
+    if input_name is None:
+      return inputs.get("kv_cache_mode")
+    container = inputs.get(input_name)
+    if container is None:
+      return None
+    attribute = self.contract.kv_mode_attribute
+    owner = container if hasattr(container, attribute) else container[0]
+    return getattr(owner, attribute)
+
+  def _parallel_axes(self) -> set[str]:
+    axes = set()
+    cp_config = getattr(self.transformer, "_cp_config", None)
+    if cp_config is not None:
+      if int(getattr(cp_config, "ulysses_degree", 1) or 1) > 1:
+        axes.add("cp_ulysses")
+      if int(getattr(cp_config, "ring_degree", 1) or 1) > 1:
+        axes.add("cp_ring")
+    parallel_config = getattr(self.transformer, "_parallelism_config", None)
+    if int(getattr(parallel_config, "tp_size", 1) or 1) > 1:
+      axes.add("tp")
+    if self._is_parallelized() and not axes:
+      axes.add("unknown")
+    return axes
+
+  def validate_parallel(self) -> None:
+    """Reject a custom parallel planner before any block callable is replaced."""
+    surface = self.contract.surface
+    if surface is not None:
+      actual = self._parallel_axes()
+      allowed = surface.allowed_parallel_axes or frozenset()
+      disallowed = actual - set(allowed)
+      if disallowed:
+        raise self._error(
+          f"parallel axes {sorted(disallowed)} are not allowed for normalized surface "
+          f"'{surface.surface_id}'.")
+      record = getattr(self.transformer, "_cache_dit_normalization", None)
+      applied = set(record.applied_passes) if record is not None else set()
+      required = dict(surface.required_passes_by_axis)
+      for axis in sorted(actual):
+        ref = required.get(axis)
+        if ref is None or ref not in applied:
+          raise self._error(
+            f"parallel axis '{axis}' requires normalization pass "
+            f"{ref.name if ref is not None else '<missing>'}@"
+            f"{ref.version if ref is not None else '-'} on surface '{surface.surface_id}'.")
+      return
+    cp_config = getattr(self.transformer, "_cp_config", None)
+    cp_degree = int(getattr(cp_config, "ulysses_degree", 1) or 1) if cp_config else 1
+    if self.contract.spec.reject_parallel and (cp_degree > 1 or self._is_parallelized()):
+      raise self._error("the model's custom parallel planner is not available in v2; use mode=v1.")
+
+  def _validate_forward_inputs(self, inputs: dict) -> None:
+    for name in ("controlnet_block_samples", "controlnet_single_block_samples"):
+      if self._enabled(inputs.get(name)) and name not in self.contract.spec.force_compute_inputs:
+        raise self._error(f"{name} applies per-block stream updates outside the block call; "
+                          "this loop contract is not safe for cached reconstruction.")
+    self.validate_parallel()
+
+  @staticmethod
+  def _reference(value):
+    try:
+      return weakref.ref(value)
+    except TypeError:
+      return lambda: value
+
+  def _clear_residual_history(self) -> None:
+    context = self.context_manager.get_context(self.context_name)
+    context.clear_buffers()
+    for calibrators in (context.get_calibrators(), context.get_cfg_calibrators()):
+      for calibrator in calibrators:
+        if calibrator is not None:
+          calibrator.reset_cache()
+
+  @staticmethod
+  def _geometry_marker(value) -> tuple:
+    if not isinstance(value, torch.Tensor) or value.numel() == 0:
+      raise ValueError("v2 geometry inputs must be non-empty torch tensors.")
+    return tuple(value.shape), value.reshape(-1)[0].item()
+
+  def _prepare_chunk_refresh(self, kv_mode) -> None:
+    spec = self.contract.spec
+    if not spec.refresh_on_mode_transition:
+      return
+    read_modes = spec.refresh_kv_modes or frozenset({"inject"})
+    if kv_mode not in read_modes or self._last_kv_mode in read_modes:
+      return
+    context = self.context_manager.get_context(self.context_name)
+    context._cache_dit_v2_refresh = True
+
+  def _default_kv_reason(self, inputs: dict, kv_mode=None) -> Optional[str]:
+    kv_mode = inputs.get("kv_cache_mode") if kv_mode is None else kv_mode
+    if kv_mode not in (None, "extract", "cached"):
+      raise self._error(f"unknown kv_cache_mode={kv_mode!r}; expected None, 'extract' or 'cached'.")
+    if kv_mode == "extract":
+      self._kv_extracted = False
+      self._kv_cache_ref = None
+      self._kv_needs_refresh = True
+      return "kv_cache_mode=extract must populate every block's caller-owned KV state"
+    if kv_mode != "cached":
+      return None
+    if not self._kv_extracted:
+      raise self._error("kv_cache_mode=cached requires a successful extract pass in this "
+                        "installation; refusing to reuse an unknown prefix-KV state.")
+    kv_cache = inputs.get("kv_cache")
+    if kv_cache is None:
+      raise self._error("kv_cache_mode=cached requires the explicit kv_cache object used by the "
+                        "block loop.")
+    previous = self._kv_cache_ref() if self._kv_cache_ref is not None else None
+    if self._kv_cache_ref is not None and previous is None:
+      raise self._error("the previous kv_cache object is no longer alive; run extract again for "
+                        "the new prefix-KV state.")
+    if previous is not None and previous is not kv_cache:
+      raise self._error("kv_cache object changed without a new extract pass; refusing to reuse "
+                        "residuals across prefix-KV states.")
+    if self._kv_needs_refresh or previous is None:
+      return "the first cached pass for this prefix-KV state must refresh residual buffers"
+    return None
+
+  def begin(self, inputs: dict) -> None:
+    """Start a transformer pass and validate its model-level cache contract."""
+    spec = self.contract.spec
+    kv_mode = self._kv_mode(inputs)
+    self._prepare_chunk_refresh(kv_mode)
+    self._refresh_cache_config()
+    self._validate_forward_inputs(inputs)
+    reasons = []
+    record_step = True
+    preserve_history = True
+    if spec.force_compute_all:
+      reasons.append("the stock loop has functional updates outside block calls")
+      preserve_history = False
+    for name in sorted(spec.force_compute_inputs):
+      if self._enabled(inputs.get(name)):
+        reasons.append(f"{name} requires every stock block and loop update")
+        preserve_history = False
+    for name in sorted(spec.auxiliary_inputs):
+      if self._enabled(inputs.get(name)):
+        reasons.append(f"{name} is an auxiliary pass outside the nominal cache history")
+        record_step = False
+    geometry_markers = {}
+    for name in sorted(spec.geometry_inputs | spec.auxiliary_geometry_inputs):
+      value = inputs.get(name)
+      if value is None:
+        continue
+      marker = self._geometry_marker(value)
+      geometry_markers[name] = marker
+      if name in self._geometry_markers and self._geometry_markers[name] != marker:
+        reasons.append(f"{name} changed the token geometry")
+        if name in spec.auxiliary_geometry_inputs:
+          record_step = False
+        else:
+          preserve_history = False
+    allowed_kv_modes = self.contract.allowed_kv_modes
+    if allowed_kv_modes is None:
+      reason = self._default_kv_reason(inputs, kv_mode)
+      if reason is not None:
+        reasons.append(reason)
+    else:
+      if kv_mode not in allowed_kv_modes:
+        raise self._error(f"unknown kv_cache_mode={kv_mode!r}; expected {allowed_kv_modes}.")
+      if kv_mode == "extract":
+        self._kv_extracted = False
+        self._kv_cache_ref = None
+        self._kv_needs_refresh = True
+      if kv_mode in spec.force_compute_kv_modes:
+        reasons.append(f"kv_cache_mode={kv_mode} must populate caller-owned KV state")
+        preserve_history = False
+        if kv_mode in spec.auxiliary_kv_modes:
+          record_step = False
+      if kv_mode == "cached":
+        reason = self._default_kv_reason(inputs, kv_mode)
+        if reason is not None:
+          reasons.append(reason)
+    context = self.context_manager.get_context(self.context_name)
+    self.cursor = BlockCursor(
+      force_compute_reason="; ".join(reasons) or None,
+      record_step=record_step,
+      preserve_history=preserve_history,
+      cfg_branch=(context.is_separate_cfg_step()
+                  if self.cache_config.enable_separate_cfg else None),
+    )
+    self.cursor.metadata["kv_mode"] = kv_mode
+    self.cursor.metadata["geometry_markers"] = geometry_markers
+    if kv_mode == "cached":
+      self.cursor.metadata["kv_cache_ref"] = self._reference(inputs["kv_cache"])
+    if reasons and not preserve_history:
+      self._clear_residual_history()
+    if reasons:
+      self.total_forced_compute_passes += 1
+
+  def _set_context(self) -> None:
+    self.context_manager.set_context(self.context_name)
+
+  def _activate_context(self) -> None:
+    self.context_manager.activate_context(self.context_name)
+
+  def _is_parallelized(self) -> bool:
+    return bool(
+      getattr(self.transformer, "_is_parallelized", False)
+      or (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1))
+
+  def _fn_residual(self, original, current):
+    return get_fn_residual(self.blocks, original, current)
+
+  def _record_output(self, hidden, encoder) -> None:
+    self.cursor.last_hidden = hidden
+    self.cursor.last_encoder = encoder
+
+  def _store_fn(self, residual, hidden) -> None:
+    prefix = f"{self.blocks_name}_Fn_residual"
+    self.context_manager.set_Fn_buffer(residual, prefix=prefix)
+    if self.context_manager.is_l1_diff_enabled():
+      self.context_manager.set_Fn_buffer(hidden, f"{self.blocks_name}_Fn_hidden_states")
+
+  def _store_bn(self, hidden, encoder) -> None:
+    cursor = self.cursor
+    if cursor.bn_stored or not cursor.record_step or not cursor.preserve_history:
+      return
+    if hidden is None or cursor.fn_hidden is None:
+      raise self._error("cannot store the Mn boundary before both Fn and Mn outputs exist.")
+
+    hidden = hidden.contiguous()
+    if self.forward_pattern in (ForwardPattern.Pattern_3, ForwardPattern.Pattern_4,
+                                ForwardPattern.Pattern_5):
+      residual = hidden - cursor.fn_hidden.to(hidden.device)
+    else:
+      residual = hidden - cursor.fn_hidden
+    prefix = (f"{self.blocks_name}_Bn_residual" if self.context_manager.is_cache_residual() else
+              f"{self.blocks_name}_Bn_hidden_states")
+    self.context_manager.set_Bn_buffer(
+      residual if self.context_manager.is_cache_residual() else hidden, prefix=prefix)
+
+    if encoder is not None and cursor.fn_encoder is not None:
+      encoder = encoder.contiguous()
+      encoder_residual = encoder - cursor.fn_encoder
+      encoder_prefix = (f"{self.blocks_name}_Bn_residual"
+                        if self.context_manager.is_encoder_cache_residual() else
+                        f"{self.blocks_name}_Bn_hidden_states")
+      self.context_manager.set_Bn_encoder_buffer(
+        encoder_residual if self.context_manager.is_encoder_cache_residual() else encoder,
+        prefix=encoder_prefix,
+      )
+    cursor.bn_stored = True
+
+  def _decide(self, call: BlockCall, output, hidden, encoder):
+    cursor = self.cursor
+    cursor.fn_hidden = hidden
+    cursor.fn_encoder = encoder
+    cursor.metadata["fn_versions"] = self._stream_versions(hidden, encoder)
+    residual = self._fn_residual(cursor.original_hidden, hidden)
+    if cursor.record_step:
+      self.context_manager.mark_step_begin()
+    cursor.decision_calls += 1
+    cursor.metadata["decision_index"] = call.index
+    self.total_decision_calls += 1
+    can_use_cache = False
+    if cursor.record_step and cursor.preserve_history and cursor.force_compute_reason is None:
+      can_use_cache = self.context_manager.can_cache(
+        hidden if self.context_manager.is_l1_diff_enabled() else residual,
+        parallelized=self._is_parallelized(),
+        prefix=(f"{self.blocks_name}_Fn_hidden_states" if self.context_manager.is_l1_diff_enabled()
+                else f"{self.blocks_name}_Fn_residual"),
+      )
+
+    if not can_use_cache:
+      cursor.phase = "computing"
+      if cursor.record_step and cursor.preserve_history:
+        self._store_fn(residual, hidden)
+        if call.index == self.store_index:
+          self._store_bn(hidden, encoder)
+      return output
+
+    cursor.cache_hit = True
+    cursor.phase = "skipping"
+    self.context_manager.add_cached_step()
+    if call.index >= self.store_index:
+      return self._apply_cached(call, output, hidden, encoder)
+    return output
+
+  def _stream_versions(self, hidden, encoder) -> tuple:
+    transports_encoder = not self.forward_pattern.Forward_H_only and not self.forward_pattern.Return_H_Only
+    return (getattr(hidden, "_version",
+                    None), getattr(encoder, "_version", None) if transports_encoder else None)
+
+  def _assert_transport(self, hidden, encoder, expected_hidden, expected_encoder) -> None:
+    cursor = self.cursor
+    if hidden is not expected_hidden:
+      raise self._error(f"the loop transformed hidden_states around block {cursor.last_index}; "
+                        "cached identity replay cannot preserve that side effect.")
+    if not self.forward_pattern.Forward_H_only and not self.forward_pattern.Return_H_Only \
+        and expected_encoder is not None and encoder is not expected_encoder:
+      raise self._error(f"the loop transformed encoder_hidden_states around block "
+                        f"{cursor.last_index}; cached identity replay is unsafe.")
+    versions_key = None
+    if expected_hidden is cursor.fn_hidden:
+      versions_key = "fn_versions"
+    elif expected_hidden is cursor.skip_hidden:
+      versions_key = "skip_versions"
+    expected_versions = cursor.metadata.get(versions_key) if versions_key else None
+    if (expected_versions is not None
+        and self._stream_versions(hidden, encoder) != expected_versions):
+      raise self._error(f"the loop mutated a cached stream in place around block "
+                        f"{cursor.last_index}; cached identity replay is unsafe.")
+
+  def _apply_cached(self, call: BlockCall, output, hidden, encoder):
+    cursor = self.cursor
+    if cursor.apply_cache_calls:
+      raise self._error("apply_cache was requested more than once in one cache-hit pass.")
+    self._assert_transport(hidden, encoder, cursor.fn_hidden, cursor.fn_encoder)
+    prefix = (f"{self.blocks_name}_Bn_residual" if self.context_manager.is_cache_residual() else
+              f"{self.blocks_name}_Bn_hidden_states")
+    encoder_prefix = (f"{self.blocks_name}_Bn_residual"
+                      if self.context_manager.is_encoder_cache_residual() else
+                      f"{self.blocks_name}_Bn_hidden_states")
+    encoder_for_cache = (cursor.fn_encoder if self.forward_pattern
+                         in (ForwardPattern.Pattern_4, ForwardPattern.Pattern_5) else encoder)
+    hidden, encoder = self.context_manager.apply_cache(hidden,
+                                                       encoder_for_cache,
+                                                       prefix=prefix,
+                                                       encoder_prefix=encoder_prefix)
+    cursor.apply_cache_calls = 1
+    self.total_apply_cache_calls += 1
+    cursor.skip_hidden = hidden
+    cursor.skip_encoder = encoder
+    cursor.metadata["skip_versions"] = self._stream_versions(hidden, encoder)
+    self._record_output(hidden, encoder)
+    return self.contract.make_output(hidden, encoder, call)
+
+  def _prepare_dispatch(self, call: BlockCall, args, kwargs):
+    """Run all pre-compute scheduling and return either a cached output or compute arguments."""
+    cursor = self.cursor
+    if not cursor.active:
+      raise self._error("block dispatch occurred without an active transformer pass.")
+    self._activate_context()
+    if call.index in cursor.seen_indices or call.index <= cursor.last_index:
+      raise self._error(f"out-of-order or reentrant block index {call.index} after "
+                        f"{cursor.last_index}.")
+    if call.index > self.store_index and cursor.decision_calls == 0:
+      raise self._error(f"block {call.index} crossed the Mn/Bn boundary before the Fn decision.")
+
+    if cursor.calls == 0 and call.index != 0:
+      raise self._error(f"the first dispatched block is {call.index}, not 0; the Fn probe cannot "
+                        "be reconstructed from a partial prefix.")
+    if (cursor.phase == "prefix" and call.index > self.fn_index
+        and not self.contract.allow_conditional_skips):
+      raise self._error(f"block {call.index} crossed the Fn boundary {self.fn_index} before a "
+                        "decision; model control flow bypassed the probe boundary.")
+
+    hidden, encoder = self.contract.bind(call, args, kwargs)
+    self.contract.validate_readonly(call, args, kwargs, cursor)
+    cursor.calls += 1
+    self.total_dispatch_calls += 1
+    cursor.seen_indices.append(call.index)
+    if cursor.calls == 1:
+      self._activate_context()
+      cursor.original_hidden = hidden
+      cursor.original_encoder = encoder
+
+    if cursor.phase == "skipping":
+      if cursor.apply_cache_calls == 0:
+        self._assert_transport(hidden, encoder, cursor.fn_hidden, cursor.fn_encoder)
+        output = self._apply_cached(call, None, hidden, encoder)
+        if call.index <= self.store_index:
+          cursor.last_index = call.index
+          return True, output, None, None, None
+        args, kwargs = self.contract.replace(call, args, kwargs, cursor.skip_hidden,
+                                             cursor.skip_encoder)
+      else:
+        self._assert_transport(hidden, encoder, cursor.skip_hidden, cursor.skip_encoder)
+        if call.index <= self.store_index:
+          cursor.last_index = call.index
+          self._record_output(cursor.skip_hidden, cursor.skip_encoder)
+          return True, self.contract.make_output(cursor.skip_hidden, cursor.skip_encoder,
+                                                 call), None, None, None
+        args, kwargs = self.contract.replace(call, args, kwargs, cursor.skip_hidden,
+                                             cursor.skip_encoder)
+      cursor.phase = "tailing"
+
+    if cursor.phase == "computing" and not cursor.bn_stored and call.index > self.store_index:
+      self._store_bn(hidden, encoder)
+
+    if cursor.phase == "tailing" and self.forward_pattern == ForwardPattern.Pattern_2:
+      args, kwargs = self.contract.replace(call, args, kwargs, hidden, cursor.skip_encoder)
+
+    return False, None, args, kwargs, encoder
+
+  def _finish_dispatch(self, call: BlockCall, output, encoder):
+    """Record one computed block output and return its possibly cache-reconstructed result."""
+    cursor = self.cursor
+    cursor.compute_calls += 1
+    self.total_compute_calls += 1
+    hidden_out, encoder_out = self.contract.split_output(output, encoder, call)
+    self._record_output(hidden_out, encoder_out)
+
+    if cursor.phase == "prefix" and call.index >= self.fn_index:
+      output = self._decide(call, output, hidden_out, encoder_out)
+    elif cursor.phase == "computing" and call.index == self.store_index:
+      self._store_bn(hidden_out, encoder_out)
+    cursor.last_index = call.index
+    return output
+
+  def _validate_skip_signature(self) -> None:
+    if not self.cursor.record_step:
+      return
+    cursor = self.cursor
+    decision_index = cursor.metadata.get("decision_index")
+    if self._skip_decision_index is not None and self._skip_decision_index != decision_index:
+      raise self._error(
+        f"the Fn decision moved from block {self._skip_decision_index} to "
+        f"{decision_index} across conditional skip branches; reduce Fn_compute_blocks "
+        "so every branch probes the same physical block.")
+    self._skip_decision_index = decision_index
+    signature = (tuple(cursor.seen_indices), decision_index)
+    previous = self._skip_signatures.get(cursor.cfg_branch)
+    if previous is not None and previous != signature:
+      cfg_hint = (" Enable enable_separate_cfg so conditional and unconditional branches keep "
+                  "independent signatures."
+                  if self.contract.allow_conditional_skips and cursor.cfg_branch is None else "")
+      raise self._error(
+        f"conditional skip signature changed within CFG branch {cursor.cfg_branch}: "
+        f"{previous} -> {signature}; residual histories would be incomparable.{cfg_hint}")
+    self._skip_signatures[cursor.cfg_branch] = signature
+
+  def finish(self) -> None:
+    """Close the current pass and reject an incomplete cache state transition."""
+    cursor = self.cursor
+    if not cursor.active:
+      return
+    if cursor.calls == 0:
+      cursor.active = False
+      return
+    if cursor.decision_calls != 1:
+      raise self._error(f"the pass reached the Fn decision {cursor.decision_calls} times; "
+                        f"expected exactly once (last block index {cursor.last_index}).")
+    if cursor.cache_hit and cursor.apply_cache_calls != 1:
+      raise self._error("a cache hit never injected its reconstructed Mn output; the model's "
+                        "control flow bypassed every remaining block.")
+    self._validate_skip_signature()
+    if not cursor.cache_hit and not cursor.bn_stored:
+      self._activate_context()
+      self._store_bn(cursor.last_hidden, cursor.last_encoder)
+    if cursor.metadata.get("kv_mode") == "extract":
+      self._kv_extracted = True
+      self._kv_cache_ref = None
+      self._kv_needs_refresh = True
+    elif cursor.metadata.get("kv_mode") == "cached":
+      self._kv_cache_ref = cursor.metadata["kv_cache_ref"]
+      self._kv_needs_refresh = False
+    self._geometry_markers.update(cursor.metadata["geometry_markers"])
+    if self.contract.spec.refresh_on_mode_transition:
+      self._last_kv_mode = cursor.metadata.get("kv_mode")
+    cursor.phase = "done"
+    cursor.active = False
+    for name in ("original_hidden", "original_encoder", "fn_hidden", "fn_encoder", "last_hidden",
+                 "last_encoder", "skip_hidden", "skip_encoder"):
+      setattr(cursor, name, None)
+
+
+@torch.compiler.disable
+def prepare_block_dispatch(handle: BlockDispatchHandle, args, kwargs):
+  """Run v2 scheduling for one block call without tracing its Python state into Dynamo."""
+  return handle.coordinator._prepare_dispatch(handle.record, args, kwargs)
+
+
+@torch.compiler.disable
+def finish_block_dispatch(handle: BlockDispatchHandle, output, encoder):
+  """Finalize one computed block output outside the compiled block region."""
+  return handle.coordinator._finish_dispatch(handle.record, output, encoder)

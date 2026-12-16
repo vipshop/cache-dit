@@ -4,6 +4,7 @@ import argparse
 
 from ..caching.cache_contexts.calibrators import normalize_calibrator_type
 from ..config_specs import parse_compile_params, parse_quantize_params
+from ..distributed.config import validate_tp_compatibility
 from ..launch_config import LaunchConfig, load_launch_config
 from .attention import _apply_attn_params
 from .cache import (
@@ -184,10 +185,12 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     default=None,
     help="Quantize the transformer and optionally the primary text encoder. The first bare entry "
     "selects the transformer type, e.g. 'float8_per_row,text:float8_wo'. Other keys include "
-    "backend, exclude_layers, regional_quantize, per_tensor_fallback, fp8_fused_mlp and "
-    "fp4_fused_mlp. Common values: 'float8' (= float8_per_row), 'float8,cache_dit', "
-    "'nvfp4', 'SVDQ,rank=32' (NVFP4 DQ on sm120, else INT4 DQ), and 'w8a8_npu' for "
-    "single-device Ascend generate or serve. VAE quantization is not supported.",
+    "backend, exclude_layers, regional_quantize, per_tensor_fallback (TorchAO FP8 on the default "
+    "PyTorch DTensor TP path; ignored by native zero-DTensor TP), fp8_fused_mlp (TP only on the "
+    "explicit native zero-DTensor runtime) and fp4_fused_mlp. Common values: 'float8' "
+    "(= float8_per_row), 'float8,cache_dit', 'nvfp4', 'SVDQ,rank=32' (NVFP4 DQ on sm120, else "
+    "INT4 DQ), and 'w8a8_npu' for single-device Ascend generate or serve. VAE quantization is "
+    "not supported.",
   )
   parser.add_argument(
     "--svdq-config",
@@ -216,10 +219,12 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     default=None,
     help="Enable parallelism; options as a comma separated key=value list. The degrees are "
     "'ulysses', 'ring' and 'tp' (their product must equal the number of processes). Components: "
-    "'vae=true', 'text=true', 'controlnet=true'. 'local_weight_shards=true' initializes supported "
-    "TP weights from CPU slices. 'tp_overlap=true' enables SM120 GEMM + PCIe AllReduce "
-    "overlap on TP2/TP4 for native FP8, SVDQ W8A8, and BF16 rowwise layers. Ulysses and Ring "
-    "options are accepted too.",
+    "'vae=true', 'text=true', 'controlnet=true'. Plain 'tp=N' keeps the default PyTorch DTensor "
+    "TP path. 'tp_overlap=true' or 'tp_sequence_parallel=true' explicitly opts into the native "
+    "zero-DTensor TP runtime: 'tp_overlap=true' enables SM120 GEMM + PCIe AllReduce/RS/AG "
+    "overlap on TP2/TP4, and 'tp_sequence_parallel=true' enables 2D sequence parallelism inside "
+    "the TP group. 'local_weight_shards=true' initializes supported TP weights from CPU slices. "
+    "Ulysses and Ring options are accepted too.",
   )
   parser.add_argument(
     "--launcher",
@@ -233,8 +238,8 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "--ray-device",
     choices=("cuda", "npu"),
     default="cuda",
-    help=
-    "Accelerator for Ray workers. 'npu' runs text-to-image on one NPU with BF16 source weights.",
+    help="Accelerator for Ray workers. 'npu' runs text-to-image or flux2_klein_4b_edit "
+    "on one NPU with BF16 source weights.",
   )
   parser.add_argument(
     "--attn-config",
@@ -352,10 +357,19 @@ def maybe_postprocess_args(args: argparse.Namespace) -> argparse.Namespace:
   _resolve_cli_cache_params(args)
   _resolve_cli_parallelism(args)
   _resolve_cli_quantization(args)
-  if (args.tp_overlap and args.quantize
-      and args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit")):
-    raise ValueError(
-      "--parallel-config tp_overlap cannot be combined with bitsandbytes 4-bit quantization.")
+  validate_tp_compatibility(
+    tp_overlap=args.tp_overlap,
+    tp_sequence_parallel=args.tp_sequence_parallel,
+    tp_size=args.parallel_degrees["tp"],
+    ulysses_async=args.ulysses_async,
+    quant_type=args.quantize_type if args.quantize else None,
+    # TODO(tp-sp): also forward svdq_kwargs offload flags into CLI validate_tp_compatibility.
+    offload_type=args.offload_type,
+    svdq_few_shot=str((args.svdq_kwargs or {}).get("smooth_strategy", "")).lower() == "few_shot",
+  )
+  if args.ulysses_head_chunk and args.ulysses_head_chunk_groups != 1 and args.cuda_graph:
+    raise ValueError("ulysses_head_chunk=True does not support cuda_graph=True unless "
+                     "ulysses_head_chunk_groups=1.")
   _resolve_cli_extra(args)
   _apply_attn_params(args)
   _validate_cfg_parallel_args(args)

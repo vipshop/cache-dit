@@ -69,10 +69,8 @@ class _RefinerLikePipe:
   def __init__(self, transformer):
     self.transformer = transformer
 
-    def __call__(self):
-      return None
-
-    self.__call__ = __call__
+  def __call__(self):
+    return None
 
 
 def _inputs(model, batch_size: int = 1, seed: int = 1):
@@ -107,7 +105,10 @@ def test_refiner_transformer_dispatches_to_the_sana_wm_adapter():
   assert adapter.blocks is transformer.transformer_blocks
   assert adapter.blocks_name == "transformer_blocks"
   assert adapter.forward_pattern is ForwardPattern.Pattern_3
-  # The functor runs before the adapter reads `blocks`, and keeps a handle on the originals.
+  # Construction only describes the stock blocks; enable_cache applies the v1 functor before
+  # pattern checks and keeps a handle on the originals.
+  assert getattr(transformer, "_is_patched", False) is False
+  cache_dit.enable_cache(adapter, cache_config=DBCacheConfig(max_cached_steps=0))
   assert getattr(transformer, "_is_patched", False) is True
   # A plain list on purpose: a second module container would register every block twice.
   assert isinstance(transformer._sana_wm_raw_blocks, list)
@@ -115,6 +116,7 @@ def test_refiner_transformer_dispatches_to_the_sana_wm_adapter():
   for layer_idx, block in enumerate(transformer.transformer_blocks):
     assert block._sana_wm_layer_idx == layer_idx
     assert transformer._sana_wm_raw_blocks[layer_idx] is block
+  cache_dit.disable_cache(adapter)
 
 
 def test_inject_reads_each_layers_own_cache():

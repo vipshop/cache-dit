@@ -1,11 +1,18 @@
 """Cd cache-dit pytest tests/quantization/test_svdquant_imports.py -v -s."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+from cache_dit.distributed.tensor_parallel import ActivationLayout, LinearShardSpec, RowParallelLinear
 from cache_dit.kernels import cuda_ext_get_load_error
 from cache_dit.kernels import cuda_ext_is_available
-from cache_dit.quantization.svdquant.dtensor import SVDQShardSpec
+from cache_dit.quantization.svdquant.ptq import (
+  _svdq_rule_for_mode,
+  gather_tp_svdq_w4a4_state_dict,
+  shard_tp_svdq_w4a4_state_dict,
+)
 from cache_dit.quantization.svdquant import SVDQW4A4Linear
 
 
@@ -134,45 +141,33 @@ def test_svdq_w4a4_linear_forward_accepts_2d_input(monkeypatch: pytest.MonkeyPat
   )
 
 
-class _FakeMesh:
-
-  def get_group(self):
-    return None
-
-
-class _FakePlacement:
-
-  def __init__(self, shard_dim: int) -> None:
-    self._shard_dim = shard_dim
-
-  def is_shard(self, dim: int) -> bool:
-    return self._shard_dim == dim
-
-
 def test_svdq_tp_state_dict_rules_cover_lowrank_and_nvfp4_cases() -> None:
-  colwise_spec = SVDQShardSpec(
-    mesh=_FakeMesh(),
-    placement=_FakePlacement(0),
-    tp_size=2,
-    tp_rank=0,
-  )
-  rowwise_spec = SVDQShardSpec(
-    mesh=_FakeMesh(),
-    placement=_FakePlacement(1),
-    tp_size=2,
-    tp_rank=0,
-  )
+  assert _svdq_rule_for_mode("colwise", "qweight") == ("cat", 0)
+  assert _svdq_rule_for_mode("colwise", "wscales") == ("cat", 1)
+  assert _svdq_rule_for_mode("colwise", "proj_up") == ("cat", 0)
+  assert _svdq_rule_for_mode("colwise", "proj_down") == ("stack", 0)
+  assert _svdq_rule_for_mode("colwise", "wcscales") == ("cat", 0)
+  assert _svdq_rule_for_mode("colwise", "wtscale") == ("replicate", None)
 
-  assert colwise_spec.state_dict_rule("qweight") == ("cat", 0)
-  assert colwise_spec.state_dict_rule("wscales") == ("cat", 1)
-  assert colwise_spec.state_dict_rule("proj_up") == ("cat", 0)
-  assert colwise_spec.state_dict_rule("proj_down") == ("stack", 0)
-  assert colwise_spec.state_dict_rule("wcscales") == ("cat", 0)
-  assert colwise_spec.state_dict_rule("wtscale") == ("replicate", None)
+  assert _svdq_rule_for_mode("rowwise", "qweight") == ("cat", 1)
+  assert _svdq_rule_for_mode("rowwise", "wscales") == ("cat", 0)
+  assert _svdq_rule_for_mode("rowwise", "proj_down") == ("cat", 0)
+  assert _svdq_rule_for_mode("rowwise", "proj_up") == ("stack", 0)
+  assert _svdq_rule_for_mode("rowwise", "wcscales") == ("replicate", None)
+  assert _svdq_rule_for_mode("rowwise", "wtscale") == ("replicate", None)
 
-  assert rowwise_spec.state_dict_rule("qweight") == ("cat", 1)
-  assert rowwise_spec.state_dict_rule("wscales") == ("cat", 0)
-  assert rowwise_spec.state_dict_rule("proj_down") == ("cat", 0)
-  assert rowwise_spec.state_dict_rule("proj_up") == ("stack", 0)
-  assert rowwise_spec.state_dict_rule("wcscales") == ("replicate", None)
-  assert rowwise_spec.state_dict_rule("wtscale") == ("replicate", None)
+  # RowParallelLinear pads unaligned outer bias on gather and slices back to out_features on load.
+  rt = SimpleNamespace(tp_group=None, tp_size=1, tp_rank=0, group_name="tp")
+  bias = torch.arange(192, dtype=torch.bfloat16)
+  tp_row = RowParallelLinear(
+    SVDQW4A4Linear(128, 192, rank=32, bias=False, precision="int4", torch_dtype=torch.bfloat16),
+    rt,
+    LinearShardSpec(mode="rowwise"),
+    ActivationLayout("shard_last", "replicate"),
+    bias=bias,
+  )
+  gathered, is_writer = gather_tp_svdq_w4a4_state_dict(tp_row)
+  assert is_writer and tuple(gathered["bias"].shape) == (256, )
+  assert torch.equal(gathered["bias"][:192], bias) and torch.all(gathered["bias"][192:] == 0)
+  local_sd, outer_bias = shard_tp_svdq_w4a4_state_dict(gathered, tp_row)
+  assert "bias" not in local_sd and outer_bias is not None and torch.equal(outer_bias, bias)

@@ -14,6 +14,8 @@ into the same FP32 accumulator. There is no standalone BF16 GEMM and no second p
 output.
 """
 
+from __future__ import annotations
+
 import functools
 
 import torch
@@ -211,6 +213,96 @@ class SVDQW8A8Linear(nn.Module):
                          lora_up=self.proj_up if self.rank else None,
                          bias=self.bias)
     return out[:rows, :self.out_features].reshape(*shape[:-1], self.out_features)
+
+  def tp_overlap_spec(self, collective: str) -> TpOverlapLayerSpec | None:
+    """Return the SM120 overlap spec for ``collective``, or ``None`` if not on CUDA."""
+
+    if not self.qweight.is_cuda:
+      return None
+    from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
+
+    return TpOverlapLayerSpec(
+      n_pad=self.quantized_out_features,
+      k_pad=self.quantized_in_features,
+      mode="svdq_w8a8",
+      collective=collective,
+    )
+
+  def forward_overlap_colwise(
+    self,
+    x_local: torch.Tensor,
+    plan: int,
+    global_m: int,
+    batch_size: int,
+  ) -> torch.Tensor:
+    """Evaluate colwise SVDQ W8A8 AllGather + fused quantize/GEMM overlap with local bias."""
+
+    from ...kernels import gc_tp as gc_tp_ops
+
+    flat = x_local.reshape(-1, x_local.shape[-1])
+    if flat.shape[1] != self.quantized_in_features:
+      flat = torch.nn.functional.pad(flat, (0, self.quantized_in_features - flat.shape[1]))
+    lora_down = self.proj_down if self.rank else None
+    lora_up = self.proj_up if self.rank else None
+    padded = gc_tp_ops.gc_tp_svdq_w8a8_allgather_gemm(
+      flat.contiguous(),
+      self.qweight,
+      self.wscales,
+      self.smooth_factor,
+      lora_down,
+      lora_up,
+      self.bias,
+      plan,
+      global_m,
+      batch_size,
+    )
+    return padded[:, :self.out_features].reshape(batch_size, global_m, self.out_features)
+
+  def forward_overlap_rowwise(
+    self,
+    local_x: torch.Tensor,
+    plan: int,
+    *,
+    geom: object = None,
+  ) -> torch.Tensor:
+    """Evaluate rowwise SVDQ W8A8 GEMM + AllReduce/ReduceScatter overlap."""
+
+    from ...kernels import gc_tp as gc_tp_ops
+
+    lora_up = self.proj_up if self.rank else None
+    if geom is not None:
+      m0 = (geom.global_seq_len + 1) // 2
+      peer_offset = m0 if geom.tp_rank == 0 else 0
+      peer_len = geom.global_seq_len - geom.local_seq_len
+      qact_local, ascales_local, lora_local = self._quantize_input(
+        local_x.narrow(1, geom.local_offset, geom.local_seq_len))
+      qact_peer, ascales_peer, lora_peer = self._quantize_input(
+        local_x.narrow(1, peer_offset, peer_len))
+      out = gc_tp_ops.gc_tp_svdq_w8a8_gemm_reducescatter(
+        qact_local,
+        ascales_local,
+        lora_local,
+        qact_peer,
+        ascales_peer,
+        lora_peer,
+        self.qweight,
+        self.wscales,
+        lora_up,
+        plan,
+        geom.global_seq_len,
+        geom.batch_size,
+        geom.local_seq_len,
+      )
+      return out[:, :self.out_features].reshape(geom.batch_size, geom.local_seq_len,
+                                                self.out_features)
+
+    rows = local_x.numel() // local_x.shape[-1]
+    if rows == 0:
+      return local_x.new_empty((*local_x.shape[:-1], self.out_features))
+    qact, ascales, lora_act = self._quantize_input(local_x)
+    out = gc_tp_ops.gc_tp_svdq_w8a8_gemm_allreduce(qact, self.qweight, ascales, self.wscales,
+                                                   lora_act, lora_up, plan, rows)
+    return out[:rows, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
 
 
 def _quantize_svdq_w8a8(

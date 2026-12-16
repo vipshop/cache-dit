@@ -69,7 +69,7 @@ Common server flags:
 | `--api-key` | `$CACHE_DIT_API_KEY` | Optional bearer token; `/health` remains public |
 | `--max-image-mb` | `20` | Per-upload size limit |
 | `--public-url` | Request base URL | URL prefix used behind a reverse proxy |
-| `--ray-device` | `cuda` | Accelerator for Ray workers. `npu` enables single-worker Ascend text-to-image serving. |
+| `--ray-device` | `cuda` | Accelerator for Ray workers. `npu` enables single-worker Ascend text-to-image serving or `flux2_klein_4b_edit`. |
 | `--ray-address` | None | Existing Ray cluster address |
 | `--ray-runtime-env` | None | JSON object forwarded to `ray.init` |
 | `--ray-transfer-backend` | `auto` | `auto` rebuilds a pipeline from the model directory inside each worker, avoiding a full-pipeline object-store copy; the other values are `save_pretrained`, `from_pretrained`, and `object_store` |
@@ -78,7 +78,7 @@ Common server flags:
 
 Prepare the driver, CANN and matching PyTorch/`torch_npu` as described in the
 [Ascend NPU guide](ASCEND_NPU.md), then install `cache-dit[serving]` with a Ray version
-that supports Ascend NPU accelerators. The single-NPU path serves text-to-image models with BF16
+that supports Ascend NPU accelerators. The single-NPU path serves text-to-image models and `flux2_klein_4b_edit` with BF16
 source weights.
 
 ```bash
@@ -113,6 +113,27 @@ curl -fsS http://127.0.0.1:8000/v1/images/generations \
   | python3 -c 'import base64, json, sys; sys.stdout.buffer.write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))' \
   > serve-ascend.png
 ```
+
+For image editing, start a separate server with `flux2_klein_4b_edit`. The equivalent
+directory selector is `/path/to/FLUX.2-klein-4B --task IE2I` when the basename matches.
+Use the edits endpoint with one or two `image` fields. For example, with MindIE-SD W8A8:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python3 -m cache_dit.serve flux2_klein_4b_edit \
+  --model-path /path/to/FLUX.2-klein-4B --ray-device npu --quantize-config w8a8_npu --port 8001
+```
+
+```bash
+curl -fsS http://127.0.0.1:8001/v1/images/edits \
+  -F image=@subject.png -F image=@style.png -F output_format=png \
+  -F prompt='Paint the subject in the style of the second image' \
+  | python3 -c 'import base64, json, sys; sys.stdout.buffer.write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))' \
+  > edited.png
+```
+
+For offline startup, set `CACHE_DIT_FORCE_USE_LOCAL_DATA=1` and `CACHE_DIT_DIR` to a
+Cache-DiT checkout containing `examples/data` on the driver and worker. The editing model
+loads its demo images when building the adapter. Each edit request supplies its own images.
 
 ## OpenAI-compatible API
 
@@ -175,6 +196,14 @@ OpenAI SDK 2.6.1 restricts typed `Video` responses to Sora model ids and four So
 The driver is a normal uvicorn process; model ranks are Ray actors managed only by `cache_dit.ray`. With the default `--ray-transfer-backend auto`, workers rebuild the pipeline from the model directory instead of receiving a serialized full pipeline through the Ray object store; this keeps large modular checkpoints such as MiniMax-H3 from being duplicated in Plasma and in every worker at once. Inference calls are serialized with an `asyncio.Lock`; CPU encoding can overlap the next inference. Client disconnects do not cancel an in-flight Ray call; the server waits for it to finish before accepting the next request.
 
 Supported: DBCache/calibrators, transformer and primary text-encoder quantization, attention backends, Ulysses/Ring/TP, TE-P/VAE-P/ControlNet-P, transformer and component compilation, generic pipeline CPU/sequential/layerwise offload, VAE tiling/slicing, SVDQ few-shot including its own layerwise offload, and AdaLN host residency/online plans. Component parallelism must be written with an active degree greater than one, for example `--parallel-config 'tp=2,text=true'`; a modifier by itself is rejected instead of silently doing nothing. Each worker applies offload after cache/parallelism, quantization, compile and VAE extras instead of moving the full pipeline first. AdaLN cannot be combined with SVDQ few-shot layerwise offload because that quantization controller must own initial placement.
+
+`--cache-config 'DBCache,mode=v2'` selects per-block scheduling on every Ray worker; `mode=block` is
+an alias. V2 retains the stock model loops and reports `dispatch_blocks_total`,
+`compute_blocks_total`, `cached_steps_total` and other lifetime counters per context; the separate
+`cached_step_indices` / `cfg_cached_step_indices` lists describe the current request. Control,
+KV-writing and STG passes may intentionally have zero hits because their side effects require full
+computation; do not interpret those requests as accelerated. The default remains v1, and v2 never
+falls back to a v1 lowering pass implicitly.
 
 Rejected at startup: CUDA Graph, full-graph compile, forced dynamic compile for transformer/text/controlnet, max-autotune, disabling repeated-block compile, device-map balance, profiler/memory tracking, and VAE tiling/slicing together with VAE parallelism. A VAE-only `dynamic=true` is supported because it is forwarded to the VAE decoder/encoder without affecting the transformer. By default, each Ray worker creates a generator on its local CUDA device, matching `cache_dit.generate`; `--sampling-config 'generator_device=cpu'` explicitly selects CPU sampling instead. The driver transports only the seed and device policy, not a CUDA generator object. Per-request cache/quantization/parallelism changes, request-level LoRA, multi-model routing, multi-replica scaling, and multi-node operation are outside this version. Per-request cache summaries are not available because cache statistics live in the workers.
 

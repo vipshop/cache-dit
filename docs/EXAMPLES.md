@@ -33,7 +33,9 @@ repo id if preferred; add `--save-path` to control the output name.
 
 Common overrides: `--model-path`, `--prompt`, `--sampling-config 'height=1024,width=1024,steps=28,seed=0'`,
 `--save-path`. A model directory or repo id can stand in for the registered model name; add `--task T2I` when
-the checkpoint serves several tasks.
+the checkpoint serves several tasks. Add `mode=v2` to `--cache-config` for per-block scheduling without a
+v1 lowering pass; the default remains v1. Special control/KV-writing/STG passes may compute fully by
+contract, so functional coverage is not a promise of a cache hit on every pass.
 
 Attention takes the same `k=v` form: `--attn-config 'ffpa,bits=8'` is the ffpa fp8 family
 (`ffpa_fp8`), `'ffpa,bits=4'` is `ffpa_fp4`, and later keys belong to the selected family, e.g.

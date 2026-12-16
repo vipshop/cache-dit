@@ -1814,14 +1814,17 @@ def test_two_threads_share_a_single_probe():
   """A second thread must wait for the probe instead of racing it.
 
   Returning early would make the second caller report a bogus "probe did not install the cache"
-  error, and probing twice would install two cache contexts. The waiter uses `steps=0` because
-  concurrent inference on one pipeline is not safe for reasons unrelated to this change.
+  error, and probing twice would install two cache contexts. Both threads ask for zero steps -- the
+  first triggers the probe, the second waits for it -- because a zero-step call still enters the
+  cache wrapper, which resets the shared cache context (`CachedAdapter.cachify`), making concurrent
+  steps timing-dependent. Once both calls have returned, a sequential call checks the cache.
   """
   import cache_dit
 
   entered = threading.Event()
   release = threading.Event()
   calls = []
+  per_step = []
 
   class SlowBlock(torch.nn.Module):
 
@@ -1838,12 +1841,17 @@ def test_two_threads_share_a_single_probe():
 
     def __call__(self, steps: int = 1):
       if self.block_first:
-        # Hold the capture run open so the second thread is guaranteed to hit the probe.
+        # Hold the capture run open so the second thread is guaranteed to hit the probe. The
+        # capture finishes via the transformer pre-hook, so this call has to reach the transformer.
         self.block_first = False
         entered.set()
         release.wait(timeout=30)
-      for _ in range(steps):
         self.transformer(hidden_states=torch.randn(1, 8, 16))
+        return
+      for _ in range(steps):
+        before = len(calls)
+        self.transformer(hidden_states=torch.randn(1, 8, 16))
+        per_step.append(len(calls) - before)
 
   pipe = Pipe()
   cache_dit.enable_cache(pipe,
@@ -1861,10 +1869,10 @@ def test_two_threads_share_a_single_probe():
     except BaseException as exc:  # noqa: BLE001 - any exception is a failure
       errors.append(exc)
 
-  first = threading.Thread(target=run, args=(2, ))
+  first = threading.Thread(target=run, args=(0, ), daemon=True)
   first.start()
   assert entered.wait(timeout=30), "the probe never started"
-  second = threading.Thread(target=run, args=(0, ))
+  second = threading.Thread(target=run, args=(0, ), daemon=True)
   second.start()
   time.sleep(0.5)
   waited = second.is_alive()
@@ -1872,26 +1880,114 @@ def test_two_threads_share_a_single_probe():
   first.join(timeout=60)
   second.join(timeout=60)
 
-  assert waited, "the second thread did not wait for the probe"
+  assert waited, f"the second thread did not wait for the probe: {errors!r}"
+  assert not first.is_alive() and not second.is_alive(), "a thread did not finish"
   assert not errors, f"a thread failed: {errors!r}"
-  # One fake probe over four blocks, then the first thread's warmup step (4) and cached step (2).
-  assert len(calls) == _PROBE_CALLS + 6, f"the probe ran more than once: {len(calls)} block calls"
+  # No real step ran yet; the only block calls come from the fake probe over four blocks.
+  assert len(calls) == _PROBE_CALLS, (
+    f"expected one probe of {_PROBE_CALLS} blocks, got {len(calls)}")
+  # A sequential call computes all four blocks on step 0, then only the Fn and Bn heads on step 1.
+  pipe(steps=2)
+  assert per_step == [4, 2], f"unexpected per-step trace: {per_step}"
+  assert len(calls) == _PROBE_CALLS + sum(per_step), (
+    f"expected one probe ({_PROBE_CALLS}) plus {sum(per_step)} step calls, "
+    f"got {len(calls)} block calls")
+
+
+def test_auto_block_adapter_parallel_probe_and_sp_split_output_index():
+  from cache_dit.caching.block_adapters.auto_block_adapters import (
+    ProbeCall,
+    _infer_hidden_output_index,
+  )
+
+  par_mod = torch.nn.Module()
+  par_mod._cache_dit_tp_runtime = object()
+  assert AutoBlockAdapter()._probe_fake_for(par_mod, {}) is False
+
+  mk = lambda rows: [
+    ProbeCall(fqn=f"blocks.{i}",
+              cls_name="Block",
+              tensor_args=(),
+              bound_tensor_args={"hidden_states": h},
+              tensor_kwargs={},
+              non_tensor_kwargs=(),
+              outputs=outs,
+              shapes=shapes,
+              output_is_sequence=True,
+              output_kinds=("tensor", "tensor")) for i, h, outs, shapes in rows
+  ]
+  case_1 = (
+    (0, 1, (2, 3), {
+      1: (1, 16, 8),
+      2: (1, 8, 8),
+      3: (1, 5, 8)
+    }),
+    (1, 4, (5, 6), {
+      4: (1, 8, 8),
+      5: (1, 5, 8),
+      6: (1, 8, 8)
+    }),
+  )
+  case_2 = (
+    (0, 1, (2, 3), {
+      1: (1, 16, 8),
+      2: (1, 5, 8),
+      3: (1, 8, 8)
+    }),
+    (1, 4, (5, 6), {
+      4: (1, 8, 8),
+      5: (1, 5, 8),
+      6: (1, 16, 8)
+    }),
+  )
+  for rows in (case_1, case_2):
+    with pytest.raises(ValueError, match="loop body transforms 'hidden_states' between blocks"):
+      _infer_hidden_output_index(mk(rows), "blocks")
+
+  # A single-block stack keeps shape-based ordering because it has no next block to carry identity.
+  single_block_classes = (
+    0,
+    1,
+    (2, 3),
+    {
+      1: (1, 16, 8),
+      2: (1, 16, 8),
+      3: (1, 5, 8)
+    },
+  )
+  assert _infer_hidden_output_index(mk((single_block_classes, )), "blocks") == 0
+  single_block_swapped = (
+    0,
+    1,
+    (2, 3),
+    {
+      1: (1, 16, 8),
+      2: (1, 5, 8),
+      3: (1, 16, 8)
+    },
+  )
+  assert _infer_hidden_output_index(mk((single_block_swapped, )), "blocks") == 1
+
+  with pytest.raises(ValueError, match="loop body transforms 'hidden_states' between blocks"):
+    _infer_hidden_output_index(
+      mk(((0, 1, (2, 3), {
+        1: (1, 16, 8),
+        2: (1, 4, 8),
+        3: (1, 4, 8)
+      }), (1, 4, (5, 6), {
+        4: (1, 8, 8),
+        5: (1, 7, 8),
+        6: (1, 7, 8)
+      }))), "blocks")
 
 
 def test_probe_forks_the_rng_of_the_devices_the_probe_runs_on(monkeypatch):
-  """The probe must fork the generators of the devices it actually draws on.
-
-  Under layerwise offload every weight sits on the meta device, so the parameter-derived device
-  list is empty and `fork_rng` would cover only the CPU generator -- while a real-tensor probe
-  still samples on the accelerator that holds the probe inputs. Reading the RNG state cannot catch
-  this (the CPU generator is forked either way), so the forked device list is asserted instead.
-  """
-
+  """The probe must fork the generators of the devices it actually draws on."""
   from cache_dit.caching.block_adapters import auto_probe
 
-  accelerator = torch.accelerator.current_accelerator()
-  if accelerator is None:
+  if not torch.accelerator.is_available():
     pytest.skip("no accelerator available")
+  accelerator = torch.accelerator.current_accelerator()
 
   forked = {}
   real_fork = torch.random.fork_rng
@@ -1904,8 +2000,7 @@ def test_probe_forks_the_rng_of_the_devices_the_probe_runs_on(monkeypatch):
 
   transformer = _WeightedTransformer()
   transformer.to("meta")
-  # Layerwise offload parks the weights on meta while the activations stay on the accelerator, so
-  # the probe inputs are what says where the real-tensor probe draws.
+  # Layerwise offload parks weights on meta while activations stay on the accelerator.
   inputs = dict(hidden_states=torch.randn(1, 8, 8, device=accelerator))
   expected = auto_probe._probe_devices(transformer, inputs)
   assert expected, "the probe inputs carry no accelerator device, so this test proves nothing"
@@ -1919,37 +2014,30 @@ def test_probe_forks_the_rng_of_the_devices_the_probe_runs_on(monkeypatch):
 
 def test_probe_devices_cover_parameters_and_inputs():
   """`_probe_devices` is the union of where the weights and the probe inputs live."""
-
   from cache_dit.caching.block_adapters import auto_probe
 
-  accelerator = torch.accelerator.current_accelerator()
-  if accelerator is None:
+  if not torch.accelerator.is_available():
     pytest.skip("no accelerator available")
+  accelerator = torch.accelerator.current_accelerator()
 
   on_cpu_inputs = dict(hidden_states=torch.randn(1, 8, 8))
   device = torch.device(accelerator.type, 0)
 
-  # Weights on the accelerator, inputs on CPU: only the parameter half contributes, so an
-  # implementation that ignored the inputs entirely would still be right here.
   on_device = _WeightedTransformer().to(device)
   assert auto_probe._probe_devices(on_device, on_cpu_inputs) == sorted(
     {param.device.index
      for param in on_device.parameters()})
 
-  # Weights on meta (layerwise offload), inputs on the accelerator: only the input half
-  # contributes, which is the case a parameter-only list gets wrong.
   offloaded = _WeightedTransformer().to("meta")
   on_device_inputs = dict(hidden_states=torch.randn(1, 8, 8, device=device))
   assert auto_probe._probe_devices(offloaded, on_device_inputs) == [0]
 
-  # A tensor nested in a container counts too: a pipeline may pass a list of latents.
   nested = dict(latents=[torch.randn(1, 8, 8, device=device)])
   assert auto_probe._probe_devices(offloaded, nested) == [0]
 
 
 def test_probe_devices_is_empty_without_an_accelerator(monkeypatch):
   """No accelerator means nothing to fork, and the probe must not fail on that."""
-
   from cache_dit.caching.block_adapters import auto_probe
 
   monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
@@ -3079,3 +3167,169 @@ def test_a_released_guard_is_installed_again():
     transformer(hidden_states=torch.randn(1, 4, 8),
                 encoder_hidden_states=torch.randn(1, 4, 8),
                 kv_cache=[torch.zeros(1, 8) for _ in range(4)])
+
+
+class _SideEffectLoopTransformer(torch.nn.Module):
+  """A transformer whose block loop accumulates state and records every iteration."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_LoopBodyBlock() for _ in range(4)])
+    self.loop_body_runs = []
+
+  def forward(self, hidden_states, encoder_hidden_states, return_dict=False):
+    temb = torch.zeros(1, 8)
+    skips = []
+    for index, block in enumerate(self.transformer_blocks):
+      hidden_states, encoder_hidden_states = block(hidden_states, encoder_hidden_states, temb=temb)
+      skips.append(hidden_states)
+      self.loop_body_runs.append(index)
+    return hidden_states
+
+
+def test_v2_auto_keeps_loop_body_operations_and_caches():
+  """V2 wraps each block in place, so loop-body state and side effects still run per block."""
+
+  import cache_dit
+
+  transformer = _SideEffectLoopTransformer()
+  config = cache_dit.DBCacheConfig(mode="v2",
+                                   Fn_compute_blocks=1,
+                                   Bn_compute_blocks=1,
+                                   residual_diff_threshold=1e9,
+                                   max_warmup_steps=1)
+  with pytest.raises(ValueError, match=r"mutates a container per layer through `\.append\(\)`"):
+    AutoBlockAdapter(transformer=transformer,
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True,
+                     cache_mode="v1")
+
+  adapter = AutoBlockAdapter(transformer=transformer,
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True,
+                             cache_mode="v2")
+  assert adapter.blocks_name == ["transformer_blocks"]
+  assert not hasattr(transformer, "_cache_dit_probe_guards")
+
+  cache_dit.enable_cache(adapter, cache_config=config)
+  transformer.loop_body_runs.clear()
+  inputs = _loop_body_inputs()
+  for _ in range(3):
+    transformer(**inputs)
+
+  assert transformer.loop_body_runs == [0, 1, 2, 3] * 3
+  stats = cache_dit.summary(adapter, details=True, logging=False)
+  assert any(getattr(entry, "accumulated_cached_steps", 0) > 0 for entry in stats), (
+    "v2 auto never cached, so the loop-body test did not exercise cache dispatch")
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_deferred_auto_probe_receives_the_mode_from_enable_cache():
+  """The deferred probe must use the mode `enable_cache` resolved, not default to v1."""
+
+  import cache_dit
+
+  class Pipe:
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self, hidden_states, encoder_hidden_states, steps=3):
+      out = None
+      for _ in range(steps):
+        out = self.transformer(hidden_states=hidden_states,
+                               encoder_hidden_states=encoder_hidden_states)
+      return out
+
+  transformer = _SideEffectLoopTransformer()
+  pipe = Pipe(transformer)
+  adapter = AutoBlockAdapter(pipe=pipe)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(mode="v2",
+                                                              Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  inputs = _loop_body_inputs()
+  pipe(**inputs, steps=1)
+  transformer.loop_body_runs.clear()
+  pipe(**inputs, steps=3)
+
+  assert adapter.cache_mode == "v2"
+  assert adapter.blocks_name == [["transformer_blocks"]]
+  assert transformer.loop_body_runs == [0, 1, 2, 3] * 3
+  stats = cache_dit.summary(adapter, details=True, logging=False)
+  assert any(getattr(entry, "accumulated_cached_steps", 0) > 0 for entry in stats)
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_auto_still_rejects_a_hidden_stream_rewritten_between_blocks():
+  """V2 dispatches per block, but the per-block I/O contract still has to be inferable."""
+
+  with pytest.raises(ValueError, match=r"loop body transforms 'hidden_states' between blocks"):
+    AutoBlockAdapter(transformer=_BetweenBlocksTransformer(),
+                     probe_inputs=_loop_body_inputs(),
+                     probe_now=True,
+                     cache_mode="v2")
+
+
+def test_auto_adapter_rejects_a_cache_mode_conflict():
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+  adapter = AutoBlockAdapter(pipe=pipe, cache_mode="v1")
+  with pytest.raises(ValueError, match="probed for cache mode 'v1'.*requested 'v2'"):
+    cache_dit.enable_cache(adapter,
+                           cache_config=cache_dit.DBCacheConfig(mode="v2",
+                                                                Fn_compute_blocks=1,
+                                                                Bn_compute_blocks=1,
+                                                                residual_diff_threshold=1e9,
+                                                                max_warmup_steps=1))
+
+
+def test_eager_auto_adapter_rejects_a_cache_mode_conflict():
+  import cache_dit
+
+  transformer = _SideEffectLoopTransformer()
+  adapter = AutoBlockAdapter(transformer=transformer,
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True,
+                             cache_mode="v2")
+  with pytest.raises(ValueError, match="probed for cache mode 'v2'.*requested 'v1'"):
+    cache_dit.enable_cache(adapter,
+                           cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                                Bn_compute_blocks=1,
+                                                                residual_diff_threshold=1e9,
+                                                                max_warmup_steps=1))
+
+
+def test_deferred_auto_rejects_v2_after_a_v1_patch_functor_was_applied():
+  import cache_dit
+
+  class _Patch:
+
+    def apply(self, transformer):
+      transformer._is_patched = True
+      return transformer
+
+  class Pipe:
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self, hidden_states, encoder_hidden_states, steps=3):
+      out = None
+      for _ in range(steps):
+        out = self.transformer(hidden_states=hidden_states,
+                               encoder_hidden_states=encoder_hidden_states)
+      return out
+
+  transformer = _SideEffectLoopTransformer()
+  adapter = AutoBlockAdapter(pipe=Pipe(transformer), patch_functor=_Patch())
+  with pytest.raises(ValueError, match="legacy v1 patch_functor.*stock transformer contract"):
+    cache_dit.enable_cache(adapter,
+                           cache_config=cache_dit.DBCacheConfig(mode="v2",
+                                                                Fn_compute_blocks=1,
+                                                                Bn_compute_blocks=1,
+                                                                residual_diff_threshold=1e9,
+                                                                max_warmup_steps=1))

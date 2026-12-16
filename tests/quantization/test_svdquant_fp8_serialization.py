@@ -143,6 +143,79 @@ def test_fp8_converter_rejects_non_bf16_before_loading(tmp_path: Path) -> None:
     ])
 
 
+def test_svdq_fp8_tp_layer_quantize_and_serialize_rejection(tmp_path: Path, monkeypatch) -> None:
+  import torch.distributed as dist
+
+  from cache_dit.distributed.tensor_parallel import (
+    ActivationLayout,
+    LinearShardSpec,
+    RowParallelLinear,
+    TPGroupRuntime,
+  )
+  from cache_dit.quantization.svdquant.wNa8 import SVDQW8A8Linear
+
+  from types import SimpleNamespace
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  rt = TPGroupRuntime(SimpleNamespace(group_name="tp"))
+  orig_inner = nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+  model = nn.Sequential(
+    RowParallelLinear(orig_inner, rt, LinearShardSpec(mode="rowwise"),
+                      ActivationLayout("shard_last", "replicate")))
+
+  # serialize_to and SVDQ-W4A8 reject TP layers before mutating the model.
+  from unittest.mock import patch
+
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.svdquant.wNaN import _quantize_svdq_wNaN, quantize_svdq_wNaN
+
+  with pytest.raises(NotImplementedError, match="serialization does not support TP"):
+    cache_dit.quantize(
+      model,
+      QuantizeConfig(
+        quant_type="svdq_fp8_r32_dq",
+        serialize_to=str(tmp_path / "tp"),
+        svdq_kwargs={"quantize_device": "cpu"},
+      ),
+    )
+  assert model[0].linear is orig_inner and not (tmp_path / "tp" /
+                                                "svdq_fp8_r32_dq.safetensors").exists()
+  with patch.object(QuantizeBackend, "is_supported", return_value=True):
+    with pytest.raises(NotImplementedError, match="SVDQ-W4A8"):
+      quantize_svdq_wNaN(
+        model,
+        QuantizeConfig(quant_type="svdq_w4a8_r32_dq", backend="cache_dit", regional_quantize=False),
+      )
+
+  quantized = cache_dit.quantize(
+    model,
+    QuantizeConfig(quant_type="svdq_fp8_r32_dq", svdq_kwargs={"quantize_device": "cpu"}),
+  )
+  tp_layer = quantized[0]
+  assert isinstance(tp_layer, RowParallelLinear) and isinstance(tp_layer.linear, SVDQW8A8Linear)
+  assert tp_layer.linear.in_features == 64 and tp_layer.linear.out_features == 64
+  assert not tp_layer.is_overlap_active()
+  with patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)):
+    spec = tp_layer.linear.tp_overlap_spec("all_reduce")
+    assert spec is not None and (spec.n_pad, spec.k_pad, spec.mode) == (128, 128, "svdq_w8a8")
+
+  # Non-TP leaf quantization preserves HookRegistry entries.
+  hook_mod = nn.Module()
+  hook_mod.proj_out = nn.Linear(128, 128, bias=False, dtype=torch.bfloat16)
+  HookRegistry.check_if_exists_or_initialize(hook_mod.proj_out).register_hook(
+    ModelHook(), "cp_keep")
+  _quantize_svdq_wNaN(
+    hook_mod,
+    QuantizeConfig(quant_type="svdq_fp8_r32_dq", backend="cache_dit", regional_quantize=False),
+    lambda lin, *_a, **_kw: nn.Linear(lin.in_features, lin.out_features, bias=False),
+    precision="fp8",
+  )
+  assert HookRegistry.check_if_exists_or_initialize(
+    hook_mod.proj_out).get_hook("cp_keep") is not None
+
+
 def _make_fake_rowwise_dtensor_cls():
   from types import SimpleNamespace
 
@@ -167,7 +240,7 @@ def _make_fake_rowwise_dtensor_cls():
   return _FakeDTensor
 
 
-def test_svdq_fp8_tp_shard_subclass_and_serialize_rejection(tmp_path: Path, monkeypatch) -> None:
+def test_svdq_fp8_dtensor_tp_shard_and_serialize_rejection(tmp_path: Path, monkeypatch) -> None:
   import torch.distributed.tensor as dtensor_mod
 
   from cache_dit.quantization.shard import TpShardLinearMixin
@@ -181,7 +254,6 @@ def test_svdq_fp8_tp_shard_subclass_and_serialize_rejection(tmp_path: Path, monk
   orig_linear._parameters["weight"] = fake_dtensor_cls(  # type: ignore[assignment]
     torch.randn(64, 64, dtype=torch.bfloat16))
 
-  # serialize_to rejects DTensor/TP layers before mutating the model.
   with pytest.raises(NotImplementedError, match="serialization does not support DTensor/TP"):
     cache_dit.quantize(
       model,

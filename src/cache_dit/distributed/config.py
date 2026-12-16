@@ -1,6 +1,10 @@
+import sys
+
 import torch
 import dataclasses
 import torch.distributed as dist
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Optional, Dict, Any, List, Union
 from .backend import ParallelismBackend
 from .quant_utils import normalize_quant_communicate_kwargs
@@ -8,6 +12,137 @@ from ..logger import init_logger
 
 logger = init_logger(__name__)
 _MAX_HEAD_GROUPS = 4
+_TP_OVERLAP_DISALLOWED_OFFLOADS = ("cpu_offload", "sequential_cpu_offload", "layerwise", "svdq")
+_TP_SP_DISALLOWED_OFFLOADS = ("layerwise", "sequential_cpu_offload", "svdq")
+_FORCE_NATIVE_TP: ContextVar[bool] = ContextVar("_FORCE_NATIVE_TP", default=False)
+
+
+def native_tp_enabled(parallelism_config: Optional["ParallelismConfig"]) -> bool:
+  """Return whether the explicit native zero-DTensor TP runtime is selected.
+
+  Plain tensor parallelism keeps the legacy PyTorch DTensor path. The native runtime is
+  opt-in through ``tp_overlap=True`` or ``tp_sequence_parallel=True`` (the latter also enables
+  token-sharded 2D sequence parallelism without overlap). ``force_native_tp_runtime`` is an
+  internal hook for ``cache-dit-convert`` plan recording.
+
+  :param parallelism_config: Parallelism configuration to inspect.
+  :returns: ``True`` when native zero-DTensor TP should be used.
+  """
+
+  if parallelism_config is None:
+    return _FORCE_NATIVE_TP.get()
+  return bool(
+    getattr(parallelism_config, "tp_overlap", False)
+    or getattr(parallelism_config, "tp_sequence_parallel", False) or _FORCE_NATIVE_TP.get())
+
+
+@contextmanager
+def force_native_tp_runtime(enabled: bool = True):
+  """Temporarily select the native zero-DTensor TP runtime for internal plan recording."""
+
+  token = _FORCE_NATIVE_TP.set(bool(enabled))
+  try:
+    yield
+  finally:
+    _FORCE_NATIVE_TP.reset(token)
+
+
+def tp_linear_class() -> Optional[type]:
+  """Return the native ``TensorParallelLinear`` class without importing the native TP runtime.
+
+  :returns: The native layer class, or ``None`` when ``cache_dit.distributed.tensor_parallel`` is not imported.
+  """
+
+  mod = sys.modules.get("cache_dit.distributed.tensor_parallel.layers")
+  return None if mod is None else mod.TensorParallelLinear
+
+
+def module_tp_flags(module: torch.nn.Module) -> tuple[bool, bool, bool]:
+  """Return ``(native_tp, tp_overlap, tp_sequence_parallel)`` active on ``module``.
+
+  :param module: Transformer or wrapped module to inspect.
+  :returns: Whether the native zero-DTensor TP runtime, TP overlap, and TP-SP are active.
+  """
+
+  from .context_parallel.hooks import unwrap_module
+  from ..utils import check_text_encoder
+
+  target = unwrap_module(module)
+  tp_linear_cls = tp_linear_class()
+  has_tp_linear = False
+  has_sp_linear = False
+  if tp_linear_cls is not None:
+    for sub in target.modules():
+      if not isinstance(sub, tp_linear_cls):
+        continue
+      has_tp_linear = True
+      layout = getattr(sub, "layout", None)
+      if (getattr(layout, "input_layout", None) == "shard_seq"
+          or getattr(layout, "output_layout", None) == "shard_seq"):
+        has_sp_linear = True
+        break
+  is_text_encoder = (getattr(target, "_parallelized_component", None) == "text_encoder"
+                     or check_text_encoder(target))
+  par_cfg = None if is_text_encoder else getattr(target, "_parallelism_config", None)
+  has_overlap = bool(
+    getattr(module, "_cache_dit_tp_overlap_sessions", None)
+    or getattr(target, "_cache_dit_tp_overlap_sessions", None)
+    or getattr(target, "_cache_dit_tp_overlap_pending", False)
+    or getattr(par_cfg, "tp_overlap", False))
+  has_sp = has_sp_linear or bool(
+    getattr(target, "_cache_dit_tp_sp_hooks", None)
+    or getattr(par_cfg, "tp_sequence_parallel", False))
+  has_native = has_tp_linear or has_sp or (
+    not is_text_encoder and
+    (getattr(target, "_cache_dit_tp_runtime", None) is not None or native_tp_enabled(par_cfg)))
+  return has_native, has_overlap, has_sp
+
+
+def validate_tp_compatibility(
+  *,
+  tp_overlap: bool = False,
+  tp_sequence_parallel: bool = False,
+  tp_size: int | None = None,
+  ulysses_async: bool = False,
+  quant_type: str | None = None,
+  offload_type: str | None = None,
+  svdq_few_shot: bool = False,
+) -> None:
+  """Fail fast on unsupported TP overlap and TP sequence-parallel combinations."""
+
+  quant_lower = (quant_type or "").lower()
+  if tp_overlap and tp_sequence_parallel and tp_size is not None and tp_size != 2:
+    # TODO(tp-sp): extend RS/AG overlap beyond TP2 (e.g. TP4 Copy Engine).
+    raise ValueError(
+      f"tp_sequence_parallel=True with tp_overlap=True requires tp_size=2, got tp_size={tp_size}.")
+  if (tp_overlap or tp_sequence_parallel) and quant_lower in ("bitsandbytes_4bit", "bnb_4bit"):
+    # TODO(tp-sp): bitsandbytes 4-bit conflicts with TP-SP / tp_overlap weight layout.
+    raise ValueError(
+      "tp_overlap=True / tp_sequence_parallel=True cannot be combined with bitsandbytes 4-bit "
+      "quantization.")
+  is_svdq_w8a8 = quant_lower.startswith(("svdq_fp8", "svdq_w8a8"))
+  if tp_overlap and tp_sequence_parallel and quant_lower.startswith("svdq") and not is_svdq_w8a8:
+    # TODO(tp-sp): add row-segmented W4A4/NVFP4/W4A8/W6A6 overlap kernels for non-W8A8 SVDQ.
+    raise ValueError(
+      f"tp_sequence_parallel=True with tp_overlap=True is not yet supported for {quant_type!r}.")
+  if tp_overlap and svdq_few_shot and not is_svdq_w8a8:
+    # TODO(tp-sp): enable deferred few_shot tp_overlap once non-W8A8 SVDQ overlap kernels exist.
+    raise ValueError("tp_overlap=True cannot be combined with SVDQ few_shot quantization.")
+  if tp_sequence_parallel and quant_lower == "float8_per_tensor":
+    # TODO(tp-sp): float8_per_tensor conflicts with TP-SP local shards without global amax reduce.
+    raise ValueError("tp_sequence_parallel=True cannot be combined with float8_per_tensor "
+                     "quantization; use float8_per_row or float8_per_block.")
+  if tp_sequence_parallel and ulysses_async:
+    # TODO(tp-sp): legacy per-model ulysses_async conflicts with fused to_qkv TP-SP.
+    raise ValueError("tp_sequence_parallel=True cannot be combined with ulysses_async=True; "
+                     "use ulysses_head_chunk=True instead.")
+  if tp_overlap and offload_type in _TP_OVERLAP_DISALLOWED_OFFLOADS:
+    # TODO(tp-sp): offload_type conflicts with resident GPU pointers required by tp_overlap.
+    raise ValueError(f"tp_overlap=True cannot be combined with offload type {offload_type!r}.")
+  if tp_sequence_parallel and offload_type in _TP_SP_DISALLOWED_OFFLOADS:
+    # TODO(tp-sp): layerwise/CPU/SVDQ offload conflicts with TP-SP pre-quantized AG hooks.
+    raise ValueError(
+      f"tp_sequence_parallel=True cannot be combined with offload type {offload_type!r}.")
 
 
 @dataclasses.dataclass
@@ -35,8 +170,12 @@ class ParallelismConfig:
   tp_size: int = None
   # Use identical full CPU weights on every rank to initialize supported TP projections.
   local_weight_shards: bool = dataclasses.field(default=False, kw_only=True)
-  # Enable SM120 rowwise GEMM + PCIe AllReduce overlap (native FP8, SVDQ W8A8, BF16).
+  # Explicit opt-in to the native zero-DTensor TP runtime with SM120 rowwise GEMM + PCIe
+  # AllReduce / ReduceScatter / AllGather overlap (native FP8, SVDQ W8A8, BF16).
   tp_overlap: bool = dataclasses.field(default=False, kw_only=True)
+  # Explicit opt-in to the native zero-DTensor TP runtime with 2D sequence parallelism inside
+  # the TP group (``token_sharded`` activation layout); also selects native TP without overlap.
+  tp_sequence_parallel: bool = dataclasses.field(default=False, kw_only=True)
   # cfg_size (`int`, *optional*):
   #   Run the two classifier-free guidance branches on separate ranks. The
   #   CFG is an outer mesh dimension and may be combined with CP and TP.
@@ -244,12 +383,25 @@ class ParallelismConfig:
       raise ValueError(f"tp_overlap must be a bool, got {self.tp_overlap!r}.")
     if self.tp_overlap and (not self.tp_enabled() or self.tp_size not in (2, 4)):
       raise ValueError("tp_overlap=True requires tensor parallelism with tp_size in (2, 4).")
+    if not isinstance(self.tp_sequence_parallel, bool):
+      raise ValueError(f"tp_sequence_parallel must be a bool, got {self.tp_sequence_parallel!r}.")
+    if self.tp_sequence_parallel and not self.tp_enabled():
+      raise ValueError("tp_sequence_parallel=True requires tensor parallelism with tp_size > 1.")
+    validate_tp_compatibility(
+      tp_overlap=self.tp_overlap,
+      tp_sequence_parallel=self.tp_sequence_parallel,
+      tp_size=self.tp_size,
+      ulysses_async=bool(self.ulysses_async),
+      offload_type=self.ray_offload_type,
+    )
 
     self.quant_communicate_kwargs = normalize_quant_communicate_kwargs(
       self.quant_communicate_kwargs)
     if self.quant_communicate_kwargs and (self.ulysses_size is None or self.ulysses_size <= 1):
       raise ValueError(
         "quant_communicate_kwargs requires Ulysses parallelism with ulysses_size > 1.")
+    if self.ulysses_async and (self.ulysses_size is None or self.ulysses_size <= 1):
+      raise ValueError("ulysses_async=True requires Ulysses parallelism with ulysses_size > 1.")
     self._validate_ulysses_head_chunk()
 
     if self.cfg_size is not None and (isinstance(
@@ -531,6 +683,12 @@ class ParallelismConfig:
     return (self.ulysses_size is not None and self.ulysses_size > 1) or (self.ring_size is not None
                                                                          and self.ring_size > 1)
 
+  @property
+  def sequence_layout(self) -> str:
+    """Normalized TP activation sequence layout ('token_sharded' or 'replicated')."""
+
+    return "token_sharded" if self.tp_sequence_parallel else "replicated"
+
   def tp_enabled(self) -> bool:
     """Return whether tensor parallelism is enabled.
 
@@ -610,6 +768,8 @@ class ParallelismConfig:
         parallel_str += f"tp_size={self.tp_size}, "
       if self.tp_overlap:
         parallel_str += "tp_overlap=True, "
+      if self.tp_sequence_parallel:
+        parallel_str += "tp_sequence_parallel=True, "
       if self.local_weight_shards:
         parallel_str += "local_weight_shards=True, "
       if self.cfg_enabled():
@@ -647,6 +807,8 @@ class ParallelismConfig:
         parallel_str += f"TP{self.tp_size}_"
       if self.tp_overlap:
         parallel_str += "TPOV_"
+      if self.tp_sequence_parallel:
+        parallel_str += "TPSP_"
       if self.local_weight_shards:
         parallel_str += "LWS_"
       if self.cfg_enabled():

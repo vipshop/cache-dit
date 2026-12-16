@@ -11,7 +11,7 @@ Why an instance-level processor swap instead of a class patch:
 * context parallelism does *not* replace `__call__` for FLUX.3 - the Ulysses/ring all-to-all
   happens inside the attention backend (`attention/diffusers_bridge.py`), and cache-dit only
   annotates the processor **instance** with `_cp_config` / `_parallel_config`
-  (`distributed/parallel/runtime.py`), which a subclass instance receives like any other.
+  (`distributed/context_parallel/runtime.py`), which a subclass instance receives like any other.
 
 Fallback is per call: :func:`apply_qk_norm_rope` re-checks dtype/layout/preconditions and
 evaluates the literal upstream expression when any of them fails, so a patched call can never

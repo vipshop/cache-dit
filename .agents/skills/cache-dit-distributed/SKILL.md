@@ -38,7 +38,7 @@ src/cache_dit/distributed/
 ├── topology.py         nvidia-smi topo 解析，跨 NUMA 只告警
 ├── utils.py            shard_div_attr()、_DistributedRMSNorm（TP 用）
 ├── quant_utils.py      quant_communicate_kwargs 归一化（bits/quant_type/quantize_k）
-├── parallel/           CP 运行时：config / context_parallel / hooks / ring / ulysses（含 head chunk）/ usp
+├── context_parallel/  CP 运行时：config / sharding / hooks / ring / ulysses（含 head chunk）/ usp
 │                       + diffusers_bridge（后端校验）+ runtime（挂载入口）
 ├── communicate/        primitives.py：Ulysses all-to-all 全家桶 + Ring P2P
 ├── transformers/      每模型 CP/TP planner（61 个模型文件）+ register + planners（激活表）
@@ -59,7 +59,7 @@ enable_cache(pipe, parallelism_config=...)
       │    ├─ CACHE_DIT      → _parallelize_transformer_cp
       │    │     ├─ 构造 _ContextParallelConfig
       │    │     ├─ cp_plan = 用户 cp_plan 或 ContextParallelismPlannerRegister.get_planner(t)()
-      │    │     └─ parallel/runtime.py::_enable_context_parallelism
+      │    │     └─ context_parallel/runtime.py::_enable_context_parallelism
       │    │           ├─ validate_context_parallel_attention_backend（后端必须 CP-capable）
       │    │           ├─ init_device_mesh((ring, ulysses)) → config.setup()
       │    │           ├─ 把 _cp_config 写到 transformer 与每个 attention processor

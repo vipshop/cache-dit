@@ -41,8 +41,12 @@ def quantize(
                      "specify quantization configurations.")
 
   # Detach active TP overlap before quantization replaces layers, then rebind every original owner.
+  # Every TP rank has to call quantize() in the same order once a session is attached, because
+  # detaching and rebinding are group collectives.
   original_module = module
-  rebind_tp_overlap = bool(getattr(module, "_cache_dit_tp_overlap_sessions", None))
+  from ..distributed.context_parallel.hooks import unwrap_module
+
+  rebind_tp_overlap = bool(getattr(unwrap_module(module), "_cache_dit_tp_overlap_sessions", None))
   rebind_roots = [module]
   if rebind_tp_overlap:
     from ..distributed.tp_overlap import _tp_overlap_rebind_roots, release_tp_overlap
@@ -80,9 +84,17 @@ def quantize(
     raise ValueError(f"backend: {quantize_config.backend} is not supported now!")
 
   if rebind_tp_overlap:
-    from ..distributed.tp_overlap import enable_tp_overlap
+    roots = [module if root is original_module else root for root in rebind_roots]
+    if any(getattr(root, "_svdq_pending_quantization", False) for root in roots):
+      # Few-shot SVDQ replaces the linear layers only after the first forwards, so overlap must
+      # wait for materialization instead of binding layers that are about to be swapped out.
+      from .svdquant.deferred import register_deferred_few_shot_tp_overlap_callbacks
 
-    enable_tp_overlap([module if root is original_module else root for root in rebind_roots])
+      register_deferred_few_shot_tp_overlap_callbacks(roots)
+    else:
+      from ..distributed.tp_overlap import enable_tp_overlap
+
+      enable_tp_overlap(roots)
 
   return module
 

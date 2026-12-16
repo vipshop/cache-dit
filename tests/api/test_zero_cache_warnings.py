@@ -1,10 +1,8 @@
 """Warnings for cache configurations that run without ever hitting the cache.
 
-A zero-hit context is not an error on its own -- a strict threshold, an all-compute mask or an
-explicit `max_cached_steps=0` all produce one -- but two of its causes are silent
-misconfigurations that look exactly like a working cache: a warmup window longer than the steps a
-transformer actually runs, and a `params_modifiers` list that covers only the first of several
-transformers. Both are reported here, with the numbers, because nothing downstream prints them.
+A zero-hit context is not an error on its own, but two silent misconfigurations look identical to a
+working cache: a warmup window longer than the steps a transformer actually runs, and a
+`params_modifiers` list shorter than the cache contexts.
 """
 import pytest
 import torch
@@ -16,21 +14,23 @@ from cache_dit import (
   ForwardPattern,
   ParamsModifier,
 )
+from cache_dit.caching.cache_adapters import cache_adapter as cache_adapter_mod
 from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
 from utils import RandTransformer2DModel_Pattern_0_1_2
 
 NUM_BLOCKS = 4
 STEPS = 4
-# Longer than the run, so every step is a warmup step and the cache never engages.
 LONG_WARMUP = STEPS + 4
 
 
-class _Pipe:
-  """A local pipeline class.
+@pytest.fixture(autouse=True)
+def _propagate_cache_adapter_logs(monkeypatch):
+  # pytest < 9.1 does not capture loggers with propagate=False in caplog.
+  monkeypatch.setattr(cache_adapter_mod.logger, "propagate", True)
 
-  `enable_cache` patches `pipe.__class__.__call__`, so a test that used the shared `RandPipeline`
-  would leave its wrapper on a class every other test file also runs.
-  """
+
+class _Pipe:
+  """Local pipeline class so patching `__call__` stays isolated from other test files."""
 
   def __init__(self):
     self.transformer = RandTransformer2DModel_Pattern_0_1_2(num_blocks=NUM_BLOCKS)
@@ -44,10 +44,6 @@ class _Pipe:
       )
 
 
-def _pipe():
-  return _Pipe()
-
-
 def _adapter(pipe):
   return BlockAdapter(
     pipe=pipe,
@@ -58,13 +54,29 @@ def _adapter(pipe):
 
 
 def _run(pipe, steps: int = STEPS):
-  hidden_states = torch.randn(1, 4, 8, 8)
-  encoder_hidden_states = torch.randn(1, 4, 8, 8)
   pipe(
-    hidden_states=hidden_states,
-    encoder_hidden_states=encoder_hidden_states,
+    hidden_states=torch.randn(1, 4, 8, 8),
+    encoder_hidden_states=torch.randn(1, 4, 8, 8),
     num_inference_steps=steps,
   )
+
+
+def _run_transformer_only(cache_config: DBCacheConfig):
+  transformer = RandTransformer2DModel_Pattern_0_1_2(num_blocks=NUM_BLOCKS)
+  adapter = BlockAdapter(
+    transformer=transformer,
+    blocks=transformer.transformer_blocks,
+    forward_pattern=ForwardPattern.Pattern_0,
+  )
+  cache_dit.enable_cache(adapter, cache_config=cache_config)
+  hidden_states = torch.randn(1, 4, 8, 8)
+  encoder_hidden_states = torch.randn(1, 4, 8, 8)
+  for _ in range(STEPS):
+    transformer(
+      hidden_states=hidden_states,
+      encoder_hidden_states=encoder_hidden_states,
+      return_dict=False,
+    )
 
 
 def _zero_hit_warnings(caplog):
@@ -72,19 +84,16 @@ def _zero_hit_warnings(caplog):
 
 
 def test_zero_hit_context_warns_about_the_warmup_window(caplog):
-  """A warmup window longer than the run leaves every step a warmup step, silently.
+  """A warmup window longer than the run leaves every step a warmup step."""
 
-  This is what a transformer that runs only part of the schedule hits by default: Wan2.2's
-  high-noise denoiser runs the first slice of the steps, so the shared `max_warmup_steps=8` covers
-  all of them and the cache never engages.
-  """
-
-  pipe = _pipe()
+  pipe = _Pipe()
   cache_dit.enable_cache(
     _adapter(pipe),
-    cache_config=DBCacheConfig(max_warmup_steps=LONG_WARMUP,
-                               Fn_compute_blocks=1,
-                               Bn_compute_blocks=1),
+    cache_config=DBCacheConfig(
+      max_warmup_steps=LONG_WARMUP,
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=1,
+    ),
   )
 
   with caplog.at_level("WARNING"):
@@ -96,19 +105,17 @@ def test_zero_hit_context_warns_about_the_warmup_window(caplog):
 
 
 def test_hitting_context_does_not_warn(caplog):
-  """The warning must not fire for a cache that actually engaged.
+  """The warning must not fire for a cache that actually engaged."""
 
-  `RandTransformerBlock_Pattern_0` randomly re-draws its output, so a hit is not guaranteed at any
-  finite threshold; `residual_diff_threshold=1e9` is the documented always-hit short circuit.
-  """
-
-  pipe = _pipe()
+  pipe = _Pipe()
   cache_dit.enable_cache(
     _adapter(pipe),
-    cache_config=DBCacheConfig(max_warmup_steps=1,
-                               residual_diff_threshold=1e9,
-                               Fn_compute_blocks=1,
-                               Bn_compute_blocks=1),
+    cache_config=DBCacheConfig(
+      max_warmup_steps=1,
+      residual_diff_threshold=1e9,
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=1,
+    ),
   )
 
   with caplog.at_level("WARNING"):
@@ -120,12 +127,14 @@ def test_hitting_context_does_not_warn(caplog):
 def test_zero_hit_context_warns_once_per_context(caplog):
   """A second inference must not repeat the warning for the same context."""
 
-  pipe = _pipe()
+  pipe = _Pipe()
   cache_dit.enable_cache(
     _adapter(pipe),
-    cache_config=DBCacheConfig(max_warmup_steps=LONG_WARMUP,
-                               Fn_compute_blocks=1,
-                               Bn_compute_blocks=1),
+    cache_config=DBCacheConfig(
+      max_warmup_steps=LONG_WARMUP,
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=1,
+    ),
   )
 
   with caplog.at_level("WARNING"):
@@ -142,14 +151,16 @@ def test_zero_hit_context_warns_once_per_context(caplog):
 def test_max_cached_steps_zero_is_not_reported_as_a_misconfiguration(caplog):
   """`max_cached_steps=0` is an explicit opt-out, so zero hits is the requested behaviour."""
 
-  pipe = _pipe()
+  pipe = _Pipe()
   cache_dit.enable_cache(
     _adapter(pipe),
-    cache_config=DBCacheConfig(max_warmup_steps=1,
-                               max_cached_steps=0,
-                               residual_diff_threshold=1e9,
-                               Fn_compute_blocks=1,
-                               Bn_compute_blocks=1),
+    cache_config=DBCacheConfig(
+      max_warmup_steps=1,
+      max_cached_steps=0,
+      residual_diff_threshold=1e9,
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=1,
+    ),
   )
 
   with caplog.at_level("WARNING"):
@@ -161,73 +172,38 @@ def test_max_cached_steps_zero_is_not_reported_as_a_misconfiguration(caplog):
 def test_transformer_only_context_warns_about_the_warmup_window(caplog):
   """A transformer-only adapter has no per-call wrapper, so the persistent path must warn too."""
 
-  transformer = RandTransformer2DModel_Pattern_0_1_2(num_blocks=NUM_BLOCKS)
-  adapter = BlockAdapter(
-    transformer=transformer,
-    blocks=transformer.transformer_blocks,
-    forward_pattern=ForwardPattern.Pattern_0,
-  )
-  cache_dit.enable_cache(
-    adapter,
-    cache_config=DBCacheConfig(max_warmup_steps=LONG_WARMUP,
-                               Fn_compute_blocks=1,
-                               Bn_compute_blocks=1,
-                               num_inference_steps=STEPS),
-  )
-
-  hidden_states = torch.randn(1, 4, 8, 8)
-  encoder_hidden_states = torch.randn(1, 4, 8, 8)
   with caplog.at_level("WARNING"):
-    for _ in range(STEPS):
-      transformer(
-        hidden_states=hidden_states,
-        encoder_hidden_states=encoder_hidden_states,
-        return_dict=False,
-      )
+    _run_transformer_only(
+      DBCacheConfig(
+        max_warmup_steps=LONG_WARMUP,
+        Fn_compute_blocks=1,
+        Bn_compute_blocks=1,
+        num_inference_steps=STEPS,
+      ))
 
   assert _zero_hit_warnings(caplog), "the persistent path did not warn about a zero-hit context"
 
 
 def test_healthy_transformer_only_cache_does_not_warn(caplog):
-  """A persistent context must not warn while it is still inside its warmup window.
+  """A persistent context must not warn while it is still inside its warmup window."""
 
-  The persistent path runs after every single forward, where a healthy run and a misconfigured one
-  are indistinguishable: after one step both have executed one step and hit nothing. Judging there
-  would report every transformer-only inference.
-  """
-
-  transformer = RandTransformer2DModel_Pattern_0_1_2(num_blocks=NUM_BLOCKS)
-  adapter = BlockAdapter(
-    transformer=transformer,
-    blocks=transformer.transformer_blocks,
-    forward_pattern=ForwardPattern.Pattern_0,
-  )
-  cache_dit.enable_cache(
-    adapter,
-    cache_config=DBCacheConfig(max_warmup_steps=1,
-                               residual_diff_threshold=1e9,
-                               Fn_compute_blocks=1,
-                               Bn_compute_blocks=1,
-                               num_inference_steps=STEPS),
-  )
-
-  hidden_states = torch.randn(1, 4, 8, 8)
-  encoder_hidden_states = torch.randn(1, 4, 8, 8)
   with caplog.at_level("WARNING"):
-    for _ in range(STEPS):
-      transformer(
-        hidden_states=hidden_states,
-        encoder_hidden_states=encoder_hidden_states,
-        return_dict=False,
-      )
+    _run_transformer_only(
+      DBCacheConfig(
+        max_warmup_steps=1,
+        residual_diff_threshold=1e9,
+        Fn_compute_blocks=1,
+        Bn_compute_blocks=1,
+        num_inference_steps=STEPS,
+      ))
 
   assert not _zero_hit_warnings(caplog), _zero_hit_warnings(caplog)
 
 
 def test_too_few_params_modifiers_warns_about_the_unconfigured_contexts(caplog):
-  """A modifier list shorter than the block groups silently leaves the tail on the base config."""
+  """A modifier list shorter than the block groups leaves the tail on the base config."""
 
-  pipe = _pipe()
+  pipe = _Pipe()
   blocks = pipe.transformer.transformer_blocks
   adapter = BlockAdapter(
     pipe=pipe,
@@ -254,9 +230,9 @@ def test_too_few_params_modifiers_warns_about_the_unconfigured_contexts(caplog):
 
 
 def test_params_modifiers_shorter_than_the_transformer_list_is_rejected():
-  """One modifier for two transformers used to trip a bare length assert with no hint."""
+  """One modifier for two transformers must raise a clear ValueError instead of a bare assert."""
 
-  pipe = _pipe()
+  pipe = _Pipe()
   blocks = pipe.transformer.transformer_blocks
   adapter = BlockAdapter(
     pipe=pipe,
@@ -272,34 +248,15 @@ def test_params_modifiers_shorter_than_the_transformer_list_is_rejected():
 
 
 def test_transformer_only_context_without_a_step_count_is_not_judged(caplog):
-  """Without `num_inference_steps` there is no "run is over" signal, so nothing is reported.
+  """Without `num_inference_steps` there is no run-finished signal, so nothing is reported."""
 
-  The persistent path runs after every forward; judging there would report every transformer-only
-  inference, because a healthy run and a misconfigured one look the same while warming up.
-  """
-
-  transformer = RandTransformer2DModel_Pattern_0_1_2(num_blocks=NUM_BLOCKS)
-  adapter = BlockAdapter(
-    transformer=transformer,
-    blocks=transformer.transformer_blocks,
-    forward_pattern=ForwardPattern.Pattern_0,
-  )
-  cache_dit.enable_cache(
-    adapter,
-    cache_config=DBCacheConfig(max_warmup_steps=LONG_WARMUP,
-                               Fn_compute_blocks=1,
-                               Bn_compute_blocks=1),
-  )
-
-  hidden_states = torch.randn(1, 4, 8, 8)
-  encoder_hidden_states = torch.randn(1, 4, 8, 8)
   with caplog.at_level("WARNING"):
-    for _ in range(STEPS):
-      transformer(
-        hidden_states=hidden_states,
-        encoder_hidden_states=encoder_hidden_states,
-        return_dict=False,
-      )
+    _run_transformer_only(
+      DBCacheConfig(
+        max_warmup_steps=LONG_WARMUP,
+        Fn_compute_blocks=1,
+        Bn_compute_blocks=1,
+      ))
 
   assert not _zero_hit_warnings(caplog), _zero_hit_warnings(caplog)
 
@@ -307,7 +264,7 @@ def test_transformer_only_context_without_a_step_count_is_not_judged(caplog):
 def test_grouped_params_modifiers_with_an_empty_group_are_accepted():
   """`[[PM], []]` states per transformer which groups it configures, so it is not a mismatch."""
 
-  pipe = _pipe()
+  pipe = _Pipe()
   blocks = pipe.transformer.transformer_blocks
   adapter = BlockAdapter(
     pipe=pipe,
@@ -326,7 +283,7 @@ def test_grouped_params_modifiers_with_an_empty_group_are_accepted():
 def test_bare_params_modifier_still_works_for_one_transformer():
   """`params_modifiers=ParamsModifier(...)` is a documented spelling and must not be rejected."""
 
-  pipe = _pipe()
+  pipe = _Pipe()
   adapter = BlockAdapter(
     pipe=pipe,
     transformer=pipe.transformer,
@@ -342,7 +299,7 @@ def test_bare_params_modifier_still_works_for_one_transformer():
 def test_params_modifiers_matching_the_transformer_list_is_accepted():
   """The rejection must not fire for the documented shape: one modifier per transformer."""
 
-  pipe = _pipe()
+  pipe = _Pipe()
   blocks = pipe.transformer.transformer_blocks
   adapter = BlockAdapter(
     pipe=pipe,

@@ -1,6 +1,7 @@
 from ..block_adapters import BlockAdapter
 from ..block_registers import BlockAdapterRegister
 from ...forward_pattern import ForwardPattern
+from ...v2.contracts import V2Contract
 from .common import _relaxed_assert
 
 
@@ -56,7 +57,7 @@ def hunyuanvideo_adapter(pipe, **kwargs) -> BlockAdapter:
 @BlockAdapterRegister.register("HunyuanDiT")
 def hunyuandit_adapter(pipe, **kwargs) -> BlockAdapter:
   from diffusers import HunyuanDiT2DModel, HunyuanDiT2DControlNetModel
-  from ...patch_functors import HunyuanDiTPatchFunctor
+  from ...v1.lowering import HunyuanDiTPatchFunctor
 
   _relaxed_assert(
     pipe.transformer,
@@ -69,6 +70,9 @@ def hunyuandit_adapter(pipe, **kwargs) -> BlockAdapter:
     forward_pattern=ForwardPattern.Pattern_3,
     patch_functor=HunyuanDiTPatchFunctor(),
     check_forward_pattern=True,
+    # ControlNet applies `controlnet_block_samples` to the residual stream between block calls, so
+    # v2 must recompute such passes instead of reusing a cache decision.
+    v2_contract=V2Contract(force_compute_inputs=frozenset({"controlnet_block_samples"})),
     **kwargs,
   )
 
@@ -76,7 +80,7 @@ def hunyuandit_adapter(pipe, **kwargs) -> BlockAdapter:
 @BlockAdapterRegister.register("HunyuanDiTPAG")
 def hunyuanditpag_adapter(pipe, **kwargs) -> BlockAdapter:
   from diffusers import HunyuanDiT2DModel
-  from ...patch_functors import HunyuanDiTPatchFunctor
+  from ...v1.lowering import HunyuanDiTPatchFunctor
 
   _relaxed_assert(pipe.transformer, HunyuanDiT2DModel)
   return BlockAdapter(
@@ -86,6 +90,9 @@ def hunyuanditpag_adapter(pipe, **kwargs) -> BlockAdapter:
     forward_pattern=ForwardPattern.Pattern_3,
     patch_functor=HunyuanDiTPatchFunctor(),
     check_forward_pattern=True,
+    # ControlNet applies `controlnet_block_samples` to the residual stream between block calls, so
+    # v2 must recompute such passes instead of reusing a cache decision.
+    v2_contract=V2Contract(force_compute_inputs=frozenset({"controlnet_block_samples"})),
     **kwargs,
   )
 

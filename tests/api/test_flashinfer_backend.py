@@ -11,7 +11,7 @@ from cache_dit.attention.backends import flashinfer as flashinfer_backend
 from cache_dit.attention.backends.register import _AttnBackend, _AttnBackendRegistry, _dispatch_attention_fn
 from cache_dit.attention.diffusers_bridge import _register_cache_dit_attn_backends_to_diffusers
 from cache_dit.config_specs import resolve_attn_params
-from cache_dit.distributed.parallel.config import _ContextParallelConfig
+from cache_dit.distributed.context_parallel.config import _ContextParallelConfig
 
 
 def test_flashinfer_backend_is_explicitly_registered_for_context_parallel():

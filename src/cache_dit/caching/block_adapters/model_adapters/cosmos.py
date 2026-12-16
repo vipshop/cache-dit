@@ -3,6 +3,7 @@ from ..block_registers import BlockAdapterRegister
 from ....logger import init_logger
 from ....utils import declare_repeated_blocks
 from ...forward_pattern import ForwardPattern
+from ...v2.contracts import V2Contract
 from .common import _relaxed_assert
 
 logger = init_logger(__name__)
@@ -19,7 +20,7 @@ def cosmos_adapter(pipe, **kwargs) -> BlockAdapter:
     # Cosmos3 Omni (Cosmos3-Nano/Super): MoT dual-stream (und/gen) DiT.
     # Needs a patch functor to reorder the block contract so the cache
     # decision tracks the denoised gen stream (see functor docstring).
-    from ...patch_functors import Cosmos3OmniPatchFunctor
+    from ...v1.lowering import Cosmos3OmniPatchFunctor
 
     return BlockAdapter(
       pipe=pipe,
@@ -27,7 +28,16 @@ def cosmos_adapter(pipe, **kwargs) -> BlockAdapter:
       blocks=pipe.transformer.layers,
       forward_pattern=ForwardPattern.Pattern_0,
       patch_functor=Cosmos3OmniPatchFunctor(),
+      # v1 checks the patched layer signature; v2 reads stock names from the contract below and
+      # does not construct the v1 pattern wrapper.
       check_forward_pattern=True,
+      # v2 runs on the stock (unpatched) layer: the denoised gen stream is the second argument and
+      # the second output, the static und stream is the cached encoder stream.
+      v2_contract=V2Contract(
+        hidden_name="gen_seq",
+        encoder_name="und_seq",
+        hidden_output_index=1,
+      ),
       # Cosmos3OmniPipeline runs cond/uncond as separate transformer calls.
       has_separate_cfg=True,
       **kwargs,

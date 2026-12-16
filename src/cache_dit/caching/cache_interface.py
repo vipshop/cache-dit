@@ -9,14 +9,17 @@ from .block_adapters import BlockAdapterRegister
 from .cache_adapters import CachedAdapter
 from .cache_contexts import DBCacheConfig
 from .cache_contexts import CalibratorConfig
+from .cache_contexts.cache_config import normalize_cache_mode
 from .params_modifier import ParamsModifier
 from ..distributed import ParallelismConfig
+from ..distributed.config import validate_tp_compatibility
 from ..distributed.dispatch import _enable_parallelism
 from ..quantization import QuantizeConfig
 from ..quantization import quantize
 from ..utils import check_controlnet
 from ..utils import parse_extra_modules
 from ..utils import is_pipeline
+from ..utils import iter_transformer_modules
 from ..utils import resolve_pipe
 from ..logger import init_logger
 from ..attention import set_attn_backend
@@ -28,6 +31,23 @@ logger = init_logger(__name__)
 def _validate_cfg_cache_config(cache_config: DBCacheConfig) -> None:
   if cache_config.enable_seacache or cache_config.enable_softcache:
     raise ValueError("CFG parallelism supports DBCache without SeaCache or SoftCache.")
+
+
+def _apply_cache_mode(cache_config: Optional[DBCacheConfig],
+                      mode: Optional[str]) -> Optional[DBCacheConfig]:
+  """Apply an explicit CLI/API override while preserving an unspecified mode.
+
+  :param cache_config: Cache config that remains the sole runtime carrier of the mode.
+  :param mode: Explicit mode override, or None to preserve a model-provided preset.
+  :returns: The input config with any explicitly requested mode normalized.
+  """
+  if cache_config is None:
+    if mode is not None:
+      raise ValueError("cache mode requires caching to be enabled; pass a DBCacheConfig as well.")
+    return None
+  explicit_mode = normalize_cache_mode(mode)
+  cache_config.mode = explicit_mode or normalize_cache_mode(cache_config.mode)
+  return cache_config
 
 
 def check_min_bn_blocks(
@@ -62,6 +82,53 @@ def check_min_bn_blocks(
         f"`Bn_compute_blocks >= {min_bn}` (got {bn_compute_blocks}): the plan gathers a module "
         "output on the last block, which the cached path only executes inside the Bn group. Set "
         "`DBCacheConfig(Bn_compute_blocks=1)` or disable the cache.")
+
+
+def _validate_tp_quantize_configs(
+  pipe_or_adapter: Any,
+  parallelism_config: Optional[ParallelismConfig],
+  quantize_config: Optional[QuantizeConfig],
+) -> None:
+  if parallelism_config is None and quantize_config is None:
+    return
+  attached_mods = (BlockAdapter.flatten([
+    pipe_or_adapter.transformer
+  ]) if isinstance(pipe_or_adapter, BlockAdapter) and pipe_or_adapter.transformer is not None else
+                   [mod for _, mod in iter_transformer_modules(pipe_or_adapter)])
+  par_configs = [
+    pc for pc in (
+      parallelism_config,
+      *(getattr(mod, "_parallelism_config", None) for mod in attached_mods),
+    ) if isinstance(pc, ParallelismConfig) and (pc.tp_overlap or pc.tp_sequence_parallel)
+  ]
+  if not par_configs:
+    return
+  quant_types = {
+    qt
+    for qt in (
+      getattr(quantize_config, "quant_type", None),
+      *(getattr(getattr(mod, "_quantize_config", None), "quant_type", None)
+        for mod in attached_mods),
+    ) if isinstance(qt, str)
+  }
+  svdq_kwargs = (quantize_config.get_svdq_kwargs() if isinstance(quantize_config, QuantizeConfig)
+                 and quantize_config.is_svdq() else {})
+  svdq_offload = bool(
+    svdq_kwargs.get("layerwise_offload") or svdq_kwargs.get("offload_quantized_layers_to_cpu"))
+  svdq_few_shot = (
+    isinstance(quantize_config, QuantizeConfig) and quantize_config.is_svdq_dq_few_shot()
+    or any(getattr(mod, "_svdq_pending_quantization", False) for mod in attached_mods))
+  for pc in par_configs:
+    for qt in quant_types or ((None, ) if svdq_few_shot or svdq_offload else ()):
+      validate_tp_compatibility(
+        tp_overlap=pc.tp_overlap,
+        tp_sequence_parallel=pc.tp_sequence_parallel,
+        tp_size=pc.tp_size,
+        ulysses_async=bool(pc.ulysses_async),
+        quant_type=qt,
+        offload_type=pc.ray_offload_type or ("svdq" if svdq_offload else None),
+        svdq_few_shot=svdq_few_shot,
+      )
 
 
 def enable_cache(
@@ -123,15 +190,18 @@ def enable_cache(
     of using a registered adapter; and `probe_fake` (bool, default True): whether that probe runs
     under FakeTensorMode. Pass `probe_fake=False` for a transformer whose forward derives shapes
     from tensor values (Qwen-Image-2.1 uses `img_mask` to derive `repeat_interleave` lengths),
-    which fake tensors cannot represent; the probe then runs a real forward.
+    which fake tensors cannot represent; the probe then runs a real forward. `mode` selects `v1`
+    (default), `stacks`, `v2` or `block`; specifying it without a cache config creates a default
+    `DBCacheConfig` even when parallelism, attention or quantization options are also present.
   :returns: The object that was passed in, with cache-dit hooks and optional optimizations applied.
     A single transformer module comes back as that module. `auto=True` on a pipeline still returns
     that pipeline, but `BlockAdapter(auto=True)` returns the probed, normalized `AutoBlockAdapter`
     instead, because the caller's own adapter stays empty.
 
-  Calling it again on a pipeline that is already cached changes nothing: the cache keeps running
-  the configuration it was enabled with. Release the pipeline with `disable_cache(pipe)` first to
-  apply another one.
+  Calling it again with the same mode on a pipeline that is already cached changes nothing: the
+  cache keeps running the configuration it was enabled with. Requesting a different mode raises;
+  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor is irreversible, so a
+  functor-based model must be recreated before switching it to v2.
 
   Example::
 
@@ -143,8 +213,14 @@ def enable_cache(
     >>> stats = cache_dit.summary(pipe)
   """
   ray_enabled = isinstance(parallelism_config, ParallelismConfig) and parallelism_config.use_ray
+  if ray_enabled:
+    _validate_tp_quantize_configs(pipe_or_adapter, parallelism_config, quantize_config)
   auto = kwargs.pop("auto", False)
   probe_fake = kwargs.pop("probe_fake", True)
+  cache_mode = kwargs.pop("mode", None)
+  if cache_config is None and cache_mode is not None:
+    cache_config = DBCacheConfig()
+  cache_config = _apply_cache_mode(cache_config, cache_mode)
   # Stack selection for the probe, forwarded through the Ray ctx as well.
   auto_probe_kwargs = {
     name: kwargs.pop(name)
@@ -333,9 +409,10 @@ def _enable_cache_impl(
     value-dependent forwards (Qwen-Image-2.1 derives `repeat_interleave` lengths from `img_mask`),
     which fake tensors cannot represent; the probe then runs a real forward.
 
-  Calling it again on a pipeline that is already cached changes nothing: the cache keeps running
-  the configuration it was enabled with. Release the pipeline with `disable_cache(pipe)` first to
-  apply another one.
+  Calling it again with the same mode on a pipeline that is already cached changes nothing: the
+  cache keeps running the configuration it was enabled with. Requesting a different mode raises;
+  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor is irreversible, so a
+  functor-based model must be recreated before switching it to v2.
 
   Example::
 
@@ -387,9 +464,11 @@ def _enable_cache_impl(
           raise ValueError("CFG-parallel cache modifiers must not enable separate-CFG "
                            "forward counting; each rank executes one branch per step.")
 
-  # Precheck for compatibility of different configurations
+  # Precheck for TP and quantization configuration compatibility
+  _validate_tp_quantize_configs(pipe_or_adapter, parallelism_config, quantize_config)
   auto = kwargs.pop("auto", False)
   probe_fake = kwargs.pop("probe_fake", True)
+  cache_mode = kwargs.pop("mode", None)
   # Stack selection for the probe, e.g. `exclude_blocks_names=["token_refiner.refiner_blocks"]`.
   auto_probe_kwargs = {
     name: kwargs.pop(name)
@@ -404,6 +483,8 @@ def _enable_cache_impl(
       # Set default cache config only when parallelism is not enabled
       logger.info("cache_config is None, using default DBCacheConfig")
       cache_config = DBCacheConfig()
+
+  cache_config = _apply_cache_mode(cache_config, cache_mode)
 
   # Collect cache context kwargs
   context_kwargs = {}
@@ -516,6 +597,7 @@ def _enable_cache_impl(
         pipe_or_adapter = AutoBlockAdapter.from_legacy(pipe_or_adapter,
                                                        probe_now=True,
                                                        probe_fake=probe_fake,
+                                                       cache_mode=cache_config.mode,
                                                        **auto_probe_kwargs)
         # An adapter is not callable, so handing back the probed one is what the caller needs:
         # `main` returned the populated, normalized adapter and `disable_cache` asserts on it.
@@ -524,6 +606,7 @@ def _enable_cache_impl(
         auto_input = auto_return = pipe_or_adapter
         pipe_or_adapter = AutoBlockAdapter.from_pipe(pipe_or_adapter,
                                                      probe_fake=probe_fake,
+                                                     cache_mode=cache_config.mode,
                                                      **auto_probe_kwargs)
         if getattr(pipe_or_adapter, "transformer", None) is None:
           # No denoising transformer to probe: `cachify` would only warn and install nothing, which
@@ -602,19 +685,25 @@ def _enable_cache_impl(
       adapter = BlockAdapterRegister.get_adapter(pipe_or_adapter,
                                                  skip_post_init=cache_config is None)
       if adapter is None:
-        assert hasattr(pipe_or_adapter,
-                       "transformer"), ("The given DiffusionPipeline does not have "
-                                        "a 'transformer' attribute, cannot enable "
-                                        "parallelism.")
-        transformers = [pipe_or_adapter.transformer]
+        transformers = [
+          transformer for _, transformer in iter_transformer_modules(pipe_or_adapter)
+          if isinstance(transformer, torch.nn.Module)
+        ]
+        assert transformers, ("The given DiffusionPipeline does not have "
+                              "a 'transformer' attribute, cannot enable "
+                              "parallelism.")
       else:
-        adapter = BlockAdapter.normalize(adapter, unique=False)
+        adapter = BlockAdapter.normalize(adapter,
+                                         unique=False,
+                                         cache_mode=getattr(cache_config, "mode", None))
         transformers = BlockAdapter.flatten(adapter.transformer)
     else:
       if isinstance(pipe_or_adapter, (torch.nn.Module, ModelMixin)):
         transformers = [pipe_or_adapter]
       elif not BlockAdapter.is_normalized(pipe_or_adapter):
-        pipe_or_adapter = BlockAdapter.normalize(pipe_or_adapter, unique=False)
+        pipe_or_adapter = BlockAdapter.normalize(pipe_or_adapter,
+                                                 unique=False,
+                                                 cache_mode=getattr(cache_config, "mode", None))
         transformers = BlockAdapter.flatten(pipe_or_adapter.transformer)
       else:
         transformers = BlockAdapter.flatten(pipe_or_adapter.transformer)
@@ -673,6 +762,20 @@ def _enable_cache_impl(
 
   # Enable quantization if quantize_config is provided.
   if quantize_config is not None:
+    from ..distributed.tensor_parallel.sharding import is_tp_device_move_deferred
+
+    align_tp_device = (parallelism_config is not None and parallelism_config.tp_enabled()
+                       and not is_tp_device_move_deferred())
+
+    def _quantize_module(module: torch.nn.Module, config: QuantizeConfig) -> torch.nn.Module:
+      if align_tp_device and not (config.is_svdq_dq_few_shot()
+                                  and config.get_svdq_kwargs().get("layerwise_offload", False)):
+        target_device = next((p.device for p in module.parameters() if p.device.type != "cpu"),
+                             None)
+        if target_device is not None:
+          module.to(target_device)
+      return quantize(module, quantize_config=config)
+
     # By default, we will try to apply quantization to transformer module(s)
     # for better performance. User can specify the quantization modules more
     # precisely with quantize_config.components_to_quantize. For example,
@@ -682,7 +785,7 @@ def _enable_cache_impl(
     if quantize_config.components_to_quantize is None:
       for i, transformer in enumerate(transformers):
         # Enable quantization for the transformer inplace
-        transformers[i] = quantize(transformer, quantize_config=quantize_config)
+        transformers[i] = _quantize_module(transformer, quantize_config)
     else:
       # Expand the quantize_config with multiple components to multiple simple
       # configs with single component.
@@ -701,13 +804,25 @@ def _enable_cache_impl(
             # _actual_module_name attribute if exists.
             name = getattr(component, "_actual_module_name", name)
             # Enable quantization for the specified component inplace
-            quantized_component = quantize(component, quantize_config=config)
+            quantized_component = _quantize_module(component, config)
             setattr(pipe, name, quantized_component)
 
   if getattr(parallelism_config, "tp_overlap", False):
-    from ..distributed.tp_overlap import enable_tp_overlap
+    from ..distributed.tensor_parallel.sharding import is_tp_device_move_deferred
 
-    enable_tp_overlap(transformers)
+    if any(
+        getattr(transformer, "_svdq_pending_quantization", False) for transformer in transformers):
+      from ..quantization.svdquant.deferred import (
+        register_deferred_few_shot_tp_overlap_callbacks, )
+
+      register_deferred_few_shot_tp_overlap_callbacks(transformers, pipe=pipe)
+    elif is_tp_device_move_deferred():
+      for transformer in transformers:
+        transformer._cache_dit_tp_overlap_pending = True
+    else:
+      from ..distributed.tp_overlap import enable_tp_overlap
+
+      enable_tp_overlap(transformers)
 
   # The auto path swapped in an adapter; hand back what the caller passed instead.
   return auto_return if auto_return is not None else pipe_or_adapter

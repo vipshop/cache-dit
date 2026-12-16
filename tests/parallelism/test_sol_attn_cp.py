@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from cache_dit.attention import set_sol_attn_config
 from cache_dit.attention.backends import sol_attn as sol_backend
 from cache_dit.attention.backends.register import _dispatch_attention_fn
-from cache_dit.distributed.parallel import _ContextParallelConfig
+from cache_dit.distributed.context_parallel import _ContextParallelConfig
 
 
 def _free_port() -> int:

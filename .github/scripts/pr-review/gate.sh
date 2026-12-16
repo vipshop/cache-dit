@@ -7,7 +7,6 @@ set -euo pipefail
 : "${EVENT_PATH:?EVENT_PATH is required}"
 : "${EVENT_NAME:?EVENT_NAME is required}"
 : "${REPOSITORY:?REPOSITORY is required}"
-: "${GH_TOKEN:?GH_TOKEN is required}"
 : "${GITHUB_OUTPUT:?GITHUB_OUTPUT is required}"
 : "${GITHUB_SERVER_URL:=https://github.com}"
 : "${GITHUB_RUN_ID:=local}"
@@ -44,6 +43,31 @@ trim() {
 jqr() {
   jq -r "$1" "$EVENT_PATH"
 }
+
+resolve_gh_token() {
+  local repo_root="$1"
+  if [ -n "${GH_TOKEN:-}" ]; then
+    export GH_TOKEN
+    return 0
+  fi
+  local header="" cred=""
+  header="$(git -C "$repo_root" config --local --get-all 'http.https://github.com/.extraheader' 2> /dev/null | head -1 || true)"
+  case "$header" in
+    AUTHORIZATION:\ basic\ *)
+      cred="$(printf '%s' "${header##* }" | base64 -d 2> /dev/null || true)"
+      case "$cred" in
+        *:*) GH_TOKEN="${cred#*:}" ;;
+      esac
+      ;;
+  esac
+  if [ -z "${GH_TOKEN:-}" ]; then
+    echo "error: no GitHub token: set GH_TOKEN or keep the checkout credentials persisted" >&2
+    exit 1
+  fi
+  export GH_TOKEN
+}
+
+resolve_gh_token "${GITHUB_WORKSPACE:-$(pwd)}"
 
 # --- resolve PR number and comment metadata -----------------------------------
 
@@ -139,9 +163,19 @@ role="$(gh api "repos/${REPOSITORY}/collaborators/${ACTOR}/permission" --jq .rol
 
 # --- inspect the PR -----------------------------------------------------------
 
-info="$(gh pr view "$PR" --repo "$REPOSITORY" \
-  --json state,isDraft,isCrossRepository,headRefOid,author \
-  --jq '[.state, (.isDraft|tostring), (.isCrossRepository|tostring), .headRefOid, .author.login] | @tsv')"
+info=""
+for attempt in 1 2 3; do
+  if info="$(gh pr view "$PR" --repo "$REPOSITORY" \
+    --json state,isDraft,isCrossRepository,headRefOid,author \
+    --jq '[.state, (.isDraft|tostring), (.isCrossRepository|tostring), .headRefOid, .author.login] | @tsv')"; then
+    break
+  fi
+  if [ "$attempt" -eq 3 ]; then
+    echo "error: could not read PR #${PR} after 3 attempts" >&2
+    exit 1
+  fi
+  sleep 2
+done
 IFS=$'\t' read -r pr_state pr_draft pr_fork pr_sha pr_author <<< "$info"
 
 case "$pr_state" in
@@ -162,7 +196,7 @@ fi
 # --- dedupe: a conclusion review for this exact head SHA already exists -------
 
 existing_url="$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR}/reviews" \
-  --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and .commit_id == \"${pr_sha}\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or (.state == \"COMMENTED\" and (.body | contains(\"## Validation\"))))) | .html_url" \
+  --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and .commit_id == \"${pr_sha}\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or (.state == \"COMMENTED\" and ((.body // \"\") | contains(\"## Validation\"))))) | .html_url" \
   | grep -v '^$' | tail -1 || true)"
 
 if [ -n "$existing_url" ]; then
@@ -184,7 +218,7 @@ ack_file="${RUNNER_TEMP:-/tmp}/pr-review-ack-${PR}.md"
 } > "$ack_file"
 
 ack_id="$(gh api --paginate "repos/${REPOSITORY}/issues/${PR}/comments" \
-  --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and (.body | contains(\"${ACK_MARKER}\"))) | .id" \
+  --jq ".[] | select(.user.login == \"${BOT_LOGIN}\" and ((.body // \"\") | contains(\"${ACK_MARKER}\"))) | .id" \
   | grep -v '^$' | tail -1 || true)"
 
 if [ -n "$ack_id" ]; then
