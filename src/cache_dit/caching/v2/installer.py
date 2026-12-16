@@ -2,7 +2,7 @@
 
 import functools
 import inspect
-from typing import Any
+from typing import Any, Optional
 
 import torch
 
@@ -18,6 +18,114 @@ from .coordinator import (
 )
 
 logger = init_logger(__name__)
+
+
+def _compiled_fullgraph(module: torch.nn.Module) -> bool:
+  """Whether the module was already compiled with `fullgraph=True`.
+
+  Both spellings leave a readable trace: `torch.compile(module)` returns an `OptimizedModule` whose
+  `dynamo_ctx` carries the flag, and `module.compile(...)` binds a call implementation whose
+  closure holds the same context. Reading it here is what turns a trace-time failure into a message
+  that names the cause.
+
+  :param module: Transformer to inspect, possibly an `OptimizedModule`.
+  :returns: Whether a full-graph compilation is in effect.
+  """
+
+  context = getattr(module, "dynamo_ctx", None)
+  if context is not None and getattr(context, "fullgraph", False):
+    return True
+
+  compiled_call = module.__dict__.get("_compiled_call_impl")
+  for cell in getattr(compiled_call, "__closure__", None) or ():
+    try:
+      contents = cell.cell_contents
+    except ValueError:
+      continue
+    if type(contents).__name__ == "OptimizeContext" and getattr(contents, "fullgraph", False):
+      return True
+  return False
+
+
+def _optimized_wrapper_of(module: torch.nn.Module) -> Optional[torch.nn.Module]:
+  """The `OptimizedModule` wrapping this module, when the module itself is one.
+
+  `torch.compile(module)` returns a new `OptimizedModule` and only marks the original with
+  `_is_torch_compile`; the `fullgraph` flag lives on the wrapper. A caller who stores the wrapper
+  back on the pipeline hands cache-dit the wrapper directly, which is what this reads -- scanning
+  `gc.get_referrers` instead would depend on when the collector last ran.
+
+  :param module: Module that may be an `OptimizedModule`.
+  :returns: The wrapper, or None.
+  """
+
+  if getattr(module, "_orig_mod", None) is None:
+    return None
+  return module if _compiled_fullgraph(module) else None
+
+
+def _fullgraph_wrapper_on(owner: Any, module: torch.nn.Module) -> Optional[torch.nn.Module]:
+  """A full-graph `OptimizedModule` an owner holds for this module, if any.
+
+  :param owner: Pipeline or module whose attributes may hold the compiled wrapper.
+  :param module: Module that may be wrapped by `torch.compile`.
+  :returns: The wrapper, or None.
+  """
+
+  if owner is None or not hasattr(owner, "__dict__"):
+    return None
+  for value in vars(owner).values():
+    if (isinstance(value, torch.nn.Module) and getattr(value, "_orig_mod", None) is module
+        and _compiled_fullgraph(value)):
+      return value
+  return None
+
+
+def _reject_fullgraph_compilation(transformer: torch.nn.Module, owner: Any = None) -> None:
+  """Refuse a transformer that was compiled with `fullgraph=True` before the cache was enabled.
+
+  v2 schedules every block from Python, which a full graph can not represent. The failure surfaces
+  only when the graph is traced, as `Unsupported: Skip calling torch.compiler.disable()d function`
+  -- after the dispatchers were already installed, and naming neither v2 nor the compile flag. A
+  compile marker placed on the module before the first forward is caught at install time; compiling
+  after the cache is already installed can only be reported by Dynamo while tracing.
+
+  :param transformer: Transformer the cache is about to instrument.
+  :param owner: Pipeline that may hold the compiled wrapper instead of the module.
+  :raises ValueError: When the transformer is already compiled with `fullgraph=True`.
+  """
+
+  compiled = (_compiled_fullgraph(transformer) or _optimized_wrapper_of(transformer) is not None
+              or _fullgraph_wrapper_on(owner, transformer) is not None)
+  if not compiled:
+    return
+  raise ValueError(
+    f"{transformer.__class__.__name__} is already compiled with fullgraph=True, which cache v2 "
+    "can not support: every block is dispatched from Python, so the schedule needs a graph break. "
+    "Use regional compile (`--compile-config 'transformer'`), whole-module `fullgraph=False`, or "
+    "mode=v1.")
+
+
+def _reject_unexpected_v1_patch(transformer: torch.nn.Module, *, after_assembly: bool) -> None:
+  """Refuse a transformer rewritten by a v1 lowering pass outside a parallel plan.
+
+  Parallel planners apply their model's legacy PatchFunctor themselves and mark the transformer
+  parallelized, so those rewrites are expected under v2. A transformer a v1 lowering pass rewrote
+  without parallelism was shaped for the collapsed stack wrapper and must not silently enter v2.
+
+  :param transformer: Transformer the cache is about to instrument or install on.
+  :param after_assembly: Whether this runs at install time rather than at cache assembly.
+  :raises ValueError: When the transformer carries an unexpected v1 rewrite marker.
+  """
+
+  if not getattr(transformer, "_is_patched", False):
+    return
+  if (getattr(transformer, "_is_parallelized", False)
+      or getattr(transformer, "_parallelism_config", None) is not None):
+    return
+  stage = "was applied after cache assembly" if after_assembly else "has already rewritten this module"
+  raise ValueError(f"cache v2 requires the stock transformer contract; a PatchFunctor {stage}. "
+                   "Use a fresh model or mode=v1.")
 
 
 class BlockDispatchInstaller:
@@ -36,9 +144,8 @@ class BlockDispatchInstaller:
     self._positional_names: list[str] = []
 
     transformer = self.transformer
-    if getattr(transformer, "_is_patched", False):
-      raise ValueError("cache v2 requires the stock transformer contract; a PatchFunctor has "
-                       "already rewritten this module. Use a fresh model or mode=v1.")
+    _reject_unexpected_v1_patch(transformer, after_assembly=False)
+    _reject_fullgraph_compilation(transformer, block_adapter.pipe)
     validate_surface_compatibility(block_adapter.v2_contract)
     validate_normalization_record(transformer, block_adapter.v2_contract)
     names = block_adapter.unique_blocks_name[transformer_index]
@@ -121,9 +228,8 @@ class BlockDispatchInstaller:
     if self.released:
       raise RuntimeError("A released cache v2 installer cannot be installed again.")
     try:
-      if getattr(self.transformer, "_is_patched", False):
-        raise ValueError("cache v2 requires the stock transformer contract; a PatchFunctor was "
-                         "applied after cache assembly. Use a fresh model or mode=v1.")
+      _reject_unexpected_v1_patch(self.transformer, after_assembly=True)
+      _reject_fullgraph_compilation(self.transformer, self.block_adapter.pipe)
       validate_surface_compatibility(self.block_adapter.v2_contract)
       validate_normalization_record(self.transformer, self.block_adapter.v2_contract)
       self._capture_forward_signature()

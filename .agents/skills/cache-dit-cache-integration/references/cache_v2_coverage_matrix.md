@@ -46,30 +46,44 @@
 
 | 能力 | 当前状态 | 证据 / 备注 |
 |---|---|---|
-| 单卡 v2 eager / compile（stock FLUX.1-dev、stock Qwen-Image-2.1） | ✅ verified | `tests/api/test_cache_v2.py`（170 passed，含 18 compile 相关；`CUDA_VISIBLE_DEVICES=""` 下 compile 子集 18 passed）；E2E 见 `.tmp/v2_compile_accept/summary.md`；FLUX v2+compile 8.80s vs eager 9.85s，Qwen21 5.73s vs 6.38s |
+| 单卡 v2 eager / compile（stock FLUX.1-dev、stock Qwen-Image-2.1） | ✅ verified | `tests/api/test_cache_v2.py`（170 passed，含 18 compile 相关；`CUDA_VISIBLE_DEVICES=""` 下 compile 子集 18 passed）；E2E 见 `.tmp/v2_guards/flux_v2*.log` / `.tmp/v2_guards/qwen21_v2*.log`：FLUX v2 eager 9.72s / fp8+compile 4.18s，Qwen21 v2 6.34s / fp8+compile 3.47s |
 | 单卡 v2 生命周期 / 模式继承 / 多 stack / CP residual hook CPU 单测 | ✅ verified | `tests/api/test_cache_v2.py`（tiny CPU 模型，非真机权重） |
 | 18 个 v1 functor 族 × v2 stock contract | ⚠️ partial | CPU tiny real diffusers 类：`test_cache_v2_{basic,kv,state,stream}_functors.py`；无真机权重 E2E |
 | Qwen-Image-2.1 normalized-v2 `cp_ulysses` 2-rank parity | ✅ verified（tiny） | `tests/parallelism/test_qwenimage21_cp_normalized_tiny.py`：2 GPU，with/without KV cache 与 mask，`cached_steps>0` 命中档，KV head sharding 断言；需补真机权重 E2E |
-| CP 真机 E2E（Ulysses2 × v2 × eager/compile） | ✅ verified（2 rank） | `.tmp/v2_ulysses2_accept/summary.md`（2026-12-15，GPU 6/7）：FLUX.1-dev `flux` 1024²×28 eager 5.78s / compile 5.12s vs 单卡 eager 9.85s / compile 8.80s（compile 1.72x，PSNR compile 32.39dB / eager 28.45dB）；Qwen-Image-2.1 `qwen_image_21` + `CACHE_DIT_NORMALIZED_V2=1` 1024²×40 eager 4.04s / compile 3.56s vs 单卡 6.38s / 5.73s（compile 1.61x，eager 与 compile 分别与单卡逐字节一致）；stats 与单卡一致（7980/4620/140/60/0 与 6400/2370/200/130/10），`cached_steps>0`、无 `recompile_limit`；目检正常 |
-| CP 其他缺口（CP4 / ring / 其他模型 / 契约） | ❓ untested | 仅 2 rank Ulysses2；CP4/ring 未测；多 rank 日志只落一份，未独立采集每 rank stats（FLUX stock CP 无 per-rank 守门）；多数 stock surface 未声明 `allowed_parallel_axes`，`validate_parallel()` 默认放行不等于已支持；仅 Qwen21 normalized `qwen_image21.cp` 允许 `cp_ulysses` |
-| TP | ❓ untested | v2 无 TP 专用测试；`_parallel_axes()` 能识别 `tp`，stock surface 仅在 `reject_parallel=True` 时拒绝 |
-| USP（ulysses + ring 混合） | ❓ untested | `ParallelismConfig.usp_enabled()` 需 `ulysses>1` 且 `ring>1`，world ≥ 4；v2 normalized surface 尚无 ring/USP 轴 |
-| CP+TP（hybrid） | ❓ untested | `hybrid_enabled()` 需 world ≥ 4（含 USP 时 ≥8）；normalized surface 当前仅允许 `cp_ulysses`，Qwen21 normalized v2 会拒 TP |
-| 量化（TorchAO / cache-dit native / SVDQuant / MXFP4） | ❓ untested | v1/默认路径有量化/offload 套件；v2 无量化 E2E；`enable_cache` 在 CLI 中先于量化 |
-| Layerwise offload（含各 offload 变体） | ⚠️ partial | 仅有 CPU 单测 `test_v2_old_forward_wrapper_is_owned_and_restored` 验证 `_old_forward` 包装所有权；无真机 GPU E2E |
+| CP 真机 E2E（Ulysses2 × v2 × eager/compile） | ✅ verified（2 rank） | `.tmp/v2_guards/qwen21_v2_cp2*.log` / `.tmp/v2_guards/flux_v2_cp2*.log`（2026-12-16 无 env，GPU 6/7）：FLUX.1-dev `flux` 1024²×28 CP2+compile 5.27s vs 单卡 eager 9.72s（PSNR/SSIM 见 `CACHE_API_V2.md`）；Qwen-Image-2.1 `qwen_image_21` 1024²×40 CP2 4.14s / CP2+compile 3.66s vs 单卡 6.34s；stats 与单卡一致（7980/4620/140/60/0 与 6400/2370/200/130/10），`cached_steps>0`、无 `recompile_limit`；目检正常 |
+| FLUX.1-dev CP4 / Ring-only / USP 真机 E2E（无 env） | ✅ verified（2026-12-16） | `.tmp/v2_parallel_extend/`：CP4（`ulysses=4`）eager 3.54s / compile 3.18s；ring=4 eager 4.31s / compile 4.07s；ring=2 eager 5.46s / compile 4.99s；USP（`ulysses=2,ring=2`）eager 3.56s / compile 3.36s。stats 全为 `7980/4620/140/60/0`，每个 rank 一致（`CACHE_DIT_FORCE_ONLY_RANK0_LOGGING=0` 采集）；PSNR/SSIM 见 `CACHE_API_V2.md`，目检正常；默认 native attention 后端 |
+| 其他模型 CP4/ring/USP 与归一化 surface 的 ring | ❓ untested | stock surface 无 `allowed_parallel_axes`（`validate_parallel()` 只校验 normalized surface 声明的轴）；Qwen-Image 2.1 normalized `qwen_image21.cp` 仅允许 `cp_ulysses` 与 `tp`，不支持 ring/USP |
+| TP | ✅ verified（2 rank，2026-12-16） | FLUX.1-dev TP2 5.85s / TP2+compile 5.16s；Qwen-Image-2.1 TP2 4.73s / TP2+compile 4.27s，stats `6400/2370/200/130/10` 与单卡一致，PSNR 30.94 / 30.92 dB。`V2Contract.reject_parallel` 已整体移除，TP 不再被契约拒绝；离线 CPU 守门见 `test_v2_accepts_a_parallelized_transformer` |
+| USP（ulysses + ring 混合） | ✅ verified（4 rank，2026-12-16） | FLUX.1-dev `ulysses=2,ring=2` 1024²×28 eager 3.56s / compile 3.36s，每 rank stats `7980/4620/140/60/0` 一致；其他模型与 Qwen21（不支持 ring）未测 |
+| CP+TP（hybrid） | ✅ verified（4 rank，2026-12-16） | Qwen-Image-2.1 `ulysses=2,tp=2`：eager 3.02s / compile 2.73s，stats `6400/2370/200/130/10` 与单卡一致，PSNR 30.94 / 30.92 dB（混合臂 SSIM 0.94158 / 0.94163，base 0.94152）。`NormalizedModelContract.allowed_parallel_axes` 现为 `{"cp_ulysses","tp"}`，`cp_ulysses` 才要求 pass |
+| auto adapter × `float8_per_row` × {CP2, TP2, CP2+TP2} × {eager, compile}（FLUX/Qwen21） | ✅ verified（2026-12-16） | `.tmp/v2_auto_parallel/`：FLUX auto+fp8 CP2 5.31 / 3.32s、TP2 5.85 / 3.28s、CP2+TP2 3.66 / 2.37s（两 context：`transformer_blocks` 2660/1580/140/60/0 + `single_transformer_blocks` 5320/3100/140/60/0）；Qwen21 3.62 / 2.53s、4.64 / 2.94s、2.72 / 2.51s（stats `6400/2370/200/130/10`）；每 rank 一致，PSNR/SSIM 见 `CACHE_API_V2.md`，目检正常。FLUX auto 需 `stacks_policy=all`（默认 longest 只缓存 single stack，残差 >0.12 零命中）；Qwen21 延迟 auto 现于并行前应用注册归一化 recipe，落 `qwen_image21.cp` surface（CPU 守门 `test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surface`）；2 GPU 复测 CP2+fp8 eager 3.60s、stats 同旧值，输出图与旧运行逐字节一致（`.tmp/v2_auto_parallel/qwen21_auto_fp8_cp2_eager_review.png`） |
+| 量化（TorchAO / cache-dit native / SVDQuant / MXFP4） | ⚠️ partial | TorchAO `float8_per_row` × v2 × {eager, compile} 已真机（2026-12-16，FLUX/Qwen21，见 §2）；SVDQ / native FP8/FP4 / MXFP4 / INT8/INT4 未验证；`enable_cache` 在 CLI 中先于量化 |
+| Layerwise offload（含各 offload 变体） | ⚠️ partial | generic `layerwise` × v2 × {eager, +compile} × {async, sync} 已真机（2026-12-16，FLUX，见 §2）；其余 offload 变体未验证 |
 | 更多模型 E2E | ⚠️ partial | 仅 stock FLUX / Qwen-Image-2.1 有真机 v2 E2E；16 个 adapter 文件显式声明 v2 contract，其余约 37 个 adapter 文件依赖 default contract 未收到真机验证 |
-| 已知 v2 拒绝/限制 | ⛔ / ⚠️ | `fullgraph=True`、CUDA Graph、SoftCache、fused Qwen-Image-2.1、custom parallel planner 模型（`reject_parallel=True`）明确拒绝；forced-only 模型零命中（HiDream / Bria-Fibo / WanVACE 等）；异构 per-block tensor shape 可能触发 Dynamo 重编译上限退回 eager |
+| 已知 v2 拒绝/限制 | ⛔ / ⚠️ | `fullgraph=True`、CUDA Graph、SoftCache、fused Qwen-Image 2.1 明确拒绝；`reject_parallel` 已从 `V2Contract` 与全部 adapter 移除（2026-12-16）；forced-only 模型零命中（HiDream / Bria-Fibo / WanVACE 等）；异构 per-block tensor shape 可能触发 Dynamo 重编译上限退回 eager |
 
 ### 1.1 并行契约现状（实现前必须先查这里）
 
 - `BlockCoordinator.validate_parallel()` / `NormalizedModelContract`：`allowed_parallel_axes` 默认空集；
-  只有 Qwen-Image-2.1 normalized surface 允许 `cp_ulysses`，并强制 `QWEN_IMAGE21_CP_PASS`。
-- `V2Contract.reject_parallel=True` 的模型：Wan-Animate-2、MotifVideo、Qwen-Image-2.1 stock surface、
-  Z-Image-ControlNet（custom parallel planner 不接受 v2）。
-- **stock surface（`normalized_surface` 为空）当前只在 `reject_parallel=True` 时拒绝并行**，其余模型
-  即使装了 CP/TP 也能通过 validation —— 这是覆盖缺口高发区，不能当作“已支持”。
+  Qwen-Image-2.1 normalized surface 允许 `{"cp_ulysses","tp"}`，`cp_ulysses` 强制 `QWEN_IMAGE21_CP_PASS`，
+  `tp` 无 pass 要求。
+- `V2Contract.reject_parallel` / `rejected_parallel_axes` 已彻底移除（2026-12-16）：v2 wraps the block
+  callable a planner leaves in place，CP/TP/混合并行都能在 per-block dispatch 上跑。`_is_patched` 拒绝恢复
+  并收窄为「非并行 planner 改写」：并行 planner 安装的 PatchFunctor（`_is_parallelized` /
+  `_parallelism_config` 在场）放行，v1 lowering 后未并行的模型在 assemble/install 两处拒绝；
+  `check_v2_reject_parallel` / `_check_rejected_parallel_axes` 同删。
+- `CACHE_DIT_NORMALIZED_V2` env 已删除。`enable_cache` 通过 `parallel_request` contextvar 发布本次请求的
+  并行轴（`axes_of(parallelism_config)`），Qwen21 adapter 在 `requested_parallel_axes()` 非空时自动选
+  `qwen_image21.cp` normalized surface。`AutoBlockAdapter` 记录构造/`enable_cache` 时的 axes，延迟探针在
+  `_inherit_registry_contract` 恢复发布；`enable_cache` 在并行 planner 之前预应用注册归一化 recipe，
+  因此 `auto=True` 与注册 adapter 两条入口落同一 normalized surface（不退回 legacy PatchFunctor）。
 - `_parallel_axes()` 识别 `cp_ulysses`、`cp_ring`、`tp`；`unknown` 表示 `_is_parallelized()` 但没有
-  可识别的 config，必须显式拒绝或补齐契约。
+  可识别的 config，stock surface 上报一次 warning。
+- `auto=True` 在 v2 下继承 registry contract 时，对观测到的 `Forward_H_only` stack 不把
+  `encoder_name` 缺席当成冲突（Qwen-Image 2.1 的 block 只吃 `hidden_states`，默认 `V2Contract`
+  仍写 `encoder_name="encoder_hidden_states"`）；双流栈上 `encoder_name=None` 按冲突拒绝。
+  Qwen21 auto+CP/TP/CP+TP 实测可跑（`.tmp/v2_auto_parallel/`，延迟 auto 已改为并行前归一化，
+  落 `qwen_image21.cp` surface）。FLUX auto 需 `stacks_policy=all`。
 - `get_fn_residual()` 复用 v1 CP split hook 语义；`similarity(parallelized=True)` 走
   `all_reduce(AVG)` 归约 `mean_diff/mean_t1`。尚无“rank 判决分叉时全算”的专门处理；matrix 必须用
   多 rank 同 seed 测试证明一致性，或补同步护栏。
@@ -83,13 +97,13 @@
 | Lane | L0 CPU / tiny | L1 单卡真机 E2E | L2 多卡 / 组合真机 | 当前缺口 | 优先级 |
 |---|---|---|---|---|---|
 | Baseline 单卡 v2（eager + compile） | ✅ | ✅ FLUX / Qwen21 | — | 更多模型（见 §7） | P0 已起步 |
-| CP（Ulysses / Ring） | ✅ Qwen21 normalized `cp_ulysses` tiny | — | ⚠️ Ulysses2×v2×eager/compile 真机（FLUX stock / Qwen21 normalized）；❓ CP4 / ring | CP4、ring、per-rank stats 守门、其他模型契约 | P1 |
-| TP | ❓ | ❓ | ❓ TP2/TP4 真机；tp_overlap / local shards | 全套 | P1 |
-| USP（Ulysses + Ring） | ❓ | — | ❓ 4-rank（ulysses=2,ring=2） | 契约/axis/pass 均缺 | P2 |
-| CP+TP（hybrid） | ❓ | — | ❓ 4-rank（ulysses=2,tp=2） | normalized surface 未允许 tp；决策/通信/compile 组合 | P2 |
-| 量化 | ❓ | ❓ | ❓ 量化×并行/offload/compile | TorchAO FP8 先做，SVDQ 次之，其余长尾 | P1（FP8）/ P2（其余） |
-| Layerwise offload | ⚠️ `_old_forward` 所有权单测 | ❓ | ❓ 各 offload 变体 × compile | 真机 E2E、skip 时权重搬运、各类 offload | P1（generic layerwise）/ P2（其余） |
-| 更多模型 E2E | ⚠️ 18 functor 族 tiny | ⚠️ 仅 2 模型 | ❓ 多模型 × 并行/量化/offload | 模型分波次 + 缺 contract 的 37 个 adapter 审计 + forced-only 策略 | P1 / P2 |
+| CP（Ulysses / Ring） | ✅ Qwen21 normalized `cp_ulysses` tiny | — | ✅ FLUX stock U2/U4/Ring2/Ring4/USP2×2 × v2 × {eager, compile} 真机（2026-12-16）；Qwen21 normalized CP2 4.14s / +compile 3.66s | 其他模型契约、Qwen21 ring（不支持） | P1 |
+| TP | ❓ | ❓ | ✅ TP2×v2 真机（2026-12-16，FLUX 5.85s / +compile 5.16s，Qwen21 4.73s / +compile 4.27s；`reject_parallel` 已整体移除）；❓ TP4 / tp_overlap / local shards | TP4、tp_overlap、local_weight_shards | P1 |
+| USP（Ulysses + Ring） | ❓ | — | ✅ 4-rank（ulysses=2,ring=2）FLUX eager 3.56s / compile 3.36s，stats `7980/4620/140/60/0` 每 rank 一致；❓ 其他模型 | 其他模型，Qwen21 ring 不支持 | P2 |
+| CP+TP（hybrid） | ❓ | — | ✅ 4-rank（ulysses=2,tp=2）Qwen21 eager 3.02s / compile 2.73s，stats 与单卡一致；❓ 其他模型 | 其他模型、CP+TP+量化 | P2 |
+| 量化 | ❓ | ✅ TorchAO `float8_per_row` × v2 × {eager, compile}（2026-12-16，FLUX 7.99s / 4.18s，Qwen21 5.78s / 3.47s，stats 与未量化一致） | ❓ 量化×并行/offload | SVDQ、native FP8/FP4、MXFP4、INT8/INT4 | P2 |
+| Layerwise offload | ⚠️ `_old_forward` 所有权单测 | ✅ generic `layerwise` × v2 × {eager, +compile} × {async, sync}（2026-12-16，FLUX 11.61s/22.54GB vs 17.37s/2.68GB，stats 一致） | ❓ offload × 并行 / 其余变体 | `cpu_offload`/`sequential`/`adaln_*`/`device_map`/`svdq`、skip 时 prefetch 白搬运的埋点量化 | P2 |
+| 更多模型 E2E | ⚠️ 18 functor 族 tiny | ⚠️ 仅 2 模型 | ❓ 多模型 × 并行/量化/offload | 模型分波次 + default-contract adapter 审计（`tools/v2_adapter_audit.py`：81 前缀中 20 个显式、61 个默认）+ forced-only 策略 | P1 / P2 |
 
 ## 3. 并行 Lane 详细规划
 
@@ -97,30 +111,40 @@
 
 **已有**：
 - `tests/parallelism/test_qwenimage21_cp_normalized_tiny.py`（2-rank, tiny QwenImage21）：normalized-v2
-  `CACHE_DIT_NORMALIZED_V2=1` + `ParallelismConfig(ulysses_size=2)`，覆盖 `use_kv_cache`/`use_mask`
+  由 `enable_cache(transformer, parallelism_config=ParallelismConfig(ulysses_size=2))` 自动发布轴并选出
+  `qwen_image21.cp` normalized surface（不再需要 env），覆盖 `use_kv_cache`/`use_mask`
   组合、`cached_steps>0` 命中档、每层 KV head 分片与单 rank 参考对比、disable 后清 instrumentation。
   注意其中 4 个 `expect_hits=False` 用例配置是 `max_warmup_steps=0/max_cached_steps=0`，最后一组才是命中档。
 - `get_fn_residual()` / `cp_residual.py` 与 v1 共用 CP 残差切分 hook 语义。
 - **2026-12-15 真机 E2E（Ulysses2 × v2 × eager/compile，默认 inductor，GPU 6/7）**：FLUX.1-dev（stock `flux`）
   1024²×28 eager 5.78s / compile 5.12s vs 单卡 eager 9.85s / compile 8.80s（compile 1.72x，PSNR compile
-  32.39dB / eager 28.45dB，compile vs eager 29.86dB）；Qwen-Image-2.1（stock `qwen_image_21` +
-  `CACHE_DIT_NORMALIZED_V2=1`）1024²×40 eager 4.04s / compile 3.56s vs 单卡 6.38s / 5.73s（compile 1.61x，
-  eager 与 compile 分别与单卡逐字节一致，compile vs eager 43.98dB）。两模型 `Cache V2 Stats` 与单卡完全一致
-  （FLUX 7980/4620/140/60/0；Qwen21 6400/2370/200/130/10），日志/图见 `.tmp/v2_ulysses2_accept/`
-  （`summary.md`）。缺：CP4、ring、每 rank stats 独立采集、whole-module compile 臂。
+  32.39dB / eager 28.45dB，compile vs eager 29.86dB）；Qwen-Image-2.1（`qwen_image_21`，当时用
+  `CACHE_DIT_NORMALIZED_V2=1` 启用 normalized surface，该 env 已于 2026-12-16 删除）1024²×40 eager 4.04s /
+  compile 3.56s vs 单卡 6.38s / 5.73s（compile 1.61x，eager 与 compile 分别与单卡逐字节一致，compile vs
+  eager 43.98dB）。2026-12-16 无 env 复测：Qwen21 CP2 4.14s / CP2+compile 3.66s（`parallel_request`
+  contextvar 自动发布轴），FLUX CP2 compile 5.27s。两模型 `Cache V2 Stats` 与单卡完全一致
+  （FLUX 7980/4620/140/60/0；Qwen21 6400/2370/200/130/10），日志/图见 `.tmp/v2_guards/`
+  （`qwen21_v2_cp2*.log`、`flux_v2_cp2*.log`）。
+- **2026-12-16 4-rank 真机 E2E（FLUX.1-dev，无 env，1024²×28，seed=0，GPU 0-3，默认 inductor）**：
+  - CP4（`ulysses=4`）：eager 3.54s / compile 3.18s；PSNR 28.66 / 30.89 dB，SSIM 0.96048 / 0.96473。
+  - Ring-only：`ring=4` eager 4.31s / compile 4.07s（PSNR 27.62 / 28.44 dB，SSIM 0.95913 / 0.96534）；
+    `ring=2`（2 GPU）eager 5.46s / compile 4.99s（PSNR 28.68 / 27.92 dB，SSIM 0.96569 / 0.95673）。
+  - 以上每臂 stats 均为 `7980/4620/140/60/0`，每个 rank 相同（`CACHE_DIT_FORCE_ONLY_RANK0_LOGGING=0`
+    采集），无 `recompile_limit`，目检正常；日志/图见 `.tmp/v2_parallel_extend/`（默认 native 后端）。
+  - Qwen-Image 2.1 的 normalized surface 只允许 `cp_ulysses`/`tp`，**不支持 ring/USP**。
 
 **需要做（支持 + 测试）**：
-- 真机 E2E（先 Qwen-Image-2.1 normalized-v2 CP2，再 FLUX.1-dev CP2，再 4 卡 CP4）：
-  - eager 与 compile（regional/whole）各一臂；与单卡参考比较输出、`cached_steps>0`、
-    `compute<dispatch`、每 rank stats 相同、无死锁；`mc=0` 逐比特/容差回归。
-    （2026-12-15：Qwen21/FLUX CP2 eager + compile 臂已完成，见上；whole、CP4、per-rank stats 待补。）
-  - Qwen-Image-2.1 CP 需要 `CACHE_DIT_NORMALIZED_V2=1`（必须在进程/import 前设置）；单卡 stock v2 不需要
-    normalized pass。Fused Qwen-Image-2.1 在 v2 下仍拒绝（见 §7）。
-- Ring CP（`cp_ring`）：当前没有任何 v2 normalized surface 允许 `cp_ring`；必须先决定“支持 ring”还是
-  “v2 明确拒绝 ring（报清晰错并回退 v1）”，再写测试。
-- 契约与护栏：补齐 `allowed_parallel_axes` / `required_passes_by_axis` 或显式 `reject_parallel`；禁止
-  stock surface 静默放行未验证 CP；检查 `unknown` axis 拒绝；补 rank 判决分叉测试（同 seed 不同
-  skew / 条件跳过场景）。
+- 真机 E2E：FLUX/Qwen21 的 CP2、FLUX CP4/ring/USP 已完成；缺 whole-module compile 臂、
+  Qwen21 CP4（其 ring 不支持）、其他模型 CP/ring/USP。
+- Ring CP（`cp_ring`）：FLUX stock surface 的 ring=2/ring=4 + v2 已真机验证；Qwen-Image 2.1 不支持 ring
+  （normalized 契约未声明 `cp_ring`）；其他模型若需 ring 需补 planner/测试或明确声明不支持。
+- Qwen-Image-2.1 CP 由 `enable_cache(..., parallelism_config=...)` 通过 `parallel_request`
+  contextvar 自动发布请求的轴并选出 normalized surface（无需 env）；先构造 adapter 再 enable 的
+  stock surface 路径走 legacy functor，也能安装并命中。Fused Qwen-Image-2.1 在 v2 下仍拒绝（见 §7）。
+- 契约与护栏：为 normalized surface 补齐 `allowed_parallel_axes` / `required_passes_by_axis`
+  （`required_passes_by_axis` 的 key 必须 ⊆ `allowed_parallel_axes`；未列出的轴不需要 pass，
+  `reject_parallel` 已移除）；stock surface 的并行轴仅告警一次（`unknown` 轴 warning 不拒绝，
+  见 `coordinator.py:203-216`）；补 rank 判决分叉测试（同 seed 不同 skew / 条件跳过场景）。
 - 跳过 block 时的通信/簿记：验证被跳过 block 的 CP per-block 通信不执行且不影响下一 block 输入布局；
   CP residual split 在 Fn 边界正确切分；多 stack / 多 context 各自独立。
 - 与量化通信耦合（可选 P2）：`--quant-communicate-config`（需 Ulysses>1）、`ulysses_anything`、
@@ -128,10 +152,14 @@
 
 ### 3.2 TP（Tensor Parallel）
 
+**已有**：2026-12-16 真机 TP2 验收：FLUX.1-dev 5.85s / +compile 5.16s；Qwen-Image-2.1 4.73s / +compile
+4.27s，stats `6400/2370/200/130/10` 与单卡一致，PSNR 30.94 / 30.92 dB。`enable_cache` 自动发布 `tp` 轴，
+Qwen21 normalized surface 允许 `{"cp_ulysses","tp"}` 且只有 `cp_ulysses` 要求 pass。
+
 **需要做**：
-- 在 stock FLUX.1-dev 与 Qwen-Image-2.1（先 stock，不启用 `CACHE_DIT_NORMALIZED_V2`）上跑 TP2 / TP4：
-  `--parallel-config 'tp=2'`（或 `tp=4`）+ `mode=v2`，eager 与 compile 各一臂；单卡 vs TP PSNR/相对误差；
-  `cached_steps>0`、`compute<dispatch`；每个 rank 的 stats 一致。
+- 在 stock FLUX.1-dev 与 Qwen-Image-2.1 上跑 TP2 / TP4（`enable_cache(..., parallelism_config=...)`
+  自动发布轴，无需 env）：`--parallel-config 'tp=2'`（或 `tp=4`）+ `mode=v2`，eager 与 compile 各一臂；
+  单卡 vs TP PSNR/相对误差；`cached_steps>0`、`compute<dispatch`；每个 rank 的 stats 一致。
 - 关注 cache 跳过 block 时 TP 通信是否被正确跳过，以及 block 边界 hidden 张量布局（TP 分片/复制）
   与缓存残差 buffer 的匹配；验证 `enable_cache` 与 TP mesh 初始化顺序、多 stack/多 transformer。
 - `tp_overlap`（SM120 TP2/TP4 Green Context）、`local_weight_shards`（Ray/HSDP 分片）与 v2 的组合：
@@ -145,25 +173,28 @@
 
 - 定义：`ParallelismConfig.usp_enabled()` = `ulysses_size > 1` 且 `ring_size > 1`
   （`src/cache_dit/distributed/context_parallel/usp.py` 的 `USPAttention`，world ≥ 4）。
-- 现状：**❓ 无任何 v2 测试**；现有 `tests/parallelism/test_templated_usp.py` 等是 attention/planner
-  级别，不是 v2 caching；`qwen_image21.cp` normalized surface 只允许 `cp_ulysses`，未声明 ring/USP。
+- 现状：**✅ FLUX.1-dev 4-rank 真机已验证（2026-12-16）**：`ulysses=2,ring=2`、1024²×28、seed=0、
+  `mode=v2`，eager 3.56s / compile 3.36s，stats `7980/4620/140/60/0` 每个 rank 一致，PSNR
+  28.53 / 29.02 dB、SSIM 0.96594 / 0.95923，目检正常；日志/图见 `.tmp/v2_parallel_extend/`。
+  `qwen_image21.cp` normalized surface 允许 `cp_ulysses` 与 `tp`，未声明 ring/USP（Qwen21 不支持）。
+  现有 `tests/parallelism/test_templated_usp.py` 等仍只是 attention/planner 级别测试。
 - 需要做：
-  - 先选一个模型做 4-rank（`ulysses=2,ring=2`）支持实验（优先 Qwen-Image-2.1 normalized-v2 或
-    FLUX.1-dev stock），补所需 normalization/CP pass 或明确判定 v2 暂不支持 USP（拒绝并文档化）。
-  - 测试：4-rank 输出 vs 单卡参考；命中档 `cached_steps>0`；KV/prefix cache（若模型有）按 USP
+  - 其他模型 4-rank（`ulysses=2,ring=2`）实验；若需要 normalized surface，补 `cp_ulysses`+`cp_ring`
+    axis 与 required passes，或明确判定仅 stock surface 支持。
+  - 其他模型测试：4-rank 输出 vs 单卡参考；命中档 `cached_steps>0`；KV/prefix cache（若模型有）按 USP
     head/sequence 分片正确；skip/compute 交替时 ring/all2all 通信不悬挂；eager + compile。
-  - 若支持，扩展 `NormalizedModelContract` 的 axis（`cp_ulysses`+`cp_ring`）与 required passes，
-    并覆盖 `CACHE_DIT_NORMALIZED_V2=1` 多 rank 入口；否则在 `validate_parallel()` 里直接拒绝并给 v1 提示。
 
 ### 3.4 CP+TP（Hybrid CP/TP）
 
 - 定义：`ParallelismConfig.hybrid_enabled()` = CP（ulysses 或 ring）且 TP；world ≥ 4（含 USP 时 ≥8）；
   3D mesh 布局 `[ring, ulysses, tp]`（`distributed/config.py:298-305`）。
-- 现状：**❓ 无 v2 测试**；Qwen21 normalized-v2 的 `allowed_parallel_axes={"cp_ulysses"}` 会拒绝 TP；
-  其余 stock surface 的 CP/TP 同时开启未验证。
+- 现状：2026-12-16 真机 4-rank 验收 Qwen-Image-2.1 `ulysses=2,tp=2`：eager 3.02s / compile 2.73s，
+  stats `6400/2370/200/130/10` 与单卡一致，PSNR 30.94 / 30.92 dB（混合臂 SSIM 0.94158 / 0.94163，
+  base 0.94152）；`qwen_image21.cp` 的 `allowed_parallel_axes={"cp_ulysses","tp"}`，仅 `cp_ulysses`
+  要求 pass。其余 stock surface 的 CP/TP 同时开启尚未真机验证。
 - 需要做：
-  - 4-rank 基线组合：`ulysses=2,tp=2`（先 FLUX.1-dev stock，再 Qwen-Image-2.1 需要的 normalized surface
-    扩展 `allowed_parallel_axes` 加 `tp` + required passes 或判定仅 v1）。
+  - 其他模型 4-rank 基线组合：`ulysses=2,tp=2`（FLUX.1-dev stock，及其他需要的 normalized surface
+    扩展 `allowed_parallel_axes` + required passes 或判定仅 v1）。
   - 测试：输出 vs 单卡 / CP-only / TP-only 参考；`cached_steps>0` + `compute<dispatch` 每 rank 一致；
     决策 all_reduce 在 hybrid mesh 上的 group 语义（避免跨 TP 重复/漏归约导致 rank 分叉）；skip block
     通信簿记；eager + compile；与文字/VAE 组件并行（`text=true,vae=true`）不改变 transformer 契约。
@@ -247,8 +278,8 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
 - Flux / Chroma ControlNet（control samples 强制全算；无 samples 时可缓存）；
 - Cosmos3-Omni（`gen_seq`/`und_seq` 双流）、LTX-2 / Echo（`audio_hidden_states` 第二缓存流、
   STG/auxiliary 全算）、Bria-Fibo / Bria-Fibo-2（forced-only / per-layer bundle）、MotifVideo（本地切片
-  多 stack，并行拒绝）、Z-Image-ControlNet、Qwen-Image-ControlNet、WanVACE / Wan-Animate-2
-  （extract/cached KV、条件层跳过、并行拒绝）、GLM-Image（KV read/write/refresh）、SANA-WM
+  多 stack，并行未真机验证）、Z-Image-ControlNet、Qwen-Image-ControlNet、WanVACE / Wan-Animate-2
+  （extract/cached KV、条件层跳过、并行未真机验证）、GLM-Image（KV read/write/refresh）、SANA-WM
   stage1/refiner（滑窗 KV、capture 全算）、Ernie-Image（`x` hidden-only）、HunyuanDiT。
 - 每个都要验证 forced/auxiliary 语义：可缓存 pass 必须真命中；forced-only pass 必须
   `compute==dispatch` 且零命中且输出正确；KV 类模型验证 per-layer KV 写入完整、pass 边界 refresh；
@@ -261,7 +292,7 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
   MOVA、MAGI-2、NucleusMoE、LongCat 系列、Ming-Image、MOSS-Image、Kandinsky 6.0、Ideogram 4、
   Stable Audio 3、SANA-Video 系列等，按仓库实际注册表逐一盘点）。
 - 对每个模型补一条“v2 支持结论”（支持 / 需 Normalize Pass / 仅 v1 / 拒绝原因），并检查
-  `v2_unsupported_reason`、`reject_parallel`、`force_compute_all`、KV mode、geometry inputs、
+  `v2_unsupported_reason`、`force_compute_all`、KV mode、geometry inputs、
   output template、readonly streams 等声明是否完整。
 
 ### 6.2 未显式声明 v2 contract 的 adapter 审计
@@ -269,7 +300,7 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
 当前 `model_adapters/` 有 53 个文件，其中 16 个含显式 `v2_contract` / `v2_normalization` /
 `v2_unsupported_reason` 声明（bria、chroma、cosmos、dit、echo、ernie_image、flux、glm_image、hidream、
 hunyuan、ltx、motif_video、qwen_image、sana、wan、zimage）；其余约 37 个 adapter 文件依赖 default
-contract。行动项：
+contract。行动项（已完成：盘点脚本 `tools/v2_adapter_audit.py`，81 前缀中 20 显式 / 61 默认）：
 - 写一个只读盘点脚本/测试，对每个已注册 pipeline 的 adapter 检查：v2 contract 字段是否覆盖实际
   block forward 签名（hidden/encoder 流名、输出顺序/模板、readonly、auxiliary/geometry/KV、parallel
   planner）；缺失契约的模型要么补 `V2Contract` 要么在 adapter 注明“default contract verified by test”。
@@ -294,7 +325,7 @@ contract。行动项：
 
 | 项 | 现状 / 计划 |
 |---|---|
-| `torch.compile` | regional 与 whole-module `fullgraph=False` 已修复并验收（2026-12-15），cell 要求每个模型 compile 臂走默认 inductor；Ulysses2×v2×compile 已在 FLUX/Qwen21 真机跑通（`.tmp/v2_ulysses2_accept/`）；`full_graph=True`/CUDA Graph 仍拒绝并保持测试 |
+| `torch.compile` | regional 与 whole-module `fullgraph=False` 已修复并验收（2026-12-15），cell 要求每个模型 compile 臂走默认 inductor；Ulysses2×v2×compile 已在 FLUX/Qwen21 真机跑通（`.tmp/v2_guards/*v2_cp2*.log`）；`full_graph=True`/CUDA Graph 仍拒绝并保持测试 |
 | SoftCache | v2 显式拒绝（transformer-level padded calls）；决定未来支持还是保持 v1-only，文档/CLI 给明确报错 |
 | fused Qwen-Image-2.1 | v2 显式拒绝（`_cache_dit_v2_unsupported_reason`）；决定是否做 normalized surface 支持，否则保持 v1 提示 |
 | AutoBlockAdapter | v2 支持（延迟探针继承 `cache_config.mode`；eager probe 需显式 `cache_mode="v2"`）；每个未注册模型 wave 加 auto 冒烟，注意 auto 绕过 registry 会丢 `v2_normalization`/`v2_contract` 与并行 planner |
@@ -310,11 +341,13 @@ contract。行动项：
      视觉/PSNR/生命周期；
    - offload：generic `layerwise`（+ compile）× FLUX.1-dev 默认尺寸 E2E；diffusers `cpu_offload` 一臂；
    - 并行：Qwen-Image-2.1 normalized CP2 真机 E2E + FLUX CP2（CP2×v2 eager+compile 已于 2026-12-15 完成，
-     见 §3.1；CP4、whole、per-rank stats 待补）；FLUX/Qwen21 TP2（及 TP4）v2 E2E；
+     见 §3.1；CP4/ring/USP 已于 2026-12-16 完成，见 §3.1/§3.3；whole、Qwen21 CP4 待补）；FLUX/Qwen21
+     TP2（及 TP4）v2 E2E；
    - 模型 Wave 1 挑 3~5 个主流模型完成单卡 E2E。
-3. **M2（P2）**：SVDQuant DQ/few-shot × v2、cache-dit native FP8、其他量化类型；CP ring / USP / CP+TP
-   （4-rank）按“支持或显式拒绝”收口；其余 offload 变体（sequential / adaln / device_map / svdq）；
-   Wave 2 特殊契约模型逐族真机 E2E + forced-only 决策；Wave 3 长尾盘点；每个 lane 交付：
+3. **M2（P2）**：SVDQuant DQ/few-shot × v2、cache-dit native FP8、其他量化类型；其他模型 CP4/ring/USP/CP+TP
+   （4-rank）按“支持或显式拒绝”收口（FLUX/Qwen21 的主要组合已收口）；其余 offload 变体（sequential /
+   adaln / device_map / svdq）；Wave 2 特殊契约模型逐族真机 E2E + forced-only 决策；Wave 3 长尾盘点；每个
+   lane 交付：
    - 可复现命令/脚本与 `.tmp/` 日志；
    - 新增 CPU 守门测试；
    - 本文件对应行状态更新（附 HEAD、日期、数字）。
@@ -342,11 +375,14 @@ CUDA_VISIBLE_DEVICES=<gpu> <MODEL_ENV>=<MODEL_DIR> \
 cache-dit-metrics psnr --img-true <base>.png --img-test <arm>.png --psnr-type skimage
 
 # 并行（先用小步数冒烟再默认尺寸；度数乘积必须等于可见 GPU 数）
+# --launcher local 直接起本地进程；加 CACHE_DIT_FORCE_ONLY_RANK0_LOGGING=0 可采集每 rank stats
 CUDA_VISIBLE_DEVICES=<gpus> python -m cache_dit.generate <model_name> \
-  --parallel-config 'ulysses=2'                 # CP2（Qwen21 另加 CACHE_DIT_NORMALIZED_V2=1）
-  # --parallel-config 'tp=2'                    # TP2
-  # --parallel-config 'ulysses=2,tp=2'          # CP+TP 4-rank
-  # --parallel-config 'ulysses=2,ring=2'        # USP 4-rank
+  --launcher local --parallel-config 'ulysses=2'   # CP2
+  # --parallel-config 'ulysses=4'                # CP4 4-rank
+  # --parallel-config 'ring=2' / 'ring=4'        # Ring-only
+  # --parallel-config 'tp=2'                     # TP2
+  # --parallel-config 'ulysses=2,tp=2'           # CP+TP 4-rank
+  # --parallel-config 'ulysses=2,ring=2'         # USP 4-rank
   --cache-config 'DBCache,mode=v2' --compile-config 'transformer' \
   --sampling-config 'height=1024,width=1024,steps=<default>,seed=0' \
   --warmup 2 --repeat 3 --cache-summary
@@ -364,7 +400,7 @@ python -m cache_dit.generate flux --cache-config 'DBCache,mode=v2' \
 
 - 每完成一条 lane/模型，更新对应表格的**状态、证据、数字、HEAD/日期**；未验证过的组合不要从 ❓ 直接
   改成 ✅。
-- 已知拒绝项（fullgraph/CUDA Graph/SoftCache/fused Qwen21/custom planner）如果未来决定支持，必须先
+- 已知拒绝项（fullgraph/CUDA Graph/SoftCache/fused Qwen21）如果未来决定支持，必须先
   在 `cache_design_v2.md` 记录契约与风险，再修改本矩阵并补测试；若只是保持现状，保持清晰报错与文档。
 - 新模型/新并行/新量化适配原则上先写 CPU tiny 守门测试，再做真机默认尺寸 E2E；发现的反例 append 到本
   文件对应行，不新建按日期的文档。

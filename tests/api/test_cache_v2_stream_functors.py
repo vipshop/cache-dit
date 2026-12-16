@@ -654,7 +654,6 @@ def test_zimage_v2_without_controlnet_real_hits():
   adapter = BlockAdapterRegister.get_adapter(pipe)
   assert adapter.patch_functor is None, "a ControlNet-free ZImage must not get the CN functor"
   assert adapter.v2_contract.hidden_name == "x"
-  assert adapter.v2_contract.reject_parallel is False
 
   cache_dit.enable_cache(adapter, cache_config=_config(_NUM_STEPS))
   try:
@@ -683,7 +682,6 @@ def test_zimage_controlnet_v2_forces_compute_and_adds_once():
   adapter = BlockAdapterRegister.get_adapter(pipe)
   assert isinstance(adapter.patch_functor, ZImageControlNetPatchFunctor)
   assert "controlnet_block_samples" in adapter.v2_contract.force_compute_inputs
-  assert adapter.v2_contract.reject_parallel is True
 
   cache_dit.enable_cache(adapter, cache_config=_config(_NUM_STEPS))
   try:
@@ -716,23 +714,26 @@ def test_zimage_controlnet_v2_forces_compute_and_adds_once():
     cache_dit.disable_cache(adapter)
 
 
-def test_zimage_controlnet_v2_rejects_a_custom_parallel_plan():
-  """``reject_parallel`` is a real gate, not just a flag: a parallelized model must fail loud."""
+def test_zimage_controlnet_v2_accepts_a_parallel_config():
+  """A parallel config no longer refuses the model: v2 wraps the blocks the planner leaves.
+
+  The CP plan only inserts a gather after every layer; it does not change the block contract, so
+  the per-block dispatch runs on top of it. The ControlNet residual still forces every pass to
+  compute.
+  """
   transformer = _build_zimage()
   pipe = ZImageControlNetCachePipeline(transformer)
   adapter = BlockAdapterRegister.get_adapter(pipe)
-  assert adapter.v2_contract.reject_parallel is True
 
   cache_dit.enable_cache(adapter, cache_config=_config(_NUM_STEPS))
-  # A CP degree above one is enough: `validate_parallel` refuses before any block callable is
-  # replaced, and the failing install must release the installers it already built.
   transformer._cp_config = SimpleNamespace(ulysses_degree=2)
   try:
-    with pytest.raises(RuntimeError, match="custom parallel planner is not available in v2"):
-      _loop(pipe, _zimage_steps(controlnet=True))
-    assert not hasattr(transformer, "_cache_dit_v2_installer")
-    assert not hasattr(transformer, "_cache_dit_v2_installed")
-    assert all("forward" not in layer.__dict__ for layer in transformer.layers)
+    outputs = _loop(pipe, _zimage_steps(controlnet=True))
+    assert all(_finite(output) for output in outputs)
+    coordinator = _coordinator(transformer)
+    stats = coordinator.stats()
+    assert stats["forced_compute_passes"] == _NUM_STEPS
+    assert stats["cached_steps"] == 0
   finally:
     del transformer._cp_config
     cache_dit.disable_cache(adapter)

@@ -61,7 +61,7 @@ def wan_animate_2_adapter(pipe, **kwargs) -> BlockAdapter:
   # `kv_cache_mode="extract"` that only populates the per-layer KV cache (so it must compute every
   # block and must not advance the sampled cache history), and the sampled `"cached"` passes that
   # consume it. Layer 9 is skipped on the unconditional CFG branch, so a CFG-branch-local skip
-  # signature is allowed. Its custom parallel planner is not implemented in v2.
+  # signature is allowed.
   kwargs.setdefault(
     "v2_contract",
     V2Contract(
@@ -70,7 +70,6 @@ def wan_animate_2_adapter(pipe, **kwargs) -> BlockAdapter:
       allowed_kv_modes=frozenset({"extract", "cached"}),
       force_compute_kv_modes=frozenset({"extract"}),
       auxiliary_kv_modes=frozenset({"extract"}),
-      reject_parallel=True,
     ),
   )
 

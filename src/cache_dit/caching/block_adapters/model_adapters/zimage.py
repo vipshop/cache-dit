@@ -18,13 +18,11 @@ def zimage_adapter(pipe, **kwargs) -> BlockAdapter:
   _relaxed_assert(pipe.transformer, ZImageTransformer2DModel)
   # The stock loop adds the ControlNet residuals outside the block call, so the functor folds
   # them into the blocks for v1. v2 keeps the stock contract: declare the samples as forcing a
-  # full-compute pass (the loop then applies them exactly once per pass), and refuse the
-  # ControlNet CP plan v2 does not implement.
+  # full-compute pass (the loop then applies them exactly once per pass).
   v2_contract = V2Contract(
     hidden_name="x",
     encoder_name=None,
     force_compute_inputs=frozenset({"controlnet_block_samples"}),
-    reject_parallel=has_controlnet,
   )
   return BlockAdapter(
     pipe=pipe,

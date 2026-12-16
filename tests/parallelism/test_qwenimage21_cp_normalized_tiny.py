@@ -86,19 +86,15 @@ def _relative(actual, expected):
 def _run_rank(rank, world):
   os.environ["MASTER_ADDR"] = "127.0.0.1"
   os.environ["MASTER_PORT"] = str(_PORT)
-  os.environ["CACHE_DIT_NORMALIZED_V2"] = "1"
   torch.cuda.set_device(rank)
   torch.distributed.init_process_group("nccl", rank=rank, world_size=world)
   device = f"cuda:{rank}"
   try:
     import cache_dit
     from cache_dit import DBCacheConfig
-    from cache_dit.caching.block_adapters import BlockAdapterRegister
-    from cache_dit.envs import ENV
     from cache_dit.distributed.config import ParallelismConfig
     from cache_dit.normalization import PassRef
 
-    ENV.CACHE_DIT_NORMALIZED_V2 = True
     for use_kv_cache, use_mask, expect_hits in (
       (True, True, False),
       (False, True, False),
@@ -111,10 +107,8 @@ def _run_rank(rank, world):
       reference, reference_cache = _run_steps(transformer, inputs, device, use_kv_cache)
       torch.distributed.barrier()
 
-      adapter = BlockAdapterRegister.get_adapter(transformer)
-      assert adapter.v2_normalization is not None
       cache_dit.enable_cache(
-        adapter,
+        transformer,
         cache_config=DBCacheConfig(
           mode="v2",
           Fn_compute_blocks=1,
@@ -161,7 +155,7 @@ def _run_rank(rank, world):
                            expected_k[:, :, head_start:head_end].float().cpu()) < _REL_TOL
           assert _relative(got_v.float().cpu(),
                            expected_v[:, :, head_start:head_end].float().cpu()) < _REL_TOL
-      cache_dit.disable_cache(adapter)
+      cache_dit.disable_cache(transformer)
       assert not hasattr(transformer, "_cache_dit_instrumentation")
       assert transformer._cache_dit_normalization is record
       if rank == 0:

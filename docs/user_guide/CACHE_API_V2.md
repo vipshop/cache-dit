@@ -79,7 +79,7 @@ The pre-forward gate translates model-level inputs into one of four execution cl
 | Ordinary | No forcing reason | Normal Fn/Mn/Bn cache policy |
 | Forced denoising | `force_compute_all`, `force_compute_inputs`, forced KV-write mode | Compute every block; invalidate residual history; record the step |
 | Auxiliary | `auxiliary_inputs`, auxiliary geometry/KV modes | Compute every block; do not advance the sampled step history; state-changing forced passes still invalidate old residual history |
-| Rejected | Unknown KV mode, unsafe control input, custom parallel planner, geometry or stream contract violation | Raise before cached reconstruction |
+| Rejected | Unknown KV mode, unsafe control input, geometry or stream contract violation | Raise before cached reconstruction |
 
 A control or hint input must not be applied a different number of times when Mn blocks are skipped. V2 therefore does not treat loop-side side effects as cacheable: affected passes compute fully instead of risking a wrong result. `forced_compute_passes` and zero `cached_steps` on those passes are intentional.
 
@@ -93,7 +93,11 @@ A control or hint input must not be applied a different number of times when Mn 
 | Conditional control flow | `allow_conditional_skips` | Permit a stable, CFG-branch-local skip signature across the Fn/Bn boundary; the decision block must remain the same physical block in every branch |
 | Forced and auxiliary passes | `force_compute_all`, `force_compute_inputs`, `auxiliary_inputs`, `geometry_inputs`, `auxiliary_geometry_inputs` | Route full-compute passes, distinguish normal denoising steps from auxiliary history, and detect token-geometry changes |
 | KV state | `allowed_kv_modes`, `force_compute_kv_modes`, `auxiliary_kv_modes`, `kv_mode_input`, `kv_mode_attribute`, `refresh_on_mode_transition`, `refresh_kv_modes` | Declare extract/write/capture/inject/read protocols, KV-writing passes, one-shot refresh at read transitions and KV mode stored on an object instead of a kwarg |
-| Parallelism | `reject_parallel` | Reject models whose custom parallel planner is not implemented by v2 instead of guessing |
+
+There is no parallel switch on the contract: cache v2 wraps the block callable a planner leaves in
+place, so CP, TP and their combination run on top of the per-block dispatch. A normalized surface
+declares which axes it accepts through `NormalizedModelContract.allowed_parallel_axes` and which
+pass each axis requires through `required_passes_by_axis`.
 
 A model adapter keeps the legacy v1 normalization pass it needs for v1 lowering and attaches `v2_contract=V2Contract(...)` for v2. For ordinary stock models, the default contract is sufficient.
 
@@ -107,7 +111,7 @@ V2 checks the assumptions required for cached identity replay:
 - repeated, out-of-order or reentrant block indices are rejected;
 - a cached pass cannot cross Fn without a decision or perform replay more than once;
 - conditional skip signatures are validated per CFG branch, and the Fn decision block cannot move between branches;
-- duplicate modules in one stack and models rewritten by an external v1 lowering pass are rejected before block wrappers are installed.
+- duplicate modules in one stack and transformers rewritten by a v1 lowering pass outside a parallel plan are rejected before block wrappers are installed.
 
 ## Usage
 
@@ -138,20 +142,25 @@ cache_dit.enable_cache(pipe, mode="v2")
 
 `mode="block"` is an alias for `"v2"`. The aliases `"v1"` and `"stacks"` select the default stack-collapsed implementation.
 
-### Opt-in normalized model surfaces
+### Normalized model surfaces
 
-Normalized-v2 is an opt-in model preparation layer implemented under `cache_dit.normalization`. It
-uses registered `NormalizationPass` implementations to prepare a cache-friendly model surface before
-block instrumentation is installed. Stock-v2 stays the default (`CACHE_DIT_NORMALIZED_V2=0`).
+Normalized-v2 is a model preparation layer implemented under `cache_dit.normalization`. It uses
+registered `NormalizationPass` implementations to prepare a cache-friendly model surface before
+block instrumentation is installed. A stock surface stays the default when no normalization pass is
+needed.
 
 ```python
-# Qwen-Image 2.1: normalized-v2 surface (add `--parallel-config 'ulysses=2'` for two-GPU CP)
-CACHE_DIT_NORMALIZED_V2=1 cache-dit-generate qwen_image_21 \
-  --cache-config 'DBCache,mode=v2,rdt=0.12,ws=1'
+# Qwen-Image 2.1 with two-GPU context parallelism: the normalized surface is selected on its own
+cache-dit-generate qwen_image_21 \
+  --cache-config 'DBCache,mode=v2' \
+  --parallel-config 'ulysses=2'
 ```
 
-Registered passes are declared by `BlockAdapter.v2_normalization` together with a
-`NormalizedModelContract` on `V2Contract.normalized_surface`. Model implementations live in
+A model whose parallel planner installs its split/gather through a normalization pass (Qwen-Image
+2.1 context parallelism) selects the matching normalized surface when `enable_cache` is asked for
+parallelism; no environment switch is involved. Registered passes are declared by
+`BlockAdapter.v2_normalization` together with a `NormalizedModelContract` on
+`V2Contract.normalized_surface`. Model implementations live in
 `cache_dit.normalization.passes.<model_name>.py`; each pass declares `PassCapabilities.uses`
 (`cache`, `cp`, or both). The installer captures the final forward signature at the first
 forward and validates the `NormalizationRecord` before wrapping blocks. Normalization passes must
@@ -160,7 +169,7 @@ finish before cache-v2 instrumentation; normalization after instrumentation is r
 Most normalization passes exist only to make v1's collapsed stack wrapper see a uniform forward
 contract; v1 lowering still applies them through `cache_dit.caching.v1.lowering`. Cache v2 keeps
 the stock loop and dispatches each physical block, so most passes are unnecessary there: v2
-normally needs only an explicit `V2Contract`, plus an opt-in `NormalizationRecipe` when a special
+normally needs only an explicit `V2Contract`, plus a `NormalizationRecipe` when a special
 normalized surface requires a pass (for example Qwen-Image 2.1 context parallelism). New
 integrations should register passes with `cache_dit.normalization` instead of legacy wrappers.
 
@@ -224,7 +233,9 @@ V2 logs and reports physical scheduling counters per context:
 | `compute_blocks` | Dispatches that executed the original block forward |
 | `decisions` | Fn cache decisions performed |
 | `cached_steps` | Cache-hit replays applied |
-| `forced_compute_passes` | Passes forced to full computation by the contract gate |
+| `forced_compute_passes` | Whole transformer passes forced to full computation by the contract gate; counted once per pass, not per block |
+
+`forced_compute_passes` counts whole transformer passes rather than blocks or cached steps: it increments once at the start of a pass when the contract gate adds a forcing reason, so every block in that pass runs the stock forward and the pass performs no cache hit. Forcing reasons include `force_compute_all`, an enabled `force_compute_inputs` input, a geometry change on `geometry_inputs`, KV modes that must write caller-owned state (`extract` and forced/write modes), and the first `cached` pass that refreshes residual history after `extract`; auxiliary passes (`auxiliary_inputs`, auxiliary KV modes, and auxiliary-geometry changes) are counted in the same counter. The counter is cumulative across repeated runs until the context is reset, and zero `cached_steps` on those passes is expected rather than a cache miss. For example, a 40-step Qwen-Image 2.1 run contributes two forced passes per run (`kv_cache_mode="extract"` and the first `cached` pass after it), while ordinary FLUX.1-dev runs have none.
 
 In Ray workers, cumulative context counters are exposed as `dispatch_blocks_total`, `compute_blocks_total`, `decisions_total`, `cached_steps_total` and `forced_compute_passes_total`. The per-request `cached_step_indices` and `cfg_cached_step_indices` fields describe the current request and restart for each request.
 
@@ -259,15 +270,15 @@ Cache v2 currently covers all 18 concrete v1 functor families plus related share
 | HiDream | `force_compute_all=True` | Safe full-compute passthrough | Never claims a hit when stock loop concatenates/slices streams |
 | HunyuanDiT | Hidden-only, control samples force compute | Caches normally | ControlNet samples compute fully |
 | QwenImage-ControlNet | Default streams, ControlNet samples force compute | Caches without samples | ControlNet sample passes compute fully |
-| QwenImage21 | Default extract/cached KV lifecycle | Normal and prefix-KV passes cache | `extract` and first `cached` pass compute fully; custom parallel planner is rejected |
+| QwenImage21 | Default extract/cached KV lifecycle | Normal and prefix-KV passes cache | `extract` and first `cached` pass compute fully; parallelism selects the normalized surface |
 | WanVACE | `control_hidden_states` forces compute | Full-compute passthrough | Every hint is applied exactly once outside skipped blocks |
-| WanAnimate2 | Conditional layer skip, extract/cached KV | Sampled passes cache with CFG-local layer-9 skip | `extract` is auxiliary full compute and invalidates old residuals; custom parallel planner is rejected |
+| WanAnimate2 | Conditional layer skip, extract/cached KV | Sampled passes cache with CFG-local layer-9 skip | `extract` is auxiliary full compute and invalidates old residuals; parallel use is not refused (not verified with real weights) |
 | LTX2 | `audio_hidden_states` as second stream; text conditioning read-only | Video and audio streams cache together | STG, modality isolation and changed-coordinate tiles are auxiliary full compute |
 | Echo | Reuses LTX2 contract | Caches normally | Same auxiliary semantics as LTX2 |
 | BriaFibo | `force_compute_all=True` | Safe full-compute passthrough | Stock loops rewrite streams between block calls |
 | BriaFibo2 | `x` hidden stream, per-layer text bundles retained | Caches normally | Injection bundles stay inside stock loop |
-| MotifVideo | Three local block stacks over shared module lists | All non-empty groups cache | Custom parallel planner is rejected |
-| ZImage-ControlNet | `x` hidden stream, ControlNet samples force compute | Ordinary ZImage caches normally | ControlNet samples compute fully; ControlNet parallel planner is rejected |
+| MotifVideo | Three local block stacks over shared module lists | All non-empty groups cache | Parallel use is not refused (not verified with real weights) |
+| ZImage-ControlNet | `x` hidden stream, ControlNet samples force compute | Ordinary ZImage caches normally | ControlNet samples compute fully; parallel use is not refused (not verified with real weights) |
 | GLM-Image | KV mode read from `kv_caches[layer].mode` | Read and skip branches cache after refresh | `write` computes every layer; first `read` refreshes history |
 | Ernie-Image | `x` hidden-only stack | Caches normally | None |
 | SANA-WM stage 1 | `x` hidden-only stack, no functor needed | Caches normally | Positional conditioning remains in stock loop |
@@ -286,12 +297,101 @@ The v2 regression matrix is exercised by the files above. It checks `mc=0` bit-e
 ## Compatibility and Limits
 
 - **Cache type**: v2 currently implements DBCache scheduling. SoftCache's transformer-level padded calls are explicitly rejected.
-- **Compile and graphs**: regional `compile_repeated_blocks` (`--compile-config 'transformer'`) and whole-module `torch.compile(..., fullgraph=False)` are supported: per-block Python scheduling and cache decisions stay outside compiled graphs, computed block bodies are traced into compiled regions, and skipped blocks are reconstructed from cached state. Per-block scheduling requires Python graph breaks, so `fullgraph=True` and CUDA Graph are rejected for v2 (use `fullgraph=False` / regional compile, or mode=v1). Stacks whose blocks hold per-layer tensors of differing shapes may trigger per-shape Dynamo specializations past `recompile_limit` and fall back to eager with numerically correct output.
-- **Parallelism**: v2 shares CP residual handling with v1 and preserves offload `_old_forward` wrapping. Models with custom parallel planners that rewrite blocks (QwenImage21, WanAnimate2, MotifVideo, ZImage-ControlNet) explicitly reject v2 parallel use on the stock surface and should use v1; the opt-in exception is Qwen-Image 2.1 normalized v2 (`CACHE_DIT_NORMALIZED_V2=1`), whose `qwen_image21.cp` pass enables `cp_ulysses`.
+- **Compile and graphs**: regional `compile_repeated_blocks` (`--compile-config 'transformer'`) and whole-module `torch.compile(..., fullgraph=False)` are supported: per-block Python scheduling and cache decisions stay outside compiled graphs, computed block bodies are traced into compiled regions, and skipped blocks are reconstructed from cached state. Per-block scheduling requires Python graph breaks, so `fullgraph=True` and CUDA Graph are rejected for v2 (use `fullgraph=False` / regional compile, or mode=v1). A transformer already compiled with `fullgraph=True` is refused while `enable_cache` runs and again at v2 install if a compiled marker appears before the first forward; left to Dynamo the failure would surface during tracing, after the dispatchers were installed, as `Unsupported: Skip calling torch.compiler.disable()d function`. Compiling with `fullgraph=True` after the cache is already installed can only be reported by Dynamo while tracing. Stacks whose blocks hold per-layer tensors of differing shapes may trigger per-shape Dynamo specializations past `recompile_limit` and fall back to eager with numerically correct output.
+- **Parallelism**: v2 wraps the block callable a planner leaves in place, so CP, TP and their combination run on top of the per-block dispatch; the contract carries no parallel refusal. A planner that rewrites the block forward does not change the block's I/O contract (parameter names, output slots) which is what v2's dispatch reads, and the hit decision is already all-reduced across ranks (`CachedContextManager.similarity`). A normalized surface still declares which axes it accepts (`allowed_parallel_axes`) and which pass each axis requires (`required_passes_by_axis`); for Qwen-Image 2.1 the stock surface selects the `qwen_image21.cp` normalized surface automatically when parallelism is requested, so `--parallel-config 'ulysses=2' --cache-config 'DBCache,mode=v2'` resolves it without a process-level switch. Verified on real hardware at default size: Qwen-Image 2.1 CP2 4.14 s / CP2+compile 3.66 s / TP2 4.73 s / TP2+compile 4.27 s / CP2+TP2 3.02 s / CP2+TP2+compile 2.73 s (all with `Cache V2 Stats` 6400 / 2370 / 200 / 130 / 10, identical to single card; its normalized surface allows `cp_ulysses` and `tp` but no ring); FLUX.1-dev CP2+compile 5.27 s / CP4 (Ulysses4) 3.54 s / CP4+compile 3.18 s / TP2 5.85 s / TP2+compile 5.16 s / Ring2 5.46 s / Ring2+compile 4.99 s / Ring4 4.31 s / Ring4+compile 4.07 s / USP (Ulysses2 + Ring2) 3.56 s / USP+compile 3.36 s (all with `Cache V2 Stats` 7980 / 4620 / 140 / 60 / 0, identical across ranks). The FLUX Ring/USP arms use the default native attention backend; cache-dit's Sol-Attn backend remains pure-Ulysses only. An axis cache-dit cannot identify is reported once as a warning; other models' CP4/ring/USP combinations and ring on normalized surfaces remain unverified.
 - **Fused Qwen-Image 2.1**: cache-dit's fused `_QwenImage21Pipeline` / fused transformer explicitly rejects `mode="v2"`; use the stock `QwenImage21Pipeline` with v2 or use v1.
-- **Model semantics**: do not rely on automatic generic probing to invent KV, control or auxiliary semantics. Registered adapters carry the required `V2Contract`; complex custom models should provide an explicit contract.
+- **Model semantics**: do not rely on automatic generic probing to invent KV, control or auxiliary semantics. Registered adapters carry the required `V2Contract`; complex custom models should provide an explicit contract. `AutoBlockAdapter` adopts a registered contract only when its stream names match what the probe observed, and refuses a contract that contradicts it; a hidden-only probe pattern (`Forward_H_only`) never reads `encoder_name`, so the default contract's encoder name is not treated as a conflict for Qwen-Image 2.1's hidden-only blocks; see [Unified Cache APIs](./CACHE_API.md#autoblockadapter-under-cache-v2).
+- **Quantization and offload**: TorchAO `float8_per_row` × v2 is verified on FLUX.1-dev and Qwen-Image 2.1 at default size; generic `layerwise` offload × v2 is verified on FLUX.1-dev only (see the table below). SVDQuant, cache-dit native FP8/FP4, MXFP4, `cpu_offload`, `sequential_cpu_offload` and the AdaLN modes are not verified with v2. `enable_cache` must run before quantization and before offload.
 - **Zero-hit passes are intentional**: HiDream, BriaFibo, WanVACE and control/KV-writing/auxiliary passes may always report zero cached steps because their stock loop requires full computation.
-- **V1 rewrite irreversibility**: a model already rewritten by a v1 lowering pass must be recreated before using v2.
+- **V1 rewrite irreversibility**: a v1 lowering pass rewrites the model in place and `disable_cache` cannot undo it; recreate the model if you need the unpatched surface back. A transformer rewritten by a v1 lowering pass outside a parallel plan is rejected by v2; a rewrite installed by a parallel planner is accepted, because v2 wraps the block callables left in place.
 - **Floating point**: cached hit reconstruction can differ from full computation by a few ulps due to reassociation; `mc=0` and forced full-compute passes are exact against stock execution.
 
 For general cache APIs and AutoBlockAdapter usage, see [Unified Cache APIs](./CACHE_API.md). For the base residual-caching algorithm, see [DBCache Design](./DBCACHE_DESIGN.md).
+
+## Verified combinations (2026-12-16)
+
+Measured at default size with `seed=0`, `--warmup 2 --repeat 3 --cache-summary`, default inductor,
+using `--launcher local`.
+
+`Stats` is the `Cache V2 Stats` line of the run, read as
+`dispatch_blocks / compute_blocks / decisions / cached_steps / forced_compute_passes`: how many
+block calls entered a v2 dispatcher, how many of those executed the original block forward (the
+rest were reconstructed from cached state), how many Fn cache decisions were taken, how many
+cache-hit replays were applied, and how many passes the contract gate forced to compute in full.
+A cacheable arm hits the cache when its `cached_steps > 0` and `compute_blocks < dispatch_blocks`;
+a forced pass shows `cached_steps == 0` and `compute_blocks == dispatch_blocks`.
+
+| Model | Arm | Inference (s) | Stats |
+|---|---|---:|---|
+| FLUX.1-dev 1024²×28 | no cache | 16.70 | — |
+| | v2 eager | 9.72 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + `float8_per_row` | 7.99 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + `float8_per_row` + compile | 4.18 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + `layerwise` offload | 11.61 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + `layerwise` (`async_transfer=false`) | 17.37 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + `layerwise` + compile | 10.77 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + TP2 | 5.85 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + TP2 + compile | 5.16 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ulysses2 + compile | 5.27 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ulysses4 | 3.54 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ulysses4 + compile | 3.18 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ring2 | 5.46 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ring2 + compile | 4.99 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ring4 | 4.31 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ring4 + compile | 4.07 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ulysses2 + Ring2 (USP) | 3.56 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ulysses2 + Ring2 (USP) + compile | 3.36 | 7980 / 4620 / 140 / 60 / 0 |
+| Qwen-Image 2.1 1024²×40 | no cache | 16.25 | — |
+| | v2 eager | 6.34 | 6400 / 2370 / 200 / 130 / 10 |
+| | v2 + `float8_per_row` | 5.78 | 6400 / 2370 / 200 / 130 / 10 |
+| | v2 + `float8_per_row` + compile | 3.47 | 6400 / 2370 / 200 / 130 / 10 |
+| | v2 + TP2 | 4.73 | 6400 / 2370 / 200 / 130 / 10 |
+| | v2 + TP2 + compile | 4.27 | 6400 / 2370 / 200 / 130 / 10 |
+| | v2 + Ulysses2 | 4.14 | 6400 / 2370 / 200 / 130 / 10 |
+| | v2 + Ulysses2 + compile | 3.66 | 6400 / 2370 / 200 / 130 / 10 |
+| | v2 + Ulysses2 + TP2 | 3.02 | 6400 / 2370 / 200 / 130 / 10 |
+| | v2 + Ulysses2 + TP2 + compile | 2.73 | 6400 / 2370 / 200 / 130 / 10 |
+
+Every v2 arm keeps the same hit rhythm as single-card v2 eager, with `cached_steps > 0` and
+`compute_blocks < dispatch_blocks`. Per-rank counters were collected for every multi-rank arm
+(`CACHE_DIT_FORCE_ONLY_RANK0_LOGGING=0`) and agree across ranks; the 4-rank Ulysses4, Ring4 and
+USP arms all report `7980 / 4620 / 140 / 60 / 0` on every rank. PSNR / SSIM against the no-cache
+baseline (skimage): FLUX v2 31.72 dB, v2+fp8 23.84 dB, v2+fp8+compile 22.25 dB, Ulysses4
+28.66 / 30.89 dB (eager / compile, SSIM 0.96048 / 0.96473), Ring2 28.68 / 27.92 dB (0.96569 /
+0.95673), Ring4 27.62 / 28.44 dB (0.95913 / 0.96534), USP 28.53 / 29.02 dB (0.96594 / 0.95923);
+Qwen-Image 2.1 v2 31.01 dB / 0.94152, v2+fp8 28.64 dB, v2+fp8+compile 28.28 dB, v2+Ulysses2
+31.01 dB / 0.94152, v2+TP2 30.94 dB / 0.94158, v2+TP2+compile 30.92 dB, v2+Ulysses2+compile
+30.92 dB / 0.94122, v2+Ulysses2+TP2 30.94 dB / 0.94158, v2+Ulysses2+TP2+compile 30.92 dB /
+0.94163. The fp8 drop is quantization loss (fp8 vs unquantized v2: 24.26 dB on FLUX, 31.77 dB on
+Qwen-Image 2.1); visual inspection of the fp8+compile, Ulysses4+compile, Ring4+compile and
+USP+compile images shows no phantom objects or structural damage. `layerwise` offload peaked at
+22.54 GB with `async_transfer=true` and 2.68 GB without.
+
+### Auto adapter × `float8_per_row` × parallelism (2026-12-16)
+
+Measured with `--cache-config 'DBCache,mode=v2,auto=true,stacks_policy=all' --quantize-config
+'float8_per_row'`, same default size, seed, warmup/repeat and default inductor as above.
+
+| Model | Parallel | Eager (s) | + compile (s) | Stats (per rank, final) | PSNR / SSIM vs base (eager / compile) |
+|---|---:|---:|---:|---|---|
+| FLUX.1-dev 1024²×28 | Ulysses2 (CP2) | 5.31 | 3.32 | `transformer_blocks` 2660 / 1580 / 140 / 60 / 0; `single_transformer_blocks` 5320 / 3100 / 140 / 60 / 0 | 23.07 / 22.45 dB; 0.92149 / 0.90931 |
+| | TP2 | 5.85 | 3.28 | same two stacks | 25.00 / 23.06 dB; 0.93672 / 0.91822 |
+| | Ulysses2 + TP2 | 3.66 | 2.37 | same two stacks | 24.57 / 23.22 dB; 0.92577 / 0.91566 |
+| Qwen-Image 2.1 1024²×40 | Ulysses2 (CP2) | 3.62 | 2.53 | 6400 / 2370 / 200 / 130 / 10 | 28.64 / 28.28 dB; 0.92379 / 0.91760 |
+| | TP2 | 4.64 | 2.94 | 6400 / 2370 / 200 / 130 / 10 | 29.49 / 28.21 dB; 0.92777 / 0.91686 |
+| | Ulysses2 + TP2 | 2.72 | 2.51 | 6400 / 2370 / 200 / 130 / 10 | 29.49 / 28.21 dB; 0.92777 / 0.91686 |
+
+- Every arm hit the cache (`cached_steps > 0`, `compute_blocks < dispatch_blocks`) and all ranks
+  reported identical counters (collected with `CACHE_DIT_FORCE_ONLY_RANK0_LOGGING=0`).
+- FLUX.1-dev with `auto=True` needs `stacks_policy=all`: the default `longest` policy caches only
+  `single_transformer_blocks`, whose residual diff stays above 0.12, yielding zero hits. With both
+  stacks cached, each stack has its own context and Fn decision (120 cached replays total across
+  the two stacks, 60 each).
+- Qwen-Image 2.1 `auto=True` applies the registered normalization recipe before parallelism, so
+  its deferred probe lands on the `qwen_image21.cp` surface instead of the CP planner's legacy
+  `QwenImage21PatchFunctor` fallback and keeps the same `6400 / 2370 / 200 / 130 / 10` rhythm.
+  Re-verified on 2 GPUs: the CP2+`float8_per_row` eager arm runs in 3.60 s with the same stats and
+  produces an image byte-identical to the earlier run. Its TP2 and CP2+TP2 images are bit-identical
+  for this seed (Ulysses attention redistributes data without changing per-head arithmetic).
+- Visual inspection of the auto+`float8_per_row`+CP2+compile images shows no phantom objects or
+  structural damage.

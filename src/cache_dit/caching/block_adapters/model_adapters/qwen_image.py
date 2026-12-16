@@ -2,7 +2,6 @@ from typing import Optional
 
 from ..block_adapters import BlockAdapter
 from ..block_registers import BlockAdapterRegister
-from ....envs import ENV
 from ....logger import init_logger
 from ....normalization import (
   QWEN_IMAGE21_CACHE_PASS,
@@ -11,6 +10,7 @@ from ....normalization import (
   NormalizedModelContract,
 )
 from ...forward_pattern import ForwardPattern
+from ...parallel_request import requested_parallel_axes
 from ...v2.contracts import V2Contract
 from .common import _default_call_float, _relaxed_assert
 
@@ -77,13 +77,20 @@ def qwenimage21_adapter(pipe, **kwargs) -> BlockAdapter:
       "forward per step; separate CFG bookkeeping is disabled. Set `enable_separate_cfg=True` in "
       "the cache config if you pass `true_cfg_scale > 1` together with a negative prompt.")
 
-  # Opt-in normalized-v2 surface uses the shared Qwen21 CP normalizer. Stock-v2 stays the
-  # default and continues to reject the custom parallel planner.
-  if ENV.CACHE_DIT_NORMALIZED_V2 and not fused_pipeline:
+  # The normalized-v2 surface uses the shared Qwen21 CP normalizer. The CP planner installs its
+  # split/gather through that pass, so the surface is selected whenever parallelism is requested
+  # -- and again when the transformer already carries that normalization record, or re-enabling
+  # without parallelism would contradict the surface the model is on.
+  requested_axes = requested_parallel_axes() or frozenset()
+  record = getattr(pipe.transformer, "_cache_dit_normalization", None)
+  already_normalized = record is not None and getattr(record, "surface_id", "stock") != "stock"
+  if (bool(requested_axes) or already_normalized) and not fused_pipeline:
+    # TP shards `attn.to_q/k/v`, `attn.to_out.0` and `img_mlp.*` inside a block and leaves the block
+    # contract alone, so it needs no pass of its own and composes with the CP surface.
     normalized_surface = NormalizedModelContract(
       surface_id="qwen_image21.cp",
       required_passes=(QWEN_IMAGE21_CACHE_PASS, ),
-      allowed_parallel_axes=frozenset({"cp_ulysses"}),
+      allowed_parallel_axes=frozenset({"cp_ulysses", "tp"}),
       required_passes_by_axis=(("cp_ulysses", QWEN_IMAGE21_CP_PASS), ),
     )
     kwargs.setdefault("v2_contract", V2Contract(normalized_surface=normalized_surface))
@@ -92,7 +99,7 @@ def qwenimage21_adapter(pipe, **kwargs) -> BlockAdapter:
       NormalizationRecipe(surface=normalized_surface, passes=(QWEN_IMAGE21_CACHE_PASS, )),
     )
   else:
-    kwargs.setdefault("v2_contract", V2Contract(reject_parallel=True))
+    kwargs.setdefault("v2_contract", V2Contract())
 
   if fused_pipeline:
     kwargs.setdefault(

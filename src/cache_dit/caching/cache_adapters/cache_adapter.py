@@ -332,40 +332,18 @@ class CachedAdapter:
         return block_adapter
 
       if mode == "v2":
-        from ...normalization import ModelNormalizer, NormalizationContext
-        from ...normalization.guards import (
-          resolve_normalized_contract,
-          validate_surface_compatibility,
+        from ...normalization.pipeline import (
+          apply_v2_normalization_recipe,
+          validate_v2_normalization_recipe,
         )
 
         recipe = block_adapter.v2_normalization
-        normalized = resolve_normalized_contract(block_adapter.v2_contract)
-        if normalized is not None and recipe is None:
-          raise ValueError(
-            f"normalized v2 contract '{normalized.surface_id}' requires a v2_normalization recipe.")
+        validate_v2_normalization_recipe(block_adapter.v2_contract, recipe)
         if recipe is not None:
-          if normalized is None or recipe.surface != normalized:
-            raise ValueError(
-              "v2_normalization recipe must match v2_contract.normalized_surface exactly; "
-              f"recipe='{recipe.surface.surface_id}', contract="
-              f"'{normalized.surface_id if normalized is not None else 'stock'}'.")
-          validate_surface_compatibility(block_adapter.v2_contract)
-          normalizer = ModelNormalizer()
           for transformer in BlockAdapter.flatten(block_adapter.transformer):
             if not isinstance(transformer, torch.nn.Module):
               continue
-            context = NormalizationContext(
-              mode="v2-normalized",
-              surface_id=recipe.surface.surface_id,
-              reason="cache-v2 normalized surface",
-              metadata={},
-            )
-            normalizer.normalize(
-              transformer,
-              recipe.passes,
-              surface_id=recipe.surface.surface_id,
-              context=context,
-            )
+            apply_v2_normalization_recipe(transformer, block_adapter.v2_contract, recipe)
 
       # 1. Apply cache on pipeline: wrap cache context, must
       # call create_context before mock_blocks.

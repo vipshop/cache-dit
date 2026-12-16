@@ -3326,7 +3326,7 @@ def test_deferred_auto_rejects_v2_after_a_v1_patch_functor_was_applied():
 
   transformer = _SideEffectLoopTransformer()
   adapter = AutoBlockAdapter(pipe=Pipe(transformer), patch_functor=_Patch())
-  with pytest.raises(ValueError, match="legacy v1 patch_functor.*stock transformer contract"):
+  with pytest.raises(ValueError, match="legacy v1 patch_functor"):
     cache_dit.enable_cache(adapter,
                            cache_config=cache_dit.DBCacheConfig(mode="v2",
                                                                 Fn_compute_blocks=1,
