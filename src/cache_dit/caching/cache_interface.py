@@ -1,6 +1,9 @@
 import copy
+import functools
+import inspect
+from contextlib import contextmanager
+
 import torch
-import torch.distributed as dist
 from typing import Any, Tuple, List, Union, Optional
 from diffusers import DiffusionPipeline, ModelMixin
 from .cache_types import CacheType
@@ -77,97 +80,6 @@ def check_min_bn_blocks(
         f"`Bn_compute_blocks >= {min_bn}` (got {bn_compute_blocks}): the plan gathers a module "
         "output on the last block, which the cached path only executes inside the Bn group. Set "
         "`DBCacheConfig(Bn_compute_blocks=1)` or disable the cache.")
-
-
-def check_v2_reject_parallel(
-  pipe_or_adapter: Any,
-  transformers: List[torch.nn.Module],
-  cache_config: Optional[DBCacheConfig],
-) -> None:
-  """Refuse v2 on a parallelized model whose planner v2 does not implement, at enable time.
-
-  The coordinator already refuses this on the first forward, which leaves a pipeline loaded,
-  parallelized and instrumented before the user hears about it. The contract is known here as well,
-  so the same refusal is raised while `enable_cache` is still running.
-
-  The contract is read from the installer the cache already created on each transformer, not from
-  `pipe_or_adapter`: `enable_cache(pipe, ...)` hands that variable back as the pipeline, so a type
-  check on it would never pass. A deferred auto adapter carries no contract yet and is left to the
-  first forward, where its probe has run.
-
-  :param pipe_or_adapter: Adapter or pipeline the cache was installed on.
-  :param transformers: Transformers that were just parallelized.
-  :param cache_config: Cache config in effect, or None.
-  :raises ValueError: When a v2 contract rejects parallel use and the model is parallelized.
-  """
-
-  if cache_config is None or normalize_cache_mode(getattr(cache_config, "mode", None)) != "v2":
-    return
-
-  for transformer in transformers:
-    installer = getattr(transformer, "_cache_dit_v2_installer", None)
-    contract = getattr(getattr(installer, "block_adapter", None), "v2_contract", None)
-    if contract is None:
-      # A deferred auto adapter has not probed yet, so no installer exists; the caller passes the
-      # adapter itself in that case, and its contract is the one the probe just inherited.
-      contract = getattr(pipe_or_adapter, "v2_contract", None)
-    if contract is None or not getattr(contract, "reject_parallel", False):
-      continue
-    axes = _transformer_parallel_axes(transformer)
-    if not axes:
-      continue
-    refused = getattr(contract, "rejected_parallel_axes", None)
-    blocked = axes if refused is None else (axes & set(refused))
-    if not blocked:
-      continue
-    raise ValueError(
-      f"{transformer.__class__.__name__} declares a v2 contract that rejects parallel use for "
-      f"{sorted(blocked)}, and it was just parallelized that way: the model's custom parallel "
-      "planner is not available in v2. Use mode=v1, or drop the parallelism config.")
-
-
-def _transformer_parallel_axes(transformer: torch.nn.Module) -> set:
-  """Parallel axes active on a transformer, named the way the coordinator names them.
-
-  :param transformer: Transformer to inspect.
-  :returns: Axis names, empty when nothing parallel is configured.
-  """
-
-  axes = set()
-  cp_config = getattr(transformer, "_cp_config", None)
-  if cp_config is not None:
-    if int(getattr(cp_config, "ulysses_degree", 1) or 1) > 1:
-      axes.add("cp_ulysses")
-    if int(getattr(cp_config, "ring_degree", 1) or 1) > 1:
-      axes.add("cp_ring")
-  parallel_config = getattr(transformer, "_parallelism_config", None)
-  if int(getattr(parallel_config, "tp_size", 1) or 1) > 1:
-    axes.add("tp")
-  if not axes and _transformer_is_parallel(transformer):
-    axes.add("unknown")
-  return axes
-
-
-def _transformer_is_parallel(transformer: torch.nn.Module) -> bool:
-  """Whether a transformer carries any parallel configuration.
-
-  Mirrors what `BlockCoordinator._parallel_axes` reads, so the enable-time refusal and the
-  forward-time one agree: the marker, a CP config, a TP config, or an initialized process group.
-
-  :param transformer: Transformer to inspect.
-  :returns: Whether any parallel configuration is present.
-  """
-
-  if getattr(transformer, "_is_parallelized", False):
-    return True
-  cp_config = getattr(transformer, "_cp_config", None)
-  if cp_config is not None and (int(getattr(cp_config, "ulysses_degree", 1) or 1) > 1
-                                or int(getattr(cp_config, "ring_degree", 1) or 1) > 1):
-    return True
-  parallel_config = getattr(transformer, "_parallelism_config", None)
-  if int(getattr(parallel_config, "tp_size", 1) or 1) > 1:
-    return True
-  return bool(dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1)
 
 
 def _validate_tp_quantize_configs(
@@ -286,8 +198,8 @@ def enable_cache(
 
   Calling it again with the same mode on a pipeline that is already cached changes nothing: the
   cache keeps running the configuration it was enabled with. Requesting a different mode raises;
-  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor is irreversible, so a
-  functor-based model must be recreated before switching it to v2.
+  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor rewrites the model in
+  place and is irreversible, so recreate the model if you need its unpatched surface back.
 
   Example::
 
@@ -364,6 +276,44 @@ def enable_cache(
   )
 
 
+@contextmanager
+def _published_parallel_axes(parallelism_config):
+  """Publish the axes this call asks for while a registered adapter decides its v2 contract.
+
+  :param parallelism_config: Config passed to `enable_cache`, or None.
+  :returns: A context manager restoring the previous publication on exit.
+  """
+
+  from .parallel_request import axes_of, reset_requested_parallel_axes, set_requested_parallel_axes
+
+  token = set_requested_parallel_axes(axes_of(parallelism_config))
+  try:
+    yield
+  finally:
+    reset_requested_parallel_axes(token)
+
+
+def _publishes_parallel_axes(fn):
+  """Publish the axes this call asks for while a registered adapter decides its v2 contract.
+
+  Both `enable_cache` and the Ray worker reach `_enable_cache_impl`, and a registered adapter reads
+  the requested axes when it is built. Publishing here covers both entry points.
+
+  :param fn: Function taking `parallelism_config` as a parameter.
+  :returns: Wrapped function that publishes the axes for the duration of the call.
+  """
+
+  signature = inspect.signature(fn)
+
+  @functools.wraps(fn)
+  def wrapper(*args, **kwargs):
+    parallelism_config = signature.bind_partial(*args, **kwargs).arguments.get("parallelism_config")
+    with _published_parallel_axes(parallelism_config):
+      return fn(*args, **kwargs)
+
+  return wrapper
+
+
 def _enable_cache_with_ray_impl(
   pipe_or_adapter: Union[
     DiffusionPipeline,
@@ -432,6 +382,7 @@ def _enable_cache_with_ray_impl(
   )
 
 
+@_publishes_parallel_axes
 def _enable_cache_impl(
   # DiffusionPipeline or BlockAdapter
   pipe_or_adapter: Union[
@@ -497,8 +448,8 @@ def _enable_cache_impl(
 
   Calling it again with the same mode on a pipeline that is already cached changes nothing: the
   cache keeps running the configuration it was enabled with. Requesting a different mode raises;
-  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor is irreversible, so a
-  functor-based model must be recreated before switching it to v2.
+  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor rewrites the model in
+  place and is irreversible, so recreate the model if you need its unpatched surface back.
 
   Example::
 
@@ -785,17 +736,6 @@ def _enable_cache_impl(
     # because the cached path only executes the last block inside the Bn group: with the default 0
     # a cache hit never gathers and a computed step mixes a gathered tensor with a local one.
     check_min_bn_blocks(transformers, cache_config, parallelism_config)
-    try:
-      check_v2_reject_parallel(pipe_or_adapter, transformers, cache_config)
-    except ValueError:
-      # The cache is already pending on these transformers and parallelism is applied. Releasing
-      # the installers here keeps a caller who retries with mode=v1 from hitting a transformer that
-      # still claims to be cached.
-      for transformer in transformers:
-        installer = getattr(transformer, "_cache_dit_v2_installer", None)
-        if installer is not None:
-          installer.release()
-      raise
 
   # Enable quantization if quantize_config is provided.
   if quantize_config is not None:

@@ -328,7 +328,9 @@ class MotifVideoTensorParallelismPlanner(TensorParallelismPlanner):
     **kwargs,
   ):
     assert transformer is not None, "Transformer must be provided."
-    _ensure_patched(transformer)
+    # The TP layer plans below address the standard sub-modules of `transformer.transformer_blocks`
+    # only, so the functor is not needed here; the CP planner, by contrast, addresses the
+    # `_motif_single_*` sub-modules the functor creates and applies it itself.
 
     from torch.distributed._tensor import Replicate
 

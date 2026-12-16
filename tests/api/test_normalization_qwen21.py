@@ -7,7 +7,6 @@ import cache_dit
 from cache_dit import DBCacheConfig
 from cache_dit.caching.block_adapters import BlockAdapterRegister
 from cache_dit.caching.v2.contracts import V2Contract
-from cache_dit.envs import ENV
 from cache_dit.normalization import (
   ModelNormalizer,
   NormalizationContext,
@@ -107,7 +106,7 @@ def test_qwen21_cp_normalizer_matches_stock_single_rank_and_preserves_state_keys
     QwenImage21PatchFunctor().apply(normalized)
 
 
-def test_qwen21_normalized_v2_pipeline_caches_and_restores(monkeypatch):
+def test_qwen21_normalized_v2_pipeline_caches_and_restores():
   from diffusers import DiffusionPipeline
 
   class QwenImage21TinyNormPipeline(DiffusionPipeline):
@@ -139,11 +138,19 @@ def test_qwen21_normalized_v2_pipeline_caches_and_restores(monkeypatch):
         )[0]
       return output
 
-  monkeypatch.setattr(ENV, "CACHE_DIT_NORMALIZED_V2", True)
+  from cache_dit.caching.parallel_request import (reset_requested_parallel_axes,
+                                                  set_requested_parallel_axes)
+
   transformer = _tiny_transformer()
   keys_before = sorted(transformer.state_dict().keys())
   pipe = QwenImage21TinyNormPipeline(transformer)
-  adapter = BlockAdapterRegister.get_adapter(pipe)
+  # The normalized surface is selected when the caller asks for parallelism; publish the axes the
+  # way `enable_cache(..., parallelism_config=...)` does.
+  token = set_requested_parallel_axes(frozenset({"cp_ulysses"}))
+  try:
+    adapter = BlockAdapterRegister.get_adapter(pipe)
+  finally:
+    reset_requested_parallel_axes(token)
   assert adapter.v2_normalization is not None
   assert adapter.v2_contract.normalized_surface.surface_id == "qwen_image21.cp"
 
@@ -158,7 +165,7 @@ def test_qwen21_normalized_v2_pipeline_caches_and_restores(monkeypatch):
     enable_separate_cfg=False,
     num_inference_steps=3,
   )
-  cache_dit.enable_cache(pipe, cache_config=config)
+  cache_dit.enable_cache(adapter, cache_config=config)
   record = transformer._cache_dit_normalization
   assert record.surface_id == "qwen_image21.cp"
   assert record.applied_passes == (_CACHE_PASS, )
@@ -186,7 +193,7 @@ def test_qwen21_normalized_v2_pipeline_caches_and_restores(monkeypatch):
   assert transformer._cache_dit_normalization is record
 
 
-def test_fused_qwen21_pipeline_rejects_v2_explicitly(monkeypatch):
+def test_fused_qwen21_pipeline_rejects_v2_explicitly():
   from diffusers import DiffusionPipeline
   from cache_dit.models.pipelines.qwen_image21.transformer_qwen_image21 import (
     _QwenImage21Transformer2DModel, )
@@ -199,7 +206,6 @@ def test_fused_qwen21_pipeline_rejects_v2_explicitly(monkeypatch):
     def __call__(self):
       return None
 
-  monkeypatch.setattr(ENV, "CACHE_DIT_NORMALIZED_V2", False)
   pipe = _QwenImage21TinyFusedPipeline(_tiny_transformer())
   adapter = BlockAdapterRegister.get_adapter(pipe)
   assert "fused Qwen-Image 2.1 pipeline" in adapter.v2_unsupported_reason
@@ -230,7 +236,7 @@ def test_qwen21_cache_and_cp_passes_compose_single_rank():
   assert sorted(model.state_dict().keys()) == keys_before
 
 
-def test_qwen21_normalized_v2_is_opt_in(monkeypatch):
+def test_qwen21_normalized_v2_is_opt_in():
   from diffusers import DiffusionPipeline
 
   class QwenImage21TinyStockPipeline(DiffusionPipeline):
@@ -241,11 +247,9 @@ def test_qwen21_normalized_v2_is_opt_in(monkeypatch):
     def __call__(self):
       return None
 
-  monkeypatch.setattr(ENV, "CACHE_DIT_NORMALIZED_V2", False)
   pipe = QwenImage21TinyStockPipeline(_tiny_transformer())
   adapter = BlockAdapterRegister.get_adapter(pipe)
   assert adapter.v2_normalization is None
-  assert adapter.v2_contract.reject_parallel is True
   assert adapter.v2_contract.normalized_surface.surface_id == "stock"
 
 
@@ -279,3 +283,93 @@ def test_qwen21_incremental_parallel_normalization_preserves_record_and_keys():
   assert updated.state_dict_key_digest_before == record.state_dict_key_digest_before
   assert sorted(model.state_dict().keys()) == keys_before
   assert not hasattr(model, "_is_patched")
+
+
+def test_qwen21_disable_then_enable_keeps_the_normalized_surface():
+  """A CP run leaves its normalization record on the model, so re-enabling must not contradict it.
+
+  The second `enable_cache` asks for no parallelism; the adapter factory reads the record the model
+  already carries and keeps the surface instead of falling back to stock and failing validation.
+  """
+
+  from diffusers import DiffusionPipeline
+
+  from cache_dit.caching.parallel_request import (reset_requested_parallel_axes,
+                                                  set_requested_parallel_axes)
+
+  class QwenImage21TinyReenablePipeline(DiffusionPipeline):
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self,
+                 hidden_states,
+                 encoder_hidden_states,
+                 timestep,
+                 img_shapes,
+                 img_mask,
+                 steps=3):
+      output = None
+      for _ in range(steps):
+        output = self.transformer(
+          hidden_states=hidden_states,
+          encoder_hidden_states=encoder_hidden_states,
+          timestep=timestep,
+          img_shapes=img_shapes,
+          img_mask=img_mask,
+          kv_cache=None,
+          kv_cache_mode=None,
+          return_dict=False,
+        )[0]
+      return output
+
+  transformer = _tiny_transformer()
+  pipe = QwenImage21TinyReenablePipeline(transformer)
+  token = set_requested_parallel_axes(frozenset({"cp_ulysses"}))
+  try:
+    adapter = BlockAdapterRegister.get_adapter(pipe)
+  finally:
+    reset_requested_parallel_axes(token)
+  assert adapter.v2_contract.normalized_surface.surface_id == "qwen_image21.cp"
+
+  config = DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+    enable_separate_cfg=False,
+    num_inference_steps=3,
+  )
+  cache_dit.enable_cache(adapter, cache_config=config)
+  inputs = _inputs()
+  pipe(
+    hidden_states=inputs["hidden_states"],
+    encoder_hidden_states=inputs["encoder_hidden_states"],
+    timestep=torch.tensor([1.0]),
+    img_shapes=inputs["img_shapes"],
+    img_mask=inputs["img_mask"],
+    steps=3,
+  )
+  assert transformer._cache_dit_normalization.surface_id == "qwen_image21.cp"
+  cache_dit.disable_cache(pipe)
+
+  # Re-enable with no parallel request: the surface the model is already on must survive.
+  cache_dit.enable_cache(pipe, cache_config=config)
+  try:
+    assert transformer._cache_dit_normalization.surface_id == "qwen_image21.cp"
+    output = pipe(
+      hidden_states=inputs["hidden_states"],
+      encoder_hidden_states=inputs["encoder_hidden_states"],
+      timestep=torch.tensor([1.0]),
+      img_shapes=inputs["img_shapes"],
+      img_mask=inputs["img_mask"],
+      steps=3,
+    )
+    assert torch.isfinite(output).all()
+    stats = transformer._cache_dit_v2_installer.coordinators[0].stats()
+    assert stats["cached_steps"] > 0
+  finally:
+    cache_dit.disable_cache(pipe)

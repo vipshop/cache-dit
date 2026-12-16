@@ -53,7 +53,6 @@ _V2_CONTRACT_FIELDS = (
   "kv_mode_attribute",
   "refresh_on_mode_transition",
   "refresh_kv_modes",
-  "reject_parallel",
 )
 _DEFAULT_V2_CONTRACT = V2Contract()
 
@@ -1685,8 +1684,8 @@ class AutoBlockAdapter(BlockAdapter):
 
     `auto=True` deliberately bypasses the adapter registry, which drops the registered contract as
     well: a default `V2Contract()` leaves `force_compute_all`, `force_compute_inputs`,
-    `readonly_names`, `allow_conditional_skips` and `reject_parallel` empty, so v2 caches surfaces
-    the registered adapter would compute in full. The contract is only adopted when its stream
+    `readonly_names` and `allow_conditional_skips` empty, so v2 caches surfaces the registered
+    adapter would compute in full. The contract is only adopted when its stream
     names agree with the block inputs the probe observed -- a registered `hidden_name="x"` or
     `encoder_name=None` describes a different loop than the one the probe just read, and adopting
     it would bind the wrong stream instead of failing.

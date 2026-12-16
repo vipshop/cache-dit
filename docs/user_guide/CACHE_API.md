@@ -35,9 +35,8 @@ or the alias `"stacks"`); `"block"` is an alias for `"v2"`. V1 still applies its
 passes through the `caching.v1.lowering` compatibility layer to fit the collapsed stack wrapper.
 V2 never applies a v1 lowering pass and never silently falls back to v1: it wraps each
 physical block while preserving the stock `transformer.forward`, block-loop order, per-layer KV
-lookup, conditional branches and module/state-dict layout. A v1 normalization pass can rewrite the
-model irreversibly: after using v1 on such a model, create a fresh model before switching to v2;
-`disable_cache` alone cannot restore the pre-pass forward.
+lookup, conditional branches and module/state-dict layout. A v1 normalization pass can rewrite the model irreversibly: `disable_cache` alone cannot restore the
+pre-pass forward, so create a fresh model if you need the original surface back.
 
 ```python
 import cache_dit
@@ -77,14 +76,14 @@ acceleration claim.
 | HiDream | Safe full-compute passthrough: the stock loop always concatenates/slices streams between blocks. |
 | HunyuanDiT | Ordinary passes cache; ControlNet sample passes compute fully. |
 | QwenImage-ControlNet | Passes without ControlNet samples cache; sample-carrying passes compute fully. |
-| QwenImage21 | Ordinary and prefix-KV passes cache; `extract` and the first `cached` pass for a prefix compute fully. The custom parallel planner is rejected. |
+| QwenImage21 | Ordinary and prefix-KV passes cache; `extract` and the first `cached` pass for a prefix compute fully. Parallelism selects the normalized surface. |
 | WanVACE | Control-hint passes compute fully so every hint is applied exactly once. |
-| WanAnimate2 | Sampled passes cache with CFG-stable layer-9 skips; reference `extract` is auxiliary full compute. The custom parallel planner is rejected. |
+| WanAnimate2 | Sampled passes cache with CFG-stable layer-9 skips; reference `extract` is auxiliary full compute. Parallel use is not refused (not verified with real weights). |
 | LTX2 / Echo | Video and audio streams cache together. STG, modality-isolation and changed-coordinate tile passes are auxiliary full compute. |
 | BriaFibo | Safe full-compute passthrough because both stock loops rewrite streams between block calls. |
 | BriaFibo2 | Caches `x` while the stock loop preserves each injection layer's text bundle. |
-| MotifVideo | Every non-empty stock block group caches through shared, unregistered `ModuleList` slices; the custom parallel planner is rejected. |
-| ZImage-ControlNet | Ordinary ZImage passes cache; ControlNet sample passes compute fully and the ControlNet parallel planner is rejected. |
+| MotifVideo | Every non-empty stock block group caches through shared, unregistered `ModuleList` slices; parallel use is not refused (not verified with real weights). |
+| ZImage-ControlNet | Ordinary ZImage passes cache; ControlNet sample passes compute fully; parallel use is not refused (not verified with real weights). |
 | GLM-Image | KV `write` computes every layer; the first `read` refreshes residual history, then read/skip branches can cache. |
 | Ernie-Image | Caches the stock hidden-only `x` stream. |
 | SANA-WM stage 1 | Caches the stock `x` stream with all positional conditioning left in the original loop. |

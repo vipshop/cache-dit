@@ -1211,225 +1211,52 @@ def test_delegating_cached_adapter_subclass_can_install_v2():
   cache_dit.disable_cache(adapter)
 
 
-def test_pending_v2_install_rejects_a_patch_functor_marker_without_leftovers():
-  """A functor that rewrote the module after assembly must not leave dispatchers behind."""
+def test_pending_v2_install_accepts_a_patched_transformer():
+  """A functor that rewrote the module is not a reason to refuse: v2 wraps the callable it finds.
+
+  The functor rewrites `block.forward` / `transformer.forward` but leaves the block I/O contract
+  v2 reads, so the per-block dispatch runs on top of it.
+  """
 
   transformer = _ToyTransformer(ForwardPattern.Pattern_3)
   adapter = _adapter(transformer, ForwardPattern.Pattern_3)
-  original_forward = transformer.forward
-  original_block_forwards = [block.forward for block in transformer.transformer_blocks]
   cache_dit.enable_cache(adapter, cache_config=_config("v2"))
   installer = transformer._cache_dit_v2_installer
   assert installer.installed is False
-  assert installer.records == []
 
   transformer._is_patched = True
-  with pytest.raises(ValueError, match="applied after cache assembly"):
-    transformer(**_inputs(ForwardPattern.Pattern_3))
-
-  assert installer.records == []
-  assert installer.released
-  assert not hasattr(transformer, "_cache_dit_v2_installer")
-  assert not hasattr(transformer, "_cache_dit_v2_installed")
-  assert not hasattr(transformer, "_is_cached")
-  assert not hasattr(transformer, "_context_manager")
-  assert transformer.forward == original_forward
-  assert [block.forward for block in transformer.transformer_blocks] == original_block_forwards
-  assert [block.compute_calls for block in transformer.transformer_blocks] == [0, 0, 0, 0]
-
-
-def test_v2_reject_parallel_contract_stops_the_first_forward_before_installing():
-  """A model with its own parallel planner is refused before any block callable is replaced."""
-
-  from cache_dit.caching.v2.contracts import V2Contract
-
-  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
-  adapter = _adapter(transformer,
-                     ForwardPattern.Pattern_3,
-                     v2_contract=V2Contract(reject_parallel=True))
-  original_block_forwards = [block.forward for block in transformer.transformer_blocks]
-  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
-  installer = transformer._cache_dit_v2_installer
-  transformer._is_parallelized = True
-
-  with pytest.raises(RuntimeError, match="custom parallel planner is not available in v2"):
-    transformer(**_inputs(ForwardPattern.Pattern_3))
-
-  assert installer.records == []
-  assert installer.released
-  assert [block.forward for block in transformer.transformer_blocks] == original_block_forwards
-  assert [block.compute_calls for block in transformer.transformer_blocks] == [0, 0, 0, 0]
-
-
-def test_v2_reject_parallel_contract_fails_while_enable_cache_runs():
-  """A pipeline that is already parallel when the cache is enabled hears about it immediately.
-
-  The forward-time refusal stays as the fallback for a transformer parallelized afterwards; this
-  covers the order every caller actually uses.
-  """
-
-  from cache_dit.caching.v2.contracts import V2Contract
-  from cache_dit.distributed import ParallelismConfig
-
-  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
-  transformer._is_parallelized = True
-  adapter = _adapter(transformer,
-                     ForwardPattern.Pattern_3,
-                     v2_contract=V2Contract(reject_parallel=True))
-
-  with pytest.raises(ValueError, match="rejects parallel use"):
-    cache_dit.enable_cache(adapter,
-                           cache_config=_config("v2"),
-                           parallelism_config=ParallelismConfig(ulysses_size=2))
-
-
-def test_v2_reject_parallel_contract_fails_on_a_cp_config_without_the_marker():
-  """A CP config alone is parallel too; the enable-time refusal has to read what the coordinator
-  does.
-
-  The forward-time check reads `_cp_config` / `_parallelism_config` as well as the `_is_parallelized`
-  marker, so an enable-time check that only looked at the marker would refuse later than it claims.
-  The contract is read from the installer the cache installed, so this goes through `enable_cache`.
-  """
-
-  from cache_dit.caching.v2.contracts import V2Contract
-
-  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
-  adapter = _adapter(transformer,
-                     ForwardPattern.Pattern_3,
-                     v2_contract=V2Contract(reject_parallel=True))
-
-  # `enable_cache` applies parallelism before the refusal, and a toy stack has no registered
-  # planner, so the config has to be one that resolves without one. A TP degree is read by the
-  # same `_parallel_axes` the coordinator uses, which is what this case is about.
-  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
-
-  class _TpOnlyConfig:
-
-    ulysses_degree = 1
-    ring_degree = 1
-    tp_size = 2
-
-  transformer._cp_config = _TpOnlyConfig()
-  transformer._parallelism_config = _TpOnlyConfig()
-
-  from cache_dit.caching.cache_interface import check_v2_reject_parallel
-
-  with pytest.raises(ValueError, match="rejects parallel use"):
-    check_v2_reject_parallel(adapter, [transformer], _config("v2"))
-  cache_dit.disable_cache(adapter)
-
-
-def test_v2_reject_parallel_contract_can_name_the_axes_it_refuses():
-  """A contract that names axes refuses only those, so the other planner stays usable.
-
-  Qwen-Image 2.1 is the case: its CP planner installs its split/gather through a normalization pass
-  the stock contract does not describe, while its TP planner only shards submodules inside a block
-  and leaves the block contract alone.
-  """
-
-  from cache_dit.caching.v2.contracts import V2Contract
-
-  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
-  adapter = _adapter(transformer,
-                     ForwardPattern.Pattern_3,
-                     v2_contract=V2Contract(reject_parallel=True,
-                                            rejected_parallel_axes=frozenset({"cp_ulysses"})))
-  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
-
-  class _TpOnlyConfig:
-
-    ulysses_degree = 1
-    ring_degree = 1
-    tp_size = 2
-
-  transformer._cp_config = _TpOnlyConfig()
-  transformer._parallelism_config = _TpOnlyConfig()
-
-  # TP is not one of the refused axes, so the stack installs and caches.
   transformer(**_inputs(ForwardPattern.Pattern_3))
   transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert installer.installed is True
   assert _cached_steps(transformer) == [1]
   cache_dit.disable_cache(adapter)
 
 
-def test_v2_reject_parallel_contract_still_refuses_a_named_axis():
-  """Naming axes narrows the refusal; it does not drop it."""
+def test_v2_accepts_a_parallelized_transformer():
+  """A parallelized transformer still caches: v2 wraps the block callables the planner leaves.
 
-  from cache_dit.caching.v2.contracts import V2Contract
-
-  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
-  adapter = _adapter(transformer,
-                     ForwardPattern.Pattern_3,
-                     v2_contract=V2Contract(reject_parallel=True,
-                                            rejected_parallel_axes=frozenset({"cp_ulysses"})))
-  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
-
-  class _UlyssesOnlyConfig:
-
-    ulysses_degree = 2
-    ring_degree = 1
-    tp_size = 1
-
-  transformer._cp_config = _UlyssesOnlyConfig()
-
-  with pytest.raises(RuntimeError, match=r"not available in v2 for \['cp_ulysses'\]"):
-    transformer(**_inputs(ForwardPattern.Pattern_3))
-
-
-def test_v2_reject_parallel_contract_is_read_from_the_installed_installer():
-  """The refusal must not depend on the caller's variable still being an adapter.
-
-  `enable_cache(pipe, ...)` hands `pipe_or_adapter` back as the pipeline, so a type check on that
-  variable never passes and the refusal would silently never fire. The contract is read from the
-  installer the cache already created on each transformer instead.
+  A planner that rewrites the block forward does not change the block I/O contract v2 reads, so
+  nothing has to be refused. The toy only marks itself parallelized; the v2 install must still run
+  and the cache must hit.
   """
 
-  from cache_dit.caching.cache_interface import check_v2_reject_parallel
-  from cache_dit.caching.v2.contracts import V2Contract
-
   transformer = _ToyTransformer(ForwardPattern.Pattern_3)
-  adapter = _adapter(transformer,
-                     ForwardPattern.Pattern_3,
-                     v2_contract=V2Contract(reject_parallel=True))
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
   cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  installer = transformer._cache_dit_v2_installer
   transformer._is_parallelized = True
 
-  # A plain pipeline object stands in for what `enable_cache(pipe, ...)` passes down.
-  with pytest.raises(ValueError, match="rejects parallel use"):
-    check_v2_reject_parallel(object(), [transformer], _config("v2"))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert installer.installed
+  assert _cached_steps(transformer) == [1]
   cache_dit.disable_cache(adapter)
 
 
-def test_v2_reject_parallel_contract_stops_a_ring_only_config():
-  """A ring-only config is parallel too, and `reject_parallel` has to see it.
-
-  The check used to read `ulysses_degree` alone, so a transformer parallelized by ring alone
-  slipped past the refusal and ran a planner v2 does not implement.
-  """
-
-  from cache_dit.caching.v2.contracts import V2Contract
-
-  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
-  adapter = _adapter(transformer,
-                     ForwardPattern.Pattern_3,
-                     v2_contract=V2Contract(reject_parallel=True))
-  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
-
-  class _RingOnlyConfig:
-
-    ulysses_degree = 1
-    ring_degree = 2
-
-  transformer._cp_config = _RingOnlyConfig()
-  transformer._is_parallelized = False
-
-  with pytest.raises(RuntimeError, match="custom parallel planner is not available in v2"):
-    transformer(**_inputs(ForwardPattern.Pattern_3))
-
-
 def test_v2_stock_surface_keeps_a_ring_only_config_running():
-  """The refusal stays scoped to `reject_parallel`; a stock surface is not tightened by it."""
+  """A stock surface keeps a ring-only config running and caching."""
 
   transformer = _ToyTransformer(ForwardPattern.Pattern_3)
   adapter = _adapter(transformer, ForwardPattern.Pattern_3)

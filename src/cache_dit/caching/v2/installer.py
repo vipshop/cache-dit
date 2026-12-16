@@ -122,9 +122,6 @@ class BlockDispatchInstaller:
     self._positional_names: list[str] = []
 
     transformer = self.transformer
-    if getattr(transformer, "_is_patched", False):
-      raise ValueError("cache v2 requires the stock transformer contract; a PatchFunctor has "
-                       "already rewritten this module. Use a fresh model or mode=v1.")
     _reject_fullgraph_compilation(transformer, block_adapter.pipe)
     validate_surface_compatibility(block_adapter.v2_contract)
     validate_normalization_record(transformer, block_adapter.v2_contract)
@@ -208,9 +205,6 @@ class BlockDispatchInstaller:
     if self.released:
       raise RuntimeError("A released cache v2 installer cannot be installed again.")
     try:
-      if getattr(self.transformer, "_is_patched", False):
-        raise ValueError("cache v2 requires the stock transformer contract; a PatchFunctor was "
-                         "applied after cache assembly. Use a fresh model or mode=v1.")
       validate_surface_compatibility(self.block_adapter.v2_contract)
       validate_normalization_record(self.transformer, self.block_adapter.v2_contract)
       self._capture_forward_signature()

@@ -129,7 +129,7 @@ class AutoCacheAdapter(CachedAdapter):
         and any(getattr(item, "_is_patched", False) for item in transformers)):
       raise ValueError(
         "AutoBlockAdapter applied a legacy v1 patch_functor before the effective cache mode was "
-        "known; cache v2 requires the stock transformer contract. Recreate the model without a "
+        "known; the transformer is already rewritten for v1. Recreate the model without a "
         "patch_functor for v2, or use mode=v1.")
     transformer = transformers[0]
     pipe = pipe_or_adapter.pipe
@@ -239,13 +239,6 @@ class AutoCacheAdapter(CachedAdapter):
           # cache now would make the release a silent no-op.
           if state["cancelled"]:
             raise RuntimeError("disable_cache was called while the auto probe was running.")
-          # The probe has inherited the registered contract by now, so a model whose planner v2 does
-          # not implement is refused here instead of on the first forward, after the dispatchers
-          # were installed on an already parallel transformer.
-          from ..cache_interface import check_v2_reject_parallel
-
-          check_v2_reject_parallel(pipe_or_adapter, transformers,
-                                   context_kwargs.get("cache_config"))
           # Go through `apply`, not `cachify`: it is the entry point that moves `params_modifiers`
           # onto the adapter, and calling `cachify` directly would leak that kwarg into the cache
           # context.

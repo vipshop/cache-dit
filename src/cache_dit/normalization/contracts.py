@@ -53,7 +53,8 @@ class NormalizedModelContract:
   :param kv_mode_attribute: Mode attribute read from the KV container.
   :param allowed_parallel_axes: Parallel axes allowed for this normalized surface; None allows no
     parallel axes (fail closed), while an explicit empty set documents the same restriction.
-  :param required_passes_by_axis: Required pass per active parallel axis.
+  :param required_passes_by_axis: Required pass per active parallel axis. An axis the surface allows
+    but does not list here needs no normalization pass of its own.
   """
 
   surface_id: str = "stock"
@@ -73,6 +74,11 @@ class NormalizedModelContract:
     axes = [axis for axis, _ in self.required_passes_by_axis]
     if len(axes) != len(set(axes)):
       raise ValueError(f"duplicate parallel axis entries: {self.required_passes_by_axis!r}.")
+    allowed = self.allowed_parallel_axes or frozenset()
+    outside = [axis for axis in axes if axis not in allowed]
+    if outside:
+      raise ValueError(f"required_passes_by_axis names axes the surface does not allow: "
+                       f"{outside!r} not in {sorted(allowed)!r}.")
 
 
 @dataclasses.dataclass(frozen=True)

@@ -157,7 +157,8 @@ class BlockCoordinator:
     return axes
 
   def validate_parallel(self) -> None:
-    """Reject a custom parallel planner before any block callable is replaced."""
+    """Check the parallel axes a normalized surface declares before any block callable is
+    replaced."""
     surface = self.contract.surface
     if surface is not None:
       actual = self._parallel_axes()
@@ -169,42 +170,19 @@ class BlockCoordinator:
           f"'{surface.surface_id}'.")
       record = getattr(self.transformer, "_cache_dit_normalization", None)
       applied = set(record.applied_passes) if record is not None else set()
+      # An axis the surface allows but does not name a pass for needs none: a planner that only
+      # shards submodules inside a block leaves the contract alone, so it composes with the surface
+      # the way an axis that does rewrite the contract does not. Naming a pass still requires it.
       required = dict(surface.required_passes_by_axis)
       for axis in sorted(actual):
-        ref = required.get(axis)
-        if ref is None or ref not in applied:
-          raise self._error(
-            f"parallel axis '{axis}' requires normalization pass "
-            f"{ref.name if ref is not None else '<missing>'}@"
-            f"{ref.version if ref is not None else '-'} on surface '{surface.surface_id}'.")
+        if axis not in required:
+          continue
+        ref = required[axis]
+        if ref not in applied:
+          raise self._error(f"parallel axis '{axis}' requires normalization pass "
+                            f"{ref.name}@{ref.version} on surface '{surface.surface_id}'.")
       return
-    self._check_rejected_parallel_axes()
     self._warn_unverified_parallel_axes()
-
-  def _check_rejected_parallel_axes(self) -> None:
-    """Refuse the axes a `reject_parallel` contract names, if any are active.
-
-    A planner that rewrites the block contract is not the same as one that only shards submodules
-    inside a block. When the contract names axes, only those are refused, so a model can reject the
-    planner it does not implement and still run the one it does. A contract that names no axis keeps
-    the historical behaviour and refuses parallel use outright.
-
-    :raises RuntimeError: When an active axis is one the contract refuses.
-    """
-
-    spec = self.contract.spec
-    if not spec.reject_parallel:
-      return
-    axes = self._parallel_axes()
-    if not axes:
-      return
-    refused = spec.rejected_parallel_axes
-    blocked = axes if refused is None else (axes & set(refused))
-    if not blocked:
-      return
-    raise self._error(
-      f"the model's custom parallel planner is not available in v2 for {sorted(blocked)}; "
-      "use mode=v1.")
 
   def _warn_unverified_parallel_axes(self) -> None:
     """Say once that a stock surface is running parallel without a declared, verified contract.

@@ -596,12 +596,11 @@ def test_v2_keeps_a_non_fullgraph_compilation(style):
   cache_dit.disable_cache(adapter)
 
 
-def test_v2_auto_refuses_a_parallel_model_before_installing_the_cache():
-  """A deferred probe inherits the contract first, so the refusal happens before any dispatcher.
+def test_v2_auto_probes_and_caches_a_parallel_model():
+  """A deferred probe on an already-parallel transformer installs and caches like any other.
 
-  `enable_cache` cannot see the contract of a deferred adapter -- the probe has not run yet -- so
-  the refusal has to be repeated where the contract is finally known. Waiting for the first forward
-  would leave the dispatchers installed on an already parallel transformer.
+  The probe inherits the contract first; with the parallel refusal gone, a planner that rewrote the
+  block forward does not stop the per-block dispatch.
   """
 
   import cache_dit
@@ -620,12 +619,169 @@ def test_v2_auto_refuses_a_parallel_model_before_installing_the_cache():
   transformer._is_parallelized = True
 
   adapter = AutoBlockAdapter(pipe=pipe, cache_mode="v2")
-  adapter.v2_contract = V2Contract(reject_parallel=True)
   cache_dit.enable_cache(adapter, cache_config=_v2_config())
 
-  with pytest.raises(ValueError, match="rejects parallel use"):
-    pipe(hidden_states=torch.randn(1, 8))
+  pipe(hidden_states=torch.randn(1, 8))
+  pipe(hidden_states=torch.randn(1, 8))
 
-  assert getattr(transformer, "_cache_dit_v2_installer",
-                 None) is None, ("the refusal installed the dispatchers anyway")
-  assert not getattr(transformer, "_is_cached", False)
+  assert getattr(transformer, "_cache_dit_v2_installer", None) is not None
+  assert getattr(transformer, "_is_cached", False)
+
+
+def test_requested_parallel_axes_are_published_and_restored():
+  """The axes are published for the duration of one `enable_cache` call and restored after it.
+
+  Reading an environment variable instead would make the natural command line depend on a process-
+  level switch, so a registered adapter asks what this call requested.
+  """
+
+  from cache_dit.caching.parallel_request import (requested_parallel_axes,
+                                                  reset_requested_parallel_axes,
+                                                  set_requested_parallel_axes)
+
+  assert requested_parallel_axes() is None
+  token = set_requested_parallel_axes(frozenset({"cp_ulysses"}))
+  try:
+    assert requested_parallel_axes() == frozenset({"cp_ulysses"})
+  finally:
+    reset_requested_parallel_axes(token)
+  assert requested_parallel_axes() is None, "the axes leaked past the scope"
+
+
+def test_requested_parallel_axes_name_every_axis():
+  """The published axes are the ones the coordinator later reads, not a subset."""
+
+  from cache_dit.caching.parallel_request import axes_of
+
+  class _Config:
+
+    def __init__(self, **degrees):
+      self.ulysses_size = degrees.get("ulysses_size", 1)
+      self.ring_size = degrees.get("ring_size", 1)
+      self.tp_size = degrees.get("tp_size", 1)
+
+  assert axes_of(None) == frozenset()
+  assert axes_of(_Config()) == frozenset()
+  assert axes_of(_Config(ulysses_size=2)) == frozenset({"cp_ulysses"})
+  assert axes_of(_Config(ulysses_size=2, ring_size=2)) == frozenset({"cp_ulysses", "cp_ring"})
+  assert axes_of(_Config(tp_size=4)) == frozenset({"tp"})
+  assert axes_of(_Config(ulysses_size=2, tp_size=2)) == frozenset({"cp_ulysses", "tp"})
+
+
+def test_v2_surface_allows_an_axis_that_needs_no_pass():
+  """An axis a normalized surface allows but names no pass for must not be refused.
+
+  A planner that only shards submodules inside a block leaves the contract alone, so requiring a
+  normalization pass for it would refuse a combination the surface explicitly allows.
+  """
+
+  from cache_dit.caching.v2.contracts import V2Contract
+  from cache_dit.caching.v2.coordinator import BlockCoordinator
+  from cache_dit.normalization import NormalizedModelContract
+  from cache_dit import ForwardPattern
+
+  surface = NormalizedModelContract(surface_id="axis.probe",
+                                    allowed_parallel_axes=frozenset({"tp"}),
+                                    required_passes_by_axis=())
+  contract = V2Contract(normalized_surface=surface)
+
+  transformer = _UnusedAccumulationTransformer()
+
+  class _TpOnlyConfig:
+
+    ulysses_degree = 1
+    ring_degree = 1
+    tp_size = 2
+
+  transformer._parallelism_config = _TpOnlyConfig()
+  coordinator = BlockCoordinator(transformer=transformer,
+                                 blocks=transformer.transformer_blocks,
+                                 blocks_name="transformer_blocks",
+                                 context_name="probe",
+                                 context_manager=None,
+                                 cache_config=_v2_config(),
+                                 forward_pattern=ForwardPattern.Pattern_3,
+                                 contract=contract)
+  coordinator.validate_parallel()
+
+
+def test_v2_surface_still_requires_a_named_pass():
+  """Naming a pass for an axis keeps requiring it."""
+
+  from cache_dit.caching.v2.contracts import V2Contract
+  from cache_dit.caching.v2.coordinator import BlockCoordinator
+  from cache_dit.normalization import NormalizedModelContract, PassRef
+  from cache_dit import ForwardPattern
+
+  surface = NormalizedModelContract(
+    surface_id="axis.probe",
+    allowed_parallel_axes=frozenset({"tp"}),
+    required_passes_by_axis=(("tp", PassRef(name="axis.probe", version=1)), ),
+  )
+  contract = V2Contract(normalized_surface=surface)
+
+  transformer = _UnusedAccumulationTransformer()
+
+  class _TpOnlyConfig:
+
+    ulysses_degree = 1
+    ring_degree = 1
+    tp_size = 2
+
+  transformer._parallelism_config = _TpOnlyConfig()
+  coordinator = BlockCoordinator(transformer=transformer,
+                                 blocks=transformer.transformer_blocks,
+                                 blocks_name="transformer_blocks",
+                                 context_name="probe",
+                                 context_manager=None,
+                                 cache_config=_v2_config(),
+                                 forward_pattern=ForwardPattern.Pattern_3,
+                                 contract=contract)
+  with pytest.raises(RuntimeError, match="requires normalization pass axis.probe@1"):
+    coordinator.validate_parallel()
+
+
+def test_enable_cache_publishes_parallel_axes_to_a_registered_adapter_factory():
+  """The factory runs inside `enable_cache`, so it can read what this call asked to parallelize."""
+
+  import cache_dit
+  from cache_dit.distributed import ParallelismConfig
+
+  seen = []
+
+  @BlockAdapterRegister.register("_AxisProbe")
+  def _factory(pipe, **kwargs):
+    from cache_dit.caching.parallel_request import requested_parallel_axes
+
+    seen.append(requested_parallel_axes())
+    transformer = pipe.transformer
+    return BlockAdapter(transformer=transformer,
+                        blocks=transformer.transformer_blocks,
+                        blocks_name="transformer_blocks",
+                        forward_pattern=cache_dit.ForwardPattern.Pattern_3)
+
+  class _AxisProbeTransformer(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.transformer_blocks = torch.nn.ModuleList([_Block() for _ in range(4)])
+
+    def forward(self, hidden_states, return_dict=False):
+      for block in self.transformer_blocks:
+        hidden_states = block(hidden_states)
+      return hidden_states
+
+  transformer = _AxisProbeTransformer()
+  # No registered CP planner applies to this toy, so parallelism takes the already-parallelized
+  # path and never needs a process group.
+  transformer._is_parallelized = True
+  cache_dit.enable_cache(transformer,
+                         cache_config=_v2_config(),
+                         parallelism_config=ParallelismConfig(ulysses_size=2))
+
+  expected = [frozenset({"cp_ulysses"})]
+  assert seen == expected, f"the adapter factory did not see the requested axes: {seen}"
+
+  from cache_dit.caching.parallel_request import requested_parallel_axes
+
+  assert requested_parallel_axes() is None, "the axes leaked past enable_cache"

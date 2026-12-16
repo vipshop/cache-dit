@@ -609,7 +609,7 @@ _FAMILIES = {
     pattern=ForwardPattern.Pattern_3,
     blocks_attr="transformer_blocks",
     num_blocks=2,
-    contract={"reject_parallel": True},
+    contract={"hidden_name": "hidden_states"},
   ),
   "wan_vace":
   _Family(
@@ -638,7 +638,6 @@ _FAMILIES = {
       "allowed_kv_modes": {"extract", "cached"},
       "force_compute_kv_modes": {"extract"},
       "auxiliary_kv_modes": {"extract"},
-      "reject_parallel": True,
     },
     overrides={"enable_separate_cfg": True},
   ),
@@ -1276,5 +1275,54 @@ def test_echo_reuses_the_ltx2_functor_and_hits():
     assert _delta(pipe, 1, "compute_blocks") == 1
     assert pipe.pass_stats[1]["cached"] == [1]
     assert _coordinator(transformer).total_apply_cache_calls == 1
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("family_name", ["qwen_image21", "wan_animate2"])
+def test_v2_wraps_a_transformer_a_real_patch_functor_rewrote(family_name):
+  """V2 now wraps whatever block callable a planner or a legacy functor left in place.
+
+  The `_is_patched` guard used to refuse any transformer a PatchFunctor rewrote. That refusal is
+  gone, so this runs a real functor over the model rather than setting the flag by hand: the
+  install has to succeed and the stack has to cache on the rewritten forward.
+  """
+
+  family = _FAMILIES[family_name]
+  transformer = _build(family)
+  family.functor().apply(transformer)
+  assert getattr(transformer, "_is_patched", False), "the functor did not mark the transformer"
+
+  adapter = BlockAdapterRegister.get_adapter(family.pipeline(transformer))
+  cache_dit.enable_cache(adapter, cache_config=_config(max_cached_steps=-1, **family.overrides))
+  try:
+    pipe = adapter.pipe
+    if family_name == "qwen_image21":
+      base = _qwen_image21_batch()
+      kv_cache = QwenImage21KVCache(family.num_blocks)
+      steps = [dict(base, timestep=torch.tensor([1.0]), kv_cache=kv_cache, kv_cache_mode="extract")]
+      steps += [
+        dict(base,
+             timestep=torch.tensor([0.9 - 0.1 * index]),
+             kv_cache=kv_cache,
+             kv_cache_mode="cached") for index in range(3)
+      ]
+    else:
+      generator = _generator()
+      kv_cache = _wan_animate_2_kv_cache()
+      latents = _wan_animate_2_latents(generator)
+      grid_sizes = torch.tensor([[1, _ANIMATE2_GRID, _ANIMATE2_GRID]], dtype=torch.long)
+      steps = [_wan_animate_2_extract(kv_cache, latents, grid_sizes)]
+      steps += [
+        _wan_animate_2_cached(kv_cache, latents, grid_sizes, is_uncondtion=False),
+        _wan_animate_2_cached(kv_cache, latents, grid_sizes, is_uncondtion=True)
+      ] * 2
+    with torch.no_grad():
+      outputs = pipe(steps)
+    assert len(outputs) == len(steps)
+    coordinator = _coordinator(transformer)
+    assert coordinator.total_dispatch_calls == len(steps) * family.num_blocks
+    assert any(stat["cached"]
+               for stat in pipe.pass_stats), ("a functor-rewritten stack never hit the cache")
   finally:
     cache_dit.disable_cache(adapter)
