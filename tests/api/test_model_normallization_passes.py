@@ -599,10 +599,10 @@ def test_normalized_contract_surface_compatibility_and_recipe_equality():
   )
   with pytest.raises(NormalizationGuardError, match="hidden_name"):
     validate_surface_compatibility(conflict)
-  with pytest.raises(NormalizationGuardError, match="reject_parallel"):
-    validate_surface_compatibility(
-      V2Contract(reject_parallel=True,
-                 normalized_surface=NormalizedModelContract(surface_id="test.surface")))
+  # A parallel refusal is no longer part of the contract, so declaring a surface alongside it is
+  # simply accepted.
+  validate_surface_compatibility(
+    V2Contract(normalized_surface=NormalizedModelContract(surface_id="test.surface")))
 
   ref = PassRef("test.signature", 1)
   contract_surface = NormalizedModelContract(surface_id="test.surface", required_passes=(ref, ))

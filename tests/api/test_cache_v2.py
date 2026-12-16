@@ -1211,8 +1211,66 @@ def test_delegating_cached_adapter_subclass_can_install_v2():
   cache_dit.disable_cache(adapter)
 
 
-def test_pending_v2_install_rejects_a_patch_functor_marker_without_leftovers():
-  """A functor that rewrote the module after assembly must not leave dispatchers behind."""
+def test_pending_v2_install_accepts_a_transformer_patched_by_a_parallel_planner():
+  """A parallel planner's PatchFunctor rewrite is expected; v2 wraps the callables it finds.
+
+  The planner marks the transformer parallelized, so the install-time refusal distinguishes this
+  rewrite from a plain v1 lowering pass.
+  """
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  installer = transformer._cache_dit_v2_installer
+  assert installer.installed is False
+
+  transformer._is_parallelized = True
+  transformer._is_patched = True
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert installer.installed is True
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
+
+
+def test_pending_v2_install_accepts_a_transformer_patched_with_parallel_config_only():
+  """A transformer parallelized before cache enable may carry only `_parallelism_config`."""
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  installer = transformer._cache_dit_v2_installer
+  assert installer.installed is False
+
+  class _TpConfig:
+
+    ulysses_degree = 1
+    ring_degree = 1
+    tp_size = 2
+
+  transformer._parallelism_config = _TpConfig()
+  transformer._is_patched = True
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert installer.installed is True
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
+
+
+def test_enable_cache_v2_rejects_an_unparallelized_patched_transformer_at_assembly():
+  """A v1 lowering rewrite without a parallel plan is refused before hooks are assembled."""
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  transformer._is_patched = True
+  with pytest.raises(ValueError, match="PatchFunctor has already rewritten"):
+    cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+
+
+def test_pending_v2_install_rejects_an_unparallelized_patched_transformer_without_leftovers():
+  """A v1 lowering pass without a parallel plan must not leave dispatchers behind."""
 
   transformer = _ToyTransformer(ForwardPattern.Pattern_3)
   adapter = _adapter(transformer, ForwardPattern.Pattern_3)
@@ -1224,7 +1282,7 @@ def test_pending_v2_install_rejects_a_patch_functor_marker_without_leftovers():
   assert installer.records == []
 
   transformer._is_patched = True
-  with pytest.raises(ValueError, match="applied after cache assembly"):
+  with pytest.raises(ValueError, match="PatchFunctor"):
     transformer(**_inputs(ForwardPattern.Pattern_3))
 
   assert installer.records == []
@@ -1238,27 +1296,46 @@ def test_pending_v2_install_rejects_a_patch_functor_marker_without_leftovers():
   assert [block.compute_calls for block in transformer.transformer_blocks] == [0, 0, 0, 0]
 
 
-def test_v2_reject_parallel_contract_stops_the_first_forward_before_installing():
-  """A model with its own parallel planner is refused before any block callable is replaced."""
+def test_v2_accepts_a_parallelized_transformer():
+  """A parallelized transformer still caches: v2 wraps the block callables the planner leaves.
 
-  from cache_dit.caching.v2.contracts import V2Contract
+  A planner that rewrites the block forward does not change the block I/O contract v2 reads, so
+  nothing has to be refused. The toy only marks itself parallelized; the v2 install must still run
+  and the cache must hit.
+  """
 
   transformer = _ToyTransformer(ForwardPattern.Pattern_3)
-  adapter = _adapter(transformer,
-                     ForwardPattern.Pattern_3,
-                     v2_contract=V2Contract(reject_parallel=True))
-  original_block_forwards = [block.forward for block in transformer.transformer_blocks]
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
   cache_dit.enable_cache(adapter, cache_config=_config("v2"))
   installer = transformer._cache_dit_v2_installer
   transformer._is_parallelized = True
 
-  with pytest.raises(RuntimeError, match="custom parallel planner is not available in v2"):
-    transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
 
-  assert installer.records == []
-  assert installer.released
-  assert [block.forward for block in transformer.transformer_blocks] == original_block_forwards
-  assert [block.compute_calls for block in transformer.transformer_blocks] == [0, 0, 0, 0]
+  assert installer.installed
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_stock_surface_keeps_a_ring_only_config_running():
+  """A stock surface keeps a ring-only config running and caching."""
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+
+  class _RingOnlyConfig:
+
+    ulysses_degree = 1
+    ring_degree = 2
+
+  transformer._cp_config = _RingOnlyConfig()
+
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
 
 
 class _MutatingLoopTransformer(torch.nn.Module):

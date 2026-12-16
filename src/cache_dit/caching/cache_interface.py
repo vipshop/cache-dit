@@ -1,5 +1,9 @@
 import copy
 import dataclasses
+import functools
+import inspect
+from contextlib import contextmanager
+
 import torch
 from typing import Any, Tuple, List, Union, Optional
 from diffusers import DiffusionPipeline, ModelMixin
@@ -202,8 +206,8 @@ def enable_cache(
 
   Calling it again with the same mode on a pipeline that is already cached changes nothing: the
   cache keeps running the configuration it was enabled with. Requesting a different mode raises;
-  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor is irreversible, so a
-  functor-based model must be recreated before switching it to v2.
+  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor rewrites the model in
+  place and is irreversible, so recreate the model if you need its unpatched surface back.
 
   Example::
 
@@ -283,6 +287,44 @@ def enable_cache(
   )
 
 
+@contextmanager
+def _published_parallel_axes(parallelism_config):
+  """Publish the axes this call asks for while a registered adapter decides its v2 contract.
+
+  :param parallelism_config: Config passed to `enable_cache`, or None.
+  :returns: A context manager restoring the previous publication on exit.
+  """
+
+  from .parallel_request import axes_of, reset_requested_parallel_axes, set_requested_parallel_axes
+
+  token = set_requested_parallel_axes(axes_of(parallelism_config))
+  try:
+    yield
+  finally:
+    reset_requested_parallel_axes(token)
+
+
+def _publishes_parallel_axes(fn):
+  """Wrap `fn` so the requested axes are published while it runs.
+
+  Both `enable_cache` and the Ray worker reach `_enable_cache_impl`, and a registered adapter reads
+  the requested axes when it is built. Publishing here covers both entry points.
+
+  :param fn: Function taking `parallelism_config` as a parameter.
+  :returns: Wrapped function that publishes the axes for the duration of the call.
+  """
+
+  signature = inspect.signature(fn)
+
+  @functools.wraps(fn)
+  def wrapper(*args, **kwargs):
+    parallelism_config = signature.bind_partial(*args, **kwargs).arguments.get("parallelism_config")
+    with _published_parallel_axes(parallelism_config):
+      return fn(*args, **kwargs)
+
+  return wrapper
+
+
 def _enable_cache_with_ray_impl(
   pipe_or_adapter: Union[
     DiffusionPipeline,
@@ -351,6 +393,7 @@ def _enable_cache_with_ray_impl(
   )
 
 
+@_publishes_parallel_axes
 def _enable_cache_impl(
   # DiffusionPipeline or BlockAdapter
   pipe_or_adapter: Union[
@@ -416,8 +459,8 @@ def _enable_cache_impl(
 
   Calling it again with the same mode on a pipeline that is already cached changes nothing: the
   cache keeps running the configuration it was enabled with. Requesting a different mode raises;
-  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor is irreversible, so a
-  functor-based model must be recreated before switching it to v2.
+  release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor rewrites the model in
+  place and is irreversible, so recreate the model if you need its unpatched surface back.
 
   Example::
 
@@ -590,10 +633,12 @@ def _enable_cache_impl(
                         BlockAdapter) and BlockAdapterRegister.is_supported(pipe_or_adapter):
         # `auto` deliberately bypasses the registry, so a registered adapter's `patch_functor`,
         # `dummy_blocks_names` and hand-picked `blocks` are dropped. Say so instead of letting the
-        # output drift silently.
+        # output drift silently. Under v2 the registered `v2_contract` / `v2_normalization` are
+        # re-read once the probe has described the loop, so those are not part of the warning.
         logger.warning(f"auto=True bypasses the registered BlockAdapter for "
                        f"{pipe_or_adapter.__class__.__name__}: its patch functor, dummy blocks and "
-                       "block selection are not applied. Drop auto=True to use it.")
+                       "block selection are not applied (a parallel planner may still install the "
+                       "model's legacy functor). Drop auto=True to use it.")
       if isinstance(pipe_or_adapter, BlockAdapter):
         # A caller that builds the adapter itself inspects it as soon as `enable_cache` returns
         # (xDiT reads `transformer._context_manager` right away), so the hooks have to be in place
@@ -624,6 +669,20 @@ def _enable_cache_impl(
           logger.warning("auto=True probes on the first inference, i.e. after parallelism and "
                          "quantization have been applied. If the probe fails, set the block "
                          "adapter manually.")
+
+    from .block_adapters.auto_block_adapters import AutoBlockAdapter
+    from .parallel_request import requested_parallel_axes
+
+    if isinstance(pipe_or_adapter, AutoBlockAdapter):
+      axes = requested_parallel_axes()
+      if getattr(pipe_or_adapter, "_requested_parallel_axes", None) != axes:
+        pipe_or_adapter._requested_parallel_axes = axes
+        if (getattr(pipe_or_adapter, "_deferred_transformer", None) is None
+            and getattr(pipe_or_adapter, "blocks", None) is not None
+            and normalize_cache_mode(cache_config.mode) == "v2"):
+          # An adapter probed before `enable_cache` did not see these axes; re-read the registered
+          # contract now that they are known, before cache assembly applies a normalization recipe.
+          pipe_or_adapter._inherit_registry_contract(pipe_or_adapter._resolve_transformers())
 
     if isinstance(
         pipe_or_adapter,
@@ -755,6 +814,13 @@ def _enable_cache_impl(
       extra_parallel_modules = parallelism_config.extra_parallel_modules
       if extra_parallel_modules is not None and pipe is not None:
         extra_parallel_modules = parse_extra_modules(pipe, extra_parallel_modules)
+
+      from .block_adapters.auto_block_adapters import AutoBlockAdapter
+
+      if (isinstance(pipe_or_adapter, AutoBlockAdapter)
+          and getattr(pipe_or_adapter, "_deferred_transformer", None) is not None):
+        # Normalize before the deferred probe's planner can select a legacy PatchFunctor.
+        pipe_or_adapter._prepare_deferred_v2_normalization(transformers)
 
       transformers = _enable_parallelism(transformers, parallelism_config, extra_parallel_modules)
 

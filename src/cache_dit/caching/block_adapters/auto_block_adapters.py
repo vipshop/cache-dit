@@ -18,6 +18,11 @@ from .auto_probe import (
 )
 from .block_adapters import BlockAdapter, FakeDiffusionPipeline
 from .block_registers import BlockAdapterRegister
+from ..parallel_request import (
+  publish_requested_parallel_axes,
+  requested_parallel_axes,
+)
+from ..v2.contracts import V2Contract
 
 from ...logger import init_logger
 from ...utils import iter_transformer_modules
@@ -28,10 +33,32 @@ logger = init_logger(__name__)
 # second stream uses `encoder_hidden_states`; the joint FLUX-style blocks name theirs differently
 # but still return both.
 ENCODER_STATES_KEY = "encoder_hidden_states"
-
 # The arguments that carry a stream evolving from block to block. Everything else a block receives
 # is loop-invariant in a cacheable stack, so it has to look the same in every call.
 _STREAM_ARGS = (HIDDEN_STATES_KEY, ENCODER_STATES_KEY)
+
+# Every `V2Contract` field a registered adapter may set, compared against the default so the
+# inheritance log names only what actually changed.
+_V2_CONTRACT_FIELDS = (
+  "hidden_name",
+  "encoder_name",
+  "hidden_output_index",
+  "readonly_names",
+  "allow_conditional_skips",
+  "force_compute_all",
+  "force_compute_inputs",
+  "auxiliary_inputs",
+  "geometry_inputs",
+  "auxiliary_geometry_inputs",
+  "allowed_kv_modes",
+  "force_compute_kv_modes",
+  "auxiliary_kv_modes",
+  "kv_mode_input",
+  "kv_mode_attribute",
+  "refresh_on_mode_transition",
+  "refresh_kv_modes",
+)
+_DEFAULT_V2_CONTRACT = V2Contract()
 
 
 @dataclasses.dataclass
@@ -497,6 +524,546 @@ def _stack_methods(transformer: torch.nn.Module) -> List[Any]:
       seen.add(id(function))
       unique.append(function)
   return unique
+
+
+def _block_input_names(block: torch.nn.Module) -> Set[str]:
+  """Every parameter name the block's own forward accepts.
+
+  :param block: Block module to inspect.
+  :returns: Parameter names, empty when the signature can not be read.
+  """
+
+  try:
+    return set(inspect.signature(block.forward).parameters) - {"self"}
+  except (TypeError, ValueError):
+    return set()
+
+
+def _block_target_names(loop: ast.For) -> Set[str]:
+  """Names that can be the block callable bound by the loop header.
+
+  `enumerate(...)` binds the index first and the block last, so passing the index to an unrelated
+  method call such as `index.bit_length()` must not look like a block invocation.
+
+  :param loop: The `for` loop to inspect.
+  :returns: Candidate block names.
+  """
+
+  element = _loop_element_name(loop)
+  return {element} if element else _loop_target_names(loop)
+
+
+def _is_block_call(node: ast.AST, loop_targets: Set[str]) -> bool:
+  """Whether a call invokes the loop's block (directly or through a checkpoint helper).
+
+  Passing the loop index to an unrelated call such as `kv_cache.get_double(index)` must not make
+  that call look like a block invocation: only a checkpointing helper receives the block itself
+  as an argument.
+
+  :param node: AST node to inspect.
+  :param loop_targets: Names bound by the loop header.
+  :returns: Whether the node is a call carrying the loop target.
+  """
+
+  if not isinstance(node, ast.Call):
+    return False
+  if _callee_root(node.func) in loop_targets:
+    return True
+  return _is_checkpoint_call(node) and any(
+    isinstance(argument, ast.Name) and argument.id in loop_targets for argument in node.args)
+
+
+def _assignment_targets(target: ast.AST) -> List[ast.AST]:
+  """Flatten nested tuple/list targets into the assignable leaf nodes.
+
+  :param target: Assignment target node.
+  :returns: Leaf assignment targets.
+  """
+
+  if isinstance(target, (ast.Tuple, ast.List)):
+    return [leaf for element in target.elts for leaf in _assignment_targets(element)]
+  if isinstance(target, ast.Starred):
+    return _assignment_targets(target.value)
+  return [target]
+
+
+def _reference_paths(expr: Optional[ast.AST]) -> Set[str]:
+  """Dotted paths loaded by an expression.
+
+  :param expr: Expression to scan, or None.
+  :returns: Plain names and dotted attribute paths read by the expression.
+  """
+
+  paths: Set[str] = set()
+  if expr is None:
+    return paths
+  for node in ast.walk(expr):
+    if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+      path = _attribute_path(node)
+      if path:
+        paths.add(path)
+  return paths
+
+
+def _expr_depends_on_stream(expr: Optional[ast.AST], stream_paths: Set[str],
+                            loop_targets: Set[str]) -> bool:
+  """Whether an expression reads an evolving stream or a block result.
+
+  :param expr: Expression to inspect, or None.
+  :param stream_paths: Paths currently carrying the evolving hidden/encoder streams.
+  :param loop_targets: Names bound by the loop header.
+  :returns: Whether the expression depends on per-layer block output/stream data.
+  """
+
+  if expr is None:
+    return False
+  if any(path in stream_paths for path in _reference_paths(expr)):
+    return True
+  return any(_is_block_call(node, loop_targets) for node in ast.walk(expr))
+
+
+def _is_container_literal(expr: ast.AST) -> bool:
+  """Whether an expression builds a fresh container rather than aliasing a stream.
+
+  :param expr: Expression to classify.
+  :returns: Whether the expression is a list/tuple/set/dict literal or comprehension.
+  """
+
+  return isinstance(expr, (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.ListComp, ast.SetComp,
+                           ast.DictComp, ast.GeneratorExp))
+
+
+def _is_rebind_accumulation(expr: ast.AST, target_paths: List[str]) -> bool:
+  """Whether a self-referencing assignment rebuilds a container instead of the stream.
+
+  `collected = collected + [x]` and `collected = [*collected, x]` keep accumulating into a
+  collection, while `hidden = block(hidden)` or `hidden = hidden + residual` only rebind the stream.
+
+  :param expr: Right-hand side of the assignment.
+  :param target_paths: Dotted paths assigned by the statement.
+  :returns: Whether the statement is a container rebinding accumulation.
+  """
+
+  if not (_reference_paths(expr) & set(target_paths)):
+    return False
+  if _is_container_literal(expr):
+    return True
+  if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.BitOr)):
+    return any(_is_container_literal(side) for side in (expr.left, expr.right))
+  return False
+
+
+def _loop_stream_state(loop: ast.For, loop_targets: Set[str]) -> Tuple[Set[str], Set[str]]:
+  """Paths holding evolving streams inside a loop and paths serving as stream targets.
+
+  The stock loop keeps running under cache v2, so loop-local values, counters and arguments
+  derived from the loop index are recomputed for every layer and are safe. Only values derived
+  from the evolving streams (or a block call result) differ on a cache hit.
+
+  :param loop: The `for` loop to inspect.
+  :param loop_targets: Names bound by the loop header.
+  :returns: `(stream_paths, evolving_targets)`.
+  """
+
+  stream_paths = set(_STREAM_ARGS)
+  evolving_targets = set(_STREAM_ARGS)
+  for node in ast.walk(loop):
+    if not _is_block_call(node, loop_targets):
+      continue
+    for keyword in node.keywords:
+      if keyword.arg in _STREAM_ARGS:
+        path = _attribute_path(keyword.value)
+        if path:
+          stream_paths.add(path)
+          evolving_targets.add(path)
+
+  changed = True
+  while changed:
+    changed = False
+    for node in ast.walk(loop):
+      if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+        continue
+      value = node.value
+      if value is None:
+        continue
+      targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+      target_paths = [path for target in targets for path in _target_paths_for_assignment(target)]
+      if not target_paths:
+        continue
+      if not _expr_depends_on_stream(value, stream_paths, loop_targets):
+        continue
+      if _is_rebind_accumulation(value, target_paths):
+        # `collected = collected + [hidden_states]` is an accumulation, not an alias.
+        continue
+      if _is_container_literal(value):
+        continue
+      for path in target_paths:
+        if path not in stream_paths:
+          stream_paths.add(path)
+          changed = True
+        if path not in evolving_targets:
+          evolving_targets.add(path)
+          changed = True
+  return stream_paths, evolving_targets
+
+
+def _target_paths_for_assignment(target: ast.AST) -> List[str]:
+  """Dotted paths of the plain Name/Attribute leaves of an assignment target.
+
+  :param target: Assignment target node.
+  :returns: Paths for simple targets; empty for tuple-unpacked subscript targets.
+  """
+
+  paths: List[str] = []
+  for leaf in _assignment_targets(target):
+    if isinstance(leaf, (ast.Name, ast.Attribute)):
+      path = _attribute_path(leaf)
+      if path:
+        paths.append(path)
+  return paths
+
+
+def _statement_expressions(statement: ast.stmt) -> List[ast.AST]:
+  """Expressions directly owned by a statement, excluding nested statement bodies.
+
+  :param statement: Statement to inspect.
+  :returns: Direct expression children.
+  """
+
+  if isinstance(statement, ast.Expr):
+    return [statement.value]
+  if isinstance(statement, ast.Assign):
+    return [statement.value]
+  if isinstance(statement, ast.AnnAssign):
+    return [statement.value] if statement.value is not None else []
+  if isinstance(statement, ast.AugAssign):
+    return [statement.value]
+  if isinstance(statement, ast.Return):
+    return [statement.value] if statement.value is not None else []
+  if isinstance(statement, (ast.If, ast.While)):
+    return [statement.test]
+  if isinstance(statement, ast.For):
+    return [statement.iter]
+  if isinstance(statement, ast.With):
+    return [item.context_expr for item in statement.items]
+  if isinstance(statement, ast.Assert):
+    return [statement.test]
+  return []
+
+
+def _nested_statement_blocks(statement: ast.stmt) -> List[List[ast.stmt]]:
+  """Nested statement lists under a compound statement.
+
+  :param statement: Statement to inspect.
+  :returns: Child statement blocks.
+  """
+
+  if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+    return []
+  blocks: List[List[ast.stmt]] = []
+  for field in ("body", "orelse", "finalbody"):
+    block = getattr(statement, field, None)
+    if isinstance(block, list) and block and isinstance(block[0], ast.stmt):
+      blocks.append(block)
+  if isinstance(statement, ast.Try):
+    for handler in statement.handlers:
+      blocks.append(handler.body)
+  if isinstance(statement, ast.Match):
+    for case in statement.cases:
+      blocks.append(case.body)
+  return blocks
+
+
+def _stream_accumulation_paths(loop: ast.For, stream_paths: Set[str], evolving_targets: Set[str],
+                               loop_targets: Set[str]) -> Dict[str, Tuple[int, str]]:
+  """Paths the loop body accumulates from evolving stream data and state.
+
+  Only mutations whose written value depends on an evolving stream or block call can differ on a
+  cache hit; loop-local counters, index-keyed argument dicts and in-place stream writes are either
+  recomputed every layer or caught by the transport guard. Container mutation shapes include
+  `values.append(x)`, `values[i] = x`, `values += [x]` and the rebinding form
+  `values = values + [x]`. Guarded and nested statements are included because v2 runs the loop
+  body for every block.
+
+  :param loop: The `for` loop to scan.
+  :param stream_paths: Paths carrying the evolving hidden/encoder streams.
+  :param evolving_targets: Paths that are stream targets rather than accumulators.
+  :param loop_targets: Names bound by the loop header.
+  :returns: Mapping of accumulated path to `(lineno, source)`.
+  """
+
+  mutated: Dict[str, Tuple[int, str]] = {}
+
+  def record(path: Optional[str], node: ast.AST, source: str) -> None:
+    if path and path not in evolving_targets:
+      mutated.setdefault(path, (node.lineno, source))
+
+  def visit(statements: List[ast.stmt]) -> None:
+    for statement in statements:
+      source = ast.unparse(statement)
+      if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        value = statement.value
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        if _expr_depends_on_stream(value, stream_paths, loop_targets):
+          for target in targets:
+            for leaf in _assignment_targets(target):
+              if isinstance(leaf, ast.Subscript):
+                base = _subscript_base_path(leaf.value)
+                record(base, leaf, source)
+              else:
+                path = _attribute_path(leaf)
+                if path is None or path in evolving_targets:
+                  continue
+                if isinstance(statement, ast.AugAssign) or (path in _reference_paths(value)):
+                  record(path, leaf, source)
+      for expression in _statement_expressions(statement):
+        for node in ast.walk(expression):
+          if (not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute)
+              or node.func.attr not in _MUTATING_METHODS):
+            continue
+          path = _subscript_base_path(node.func.value)
+          if path is None or path in evolving_targets:
+            continue
+          arguments = list(node.args) + [keyword.value for keyword in node.keywords]
+          if any(
+              _expr_depends_on_stream(argument, stream_paths, loop_targets)
+              for argument in arguments):
+            record(path, node, source)
+      for child in _nested_statement_blocks(statement):
+        visit(child)
+
+  visit(loop.body)
+  return mutated
+
+
+def _attribute_path(node: ast.AST) -> Optional[str]:
+  """Dotted path of a name or attribute chain, e.g. `buf` or `self.buf`.
+
+  :param node: Expression to flatten.
+  :returns: The path, or None for anything that is not a plain name chain.
+  """
+
+  parts: List[str] = []
+  while isinstance(node, ast.Attribute):
+    parts.append(node.attr)
+    node = node.value
+  if not isinstance(node, ast.Name):
+    return None
+  parts.append(node.id)
+  return ".".join(reversed(parts))
+
+
+def _subscript_base_path(node: ast.AST) -> Optional[str]:
+  """Dotted path of the container a nested subscript writes into.
+
+  :param node: Base expression of a subscript target.
+  :returns: The container path, or None when it is not a name/attribute chain.
+  """
+
+  while isinstance(node, ast.Subscript):
+    node = node.value
+  return _attribute_path(node)
+
+
+def _path_alias_groups(tree: ast.AST) -> Dict[str, Set[str]]:
+  """Group paths that a simple assignment aliases to one another.
+
+  `folder = collected` makes both names refer to the same container, so a mutation recorded on one
+  must match a consumption of the other.
+
+  :param tree: Parsed function source.
+  :returns: Mapping from each aliased path to every path in its group.
+  """
+
+  parent: Dict[str, str] = {}
+
+  def find(path: str) -> str:
+    parent.setdefault(path, path)
+    while parent[path] != path:
+      parent[path] = parent[parent[path]]
+      path = parent[path]
+    return path
+
+  def union(left: str, right: str) -> None:
+    root_left, root_right = find(left), find(right)
+    if root_left != root_right:
+      parent[root_right] = root_left
+
+  for node in ast.walk(tree):
+    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+      continue
+    target = node.targets[0]
+    if not isinstance(target, (ast.Name, ast.Attribute)):
+      continue
+    target_path = _attribute_path(target)
+    value_path = (_attribute_path(node.value) if isinstance(node.value,
+                                                            (ast.Name, ast.Attribute)) else None)
+    if target_path and value_path and target_path != value_path:
+      union(target_path, value_path)
+
+  groups: Dict[str, Set[str]] = {}
+  for path in parent:
+    groups.setdefault(find(path), set()).add(path)
+  aliases: Dict[str, Set[str]] = {}
+  for group in groups.values():
+    if len(group) > 1:
+      for path in group:
+        aliases[path] = group
+  return aliases
+
+
+def _alias_closure(paths: Set[str], aliases: Dict[str, Set[str]]) -> Set[str]:
+  """Expand paths with every alias that shares the same container.
+
+  :param paths: Paths to expand.
+  :param aliases: Alias groups from :func:`_path_alias_groups`.
+  :returns: The expanded path set.
+  """
+
+  expanded = set(paths)
+  for path in list(paths):
+    expanded |= aliases.get(path, set())
+  return expanded
+
+
+def _loop_derived_consumers(loop: ast.For, consumed: Set[str], aliases: Dict[str,
+                                                                             Set[str]]) -> Set[str]:
+  """Add loop-body values whose derived result is consumed after the loop.
+
+  A collection consumed only through a loop-local value -- `total = sum(collected)` inside the
+  loop, `return total` after it -- still makes the accumulation observable, so propagate
+  consumption backwards through loop-body assignments.
+
+  :param loop: The `for` loop to inspect.
+  :param consumed: Paths read after the loop.
+  :param aliases: Alias groups from :func:`_path_alias_groups`.
+  :returns: The expanded consumed path set.
+  """
+
+  known = _alias_closure(consumed, aliases)
+  changed = True
+  while changed:
+    changed = False
+    for statement in ast.walk(loop):
+      if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        continue
+      targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+      target_paths = {path for target in targets for path in _target_paths_for_assignment(target)}
+      if not _alias_closure(target_paths, aliases) & known:
+        continue
+      added = _alias_closure(_reference_paths(statement.value), aliases) - known
+      if added:
+        known |= added
+        changed = True
+  return known
+
+
+def _names_read_after_loop(loop: ast.For) -> Set[str]:
+  """Paths the enclosing function reads once the loop has finished.
+
+  A per-layer accumulation only corrupts a result when something consumes it afterwards: while the
+  loop runs, cache v2 hands every skipped block the same reconstructed tensor, so a collection that
+  nobody reads afterwards stays correct. The statements after the loop are collected along the chain
+  of enclosing bodies, so a loop nested in an `if` or a `with` still sees the consumer that follows
+  the enclosing block.
+
+  :param loop: The `for` loop to scan.
+  :returns: Dotted paths loaded after the loop.
+  """
+
+  read: Set[str] = set()
+  node: ast.AST = loop
+  while node is not None:
+    parent_body = getattr(node, "_cache_dit_parent_body", None)
+    if not parent_body:
+      break
+    try:
+      position = parent_body.index(node)
+    except ValueError:
+      break
+    for statement in parent_body[position + 1:]:
+      for sub in ast.walk(statement):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+          read.add(sub.id)
+        elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
+          path = _attribute_path(sub)
+          if path:
+            read.add(path)
+    node = getattr(node, "_cache_dit_parent_node", None)
+  return read
+
+
+def _check_v2_loop_body_accumulation(transformer: torch.nn.Module, stack_name: str) -> None:
+  """Reject a loop that accumulates per-layer state and consumes it after the loop.
+
+  Cache v2 wraps each block in place and leaves the upstream loop running, so the loop-body
+  statements v1 rejects are still executed per block here. What v2 cannot reproduce is the *value*
+  a skipped block hands back: it replays the reconstructed tensor by identity, so a collection
+  filled inside the loop ends up holding one value for every skipped layer instead of each layer's
+  own output. Nothing of that is observable in the probe calls -- the block inputs keep their
+  identity, so v2's transport guard never fires -- which is why the loop body is read statically.
+
+  Only accumulation read after the loop is refused. An unused accumulation is harmless under v2,
+  and refusing it would give back the loop-body support that separates v2 from v1.
+
+  :param transformer: Transformer whose methods are inspected.
+  :param stack_name: Dotted attribute path of the block list.
+  :raises ValueError: When a per-layer collection is read after the loop.
+  """
+
+  details: List[str] = []
+  seen: Set[Tuple[int, str]] = set()
+  for function in _stack_methods(transformer):
+    try:
+      source = inspect.getsource(function)
+    except (OSError, TypeError):
+      continue
+    try:
+      tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+      continue
+    _annotate_parent_bodies(tree)
+    aliases = _path_alias_groups(tree)
+    for node in ast.walk(tree):
+      if not (isinstance(node, ast.For) and _iterates_stack(node.iter, stack_name)
+              and _uses_loop_target(node)):
+        continue
+      consumed = _names_read_after_loop(node)
+      loop_targets = _block_target_names(node)
+      stream_paths, evolving_targets = _loop_stream_state(node, loop_targets)
+      accumulated = _stream_accumulation_paths(node, stream_paths, evolving_targets, loop_targets)
+      consumed = _loop_derived_consumers(node, consumed, aliases)
+      for name, (lineno, code) in sorted(accumulated.items()):
+        if name in consumed and (lineno, name) not in seen:
+          seen.add((lineno, name))
+          details.append(f"line {lineno} `{code}` fills '{name}' per layer, and '{name}' is read "
+                         "after the loop")
+
+  if not details:
+    return
+
+  raise ValueError(
+    f"Stack '{stack_name}' cannot be cached in v2: the `for` loop over it accumulates per-layer "
+    f"state that is read afterwards -- {'; '.join(details)}. Cache v2 replays the cached residual "
+    "by identity, so every skipped block hands the loop the same reconstructed tensor and the "
+    "collection collapses onto one value for all of them. Exclude the stack with "
+    "`exclude_blocks_names`, set the block adapter manually, or register an adapter whose "
+    "`V2Contract(force_compute_all=True)` computes every layer.")
+
+
+def _annotate_parent_bodies(tree: ast.AST) -> None:
+  """Record the statement list and owner each node lives in, so a loop can look past itself.
+
+  :param tree: Parsed function source.
+  """
+
+  for node in ast.walk(tree):
+    for field in ("body", "orelse", "finalbody"):
+      statements = getattr(node, field, None)
+      if isinstance(statements, list):
+        for statement in statements:
+          statement._cache_dit_parent_body = statements
+          statement._cache_dit_parent_node = node
 
 
 def _parameter_aliases(transformer: torch.nn.Module) -> Dict[str, str]:
@@ -1247,6 +1814,11 @@ class AutoBlockAdapter(BlockAdapter):
   cache_mode: Optional[str] = None
 
   def __post_init__(self):
+    if not hasattr(self, "_requested_parallel_axes"):
+      # Keep the axes of the `enable_cache` call this adapter was built in: a deferred probe runs
+      # on the first inference, after the contextvar has been reset, and still has to resolve the
+      # same registered contract/surface an eager probe would.
+      self._requested_parallel_axes = requested_parallel_axes()
     if self.skip_post_init:
       return
 
@@ -1454,6 +2026,190 @@ class AutoBlockAdapter(BlockAdapter):
     self.check_forward_pattern = False
     if self.has_separate_cfg is False:
       self.has_separate_cfg = BlockAdapterRegister.has_separate_cfg(self.pipe)
+    if normalize_cache_mode(self.cache_mode) == "v2":
+      self._inherit_registry_contract(transformers)
+
+  def _prepare_deferred_v2_normalization(self, transformers: List[torch.nn.Module]) -> None:
+    """Apply the registered v2 normalization recipe before parallelism plans the transformer.
+
+    A deferred probe runs on the first inference, after `enable_cache` has already applied
+    parallelism. A model whose CP planner expects its surface to be normalized (Qwen-Image 2.1)
+    would otherwise see no `NormalizationRecord` and fall back to a legacy v1 PatchFunctor, landing
+    on a different surface than an eager probe. Applying the registered recipe here keeps both
+    entry points on the same surface; the probe still validates the contract before adopting it.
+
+    :param transformers: Denoisers that are about to be parallelized.
+    """
+
+    if normalize_cache_mode(self.cache_mode) != "v2":
+      return
+    if getattr(self, "_deferred_transformer", None) is None:
+      return
+    contract = self.v2_contract
+    recipe = self.v2_normalization
+    if recipe is None and contract == _DEFAULT_V2_CONTRACT:
+      axes = getattr(self, "_requested_parallel_axes", None)
+      try:
+        if axes is not None and requested_parallel_axes() is None:
+          with publish_requested_parallel_axes(axes):
+            registered = self._resolve_registered_adapter(transformers)
+        else:
+          registered = self._resolve_registered_adapter(transformers)
+      except (AssertionError, AttributeError, TypeError, KeyError, ValueError) as exc:
+        logger.warning(f"auto=True could not read the registered adapter's v2 contract for "
+                       f"{self.pipe.__class__.__name__} ({type(exc).__name__}: {exc}); keeping the "
+                       "contract the probe inferred.")
+        registered = None
+      if registered is not None:
+        self._pending_registered_adapter = registered
+        registered_contract = getattr(registered, "v2_contract", None)
+        if registered_contract is not None:
+          contract = registered_contract
+        recipe = getattr(registered, "v2_normalization", None)
+    if recipe is None:
+      return
+    from ...normalization.pipeline import apply_v2_normalization_recipe
+
+    for transformer in transformers:
+      if isinstance(transformer, torch.nn.Module):
+        apply_v2_normalization_recipe(transformer, contract, recipe)
+
+  def _inherit_registry_contract(self, transformers: List[torch.nn.Module]) -> None:
+    """Adopt the registered `v2_contract` / `v2_normalization` when they match what the probe saw.
+
+    `auto=True` deliberately bypasses the adapter registry, which drops the registered contract as
+    well: a default `V2Contract()` leaves `force_compute_all`, `force_compute_inputs`,
+    `readonly_names` and `allow_conditional_skips` empty, so v2 caches surfaces the registered
+    adapter would compute in full. The contract is only adopted when its stream
+    names agree with the block inputs the probe observed -- a registered `hidden_name="x"` or
+    `encoder_name=None` describes a different loop than the one the probe just read, and adopting
+    it would bind the wrong stream instead of failing.
+
+    The registry's `patch_functor` is not carried over: v2 never applies it, and v1 would install a
+    functor picked by class-name prefix onto a model the probe already described, irreversibly.
+
+    :param transformers: The denoisers the probe described.
+    :raises ValueError: When a registered contract contradicts the observed block inputs.
+    """
+
+    if self.v2_contract != _DEFAULT_V2_CONTRACT or self.v2_normalization is not None:
+      # The caller (or `from_legacy`) already said what contract to use; overwriting it would drop
+      # a `force_compute_all` the caller asked for and cache a surface it must compute in full.
+      logger.info(f"auto=True keeps the v2 contract passed to "
+                  f"{self.__class__.__name__} and does not read the registered one.")
+      return
+
+    registered = getattr(self, "_pending_registered_adapter", None)
+    if registered is not None:
+      self._pending_registered_adapter = None
+    else:
+      axes = getattr(self, "_requested_parallel_axes", None)
+      try:
+        if axes is not None and requested_parallel_axes() is None:
+          with publish_requested_parallel_axes(axes):
+            registered = self._resolve_registered_adapter(transformers)
+        else:
+          registered = self._resolve_registered_adapter(transformers)
+      except (AssertionError, AttributeError, TypeError, KeyError, ValueError) as exc:
+        # A factory may assert on a pipeline shape the probe did not expect. That is not a contract
+        # conflict, so the default contract stays -- but say so rather than dropping it silently.
+        logger.warning(f"auto=True could not read the registered adapter's v2 contract for "
+                       f"{self.pipe.__class__.__name__} ({type(exc).__name__}: {exc}); keeping the "
+                       "contract the probe inferred.")
+        return
+
+    if registered is None:
+      return
+
+    contract = getattr(registered, "v2_contract", None)
+    if contract is None:
+      return
+
+    # Each denoiser is checked on its own: the contract is applied to all of them, so one that
+    # never receives the declared stream must not hide behind another that does.
+    surface = getattr(contract, "normalized_surface", None)
+    if surface is not None and surface.surface_id != "stock":
+      # A normalized surface overrides the stock names at run time (`BlockContract`), so comparing
+      # the stock fields would let a surface that renames a stream pass the check unnoticed.
+      declared_hidden = surface.hidden_name
+      declared_encoder = surface.encoder_name
+    else:
+      declared_hidden = contract.hidden_name
+      declared_encoder = contract.encoder_name
+
+    conflicts = []
+    all_patterns = self.forward_pattern
+    for index, (transformer, stacks) in enumerate(
+        zip(transformers, self.blocks if len(transformers) > 1 else [self.blocks])):
+      patterns = all_patterns if len(transformers) == 1 else all_patterns[index]
+      if not isinstance(patterns, (list, tuple)):
+        patterns = (patterns, )
+      observed = set()
+      for blocks in stacks:
+        observed |= _block_input_names(blocks[0])
+      if not observed:
+        logger.warning(f"auto=True could not read block signatures for "
+                       f"{transformer.__class__.__name__}; skipping the v2 contract stream checks "
+                       f"for {self.pipe.__class__.__name__}.")
+        continue
+      if declared_hidden not in observed:
+        conflicts.append(f"{transformer.__class__.__name__}: hidden_name="
+                         f"'{declared_hidden}' is not a block input (observed: "
+                         f"{sorted(observed)})")
+      # A hidden-only loop never reads `encoder_name` (`BlockContract.bind` ignores it when the
+      # observed pattern is `Forward_H_only`), so the default contract's encoder name must not be
+      # treated as a conflict for e.g. Qwen-Image 2.1, whose blocks take only `hidden_states`.
+      hidden_only = bool(patterns) and all(
+        getattr(pattern, "Forward_H_only", False) for pattern in patterns)
+      if declared_encoder is None:
+        if not hidden_only:
+          conflicts.append(f"{transformer.__class__.__name__}: encoder_name=None contradicts the "
+                           f"observed two-stream loop (observed: {sorted(observed)})")
+      elif declared_encoder not in observed and not hidden_only:
+        conflicts.append(f"{transformer.__class__.__name__}: encoder_name="
+                         f"'{declared_encoder}' is not a block input (observed: "
+                         f"{sorted(observed)})")
+    if conflicts:
+      raise ValueError(
+        f"The registered adapter for {self.pipe.__class__.__name__} declares a v2 contract that "
+        f"contradicts what the auto probe observed: {'; '.join(conflicts)}. A registered contract "
+        "describes the loop the adapter was written for; adopting it for a different one would "
+        "bind the wrong stream. Drop `auto=True` to use the registered adapter.")
+
+    inherited = [
+      name for name in _V2_CONTRACT_FIELDS
+      if getattr(contract, name) != getattr(_DEFAULT_V2_CONTRACT, name)
+    ]
+    surface_declared = getattr(contract, "normalized_surface", None)
+    has_surface = surface_declared is not None and surface_declared.surface_id != "stock"
+    if not inherited and not has_surface and registered.v2_normalization is None:
+      return
+
+    self.v2_contract = contract
+    self.v2_normalization = registered.v2_normalization
+    logger.info(f"auto=True inherited the registered v2 contract for "
+                f"{self.pipe.__class__.__name__}: {', '.join(inherited) or 'defaults'}.")
+
+  def _resolve_registered_adapter(self, transformers: List[torch.nn.Module]):
+    """Look the registry up by pipeline first, then by denoiser class.
+
+    A transformer-only adapter carries a `FakeDiffusionPipeline` placeholder, whose class name
+    matches no registered prefix, while the denoiser the probe described may well have one.
+
+    :param transformers: The denoisers the probe described.
+    :returns: The registered adapter, or None when no prefix matches.
+    """
+
+    registered = BlockAdapterRegister.get_adapter(self.pipe, skip_post_init=True)
+    if registered is not None:
+      return registered
+    if not isinstance(self.pipe, FakeDiffusionPipeline):
+      return None
+    for transformer in transformers:
+      registered = BlockAdapterRegister.get_adapter(transformer, skip_post_init=True)
+      if registered is not None:
+        return registered
+    return None
 
   def _probe_one(
     self,
@@ -1514,6 +2270,11 @@ class AutoBlockAdapter(BlockAdapter):
       if normalize_cache_mode(self.cache_mode) != "v2":
         _check_loop_body_invariants(calls, stack.name)
         branch_names |= _check_loop_body_source(transformer, stack.name)
+      else:
+        # v2 keeps the loop, so only the accumulation whose result is consumed afterwards is
+        # unsafe: a skipped block replays one reconstructed tensor into every slot of the
+        # collection, and the block inputs keep their identity, so no runtime guard sees it.
+        _check_v2_loop_body_accumulation(transformer, stack.name)
       pattern = _infer_pattern(calls, stack.name)
       logger.info(f"Auto selected stack '{stack.name}': {stack.blocks[0].__class__.__name__} "
                   f"x{len(stack.blocks)}, pattern {pattern}, "

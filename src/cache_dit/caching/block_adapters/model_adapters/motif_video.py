@@ -67,7 +67,6 @@ def motif_video_adapter(pipe, **kwargs) -> BlockAdapter:
     check_num_outputs=False,
     has_separate_cfg=has_separate_cfg,
     patch_functor=MotifVideoPatchFunctor(),
-    # The model ships its own CP planner, which v2 does not implement.
-    v2_contract=V2Contract(reject_parallel=True),
+    v2_contract=V2Contract(),
     **kwargs,
   )

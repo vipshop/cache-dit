@@ -36,7 +36,6 @@ class V2Contract:
   :param kv_mode_attribute: Mode attribute read from the container or its first layer.
   :param refresh_on_mode_transition: Refresh before a cacheable read following a forced pass.
   :param refresh_kv_modes: Read modes that trigger the transition refresh; defaults to ``inject``.
-  :param reject_parallel: Whether the model has a custom parallel planner that v2 does not implement.
   :param normalized_surface: Optional normalized model surface contract consumed instead of stock fields.
   """
 
@@ -57,7 +56,6 @@ class V2Contract:
   kv_mode_attribute: str = "mode"
   refresh_on_mode_transition: bool = False
   refresh_kv_modes: Optional[frozenset[str]] = None
-  reject_parallel: bool = False
   normalized_surface: NormalizedModelContract = dataclasses.field(
     default_factory=NormalizedModelContract)
 

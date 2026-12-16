@@ -282,7 +282,7 @@ def install(transformer, stack_name, coordinator):
 
 ### 6.4 与 CP / TP / 量化的交互
 
-- **CP**：v1 要求 `Bn >= 1`（`cache_interface.py::check_min_bn_blocks`）且 Fn 残差按 split hook 切分。v2 的跳过区间不变，但「被跳过的 block 不执行」意味着 CP 的 per-block 通信也一并跳过——需要确认这与 v1 的整段跳过在数值上等价。
+- **CP**：v1 要求 `Bn >= 1`（`cache_interface.py::check_min_bn_blocks`）且 Fn 残差按 split hook 切分。v2 的跳过区间不变，但「被跳过的 block 不执行」意味着 CP 的 per-block 通信也一并跳过——需要确认这与 v1 的整段跳过在数值上等价。**2026-12-16 收口**：`V2Contract.reject_parallel` 已整体移除，CP/TP/hybrid 直接跑在 per-block dispatch 上；`NormalizedModelContract.allowed_parallel_axes` / `required_passes_by_axis` 只声明 normalized surface 的轴与必需 pass，不是并行开关。命中决策标量 `CachedContextManager.similarity` 已在各 rank 间 `all_reduce`，因此不会出现 rank 判决分叉；残余风险是 stock surface 未声明轴时不校验布局（未知轴仅告警一次），见覆盖矩阵。
 - **TP**：v1 的 `similarity()` 里 `mean_diff / mean_t1` 走 `all_reduce(AVG)`。v2 决策点仍在 Fn 段之后，语义不变。
 - **量化**：无显式耦合，但 per-block wrapper 与 TorchAO / SVDQ 替换 Linear 的顺序需要验证。
 - **compile**：v2 的调度与判定状态机放在 `@torch.compiler.disable` 的 `prepare_block_dispatch` / `finish_block_dispatch` 里（每次 block 两个 graph break），`original_forward` 留在被 trace 的 wrapper 路径中；regional compile（`compile_repeated_blocks` / `--compile-config 'transformer'`）与 whole-module `torch.compile(..., fullgraph=False)` 均可把 block 计算编进图（`full_graph=True` / CUDA Graph 仍拒绝）。wrapper 默认参数只放不透明 `__slots__` `BlockDispatchHandle` 与 captured `original_forward`：实测把可变容器/per-block int 默认参数或 bound-method `self` 放进被 trace 路径会生成 guard，撞默认 `recompile_limit=8` 后静默退回 eager；`self` 经 `_forward.__self__` 走结构化 guard 无 ID_MATCH。真正的重编译风险在逐 block 不同 tensor shape（按 shape 特化，默认 limit=8 时第 9 个起退回 eager；cache-dit CLI `set_compile_configs` 会把 limit 抬到 1024/8192）；当前验收只覆盖同构 stack。
@@ -327,7 +327,7 @@ def install(transformer, stack_name, coordinator):
 2. **per-block hook 的 Python 开销**。40 层 × 30 步 = 1200 次调度/图；与 compile 的交互未知，可能吃掉 Inductor 收益。diffusers 的答案是「`@torch.compiler.disable` 只包判定、block 本体照常进图」（§11.2 第 7 条），需要实测再决定是否默认启用。**2026-12-15 已按该模式落地**（见 §6.4 与 §12）：每 block 两次 disabled helper 调用对应两个 graph break，block 本体在默认 inductor 下进图；默认尺寸 GPU 端到端 v2+compile 相对 v2 eager 在各模型约快 10%，`Cache V2 Stats` 与 eager 一致。异构 per-block shape 栈的 Dynamo 退化风险仍待排查。
 3. **step 边界判定**。transformer-only 路径没有 pipeline 层的 reset，条件跳过又让「调用次数 == N」不成立。§3.3 的 (a)/(b) 双策略需要实测确认；diffusers 用 `CacheContext` 显式传参解决了它（§11.2 第 1 条），但它的 reset 责任在调用方，漏调即静默复用上一条 prompt 的 cache（§11.3 第 7 条）——v2 需要自动护栏。
 4. **切片循环**（Motif-Video）与**多 stack 交错**（FLUX.3 per-modality）的协调器语义未定。v1 的 `_calls_for_stack` 用「恰好一次、连续、容器序」拒绝这类 stack；FBC 把所有 stack 摊平成一条链（`first_block_cache.py:229-236`），对交错双流不感知。v2 要么支持要么继续拒绝。
-5. **CP / TP 下的决策一致性与通信簿记**。v1 的 `similarity` 走 `all_reduce(AVG)` 但没有分歧处理；FBC 干脆没有 `all_reduce`（各 rank 判决可能分叉）。应借鉴 SeaCache 的双票同步 + 分歧即全算（§11.2 第 5 条），并明确规定「跳过 block 时 offload/CP 簿记是否仍执行」（§11.3 第 3 条）。
+5. **CP / TP 下的决策一致性与通信簿记（2026-12-16 已收口）**。v1 的 `similarity` 走 `all_reduce(AVG)`，v2 沿用该归约，命中判决标量在各 rank 逐比特一致；`V2Contract.reject_parallel` 已移除，CP/TP/hybrid 可在 per-block dispatch 上运行（实测见覆盖矩阵）。剩余风险是 stock surface 的并行轴默认放行（未知轴告警一次），以及未验证的模型/轴组合需继续按矩阵补真机臂。
 6. **B 类 functor 的契约推断**是 v2 里最难的一块：探针能观测契约，但「把 single block 补成 double block 的契约」是改写，不是推断。diffusers 的 `TransformerBlockMetadata` registry（§11.2 第 3 条）表明这类元数据可以声明式维护，不必改写 forward。
 7. **v1 与 v2 共存期的状态隔离**：context 命名、buffers、统计口径必须完全一致，否则 `summary()` 会给出无法比较的数字。
 8. **单 block / 极小 stack 的边界**：FBC 在 N=1 时 `pop(0)` / `pop(-1)` 直接 `IndexError`（§11.3 第 6 条），v2 的游标需要显式处理。

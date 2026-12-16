@@ -206,10 +206,6 @@ def validate_surface_compatibility(contract) -> None:
   surface = resolve_normalized_contract(contract)
   if surface is None:
     return
-  if getattr(contract, "reject_parallel", False):
-    raise NormalizationGuardError(
-      "normalized surface cannot be combined with V2Contract.reject_parallel=True; declare "
-      "allowed_parallel_axes on the NormalizedModelContract instead.")
   defaults = {
     "hidden_name": "hidden_states",
     "encoder_name": "encoder_hidden_states",

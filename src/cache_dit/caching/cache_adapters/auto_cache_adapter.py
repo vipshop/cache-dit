@@ -129,7 +129,7 @@ class AutoCacheAdapter(CachedAdapter):
         and any(getattr(item, "_is_patched", False) for item in transformers)):
       raise ValueError(
         "AutoBlockAdapter applied a legacy v1 patch_functor before the effective cache mode was "
-        "known; cache v2 requires the stock transformer contract. Recreate the model without a "
+        "known; the transformer is already rewritten for v1. Recreate the model without a "
         "patch_functor for v2, or use mode=v1.")
     transformer = transformers[0]
     pipe = pipe_or_adapter.pipe
