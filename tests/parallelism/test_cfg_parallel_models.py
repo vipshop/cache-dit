@@ -18,7 +18,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 _STEPS = 4
-_KINDS = ("qwen", "wan", "wan_dual", "cogvideox")
+_KINDS = ("qwen", "wan", "wan_dual", "cogvideox", "zimage")
 
 
 def _clone(value):
@@ -420,6 +420,55 @@ def _exercise_cached(kind, device, parallel_kwargs=None, reduce_guard=None):
     cache_dit.disable_cache(pipe)
 
 
+def _exercise_zimage_embeddings(device):
+  from diffusers import FlowMatchEulerDiscreteScheduler, ZImagePipeline, ZImageTransformer2DModel
+  from cache_dit import DBCacheConfig, ParallelismConfig, ParamsModifier, disable_cache, enable_cache
+
+  torch.manual_seed(7)
+  transformer = ZImageTransformer2DModel(in_channels=4,
+                                         dim=128,
+                                         n_layers=2,
+                                         n_refiner_layers=1,
+                                         n_heads=1,
+                                         n_kv_heads=1,
+                                         cap_feat_dim=16).to(device).eval()
+  pipe = ZImagePipeline(scheduler=FlowMatchEulerDiscreteScheduler(),
+                        vae=None,
+                        text_encoder=None,
+                        tokenizer=None,
+                        transformer=transformer)
+  pipe.set_progress_bar_config(disable=True)
+  args = dict(
+    prompt_embeds=[torch.randn(tokens, 16, device=device) for tokens in (41, 17)],
+    negative_prompt_embeds=[torch.randn(tokens, 16, device=device) for tokens in (16, 35)],
+    latents=torch.randn(4, 4, 4, 4, device=device),
+    num_images_per_prompt=2,
+    num_inference_steps=_STEPS,
+    guidance_scale=3.0,
+    height=32,
+    width=32,
+    output_type="latent",
+  )
+  with torch.inference_mode():
+    reference = pipe(**_clone(args)).images
+    # Use one actual ParamsModifier and keep all steps in warmup to compare the
+    # exact forward path while the cache adapters are installed.
+    cache = DBCacheConfig(Fn_compute_blocks=1,
+                          Bn_compute_blocks=0,
+                          max_warmup_steps=_STEPS,
+                          enable_separate_cfg=False)
+    enable_cache(pipe,
+                 cache_config=cache,
+                 params_modifiers=ParamsModifier(cache_config=cache),
+                 parallelism_config=ParallelismConfig(cfg_size=2),
+                 attention_backend="native")
+    try:
+      actual = pipe(**_clone(args)).images
+      torch.testing.assert_close(actual, reference, rtol=3e-4, atol=3e-4)
+    finally:
+      disable_cache(pipe)
+
+
 def _run_model_rank(rank, init_file, cuda, kind):
   torch.set_num_threads(1)
   device = torch.device("cuda", rank) if cuda else torch.device("cpu")
@@ -431,6 +480,9 @@ def _run_model_rank(rank, init_file, cuda, kind):
                           world_size=2,
                           timeout=timedelta(seconds=120))
   try:
+    if kind == "zimage":
+      _exercise_zimage_embeddings(device)
+      return
     _exercise_uncached(kind, device, rank, batch=1)
     _exercise_uncached(kind, device, rank, batch=2)
     if kind == "qwen":
