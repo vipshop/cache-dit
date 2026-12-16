@@ -15,10 +15,10 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
-from ..kernels.overlap import (
-  Fp8OverlapSession,
-  fp8_overlap_plans,
-  open_fp8_overlap_session,
+from ..kernels.gc_tp import (
+  GcTpSession,
+  gc_tp_plans,
+  open_gc_tp_session,
 )
 from ..platforms import current_platform
 from ..utils import iter_transformer_modules
@@ -108,7 +108,37 @@ def _collect_entries(
   return groups
 
 
-def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[Fp8OverlapSession]:
+def _attached_sessions(transformers: Sequence[torch.nn.Module]) -> list[GcTpSession]:
+  """Return every distinct session currently attached to ``transformers``.
+
+  :param transformers: Transformer modules to inspect.
+  :returns: Deduplicated active sessions.
+  """
+
+  sessions: dict[int, GcTpSession] = {}
+  for transformer in transformers:
+    for session in getattr(transformer, "_cache_dit_tp_overlap_sessions", None) or ():
+      sessions[id(session)] = session
+  return list(sessions.values())
+
+
+def _tp_overlap_rebind_roots(module: torch.nn.Module) -> list[torch.nn.Module]:
+  """Return every module that has to re-enable TP overlap after quantization replaced layers.
+
+  :param module: Module passed to :func:`cache_dit.quantization.quantize`.
+  :returns: ``module`` plus every live session owner still attached to it.
+  """
+
+  roots: dict[int, torch.nn.Module] = {id(module): module}
+  for session in _attached_sessions([module]):
+    for owner_ref in getattr(session, "_cache_dit_tp_overlap_owners", ()):
+      owner = owner_ref()
+      if owner is not None:
+        roots.setdefault(id(owner), owner)
+  return list(roots.values())
+
+
+def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[GcTpSession]:
   """Attach dynamic SM120 GEMM + PCIe AR/RS/AG overlap sessions across eligible TP layers.
 
   Merges all eligible native FP8, SVDQ W8A8, and BF16 ``RowParallelLinear`` /
@@ -137,10 +167,10 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[Fp8Overla
   if any(entry.is_active for entries in groups.values() for entry in entries):
     raise RuntimeError("TP overlap is already active on one or more layers.")
 
-  sessions: list[Fp8OverlapSession] = []
+  sessions: list[GcTpSession] = []
   try:
     for group, entries in groups.items():
-      session = open_fp8_overlap_session(group, [entry.spec for entry in entries])
+      session = open_gc_tp_session(group, [entry.spec for entry in entries])
       sessions.append(session)
       for entry, plan_id in zip(entries, session.bindings):
         session.add_detach(entry.bind(plan_id))
@@ -169,7 +199,7 @@ def release_tp_overlap(pipe_or_module: object) -> None:
     item for _, candidate in iter_transformer_modules(pipe_or_module)
     for item in (candidate if isinstance(candidate, (list, tuple)) else (candidate, ))
   ]
-  sessions: dict[int, Fp8OverlapSession] = {}
+  sessions: dict[int, GcTpSession] = {}
   for module in modules:
     owner = (module
              if "_cache_dit_tp_overlap_sessions" in module.__dict__ else unwrap_module(module))
@@ -239,7 +269,7 @@ def tp_overlap_context(
                      for m in rows))) for entry in entries]
   requests = [((m, entry.spec[0], entry.spec[1]), entry.spec[2], None, entry.spec[3])
               for entry, planned_rows in entry_rows for m in planned_rows]
-  with fp8_overlap_plans(active_group, requests) as keys:
+  with gc_tp_plans(active_group, requests) as keys:
     detaches: list[Callable[[], None]] = []
     try:
       plan_ids = iter(keys)

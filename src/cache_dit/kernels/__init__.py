@@ -66,17 +66,17 @@ from .svdquant import svdq_quantize_w4a8
 from .svdquant import svdq_quantize_w6a6
 
 __all__ = [
-  "fp8_overlap_plans",
-  "overlap_bf16_allgather_gemm",
-  "overlap_bf16_gemm_allreduce",
-  "overlap_bf16_gemm_reducescatter",
-  "overlap_fp8_allgather_gemm",
-  "overlap_fp8_gemm_allreduce",
-  "overlap_fp8_scaled_gemm_allreduce",
-  "overlap_fp8_scaled_gemm_reducescatter",
-  "overlap_svdq_w8a8_allgather_gemm",
-  "overlap_svdq_w8a8_gemm_allreduce",
-  "overlap_svdq_w8a8_gemm_reducescatter",
+  "gc_tp_plans",
+  "gc_tp_bf16_allgather_gemm",
+  "gc_tp_bf16_gemm_allreduce",
+  "gc_tp_bf16_gemm_reducescatter",
+  "gc_tp_fp8_allgather_gemm",
+  "gc_tp_fp8_gemm_allreduce",
+  "gc_tp_fp8_scaled_gemm_allreduce",
+  "gc_tp_fp8_scaled_gemm_reducescatter",
+  "gc_tp_svdq_w8a8_allgather_gemm",
+  "gc_tp_svdq_w8a8_gemm_allreduce",
+  "gc_tp_svdq_w8a8_gemm_reducescatter",
   "ulysses_fN_o_permute_quant",
   "ulysses_fN_o_permute_dequant",
   "ulysses_fN_per_token_quant",
@@ -143,26 +143,26 @@ __all__ = [
   "svdq_quantize_w6a6",
 ]
 
-_LAZY_OVERLAP_EXPORTS = frozenset({
-  "fp8_overlap_plans",
-  "overlap_bf16_allgather_gemm",
-  "overlap_bf16_gemm_allreduce",
-  "overlap_bf16_gemm_reducescatter",
-  "overlap_fp8_allgather_gemm",
-  "overlap_fp8_gemm_allreduce",
-  "overlap_fp8_scaled_gemm_allreduce",
-  "overlap_fp8_scaled_gemm_reducescatter",
-  "overlap_svdq_w8a8_allgather_gemm",
-  "overlap_svdq_w8a8_gemm_allreduce",
-  "overlap_svdq_w8a8_gemm_reducescatter",
+_LAZY_GC_TP_EXPORTS = frozenset({
+  "gc_tp_plans",
+  "gc_tp_bf16_allgather_gemm",
+  "gc_tp_bf16_gemm_allreduce",
+  "gc_tp_bf16_gemm_reducescatter",
+  "gc_tp_fp8_allgather_gemm",
+  "gc_tp_fp8_gemm_allreduce",
+  "gc_tp_fp8_scaled_gemm_allreduce",
+  "gc_tp_fp8_scaled_gemm_reducescatter",
+  "gc_tp_svdq_w8a8_allgather_gemm",
+  "gc_tp_svdq_w8a8_gemm_allreduce",
+  "gc_tp_svdq_w8a8_gemm_reducescatter",
 })
 
 
 def __getattr__(name: str):
-  if name in _LAZY_OVERLAP_EXPORTS:
-    from . import overlap
+  if name in _LAZY_GC_TP_EXPORTS:
+    from . import gc_tp
 
-    value = getattr(overlap, name)
+    value = getattr(gc_tp, name)
     globals()[name] = value
     return value
   raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

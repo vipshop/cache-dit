@@ -246,10 +246,10 @@ class SVDQW8A8ShardLinear(SVDQW8A8Linear, TpShardLinearMixin):
       # slice view, which triggers AOTAutograd slice_scatter and alters downstream fusion.
       dist.all_reduce(out, op=dist.ReduceOp.SUM, group=spec.group)
     else:
-      from ...kernels import overlap as overlap_ops
+      from ...kernels import gc_tp as gc_tp_ops
 
-      out = overlap_ops.overlap_svdq_w8a8_gemm_allreduce(qact, self.qweight, ascales, self.wscales,
-                                                         lora_act, lora_up, plan, rows)
+      out = gc_tp_ops.gc_tp_svdq_w8a8_gemm_allreduce(qact, self.qweight, ascales, self.wscales,
+                                                     lora_act, lora_up, plan, rows)
     out = out[:rows, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
     return out if self.bias is None else out + self.bias[:self.out_features]
 

@@ -1,4 +1,4 @@
-"""SM120 row-segmented FP8, SVDQ W8A8, and BF16 GEMM + PCIe AR/RS/AG overlap on a TP group."""
+"""SM120 gc_tp: row-segmented FP8, SVDQ W8A8, and BF16 GEMM + PCIe AR/RS/AG overlap on a TP group."""
 
 import math
 import os
@@ -20,17 +20,17 @@ from .fp8 import _MODE_TO_ID
 logger = init_logger(__name__)
 
 __all__ = [
-  "fp8_overlap_plans",
-  "overlap_bf16_allgather_gemm",
-  "overlap_bf16_gemm_allreduce",
-  "overlap_bf16_gemm_reducescatter",
-  "overlap_fp8_allgather_gemm",
-  "overlap_fp8_gemm_allreduce",
-  "overlap_fp8_scaled_gemm_allreduce",
-  "overlap_fp8_scaled_gemm_reducescatter",
-  "overlap_svdq_w8a8_allgather_gemm",
-  "overlap_svdq_w8a8_gemm_allreduce",
-  "overlap_svdq_w8a8_gemm_reducescatter",
+  "gc_tp_plans",
+  "gc_tp_bf16_allgather_gemm",
+  "gc_tp_bf16_gemm_allreduce",
+  "gc_tp_bf16_gemm_reducescatter",
+  "gc_tp_fp8_allgather_gemm",
+  "gc_tp_fp8_gemm_allreduce",
+  "gc_tp_fp8_scaled_gemm_allreduce",
+  "gc_tp_fp8_scaled_gemm_reducescatter",
+  "gc_tp_svdq_w8a8_allgather_gemm",
+  "gc_tp_svdq_w8a8_gemm_allreduce",
+  "gc_tp_svdq_w8a8_gemm_reducescatter",
 ]
 
 Shape = tuple[int, int, int]
@@ -55,6 +55,8 @@ _COLLECTIVE_TO_ID: dict[str, int] = {
   "reduce_scatter": 1,
   "all_gather": 2,
 }
+# Collectives whose plan splits rows into chunks that every rank must agree on.
+_ROW_CHUNKED_COLLECTIVES = ("all_reduce", "reduce_scatter")
 
 
 def _is_capturing() -> bool:
@@ -323,6 +325,34 @@ def _rs_row_plans(
   return local_rows, peer_rows
 
 
+def _negotiate_schedule_k(
+  group: dist.ProcessGroup,
+  size: int,
+  layer_k_pads: Sequence[int],
+) -> list[int]:
+  """Agree on one padded K per row-chunked layer so every rank derives the same row schedule.
+
+  A row-parallel layer shards K across ranks, so an odd full K padded per rank leaves each rank with
+  a different physical Kpad. The row schedule depends on K, and every chunk boundary has to match
+  the peer (ReduceScatter local/peer chunks, AllReduce chunk spans), so the schedule uses the group-
+  maximum Kpad on every rank instead of the rank-local one.
+
+  :param group: TP process group.
+  :param size: TP group size.
+  :param layer_k_pads: Rank-local padded K of each row-chunked layer, in layer order.
+  :returns: Group-agreed padded K per layer, in the same order.
+  """
+
+  local = list(layer_k_pads)
+  if not local:
+    return []
+  gathered: list[list[int]] = [local] * size
+  dist.all_gather_object(gathered, local, group=group)
+  if any(len(pads) != len(local) for pads in gathered):
+    raise ValueError("TP ranks must agree on the number of row-chunked gc_tp layers")
+  return [max(pads[idx] for pads in gathered) for idx in range(len(local))]
+
+
 def _first_group_error(group: dist.ProcessGroup, size: int, exc: RuntimeError | None) -> str | None:
   errors: list[str | None] = [None] * size
   dist.all_gather_object(errors, None if exc is None else str(exc), group=group)
@@ -347,11 +377,15 @@ class _DynamicScaledPlan:
     *,
     collective: str = "all_reduce",
     rank: int = 0,
+    schedule_k_pad: int | None = None,
   ) -> None:
     self._native_plan = native_plan
     self._workspace: object | None = workspace
     self._n_pad = n_pad
     self._k_pad = k_pad
+    # Row-parallel ReduceScatter ranks may hold different local padded K, so the row schedule is
+    # derived from the group-agreed K instead of the rank-local one (see _negotiate_rs_schedule_k).
+    self._schedule_k_pad = k_pad if schedule_k_pad is None else schedule_k_pad
     self._mode = mode
     self._mode_id = _MODE_SPECS[mode].mode_id
     self._collective = collective
@@ -370,7 +404,7 @@ class _DynamicScaledPlan:
         m,
         self._n_pad,
         None,
-        k_pad=self._k_pad,
+        k_pad=self._schedule_k_pad,
         tp_size=self._tp_size,
         device=self._device,
         collective="all_reduce",
@@ -382,7 +416,7 @@ class _DynamicScaledPlan:
         self._mode,
         m,
         self._n_pad,
-        self._k_pad,
+        self._schedule_k_pad,
         self._tp_size,
         self._rank,
         self._device,
@@ -406,11 +440,11 @@ class _DynamicScaledPlan:
       return plan
     if capturing:
       raise RuntimeError(
-        f"Cannot lazily build overlap plan for (m={m}, batch_size={batch_size}, "
+        f"Cannot lazily build gc_tp plan for (m={m}, batch_size={batch_size}, "
         f"collective={self._collective!r}) during CUDA Graph capture; warm up eagerly first.")
     workspace = self._workspace
     if workspace is None:
-      raise RuntimeError("Dynamic overlap plan was called after session teardown")
+      raise RuntimeError("Dynamic gc_tp plan was called after session teardown")
     plan = self._build_plan(workspace, m, batch_size)
     self._cache[key] = plan
     evict_key = (next((k for k in self._cache if k != key and k not in self._pinned_keys), None)
@@ -550,7 +584,7 @@ class _IpcWorkspace:
       dist.get_rank(self.group)
     except ValueError:
       logger.warning(
-        "TP overlap process group was destroyed before IPC teardown; releasing local memory "
+        "gc_tp process group was destroyed before IPC teardown; releasing local memory "
         "without group barriers.")
       self._release(plan_ids)
       self.local = None
@@ -569,8 +603,8 @@ class _IpcWorkspace:
     self.local = None
 
 
-class Fp8OverlapSession:
-  """Persistent group-scoped dynamic overlap session with idempotent ordered teardown."""
+class GcTpSession:
+  """Persistent group-scoped dynamic gc_tp session with idempotent ordered teardown."""
 
   def __init__(self, ipc: _IpcWorkspace, plan_ids: Sequence[int], bindings: list[int]) -> None:
     self._ipc = ipc
@@ -698,7 +732,7 @@ def _open_ipc_workspace(
   if first_error is None:
     ws_exc: RuntimeError | None = None
     try:
-      workspace = ops.overlap_pcie_workspace(slabs, group.rank(), include_flashinfer)
+      workspace = ops.gc_tp_pcie_workspace(slabs, group.rank(), include_flashinfer)
     except RuntimeError as exc:
       ws_exc = exc
     first_error = _first_group_error(group, size, ws_exc)
@@ -730,7 +764,7 @@ def _negotiate_group(
     env_error = "SM120 required"
   elif not _HAS_ORDERED_EFFECTS:
     env_error = "PyTorch ordered custom-op effects required"
-  elif ops is None or not hasattr(ops, "overlap_fp8_plan"):
+  elif ops is None or not hasattr(ops, "gc_tp_fp8_plan"):
     env_error = "install a Cache-DiT CUDA wheel built with SM120a"
   elif os.getenv("NCCL_P2P_DISABLE") == "1" or p2p_level == "LOC":
     env_error = "NCCL_P2P_DISABLE=1 and NCCL_P2P_LEVEL=LOC are incompatible with tp_overlap"
@@ -750,7 +784,7 @@ def _negotiate_group(
   dist.all_gather_object(peers, local_state, group=group)
   for peer in peers:
     if peer.request_error is not None:
-      raise ValueError(f"Invalid overlap plan on a TP rank: {peer.request_error}")
+      raise ValueError(f"Invalid gc_tp plan on a TP rank: {peer.request_error}")
     if peer.signature != signature:
       raise ValueError("TP ranks must agree on output shapes, modes, and row counts")
   if not signature:
@@ -774,16 +808,16 @@ def _validate_sp_collective(
   tp_size: int,
 ) -> str | None:
   if tp_size != 2:
-    # TODO(tp-sp): extend RS/AG overlap beyond TP2 (e.g. TP4 Copy Engine).
+    # TODO(tp-sp): extend RS/AG gc_tp beyond TP2 (e.g. TP4 Copy Engine).
     return f"tp_overlap with {collective!r} requires TP2, got TP{tp_size}"
   if mode not in ("per_row", "per_block", "bf16", "svdq_w8a8"):
-    return f"Unsupported mode {mode!r} for {collective!r} overlap"
+    return f"Unsupported mode {mode!r} for {collective!r} gc_tp"
   if collective == "all_gather" and mode == "bf16" and k_pad % 8:
-    return f"BF16 all_gather overlap requires K multiple of 8, got K={k_pad}"
+    return f"BF16 all_gather gc_tp requires K multiple of 8, got K={k_pad}"
   return None
 
 
-def _validate_overlap_spec(
+def _validate_gc_tp_spec(
   n_pad: int,
   k_pad: int,
   mode: str | None,
@@ -794,9 +828,9 @@ def _validate_overlap_spec(
 ) -> str | None:
   spec = _MODE_SPECS.get(mode)
   if spec is None or (not allow_unit and mode is None):
-    return f"Unsupported overlap mode {mode!r}"
+    return f"Unsupported gc_tp mode {mode!r}"
   if collective not in _COLLECTIVE_TO_ID:
-    return f"Unsupported overlap collective {collective!r}"
+    return f"Unsupported gc_tp collective {collective!r}"
   if n_pad <= 0 or k_pad <= 0 or n_pad % spec.n_align or k_pad % spec.k_align:
     return f"Invalid physical N or K (Npad={n_pad}, Kpad={k_pad}) for mode {mode!r}"
   if collective in ("reduce_scatter", "all_gather"):
@@ -820,15 +854,15 @@ def _native_plan_args(
   return (workspace, *shape, (), mode_id, _COLLECTIVE_TO_ID[collective], batch_size)
 
 
-def open_fp8_overlap_session(
+def open_gc_tp_session(
   group: dist.ProcessGroup,
   layer_specs: Sequence[tuple[int, int, str] | tuple[int, int, str, str]],
-) -> Fp8OverlapSession:
-  """Open a group-scoped dynamic overlap session for TP AR/RS/AG FP8, SVDQ W8A8, and BF16 layers.
+) -> GcTpSession:
+  """Open a group-scoped dynamic gc_tp session for TP AR/RS/AG FP8, SVDQ W8A8, and BF16 layers.
 
   :param group: TP2 or TP4 process group.
   :param layer_specs: Per-layer ``(Npad, Kpad, mode[, collective])`` tuples in module order.
-  :returns: Active :class:`Fp8OverlapSession`.
+  :returns: Active :class:`GcTpSession`.
   """
   size = group.size()
   if size not in _DYNAMIC_TP_SIZES:
@@ -843,12 +877,12 @@ def open_fp8_overlap_session(
     elif len(entry) == 4:
       normalized.append(entry)
     else:
-      raise ValueError(f"Expected 3- or 4-tuple overlap layer spec, got {entry!r}.")
+      raise ValueError(f"Expected 3- or 4-tuple gc_tp layer spec, got {entry!r}.")
   # Defer local validation errors into the group all_gather so mismatched ranks fail together
   # without deadlocking healthy peers waiting on the collective.
   request_error: str | None = None
   for n_pad, k_pad, mode, collective in normalized:
-    request_error = _validate_overlap_spec(n_pad, k_pad, mode, collective, size, allow_unit=False)
+    request_error = _validate_gc_tp_spec(n_pad, k_pad, mode, collective, size, allow_unit=False)
     if request_error is not None:
       break
 
@@ -859,8 +893,15 @@ def open_fp8_overlap_session(
     [(((k_pad, ) if collective == "all_gather" else (n_pad, )), mode, collective)
      for n_pad, k_pad, mode, collective in normalized],
   )
-  native_plan = ops.overlap_fp8_plan
+  native_plan = ops.gc_tp_fp8_plan
   max_cap = _max_workspace_capacity_bytes(size, native_plan)
+  # Negotiate before mapping the IPC workspace so a disagreement fails without leaking symmetric memory.
+  schedule_k = iter(
+    _negotiate_schedule_k(
+      group,
+      size,
+      [k_pad for _, k_pad, _, collective in normalized if collective in _ROW_CHUNKED_COLLECTIVES],
+    ))
   # Dynamic TP2/TP4 sessions only run CE-capable modes (never unit E4M3 or TP8), halving slab VRAM.
   include_flashinfer = False
   capacity = native_plan.workspace_bytes(max_cap, size, include_flashinfer)
@@ -887,11 +928,14 @@ def open_fp8_overlap_session(
         f"Cannot allocate tp_overlap ReduceScatter scratch: {first_error}") from scratch_exc
 
   rank = group.rank()
-  key_to_id: dict[tuple[int, int, str, str], int] = {}
+  # ReduceScatter plans are keyed by the negotiated schedule K as well, so two layers that share a
+  # rank-local spec but negotiated different schedule K never reuse one row schedule.
+  key_to_id: dict[tuple[int, int, str, str, int | None], int] = {}
   dynamic_plans: dict[int, _DynamicScaledPlan] = {}
   bindings: list[int] = []
   for n_pad, k_pad, mode, collective in normalized:
-    key = (n_pad, k_pad, mode, collective)
+    schedule_k_pad = next(schedule_k) if collective in _ROW_CHUNKED_COLLECTIVES else None
+    key = (n_pad, k_pad, mode, collective, schedule_k_pad)
     plan_id = key_to_id.get(key)
     if plan_id is None:
       plan_id = next(_plan_ids)
@@ -906,6 +950,7 @@ def open_fp8_overlap_session(
         device=device,
         collective=collective,
         rank=rank,
+        schedule_k_pad=schedule_k_pad,
       )
     bindings.append(plan_id)
   _plans.update(dynamic_plans)
@@ -918,7 +963,7 @@ def open_fp8_overlap_session(
       len(bindings),
       len(dynamic_plans),
     )
-  return Fp8OverlapSession(ipc, list(dynamic_plans), bindings)
+  return GcTpSession(ipc, list(dynamic_plans), bindings)
 
 
 def _unpack_plan_request(
@@ -931,15 +976,15 @@ def _unpack_plan_request(
     return shape, mode, counts, collective, 1
   if len(req) == 5:
     return req
-  raise ValueError(f"Expected 3-, 4-, or 5-tuple overlap plan request, got {req!r}.")
+  raise ValueError(f"Expected 3-, 4-, or 5-tuple gc_tp plan request, got {req!r}.")
 
 
 @contextmanager
-def fp8_overlap_plans(
+def gc_tp_plans(
   group: dist.ProcessGroup,
   requests: Sequence[PlanRequest],
 ) -> Iterator[list[int]]:
-  """Share GEMM + PCIe AR/RS/AG overlap plans and one IPC mapping across a TP group.
+  """Share GEMM + PCIe AR/RS/AG gc_tp plans and one IPC mapping across a TP group.
 
   Each request is ``((M, Npad, Kpad), mode, row_counts[, collective[, batch_size]])``. Native FP8
   scale modes (``per_row``, ``per_tensor``, ``per_block``), ``bf16``, and ``svdq_w8a8`` produce
@@ -964,7 +1009,7 @@ def fp8_overlap_plans(
       request_error = "Expected positive int batch_size"
       break
     m, n, k = shape
-    request_error = _validate_overlap_spec(n, k, mode, collective, size, allow_unit=True)
+    request_error = _validate_gc_tp_spec(n, k, mode, collective, size, allow_unit=True)
     if request_error is not None:
       break
     if collective != "all_reduce" and counts is not None:
@@ -974,10 +1019,10 @@ def fp8_overlap_plans(
       parsed.append(((m, n, k), mode, None, collective, batch_size))
       continue
     if batch_size != 1:
-      request_error = "AllReduce overlap expects batch_size == 1"
+      request_error = "AllReduce gc_tp expects batch_size == 1"
       break
     if mode == "svdq_w8a8" and m % 128:
-      request_error = "SVDQ W8A8 overlap requires M multiple of 128"
+      request_error = "SVDQ W8A8 gc_tp requires M multiple of 128"
       break
     if counts is not None and (any(type(r) is not int or r <= 0
                                    for r in counts) or sum(counts) != m):
@@ -1005,9 +1050,15 @@ def fp8_overlap_plans(
     return
 
   ops, device = negotiated
-  native_plan = ops.overlap_fp8_plan
+  native_plan = ops.gc_tp_fp8_plan
   max_cap = _max_workspace_capacity_bytes(size, native_plan)
   rank = group.rank()
+  schedule_k = iter(
+    _negotiate_schedule_k(
+      group,
+      size,
+      [shape[2] for shape, _, _, collective, _ in parsed if collective in _ROW_CHUNKED_COLLECTIVES],
+    ))
 
   specs: list[tuple[Shape, str | None, tuple[int, ...], tuple[int, ...], str, int]] = []
   for shape, mode, counts, collective, batch_size in parsed:
@@ -1018,7 +1069,7 @@ def fp8_overlap_plans(
         m,
         n,
         counts,
-        k_pad=k,
+        k_pad=next(schedule_k),
         tp_size=size,
         device=device,
         collective="all_reduce",
@@ -1029,7 +1080,7 @@ def fp8_overlap_plans(
       local_rows, peer_rows = _rs_row_plans(mode,
                                             m,
                                             n,
-                                            k,
+                                            next(schedule_k),
                                             size,
                                             rank,
                                             device,
@@ -1146,19 +1197,19 @@ def _check_ag_local_rows(local_rows: int, global_m: int, batch_size: int) -> Non
 def _require_plan(plan: int, label: str = "FP8") -> object:
   plan_obj = _plans.get(plan)
   if plan_obj is None:
-    raise ValueError(f"Unknown or expired {label} overlap plan id: {plan}")
+    raise ValueError(f"Unknown or expired {label} gc_tp plan id: {plan}")
   return plan_obj
 
 
-@torch.library.custom_op("cache_dit_cuda_ops::overlap_fp8_gemm_allreduce",
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_fp8_gemm_allreduce",
                          mutates_args=(),
                          device_types="cuda")
-def overlap_fp8_gemm_allreduce(a: torch.Tensor, weight: torch.Tensor, plan: int) -> torch.Tensor:
+def gc_tp_fp8_gemm_allreduce(a: torch.Tensor, weight: torch.Tensor, plan: int) -> torch.Tensor:
   """Compute the replicated unit-scale E4M3 GEMM + AllReduce result ``[M, Npad]``.
 
   :param a: Quantized E4M3 activation ``[M, Kpad]`` on CUDA.
   :param weight: Quantized E4M3 weight ``[Npad, Kpad]`` on CUDA.
-  :param plan: Active unit-scale plan id created by ``fp8_overlap_plans``.
+  :param plan: Active unit-scale plan id created by ``gc_tp_plans``.
   :returns: Replicated E4M3 output ``[M, Npad]``.
   """
   plan_obj = _require_plan(plan)
@@ -1167,16 +1218,16 @@ def overlap_fp8_gemm_allreduce(a: torch.Tensor, weight: torch.Tensor, plan: int)
   return out
 
 
-@overlap_fp8_gemm_allreduce.register_fake
+@gc_tp_fp8_gemm_allreduce.register_fake
 def _fake_e4m3(a: torch.Tensor, weight: torch.Tensor, plan: int) -> torch.Tensor:
   _check_matrices(a, weight, 16)
   return a.new_empty((a.size(0), weight.size(0)))
 
 
-@torch.library.custom_op("cache_dit_cuda_ops::overlap_fp8_scaled_gemm_allreduce",
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_fp8_scaled_gemm_allreduce",
                          mutates_args=(),
                          device_types="cuda")
-def overlap_fp8_scaled_gemm_allreduce(
+def gc_tp_fp8_scaled_gemm_allreduce(
   a: torch.Tensor,
   weight: torch.Tensor,
   a_scale: torch.Tensor,
@@ -1189,7 +1240,7 @@ def overlap_fp8_scaled_gemm_allreduce(
   :param weight: Quantized E4M3 weight ``[Npad, Kpad]`` on CUDA.
   :param a_scale: FP32 activation scale tensor matching the plan's granularity.
   :param w_scale: FP32 weight scale tensor matching the plan's granularity.
-  :param plan: Active scaled plan id created by ``fp8_overlap_plans``.
+  :param plan: Active scaled plan id created by ``gc_tp_plans``.
   :returns: Replicated BF16 output ``[M, Npad]``.
   """
   plan_obj = _require_plan(plan)
@@ -1198,7 +1249,7 @@ def overlap_fp8_scaled_gemm_allreduce(
   return out
 
 
-@overlap_fp8_scaled_gemm_allreduce.register_fake
+@gc_tp_fp8_scaled_gemm_allreduce.register_fake
 def _fake_bf16(a: torch.Tensor, weight: torch.Tensor, a_scale: torch.Tensor, w_scale: torch.Tensor,
                plan: int) -> torch.Tensor:
   _check_matrices(a, weight, 8)
@@ -1206,10 +1257,10 @@ def _fake_bf16(a: torch.Tensor, weight: torch.Tensor, a_scale: torch.Tensor, w_s
   return a.new_empty((a.size(0), weight.size(0)), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("cache_dit_cuda_ops::overlap_bf16_gemm_allreduce",
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_bf16_gemm_allreduce",
                          mutates_args=(),
                          device_types="cuda")
-def overlap_bf16_gemm_allreduce(x: torch.Tensor, weight: torch.Tensor, plan: int) -> torch.Tensor:
+def gc_tp_bf16_gemm_allreduce(x: torch.Tensor, weight: torch.Tensor, plan: int) -> torch.Tensor:
   """Sum rank-local bias-free BF16 GEMMs into replicated BF16 ``[M, N]``.
 
   Callers with ``bias=True`` add bias once after the reduction (unlike DTensor's rank-0 ``addmm``
@@ -1217,8 +1268,8 @@ def overlap_bf16_gemm_allreduce(x: torch.Tensor, weight: torch.Tensor, plan: int
 
   :param x: Contiguous BF16 activation ``[M, K]`` on CUDA.
   :param weight: Contiguous BF16 weight ``[N, K]`` on CUDA (``N % 8 == 0``).
-  :param plan: Active BF16 overlap plan id created by ``open_fp8_overlap_session`` or
-    ``fp8_overlap_plans``.
+  :param plan: Active BF16 gc_tp plan id created by ``open_gc_tp_session`` or
+    ``gc_tp_plans``.
   :returns: Replicated BF16 output ``[M, N]``.
   """
   plan_obj = _require_plan(plan, "BF16")
@@ -1227,16 +1278,16 @@ def overlap_bf16_gemm_allreduce(x: torch.Tensor, weight: torch.Tensor, plan: int
   return out
 
 
-@overlap_bf16_gemm_allreduce.register_fake
+@gc_tp_bf16_gemm_allreduce.register_fake
 def _fake_bf16_dense(x: torch.Tensor, weight: torch.Tensor, plan: int) -> torch.Tensor:
   _check_bf16_matrices(x, weight)
   return x.new_empty((x.size(0), weight.size(0)), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("cache_dit_cuda_ops::overlap_svdq_w8a8_gemm_allreduce",
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_svdq_w8a8_gemm_allreduce",
                          mutates_args=(),
                          device_types="cuda")
-def overlap_svdq_w8a8_gemm_allreduce(
+def gc_tp_svdq_w8a8_gemm_allreduce(
   act: torch.Tensor,
   wgt: torch.Tensor,
   ascales: torch.Tensor,
@@ -1254,8 +1305,8 @@ def overlap_svdq_w8a8_gemm_allreduce(
   :param wscales: Per-output-channel FP32 weight scales ``[Npad]`` on CUDA.
   :param lora_act: Optional BF16 LoRA-down activation ``[Mpad, rank]``, paired with ``lora_up``.
   :param lora_up: Optional BF16 LoRA-up weight ``[Npad, rank]``, paired with ``lora_act``.
-  :param plan: Active SVDQ W8A8 overlap plan id created by ``open_fp8_overlap_session`` or
-    ``fp8_overlap_plans``.
+  :param plan: Active SVDQ W8A8 gc_tp plan id created by ``open_gc_tp_session`` or
+    ``gc_tp_plans``.
   :param logical_m: Unpadded valid row count ``0 < logical_m <= Mpad`` to reduce across ranks.
   :returns: Replicated BF16 output ``[Mpad, Npad]`` (rows ``< logical_m`` reduced).
   """
@@ -1285,7 +1336,7 @@ def _check_svdq_lora(
                  and lora_act.dim() == 2 and lora_act.size(0) == rows and lora_act.size(1) == rank)
 
 
-@overlap_svdq_w8a8_gemm_allreduce.register_fake
+@gc_tp_svdq_w8a8_gemm_allreduce.register_fake
 def _fake_svdq_w8a8(
   act: torch.Tensor,
   wgt: torch.Tensor,
@@ -1323,10 +1374,10 @@ def _resolve_rs_local_m(total_rows: int, batch_size: int, plan: int, local_m: in
   return local_m
 
 
-@torch.library.custom_op("cache_dit_cuda_ops::overlap_fp8_scaled_gemm_reducescatter",
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_fp8_scaled_gemm_reducescatter",
                          mutates_args=(),
                          device_types="cuda")
-def overlap_fp8_scaled_gemm_reducescatter(
+def gc_tp_fp8_scaled_gemm_reducescatter(
   a: torch.Tensor,
   weight: torch.Tensor,
   a_scale: torch.Tensor,
@@ -1343,7 +1394,7 @@ def overlap_fp8_scaled_gemm_reducescatter(
   return out
 
 
-@overlap_fp8_scaled_gemm_reducescatter.register_fake
+@gc_tp_fp8_scaled_gemm_reducescatter.register_fake
 def _fake_fp8_scaled_rs(
   a: torch.Tensor,
   weight: torch.Tensor,
@@ -1359,10 +1410,10 @@ def _fake_fp8_scaled_rs(
   return a.new_empty((batch_size * out_m, weight.size(0)), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("cache_dit_cuda_ops::overlap_bf16_gemm_reducescatter",
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_bf16_gemm_reducescatter",
                          mutates_args=(),
                          device_types="cuda")
-def overlap_bf16_gemm_reducescatter(
+def gc_tp_bf16_gemm_reducescatter(
   x: torch.Tensor,
   weight: torch.Tensor,
   plan: int,
@@ -1377,7 +1428,7 @@ def overlap_bf16_gemm_reducescatter(
   return out
 
 
-@overlap_bf16_gemm_reducescatter.register_fake
+@gc_tp_bf16_gemm_reducescatter.register_fake
 def _fake_bf16_rs(
   x: torch.Tensor,
   weight: torch.Tensor,
@@ -1390,10 +1441,10 @@ def _fake_bf16_rs(
   return x.new_empty((batch_size * out_m, weight.size(0)), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("cache_dit_cuda_ops::overlap_fp8_allgather_gemm",
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_fp8_allgather_gemm",
                          mutates_args=(),
                          device_types="cuda")
-def overlap_fp8_allgather_gemm(
+def gc_tp_fp8_allgather_gemm(
   a_local: torch.Tensor,
   weight: torch.Tensor,
   a_scale_local: torch.Tensor,
@@ -1409,7 +1460,7 @@ def overlap_fp8_allgather_gemm(
   return out
 
 
-@overlap_fp8_allgather_gemm.register_fake
+@gc_tp_fp8_allgather_gemm.register_fake
 def _fake_fp8_ag(
   a_local: torch.Tensor,
   weight: torch.Tensor,
@@ -1425,10 +1476,10 @@ def _fake_fp8_ag(
   return a_local.new_empty((batch_size * global_m, weight.size(0)), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("cache_dit_cuda_ops::overlap_bf16_allgather_gemm",
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_bf16_allgather_gemm",
                          mutates_args=(),
                          device_types="cuda")
-def overlap_bf16_allgather_gemm(
+def gc_tp_bf16_allgather_gemm(
   x_local: torch.Tensor,
   weight: torch.Tensor,
   plan: int,
@@ -1442,7 +1493,7 @@ def overlap_bf16_allgather_gemm(
   return out
 
 
-@overlap_bf16_allgather_gemm.register_fake
+@gc_tp_bf16_allgather_gemm.register_fake
 def _fake_bf16_ag(
   x_local: torch.Tensor,
   weight: torch.Tensor,
@@ -1455,10 +1506,10 @@ def _fake_bf16_ag(
   return x_local.new_empty((batch_size * global_m, weight.size(0)), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("cache_dit_cuda_ops::overlap_svdq_w8a8_gemm_reducescatter",
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_svdq_w8a8_gemm_reducescatter",
                          mutates_args=(),
                          device_types="cuda")
-def overlap_svdq_w8a8_gemm_reducescatter(
+def gc_tp_svdq_w8a8_gemm_reducescatter(
   act_local: torch.Tensor,
   ascales_local: torch.Tensor,
   lora_local: torch.Tensor | None,
@@ -1482,7 +1533,7 @@ def overlap_svdq_w8a8_gemm_reducescatter(
   return out_pad[:batch_size * out_m]
 
 
-@overlap_svdq_w8a8_gemm_reducescatter.register_fake
+@gc_tp_svdq_w8a8_gemm_reducescatter.register_fake
 def _fake_svdq_w8a8_rs(
   act_local: torch.Tensor,
   ascales_local: torch.Tensor,
@@ -1514,10 +1565,10 @@ def _fake_svdq_w8a8_rs(
   return act_local.new_empty((batch_size * out_m, wgt.size(0)), dtype=torch.bfloat16)
 
 
-@torch.library.custom_op("cache_dit_cuda_ops::overlap_svdq_w8a8_allgather_gemm",
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_svdq_w8a8_allgather_gemm",
                          mutates_args=(),
                          device_types="cuda")
-def overlap_svdq_w8a8_allgather_gemm(
+def gc_tp_svdq_w8a8_allgather_gemm(
   x_local: torch.Tensor,
   wgt: torch.Tensor,
   wscales: torch.Tensor,
@@ -1553,7 +1604,7 @@ def overlap_svdq_w8a8_allgather_gemm(
   return torch.cat(halves, dim=1).reshape(batch_size * global_m, n_pad)
 
 
-@overlap_svdq_w8a8_allgather_gemm.register_fake
+@gc_tp_svdq_w8a8_allgather_gemm.register_fake
 def _fake_svdq_w8a8_ag(
   x_local: torch.Tensor,
   wgt: torch.Tensor,
@@ -1594,18 +1645,18 @@ def _fake_svdq_w8a8_ag(
 
 # Guard import on torch>=2.7.1: CustomOpDef.register_effect requires newer PyTorch,
 # and without EffectType.ORDERED torch.compile may reorder or eliminate these collectives.
-_HAS_ORDERED_EFFECTS = hasattr(overlap_fp8_gemm_allreduce, "register_effect")
+_HAS_ORDERED_EFFECTS = hasattr(gc_tp_fp8_gemm_allreduce, "register_effect")
 if _HAS_ORDERED_EFFECTS:
   for op in (
-      overlap_fp8_gemm_allreduce,
-      overlap_fp8_scaled_gemm_allreduce,
-      overlap_bf16_gemm_allreduce,
-      overlap_svdq_w8a8_gemm_allreduce,
-      overlap_fp8_scaled_gemm_reducescatter,
-      overlap_bf16_gemm_reducescatter,
-      overlap_svdq_w8a8_gemm_reducescatter,
-      overlap_fp8_allgather_gemm,
-      overlap_bf16_allgather_gemm,
-      overlap_svdq_w8a8_allgather_gemm,
+      gc_tp_fp8_gemm_allreduce,
+      gc_tp_fp8_scaled_gemm_allreduce,
+      gc_tp_bf16_gemm_allreduce,
+      gc_tp_svdq_w8a8_gemm_allreduce,
+      gc_tp_fp8_scaled_gemm_reducescatter,
+      gc_tp_bf16_gemm_reducescatter,
+      gc_tp_svdq_w8a8_gemm_reducescatter,
+      gc_tp_fp8_allgather_gemm,
+      gc_tp_bf16_allgather_gemm,
+      gc_tp_svdq_w8a8_allgather_gemm,
   ):
     op.register_effect(torch.library.EffectType.ORDERED)

@@ -4,7 +4,7 @@
 
 ## 1. 四条流、算子特征与同步链路
 
-TP-Overlap 由 `src/cache_dit/distributed/tp_overlap.py` 编排，经 `src/cache_dit/kernels/overlap.py`（CPU 侧算子名 `overlap_*_gemm_allreduce`）进入 `csrc/kernels/gc_tp/gc_tp.cpp`。CUDA stream 号会随精度和初始化顺序变化，看 trace 应按算子名认流：
+TP-Overlap 由 `src/cache_dit/distributed/tp_overlap.py` 编排，经 `src/cache_dit/kernels/gc_tp.py`（CPU 侧算子名 `gc_tp_*_gemm_allreduce`）进入 `csrc/kernels/gc_tp/gc_tp.cpp`。CUDA stream 号会随精度和初始化顺序变化，看 trace 应按算子名认流：
 
 | 角色 / 流 | 常见算子名 | 说明 |
 |---|---|---|

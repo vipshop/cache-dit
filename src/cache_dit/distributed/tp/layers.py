@@ -202,11 +202,11 @@ class ColumnParallelLinear(TensorParallelLinear):
       return apply_linear_activation(out, activation)
     if active_plan is not None and isinstance(self.linear, nn.Linear):
       _require_3d_seq_dim_1(x, self.layout.seq_dim, "Overlap AllGather")
-      from ...kernels import overlap as overlap_ops
+      from ...kernels import gc_tp as gc_tp_ops
 
       flat = x.reshape(geom.batch_size * geom.local_seq_len, x.shape[-1]).contiguous()
-      out = overlap_ops.overlap_bf16_allgather_gemm(flat, self.linear.weight, active_plan,
-                                                    geom.global_seq_len, geom.batch_size)
+      out = gc_tp_ops.gc_tp_bf16_allgather_gemm(flat, self.linear.weight, active_plan,
+                                                geom.global_seq_len, geom.batch_size)
       out = out.reshape(geom.batch_size, geom.global_seq_len, self.linear.weight.shape[0])
       out = _add_bias(out, self.linear.bias)
       return apply_linear_activation(out, activation)
@@ -298,7 +298,7 @@ class RowParallelLinear(TensorParallelLinear):
     active_plan: int,
     geom,
   ) -> torch.Tensor:
-    from ...kernels import overlap as overlap_ops
+    from ...kernels import gc_tp as gc_tp_ops
 
     weight = self.linear.weight
     if geom is not None:
@@ -310,10 +310,10 @@ class RowParallelLinear(TensorParallelLinear):
       return local_x.new_empty(out_shape)
     flat = local_x.reshape(rows, local_x.shape[-1]).contiguous()
     if geom is not None:
-      out = overlap_ops.overlap_bf16_gemm_reducescatter(flat, weight, active_plan, geom.batch_size,
-                                                        geom.local_seq_len)
+      out = gc_tp_ops.gc_tp_bf16_gemm_reducescatter(flat, weight, active_plan, geom.batch_size,
+                                                    geom.local_seq_len)
       return out.reshape(out_shape)
-    out = overlap_ops.overlap_bf16_gemm_allreduce(flat, weight, active_plan)
+    out = gc_tp_ops.gc_tp_bf16_gemm_allreduce(flat, weight, active_plan)
     return out.reshape(out_shape)
 
   def _resolve_rowwise_geom(self, leading_shape: tuple[int, ...]):

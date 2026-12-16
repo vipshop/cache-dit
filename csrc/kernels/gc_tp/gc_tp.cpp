@@ -1263,12 +1263,12 @@ class Plan {
 // =================================================================================================
 
 void register_gc_tp_ops(pybind11::module_& ops) {
-  pybind11::class_<PcieWorkspace, std::shared_ptr<PcieWorkspace>>(ops, "overlap_pcie_workspace")
+  pybind11::class_<PcieWorkspace, std::shared_ptr<PcieWorkspace>>(ops, "gc_tp_pcie_workspace")
     .def(pybind11::init<std::vector<at::Tensor>, int, bool>(), pybind11::arg("mappings"),
          pybind11::arg("rank"), pybind11::arg("include_flashinfer") = true)
     .def("reduce_", &PcieWorkspace::reduce_)
     .def("ensure_rs_send_scratch", &PcieWorkspace::ensure_rs_send_scratch);
-  pybind11::class_<Plan>(ops, "overlap_fp8_plan")
+  pybind11::class_<Plan>(ops, "gc_tp_fp8_plan")
     .def(pybind11::init<std::shared_ptr<PcieWorkspace>, int, int, int, std::vector<int>, int, int,
                         int, std::vector<int>>(),
          pybind11::arg("workspace"), pybind11::arg("m"), pybind11::arg("n"), pybind11::arg("k"),

@@ -254,8 +254,8 @@ def test_b2_classification_and_cuda_graph_shared_correlation_ac2g():
       "External id": ext
     },
   }
-  ag, rs = "cache_dit_cuda_ops::overlap_fp8_allgather_gemm", (
-    "cache_dit_cuda_ops::overlap_fp8_scaled_gemm_reducescatter")
+  ag, rs = "cache_dit_cuda_ops::gc_tp_fp8_allgather_gemm", (
+    "cache_dit_cuda_ops::gc_tp_fp8_scaled_gemm_reducescatter")
   tr = _base_trace([
     cpu(ag, 1, 5.0),
     cpu(rs, 2, 40.0),
@@ -292,10 +292,10 @@ def test_b2_classification_and_cuda_graph_shared_correlation_ac2g():
   assert verify_invariants(tr, out)["all_ok"] and summ["invocations_detected"]["0"] == 4
   anns = {e["name"] for e in out["traceEvents"] if e.get("cat") == "gpu_user_annotation"}
   assert {
-    "TP-Overlap [attn.to_qkv] CE-DMA (overlap_fp8_allgather_gemm)",
-    "TP-Overlap [attn.to_out] GC-Compute (overlap_fp8_scaled_gemm_reducescatter)",
-    "TP-Overlap [ffn.up_proj] CE-DMA (overlap_fp8_allgather_gemm)",
-    "TP-Overlap [ffn.down_proj] GC-Compute (overlap_fp8_scaled_gemm_reducescatter)",
+    "TP-Overlap [attn.to_qkv] CE-DMA (gc_tp_fp8_allgather_gemm)",
+    "TP-Overlap [attn.to_out] GC-Compute (gc_tp_fp8_scaled_gemm_reducescatter)",
+    "TP-Overlap [ffn.up_proj] CE-DMA (gc_tp_fp8_allgather_gemm)",
+    "TP-Overlap [ffn.down_proj] GC-Compute (gc_tp_fp8_scaled_gemm_reducescatter)",
   }.issubset(anns)
 
   corr = 777

@@ -134,16 +134,18 @@ def _check_tp_sp_per_tensor_guard(
   module: torch.nn.Module,
   quantize_config: QuantizeConfig,
 ) -> None:
-  from ...distributed.tp.layers import TensorParallelLinear
+  from ...distributed.config import module_tp_flags, tp_linear_class
 
-  sp_layers = [
-    (name, *submod._source_layer_names) for name, submod in module.named_modules()
-    if isinstance(submod, TensorParallelLinear) and (
+  tp_linear_cls = tp_linear_class()
+  # `precision_plan` patterns may name the wrapper, a pre-fusion source layer, or the wrapped
+  # local `nn.Linear`, so all three spellings have to reach the TP-SP compatibility check.
+  inner_names = {id(submod): name for name, submod in module.named_modules()}
+  sp_layers = ([
+    (name, inner_names.get(id(submod.linear), f"{name}.linear"), *submod._source_layer_names)
+    for name, submod in module.named_modules() if isinstance(submod, tp_linear_cls) and (
       submod.layout.input_layout == "shard_seq" or submod.layout.output_layout == "shard_seq")
-  ]
-  is_text_encoder = getattr(module, "_parallelized_component", None) == "text_encoder"
-  if not sp_layers and (is_text_encoder or not getattr(getattr(module, "_parallelism_config", None),
-                                                       "tp_sequence_parallel", False)):
+  ] if tp_linear_cls is not None else [])
+  if not sp_layers and not module_tp_flags(module)[2]:
     return
   from ...distributed.config import validate_tp_compatibility
 

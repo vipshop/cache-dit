@@ -1,3 +1,5 @@
+import sys
+
 import torch
 import dataclasses
 import torch.distributed as dist
@@ -43,6 +45,57 @@ def force_native_tp_runtime(enabled: bool = True):
     yield
   finally:
     _FORCE_NATIVE_TP.reset(token)
+
+
+def tp_linear_class() -> Optional[type]:
+  """Return the native ``TensorParallelLinear`` class without importing the native TP runtime.
+
+  :returns: The native layer class, or ``None`` when ``cache_dit.distributed.tp`` is not imported.
+  """
+
+  mod = sys.modules.get("cache_dit.distributed.tp.layers")
+  return None if mod is None else mod.TensorParallelLinear
+
+
+def module_tp_flags(module: torch.nn.Module) -> tuple[bool, bool, bool]:
+  """Return ``(native_tp, tp_overlap, tp_sequence_parallel)`` active on ``module``.
+
+  :param module: Transformer or wrapped module to inspect.
+  :returns: Whether the native zero-DTensor TP runtime, TP overlap, and TP-SP are active.
+  """
+
+  from .parallel.hooks import unwrap_module
+  from ..utils import check_text_encoder
+
+  target = unwrap_module(module)
+  tp_linear_cls = tp_linear_class()
+  has_tp_linear = False
+  has_sp_linear = False
+  if tp_linear_cls is not None:
+    for sub in target.modules():
+      if not isinstance(sub, tp_linear_cls):
+        continue
+      has_tp_linear = True
+      layout = getattr(sub, "layout", None)
+      if (getattr(layout, "input_layout", None) == "shard_seq"
+          or getattr(layout, "output_layout", None) == "shard_seq"):
+        has_sp_linear = True
+        break
+  is_text_encoder = (getattr(target, "_parallelized_component", None) == "text_encoder"
+                     or check_text_encoder(target))
+  par_cfg = None if is_text_encoder else getattr(target, "_parallelism_config", None)
+  has_overlap = bool(
+    getattr(module, "_cache_dit_tp_overlap_sessions", None)
+    or getattr(target, "_cache_dit_tp_overlap_sessions", None)
+    or getattr(target, "_cache_dit_tp_overlap_pending", False)
+    or getattr(par_cfg, "tp_overlap", False))
+  has_sp = has_sp_linear or bool(
+    getattr(target, "_cache_dit_tp_sp_hooks", None)
+    or getattr(par_cfg, "tp_sequence_parallel", False))
+  has_native = has_tp_linear or has_sp or (
+    not is_text_encoder and
+    (getattr(target, "_cache_dit_tp_runtime", None) is not None or native_tp_enabled(par_cfg)))
+  return has_native, has_overlap, has_sp
 
 
 def validate_tp_compatibility(

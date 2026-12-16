@@ -39,10 +39,9 @@ class QW8A8ShardLinear(QW8A8Linear, TpShardLinearMixin):
       padded = fp8_gemm(qx, self.qweight, sx, self.wscales, mode=self.mode)
       dist.all_reduce(padded, op=dist.ReduceOp.SUM, group=spec.group)
     else:
-      from ...kernels import overlap as overlap_ops
+      from ...kernels import gc_tp as gc_tp_ops
 
-      padded = overlap_ops.overlap_fp8_scaled_gemm_allreduce(qx, self.qweight, sx, self.wscales,
-                                                             plan)
+      padded = gc_tp_ops.gc_tp_fp8_scaled_gemm_allreduce(qx, self.qweight, sx, self.wscales, plan)
     # Cropping before SUM would leave gaps between successive rows.
     out = padded[:, :self.out_features].view(*local_x.shape[:-1], self.out_features)
     out = out if self.bias is None else out + self.bias[:self.out_features]

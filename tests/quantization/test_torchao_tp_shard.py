@@ -83,6 +83,15 @@ def test_torchao_tp_linear_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
                      precision_plan={"to_q": "float8_per_tensor"}),
     )
 
+  # precision_plan may also name the wrapped local nn.Linear, which has to reach the same guard.
+  with pytest.raises(ValueError, match="float8_per_tensor"):
+    _check_tp_sp_per_tensor_guard(
+      ao_mod,
+      QuantizeConfig(quant_type="float8_per_row",
+                     regional_quantize=False,
+                     precision_plan={"to_qkv.linear": "float8_per_tensor"}),
+    )
+
   # TP text encoder sharing ParallelismConfig(tp_sequence_parallel=True) has no SP layers and
   # must remain eligible for TorchAO float8_per_tensor.
   te_mod = nn.Module()

@@ -502,9 +502,9 @@ def convert_trace(
   overlap_cpu_ops = {
     ext_id: ev
     for ev in orig_events
-    if ev.get("ph") == "X" and ev.get("cat") == "cpu_op" and "overlap_" in ev.get("name", "")
-    and any(h in ev.get("name", "") for h in _OVERLAP_OP_HINTS) and isinstance((
-      ext_id := ev.get("args", {}).get("External id")), int)
+    if ev.get("ph") == "X" and ev.get("cat") == "cpu_op" and "gc_tp_" in ev.get("name", "") and any(
+      h in ev.get("name", "") for h in _OVERLAP_OP_HINTS) and isinstance((
+        ext_id := ev.get("args", {}).get("External id")), int)
   }
 
   roles_by_pid = {pid: detect_stream_roles(orig_events, pid) for pid in gpu_pids}

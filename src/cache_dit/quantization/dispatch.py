@@ -40,40 +40,58 @@ def quantize(
                      "quantize_config is specified, please use QuantizeConfig to "
                      "specify quantization configurations.")
 
-  if getattr(module, "_cache_dit_tp_overlap_sessions", None):
-    raise RuntimeError(
-      "Cannot quantize a module while TP overlap is active. Use "
-      "enable_cache(..., parallelism_config=..., quantize_config=...) or call "
-      "release_tp_overlap(module) before quantize() and re-enable overlap afterwards.")
+  # Detach active TP overlap before quantization replaces layers, then rebind every original owner.
+  # Every TP rank has to call quantize() in the same order once a session is attached, because
+  # detaching and rebinding are group collectives.
+  original_module = module
+  rebind_tp_overlap = bool(getattr(module, "_cache_dit_tp_overlap_sessions", None))
+  rebind_roots = [module]
+  if rebind_tp_overlap:
+    from ..distributed.tp_overlap import _tp_overlap_rebind_roots, release_tp_overlap
+
+    rebind_roots = _tp_overlap_rebind_roots(module)
+    release_tp_overlap(module)
+    # Backends such as SVDQ few-shot auto-compile read the overlap state while the session is
+    # detached, so keep the state visible until the rebind below restores the real attribute.
+    module._cache_dit_tp_overlap_rebinding = True
 
   # Dispatch according to the resolved backend and quant_type.
-  if quantize_config.backend == QuantizeBackend.TORCHAO:
-    from .torchao import quantize_ao
+  try:
+    if quantize_config.backend == QuantizeBackend.TORCHAO:
+      from .torchao import quantize_ao
 
-    module = quantize_ao(module, quantize_config, **kwargs)
-  elif quantize_config.backend == QuantizeBackend.MINDIESD:
-    from .mindiesd import quantize_mindiesd
+      module = quantize_ao(module, quantize_config, **kwargs)
+    elif quantize_config.backend == QuantizeBackend.MINDIESD:
+      from .mindiesd import quantize_mindiesd
 
-    module = quantize_mindiesd(module, quantize_config)
-  elif quantize_config.backend == QuantizeBackend.CACHE_DIT:
-    if quantize_config.is_svdq():
-      from .svdquant.wNaN import quantize_svdq_wNaN
+      module = quantize_mindiesd(module, quantize_config)
+    elif quantize_config.backend == QuantizeBackend.CACHE_DIT:
+      if quantize_config.is_svdq():
+        from .svdquant.wNaN import quantize_svdq_wNaN
 
-      module = quantize_svdq_wNaN(module, quantize_config)
-    elif quantize_config.quant_type == "nvfp4":
-      from .fp4 import quantize_fp4
+        module = quantize_svdq_wNaN(module, quantize_config)
+      elif quantize_config.quant_type == "nvfp4":
+        from .fp4 import quantize_fp4
 
-      module = quantize_fp4(module, quantize_config)
-    elif quantize_config.is_mxfp4():
-      from .mxfp4 import quantize_mxfp4
+        module = quantize_fp4(module, quantize_config)
+      elif quantize_config.is_mxfp4():
+        from .mxfp4 import quantize_mxfp4
 
-      module = quantize_mxfp4(module, quantize_config)
+        module = quantize_mxfp4(module, quantize_config)
+      else:
+        from .fp8 import quantize_fp8
+
+        module = quantize_fp8(module, quantize_config)
     else:
-      from .fp8 import quantize_fp8
+      raise ValueError(f"backend: {quantize_config.backend} is not supported now!")
+  finally:
+    for root in rebind_roots:
+      root.__dict__.pop("_cache_dit_tp_overlap_rebinding", None)
 
-      module = quantize_fp8(module, quantize_config)
-  else:
-    raise ValueError(f"backend: {quantize_config.backend} is not supported now!")
+  if rebind_tp_overlap:
+    from ..distributed.tp_overlap import enable_tp_overlap
+
+    enable_tp_overlap([module if root is original_module else root for root in rebind_roots])
 
   return module
 

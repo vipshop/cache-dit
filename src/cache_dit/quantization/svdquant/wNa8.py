@@ -237,14 +237,14 @@ class SVDQW8A8Linear(nn.Module):
   ) -> torch.Tensor:
     """Evaluate colwise SVDQ W8A8 AllGather + fused quantize/GEMM overlap with local bias."""
 
-    from ...kernels import overlap as overlap_ops
+    from ...kernels import gc_tp as gc_tp_ops
 
     flat = x_local.reshape(-1, x_local.shape[-1])
     if flat.shape[1] != self.quantized_in_features:
       flat = torch.nn.functional.pad(flat, (0, self.quantized_in_features - flat.shape[1]))
     lora_down = self.proj_down if self.rank else None
     lora_up = self.proj_up if self.rank else None
-    padded = overlap_ops.overlap_svdq_w8a8_allgather_gemm(
+    padded = gc_tp_ops.gc_tp_svdq_w8a8_allgather_gemm(
       flat.contiguous(),
       self.qweight,
       self.wscales,
@@ -267,7 +267,7 @@ class SVDQW8A8Linear(nn.Module):
   ) -> torch.Tensor:
     """Evaluate rowwise SVDQ W8A8 GEMM + AllReduce/ReduceScatter overlap."""
 
-    from ...kernels import overlap as overlap_ops
+    from ...kernels import gc_tp as gc_tp_ops
 
     lora_up = self.proj_up if self.rank else None
     if geom is not None:
@@ -278,7 +278,7 @@ class SVDQW8A8Linear(nn.Module):
         local_x.narrow(1, geom.local_offset, geom.local_seq_len))
       qact_peer, ascales_peer, lora_peer = self._quantize_input(
         local_x.narrow(1, peer_offset, peer_len))
-      out = overlap_ops.overlap_svdq_w8a8_gemm_reducescatter(
+      out = gc_tp_ops.gc_tp_svdq_w8a8_gemm_reducescatter(
         qact_local,
         ascales_local,
         lora_local,
@@ -300,8 +300,8 @@ class SVDQW8A8Linear(nn.Module):
     if rows == 0:
       return local_x.new_empty((*local_x.shape[:-1], self.out_features))
     qact, ascales, lora_act = self._quantize_input(local_x)
-    out = overlap_ops.overlap_svdq_w8a8_gemm_allreduce(qact, self.qweight, ascales, self.wscales,
-                                                       lora_act, lora_up, plan, rows)
+    out = gc_tp_ops.gc_tp_svdq_w8a8_gemm_allreduce(qact, self.qweight, ascales, self.wscales,
+                                                   lora_act, lora_up, plan, rows)
     return out[:rows, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
 
 

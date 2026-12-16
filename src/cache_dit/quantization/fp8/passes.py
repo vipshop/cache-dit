@@ -135,7 +135,10 @@ def _detect_swiglu(parent: nn.Module) -> tuple[nn.Module, nn.Module | None, nn.M
   up = getattr(parent, "proj", None)
   gate = getattr(parent, "gate_layer", None)
   down = getattr(parent, "out", None)
-  if (_match_fp8_mlp_layers(up, down, gate=gate)
+  # A separate-gate MLP must really own a gate projection; a non-gated MLP that merely exposes
+  # `proj`/`out`/`activation_fn=SiLU` would otherwise be patched as a half-split SwiGLU and raise
+  # on its first forward.
+  if (gate is not None and _match_fp8_mlp_layers(up, down, gate=gate)
       and isinstance(getattr(parent, "activation_fn", None), nn.SiLU)):
     return up, gate, down
 

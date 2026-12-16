@@ -324,11 +324,11 @@ class QW8A8Linear(nn.Module):
   ) -> torch.Tensor:
     """Evaluate colwise FP8 AllGather + GEMM overlap and add local bias."""
 
-    from ...kernels import overlap as overlap_ops
+    from ...kernels import gc_tp as gc_tp_ops
 
     qx, sx = self.quantize_input(x_local)
-    padded = overlap_ops.overlap_fp8_allgather_gemm(qx, self.qweight, sx, self.wscales, plan,
-                                                    global_m, batch_size)
+    padded = gc_tp_ops.gc_tp_fp8_allgather_gemm(qx, self.qweight, sx, self.wscales, plan, global_m,
+                                                batch_size)
     out = padded[:, :self.out_features].reshape(batch_size, global_m, self.out_features)
     return out if self.bias is None else out + self.bias[:self.out_features]
 
@@ -343,15 +343,15 @@ class QW8A8Linear(nn.Module):
   ) -> torch.Tensor:
     """Evaluate pre-quantized rowwise W8A8 GEMM + AR/RS overlap without adding bias."""
 
-    from ...kernels import overlap as overlap_ops
+    from ...kernels import gc_tp as gc_tp_ops
 
     if geom is not None:
-      padded = overlap_ops.overlap_fp8_scaled_gemm_reducescatter(qx, self.qweight, sx, self.wscales,
-                                                                 plan, geom.batch_size,
-                                                                 geom.local_seq_len)
+      padded = gc_tp_ops.gc_tp_fp8_scaled_gemm_reducescatter(qx, self.qweight, sx, self.wscales,
+                                                             plan, geom.batch_size,
+                                                             geom.local_seq_len)
       return padded[:, :self.out_features].reshape(geom.batch_size, geom.local_seq_len,
                                                    self.out_features)
-    padded = overlap_ops.overlap_fp8_scaled_gemm_allreduce(qx, self.qweight, sx, self.wscales, plan)
+    padded = gc_tp_ops.gc_tp_fp8_scaled_gemm_allreduce(qx, self.qweight, sx, self.wscales, plan)
     return padded[:, :self.out_features].reshape(*leading_shape, self.out_features)
 
   def forward_overlap_rowwise(

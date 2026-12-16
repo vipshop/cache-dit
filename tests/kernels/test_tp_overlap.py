@@ -42,21 +42,21 @@ from cache_dit.distributed.tp_overlap import (
 from cache_dit.distributed.transformers.register import TensorParallelismPlanner
 from cache_dit.kernels import (
   cuda_ext_is_available,
-  fp8_overlap_plans,
-  overlap_bf16_allgather_gemm,
-  overlap_bf16_gemm_allreduce,
-  overlap_bf16_gemm_reducescatter,
-  overlap_fp8_allgather_gemm,
-  overlap_fp8_gemm_allreduce,
-  overlap_fp8_scaled_gemm_allreduce,
-  overlap_fp8_scaled_gemm_reducescatter,
-  overlap_svdq_w8a8_allgather_gemm,
-  overlap_svdq_w8a8_gemm_allreduce,
-  overlap_svdq_w8a8_gemm_reducescatter,
+  gc_tp_plans,
+  gc_tp_bf16_allgather_gemm,
+  gc_tp_bf16_gemm_allreduce,
+  gc_tp_bf16_gemm_reducescatter,
+  gc_tp_fp8_allgather_gemm,
+  gc_tp_fp8_gemm_allreduce,
+  gc_tp_fp8_scaled_gemm_allreduce,
+  gc_tp_fp8_scaled_gemm_reducescatter,
+  gc_tp_svdq_w8a8_allgather_gemm,
+  gc_tp_svdq_w8a8_gemm_allreduce,
+  gc_tp_svdq_w8a8_gemm_reducescatter,
   svdq_gemm_w8a8,
   svdq_quantize_w8a8,
 )
-from cache_dit.kernels import overlap as overlap_mod
+from cache_dit.kernels import gc_tp as gc_tp_mod
 from cache_dit.kernels.cuda_ext import _get_required_ops_module
 from cache_dit.kernels.fp8 import fp8_gemm, fp8_quantize_torch
 from cache_dit.quantization import dispatch as quant_dispatch
@@ -74,7 +74,7 @@ _BF16_PATTERNS = 65536
 def _make_fake_slab(marker_rank: int | None = None) -> torch.Tensor:
   buf = torch.zeros(64, dtype=torch.uint8)
   if marker_rank is not None:
-    buf[:8].view(torch.int64)[0] = overlap_mod._ipc_marker(marker_rank)
+    buf[:8].view(torch.int64)[0] = gc_tp_mod._ipc_marker(marker_rank)
   return buf
 
 
@@ -100,16 +100,16 @@ def _patch_fake_overlap_env(
       on_gather(obj)
     output_list[0] = obj
     for idx in range(1, size):
-      output_list[idx] = (overlap_mod._PeerState(None, obj.signature, uuids[idx], accessible[idx],
-                                                 obj.env_error) if isinstance(
-                                                   obj, overlap_mod._PeerState) else None)
+      output_list[idx] = (gc_tp_mod._PeerState(None, obj.signature, uuids[idx], accessible[idx],
+                                               obj.env_error) if isinstance(
+                                                 obj, gc_tp_mod._PeerState) else obj)
 
-  ops = ops or SimpleNamespace(overlap_fp8_plan=object(), overlap_pcie_workspace=object())
+  ops = ops or SimpleNamespace(gc_tp_fp8_plan=object(), gc_tp_pcie_workspace=object())
   monkeypatch.delenv("NCCL_P2P_DISABLE", raising=False)
   monkeypatch.delenv("NCCL_P2P_LEVEL", raising=False)
-  monkeypatch.setattr(overlap_mod, "cuda_ext_is_available", lambda: True)
-  monkeypatch.setattr(overlap_mod, "_get_required_ops_module", lambda: ops)
-  monkeypatch.setattr(overlap_mod, "_HAS_ORDERED_EFFECTS", True)
+  monkeypatch.setattr(gc_tp_mod, "cuda_ext_is_available", lambda: True)
+  monkeypatch.setattr(gc_tp_mod, "_get_required_ops_module", lambda: ops)
+  monkeypatch.setattr(gc_tp_mod, "_HAS_ORDERED_EFFECTS", True)
   monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
   monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
   monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -129,10 +129,10 @@ def _patch_fake_overlap_env(
   monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
   monkeypatch.setattr(dist, "is_initialized", lambda: True)
   monkeypatch.setattr(dist, "barrier", on_barrier or (lambda **_kw: None))
-  monkeypatch.setattr(overlap_mod.symm, "empty", on_empty or (lambda *_a, **_kw: _make_fake_slab()))
+  monkeypatch.setattr(gc_tp_mod.symm, "empty", on_empty or (lambda *_a, **_kw: _make_fake_slab()))
   peer_slabs = {p: _make_fake_slab(p) for p in range(size)}
   default_handle = SimpleNamespace(get_buffer=lambda p, _s, _d: peer_slabs[p])
-  monkeypatch.setattr(overlap_mod.symm, "rendezvous", on_rendezvous
+  monkeypatch.setattr(gc_tp_mod.symm, "rendezvous", on_rendezvous
                       or (lambda _l, _g: default_handle))
   return SimpleNamespace(size=lambda: size, rank=lambda: 0)
 
@@ -194,29 +194,29 @@ def test_overlap_fake_registration_and_metadata_guards() -> None:
     w = torch.empty((64, 128), dtype=torch.float8_e4m3fn, device="cuda")
     sx = torch.empty((33, ), dtype=torch.float32, device="cuda")
     sw = torch.empty((64, ), dtype=torch.float32, device="cuda")
-    unit_out = overlap_fp8_gemm_allreduce(a, w, 1)
-    scaled_out = overlap_fp8_scaled_gemm_allreduce(a, w, sx, sw, 2)
+    unit_out = gc_tp_fp8_gemm_allreduce(a, w, 1)
+    scaled_out = gc_tp_fp8_scaled_gemm_allreduce(a, w, sx, sw, 2)
     assert isinstance(unit_out, FakeTensor) and unit_out.shape == (33, 64)
     assert unit_out.dtype == torch.float8_e4m3fn and scaled_out.dtype == torch.bfloat16
 
     # ReduceScatter ops: explicit local_m (odd M=33 -> rank 0 gets 17, rank 1 gets 16).
-    rs_fp8_r0 = overlap_fp8_scaled_gemm_reducescatter(a, w, sx, sw, 2, 1, 17)
-    rs_fp8_r1 = overlap_fp8_scaled_gemm_reducescatter(a, w, sx, sw, 2, 1, 16)
+    rs_fp8_r0 = gc_tp_fp8_scaled_gemm_reducescatter(a, w, sx, sw, 2, 1, 17)
+    rs_fp8_r1 = gc_tp_fp8_scaled_gemm_reducescatter(a, w, sx, sw, 2, 1, 16)
     assert isinstance(rs_fp8_r0, FakeTensor) and rs_fp8_r0.shape == (17, 64)
     assert rs_fp8_r1.shape == (16, 64) and rs_fp8_r0.dtype == torch.bfloat16
 
     x = torch.empty((32, 17), dtype=torch.bfloat16, device="cuda")
     w_bf16 = torch.empty((16, 17), dtype=torch.bfloat16, device="cuda")
-    bf16_out = overlap_bf16_gemm_allreduce(x, w_bf16, 3)
+    bf16_out = gc_tp_bf16_gemm_allreduce(x, w_bf16, 3)
     assert isinstance(bf16_out, FakeTensor) and bf16_out.shape == (32, 16)
-    rs_bf16 = overlap_bf16_gemm_reducescatter(x, w_bf16, 3, 2, 8)
+    rs_bf16 = gc_tp_bf16_gemm_reducescatter(x, w_bf16, 3, 2, 8)
     assert isinstance(rs_bf16, FakeTensor) and rs_bf16.shape == (16, 16)
 
     # AllGather ops: local chunk -> full global_m * batch_size output.
     x_ag = torch.empty((32, 16), dtype=torch.bfloat16, device="cuda")
     w_ag = torch.empty((16, 16), dtype=torch.bfloat16, device="cuda")
-    ag_fp8 = overlap_fp8_allgather_gemm(a[:17], w, sx[:17], sw, 5, 33, 1)
-    ag_bf16 = overlap_bf16_allgather_gemm(x_ag, w_ag, 6, 32, 2)
+    ag_fp8 = gc_tp_fp8_allgather_gemm(a[:17], w, sx[:17], sw, 5, 33, 1)
+    ag_bf16 = gc_tp_bf16_allgather_gemm(x_ag, w_ag, 6, 32, 2)
     assert isinstance(ag_fp8, FakeTensor) and ag_fp8.shape == (33, 64)
     assert isinstance(ag_bf16, FakeTensor) and ag_bf16.shape == (64, 16)
 
@@ -224,40 +224,40 @@ def test_overlap_fake_registration_and_metadata_guards() -> None:
     wgt = torch.empty((128, 128), dtype=torch.float8_e4m3fn, device="cuda")
     scales = torch.empty((128, ), dtype=torch.float32, device="cuda")
     lora = torch.empty((128, 32), dtype=torch.bfloat16, device="cuda")
-    svdq_out = overlap_svdq_w8a8_gemm_allreduce(act, wgt, scales, scales, lora, lora, 4, 97)
-    svdq_no_lora = overlap_svdq_w8a8_gemm_allreduce(act, wgt, scales, scales, None, None, 4, 97)
+    svdq_out = gc_tp_svdq_w8a8_gemm_allreduce(act, wgt, scales, scales, lora, lora, 4, 97)
+    svdq_no_lora = gc_tp_svdq_w8a8_gemm_allreduce(act, wgt, scales, scales, None, None, 4, 97)
     assert isinstance(svdq_out, FakeTensor) and svdq_out.shape == svdq_no_lora.shape == (128, 128)
-    svdq_rs = overlap_svdq_w8a8_gemm_reducescatter(act, scales, lora, act, scales, lora, wgt,
-                                                   scales, lora, 4, 33, 1, 17)
-    svdq_rs_m1 = overlap_svdq_w8a8_gemm_reducescatter(act[:0], scales[:0], None, act, scales, None,
-                                                      wgt, scales, None, 4, 1, 1, 0)
+    svdq_rs = gc_tp_svdq_w8a8_gemm_reducescatter(act, scales, lora, act, scales, lora, wgt, scales,
+                                                 lora, 4, 33, 1, 17)
+    svdq_rs_m1 = gc_tp_svdq_w8a8_gemm_reducescatter(act[:0], scales[:0], None, act, scales, None,
+                                                    wgt, scales, None, 4, 1, 1, 0)
     x_svdq_ag = torch.empty((34, 128), dtype=torch.bfloat16, device="cuda")
     smooth_svdq = torch.empty((128, ), dtype=torch.bfloat16, device="cuda")
     lora_down_svdq = torch.empty((32, 128), dtype=torch.bfloat16, device="cuda")
-    svdq_ag = overlap_svdq_w8a8_allgather_gemm(x_svdq_ag, wgt, scales, smooth_svdq, lora_down_svdq,
-                                               lora, smooth_svdq, 4, 33, 2)
-    svdq_ag_m1 = overlap_svdq_w8a8_allgather_gemm(x_svdq_ag[:0], wgt, scales, smooth_svdq, None,
-                                                  None, None, 4, 1, 1)
+    svdq_ag = gc_tp_svdq_w8a8_allgather_gemm(x_svdq_ag, wgt, scales, smooth_svdq, lora_down_svdq,
+                                             lora, smooth_svdq, 4, 33, 2)
+    svdq_ag_m1 = gc_tp_svdq_w8a8_allgather_gemm(x_svdq_ag[:0], wgt, scales, smooth_svdq, None, None,
+                                                None, 4, 1, 1)
     assert isinstance(svdq_rs, FakeTensor) and svdq_rs.shape == (17, 128)
     assert isinstance(svdq_rs_m1, FakeTensor) and svdq_rs_m1.shape == (0, 128)
     assert isinstance(svdq_ag, FakeTensor) and svdq_ag.shape == (66, 128)
     assert isinstance(svdq_ag_m1, FakeTensor) and svdq_ag_m1.shape == (1, 128)
 
     for bad_call in (
-        lambda: overlap_fp8_gemm_allreduce(a.to(torch.bfloat16), w, 1),
-        lambda: overlap_fp8_gemm_allreduce(
+        lambda: gc_tp_fp8_gemm_allreduce(a.to(torch.bfloat16), w, 1),
+        lambda: gc_tp_fp8_gemm_allreduce(
           a, torch.empty((8, 128), dtype=torch.float8_e4m3fn, device="cuda"), 1),
-        lambda: overlap_fp8_scaled_gemm_allreduce(a, w, sx.to(torch.bfloat16), sw, 2),
-        lambda: overlap_fp8_scaled_gemm_reducescatter(a, w, sx, sw, 2, 0, 17),
-        lambda: overlap_bf16_gemm_allreduce(
+        lambda: gc_tp_fp8_scaled_gemm_allreduce(a, w, sx.to(torch.bfloat16), sw, 2),
+        lambda: gc_tp_fp8_scaled_gemm_reducescatter(a, w, sx, sw, 2, 0, 17),
+        lambda: gc_tp_bf16_gemm_allreduce(
           x, torch.empty((12, 17), dtype=torch.bfloat16, device="cuda"), 3),
-        lambda: overlap_bf16_gemm_reducescatter(x, w_bf16, 3, 3, 10),
-        lambda: overlap_fp8_allgather_gemm(a[:17], w, sx[:17], sw, 5, 0, 1),
-        lambda: overlap_bf16_allgather_gemm(x[:16], w_bf16, 6, 32, 2),
-        lambda: overlap_bf16_allgather_gemm(x_ag, w_ag, 6, 32, 0),
-        lambda: overlap_svdq_w8a8_gemm_allreduce(act, wgt, scales, scales, lora, None, 4, 97),
-        lambda: overlap_svdq_w8a8_gemm_allreduce(act, wgt, scales, scales, None, None, 4, 0),
-        lambda: overlap_svdq_w8a8_gemm_allreduce(
+        lambda: gc_tp_bf16_gemm_reducescatter(x, w_bf16, 3, 3, 10),
+        lambda: gc_tp_fp8_allgather_gemm(a[:17], w, sx[:17], sw, 5, 0, 1),
+        lambda: gc_tp_bf16_allgather_gemm(x[:16], w_bf16, 6, 32, 2),
+        lambda: gc_tp_bf16_allgather_gemm(x_ag, w_ag, 6, 32, 0),
+        lambda: gc_tp_svdq_w8a8_gemm_allreduce(act, wgt, scales, scales, lora, None, 4, 97),
+        lambda: gc_tp_svdq_w8a8_gemm_allreduce(act, wgt, scales, scales, None, None, 4, 0),
+        lambda: gc_tp_svdq_w8a8_gemm_allreduce(
           torch.empty((64, 128), dtype=torch.float8_e4m3fn, device="cuda"), wgt, scales[:64],
           scales, None, None, 4, 64),
     ):
@@ -266,36 +266,84 @@ def test_overlap_fake_registration_and_metadata_guards() -> None:
 
 
 def test_select_row_counts_modes_and_hardware_ratio(monkeypatch: pytest.MonkeyPatch) -> None:
-  assert overlap_mod._select_row_counts(None, 4096, 8192, None) == (32, 4064)
-  assert overlap_mod._select_row_counts("per_row", 64, 128, None) == (64, )
-  assert overlap_mod._select_row_counts("per_row", 97, 24, (48, 49)) == (48, 49)
+  assert gc_tp_mod._select_row_counts(None, 4096, 8192, None) == (32, 4064)
+  assert gc_tp_mod._select_row_counts("per_row", 64, 128, None) == (64, )
+  assert gc_tp_mod._select_row_counts("per_row", 97, 24, (48, 49)) == (48, 49)
   for mode, m, n_pad, align, min_segs in (
     ("per_row", 4096, 3072, 32, 4),
     ("bf16", 2056, 5376, 8, 6),
     ("svdq_w8a8", 2048, 5376, 128, 8),
   ):
-    rows = overlap_mod._select_row_counts(mode, m, n_pad, None)
+    rows = gc_tp_mod._select_row_counts(mode, m, n_pad, None)
     assert sum(rows) == m and len(rows) >= min_segs and all(r > 0 and r % align == 0 for r in rows)
 
   dev = torch.device("cuda", 0)
   monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
   monkeypatch.setattr(torch.cuda, "get_device_properties",
                       lambda _d: SimpleNamespace(multi_processor_count=188, clock_rate=2_617_000))
-  fp8_6000 = overlap_mod._select_row_counts("per_row", 2136, 5376, None, k_pad=2688, device=dev)
-  bf16_6000 = overlap_mod._select_row_counts("bf16", 2136, 5376, None, k_pad=7168, device=dev)
-  svdq_6000 = overlap_mod._select_row_counts("svdq_w8a8", 2176, 5376, None, k_pad=3584, device=dev)
+  fp8_6000 = gc_tp_mod._select_row_counts("per_row", 2136, 5376, None, k_pad=2688, device=dev)
+  bf16_6000 = gc_tp_mod._select_row_counts("bf16", 2136, 5376, None, k_pad=7168, device=dev)
+  svdq_6000 = gc_tp_mod._select_row_counts("svdq_w8a8", 2176, 5376, None, k_pad=3584, device=dev)
   assert sum(fp8_6000) == 2136 and fp8_6000[0] == 64
   assert sum(bf16_6000) == 2136 and bf16_6000[0] >= 256
   assert svdq_6000 == (256, 512, 1024, 384)
   # R_RS = 2 * R_AR: RS compute-to-comm ratio is double AR on identical geometry.
-  r_ar = overlap_mod._compute_to_comm_ratio("per_row", 2688, 2, dev, collective="all_reduce")
-  r_rs = overlap_mod._compute_to_comm_ratio("per_row", 2688, 2, dev, collective="reduce_scatter")
+  r_ar = gc_tp_mod._compute_to_comm_ratio("per_row", 2688, 2, dev, collective="all_reduce")
+  r_rs = gc_tp_mod._compute_to_comm_ratio("per_row", 2688, 2, dev, collective="reduce_scatter")
   assert r_ar is not None and r_rs is not None and abs(r_rs - 2.0 * r_ar) < 1e-9
 
   monkeypatch.setattr(torch.cuda, "get_device_properties",
                       lambda _d: SimpleNamespace(multi_processor_count=110, clock_rate=2_300_000))
-  bf16_5000 = overlap_mod._select_row_counts("bf16", 2136, 5376, None, k_pad=7168, device=dev)
+  bf16_5000 = gc_tp_mod._select_row_counts("bf16", 2136, 5376, None, k_pad=7168, device=dev)
   assert sum(bf16_5000) == 2136 and bf16_5000[-3:] == (384, 256, 128) and bf16_5000[0] > 384
+
+
+def test_negotiate_schedule_k_uses_group_max(monkeypatch: pytest.MonkeyPatch) -> None:
+  per_rank = {0: [2560, 2432], 1: [2432, 2560]}
+
+  def _gather(output_list: list[object], obj: object, group: object = None) -> None:
+    for idx in range(len(output_list)):
+      output_list[idx] = per_rank[idx]
+
+  monkeypatch.setattr(dist, "all_gather_object", _gather)
+  assert gc_tp_mod._negotiate_schedule_k(None, 2, per_rank[0]) == [2560, 2560]
+  assert gc_tp_mod._negotiate_schedule_k(None, 2, []) == []
+
+  per_rank.update({0: [2560], 1: [2560, 2432]})
+  with pytest.raises(ValueError, match="number of row-chunked gc_tp layers"):
+    gc_tp_mod._negotiate_schedule_k(None, 2, per_rank[0])
+
+
+def test_module_tp_flags_zero_import_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+  import sys
+
+  from cache_dit.distributed import config as dist_config
+  from cache_dit.distributed.tp.layers import TensorParallelLinear
+
+  _grp = lambda name: type("_G", (), {"group_name": name})()
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  rt = TPGroupRuntime(_grp("tp"))
+
+  plain = nn.Sequential(nn.Linear(8, 8, dtype=torch.bfloat16))
+  assert dist_config.tp_linear_class() is TensorParallelLinear
+  assert dist_config.module_tp_flags(plain) == (False, False, False)
+
+  sp_model = nn.Sequential(
+    RowParallelLinear(nn.Linear(8, 8, dtype=torch.bfloat16), rt, LinearShardSpec(mode="rowwise"),
+                      ActivationLayout("shard_last", "shard_seq")))
+  assert dist_config.module_tp_flags(sp_model) == (True, False, True)
+
+  overlap_model = nn.Sequential(
+    RowParallelLinear(nn.Linear(8, 8, dtype=torch.bfloat16), rt, LinearShardSpec(mode="rowwise"),
+                      ActivationLayout("shard_last", "replicate")))
+  overlap_model._cache_dit_tp_overlap_sessions = [object()]
+  assert dist_config.module_tp_flags(overlap_model) == (True, True, False)
+
+  # The probe stays zero-import: a default DTensor run never sees the native layer class.
+  monkeypatch.delitem(sys.modules, "cache_dit.distributed.tp.layers")
+  assert dist_config.tp_linear_class() is None
+  assert dist_config.module_tp_flags(sp_model) == (False, False, False)
 
 
 def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -307,7 +355,7 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
     gathers += 1
 
   g2 = _patch_fake_overlap_env(monkeypatch, size=2, on_gather=_count)
-  assert overlap_mod._negotiate_group(g2, 2, None, sig) is not None and gathers == 1
+  assert gc_tp_mod._negotiate_group(g2, 2, None, sig) is not None and gathers == 1
 
   for env_key, env_val in (("NCCL_P2P_DISABLE", "1"), ("NCCL_P2P_LEVEL", "LOC"), ("NCCL_P2P_LEVEL",
                                                                                   "loc")):
@@ -315,7 +363,7 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
     monkeypatch.delenv("NCCL_P2P_LEVEL", raising=False)
     monkeypatch.setenv(env_key, env_val)
     with pytest.raises(RuntimeError, match="NCCL_P2P_DISABLE=1"):
-      overlap_mod._negotiate_group(g2, 2, None, sig)
+      gc_tp_mod._negotiate_group(g2, 2, None, sig)
 
   g_no_p2p = _patch_fake_overlap_env(
     monkeypatch,
@@ -324,7 +372,7 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
     accessible=(frozenset(("u0", )), frozenset(("u1", ))),
   )
   with pytest.raises(RuntimeError, match="distinct local GPU with access to every peer"):
-    overlap_mod._negotiate_group(g_no_p2p, 2, None, sig)
+    gc_tp_mod._negotiate_group(g_no_p2p, 2, None, sig)
 
   class _Ws:
 
@@ -395,15 +443,15 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
   def _on_barrier(**_kw: object) -> None:
     if local_slabs:
       slot = local_slabs[-1][:16].view(torch.int64)
-      if slot[0].item() == overlap_mod._ipc_marker(0) and slot[1].item() == 0:
-        slot[1] = 99 if bad_peer_marker[0] else overlap_mod._ipc_marker(1)
+      if slot[0].item() == gc_tp_mod._ipc_marker(0) and slot[1].item() == 0:
+        slot[1] = 99 if bad_peer_marker[0] else gc_tp_mod._ipc_marker(1)
     events.append(f"barrier:ws={ws_ref[-1]() is not None}:h={h_ref[-1]() is not None}"
                   if ws_ref and h_ref else "barrier:init")
 
   fake_ops = SimpleNamespace(
-    overlap_pcie_workspace=lambda s, r, inc=True:
+    gc_tp_pcie_workspace=lambda s, r, inc=True:
     (ws := _Ws(s, r, inc), ws_ref.append(weakref.ref(ws)))[0],
-    overlap_fp8_plan=_Plan,
+    gc_tp_fp8_plan=_Plan,
   )
   group = _patch_fake_overlap_env(
     monkeypatch,
@@ -415,14 +463,14 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
     on_rendezvous=lambda _l, _g: (h := _Handle(), h_ref.append(weakref.ref(h)))[0],
   )
   with pytest.raises(RuntimeError, match="SM120 required"):
-    overlap_mod.open_fp8_overlap_session(group, [(128, 128, "per_row")])
+    gc_tp_mod.open_gc_tp_session(group, [(128, 128, "per_row")])
 
   monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
 
   # Phase 0: IPC addressing mismatch fails loudly.
   bad_peer_marker[0] = True
   with pytest.raises(RuntimeError, match="IPC addressing mismatch"):
-    overlap_mod.open_fp8_overlap_session(group, [(128, 128, "per_row")])
+    gc_tp_mod.open_gc_tp_session(group, [(128, 128, "per_row")])
   bad_peer_marker[0] = False
 
   for bad_req, pattern in (
@@ -431,31 +479,30 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
     (((256, 128, 128), "svdq_w8a8", (64, 192)), "row segments must be multiples of 128"),
   ):
     with pytest.raises(ValueError, match=pattern):
-      with fp8_overlap_plans(group, [bad_req]):
+      with gc_tp_plans(group, [bad_req]):
         pass
 
   # Build failure unmaps peer workspace/handle before barrier and leaks zero plan IDs.
   _Plan.calls, _Plan.fail_on = 0, 2
   events.clear()
-  plans_before = len(overlap_mod._plans)
+  plans_before = len(gc_tp_mod._plans)
   with pytest.raises(RuntimeError, match="simulated plan failure"):
-    with fp8_overlap_plans(group, [((32, 16, 16), "per_row", None),
-                                   ((64, 16, 16), "per_row", None)]):
+    with gc_tp_plans(group, [((32, 16, 16), "per_row", None), ((64, 16, 16), "per_row", None)]):
       pass
-  assert len(overlap_mod._plans) == plans_before and events[-1] == "barrier:ws=False:h=False"
+  assert len(gc_tp_mod._plans) == plans_before and events[-1] == "barrier:ws=False:h=False"
 
   # Dynamic session uses include_flashinfer=False (single-arena 48 MiB slab on TP2), dedup,
   # (m, batch_size) LRU with capture pinning, and idempotent ordered teardown.
   _Plan.calls, _Plan.fail_on = 0, 0
   events.clear()
-  session = overlap_mod.open_fp8_overlap_session(
+  session = gc_tp_mod.open_gc_tp_session(
     group,
     [(128, 128, "per_row", "all_reduce"), (128, 128, "per_row", "all_reduce")],
   )
   assert _Plan.last_ws_args == (12 << 20, 2, False)
-  assert len(overlap_mod._plans) == plans_before + 1 and session.bindings[0] == session.bindings[1]
+  assert len(gc_tp_mod._plans) == plans_before + 1 and session.bindings[0] == session.bindings[1]
 
-  dyn = overlap_mod._DynamicScaledPlan(_Plan, object(), 128, 144, "per_row", max_entries=2)
+  dyn = gc_tp_mod._DynamicScaledPlan(_Plan, object(), 128, 144, "per_row", max_entries=2)
   for m in (16, 64, 16, 96):
     dyn.run_scaled(SimpleNamespace(size=lambda _d, m=m: m), None, None, None, None)
   assert list(dyn._cache.keys()) == [(16, 1), (96, 1)]
@@ -482,12 +529,12 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
   release_tp_overlap(SimpleNamespace(transformer=tf))
   release_tp_overlap(SimpleNamespace(transformer=tf))
   assert detached == [1] and not hasattr(tf, "_cache_dit_tp_overlap_sessions")
-  assert len(overlap_mod._plans) == plans_before
+  assert len(gc_tp_mod._plans) == plans_before
   assert events == ["sync", "barrier:ws=True:h=True", "barrier:ws=False:h=False"]
 
   # Unregistered process group closes without barriers.
   events.clear()
-  session2 = overlap_mod.open_fp8_overlap_session(group, [(128, 128, "per_row")])
+  session2 = gc_tp_mod.open_gc_tp_session(group, [(128, 128, "per_row")])
   events.clear()
   monkeypatch.setattr(dist,
                       "get_rank",
@@ -501,28 +548,27 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
   monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
   _Plan.calls = 0
   _Ws.rs_scratch_calls = 0
-  session_rs = overlap_mod.open_fp8_overlap_session(group,
-                                                    [(128, 128, "per_row", "reduce_scatter")])
+  session_rs = gc_tp_mod.open_gc_tp_session(group, [(128, 128, "per_row", "reduce_scatter")])
   assert _Plan.calls == 0 and _Ws.rs_scratch_calls == 1
   plan_id = session_rs.bindings[0]
-  assert overlap_mod._resolve_rs_local_m(5, 1, plan_id, -1) == 3
-  assert overlap_mod._resolve_rs_local_m(5, 1, plan_id, 3) == 3
+  assert gc_tp_mod._resolve_rs_local_m(5, 1, plan_id, -1) == 3
+  assert gc_tp_mod._resolve_rs_local_m(5, 1, plan_id, 3) == 3
   with pytest.raises(RuntimeError):
-    overlap_mod._resolve_rs_local_m(5, 1, plan_id, 2)
+    gc_tp_mod._resolve_rs_local_m(5, 1, plan_id, 2)
   with pytest.raises(RuntimeError, match="Unknown tp_overlap plan id"):
-    overlap_mod._resolve_rs_local_m(5, 1, 999999, -1)
+    gc_tp_mod._resolve_rs_local_m(5, 1, 999999, -1)
   shape_env = ShapeEnv(duck_shape=False)
   sym = lambda v, k: shape_env.create_symintnode(
     shape_env.create_symbol(v, source=ConstantSource(k)), hint=v)
   sym_m, sym_plan, sym_lm = sym(65, "m"), sym(plan_id, "plan"), sym(33, "lm")
   plan_sym = sym_plan.node.expr
-  assert overlap_mod._resolve_rs_local_m(sym_m, 1, sym_plan, sym_lm) == sym_lm
+  assert gc_tp_mod._resolve_rs_local_m(sym_m, 1, sym_plan, sym_lm) == sym_lm
   assert plan_sym not in shape_env.replacements
-  assert int(overlap_mod._resolve_rs_local_m(sym_m, 1, sym_plan, -1)) == 33
+  assert int(gc_tp_mod._resolve_rs_local_m(sym_m, 1, sym_plan, -1)) == 33
   assert shape_env.replacements[plan_sym] == plan_id
   with pytest.raises(RuntimeError, match="Unknown tp_overlap plan id"):
-    overlap_mod._resolve_rs_local_m(sym_m, 1, sym(999999, "bad"), -1)
-  overlap_mod._plans[plan_id]._pinned_keys.add((64, 1))
+    gc_tp_mod._resolve_rs_local_m(sym_m, 1, sym(999999, "bad"), -1)
+  gc_tp_mod._plans[plan_id]._pinned_keys.add((64, 1))
   events.clear()
   monkeypatch.setattr(torch._dynamo, "reset", lambda: events.append("dynamo_reset"))
   session_rs.close()
@@ -539,7 +585,7 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
   monkeypatch.setattr(_Ws, "ensure_rs_send_scratch", lambda _self:
                       (_ for _ in ()).throw(RuntimeError("simulated scratch OOM")))
   with pytest.raises(RuntimeError, match="simulated scratch OOM"):
-    overlap_mod.open_fp8_overlap_session(group, [(128, 128, "per_row", "reduce_scatter")])
+    gc_tp_mod.open_gc_tp_session(group, [(128, 128, "per_row", "reduce_scatter")])
   monkeypatch.setattr(_Ws, "ensure_rs_send_scratch", orig_ensure)
   assert events[-1] == "barrier:ws=False:h=False"
 
@@ -600,11 +646,11 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
         nonlocal closed
         closed += 1
 
-      return overlap_mod.Fp8OverlapSession(SimpleNamespace(close=_on_close), [],
-                                           list(range(1,
-                                                      len(specs) + 1)))
+      return gc_tp_mod.GcTpSession(SimpleNamespace(close=_on_close), [],
+                                   list(range(1,
+                                              len(specs) + 1)))
 
-    monkeypatch.setattr(tp_overlap_mod, "open_fp8_overlap_session", _fake_open)
+    monkeypatch.setattr(tp_overlap_mod, "open_gc_tp_session", _fake_open)
     sessions = enable_tp_overlap([model])
     assert opened_specs == [(group_a, [
       (16, 16, "per_row", "all_reduce"),
@@ -619,16 +665,25 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
     assert bf16_ar.linear.weight.is_contiguous()
     with pytest.raises(RuntimeError, match="TP overlap is active"):
       bf16_ar.replace_local_linear(nn.Linear(16, 16, bias=False, dtype=torch.bfloat16))
-    with pytest.raises(RuntimeError, match="Cannot quantize.*TP overlap is active"):
-      quant_dispatch.quantize(model, QuantizeConfig(backend="cache_dit",
-                                                    quant_type="float8_per_row"))
+
+    # quantize() detaches the active session before replacing layers and rebinds every owner.
+    import cache_dit.quantization.fp8 as fp8_quant_mod
+
+    quantized: list[object] = []
+    monkeypatch.setattr(fp8_quant_mod, "quantize_fp8", lambda mod, _cfg, **_kw:
+                        (quantized.append(mod), mod)[1])
+    closed_before, opened_before = closed, len(opened_specs)
+    quant_dispatch.quantize(model, QuantizeConfig(backend="cache_dit", quant_type="float8_per_row"))
+    assert quantized == [model]
+    assert closed == closed_before + 1 and len(opened_specs) == opened_before + 1
+    assert fp8_ar.is_overlap_active() and bf16_ar.is_overlap_active()
 
     incremental = nn.Sequential(_row(QW8A8Linear(16, 16, mode="per_row", bias=False)))
-    assert len(enable_tp_overlap([model, incremental])) == 2 and len(opened_specs) == 2
+    assert len(enable_tp_overlap([model, incremental])) == 2 and len(opened_specs) == 3
     release_tp_overlap(incremental)
-    assert closed == 1 and hasattr(model, "_cache_dit_tp_overlap_sessions")
+    assert closed == 2 and hasattr(model, "_cache_dit_tp_overlap_sessions")
     release_tp_overlap(model)
-    assert closed == 2 and not fp8_ar.is_overlap_active() and not fp8_ag.is_overlap_active()
+    assert closed == 3 and not fp8_ar.is_overlap_active() and not fp8_ag.is_overlap_active()
 
     # Releasing one owner cleanly detaches a compiled (OptimizedModule) sibling sharing the session.
     compiled_sibling = torch.compile(incremental, backend="eager")
@@ -636,13 +691,13 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
     delattr(compiled_sibling, "_cache_dit_tp_overlap_sessions")
     incremental._cache_dit_tp_overlap_sessions = list(shared_sessions)
     release_tp_overlap(model)
-    assert closed == 3 and not hasattr(incremental, "_cache_dit_tp_overlap_sessions")
+    assert closed == 4 and not hasattr(incremental, "_cache_dit_tp_overlap_sessions")
 
     @contextmanager
     def _fake_plans(_g: object, reqs: list[object]):
       yield list(range(10, 10 + len(reqs)))
 
-    monkeypatch.setattr(tp_overlap_mod, "fp8_overlap_plans", _fake_plans)
+    monkeypatch.setattr(tp_overlap_mod, "gc_tp_plans", _fake_plans)
     with tp_overlap_context(model, row_sizes=[64, 128]):
       assert fp8_ar._overlap_plan == {64: 10, 128: 11}
       assert fp8_rs._overlap_plan == {64: 12, 128: 13}
@@ -658,7 +713,7 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
     closed = 0
     monkeypatch.setattr(
       tp_overlap_mod,
-      "open_fp8_overlap_session",
+      "open_gc_tp_session",
       lambda g, s: (_ for _ in ()).throw(RuntimeError("group_b failed"))
       if g is group_b else _fake_open(g, s),
     )
@@ -727,13 +782,13 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
   from diffusers.models.attention import FeedForward
 
   ops = _get_required_ops_module()
-  assert ops.overlap_fp8_plan.max_workspace_capacity_bytes(2) == 12 << 20
-  assert ops.overlap_fp8_plan.max_workspace_capacity_bytes(4) == 8 << 20
-  assert ops.overlap_fp8_plan.workspace_bytes(12 << 20, 2, False) == _HEADER_BYTES + 3 * (16 << 20)
+  assert ops.gc_tp_fp8_plan.max_workspace_capacity_bytes(2) == 12 << 20
+  assert ops.gc_tp_fp8_plan.max_workspace_capacity_bytes(4) == 8 << 20
+  assert ops.gc_tp_fp8_plan.workspace_bytes(12 << 20, 2, False) == _HEADER_BYTES + 3 * (16 << 20)
 
   n_pad, k_pad = 1024, 1024
   q_row = lambda t, is_w=False: fp8_quantize_torch(t, mode="per_row", is_weight=is_w)
-  session = overlap_mod.open_fp8_overlap_session(group, [
+  session = gc_tp_mod.open_gc_tp_session(group, [
     (n_pad, k_pad, "per_row", "reduce_scatter"),
     (n_pad, k_pad, "per_block", "reduce_scatter"),
     (n_pad, k_pad, "bf16", "reduce_scatter"),
@@ -756,8 +811,8 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
       w_bf16 = torch.randn(n_pad, k_pad, dtype=torch.bfloat16, device=device) * 0.25
       ref_full = (x_bf16.reshape(-1, k_pad) @ w_bf16.t()).view(batch_size, m, n_pad)
       dist.all_reduce(ref_full, group=group)
-      out_bf16 = overlap_bf16_gemm_reducescatter(x_bf16.reshape(-1, k_pad), w_bf16, p_rs_bf16,
-                                                 batch_size, local_m)
+      out_bf16 = gc_tp_bf16_gemm_reducescatter(x_bf16.reshape(-1, k_pad), w_bf16, p_rs_bf16,
+                                               batch_size, local_m)
       torch.testing.assert_close(out_bf16,
                                  _split_seq_chunk(ref_full, rank, 2).reshape(-1, n_pad),
                                  rtol=2e-2,
@@ -769,17 +824,17 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
         unaligned.copy_(x_bf16.reshape(m, k_pad))
         assert unaligned.data_ptr() % 16 != 0
         assert torch.equal(
-          overlap_bf16_gemm_reducescatter(unaligned, w_bf16, p_rs_bf16, 1,
-                                          local_m).view(torch.int16), out_bf16.view(torch.int16))
+          gc_tp_bf16_gemm_reducescatter(unaligned, w_bf16, p_rs_bf16, 1, local_m).view(torch.int16),
+          out_bf16.view(torch.int16))
         eager_by_f = {
           f:
-          overlap_bf16_gemm_reducescatter((x_bf16 * f).reshape(m, k_pad), w_bf16, p_rs_bf16, 1,
-                                          local_m).clone()
+          gc_tp_bf16_gemm_reducescatter((x_bf16 * f).reshape(m, k_pad), w_bf16, p_rs_bf16, 1,
+                                        local_m).clone()
           for f in (1.0, 1.25)
         }
         static_x, g_rs = x_bf16.reshape(m, k_pad).clone(), torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_rs):
-          cap_rs = overlap_bf16_gemm_reducescatter(static_x, w_bf16, p_rs_bf16, 1, local_m)
+          cap_rs = gc_tp_bf16_gemm_reducescatter(static_x, w_bf16, p_rs_bf16, 1, local_m)
         for f, want in eager_by_f.items():
           static_x.copy_(x_bf16.reshape(m, k_pad) * f)
           g_rs.replay()
@@ -788,9 +843,9 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
         x_flat = x_bf16.reshape(m, k_pad)
         for lm in (local_m, -1):
           for fn, call_args in (
-            (lambda a, lm=lm: overlap_bf16_gemm_reducescatter(a, w_bf16, p_rs_bf16, 1, lm),
+            (lambda a, lm=lm: gc_tp_bf16_gemm_reducescatter(a, w_bf16, p_rs_bf16, 1, lm),
              (x_flat, )),
-            (lambda a, pid, lm: overlap_bf16_gemm_reducescatter(a, w_bf16, pid, 1, lm),
+            (lambda a, pid, lm: gc_tp_bf16_gemm_reducescatter(a, w_bf16, pid, 1, lm),
              (x_flat, p_rs_bf16, lm)),
           ):
             torch.testing.assert_close(torch.compile(fn, fullgraph=True, dynamic=True)(*call_args),
@@ -803,16 +858,16 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
         qw, sw = fp8_quantize_torch(w_bf16, mode=mode, is_weight=True)
         ref_fp8 = fp8_gemm(qx, qw, sx, sw, mode=mode).view(batch_size, m, n_pad)
         dist.all_reduce(ref_fp8, group=group)
-        out = overlap_fp8_scaled_gemm_reducescatter(qx, qw, sx, sw, plan_id, batch_size, local_m)
+        out = gc_tp_fp8_scaled_gemm_reducescatter(qx, qw, sx, sw, plan_id, batch_size, local_m)
         assert torch.equal(out.view(torch.int16),
                            _split_seq_chunk(ref_fp8, rank, 2).reshape(-1, n_pad).view(torch.int16))
         if m == 4273 and batch_size == 1 and mode == "per_row":
           for lm in (local_m, -1):
             for fn, call_args in (
-              (lambda a, s, lm=lm: overlap_fp8_scaled_gemm_reducescatter(
+              (lambda a, s, lm=lm: gc_tp_fp8_scaled_gemm_reducescatter(
                 a, qw, s, sw, plan_id, 1, lm), (qx, sx)),
-              (lambda a, s, pid, lm: overlap_fp8_scaled_gemm_reducescatter(
-                a, qw, s, sw, pid, 1, lm), (qx, sx, plan_id, lm)),
+              (lambda a, s, pid, lm: gc_tp_fp8_scaled_gemm_reducescatter(a, qw, s, sw, pid, 1, lm),
+               (qx, sx, plan_id, lm)),
             ):
               assert torch.equal(
                 torch.compile(fn, fullgraph=True, dynamic=True)(*call_args).view(torch.int16),
@@ -826,8 +881,8 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
       torch.manual_seed(950 + rank)
       w_bf16 = torch.randn(n_pad, k_pad, dtype=torch.bfloat16, device=device) * 0.25
       x_local = _split_seq_chunk(x_full, rank, 2).reshape(-1, k_pad)
-      torch.testing.assert_close(overlap_bf16_allgather_gemm(x_local, w_bf16, p_ag_bf16, m,
-                                                             batch_size),
+      torch.testing.assert_close(gc_tp_bf16_allgather_gemm(x_local, w_bf16, p_ag_bf16, m,
+                                                           batch_size),
                                  x_full.reshape(-1, k_pad) @ w_bf16.t(),
                                  rtol=2e-2,
                                  atol=6.5e-2)
@@ -835,7 +890,7 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
         qx_f, sx_f = fp8_quantize_torch(x_full.reshape(-1, k_pad), mode=mode, is_weight=False)
         qw, sw = fp8_quantize_torch(w_bf16, mode=mode, is_weight=True)
         qx_l, sx_l = fp8_quantize_torch(x_local, mode=mode, is_weight=False)
-        out = overlap_fp8_allgather_gemm(qx_l, qw, sx_l, sw, plan_id, m, batch_size)
+        out = gc_tp_fp8_allgather_gemm(qx_l, qw, sx_l, sw, plan_id, m, batch_size)
         assert torch.equal(out.view(torch.int16),
                            fp8_gemm(qx_f, qw, sx_f, sw, mode=mode).view(torch.int16))
 
@@ -872,21 +927,20 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
     for _ in range(3):
       if rank == 0:
         torch.cuda._sleep(2_500_000)
-      h = overlap_fp8_allgather_gemm(qx_mix_loc, qw_ag, sx_mix_loc, sw_ag, p_ag_row, m_mix, 1)
+      h = gc_tp_fp8_allgather_gemm(qx_mix_loc, qw_ag, sx_mix_loc, sw_ag, p_ag_row, m_mix, 1)
       qx_h, sx_h = q_row(h)
-      y_rs = overlap_fp8_scaled_gemm_reducescatter(qx_h, qw_rs, sx_h, sw_rs, p_rs_row, 1, local_mix)
+      y_rs = gc_tp_fp8_scaled_gemm_reducescatter(qx_h, qw_rs, sx_h, sw_rs, p_rs_row, 1, local_mix)
       assert torch.equal(y_rs.view(torch.int16), ref_rs.view(torch.int16))
       assert torch.equal(
-        overlap_fp8_allgather_gemm(qxs_loc, qw_wide, sxs_loc, sw_wide, p_ag_wide, m_super,
-                                   1).view(torch.int16), ref_super.view(torch.int16))
+        gc_tp_fp8_allgather_gemm(qxs_loc, qw_wide, sxs_loc, sw_wide, p_ag_wide, m_super,
+                                 1).view(torch.int16), ref_super.view(torch.int16))
       assert torch.equal(
-        overlap_fp8_scaled_gemm_allreduce(qx_h, qw_ar, sx_h, sw_ar, p_ar_row).view(torch.int16),
+        gc_tp_fp8_scaled_gemm_allreduce(qx_h, qw_ar, sx_h, sw_ar, p_ar_row).view(torch.int16),
         ref_ar.view(torch.int16))
 
     st_qxs, st_sxs, g_super = qxs_loc.clone(), sxs_loc.clone(), torch.cuda.CUDAGraph()
     with torch.cuda.graph(g_super):
-      cap_super = overlap_fp8_allgather_gemm(st_qxs, qw_wide, st_sxs, sw_wide, p_ag_wide, m_super,
-                                             1)
+      cap_super = gc_tp_fp8_allgather_gemm(st_qxs, qw_wide, st_sxs, sw_wide, p_ag_wide, m_super, 1)
     for _ in range(2):
       st_qxs.copy_(qxs_loc)
       st_sxs.copy_(sxs_loc)
@@ -896,14 +950,14 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
 
     torch.manual_seed(1270)
     x_stream = torch.randn(1, 16384, 4096, dtype=torch.bfloat16, device=device) * 0.25
-    torch.testing.assert_close(overlap_bf16_allgather_gemm(
+    torch.testing.assert_close(gc_tp_bf16_allgather_gemm(
       _split_seq_chunk(x_stream, rank, 2).reshape(-1, 4096), w_wide, p_ag_stream, 16384, 1),
                                x_stream.reshape(-1, 4096) @ w_wide.t(),
                                rtol=2e-2,
                                atol=6.5e-2)
 
     # Multi-shape alternating CUDA Graph replay (257 <-> 4273) survives LRU eviction via pinning.
-    ag_dyn, rs_dyn = overlap_mod._plans[p_ag_row], overlap_mod._plans[p_rs_row]
+    ag_dyn, rs_dyn = gc_tp_mod._plans[p_ag_row], gc_tp_mod._plans[p_rs_row]
     captured = {}
     for m_key in (257, 4273):
       local_m = (m_key + 1) // 2 if rank == 0 else m_key // 2
@@ -912,15 +966,12 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
         _split_seq_chunk(
           torch.randn(1, m_key, k_pad, dtype=torch.bfloat16, device=device) * 0.25, rank,
           2).reshape(-1, k_pad))
-      qh_r, sh_r = q_row(
-        overlap_fp8_allgather_gemm(qx_loc, qw_ag, sx_loc, sw_ag, p_ag_row, m_key, 1))
-      y_ref = overlap_fp8_scaled_gemm_reducescatter(qh_r, qw_rs, sh_r, sw_rs, p_rs_row, 1, local_m)
+      qh_r, sh_r = q_row(gc_tp_fp8_allgather_gemm(qx_loc, qw_ag, sx_loc, sw_ag, p_ag_row, m_key, 1))
+      y_ref = gc_tp_fp8_scaled_gemm_reducescatter(qh_r, qw_rs, sh_r, sw_rs, p_rs_row, 1, local_m)
       st_qx, st_sx, graph = qx_loc.clone(), sx_loc.clone(), torch.cuda.CUDAGraph()
       with torch.cuda.graph(graph):
-        qh_c, sh_c = q_row(
-          overlap_fp8_allgather_gemm(st_qx, qw_ag, st_sx, sw_ag, p_ag_row, m_key, 1))
-        y_cap = overlap_fp8_scaled_gemm_reducescatter(qh_c, qw_rs, sh_c, sw_rs, p_rs_row, 1,
-                                                      local_m)
+        qh_c, sh_c = q_row(gc_tp_fp8_allgather_gemm(st_qx, qw_ag, st_sx, sw_ag, p_ag_row, m_key, 1))
+        y_cap = gc_tp_fp8_scaled_gemm_reducescatter(qh_c, qw_rs, sh_c, sw_rs, p_rs_row, 1, local_m)
       captured[m_key] = (graph, st_qx, st_sx, qx_loc, sx_loc, y_cap, y_ref)
 
     assert {(257, 1), (4273, 1)}.issubset(ag_dyn._pinned_keys & rs_dyn._pinned_keys)
@@ -929,8 +980,8 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
       m_tmp = 64 + 2 * step
       qx_t = torch.zeros((m_tmp // 2, k_pad), dtype=torch.float8_e4m3fn, device=device)
       sx_t = torch.ones((m_tmp // 2, ), dtype=torch.float32, device=device)
-      qh_t, sh_t = q_row(overlap_fp8_allgather_gemm(qx_t, qw_ag, sx_t, sw_ag, p_ag_row, m_tmp, 1))
-      overlap_fp8_scaled_gemm_reducescatter(qh_t, qw_rs, sh_t, sw_rs, p_rs_row, 1, m_tmp // 2)
+      qh_t, sh_t = q_row(gc_tp_fp8_allgather_gemm(qx_t, qw_ag, sx_t, sw_ag, p_ag_row, m_tmp, 1))
+      gc_tp_fp8_scaled_gemm_reducescatter(qh_t, qw_rs, sh_t, sw_rs, p_rs_row, 1, m_tmp // 2)
 
     assert {(257, 1), (4273, 1)}.issubset(ag_dyn._cache.keys() & rs_dyn._cache.keys())
     for m_key in (257, 4273, 257, 4273):
@@ -1013,7 +1064,7 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
                            })
     refs = {s: ref_fn(x_local * s).clone() for s in (1.0, 1.25, 0.75)}
     has_gp = hasattr(inductor_config, "graph_partition")
-    orig_plan_for = overlap_mod._DynamicScaledPlan._plan_for
+    orig_plan_for = gc_tp_mod._DynamicScaledPlan._plan_for
     restore = {
       "triton.cudagraphs": False,
       "coordinate_descent_tuning": False,
@@ -1025,8 +1076,8 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
     for use_set_configs in (True, False):
       torch._dynamo.reset()
       for pid in sessions[0]._plan_ids:
-        overlap_mod._plans[pid]._cache.clear()
-        overlap_mod._plans[pid]._pinned_keys.clear()
+        gc_tp_mod._plans[pid]._cache.clear()
+        gc_tp_mod._plans[pid]._pinned_keys.clear()
       with inductor_config.patch(restore):
         opts = None
         if use_set_configs:
@@ -1042,7 +1093,7 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
             } if has_gp else {}),
           }
         compiled = torch.compile(_run_4blocks, fullgraph=True, options=opts)
-        with patch.object(overlap_mod._DynamicScaledPlan,
+        with patch.object(gc_tp_mod._DynamicScaledPlan,
                           "_plan_for",
                           autospec=True,
                           side_effect=orig_plan_for) as plan_spy:
@@ -1051,7 +1102,7 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
           assert plan_spy.call_count > 0
           assert torch.equal(
             compiled(x_local * 1.25).clone().view(torch.int16), refs[1.25].view(torch.int16))
-          assert any(overlap_mod._plans[pid]._pinned_keys for pid in sessions[0]._plan_ids)
+          assert any(gc_tp_mod._plans[pid]._pinned_keys for pid in sessions[0]._plan_ids)
           plan_spy.reset_mock()
           assert torch.equal(
             compiled(x_local * 0.75).clone().view(torch.int16), refs[0.75].view(torch.int16))
@@ -1067,12 +1118,136 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
 
 
 @torch.no_grad()
+def _check_tp2_rs_divergent_k(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
+  """Row-chunked overlap must keep one schedule when ranks hold different padded K."""
+
+  n_pad = 1024
+  # Full K = 4865 padded per rank: rank0 holds 2433 -> 2560, rank1 holds 2432 -> 2432.
+  k_by_rank = (2560, 2432)
+  k_local = k_by_rank[rank]
+  cap = gc_tp_mod._max_workspace_capacity_bytes(2, _get_required_ops_module().gc_tp_fp8_plan)
+  session = gc_tp_mod.open_gc_tp_session(group, [
+    (n_pad, k_local, "bf16", "reduce_scatter"),
+    (n_pad, k_local, "per_row", "reduce_scatter"),
+    (n_pad, k_local, "bf16", "all_reduce"),
+  ])
+  try:
+    p_bf16, p_row, p_ar = session.bindings
+    negotiated = gc_tp_mod._negotiate_schedule_k(group, 2, [k_local, k_local, k_local])
+    assert negotiated == [max(k_by_rank)] * 3
+
+    for batch_size, m in ((1, 4273), (2, 2049)):
+      local_m = (m + 1) // 2 if rank == 0 else m // 2
+      # rank r's local chunks must equal rank p's peer chunks, otherwise the peer DMA mismatches.
+      rows = gc_tp_mod._rs_row_plans("per_row",
+                                     m,
+                                     n_pad,
+                                     negotiated[0],
+                                     2,
+                                     rank,
+                                     device,
+                                     cap,
+                                     batch_size=batch_size)
+      gathered: list[object] = [None, None]
+      dist.all_gather_object(gathered, rows, group=group)
+      assert gathered[0][0] == gathered[1][1] and gathered[0][1] == gathered[1][0]
+
+      # AllReduce chunk spans must match across ranks too.
+      ar_rows = gc_tp_mod._select_row_counts("bf16",
+                                             m,
+                                             n_pad,
+                                             None,
+                                             k_pad=negotiated[2],
+                                             tp_size=2,
+                                             device=device,
+                                             collective="all_reduce",
+                                             capacity_bytes=cap)
+      ar_gathered: list[object] = [None, None]
+      dist.all_gather_object(ar_gathered, ar_rows, group=group)
+      assert ar_gathered[0] == ar_gathered[1]
+
+      torch.manual_seed(1500 + rank + m + batch_size)
+      x = torch.randn(batch_size, m, k_local, dtype=torch.bfloat16, device=device) * 0.25
+      w = torch.randn(n_pad, k_local, dtype=torch.bfloat16, device=device) * 0.25
+      ref = (x.reshape(-1, k_local) @ w.t()).view(batch_size, m, n_pad)
+      dist.all_reduce(ref, group=group)
+      out = gc_tp_bf16_gemm_reducescatter(x.reshape(-1, k_local), w, p_bf16, batch_size, local_m)
+      torch.testing.assert_close(out,
+                                 _split_seq_chunk(ref, rank, 2).reshape(-1, n_pad),
+                                 rtol=2e-2,
+                                 atol=6.5e-2)
+
+      out_ar = gc_tp_bf16_gemm_allreduce(x.reshape(-1, k_local), w, p_ar)
+      torch.testing.assert_close(out_ar, ref.reshape(-1, n_pad), rtol=2e-2, atol=6.5e-2)
+
+      qx, sx = fp8_quantize_torch(x.reshape(-1, k_local), mode="per_row", is_weight=False)
+      qw, sw = fp8_quantize_torch(w, mode="per_row", is_weight=True)
+      ref_fp8 = fp8_gemm(qx, qw, sx, sw, mode="per_row").view(batch_size, m, n_pad)
+      dist.all_reduce(ref_fp8, group=group)
+      out_fp8 = gc_tp_fp8_scaled_gemm_reducescatter(qx, qw, sx, sw, p_row, batch_size, local_m)
+      assert torch.equal(out_fp8.view(torch.int16),
+                         _split_seq_chunk(ref_fp8, rank, 2).reshape(-1, n_pad).view(torch.int16))
+  finally:
+    session.close()
+
+
+@torch.no_grad()
+def _check_tp2_quantize_rebind(rank: int, device: torch.device, group: dist.ProcessGroup) -> None:
+  """Quantize() must detach the live overlap session, quantize, and rebind AG/RS layers."""
+
+  from diffusers.models.attention import FeedForward
+
+  rt = TPGroupRuntime(group)
+  torch.manual_seed(1400 + rank)
+  ff = FeedForward(256, inner_dim=256, activation_fn="swiglu",
+                   bias=True).to(device=device, dtype=torch.bfloat16).eval()
+  ff.net[0].proj = ColumnParallelLinear(
+    nn.Linear(256, 512, bias=False, dtype=torch.bfloat16, device=device), rt,
+    LinearShardSpec(mode="colwise", packed_blocks=(1, 1)),
+    ActivationLayout("shard_seq", "shard_last"))
+  ff.net[2] = RowParallelLinear(nn.Linear(256, 256, bias=True, dtype=torch.bfloat16, device=device),
+                                rt, LinearShardSpec(mode="rowwise"),
+                                ActivationLayout("shard_last", "shard_seq"))
+  ff._is_parallelized = True
+  torch.manual_seed(1500)
+  x_local = _split_seq_chunk(
+    torch.randn(1, 257, 256, dtype=torch.bfloat16, device=device) * 0.25, rank, 2)
+  rt.set_active_geometry(1, 257)
+
+  sessions = enable_tp_overlap([ff])
+  assert len(sessions) == 1
+  assert ff.net[0].proj.is_overlap_active() and ff.net[2].is_overlap_active()
+  out_bf16 = ff(x_local).clone()
+  torch.cuda.synchronize(device)
+
+  cache_dit.quantize(
+    ff,
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="float8_per_row",
+                   regional_quantize=False,
+                   fp8_fused_mlp=True),
+  )
+  torch.cuda.synchronize(device)
+  assert ff.net[0].proj.is_overlap_active(), "AllGather overlap was not rebound"
+  assert ff.net[2].is_overlap_active(), "ReduceScatter overlap was not rebound"
+  assert type(ff.net[0].proj.linear).__name__ == "QW8A8Linear"
+  assert type(ff.net[2].linear).__name__ == "QW8A8Linear"
+
+  out_fp8 = ff(x_local).clone()
+  torch.cuda.synchronize(device)
+  torch.testing.assert_close(out_fp8, out_bf16, rtol=2e-2, atol=6.5e-2)
+
+  release_tp_overlap(ff)
+  assert not ff.net[0].proj.is_overlap_active() and not ff.net[2].is_overlap_active()
+
+
+@torch.no_grad()
 def _check_tp2_svdq_sp_and_few_shot(rank: int, device: torch.device,
                                     group: dist.ProcessGroup) -> None:
   from cache_dit.distributed.tp import collectives as tp_collectives
 
   n_pad, k_pad = 128, 256
-  session = overlap_mod.open_fp8_overlap_session(group, [
+  session = gc_tp_mod.open_gc_tp_session(group, [
     (n_pad, k_pad, "svdq_w8a8", "reduce_scatter"),
     (n_pad, k_pad, "svdq_w8a8", "all_gather"),
     (128, 4096, "svdq_w8a8", "all_gather"),
@@ -1126,8 +1301,8 @@ def _check_tp2_svdq_sp_and_few_shot(rank: int, device: torch.device,
         )
         dist.all_reduce(ref_full, group=group)
         ref_rs = _split_seq_chunk(ref_full, rank, 2).reshape(-1, n_pad)
-        out_rs = overlap_svdq_w8a8_gemm_reducescatter(act_l, sc_l, la_l, act_p, sc_p, la_p, wgt,
-                                                      wscales, lu, p_rs, m, batch_size, m_loc)
+        out_rs = gc_tp_svdq_w8a8_gemm_reducescatter(act_l, sc_l, la_l, act_p, sc_p, la_p, wgt,
+                                                    wscales, lu, p_rs, m, batch_size, m_loc)
         assert torch.equal(out_rs.view(torch.int16), ref_rs.view(torch.int16))
 
         # Bit-exact AG: independent per-rank smooth/proj_down/bias over raw BF16 local input.
@@ -1139,8 +1314,8 @@ def _check_tp2_svdq_sp_and_few_shot(rank: int, device: torch.device,
         ld_r = (torch.randn(lora_rank, k_pad, dtype=torch.bfloat16, device=device) *
                 0.1 if lora_rank else None)
         bias_r = torch.randn(n_pad, dtype=torch.bfloat16, device=device) * 0.1
-        out_ag = overlap_svdq_w8a8_allgather_gemm(x_loc_ag, wgt, wscales, smooth_r, ld_r, lu,
-                                                  bias_r, p_ag, m, batch_size)
+        out_ag = gc_tp_svdq_w8a8_allgather_gemm(x_loc_ag, wgt, wscales, smooth_r, ld_r, lu, bias_r,
+                                                p_ag, m, batch_size)
         q0, s0, d0 = svdq_quantize_w8a8(x_full_ag[:, :m0].reshape(-1, k_pad).contiguous(),
                                         smooth_r,
                                         ld_r,
@@ -1162,7 +1337,7 @@ def _check_tp2_svdq_sp_and_few_shot(rank: int, device: torch.device,
         if lora_rank == 32 and batch_size == 1 and m == 129:
           for lm in (m_loc, -1):
             comp_rs = torch.compile(
-              lambda xl, sl_, ll, xp, sp_, lp_, pid, lm_=lm: overlap_svdq_w8a8_gemm_reducescatter(
+              lambda xl, sl_, ll, xp, sp_, lp_, pid, lm_=lm: gc_tp_svdq_w8a8_gemm_reducescatter(
                 xl, sl_, ll, xp, sp_, lp_, wgt, wscales, lu, pid, m, 1, lm_),
               fullgraph=True,
               dynamic=True,
@@ -1171,8 +1346,8 @@ def _check_tp2_svdq_sp_and_few_shot(rank: int, device: torch.device,
               comp_rs(act_l, sc_l, la_l, act_p, sc_p, la_p, p_rs).view(torch.int16),
               ref_rs.view(torch.int16))
           comp_ag = torch.compile(
-            lambda xl, pid: overlap_svdq_w8a8_allgather_gemm(xl, wgt, wscales, smooth_r, ld_r, lu,
-                                                             bias_r, pid, m, 1),
+            lambda xl, pid: gc_tp_svdq_w8a8_allgather_gemm(xl, wgt, wscales, smooth_r, ld_r, lu,
+                                                           bias_r, pid, m, 1),
             fullgraph=True,
             dynamic=True,
           )
@@ -1182,8 +1357,8 @@ def _check_tp2_svdq_sp_and_few_shot(rank: int, device: torch.device,
           st_xl = x_loc_ag.clone()
           g_svdq = torch.cuda.CUDAGraph()
           with torch.cuda.graph(g_svdq):
-            cap_ag = overlap_svdq_w8a8_allgather_gemm(st_xl, wgt, wscales, smooth_r, ld_r, lu,
-                                                      bias_r, p_ag, m, 1)
+            cap_ag = gc_tp_svdq_w8a8_allgather_gemm(st_xl, wgt, wscales, smooth_r, ld_r, lu, bias_r,
+                                                    p_ag, m, 1)
           g_svdq.replay()
           assert torch.equal(cap_ag.view(torch.int16), ref_ag.view(torch.int16))
           del g_svdq
@@ -1200,9 +1375,9 @@ def _check_tp2_svdq_sp_and_few_shot(rank: int, device: torch.device,
       torch.manual_seed(2550 + m_big)
       x_big = torch.randn(m_big, 4096, dtype=torch.bfloat16, device=device) * 0.25
       half = m_big // 2
-      out_big = overlap_svdq_w8a8_allgather_gemm(x_big[rank * half:(rank + 1) * half].contiguous(),
-                                                 w_sup, ws_sup, sm_sup, ld_sup, lu_sup, None,
-                                                 p_ag_super, m_big, 1)
+      out_big = gc_tp_svdq_w8a8_allgather_gemm(x_big[rank * half:(rank + 1) * half].contiguous(),
+                                               w_sup, ws_sup, sm_sup, ld_sup, lu_sup, None,
+                                               p_ag_super, m_big, 1)
       q_big, s_big, d_big = svdq_quantize_w8a8(x_big, sm_sup, ld_sup, pad_rows=True)
       ref_big = svdq_gemm_w8a8(q_big, w_sup, s_big, ws_sup, lora_act_in=d_big, lora_up=lu_sup)
       torch.testing.assert_close(out_big, ref_big, rtol=1e-2, atol=1e-2)
@@ -1451,7 +1626,7 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
     dist.barrier(group=group)
     handle = symm.rendezvous(slab, group)
     slabs = [slab if r == rank else handle.get_buffer(r, slab.shape, slab.dtype) for r in range(2)]
-    workspace = ops.overlap_pcie_workspace(slabs, rank)
+    workspace = ops.gc_tp_pcie_workspace(slabs, rank)
 
     zero_signs = ((0, -32768, 0, -32768), (-32768, 0, 0, -32768))
     edge = torch.tensor((*zero_signs[rank], 1, -32767, 0x7f80, -128),
@@ -1500,7 +1675,7 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
       )),
     ):
       with pytest.raises(RuntimeError, match="single memory location"):
-        fn(ops.overlap_fp8_plan(workspace, 256, 128, 128, [128, 128], mode_id))
+        fn(ops.gc_tp_fp8_plan(workspace, 256, 128, 128, [128, 128], mode_id))
 
     torch.cuda.synchronize(device)
     dist.barrier(group=group)
@@ -1508,7 +1683,7 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
     dist.barrier(group=group)
     del slab
 
-    # 2. Low-level fp8_overlap_plans across unit E4M3, scaled FP8, BF16, and SVDQ W8A8.
+    # 2. Low-level gc_tp_plans across unit E4M3, scaled FP8, BF16, and SVDQ W8A8.
     m_bf16, n_bf16, k_local = 97, 24, 137 - 2 * rank
     torch.manual_seed(110 + rank)
     x_bf16 = torch.randn(m_bf16, k_local, dtype=torch.bfloat16, device=device) * 0.25
@@ -1534,35 +1709,35 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
       ((m_bf16, n_bf16, k_local), "bf16", (16, 32, 49)),
       ((m_pad, n_svdq, k_svdq), "svdq_w8a8", (128, 128)),
     ]
-    with fp8_overlap_plans(group, requests) as (e4m3_p, sc_p, sc_dup, bf16_p, svdq_p):
+    with gc_tp_plans(group, requests) as (e4m3_p, sc_p, sc_dup, bf16_p, svdq_p):
       assert sc_p == sc_dup and e4m3_p != sc_p
       x_fp8 = torch.full((33, 128), rank + 1.0, device=device).to(torch.float8_e4m3fn)
       w_fp8 = torch.eye(128, device=device).to(torch.float8_e4m3fn)
       sx = torch.tensor([rank + 1.0], device=device)
       sw = torch.ones_like(sx)
-      u_out = overlap_fp8_gemm_allreduce(x_fp8, w_fp8, e4m3_p)
-      s_out = overlap_fp8_scaled_gemm_allreduce(x_fp8, w_fp8, sx, sw, sc_dup)
+      u_out = gc_tp_fp8_gemm_allreduce(x_fp8, w_fp8, e4m3_p)
+      s_out = gc_tp_fp8_scaled_gemm_allreduce(x_fp8, w_fp8, sx, sw, sc_dup)
       assert torch.equal(u_out.view(torch.uint8), torch.full_like(u_out, 3.0).view(torch.uint8))
       assert torch.equal(s_out, torch.full_like(s_out, 5.0))
 
       assert torch.equal(
-        overlap_bf16_gemm_allreduce(x_bf16, w_bf16, bf16_p).view(torch.int16),
+        gc_tp_bf16_gemm_allreduce(x_bf16, w_bf16, bf16_p).view(torch.int16),
         ref_bf16.view(torch.int16))
       unaligned_storage = torch.empty(m_bf16 * k_local + 1, dtype=torch.bfloat16, device=device)
       unaligned_x = unaligned_storage[1:].view(m_bf16, k_local)
       unaligned_x.copy_(x_bf16)
       assert unaligned_x.data_ptr() % 16 != 0
       assert torch.equal(
-        overlap_bf16_gemm_allreduce(unaligned_x, w_bf16, bf16_p).view(torch.int16),
+        gc_tp_bf16_gemm_allreduce(unaligned_x, w_bf16, bf16_p).view(torch.int16),
         ref_bf16.view(torch.int16))
-      compiled_bf16 = torch.compile(lambda inp: overlap_bf16_gemm_allreduce(inp, w_bf16, bf16_p),
+      compiled_bf16 = torch.compile(lambda inp: gc_tp_bf16_gemm_allreduce(inp, w_bf16, bf16_p),
                                     fullgraph=True)
       assert torch.equal(compiled_bf16(x_bf16).view(torch.int16), ref_bf16.view(torch.int16))
       assert torch.equal(compiled_bf16(unaligned_x).view(torch.int16), ref_bf16.view(torch.int16))
       static_x = x_bf16.clone()
       g_bf16 = torch.cuda.CUDAGraph()
       with torch.cuda.graph(g_bf16):
-        cap_bf16 = overlap_bf16_gemm_allreduce(static_x, w_bf16, bf16_p)
+        cap_bf16 = gc_tp_bf16_gemm_allreduce(static_x, w_bf16, bf16_p)
       for scale, exp in ((2.0, ref_bf16_2x), (1.0, ref_bf16)):
         static_x.copy_(x_bf16 * scale)
         g_bf16.replay()
@@ -1570,7 +1745,7 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
       del g_bf16
 
       dist.barrier(group=group)
-      reused_u_out = overlap_fp8_gemm_allreduce(x_fp8, w_fp8, e4m3_p)
+      reused_u_out = gc_tp_fp8_gemm_allreduce(x_fp8, w_fp8, e4m3_p)
       assert torch.equal(reused_u_out.view(torch.uint8),
                          torch.full_like(u_out, 3.0).view(torch.uint8))
 
@@ -1581,16 +1756,15 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
               0.1 if lora_rank else None)
         ref_s = svdq_gemm_w8a8(act, wgt, ascales, wscales, lora_act_in=la, lora_up=lu)
         dist.all_reduce(ref_s[:logical_m], group=group)
-        out_s = overlap_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, la, lu, svdq_p,
-                                                 logical_m)
+        out_s = gc_tp_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, la, lu, svdq_p,
+                                               logical_m)
         assert torch.equal(out_s[:logical_m].view(torch.int16), ref_s[:logical_m].view(torch.int16))
         if lora_rank == 128:
-          out_short = overlap_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, la, lu, svdq_p,
-                                                       97)
+          out_short = gc_tp_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, la, lu, svdq_p, 97)
           assert torch.equal(out_short[:97].view(torch.int16), ref_s[:97].view(torch.int16))
           comp_s = torch.compile(
-            lambda x: overlap_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, x, lu, svdq_p,
-                                                       logical_m),
+            lambda x: gc_tp_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, x, lu, svdq_p,
+                                                     logical_m),
             fullgraph=True,
           )
           assert torch.equal(
@@ -1598,8 +1772,8 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
           static_la = la.clone()
           g_svdq = torch.cuda.CUDAGraph()
           with torch.cuda.graph(g_svdq):
-            cap_s = overlap_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, static_la, lu,
-                                                     svdq_p, logical_m)
+            cap_s = gc_tp_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, static_la, lu,
+                                                   svdq_p, logical_m)
           g_svdq.replay()
           assert torch.equal(cap_s[:logical_m].view(torch.int16),
                              ref_s[:logical_m].view(torch.int16))
@@ -1608,16 +1782,16 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
       unaligned_la = torch.empty(m_pad * 32 + 1, dtype=torch.bfloat16,
                                  device=device)[1:].view(m_pad, 32)
       with pytest.raises(RuntimeError, match="Invalid SVDQ W8A8 LoRA tensors"):
-        overlap_svdq_w8a8_gemm_allreduce(
-          act, wgt, ascales, wscales, unaligned_la,
-          torch.zeros(n_svdq, 32, dtype=torch.bfloat16, device=device), svdq_p, logical_m)
+        gc_tp_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, unaligned_la,
+                                       torch.zeros(n_svdq, 32, dtype=torch.bfloat16, device=device),
+                                       svdq_p, logical_m)
 
-    with pytest.raises(ValueError, match="Unknown or expired FP8 overlap plan id"):
-      overlap_fp8_gemm_allreduce(x_fp8, w_fp8, e4m3_p)
-    with pytest.raises(ValueError, match="Unknown or expired BF16 overlap plan id"):
-      overlap_bf16_gemm_allreduce(x_bf16, w_bf16, bf16_p)
-    with pytest.raises(ValueError, match="Unknown or expired SVDQ W8A8 overlap plan id"):
-      overlap_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, None, None, svdq_p, logical_m)
+    with pytest.raises(ValueError, match="Unknown or expired FP8 gc_tp plan id"):
+      gc_tp_fp8_gemm_allreduce(x_fp8, w_fp8, e4m3_p)
+    with pytest.raises(ValueError, match="Unknown or expired BF16 gc_tp plan id"):
+      gc_tp_bf16_gemm_allreduce(x_bf16, w_bf16, bf16_p)
+    with pytest.raises(ValueError, match="Unknown or expired SVDQ W8A8 gc_tp plan id"):
+      gc_tp_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, None, None, svdq_p, logical_m)
 
     # 3. Dynamic mixed-layer session on zero-DTensor RowParallelLinear (FP8 + BF16 + SVDQ W8A8).
     mesh = init_device_mesh("cuda", (2, ))
@@ -1724,6 +1898,12 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
 
     # 5. SVDQ W8A8 TP-SP RS/AG overlap + few_shot deferred binding & auto-compile CUDA Graph.
     _check_tp2_svdq_sp_and_few_shot(rank, device, group)
+
+    # 6. ReduceScatter overlap with rank-divergent padded K (one group-wide row schedule).
+    _check_tp2_rs_divergent_k(rank, device, group)
+
+    # 7. quantize() detaches and rebinds a live overlap session (TP-SP AG + RS).
+    _check_tp2_quantize_rebind(rank, device, group)
   finally:
     dist.destroy_process_group()
 
@@ -1759,7 +1939,7 @@ def _check_tp4_overlap_suite(rank: int, path: Path) -> None:
     dist.barrier(group=group)
     handle = symm.rendezvous(slab, group)
     slabs = [slab if i == rank else handle.get_buffer(i, slab.shape, slab.dtype) for i in range(4)]
-    workspace = ops.overlap_pcie_workspace(slabs, rank)
+    workspace = ops.gc_tp_pcie_workspace(slabs, rank)
     zero_patterns = (
       (0, -32768, 0, -32768, 0, -32768, 1, -32767),
       (-32768, 0, 0, -32768, -32768, 0, 0x3f80, -16512),
@@ -1804,16 +1984,15 @@ def _check_tp4_overlap_suite(rank: int, path: Path) -> None:
     lu = torch.randn(n_svdq, lora_rank, dtype=torch.bfloat16, device=device) * 0.1
     ref_svdq = _rank_order_bf16_sum(
       svdq_gemm_w8a8(act, wgt, ascales, wscales, lora_act_in=la, lora_up=lu)[:logical_m], group)
-    with fp8_overlap_plans(group, [((m_bf16, n_bf16, k_local), "bf16", (16, 32, 49)),
-                                   ((m_pad, n_svdq, k_svdq), "svdq_w8a8", (128, 128))]) as (
-                                     bf16_p,
-                                     svdq_p,
-                                   ):
+    with gc_tp_plans(group, [((m_bf16, n_bf16, k_local), "bf16", (16, 32, 49)),
+                             ((m_pad, n_svdq, k_svdq), "svdq_w8a8", (128, 128))]) as (
+                               bf16_p,
+                               svdq_p,
+                             ):
       assert torch.equal(
-        overlap_bf16_gemm_allreduce(x_bf16, w_bf16, bf16_p).view(torch.int16),
+        gc_tp_bf16_gemm_allreduce(x_bf16, w_bf16, bf16_p).view(torch.int16),
         ref_bf16.view(torch.int16))
-      out_s = overlap_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, la, lu, svdq_p,
-                                               logical_m)
+      out_s = gc_tp_svdq_w8a8_gemm_allreduce(act, wgt, ascales, wscales, la, lu, svdq_p, logical_m)
       assert torch.equal(out_s[:logical_m].view(torch.int16), ref_svdq.view(torch.int16))
 
     config = ParallelismConfig(tp_size=4, tp_overlap=True)
