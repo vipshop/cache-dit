@@ -57,12 +57,12 @@
 
   <!-- Connector 1 -> 2 -->
   <line x1="800" y1="220" x2="800" y2="246" stroke="#2563EB" stroke-width="2" marker-end="url(#arrowBlue)"/>
-  <text x="816" y="238" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#1E40AF">1 shared Fp8OverlapSession &amp; IPC workspace per TP group</text>
+  <text x="816" y="238" font-family="DejaVu Sans Mono" font-size="12" font-weight="700" fill="#1E40AF">1 shared GcTpSession &amp; IPC workspace per TP group</text>
 
   <!-- LAYER 2: Python Control Plane -->
   <g id="layer-2">
     <rect x="36" y="250" width="1528" height="122" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4"/>
-    <text x="52" y="273" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#334155">LAYER 2 · PYTHON CONTROL PLANE &amp; ORDERED OPS  (src/cache_dit/kernels/overlap.py)</text>
+    <text x="52" y="273" font-family="DejaVu Sans" font-size="13" font-weight="700" fill="#334155">LAYER 2 · PYTHON CONTROL PLANE &amp; ORDERED OPS  (src/cache_dit/kernels/gc_tp.py)</text>
 
     <rect x="52" y="284" width="486" height="74" rx="8" fill="#FFFFFF" stroke="#64748B" stroke-width="1.5"/>
     <text x="68" y="308" font-family="DejaVu Sans" font-size="14" font-weight="700" fill="#0F172A">Group Negotiation &amp; IPC</text>

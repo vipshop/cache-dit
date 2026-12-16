@@ -384,7 +384,7 @@ class _DynamicScaledPlan:
     self._n_pad = n_pad
     self._k_pad = k_pad
     # Row-parallel ReduceScatter ranks may hold different local padded K, so the row schedule is
-    # derived from the group-agreed K instead of the rank-local one (see _negotiate_rs_schedule_k).
+    # derived from the group-agreed K instead of the rank-local one (see _negotiate_schedule_k).
     self._schedule_k_pad = k_pad if schedule_k_pad is None else schedule_k_pad
     self._mode = mode
     self._mode_id = _MODE_SPECS[mode].mode_id

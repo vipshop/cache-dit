@@ -589,6 +589,30 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
   monkeypatch.setattr(_Ws, "ensure_rs_send_scratch", orig_ensure)
   assert events[-1] == "barrier:ws=False:h=False"
 
+  # Row-chunked layers consume the negotiated schedule K in layer order; AllGather never does, so
+  # an AG layer placed first must not shift the RS/AR schedule K that follows it.
+  base_gather = dist.all_gather_object
+
+  def _gather_with_peer_k(output_list: list[object], obj: object, group: object = None) -> None:
+    if isinstance(obj, list) and obj and all(isinstance(v, int) for v in obj):
+      for idx in range(len(output_list)):
+        output_list[idx] = [v + 64 * idx for v in obj]
+      return
+    base_gather(output_list, obj, group)
+
+  monkeypatch.setattr(dist, "all_gather_object", _gather_with_peer_k)
+  mixed = gc_tp_mod.open_gc_tp_session(group, [(128, 4096, "bf16", "all_gather"),
+                                               (256, 2560, "bf16", "reduce_scatter"),
+                                               (256, 3072, "per_row", "all_reduce")])
+  try:
+    assert len(set(mixed.bindings)) == 3
+    ag_plan, rs_plan, ar_plan = (gc_tp_mod._plans[pid] for pid in mixed.bindings)
+    assert (ag_plan._k_pad, ag_plan._schedule_k_pad) == (4096, 4096)
+    assert (rs_plan._k_pad, rs_plan._schedule_k_pad) == (2560, 2624)
+    assert (ar_plan._k_pad, ar_plan._schedule_k_pad) == (3072, 3136)
+  finally:
+    mixed.close()
+
 
 def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.MonkeyPatch) -> None:
   _grp = lambda name: type("_G", (), {"group_name": name})()
@@ -1152,6 +1176,24 @@ def _check_tp2_rs_divergent_k(rank: int, device: torch.device, group: dist.Proce
     p_bf16, p_row, p_ar = session.bindings
     negotiated = gc_tp_mod._negotiate_schedule_k(group, 2, [k_local, k_local, k_local])
     assert negotiated == [max(k_by_rank)] * 3
+
+    # Non-vacuous guard: the rank-local K pair must change the row schedule on this GPU, otherwise
+    # the parity assertions below cannot catch a regression that drops schedule_k_pad.
+    for mode, collective in (("per_row", "reduce_scatter"), ("bf16", "all_reduce")):
+      local_plans = [
+        gc_tp_mod._select_row_counts(mode,
+                                     4273,
+                                     n_pad,
+                                     None,
+                                     k_pad=k,
+                                     tp_size=2,
+                                     device=device,
+                                     collective=collective,
+                                     capacity_bytes=cap) for k in k_by_rank
+      ]
+      assert local_plans[0] != local_plans[1], (
+        f"{mode}/{collective} row schedule is insensitive to K on this GPU; pick a K pair that "
+        "crosses a compute/comm ratio bucket")
 
     for batch_size, m in ((1, 4273), (2, 2049)):
       local_m = (m + 1) // 2 if rank == 0 else m // 2

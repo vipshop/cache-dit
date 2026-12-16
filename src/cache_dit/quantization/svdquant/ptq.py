@@ -501,9 +501,7 @@ def _run_post_quantize_callbacks(
       from ...compile.utils import set_compile_configs
 
       use_cudagraphs = bool(getattr(getattr(inductor_config, "triton", None), "cudagraphs", False))
-      has_tp_overlap = bool(
-        getattr(module, "_cache_dit_tp_overlap_sessions", None)
-        or getattr(module, "_cache_dit_tp_overlap_rebinding", False))
+      has_tp_overlap = bool(getattr(module, "_cache_dit_tp_overlap_sessions", None))
       set_compile_configs(cuda_graphs=use_cudagraphs, tp_overlap=has_tp_overlap)
       torch.set_float32_matmul_precision("high")
       compile_device = _infer_module_execution_device(module)
