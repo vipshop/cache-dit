@@ -50,7 +50,7 @@ from .register import (
     ContextParallelismPlanner,
     ContextParallelismPlannerRegister,
 )
-from ...distributed.parallel import _ContextParallelInput, _ContextParallelOutput
+from ...distributed.context_parallel import _ContextParallelInput, _ContextParallelOutput
 
 @ContextParallelismPlannerRegister.register("MyModelTransformer2DModel")
 class MyModelContextParallelismPlanner(ContextParallelismPlanner):

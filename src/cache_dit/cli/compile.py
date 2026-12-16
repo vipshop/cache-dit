@@ -4,7 +4,7 @@ from typing import Any, Dict, Optional
 
 import torch
 from diffusers import DiffusionPipeline
-from torch._inductor import config as inductor_config
+from torch._inductor import config as inductor_config, list_mode_options
 
 from ..caching import BlockAdapter
 from ..config_specs import resolve_compile_params
@@ -15,6 +15,7 @@ from ..compile.utils import (
   mindiesd_compile,
 )
 from ..logger import init_logger
+from ..platforms import current_platform
 from ..patches import maybe_patch_nucleus_moe_grouped_mm_offsets
 from ..quantization.svdquant.deferred import (
   register_deferred_few_shot_compile_callback as _register_shared_compile_callback,
@@ -41,14 +42,22 @@ def _compile_options(args) -> Optional[Dict[str, Any]]:
 
 
 def _transformer_compile_options(args) -> Optional[Dict[str, Any]]:
-  if args.max_autotune:
+  # PyTorch Inductor's graph_partition misclassifies EffectType.ORDERED custom ops (tp_overlap) as
+  # cross-device due to their synthetic CPU effect token, shattering 50 blocks into 401 fragments.
+  # Disabling graph_partition captures the full transformer including overlap ops into one graph.
+  disable_graph_partition = (args.cuda_graph and getattr(args, "tp_overlap", False)
+                             and hasattr(inductor_config, "graph_partition"))
+  if args.max_autotune and not disable_graph_partition:
     return None
-  options = dict(_compile_options(args) or {})
+  options = (dict(list_mode_options("max-autotune")) if args.max_autotune else dict(
+    _compile_options(args) or {}))
+  if disable_graph_partition:
+    options["graph_partition"] = False
   # Keep Triton reduction tiling deterministic across repeated-block compiles so
   # live GPU autotune jitter does not perturb FP32 reduction order across denoising
-  # steps. Passing it via `options` re-applies it on every frame compile even when
-  # Dynamo resets global `inductor_config.deterministic` after tracing a frame.
-  if hasattr(inductor_config, "deterministic"):
+  # steps. Passing it via options re-applies it on every frame compile even when
+  # Dynamo resets global inductor_config.deterministic after tracing a frame.
+  if current_platform.device_type != "npu" and hasattr(inductor_config, "deterministic"):
     options["deterministic"] = True
   return options
 
@@ -92,10 +101,8 @@ def _compile_transformer_module(args, pipe, transformer, name):
   # warning is the only hint a user gets for why the compile failed.
   maybe_patch_nucleus_moe_grouped_mm_offsets(transformer)
 
-  if transformer is None or isinstance(
-      transformer,
-      torch._dynamo.OptimizedModule,  # already compiled
-  ):
+  if (transformer is None or isinstance(transformer, torch._dynamo.OptimizedModule)
+      or getattr(transformer, "_compiled_call_impl", None) is not None):
     logger.warning(f"{name} module is already compiled or None, skipping compilation.")
     return transformer
 
@@ -122,13 +129,15 @@ def _compile_transformer_module(args, pipe, transformer, name):
   if args.cuda_graph and use_regional_compile:
     use_regional_compile = False
 
+  compile_options = _transformer_compile_options(args)
+  compile_mode = None if compile_options is not None else _compile_mode(args)
   if use_regional_compile:
     logger.info(f"Compiling repeated blocks in {name}: {transformer_cls_name} ...")
     transformer.compile_repeated_blocks(
       fullgraph=args.compile_full_graph,
-      mode=_compile_mode(args),
+      mode=compile_mode,
       dynamic=_resolve_compile_dynamic(args, pipe),
-      options=_transformer_compile_options(args),
+      options=compile_options,
     )
     setattr(pipe, name, transformer)
     return transformer
@@ -137,12 +146,13 @@ def _compile_transformer_module(args, pipe, transformer, name):
     logger.info(f"Compiling full {name}: {transformer_cls_name} with CUDA Graph enabled ...")
   else:
     logger.info(f"Compiling full {name}: {transformer_cls_name} ...")
-  transformer = torch.compile(
-    transformer,
+  # Compile in place so `inspect.signature(transformer.forward)`, modular pipeline component
+  # identity, and `_compiled_call_impl` (used by `--layerwise-nvtx`) stay intact.
+  transformer.compile(
     fullgraph=args.compile_full_graph,
-    mode=_compile_mode(args),
+    mode=compile_mode,
     dynamic=_resolve_compile_dynamic(args, pipe),
-    options=_transformer_compile_options(args),
+    options=compile_options,
   )
   setattr(pipe, name, transformer)
   return transformer
@@ -151,7 +161,11 @@ def _compile_transformer_module(args, pipe, transformer, name):
 def _register_deferred_few_shot_compile_callback(args, pipe, transformer, name) -> None:
 
   def _compile_after_quantize(pipe, name, current_transformer):
-    set_compile_configs(cuda_graphs=args.cuda_graph, ulysses_anything=args.ulysses_anything)
+    set_compile_configs(
+      cuda_graphs=args.cuda_graph,
+      ulysses_anything=args.ulysses_anything,
+      tp_overlap=getattr(args, "tp_overlap", False),
+    )
     torch.set_float32_matmul_precision("high")
     _compile_transformer_module(args, pipe, current_transformer, name)
 
@@ -169,7 +183,11 @@ def maybe_compile_transformer(
   few_shot_auto_compile = bool((getattr(args, "svdq_kwargs", None)
                                 or {}).get("few_shot_auto_compile"))
   if args.compile or few_shot_auto_compile:
-    set_compile_configs(cuda_graphs=args.cuda_graph, ulysses_anything=args.ulysses_anything)
+    set_compile_configs(
+      cuda_graphs=args.cuda_graph,
+      ulysses_anything=args.ulysses_anything,
+      tp_overlap=getattr(args, "tp_overlap", False),
+    )
     torch.set_float32_matmul_precision("high")
 
     if isinstance(pipe_or_adapter, BlockAdapter):

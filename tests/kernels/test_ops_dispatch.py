@@ -9,7 +9,7 @@ import cache_dit.kernels.ulysses as ulysses_ops
 import cache_dit.kernels.cuda_ext as cuda_ext
 import cache_dit.kernels.fp4 as fp4_ops
 import cache_dit.kernels.fp8 as fp8_ops
-import cache_dit.kernels.overlap as overlap_ops
+import cache_dit.kernels.gc_tp as gc_tp_ops
 import cache_dit.kernels.models as models_ops
 import cache_dit.kernels.svdquant as svdq_ops
 
@@ -25,11 +25,17 @@ import cache_dit.kernels.svdquant as svdq_ops
     ("fp8_quantize_gemm", fp8_ops),
     ("fp8_quantize_swiglu", fp8_ops),
     ("fp8_gemm", fp8_ops),
-    ("fp8_overlap_plans", overlap_ops),
-    ("overlap_bf16_gemm_allreduce", overlap_ops),
-    ("overlap_fp8_gemm_allreduce", overlap_ops),
-    ("overlap_fp8_scaled_gemm_allreduce", overlap_ops),
-    ("overlap_svdq_w8a8_gemm_allreduce", overlap_ops),
+    ("gc_tp_plans", gc_tp_ops),
+    ("gc_tp_bf16_allgather_gemm", gc_tp_ops),
+    ("gc_tp_bf16_gemm_allreduce", gc_tp_ops),
+    ("gc_tp_bf16_gemm_reducescatter", gc_tp_ops),
+    ("gc_tp_fp8_allgather_gemm", gc_tp_ops),
+    ("gc_tp_fp8_gemm_allreduce", gc_tp_ops),
+    ("gc_tp_fp8_scaled_gemm_allreduce", gc_tp_ops),
+    ("gc_tp_fp8_scaled_gemm_reducescatter", gc_tp_ops),
+    ("gc_tp_svdq_w8a8_allgather_gemm", gc_tp_ops),
+    ("gc_tp_svdq_w8a8_gemm_allreduce", gc_tp_ops),
+    ("gc_tp_svdq_w8a8_gemm_reducescatter", gc_tp_ops),
     ("ulysses_fp4_o_permute_quant", ulysses_ops),
     ("ulysses_fp4_o_permute_dequant", ulysses_ops),
     ("ulysses_fp4_per_token_quant", ulysses_ops),
@@ -79,7 +85,7 @@ def test_public_api_matches_all() -> None:
 
 
 @pytest.mark.parametrize(
-  "module", [kernels, attn_ops, fp4_ops, fp8_ops, overlap_ops, ulysses_ops, models_ops, svdq_ops])
+  "module", [kernels, attn_ops, fp4_ops, fp8_ops, gc_tp_ops, ulysses_ops, models_ops, svdq_ops])
 @pytest.mark.parametrize(
   "symbol",
   [
@@ -122,11 +128,13 @@ def test_svdq_pybind_exports_are_module_prefixed() -> None:
 
 @pytest.mark.skipif(not kernels.cuda_ext_is_available(),
                     reason="requires the cache-dit CUDA extension")
-def test_overlap_pybind_exports_are_module_prefixed() -> None:
+def test_gc_tp_pybind_exports_are_module_prefixed() -> None:
   ops = cuda_ext._get_required_ops_module()
-  if not hasattr(ops, "overlap_fp8_plan"):
+  if not hasattr(ops, "gc_tp_fp8_plan"):
+    if hasattr(ops, "overlap_fp8_plan"):
+      pytest.fail("stale cache-dit CUDA extension: rebuild it to pick up the gc_tp_* rename")
     pytest.skip("requires a CUDA extension built with sm120a overlap support")
-  assert hasattr(ops, "overlap_pcie_workspace")
+  assert hasattr(ops, "gc_tp_pcie_workspace")
   assert not hasattr(ops, "_Fp8Bf16PcieWorkspace")
   assert not hasattr(ops, "_Fp8GemmAllReducePlan")
 

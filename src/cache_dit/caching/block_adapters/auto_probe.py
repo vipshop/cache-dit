@@ -74,8 +74,7 @@ def _probe_devices(
   The probe runs `transformer(**probe_inputs)` on its own, so the draws happen where the probe
   inputs live and where the weights live. Reading only the parameters misses the offloaded case:
   layerwise offload parks every weight on the meta device, which leaves the parameter-derived list
-  empty even though a real-tensor probe still samples on the accelerator. The inputs are therefore
-  part of the answer.
+  empty even though a real-tensor probe still samples on the accelerator.
 
   :param transformer: Transformer about to be probed.
   :param probe_inputs: Keyword arguments the probe forward will run with.
@@ -92,9 +91,8 @@ def _probe_devices(
   }
 
   def _visit(value: Any) -> None:
-    if torch.is_tensor(value):
-      if value.device.type == acc_type:
-        devices.add(value.device.index)
+    if torch.is_tensor(value) and value.device.type == acc_type:
+      devices.add(value.device.index)
     elif isinstance(value, (list, tuple, set)):
       for item in value:
         _visit(item)
@@ -102,8 +100,8 @@ def _probe_devices(
       for item in value.values():
         _visit(item)
 
-  # A pipeline may nest tensors in a container (a list of latents per batch item, a dict of
-  # conditioning tensors), so the inputs are walked rather than only read at the top level.
+  # A pipeline may nest tensors in a container (e.g. a list of latents or dict of conditioning
+  # tensors), so the inputs are walked rather than only read at the top level.
   for value in probe_inputs.values():
     _visit(value)
   return sorted(d for d in devices if d is not None)
@@ -497,10 +495,8 @@ def probe_transformer(
       handles.append(module.register_forward_hook(_post_hook, with_kwargs=True))
 
   try:
-    # Fork the RNG so the probe never shifts the caller's random stream. The device list comes from
-    # the probe inputs as well as the parameters: under layerwise offload every weight sits on the
-    # meta device, so a parameter-only list would fork nothing but the CPU generator while a
-    # real-tensor probe still samples on the accelerator.
+    # Fork the RNG for both parameter and probe-input devices: under layerwise offload weights sit
+    # on meta, so a parameter-only list would skip the accelerator where a real-tensor probe runs.
     with fork_rng_for(transformer, devices=_probe_devices(transformer, probe_inputs)):
       with torch.no_grad():
         if fake:

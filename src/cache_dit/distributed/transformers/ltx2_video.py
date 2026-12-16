@@ -9,7 +9,6 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 from diffusers.models.transformers.transformer_ltx2 import (
   LTX2AudioVideoAttnProcessor,
@@ -18,6 +17,7 @@ from diffusers.models.transformers.transformer_ltx2 import (
 
 from ...logger import init_logger
 from ..config import ParallelismConfig
+from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
 from .register import TensorParallelismPlanner, TensorParallelismPlannerRegister
 
@@ -110,6 +110,7 @@ class DistributedRMSNorm(nn.Module):
     if self.elementwise_affine:
       assert x.shape[-1] == self.weight.shape[0]
     mean_square = torch.mean(x * x, dim=-1, keepdim=True)
+    # TODO(tp-sp): replace ReduceOp.AVG with SUM + div(world_size) for Ascend HCCL / Gloo TP.
     torch.distributed.all_reduce(
       mean_square,
       op=torch.distributed.ReduceOp.AVG,

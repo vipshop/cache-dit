@@ -10,8 +10,8 @@ import torch.multiprocessing as mp
 
 from cache_dit.attention.backends import native as native_backend
 from cache_dit.distributed.communicate import head_chunk
-from cache_dit.distributed.parallel.config import _ContextParallelConfig
-from cache_dit.distributed.parallel.ulysses import _resolve_head_chunk_groups
+from cache_dit.distributed.context_parallel.config import _ContextParallelConfig
+from cache_dit.distributed.context_parallel.ulysses import _resolve_head_chunk_groups
 
 
 def _free_port() -> int:

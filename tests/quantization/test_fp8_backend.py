@@ -11,9 +11,9 @@ from cache_dit.quantization import quantize
 from cache_dit.quantization.backend import QuantizeBackend
 
 requires_native_fp8 = pytest.mark.skipif(
-  not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0)
+  not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0)
   or not cuda_ext_is_available(),
-  reason="cache-dit native FP8 requires sm100 or newer and the compiled extension",
+  reason="cache-dit native FP8 requires sm120 and the compiled extension",
 )
 
 
@@ -92,6 +92,19 @@ class _SeparateSwigluBlock(nn.Module):
     return self.out(self.activation_fn(self.gate_layer(x)) * self.proj(x))
 
 
+class _PlainSiluBlock(nn.Module):
+  """Non-gated MLP exposing ``proj``/``out``/``activation_fn=SiLU`` without a gate projection."""
+
+  def __init__(self, hidden: int = 64) -> None:
+    super().__init__()
+    self.proj = nn.Linear(128, hidden)
+    self.out = nn.Linear(hidden, 128)
+    self.activation_fn = nn.SiLU()
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    return self.out(self.activation_fn(self.proj(x)))
+
+
 def _fused_mlp_model(kind: str, hidden: int = 512) -> _MLPModel:
   from diffusers.models.attention import FeedForward
 
@@ -141,6 +154,40 @@ def test_native_fp8_quantizes_only_supported_repeated_blocks(mode: str) -> None:
   assert out._quantize_type == f"float8_{mode}"
   assert len(out._fp8_quantized_layers) == 4
   assert out._quantize_config.backend == QuantizeBackend.CACHE_DIT
+
+
+@requires_native_fp8
+def test_native_fp8_releases_replaced_linears_during_quantization(
+  monkeypatch: pytest.MonkeyPatch, ) -> None:
+  import gc
+  import weakref
+
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  torch.manual_seed(4)
+  model = nn.Sequential(*[nn.Linear(128, 128, bias=False)
+                          for _ in range(4)]).cuda().to(torch.bfloat16)
+  refs = [weakref.ref(layer) for layer in model]
+  alive_at_call: list[list[bool]] = []
+  original = QW8A8Linear.from_linear
+
+  def _wrapped(cls, linear: nn.Linear, mode: str) -> QW8A8Linear:
+    gc.collect()
+    alive_at_call.append([ref() is not None for ref in refs])
+    return original(linear, mode)
+
+  monkeypatch.setattr(QW8A8Linear, "from_linear", classmethod(_wrapped))
+  out = quantize(
+    model,
+    QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False),
+  )
+  assert len(out) == 4
+  assert len(alive_at_call) == 4
+  # Old BF16 linears must be released progressively; otherwise every original weight
+  # stays alive until the last replacement and doubles peak quantization memory.
+  assert alive_at_call[1][0] is False
+  assert alive_at_call[2][:2] == [False, False]
+  assert alive_at_call[3][:3] == [False, False, False]
 
 
 @requires_native_fp8
@@ -346,13 +393,22 @@ def test_native_fp8_fused_mlp_rejects_zero_targets() -> None:
 
 @pytest.mark.parametrize("mode", ["per_row", "per_tensor", "per_block"])
 @pytest.mark.parametrize("bias", [False, True])
-def test_native_fp8_dequantize_restore_and_fused_pass_skip(tmp_path, mode: str, bias: bool) -> None:
+def test_native_fp8_dequantize_restore_and_fused_pass_tp(tmp_path, monkeypatch, mode: str,
+                                                         bias: bool) -> None:
+  import torch.distributed as dist
+
+  from cache_dit.distributed.tensor_parallel import (
+    ActivationLayout,
+    ColumnParallelLinear,
+    LinearShardSpec,
+    RowParallelLinear,
+    TPGroupRuntime,
+  )
   from cache_dit.kernels.fp8 import fp8_quantize_torch
-  from cache_dit.quantization.fp8.dtensor import QW8A8ShardLinear
   from cache_dit.quantization.fp8.linear import QW8A8Linear
   from cache_dit.quantization.fp8.passes import apply_fused_mlp_passes
-  from cache_dit.quantization.native_shard import dequantize_native_weights
   from cache_dit.quantization.serialization import save_quantized_component
+  from cache_dit.quantization.shard import dequantize_native_weights
 
   layer = QW8A8Linear(256, 17, mode, bias)
   weight = torch.zeros(layer.qweight.shape, dtype=torch.bfloat16)
@@ -378,7 +434,47 @@ def test_native_fp8_dequantize_restore_and_fused_pass_skip(tmp_path, mode: str, 
   else:
     assert restored[0].bias is None
 
-  ff = _fused_mlp_model("gelu_mlp").block
-  ff.net[0].proj = QW8A8ShardLinear(16, 32, mode=mode, bias=False)
-  ff.net[2] = QW8A8ShardLinear(32, 16, mode=mode, bias=False)
-  assert apply_fused_mlp_passes(ff) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  from types import SimpleNamespace
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  rt = TPGroupRuntime(SimpleNamespace(group_name="tp"))
+
+  for col_out, expected in (("shard_last", 1), ("replicate", 0)):
+    ff = _fused_mlp_model("gelu_mlp").block
+    ff.net[0].proj = ColumnParallelLinear(QW8A8Linear(16, 32, mode=mode, bias=bias), rt,
+                                          LinearShardSpec(mode="colwise"),
+                                          ActivationLayout("replicate", col_out))
+    ff.net[2] = RowParallelLinear(QW8A8Linear(32, 16, mode=mode, bias=bias), rt,
+                                  LinearShardSpec(mode="rowwise"),
+                                  ActivationLayout("shard_last", "replicate"))
+    assert apply_fused_mlp_passes(ff) == {"gelu_mlp": expected, "gelu_proj": 0, "swiglu": 0}
+
+
+@pytest.mark.parametrize("mode", ["per_row", "per_tensor", "per_block"])
+def test_native_fp8_fused_passes_skip_non_gated_silu_mlp(mode: str) -> None:
+  """A plain SiLU MLP without a gate projection must not be patched as a half-split SwiGLU."""
+
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+  from cache_dit.quantization.fp8.passes import apply_fused_mlp_passes
+
+  block = _PlainSiluBlock()
+  block.proj = QW8A8Linear(128, 64, mode, False)
+  block.out = QW8A8Linear(64, 128, mode, False)
+  assert apply_fused_mlp_passes(block) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert not hasattr(block, "_fp8_original_forward")
+
+
+@pytest.mark.parametrize("capability", [(8, 9), (10, 0), (12, 1)])
+def test_native_fp8_rejects_non_sm120_architectures(
+  monkeypatch: pytest.MonkeyPatch,
+  capability: tuple[int, int],
+) -> None:
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args, **_kw: capability)
+  model = nn.Linear(128, 128, dtype=torch.bfloat16)
+  with pytest.raises(RuntimeError, match="require sm120.*backend=torchao"):
+    quantize(
+      model,
+      QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False),
+    )

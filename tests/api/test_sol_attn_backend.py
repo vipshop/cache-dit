@@ -328,7 +328,7 @@ def test_sol_attn_opcheck_and_fullgraph_compile():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_sol_attn_ring_is_explicitly_rejected():
-  from cache_dit.distributed.parallel import _ContextParallelConfig
+  from cache_dit.distributed.context_parallel import _ContextParallelConfig
   set_sol_attn_config()
   q = torch.randn(1, 128, 1, 128, device="cuda", dtype=torch.bfloat16)
   cp_config = _ContextParallelConfig(ring_degree=2, ulysses_degree=1)

@@ -141,6 +141,24 @@ def test_launch_config_parallel_section_supports_local_weight_shards() -> None:
   assert ov_config.tp_overlap is True and ov_config.tp_size == 2
   with pytest.raises(ValueError, match="requires tensor parallelism with tp_size in"):
     load_launch_config({"parallel": {"tp_overlap": True}}).cache_kwargs()
+  with pytest.raises(ValueError, match="requires tp_size=2, got tp_size=4"):
+    load_launch_config({
+      "parallel": {
+        "tp": 4,
+        "tp_overlap": True,
+        "tp_sequence_parallel": True
+      },
+    })
+  with pytest.raises(ValueError, match="offload type"):
+    load_launch_config({
+      "parallel": {
+        "tp": 2,
+        "tp_sequence_parallel": True
+      },
+      "offload": {
+        "type": "layerwise"
+      },
+    })
 
 
 def test_local_weight_shards_is_rejected_by_the_ray_executor() -> None:
@@ -166,10 +184,161 @@ def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
   ):
     assert resolve(["--parallel-config", text]).tp_overlap is expected
 
-  with pytest.raises(ValueError, match="bitsandbytes 4-bit"):
-    resolve(["--parallel-config", "tp=2,tp_overlap=true", "--quantize-config", "bitsandbytes_4bit"])
+  for argv, pat in (
+    (["--parallel-config", "tp=2,tp_overlap=true", "--quantize-config",
+      "bitsandbytes_4bit"], "bitsandbytes 4-bit"),
+    (["--parallel-config",
+      "tp=4,tp_overlap=true,tp_sequence_parallel=true"], "requires tp_size=2, got tp_size=4"),
+    ([
+      "--parallel-config", "tp=2,tp_sequence_parallel=true", "--quantize-config",
+      "bitsandbytes_4bit"
+    ], "bitsandbytes 4-bit"),
+    ([
+      "--parallel-config", "tp=2,tp_sequence_parallel=true", "--quantize-config",
+      "float8_per_tensor"
+    ], "float8_per_tensor"),
+    ([
+      "--parallel-config", "tp=2,tp_sequence_parallel=true,tp_overlap=true", "--quantize-config",
+      "svdq_nvfp4_r32_dq"
+    ], "not yet supported"),
+    ([
+      "--parallel-config", "tp=2,tp_overlap=true", "--quantize-config", "svdq_nvfp4_r32_dq",
+      "--svdq-config", "smooth_strategy=FEW_SHOT"
+    ], "few_shot"),
+    ([
+      "--parallel-config", "tp=2,tp_overlap=true", "--quantize-config", "svdq_fp8_r32_dq",
+      "--svdq-config", "smooth_strategy=few_shot", "--offload-config", "type=svdq"
+    ], "offload type"),
+    ([
+      "--parallel-config", "ulysses=2,ulysses_head_chunk=true", "--compile-config",
+      "transformer,cuda_graph=true"
+    ], "cuda_graph=True"),
+  ):
+    with pytest.raises(ValueError, match=pat):
+      resolve(argv)
+  # SVDQ W8A8/FP8 supports TP-SP + tp_overlap and few_shot deferred tp_overlap binding.
+  svdq_sp_ov = resolve([
+    "--parallel-config",
+    "tp=2,tp_sequence_parallel=true,tp_overlap=true",
+    "--quantize-config",
+    "svdq_fp8_r32_dq",
+    "--svdq-config",
+    "smooth_strategy=FEW_SHOT",
+  ])
+  assert svdq_sp_ov.tp_sequence_parallel is True and svdq_sp_ov.tp_overlap is True
+  # Explicit G=1 delegates to standard Ulysses and remains compatible with cuda_graph=True.
+  g1_cg = resolve([
+    "--parallel-config",
+    "ulysses=2,ulysses_head_chunk=true,ulysses_head_chunk_groups=1",
+    "--compile-config",
+    "transformer,cuda_graph=true",
+  ])
+  assert g1_cg.ulysses_head_chunk is True and g1_cg.cuda_graph is True
 
-  # Native executor forwards tp_overlap=True and preserves standard post-enable_cache quantize order.
+  from cache_dit.launch_config import load_launch_config
+  for payload, pat in (
+    ({
+      "parallel": {
+        "ulysses": 2,
+        "ulysses_head_chunk": True
+      },
+      "compile": {
+        "components": ["transformer"],
+        "cuda_graph": True
+      },
+    }, "cuda_graph=True"),
+    ({
+      "parallel": {
+        "tp": 2,
+        "tp_overlap": True
+      },
+      "quantize": {
+        "quant_type": "svdq_nvfp4_r32_dq"
+      },
+      "svdq": {
+        "smooth_strategy": "few_shot"
+      },
+    }, "few_shot"),
+    ({
+      "parallel": {
+        "tp": 2,
+        "tp_overlap": True
+      },
+      "quantize": {
+        "quant_type": "svdq_fp8_r32_dq"
+      },
+      "svdq": {
+        "smooth_strategy": "few_shot"
+      },
+      "offload": {
+        "type": "svdq"
+      },
+    }, "offload type"),
+  ):
+    with pytest.raises(ValueError, match=pat):
+      load_launch_config(payload)
+  assert load_launch_config({
+    "parallel": {
+      "tp": 2,
+      "tp_sequence_parallel": True,
+      "tp_overlap": True
+    },
+    "quantize": {
+      "quant_type": "svdq_fp8_r32_dq"
+    },
+    "svdq": {
+      "smooth_strategy": "few_shot"
+    },
+  }).parallel["tp_overlap"] is True
+
+  sea_sp_args = resolve(
+    ["--parallel-config", "tp=2,tp_sequence_parallel=true", "--cache-config", "seacache=true"])
+  assert sea_sp_args.tp_sequence_parallel is True and sea_sp_args.seacache is True
+
+  import torch
+  from cache_dit import ParallelismConfig, QuantizeConfig, enable_cache as ec
+
+  for kwargs, pat in (
+    (dict(tp_size=4, tp_sequence_parallel=True, tp_overlap=True), "requires tp_size=2"),
+    (dict(tp_size=2, ulysses_async=True), "ulysses_size > 1"),
+    (dict(tp_size=2, tp_sequence_parallel=True, ulysses_size=2,
+          ulysses_async=True), "ulysses_head_chunk"),
+    (dict(tp_size=2, tp_overlap=True, ray_offload_type="layerwise"), "offload type"),
+    (dict(tp_size=2, tp_sequence_parallel=True, ray_offload_type="layerwise"), "offload type"),
+  ):
+    with pytest.raises(ValueError, match=pat):
+      ParallelismConfig(**kwargs)
+  sp_cfg = ParallelismConfig(tp_size=2, tp_sequence_parallel=True)
+  q_pt = QuantizeConfig(quant_type="float8_per_tensor")
+  par_tr = torch.nn.Linear(4, 4)
+  par_tr._parallelism_config = sp_cfg
+  for target, kw in ((torch.nn.Linear(4, 4), dict(parallelism_config=sp_cfg)), (par_tr, {})):
+    with pytest.raises(ValueError, match="float8_per_tensor"):
+      ec(target, quantize_config=q_pt, **kw)
+  ov_cfg = ParallelismConfig(tp_size=2, tp_overlap=True)
+  sp_ov_cfg = ParallelismConfig(tp_size=2, tp_sequence_parallel=True, tp_overlap=True)
+  q_fs_fp8 = QuantizeConfig(quant_type="svdq_fp8_r32_dq",
+                            svdq_kwargs={"smooth_strategy": "few_shot"})
+  q_fs_fp4 = QuantizeConfig(quant_type="svdq_nvfp4_r32_dq",
+                            svdq_kwargs={"smooth_strategy": "few_shot"})
+  q_fs_off = QuantizeConfig(quant_type="svdq_nvfp4_r32_dq", svdq_kwargs={"layerwise_offload": True})
+  pending_tr = torch.nn.Linear(4, 4)
+  pending_tr._svdq_pending_quantization = True
+  for target, p_cfg, q_cfg, pat in (
+    (torch.nn.Linear(4, 4), ov_cfg, q_fs_fp4, "few_shot"),
+    (torch.nn.Linear(4, 4), sp_ov_cfg, q_fs_fp4, "not yet supported"),
+    (torch.nn.Linear(4, 4), ov_cfg, q_fs_off, "offload type"),
+    (pending_tr, ov_cfg, None, "few_shot"),
+  ):
+    with pytest.raises(ValueError, match=pat):
+      ec(target, parallelism_config=p_cfg, quantize_config=q_cfg)
+  from cache_dit.caching.cache_interface import _validate_tp_quantize_configs
+  _validate_tp_quantize_configs(torch.nn.Linear(4, 4), sp_ov_cfg, q_fs_fp8)
+  materialized_tr = torch.nn.Linear(4, 4)
+  materialized_tr._quantize_config = q_fs_fp4
+  _validate_tp_quantize_configs(materialized_tr, ov_cfg, None)
+
+  # Native executor forwards tp_overlap=True and unifies quantize_config inside enable_cache.
   args = resolve(["--parallel-config", "tp=2,tp_overlap=true"])
   monkeypatch.setattr(optimize.dist, "is_initialized", lambda: True)
   monkeypatch.setattr(optimize.dist, "get_world_size", lambda: 2)
@@ -178,7 +347,27 @@ def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
   with pytest.raises(RuntimeError, match="stop at Core API"):
     optimize.maybe_apply_optimization(args, SimpleNamespace())
   par_cfg = enable_cache.call_args.kwargs["parallelism_config"]
-  assert par_cfg.tp_overlap is True and "quantize_config" not in enable_cache.call_args.kwargs
+  assert par_cfg.tp_overlap is True and enable_cache.call_args.kwargs["quantize_config"] is None
+
+  # Transformer quantization forwards quantize_config to enable_cache and skips duplicate quantize.
+  q_args = resolve([
+    "--parallel-config",
+    "tp=2,tp_overlap=true",
+    "--quantize-config",
+    "float8_per_row,backend=cache_dit",
+  ])
+  enable_cache.reset_mock()
+  enable_cache.side_effect = lambda pipe, **_kw: pipe
+  tf_quant = Mock()
+  te_quant = Mock(side_effect=RuntimeError("stop after quantize"))
+  monkeypatch.setattr(optimize, "maybe_quantize_transformer", tf_quant)
+  monkeypatch.setattr(optimize, "maybe_quantize_text_encoder", te_quant)
+  with pytest.raises(RuntimeError, match="stop after quantize"):
+    optimize.maybe_apply_optimization(q_args, SimpleNamespace())
+  assert enable_cache.call_args.kwargs["quantize_config"].quant_type == "float8_per_row"
+  tf_quant.assert_not_called()
+  te_quant.assert_called_once()
+  enable_cache.side_effect = RuntimeError("stop at Core API")
 
   # Ray serve executor accepts tp_overlap=true and forwards it into ParallelismConfig(use_ray=True).
   ray_args = parser.parse_args(["--parallel-config", "tp=2,tp_overlap=true"])
@@ -256,3 +445,28 @@ def test_strify_reflects_the_ring_and_component_options() -> None:
                           {}).endswith("_rotated_allgather")
   assert cli_utils.strify(resolve(["--parallel-params", "ulysses=2,tp=2,vae=true"]),
                           {}).endswith("_VAEP")
+
+
+def test_unregistered_pipeline_and_bare_adapter_transformer_discovery(monkeypatch) -> None:
+  import torch
+  from cache_dit import BlockAdapter, QuantizeConfig
+  from cache_dit.caching import cache_interface
+  from cache_dit.cli.quantize import prepare_cli_transformer_quantize_config
+
+  pipe = SimpleNamespace(transformer_ref=torch.nn.Linear(4, 4), transformer_2=torch.nn.Linear(4, 4))
+  seen: list[torch.nn.Module] = []
+  monkeypatch.setattr(cache_interface, "is_pipeline", lambda obj: obj is pipe)
+  monkeypatch.setattr(cache_interface.BlockAdapterRegister, "get_adapter", lambda *a, **kw: None)
+  monkeypatch.setattr(cache_interface,
+                      "quantize",
+                      lambda mod, quantize_config=None: seen.append(mod) or mod)
+  cache_interface._enable_cache_impl(pipe,
+                                     quantize_config=QuantizeConfig(quant_type="float8_per_row",
+                                                                    backend="cache_dit"))
+  assert seen == [pipe.transformer_ref, pipe.transformer_2]
+
+  prx_cls = type("PRXTransformer2DModel", (torch.nn.Module, ), {})
+  t1, t2 = prx_cls(), prx_cls()
+  q_args = resolve(["--quantize-config", "float8_per_row,backend=cache_dit"])
+  assert prepare_cli_transformer_quantize_config(q_args, BlockAdapter(transformer=[t1, t2]))
+  assert t1._repeated_blocks == ["PRXBlock"] and t2._repeated_blocks == ["PRXBlock"]

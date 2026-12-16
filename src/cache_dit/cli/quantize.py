@@ -280,6 +280,41 @@ def build_quantize_config(args, **overrides) -> QuantizeConfig:
     })
 
 
+def _maybe_enable_opaque_torchao_fp8(args, backend: QuantizeBackend) -> None:
+  if (args.compile and args.cuda_graph and args.quantize_type == "float8_per_row"
+      and backend == QuantizeBackend.TORCHAO):
+    from ..quantization.torchao.scaled_mm import enable_opaque_torchao_float8_scaled_mm
+
+    enable_opaque_torchao_float8_scaled_mm()
+
+
+def prepare_cli_transformer_quantize_config(
+  args,
+  pipe_or_adapter: DiffusionPipeline | BlockAdapter,
+) -> Optional[QuantizeConfig]:
+  """Prepare transformer quantization metadata and return a ``QuantizeConfig`` for ``enable_cache``.
+
+  Returns ``None`` for loaders/backends handled outside ``quantize()`` (bitsandbytes, MindIE-SD) or
+  when transformer quantization is disabled.
+  """
+  if not getattr(args, "quantize", False):
+    return None
+  if args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit"):
+    return None
+  backend = _resolve_cli_quantize_backend(args)
+  if backend == QuantizeBackend.MINDIESD:
+    return None
+  _maybe_enable_opaque_torchao_fp8(args, backend)
+  if isinstance(pipe_or_adapter, BlockAdapter) and pipe_or_adapter.transformer is not None:
+    transformers = BlockAdapter.flatten(pipe_or_adapter.transformer)
+  else:
+    transformers = [transformer for _, transformer in iter_transformer_modules(pipe_or_adapter)]
+  for transformer in transformers:
+    if isinstance(transformer, torch.nn.Module):
+      declare_repeated_blocks(transformer)
+  return build_quantize_config(args)
+
+
 def maybe_quantize_transformer(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
@@ -287,12 +322,7 @@ def maybe_quantize_transformer(
   # Quantize transformer by default if quantization is enabled
   if args.quantize:
     backend = _resolve_cli_quantize_backend(args)
-    if (args.compile and args.cuda_graph and args.quantize_type == "float8_per_row"
-        and backend == QuantizeBackend.TORCHAO):
-      from ..quantization.torchao.scaled_mm import (
-        enable_opaque_torchao_float8_scaled_mm, )
-
-      enable_opaque_torchao_float8_scaled_mm()
+    _maybe_enable_opaque_torchao_fp8(args, backend)
 
     if args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit"):
       logger.debug("bitsandbytes_4bit quantization should be handled by"

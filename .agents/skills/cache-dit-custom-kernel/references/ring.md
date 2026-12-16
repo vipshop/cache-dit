@@ -1,7 +1,7 @@
 # Ring 通信：现状、Ring2 实测与 FP8 可行性
 
 Status: recorded 2026-11-12 after commit `c40cea09`.
-Scope: `src/cache_dit/distributed/parallel/ring.py`,
+Scope: `src/cache_dit/distributed/context_parallel/ring.py`,
 `src/cache_dit/distributed/communicate/primitives.py` (`_RingP2PComm`).
 Machine: RTX PRO 5000 72GB, sm120a, PCIe, no NVLink; tests use GPU 0-3.
 No Ring FP8 transport is implemented. This file records the current transport, the measured

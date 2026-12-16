@@ -46,16 +46,16 @@ from torch.distributed.tensor.parallel import (
   ColwiseParallel,
   ParallelStyle,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from ...attention import _dispatch_attention_fn
-from ...distributed.parallel import (
+from ...distributed.context_parallel import (
   _ContextParallelInput,
   _ContextParallelOutput,
 )
 from ...logger import init_logger
 from ..config import ParallelismConfig
+from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
 from .register import (
   ContextParallelismPlanner,
@@ -128,6 +128,7 @@ class _DistributedRMSNorm(nn.Module):
 
     input_dtype = hidden_states.dtype
     variance = hidden_states.to(torch.float32).pow(2).mean(-1, keepdim=True)
+    # TODO(tp-sp): replace ReduceOp.AVG with SUM + div(world_size) for Ascend HCCL / Gloo TP.
     dist.all_reduce(variance, op=dist.ReduceOp.AVG, group=self.tp_mesh.get_group())
     hidden_states = hidden_states * torch.rsqrt(variance + self.eps)
     if self.weight is None:

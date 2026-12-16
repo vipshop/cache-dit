@@ -7,12 +7,13 @@ from torch.distributed.tensor.parallel import (
   ParallelStyle,
   ColwiseParallel,
   RowwiseParallel,
-  parallelize_module,
 )
 
 from ...utils import maybe_empty_cache
 from ..config import ParallelismConfig
 from ..linear_sharding import shard_linear_weights, validate_local_weight_shards
+from ..tensor_parallel import parallelize_module
+from ..tensor_parallel.sharding import legacy_dtensor_tp_enabled
 
 from .register import (
   TextEncoderTensorParallelismPlanner,
@@ -42,6 +43,10 @@ def _parallelize_layers(
   # Visit shared decoder blocks once in the same order as preflight.
   for _, block in layers.named_children():
     if local_weight_shards:
+      if not legacy_dtensor_tp_enabled():
+        raise NotImplementedError(
+          "local_weight_shards is not supported by the native TP runtime; "
+          "disable tp_overlap/tp_sequence_parallel or omit local_weight_shards.")
       for path, style in layer_plan.items():
         shard_linear_weights(block.get_submodule(path), tp_mesh, style)
     else:

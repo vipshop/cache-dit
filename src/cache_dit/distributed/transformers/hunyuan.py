@@ -15,7 +15,7 @@ from diffusers.models.transformers.transformer_hunyuan_video import (
   HunyuanVideoTransformer3DModel,
   HunyuanVideoAttnProcessor2_0,
 )
-from ...distributed.parallel import (
+from ...distributed.context_parallel import (
   _ContextParallelInput,
   _ContextParallelOutput,
   _ContextParallelModelPlan,

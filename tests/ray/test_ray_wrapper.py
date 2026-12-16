@@ -1255,6 +1255,80 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
   pipe_worker.shutdown()
   assert order == ["release", "destroy"]
 
+  # DiTTransformerWorker.load_transformer defers `.to(device)` only for TP, not pure CP.
+  class _TrackMod(torch.nn.Module):
+
+    def __init__(self, log: list[str]) -> None:
+      super().__init__()
+      self._log = log
+      self.p = torch.nn.Parameter(torch.zeros(2, 2))
+
+    def to(self, *args, **kwargs):
+      self._log.append(f"to:{args[0]}")
+      self.p = torch.nn.Parameter(self.p.to(args[0]), requires_grad=False)
+      return self
+
+  for par_cfg, expected_order in (
+    (ParallelismConfig(tp_size=2), ["enable_cache:cpu", "to:meta"]),
+    (ParallelismConfig(ulysses_size=2), ["to:meta", "enable_cache:meta"]),
+  ):
+    worker = object.__new__(ray_worker.DiTTransformerWorker)
+    worker.device = torch.device("meta")
+    worker.parallelism_config = par_cfg
+    worker.cache_context_kwargs = None
+    worker.quantize_config = None
+    worker.device_info = lambda: {}
+    log: list[str] = []
+    with pytest.MonkeyPatch.context() as mp_track:
+      mp_track.setattr(
+        "cache_dit.caching.cache_interface._enable_cache_impl",
+        lambda mod, _log=log, **_kw: _log.append(f"enable_cache:{mod.p.device.type}") or mod,
+      )
+      mp_track.setattr(ray_worker, "_maybe_compile_transformer", lambda m, _c: m)
+      worker.load_transformer(_TrackMod(log))
+    assert log == expected_order
+
+  # TP + quantize_config aligns remaining unsharded params to the TP target device before
+  # quantize() runs, except when SVDQ few-shot layerwise_offload owns initial placement.
+  from cache_dit.caching import cache_interface as ci_mod
+
+  monkeypatch.setattr(ray_worker, "_maybe_compile_transformer", lambda m, _c: m)
+  for q_cfg, expected_events in (
+    (QuantizeConfig(quant_type="float8_per_row"), ["tp:cpu", "quant:meta"]),
+    (
+      QuantizeConfig(
+        quant_type="svdq_int4_r32_dq",
+        svdq_kwargs={
+          "smooth_strategy": "few_shot",
+          "layerwise_offload": True
+        },
+      ),
+      ["tp:cpu", "quant:cpu,meta"],
+    ),
+  ):
+    events: list[str] = []
+    worker = object.__new__(ray_worker.DiTTransformerWorker)
+    worker.device = torch.device("meta")
+    worker.parallelism_config = ParallelismConfig(tp_size=2)
+    worker.cache_context_kwargs = None
+    worker.quantize_config = q_cfg
+    worker.device_info = lambda: {}
+
+    def _fake_enable_parallelism(transformers, *_a, _ev=events, **_kw):
+      _ev.append("tp:" + ",".join(sorted({p.device.type for p in transformers[0].parameters()})))
+      transformers[0][0].to("meta")
+      return transformers
+
+    def _fake_quantize(mod, *_a, _ev=events, **_kw):
+      _ev.append("quant:" + ",".join(sorted({p.device.type for p in mod.parameters()})))
+      return mod
+
+    monkeypatch.setattr(ci_mod, "_enable_parallelism", _fake_enable_parallelism)
+    monkeypatch.setattr(ci_mod, "quantize", _fake_quantize)
+    worker.load_transformer(
+      torch.nn.Sequential(torch.nn.Linear(4, 4, bias=False), torch.nn.Linear(4, 4, bias=False)))
+    assert events == expected_events
+
 
 class _ToyTpOverlapTransformer(ModelMixin):
   """Minimal ModelMixin transformer with a colwise->rowwise TP pair for Ray overlap tests."""
@@ -1269,7 +1343,9 @@ class _ToyTpOverlapTransformer(ModelMixin):
 
 
 def _make_ray_tp_overlap_pipe() -> ToyPipeline:
-  from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+  from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel
+
+  from cache_dit.distributed.tensor_parallel import parallelize_module
   from cache_dit.distributed.transformers.register import (
     TensorParallelismPlanner,
     TensorParallelismPlannerRegister,

@@ -123,7 +123,7 @@ def _my_attention_forward_op(
 
 - Q/K/V 是**本 rank 的分片**，layout 仍是 NHD `[B, S_local, H, D]`。
 - `_save_ctx=False` 时不要碰 `ctx`（Ring 明确传 `False`）。
-- **Ring 每次都传 `return_lse=True`**（`distributed/parallel/ring.py`），所以返回不了 LSE 的 backend 只能纯 Ulysses。Ulysses 的 `group_aligned` 策略反而禁止 LSE。
+- **Ring 每次都传 `return_lse=True`**（`distributed/context_parallel/ring.py`），所以返回不了 LSE 的 backend 只能纯 Ulysses。Ulysses 的 `group_aligned` 策略反而禁止 LSE。
 - `backward_op=None` 可以（`_flash_3` 就这么写），但训练路径会缺梯度；推理引擎里通常只需 forward，仍需显式给出 `raise NotImplementedError` 的 backward。
 
 ## 6. diffusers 桥
@@ -153,7 +153,7 @@ def _my_attention_forward_op(
 - `ModelMixin` 且有 `set_attention_backend` → 调它（diffusers 负责后续 dispatch）。
 - 普通 `nn.Module` → 遍历子模块，把 `processor._attention_backend` 与模块自身 `_attention_backend` 都写成名字；一个都没写成就 warning。**非 diffusers 模型只接受 cache-dit enum 里的名字**，否则 `ValueError`。
 
-并行路径还会做一次 CP 校验（`distributed/parallel/diffusers_bridge.py::validate_context_parallel_attention_backend`）：backend 未注册 → 列出兼容集合后 raise；`is_context_parallel_available` 为假 → raise。**这是 "CP 开了但 backend 不支持" 的唯一显式报错点**，所以 `supports_context_parallel` 不能随便标。
+并行路径还会做一次 CP 校验（`distributed/context_parallel/diffusers_bridge.py::validate_context_parallel_attention_backend`）：backend 未注册 → 列出兼容集合后 raise；`is_context_parallel_available` 为假 → raise。**这是 "CP 开了但 backend 不支持" 的唯一显式报错点**，所以 `supports_context_parallel` 不能随便标。
 
 ## 8. CLI、全局配置与 env
 

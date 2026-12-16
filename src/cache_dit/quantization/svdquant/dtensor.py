@@ -2,29 +2,10 @@
 
 This module centralizes the tensor-parallel support that would otherwise be
 scattered across the generic SVDQ runtime, the quantizer, and the PTQ save
-path. The design keeps a single `SVDQW4A4ShardLinear` runtime module for both
-colwise and rowwise TP layouts, and expresses their differences through a
-small shard spec/helper layer instead of splitting the runtime into separate
-module classes.
-
-The structure is intentionally inspired by torchao's float8 TP integration in
-`torchao.float8.float8_tensor_parallel`: that code keeps TP-specific behavior
-behind a dedicated boundary layer instead of leaking it into the main module
-implementation. The important difference is scope. TorchAO extends
-`ColwiseParallel` and `RowwiseParallel` at the TP style layer because its
-special handling happens while preparing DTensor inputs/outputs. SVDQ's TP
-special handling is different: the hard problems are the quantized runtime
-module itself and full-checkpoint serialization from local shards. Because of
-that, SVDQ keeps the core TP styles unchanged and places the TP-specific logic
-here in `SVDQW4A4ShardLinear` plus save helpers, rather than introducing
-`SVDQColwiseParallel` or `SVDQRowwiseParallel` wrappers.
-
-Serialization contract:
-- TP save artifacts are always full quantized checkpoints.
-- All ranks participate in gathering local shard tensors.
-- Only TP rank 0 writes checkpoint files to disk.
-- `load_svdq()` continues to load full quantized weights and does not need to
-  understand sharded checkpoint formats.
+path. `SVDQW4A4ShardLinear` covers colwise and rowwise W4A4 layouts;
+`SVDQW8A8ShardLinear` covers SVDQ-FP8 online quantization on legacy DTensor
+and native tensor-parallel layouts. Both express layout differences through a
+small shard spec/helper layer instead of splitting the runtime further.
 """
 
 from __future__ import annotations
@@ -36,7 +17,6 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
-from ...kernels import overlap as overlap_ops
 from ...kernels import svdq_gemm_w8a8
 from ...utils import check_quantized
 from ..shard import (
@@ -56,12 +36,7 @@ if TYPE_CHECKING:
 
 @dataclasses.dataclass
 class SVDQShardSpec:
-  """Runtime and save/load metadata for a TP-sharded SVDQ linear.
-
-  `placement` tracks the sharding style inherited from the original TP float
-  linear. The same spec is used both by the runtime forward path and by the
-  full-checkpoint save helpers.
-  """
+  """Runtime and save/load metadata for a TP-sharded SVDQ linear."""
 
   mesh: DeviceMesh
   placement: Placement
@@ -122,12 +97,7 @@ def _all_gather_tensor_objects(local_tensor: torch.Tensor,
 
 
 class SVDQW4A4ShardLinear(SVDQW4A4Linear):
-  """SVDQ runtime module for TP local shards.
-
-  The packed parameters already correspond to the local shard owned by the current TP rank. Forward
-  therefore runs the normal local packed GEMM and only applies the TP collectives that reconstruct
-  the expected output layout.
-  """
+  """SVDQ runtime module for TP local shards."""
 
   def __init__(self, *args, tp_spec: SVDQShardSpec, **kwargs) -> None:
     super().__init__(*args, **kwargs)
@@ -143,7 +113,7 @@ class SVDQW4A4ShardLinear(SVDQW4A4Linear):
   @staticmethod
   def resolve_local(
     tensor: torch.Tensor | None, ) -> tuple[torch.Tensor | None, SVDQShardSpec | None]:
-    from torch.distributed._tensor import DTensor
+    from torch.distributed.tensor import DTensor
 
     if tensor is None:
       return None, None
@@ -216,7 +186,7 @@ class SVDQW4A4ShardLinear(SVDQW4A4Linear):
     return state_dict, shard_spec.tp_rank == 0
 
   def forward(self, x: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
-    from torch.distributed._tensor import DTensor
+    from torch.distributed.tensor import DTensor
 
     local_x = x._local_tensor if isinstance(x, DTensor) else x
     local_output = output._local_tensor if isinstance(output, DTensor) else output
@@ -276,8 +246,10 @@ class SVDQW8A8ShardLinear(SVDQW8A8Linear, TpShardLinearMixin):
       # slice view, which triggers AOTAutograd slice_scatter and alters downstream fusion.
       dist.all_reduce(out, op=dist.ReduceOp.SUM, group=spec.group)
     else:
-      out = overlap_ops.overlap_svdq_w8a8_gemm_allreduce(qact, self.qweight, ascales, self.wscales,
-                                                         lora_act, lora_up, plan, rows)
+      from ...kernels import gc_tp as gc_tp_ops
+
+      out = gc_tp_ops.gc_tp_svdq_w8a8_gemm_allreduce(qact, self.qweight, ascales, self.wscales,
+                                                     lora_act, lora_up, plan, rows)
     out = out[:rows, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
     return out if self.bias is None else out + self.bias[:self.out_features]
 

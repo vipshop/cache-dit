@@ -7,6 +7,9 @@ from ..logger import init_logger
 
 logger = init_logger(__name__)
 
+_UNSET = object()
+_AUTO_GRAPH_PARTITION_STATE: tuple[int, object] | None = None
+
 
 def set_compile_configs(
     descent_tuning: bool = True,  # more compiling times but may get better performance.
@@ -21,6 +24,8 @@ def set_compile_configs(
     capture_scalar_outputs: Optional[bool] = None,
     capture_dynamic_output_shape_ops: Optional[bool] = None,
     cutedsl_enable_autotuning: Optional[bool] = None,  # >= PyTorch 2.11
+    tp_overlap: bool = False,
+    graph_partition: Optional[bool] = None,
     **kwargs,  # other kwargs
 ):
   """Apply cache-dit's recommended global `torch.compile` configuration tweaks.
@@ -45,6 +50,10 @@ def set_compile_configs(
     `torch._dynamo.config.capture_dynamic_output_shape_ops`.
   :param cutedsl_enable_autotuning: Optional override for CUTE DSL autotuning on
     newer PyTorch releases.
+  :param tp_overlap: Whether SM120 TP-Overlap is enabled; with `cuda_graphs=True`,
+    disables Inductor `graph_partition` unless explicitly overridden so ordered
+    overlap ops stay inside one CUDA Graph.
+  :param graph_partition: Optional override for `torch._inductor.config.graph_partition`.
   :param kwargs: Extra compile-related toggles reserved for forward compatibility.
   """
 
@@ -103,6 +112,28 @@ def set_compile_configs(
         "cutedsl_enable_autotuning",
     ):
       inductor_config.cutedsl_enable_autotuning = cutedsl_enable_autotuning
+
+    global _AUTO_GRAPH_PARTITION_STATE
+    auto_graph_partition = False
+    if graph_partition is None and cuda_graphs and tp_overlap:
+      graph_partition = False
+      auto_graph_partition = True
+    saved_state = _AUTO_GRAPH_PARTITION_STATE
+    saved_previous = (saved_state[1] if saved_state is not None
+                      and saved_state[0] == id(inductor_config) else _UNSET)
+    if graph_partition is not None:
+      if hasattr(inductor_config, "graph_partition"):
+        if auto_graph_partition:
+          if saved_previous is _UNSET:
+            saved_previous = getattr(inductor_config, "graph_partition", _UNSET)
+          _AUTO_GRAPH_PARTITION_STATE = (id(inductor_config), saved_previous)
+        else:
+          _AUTO_GRAPH_PARTITION_STATE = None
+        inductor_config.graph_partition = graph_partition
+    elif saved_previous is not _UNSET:
+      if hasattr(inductor_config, "graph_partition"):
+        inductor_config.graph_partition = saved_previous
+      _AUTO_GRAPH_PARTITION_STATE = None
 
     if not descent_tuning:
       return

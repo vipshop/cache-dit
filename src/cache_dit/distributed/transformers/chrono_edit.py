@@ -3,7 +3,7 @@ from typing import Optional, Tuple
 
 import torch
 from diffusers.models.modeling_utils import ModelMixin
-from ...distributed.parallel import (
+from ...distributed.context_parallel import (
   _ContextParallelInput,
   _ContextParallelModelPlan,
   _ContextParallelOutput,

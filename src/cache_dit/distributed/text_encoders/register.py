@@ -3,13 +3,10 @@ import logging
 from abc import abstractmethod
 from typing import Dict, List, Tuple
 from torch.distributed import DeviceMesh, init_device_mesh
-from torch.distributed.tensor.parallel import (
-  ParallelStyle,
-  ColwiseParallel,
-  RowwiseParallel,
-)
+from torch.distributed.tensor.parallel import ColwiseParallel, ParallelStyle, RowwiseParallel
 from ..config import ParallelismConfig
 from ...logger import init_logger
+from ...platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -18,13 +15,7 @@ class TextEncoderTensorParallelismPlanner:
   _supports_local_weight_shards = False
 
   def __init__(self):
-    # Record the planned parallelization for each layer, which can be used for
-    # later quantization or other purposes. For example, the plans for FLUX.2's
-    # single block may be like:
-    # layer_plan = {
-    #     "attn.to_qkv_mlp_proj": ColwiseParallel(),
-    #     "attn.to_out": RowwiseParallel(),
-    # }
+    # Record the unique planned layer plans for later quantization/inspection.
     self.layer_plan_records = {}
 
   @abstractmethod
@@ -46,7 +37,8 @@ class TextEncoderTensorParallelismPlanner:
 
   def mesh(self, parallelism_config: ParallelismConfig, **kwargs):
     text_encoder_world_size = parallelism_config.text_encoder_world_size
-    device_type = torch.accelerator.current_accelerator().type
+    device_type = ("cpu" if torch.distributed.is_initialized()
+                   and torch.distributed.get_backend() == "gloo" else current_platform.device_type)
     tp_mesh = init_device_mesh(
       device_type=device_type,
       mesh_shape=[text_encoder_world_size],
@@ -59,52 +51,60 @@ class TextEncoderTensorParallelismPlanner:
     parallelism_config: ParallelismConfig,
     **kwargs,
   ) -> torch.nn.Module:
-    text_encoder, layer_plans = self._apply(
+    from ..config import native_tp_enabled
+
+    if not native_tp_enabled(parallelism_config):
+      from ..tensor_parallel.sharding import use_legacy_dtensor_tp
+
+      with use_legacy_dtensor_tp():
+        text_encoder, layer_plans = self._apply(
+          text_encoder=text_encoder,
+          parallelism_config=parallelism_config,
+          **kwargs,
+        )
+      self.record_plans(text_encoder, layer_plans)
+      return text_encoder
+
+    text_encoder, _ = self._apply(
       text_encoder=text_encoder,
       parallelism_config=parallelism_config,
       **kwargs,
     )
 
-    # Workaround for case: TP -> FP8 DQ per row, make torch._scaled_mm happy.
-    # Avoid error: "RuntimeError: Expected b.stride(0) == 1 to be true, but got false"
-    # RowwiseParallel (TP) will cause the layout of the linear weights to change after
-    # '_dispatch_get_local_results_slow_path', Why??? Need further investigation.
-    self.record_plans(text_encoder, layer_plans)
-
     return text_encoder
 
   def record_plans(self, text_encoder: torch.nn.Module, layer_plans: List[Dict[str,
                                                                                ParallelStyle]]):
-    # Remove duplicate layer plans to avoid recording the same plan multiple times
-    # for different blocks. For example, in FLUX.2, the main block and single block
-    # have the same parallelization plan, we only need to record it once.
-    unique_layer_plans = []
-    unique_plan_ids = []
     seen_plans = set()
     for layer_plan in layer_plans:
       plan_id = hash(frozenset(layer_plan.keys()))
       if plan_id not in seen_plans:
         seen_plans.add(plan_id)
-        unique_layer_plans.append(layer_plan)
-        unique_plan_ids.append(plan_id)
-
-    # Asssign all the keys in recorded layer plan with the same parallel style, for
-    # later quantization or other purposes. For example, if the layer_plan is:
-    # {"attn.to_qkv_mlp_proj": ColwiseParallel(), "attn.to_q": ColwiseParallel(), ...},
-    # then we will assign:
-    # text_encoder._rowwise_layers = [attn.to_out, attn.to_out.0, ff.linear_out, ...]
-    # text_encoder._colwise_layers = [attn.to_qkv_mlp_proj, attn.to_q, attn.to_k, ...]
+        self.layer_plan_records[plan_id] = layer_plan
     rowwise_layers = set()
     colwise_layers = set()
-    for plan_id, layer_plan in zip(unique_plan_ids, unique_layer_plans):
-      self.layer_plan_records[plan_id] = layer_plan
+    style_flags = {}
+    for layer_plan in layer_plans:
       for layer, parallel_style in layer_plan.items():
         if isinstance(parallel_style, RowwiseParallel):
           rowwise_layers.add(layer)
         elif isinstance(parallel_style, ColwiseParallel):
           colwise_layers.add(layer)
+        input_layouts = getattr(parallel_style, "input_layouts", ()) or ()
+        output_layouts = getattr(parallel_style, "output_layouts", ()) or ()
+        flags = (
+          any(placement.is_replicate() for placement in input_layouts),
+          any(placement.is_replicate() for placement in output_layouts),
+        )
+        previous = style_flags.setdefault(layer, flags)
+        if previous != flags:
+          raise ValueError(
+            f"Layer plan {layer!r} is recorded with conflicting replicate layouts {previous} and "
+            f"{flags} ({input_layouts} vs {output_layouts}). A quantized TP shard would gather or "
+            "keep the wrong width, so every block must use one layout per layer name.")
     text_encoder._rowwise_layers = list(rowwise_layers)
     text_encoder._colwise_layers = list(colwise_layers)
+    text_encoder._tp_layer_style_flags = style_flags
 
 
 class TextEncoderTensorParallelismPlannerRegister:

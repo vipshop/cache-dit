@@ -27,6 +27,7 @@ from cache_dit.cli.utils import (
   maybe_postprocess_args,
   strify,
 )
+from cache_dit.distributed.tp_overlap import release_tp_overlap
 from cache_dit.logger import init_logger
 from cache_dit.platforms import current_platform
 from cache_dit.profile.nvtx import LayerwiseNvtxMarker, nvtx_scope
@@ -86,6 +87,7 @@ def run(model):
   :param model: Registered model with its ordinary initialization and input configuration.
   """
   args = model.args
+  pipe = None
   try:
     model.check_valid()
     input_kwargs, extra_optimize_kwargs = model.prepare_input_data()
@@ -145,6 +147,7 @@ def run(model):
         memory_usage=memory_tracker.report() if memory_tracker else None,
       ))
   finally:
+    release_tp_overlap(pipe)
     maybe_destroy_distributed()
 
 
