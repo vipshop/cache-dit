@@ -151,7 +151,11 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
 
   # TODO(tp-sp): Zero-DTensor native TP wraps local nn.Linear inside TensorParallelLinear; unwrap it
   # here so native FP8 quantizes child.linear in place and matches pre-fusion source layer names.
-  from ...distributed.config import tp_linear_class, validate_tp_compatibility
+  from ...distributed.config import (
+    tp_linear_candidate_names,
+    tp_linear_class,
+    validate_tp_compatibility,
+  )
 
   tp_linear_cls = tp_linear_class()
   targets: list[tuple[nn.Module, str, str, nn.Module, str]] = []
@@ -166,8 +170,9 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
         continue
       seen_linears.add(id(inner))
       full_name = f"{prefix}.{local_name}" if prefix and local_name else (local_name or prefix)
+      # Match wrapper, inner `.linear`, and pre-fusion source names consistently with TorchAO.
       candidate_names = (
-        (full_name, *child._source_layer_names) if is_tp_linear else (full_name, ))
+        tp_linear_candidate_names(full_name, child) if is_tp_linear else (full_name, ))
       num_linear += 1
       if any(pattern in name for pattern in excluded for name in candidate_names):
         continue
@@ -213,7 +218,7 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   quantized_layers: list[str] = []
   for region, local_name, full_name, child, mode in targets:
     if tp_linear_cls is not None and isinstance(child, tp_linear_cls):
-      # TODO(tp-sp): Replace the inner local linear on TensorParallelLinear without DTensor wrapping.
+      # TODO(tp-sp): Replace inner local linear on TensorParallelLinear without DTensor wrapping.
       child.replace_local_linear(QW8A8Linear.from_linear(child.linear, mode))
     else:
       replacement = quantize_fp8_linear(child, mode, style_flags, full_name)

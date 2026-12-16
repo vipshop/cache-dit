@@ -79,6 +79,18 @@ class _SingleGeluBlock(nn.Module):
     return self.proj_out(torch.cat((x, mlp), dim=-1))
 
 
+class _PlainSiluBlock(nn.Module):
+
+  def __init__(self, hidden: int = 128) -> None:
+    super().__init__()
+    self.proj = nn.Linear(128, hidden)
+    self.out = nn.Linear(hidden, 128)
+    self.activation_fn = nn.SiLU()
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    return self.out(self.activation_fn(self.proj(x)))
+
+
 class _SeparateSwigluBlock(nn.Module):
 
   def __init__(self, hidden: int = 512) -> None:
@@ -342,6 +354,48 @@ def test_native_fp8_fused_mlp_rejects_zero_targets() -> None:
                quant_type="float8_per_row",
                fp8_fused_mlp=True,
              ))
+
+  # A plain non-gated SiLU MLP alongside a real SwiGLU must stay unpatched and runnable.
+  mixed = nn.Sequential(_PlainSiluBlock(128), _SeparateSwigluBlock(256)).cuda().to(
+    torch.bfloat16).eval()
+  quantize(
+    mixed,
+    QuantizeConfig(
+      backend="cache_dit",
+      quant_type="float8_per_row",
+      regional_quantize=False,
+      fp8_fused_mlp=True,
+    ),
+  )
+  assert mixed._fp8_fused_mlp_targets == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 1}
+  assert not hasattr(mixed[0], "_fp8_original_forward")
+  assert hasattr(mixed[1], "_fp8_original_forward")
+  x = torch.randn(1, 16, 128, device="cuda", dtype=torch.bfloat16)
+  assert mixed(x).shape == x.shape
+
+
+def test_native_fp8_swiglu_pass_skips_plain_silu_mlp() -> None:
+  """Plain non-gated SiLU MLPs without gate_layer must not be patched as half-split SwiGLU."""
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+  from cache_dit.quantization.fp8.passes import apply_fused_mlp_passes
+
+  plain = _PlainSiluBlock(128)
+  plain.proj = QW8A8Linear(128, 128, mode="per_row", bias=False)
+  plain.out = QW8A8Linear(128, 128, mode="per_row", bias=False)
+  assert apply_fused_mlp_passes(plain) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert not hasattr(plain, "_fp8_original_forward")
+
+  gated = _SeparateSwigluBlock(128)
+  gated.proj = QW8A8Linear(128, 128, mode="per_row", bias=False)
+  gated.gate_layer = QW8A8Linear(128, 128, mode="per_row", bias=False)
+  gated.out = QW8A8Linear(128, 128, mode="per_row", bias=False)
+  assert apply_fused_mlp_passes(nn.Sequential(plain, gated)) == {
+    "gelu_mlp": 0,
+    "gelu_proj": 0,
+    "swiglu": 1,
+  }
+  assert not hasattr(plain, "_fp8_original_forward")
+  assert hasattr(gated, "_fp8_original_forward")
 
 
 @pytest.mark.parametrize("mode", ["per_row", "per_tensor", "per_block"])

@@ -140,7 +140,12 @@ def _check_tp_sp_per_tensor_guard(
   module: torch.nn.Module,
   quantize_config: QuantizeConfig,
 ) -> None:
-  from ...distributed.config import module_tp_flags, tp_linear_class, validate_tp_compatibility
+  from ...distributed.config import (
+    module_tp_flags,
+    tp_linear_candidate_names,
+    tp_linear_class,
+    validate_tp_compatibility,
+  )
   from ...distributed.parallel.hooks import unwrap_module
 
   tp_backend, _, is_tp_sp = module_tp_flags(module)
@@ -155,8 +160,11 @@ def _check_tp_sp_per_tensor_guard(
   if not plan:
     return
   tp_linear_cls = tp_linear_class()
+  # Include inner `.linear` aliases so precision_plan patterns like `to_qkv.linear` / `linear`
+  # cannot bypass the TP-SP float8_per_tensor guard.
   sp_layers = ([] if tp_linear_cls is None else [
-    (name, *submod._source_layer_names) for name, submod in unwrap_module(module).named_modules()
+    tp_linear_candidate_names(name, submod)
+    for name, submod in unwrap_module(module).named_modules()
     if isinstance(submod, tp_linear_cls) and submod.is_sequence_parallel
   ])
   for pattern, qtype in plan.items():
@@ -172,13 +180,13 @@ def _check_tp_sp_per_tensor_guard(
 # TODO(tp-sp): Map inner local nn.Linear ids back to their TensorParallelLinear wrapper + pre-fusion
 # source names (e.g., to_q/to_k/to_v -> to_qkv) so exclude_layers/precision_plan still match.
 def _collect_tp_source_names(module: torch.nn.Module) -> dict[int, tuple[str, ...]]:
-  from ...distributed.config import tp_linear_class
+  from ...distributed.config import tp_linear_candidate_names, tp_linear_class
 
   tp_linear_cls = tp_linear_class()
   if tp_linear_cls is None:
     return {}
   return {
-    id(submod.linear): (name, *submod._source_layer_names)
+    id(submod.linear): tp_linear_candidate_names(name, submod)
     for name, submod in module.named_modules()
     if isinstance(submod, tp_linear_cls) and isinstance(submod.linear, torch.nn.Linear)
   }

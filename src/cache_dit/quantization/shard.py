@@ -207,7 +207,7 @@ def dequantize_torchao_weights(module: torch.nn.Module) -> int:
   """
   count = 0
   for submodule in module.modules():
-    # TODO(tp-sp): Read _parameters directly to skip TensorParallelLinear's read-only weight property.
+    # TODO(tp-sp): Read _parameters directly to skip TensorParallelLinear's weight property.
     weight = submodule._parameters.get("weight")
     if not is_torchao_quantized_weight(weight):
       continue

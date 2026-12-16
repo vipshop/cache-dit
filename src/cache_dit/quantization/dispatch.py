@@ -1,7 +1,7 @@
+import torch
 import copy
 from pathlib import Path
 from typing import Optional
-import torch
 from .backend import QuantizeBackend
 from .config import QuantizeConfig
 from ..logger import init_logger

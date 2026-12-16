@@ -10,7 +10,7 @@ from ...kernels import fp8_quantize_swiglu
 from .linear import QW8A8Linear
 
 
-# TODO(tp-sp): Unwrap zero-DTensor TensorParallelLinear wrappers whose inner `linear` is QW8A8Linear.
+# TODO(tp-sp): Unwrap native TensorParallelLinear wrappers whose inner `linear` is QW8A8Linear.
 def _inner_fp8_linear(layer: nn.Module) -> QW8A8Linear:
   inner = getattr(layer, "linear", layer)
   if not isinstance(inner, QW8A8Linear):
@@ -105,7 +105,7 @@ def fused_swiglu_mlp(
     raise ValueError("Separate-gate FP8 SwiGLU expects up/gate output width == down.in_features.")
 
   up_out = up(x)
-  # TODO(tp-sp): Under 2D SP, x is [B, m_local, D] while up(x) is all-gathered to [B, S_cp, 2*H_local].
+  # TODO(tp-sp): Under 2D SP, x is [B, m_local, D] while up(x) gathers to [B, S_cp, 2*H_local].
   leading_shape = up_out.shape[:-1]
   value = up_out.reshape(-1, up_inner.out_features)
   gate_value = gate(x).reshape(-1, hidden) if gate is not None else None

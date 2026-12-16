@@ -274,7 +274,7 @@ class QW8A8Linear(nn.Module):
       raise RuntimeError("QW8A8Linear buffers were cast after quantization; do not call "
                          "`.to(dtype)` on a quantized module.")
     flat = x.reshape(-1, self.in_features)
-    # TODO(tp-sp): TP-SP uneven sequence splits can produce 0-row shards when global_seq_len < tp_size.
+    # TODO(tp-sp): TP-SP uneven sequence splits can produce 0-row shards when S < tp_size.
     if flat.size(0) == 0:
       qx = flat.new_empty((0, self.quantized_in_features), dtype=torch.float8_e4m3fn)
       sx_shapes = {"per_block": (0, self.quantized_in_features // 128), "per_tensor": (1, )}

@@ -23,6 +23,15 @@ def tp_linear_class() -> type[torch.nn.Module] | None:
   return None if mod is None else mod.TensorParallelLinear
 
 
+def tp_linear_candidate_names(name: str, module: torch.nn.Module) -> tuple[str, ...]:
+  """Return wrapper, inner ``.linear``, and pre-fusion source names for a native TP layer."""
+
+  # TorchAO traverses `submod.linear` directly as `<name>.linear`; include it alongside the wrapper
+  # and pre-fusion source names so SP guards and layer filters match consistently across backends.
+  inner_name = f"{name}.linear" if name else "linear"
+  return (name, inner_name, *module._source_layer_names)
+
+
 # TODO(tp-sp): Single-source module probe used by quantization/offload guards to distinguish
 # zero-DTensor native TP / TP-SP modules from default DTensor TP modules.
 def module_tp_flags(module: torch.nn.Module) -> tuple[str, bool, bool]:

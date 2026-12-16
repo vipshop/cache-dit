@@ -35,7 +35,8 @@ def _match_fp8_mlp_layers(
   if not (isinstance(up_or_fc1, col_cls) and isinstance(down_or_fc2, row_cls)
           and _is_plain_fp8_linear(up_or_fc1.linear) and _is_plain_fp8_linear(down_or_fc2.linear)):
     return False
-  if up_or_fc1.layout.output_layout != "shard_last" or down_or_fc2.layout.input_layout != "shard_last":
+  if (up_or_fc1.layout.output_layout != "shard_last"
+      or down_or_fc2.layout.input_layout != "shard_last"):
     return False
   down_group = (down_or_fc2.runtime.tp_group, down_or_fc2.runtime.tp_size)
   if (up_or_fc1.runtime.tp_group, up_or_fc1.runtime.tp_size) != down_group:
@@ -136,7 +137,8 @@ def _detect_swiglu(parent: nn.Module) -> tuple[nn.Module, nn.Module | None, nn.M
   up = getattr(parent, "proj", None)
   gate = getattr(parent, "gate_layer", None)
   down = getattr(parent, "out", None)
-  if (_match_fp8_mlp_layers(up, down, gate=gate)
+  # Require an explicit gate_layer so plain non-gated SiLU MLPs (proj + out + SiLU) stay unpatched.
+  if (gate is not None and _match_fp8_mlp_layers(up, down, gate=gate)
       and isinstance(getattr(parent, "activation_fn", None), nn.SiLU)):
     return up, gate, down
 
