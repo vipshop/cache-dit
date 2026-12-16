@@ -9,9 +9,11 @@ from .guards import (
   NormalizationGuardError,
   block_topology_digest,
   model_target_key,
+  resolve_normalized_contract,
   state_dict_key_digest,
   surface_signature_digest,
   validate_stock_surface,
+  validate_surface_compatibility,
   validate_target,
 )
 from .records import NormalizationRecord
@@ -181,6 +183,27 @@ class ModelNormalizer:
     return record
 
 
+def validate_v2_normalization_recipe(contract, recipe) -> None:
+  """Check that a `v2_normalization` recipe matches the contract's normalized surface.
+
+  :param contract: `V2Contract` whose normalized surface the recipe must match.
+  :param recipe: `NormalizationRecipe`, or None when no normalization is declared.
+  :raises ValueError: When the contract and recipe disagree.
+  """
+
+  normalized = resolve_normalized_contract(contract)
+  if normalized is not None and recipe is None:
+    raise ValueError(
+      f"normalized v2 contract '{normalized.surface_id}' requires a v2_normalization recipe.")
+  if recipe is None:
+    return
+  if normalized is None or recipe.surface != normalized:
+    raise ValueError("v2_normalization recipe must match v2_contract.normalized_surface exactly; "
+                     f"recipe='{recipe.surface.surface_id}', contract="
+                     f"'{normalized.surface_id if normalized is not None else 'stock'}'.")
+  validate_surface_compatibility(contract)
+
+
 def apply_v2_normalization_recipe(transformer, contract, recipe):
   """Apply a `v2_normalization` recipe to one transformer after contract checks.
 
@@ -193,19 +216,9 @@ def apply_v2_normalization_recipe(transformer, contract, recipe):
   :returns: The resulting `NormalizationRecord`, or None when no recipe is present.
   """
 
-  from .guards import resolve_normalized_contract, validate_surface_compatibility
-
-  normalized = resolve_normalized_contract(contract)
-  if normalized is not None and recipe is None:
-    raise ValueError(
-      f"normalized v2 contract '{normalized.surface_id}' requires a v2_normalization recipe.")
+  validate_v2_normalization_recipe(contract, recipe)
   if recipe is None:
     return None
-  if normalized is None or recipe.surface != normalized:
-    raise ValueError("v2_normalization recipe must match v2_contract.normalized_surface exactly; "
-                     f"recipe='{recipe.surface.surface_id}', contract="
-                     f"'{normalized.surface_id if normalized is not None else 'stock'}'.")
-  validate_surface_compatibility(contract)
   context = NormalizationContext(
     mode="v2-normalized",
     surface_id=recipe.surface.surface_id,

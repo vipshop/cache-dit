@@ -86,9 +86,9 @@ def _reject_fullgraph_compilation(transformer: torch.nn.Module, owner: Any = Non
 
   v2 schedules every block from Python, which a full graph can not represent. The failure surfaces
   only when the graph is traced, as `Unsupported: Skip calling torch.compiler.disable()d function`
-  -- after the dispatchers were already installed, and naming neither v2 nor the compile flag. The
-  same applies to compiling with `fullgraph=True` *after* `enable_cache`: `torch.compile` is called
-  on the module, so the refusal can only cover the order cache-dit can see.
+  -- after the dispatchers were already installed, and naming neither v2 nor the compile flag. A
+  compile marker placed on the module before the first forward is caught at install time; compiling
+  after the cache is already installed can only be reported by Dynamo while tracing.
 
   :param transformer: Transformer the cache is about to instrument.
   :param owner: Pipeline that may hold the compiled wrapper instead of the module.

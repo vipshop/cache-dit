@@ -539,6 +539,20 @@ def _block_input_names(block: torch.nn.Module) -> Set[str]:
     return set()
 
 
+def _block_target_names(loop: ast.For) -> Set[str]:
+  """Names that can be the block callable bound by the loop header.
+
+  `enumerate(...)` binds the index first and the block last, so passing the index to an unrelated
+  method call such as `index.bit_length()` must not look like a block invocation.
+
+  :param loop: The `for` loop to inspect.
+  :returns: Candidate block names.
+  """
+
+  element = _loop_element_name(loop)
+  return {element} if element else _loop_target_names(loop)
+
+
 def _is_block_call(node: ast.AST, loop_targets: Set[str]) -> bool:
   """Whether a call invokes the loop's block (directly or through a checkpoint helper).
 
@@ -619,6 +633,26 @@ def _is_container_literal(expr: ast.AST) -> bool:
                            ast.DictComp, ast.GeneratorExp))
 
 
+def _is_rebind_accumulation(expr: ast.AST, target_paths: List[str]) -> bool:
+  """Whether a self-referencing assignment rebuilds a container instead of the stream.
+
+  `collected = collected + [x]` and `collected = [*collected, x]` keep accumulating into a
+  collection, while `hidden = block(hidden)` or `hidden = hidden + residual` only rebind the stream.
+
+  :param expr: Right-hand side of the assignment.
+  :param target_paths: Dotted paths assigned by the statement.
+  :returns: Whether the statement is a container rebinding accumulation.
+  """
+
+  if not (_reference_paths(expr) & set(target_paths)):
+    return False
+  if _is_container_literal(expr):
+    return True
+  if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.BitOr)):
+    return any(_is_container_literal(side) for side in (expr.left, expr.right))
+  return False
+
+
 def _loop_stream_state(loop: ast.For, loop_targets: Set[str]) -> Tuple[Set[str], Set[str]]:
   """Paths holding evolving streams inside a loop and paths serving as stream targets.
 
@@ -658,7 +692,7 @@ def _loop_stream_state(loop: ast.For, loop_targets: Set[str]) -> Tuple[Set[str],
         continue
       if not _expr_depends_on_stream(value, stream_paths, loop_targets):
         continue
-      if _reference_paths(value) & set(target_paths):
+      if _is_rebind_accumulation(value, target_paths):
         # `collected = collected + [hidden_states]` is an accumulation, not an alias.
         continue
       if _is_container_literal(value):
@@ -734,6 +768,9 @@ def _nested_statement_blocks(statement: ast.stmt) -> List[List[ast.stmt]]:
   if isinstance(statement, ast.Try):
     for handler in statement.handlers:
       blocks.append(handler.body)
+  if isinstance(statement, ast.Match):
+    for case in statement.cases:
+      blocks.append(case.body)
   return blocks
 
 
@@ -771,7 +808,7 @@ def _stream_accumulation_paths(loop: ast.For, stream_paths: Set[str], evolving_t
           for target in targets:
             for leaf in _assignment_targets(target):
               if isinstance(leaf, ast.Subscript):
-                base = _attribute_path(leaf.value)
+                base = _subscript_base_path(leaf.value)
                 record(base, leaf, source)
               else:
                 path = _attribute_path(leaf)
@@ -784,7 +821,7 @@ def _stream_accumulation_paths(loop: ast.For, stream_paths: Set[str], evolving_t
           if (not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute)
               or node.func.attr not in _MUTATING_METHODS):
             continue
-          path = _attribute_path(node.func.value)
+          path = _subscript_base_path(node.func.value)
           if path is None or path in evolving_targets:
             continue
           arguments = list(node.args) + [keyword.value for keyword in node.keywords]
@@ -814,6 +851,111 @@ def _attribute_path(node: ast.AST) -> Optional[str]:
     return None
   parts.append(node.id)
   return ".".join(reversed(parts))
+
+
+def _subscript_base_path(node: ast.AST) -> Optional[str]:
+  """Dotted path of the container a nested subscript writes into.
+
+  :param node: Base expression of a subscript target.
+  :returns: The container path, or None when it is not a name/attribute chain.
+  """
+
+  while isinstance(node, ast.Subscript):
+    node = node.value
+  return _attribute_path(node)
+
+
+def _path_alias_groups(tree: ast.AST) -> Dict[str, Set[str]]:
+  """Group paths that a simple assignment aliases to one another.
+
+  `folder = collected` makes both names refer to the same container, so a mutation recorded on one
+  must match a consumption of the other.
+
+  :param tree: Parsed function source.
+  :returns: Mapping from each aliased path to every path in its group.
+  """
+
+  parent: Dict[str, str] = {}
+
+  def find(path: str) -> str:
+    parent.setdefault(path, path)
+    while parent[path] != path:
+      parent[path] = parent[parent[path]]
+      path = parent[path]
+    return path
+
+  def union(left: str, right: str) -> None:
+    root_left, root_right = find(left), find(right)
+    if root_left != root_right:
+      parent[root_right] = root_left
+
+  for node in ast.walk(tree):
+    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+      continue
+    target = node.targets[0]
+    if not isinstance(target, (ast.Name, ast.Attribute)):
+      continue
+    target_path = _attribute_path(target)
+    value_path = (_attribute_path(node.value) if isinstance(node.value,
+                                                            (ast.Name, ast.Attribute)) else None)
+    if target_path and value_path and target_path != value_path:
+      union(target_path, value_path)
+
+  groups: Dict[str, Set[str]] = {}
+  for path in parent:
+    groups.setdefault(find(path), set()).add(path)
+  aliases: Dict[str, Set[str]] = {}
+  for group in groups.values():
+    if len(group) > 1:
+      for path in group:
+        aliases[path] = group
+  return aliases
+
+
+def _alias_closure(paths: Set[str], aliases: Dict[str, Set[str]]) -> Set[str]:
+  """Expand paths with every alias that shares the same container.
+
+  :param paths: Paths to expand.
+  :param aliases: Alias groups from :func:`_path_alias_groups`.
+  :returns: The expanded path set.
+  """
+
+  expanded = set(paths)
+  for path in list(paths):
+    expanded |= aliases.get(path, set())
+  return expanded
+
+
+def _loop_derived_consumers(loop: ast.For, consumed: Set[str], aliases: Dict[str,
+                                                                             Set[str]]) -> Set[str]:
+  """Add loop-body values whose derived result is consumed after the loop.
+
+  A collection consumed only through a loop-local value -- `total = sum(collected)` inside the
+  loop, `return total` after it -- still makes the accumulation observable, so propagate
+  consumption backwards through loop-body assignments.
+
+  :param loop: The `for` loop to inspect.
+  :param consumed: Paths read after the loop.
+  :param aliases: Alias groups from :func:`_path_alias_groups`.
+  :returns: The expanded consumed path set.
+  """
+
+  known = _alias_closure(consumed, aliases)
+  changed = True
+  while changed:
+    changed = False
+    for statement in ast.walk(loop):
+      if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        continue
+      targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+      target_paths = {path for target in targets for path in _target_paths_for_assignment(target)}
+      if not _alias_closure(target_paths, aliases) & known:
+        continue
+      added = _alias_closure(_reference_paths(statement.value), aliases) - known
+      if added:
+        known |= added
+        changed = True
+  return known
 
 
 def _names_read_after_loop(loop: ast.For) -> Set[str]:
@@ -881,14 +1023,16 @@ def _check_v2_loop_body_accumulation(transformer: torch.nn.Module, stack_name: s
     except SyntaxError:
       continue
     _annotate_parent_bodies(tree)
+    aliases = _path_alias_groups(tree)
     for node in ast.walk(tree):
       if not (isinstance(node, ast.For) and _iterates_stack(node.iter, stack_name)
               and _uses_loop_target(node)):
         continue
       consumed = _names_read_after_loop(node)
-      loop_targets = _loop_target_names(node)
+      loop_targets = _block_target_names(node)
       stream_paths, evolving_targets = _loop_stream_state(node, loop_targets)
       accumulated = _stream_accumulation_paths(node, stream_paths, evolving_targets, loop_targets)
+      consumed = _loop_derived_consumers(node, consumed, aliases)
       for name, (lineno, code) in sorted(accumulated.items()):
         if name in consumed and (lineno, name) not in seen:
           seen.add((lineno, name))
@@ -1911,12 +2055,13 @@ class AutoBlockAdapter(BlockAdapter):
             registered = self._resolve_registered_adapter(transformers)
         else:
           registered = self._resolve_registered_adapter(transformers)
-      except Exception as exc:
+      except (AssertionError, AttributeError, TypeError, KeyError, ValueError) as exc:
         logger.warning(f"auto=True could not read the registered adapter's v2 contract for "
                        f"{self.pipe.__class__.__name__} ({type(exc).__name__}: {exc}); keeping the "
                        "contract the probe inferred.")
         registered = None
       if registered is not None:
+        self._pending_registered_adapter = registered
         registered_contract = getattr(registered, "v2_contract", None)
         if registered_contract is not None:
           contract = registered_contract
@@ -1954,20 +2099,24 @@ class AutoBlockAdapter(BlockAdapter):
                   f"{self.__class__.__name__} and does not read the registered one.")
       return
 
-    axes = getattr(self, "_requested_parallel_axes", None)
-    try:
-      if axes is not None and requested_parallel_axes() is None:
-        with publish_requested_parallel_axes(axes):
+    registered = getattr(self, "_pending_registered_adapter", None)
+    if registered is not None:
+      self._pending_registered_adapter = None
+    else:
+      axes = getattr(self, "_requested_parallel_axes", None)
+      try:
+        if axes is not None and requested_parallel_axes() is None:
+          with publish_requested_parallel_axes(axes):
+            registered = self._resolve_registered_adapter(transformers)
+        else:
           registered = self._resolve_registered_adapter(transformers)
-      else:
-        registered = self._resolve_registered_adapter(transformers)
-    except Exception as exc:
-      # A factory may assert on a pipeline shape the probe did not expect. That is not a contract
-      # conflict, so the default contract stays -- but say so rather than dropping it silently.
-      logger.warning(f"auto=True could not read the registered adapter's v2 contract for "
-                     f"{self.pipe.__class__.__name__} ({type(exc).__name__}: {exc}); keeping the "
-                     "contract the probe inferred.")
-      return
+      except (AssertionError, AttributeError, TypeError, KeyError, ValueError) as exc:
+        # A factory may assert on a pipeline shape the probe did not expect. That is not a contract
+        # conflict, so the default contract stays -- but say so rather than dropping it silently.
+        logger.warning(f"auto=True could not read the registered adapter's v2 contract for "
+                       f"{self.pipe.__class__.__name__} ({type(exc).__name__}: {exc}); keeping the "
+                       "contract the probe inferred.")
+        return
 
     if registered is None:
       return
@@ -1999,7 +2148,9 @@ class AutoBlockAdapter(BlockAdapter):
       for blocks in stacks:
         observed |= _block_input_names(blocks[0])
       if not observed:
-        # A block whose signature can not be read is not evidence of a conflict.
+        logger.warning(f"auto=True could not read block signatures for "
+                       f"{transformer.__class__.__name__}; skipping the v2 contract stream checks "
+                       f"for {self.pipe.__class__.__name__}.")
         continue
       if declared_hidden not in observed:
         conflicts.append(f"{transformer.__class__.__name__}: hidden_name="

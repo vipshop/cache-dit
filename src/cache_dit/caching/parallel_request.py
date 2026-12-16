@@ -48,7 +48,7 @@ def reset_requested_parallel_axes(token) -> None:
 
 
 @contextmanager
-def publish_requested_parallel_axes(axes):
+def publish_requested_parallel_axes(axes: Optional[FrozenSet[str]]):
   """Publish axes for the duration of a scope that resolves a registered adapter.
 
   :param axes: Axis names, or None to clear.

@@ -332,24 +332,14 @@ class CachedAdapter:
         return block_adapter
 
       if mode == "v2":
-        from ...normalization.guards import (
-          resolve_normalized_contract,
-          validate_surface_compatibility,
+        from ...normalization.pipeline import (
+          apply_v2_normalization_recipe,
+          validate_v2_normalization_recipe,
         )
-        from ...normalization.pipeline import apply_v2_normalization_recipe
 
         recipe = block_adapter.v2_normalization
-        normalized = resolve_normalized_contract(block_adapter.v2_contract)
-        if normalized is not None and recipe is None:
-          raise ValueError(
-            f"normalized v2 contract '{normalized.surface_id}' requires a v2_normalization recipe.")
+        validate_v2_normalization_recipe(block_adapter.v2_contract, recipe)
         if recipe is not None:
-          if normalized is None or recipe.surface != normalized:
-            raise ValueError(
-              "v2_normalization recipe must match v2_contract.normalized_surface exactly; "
-              f"recipe='{recipe.surface.surface_id}', contract="
-              f"'{normalized.surface_id if normalized is not None else 'stock'}'.")
-          validate_surface_compatibility(block_adapter.v2_contract)
           for transformer in BlockAdapter.flatten(block_adapter.transformer):
             if not isinstance(transformer, torch.nn.Module):
               continue

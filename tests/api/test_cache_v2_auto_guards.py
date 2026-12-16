@@ -563,6 +563,28 @@ def test_v2_refuses_an_in_place_fullgraph_compilation():
     cache_dit.enable_cache(_plain_adapter(transformer), cache_config=_v2_config())
 
 
+def test_v2_refuses_a_fullgraph_marker_that_appears_before_the_first_forward():
+  """A compile marker placed after assembly is refused at install time without installation."""
+
+  import cache_dit
+
+  transformer = _UnusedAccumulationTransformer()
+  adapter = _plain_adapter(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_v2_config())
+  installer = transformer._cache_dit_v2_installer
+
+  class _Context:
+
+    fullgraph = True
+
+  transformer.dynamo_ctx = _Context()
+  with pytest.raises(ValueError, match="already compiled with fullgraph=True"):
+    transformer(**_inputs())
+  assert installer.installed is False
+  assert installer.released is True
+  cache_dit.disable_cache(adapter)
+
+
 @pytest.mark.parametrize("style", ["returned", "in_place"])
 def test_v2_keeps_a_non_fullgraph_compilation(style):
   """A graph break is all v2 needs, so `fullgraph=False` has to stay usable and actually cache.
@@ -1087,3 +1109,211 @@ def test_deferred_auto_keeps_requested_axes_for_the_probe(monkeypatch):
     assert frozenset({"tp"}) in seen, f"the factory never saw the requested axes: {seen}"
   finally:
     cache_dit.disable_cache(pipe)
+  from cache_dit.caching.parallel_request import requested_parallel_axes
+
+  assert requested_parallel_axes() is None, "the deferred probe leaked the requested axes"
+
+
+class _RenamedStreamTransformer(torch.nn.Module):
+  """Rebinds a positional renamed stream per layer; this is not a collection accumulation."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    stream = hidden_states
+    for block in self.transformer_blocks:
+      stream = block(stream)
+    return stream
+
+
+class _RenamedKeywordStreamTransformer(torch.nn.Module):
+  """Rebinds a renamed stream through the block's `hidden_states` keyword."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    stream = hidden_states
+    for block in self.transformer_blocks:
+      stream = block(hidden_states=stream)
+    return stream
+
+
+class _RenamedStreamAccumulationTransformer(torch.nn.Module):
+  """Accumulates a renamed stream per layer and reads the collection afterwards."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    stream = hidden_states
+    collected = []
+    for block in self.transformer_blocks:
+      stream = block(stream)
+      collected.append(stream)
+    return hidden_states + sum(collected) / len(collected)
+
+
+class _NestedSubscriptAccumulationTransformer(torch.nn.Module):
+  """Fills a nested container by index and consumes it after the loop."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    collected = [[None] * len(self.transformer_blocks)]
+    for index, block in enumerate(self.transformer_blocks):
+      hidden_states = block(hidden_states)
+      collected[0][index] = hidden_states
+    return hidden_states + sum(collected[0]) / len(collected[0])
+
+
+@pytest.mark.parametrize("factory", [
+  _RenamedStreamTransformer,
+  _RenamedKeywordStreamTransformer,
+])
+def test_v2_auto_accepts_a_renamed_stream_rebinding(factory):
+  """`stream = block(stream)` is a stream alias, not a per-layer accumulation container."""
+
+  adapter = AutoBlockAdapter(transformer=factory(),
+                             probe_inputs=_inputs(),
+                             probe_now=True,
+                             cache_mode="v2")
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_v2_auto_rejects_accumulated_renamed_stream_consumed_after_the_loop():
+  """The stream guard must follow a renamed stream into a per-layer collection."""
+
+  with pytest.raises(ValueError, match=r"cannot be cached in v2.*fills .collected"):
+    AutoBlockAdapter(transformer=_RenamedStreamAccumulationTransformer(),
+                     probe_inputs=_inputs(),
+                     probe_now=True,
+                     cache_mode="v2")
+
+
+def test_v2_auto_rejects_nested_subscript_accumulation_consumed_after_the_loop():
+  """`collected[0][index] = value` mutates a nested container just like `collected[index] =`."""
+
+  with pytest.raises(ValueError, match=r"cannot be cached in v2.*fills .collected"):
+    AutoBlockAdapter(transformer=_NestedSubscriptAccumulationTransformer(),
+                     probe_inputs=_inputs(),
+                     probe_now=True,
+                     cache_mode="v2")
+
+
+class _AliasAccumulationTransformer(torch.nn.Module):
+  """Mutates an alias of the collection and reads the original after the loop."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    collected = []
+    folder = collected
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      folder.append(hidden_states)
+    return hidden_states + sum(collected) / len(collected)
+
+
+class _SubscriptContainerAccumulationTransformer(torch.nn.Module):
+  """Mutates a container stored under a dict key and reads it after the loop."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    buffers = {"out": []}
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      buffers["out"].append(hidden_states)
+    return hidden_states + sum(buffers["out"]) / len(buffers["out"])
+
+
+class _DerivedConsumptionAccumulationTransformer(torch.nn.Module):
+  """Consumes the collection only through a loop-local total returned after the loop."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    collected = []
+    total = None
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      collected.append(hidden_states)
+      total = sum(collected) / len(collected)
+    return hidden_states + total
+
+
+class _IndexMethodCallTransformer(torch.nn.Module):
+  """Calls a method on the loop index; only the block callable is the block call."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block() for _ in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    collected = []
+    for index, block in enumerate(self.transformer_blocks):
+      hidden_states = block(hidden_states)
+      collected.append(index.bit_length())
+    return hidden_states + sum(collected)
+
+
+@pytest.mark.parametrize("factory", [
+  _AliasAccumulationTransformer,
+  _SubscriptContainerAccumulationTransformer,
+  _DerivedConsumptionAccumulationTransformer,
+])
+def test_v2_auto_rejects_alias_subscript_and_derived_accumulation_consumption(factory):
+  """Aliases, subscripted containers and loop-local derived consumers must not hide accumulation."""
+
+  with pytest.raises(ValueError, match=r"cannot be cached in v2.*fills ."):
+    AutoBlockAdapter(transformer=factory(), probe_inputs=_inputs(), probe_now=True, cache_mode="v2")
+
+
+def test_v2_auto_does_not_treat_an_index_method_call_as_the_block_call():
+  """`index.bit_length()` in the loop body is index-derived, not stream-derived."""
+
+  adapter = AutoBlockAdapter(transformer=_IndexMethodCallTransformer(),
+                             probe_inputs=_inputs(),
+                             probe_now=True,
+                             cache_mode="v2")
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_v2_auto_propagates_unexpected_factory_errors():
+  """A programming error from a registered factory is not silently downgraded to stock."""
+
+  transformer = _UnusedAccumulationTransformer()
+
+  @BlockAdapterRegister.register("_GuardRuntimeError")
+  def _factory(pipe, **kwargs):
+    raise RuntimeError("factory exploded")
+
+  class _GuardRuntimeError(torch.nn.Module):
+
+    def __init__(self, inner):
+      super().__init__()
+      self.transformer_blocks = inner.transformer_blocks
+
+    def forward(self, hidden_states, return_dict=False):
+      for block in self.transformer_blocks:
+        hidden_states = block(hidden_states)
+      return hidden_states
+
+  with pytest.raises(RuntimeError, match="factory exploded"):
+    AutoBlockAdapter(transformer=_GuardRuntimeError(transformer),
+                     probe_inputs=_inputs(),
+                     probe_now=True,
+                     cache_mode="v2")
