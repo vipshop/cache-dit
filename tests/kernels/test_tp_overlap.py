@@ -632,6 +632,23 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
   monkeypatch.setattr(tp_overlap_mod, "current_platform", SimpleNamespace(device_type="cuda"))
 
   with patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)):
+    # Uneven colwise shards must be skipped on every rank, not only on the unaligned one.
+    for full_out, local_ns, expected in ((4865, (2433, 2432), [False, False]), (4096, (2048, 2048),
+                                                                                [True, True])):
+      found = [
+        tp_overlap_mod._entry_for_layer(
+          ColumnParallelLinear(nn.Linear(64, local_n, bias=False, dtype=torch.bfloat16), rt_a,
+                               LinearShardSpec(mode="colwise", full_out_features=full_out),
+                               ActivationLayout("shard_seq", "shard_last"))) is not None
+        for local_n in local_ns
+      ]
+      assert found == expected
+    aligned_entry = tp_overlap_mod._entry_for_layer(
+      ColumnParallelLinear(nn.Linear(64, 2048, bias=False, dtype=torch.bfloat16), rt_a,
+                           LinearShardSpec(mode="colwise", full_out_features=4096),
+                           ActivationLayout("shard_seq", "shard_last")))
+    assert aligned_entry is not None and aligned_entry[1].spec == (2048, 64, "bf16", "all_gather")
+
     with pytest.raises(ValueError, match="requires TP native FP8"):
       enable_tp_overlap([nn.Sequential(*ineligible)])
 
@@ -1189,6 +1206,24 @@ def _check_tp2_rs_divergent_k(rank: int, device: torch.device, group: dist.Proce
                          _split_seq_chunk(ref_fp8, rank, 2).reshape(-1, n_pad).view(torch.int16))
   finally:
     session.close()
+
+
+@torch.no_grad()
+def _check_tp2_unaligned_colwise_discovery(rank: int, device: torch.device,
+                                           group: dist.ProcessGroup) -> None:
+  """Uneven BF16 colwise shards must be discovered (or skipped) identically on every rank."""
+
+  rt = TPGroupRuntime(group)
+  found = []
+  for full_out, local_n in ((4865, (2433, 2432)[rank]), (4096, (2048, 2048)[rank])):
+    layer = ColumnParallelLinear(
+      nn.Linear(64, local_n, bias=False, dtype=torch.bfloat16, device=device), rt,
+      LinearShardSpec(mode="colwise", full_out_features=full_out),
+      ActivationLayout("shard_seq", "shard_last"))
+    found.append(tp_overlap_mod._entry_for_layer(layer) is not None)
+  gathered: list[object] = [None, None]
+  dist.all_gather_object(gathered, found, group=group)
+  assert gathered[0] == gathered[1] == [False, True]
 
 
 @torch.no_grad()
@@ -1904,6 +1939,9 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
 
     # 7. quantize() detaches and rebinds a live overlap session (TP-SP AG + RS).
     _check_tp2_quantize_rebind(rank, device, group)
+
+    # 8. Uneven BF16 colwise shards are discovered identically on every rank.
+    _check_tp2_unaligned_colwise_discovery(rank, device, group)
   finally:
     dist.destroy_process_group()
 
