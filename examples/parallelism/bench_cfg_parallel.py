@@ -163,7 +163,8 @@ def main():
       }
       if args.cache:
         run["cache_stats"] = [
-          _cache_stats_payload(stats) for stats in cache_dit.summary(pipe, details=True, logging=False)
+          _cache_stats_payload(stats)
+          for stats in cache_dit.summary(pipe, details=True, logging=False)
         ]
       report["runs"].append(run)
       if rank == 0:

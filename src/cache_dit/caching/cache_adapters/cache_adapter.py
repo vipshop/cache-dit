@@ -1361,7 +1361,7 @@ class CachedAdapter:
               break
         if not restored_in_chain:
           transformer.forward = (original_forward.__get__(transformer) if hasattr(
-          original_forward, "__get__") else original_forward)
+            original_forward, "__get__") else original_forward)
         del transformer._original_forward
       if hasattr(transformer, "_cache_dit_cached_forward"):
         del transformer._cache_dit_cached_forward

@@ -29,7 +29,8 @@ def _validate_cfg_parallel_args(args, parallelism_config=None, extra_parallel_mo
       raise ValueError("CFG parallelism requires torchrun and does not support Ray.")
     if getattr(args, "ulysses_async", False) or getattr(parallelism_config, "ulysses_async", False):
       raise ValueError("CFG parallelism requires synchronous Ulysses; disable ulysses_async.")
-    few_shot_compile = (getattr(args, "svdq_kwargs", None) or {}).get("few_shot_auto_compile", False)
+    few_shot_compile = (getattr(args, "svdq_kwargs", None) or {}).get("few_shot_auto_compile",
+                                                                      False)
     if few_shot_compile or any(
         getattr(args, name, False) for name in (
           "compile",

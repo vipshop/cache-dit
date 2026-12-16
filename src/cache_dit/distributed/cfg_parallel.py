@@ -547,8 +547,8 @@ class CFGParallelHandle:
       container, tensors = self._prediction_tensors(output)
       if self.adapter.mode == "sequential" and container is not torch.Tensor:
         raise ValueError("Sequential CFG adapters currently require a single prediction Tensor.")
-      if split and self.adapter.family == "zimage" and (
-          container is torch.Tensor or len(tensors) != request.batch_size):
+      if split and self.adapter.family == "zimage" and (container is torch.Tensor
+                                                        or len(tensors) != request.batch_size):
         raise ValueError("Z-Image expects one prediction in its output sequence per local sample.")
       layout = (split, container.__name__, [(tuple(t.shape), str(t.dtype)) for t in tensors])
       error = None

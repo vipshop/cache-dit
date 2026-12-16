@@ -55,11 +55,13 @@ class CFGAdapter:
       batch = len(embeds)
       negative = values.get("negative_prompt_embeds")
       if negative is not None and (type(negative) is not type(embeds) or len(negative) != batch):
-        raise ValueError("Z-Image negative_prompt_embeds must match the positive batch size and container.")
+        raise ValueError(
+          "Z-Image negative_prompt_embeds must match the positive batch size and container.")
       conditions = embeds if negative is None else embeds + negative
       if any(not isinstance(item, torch.Tensor) or item.ndim != 2 or not item.is_floating_point()
              for item in conditions):
-        raise ValueError("Z-Image prompt embeddings must contain one 2D floating Tensor per sample.")
+        raise ValueError(
+          "Z-Image prompt embeddings must contain one 2D floating Tensor per sample.")
       if conditions:
         first = conditions[0]
         if any(item.shape[1] != first.shape[1] or item.dtype != first.dtype

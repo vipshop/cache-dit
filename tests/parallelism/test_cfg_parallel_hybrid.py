@@ -199,24 +199,22 @@ def _exercise_pattern_3(config):
       return hidden_states + increment
 
   manager = CachedContextManager(persistent_context=True)
-  context = manager.new_context(
-    name="pattern_3",
-    cache_config=DBCacheConfig(Fn_compute_blocks=1,
-                              Bn_compute_blocks=0,
-                              max_warmup_steps=1,
-                              residual_diff_threshold=0.2,
-                              enable_separate_cfg=False,
-                              num_inference_steps=2))
+  context = manager.new_context(name="pattern_3",
+                                cache_config=DBCacheConfig(Fn_compute_blocks=1,
+                                                           Bn_compute_blocks=0,
+                                                           max_warmup_steps=1,
+                                                           residual_diff_threshold=0.2,
+                                                           enable_separate_cfg=False,
+                                                           num_inference_steps=2))
   transformer = torch.nn.Module()
   transformer._parallelism_config = config
   tail = AddBlock()
-  cached = CachedBlocks_Pattern_3_4_5(
-    transformer_blocks=torch.nn.ModuleList([AddBlock(), tail]),
-    transformer=transformer,
-    forward_pattern=ForwardPattern.Pattern_3,
-    cache_prefix="pattern_3",
-    cache_context=context,
-    context_manager=manager)
+  cached = CachedBlocks_Pattern_3_4_5(transformer_blocks=torch.nn.ModuleList([AddBlock(), tail]),
+                                      transformer=transformer,
+                                      forward_pattern=ForwardPattern.Pattern_3,
+                                      cache_prefix="pattern_3",
+                                      cache_context=context,
+                                      context_manager=manager)
   original_reduce = dist.all_reduce
   branch_group = config._flat_mesh.get_group()
   groups = []

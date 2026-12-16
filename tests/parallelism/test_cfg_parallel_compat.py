@@ -123,7 +123,8 @@ def test_invalid_cfg_cache_does_not_allocate_mesh(incompatible):
 
   pipe = BlockAdapter(pipe=QwenImagePipeline(_MaskQwen()), skip_post_init=True)
   config = ParallelismConfig(cfg_size=2)
-  cache = DBCacheConfig(enable_seacache=incompatible == "sea", enable_softcache=incompatible == "soft")
+  cache = DBCacheConfig(enable_seacache=incompatible == "sea",
+                        enable_softcache=incompatible == "soft")
   modifier = ParamsModifier(cache_config=DBCacheConfig(enable_separate_cfg=True))
   args = {}
   if incompatible == "block":
