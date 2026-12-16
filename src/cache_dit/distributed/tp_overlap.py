@@ -23,8 +23,8 @@ from ..kernels.gc_tp import (
 from ..platforms import current_platform
 from ..utils import iter_transformer_modules
 from .config import validate_tp_compatibility
-from .parallel.hooks import unwrap_module
-from .tp.layers import (
+from .context_parallel.hooks import unwrap_module
+from .tensor_parallel.layers import (
   ColumnParallelLinear,
   RowParallelLinear,
   TensorParallelLinear,

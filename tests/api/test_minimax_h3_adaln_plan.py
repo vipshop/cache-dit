@@ -20,7 +20,7 @@ from diffusers.models.transformers.transformer_minimax_h3_image import (
   MiniMaxH3ImageAdaLayerNormModulation,
 )
 
-from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
+from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
 from cache_dit.offload.adaln_plan import (
   adaln_plan_tembeddings,
   install_adaln_plan_cache,
@@ -362,7 +362,7 @@ def test_tp_adaln_weights_park_on_cpu_and_recompute_on_miss(tmp_path):
   from torch.distributed.tensor import Replicate
   from torch.distributed.tensor.parallel import ColwiseParallel
 
-  from cache_dit.distributed.tp import ColumnParallelLinear, parallelize_module
+  from cache_dit.distributed.tensor_parallel import ColumnParallelLinear, parallelize_module
 
   dist.init_process_group("nccl",
                           store=dist.FileStore(str(tmp_path / "store"), 1),

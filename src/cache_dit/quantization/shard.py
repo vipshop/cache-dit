@@ -264,7 +264,7 @@ def dequantize_native_weights(module: torch.nn.Module) -> int:
   """Replace native FP8/NVFP4 modules with dense bf16 ``nn.Linear`` layers."""
   from .fp4.linear import NVFP4Linear
   from .fp8.linear import QW8A8Linear
-  from ..distributed.tp.sharding import replace_submodule
+  from ..distributed.tensor_parallel.sharding import replace_submodule
 
   _restore_fused_mlp_forwards(module)
   replaced = 0
@@ -293,7 +293,7 @@ def dequantize_native_weights(module: torch.nn.Module) -> int:
 
 def reject_tp_sp_per_tensor_fp8(layer: torch.nn.Module, mode: str) -> None:
   """Fail fast when a sequence-parallel TP layer is assigned per-tensor FP8."""
-  from ..distributed.tp.layers import TensorParallelLinear
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
 
   if (mode == "per_tensor" and isinstance(layer, TensorParallelLinear)
       and (layer.layout.input_layout == "shard_seq" or layer.layout.output_layout == "shard_seq")):
@@ -308,8 +308,8 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
   from .fp4.passes import apply_fused_mlp_passes as apply_fp4_fused_mlp_passes
   from .fp8.linear import QW8A8Linear
   from .fp8.passes import apply_fused_mlp_passes as apply_fp8_fused_mlp_passes
-  from ..distributed.tp.layers import TensorParallelLinear
-  from ..distributed.tp.sharding import replace_submodule
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+  from ..distributed.tensor_parallel.sharding import replace_submodule
 
   replaced = 0
   sharded = False
@@ -357,7 +357,7 @@ def is_torchao_quantized_weight(weight: object) -> bool:
 
 def dequantize_torchao_weights(module: torch.nn.Module) -> int:
   """Replace quantized TorchAO linear weights with dense bf16 parameters."""
-  from ..distributed.tp.layers import TensorParallelLinear
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
 
   count = 0
   for submodule in module.modules():
@@ -381,7 +381,7 @@ def iter_quantizable_linears(
   seen_linears: set[int],
 ) -> Iterator[tuple[str, str, torch.nn.Module, torch.nn.Linear, tuple[str, ...]]]:
   """Yield ``(local_name, full_name, target, inner_linear, candidate_names)`` once per linear."""
-  from ..distributed.tp.layers import TensorParallelLinear
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
 
   for local_name, child in list(region.named_modules()):
     is_tp = isinstance(child, TensorParallelLinear)

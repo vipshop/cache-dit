@@ -36,7 +36,7 @@ from cache_dit.caching.block_adapters import BlockAdapterRegister
 from cache_dit.distributed import linear_sharding
 from cache_dit.distributed.config import ParallelismConfig
 from cache_dit.distributed.text_encoders import dispatch as text_encoder_dispatch
-from cache_dit.distributed.tp import (
+from cache_dit.distributed.tensor_parallel import (
   RowParallelLinear,
   TensorParallelLinear,
 )
@@ -612,7 +612,7 @@ def test_minimax_h3_local_weight_preflight_retry(tmp_path):
 
 def _check_default_dtensor_and_native_opt_in(rank, device):
   from cache_dit.distributed.config import native_tp_enabled
-  from cache_dit.distributed.tp import TensorParallelLinear
+  from cache_dit.distributed.tensor_parallel import TensorParallelLinear
 
   assert native_tp_enabled(ParallelismConfig(tp_size=2)) is False
   assert native_tp_enabled(ParallelismConfig(tp_size=2, tp_sequence_parallel=True)) is True
@@ -633,7 +633,7 @@ def _check_default_dtensor_and_native_opt_in(rank, device):
 
   from torch.distributed.device_mesh import init_device_mesh
   from torch.distributed.tensor.parallel import ColwiseParallel
-  from cache_dit.distributed.tp.sharding import parallelize_module, use_legacy_dtensor_tp
+  from cache_dit.distributed.tensor_parallel.sharding import parallelize_module, use_legacy_dtensor_tp
 
   mesh = init_device_mesh("cpu", (2, ))
   biased = torch.nn.Module()

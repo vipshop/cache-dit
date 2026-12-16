@@ -496,7 +496,7 @@ def _check_shard_shape(
   )
   if layer is None:
     return
-  from ..distributed.tp.layers import local_chunk_bounds
+  from ..distributed.tensor_parallel.layers import local_chunk_bounds
 
   raw_mode = str(layer.get("mode", "replicate"))
   mode = {"colwise": "col", "rowwise": "row"}.get(raw_mode, raw_mode)

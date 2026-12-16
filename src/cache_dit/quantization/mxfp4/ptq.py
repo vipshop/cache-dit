@@ -61,8 +61,8 @@ def quantize_mxfp4(
   quantized_layers: List[str] = []
   skipped_layers: Dict[str, str] = {}
   packing_devices: Set[str] = set()
-  from ...distributed.tp.layers import TensorParallelLinear
-  from ...distributed.tp.sharding import replace_submodule
+  from ...distributed.tensor_parallel.layers import TensorParallelLinear
+  from ...distributed.tensor_parallel.sharding import replace_submodule
   from ..shard import iter_quantizable_linears
 
   seen_linears: Set[int] = set()

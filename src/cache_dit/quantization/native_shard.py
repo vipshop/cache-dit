@@ -72,7 +72,7 @@ def dequantize_native_weights(module: torch.nn.Module) -> int:
   :returns: Number of replaced modules.
   """
   _restore_fused_mlp_forwards(module)
-  from ..distributed.tp.sharding import replace_submodule
+  from ..distributed.tensor_parallel.sharding import replace_submodule
 
   replaced = 0
   for full_name, parent, child_name, child in _iter_named_children(module):
@@ -136,7 +136,7 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
   :returns: Number of re-quantized modules.
   """
   style_flags = getattr(module, "_tp_layer_style_flags", {})
-  from ..distributed.tp.sharding import replace_submodule
+  from ..distributed.tensor_parallel.sharding import replace_submodule
 
   replaced = 0
   sharded = False

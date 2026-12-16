@@ -1345,7 +1345,7 @@ class _ToyTpOverlapTransformer(ModelMixin):
 def _make_ray_tp_overlap_pipe() -> ToyPipeline:
   from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel
 
-  from cache_dit.distributed.tp import parallelize_module
+  from cache_dit.distributed.tensor_parallel import parallelize_module
   from cache_dit.distributed.transformers.register import (
     TensorParallelismPlanner,
     TensorParallelismPlannerRegister,

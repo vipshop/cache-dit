@@ -18,7 +18,7 @@ except ImportError:
                "pip install git+https://github.com/huggingface/diffusers.git")
 
 try:
-  from ...distributed.parallel.context_parallel import (
+  from ...distributed.context_parallel.sharding import (
     _ContextParallelSplitHook as _CacheDiTContextParallelSplitHook, )
 except ImportError:
   _CacheDiTContextParallelSplitHook = None
@@ -42,7 +42,7 @@ def iter_cp_split_hooks(module: torch.nn.Module):
       hook = registry.hooks.get(hook_name)
       if isinstance(hook, _CacheDiTContextParallelSplitHook):
         yield hook
-  tp_sp = sys.modules.get("cache_dit.distributed.tp.sequence_parallel")
+  tp_sp = sys.modules.get("cache_dit.distributed.tensor_parallel.sequence_parallel")
   sp_hook_cls = getattr(tp_sp, "SequenceParallelSplitHook", None)
   if sp_hook_cls is not None:
     for hook_name in hook_order:

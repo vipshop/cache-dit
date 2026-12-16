@@ -27,7 +27,7 @@ from .register import (
   TensorParallelismPlannerRegister,
 )
 from ..config import ParallelismConfig
-from ..tp import parallelize_module
+from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
 from ...attention import _dispatch_attention_fn
 from ...logger import init_logger

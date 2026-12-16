@@ -31,7 +31,7 @@ from diffusers.models.transformers.transformer_motif_video import (
   MotifVideoAttnProcessor2_0,
   MotifVideoCrossAttnProcessor2_0,
 )
-from ...distributed.parallel import (
+from ...distributed.context_parallel import (
   _ContextParallelInput,
   _ContextParallelModelPlan,
   _ContextParallelOutput,
@@ -39,7 +39,7 @@ from ...distributed.parallel import (
 from ...attention import _dispatch_attention_fn
 from ...caching.v1.lowering import MotifVideoPatchFunctor
 from ..config import ParallelismConfig
-from ..tp import parallelize_module
+from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
 from .register import (
   ContextParallelismPlanner,

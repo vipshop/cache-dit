@@ -157,8 +157,8 @@ def test_transformer_builds_the_gate_before_loading():
   from types import SimpleNamespace
   from unittest.mock import patch
   import torch.distributed as dist
-  from cache_dit.distributed.tp.layers import ColumnParallelLinear
-  from cache_dit.distributed.tp.plans import ActivationLayout, LinearShardSpec
+  from cache_dit.distributed.tensor_parallel.layers import ColumnParallelLinear
+  from cache_dit.distributed.tensor_parallel.plans import ActivationLayout, LinearShardSpec
 
   local_gate = torch.nn.Linear(32, 16, bias=False)
   torch.nn.init.zeros_(local_gate.weight)

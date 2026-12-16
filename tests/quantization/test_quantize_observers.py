@@ -172,7 +172,7 @@ def test_observer_rejects_tp_layers(monkeypatch: pytest.MonkeyPatch) -> None:
   from types import SimpleNamespace
   import torch.distributed as dist
 
-  from cache_dit.distributed.tp import (
+  from cache_dit.distributed.tensor_parallel import (
     ActivationLayout,
     ColumnParallelLinear,
     LinearShardSpec,

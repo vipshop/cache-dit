@@ -105,7 +105,7 @@ def _tiny_packed_inputs(video_rows=4, audio_rows=2, text_rows=2):
 
 def test_minimax_h3_ffn_weight_rearrange_keeps_swiglu_aligned():
   from diffusers.models.attention import FeedForward
-  from cache_dit.distributed.tp.sharding import _slice_packed_dim0
+  from cache_dit.distributed.tensor_parallel.sharding import _slice_packed_dim0
 
   torch.manual_seed(0)
   dim, tp_size = 8, 2

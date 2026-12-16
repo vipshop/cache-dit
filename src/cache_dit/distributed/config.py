@@ -50,10 +50,10 @@ def force_native_tp_runtime(enabled: bool = True):
 def tp_linear_class() -> Optional[type]:
   """Return the native ``TensorParallelLinear`` class without importing the native TP runtime.
 
-  :returns: The native layer class, or ``None`` when ``cache_dit.distributed.tp`` is not imported.
+  :returns: The native layer class, or ``None`` when ``cache_dit.distributed.tensor_parallel`` is not imported.
   """
 
-  mod = sys.modules.get("cache_dit.distributed.tp.layers")
+  mod = sys.modules.get("cache_dit.distributed.tensor_parallel.layers")
   return None if mod is None else mod.TensorParallelLinear
 
 
@@ -64,7 +64,7 @@ def module_tp_flags(module: torch.nn.Module) -> tuple[bool, bool, bool]:
   :returns: Whether the native zero-DTensor TP runtime, TP overlap, and TP-SP are active.
   """
 
-  from .parallel.hooks import unwrap_module
+  from .context_parallel.hooks import unwrap_module
   from ..utils import check_text_encoder
 
   target = unwrap_module(module)

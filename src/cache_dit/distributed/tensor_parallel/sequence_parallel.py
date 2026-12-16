@@ -7,8 +7,8 @@ from typing import Mapping
 import torch
 import torch.nn as nn
 
-from ..parallel.context_parallel import _ModuleForwardMetadata
-from ..parallel.hooks import HookRegistry, ModelHook, unwrap_module
+from ..context_parallel.sharding import _ModuleForwardMetadata
+from ..context_parallel.hooks import HookRegistry, ModelHook, unwrap_module
 from . import collectives
 from .plans import SequenceGatherSpec, SequenceSplitSpec
 from .runtime import SequenceShardGeometry, TPGroupRuntime

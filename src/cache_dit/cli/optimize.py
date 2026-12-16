@@ -364,7 +364,7 @@ def maybe_apply_optimization(
        or getattr(args, "module_layerwise_cpu_offload", False)
        or getattr(args, "cpu_offload", False) or getattr(args, "sequential_cpu_offload", False)))
     if offload_defers_tp:
-      from ..distributed.tp.sharding import defer_tp_device_move
+      from ..distributed.tensor_parallel.sharding import defer_tp_device_move
       device_cm = defer_tp_device_move(True)
     else:
       device_cm = nullcontext()

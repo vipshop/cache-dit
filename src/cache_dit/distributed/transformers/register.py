@@ -7,7 +7,7 @@ from diffusers.models.modeling_utils import ModelMixin
 from torch.distributed import DeviceMesh, init_device_mesh
 from torch.distributed.tensor.parallel import ColwiseParallel, ParallelStyle, RowwiseParallel
 
-from ...distributed.parallel import _ContextParallelModelPlan
+from ...distributed.context_parallel import _ContextParallelModelPlan
 from ...logger import init_logger
 from ...platforms import current_platform
 from ..config import ParallelismConfig, native_tp_enabled, validate_tp_compatibility
@@ -303,7 +303,7 @@ class TensorParallelismPlanner:
         "(pass quantize_config to enable_cache with parallelism_config), or load an unquantized "
         "or pre-sharded checkpoint.")
 
-    from ..tp.sharding import use_legacy_dtensor_tp
+    from ..tensor_parallel.sharding import use_legacy_dtensor_tp
 
     with use_legacy_dtensor_tp():
       transformer, layer_plans = self._apply(

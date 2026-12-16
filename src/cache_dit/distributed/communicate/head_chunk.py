@@ -32,7 +32,7 @@ from .primitives import (
 )
 
 if TYPE_CHECKING:
-  from ..parallel.config import _ContextParallelConfig
+  from ..context_parallel.config import _ContextParallelConfig
 
 __all__ = [
   "_All2AllHeadChunkComm",

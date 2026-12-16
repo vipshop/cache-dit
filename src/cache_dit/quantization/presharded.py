@@ -16,8 +16,8 @@ from typing import Any, Dict
 
 import torch
 
-from ..distributed.tp.layers import TensorParallelLinear
-from ..distributed.tp.plans import (
+from ..distributed.tensor_parallel.layers import TensorParallelLinear
+from ..distributed.tensor_parallel.plans import (
   ActivationLayout,
   AttrShardSpec,
   FusedProjectionSpec,
@@ -30,7 +30,7 @@ from ..distributed.tp.plans import (
   TPWeightPlan,
   default_activation_layout,
 )
-from ..distributed.tp.sharding import (
+from ..distributed.tensor_parallel.sharding import (
   apply_tensor_parallel_plan,
   mesh_target_device,
   record_applied_tp_plans,

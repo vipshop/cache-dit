@@ -14,7 +14,7 @@ from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel
 from torchao.prototype.mx_formats.inference_workflow import NVFP4WeightOnlyConfig
 from torchao.quantization import quantize_
 
-from cache_dit.distributed.tp import (
+from cache_dit.distributed.tensor_parallel import (
   ActivationLayout,
   ColumnParallelLinear,
   LinearShardSpec,
@@ -210,7 +210,7 @@ def _run_excluded_bf16(rank: int, world_size: int) -> None:
   """A layer excluded from quantization keeps its bf16 shard, without any DTensor left."""
   from torch.distributed.tensor import DTensor
 
-  from cache_dit.distributed.tp.sharding import use_legacy_dtensor_tp
+  from cache_dit.distributed.tensor_parallel.sharding import use_legacy_dtensor_tp
   from cache_dit.quantization.torchao.quantize_ao import (_finalize_local_shards,
                                                           _localize_dtensor_linears)
 
@@ -264,7 +264,7 @@ def _run_perrow_quantize_ao(rank: int, world_size: int) -> None:
 
   from torch.distributed.tensor import DTensor
 
-  from cache_dit.distributed.tp.sharding import use_legacy_dtensor_tp
+  from cache_dit.distributed.tensor_parallel.sharding import use_legacy_dtensor_tp
   from cache_dit.quantization.config import QuantizeConfig
   from cache_dit.quantization.torchao.quantize_ao import quantize_ao
 
@@ -330,7 +330,7 @@ def _run_nvfp4_quantize_ao(rank: int, world_size: int) -> None:
 
   from torch.distributed.tensor import DTensor
 
-  from cache_dit.distributed.tp.sharding import use_legacy_dtensor_tp
+  from cache_dit.distributed.tensor_parallel.sharding import use_legacy_dtensor_tp
   from cache_dit.quantization.config import QuantizeConfig
   from cache_dit.quantization.torchao.quantize_ao import quantize_ao
 

@@ -34,12 +34,12 @@ from diffusers.models.transformers.transformer_ideogram4 import (
 from ...attention import _dispatch_attention_fn
 from ...logger import init_logger
 from ..config import ParallelismConfig
-from ..parallel import (
+from ..context_parallel import (
   _ContextParallelInput,
   _ContextParallelModelPlan,
   _ContextParallelOutput,
 )
-from ..tp import parallelize_module
+from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
 from .register import (
   ContextParallelismPlanner,

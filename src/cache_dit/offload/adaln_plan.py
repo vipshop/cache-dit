@@ -39,7 +39,7 @@ from typing import Dict, List, Sequence, Tuple
 import torch
 from diffusers.models.modeling_utils import get_parameter_dtype
 
-from ..distributed.parallel.hooks import unwrap_module
+from ..distributed.context_parallel.hooks import unwrap_module
 from ..logger import init_logger
 from ..platforms import current_platform
 

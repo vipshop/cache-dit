@@ -1,7 +1,7 @@
 import torch
-import cache_dit.distributed.parallel.context_parallel as cp_context
+import cache_dit.distributed.context_parallel.sharding as cp_context
 
-from cache_dit.distributed.parallel import (
+from cache_dit.distributed.context_parallel import (
   _ContextParallelConfig,
   _ContextParallelInput,
   _ContextParallelOutput,
@@ -17,14 +17,14 @@ def test_cp_split_hook_import_is_not_silently_degraded(monkeypatch):
   import sys
 
   from cache_dit.caching.cache_blocks import pattern_base
-  from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
 
   assert pattern_base._CacheDiTContextParallelSplitHook is not None
   assert not hasattr(pattern_base, "SequenceParallelSplitHook")
 
   # The inner TP-SP hook is resolved through sys.modules only when present, keeping eager imports
-  # of cache_dit free of distributed.tp.sequence_parallel.
-  monkeypatch.setitem(sys.modules, "cache_dit.distributed.tp.sequence_parallel", None)
+  # of cache_dit free of distributed.tensor_parallel.sequence_parallel.
+  monkeypatch.setitem(sys.modules, "cache_dit.distributed.tensor_parallel.sequence_parallel", None)
   spec = importlib.util.spec_from_file_location(
     "cache_dit.caching.cache_blocks._isolated_pattern_base",
     pattern_base.__file__,

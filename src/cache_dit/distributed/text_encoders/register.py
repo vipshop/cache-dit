@@ -54,7 +54,7 @@ class TextEncoderTensorParallelismPlanner:
     from ..config import native_tp_enabled
 
     if not native_tp_enabled(parallelism_config):
-      from ..tp.sharding import use_legacy_dtensor_tp
+      from ..tensor_parallel.sharding import use_legacy_dtensor_tp
 
       with use_legacy_dtensor_tp():
         text_encoder, layer_plans = self._apply(

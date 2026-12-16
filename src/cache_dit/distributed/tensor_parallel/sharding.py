@@ -13,7 +13,7 @@ import torch.nn as nn
 
 from ...platforms import current_platform
 from ..utils import ATTR_SHARD_LISTENERS, shard_div_attr
-from ..parallel.hooks import HookRegistry
+from ..context_parallel.hooks import HookRegistry
 from .layers import (
   ColumnParallelLinear,
   RowParallelLinear,

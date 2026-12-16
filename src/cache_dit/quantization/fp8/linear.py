@@ -296,7 +296,7 @@ class QW8A8Linear(nn.Module):
     if self.mode not in ("per_row", "per_block"):
       raise ValueError(
         f"Pre-quantized FP8 AllGather requires per_row or per_block mode, got {self.mode!r}.")
-    from ...distributed.tp.collectives import Fp8GatherPayload
+    from ...distributed.tensor_parallel.collectives import Fp8GatherPayload
 
     qx, sx = self.quantize_input(x)
     return Fp8GatherPayload(qx=qx, sx=sx, mode=self.mode)
@@ -306,7 +306,7 @@ class QW8A8Linear(nn.Module):
 
     if not self.qweight.is_cuda:
       return None
-    from ...distributed.tp.layers import TpOverlapLayerSpec
+    from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
 
     return TpOverlapLayerSpec(
       n_pad=self.quantized_out_features,

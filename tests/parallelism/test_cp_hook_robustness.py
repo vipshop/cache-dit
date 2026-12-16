@@ -14,8 +14,8 @@ import inspect
 
 import torch
 
-from cache_dit.distributed.parallel.context_parallel import _ModuleForwardMetadata
-from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
+from cache_dit.distributed.context_parallel.sharding import _ModuleForwardMetadata
+from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
 
 
 class _TransformerLike(torch.nn.Module):
@@ -110,7 +110,7 @@ def test_flux3_cp_plan_matches_forward_signature():
 
 def test_hook_registry_preserves_forward_signature():
   from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
-  from cache_dit.distributed.tp.sharding import replace_submodule
+  from cache_dit.distributed.tensor_parallel.sharding import replace_submodule
 
   events: list[str] = []
 

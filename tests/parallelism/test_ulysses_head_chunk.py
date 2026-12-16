@@ -20,10 +20,10 @@ from cache_dit.config_specs import resolve_parallel_params
 from cache_dit.distributed.communicate import head_chunk
 from cache_dit.distributed.communicate import primitives
 from cache_dit.distributed.config import ParallelismConfig
-from cache_dit.distributed.parallel import ulysses as ulysses_module
-from cache_dit.distributed.parallel.config import _ContextParallelConfig
-from cache_dit.distributed.parallel.diffusers_bridge import _normalize_parallel_config
-from cache_dit.distributed.parallel.ulysses import (
+from cache_dit.distributed.context_parallel import ulysses as ulysses_module
+from cache_dit.distributed.context_parallel.config import _ContextParallelConfig
+from cache_dit.distributed.context_parallel.diffusers_bridge import _normalize_parallel_config
+from cache_dit.distributed.context_parallel.ulysses import (
   _FFPA_FORWARD_OP_NAME,
   _auto_head_chunk_groups,
   _resolve_head_chunk_groups,
@@ -988,7 +988,7 @@ def test_auto_uaa_stays_on_chunked_entry_for_rank_invariant_resolution(monkeypat
   # Uneven post-TP heads (7 % 2 != 0) fall back to standard UAA Ulysses even with attn_mask/GQA,
   # identically on both dispatched and direct UlyssesAttentionHeadChunk.forward entries.
   import types
-  from cache_dit.distributed.parallel import ulysses as ulysses_mod
+  from cache_dit.distributed.context_parallel import ulysses as ulysses_mod
 
   uneven_q = torch.empty(1, 4, 7, 32)
   assert not attn_register._head_chunk_groups_are_chunked(config, lambda: None, uneven_q)

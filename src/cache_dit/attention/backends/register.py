@@ -7,7 +7,7 @@ from typing import Any, Callable, Optional
 import torch
 
 from ...logger import init_logger
-from ...distributed.parallel import (
+from ...distributed.context_parallel import (
   _ContextParallelConfig,
   _normalize_parallel_config,
   RingAttention,
@@ -15,7 +15,7 @@ from ...distributed.parallel import (
   UlyssesAttentionHeadChunk,
   USPAttention,
 )
-from ...distributed.parallel.ulysses import _validate_head_chunk_quantized_dtype
+from ...distributed.context_parallel.ulysses import _validate_head_chunk_quantized_dtype
 
 logger = init_logger(__name__)
 _TRUE_VALUES = {"1", "true", "yes", "on"}

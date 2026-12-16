@@ -41,7 +41,7 @@ logger = init_logger(__name__)
 
 
 def _is_tp_linear(module: object, kind: str = "TensorParallelLinear") -> bool:
-  tp_layers = sys.modules.get("cache_dit.distributed.tp.layers")
+  tp_layers = sys.modules.get("cache_dit.distributed.tensor_parallel.layers")
   return tp_layers is not None and isinstance(module, getattr(tp_layers, kind))
 
 

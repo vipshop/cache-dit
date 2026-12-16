@@ -219,7 +219,7 @@ class SVDQW8A8Linear(nn.Module):
 
     if not self.qweight.is_cuda:
       return None
-    from ...distributed.tp.layers import TpOverlapLayerSpec
+    from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
 
     return TpOverlapLayerSpec(
       n_pad=self.quantized_out_features,

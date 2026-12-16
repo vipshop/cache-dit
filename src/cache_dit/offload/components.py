@@ -8,7 +8,7 @@ from diffusers import DiffusionPipeline
 
 from ..caching import BlockAdapter
 from ..distributed.config import validate_tp_compatibility
-from ..distributed.parallel.hooks import unwrap_module
+from ..distributed.context_parallel.hooks import unwrap_module
 from ..logger import init_logger
 from ..utils import check_parallelized, get_rank_device, is_modular_pipeline, resolve_pipe
 from .layerwise import _default_module_filter

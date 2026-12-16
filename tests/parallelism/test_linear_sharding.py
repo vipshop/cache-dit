@@ -11,7 +11,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 from torch.distributed.tensor import DTensor, Shard
 
-from cache_dit.distributed.tp import (
+from cache_dit.distributed.tensor_parallel import (
   ActivationLayout,
   ColumnParallelLinear,
   FusedProjectionSpec,
@@ -26,12 +26,12 @@ from cache_dit.distributed.tp import (
   collectives,
   parallelize_module,
 )
-from cache_dit.distributed.tp.collectives import Fp8GatherPayload
-from cache_dit.distributed.tp.sequence_parallel import (
+from cache_dit.distributed.tensor_parallel.collectives import Fp8GatherPayload
+from cache_dit.distributed.tensor_parallel.sequence_parallel import (
   SequenceParallelGatherHook,
   SequenceParallelSplitHook,
 )
-from cache_dit.distributed.tp.sharding import validate_sequence_parallel_plan
+from cache_dit.distributed.tensor_parallel.sharding import validate_sequence_parallel_plan
 from cache_dit.quantization.svdquant.quantizer import _compute_weight_span
 from test_minimax_h3_tp_tiny import _run_gloo
 
@@ -129,7 +129,7 @@ def _build_tiny_sp_model_and_plan(*, dual_exit: bool = False) -> tuple[nn.Module
 @pytest.mark.parametrize("chunks", [1, 2, 3, 4, 8])
 def test_local_shard_matches_dtensor_chunking(size: int, chunks: int):
   """Uneven and trailing-empty shards must match DTensor's own chunk sizes."""
-  from cache_dit.distributed.tp.layers import local_chunk_bounds
+  from cache_dit.distributed.tensor_parallel.layers import local_chunk_bounds
 
   tensor = torch.arange(size * 2).reshape(size, 2)
   expected, _ = Shard(0)._split_tensor_helper(
@@ -199,8 +199,8 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
   # 2b. Embedding mode validation, indivisible replicate colwise guard, legacy style guards,
   # HookRegistry.transfer_hooks detachment/ordering, and TP-SP disable_cache survival.
   from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel
-  from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
-  from cache_dit.distributed.tp.sharding import convert_legacy_parallel_styles
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
+  from cache_dit.distributed.tensor_parallel.sharding import convert_legacy_parallel_styles
 
   emb_mod = nn.Module()
   emb_mod.rep_emb = nn.Embedding(6, 8)
@@ -373,7 +373,7 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
 
   # Deferred TP device move keeps CPU weights on CPU even for a CUDA/meta device mesh
   # while still cloning tight 1/tp storage.
-  from cache_dit.distributed.tp.sharding import defer_tp_device_move, mesh_target_device
+  from cache_dit.distributed.tensor_parallel.sharding import defer_tp_device_move, mesh_target_device
   deferred_holder = nn.Module()
   deferred_holder.fc = nn.Linear(8, 8, bias=True)
   with defer_tp_device_move(True):
@@ -390,7 +390,7 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
   # replicate embedding reuses same-device Parameter, and runtime skips consensus on NPU capture.
   from cache_dit.distributed.config import ParallelismConfig
   from cache_dit.distributed.text_encoders import register as te_reg
-  from cache_dit.distributed.tp import runtime as runtime_mod, sharding as sharding_mod
+  from cache_dit.distributed.tensor_parallel import runtime as runtime_mod, sharding as sharding_mod
   from cache_dit.distributed.transformers import register as tr_reg
   from cache_dit.platforms.platform import NPUPlatform
 
@@ -439,7 +439,7 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
       cuda_mod.fc.linear.weight.untyped_storage().nbytes() == cuda_mod.fc.linear.weight.nbytes)
 
   # Hook transfer preserves 'input' kwarg name on TP layers; fused QKV rejects hooked sources.
-  from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
   hooked_holder = nn.Module()
   hooked_holder.fc = nn.Linear(8, 8)
   HookRegistry.check_if_exists_or_initialize(hooked_holder.fc).register_hook(ModelHook(), "cp_in")
@@ -468,7 +468,7 @@ def test_zero_dtensor_tp_plan_sharding_and_sp_hooks(monkeypatch: pytest.MonkeyPa
   )
   lora_col.bind_overlap_comm(1)
   rt2.set_active_geometry(1, 6)
-  with patch("cache_dit.distributed.tp.collectives.all_gather_sequence",
+  with patch("cache_dit.distributed.tensor_parallel.collectives.all_gather_sequence",
              side_effect=lambda t, *_a, **_kw: torch.cat([t, t], dim=1)):
     lora_out = lora_col(torch.ones(1, 3, 8))
   rt2.clear_active_geometry()
@@ -583,12 +583,12 @@ def test_compiled_fx_graph_has_zero_dtensor_and_zero_graph_breaks() -> None:
     # DBCache _get_Fn_residual replays at most one primary CP hook + one primary TP-SP hook,
     # never double-splitting when a 3D auxiliary per-block hook is also present on block 0.
     from cache_dit.caching.cache_blocks.pattern_base import CachedBlocks_Pattern_Base
-    from cache_dit.distributed.parallel.context_parallel import (
+    from cache_dit.distributed.context_parallel.sharding import (
       _ContextParallelInput,
       _ContextParallelSplitHook,
     )
-    from cache_dit.distributed.parallel.hooks import HookRegistry
-    from cache_dit.distributed.tp.sequence_parallel import SequenceParallelSplitHook
+    from cache_dit.distributed.context_parallel.hooks import HookRegistry
+    from cache_dit.distributed.tensor_parallel.sequence_parallel import SequenceParallelSplitHook
 
     blk0 = nn.Module()
     cp_cfg_stub = SimpleNamespace(_flattened_mesh=SimpleNamespace(

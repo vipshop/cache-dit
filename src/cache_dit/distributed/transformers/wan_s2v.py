@@ -17,8 +17,8 @@ from torch.distributed.tensor.parallel import (
   RowwiseParallel,
 )
 
-from ..tp import parallelize_module
-from ...distributed.parallel import (
+from ..tensor_parallel import parallelize_module
+from ...distributed.context_parallel import (
   _ContextParallelInput,
   _ContextParallelModelPlan,
   _ContextParallelOutput,

@@ -12,7 +12,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from ...distributed.parallel.hooks import HookRegistry
+from ...distributed.context_parallel.hooks import HookRegistry
 from ...offload import LayerwiseOffloadHandle
 from ...offload import _apply_layerwise_offload
 from ...offload import _find_offload_related_hf_hook

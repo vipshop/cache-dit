@@ -146,7 +146,7 @@ def test_fp8_converter_rejects_non_bf16_before_loading(tmp_path: Path) -> None:
 def test_svdq_fp8_tp_layer_quantize_and_serialize_rejection(tmp_path: Path, monkeypatch) -> None:
   import torch.distributed as dist
 
-  from cache_dit.distributed.tp import (
+  from cache_dit.distributed.tensor_parallel import (
     ActivationLayout,
     LinearShardSpec,
     RowParallelLinear,
@@ -167,7 +167,7 @@ def test_svdq_fp8_tp_layer_quantize_and_serialize_rejection(tmp_path: Path, monk
   # serialize_to and SVDQ-W4A8 reject TP layers before mutating the model.
   from unittest.mock import patch
 
-  from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
   from cache_dit.quantization.backend import QuantizeBackend
   from cache_dit.quantization.svdquant.wNaN import _quantize_svdq_wNaN, quantize_svdq_wNaN
 

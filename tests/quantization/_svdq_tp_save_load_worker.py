@@ -9,7 +9,7 @@ from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor.parallel import ColwiseParallel
 
-from cache_dit.distributed.tp import ColumnParallelLinear, parallelize_module
+from cache_dit.distributed.tensor_parallel import ColumnParallelLinear, parallelize_module
 from cache_dit.quantization.svdquant.linear import SVDQW4A4Linear
 from cache_dit.quantization.svdquant.ptq import _save_quantized_module
 from cache_dit.quantization.svdquant.ptq import load_svdq

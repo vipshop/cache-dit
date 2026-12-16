@@ -144,7 +144,7 @@
 ### 3.3 USP（Ulysses + Ring 混合序列并行）
 
 - 定义：`ParallelismConfig.usp_enabled()` = `ulysses_size > 1` 且 `ring_size > 1`
-  （`src/cache_dit/distributed/parallel/usp.py` 的 `USPAttention`，world ≥ 4）。
+  （`src/cache_dit/distributed/context_parallel/usp.py` 的 `USPAttention`，world ≥ 4）。
 - 现状：**❓ 无任何 v2 测试**；现有 `tests/parallelism/test_templated_usp.py` 等是 attention/planner
   级别，不是 v2 caching；`qwen_image21.cp` normalized surface 只允许 `cp_ulysses`，未声明 ring/USP。
 - 需要做：

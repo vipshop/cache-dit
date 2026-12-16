@@ -7,7 +7,7 @@
 一个 plan 是 `dict[module_id, subplan]`：
 
 ```python
-from ...distributed.parallel import (
+from ...distributed.context_parallel import (
   _ContextParallelInput, _ContextParallelModelPlan, _ContextParallelOutput,
 )
 

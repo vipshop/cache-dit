@@ -12,7 +12,7 @@ from torch.distributed.tensor.parallel import (
 
 from ...logger import init_logger
 from ..config import ParallelismConfig
-from ..tp import parallelize_module
+from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
 from .register import (
   TensorParallelismPlanner,

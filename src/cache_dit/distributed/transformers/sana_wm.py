@@ -16,7 +16,7 @@ from torch.distributed.tensor.parallel import (
 )
 
 from ..config import ParallelismConfig
-from ..tp import parallelize_module
+from ..tensor_parallel import parallelize_module
 from .register import (
   ContextParallelismPlanner,
   ContextParallelismPlannerRegister,

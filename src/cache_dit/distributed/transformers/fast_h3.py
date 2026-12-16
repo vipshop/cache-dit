@@ -19,8 +19,8 @@ from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Replicate
 from torch.distributed.tensor.parallel import ColwiseParallel, ParallelStyle, RowwiseParallel
 
-from ..tp import ActivationLayout, LinearShardSpec, TPPlan
-from ..tp.plans import SequenceLayout
+from ..tensor_parallel import ActivationLayout, LinearShardSpec, TPPlan
+from ..tensor_parallel.plans import SequenceLayout
 from ..utils import shard_div_attr
 from .minimax_h3 import (
   MiniMaxH3ContextParallelismPlanner,

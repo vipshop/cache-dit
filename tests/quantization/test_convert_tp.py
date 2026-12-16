@@ -122,8 +122,8 @@ def test_shard_shape_check_matches_the_recorded_plan() -> None:
 
   # SVDQ W4A4 TP checkpoint gather/shard explicitly rejects fused packed_blocks > 1.
   from types import SimpleNamespace
-  from cache_dit.distributed.tp.layers import ColumnParallelLinear
-  from cache_dit.distributed.tp.plans import ActivationLayout, LinearShardSpec
+  from cache_dit.distributed.tensor_parallel.layers import ColumnParallelLinear
+  from cache_dit.distributed.tensor_parallel.plans import ActivationLayout, LinearShardSpec
   from cache_dit.quantization.svdquant.ptq import (
     gather_tp_svdq_w4a4_state_dict,
     shard_tp_svdq_w4a4_state_dict,
@@ -243,7 +243,7 @@ def test_collector_records_layer_plans(monkeypatch: pytest.MonkeyPatch) -> None:
   import torch.distributed as dist
   from torch.distributed.tensor.parallel import ColwiseParallel
 
-  from cache_dit.distributed.tp.sharding import parallelize_module
+  from cache_dit.distributed.tensor_parallel.sharding import parallelize_module
   from cache_dit.quantization.presharded import TpPlanCollector
 
   monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
@@ -279,7 +279,7 @@ def test_presharded_fused_qkv_embedding_and_layout_guard(monkeypatch: pytest.Mon
   import torch.distributed as dist
 
   from cache_dit import ParallelismConfig
-  from cache_dit.distributed.tp import (
+  from cache_dit.distributed.tensor_parallel import (
     AttrShardSpec,
     ColumnParallelLinear,
     FusedProjectionSpec,
@@ -420,7 +420,7 @@ def test_presharded_fused_qkv_embedding_and_layout_guard(monkeypatch: pytest.Mon
   }, legacy_plan)
   assert apply_tp_plan(legacy_shell, legacy_plan, mesh) == 1
   assert legacy_shell.proj.in_features == 16 and legacy_shell.proj.shard_spec.full_in_features == 16
-  from cache_dit.distributed.tp import collectives as tp_collectives
+  from cache_dit.distributed.tensor_parallel import collectives as tp_collectives
 
   monkeypatch.setattr(tp_collectives, "all_reduce_sum", lambda tensor, _group: tensor)
   x_rep = torch.randn(2, 16)
@@ -484,8 +484,8 @@ def test_native_shard_dequantize_and_requantize_tp(monkeypatch: pytest.MonkeyPat
   """Cover padded bias crop, hook preservation, and pure-local requantize_native_shards."""
   import torch.distributed as dist
 
-  from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
-  from cache_dit.distributed.tp import (
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
+  from cache_dit.distributed.tensor_parallel import (
     ActivationLayout,
     ColumnParallelLinear,
     LinearShardSpec,
@@ -583,8 +583,8 @@ def test_nested_tp_plan_collectors_record_attr_shards_once(
 
   # Exiting the inner collector must leave the outer collector as the sole active recorder and
   # keep receiving plan records (removal must be identity-based, not dataclass value equality).
-  from cache_dit.distributed.tp import sharding as tp_sharding
-  from cache_dit.distributed.tp.plans import LinearShardSpec, TPPlan, TPWeightPlan
+  from cache_dit.distributed.tensor_parallel import sharding as tp_sharding
+  from cache_dit.distributed.tensor_parallel.plans import LinearShardSpec, TPPlan, TPWeightPlan
   from cache_dit.quantization.presharded import TpPlanCollector
 
   root = _shell()
@@ -632,7 +632,7 @@ def test_native_shard_dequantize_nvfp4_and_fused_mlp_skip(
   )
   from cache_dit.quantization.shard import TpShardLinearMixin
 
-  from cache_dit.distributed.parallel.hooks import HookRegistry, ModelHook
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
   fp8_layer = QW8A8Linear(256, 17, "per_row", bias=True)
   w = torch.zeros(fp8_layer.qweight.shape, dtype=torch.bfloat16)
   w[:17, :256] = 1

@@ -11,7 +11,7 @@ from .config import (
   _ContextParallelModelPlan,
   _ContextParallelConfig,
 )
-from .context_parallel import _apply_context_parallel, _remove_uaa_split_hook
+from .sharding import _apply_context_parallel, _remove_uaa_split_hook
 from .diffusers_bridge import (
   _normalize_parallel_config,
   get_diffusers_attention_classes,

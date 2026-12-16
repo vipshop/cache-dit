@@ -2,7 +2,7 @@
 import torch
 from torch import nn
 
-from ...distributed.parallel.hooks import HookRegistry
+from ...distributed.context_parallel.hooks import HookRegistry
 from ...logger import init_logger
 from ...utils import check_quantized
 
@@ -28,7 +28,7 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
     logger.warning("Module %s is already quantized, skipping SVDQ-%s quantization.",
                    module.__class__.__name__, precision.upper())
     return module
-  from ...distributed.tp.layers import TensorParallelLinear
+  from ...distributed.tensor_parallel.layers import TensorParallelLinear
   from .ptq import SVDQPTQContext
   from .ptq import _attach_quantization_metadata
   from .ptq import _build_quant_config_snapshot

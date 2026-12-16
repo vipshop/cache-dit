@@ -310,14 +310,14 @@ def test_adaln_online_text_flag_streams_parallelized_tp_text_encoder(monkeypatch
   """`adaln_online,text=true` streams TP text encoders while blocking SP/overlap transformers."""
   from cache_dit.cli.offload import _resolve_cli_offload, parse_offload_params
   from cache_dit.distributed.config import ParallelismConfig
-  from cache_dit.distributed.tp import (
+  from cache_dit.distributed.tensor_parallel import (
     ActivationLayout,
     ColumnParallelLinear,
     LinearShardSpec,
     SequenceGatherSpec,
     TPGroupRuntime,
   )
-  from cache_dit.distributed.tp.sequence_parallel import (
+  from cache_dit.distributed.tensor_parallel.sequence_parallel import (
     install_sequence_parallel_hooks,
     remove_sequence_parallel_hooks,
   )

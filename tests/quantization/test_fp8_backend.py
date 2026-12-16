@@ -397,7 +397,7 @@ def test_native_fp8_dequantize_restore_and_fused_pass_tp(tmp_path, monkeypatch, 
                                                          bias: bool) -> None:
   import torch.distributed as dist
 
-  from cache_dit.distributed.tp import (
+  from cache_dit.distributed.tensor_parallel import (
     ActivationLayout,
     ColumnParallelLinear,
     LinearShardSpec,

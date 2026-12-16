@@ -12,8 +12,8 @@ from torch.distributed.tensor.parallel import (
 from ...utils import maybe_empty_cache
 from ..config import ParallelismConfig
 from ..linear_sharding import shard_linear_weights, validate_local_weight_shards
-from ..tp import parallelize_module
-from ..tp.sharding import legacy_dtensor_tp_enabled
+from ..tensor_parallel import parallelize_module
+from ..tensor_parallel.sharding import legacy_dtensor_tp_enabled
 
 from .register import (
   TextEncoderTensorParallelismPlanner,

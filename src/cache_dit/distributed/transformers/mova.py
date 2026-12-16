@@ -32,8 +32,8 @@ from torch.distributed.tensor.parallel import (
 from ...attention.backends.register import _AttnBackendRegistry
 from ...logger import init_logger
 from ..config import ParallelismConfig
-from ..parallel import _ContextParallelInput, _ContextParallelModelPlan, _ContextParallelOutput
-from ..tp import parallelize_module
+from ..context_parallel import _ContextParallelInput, _ContextParallelModelPlan, _ContextParallelOutput
+from ..tensor_parallel import parallelize_module
 from ..utils import _DistributedRMSNorm, shard_div_attr
 from .register import (
   ContextParallelismPlanner,

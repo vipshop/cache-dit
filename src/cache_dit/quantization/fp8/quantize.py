@@ -119,8 +119,8 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   else:
     regions = [("", module)]
 
-  from ...distributed.tp.layers import TensorParallelLinear
-  from ...distributed.tp.sharding import replace_submodule
+  from ...distributed.tensor_parallel.layers import TensorParallelLinear
+  from ...distributed.tensor_parallel.sharding import replace_submodule
   from ..shard import (
     iter_quantizable_linears,
     reject_tp_sp_per_tensor_fp8,

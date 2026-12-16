@@ -1503,7 +1503,10 @@ def test_import_cache_dit_does_not_eagerly_load_tp_or_overlap():
   import sys
 
   code = ("import sys, cache_dit, torch\n"
-          "leaked = [m for m in sys.modules if 'distributed.tp' in m or 'kernels.gc_tp' in m]\n"
+          "leaked = [m for m in sys.modules if "
+          "m.startswith('cache_dit.distributed.tensor_parallel') or "
+          "m.startswith('cache_dit.distributed.tp_overlap') or "
+          "m.startswith('cache_dit.kernels.gc_tp')]\n"
           "assert not leaked, leaked\n"
           "ops = [n for n in dir(torch.ops.cache_dit_cuda_ops) if 'gc_tp' in n]\n"
           "assert not ops, ops\n")

@@ -442,7 +442,7 @@ class QuantizeAOContext:
     # such as checking the quantization type and setting the quantization config for
     # different quantization types.
     if self.module_ref is not None:
-      from ...distributed.tp.layers import TensorParallelLinear
+      from ...distributed.tensor_parallel.layers import TensorParallelLinear
 
       for parent_name, submod in self.module_ref.named_modules():
         if isinstance(submod, TensorParallelLinear):

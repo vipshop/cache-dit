@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from cache_dit.kernels import cuda_ext_is_available
-from cache_dit.distributed.tp import (
+from cache_dit.distributed.tensor_parallel import (
   ActivationLayout,
   ColumnParallelLinear,
   LinearShardSpec,

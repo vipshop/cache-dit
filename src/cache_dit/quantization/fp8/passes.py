@@ -23,7 +23,7 @@ def _match_fp8_mlp_layers(
       and (gate is None or
            (isinstance(gate, QW8A8Linear) and not isinstance(gate, TpShardLinearMixin)))):
     return True
-  tp_layers = sys.modules.get("cache_dit.distributed.tp.layers")
+  tp_layers = sys.modules.get("cache_dit.distributed.tensor_parallel.layers")
   if tp_layers is None:
     return False
   col_cls, row_cls = tp_layers.ColumnParallelLinear, tp_layers.RowParallelLinear

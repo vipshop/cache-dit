@@ -23,7 +23,7 @@ import torch
 
 from ...logger import init_logger
 from ..config import ParallelismConfig
-from ..parallel import _ContextParallelInput, _ContextParallelOutput
+from ..context_parallel import _ContextParallelInput, _ContextParallelOutput
 from .minimax_h3 import MiniMaxH3TensorParallelismPlanner
 from .register import (
   ContextParallelismPlanner,

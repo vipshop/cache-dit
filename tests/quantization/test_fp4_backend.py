@@ -402,7 +402,7 @@ def test_fp4_fused_mlp_config_strify_and_validation() -> None:
 def test_nvfp4_tp_shard_requantize_and_fused_pass_skip(monkeypatch: pytest.MonkeyPatch) -> None:
   import torch.distributed as dist
 
-  from cache_dit.distributed.tp import (
+  from cache_dit.distributed.tensor_parallel import (
     ActivationLayout,
     ColumnParallelLinear,
     LinearShardSpec,
@@ -471,7 +471,7 @@ def test_nvfp4_tp_shard_requantize_and_fused_pass_skip(monkeypatch: pytest.Monke
                          torch.zeros(qx.shape[0], qw.shape[0] - 5, dtype=torch.bfloat16),
                        ],
                                  dim=-1))[1])
-  from cache_dit.distributed.tp import collectives as tp_collectives
+  from cache_dit.distributed.tensor_parallel import collectives as tp_collectives
 
   monkeypatch.setattr(tp_collectives, "all_reduce_sum", lambda t, group_name:
                       (reduce_calls.append(group_name), t * 2)[1])

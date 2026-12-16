@@ -26,7 +26,7 @@ import cache_dit
 from cache_dit.distributed import dispatch as dist_dispatch
 from cache_dit.distributed import tp_overlap as tp_overlap_mod
 from cache_dit.distributed.config import ParallelismConfig
-from cache_dit.distributed.tp import (
+from cache_dit.distributed.tensor_parallel import (
   ActivationLayout,
   ColumnParallelLinear,
   LinearShardSpec,
@@ -318,7 +318,7 @@ def test_module_tp_flags_zero_import_probe(monkeypatch: pytest.MonkeyPatch) -> N
   import sys
 
   from cache_dit.distributed import config as dist_config
-  from cache_dit.distributed.tp.layers import TensorParallelLinear
+  from cache_dit.distributed.tensor_parallel.layers import TensorParallelLinear
 
   _grp = lambda name: type("_G", (), {"group_name": name})()
   monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
@@ -341,7 +341,7 @@ def test_module_tp_flags_zero_import_probe(monkeypatch: pytest.MonkeyPatch) -> N
   assert dist_config.module_tp_flags(overlap_model) == (True, True, False)
 
   # The probe stays zero-import: a default DTensor run never sees the native layer class.
-  monkeypatch.delitem(sys.modules, "cache_dit.distributed.tp.layers")
+  monkeypatch.delitem(sys.modules, "cache_dit.distributed.tensor_parallel.layers")
   assert dist_config.tp_linear_class() is None
   assert dist_config.module_tp_flags(sp_model) == (False, False, False)
 
@@ -1066,7 +1066,7 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
   rt.set_active_geometry(1, 1)
   ref_m1 = ff(x_m1)
   rt.set_active_geometry(1, 257)
-  from cache_dit.distributed.tp import collectives as tp_collectives
+  from cache_dit.distributed.tensor_parallel import collectives as tp_collectives
 
   sessions = enable_tp_overlap([ff])
   try:
@@ -1321,7 +1321,7 @@ def _check_tp2_quantize_rebind(rank: int, device: torch.device, group: dist.Proc
 @torch.no_grad()
 def _check_tp2_svdq_sp_and_few_shot(rank: int, device: torch.device,
                                     group: dist.ProcessGroup) -> None:
-  from cache_dit.distributed.tp import collectives as tp_collectives
+  from cache_dit.distributed.tensor_parallel import collectives as tp_collectives
 
   n_pad, k_pad = 128, 256
   session = gc_tp_mod.open_gc_tp_session(group, [
@@ -1923,7 +1923,7 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
 
     mixed[1].register_forward_hook(_count_hook)
 
-    from cache_dit.distributed.tp import collectives as tp_collectives
+    from cache_dit.distributed.tensor_parallel import collectives as tp_collectives
 
     torch.manual_seed(404)
     x_257 = torch.randn(1, 97, 257, dtype=torch.bfloat16, device=device) * 0.25
@@ -2134,7 +2134,7 @@ def _check_tp2_subgroup_in_hybrid_mesh(rank: int, path: Path) -> None:
     tp_layer = model[0]
     assert tp_layer.runtime.tp_size == 2
 
-    from cache_dit.distributed.tp import collectives as tp_collectives
+    from cache_dit.distributed.tensor_parallel import collectives as tp_collectives
 
     fit_m = 64
     local_k = tp_layer.linear.in_features

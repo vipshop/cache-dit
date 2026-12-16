@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from cache_dit.distributed.tp import ActivationLayout, LinearShardSpec, RowParallelLinear
+from cache_dit.distributed.tensor_parallel import ActivationLayout, LinearShardSpec, RowParallelLinear
 from cache_dit.kernels import cuda_ext_get_load_error
 from cache_dit.kernels import cuda_ext_is_available
 from cache_dit.quantization.svdquant.ptq import (

@@ -4,7 +4,7 @@ from .config import (
   _ContextParallelModelPlan,
   _ContextParallelOutput,
 )
-from .context_parallel import _get_submodule_by_name
+from .sharding import _get_submodule_by_name
 from .diffusers_bridge import (
   _normalize_parallel_config,
   validate_context_parallel_attention_backend,

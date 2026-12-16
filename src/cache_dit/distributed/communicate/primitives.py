@@ -11,7 +11,7 @@ from ..quant_utils import normalize_quant_communicate_kwargs
 from ..quant_utils import quant_communicate_group_size
 
 if TYPE_CHECKING:
-  from ..parallel.config import _ContextParallelConfig
+  from ..context_parallel.config import _ContextParallelConfig
 
 _ordered_collective_effects_registered = False
 

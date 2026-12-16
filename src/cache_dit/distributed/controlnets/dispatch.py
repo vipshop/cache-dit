@@ -5,7 +5,7 @@ import torch
 from diffusers.models.modeling_utils import ModelMixin
 
 from ...attention import _maybe_register_custom_attn_backends
-from ...distributed.parallel import (
+from ...distributed.context_parallel import (
   _ContextParallelConfig,
   _enable_context_parallelism,
 )

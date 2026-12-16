@@ -26,7 +26,7 @@ except ImportError:
                     "nunchaku 4-bits models.")
 
 from ...attention import _dispatch_attention_fn
-from ...distributed.parallel import (
+from ...distributed.context_parallel import (
   _ContextParallelInput,
   _ContextParallelModelPlan,
   _ContextParallelOutput,

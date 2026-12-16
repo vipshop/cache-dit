@@ -4,9 +4,9 @@ import pytest
 import torch
 
 import cache_dit.distributed.communicate.primitives as primitives
-import cache_dit.distributed.parallel.context_parallel as cp_context
+import cache_dit.distributed.context_parallel.sharding as cp_context
 from cache_dit.distributed.config import ParallelismConfig
-from cache_dit.distributed.parallel.config import _ContextParallelConfig
+from cache_dit.distributed.context_parallel.config import _ContextParallelConfig
 
 
 class _FakeMesh:

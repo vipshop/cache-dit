@@ -491,7 +491,7 @@ class DiTPipelineWorker:
     if self.cache_context_kwargs or par_config is not None or quantize_config is not None:
       from ..caching.cache_interface import _enable_cache_impl
       if offload_enabled and par_config is not None:
-        from ..distributed.tp.sharding import defer_tp_device_move
+        from ..distributed.tensor_parallel.sharding import defer_tp_device_move
         device_cm = defer_tp_device_move(True)
       else:
         device_cm = nullcontext()

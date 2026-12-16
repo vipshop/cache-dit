@@ -161,7 +161,7 @@ def _gather_cp_tokens(
     raise ValueError(f"SeaCache received {local_tokens} tokens, but feature geometry requires "
                      f"{global_tokens}; provide complete tokens or an initialized CP mesh.")
 
-  from ...distributed.parallel.context_parallel import _EquipartitionSharder
+  from ...distributed.context_parallel.sharding import _EquipartitionSharder
 
   if getattr(parallelism_config, "ulysses_anything", False):
     return _all_gather_uneven_tokens(tensor, mesh)

@@ -34,12 +34,12 @@ from ..linear_sharding import (
   shard_linear_weights,
   validate_local_weight_shards,
 )
-from ..parallel import (
+from ..context_parallel import (
   _ContextParallelInput,
   _ContextParallelOutput,
 )
 from ..utils import shard_div_attr
-from ..tp import (
+from ..tensor_parallel import (
   ActivationLayout,
   AttrShardSpec,
   FusedProjectionSpec,
@@ -50,8 +50,8 @@ from ..tp import (
   TPWeightPlan,
   apply_tensor_parallel_plan,
 )
-from ..tp.plans import SequenceLayout, TensorLayout
-from ..tp.sharding import mesh_target_device
+from ..tensor_parallel.plans import SequenceLayout, TensorLayout
+from ..tensor_parallel.sharding import mesh_target_device
 from .register import (
   ContextParallelismPlanner,
   ContextParallelismPlannerRegister,

@@ -3,8 +3,8 @@
 import torch
 from torch import nn
 
-from ...distributed.tp.layers import TensorParallelLinear
-from ...distributed.tp.sharding import replace_submodule
+from ...distributed.tensor_parallel.layers import TensorParallelLinear
+from ...distributed.tensor_parallel.sharding import replace_submodule
 from ...logger import init_logger
 from ..config import QuantizeConfig
 from ..observers import QuantizeObserver

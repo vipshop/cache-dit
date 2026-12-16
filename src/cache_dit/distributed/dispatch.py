@@ -191,8 +191,8 @@ def remove_parallelism_stats(
   if not getattr(module, "_is_parallelized", False):
     return module
 
-  from .parallel.context_parallel import _remove_uaa_split_hook
-  from .parallel.hooks import unwrap_module
+  from .context_parallel.sharding import _remove_uaa_split_hook
+  from .context_parallel.hooks import unwrap_module
 
   def _remove_parallel_stats(module: torch.nn.Module) -> None:
     target = unwrap_module(module)

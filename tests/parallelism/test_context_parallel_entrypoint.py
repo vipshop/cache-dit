@@ -8,10 +8,10 @@ from cache_dit.distributed.backend import ParallelismBackend
 from cache_dit.distributed.config import ParallelismConfig
 import cache_dit.distributed.controlnets as controlnet_entrypoints
 import cache_dit.distributed.dispatch as distributed_dispatch
-import cache_dit.distributed.parallel.context_parallel as cp_context
-import cache_dit.distributed.parallel.runtime as cp_runtime
+import cache_dit.distributed.context_parallel.sharding as cp_context
+import cache_dit.distributed.context_parallel.runtime as cp_runtime
 import cache_dit.distributed.transformers as transformer_entrypoints
-from cache_dit.distributed.parallel import _ContextParallelConfig, _ContextParallelInput
+from cache_dit.distributed.context_parallel import _ContextParallelConfig, _ContextParallelInput
 import cache_dit.distributed.controlnets.dispatch as controlnet_dispatch
 import cache_dit.distributed.transformers.async_ulysses.flux as async_flux
 import cache_dit.distributed.transformers.flux as cp_plan_flux

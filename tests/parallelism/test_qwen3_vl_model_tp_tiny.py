@@ -143,7 +143,7 @@ def _check_planner_contract(rank: int, world: int, device: str) -> None:
   assert planner_cls is Qwen3VLModelTensorParallelismPlanner, (
     f"Qwen3VLModel resolved to {planner_cls.__name__}")
 
-  from cache_dit.distributed.tp.sharding import use_legacy_dtensor_tp
+  from cache_dit.distributed.tensor_parallel.sharding import use_legacy_dtensor_tp
 
   with use_legacy_dtensor_tp():
     parallelized, layer_plans = planner_cls()._apply(

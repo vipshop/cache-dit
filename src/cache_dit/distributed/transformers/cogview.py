@@ -19,14 +19,14 @@ from torch.distributed.tensor.parallel import (
 )
 
 from ...attention import _dispatch_attention_fn
-from ...distributed.parallel import (
+from ...distributed.context_parallel import (
   _ContextParallelInput,
   _ContextParallelModelPlan,
   _ContextParallelOutput,
 )
 from ...logger import init_logger
 from ..config import ParallelismConfig
-from ..tp import parallelize_module
+from ..tensor_parallel import parallelize_module
 from ..utils import shard_div_attr
 from .cogvideox import __patch_CogVideoXAttnProcessor2_0__call__
 from .register import (
