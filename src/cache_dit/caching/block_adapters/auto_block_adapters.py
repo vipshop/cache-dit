@@ -18,6 +18,10 @@ from .auto_probe import (
 )
 from .block_adapters import BlockAdapter, FakeDiffusionPipeline
 from .block_registers import BlockAdapterRegister
+from ..parallel_request import (
+  publish_requested_parallel_axes,
+  requested_parallel_axes,
+)
 from ..v2.contracts import V2Contract
 
 from ...logger import init_logger
@@ -535,69 +539,263 @@ def _block_input_names(block: torch.nn.Module) -> Set[str]:
     return set()
 
 
-def _mutated_container_names(loop: ast.For) -> Dict[str, Tuple[int, str]]:
-  """Paths the loop body mutates per layer, keyed by dotted path.
+def _is_block_call(node: ast.AST, loop_targets: Set[str]) -> bool:
+  """Whether a call invokes the loop's block (directly or through a checkpoint helper).
 
-  Every shape that leaves a name holding per-layer state counts: `values.append(x)`,
-  `self.buf.append(x)`, `values[i] = x` and `values += [x]`. Unlike
-  :func:`_loop_body_violations` this descends into branches: v1 declines to, because a guarded
-  statement may belong to a path its collapsed loop never takes, but v2 runs the loop body for every
-  block, so a guarded accumulation is executed per layer and fills the collection with the same
-  reconstructed value on a hit just as an unguarded one does.
+  Passing the loop index to an unrelated call such as `kv_cache.get_double(index)` must not make
+  that call look like a block invocation: only a checkpointing helper receives the block itself
+  as an argument.
+
+  :param node: AST node to inspect.
+  :param loop_targets: Names bound by the loop header.
+  :returns: Whether the node is a call carrying the loop target.
+  """
+
+  if not isinstance(node, ast.Call):
+    return False
+  if _callee_root(node.func) in loop_targets:
+    return True
+  return _is_checkpoint_call(node) and any(
+    isinstance(argument, ast.Name) and argument.id in loop_targets for argument in node.args)
+
+
+def _assignment_targets(target: ast.AST) -> List[ast.AST]:
+  """Flatten nested tuple/list targets into the assignable leaf nodes.
+
+  :param target: Assignment target node.
+  :returns: Leaf assignment targets.
+  """
+
+  if isinstance(target, (ast.Tuple, ast.List)):
+    return [leaf for element in target.elts for leaf in _assignment_targets(element)]
+  if isinstance(target, ast.Starred):
+    return _assignment_targets(target.value)
+  return [target]
+
+
+def _reference_paths(expr: Optional[ast.AST]) -> Set[str]:
+  """Dotted paths loaded by an expression.
+
+  :param expr: Expression to scan, or None.
+  :returns: Plain names and dotted attribute paths read by the expression.
+  """
+
+  paths: Set[str] = set()
+  if expr is None:
+    return paths
+  for node in ast.walk(expr):
+    if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load):
+      path = _attribute_path(node)
+      if path:
+        paths.add(path)
+  return paths
+
+
+def _expr_depends_on_stream(expr: Optional[ast.AST], stream_paths: Set[str],
+                            loop_targets: Set[str]) -> bool:
+  """Whether an expression reads an evolving stream or a block result.
+
+  :param expr: Expression to inspect, or None.
+  :param stream_paths: Paths currently carrying the evolving hidden/encoder streams.
+  :param loop_targets: Names bound by the loop header.
+  :returns: Whether the expression depends on per-layer block output/stream data.
+  """
+
+  if expr is None:
+    return False
+  if any(path in stream_paths for path in _reference_paths(expr)):
+    return True
+  return any(_is_block_call(node, loop_targets) for node in ast.walk(expr))
+
+
+def _is_container_literal(expr: ast.AST) -> bool:
+  """Whether an expression builds a fresh container rather than aliasing a stream.
+
+  :param expr: Expression to classify.
+  :returns: Whether the expression is a list/tuple/set/dict literal or comprehension.
+  """
+
+  return isinstance(expr, (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.ListComp, ast.SetComp,
+                           ast.DictComp, ast.GeneratorExp))
+
+
+def _loop_stream_state(loop: ast.For, loop_targets: Set[str]) -> Tuple[Set[str], Set[str]]:
+  """Paths holding evolving streams inside a loop and paths serving as stream targets.
+
+  The stock loop keeps running under cache v2, so loop-local values, counters and arguments
+  derived from the loop index are recomputed for every layer and are safe. Only values derived
+  from the evolving streams (or a block call result) differ on a cache hit.
+
+  :param loop: The `for` loop to inspect.
+  :param loop_targets: Names bound by the loop header.
+  :returns: `(stream_paths, evolving_targets)`.
+  """
+
+  stream_paths = set(_STREAM_ARGS)
+  evolving_targets = set(_STREAM_ARGS)
+  for node in ast.walk(loop):
+    if not _is_block_call(node, loop_targets):
+      continue
+    for keyword in node.keywords:
+      if keyword.arg in _STREAM_ARGS:
+        path = _attribute_path(keyword.value)
+        if path:
+          stream_paths.add(path)
+          evolving_targets.add(path)
+
+  changed = True
+  while changed:
+    changed = False
+    for node in ast.walk(loop):
+      if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+        continue
+      value = node.value
+      if value is None:
+        continue
+      targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+      target_paths = [path for target in targets for path in _target_paths_for_assignment(target)]
+      if not target_paths:
+        continue
+      if not _expr_depends_on_stream(value, stream_paths, loop_targets):
+        continue
+      if _reference_paths(value) & set(target_paths):
+        # `collected = collected + [hidden_states]` is an accumulation, not an alias.
+        continue
+      if _is_container_literal(value):
+        continue
+      for path in target_paths:
+        if path not in stream_paths:
+          stream_paths.add(path)
+          changed = True
+        if path not in evolving_targets:
+          evolving_targets.add(path)
+          changed = True
+  return stream_paths, evolving_targets
+
+
+def _target_paths_for_assignment(target: ast.AST) -> List[str]:
+  """Dotted paths of the plain Name/Attribute leaves of an assignment target.
+
+  :param target: Assignment target node.
+  :returns: Paths for simple targets; empty for tuple-unpacked subscript targets.
+  """
+
+  paths: List[str] = []
+  for leaf in _assignment_targets(target):
+    if isinstance(leaf, (ast.Name, ast.Attribute)):
+      path = _attribute_path(leaf)
+      if path:
+        paths.append(path)
+  return paths
+
+
+def _statement_expressions(statement: ast.stmt) -> List[ast.AST]:
+  """Expressions directly owned by a statement, excluding nested statement bodies.
+
+  :param statement: Statement to inspect.
+  :returns: Direct expression children.
+  """
+
+  if isinstance(statement, ast.Expr):
+    return [statement.value]
+  if isinstance(statement, ast.Assign):
+    return [statement.value]
+  if isinstance(statement, ast.AnnAssign):
+    return [statement.value] if statement.value is not None else []
+  if isinstance(statement, ast.AugAssign):
+    return [statement.value]
+  if isinstance(statement, ast.Return):
+    return [statement.value] if statement.value is not None else []
+  if isinstance(statement, (ast.If, ast.While)):
+    return [statement.test]
+  if isinstance(statement, ast.For):
+    return [statement.iter]
+  if isinstance(statement, ast.With):
+    return [item.context_expr for item in statement.items]
+  if isinstance(statement, ast.Assert):
+    return [statement.test]
+  return []
+
+
+def _nested_statement_blocks(statement: ast.stmt) -> List[List[ast.stmt]]:
+  """Nested statement lists under a compound statement.
+
+  :param statement: Statement to inspect.
+  :returns: Child statement blocks.
+  """
+
+  if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+    return []
+  blocks: List[List[ast.stmt]] = []
+  for field in ("body", "orelse", "finalbody"):
+    block = getattr(statement, field, None)
+    if isinstance(block, list) and block and isinstance(block[0], ast.stmt):
+      blocks.append(block)
+  if isinstance(statement, ast.Try):
+    for handler in statement.handlers:
+      blocks.append(handler.body)
+  return blocks
+
+
+def _stream_accumulation_paths(loop: ast.For, stream_paths: Set[str], evolving_targets: Set[str],
+                               loop_targets: Set[str]) -> Dict[str, Tuple[int, str]]:
+  """Paths the loop body accumulates from evolving stream data and state.
+
+  Only mutations whose written value depends on an evolving stream or block call can differ on a
+  cache hit; loop-local counters, index-keyed argument dicts and in-place stream writes are either
+  recomputed every layer or caught by the transport guard. Container mutation shapes include
+  `values.append(x)`, `values[i] = x`, `values += [x]` and the rebinding form
+  `values = values + [x]`. Guarded and nested statements are included because v2 runs the loop
+  body for every block.
 
   :param loop: The `for` loop to scan.
-  :returns: Mapping of mutated path to `(lineno, source)`.
+  :param stream_paths: Paths carrying the evolving hidden/encoder streams.
+  :param evolving_targets: Paths that are stream targets rather than accumulators.
+  :param loop_targets: Names bound by the loop header.
+  :returns: Mapping of accumulated path to `(lineno, source)`.
   """
 
   mutated: Dict[str, Tuple[int, str]] = {}
-  for statement in loop.body:
-    source = ast.unparse(statement)
-    if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
-      func_node = statement.value.func
-      if isinstance(func_node, ast.Attribute) and func_node.attr in _MUTATING_METHODS:
-        # `self.buf.append(x)` accumulates on the instance just as `buf.append(x)` does, and both
-        # are read back by the same path later, so the dotted path is the key.
-        path = _attribute_path(func_node.value)
-        if path:
-          mutated.setdefault(path, (statement.lineno, source))
-      continue
-    if isinstance(statement, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-      targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-      for target in targets:
-        # `values[i] = x` mutates a container, and `values += [x]` rebinds the same name to a
-        # per-layer value; both leave the name holding per-layer state afterwards.
-        if isinstance(target, ast.Subscript):
-          path = _attribute_path(target.value)
-          if path:
-            mutated.setdefault(path, (statement.lineno, source))
-        elif isinstance(target, ast.Name) and isinstance(statement, ast.AugAssign):
-          mutated.setdefault(target.id, (statement.lineno, source))
-    elif isinstance(statement, (ast.If, ast.With, ast.Try, ast.While, ast.For)):
-      # A guarded accumulation runs per layer under v2, so the branches of the body are read too.
-      for path, entry in _mutated_paths_in_statement(statement).items():
-        mutated.setdefault(path, entry)
-  return mutated
 
+  def record(path: Optional[str], node: ast.AST, source: str) -> None:
+    if path and path not in evolving_targets:
+      mutated.setdefault(path, (node.lineno, source))
 
-def _mutated_paths_in_statement(statement: ast.AST) -> Dict[str, Tuple[int, str]]:
-  """Paths a single nested statement mutates, without treating its own branches as the loop body.
+  def visit(statements: List[ast.stmt]) -> None:
+    for statement in statements:
+      source = ast.unparse(statement)
+      if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+        value = statement.value
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        if _expr_depends_on_stream(value, stream_paths, loop_targets):
+          for target in targets:
+            for leaf in _assignment_targets(target):
+              if isinstance(leaf, ast.Subscript):
+                base = _attribute_path(leaf.value)
+                record(base, leaf, source)
+              else:
+                path = _attribute_path(leaf)
+                if path is None or path in evolving_targets:
+                  continue
+                if isinstance(statement, ast.AugAssign) or (path in _reference_paths(value)):
+                  record(path, leaf, source)
+      for expression in _statement_expressions(statement):
+        for node in ast.walk(expression):
+          if (not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute)
+              or node.func.attr not in _MUTATING_METHODS):
+            continue
+          path = _attribute_path(node.func.value)
+          if path is None or path in evolving_targets:
+            continue
+          arguments = list(node.args) + [keyword.value for keyword in node.keywords]
+          if any(
+              _expr_depends_on_stream(argument, stream_paths, loop_targets)
+              for argument in arguments):
+            record(path, node, source)
+      for child in _nested_statement_blocks(statement):
+        visit(child)
 
-  :param statement: Statement nested inside the loop body.
-  :returns: Mapping of mutated path to `(lineno, source)`.
-  """
-
-  source = ast.unparse(statement)
-  mutated: Dict[str, Tuple[int, str]] = {}
-  for node in ast.walk(statement):
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-      if node.func.attr in _MUTATING_METHODS:
-        path = _attribute_path(node.func.value)
-        if path:
-          mutated.setdefault(path, (node.lineno, source))
-    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
-      path = _attribute_path(node.value)
-      if path:
-        mutated.setdefault(path, (node.lineno, source))
+  visit(loop.body)
   return mutated
 
 
@@ -688,7 +886,10 @@ def _check_v2_loop_body_accumulation(transformer: torch.nn.Module, stack_name: s
               and _uses_loop_target(node)):
         continue
       consumed = _names_read_after_loop(node)
-      for name, (lineno, code) in sorted(_mutated_container_names(node).items()):
+      loop_targets = _loop_target_names(node)
+      stream_paths, evolving_targets = _loop_stream_state(node, loop_targets)
+      accumulated = _stream_accumulation_paths(node, stream_paths, evolving_targets, loop_targets)
+      for name, (lineno, code) in sorted(accumulated.items()):
         if name in consumed and (lineno, name) not in seen:
           seen.add((lineno, name))
           details.append(f"line {lineno} `{code}` fills '{name}' per layer, and '{name}' is read "
@@ -1469,6 +1670,11 @@ class AutoBlockAdapter(BlockAdapter):
   cache_mode: Optional[str] = None
 
   def __post_init__(self):
+    if not hasattr(self, "_requested_parallel_axes"):
+      # Keep the axes of the `enable_cache` call this adapter was built in: a deferred probe runs
+      # on the first inference, after the contextvar has been reset, and still has to resolve the
+      # same registered contract/surface an eager probe would.
+      self._requested_parallel_axes = requested_parallel_axes()
     if self.skip_post_init:
       return
 
@@ -1679,6 +1885,50 @@ class AutoBlockAdapter(BlockAdapter):
     if normalize_cache_mode(self.cache_mode) == "v2":
       self._inherit_registry_contract(transformers)
 
+  def _prepare_deferred_v2_normalization(self, transformers: List[torch.nn.Module]) -> None:
+    """Apply the registered v2 normalization recipe before parallelism plans the transformer.
+
+    A deferred probe runs on the first inference, after `enable_cache` has already applied
+    parallelism. A model whose CP planner expects its surface to be normalized (Qwen-Image 2.1)
+    would otherwise see no `NormalizationRecord` and fall back to a legacy v1 PatchFunctor, landing
+    on a different surface than an eager probe. Applying the registered recipe here keeps both
+    entry points on the same surface; the probe still validates the contract before adopting it.
+
+    :param transformers: Denoisers that are about to be parallelized.
+    """
+
+    if normalize_cache_mode(self.cache_mode) != "v2":
+      return
+    if getattr(self, "_deferred_transformer", None) is None:
+      return
+    contract = self.v2_contract
+    recipe = self.v2_normalization
+    if recipe is None and contract == _DEFAULT_V2_CONTRACT:
+      axes = getattr(self, "_requested_parallel_axes", None)
+      try:
+        if axes is not None and requested_parallel_axes() is None:
+          with publish_requested_parallel_axes(axes):
+            registered = self._resolve_registered_adapter(transformers)
+        else:
+          registered = self._resolve_registered_adapter(transformers)
+      except Exception as exc:
+        logger.warning(f"auto=True could not read the registered adapter's v2 contract for "
+                       f"{self.pipe.__class__.__name__} ({type(exc).__name__}: {exc}); keeping the "
+                       "contract the probe inferred.")
+        registered = None
+      if registered is not None:
+        registered_contract = getattr(registered, "v2_contract", None)
+        if registered_contract is not None:
+          contract = registered_contract
+        recipe = getattr(registered, "v2_normalization", None)
+    if recipe is None:
+      return
+    from ...normalization.pipeline import apply_v2_normalization_recipe
+
+    for transformer in transformers:
+      if isinstance(transformer, torch.nn.Module):
+        apply_v2_normalization_recipe(transformer, contract, recipe)
+
   def _inherit_registry_contract(self, transformers: List[torch.nn.Module]) -> None:
     """Adopt the registered `v2_contract` / `v2_normalization` when they match what the probe saw.
 
@@ -1704,9 +1954,14 @@ class AutoBlockAdapter(BlockAdapter):
                   f"{self.__class__.__name__} and does not read the registered one.")
       return
 
+    axes = getattr(self, "_requested_parallel_axes", None)
     try:
-      registered = self._resolve_registered_adapter(transformers)
-    except (AssertionError, AttributeError, TypeError) as exc:
+      if axes is not None and requested_parallel_axes() is None:
+        with publish_requested_parallel_axes(axes):
+          registered = self._resolve_registered_adapter(transformers)
+      else:
+        registered = self._resolve_registered_adapter(transformers)
+    except Exception as exc:
       # A factory may assert on a pipeline shape the probe did not expect. That is not a contract
       # conflict, so the default contract stays -- but say so rather than dropping it silently.
       logger.warning(f"auto=True could not read the registered adapter's v2 contract for "
@@ -1734,16 +1989,32 @@ class AutoBlockAdapter(BlockAdapter):
       declared_encoder = contract.encoder_name
 
     conflicts = []
-    for transformer, stacks in zip(transformers,
-                                   self.blocks if len(transformers) > 1 else [self.blocks]):
+    all_patterns = self.forward_pattern
+    for index, (transformer, stacks) in enumerate(
+        zip(transformers, self.blocks if len(transformers) > 1 else [self.blocks])):
+      patterns = all_patterns if len(transformers) == 1 else all_patterns[index]
+      if not isinstance(patterns, (list, tuple)):
+        patterns = (patterns, )
       observed = set()
       for blocks in stacks:
         observed |= _block_input_names(blocks[0])
+      if not observed:
+        # A block whose signature can not be read is not evidence of a conflict.
+        continue
       if declared_hidden not in observed:
         conflicts.append(f"{transformer.__class__.__name__}: hidden_name="
                          f"'{declared_hidden}' is not a block input (observed: "
                          f"{sorted(observed)})")
-      if declared_encoder is not None and declared_encoder not in observed:
+      # A hidden-only loop never reads `encoder_name` (`BlockContract.bind` ignores it when the
+      # observed pattern is `Forward_H_only`), so the default contract's encoder name must not be
+      # treated as a conflict for e.g. Qwen-Image 2.1, whose blocks take only `hidden_states`.
+      hidden_only = bool(patterns) and all(
+        getattr(pattern, "Forward_H_only", False) for pattern in patterns)
+      if declared_encoder is None:
+        if not hidden_only:
+          conflicts.append(f"{transformer.__class__.__name__}: encoder_name=None contradicts the "
+                           f"observed two-stream loop (observed: {sorted(observed)})")
+      elif declared_encoder not in observed and not hidden_only:
         conflicts.append(f"{transformer.__class__.__name__}: encoder_name="
                          f"'{declared_encoder}' is not a block input (observed: "
                          f"{sorted(observed)})")

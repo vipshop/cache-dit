@@ -1281,16 +1281,17 @@ def test_echo_reuses_the_ltx2_functor_and_hits():
 
 @pytest.mark.parametrize("family_name", ["qwen_image21", "wan_animate2"])
 def test_v2_wraps_a_transformer_a_real_patch_functor_rewrote(family_name):
-  """V2 now wraps whatever block callable a planner or a legacy functor left in place.
+  """V2 wraps whatever block callable a parallel planner's PatchFunctor left in place.
 
-  The `_is_patched` guard used to refuse any transformer a PatchFunctor rewrote. That refusal is
-  gone, so this runs a real functor over the model rather than setting the flag by hand: the
-  install has to succeed and the stack has to cache on the rewritten forward.
+  The planner marks the transformer parallelized when it applies its model's legacy functor, so
+  this runs a real functor over the model and sets the marker a planner would set: the install has
+  to succeed and the stack has to cache on the rewritten forward.
   """
 
   family = _FAMILIES[family_name]
   transformer = _build(family)
   family.functor().apply(transformer)
+  transformer._is_parallelized = True
   assert getattr(transformer, "_is_patched", False), "the functor did not mark the transformer"
 
   adapter = BlockAdapterRegister.get_adapter(family.pipeline(transformer))

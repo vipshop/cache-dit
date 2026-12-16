@@ -12,6 +12,7 @@ process-level switch. The requested axes are published here instead, so `--paral
 """
 
 import contextvars
+from contextlib import contextmanager
 from typing import FrozenSet, Optional
 
 _requested_parallel_axes: contextvars.ContextVar[Optional[FrozenSet[str]]] = contextvars.ContextVar(
@@ -44,6 +45,21 @@ def reset_requested_parallel_axes(token) -> None:
   """
 
   _requested_parallel_axes.reset(token)
+
+
+@contextmanager
+def publish_requested_parallel_axes(axes):
+  """Publish axes for the duration of a scope that resolves a registered adapter.
+
+  :param axes: Axis names, or None to clear.
+  :returns: A context manager restoring the previous publication on exit.
+  """
+
+  token = set_requested_parallel_axes(axes)
+  try:
+    yield
+  finally:
+    reset_requested_parallel_axes(token)
 
 
 def axes_of(parallelism_config) -> FrozenSet[str]:

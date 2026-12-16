@@ -373,3 +373,96 @@ def test_qwen21_disable_then_enable_keeps_the_normalized_surface():
     assert stats["cached_steps"] > 0
   finally:
     cache_dit.disable_cache(pipe)
+
+
+def test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surface(monkeypatch):
+  """A deferred auto probe must see the same normalized surface an eager probe selects.
+
+  `enable_cache(..., auto=True, parallelism_config=...)` defers the probe to the first inference,
+  which runs after parallelism. The registered normalization recipe has to be applied before the
+  parallel planner runs, otherwise Qwen-Image 2.1's CP planner falls back to the legacy
+  PatchFunctor and the model lands on the stock surface.
+  """
+
+  from diffusers import DiffusionPipeline
+
+  from cache_dit.caching import cache_interface
+  from cache_dit.distributed import ParallelismConfig
+
+  class QwenImage21TinyDeferredPipeline(DiffusionPipeline):
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self,
+                 hidden_states,
+                 encoder_hidden_states,
+                 timestep,
+                 img_shapes,
+                 img_mask,
+                 steps=3,
+                 true_cfg_scale=1.0):
+      output = None
+      for _ in range(steps):
+        output = self.transformer(
+          hidden_states=hidden_states,
+          encoder_hidden_states=encoder_hidden_states,
+          timestep=timestep,
+          img_shapes=img_shapes,
+          img_mask=img_mask,
+          kv_cache=None,
+          kv_cache_mode=None,
+          return_dict=False,
+        )[0]
+      return output
+
+  transformer = _tiny_transformer()
+  pipe = QwenImage21TinyDeferredPipeline(transformer)
+  seen = []
+
+  def _fake_enable_parallelism(transformers, parallelism_config, extra):
+    for candidate in transformers:
+      record = getattr(candidate, "_cache_dit_normalization", None)
+      seen.append(
+        (None if record is None else record.surface_id,
+         () if record is None else record.applied_passes, getattr(candidate, "_is_patched", False)))
+      candidate._is_parallelized = True
+      candidate._parallelism_config = parallelism_config
+    return transformers
+
+  monkeypatch.setattr(cache_interface, "_enable_parallelism", _fake_enable_parallelism)
+  config = DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+    enable_separate_cfg=False,
+    num_inference_steps=3,
+  )
+  cache_dit.enable_cache(pipe,
+                         cache_config=config,
+                         auto=True,
+                         probe_fake=False,
+                         parallelism_config=ParallelismConfig(tp_size=2))
+  try:
+    assert seen == [("qwen_image21.cp", (_CACHE_PASS, ), False)]
+    inputs = _inputs()
+    output = pipe(
+      hidden_states=inputs["hidden_states"],
+      encoder_hidden_states=inputs["encoder_hidden_states"],
+      timestep=torch.tensor([1.0]),
+      img_shapes=inputs["img_shapes"],
+      img_mask=inputs["img_mask"],
+      steps=3,
+    )
+    assert torch.isfinite(output).all()
+    assert transformer._cache_dit_normalization.surface_id == "qwen_image21.cp"
+    assert transformer._cache_dit_instrumentation.surface_id == "qwen_image21.cp"
+    assert not getattr(transformer, "_is_patched", False)
+    stats = transformer._cache_dit_v2_installer.coordinators[0].stats()
+    assert stats["cached_steps"] > 0
+  finally:
+    cache_dit.disable_cache(pipe)

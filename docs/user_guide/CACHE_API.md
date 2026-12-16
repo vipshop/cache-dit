@@ -35,7 +35,9 @@ or the alias `"stacks"`); `"block"` is an alias for `"v2"`. V1 still applies its
 passes through the `caching.v1.lowering` compatibility layer to fit the collapsed stack wrapper.
 V2 never applies a v1 lowering pass and never silently falls back to v1: it wraps each
 physical block while preserving the stock `transformer.forward`, block-loop order, per-layer KV
-lookup, conditional branches and module/state-dict layout. A v1 normalization pass can rewrite the model irreversibly: `disable_cache` alone cannot restore the
+lookup, conditional branches and module/state-dict layout. A parallel planner may still install a
+model's legacy PatchFunctor itself (for example Wan-Animate-2 CP); v2 accepts that planner rewrite
+because it wraps the block callables left in place. A v1 normalization pass can rewrite the model irreversibly: `disable_cache` alone cannot restore the
 pre-pass forward, so create a fresh model if you need the original surface back.
 
 ```python
@@ -66,7 +68,8 @@ Functional coverage does not imply a cache hit on every pass. A loop update outs
 must not be applied a different number of times after blocks are skipped. V2 therefore computes
 control/KV-writing/STG passes in full and reports them through `forced_compute_passes`: one count
 per whole transformer pass (not per block) that the contract gate forces to full computation,
-including forced denoising and auxiliary passes. The counter is cumulative across repeated runs
+including forced denoising and auxiliary passes (`auxiliary_inputs`, auxiliary KV modes, and
+auxiliary-geometry changes). The counter is cumulative across repeated runs
 until the context is reset, and zero `cached_steps` on those passes is intentional, not a cache
 miss or an acceleration claim. For example, a Qwen-Image 2.1 run contributes two forced passes per
 run for the `extract` KV pass and the first `cached` pass that refreshes residual history.
@@ -143,11 +146,16 @@ is probed in full, one cache context per denoiser; see the limits below.
 `auto=True` bypasses the adapter registry, so the registered `v2_contract` /
 `v2_normalization` would be lost. Once the probe has described the loop, `AutoBlockAdapter` reads
 the registered adapter's contract back and adopts it -- but only when its stream names match the
-block inputs the probe observed. A registered `hidden_name="x"` or `encoder_name=None` describes a
-different loop than the one just probed, so adopting it would bind the wrong stream: that case
-raises instead. A contract passed to the constructor, or carried by `BlockAdapter(auto=True)`, is
-never overwritten. The registered `patch_functor` is not carried over: v2 never applies it, and v1
-would install a functor picked by class-name prefix onto a model the probe already described.
+block inputs the probe observed. A registered `hidden_name="x"`, a registered `encoder_name` that
+names an input the probe did not observe, or `encoder_name=None` on a loop the probe saw as
+two-stream describes a different loop than the one just probed, so adopting it would bind the wrong
+stream: that case raises instead. A hidden-only loop pattern (`Forward_H_only`, such as
+Qwen-Image 2.1's blocks) never reads `encoder_name`, so the default contract's encoder name is not
+treated as a conflict there, and an explicit `encoder_name=None` is adopted as-is. A contract passed
+to the constructor, or carried by `BlockAdapter(auto=True)`, is never overwritten unless it is
+exactly the default `V2Contract()`.
+The registered `patch_functor` is not carried over: v2 never applies it, and v1 would install a
+functor picked by class-name prefix onto a model the probe already described.
 
 A deferred probe learns the mode from `enable_cache`'s `cache_config.mode`; an eager probe
 (`probe_now=True`, `probe_inputs=`, `probe_fn=`) that targets v2 has to pass `cache_mode="v2"`

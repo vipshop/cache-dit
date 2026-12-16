@@ -332,11 +332,11 @@ class CachedAdapter:
         return block_adapter
 
       if mode == "v2":
-        from ...normalization import ModelNormalizer, NormalizationContext
         from ...normalization.guards import (
           resolve_normalized_contract,
           validate_surface_compatibility,
         )
+        from ...normalization.pipeline import apply_v2_normalization_recipe
 
         recipe = block_adapter.v2_normalization
         normalized = resolve_normalized_contract(block_adapter.v2_contract)
@@ -350,22 +350,10 @@ class CachedAdapter:
               f"recipe='{recipe.surface.surface_id}', contract="
               f"'{normalized.surface_id if normalized is not None else 'stock'}'.")
           validate_surface_compatibility(block_adapter.v2_contract)
-          normalizer = ModelNormalizer()
           for transformer in BlockAdapter.flatten(block_adapter.transformer):
             if not isinstance(transformer, torch.nn.Module):
               continue
-            context = NormalizationContext(
-              mode="v2-normalized",
-              surface_id=recipe.surface.surface_id,
-              reason="cache-v2 normalized surface",
-              metadata={},
-            )
-            normalizer.normalize(
-              transformer,
-              recipe.passes,
-              surface_id=recipe.surface.surface_id,
-              context=context,
-            )
+            apply_v2_normalization_recipe(transformer, block_adapter.v2_contract, recipe)
 
       # 1. Apply cache on pipeline: wrap cache context, must
       # call create_context before mock_blocks.

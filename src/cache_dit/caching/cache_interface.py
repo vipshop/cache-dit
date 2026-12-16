@@ -294,7 +294,7 @@ def _published_parallel_axes(parallelism_config):
 
 
 def _publishes_parallel_axes(fn):
-  """Publish the axes this call asks for while a registered adapter decides its v2 contract.
+  """Wrap `fn` so the requested axes are published while it runs.
 
   Both `enable_cache` and the Ray worker reach `_enable_cache_impl`, and a registered adapter reads
   the requested axes when it is built. Publishing here covers both entry points.
@@ -581,7 +581,8 @@ def _enable_cache_impl(
         # re-read once the probe has described the loop, so those are not part of the warning.
         logger.warning(f"auto=True bypasses the registered BlockAdapter for "
                        f"{pipe_or_adapter.__class__.__name__}: its patch functor, dummy blocks and "
-                       "block selection are not applied. Drop auto=True to use it.")
+                       "block selection are not applied (a parallel planner may still install the "
+                       "model's legacy functor). Drop auto=True to use it.")
       if isinstance(pipe_or_adapter, BlockAdapter):
         # A caller that builds the adapter itself inspects it as soon as `enable_cache` returns
         # (xDiT reads `transformer._context_manager` right away), so the hooks have to be in place
@@ -612,6 +613,20 @@ def _enable_cache_impl(
           logger.warning("auto=True probes on the first inference, i.e. after parallelism and "
                          "quantization have been applied. If the probe fails, set the block "
                          "adapter manually.")
+
+    from .block_adapters.auto_block_adapters import AutoBlockAdapter
+    from .parallel_request import requested_parallel_axes
+
+    if isinstance(pipe_or_adapter, AutoBlockAdapter):
+      axes = requested_parallel_axes()
+      if getattr(pipe_or_adapter, "_requested_parallel_axes", None) != axes:
+        pipe_or_adapter._requested_parallel_axes = axes
+        if (getattr(pipe_or_adapter, "_deferred_transformer", None) is None
+            and getattr(pipe_or_adapter, "blocks", None) is not None
+            and normalize_cache_mode(cache_config.mode) == "v2"):
+          # An adapter probed before `enable_cache` did not see these axes; re-read the registered
+          # contract now that they are known, before cache assembly applies a normalization recipe.
+          pipe_or_adapter._inherit_registry_contract(pipe_or_adapter._resolve_transformers())
 
     if isinstance(
         pipe_or_adapter,
@@ -728,6 +743,14 @@ def _enable_cache_impl(
     extra_parallel_modules = parallelism_config.extra_parallel_modules
     if extra_parallel_modules is not None and pipe is not None:
       extra_parallel_modules = parse_extra_modules(pipe, extra_parallel_modules)
+
+    from .block_adapters.auto_block_adapters import AutoBlockAdapter
+
+    if (isinstance(pipe_or_adapter, AutoBlockAdapter)
+        and getattr(pipe_or_adapter, "_deferred_transformer", None) is not None):
+      # The deferred probe runs after parallelism; normalize before the planner inspects the model
+      # so a normalized surface is selected instead of falling back to a legacy PatchFunctor.
+      pipe_or_adapter._prepare_deferred_v2_normalization(transformers)
 
     transformers = _enable_parallelism(transformers, parallelism_config, extra_parallel_modules)
 

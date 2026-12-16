@@ -179,3 +179,42 @@ class ModelNormalizer:
       f"surface='{surface_id}', passes={[str(ref.name) + '@' + str(ref.version) for ref in ordered_passes]}."
     )
     return record
+
+
+def apply_v2_normalization_recipe(transformer, contract, recipe):
+  """Apply a `v2_normalization` recipe to one transformer after contract checks.
+
+  The contract/recipe checks are shared by cache assembly and by the deferred auto path, which has
+  to normalize the transformer before a parallel planner inspects it.
+
+  :param transformer: Transformer module to normalize in place.
+  :param contract: `V2Contract` whose normalized surface the recipe must match.
+  :param recipe: `NormalizationRecipe`, or None when no normalization is declared.
+  :returns: The resulting `NormalizationRecord`, or None when no recipe is present.
+  """
+
+  from .guards import resolve_normalized_contract, validate_surface_compatibility
+
+  normalized = resolve_normalized_contract(contract)
+  if normalized is not None and recipe is None:
+    raise ValueError(
+      f"normalized v2 contract '{normalized.surface_id}' requires a v2_normalization recipe.")
+  if recipe is None:
+    return None
+  if normalized is None or recipe.surface != normalized:
+    raise ValueError("v2_normalization recipe must match v2_contract.normalized_surface exactly; "
+                     f"recipe='{recipe.surface.surface_id}', contract="
+                     f"'{normalized.surface_id if normalized is not None else 'stock'}'.")
+  validate_surface_compatibility(contract)
+  context = NormalizationContext(
+    mode="v2-normalized",
+    surface_id=recipe.surface.surface_id,
+    reason="cache-v2 normalized surface",
+    metadata={},
+  )
+  return ModelNormalizer().normalize(
+    transformer,
+    recipe.passes,
+    surface_id=recipe.surface.surface_id,
+    context=context,
+  )

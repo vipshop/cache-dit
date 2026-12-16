@@ -1211,11 +1211,11 @@ def test_delegating_cached_adapter_subclass_can_install_v2():
   cache_dit.disable_cache(adapter)
 
 
-def test_pending_v2_install_accepts_a_patched_transformer():
-  """A functor that rewrote the module is not a reason to refuse: v2 wraps the callable it finds.
+def test_pending_v2_install_accepts_a_transformer_patched_by_a_parallel_planner():
+  """A parallel planner's PatchFunctor rewrite is expected; v2 wraps the callables it finds.
 
-  The functor rewrites `block.forward` / `transformer.forward` but leaves the block I/O contract
-  v2 reads, so the per-block dispatch runs on top of it.
+  The planner marks the transformer parallelized, so the install-time refusal distinguishes this
+  rewrite from a plain v1 lowering pass.
   """
 
   transformer = _ToyTransformer(ForwardPattern.Pattern_3)
@@ -1224,6 +1224,7 @@ def test_pending_v2_install_accepts_a_patched_transformer():
   installer = transformer._cache_dit_v2_installer
   assert installer.installed is False
 
+  transformer._is_parallelized = True
   transformer._is_patched = True
   transformer(**_inputs(ForwardPattern.Pattern_3))
   transformer(**_inputs(ForwardPattern.Pattern_3))
@@ -1231,6 +1232,33 @@ def test_pending_v2_install_accepts_a_patched_transformer():
   assert installer.installed is True
   assert _cached_steps(transformer) == [1]
   cache_dit.disable_cache(adapter)
+
+
+def test_pending_v2_install_rejects_an_unparallelized_patched_transformer_without_leftovers():
+  """A v1 lowering pass without a parallel plan must not leave dispatchers behind."""
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  original_forward = transformer.forward
+  original_block_forwards = [block.forward for block in transformer.transformer_blocks]
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  installer = transformer._cache_dit_v2_installer
+  assert installer.installed is False
+  assert installer.records == []
+
+  transformer._is_patched = True
+  with pytest.raises(ValueError, match="PatchFunctor"):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  assert installer.records == []
+  assert installer.released
+  assert not hasattr(transformer, "_cache_dit_v2_installer")
+  assert not hasattr(transformer, "_cache_dit_v2_installed")
+  assert not hasattr(transformer, "_is_cached")
+  assert not hasattr(transformer, "_context_manager")
+  assert transformer.forward == original_forward
+  assert [block.forward for block in transformer.transformer_blocks] == original_block_forwards
+  assert [block.compute_calls for block in transformer.transformer_blocks] == [0, 0, 0, 0]
 
 
 def test_v2_accepts_a_parallelized_transformer():

@@ -106,6 +106,28 @@ def _reject_fullgraph_compilation(transformer: torch.nn.Module, owner: Any = Non
     "mode=v1.")
 
 
+def _reject_unexpected_v1_patch(transformer: torch.nn.Module, *, after_assembly: bool) -> None:
+  """Refuse a transformer rewritten by a v1 lowering pass outside a parallel plan.
+
+  Parallel planners apply their model's legacy PatchFunctor themselves and mark the transformer
+  parallelized, so those rewrites are expected under v2. A transformer a v1 lowering pass rewrote
+  without parallelism was shaped for the collapsed stack wrapper and must not silently enter v2.
+
+  :param transformer: Transformer the cache is about to instrument or install on.
+  :param after_assembly: Whether this runs at install time rather than at cache assembly.
+  :raises ValueError: When the transformer carries an unexpected v1 rewrite marker.
+  """
+
+  if not getattr(transformer, "_is_patched", False):
+    return
+  if (getattr(transformer, "_is_parallelized", False)
+      or getattr(transformer, "_parallelism_config", None) is not None):
+    return
+  stage = "was applied after cache assembly" if after_assembly else "has already rewritten this module"
+  raise ValueError(f"cache v2 requires the stock transformer contract; a PatchFunctor {stage}. "
+                   "Use a fresh model or mode=v1.")
+
+
 class BlockDispatchInstaller:
   """Own all block wrappers and pass hooks for one transformer (cache v2 instrumentation)."""
 
@@ -122,6 +144,7 @@ class BlockDispatchInstaller:
     self._positional_names: list[str] = []
 
     transformer = self.transformer
+    _reject_unexpected_v1_patch(transformer, after_assembly=False)
     _reject_fullgraph_compilation(transformer, block_adapter.pipe)
     validate_surface_compatibility(block_adapter.v2_contract)
     validate_normalization_record(transformer, block_adapter.v2_contract)
@@ -205,6 +228,8 @@ class BlockDispatchInstaller:
     if self.released:
       raise RuntimeError("A released cache v2 installer cannot be installed again.")
     try:
+      _reject_unexpected_v1_patch(self.transformer, after_assembly=True)
+      _reject_fullgraph_compilation(self.transformer, self.block_adapter.pipe)
       validate_surface_compatibility(self.block_adapter.v2_contract)
       validate_normalization_record(self.transformer, self.block_adapter.v2_contract)
       self._capture_forward_signature()

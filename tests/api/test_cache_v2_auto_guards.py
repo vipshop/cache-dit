@@ -785,3 +785,305 @@ def test_enable_cache_publishes_parallel_axes_to_a_registered_adapter_factory():
   from cache_dit.caching.parallel_request import requested_parallel_axes
 
   assert requested_parallel_axes() is None, "the axes leaked past enable_cache"
+
+
+def test_v2_auto_accepts_a_default_registered_contract_on_a_hidden_only_stack():
+  """A hidden-only loop never reads `encoder_name`, so the default contract must not conflict.
+
+  Qwen-Image 2.1's blocks take only `hidden_states` (encoder tokens are merged before the block
+  loop), while its registered adapter keeps the default `V2Contract(encoder_name=...)`.
+  """
+
+  import cache_dit
+
+  transformer = _UnusedAccumulationTransformer()
+
+  @BlockAdapterRegister.register("_GuardHiddenOnly")
+  def _factory(pipe, **kwargs):
+    return BlockAdapter(
+      transformer=pipe.transformer if hasattr(pipe, "transformer") else pipe,
+      blocks=transformer.transformer_blocks,
+      blocks_name="transformer_blocks",
+      forward_pattern=cache_dit.ForwardPattern.Pattern_3,
+      v2_contract=V2Contract(),
+      **kwargs,
+    )
+
+  class _GuardHiddenOnly(torch.nn.Module):
+
+    def __init__(self, inner):
+      super().__init__()
+      self.transformer_blocks = inner.transformer_blocks
+
+    def forward(self, hidden_states, return_dict=False):
+      for block in self.transformer_blocks:
+        hidden_states = block(hidden_states)
+      return hidden_states
+
+  adapter = AutoBlockAdapter(transformer=_GuardHiddenOnly(transformer),
+                             probe_inputs=_inputs(),
+                             probe_now=True,
+                             cache_mode="v2")
+  assert adapter.forward_pattern == [cache_dit.ForwardPattern.Pattern_3]
+  assert adapter.v2_contract == V2Contract()
+
+
+class _RebindAccumulationTransformer(torch.nn.Module):
+  """Rebinds a collection with a list-plus expression per layer and consumes it afterwards."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    collected = []
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      collected = collected + [hidden_states]
+    return hidden_states + sum(collected) / len(collected)
+
+
+class _StarredRebindAccumulationTransformer(torch.nn.Module):
+  """Rebinds a collection by unpacking its previous value into a fresh list."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    collected = []
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      collected = [*collected, hidden_states]
+    return hidden_states + sum(collected) / len(collected)
+
+
+class _AttributeRebindAccumulationTransformer(torch.nn.Module):
+  """Rebinds an instance attribute with a per-layer value and reads it after the loop."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+    self.collected = []
+
+  def forward(self, hidden_states, return_dict=False):
+    self.collected = []
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      self.collected = self.collected + [hidden_states]
+    return hidden_states + sum(self.collected) / len(self.collected)
+
+
+class _CounterLoopTransformer(torch.nn.Module):
+  """Increments a loop-local counter and reads it after the loop; the loop still runs per block."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block() for _ in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    block_id = 0
+    for block in self.transformer_blocks:
+      block_id += 1
+      hidden_states = block(hidden_states)
+    return hidden_states + block_id
+
+
+class _DictKeyBlock(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.linear = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states, temb=None, attn_kwargs=None):
+    return self.linear(hidden_states)
+
+
+class _DictKeyWriteTransformer(torch.nn.Module):
+  """Writes an index-derived value into an argument dict; not stream-dependent."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_DictKeyBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    attn_kwargs = {}
+    for index_block, block in enumerate(self.transformer_blocks):
+      attn_kwargs["kv_cache"] = index_block
+      hidden_states = block(hidden_states, attn_kwargs=attn_kwargs)
+    return hidden_states + attn_kwargs["kv_cache"]
+
+
+class _InPlaceWriteTransformer(torch.nn.Module):
+  """Writes into the evolving stream tensor in place; the transport guard owns this case."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block() for _ in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      hidden_states[:, :4] = hidden_states[:, :4] * 0.5
+    return hidden_states
+
+
+class _AugmentedStreamTransformer(torch.nn.Module):
+  """Adds a block result into the stream with `+=`; the stream itself is not a collection."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block() for _ in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    for block in self.transformer_blocks:
+      hidden_states += block(hidden_states)
+    return hidden_states
+
+
+@pytest.mark.parametrize("factory", [
+  _RebindAccumulationTransformer,
+  _StarredRebindAccumulationTransformer,
+  _AttributeRebindAccumulationTransformer,
+])
+def test_v2_auto_rejects_rebinding_accumulation_consumed_after_the_loop(factory):
+  """`collected = collected + [x]` and starred/attribute variants accumulate just like `append`."""
+
+  with pytest.raises(ValueError, match=r"cannot be cached in v2.*fills .*collected"):
+    AutoBlockAdapter(transformer=factory(), probe_inputs=_inputs(), probe_now=True, cache_mode="v2")
+
+
+@pytest.mark.parametrize("factory", [
+  _CounterLoopTransformer,
+  _DictKeyWriteTransformer,
+  _InPlaceWriteTransformer,
+  _AugmentedStreamTransformer,
+])
+def test_v2_auto_keeps_loop_local_values_and_stream_writes(factory):
+  """Counters, index-keyed dict writes and in-place stream edits are not collection accumulation."""
+
+  adapter = AutoBlockAdapter(transformer=factory(),
+                             probe_inputs=_inputs(),
+                             probe_now=True,
+                             cache_mode="v2")
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_v2_auto_rejects_an_encoderless_registry_contract_on_a_two_stream_loop():
+  """`encoder_name=None` on a loop the probe saw as two-stream would bind only the hidden stream."""
+
+  import cache_dit
+
+  transformer = _EncoderStreamTransformer()
+
+  @BlockAdapterRegister.register("_GuardEncoderless")
+  def _factory(pipe, **kwargs):
+    return BlockAdapter(
+      transformer=pipe.transformer if hasattr(pipe, "transformer") else pipe,
+      blocks=transformer.transformer_blocks,
+      blocks_name="transformer_blocks",
+      forward_pattern=cache_dit.ForwardPattern.Pattern_0,
+      v2_contract=V2Contract(hidden_name="hidden_states", encoder_name=None),
+      **kwargs,
+    )
+
+  class _GuardEncoderless(torch.nn.Module):
+
+    def __init__(self, inner):
+      super().__init__()
+      self.transformer_blocks = inner.transformer_blocks
+
+    def forward(self, hidden_states, encoder_hidden_states=None, return_dict=False):
+      encoder = encoder_hidden_states
+      for block in self.transformer_blocks:
+        hidden_states, encoder = block(hidden_states, encoder)
+      return hidden_states
+
+  with pytest.raises(ValueError,
+                     match=r"encoder_name=None contradicts the observed two-stream loop"):
+    AutoBlockAdapter(transformer=_GuardEncoderless(transformer),
+                     probe_inputs={
+                       "hidden_states": torch.randn(1, 8),
+                       "encoder_hidden_states": torch.randn(1, 8),
+                     },
+                     probe_now=True,
+                     cache_mode="v2")
+
+
+def test_deferred_auto_keeps_requested_axes_for_the_probe(monkeypatch):
+  """A deferred probe resolves the registered contract with the axes its `enable_cache` asked
+  for."""
+
+  import cache_dit
+  from cache_dit.caching import cache_interface
+  from cache_dit.distributed import ParallelismConfig
+  from diffusers import DiffusionPipeline
+
+  seen = []
+
+  class _AxisDeferredTransformer(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.transformer_blocks = torch.nn.ModuleList([_Block() for _ in range(4)])
+
+    def forward(self, hidden_states, return_dict=False):
+      for block in self.transformer_blocks:
+        hidden_states = block(hidden_states)
+      return hidden_states
+
+  @BlockAdapterRegister.register("_AxisDeferredPipe")
+  def _factory(pipe, **kwargs):
+    from cache_dit.caching.parallel_request import requested_parallel_axes
+
+    axes = requested_parallel_axes() or frozenset()
+    seen.append(axes)
+    contract = (V2Contract(
+      force_compute_inputs=frozenset({"marker"})) if "tp" in axes else V2Contract())
+    return BlockAdapter(
+      transformer=pipe.transformer,
+      blocks=pipe.transformer.transformer_blocks,
+      blocks_name="transformer_blocks",
+      forward_pattern=cache_dit.ForwardPattern.Pattern_3,
+      v2_contract=contract,
+      **kwargs,
+    )
+
+  class _AxisDeferredPipe(DiffusionPipeline):
+
+    def __init__(self):
+      self.transformer = _AxisDeferredTransformer()
+
+    def __call__(self, hidden_states, steps=3):
+      output = hidden_states
+      for _ in range(steps):
+        output = self.transformer(hidden_states=output)
+      return output
+
+  def _fake_enable(transformers, parallelism_config, extra):
+    for transformer in transformers:
+      transformer._is_parallelized = True
+      transformer._parallelism_config = parallelism_config
+    return transformers
+
+  monkeypatch.setattr(cache_interface, "_enable_parallelism", _fake_enable)
+  pipe = _AxisDeferredPipe()
+  config = cache_dit.DBCacheConfig(mode="v2",
+                                   Fn_compute_blocks=1,
+                                   Bn_compute_blocks=1,
+                                   residual_diff_threshold=1e9,
+                                   max_warmup_steps=1,
+                                   num_inference_steps=3,
+                                   enable_separate_cfg=False)
+  cache_dit.enable_cache(pipe,
+                         cache_config=config,
+                         auto=True,
+                         parallelism_config=ParallelismConfig(tp_size=2))
+  try:
+    output = pipe(hidden_states=torch.randn(1, 8), steps=3)
+    assert output.shape == (1, 8)
+    installer = pipe.transformer._cache_dit_v2_installer
+    assert installer.block_adapter.v2_contract.force_compute_inputs == frozenset({"marker"})
+    assert frozenset({"tp"}) in seen, f"the factory never saw the requested axes: {seen}"
+  finally:
+    cache_dit.disable_cache(pipe)
