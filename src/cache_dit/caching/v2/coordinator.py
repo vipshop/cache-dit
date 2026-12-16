@@ -178,9 +178,33 @@ class BlockCoordinator:
             f"{ref.name if ref is not None else '<missing>'}@"
             f"{ref.version if ref is not None else '-'} on surface '{surface.surface_id}'.")
       return
-    if self.contract.spec.reject_parallel and self._parallel_axes():
-      raise self._error("the model's custom parallel planner is not available in v2; use mode=v1.")
+    self._check_rejected_parallel_axes()
     self._warn_unverified_parallel_axes()
+
+  def _check_rejected_parallel_axes(self) -> None:
+    """Refuse the axes a `reject_parallel` contract names, if any are active.
+
+    A planner that rewrites the block contract is not the same as one that only shards submodules
+    inside a block. When the contract names axes, only those are refused, so a model can reject the
+    planner it does not implement and still run the one it does. A contract that names no axis keeps
+    the historical behaviour and refuses parallel use outright.
+
+    :raises RuntimeError: When an active axis is one the contract refuses.
+    """
+
+    spec = self.contract.spec
+    if not spec.reject_parallel:
+      return
+    axes = self._parallel_axes()
+    if not axes:
+      return
+    refused = spec.rejected_parallel_axes
+    blocked = axes if refused is None else (axes & set(refused))
+    if not blocked:
+      return
+    raise self._error(
+      f"the model's custom parallel planner is not available in v2 for {sorted(blocked)}; "
+      "use mode=v1.")
 
   def _warn_unverified_parallel_axes(self) -> None:
     """Say once that a stock surface is running parallel without a declared, verified contract.

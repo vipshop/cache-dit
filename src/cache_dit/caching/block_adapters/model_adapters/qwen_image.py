@@ -92,7 +92,14 @@ def qwenimage21_adapter(pipe, **kwargs) -> BlockAdapter:
       NormalizationRecipe(surface=normalized_surface, passes=(QWEN_IMAGE21_CACHE_PASS, )),
     )
   else:
-    kwargs.setdefault("v2_contract", V2Contract(reject_parallel=True))
+    # Stock-v2 refuses the CP planner, which installs its split/gather through a normalization pass
+    # the stock contract does not describe (use `CACHE_DIT_NORMALIZED_V2=1` for that surface). The
+    # TP planner only shards `attn.to_q/k/v`, `attn.to_out.0` and `img_mlp.*` inside a block and
+    # leaves the block contract alone, so v2's per-block dispatch can run on top of it.
+    kwargs.setdefault(
+      "v2_contract",
+      V2Contract(reject_parallel=True, rejected_parallel_axes=frozenset({"cp_ulysses", "cp_ring"})),
+    )
 
   if fused_pipeline:
     kwargs.setdefault(

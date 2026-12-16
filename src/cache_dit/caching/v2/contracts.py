@@ -37,6 +37,10 @@ class V2Contract:
   :param refresh_on_mode_transition: Refresh before a cacheable read following a forced pass.
   :param refresh_kv_modes: Read modes that trigger the transition refresh; defaults to ``inject``.
   :param reject_parallel: Whether the model has a custom parallel planner that v2 does not implement.
+  :param rejected_parallel_axes: Axes to refuse when `reject_parallel` is set. None refuses every
+      axis, which is the historical behaviour; naming axes refuses only those and leaves the rest
+      usable -- a planner that rewrites the block contract is not the same as one that only shards
+      the submodules inside it.
   :param normalized_surface: Optional normalized model surface contract consumed instead of stock fields.
   """
 
@@ -58,6 +62,7 @@ class V2Contract:
   refresh_on_mode_transition: bool = False
   refresh_kv_modes: Optional[frozenset[str]] = None
   reject_parallel: bool = False
+  rejected_parallel_axes: Optional[frozenset[str]] = None
   normalized_surface: NormalizedModelContract = dataclasses.field(
     default_factory=NormalizedModelContract)
 

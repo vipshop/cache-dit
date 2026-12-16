@@ -113,12 +113,39 @@ def check_v2_reject_parallel(
       contract = getattr(pipe_or_adapter, "v2_contract", None)
     if contract is None or not getattr(contract, "reject_parallel", False):
       continue
-    if not _transformer_is_parallel(transformer):
+    axes = _transformer_parallel_axes(transformer)
+    if not axes:
+      continue
+    refused = getattr(contract, "rejected_parallel_axes", None)
+    blocked = axes if refused is None else (axes & set(refused))
+    if not blocked:
       continue
     raise ValueError(
-      f"{transformer.__class__.__name__} declares a v2 contract that rejects parallel use, and it "
-      "was just parallelized: the model's custom parallel planner is not available in v2. Use "
-      "mode=v1, or drop the parallelism config.")
+      f"{transformer.__class__.__name__} declares a v2 contract that rejects parallel use for "
+      f"{sorted(blocked)}, and it was just parallelized that way: the model's custom parallel "
+      "planner is not available in v2. Use mode=v1, or drop the parallelism config.")
+
+
+def _transformer_parallel_axes(transformer: torch.nn.Module) -> set:
+  """Parallel axes active on a transformer, named the way the coordinator names them.
+
+  :param transformer: Transformer to inspect.
+  :returns: Axis names, empty when nothing parallel is configured.
+  """
+
+  axes = set()
+  cp_config = getattr(transformer, "_cp_config", None)
+  if cp_config is not None:
+    if int(getattr(cp_config, "ulysses_degree", 1) or 1) > 1:
+      axes.add("cp_ulysses")
+    if int(getattr(cp_config, "ring_degree", 1) or 1) > 1:
+      axes.add("cp_ring")
+  parallel_config = getattr(transformer, "_parallelism_config", None)
+  if int(getattr(parallel_config, "tp_size", 1) or 1) > 1:
+    axes.add("tp")
+  if not axes and _transformer_is_parallel(transformer):
+    axes.add("unknown")
+  return axes
 
 
 def _transformer_is_parallel(transformer: torch.nn.Module) -> bool:

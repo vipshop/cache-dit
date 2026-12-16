@@ -1320,6 +1320,63 @@ def test_v2_reject_parallel_contract_fails_on_a_cp_config_without_the_marker():
   cache_dit.disable_cache(adapter)
 
 
+def test_v2_reject_parallel_contract_can_name_the_axes_it_refuses():
+  """A contract that names axes refuses only those, so the other planner stays usable.
+
+  Qwen-Image 2.1 is the case: its CP planner installs its split/gather through a normalization pass
+  the stock contract does not describe, while its TP planner only shards submodules inside a block
+  and leaves the block contract alone.
+  """
+
+  from cache_dit.caching.v2.contracts import V2Contract
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer,
+                     ForwardPattern.Pattern_3,
+                     v2_contract=V2Contract(reject_parallel=True,
+                                            rejected_parallel_axes=frozenset({"cp_ulysses"})))
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+
+  class _TpOnlyConfig:
+
+    ulysses_degree = 1
+    ring_degree = 1
+    tp_size = 2
+
+  transformer._cp_config = _TpOnlyConfig()
+  transformer._parallelism_config = _TpOnlyConfig()
+
+  # TP is not one of the refused axes, so the stack installs and caches.
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_reject_parallel_contract_still_refuses_a_named_axis():
+  """Naming axes narrows the refusal; it does not drop it."""
+
+  from cache_dit.caching.v2.contracts import V2Contract
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer,
+                     ForwardPattern.Pattern_3,
+                     v2_contract=V2Contract(reject_parallel=True,
+                                            rejected_parallel_axes=frozenset({"cp_ulysses"})))
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+
+  class _UlyssesOnlyConfig:
+
+    ulysses_degree = 2
+    ring_degree = 1
+    tp_size = 1
+
+  transformer._cp_config = _UlyssesOnlyConfig()
+
+  with pytest.raises(RuntimeError, match=r"not available in v2 for \['cp_ulysses'\]"):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+
+
 def test_v2_reject_parallel_contract_is_read_from_the_installed_installer():
   """The refusal must not depend on the caller's variable still being an adapter.
 
