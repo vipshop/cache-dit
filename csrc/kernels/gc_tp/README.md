@@ -27,7 +27,7 @@
 - **拆分 AllReduce，用 Copy Engine + 硬件 MemOp 替代 SM-Push**：数据量充足时，实测 TP2、PCIe 5.0 ×16 下 NCCL `RING_LL` 有效带宽约 `36.0–38.9 GB/s`，FlashInfer PCIe AllReduce 上限仅 `~40 GB/s`，而硬件 Copy Engine DMA 可达 `~53.5 GB/s`。为此将 AllReduce 拆成“Copy Engine 跨卡搬运”与“独立本地归约 kernel 累加”两步，并由硬件 `cuStreamBatchMemOp_v2` 完成无自旋握手，让高带宽 DMA 与分段 GEMM 严丝合缝地咬合。
 - **双流并发用 Green Context 隔离资源，4 SM 归约即可不阻塞流水**：分段 GEMM 与本地归约走双流并发，通过 Green Context 做 SM 物理分区，即可将两者的 SMEM、寄存器与硬件工作队列等资源隔离开。SM120 要求按 8 SM 向下对齐划分算力分区；归约 kernel 只要本地吞吐高于 PCIe DMA 搬运带宽，流水线就不会阻塞——本地显存带宽远超 PCIe，加上前序 GEMM 刚写完 `dst`、CE DMA 刚写入 `local_slot`，单遍读写的累加算子可充分吃满大容量 L2 Cache（如 PRO 6000 的 `128 MiB` L2）的命中优势，因此归约区只需 4 个 SM，其余 SM 全部留给 GEMM。
 - **非侵入复用既有计算核，靠“挪指针”驱动分段流水**：Cache-DiT 已集成大量 CUDA/CUTLASS 量化 kernel，为不破坏现有编译与生态、并解耦“硬件 × 负载 × PCIe 拓扑”的调优复杂度，不对既有算子做侵入式修改。类比 GEMM 内部在 SMEM/TMEM 上开缓冲做流水，这里直接在行维和 IPC 环槽上分段推进：底层所有 GEMM kernel 内部都不加 `for (chunk)` 循环，也无需感知分段重叠，只通过计算行偏移修改传入的裸指针。所有“按行推进与并发编排”统一收进 `Plan::run_overlapped()`，各 GEMM 侧仅靠“挪裸指针 + 限 SM / 锁 `split-K` + 考虑 wave quantization 的 tile 选取”即可无痛接入整套流水。
-- **双轨协议解耦，“默认零侵入 + 原生快速路径可选”**：默认 `tp_backend="dtensor"` 保留原有 `TpShardLinearMixin`（Native FP8、SVDQ W8A8）与 BF16 `RowwiseParallel` 的 AR 通算重叠路径；显式配置 `tp_backend="native"` 后，在 `distributed/tp/` 纯本地 `TensorParallelLinear`（`ColumnParallelLinear` / `RowParallelLinear`）上经 `TpOverlapLayerSpec` 统一接入 Native FP8 与 BF16 的 AR 及 TP2 2D SP RS/AG 重叠，不改动任何模型代码。
+- **双轨协议解耦，“默认零侵入 + 原生快速路径可选”**：默认 `tp_backend="dtensor"` 保留原有 `TpShardLinearMixin`（Native FP8、SVDQ W8A8）与 BF16 `RowwiseParallel` 的 AR 通算重叠路径；显式配置 `tp_backend="native"` 后，在 `distributed/tp/` 纯本地 `TensorParallelLinear`（`ColumnParallelLinear` / `RowParallelLinear`）上经 `tp_overlap.py` 的零导入探测（`_OverlapEntry`）统一接入 Native FP8 与 BF16 的 AR 及 TP2 2D SP RS/AG 重叠，不改动任何模型代码。
 
 ### 2. 核心设计原则
 
@@ -52,7 +52,7 @@
 | `gc_tp.h` / `gc_tp.cpp` | 薄 Torch/pybind 编排层：`PcieWorkspace`、`Plan::run_overlapped` 统一调度模板与算子注册；不含任何 `__global__` 核函数 |
 | `green_ctx.h` | X-macro 动态解析 CUDA Driver API；RAII 管理 `GreenContextPair` 及均衡工作队列回检 |
 | `comm_common.h` | 共享 IPC Slab 字节布局、`IpcGroup`、`CeCommStreams`、`Tp4SpanDesc`、状态检查宏与后端声明 |
-| `comm_tp2_ce.cu` | **TP2 AR / RS / 2D SP AG 特化实现**：Copy Engine + `cuStreamBatchMemOp_v2` 3 槽无自旋环协议（AR、无 `dma_done` 交错环 RS，以及 0-SM 推送 + 188-SM 单槽/满区直读 GEMM 的 AG）+ 共享 `bf16_add_inplace_kernel`（无 FlashInfer 依赖） |
+| `comm_tp2_ce.cu` | **TP2 AR / RS / 2D SP AG 特化实现**：Copy Engine + `cuStreamBatchMemOp_v2` 3 槽无自旋环协议（AR、无 `dma_done` 交错环 RS，以及 0-SM 推送 + 全宽（满 SM）单槽/满区直读 GEMM 的 AG）+ 共享 `bf16_add_inplace_kernel`（无 FlashInfer 依赖） |
 | `comm_tp4_ce.cu` | **TP4 特化实现**：Dual-Half Bijection Copy Engine 协议 + `tp4_barrier4_kernel`（复用 `launch_bf16_add_inplace`，无 FlashInfer 依赖） |
 | `comm_flashinfer.cu` | **回退与 E4M3**：唯一 `#include <flashinfer/comm/pcie_ipc_all_reduce.cuh>` 的 TU，封装 `reduce_e4m3_chunk` 与 `reduce_bf16_chunk` |
 | `gemm_bf16_lt.{h,cpp}` | `Bf16LtGemm`：按 `(device, m, n, k)` 预基准选优并缓存 `splitK=1, workspace=0` cuBLASLt 执行器 |

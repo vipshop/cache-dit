@@ -183,18 +183,20 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         `_functional_collectives` when `tp_overlap=False` or the SM120 TP2 ReduceScatter/AllGather
         overlap fast path when `tp_overlap=True` (`tp_size=2`). Supports hybrid Ulysses × TP-SP
         (`ulysses_head_chunk`, `ulysses_anything`, and `quant_communicate_kwargs`), and fails fast
-        with `ulysses_async=True`, `float8_per_tensor`, `bitsandbytes_4bit`, or non-AdaLN offload
-        modes (`cpu_offload`, `sequential_cpu_offload`, `layerwise`, `svdq`).
+        with `ulysses_async=True` or `float8_per_tensor` (in addition to `tp_backend="native"`
+        restrictions above).
     - <span style="color:#c77dff;">tp_overlap</span> (`bool`, *optional*, defaults to `False`):
         Enable SM120 GEMM + PCIe AllReduce overlap on the default `"dtensor"` path
-        (`QW8A8ShardLinear`, `SVDQW8A8ShardLinear`, and BF16 `RowwiseParallel`, `tp_size in (2, 4)`),
+        (`QW8A8ShardLinear`, `SVDQW8A8ShardLinear`, BF16 `RowwiseParallel`; `tp_size in (2, 4)`),
         or on `"native"` (`TensorParallelLinear` native FP8 / `fp8_fused_mlp` / BF16: AllReduce for
-        `tp_sequence_parallel=False`, TP2 ReduceScatter + AllGather for `tp_sequence_parallel=True`).
-        Supports hybrid CP+TP and `use_ray=True`. Fails fast with `RuntimeError` if SM120, SM120a
-        CUDA extension, ordered custom-op effects, peer P2P access, or IPC addressing verification
-        is unavailable, or when `NCCL_P2P_DISABLE=1` / `NCCL_P2P_LEVEL=LOC` is set. Call
-        `remove_parallelism_stats(transformer)` or `release_tp_overlap(pipe)` before
-        `dist.destroy_process_group()` (Ray workers release automatically on shutdown).
+        `tp_sequence_parallel=False`, TP2 ReduceScatter + AllGather for
+        `tp_sequence_parallel=True`). Supports hybrid CP+TP and `use_ray=True`, and rejects
+        `bitsandbytes_4bit`, SVDQ `few_shot`, and non-AdaLN offload modes. Fails fast with
+        `RuntimeError` if SM120, SM120a CUDA extension, ordered custom-op effects, peer P2P access,
+        or IPC addressing verification is unavailable, or when `NCCL_P2P_DISABLE=1` /
+        `NCCL_P2P_LEVEL=LOC` is set. Call `remove_parallelism_stats(transformer)` or
+        `release_tp_overlap(pipe)` before `dist.destroy_process_group()` (Ray workers release
+        automatically on shutdown).
 
 - **<span style="color:#c77dff;">attention_backend</span>** (`str`, *optional*, defaults to None):  
   Custom attention backend in cache-dit for non-parallelism case. If attention_backend is 
