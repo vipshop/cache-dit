@@ -78,6 +78,39 @@ def check_min_bn_blocks(
         "`DBCacheConfig(Bn_compute_blocks=1)` or disable the cache.")
 
 
+def check_v2_reject_parallel(
+  pipe_or_adapter: Any,
+  transformers: List[torch.nn.Module],
+  cache_config: Optional[DBCacheConfig],
+) -> None:
+  """Refuse v2 on a parallelized model whose planner v2 does not implement, at enable time.
+
+  The coordinator already refuses this on the first forward, which leaves a pipeline loaded,
+  parallelized and instrumented before the user hears about it. The contract is known here as well,
+  so the same refusal is raised while `enable_cache` is still running.
+
+  :param pipe_or_adapter: Adapter or pipeline the cache was installed on.
+  :param transformers: Transformers that were just parallelized.
+  :param cache_config: Cache config in effect, or None.
+  :raises ValueError: When a v2 contract rejects parallel use and the model is parallelized.
+  """
+
+  if cache_config is None or normalize_cache_mode(getattr(cache_config, "mode", None)) != "v2":
+    return
+  if not isinstance(pipe_or_adapter, BlockAdapter):
+    return
+  contract = getattr(pipe_or_adapter, "v2_contract", None)
+  if contract is None or not getattr(contract, "reject_parallel", False):
+    return
+  if not any(getattr(transformer, "_is_parallelized", False) for transformer in transformers):
+    return
+
+  raise ValueError(
+    f"{pipe_or_adapter.__class__.__name__} declares a v2 contract that rejects parallel use, and "
+    "its transformer was just parallelized: the model's custom parallel planner is not available "
+    "in v2. Use mode=v1, or drop the parallelism config.")
+
+
 def _validate_tp_quantize_configs(
   pipe_or_adapter: Any,
   parallelism_config: Optional[ParallelismConfig],
@@ -534,7 +567,8 @@ def _enable_cache_impl(
                         BlockAdapter) and BlockAdapterRegister.is_supported(pipe_or_adapter):
         # `auto` deliberately bypasses the registry, so a registered adapter's `patch_functor`,
         # `dummy_blocks_names` and hand-picked `blocks` are dropped. Say so instead of letting the
-        # output drift silently.
+        # output drift silently. Under v2 the registered `v2_contract` / `v2_normalization` are
+        # re-read once the probe has described the loop, so those are not part of the warning.
         logger.warning(f"auto=True bypasses the registered BlockAdapter for "
                        f"{pipe_or_adapter.__class__.__name__}: its patch functor, dummy blocks and "
                        "block selection are not applied. Drop auto=True to use it.")
@@ -692,6 +726,7 @@ def _enable_cache_impl(
     # because the cached path only executes the last block inside the Bn group: with the default 0
     # a cache hit never gathers and a computed step mixes a gathered tensor with a local one.
     check_min_bn_blocks(transformers, cache_config, parallelism_config)
+    check_v2_reject_parallel(pipe_or_adapter, transformers, cache_config)
 
   # Enable quantization if quantize_config is provided.
   if quantize_config is not None:

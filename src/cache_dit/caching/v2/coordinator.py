@@ -178,10 +178,36 @@ class BlockCoordinator:
             f"{ref.name if ref is not None else '<missing>'}@"
             f"{ref.version if ref is not None else '-'} on surface '{surface.surface_id}'.")
       return
-    cp_config = getattr(self.transformer, "_cp_config", None)
-    cp_degree = int(getattr(cp_config, "ulysses_degree", 1) or 1) if cp_config else 1
-    if self.contract.spec.reject_parallel and (cp_degree > 1 or self._is_parallelized()):
+    if self.contract.spec.reject_parallel and self._parallel_axes():
       raise self._error("the model's custom parallel planner is not available in v2; use mode=v1.")
+    self._warn_unverified_parallel_axes()
+
+  def _warn_unverified_parallel_axes(self) -> None:
+    """Say once that a stock surface is running parallel without a declared, verified contract.
+
+    A stock surface has no `allowed_parallel_axes` to check, so the axes are accepted as they are --
+    FLUX under Ulysses 2 is verified on real hardware. An axis cache-dit can not even name is a
+    different matter: the transformer reports itself parallel but carries no config this module
+    knows, so nothing about the layout can be checked. That is reported instead of passing silently,
+    and only once per coordinator because `begin()` runs on every forward.
+
+    :returns: None.
+    """
+
+    axes = self._parallel_axes()
+    if not axes:
+      return
+    if getattr(self, "_cache_dit_parallel_axes_warned", None) == axes:
+      return
+    self._cache_dit_parallel_axes_warned = axes
+    if "unknown" in axes:
+      logger.warning(
+        f"cache v2 stack '{self.blocks_name}' runs on a parallelized transformer whose axis "
+        "cache-dit can not identify, so the parallel layout is used without a contract check. "
+        "Verify the output, or use mode=v1 for this model.")
+    else:
+      logger.info(f"cache v2 stack '{self.blocks_name}' runs on a stock surface with parallel "
+                  f"axes {sorted(axes)}; no normalized contract restricts them.")
 
   def _validate_forward_inputs(self, inputs: dict) -> None:
     for name in ("controlnet_block_samples", "controlnet_single_block_samples"):

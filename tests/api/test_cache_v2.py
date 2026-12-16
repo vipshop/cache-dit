@@ -1261,6 +1261,75 @@ def test_v2_reject_parallel_contract_stops_the_first_forward_before_installing()
   assert [block.compute_calls for block in transformer.transformer_blocks] == [0, 0, 0, 0]
 
 
+def test_v2_reject_parallel_contract_fails_while_enable_cache_runs():
+  """A pipeline that is already parallel when the cache is enabled hears about it immediately.
+
+  The forward-time refusal stays as the fallback for a transformer parallelized afterwards; this
+  covers the order every caller actually uses.
+  """
+
+  from cache_dit.caching.v2.contracts import V2Contract
+  from cache_dit.distributed import ParallelismConfig
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  transformer._is_parallelized = True
+  adapter = _adapter(transformer,
+                     ForwardPattern.Pattern_3,
+                     v2_contract=V2Contract(reject_parallel=True))
+
+  with pytest.raises(ValueError, match="rejects parallel use"):
+    cache_dit.enable_cache(adapter,
+                           cache_config=_config("v2"),
+                           parallelism_config=ParallelismConfig(ulysses_size=2))
+
+
+def test_v2_reject_parallel_contract_stops_a_ring_only_config():
+  """A ring-only config is parallel too, and `reject_parallel` has to see it.
+
+  The check used to read `ulysses_degree` alone, so a transformer parallelized by ring alone
+  slipped past the refusal and ran a planner v2 does not implement.
+  """
+
+  from cache_dit.caching.v2.contracts import V2Contract
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer,
+                     ForwardPattern.Pattern_3,
+                     v2_contract=V2Contract(reject_parallel=True))
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+
+  class _RingOnlyConfig:
+
+    ulysses_degree = 1
+    ring_degree = 2
+
+  transformer._cp_config = _RingOnlyConfig()
+  transformer._is_parallelized = False
+
+  with pytest.raises(RuntimeError, match="custom parallel planner is not available in v2"):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+
+
+def test_v2_stock_surface_keeps_a_ring_only_config_running():
+  """The refusal stays scoped to `reject_parallel`; a stock surface is not tightened by it."""
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+
+  class _RingOnlyConfig:
+
+    ulysses_degree = 1
+    ring_degree = 2
+
+  transformer._cp_config = _RingOnlyConfig()
+
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  transformer(**_inputs(ForwardPattern.Pattern_3))
+  assert _cached_steps(transformer) == [1]
+  cache_dit.disable_cache(adapter)
+
+
 class _MutatingLoopTransformer(torch.nn.Module):
 
   def __init__(self, update):

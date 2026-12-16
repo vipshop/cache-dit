@@ -18,6 +18,7 @@ from .auto_probe import (
 )
 from .block_adapters import BlockAdapter, FakeDiffusionPipeline
 from .block_registers import BlockAdapterRegister
+from ..v2.contracts import V2Contract
 
 from ...logger import init_logger
 from ...utils import iter_transformer_modules
@@ -28,10 +29,33 @@ logger = init_logger(__name__)
 # second stream uses `encoder_hidden_states`; the joint FLUX-style blocks name theirs differently
 # but still return both.
 ENCODER_STATES_KEY = "encoder_hidden_states"
-
 # The arguments that carry a stream evolving from block to block. Everything else a block receives
 # is loop-invariant in a cacheable stack, so it has to look the same in every call.
 _STREAM_ARGS = (HIDDEN_STATES_KEY, ENCODER_STATES_KEY)
+
+# Every `V2Contract` field a registered adapter may set, compared against the default so the
+# inheritance log names only what actually changed.
+_V2_CONTRACT_FIELDS = (
+  "hidden_name",
+  "encoder_name",
+  "hidden_output_index",
+  "readonly_names",
+  "allow_conditional_skips",
+  "force_compute_all",
+  "force_compute_inputs",
+  "auxiliary_inputs",
+  "geometry_inputs",
+  "auxiliary_geometry_inputs",
+  "allowed_kv_modes",
+  "force_compute_kv_modes",
+  "auxiliary_kv_modes",
+  "kv_mode_input",
+  "kv_mode_attribute",
+  "refresh_on_mode_transition",
+  "refresh_kv_modes",
+  "reject_parallel",
+)
+_DEFAULT_V2_CONTRACT = V2Contract()
 
 
 @dataclasses.dataclass
@@ -497,6 +521,205 @@ def _stack_methods(transformer: torch.nn.Module) -> List[Any]:
       seen.add(id(function))
       unique.append(function)
   return unique
+
+
+def _block_input_names(block: torch.nn.Module) -> Set[str]:
+  """Every parameter name the block's own forward accepts.
+
+  :param block: Block module to inspect.
+  :returns: Parameter names, empty when the signature can not be read.
+  """
+
+  try:
+    return set(inspect.signature(block.forward).parameters) - {"self"}
+  except (TypeError, ValueError):
+    return set()
+
+
+def _mutated_container_names(loop: ast.For) -> Dict[str, Tuple[int, str]]:
+  """Paths the loop body mutates per layer, keyed by dotted path.
+
+  Every shape that leaves a name holding per-layer state counts: `values.append(x)`,
+  `self.buf.append(x)`, `values[i] = x` and `values += [x]`. Unlike
+  :func:`_loop_body_violations` this descends into branches: v1 declines to, because a guarded
+  statement may belong to a path its collapsed loop never takes, but v2 runs the loop body for every
+  block, so a guarded accumulation is executed per layer and fills the collection with the same
+  reconstructed value on a hit just as an unguarded one does.
+
+  :param loop: The `for` loop to scan.
+  :returns: Mapping of mutated path to `(lineno, source)`.
+  """
+
+  mutated: Dict[str, Tuple[int, str]] = {}
+  for statement in loop.body:
+    source = ast.unparse(statement)
+    if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+      func_node = statement.value.func
+      if isinstance(func_node, ast.Attribute) and func_node.attr in _MUTATING_METHODS:
+        # `self.buf.append(x)` accumulates on the instance just as `buf.append(x)` does, and both
+        # are read back by the same path later, so the dotted path is the key.
+        path = _attribute_path(func_node.value)
+        if path:
+          mutated.setdefault(path, (statement.lineno, source))
+      continue
+    if isinstance(statement, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+      targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+      for target in targets:
+        # `values[i] = x` mutates a container, and `values += [x]` rebinds the same name to a
+        # per-layer value; both leave the name holding per-layer state afterwards.
+        if isinstance(target, ast.Subscript):
+          path = _attribute_path(target.value)
+          if path:
+            mutated.setdefault(path, (statement.lineno, source))
+        elif isinstance(target, ast.Name) and isinstance(statement, ast.AugAssign):
+          mutated.setdefault(target.id, (statement.lineno, source))
+    elif isinstance(statement, (ast.If, ast.With, ast.Try, ast.While, ast.For)):
+      # A guarded accumulation runs per layer under v2, so the branches of the body are read too.
+      for path, entry in _mutated_paths_in_statement(statement).items():
+        mutated.setdefault(path, entry)
+  return mutated
+
+
+def _mutated_paths_in_statement(statement: ast.AST) -> Dict[str, Tuple[int, str]]:
+  """Paths a single nested statement mutates, without treating its own branches as the loop body.
+
+  :param statement: Statement nested inside the loop body.
+  :returns: Mapping of mutated path to `(lineno, source)`.
+  """
+
+  source = ast.unparse(statement)
+  mutated: Dict[str, Tuple[int, str]] = {}
+  for node in ast.walk(statement):
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+      if node.func.attr in _MUTATING_METHODS:
+        path = _attribute_path(node.func.value)
+        if path:
+          mutated.setdefault(path, (node.lineno, source))
+    elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+      path = _attribute_path(node.value)
+      if path:
+        mutated.setdefault(path, (node.lineno, source))
+  return mutated
+
+
+def _attribute_path(node: ast.AST) -> Optional[str]:
+  """Dotted path of a name or attribute chain, e.g. `buf` or `self.buf`.
+
+  :param node: Expression to flatten.
+  :returns: The path, or None for anything that is not a plain name chain.
+  """
+
+  parts: List[str] = []
+  while isinstance(node, ast.Attribute):
+    parts.append(node.attr)
+    node = node.value
+  if not isinstance(node, ast.Name):
+    return None
+  parts.append(node.id)
+  return ".".join(reversed(parts))
+
+
+def _names_read_after_loop(loop: ast.For) -> Set[str]:
+  """Paths the enclosing function reads once the loop has finished.
+
+  A per-layer accumulation only corrupts a result when something consumes it afterwards: while the
+  loop runs, cache v2 hands every skipped block the same reconstructed tensor, so a collection that
+  nobody reads afterwards stays correct. The statements after the loop are collected along the chain
+  of enclosing bodies, so a loop nested in an `if` or a `with` still sees the consumer that follows
+  the enclosing block.
+
+  :param loop: The `for` loop to scan.
+  :returns: Dotted paths loaded after the loop.
+  """
+
+  read: Set[str] = set()
+  node: ast.AST = loop
+  while node is not None:
+    parent_body = getattr(node, "_cache_dit_parent_body", None)
+    if not parent_body:
+      break
+    try:
+      position = parent_body.index(node)
+    except ValueError:
+      break
+    for statement in parent_body[position + 1:]:
+      for sub in ast.walk(statement):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+          read.add(sub.id)
+        elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
+          path = _attribute_path(sub)
+          if path:
+            read.add(path)
+    node = getattr(node, "_cache_dit_parent_node", None)
+  return read
+
+
+def _check_v2_loop_body_accumulation(transformer: torch.nn.Module, stack_name: str) -> None:
+  """Reject a loop that accumulates per-layer state and consumes it after the loop.
+
+  Cache v2 wraps each block in place and leaves the upstream loop running, so the loop-body
+  statements v1 rejects are still executed per block here. What v2 cannot reproduce is the *value*
+  a skipped block hands back: it replays the reconstructed tensor by identity, so a collection
+  filled inside the loop ends up holding one value for every skipped layer instead of each layer's
+  own output. Nothing of that is observable in the probe calls -- the block inputs keep their
+  identity, so v2's transport guard never fires -- which is why the loop body is read statically.
+
+  Only accumulation read after the loop is refused. An unused accumulation is harmless under v2,
+  and refusing it would give back the loop-body support that separates v2 from v1.
+
+  :param transformer: Transformer whose methods are inspected.
+  :param stack_name: Dotted attribute path of the block list.
+  :raises ValueError: When a per-layer collection is read after the loop.
+  """
+
+  details: List[str] = []
+  seen: Set[Tuple[int, str]] = set()
+  for function in _stack_methods(transformer):
+    try:
+      source = inspect.getsource(function)
+    except (OSError, TypeError):
+      continue
+    try:
+      tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+      continue
+    _annotate_parent_bodies(tree)
+    for node in ast.walk(tree):
+      if not (isinstance(node, ast.For) and _iterates_stack(node.iter, stack_name)
+              and _uses_loop_target(node)):
+        continue
+      consumed = _names_read_after_loop(node)
+      for name, (lineno, code) in sorted(_mutated_container_names(node).items()):
+        if name in consumed and (lineno, name) not in seen:
+          seen.add((lineno, name))
+          details.append(f"line {lineno} `{code}` fills '{name}' per layer, and '{name}' is read "
+                         "after the loop")
+
+  if not details:
+    return
+
+  raise ValueError(
+    f"Stack '{stack_name}' cannot be cached in v2: the `for` loop over it accumulates per-layer "
+    f"state that is read afterwards -- {'; '.join(details)}. Cache v2 replays the cached residual "
+    "by identity, so every skipped block hands the loop the same reconstructed tensor and the "
+    "collection collapses onto one value for all of them. Exclude the stack with "
+    "`exclude_blocks_names`, set the block adapter manually, or register an adapter whose "
+    "`V2Contract(force_compute_all=True)` computes every layer.")
+
+
+def _annotate_parent_bodies(tree: ast.AST) -> None:
+  """Record the statement list and owner each node lives in, so a loop can look past itself.
+
+  :param tree: Parsed function source.
+  """
+
+  for node in ast.walk(tree):
+    for field in ("body", "orelse", "finalbody"):
+      statements = getattr(node, field, None)
+      if isinstance(statements, list):
+        for statement in statements:
+          statement._cache_dit_parent_body = statements
+          statement._cache_dit_parent_node = node
 
 
 def _parameter_aliases(transformer: torch.nn.Module) -> Dict[str, str]:
@@ -1454,6 +1677,118 @@ class AutoBlockAdapter(BlockAdapter):
     self.check_forward_pattern = False
     if self.has_separate_cfg is False:
       self.has_separate_cfg = BlockAdapterRegister.has_separate_cfg(self.pipe)
+    if normalize_cache_mode(self.cache_mode) == "v2":
+      self._inherit_registry_contract(transformers)
+
+  def _inherit_registry_contract(self, transformers: List[torch.nn.Module]) -> None:
+    """Adopt the registered `v2_contract` / `v2_normalization` when they match what the probe saw.
+
+    `auto=True` deliberately bypasses the adapter registry, which drops the registered contract as
+    well: a default `V2Contract()` leaves `force_compute_all`, `force_compute_inputs`,
+    `readonly_names`, `allow_conditional_skips` and `reject_parallel` empty, so v2 caches surfaces
+    the registered adapter would compute in full. The contract is only adopted when its stream
+    names agree with the block inputs the probe observed -- a registered `hidden_name="x"` or
+    `encoder_name=None` describes a different loop than the one the probe just read, and adopting
+    it would bind the wrong stream instead of failing.
+
+    The registry's `patch_functor` is not carried over: v2 never applies it, and v1 would install a
+    functor picked by class-name prefix onto a model the probe already described, irreversibly.
+
+    :param transformers: The denoisers the probe described.
+    :raises ValueError: When a registered contract contradicts the observed block inputs.
+    """
+
+    if self.v2_contract != _DEFAULT_V2_CONTRACT or self.v2_normalization is not None:
+      # The caller (or `from_legacy`) already said what contract to use; overwriting it would drop
+      # a `force_compute_all` the caller asked for and cache a surface it must compute in full.
+      logger.info(f"auto=True keeps the v2 contract passed to "
+                  f"{self.__class__.__name__} and does not read the registered one.")
+      return
+
+    try:
+      registered = self._resolve_registered_adapter(transformers)
+    except (AssertionError, AttributeError, TypeError) as exc:
+      # A factory may assert on a pipeline shape the probe did not expect. That is not a contract
+      # conflict, so the default contract stays -- but say so rather than dropping it silently.
+      logger.warning(f"auto=True could not read the registered adapter's v2 contract for "
+                     f"{self.pipe.__class__.__name__} ({type(exc).__name__}: {exc}); keeping the "
+                     "contract the probe inferred.")
+      return
+
+    if registered is None:
+      return
+
+    contract = getattr(registered, "v2_contract", None)
+    if contract is None:
+      return
+
+    # Each denoiser is checked on its own: the contract is applied to all of them, so one that
+    # never receives the declared stream must not hide behind another that does.
+    surface = getattr(contract, "normalized_surface", None)
+    if surface is not None and surface.surface_id != "stock":
+      # A normalized surface overrides the stock names at run time (`BlockContract`), so comparing
+      # the stock fields would let a surface that renames a stream pass the check unnoticed.
+      declared_hidden = surface.hidden_name
+      declared_encoder = surface.encoder_name
+    else:
+      declared_hidden = contract.hidden_name
+      declared_encoder = contract.encoder_name
+
+    conflicts = []
+    for transformer, stacks in zip(transformers,
+                                   self.blocks if len(transformers) > 1 else [self.blocks]):
+      observed = set()
+      for blocks in stacks:
+        observed |= _block_input_names(blocks[0])
+      if declared_hidden not in observed:
+        conflicts.append(f"{transformer.__class__.__name__}: hidden_name="
+                         f"'{declared_hidden}' is not a block input (observed: "
+                         f"{sorted(observed)})")
+      if declared_encoder is not None and declared_encoder not in observed:
+        conflicts.append(f"{transformer.__class__.__name__}: encoder_name="
+                         f"'{declared_encoder}' is not a block input (observed: "
+                         f"{sorted(observed)})")
+    if conflicts:
+      raise ValueError(
+        f"The registered adapter for {self.pipe.__class__.__name__} declares a v2 contract that "
+        f"contradicts what the auto probe observed: {'; '.join(conflicts)}. A registered contract "
+        "describes the loop the adapter was written for; adopting it for a different one would "
+        "bind the wrong stream. Drop `auto=True` to use the registered adapter.")
+
+    inherited = [
+      name for name in _V2_CONTRACT_FIELDS
+      if getattr(contract, name) != getattr(_DEFAULT_V2_CONTRACT, name)
+    ]
+    surface_declared = getattr(contract, "normalized_surface", None)
+    has_surface = surface_declared is not None and surface_declared.surface_id != "stock"
+    if not inherited and not has_surface and registered.v2_normalization is None:
+      return
+
+    self.v2_contract = contract
+    self.v2_normalization = registered.v2_normalization
+    logger.info(f"auto=True inherited the registered v2 contract for "
+                f"{self.pipe.__class__.__name__}: {', '.join(inherited) or 'defaults'}.")
+
+  def _resolve_registered_adapter(self, transformers: List[torch.nn.Module]):
+    """Look the registry up by pipeline first, then by denoiser class.
+
+    A transformer-only adapter carries a `FakeDiffusionPipeline` placeholder, whose class name
+    matches no registered prefix, while the denoiser the probe described may well have one.
+
+    :param transformers: The denoisers the probe described.
+    :returns: The registered adapter, or None when no prefix matches.
+    """
+
+    registered = BlockAdapterRegister.get_adapter(self.pipe, skip_post_init=True)
+    if registered is not None:
+      return registered
+    if not isinstance(self.pipe, FakeDiffusionPipeline):
+      return None
+    for transformer in transformers:
+      registered = BlockAdapterRegister.get_adapter(transformer, skip_post_init=True)
+      if registered is not None:
+        return registered
+    return None
 
   def _probe_one(
     self,
@@ -1514,6 +1849,11 @@ class AutoBlockAdapter(BlockAdapter):
       if normalize_cache_mode(self.cache_mode) != "v2":
         _check_loop_body_invariants(calls, stack.name)
         branch_names |= _check_loop_body_source(transformer, stack.name)
+      else:
+        # v2 keeps the loop, so only the accumulation whose result is consumed afterwards is
+        # unsafe: a skipped block replays one reconstructed tensor into every slot of the
+        # collection, and the block inputs keep their identity, so no runtime guard sees it.
+        _check_v2_loop_body_accumulation(transformer, stack.name)
       pattern = _infer_pattern(calls, stack.name)
       logger.info(f"Auto selected stack '{stack.name}': {stack.blocks[0].__class__.__name__} "
                   f"x{len(stack.blocks)}, pattern {pattern}, "
