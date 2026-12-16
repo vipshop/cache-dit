@@ -12,14 +12,14 @@
 | `utils.py` | 148 | TP 小工具 | `shard_div_attr`、`_DistributedRMSNorm` |
 | `quant_utils.py` | 55 | 通信量化参数归一化 | `normalize_quant_communicate_kwargs`、`quant_communicate_group_size` |
 | `topology.py` | 121 | NUMA 诊断 | `_parse_topology`、`warn_if_cross_numa` |
-| `parallel/config.py` | 201 | 内部 CP 配置与 plan 类型 | `_ContextParallelConfig`、`_ContextParallelInput`、`_ContextParallelOutput`、`_ContextParallelModelPlan` |
-| `parallel/runtime.py` | 98 | CP 挂载入口 | `_enable_context_parallelism` |
-| `parallel/context_parallel.py` | 490 | plan → hook、split/gather 实现 | `_apply_context_parallel`、`_ContextParallelSplitHook`、`_ContextParallelGatherHook`、`_EquipartitionSharder`、`_PartitionAnythingSharder` |
-| `parallel/hooks.py` | 169 | 前/后向 hook 栈 | `ModelHook`、`HookRegistry` |
-| `parallel/ring.py` | 121 | Ring attention | `RingAttention` |
-| `parallel/ulysses.py` | 120 | Ulysses attention | `UlyssesAttention` |
-| `parallel/usp.py` | 83 | USP = Ulysses + Ring | `USPAttention` |
-| `parallel/diffusers_bridge.py` | 137 | 配置归一化 + 后端校验 | `_normalize_parallel_config`、`get_diffusers_attention_classes`、`validate_context_parallel_attention_backend` |
+| `context_parallel/config.py` | 201 | 内部 CP 配置与 plan 类型 | `_ContextParallelConfig`、`_ContextParallelInput`、`_ContextParallelOutput`、`_ContextParallelModelPlan` |
+| `context_parallel/runtime.py` | 98 | CP 挂载入口 | `_enable_context_parallelism` |
+| `context_parallel/sharding.py` | 490 | plan → hook、split/gather 实现 | `_apply_context_parallel`、`_ContextParallelSplitHook`、`_ContextParallelGatherHook`、`_EquipartitionSharder`、`_PartitionAnythingSharder` |
+| `context_parallel/hooks.py` | 169 | 前/后向 hook 栈 | `ModelHook`、`HookRegistry` |
+| `context_parallel/ring.py` | 121 | Ring attention | `RingAttention` |
+| `context_parallel/ulysses.py` | 120 | Ulysses attention | `UlyssesAttention` |
+| `context_parallel/usp.py` | 83 | USP = Ulysses + Ring | `USPAttention` |
+| `context_parallel/diffusers_bridge.py` | 137 | 配置归一化 + 后端校验 | `_normalize_parallel_config`、`get_diffusers_attention_classes`、`validate_context_parallel_attention_backend` |
 | `communicate/primitives.py` | 1418 | 通信原语 | `_All2AllComm`、`_FusedAll2AllComm`、`_RingP2PComm`、`_gather_size`、一组 `_all_to_all_single_*_async` |
 
 ## 2. `ParallelismConfig` 字段

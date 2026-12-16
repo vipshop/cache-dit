@@ -104,6 +104,7 @@ class _PeerState:
   device_uuid: str | None
   accessible_uuids: frozenset[str]
   env_error: str | None = None
+  device_props: tuple[int, int] | None = None
 
 
 def _chunked_row_counts(
@@ -772,14 +773,20 @@ def _negotiate_group(
   if env_error is not None:
     device_uuid: str | None = None
     accessible_uuids: frozenset[str] = frozenset()
+    device_props: tuple[int, int] | None = None
   else:
     # Check distinct local peer-accessible GPUs before symm.rendezvous (UNIX-socket IPC).
-    device_uuid = str(torch.cuda.get_device_properties(device).uuid)
+    props = torch.cuda.get_device_properties(device)
+    device_uuid = str(props.uuid)
+    # Row schedules are derived from SM count and clock rate (see _compute_to_comm_ratio), so
+    # mixed SM120 SKUs would chunk rows differently per rank and desync the chunked collectives.
+    device_props = (props.multi_processor_count, props.clock_rate)
     accessible_uuids = frozenset(
       str(torch.cuda.get_device_properties(i).uuid) for i in range(torch.cuda.device_count())
       if i == device.index or torch.cuda.can_device_access_peer(device, i))
 
-  local_state = _PeerState(request_error, signature, device_uuid, accessible_uuids, env_error)
+  local_state = _PeerState(request_error, signature, device_uuid, accessible_uuids, env_error,
+                           device_props)
   peers: list[_PeerState] = [local_state] * size
   dist.all_gather_object(peers, local_state, group=group)
   for peer in peers:
@@ -798,6 +805,11 @@ def _negotiate_group(
   if len(uuids) != size or any(not uuids.issubset(peer.accessible_uuids) for peer in peers):
     raise RuntimeError(
       "Cannot enable tp_overlap: each TP rank needs a distinct local GPU with access to every peer")
+  props_set = {peer.device_props for peer in peers}
+  if len(props_set) != 1:
+    raise RuntimeError(
+      "Cannot enable tp_overlap: every TP rank must use a GPU with the same SM count and clock "
+      f"rate, got {sorted(props_set)}")
   return ops, device
 
 

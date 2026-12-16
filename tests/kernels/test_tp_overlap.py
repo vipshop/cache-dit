@@ -101,7 +101,7 @@ def _patch_fake_overlap_env(
     output_list[0] = obj
     for idx in range(1, size):
       output_list[idx] = (gc_tp_mod._PeerState(None, obj.signature, uuids[idx], accessible[idx],
-                                               obj.env_error) if isinstance(
+                                               obj.env_error, obj.device_props) if isinstance(
                                                  obj, gc_tp_mod._PeerState) else obj)
 
   ops = ops or SimpleNamespace(gc_tp_fp8_plan=object(), gc_tp_pcie_workspace=object())
@@ -119,7 +119,9 @@ def _patch_fake_overlap_env(
   monkeypatch.setattr(
     torch.cuda,
     "get_device_properties",
-    lambda d: SimpleNamespace(uuid=uuids[d if isinstance(d, int) else d.index]),
+    lambda d: SimpleNamespace(uuid=uuids[d if isinstance(d, int) else d.index],
+                              multi_processor_count=188,
+                              clock_rate=2_617_000),
   )
   monkeypatch.setattr(torch.cuda, "current_stream",
                       lambda _d: SimpleNamespace(synchronize=lambda: None))
@@ -312,6 +314,21 @@ def test_negotiate_schedule_k_uses_group_max(monkeypatch: pytest.MonkeyPatch) ->
   per_rank.update({0: [2560], 1: [2560, 2432]})
   with pytest.raises(ValueError, match="number of row-chunked gc_tp layers"):
     gc_tp_mod._negotiate_schedule_k(None, 2, per_rank[0])
+
+
+def test_negotiate_group_requires_identical_device_props(monkeypatch: pytest.MonkeyPatch) -> None:
+  sig = [((128, ), "per_row", None)]
+  g2 = _patch_fake_overlap_env(monkeypatch, size=2, uuids=("u0", "u1"))
+
+  def _gather(output_list: list[object], obj: object, group: object = None) -> None:
+    peer = gc_tp_mod._PeerState(None, obj.signature, "u1", obj.accessible_uuids, obj.env_error,
+                                (110, 2_300_000))
+    output_list[0] = obj
+    output_list[1] = peer
+
+  monkeypatch.setattr(dist, "all_gather_object", _gather)
+  with pytest.raises(RuntimeError, match="same SM count and clock rate"):
+    gc_tp_mod._negotiate_group(g2, 2, None, sig)
 
 
 def test_module_tp_flags_zero_import_probe(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -802,6 +819,36 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
       _row(nn.Linear(16, 16, bias=False, dtype=torch.bfloat16),
            rt=TPGroupRuntime(_grp("tp4")),
            out_l="shard_seq")) is None
+
+
+def test_quantize_defers_overlap_rebind_until_few_shot_materializes(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.svdquant import wNaN as svdq_wNaN_mod
+  from cache_dit.quantization.svdquant.ptq import _run_post_quantize_callbacks
+
+  events: list[str] = []
+  model = nn.Sequential(nn.Linear(8, 8))
+  model._cache_dit_tp_overlap_sessions = [SimpleNamespace(close=lambda: events.append("close"))]
+
+  def _arm(mod: nn.Module, _cfg: object) -> nn.Module:
+    mod._svdq_pending_quantization = True
+    return mod
+
+  monkeypatch.setattr(svdq_wNaN_mod, "quantize_svdq_wNaN", _arm)
+  monkeypatch.setattr(tp_overlap_mod, "enable_tp_overlap",
+                      lambda mods: events.append(f"enable:{len(mods)}") or [])
+
+  quantized = quant_dispatch.quantize(
+    model,
+    QuantizeConfig(quant_type="svdq_fp8_r32_dq",
+                   regional_quantize=False,
+                   svdq_kwargs={"smooth_strategy": "few_shot"}))
+  assert quantized is model
+  assert events == ["close"], "few-shot must not rebind overlap before materialization"
+
+  model._svdq_pending_quantization = False
+  _run_post_quantize_callbacks(model, few_shot_auto_compile=False)
+  assert events == ["close", "enable:1"]
 
 
 # -------------------------------------------------------------------------------------------------

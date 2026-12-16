@@ -82,9 +82,17 @@ def quantize(
     raise ValueError(f"backend: {quantize_config.backend} is not supported now!")
 
   if rebind_tp_overlap:
-    from ..distributed.tp_overlap import enable_tp_overlap
+    roots = [module if root is original_module else root for root in rebind_roots]
+    if any(getattr(root, "_svdq_pending_quantization", False) for root in roots):
+      # Few-shot SVDQ replaces the linear layers only after the first forwards, so overlap must
+      # wait for materialization instead of binding layers that are about to be swapped out.
+      from .svdquant.deferred import register_deferred_few_shot_tp_overlap_callbacks
 
-    enable_tp_overlap([module if root is original_module else root for root in rebind_roots])
+      register_deferred_few_shot_tp_overlap_callbacks(roots)
+    else:
+      from ..distributed.tp_overlap import enable_tp_overlap
+
+      enable_tp_overlap(roots)
 
   return module
 
