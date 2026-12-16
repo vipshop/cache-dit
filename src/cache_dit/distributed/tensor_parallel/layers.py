@@ -148,7 +148,8 @@ class TensorParallelLinear(nn.Module):
 
     if self._overlap_plan is not None:
       raise RuntimeError(
-        "Cannot replace self.linear while TP overlap is active; call release_tp_overlap() first.")
+        "Cannot replace self.linear while TP overlap is active; quantize() detaches and rebinds "
+        "the session on its own, so call release_tp_overlap() only when overlap must stay off.")
     self.linear = new_linear
 
   def extra_repr(self) -> str:

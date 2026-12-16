@@ -131,6 +131,8 @@ def test_svdq_pybind_exports_are_module_prefixed() -> None:
 def test_gc_tp_pybind_exports_are_module_prefixed() -> None:
   ops = cuda_ext._get_required_ops_module()
   if not hasattr(ops, "gc_tp_fp8_plan"):
+    if hasattr(ops, "overlap_fp8_plan"):
+      pytest.fail("stale cache-dit CUDA extension: rebuild it to pick up the gc_tp_* rename")
     pytest.skip("requires a CUDA extension built with sm120a overlap support")
   assert hasattr(ops, "gc_tp_pcie_workspace")
   assert not hasattr(ops, "_Fp8Bf16PcieWorkspace")

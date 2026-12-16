@@ -60,20 +60,20 @@ def _layer_collective(layer: TensorParallelLinear) -> str | None:
   return None
 
 
-def _bf16_col_n_aligned(layer: TensorParallelLinear, local_n: int) -> bool:
+def _bf16_col_n_aligned(layer: TensorParallelLinear) -> bool:
   """Return whether every rank's sharded BF16 colwise output width is 8-aligned.
 
   :param layer: Column-parallel layer whose output width is sharded across ranks.
-  :param local_n: This rank's local output width.
-  :returns: ``True`` when every rank's local width is a multiple of 8. Layers that do not record
-    ``full_out_features`` fall back to the rank-local check.
+  :returns: ``True`` when every rank's local width is a multiple of 8. Layers whose spec does not
+    record ``full_out_features`` are rejected, because a rank-local check can disagree with the
+    peer and desync the group negotiation.
   """
 
   # Uneven colwise widths (e.g. full_out=4865 -> 2433 on rank 0 vs 2432 on rank 1) would pass the
   # local alignment check on only a subset of ranks and diverge during group negotiation.
   full_out = layer.shard_spec.full_out_features
   if full_out <= 0:
-    return local_n % 8 == 0
+    return False
   blocks = layer.shard_spec.packed_blocks
   unit, rem = divmod(full_out, sum(blocks))
   if rem != 0:
@@ -106,7 +106,7 @@ def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _Overla
   if (isinstance(inner, torch.nn.Linear) and inner.weight.is_cuda
       and inner.weight.dtype == torch.bfloat16 and type(inner.weight.data) is torch.Tensor):
     n_local, k_local = inner.weight.shape
-    aligned = (n_local % 8 == 0 and _bf16_col_n_aligned(layer, n_local) and k_local % 8 == 0
+    aligned = (n_local % 8 == 0 and _bf16_col_n_aligned(layer) and k_local % 8 == 0
                if collective == "all_gather" else n_local % 8 == 0)
     if aligned:
       return layer.runtime.tp_group, _OverlapEntry(
@@ -142,15 +142,56 @@ def _collect_entries(
 def _attached_sessions(transformers: Sequence[torch.nn.Module]) -> list[GcTpSession]:
   """Return every distinct session currently attached to ``transformers``.
 
-  :param transformers: Transformer modules to inspect.
+  :param transformers: Transformer modules to inspect, including wrappers around them.
   :returns: Deduplicated active sessions.
   """
 
   sessions: dict[int, GcTpSession] = {}
   for transformer in transformers:
-    for session in getattr(transformer, "_cache_dit_tp_overlap_sessions", None) or ():
-      sessions[id(session)] = session
+    for owner in (transformer, unwrap_module(transformer)):
+      for session in getattr(owner, "_cache_dit_tp_overlap_sessions", None) or ():
+        sessions[id(session)] = session
   return list(sessions.values())
+
+
+def _tp_group_of(modules: Sequence[torch.nn.Module]) -> dist.ProcessGroup | None:
+  """Return the TP process group of ``modules`` even when no layer is eligible for overlap.
+
+  :param modules: Transformer modules to inspect.
+  :returns: The TP group of the first TP runtime or sharded layer, or ``None`` when absent.
+  """
+
+  for root in modules:
+    runtime = getattr(unwrap_module(root), "_cache_dit_tp_runtime", None)
+    group = getattr(runtime, "tp_group", None)
+    if group is not None:
+      return group
+    for layer in root.modules():
+      if isinstance(layer, TensorParallelLinear):
+        return layer.runtime.tp_group
+  return None
+
+
+def _raise_no_eligible_layers(
+  modules: Sequence[torch.nn.Module],
+  message: str,
+  group: dist.ProcessGroup | None = None,
+) -> None:
+  """Fail on every TP rank when any rank discovered no eligible overlap layer.
+
+  :param modules: Modules that were scanned for eligible layers.
+  :param message: Error raised when no TP group is available to negotiate with.
+  :param group: Optional TP group; resolved from ``modules`` when omitted.
+  """
+
+  if group is None and dist.is_initialized():
+    group = _tp_group_of(modules)
+  if group is not None:
+    # Ranks that did discover layers enter the session handshake, so negotiate through the same
+    # first all_gather_object instead of raising locally and leaving the peer blocked.
+    with gc_tp_plans(group, []):
+      pass
+  raise ValueError(message)
 
 
 def _tp_overlap_rebind_roots(module: torch.nn.Module) -> list[torch.nn.Module]:
@@ -193,8 +234,9 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[GcTpSessi
 
   groups = _collect_entries(transformers)
   if not groups:
-    raise ValueError("tp_overlap requires TP native FP8, SVDQ W8A8, or BF16 "
-                     "TensorParallelLinear layers, but none were found.")
+    _raise_no_eligible_layers(
+      transformers, "tp_overlap requires TP native FP8, SVDQ W8A8, or BF16 "
+      "TensorParallelLinear layers, but none were found.")
   if any(entry.is_active for entries in groups.values() for entry in entries):
     raise RuntimeError("TP overlap is already active on one or more layers.")
 
@@ -280,15 +322,18 @@ def tp_overlap_context(
   rows = tuple(dict.fromkeys(row_sizes))
   groups = _collect_entries([model])
   if not groups:
-    raise ValueError("No eligible TP layers found for tp_overlap_context.")
+    _raise_no_eligible_layers([model],
+                              "No eligible TP layers found for tp_overlap_context.",
+                              group=group)
 
   if group is None and len(groups) > 1:
     raise ValueError("Model has eligible layers on multiple TP groups; pass group explicitly.")
   active_group = next(iter(groups)) if group is None else group
   entries = groups.get(active_group)
   if not entries:
-    raise ValueError("No eligible layers match the provided TP process group; "
-                     "pass the model's TP group or omit group to infer it.")
+    _raise_no_eligible_layers([model], "No eligible layers match the provided TP process group; "
+                              "pass the model's TP group or omit group to infer it.",
+                              group=active_group)
 
   if any(entry.is_active for entry in entries):
     raise RuntimeError("Nested tp_overlap_context on the same layers is not supported.")

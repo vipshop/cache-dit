@@ -44,7 +44,9 @@ def quantize(
   # Every TP rank has to call quantize() in the same order once a session is attached, because
   # detaching and rebinding are group collectives.
   original_module = module
-  rebind_tp_overlap = bool(getattr(module, "_cache_dit_tp_overlap_sessions", None))
+  from ..distributed.context_parallel.hooks import unwrap_module
+
+  rebind_tp_overlap = bool(getattr(unwrap_module(module), "_cache_dit_tp_overlap_sessions", None))
   rebind_roots = [module]
   if rebind_tp_overlap:
     from ..distributed.tp_overlap import _tp_overlap_rebind_roots, release_tp_overlap

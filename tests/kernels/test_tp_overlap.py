@@ -179,6 +179,8 @@ def _rank_order_bf16_sum(partial: torch.Tensor, group: dist.ProcessGroup) -> tor
 def _has_peer_sm120_gpus(count: int) -> bool:
   if not cuda_ext_is_available() or torch.cuda.device_count() < count:
     return False
+  if not hasattr(_get_required_ops_module(), "gc_tp_fp8_plan"):
+    return False
   if any(torch.cuda.get_device_capability(i) != (12, 0) for i in range(count)):
     return False
   return all(
@@ -329,6 +331,48 @@ def test_negotiate_group_requires_identical_device_props(monkeypatch: pytest.Mon
   monkeypatch.setattr(dist, "all_gather_object", _gather)
   with pytest.raises(RuntimeError, match="same SM count and clock rate"):
     gc_tp_mod._negotiate_group(g2, 2, None, sig)
+
+
+def test_dynamic_plan_verify_rows_across_ranks(monkeypatch: pytest.MonkeyPatch) -> None:
+  g2 = _patch_fake_overlap_env(monkeypatch, size=2)
+  plan = gc_tp_mod._DynamicScaledPlan(SimpleNamespace(),
+                                      None,
+                                      128,
+                                      256,
+                                      "bf16",
+                                      tp_size=2,
+                                      collective="all_reduce",
+                                      group=g2)
+  rs_plan = gc_tp_mod._DynamicScaledPlan(SimpleNamespace(),
+                                         None,
+                                         128,
+                                         256,
+                                         "bf16",
+                                         tp_size=2,
+                                         collective="reduce_scatter",
+                                         group=g2)
+  # Disabled by default, so the guard never enters a collective.
+  plan._verify_rows(64, 1, (32, 32), ())
+  monkeypatch.setenv("CACHE_DIT_GC_TP_VERIFY_ROWS", "1")
+
+  def _gather_mirrored(output_list: list[object], obj: object, group: object = None) -> None:
+    m, batch, rows, peer_rows = obj
+    output_list[0] = obj
+    output_list[1] = (m, batch, peer_rows, rows)
+
+  monkeypatch.setattr(dist, "all_gather_object", _gather_mirrored)
+  # ReduceScatter mirrors the chunks, so rank r's local rows must equal rank p's peer rows.
+  rs_plan._verify_rows(64, 1, (32, 32), (48, 16))
+
+  def _gather_diverged(output_list: list[object], obj: object, group: object = None) -> None:
+    output_list[0] = obj
+    output_list[1] = (obj[0], obj[1], (64, ), ())
+
+  monkeypatch.setattr(dist, "all_gather_object", _gather_diverged)
+  with pytest.raises(RuntimeError, match="row schedule diverged"):
+    rs_plan._verify_rows(64, 1, (32, 32), (48, 16))
+  with pytest.raises(RuntimeError, match="row schedule diverged"):
+    plan._verify_rows(64, 1, (32, 32), ())
 
 
 def test_module_tp_flags_zero_import_probe(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -674,8 +718,9 @@ def test_tp_overlap_layer_discovery_guards_and_no_rebind(monkeypatch: pytest.Mon
 
   with patch.object(torch.Tensor, "is_cuda", property(lambda _self: True)):
     # Uneven colwise shards must be skipped on every rank, not only on the unaligned one.
-    for full_out, local_ns, expected in ((4865, (2433, 2432), [False, False]), (4096, (2048, 2048),
-                                                                                [True, True])):
+    for full_out, local_ns, expected in ((4865, (2433, 2432), [False, False]),
+                                         (4096, (2048, 2048), [True, True]), (0, (2433, 2432),
+                                                                              [False, False])):
       found = [
         tp_overlap_mod._entry_for_layer(
           ColumnParallelLinear(nn.Linear(64, local_n, bias=False, dtype=torch.bfloat16), rt_a,
@@ -1224,25 +1269,30 @@ def _check_tp2_rs_divergent_k(rank: int, device: torch.device, group: dist.Proce
     negotiated = gc_tp_mod._negotiate_schedule_k(group, 2, [k_local, k_local, k_local])
     assert negotiated == [max(k_by_rank)] * 3
 
-    # Non-vacuous guard: the rank-local K pair must change the row schedule on this GPU, otherwise
-    # the parity assertions below cannot catch a regression that drops schedule_k_pad.
-    for mode, collective in (("per_row", "reduce_scatter"), ("bf16", "all_reduce")):
-      local_plans = [
-        gc_tp_mod._select_row_counts(mode,
-                                     4273,
-                                     n_pad,
-                                     None,
-                                     k_pad=k,
-                                     tp_size=2,
-                                     device=device,
-                                     collective=collective,
-                                     capacity_bytes=cap) for k in k_by_rank
-      ]
-      assert local_plans[0] != local_plans[1], (
-        f"{mode}/{collective} row schedule is insensitive to K on this GPU; pick a K pair that "
-        "crosses a compute/comm ratio bucket")
+    # Non-vacuous guard: the rank-local K pair must change the row schedule, otherwise the parity
+    # assertions below cannot catch a regression that drops schedule_k_pad. Pin the SM count and
+    # clock so the guard does not depend on which SM120 SKU runs the suite.
+    with patch.object(torch.cuda, "get_device_properties",
+                      lambda _d: SimpleNamespace(multi_processor_count=110, clock_rate=2_377_000)):
+      for mode, collective in (("per_row", "reduce_scatter"), ("bf16", "all_reduce")):
+        local_plans = [
+          gc_tp_mod._select_row_counts(mode,
+                                       4273,
+                                       n_pad,
+                                       None,
+                                       k_pad=k,
+                                       tp_size=2,
+                                       device=device,
+                                       collective=collective,
+                                       capacity_bytes=cap) for k in k_by_rank
+        ]
+        assert local_plans[0] != local_plans[1], (
+          f"{mode}/{collective} row schedule is insensitive to K; pick a K pair that "
+          "crosses a compute/comm ratio bucket")
 
-    for batch_size, m in ((1, 4273), (2, 2049)):
+    # (2, 2049) stays below the 4 MiB ratio gate and only covers the chunked fallback, so the
+    # schedule-K regression is locked by the two 4273-row cases.
+    for batch_size, m in ((1, 4273), (2, 4273), (2, 2049)):
       local_m = (m + 1) // 2 if rank == 0 else m // 2
       # rank r's local chunks must equal rank p's peer chunks, otherwise the peer DMA mismatches.
       rows = gc_tp_mod._rs_row_plans("per_row",
@@ -1327,7 +1377,7 @@ def _check_tp2_quantize_rebind(rank: int, device: torch.device, group: dist.Proc
                    bias=True).to(device=device, dtype=torch.bfloat16).eval()
   ff.net[0].proj = ColumnParallelLinear(
     nn.Linear(256, 512, bias=False, dtype=torch.bfloat16, device=device), rt,
-    LinearShardSpec(mode="colwise", packed_blocks=(1, 1)),
+    LinearShardSpec(mode="colwise", packed_blocks=(1, 1), full_out_features=1024),
     ActivationLayout("shard_seq", "shard_last"))
   ff.net[2] = RowParallelLinear(nn.Linear(256, 256, bias=True, dtype=torch.bfloat16, device=device),
                                 rt, LinearShardSpec(mode="rowwise"),
@@ -1363,6 +1413,77 @@ def _check_tp2_quantize_rebind(rank: int, device: torch.device, group: dist.Proc
 
   release_tp_overlap(ff)
   assert not ff.net[0].proj.is_overlap_active() and not ff.net[2].is_overlap_active()
+
+
+@torch.no_grad()
+def _check_tp2_quantize_rebind_few_shot(rank: int, device: torch.device,
+                                        group: dist.ProcessGroup) -> None:
+  """Quantize() must defer the rebind while SVDQ few-shot is pending, then bind after
+  materialize."""
+
+  from diffusers.models.attention import FeedForward
+
+  rt = TPGroupRuntime(group)
+  torch.manual_seed(1700 + rank)
+  ff = FeedForward(256, inner_dim=256, activation_fn="swiglu",
+                   bias=True).to(device=device, dtype=torch.bfloat16).eval()
+  ff.net[0].proj = ColumnParallelLinear(
+    nn.Linear(256, 512, bias=False, dtype=torch.bfloat16, device=device), rt,
+    LinearShardSpec(mode="colwise", packed_blocks=(1, 1), full_out_features=1024),
+    ActivationLayout("shard_seq", "shard_last"))
+  ff.net[2] = RowParallelLinear(nn.Linear(256, 256, bias=True, dtype=torch.bfloat16, device=device),
+                                rt, LinearShardSpec(mode="rowwise"),
+                                ActivationLayout("shard_last", "shard_seq"))
+  ff._is_parallelized = True
+  torch.manual_seed(1800)
+  x_local = _split_seq_chunk(
+    torch.randn(1, 257, 256, dtype=torch.bfloat16, device=device) * 0.25, rank, 2)
+  rt.set_active_geometry(1, 257)
+
+  sessions = enable_tp_overlap([ff])
+  assert len(sessions) == 1
+  cache_dit.quantize(
+    ff,
+    QuantizeConfig(quant_type="svdq_fp8_r32_dq",
+                   regional_quantize=False,
+                   svdq_kwargs={
+                     "smooth_strategy": "few_shot",
+                     "few_shot_steps": 1,
+                     "quantize_device": "cuda",
+                   }))
+  assert getattr(ff, "_svdq_pending_quantization", False) is True
+  assert "tp_overlap" in getattr(ff, "_svdq_post_quantize_callback_names", set())
+  assert not ff.net[0].proj.is_overlap_active() and not ff.net[2].is_overlap_active()
+
+  out = ff(x_local)
+  torch.cuda.synchronize(device)
+  assert torch.isfinite(out).all()
+  assert not getattr(ff, "_svdq_pending_quantization", False)
+  assert ff.net[0].proj.is_overlap_active(), "AllGather overlap was not bound after few-shot"
+  assert ff.net[2].is_overlap_active(), "ReduceScatter overlap was not bound after few-shot"
+
+  release_tp_overlap(ff)
+  assert not ff.net[0].proj.is_overlap_active() and not ff.net[2].is_overlap_active()
+
+
+@torch.no_grad()
+def _check_tp2_no_layer_negotiation(rank: int, device: torch.device,
+                                    group: dist.ProcessGroup) -> None:
+  """A rank that discovers no eligible layer must fail the whole group instead of hanging."""
+
+  rt = TPGroupRuntime(group)
+  layer = RowParallelLinear(nn.Linear(64, 64, bias=False, dtype=torch.bfloat16, device=device), rt,
+                            LinearShardSpec(mode="rowwise"),
+                            ActivationLayout("shard_last", "replicate"))
+  model = nn.Sequential(layer)
+  model._is_parallelized = True
+  original = tp_overlap_mod._entry_for_layer
+  # Only rank 0 fails discovery; without group negotiation rank 1 would block in the handshake.
+  with patch.object(tp_overlap_mod, "_entry_for_layer", lambda candidate: None
+                    if rank == 0 else original(candidate)):
+    with pytest.raises(ValueError):
+      enable_tp_overlap([model])
+  assert not layer.is_overlap_active()
 
 
 @torch.no_grad()
@@ -2031,6 +2152,12 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
 
     # 8. Uneven BF16 colwise shards are discovered identically on every rank.
     _check_tp2_unaligned_colwise_discovery(rank, device, group)
+
+    # 9. quantize() defers the rebind while SVDQ few-shot is pending and binds after materialize.
+    _check_tp2_quantize_rebind_few_shot(rank, device, group)
+
+    # 10. A rank without eligible layers fails the whole group instead of hanging the handshake.
+    _check_tp2_no_layer_negotiation(rank, device, group)
   finally:
     dist.destroy_process_group()
 

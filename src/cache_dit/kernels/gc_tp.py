@@ -342,6 +342,10 @@ def _negotiate_schedule_k(
   :param size: TP group size.
   :param layer_k_pads: Rank-local padded K of each row-chunked layer, in layer order.
   :returns: Group-agreed padded K per layer, in the same order.
+
+  The empty-list early return skips the collective, which is only safe because the preceding
+  :func:`_negotiate_group` call already agreed on the per-layer collectives through ``signature``;
+  keep this call after that negotiation.
   """
 
   local = list(layer_k_pads)
@@ -379,6 +383,7 @@ class _DynamicScaledPlan:
     collective: str = "all_reduce",
     rank: int = 0,
     schedule_k_pad: int | None = None,
+    group: dist.ProcessGroup | None = None,
   ) -> None:
     self._native_plan = native_plan
     self._workspace: object | None = workspace
@@ -394,6 +399,7 @@ class _DynamicScaledPlan:
     self._tp_size = tp_size
     self._rank = rank
     self._device = device
+    self._group = group
     self._capacity_bytes = _max_workspace_capacity_bytes(tp_size, native_plan)
     self._cache: OrderedDict[tuple[int, int], object] = OrderedDict()
     self._pinned_keys: set[tuple[int, int]] = set()
@@ -426,8 +432,36 @@ class _DynamicScaledPlan:
       )
     else:
       rows, peer_rows = (), ()
+    self._verify_rows(m, batch_size, rows, peer_rows)
     return self._native_plan(*_native_plan_args(workspace, (
       m, self._n_pad, self._k_pad), self._mode_id, rows, peer_rows, self._collective, batch_size))
+
+  def _verify_rows(self, m: int, batch_size: int, rows: tuple[int, ...],
+                   peer_rows: tuple[int, ...]) -> None:
+    """Fail when the row schedule diverges across ranks (``CACHE_DIT_GC_TP_VERIFY_ROWS=1``).
+
+    :param m: Global row count this plan was built for.
+    :param batch_size: Batch size this plan was built for.
+    :param rows: Rank-local row chunks.
+    :param peer_rows: Peer row chunks for ReduceScatter, empty otherwise.
+    """
+
+    if self._group is None or os.getenv("CACHE_DIT_GC_TP_VERIFY_ROWS") != "1":
+      return
+    local = (m, batch_size, rows, peer_rows)
+    gathered: list[tuple[int, int, tuple[int, ...], tuple[int, ...]]] = [local] * self._tp_size
+    dist.all_gather_object(gathered, local, group=self._group)
+    for idx, (peer_m, peer_batch, peer_local, peer_peer) in enumerate(gathered):
+      if idx == self._rank:
+        continue
+      # ReduceScatter mirrors the chunks: rank r sends its local chunks to the peer, so the peer's
+      # peer chunks have to equal ours and the other way around.
+      expected_local = peer_rows if self._collective == "reduce_scatter" else rows
+      expected_peer = rows if self._collective == "reduce_scatter" else peer_rows
+      if (peer_m, peer_batch, peer_local, peer_peer) != (m, batch_size, expected_local,
+                                                         expected_peer):
+        raise RuntimeError("gc_tp row schedule diverged across TP ranks: "
+                           f"local={local}, peers={gathered}")
 
   def _plan_for(self, m: int, batch_size: int = 1) -> object:
     key = (m, batch_size)
@@ -766,7 +800,8 @@ def _negotiate_group(
   elif not _HAS_ORDERED_EFFECTS:
     env_error = "PyTorch ordered custom-op effects required"
   elif ops is None or not hasattr(ops, "gc_tp_fp8_plan"):
-    env_error = "install a Cache-DiT CUDA wheel built with SM120a"
+    env_error = ("install a Cache-DiT CUDA wheel built with SM120a; rebuild the extension when an "
+                 "older _C_ops without the renamed gc_tp_* symbols is loaded")
   elif os.getenv("NCCL_P2P_DISABLE") == "1" or p2p_level == "LOC":
     env_error = "NCCL_P2P_DISABLE=1 and NCCL_P2P_LEVEL=LOC are incompatible with tp_overlap"
 
@@ -963,6 +998,7 @@ def open_gc_tp_session(
         collective=collective,
         rank=rank,
         schedule_k_pad=schedule_k_pad,
+        group=group,
       )
     bindings.append(plan_id)
   _plans.update(dynamic_plans)
