@@ -286,12 +286,44 @@ The v2 regression matrix is exercised by the files above. It checks `mc=0` bit-e
 ## Compatibility and Limits
 
 - **Cache type**: v2 currently implements DBCache scheduling. SoftCache's transformer-level padded calls are explicitly rejected.
-- **Compile and graphs**: regional `compile_repeated_blocks` (`--compile-config 'transformer'`) and whole-module `torch.compile(..., fullgraph=False)` are supported: per-block Python scheduling and cache decisions stay outside compiled graphs, computed block bodies are traced into compiled regions, and skipped blocks are reconstructed from cached state. Per-block scheduling requires Python graph breaks, so `fullgraph=True` and CUDA Graph are rejected for v2 (use `fullgraph=False` / regional compile, or mode=v1). Stacks whose blocks hold per-layer tensors of differing shapes may trigger per-shape Dynamo specializations past `recompile_limit` and fall back to eager with numerically correct output.
-- **Parallelism**: v2 shares CP residual handling with v1 and preserves offload `_old_forward` wrapping. Models with custom parallel planners that rewrite blocks (QwenImage21, WanAnimate2, MotifVideo, ZImage-ControlNet) explicitly reject v2 parallel use on the stock surface and should use v1; the opt-in exception is Qwen-Image 2.1 normalized v2 (`CACHE_DIT_NORMALIZED_V2=1`), whose `qwen_image21.cp` pass enables `cp_ulysses`.
+- **Compile and graphs**: regional `compile_repeated_blocks` (`--compile-config 'transformer'`) and whole-module `torch.compile(..., fullgraph=False)` are supported: per-block Python scheduling and cache decisions stay outside compiled graphs, computed block bodies are traced into compiled regions, and skipped blocks are reconstructed from cached state. Per-block scheduling requires Python graph breaks, so `fullgraph=True` and CUDA Graph are rejected for v2 (use `fullgraph=False` / regional compile, or mode=v1). A transformer already compiled with `fullgraph=True` is refused while `enable_cache` runs; left to Dynamo the failure would surface during tracing, after the dispatchers were installed, as `Unsupported: Skip calling torch.compiler.disable()d function`. Compiling with `fullgraph=True` *after* `enable_cache` is not detectable from here. Stacks whose blocks hold per-layer tensors of differing shapes may trigger per-shape Dynamo specializations past `recompile_limit` and fall back to eager with numerically correct output.
+- **Parallelism**: v2 shares CP residual handling with v1 and preserves offload `_old_forward` wrapping. A stock surface runs parallel by default: FLUX.1-dev under Ulysses 2 is verified on real hardware (eager 5.78 s / compile 5.27 s at 1024²×28, `Cache V2 Stats` identical to single card, both ranks reaching the same cache decisions). Models with custom parallel planners that rewrite blocks (QwenImage21, WanAnimate2, MotifVideo, ZImage-ControlNet) explicitly reject v2 parallel use on the stock surface and should use v1; the opt-in exception is Qwen-Image 2.1 normalized v2 (`CACHE_DIT_NORMALIZED_V2=1`), whose `qwen_image21.cp` pass enables `cp_ulysses`. A `reject_parallel` contract is refused while `enable_cache` runs when the transformer is already parallel, and again on the first forward as the fallback. An axis cache-dit cannot identify is reported once as a warning. TP2 × v2 is verified on FLUX.1-dev (5.85 s eager / 5.16 s compile); Qwen-Image 2.1 rejects TP under v2 by contract and runs it under v1 (4.72 s). CP4, ring, USP and CP+TP are not verified.
 - **Fused Qwen-Image 2.1**: cache-dit's fused `_QwenImage21Pipeline` / fused transformer explicitly rejects `mode="v2"`; use the stock `QwenImage21Pipeline` with v2 or use v1.
-- **Model semantics**: do not rely on automatic generic probing to invent KV, control or auxiliary semantics. Registered adapters carry the required `V2Contract`; complex custom models should provide an explicit contract.
+- **Model semantics**: do not rely on automatic generic probing to invent KV, control or auxiliary semantics. Registered adapters carry the required `V2Contract`; complex custom models should provide an explicit contract. `AutoBlockAdapter` adopts a registered contract only when its stream names match what the probe observed, and refuses a contract that contradicts it; see [Unified Cache APIs](./CACHE_API.md#autoblockadapter-under-cache-v2).
+- **Quantization and offload**: TorchAO `float8_per_row` and generic `layerwise` offload are verified with v2 on FLUX.1-dev and Qwen-Image 2.1 at default size (see the table below). SVDQuant, cache-dit native FP8/FP4, MXFP4, `cpu_offload`, `sequential_cpu_offload` and the AdaLN modes are not verified with v2. `enable_cache` must run before quantization and before offload.
 - **Zero-hit passes are intentional**: HiDream, BriaFibo, WanVACE and control/KV-writing/auxiliary passes may always report zero cached steps because their stock loop requires full computation.
 - **V1 rewrite irreversibility**: a model already rewritten by a v1 lowering pass must be recreated before using v2.
 - **Floating point**: cached hit reconstruction can differ from full computation by a few ulps due to reassociation; `mc=0` and forced full-compute passes are exact against stock execution.
 
 For general cache APIs and AutoBlockAdapter usage, see [Unified Cache APIs](./CACHE_API.md). For the base residual-caching algorithm, see [DBCache Design](./DBCACHE_DESIGN.md).
+
+## Verified combinations (2026-12-16)
+
+Measured at default size with `seed=0`, `--warmup 2 --repeat 3 --cache-summary`, default inductor.
+`Cache V2 Stats` reads `dispatch / compute / decisions / cached / forced`.
+
+| Model | Arm | Inference (s) | Stats |
+|---|---|---:|---|
+| FLUX.1-dev 1024²×28 | no cache | 16.70 | — |
+| | v2 eager | 9.72 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + `float8_per_row` | 7.99 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + `float8_per_row` + compile | 4.18 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + `layerwise` offload | 11.61 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + `layerwise` (`async_transfer=false`) | 17.37 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + `layerwise` + compile | 10.77 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + TP2 | 5.85 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + TP2 + compile | 5.16 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ulysses2 + compile | 5.27 | 7980 / 4620 / 140 / 60 / 0 |
+| Qwen-Image 2.1 1024²×40 | no cache | 16.25 | — |
+| | v2 eager | 6.34 | 6400 / 2370 / 200 / 130 / 10 |
+| | v2 + `float8_per_row` | 5.78 | 6400 / 2370 / 200 / 130 / 10 |
+| | v2 + `float8_per_row` + compile | 3.47 | 6400 / 2370 / 200 / 130 / 10 |
+| | v2 + TP2 | rejected by contract | — |
+
+Every v2 arm keeps the same hit rhythm as single-card v2 eager, with `cached_steps > 0` and
+`compute_blocks < dispatch_blocks`. PSNR against the no-cache baseline (skimage): FLUX v2 31.72 dB,
+v2+fp8 23.84 dB, v2+fp8+compile 22.25 dB; Qwen-Image 2.1 v2 31.01 dB, v2+fp8 28.64 dB,
+v2+fp8+compile 28.28 dB. The fp8 drop is quantization loss (fp8 vs unquantized v2: 24.26 dB on
+FLUX, 31.77 dB on Qwen-Image 2.1); visual inspection of the fp8+compile images shows no phantom
+objects or structural damage. `layerwise` offload peaked at 22.54 GB with `async_transfer=true` and
+2.68 GB without.

@@ -136,6 +136,28 @@ such as `x` / `vis` instead of `hidden_states`. `stacks_policy` only chooses amo
 stacks; it cannot recreate those model-specific semantics. A pipeline that owns several denoisers
 is probed in full, one cache context per denoiser; see the limits below.
 
+### AutoBlockAdapter under cache v2
+
+`auto=True` bypasses the adapter registry, so the registered `v2_contract` /
+`v2_normalization` would be lost. Once the probe has described the loop, `AutoBlockAdapter` reads
+the registered adapter's contract back and adopts it -- but only when its stream names match the
+block inputs the probe observed. A registered `hidden_name="x"` or `encoder_name=None` describes a
+different loop than the one just probed, so adopting it would bind the wrong stream: that case
+raises instead. A contract passed to the constructor, or carried by `BlockAdapter(auto=True)`, is
+never overwritten. The registered `patch_functor` is not carried over: v2 never applies it, and v1
+would install a functor picked by class-name prefix onto a model the probe already described.
+
+A deferred probe learns the mode from `enable_cache`'s `cache_config.mode`; an eager probe
+(`probe_now=True`, `probe_inputs=`, `probe_fn=`) that targets v2 has to pass `cache_mode="v2"`
+explicitly, and asking for a mode other than the one probed raises.
+
+v2 wraps every block in place and leaves the upstream loop running, so the loop-body work that v1
+rejects still executes per block. What v2 cannot reproduce is the value a skipped block hands back:
+it replays the reconstructed tensor by identity, so a collection filled per layer and read after
+the loop collapses onto one value for every skipped layer. That shape is refused at probe time
+(`append`, index assignment, `+=`, `self.` paths and guarded statements all count). An
+accumulation nobody reads afterwards stays cacheable, which is the support v2 adds over v1.
+
 ### Eager probing
 
 Pass `probe_fn` or `probe_inputs` to probe at construction time instead. `probe_fn` drives the pipeline so the pipeline's own logic builds every derived input; the transformer's first forward is captured and the run is aborted right after, so no denoising step executes.
