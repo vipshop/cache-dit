@@ -64,9 +64,12 @@ stream names and special-pass semantics that generic automatic probing cannot in
 
 Functional coverage does not imply a cache hit on every pass. A loop update outside a block call
 must not be applied a different number of times after blocks are skipped. V2 therefore computes
-control/KV-writing/STG passes in full and reports them through `forced_compute_passes`; auxiliary
-passes do not advance the sampled cache history. Zero hits on these paths are intentional, not an
-acceleration claim.
+control/KV-writing/STG passes in full and reports them through `forced_compute_passes`: one count
+per whole transformer pass (not per block) that the contract gate forces to full computation,
+including forced denoising and auxiliary passes. The counter is cumulative across repeated runs
+until the context is reset, and zero `cached_steps` on those passes is intentional, not a cache
+miss or an acceleration claim. For example, a Qwen-Image 2.1 run contributes two forced passes per
+run for the `extract` KV pass and the first `cached` pass that refreshes residual history.
 
 | Model family | V2 behavior on the stock loop |
 |---|---|
@@ -307,7 +310,7 @@ For an explicit normalized v2 surface, attach `NormalizedModelContract` to `V2Co
 
 The compatibility wrappers in `cache_dit.caching.v1.lowering` are generated only for the built-in pass map; registering a new `NormalizationPass` does not automatically add a v1 lowering wrapper. The legacy `cache_dit.caching.patch_functors` module has been removed: import the compatibility classes from `cache_dit.caching.v1.lowering`, or the model pass class from `cache_dit.normalization.passes`. A custom model that still needs the legacy collapsed-wrapper v1 path must provide a `PatchFunctor` subclass through `BlockAdapter.patch_functor`. New v2 integrations should register their passes with `cache_dit.normalization` and consume them through a `NormalizationRecipe`.
 
-**Most passes are only needed by v1.** Cache v1 collapses a block stack into one cached wrapper, so v1 lowering needs passes that rewrite `transformer.forward`, block signatures or per-layer arguments to fit that collapsed wrapper; the legacy v1 lowering wrappers in `cache_dit.caching.v1.lowering` forward to those built-in pass implementations. Cache v2 instead dispatches each physical block on the stock loop, preserving per-layer indices, KV lookup, conditional branches and loop-side state, so most of these passes are unnecessary in v2. V2 normally only needs an explicit `V2Contract` (stream names, output order, KV protocol, forced/auxiliary passes and parallel rejection), plus a `NormalizationPass` only for a special normalized surface that actually changes the stock model contract.
+**Most passes are only needed by v1.** Cache v1 collapses a block stack into one cached wrapper, so v1 lowering needs passes that rewrite `transformer.forward`, block signatures or per-layer arguments to fit that collapsed wrapper; the legacy v1 lowering wrappers in `cache_dit.caching.v1.lowering` forward to those built-in pass implementations. Cache v2 instead dispatches each physical block on the stock loop, preserving per-layer indices, KV lookup, conditional branches and loop-side state, so most of these passes are unnecessary in v2. V2 normally only needs an explicit `V2Contract` (stream names, output order, KV protocol, forced/auxiliary passes and normalized parallel surface declarations), plus a `NormalizationPass` only for a special normalized surface that actually changes the stock model contract.
 
 ## Transformer-Only Interface
 

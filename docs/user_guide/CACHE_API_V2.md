@@ -233,7 +233,9 @@ V2 logs and reports physical scheduling counters per context:
 | `compute_blocks` | Dispatches that executed the original block forward |
 | `decisions` | Fn cache decisions performed |
 | `cached_steps` | Cache-hit replays applied |
-| `forced_compute_passes` | Passes forced to full computation by the contract gate |
+| `forced_compute_passes` | Whole transformer passes forced to full computation by the contract gate; counted once per pass, not per block |
+
+`forced_compute_passes` counts whole transformer passes rather than blocks or cached steps: it increments once at the start of a pass when the contract gate adds a forcing reason, so every block in that pass runs the stock forward and the pass performs no cache hit. Forcing reasons include `force_compute_all`, an enabled `force_compute_inputs` input, a geometry change on `geometry_inputs`, KV modes that must write caller-owned state (`extract` and forced/write modes), and the first `cached` pass that refreshes residual history after `extract`; auxiliary passes (`auxiliary_inputs` and auxiliary geometry/KV modes) are counted in the same counter. The counter is cumulative across repeated runs until the context is reset, and zero `cached_steps` on those passes is expected rather than a cache miss. For example, a 40-step Qwen-Image 2.1 run contributes two forced passes per run (`kv_cache_mode="extract"` and the first `cached` pass after it), while ordinary FLUX.1-dev runs have none.
 
 In Ray workers, cumulative context counters are exposed as `dispatch_blocks_total`, `compute_blocks_total`, `decisions_total`, `cached_steps_total` and `forced_compute_passes_total`. The per-request `cached_step_indices` and `cfg_cached_step_indices` fields describe the current request and restart for each request.
 
@@ -296,7 +298,7 @@ The v2 regression matrix is exercised by the files above. It checks `mc=0` bit-e
 
 - **Cache type**: v2 currently implements DBCache scheduling. SoftCache's transformer-level padded calls are explicitly rejected.
 - **Compile and graphs**: regional `compile_repeated_blocks` (`--compile-config 'transformer'`) and whole-module `torch.compile(..., fullgraph=False)` are supported: per-block Python scheduling and cache decisions stay outside compiled graphs, computed block bodies are traced into compiled regions, and skipped blocks are reconstructed from cached state. Per-block scheduling requires Python graph breaks, so `fullgraph=True` and CUDA Graph are rejected for v2 (use `fullgraph=False` / regional compile, or mode=v1). A transformer already compiled with `fullgraph=True` is refused while `enable_cache` runs; left to Dynamo the failure would surface during tracing, after the dispatchers were installed, as `Unsupported: Skip calling torch.compiler.disable()d function`. Compiling with `fullgraph=True` *after* `enable_cache` is not detectable from here. Stacks whose blocks hold per-layer tensors of differing shapes may trigger per-shape Dynamo specializations past `recompile_limit` and fall back to eager with numerically correct output.
-- **Parallelism**: v2 wraps the block callable a planner leaves in place, so CP, TP and their combination run on top of the per-block dispatch; the contract carries no parallel refusal. A planner that rewrites the block forward does not change the block's I/O contract (parameter names, output slots) which is what v2's dispatch reads, and the hit decision is already all-reduced across ranks (`CacheContext.similarity`). A normalized surface still declares which axes it accepts (`allowed_parallel_axes`) and which pass each axis requires (`required_passes_by_axis`); for Qwen-Image 2.1 the stock surface selects the `qwen_image21.cp` normalized surface automatically when parallelism is requested, so `--parallel-config 'ulysses=2' --cache-config 'DBCache,mode=v2'` resolves it without a process-level switch. Verified on real hardware at default size: Qwen-Image 2.1 CP2 4.14 s / CP2+compile 3.66 s / TP2 4.73 s / TP2+compile 4.27 s / CP2+TP2 3.02 s / CP2+TP2+compile 2.73 s (all with `Cache V2 Stats` 6400 / 2370 / 200 / 130 / 10, identical to single card); FLUX.1-dev CP2+compile 5.27 s / TP2 5.85 s / TP2+compile 5.16 s. An axis cache-dit cannot identify is reported once as a warning. CP4, ring and USP are not verified.
+- **Parallelism**: v2 wraps the block callable a planner leaves in place, so CP, TP and their combination run on top of the per-block dispatch; the contract carries no parallel refusal. A planner that rewrites the block forward does not change the block's I/O contract (parameter names, output slots) which is what v2's dispatch reads, and the hit decision is already all-reduced across ranks (`CacheContext.similarity`). A normalized surface still declares which axes it accepts (`allowed_parallel_axes`) and which pass each axis requires (`required_passes_by_axis`); for Qwen-Image 2.1 the stock surface selects the `qwen_image21.cp` normalized surface automatically when parallelism is requested, so `--parallel-config 'ulysses=2' --cache-config 'DBCache,mode=v2'` resolves it without a process-level switch. Verified on real hardware at default size: Qwen-Image 2.1 CP2 4.14 s / CP2+compile 3.66 s / TP2 4.73 s / TP2+compile 4.27 s / CP2+TP2 3.02 s / CP2+TP2+compile 2.73 s (all with `Cache V2 Stats` 6400 / 2370 / 200 / 130 / 10, identical to single card; its normalized surface allows `cp_ulysses` and `tp` but no ring); FLUX.1-dev CP2+compile 5.27 s / CP4 (Ulysses4) 3.54 s / CP4+compile 3.18 s / TP2 5.85 s / TP2+compile 5.16 s / Ring2 5.46 s / Ring2+compile 4.99 s / Ring4 4.31 s / Ring4+compile 4.07 s / USP (Ulysses2 + Ring2) 3.56 s / USP+compile 3.36 s (all with `Cache V2 Stats` 7980 / 4620 / 140 / 60 / 0, identical across ranks). The FLUX Ring/USP arms use the default native attention backend; cache-dit's Sol-Attn backend remains pure-Ulysses only. An axis cache-dit cannot identify is reported once as a warning; other models' CP4/ring/USP combinations and ring on normalized surfaces remain unverified.
 - **Fused Qwen-Image 2.1**: cache-dit's fused `_QwenImage21Pipeline` / fused transformer explicitly rejects `mode="v2"`; use the stock `QwenImage21Pipeline` with v2 or use v1.
 - **Model semantics**: do not rely on automatic generic probing to invent KV, control or auxiliary semantics. Registered adapters carry the required `V2Contract`; complex custom models should provide an explicit contract. `AutoBlockAdapter` adopts a registered contract only when its stream names match what the probe observed, and refuses a contract that contradicts it; see [Unified Cache APIs](./CACHE_API.md#autoblockadapter-under-cache-v2).
 - **Quantization and offload**: TorchAO `float8_per_row` × v2 is verified on FLUX.1-dev and Qwen-Image 2.1 at default size; generic `layerwise` offload × v2 is verified on FLUX.1-dev only (see the table below). SVDQuant, cache-dit native FP8/FP4, MXFP4, `cpu_offload`, `sequential_cpu_offload` and the AdaLN modes are not verified with v2. `enable_cache` must run before quantization and before offload.
@@ -330,6 +332,14 @@ a forced pass shows `cached_steps == 0` and `compute_blocks == dispatch_blocks`.
 | | v2 + TP2 | 5.85 | 7980 / 4620 / 140 / 60 / 0 |
 | | v2 + TP2 + compile | 5.16 | 7980 / 4620 / 140 / 60 / 0 |
 | | v2 + Ulysses2 + compile | 5.27 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ulysses4 | 3.54 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ulysses4 + compile | 3.18 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ring2 | 5.46 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ring2 + compile | 4.99 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ring4 | 4.31 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ring4 + compile | 4.07 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ulysses2 + Ring2 (USP) | 3.56 | 7980 / 4620 / 140 / 60 / 0 |
+| | v2 + Ulysses2 + Ring2 (USP) + compile | 3.36 | 7980 / 4620 / 140 / 60 / 0 |
 | Qwen-Image 2.1 1024²×40 | no cache | 16.25 | — |
 | | v2 eager | 6.34 | 6400 / 2370 / 200 / 130 / 10 |
 | | v2 + `float8_per_row` | 5.78 | 6400 / 2370 / 200 / 130 / 10 |
@@ -342,11 +352,16 @@ a forced pass shows `cached_steps == 0` and `compute_blocks == dispatch_blocks`.
 | | v2 + Ulysses2 + TP2 + compile | 2.73 | 6400 / 2370 / 200 / 130 / 10 |
 
 Every v2 arm keeps the same hit rhythm as single-card v2 eager, with `cached_steps > 0` and
-`compute_blocks < dispatch_blocks`. PSNR / SSIM against the no-cache baseline (skimage): FLUX v2
-31.72 dB, v2+fp8 23.84 dB, v2+fp8+compile 22.25 dB; Qwen-Image 2.1 v2 31.01 dB / 0.94152, v2+fp8
-28.64 dB, v2+fp8+compile 28.28 dB, v2+Ulysses2 31.01 dB / 0.94152, v2+TP2 30.94 dB / 0.94158,
-v2+TP2+compile 30.92 dB, v2+Ulysses2+compile 30.92 dB / 0.94122, v2+Ulysses2+TP2 30.94 dB / 0.94158,
-v2+Ulysses2+TP2+compile 30.92 dB / 0.94163. The fp8 drop is quantization loss (fp8 vs unquantized
-v2: 24.26 dB on FLUX, 31.77 dB on Qwen-Image 2.1); visual inspection of the fp8+compile and
-Ulysses2+TP2+compile images shows no phantom objects or structural damage. `layerwise` offload
-peaked at 22.54 GB with `async_transfer=true` and 2.68 GB without.
+`compute_blocks < dispatch_blocks`. Per-rank counters were collected for every multi-rank arm
+(`CACHE_DIT_FORCE_ONLY_RANK0_LOGGING=0`) and agree across ranks; the 4-rank Ulysses4, Ring4 and
+USP arms all report `7980 / 4620 / 140 / 60 / 0` on every rank. PSNR / SSIM against the no-cache
+baseline (skimage): FLUX v2 31.72 dB, v2+fp8 23.84 dB, v2+fp8+compile 22.25 dB, Ulysses4
+28.66 / 30.89 dB (eager / compile, SSIM 0.96048 / 0.96473), Ring2 28.68 / 27.92 dB (0.96569 /
+0.95673), Ring4 27.62 / 28.44 dB (0.95913 / 0.96534), USP 28.53 / 29.02 dB (0.96594 / 0.95923);
+Qwen-Image 2.1 v2 31.01 dB / 0.94152, v2+fp8 28.64 dB, v2+fp8+compile 28.28 dB, v2+Ulysses2
+31.01 dB / 0.94152, v2+TP2 30.94 dB / 0.94158, v2+TP2+compile 30.92 dB, v2+Ulysses2+compile
+30.92 dB / 0.94122, v2+Ulysses2+TP2 30.94 dB / 0.94158, v2+Ulysses2+TP2+compile 30.92 dB /
+0.94163. The fp8 drop is quantization loss (fp8 vs unquantized v2: 24.26 dB on FLUX, 31.77 dB on
+Qwen-Image 2.1); visual inspection of the fp8+compile, Ulysses4+compile, Ring4+compile and
+USP+compile images shows no phantom objects or structural damage. `layerwise` offload peaked at
+22.54 GB with `async_transfer=true` and 2.68 GB without.

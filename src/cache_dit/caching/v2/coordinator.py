@@ -61,6 +61,10 @@ class BlockCoordinator:
     self.total_compute_calls = 0
     self.total_decision_calls = 0
     self.total_apply_cache_calls = 0
+    # Whole transformer passes forced to full computation by the contract gate (forced denoising or
+    # auxiliary), not a per-block count; incremented in `begin()` when a forcing reason fires.
+    # Common cases: `force_compute_all` / enabled `force_compute_inputs`, changed geometry, `extract`
+    # and the first `cached` pass after it, and auxiliary inputs/KV modes.
     self.total_forced_compute_passes = 0
     self._kv_extracted = False
     self._kv_cache_ref = None
