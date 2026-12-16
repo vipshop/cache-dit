@@ -20,9 +20,73 @@ import torch.nn.functional as F
 from typing import Any, Dict, Optional, Union
 
 from ._legacy import LegacyCacheNormalizer
+from ..base import NormalizationPass, NormalizationToken, PassCapabilities
+from ..contracts import ModelTargetSpec, PassRef
+from ..guards import NormalizationGuardError
+from ..registry import register_normalization_pass
 from ...logger import init_logger
 
 logger = init_logger(__name__)
+
+_MOTIF_VIDEO_CP_TARGET = ModelTargetSpec(
+  source_package="diffusers",
+  module_path="diffusers.models.transformers.transformer_motif_video",
+  qualified_class="MotifVideoTransformer3DModel",
+)
+
+
+class MotifVideoCPNormalizer(NormalizationPass):
+  """Install Motif-Video's context-parallel forward layout on normalized models."""
+
+  name = "motif_video.cp"
+  version = 1
+  target = _MOTIF_VIDEO_CP_TARGET
+  capabilities = PassCapabilities(
+    modes=frozenset({"v2-normalized", "parallel"}),
+    uses=frozenset({"cp"}),
+    topology="preserve",
+    reversible=False,
+    requires=(PassRef("motif_video.v2", 1), ),
+    state_dict_policy="unchanged",
+  )
+
+  def preflight(self, model, ctx) -> None:
+    if getattr(model, "_is_patched", False):
+      raise NormalizationGuardError(
+        f"cannot apply parallel normalization pass {self.ref.name}@{self.ref.version} to a "
+        "model rewritten by a legacy PatchFunctor.")
+    if getattr(model, "_cache_dit_instrumentation", None) is not None:
+      raise NormalizationGuardError(
+        f"cannot apply parallel normalization pass {self.ref.name}@{self.ref.version} after "
+        "cache instrumentation is installed.")
+
+  def apply(self, model, ctx) -> NormalizationToken:
+    single = list(model.single_transformer_blocks)
+    num_decoder = model.num_decoder_layers
+    split = len(single) - num_decoder
+    if not 0 <= split <= len(single):
+      raise ValueError(
+        f"num_decoder_layers {num_decoder} out of range for {len(single)} single blocks.")
+    # Plain tuples, not ModuleLists: the blocks are already registered under
+    # `single_transformer_blocks`, so registering them again would change state_dict keys.
+    model._motif_single_encoder_blocks = tuple(single[:split])
+    model._motif_single_decoder_blocks = tuple(single[split:])
+    model.forward = _patched_transformer_forward.__get__(model)
+    if getattr(model, "_old_forward", None) is not None:
+      model._old_forward = model.forward
+    model._cache_dit_normalization_pass = self.ref
+    return NormalizationToken(self.ref)
+
+  def postflight(self, model, ctx, token) -> None:
+    if getattr(model, "_cache_dit_normalization_pass", None) != self.ref:
+      raise RuntimeError(f"normalizer {self.ref.name}@{self.ref.version} marker is missing.")
+    if getattr(model, "_is_patched", False):
+      raise NormalizationGuardError(
+        f"parallel normalization pass {self.ref.name}@{self.ref.version} must not set "
+        "`_is_patched`.")
+
+
+register_normalization_pass(MotifVideoCPNormalizer)
 
 
 class MotifVideoCacheNormalizer(LegacyCacheNormalizer):

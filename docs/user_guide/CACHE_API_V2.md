@@ -35,7 +35,7 @@ stack.
 ### Assembly and lifecycle
 
 1. `CachedAdapter.cachify` resolves the effective mode from an explicit request, an already installed mode, or the default v1. Mixed explicit modes are rejected before any model rewrite.
-2. For `mode="v2"`, the adapter metadata and `V2Contract` are passed to `install_block_cache`. No v1 lowering pass is called.
+2. For `mode="v2"`, the adapter metadata, `V2Contract` and any registered `v2_normalization` recipe are applied before `install_block_cache`. No v1 lowering pass is called; the registered normalization pass prepares the canonical block surface first.
 3. `BlockDispatchInstaller` registers transformer pre/post hooks and creates one `BlockCoordinator` per block stack. Installation is pending until the first transformer forward, so it runs after external setup such as parallelism, quantization or compilation.
 4. On the first forward, the installer wraps each physical block's `forward` (or `_old_forward` when accelerate offload owns the outer forward). It saves the original callable and signature, preserves `transformer.forward`, and starts the coordinator for that stack.
 5. `disable_cache` calls the installer's `release()` path, restoring only wrappers still owned by the installer and removing its hooks. A v1 lowering pass rewrite is irreversible and cannot be undone by `disable_cache`.
@@ -99,7 +99,9 @@ place, so CP, TP and their combination run on top of the per-block dispatch. A n
 declares which axes it accepts through `NormalizedModelContract.allowed_parallel_axes` and which
 pass each axis requires through `required_passes_by_axis`.
 
-A model adapter keeps the legacy v1 normalization pass it needs for v1 lowering and attaches `v2_contract=V2Contract(...)` for v2. For ordinary stock models, the default contract is sufficient.
+A model adapter can keep the legacy v1 normalization pass it needs for v1 lowering and attach `v2_contract=V2Contract(...)` for v2. For the migrated model families, `BlockAdapter` automatically attaches the registered normalized-v2 surface and `NormalizationRecipe` (see below); for ordinary stock models, the default contract is sufficient. When a normalized surface is active, its scheduling fields (`hidden_name`, `encoder_name`, `force_compute_*`, `auxiliary_*`, geometry and KV fields) are authoritative over the legacy `V2Contract` fields. Conflicting non-default legacy values raise `NormalizationGuardError` in `validate_surface_compatibility()`; automatic attach keeps the caller's explicit contract and skips surface attachment with a warning, while adapters that require a normalized surface (`v2_normalization_required`) fail closed with an unsupported reason for v2.
+
+`normalized_surface` may also carry `allowed_parallel_axes` and `required_passes_by_axis`. An axis with no named pass needs no extra pass; an axis that names a pass requires that pass to be present in the model's `NormalizationRecord`. All 18 registered v2 surfaces declare these axes explicitly (17 auto-registered surfaces plus Qwen-Image 2.1's `qwen_image21.cp`); an empty set rejects every identified parallel axis and also rejects an unidentifiable parallelized model. When a surface allows at least one axis and the transformer reports parallelized without readable axis config, v2 keeps the stock-surface compatibility behavior: it warns once and validates only identifiable axes.
 
 ### Safety invariants
 
@@ -166,18 +168,27 @@ parallelism; no environment switch is involved. Registered passes are declared b
 forward and validates the `NormalizationRecord` before wrapping blocks. Normalization passes must
 finish before cache-v2 instrumentation; normalization after instrumentation is rejected.
 
-Most normalization passes exist only to make v1's collapsed stack wrapper see a uniform forward
-contract; v1 lowering still applies them through `cache_dit.caching.v1.lowering`. Cache v2 keeps
-the stock loop and dispatches each physical block, so most passes are unnecessary there: v2
-normally needs only an explicit `V2Contract`, plus a `NormalizationRecipe` when a special
-normalized surface requires a pass (for example Qwen-Image 2.1 context parallelism). New
-integrations should register passes with `cache_dit.normalization` instead of legacy wrappers.
+All 18 model families that previously relied on legacy v1 `PatchFunctor` passes now have
+registered normalized-v2 surfaces. Registration is lazy and tolerant of missing optional upstream
+symbols. The surfaces are attached automatically to adapters by exact `ModelTargetSpec` through
+`attach_v2_normalization()` (and by the registry wrapper); Qwen-Image 2.1 keeps its opt-in CP
+surface (`qwen_image21.cp`) selected by requested parallel axes or an existing normalization record.
+The metadata-only surfaces (DiT, Flux, Chroma, Cosmos3-Omni, HunyuanDiT, QwenImage-ControlNet,
+BriaFibo2, LTX2/Echo, ZImage-ControlNet, Ernie-Image, SANA-WM Refiner, GLM-Image) declare stream
+names, output slots, auxiliary/geometry/KV policy and parallel axes without rewriting the stock
+loop. Surfaces that must canonicalize loop-side work (HiDream, BriaFibo, WanVACE, WanAnimate2,
+MotifVideo CP) install a versioned pass that folds that work into explicit block forwards or
+per-layer lookups; they preserve block topology and `state_dict` keys and never set `_is_patched`. The legacy v1 lowering passes remain available
+through `cache_dit.caching.v1.lowering`; v2 never runs them. New integrations should register
+passes with `cache_dit.normalization` instead of legacy wrappers and declare every parallel axis
+explicitly in `NormalizedModelContract`.
 
 ### Re-enable and mode switching
 
 - Calling `enable_cache` again without an explicit mode inherits the installed mode, including v2.
 - Explicitly requesting a different mode on an active or rewired installation raises an error.
-- After disabling a model that has already been rewritten by a v1 lowering pass, create a fresh model before enabling v2. The v1 rewrite is not reversible through `disable_cache`.
+- After disabling a model that has already been rewritten by a v1 lowering pass, create a fresh model before enabling v2. The v1 rewrite is not reversible through `disable_cache`. In particular, a model that ran v1 with parallelism and was rewritten by its family's legacy `PatchFunctor` is rejected by v2 unless the adapter explicitly marks that parallel legacy rewrite v2-safe (Wan-Animate-2); recreate the model instead.
+- Enabling v1 on a model that already carries a normalization record (including a metadata-only v2 surface) is rejected by `PatchFunctor.apply` with `ValueError`; disable cache and recreate the model rather than trying to switch a normalized model back to v1 in place.
 - Explicit mixed modes through `ParamsModifier` are rejected before any v1 lowering pass is applied.
 
 ### CLI and YAML
@@ -246,7 +257,7 @@ In Ray workers, cumulative context counters are exposed as `dispatch_blocks_tota
 | Scheduling unit | One collapsed stack wrapper | One dispatcher per physical block |
 | Transformer forward | Rewritten by stack wrapper / v1 lowering pass | Stock `transformer.forward` preserved |
 | Block loop | Collapsed by cached wrapper | Stock loop order and per-index calls preserved |
-| Model-specific hooks | Legacy v1 normalization passes rewrite signatures and loop-side state | `V2Contract` declares stock streams, output order, KV and special passes |
+| Model-specific hooks | Legacy v1 lowering passes rewrite signatures and loop-side state | Registered normalized-v2 passes and `V2Contract` declare stock streams, output order, KV/auxiliary policy and parallel axes |
 | Loop-side side effects | Moved into block or wrapper | Left in stock loop; unsafe cached passes become forced or auxiliary full compute |
 | Module layout | Wrapped block list | Original modules and `state_dict` layout preserved |
 | Installation | At cache assembly | Pending until first forward; restores owned wrappers on release |
@@ -259,30 +270,32 @@ The two implementations share cache contexts, calibrator configuration, residual
 
 ## Coverage
 
-Cache v2 currently covers all 18 concrete v1 functor families plus related shared-contract paths:
+Cache v2 currently covers all 18 concrete v1 functor families plus related shared-contract paths.
+Each migrated family registers a normalized-v2 surface (for example `hidream.v2`, `bria_fibo.v2`,
+`wan_vace.v2`, `motif_video.v2` and `qwen_image21.cp`) that adapter construction attaches
+automatically by exact target:
 
-| Family | V2 stock contract | Normal pass | Special-pass behavior |
+| Family | V2 normalized surface and contract | Normal pass | Special-pass behavior / parallel axes |
 |---|---|---|---|
-| DiT | Default two-stream/Pattern_3 adapter | Caches normally | None |
-| Flux | Default streams; ControlNet samples force compute | Caches normally | ControlNet block/single samples compute fully |
-| Chroma | Same as Flux across dual/single stacks | Caches normally | ControlNet samples compute fully |
-| Cosmos3-Omni | `gen_seq` hidden, `und_seq` encoder, output slot 1 | Caches denoised generation stream and encoder stream | None |
-| HiDream | `force_compute_all=True` | Safe full-compute passthrough | Never claims a hit when stock loop concatenates/slices streams |
-| HunyuanDiT | Hidden-only, control samples force compute | Caches normally | ControlNet samples compute fully |
-| QwenImage-ControlNet | Default streams, ControlNet samples force compute | Caches without samples | ControlNet sample passes compute fully |
-| QwenImage21 | Default extract/cached KV lifecycle | Normal and prefix-KV passes cache | `extract` and first `cached` pass compute fully; parallelism selects the normalized surface |
-| WanVACE | `control_hidden_states` forces compute | Full-compute passthrough | Every hint is applied exactly once outside skipped blocks |
-| WanAnimate2 | Conditional layer skip, extract/cached KV | Sampled passes cache with CFG-local layer-9 skip | `extract` is auxiliary full compute and invalidates old residuals; parallel use is not refused (not verified with real weights) |
-| LTX2 | `audio_hidden_states` as second stream; text conditioning read-only | Video and audio streams cache together | STG, modality isolation and changed-coordinate tiles are auxiliary full compute |
-| Echo | Reuses LTX2 contract | Caches normally | Same auxiliary semantics as LTX2 |
-| BriaFibo | `force_compute_all=True` | Safe full-compute passthrough | Stock loops rewrite streams between block calls |
-| BriaFibo2 | `x` hidden stream, per-layer text bundles retained | Caches normally | Injection bundles stay inside stock loop |
-| MotifVideo | Three local block stacks over shared module lists | All non-empty groups cache | Parallel use is not refused (not verified with real weights) |
-| ZImage-ControlNet | `x` hidden stream, ControlNet samples force compute | Ordinary ZImage caches normally | ControlNet samples compute fully; parallel use is not refused (not verified with real weights) |
-| GLM-Image | KV mode read from `kv_caches[layer].mode` | Read and skip branches cache after refresh | `write` computes every layer; first `read` refreshes history |
-| Ernie-Image | `x` hidden-only stack | Caches normally | None |
-| SANA-WM stage 1 | `x` hidden-only stack, no functor needed | Caches normally | Positional conditioning remains in stock loop |
-| SANA-WM Refiner | Per-layer sliding-window KV | `inject` passes cache | Pre/post-RoPE captures compute fully; chunk-boundary `inject` refreshes history |
+| DiT | `dit.v2`; default two-stream `Pattern_3` | Caches normally | CP Ulysses/Ring (`cp_ulysses`, `cp_ring`), no TP |
+| Flux | `flux.v2`; ControlNet samples force compute | Caches normally | ControlNet block/single samples compute fully; CP Ulysses/Ring + TP |
+| Chroma | `chroma.v2`; same as Flux across dual/single stacks | Caches normally | ControlNet samples compute fully; CP Ulysses/Ring + TP |
+| Cosmos3-Omni | `cosmos3.v2`; `gen_seq` hidden, `und_seq` encoder, output slot 1 | Caches denoised generation stream and encoder stream | No parallel planner |
+| HiDream | `hidream.v2`; loop-stream work lifted into explicit outer/inner block forwards | Caches normally with real hits | No full-compute fallback; no parallel planner |
+| HunyuanDiT | `hunyuan_dit.v2`; default dual-stream contract, ControlNet samples force compute | Caches normally | ControlNet samples compute fully; TP only |
+| QwenImage-ControlNet | `qwen_image_controlnet.v2`; targets the base `QwenImageTransformer2DModel` (plain Qwen-Image shares the surface), ControlNet samples force compute | Caches without samples | ControlNet sample passes compute fully; CP Ulysses + TP (no ring, so ring is rejected for plain Qwen-Image too) |
+| QwenImage21 | `qwen_image21.cp`; extract/cached KV lifecycle | Normal and prefix-KV passes cache | `extract` and first `cached` pass compute fully; parallelism selects the normalized surface; CP Ulysses + TP |
+| WanVACE | `wan_vace.v2`; per-layer indexed control hints replace the mutable pop list | Caches with hints normally | Every hint resolves by layer index exactly once; CP Ulysses/Ring + TP |
+| WanAnimate2 | `wan_animate_2.v2`; conditional layer skip, extract/cached KV | Sampled passes cache with CFG-local layer-9 skip | `extract` is auxiliary full compute; `wan_animate_2.cp` is required for CP Ulysses; CP Ulysses + TP (no ring) |
+| LTX2 / Echo | `ltx2.v2`; `audio_hidden_states` second stream, read-only text conditioning, geometry/auxiliary inputs declared | Video and audio streams cache together | STG, modality isolation and changed-coordinate tiles are auxiliary full compute; CP Ulysses/Ring + TP |
+| BriaFibo | `bria_fibo.v2`; loop-lift pass folds per-layer text projections into explicit block forwards | Caches normally with real hits | No full-compute fallback; CP Ulysses + TP (no ring) |
+| BriaFibo2 | `bria_fibo2.v2`; `x` hidden stream, per-layer text bundles retained | Caches normally | Injection bundles stay inside stock loop; CP Ulysses + TP (normalized CP needs no extra pass) |
+| MotifVideo | `motif_video.v2`; three local block stacks over shared module lists | All non-empty groups cache | `motif_video.cp` required for CP Ulysses; CP Ulysses + TP (no ring) |
+| ZImage-ControlNet | `zimage_controlnet.v2`; `x` hidden stream, ControlNet samples force compute | Ordinary ZImage caches normally | ControlNet samples compute fully; CP Ulysses/Ring + TP |
+| GLM-Image | `glm_image.v2`; KV mode read from `kv_caches[layer].mode` | Read and skip branches cache after refresh | `write` computes every layer; first `read` refreshes history; TP only |
+| Ernie-Image | `ernie_image.v2`; `x` hidden-only stack | Caches normally | CP Ulysses + TP (no ring) |
+| SANA-WM Refiner | `sana_wm_refiner.v2`; per-layer sliding-window KV, no parallel support | `inject` passes cache | Pre/post-RoPE captures compute fully; chunk-boundary `inject` refreshes history; no CP/TP |
+| SANA-WM stage 1 | Stock `x` hidden-only contract (no legacy pass file) | Caches normally | Positional conditioning remains in stock loop; CP structurally refused, TP supported |
 
 The coverage is verified by CPU tests that instantiate tiny real diffusers classes with random weights, without loading checkpoints or accessing the network:
 
@@ -291,6 +304,7 @@ The coverage is verified by CPU tests that instantiate tiny real diffusers class
 - `tests/api/test_cache_v2_kv_functors.py`: QwenImage ControlNet/2.1, WanVACE/WanAnimate2, LTX2/Echo.
 - `tests/api/test_cache_v2_stream_functors.py`: BriaFibo/BriaFibo2, MotifVideo, ZImage-ControlNet.
 - `tests/api/test_cache_v2_state_functors.py`: GLM-Image, Ernie-Image, SANA-WM stage 1/refiner.
+- `tests/api/test_cache_v2_normalized_passes.py`: lifecycle, explicit parallel axes, scheduling-field precedence/conflict guards, legacy-pass-to-surface binding, explicit-contract attachment behavior, `mc=0`/hit checks for the basic/stream/state harness families, and `auto=True` deferred/eager surface preservation (including HiDream and WanAnimate2 canonicalizing surfaces). The remaining families' hit/KV behavior is covered by the kv/state suites above.
 
 The v2 regression matrix is exercised by the files above. It checks `mc=0` bit-exactness against stock output, verifies that v2 never applies a v1 lowering wrapper (PatchFunctor) while a fresh v1 model still does, asserts real `cached_steps > 0` with `compute_blocks < dispatch_blocks` for cacheable paths, requires `compute_blocks == dispatch_blocks` for forced paths, and validates per-layer KV population and output numerics on hit passes.
 
@@ -298,12 +312,12 @@ The v2 regression matrix is exercised by the files above. It checks `mc=0` bit-e
 
 - **Cache type**: v2 currently implements DBCache scheduling. SoftCache's transformer-level padded calls are explicitly rejected.
 - **Compile and graphs**: regional `compile_repeated_blocks` (`--compile-config 'transformer'`) and whole-module `torch.compile(..., fullgraph=False)` are supported: per-block Python scheduling and cache decisions stay outside compiled graphs, computed block bodies are traced into compiled regions, and skipped blocks are reconstructed from cached state. Per-block scheduling requires Python graph breaks, so `fullgraph=True` and CUDA Graph are rejected for v2 (use `fullgraph=False` / regional compile, or mode=v1). A transformer already compiled with `fullgraph=True` is refused while `enable_cache` runs and again at v2 install if a compiled marker appears before the first forward; left to Dynamo the failure would surface during tracing, after the dispatchers were installed, as `Unsupported: Skip calling torch.compiler.disable()d function`. Compiling with `fullgraph=True` after the cache is already installed can only be reported by Dynamo while tracing. Stacks whose blocks hold per-layer tensors of differing shapes may trigger per-shape Dynamo specializations past `recompile_limit` and fall back to eager with numerically correct output.
-- **Parallelism**: v2 wraps the block callable a planner leaves in place, so CP, TP and their combination run on top of the per-block dispatch; the contract carries no parallel refusal. A planner that rewrites the block forward does not change the block's I/O contract (parameter names, output slots) which is what v2's dispatch reads, and the hit decision is already all-reduced across ranks (`CachedContextManager.similarity`). A normalized surface still declares which axes it accepts (`allowed_parallel_axes`) and which pass each axis requires (`required_passes_by_axis`); for Qwen-Image 2.1 the stock surface selects the `qwen_image21.cp` normalized surface automatically when parallelism is requested, so `--parallel-config 'ulysses=2' --cache-config 'DBCache,mode=v2'` resolves it without a process-level switch. Verified on real hardware at default size: Qwen-Image 2.1 CP2 4.14 s / CP2+compile 3.66 s / TP2 4.73 s / TP2+compile 4.27 s / CP2+TP2 3.02 s / CP2+TP2+compile 2.73 s (all with `Cache V2 Stats` 6400 / 2370 / 200 / 130 / 10, identical to single card; its normalized surface allows `cp_ulysses` and `tp` but no ring); FLUX.1-dev CP2+compile 5.27 s / CP4 (Ulysses4) 3.54 s / CP4+compile 3.18 s / TP2 5.85 s / TP2+compile 5.16 s / Ring2 5.46 s / Ring2+compile 4.99 s / Ring4 4.31 s / Ring4+compile 4.07 s / USP (Ulysses2 + Ring2) 3.56 s / USP+compile 3.36 s (all with `Cache V2 Stats` 7980 / 4620 / 140 / 60 / 0, identical across ranks). The FLUX Ring/USP arms use the default native attention backend; cache-dit's Sol-Attn backend remains pure-Ulysses only. An axis cache-dit cannot identify is reported once as a warning; other models' CP4/ring/USP combinations and ring on normalized surfaces remain unverified.
+- **Parallelism**: v2 wraps the block callable a planner leaves in place, so CP, TP and their combination run on top of the per-block dispatch; the contract carries no parallel refusal. A planner that rewrites the block forward does not change the block's I/O contract (parameter names, output slots) which is what v2's dispatch reads, and the hit decision is already all-reduced across ranks (`CachedContextManager.similarity`). A normalized surface still declares which axes it accepts (`allowed_parallel_axes`) and which pass each axis requires (`required_passes_by_axis`); all 18 registered v2 surfaces declare them explicitly, with unsupported axes fail-closed (for example HiDream/Cosmos3/SANA-WM Refiner allow none, HunyuanDiT/GLM-Image allow only `tp`, and Qwen-Image 2.1/BriaFibo/WanAnimate2/MotifVideo/Ernie-Image allow `cp_ulysses` + `tp` without ring). For Qwen-Image 2.1 the stock surface selects the `qwen_image21.cp` normalized surface automatically when parallelism is requested, so `--parallel-config 'ulysses=2' --cache-config 'DBCache,mode=v2'` resolves it without a process-level switch. Verified on real hardware at default size: Qwen-Image 2.1 CP2 4.14 s / CP2+compile 3.66 s / TP2 4.73 s / TP2+compile 4.27 s / CP2+TP2 3.02 s / CP2+TP2+compile 2.73 s (all with `Cache V2 Stats` 6400 / 2370 / 200 / 130 / 10, identical to single card; its normalized surface allows `cp_ulysses` and `tp` but no ring); FLUX.1-dev CP2+compile 5.27 s / CP4 (Ulysses4) 3.54 s / CP4+compile 3.18 s / TP2 5.85 s / TP2+compile 5.16 s / Ring2 5.46 s / Ring2+compile 4.99 s / Ring4 4.31 s / Ring4+compile 4.07 s / USP (Ulysses2 + Ring2) 3.56 s / USP+compile 3.36 s (all with `Cache V2 Stats` 7980 / 4620 / 140 / 60 / 0, identical across ranks). The FLUX Ring/USP arms use the default native attention backend; cache-dit's Sol-Attn backend remains pure-Ulysses only. An axis cache-dit cannot identify is rejected when the surface allows no parallel axes and reported once as a warning (validating only identifiable axes) when the surface allows at least one; other models' CP4/ring/USP combinations and ring on normalized surfaces remain unverified.
 - **Fused Qwen-Image 2.1**: cache-dit's fused `_QwenImage21Pipeline` / fused transformer explicitly rejects `mode="v2"`; use the stock `QwenImage21Pipeline` with v2 or use v1.
 - **Model semantics**: do not rely on automatic generic probing to invent KV, control or auxiliary semantics. Registered adapters carry the required `V2Contract`; complex custom models should provide an explicit contract. `AutoBlockAdapter` adopts a registered contract only when its stream names match what the probe observed, and refuses a contract that contradicts it; a hidden-only probe pattern (`Forward_H_only`) never reads `encoder_name`, so the default contract's encoder name is not treated as a conflict for Qwen-Image 2.1's hidden-only blocks; see [Unified Cache APIs](./CACHE_API.md#autoblockadapter-under-cache-v2).
 - **Quantization and offload**: TorchAO `float8_per_row` × v2 is verified on FLUX.1-dev and Qwen-Image 2.1 at default size; generic `layerwise` offload × v2 is verified on FLUX.1-dev only (see the table below). SVDQuant, cache-dit native FP8/FP4, MXFP4, `cpu_offload`, `sequential_cpu_offload` and the AdaLN modes are not verified with v2. `enable_cache` must run before quantization and before offload.
-- **Zero-hit passes are intentional**: HiDream, BriaFibo, WanVACE and control/KV-writing/auxiliary passes may always report zero cached steps because their stock loop requires full computation.
-- **V1 rewrite irreversibility**: a v1 lowering pass rewrites the model in place and `disable_cache` cannot undo it; recreate the model if you need the unpatched surface back. A transformer rewritten by a v1 lowering pass outside a parallel plan is rejected by v2; a rewrite installed by a parallel planner is accepted, because v2 wraps the block callables left in place.
+- **Zero-hit passes are intentional**: ControlNet-sample passes, KV `extract`/`write` passes, control-hint passes that cannot be proven cache-stable and auxiliary/geometry passes may always report zero cached steps because the contract gate forces full computation. HiDream, BriaFibo and WanVACE now canonicalize their loop-side work on registered v2 surfaces, so their ordinary passes cache normally (`cached_steps > 0`, `forced_compute_passes == 0`).
+- **V1 rewrite irreversibility**: a v1 lowering pass rewrites the model in place and `disable_cache` cannot undo it; recreate the model if you need the unpatched surface back. A transformer rewritten by a v1 lowering pass outside a parallel plan is rejected by v2. A parallel planner rewrite is accepted only for adapters that explicitly declare that rewrite v2-safe (Wan-Animate-2); adapters that require a normalized surface fail closed otherwise, so recreate the model before enabling v2.
 - **Floating point**: cached hit reconstruction can differ from full computation by a few ulps due to reassociation; `mc=0` and forced full-compute passes are exact against stock execution.
 
 For general cache APIs and AutoBlockAdapter usage, see [Unified Cache APIs](./CACHE_API.md). For the base residual-caching algorithm, see [DBCache Design](./DBCACHE_DESIGN.md).

@@ -1,6 +1,6 @@
 # Cache V2：逐 block 调度的 caching 基础设施重写
 
-> 状态：**已落地**（`src/cache_dit/caching/v2/`；模型特定改写已统一为 `src/cache_dit/normalization/passes/` 的 Normalize Pass，旧 v1 兼容入口为 `src/cache_dit/caching/v1/lowering/`）。
+> 状态：**已落地**（`src/cache_dit/caching/v2/`；模型特定改写已统一为 `src/cache_dit/normalization/passes/` 的 Normalize Pass，旧 v1 兼容入口为 `src/cache_dit/caching/v1/lowering/`；18 个旧 functor 族已全部迁移并注册 `v2-normalized` surface，其中 17 个由 adapter 按精确 target 自动挂载 recipe，Qwen-Image 2.1 保留显式 `qwen_image21.cp` surface）。
 > 范围：**整个 `src/cache_dit/caching/` 基础设施的 v2 重写**，不是 `AutoBlockAdapter` 的补丁。
 > 目标：在功能不回退的前提下，评分粒度从整组 blocks 变为逐 block，使 v2 多数模型不再需要 v1 归一化 pass。
 > 硬约束：**公开 API 兼容**（`enable_cache` / `BlockAdapter` / `DBCacheConfig` / `summary` / CLI 全部不变）。
@@ -57,7 +57,7 @@ v2:  transformer.blocks           → 原样（N 个 block）               # �
 
 `for block in blocks:` 照常跑 N 圈，循环体内的一切（per-index 取值、状态累积、`continue`、临时量、第二个 module 调用）全部照常执行。
 
-**AutoBlockAdapter 与 cache mode（2026-12-15 实测）**：v1 的塌缩语义决定了 auto 在 v1 下必须继续拒绝循环体操作、状态累积、逐层参数和循环内第二个 module（probe invariants + AST + probe guard）。v2 不塌缩循环，`AutoBlockAdapter` 在这些点跳过 v1-only 检查与 probe guard，循环体内操作仍按层执行且可正常缓存（实测 loop-body `append` 每层调用、`cached_steps > 0`）；pattern inference 仍保留，block 之间改写 hidden stream 这类无法证明逐 block I/O 契约的栈仍被拒绝。`enable_cache` 会把实际 `cache_config.mode` 传给延迟探针（与预置 `cache_mode` 冲突即报错）；目标 v2 的 eager probe 必须显式传 `cache_mode="v2"`。
+**AutoBlockAdapter 与 cache mode（2026-12-15 实测，2026-12-16 扩展迁移）**：v1 的塌缩语义决定了 auto 在 v1 下必须继续拒绝循环体操作、状态累积、逐层参数和循环内第二个 module（probe invariants + AST + probe guard）。v2 不塌缩循环，`AutoBlockAdapter` 在这些点跳过 v1-only 检查与 probe guard，循环体内操作仍按层执行且可正常缓存（实测 loop-body `append` 每层调用、`cached_steps > 0`）；pattern inference 仍保留，block 之间改写 hidden stream 这类无法证明逐 block I/O 契约的栈仍被拒绝。`enable_cache` 会把实际 `cache_config.mode` 传给延迟探针（与预置 `cache_mode` 冲突即报错）；目标 v2 的 eager probe 必须显式传 `cache_mode="v2"`。v2 下 `AutoBlockAdapter` 在 probe/并行前先解析注册 adapter 并应用其 `v2_normalization` recipe（延迟路径用构造/`enable_cache` 时的 requested axes），probe 按 normalized surface 的 `hidden_name`/`encoder_name` 观测；eager/deferred 均落同一 surface。
 
 ### 2.2 协调器状态机
 
@@ -178,6 +178,10 @@ class BlockCursor:
 
 ## 5. PatchFunctor 退役分类
 
+> 最终落地状态（2026-12-16）：18 个旧 functor 族均已迁移到 `cache_dit.normalization` 的
+> `v2-normalized` surface，必要时新增版本化 v2 pass；v1 `PatchFunctor` 兼容入口保留给 mode=v1。
+> 下文 A/B/C 分类是设计期分析，不代表仍缺迁移。
+
 18 个 functor **不是都能拿掉**。诚实分类如下（依据：functor 改的是「循环体」还是「block 契约」还是「语义选择」）。
 
 ### A 类：纯循环体补偿 → v2 自动解决，可退役（15 个）
@@ -282,7 +286,7 @@ def install(transformer, stack_name, coordinator):
 
 ### 6.4 与 CP / TP / 量化的交互
 
-- **CP**：v1 要求 `Bn >= 1`（`cache_interface.py::check_min_bn_blocks`）且 Fn 残差按 split hook 切分。v2 的跳过区间不变，但「被跳过的 block 不执行」意味着 CP 的 per-block 通信也一并跳过——需要确认这与 v1 的整段跳过在数值上等价。**2026-12-16 收口**：`V2Contract.reject_parallel` 已整体移除，CP/TP/hybrid 直接跑在 per-block dispatch 上；`NormalizedModelContract.allowed_parallel_axes` / `required_passes_by_axis` 只声明 normalized surface 的轴与必需 pass，不是并行开关。命中决策标量 `CachedContextManager.similarity` 已在各 rank 间 `all_reduce`，因此不会出现 rank 判决分叉；残余风险是 stock surface 未声明轴时不校验布局（未知轴仅告警一次），见覆盖矩阵。
+- **CP**：v1 要求 `Bn >= 1`（`cache_interface.py::check_min_bn_blocks`）且 Fn 残差按 split hook 切分。v2 的跳过区间不变，但「被跳过的 block 不执行」意味着 CP 的 per-block 通信也一并跳过——需要确认这与 v1 的整段跳过在数值上等价。**2026-12-16 收口**：`V2Contract.reject_parallel` 已整体移除，CP/TP/hybrid 直接跑在 per-block dispatch 上；`NormalizedModelContract.allowed_parallel_axes` / `required_passes_by_axis` 只声明 normalized surface 的轴与必需 pass，不是并行开关；18 个 v2 surfaces（17 自动挂载 + Qwen21 显式）已显式声明轴（无隐藏全轴默认，空集即 fail-closed；无法识别并行配置时，空集 surface 直接拒绝、非空集 surface 告警并仅校验可识别轴）。命中决策标量 `CachedContextManager.similarity` 已在各 rank 间 `all_reduce`，因此不会出现 rank 判决分叉；残余风险是 stock surface 未声明轴时不校验布局（未知轴仅告警一次），见覆盖矩阵。
 - **TP**：v1 的 `similarity()` 里 `mean_diff / mean_t1` 走 `all_reduce(AVG)`。v2 决策点仍在 Fn 段之后，语义不变。
 - **量化**：无显式耦合，但 per-block wrapper 与 TorchAO / SVDQ 替换 Linear 的顺序需要验证。
 - **compile**：v2 的调度与判定状态机放在 `@torch.compiler.disable` 的 `prepare_block_dispatch` / `finish_block_dispatch` 里（每次 block 两个 graph break），`original_forward` 留在被 trace 的 wrapper 路径中；regional compile（`compile_repeated_blocks` / `--compile-config 'transformer'`）与 whole-module `torch.compile(..., fullgraph=False)` 均可把 block 计算编进图（`full_graph=True` / CUDA Graph 仍拒绝）。wrapper 默认参数只放不透明 `__slots__` `BlockDispatchHandle` 与 captured `original_forward`：实测把可变容器/per-block int 默认参数或 bound-method `self` 放进被 trace 路径会生成 guard，撞默认 `recompile_limit=8` 后静默退回 eager；`self` 经 `_forward.__self__` 走结构化 guard 无 ID_MATCH。真正的重编译风险在逐 block 不同 tensor shape（按 shape 特化，默认 limit=8 时第 9 个起退回 eager；cache-dit CLI `set_compile_configs` 会把 limit 抬到 1024/8192）；当前验收只覆盖同构 stack。
@@ -474,28 +478,52 @@ FBC 的残差数学与 v1 `similarity()` **同式**：`diff = |r_t − r_prev|.m
 
 `docs/source/en/optimization/cache_dit.md` 对外承诺了 cache-dit 的字段名与默认值（`Fn_compute_blocks` / `Bn_compute_blocks` / `residual_diff_threshold` / `max_warmup_steps` / `TaylorSeerCalibratorConfig` / `enable_separate_cfg`），并写明「先 `enable_cache` 再 compile」。§4 的 API 兼容契约表应把这篇文档列为外部承诺面。
 
-## 12. 实现状态：声明式 stock contract 与全 functor CPU 验收
+## 12. 实现状态：Normalized-v2 全量迁移与 CPU 验收
 
 当前实现选择 `DBCacheConfig(mode="v2")`（别名 `block`），默认仍是 v1；v1 的全部
-`PatchFunctor` 保留，v2 在装配与运行中均不调用 functor，也不静默回退。与 §5 的早期分类相比，
-最终实现没有把「循环体照跑」等同于「一定可以命中」：只要循环在 block 调用外对演变流做
-add/cat/slice，跳块就会改变作用次数，因此必须由 adapter 的 `V2Contract` 声明 forced-only。
-HiDream、BriaFibo 和 WanVACE 的常规路径因此是安全全算；Flux/Chroma/HunyuanDiT/
-QwenImage-ControlNet/ZImage 只在 control samples 存在时全算。
+`PatchFunctor` 与 `caching/v1/lowering` 兼容层保留，v2 不调用它们，也不静默回退。18 个旧
+functor 族已全部迁移为注册在 `cache_dit.normalization` 的 `v2-normalized` surface：
 
-流别名和输出模板由 contract 显式描述：Cosmos3 跟踪 `gen_seq`/`und_seq`，LTX2/Echo 的第二
-缓存流是 `audio_hidden_states`，BriaFibo2/ZImage/Ernie 使用 `x`。Motif 使用未注册到
-transformer 的局部 `ModuleList` 切片共享原 block，v1 仍在 cachify 时应用原 functor，v2 不改变
-`state_dict`。QwenImage21 沿用默认 extract/cached 生命周期；WanAnimate2 的 extract 是不推进
-step 的辅助 pass，且换段后旧 residual 失效；SANA capture 与 GLM KV write 必须全算，后续 read /
-inject 在 pass 边界 refresh。LTX2 的 STG/modality isolation/坐标变化 tile 都是辅助全算。
+- **surface 是权威契约**：`NormalizedModelContract` 同时携带 stream/output、readonly、
+  conditional-skip、`force_compute_*`、`auxiliary_*`、geometry、KV 模式/refresh 字段及
+  `allowed_parallel_axes` / `required_passes_by_axis`。非 stock surface 存在时 `BlockContract` /
+  `BlockCoordinator` 全部读 surface 字段；legacy `V2Contract` 只作 stock fallback，非默认且冲突时由
+  `validate_surface_compatibility()` 拒绝。
+- **自动挂载**：`attach_v2_normalization()` 按精确 `ModelTargetSpec` 挂载 recipe；`BlockAdapterRegister`
+  与 adapter `__post_init__` 均调用（已有显式 recipe、显式冲突契约（保持调用方契约并告警）、
+  `_is_patched` 或混合/未注册 target 的模型跳过挂载）。HiDream/BriaFibo/WanVACE/WanAnimate2 等
+  `v2_normalization_required` adapter 若未能挂上对应 surface，会写入 `v2_unsupported_reason`
+  并在 v2 安装时 fail-closed 拒绝，而不是静默退回默认契约。`_is_patched` 的 transformer 只有在其
+  重写由并行 planner 安装且 adapter 显式声明 `v2_parallel_patch_safe=True`（当前仅 Wan-Animate-2）
+  时放行；部分 transformer patched、缺少并行标记、或 `v2_normalization_required` 且未声明 safe
+  的混合/已 patch 模型同样 fail-closed。Qwen-Image 2.1 仍按 requested parallel axes / 已有
+  record 选择 `qwen_image21.cp`。
+- **v2 pass 约束**：`topology="preserve"`、`state_dict_policy="unchanged"`、不得设置
+  `_is_patched`；`apply_v2()` 不新增注册 module/buffer，不复制旧 v1 的 `state_dict` delta。
+- **metadata-only surfaces**：DiT、Flux、Chroma、Cosmos3-Omni、HunyuanDiT、QwenImage-ControlNet、
+  BriaFibo2、LTX2/Echo、ZImage-ControlNet、Ernie-Image、SANA-WM Refiner、GLM-Image 声明流名/输出槽位/
+  辅助/KV/几何语义，不改 forward。
+- **真实 canonicalize pass**：HiDream/BriaFibo 把 loop 内 stream 拼接、逐层 text projection 等下沉为
+  显式 outer block forward；WanVACE 把可变 `control_hidden_states_list.pop()` 改为按层索引 dict；WanAnimate2
+  保持 per-layer KV 与 CFG layer-9 条件跳过并将 CP 作为 pass；MotifVideo CP 把 sliced stack 拆为
+  tuple block 视图并安装 CP 布局。HiDream/BriaFibo/WanVACE 的常规 pass 因此真实命中
+  （`cached_steps>0`、`forced_compute_passes==0`）。仍按 surface 强制全算的只剩特殊输入/模式：
+  ControlNet samples（`flux/chroma/hunyuan_dit/qwen_image_controlnet/zimage_controlnet`）、GLM
+  `write`、WanAnimate2 `extract`、SANA capture、LTX2 STG/auxiliary/geometry 等。
+- **并行轴显式且 fail-closed**：18 个 v2 surfaces（17 自动挂载 + Qwen21 显式）都显式声明
+  `allowed_parallel_axes`（无支持即 `frozenset()`；未知并行配置在空集 surface 下直接拒绝，非空集
+  surface 告警并校验可识别轴），`required_passes_by_axis` 只允许在 allowed 轴内声明；Qwen21/WanAnimate2/MotifVideo
+  的 CP pass 由 planner 通过 `ensure_parallel_normalization()` 安装（CP pass 声明 `requires` 对应 surface pass），
+  normalized 模型不再走 legacy PatchFunctor，unnormalized/stock 模型保留原 fallback。
 
-验收不依赖真实权重：`tests/api/test_cache_v2_basic_functors.py`、`test_cache_v2_kv_functors.py`、
-`test_cache_v2_stream_functors.py`、`test_cache_v2_state_functors.py` 用真实 diffusers 类的
-tiny/random CPU 实例覆盖 18 个具体 functor 家族及 Echo 复用路径。每族检查 `mc=0` 对 stock
-逐比特等价、v2 零 functor、v1 仍 patch；可缓存路径必须 `cached_steps>0` 且
-`compute<dispatch`，forced-only 路径必须 `compute=dispatch` 且零命中。通用 v2 与四组模型矩阵
-合计 153 项通过；完整 API 回归还必须从仓库根目录运行，避免工作区同名源码目录遮蔽已安装包。
+验收不依赖真实权重：`tests/api/test_cache_v2_normalized_passes.py` 覆盖全部 18 个 surface 的生命周期
+（注册、surface/pass 字段、legacy→v2 绑定、无 `_is_patched`、state_dict keys 不变、disable→enable 可重入、
+explicit axes 与未知轴边界、scheduling field 优先级/冲突校验、显式契约冲突挂载、CP pass `requires`），
+并对 basic/stream/state harness 族断言 `mc=0` 与 stock 逐比特、真实命中计数、auto eager/deferred
+（含 HiDream/WanAnimate2 canonicalizing surface）与 v1 auto 探测流名隔离；其余族行为由
+`test_cache_v2_{basic,kv,stream,state}_functors.py` 与 `test_model_normallization_passes.py` 覆盖。
+完整 API 回归必须从仓库根目录运行，避免工作区同名源码目录遮蔽已安装包；真实权重 E2E 仅 FLUX.1-dev /
+Qwen-Image-2.1 有本地权重时按覆盖矩阵补测。
 
 ### compile 状态（2026-12-15）
 

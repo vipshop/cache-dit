@@ -57,6 +57,7 @@ def bria_fibo_adapter(pipe, **kwargs) -> BlockAdapter:
   from ...v1.lowering import BriaFiboPatchFunctor
 
   _relaxed_assert(pipe.transformer, BriaFiboTransformer2DModel)
+  kwargs["v2_normalization_required"] = True
   return BlockAdapter(
     pipe=pipe,
     transformer=pipe.transformer,
@@ -70,10 +71,7 @@ def bria_fibo_adapter(pipe, **kwargs) -> BlockAdapter:
     ],
     check_forward_pattern=False,  # single blocks are patched to Pattern_1 later
     patch_functor=BriaFiboPatchFunctor(),
-    # The stock double/single loops rewrite the streams between block calls; the functor
-    # absorbs those updates into each block, which v2 never does, so every pass must compute
-    # every block (safe passthrough instead of a cached reconstruction).
-    v2_contract=V2Contract(force_compute_all=True),
+    # v2 uses the normalized surface pass to fold the per-layer stream updates into the blocks.
     **kwargs,
   )
 

@@ -1,9 +1,9 @@
 """Cache v2 must schedule the stock block loops without any v1 `PatchFunctor`.
 
 The six families below are the ones whose v1 integration rewrites `transformer.forward` through a
-`PatchFunctor` (DiT, FLUX, Chroma, Cosmos3-Omni, HiDream, HunyuanDiT). Cache v2 only wraps the
-per-block callables and keeps the upstream loop, so each family must install, decide and cache on
-the *stock* module while the functor is never applied.
+`PatchFunctor` (DiT, FLUX, Chroma, Cosmos3-Omni, HiDream, HunyuanDiT). Cache v2 never applies the
+functor: it schedules the registered normalized surface, which may canonicalize the loop into
+explicit block forwards (HiDream) while leaving the `state_dict` key set untouched.
 
 Every test builds a real but tiny diffusers transformer with random weights on CPU: no
 `from_pretrained`, no network, and the assertions are exact (`torch.equal`) where the v2 path runs
@@ -37,8 +37,8 @@ _FUNCTORS = {
   "hunyuan": "HunyuanDiTPatchFunctor",
 }
 
-# HiDream holds functional loop updates outside the block calls, so it can never take a cache hit.
-_CACHEABLE = ("dit", "flux", "chroma", "cosmos", "hunyuan")
+# HiDream is now normalized to a canonical block surface, so it caches too.
+_CACHEABLE = ("dit", "flux", "chroma", "cosmos", "hidream", "hunyuan")
 
 
 def _dit():
@@ -300,8 +300,16 @@ def test_v2_never_applies_the_v1_patch_functor(family, monkeypatch):
 
   assert spy == []
   assert getattr(transformer, "_is_patched", False) is False
-  assert "forward" not in transformer.__dict__
-  assert transformer.forward == stock_forward
+  normalized = adapter.v2_contract.normalized_surface
+  assert normalized.surface_id != "stock"
+  if family == "hidream":
+    from cache_dit.normalization import PassRef
+
+    assert "forward" in transformer.__dict__
+    assert PassRef("hidream.v2", 1) in transformer._cache_dit_normalization.applied_passes
+  else:
+    assert "forward" not in transformer.__dict__
+    assert transformer.forward == stock_forward
   assert sorted(transformer.state_dict()) == stock_keys
   assert transformer._cache_dit_v2_installed
   cache_dit.disable_cache(adapter)
@@ -356,24 +364,29 @@ def test_v2_real_cache_hits_reproduce_the_stock_outputs(family):
   cache_dit.disable_cache(adapter)
 
 
-def test_hidream_force_compute_all_keeps_every_pass_uncached():
+def test_hidream_v2_normalized_surface_caches():
   stock, stock_inputs = _build("hidream")
   cached, cached_inputs = _build("hidream")
   with torch.no_grad():
     expected = _flat(stock(**stock_inputs))
 
   adapter = _enable(cached, "v2")
-  assert adapter.v2_contract.force_compute_all is True
+  assert adapter.v2_contract.force_compute_all is False
+  assert adapter.v2_contract.normalized_surface.surface_id == "hidream.v2"
+  assert adapter.v2_normalization is not None
   passes = 4
-  for _ in range(passes):
-    _assert_outputs_close(_run(cached, cached_inputs), expected, atol=0.0)
+  outputs = [_run(cached, cached_inputs) for _ in range(passes)]
 
+  for output in outputs:
+    _assert_outputs_close(output, expected)
+  assert _total(cached, "forced_compute_passes") == 0
+  assert _total(cached, "cached_steps") > 0
+  assert _total(cached, "compute_blocks") < _total(cached, "dispatch_blocks")
   for item in _stats(cached):
-    assert item["forced_compute_passes"] == passes
-    assert item["cached_steps"] == 0
-    assert item["compute_blocks"] == item["dispatch_blocks"]
+    assert item["cached_steps"] > 0
+    assert item["compute_blocks"] < item["dispatch_blocks"]
+    assert item["forced_compute_passes"] == 0
     assert item["decisions"] == passes
-  assert _context(cached).get_cached_steps() == []
   cache_dit.disable_cache(adapter)
 
 

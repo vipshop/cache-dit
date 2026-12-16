@@ -1317,3 +1317,34 @@ def test_v2_auto_propagates_unexpected_factory_errors():
                      probe_inputs=_inputs(),
                      probe_now=True,
                      cache_mode="v2")
+
+
+def test_v2_auto_probe_reads_explicit_contract_stream_names():
+  """Without a surface, the probe reads the explicit contract's hidden/encoder names."""
+
+  class _XBlock(torch.nn.Module):
+
+    def forward(self, x):
+      return x + 1
+
+  class _XTransformer(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.transformer_blocks = torch.nn.ModuleList([_XBlock() for _ in range(2)])
+
+    def forward(self, hidden_states, return_dict=False):
+      x = hidden_states
+      for block in self.transformer_blocks:
+        x = block(x)
+      return x
+
+  adapter = AutoBlockAdapter(
+    transformer=_XTransformer(),
+    probe_inputs=_inputs(),
+    probe_now=True,
+    cache_mode="v2",
+    v2_contract=V2Contract(hidden_name="x", encoder_name=None),
+  )
+  assert adapter.blocks_name == ["transformer_blocks"]
+  assert adapter.v2_contract.hidden_name == "x"

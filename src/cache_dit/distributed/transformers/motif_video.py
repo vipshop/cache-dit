@@ -61,13 +61,23 @@ def _cp_is_armed(processor) -> bool:
 
 
 def _ensure_patched(transformer: torch.nn.Module) -> None:
-  """Apply the Motif-Video patch functor if it has not run yet (idempotent).
+  """Ensure the CP layout for a stock or normalized Motif-Video transformer.
 
-  The CP plan and the TP layer plans address the `_motif_single_*` sub-modules the functor
-  creates; when parallelism is applied before `enable_cache`, the functor would otherwise be
-  skipped (`check_parallelized`), so every planner applies it itself first.
+  A normalized-v2 model has already been rewritten by its normalization pass, so the CP layout is
+  added as a parallel normalization pass instead of running the legacy PatchFunctor (which would
+  set `_is_patched` and stale the normalization record). Unnormalized v1 / standalone models keep
+  the legacy functor.
+
+  :param transformer: Transformer whose CP forward layout is being prepared.
   """
 
+  record = getattr(transformer, "_cache_dit_normalization", None)
+  if record is not None and getattr(record, "surface_id", "stock") != "stock":
+    from ...normalization import MOTIF_VIDEO_CP_PASS
+    from ...normalization.parallel import ensure_parallel_normalization
+
+    ensure_parallel_normalization(transformer, MOTIF_VIDEO_CP_PASS)
+    return
   if not getattr(transformer, "_is_patched", False):
     MotifVideoPatchFunctor().apply(transformer)
 

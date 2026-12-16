@@ -1,8 +1,9 @@
 # Cache V2 覆盖性支持与测试矩阵（未来工作清单）
 
 > 状态：**覆盖规划与缺口台账**，不是已通过声明；基线为 2026-12-15 cache-dit `dev`
-> （含 v2 compile 修复 `c14eac3d` / issue #1547 / PR #1548）。每次推进一条 lane 都要按当前 HEAD
-> 重新核对状态，并把新证据回写到本文件。
+> （含 v2 compile 修复 `c14eac3d` / issue #1547 / PR #1548）。2026-12-16 已补充 18 个旧 functor 族的
+> normalized-v2 surface 全量迁移与 CPU tiny 验收（`test_cache_v2_normalized_passes.py`），每次推进一条
+> lane 都要按当前 HEAD 重新核对状态，并把新证据回写到本文件。
 >
 > 范围：`DBCacheConfig(mode="v2")` 与 **并行（CP / TP / USP / CP+TP）、量化、layerwise offload、
 > 更多模型 E2E** 的覆盖性支持与验收矩阵。`fullgraph=True` 与 CUDA Graph 对 v2 继续拒绝（逐 block
@@ -48,25 +49,33 @@
 |---|---|---|
 | 单卡 v2 eager / compile（stock FLUX.1-dev、stock Qwen-Image-2.1） | ✅ verified | `tests/api/test_cache_v2.py`（170 passed，含 18 compile 相关；`CUDA_VISIBLE_DEVICES=""` 下 compile 子集 18 passed）；E2E 见 `.tmp/v2_guards/flux_v2*.log` / `.tmp/v2_guards/qwen21_v2*.log`：FLUX v2 eager 9.72s / fp8+compile 4.18s，Qwen21 v2 6.34s / fp8+compile 3.47s |
 | 单卡 v2 生命周期 / 模式继承 / 多 stack / CP residual hook CPU 单测 | ✅ verified | `tests/api/test_cache_v2.py`（tiny CPU 模型，非真机权重） |
-| 18 个 v1 functor 族 × v2 stock contract | ⚠️ partial | CPU tiny real diffusers 类：`test_cache_v2_{basic,kv,state,stream}_functors.py`；无真机权重 E2E |
+| 18 个 v1 functor 族 × normalized-v2 surface 全量迁移 | ✅ CPU tiny（2026-12-16） | 每族注册 `v2-normalized` surface（17 个按精确 target 自动挂载 + Qwen-Image 2.1 显式 `qwen_image21.cp`）：`tests/api/test_cache_v2_normalized_passes.py`（全部 18 族 lifecycle/显式 `allowed_parallel_axes`/scheduling field 优先级与冲突/legacy→v2 绑定、basic/stream/state 族的 `mc=0` 逐比特与真实命中、排除 `_is_patched`、auto eager+deferred 含 HiDream/WanAnimate2 canonicalize、显式契约冲突与 CP requires）；`test_cache_v2_{basic,kv,stream,state}_functors.py` 覆盖各族行为；HiDream/BriaFibo/WanVACE 由 safe full-compute 改为常规命中。仍无真机权重 E2E |
 | Qwen-Image-2.1 normalized-v2 `cp_ulysses` 2-rank parity | ✅ verified（tiny） | `tests/parallelism/test_qwenimage21_cp_normalized_tiny.py`：2 GPU，with/without KV cache 与 mask，`cached_steps>0` 命中档，KV head sharding 断言；需补真机权重 E2E |
 | CP 真机 E2E（Ulysses2 × v2 × eager/compile） | ✅ verified（2 rank） | `.tmp/v2_guards/qwen21_v2_cp2*.log` / `.tmp/v2_guards/flux_v2_cp2*.log`（2026-12-16 无 env，GPU 6/7）：FLUX.1-dev `flux` 1024²×28 CP2+compile 5.27s vs 单卡 eager 9.72s（PSNR/SSIM 见 `CACHE_API_V2.md`）；Qwen-Image-2.1 `qwen_image_21` 1024²×40 CP2 4.14s / CP2+compile 3.66s vs 单卡 6.34s；stats 与单卡一致（7980/4620/140/60/0 与 6400/2370/200/130/10），`cached_steps>0`、无 `recompile_limit`；目检正常 |
 | FLUX.1-dev CP4 / Ring-only / USP 真机 E2E（无 env） | ✅ verified（2026-12-16） | `.tmp/v2_parallel_extend/`：CP4（`ulysses=4`）eager 3.54s / compile 3.18s；ring=4 eager 4.31s / compile 4.07s；ring=2 eager 5.46s / compile 4.99s；USP（`ulysses=2,ring=2`）eager 3.56s / compile 3.36s。stats 全为 `7980/4620/140/60/0`，每个 rank 一致（`CACHE_DIT_FORCE_ONLY_RANK0_LOGGING=0` 采集）；PSNR/SSIM 见 `CACHE_API_V2.md`，目检正常；默认 native attention 后端 |
-| 其他模型 CP4/ring/USP 与归一化 surface 的 ring | ❓ untested | stock surface 无 `allowed_parallel_axes`（`validate_parallel()` 只校验 normalized surface 声明的轴）；Qwen-Image 2.1 normalized `qwen_image21.cp` 仅允许 `cp_ulysses` 与 `tp`，不支持 ring/USP |
+| 其他模型 CP4/ring/USP 与归一化 surface 的 ring | ⚠️ CPU 契约已声明；真机待测 | 18 个 v2 surfaces（17 自动挂载 + Qwen21 显式）均显式声明 `allowed_parallel_axes`（无默认全轴回退）：Qwen21/Ernie/QwenImage-ControlNet/BriaFibo/BriaFibo2/MotifVideo/WanAnimate2 允许 `cp_ulysses`+`tp`（无 ring）；Flux/Chroma/ZImage-ControlNet/WanVACE/LTX2 允许 CP Ulysses/Ring+TP；DiT 允许 CP Ulysses/Ring（无 TP）；HiDream/Cosmos3/SANA-WM Refiner 允许空集，HunyuanDiT/GLM-Image 仅 `tp`。除 FLUX/Qwen21 外尚未补真机多 rank 臂 |
 | TP | ✅ verified（2 rank，2026-12-16） | FLUX.1-dev TP2 5.85s / TP2+compile 5.16s；Qwen-Image-2.1 TP2 4.73s / TP2+compile 4.27s，stats `6400/2370/200/130/10` 与单卡一致，PSNR 30.94 / 30.92 dB。`V2Contract.reject_parallel` 已整体移除，TP 不再被契约拒绝；离线 CPU 守门见 `test_v2_accepts_a_parallelized_transformer` |
 | USP（ulysses + ring 混合） | ✅ verified（4 rank，2026-12-16） | FLUX.1-dev `ulysses=2,ring=2` 1024²×28 eager 3.56s / compile 3.36s，每 rank stats `7980/4620/140/60/0` 一致；其他模型与 Qwen21（不支持 ring）未测 |
 | CP+TP（hybrid） | ✅ verified（4 rank，2026-12-16） | Qwen-Image-2.1 `ulysses=2,tp=2`：eager 3.02s / compile 2.73s，stats `6400/2370/200/130/10` 与单卡一致，PSNR 30.94 / 30.92 dB（混合臂 SSIM 0.94158 / 0.94163，base 0.94152）。`NormalizedModelContract.allowed_parallel_axes` 现为 `{"cp_ulysses","tp"}`，`cp_ulysses` 才要求 pass |
 | auto adapter × `float8_per_row` × {CP2, TP2, CP2+TP2} × {eager, compile}（FLUX/Qwen21） | ✅ verified（2026-12-16） | `.tmp/v2_auto_parallel/`：FLUX auto+fp8 CP2 5.31 / 3.32s、TP2 5.85 / 3.28s、CP2+TP2 3.66 / 2.37s（两 context：`transformer_blocks` 2660/1580/140/60/0 + `single_transformer_blocks` 5320/3100/140/60/0）；Qwen21 3.62 / 2.53s、4.64 / 2.94s、2.72 / 2.51s（stats `6400/2370/200/130/10`）；每 rank 一致，PSNR/SSIM 见 `CACHE_API_V2.md`，目检正常。FLUX auto 需 `stacks_policy=all`（默认 longest 只缓存 single stack，残差 >0.12 零命中）；Qwen21 延迟 auto 现于并行前应用注册归一化 recipe，落 `qwen_image21.cp` surface（CPU 守门 `test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surface`）；2 GPU 复测 CP2+fp8 eager 3.60s、stats 同旧值，输出图与旧运行逐字节一致（`.tmp/v2_auto_parallel/qwen21_auto_fp8_cp2_eager_review.png`） |
 | 量化（TorchAO / cache-dit native / SVDQuant / MXFP4） | ⚠️ partial | TorchAO `float8_per_row` × v2 × {eager, compile} 已真机（2026-12-16，FLUX/Qwen21，见 §2）；SVDQ / native FP8/FP4 / MXFP4 / INT8/INT4 未验证；`enable_cache` 在 CLI 中先于量化 |
 | Layerwise offload（含各 offload 变体） | ⚠️ partial | generic `layerwise` × v2 × {eager, +compile} × {async, sync} 已真机（2026-12-16，FLUX，见 §2）；其余 offload 变体未验证 |
-| 更多模型 E2E | ⚠️ partial | 仅 stock FLUX / Qwen-Image-2.1 有真机 v2 E2E；16 个 adapter 文件显式声明 v2 contract，其余约 37 个 adapter 文件依赖 default contract 未收到真机验证 |
-| 已知 v2 拒绝/限制 | ⛔ / ⚠️ | `fullgraph=True`、CUDA Graph、SoftCache、fused Qwen-Image 2.1 明确拒绝；`reject_parallel` 已从 `V2Contract` 与全部 adapter 移除（2026-12-16）；forced-only 模型零命中（HiDream / Bria-Fibo / WanVACE 等）；异构 per-block tensor shape 可能触发 Dynamo 重编译上限退回 eager |
+| 更多模型 E2E | ⚠️ partial | 仅 stock FLUX / Qwen-Image-2.1 有真机 v2 E2E；18 个 v1 functor 族已有注册 normalized-v2 surface 并有 CPU tiny 验收（2026-12-16）；`tools/v2_adapter_audit.py` 当前 81 前缀 / 16 个源码显式 contract / 17 个按 target 自动挂载 surface / 无 recipe 的普通 adapter 保持 default contract 待真机盘点 |
+| 已知 v2 拒绝/限制 | ⛔ / ⚠️ | `fullgraph=True`、CUDA Graph、SoftCache、fused Qwen-Image 2.1 明确拒绝；`reject_parallel` 已从 `V2Contract` 与全部 adapter 移除（2026-12-16）；18 族已迁移 normalized-v2 surface，HiDream/BriaFibo/WanVACE 常规路径可命中，仅 ControlNet samples、KV `extract`/`write`、control/auxiliary/geometry 等特殊 pass 强制全算；异构 per-block tensor shape 可能触发 Dynamo 重编译上限退回 eager |
 
 ### 1.1 并行契约现状（实现前必须先查这里）
 
 - `BlockCoordinator.validate_parallel()` / `NormalizedModelContract`：`allowed_parallel_axes` 默认空集；
-  Qwen-Image-2.1 normalized surface 允许 `{"cp_ulysses","tp"}`，`cp_ulysses` 强制 `QWEN_IMAGE21_CP_PASS`，
-  `tp` 无 pass 要求。
+  全部 18 个 v2 surfaces（17 自动挂载 + Qwen21 显式）均显式声明（无隐藏全轴默认）。Qwen-Image-2.1 normalized surface
+  允许 `{"cp_ulysses","tp"}`，`cp_ulysses` 强制 `QWEN_IMAGE21_CP_PASS`，`tp` 无 pass 要求；WanAnimate2
+  与 MotifVideo 分别以 `wan_animate_2.cp` / `motif_video.cp` 要求 `cp_ulysses`；其余 surface 的轴声明见
+  §1 覆盖表与 `CACHE_API_V2.md` 覆盖矩阵。Planner 通过 `ensure_parallel_normalization()` 为已归一化模型
+  安装 CP pass，stock/legacy 模型保留原 PatchFunctor fallback，且禁止把 legacy functor 混入 normalized
+  record。
+- 契约与护栏：normalized surface 的 `force_compute_*` / `auxiliary_*` / geometry / KV 字段成为权威来源，
+  非 stock surface 存在时 `BlockContract` / `BlockCoordinator` 不再读 legacy `V2Contract` 调度字段；
+  `validate_surface_compatibility()` 拒绝非默认冲突；v2-normalized pass 必须 `topology="preserve"`、
+  `state_dict_policy="unchanged"` 且不得设置 `_is_patched`（`ModelNormalizer` 守门）。
 - `V2Contract.reject_parallel` / `rejected_parallel_axes` 已彻底移除（2026-12-16）：v2 wraps the block
   callable a planner leaves in place，CP/TP/混合并行都能在 per-block dispatch 上跑。`_is_patched` 拒绝恢复
   并收窄为「非并行 planner 改写」：并行 planner 安装的 PatchFunctor（`_is_parallelized` /
@@ -78,7 +87,8 @@
   `_inherit_registry_contract` 恢复发布；`enable_cache` 在并行 planner 之前预应用注册归一化 recipe，
   因此 `auto=True` 与注册 adapter 两条入口落同一 normalized surface（不退回 legacy PatchFunctor）。
 - `_parallel_axes()` 识别 `cp_ulysses`、`cp_ring`、`tp`；`unknown` 表示 `_is_parallelized()` 但没有
-  可识别的 config，stock surface 上报一次 warning。
+  可识别的 config，stock surface 上报一次 warning；normalized surface 允许空集时直接拒绝，允许非空集时
+  上报一次 warning 并仅校验可识别轴（兼容既有并行标记路径）。
 - `auto=True` 在 v2 下继承 registry contract 时，对观测到的 `Forward_H_only` stack 不把
   `encoder_name` 缺席当成冲突（Qwen-Image 2.1 的 block 只吃 `hidden_states`，默认 `V2Contract`
   仍写 `encoder_name="encoder_hidden_states"`）；双流栈上 `encoder_name=None` 按冲突拒绝。
@@ -103,7 +113,7 @@
 | CP+TP（hybrid） | ❓ | — | ✅ 4-rank（ulysses=2,tp=2）Qwen21 eager 3.02s / compile 2.73s，stats 与单卡一致；❓ 其他模型 | 其他模型、CP+TP+量化 | P2 |
 | 量化 | ❓ | ✅ TorchAO `float8_per_row` × v2 × {eager, compile}（2026-12-16，FLUX 7.99s / 4.18s，Qwen21 5.78s / 3.47s，stats 与未量化一致） | ❓ 量化×并行/offload | SVDQ、native FP8/FP4、MXFP4、INT8/INT4 | P2 |
 | Layerwise offload | ⚠️ `_old_forward` 所有权单测 | ✅ generic `layerwise` × v2 × {eager, +compile} × {async, sync}（2026-12-16，FLUX 11.61s/22.54GB vs 17.37s/2.68GB，stats 一致） | ❓ offload × 并行 / 其余变体 | `cpu_offload`/`sequential`/`adaln_*`/`device_map`/`svdq`、skip 时 prefetch 白搬运的埋点量化 | P2 |
-| 更多模型 E2E | ⚠️ 18 functor 族 tiny | ⚠️ 仅 2 模型 | ❓ 多模型 × 并行/量化/offload | 模型分波次 + default-contract adapter 审计（`tools/v2_adapter_audit.py`：81 前缀中 20 个显式、61 个默认）+ forced-only 策略 | P1 / P2 |
+| 更多模型 E2E | ✅ 18 functor 族 normalized surfaces CPU tiny（2026-12-16） | ⚠️ 仅 2 模型 | ❓ 多模型 × 并行/量化/offload | 模型分波次 + adapter 审计（`tools/v2_adapter_audit.py`：81 前缀，16 源码显式 + 17 自动挂载 surface，65 default-only；仍强制特殊输入/模式全算的 surface：`chroma.v2`/`flux.v2`/`hunyuan_dit.v2`/`qwen_image_controlnet.v2`/`zimage_controlnet.v2` 的 ControlNet samples、`glm_image.v2` write、`wan_animate_2.v2` extract、`sana_wm_refiner.v2` capture、`ltx2.v2` auxiliary inputs） | P1 / P2 |
 
 ## 3. 并行 Lane 详细规划
 
@@ -143,8 +153,8 @@
   stock surface 路径走 legacy functor，也能安装并命中。Fused Qwen-Image-2.1 在 v2 下仍拒绝（见 §7）。
 - 契约与护栏：为 normalized surface 补齐 `allowed_parallel_axes` / `required_passes_by_axis`
   （`required_passes_by_axis` 的 key 必须 ⊆ `allowed_parallel_axes`；未列出的轴不需要 pass，
-  `reject_parallel` 已移除）；stock surface 的并行轴仅告警一次（`unknown` 轴 warning 不拒绝，
-  见 `coordinator.py:203-216`）；补 rank 判决分叉测试（同 seed 不同 skew / 条件跳过场景）。
+    `reject_parallel` 已移除）；stock surface 的并行轴仅告警一次；normalized surface 允许空集时未知轴直接
+  拒绝、允许非空集时未知轴 warning 且只校验可识别轴（见 `coordinator.py` 的 `validate_parallel()`）。
 - 跳过 block 时的通信/簿记：验证被跳过 block 的 CP per-block 通信不执行且不影响下一 block 输入布局；
   CP residual split 在 Fn 边界正确切分；多 stack / 多 context 各自独立。
 - 与量化通信耦合（可选 P2）：`--quant-communicate-config`（需 Ulysses>1）、`ulysses_anything`、
@@ -277,15 +287,17 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
 **Wave 2（P1/P2：已有显式 contract 的特殊模型，真机权重验证 + 组合）**
 - Flux / Chroma ControlNet（control samples 强制全算；无 samples 时可缓存）；
 - Cosmos3-Omni（`gen_seq`/`und_seq` 双流）、LTX-2 / Echo（`audio_hidden_states` 第二缓存流、
-  STG/auxiliary 全算）、Bria-Fibo / Bria-Fibo-2（forced-only / per-layer bundle）、MotifVideo（本地切片
-  多 stack，并行未真机验证）、Z-Image-ControlNet、Qwen-Image-ControlNet、WanVACE / Wan-Animate-2
-  （extract/cached KV、条件层跳过、并行未真机验证）、GLM-Image（KV read/write/refresh）、SANA-WM
-  stage1/refiner（滑窗 KV、capture 全算）、Ernie-Image（`x` hidden-only）、HunyuanDiT。
-- 每个都要验证 forced/auxiliary 语义：可缓存 pass 必须真命中；forced-only pass 必须
-  `compute==dispatch` 且零命中且输出正确；KV 类模型验证 per-layer KV 写入完整、pass 边界 refresh；
-  多 stack/多 denoiser 各 context 独立。
-- **forced-only 决策**：HiDream、Bria-Fibo、WanVACE 等常规路径在 v2 下安全全算（零命中）。在切默认 v2
-  之前必须决定：为它们补 Normalize Pass 让 v2 可缓存，或保留 v1 豁免并文档化；不能默默让性能倒退。
+  STG/auxiliary 全算）、Bria-Fibo / Bria-Fibo-2（loop-lift 后常规 pass 可命中）、MotifVideo（本地切片
+  多 stack；`motif_video.cp` 处理 CP Ulysses，并行待真机）、Z-Image-ControlNet、Qwen-Image-ControlNet、
+  WanVACE（按层索引 hint 后常规 pass 可命中）/ Wan-Animate-2（extract/cached KV、条件层跳过、
+  `wan_animate_2.cp`）、GLM-Image（KV read/write/refresh）、SANA-WM stage1/refiner（滑窗 KV、capture
+  全算）、Ernie-Image（`x` hidden-only）、HiDream（loop-lift 后常规 pass 可命中）、HunyuanDiT。
+- 每个都要验证 surface 语义：可缓存 pass 必须真命中；按 surface 强制全算的 pass（ControlNet samples、
+  KV `write`/`extract`、capture、auxiliary/geometry 等）必须 `compute==dispatch` 且零命中且输出正确；
+  KV 类模型验证 per-layer KV 写入完整、pass 边界 refresh；多 stack/多 denoiser 各 context 独立。
+- **迁移决定（2026-12-16 已落地）**：HiDream、Bria-Fibo、WanVACE 已通过 registered normalized-v2
+  surfaces（`hidream.v2` / `bria_fibo.v2` / `wan_vace.v2`）canonicalize，常规路径不再 forced-only 零命中；
+  旧 v1 lowering 路径保留兼容。无真实权重下以 CPU tiny surface/lifecycle/命中测试验收，后续真机 E2E 复核。
 
 **Wave 3（P2：长尾 / 多模态 / 特殊架构）**
 - 视频/音频/长视频变体、MoE/多专家、modular pipeline、fused/pipeline 覆盖（例如 MiniMax-H3 系列、
@@ -297,15 +309,23 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
 
 ### 6.2 未显式声明 v2 contract 的 adapter 审计
 
-当前 `model_adapters/` 有 53 个文件，其中 16 个含显式 `v2_contract` / `v2_normalization` /
-`v2_unsupported_reason` 声明（bria、chroma、cosmos、dit、echo、ernie_image、flux、glm_image、hidream、
-hunyuan、ltx、motif_video、qwen_image、sana、wan、zimage）；其余约 37 个 adapter 文件依赖 default
-contract。行动项（已完成：盘点脚本 `tools/v2_adapter_audit.py`，81 前缀中 20 显式 / 61 默认）：
-- 写一个只读盘点脚本/测试，对每个已注册 pipeline 的 adapter 检查：v2 contract 字段是否覆盖实际
-  block forward 签名（hidden/encoder 流名、输出顺序/模板、readonly、auxiliary/geometry/KV、parallel
-  planner）；缺失契约的模型要么补 `V2Contract` 要么在 adapter 注明“default contract verified by test”。
-- 每个 wave 的模型至少补一个 CPU tiny 测试（frame/loop 边界、`mc=0`、命中档统计、forced-only 语义），
+当前 `model_adapters/` 的 adapter 审计（2026-12-16，`tools/v2_adapter_audit.py`）：81 个注册前缀中
+16 个在源码显式声明 `v2_contract` / `v2_normalization` / `v2_unsupported_reason`，65 个 default-only；
+18 个旧 functor 族中 17 个按精确 target 自动挂载 registered normalized-v2 surface/recipe，Qwen-Image 2.1
+由 adapter 根据 requested parallel axes / 已有 normalization record 选择 `qwen_image21.cp`（源码显式
+`v2_normalization`）。自动挂载发生在 `BlockAdapter.__post_init__` 与 `BlockAdapterRegister` 包装，跳过
+已有显式 normalized surface/recipe、`_is_patched` 或混合/未注册 target 的模型跳过自动挂载；无 recipe 的
+普通 stock adapter 继续走 default contract，需按模型 wave 轮询；`v2_normalization_required` adapter
+（HiDream/BriaFibo/WanVACE/WanAnimate2）在未挂上 surface 时设置 `v2_unsupported_reason` 并拒绝 v2。
+审计输出列出 registered surfaces、
+`allowed_parallel_axes` 与仍强制全算的 surface（当前 `chroma.v2`/`flux.v2`/`hunyuan_dit.v2`/
+`qwen_image_controlnet.v2`/`zimage_controlnet.v2` 的 ControlNet samples，`glm_image.v2` write，
+`wan_animate_2.v2` extract，`sana_wm_refiner.v2` capture，`ltx2.v2` auxiliary inputs）。
+行动项：
+- 每个 wave 的模型至少补一个 CPU tiny 测试（frame/loop 边界、`mc=0`、命中档统计、forced/surface 语义），
   防止未来 upstream block 改动造成静默错图。
+- 审计脚本报告新增 registered v2 surfaces 与 forcing surfaces；后续新 adapter 若依赖 default contract，
+  需在对应模型行记录验证证据或补 `v2_normalization` recipe。
 
 ### 6.3 模型 E2E 的统一检查清单（每个模型照抄）
 
@@ -328,7 +348,7 @@ contract。行动项（已完成：盘点脚本 `tools/v2_adapter_audit.py`，81
 | `torch.compile` | regional 与 whole-module `fullgraph=False` 已修复并验收（2026-12-15），cell 要求每个模型 compile 臂走默认 inductor；Ulysses2×v2×compile 已在 FLUX/Qwen21 真机跑通（`.tmp/v2_guards/*v2_cp2*.log`）；`full_graph=True`/CUDA Graph 仍拒绝并保持测试 |
 | SoftCache | v2 显式拒绝（transformer-level padded calls）；决定未来支持还是保持 v1-only，文档/CLI 给明确报错 |
 | fused Qwen-Image-2.1 | v2 显式拒绝（`_cache_dit_v2_unsupported_reason`）；决定是否做 normalized surface 支持，否则保持 v1 提示 |
-| AutoBlockAdapter | v2 支持（延迟探针继承 `cache_config.mode`；eager probe 需显式 `cache_mode="v2"`）；每个未注册模型 wave 加 auto 冒烟，注意 auto 绕过 registry 会丢 `v2_normalization`/`v2_contract` 与并行 planner |
+| AutoBlockAdapter | v2 支持（延迟探针继承 `cache_config.mode`；eager probe 需显式 `cache_mode="v2"`）；v2 下 `AutoBlockAdapter` 在 probe/并行前解析注册 adapter 并应用 `v2_normalization` recipe，probe 按 normalized surface 的 `hidden_name`/`encoder_name` 观测，eager/deferred 落同一 surface；每个未注册模型 wave 加 auto 冒烟 |
 | Ray / serve | Ray worker 透传 `mode` 与 v2 counters（`dispatch_blocks_total` 等）；多卡组合通过 launcher/serve 跑一臂；serve 禁止 fullgraph/cuda_graph/dynamic compile 等限制仍适用 |
 | 异构 per-block shape 栈 | 不同 tensor shape 的重复 block 可能超过 Dynamo `recompile_limit`（默认 8；CLI 提升到 1024/8192）退回 eager；长尾模型排查时用 `TORCH_LOGS=recompiles`/stats 检查，必要时把 per-layer 查询下沉到 disabled helper |
 | 测试 CI / CPU 兼容 | 新增模型/组合单测优先用 tiny CPU + `backend="eager"`（只验 Dynamo trace），不依赖 GPU；GPU 真机验收放 `.tmp/` 产物与本文件证据；不改 CI 配置（按仓库约束） |
