@@ -20,6 +20,8 @@ class LinearShardSpec:
   full_out_features: int = 0
 
   def __post_init__(self) -> None:
+    if self.mode not in ("colwise", "rowwise"):
+      raise ValueError(f"Unsupported shard mode {self.mode!r}; expected 'colwise' or 'rowwise'.")
     if not self.packed_blocks or any(block <= 0 for block in self.packed_blocks):
       raise ValueError(f"packed_blocks must contain positive ints, got {self.packed_blocks!r}.")
 
@@ -34,9 +36,18 @@ class FusedProjectionSpec:
   flag_attr: str | None = "fused_projections"
 
   def __post_init__(self) -> None:
+    if not self.target_path:
+      raise ValueError("FusedProjectionSpec requires a non-empty target_path.")
+    if self.shard_spec.mode != "colwise":
+      raise ValueError(
+        f"FusedProjectionSpec '{self.target_path}' only supports mode='colwise', "
+        f"got {self.shard_spec.mode!r}.")
     if len(self.source_paths) < 2:
       raise ValueError(
         f"FusedProjectionSpec '{self.target_path}' requires at least 2 source_paths.")
+    if self.target_path in self.source_paths:
+      raise ValueError(
+        f"FusedProjectionSpec target_path {self.target_path!r} must not appear in source_paths.")
 
 
 @dataclass(frozen=True)
@@ -95,8 +106,8 @@ class TPPlan:
   def layout_for(self, path: str, mode: ShardMode) -> ActivationLayout:
     """Resolve the effective activation layout for ``path``."""
 
-    if path in self.activation_layouts:
-      return self.activation_layouts[path]
+    if (layout := self.activation_layouts.get(path)) is not None:
+      return layout
     if mode == "colwise":
       return ActivationLayout(input_layout="replicate", output_layout="shard_last")
     if mode == "rowwise":

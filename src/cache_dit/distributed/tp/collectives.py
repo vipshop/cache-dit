@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from .runtime import SequenceShardGeometry
 
+# PyTorch >= 2.15 renamed `all_gather_tensor`/`reduce_scatter_tensor` to `*_single`.
 _all_gather_single = getattr(funcol, "all_gather_single", funcol.all_gather_tensor)
 _reduce_scatter_single = getattr(funcol, "reduce_scatter_single", funcol.reduce_scatter_tensor)
 
@@ -80,7 +81,7 @@ def _pad_sequence_for_reduce_scatter(
                        geom.global_seq_len - head_len).reshape(*shape[:seq_dim], geom.tp_size - rem,
                                                                base, *shape[seq_dim + 1:])
   tail = _pad_dim(tail, seq_dim + 1, padded_local - base).flatten(seq_dim, seq_dim + 1)
-  return torch.cat((head, tail), dim=seq_dim).contiguous()
+  return torch.cat((head, tail), dim=seq_dim)
 
 
 def all_gather_sequence(
@@ -91,9 +92,9 @@ def all_gather_sequence(
 ) -> torch.Tensor:
   """All-gather a tensor_split sequence shard back to ``geom.global_seq_len``."""
 
-  seq_dim = seq_dim if seq_dim >= 0 else tensor.ndim + seq_dim
   if geom.tp_size <= 1:
     return tensor
+  seq_dim = seq_dim if seq_dim >= 0 else tensor.ndim + seq_dim
   padded = _pad_dim(tensor, seq_dim, geom.pad_rows)
   gathered = _wait_collective(_all_gather_single(padded, seq_dim, group_name))
   return _unpad_gathered_sequence(gathered, geom, seq_dim)
@@ -142,9 +143,9 @@ def reduce_scatter_sequence(
 ) -> torch.Tensor:
   """Sum-reduce and scatter a full-sequence partial output to this rank's tensor_split shard."""
 
-  seq_dim = seq_dim if seq_dim >= 0 else tensor.ndim + seq_dim
   if geom.tp_size <= 1:
     return tensor
+  seq_dim = seq_dim if seq_dim >= 0 else tensor.ndim + seq_dim
   padded = _pad_sequence_for_reduce_scatter(tensor, geom, seq_dim)
   scattered = _wait_collective(_reduce_scatter_single(padded, "sum", seq_dim, group_name))
   if geom.pad_rows == 0:

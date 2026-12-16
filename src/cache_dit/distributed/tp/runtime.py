@@ -36,15 +36,10 @@ def compute_sequence_shard_geometry(
   tp_size: int,
   tp_rank: int,
 ) -> SequenceShardGeometry:
-  """Compute deterministic tensor_split geometry for one TP rank.
+  """Compute deterministic pure-int ``torch.tensor_split`` geometry for one TP rank."""
 
-  :param batch_size: Batch dimension of the sequence tensor.
-  :param global_seq_len: Unsharded sequence length within this TP group.
-  :param tp_size: Number of ranks in the TP group.
-  :param tp_rank: Local rank in ``[0, tp_size)``.
-  :returns: Immutable pure-int shard geometry.
-  """
-
+  batch_size, global_seq_len = int(batch_size), int(global_seq_len)
+  tp_size, tp_rank = int(tp_size), int(tp_rank)
   if batch_size < 0 or global_seq_len < 0:
     raise ValueError(
       f"batch_size and global_seq_len must be non-negative, got ({batch_size}, {global_seq_len}).")
@@ -60,13 +55,13 @@ def compute_sequence_shard_geometry(
     local_offset = rem * (base + 1) + (tp_rank - rem) * base
   padded_local = base + (1 if rem > 0 else 0)
   return SequenceShardGeometry(
-    batch_size=int(batch_size),
-    global_seq_len=int(global_seq_len),
-    tp_size=int(tp_size),
-    tp_rank=int(tp_rank),
-    local_seq_len=int(local_seq_len),
-    local_offset=int(local_offset),
-    pad_rows=int(padded_local - local_seq_len),
+    batch_size=batch_size,
+    global_seq_len=global_seq_len,
+    tp_size=tp_size,
+    tp_rank=tp_rank,
+    local_seq_len=local_seq_len,
+    local_offset=local_offset,
+    pad_rows=padded_local - local_seq_len,
   )
 
 
@@ -135,6 +130,8 @@ class TPGroupRuntime:
 
     if self.tp_size <= 1:
       return True, None
+    # Skip standalone FakeTensorMode tracing while still running during torch.compile tracing
+    # (via assume_constant_result); also skip stream capture where all_gather_object is illegal.
     if not torch.compiler.is_compiling() and detect_fake_mode() is not None:
       return False, None
     backend = (getattr(torch, current_platform.device_type, None)

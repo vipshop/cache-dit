@@ -43,7 +43,10 @@ def _add_bias(out: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
 
 
 def _is_fp8_overlap_linear(linear: nn.Module) -> bool:
-  return (hasattr(linear, "qweight") and hasattr(linear, "wscales")
+  # Duck-type QW8A8Linear without importing quantization.fp8; require an FP8 mode so NVFP4Linear
+  # (which also exposes qweight/wscales/quantize_input) is never matched.
+  return (getattr(linear, "mode", None) in ("per_row", "per_tensor", "per_block")
+          and hasattr(linear, "qweight") and hasattr(linear, "wscales")
           and callable(getattr(linear, "quantize_input", None)))
 
 
@@ -163,6 +166,8 @@ class ColumnParallelLinear(TensorParallelLinear):
     )
     if layout.input_layout == "shard_last":
       raise ValueError("ColumnParallelLinear does not support input_layout='shard_last'.")
+    if layout.output_layout == "shard_seq":
+      raise ValueError("ColumnParallelLinear does not support output_layout='shard_seq'.")
     if (layout.output_layout == "replicate" and runtime.tp_size > 1
         and shard_spec.full_out_features > 0
         and shard_spec.full_out_features % runtime.tp_size != 0):
@@ -174,6 +179,45 @@ class ColumnParallelLinear(TensorParallelLinear):
   def bias(self) -> torch.Tensor | None:
     return getattr(self.linear, "bias", None)
 
+  def _forward_allgather_overlap(
+    self,
+    x: torch.Tensor,
+    geom: SequenceShardGeometry,
+    active_plan: int,
+    activation: str | None,
+  ) -> torch.Tensor:
+    _require_3d_seq_dim_1(x, self.layout.seq_dim, "Overlap AllGather")
+    if geom.batch_size == 0 or geom.global_seq_len == 0:
+      return x.new_empty((geom.batch_size, geom.global_seq_len, self.local_out_features))
+    # Deferred: avoid importing CUDA overlap ops on CPU/non-overlap paths.
+    from ...kernels import overlap as overlap_ops
+
+    # TODO(tp-sp): Only native FP8 (QW8A8Linear) and BF16 nn.Linear support SM120 AG overlap.
+    if _is_fp8_overlap_linear(self.linear):
+      qx, sx = self.linear.quantize_input(x)
+      padded = overlap_ops.overlap_fp8_allgather_gemm(
+        qx,
+        self.linear.qweight,
+        sx,
+        self.linear.wscales,
+        active_plan,
+        geom.global_seq_len,
+        geom.batch_size,
+      )
+      out = padded[:, :self.linear.out_features].reshape(geom.batch_size, geom.global_seq_len,
+                                                         self.linear.out_features)
+      bias = self.linear.bias
+      out = out if bias is None else out + bias[:self.linear.out_features]
+    else:
+      flat = x.reshape(geom.batch_size * geom.local_seq_len, x.shape[-1]).contiguous()
+      out = overlap_ops.overlap_bf16_allgather_gemm(flat, self.linear.weight, active_plan,
+                                                    geom.global_seq_len, geom.batch_size)
+      out = _add_bias(
+        out.reshape(geom.batch_size, geom.global_seq_len, self.local_out_features),
+        self.linear.bias,
+      )
+    return apply_linear_activation(out, activation)
+
   def _forward_shard_seq(
     self,
     x: torch.Tensor,
@@ -182,36 +226,7 @@ class ColumnParallelLinear(TensorParallelLinear):
     geom = self.runtime.resolve_local_sequence_geometry(x.shape[0], x.shape[self.layout.seq_dim])
     active_plan = self._active_overlap_plan(geom.global_seq_len, batch_size=geom.batch_size)
     if active_plan is not None:
-      _require_3d_seq_dim_1(x, self.layout.seq_dim, "Overlap AllGather")
-      if geom.batch_size == 0 or geom.global_seq_len == 0:
-        return x.new_empty((geom.batch_size, geom.global_seq_len, self.local_out_features))
-      from ...kernels import overlap as overlap_ops
-
-      # TODO(tp-sp): Only native FP8 (QW8A8Linear) and BF16 nn.Linear support SM120 AG overlap.
-      if _is_fp8_overlap_linear(self.linear):
-        qx, sx = self.linear.quantize_input(x)
-        padded = overlap_ops.overlap_fp8_allgather_gemm(
-          qx,
-          self.linear.qweight,
-          sx,
-          self.linear.wscales,
-          active_plan,
-          geom.global_seq_len,
-          geom.batch_size,
-        )
-        out = padded[:, :self.linear.out_features].reshape(geom.batch_size, geom.global_seq_len,
-                                                           self.linear.out_features)
-        bias = self.linear.bias
-        out = out if bias is None else out + bias[:self.linear.out_features]
-      else:
-        flat = x.reshape(geom.batch_size * geom.local_seq_len, x.shape[-1]).contiguous()
-        out = overlap_ops.overlap_bf16_allgather_gemm(flat, self.linear.weight, active_plan,
-                                                      geom.global_seq_len, geom.batch_size)
-        out = _add_bias(
-          out.reshape(geom.batch_size, geom.global_seq_len, self.local_out_features),
-          self.linear.bias,
-        )
-      return apply_linear_activation(out, activation)
+      return self._forward_allgather_overlap(x, geom, active_plan, activation)
     fp8_mode = getattr(self.linear, "mode", None)
     if (fp8_mode in ("per_row", "per_block")
         and callable(getattr(self.linear, "quantize_input", None))
@@ -256,9 +271,12 @@ class RowParallelLinear(TensorParallelLinear):
   ) -> None:
     if layout.input_layout == "shard_seq":
       raise ValueError("RowParallelLinear does not support input_layout='shard_seq'.")
+    if layout.output_layout == "shard_last":
+      raise ValueError("RowParallelLinear does not support output_layout='shard_last'.")
+    linear_bias = getattr(linear, "bias", None)
     if bias is None:
-      bias = getattr(linear, "bias", None)
-    if getattr(linear, "bias", None) is not None:
+      bias = linear_bias
+    if linear_bias is not None:
       linear.bias = None
     super().__init__(
       linear=linear,
@@ -275,15 +293,16 @@ class RowParallelLinear(TensorParallelLinear):
       self.bias = nn.Parameter(bias.detach().clone(), requires_grad=False)
 
   def replace_local_linear(self, new_linear: nn.Module) -> None:
+    # Validate overlap state before clearing bias so failed calls never mutate `new_linear`.
+    super().replace_local_linear(new_linear)
     if getattr(new_linear, "bias", None) is not None:
       new_linear.bias = None
-    super().replace_local_linear(new_linear)
 
-  def _seq_len_from_leading_shape(self, leading_shape: tuple[int, ...]) -> int:
+  def _resolve_output_geometry(self, leading_shape: tuple[int, ...]) -> SequenceShardGeometry:
     seq_dim = self.layout.seq_dim
     if seq_dim < 0:
       seq_dim += len(leading_shape) + 1
-    return leading_shape[seq_dim]
+    return self.runtime.resolve_global_sequence_geometry(leading_shape[0], leading_shape[seq_dim])
 
   def _reduce_partial(
     self,
@@ -291,8 +310,7 @@ class RowParallelLinear(TensorParallelLinear):
     leading_shape: tuple[int, ...],
   ) -> torch.Tensor:
     if self.layout.output_layout == "shard_seq":
-      geom = self.runtime.resolve_global_sequence_geometry(
-        leading_shape[0], self._seq_len_from_leading_shape(leading_shape))
+      geom = self._resolve_output_geometry(leading_shape)
       return collectives.reduce_scatter_sequence(partial_out, self.runtime.group_name, geom,
                                                  self.layout.seq_dim)
     if self.runtime.tp_size > 1:
@@ -310,6 +328,7 @@ class RowParallelLinear(TensorParallelLinear):
     active_plan: int,
     geom: SequenceShardGeometry | None,
   ) -> torch.Tensor:
+    # Deferred: avoid importing CUDA overlap ops on CPU/non-overlap paths.
     from ...kernels import overlap as overlap_ops
 
     linear = self.linear
@@ -330,6 +349,7 @@ class RowParallelLinear(TensorParallelLinear):
     active_plan: int,
     geom: SequenceShardGeometry | None,
   ) -> torch.Tensor:
+    # Deferred: avoid importing CUDA overlap ops on CPU/non-overlap paths.
     from ...kernels import overlap as overlap_ops
 
     weight = self.linear.weight
@@ -339,11 +359,10 @@ class RowParallelLinear(TensorParallelLinear):
     if rows == 0:
       return local_x.new_empty(out_shape)
     flat = local_x.reshape(rows, local_x.shape[-1]).contiguous()
-    if geom is not None:
-      out = overlap_ops.overlap_bf16_gemm_reducescatter(flat, weight, active_plan, geom.batch_size,
-                                                        geom.local_seq_len)
-      return out.reshape(out_shape)
-    out = overlap_ops.overlap_bf16_gemm_allreduce(flat, weight, active_plan)
+    out = (overlap_ops.overlap_bf16_gemm_reducescatter(flat, weight, active_plan, geom.batch_size,
+                                                       geom.local_seq_len)
+           if geom is not None else overlap_ops.overlap_bf16_gemm_allreduce(
+             flat, weight, active_plan))
     return out.reshape(out_shape)
 
   def _resolve_overlap_plan(
@@ -353,8 +372,7 @@ class RowParallelLinear(TensorParallelLinear):
   ) -> tuple[int | None, SequenceShardGeometry | None]:
     if self._overlap_plan is None:
       return None, None
-    geom = (self.runtime.resolve_global_sequence_geometry(
-      leading_shape[0], self._seq_len_from_leading_shape(leading_shape))
+    geom = (self._resolve_output_geometry(leading_shape)
             if self.layout.output_layout == "shard_seq" else None)
     key = geom.global_seq_len if geom is not None else rows
     batch_size = geom.batch_size if geom is not None else 1

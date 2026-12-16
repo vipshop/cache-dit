@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Mapping
+from collections.abc import Mapping
 
 import torch
 import torch.nn as nn
@@ -11,22 +11,13 @@ from ..parallel.context_parallel import _ModuleForwardMetadata
 from ..parallel.hooks import HookRegistry, ModelHook, unwrap_module
 from . import collectives
 from .plans import SequenceGatherSpec, SequenceSplitSpec
-from .runtime import SequenceShardGeometry, TPGroupRuntime
+from .runtime import TPGroupRuntime
 
 _SP_SPLIT_HOOK_PREFIX = "tp_sp_input---"
 _SP_GATHER_HOOK_PREFIX = "tp_sp_output---"
 _SP_SCOPE_HOOK_NAME = "tp_sp_scope---root"
 TP_SP_HOOKS_ATTR = "_cache_dit_tp_sp_hooks"
 _MAX_VERIFIED_SHAPES = 64
-
-
-def _slice_sequence(
-  tensor: torch.Tensor,
-  split_dim: int,
-  geom: SequenceShardGeometry,
-) -> torch.Tensor:
-  dim = split_dim if split_dim >= 0 else tensor.ndim + split_dim
-  return tensor.narrow(dim, geom.local_offset, geom.local_seq_len)
 
 
 class SequenceParallelSplitHook(ModelHook):
@@ -40,10 +31,8 @@ class SequenceParallelSplitHook(ModelHook):
     runtime: TPGroupRuntime,
   ) -> None:
     super().__init__()
-    self.metadata = dict(metadata)
-    # Process primary sequence inputs before auxiliary tables so active_geometry is established.
-    self._ordered_metadata = tuple(
-      sorted(self.metadata.items(), key=lambda item: not item[1].is_primary))
+    # Order primary sequence inputs first so active_geometry is established before auxiliary tables.
+    self.metadata = dict(sorted(metadata.items(), key=lambda item: not item[1].is_primary))
     self.runtime = runtime
     self.module_forward_metadata: _ModuleForwardMetadata | None = None
     self._verified_shapes: set[tuple[int, int]] = set()
@@ -81,21 +70,28 @@ class SequenceParallelSplitHook(ModelHook):
     seq_len = int(tensor.shape[dim])
     if not spec.is_primary:
       geom = self.runtime.active_geometry
-      return (None if geom is None or seq_len != geom.global_seq_len else _slice_sequence(
-        tensor, dim, geom))
+      if geom is None or seq_len != geom.global_seq_len:
+        return None
+      return tensor.narrow(dim, geom.local_offset, geom.local_seq_len)
     batch_size = int(tensor.shape[0]) if dim != 0 else 1
     if activate:
       consensus_error = self._check_shape_consensus(batch_size, seq_len)
       if consensus_error is not None:
         raise ValueError(consensus_error)
-    geom = (self.runtime.set_active_geometry(batch_size, seq_len)
-            if activate else self.runtime.get_geometry(batch_size, seq_len))
-    return _slice_sequence(tensor, dim, geom)
+      geom = self.runtime.set_active_geometry(batch_size, seq_len)
+    else:
+      geom = self.runtime.get_geometry(batch_size, seq_len)
+    return tensor.narrow(dim, geom.local_offset, geom.local_seq_len)
 
-  def pre_forward(self, module: nn.Module, *args, **kwargs):
+  def pre_forward(
+    self,
+    module: nn.Module,
+    *args: object,
+    **kwargs: object,
+  ) -> tuple[tuple[object, ...], dict[str, object]]:
     assert self.module_forward_metadata is not None
     args_list = list(args)
-    for name, spec in self._ordered_metadata:
+    for name, spec in self.metadata.items():
       val, is_kwarg, index = self.module_forward_metadata.get_parameter_from_args_kwargs(
         name, args_list, kwargs)
       if not isinstance(val, torch.Tensor):
@@ -105,7 +101,8 @@ class SequenceParallelSplitHook(ModelHook):
         continue
       if is_kwarg:
         kwargs[name] = sharded
-      elif index is not None and index < len(args_list):
+      else:
+        assert index is not None
         args_list[index] = sharded
     return tuple(args_list), kwargs
 
@@ -118,7 +115,7 @@ class SequenceParallelGatherHook(ModelHook):
     self.spec = spec
     self.runtime = runtime
 
-  def post_forward(self, module: nn.Module, output):
+  def post_forward(self, module: nn.Module, output: object) -> object:
     geom = self.runtime.active_geometry
     if geom is None:
       raise RuntimeError(
@@ -145,7 +142,7 @@ class _SequenceParallelScopeHook(ModelHook):
     super().__init__()
     self.runtime = runtime
 
-  def new_forward(self, module: nn.Module, *args, **kwargs):
+  def new_forward(self, module: nn.Module, *args: object, **kwargs: object) -> object:
     try:
       return self.fn_ref.original_forward(*args, **kwargs)
     finally:
@@ -156,15 +153,14 @@ class _SequenceParallelScopeHook(ModelHook):
     return module
 
 
-def _resolve_target_modules(root: nn.Module, pattern: str) -> list[tuple[str, nn.Module]]:
+def _resolve_target_modules(root: nn.Module, pattern: str) -> list[nn.Module]:
   if pattern == "":
-    return [("", root)]
+    return [root]
   if not pattern.endswith(".*"):
-    return [(pattern, root.get_submodule(pattern))]
+    return [root.get_submodule(pattern)]
   prefix = pattern[:-2]
   container = root.get_submodule(prefix) if prefix else root
-  return [(f"{prefix}.{name}" if prefix else name, child)
-          for name, child in container.named_children()]
+  return list(container.children())
 
 
 def install_sequence_parallel_hooks(
@@ -176,18 +172,20 @@ def install_sequence_parallel_hooks(
 
   installed: list[str] = []
   for pattern, entry in sp_boundary_plan.items():
-    for _, target_module in _resolve_target_modules(module, pattern):
+    if isinstance(entry, dict):
+      hook_name = f"{_SP_SPLIT_HOOK_PREFIX}{pattern}"
+      hook_cls: type[ModelHook] = SequenceParallelSplitHook
+    elif isinstance(entry, SequenceGatherSpec):
+      hook_name = f"{_SP_GATHER_HOOK_PREFIX}{pattern}"
+      hook_cls = SequenceParallelGatherHook
+    else:
+      raise ValueError(f"Unsupported SP boundary plan entry at {pattern!r}: {type(entry)}.")
+    targets = _resolve_target_modules(module, pattern)
+    for target_module in targets:
       registry = HookRegistry.check_if_exists_or_initialize(target_module)
-      if isinstance(entry, dict):
-        hook_name = f"{_SP_SPLIT_HOOK_PREFIX}{pattern}"
-        hook: ModelHook = SequenceParallelSplitHook(entry, runtime)
-      elif isinstance(entry, SequenceGatherSpec):
-        hook_name = f"{_SP_GATHER_HOOK_PREFIX}{pattern}"
-        hook = SequenceParallelGatherHook(entry, runtime)
-      else:
-        raise ValueError(f"Unsupported SP boundary plan entry at {pattern!r}: {type(entry)}.")
       # Register innermost so outer CP hooks split before TP-SP and gather after TP-SP.
-      registry.register_hook(hook, hook_name, inner=True)
+      registry.register_hook(hook_cls(entry, runtime), hook_name, inner=True)
+    if targets:
       installed.append(hook_name)
   # Register outermost on the root module so multi-exit gathers share geometry until root exit.
   root_registry = HookRegistry.check_if_exists_or_initialize(module)
@@ -195,7 +193,7 @@ def install_sequence_parallel_hooks(
     root_registry.register_hook(_SequenceParallelScopeHook(runtime), _SP_SCOPE_HOOK_NAME)
     installed.append(_SP_SCOPE_HOOK_NAME)
   existing = list(getattr(module, TP_SP_HOOKS_ATTR, ()))
-  setattr(module, TP_SP_HOOKS_ATTR, existing + installed)
+  setattr(module, TP_SP_HOOKS_ATTR, list(dict.fromkeys(existing + installed)))
   return installed
 
 
