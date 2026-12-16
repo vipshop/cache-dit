@@ -111,6 +111,7 @@ class _PeerState:
   device_uuid: str | None
   accessible_uuids: frozenset[str]
   env_error: str | None = None
+  k_pads: tuple[int, ...] = ()
 
 
 def _chunked_row_counts(
@@ -387,11 +388,15 @@ class _DynamicScaledPlan:
     *,
     collective: str = "all_reduce",
     rank: int = 0,
+    schedule_k_pad: int | None = None,
   ) -> None:
     self._native_plan = native_plan
     self._workspace: object | None = workspace
     self._n_pad = n_pad
     self._k_pad = k_pad
+    # Schedule rows from the group-wide max K so unequal local K shards pick identical chunking,
+    # while passing each rank's real local k_pad to the C++ Plan GEMM.
+    self._schedule_k_pad = k_pad if schedule_k_pad is None else schedule_k_pad
     self._mode = mode
     self._mode_id = _MODE_SPECS[mode].mode_id
     self._collective = collective
@@ -409,7 +414,7 @@ class _DynamicScaledPlan:
       self._mode,
       m,
       self._n_pad,
-      self._k_pad,
+      self._schedule_k_pad,
       self._tp_size,
       self._rank,
       self._device,
@@ -529,7 +534,7 @@ class _IpcWorkspace:
         try:
           torch.cuda.synchronize(device)
         except RuntimeError as exc:
-          logger.warning(f"CUDA synchronize failed during tp_overlap teardown: {exc}")
+          logger.warning("CUDA synchronize failed during tp_overlap teardown: %s", exc)
         dist.barrier(group=self.group)
     finally:
       self._release(plan_ids)
@@ -612,7 +617,7 @@ def _check_ipc_addressing(
     slabs[rank][:marker_bytes].zero_()
     torch.cuda.synchronize(device)
   except RuntimeError as exc:
-    logger.warning(f"Failed to clear IPC addressing markers on rank {rank}: {exc}")
+    logger.warning("Failed to clear IPC addressing markers on rank %d: %s", rank, exc)
   dist.barrier(group=group)
   return first_error
 
@@ -683,7 +688,8 @@ def _negotiate_group(
   size: int,
   request_error: str | None,
   signature: list[tuple[tuple[int, ...], str | None, object]],
-) -> tuple[object, torch.device] | None:
+  k_pads: tuple[int, ...] = (),
+) -> tuple[object, torch.device, tuple[int, ...]] | None:
   ops = _get_required_ops_module() if cuda_ext_is_available() else None
   device = (torch.device("cuda", torch.cuda.current_device())
             if torch.cuda.is_available() else None)
@@ -709,7 +715,8 @@ def _negotiate_group(
       str(torch.cuda.get_device_properties(i).uuid) for i in range(torch.cuda.device_count())
       if i == device.index or torch.cuda.can_device_access_peer(device, i))
 
-  local_state = _PeerState(request_error, signature, device_uuid, accessible_uuids, env_error)
+  local_state = _PeerState(request_error, signature, device_uuid, accessible_uuids, env_error,
+                           k_pads)
   peers: list[_PeerState] = [local_state] * size
   dist.all_gather_object(peers, local_state, group=group)
   for peer in peers:
@@ -728,7 +735,9 @@ def _negotiate_group(
   if len(uuids) != size or any(not uuids.issubset(peer.accessible_uuids) for peer in peers):
     raise RuntimeError(
       "Cannot enable tp_overlap: each TP rank needs a distinct local GPU with access to every peer")
-  return ops, device
+  # Use the group-wide max padded K so uneven local K shards pick identical AR/RS row schedules.
+  agreed_k_pads = tuple(max(peer.k_pads[idx] for peer in peers) for idx in range(len(k_pads)))
+  return ops, device, agreed_k_pads
 
 
 def _validate_sp_collective(
@@ -817,12 +826,13 @@ def open_fp8_overlap_session(
     if request_error is not None:
       break
 
-  ops, device = _negotiate_group(
+  ops, device, agreed_k_pads = _negotiate_group(
     group,
     size,
     request_error,
     [(((k_pad, ) if collective == "all_gather" else (n_pad, )), mode, collective)
      for n_pad, k_pad, mode, collective in normalized],
+    tuple(k_pad for _, k_pad, _, _ in normalized),
   )
   native_plan = ops.overlap_fp8_plan
   max_cap = _max_workspace_capacity_bytes(size, native_plan)
@@ -855,11 +865,12 @@ def open_fp8_overlap_session(
         f"Cannot allocate tp_overlap ReduceScatter scratch: {first_error}") from scratch_exc
 
   rank = group.rank()
-  key_to_id: dict[tuple[int, int, str, str], int] = {}
+  key_to_id: dict[tuple[int, int, int, str, str], int] = {}
   dynamic_plans: dict[int, _DynamicScaledPlan] = {}
   bindings: list[int] = []
-  for n_pad, k_pad, mode, collective in normalized:
-    key = (n_pad, k_pad, mode, collective)
+  for (n_pad, k_pad, mode, collective), sched_k_pad in zip(normalized, agreed_k_pads, strict=True):
+    # Include sched_k_pad so layers sharing local k_pad with different peer k_pad stay distinct.
+    key = (n_pad, k_pad, sched_k_pad, mode, collective)
     plan_id = key_to_id.get(key)
     if plan_id is None:
       plan_id = next(_plan_ids)
@@ -874,6 +885,7 @@ def open_fp8_overlap_session(
         device=device,
         collective=collective,
         rank=rank,
+        schedule_k_pad=sched_k_pad,
       )
     bindings.append(plan_id)
   _plans.update(dynamic_plans)
@@ -967,25 +979,33 @@ def fp8_overlap_plans(
     else:
       signatures.append((shape[:2], mode, (collective, batch_size)))
 
-  negotiated = _negotiate_group(group, size, request_error, signatures)
+  negotiated = _negotiate_group(
+    group,
+    size,
+    request_error,
+    signatures,
+    tuple(shape[2] for shape, _, _, _, _ in parsed),
+  )
   if negotiated is None:
     yield []
     return
 
-  ops, device = negotiated
+  ops, device, agreed_k_pads = negotiated
   native_plan = ops.overlap_fp8_plan
   max_cap = _max_workspace_capacity_bytes(size, native_plan)
   rank = group.rank()
 
   specs: list[tuple[Shape, str | None, tuple[int, ...], tuple[int, ...], str, int]] = []
-  for shape, mode, counts, collective, batch_size in parsed:
-    m, n, k = shape
+  for (shape, mode, counts, collective, batch_size), sched_k in zip(parsed,
+                                                                    agreed_k_pads,
+                                                                    strict=True):
+    m, n, _ = shape
     rows, peer_rows = _select_collective_rows(
       collective,
       mode,
       m,
       n,
-      k,
+      sched_k,
       size,
       rank,
       device,
@@ -1005,9 +1025,10 @@ def fp8_overlap_plans(
     need_whole_bytes.append(max(16, ((m_half * row_bytes + 15) // 16) * 16))
   max_whole = max(need_whole_bytes)
   has_sp_collective = any(collective != "all_reduce" for _, _, _, _, collective, _ in unique_specs)
-  include_flashinfer = (size == 8 or any(mode is None for _, mode, _, _, _, _ in unique_specs)
-                        or (size == 4 and max_whole < 256)
-                        or (size == 2 and not has_sp_collective and not _has_tp2_memop(native_plan)))
+  include_flashinfer = (
+    size == 8 or any(mode is None for _, mode, _, _, _, _ in unique_specs)
+    or (size == 4 and max_whole < 256)
+    or (size == 2 and not has_sp_collective and not _has_tp2_memop(native_plan)))
   capacity = native_plan.workspace_bytes(max_whole, size, include_flashinfer)
 
   ipc = _open_ipc_workspace(
@@ -1034,6 +1055,7 @@ def fp8_overlap_plans(
   first_error = _first_group_error(group, size, build_exc)
   if first_error is not None:
     created.clear()
+    # Drop the ipc.workspace reference held by args before teardown barriers.
     args = ()
     if build_exc is not None and build_exc.__traceback__ is not None:
       traceback.clear_frames(build_exc.__traceback__)

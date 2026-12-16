@@ -103,8 +103,8 @@ def _patch_fake_overlap_env(
     output_list[0] = obj
     for idx in range(1, size):
       output_list[idx] = (overlap_mod._PeerState(None, obj.signature, uuids[idx], accessible[idx],
-                                                 obj.env_error) if isinstance(
-                                                   obj, overlap_mod._PeerState) else None)
+                                                 obj.env_error, obj.k_pads)
+                          if isinstance(obj, overlap_mod._PeerState) else None)
 
   ops = ops or SimpleNamespace(overlap_fp8_plan=object(), overlap_pcie_workspace=object())
   monkeypatch.delenv("NCCL_P2P_DISABLE", raising=False)
@@ -536,6 +536,130 @@ def test_negotiate_ipc_lifecycle_and_dynamic_lru(monkeypatch: pytest.MonkeyPatch
   assert events[-1] == "barrier:ws=False:h=False"
 
 
+def test_rs_overlap_schedule_agrees_across_unequal_local_k_pads(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """Unequal local K pads (e.g. K=4865 -> 2560 vs 2432) must share one rank-invariant RS schedule.
+
+  Without cross-rank K agreement, PRO 5000 splits M=4096 into (384,896,768) on rank 0 and
+  (256,896,896) on rank 1, causing mismatched RS DMA chunk sizes or slot deadlock.
+  """
+  dev = torch.device("cuda", 0)
+  uuids = ("uuid-0", "uuid-1")
+  accessible = (frozenset(uuids), frozenset(uuids))
+  props = SimpleNamespace(uuid=uuids[0], multi_processor_count=110, clock_rate=2_400_000)
+
+  class _RecPlan:
+    built: list[tuple[int, int, int, tuple[int, ...], tuple[int, ...]]] = []
+
+    @staticmethod
+    def max_workspace_capacity_bytes(_tp: int) -> int:
+      return 12 << 20
+
+    @staticmethod
+    def has_tp2_memop() -> bool:
+      return True
+
+    @staticmethod
+    def workspace_bytes(_whole: int, _size: int, _inc: bool = True) -> int:
+      return 64
+
+    def __init__(self,
+                 _ws: object,
+                 m: int,
+                 n: int,
+                 k: int,
+                 rows: tuple[int, ...],
+                 _mode_id: int,
+                 _collective: int = 0,
+                 _batch_size: int = 1,
+                 peer_rows: tuple[int, ...] = ()) -> None:
+      self.m, self.n, self.k, self.rows, self.peer_rows = m, n, k, rows, peer_rows
+      _RecPlan.built.append((m, n, k, rows, peer_rows))
+
+  class _RecWs:
+
+    def __init__(self, _slabs: object, _rank: int, _inc: bool = True) -> None:
+      pass
+
+    def ensure_rs_send_scratch(self) -> None:
+      pass
+
+  peer_k_pads: list[tuple[int, ...]] = [(2560, ), (2432, )]
+  active_rank = [0]
+
+  def _gather_two(output_list: list[object], obj: object, group: object = None) -> None:
+    if isinstance(obj, overlap_mod._PeerState):
+      for idx in range(2):
+        output_list[idx] = overlap_mod._PeerState(None, obj.signature, uuids[idx], accessible[idx],
+                                                  obj.env_error, peer_k_pads[idx])
+    else:
+      output_list[0] = output_list[1] = None
+
+  fake_ops = SimpleNamespace(overlap_pcie_workspace=_RecWs, overlap_fp8_plan=_RecPlan)
+  _patch_fake_overlap_env(monkeypatch, size=2, uuids=uuids, accessible=accessible, ops=fake_ops)
+  monkeypatch.setattr(dist, "all_gather_object", _gather_two)
+  monkeypatch.setattr(dist, "get_rank", lambda _g=None: active_rank[0])
+  monkeypatch.setattr(
+    torch.cuda,
+    "get_device_properties",
+    lambda d: SimpleNamespace(
+      uuid=uuids[d if isinstance(d, int) else d.index],
+      multi_processor_count=props.multi_processor_count,
+      clock_rate=props.clock_rate,
+    ),
+  )
+
+  # Confirm uncoordinated local k_pad would diverge at this boundary.
+  naive_r0 = overlap_mod._rs_row_plans("per_block", 4096, 2048, 2560, 2, 0, dev, 12 << 20)
+  naive_r1 = overlap_mod._rs_row_plans("per_block", 4096, 2048, 2432, 2, 1, dev, 12 << 20)
+  assert naive_r0[1] != naive_r1[0]
+
+  # Dynamic session: both ranks agree on sched_k=2560 while keeping local physical k (2560 vs 2432).
+  dyn_built: dict[int, tuple[int, int, int, tuple[int, ...], tuple[int, ...]]] = {}
+  for rank, local_k in ((0, 2560), (1, 2432)):
+    active_rank[0] = rank
+    _RecPlan.built.clear()
+    grp = SimpleNamespace(size=lambda: 2, rank=lambda r=rank: r)
+    session = overlap_mod.open_fp8_overlap_session(grp, [(2048, local_k, "per_block",
+                                                          "reduce_scatter")])
+    try:
+      overlap_mod._plans[session.bindings[0]]._plan_for(4096, 1)
+      dyn_built[rank] = _RecPlan.built[-1]
+    finally:
+      session.close()
+  assert dyn_built[0][2] == 2560 and dyn_built[1][2] == 2432
+  assert dyn_built[0][3] == dyn_built[1][4] == (384, 896, 768)
+  assert dyn_built[0][4] == dyn_built[1][3] == (384, 896, 768)
+
+  # Two layers on rank 1 sharing local k=2432 but differing in peer k (2432 vs 2560) stay distinct.
+  peer_k_pads[:] = [(2432, 2560), (2432, 2432)]
+  active_rank[0] = 1
+  grp1 = SimpleNamespace(size=lambda: 2, rank=lambda: 1)
+  session_two = overlap_mod.open_fp8_overlap_session(grp1, [
+    (2048, 2432, "per_block", "reduce_scatter"),
+    (2048, 2432, "per_block", "reduce_scatter"),
+  ])
+  try:
+    assert session_two.bindings[0] != session_two.bindings[1]
+    assert overlap_mod._plans[session_two.bindings[0]]._schedule_k_pad == 2432
+    assert overlap_mod._plans[session_two.bindings[1]]._schedule_k_pad == 2560
+  finally:
+    session_two.close()
+
+  # Static fp8_overlap_plans also agrees across ranks with unequal local k_pad.
+  peer_k_pads[:] = [(2560, ), (2432, )]
+  static_built: dict[int, tuple[int, int, int, tuple[int, ...], tuple[int, ...]]] = {}
+  for rank, local_k in ((0, 2560), (1, 2432)):
+    active_rank[0] = rank
+    _RecPlan.built.clear()
+    grp = SimpleNamespace(size=lambda: 2, rank=lambda r=rank: r)
+    with fp8_overlap_plans(grp, [((4096, 2048, local_k), "per_block", None, "reduce_scatter", 1)]):
+      static_built[rank] = _RecPlan.built[-1]
+  assert static_built[0][2] == 2560 and static_built[1][2] == 2432
+  assert static_built[0][3] == static_built[1][4] == (384, 896, 768)
+  assert static_built[0][4] == static_built[1][3] == (384, 896, 768)
+
+
 def test_tp_overlap_layer_discovery_guards_and_rebind(monkeypatch: pytest.MonkeyPatch) -> None:
   group_a, group_b = object(), object()
   mesh_a = SimpleNamespace(get_group=lambda: group_a, size=lambda: 2, get_local_rank=lambda: 0)
@@ -830,6 +954,16 @@ def test_native_tp_sp_overlap_layer_discovery_and_guards(monkeypatch: pytest.Mon
       assert fp8_rs._active_overlap_plan(64, batch_size=2) is None
       assert fp8_ag._active_overlap_plan(64, batch_size=1) == 16
       assert fp8_ag._active_overlap_plan(64, batch_size=2) is None
+
+    # Uneven BF16 colwise width (e.g. full_out=4865 -> 2433 on rank0, 2432 on rank1) must be
+    # skipped on rank1 too so ranks never disagree on overlap layer count.
+    uneven_r1 = ColumnParallelLinear(
+      nn.Linear(16, 2432, bias=False, dtype=torch.bfloat16),
+      rt_a,
+      LinearShardSpec(mode="colwise", full_out_features=4865),
+      ActivationLayout("shard_seq", "shard_last"),
+    )
+    assert tp_overlap_mod._entry_for_layer(uneven_r1, tp_overlap_mod._tp_layer_classes()) is None
 
     # TP4 skips 2D-SP reduce_scatter.
     monkeypatch.setattr(dist, "get_world_size", lambda group=None: 4)
@@ -1203,6 +1337,82 @@ def _check_tp2_b2_rs_ag_and_fused_mlp(rank: int, device: torch.device,
   finally:
     release_tp_overlap(ff)
     assert len(sessions) == 1
+
+  # Non-aligned hidden widths (K=4865 on PRO 5000, K=9217 crossing 0.55 on PRO 6000) produce
+  # unequal per-rank padded K (2560 vs 2432; 4736 vs 4608) and must remain bit-exact in RS overlap.
+  for full_k, qtype, test_ms in (
+    (4865, "float8_per_block", (4096, 4097)),
+    (4865, "float8_per_row", (4096, )),
+    (4865, None, (4096, )),
+    (9217, "float8_per_block", (4096, )),
+  ):
+    torch.manual_seed(1900 + full_k)
+    mlp = nn.Module()
+    mlp.up = nn.Linear(2048, full_k, bias=False, dtype=torch.bfloat16, device=device)
+    mlp.down = nn.Linear(full_k, 2048, bias=True, dtype=torch.bfloat16, device=device)
+    apply_tensor_parallel_plan(
+      mlp,
+      TPPlan(
+        TPWeightPlan(linear_specs={
+          "up": LinearShardSpec("colwise"),
+          "down": LinearShardSpec("rowwise"),
+        }),
+        sequence_layout="token_sharded",
+        activation_layouts={
+          "up": ActivationLayout("shard_seq", "shard_last"),
+          "down": ActivationLayout("shard_last", "shard_seq"),
+        },
+      ),
+      group,
+      device=device,
+      runtime=rt,
+    )
+    if qtype is not None:
+      cache_dit.quantize(
+        mlp, QuantizeConfig(backend="cache_dit", quant_type=qtype, regional_quantize=False))
+      k_local_pad = mlp.down.linear.quantized_in_features
+    else:
+      k_local_pad = mlp.down.linear.in_features
+    peer_ks = [0, 0]
+    dist.all_gather_object(peer_ks, k_local_pad, group=group)
+    assert peer_ks[0] > peer_ks[1]
+
+    sync_inputs_and_refs = []
+    for m_val in test_ms:
+      torch.manual_seed(2000 + full_k + m_val)
+      x_in = _split_seq_chunk(
+        torch.randn(1, m_val, 2048, dtype=torch.bfloat16, device=device) * 0.125, rank, 2)
+      rt.set_active_geometry(1, m_val)
+      sync_inputs_and_refs.append((m_val, x_in, mlp.down(mlp.up(x_in))))
+
+    sessions_unaligned = enable_tp_overlap([mlp])
+    try:
+      for m_val, x_in, out_sync in sync_inputs_and_refs:
+        rt.set_active_geometry(1, m_val)
+        with (
+            patch.object(tp_collectives,
+                         "all_gather_sequence",
+                         wraps=tp_collectives.all_gather_sequence) as s_ag,
+            patch.object(tp_collectives,
+                         "all_gather_fp8_sequence",
+                         wraps=tp_collectives.all_gather_fp8_sequence) as s_fp8,
+            patch.object(tp_collectives,
+                         "reduce_scatter_sequence",
+                         wraps=tp_collectives.reduce_scatter_sequence) as s_rs,
+        ):
+          out_ovl = mlp.down(mlp.up(x_in))
+          s_rs.assert_not_called()
+          # BF16 up (2433 vs 2432) skips AG overlap while down still uses RS overlap.
+          if qtype is not None:
+            s_ag.assert_not_called()
+            s_fp8.assert_not_called()
+        if qtype is not None:
+          assert torch.equal(out_ovl.view(torch.int16), out_sync.view(torch.int16))
+        else:
+          torch.testing.assert_close(out_ovl, out_sync, rtol=2e-2, atol=6.5e-2)
+    finally:
+      release_tp_overlap(mlp)
+      assert len(sessions_unaligned) == 1
 
 
 @torch.no_grad()

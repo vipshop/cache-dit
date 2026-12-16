@@ -71,6 +71,25 @@ def _native_fp8_overlap_spec(
   return (inner.quantized_out_features, inner.quantized_in_features, inner.mode, collective)
 
 
+def _bf16_col_n_aligned(layer: torch.nn.Module, local_n: int) -> bool:
+  """Require every rank's sharded BF16 colwise output width to be 8-aligned so discovery agrees."""
+
+  # Uneven colwise widths (e.g. full_out=4865 -> 2433 on rank 0 vs 2432 on rank 1) would pass
+  # local alignment on only a subset of ranks and diverge during group negotiation.
+  full_out = layer.shard_spec.full_out_features
+  if full_out <= 0:
+    return local_n % 8 == 0
+  blocks = layer.shard_spec.packed_blocks
+  unit, rem = divmod(full_out, sum(blocks))
+  if rem != 0:
+    return False
+  local_chunk_bounds = sys.modules["cache_dit.distributed.tp.layers"].local_chunk_bounds
+  tp_size = layer.runtime.tp_size
+  return all(
+    sum(local_chunk_bounds(block * unit, tp_size, rank)[1] for block in blocks) % 8 == 0
+    for rank in range(tp_size))
+
+
 def _layer_collective(layer: torch.nn.Module, col_cls: type, row_cls: type) -> str | None:
   if layer.runtime.tp_size <= 1:
     return None
@@ -188,22 +207,23 @@ def _entry_for_layer(
       return None
     inner = layer.linear
     ov_spec = _native_fp8_overlap_spec(inner, collective)
-    if ov_spec is not None:
-      return layer.runtime.tp_group, _OverlapEntry(
-        spec=ov_spec,
-        is_active=layer.is_overlap_active(),
-        bind=layer.bind_overlap_comm,
-      )
-    if (isinstance(inner, torch.nn.Linear) and inner.weight.is_cuda
-        and inner.weight.dtype == torch.bfloat16 and type(inner.weight.data) is torch.Tensor
-        and inner.weight.shape[0] % 8 == 0
-        and (collective != "all_gather" or inner.weight.shape[1] % 8 == 0)):
-      return layer.runtime.tp_group, _OverlapEntry(
-        spec=(inner.weight.shape[0], inner.weight.shape[1], "bf16", collective),
-        is_active=layer.is_overlap_active(),
-        bind=layer.bind_overlap_comm,
-      )
-    return None
+    if ov_spec is None and (isinstance(inner, torch.nn.Linear) and inner.weight.is_cuda
+                            and inner.weight.dtype == torch.bfloat16
+                            and type(inner.weight.data) is torch.Tensor):
+      n_local, k_local = inner.weight.shape
+      if collective == "all_gather":
+        aligned = _bf16_col_n_aligned(layer, n_local) and k_local % 8 == 0
+      else:
+        aligned = n_local % 8 == 0
+      if aligned:
+        ov_spec = (n_local, k_local, "bf16", collective)
+    if ov_spec is None:
+      return None
+    return layer.runtime.tp_group, _OverlapEntry(
+      spec=ov_spec,
+      is_active=layer.is_overlap_active(),
+      bind=layer.bind_overlap_comm,
+    )
 
   if isinstance(layer, TpShardLinearMixin):
     ov_spec = layer.tp_overlap_spec()
