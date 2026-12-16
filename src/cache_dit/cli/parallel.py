@@ -27,16 +27,19 @@ def _validate_cfg_parallel_args(args, parallelism_config=None, extra_parallel_mo
       raise ValueError("CFG parallelism does not currently support --auto block probing.")
     if getattr(args, "executor", None) == "ray" or getattr(args, "launcher", None) == "ray":
       raise ValueError("CFG parallelism requires torchrun and does not support Ray.")
-    if any(
+    if getattr(args, "ulysses_async", False) or getattr(parallelism_config, "ulysses_async", False):
+      raise ValueError("CFG parallelism requires synchronous Ulysses; disable ulysses_async.")
+    few_shot_compile = (getattr(args, "svdq_kwargs", None) or {}).get("few_shot_auto_compile", False)
+    if few_shot_compile or any(
         getattr(args, name, False) for name in (
           "compile",
           "cuda_graph",
           "compile_text_encoder",
           "compile_controlnet",
           "compile_vae",
-          "svdq_few_shot_compile",
         )):
-      raise ValueError("CFG parallelism requires eager execution; disable --compile-config.")
+      raise ValueError("CFG parallelism requires eager execution; disable --compile-config and "
+                       "SVDQ few_shot_auto_compile.")
     if extra_parallel_modules or any(
         getattr(args, name, False) for name in (
           "parallel_text_encoder",

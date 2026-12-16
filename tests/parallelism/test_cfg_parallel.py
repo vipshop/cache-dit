@@ -27,8 +27,8 @@ class _Transformer(torch.nn.Module):
     if getattr(self, "fail", False):
       raise ValueError("injected branch error")
     self.batches.append(len(x))
-    return ([sample * self.weight + cond.mean() + ti
-             for sample, cond, ti in zip(x, cap_feats, t)], )
+    samples = [sample * self.weight + cond.mean() + ti for sample, cond, ti in zip(x, cap_feats, t)]
+    return (tuple(samples) if getattr(self, "tuple_output", False) else samples, )
 
 
 class _Scheduler:
@@ -57,6 +57,7 @@ class ZImagePipeline:
   def __call__(self,
                prompt=None,
                prompt_embeds=None,
+               negative_prompt_embeds=None,
                num_images_per_prompt=1,
                guidance_scale=4.0,
                num_inference_steps=4,
@@ -70,14 +71,19 @@ class ZImagePipeline:
     for step in range(num_inference_steps):
       use_cfg = guidance_scale > 0 and step < cfg_truncation * num_inference_steps
       x = list(sample.unbind(0))
-      caps = [torch.tensor([float(i + 1)], device=self.device) for i in range(batch)]
+      caps = ([x for x in prompt_embeds for _ in range(num_images_per_prompt)]
+              if prompt_embeds is not None else
+              [torch.tensor([float(i + 1)], device=self.device) for i in range(batch)])
       if use_cfg:
         x = x + x
-        caps = caps + [torch.zeros_like(t) for t in caps]
+        caps += ([x for x in negative_prompt_embeds for _ in range(num_images_per_prompt)]
+                 if negative_prompt_embeds is not None else [torch.zeros_like(t) for t in caps])
       predictions = self.transformer(x,
                                      torch.full((len(x), ), float(step), device=self.device),
                                      caps,
                                      return_dict=False)[0]
+      assert isinstance(predictions, tuple if getattr(self.transformer, "tuple_output", False)
+                        else list)
       if use_cfg:
         predictions = [
           pos + guidance_scale * (pos - neg)
@@ -114,6 +120,17 @@ def _exercise_contract(device, rank):
   torch.testing.assert_close(result, reference)
   assert pipe.transformer.batches == [2] * 4
   _assert_ranks_equal(result)
+
+  precomputed = dict(prompt_embeds=[torch.ones(3, 4, device=device),
+                                   torch.ones(5, 4, device=device) * 2],
+                     negative_prompt_embeds=[torch.zeros(2, 4, device=device),
+                                             torch.ones(7, 4, device=device) * -1],
+                     num_images_per_prompt=2, latents=latents.repeat(2, 1, 1, 1))
+  pipe.transformer.tuple_output = True
+  torch.testing.assert_close(pipe(**precomputed), untouched(**precomputed))
+  pipe.transformer.tuple_output = False
+  with pytest.raises(ValueError, match="negative_prompt_embeds must match"):
+    pipe(**dict(precomputed, negative_prompt_embeds=precomputed["negative_prompt_embeds"][:1]))
 
   # Requests cannot accidentally pair different guidance scales on two ranks.
   with pytest.raises(ValueError, match="identical request"):

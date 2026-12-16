@@ -46,6 +46,8 @@ def validate_cfg_parallel_pipeline(pipe: Any, parallelism_config: Any = None) ->
                          "for nested DeviceMesh subgroups.")
   adapter = get_cfg_adapter(pipe)
   for model in adapter.models(pipe).values():
+    if getattr(model, "_cache_dit_v2_installer", None) is not None:
+      raise ValueError("CFG parallelism requires DBCache mode=v1.")
     if adapter.family == "qwen" and "txt_seq_lens" in inspect.signature(model.forward).parameters:
       raise ValueError(
         "This Qwen transformer uses the legacy txt_seq_lens CFG contract. "
@@ -398,16 +400,20 @@ class CFGParallelHandle:
     if not isinstance(output, tuple) or len(output) != 1:
       raise ValueError("CFG adapters require transformer return_dict=False and one output.")
     prediction = output[0]
-    is_tensor = isinstance(prediction, torch.Tensor)
-    tensors = [prediction] if is_tensor else list(prediction)
+    if isinstance(prediction, torch.Tensor):
+      container, tensors = torch.Tensor, [prediction]
+    elif type(prediction) in (list, tuple):
+      container, tensors = type(prediction), list(prediction)
+    else:
+      raise ValueError("Unsupported transformer prediction structure for CFG parallelism.")
     if not tensors or any(not isinstance(t, torch.Tensor) for t in tensors):
       raise ValueError("Unsupported transformer prediction structure for CFG parallelism.")
     first = tensors[0]
     if any(t.dtype != first.dtype or t.device != first.device for t in tensors):
       raise ValueError("CFG predictions must have a common device and dtype.")
-    return is_tensor, tensors
+    return container, tensors
 
-  def _gather_branches(self, is_tensor, tensors):
+  def _gather_branches(self, tensors):
     packed = torch.cat([tensor.reshape(-1) for tensor in tensors]).contiguous()
     gathered = [torch.empty_like(packed), torch.empty_like(packed)]
     dist.all_gather(gathered, packed, group=self.group)
@@ -417,7 +423,7 @@ class CFGParallelHandle:
       for tensor in tensors:
         restored.append(branch[offset:offset + tensor.numel()].view(tensor.shape))
         offset += tensor.numel()
-      outputs.append((restored[0] if is_tensor else restored, ))
+      outputs.append(restored)
     return outputs
 
   def _execute(self, model_name, bound, branch):
@@ -538,27 +544,33 @@ class CFGParallelHandle:
         if split and self.rank == 1:
           bound.arguments = negative
       output = self._execute(_model_name, bound, branch)
-      is_tensor, tensors = self._prediction_tensors(output)
-      if self.adapter.mode == "sequential" and not is_tensor:
+      container, tensors = self._prediction_tensors(output)
+      if self.adapter.mode == "sequential" and container is not torch.Tensor:
         raise ValueError("Sequential CFG adapters currently require a single prediction Tensor.")
-      layout = (split, is_tensor, [(tuple(t.shape), str(t.dtype)) for t in tensors])
+      if split and self.adapter.family == "zimage" and (
+          container is torch.Tensor or len(tensors) != request.batch_size):
+        raise ValueError("Z-Image expects one prediction in its output sequence per local sample.")
+      layout = (split, container.__name__, [(tuple(t.shape), str(t.dtype)) for t in tensors])
       error = None
     except Exception as exc:
       error, layout = self._error(exc), None
     statuses = self._sync(error, layout, equal=False)
     if statuses[self._cfg_global_ranks[0]][1] != statuses[self._cfg_global_ranks[1]][1]:
       # Make even a layout error visible to every MP peer before data gather.
-      error = "CFG branch predictions must have identical shapes and dtypes."
+      error = "CFG branch predictions must have identical containers, shapes and dtypes."
     else:
       error = None
     self._sync(error, ("prediction_ready", _model_name, request.scheduler_steps))
     if not split:
       return output
-    branches = self._gather_branches(is_tensor, tensors)
+    branches = self._gather_branches(tensors)
     if self.adapter.mode == "batch":
-      if is_tensor:
-        return (torch.cat([branch[0] for branch in branches], dim=0), )
-      return (branches[0][0] + branches[1][0], )
+      if self.adapter.family == "zimage":
+        # Z-Image emits a sequence of whole samples. The pipeline slices it
+        # using the effective image batch size to recover each CFG branch.
+        return (container(branches[0] + branches[1]), )
+      merged = [torch.cat(pair, dim=0) for pair in zip(*branches)]
+      return (merged[0] if container is torch.Tensor else container(merged), )
     expected_bound = self.forward_signatures[_model_name].bind(*args, **kwargs)
     expected_bound.apply_defaults()
     expected = self.adapter.negative_arguments(request, expected_bound.arguments)
@@ -568,8 +580,8 @@ class CFGParallelHandle:
     for name in ("hidden_states", "timestep"):
       if isinstance(expected.get(name), torch.Tensor):
         expected[name] = expected[name].detach().clone()
-    request.replay = _Replay(_model_name, request.scheduler_steps, expected, branches[1])
-    return branches[0]
+    request.replay = _Replay(_model_name, request.scheduler_steps, expected, (branches[1][0], ))
+    return (branches[0][0], )
 
   def remove(self) -> None:
     if self._removed:

@@ -414,6 +414,8 @@ class ParallelismConfig:
           raise ValueError(f"{name} must be a positive integer when CFG parallelism is enabled.")
       if self.use_ray:
         raise ValueError("CFG parallelism does not currently support the Ray wrapper.")
+      if self.ulysses_async:
+        raise ValueError("CFG parallelism requires synchronous Ulysses; disable ulysses_async.")
       if self.ulysses_head_chunk:
         raise ValueError("CFG parallelism does not currently support Ulysses head chunk.")
       if self.local_weight_shards:

@@ -5,6 +5,7 @@ CFG2 x TP2/Ulysses2 on four distinct CUDA devices. The optional eight-rank CPU t
 requires CACHE_DIT_TEST_CFG_TOPOLOGY8=1.
 """
 
+import json
 import os
 from contextlib import contextmanager
 from datetime import timedelta
@@ -180,6 +181,67 @@ def _exercise_simulated_mp_pipeline(config, rank):
   assert dist.is_initialized()
 
 
+def _exercise_pattern_3(config):
+  from cache_dit import DBCacheConfig, ForwardPattern
+  from cache_dit.caching.cache_blocks.pattern_3_4_5 import CachedBlocks_Pattern_3_4_5
+  from cache_dit.caching.cache_contexts import CachedContextManager
+  from cache_dit.summary import CacheStats
+  from examples.parallelism.bench_cfg_parallel import _cache_stats_payload
+
+  class AddBlock(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.calls = 0
+
+    def forward(self, hidden_states, increment):
+      self.calls += 1
+      return hidden_states + increment
+
+  manager = CachedContextManager(persistent_context=True)
+  context = manager.new_context(
+    name="pattern_3",
+    cache_config=DBCacheConfig(Fn_compute_blocks=1,
+                              Bn_compute_blocks=0,
+                              max_warmup_steps=1,
+                              residual_diff_threshold=0.2,
+                              enable_separate_cfg=False,
+                              num_inference_steps=2))
+  transformer = torch.nn.Module()
+  transformer._parallelism_config = config
+  tail = AddBlock()
+  cached = CachedBlocks_Pattern_3_4_5(
+    transformer_blocks=torch.nn.ModuleList([AddBlock(), tail]),
+    transformer=transformer,
+    forward_pattern=ForwardPattern.Pattern_3,
+    cache_prefix="pattern_3",
+    cache_context=context,
+    context_manager=manager)
+  original_reduce = dist.all_reduce
+  branch_group = config._flat_mesh.get_group()
+  groups = []
+
+  def check_reduce(tensor, *args, **kwargs):
+    group = kwargs.get("group")
+    assert group is branch_group, "Pattern 3 must reduce within the CFG branch"
+    groups.append(group)
+    return original_reduce(tensor, *args, **kwargs)
+
+  x = torch.ones(1, 2, 3)
+  cache_hit = config._cfg_rank == 1
+  with patch("torch.distributed.all_reduce", check_reduce):
+    cached(x, 1.0)
+    result = cached(x, 1.05 if cache_hit else 2.0)
+  torch.testing.assert_close(result, torch.full_like(x, 3.05 if cache_hit else 5.0))
+  assert tail.calls == (1 if cache_hit else 2)
+  assert groups
+  stats = CacheStats(cached_steps=manager.get_cached_steps(),
+                     parallelism_config=config,
+                     cache_options={"process_group": branch_group})
+  payload = json.loads(json.dumps(_cache_stats_payload(stats)))
+  assert payload["cached_steps"] == ([1] if cache_hit else [])
+
+
 def _run_cpu_rank(rank, world, init_file):
   torch.set_num_threads(1)
   dist.init_process_group("gloo",
@@ -197,6 +259,7 @@ def _run_cpu_rank(rank, world, init_file):
       config = ParallelismConfig(cfg_size=2, **model_parallel)
       _assert_mesh_layout(config, rank, world)
       _exercise_weighted_cache_decisions(config, rank, world)
+      _exercise_pattern_3(config)
       _exercise_simulated_mp_pipeline(config, rank)
   finally:
     dist.destroy_process_group()

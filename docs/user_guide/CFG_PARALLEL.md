@@ -52,7 +52,8 @@ contract and Qwen key-padding masks with Ring/USP are unsupported.
 
 - CFG supports two branches and eager execution. Deferred `auto=True` block probing,
   compilation, CUDA graphs, Ray, parallel text encoders/VAEs/ControlNet, and
-  SeaCache/SoftCache are unsupported in CFG mode. Use regular TP for CFG × TP.
+  SeaCache/SoftCache are unsupported in CFG mode. Use DBCache v1 and synchronous
+  Ulysses. Use regular TP for CFG × TP.
 - Sequential adapters reject `callback_on_step_end`. IP-Adapter, SD3 skip-layer
   guidance, tensor-valued attention kwargs, and concurrent calls sharing one
   pipeline are unsupported.

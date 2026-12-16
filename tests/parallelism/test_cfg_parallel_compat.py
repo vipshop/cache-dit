@@ -115,3 +115,49 @@ def test_cli_rejects_auto_cfg_before_model_loading(from_config):
   config = ParallelismConfig(cfg_size=2) if from_config else None
   with pytest.raises(ValueError, match="--auto block probing"):
     _validate_cfg_parallel_args(args, config)
+
+
+@pytest.mark.parametrize("incompatible", ["sea", "soft", "modifier", "adapter_modifier", "block"])
+def test_invalid_cfg_cache_does_not_allocate_mesh(incompatible):
+  from cache_dit import BlockAdapter, DBCacheConfig, ParallelismConfig, ParamsModifier, enable_cache
+
+  pipe = BlockAdapter(pipe=QwenImagePipeline(_MaskQwen()), skip_post_init=True)
+  config = ParallelismConfig(cfg_size=2)
+  cache = DBCacheConfig(enable_seacache=incompatible == "sea", enable_softcache=incompatible == "soft")
+  modifier = ParamsModifier(cache_config=DBCacheConfig(enable_separate_cfg=True))
+  args = {}
+  if incompatible == "block":
+    args["mode"] = "block"
+  elif incompatible == "modifier":
+    args["params_modifiers"] = modifier
+  elif incompatible == "adapter_modifier":
+    pipe.params_modifiers = modifier
+    args["params_modifiers"] = ParamsModifier()
+  with patch("torch.distributed.is_initialized", return_value=True), \
+       patch("torch.distributed.get_world_size", return_value=2), \
+       patch.object(config, "_maybe_init_cfg_meshes") as init_mesh:
+    with pytest.raises(ValueError, match="SeaCache or SoftCache|must not enable|requires DBCache"):
+      enable_cache(pipe, cache_config=cache, parallelism_config=config, **args)
+    init_mesh.assert_not_called()
+  assert config._mesh is None
+  assert cache.mode == DBCacheConfig().mode
+
+
+def test_cfg_rejects_async_ulysses():
+  from cache_dit import ParallelismConfig
+  from cache_dit.cli.parallel import _validate_cfg_parallel_args
+
+  with pytest.raises(ValueError, match="requires synchronous Ulysses"):
+    ParallelismConfig(cfg_size=2, ulysses_size=2, ulysses_async=True)
+  with pytest.raises(ValueError, match="requires synchronous Ulysses"):
+    _validate_cfg_parallel_args(SimpleNamespace(cfg_parallel_size=2, ulysses_async=True))
+
+
+def test_cli_rejects_resolved_svdq_auto_compile():
+  from cache_dit.cli.parallel import _validate_cfg_parallel_args
+
+  args = SimpleNamespace(cfg_parallel_size=2, svdq_kwargs={"few_shot_auto_compile": True})
+  with pytest.raises(ValueError, match="few_shot_auto_compile"):
+    _validate_cfg_parallel_args(args)
+  args.svdq_kwargs["few_shot_auto_compile"] = False
+  assert _validate_cfg_parallel_args(args) == 2

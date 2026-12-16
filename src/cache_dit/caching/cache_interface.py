@@ -31,6 +31,8 @@ logger = init_logger(__name__)
 def _validate_cfg_cache_config(cache_config: DBCacheConfig) -> None:
   if cache_config.enable_seacache or cache_config.enable_softcache:
     raise ValueError("CFG parallelism supports DBCache without SeaCache or SoftCache.")
+  if normalize_cache_mode(cache_config.mode) == "v2":
+    raise ValueError("CFG parallelism requires DBCache mode=v1.")
 
 
 def _apply_cache_mode(cache_config: Optional[DBCacheConfig],
@@ -220,6 +222,9 @@ def enable_cache(
   cache_mode = kwargs.pop("mode", None)
   if cache_config is None and cache_mode is not None:
     cache_config = DBCacheConfig()
+  if cache_config is not None and isinstance(
+      parallelism_config, ParallelismConfig) and parallelism_config.cfg_enabled():
+    cache_config = dataclasses.replace(cache_config)
   cache_config = _apply_cache_mode(cache_config, cache_mode)
   # Stack selection for the probe, forwarded through the Ray ctx as well.
   auto_probe_kwargs = {
@@ -448,15 +453,11 @@ def _enable_cache_impl(
     # Validate before cache hooks or caller-owned configuration are changed.
     cfg_pipe = existing_pipe
     validate_cfg_parallel_pipeline(cfg_pipe, parallelism_config)
-    parallelism_config._maybe_init_cfg_meshes()
-    if cache_config is not None:
-      _validate_cfg_cache_config(cache_config)
-      cache_config = dataclasses.replace(cache_config)
     modifiers = params_modifiers
-    if modifiers is None and isinstance(pipe_or_adapter, BlockAdapter):
+    if isinstance(pipe_or_adapter, BlockAdapter) and pipe_or_adapter.params_modifiers is not None:
       modifiers = pipe_or_adapter.params_modifiers
     if modifiers is not None:
-      for modifier in BlockAdapter.flatten(modifiers):
+      for modifier in BlockAdapter.flatten([modifiers]):
         modifier_cache = modifier._context_kwargs.get("cache_config")
         if modifier_cache is not None:
           _validate_cfg_cache_config(modifier_cache)
@@ -527,6 +528,7 @@ def _enable_cache_impl(
 
   if cache_config is not None:
     if cfg_parallel:
+      _validate_cfg_cache_config(cache_config)
       # A CFG rank executes only one branch per denoising step. Keep the
       # caller's config unchanged, including deprecated override handling.
       cache_config = dataclasses.replace(cache_config, enable_separate_cfg=False)
@@ -572,6 +574,9 @@ def _enable_cache_impl(
   if quantize_config is not None:
     assert isinstance(quantize_config,
                       QuantizeConfig), "quantize_config should be of type QuantizeConfig."
+
+  if cfg_parallel:
+    parallelism_config._maybe_init_cfg_meshes()
 
   if cache_config is not None:
     # Both spellings of "discover the blocks for me" end up as a deferred AutoBlockAdapter:
@@ -727,7 +732,6 @@ def _enable_cache_impl(
     if cfg_parallel:
       from ..distributed.cfg_parallel import enable_cfg_parallel
 
-      parallelism_config._maybe_init_cfg_meshes()
       # Install model parallelism before the CFG adapter captures forward.
       # Each planner receives a subgroup bound to this conditioning branch.
       if parallelism_config.cp_enabled() or parallelism_config.tp_enabled():

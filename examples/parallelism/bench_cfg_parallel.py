@@ -7,7 +7,6 @@ CFG/model-parallel groups; WORLD_SIZE must equal their product. Repeat with
 """
 
 import argparse
-import dataclasses
 import hashlib
 import importlib.metadata
 import json
@@ -22,6 +21,14 @@ import torch.distributed as dist
 
 import cache_dit
 from diffusers import ZImagePipeline
+
+
+def _cache_stats_payload(stats):
+  """Export counters only; runtime stats can hold live process groups and meshes."""
+  fields = ("cached_steps", "residual_diffs", "cfg_cached_steps", "cfg_residual_diffs",
+            "accumulated_cached_steps", "cfg_accumulated_cached_steps",
+            "accumulated_executed_steps", "accumulated_transformer_executed_steps")
+  return {name: getattr(stats, name) for name in fields}
 
 
 def main():
@@ -156,7 +163,7 @@ def main():
       }
       if args.cache:
         run["cache_stats"] = [
-          dataclasses.asdict(x) for x in cache_dit.summary(pipe, details=True, logging=False)
+          _cache_stats_payload(stats) for stats in cache_dit.summary(pipe, details=True, logging=False)
         ]
       report["runs"].append(run)
       if rank == 0:

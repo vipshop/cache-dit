@@ -46,12 +46,27 @@ class CFGAdapter:
 
   def batch_size(self, values: dict[str, Any]) -> int:
     prompt = values.get("prompt")
+    embeds = values.get("prompt_embeds")
     if isinstance(prompt, str):
       batch = 1
     elif isinstance(prompt, list):
       batch = len(prompt)
-    elif isinstance(values.get("prompt_embeds"), torch.Tensor):
-      batch = values["prompt_embeds"].shape[0]
+    elif self.family == "zimage" and isinstance(embeds, (list, tuple)):
+      batch = len(embeds)
+      negative = values.get("negative_prompt_embeds")
+      if negative is not None and (type(negative) is not type(embeds) or len(negative) != batch):
+        raise ValueError("Z-Image negative_prompt_embeds must match the positive batch size and container.")
+      conditions = embeds if negative is None else embeds + negative
+      if any(not isinstance(item, torch.Tensor) or item.ndim != 2 or not item.is_floating_point()
+             for item in conditions):
+        raise ValueError("Z-Image prompt embeddings must contain one 2D floating Tensor per sample.")
+      if conditions:
+        first = conditions[0]
+        if any(item.shape[1] != first.shape[1] or item.dtype != first.dtype
+               or item.device != first.device for item in conditions):
+          raise ValueError("Z-Image prompt embeddings must share feature width, dtype and device.")
+    elif isinstance(embeds, torch.Tensor) and embeds.ndim > 0:
+      batch = embeds.shape[0]
     else:
       raise ValueError("Provide prompt or prompt_embeds for CFG parallelism.")
     count_key = "num_videos_per_prompt" if self.family in ("wan",
