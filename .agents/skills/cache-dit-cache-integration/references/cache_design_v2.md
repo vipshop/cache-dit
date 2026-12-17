@@ -543,5 +543,7 @@ Qwen-Image-2.1 有本地权重时按覆盖矩阵补测。
   同量级（PSNR 基线），且同配置复跑逐像素一致。
 - 仍需注意：逐 block 不同 tensor shape 的栈可能按 shape 特化，耗尽 `recompile_limit`（默认 8；CLI 抬到
   1024）后静默退回 eager；`fullgraph=True` / CUDA Graph 在 v1 下也难支持，不是 v2 专属缺口，当前与未来均不作为支持目标，保持拒绝/明确报错。
+- SoftCache 不在 cache v2 支持范围（transformer-level padded calls + live scheduler regridding）；
+  v2 显式拒绝，v1 路径保持现状，后续不再讨论对 v2 的支持或改造方向。
 - 后续覆盖性支持与测试矩阵（CP、TP、USP、CP+TP、量化、layerwise offload、更多模型 E2E）见
   `references/cache_v2_coverage_matrix.md`。

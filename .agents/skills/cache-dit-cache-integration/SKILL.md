@@ -141,7 +141,7 @@ user-invocable: true
 | 项 | 定位 / 处理 |
 |---|---|
 | 18 个 legacy functor 家族 | 已全部迁移为 v2 normalized-v2 surface/pass；模型语义覆盖不再是 v2-v1 缺口，v1 lowering 仅保留作 v1 兼容 |
-| SoftCache | v2 显式拒绝（transformer-level padded calls）；当前仅 v1 路径支持，如需 v2 支持须单独立项，保持清晰报错 |
+| SoftCache | **不在 cache v2 支持范围**；v2 显式拒绝（transformer-level padded calls），后续不再讨论对 v2 的支持或改造方向；v1 路径保持现状，显示清晰报错 |
 | SeaCache | 作为 DBCache 的 probe 指标复用 `can_cache` 路径，但目前没有 v2 专项验证；未补 v2 测试前不宣称支持 |
 | 量化 / offload 组合 | 仅验证子集：TorchAO `float8_per_row`（FLUX/Qwen-Image-2.1）与 generic layerwise（FLUX）；SVDQ、native FP8/FP4、MXFP4、cpu/sequential offload、AdaLN 等未验证，按覆盖矩阵逐项收口 |
 | 并行组合 | 仅验证子集（FLUX/Qwen-Image-2.1 的 CP/TP/USP/CP+TP 等）；其他模型/轴组合未验证，normalized surface 对不在 `allowed_parallel_axes` 的轴 fail-closed |
