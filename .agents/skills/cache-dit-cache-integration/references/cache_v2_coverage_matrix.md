@@ -6,8 +6,9 @@
 > lane 都要按当前 HEAD 重新核对状态，并把新证据回写到本文件。
 >
 > 范围：`DBCacheConfig(mode="v2")` 与 **并行（CP / TP / USP / CP+TP）、量化、layerwise offload、
-> 更多模型 E2E** 的覆盖性支持与验收矩阵。`fullgraph=True` 与 CUDA Graph 对 v2 继续拒绝（逐 block
-> Python 状态机需要 graph break），SoftCache 的 transformer-level padded calls 也仍被 v2 拒绝。
+> 更多模型 E2E** 的覆盖性支持与验收矩阵。`fullgraph=True` / CUDA Graph 在 v1 下也难支持，
+> 不是 v2 专属缺口，当前与未来均不作为支持目标；SoftCache 的 transformer-level padded calls
+> 被 v2 显式拒绝，SeaCache probe × v2 尚无专项验证（不宣称支持）。
 
 ## 0. 状态图例与通用验收纪律
 
@@ -61,7 +62,7 @@
 | 量化（TorchAO / cache-dit native / SVDQuant / MXFP4） | ⚠️ partial | TorchAO `float8_per_row` × v2 × {eager, compile} 已真机（2026-12-16，FLUX/Qwen21，见 §2）；SVDQ / native FP8/FP4 / MXFP4 / INT8/INT4 未验证；`enable_cache` 在 CLI 中先于量化 |
 | Layerwise offload（含各 offload 变体） | ⚠️ partial | generic `layerwise` × v2 × {eager, +compile} × {async, sync} 已真机（2026-12-16，FLUX，见 §2）；其余 offload 变体未验证 |
 | 更多模型 E2E | ⚠️ partial | 仅 stock FLUX / Qwen-Image-2.1 有真机 v2 E2E；18 个 v1 functor 族已有注册 normalized-v2 surface 并有 CPU tiny 验收（2026-12-16）；`tools/v2_adapter_audit.py` 当前 81 前缀 / 16 个源码显式 contract / 17 个按 target 自动挂载 surface / 无 recipe 的普通 adapter 保持 default contract 待真机盘点 |
-| 已知 v2 拒绝/限制 | ⛔ / ⚠️ | `fullgraph=True`、CUDA Graph、SoftCache、fused Qwen-Image 2.1 明确拒绝；`reject_parallel` 已从 `V2Contract` 与全部 adapter 移除（2026-12-16）；18 族已迁移 normalized-v2 surface，HiDream/BriaFibo/WanVACE 常规路径可命中，仅 ControlNet samples、KV `extract`/`write`、control/auxiliary/geometry 等特殊 pass 强制全算；异构 per-block tensor shape 可能触发 Dynamo 重编译上限退回 eager |
+| 已知 v2 边界与限制 | ⛔ / ⚠️ | SoftCache v2 显式拒绝；SeaCache probe × v2 尚无专项验证；fused Qwen-Image 2.1 当前拒绝（`models/` fused pipeline 与 diffusers 重复组网，另行讨论 pass 范式，超出 cache v2 范围）；v1→v2 不可复用已 v1 lowering/normalized 模型，需重建；量化/offload/并行仅验证子集（见下表）；`UnifiedBlocks`/`mock_transformer`/`collect_unified_blocks` 覆写属 v1 兼容路径，v2 不需要且不要随意改写；`fullgraph=True`/CUDA Graph 在 v1 下也难支持，未来均不考虑；`reject_parallel` 已从 `V2Contract` 与全部 adapter 移除（2026-12-16）；18 族已迁移 normalized-v2 surface，HiDream/BriaFibo/WanVACE 常规路径可命中，仅 ControlNet samples、KV `extract`/`write`、control/auxiliary/geometry 等特殊 pass 强制全算；异构 per-block tensor shape 可能触发 Dynamo 重编译上限退回 eager |
 
 ### 1.1 并行契约现状（实现前必须先查这里）
 
@@ -150,7 +151,8 @@
   （normalized 契约未声明 `cp_ring`）；其他模型若需 ring 需补 planner/测试或明确声明不支持。
 - Qwen-Image-2.1 CP 由 `enable_cache(..., parallelism_config=...)` 通过 `parallel_request`
   contextvar 自动发布请求的轴并选出 normalized surface（无需 env）；先构造 adapter 再 enable 的
-  stock surface 路径走 legacy functor，也能安装并命中。Fused Qwen-Image-2.1 在 v2 下仍拒绝（见 §7）。
+  stock surface 路径走 legacy functor，也能安装并命中。Fused Qwen-Image-2.1 在 v2 下仍拒绝（见 §7；
+  属 `models/` fused pipeline 与 diffusers 重复组网问题，另行讨论 pass 范式）。
 - 契约与护栏：为 normalized surface 补齐 `allowed_parallel_axes` / `required_passes_by_axis`
   （`required_passes_by_axis` 的 key 必须 ⊆ `allowed_parallel_axes`；未列出的轴不需要 pass，
     `reject_parallel` 已移除）；stock surface 的并行轴仅告警一次；normalized surface 允许空集时未知轴直接
@@ -345,9 +347,12 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
 
 | 项 | 现状 / 计划 |
 |---|---|
-| `torch.compile` | regional 与 whole-module `fullgraph=False` 已修复并验收（2026-12-15），cell 要求每个模型 compile 臂走默认 inductor；Ulysses2×v2×compile 已在 FLUX/Qwen21 真机跑通（`.tmp/v2_guards/*v2_cp2*.log`）；`full_graph=True`/CUDA Graph 仍拒绝并保持测试 |
-| SoftCache | v2 显式拒绝（transformer-level padded calls）；决定未来支持还是保持 v1-only，文档/CLI 给明确报错 |
-| fused Qwen-Image-2.1 | v2 显式拒绝（`_cache_dit_v2_unsupported_reason`）；决定是否做 normalized surface 支持，否则保持 v1 提示 |
+| `torch.compile` | regional 与 whole-module `fullgraph=False` 已修复并验收（2026-12-15），cell 要求每个模型 compile 臂走默认 inductor；Ulysses2×v2×compile 已在 FLUX/Qwen21 真机跑通（`.tmp/v2_guards/*v2_cp2*.log`）；`fullgraph=True`/CUDA Graph 在 v1 下也难支持，不是 v2 专属缺口，当前与未来均不作为支持目标，保持拒绝并留测试 |
+| SoftCache | v2 显式拒绝（transformer-level padded calls）；当前仅 v1 路径支持，保持清晰报错；如需 v2 支持单独立项 |
+| SeaCache | 可选 DBCache probe 指标（`enable_seacache`）复用 `CachedContextManager.can_cache`；暂无 v2 专项验证，未补测试前不宣称支持，也不列为 v2 自动拒绝项 |
+| fused Qwen-Image-2.1 | v2 当前拒绝（`_cache_dit_v2_unsupported_reason`）；这是 `models/` 下 fused pipeline 与 diffusers 重复组网问题，超出 cache v2 范围，另行讨论是否将 fused pipeline 改为对标注 diffusers model 应用 pass 的范式，而非重写模型组网；cache 侧保持 v1 提示与 stock pipeline 的 v2 路径 |
+| `UnifiedBlocks` / `mock_transformer` / `collect_unified_blocks` 覆写 | 仅 v1 兼容路径；v2 不走塌缩路径，不需要也不应改写这些钩子；保留现有 v1 兼容语义与 guard，不要随意改写 |
+| v1→v2 原地切换 | 已 v1 lowering（尤其 v1+并行）的模型不能复用同一实例切 v2，需重建模型；已 normalized 模型再启 v1 也会拒绝（见 `CACHE_API_V2.md` 的 Re-enable 小节） |
 | AutoBlockAdapter | v2 支持（延迟探针继承 `cache_config.mode`；eager probe 需显式 `cache_mode="v2"`）；v2 下 `AutoBlockAdapter` 在 probe/并行前解析注册 adapter 并应用 `v2_normalization` recipe，probe 按 normalized surface 的 `hidden_name`/`encoder_name` 观测，eager/deferred 落同一 surface；每个未注册模型 wave 加 auto 冒烟 |
 | Ray / serve | Ray worker 透传 `mode` 与 v2 counters（`dispatch_blocks_total` 等）；多卡组合通过 launcher/serve 跑一臂；serve 禁止 fullgraph/cuda_graph/dynamic compile 等限制仍适用 |
 | 异构 per-block shape 栈 | 不同 tensor shape 的重复 block 可能超过 Dynamo `recompile_limit`（默认 8；CLI 提升到 1024/8192）退回 eager；长尾模型排查时用 `TORCH_LOGS=recompiles`/stats 检查，必要时把 per-layer 查询下沉到 disabled helper |
@@ -420,7 +425,8 @@ python -m cache_dit.generate flux --cache-config 'DBCache,mode=v2' \
 
 - 每完成一条 lane/模型，更新对应表格的**状态、证据、数字、HEAD/日期**；未验证过的组合不要从 ❓ 直接
   改成 ✅。
-- 已知拒绝项（fullgraph/CUDA Graph/SoftCache/fused Qwen21）如果未来决定支持，必须先
+- `fullgraph=True` / CUDA Graph 在 v1 下也难支持，不是 v2 专属缺口，当前与未来均不作为支持目标，
+  不要为 v2 单独立项。SoftCache、fused Qwen 等若未来决定支持，必须先
   在 `cache_design_v2.md` 记录契约与风险，再修改本矩阵并补测试；若只是保持现状，保持清晰报错与文档。
 - 新模型/新并行/新量化适配原则上先写 CPU tiny 守门测试，再做真机默认尺寸 E2E；发现的反例 append 到本
   文件对应行，不新建按日期的文档。

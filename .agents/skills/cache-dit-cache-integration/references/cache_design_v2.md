@@ -173,6 +173,7 @@ class BlockCursor:
 | `summary()` / `strify()` / CLI `--cache-config` / `--calibrator-config` | 输出格式与语义不变 |
 | `disable_cache` / `refresh_context` / `load_configs` | 行为不变 |
 | 下游 fork（vllm-omni / sglang / xDiT 风格的重写 `create_context`） | `_cache_dit_kept_contexts` 簿记、context 命名规则、类级 `_is_cached` 语义不变 |
+| 下游覆写 `UnifiedBlocks` / `mock_transformer` / `collect_unified_blocks` | 仅 v1 兼容路径；v2 不走塌缩 wrappers，不需要也不应改写这些钩子，保留现有 v1 兼容语义与 guard（v2 下显式拒绝覆写），不要随意改写 |
 
 **启用方式**：v2 通过 `DBCacheConfig` 的一个新字段（或环境变量）opt-in，默认仍走 v1。v1 与 v2 在同一进程内可共存（按 context 选择实现），保证灰度与回退。
 
@@ -289,7 +290,7 @@ def install(transformer, stack_name, coordinator):
 - **CP**：v1 要求 `Bn >= 1`（`cache_interface.py::check_min_bn_blocks`）且 Fn 残差按 split hook 切分。v2 的跳过区间不变，但「被跳过的 block 不执行」意味着 CP 的 per-block 通信也一并跳过——需要确认这与 v1 的整段跳过在数值上等价。**2026-12-16 收口**：`V2Contract.reject_parallel` 已整体移除，CP/TP/hybrid 直接跑在 per-block dispatch 上；`NormalizedModelContract.allowed_parallel_axes` / `required_passes_by_axis` 只声明 normalized surface 的轴与必需 pass，不是并行开关；18 个 v2 surfaces（17 自动挂载 + Qwen21 显式）已显式声明轴（无隐藏全轴默认，空集即 fail-closed；无法识别并行配置时，空集 surface 直接拒绝、非空集 surface 告警并仅校验可识别轴）。命中决策标量 `CachedContextManager.similarity` 已在各 rank 间 `all_reduce`，因此不会出现 rank 判决分叉；残余风险是 stock surface 未声明轴时不校验布局（未知轴仅告警一次），见覆盖矩阵。
 - **TP**：v1 的 `similarity()` 里 `mean_diff / mean_t1` 走 `all_reduce(AVG)`。v2 决策点仍在 Fn 段之后，语义不变。
 - **量化**：无显式耦合，但 per-block wrapper 与 TorchAO / SVDQ 替换 Linear 的顺序需要验证。
-- **compile**：v2 的调度与判定状态机放在 `@torch.compiler.disable` 的 `prepare_block_dispatch` / `finish_block_dispatch` 里（每次 block 两个 graph break），`original_forward` 留在被 trace 的 wrapper 路径中；regional compile（`compile_repeated_blocks` / `--compile-config 'transformer'`）与 whole-module `torch.compile(..., fullgraph=False)` 均可把 block 计算编进图（`full_graph=True` / CUDA Graph 仍拒绝）。wrapper 默认参数只放不透明 `__slots__` `BlockDispatchHandle` 与 captured `original_forward`：实测把可变容器/per-block int 默认参数或 bound-method `self` 放进被 trace 路径会生成 guard，撞默认 `recompile_limit=8` 后静默退回 eager；`self` 经 `_forward.__self__` 走结构化 guard 无 ID_MATCH。真正的重编译风险在逐 block 不同 tensor shape（按 shape 特化，默认 limit=8 时第 9 个起退回 eager；cache-dit CLI `set_compile_configs` 会把 limit 抬到 1024/8192）；当前验收只覆盖同构 stack。
+- **compile**：v2 的调度与判定状态机放在 `@torch.compiler.disable` 的 `prepare_block_dispatch` / `finish_block_dispatch` 里（每次 block 两个 graph break），`original_forward` 留在被 trace 的 wrapper 路径中；regional compile（`compile_repeated_blocks` / `--compile-config 'transformer'`）与 whole-module `torch.compile(..., fullgraph=False)` 均可把 block 计算编进图（`fullgraph=True` / CUDA Graph 在 v1 下也难支持，不是 v2 专属缺口，当前与未来均不作为支持目标，保持拒绝/明确报错）。wrapper 默认参数只放不透明 `__slots__` `BlockDispatchHandle` 与 captured `original_forward`：实测把可变容器/per-block int 默认参数或 bound-method `self` 放进被 trace 路径会生成 guard，撞默认 `recompile_limit=8` 后静默退回 eager；`self` 经 `_forward.__self__` 走结构化 guard 无 ID_MATCH。真正的重编译风险在逐 block 不同 tensor shape（按 shape 特化，默认 limit=8 时第 9 个起退回 eager；cache-dit CLI `set_compile_configs` 会把 limit 抬到 1024/8192）；当前验收只覆盖同构 stack。
 
 ## 7. 迁移与验证计划
 
@@ -541,6 +542,6 @@ Qwen-Image-2.1 有本地权重时按覆盖矩阵补测。
   （`cached_steps>0`、`compute<dispatch`）；无 cache 的 compile-vs-eager 差异与 v2 compile-vs-eager 差异
   同量级（PSNR 基线），且同配置复跑逐像素一致。
 - 仍需注意：逐 block 不同 tensor shape 的栈可能按 shape 特化，耗尽 `recompile_limit`（默认 8；CLI 抬到
-  1024）后静默退回 eager；`fullgraph=True` / CUDA Graph 仍不支持。
+  1024）后静默退回 eager；`fullgraph=True` / CUDA Graph 在 v1 下也难支持，不是 v2 专属缺口，当前与未来均不作为支持目标，保持拒绝/明确报错。
 - 后续覆盖性支持与测试矩阵（CP、TP、USP、CP+TP、量化、layerwise offload、更多模型 E2E）见
   `references/cache_v2_coverage_matrix.md`。

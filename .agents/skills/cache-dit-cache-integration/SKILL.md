@@ -23,7 +23,7 @@ user-invocable: true
 | 查 2026 调研原始长报告归档 | `references/recent_dit_cache_algorithms_analysis.md` |
 | 手上有新 paper，要逐条过 | `references/paper-triage.md` |
 | 要做 caching 基础设施的 v2 重写（逐 block 调度；模型特定改写统一为 Normalize Pass，v2 多数不需要） | `references/cache_design_v2.md` |
-| 要做 cache v2 的并行（CP/TP/USP/CP+TP）、量化、layerwise offload、更多模型 E2E 的覆盖规划或验收 | `references/cache_v2_coverage_matrix.md` |
+| 要做 cache v2 的并行（CP/TP/USP/CP+TP）、量化、layerwise offload、更多模型 E2E 的覆盖规划或验收，或查 v2 相对 v1 的功能边界 | 本文件 §6.1 + `references/cache_v2_coverage_matrix.md` |
 | 要找候选论文 | 本文件 §7 |
 | 要做下游版本升级、接口断裂或发版 blast-radius 审计 | 路由到 `cache-dit-downstream-compat`；本 skill 只管 caching 内部不变量 |
 | 要新增模型/adapter 或设计 CP/TP 通信 | 分别路由到 `cache-dit-model-integration`、`cache-dit-distributed`；仅 caching 兼容面留在这里 |
@@ -135,6 +135,22 @@ user-invocable: true
     逐 block I/O 契约，例如 block 之间改写 hidden stream 仍拒绝。延迟探针从 `enable_cache` 的
     `cache_config.mode` 接收实际模式（与预置 `cache_mode` 冲突会报错）；eager 探针（`probe_now=True` /
     `probe_inputs` / `probe_fn`）若目标是 v2，必须在构造时显式传 `cache_mode="v2"`，否则按默认 v1 检查。
+
+## 6.1 cache v2 与 v1 的功能边界（2026-12-17 记录）
+
+| 项 | 定位 / 处理 |
+|---|---|
+| 18 个 legacy functor 家族 | 已全部迁移为 v2 normalized-v2 surface/pass；模型语义覆盖不再是 v2-v1 缺口，v1 lowering 仅保留作 v1 兼容 |
+| SoftCache | v2 显式拒绝（transformer-level padded calls）；当前仅 v1 路径支持，如需 v2 支持须单独立项，保持清晰报错 |
+| SeaCache | 作为 DBCache 的 probe 指标复用 `can_cache` 路径，但目前没有 v2 专项验证；未补 v2 测试前不宣称支持 |
+| 量化 / offload 组合 | 仅验证子集：TorchAO `float8_per_row`（FLUX/Qwen-Image-2.1）与 generic layerwise（FLUX）；SVDQ、native FP8/FP4、MXFP4、cpu/sequential offload、AdaLN 等未验证，按覆盖矩阵逐项收口 |
+| 并行组合 | 仅验证子集（FLUX/Qwen-Image-2.1 的 CP/TP/USP/CP+TP 等）；其他模型/轴组合未验证，normalized surface 对不在 `allowed_parallel_axes` 的轴 fail-closed |
+| v1→v2 原地切换 | 已 v1 lowering（尤其 v1+并行）的模型不能复用同一实例切 v2，需重建模型；已 normalized 模型再启 v1 也会拒绝 |
+| `UnifiedBlocks` / `mock_transformer` / `collect_unified_blocks` 覆写 | 仅 v1 兼容路径；v2 不走塌缩路径，不需要也不应改写这些钩子，保留现有 v1 兼容语义与 guard，不要随意改写 |
+| `fullgraph=True` / CUDA Graph | v1 下同样难支持，不是 v2 专属缺口；当前与未来均不作为支持目标，保持拒绝/明确报错 |
+| `models/` fused pipeline（如 Fused Qwen-Image 2.1） | 当前 fused pipeline 在 v2 显式拒绝，stock `QwenImage21Pipeline` 可走 v2；这是 `models/` 下 fused pipeline 与 diffusers 重复组网的问题，超出 cache v2 范围，另议是否改为对标注 diffusers model 应用 pass 的范式而非重写模型组网 |
+
+详细覆盖状态与未验证组合见 `references/cache_v2_coverage_matrix.md`；本条为边界记录，不改变既有 v1 兼容语义。
 
 ## 7. 找候选论文（外部索引）
 
