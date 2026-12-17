@@ -34,8 +34,9 @@ repo id if preferred; add `--save-path` to control the output name.
 Common overrides: `--model-path`, `--prompt`, `--sampling-config 'height=1024,width=1024,steps=28,seed=0'`,
 `--save-path`. A model directory or repo id can stand in for the registered model name; add `--task T2I` when
 the checkpoint serves several tasks. Add `mode=v2` to `--cache-config` for per-block scheduling without a
-v1 lowering pass; the default remains v1. Special control/KV-writing/STG passes may compute fully by
-contract, so functional coverage is not a promise of a cache hit on every pass.
+v1 lowering pass. Non-auto cache defaults to v1; auto cache defaults to v2. Special
+control/KV-writing/STG passes may compute fully by contract, so functional coverage is not a promise
+of a cache hit on every pass.
 
 Attention takes the same `k=v` form: `--attn-config 'ffpa,bits=8'` is the ffpa fp8 family
 (`ffpa_fp8`), `'ffpa,bits=4'` is `ffpa_fp4`, and later keys belong to the selected family, e.g.
@@ -45,7 +46,8 @@ Attention takes the same `k=v` form: `--attn-config 'ffpa,bits=8'` is the ffpa f
 
 `auto=true` probes the transformer on the first inference and infers the block stacks and forward
 pattern, so no `BlockAdapter` has to be written for a model cache-dit has no registered adapter for.
-It composes with parallelism, quantization and compile.
+The example below omits `mode` and therefore uses auto's default v2; add `mode=v1` for the legacy
+stack-collapsed implementation. It composes with parallelism, quantization and compile.
 
 ```bash
 CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate \

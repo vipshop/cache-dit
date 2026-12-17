@@ -32,9 +32,30 @@ class WanVACECacheNormalizer(LegacyCacheNormalizer):
       _i += 1
 
     transformer.forward = __patch_transformer_forward__.__get__(transformer)
-    transformer._is_patched = True
+    if getattr(self, "_legacy_context", True):
+      transformer._is_patched = True
 
     return transformer
+
+
+def apply_v2(transformer: WanVACETransformer3DModel) -> WanVACETransformer3DModel:
+  """Apply the Wan-VACE loop-lift normalization for cache v2 with indexed hint lookup.
+
+  The v1 block forward pops hints from a shared reversed list, which couples the applied hints to
+  the number of executed blocks. Under cache v2 skipped blocks must not mutate later block inputs,
+  so the v2 surface resolves each layer's hint from a per-layer mapping instead.
+
+  :param transformer: Stock Wan-VACE transformer to normalize in place.
+  :returns: The normalized transformer.
+  """
+
+  transformer._cache_dit_v2_indexed_vace_hints = True
+  normalizer = WanVACECacheNormalizer()
+  normalizer._legacy_context = False
+  normalizer._apply(transformer)
+  if getattr(transformer, "_old_forward", None) is not None:
+    transformer._old_forward = transformer.forward
+  return transformer
 
 
 def __patch_block_forward__(
@@ -84,7 +105,10 @@ def __patch_block_forward__(
   i = self._i
   vace_layers = self._vace_layers
   if i in vace_layers:
-    control_hint, scale = control_hidden_states_list.pop()
+    if isinstance(control_hidden_states_list, dict):
+      control_hint, scale = control_hidden_states_list[i]
+    else:
+      control_hint, scale = control_hidden_states_list.pop()
     hidden_states = hidden_states + control_hint * scale
 
   return hidden_states
@@ -169,7 +193,16 @@ def __patch_transformer_forward__(
         rotary_emb,
       )
       control_hidden_states_list.append((conditioning_states, control_hidden_states_scale[i]))
-    control_hidden_states_list = control_hidden_states_list[::-1]
+    if (getattr(self, "_cache_dit_v2_indexed_vace_hints", False)
+        or (torch.is_grad_enabled() and self.gradient_checkpointing)):
+      # Gradient checkpointing re-runs the block forward during backward, so a mutable shared list
+      # would pop a second time; index by layer instead so hint lookup is idempotent.
+      control_hidden_states_list = {
+        layer: hint
+        for layer, hint in zip(self.config.vace_layers, control_hidden_states_list)
+      }
+    else:
+      control_hidden_states_list = control_hidden_states_list[::-1]
 
     for i, block in enumerate(self.blocks):
       hidden_states = self._gradient_checkpointing_func(
@@ -178,10 +211,8 @@ def __patch_transformer_forward__(
         encoder_hidden_states,
         timestep_proj,
         rotary_emb,
+        control_hidden_states_list,
       )
-      if i in self.config.vace_layers:
-        control_hint, scale = control_hidden_states_list.pop()
-        hidden_states = hidden_states + control_hint * scale
   else:
     # Prepare VACE hints
     control_hidden_states_list = []
@@ -194,7 +225,13 @@ def __patch_transformer_forward__(
         rotary_emb,
       )
       control_hidden_states_list.append((conditioning_states, control_hidden_states_scale[i]))
-    control_hidden_states_list = control_hidden_states_list[::-1]
+    if getattr(self, "_cache_dit_v2_indexed_vace_hints", False):
+      control_hidden_states_list = {
+        layer: hint
+        for layer, hint in zip(self.config.vace_layers, control_hidden_states_list)
+      }
+    else:
+      control_hidden_states_list = control_hidden_states_list[::-1]
 
     for i, block in enumerate(self.blocks):
       hidden_states = block(

@@ -202,8 +202,9 @@ an alias. V2 retains the stock model loops and reports `dispatch_blocks_total`,
 `compute_blocks_total`, `cached_steps_total` and other lifetime counters per context; the separate
 `cached_step_indices` / `cfg_cached_step_indices` lists describe the current request. Control,
 KV-writing and STG passes may intentionally have zero hits because their side effects require full
-computation; do not interpret those requests as accelerated. The default remains v1, and v2 never
-falls back to a v1 lowering pass implicitly.
+computation; do not interpret those requests as accelerated. Non-auto cache defaults to v1, while
+`auto=true` defaults to v2 on each worker. Set `mode=v1` for legacy auto behavior; v2 never falls
+back to a v1 lowering pass implicitly.
 
 Rejected at startup: CUDA Graph, full-graph compile, forced dynamic compile for transformer/text/controlnet, max-autotune, disabling repeated-block compile, device-map balance, profiler/memory tracking, and VAE tiling/slicing together with VAE parallelism. A VAE-only `dynamic=true` is supported because it is forwarded to the VAE decoder/encoder without affecting the transformer. By default, each Ray worker creates a generator on its local CUDA device, matching `cache_dit.generate`; `--sampling-config 'generator_device=cpu'` explicitly selects CPU sampling instead. The driver transports only the seed and device policy, not a CUDA generator object. Per-request cache/quantization/parallelism changes, request-level LoRA, multi-model routing, multi-replica scaling, and multi-node operation are outside this version. Per-request cache summaries are not available because cache statistics live in the workers.
 

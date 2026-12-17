@@ -21,6 +21,102 @@ from ...utils import resolve_transformer, TRANSFORMER_ATTR_NAMES
 logger = init_logger(__name__)
 
 
+def attach_v2_normalization(adapter: Optional["BlockAdapter"]) -> Optional["BlockAdapter"]:
+  """Attach a registered v2 normalized surface and recipe to an adapter.
+
+  The model target is resolved from the adapter's transformer class. Fresh adapters built by
+  model-specific factories get the registered surface automatically; adapters that already carry
+  an explicit normalized surface/recipe (for example Qwen-Image 2.1 opt-in) are left untouched.
+
+  :param adapter: Adapter to enrich, or None.
+  :returns: The adapter with ``v2_contract.normalized_surface`` and ``v2_normalization`` attached
+    when its transformer target has a registered v2 pass. Required adapters fail closed with
+    ``v2_unsupported_reason`` when the target cannot be normalized; for them an already
+    legacy-patched transformer is only accepted when its rewrite was applied by a parallel planner
+    and the adapter declares that parallel legacy rewrite v2-safe (Wan-Animate-2).
+  """
+
+  if adapter is None:
+    return None
+  if hasattr(adapter, "__dict__"):
+    if getattr(adapter, "_v2_normalization_attempted", False):
+      return adapter
+    adapter._v2_normalization_attempted = True
+  if getattr(adapter, "v2_normalization", None) is not None:
+    return adapter
+  contract = getattr(adapter, "v2_contract", None)
+  if contract is not None:
+    existing = getattr(contract, "normalized_surface", None)
+    if existing is not None and getattr(existing, "surface_id", "stock") != "stock":
+      return adapter
+
+  def fail_closed(reason: str):
+    if getattr(adapter, "v2_normalization_required", False):
+      if not getattr(adapter, "v2_unsupported_reason", None):
+        adapter.v2_unsupported_reason = (
+          "cache v2 requires a registered normalized surface for this model, but " + reason + ".")
+      logger.warning(f"v2 normalization is required for {adapter.__class__.__name__}, but "
+                     f"{reason}; cache v2 will be rejected.")
+    return adapter
+
+  transformers = getattr(adapter, "transformer", None)
+  if transformers is None:
+    transformers = getattr(getattr(adapter, "pipe", None), "transformer", None)
+  if isinstance(transformers, list):
+    transformers = BlockAdapter.flatten(transformers)
+  elif transformers is not None:
+    transformers = [transformers]
+  else:
+    return fail_closed("the adapter has no transformer to inspect")
+  transformers = [item for item in transformers if isinstance(item, torch.nn.Module)]
+  if not transformers:
+    return fail_closed("the adapter has no transformer module")
+  patched = [item for item in transformers if getattr(item, "_is_patched", False)]
+  if patched:
+    # A parallel planner may have already installed its legacy v1 rewrite before the adapter is
+    # rebuilt; v2 wraps that rewritten callable directly and must not normalize it as stock.
+    logger.warning(f"skipping v2 normalization attachment for {adapter.__class__.__name__}: "
+                   "the transformer was already rewritten by a legacy PatchFunctor.")
+    if len(patched) != len(transformers):
+      return fail_closed("only some transformers were rewritten by a legacy PatchFunctor")
+    if any(not (getattr(item, "_is_parallelized", False)
+                or getattr(item, "_parallelism_config", None) is not None) for item in patched):
+      return fail_closed("the transformer was already rewritten by a legacy PatchFunctor")
+    if (getattr(adapter, "v2_normalization_required", False)
+        and not getattr(adapter, "v2_parallel_patch_safe", False)):
+      return fail_closed("the transformer was already rewritten by a legacy PatchFunctor")
+    return adapter
+
+  from ...normalization.guards import NormalizationGuardError, validate_surface_compatibility
+  from ...normalization.passes.v2 import v2_normalization_for_model
+
+  resolved = [v2_normalization_for_model(transformer) for transformer in transformers]
+  if any(item is None for item in resolved):
+    if any(item is not None for item in resolved):
+      logger.warning(f"skipping v2 normalization attachment for {adapter.__class__.__name__}: "
+                     "not every transformer has a registered v2 normalization target.")
+    return fail_closed("no registered normalization target matched the transformer class")
+  surface, recipe = resolved[0]
+  if any(item[0] != surface for item in resolved[1:]):
+    logger.warning(f"skipping v2 normalization attachment for {adapter.__class__.__name__}: "
+                   "transformers resolve to different normalized surfaces.")
+    return fail_closed("transformers resolve to different normalized surfaces")
+  if contract is None:
+    contract = V2Contract()
+  candidate = dataclasses.replace(contract, normalized_surface=surface)
+  try:
+    validate_surface_compatibility(candidate)
+  except NormalizationGuardError as exc:
+    # An explicit contract that conflicts with the registered surface is the caller's safety
+    # decision; keep it instead of replacing it with a surface that would fail validation later.
+    logger.warning(f"keeping the explicit v2 contract for {adapter.__class__.__name__} instead "
+                   f"of attaching normalized surface '{surface.surface_id}': {exc}")
+    return fail_closed(f"the explicit v2 contract conflicts with surface '{surface.surface_id}'")
+  adapter.v2_contract = candidate
+  adapter.v2_normalization = recipe
+  return adapter
+
+
 class FakeDiffusionPipeline:
   # A placeholder for pipelines when pipe is None.
   def __init__(
@@ -120,8 +216,10 @@ class BlockAdapter:
 
   # Other Flags
   skip_post_init: bool = False
-  v2_contract: V2Contract = V2Contract()
+  v2_contract: V2Contract = dataclasses.field(default_factory=V2Contract)
   v2_normalization: Optional[NormalizationRecipe] = None
+  v2_normalization_required: bool = False
+  v2_parallel_patch_safe: bool = False
   v2_unsupported_reason: Optional[str] = None
 
   def __post_init__(self):
@@ -132,6 +230,7 @@ class BlockAdapter:
     if any((self.pipe is not None, self.transformer is not None)):
       self.maybe_fill_attrs()
       self.maybe_skip_checks()
+      attach_v2_normalization(self)
 
   def maybe_fake_pipe(self):
     if self.pipe is None:

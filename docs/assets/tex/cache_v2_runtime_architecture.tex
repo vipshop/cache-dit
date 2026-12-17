@@ -76,7 +76,7 @@
   \draw[flowgold] (adapter) -- (installer);
   \draw[flowgreen] (installer) -- node[detail, above=1pt] {on disable} (release);
 
-  \node[detail, text width=3.75cm] at (1.95,7.03) {explicit, inherited or default v1};
+  \node[detail, text width=3.75cm] at (1.95,7.03) {explicit or inherited; auto v2, non-auto v1};
   \node[detail, text width=3.15cm] at (5.55,7.03) {mixing explicit modes fails before rewrite};
   \node[detail, text width=3.75cm] at (9.55,7.03) {optional v2 normalize pass; no v1 functor};
   \node[detail, text width=4.35cm] at (14.55,7.03) {lazy install on the first forward};
@@ -139,7 +139,7 @@
   \draw[rule, line width=0.45pt] (7.95,-0.58) -- (7.95,-4.50);
   \draw[rule, line width=0.45pt] (15.05,-0.58) -- (15.05,-4.50);
 
-  \node[phase, anchor=west] at (0.54,-0.72) {Cache v2 --- opt-in};
+  \node[phase, anchor=west] at (0.54,-0.72) {Cache v2 --- auto default};
   \node[boxgold, text width=6.65cm] (recipe) at (4.08,-1.48)
     {\texttt{BlockAdapter.v2\_normalization}\\
      \texttt{NormalizationRecipe(surface, passes)}};

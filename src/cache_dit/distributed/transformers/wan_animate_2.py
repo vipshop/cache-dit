@@ -260,19 +260,31 @@ class WanAnimate2ContextParallelismPlanner(ContextParallelismPlanner):
         "ulysses_head_chunk is not supported for Wan-Animate-2: its custom attention processor "
         "drives `_All2AllComm` directly instead of the templated CP dispatcher.")
 
-    from ...caching.v1.lowering import WanAnimate2PatchFunctor
     from ..communicate.primitives import _All2AllComm
 
     transformer._wan_animate2_cp_comm_factory = _All2AllComm
-    # The split/gather lives in the patch functor's normalization pass, so context parallelism
-    # needs it even when the cache engine is disabled; it is idempotent for the cache path.
-    if not getattr(transformer, "_is_patched", False):
-      WanAnimate2PatchFunctor().apply(transformer)
-    if not getattr(transformer, "_is_patched", False):
-      # `PatchFunctor.apply` bails out on an already parallelized transformer. The processor would
-      # then all-to-all a sequence that was never sharded, i.e. wrong results instead of an error.
-      raise RuntimeError("Wan-Animate-2 context parallelism requires the WanAnimate2PatchFunctor. "
-                         "Enable caching before parallelizing the transformer.")
+    record = getattr(transformer, "_cache_dit_normalization", None)
+    normalized = record is not None and getattr(record, "surface_id", "stock") != "stock"
+    if normalized:
+      # The normalized-v2 surface adds the CP shard/gather as a parallel pass instead of the
+      # legacy functor, which would mark the transformer `_is_patched`.
+      from ...normalization import WAN_ANIMATE_2_CP_PASS
+      from ...normalization.parallel import ensure_parallel_normalization
+
+      ensure_parallel_normalization(transformer, WAN_ANIMATE_2_CP_PASS)
+    else:
+      from ...caching.v1.lowering import WanAnimate2PatchFunctor
+
+      # The split/gather lives in the patch functor's normalization pass, so context parallelism
+      # needs it even when the cache engine is disabled; it is idempotent for the cache path.
+      if not getattr(transformer, "_is_patched", False):
+        WanAnimate2PatchFunctor().apply(transformer)
+      if not getattr(transformer, "_is_patched", False):
+        # `PatchFunctor.apply` bails out on an already parallelized transformer. The processor would
+        # then all-to-all a sequence that was never sharded, i.e. wrong results instead of an error.
+        raise RuntimeError(
+          "Wan-Animate-2 context parallelism requires the WanAnimate2PatchFunctor. "
+          "Enable caching before parallelizing the transformer.")
 
     _patch_attn_processor_for_cp()
     logger.info("Enabled Wan-Animate-2 context parallelism: full-sequence attention with "

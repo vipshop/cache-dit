@@ -5,6 +5,7 @@ from diffusers import DiffusionPipeline
 from .block_adapters import (
   BlockAdapter,
   FakeDiffusionPipeline,
+  attach_v2_normalization,
 )
 from ...utils import is_pipeline
 from ...utils import is_modular_pipeline
@@ -183,7 +184,7 @@ class BlockAdapterRegister:
       # only have one transformer module. Case like multiple transformers
       # is not supported, e.g, Wan2.2. Please use BlockAdapter directly for
       # such cases.
-      return factory(FakeDiffusionPipeline(pipe_or_module), **kwargs)
+      return attach_v2_normalization(factory(FakeDiffusionPipeline(pipe_or_module), **kwargs))
 
     cls_name = pipe_or_module.__class__.__name__
     if is_modular_pipeline(pipe_or_module) and not cls_name.startswith(
@@ -195,7 +196,7 @@ class BlockAdapterRegister:
                      f"BlockAdapter. Only {cls._verified_modular_pipelines} modular pipelines "
                      "are verified, please check the output (PSNR and SSIM) before relying "
                      "on caching.")
-    return factory(pipe_or_module, **kwargs)
+    return attach_v2_normalization(factory(pipe_or_module, **kwargs))
 
   @classmethod
   def has_separate_cfg(

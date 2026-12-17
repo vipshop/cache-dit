@@ -25,7 +25,7 @@ from ..parallel_request import (
 from ..v2.contracts import V2Contract
 
 from ...logger import init_logger
-from ...utils import iter_transformer_modules
+from ...utils import is_pipeline, iter_transformer_modules
 
 logger = init_logger(__name__)
 
@@ -75,7 +75,10 @@ class BlockStack:
   block_fqns: List[str]
 
 
-def _collect_stacks(transformer: torch.nn.Module) -> Tuple[List[BlockStack], Dict[str, str]]:
+def _collect_stacks(
+  transformer: torch.nn.Module,
+  hidden_name: str = HIDDEN_STATES_KEY,
+) -> Tuple[List[BlockStack], Dict[str, str]]:
   """Collect every repeated block stack reachable from a transformer.
 
   A stack nested in an `nn.ModuleDict` is addressed by its dotted path (e.g. `mode_blocks.image`),
@@ -120,8 +123,8 @@ def _collect_stacks(transformer: torch.nn.Module) -> Tuple[List[BlockStack], Dic
       if len(cls_names) != 1:
         rejected[stack_name] = f"holds mixed block classes {sorted(cls_names)}"
         continue
-      if not _accepts_hidden_states(blocks[0]):
-        rejected[stack_name] = (f"its block forward does not take '{HIDDEN_STATES_KEY}', so no "
+      if not _accepts_hidden_states(blocks[0], hidden_name):
+        rejected[stack_name] = (f"its block forward does not take '{hidden_name}', so no "
                                 "cache-dit forward pattern applies")
         continue
       fqns = [f"{stack_name}.{index}" for index in range(len(blocks))]
@@ -129,18 +132,19 @@ def _collect_stacks(transformer: torch.nn.Module) -> Tuple[List[BlockStack], Dic
   return stacks, rejected
 
 
-def _accepts_hidden_states(block: torch.nn.Module) -> bool:
-  """Whether a block's forward declares a `hidden_states` parameter.
+def _accepts_hidden_states(block: torch.nn.Module, hidden_name: str = HIDDEN_STATES_KEY) -> bool:
+  """Whether a block's forward declares the hidden-stream parameter.
 
   :param block: Candidate block module.
-  :returns: `True` when the forward signature has a `hidden_states` parameter.
+  :param hidden_name: Hidden-stream parameter name to look for.
+  :returns: `True` when the forward signature has the hidden-stream parameter.
   """
 
   try:
     parameters = inspect.signature(block.forward).parameters
   except (TypeError, ValueError):
     return False
-  return HIDDEN_STATES_KEY in parameters
+  return hidden_name in parameters
 
 
 def _calls_for_stack(probe: ProbeResult, stack: BlockStack) -> Optional[List[ProbeCall]]:
@@ -199,8 +203,8 @@ def _object_inputs(call: ProbeCall) -> Dict[str, Any]:
   return inputs
 
 
-def _hidden_states_id(call: ProbeCall) -> Optional[int]:
-  return _tensor_inputs(call).get(HIDDEN_STATES_KEY)
+def _hidden_states_id(call: ProbeCall, hidden_name: str = HIDDEN_STATES_KEY) -> Optional[int]:
+  return _tensor_inputs(call).get(hidden_name)
 
 
 def _scalar_inputs(call: ProbeCall) -> Dict[str, Any]:
@@ -653,7 +657,9 @@ def _is_rebind_accumulation(expr: ast.AST, target_paths: List[str]) -> bool:
   return False
 
 
-def _loop_stream_state(loop: ast.For, loop_targets: Set[str]) -> Tuple[Set[str], Set[str]]:
+def _loop_stream_state(loop: ast.For,
+                       loop_targets: Set[str],
+                       stream_names: Tuple[str, ...] = _STREAM_ARGS) -> Tuple[Set[str], Set[str]]:
   """Paths holding evolving streams inside a loop and paths serving as stream targets.
 
   The stock loop keeps running under cache v2, so loop-local values, counters and arguments
@@ -662,16 +668,17 @@ def _loop_stream_state(loop: ast.For, loop_targets: Set[str]) -> Tuple[Set[str],
 
   :param loop: The `for` loop to inspect.
   :param loop_targets: Names bound by the loop header.
+  :param stream_names: Block parameter names carrying the cacheable streams.
   :returns: `(stream_paths, evolving_targets)`.
   """
 
-  stream_paths = set(_STREAM_ARGS)
-  evolving_targets = set(_STREAM_ARGS)
+  stream_paths = set(stream_names)
+  evolving_targets = set(stream_names)
   for node in ast.walk(loop):
     if not _is_block_call(node, loop_targets):
       continue
     for keyword in node.keywords:
-      if keyword.arg in _STREAM_ARGS:
+      if keyword.arg in stream_names:
         path = _attribute_path(keyword.value)
         if path:
           stream_paths.add(path)
@@ -993,7 +1000,9 @@ def _names_read_after_loop(loop: ast.For) -> Set[str]:
   return read
 
 
-def _check_v2_loop_body_accumulation(transformer: torch.nn.Module, stack_name: str) -> None:
+def _check_v2_loop_body_accumulation(transformer: torch.nn.Module,
+                                     stack_name: str,
+                                     stream_names: Tuple[str, ...] = _STREAM_ARGS) -> None:
   """Reject a loop that accumulates per-layer state and consumes it after the loop.
 
   Cache v2 wraps each block in place and leaves the upstream loop running, so the loop-body
@@ -1008,6 +1017,7 @@ def _check_v2_loop_body_accumulation(transformer: torch.nn.Module, stack_name: s
 
   :param transformer: Transformer whose methods are inspected.
   :param stack_name: Dotted attribute path of the block list.
+  :param stream_names: Block parameter names carrying the cacheable streams.
   :raises ValueError: When a per-layer collection is read after the loop.
   """
 
@@ -1030,7 +1040,7 @@ def _check_v2_loop_body_accumulation(transformer: torch.nn.Module, stack_name: s
         continue
       consumed = _names_read_after_loop(node)
       loop_targets = _block_target_names(node)
-      stream_paths, evolving_targets = _loop_stream_state(node, loop_targets)
+      stream_paths, evolving_targets = _loop_stream_state(node, loop_targets, stream_names)
       accumulated = _stream_accumulation_paths(node, stream_paths, evolving_targets, loop_targets)
       consumed = _loop_derived_consumers(node, consumed, aliases)
       for name, (lineno, code) in sorted(accumulated.items()):
@@ -1410,6 +1420,7 @@ def _unthreaded_streams(calls: List[ProbeCall], discovered: set) -> List[str]:
 def _infer_hidden_output_index(
   calls: List[ProbeCall],
   stack_name: str,
+  hidden_name: str = HIDDEN_STATES_KEY,
 ) -> int:
   """Decide which of a block's two tensor outputs carries the hidden states.
 
@@ -1428,9 +1439,9 @@ def _infer_hidden_output_index(
   broken = []
   hidden_index = None
   for index, (current, following) in enumerate(zip(calls, calls[1:])):
-    next_hidden_id = _hidden_states_id(following)
+    next_hidden_id = _hidden_states_id(following, hidden_name)
     if next_hidden_id is None:
-      broken.append(f"block {index + 1} receives no '{HIDDEN_STATES_KEY}'")
+      broken.append(f"block {index + 1} receives no '{hidden_name}'")
       continue
     matching = [
       position for position, output_id in enumerate(current.outputs) if output_id == next_hidden_id
@@ -1447,7 +1458,7 @@ def _infer_hidden_output_index(
   # blocks loses that operation once collapsed, even when the rest of the chain is intact.
   if broken and len(calls) > 1:
     raise ValueError(
-      f"Stack '{stack_name}' cannot be cached: the loop body transforms '{HIDDEN_STATES_KEY}' "
+      f"Stack '{stack_name}' cannot be cached: the loop body transforms '{hidden_name}' "
       f"between blocks ({'; '.join(broken)}). The wrapper replaces the block list with a single "
       "element, so the loop body runs exactly once and that per-layer operation would happen "
       "once instead of once per block. Register a PatchFunctor that moves it into the block "
@@ -1457,7 +1468,7 @@ def _infer_hidden_output_index(
     return hidden_index
 
   first = calls[0]
-  input_hidden_id = _hidden_states_id(first)
+  input_hidden_id = _hidden_states_id(first, hidden_name)
   output_shapes = [first.shapes.get(output_id) for output_id in first.outputs]
   if input_hidden_id is not None and len(first.outputs) == 2:
     input_shape = first.shapes.get(input_hidden_id)
@@ -1476,22 +1487,29 @@ def _infer_hidden_output_index(
     f"pass `probe_inputs` that exercise the full stack.")
 
 
-def _infer_pattern(calls: List[ProbeCall], stack_name: str) -> ForwardPattern:
+def _infer_pattern(
+  calls: List[ProbeCall],
+  stack_name: str,
+  hidden_name: str = HIDDEN_STATES_KEY,
+  encoder_name: Optional[str] = ENCODER_STATES_KEY,
+) -> ForwardPattern:
   """Infer the `ForwardPattern` of one stack from its probe calls.
 
   :param calls: Probe calls of the stack, in container order.
   :param stack_name: Stack name, used in error messages.
+  :param hidden_name: Block parameter carrying the hidden stream.
+  :param encoder_name: Block parameter carrying the encoder stream, or None for hidden-only.
   :returns: The inferred pattern.
   """
 
   first = calls[0]
   inputs = _tensor_inputs(first)
-  if HIDDEN_STATES_KEY not in inputs:
-    raise ValueError(f"Stack '{stack_name}' does not receive '{HIDDEN_STATES_KEY}' "
+  if hidden_name not in inputs:
+    raise ValueError(f"Stack '{stack_name}' does not receive '{hidden_name}' "
                      f"(observed tensor inputs: {sorted(inputs)}). "
                      "cache-dit block patterns require it; set the block adapter manually.")
 
-  has_encoder = ENCODER_STATES_KEY in inputs
+  has_encoder = encoder_name is not None and encoder_name in inputs
   num_outputs = len(first.outputs)
 
   if not first.output_is_sequence and num_outputs != 1:
@@ -1514,7 +1532,7 @@ def _infer_pattern(calls: List[ProbeCall], stack_name: str) -> ForwardPattern:
     return ForwardPattern.Pattern_3
 
   if num_outputs == 2:
-    hidden_index = _infer_hidden_output_index(calls, stack_name)
+    hidden_index = _infer_hidden_output_index(calls, stack_name, hidden_name)
     return_h_first = hidden_index == 0
     if has_encoder:
       return (ForwardPattern.Pattern_0 if return_h_first else ForwardPattern.Pattern_1)
@@ -1771,11 +1789,11 @@ class AutoBlockAdapter(BlockAdapter):
   loop untouched, so loop-body operations keep executing and are not a rejection reason; those
   v1-only checks and the probe guard are skipped. Pattern inference still has to prove the
   per-block I/O contract (for example, a loop that rewrites the hidden stream between blocks
-  cannot identify the evolving stream and is still rejected). The deferred probe receives the
-  effective mode from `enable_cache` before running; an eager probe (`probe_now=True`,
-  `probe_inputs` or `probe_fn`) that targets v2 must pass `cache_mode="v2"` at construction. A
-  deferred adapter carrying a legacy `patch_functor` applies it for v1 during construction, so
-  targeting v2 requires a fresh model/adapter without that functor.
+  cannot identify the evolving stream and is still rejected). Auto cache defaults to v2. The
+  deferred probe receives the effective mode from `enable_cache` before running; an eager probe
+  (`probe_now=True`, `probe_inputs` or `probe_fn`) that targets v1 must pass `cache_mode="v1"` at
+  construction. A deferred adapter with explicit `cache_mode="v1"` applies its legacy patch functor
+  during construction; an unspecified mode stays unnormalized until `enable_cache` resolves it.
   """
 
   # Probe inputs for `transformer.forward`: a dict of kwargs or a callable returning one. Only
@@ -1809,8 +1827,9 @@ class AutoBlockAdapter(BlockAdapter):
   stacks_policy: str = dataclasses.field(default="longest",
                                          metadata={"allowed_values": ["longest", "all"]})
 
-  # Effective cache implementation, set before probing. Deferred probes receive it from
-  # `enable_cache`; eager probes targeting v2 must pass `cache_mode="v2"` explicitly.
+  # Effective cache implementation, set before probing. Auto cache defaults to v2; an eager probe
+  # targeting v1 must pass `cache_mode="v1"` at construction, and a deferred probe inherits the
+  # effective mode from `enable_cache`.
   cache_mode: Optional[str] = None
 
   def __post_init__(self):
@@ -1821,6 +1840,9 @@ class AutoBlockAdapter(BlockAdapter):
       self._requested_parallel_axes = requested_parallel_axes()
     if self.skip_post_init:
       return
+
+    # Deferred adapters with no explicit mode resolve auto's default v2 in `enable_cache`, after
+    # the caller still has a chance to opt into v1 explicitly.
 
     # `auto=True` is the legacy spelling of "discover the blocks for me". It now routes here, so it
     # defers to the first inference like every other AutoBlockAdapter.
@@ -1846,8 +1868,25 @@ class AutoBlockAdapter(BlockAdapter):
                          "so a probe would read the wrapper's contract instead of the block's. "
                          "Build the adapter before enabling cache.")
 
-    # The effective mode is known before probing; v2 observes stock block contracts.
+    deferred = (self.probe_fn is None and self.probe_inputs is None and not self.probe_now
+                and not isinstance(self.pipe, FakeDiffusionPipeline))
+    if deferred and self.cache_mode is None:
+      # No normalization yet: an explicit v1 at enable_cache must not inherit a v2 surface. The
+      # effective mode is resolved before the deferred probe and before parallelism is applied.
+      self._deferred_transformers = transformers
+      self._deferred_transformer = transformers[0]
+      self.transformer = transformers[0] if len(transformers) == 1 else list(transformers)
+      return
+
+    # Eager probes, and deferred probes with an explicit mode, default auto cache to v2: the
+    # per-block dispatcher keeps stock loop control flow instead of collapsing the block stack.
+    self.cache_mode = normalize_cache_mode(self.cache_mode) or "v2"
+
+    # The effective mode is known before probing; v2 observes stock block contracts. Apply the
+    # registered v2 normalization recipe before any probe so the probe (and an eager transformer-
+    # only build) observes the canonical surface instead of the stock loop.
     self.apply_patch_functor(self.cache_mode, transformers)
+    self._prepare_deferred_v2_normalization(transformers)
 
     if self.probe_fn is None and self.probe_inputs is None and not self.probe_now:
       # Deferred probing wraps the pipeline's `__call__`. A transformer-only adapter has no
@@ -1990,6 +2029,7 @@ class AutoBlockAdapter(BlockAdapter):
     """
 
     self.apply_patch_functor(self.cache_mode, transformers)
+    self._prepare_deferred_v2_normalization(transformers)
     if self.probe_fn is not None and self.probe_inputs is not None:
       raise ValueError("Pass either `probe_fn` or `probe_inputs`, not both: `probe_fn` lets the "
                        "pipeline build the transformer inputs itself.")
@@ -2030,20 +2070,19 @@ class AutoBlockAdapter(BlockAdapter):
       self._inherit_registry_contract(transformers)
 
   def _prepare_deferred_v2_normalization(self, transformers: List[torch.nn.Module]) -> None:
-    """Apply the registered v2 normalization recipe before parallelism plans the transformer.
+    """Apply the registered v2 normalization recipe before probing or parallelism.
 
-    A deferred probe runs on the first inference, after `enable_cache` has already applied
-    parallelism. A model whose CP planner expects its surface to be normalized (Qwen-Image 2.1)
-    would otherwise see no `NormalizationRecord` and fall back to a legacy v1 PatchFunctor, landing
-    on a different surface than an eager probe. Applying the registered recipe here keeps both
-    entry points on the same surface; the probe still validates the contract before adopting it.
+    Auto probing (eager or deferred) and a parallel planner must see the same normalized model
+    surface the registered adapter declares. Applying the registered recipe here -- before the
+    probe, parallelism plan or cache assembly -- keeps both entry points on one surface; the probe
+    still validates the contract before adopting it.
 
-    :param transformers: Denoisers that are about to be parallelized.
+    :param transformers: Denoisers that are about to be probed or parallelized.
     """
 
     if normalize_cache_mode(self.cache_mode) != "v2":
       return
-    if getattr(self, "_deferred_transformer", None) is None:
+    if not transformers:
       return
     contract = self.v2_contract
     recipe = self.v2_normalization
@@ -2062,6 +2101,9 @@ class AutoBlockAdapter(BlockAdapter):
         registered = None
       if registered is not None:
         self._pending_registered_adapter = registered
+        reason = getattr(registered, "v2_unsupported_reason", None)
+        if reason and not getattr(self, "v2_unsupported_reason", None):
+          self.v2_unsupported_reason = reason
         registered_contract = getattr(registered, "v2_contract", None)
         if registered_contract is not None:
           contract = registered_contract
@@ -2095,6 +2137,7 @@ class AutoBlockAdapter(BlockAdapter):
     if self.v2_contract != _DEFAULT_V2_CONTRACT or self.v2_normalization is not None:
       # The caller (or `from_legacy`) already said what contract to use; overwriting it would drop
       # a `force_compute_all` the caller asked for and cache a surface it must compute in full.
+      self._pending_registered_adapter = None
       logger.info(f"auto=True keeps the v2 contract passed to "
                   f"{self.__class__.__name__} and does not read the registered one.")
       return
@@ -2120,6 +2163,9 @@ class AutoBlockAdapter(BlockAdapter):
 
     if registered is None:
       return
+    reason = getattr(registered, "v2_unsupported_reason", None)
+    if reason and not getattr(self, "v2_unsupported_reason", None):
+      self.v2_unsupported_reason = reason
 
     contract = getattr(registered, "v2_contract", None)
     if contract is None:
@@ -2193,22 +2239,45 @@ class AutoBlockAdapter(BlockAdapter):
   def _resolve_registered_adapter(self, transformers: List[torch.nn.Module]):
     """Look the registry up by pipeline first, then by denoiser class.
 
-    A transformer-only adapter carries a `FakeDiffusionPipeline` placeholder, whose class name
-    matches no registered prefix, while the denoiser the probe described may well have one.
+    A custom pipeline name need not carry a registered prefix: the normalized surface belongs to
+    the transformer family. Heterogeneous multi-denoiser pipelines do not fall back to one family
+    contract because their denoisers may require different surfaces.
 
     :param transformers: The denoisers the probe described.
-    :returns: The registered adapter, or None when no prefix matches.
+    :returns: The registered adapter, or None when no unambiguous family matches.
     """
 
-    registered = BlockAdapterRegister.get_adapter(self.pipe, skip_post_init=True)
+    registered = None
+    if isinstance(self.pipe, FakeDiffusionPipeline) or is_pipeline(self.pipe):
+      registered = BlockAdapterRegister.get_adapter(self.pipe, skip_post_init=True)
     if registered is not None:
       return registered
-    if not isinstance(self.pipe, FakeDiffusionPipeline):
+    if not transformers:
       return None
-    for transformer in transformers:
-      registered = BlockAdapterRegister.get_adapter(transformer, skip_post_init=True)
-      if registered is not None:
-        return registered
+    first = transformers[0]
+    if any(transformer.__class__ is not first.__class__ for transformer in transformers[1:]):
+      logger.warning("auto=True cannot inherit one registered v2 contract for heterogeneous "
+                     "multi-denoiser pipeline "
+                     f"{self.pipe.__class__.__name__}; keeping the contract the probe inferred.")
+      return None
+    return BlockAdapterRegister.get_adapter(first, skip_post_init=True)
+
+  def _normalized_surface_for_probe(self):
+    """Active normalized surface the probe should read stream names from, if any."""
+
+    if normalize_cache_mode(self.cache_mode) != "v2":
+      return None
+    contract = self.v2_contract
+    surface = getattr(contract, "normalized_surface", None)
+    pending = getattr(self, "_pending_registered_adapter", None)
+    if pending is not None and (contract == _DEFAULT_V2_CONTRACT or surface is None
+                                or surface.surface_id == "stock"):
+      pending_contract = getattr(pending, "v2_contract", None)
+      if pending_contract is not None:
+        contract = pending_contract
+        surface = getattr(contract, "normalized_surface", None)
+    if surface is not None and getattr(surface, "surface_id", "stock") != "stock":
+      return surface
     return None
 
   def _probe_one(
@@ -2218,7 +2287,18 @@ class AutoBlockAdapter(BlockAdapter):
   ) -> Tuple[List[torch.nn.ModuleList], List[str], List[ForwardPattern]]:
     """Discover the block stacks and forward patterns of one transformer."""
 
-    stacks, rejected = _collect_stacks(transformer)
+    surface = self._normalized_surface_for_probe()
+    if surface is not None:
+      hidden_name = surface.hidden_name
+      encoder_name = surface.encoder_name
+    elif normalize_cache_mode(self.cache_mode) == "v2":
+      contract = self.v2_contract
+      hidden_name = getattr(contract, "hidden_name", HIDDEN_STATES_KEY)
+      encoder_name = getattr(contract, "encoder_name", ENCODER_STATES_KEY)
+    else:
+      hidden_name = HIDDEN_STATES_KEY
+      encoder_name = ENCODER_STATES_KEY
+    stacks, rejected = _collect_stacks(transformer, hidden_name)
     if rejected:
       # A real DiT builds one `to_out` ModuleList per attention layer, so listing every rejected
       # name would print kilobytes on each construction. Group by reason and show a sample.
@@ -2234,7 +2314,7 @@ class AutoBlockAdapter(BlockAdapter):
       reasons = "; ".join(f"{name}: {reason}" for name, reason in rejected.items()) or "none found"
       raise ValueError(f"No repeated block stack found on {transformer.__class__.__name__} "
                        f"(rejected: {reasons}). cache-dit block patterns need a block forward "
-                       f"with a '{HIDDEN_STATES_KEY}' parameter; if this model names it "
+                       f"with a '{hidden_name}' parameter; if this model names it "
                        "differently, set the block adapter manually.")
 
     selected = self._select_stacks(stacks, rejected)
@@ -2274,8 +2354,9 @@ class AutoBlockAdapter(BlockAdapter):
         # v2 keeps the loop, so only the accumulation whose result is consumed afterwards is
         # unsafe: a skipped block replays one reconstructed tensor into every slot of the
         # collection, and the block inputs keep their identity, so no runtime guard sees it.
-        _check_v2_loop_body_accumulation(transformer, stack.name)
-      pattern = _infer_pattern(calls, stack.name)
+        stream_names = tuple(name for name in (hidden_name, encoder_name) if name is not None)
+        _check_v2_loop_body_accumulation(transformer, stack.name, stream_names)
+      pattern = _infer_pattern(calls, stack.name, hidden_name, encoder_name)
       logger.info(f"Auto selected stack '{stack.name}': {stack.blocks[0].__class__.__name__} "
                   f"x{len(stack.blocks)}, pattern {pattern}, "
                   f"in={sorted(_tensor_inputs(calls[0]))}, out={calls[0].output_kinds}.")

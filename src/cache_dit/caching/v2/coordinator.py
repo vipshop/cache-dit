@@ -167,6 +167,16 @@ class BlockCoordinator:
     if surface is not None:
       actual = self._parallel_axes()
       allowed = surface.allowed_parallel_axes or frozenset()
+      if "unknown" in actual:
+        if not allowed:
+          raise self._error(
+            f"parallelized transformer has no identifiable parallel axis, but normalized surface "
+            f"'{surface.surface_id}' allows no parallel axes.")
+        # A transformer marked parallelized without a readable config has no identifiable axis.
+        # The surface allows some axes, so keep the stock warn-once behavior and validate the
+        # identifiable axes below.
+        self._warn_unverified_parallel_axes()
+        actual.discard("unknown")
       disallowed = actual - set(allowed)
       if disallowed:
         raise self._error(
@@ -217,7 +227,7 @@ class BlockCoordinator:
 
   def _validate_forward_inputs(self, inputs: dict) -> None:
     for name in ("controlnet_block_samples", "controlnet_single_block_samples"):
-      if self._enabled(inputs.get(name)) and name not in self.contract.spec.force_compute_inputs:
+      if self._enabled(inputs.get(name)) and name not in self.contract.force_compute_inputs:
         raise self._error(f"{name} applies per-block stream updates outside the block call; "
                           "this loop contract is not safe for cached reconstruction.")
     self.validate_parallel()
@@ -244,10 +254,9 @@ class BlockCoordinator:
     return tuple(value.shape), value.reshape(-1)[0].item()
 
   def _prepare_chunk_refresh(self, kv_mode) -> None:
-    spec = self.contract.spec
-    if not spec.refresh_on_mode_transition:
+    if not self.contract.refresh_on_mode_transition:
       return
-    read_modes = spec.refresh_kv_modes or frozenset({"inject"})
+    read_modes = self.contract.refresh_kv_modes or frozenset({"inject"})
     if kv_mode not in read_modes or self._last_kv_mode in read_modes:
       return
     context = self.context_manager.get_context(self.context_name)
@@ -284,7 +293,7 @@ class BlockCoordinator:
 
   def begin(self, inputs: dict) -> None:
     """Start a transformer pass and validate its model-level cache contract."""
-    spec = self.contract.spec
+    contract = self.contract
     kv_mode = self._kv_mode(inputs)
     self._prepare_chunk_refresh(kv_mode)
     self._refresh_cache_config()
@@ -292,19 +301,19 @@ class BlockCoordinator:
     reasons = []
     record_step = True
     preserve_history = True
-    if spec.force_compute_all:
+    if contract.force_compute_all:
       reasons.append("the stock loop has functional updates outside block calls")
       preserve_history = False
-    for name in sorted(spec.force_compute_inputs):
+    for name in sorted(contract.force_compute_inputs):
       if self._enabled(inputs.get(name)):
         reasons.append(f"{name} requires every stock block and loop update")
         preserve_history = False
-    for name in sorted(spec.auxiliary_inputs):
+    for name in sorted(contract.auxiliary_inputs):
       if self._enabled(inputs.get(name)):
         reasons.append(f"{name} is an auxiliary pass outside the nominal cache history")
         record_step = False
     geometry_markers = {}
-    for name in sorted(spec.geometry_inputs | spec.auxiliary_geometry_inputs):
+    for name in sorted(contract.geometry_inputs | contract.auxiliary_geometry_inputs):
       value = inputs.get(name)
       if value is None:
         continue
@@ -312,11 +321,11 @@ class BlockCoordinator:
       geometry_markers[name] = marker
       if name in self._geometry_markers and self._geometry_markers[name] != marker:
         reasons.append(f"{name} changed the token geometry")
-        if name in spec.auxiliary_geometry_inputs:
+        if name in contract.auxiliary_geometry_inputs:
           record_step = False
         else:
           preserve_history = False
-    allowed_kv_modes = self.contract.allowed_kv_modes
+    allowed_kv_modes = contract.allowed_kv_modes
     if allowed_kv_modes is None:
       reason = self._default_kv_reason(inputs, kv_mode)
       if reason is not None:
@@ -328,10 +337,10 @@ class BlockCoordinator:
         self._kv_extracted = False
         self._kv_cache_ref = None
         self._kv_needs_refresh = True
-      if kv_mode in spec.force_compute_kv_modes:
+      if kv_mode in contract.force_compute_kv_modes:
         reasons.append(f"kv_cache_mode={kv_mode} must populate caller-owned KV state")
         preserve_history = False
-        if kv_mode in spec.auxiliary_kv_modes:
+        if kv_mode in contract.auxiliary_kv_modes:
           record_step = False
       if kv_mode == "cached":
         reason = self._default_kv_reason(inputs, kv_mode)
@@ -613,7 +622,7 @@ class BlockCoordinator:
       self._kv_cache_ref = cursor.metadata["kv_cache_ref"]
       self._kv_needs_refresh = False
     self._geometry_markers.update(cursor.metadata["geometry_markers"])
-    if self.contract.spec.refresh_on_mode_transition:
+    if self.contract.refresh_on_mode_transition:
       self._last_kv_mode = cursor.metadata.get("kv_mode")
     cursor.phase = "done"
     cursor.active = False

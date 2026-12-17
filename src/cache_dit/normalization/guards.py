@@ -215,6 +215,15 @@ def validate_surface_compatibility(contract) -> None:
     "allowed_kv_modes": None,
     "kv_mode_input": None,
     "kv_mode_attribute": "mode",
+    "force_compute_all": False,
+    "force_compute_inputs": frozenset(),
+    "auxiliary_inputs": frozenset(),
+    "geometry_inputs": frozenset(),
+    "auxiliary_geometry_inputs": frozenset(),
+    "force_compute_kv_modes": frozenset(),
+    "auxiliary_kv_modes": frozenset(),
+    "refresh_on_mode_transition": False,
+    "refresh_kv_modes": None,
   }
   axes = [axis for axis, _ in surface.required_passes_by_axis]
   if len(axes) != len(set(axes)):

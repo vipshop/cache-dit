@@ -1,13 +1,13 @@
-"""Cache v2 keeps each model's stock forward contract, so a family functor must stay unused.
+"""Cache v2 keeps each model's registered normalized surface, so a family functor must stay unused.
 
 Every family adapter ships a `PatchFunctor` that rewrites a model's block loop into the shape the
-v1 cached-blocks wrapper needs. Cache v2 installs one dispatcher per physical block and never
-rewrites the loop, so the functor must not run: a model enabled in v2 keeps its own `forward`, its
-`state_dict` and its numerics. What the functor used to move into the block (VACE control hints,
-the Qwen-Image 2.1 prefix-KV extract/cached passes, the Wan-Animate-2 reference pass and the
-layer-9 unconditional skip, the LTX-2 audio stream and its auxiliary switches) is declared on
-`V2Contract` and enforced by the coordinator instead, which is what the per-family tests below
-pin down.
+v1 cached-blocks wrapper needs. Cache v2 never applies that functor: it uses the registered
+normalized surface (metadata-only for stock-compatible loops, or an explicit canonicalized block
+forward where per-layer KV/hint state moved outside block calls). What the functor used to move
+into the block (VACE control hints, the Qwen-Image 2.1 prefix-KV extract/cached passes, the
+Wan-Animate-2 reference pass and the layer-9 unconditional skip, the LTX-2 audio stream and its
+auxiliary switches) is declared on `NormalizedModelContract` / `V2Contract` and enforced by the
+coordinator, which is what the per-family tests below pin down.
 
 All models are built from tiny random weights on CPU; nothing is downloaded, no checkpoint is
 loaded and no test is skipped.
@@ -574,7 +574,8 @@ class _Family:
                blocks_attr,
                num_blocks,
                contract,
-               overrides=None):
+               overrides=None,
+               rewrites_forward=False):
     self.build = build
     self.pipeline = pipeline
     self.steps = steps
@@ -584,6 +585,7 @@ class _Family:
     self.num_blocks = num_blocks
     self.contract = contract
     self.overrides = overrides or {}
+    self.rewrites_forward = rewrites_forward
 
 
 _FAMILIES = {
@@ -620,8 +622,12 @@ _FAMILIES = {
     pattern=ForwardPattern.Pattern_2,
     blocks_attr="blocks",
     num_blocks=3,
-    contract={"force_compute_inputs": {"control_hidden_states"}},
+    contract={
+      "hidden_name": "hidden_states",
+      "force_compute_inputs": frozenset(),
+    },
     overrides={"enable_separate_cfg": True},
+    rewrites_forward=True,
   ),
   "wan_animate2":
   _Family(
@@ -640,6 +646,7 @@ _FAMILIES = {
       "auxiliary_kv_modes": {"extract"},
     },
     overrides={"enable_separate_cfg": True},
+    rewrites_forward=True,
   ),
   "ltx2":
   _Family(
@@ -728,7 +735,11 @@ def test_v2_keeps_the_stock_contract_and_matches_stock_with_mc_0(family_name, mo
   try:
     assert applied == [], "cache v2 applied the family PatchFunctor"
     assert not hasattr(transformer, "_is_patched"), "cache v2 marked the transformer as patched"
-    assert transformer.forward == forward_before, "cache v2 rewrote transformer.forward"
+    if not family.rewrites_forward:
+      assert transformer.forward == forward_before, "cache v2 rewrote transformer.forward"
+    surface = adapter.v2_contract.normalized_surface
+    if surface.surface_id != "stock":
+      assert transformer._cache_dit_normalization.surface_id == surface.surface_id
     _assert_state_unchanged(transformer, state_before)
 
     pipe = adapter.pipe
@@ -947,39 +958,49 @@ def test_qwen_image21_rejects_a_kv_cache_swap_without_a_new_extract():
     cache_dit.disable_cache(adapter)
 
 
-def test_wan_vace_control_hints_force_every_pass():
-  """Wan-VACE pops one hint per VACE layer outside the block, so no pass may be cached.
+def _assert_close_output(actual, expected, label: str, atol: float = _HIT_ATOL) -> None:
+  if isinstance(expected, torch.Tensor):
+    torch.testing.assert_close(actual, expected, rtol=0.0, atol=atol, msg=label)
+    return
+  if isinstance(expected, (list, tuple)):
+    assert len(actual) == len(expected), f"{label}: output arity differs"
+    for index, (got, want) in enumerate(zip(actual, expected)):
+      _assert_close_output(got, want, f"{label} [{index}]", atol)
+    return
+  for key, want in expected.items():
+    _assert_close_output(actual[key], want, f"{label}.{key}", atol)
 
-  The VACE branch always runs, so "no hint" here is an all-zero control latent: it must give a
-  different sample, otherwise reproducing the stock output would say nothing about the hints.
-  """
+
+def test_wan_vace_control_hints_hit_with_indexed_injection():
+  """Indexed VACE hints keep cache hits safe and never leave the force-compute contract."""
   family = _FAMILIES["wan_vace"]
   stock = _build(family)
   transformer, adapter = _install(family, _config(max_cached_steps=-1, **family.overrides))
   try:
-    steps = _wan_vace_steps()
-    steps.append(dict(steps[0], timestep=torch.tensor([0.8])))
+    assert adapter.v2_contract.normalized_surface.surface_id == "wan_vace.v2"
+    assert adapter.v2_contract.force_compute_inputs == frozenset()
+    base_step = _wan_vace_steps()[0]
+    steps = [copy.deepcopy(base_step) for _ in range(4)]
     pipe = adapter.pipe
-    # The stub pipeline and the stock forward consume the same kwargs, so each side gets its own
-    # copy instead of sharing the control tensors of one pass.
     with torch.no_grad():
       outputs = pipe(copy.deepcopy(steps))
       expected = [stock(**copy.deepcopy(step)) for step in steps]
       zero_hint = stock(**copy.deepcopy(
-        dict(steps[0], control_hidden_states=torch.zeros_like(steps[0]["control_hidden_states"]))))
+        dict(base_step, control_hidden_states=torch.zeros_like(
+          base_step["control_hidden_states"]))))
 
     assert not torch.allclose(outputs[0][0], zero_hint[0],
                               atol=1e-2), ("the VACE control hints do not reach the output")
+    _assert_same_output(outputs[0], expected[0], "compute pass")
+    for index in range(1, len(steps)):
+      _assert_close_output(outputs[index], expected[index], f"cached pass {index}")
 
-    for index in range(len(steps)):
-      _assert_same_output(outputs[index], expected[index], f"pass {index}")
-      assert _delta(pipe, index, "compute_blocks") == family.num_blocks
-      assert _delta(pipe, index, "dispatch_blocks") == family.num_blocks
-      assert _delta(pipe, index, "forced_compute_passes") == 1
-      assert pipe.pass_stats[index]["cached"] == []
-    coordinator = _coordinator(transformer)
-    assert coordinator.total_apply_cache_calls == 0
-    assert coordinator.total_forced_compute_passes == len(steps)
+    stats = _coordinator(transformer).stats()
+    assert stats["cached_steps"] > 0
+    assert stats["compute_blocks"] < stats["dispatch_blocks"]
+    assert stats["forced_compute_passes"] == 0
+    assert pipe.pass_stats[0]["cached"] == []
+    assert any(stat["cached"] for stat in pipe.pass_stats[1:])
   finally:
     cache_dit.disable_cache(adapter)
 

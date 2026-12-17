@@ -9,14 +9,15 @@ from ..base import (
   PassCapabilities,
 )
 
-# Models whose single legacy pass is shared by cache and CP: when one of these
+# Models whose single legacy pass is shared by cache and CP in v1: when one of these
 # subclasses omits ``capabilities``, ``LegacyCacheNormalizer.__init_subclass__`` infers
-# ``uses={"cache", "cp"}`` from this set.
+# ``uses={"cache", "cp"}`` from this set. V2 parallel-only CP passes (for example
+# ``motif_video.cp`` / ``wan_animate_2.cp``) live separately with explicit capabilities.
 #
-# Models with separately registered cache and CP passes (for example ``qwen_image21``,
-# with ``QwenImage21CacheNormalizer`` declaring ``uses={"cache"}`` and
-# ``QwenImage21CPNormalizer`` declaring ``uses={"cp"}``) declare capabilities explicitly
-# and are wired per axis, so they must not be listed here.
+# Models with separately registered v1 cache and CP passes (for example ``qwen_image21``, with
+# ``QwenImage21CacheNormalizer`` declaring ``uses={"cache"}`` and ``QwenImage21CPNormalizer``
+# declaring ``uses={"cp"}``) declare capabilities explicitly and are wired per axis, so they
+# must not be listed here.
 _MODELS_SHARED_PASSES_FOR_PARALLEL = frozenset({
   "bria_fibo2",
   "motif_video",

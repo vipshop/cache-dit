@@ -319,7 +319,8 @@ def maybe_apply_optimization(
   pipe_or_adapter,
   **kwargs,
 ):
-  mode = getattr(args, "cache_mode", None) or getattr(kwargs.get("cache_config"), "mode", None)
+  mode = (getattr(args, "cache_mode", None) or getattr(kwargs.get("cache_config"), "mode", None)
+          or ("v2" if getattr(args, "auto", False) else "v1"))
   if str(mode).lower() in ("v2", "block") and (getattr(args, "cuda_graph", False)
                                                or getattr(args, "compile_full_graph", False)):
     raise ValueError("cache v2 requires Python block dispatch and does not support CUDA Graph or "

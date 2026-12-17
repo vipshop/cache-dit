@@ -52,8 +52,11 @@ class BriaFibo2ContextParallelismPlanner(ContextParallelismPlanner):
     # Context parallelism owns the block loop, so the patch functor has to be in place *before* the
     # hooks are installed: without it the loop is never collapsed by the cache wrapper (this path)
     # and the per-block text bundles are lost once a cache is enabled on top of it. The functor is
-    # idempotent (`_is_patched`), so the cache path can apply it as well.
-    if not getattr(transformer, "_is_patched", False):
+    # idempotent (`_is_patched`), so the cache path can apply it as well. A normalized-v2 model
+    # already hands every block its own bundle, so it must not run the legacy functor.
+    record = getattr(transformer, "_cache_dit_normalization", None)
+    if (record is None or getattr(record, "surface_id", "stock")
+        == "stock") and not getattr(transformer, "_is_patched", False):
       from ...caching.v1.lowering import BriaFibo2PatchFunctor
 
       BriaFibo2PatchFunctor().apply(transformer)
@@ -111,7 +114,9 @@ class BriaFibo2TensorParallelismPlanner(TensorParallelismPlanner):
   ) -> Tuple[torch.nn.Module, List[Dict[str, ParallelStyle]]]:
     # Same reason as the CP planner: sharding first would make `PatchFunctor.apply` skip the model,
     # and a later `enable_cache` would then collapse the loop without the per-block text bundles.
-    if not getattr(transformer, "_is_patched", False):
+    record = getattr(transformer, "_cache_dit_normalization", None)
+    if (record is None or getattr(record, "surface_id", "stock")
+        == "stock") and not getattr(transformer, "_is_patched", False):
       from ...caching.v1.lowering import BriaFibo2PatchFunctor
 
       BriaFibo2PatchFunctor().apply(transformer)

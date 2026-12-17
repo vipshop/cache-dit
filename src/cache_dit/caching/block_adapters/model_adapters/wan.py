@@ -72,6 +72,10 @@ def wan_animate_2_adapter(pipe, **kwargs) -> BlockAdapter:
       auxiliary_kv_modes=frozenset({"extract"}),
     ),
   )
+  kwargs["v2_normalization_required"] = True
+  # A parallel planner may apply the legacy functor before the adapter is rebuilt; its v2 forward
+  # already replays the layer-9 skip and per-layer KV lookup safely on that rewritten callable.
+  kwargs["v2_parallel_patch_safe"] = True
 
   return BlockAdapter(
     pipe=pipe,
@@ -156,14 +160,7 @@ def wan_adapter(pipe, **kwargs) -> BlockAdapter:
   )
   cls_name = pipe.transformer.__class__.__name__  # type: str
   patch_functor = WanVACEPatchFunctor() if cls_name.startswith("WanVACE") else None
-  if patch_functor is not None:
-    # WanVACE pops one `control_hidden_states` per VACE layer from a list that the loop consumes
-    # outside the block call, so a cached pass would apply the hints a different number of times;
-    # every pass must recompute the stack. Plain Wan keeps the default contract.
-    kwargs.setdefault(
-      "v2_contract",
-      V2Contract(force_compute_inputs=frozenset({"control_hidden_states"})),
-    )
+  kwargs["v2_normalization_required"] = patch_functor is not None
 
   if getattr(pipe, "transformer_2", None):
     _relaxed_assert(

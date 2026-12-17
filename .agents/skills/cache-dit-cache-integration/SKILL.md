@@ -11,6 +11,14 @@ user-invocable: true
 - **新 cache 算法集成**：这篇论文是否值得进 cache-dit；值得的话落在哪个槽位。
 - **caching 稳定性维护**：如何在不改公共接口、不破坏社区兼容的前提下，识别并修复 `src/cache_dit/caching` 的生命周期、配置、数值和跨模型维护风险。
 
+## 长期路线：V1 / V2 共存
+
+- **Cache V1 与 Cache V2 不是替换关系，也不存在 V1 弃用计划。** 既有 V1 adapter、
+  `caching.v1.lowering` 与依赖其语义的模型继续维护；auto 默认 V2 不等于非 auto 默认值或既有模型需要迁移。
+- **新增模型的 cache 支持优先设计、实现并验证 V2 的 per-block dispatch。** 它保留 stock transformer loop，
+  通常用 `V2Contract` 与必要的 Normalize Pass 表达模型语义，避免在 legacy lowering 中复制一份 loop。
+  若已有 V1 集成或兼容约束更贴合，保留 V1 并记录原因；不得为了“升级”而重写正确的 V1 路径。
+
 ## ROUTE FIRST
 
 | 你在做什么 | 读哪里 |
@@ -23,7 +31,7 @@ user-invocable: true
 | 查 2026 调研原始长报告归档 | `references/recent_dit_cache_algorithms_analysis.md` |
 | 手上有新 paper，要逐条过 | `references/paper-triage.md` |
 | 要做 caching 基础设施的 v2 重写（逐 block 调度；模型特定改写统一为 Normalize Pass，v2 多数不需要） | `references/cache_design_v2.md` |
-| 要做 cache v2 的并行（CP/TP/USP/CP+TP）、量化、layerwise offload、更多模型 E2E 的覆盖规划或验收 | `references/cache_v2_coverage_matrix.md` |
+| 要做 cache v2 的并行（CP/TP/USP/CP+TP）、量化、layerwise offload、更多模型 E2E 的覆盖规划或验收，或查 v2 相对 v1 的功能边界 | 本文件 §6.1 + `references/cache_v2_coverage_matrix.md` |
 | 要找候选论文 | 本文件 §7 |
 | 要做下游版本升级、接口断裂或发版 blast-radius 审计 | 路由到 `cache-dit-downstream-compat`；本 skill 只管 caching 内部不变量 |
 | 要新增模型/adapter 或设计 CP/TP 通信 | 分别路由到 `cache-dit-model-integration`、`cache-dit-distributed`；仅 caching 兼容面留在这里 |
@@ -127,14 +135,39 @@ user-invocable: true
 - **`--cache-config '...,auto=True'`（`AutoBlockAdapter`）**：auto 走延迟探针，cache 命中证据仍只认
   `Cache Steps`（`Executed Steps` 不减前向、`-1.0` 是 `rdt>=1` 短路标记）。必须配 `rdt=1e9` 接线正对照，
   否则 auto 装上但零命中时 PSNR=inf 是平凡相等，不构成证据。
-  - **AutoBlockAdapter × cache v1/v2（2026-12-15 实测）**：v1 把 block 列表塌缩成单元素 wrapper，上游
-    for-loop 只跑一次，所以 auto 在 v1 下会直接拒绝循环体内有额外操作/状态累积/逐层参数/第二个 module 的栈
-    （probe invariants + AST scan + probe guard），不能靠 auto 绕过 v1 lowering pass。v2 逐 block 原地包装、
-    保留上游 for-loop，循环体操作照常执行，因此 auto 跳过上述 v1-only 检查与 guard，可以直接缓存这类栈
-    （已验证 loop-body `append`/局部状态每层仍执行且 `cached_steps > 0`）。v2 仍要求 pattern inference 证明
-    逐 block I/O 契约，例如 block 之间改写 hidden stream 仍拒绝。延迟探针从 `enable_cache` 的
-    `cache_config.mode` 接收实际模式（与预置 `cache_mode` 冲突会报错）；eager 探针（`probe_now=True` /
-    `probe_inputs` / `probe_fn`）若目标是 v2，必须在构造时显式传 `cache_mode="v2"`，否则按默认 v1 检查。
+  - **AutoBlockAdapter × cache v1/v2（2026-12-17 默认迁移）**：auto 未指定模式时默认 v2，非 auto
+    路径仍默认 v1。显式 v1 把 block 列表塌缩成单元素 wrapper，上游 for-loop 只跑一次，所以 auto
+    在 v1 下会直接拒绝循环体内有额外操作/状态累积/逐层参数/第二个 module 的栈（probe invariants +
+    AST scan + probe guard），不能靠 auto 绕过 v1 lowering pass。默认 v2 逐 block 原地包装、保留上游
+    for-loop，循环体操作照常执行，因此 auto 跳过上述 v1-only 检查与 guard，可以直接缓存这类栈
+    （已验证 loop-body `append`/局部状态每层仍执行且 `cached_steps > 0`）。v2 仍要求 pattern inference
+    证明逐 block I/O 契约，例如 block 之间改写 hidden stream 仍拒绝。未指定模式的 deferred adapter
+    到 `enable_cache` 才解析模式并应用 normalization，因此显式 `mode="v1"` 可在 probe/并行前覆盖默认
+    v2；eager 探针（`probe_now=True` / `probe_inputs` / `probe_fn`）同样默认 v2，只有目标是 v1 时才必须
+    在构造时显式传 `cache_mode="v1"`。
+
+## 6.1 cache v2 与 v1 的功能边界（2026-12-17 记录）
+
+| 项 | 定位 / 处理 |
+|---|---|
+| 18 个 legacy functor 家族 | 已全部迁移为 v2 normalized-v2 surface/pass；模型语义覆盖不再是 v2-v1 缺口，v1 lowering 仅保留作 v1 兼容 |
+| SoftCache | **不在 cache v2 支持范围**；v2 显式拒绝（transformer-level padded calls），后续不再讨论对 v2 的支持或改造方向；v1 路径保持现状，显示清晰报错 |
+| SeaCache | 作为 DBCache 的 probe 指标复用 `can_cache` 路径，但目前没有 v2 专项验证；未补 v2 测试前不宣称支持 |
+| 量化 / offload 组合 | 仅验证子集：TorchAO `float8_per_row`（FLUX/Qwen-Image-2.1）与 generic layerwise（FLUX）；SVDQ、native FP8/FP4、MXFP4、cpu/sequential offload、AdaLN 等未验证，按覆盖矩阵逐项收口 |
+| 并行组合 | 仅验证子集（FLUX/Qwen-Image-2.1 的 CP/TP/USP/CP+TP 等）；其他模型/轴组合未验证，normalized surface 对不在 `allowed_parallel_axes` 的轴 fail-closed |
+| v1→v2 原地切换 | 已 v1 lowering（尤其 v1+并行）的模型不能复用同一实例切 v2，需重建模型；已 normalized 模型再启 v1 也会拒绝 |
+| `UnifiedBlocks` / `mock_transformer` / `collect_unified_blocks` 覆写 | 仅 v1 兼容路径；v2 不走塌缩路径，不需要也不应改写这些钩子，保留现有 v1 兼容语义与 guard，不要随意改写 |
+| `fullgraph=True` / CUDA Graph | v1 下同样难支持，不是 v2 专属缺口；当前与未来均不作为支持目标，保持拒绝/明确报错 |
+| `models/` fused pipeline（如 Fused Qwen-Image 2.1） | 当前 fused pipeline 在 v2 显式拒绝，stock `QwenImage21Pipeline` 可走 v2；这是 `models/` 下 fused pipeline 与 diffusers 重复组网的问题，超出 cache v2 范围，另议是否改为对标注 diffusers model 应用 pass 的范式而非重写模型组网 |
+
+详细覆盖状态与未验证组合见 `references/cache_v2_coverage_matrix.md`；本条为边界记录，不改变既有 v1 兼容语义。
+
+**路线决定（2026-12-17 更新）**：除上述已明确 out-of-scope 的项外，v2 剩余问题主要是**测试覆盖/验证矩阵缺口**，不是已知架构阻塞；非 auto 的 `mode` 默认值仍为 v1，至少等到 **cache-dit v2.0.0** 再评估全局切换。auto cache 已默认 v2，显式 `mode="v1"` 保留旧行为；deferred probe 必须等启用时解析模式，eager probe 目标 v1 时显式传 `cache_mode="v1"`。
+
+**测试覆盖重点与权重缺失处理（2026-12-17）**：
+- **18 个已迁移 normalized-v2 家族的真机 E2E**：优先按 `cache-dit-model-integration` skill 的 `references/model_download.md` 获取权重并补真机 E2E（ModelScope 优先：先核对精确 repo id，再 `modelscope-hub download --model <repo> --local_dir <dir>`；不存在时走 hf-mirror 的 `hf download` fallback；运行时不联网下载）；**确实无法下载时，至少保留 CPU tiny 模拟测试即可满足最低覆盖**，不要因缺权重阻塞或静默标为已覆盖。
+- **所有模型（cache v1/v2）通用最低基线**：每个模型至少要有 CPU tiny 模拟 / contract 守门测试（循环 I/O、`mc=0`、命中/forced 统计、生命周期/错误路径）；其他模型家族 / default-contract adapter 数量多且多数非当前热点，只要求这个 CPU 基线即可，不要求为每个模型补真机权重 E2E；仅当前热点重点模型按需再补真机臂。
+- **后续真正有意义的测试重点**：并行组合、量化、`AutoBlockAdapter` × Cache V2、生命周期/错误路径、集成入口（Ray / serve / CLI），逐步把覆盖矩阵中的这些 lane 从 ❓ 收口为 ✅ 或明确拒绝。
 
 ## 7. 找候选论文（外部索引）
 

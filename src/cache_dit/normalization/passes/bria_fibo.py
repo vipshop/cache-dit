@@ -54,8 +54,24 @@ class BriaFiboCacheNormalizer(LegacyCacheNormalizer):
       block_id += 1
 
     transformer.forward = _patched_transformer_forward.__get__(transformer)
-    transformer._is_patched = True
+    if getattr(self, "_legacy_context", True):
+      transformer._is_patched = True
     return transformer
+
+
+def apply_v2(transformer: BriaFiboTransformer2DModel) -> BriaFiboTransformer2DModel:
+  """Apply the BriaFibo loop-lift normalization for cache v2.
+
+  :param transformer: Stock BriaFibo transformer to normalize in place.
+  :returns: The normalized transformer.
+  """
+
+  normalizer = BriaFiboCacheNormalizer()
+  normalizer._legacy_context = False
+  normalizer._apply(transformer)
+  if getattr(transformer, "_old_forward", None) is not None:
+    transformer._old_forward = transformer.forward
+  return transformer
 
 
 def _patched_double_block_forward(

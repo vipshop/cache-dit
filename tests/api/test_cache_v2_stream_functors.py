@@ -1,15 +1,15 @@
 """Stream-level regression tests for cache-dit's v2 scheduler on four "functor" families.
 
 Every family here has a registered ``BlockAdapter`` whose v1 path applies a ``PatchFunctor`` to
-rewrite the stock forward. Cache v2 deliberately installs per-block dispatchers on the *stock*
-forward instead: it must never apply the functor, must keep ``transformer.forward`` and the
-``state_dict`` key set untouched, and must therefore still reproduce the stock output when caching
-is switched off (``max_cached_steps=0``).
+rewrite the stock forward. Cache v2 never applies the functor: it installs per-block dispatchers on
+the registered normalized surface (some metadata-only, some canonicalizing the loop in explicit
+block forwards), must keep the ``state_dict`` key set untouched, and must reproduce the stock
+output when caching is switched off (``max_cached_steps=0``).
 
 The four families exercise distinct v2 stream contracts:
 
-* ``BriaFibo`` (Fibo 1.0, two Pattern_1 stacks) — ``force_compute_all``: the functor absorbs the
-  stock loop's functional updates, so v2 must compute every block on every pass and never hit.
+* ``BriaFibo`` (Fibo 1.0, two Pattern_1 stacks) — the normalized surface folds the per-layer text
+  projections into explicit block forwarding, so v2 caches both stacks normally.
 * ``BriaFibo2`` — ``hidden_name="x"``, ``encoder_name=None``: the stock loop already hands every
   injection layer its own ``encoder_hidden_states`` slice, so v2 caches the hidden stream only and
   must not cross the per-layer text bundles across steps or layers.
@@ -351,43 +351,33 @@ class _CountingSamples(dict):
     return super().__getitem__(key)
 
 
-def test_bria_fibo_v2_force_compute_all_matches_stock():
+def test_bria_fibo_v2_normalized_surface_caches():
   transformer = _build_bria_fibo()
-  steps = _bria_fibo_steps()
+  step = _bria_fibo_steps()[0]
+  steps = [copy.deepcopy(step) for _ in range(_NUM_STEPS)]
   expected = _stock_outputs(transformer, steps)
 
   pipe = BriaFiboCachePipeline(transformer)
   adapter = BlockAdapterRegister.get_adapter(pipe)
   assert isinstance(adapter.patch_functor, BriaFiboPatchFunctor)
-  assert adapter.v2_contract.force_compute_all is True
+  assert adapter.v2_contract.force_compute_all is False
+  assert adapter.v2_contract.normalized_surface.surface_id == "bria_fibo.v2"
+  assert adapter.v2_normalization is not None
+  keys_before = set(transformer.state_dict().keys())
 
   cache_dit.enable_cache(adapter, cache_config=_config(_NUM_STEPS))
   try:
     assert getattr(transformer, "_is_patched", False) is False
+    assert set(transformer.state_dict().keys()) == keys_before
     outputs = _loop(pipe, steps)
-    # The dispatchers are installed lazily on the first forward, so the records exist afterwards.
-    records = transformer._cache_dit_v2_installer.records
-    assert records, "no block dispatchers were installed"
-
-    # A forced full-compute pass runs every block of every stack, so it can never hit the cache.
-    for coordinator in transformer._cache_dit_v2_installer.coordinators:
+    coordinators = transformer._cache_dit_v2_installer.coordinators
+    assert len(coordinators) == 2
+    for coordinator in coordinators:
       stats = coordinator.stats()
-      assert stats["forced_compute_passes"] == _NUM_STEPS
-      assert stats["cached_steps"] == 0
-      assert stats["compute_blocks"] == stats["dispatch_blocks"]
-
-    # No block is ever skipped here, so no boundary is ever rebuilt: the run is bit-exact, not
-    # merely within the `Fn + (Mn - Fn)` tolerance a real cache hit needs.
-    for output, reference in zip(outputs, expected):
-      assert torch.equal(output, reference), ("a forced full-compute pass diverged from stock")
-
-    # The single-stream blocks return one bare tensor in the stock loop; the forced path keeps that
-    # return template instead of rebuilding it as a tuple.
-    single_records = [
-      record for record in records if record.block in transformer.single_transformer_blocks
-    ]
-    assert single_records
-    assert all(record.output_kind == "tensor" for record in single_records)
+      assert stats["cached_steps"] > 0
+      assert stats["compute_blocks"] < stats["dispatch_blocks"]
+      assert stats["forced_compute_passes"] == 0
+    _assert_close(outputs, expected, "BriaFibo normalized cache hit diverged from stock")
   finally:
     cache_dit.disable_cache(adapter)
 
@@ -416,8 +406,12 @@ def test_bria_fibo2_v2_real_cache_keeps_per_layer_bundle():
     for layer in _BRIA_FIBO2_INJECTION_LAYERS:
       assert not hasattr(transformer.layers[layer], "_text_bundle")
 
-    seen = _record_cross_attention(transformer, pipe.step)
-    _loop(pipe, steps)
+    seen, handles = _record_cross_attention(transformer, pipe.step)
+    try:
+      _loop(pipe, steps)
+    finally:
+      for handle in handles:
+        handle.remove()
 
     stats = _coordinator(transformer).stats()
     assert stats["cached_steps"] > 0, "the hidden ('x') stream never hit the cache"
@@ -462,12 +456,29 @@ class _CrossAttentionRecorder(torch.nn.Module):
 
 
 def _record_cross_attention(transformer, step):
-  """Log, per injection layer, the ``(step, text)`` of every executed cross-attention call."""
+  """Log, per injection layer, the ``(step, text)`` of every executed cross-attention call.
+
+  Forward hooks are used instead of replacing `block.cross_attention`: a module replacement would
+  change the registered module tree and legitimately trip the normalized-surface state_dict guard.
+
+  :param transformer: Transformer whose injection layers are observed.
+  :param step: Mutable mapping carrying the current step index under ``value``.
+  :returns: ``(seen, hooks)`` so the caller can remove the hooks after the loop.
+  """
   seen = {}
+  handles = []
   for layer_id, block in enumerate(transformer.layers):
-    if block.cross_attention is not None:
-      block.cross_attention = _CrossAttentionRecorder(block.cross_attention, seen, layer_id, step)
-  return seen
+    if block.cross_attention is None:
+      continue
+
+    def pre_hook(module, args, kwargs, _layer_id=layer_id):
+      text = kwargs.get("encoder_hidden_states", None)
+      if text is None and len(args) > 1:
+        text = args[1]
+      seen.setdefault(_layer_id, []).append((step["value"], text))
+
+    handles.append(block.cross_attention.register_forward_pre_hook(pre_hook, with_kwargs=True))
+  return seen, handles
 
 
 def test_motif_v2_three_local_stacks_cache_and_restore():
@@ -745,8 +756,8 @@ _FAMILIES = {
     build_pipe=lambda: BriaFiboCachePipeline(_build_bria_fibo()),
     steps=lambda: _bria_fibo_steps(),
     functor=BriaFiboPatchFunctor,
-    # `force_compute_all`: every pass is a loop-side full compute.
-    forced=True,
+    forced=False,
+    rewrites_forward=True,
   ),
   "BriaFibo2":
   dict(
@@ -804,10 +815,12 @@ def test_family_v2_contract_skips_functor_and_keeps_stock(family):
 
   cache_dit.enable_cache(adapter, cache_config=_config(len(steps), max_cached_steps=0))
   try:
-    # v2 never touches the functor, the stock forward, or the module tree.
+    # v2 never touches the functor or the module tree; the normalized surface may rewrite `forward`
+    # to make the loop canonical.
     assert spy.calls == 0, "cache v2 applied a patch functor"
     assert getattr(transformer, "_is_patched", False) is False
-    assert transformer.forward == forward_before
+    if not spec.get("rewrites_forward"):
+      assert transformer.forward == forward_before
     assert set(transformer.state_dict().keys()) == keys_before
 
     outputs = _loop(pipe, steps)

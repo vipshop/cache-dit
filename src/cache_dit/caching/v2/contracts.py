@@ -117,10 +117,50 @@ class BlockContract:
   def kv_mode_input(self) -> Optional[str]:
     return self.surface.kv_mode_input if self.surface is not None else self.spec.kv_mode_input
 
+  def _resolve(self, name: str, default: Any = None):
+    if self.surface is not None:
+      return getattr(self.surface, name, default)
+    return getattr(self.spec, name, default)
+
   @property
   def kv_mode_attribute(self) -> str:
-    return (self.surface.kv_mode_attribute
-            if self.surface is not None else self.spec.kv_mode_attribute)
+    return self._resolve("kv_mode_attribute", "mode")
+
+  @property
+  def force_compute_all(self) -> bool:
+    return self._resolve("force_compute_all", False)
+
+  @property
+  def force_compute_inputs(self) -> frozenset[str]:
+    return self._resolve("force_compute_inputs", frozenset())
+
+  @property
+  def auxiliary_inputs(self) -> frozenset[str]:
+    return self._resolve("auxiliary_inputs", frozenset())
+
+  @property
+  def geometry_inputs(self) -> frozenset[str]:
+    return self._resolve("geometry_inputs", frozenset())
+
+  @property
+  def auxiliary_geometry_inputs(self) -> frozenset[str]:
+    return self._resolve("auxiliary_geometry_inputs", frozenset())
+
+  @property
+  def force_compute_kv_modes(self) -> frozenset[str]:
+    return self._resolve("force_compute_kv_modes", frozenset())
+
+  @property
+  def auxiliary_kv_modes(self) -> frozenset[str]:
+    return self._resolve("auxiliary_kv_modes", frozenset())
+
+  @property
+  def refresh_on_mode_transition(self) -> bool:
+    return self._resolve("refresh_on_mode_transition", False)
+
+  @property
+  def refresh_kv_modes(self) -> Optional[frozenset[str]]:
+    return self._resolve("refresh_kv_modes", None)
 
   def bind(self, call: BlockCall, args, kwargs) -> tuple[Any, Any]:
     """Bind the hidden and optional encoder streams from one block invocation."""

@@ -112,19 +112,29 @@ class AutoCacheAdapter(CachedAdapter):
     cache_config = context_kwargs.get("cache_config")
     cache_mode = None
     if cache_config is not None:
-      cache_mode = normalize_cache_mode(getattr(cache_config, "mode", None)) or "v1"
+      requested_mode = normalize_cache_mode(getattr(cache_config, "mode", None))
       adapter_mode = normalize_cache_mode(pipe_or_adapter.cache_mode)
-      if adapter_mode is not None and adapter_mode != cache_mode:
+      # Auto cache defaults to v2, which keeps block-loop control flow. An explicit v1 mode still
+      # wins over that default; a probed adapter carrying a conflicting mode is rejected.
+      cache_mode = requested_mode or adapter_mode or "v2"
+      if (requested_mode is not None and adapter_mode is not None
+          and requested_mode != adapter_mode):
         raise ValueError(f"AutoBlockAdapter was probed for cache mode '{adapter_mode}' but "
                          f"enable_cache requested '{cache_mode}'.")
       # The deferred probe runs on first inference while the mode is resolved here. Carry the
       # effective mode before probing so v1's loop-body rejection and v2's per-block dispatch are
       # selected from the actual installation mode.
       pipe_or_adapter.cache_mode = cache_mode
+      # Parallelism and quantization normalize the adapter before the deferred probe. Keep their
+      # `BlockAdapter.normalize(cache_mode=...)` input on the same v2/v1 path as the probe.
+      cache_config.mode = cache_mode
 
     transformers = getattr(pipe_or_adapter, "_deferred_transformers", None)
     if not transformers:
       transformers = [pipe_or_adapter._deferred_transformer]
+    # Apply any registered v2 normalization before enable_cache reaches the parallelism planner,
+    # and before the first deferred probe reads the block contract. Explicit v1 skips it.
+    pipe_or_adapter._prepare_deferred_v2_normalization(transformers)
     if (cache_mode == "v2" and getattr(pipe_or_adapter, "patch_functor", None) is not None
         and any(getattr(item, "_is_patched", False) for item in transformers)):
       raise ValueError(
@@ -246,8 +256,14 @@ class AutoCacheAdapter(CachedAdapter):
             CachedAdapter.apply(pipe_or_adapter, **context_kwargs)
           except BaseException:
             # A half-installed context would make every retry re-probe and then fail inside
-            # `cachify` with an unrelated error, so the partial state is rolled back.
-            CachedAdapter.maybe_release_hooks(pipe_or_adapter)
+            # `cachify` with an unrelated error, so the partial state is rolled back. Contract
+            # validation can fail before normalization; clean the transformers directly then,
+            # rather than masking the original error with BlockAdapter.assert_normalized.
+            if getattr(pipe_or_adapter, "_is_normalized", False):
+              CachedAdapter.maybe_release_hooks(pipe_or_adapter)
+            else:
+              for candidate in transformers:
+                CachedAdapter.maybe_release_hooks(candidate)
             pipe_or_adapter._deferred_transformer = transformer
             pipe_or_adapter._deferred_transformers = transformers
             pipe_or_adapter._is_normalized = False

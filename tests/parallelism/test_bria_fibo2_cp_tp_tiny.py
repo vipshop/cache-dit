@@ -6,9 +6,10 @@ after every block as well: `final_layer` slices the packed sequence with a globa
 a cached step never reaches the last block. The TP plan shards the attention heads and the SwiGLU
 FFN while leaving `adaLN_modulation` replicated (its output is consumed as `chunk(4)`).
 
-Both paths are compared against a cp-free / tp-free reference on rank 0. A second phase runs a
-skip-enabled sequence (a different prompt every step) so the cached path is exercised under the
-split/gather as well, not just the warmup-only parity run.
+Both paths are compared against a cp-free / tp-free reference on rank 0 in the warmup-only phase
+for v1 and v2 cache modes. A second phase runs a skip-enabled sequence (a different prompt every
+step) and verifies cache hits engage under the split/gather while the final output stays consistent
+across ranks.
 
 Usage:
   CUDA_VISIBLE_DEVICES=4,5 python -m pytest tests/parallelism/test_bria_fibo2_cp_tp_tiny.py -q
@@ -88,7 +89,7 @@ def _to_device(inputs, device):
   }
 
 
-def _run_rank(rank: int, world: int, mode: str) -> None:
+def _run_rank(rank: int, world: int, mode: str, cache_mode: str) -> None:
   os.environ["MASTER_ADDR"] = "127.0.0.1"
   os.environ["MASTER_PORT"] = str(_PORT)
   torch.cuda.set_device(rank)
@@ -121,6 +122,7 @@ def _run_rank(rank: int, world: int, mode: str) -> None:
     cache_dit.enable_cache(
       BlockAdapterRegister.get_adapter(transformer),
       cache_config=DBCacheConfig(
+        mode=cache_mode,
         Fn_compute_blocks=1,
         Bn_compute_blocks=0,
         max_warmup_steps=100,
@@ -145,12 +147,13 @@ def _run_rank(rank: int, world: int, mode: str) -> None:
 
     # Phase 2: a skip-enabled sequence, since the run above stays in warmup. `max_warmup_steps=1`
     # plus a huge threshold caches the middle steps, and every step carries a different prompt, so
-    # the per-rank stash can be checked against the prompt of the step it ran in.
+    # the per-rank stash (v1) or normalized block schedule (v2) is exercised on both sides of hits.
     steps = [_to_device(_inputs(seed=200 + step), device) for step in range(_STEPS)]
     cached = _build(device)
     cache_dit.enable_cache(
       BlockAdapterRegister.get_adapter(cached),
       cache_config=DBCacheConfig(
+        mode=cache_mode,
         Fn_compute_blocks=1,
         Bn_compute_blocks=0,
         max_warmup_steps=1,
@@ -163,22 +166,43 @@ def _run_rank(rank: int, world: int, mode: str) -> None:
     )
 
     executed = {"count": 0}
-    handle = cached.layers[_INJECTION_LAYER_IDS[-1]].register_forward_hook(
-      lambda module, args, output: executed.__setitem__("count", executed["count"] + 1))
+    handle = None
+    if cache_mode != "v2":
+      handle = cached.layers[_INJECTION_LAYER_IDS[-1]].register_forward_hook(
+        lambda module, args, output: executed.__setitem__("count", executed["count"] + 1))
     cached_outputs = []
     try:
       for step_id, step_inputs in enumerate(steps):
         with torch.no_grad():
           cached_outputs.append(cached(**step_inputs, return_dict=False)[0])
-        for layer_id in _INJECTION_LAYER_IDS:
-          bundle = cached.layers[layer_id]._text_bundle
-          expected = _bundle(step_inputs, layer_id)
-          assert torch.equal(
-            bundle, expected), (f"{mode} step {step_id}: layer {layer_id} kept a stale text bundle")
+        if cache_mode == "v2":
+          assert not getattr(cached, "_is_patched", False)
+          for layer_id in _INJECTION_LAYER_IDS:
+            assert not hasattr(cached.layers[layer_id], "_text_bundle")
+        else:
+          for layer_id in _INJECTION_LAYER_IDS:
+            bundle = cached.layers[layer_id]._text_bundle
+            expected = _bundle(step_inputs, layer_id)
+            assert torch.equal(
+              bundle,
+              expected), (f"{mode} step {step_id}: layer {layer_id} kept a stale text bundle")
     finally:
-      handle.remove()
+      if handle is not None:
+        handle.remove()
 
-    assert executed["count"] < _STEPS, f"{mode}: no step was served from cache"
+    if cache_mode == "v2":
+      installer = cached._cache_dit_v2_installer
+      stats = [coordinator.stats() for coordinator in installer.coordinators]
+      assert stats, f"{mode}: no v2 coordinator installed"
+      assert sum(item["cached_steps"]
+                 for item in stats) > 0, (f"{mode}: no step was served from cache")
+      assert sum(item["compute_blocks"]
+                 for item in stats) < sum(item["dispatch_blocks"]
+                                          for item in stats), f"{mode}: no block was skipped"
+      assert sum(item["forced_compute_passes"]
+                 for item in stats) == 0, (f"{mode}: unexpected forced compute pass")
+    else:
+      assert executed["count"] < _STEPS, f"{mode}: no step was served from cache"
     assert torch.isfinite(cached_outputs[-1]).all(), f"{mode}: cached run is not finite"
 
     gathered = [torch.empty_like(cached_outputs[-1]) for _ in range(world)]
@@ -194,5 +218,6 @@ def _run_rank(rank: int, world: int, mode: str) -> None:
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
 @pytest.mark.parametrize("mode", ["cp", "tp"])
-def test_bria_fibo2_parallel_matches_single_rank(mode):
-  mp.spawn(_run_rank, args=(2, mode), nprocs=2, join=True)
+@pytest.mark.parametrize("cache_mode", ["v1", "v2"])
+def test_bria_fibo2_parallel_matches_single_rank(mode, cache_mode):
+  mp.spawn(_run_rank, args=(2, mode, cache_mode), nprocs=2, join=True)
