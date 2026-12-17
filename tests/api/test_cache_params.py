@@ -164,7 +164,7 @@ def test_resolved_cache_mode_is_what_marks_the_config_string(argv, tagged):
 
 
 def test_only_v2_changes_the_default_config_string():
-  """The default v1 string is untouched; both v2 spellings add exactly `_V2`."""
+  """The mode=None config string is untouched; both v2 spellings add exactly `_V2`."""
 
   v1_string = DBCacheConfig().strify()
   assert "_V2" not in v1_string

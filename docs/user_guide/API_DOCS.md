@@ -218,9 +218,11 @@ This function seamlessly integrates with both standard diffusion pipelines and c
 
 - **<span style="color:#c77dff;">auto</span>** (`bool`, *optional*, defaults to False, passed through `kwargs`):
   Discover the block stacks and forward pattern by probing the transformer instead of using a
-  registered adapter. The probe runs on the first inference, so the cache hooks are installed then
-  rather than before this call returns, and the registered adapter (with its normalization passes,
-  `dummy_blocks_names` and block selection) is bypassed. Passing only `parallelism_config` /
+  registered adapter. Auto cache defaults to v2; set `mode="v1"` for the legacy stack-collapsed
+  implementation. The probe runs on the first inference, so the cache hooks are installed then
+  rather than before this call returns. Registered adapter construction and its v1 lowering are
+  bypassed, while a matching registered v2 contract and normalization recipe are recovered before
+  probing. Passing only `parallelism_config` /
   `attention_backend` / `quantize_config` raises `ValueError`, because `auto` needs a cache to wire;
   passing nothing at all still gets the default `DBCacheConfig`. It can only be installed once per
   pipeline: call `disable_cache` before reconfiguring. `kwargs` also accepts `probe_fake` (bool,

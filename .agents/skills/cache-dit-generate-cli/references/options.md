@@ -112,7 +112,7 @@ these startup defaults per request.
 |---|---|---|
 | `Fn` / `Fn_compute_blocks` | 1 | First N blocks always computed |
 | `Bn` / `Bn_compute_blocks` | 0 | Last N blocks always computed |
-| `mode` | None (v1) | `v1` / `stacks`, or per-block `v2` / `block`; v2 keeps the stock loop and skips the v1 lowering pass |
+| `mode` | None (non-auto → v1; auto → v2) | `v1` / `stacks`, or per-block `v2` / `block`; v2 keeps the stock loop and skips the v1 lowering pass |
 | `rdt` / `residual_diff_threshold` | 0.12 | Cache reuse threshold |
 | `ws` / `max_warmup_steps` | 8 | Steps always computed at the start |
 | `wi` / `warmup_interval` | 1 | Warmup interval |
@@ -132,8 +132,10 @@ these startup defaults per request.
 | `stacks_policy` | longest | Which discovered stacks to cache: `longest` or `all` |
 
 `auto=true` adapts the model itself: the first inference probes the transformer, discovers every
-block stack and infers the forward pattern. It bypasses the adapter registry, so it is the entry
-point for a model cache-dit has no registered adapter for. Nothing is probed at startup: the first
+block stack and infers the forward pattern. Auto defaults to v2 when `mode` is omitted; set `mode=v1`
+for the legacy stack-collapsed implementation. It bypasses registered adapter construction, while
+recovering a matching registered v2 contract and normalization recipe before probing. Nothing is
+probed at startup: the first
 inference runs the pipeline front half (text encoding, latent preparation) twice -- once for the
 aborted capture run, once for real -- while the denoising loop executes once, so it costs one extra
 text-encoder pass. Transformer compilation is deferred until the probe has found the repeated

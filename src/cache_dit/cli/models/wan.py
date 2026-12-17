@@ -8,6 +8,7 @@ import torch
 from diffusers.utils import load_image
 
 from ...caching import DBCacheConfig, ParamsModifier
+from ...caching.cache_contexts.cache_config import normalize_cache_mode
 from ...logger import init_logger
 from ..registers import ModelAdapter, ModelConfig, ModelInput, ModelRegistry, TaskType
 from ._paths import CACHE_DIT_DIR, _force_use_local_data, _path
@@ -356,17 +357,21 @@ def _wan_animate_2_driving_video(
   return [reference_image] * num_frames, fps
 
 
-def _wan_animate_2_post_init_hook(pipe) -> None:
-  """Patch the Wan-Animate-2 transformer before any optimization touches it.
+def _wan_animate_2_post_init_hook(pipe, *, cache_mode=None, auto=False) -> None:
+  """Prepare the Wan-Animate-2 transformer before optimization.
 
-  The patch functor resolves the per-layer reference K/V inside the block and derives the RoPE
-  device from the latents instead of `patch_embedding.weight`, which layerwise offload parks on CPU.
-  Cache-dit applies it through the block adapter when caching is enabled; offload-only and parallel
-  runs need it too, and `apply()` is idempotent.
+  Cache v2 normalizes the transformer through its registered normalization recipe during
+  `enable_cache`, so the legacy v1 PatchFunctor must not run first (it would mark the model
+  `_is_patched` and stale or block the normalized-v2 surface). Offload-only/v1 runs keep the
+  legacy patch because no v2 normalization record will be installed.
 
   :param pipe: The freshly constructed modular pipeline.
+  :param cache_mode: Effective cache mode requested by the CLI, if known.
+  :param auto: Whether automatic adaptation selects its default v2 mode when cache_mode is None.
   """
 
+  if normalize_cache_mode(cache_mode) == "v2" or (cache_mode is None and auto):
+    return
   from ...caching.v1.lowering import WanAnimate2PatchFunctor
 
   transformer = getattr(pipe, "transformer", None)
@@ -403,7 +408,11 @@ def _wan_animate_2_model(
       model_name_or_path=model_name_or_path,
       pipeline_class=pipeline_class,
       bnb_4bit_components=[],  # ignored: modular pipelines take no quantization_config
-      post_init_hook=_wan_animate_2_post_init_hook,
+      post_init_hook=lambda pipe, **kwargs: _wan_animate_2_post_init_hook(
+        pipe,
+        cache_mode=getattr(args, "cache_mode", None),
+        auto=getattr(args, "auto", False),
+      ),
       # The released checkpoint has no `guider/` component: the denoise blocks construct the
       # `ClassifierFreeGuidance` guider from their own spec (3.0 for base, 1.0 for distilled).
       modular_component_dtypes={

@@ -588,7 +588,9 @@ def test_v2_uses_the_v1_cp_residual_split_contract(monkeypatch):
 
 
 @pytest.mark.parametrize("option", ["full_graph=true", "cuda_graph=true"])
-def test_v2_rejects_full_graph_and_cuda_graph_before_install(option):
+@pytest.mark.parametrize("cache_options", ["DBCache,mode=v2", "auto=true"],
+                         ids=["explicit-v2", "auto-default-v2"])
+def test_v2_rejects_full_graph_and_cuda_graph_before_install(option, cache_options):
   from cache_dit.cli import optimize
   from cache_dit.cli import utils as cli_utils
 
@@ -596,7 +598,7 @@ def test_v2_rejects_full_graph_and_cuda_graph_before_install(option):
   args = cli_utils.maybe_postprocess_args(
     parser.parse_args([
       "--cache-config",
-      "DBCache,mode=v2",
+      cache_options,
       "--compile-config",
       f"transformer,{option}",
     ]))

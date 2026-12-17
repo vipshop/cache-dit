@@ -104,17 +104,21 @@ downstreams depend on:
   `enable_cache` returns. A model whose forward has a required argument with no synthesis rule now
   raises where the prefix match used to work. The old selection is kept as
   `BlockAdapter._legacy_auto_block_adapter` but is no longer reached. Which stacks get cached is
-  configurable via `stacks_policy` (`"longest"` by default, `"all"` to cache every stack).
+  configurable via `stacks_policy` (`"longest"` by default, `"all"` to cache every stack). Auto
+  cache now defaults to v2 for both eager and deferred probes; pass `cache_mode="v1"` to an eager
+  constructor or `mode="v1"` to `enable_cache` to retain the legacy v1 behavior.
 - `enable_cache(..., auto=True)` and `--cache-config 'DBCache,rdt=0.12,auto=True'` are new opt-in
   entry points. `BlockAdapterRegister.is_supported()` is unchanged, so a downstream gating on it is
   unaffected. `auto` only means something together with a cache: passing only `parallelism_config` /
   `attention_backend` / `quantize_config` now raises `ValueError` where it previously just enabled
-  those, while passing nothing at all still gets the default `DBCacheConfig`. `auto` also bypasses
-  the adapter registry on purpose, so a registered adapter's `patch_functor`, `dummy_blocks_names`,
-  `v2_normalization` / `v2_contract` and block selection are not applied (a warning says so), and it can only be installed once per
-  pipeline -- call `disable_cache` before reconfiguring. `probe_fake=False` (real-tensor probe) and
-  `stacks_policy` are accepted both as `enable_cache` keywords and as `--cache-config` keys;
-  `include_blocks_names` / `exclude_blocks_names` are accepted as `enable_cache` keywords.
+  those, while passing nothing at all still gets the default `DBCacheConfig`. `auto` bypasses
+  registered adapter construction, v1 `patch_functor` lowering, `dummy_blocks_names` and registered
+  block selection on purpose. For its default v2 mode, `AutoBlockAdapter` still recovers a matching
+  registered `v2_normalization` / `v2_contract` before probing and parallelism. Auto can only be
+  installed once per pipeline -- call `disable_cache` before reconfiguring. `probe_fake=False`
+  (real-tensor probe) and `stacks_policy` are accepted both as `enable_cache` keywords and as
+  `--cache-config` keys; `include_blocks_names` / `exclude_blocks_names` are accepted as
+  `enable_cache` keywords.
 - `enable_cache(BlockAdapter(..., auto=True), cache_config=...)` now returns the **probed,
   normalized** `AutoBlockAdapter`, not the adapter the caller passed in. The caller's own object
   stays unpopulated (`blocks is None`), so a downstream that keeps using its own reference must

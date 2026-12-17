@@ -107,6 +107,15 @@ class ModelNormalizer:
         if pass_obj.capabilities.modes and ctx.mode not in pass_obj.capabilities.modes:
           raise NormalizationGuardError(
             f"pass {pass_obj.ref.name}@{pass_obj.ref.version} does not support mode '{ctx.mode}'.")
+        if ctx.mode in ("v2-normalized", "parallel"):
+          if pass_obj.capabilities.topology != "preserve":
+            raise NormalizationGuardError(
+              f"{ctx.mode} pass {pass_obj.ref.name}@{pass_obj.ref.version} must preserve block "
+              f"topology, got topology='{pass_obj.capabilities.topology}'.")
+          if pass_obj.capabilities.state_dict_policy != "unchanged":
+            raise NormalizationGuardError(
+              f"{ctx.mode} pass {pass_obj.ref.name}@{pass_obj.ref.version} must keep state_dict "
+              f"keys unchanged, got policy='{pass_obj.capabilities.state_dict_policy}'.")
         applied_names = {ref.name for ref in applied} | {ref.name for ref in new_refs}
         for conflict in pass_obj.capabilities.conflicts:
           if conflict in applied_names:
@@ -124,6 +133,10 @@ class ModelNormalizer:
         logger.info(f"Applying model normalization pass {pass_obj.ref.name}@{pass_obj.ref.version} "
                     f"on {model.__class__.__name__} for surface '{surface_id}'.")
         token = pass_obj.apply(model, ctx)
+        if ctx.mode in ("v2-normalized", "parallel") and getattr(model, "_is_patched", False):
+          raise NormalizationGuardError(
+            f"{ctx.mode} pass {pass_obj.ref.name}@{pass_obj.ref.version} set `_is_patched`; "
+            "only legacy v1 lowering may mark a model patched.")
         applied_tokens.append((pass_obj, token))
         try:
           pass_obj.postflight(model, ctx, token)

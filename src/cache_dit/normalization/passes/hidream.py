@@ -49,9 +49,61 @@ class HiDreamCacheNormalizer(LegacyCacheNormalizer):
       _block_id += 1
 
     transformer.forward = __patch_transformer_forward__.__get__(transformer)
-    transformer._is_patched = True
+    if getattr(self, "_legacy_context", True):
+      transformer._is_patched = True
 
     return transformer
+
+
+def apply_v2(transformer: HiDreamImageTransformer2DModel) -> HiDreamImageTransformer2DModel:
+  """Apply the HiDream block-loop normalization for cache v2.
+
+  The v1 patch moves the per-layer llama encoder slicing into the inner block forwards. For v2 the
+  outer block callables also need explicit named hidden/encoder parameters so the per-block
+  dispatcher can bind and rebuild both streams without relying on ``*args``.
+
+  :param transformer: Stock HiDream transformer to normalize in place.
+  :returns: The normalized transformer.
+  """
+
+  normalizer = HiDreamCacheNormalizer()
+  normalizer._legacy_context = False
+  normalizer._apply(transformer)
+  for block in transformer.double_stream_blocks:
+    block.forward = __v2_double_block_forward__.__get__(block)
+  for block in transformer.single_stream_blocks:
+    block.forward = __v2_single_block_forward__.__get__(block)
+  if getattr(transformer, "_old_forward", None) is not None:
+    transformer._old_forward = transformer.forward
+  return transformer
+
+
+def __v2_double_block_forward__(self: HiDreamBlock,
+                                hidden_states: torch.Tensor,
+                                encoder_hidden_states: torch.Tensor,
+                                hidden_states_masks: Optional[torch.Tensor] = None,
+                                temb: Optional[torch.Tensor] = None,
+                                image_rotary_emb: torch.Tensor = None,
+                                llama31_encoder_hidden_states: List[torch.Tensor] = None):
+  return self.block(hidden_states=hidden_states,
+                    encoder_hidden_states=encoder_hidden_states,
+                    hidden_states_masks=hidden_states_masks,
+                    temb=temb,
+                    image_rotary_emb=image_rotary_emb,
+                    llama31_encoder_hidden_states=llama31_encoder_hidden_states)
+
+
+def __v2_single_block_forward__(self: HiDreamBlock,
+                                hidden_states: torch.Tensor,
+                                hidden_states_masks: Optional[torch.Tensor] = None,
+                                temb: Optional[torch.Tensor] = None,
+                                image_rotary_emb: torch.Tensor = None,
+                                llama31_encoder_hidden_states: List[torch.Tensor] = None):
+  return self.block(hidden_states=hidden_states,
+                    hidden_states_masks=hidden_states_masks,
+                    temb=temb,
+                    image_rotary_emb=image_rotary_emb,
+                    llama31_encoder_hidden_states=llama31_encoder_hidden_states)
 
 
 # Adapted from diffusers' HiDream transformer implementation:

@@ -136,6 +136,7 @@ def main():
           )),
           # Cache context kwargs
           cache_config=DBCacheConfig(
+            mode="v1",
             Fn_compute_blocks=args.Fn_compute_blocks,
             Bn_compute_blocks=args.Bn_compute_blocks,
             max_warmup_steps=args.max_warmup_steps,
@@ -147,6 +148,10 @@ def main():
           calibrator_config=build_calibrator_config(args),
         )
       else:
+        cache_options = cache_dit.load_options(args.cache_config)
+        # Keep the FluxPatchFunctor auto arm on its historical v1 baseline unless mode is explicit.
+        if args.use_auto_block_adapter and cache_options["cache_config"].mode is None:
+          cache_options["cache_config"].mode = "v1"
         cache_dit.enable_cache(
           # BlockAdapter & forward pattern
           (BlockAdapter(
@@ -166,7 +171,7 @@ def main():
             forward_pattern=ForwardPattern.Pattern_1,
           )),
           # Cache context kwargs
-          **cache_dit.load_options(args.cache_config),
+          **cache_options,
         )
 
   if args.quantize:

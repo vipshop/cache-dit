@@ -1,13 +1,14 @@
-"""Report which registered adapters carry an explicit cache v2 contract.
+"""Report registered adapter v2 contracts and normalized-v2 surfaces.
 
-Cache v2 binds streams through `V2Contract`; an adapter that declares none runs on the default
-two-stream contract, which is right for the ordinary `hidden_states` / `encoder_hidden_states`
-block and silently wrong for anything else. This lists, per registered prefix, which fields the
-adapter actually declares, so a default-contract adapter that needs one can be found without
-reading 53 files.
+Cache v2 binds streams through `V2Contract` and, for migrated families, attaches a registered
+`NormalizedModelContract` / `NormalizationRecipe` by exact model target. This lists, per registered
+prefix, which fields the adapter actually declares, then reports every registered v2 surface (its
+stream names, required passes, explicit parallel axes and any remaining forced-compute policy).
+Adapters that declare neither surface nor recipe run on the default contract, so a default-contract
+adapter that needs one can be found without reading every model file.
 
-No weights are downloaded and no model is built: the fields are read from the adapter factory's
-source, which is what the registration itself encodes.
+No weights are downloaded and no model is built: adapter fields are read from the factory source,
+and surface contracts are read from the registered lazy pass classes.
 
 Usage::
 
@@ -69,9 +70,69 @@ def _normalization(factory: Any) -> bool:
   """
 
   try:
-    return "v2_normalization" in inspect.getsource(factory)
+    source = inspect.getsource(factory)
+    return "v2_normalization" in source or "normalized_surface" in source
   except (OSError, TypeError):
     return False
+
+
+def _registered_v2_surfaces() -> List[Dict[str, Any]]:
+  """Describe every v2-normalized surface registered for automatic adapter attachment."""
+
+  from cache_dit.normalization.passes.v2 import _PASS_BY_TARGET
+
+  rows: List[Dict[str, Any]] = []
+  for target_key, pass_cls in sorted(_PASS_BY_TARGET.items()):
+    pass_obj = pass_cls()
+    surface = pass_obj.surface_contract()
+    rows.append({
+      "surface_id":
+      surface.surface_id,
+      "target":
+      list(target_key),
+      "pass":
+      f"{pass_obj.ref.name}@{pass_obj.ref.version}",
+      "hidden_name":
+      surface.hidden_name,
+      "encoder_name":
+      surface.encoder_name,
+      "hidden_output_index":
+      surface.hidden_output_index,
+      "readonly_names":
+      sorted(surface.readonly_names),
+      "allow_conditional_skips":
+      surface.allow_conditional_skips,
+      "force_compute_all":
+      surface.force_compute_all,
+      "force_compute_inputs":
+      sorted(surface.force_compute_inputs),
+      "auxiliary_inputs":
+      sorted(surface.auxiliary_inputs),
+      "geometry_inputs":
+      sorted(surface.geometry_inputs),
+      "auxiliary_geometry_inputs":
+      sorted(surface.auxiliary_geometry_inputs),
+      "allowed_kv_modes": (None if surface.allowed_kv_modes is None else sorted(
+        (value for value in surface.allowed_kv_modes if value is not None))),
+      "force_compute_kv_modes":
+      sorted(surface.force_compute_kv_modes),
+      "auxiliary_kv_modes":
+      sorted(surface.auxiliary_kv_modes),
+      "kv_mode_input":
+      surface.kv_mode_input,
+      "kv_mode_attribute":
+      surface.kv_mode_attribute,
+      "refresh_on_mode_transition":
+      surface.refresh_on_mode_transition,
+      "refresh_kv_modes":
+      (None if surface.refresh_kv_modes is None else sorted(surface.refresh_kv_modes)),
+      "required_passes": [f"{ref.name}@{ref.version}" for ref in surface.required_passes],
+      "allowed_parallel_axes":
+      sorted(surface.allowed_parallel_axes or ()),
+      "required_passes_by_axis":
+      [[axis, f"{ref.name}@{ref.version}"] for axis, ref in surface.required_passes_by_axis],
+    })
+  return rows
 
 
 def main() -> int:
@@ -111,11 +172,46 @@ def main() -> int:
   print(f"\ndefault contract only: {len(implicit)}")
   print("  " + ", ".join(row["prefix"] for row in implicit))
 
+  surfaces = _registered_v2_surfaces()
+  print(f"\nv2 normalization surfaces auto-attached by model target: {len(surfaces)}")
+  forcing = []
+  for item in surfaces:
+    force = []
+    if item["force_compute_all"]:
+      force.append("force_compute_all")
+    if item["force_compute_inputs"]:
+      force.append(f"force_compute_inputs={item['force_compute_inputs']}")
+    if item["auxiliary_inputs"]:
+      force.append(f"auxiliary_inputs={item['auxiliary_inputs']}")
+    if item["geometry_inputs"]:
+      force.append(f"geometry_inputs={item['geometry_inputs']}")
+    if item["auxiliary_geometry_inputs"]:
+      force.append(f"auxiliary_geometry_inputs={item['auxiliary_geometry_inputs']}")
+    if item["force_compute_kv_modes"]:
+      force.append(f"force_compute_kv_modes={item['force_compute_kv_modes']}")
+    if item["auxiliary_kv_modes"]:
+      force.append(f"auxiliary_kv_modes={item['auxiliary_kv_modes']}")
+    if force:
+      forcing.append(item["surface_id"])
+    print(f"  {item['surface_id']:<22} {item['pass']:<18} target={item['target'][2]} "
+          f"hidden={item['hidden_name']} encoder={item['encoder_name']} "
+          f"axes={','.join(item['allowed_parallel_axes']) or '-'} "
+          f"force={', '.join(force) or '-'}")
+  print(f"\nsurfaces still forcing full compute: {', '.join(sorted(forcing)) or 'none'}")
+
   if args.json:
     output_path = Path(args.json)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w") as handle:
-      json.dump({"explicit": explicit, "default_only": implicit}, handle, indent=2)
+      json.dump(
+        {
+          "explicit": explicit,
+          "default_only": implicit,
+          "v2_surfaces": surfaces,
+          "forcing_surfaces": forcing,
+        },
+        handle,
+        indent=2)
     print(f"\nwrote {output_path}")
   return 0
 

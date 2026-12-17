@@ -51,6 +51,15 @@ class NormalizedModelContract:
   :param allowed_kv_modes: Optional KV-mode allow-list.
   :param kv_mode_input: Optional container input that owns the KV mode.
   :param kv_mode_attribute: Mode attribute read from the KV container.
+  :param force_compute_all: Whether every pass must compute in full.
+  :param force_compute_inputs: Inputs that require an ordinary full-compute pass.
+  :param auxiliary_inputs: Inputs that force full compute without advancing cache history.
+  :param geometry_inputs: Tensor inputs whose geometry changes require full compute.
+  :param auxiliary_geometry_inputs: Geometry inputs whose changes mark an auxiliary pass.
+  :param force_compute_kv_modes: KV modes that must compute every block.
+  :param auxiliary_kv_modes: Forced KV modes that must not advance cache history.
+  :param refresh_on_mode_transition: Refresh residual buffers on a KV mode transition.
+  :param refresh_kv_modes: Read KV modes that trigger the transition refresh.
   :param allowed_parallel_axes: Parallel axes allowed for this normalized surface; None allows no
     parallel axes (fail closed), while an explicit empty set documents the same restriction.
   :param required_passes_by_axis: Required pass per active parallel axis. An axis the surface allows
@@ -67,6 +76,15 @@ class NormalizedModelContract:
   allowed_kv_modes: Optional[frozenset[Optional[str]]] = None
   kv_mode_input: Optional[str] = None
   kv_mode_attribute: str = "mode"
+  force_compute_all: bool = False
+  force_compute_inputs: frozenset[str] = frozenset()
+  auxiliary_inputs: frozenset[str] = frozenset()
+  geometry_inputs: frozenset[str] = frozenset()
+  auxiliary_geometry_inputs: frozenset[str] = frozenset()
+  force_compute_kv_modes: frozenset[str] = frozenset()
+  auxiliary_kv_modes: frozenset[str] = frozenset()
+  refresh_on_mode_transition: bool = False
+  refresh_kv_modes: Optional[frozenset[str]] = None
   allowed_parallel_axes: Optional[frozenset[str]] = None
   required_passes_by_axis: tuple[tuple[str, PassRef], ...] = ()
 
@@ -95,3 +113,5 @@ class NormalizationRecipe:
 
 QWEN_IMAGE21_CACHE_PASS = PassRef("qwen_image21.cache", 1)
 QWEN_IMAGE21_CP_PASS = PassRef("qwen_image21.cp", 1)
+MOTIF_VIDEO_CP_PASS = PassRef("motif_video.cp", 1)
+WAN_ANIMATE_2_CP_PASS = PassRef("wan_animate_2.cp", 1)

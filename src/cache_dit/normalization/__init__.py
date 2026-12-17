@@ -8,11 +8,13 @@ from .base import (
 )
 from .contracts import (
   ModelTargetSpec,
+  MOTIF_VIDEO_CP_PASS,
   NormalizedModelContract,
   NormalizationRecipe,
   PassRef,
   QWEN_IMAGE21_CACHE_PASS,
   QWEN_IMAGE21_CP_PASS,
+  WAN_ANIMATE_2_CP_PASS,
 )
 from .guards import (
   NormalizationGuardError,
@@ -41,6 +43,7 @@ __all__ = [
   "InstrumentationRecord",
   "ModelNormalizer",
   "ModelTargetSpec",
+  "MOTIF_VIDEO_CP_PASS",
   "NormalizationContext",
   "NormalizationGuardError",
   "NormalizationPass",
@@ -67,6 +70,7 @@ __all__ = [
   "validate_stock_surface",
   "validate_surface_compatibility",
   "validate_target",
+  "WAN_ANIMATE_2_CP_PASS",
 ]
 
 # Built-in model passes are loaded lazily so older diffusers builds can still import
@@ -83,3 +87,27 @@ except ImportError as _exc:  # pragma: no cover - older diffusers compatibility
     raise
   _normalization_logger.warning(
     f"Built-in Qwen-Image 2.1 normalization passes are unavailable: {_exc}")
+
+# The v2-normalized surface passes carry only target metadata at import time; model imports happen
+# lazily inside each pass's ``_canonicalize``.
+from .passes import v2 as _v2_passes  # noqa: E402,F401
+
+# Parallel-only v2 passes live in their model pass modules. Import failures from optional upstream
+# packages are downgraded to the same compatibility warning used for Qwen-Image 2.1.
+try:
+  from .passes import motif_video as _motif_video_pass  # noqa: E402,F401
+except ImportError as _exc:  # pragma: no cover - older diffusers compatibility
+  _optional_root = (getattr(_exc, "name", None) or "").split(".", 1)[0]
+  if _optional_root not in ("", "diffusers", "transformers", "torch"):
+    raise
+  _normalization_logger.warning(
+    f"Built-in Motif-Video parallel v2 normalization pass is unavailable: {_exc}")
+
+try:
+  from .passes import wan_animate_2 as _wan_animate_2_pass  # noqa: E402,F401
+except ImportError as _exc:  # pragma: no cover - older diffusers compatibility
+  _optional_root = (getattr(_exc, "name", None) or "").split(".", 1)[0]
+  if _optional_root not in ("", "diffusers", "transformers", "torch"):
+    raise
+  _normalization_logger.warning(
+    f"Built-in Wan-Animate-2 parallel v2 normalization pass is unavailable: {_exc}")

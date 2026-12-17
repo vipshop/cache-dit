@@ -375,8 +375,68 @@ def test_qwen21_disable_then_enable_keeps_the_normalized_surface():
     cache_dit.disable_cache(pipe)
 
 
-def test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surface(monkeypatch):
-  """A deferred auto probe must see the same normalized surface an eager probe selects.
+def test_qwen21_eager_auto_default_v2_reinherits_the_parallel_surface(monkeypatch):
+  """An eager auto probe must re-read the Qwen contract when parallel axes become known."""
+
+  from cache_dit.caching import cache_interface
+  from cache_dit.distributed import ParallelismConfig
+
+  transformer = _tiny_transformer()
+  probe_inputs = dict(
+    _inputs(),
+    timestep=torch.tensor([1.0]),
+    kv_cache=None,
+    kv_cache_mode=None,
+    return_dict=False,
+  )
+  adapter = cache_dit.AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=probe_inputs,
+    probe_now=True,
+    probe_fake=False,
+  )
+  assert adapter.cache_mode == "v2"
+  assert adapter.v2_contract.normalized_surface.surface_id == "stock"
+
+  seen = []
+
+  def _fake_enable_parallelism(transformers, parallelism_config, extra):
+    for candidate in transformers:
+      record = getattr(candidate, "_cache_dit_normalization", None)
+      seen.append(None if record is None else record.surface_id)
+      candidate._is_parallelized = True
+      candidate._parallelism_config = parallelism_config
+    return transformers
+
+  monkeypatch.setattr(cache_interface, "_enable_parallelism", _fake_enable_parallelism)
+  config = DBCacheConfig(
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+    enable_separate_cfg=False,
+    num_inference_steps=3,
+  )
+  cache_dit.enable_cache(
+    adapter,
+    cache_config=config,
+    parallelism_config=ParallelismConfig(tp_size=2),
+  )
+  try:
+    assert config.mode == "v2"
+    assert seen == ["qwen_image21.cp"]
+    assert transformer._cache_dit_normalization.surface_id == "qwen_image21.cp"
+    assert not getattr(transformer, "_is_patched", False)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("mode", [None, "v2"], ids=["default-v2", "explicit-v2"])
+def test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surface(
+    monkeypatch, mode):
+  """Deferred auto must normalize before parallelism with explicit or default v2.
 
   `enable_cache(..., auto=True, parallelism_config=...)` defers the probe to the first inference,
   which runs after parallelism. The registered normalization recipe has to be applied before the
@@ -432,7 +492,7 @@ def test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surfac
 
   monkeypatch.setattr(cache_interface, "_enable_parallelism", _fake_enable_parallelism)
   config = DBCacheConfig(
-    mode="v2",
+    mode=mode,
     Fn_compute_blocks=1,
     Bn_compute_blocks=0,
     max_warmup_steps=1,
@@ -449,6 +509,7 @@ def test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surfac
                          parallelism_config=ParallelismConfig(tp_size=2))
   try:
     assert seen == [("qwen_image21.cp", (_CACHE_PASS, ), False)]
+    assert config.mode == "v2"
     inputs = _inputs()
     output = pipe(
       hidden_states=inputs["hidden_states"],
