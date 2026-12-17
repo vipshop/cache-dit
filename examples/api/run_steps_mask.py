@@ -15,6 +15,7 @@ from cache_dit.cli.utils import (
   strify,
 )
 import cache_dit
+from cache_dit.caching.cache_contexts.cache_config import normalize_mask_policy
 from cache_dit.platforms import current_platform
 
 parser = get_args(parse=False)
@@ -22,7 +23,6 @@ parser.add_argument(
   "--step-mask",
   type=str,
   default="slow",
-  choices=["slow", "medium", "fast", "ultra", "s", "m", "f", "u"],
 )
 parser.add_argument(
   "--step-policy",
@@ -33,14 +33,7 @@ parser.add_argument(
 args = maybe_postprocess_args(parser.parse_args())
 print(args)
 
-step_mask_aliases = {
-  "s": "slow",
-  "m": "medium",
-  "f": "fast",
-  "u": "ultra",
-}
-if args.step_mask in step_mask_aliases:
-  args.step_mask = step_mask_aliases[args.step_mask]
+args.step_mask = normalize_mask_policy(args.step_mask)
 
 step_computation_dynamic_policy_rdt = {
   "slow": 0.20,

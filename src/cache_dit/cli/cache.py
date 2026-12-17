@@ -234,13 +234,7 @@ def _resolve_cli_cache_params(args) -> None:
   args.warmup_interval = fields.get("warmup_interval", 1)
   args.max_cached_steps = fields.get("max_cached_steps", -1)
   args.max_continuous_cached_steps = fields.get("max_continuous_cached_steps", 3)
-  mask_policy = fields.get("mask_policy")
-  args.mask_policy = {
-    "s": "slow",
-    "m": "medium",
-    "f": "fast",
-    "u": "ultra",
-  }.get(mask_policy, mask_policy)
+  args.mask_policy = fields.get("mask_policy")
   # A mask policy used to imply the mask switch, and still does.
   args.steps_mask = bool(fields.get("steps_mask", False) or args.mask_policy is not None)
   args.seacache = fields.get("seacache", cache_type in ("seacache", "softcache"))

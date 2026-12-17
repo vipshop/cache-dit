@@ -29,6 +29,30 @@ def normalize_cache_mode(mode: Optional[str]) -> Optional[str]:
   return _CACHE_MODE_ALIASES[key]
 
 
+MASK_POLICIES = ("slow", "medium", "fast", "ultra")
+MASK_POLICY_ALIASES = {
+  "s": "slow",
+  "m": "medium",
+  "f": "fast",
+  "u": "ultra",
+}
+
+
+def normalize_mask_policy(policy: str) -> str:
+  """Normalize a steps-mask policy name or its short alias.
+
+  :param policy: `slow`/`medium`/`fast`/`ultra` or `s`/`m`/`f`/`u`.
+  :returns: The canonical long policy name.
+  :raises ValueError: When the policy is not one of the supported names.
+  """
+
+  key = str(policy).strip().lower()
+  normalized = MASK_POLICY_ALIASES.get(key, key)
+  if normalized not in MASK_POLICIES:
+    raise ValueError(f"mask_policy {policy} is not valid. Choose from {list(MASK_POLICIES)}.")
+  return normalized
+
+
 @dataclasses.dataclass
 class BasicCacheConfig:
   """Base runtime configuration for cache-dit's Dual Block Cache workflows.
