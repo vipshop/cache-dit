@@ -1,4 +1,4 @@
-# Dedicated CPU-only coverage for the hot-model cache simulation suites:
+# Dedicated CPU-only coverage for the model cache simulation suites:
 # test_cache_v1_models.py and test_cache_v2_models.py. Each file covers the current hot set
 # (FLUX.1-dev, FLUX.2-klein-base-9B, MiniMax-H3, Qwen-Image-2.1, flux-3-image-klein,
 # Wan2.2-T2V-A14B-Diffusers and MiniMax-H3-Image) with tiny random-weight transformers, no
@@ -6,7 +6,7 @@
 # pytest >= 9.1 is required: caplog only captures loggers with propagate=False from 9.1.0 on
 # (pytest#3697), and cache-dit sets propagate=False on every logger.
 # No -x on purpose: each file reports every failure instead of stopping at the first one.
-name: Run Hot Model Cache Tests
+name: Run Model Cache CPU Tests
 
 on:
   push:
@@ -39,7 +39,7 @@ permissions:
   contents: read
 
 jobs:
-  Hot_Model_Cache_CPU_Tests:
+  Model_Cache_CPU_Tests:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
