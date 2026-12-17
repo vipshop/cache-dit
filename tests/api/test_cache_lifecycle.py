@@ -35,7 +35,7 @@ from utils import (
 # With `max_warmup_steps=1` and identical inputs every step, step 0 computes (nothing to reuse
 # yet) and steps 1..3 are cached.
 CACHED_STEPS = [1, 2, 3]
-# A full step runs all four blocks; a cached step only runs the first one.
+# V1 full steps run all four blocks and cached steps only Fn; v2 hooks observe every dispatch.
 FULL_STEP_CALLS = 4
 CACHED_STEP_CALLS = 1
 NUM_BLOCKS = 4
@@ -364,7 +364,7 @@ def _stack_call_counter(stack):
 
 @contextmanager
 def _block_call_counter(transformer):
-  """Count real block forward calls; a full step runs every block, a cached step only Fn."""
+  """Count block forward hooks; v1 skips cached calls, while v2 hooks see every dispatch."""
 
   with _stack_call_counter(transformer.transformer_blocks) as calls:
     yield calls
@@ -605,6 +605,7 @@ def _cached_and_deferred_siblings(probe: bool):
   cache_dit.enable_cache(_adapter(cached), cache_config=_config())
   wrapper = pipeline_cls.__call__
   cache_dit.enable_cache(deferred, cache_config=_config(), auto=True)
+  assert deferred._cache_dit_auto_adapter.cache_mode == "v2"
   if probe:
     _run(deferred)
     assert _cached_steps(deferred.transformer) == CACHED_STEPS
@@ -645,7 +646,8 @@ def test_releasing_the_cached_sibling_first_still_ends_at_the_original_call():
   with _block_call_counter(deferred.transformer) as calls:
     _run(deferred)
   assert _cached_steps(deferred.transformer) == CACHED_STEPS
-  assert len(calls) == _expected_calls(CACHED_STEPS)
+  # Auto defaults to v2: block hooks observe every dispatch, including cache-skipped forwards.
+  assert len(calls) == FULL_STEP_CALLS * STEPS
 
   cache_dit.disable_cache(deferred)
   assert pipeline_cls.__call__ is RandPipeline.__call__
@@ -667,7 +669,8 @@ def test_releasing_the_cached_sibling_before_the_deferred_one_ends_at_the_origin
   with _block_call_counter(deferred.transformer) as calls:
     _run(deferred)
   assert _cached_steps(deferred.transformer) == CACHED_STEPS
-  assert len(calls) == _expected_calls(CACHED_STEPS)
+  # Auto defaults to v2: block hooks observe every dispatch, including cache-skipped forwards.
+  assert len(calls) == FULL_STEP_CALLS * STEPS
 
   cache_dit.disable_cache(deferred)
   # The deferred wrapper was installed above the cached instance's wrapper, so releasing it
@@ -1306,6 +1309,7 @@ def test_enable_cache_returns_the_pipeline_it_was_given():
   returned = cache_dit.enable_cache(pipe, cache_config=_config(), auto=True)
 
   assert returned is pipe
+  assert pipe._cache_dit_auto_adapter.cache_mode == "v2"
   cache_dit.disable_cache(pipe)
 
 
@@ -1480,10 +1484,13 @@ def test_deferred_auto_sibling_unlinks_released_pipeline_and_preserves_call_attr
   p1 = _small_pipe(pipe_cls)
   p_auto = _small_pipe(pipe_cls)
   cfg = _config(Fn_compute_blocks=1, max_warmup_steps=0, residual_diff_threshold=1.0)
+  auto_cfg = _config(Fn_compute_blocks=1, max_warmup_steps=0, residual_diff_threshold=1.0)
 
   cache_dit.enable_cache(_adapter(p1), cache_config=cfg)
   assert getattr(pipe_cls.__call__, "user_marker", None) == "keep_me"
-  cache_dit.enable_cache(p_auto, cache_config=cfg, auto=True)
+  # The manual enable writes mode=v1 into cfg; auto needs a fresh config to exercise its default.
+  cache_dit.enable_cache(p_auto, cache_config=auto_cfg, auto=True)
+  assert p_auto._cache_dit_auto_adapter.cache_mode == "v2"
   assert getattr(pipe_cls.__call__, "user_marker", None) == "keep_me"
 
   ref_p1 = weakref.ref(p1)

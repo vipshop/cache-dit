@@ -357,7 +357,7 @@ def _wan_animate_2_driving_video(
   return [reference_image] * num_frames, fps
 
 
-def _wan_animate_2_post_init_hook(pipe, *, cache_mode=None) -> None:
+def _wan_animate_2_post_init_hook(pipe, *, cache_mode=None, auto=False) -> None:
   """Prepare the Wan-Animate-2 transformer before optimization.
 
   Cache v2 normalizes the transformer through its registered normalization recipe during
@@ -367,9 +367,10 @@ def _wan_animate_2_post_init_hook(pipe, *, cache_mode=None) -> None:
 
   :param pipe: The freshly constructed modular pipeline.
   :param cache_mode: Effective cache mode requested by the CLI, if known.
+  :param auto: Whether automatic adaptation selects its default v2 mode when cache_mode is None.
   """
 
-  if normalize_cache_mode(cache_mode) == "v2":
+  if normalize_cache_mode(cache_mode) == "v2" or (cache_mode is None and auto):
     return
   from ...caching.v1.lowering import WanAnimate2PatchFunctor
 
@@ -408,7 +409,10 @@ def _wan_animate_2_model(
       pipeline_class=pipeline_class,
       bnb_4bit_components=[],  # ignored: modular pipelines take no quantization_config
       post_init_hook=lambda pipe, **kwargs: _wan_animate_2_post_init_hook(
-        pipe, cache_mode=getattr(args, "cache_mode", None)),
+        pipe,
+        cache_mode=getattr(args, "cache_mode", None),
+        auto=getattr(args, "auto", False),
+      ),
       # The released checkpoint has no `guider/` component: the denoise blocks construct the
       # `ClassifierFreeGuidance` guider from their own spec (3.0 for base, 1.0 for distilled).
       modular_component_dtypes={

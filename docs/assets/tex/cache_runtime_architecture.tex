@@ -1,0 +1,169 @@
+\documentclass[border=6pt]{standalone}
+% Source of docs/assets/cache_runtime_architecture.png.
+% Build: xelatex cache_runtime_architecture.tex
+%        pdftocairo -png -r 180 -singlefile cache_runtime_architecture.pdf cache_runtime_architecture
+\usepackage{fontspec}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,backgrounds,calc,positioning}
+
+\setsansfont{Inter}[UprightFont={*-Regular}, BoldFont={*-SemiBold}, Ligatures=TeX]
+\renewcommand{\familydefault}{\sfdefault}
+\newcommand{\code}[1]{{\bfseries\sffamily #1}}
+\hyphenpenalty=10000
+\exhyphenpenalty=10000
+
+\definecolor{ink}{HTML}{20242B}
+\definecolor{muted}{HTML}{657080}
+\definecolor{panel}{HTML}{F7F8FA}
+\definecolor{panelwarm}{HTML}{FFF9EF}
+\definecolor{panelblue}{HTML}{F3F6FC}
+\definecolor{rule}{HTML}{D9DEE7}
+\definecolor{blue}{HTML}{4263A8}
+\definecolor{bluefill}{HTML}{EAF0FB}
+\definecolor{teal}{HTML}{2A7F8F}
+\definecolor{tealfill}{HTML}{E8F5F5}
+\definecolor{gold}{HTML}{D97706}
+\definecolor{goldfill}{HTML}{FFF2D9}
+\definecolor{green}{HTML}{438A64}
+\definecolor{greenfill}{HTML}{EAF5ED}
+
+\begin{document}
+\begin{tikzpicture}[
+  x=1cm, y=1cm,
+  font=\sffamily,
+  title/.style={font=\sffamily\bfseries\fontsize{15}{17}\selectfont, text=ink},
+  paneltitle/.style={font=\sffamily\bfseries\fontsize{9.5}{11}\selectfont, text=ink, anchor=west},
+  phase/.style={font=\sffamily\bfseries\fontsize{6.8}{8}\selectfont, text=muted},
+  box/.style={
+    draw=blue, line width=0.65pt, fill=white, rounded corners=3pt,
+    text=ink, align=center, font=\sffamily\fontsize{7.4}{9.2}\selectfont,
+    minimum height=0.92cm, inner sep=4pt
+  },
+  boxblue/.style={box, fill=bluefill},
+  boxteal/.style={box, draw=teal, fill=tealfill},
+  boxgold/.style={box, draw=gold, fill=goldfill},
+  boxgreen/.style={box, draw=green, fill=greenfill},
+  smallbox/.style={
+    draw=blue, line width=0.6pt, fill=bluefill, rounded corners=2.5pt,
+    text=ink, align=center, font=\sffamily\bfseries\fontsize{7.0}{8.2}\selectfont,
+    minimum width=0.82cm, minimum height=0.58cm, inner sep=2pt
+  },
+  detail/.style={font=\sffamily\fontsize{6.6}{8.0}\selectfont, text=muted, align=center},
+  flow/.style={-{Stealth[length=2.1mm,width=1.6mm]}, line width=0.75pt, draw=muted},
+  flowteal/.style={flow, draw=teal},
+  flowgold/.style={flow, draw=gold},
+  flowgreen/.style={flow, draw=green}
+]
+
+  \path[use as bounding box] (-0.05,1.90) rectangle (23.18,14.85);
+  \fill[white, rounded corners=0.16cm] (0,2.00) rectangle (23.08,14.75);
+
+  \node[title, anchor=west] at (0.35,14.35)
+    {Cache-DiT Cache Runtime: Unified Adaptation and V1/V2 Execution};
+
+  % Unified API and adaptation.
+  \fill[panelblue, rounded corners=0.14cm] (0.25,10.45) rectangle (22.82,13.85);
+  \draw[rule, line width=0.90pt, rounded corners=0.14cm] (0.25,10.45) rectangle (22.82,13.85);
+  \node[paneltitle] at (0.52,13.55) {1. Unified API and adaptation};
+
+  \node[boxblue, text width=2.50cm, minimum height=1.10cm] (input) at (1.80,12.10)
+    {Pipeline / Transformer};
+  \node[box, text width=2.80cm, minimum height=1.10cm] (enable) at (5.70,12.10)
+    {\code{enable\_cache}};
+
+  \node[boxblue, text width=3.00cm] (manual) at (9.80,12.95)
+    {Registered / Manual\\\code{BlockAdapter}};
+  \node[boxgold, text width=3.00cm] (auto) at (9.80,11.50)
+    {\textbf{AutoCache}\\\code{AutoBlockAdapter}};
+  \node[boxblue, text width=3.45cm, minimum height=1.00cm] (metadata) at (14.20,12.95)
+    {\code{blocks + blocks\_name}\\\code{ForwardPattern}};
+  \node[boxgold, text width=3.75cm, minimum height=1.15cm] (probe) at (14.20,11.50)
+    {\textbf{Normalize + Probe}\\deferred / eager\\infer block I/O + pattern};
+
+  \node[boxgreen, text width=4.45cm, minimum height=1.30cm] (cachify) at (19.20,12.10)
+    {\code{CachedAdapter.cachify}\\mode \(\rightarrow\) \textbf{Normalize Pass}\\\(\rightarrow\) context \(\rightarrow\) install};
+
+  \draw[flow] (input) -- (enable);
+  \draw[flow] (enable.east) -- (manual.west);
+  \draw[flowgold] (enable.east) -- (auto.west);
+  \draw[flow] (manual) -- (metadata);
+  \draw[flowgold] (auto) -- (probe);
+  \draw[flow] (metadata.east) -- (cachify.168);
+  \draw[flowgold] (probe.east) -- (cachify.192);
+
+  \begin{scope}[shift={(0,0.55)}]
+  % Forward-time execution engines.
+  \fill[panelwarm, rounded corners=0.14cm] (0.25,5.80) rectangle (12.45,9.45);
+  \draw[rule, line width=0.90pt, rounded corners=0.14cm] (0.25,5.80) rectangle (12.45,9.45);
+  \node[paneltitle] at (0.52,9.15) {2A. Cache V1 · stack wrapper};
+
+  \node[boxblue, text width=2.75cm] (mock) at (1.90,8.10)
+    {\code{mock\_transformer}\\stack patch};
+  \node[boxgold, text width=2.75cm] (unified) at (6.10,8.10)
+    {\code{UnifiedBlocks}\\N blocks \(\rightarrow\) 1 wrapper};
+  \node[boxblue, text width=2.75cm] (cached) at (10.60,8.10)
+    {\code{CachedBlocks\_*}\\\code{ForwardPattern} + Fn/Mn/Bn};
+  \draw[flow] (mock) -- (unified);
+  \draw[flowgold] (unified) -- (cached);
+  \node[detail, text width=10.40cm] at (6.25,7.23)
+    {Temporary stack collapse; the original transformer forward still runs.};
+
+  \foreach \label/\x in {B0/1.20,B1/2.35,B2/3.50,Bn/5.65} {
+    \node[smallbox] at (\x,6.55) {\label};
+  }
+  \node[font=\sffamily\bfseries\fontsize{10}{10}\selectfont, text=muted] at (4.60,6.55) {...};
+  \node[boxgold, text width=3.65cm, minimum height=0.72cm] (collapsed) at (9.25,6.55)
+    {\code{UnifiedBlocks}\\stack call};
+  \draw[flowgold] (6.30,6.55) -- (collapsed.west);
+
+  \fill[panel, rounded corners=0.14cm] (12.75,5.80) rectangle (22.82,9.45);
+  \draw[rule, line width=0.90pt, rounded corners=0.14cm] (12.75,5.80) rectangle (22.82,9.45);
+  \node[paneltitle] at (13.02,9.15) {2B. Cache V2 · per-block dispatch};
+
+  \node[boxgreen, text width=3.65cm, minimum height=1.10cm] (installer) at (15.10,8.10)
+    {\code{BlockDispatchInstaller}\\first-forward install};
+  \node[boxteal, text width=3.80cm, minimum height=1.10cm] (coordinator) at (20.45,8.10)
+    {\code{BlockCoordinator}\\per-stack dispatch};
+  \draw[flowgreen] (installer) -- (coordinator);
+  \node[detail, text width=4.00cm] at (18.10,7.25)
+    {Contract-gated compute / replay};
+
+  \node[boxteal, text width=3.80cm, minimum height=0.95cm] (stockloop) at (15.10,6.50)
+    {Stock loop\\B0 \(\rightarrow\) ... \(\rightarrow\) Bn};
+  \node[boxgold, text width=3.95cm, minimum height=0.95cm] (contract) at (20.45,6.50)
+    {\code{BlockContract}\\\code{V2Contract} + \code{ForwardPattern}};
+  \draw[flowgold] (contract.north) -- (coordinator.south);
+
+  % Shared runtime.
+  \fill[panel, rounded corners=0.14cm] (0.25,1.45) rectangle (22.82,5.40);
+  \draw[rule, line width=0.90pt, rounded corners=0.14cm] (0.25,1.45) rectangle (22.82,5.40);
+  \node[paneltitle] at (0.52,5.10) {3. Shared cache runtime};
+
+  \node[boxteal, text width=21.50cm, minimum height=0.95cm] (manager) at (11.55,4.25)
+    {\code{CachedContextManager} · one context per logical stack / denoiser\\Fn/Bn residual buffers · calibrators · CFG-aware step policy and cache statistics};
+  \draw[flow] (11.80,5.79) -- (11.80,4.74);
+  \draw[flowteal] (20.45,5.79) -- (20.45,4.74);
+
+  \node[phase] at (6.65,3.55) {POLICY AND REPLAY};
+  \node[phase] at (18.35,3.55) {OBSERVABILITY};
+
+  \node[boxblue, text width=3.40cm, minimum height=1.05cm] (when) at (2.40,2.70)
+    {\textbf{When}\\warmup · masks · budgets\\similarity threshold};
+  \node[boxblue, text width=3.20cm, minimum height=1.05cm] (how) at (6.65,2.70)
+    {\textbf{How much}\\Fn / Mn / Bn\\Mn = N - Fn - Bn};
+  \node[boxgold, text width=3.60cm, minimum height=1.05cm] (what) at (11.40,2.70)
+    {\textbf{Replay}\\Fn residual \(\rightarrow\) judge\\Bn residual + calibrator};
+  \draw[flow] (when) -- (how);
+  \draw[flowgold] (how) -- (what);
+  \draw[flowteal] (when.north |- manager.south) -- (when.north);
+
+  \node[boxblue, text width=3.40cm, minimum height=1.05cm] (summary) at (16.00,2.70)
+    {\code{summary()}\\cache step lists};
+  \node[boxteal, text width=3.40cm, minimum height=1.05cm] (v2stats) at (20.70,2.70)
+    {\code{Cache V2 Stats}\\dispatch · compute · hits};
+  \draw[flow] (summary.north |- manager.south) -- (summary.north);
+  \draw[flowteal] (v2stats.north |- manager.south) -- (v2stats.north);
+  \end{scope}
+
+\end{tikzpicture}
+\end{document}

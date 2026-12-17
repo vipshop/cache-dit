@@ -138,7 +138,7 @@ has been renamed.
 |---|---|---|
 | `Fn` / `Fn_compute_blocks` | First N blocks always computed | Integer; default 1 |
 | `Bn` / `Bn_compute_blocks` | Last N blocks always computed | Integer; default 0 |
-| `mode` | Cache implementation | `v1` / `stacks` (default v1), `v2` / `block` (per-block) |
+| `mode` | Cache implementation | `v1` / `stacks` (default without auto), `v2` / `block` (per-block; default with `auto=true`) |
 | `rdt` / `residual_diff_threshold` | Cache reuse threshold | Float; default 0.12 |
 | `ws` / `max_warmup_steps` | Steps always computed at the start | Integer; default 8 |
 | `wi` / `warmup_interval` | Warmup interval | Integer; default 1 |
@@ -158,9 +158,10 @@ has been renamed.
 | `stacks_policy` | Which discovered stacks to cache | `longest` / `all`; default `longest` |
 
 Use `--cache-config 'DBCache,mode=v2,rdt=0.12'` for per-block scheduling on the stock model loop.
-V2 does not apply a v1 lowering pass; v1 remains the default and `mode=block` aliases v2. Special
-control/KV-writing/STG passes compute fully by contract, so check cache-hit and forced-compute
-counters instead of assuming every request is accelerated. See
+V2 does not apply a v1 lowering pass, and `mode=block` aliases v2. Non-auto cache remains v1 by
+default; `auto=true` defaults to v2, and `mode=v1` explicitly opts auto into the legacy behavior.
+Special control/KV-writing/STG passes compute fully by contract, so check cache-hit and
+forced-compute counters instead of assuming every request is accelerated. See
 [Per-block cache v2](./CACHE_API_V2.md) for model-family semantics and limits.
 
 #### Automatic adaptation

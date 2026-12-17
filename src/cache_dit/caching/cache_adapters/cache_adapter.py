@@ -280,8 +280,12 @@ class CachedAdapter:
         and requested_mode != installed_mode):
       raise ValueError(f"Cannot change cache mode from {installed_mode} to {requested_mode}; "
                        "disable_cache first and use a fresh model contract.")
-    mode = requested_mode or installed_mode or "v1"
+    from ..block_adapters.auto_block_adapters import AutoBlockAdapter
+
     adapter_mode = normalize_cache_mode(getattr(block_adapter, "cache_mode", None))
+    auto = isinstance(block_adapter, AutoBlockAdapter) or bool(getattr(
+      block_adapter, "auto", False))
+    mode = requested_mode or installed_mode or adapter_mode or ("v2" if auto else "v1")
     if adapter_mode is not None and adapter_mode != mode:
       raise ValueError(f"AutoBlockAdapter was probed for cache mode '{adapter_mode}' but "
                        f"enable_cache requested '{mode}'.")

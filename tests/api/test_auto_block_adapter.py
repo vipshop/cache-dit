@@ -1305,7 +1305,8 @@ def test_a_self_calling_pipeline_does_not_wedge_the_probe():
   for block in pipe.transformer.transformer_blocks:
     block.register_forward_hook(lambda *_: calls.append(1))
   cache_dit.enable_cache(pipe,
-                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                         cache_config=cache_dit.DBCacheConfig(mode="v1",
+                                                              Fn_compute_blocks=1,
                                                               Bn_compute_blocks=1,
                                                               residual_diff_threshold=1e9,
                                                               max_warmup_steps=1),
@@ -1530,7 +1531,8 @@ def _ab_pipe():
   return Pipe()
 
 
-def test_auto_matches_a_handwritten_adapter_bit_exact():
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+def test_auto_matches_a_handwritten_adapter_bit_exact(mode):
   """The probed adapter must produce exactly what the equivalent handwritten adapter produces.
 
   `_finish_post_init` forces `check_forward_pattern=False`, and the pattern matcher returns True
@@ -1540,7 +1542,8 @@ def test_auto_matches_a_handwritten_adapter_bit_exact():
   """
   import cache_dit
 
-  config = dict(Fn_compute_blocks=1,
+  config = dict(mode=mode,
+                Fn_compute_blocks=1,
                 Bn_compute_blocks=1,
                 residual_diff_threshold=1e9,
                 max_warmup_steps=1)
@@ -1559,7 +1562,12 @@ def test_auto_matches_a_handwritten_adapter_bit_exact():
   actual = auto(hidden, steps=4)
 
   assert auto.per_step == manual.per_step, "the two adapters executed different block traces"
-  assert auto.per_step == [4, 2, 2, 2], f"the cache never engaged: {auto.per_step}"
+  expected_trace = [4, 2, 2, 2] if mode == "v1" else [4, 4, 4, 4]
+  assert auto.per_step == expected_trace, f"unexpected block dispatch trace: {auto.per_step}"
+  if mode == "v2":
+    stats = [item.stats() for item in auto.transformer._cache_dit_v2_installer.coordinators]
+    assert sum(item["compute_blocks"] for item in stats) < sum(item["dispatch_blocks"]
+                                                               for item in stats)
   assert torch.equal(expected, actual), "the probed adapter does not match the handwritten one"
 
 
@@ -1623,11 +1631,13 @@ def _two_output_pipe(hidden, encoder):
   return Pipe()
 
 
-def test_auto_matches_a_handwritten_adapter_for_a_two_output_pattern():
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+def test_auto_matches_a_handwritten_adapter_for_a_two_output_pattern(mode):
   """The deferred path must infer a two-output pattern as exactly as the eager one does."""
   import cache_dit
 
-  config = dict(Fn_compute_blocks=1,
+  config = dict(mode=mode,
+                Fn_compute_blocks=1,
                 Bn_compute_blocks=1,
                 residual_diff_threshold=1e9,
                 max_warmup_steps=1)
@@ -1649,7 +1659,12 @@ def test_auto_matches_a_handwritten_adapter_for_a_two_output_pattern():
 
   assert auto_adapter.forward_pattern == [[ForwardPattern.Pattern_1]]
   assert auto.per_step == manual.per_step, "the two adapters executed different block traces"
-  assert auto.per_step == [4, 2, 2, 2], f"the cache never engaged: {auto.per_step}"
+  expected_trace = [4, 2, 2, 2] if mode == "v1" else [4, 4, 4, 4]
+  assert auto.per_step == expected_trace, f"unexpected block dispatch trace: {auto.per_step}"
+  if mode == "v2":
+    stats = [item.stats() for item in auto.transformer._cache_dit_v2_installer.coordinators]
+    assert sum(item["compute_blocks"] for item in stats) < sum(item["dispatch_blocks"]
+                                                               for item in stats)
   assert torch.equal(expected, actual), "the probed two-output pattern does not match"
 
 
@@ -2744,7 +2759,8 @@ def test_a_per_layer_object_argument_is_rejected():
   with pytest.raises(ValueError, match="is a different object in each of the 4 block calls"):
     AutoBlockAdapter(transformer=_PerLayerObjectTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_second_evolving_stream_is_rejected():
@@ -2759,7 +2775,8 @@ def test_a_second_evolving_stream_is_rejected():
   with pytest.raises(ValueError, match="evolves from block to block but the wrapper only threads"):
     AutoBlockAdapter(transformer=_SecondStreamTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_keyword_stream_outside_the_positional_slot_is_rejected():
@@ -2774,7 +2791,8 @@ def test_a_keyword_stream_outside_the_positional_slot_is_rejected():
                      "positionally"):
     AutoBlockAdapter(transformer=_KeywordStreamTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_per_layer_tensor_argument_is_rejected():
@@ -2783,7 +2801,8 @@ def test_a_per_layer_tensor_argument_is_rejected():
   with pytest.raises(ValueError, match="is a different tensor in each of the 4 block calls"):
     AutoBlockAdapter(transformer=_PerLayerTensorTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_per_layer_scalar_argument_is_rejected():
@@ -2792,7 +2811,8 @@ def test_a_per_layer_scalar_argument_is_rejected():
   with pytest.raises(ValueError, match="has a different value in each of the 4 block calls"):
     AutoBlockAdapter(transformer=_PerLayerScalarTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_stream_rebuilt_between_blocks_is_rejected():
@@ -2801,7 +2821,8 @@ def test_a_stream_rebuilt_between_blocks_is_rejected():
   with pytest.raises(ValueError, match=r"'hidden_states' is rebuilt between block 0 and block 1"):
     AutoBlockAdapter(transformer=_BetweenBlocksTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_state_accumulated_between_blocks_is_rejected():
@@ -2810,7 +2831,8 @@ def test_state_accumulated_between_blocks_is_rejected():
   with pytest.raises(ValueError, match=r"mutates a container per layer through `\.append\(\)`"):
     AutoBlockAdapter(transformer=_StateAccumulatingTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_second_module_call_inside_the_loop_is_rejected():
@@ -2819,7 +2841,8 @@ def test_a_second_module_call_inside_the_loop_is_rejected():
   with pytest.raises(ValueError, match="calls a second module inside the loop"):
     AutoBlockAdapter(transformer=_SecondModuleTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_gradient_checkpointing_branch_is_accepted():
@@ -2905,7 +2928,8 @@ def test_a_per_layer_encoder_slice_is_rejected():
                      match=r"'encoder_hidden_states' is rebuilt between block 0 and block 1"):
     AutoBlockAdapter(transformer=_PerLayerEncoderSliceTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_dict_rewritten_inside_the_loop_is_rejected():
@@ -2917,7 +2941,10 @@ def test_a_dict_rewritten_inside_the_loop_is_rejected():
 
   inputs = dict(_loop_body_inputs(), use_kv_cache=True)
   with pytest.raises(ValueError, match="is a different object in each of the 4 block calls"):
-    AutoBlockAdapter(transformer=_MutatedDictTransformer(), probe_inputs=inputs, probe_now=True)
+    AutoBlockAdapter(transformer=_MutatedDictTransformer(),
+                     probe_inputs=inputs,
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_tuple_rebuilt_from_the_same_tensors_is_accepted():
@@ -2943,7 +2970,8 @@ def test_an_argument_alternating_between_a_tensor_and_none_is_rejected():
   with pytest.raises(ValueError, match="changes kind across the 4 block calls"):
     AutoBlockAdapter(transformer=_KindSwitchTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_self_referencing_container_does_not_break_the_probe():
@@ -2961,7 +2989,8 @@ def test_per_layer_positional_arguments_are_rejected():
   with pytest.raises(ValueError, match="has a different value in each of the 4 block calls"):
     AutoBlockAdapter(transformer=_PositionalPerLayerTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_stream_some_layers_leave_unbound_is_rejected():
@@ -2972,7 +3001,8 @@ def test_a_stream_some_layers_leave_unbound_is_rejected():
                      "block 1"):
     AutoBlockAdapter(transformer=_PartiallyBoundStreamTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_deeply_nested_rewrite_is_rejected():
@@ -2981,7 +3011,8 @@ def test_a_deeply_nested_rewrite_is_rejected():
   with pytest.raises(ValueError, match="is a different object in each of the 4 block calls"):
     AutoBlockAdapter(transformer=_DeepRewrittenTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_deeply_nested_rebuild_of_the_same_leaves_is_accepted():
@@ -3021,7 +3052,8 @@ def test_a_stream_handed_over_at_another_positional_index_is_rejected():
   with pytest.raises(ValueError, match="is not the block's first positional parameter"):
     AutoBlockAdapter(transformer=_ShiftedSignatureTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_forward_that_turns_on_an_unprobed_argument_is_refused():
@@ -3032,7 +3064,10 @@ def test_a_forward_that_turns_on_an_unprobed_argument_is_refused():
   """
 
   transformer = _ConditionalWriteTransformer()
-  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+  AutoBlockAdapter(transformer=transformer,
+                   probe_inputs=_loop_body_inputs(),
+                   probe_now=True,
+                   cache_mode="v1")
 
   with pytest.raises(RuntimeError, match="without 'kv_cache'"):
     transformer(hidden_states=torch.randn(1, 4, 8),
@@ -3048,7 +3083,10 @@ def test_a_per_index_flag_derived_from_a_forward_argument_is_refused():
   """
 
   transformer = _PerIndexFlagTransformer()
-  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+  AutoBlockAdapter(transformer=transformer,
+                   probe_inputs=_loop_body_inputs(),
+                   probe_now=True,
+                   cache_mode="v1")
 
   with pytest.raises(RuntimeError, match="without 'skip_layers'"):
     transformer(hidden_states=torch.randn(1, 4, 8),
@@ -3064,7 +3102,10 @@ def test_an_empty_argument_does_not_turn_a_branch_on():
   """
 
   transformer = _FalsyArgumentTransformer()
-  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+  AutoBlockAdapter(transformer=transformer,
+                   probe_inputs=_loop_body_inputs(),
+                   probe_now=True,
+                   cache_mode="v1")
 
   transformer(hidden_states=torch.randn(1, 4, 8),
               encoder_hidden_states=torch.randn(1, 4, 8),
@@ -3101,7 +3142,8 @@ def test_an_argument_handed_to_half_the_blocks_is_rejected():
   with pytest.raises(ValueError, match="is not passed to every block call"):
     AutoBlockAdapter(transformer=_PartialInjectionTransformer(),
                      probe_inputs=_loop_body_inputs(),
-                     probe_now=True)
+                     probe_now=True,
+                     cache_mode="v1")
 
 
 def test_a_parameter_copied_into_a_local_the_loop_writes_is_not_watched():
@@ -3112,7 +3154,10 @@ def test_a_parameter_copied_into_a_local_the_loop_writes_is_not_watched():
   """
 
   transformer = _MutatedAliasTransformer()
-  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+  AutoBlockAdapter(transformer=transformer,
+                   probe_inputs=_loop_body_inputs(),
+                   probe_now=True,
+                   cache_mode="v1")
 
   transformer(hidden_states=torch.randn(1, 4, 8),
               encoder_hidden_states=torch.randn(1, 4, 8),
@@ -3128,7 +3173,10 @@ def test_a_block_call_inside_a_conditional_expression_keeps_its_plain_arguments_
   guard: a conditional around the call says nothing about the arguments inside it."""
 
   transformer = _TernaryCheckpointTransformer()
-  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+  AutoBlockAdapter(transformer=transformer,
+                   probe_inputs=_loop_body_inputs(),
+                   probe_now=True,
+                   cache_mode="v1")
 
   transformer(hidden_states=torch.randn(1, 4, 8),
               encoder_hidden_states=torch.randn(1, 4, 8),
@@ -3141,7 +3189,10 @@ def test_a_patched_transformer_gets_no_probe_guard():
 
   transformer = _ConditionalWriteTransformer()
   transformer._is_patched = True
-  AutoBlockAdapter(transformer=transformer, probe_inputs=_loop_body_inputs(), probe_now=True)
+  AutoBlockAdapter(transformer=transformer,
+                   probe_inputs=_loop_body_inputs(),
+                   probe_now=True,
+                   cache_mode="v1")
 
   assert not hasattr(transformer, "_cache_dit_probe_guards")
   transformer(hidden_states=torch.randn(1, 4, 8),
@@ -3155,7 +3206,8 @@ def test_a_released_guard_is_installed_again():
   transformer = _ConditionalWriteTransformer()
   adapter = AutoBlockAdapter(transformer=transformer,
                              probe_inputs=_loop_body_inputs(),
-                             probe_now=True)
+                             probe_now=True,
+                             cache_mode="v1")
   assert hasattr(transformer, "_cache_dit_probe_guards")
 
   for handle in transformer._cache_dit_probe_guards:
@@ -3185,6 +3237,35 @@ class _SideEffectLoopTransformer(torch.nn.Module):
       skips.append(hidden_states)
       self.loop_body_runs.append(index)
     return hidden_states
+
+
+def test_eager_auto_probe_defaults_to_v2_for_loop_control_flow():
+  """An eager auto probe needs no mode flag: auto cache defaults to the v2 loop-preserving path."""
+
+  import cache_dit
+
+  transformer = _SideEffectLoopTransformer()
+  adapter = AutoBlockAdapter(transformer=transformer,
+                             probe_inputs=_loop_body_inputs(),
+                             probe_now=True)
+  assert adapter.cache_mode == "v2"
+  assert not hasattr(transformer, "_cache_dit_probe_guards")
+
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  transformer.loop_body_runs.clear()
+  inputs = _loop_body_inputs()
+  for _ in range(3):
+    transformer(**inputs)
+
+  assert transformer.loop_body_runs == [0, 1, 2, 3] * 3
+  assert getattr(transformer, "_cache_dit_v2_installer", None) is not None
+  stats = cache_dit.summary(adapter, details=True, logging=False)
+  assert any(getattr(entry, "accumulated_cached_steps", 0) > 0 for entry in stats)
+  cache_dit.disable_cache(adapter)
 
 
 def test_v2_auto_keeps_loop_body_operations_and_caches():
@@ -3225,7 +3306,7 @@ def test_v2_auto_keeps_loop_body_operations_and_caches():
 
 
 def test_v2_deferred_auto_probe_receives_the_mode_from_enable_cache():
-  """The deferred probe must use the mode `enable_cache` resolved, not default to v1."""
+  """The deferred probe and installation both use the v2 mode resolved by `enable_cache`."""
 
   import cache_dit
 
@@ -3297,13 +3378,18 @@ def test_eager_auto_adapter_rejects_a_cache_mode_conflict():
                              cache_mode="v2")
   with pytest.raises(ValueError, match="probed for cache mode 'v2'.*requested 'v1'"):
     cache_dit.enable_cache(adapter,
-                           cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                           cache_config=cache_dit.DBCacheConfig(mode="v1",
+                                                                Fn_compute_blocks=1,
                                                                 Bn_compute_blocks=1,
                                                                 residual_diff_threshold=1e9,
                                                                 max_warmup_steps=1))
 
 
-def test_deferred_auto_rejects_v2_after_a_v1_patch_functor_was_applied():
+@pytest.mark.parametrize("with_parallelism", [False, True], ids=["no-parallelism", "parallelism"])
+def test_deferred_auto_default_v2_does_not_apply_a_legacy_patch_functor(
+    monkeypatch, with_parallelism):
+  """Auto defaults to v2, including when parallelism normalizes before the deferred probe."""
+
   import cache_dit
 
   class _Patch:
@@ -3325,11 +3411,74 @@ def test_deferred_auto_rejects_v2_after_a_v1_patch_functor_was_applied():
       return out
 
   transformer = _SideEffectLoopTransformer()
-  adapter = AutoBlockAdapter(pipe=Pipe(transformer), patch_functor=_Patch())
-  with pytest.raises(ValueError, match="legacy v1 patch_functor"):
-    cache_dit.enable_cache(adapter,
-                           cache_config=cache_dit.DBCacheConfig(mode="v2",
-                                                                Fn_compute_blocks=1,
-                                                                Bn_compute_blocks=1,
-                                                                residual_diff_threshold=1e9,
-                                                                max_warmup_steps=1))
+  pipe = Pipe(transformer)
+  adapter = AutoBlockAdapter(pipe=pipe, patch_functor=_Patch())
+  parallelism_config = None
+  if with_parallelism:
+    from cache_dit.caching import cache_interface
+    from cache_dit.distributed import ParallelismConfig
+
+    def _fake_enable_parallelism(transformers, parallelism_config, extra):
+      for candidate in transformers:
+        candidate._is_parallelized = True
+        candidate._parallelism_config = parallelism_config
+      return transformers
+
+    monkeypatch.setattr(cache_interface, "_enable_parallelism", _fake_enable_parallelism)
+    parallelism_config = ParallelismConfig(tp_size=2)
+
+  config = cache_dit.DBCacheConfig(
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=1,
+    residual_diff_threshold=1e9,
+    max_warmup_steps=1,
+  )
+  cache_dit.enable_cache(
+    adapter,
+    cache_config=config,
+    parallelism_config=parallelism_config,
+  )
+  assert config.mode == "v2"
+  assert not getattr(transformer, "_is_patched", False)
+  pipe(**_loop_body_inputs(), steps=2)
+
+  assert adapter.cache_mode == "v2"
+  assert not getattr(transformer, "_is_patched", False)
+  assert getattr(transformer, "_cache_dit_v2_installer", None) is not None
+  cache_dit.disable_cache(adapter)
+
+
+def test_deferred_auto_explicit_v1_applies_legacy_patch_before_probe():
+  """An explicit v1 at enable_cache overrides the auto default before any probe call."""
+
+  import cache_dit
+
+  pipe, calls = _deferred_pipe()
+  events = []
+
+  class _Patch:
+
+    def apply(self, transformer):
+      events.append(("patch", len(calls)))
+      transformer._is_patched = True
+      return transformer
+
+  adapter = AutoBlockAdapter(pipe=pipe, patch_functor=_Patch())
+  assert events == []
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(mode="v1",
+                                                              Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  assert adapter.cache_mode == "v1"
+  assert events == []
+
+  pipe(steps=2)
+
+  assert events == [("patch", 0)]
+  assert pipe.transformer._is_patched
+  assert getattr(pipe.transformer, "_cache_dit_v2_installer", None) is None
+  stats = cache_dit.summary(adapter, details=True, logging=False)
+  assert any(getattr(entry, "accumulated_cached_steps", 0) > 0 for entry in stats)
+  cache_dit.disable_cache(adapter)

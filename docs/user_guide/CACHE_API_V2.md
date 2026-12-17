@@ -1,8 +1,10 @@
 # Per-Block Cache V2
 
-Cache v2 is an opt-in DBCache execution model that moves cache control from a collapsed stack wrapper to per-block dispatch while preserving the stock transformer loop.
+Cache v2 is a DBCache execution model that moves cache control from a collapsed stack wrapper to per-block dispatch while preserving the stock transformer loop. It is the default for auto cache and an opt-in for registered/manual adapters.
 
-It is selected with `DBCacheConfig(mode="v2")`. The default implementation remains v1 (`mode="v1"` or the alias `"stacks"`), and `"block"` is an alias for `"v2"`.
+Select it explicitly with `DBCacheConfig(mode="v2")`; `"block"` is an alias. Non-auto cache defaults to v1 (`mode="v1"` or the alias `"stacks"`), while `AutoBlockAdapter` and `enable_cache(..., auto=True)` default to v2 when the mode is omitted. Use `mode="v1"` to opt auto cache into the legacy implementation.
+
+V1 and V2 will coexist long-term: V2 is not a replacement for V1, and V1 is not deprecated. Existing V1 adapters and lowering passes remain supported. For new model cache integrations, prefer designing and validating V2 per-block dispatch first; keep V1 where its established lowering or compatibility path is the better fit. This is an integration preference, not a mandated migration or a change to the non-auto default.
 
 ## Why Cache V2
 
@@ -34,7 +36,7 @@ stack.
 
 ### Assembly and lifecycle
 
-1. `CachedAdapter.cachify` resolves the effective mode from an explicit request, an already installed mode, or the default v1. Mixed explicit modes are rejected before any model rewrite.
+1. `CachedAdapter.cachify` resolves the effective mode from an explicit request, an already installed mode, the adapter's probed mode, or the context default: v2 for auto cache and v1 otherwise. Mixed explicit modes are rejected before any model rewrite.
 2. For `mode="v2"`, the adapter metadata, `V2Contract` and any registered `v2_normalization` recipe are applied before `install_block_cache`. No v1 lowering pass is called; the registered normalization pass prepares the canonical block surface first.
 3. `BlockDispatchInstaller` registers transformer pre/post hooks and creates one `BlockCoordinator` per block stack. Installation is pending until the first transformer forward, so it runs after external setup such as parallelism, quantization or compilation.
 4. On the first forward, the installer wraps each physical block's `forward` (or `_old_forward` when accelerate offload owns the outer forward). It saves the original callable and signature, preserves `transformer.forward`, and starts the coordinator for that stack.
@@ -142,7 +144,7 @@ The explicit shortcut also works and creates a default `DBCacheConfig` when no c
 cache_dit.enable_cache(pipe, mode="v2")
 ```
 
-`mode="block"` is an alias for `"v2"`. The aliases `"v1"` and `"stacks"` select the default stack-collapsed implementation.
+`mode="block"` is an alias for `"v2"`. The aliases `"v1"` and `"stacks"` select the stack-collapsed implementation, which remains the default for registered/manual adapters. Auto cache defaults to v2 when no mode is specified; set `mode="v1"` explicitly to use auto with the legacy implementation.
 
 ### Normalized model surfaces
 
@@ -186,6 +188,9 @@ explicitly in `NormalizedModelContract`.
 ### Re-enable and mode switching
 
 - Calling `enable_cache` again without an explicit mode inherits the installed mode, including v2.
+- `enable_cache` writes the resolved mode back to the supplied `DBCacheConfig`. Reusing that object
+  therefore reuses the resolved mode; use a fresh config when an independent auto/non-auto default
+  is intended, or set `mode` explicitly.
 - Explicitly requesting a different mode on an active or rewired installation raises an error.
 - After disabling a model that has already been rewritten by a v1 lowering pass, create a fresh model before enabling v2. The v1 rewrite is not reversible through `disable_cache`. In particular, a model that ran v1 with parallelism and was rewritten by its family's legacy `PatchFunctor` is rejected by v2 unless the adapter explicitly marks that parallel legacy rewrite v2-safe (Wan-Animate-2); recreate the model instead.
 - Enabling v1 on a model that already carries a normalization record (including a metadata-only v2 surface) is rejected by `PatchFunctor.apply` with `ValueError`; disable cache and recreate the model rather than trying to switch a normalized model back to v1 in place.
@@ -252,7 +257,7 @@ In Ray workers, cumulative context counters are exposed as `dispatch_blocks_tota
 
 ## V1 vs V2
 
-| Dimension | V1 (default) | V2 (`mode="v2"`) |
+| Dimension | V1 (non-auto default) | V2 (auto default, or `mode="v2"`) |
 |---|---|---|
 | Scheduling unit | One collapsed stack wrapper | One dispatcher per physical block |
 | Transformer forward | Rewritten by stack wrapper / v1 lowering pass | Stock `transformer.forward` preserved |

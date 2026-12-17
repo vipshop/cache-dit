@@ -678,6 +678,68 @@ def test_required_surface_adapters_fail_closed_when_target_does_not_match():
     cache_dit.enable_cache(adapter, cache_config=_config())
 
 
+def test_auto_on_custom_pipeline_propagates_required_surface_failure():
+  from diffusers import HiDreamImageTransformer2DModel
+
+  transformer, inputs = basic._build("hidream")
+
+  class HiDreamImageTransformer2DModelSub(HiDreamImageTransformer2DModel):
+    pass
+
+  transformer.__class__ = HiDreamImageTransformer2DModelSub
+
+  class CustomPipeline:
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self, steps=1, **kwargs):
+      output = None
+      for _ in range(steps):
+        output = self.transformer(**kwargs)
+      return output
+
+  pipe = CustomPipeline(transformer)
+  cache_dit.enable_cache(
+    pipe,
+    cache_config=_config(mode=None, num_inference_steps=1, max_cached_steps=-1),
+    auto=True,
+    probe_fake=False,
+  )
+  with pytest.raises(NotImplementedError, match="requires a registered normalized surface"):
+    pipe(steps=1, **inputs)
+  assert not getattr(transformer, "_is_cached", False)
+  assert not hasattr(transformer, "_cache_dit_v2_installer")
+  assert not hasattr(transformer, "_context_manager")
+  with pytest.raises(NotImplementedError, match="requires a registered normalized surface"):
+    pipe(steps=1, **inputs)
+
+
+def test_auto_on_heterogeneous_denoisers_does_not_borrow_a_family_contract(caplog):
+  import logging
+
+  from cache_dit.caching.block_adapters.auto_block_adapters import AutoBlockAdapter
+
+  hidream, _ = basic._build("hidream")
+  flux, _ = basic._build("flux")
+
+  class CustomPipeline:
+
+    def __init__(self):
+      self.transformer = hidream
+      self.transformer_2 = flux
+
+    def __call__(self):
+      raise NotImplementedError
+
+  adapter = AutoBlockAdapter(pipe=CustomPipeline())
+  with caplog.at_level(logging.WARNING):
+    assert adapter._resolve_registered_adapter([hidream, flux]) is None
+  assert adapter.v2_contract.normalized_surface.surface_id == "stock"
+  assert adapter.v2_normalization is None
+  assert "heterogeneous multi-denoiser" in caplog.text
+
+
 def test_required_wan_vace_adapter_fails_closed_on_legacy_patched_parallel_transformer():
   from cache_dit.caching.v1.lowering import WanVACEPatchFunctor
 
@@ -721,9 +783,44 @@ def test_wan_animate_2_cli_hook_skips_legacy_patch_only_for_v2():
   _wan_animate_2_post_init_hook(SimpleNamespace(transformer=v2_transformer), cache_mode="v2")
   assert not getattr(v2_transformer, "_is_patched", False)
 
+  auto_transformer = kv._wan_animate_2()
+  _wan_animate_2_post_init_hook(SimpleNamespace(transformer=auto_transformer), auto=True)
+  assert not getattr(auto_transformer, "_is_patched", False)
+
   v1_transformer = kv._wan_animate_2()
-  _wan_animate_2_post_init_hook(SimpleNamespace(transformer=v1_transformer), cache_mode="v1")
+  _wan_animate_2_post_init_hook(
+    SimpleNamespace(transformer=v1_transformer),
+    cache_mode="v1",
+    auto=True,
+  )
   assert getattr(v1_transformer, "_is_patched", False) is True
+
+
+def test_wan_animate_2_cli_model_forwards_auto_to_post_init_hook(monkeypatch):
+  from types import SimpleNamespace
+
+  from cache_dit.cli.models import wan
+
+  args = SimpleNamespace(
+    cache_mode=None,
+    auto=True,
+    init_distributed=False,
+    num_inference_steps=None,
+    height=None,
+    width=None,
+  )
+  monkeypatch.setattr(wan, "_path", lambda hf_model_id, args: "unused")
+  monkeypatch.setattr(wan, "_wan_animate_2_reference_image", lambda args, path: None)
+  monkeypatch.setattr(wan, "_wan_animate_2_driving_video", lambda args, image: ([], None))
+  seen = []
+
+  def _hook(pipe, *, cache_mode=None, auto=False):
+    seen.append((cache_mode, auto))
+
+  monkeypatch.setattr(wan, "_wan_animate_2_post_init_hook", _hook)
+  adapter = wan._wan_animate_2_model(args, "unused", object, steps=40)
+  adapter.init_config.post_init_hook(object())
+  assert seen == [(None, True)]
 
 
 def test_normalized_v2_model_rejects_in_place_v1_reenable():
@@ -784,7 +881,7 @@ def test_normalized_v2_auto_eager_probe_applies_a_canonicalizing_recipe():
 def test_normalized_v2_auto_deferred_probe_applies_canonicalizing_recipes():
   from diffusers import DiffusionPipeline
 
-  class HiDreamTinyDeferredPipeline(DiffusionPipeline):
+  class CustomDeferredPipeline(DiffusionPipeline):
 
     def __init__(self, transformer):
       self.register_modules(transformer=transformer)
@@ -796,7 +893,7 @@ def test_normalized_v2_auto_deferred_probe_applies_canonicalizing_recipes():
       return output
 
   transformer, inputs = basic._build("hidream")
-  pipe = HiDreamTinyDeferredPipeline(transformer)
+  pipe = CustomDeferredPipeline(transformer)
   config = DBCacheConfig(
     mode="v2",
     num_inference_steps=3,

@@ -345,7 +345,8 @@ python3 -m cache_dit.generate flux --cache-config 'DBCache,steps_mask=true,scm=f
 ### 4.9 自动适配（未注册模型）
 
 `--cache-config 'auto=True'` 让 cache-dit 自己适配模型：第一次推理时探针扫 transformer，自动发现
-block 栈并推断 forward pattern，无需手写 `BlockAdapter`。它**绕过注册表**，正是给「cache-dit 没有注册
+block 栈并推断 forward pattern，无需手写 `BlockAdapter`。auto 未指定 `mode` 时默认 v2，显式
+`mode=v1` 保留旧的塌缩栈行为。它**绕过注册表**，正是给「cache-dit 没有注册
 adapter 的模型」用的。启动时不探针：首次推理会把 pipeline 前半段（text encode、取 latent）跑两遍
 （一次是被中止的 capture run，一次是真跑），去噪循环只跑一次，即多付一次 text-encoder 开销；transformer
 compile 推迟到探针找到 repeated blocks 之后。
@@ -393,12 +394,13 @@ CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate /path/to/FLUX.1-dev --tas
 即使 `x` 是主流也会在发现栈时被拒绝，需改用手写 `BlockAdapter`。它不是全部注册 adapter 的通用替代：
 手写 `PatchFunctor` 承担逐层状态、额外流或 control hints 等模型语义时，以及多 denoiser 场景，仍必须
 使用注册/手写 adapter；`stacks_policy` 只能选择已发现的栈，无法补回这些语义。
-`auto=True` 绕过 registry，但 v2 下 `AutoBlockAdapter` 会在 probe/并行前解析注册 adapter 并应用其
+`auto=True` 绕过 registry，但 auto 默认的 v2 下 `AutoBlockAdapter` 会在 probe/并行前解析注册 adapter 并应用其
 `v2_normalization` recipe，按 normalized surface 的 `hidden_name` / `encoder_name` 观测，eager 与延迟
-探针落同一 surface（eager probe 仍需显式 `cache_mode="v2"`，延迟探针由 `enable_cache` 传入模式）。
+探针落同一 surface。未指定模式的 deferred adapter 到 `enable_cache` 才解析模式，因此显式 `mode=v1`
+仍能覆盖默认 v2；eager probe 也默认 v2，只有目标为 v1 时才需在构造时传 `cache_mode="v1"`。
 若模型依赖 legacy PatchFunctor 的 v1 lowering、未注册的自定义并行 planner，或默认 contract 无法表达
 模型语义，仍需显式使用注册/手写 adapter（不传 `auto`，或 `BlockAdapterRegister.get_adapter(pipe)`）。
-cache v1 下 auto 探针会拒绝循环体内额外操作，`mode=v2` 逐 block 调度保留原循环，因此这类模型在 v2 下
+显式 cache v1 下 auto 探针会拒绝循环体内额外操作，默认的 v2 逐 block 调度保留原循环，因此这类模型
 可通过 auto 缓存（失败时先核对 probe 日志与 surface 名，再改回手写 adapter）。
 
 ## 7. 三个 CLI 的通用交互与常见错误

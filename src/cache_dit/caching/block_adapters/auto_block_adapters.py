@@ -25,7 +25,7 @@ from ..parallel_request import (
 from ..v2.contracts import V2Contract
 
 from ...logger import init_logger
-from ...utils import iter_transformer_modules
+from ...utils import is_pipeline, iter_transformer_modules
 
 logger = init_logger(__name__)
 
@@ -1789,11 +1789,11 @@ class AutoBlockAdapter(BlockAdapter):
   loop untouched, so loop-body operations keep executing and are not a rejection reason; those
   v1-only checks and the probe guard are skipped. Pattern inference still has to prove the
   per-block I/O contract (for example, a loop that rewrites the hidden stream between blocks
-  cannot identify the evolving stream and is still rejected). The deferred probe receives the
-  effective mode from `enable_cache` before running; an eager probe (`probe_now=True`,
-  `probe_inputs` or `probe_fn`) that targets v2 must pass `cache_mode="v2"` at construction. A
-  deferred adapter carrying a legacy `patch_functor` applies it for v1 during construction, so
-  targeting v2 requires a fresh model/adapter without that functor.
+  cannot identify the evolving stream and is still rejected). Auto cache defaults to v2. The
+  deferred probe receives the effective mode from `enable_cache` before running; an eager probe
+  (`probe_now=True`, `probe_inputs` or `probe_fn`) that targets v1 must pass `cache_mode="v1"` at
+  construction. A deferred adapter with explicit `cache_mode="v1"` applies its legacy patch functor
+  during construction; an unspecified mode stays unnormalized until `enable_cache` resolves it.
   """
 
   # Probe inputs for `transformer.forward`: a dict of kwargs or a callable returning one. Only
@@ -1827,8 +1827,9 @@ class AutoBlockAdapter(BlockAdapter):
   stacks_policy: str = dataclasses.field(default="longest",
                                          metadata={"allowed_values": ["longest", "all"]})
 
-  # Effective cache implementation, set before probing. Deferred probes receive it from
-  # `enable_cache`; eager probes targeting v2 must pass `cache_mode="v2"` explicitly.
+  # Effective cache implementation, set before probing. Auto cache defaults to v2; an eager probe
+  # targeting v1 must pass `cache_mode="v1"` at construction, and a deferred probe inherits the
+  # effective mode from `enable_cache`.
   cache_mode: Optional[str] = None
 
   def __post_init__(self):
@@ -1839,6 +1840,9 @@ class AutoBlockAdapter(BlockAdapter):
       self._requested_parallel_axes = requested_parallel_axes()
     if self.skip_post_init:
       return
+
+    # Deferred adapters with no explicit mode resolve auto's default v2 in `enable_cache`, after
+    # the caller still has a chance to opt into v1 explicitly.
 
     # `auto=True` is the legacy spelling of "discover the blocks for me". It now routes here, so it
     # defers to the first inference like every other AutoBlockAdapter.
@@ -1863,6 +1867,20 @@ class AutoBlockAdapter(BlockAdapter):
         raise ValueError(f"{transformer.__class__.__name__} already has cache wrappers installed, "
                          "so a probe would read the wrapper's contract instead of the block's. "
                          "Build the adapter before enabling cache.")
+
+    deferred = (self.probe_fn is None and self.probe_inputs is None and not self.probe_now
+                and not isinstance(self.pipe, FakeDiffusionPipeline))
+    if deferred and self.cache_mode is None:
+      # No normalization yet: an explicit v1 at enable_cache must not inherit a v2 surface. The
+      # effective mode is resolved before the deferred probe and before parallelism is applied.
+      self._deferred_transformers = transformers
+      self._deferred_transformer = transformers[0]
+      self.transformer = transformers[0] if len(transformers) == 1 else list(transformers)
+      return
+
+    # Eager probes, and deferred probes with an explicit mode, default auto cache to v2: the
+    # per-block dispatcher keeps stock loop control flow instead of collapsing the block stack.
+    self.cache_mode = normalize_cache_mode(self.cache_mode) or "v2"
 
     # The effective mode is known before probing; v2 observes stock block contracts. Apply the
     # registered v2 normalization recipe before any probe so the probe (and an eager transformer-
@@ -2221,23 +2239,28 @@ class AutoBlockAdapter(BlockAdapter):
   def _resolve_registered_adapter(self, transformers: List[torch.nn.Module]):
     """Look the registry up by pipeline first, then by denoiser class.
 
-    A transformer-only adapter carries a `FakeDiffusionPipeline` placeholder, whose class name
-    matches no registered prefix, while the denoiser the probe described may well have one.
+    A custom pipeline name need not carry a registered prefix: the normalized surface belongs to
+    the transformer family. Heterogeneous multi-denoiser pipelines do not fall back to one family
+    contract because their denoisers may require different surfaces.
 
     :param transformers: The denoisers the probe described.
-    :returns: The registered adapter, or None when no prefix matches.
+    :returns: The registered adapter, or None when no unambiguous family matches.
     """
 
-    registered = BlockAdapterRegister.get_adapter(self.pipe, skip_post_init=True)
+    registered = None
+    if isinstance(self.pipe, FakeDiffusionPipeline) or is_pipeline(self.pipe):
+      registered = BlockAdapterRegister.get_adapter(self.pipe, skip_post_init=True)
     if registered is not None:
       return registered
-    if not isinstance(self.pipe, FakeDiffusionPipeline):
+    if not transformers:
       return None
-    for transformer in transformers:
-      registered = BlockAdapterRegister.get_adapter(transformer, skip_post_init=True)
-      if registered is not None:
-        return registered
-    return None
+    first = transformers[0]
+    if any(transformer.__class__ is not first.__class__ for transformer in transformers[1:]):
+      logger.warning("auto=True cannot inherit one registered v2 contract for heterogeneous "
+                     "multi-denoiser pipeline "
+                     f"{self.pipe.__class__.__name__}; keeping the contract the probe inferred.")
+      return None
+    return BlockAdapterRegister.get_adapter(first, skip_post_init=True)
 
   def _normalized_surface_for_probe(self):
     """Active normalized surface the probe should read stream names from, if any."""

@@ -378,6 +378,7 @@ def test_hidream_v2_normalized_surface_caches():
   outputs = [_run(cached, cached_inputs) for _ in range(passes)]
 
   for output in outputs:
+    # Unlike the old force-compute-all path, cached passes need the standard cache-hit tolerance.
     _assert_outputs_close(output, expected)
   assert _total(cached, "forced_compute_passes") == 0
   assert _total(cached, "cached_steps") > 0

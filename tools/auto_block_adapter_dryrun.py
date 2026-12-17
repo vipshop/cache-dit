@@ -1,9 +1,10 @@
 """Compare AutoBlockAdapter against the handwritten adapters on locally instantiable families.
 
-Each registered adapter prefix is resolved against a tiny transformer built from diffusers. A
-family that can not be instantiated locally is reported as NOT_COVERED rather than guessed: no
-weights are downloaded, so a static reading of the handwritten adapter is never presented as a
-verified match.
+Each registered adapter prefix is resolved against a tiny transformer built from diffusers. Auto
+probes use their default v2 mode, while handwritten adapters retain the non-auto v1 default; the
+report includes both modes and compares only stack/pattern metadata. A family that can not be
+instantiated locally is reported as NOT_COVERED rather than guessed: no weights are downloaded, so
+a static reading of the handwritten adapter is never presented as a verified match.
 
 Usage::
 
@@ -126,8 +127,12 @@ def _describe(adapter) -> Dict[str, Any]:
   return {
     "stacks": [str(name) for name in names],
     "patterns": [pattern.name for pattern in patterns],
-    "num_stacks": len(blocks),
-    "has_separate_cfg": bool(adapter.has_separate_cfg),
+    "num_stacks":
+    len(blocks),
+    "has_separate_cfg":
+    bool(adapter.has_separate_cfg),
+    "cache_mode": (getattr(adapter, "cache_mode", None)
+                   or ("v2" if isinstance(adapter, AutoBlockAdapter) else "v1")),
   }
 
 

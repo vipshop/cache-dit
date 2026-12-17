@@ -2,11 +2,13 @@
 
 <div id="unified"></div>  
 
-## Forward Pattern Matching 
+## Cache-DiT Cache Runtime
 
-Currently, for any **Diffusion** models with **Transformer Blocks** that match the specific **<span style="color:#c77dff;">Forward Patterns</span>**, we can use the **Unified Cache APIs** from **cache-dit**, namely, the <span style="color:#c77dff;">enable_cache</span> API. The **Unified Cache APIs** are currently in the experimental phase; please stay tuned for updates. The supported patterns are listed as follows:
+The **Unified Cache APIs** share one assembly and context runtime across two execution engines. Registered or manual **<span style="color:#c77dff;">BlockAdapter</span>** instances and **<span style="color:#c77dff;">AutoBlockAdapter</span>** provide block metadata, including the `ForwardPattern` I/O abstraction consumed by both engines. **Cache V1** temporarily collapses each block stack into a unified wrapper, while **Cache V2** dispatches every physical block and preserves the stock transformer loop. AutoCache defaults to V2; non-auto cache defaults to V1 unless a mode is selected explicitly.
 
-![Forward Pattern Matching and v1 normalization pass architecture](../assets/patterns-v1.png)
+**V1 and V2 are long-term coexisting execution engines, not a replacement or deprecation path.** Existing V1 adapters and lowering passes remain supported. New model cache integrations should generally prefer V2's per-block dispatch when its contract can safely represent the model, because preserving the stock loop avoids duplicating model-specific loop logic in a legacy lowering pass. This development preference does not change the non-auto runtime default or require existing V1 integrations to migrate.
+
+![Cache-DiT Cache Runtime architecture](../assets/cache_runtime_architecture.png)
 
 ## Cache Acceleration with One-line Code
 
@@ -30,8 +32,9 @@ cache_dit.disable_cache(pipe)
 
 For design details, runtime architecture, pass lifecycles and the full coverage matrix, see [Per-block Cache V2](./CACHE_API_V2.md).
 
-`DBCacheConfig(mode="v2")` selects the per-block scheduler. The default remains v1 (`mode="v1"`,
-or the alias `"stacks"`); `"block"` is an alias for `"v2"`. V1 still applies its legacy normalization
+`DBCacheConfig(mode="v2")` selects the per-block scheduler. Registered/manual adapters without
+`auto=True` default to v1 (`mode="v1"`, or the alias `"stacks"`); auto cache defaults to v2 when
+the mode is omitted. `"block"` is an alias for `"v2"`. V1 still applies its legacy normalization
 passes through the `caching.v1.lowering` compatibility layer to fit the collapsed stack wrapper.
 V2 never applies a v1 lowering pass and never silently falls back to v1: it applies registered
 normalized-v2 passes first, then wraps each physical block while preserving the stock
@@ -158,11 +161,19 @@ is probed in full, one cache context per denoiser; see the limits below.
 
 ### AutoBlockAdapter under cache v2
 
+Auto cache defaults to v2 when `cache_config.mode` is omitted. Registered/manual adapters used
+without `auto=True` continue to default to v1. Set `mode="v1"` to opt into the legacy collapsed
+stack wrapper and its probe checks. A deferred auto adapter deliberately leaves its mode unresolved
+until `enable_cache`, so an explicit v1 request is honored before normalization, probing or
+parallelism; it does not irreversibly apply v2 normalization during construction.
+
 `auto=True` bypasses the adapter registry, so `AutoBlockAdapter` recovers the registered
 `v2_contract` / `v2_normalization` for v2. Before probing or applying parallelism it resolves the
 registered adapter (using the requested parallel axes when known), applies the registered
 `NormalizationRecipe` to the transformer, and keeps the resulting normalized surface for the probe.
-Once the probe has described the loop, it adopts the contract only when its stream names match the
+When a custom pipeline name has no registered prefix, the transformer family supplies the contract;
+a heterogeneous multi-denoiser pipeline keeps the probed default instead of borrowing one family's
+contract. Once the probe has described the loop, it adopts the contract only when its stream names match the
 block inputs the probe observed. A registered `hidden_name="x"`, a registered `encoder_name` that
 names an input the probe did not observe, or `encoder_name=None` on a loop the probe saw as
 two-stream describes a different loop than the one just probed, so adopting it would bind the wrong
@@ -174,9 +185,9 @@ exactly the default `V2Contract()`.
 The registered `patch_functor` is not carried over: v2 never applies it, and v1 would install a
 functor picked by class-name prefix onto a model the probe already described.
 
-A deferred probe learns the mode from `enable_cache`'s `cache_config.mode`; an eager probe
-(`probe_now=True`, `probe_inputs=`, `probe_fn=`) that targets v2 has to pass `cache_mode="v2"`
-explicitly, and asking for a mode other than the one probed raises.
+An eager probe (`probe_now=True`, `probe_inputs=`, `probe_fn=`) also defaults to v2. Pass
+`cache_mode="v1"` at construction when the eager probe must enforce the legacy v1 loop-body checks;
+asking `enable_cache` for a mode other than the one probed raises.
 
 v2 wraps every block in place and leaves the upstream loop running, so the loop-body work that v1
 rejects still executes per block. What v2 cannot reproduce is the value a skipped block hands back:

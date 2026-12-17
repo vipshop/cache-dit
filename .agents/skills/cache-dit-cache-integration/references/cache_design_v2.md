@@ -57,7 +57,7 @@ v2:  transformer.blocks           → 原样（N 个 block）               # �
 
 `for block in blocks:` 照常跑 N 圈，循环体内的一切（per-index 取值、状态累积、`continue`、临时量、第二个 module 调用）全部照常执行。
 
-**AutoBlockAdapter 与 cache mode（2026-12-15 实测，2026-12-16 扩展迁移）**：v1 的塌缩语义决定了 auto 在 v1 下必须继续拒绝循环体操作、状态累积、逐层参数和循环内第二个 module（probe invariants + AST + probe guard）。v2 不塌缩循环，`AutoBlockAdapter` 在这些点跳过 v1-only 检查与 probe guard，循环体内操作仍按层执行且可正常缓存（实测 loop-body `append` 每层调用、`cached_steps > 0`）；pattern inference 仍保留，block 之间改写 hidden stream 这类无法证明逐 block I/O 契约的栈仍被拒绝。`enable_cache` 会把实际 `cache_config.mode` 传给延迟探针（与预置 `cache_mode` 冲突即报错）；目标 v2 的 eager probe 必须显式传 `cache_mode="v2"`。v2 下 `AutoBlockAdapter` 在 probe/并行前先解析注册 adapter 并应用其 `v2_normalization` recipe（延迟路径用构造/`enable_cache` 时的 requested axes），probe 按 normalized surface 的 `hidden_name`/`encoder_name` 观测；eager/deferred 均落同一 surface。
+**AutoBlockAdapter 与 cache mode（2026-12-17 默认迁移）**：auto cache 在未指定模式时默认 v2，非 auto 路径仍默认 v1。v1 的塌缩语义决定了 auto 在显式 v1 下必须继续拒绝循环体操作、状态累积、逐层参数和循环内第二个 module（probe invariants + AST + probe guard）。v2 不塌缩循环，`AutoBlockAdapter` 在这些点跳过 v1-only 检查与 probe guard，循环体内操作仍按层执行且可正常缓存（实测 loop-body `append` 每层调用、`cached_steps > 0`）；pattern inference 仍保留，block 之间改写 hidden stream 这类无法证明逐 block I/O 契约的栈仍被拒绝。未指定模式的 deferred adapter 在构造时不应用 normalization，直到 `enable_cache` 解析实际模式；因此显式 `mode="v1"` 能在 probe/并行前覆盖 auto 默认 v2。eager probe 同样默认 v2，只有目标是 v1 时才必须在构造时显式传 `cache_mode="v1"`。v2 下 `AutoBlockAdapter` 在 probe/并行前先解析注册 adapter 并应用其 `v2_normalization` recipe（延迟路径用构造/`enable_cache` 时的 requested axes），probe 按 normalized surface 的 `hidden_name`/`encoder_name` 观测；eager/deferred 均落同一 surface。
 
 ### 2.2 协调器状态机
 
@@ -175,7 +175,7 @@ class BlockCursor:
 | 下游 fork（vllm-omni / sglang / xDiT 风格的重写 `create_context`） | `_cache_dit_kept_contexts` 簿记、context 命名规则、类级 `_is_cached` 语义不变 |
 | 下游覆写 `UnifiedBlocks` / `mock_transformer` / `collect_unified_blocks` | 仅 v1 兼容路径；v2 不走塌缩 wrappers，不需要也不应改写这些钩子，保留现有 v1 兼容语义与 guard（v2 下显式拒绝覆写），不要随意改写 |
 
-**启用方式**：v2 通过 `DBCacheConfig` 的一个新字段（或环境变量）opt-in，默认仍走 v1。v1 与 v2 在同一进程内可共存（按 context 选择实现），保证灰度与回退。
+**启用方式（2026-12-17 更新）**：注册/手写的非 auto 路径通过 `DBCacheConfig(mode="v2")` opt-in，默认仍走 v1；auto cache 未指定模式时默认 v2，显式 `mode="v1"` 保留旧行为。v1 与 v2 在同一进程内可共存（按 context 选择实现），保证灰度与回退。
 
 ## 5. PatchFunctor 退役分类
 
@@ -300,7 +300,7 @@ def install(transformer, stack_name, coordinator):
 2. **P1 等价性**：在「循环体干净」的模型上（FLUX.1-dev、Wan2.1、Qwen-Image）验证 v2 与 v1 **逐比特等价**（同 seed、同配置、`max_cached_steps=0` 与正常命中档各一组）。
 3. **P2 A 类 functor 退役**：逐个模型把 functor 摘掉，验证出图与统计不退化（PSNR/SSIM + `Cache Steps` + 视觉）。
 4. **P3 B/C 类**：契约推断与 `tracked_stream` 配置。
-5. **P4 灰度**：v2 opt-in 默认关闭，按模型逐个切换。
+5. **P4 灰度（2026-12-17 更新）**：非 auto 保持 v2 opt-in；auto 入口统一切为默认 v2，显式 v1 作为回退，按模型继续补覆盖。
 
 ### 7.2 验收纪律（沿用 v1 口径）
 
@@ -481,9 +481,10 @@ FBC 的残差数学与 v1 `similarity()` **同式**：`diff = |r_t − r_prev|.m
 
 ## 12. 实现状态：Normalized-v2 全量迁移与 CPU 验收
 
-当前实现选择 `DBCacheConfig(mode="v2")`（别名 `block`），默认仍是 v1；v1 的全部
-`PatchFunctor` 与 `caching/v1/lowering` 兼容层保留，v2 不调用它们，也不静默回退。短期不会切默认，
-至少等到 cache-dit v2.0.0 再评估；除已明确 out-of-scope 的项外，剩余问题主要是测试覆盖/验证缺口。18 个旧
+当前实现选择 `DBCacheConfig(mode="v2")`（别名 `block`）；非 auto 默认仍是 v1，auto 未指定模式时
+默认 v2，显式 `mode="v1"` 保留旧行为。v1 的全部 `PatchFunctor` 与 `caching/v1/lowering` 兼容层保留，
+v2 不调用它们，也不静默回退。非 auto 的全局默认切换至少等到 cache-dit v2.0.0 再评估；除已明确
+out-of-scope 的项外，剩余问题主要是测试覆盖/验证缺口。18 个旧
 functor 族已全部迁移为注册在 `cache_dit.normalization` 的 `v2-normalized` surface：
 
 - **surface 是权威契约**：`NormalizedModelContract` 同时携带 stream/output、readonly、

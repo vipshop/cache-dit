@@ -1046,6 +1046,8 @@ def test_ray_wrapper_forwards_explicit_auto_probe_options(monkeypatch: pytest.Mo
   assert returned is transformer
   context = captured["cache_context_kwargs"]
   assert context["auto"] is True
+  # The worker must receive an unresolved mode so its auto adapter applies the default v2.
+  assert context["cache_config"].mode is None
   assert context["probe_fake"] is False
   assert context["stacks_policy"] == "all"
   assert context["include_blocks_names"] == ["transformer_blocks"]

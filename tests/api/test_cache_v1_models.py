@@ -557,8 +557,9 @@ def test_cache_v1_hot_model_auto_cpu_simulation(model, monkeypatch):
       actual = pipe(steps)
     assert applied == [], f"{model} auto v1 applied PatchFunctor(s): {applied}"
     _assert_close(actual, expected, model)
-    assert getattr(pipe, "_cache_dit_auto_adapter",
-                   None) is not None, (f"{model} auto=True did not install an AutoBlockAdapter")
+    adapter = getattr(pipe, "_cache_dit_auto_adapter", None)
+    assert adapter is not None, f"{model} auto=True did not install an AutoBlockAdapter"
+    assert adapter.cache_mode == "v1", f"{model} explicit v1 auto cache was overridden"
     for transformer in transformers:
       assert not hasattr(transformer,
                          "_is_patched"), (f"{model} auto v1 marked the transformer patched")

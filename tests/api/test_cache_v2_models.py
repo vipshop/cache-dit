@@ -552,15 +552,18 @@ def test_cache_v2_hot_model_auto_cpu_simulation(model, monkeypatch):
     for key, value in t.state_dict().items()
   } for t in transformers]
   applied = _spy_patch_functor(monkeypatch)
-  returned = cache_dit.enable_cache(pipe, cache_config=_config(), auto=True, probe_fake=False)
+  config = _config()
+  config.mode = None  # auto=True must default to v2 without an explicit mode.
+  returned = cache_dit.enable_cache(pipe, cache_config=config, auto=True, probe_fake=False)
   assert returned is pipe
   try:
     with torch.no_grad():
       actual = pipe(steps)
     assert applied == [], f"{model} auto v2 applied legacy PatchFunctor(s): {applied}"
     _assert_close(actual, expected, model)
-    assert getattr(pipe, "_cache_dit_auto_adapter",
-                   None) is not None, (f"{model} auto=True did not install an AutoBlockAdapter")
+    adapter = getattr(pipe, "_cache_dit_auto_adapter", None)
+    assert adapter is not None, f"{model} auto=True did not install an AutoBlockAdapter"
+    assert adapter.cache_mode == "v2", f"{model} auto cache did not default to v2"
     for transformer, snapshot in zip(transformers, state_before):
       assert not hasattr(transformer,
                          "_is_patched"), (f"{model} auto v2 marked the transformer patched")

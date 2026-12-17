@@ -189,8 +189,9 @@ def enable_cache(
     under FakeTensorMode. Pass `probe_fake=False` for a transformer whose forward derives shapes
     from tensor values (Qwen-Image-2.1 uses `img_mask` to derive `repeat_interleave` lengths),
     which fake tensors cannot represent; the probe then runs a real forward. `mode` selects `v1`
-    (default), `stacks`, `v2` or `block`; specifying it without a cache config creates a default
-    `DBCacheConfig` even when parallelism, attention or quantization options are also present.
+    (the non-auto default), `stacks`, `v2` or `block`; auto cache defaults to `v2` when mode is
+    omitted. Specifying mode without a cache config creates a default `DBCacheConfig` even when
+    parallelism, attention or quantization options are also present.
   :returns: The object that was passed in, with cache-dit hooks and optional optimizations applied.
     A single transformer module comes back as that module. `auto=True` on a pipeline still returns
     that pipeline, but `BlockAdapter(auto=True)` returns the probed, normalized `AutoBlockAdapter`
@@ -623,7 +624,8 @@ def _enable_cache_impl(
         pipe_or_adapter._requested_parallel_axes = axes
         if (getattr(pipe_or_adapter, "_deferred_transformer", None) is None
             and getattr(pipe_or_adapter, "blocks", None) is not None
-            and normalize_cache_mode(cache_config.mode) == "v2"):
+            and (normalize_cache_mode(cache_config.mode)
+                 or normalize_cache_mode(pipe_or_adapter.cache_mode) or "v2") == "v2"):
           # An adapter probed before `enable_cache` did not see these axes; re-read the registered
           # contract now that they are known, before cache assembly applies a normalization recipe.
           pipe_or_adapter._inherit_registry_contract(pipe_or_adapter._resolve_transformers())

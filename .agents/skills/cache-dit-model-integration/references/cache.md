@@ -2,6 +2,12 @@
 
 When to read this: read this file when implementing Cache support, selecting a `BlockAdapter`, handling third-party models, or deciding whether a Normalize Pass is required. Return to `../SKILL.md` for the high-level workflow.
 
+> **Versioning policy:** Cache V1 and V2 coexist long-term; V2 neither replaces nor deprecates V1.
+> For a new model, prefer designing and validating V2 per-block dispatch first, using `V2Contract`
+> and a normalized-v2 recipe only when the stock loop needs canonicalization. Retain V1 when its
+> established lowering or compatibility path is the better fit. This preference does not change the
+> non-auto default (`v1`) and is not a reason to rewrite a correct existing V1 integration.
+
 ## 1. Cache Integration: BlockAdapter + ForwardPattern
 
 ### 1.1 Concept
@@ -28,9 +34,10 @@ cache_dit.enable_cache(AutoBlockAdapter(pipe=pipe), cache_config=DBCacheConfig()
 pipe(prompt="...")     # probes here, then caches
 ```
 
-`enable_cache(pipe, cache_config=..., auto=True)` does the same and bypasses the adapter registry,
-which is what you want for a model cache-dit has no registered adapter for. The generate CLI exposes
-it as `--cache-config 'DBCache,rdt=0.12,auto=True'`.
+`enable_cache(pipe, cache_config=..., auto=True)` does the same and bypasses registered adapter
+construction, which is what you want for a model cache-dit has no registered adapter for. These
+examples omit `mode` and therefore use auto's default v2; set `mode="v1"` for the legacy behavior.
+The generate CLI exposes it as `--cache-config 'DBCache,rdt=0.12,auto=True'`.
 
 The probe runs on the first inference, not at `enable_cache` time: that first call runs the pipeline
 front half (text encoding, latent preparation) twice -- once for the aborted capture run, once for
@@ -49,10 +56,13 @@ picks `Pattern_3`, matching the handwritten adapter.
   Ming-Image, Bria Fibo 2.0) is rejected.
 - One transformer per pipeline; a second denoiser (`transformer_2`) raises.
 - Anything needing a legacy v1 lowering pass, a dummy-blocks trick, or an externally injected stack.
-  Cache v2 keeps the stock loop and the auto probe skips the v1-only loop-body rejection/probe guard,
-  so loop-body operations and per-layer state are cacheable in `mode=v2`; the v1-only caveat applies
-  only when an eager probe/default v1 adapter targets v1. Target v2 with an eager probe
-  (`probe_now=True`, `probe_inputs`, `probe_fn`) requires `cache_mode="v2"` explicitly.
+  Auto cache defaults to v2, which keeps the stock loop and skips the v1-only loop-body rejection/probe
+  guard, so loop-body operations and per-layer state are cacheable unless the probe proves their values
+  are consumed after the loop. The v1-only caveat applies when `mode="v1"` explicitly selects the
+  legacy implementation. Eager probes (`probe_now=True`, `probe_inputs`, `probe_fn`) also default to
+  v2; pass `cache_mode="v1"` at construction to enforce the legacy checks. Deferred probes wait for
+  `enable_cache` to resolve the mode, so explicit v1 still overrides the auto default before
+  normalization and parallelism.
 - The probe never guesses: an undecidable output order (two same-shaped outputs with no in-stack
   identity chain), a stack it cannot describe, or a probe failure all raise with the stack name and
   the reason. It never falls back to signature inspection.
