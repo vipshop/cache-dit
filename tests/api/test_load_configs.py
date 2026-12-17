@@ -185,3 +185,27 @@ def test_unsupported_cache_type_is_rejected_with_the_raw_value(cache_type):
   # `pytest.raises` searches the message, so the loader's own prefix does not matter.
   with pytest.raises(ValueError, match=f"Unsupported cache_type: '{cache_type}'"):
     load_cache_config({"cache_type": cache_type})
+
+
+def test_loaded_mask_policy_string_expands_short_alias():
+  """A string `steps_computation_mask` may use the same short policy aliases as the CLI."""
+
+  short = load_cache_config(
+    {"cache_config": {
+      "num_inference_steps": 12,
+      "steps_computation_mask": "f",
+    }})[0]
+  long = load_cache_config(
+    {"cache_config": {
+      "num_inference_steps": 12,
+      "steps_computation_mask": "fast",
+    }})[0]
+  assert short.steps_computation_mask == long.steps_computation_mask
+  assert len(short.steps_computation_mask) == 12
+  assert set(short.steps_computation_mask) == {0, 1}
+  with pytest.raises(ValueError, match="mask_policy bogus is not valid"):
+    load_cache_config(
+      {"cache_config": {
+        "num_inference_steps": 12,
+        "steps_computation_mask": "bogus",
+      }})

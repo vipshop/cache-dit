@@ -2,7 +2,7 @@
 
 import pytest
 
-from cache_dit import DBCacheConfig
+from cache_dit import DBCacheConfig, steps_mask
 from cache_dit.cli import utils as cli_utils
 
 parser = cli_utils.get_args(parse=False)
@@ -67,11 +67,17 @@ def test_short_and_long_knob_names_are_equivalent():
   assert short.mask_policy == "fast"
 
 
-def test_mask_policy_implies_the_steps_mask():
+@pytest.mark.parametrize("short,long", [
+  ("s", "slow"),
+  ("m", "medium"),
+  ("f", "fast"),
+  ("u", "ultra"),
+])
+def test_mask_policy_implies_the_steps_mask(short, long):
   """A policy used to imply the mask switch, and still does; aliases are expanded."""
 
-  args = resolve(["--cache-params", "scm=s"])
-  assert (args.steps_mask, args.mask_policy) == (True, "slow")
+  args = resolve(["--cache-params", f"scm={short}"])
+  assert (args.steps_mask, args.mask_policy) == (True, long)
 
 
 def test_sea_and_soft_extras():
@@ -114,6 +120,7 @@ def test_argparse_rejects_a_bad_selector(argv):
 @pytest.mark.parametrize("argv, match", [
   (["--cache-params", "bogus=1"], "Unknown --cache-config key 'bogus'"),
   (["--cache-params", "fn=1,Fn_compute_blocks=2"], "given twice"),
+  (["--cache-params", "scm=bogus"], "mask_policy bogus is not valid"),
   (["--cache-params", "seacache_mode=vp,softcache=true"], "requires SeaCache"),
   (["--cache-params", "type=SoftCache,seacache_mode=vp"], "seacache_mode=flow"),
   (["--cache-params", "type=SoftCache,softcache_tau=0"], "must be positive"),
@@ -172,3 +179,34 @@ def test_only_v2_changes_the_default_config_string():
   assert DBCacheConfig(mode="stacks").strify() == v1_string
   assert DBCacheConfig(mode="v2").strify() == f"{v1_string}_V2"
   assert DBCacheConfig(mode="block").strify() == f"{v1_string}_V2"
+
+
+@pytest.mark.parametrize("short,long", [
+  ("s", "slow"),
+  ("m", "medium"),
+  ("f", "fast"),
+  ("u", "ultra"),
+])
+@pytest.mark.parametrize("total_steps", [12, 28])
+def test_steps_mask_accepts_short_policy_names(short, long, total_steps):
+  assert steps_mask(mask_policy=short,
+                    total_steps=total_steps) == steps_mask(mask_policy=long,
+                                                           total_steps=total_steps)
+
+
+def test_steps_mask_normalizes_policy_case_and_whitespace():
+  assert steps_mask(mask_policy=" F ", total_steps=28) == steps_mask(mask_policy="fast",
+                                                                     total_steps=28)
+
+
+@pytest.mark.parametrize("policy", [None, "bogus"])
+def test_steps_mask_rejects_invalid_policy_names(policy):
+  with pytest.raises(ValueError, match="is not valid"):
+    steps_mask(mask_policy=policy, total_steps=28)
+
+
+def test_steps_mask_explicit_bins_ignore_mask_policy():
+  """Explicit bins take precedence, so an unused policy name is never validated."""
+
+  assert steps_mask(compute_bins=[4], cache_bins=[2], total_steps=6,
+                    mask_policy="bogus") == [1, 1, 1, 1, 0, 0]

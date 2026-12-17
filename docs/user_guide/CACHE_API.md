@@ -1300,7 +1300,7 @@ cache_dit.enable_cache(
     # LeMiCa or EasyCache style Mask for 28 steps, e.g, 
     # SCM=111111010010000010000100001, 1: compute, 0: cache.
     steps_computation_mask=cache_dit.steps_mask(
-      # e.g: slow, medium, fast, ultra.
+      # e.g: slow, medium, fast, ultra (short aliases: s, m, f, u).
       mask_policy="fast", total_steps=28,
       # Or, you can use bins setting to get custom mask.
       # compute_bins=[6, 1, 1, 1, 1], # 10

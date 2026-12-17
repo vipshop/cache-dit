@@ -144,7 +144,7 @@ has been renamed.
 | `wi` / `warmup_interval` | Warmup interval | Integer; default 1 |
 | `mc` / `max_cached_steps` | Maximum cached steps; -1 is unlimited | Integer; default -1 |
 | `mcc` / `max_continuous_cached_steps` | Maximum consecutive cached steps | Integer; default 3 |
-| `scm` / `mask_policy` | Steps-mask policy | `slow`, `medium`, `fast`, `ultra`; default None |
+| `scm` / `mask_policy` | Steps-mask policy | `slow`, `medium`, `fast`, `ultra` (short aliases `s`, `m`, `f`, `u`); default None |
 | `steps_mask` | Enable the steps computation mask | Boolean; default False |
 | `seacache` | Enable the SeaCache probe | Boolean; default False |
 | `seacache_mode` | SeaCache mode | `flow`, `vp`; default `flow` |

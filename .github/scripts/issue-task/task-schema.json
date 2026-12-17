@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": ["completed", "rejected", "blocked", "failed"],
+      "description": "completed: branch pushed and draft PR opened; rejected: the issue states no clear actionable task or is too vague, so no files were changed; blocked: the task is clear but cannot proceed with the available environment; failed: implementation was attempted but did not finish."
+    },
+    "branch": {
+      "type": "string",
+      "description": "Pushed branch name, or an empty string when no branch was pushed."
+    },
+    "pr_url": {
+      "type": "string",
+      "description": "URL of the opened draft pull request, or an empty string."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Short public handover summary. For rejected/blocked/failed, state the concrete reason and what is missing. Never include runner-local paths, environment values or secrets."
+    },
+    "not_covered": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Checks or validation items that were skipped, with the reason."
+    }
+  },
+  "required": ["status", "branch", "pr_url", "summary"]
+}
