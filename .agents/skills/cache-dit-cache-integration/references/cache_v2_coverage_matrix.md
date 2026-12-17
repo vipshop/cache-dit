@@ -11,6 +11,11 @@
 > 讨论对 v2 的支持或改造方向），SeaCache probe × v2 尚无专项验证（不宣称支持）。
 > **路线决定（2026-12-17）**：除已明确 out-of-scope 的项外，v2 剩余问题主要是测试覆盖/验证矩阵
 > 缺口，不是已知架构阻塞；`mode` 默认仍为 v1，短期不会切默认，至少等到 cache-dit v2.0.0 再评估。
+> **测试重点与权重缺失处理（2026-12-17）**：后续优先测试并行组合、量化、`AutoBlockAdapter` × Cache V2、
+> 生命周期/错误路径、集成入口（Ray / serve / CLI）。18 个已迁移 normalized-v2 家族的真机 E2E 本地缺权重时，
+> 按 `cache-dit-model-integration` skill 的 `references/model_download.md` 走 ModelScope 优先（`modelscope-hub`）
+> / hf-mirror fallback 下载并用环境变量接入；其他模型家族/default-contract adapter 数量多、多数非热点，
+> 只做 CPU tiny 模拟 / contract 守门测试，不要求全量真机 E2E。
 
 ## 0. 状态图例与通用验收纪律
 
@@ -63,7 +68,7 @@
 | auto adapter × `float8_per_row` × {CP2, TP2, CP2+TP2} × {eager, compile}（FLUX/Qwen21） | ✅ verified（2026-12-16） | `.tmp/v2_auto_parallel/`：FLUX auto+fp8 CP2 5.31 / 3.32s、TP2 5.85 / 3.28s、CP2+TP2 3.66 / 2.37s（两 context：`transformer_blocks` 2660/1580/140/60/0 + `single_transformer_blocks` 5320/3100/140/60/0）；Qwen21 3.62 / 2.53s、4.64 / 2.94s、2.72 / 2.51s（stats `6400/2370/200/130/10`）；每 rank 一致，PSNR/SSIM 见 `CACHE_API_V2.md`，目检正常。FLUX auto 需 `stacks_policy=all`（默认 longest 只缓存 single stack，残差 >0.12 零命中）；Qwen21 延迟 auto 现于并行前应用注册归一化 recipe，落 `qwen_image21.cp` surface（CPU 守门 `test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surface`）；2 GPU 复测 CP2+fp8 eager 3.60s、stats 同旧值，输出图与旧运行逐字节一致（`.tmp/v2_auto_parallel/qwen21_auto_fp8_cp2_eager_review.png`） |
 | 量化（TorchAO / cache-dit native / SVDQuant / MXFP4） | ⚠️ partial | TorchAO `float8_per_row` × v2 × {eager, compile} 已真机（2026-12-16，FLUX/Qwen21，见 §2）；SVDQ / native FP8/FP4 / MXFP4 / INT8/INT4 未验证；`enable_cache` 在 CLI 中先于量化 |
 | Layerwise offload（含各 offload 变体） | ⚠️ partial | generic `layerwise` × v2 × {eager, +compile} × {async, sync} 已真机（2026-12-16，FLUX，见 §2）；其余 offload 变体未验证 |
-| 更多模型 E2E | ⚠️ partial | 仅 stock FLUX / Qwen-Image-2.1 有真机 v2 E2E；18 个 v1 functor 族已有注册 normalized-v2 surface 并有 CPU tiny 验收（2026-12-16）；`tools/v2_adapter_audit.py` 当前 81 前缀 / 16 个源码显式 contract / 17 个按 target 自动挂载 surface / 无 recipe 的普通 adapter 保持 default contract 待真机盘点 |
+| 更多模型 E2E | ⚠️ partial | 仅 stock FLUX / Qwen-Image-2.1 有真机 v2 E2E；18 个 v1 functor 族已有注册 normalized-v2 surface 并有 CPU tiny 验收（2026-12-16），其真机 E2E 后续按 `cache-dit-model-integration/references/model_download.md` 的 ModelScope 流程补权重；其他 default-contract 模型以 CPU tiny 模拟/契约审计为主，不追求全量真机 E2E；`tools/v2_adapter_audit.py` 当前 81 前缀 / 16 个源码显式 contract / 17 个按 target 自动挂载 surface / 无 recipe 的普通 adapter 保持 default contract 待 CPU 盘点 |
 | 已知 v2 边界与限制 | ⛔ / ⚠️ | SoftCache 不在 cache v2 支持范围（后续不再讨论该方向）；SeaCache probe × v2 尚无专项验证；fused Qwen-Image 2.1 当前拒绝（`models/` fused pipeline 与 diffusers 重复组网，另行讨论 pass 范式，超出 cache v2 范围）；v1→v2 不可复用已 v1 lowering/normalized 模型，需重建；量化/offload/并行仅验证子集（见下表）；`UnifiedBlocks`/`mock_transformer`/`collect_unified_blocks` 覆写属 v1 兼容路径，v2 不需要且不要随意改写；`fullgraph=True`/CUDA Graph 在 v1 下也难支持，未来均不考虑；`reject_parallel` 已从 `V2Contract` 与全部 adapter 移除（2026-12-16）；18 族已迁移 normalized-v2 surface，HiDream/BriaFibo/WanVACE 常规路径可命中，仅 ControlNet samples、KV `extract`/`write`、control/auxiliary/geometry 等特殊 pass 强制全算；异构 per-block tensor shape 可能触发 Dynamo 重编译上限退回 eager |
 
 ### 1.1 并行契约现状（实现前必须先查这里）
@@ -105,7 +110,7 @@
 
 ## 2. 覆盖矩阵总表
 
-优先级：**P1 = 先补齐支撑 v2 主流可用性 / v2.0.0 默认切换前必做；P2 = 扩展组合与长尾；P0 = 已完成的基线**。v1 仍是默认，短期不切默认（至少等到 v2.0.0），因此剩余覆盖工作主要是测试验证与矩阵收口，而不是为立即切换默认值抢工。
+优先级：**P1 = 先补齐支撑 v2 主流可用性 / v2.0.0 默认切换前必做；P2 = 扩展组合与长尾；P0 = 已完成的基线**。v1 仍是默认，短期不切默认（至少等到 v2.0.0），因此剩余覆盖工作主要是测试验证与矩阵收口，而不是为立即切换默认值抢工。后续测试重心：**并行组合、量化、`AutoBlockAdapter` × Cache V2、生命周期/错误路径、集成入口**；18 个 normalized-v2 家族补真机 E2E 时按 `cache-dit-model-integration` skill 的 `references/model_download.md` 走 ModelScope 下载；其他模型家族/default-contract adapter 只做 CPU tiny 模拟/契约守门，不追求全量真机 E2E。
 
 | Lane | L0 CPU / tiny | L1 单卡真机 E2E | L2 多卡 / 组合真机 | 当前缺口 | 优先级 |
 |---|---|---|---|---|---|
@@ -278,15 +283,13 @@ Qwen21 normalized surface 允许 `{"cp_ulysses","tp"}` 且只有 `cp_ulysses` �
 **已做基线（✅）**：stock `flux`（FLUX.1-dev，FLUX double+single 双栈，57 block）与 stock `qwen_image_21`
 （Qwen-Image-2.1，stock 非 fused）单卡 v2 eager + compile E2E；CPU tiny 测试覆盖 18 个 functor 族。
 
-**Wave 1（P1：默认 clean-loop / 高使用率模型，补真机 v2 eager + compile E2E）**
+**Wave 1（P1：默认 clean-loop / 高使用率模型，补 CPU tiny 模拟与 contract 守门）**
 先审计 adapter 是否 clean loop（无 per-layer 状态/额外流/control 注入）：SD3 / PixArt / Sana（非 WM 变体）/
 Lumina / CogVideoX / Mochi / AuraFlow / EasyAnimate / CogView / Allegro / Helios / Krea-2 / Joy-Image /
 Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supported_pipelines` 注册为准）。
-- 每个模型至少：默认尺寸/默认步数单卡 `mode=v2` eager（+ 可选 compile 作为二档）；`cached_steps>0`、
-  `compute<dispatch`、`forced_compute_passes==0`；与 stock 无 cache 输出 PSNR/SSIM；记录实际生效的
-  context config 与 `Optimization` 标签。
-- 若默认 contract 与实际 loop 不符（报错或输出错），补显式 `V2Contract`（或说明只能 v1），并加 CPU tiny
-  回归用例。
+- 这些模型数量多且多数不是当前热点，**默认只补 CPU tiny 模拟/contract 守门测试，不要求逐个下载权重做真机 E2E**；仅当前热点/重点模型按需另补真机臂。
+- 每个模型至少补一个 CPU tiny 模拟测试：默认 contract 与 loop 的 I/O/stream 契约、`mc=0` 逐比特、命中档统计（`cached_steps>0`、`compute<dispatch`）、forced/auxiliary 语义；防止未来 upstream block 改动造成静默错图。
+- 若默认 contract 与实际 loop 不符（报错或输出错），补显式 `V2Contract`（或说明只能 v1），并加 CPU tiny 回归用例。
 
 **Wave 2（P1/P2：已有显式 contract 的特殊模型，真机权重验证 + 组合）**
 - Flux / Chroma ControlNet（control samples 强制全算；无 samples 时可缓存）；
@@ -301,12 +304,16 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
   KV 类模型验证 per-layer KV 写入完整、pass 边界 refresh；多 stack/多 denoiser 各 context 独立。
 - **迁移决定（2026-12-16 已落地）**：HiDream、Bria-Fibo、WanVACE 已通过 registered normalized-v2
   surfaces（`hidream.v2` / `bria_fibo.v2` / `wan_vace.v2`）canonicalize，常规路径不再 forced-only 零命中；
-  旧 v1 lowering 路径保留兼容。无真实权重下以 CPU tiny surface/lifecycle/命中测试验收，后续真机 E2E 复核。
+  旧 v1 lowering 路径保留兼容。无真实权重下以 CPU tiny surface/lifecycle/命中测试验收；真机 E2E 需按
+  `cache-dit-model-integration` skill `references/model_download.md` 的 ModelScope 优先流程先下载缺失权重
+  （`modelscope-hub download --model <repo> --local_dir <dir>`，ModelScope 无镜像时再走 hf-mirror fallback），
+  不在运行时联网下载、不因缺权重把未测项静默标为已覆盖。
 
 **Wave 3（P2：长尾 / 多模态 / 特殊架构）**
 - 视频/音频/长视频变体、MoE/多专家、modular pipeline、fused/pipeline 覆盖（例如 MiniMax-H3 系列、
   MOVA、MAGI-2、NucleusMoE、LongCat 系列、Ming-Image、MOSS-Image、Kandinsky 6.0、Ideogram 4、
   Stable Audio 3、SANA-Video 系列等，按仓库实际注册表逐一盘点）。
+- 这些长尾模型**以 CPU tiny 模拟/contract 审计为主**，不逐个下载权重做真机 E2E；仅当前热点/重点模型按需补真机臂。
 - 对每个模型补一条“v2 支持结论”（支持 / 需 Normalize Pass / 仅 v1 / 拒绝原因），并检查
   `v2_unsupported_reason`、`force_compute_all`、KV mode、geometry inputs、
   output template、readonly streams 等声明是否完整。
