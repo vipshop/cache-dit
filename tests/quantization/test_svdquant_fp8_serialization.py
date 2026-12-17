@@ -67,6 +67,22 @@ def test_fp8_state_dict_safetensors_roundtrip(tmp_path: Path, rank: int) -> None
     assert torch.equal(value, restored.state_dict()[key]), key
 
 
+def test_fp8_identity_checkpoint_restores_dispatch_metadata(tmp_path: Path) -> None:
+  model = nn.Sequential(nn.Linear(64, 64, dtype=torch.bfloat16),
+                        nn.Linear(64, 64, dtype=torch.bfloat16))
+  fresh_model = copy.deepcopy(model)
+  config = QuantizeConfig(quant_type="svdq_fp8_r32_dq",
+                          serialize_to=str(tmp_path / "identity"),
+                          svdq_kwargs={
+                            "smooth_strategy": "identity",
+                            "quantize_device": "cpu"
+                          })
+  quantized = cache_dit.quantize(model, config)
+  assert all(layer._identity_smooth for layer in quantized)
+  loaded = cache_dit.load(fresh_model, str(tmp_path / "identity"))
+  assert all(layer._identity_smooth for layer in loaded)
+
+
 def test_fp8_cpu_public_api_checkpoint_roundtrip(tmp_path: Path) -> None:
   model = nn.Sequential(nn.Linear(130, 192, bias=False, dtype=torch.bfloat16),
                         nn.Linear(192, 130, dtype=torch.bfloat16))

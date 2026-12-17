@@ -1851,10 +1851,21 @@ def load_svdq(
         torch_dtype=torch_dtype,
         device=load_device,
       )
+    if precision == "fp8":
+      quantized_module.load_state_dict(local_layer_state_dict, strict=True)
+      identity = svdq_kwargs.get("smooth_strategy") == "identity"
+      if identity:
+        smooth = quantized_module.smooth_factor[:quantized_module.in_features]
+        if not torch.equal(smooth, torch.ones_like(smooth)):
+          logger.warning("SVDQ-FP8 checkpoint metadata claims identity smoothing, but a loaded "
+                         "layer has non-unit smooth factors; disabling the identity fast path.")
+          identity = False
+      quantized_module._identity_smooth = identity
+    else:
+      quantized_module.load_state_dict(local_layer_state_dict, strict=True)
     if outer_bias is not None:
       target_module.bias = nn.Parameter(outer_bias.to(device=load_device, dtype=torch_dtype),
                                         requires_grad=False)
-    quantized_module.load_state_dict(local_layer_state_dict, strict=True)
 
     if is_tp_layer:
       target_module.replace_local_linear(quantized_module)
@@ -1869,7 +1880,10 @@ def load_svdq(
 
   if svdq_kwargs.get("fused_mlp", False):
     from .passes import apply_passes
+    if module.training:
+      module.eval()
     apply_passes(module)
+    module.train(was_training)
 
   _attach_quantization_metadata(
     module,

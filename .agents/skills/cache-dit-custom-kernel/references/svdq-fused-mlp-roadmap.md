@@ -39,7 +39,7 @@
 
 | Pattern | 结构要点 | 代表模型 | 当前状态 |
 |---|---|---|---|
-| A. 标准 `FeedForward + tanh GELU` | `net=[GELU(proj), Dropout, Linear]`，bias 默认 True，常见 mult=4 | FLUX.1、SD3/3.5、PixArt、Qwen-Image、GLM、Wan、HunyuanVideo、CogVideoX、LTX、Mochi 等 | ✅ `fused_gelu_mlp`；exact GELU 有误融风险 |
+| A. 标准 `FeedForward + tanh GELU` | `net=[GELU(proj), Dropout, Linear]`，bias 默认 True，常见 mult=4 | FLUX.1、SD3/3.5、PixArt、Qwen-Image 1.x、GLM、Wan、HunyuanVideo、CogVideoX、LTX、Mochi 等 | ✅ `fused_gelu_mlp`；exact GELU 有误融风险 |
 | B. 单流 concat GELU | `proj_mlp -> GELU -> cat(attn, mlp) -> proj_out` | FLUX.1 single block、Chroma | ⚠️ 只有 `fused_gelu_proj`，fc2 输入含 attn 半边，不能全融 |
 | C. 独立 gate SwiGLU（diffusers 命名） | `out(silu(gate_layer(x)) * proj(x))` | Qwen-Image-2.1 等 | ✅ 只认 `proj/gate_layer/out + nn.SiLU` |
 | D. half-split SwiGLU（diffusers 标准类） | 单 Linear 出 `2H`，按列 chunk 后 value/silu(gate) | Mochi、MiniMax-H3、StableAudio(v1) | ✅ `fused_swiglu_mlp(gate=None)`，列序需与 kernel 一致 |

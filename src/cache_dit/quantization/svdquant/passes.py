@@ -28,6 +28,7 @@ Usage::
 
 from __future__ import annotations
 
+import inspect
 import sys
 import types
 from typing import Any
@@ -57,6 +58,7 @@ _FUSED_N_ALIGNMENT_NATIVE = 128
 _FUSED_N_ALIGNMENT_CUTE = 256
 _FUSED_K_ALIGNMENT = 128
 _PASS_MARKER = "_svdq_fused_mlp_pass"
+_W8A8_PATCH_MARKER = "_svdq_fused_w8a8_patch"
 _TARGET_GROUPS = {
   "fused_gelu_mlp": "gelu_mlp",
   "fused_gelu_proj": "gelu_proj",
@@ -72,11 +74,23 @@ def _is_svdq_w4a4_or_tp(layer: object) -> bool:
                                                and isinstance(layer.linear, SVDQW4A4Linear))
 
 
+def _is_svdq_w8a8(layer: object) -> bool:
+  from .wNa8 import SVDQW8A8Linear
+
+  return isinstance(layer, SVDQW8A8Linear) or (_is_tp_linear(layer)
+                                               and isinstance(layer.linear, SVDQW8A8Linear))
+
+
+def _is_svdq_mlp_layer(layer: object) -> bool:
+  return _is_svdq_w4a4_or_tp(layer) or _is_svdq_w8a8(layer)
+
+
 def _is_svdq_tp_sharded(layer: object) -> bool:
   if _is_tp_linear(layer):
     return True
   dtensor = sys.modules.get("cache_dit.quantization.svdquant.dtensor")
-  return dtensor is not None and isinstance(layer, dtensor.SVDQW4A4ShardLinear)
+  return dtensor is not None and isinstance(
+    layer, (dtensor.SVDQW4A4ShardLinear, dtensor.SVDQW8A8ShardLinear))
 
 
 def _is_gelu_module(module: nn.Module) -> bool:
@@ -106,11 +120,21 @@ def _inference_guard(parent: nn.Module) -> str | None:
   return None
 
 
+def _padded_dims(layer: nn.Module) -> tuple[int, int]:
+  """Return ``(in_padded, out_padded)`` for SVDQ W4A4 or W8A8 layers."""
+  in_padded = int(
+    getattr(layer, "quantized_in_features", getattr(layer, "_padded_in_features",
+                                                    layer.in_features)))
+  out_padded = int(
+    getattr(layer, "quantized_out_features",
+            getattr(layer, "_padded_out_features", layer.out_features)))
+  return in_padded, out_padded
+
+
 def _fused_gelu_geometry(fc1: nn.Module, fc2: nn.Module | None = None) -> str | None:
   """Validate static fused-GELU widths before patching a block."""
 
-  out_padded = int(getattr(fc1, "_padded_out_features", fc1.out_features))
-  in_padded = int(getattr(fc1, "_padded_in_features", fc1.in_features))
+  in_padded, out_padded = _padded_dims(fc1)
   # SVDQW4A4Linear constructs padded K via ceil(128); keep the defensive check
   # explicit because fused kernels assume that invariant.
   if in_padded % _FUSED_K_ALIGNMENT != 0:
@@ -119,9 +143,13 @@ def _fused_gelu_geometry(fc1: nn.Module, fc2: nn.Module | None = None) -> str | 
   if out_padded % n_alignment != 0:
     return f"fused N={out_padded} is not divisible by {n_alignment}"
   if fc2 is not None:
-    next_in = int(getattr(fc2, "_padded_in_features", fc2.in_features))
+    next_in, _ = _padded_dims(fc2)
     if next_in != out_padded:
       return f"fc1 padded N={out_padded} does not match fc2 padded K={next_in}"
+    if _is_svdq_w8a8(fc1) or _is_svdq_w8a8(fc2):
+      if int(fc1.out_features) != int(fc2.in_features):
+        return (f"fc1 out_features={fc1.out_features} does not match "
+                f"fc2 in_features={fc2.in_features}")
   return None
 
 
@@ -129,6 +157,28 @@ def _fused_swiglu_geometry(up: nn.Module, gate: nn.Module | None, down: nn.Modul
   """Validate the logical producer width required by a fused gated chain."""
 
   hidden = int(down.in_features)
+  if _is_svdq_w8a8(up) or (gate is not None and _is_svdq_w8a8(gate)) or _is_svdq_w8a8(down):
+    up_in_p, up_out_p = _padded_dims(up)
+    down_in_p, _ = _padded_dims(down)
+    if down_in_p != up_out_p:
+      return f"down padded K={down_in_p} does not match up padded N={up_out_p}"
+    if up_out_p % 128 != 0 or up_in_p % 128 != 0:
+      return f"fused gated widths ({up_in_p},{up_out_p}) are not multiples of 128"
+    if gate is not None:
+      gate_in_p, gate_out_p = _padded_dims(gate)
+      if gate_in_p != up_in_p:
+        return f"gate padded K={gate_in_p} does not match up padded K={up_in_p}"
+      if gate_out_p != up_out_p:
+        return f"gate padded N={gate_out_p} does not match up padded N={up_out_p}"
+      if int(gate.in_features) != int(up.in_features):
+        return f"gate K={gate.in_features} does not match up K={up.in_features}"
+      if int(gate.out_features) != hidden:
+        return f"gate N={gate.out_features} does not match down K={hidden}"
+    expected = hidden if gate is not None else 2 * hidden
+    if int(up.out_features) != expected:
+      return f"up N={up.out_features} does not match gated hidden requirement {expected}"
+    return None
+
   # The CuTe producer packs logical K and requires K%64; the native pack
   # requires a BLOCK_N-aligned logical width.
   runtime = str(getattr(down, "runtime_kernel", "native")).lower()
@@ -208,15 +258,18 @@ def _is_standalone_mlp(parent: nn.Module,
 def _select_named_gated(parent: nn.Module):
   """Select a supported gated MLP by conventional attribute aliases."""
 
-  from .linear import SVDQW4A4Linear
-
   activation_name, activation = _activation_spec(parent)
   for up_name, gate_name, down_name in _GATED_ALIAS_GROUPS:
     up = getattr(parent, up_name, None)
     gate = getattr(parent, gate_name, None)
     down = getattr(parent, down_name, None)
-    if not all(_is_svdq_w4a4_or_tp(layer) for layer in (up, gate, down)):
+    if not all(_is_svdq_mlp_layer(layer) for layer in (up, gate, down)):
       continue
+    formats = {_is_svdq_w8a8(layer) for layer in (up, gate, down)}
+    if len(formats) > 1:
+      return None, "mixed_quant_format"
+    if formats == {True} and (up_name, gate_name, down_name) != ("proj", "gate_layer", "out"):
+      return None, "unsupported_w8a8_layout"
     if activation is not None and not _is_silu_activation(activation):
       return None, f"non_silu_activation:{activation_name}"
     if not _is_standalone_mlp(parent, (up, gate, down), activation):
@@ -228,7 +281,7 @@ def _select_named_gated(parent: nn.Module):
 
   # Three same-shape projections with unknown names cannot establish which one
   # is value and which one is gate. Do not guess; report them as unsupported.
-  layers = [child for child in parent.children() if isinstance(child, SVDQW4A4Linear)]
+  layers = [child for child in parent.children() if _is_svdq_mlp_layer(child)]
   if len(layers) == 3 and _is_standalone_mlp(parent, tuple(layers), activation):
     return None, "unsupported_gated_names"
   return None, None
@@ -243,7 +296,7 @@ def _detect_sequential_gelu(parent: nn.Sequential):
   fc1 = children[0]
   act = children[1]
   fc2 = children[-1]
-  if not _is_svdq_w4a4_or_tp(fc1) or not _is_svdq_w4a4_or_tp(fc2):
+  if not _is_svdq_mlp_layer(fc1) or not _is_svdq_mlp_layer(fc2):
     return None
   if not _is_gelu_module(act):
     return None
@@ -266,7 +319,7 @@ def _detect_attribute_gelu(parent: nn.Module):
   for fc1_name, fc2_name in _GELU_CHAIN_ALIASES:
     fc1 = getattr(parent, fc1_name, None)
     fc2 = getattr(parent, fc2_name, None)
-    if not _is_svdq_w4a4_or_tp(fc1) or not _is_svdq_w4a4_or_tp(fc2):
+    if not _is_svdq_mlp_layer(fc1) or not _is_svdq_mlp_layer(fc2):
       continue
     activation_name, activation = _activation_spec(parent)
     if not _is_gelu_module(activation):
@@ -292,6 +345,8 @@ def _gelu_chain_reason(parent: nn.Module, fc1: nn.Module, fc2: nn.Module,
   # TODO(tp-sp): support TP-sharded SVDQ layers in fused GELU MLP pass.
   if _is_svdq_tp_sharded(fc1) or _is_svdq_tp_sharded(fc2):
     return "tp_sharded"
+  if _is_svdq_w8a8(fc1) != _is_svdq_w8a8(fc2):
+    return "mixed_quant_format"
   guard = _inference_guard(parent)
   if guard is not None:
     return guard
@@ -574,6 +629,14 @@ class FusedGeluMlpPass(BasePass):
 
   def detect(self, module: nn.Module) -> list[dict[str, Any]]:
     targets: list[dict[str, Any]] = []
+    flux_blocks: dict[int, tuple[nn.Module, str]] = {}
+    for block_name, block in module.named_modules():
+      if block.__class__.__name__ != "FluxTransformerBlock":
+        continue
+      for attr in ("ff", "ff_context"):
+        mlp = getattr(block, attr, None)
+        if mlp is not None:
+          flux_blocks[id(mlp)] = (block, block_name)
     for parent_name, parent in module.named_modules():
       if hasattr(parent, _PASS_MARKER):
         continue
@@ -588,8 +651,8 @@ class FusedGeluMlpPass(BasePass):
         act_mod = net[0]
         fc1 = getattr(act_mod, "proj", None)
         fc2 = net[2]
-        if (not _is_gelu_module(act_mod) or not _is_svdq_w4a4_or_tp(fc1)
-            or not _is_svdq_w4a4_or_tp(fc2)):
+        if (not _is_gelu_module(act_mod) or not _is_svdq_mlp_layer(fc1)
+            or not _is_svdq_mlp_layer(fc2)):
           continue
         target = {
           "parent": parent,
@@ -618,10 +681,31 @@ class FusedGeluMlpPass(BasePass):
       target["parent_name"] = parent_name
       targets.append(target)
 
+    # A FLUX double-stream block forward fuses both MLP branches at once, so only bind the block
+    # patch when both ``ff`` and ``ff_context`` passed every per-MLP guard.
+    flux_targets: dict[int, list[dict[str, Any]]] = {}
+    for target in targets:
+      block_info = flux_blocks.get(id(target["parent"]))
+      if block_info is not None:
+        flux_targets.setdefault(id(block_info[0]), []).append(target)
+    for group in flux_targets.values():
+      if len(group) != 2 or not all(_is_svdq_w8a8(t["fc1"]) for t in group):
+        continue
+      block, block_name = flux_blocks[id(group[0]["parent"])]
+      if (block.training or hasattr(block, _PASS_MARKER) or not all(
+          hasattr(block, attr) for attr in ("norm1", "norm1_context", "attn", "norm2",
+                                            "norm2_context", "ff", "ff_context"))):
+        continue
+      for target in group:
+        target["flux_block"] = block
+        target["flux_block_name"] = block_name
+
     return targets
 
   def apply(self, module: nn.Module, targets: list[dict[str, Any]]) -> None:
     from .fused import fused_gelu_mlp
+    from .fused_w8a8 import fused_w8a8_flux_block_forward
+    from .fused_w8a8 import fused_w8a8_gelu_mlp_forward
 
     for target in targets:
       parent = target["parent"]
@@ -632,13 +716,23 @@ class FusedGeluMlpPass(BasePass):
 
       parent._svdq_fused_mlp_original_forward = parent.forward
       parent._svdq_fused_mlp_pass = self.name
+      if _is_svdq_w8a8(fc1):
+        parent._svdq_fused_w8a8_patch = True
+        parent.forward = types.MethodType(fused_w8a8_gelu_mlp_forward, parent)
+        block = target.get("flux_block")
+        if block is not None and not hasattr(block, _PASS_MARKER):
+          block._svdq_fused_mlp_original_forward = block.forward
+          block._svdq_fused_mlp_pass = self.name
+          block._svdq_fused_w8a8_patch = True
+          block.forward = types.MethodType(fused_w8a8_flux_block_forward, block)
+      else:
 
-      def _patched_forward(self, hidden_states, *args, _fc1=fc1, _fc2=fc2, **kwargs):
-        if args or kwargs:
-          return self._svdq_fused_mlp_original_forward(hidden_states, *args, **kwargs)
-        return fused_gelu_mlp(hidden_states, _fc1, _fc2)
+        def _patched_forward(self, hidden_states, *args, _fc1=fc1, _fc2=fc2, **kwargs):
+          if args or kwargs:
+            return self._svdq_fused_mlp_original_forward(hidden_states, *args, **kwargs)
+          return fused_gelu_mlp(hidden_states, _fc1, _fc2)
 
-      parent.forward = types.MethodType(_patched_forward, parent)
+        parent.forward = types.MethodType(_patched_forward, parent)
 
       logger.debug(
         "Fused GELU MLP patched: %s (fc1=%s, fc2=%s)",
@@ -763,19 +857,17 @@ class FusedGeluProjPass(BasePass):
   name = "fused_gelu_proj"
 
   def detect(self, module: nn.Module) -> list[dict[str, Any]]:
-    from .linear import SVDQW4A4Linear
-
     targets: list[dict[str, Any]] = []
     for parent_name, parent in module.named_modules():
       if parent.__class__.__name__ == "FeedForward" or hasattr(parent, _PASS_MARKER):
         continue
 
       gelu_modules: list[nn.Module] = []
-      svdq_layers: list[tuple[str, SVDQW4A4Linear]] = []
+      svdq_layers: list[tuple[str, nn.Module]] = []
       for child_name, child in parent.named_children():
         if isinstance(child, nn.GELU):
           gelu_modules.append(child)
-        if _is_svdq_w4a4_or_tp(child):
+        if _is_svdq_mlp_layer(child):
           svdq_layers.append((child_name, child))
 
       if len(gelu_modules) != 1 or len(svdq_layers) < 2:
@@ -804,6 +896,8 @@ class FusedGeluProjPass(BasePass):
       for _name_a, layer_a in svdq_layers:
         for _name_b, layer_b in svdq_layers:
           if layer_a is layer_b:
+            continue
+          if _is_svdq_w8a8(layer_a) != _is_svdq_w8a8(layer_b):
             continue
           if (layer_a.out_features > layer_a.in_features
               and layer_b.in_features > layer_b.out_features
@@ -849,13 +943,41 @@ class FusedGeluProjPass(BasePass):
 
   def apply(self, module: nn.Module, targets: list[dict[str, Any]]) -> None:
     from .fused import fused_gelu_proj
+    from .fused_w8a8 import fused_w8a8_flux_single_block_forward
+    from .fused_w8a8 import fused_w8a8_gelu_proj_forward
+    from .fused_w8a8 import fused_w8a8_identity_forward
 
     for target in targets:
       parent = target["parent"]
       fc1 = target["fc1"]
+      fc2 = target["fc2"]
       gelu_mod = target["gelu"]
       approximate = target["approximate"]
       if hasattr(parent, _PASS_MARKER) or hasattr(fc1, _PASS_MARKER):
+        continue
+
+      if _is_svdq_w8a8(fc1):
+        parent._svdq_fused_mlp_pass = self.name
+        parent._svdq_fused_w8a8_patch = True
+        if (parent.__class__.__name__ == "FluxSingleTransformerBlock"
+            and getattr(parent, "proj_mlp", None) is fc1
+            and getattr(parent, "proj_out", None) is fc2
+            and getattr(parent, "act_mlp", None) is gelu_mod):
+          parent._svdq_fused_mlp_original_forward = parent.forward
+          parent.forward = types.MethodType(fused_w8a8_flux_single_block_forward, parent)
+        else:
+          fc1._svdq_fused_mlp_original_forward = fc1.forward
+          gelu_mod._svdq_fused_mlp_original_forward = gelu_mod.forward
+          fc1._svdq_fused_w8a8_patch = True
+          gelu_mod._svdq_fused_w8a8_patch = True
+          fc1.forward = types.MethodType(fused_w8a8_gelu_proj_forward, fc1)
+          gelu_mod.forward = types.MethodType(fused_w8a8_identity_forward, gelu_mod)
+        logger.debug(
+          "Fused W8A8 GELU proj patched: %s (fc1=%s, gelu=%s)",
+          target["parent_name"],
+          fc1.__class__.__name__,
+          gelu_mod.__class__.__name__,
+        )
         continue
 
       parent._svdq_fused_mlp_pass = self.name
@@ -915,6 +1037,13 @@ class FusedSwiGluMlpPass(BasePass):
 
   def detect(self, module: nn.Module) -> list[dict[str, Any]]:
     targets: list[dict[str, Any]] = []
+    qwen_blocks: dict[int, tuple[nn.Module, str]] = {}
+    for block_name, block in module.named_modules():
+      if block.__class__.__name__ != "QwenImage21TransformerBlock":
+        continue
+      img_mlp = getattr(block, "img_mlp", None)
+      if img_mlp is not None:
+        qwen_blocks[id(img_mlp)] = (block, block_name)
     for parent_name, parent in module.named_modules():
       if hasattr(parent, _PASS_MARKER):
         continue
@@ -931,6 +1060,10 @@ class FusedSwiGluMlpPass(BasePass):
       if target is None:
         continue
       up, gate, down = target
+      is_w8a8 = _is_svdq_w8a8(up)
+      if is_w8a8 and not _is_svdq_w8a8(down):
+        self._skip("fused_swiglu_mlp:mixed_quant_format")
+        continue
 
       guard = _inference_guard(parent)
       if guard is not None:
@@ -951,14 +1084,24 @@ class FusedSwiGluMlpPass(BasePass):
         logger.debug("Gated MLP %s is not fused: %s.", parent_name, geometry)
         continue
 
-      targets.append({
+      descriptor = {
         "parent": parent,
         "up": up,
         "gate": gate,
         "down": down,
         "parent_name": parent_name,
         "gate_first": gate_first,
-      })
+      }
+      if is_w8a8:
+        block_info = qwen_blocks.get(id(parent))
+        if block_info is not None:
+          block, block_name = block_info
+          if (not block.training and not hasattr(block, _PASS_MARKER)
+              and getattr(block, "img_mlp", None) is parent and hasattr(block, "img_norm1")
+              and hasattr(block, "img_norm2") and hasattr(block, "attn")):
+            descriptor["block"] = block
+            descriptor["block_name"] = block_name
+      targets.append(descriptor)
     return targets
 
   @staticmethod
@@ -1004,6 +1147,9 @@ class FusedSwiGluMlpPass(BasePass):
 
   def apply(self, module: nn.Module, targets: list[dict[str, Any]]) -> None:
     from .fused import fused_swiglu_mlp
+    from .fused_w8a8 import fused_w8a8_qwen_block_forward
+    from .fused_w8a8 import fused_w8a8_swiglu_mlp_forward
+    from .fused_w8a8 import prepare_merged_weights
 
     for target in targets:
       parent = target["parent"]
@@ -1017,6 +1163,34 @@ class FusedSwiGluMlpPass(BasePass):
 
       parent._svdq_fused_mlp_original_forward = parent.forward
       parent._svdq_fused_mlp_pass = self.name
+      if _is_svdq_w8a8(up):
+        parent._svdq_fused_w8a8_patch = True
+        parent.forward = types.MethodType(fused_w8a8_swiglu_mlp_forward, parent)
+        prepare_merged_weights(parent)
+        block = target.get("block")
+        if block is not None:
+          from ...models.pipelines.qwen_image21 import fused_ops
+
+          fused_ops.activate_fused_ops()
+        if block is not None and not hasattr(block, _PASS_MARKER):
+          original_block_forward = block.forward
+          block._svdq_fused_mlp_block_original_forward = original_block_forward
+          block._svdq_fused_mlp_pass = self.name
+          block._svdq_fused_w8a8_patch = True
+          params = inspect.signature(original_block_forward).parameters
+          block._svdq_qwen_block_accepts_kv_kwargs = ("kv_caches" in params or "cp_meta" in params
+                                                      or any(p.kind == inspect.Parameter.VAR_KEYWORD
+                                                             for p in params.values()))
+          block.forward = types.MethodType(fused_w8a8_qwen_block_forward, block)
+        logger.debug(
+          "Fused W8A8 gated MLP patched: %s (up=%s, gate=%s, down=%s, block=%s)",
+          target["parent_name"],
+          up.__class__.__name__,
+          None if gate is None else gate.__class__.__name__,
+          down.__class__.__name__,
+          target.get("block_name"),
+        )
+        continue
 
       def _patched_forward(self,
                            hidden_states,

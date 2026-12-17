@@ -900,6 +900,10 @@ def svdq_gemm_w8a8(act: torch.Tensor,
     raise ValueError("svdq_gemm_w8a8 expects 2D activation and weight tensors.")
   if not act.is_contiguous() or not wgt.is_contiguous():
     raise ValueError("svdq_gemm_w8a8 expects contiguous activation and weight tensors.")
+  tensors = [act, wgt, ascales, wscales]
+  tensors.extend(t for t in (lora_act_in, lora_up, bias) if t is not None)
+  if any(not tensor.is_cuda or tensor.device != act.device for tensor in tensors):
+    raise ValueError("svdq_gemm_w8a8 expects all tensors on the same CUDA device.")
   m, k = act.shape
   n = wgt.shape[0]
   if wgt.shape[1] != k:
@@ -933,9 +937,750 @@ def svdq_gemm_w8a8(act: torch.Tensor,
                                                      bias=bias)
 
 
-def _call_svdq_quantize_w8a8(input: torch.Tensor, output: torch.Tensor, ascales: torch.Tensor,
-                             lora_down: torch.Tensor | None, lora_act: torch.Tensor | None,
-                             smooth: torch.Tensor) -> None:
+def _validate_w8a8_gemm_operands(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
+                                 wscales: torch.Tensor, lora_act_in: torch.Tensor | None,
+                                 lora_up: torch.Tensor | None, bias: torch.Tensor | None,
+                                 tag: str) -> tuple[int, int, int, int]:
+  """Shared validation for the fused W8A8 GEMM entry points."""
+  if act.dtype != torch.float8_e4m3fn or wgt.dtype != torch.float8_e4m3fn:
+    raise ValueError(f"{tag} expects float8_e4m3fn activation and weight codes.")
+  if act.dim() != 2 or wgt.dim() != 2:
+    raise ValueError(f"{tag} expects 2D activation and weight tensors.")
+  if not act.is_contiguous() or not wgt.is_contiguous():
+    raise ValueError(f"{tag} expects contiguous activation and weight tensors.")
+  tensors = [act, wgt, ascales, wscales]
+  tensors.extend(t for t in (lora_act_in, lora_up, bias) if t is not None)
+  if any(not tensor.is_cuda or tensor.device != act.device for tensor in tensors):
+    raise ValueError(f"{tag} expects all tensors on the same CUDA device.")
+  m, k = act.shape
+  n = wgt.shape[0]
+  if wgt.shape[1] != k:
+    raise ValueError(f"{tag} inner dimensions do not match.")
+  if m % 128 != 0 or n % 128 != 0 or k % 128 != 0:
+    raise ValueError(f"{tag} requires M/N/K multiples of 128, got {(m, n, k)}.")
+  if ascales.dtype != torch.float32 or wscales.dtype != torch.float32:
+    raise ValueError(f"{tag} expects FP32 scales.")
+  if ascales.numel() != m or wscales.numel() != n:
+    raise ValueError(f"{tag} scale shapes do not match the operands.")
+  if (lora_act_in is None) != (lora_up is None):
+    raise ValueError(f"{tag} requires both LoRA tensors or neither.")
+  rank = 0
+  if lora_up is not None:
+    rank = lora_up.shape[1]
+    if rank not in _SUPPORTED_W8A8_RANKS or rank == 0:
+      raise ValueError(f"{tag} supports rank 32/64/128, got {rank}.")
+    if lora_act_in.dtype != torch.bfloat16 or lora_up.dtype != torch.bfloat16:
+      raise ValueError(f"{tag} expects BF16 LoRA tensors.")
+    if tuple(lora_act_in.shape) != (m, rank) or tuple(lora_up.shape) != (n, rank):
+      raise ValueError(f"{tag} LoRA shapes do not match the operands.")
+    if not lora_act_in.is_contiguous() or not lora_up.is_contiguous():
+      raise ValueError(f"{tag} expects contiguous LoRA tensors.")
+  if bias is not None and (bias.dtype != torch.bfloat16 or bias.numel() != n):
+    raise ValueError(f"{tag} expects a BF16 bias of length N.")
+  return m, n, k, rank
+
+
+def _call_svdq_gemm_w8a8_act(act: torch.Tensor, wgt: torch.Tensor, out: torch.Tensor,
+                             ascales: torch.Tensor, wscales: torch.Tensor,
+                             lora_act_in: torch.Tensor | None, lora_up: torch.Tensor | None,
+                             bias: torch.Tensor | None, mode: int, side: torch.Tensor | None,
+                             partial_amax: torch.Tensor, m_in: int) -> None:
+  ops = _get_required_ops_module()
+  ops.svdq_gemm_w8a8_act(act=act,
+                         wgt=wgt,
+                         out=out,
+                         ascales=ascales,
+                         wscales=wscales,
+                         lora_act_in=lora_act_in,
+                         lora_up=lora_up,
+                         bias=bias,
+                         mode=mode,
+                         side=side,
+                         partial_amax=partial_amax,
+                         m_in=m_in)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_gemm_w8a8_act",
+  "(Tensor act, Tensor wgt, Tensor ascales, Tensor wscales, Tensor? lora_act_in, Tensor? lora_up, "
+  "Tensor? bias, int mode, Tensor? side, int m_in) -> (Tensor, Tensor)",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_gemm_w8a8_act", "CUDA")
+def _svdq_gemm_w8a8_act(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
+                        wscales: torch.Tensor, lora_act_in: torch.Tensor | None,
+                        lora_up: torch.Tensor | None, bias: torch.Tensor | None, mode: int,
+                        side: torch.Tensor | None, m_in: int) -> tuple[torch.Tensor, torch.Tensor]:
+  m, _ = act.shape
+  n = wgt.shape[0]
+  out = torch.empty((m, n), dtype=torch.bfloat16, device=act.device)
+  partial = torch.empty((2 * n // 128, m), dtype=torch.float32, device=act.device)
+  _call_svdq_gemm_w8a8_act(act, wgt, out, ascales, wscales, lora_act_in, lora_up, bias, mode, side,
+                           partial, m_in)
+  return out, partial
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_gemm_w8a8_act")
+def _fake_svdq_gemm_w8a8_act(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
+                             wscales: torch.Tensor, lora_act_in: torch.Tensor | None,
+                             lora_up: torch.Tensor | None, bias: torch.Tensor | None, mode: int,
+                             side: torch.Tensor | None,
+                             m_in: int) -> tuple[torch.Tensor, torch.Tensor]:
+  del ascales, wscales, lora_act_in, lora_up, bias, mode, side, m_in
+  m = act.shape[0]
+  n = wgt.shape[0]
+  return (act.new_empty(
+    (m, n), dtype=torch.bfloat16), act.new_empty((2 * n // 128, m), dtype=torch.float32))
+
+
+def svdq_gemm_w8a8_act(act: torch.Tensor,
+                       wgt: torch.Tensor,
+                       ascales: torch.Tensor,
+                       wscales: torch.Tensor,
+                       lora_act_in: torch.Tensor | None = None,
+                       lora_up: torch.Tensor | None = None,
+                       bias: torch.Tensor | None = None,
+                       mode: int = 1,
+                       side: torch.Tensor | None = None,
+                       m_in: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+  """Compute the fused SVDQ-FP8 linear with an activation epilogue and partial row maxima.
+
+  :param mode: ``1`` GELU(tanh), ``2`` SiLU, ``3`` ``BF16(acc) * side``.
+  :param side: BF16 ``[M,N]`` side operand required by mode 3.
+  :param m_in: Number of real rows; defaults to ``M``.
+  :returns: ``(out BF16 [M,N], partial_amax FP32 [2*N/128,M])``.
+  """
+  m, n, _, _ = _validate_w8a8_gemm_operands(act, wgt, ascales, wscales, lora_act_in, lora_up, bias,
+                                            "svdq_gemm_w8a8_act")
+  if mode not in (1, 2, 3):
+    raise ValueError(f"svdq_gemm_w8a8_act mode must be 1, 2 or 3, got {mode}.")
+  if m_in is None:
+    m_in = m
+  if not 1 <= m_in <= m:
+    raise ValueError(f"svdq_gemm_w8a8_act m_in must be in [1, {m}], got {m_in}.")
+  if mode == 3:
+    if (side is None or side.dtype != torch.bfloat16 or side.dim() != 2
+        or tuple(side.shape) != (m, n) or not side.is_contiguous()):
+      raise ValueError("svdq_gemm_w8a8_act mode 3 expects a contiguous BF16 side of shape [M,N].")
+  elif side is not None:
+    raise ValueError("svdq_gemm_w8a8_act side is only valid for mode 3.")
+  return torch.ops.cache_dit_cuda_ops.svdq_gemm_w8a8_act(act=act,
+                                                         wgt=wgt,
+                                                         ascales=ascales,
+                                                         wscales=wscales,
+                                                         lora_act_in=lora_act_in,
+                                                         lora_up=lora_up,
+                                                         bias=bias,
+                                                         mode=mode,
+                                                         side=side,
+                                                         m_in=m_in)
+
+
+def _call_svdq_gemm_w8a8_residual(act: torch.Tensor, wgt: torch.Tensor, out: torch.Tensor,
+                                  ascales: torch.Tensor, wscales: torch.Tensor,
+                                  lora_act_in: torch.Tensor | None, lora_up: torch.Tensor | None,
+                                  bias: torch.Tensor | None, residual: torch.Tensor,
+                                  gate_rows: torch.Tensor, gate_mask: torch.Tensor | None,
+                                  gate_seq_len: int, batch: int, m_in: int) -> None:
+  ops = _get_required_ops_module()
+  ops.svdq_gemm_w8a8_residual(act=act,
+                              wgt=wgt,
+                              out=out,
+                              ascales=ascales,
+                              wscales=wscales,
+                              lora_act_in=lora_act_in,
+                              lora_up=lora_up,
+                              bias=bias,
+                              residual=residual,
+                              gate_rows=gate_rows,
+                              gate_mask=gate_mask,
+                              gate_seq_len=gate_seq_len,
+                              batch=batch,
+                              m_in=m_in)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_gemm_w8a8_residual",
+  "(Tensor act, Tensor wgt, Tensor ascales, Tensor wscales, Tensor? lora_act_in, Tensor? lora_up, "
+  "Tensor? bias, Tensor residual, Tensor gate_rows, Tensor? gate_mask, int gate_seq_len, "
+  "int batch, int m_in) -> Tensor",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_gemm_w8a8_residual", "CUDA")
+def _svdq_gemm_w8a8_residual(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
+                             wscales: torch.Tensor, lora_act_in: torch.Tensor | None,
+                             lora_up: torch.Tensor | None, bias: torch.Tensor | None,
+                             residual: torch.Tensor, gate_rows: torch.Tensor,
+                             gate_mask: torch.Tensor | None, gate_seq_len: int, batch: int,
+                             m_in: int) -> torch.Tensor:
+  m, _ = act.shape
+  n = wgt.shape[0]
+  out = torch.empty((m, n), dtype=torch.bfloat16, device=act.device)
+  if gate_mask is not None and gate_mask.dtype == torch.bool:
+    gate_mask = gate_mask.view(torch.uint8)
+  _call_svdq_gemm_w8a8_residual(act, wgt, out, ascales, wscales, lora_act_in, lora_up, bias,
+                                residual, gate_rows, gate_mask, gate_seq_len, batch, m_in)
+  return out
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_gemm_w8a8_residual")
+def _fake_svdq_gemm_w8a8_residual(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
+                                  wscales: torch.Tensor, lora_act_in: torch.Tensor | None,
+                                  lora_up: torch.Tensor | None, bias: torch.Tensor | None,
+                                  residual: torch.Tensor, gate_rows: torch.Tensor,
+                                  gate_mask: torch.Tensor | None, gate_seq_len: int, batch: int,
+                                  m_in: int) -> torch.Tensor:
+  del ascales, wscales, lora_act_in, lora_up, bias, residual, gate_rows, gate_mask
+  del gate_seq_len, batch, m_in
+  return act.new_empty((act.shape[0], wgt.shape[0]), dtype=torch.bfloat16)
+
+
+def svdq_gemm_w8a8_residual(act: torch.Tensor,
+                            wgt: torch.Tensor,
+                            ascales: torch.Tensor,
+                            wscales: torch.Tensor,
+                            lora_act_in: torch.Tensor | None = None,
+                            lora_up: torch.Tensor | None = None,
+                            bias: torch.Tensor | None = None,
+                            residual: torch.Tensor | None = None,
+                            gate_rows: torch.Tensor | None = None,
+                            gate_mask: torch.Tensor | None = None,
+                            gate_seq_len: int | None = None,
+                            batch: int = 1,
+                            m_in: int | None = None) -> torch.Tensor:
+  """Compute the fused SVDQ-FP8 linear with the residual-gate epilogue.
+
+  ``out = BF16(hidden + BF16(gate_row * BF16(acc)))`` with ``batch == 1``.
+
+  :param act: E4M3 activation codes ``[M,K]``, contiguous.
+  :param wgt: E4M3 residual codes ``[N,K]``, contiguous.
+  :param ascales: FP32 per-token activation scales ``[M]``.
+  :param wscales: FP32 per-output-channel residual scales ``[N]``.
+  :param lora_act_in: Optional BF16 LoRA-down output ``[M,R]``.
+  :param lora_up: Optional BF16 LoRA-up weight ``[N,R]``.
+  :param bias: Optional BF16 bias ``[N]``.
+  :param residual: BF16 residual stream ``[M,N]``.
+  :param gate_rows: BF16 gate rows ``[1 or 2,N]``.
+  :param gate_mask: Optional bool/uint8 target-token mask ``[M]``.
+  :param gate_seq_len: Logical sequence length, equal to ``m_in`` for ``batch == 1``.
+  :param batch: Must be ``1``.
+  :param m_in: Number of real rows; defaults to ``M``.
+  :returns: BF16 output ``[M,N]``.
+  """
+  m, n, _, _ = _validate_w8a8_gemm_operands(act, wgt, ascales, wscales, lora_act_in, lora_up, bias,
+                                            "svdq_gemm_w8a8_residual")
+  if batch != 1:
+    raise ValueError("svdq_gemm_w8a8_residual supports batch == 1.")
+  if m_in is None:
+    m_in = m
+  if not 1 <= m_in <= m:
+    raise ValueError(f"svdq_gemm_w8a8_residual m_in must be in [1, {m}], got {m_in}.")
+  if gate_seq_len is None:
+    gate_seq_len = m_in
+  if gate_seq_len != m_in:
+    raise ValueError("svdq_gemm_w8a8_residual requires gate_seq_len == m_in for batch == 1.")
+  if (residual is None or residual.dtype != torch.bfloat16 or residual.dim() != 2
+      or tuple(residual.shape) != (m_in, n) or not residual.is_contiguous() or not residual.is_cuda
+      or residual.device != act.device):
+    raise ValueError("svdq_gemm_w8a8_residual expects a contiguous BF16 CUDA residual "
+                     "[m_in,N].")
+  if (gate_rows is None or gate_rows.dtype != torch.bfloat16 or gate_rows.dim() != 2
+      or gate_rows.shape[1] != n or gate_rows.shape[0] not in (1, 2)
+      or not gate_rows.is_contiguous() or not gate_rows.is_cuda or gate_rows.device != act.device):
+    raise ValueError("svdq_gemm_w8a8_residual expects contiguous BF16 CUDA gate_rows [1 or 2,N].")
+  if gate_mask is not None:
+    if gate_mask.dtype not in (torch.bool, torch.uint8) or gate_mask.dim() != 1:
+      raise ValueError("svdq_gemm_w8a8_residual gate_mask must be a 1D bool/uint8 vector.")
+    if (not gate_mask.is_contiguous() or gate_mask.numel() != gate_seq_len or not gate_mask.is_cuda
+        or gate_mask.device != act.device):
+      raise ValueError("svdq_gemm_w8a8_residual gate_mask must be contiguous of length "
+                       "gate_seq_len.")
+    if gate_rows.shape[0] != 2:
+      raise ValueError("svdq_gemm_w8a8_residual gate_mask requires two gate_rows entries.")
+    if gate_mask.dtype == torch.bool:
+      gate_mask = gate_mask.view(torch.uint8)
+  return torch.ops.cache_dit_cuda_ops.svdq_gemm_w8a8_residual(act=act,
+                                                              wgt=wgt,
+                                                              ascales=ascales,
+                                                              wscales=wscales,
+                                                              lora_act_in=lora_act_in,
+                                                              lora_up=lora_up,
+                                                              bias=bias,
+                                                              residual=residual,
+                                                              gate_rows=gate_rows,
+                                                              gate_mask=gate_mask,
+                                                              gate_seq_len=gate_seq_len,
+                                                              batch=batch,
+                                                              m_in=m_in)
+
+
+def _call_svdq_gemm_w8a8_gate_up(act: torch.Tensor, wgt: torch.Tensor, out: torch.Tensor,
+                                 ascales: torch.Tensor, wscales: torch.Tensor,
+                                 lora_act_gate: torch.Tensor | None, lora_up: torch.Tensor | None,
+                                 lora_act_up: torch.Tensor | None, bias: torch.Tensor | None,
+                                 partial_amax: torch.Tensor, m_in: int) -> None:
+  ops = _get_required_ops_module()
+  ops.svdq_gemm_w8a8_gate_up(act=act,
+                             wgt=wgt,
+                             out=out,
+                             ascales=ascales,
+                             wscales=wscales,
+                             lora_act_gate=lora_act_gate,
+                             lora_up=lora_up,
+                             lora_act_up=lora_act_up,
+                             bias=bias,
+                             partial_amax=partial_amax,
+                             m_in=m_in)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_gemm_w8a8_gate_up",
+  "(Tensor act, Tensor wgt, Tensor ascales, Tensor wscales, Tensor? lora_act_gate, "
+  "Tensor? lora_up, Tensor? lora_act_up, Tensor? bias, int m_in) -> (Tensor, Tensor)",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_gemm_w8a8_gate_up", "CUDA")
+def _svdq_gemm_w8a8_gate_up(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
+                            wscales: torch.Tensor, lora_act_gate: torch.Tensor | None,
+                            lora_up: torch.Tensor | None, lora_act_up: torch.Tensor | None,
+                            bias: torch.Tensor | None,
+                            m_in: int) -> tuple[torch.Tensor, torch.Tensor]:
+  m, _ = act.shape
+  n_out = wgt.shape[0] // 2
+  out = torch.empty((m, n_out), dtype=torch.bfloat16, device=act.device)
+  partial = torch.empty((n_out // 64, m), dtype=torch.float32, device=act.device)
+  _call_svdq_gemm_w8a8_gate_up(act, wgt, out, ascales, wscales, lora_act_gate, lora_up, lora_act_up,
+                               bias, partial, m_in)
+  return out, partial
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_gemm_w8a8_gate_up")
+def _fake_svdq_gemm_w8a8_gate_up(act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
+                                 wscales: torch.Tensor, lora_act_gate: torch.Tensor | None,
+                                 lora_up: torch.Tensor | None, lora_act_up: torch.Tensor | None,
+                                 bias: torch.Tensor | None,
+                                 m_in: int) -> tuple[torch.Tensor, torch.Tensor]:
+  del ascales, wscales, lora_act_gate, lora_up, lora_act_up, bias, m_in
+  m = act.shape[0]
+  n_out = wgt.shape[0] // 2
+  return (act.new_empty((m, n_out),
+                        dtype=torch.bfloat16), act.new_empty((n_out // 64, m), dtype=torch.float32))
+
+
+def svdq_gemm_w8a8_gate_up(act: torch.Tensor,
+                           wgt: torch.Tensor,
+                           ascales: torch.Tensor,
+                           wscales: torch.Tensor,
+                           lora_act_gate: torch.Tensor | None = None,
+                           lora_up: torch.Tensor | None = None,
+                           lora_act_up: torch.Tensor | None = None,
+                           bias: torch.Tensor | None = None,
+                           m_in: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+  """Compute the merged gate+up SwiGLU GEMM from interleaved weights.
+
+  :param wgt: Interleaved E4M3 weights ``[2*N, K]``.
+  :param lora_up: Interleaved BF16 LoRA-up weight ``[2*N, R]``.
+  :returns: ``(product BF16 [M,N], partial_amax FP32 [N/64,M])``.
+  """
+  m, n, _, rank = _validate_w8a8_gemm_operands(act, wgt, ascales, wscales, lora_act_gate, lora_up,
+                                               bias, "svdq_gemm_w8a8_gate_up")
+  if n % 128 != 0:
+    raise ValueError("svdq_gemm_w8a8_gate_up requires interleaved weight rows divisible by 128.")
+  n_out = n // 2
+  if n_out % 64 != 0:
+    raise ValueError("svdq_gemm_w8a8_gate_up requires product columns divisible by 64.")
+  if m_in is None:
+    m_in = m
+  if not 1 <= m_in <= m:
+    raise ValueError(f"svdq_gemm_w8a8_gate_up m_in must be in [1, {m}], got {m_in}.")
+  if rank > 0:
+    if (lora_act_up is None or lora_act_up.dtype != torch.bfloat16 or lora_act_up.dim() != 2
+        or tuple(lora_act_up.shape) != (m, rank) or not lora_act_up.is_contiguous()):
+      raise ValueError("svdq_gemm_w8a8_gate_up expects contiguous BF16 lora_act_up [M,R].")
+  elif lora_act_up is not None:
+    raise ValueError("svdq_gemm_w8a8_gate_up lora_act_up must be omitted when rank is 0.")
+  return torch.ops.cache_dit_cuda_ops.svdq_gemm_w8a8_gate_up(act=act,
+                                                             wgt=wgt,
+                                                             ascales=ascales,
+                                                             wscales=wscales,
+                                                             lora_act_gate=lora_act_gate,
+                                                             lora_up=lora_up,
+                                                             lora_act_up=lora_act_up,
+                                                             bias=bias,
+                                                             m_in=m_in)
+
+
+def _call_svdq_gemm_w8a8_qkv(act: torch.Tensor, wgt_q: torch.Tensor, wgt_k: torch.Tensor,
+                             wgt_v: torch.Tensor, out_q: torch.Tensor, out_k: torch.Tensor,
+                             out_v: torch.Tensor, ascales: torch.Tensor, wscales_q: torch.Tensor,
+                             wscales_k: torch.Tensor, wscales_v: torch.Tensor,
+                             lora_act_q: torch.Tensor | None, lora_up_q: torch.Tensor | None,
+                             lora_act_k: torch.Tensor | None, lora_up_k: torch.Tensor | None,
+                             lora_act_v: torch.Tensor | None, lora_up_v: torch.Tensor | None,
+                             bias_q: torch.Tensor | None, bias_k: torch.Tensor | None,
+                             bias_v: torch.Tensor | None) -> None:
+  ops = _get_required_ops_module()
+  ops.svdq_gemm_w8a8_qkv(act=act,
+                         wgt_q=wgt_q,
+                         wgt_k=wgt_k,
+                         wgt_v=wgt_v,
+                         out_q=out_q,
+                         out_k=out_k,
+                         out_v=out_v,
+                         ascales=ascales,
+                         wscales_q=wscales_q,
+                         wscales_k=wscales_k,
+                         wscales_v=wscales_v,
+                         lora_act_q=lora_act_q,
+                         lora_up_q=lora_up_q,
+                         lora_act_k=lora_act_k,
+                         lora_up_k=lora_up_k,
+                         lora_act_v=lora_act_v,
+                         lora_up_v=lora_up_v,
+                         bias_q=bias_q,
+                         bias_k=bias_k,
+                         bias_v=bias_v)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_gemm_w8a8_qkv",
+  "(Tensor act, Tensor wgt_q, Tensor wgt_k, Tensor wgt_v, Tensor ascales, Tensor wscales_q, "
+  "Tensor wscales_k, Tensor wscales_v, Tensor? lora_act_q, Tensor? lora_up_q, "
+  "Tensor? lora_act_k, Tensor? lora_up_k, Tensor? lora_act_v, Tensor? lora_up_v, "
+  "Tensor? bias_q, Tensor? bias_k, Tensor? bias_v) -> (Tensor, Tensor, Tensor)",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_gemm_w8a8_qkv", "CUDA")
+def _svdq_gemm_w8a8_qkv(
+    act: torch.Tensor, wgt_q: torch.Tensor, wgt_k: torch.Tensor, wgt_v: torch.Tensor,
+    ascales: torch.Tensor, wscales_q: torch.Tensor, wscales_k: torch.Tensor,
+    wscales_v: torch.Tensor, lora_act_q: torch.Tensor | None, lora_up_q: torch.Tensor | None,
+    lora_act_k: torch.Tensor | None, lora_up_k: torch.Tensor | None,
+    lora_act_v: torch.Tensor | None, lora_up_v: torch.Tensor | None, bias_q: torch.Tensor | None,
+    bias_k: torch.Tensor | None,
+    bias_v: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  m, _ = act.shape
+  n = wgt_q.shape[0]
+  out_q = torch.empty((m, n), dtype=torch.bfloat16, device=act.device)
+  out_k = torch.empty((m, n), dtype=torch.bfloat16, device=act.device)
+  out_v = torch.empty((m, n), dtype=torch.bfloat16, device=act.device)
+  _call_svdq_gemm_w8a8_qkv(act, wgt_q, wgt_k, wgt_v, out_q, out_k, out_v, ascales, wscales_q,
+                           wscales_k, wscales_v, lora_act_q, lora_up_q, lora_act_k, lora_up_k,
+                           lora_act_v, lora_up_v, bias_q, bias_k, bias_v)
+  return out_q, out_k, out_v
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_gemm_w8a8_qkv")
+def _fake_svdq_gemm_w8a8_qkv(
+    act: torch.Tensor, wgt_q: torch.Tensor, wgt_k: torch.Tensor, wgt_v: torch.Tensor,
+    ascales: torch.Tensor, wscales_q: torch.Tensor, wscales_k: torch.Tensor,
+    wscales_v: torch.Tensor, lora_act_q: torch.Tensor | None, lora_up_q: torch.Tensor | None,
+    lora_act_k: torch.Tensor | None, lora_up_k: torch.Tensor | None,
+    lora_act_v: torch.Tensor | None, lora_up_v: torch.Tensor | None, bias_q: torch.Tensor | None,
+    bias_k: torch.Tensor | None,
+    bias_v: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  del ascales, wscales_q, wscales_k, wscales_v, lora_act_q, lora_up_q, lora_act_k, lora_up_k
+  del lora_act_v, lora_up_v, bias_q, bias_k, bias_v
+  m, _ = act.shape
+  n = wgt_q.shape[0]
+  return (act.new_empty((m, n), dtype=torch.bfloat16), act.new_empty(
+    (m, n), dtype=torch.bfloat16), act.new_empty((m, n), dtype=torch.bfloat16))
+
+
+def svdq_gemm_w8a8_qkv(
+  act: torch.Tensor,
+  wgt_q: torch.Tensor,
+  wgt_k: torch.Tensor,
+  wgt_v: torch.Tensor,
+  ascales: torch.Tensor,
+  wscales_q: torch.Tensor,
+  wscales_k: torch.Tensor,
+  wscales_v: torch.Tensor,
+  lora_act_q: torch.Tensor | None = None,
+  lora_up_q: torch.Tensor | None = None,
+  lora_act_k: torch.Tensor | None = None,
+  lora_up_k: torch.Tensor | None = None,
+  lora_act_v: torch.Tensor | None = None,
+  lora_up_v: torch.Tensor | None = None,
+  bias_q: torch.Tensor | None = None,
+  bias_k: torch.Tensor | None = None,
+  bias_v: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  """Run the fused QKV projection sharing one activation tile across three output segments.
+
+  :param act: E4M3 activation codes ``[M,K]``, contiguous.
+  :param wgt_q: E4M3 query residual codes ``[N,K]``, contiguous.
+  :param wgt_k: E4M3 key residual codes ``[N,K]``, contiguous.
+  :param wgt_v: E4M3 value residual codes ``[N,K]``, contiguous.
+  :param ascales: FP32 per-token activation scales ``[M]``.
+  :param wscales_q: FP32 query residual scales ``[N]``.
+  :param wscales_k: FP32 key residual scales ``[N]``.
+  :param wscales_v: FP32 value residual scales ``[N]``.
+  :param lora_act_q: Optional BF16 query LoRA-down output ``[M,R]``.
+  :param lora_up_q: Optional BF16 query LoRA-up weight ``[N,R]``.
+  :param lora_act_k: Optional BF16 key LoRA-down output ``[M,R]``.
+  :param lora_up_k: Optional BF16 key LoRA-up weight ``[N,R]``.
+  :param lora_act_v: Optional BF16 value LoRA-down output ``[M,R]``.
+  :param lora_up_v: Optional BF16 value LoRA-up weight ``[N,R]``.
+  :param bias_q: Optional BF16 query bias ``[N]``.
+  :param bias_k: Optional BF16 key bias ``[N]``.
+  :param bias_v: Optional BF16 value bias ``[N]``.
+  :returns: ``(out_q, out_k, out_v)`` BF16 outputs ``[M,N]``.
+  """
+  if act.dtype != torch.float8_e4m3fn or act.dim() != 2 or not act.is_contiguous():
+    raise ValueError("svdq_gemm_w8a8_qkv expects a contiguous 2D E4M3 activation.")
+  if not act.is_cuda:
+    raise ValueError("svdq_gemm_w8a8_qkv expects CUDA tensors.")
+  m, k = act.shape
+  n = wgt_q.shape[0]
+  if m % 128 != 0 or n % 128 != 0 or k % 128 != 0:
+    raise ValueError(f"svdq_gemm_w8a8_qkv requires M/N/K multiples of 128, got {(m, n, k)}.")
+  for wgt in (wgt_q, wgt_k, wgt_v):
+    if (wgt.dtype != torch.float8_e4m3fn or wgt.dim() != 2 or tuple(wgt.shape) != (n, k)
+        or not wgt.is_contiguous() or not wgt.is_cuda or wgt.device != act.device):
+      raise ValueError("svdq_gemm_w8a8_qkv expects contiguous E4M3 CUDA weights [N,K].")
+  if (ascales.dtype != torch.float32 or ascales.numel() != m or not ascales.is_cuda
+      or ascales.device != act.device):
+    raise ValueError("svdq_gemm_w8a8_qkv expects FP32 CUDA ascales [M].")
+  for wscales in (wscales_q, wscales_k, wscales_v):
+    if (wscales.dtype != torch.float32 or wscales.numel() != n or not wscales.is_cuda
+        or wscales.device != act.device):
+      raise ValueError("svdq_gemm_w8a8_qkv expects FP32 CUDA wscales [N].")
+  for bias in (bias_q, bias_k, bias_v):
+    if bias is not None and (bias.dtype != torch.bfloat16 or bias.numel() != n or not bias.is_cuda
+                             or bias.device != act.device):
+      raise ValueError("svdq_gemm_w8a8_qkv expects optional BF16 CUDA biases [N].")
+  lora_present = [
+    t is not None for t in (lora_act_q, lora_up_q, lora_act_k, lora_up_k, lora_act_v, lora_up_v)
+  ]
+  if any(lora_present) and not all(lora_present):
+    raise ValueError("svdq_gemm_w8a8_qkv requires all LoRA tensors or none.")
+  if all(lora_present):
+    rank = lora_up_q.shape[1]
+    if rank not in _SUPPORTED_W8A8_RANKS or rank == 0:
+      raise ValueError(f"svdq_gemm_w8a8_qkv supports rank 32/64/128, got {rank}.")
+    for lora_act, lora_up in ((lora_act_q, lora_up_q), (lora_act_k, lora_up_k), (lora_act_v,
+                                                                                 lora_up_v)):
+      if (lora_act.dtype != torch.bfloat16 or lora_up.dtype != torch.bfloat16
+          or tuple(lora_act.shape) != (m, rank) or tuple(lora_up.shape) != (n, rank)
+          or not lora_act.is_contiguous() or not lora_up.is_contiguous()):
+        raise ValueError("svdq_gemm_w8a8_qkv expects contiguous BF16 LoRA tensors.")
+  bias_present = [t is not None for t in (bias_q, bias_k, bias_v)]
+  if any(bias_present) and not all(bias_present):
+    raise ValueError("svdq_gemm_w8a8_qkv requires all bias tensors or none.")
+  if all(bias_present):
+    for bias in (bias_q, bias_k, bias_v):
+      if bias.dtype != torch.bfloat16 or bias.numel() != n:
+        raise ValueError("svdq_gemm_w8a8_qkv expects BF16 biases of length N.")
+  return torch.ops.cache_dit_cuda_ops.svdq_gemm_w8a8_qkv(act=act,
+                                                         wgt_q=wgt_q,
+                                                         wgt_k=wgt_k,
+                                                         wgt_v=wgt_v,
+                                                         ascales=ascales,
+                                                         wscales_q=wscales_q,
+                                                         wscales_k=wscales_k,
+                                                         wscales_v=wscales_v,
+                                                         lora_act_q=lora_act_q,
+                                                         lora_up_q=lora_up_q,
+                                                         lora_act_k=lora_act_k,
+                                                         lora_up_k=lora_up_k,
+                                                         lora_act_v=lora_act_v,
+                                                         lora_up_v=lora_up_v,
+                                                         bias_q=bias_q,
+                                                         bias_k=bias_k,
+                                                         bias_v=bias_v)
+
+
+def _call_svdq_quantize_w8a8_concat(input_a: torch.Tensor, input_b: torch.Tensor,
+                                    smooth: torch.Tensor, lora_down: torch.Tensor | None,
+                                    output: torch.Tensor, ascales: torch.Tensor,
+                                    lora_act: torch.Tensor | None, partial_amax: torch.Tensor,
+                                    identity_smooth: bool) -> None:
+  ops = _get_required_ops_module()
+  ops.svdq_quantize_w8a8_concat(input_a=input_a,
+                                input_b=input_b,
+                                smooth=smooth,
+                                lora_down=lora_down,
+                                output=output,
+                                ascales=ascales,
+                                lora_act=lora_act,
+                                partial_amax=partial_amax,
+                                identity_smooth=identity_smooth)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_quantize_w8a8_concat",
+  "(Tensor input_a, Tensor input_b, Tensor smooth, Tensor? lora_down, Tensor partial_amax, "
+  "bool identity_smooth=False) -> (Tensor output, Tensor ascales, Tensor lora_act)",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_quantize_w8a8_concat", "CUDA")
+def _svdq_quantize_w8a8_concat(
+    input_a: torch.Tensor,
+    input_b: torch.Tensor,
+    smooth: torch.Tensor,
+    lora_down: torch.Tensor | None,
+    partial_amax: torch.Tensor,
+    identity_smooth: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  rows, k_a = input_a.shape
+  k_b = input_b.shape[1]
+  rows_pad = _w8a8_padded_rows(rows)
+  rank = 0 if lora_down is None else lora_down.shape[0]
+  output = torch.empty((rows_pad, k_a + k_b), dtype=torch.float8_e4m3fn, device=input_a.device)
+  ascales = torch.empty(rows_pad, dtype=torch.float32, device=input_a.device)
+  lora_act = torch.empty((rows_pad, rank), dtype=torch.bfloat16, device=input_a.device)
+  _call_svdq_quantize_w8a8_concat(input_a.contiguous(), input_b.contiguous(), smooth, lora_down,
+                                  output, ascales, lora_act if rank else None, partial_amax,
+                                  identity_smooth)
+  return output, ascales, lora_act
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_quantize_w8a8_concat")
+def _fake_svdq_quantize_w8a8_concat(
+    input_a: torch.Tensor,
+    input_b: torch.Tensor,
+    smooth: torch.Tensor,
+    lora_down: torch.Tensor | None,
+    partial_amax: torch.Tensor,
+    identity_smooth: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  del smooth, partial_amax, identity_smooth
+  rows, k_a = input_a.shape
+  k_b = input_b.shape[1]
+  rows_pad = _w8a8_padded_rows(rows)
+  rank = 0 if lora_down is None else lora_down.shape[0]
+  return (input_a.new_empty((rows_pad, k_a + k_b), dtype=torch.float8_e4m3fn),
+          input_a.new_empty(rows_pad, dtype=torch.float32),
+          input_a.new_empty((rows_pad, rank), dtype=torch.bfloat16))
+
+
+def svdq_quantize_w8a8_concat(
+    input_a: torch.Tensor,
+    input_b: torch.Tensor,
+    smooth: torch.Tensor,
+    lora_down: torch.Tensor | None,
+    partial_amax: torch.Tensor,
+    identity_smooth: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+  """Quantize ``[input_a | input_b]`` and its LoRA-down term without materializing the concat.
+
+  :param input_a: BF16 activation ``[M,K_a]``.
+  :param input_b: BF16 padded activation ``[M_pad,K_b]`` whose partial row maxima are supplied.
+  :param smooth: BF16 divisor ``[K_a+K_b]`` (must be all ones with ``identity_smooth``).
+  :param lora_down: Optional BF16 ``[R,K_a+K_b]`` down projection.
+  :param partial_amax: FP32 ``[2*K_b/128, M_pad]`` row maxima of ``input_b``.
+  :param identity_smooth: Must be ``True``; the identity smooth path is fused.
+  :returns: Padded ``(qact, ascales, lora_act)``.
+  """
+  if not identity_smooth:
+    raise ValueError("svdq_quantize_w8a8_concat requires identity_smooth=True.")
+  if input_a.dtype != torch.bfloat16 or input_a.dim() != 2:
+    raise ValueError("svdq_quantize_w8a8_concat expects a 2D BF16 input_a.")
+  if input_b.dtype != torch.bfloat16 or input_b.dim() != 2:
+    raise ValueError("svdq_quantize_w8a8_concat expects a 2D BF16 input_b.")
+  if not input_a.is_contiguous() or not input_b.is_contiguous():
+    raise ValueError("svdq_quantize_w8a8_concat expects contiguous inputs.")
+  rows, k_a = input_a.shape
+  k_b = input_b.shape[1]
+  rows_pad = _w8a8_padded_rows(rows)
+  if input_b.shape[0] != rows_pad:
+    raise ValueError("svdq_quantize_w8a8_concat expects input_b to have padded rows.")
+  if k_a % 64 != 0 or k_b % 64 != 0:
+    raise ValueError("svdq_quantize_w8a8_concat requires K_a and K_b divisible by 64.")
+  if smooth.dtype != torch.bfloat16 or smooth.numel() != k_a + k_b:
+    raise ValueError("svdq_quantize_w8a8_concat expects a BF16 smooth vector of length K.")
+  if lora_down is not None:
+    if lora_down.dtype != torch.bfloat16 or lora_down.dim() != 2:
+      raise ValueError("svdq_quantize_w8a8_concat expects a 2D BF16 lora_down.")
+    if lora_down.shape[0] not in _SUPPORTED_W8A8_RANKS or lora_down.shape[0] == 0:
+      raise ValueError(f"svdq_quantize_w8a8_concat supports rank 32/64/128, got "
+                       f"{lora_down.shape[0]}.")
+    if lora_down.shape[1] != k_a + k_b or not lora_down.is_contiguous():
+      raise ValueError("svdq_quantize_w8a8_concat expects a contiguous lora_down [R,K_a+K_b].")
+  if (partial_amax.dtype != torch.float32 or partial_amax.dim() != 2
+      or not partial_amax.is_contiguous() or partial_amax.shape[0] != 2 * k_b // 128
+      or partial_amax.shape[1] != rows_pad):
+    raise ValueError("svdq_quantize_w8a8_concat expects partial_amax of shape "
+                     f"[{2 * k_b // 128}, {rows_pad}] FP32.")
+  if rows == 0:
+    rank = 0 if lora_down is None else lora_down.shape[0]
+    return (input_a.new_empty((0, k_a + k_b),
+                              dtype=torch.float8_e4m3fn), input_a.new_empty(0, dtype=torch.float32),
+            input_a.new_empty((0, rank), dtype=torch.bfloat16) if rank else None)
+  output, ascales, lora_act = torch.ops.cache_dit_cuda_ops.svdq_quantize_w8a8_concat(
+    input_a=input_a,
+    input_b=input_b,
+    smooth=smooth,
+    lora_down=lora_down,
+    partial_amax=partial_amax,
+    identity_smooth=identity_smooth)
+  return output, ascales, (lora_act if lora_down is not None else None)
+
+
+def _call_svdq_lora_down_w8a8(input: torch.Tensor, lora_down: torch.Tensor,
+                              lora_act: torch.Tensor) -> None:
+  ops = _get_required_ops_module()
+  ops.svdq_lora_down_w8a8(input=input, lora_down=lora_down, lora_act=lora_act)
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::svdq_lora_down_w8a8",
+  "(Tensor input, Tensor lora_down) -> Tensor",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::svdq_lora_down_w8a8", "CUDA")
+def _svdq_lora_down_w8a8(input: torch.Tensor, lora_down: torch.Tensor) -> torch.Tensor:
+  rows = input.shape[0]
+  rows_pad = _w8a8_padded_rows(rows)
+  rank = lora_down.shape[0]
+  lora_act = torch.empty((rows_pad, rank), dtype=torch.bfloat16, device=input.device)
+  _call_svdq_lora_down_w8a8(input.contiguous(), lora_down, lora_act)
+  return lora_act
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::svdq_lora_down_w8a8")
+def _fake_svdq_lora_down_w8a8(input: torch.Tensor, lora_down: torch.Tensor) -> torch.Tensor:
+  rows_pad = _w8a8_padded_rows(input.shape[0])
+  return input.new_empty((rows_pad, lora_down.shape[0]), dtype=torch.bfloat16)
+
+
+def svdq_lora_down_w8a8(input: torch.Tensor, lora_down: torch.Tensor) -> torch.Tensor:
+  """Compute only the BF16 LoRA-down term with the producer's exact reduction order.
+
+  :param input: BF16 activation ``[M,K]``.
+  :param lora_down: BF16 ``[R,K]`` down projection.
+  :returns: BF16 ``[M_pad,R]`` with 128-aligned rows.
+  """
+  if input.dtype != torch.bfloat16 or input.dim() != 2:
+    raise ValueError("svdq_lora_down_w8a8 expects a 2D BF16 activation.")
+  if not input.is_contiguous():
+    raise ValueError("svdq_lora_down_w8a8 expects a contiguous activation.")
+  if lora_down.dtype != torch.bfloat16 or lora_down.dim() != 2:
+    raise ValueError("svdq_lora_down_w8a8 expects a 2D BF16 lora_down.")
+  rank = lora_down.shape[0]
+  if rank not in _SUPPORTED_W8A8_RANKS or rank == 0:
+    raise ValueError(f"svdq_lora_down_w8a8 supports rank 32/64/128, got {rank}.")
+  if lora_down.shape[1] != input.shape[1] or not lora_down.is_contiguous():
+    raise ValueError("svdq_lora_down_w8a8 expects a contiguous lora_down of shape [R,K].")
+  if input.shape[1] % 64 != 0:
+    raise ValueError(f"svdq_lora_down_w8a8 requires K divisible by 64, got {input.shape[1]}.")
+  if input.shape[0] == 0:
+    return input.new_empty((0, rank), dtype=torch.bfloat16)
+  return torch.ops.cache_dit_cuda_ops.svdq_lora_down_w8a8(input=input, lora_down=lora_down)
+
+
+def _call_svdq_quantize_w8a8(input: torch.Tensor,
+                             output: torch.Tensor,
+                             ascales: torch.Tensor,
+                             lora_down: torch.Tensor | None,
+                             lora_act: torch.Tensor | None,
+                             smooth: torch.Tensor,
+                             identity_smooth: bool,
+                             partial_amax: torch.Tensor | None = None) -> None:
   """Invoke the pybind fused producer with caller-allocated outputs."""
   ops = _get_required_ops_module()
   ops.svdq_quantize_w8a8(input=input,
@@ -943,13 +1688,15 @@ def _call_svdq_quantize_w8a8(input: torch.Tensor, output: torch.Tensor, ascales:
                          ascales=ascales,
                          lora_down=lora_down,
                          lora_act=lora_act,
-                         smooth=smooth)
+                         smooth=smooth,
+                         identity_smooth=identity_smooth,
+                         partial_amax=partial_amax)
 
 
 torch.library.define(
   "cache_dit_cuda_ops::svdq_quantize_w8a8",
-  "(Tensor input, Tensor smooth, Tensor? lora_down) -> (Tensor output, Tensor ascales, "
-  "Tensor lora_act)",
+  "(Tensor input, Tensor smooth, Tensor? lora_down, bool identity_smooth=False, "
+  "Tensor? partial_amax=None) -> (Tensor output, Tensor ascales, Tensor lora_act)",
 )
 
 
@@ -959,8 +1706,11 @@ def _w8a8_padded_rows(rows: int) -> int:
 
 @torch.library.impl("cache_dit_cuda_ops::svdq_quantize_w8a8", "CUDA")
 def _svdq_quantize_w8a8(
-    input: torch.Tensor, smooth: torch.Tensor,
-    lora_down: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    input: torch.Tensor,
+    smooth: torch.Tensor,
+    lora_down: torch.Tensor | None,
+    identity_smooth: bool = False,
+    partial_amax: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
   rows, channels = input.shape
   rows_pad = _w8a8_padded_rows(rows)
   rank = 0 if lora_down is None else lora_down.shape[0]
@@ -968,15 +1718,18 @@ def _svdq_quantize_w8a8(
   ascales = torch.empty(rows_pad, dtype=torch.float32, device=input.device)
   lora_act = torch.empty((rows_pad, rank), dtype=torch.bfloat16, device=input.device)
   _call_svdq_quantize_w8a8(input.contiguous(), output, ascales, lora_down,
-                           lora_act if rank else None, smooth)
+                           lora_act if rank else None, smooth, identity_smooth, partial_amax)
   return output, ascales, lora_act
 
 
 @torch.library.register_fake("cache_dit_cuda_ops::svdq_quantize_w8a8")
 def _fake_svdq_quantize_w8a8(
-    input: torch.Tensor, smooth: torch.Tensor,
-    lora_down: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-  del smooth
+    input: torch.Tensor,
+    smooth: torch.Tensor,
+    lora_down: torch.Tensor | None,
+    identity_smooth: bool = False,
+    partial_amax: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+  del smooth, identity_smooth, partial_amax
   rows, channels = input.shape
   rows_pad = _w8a8_padded_rows(rows)
   rank = 0 if lora_down is None else lora_down.shape[0]
@@ -987,10 +1740,14 @@ def _fake_svdq_quantize_w8a8(
 
 
 def svdq_quantize_w8a8(
-    input: torch.Tensor,
-    smooth: torch.Tensor,
-    lora_down: torch.Tensor | None = None,
-    pad_rows: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+  input: torch.Tensor,
+  smooth: torch.Tensor,
+  lora_down: torch.Tensor | None = None,
+  pad_rows: bool = False,
+  *,
+  identity_smooth: bool = False,
+  partial_amax: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
   """Quantize an activation and compute the LoRA-down term in one fused kernel.
 
   :param input: BF16 activation ``[M,K]``.
@@ -998,6 +1755,10 @@ def svdq_quantize_w8a8(
   :param lora_down: Optional BF16 ``[R,K]`` down projection, already divided by ``smooth``.
   :param pad_rows: If `True`, return the 128-aligned padded outputs required by `svdq_gemm_w8a8`;
     otherwise slice rows back to M. Use `True` when composing producer and GEMM with ragged M.
+  :param identity_smooth: Skip smooth loads and division when construction metadata proves that
+    every smooth factor is one. Callers must not infer this flag by reading smooth during forward.
+  :param partial_amax: Optional FP32 ``[2*K/128, M_pad]`` partial row maxima emitted by a fused
+    GEMM epilogue; when given the amax kernel is skipped and the scales are reduced from it.
   :returns: ``(qact e4m3, ascales fp32, lora_act bf16 or None)`` with M or padded rows.
   """
   if input.dtype != torch.bfloat16 or input.dim() != 2:
@@ -1014,14 +1775,26 @@ def svdq_quantize_w8a8(
     if lora_down.shape[1] != input.shape[1] or not lora_down.is_contiguous():
       raise ValueError("svdq_quantize_w8a8 expects a contiguous lora_down of shape [R,K].")
   rows = input.shape[0]
+  if partial_amax is not None:
+    if not identity_smooth:
+      raise ValueError("partial_amax requires identity_smooth=True.")
+    rows_pad = _w8a8_padded_rows(rows)
+    if (partial_amax.dtype != torch.float32 or partial_amax.dim() != 2
+        or not partial_amax.is_contiguous() or partial_amax.shape[0] != 2 * input.shape[1] // 128
+        or partial_amax.shape[1] != rows_pad):
+      raise ValueError("svdq_quantize_w8a8 expects partial_amax of shape "
+                       f"[{2 * input.shape[1] // 128}, {rows_pad}] FP32.")
   if rows == 0:
     rank = 0 if lora_down is None else lora_down.shape[0]
     return (input.new_empty((0, input.shape[1]), dtype=torch.float8_e4m3fn),
             input.new_empty(0, dtype=torch.float32), input.new_empty(
               (0, rank), dtype=torch.bfloat16) if rank else None)
-  output, ascales, lora_act = torch.ops.cache_dit_cuda_ops.svdq_quantize_w8a8(input=input,
-                                                                              smooth=smooth,
-                                                                              lora_down=lora_down)
+  output, ascales, lora_act = torch.ops.cache_dit_cuda_ops.svdq_quantize_w8a8(
+    input=input,
+    smooth=smooth,
+    lora_down=lora_down,
+    identity_smooth=identity_smooth,
+    partial_amax=partial_amax)
   if pad_rows:
     return output, ascales, (lora_act if lora_down is not None else None)
   return output[:rows], ascales[:rows], (lora_act[:rows] if lora_down is not None else None)
@@ -1541,6 +2314,12 @@ __all__ = [
   "svdq_quantize_w4a4",
   "svdq_gemm_w8a8",
   "svdq_quantize_w8a8",
+  "svdq_gemm_w8a8_act",
+  "svdq_gemm_w8a8_residual",
+  "svdq_gemm_w8a8_gate_up",
+  "svdq_gemm_w8a8_qkv",
+  "svdq_quantize_w8a8_concat",
+  "svdq_lora_down_w8a8",
   "svdq_gemm_w4a8",
   "svdq_quantize_w4a8",
   "svdq_gemm_w6a6",

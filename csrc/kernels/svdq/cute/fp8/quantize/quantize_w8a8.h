@@ -20,6 +20,15 @@ namespace svdq::cute_kernels {
 int quantize_w8a8_k_splits(int M, int K);
 
 void quantize_w8a8(Tensor input, Tensor output, Tensor ascales, Tensor lora_down, Tensor lora_act,
-                   Tensor smooth, Tensor lora_scratch);
+                   Tensor smooth, Tensor lora_scratch, bool identity_smooth = false,
+                   Tensor partial_amax = {});
+
+// Two-input identity-smooth producer for [input_a | input_b] without materializing the concat.
+void quantize_w8a8_concat(Tensor input_a, Tensor input_b, Tensor smooth, Tensor lora_down,
+                          Tensor output, Tensor ascales, Tensor lora_act, Tensor lora_scratch,
+                          Tensor partial_amax, bool identity_smooth);
+
+// D-only producer: computes the BF16 LoRA-down term with the producer's exact reduction order.
+void lora_down_w8a8(Tensor input, Tensor lora_down, Tensor lora_act, Tensor lora_scratch);
 
 }  // namespace svdq::cute_kernels
