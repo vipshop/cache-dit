@@ -16,6 +16,41 @@ from .params import resolve_parallel_params
 logger = init_logger(__name__)
 
 
+def _validate_cfg_parallel_args(args, parallelism_config=None, extra_parallel_modules=None) -> int:
+  cfg_size = getattr(args, "cfg_parallel_size", 1)
+  configured_size = getattr(parallelism_config, "cfg_size", None) or 1
+  if cfg_size == 2 and parallelism_config is not None and configured_size != 2:
+    raise ValueError("--cfg-parallel-size 2 conflicts with the supplied parallelism_config.")
+  cfg_size = max(cfg_size, configured_size)
+  if cfg_size == 2:
+    if getattr(args, "auto", False):
+      raise ValueError("CFG parallelism does not currently support --auto block probing.")
+    if getattr(args, "executor", None) == "ray" or getattr(args, "launcher", None) == "ray":
+      raise ValueError("CFG parallelism requires torchrun and does not support Ray.")
+    if getattr(args, "ulysses_async", False) or getattr(parallelism_config, "ulysses_async", False):
+      raise ValueError("CFG parallelism requires synchronous Ulysses; disable ulysses_async.")
+    few_shot_compile = (getattr(args, "svdq_kwargs", None) or {}).get("few_shot_auto_compile",
+                                                                      False)
+    if few_shot_compile or any(
+        getattr(args, name, False) for name in (
+          "compile",
+          "cuda_graph",
+          "compile_text_encoder",
+          "compile_controlnet",
+          "compile_vae",
+        )):
+      raise ValueError("CFG parallelism requires eager execution; disable --compile-config and "
+                       "SVDQ few_shot_auto_compile.")
+    if extra_parallel_modules or any(
+        getattr(args, name, False) for name in (
+          "parallel_text_encoder",
+          "parallel_vae",
+          "parallel_controlnet",
+        )):
+      raise ValueError("CFG parallelism cannot parallelize extra pipeline components.")
+  return cfg_size
+
+
 def _resolve_cli_parallelism(args) -> None:
   """Resolve `--parallel-config` into the plain attributes the pipeline code reads.
 
@@ -59,13 +94,17 @@ def _resolve_cli_parallelism(args) -> None:
   if args.tp_sequence_parallel and degrees["tp"] <= 1:
     raise ValueError(
       f"--parallel-config tp_sequence_parallel=true requires tp > 1, got tp={degrees['tp']}.")
-  if args.parallel_type is not None:
+  cfg_size = getattr(args, "cfg_parallel_size", 1)
+  if cfg_size == 2 and os.environ.get("WORLD_SIZE") is None:
+    raise ValueError("--cfg-parallel-size 2 requires torchrun with an explicit WORLD_SIZE.")
+  if args.parallel_type is not None or cfg_size == 2:
+    product *= cfg_size
     # torchrun exports WORLD_SIZE; fail here rather than after the model has been loaded. Without it
     # (plain `python`), the world size is checked where the groups are built.
     world_size = os.environ.get("WORLD_SIZE")
     if world_size is not None and product != int(world_size):
       raise ValueError(f"--parallel-config degrees (ulysses={degrees['ulysses']},"
-                       f"ring={degrees['ring']},tp={degrees['tp']}) multiply to "
+                       f"ring={degrees['ring']},tp={degrees['tp']},cfg={cfg_size}) multiply to "
                        f"{product}, which must equal the world size {world_size}.")
 
 
@@ -140,9 +179,19 @@ def maybe_init_distributed(args=None):
   # Always use hybrid comm backend since there no side effect.
   backend = f"{cpu_full_backend},{platform_full_backend}"
   if args is not None:
-    if args.parallel_type is not None:
-      with suppress_stdout():
-        dist.init_process_group(backend=backend, )
+    cfg_size = _validate_cfg_parallel_args(args)
+    if getattr(args, "parallel_type", None) is not None or cfg_size == 2:
+      if cfg_size == 2:
+        degrees = getattr(args, "parallel_degrees", {})
+        expected = cfg_size * degrees.get("ulysses", 1) * degrees.get("ring", 1) * degrees.get(
+          "tp", 1)
+        world = dist.get_world_size() if dist.is_initialized() else int(
+          os.environ.get("WORLD_SIZE", "1"))
+        if world != expected:
+          raise ValueError(f"WORLD_SIZE={world} must equal the CFG/CP/TP product {expected}.")
+      if not dist.is_initialized():
+        with suppress_stdout():
+          dist.init_process_group(backend=backend, )
       rank, device = get_rank_device()
       current_platform.set_device(device)
       return rank, device

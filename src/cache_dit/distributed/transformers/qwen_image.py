@@ -77,15 +77,21 @@ class QwenImageContextParallelismPlanner(ContextParallelismPlanner):
         },
         "proj_out": _ContextParallelOutput(gather_dim=1, expected_dims=3),
       }
+      # The model passes the original text mask into every block, whereas the
+      # text hidden states stay sharded after block zero. Shard that mask at
+      # every block so its local key positions match the local text tokens.
+      _cp_plan["transformer_blocks.*"] = {
+        "encoder_hidden_states_mask":
+        _ContextParallelInput(split_dim=1, expected_dims=2, split_output=False),
+      }
 
     zero_cond_t = getattr(transformer, "zero_cond_t", False)
     if zero_cond_t:
       # modulate_index: [b, l=seq_len], Qwen-Image-Edit-2511
-      _cp_plan.update({
-        "transformer_blocks.*": {
-          "modulate_index": _ContextParallelInput(split_dim=1, expected_dims=2, split_output=False),
-        }
-      })
+      _cp_plan.setdefault("transformer_blocks.*",
+                          {})["modulate_index"] = _ContextParallelInput(split_dim=1,
+                                                                        expected_dims=2,
+                                                                        split_output=False)
 
     return _cp_plan
 

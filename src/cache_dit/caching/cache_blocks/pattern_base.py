@@ -230,6 +230,7 @@ class CachedBlocks_Pattern_Base(torch.nn.Module):
       (Fn_hidden_states_residual
        if not self.context_manager.is_l1_diff_enabled() else hidden_states),
       parallelized=self._is_parallelized(),
+      process_group=self._cache_process_group(),
       prefix=(f"{self.cache_prefix}_Fn_residual" if not self.context_manager.is_l1_diff_enabled()
               else f"{self.cache_prefix}_Fn_hidden_states"),
     )
@@ -318,7 +319,27 @@ class CachedBlocks_Pattern_Base(torch.nn.Module):
     )
 
   @torch.compiler.disable
+  def _cache_process_group(self):
+    config = getattr(self.transformer, "_parallelism_config", None)
+    if getattr(config, "cfg_size", None) == 2:
+      mesh = getattr(config, "_flat_mesh", None)
+      if mesh is not None and mesh.size() > 1:
+        return mesh.get_group()
+    return None
+
+  @torch.compiler.disable
   def _is_parallelized(self):
+    # CFG ranks own different conditioning branches and independent caches.
+    # Their residual differences must not be averaged over the default world
+    # group, unlike shards participating in the same model-parallel branch.
+    config = getattr(self.transformer, "_parallelism_config", None)
+    if getattr(config, "cfg_size", None) == 2:
+      # Never synchronize cache decisions between conditioning branches.
+      return self._cache_process_group() is not None
+    if (getattr(self, "_cfg_parallel_only", False)
+        or getattr(self.transformer, "_cfg_parallel_only", False)
+        or getattr(self.context_manager, "_cfg_parallel_only", False)):
+      return False
     # Compatible with distributed inference.
     return any((
       all((

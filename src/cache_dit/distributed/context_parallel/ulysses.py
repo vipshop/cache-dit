@@ -77,6 +77,14 @@ class UlyssesAttention(torch.autograd.Function):
     if _cp_config.ulysses_anything:
       q_splits, k_splits, v_splits = comm.resolve_uaa_splits(query, key, value)
 
+    # A broadcast-query key-padding mask (e.g. Qwen's [B,1,1,S_local])
+    # follows the sequence shards just like K/V. All-to-all concatenates
+    # those shards in rank order, so gather the mask in the same order.
+    # A caller-supplied global mask is already long enough and is untouched.
+    if (attn_mask is not None and attn_mask.ndim == 4 and attn_mask.shape[-2] == 1
+        and attn_mask.shape[-1] == key.shape[1]):
+      attn_mask = comm.all_gather_tensor_dim(attn_mask, dim=-1, dim_sizes=k_splits)
+
     if cp_gqa_strategy != "replicate_kv_sequence" and comm.fused_enabled:
       query, key, value = comm.send_qkv(query, key, value, seq_split_sizes=q_splits).wait()
     elif cp_gqa_strategy == "replicate_kv_sequence":

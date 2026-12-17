@@ -15,7 +15,7 @@ from .cache import (
 from .compile import _resolve_cli_compile
 from .extra import _resolve_cli_extra, parse_extra_params
 from .offload import _resolve_cli_offload, parse_offload_params
-from .parallel import _resolve_cli_parallelism
+from .parallel import _resolve_cli_parallelism, _validate_cfg_parallel_args
 from .params import pairs_parser, parse_attn_params, parse_cache_params
 from .quantize import _resolve_cli_quantization, parse_quant_communicate_params
 from .sampling import _resolve_cli_sampling, parse_sampling_params
@@ -204,6 +204,14 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
   )
 
   parser.add_argument(
+    "--cfg-parallel-size",
+    type=int,
+    choices=[1, 2],
+    default=1,
+    help="Run two classifier-free guidance branches with torchrun. Combine with explicit "
+    "model-parallel degrees in --parallel-config.",
+  )
+  parser.add_argument(
     "--parallel-config",
     "--parallel-params",
     dest="parallel_params",
@@ -364,6 +372,7 @@ def maybe_postprocess_args(args: argparse.Namespace) -> argparse.Namespace:
                      "ulysses_head_chunk_groups=1.")
   _resolve_cli_extra(args)
   _apply_attn_params(args)
+  _validate_cfg_parallel_args(args)
 
   raw_calibrator = args.calibrator_params
   args.calibrator = None

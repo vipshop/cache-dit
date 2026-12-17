@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "dataset_id": "cfg_pr_review_v1",
+  "design": "Three representative prompt/seed pairs per task, not a full cross-product of all seeds.",
+  "reference_images": {
+    "astronaut_moon": {
+      "path": "../../examples/data/minimax_h3/first_frame.png",
+      "sha256": "71526e705b958d29944aa97048f9057c49b89d08d82e9816ef1868cf8c13e504",
+      "source_repo_path": "examples/data/minimax_h3/first_frame.png",
+      "provenance": "Existing sample in the supplied Cache-DiT repository; no new external image download.",
+      "reuse_note": "The source repository asset retains its upstream terms; this manifest makes no new license claim."
+    }
+  },
+  "sampling_policy": "Runner records per-model resolution/steps/guidance/fps/frame count and holds them fixed across paired modes.",
+  "cases": [
+    {
+      "case_id": "text_to_image_geometry",
+      "task": "text_to_image",
+      "families": [
+        "zimage",
+        "qwen_image"
+      ],
+      "prompt": "A studio photograph of a red cube to the left of a blue sphere on a wooden table, a bright window in the background, precise geometry and soft natural shadows.",
+      "seed": 42,
+      "negative_prompt": "low quality, blurry, distorted, artifacts"
+    },
+    {
+      "case_id": "text_to_image_typography",
+      "task": "text_to_image",
+      "families": [
+        "zimage",
+        "qwen_image"
+      ],
+      "prompt": "A realistic street photograph of a small bookstore with a clearly readable sign saying HELLO, warm lights inside, bicycles near the door, daytime.",
+      "seed": 123,
+      "negative_prompt": "low quality, blurry, distorted, artifacts"
+    },
+    {
+      "case_id": "text_to_image_reflection",
+      "task": "text_to_image",
+      "families": [
+        "zimage",
+        "qwen_image"
+      ],
+      "prompt": "A cinematic photograph of an autonomous electric vehicle on a quiet road beside a lake at sunrise, mountains in the background, golden light and realistic reflections.",
+      "seed": 2026,
+      "negative_prompt": "low quality, blurry, distorted, artifacts"
+    },
+    {
+      "case_id": "image_edit_visor_color",
+      "task": "image_edit",
+      "families": [
+        "qwen_edit"
+      ],
+      "prompt": "Change the astronaut helmet visor from gold to blue. Preserve the astronaut, cracked egg, lunar terrain, lighting and framing.",
+      "seed": 42,
+      "negative_prompt": "low quality, blurry, distorted, artifacts",
+      "reference_image": "astronaut_moon",
+      "reference_image_sha256": "71526e705b958d29944aa97048f9057c49b89d08d82e9816ef1868cf8c13e504"
+    },
+    {
+      "case_id": "image_edit_add_flag",
+      "task": "image_edit",
+      "families": [
+        "qwen_edit"
+      ],
+      "prompt": "Add a small red flag planted in the lunar ground to the left of the astronaut. Preserve the astronaut and the rest of the scene.",
+      "seed": 123,
+      "negative_prompt": "low quality, blurry, distorted, artifacts",
+      "reference_image": "astronaut_moon",
+      "reference_image_sha256": "71526e705b958d29944aa97048f9057c49b89d08d82e9816ef1868cf8c13e504"
+    },
+    {
+      "case_id": "image_edit_background_planet",
+      "task": "image_edit",
+      "families": [
+        "qwen_edit"
+      ],
+      "prompt": "Add a small blue Earth in the dark sky above and to the right of the astronaut. Preserve the astronaut, cracked egg and lunar foreground.",
+      "seed": 2026,
+      "negative_prompt": "low quality, blurry, distorted, artifacts",
+      "reference_image": "astronaut_moon",
+      "reference_image_sha256": "71526e705b958d29944aa97048f9057c49b89d08d82e9816ef1868cf8c13e504"
+    },
+    {
+      "case_id": "image_to_video_wave",
+      "task": "image_to_video",
+      "families": [
+        "wan_i2v"
+      ],
+      "prompt": "The small astronaut slowly raises one hand and gives a gentle wave on the Moon. The camera remains still. Keep the character, cracked egg and lunar terrain consistent.",
+      "seed": 42,
+      "negative_prompt": "low quality, blurry, distorted, artifacts",
+      "reference_image": "astronaut_moon",
+      "reference_image_sha256": "71526e705b958d29944aa97048f9057c49b89d08d82e9816ef1868cf8c13e504"
+    },
+    {
+      "case_id": "image_to_video_dolly",
+      "task": "image_to_video",
+      "families": [
+        "wan_i2v"
+      ],
+      "prompt": "A slow cinematic camera dolly toward the small astronaut standing in a cracked egg on the Moon. The astronaut remains centered and still, with consistent lighting and shadows.",
+      "seed": 123,
+      "negative_prompt": "low quality, blurry, distorted, artifacts",
+      "reference_image": "astronaut_moon",
+      "reference_image_sha256": "71526e705b958d29944aa97048f9057c49b89d08d82e9816ef1868cf8c13e504"
+    },
+    {
+      "case_id": "image_to_video_pan",
+      "task": "image_to_video",
+      "families": [
+        "wan_i2v"
+      ],
+      "prompt": "The camera slowly pans left around the small astronaut on the lunar surface, revealing subtle depth in the rocks. Preserve the character appearance and avoid abrupt motion.",
+      "seed": 2026,
+      "negative_prompt": "low quality, blurry, distorted, artifacts",
+      "reference_image": "astronaut_moon",
+      "reference_image_sha256": "71526e705b958d29944aa97048f9057c49b89d08d82e9816ef1868cf8c13e504"
+    }
+  ]
+}

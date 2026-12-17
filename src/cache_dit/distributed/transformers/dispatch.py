@@ -80,7 +80,7 @@ def _parallelize_transformer_context(
       ulysses_head_chunk_groups=parallelism_config.ulysses_head_chunk_groups,
       extra_kwargs=dict(parallelism_config.extra_parallel_kwargs),
     )
-    if parallelism_config.hybrid_enabled():
+    if getattr(parallelism_config, "_cp_mesh", None) is not None:
       cp_config.setup(
         rank=parallelism_config._cp_rank,
         world_size=parallelism_config._cp_world_size,

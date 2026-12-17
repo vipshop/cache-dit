@@ -27,7 +27,7 @@ from .offload import (
   maybe_vae_tiling_or_slicing,
 )
 from ..utils import iter_transformer_modules, parse_text_encoder
-from .parallel import get_rank_device, prepare_extra_parallel_modules
+from .parallel import get_rank_device, prepare_extra_parallel_modules, _validate_cfg_parallel_args
 from .quantize import (
   _register_deferred_few_shot_pipeline_move_callbacks,
   _should_skip_initial_few_shot_pipeline_move,
@@ -325,12 +325,16 @@ def maybe_apply_optimization(
                                                or getattr(args, "compile_full_graph", False)):
     raise ValueError("cache v2 requires Python block dispatch and does not support CUDA Graph or "
                      "full_graph=True; use regional compile or mode=v1.")
+  cfg_size = _validate_cfg_parallel_args(args, kwargs.get("parallelism_config"),
+                                         kwargs.get("extra_parallel_modules"))
+  parallel_enabled = args.parallel_type is not None or cfg_size == 2 or kwargs.get(
+    "parallelism_config") is not None
   if getattr(args, "executor", None) == "ray":
     return _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs)
 
   quantize_config = None
   default_num_inference_steps = kwargs.pop("default_num_inference_steps", None)
-  if args.cache or args.parallel_type is not None:
+  if args.cache or parallel_enabled:
     # Construct acceleration configs from the unified CLI/launch arguments.
     cache_config = kwargs.pop("cache_config", None)
     parallelism_config = kwargs.pop("parallelism_config", None)
@@ -343,13 +347,13 @@ def maybe_apply_optimization(
     )
 
     def _prepare_distributed_size():
-      if args.parallel_type is not None:
+      if parallelism_config is None and parallel_enabled:
         world_size = dist.get_world_size() if dist.is_initialized() else 1
         degrees = args.parallel_degrees
-        product = degrees["ulysses"] * degrees["ring"] * degrees["tp"]
+        product = cfg_size * degrees["ulysses"] * degrees["ring"] * degrees["tp"]
         assert product == world_size, (
           f"--parallel-config degrees (ulysses={degrees['ulysses']},ring={degrees['ring']},"
-          f"tp={degrees['tp']}) multiply to {product}, which must equal the world size "
+          f"tp={degrees['tp']},cfg={cfg_size}) multiply to {product}, which must equal the world size "
           f"{world_size}.")
         # Inactive axes stay None so the pipeline does not build 1-rank groups for them.
         return tuple(degrees[axis] if axis in args.parallel_axes else None
@@ -360,7 +364,7 @@ def maybe_apply_optimization(
     resolved_cache_config = _build_dbcache_config(args, cache_config, default_num_inference_steps,
                                                   **kwargs)
     offload_defers_tp = bool(
-      (parallelism_config is not None or args.parallel_type is not None) and
+      parallel_enabled and
       (getattr(args, "adaln_online", False) or getattr(args, "adaln_host_residency", False)
        or getattr(args, "module_layerwise_cpu_offload", False)
        or getattr(args, "cpu_offload", False) or getattr(args, "sequential_cpu_offload", False)))
@@ -380,6 +384,7 @@ def maybe_apply_optimization(
           ulysses_size=ulysses_size,
           ring_size=ring_size,
           tp_size=tp_size,
+          cfg_size=cfg_size,
           local_weight_shards=args.local_weight_shards,
           tp_overlap=args.tp_overlap,
           tp_sequence_parallel=getattr(args, "tp_sequence_parallel", False),
@@ -393,10 +398,10 @@ def maybe_apply_optimization(
           ulysses_head_chunk_groups=args.ulysses_head_chunk_groups,
           ring_rotate_method=args.ring_rotate_method,
           ring_convert_to_fp32=not args.ring_no_convert_to_fp32,
-        ) if parallelism_config is None and args.parallel_type is not None else parallelism_config),
+        ) if parallelism_config is None and parallel_enabled else parallelism_config),
         quantize_config=quantize_config,
         # Allow attention backend for non-parallelism case
-        attention_backend=(None if args.parallel_type is not None else (args.attn or "native")),
+        attention_backend=(None if parallel_enabled else (args.attn or "native")),
         auto=getattr(args, "auto", False),
         probe_fake=getattr(args, "probe_fake", True),
         stacks_policy=getattr(args, "stacks_policy", "longest"),

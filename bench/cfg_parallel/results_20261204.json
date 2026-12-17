@@ -1,0 +1,2196 @@
+{
+  "baseline": "6ea929285c7ad5fed53ac4345b794e4daf1b77a3",
+  "tested_commit": "755635fbd456d172654ab6b6608185d52a23f1d1",
+  "main_jobs": 24,
+  "planned_variants": 48,
+  "metric_comparisons": 96,
+  "review_archive_sha256": "934063a21efd4bce1fff15b71781d2e94ecf2452f883f594658fa86c836a98f1",
+  "environment": {
+    "torch": "2.11.0+cu128",
+    "diffusers": "0.41.0",
+    "transformers": "5.20.2",
+    "accelerate": "1.15.0"
+  },
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "checkpoint_inputs": {
+    "verified_unique_bytes": 132781229740,
+    "verified_objects": 70,
+    "models": [
+      {
+        "repo": "Qwen/Qwen-Image",
+        "objects": 28,
+        "verified_objects": 28,
+        "bytes": 57704572655,
+        "complete": true
+      },
+      {
+        "repo": "Qwen/Qwen-Image-Edit",
+        "objects": 33,
+        "verified_objects": 33,
+        "bytes": 57718777827,
+        "complete": true
+      },
+      {
+        "repo": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+        "objects": 21,
+        "verified_objects": 21,
+        "bytes": 34201418474,
+        "complete": true
+      }
+    ],
+    "zimage_revision": "04cc4abb7c5069926f75c9bfde9ef43d49423021",
+    "sample_at_utc": "2026-12-04T08:28:56Z"
+  },
+  "model_component_identities": {
+    "qwen": {
+      "config_hashes": {
+        "model_index.json": "9fb9557c1e5bafb3a582af8407b5a7ad8a8bcbdb20dde4d248bbb4718e1654bd",
+        "transformer/config.json": "1bd1ef23f159b4eb3c894eaecc2ac2b9ab5ad31ca1bf8ecc0b0f71081f0730b5",
+        "vae/config.json": "e4e61b7553f930e9eabf8935f0a77e6d004cc3ee67a601a56ef03cc41ccada68"
+      },
+      "index_hashes": {
+        "transformer/diffusion_pytorch_model.safetensors.index.json": "adeb4aa7230a3940cdfb4f6d7be4131a13cd5275d612fb9f8be90ede8d965b29",
+        "text_encoder/model.safetensors.index.json": "4be35310ddc165e46e88de4c3fec8c1210014b0b8717f4544d82cc740814ae0c"
+      },
+      "weight_files": [
+        [
+          "text_encoder/model-00001-of-00004.safetensors",
+          4968243304
+        ],
+        [
+          "text_encoder/model-00002-of-00004.safetensors",
+          4991495816
+        ],
+        [
+          "text_encoder/model-00003-of-00004.safetensors",
+          4932751040
+        ],
+        [
+          "text_encoder/model-00004-of-00004.safetensors",
+          1691924384
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00001-of-00009.safetensors",
+          4989364312
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00002-of-00009.safetensors",
+          4984214160
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00003-of-00009.safetensors",
+          4946470000
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00004-of-00009.safetensors",
+          4984213736
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00005-of-00009.safetensors",
+          4946471896
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00006-of-00009.safetensors",
+          4946451560
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00007-of-00009.safetensors",
+          4908690520
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00008-of-00009.safetensors",
+          4984232856
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00009-of-00009.safetensors",
+          1170918840
+        ],
+        [
+          "vae/diffusion_pytorch_model.safetensors",
+          253806966
+        ]
+      ],
+      "weight_bytes": 57699249390,
+      "weight_hash_policy": "config/index SHA256; weight names and sizes only, not a hash of full weights"
+    },
+    "qwen-edit": {
+      "config_hashes": {
+        "model_index.json": "d41bd16f816a0b78c773bf2dce6feeff08aa1438065fa83fc3ccc4f6087c86c0",
+        "transformer/config.json": "249d908c3ec1ecef0998c6aca3571224ebeb5f504236e2752e1c3d651e4f0a09",
+        "vae/config.json": "4bcfd1c616b09ff99fbb2d759646d904d47e596ace2a0fa3bb9d258b321485e5"
+      },
+      "index_hashes": {
+        "transformer/diffusion_pytorch_model.safetensors.index.json": "adeb4aa7230a3940cdfb4f6d7be4131a13cd5275d612fb9f8be90ede8d965b29",
+        "text_encoder/model.safetensors.index.json": "4be35310ddc165e46e88de4c3fec8c1210014b0b8717f4544d82cc740814ae0c"
+      },
+      "weight_files": [
+        [
+          "text_encoder/model-00001-of-00004.safetensors",
+          4968243304
+        ],
+        [
+          "text_encoder/model-00002-of-00004.safetensors",
+          4991495816
+        ],
+        [
+          "text_encoder/model-00003-of-00004.safetensors",
+          4932751040
+        ],
+        [
+          "text_encoder/model-00004-of-00004.safetensors",
+          1691924384
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00001-of-00009.safetensors",
+          4989364312
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00002-of-00009.safetensors",
+          4984214160
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00003-of-00009.safetensors",
+          4946470000
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00004-of-00009.safetensors",
+          4984213736
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00005-of-00009.safetensors",
+          4946471896
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00006-of-00009.safetensors",
+          4946451560
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00007-of-00009.safetensors",
+          4908690520
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00008-of-00009.safetensors",
+          4984232856
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00009-of-00009.safetensors",
+          1170918840
+        ],
+        [
+          "vae/diffusion_pytorch_model.safetensors",
+          253806966
+        ]
+      ],
+      "weight_bytes": 57699249390,
+      "weight_hash_policy": "config/index SHA256; weight names and sizes only, not a hash of full weights"
+    },
+    "wan-i2v": {
+      "config_hashes": {
+        "model_index.json": "6a72faeb564b0e894aea8fc4ef27241106eb739e8584e869b61589a65473add7",
+        "transformer/config.json": "dc00d9866e72cf77db6b531aaa33be4dc7148fef9338442bd0ae9181f7075e9b",
+        "vae/config.json": "d996c340fe9a7df5d7371f76a7d8d6956f6c98256080074d8434fa5eeac11360"
+      },
+      "index_hashes": {
+        "transformer/diffusion_pytorch_model.safetensors.index.json": "d6c1f72d86fbddef8fb5ef1c03f5b56b2bfdb6ae58032db98c6019fd1dae9021",
+        "text_encoder/model.safetensors.index.json": "31c4c7bcce679eaa0dd4667462394ddb013dc2f748e0bffc893dc9146a320dab"
+      },
+      "weight_files": [
+        [
+          "text_encoder/model-00001-of-00003.safetensors",
+          4935812536
+        ],
+        [
+          "text_encoder/model-00002-of-00003.safetensors",
+          4983103192
+        ],
+        [
+          "text_encoder/model-00003-of-00003.safetensors",
+          1442935480
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00001-of-00005.safetensors",
+          4978254344
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00002-of-00005.safetensors",
+          4846784976
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00003-of-00005.safetensors",
+          4972658392
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00004-of-00005.safetensors",
+          4846785080
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00005-of-00005.safetensors",
+          354751840
+        ],
+        [
+          "vae/diffusion_pytorch_model.safetensors",
+          2818777808
+        ]
+      ],
+      "weight_bytes": 34179863648,
+      "weight_hash_policy": "config/index SHA256; weight names and sizes only, not a hash of full weights"
+    },
+    "zimage": {
+      "config_hashes": {
+        "model_index.json": "1dbd162955866394e55e1964aee83b367aaaf9304e0591bbb9c9e58c4ddfce32",
+        "transformer/config.json": "2cf1166cbc4a597de70c8f6ee9bc5e792a43a3eceb0ec0a2a3cd30591142443c",
+        "vae/config.json": "ad6f0acb584ceb3d136d1e32b684dec65db24bffe9223df2bac0b45539d4e6b5"
+      },
+      "index_hashes": {
+        "transformer/diffusion_pytorch_model.safetensors.index.json": "8edf79f7a11cc6dbc5f080f1f8bce44bfcd3c1d9a472d6724ff76b65b359fea4",
+        "text_encoder/model.safetensors.index.json": "6dc0981b8829fead746441f68f38f24c5ca4a3a66351f652c26c6df0efc43ab2"
+      },
+      "weight_files": [
+        [
+          ".parts/text_encoder/model-00001-of-00003.safetensors",
+          0
+        ],
+        [
+          ".parts/text_encoder/model-00002-of-00003.safetensors",
+          0
+        ],
+        [
+          ".parts/transformer/diffusion_pytorch_model-00001-of-00002.safetensors",
+          0
+        ],
+        [
+          ".parts/transformer/diffusion_pytorch_model-00002-of-00002.safetensors",
+          0
+        ],
+        [
+          ".parts/vae/diffusion_pytorch_model.safetensors",
+          0
+        ],
+        [
+          "text_encoder/model-00001-of-00003.safetensors",
+          3957900840
+        ],
+        [
+          "text_encoder/model-00002-of-00003.safetensors",
+          3987450520
+        ],
+        [
+          "text_encoder/model-00003-of-00003.safetensors",
+          99630640
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00001-of-00002.safetensors",
+          9973727144
+        ],
+        [
+          "transformer/diffusion_pytorch_model-00002-of-00002.safetensors",
+          2336146728
+        ],
+        [
+          "vae/diffusion_pytorch_model.safetensors",
+          167666902
+        ]
+      ],
+      "weight_bytes": 20522522774,
+      "weight_hash_policy": "config/index SHA256; weight names and sizes only, not a hash of full weights"
+    }
+  },
+  "rows": [
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_geometry",
+      "mode": "baseline",
+      "cache": "off",
+      "world_size": 1,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 22.09602026641369,
+      "stdev_seconds_slowest_rank": 0.0369535744234764,
+      "old_mean_seconds": 22.11418108851649,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.674687385559082
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 25.28515625
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "9b2bb7d2146b8156a3d62072fc0f653b87a293701d1312d97307dd5960bef7b5",
+            "a720781225f1d796ab8902ad1214e29de35e2e5cd9f5b7ba783302ba2ba4f1a5"
+          ]
+        ],
+        [
+          [
+            "9b2bb7d2146b8156a3d62072fc0f653b87a293701d1312d97307dd5960bef7b5",
+            "a720781225f1d796ab8902ad1214e29de35e2e5cd9f5b7ba783302ba2ba4f1a5"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "d03765aa5469de9a98f231e2b96a7ffcb6f49ee588ee39109f35ff1d5f3e31eb"
+    },
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_geometry",
+      "mode": "baseline",
+      "cache": "on",
+      "world_size": 1,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 10.013207918964326,
+      "stdev_seconds_slowest_rank": 0.00829056827623129,
+      "old_mean_seconds": 10.006859693676233,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.752568244934082
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 26.12109375
+      },
+      "primary_psnr_db": 23.748922348841404,
+      "primary_ssim": 0.8508994591159796,
+      "rank_hashes": [
+        [
+          [
+            "9347e10870116ba2c00d9bc4ab1a8628aabe3484778d75fd7e9e06c4d3652214",
+            "c264c021f1aebdd6495e7522671c6e274cdf21721c376043a26db154773c3073"
+          ]
+        ],
+        [
+          [
+            "9347e10870116ba2c00d9bc4ab1a8628aabe3484778d75fd7e9e06c4d3652214",
+            "c264c021f1aebdd6495e7522671c6e274cdf21721c376043a26db154773c3073"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "d03765aa5469de9a98f231e2b96a7ffcb6f49ee588ee39109f35ff1d5f3e31eb"
+    },
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_geometry",
+      "mode": "cfg2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 8.952247999142855,
+      "stdev_seconds_slowest_rank": 0.008765478306707535,
+      "old_mean_seconds": 8.93622204195708,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.67468786239624,
+        "1": 21.67468786239624
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.462890625,
+        "1": 24.4609375
+      },
+      "primary_psnr_db": 35.549085993119554,
+      "primary_ssim": 0.9731057194507011,
+      "rank_hashes": [
+        [
+          [
+            "40f330c2bdd1e9ed839fdf95ab5331f7681665195a79aa3ec5bfe06898f522c4",
+            "8fb44a55e64a757845f15a08bbb18c11d73ea2d66119ac13f6ce71de44956d4c"
+          ]
+        ],
+        [
+          [
+            "40f330c2bdd1e9ed839fdf95ab5331f7681665195a79aa3ec5bfe06898f522c4",
+            "8fb44a55e64a757845f15a08bbb18c11d73ea2d66119ac13f6ce71de44956d4c"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "0c82c6f7aeee788ef6f7e445cf8c60d3dc174e98d7a97a394d2a556ebdc1e7b9"
+    },
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_geometry",
+      "mode": "cfg2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 4.2229766715317965,
+      "stdev_seconds_slowest_rank": 0.02074386355896116,
+      "old_mean_seconds": 4.205175479408354,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.69305944442749,
+        "1": 21.692601680755615
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 25.15234375,
+        "1": 25.15234375
+      },
+      "primary_psnr_db": 23.88782493732679,
+      "primary_ssim": 0.8562408951089692,
+      "rank_hashes": [
+        [
+          [
+            "0dd4e5c3195cd87789b755204dc2866c231bcc1e2d3251b130fef9da323465fa",
+            "5038d61c3be23d67f6617a99349187d8d4965676298f9c9f0d7bddf00496716a"
+          ]
+        ],
+        [
+          [
+            "0dd4e5c3195cd87789b755204dc2866c231bcc1e2d3251b130fef9da323465fa",
+            "5038d61c3be23d67f6617a99349187d8d4965676298f9c9f0d7bddf00496716a"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "0c82c6f7aeee788ef6f7e445cf8c60d3dc174e98d7a97a394d2a556ebdc1e7b9"
+    },
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_reflection",
+      "mode": "baseline",
+      "cache": "off",
+      "world_size": 1,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 22.139613125938922,
+      "stdev_seconds_slowest_rank": 0.0024299706239950237,
+      "old_mean_seconds": 22.132032833527774,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.674668312072754
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 25.28515625
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "38f5db5fb3e3065b8b9dc34931bc58c15c02d733af65618177fce4be1bc212a5",
+            "283f62ada021d5ed34cd279ec7f816e475fb6fcc78dd77217093fe69e3ce0279"
+          ]
+        ],
+        [
+          [
+            "38f5db5fb3e3065b8b9dc34931bc58c15c02d733af65618177fce4be1bc212a5",
+            "283f62ada021d5ed34cd279ec7f816e475fb6fcc78dd77217093fe69e3ce0279"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "f2e6cb7ff1970342186b6aed490ade33de0ffe23012d6645c632d31b95ea7b93"
+    },
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_reflection",
+      "mode": "baseline",
+      "cache": "on",
+      "world_size": 1,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 10.013226807117462,
+      "stdev_seconds_slowest_rank": 0.0018542966983523417,
+      "old_mean_seconds": 10.004949462600052,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.752549171447754
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 26.12109375
+      },
+      "primary_psnr_db": 21.431128943356413,
+      "primary_ssim": 0.7382286762808374,
+      "rank_hashes": [
+        [
+          [
+            "5c1ba5f3ac8aa8781ae55c781197fe6762fee2b371df07cf91af1af348e47f2c",
+            "0bada7e0f750a90d1b56ae5ffd938049dc6a9e0d39c8e4e343ac83f8d31beec6"
+          ]
+        ],
+        [
+          [
+            "5c1ba5f3ac8aa8781ae55c781197fe6762fee2b371df07cf91af1af348e47f2c",
+            "0bada7e0f750a90d1b56ae5ffd938049dc6a9e0d39c8e4e343ac83f8d31beec6"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "f2e6cb7ff1970342186b6aed490ade33de0ffe23012d6645c632d31b95ea7b93"
+    },
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_reflection",
+      "mode": "cfg2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 8.967078012414277,
+      "stdev_seconds_slowest_rank": 0.0031822332594532714,
+      "old_mean_seconds": 8.962356207426637,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.674668788909912,
+        "1": 21.674668788909912
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.462890625,
+        "1": 24.4609375
+      },
+      "primary_psnr_db": 25.30572868426521,
+      "primary_ssim": 0.8999547800471542,
+      "rank_hashes": [
+        [
+          [
+            "695abbc939273f9d325d24c3bd6d37e32118fd3f51bc6120036a13ff568a99dc",
+            "069e1ddf97fcb0c703c0fd5916e9e1c9685387c288923af77a010de66e7c738a"
+          ]
+        ],
+        [
+          [
+            "695abbc939273f9d325d24c3bd6d37e32118fd3f51bc6120036a13ff568a99dc",
+            "069e1ddf97fcb0c703c0fd5916e9e1c9685387c288923af77a010de66e7c738a"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "033b41cf805bb84ee41fc566e50b125c777e28204e8a0a03898c1898b6123e93"
+    },
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_reflection",
+      "mode": "cfg2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 4.203610608819872,
+      "stdev_seconds_slowest_rank": 0.0029380324435476276,
+      "old_mean_seconds": 4.204451917903498,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.693040370941162,
+        "1": 21.692582607269287
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 25.15234375,
+        "1": 25.15234375
+      },
+      "primary_psnr_db": 21.13588757240219,
+      "primary_ssim": 0.7319842308126496,
+      "rank_hashes": [
+        [
+          [
+            "2b13190ff43d8c7132cff1bcc19559a664a41f4b5f381e49ebb00fbe614a33a8",
+            "b75c3911f8a57586c8436d0a85e506b132aad66668c3afa2ecb45aa2e5318256"
+          ]
+        ],
+        [
+          [
+            "2b13190ff43d8c7132cff1bcc19559a664a41f4b5f381e49ebb00fbe614a33a8",
+            "b75c3911f8a57586c8436d0a85e506b132aad66668c3afa2ecb45aa2e5318256"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "033b41cf805bb84ee41fc566e50b125c777e28204e8a0a03898c1898b6123e93"
+    },
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_typography",
+      "mode": "baseline",
+      "cache": "off",
+      "world_size": 1,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 22.132631288375705,
+      "stdev_seconds_slowest_rank": 0.00369783475507777,
+      "old_mean_seconds": 22.11655215686187,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.674663543701172
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 25.28515625
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "07365b0996cbca2c6614ed5bd91962f4ccb0887f40274aca9c264e3b0d550acf",
+            "e7595b885a157d6f9773778580db58e234bda79e68a790b40548a6d6f05ab3b5"
+          ]
+        ],
+        [
+          [
+            "07365b0996cbca2c6614ed5bd91962f4ccb0887f40274aca9c264e3b0d550acf",
+            "e7595b885a157d6f9773778580db58e234bda79e68a790b40548a6d6f05ab3b5"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "0baf9406261435ba22c3e5708137d10e89fb4e4f8110bdd870ad3fa23ea2a589"
+    },
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_typography",
+      "mode": "baseline",
+      "cache": "on",
+      "world_size": 1,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 10.008989917114377,
+      "stdev_seconds_slowest_rank": 0.0014253550501668135,
+      "old_mean_seconds": 10.008639093255624,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.752544403076172
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 26.12109375
+      },
+      "primary_psnr_db": 15.058374435745922,
+      "primary_ssim": 0.5011386014043904,
+      "rank_hashes": [
+        [
+          [
+            "a9b07cd10349aadabecb4bd5ac5942280e7ee5804eeaa71874193b02fb91fb6a",
+            "5030467962c0ecc732ef7569d21fdae8ceaebceb67067f4b10f427cff811aa9b"
+          ]
+        ],
+        [
+          [
+            "a9b07cd10349aadabecb4bd5ac5942280e7ee5804eeaa71874193b02fb91fb6a",
+            "5030467962c0ecc732ef7569d21fdae8ceaebceb67067f4b10f427cff811aa9b"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "0baf9406261435ba22c3e5708137d10e89fb4e4f8110bdd870ad3fa23ea2a589"
+    },
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_typography",
+      "mode": "cfg2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 8.947517247870564,
+      "stdev_seconds_slowest_rank": 0.005946566027941853,
+      "old_mean_seconds": 8.941309263231233,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.67466402053833,
+        "1": 21.67466402053833
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.462890625,
+        "1": 24.4609375
+      },
+      "primary_psnr_db": 16.44965288059843,
+      "primary_ssim": 0.5626015513798587,
+      "rank_hashes": [
+        [
+          [
+            "c3eabaf53579dd8bdd4aeb3460c4cffd6c6ec94d8a1b6d99e465078568b1a660",
+            "d54f72378e97d9c8825271c3cac4c4b9abd4317d6282b0e3acdc1591c1903098"
+          ]
+        ],
+        [
+          [
+            "c3eabaf53579dd8bdd4aeb3460c4cffd6c6ec94d8a1b6d99e465078568b1a660",
+            "d54f72378e97d9c8825271c3cac4c4b9abd4317d6282b0e3acdc1591c1903098"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ece651f31c5befb05b81e6e0bda995f1fd31db9b00afcc634526428e792f8729"
+    },
+    {
+      "family": "zimage",
+      "case_id": "text_to_image_typography",
+      "mode": "cfg2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 4.2204084186814725,
+      "stdev_seconds_slowest_rank": 0.01621458606950784,
+      "old_mean_seconds": 4.202991501428187,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.69303560256958,
+        "1": 21.692577838897705
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 25.15234375,
+        "1": 25.15234375
+      },
+      "primary_psnr_db": 14.56214166595318,
+      "primary_ssim": 0.47791316611112816,
+      "rank_hashes": [
+        [
+          [
+            "9d9d65bbbb5fee1f5dde088a84f925acc4363a1f13b2dd8307ac967c21947687",
+            "ef54f77faba4ff959b120969fc085581ebeef5836155382e9ce9f48331e5fe30"
+          ]
+        ],
+        [
+          [
+            "9d9d65bbbb5fee1f5dde088a84f925acc4363a1f13b2dd8307ac967c21947687",
+            "ef54f77faba4ff959b120969fc085581ebeef5836155382e9ce9f48331e5fe30"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ece651f31c5befb05b81e6e0bda995f1fd31db9b00afcc634526428e792f8729"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_geometry",
+      "mode": "tp2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 81.56543537555262,
+      "stdev_seconds_slowest_rank": 0.25322793657955106,
+      "old_mean_seconds": 79.3146256157197,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.45432138442993,
+        "1": 23.45432138442993
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.130859375,
+        "1": 24.130859375
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "90a155ec7da81548234c708247ced44faffc02b892a3b388eb770a25e9f7c8cd",
+            "78412d5fa65b63f7ed5a57ac82418ecf70480804a50e2354cee3022e81943baf"
+          ]
+        ],
+        [
+          [
+            "90a155ec7da81548234c708247ced44faffc02b892a3b388eb770a25e9f7c8cd",
+            "78412d5fa65b63f7ed5a57ac82418ecf70480804a50e2354cee3022e81943baf"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "25325a258105211cb5e12e5d2cb2c56746930e2955affade8ebcc416bf19f32a"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_geometry",
+      "mode": "tp2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 28.63193336315453,
+      "stdev_seconds_slowest_rank": 0.7358333856111066,
+      "old_mean_seconds": 29.138446934288368,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.556999683380127,
+        "1": 23.556999683380127
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.248046875,
+        "1": 24.248046875
+      },
+      "primary_psnr_db": 29.553441563875825,
+      "primary_ssim": 0.971567770205347,
+      "rank_hashes": [
+        [
+          [
+            "43bb7c43448b54606d7c14fb72ad7d5d92df919a74dc691b7cab0e0d5baf5703",
+            "9a6d72cd85b5d4f7631fc80b08b29c3df031aba5d4a150adc248eaff8f98f6dc"
+          ]
+        ],
+        [
+          [
+            "43bb7c43448b54606d7c14fb72ad7d5d92df919a74dc691b7cab0e0d5baf5703",
+            "9a6d72cd85b5d4f7631fc80b08b29c3df031aba5d4a150adc248eaff8f98f6dc"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "25325a258105211cb5e12e5d2cb2c56746930e2955affade8ebcc416bf19f32a"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_geometry",
+      "mode": "cfg2tp2",
+      "cache": "off",
+      "world_size": 4,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 41.694009670987725,
+      "stdev_seconds_slowest_rank": 0.31882082074324186,
+      "old_mean_seconds": 41.87045303708874,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.45432138442993,
+        "1": 23.45432138442993,
+        "2": 23.45432138442993,
+        "3": 23.45432138442993
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.130859375,
+        "1": 24.130859375,
+        "2": 24.130859375,
+        "3": 24.130859375
+      },
+      "primary_psnr_db": "Infinity",
+      "primary_ssim": 1.0,
+      "rank_hashes": [
+        [
+          [
+            "90a155ec7da81548234c708247ced44faffc02b892a3b388eb770a25e9f7c8cd",
+            "78412d5fa65b63f7ed5a57ac82418ecf70480804a50e2354cee3022e81943baf"
+          ]
+        ],
+        [
+          [
+            "90a155ec7da81548234c708247ced44faffc02b892a3b388eb770a25e9f7c8cd",
+            "78412d5fa65b63f7ed5a57ac82418ecf70480804a50e2354cee3022e81943baf"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "083deb13c3073b6dbac1ccf92ec40ea70bf940c1afbe2cf5107c2d8586532629"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_geometry",
+      "mode": "cfg2tp2",
+      "cache": "on",
+      "world_size": 4,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 15.022482221480459,
+      "stdev_seconds_slowest_rank": 0.056637644281374494,
+      "old_mean_seconds": 15.120583968237042,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.510050296783447,
+        "1": 23.510050296783447,
+        "2": 23.509708881378174,
+        "3": 23.509708881378174
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.201171875,
+        "1": 24.201171875,
+        "2": 24.203125,
+        "3": 24.203125
+      },
+      "primary_psnr_db": 29.553441563875825,
+      "primary_ssim": 0.971567770205347,
+      "rank_hashes": [
+        [
+          [
+            "43bb7c43448b54606d7c14fb72ad7d5d92df919a74dc691b7cab0e0d5baf5703",
+            "9a6d72cd85b5d4f7631fc80b08b29c3df031aba5d4a150adc248eaff8f98f6dc"
+          ]
+        ],
+        [
+          [
+            "43bb7c43448b54606d7c14fb72ad7d5d92df919a74dc691b7cab0e0d5baf5703",
+            "9a6d72cd85b5d4f7631fc80b08b29c3df031aba5d4a150adc248eaff8f98f6dc"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "083deb13c3073b6dbac1ccf92ec40ea70bf940c1afbe2cf5107c2d8586532629"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_reflection",
+      "mode": "tp2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 79.39880172442645,
+      "stdev_seconds_slowest_rank": 0.013368500927253776,
+      "old_mean_seconds": 80.81911741290241,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.454267978668213,
+        "1": 23.454267978668213
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.130859375,
+        "1": 24.130859375
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "ac1f21dab9717c98e9ced3cc88336f09dfe5e526b393345c150d6e7b2872ee16",
+            "2db25f90253a4a6f9d9cabdaf986cbcf51abef4fae1fe30c2224c3ceaedb1a2e"
+          ]
+        ],
+        [
+          [
+            "ac1f21dab9717c98e9ced3cc88336f09dfe5e526b393345c150d6e7b2872ee16",
+            "2db25f90253a4a6f9d9cabdaf986cbcf51abef4fae1fe30c2224c3ceaedb1a2e"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "89d1c7ae7434f43bb5f1a76e237d8f20881c444db7ea85a54aae7732d984c481"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_reflection",
+      "mode": "tp2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 29.163243937306106,
+      "stdev_seconds_slowest_rank": 0.8324356548574612,
+      "old_mean_seconds": 29.49932866706513,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.556923389434814,
+        "1": 23.556923389434814
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.248046875,
+        "1": 24.248046875
+      },
+      "primary_psnr_db": 31.087273999441017,
+      "primary_ssim": 0.9635742829747437,
+      "rank_hashes": [
+        [
+          [
+            "e5738cc43f99d844ca62ae5189fdf48d4e369e450d3078f225e0681d073bb1fc",
+            "3e8132431084e3cde2ed9a7c6b3e8903c0916cb26f64ab8f3a4450061cd69d08"
+          ]
+        ],
+        [
+          [
+            "e5738cc43f99d844ca62ae5189fdf48d4e369e450d3078f225e0681d073bb1fc",
+            "3e8132431084e3cde2ed9a7c6b3e8903c0916cb26f64ab8f3a4450061cd69d08"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "89d1c7ae7434f43bb5f1a76e237d8f20881c444db7ea85a54aae7732d984c481"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_reflection",
+      "mode": "cfg2tp2",
+      "cache": "off",
+      "world_size": 4,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 41.99788786377758,
+      "stdev_seconds_slowest_rank": 0.024311268964421397,
+      "old_mean_seconds": 41.920798033475876,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.454267978668213,
+        "1": 23.454267978668213,
+        "2": 23.454267978668213,
+        "3": 23.454267978668213
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.130859375,
+        "1": 24.130859375,
+        "2": 24.130859375,
+        "3": 24.130859375
+      },
+      "primary_psnr_db": "Infinity",
+      "primary_ssim": 1.0,
+      "rank_hashes": [
+        [
+          [
+            "ac1f21dab9717c98e9ced3cc88336f09dfe5e526b393345c150d6e7b2872ee16",
+            "2db25f90253a4a6f9d9cabdaf986cbcf51abef4fae1fe30c2224c3ceaedb1a2e"
+          ]
+        ],
+        [
+          [
+            "ac1f21dab9717c98e9ced3cc88336f09dfe5e526b393345c150d6e7b2872ee16",
+            "2db25f90253a4a6f9d9cabdaf986cbcf51abef4fae1fe30c2224c3ceaedb1a2e"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "0fac23f27d6408cfdca61fe547786afd6ab4a1e901b42cc5bc623e376e80b61d"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_reflection",
+      "mode": "cfg2tp2",
+      "cache": "on",
+      "world_size": 4,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 15.223881974350661,
+      "stdev_seconds_slowest_rank": 0.09294739925206667,
+      "old_mean_seconds": 15.312782074557617,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.509974002838135,
+        "1": 23.509974002838135,
+        "2": 23.509853839874268,
+        "3": 23.509853839874268
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.201171875,
+        "1": 24.201171875,
+        "2": 24.201171875,
+        "3": 24.201171875
+      },
+      "primary_psnr_db": 31.087273999441017,
+      "primary_ssim": 0.9635742829747437,
+      "rank_hashes": [
+        [
+          [
+            "e5738cc43f99d844ca62ae5189fdf48d4e369e450d3078f225e0681d073bb1fc",
+            "3e8132431084e3cde2ed9a7c6b3e8903c0916cb26f64ab8f3a4450061cd69d08"
+          ]
+        ],
+        [
+          [
+            "e5738cc43f99d844ca62ae5189fdf48d4e369e450d3078f225e0681d073bb1fc",
+            "3e8132431084e3cde2ed9a7c6b3e8903c0916cb26f64ab8f3a4450061cd69d08"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "0fac23f27d6408cfdca61fe547786afd6ab4a1e901b42cc5bc623e376e80b61d"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_typography",
+      "mode": "tp2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 79.7240775572136,
+      "stdev_seconds_slowest_rank": 0.06327583680065758,
+      "old_mean_seconds": 79.39850963652134,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.454254627227783,
+        "1": 23.454254627227783
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.130859375,
+        "1": 24.130859375
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "4aca3a09b63f1cd6f06bc36a8bc3154d7c464f6617a0efeddf65fdea08c04738",
+            "19d6c81ae37d657688d5df4c83e5d176006eb3193ec14c939b32c190a901277f"
+          ]
+        ],
+        [
+          [
+            "4aca3a09b63f1cd6f06bc36a8bc3154d7c464f6617a0efeddf65fdea08c04738",
+            "19d6c81ae37d657688d5df4c83e5d176006eb3193ec14c939b32c190a901277f"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ee09725d76d332bfa4fa90cc0886d7111cac4673c38bf3c33bcd48b6965f8349"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_typography",
+      "mode": "tp2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 29.350662050768733,
+      "stdev_seconds_slowest_rank": 0.8136252608517801,
+      "old_mean_seconds": 29.072978409705684,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.556904315948486,
+        "1": 23.556904315948486
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.248046875,
+        "1": 24.248046875
+      },
+      "primary_psnr_db": 19.254600058332553,
+      "primary_ssim": 0.8047871862469935,
+      "rank_hashes": [
+        [
+          [
+            "b55ab97a86004dcc578efbebf52b8b0d1e84defc70cfc070218dd84922a370be",
+            "eda05f5059afc499de6730e26715780f3b335a2d70af6cbaa78dd495413ab75c"
+          ]
+        ],
+        [
+          [
+            "b55ab97a86004dcc578efbebf52b8b0d1e84defc70cfc070218dd84922a370be",
+            "eda05f5059afc499de6730e26715780f3b335a2d70af6cbaa78dd495413ab75c"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ee09725d76d332bfa4fa90cc0886d7111cac4673c38bf3c33bcd48b6965f8349"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_typography",
+      "mode": "cfg2tp2",
+      "cache": "off",
+      "world_size": 4,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 42.064334192313254,
+      "stdev_seconds_slowest_rank": 0.2620191415860075,
+      "old_mean_seconds": 41.68469146429561,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.454254627227783,
+        "1": 23.454254627227783,
+        "2": 23.454254627227783,
+        "3": 23.454254627227783
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.12890625,
+        "1": 24.12890625,
+        "2": 24.130859375,
+        "3": 24.130859375
+      },
+      "primary_psnr_db": "Infinity",
+      "primary_ssim": 1.0,
+      "rank_hashes": [
+        [
+          [
+            "4aca3a09b63f1cd6f06bc36a8bc3154d7c464f6617a0efeddf65fdea08c04738",
+            "19d6c81ae37d657688d5df4c83e5d176006eb3193ec14c939b32c190a901277f"
+          ]
+        ],
+        [
+          [
+            "4aca3a09b63f1cd6f06bc36a8bc3154d7c464f6617a0efeddf65fdea08c04738",
+            "19d6c81ae37d657688d5df4c83e5d176006eb3193ec14c939b32c190a901277f"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ed3d686958b8aaeb7fda7ecaaeec8e0e0d6cd704737483fa132aa8c575571113"
+    },
+    {
+      "family": "qwen",
+      "case_id": "text_to_image_typography",
+      "mode": "cfg2tp2",
+      "cache": "on",
+      "world_size": 4,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 15.219446055591106,
+      "stdev_seconds_slowest_rank": 0.027918330603063337,
+      "old_mean_seconds": 15.132720661349595,
+      "peak_allocated_gib_by_rank": {
+        "0": 23.509954929351807,
+        "1": 23.509954929351807,
+        "2": 23.509840488433838,
+        "3": 23.509840488433838
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 24.201171875,
+        "1": 24.201171875,
+        "2": 24.201171875,
+        "3": 24.201171875
+      },
+      "primary_psnr_db": 19.254600058332553,
+      "primary_ssim": 0.8047871862469935,
+      "rank_hashes": [
+        [
+          [
+            "b55ab97a86004dcc578efbebf52b8b0d1e84defc70cfc070218dd84922a370be",
+            "eda05f5059afc499de6730e26715780f3b335a2d70af6cbaa78dd495413ab75c"
+          ]
+        ],
+        [
+          [
+            "b55ab97a86004dcc578efbebf52b8b0d1e84defc70cfc070218dd84922a370be",
+            "eda05f5059afc499de6730e26715780f3b335a2d70af6cbaa78dd495413ab75c"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ed3d686958b8aaeb7fda7ecaaeec8e0e0d6cd704737483fa132aa8c575571113"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_add_flag",
+      "mode": "tp2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 81.95786974113435,
+      "stdev_seconds_slowest_rank": 0.024451802362424908,
+      "old_mean_seconds": 81.13067054306157,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.41594648361206,
+        "1": 21.41594648361206
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.1015625,
+        "1": 22.1015625
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "25842790ff094007511e1e095e7f43637c2e98b9177d00ea6701fa6a8d6acec4",
+            "e176cf6c80681dcabe7df387bc90f566188771cf47aa5550f8427a01beba402d"
+          ]
+        ],
+        [
+          [
+            "25842790ff094007511e1e095e7f43637c2e98b9177d00ea6701fa6a8d6acec4",
+            "e176cf6c80681dcabe7df387bc90f566188771cf47aa5550f8427a01beba402d"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "7e324a2342a8b19f1d0b957563c5730b928ae066c599a0223984e1aaa4062666"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_add_flag",
+      "mode": "tp2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 32.247707810252905,
+      "stdev_seconds_slowest_rank": 0.21321463332162988,
+      "old_mean_seconds": 32.57405454409309,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.425438404083252,
+        "1": 21.425438404083252
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.115234375,
+        "1": 22.115234375
+      },
+      "primary_psnr_db": 31.744010673063823,
+      "primary_ssim": 0.9607428988391234,
+      "rank_hashes": [
+        [
+          [
+            "056054e12b4f4c0762ca380f1878108175b38255a80b895955e3fbc7016d4933",
+            "5d65a75524250d82e43ae39e58de169d998eb4b9c9c7e23130e53a58434eec6f"
+          ]
+        ],
+        [
+          [
+            "056054e12b4f4c0762ca380f1878108175b38255a80b895955e3fbc7016d4933",
+            "5d65a75524250d82e43ae39e58de169d998eb4b9c9c7e23130e53a58434eec6f"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "7e324a2342a8b19f1d0b957563c5730b928ae066c599a0223984e1aaa4062666"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_add_flag",
+      "mode": "cfg2tp2",
+      "cache": "off",
+      "world_size": 4,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 43.92607276700437,
+      "stdev_seconds_slowest_rank": 0.028648365385743644,
+      "old_mean_seconds": 43.112392058596015,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.41594648361206,
+        "1": 21.41594648361206,
+        "2": 21.416182041168213,
+        "3": 21.416182041168213
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.099609375,
+        "1": 22.099609375,
+        "2": 22.099609375,
+        "3": 22.099609375
+      },
+      "primary_psnr_db": "Infinity",
+      "primary_ssim": 1.0,
+      "rank_hashes": [
+        [
+          [
+            "25842790ff094007511e1e095e7f43637c2e98b9177d00ea6701fa6a8d6acec4",
+            "e176cf6c80681dcabe7df387bc90f566188771cf47aa5550f8427a01beba402d"
+          ]
+        ],
+        [
+          [
+            "25842790ff094007511e1e095e7f43637c2e98b9177d00ea6701fa6a8d6acec4",
+            "e176cf6c80681dcabe7df387bc90f566188771cf47aa5550f8427a01beba402d"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "b859073d50be6f3a50ac13b04735ec09fc868899960d8e348c0658837b1c6a10"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_add_flag",
+      "mode": "cfg2tp2",
+      "cache": "on",
+      "world_size": 4,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 16.838698890525848,
+      "stdev_seconds_slowest_rank": 0.055730599320393516,
+      "old_mean_seconds": 16.450178510742262,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.42530107498169,
+        "1": 21.42530107498169,
+        "2": 21.42530107498169,
+        "3": 21.42530107498169
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.111328125,
+        "1": 22.111328125,
+        "2": 22.111328125,
+        "3": 22.111328125
+      },
+      "primary_psnr_db": 31.744010673063823,
+      "primary_ssim": 0.9607428988391234,
+      "rank_hashes": [
+        [
+          [
+            "056054e12b4f4c0762ca380f1878108175b38255a80b895955e3fbc7016d4933",
+            "5d65a75524250d82e43ae39e58de169d998eb4b9c9c7e23130e53a58434eec6f"
+          ]
+        ],
+        [
+          [
+            "056054e12b4f4c0762ca380f1878108175b38255a80b895955e3fbc7016d4933",
+            "5d65a75524250d82e43ae39e58de169d998eb4b9c9c7e23130e53a58434eec6f"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "b859073d50be6f3a50ac13b04735ec09fc868899960d8e348c0658837b1c6a10"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_background_planet",
+      "mode": "tp2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 81.82452620891854,
+      "stdev_seconds_slowest_rank": 0.2667751164368887,
+      "old_mean_seconds": 81.76621454907581,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.415940761566162,
+        "1": 21.415940761566162
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.1015625,
+        "1": 22.1015625
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "5b5d5b636a79354c2734adcd8330b8784227fce55692524d20991316e519515b",
+            "3ed3f8969e4da6e97abec9d9eea9ab5a02b41e16f2e6af13bdbeb5fb5183f1ea"
+          ]
+        ],
+        [
+          [
+            "5b5d5b636a79354c2734adcd8330b8784227fce55692524d20991316e519515b",
+            "3ed3f8969e4da6e97abec9d9eea9ab5a02b41e16f2e6af13bdbeb5fb5183f1ea"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "b4fd9f6f65b69d83a29c2b54f88bea2978f8c61b71b0f2222fb5f119e8b1fa9e"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_background_planet",
+      "mode": "tp2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 30.95524104591459,
+      "stdev_seconds_slowest_rank": 0.4155593599704553,
+      "old_mean_seconds": 30.06763514969498,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.425445079803467,
+        "1": 21.425445079803467
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.115234375,
+        "1": 22.115234375
+      },
+      "primary_psnr_db": 21.058248237774976,
+      "primary_ssim": 0.8670360337252468,
+      "rank_hashes": [
+        [
+          [
+            "ce7aedb2a26c5e5969897b96f97fd8bc80346de357b9f22a953d4b372f08813f",
+            "c422cd541f772d8cf3e8b6356600fb3ce19f11c25b3db1483dec80960f39d636"
+          ]
+        ],
+        [
+          [
+            "ce7aedb2a26c5e5969897b96f97fd8bc80346de357b9f22a953d4b372f08813f",
+            "c422cd541f772d8cf3e8b6356600fb3ce19f11c25b3db1483dec80960f39d636"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "b4fd9f6f65b69d83a29c2b54f88bea2978f8c61b71b0f2222fb5f119e8b1fa9e"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_background_planet",
+      "mode": "cfg2tp2",
+      "cache": "off",
+      "world_size": 4,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 43.14927931595594,
+      "stdev_seconds_slowest_rank": 0.17008331082068429,
+      "old_mean_seconds": 42.38604023074731,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.415940761566162,
+        "1": 21.415940761566162,
+        "2": 21.416188716888428,
+        "3": 21.416188716888428
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.099609375,
+        "1": 22.099609375,
+        "2": 22.099609375,
+        "3": 22.099609375
+      },
+      "primary_psnr_db": "Infinity",
+      "primary_ssim": 1.0,
+      "rank_hashes": [
+        [
+          [
+            "5b5d5b636a79354c2734adcd8330b8784227fce55692524d20991316e519515b",
+            "3ed3f8969e4da6e97abec9d9eea9ab5a02b41e16f2e6af13bdbeb5fb5183f1ea"
+          ]
+        ],
+        [
+          [
+            "5b5d5b636a79354c2734adcd8330b8784227fce55692524d20991316e519515b",
+            "3ed3f8969e4da6e97abec9d9eea9ab5a02b41e16f2e6af13bdbeb5fb5183f1ea"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "75794aacc880c2d3dfc18f45eb054754bbf2949f90259c4f11990467c74b78bf"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_background_planet",
+      "mode": "cfg2tp2",
+      "cache": "on",
+      "world_size": 4,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 15.70771363703534,
+      "stdev_seconds_slowest_rank": 0.12203780078499257,
+      "old_mean_seconds": 15.454339606920257,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.425445079803467,
+        "1": 21.425307750701904,
+        "2": 21.425307750701904,
+        "3": 21.425307750701904
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.11328125,
+        "1": 22.111328125,
+        "2": 22.111328125,
+        "3": 22.111328125
+      },
+      "primary_psnr_db": 21.058248237774976,
+      "primary_ssim": 0.8670360337252468,
+      "rank_hashes": [
+        [
+          [
+            "ce7aedb2a26c5e5969897b96f97fd8bc80346de357b9f22a953d4b372f08813f",
+            "c422cd541f772d8cf3e8b6356600fb3ce19f11c25b3db1483dec80960f39d636"
+          ]
+        ],
+        [
+          [
+            "ce7aedb2a26c5e5969897b96f97fd8bc80346de357b9f22a953d4b372f08813f",
+            "c422cd541f772d8cf3e8b6356600fb3ce19f11c25b3db1483dec80960f39d636"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "75794aacc880c2d3dfc18f45eb054754bbf2949f90259c4f11990467c74b78bf"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_visor_color",
+      "mode": "tp2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 81.86626798380166,
+      "stdev_seconds_slowest_rank": 0.18528552893041594,
+      "old_mean_seconds": 81.0787043897435,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.415957927703857,
+        "1": 21.415957927703857
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.1015625,
+        "1": 22.1015625
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "2e1c49312d07589e4bbffba8cc91a2332d34f4d0916932ccd3cf676a1b9f3897",
+            "77edcc3198671d56c90eb26acf521ca310792b262642ab12bdc7e08bffcf529c"
+          ]
+        ],
+        [
+          [
+            "2e1c49312d07589e4bbffba8cc91a2332d34f4d0916932ccd3cf676a1b9f3897",
+            "77edcc3198671d56c90eb26acf521ca310792b262642ab12bdc7e08bffcf529c"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "b8016a6ccb4e637c1d669f6ca331015c7e7d68a9191f61598ffa6c92aa553f6d"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_visor_color",
+      "mode": "tp2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 30.2646829392761,
+      "stdev_seconds_slowest_rank": 0.9255112826033998,
+      "old_mean_seconds": 29.98606858891435,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.425425052642822,
+        "1": 21.425425052642822
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.115234375,
+        "1": 22.115234375
+      },
+      "primary_psnr_db": 27.644932981629758,
+      "primary_ssim": 0.9486158206661921,
+      "rank_hashes": [
+        [
+          [
+            "992fb5bbb9e3ee808e18a86da651494f561cb31f6f1e8af46b9e34be0da5b19d",
+            "63a70e4c48dd864e73899afc3f3870fcfc24a76df968ece03be08addb41b7ee0"
+          ]
+        ],
+        [
+          [
+            "992fb5bbb9e3ee808e18a86da651494f561cb31f6f1e8af46b9e34be0da5b19d",
+            "63a70e4c48dd864e73899afc3f3870fcfc24a76df968ece03be08addb41b7ee0"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "b8016a6ccb4e637c1d669f6ca331015c7e7d68a9191f61598ffa6c92aa553f6d"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_visor_color",
+      "mode": "cfg2tp2",
+      "cache": "off",
+      "world_size": 4,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 43.033478825353086,
+      "stdev_seconds_slowest_rank": 0.27471423597282235,
+      "old_mean_seconds": 42.58397469902411,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.415957927703857,
+        "1": 21.415957927703857,
+        "2": 21.416168689727783,
+        "3": 21.416168689727783
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.099609375,
+        "1": 22.099609375,
+        "2": 22.099609375,
+        "3": 22.099609375
+      },
+      "primary_psnr_db": "Infinity",
+      "primary_ssim": 1.0,
+      "rank_hashes": [
+        [
+          [
+            "2e1c49312d07589e4bbffba8cc91a2332d34f4d0916932ccd3cf676a1b9f3897",
+            "77edcc3198671d56c90eb26acf521ca310792b262642ab12bdc7e08bffcf529c"
+          ]
+        ],
+        [
+          [
+            "2e1c49312d07589e4bbffba8cc91a2332d34f4d0916932ccd3cf676a1b9f3897",
+            "77edcc3198671d56c90eb26acf521ca310792b262642ab12bdc7e08bffcf529c"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ccff0fc52d4e6a6af2b5e13f16846e8cb013f7fed9d58cf3b898a473d692421b"
+    },
+    {
+      "family": "qwen-edit",
+      "case_id": "image_edit_visor_color",
+      "mode": "cfg2tp2",
+      "cache": "on",
+      "world_size": 4,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 15.914712051860988,
+      "stdev_seconds_slowest_rank": 0.015871093863955608,
+      "old_mean_seconds": 15.729182003298774,
+      "peak_allocated_gib_by_rank": {
+        "0": 21.425425052642822,
+        "1": 21.42528772354126,
+        "2": 21.42528772354126,
+        "3": 21.42528772354126
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 22.11328125,
+        "1": 22.111328125,
+        "2": 22.111328125,
+        "3": 22.111328125
+      },
+      "primary_psnr_db": 27.644932981629758,
+      "primary_ssim": 0.9486158206661921,
+      "rank_hashes": [
+        [
+          [
+            "992fb5bbb9e3ee808e18a86da651494f561cb31f6f1e8af46b9e34be0da5b19d",
+            "63a70e4c48dd864e73899afc3f3870fcfc24a76df968ece03be08addb41b7ee0"
+          ]
+        ],
+        [
+          [
+            "992fb5bbb9e3ee808e18a86da651494f561cb31f6f1e8af46b9e34be0da5b19d",
+            "63a70e4c48dd864e73899afc3f3870fcfc24a76df968ece03be08addb41b7ee0"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ccff0fc52d4e6a6af2b5e13f16846e8cb013f7fed9d58cf3b898a473d692421b"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_dolly",
+      "mode": "baseline",
+      "cache": "off",
+      "world_size": 1,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 12.048033694270998,
+      "stdev_seconds_slowest_rank": 0.028319184669438894,
+      "old_mean_seconds": 12.054726964561269,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.50308609008789
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.421875
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "3c00a165d61f14323a8c35acdd14cdca1a2a400b3f24b00747beeca2f5e28a6a",
+            "ba2d90f6319af3ada0075b9be2a2db0386dfeb47f2e79de599187de08014365d"
+          ]
+        ],
+        [
+          [
+            "3c00a165d61f14323a8c35acdd14cdca1a2a400b3f24b00747beeca2f5e28a6a",
+            "ba2d90f6319af3ada0075b9be2a2db0386dfeb47f2e79de599187de08014365d"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "91c609cdd1b5ef7e27e8859ae52bbaf381fac04de6087736be0e837c4a9ab876"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_dolly",
+      "mode": "baseline",
+      "cache": "on",
+      "world_size": 1,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 6.66187308402732,
+      "stdev_seconds_slowest_rank": 0.03246695744725021,
+      "old_mean_seconds": 6.666980195790529,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.556769847869873
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.365234375
+      },
+      "primary_psnr_db": 32.136421414525074,
+      "primary_ssim": 0.960701584822357,
+      "rank_hashes": [
+        [
+          [
+            "b7bd51265f0ab50cb1b723fe19ed6a9ef2c7e37ba668299a718e2071618c9bf7",
+            "b21e5e6a7085f3f97438ffb6ead7c745c3c0ff6baf758ac5cc326e4b271f1270"
+          ]
+        ],
+        [
+          [
+            "b7bd51265f0ab50cb1b723fe19ed6a9ef2c7e37ba668299a718e2071618c9bf7",
+            "b21e5e6a7085f3f97438ffb6ead7c745c3c0ff6baf758ac5cc326e4b271f1270"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "91c609cdd1b5ef7e27e8859ae52bbaf381fac04de6087736be0e837c4a9ab876"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_dolly",
+      "mode": "cfg2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 7.745481952093542,
+      "stdev_seconds_slowest_rank": 0.04320767678537914,
+      "old_mean_seconds": 7.786802859976888,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.504292011260986,
+        "1": 13.502849578857422
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.3515625,
+        "1": 14.421875
+      },
+      "primary_psnr_db": "Infinity",
+      "primary_ssim": 1.0,
+      "rank_hashes": [
+        [
+          [
+            "3c00a165d61f14323a8c35acdd14cdca1a2a400b3f24b00747beeca2f5e28a6a",
+            "ba2d90f6319af3ada0075b9be2a2db0386dfeb47f2e79de599187de08014365d"
+          ]
+        ],
+        [
+          [
+            "3c00a165d61f14323a8c35acdd14cdca1a2a400b3f24b00747beeca2f5e28a6a",
+            "ba2d90f6319af3ada0075b9be2a2db0386dfeb47f2e79de599187de08014365d"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ba8f4bb4ecc46ab954c0bf75c20e193c29a28355e97d2036b618ab7b1f64e77b"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_dolly",
+      "mode": "cfg2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        123
+      ],
+      "mean_seconds_slowest_rank": 5.0153620396740735,
+      "stdev_seconds_slowest_rank": 0.0320226651265836,
+      "old_mean_seconds": 5.042581526329741,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.531261920928955,
+        "1": 13.53176498413086
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.435546875,
+        "1": 14.435546875
+      },
+      "primary_psnr_db": 32.136421414525074,
+      "primary_ssim": 0.960701584822357,
+      "rank_hashes": [
+        [
+          [
+            "b7bd51265f0ab50cb1b723fe19ed6a9ef2c7e37ba668299a718e2071618c9bf7",
+            "b21e5e6a7085f3f97438ffb6ead7c745c3c0ff6baf758ac5cc326e4b271f1270"
+          ]
+        ],
+        [
+          [
+            "b7bd51265f0ab50cb1b723fe19ed6a9ef2c7e37ba668299a718e2071618c9bf7",
+            "b21e5e6a7085f3f97438ffb6ead7c745c3c0ff6baf758ac5cc326e4b271f1270"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ba8f4bb4ecc46ab954c0bf75c20e193c29a28355e97d2036b618ab7b1f64e77b"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_pan",
+      "mode": "baseline",
+      "cache": "off",
+      "world_size": 1,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 12.065305504016578,
+      "stdev_seconds_slowest_rank": 0.026820951791296174,
+      "old_mean_seconds": 12.073961599962786,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.50308609008789
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.421875
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "5742a9cfa6d47bbb9810d7004120d5f932f16eee2a62e7547d8179d204088106",
+            "364afa1776fc3e09f652314d692db0cfe7a318a88ef271a2ce234d023b93c458"
+          ]
+        ],
+        [
+          [
+            "5742a9cfa6d47bbb9810d7004120d5f932f16eee2a62e7547d8179d204088106",
+            "364afa1776fc3e09f652314d692db0cfe7a318a88ef271a2ce234d023b93c458"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "6a80829ccc6a93ed2b6fbb54c6434357455036c13a03f6274aa8c1bc2f9206d9"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_pan",
+      "mode": "baseline",
+      "cache": "on",
+      "world_size": 1,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 6.6779100354760885,
+      "stdev_seconds_slowest_rank": 0.052580906720713194,
+      "old_mean_seconds": 6.6958760127890855,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.556327819824219
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.490234375
+      },
+      "primary_psnr_db": 28.686269651880863,
+      "primary_ssim": 0.9480487403092894,
+      "rank_hashes": [
+        [
+          [
+            "f0be3ebec39215c8379ebaeadda74c86bc49d15d825aef998c67fd117b7055ec",
+            "9974f27b1419ecd5fba6e5b62e6ba1b0bdd062a2b162a77c20df96c06f529a9f"
+          ]
+        ],
+        [
+          [
+            "f0be3ebec39215c8379ebaeadda74c86bc49d15d825aef998c67fd117b7055ec",
+            "9974f27b1419ecd5fba6e5b62e6ba1b0bdd062a2b162a77c20df96c06f529a9f"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "6a80829ccc6a93ed2b6fbb54c6434357455036c13a03f6274aa8c1bc2f9206d9"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_pan",
+      "mode": "cfg2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 7.763815010432154,
+      "stdev_seconds_slowest_rank": 0.024423868880029804,
+      "old_mean_seconds": 7.744282487547025,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.502849578857422,
+        "1": 13.504292011260986
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.421875,
+        "1": 14.3515625
+      },
+      "primary_psnr_db": "Infinity",
+      "primary_ssim": 1.0,
+      "rank_hashes": [
+        [
+          [
+            "5742a9cfa6d47bbb9810d7004120d5f932f16eee2a62e7547d8179d204088106",
+            "364afa1776fc3e09f652314d692db0cfe7a318a88ef271a2ce234d023b93c458"
+          ]
+        ],
+        [
+          [
+            "5742a9cfa6d47bbb9810d7004120d5f932f16eee2a62e7547d8179d204088106",
+            "364afa1776fc3e09f652314d692db0cfe7a318a88ef271a2ce234d023b93c458"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "e3ba5ffbe6b52a59eb7e9483fc32e1ac7659b6175c7b6ee5b72c93ff76ee63ab"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_pan",
+      "mode": "cfg2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        2026
+      ],
+      "mean_seconds_slowest_rank": 5.021268203854561,
+      "stdev_seconds_slowest_rank": 0.02354856905705613,
+      "old_mean_seconds": 5.030991498380899,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.53176498413086,
+        "1": 13.531261920928955
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.435546875,
+        "1": 14.435546875
+      },
+      "primary_psnr_db": 28.686269651880863,
+      "primary_ssim": 0.9480487403092894,
+      "rank_hashes": [
+        [
+          [
+            "f0be3ebec39215c8379ebaeadda74c86bc49d15d825aef998c67fd117b7055ec",
+            "9974f27b1419ecd5fba6e5b62e6ba1b0bdd062a2b162a77c20df96c06f529a9f"
+          ]
+        ],
+        [
+          [
+            "f0be3ebec39215c8379ebaeadda74c86bc49d15d825aef998c67fd117b7055ec",
+            "9974f27b1419ecd5fba6e5b62e6ba1b0bdd062a2b162a77c20df96c06f529a9f"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "e3ba5ffbe6b52a59eb7e9483fc32e1ac7659b6175c7b6ee5b72c93ff76ee63ab"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_wave",
+      "mode": "baseline",
+      "cache": "off",
+      "world_size": 1,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 12.067888488061726,
+      "stdev_seconds_slowest_rank": 0.021594255253009405,
+      "old_mean_seconds": 12.032538019120693,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.50308609008789
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.421875
+      },
+      "primary_psnr_db": null,
+      "primary_ssim": null,
+      "rank_hashes": [
+        [
+          [
+            "93c6d9a4a94f0104373813d0d2879dd714c57fc7a620a0795e7d77ba1599b3a3",
+            "2262493abbec532012df2e1b019a9194ed0a488710be31b61ed670fc55305d1d"
+          ]
+        ],
+        [
+          [
+            "93c6d9a4a94f0104373813d0d2879dd714c57fc7a620a0795e7d77ba1599b3a3",
+            "2262493abbec532012df2e1b019a9194ed0a488710be31b61ed670fc55305d1d"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "3be53157645b7f46daa70c9f133db221dde6a7fd4092134ed1e2dc6ac9d49f4e"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_wave",
+      "mode": "baseline",
+      "cache": "on",
+      "world_size": 1,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 6.689135918859392,
+      "stdev_seconds_slowest_rank": 0.046949137479932734,
+      "old_mean_seconds": 6.6972471694462,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.556769847869873
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.365234375
+      },
+      "primary_psnr_db": 29.300149881427412,
+      "primary_ssim": 0.9575794926698513,
+      "rank_hashes": [
+        [
+          [
+            "1bd00956a706308a47e7afa8b1f0ec617462e5ac22cbf2e48757f916e45c2cca",
+            "c718b8a60480eda4683630904eb968e65448f12f795dd03df1400935d7b94cee"
+          ]
+        ],
+        [
+          [
+            "1bd00956a706308a47e7afa8b1f0ec617462e5ac22cbf2e48757f916e45c2cca",
+            "c718b8a60480eda4683630904eb968e65448f12f795dd03df1400935d7b94cee"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "3be53157645b7f46daa70c9f133db221dde6a7fd4092134ed1e2dc6ac9d49f4e"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_wave",
+      "mode": "cfg2",
+      "cache": "off",
+      "world_size": 2,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 7.822234976105392,
+      "stdev_seconds_slowest_rank": 0.09272789648938841,
+      "old_mean_seconds": 7.746667589293793,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.503803730010986,
+        "1": 13.504390716552734
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.421875,
+        "1": 14.3515625
+      },
+      "primary_psnr_db": "Infinity",
+      "primary_ssim": 1.0,
+      "rank_hashes": [
+        [
+          [
+            "93c6d9a4a94f0104373813d0d2879dd714c57fc7a620a0795e7d77ba1599b3a3",
+            "2262493abbec532012df2e1b019a9194ed0a488710be31b61ed670fc55305d1d"
+          ]
+        ],
+        [
+          [
+            "93c6d9a4a94f0104373813d0d2879dd714c57fc7a620a0795e7d77ba1599b3a3",
+            "2262493abbec532012df2e1b019a9194ed0a488710be31b61ed670fc55305d1d"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ef574af2ecc102978cc368c1bdf23cb6aeb580579211d52b559d83aa5984ee8e"
+    },
+    {
+      "family": "wan-i2v",
+      "case_id": "image_to_video_wave",
+      "mode": "cfg2",
+      "cache": "on",
+      "world_size": 2,
+      "seeds": [
+        42
+      ],
+      "mean_seconds_slowest_rank": 4.999231765512377,
+      "stdev_seconds_slowest_rank": 0.028614456270483105,
+      "old_mean_seconds": 5.03462836612016,
+      "peak_allocated_gib_by_rank": {
+        "0": 13.53176498413086,
+        "1": 13.53176498413086
+      },
+      "peak_reserved_gib_by_rank": {
+        "0": 14.435546875,
+        "1": 14.435546875
+      },
+      "primary_psnr_db": 29.300149881427412,
+      "primary_ssim": 0.9575794926698513,
+      "rank_hashes": [
+        [
+          [
+            "1bd00956a706308a47e7afa8b1f0ec617462e5ac22cbf2e48757f916e45c2cca",
+            "c718b8a60480eda4683630904eb968e65448f12f795dd03df1400935d7b94cee"
+          ]
+        ],
+        [
+          [
+            "1bd00956a706308a47e7afa8b1f0ec617462e5ac22cbf2e48757f916e45c2cca",
+            "c718b8a60480eda4683630904eb968e65448f12f795dd03df1400935d7b94cee"
+          ]
+        ]
+      ],
+      "same_as_november_hashes": true,
+      "original_summary_sha256": "ef574af2ecc102978cc368c1bdf23cb6aeb580579211d52b559d83aa5984ee8e"
+    }
+  ]
+}

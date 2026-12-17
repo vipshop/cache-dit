@@ -1162,6 +1162,7 @@ class CachedAdapter:
     transformer.forward = functools.update_wrapper(patched_forward, new_forward_with_hf_hook)
 
     transformer._original_forward = original_forward
+    transformer._cache_dit_cached_forward = transformer.forward
     transformer._is_cached = True
 
     # Releasing the cache takes the auto adapter's probe guard with it, so wiring the cache again
@@ -1328,9 +1329,24 @@ class CachedAdapter:
         del transformer._cache_dit_cache_mode
       if hasattr(transformer, "_original_forward"):
         original_forward = transformer._original_forward
-        transformer.forward = (original_forward.__get__(transformer) if hasattr(
-          original_forward, "__get__") else original_forward)
+        cached_forward = getattr(transformer, "_cache_dit_cached_forward", None)
+        registry = getattr(transformer, "_cache_dit_hook", None)
+        # CP may have wrapped the cached forward at the transformer root.
+        # Splice out just that cached callable, keeping CP split/gather hooks.
+        restored_in_chain = False
+        if getattr(transformer, "_cache_dit_preserve_model_parallel",
+                   False) and registry is not None:
+          for fn_ref in registry._fn_refs:
+            if fn_ref.forward is cached_forward:
+              fn_ref.forward = original_forward
+              restored_in_chain = True
+              break
+        if not restored_in_chain:
+          transformer.forward = (original_forward.__get__(transformer) if hasattr(
+            original_forward, "__get__") else original_forward)
         del transformer._original_forward
+      if hasattr(transformer, "_cache_dit_cached_forward"):
+        del transformer._cache_dit_cached_forward
       if hasattr(transformer, "_is_cached"):
         del transformer._is_cached
       if hasattr(transformer, "_context_manager"):
