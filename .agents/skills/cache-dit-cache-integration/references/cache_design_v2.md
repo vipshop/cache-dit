@@ -525,7 +525,8 @@ explicit axes 与未知轴边界、scheduling field 优先级/冲突校验、显
 （含 HiDream/WanAnimate2 canonicalizing surface）与 v1 auto 探测流名隔离；其余族行为由
 `test_cache_v2_{basic,kv,stream,state}_functors.py` 与 `test_model_normallization_passes.py` 覆盖。
 完整 API 回归必须从仓库根目录运行，避免工作区同名源码目录遮蔽已安装包；真实权重 E2E 仅 FLUX.1-dev /
-Qwen-Image-2.1 有本地权重时按覆盖矩阵补测。
+Qwen-Image-2.1 有本地权重时按覆盖矩阵补测，其余模型按 ModelScope 下载流程尝试补测；无法下载权重时，
+CPU tiny 模拟/契约守门测试就是所有模型（v1/v2）的最低覆盖基线。
 
 ### compile 状态（2026-12-15）
 

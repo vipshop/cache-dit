@@ -155,8 +155,8 @@ user-invocable: true
 **路线决定（2026-12-17）**：除上述已明确 out-of-scope 的项外，v2 剩余问题主要是**测试覆盖/验证矩阵缺口**，不是已知架构阻塞；`mode` 默认值仍为 v1，短期内不会切默认，至少等到 **cache-dit v2.0.0** 再评估。
 
 **测试覆盖重点与权重缺失处理（2026-12-17）**：
-- **18 个已迁移 normalized-v2 家族的真机 E2E**：本地权重缺失时按 `cache-dit-model-integration` skill 的 `references/model_download.md` 获取权重（ModelScope 优先：先核对精确 repo id，再 `modelscope-hub download --model <repo> --local_dir <dir>`；不存在时走 hf-mirror 的 `hf download` fallback；运行时不联网下载）。
-- **其他模型家族 / default-contract adapter 的盘点和 E2E**：模型数量过多且多数非当前热点，**只做 CPU tiny 模拟 / contract 守门测试**，不要求为每个模型补真机权重 E2E；仅对当前热点重点模型按需再补真机臂。
+- **18 个已迁移 normalized-v2 家族的真机 E2E**：优先按 `cache-dit-model-integration` skill 的 `references/model_download.md` 获取权重并补真机 E2E（ModelScope 优先：先核对精确 repo id，再 `modelscope-hub download --model <repo> --local_dir <dir>`；不存在时走 hf-mirror 的 `hf download` fallback；运行时不联网下载）；**确实无法下载时，至少保留 CPU tiny 模拟测试即可满足最低覆盖**，不要因缺权重阻塞或静默标为已覆盖。
+- **所有模型（cache v1/v2）通用最低基线**：每个模型至少要有 CPU tiny 模拟 / contract 守门测试（循环 I/O、`mc=0`、命中/forced 统计、生命周期/错误路径）；其他模型家族 / default-contract adapter 数量多且多数非当前热点，只要求这个 CPU 基线即可，不要求为每个模型补真机权重 E2E；仅当前热点重点模型按需再补真机臂。
 - **后续真正有意义的测试重点**：并行组合、量化、`AutoBlockAdapter` × Cache V2、生命周期/错误路径、集成入口（Ray / serve / CLI），逐步把覆盖矩阵中的这些 lane 从 ❓ 收口为 ✅ 或明确拒绝。
 
 ## 7. 找候选论文（外部索引）

@@ -13,9 +13,10 @@
 > 缺口，不是已知架构阻塞；`mode` 默认仍为 v1，短期不会切默认，至少等到 cache-dit v2.0.0 再评估。
 > **测试重点与权重缺失处理（2026-12-17）**：后续优先测试并行组合、量化、`AutoBlockAdapter` × Cache V2、
 > 生命周期/错误路径、集成入口（Ray / serve / CLI）。18 个已迁移 normalized-v2 家族的真机 E2E 本地缺权重时，
-> 按 `cache-dit-model-integration` skill 的 `references/model_download.md` 走 ModelScope 优先（`modelscope-hub`）
-> / hf-mirror fallback 下载并用环境变量接入；其他模型家族/default-contract adapter 数量多、多数非热点，
-> 只做 CPU tiny 模拟 / contract 守门测试，不要求全量真机 E2E。
+> 先按 `cache-dit-model-integration` skill 的 `references/model_download.md` 走 ModelScope 优先（`modelscope-hub`）
+> / hf-mirror fallback 尝试下载并用环境变量接入；**确实无法下载的，至少保留 CPU tiny 模拟测试即可满足最低覆盖**。
+> **所有模型（cache v1/v2）的通用最低基线**都是 CPU tiny 模拟 / contract 守门测试；其他模型家族/default-contract
+> adapter 数量多、多数非热点，只做该 CPU 基线即可，不要求全量真机 E2E。
 
 ## 0. 状态图例与通用验收纪律
 
@@ -57,7 +58,7 @@
 |---|---|---|
 | 单卡 v2 eager / compile（stock FLUX.1-dev、stock Qwen-Image-2.1） | ✅ verified | `tests/api/test_cache_v2.py`（170 passed，含 18 compile 相关；`CUDA_VISIBLE_DEVICES=""` 下 compile 子集 18 passed）；E2E 见 `.tmp/v2_guards/flux_v2*.log` / `.tmp/v2_guards/qwen21_v2*.log`：FLUX v2 eager 9.72s / fp8+compile 4.18s，Qwen21 v2 6.34s / fp8+compile 3.47s |
 | 单卡 v2 生命周期 / 模式继承 / 多 stack / CP residual hook CPU 单测 | ✅ verified | `tests/api/test_cache_v2.py`（tiny CPU 模型，非真机权重） |
-| 18 个 v1 functor 族 × normalized-v2 surface 全量迁移 | ✅ CPU tiny（2026-12-16） | 每族注册 `v2-normalized` surface（17 个按精确 target 自动挂载 + Qwen-Image 2.1 显式 `qwen_image21.cp`）：`tests/api/test_cache_v2_normalized_passes.py`（全部 18 族 lifecycle/显式 `allowed_parallel_axes`/scheduling field 优先级与冲突/legacy→v2 绑定、basic/stream/state 族的 `mc=0` 逐比特与真实命中、排除 `_is_patched`、auto eager+deferred 含 HiDream/WanAnimate2 canonicalize、显式契约冲突与 CP requires）；`test_cache_v2_{basic,kv,stream,state}_functors.py` 覆盖各族行为；HiDream/BriaFibo/WanVACE 由 safe full-compute 改为常规命中。仍无真机权重 E2E |
+| 18 个 v1 functor 族 × normalized-v2 surface 全量迁移 | ✅ CPU tiny（2026-12-16） | 每族注册 `v2-normalized` surface（17 个按精确 target 自动挂载 + Qwen-Image 2.1 显式 `qwen_image21.cp`）：`tests/api/test_cache_v2_normalized_passes.py`（全部 18 族 lifecycle/显式 `allowed_parallel_axes`/scheduling field 优先级与冲突/legacy→v2 绑定、basic/stream/state 族的 `mc=0` 逐比特与真实命中、排除 `_is_patched`、auto eager+deferred 含 HiDream/WanAnimate2 canonicalize、显式契约冲突与 CP requires）；`test_cache_v2_{basic,kv,stream,state}_functors.py` 覆盖各族行为；HiDream/BriaFibo/WanVACE 由 safe full-compute 改为常规命中。真机 E2E 缺权重时按 ModelScope 流程尝试下载，无法下载时 CPU tiny 模拟测试即可满足最低覆盖 |
 | Qwen-Image-2.1 normalized-v2 `cp_ulysses` 2-rank parity | ✅ verified（tiny） | `tests/parallelism/test_qwenimage21_cp_normalized_tiny.py`：2 GPU，with/without KV cache 与 mask，`cached_steps>0` 命中档，KV head sharding 断言；需补真机权重 E2E |
 | CP 真机 E2E（Ulysses2 × v2 × eager/compile） | ✅ verified（2 rank） | `.tmp/v2_guards/qwen21_v2_cp2*.log` / `.tmp/v2_guards/flux_v2_cp2*.log`（2026-12-16 无 env，GPU 6/7）：FLUX.1-dev `flux` 1024²×28 CP2+compile 5.27s vs 单卡 eager 9.72s（PSNR/SSIM 见 `CACHE_API_V2.md`）；Qwen-Image-2.1 `qwen_image_21` 1024²×40 CP2 4.14s / CP2+compile 3.66s vs 单卡 6.34s；stats 与单卡一致（7980/4620/140/60/0 与 6400/2370/200/130/10），`cached_steps>0`、无 `recompile_limit`；目检正常 |
 | FLUX.1-dev CP4 / Ring-only / USP 真机 E2E（无 env） | ✅ verified（2026-12-16） | `.tmp/v2_parallel_extend/`：CP4（`ulysses=4`）eager 3.54s / compile 3.18s；ring=4 eager 4.31s / compile 4.07s；ring=2 eager 5.46s / compile 4.99s；USP（`ulysses=2,ring=2`）eager 3.56s / compile 3.36s。stats 全为 `7980/4620/140/60/0`，每个 rank 一致（`CACHE_DIT_FORCE_ONLY_RANK0_LOGGING=0` 采集）；PSNR/SSIM 见 `CACHE_API_V2.md`，目检正常；默认 native attention 后端 |
@@ -68,7 +69,7 @@
 | auto adapter × `float8_per_row` × {CP2, TP2, CP2+TP2} × {eager, compile}（FLUX/Qwen21） | ✅ verified（2026-12-16） | `.tmp/v2_auto_parallel/`：FLUX auto+fp8 CP2 5.31 / 3.32s、TP2 5.85 / 3.28s、CP2+TP2 3.66 / 2.37s（两 context：`transformer_blocks` 2660/1580/140/60/0 + `single_transformer_blocks` 5320/3100/140/60/0）；Qwen21 3.62 / 2.53s、4.64 / 2.94s、2.72 / 2.51s（stats `6400/2370/200/130/10`）；每 rank 一致，PSNR/SSIM 见 `CACHE_API_V2.md`，目检正常。FLUX auto 需 `stacks_policy=all`（默认 longest 只缓存 single stack，残差 >0.12 零命中）；Qwen21 延迟 auto 现于并行前应用注册归一化 recipe，落 `qwen_image21.cp` surface（CPU 守门 `test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surface`）；2 GPU 复测 CP2+fp8 eager 3.60s、stats 同旧值，输出图与旧运行逐字节一致（`.tmp/v2_auto_parallel/qwen21_auto_fp8_cp2_eager_review.png`） |
 | 量化（TorchAO / cache-dit native / SVDQuant / MXFP4） | ⚠️ partial | TorchAO `float8_per_row` × v2 × {eager, compile} 已真机（2026-12-16，FLUX/Qwen21，见 §2）；SVDQ / native FP8/FP4 / MXFP4 / INT8/INT4 未验证；`enable_cache` 在 CLI 中先于量化 |
 | Layerwise offload（含各 offload 变体） | ⚠️ partial | generic `layerwise` × v2 × {eager, +compile} × {async, sync} 已真机（2026-12-16，FLUX，见 §2）；其余 offload 变体未验证 |
-| 更多模型 E2E | ⚠️ partial | 仅 stock FLUX / Qwen-Image-2.1 有真机 v2 E2E；18 个 v1 functor 族已有注册 normalized-v2 surface 并有 CPU tiny 验收（2026-12-16），其真机 E2E 后续按 `cache-dit-model-integration/references/model_download.md` 的 ModelScope 流程补权重；其他 default-contract 模型以 CPU tiny 模拟/契约审计为主，不追求全量真机 E2E；`tools/v2_adapter_audit.py` 当前 81 前缀 / 16 个源码显式 contract / 17 个按 target 自动挂载 surface / 无 recipe 的普通 adapter 保持 default contract 待 CPU 盘点 |
+| 更多模型 E2E | ⚠️ partial | 仅 stock FLUX / Qwen-Image-2.1 有真机 v2 E2E；18 个 v1 functor 族已有注册 normalized-v2 surface 并有 CPU tiny 验收（2026-12-16），真机 E2E 按 `cache-dit-model-integration/references/model_download.md` 的 ModelScope 流程尝试补权重，无法下载时保留 CPU tiny 模拟测试即可；所有模型（v1/v2）同理至少要有 CPU tiny 模拟/契约守门测试，其他 default-contract 模型不追求全量真机 E2E；`tools/v2_adapter_audit.py` 当前 81 前缀 / 16 个源码显式 contract / 17 个按 target 自动挂载 surface / 无 recipe 的普通 adapter 保持 default contract 待 CPU 盘点 |
 | 已知 v2 边界与限制 | ⛔ / ⚠️ | SoftCache 不在 cache v2 支持范围（后续不再讨论该方向）；SeaCache probe × v2 尚无专项验证；fused Qwen-Image 2.1 当前拒绝（`models/` fused pipeline 与 diffusers 重复组网，另行讨论 pass 范式，超出 cache v2 范围）；v1→v2 不可复用已 v1 lowering/normalized 模型，需重建；量化/offload/并行仅验证子集（见下表）；`UnifiedBlocks`/`mock_transformer`/`collect_unified_blocks` 覆写属 v1 兼容路径，v2 不需要且不要随意改写；`fullgraph=True`/CUDA Graph 在 v1 下也难支持，未来均不考虑；`reject_parallel` 已从 `V2Contract` 与全部 adapter 移除（2026-12-16）；18 族已迁移 normalized-v2 surface，HiDream/BriaFibo/WanVACE 常规路径可命中，仅 ControlNet samples、KV `extract`/`write`、control/auxiliary/geometry 等特殊 pass 强制全算；异构 per-block tensor shape 可能触发 Dynamo 重编译上限退回 eager |
 
 ### 1.1 并行契约现状（实现前必须先查这里）
@@ -110,7 +111,7 @@
 
 ## 2. 覆盖矩阵总表
 
-优先级：**P1 = 先补齐支撑 v2 主流可用性 / v2.0.0 默认切换前必做；P2 = 扩展组合与长尾；P0 = 已完成的基线**。v1 仍是默认，短期不切默认（至少等到 v2.0.0），因此剩余覆盖工作主要是测试验证与矩阵收口，而不是为立即切换默认值抢工。后续测试重心：**并行组合、量化、`AutoBlockAdapter` × Cache V2、生命周期/错误路径、集成入口**；18 个 normalized-v2 家族补真机 E2E 时按 `cache-dit-model-integration` skill 的 `references/model_download.md` 走 ModelScope 下载；其他模型家族/default-contract adapter 只做 CPU tiny 模拟/契约守门，不追求全量真机 E2E。
+优先级：**P1 = 先补齐支撑 v2 主流可用性 / v2.0.0 默认切换前必做；P2 = 扩展组合与长尾；P0 = 已完成的基线**。v1 仍是默认，短期不切默认（至少等到 v2.0.0），因此剩余覆盖工作主要是测试验证与矩阵收口，而不是为立即切换默认值抢工。后续测试重心：**并行组合、量化、`AutoBlockAdapter` × Cache V2、生命周期/错误路径、集成入口**；**所有模型 v1/v2 的通用最低基线是 CPU tiny 模拟/契约守门测试**；18 个 normalized-v2 家族补真机 E2E 时按 `cache-dit-model-integration` skill 的 `references/model_download.md` 走 ModelScope 下载，无法下载时保留 CPU 模拟即可；其他模型家族/default-contract adapter 不追求全量真机 E2E。
 
 | Lane | L0 CPU / tiny | L1 单卡真机 E2E | L2 多卡 / 组合真机 | 当前缺口 | 优先级 |
 |---|---|---|---|---|---|
@@ -307,7 +308,8 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
   旧 v1 lowering 路径保留兼容。无真实权重下以 CPU tiny surface/lifecycle/命中测试验收；真机 E2E 需按
   `cache-dit-model-integration` skill `references/model_download.md` 的 ModelScope 优先流程先下载缺失权重
   （`modelscope-hub download --model <repo> --local_dir <dir>`，ModelScope 无镜像时再走 hf-mirror fallback），
-  不在运行时联网下载、不因缺权重把未测项静默标为已覆盖。
+  确实无法下载时保留 CPU tiny 模拟测试即可（所有模型 v1/v2 的最低基线）；不在运行时联网下载、不因缺权重
+  把未测项静默标为已覆盖。
 
 **Wave 3（P2：长尾 / 多模态 / 特殊架构）**
 - 视频/音频/长视频变体、MoE/多专家、modular pipeline、fused/pipeline 覆盖（例如 MiniMax-H3 系列、
@@ -334,6 +336,7 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
 `wan_animate_2.v2` extract，`sana_wm_refiner.v2` capture，`ltx2.v2` auxiliary inputs）。
 行动项：
 - 每个 wave 的模型至少补一个 CPU tiny 测试（frame/loop 边界、`mc=0`、命中档统计、forced/surface 语义），
+  这是 v1/v2 所有模型的最低测试基线；无法下载权重不阻塞合入；
   防止未来 upstream block 改动造成静默错图。
 - 审计脚本报告新增 registered v2 surfaces 与 forcing surfaces；后续新 adapter 若依赖 default contract，
   需在对应模型行记录验证证据或补 `v2_normalization` recipe。
