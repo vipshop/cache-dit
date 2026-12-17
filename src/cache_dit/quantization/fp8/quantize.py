@@ -1,10 +1,12 @@
 """Online FP8 quantization workflow for cache-dit's native backend.
 
 This module owns *where* quantization is applied; :mod:`fp8.linear` owns the
-runtime W8A8 math. Supported public types map to :class:`QW8A8Linear` modes as
+runtime math. Supported public types map to :class:`QW8A8Linear` modes as
 ``float8_per_row -> per_row``, ``float8_per_tensor -> per_tensor`` and
 ``float8_per_block -> per_block``. Weights are quantized once during module
 replacement; activations are quantized dynamically on every forward.
+``float8_weight_only`` selects :class:`QW8A16Linear`, which uses the per-row
+E4M3 weight recipe but keeps BF16 activations.
 
 The flow is: validate config/device -> select repeated-block regions -> resolve
 each layer's precision mode -> capture optional observer references -> replace
@@ -23,10 +25,12 @@ from ...logger import init_logger
 from ..config import QuantizeConfig
 from ..observers import QuantizeObserver
 from .linear import QW8A8Linear
+from .linear import QW8A16Linear
 
 logger = init_logger(__name__)
 
 _FP8_QUANT_TYPES = frozenset({"float8_per_row", "float8_per_tensor", "float8_per_block"})
+_FP8_SUPPORTED_TYPES = _FP8_QUANT_TYPES | {"float8_weight_only"}
 
 
 def _mode_supported_reason(linear: nn.Linear, mode: str) -> str | None:
@@ -69,16 +73,17 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   :param quantize_config: Validated config selecting one native FP8 type.
     ``calibrate_fn`` and ``serialize_to`` must be absent; this backend is
     online-only. The current device must satisfy the backend architecture gate.
-  :returns: The same ``module`` object with ``QW8A8Linear`` descendants and
-    quantization metadata. Optional observers are attached after replacement,
-    using references captured before mutation.
+  :returns: The same ``module`` object with ``QW8A8Linear`` or
+    ``QW8A16Linear`` descendants and quantization metadata. Optional observers
+    are attached after replacement, using references captured before mutation.
   """
 
   if not isinstance(module, nn.Module):
     raise TypeError(f"quantize_fp8 expects nn.Module, got {type(module)}.")
-  if quantize_config.quant_type not in _FP8_QUANT_TYPES:
+  if quantize_config.quant_type not in _FP8_SUPPORTED_TYPES:
     raise ValueError(f"cache-dit FP8 backend does not support quant_type "
-                     f"{quantize_config.quant_type!r}; expected one of {sorted(_FP8_QUANT_TYPES)}.")
+                     f"{quantize_config.quant_type!r}; expected one of "
+                     f"{sorted(_FP8_SUPPORTED_TYPES)}.")
   if quantize_config.calibrate_fn is not None or quantize_config.serialize_to is not None:
     raise ValueError("cache-dit FP8 is online-only; calibrate_fn and serialize_to are not "
                      "supported.")
@@ -100,9 +105,9 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   repeated_blocks = getattr(module, "_repeated_blocks", None) or quantize_config.repeated_blocks
   plan = dict(quantize_config.precision_plan or {})
   for quant_type in plan.values():
-    if quant_type not in _FP8_QUANT_TYPES:
+    if quant_type not in _FP8_SUPPORTED_TYPES:
       raise ValueError(f"precision_plan contains {quant_type!r}, but the cache-dit FP8 backend "
-                       f"only supports {sorted(_FP8_QUANT_TYPES)}.")
+                       f"only supports {sorted(_FP8_SUPPORTED_TYPES)}.")
   excluded = list(quantize_config.exclude_layers or [])
   filter_fn = quantize_config.filter_fn
 
@@ -129,7 +134,7 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
 
   from torch.distributed.tensor import DTensor
 
-  targets: list[tuple[nn.Module, str, str, bool, bool, bool, str]] = []
+  targets: list[tuple[nn.Module, str, str, bool, bool, bool, str, bool]] = []
   skipped_layers: dict[str, str] = {}
   seen_linears: set[int] = set()
   num_linear = 0
@@ -142,7 +147,8 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
       if filter_fn is not None and not filter_fn(inner, full_name):
         continue
       quant_type = resolve_layer_quant_type(candidate_names, quantize_config.quant_type, plan)
-      mode = quant_type.removeprefix("float8_")
+      weight_only = quant_type == "float8_weight_only"
+      mode = "per_row" if weight_only else quant_type.removeprefix("float8_")
       reject_tp_sp_per_tensor_fp8(child, mode)
       reason = _mode_supported_reason(inner, mode)
       if reason is not None:
@@ -155,7 +161,8 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
       is_sharded_dtensor = is_dtensor and weight.device_mesh.size() > 1
       # Keep only paths/metadata here: holding old linear modules in this list keeps every
       # original BF16 weight alive until the last layer is replaced and doubles peak memory.
-      targets.append((region, local_name, full_name, is_tp, is_dtensor, is_sharded_dtensor, mode))
+      targets.append(
+        (region, local_name, full_name, is_tp, is_dtensor, is_sharded_dtensor, mode, weight_only))
 
   if not targets:
     reasons = "; ".join(f"{name}: {reason}" for name, reason in list(skipped_layers.items())[:5])
@@ -167,7 +174,7 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
 
   style_flags = getattr(module, "_tp_layer_style_flags", {})
   if quantize_config.fp8_fused_mlp or observer.enabled:
-    if any(is_sharded for _, _, _, _, _, is_sharded, _ in targets):
+    if any(is_sharded for _, _, _, _, _, is_sharded, _, _ in targets):
       if quantize_config.fp8_fused_mlp:
         raise ValueError("fp8_fused_mlp=True is not supported with TP-sharded native FP8 layers: "
                          "fused MLP passes call quantized GEMMs directly and bypass the per-layer "
@@ -176,18 +183,23 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
                                 "layers.")
   observer_refs = observer.capture_references(module)
   quantized_layers: list[str] = []
-  for region, local_name, full_name, is_tp, is_dtensor, _, mode in targets:
+  for region, local_name, full_name, is_tp, is_dtensor, _, mode, weight_only in targets:
+    linear_cls = QW8A16Linear if weight_only else QW8A8Linear
     if is_tp:
       child = region.get_submodule(local_name)
-      child.replace_local_linear(QW8A8Linear.from_linear(child.linear, mode))
+      child.replace_local_linear(linear_cls.from_linear(child.linear, mode))
     else:
       source = region.get_submodule(local_name)
       if is_dtensor:
         from .dtensor import quantize_fp8_linear
 
-        replacement = quantize_fp8_linear(source, mode, style_flags, full_name)
+        replacement = quantize_fp8_linear(source,
+                                          mode,
+                                          style_flags,
+                                          full_name,
+                                          weight_only=weight_only)
       else:
-        replacement = QW8A8Linear.from_linear(source, mode)
+        replacement = linear_cls.from_linear(source, mode)
       replace_submodule(region, local_name, replacement)
     quantized_layers.append(full_name)
 
@@ -215,4 +227,4 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   return module
 
 
-__all__ = ["QW8A8Linear", "quantize_fp8"]
+__all__ = ["QW8A8Linear", "QW8A16Linear", "quantize_fp8"]

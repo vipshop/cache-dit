@@ -267,6 +267,12 @@ def test_backend_routing_and_validation() -> None:
                    quant_type="float8_per_row",
                    calibrate_fn=lambda **_: None,
                    serialize_to=".tmp/fp8_backend/test-checkpoint")
+  weight_only = QuantizeConfig(backend="cache_dit", quant_type="float8_weight_only")
+  assert weight_only.backend == QuantizeBackend.CACHE_DIT
+  assert weight_only.strify() == "float8_weight_only_cache_dit"
+  assert QuantizeConfig(quant_type="float8_weight_only").backend == QuantizeBackend.TORCHAO
+  with pytest.raises(ValueError, match="fp8_fused_mlp=True requires"):
+    QuantizeConfig(backend="cache_dit", quant_type="float8_weight_only", fp8_fused_mlp=True)
 
 
 @requires_native_fp8
@@ -306,6 +312,68 @@ def test_native_fp8_config_only_load_is_rejected() -> None:
   config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row")
   with pytest.raises(ValueError, match="QuantizeConfig loading only supports SVDQuant"):
     load(module, config)
+
+
+@requires_native_fp8
+def test_native_fp8_weight_only_quantizes_forward_compiles_and_roundtrips(tmp_path) -> None:
+  from cache_dit.quantization.fp8.linear import QW8A16Linear
+  from cache_dit.quantization.serialization import load_quantized_component, save_quantized_component
+
+  torch.manual_seed(31)
+  model = _Transformer().cuda().to(torch.bfloat16).eval()
+  reference = _Transformer().cuda().to(torch.bfloat16).eval()
+  reference.load_state_dict(_plain_state(model))
+  out = quantize(
+    model,
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="float8_weight_only",
+                   exclude_layers=["modulation"]),
+  )
+  assert all(type(block.proj) is QW8A16Linear for block in out.blocks)
+  assert isinstance(out.modulation, nn.Linear)
+  assert out._quantize_type == "float8_weight_only"
+  assert len(out._fp8_quantized_layers) == 4
+  x = torch.randn(2, 128, dtype=torch.bfloat16, device="cuda")
+  with torch.no_grad():
+    actual = out(x)
+    expected = reference(x)
+  diff = (actual.float() - expected.float()).norm() / expected.float().norm()
+  assert float(diff.detach()) < 0.08
+
+  layer = out.blocks[0].proj
+  dense = layer.dequantize_weight()
+  bias = None if layer.bias is None else layer.bias[:layer.out_features]
+  torch.testing.assert_close(layer(x), torch.nn.functional.linear(x, dense, bias), rtol=0, atol=0)
+  compiled = torch.compile(layer, fullgraph=True)
+  torch.testing.assert_close(compiled(x), layer(x), rtol=0, atol=0)
+
+  component = tmp_path / "fp8_wo"
+  save_quantized_component(out, component, "transformer", out._quantize_config)
+  shell = _Transformer().cuda().to(torch.bfloat16).eval()
+  restored = load_quantized_component(shell, component)
+  assert isinstance(restored.blocks[0].proj, QW8A16Linear)
+  assert restored._quantize_config.quant_type == "float8_weight_only"
+  torch.testing.assert_close(restored.blocks[0].proj(x), layer(x), rtol=0, atol=0)
+
+
+@requires_native_fp8
+def test_native_fp8_weight_only_pads_nonaligned_and_rejects_no_linears() -> None:
+  torch.manual_seed(32)
+  holder = nn.Module()
+  holder.proj = nn.Linear(48, 24).cuda().to(torch.bfloat16)
+  x = torch.randn(3, 48, dtype=torch.bfloat16, device="cuda")
+  quantize(
+    holder,
+    QuantizeConfig(backend="cache_dit", quant_type="float8_weight_only", regional_quantize=False))
+  layer = holder.proj
+  assert layer.dequantize_weight().shape == (24, 48)
+  assert layer(x).shape == (3, 24)
+  bad = nn.Module()
+  bad.bad = nn.Linear(48, 24).cuda().float()
+  with pytest.raises(ValueError, match="did not quantize any linear"):
+    quantize(
+      bad,
+      QuantizeConfig(backend="cache_dit", quant_type="float8_weight_only", regional_quantize=False))
 
 
 @requires_native_fp8

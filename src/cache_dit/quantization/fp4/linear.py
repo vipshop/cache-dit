@@ -270,3 +270,81 @@ class NVFP4Linear(nn.Module):
 
     return (f"in_features={self.in_features}, out_features={self.out_features}, "
             f"bias={self.bias is not None}")
+
+
+class NVFP4WeightOnlyLinear(NVFP4Linear):
+  """Online NVFP4 weight-only replacement for ``torch.nn.Linear``.
+
+  Weights use the same two-level NVFP4 storage as :class:`NVFP4Linear`
+  (per-output-channel FP32 global scale plus per-16 UE4M3 block scales), while
+  activations stay in BF16. The forward dequantizes the stored weight to BF16
+  and calls ``F.linear``; fused activation epilogues are not supported by this
+  weight-only path.
+  """
+
+  def __init__(self,
+               in_features: int,
+               out_features: int,
+               bias: bool = True,
+               device: torch.device | str | None = None) -> None:
+    """Allocate derived NVFP4 weight-only buffers.
+
+    :param in_features: Logical input width.
+    :param out_features: Logical output width.
+    :param bias: Whether to allocate a BF16 bias.
+    :param device: Buffer device.
+    """
+
+    super().__init__(in_features, out_features, bias=bias, device=device)
+    self.weight_only = True
+
+  @classmethod
+  def from_linear_meta(cls, linear: nn.Linear) -> "NVFP4WeightOnlyLinear":
+    """Build an empty FP4 weight-only module from a float linear.
+
+    :param linear: Float linear whose geometry is copied.
+    :returns: An empty module on the source weight device.
+    """
+
+    return super().from_linear_meta(linear)
+
+  @classmethod
+  def from_linear(
+    cls,
+    linear: nn.Linear,
+    *,
+    quantize_device: torch.device | str | None = None,
+  ) -> "NVFP4WeightOnlyLinear":
+    """Quantize a BF16 linear weight once with the NVFP4 recipe.
+
+    :param linear: Source linear layer.
+    :param quantize_device: Device used for one-time weight quantization.
+    :returns: Native NVFP4 weight-only linear on the source weight device.
+    """
+
+    return super().from_linear(linear, quantize_device=quantize_device)
+
+  def forward(self, x: torch.Tensor, activation: str | None = None) -> torch.Tensor:
+    """Dequantize the stored weight and run a BF16 linear.
+
+    :param x: BF16 activation ``[..., in_features]`` on CUDA.
+    :param activation: Must be ``None``; fused activation epilogues are not
+      supported by the weight-only path.
+    :returns: BF16 output ``[..., out_features]``.
+    """
+
+    if activation is not None:
+      raise ValueError("NVFP4 weight-only linear does not support fused activations.")
+    if x.dtype != torch.bfloat16:
+      raise ValueError(f"NVFP4WeightOnlyLinear expects bfloat16 activations, got {x.dtype}.")
+    if (self.qweight.dtype != torch.float4_e2m1fn_x2 or self.wscales.dtype != torch.float8_e4m3fn
+        or self.wglobal_scales.dtype != torch.float32):
+      raise RuntimeError("NVFP4WeightOnlyLinear buffers were cast after quantization; do not call "
+                         "`.to(dtype)` on a quantized module.")
+    weight = self.dequantize_weight()
+    bias = None if self.bias is None else self.bias[:self.out_features]
+    return F.linear(x, weight, bias)
+
+
+NVFP4A16Linear = NVFP4WeightOnlyLinear
+FP4WeightOnlyLinear = NVFP4WeightOnlyLinear

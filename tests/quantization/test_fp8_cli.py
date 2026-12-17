@@ -53,7 +53,8 @@ def test_invalid_quantize_backend_is_rejected() -> None:
 
 
 @requires_native_fp8
-@pytest.mark.parametrize("quant_type", ["float8_per_row", "nvfp4"])
+@pytest.mark.parametrize("quant_type",
+                         ["float8_per_row", "nvfp4", "float8_weight_only", "nvfp4_weight_only"])
 def test_transformer_cli_passes_backend_to_config(monkeypatch, quant_type: str) -> None:
   captured = []
 
