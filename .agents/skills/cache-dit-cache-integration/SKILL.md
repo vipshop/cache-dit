@@ -152,6 +152,8 @@ user-invocable: true
 
 详细覆盖状态与未验证组合见 `references/cache_v2_coverage_matrix.md`；本条为边界记录，不改变既有 v1 兼容语义。
 
+**路线决定（2026-12-17）**：除上述已明确 out-of-scope 的项外，v2 剩余问题主要是**测试覆盖/验证矩阵缺口**，不是已知架构阻塞；`mode` 默认值仍为 v1，短期内不会切默认，至少等到 **cache-dit v2.0.0** 再评估。
+
 ## 7. 找候选论文（外部索引）
 
 [`leeguandong/Awesome-DIT-Cache`](https://github.com/leeguandong/Awesome-DIT-Cache)（2026-11-19 实测默认分支为 `main`；README 自述最近核验 2026-11-15）是中文索引，章节结构与本 skill 的三层模型可以对齐：

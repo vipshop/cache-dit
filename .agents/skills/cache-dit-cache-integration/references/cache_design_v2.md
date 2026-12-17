@@ -482,7 +482,8 @@ FBC 的残差数学与 v1 `similarity()` **同式**：`diff = |r_t − r_prev|.m
 ## 12. 实现状态：Normalized-v2 全量迁移与 CPU 验收
 
 当前实现选择 `DBCacheConfig(mode="v2")`（别名 `block`），默认仍是 v1；v1 的全部
-`PatchFunctor` 与 `caching/v1/lowering` 兼容层保留，v2 不调用它们，也不静默回退。18 个旧
+`PatchFunctor` 与 `caching/v1/lowering` 兼容层保留，v2 不调用它们，也不静默回退。短期不会切默认，
+至少等到 cache-dit v2.0.0 再评估；除已明确 out-of-scope 的项外，剩余问题主要是测试覆盖/验证缺口。18 个旧
 functor 族已全部迁移为注册在 `cache_dit.normalization` 的 `v2-normalized` surface：
 
 - **surface 是权威契约**：`NormalizedModelContract` 同时携带 stream/output、readonly、
