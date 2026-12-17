@@ -65,7 +65,10 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout trusted task scripts
+        id: checkout
         uses: actions/checkout@v5
+        env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/gitconfig-task
         with:
           persist-credentials: true
           token: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
@@ -77,12 +80,14 @@ jobs:
 
       - name: Preflight
         env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/gitconfig-task
           REPOSITORY: ${{ github.repository }}
           ISSUE: ${{ needs.gate.outputs.issue }}
         run: bash .github/scripts/issue-task/run-task.sh --preflight
 
       - name: Run task
         env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/gitconfig-task
           REPOSITORY: ${{ github.repository }}
           ISSUE: ${{ needs.gate.outputs.issue }}
           COMMENT_ID: ${{ needs.gate.outputs.comment_id }}
@@ -92,8 +97,9 @@ jobs:
         run: bash .github/scripts/issue-task/run-task.sh
 
       - name: Finalize
-        if: always()
+        if: always() && steps.checkout.outcome == 'success'
         env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/gitconfig-task
           REPOSITORY: ${{ github.repository }}
           ISSUE: ${{ needs.gate.outputs.issue }}
           COMMENT_ID: ${{ needs.gate.outputs.comment_id }}
