@@ -4,6 +4,7 @@ import argparse
 import ast
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from .caching.cache_contexts.cache_config import normalize_mask_policy
 from .caching.cache_contexts.calibrators import normalize_calibrator_type
 from .offload import _parse_byte_size_arg
 from .quantization.config import TEXT_ENCODER_QUANT_TYPES, TRANSFORMER_QUANT_TYPES
@@ -412,17 +413,13 @@ def resolve_parallel_params(raw: Optional[Dict[str, str]]) -> Tuple[str, Tuple[i
   return _PARALLEL_TYPE_NAMES.get(active), active, fields
 
 
-# `--cache-config` keys: the DBCache knobs plus the SeaCache / SoftCache extras. The `type` key
-# selects the cache: DBCache (default), SeaCache (DBCache + SEA probe) or SoftCache (SeaCache +
-# jump-step reuse).
-_MASK_POLICIES = ("slow", "medium", "fast", "ultra", "s", "m", "f", "u")
-_cast_mask_policy = _one_of(_MASK_POLICIES)
-
-
 def _cast_feature_shape(text: str) -> list:
   return [int(value) for value in text.replace("x", " ").replace("*", " ").split()]
 
 
+# `--cache-config` keys: the DBCache knobs plus the SeaCache / SoftCache extras. The `type` key
+# selects the cache: DBCache (default), SeaCache (DBCache + SEA probe) or SoftCache (SeaCache +
+# jump-step reuse).
 CACHE_PARAM_SPECS: Dict[str, Caster] = {
   "fn": int,
   "fn_compute_blocks": int,
@@ -438,8 +435,8 @@ CACHE_PARAM_SPECS: Dict[str, Caster] = {
   "max_cached_steps": int,
   "mcc": int,
   "max_continuous_cached_steps": int,
-  "scm": _cast_mask_policy,
-  "mask_policy": _cast_mask_policy,
+  "scm": normalize_mask_policy,
+  "mask_policy": normalize_mask_policy,
   "steps_mask": _as_bool,
   "seacache": _as_bool,
   "seacache_mode": _one_of(("flow", "vp")),
