@@ -42,6 +42,8 @@
 | `MIRROR_REPO` | 本地完整仓库镜像，用于秒级 clone |
 | `CODEBUDDY_RULES_PATH`（可选） | 覆盖默认 `CODEBUDDY.md` 路径；该文件不存在时 preflight 直接失败 |
 
+task job 的 checkout/preflight/run/finalize 步骤设置 `GIT_CONFIG_GLOBAL=${{ runner.temp }}/gitconfig-task`，隔离 runner 用户的全局 `~/.gitconfig`（例如镜像 URL 的 `insteadOf` / `pushInsteadOf` 重写），避免 checkout 被重写到不可用镜像或 HTTPS push 被改写成 SSH 身份。
+
 runner 需要 `codebuddy`（已完成 `/login`）、`gh`、`git`、`python3`、`jq`，建议 `conda` / `nvidia-smi` / 模型权重 / ≥100G 可用磁盘。预检命令（不触碰 issue）：
 
 ```bash
@@ -78,6 +80,7 @@ REPOSITORY=vipshop/cache-dit TRUSTED_ROOT="$(pwd)" GH_TOKEN="$(gh auth token)" \
 | UI 点 Re-run failed jobs 后仍无结果 | 正常情况下 `GITHUB_RUN_ATTEMPT>1` 会绕过去重（不重复贴 ack，直接重跑）；若失败先看 gate 日志里的 skip 原因 |
 | 一直 queued | runner 是否在线且四个标签齐全；同 issue 是否已有任务在跑 |
 | `codebuddy is not logged in` | 在 runner 上交互执行 `codebuddy` → `/login` |
+| Checkout 报 `Could not resolve host: ghfast.top` 或无法拉取脚本 | runner 用户 `~/.gitconfig` 的 `insteadOf` URL 重写命中了不可用镜像；workflow 已用 `GIT_CONFIG_GLOBAL` 隔离，确认运行的是最新 main 版本 workflow |
 | 结果评论为 rejected | 这是预期行为：issue 未给出清晰可执行的任务；按评论里的 `Rejection reason` 补全 issue 后重新评论 `/cache-dit-bot` |
 | completed 但 job 失败 | 检查 PR 是否已创建且仍为 draft、base 是否为默认分支、PR 正文是否含 `#<issue>` 引用、分支是否有新 commit（脚本都会校验） |
 | preflight 报 workspace rules not found | runner 上默认路径没有 `CODEBUDDY.md`；通过 `.env` 设置 `CODEBUDDY_RULES_PATH` 或补齐工作区规则文件 |
