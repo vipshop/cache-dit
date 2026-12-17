@@ -1,0 +1,101 @@
+name: Issue Task Bot
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "Issue number to implement"
+        required: true
+      instruction:
+        description: "Optional extra context for the issue task"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  gate:
+    if: github.event_name == 'workflow_dispatch' || github.event.comment.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      issue: ${{ steps.gate.outputs.issue }}
+      comment_id: ${{ steps.gate.outputs.comment_id }}
+      actor: ${{ steps.gate.outputs.actor }}
+      instruction: ${{ steps.gate.outputs.instruction }}
+    steps:
+      - name: Checkout trusted gate script
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: true
+          token: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            .github/scripts
+
+      - name: Parse, authorize, dedupe
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PATH: ${{ github.event_path }}
+          REPOSITORY: ${{ github.repository }}
+          INPUT_ISSUE: ${{ inputs.issue }}
+          INPUT_INSTRUCTION: ${{ inputs.instruction }}
+          BOT_LOGIN: ${{ vars.PR_REVIEW_BOT_LOGIN }}
+        run: bash .github/scripts/issue-task/gate.sh
+
+  task:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    runs-on: [self-hosted, linux, x64, cache-dit-review]
+    timeout-minutes: 350
+    concurrency:
+      group: issue-task-${{ needs.gate.outputs.issue }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout trusted task scripts
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: true
+          token: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            .github/scripts
+            .agents/skills
+
+      - name: Preflight
+        env:
+          REPOSITORY: ${{ github.repository }}
+          ISSUE: ${{ needs.gate.outputs.issue }}
+        run: bash .github/scripts/issue-task/run-task.sh --preflight
+
+      - name: Run task
+        env:
+          REPOSITORY: ${{ github.repository }}
+          ISSUE: ${{ needs.gate.outputs.issue }}
+          COMMENT_ID: ${{ needs.gate.outputs.comment_id }}
+          ACTOR: ${{ needs.gate.outputs.actor }}
+          INSTRUCTION: ${{ needs.gate.outputs.instruction }}
+          BOT_LOGIN: ${{ vars.PR_REVIEW_BOT_LOGIN }}
+        run: bash .github/scripts/issue-task/run-task.sh
+
+      - name: Finalize
+        if: always()
+        env:
+          REPOSITORY: ${{ github.repository }}
+          ISSUE: ${{ needs.gate.outputs.issue }}
+          COMMENT_ID: ${{ needs.gate.outputs.comment_id }}
+          BOT_LOGIN: ${{ vars.PR_REVIEW_BOT_LOGIN }}
+        run: bash .github/scripts/issue-task/run-task.sh --finalize
