@@ -5,7 +5,12 @@ from .observers import QuantizeObserver
 from .dispatch import load
 from .dispatch import quantize
 from .dispatch import remove_quantization_stats
+from .fp4 import NVFP4A16Linear
+from .fp4 import NVFP4WeightOnlyLinear
+from .fp8 import FP8WeightOnlyLinear
+from .fp8 import QW8A16Linear
 from .fp8 import QW8A8Linear
+from .fp8 import QW8WeightOnlyLinear
 from .mxfp4 import MXFP4Linear
 from .mxfp4 import mxfp4_is_available
 from .mxfp4 import quantize_mxfp4

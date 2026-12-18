@@ -66,8 +66,8 @@ def _fp4_ops_module():
 
   ops = _get_required_ops_module()
   missing = [
-    name for name in ("fp4_quantize", "fp4_quantize_swiglu", "fp4_gemm", "fp4_gemm_activation")
-    if not hasattr(ops, name)
+    name for name in ("fp4_quantize", "fp4_quantize_swiglu", "fp4_gemm", "fp4_gemm_activation",
+                      "fp4_gemm_weight_only") if not hasattr(ops, name)
   ]
   if missing:
     raise RuntimeError(
@@ -535,4 +535,93 @@ def fp4_gemm(a: torch.Tensor,
   return out[:, :out_channels]
 
 
-__all__ = ["fp4_gemm", "fp4_quantize", "fp4_quantize_swiglu"]
+def _validate_weight_only_gemm_metadata(a: torch.Tensor, b: torch.Tensor, b_scales: torch.Tensor,
+                                        b_global_scales: torch.Tensor,
+                                        bias: torch.Tensor | None) -> None:
+  """Validate metadata for the native NVFP4 weight-only GEMM.
+
+  :param a: BF16 activation ``[M, K]``.
+  :param b: Packed E2M1 weight ``[N, K/2]``.
+  :param b_scales: Canonical UE4M3 block scales.
+  :param b_global_scales: Empty or per-output-channel FP32 global scales ``[N]``.
+  :param bias: Optional BF16 bias ``[N]``.
+  """
+
+  if a.dtype != torch.bfloat16:
+    raise ValueError(f"NVFP4 weight-only GEMM expects bfloat16 activations, got {a.dtype}.")
+  if b.dtype != torch.float4_e2m1fn_x2:
+    raise ValueError("NVFP4 weight-only GEMM expects a float4_e2m1fn_x2 weight.")
+  if a.dim() != 2 or b.dim() != 2:
+    raise ValueError("NVFP4 weight-only GEMM expects 2D activation and weight tensors.")
+  if b.shape[1] * 2 != a.shape[1]:
+    raise ValueError(
+      f"NVFP4 weight-only GEMM inner dimensions differ: {a.shape[1]} and {b.shape[1] * 2}.")
+  if a.shape[1] % 64 != 0:
+    raise ValueError("NVFP4 weight-only GEMM requires K % 64 == 0.")
+  if b.shape[0] % 128 != 0:
+    raise ValueError("NVFP4 weight-only GEMM requires N % 128 == 0.")
+  if b_scales.dtype != torch.float8_e4m3fn:
+    raise ValueError("NVFP4 weight-only GEMM block scales must be float8_e4m3fn.")
+  if b_scales.numel() != (b.shape[0] // 128) * (a.shape[1] // 64) * 512:
+    raise ValueError("NVFP4 weight-only GEMM block scales do not match the weight shape.")
+  if b_global_scales.dtype != torch.float32 or b_global_scales.dim() != 1:
+    raise ValueError("NVFP4 weight-only GEMM global scales must be one-dimensional float32.")
+  if b_global_scales.numel() not in (0, b.shape[0]):
+    raise ValueError("NVFP4 weight-only GEMM global scales must be empty or [N].")
+  if bias is not None and (bias.dtype != torch.bfloat16 or bias.shape != (b.shape[0], )):
+    raise ValueError("NVFP4 weight-only GEMM bias must be bfloat16 with shape [N].")
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::fp4_gemm_weight_only",
+  "(Tensor a, Tensor b, Tensor b_scales, Tensor b_global_scales, Tensor? bias) -> Tensor",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::fp4_gemm_weight_only", "CUDA")
+def _fp4_gemm_weight_only(a: torch.Tensor, b: torch.Tensor, b_scales: torch.Tensor,
+                          b_global_scales: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+  _validate_weight_only_gemm_metadata(a, b, b_scales, b_global_scales, bias)
+  a = a.contiguous()
+  b = b.contiguous()
+  b_scales = b_scales.contiguous()
+  b_global_scales = b_global_scales.contiguous()
+  if bias is not None:
+    bias = bias.contiguous()
+  out = torch.empty((a.shape[0], b.shape[0]), dtype=torch.bfloat16, device=a.device)
+  _fp4_ops_module().fp4_gemm_weight_only(a, b, b_scales, b_global_scales, bias, out)
+  return out
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::fp4_gemm_weight_only")
+def _fake_fp4_gemm_weight_only(a: torch.Tensor, b: torch.Tensor, b_scales: torch.Tensor,
+                               b_global_scales: torch.Tensor,
+                               bias: torch.Tensor | None) -> torch.Tensor:
+  _validate_weight_only_gemm_metadata(a, b, b_scales, b_global_scales, bias)
+  return a.new_empty((a.shape[0], b.shape[0]), dtype=torch.bfloat16)
+
+
+def fp4_gemm_weight_only(a: torch.Tensor,
+                         b: torch.Tensor,
+                         b_scales: torch.Tensor,
+                         b_global_scales: torch.Tensor,
+                         bias: torch.Tensor | None = None) -> torch.Tensor:
+  """Compute BF16 activation times dequantized NVFP4 weight with a native kernel.
+
+  The SM120 weight-only collective reads packed E2M1 weights, canonical UE4M3
+  block scales and per-output-channel FP32 global scales directly, dequantizing
+  weight fragments inside the mainloop; no dense BF16 weight tensor is
+  materialized.
+
+  :param a: BF16 activation ``[M, K]`` with ``K % 64 == 0``.
+  :param b: Packed E2M1 weight ``[N, K/2]`` with ``N % 128 == 0``.
+  :param b_scales: Canonical UE4M3 block scales.
+  :param b_global_scales: Empty or per-output-channel FP32 global scales ``[N]``.
+  :param bias: Optional BF16 bias ``[N]``.
+  :returns: BF16 output ``[M, N]``.
+  """
+
+  return torch.ops.cache_dit_cuda_ops.fp4_gemm_weight_only(a, b, b_scales, b_global_scales, bias)
+
+
+__all__ = ["fp4_gemm", "fp4_gemm_weight_only", "fp4_quantize", "fp4_quantize_swiglu"]

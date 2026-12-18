@@ -259,6 +259,8 @@ Common convenience aliases:
 | `float8,torchao` / `float8,cache_dit` | FP8 per-row with an explicit backend |
 | `nvfp4` | `nvfp4` (AUTO routes to TorchAO) |
 | `nvfp4,cache_dit` | Native cache-dit NVFP4 |
+| `float8_weight_only,backend=cache_dit` | Native cache-dit FP8 weight-only |
+| `nvfp4_weight_only,backend=cache_dit` | Native cache-dit NVFP4 weight-only; alias `nvfp4_wo` |
 | `SVDQ,rank=32` | `svdq_nvfp4_r32_dq` on sm120, `svdq_int4_r32_dq` otherwise |
 | `text:float8_wo` | `float8_weight_only` text encoder |
 
@@ -267,7 +269,7 @@ The `SVDQ,rank=N` shorthand is CLI-only; in launch YAML write the full `quant_ty
 
 | Key | Meaning | Values (default) |
 |---|---|---|
-| `quant_type` | Transformer quantization type | `float8_per_row` (default), `float8_per_tensor`, `float8_per_block`, `int8_per_row`, `int8_per_tensor`, `nvfp4`, `mxfp4_weight_only`, `svdq_int4_r{32,64,128,256}_dq`, `svdq_nvfp4_r{32,64,128,256}_dq`, `svdq_fp8_r{32,64,128}_dq`, `svdq_w4a8_*`, `svdq_w6a6_*`, `svdq_fp6_*`, `svdq_w1a4_*`, `svdq_w2a4_*`, `svdq_w3a4_*` |
+| `quant_type` | Transformer quantization type | `float8_per_row` (default), `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `int8_per_row`, `int8_per_tensor`, `nvfp4`, `nvfp4_weight_only`, `mxfp4_weight_only`, `svdq_int4_r{32,64,128,256}_dq`, `svdq_nvfp4_r{32,64,128,256}_dq`, `svdq_fp8_r{32,64,128}_dq`, `svdq_w4a8_*`, `svdq_w6a6_*`, `svdq_fp6_*`, `svdq_w1a4_*`, `svdq_w2a4_*`, `svdq_w3a4_*` |
 | `backend` | Quantization backend | `auto`, `torchao`, `cache_dit`; default `auto` |
 | `regional_quantize` | Quantize only repeated regions | Boolean; default True |
 | `per_tensor_fallback` | Fall back unsupported DTensor TP layers to FP8 per-tensor (legacy PyTorch DTensor TP path; native zero-DTensor TP quantizes all local layers directly) | Boolean; default True |
