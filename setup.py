@@ -335,6 +335,7 @@ def _required_fp8_sources() -> list[str]:
     "csrc/kernels/fp8/gemm/per_row.cu",
     "csrc/kernels/fp8/gemm/per_tensor.cu",
     "csrc/kernels/fp8/gemm/per_block.cu",
+    "csrc/kernels/fp8/gemm/weight_only.cu",
   ]
 
 
@@ -354,6 +355,7 @@ def _required_fp4_sources() -> list[str]:
     "csrc/kernels/fp4/fp4.cpp",
     "csrc/kernels/fp4/quantize.cu",
     "csrc/kernels/fp4/gemm.cu",
+    "csrc/kernels/fp4/gemm_weight_only.cu",
   ]
 
 

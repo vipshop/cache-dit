@@ -211,7 +211,8 @@ def test_fp4_weight_dequantize_matches_quantized_linear() -> None:
 
 
 @requires_native_fp4
-def test_native_fp4_weight_only_quantizes_forward_compiles_and_roundtrips(tmp_path) -> None:
+def test_native_fp4_weight_only_quantizes_forward_compiles_and_roundtrips(tmp_path,
+                                                                          monkeypatch) -> None:
   from cache_dit.quantization.fp4.linear import NVFP4WeightOnlyLinear
   from cache_dit.quantization.serialization import load_quantized_component, save_quantized_component
 
@@ -239,9 +240,22 @@ def test_native_fp4_weight_only_quantizes_forward_compiles_and_roundtrips(tmp_pa
   layer = out.blocks[0].proj
   dense = layer.dequantize_weight()
   bias = None if layer.bias is None else layer.bias[:layer.out_features]
-  torch.testing.assert_close(layer(x), torch.nn.functional.linear(x, dense, bias), rtol=0, atol=0)
+  expected_layer = torch.nn.functional.linear(x, dense, bias)
+  rel = (layer(x).float() - expected_layer.float()).norm() / expected_layer.float().norm()
+  assert float(rel.detach()) < 5e-3
+
+  linear = torch.nn.functional.linear
+
+  def _forbid_dense_linear(*args, **kwargs):
+    raise AssertionError("weight-only forward must not call F.linear with a dense weight")
+
+  monkeypatch.setattr(torch.nn.functional, "linear", _forbid_dense_linear)
+  try:
+    eager = layer(x)
+  finally:
+    monkeypatch.setattr(torch.nn.functional, "linear", linear)
   compiled = torch.compile(layer, fullgraph=True)
-  torch.testing.assert_close(compiled(x), layer(x), rtol=0, atol=0)
+  torch.testing.assert_close(compiled(x), eager, rtol=0, atol=0)
 
   component = tmp_path / "nvfp4_wo"
   save_quantized_component(out, component, "transformer", out._quantize_config)

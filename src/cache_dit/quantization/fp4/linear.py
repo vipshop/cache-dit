@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ...kernels import fp4_gemm
+from ...kernels import fp4_gemm_weight_only
 from ...kernels import fp4_quantize
 
 _FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0,
@@ -275,11 +276,12 @@ class NVFP4Linear(nn.Module):
 class NVFP4WeightOnlyLinear(NVFP4Linear):
   """Online NVFP4 weight-only replacement for ``torch.nn.Linear``.
 
-  Weights use the same two-level NVFP4 storage as :class:`NVFP4Linear`
-  (per-output-channel FP32 global scale plus per-16 UE4M3 block scales), while
-  activations stay in BF16. The forward dequantizes the stored weight to BF16
-  and calls ``F.linear``; fused activation epilogues are not supported by this
-  weight-only path.
+  Weights keep the two-level NVFP4 storage of :class:`NVFP4Linear` (per-output-
+  channel FP32 global scale plus per-16 UE4M3 block scales), while activations
+  stay in BF16. The forward uses the native SM120 weight-only CUTLASS
+  collective, which decodes packed E2M1 weights and block scales in-kernel and
+  applies the global scale and bias in its FP32 epilogue without materializing
+  a dense BF16 weight. Fused activation epilogues are not supported.
   """
 
   def __init__(self,
@@ -324,8 +326,28 @@ class NVFP4WeightOnlyLinear(NVFP4Linear):
 
     return super().from_linear(linear, quantize_device=quantize_device)
 
+  def _forward_weight_only(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    if x.dtype != torch.bfloat16:
+      raise ValueError(f"NVFP4WeightOnlyLinear expects bfloat16 activations, got {x.dtype}.")
+    if (self.qweight.dtype != torch.float4_e2m1fn_x2 or self.wscales.dtype != torch.float8_e4m3fn
+        or self.wglobal_scales.dtype != torch.float32):
+      raise RuntimeError("NVFP4WeightOnlyLinear buffers were cast after quantization; do not call "
+                         "`.to(dtype)` on a quantized module.")
+    flat = x.reshape(-1, self.in_features)
+    if flat.size(0) == 0:
+      return x.new_empty((*x.shape[:-1], self.out_features), dtype=torch.bfloat16)
+    if self.quantized_in_features != self.in_features:
+      flat = F.pad(flat, (0, self.quantized_in_features - self.in_features))
+    out = fp4_gemm_weight_only(flat.contiguous(),
+                               self.qweight,
+                               self.wscales,
+                               self.wglobal_scales,
+                               bias=bias)
+    out = out[:, :self.out_features]
+    return out.reshape(*x.shape[:-1], self.out_features)
+
   def forward(self, x: torch.Tensor, activation: str | None = None) -> torch.Tensor:
-    """Dequantize the stored weight and run a BF16 linear.
+    """Run the native SM120 NVFP4 weight-only GEMM with BF16 activations.
 
     :param x: BF16 activation ``[..., in_features]`` on CUDA.
     :param activation: Must be ``None``; fused activation epilogues are not
@@ -335,15 +357,7 @@ class NVFP4WeightOnlyLinear(NVFP4Linear):
 
     if activation is not None:
       raise ValueError("NVFP4 weight-only linear does not support fused activations.")
-    if x.dtype != torch.bfloat16:
-      raise ValueError(f"NVFP4WeightOnlyLinear expects bfloat16 activations, got {x.dtype}.")
-    if (self.qweight.dtype != torch.float4_e2m1fn_x2 or self.wscales.dtype != torch.float8_e4m3fn
-        or self.wglobal_scales.dtype != torch.float32):
-      raise RuntimeError("NVFP4WeightOnlyLinear buffers were cast after quantization; do not call "
-                         "`.to(dtype)` on a quantized module.")
-    weight = self.dequantize_weight()
-    bias = None if self.bias is None else self.bias[:self.out_features]
-    return F.linear(x, weight, bias)
+    return self._forward_weight_only(x, self.bias)
 
 
 NVFP4A16Linear = NVFP4WeightOnlyLinear

@@ -281,9 +281,10 @@ Requirements and limits:
 - `AUTO` still routes plain `nvfp4` to TorchAO; only an explicit `backend="cache_dit"`
   selects the native path.
 - Native `nvfp4_weight_only` uses the same two-level NVFP4 weight storage as
-  W4A4 but keeps BF16 activations and dequantizes the stored weight before the
-  BF16 linear. It requires `backend="cache_dit"` explicitly; `AUTO` keeps
-  TorchAO for `nvfp4_weight_only`.
+  W4A4 but keeps BF16 activations and runs a native SM120 CUTLASS weight-only
+  collective that decodes the packed E2M1 weights and UE4M3 block scales inside
+  the mainloop; no dense BF16 weight is materialized. It requires
+  `backend="cache_dit"` explicitly; `AUTO` keeps TorchAO for `nvfp4_weight_only`.
 
 ### Native FP8 / NVFP4 Weight-only
 
@@ -293,15 +294,20 @@ explicit `backend="cache_dit"` and an SM120 GPU; `AUTO` keeps routing those
 quant types to TorchAO.
 
 - `float8_weight_only` stores each weight with the per-output-channel E4M3
-  recipe and dequantizes it before `F.linear`.
+  recipe and evaluates BF16 activations with a native SM120 CUTLASS weight-only
+  collective that decodes E4M3 weight fragments inside the mainloop and applies
+  the FP32 per-output-channel scale and bias in the epilogue.
 - `nvfp4_weight_only` stores the two-level NVFP4 weight format (per-output
-  FP32 global scale plus UE4M3 per-16 block scales) and dequantizes it before
-  `F.linear`.
+  FP32 global scale plus UE4M3 per-16 block scales) and evaluates BF16
+  activations with a native SM120 CUTLASS weight-only collective that decodes
+  packed E2M1 weight fragments and block scales inside the mainloop and applies
+  the FP32 global scale and bias in the epilogue.
 
-Non-aligned Linear shapes and native checkpoint serialization/TP reload reuse
-the same native metadata paths as the W8A8/W4A4 backends. Structural
-`fp8_fused_mlp` / `fp4_fused_mlp` passes are not enabled for weight-only
-configurations.
+Both kernels read the quantized weights directly, so no dense BF16 weight tensor
+is materialized on every forward. Non-aligned Linear shapes and native
+checkpoint serialization/TP reload reuse the same native metadata paths as the
+W8A8/W4A4 backends. Structural `fp8_fused_mlp` / `fp4_fused_mlp` passes are not
+enabled for weight-only configurations.
 
 ```python
 import cache_dit

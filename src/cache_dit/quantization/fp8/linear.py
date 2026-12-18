@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ...kernels import fp8_gemm
+from ...kernels import fp8_gemm_weight_only
 from ...kernels import fp8_quantize
 from ...kernels.fp8 import fp8_quantize_torch
 from ...logger import init_logger
@@ -85,6 +86,8 @@ class QW8A8Linear(nn.Module):
   the stored weight to the original shape.
   """
 
+  _weight_only_layout = False
+
   def __init__(
     self,
     in_features: int,
@@ -110,7 +113,12 @@ class QW8A8Linear(nn.Module):
     self.in_features = in_features
     self.out_features = out_features
     self.mode = mode
-    k_multiple, n_multiple = (128, 128) if mode == "per_block" else (16, 8)
+    if mode == "per_block":
+      k_multiple, n_multiple = 128, 128
+    elif self._weight_only_layout:
+      k_multiple, n_multiple = 64, 128
+    else:
+      k_multiple, n_multiple = 16, 8
     self.quantized_in_features = (in_features + k_multiple - 1) // k_multiple * k_multiple
     self.quantized_out_features = (out_features + n_multiple - 1) // n_multiple * n_multiple
     self.register_buffer(
@@ -394,11 +402,13 @@ class QW8A16Linear(QW8A8Linear):
 
   Weights are quantized once with the native per-row E4M3 recipe: one FP32
   scale per output channel and satfinite E4M3 values. Activations stay in
-  BF16 and the forward dequantizes the stored weight before ``F.linear``.
-  Unlike :class:`QW8A8Linear`, activations are never quantized and the module
-  does not expose fused activation epilogues. Padding follows the base
-  per-row linear so arbitrary BF16 Linear shapes remain supported.
+  BF16 and run through the SM120 weight-only CUTLASS collective, which decodes
+  the E4M3 weight in-kernel and applies the scale in its FP32 epilogue without
+  materializing a dense BF16 weight. Buffers are padded to ``K % 64 == 0`` and
+  ``N % 128 == 0`` for the kernel tile, and the public output is depadded.
   """
+
+  _weight_only_layout = True
 
   def __init__(
     self,
@@ -464,12 +474,27 @@ class QW8A16Linear(QW8A8Linear):
     return super().from_linear(linear, "per_row", quantize_device=quantize_device)
 
   def tp_overlap_spec(self, collective: str) -> None:
-    """Weight-only FP8 dequantizes before GEMM and cannot use the fused overlap path."""
+    """Weight-only FP8 uses the local weight-only GEMM and cannot overlap GEMM."""
 
     return None
 
+  def _forward_weight_only(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    if x.dtype != torch.bfloat16:
+      raise ValueError(f"QW8A16Linear expects bfloat16 activations, got {x.dtype}.")
+    if self.qweight.dtype != torch.float8_e4m3fn or self.wscales.dtype != torch.float32:
+      raise RuntimeError("QW8A16Linear buffers were cast after quantization; do not call "
+                         "`.to(dtype)` on a quantized module.")
+    flat = x.reshape(-1, self.in_features)
+    if flat.size(0) == 0:
+      return x.new_empty((*x.shape[:-1], self.out_features), dtype=torch.bfloat16)
+    if self.quantized_in_features != self.in_features:
+      flat = F.pad(flat, (0, self.quantized_in_features - self.in_features))
+    out = fp8_gemm_weight_only(flat.contiguous(), self.qweight, self.wscales, bias=bias)
+    out = out[:, :self.out_features]
+    return out.reshape(*x.shape[:-1], self.out_features)
+
   def forward(self, x: torch.Tensor, activation: str | None = None) -> torch.Tensor:
-    """Dequantize the stored weight and run a BF16 linear.
+    """Run the native SM120 FP8 weight-only GEMM with BF16 activations.
 
     :param x: BF16 activation ``[..., in_features]`` on CUDA.
     :param activation: Must be ``None``; fused activation epilogues are not
@@ -479,14 +504,7 @@ class QW8A16Linear(QW8A8Linear):
 
     if activation is not None:
       raise ValueError("FP8 weight-only linear does not support fused activations.")
-    if x.dtype != torch.bfloat16:
-      raise ValueError(f"QW8A16Linear expects bfloat16 activations, got {x.dtype}.")
-    if self.qweight.dtype != torch.float8_e4m3fn or self.wscales.dtype != torch.float32:
-      raise RuntimeError("QW8A16Linear buffers were cast after quantization; do not call "
-                         "`.to(dtype)` on a quantized module.")
-    weight = self.dequantize_weight()
-    bias = None if self.bias is None else self.bias[:self.out_features]
-    return F.linear(x, weight, bias)
+    return self._forward_weight_only(x, self.bias)
 
 
 QW8WeightOnlyLinear = QW8A16Linear

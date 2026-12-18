@@ -33,5 +33,8 @@ void launch_fp8_gemm_per_block_activation(const void* a, const void* b, const fl
                                           const float* b_scale, const void* bias, void* out, int M,
                                           int N, int K, int num_k_blocks, int64_t activation,
                                           cudaStream_t stream);
+void launch_fp8_gemm_weight_only(const void* a, const void* b, const float* b_scale,
+                                 const void* bias, void* out, int M, int N, int K,
+                                 cudaStream_t stream);
 
 }  // namespace cache_dit::fp8

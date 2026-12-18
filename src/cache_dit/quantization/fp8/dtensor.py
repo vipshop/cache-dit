@@ -90,8 +90,7 @@ class QW8A16ShardLinear(QW8A16Linear, TpShardLinearMixin):
       return finalize_non_rowwise_output(out, spec)
 
     local_x = slice_rowwise_input(x, spec)
-    weight = self.dequantize_weight()
-    out = F.linear(local_x, weight, None)
+    out = self._forward_weight_only(local_x, None)
     dist.all_reduce(out, op=dist.ReduceOp.SUM, group=spec.group)
     bias = None if self.bias is None else self.bias[:self.out_features]
     return out if bias is None else out + bias
