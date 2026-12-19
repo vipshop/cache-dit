@@ -6,6 +6,9 @@ from .dispatch import load
 from .dispatch import quantize
 from .dispatch import remove_quantization_stats
 from .fp8 import QW8A8Linear
+from .fp6 import FP6Linear
+from .fp6 import FP6W6A6Linear
+from .fp6 import quantize_fp6
 from .mxfp4 import MXFP4Linear
 from .mxfp4 import mxfp4_is_available
 from .mxfp4 import quantize_mxfp4

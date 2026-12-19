@@ -106,6 +106,8 @@ def _serialization_kind(config: QuantizeConfig) -> str:
     return "torchao"
   if config.is_svdq():
     return "svdq"
+  if config.is_fp6():
+    return "native_fp6"
   if config.quant_type == "nvfp4":
     return "native_fp4"
   if config.quant_type in {"float8_per_row", "float8_per_tensor", "float8_per_block"}:
@@ -305,6 +307,8 @@ def _build_component_shell(cls: type, config: Any) -> nn.Module:
 
 def _native_layer_map(module: nn.Module) -> dict[str, dict[str, str]]:
   from .fp4.linear import NVFP4Linear
+  from .fp6.linear import FP6Linear
+  from .fp6.linear import FP6W6A6Linear
   from .fp8.linear import QW8A8Linear
 
   layers = {}
@@ -313,8 +317,12 @@ def _native_layer_map(module: nn.Module) -> dict[str, dict[str, str]]:
       layers[name] = {"type": "QW8A8Linear", "mode": submodule.mode}
     elif isinstance(submodule, NVFP4Linear):
       layers[name] = {"type": "NVFP4Linear"}
+    elif isinstance(submodule, FP6Linear):
+      layers[name] = {"type": "FP6Linear"}
+    elif isinstance(submodule, FP6W6A6Linear):
+      layers[name] = {"type": "FP6W6A6Linear"}
   if not layers:
-    raise ValueError("No cache-dit native FP8/FP4 layers were found for serialization.")
+    raise ValueError("No cache-dit native FP8/FP4/FP6 layers were found for serialization.")
   return layers
 
 
@@ -323,6 +331,8 @@ def _native_buffer_names(layer: Mapping[str, str]) -> tuple[str, ...]:
     return ("qweight", "wscales")
   if layer["type"] == "NVFP4Linear":
     return ("qweight", "wscales", "wglobal_scales")
+  if layer["type"] in {"FP6Linear", "FP6W6A6Linear"}:
+    return ("qweight", "wscales")
   raise ValueError(f"Unknown native quantized layer type {layer['type']!r}.")
 
 
@@ -365,27 +375,33 @@ def _replace_native_layers(
   layers: Mapping[str, Mapping[str, str]],
 ) -> nn.Module:
   from .fp4.linear import NVFP4Linear
+  from .fp6.linear import FP6Linear
+  from .fp6.linear import FP6W6A6Linear
   from .fp8.linear import QW8A8Linear
+
+  def _make(layer: Mapping[str, str], linear: nn.Linear) -> nn.Module:
+    if layer["type"] == "QW8A8Linear":
+      return QW8A8Linear.from_linear_meta(linear, layer["mode"])
+    if layer["type"] == "NVFP4Linear":
+      return NVFP4Linear.from_linear_meta(linear)
+    if layer["type"] == "FP6Linear":
+      return FP6Linear.from_linear_meta(linear)
+    if layer["type"] == "FP6W6A6Linear":
+      return FP6W6A6Linear.from_linear_meta(linear)
+    raise ValueError(f"Unknown native quantized layer type {layer['type']!r}.")
 
   for name, layer in layers.items():
     if not name:
       if not isinstance(module, nn.Linear):
         raise TypeError("The root native quantized layer must replace an nn.Linear.")
-      if layer["type"] == "QW8A8Linear":
-        module = QW8A8Linear.from_linear_meta(module, layer["mode"])
-      else:
-        module = NVFP4Linear.from_linear_meta(module)
+      module = _make(layer, module)
       continue
     parent_name, _, child_name = name.rpartition(".")
     parent = module.get_submodule(parent_name) if parent_name else module
     child = getattr(parent, child_name)
     if not isinstance(child, nn.Linear):
       raise TypeError(f"Expected nn.Linear at {name!r}, got {type(child).__name__}.")
-    if layer["type"] == "QW8A8Linear":
-      replacement = QW8A8Linear.from_linear_meta(child, layer["mode"])
-    else:
-      replacement = NVFP4Linear.from_linear_meta(child)
-    setattr(parent, child_name, replacement)
+    setattr(parent, child_name, _make(layer, child))
   return module
 
 
@@ -453,6 +469,8 @@ def _load_native_component(
       from .fp8.passes import apply_fused_mlp_passes
 
       module._fp8_fused_mlp_targets = apply_fused_mlp_passes(module)
+  elif manifest["serialization"] == "native_fp6":
+    module._fp6_quantized_layers = tuple(layers)
   else:
     module._fp4_quantized_layers = tuple(layers)
     if snapshot.get("fp4_fused_mlp"):
@@ -768,12 +786,12 @@ def save_quantized_component(
     manifest["tp_plan"] = tp_plan
   if kind == "torchao":
     manifest.update(_save_torchao_component(module, component_dir))
-  elif kind in {"native_fp8", "native_fp4"}:
+  elif kind in {"native_fp8", "native_fp4", "native_fp6"}:
     manifest.update(_save_native_component(module, component_dir, _native_layer_map(module)))
   else:
     manifest.update(_save_svdq_component(module, component_dir, config))
   excluded = set()
-  if kind in {"native_fp8", "native_fp4"}:
+  if kind in {"native_fp8", "native_fp4", "native_fp6"}:
     for name, layer in manifest["native_layers"].items():
       excluded.update(f"{name}.{buffer}" if name else buffer
                       for buffer in _native_buffer_names(layer))
@@ -831,7 +849,7 @@ def load_quantized_component(
                                      device,
                                      assign_local=assign_local,
                                      tp_rank=tp_rank)
-  elif kind in {"native_fp8", "native_fp4"}:
+  elif kind in {"native_fp8", "native_fp4", "native_fp6"}:
     module = _load_native_component(module, component_dir, manifest, device)
   elif kind == "svdq":
     module = _load_svdq_component(module, component_dir, manifest, svdq_overrides, device)

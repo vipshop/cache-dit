@@ -357,6 +357,15 @@ def _required_fp4_sources() -> list[str]:
   ]
 
 
+def _required_fp6_sources() -> list[str]:
+  return [
+    "csrc/kernels/fp6/fp6.cpp",
+    "csrc/kernels/fp6/quantize.cu",
+    "csrc/kernels/fp6/dequant.cu",
+    "csrc/kernels/fp6/gemm.cu",
+  ]
+
+
 def _required_ulysses_sources() -> list[str]:
   return [
     "csrc/kernels/ulysses/ulysses.cpp",
@@ -437,6 +446,7 @@ def _required_cuda_sources(*, include_fp8_overlap: bool = True) -> list[str]:
     *_required_fp8_sources(),
     *(_required_overlap_sources() if include_fp8_overlap else []),
     *_required_fp4_sources(),
+    *_required_fp6_sources(),
     *_required_ulysses_sources(),
     *_required_attn_sources(),
     *_required_models_sources(),
@@ -645,6 +655,7 @@ def _get_cuda_extension():
     "-DBUILD_CACHE_DIT_SVDQUANT=1",
     "-DBUILD_CACHE_DIT_FP8=1",
     "-DBUILD_CACHE_DIT_FP4=1",
+    "-DBUILD_CACHE_DIT_FP6=1",
     "-DBUILD_CACHE_DIT_ULYSSES=1",
     "-DBUILD_CACHE_DIT_ATTN=1",
     "-DBUILD_CACHE_DIT_MODELS=1",
@@ -657,6 +668,7 @@ def _get_cuda_extension():
     "/DBUILD_CACHE_DIT_SVDQUANT=1",
     "/DBUILD_CACHE_DIT_FP8=1",
     "/DBUILD_CACHE_DIT_FP4=1",
+    "/DBUILD_CACHE_DIT_FP6=1",
     "/DBUILD_CACHE_DIT_ULYSSES=1",
     "/DBUILD_CACHE_DIT_ATTN=1",
     "/DBUILD_CACHE_DIT_MODELS=1",
@@ -670,6 +682,7 @@ def _get_cuda_extension():
     "-DBUILD_CACHE_DIT_SVDQUANT=1",
     "-DBUILD_CACHE_DIT_FP8=1",
     "-DBUILD_CACHE_DIT_FP4=1",
+    "-DBUILD_CACHE_DIT_FP6=1",
     "-DBUILD_CACHE_DIT_ULYSSES=1",
     "-DBUILD_CACHE_DIT_ATTN=1",
     "-DBUILD_CACHE_DIT_MODELS=1",
@@ -710,6 +723,7 @@ def _get_cuda_extension():
     str(ROOT_DIR / "csrc" / "kernels" / "fp8"),
     str(ROOT_DIR / "csrc" / "kernels" / "gc_tp"),
     str(ROOT_DIR / "csrc" / "kernels" / "fp4"),
+    str(ROOT_DIR / "csrc" / "kernels" / "fp6"),
     str(ROOT_DIR / "csrc" / "kernels" / "ulysses"),
     str(ROOT_DIR / "csrc" / "kernels" / "attn"),
     str(ROOT_DIR / "csrc" / "kernels" / "models"),
