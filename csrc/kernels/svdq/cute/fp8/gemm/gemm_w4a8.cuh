@@ -54,7 +54,7 @@ void launch_gemm_w4a8(void const *act, void const *wgt, void *out, float const *
     auto tma_b = make_tma_copy(SM90_TMA_LOAD{}, mB, typename Traits::SmemLayoutB{}(_, _, Int<0>{}),
                                Shape<Int<kBN>, Int<kBK>>{}, _1{});
     auto tma_c = make_tma_copy(SM90_TMA_STORE{}, mC, typename Traits::SmemLayoutO{},
-                               Shape<Int<kBM>, Int<kBN>>{}, _1{});
+                               Shape<Int<kBM>, Int<Traits::kOutCols>>{}, _1{});
     using Params = W8A8CuteTma<decltype(tma_a), decltype(tma_b), decltype(tma_c)>;
     return Params{tma_a, tma_b, tma_c};
   };
@@ -81,7 +81,8 @@ void launch_gemm_w4a8(void const *act, void const *wgt, void *out, float const *
                                    Traits::kSmemBytes));
   }
   kernel<<<dim3(N / kBN, M / kBM), Traits::kNumThreads + 128, Traits::kSmemBytes, stream>>>(
-    it->second, ascales, wscales, lora_act, lora_up, bias, M, N, K, rank);
+    it->second, ascales, wscales, lora_act, nullptr, lora_up, bias, M, N, K, rank,
+    W8A8EpilogueParams{}, W8A8QkvParams{});
 }
 
 }  // namespace svdq::cute_kernels
