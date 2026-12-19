@@ -13,6 +13,7 @@ from .cache_adapters import CachedAdapter
 from .cache_contexts import DBCacheConfig
 from .cache_contexts import CalibratorConfig
 from .cache_contexts.cache_config import normalize_cache_mode
+from .cache_contexts.cache_config import normalize_mask_policy
 from .params_modifier import ParamsModifier
 from ..distributed import ParallelismConfig
 from ..distributed.config import validate_tp_compatibility
@@ -998,7 +999,8 @@ def steps_mask(
   :param total_steps: Total number of steps to emit. When provided, the sum of the bin lengths must
     cover at least this many steps.
   :param mask_policy: Predefined mask policy used when explicit bins are not provided. Supported
-    values are `"slow"`, `"medium"`, `"fast"`, and `"ultra"`.
+    values are `"slow"`, `"medium"`, `"fast"`, `"ultra"`, or their short aliases `"s"`, `"m"`,
+    `"f"`, `"u"`.
   :returns: A list where `1` means compute the step and `0` means reuse cache.
   """
   # Prefer compute/cache bins if both are provided
@@ -1193,6 +1195,8 @@ def steps_mask(
       "ultra": constant_plicy,
     }
 
+  if mask_policy is not None:
+    mask_policy = normalize_mask_policy(mask_policy)
   if mask_policy not in predefined_policies:
     raise ValueError(f"mask_policy {mask_policy} is not valid. "
                      f"Choose from {list(predefined_policies.keys())}.")

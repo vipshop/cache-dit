@@ -6,6 +6,7 @@ import yaml
 import cache_dit
 from cache_dit.caching import DBCacheConfig, TaylorSeerCalibratorConfig
 from cache_dit.cli.entrypoint import get_args, maybe_postprocess_args
+from cache_dit.cli.optimize import _build_dbcache_config
 from cache_dit.distributed import ParallelismConfig
 from cache_dit.launch_config import LaunchConfig, load_launch_config
 from cache_dit.quantization import QuantizeConfig
@@ -107,7 +108,8 @@ def test_legacy_compile_unions_with_launch_components(tmp_path):
   assert args.compile_vae is True
 
 
-def test_launch_steps_mask_uses_sampling_steps():
+@pytest.mark.parametrize("steps", [12, 20, 28])
+def test_launch_steps_mask_uses_sampling_steps(steps):
   launch = load_launch_config({
     "cache": {
       "type": "DBCache",
@@ -115,11 +117,83 @@ def test_launch_steps_mask_uses_sampling_steps():
       "scm": "fast",
     },
     "sampling": {
-      "steps": 6,
+      "steps": steps,
     },
   })
-  config = launch.cache_kwargs()["cache_config"]
-  assert len(config.steps_computation_mask) == 6
+  mask = launch.cache_kwargs()["cache_config"].steps_computation_mask
+  assert len(mask) == steps
+  assert mask == cache_dit.steps_mask(mask_policy="fast", total_steps=steps)
+  assert mask != cache_dit.steps_mask(mask_policy="medium", total_steps=steps)
+
+
+@pytest.mark.parametrize("key", ["scm", "mask_policy"])
+@pytest.mark.parametrize("short,long", [
+  ("s", "slow"),
+  ("m", "medium"),
+  ("f", "fast"),
+  ("u", "ultra"),
+])
+def test_launch_steps_mask_expands_short_mask_policy(key, short, long):
+  launch = load_launch_config({
+    "cache": {
+      "type": "DBCache",
+      key: short,
+    },
+    "sampling": {
+      "steps": 28,
+    },
+  })
+  assert launch.cache["mask_policy"] == long
+  mask = launch.cache_kwargs()["cache_config"].steps_computation_mask
+  assert mask == cache_dit.steps_mask(mask_policy=long, total_steps=28)
+
+
+@pytest.mark.parametrize("policy", ["bogus", None])
+def test_launch_rejects_invalid_mask_policy_at_load(policy):
+  with pytest.raises(ValueError, match="is not valid"):
+    load_launch_config({
+      "cache": {
+        "type": "DBCache",
+        "mask_policy": policy,
+      },
+      "sampling": {
+        "steps": 28,
+      },
+    })
+
+
+def test_manual_launch_config_expands_short_mask_policy():
+  launch = LaunchConfig(
+    cache={"mask_policy": "s"},
+    sampling={"values": {
+      "num_inference_steps": 28
+    }},
+  )
+  mask = launch.cache_kwargs()["cache_config"].steps_computation_mask
+  assert mask == cache_dit.steps_mask(mask_policy="slow", total_steps=28)
+
+
+def test_launch_config_cli_short_mask_policy_end_to_end(tmp_path):
+  path = tmp_path / "launch.yaml"
+  path.write_text(
+    yaml.safe_dump({
+      "cache": {
+        "type": "DBCache",
+        "scm": "f",
+      },
+      "sampling": {
+        "steps": 28,
+      },
+    }),
+    encoding="utf-8",
+  )
+  parser = get_args(parse=False)
+  args = maybe_postprocess_args(parser.parse_args(["--launch-config", str(path)]))
+  assert (args.mask_policy, args.steps_mask) == ("fast", True)
+  config = _build_dbcache_config(args, None, None)
+  launch = load_launch_config(path)
+  assert config.steps_computation_mask == launch.cache_kwargs(
+  )["cache_config"].steps_computation_mask
 
 
 def test_launch_svdq_offload_and_validation():
