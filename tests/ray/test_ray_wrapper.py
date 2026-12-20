@@ -902,7 +902,7 @@ def test_ray_pipeline_worker_uses_no_grad_not_inference_mode() -> None:
   torch.testing.assert_close(result, hidden_states + 1.0)
 
 
-def test_ray_worker_restores_output_capture_registry() -> None:
+def test_ray_worker_restores_output_capture_registry(monkeypatch: pytest.MonkeyPatch) -> None:
   from transformers import PretrainedConfig, PreTrainedModel
   from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
   from cache_dit.ray.worker import _restore_output_capture_registry
@@ -925,6 +925,11 @@ def test_ray_worker_restores_output_capture_registry() -> None:
   finally:
     _CAN_RECORD_REGISTRY.clear()
     _CAN_RECORD_REGISTRY.update(snapshot)
+
+  legacy_registry = {}
+  monkeypatch.setattr("transformers.utils.output_capturing._CAN_RECORD_REGISTRY", legacy_registry)
+  _restore_output_capture_registry(ToyPipeline(model))
+  assert legacy_registry[key] is expected
 
 
 def test_ray_wrapper_defers_cache_hooks_to_workers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1233,6 +1238,8 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
   from cache_dit.ray import engine as ray_engine
   from cache_dit.ray import worker as ray_worker
 
+  # Config-only CPU test: no kernel launches; native capability is injected for config validation.
+  monkeypatch.setattr("cache_dit.kernels.cuda_ext_is_available", lambda: True)
   cfg = ParallelismConfig(
     tp_size=2,
     tp_overlap=True,

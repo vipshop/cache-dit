@@ -66,7 +66,11 @@ def _restore_output_capture_registry(pipe_or_module: Any) -> None:
       continue
     for module in root.modules():
       if isinstance(module, PreTrainedModel):
-        _CAN_RECORD_REGISTRY[str(module.__class__)] = module._can_record_outputs
+        # Newer Transformers registries accept the model instance and derive the string key in
+        # __setitem__; older releases expose a plain dict keyed by the class string.
+        key = module if type(_CAN_RECORD_REGISTRY).__setitem__ is not dict.__setitem__ else str(
+          module.__class__)
+        _CAN_RECORD_REGISTRY[key] = module._can_record_outputs
 
 
 def _resolve_class(class_ref: str) -> type:

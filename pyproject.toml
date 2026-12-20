@@ -57,7 +57,7 @@ metrics = [
 dev = [
     "packaging",
     "pre-commit",
-    "pytest>=7.0.0,<8.0.0",
+    "pytest>=9.1,<10",
     "pytest-html",
     "expecttest",
     "hypothesis",
@@ -68,6 +68,8 @@ dev = [
     "opencv-python-headless",
     "ftfy",
     "scikit-image",
+    "soundfile",
+    "av",
 ]
 
 docs = [

@@ -196,7 +196,9 @@ def test_launch_config_cli_short_mask_policy_end_to_end(tmp_path):
   )["cache_config"].steps_computation_mask
 
 
-def test_launch_svdq_offload_and_validation():
+def test_launch_svdq_offload_and_validation(monkeypatch):
+  # Config-only CPU test: no kernel launches; inject native capability only for the positive path.
+  monkeypatch.setattr("cache_dit.kernels.cuda_ext_is_available", lambda: True)
   launch = load_launch_config({
     "quantize": {
       "quant_type": "svdq_int4_r32_dq",
@@ -221,6 +223,10 @@ def test_launch_svdq_offload_and_validation():
     load_launch_config({"offload": {"type": "svdq"}})
   with pytest.raises(ValueError, match="launch.svdq requires"):
     load_launch_config({"svdq": {"smooth_strategy": "few_shot"}})
+
+  monkeypatch.setattr("cache_dit.kernels.cuda_ext_is_available", lambda: False)
+  with pytest.raises(AssertionError, match="not supported for quant_type"):
+    QuantizeConfig(quant_type="svdq_int4_r32_dq", backend="cache_dit")
 
 
 def test_launch_rejects_legacy_sections_and_calibrator_without_cache():

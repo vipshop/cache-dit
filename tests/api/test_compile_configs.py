@@ -25,14 +25,22 @@ from cache_dit.envs import ENV
 ])
 def test_epilogue_prologue_fusion_controls(monkeypatch, env_enabled, override, expected) -> None:
   monkeypatch.setattr(ENV, "CACHE_DIT_EPILOGUE_PROLOGUE_FUSION", env_enabled)
-  monkeypatch.setattr(inductor_config, "epilogue_fusion", None)
-  monkeypatch.setattr(inductor_config, "prologue_fusion", None)
-  monkeypatch.setattr(inductor_config, "epilogue_fusion_first", None)
-  kwargs = {} if override is None else {"epilogue_prologue_fusion": override}
-  set_compile_configs(**kwargs)
-  assert inductor_config.epilogue_fusion is expected
-  assert inductor_config.prologue_fusion is expected
-  assert inductor_config.epilogue_fusion_first is expected
+  option_names = ("epilogue_fusion", "prologue_fusion", "epilogue_fusion_first")
+  supported = {name: hasattr(inductor_config, name) for name in option_names}
+  # monkeypatch.undo() calls delattr for these dynamic module attributes, which PyTorch
+  # interprets as hiding the option for the rest of the process. Use PyTorch's own patch context.
+  config_patch = inductor_config.patch({name: None for name in option_names if supported[name]})
+  config_patch.__enter__()
+  try:
+    kwargs = {} if override is None else {"epilogue_prologue_fusion": override}
+    set_compile_configs(**kwargs)
+    for name, was_supported in supported.items():
+      if was_supported:
+        assert getattr(inductor_config, name) is expected
+      else:
+        assert not hasattr(inductor_config, name)
+  finally:
+    config_patch.__exit__(None, None, None)
 
 
 def test_transformer_compile_options_guard_deterministic_capability(monkeypatch) -> None:
