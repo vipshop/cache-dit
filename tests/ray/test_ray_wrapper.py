@@ -1040,6 +1040,7 @@ def test_ray_wrapper_forwards_explicit_auto_probe_options(monkeypatch: pytest.Mo
     auto=True,
     probe_fake=False,
     stacks_policy="all",
+    min_stack_blocks=4,
     include_blocks_names=["transformer_blocks"],
   )
 
@@ -1050,7 +1051,41 @@ def test_ray_wrapper_forwards_explicit_auto_probe_options(monkeypatch: pytest.Mo
   assert context["cache_config"].mode is None
   assert context["probe_fake"] is False
   assert context["stacks_policy"] == "all"
+  assert context["min_stack_blocks"] == 4
   assert context["include_blocks_names"] == ["transformer_blocks"]
+
+
+def test_ray_wrapper_drops_probe_options_for_non_auto_calls(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """Non-auto calls must not leak probe knobs into a truthy Ray cache context."""
+  transformer = _toy_transformer()
+  captured: dict[str, object] = {}
+
+  def fake_enable_ray_parallelism(
+    pipe_or_adapter,
+    parallelism_config_arg,
+    cache_context_kwargs=None,
+    quantize_config=None,
+  ):
+    captured["cache_context_kwargs"] = cache_context_kwargs
+    return pipe_or_adapter
+
+  monkeypatch.setattr(
+    "cache_dit.ray.enable_ray_parallelism",
+    fake_enable_ray_parallelism,
+  )
+
+  returned = cache_dit.enable_cache(
+    transformer,
+    parallelism_config=_toy_parallel_config(),
+    quantize_config=QuantizeConfig(quant_type="float8_per_row"),
+    stacks_policy="all",
+    min_stack_blocks=4,
+    include_blocks_names=["transformer_blocks"],
+  )
+
+  assert returned is transformer
+  assert captured["cache_context_kwargs"] is None
 
 
 @pytest.mark.skipif(

@@ -251,8 +251,10 @@ def _resolve_cli_cache_params(args) -> None:
   args.auto = fields.get("auto", False)
   # Run the probe with real tensors instead of fake ones for value-dependent forwards.
   args.probe_fake = fields.get("probe_fake", True)
-  # Which discovered stacks to cache: only the longest (default) or all of them (FLUX.1).
-  args.stacks_policy = fields.get("stacks_policy", "longest")
+  # Which discovered stacks to cache: all above the size guard (default) or only the longest.
+  args.stacks_policy = fields.get("stacks_policy", "all")
+  # Automatic selection skips stacks shorter than this in a multi-stack transformer (0 disables).
+  args.min_stack_blocks = fields.get("min_stack_blocks", 8)
 
   if args.seacache_feature_shape is not None:
     if not args.seacache:

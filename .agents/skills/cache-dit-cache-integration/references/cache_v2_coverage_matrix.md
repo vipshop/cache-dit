@@ -8,7 +8,8 @@
 > 范围：`DBCacheConfig(mode="v2")` 与 **并行（CP / TP / USP / CP+TP）、量化、layerwise offload、
 > 更多模型 E2E** 的覆盖性支持与验收矩阵。`fullgraph=True` / CUDA Graph 在 v1 下也难支持，
 > 不是 v2 专属缺口，当前与未来均不作为支持目标；SoftCache 不在 cache v2 支持范围（后续不再
-> 讨论对 v2 的支持或改造方向），SeaCache probe × v2 尚无专项验证（不宣称支持）。
+> 讨论对 v2 的支持或改造方向），SeaCache probe × v2 已完成 CPU tiny 专项验证
+> （`tests/api/test_seacache_v2.py`，2026-12-20，9 用例；CP/TP/compile/Ray、scheduler 派生 AB、separate CFG、L1-diff 前缀仍未验证）。
 > **路线决定（2026-12-17 更新）**：除已明确 out-of-scope 的项外，v2 剩余问题主要是测试覆盖/验证矩阵
 > 缺口，不是已知架构阻塞；非 auto 的 `mode` 默认仍为 v1，至少等到 cache-dit v2.0.0 再评估全局切换；
 > auto cache 则默认 v2，显式 `mode="v1"` 保留旧行为。
@@ -67,11 +68,11 @@
 | TP | ✅ verified（2 rank，2026-12-16） | FLUX.1-dev TP2 5.85s / TP2+compile 5.16s；Qwen-Image-2.1 TP2 4.73s / TP2+compile 4.27s，stats `6400/2370/200/130/10` 与单卡一致，PSNR 30.94 / 30.92 dB。`V2Contract.reject_parallel` 已整体移除，TP 不再被契约拒绝；离线 CPU 守门见 `test_v2_accepts_a_parallelized_transformer` |
 | USP（ulysses + ring 混合） | ✅ verified（4 rank，2026-12-16） | FLUX.1-dev `ulysses=2,ring=2` 1024²×28 eager 3.56s / compile 3.36s，每 rank stats `7980/4620/140/60/0` 一致；其他模型与 Qwen21（不支持 ring）未测 |
 | CP+TP（hybrid） | ✅ verified（4 rank，2026-12-16） | Qwen-Image-2.1 `ulysses=2,tp=2`：eager 3.02s / compile 2.73s，stats `6400/2370/200/130/10` 与单卡一致，PSNR 30.94 / 30.92 dB（混合臂 SSIM 0.94158 / 0.94163，base 0.94152）。`NormalizedModelContract.allowed_parallel_axes` 现为 `{"cp_ulysses","tp"}`，`cp_ulysses` 才要求 pass |
-| auto adapter × `float8_per_row` × {CP2, TP2, CP2+TP2} × {eager, compile}（FLUX/Qwen21） | ✅ verified（2026-12-16） | `.tmp/v2_auto_parallel/`：FLUX auto+fp8 CP2 5.31 / 3.32s、TP2 5.85 / 3.28s、CP2+TP2 3.66 / 2.37s（两 context：`transformer_blocks` 2660/1580/140/60/0 + `single_transformer_blocks` 5320/3100/140/60/0）；Qwen21 3.62 / 2.53s、4.64 / 2.94s、2.72 / 2.51s（stats `6400/2370/200/130/10`）；每 rank 一致，PSNR/SSIM 见 `CACHE_API_V2.md`，目检正常。FLUX auto 需 `stacks_policy=all`（默认 longest 只缓存 single stack，残差 >0.12 零命中）；Qwen21 延迟 auto 现于并行前应用注册归一化 recipe，落 `qwen_image21.cp` surface（CPU 守门 `test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surface`）；2 GPU 复测 CP2+fp8 eager 3.60s、stats 同旧值，输出图与旧运行逐字节一致（`.tmp/v2_auto_parallel/qwen21_auto_fp8_cp2_eager_review.png`） |
+| auto adapter × `float8_per_row` × {CP2, TP2, CP2+TP2} × {eager, compile}（FLUX/Qwen21） | ✅ verified（2026-12-16） | `.tmp/v2_auto_parallel/`：FLUX auto+fp8 CP2 5.31 / 3.32s、TP2 5.85 / 3.28s、CP2+TP2 3.66 / 2.37s（两 context：`transformer_blocks` 2660/1580/140/60/0 + `single_transformer_blocks` 5320/3100/140/60/0）；Qwen21 3.62 / 2.53s、4.64 / 2.94s、2.72 / 2.51s（stats `6400/2370/200/130/10`）；每 rank 一致，PSNR/SSIM 见 `CACHE_API_V2.md`，目检正常。FLUX auto 自 2026-12-20 起默认 `stacks_policy=all`（旧默认 longest 只缓存 single stack，残差 >0.12 零命中；当时命令里的显式 `stacks_policy=all` 现已不必需），多栈短栈由 `min_stack_blocks=8` 自动排除（全小栈模型不过滤）；Qwen21 延迟 auto 现于并行前应用注册归一化 recipe，落 `qwen_image21.cp` surface（CPU 守门 `test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surface`）；2 GPU 复测 CP2+fp8 eager 3.60s、stats 同旧值，输出图与旧运行逐字节一致（`.tmp/v2_auto_parallel/qwen21_auto_fp8_cp2_eager_review.png`） |
 | 量化（TorchAO / cache-dit native / SVDQuant / MXFP4） | ⚠️ partial | TorchAO `float8_per_row` × v2 × {eager, compile} 已真机（2026-12-16，FLUX/Qwen21，见 §2）；SVDQ / native FP8/FP4 / MXFP4 / INT8/INT4 未验证；`enable_cache` 在 CLI 中先于量化 |
 | Layerwise offload（含各 offload 变体） | ⚠️ partial | generic `layerwise` × v2 × {eager, +compile} × {async, sync} 已真机（2026-12-16，FLUX，见 §2）；其余 offload 变体未验证 |
 | 更多模型 E2E | ⚠️ partial | 仅 stock FLUX / Qwen-Image-2.1 有真机 v2 E2E；18 个 v1 functor 族已有注册 normalized-v2 surface 并有 CPU tiny 验收（2026-12-16），真机 E2E 按 `cache-dit-model-integration/references/model_download.md` 的 ModelScope 流程尝试补权重，无法下载时保留 CPU tiny 模拟测试即可；所有模型（v1/v2）同理至少要有 CPU tiny 模拟/契约守门测试，其他 default-contract 模型不追求全量真机 E2E；`tools/v2_adapter_audit.py` 当前 81 前缀 / 19 个源码显式 contract / 62 个 default-only / 17 个按 target 自动挂载 surface / 无 recipe 的普通 adapter 保持 default contract 待 CPU 盘点 |
-| 已知 v2 边界与限制 | ⛔ / ⚠️ | SoftCache 不在 cache v2 支持范围（后续不再讨论该方向）；SeaCache probe × v2 尚无专项验证；fused Qwen-Image 2.1 当前拒绝（`models/` fused pipeline 与 diffusers 重复组网，另行讨论 pass 范式，超出 cache v2 范围）；v1→v2 不可复用已 v1 lowering/normalized 模型，需重建；量化/offload/并行仅验证子集（见下表）；`UnifiedBlocks`/`mock_transformer`/`collect_unified_blocks` 覆写属 v1 兼容路径，v2 不需要且不要随意改写；`fullgraph=True`/CUDA Graph 在 v1 下也难支持，未来均不考虑；`reject_parallel` 已从 `V2Contract` 与全部 adapter 移除（2026-12-16）；18 族已迁移 normalized-v2 surface，HiDream/BriaFibo/WanVACE 常规路径可命中，仅 ControlNet samples、KV `extract`/`write`、control/auxiliary/geometry 等特殊 pass 强制全算；异构 per-block tensor shape 可能触发 Dynamo 重编译上限退回 eager |
+| 已知 v2 边界与限制 | ⛔ / ⚠️ | SoftCache 不在 cache v2 支持范围（后续不再讨论该方向）；SeaCache probe × v2 已完成 CPU tiny 专项验证（`tests/api/test_seacache_v2.py`，2026-12-20；CP/TP/compile/Ray 未验证）；fused Qwen-Image 2.1 当前拒绝（`models/` fused pipeline 与 diffusers 重复组网，另行讨论 pass 范式，超出 cache v2 范围）；v1→v2 不可复用已 v1 lowering/normalized 模型，需重建；量化/offload/并行仅验证子集（见下表）；`UnifiedBlocks`/`mock_transformer`/`collect_unified_blocks` 覆写属 v1 兼容路径，v2 不需要且不要随意改写；`fullgraph=True`/CUDA Graph 在 v1 下也难支持，未来均不考虑；`reject_parallel` 已从 `V2Contract` 与全部 adapter 移除（2026-12-16）；18 族已迁移 normalized-v2 surface，HiDream/BriaFibo/WanVACE 常规路径可命中，仅 ControlNet samples、KV `extract`/`write`、control/auxiliary/geometry 等特殊 pass 强制全算；异构 per-block tensor shape 可能触发 Dynamo 重编译上限退回 eager |
 
 ### 1.1 并行契约现状（实现前必须先查这里）
 
@@ -103,7 +104,11 @@
   `encoder_name` 缺席当成冲突（Qwen-Image 2.1 的 block 只吃 `hidden_states`，默认 `V2Contract`
   仍写 `encoder_name="encoder_hidden_states"`）；双流栈上 `encoder_name=None` 按冲突拒绝。
   Qwen21 auto+CP/TP/CP+TP 实测可跑（`.tmp/v2_auto_parallel/`，延迟 auto 已改为并行前归一化，
-  落 `qwen_image21.cp` surface）。FLUX auto 需 `stacks_policy=all`。
+  落 `qwen_image21.cp` surface）。FLUX auto 自 2026-12-20 起默认 `stacks_policy=all`（旧默认
+  longest 只缓存 single stack）；多栈短栈由 `min_stack_blocks=8` 自动排除（存在 ≥ 阈值栈才过滤，
+  全小栈模型整体仍缓存；`include_blocks_names`/`exclude_blocks_names` 显式优先；阈值是绝对值，
+  FLUX.2-klein-4B 的 5 块双流栈也会被排除，与手写 adapter 不同，可用 `min_stack_blocks=0` 或
+  显式 include 覆盖）。
 - `get_fn_residual()` 复用 v1 CP split hook 语义；`similarity(parallelized=True)` 走
   `all_reduce(AVG)` 归约 `mean_diff/mean_t1`。尚无“rank 判决分叉时全算”的专门处理；matrix 必须用
   多 rank 同 seed 测试证明一致性，或补同步护栏。
@@ -289,6 +294,18 @@ Qwen21 normalized surface 允许 `{"cp_ulysses","tp"}` 且只有 `cp_ulysses` �
 先审计 adapter 是否 clean loop（无 per-layer 状态/额外流/control 注入）：SD3 / PixArt / Sana（非 WM 变体）/
 Lumina / CogVideoX / Mochi / AuraFlow / EasyAnimate / CogView / Allegro / Helios / Krea-2 / Joy-Image /
 Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supported_pipelines` 注册为准）。
+- **2026-12-20 已落地 13 模型**（`tests/api/test_cache_v2_models.py` 的 `_WAVE1_CASES`，与热点 7 模型同 harness）：
+  SD3 / PixArt / Sana / Lumina / CogVideoX / Mochi / AuraFlow / HunyuanDiT / CogView3Plus / CogView4 /
+  EasyAnimate / Allegro / OmniGen。每模型三臂：注册 adapter 命中（`cached_steps>0`、`compute<dispatch`、
+  除 Qwen-Image 2.1 的契约强制全算外 `forced==0`、atol=1e-5）、`mc=0` 逐比特（注册路径）、
+  `auto=True` 冒烟（默认 v2；单块栈实测仍记录命中决策，但 `compute==dispatch`，不省算，
+  因此不沿用原计划“单块栈零命中”的错误预期）。HunyuanDiT auto 按设计被 v2 循环体累积护栏拒绝（stock loop `skips.append`
+  循环后消费），走注册 adapter；该文件已在 `model-cache-cpu-tests.yml` 运行清单内，无需改 CI。
+- 本轮验收：auto adapter 123 passed / 3 skipped，`test_cache_v2_models.py` +
+  `test_seacache_v2.py` 62 passed，Ray 透传 2 passed；全量 `tests/api` 固定顺序 HEAD/最终改动树
+  对照（HEAD `9b2d2ce7`）均为相同的 25 个本地环境失败，最终改动树 2346 passed / 107 skipped，
+  FAILED 集合差集 `introduced=[]`。完整日志在
+  `.tmp/p1-coverage/{baseline,final}_full_api_deterministic.log`。
 - 这些模型数量多且多数不是当前热点，**默认只补 CPU tiny 模拟/contract 守门测试，不要求逐个下载权重做真机 E2E**；仅当前热点/重点模型按需另补真机臂。
 - 每个模型至少补一个 CPU tiny 模拟测试：默认 contract 与 loop 的 I/O/stream 契约、`mc=0` 逐比特、命中档统计（`cached_steps>0`、`compute<dispatch`）、forced/auxiliary 语义；防止未来 upstream block 改动造成静默错图。
 - 若默认 contract 与实际 loop 不符（报错或输出错），补显式 `V2Contract`（或说明只能 v1），并加 CPU tiny 回归用例。
@@ -363,7 +380,7 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
 |---|---|
 | `torch.compile` | regional 与 whole-module `fullgraph=False` 已修复并验收（2026-12-15），cell 要求每个模型 compile 臂走默认 inductor；Ulysses2×v2×compile 已在 FLUX/Qwen21 真机跑通（`.tmp/v2_guards/*v2_cp2*.log`）；`fullgraph=True`/CUDA Graph 在 v1 下也难支持，不是 v2 专属缺口，当前与未来均不作为支持目标，保持拒绝并留测试 |
 | SoftCache | 不在 cache v2 支持范围；v2 显式拒绝（transformer-level padded calls），后续不再讨论对 v2 的支持或改造方向；v1 路径保持现状，显示清晰报错 |
-| SeaCache | 可选 DBCache probe 指标（`enable_seacache`）复用 `CachedContextManager.can_cache`；暂无 v2 专项验证，未补测试前不宣称支持，也不列为 v2 自动拒绝项 |
+| SeaCache | ✅ CPU tiny 专项验证（2026-12-20，`tests/api/test_seacache_v2.py`，9 用例）：mc=0 逐比特、SEA 门控命中（rdt=0.99）与超阈值拒绝（差异输入必 miss，残差 >0.5）、AB 步号、lifecycle/半释放重入、transformer-only ab_schedule 就地补步数、forced pass 清 anchor 后多 1 次 miss、disabled 守门、双栈 anchor 独立（每栈独立 context，AB index 每栈每 pass +1，非 +N）；CP/TP/compile/Ray、scheduler 派生 AB、separate CFG、L1-diff 前缀仍未验证；新文件暂未纳入任何 CI workflow（与 test_seacache.py 现状一致，追加 cache-stability-tests.yml 前需用户确认） |
 | fused Qwen-Image-2.1 | v2 当前拒绝（`_cache_dit_v2_unsupported_reason`）；这是 `models/` 下 fused pipeline 与 diffusers 重复组网问题，超出 cache v2 范围，另行讨论是否将 fused pipeline 改为对标注 diffusers model 应用 pass 的范式，而非重写模型组网；cache 侧保持 v1 提示与 stock pipeline 的 v2 路径 |
 | `UnifiedBlocks` / `mock_transformer` / `collect_unified_blocks` 覆写 | 仅 v1 兼容路径；v2 不走塌缩路径，不需要也不应改写这些钩子；保留现有 v1 兼容语义与 guard，不要随意改写 |
 | v1→v2 原地切换 | 已 v1 lowering（尤其 v1+并行）的模型不能复用同一实例切 v2，需重建模型；已 normalized 模型再启 v1 也会拒绝（见 `CACHE_API_V2.md` 的 Re-enable 小节） |
