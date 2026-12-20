@@ -17,9 +17,6 @@
 <div align="center">
   <img src=docs/assets/arch_v3.png >
 </div>
-<div align="center">
-  <img src=docs/assets/parallel_speedup_flux_h3.png >
-</div>
 
 <p align="justify"><b>Cache-DiT Cache Runtime</b>: A unified runtime for <b>Cache V1</b> and <b>Cache V2</b>. V1 collapses each block stack into a unified wrapper; V2 dispatches every physical block and preserves the stock transformer loop. Both share the same adapter and context abstraction, and AutoCache defaults to V2.</p>
 
@@ -36,7 +33,9 @@ pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and se
 # cu13 wheel: CUDA extensions (SVDQuant-W{2,3,4,6,8}-A{4,6,8}, FP8/FP6/FP4 communication, etc).
 pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 ```
-
+<div align="center">
+  <img src=docs/assets/parallel_speedup_flux_h3.png >
+</div>
 <p align="justify"><b>Generate CLI</b>: The FLUX command below demonstrates the <b><i>cache_dit.generate</i></b> CLI with cache acceleration, parallelism, FP6 communication, FP8 GEMM/attention and compilation.</p>
 
 ```bash
