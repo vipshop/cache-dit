@@ -1,7 +1,7 @@
 \documentclass[border=6pt]{standalone}
 % Source of docs/assets/cache_runtime_architecture.png.
 % Build: xelatex cache_runtime_architecture.tex
-%        pdftocairo -png -r 180 -singlefile cache_runtime_architecture.pdf cache_runtime_architecture
+%        pdftocairo -png -transp -scale-to-x 2320 -scale-to-y -1 -singlefile cache_runtime_architecture.pdf cache_runtime_architecture
 \usepackage{fontspec}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,backgrounds,calc,positioning}
@@ -26,12 +26,15 @@
 \definecolor{goldfill}{HTML}{FFF2D9}
 \definecolor{green}{HTML}{438A64}
 \definecolor{greenfill}{HTML}{EAF5ED}
+\definecolor{bg}{HTML}{E5EBD9}
+\definecolor{panelfill}{HTML}{F4F7EC}
+\definecolor{panelborder}{HTML}{C9D4BA}
 
 \begin{document}
 \begin{tikzpicture}[
   x=1cm, y=1cm,
   font=\sffamily,
-  title/.style={font=\sffamily\bfseries\fontsize{15}{17}\selectfont, text=ink},
+  title/.style={font=\sffamily\bfseries\fontsize{10}{12}\selectfont, text=ink},
   paneltitle/.style={font=\sffamily\bfseries\fontsize{9.5}{11}\selectfont, text=ink, anchor=west},
   phase/.style={font=\sffamily\bfseries\fontsize{6.8}{8}\selectfont, text=muted},
   box/.style={
@@ -55,15 +58,15 @@
   flowgreen/.style={flow, draw=green}
 ]
 
-  \path[use as bounding box] (-0.05,1.90) rectangle (23.18,14.85);
-  \fill[white, rounded corners=0.16cm] (0,2.00) rectangle (23.08,14.75);
+  \path[use as bounding box] (-0.05,1.70) rectangle (23.18,14.85);
+  \fill[bg, rounded corners=0.30cm] (0,1.80) rectangle (23.08,14.75);
 
-  \node[title, anchor=west] at (0.35,14.35)
-    {Cache-DiT Cache Runtime: Unified Adaptation and V1/V2 Execution};
+  \node[title, anchor=center] at (11.54,14.35)
+    {Cache-DiT Unified Cache Runtime: Unified API/Adaptation, Cache V1/V2 Execution and Shared Cached Contexts};
 
   % Unified API and adaptation.
-  \fill[panelblue, rounded corners=0.14cm] (0.25,10.45) rectangle (22.82,13.85);
-  \draw[rule, line width=0.90pt, rounded corners=0.14cm] (0.25,10.45) rectangle (22.82,13.85);
+  \fill[panelfill, rounded corners=0.10cm] (0.25,10.45) rectangle (22.82,13.85);
+  \draw[panelborder, line width=0.50pt, rounded corners=0.10cm] (0.25,10.45) rectangle (22.82,13.85);
   \node[paneltitle] at (0.52,13.55) {1. Unified API and adaptation};
 
   \node[boxblue, text width=2.50cm, minimum height=1.10cm] (input) at (1.80,12.10)
@@ -80,7 +83,7 @@
   \node[boxgold, text width=3.75cm, minimum height=1.15cm] (probe) at (14.20,11.50)
     {\textbf{Normalize + Probe}\\deferred / eager\\infer block I/O + pattern};
 
-  \node[boxgreen, text width=4.45cm, minimum height=1.30cm] (cachify) at (19.20,12.10)
+  \node[boxgreen, text width=5.20cm, minimum height=1.30cm] (cachify) at (19.65,12.10)
     {\code{CachedAdapter.cachify}\\mode \(\rightarrow\) \textbf{Normalize Pass}\\\(\rightarrow\) context \(\rightarrow\) install};
 
   \draw[flow] (input) -- (enable);
@@ -93,8 +96,8 @@
 
   \begin{scope}[shift={(0,0.55)}]
   % Forward-time execution engines.
-  \fill[panelwarm, rounded corners=0.14cm] (0.25,5.80) rectangle (12.45,9.45);
-  \draw[rule, line width=0.90pt, rounded corners=0.14cm] (0.25,5.80) rectangle (12.45,9.45);
+  \fill[panelfill, rounded corners=0.10cm] (0.25,5.80) rectangle (12.45,9.45);
+  \draw[panelborder, line width=0.50pt, rounded corners=0.10cm] (0.25,5.80) rectangle (12.45,9.45);
   \node[paneltitle] at (0.52,9.15) {2A. Cache V1 · stack wrapper};
 
   \node[boxblue, text width=2.75cm] (mock) at (1.90,8.10)
@@ -116,8 +119,8 @@
     {\code{UnifiedBlocks}\\stack call};
   \draw[flowgold] (6.30,6.55) -- (collapsed.west);
 
-  \fill[panel, rounded corners=0.14cm] (12.75,5.80) rectangle (22.82,9.45);
-  \draw[rule, line width=0.90pt, rounded corners=0.14cm] (12.75,5.80) rectangle (22.82,9.45);
+  \fill[panelfill, rounded corners=0.10cm] (12.75,5.80) rectangle (22.82,9.45);
+  \draw[panelborder, line width=0.50pt, rounded corners=0.10cm] (12.75,5.80) rectangle (22.82,9.45);
   \node[paneltitle] at (13.02,9.15) {2B. Cache V2 · per-block dispatch};
 
   \node[boxgreen, text width=3.65cm, minimum height=1.10cm] (installer) at (15.10,8.10)
@@ -135,8 +138,8 @@
   \draw[flowgold] (contract.north) -- (coordinator.south);
 
   % Shared runtime.
-  \fill[panel, rounded corners=0.14cm] (0.25,1.45) rectangle (22.82,5.40);
-  \draw[rule, line width=0.90pt, rounded corners=0.14cm] (0.25,1.45) rectangle (22.82,5.40);
+  \fill[panelfill, rounded corners=0.10cm] (0.25,1.45) rectangle (22.82,5.40);
+  \draw[panelborder, line width=0.50pt, rounded corners=0.10cm] (0.25,1.45) rectangle (22.82,5.40);
   \node[paneltitle] at (0.52,5.10) {3. Shared cache runtime};
 
   \node[boxteal, text width=21.50cm, minimum height=0.95cm] (manager) at (11.55,4.25)
