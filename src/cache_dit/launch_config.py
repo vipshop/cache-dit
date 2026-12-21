@@ -147,6 +147,7 @@ class LaunchConfig:
       ulysses_size=sizes[0],
       ring_size=sizes[1],
       tp_size=sizes[2],
+      cfg_size=self.parallel.get("cfg"),
       backend=ParallelismBackend.AUTO,
       attention_backend=self.attn.get("type"),
       extra_parallel_modules=extra_modules,

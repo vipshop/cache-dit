@@ -20,7 +20,7 @@ def _validate_cfg_parallel_args(args, parallelism_config=None, extra_parallel_mo
   cfg_size = getattr(args, "cfg_parallel_size", 1)
   configured_size = getattr(parallelism_config, "cfg_size", None) or 1
   if cfg_size == 2 and parallelism_config is not None and configured_size != 2:
-    raise ValueError("--cfg-parallel-size 2 conflicts with the supplied parallelism_config.")
+    raise ValueError("--parallel-config 'cfg=2' conflicts with the supplied parallelism_config.")
   cfg_size = max(cfg_size, configured_size)
   if cfg_size == 2:
     if getattr(args, "auto", False):
@@ -56,15 +56,16 @@ def _resolve_cli_parallelism(args) -> None:
 
   `parallel_type` names the active axes as the former `--parallel` values did (`ulysses`, `tp`,
   `ring`, `usp`, `ulysses_tp`, `ring_tp`, `usp_tp`), so the readers of `args.parallel_type` and
-  the output naming keep working. The degrees are validated against the world size where the
-  parallelism groups are built.
+  the output naming keep working. The CFG degree is written back as `args.cfg_parallel_size`;
+  it deliberately does not enter `parallel_degrees` or `parallel_type`. The degrees are
+  validated against the world size where the parallelism groups are built.
 
   :param args: Parsed CLI namespace, updated in place.
   """
 
   args.parallel_type, args.parallel_axes, fields = resolve_parallel_params(args.parallel_params)
-  if args.parallel_params is not None and args.parallel_type is None and any(
-      axis in fields for axis in ("ulysses", "ring", "tp")):
+  if (args.parallel_params is not None and args.parallel_type is None and fields.get("cfg", 1) != 2
+      and any(axis in fields for axis in ("ulysses", "ring", "tp"))):
     logger.warning("--parallel-config only has degrees of 1, so parallelism is not enabled; "
                    "raise a degree, e.g. 'ulysses=2'.")
   args.parallel_vae = bool(fields.get("vae", False))
@@ -94,9 +95,13 @@ def _resolve_cli_parallelism(args) -> None:
   if args.tp_sequence_parallel and degrees["tp"] <= 1:
     raise ValueError(
       f"--parallel-config tp_sequence_parallel=true requires tp > 1, got tp={degrees['tp']}.")
-  cfg_size = getattr(args, "cfg_parallel_size", 1)
+  # The CFG degree comes only from `--parallel-config 'cfg=N'` (alias
+  # `cfg_size`); keep it on `args.cfg_parallel_size` for the downstream
+  # readers, without adding `cfg` to `parallel_degrees` or `PARALLEL_AXES`.
+  args.cfg_parallel_size = int(fields.get("cfg", 1))
+  cfg_size = args.cfg_parallel_size
   if cfg_size == 2 and os.environ.get("WORLD_SIZE") is None:
-    raise ValueError("--cfg-parallel-size 2 requires torchrun with an explicit WORLD_SIZE.")
+    raise ValueError("--parallel-config 'cfg=2' requires torchrun with an explicit WORLD_SIZE.")
   if args.parallel_type is not None or cfg_size == 2:
     product *= cfg_size
     # torchrun exports WORLD_SIZE; fail here rather than after the model has been loaded. Without it

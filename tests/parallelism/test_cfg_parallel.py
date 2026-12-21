@@ -385,11 +385,13 @@ def test_cfg_configuration_and_preflight():
 
 
 def test_cfg_cli_and_yaml(tmp_path, monkeypatch):
-  from cache_dit.cli.entrypoint import get_args
+  from cache_dit.cli.entrypoint import get_args, maybe_postprocess_args
   from cache_dit.cli.parallel import _validate_cfg_parallel_args, maybe_init_distributed
   from cache_dit.caching import load_parallelism_config
 
-  args = get_args(parse=False).parse_args(["--cfg-parallel-size", "2"])
+  monkeypatch.setenv("WORLD_SIZE", "2")
+  args = maybe_postprocess_args(get_args(parse=False).parse_args(["--parallel-config", "cfg=2"]))
+  assert args.cfg_parallel_size == 2
   assert _validate_cfg_parallel_args(args) == 2
   monkeypatch.setenv("WORLD_SIZE", "1")
   with pytest.raises(ValueError, match="process|WORLD_SIZE|world"):
@@ -422,8 +424,7 @@ def test_cfg_combined_cli_and_yaml(tmp_path, monkeypatch, mode):
   from cache_dit.caching import load_parallelism_config
 
   monkeypatch.setenv("WORLD_SIZE", "4")
-  args = get_args(parse=False).parse_args(
-    ["--cfg-parallel-size", "2", "--parallel-config", f"{mode}=2"])
+  args = get_args(parse=False).parse_args(["--parallel-config", f"cfg=2,{mode}=2"])
   args = maybe_postprocess_args(args)
   assert _validate_cfg_parallel_args(args) == 2
   assert args.parallel_degrees[mode] == 2

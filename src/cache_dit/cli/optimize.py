@@ -401,8 +401,10 @@ def maybe_apply_optimization(
           ring_convert_to_fp32=not args.ring_no_convert_to_fp32,
         ) if parallelism_config is None and parallel_enabled else parallelism_config),
         quantize_config=quantize_config,
-        # Allow attention backend for non-parallelism case
-        attention_backend=(None if parallel_enabled else (args.attn or "native")),
+        # Allow attention backend for non-parallelism case. A caller-supplied
+        # `parallelism_config` alone must not suppress `args.attn`, as on main.
+        attention_backend=(None if args.parallel_type is not None or cfg_size == 2 else
+                           (args.attn or "native")),
         auto=getattr(args, "auto", False),
         probe_fake=getattr(args, "probe_fake", True),
         stacks_policy=getattr(args, "stacks_policy", "all"),

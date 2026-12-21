@@ -1,7 +1,7 @@
 """Reproducible full-pipeline Z-Image CFG benchmark; model loading is excluded.
 
 Run once with one process and once with torchrun --nproc-per-node=2, adding
---cfg-parallel-size 2. Add --tp-size or --ulysses-size to test orthogonal
+--parallel-config 'cfg=2'. Add tp=2 or ulysses=2 to test orthogonal
 CFG/model-parallel groups; WORLD_SIZE must equal their product. Repeat with
 --cache to measure the combined path.
 """
@@ -35,10 +35,9 @@ def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--model", required=True)
   parser.add_argument("--output-dir", type=Path, required=True)
-  parser.add_argument("--cfg-parallel-size", type=int, choices=[1, 2], default=1)
-  parser.add_argument("--tp-size", type=int, default=1)
-  parser.add_argument("--ulysses-size", type=int, default=1)
-  parser.add_argument("--ring-size", type=int, default=1)
+  parser.add_argument("--parallel-config",
+                      default=None,
+                      help="Degrees as a comma-separated key=value list, e.g. 'cfg=2,tp=2'.")
   parser.add_argument("--cache", action="store_true")
   parser.add_argument("--height", type=int, default=1024)
   parser.add_argument("--width", type=int, default=1024)
@@ -58,10 +57,21 @@ def main():
   rank = int(os.environ.get("RANK", "0"))
   local_rank = int(os.environ.get("LOCAL_RANK", "0"))
   torch.cuda.set_device(local_rank)
-  degrees = (args.cfg_parallel_size, args.tp_size, args.ulysses_size, args.ring_size)
-  if any(degree < 1 for degree in degrees):
-    raise ValueError("All parallel degrees must be positive integers.")
-  world_size = args.cfg_parallel_size * args.tp_size * args.ulysses_size * args.ring_size
+  from cache_dit.config_specs import parse_param_pairs, resolve_parallel_params
+
+  raw = parse_param_pairs(args.parallel_config, "--parallel-config",
+                          "'cfg=2,tp=2'") if args.parallel_config else None
+  _, _, fields = resolve_parallel_params(raw)
+  unsupported = sorted(set(fields) - {"cfg", "tp", "ulysses", "ring"})
+  if unsupported:
+    raise ValueError(
+      f"--parallel-config keys {unsupported} are not supported by this benchmark script; "
+      "only the cfg/tp/ulysses/ring degrees are accepted.")
+  cfg_size = int(fields.get("cfg", 1))
+  tp_size = int(fields.get("tp", 1))
+  ulysses_size = int(fields.get("ulysses", 1))
+  ring_size = int(fields.get("ring", 1))
+  world_size = cfg_size * tp_size * ulysses_size * ring_size
   if int(os.environ.get("WORLD_SIZE", "1")) != world_size:
     raise ValueError(f"Launch exactly {world_size} processes for the requested parallel degrees.")
   if world_size > 1:
@@ -114,10 +124,10 @@ def main():
         num_inference_steps=args.steps,
       )
     parallel = cache_dit.ParallelismConfig(
-      cfg_size=args.cfg_parallel_size,
-      tp_size=args.tp_size if args.tp_size > 1 else None,
-      ulysses_size=args.ulysses_size if args.ulysses_size > 1 else None,
-      ring_size=args.ring_size if args.ring_size > 1 else None,
+      cfg_size=cfg_size,
+      tp_size=tp_size if tp_size > 1 else None,
+      ulysses_size=ulysses_size if ulysses_size > 1 else None,
+      ring_size=ring_size if ring_size > 1 else None,
     ) if world_size > 1 else None
     if config is not None or parallel is not None:
       cache_dit.enable_cache(pipe,

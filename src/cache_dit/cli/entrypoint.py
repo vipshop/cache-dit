@@ -205,21 +205,15 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
   )
 
   parser.add_argument(
-    "--cfg-parallel-size",
-    type=int,
-    choices=[1, 2],
-    default=1,
-    help="Run two classifier-free guidance branches with torchrun. Combine with explicit "
-    "model-parallel degrees in --parallel-config.",
-  )
-  parser.add_argument(
     "--parallel-config",
     "--parallel-params",
     dest="parallel_params",
     type=pairs_parser("--parallel-config", "'ulysses=2,ring=1,tp=1'", allow_empty=False),
     default=None,
     help="Enable parallelism; options as a comma separated key=value list. The degrees are "
-    "'ulysses', 'ring' and 'tp' (their product must equal the number of processes). Components: "
+    "'ulysses', 'ring' and 'tp' (their product times 'cfg' must equal the number of "
+    "processes). 'cfg=2' (alias 'cfg_size=2') runs two classifier-free guidance branches "
+    "with torchrun. Components: "
     "'vae=true', 'text=true', 'controlnet=true'. Plain 'tp=N' keeps the default PyTorch DTensor "
     "TP path. 'tp_overlap=true' or 'tp_sequence_parallel=true' explicitly opts into the native "
     "zero-DTensor TP runtime: 'tp_overlap=true' enables SM120 GEMM + PCIe AllReduce/RS/AG "

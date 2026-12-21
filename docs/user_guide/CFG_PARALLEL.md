@@ -12,11 +12,12 @@ Launch this example with two GPUs for a Z-Image checkpoint:
 
 ```bash
 torchrun --standalone --nproc-per-node=2 -m cache_dit.generate /path/to/Z-Image \
-  --cfg-parallel-size 2 \
+  --parallel-config 'cfg=2' \
   --sampling-config 'seed=42,height=512,width=512,steps=12'
 ```
 
-For CFG with TP2, use four processes and add `--parallel-config 'tp=2'`. The
+For CFG with TP2, use four processes and add `tp=2` to the same
+`--parallel-config` (`'cfg=2,tp=2'`). The
 process count equals `cfg_size * ring_size * ulysses_size * tp_size`, with any
 omitted degree treated as one. For CFG2 × TP2, ranks `[0,1]` and `[2,3]` compute
 the two conditions, while `[0,2]` and `[1,3]` exchange predictions.
@@ -51,10 +52,14 @@ installation must be disabled before enabling CFG.
 | Z-Image, Stable Diffusion 3, CogVideoX | Split the batched transformer inputs and gather predictions in native order. |
 | Qwen-Image, Edit, EditPlus, Wan T2V and I2V | Capture both conditions, run them in parallel, and reuse the gathered result on the second transformer call. |
 
-Support is based on explicit pipeline classes. TP and CP also require a registered
-planner for the transformer. CFG with CP requires PyTorch 2.10 or newer. Qwen
-requires the mask-based Diffusers transformer contract. Its legacy `txt_seq_lens`
-contract and Qwen key-padding masks with Ring/USP are unsupported.
+Support is based on explicit pipeline classes, matched by exact class name: CFG
+parallelism is a per-model adapter, not a generic pipeline feature. Adding a
+pipeline requires a new adapter entry (batch or sequential semantics, condition
+capture and output reassembly), not just a flag. TP and CP also require a
+registered planner for the transformer. CFG with CP requires PyTorch 2.10 or
+newer. Qwen requires the mask-based Diffusers transformer contract. Its legacy
+`txt_seq_lens` contract and Qwen key-padding masks with Ring/USP are
+unsupported.
 
 ## Limitations
 
