@@ -40,16 +40,31 @@ Pick one route before reading anything else; the rest of this file is only route
 
 ## Related skills（跨 skill 路由）
 
-模型接完只是第一步；下面这些场景不要在本文里找答案：
+模型接完只是第一步；下面这些场景不要在本文里找答案。cache-dit 仓库内现有 13 个 skill（均位于 `.agents/skills/<skill-name>/SKILL.md`）：
+
+| Skill | 职责 / 触发场景 |
+|---|---|
+| `cache-dit-model-integration`（本 skill） | 新 DiT 模型接入（Cache/CP/TP/TE-P/VAE-P/CLI/测试全流程）、已支持模型的性能与精度验收矩阵、待支持模型 RFC 索引（`references/rfc_pending_models_v2.md`） |
+| `cache-dit-quantization` | 量化配置与后端语义：`--quantize-config quant_type=` 选择、precision plan / regional / `per_tensor_fallback`、SVDQ PTQ vs DQ、observer 定位掉精度层、量化精度归因、`cache-dit-convert` 量化管线转换/加载 |
+| `cache-dit-custom-kernel` | 新增/修改/构建/验证 CUDA 与 CuTe 自定义算子：SVDQ INT4/NVFP4 producer、fused LoRA/GEMM、SmoothQuant 与 low-rank residual；CUDA→pybind→Python→`torch.library` 接入链，nunchaku/deepcompressor 移植 |
+| `cache-dit-attention` | attention backend 接入/修复/审查：`_AttnBackend`/registry、NHD dispatch、`--attn-config type=`、CP attention、diffusers bridge、compile-safe wrapper、静默回退 SDPA 排查 |
+| `cache-dit-distributed` | distributed 模块：`--parallel-config`/`ParallelismConfig`、CP plan DSL 与 split/gather hooks、Ring/Ulysses/USP/UAA/head chunk、TP/TE-P/VAE-P planner 与 3D mesh、CP×cache 交互 |
+| `cache-dit-cache-integration` | cache 算法论文评估/选型与 extension seam（DBCache / CalibratorBase / steps mask）；caching 模块鲁棒性、生命周期、config/reset、归一化 pass 与静默失效维护 |
+| `cache-dit-generate-cli` | `cache_dit.generate` / `cache-dit-generate`、`cache_dit.serve` / `cache-dit-serve`、`cache-dit-convert` 的 CLI 用法、模型示例、cache/量化/并行/offload/compile 参数组合、NPU 与转换产物 |
+| `cache-dit-profiler` | `torch.profiler` / Nsight Systems 采集、`ProfilerContext`、trace 常见坑与 SM120 TP-Overlap / PDL trace 离线修复 |
+| `cache-dit-comfyui` | ComfyUI 集成：custom_nodes 安装/链接、Cache-DiT Model/Sample 节点与工作流、Ray/量化/FFPA/H3 问题排查 |
+| `cache-dit-ci-workflows` | GitHub Actions CI 全景：workflow 触发/职责/耗时、本地 CPU-only 复刻、新增/修改 CI、fork PR / pending / pytest 版本等排查 |
+| `cache-dit-downstream-compat` | 下游兼容性与发布影响面：vllm-omni / sglang-diffusion / xDiT / TensorRT-LLM，升级后的 `ImportError` / 接口断裂 / 静默精度漂移与注册表派发 |
+| `cache-dit-code-review` | PR 端到端审查：独立 review 环境与验证、风险分级、默认路径防回归、英文 GitHub review/verdict 发布、review bot 接入 |
+| `cache-dit-build-release` | 版本发布全流程：PyPI 纯 Python wheel、+cu13 CUDA extension wheel、gh-pages PEP 503 索引、GitHub Release 资产与发布后安装验收 |
+
+仓库外相关 skill（按需加载）：
 
 | 触发场景 | 去读 |
 |---|---|
-| 量化相关的模型测试与精度归因：`--quantize-config quant_type=` 选哪个、precision plan / regional / `per_tensor_fallback`、svdq 选 PTQ 还是 DQ、observer 怎么定位掉精度的层、"量化掉多少精度"该归因到哪条路径 | `cache-dit-quantization` |
-| 模型里要新增或改动 CUDA 算子、算子注册与构建、从 nunchaku 等上游移植 kernel | `cache-dit-custom-kernel`（迁移方法论在其 `references/operator-migration.md`） |
-| 发版本、构建 cu13 wheel、索引与安装验收 | `cache-dit-build-release` |
-| 只要 CUDA/PTX 细节、CUTLASS/CuTe C++ 模板、CuTe DSL Python、NCU 驱动的 kernel 优化 | `cuda-cpp-kernel` / `cutlass-cpp-kernel` / `cute-dsl-kernel` / `cuda-auto-tune` |
+| CUDA/PTX 细节、CUTLASS/CuTe C++ 模板、CuTe DSL Python、NCU 驱动的 kernel 优化 | `cuda-cpp-kernel` / `cutlass-cpp-kernel` / `cute-dsl-kernel` / `cuda-auto-tune` |
 
-边界：本 skill 管"模型怎么接、怎么验收"；量化配置与后端语义归 `cache-dit-quantization`，算子实现归 `cache-dit-custom-kernel`，发布流程归 `cache-dit-build-release`。
+边界：本 skill 管"模型怎么接、怎么验收"；量化、算子、attention backend、并行、cache 算法、CLI、profiling、ComfyUI、CI、发布、下游兼容与 PR review 各归上表对应 skill。
 
 ## GATE CHECK
 
