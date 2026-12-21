@@ -1,6 +1,6 @@
 # SVDQ NVFP4 Fused MLP 覆盖与后续路线
 
-状态日期：2026-11-20。范围是 cache-dit SVDQ NVFP4 的 Python fused-MLP pass 与 native/CuTe 融合 epilogue，不包含 FP8/FP4 native backend。结论来自对本地 `diffusers`（0.44.0.dev0）和 cache-dit 已集成模型的结构调研；新增 pattern 尚未做全部真实模型 e2e，文中标为"待验收"的项不能当作已支持。
+状态日期：2026-11-20（2026-12 补充：SVDQ-FP8/W8A8 fused MLP 已在 PR #1559 落地，走模型专属 block pass + W8A8 epilogue/producer 融合，与本文 W4A4/NVFP4 的 pass 数量、门控布局和 kernel 模式不同；差异见 `SKILL.md` §8.5.1）。范围是 cache-dit SVDQ NVFP4 的 Python fused-MLP pass 与 native/CuTe 融合 epilogue，不包含 FP8/FP4 native backend。结论来自对本地 `diffusers`（0.44.0.dev0）和 cache-dit 已集成模型的结构调研；新增 pattern 尚未做全部真实模型 e2e，文中标为"待验收"的项不能当作已支持。
 
 ## 1. 一句话结论
 
