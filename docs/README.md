@@ -27,9 +27,6 @@
   <img src=assets/cache_runtime_architecture.png alt="Cache-DiT Cache Runtime architecture">
 </div>
 
-<div align="center">
-  <img src=assets/parallel_speedup_flux_h3.png >
-</div>
 
 <div align="center">
   <p> <h2>🚀Quick Start: Unified CLI</h2> </p>
@@ -40,6 +37,9 @@ pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and se
 # cu13 wheel: CUDA extensions (SVDQuant-W{2,3,4,6,8}-A{4,6,8}, FP8/FP6/FP4 communication, etc).
 pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
 ```
+<div align="center">
+  <img src=assets/parallel_speedup_flux_h3.png >
+</div>
 
 <p align="justify"><b>Generate CLI</b>: The FLUX command below demonstrates the <b><i>cache_dit.generate</i></b> CLI with cache acceleration, parallelism, FP6 communication, FP8 GEMM/attention and compilation.</p>
 
