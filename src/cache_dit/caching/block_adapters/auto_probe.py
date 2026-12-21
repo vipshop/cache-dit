@@ -42,8 +42,8 @@ def fork_rng_for(
     transformer on CPU under offload while sampling latents on the accelerator.
   :param devices: Explicit accelerator indices to fork, which wins over both other modes. Needed
     when the module's own parameters say nothing about where the draws happen: an offloaded
-    transformer parks its weights on the meta device, so the parameter-derived list is empty while
-    the probe still samples on a real accelerator.
+    transformer may park its weights on the meta device or CPU behind offload hooks, so the
+    parameter-derived list can be empty while the probe still samples on a real accelerator.
   :returns: A `torch.random.fork_rng` context manager.
   """
 
@@ -73,8 +73,8 @@ def _probe_devices(
 
   The probe runs `transformer(**probe_inputs)` on its own, so the draws happen where the probe
   inputs live and where the weights live. Reading only the parameters misses the offloaded case:
-  layerwise offload parks every weight on the meta device, which leaves the parameter-derived list
-  empty even though a real-tensor probe still samples on the accelerator.
+  layerwise offload may park every weight on the meta device or on CPU behind hooks, which leaves
+  the parameter-derived list empty even though a real-tensor probe still samples on the accelerator.
 
   :param transformer: Transformer about to be probed.
   :param probe_inputs: Keyword arguments the probe forward will run with.
@@ -495,8 +495,8 @@ def probe_transformer(
       handles.append(module.register_forward_hook(_post_hook, with_kwargs=True))
 
   try:
-    # Fork the RNG for both parameter and probe-input devices: under layerwise offload weights sit
-    # on meta, so a parameter-only list would skip the accelerator where a real-tensor probe runs.
+    # Fork the RNG for both parameter and probe-input devices: offloaded weights may be on meta or
+    # CPU, so a parameter-only list would skip the accelerator where a real-tensor probe runs.
     with fork_rng_for(transformer, devices=_probe_devices(transformer, probe_inputs)):
       with torch.no_grad():
         if fake:

@@ -209,9 +209,11 @@ def enable_cache(
     of using a registered adapter; and `probe_fake` (bool, default True): whether that probe runs
     under FakeTensorMode. Pass `probe_fake=False` for a transformer whose forward derives shapes
     from tensor values (Qwen-Image-2.1 uses `img_mask` to derive `repeat_interleave` lengths),
-    which fake tensors cannot represent; the probe then runs a real forward. `mode` selects `v1`
-    (the non-auto default), `stacks`, `v2` or `block`; auto cache defaults to `v2` when mode is
-    omitted. `stacks_policy` (`all` by default, or `longest`) and `min_stack_blocks` (default 8,
+    which fake tensors cannot represent; the probe then runs a real forward. Meta-device weights,
+    attached layerwise/accelerator offload hooks and AdaLN plan caching force a real probe
+    automatically. `mode` selects `v1` (the non-auto default), `stacks`, `v2` or `block`; auto
+    cache defaults to `v2` when mode is omitted. `stacks_policy` (`all` by default, or `longest`) and `min_stack_blocks`
+    (default 8,
     0 disables) control which discovered stacks get cached: under `all`, short stacks below the
     threshold are skipped in a multi-stack transformer unless every stack is short or they are
     named through `include_blocks_names` / `exclude_blocks_names`; `longest` retains its legacy
