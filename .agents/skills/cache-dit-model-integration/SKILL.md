@@ -1,6 +1,6 @@
 ---
 name: cache-dit-model-integration
-description: "High-level guide for integrating a new DiT model into cache-dit: Cache (BlockAdapter/ForwardPattern), Context Parallelism, Tensor Parallelism, Text Encoder Parallelism (TE-P), VAE Parallelism (VAE-P), generate CLI, installation, testing workflow, and detailed references. Use when adding support for a new diffusion transformer model in cache-dit; audio-only (TTS / text-to-audio) models have their own modality notes in references/audio.md (latent layout, CP obstacles, wav CLI path, SI-SDR / mel metrics and their noise floor). Also use when benchmarking or acceptance-testing an already-supported model: full speed + PSNR/SSIM matrix (1-2 GPUs by default, 4/8-GPU hybrid CP+TP on request), see references/perf_matrix.md. 触发词：全量测试矩阵、验收测试、性能与精度对比、加速比、1/2/4/8 卡验收、量化精度损失、语音模型、TTS、音频扩散、text-to-audio、SI-SDR、mel PSNR."
+description: "High-level guide for integrating a new DiT model into cache-dit: Cache (BlockAdapter/ForwardPattern), Context Parallelism, Tensor Parallelism, Text Encoder Parallelism (TE-P), VAE Parallelism (VAE-P), generate CLI, installation, testing workflow, and detailed references. Use when adding support for a new diffusion transformer model in cache-dit; audio-only (TTS / text-to-audio) models have their own modality notes in references/audio.md (latent layout, CP obstacles, wav CLI path, SI-SDR / mel metrics and their noise floor). Also use when benchmarking or acceptance-testing an already-supported model: full speed + PSNR/SSIM matrix (1-2 GPUs by default, 4/8-GPU hybrid CP+TP on request), see references/perf_matrix.md. Also use when analyzing diffusion precision/quality acceptance (PSNR/SSIM vs visual defects) or cross-process reproducibility/determinism (if local `/model-precision-analysis` skill exists it may be loaded, but follow references/precision-analysys.md). 触发词：全量测试矩阵、验收测试、性能与精度对比、加速比、1/2/4/8 卡验收、量化精度损失、语音模型、TTS、音频扩散、text-to-audio、SI-SDR、mel PSNR、精度分析、质量验收、PSNR/SSIM 误判、可复现性、确定性、跨进程漂移、确定性锁."
 user-invocable: true
 ---
 
@@ -37,6 +37,12 @@ Pick one route before reading anything else; the rest of this file is only route
    duration mask), the wav output path in the CLI, and the audio metrics + their noise floor — the
    image PSNR/SSIM gates below do **not** transfer. The rest of this file (GATE CHECK, phases) still
    applies — only route 1 skips them.
+6. **Analyzing precision / reproducibility / deterministic computation** — diffusion quality acceptance after
+   optimization (quantization/compile/cache/parallel/porting/distillation), PSNR/SSIM vs visual defect
+   disputes, cross-process/cross-instance output drift, or deterministic lock selection → read
+   **`./references/precision-analysys.md`**. **If the local `/model-precision-analysis` skill exists, it
+   may be loaded for precision analysis, but its analysis must follow this reference** (it integrates that
+   skill's content, focusing on diffusion precision analysis and deterministic computation).
 
 ## Related skills（跨 skill 路由）
 
@@ -63,8 +69,13 @@ Pick one route before reading anything else; the rest of this file is only route
 | 触发场景 | 去读 |
 |---|---|
 | CUDA/PTX 细节、CUTLASS/CuTe C++ 模板、CuTe DSL Python、NCU 驱动的 kernel 优化 | `cuda-cpp-kernel` / `cutlass-cpp-kernel` / `cute-dsl-kernel` / `cuda-auto-tune` |
+| 模型精度分析 / 质量验收 / 可复现性与跨进程确定性（本地存在 `/model-precision-analysis` skill 时） | `model-precision-analysis`（可加载），但精度分析口径、流程与判定按本 skill 的 [`./references/precision-analysys.md`](./references/precision-analysys.md) 执行 |
 
-边界：本 skill 管"模型怎么接、怎么验收"；量化、算子、attention backend、并行、cache 算法、CLI、profiling、ComfyUI、CI、发布、下游兼容与 PR review 各归上表对应 skill。
+### 本地精度分析 skill（可选，强调）
+
+**如果本地存在 `/model-precision-analysis` skill**（例如 `<workspace>/.agents/skills/model-precision-analysis/`），在做精度分析、diffusion 质量验收或跨进程确定性排查时**可以加载这个 skill**。加载后**按照 cache-dit-model-integration 中的精度分析来**：口径与流程以 [`./references/precision-analysys.md`](./references/precision-analysys.md) 为准（该文件已整合 `model-precision-analysis` 的内容，重点是 **diffusion 精度分析**与**确定性计算**；其 `scripts/diff_regions.py` 也可在本地存在该 skill 时直接复用）。
+
+边界：本 skill 管"模型怎么接、怎么验收"；量化、算子、attention backend、并行、cache 算法、CLI、profiling、ComfyUI、CI、发布、下游兼容与 PR review 各归上表对应 skill；精度分析与确定性计算按 [`./references/precision-analysys.md`](./references/precision-analysys.md)。
 
 ## GATE CHECK
 
@@ -247,6 +258,7 @@ flowchart TD
 | Situation | Section |
 |---|---|
 | **Picking the next model to integrate / checking the pending-model list** | `./references/rfc_pending_models_v2.md` (v2 is the primary entry and index; old `./references/rfc_pending_models.md` is historical reference only) |
+| **Precision analysis / determinism / reproducibility debugging** (diffusion quality acceptance, PSNR/SSIM misjudgment, cross-process drift, deterministic locks) | **`./references/precision-analysys.md`** — authoritative method; if local `/model-precision-analysis` skill exists it may be loaded, but it must follow this reference |
 | **Benchmarking / acceptance-testing an already-supported model** (row list, commands, 1/2-GPU default, on-request 4/8-GPU hybrid) | `./references/perf_matrix.md`; gates in `./references/testing.md` §7.6 |
 | **A measured speedup looks wrong (fp8/svdq/compile flat), or choosing which optimizations can pay off before benchmarking** | `./references/perf_analysis.md` — FLOPs budget (attention vs GEMM share), the 6-step diagnostic ladder, ffpa case study |
 | **Downloading model weights to the local model root** | `./references/model_download.md` |
@@ -687,6 +699,7 @@ Read these only when the current phase needs them:
 | Checkpoint loader | [`./references/loader.md`](./references/loader.md) | Adding a `BaseLoader` subclass to convert FP8/fused/renamed checkpoints inside the patched `from_pretrained`; Ideogram 4 is the reference case. |
 | Install | [`./references/install.md`](./references/install.md) | Preparing the `cdit` environment, installing editable cache-dit, or deciding whether SVDQuant/CUDA rebuilds are needed. |
 | Testing | [`./references/testing.md`](./references/testing.md) | Running baseline, Cache, CP, TP, TE-P, VAE-P, final metrics, and debugging checks; §7.6 holds the acceptance gates of the full matrix. |
+| Precision analysis & determinism | [`./references/precision-analysys.md`](./references/precision-analysys.md) | Diffusion precision acceptance (numeric metrics × overall visual semantics × local-diff semantics), PSNR/SSIM traps, generator/VAE/scheduler randomness preconditions, cross-process determinism locks (A/B classification, `torch.compile(options={"deterministic": True})`, Ray worker, compile cache), troubleshooting, steady-state performance verification, and report template. If local `/model-precision-analysis` skill exists it may be loaded, but its analysis must follow this file. |
 | Performance matrix | [`./references/perf_matrix.md`](./references/perf_matrix.md) | Benchmarking an already-supported model: row checklist (Tier A 1/2 GPUs default, Tier B 4 GPUs / Tier C 8 GPUs on request), `--parallel-config` degree × world-size mapping and hybrid preflight, command templates, mean/min measurement, audio metrics (`-a1/-a2`, `mel_ssim`/`si_sdr`, the `inf` = bit-identical reading), table conventions, and the modality-agnostic latency\|quality chart template (§8). |
 | Model download | [`./references/model_download.md`](./references/model_download.md) | Fetching model weights to `/workspace/dev/vipdev/hf_models/` — ModelScope first (`modelscope-hub` CLI), HF fallback. |
 | Pending models RFC | [`./references/rfc_pending_models_v2.md`](./references/rfc_pending_models_v2.md) | Primary pending-model index and entry point for RFC model-support work; concise status/table for newly found and carried-over unsupported models, closed entries, and links to v1 historical detail. The older [`./references/rfc_pending_models.md`](./references/rfc_pending_models.md) is kept as a historical reference only. |
