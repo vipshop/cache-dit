@@ -3,8 +3,6 @@
 import torch
 from torch import nn
 
-from ...distributed.tensor_parallel.layers import TensorParallelLinear
-from ...distributed.tensor_parallel.sharding import replace_submodule
 from ...logger import init_logger
 from ..config import QuantizeConfig
 from ..observers import QuantizeObserver
@@ -64,6 +62,9 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
     logger.warning("Module %s is already quantized, skipping cache-dit NVFP4.",
                    module.__class__.__name__)
     return module
+
+  from ...distributed.tensor_parallel.layers import TensorParallelLinear
+  from ...distributed.tensor_parallel.sharding import replace_submodule
 
   # TODO(tp-sp): support TP-sharded native NVFP4 layers in fp4_fused_mlp passes.
   if quantize_config.fp4_fused_mlp and any(
