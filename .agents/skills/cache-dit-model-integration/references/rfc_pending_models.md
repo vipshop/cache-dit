@@ -1,6 +1,11 @@
 # RFC: Pending Model Support — diffusers v0.38+ and Non-diffusers Community Models Not Yet Supported by cache-dit
 
-When to read this: when picking the next model to integrate into cache-dit, or when starting/finishing work on a model listed here (update its Status entry and add a line to R.5). Use R.7 for the unified support-priority queue, R.2/R.6 for implementation difficulty, and R.9 before scheduling any family whose class name shares a prefix with an existing adapter. Return to `../SKILL.md` for the integration workflow; see [`./model_download.md`](./model_download.md) for fetching the weights.
+> **HISTORICAL REFERENCE ONLY (superseded by [rfc_pending_models_v2.md](./rfc_pending_models_v2.md)).**
+> This v1 file is frozen as historical detail/record. New pending-model tracking and future RFC model-support work use `rfc_pending_models_v2.md` as the entry point; do not add new models or update statuses here.
+
+Historical workflow note: the workflow below (update its Status entry / add a line to R.5 / R.8 refresh) is retained as historical record only and is no longer applied to this file; current pending-model tracking and maintenance use [`rfc_pending_models_v2.md`](./rfc_pending_models_v2.md).
+
+When to read this (historical detail): when picking the next model to integrate into cache-dit, or when starting/finishing work on a model listed here. Use R.7 for the unified support-priority queue, R.2/R.6 for implementation difficulty, and R.9 before scheduling any family whose class name shares a prefix with an existing adapter. Return to `../SKILL.md` for the integration workflow; see [`./model_download.md`](./model_download.md) for fetching the weights.
 
 ## R.1 Background, Scope and Method
 
@@ -339,6 +344,8 @@ Boogu-Image-0.1-Edit was the last such case and is now closed: vendored under `s
 Do not use another stack's matrix as a proxy for this repo: a stack's per-model Cache-DiT column is backed by that stack's own enablers, so neither its ✅ nor its ❌ transfers. Anima is the clearest case — vllm-omni lists its own native `AnimaPipeline` under `_NO_CACHE_ACCELERATION`, while cache-dit's modular Anima path is supported and measured (R.5, 33.4 dB / 0.927). Families that already have a working adapter here include `GlmImage` (`model_adapters/glm_image.py`), `JoyImage` (`model_adapters/joy_image.py`) and `BooguImage` (`model_adapters/boogu_image.py`).
 
 ## R.8 How to Refresh This List
+
+> Historical method only — current refresh method lives in [rfc_pending_models_v2.md](./rfc_pending_models_v2.md) §4. Do not update this file.
 
 Run on each new diffusers release (paths relative to `/workspace/dev/vipshop/diffusers` and `/workspace/dev/vipshop/cache-dit`):
 
