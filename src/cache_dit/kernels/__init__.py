@@ -30,12 +30,14 @@ from .ulysses import ulysses_fp8_qkv_permute_quant
 from .cuda_ext import cuda_ext_get_load_error
 from .cuda_ext import cuda_ext_is_available
 from .fp4 import fp4_gemm
+from .fp4 import fp4_gemm_weight_only
 from .fp4 import fp4_quantize
 from .fp4 import fp4_quantize_swiglu
 from .fp6 import fp6_dequantize
 from .fp6 import fp6_gemm
 from .fp6 import fp6_quantize
 from .fp8 import fp8_gemm
+from .fp8 import fp8_gemm_weight_only
 from .fp8 import fp8_quantize
 from .fp8 import fp8_quantize_gemm
 from .fp8 import fp8_quantize_swiglu
@@ -116,6 +118,7 @@ __all__ = [
   "fp4_quantize",
   "fp4_quantize_swiglu",
   "fp4_gemm",
+  "fp4_gemm_weight_only",
   "fp6_quantize",
   "fp6_dequantize",
   "fp6_gemm",
@@ -123,6 +126,7 @@ __all__ = [
   "fp8_quantize_gemm",
   "fp8_quantize_swiglu",
   "fp8_gemm",
+  "fp8_gemm_weight_only",
   "cuda_ext_is_available",
   "cuda_ext_get_load_error",
   "boogu_scaled_rms_norm",

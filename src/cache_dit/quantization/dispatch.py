@@ -68,14 +68,14 @@ def quantize(
       from .svdquant.wNaN import quantize_svdq_wNaN
 
       module = quantize_svdq_wNaN(module, quantize_config)
-    elif quantize_config.quant_type == "nvfp4":
-      from .fp4 import quantize_fp4
-
-      module = quantize_fp4(module, quantize_config)
     elif quantize_config.is_mxfp4():
       from .mxfp4 import quantize_mxfp4
 
       module = quantize_mxfp4(module, quantize_config)
+    elif quantize_config.quant_type in ("nvfp4", "nvfp4_weight_only"):
+      from .fp4 import quantize_fp4
+
+      module = quantize_fp4(module, quantize_config)
     elif quantize_config.is_fp6():
       from .fp6 import quantize_fp6
 

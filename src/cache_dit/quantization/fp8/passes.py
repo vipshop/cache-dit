@@ -11,6 +11,12 @@ from ..shard import TpShardLinearMixin
 from .linear import QW8A8Linear
 
 
+def _is_w8a8_layer(layer: object) -> bool:
+  """Return whether ``layer`` is an activation-quantizing FP8 layer."""
+
+  return isinstance(layer, QW8A8Linear) and not getattr(layer, "weight_only", False)
+
+
 def _match_fp8_mlp_layers(
   up_or_fc1: object,
   down_or_fc2: object,
@@ -18,10 +24,9 @@ def _match_fp8_mlp_layers(
 ) -> bool:
   """Return whether MLP layers are either all plain or a valid Colwise/Rowwise TP pair."""
 
-  if (isinstance(up_or_fc1, QW8A8Linear) and not isinstance(up_or_fc1, TpShardLinearMixin)
-      and isinstance(down_or_fc2, QW8A8Linear) and not isinstance(down_or_fc2, TpShardLinearMixin)
-      and (gate is None or
-           (isinstance(gate, QW8A8Linear) and not isinstance(gate, TpShardLinearMixin)))):
+  if (_is_w8a8_layer(up_or_fc1) and not isinstance(up_or_fc1, TpShardLinearMixin)
+      and _is_w8a8_layer(down_or_fc2) and not isinstance(down_or_fc2, TpShardLinearMixin)
+      and (gate is None or (_is_w8a8_layer(gate) and not isinstance(gate, TpShardLinearMixin)))):
     return True
   tp_layers = sys.modules.get("cache_dit.distributed.tensor_parallel.layers")
   if tp_layers is None:
@@ -30,8 +35,7 @@ def _match_fp8_mlp_layers(
 
   if not (isinstance(up_or_fc1, col_cls) and isinstance(down_or_fc2, row_cls)):
     return False
-  if not (isinstance(up_or_fc1.linear, QW8A8Linear)
-          and isinstance(down_or_fc2.linear, QW8A8Linear)):
+  if not (_is_w8a8_layer(up_or_fc1.linear) and _is_w8a8_layer(down_or_fc2.linear)):
     return False
   down_group = (down_or_fc2.runtime.tp_group, down_or_fc2.runtime.tp_size)
   if (up_or_fc1.layout.output_layout != "shard_last"
@@ -40,7 +44,7 @@ def _match_fp8_mlp_layers(
     return False
   if gate is None:
     return True
-  return (isinstance(gate, col_cls) and isinstance(gate.linear, QW8A8Linear)
+  return (isinstance(gate, col_cls) and _is_w8a8_layer(gate.linear)
           and gate.layout.output_layout == "shard_last"
           and gate.layout.input_layout == up_or_fc1.layout.input_layout
           and (gate.runtime.tp_group, gate.runtime.tp_size) == down_group)
@@ -95,7 +99,7 @@ def _patch_gelu_projection(module: nn.Module) -> int:
       if isinstance(child, nn.GELU):
         gelu = child
       # TODO(tp-sp): support TensorParallelLinear pairs in single-stream FP8 fused gelu_proj pass.
-      if isinstance(child, QW8A8Linear) and not isinstance(child, TpShardLinearMixin):
+      if _is_w8a8_layer(child) and not isinstance(child, TpShardLinearMixin):
         layers.append(child)
     if gelu is None or len(layers) < 2 or hasattr(gelu, "_fp8_original_forward"):
       continue

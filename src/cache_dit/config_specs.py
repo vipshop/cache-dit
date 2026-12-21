@@ -523,6 +523,7 @@ QUANT_TYPE_ALIASES = {
   "float8": "float8_per_row",
   "fp8": "float8_per_row",
   "float8_wo": "float8_weight_only",
+  "nvfp4_wo": "nvfp4_weight_only",
   "int8_wo": "int8_weight_only",
   "int4_wo": "int4_weight_only",
 }

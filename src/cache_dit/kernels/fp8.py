@@ -112,7 +112,7 @@ def _fp8_ops_module():
 
   ops = _get_required_ops_module()
   required = ("fp8_quantize", "fp8_quantize_swiglu", "fp8_gemm", "fp8_gemm_activation",
-              "fp8_quantize_gemm")
+              "fp8_quantize_gemm", "fp8_gemm_weight_only")
   missing = [name for name in required if not hasattr(ops, name)]
   if missing:
     raise RuntimeError(
@@ -695,6 +695,83 @@ def fp8_quantize_gemm(x: torch.Tensor,
   return torch.ops.cache_dit_cuda_ops.fp8_quantize_gemm(x, b, b_scale, bias)
 
 
+def _validate_weight_only_gemm_metadata(a: torch.Tensor, b: torch.Tensor, b_scale: torch.Tensor,
+                                        bias: torch.Tensor | None) -> None:
+  """Validate metadata for the native FP8 weight-only GEMM.
+
+  :param a: BF16 activation ``[M, K]``.
+  :param b: Quantized E4M3 weight ``[N, K]``.
+  :param b_scale: Per-output-channel FP32 weight scale ``[N]``.
+  :param bias: Optional BF16 bias ``[N]``.
+  """
+
+  if a.dtype != torch.bfloat16:
+    raise ValueError(f"FP8 weight-only GEMM expects bfloat16 activations, got {a.dtype}.")
+  if b.dtype != torch.float8_e4m3fn:
+    raise ValueError("FP8 weight-only GEMM expects a float8_e4m3fn weight.")
+  if a.dim() != 2 or b.dim() != 2:
+    raise ValueError("FP8 weight-only GEMM expects 2D activation and weight tensors.")
+  if b.shape[1] != a.shape[1]:
+    raise ValueError(
+      f"FP8 weight-only GEMM inner dimensions differ: {a.shape[1]} and {b.shape[1]}.")
+  if a.shape[1] % 64 != 0:
+    raise ValueError("FP8 weight-only GEMM requires K % 64 == 0.")
+  if b.shape[0] % 128 != 0:
+    raise ValueError("FP8 weight-only GEMM requires N % 128 == 0.")
+  if b_scale.dtype != torch.float32 or b_scale.dim() != 1 or b_scale.numel() != b.shape[0]:
+    raise ValueError("FP8 weight-only GEMM expects one float32 scale per output channel.")
+  if bias is not None and (bias.dtype != torch.bfloat16 or bias.shape != (b.shape[0], )):
+    raise ValueError("FP8 weight-only GEMM bias must be bfloat16 with shape [N].")
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::fp8_gemm_weight_only",
+  "(Tensor a, Tensor b, Tensor b_scale, Tensor? bias) -> Tensor",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::fp8_gemm_weight_only", "CUDA")
+def _fp8_gemm_weight_only(a: torch.Tensor, b: torch.Tensor, b_scale: torch.Tensor,
+                          bias: torch.Tensor | None) -> torch.Tensor:
+  _validate_weight_only_gemm_metadata(a, b, b_scale, bias)
+  a = a.contiguous()
+  b = b.contiguous()
+  b_scale = b_scale.contiguous()
+  if bias is not None:
+    bias = bias.contiguous()
+  out = torch.empty((a.shape[0], b.shape[0]), dtype=torch.bfloat16, device=a.device)
+  _fp8_ops_module().fp8_gemm_weight_only(a, b, b_scale, bias, out)
+  return out
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::fp8_gemm_weight_only")
+def _fake_fp8_gemm_weight_only(a: torch.Tensor, b: torch.Tensor, b_scale: torch.Tensor,
+                               bias: torch.Tensor | None) -> torch.Tensor:
+  _validate_weight_only_gemm_metadata(a, b, b_scale, bias)
+  return a.new_empty((a.shape[0], b.shape[0]), dtype=torch.bfloat16)
+
+
+def fp8_gemm_weight_only(a: torch.Tensor,
+                         b: torch.Tensor,
+                         b_scale: torch.Tensor,
+                         bias: torch.Tensor | None = None) -> torch.Tensor:
+  """Compute BF16 activation times dequantized E4M3 weight with a native kernel.
+
+  The SM120 weight-only collective reads the E4M3 weight and FP32 per-output
+  channel scales directly, dequantizing weight fragments inside the mainloop;
+  no dense BF16 weight tensor is materialized.
+
+  :param a: BF16 activation ``[M, K]`` with ``K % 64 == 0``.
+  :param b: E4M3 weight ``[N, K]`` with ``N % 128 == 0``.
+  :param b_scale: FP32 weight scale ``[N]``.
+  :param bias: Optional BF16 bias ``[N]``.
+  :returns: BF16 output ``[M, N]``.
+  """
+
+  return torch.ops.cache_dit_cuda_ops.fp8_gemm_weight_only(a, b, b_scale, bias)
+
+
 __all__ = [
-  "fp8_gemm", "fp8_quantize", "fp8_quantize_gemm", "fp8_quantize_swiglu", "fp8_quantize_torch"
+  "fp8_gemm", "fp8_gemm_weight_only", "fp8_quantize", "fp8_quantize_gemm", "fp8_quantize_swiglu",
+  "fp8_quantize_torch"
 ]

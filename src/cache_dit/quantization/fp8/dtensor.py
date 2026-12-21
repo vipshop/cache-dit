@@ -15,6 +15,7 @@ from ..shard import (
   slice_rowwise_input,
 )
 from .linear import QW8A8Linear
+from .linear import QW8A16Linear
 
 
 class QW8A8ShardLinear(QW8A8Linear, TpShardLinearMixin):
@@ -58,9 +59,17 @@ def quantize_fp8_linear(
   mode: str,
   style_flags: dict[str, tuple[bool, bool]],
   full_name: str,
-) -> QW8A8Linear:
-  """Quantize a plain or TP-sharded BF16 ``nn.Linear`` into ``QW8A8Linear``."""
+  *,
+  weight_only: bool = False,
+) -> QW8A8Linear | QW8A16Linear:
+  """Quantize a plain or TP-sharded BF16 ``nn.Linear`` into a native FP8 layer."""
   source, spec = localize_linear(linear, style_flags, full_name)
+  if weight_only:
+    if spec is None:
+      return QW8A16Linear.from_linear(source, mode)
+    replacement = QW8A16ShardLinear.from_linear(source, mode)
+    replacement._init_tp_shard(spec)
+    return replacement
   if spec is None:
     return QW8A8Linear.from_linear(source, mode)
   replacement = QW8A8ShardLinear.from_linear(source, mode)
@@ -68,7 +77,27 @@ def quantize_fp8_linear(
   return replacement
 
 
+class QW8A16ShardLinear(QW8A16Linear, TpShardLinearMixin):
+  """TP local-shard ``QW8A16Linear`` with explicit collectives and BF16 activations."""
+
+  def forward(self, x: torch.Tensor, activation: str | None = None) -> torch.Tensor:
+    if activation is not None:
+      raise ValueError("FP8 weight-only linear does not support fused activations.")
+    spec = self._cache_dit_tp_spec
+    if not spec.is_rowwise:
+      local_x = prepare_non_rowwise_input(x, spec)
+      out = super().forward(local_x)
+      return finalize_non_rowwise_output(out, spec)
+
+    local_x = slice_rowwise_input(x, spec)
+    out = self._forward_weight_only(local_x, None)
+    dist.all_reduce(out, op=dist.ReduceOp.SUM, group=spec.group)
+    bias = None if self.bias is None else self.bias[:self.out_features]
+    return out if bias is None else out + bias
+
+
 __all__ = [
   "QW8A8ShardLinear",
+  "QW8A16ShardLinear",
   "quantize_fp8_linear",
 ]
