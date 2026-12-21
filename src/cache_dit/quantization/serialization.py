@@ -106,6 +106,8 @@ def _serialization_kind(config: QuantizeConfig) -> str:
     return "torchao"
   if config.is_svdq():
     return "svdq"
+  if config.is_fp6():
+    return "native_fp6"
   if config.quant_type in {"nvfp4", "nvfp4_weight_only"}:
     return "native_fp4"
   if config.quant_type in {
@@ -308,6 +310,8 @@ def _build_component_shell(cls: type, config: Any) -> nn.Module:
 def _native_layer_map(module: nn.Module) -> dict[str, dict[str, str]]:
   from .fp4.linear import NVFP4Linear
   from .fp4.linear import NVFP4WeightOnlyLinear
+  from .fp6.linear import FP6Linear
+  from .fp6.linear import FP6W6A6Linear
   from .fp8.linear import QW8A8Linear
   from .fp8.linear import QW8A16Linear
 
@@ -321,8 +325,12 @@ def _native_layer_map(module: nn.Module) -> dict[str, dict[str, str]]:
       layers[name] = {"type": "NVFP4WeightOnlyLinear"}
     elif isinstance(submodule, NVFP4Linear):
       layers[name] = {"type": "NVFP4Linear"}
+    elif isinstance(submodule, FP6Linear):
+      layers[name] = {"type": "FP6Linear"}
+    elif isinstance(submodule, FP6W6A6Linear):
+      layers[name] = {"type": "FP6W6A6Linear"}
   if not layers:
-    raise ValueError("No cache-dit native FP8/FP4 layers were found for serialization.")
+    raise ValueError("No cache-dit native FP8/FP4/FP6 layers were found for serialization.")
   return layers
 
 
@@ -331,6 +339,8 @@ def _native_buffer_names(layer: Mapping[str, str]) -> tuple[str, ...]:
     return ("qweight", "wscales")
   if layer["type"] in {"NVFP4Linear", "NVFP4WeightOnlyLinear"}:
     return ("qweight", "wscales", "wglobal_scales")
+  if layer["type"] in {"FP6Linear", "FP6W6A6Linear"}:
+    return ("qweight", "wscales")
   raise ValueError(f"Unknown native quantized layer type {layer['type']!r}.")
 
 
@@ -374,6 +384,8 @@ def _replace_native_layers(
 ) -> nn.Module:
   from .fp4.linear import NVFP4Linear
   from .fp4.linear import NVFP4WeightOnlyLinear
+  from .fp6.linear import FP6Linear
+  from .fp6.linear import FP6W6A6Linear
   from .fp8.linear import QW8A8Linear
   from .fp8.linear import QW8A16Linear
 
@@ -387,6 +399,10 @@ def _replace_native_layers(
       return NVFP4Linear.from_linear_meta(linear)
     if layer_type == "NVFP4WeightOnlyLinear":
       return NVFP4WeightOnlyLinear.from_linear_meta(linear)
+    if layer_type == "FP6Linear":
+      return FP6Linear.from_linear_meta(linear)
+    if layer_type == "FP6W6A6Linear":
+      return FP6W6A6Linear.from_linear_meta(linear)
     raise ValueError(f"Unknown native quantized layer type {layer_type!r}.")
 
   for name, layer in layers.items():
@@ -468,6 +484,8 @@ def _load_native_component(
       from .fp8.passes import apply_fused_mlp_passes
 
       module._fp8_fused_mlp_targets = apply_fused_mlp_passes(module)
+  elif manifest["serialization"] == "native_fp6":
+    module._fp6_quantized_layers = tuple(layers)
   else:
     module._fp4_quantized_layers = tuple(layers)
     if snapshot.get("fp4_fused_mlp"):
@@ -783,12 +801,12 @@ def save_quantized_component(
     manifest["tp_plan"] = tp_plan
   if kind == "torchao":
     manifest.update(_save_torchao_component(module, component_dir))
-  elif kind in {"native_fp8", "native_fp4"}:
+  elif kind in {"native_fp8", "native_fp4", "native_fp6"}:
     manifest.update(_save_native_component(module, component_dir, _native_layer_map(module)))
   else:
     manifest.update(_save_svdq_component(module, component_dir, config))
   excluded = set()
-  if kind in {"native_fp8", "native_fp4"}:
+  if kind in {"native_fp8", "native_fp4", "native_fp6"}:
     for name, layer in manifest["native_layers"].items():
       excluded.update(f"{name}.{buffer}" if name else buffer
                       for buffer in _native_buffer_names(layer))
@@ -846,7 +864,7 @@ def load_quantized_component(
                                      device,
                                      assign_local=assign_local,
                                      tp_rank=tp_rank)
-  elif kind in {"native_fp8", "native_fp4"}:
+  elif kind in {"native_fp8", "native_fp4", "native_fp6"}:
     module = _load_native_component(module, component_dir, manifest, device)
   elif kind == "svdq":
     module = _load_svdq_component(module, component_dir, manifest, svdq_overrides, device)

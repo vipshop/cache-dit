@@ -187,6 +187,9 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.svdq_kwargs.get("smooth_strategy") == "few_shot":
       parser.error("SVDQ smooth_strategy=few_shot cannot be serialized as an offline checkpoint; "
                    "use identity, weight or weight_inv.")
+  elif args.quantize_type is not None and args.quantize_type.startswith(("fp6_", "mxfp6_", "w6a6")):
+    if args.torch_dtype != "bfloat16":
+      parser.error(f"{args.quantize_type} requires --torch-dtype bfloat16.")
   return args
 
 

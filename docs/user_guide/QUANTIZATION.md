@@ -20,6 +20,8 @@ Quantization is a powerful technique to reduce the memory footprint and computat
 |<span style="color:#c77dff;">nvfp4</span>|Dynamic activation and NVFP4 weight quantization. Available through TorchAO or cache-dit's native backend.|TorchAO: <span style="color:#c77dff;">>=sm100</span>; cache-dit: <span style="color:#c77dff;">>=sm120</span>|
 |<span style="color:#c77dff;">nvfp4_weight_only</span>|NVFP4 weight-only quantization with dynamic scaling; activations remain in their original precision. Available through TorchAO or cache-dit's native backend.|TorchAO: <span style="color:#c77dff;">>=sm100</span>, Blackwell or newer; cache-dit: <span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">mxfp4_weight_only</span>|cache-dit native MXFP4 (E2M1 payload + one E8M0 scale per group of 32 along K) weight-only quantization; activations stay in the model dtype. Pure PyTorch packing, no `_C_ops` extension needed.|Any CUDA-like backend without NVFP4 tensor cores; also runs on CPU (slow reference path)|
+|<span style="color:#c77dff;">fp6_weight_only</span>|cache-dit native MXFP6 weight-only quantization: packed E2M3 weights + one UE8M0 micro-scale per 32 K elements; activations stay BF16. Native quantize/dequantize kernels from the `_C_ops` extension; aliases `mxfp6_weight_only`.|<span style="color:#c77dff;">sm120</span>|
+|<span style="color:#c77dff;">fp6_w6a6</span>|cache-dit native block-scaled MXFP6 W6A6 quantization: packed E2M3 activations and weights with UE8M0 per-32 K micro-scales, evaluated by the SM120 CUTLASS block-scaled collective. Aliases `mxfp6_w6a6` and `w6a6`.|<span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">svdq_int4_r{32...}</span>|post-training <span style="color:green;">SVDQuant (W4A4)</span> with calibration and checkpoint serialization for users who want the higher-accuracy PTQ workflow.|<span style="color:#c77dff;">>=sm89</span>, Ada or newer, excluded Hopper (NO INT4 MMA; the unified `_C_ops` floor)|
 |<span style="color:#c77dff;">svdq_nvfp4_r{32...}</span>|post-training <span style="color:green;">SVDQuant (W4A4)</span> with NVFP4 packed weights/activations, calibration, and checkpoint serialization. Defaults to <span style="color:#c77dff;">runtime_kernel="native"</span>; <span style="color:#c77dff;">cute</span> is an explicit opt-in validation path.|<span style="color:#c77dff;">>=sm120</span>, Blackwell or newer|
 |<span style="color:#c77dff;">svdq_int4_r{32...}_dq</span>|quantize weights and activations to int4 with <span style="color:green;">SVDQuant dynamic quantization (W4A4)</span> without any calibration. Defaults to the native W4A4 GEMM.|<span style="color:#c77dff;">>=sm89</span>, Ada or newer, excluded Hopper (NO INT4 MMA; the unified `_C_ops` floor)|
@@ -1037,6 +1039,32 @@ cache_dit.enable_cache(
 The generate CLI accepts <span style="color:#c77dff;">--quantize-config quant_type=svdq_fp6_r{32|64|128}_dq</span>; the manifest precision is `fp6`, so the packed layout stays separate from the W4A4/W8A8/W4A8 loaders. Requirements and limits are the same as W4A8: sm120+, BF16 source weights, and no DTensor/TP, fused MLP, or layerwise offload.
 
 Packing is the OCP MXFP6 layout: four codes per three bytes, little-endian within each 24-bit group, so K must be a multiple of 128 (96 bytes per 128 elements). The activation producer derives each block exponent from the group amax of the smoothed activation, which means the quantized activation carries its own `[M, K/32]` scale row instead of a per-token vector.
+
+## Native FP6 (MXFP6) Weight-only and W6A6
+
+Cache-DiT includes a native FP6 family in `csrc/kernels/fp6/` for the `cache_dit` quantization backend. Both public types use the OCP MXFP6 E2M3 encoding with one UE8M0 micro-scale per 32 K elements and the canonical CUTLASS 128x128 scale-atom layout:
+
+- <span style="color:#c77dff;">fp6_weight_only</span> (alias `mxfp6_weight_only`): weights are packed once by the native FP6 quantization kernel; activations remain BF16. Each forward expands the packed weight with the native dequantization kernel and calls `F.linear`. Weights and linear geometry are padded to 128 and sliced back automatically.
+- <span style="color:#c77dff;">fp6_w6a6</span> (aliases `mxfp6_w6a6`, `w6a6`): both weights and dynamically quantized activations are packed to E2M3 with UE8M0 block scales and evaluated by the SM120 CUTLASS block-scaled MXFP6 collective, with an optional fused BF16 bias.
+
+```python
+import cache_dit
+from cache_dit import QuantizeConfig
+
+cache_dit.quantize(
+  pipe.transformer,
+  QuantizeConfig(quant_type="fp6_w6a6"),
+)
+```
+
+```bash
+python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
+  --quantize-config 'fp6_w6a6'
+python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
+  --quantize-config 'fp6_weight_only'
+```
+
+Requirements and limits: sm120 (12.0) CUDA device with the compiled `cache_dit._C_ops` extension, BF16 source weights, no DTensor/TP weights, no fused MLP passes, and online-only quantization through `QuantizeConfig` (`calibrate_fn`, `serialize_to`, and `precision_plan` are rejected). Pre-quantized components support `save_quantized_component`/`load_quantized_component` and offline conversion through `cache-dit-convert` with `--torch-dtype bfloat16`. The custom kernels are exposed as `fp6_quantize`, `fp6_dequantize`, and `fp6_gemm` with matching fake implementations for `torch.compile(fullgraph=True)`.
 
 ## SVDQuant (W4A4) DQ
 

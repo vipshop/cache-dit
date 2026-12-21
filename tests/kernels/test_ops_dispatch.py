@@ -8,6 +8,7 @@ import cache_dit.kernels.attn as attn_ops
 import cache_dit.kernels.ulysses as ulysses_ops
 import cache_dit.kernels.cuda_ext as cuda_ext
 import cache_dit.kernels.fp4 as fp4_ops
+import cache_dit.kernels.fp6 as fp6_ops
 import cache_dit.kernels.fp8 as fp8_ops
 import cache_dit.kernels.gc_tp as gc_tp_ops
 import cache_dit.kernels.models as models_ops
@@ -22,6 +23,9 @@ import cache_dit.kernels.svdquant as svdq_ops
     ("fp4_quantize_swiglu", fp4_ops),
     ("fp4_gemm", fp4_ops),
     ("fp4_gemm_weight_only", fp4_ops),
+    ("fp6_quantize", fp6_ops),
+    ("fp6_dequantize", fp6_ops),
+    ("fp6_gemm", fp6_ops),
     ("fp8_quantize", fp8_ops),
     ("fp8_quantize_gemm", fp8_ops),
     ("fp8_quantize_swiglu", fp8_ops),
@@ -93,7 +97,8 @@ def test_public_api_matches_all() -> None:
 
 
 @pytest.mark.parametrize(
-  "module", [kernels, attn_ops, fp4_ops, fp8_ops, gc_tp_ops, ulysses_ops, models_ops, svdq_ops])
+  "module",
+  [kernels, attn_ops, fp4_ops, fp6_ops, fp8_ops, gc_tp_ops, ulysses_ops, models_ops, svdq_ops])
 @pytest.mark.parametrize(
   "symbol",
   [

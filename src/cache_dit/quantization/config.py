@@ -40,14 +40,22 @@ ONLINE_QUANT_TYPES = (
   "nvfp4",
   "nvfp4_weight_only",
   "mxfp4_weight_only",
+  "fp6_weight_only",
+  "fp6_w6a6",
   "int8_per_row",
   "int8_per_tensor",
   "int8_weight_only",
   "int4_weight_only",
 )
+_FP6_QUANT_TYPE_ALIASES = {
+  "mxfp6_weight_only": "fp6_weight_only",
+  "mxfp6_w6a6": "fp6_w6a6",
+  "w6a6": "fp6_w6a6",
+}
 TRANSFORMER_QUANT_TYPES = ONLINE_QUANT_TYPES + SVDQ_DQ_QUANT_TYPES + (
   "bitsandbytes_4bit",
   "w8a8_npu",
+  *_FP6_QUANT_TYPE_ALIASES,
 )
 # Text encoders are quantized online after loading (or by bitsandbytes at load time); low-bit and
 # SVDQ runtimes are transformer-only.
@@ -478,7 +486,8 @@ _CACHE_DIT_FP8_TYPES = frozenset({
 _CACHE_DIT_FP8_WEIGHT_ONLY_TYPES = frozenset({"float8_weight_only"})
 _CACHE_DIT_FP4_WEIGHT_ONLY_TYPES = frozenset({"nvfp4_weight_only"})
 _CACHE_DIT_ONLINE_TYPES = (_CACHE_DIT_FP8_TYPES | _CACHE_DIT_FP8_WEIGHT_ONLY_TYPES
-                           | {"nvfp4", "mxfp4_weight_only"} | _CACHE_DIT_FP4_WEIGHT_ONLY_TYPES)
+                           | {"nvfp4", "mxfp4_weight_only", "fp6_weight_only", "fp6_w6a6"}
+                           | _CACHE_DIT_FP4_WEIGHT_ONLY_TYPES)
 
 
 @dataclasses.dataclass
@@ -642,6 +651,7 @@ class QuantizeConfig:
                                                            dict) else self.svdq_kwargs
     if isinstance(self.quant_type, str):
       self.quant_type = self.quant_type.lower()
+      self.quant_type = _FP6_QUANT_TYPE_ALIASES.get(self.quant_type, self.quant_type)
     # Resolve backend if it's in string format, and validate the backend.
     if self.backend is None:
       self.backend = QuantizeBackend.AUTO
@@ -650,7 +660,7 @@ class QuantizeConfig:
     if self.backend == QuantizeBackend.AUTO:
       if self.quant_type == "w8a8_npu":
         self.backend = QuantizeBackend.MINDIESD
-      elif self.quant_type.startswith(("svdq", "mxfp4")):
+      elif self.quant_type.startswith(("svdq", "mxfp4", "fp6")):
         self.backend = QuantizeBackend.CACHE_DIT
       else:
         self.backend = QuantizeBackend.TORCHAO
@@ -684,13 +694,13 @@ class QuantizeConfig:
       if self.quant_type not in _CACHE_DIT_ONLINE_TYPES:
         raise ValueError(
           "The cache-dit quantization backend supports SVDQuant, three FP8 types and NVFP4, "
-          "plus native FP8/NVFP4 weight-only; "
-          f"supported types are {sorted(_CACHE_DIT_ONLINE_TYPES)} (MXFP4 is weight-only). "
+          "plus native FP8/NVFP4 weight-only, MXFP4 and FP6; supported types are "
+          f"{sorted(_CACHE_DIT_ONLINE_TYPES)} (MXFP4 is weight-only). "
           f"Got {self.quant_type!r}. Use --quantize-config backend=torchao for other quantization "
           "types.")
       if self.calibrate_fn is not None or self.serialize_to is not None:
-        raise ValueError("cache-dit native FP8/NVFP4 is online-only; calibrate_fn and serialize_to "
-                         "are not supported.")
+        raise ValueError("cache-dit native FP8/NVFP4/FP6 is online-only; calibrate_fn and "
+                         "serialize_to are not supported.")
 
     # Validate MXFP4 (native CACHE_DIT backend) configuration
     if self.is_mxfp4():
@@ -702,6 +712,8 @@ class QuantizeConfig:
                          f"got {self.mxfp4_quantize_device!r}.")
       if self.precision_plan is not None:
         raise ValueError("precision_plan is not supported for MXFP4 quantization yet.")
+    if self.is_fp6() and self.precision_plan is not None:
+      raise ValueError("precision_plan is not supported for FP6 quantization yet.")
 
     # Validate SVDQuant PTQ workflow configuration
     if self.is_svdq():
@@ -853,6 +865,30 @@ class QuantizeConfig:
     """
 
     return isinstance(self.quant_type, str) and self.quant_type.startswith("mxfp4")
+
+  def is_fp6(self) -> bool:
+    """Return whether this config targets cache-dit's native FP6 backend.
+
+    :returns: `True` for `fp6_weight_only` or `fp6_w6a6`.
+    """
+
+    return self.quant_type in ("fp6_weight_only", "fp6_w6a6")
+
+  def is_fp6_weight_only(self) -> bool:
+    """Return whether this config selects native FP6 weight-only quantization.
+
+    :returns: `True` for `fp6_weight_only`.
+    """
+
+    return self.quant_type == "fp6_weight_only"
+
+  def is_fp6_w6a6(self) -> bool:
+    """Return whether this config selects native block-scaled FP6 W6A6 quantization.
+
+    :returns: `True` for `fp6_w6a6`.
+    """
+
+    return self.quant_type == "fp6_w6a6"
 
   def is_svdq_dq(self) -> bool:
     """Return whether this config targets SVDQ dynamic quantization.

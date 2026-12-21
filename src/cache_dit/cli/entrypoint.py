@@ -189,9 +189,9 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "PyTorch DTensor TP path; ignored by native zero-DTensor TP), fp8_fused_mlp (TP only on the "
     "explicit native zero-DTensor runtime) and fp4_fused_mlp. Common values: 'float8' "
     "(= float8_per_row), 'float8,cache_dit', 'float8_weight_only,cache_dit', 'nvfp4', "
-    "'nvfp4_weight_only,cache_dit', 'SVDQ,rank=32' (NVFP4 DQ on sm120, else "
-    "INT4 DQ), and 'w8a8_npu' for single-device Ascend generate or serve. VAE quantization is "
-    "not supported.",
+    "'nvfp4_weight_only,cache_dit', 'fp6_weight_only', 'fp6_w6a6', 'SVDQ,rank=32' (NVFP4 DQ on "
+    "sm120, else INT4 DQ), and 'w8a8_npu' for single-device Ascend generate or serve. VAE "
+    "quantization is not supported.",
   )
   parser.add_argument(
     "--svdq-config",

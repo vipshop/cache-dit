@@ -33,6 +33,9 @@ from .fp4 import fp4_gemm
 from .fp4 import fp4_gemm_weight_only
 from .fp4 import fp4_quantize
 from .fp4 import fp4_quantize_swiglu
+from .fp6 import fp6_dequantize
+from .fp6 import fp6_gemm
+from .fp6 import fp6_quantize
 from .fp8 import fp8_gemm
 from .fp8 import fp8_gemm_weight_only
 from .fp8 import fp8_quantize
@@ -116,6 +119,9 @@ __all__ = [
   "fp4_quantize_swiglu",
   "fp4_gemm",
   "fp4_gemm_weight_only",
+  "fp6_quantize",
+  "fp6_dequantize",
+  "fp6_gemm",
   "fp8_quantize",
   "fp8_quantize_gemm",
   "fp8_quantize_swiglu",
