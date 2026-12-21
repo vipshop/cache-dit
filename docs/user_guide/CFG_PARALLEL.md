@@ -67,7 +67,13 @@ contract and Qwen key-padding masks with Ring/USP are unsupported.
   pipeline are unsupported.
 - `disable_cache()` restores the native methods. TP sharding and the CP topology
   persist, so re-enable with the original `ParallelismConfig` and process groups.
-  Reload the pipeline to change topology.
+  Reload the pipeline to change topology. Always call `disable_cache(pipe)` on the
+  pipeline itself: releasing the cache from `pipe.transformer` is rejected while
+  CFG parallelism owns the transformer's forward.
+- When `cfg_truncation < 1.0` flips a batched pipeline between CFG and non-CFG
+  batches, the branch cache context is recreated. Step and cache-budget counters
+  are preserved, but calibrator state (for example TaylorSeer) does not survive
+  the flip; the calibrator restarts from the truncation boundary.
 - Splitting a native CFG batch can change BF16 rounding and attention kernels.
   Compare against the original pipeline with caching disabled when evaluating
   numerical parity.

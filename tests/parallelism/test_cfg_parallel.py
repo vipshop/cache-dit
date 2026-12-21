@@ -171,6 +171,10 @@ def _exercise_contract(device, rank):
   context = manager.new_context(name="branch", cache_config=cache_config)
   context.executed_steps = context.transformer_executed_steps = 2
   context.cached_steps = [1]
+  context.continuous_cached_steps = 2
+  context.cfg_continuous_cached_steps = 1
+  context.accumulated_residual_diff = 0.75
+  context.cfg_accumulated_residual_diff = 0.5
   context.set_buffer("negative_branch_residual", torch.ones(1))
   pipe.transformer._context_manager = manager
   pipe.transformer._context_names = ["branch"]
@@ -179,6 +183,12 @@ def _exercise_contract(device, rank):
   assert manager.get_context("branch").get_buffer("negative_branch_residual") is None
   assert manager.get_context("branch").executed_steps == 2
   assert manager.get_context("branch").cached_steps == [1]
+  # Cache-budget counters must survive the split flip, not restart at zero.
+  assert manager.get_context("branch").continuous_cached_steps == 2
+  assert manager.get_context("branch").cfg_continuous_cached_steps == 1
+  assert manager.get_context("branch").accumulated_residual_diff == 0.75
+  assert manager.get_context("branch").cfg_accumulated_residual_diff == 0.5
+  assert not manager.get_context("branch").has_stored_Bn_value()
   assert cache_config.steps_computation_mask == [1, 0, 0, 0]
   with manager.enter_context("branch"):
     manager.get_context().mark_step_begin()  # absolute boundary step 2
@@ -188,6 +198,38 @@ def _exercise_contract(device, rank):
   del pipe.transformer._context_manager
   del pipe.transformer._context_names
 
+  # Behavior-level guard: an exhausted continuous-step budget must still
+  # block caching after the split flip (without the preserved counters the
+  # budget silently restarts and can_cache falls through to the
+  # residual-diff judgement instead).
+  budget_manager = CachedContextManager(persistent_context=False)
+  budget_config = DBCacheConfig(max_warmup_steps=1,
+                                warmup_interval=4,
+                                max_continuous_cached_steps=2,
+                                residual_diff_threshold=100.0)
+  budget_context = budget_manager.new_context(name="budget", cache_config=budget_config)
+  budget_context.executed_steps = budget_context.transformer_executed_steps = 2
+  budget_context.cached_steps = [1]  # keep the streak alive across mark_step_begin
+  budget_context.continuous_cached_steps = 2
+  budget_context.accumulated_residual_diff = 0.75
+  pipe.transformer._context_manager = budget_manager
+  pipe.transformer._context_names = ["budget"]
+  pipe(**dict(args, cfg_truncation=0.5))
+  assert budget_manager.get_context("budget").continuous_cached_steps == 2
+  # Seed the Fn buffer so can_cache reaches the continuous-budget check
+  # instead of short-circuiting on warmup or a missing previous value.
+  budget_manager.get_context("budget").set_buffer("Fn_buffer", torch.zeros(1, device=device))
+  with budget_manager.enter_context("budget"):
+    budget_manager.get_context().mark_step_begin()
+    assert budget_manager.get_current_step() == 2
+    assert not budget_manager.can_cache(torch.zeros(1, device=device))
+  del pipe.transformer._context_manager
+  del pipe.transformer._context_names
+
+  # Detach must tolerate parallelism stats already released by other paths.
+  from cache_dit.distributed.dispatch import remove_parallelism_stats
+
+  remove_parallelism_stats(pipe.transformer)
   disable_cfg_parallel(pipe)
   assert type(pipe) is original_class
   assert "forward" not in pipe.transformer.__dict__
@@ -285,6 +327,11 @@ def _exercise_real_sd3(device, rank):
       assert manager.enable_separate_cfg() is False
       assert manager.get_current_step() == 3
       assert manager.get_cached_steps(), "test must exercise actual cache hits"
+    # Transformer-level disable must be rejected while CFG owns the forward;
+    # the handle must survive so the pipeline-level disable below still works.
+    with pytest.raises(ValueError, match="not its transformer"):
+      cache_dit.disable_cache(pipe.transformer)
+    assert hasattr(pipe, "_cache_dit_cfg_parallel_handle")
     cache_dit.disable_cache(pipe)
     assert not hasattr(pipe, "_cache_dit_cfg_parallel_handle")
     torch.testing.assert_close(pipe(**args).images, reference, rtol=2e-5, atol=2e-5)

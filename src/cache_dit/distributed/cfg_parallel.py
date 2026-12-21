@@ -18,7 +18,10 @@ import torch
 import torch.distributed as dist
 from packaging.version import Version
 
+from ..logger import init_logger
 from .cfg_adapters import get_cfg_adapter
+
+logger = init_logger(__name__)
 
 _BATCH_FIELDS = {
   "ZImagePipeline": ("x", "t", "cap_feats"),
@@ -485,11 +488,21 @@ class CFGParallelHandle:
       context = manager.get_context(name)
       new_context = manager.reset_context(name, *context._init_args,
                                           **copy.deepcopy(context._init_kwargs))
+      # Preserve the full accounting state of the request: the step and
+      # cache-budget counters (including the non-CFG `continuous_*` /
+      # `accumulated_residual_diff` pair, which is the one that actually
+      # gates caching once `enable_separate_cfg` is forced off) must not
+      # restart at the CFG truncation boundary.
       for attr in ("executed_steps", "transformer_executed_steps", "accumulated_executed_steps",
                    "accumulated_transformer_executed_steps", "cached_steps", "cfg_cached_steps",
                    "residual_diffs", "cfg_residual_diffs", "accumulated_cached_steps",
-                   "cfg_accumulated_cached_steps"):
+                   "cfg_accumulated_cached_steps", "continuous_cached_steps",
+                   "cfg_continuous_cached_steps", "accumulated_residual_diff",
+                   "cfg_accumulated_residual_diff"):
         setattr(new_context, attr, copy.deepcopy(getattr(context, attr)))
+      if getattr(new_context, "calibrator", None) is not None:
+        logger.warning("CFG branch cache reset at the truncation boundary rebuilt the calibrator; "
+                       "its accumulated state does not survive the split change.")
       mask = new_context.cache_config.steps_computation_mask
       if mask is not None:
         mask = list(mask)
@@ -637,7 +650,10 @@ class CFGParallelHandle:
     for obj, name, existed, value in reversed(self._saved_instance_attrs):
       if existed:
         setattr(obj, name, value)
-      else:
+      elif name in obj.__dict__:
+        # Tolerate attributes already released by other cleanup paths
+        # (e.g. `remove_parallelism_stats` drops `_is_parallelized` and
+        # `_parallelism_config` before this detach runs).
         delattr(obj, name)
     if getattr(self.pipe, "_cache_dit_cfg_parallel_handle", None) is self:
       delattr(self.pipe, "_cache_dit_cfg_parallel_handle")

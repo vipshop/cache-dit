@@ -43,6 +43,11 @@ class QwenImageContextParallelismPlanner(ContextParallelismPlanner):
     **kwargs,
   ) -> _ContextParallelModelPlan:
 
+    if parallelism_config is not None and (parallelism_config.ring_size or 1) > 1:
+      raise NotImplementedError(
+        "Ring/USP attention is not supported for Qwen-Image text masks: the per-block "
+        "encoder_hidden_states_mask shard cannot be applied to remote ring chunks. "
+        "Use `--parallel-config ulysses=N` instead.")
     if parallelism_config.ulysses_async and transformer is not None:
       AsyncUlyssesRegistry.apply(transformer)
 

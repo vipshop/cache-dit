@@ -996,10 +996,16 @@ def disable_cache(
   """Release cache hooks and restore the original uncached forward path.
 
   :param pipe_or_adapter: Pipeline or adapter to process.
+  :raises ValueError: If the transformer belongs to a CFG-parallel pipeline. CFG parallelism owns
+    the transformer's forward, so releasing the cache from the transformer alone would leave the
+    pipeline wrapper half-installed; call `disable_cache(pipe)` on the owning pipeline instead.
   """
 
   cls_name = pipe_or_adapter.__class__.__name__
   pipe = resolve_pipe(pipe_or_adapter)
+  if pipe is None and hasattr(pipe_or_adapter, "_cfg_parallel_only"):
+    raise ValueError("CFG parallelism owns this transformer's forward; "
+                     "call disable_cache(pipe) on the pipeline, not its transformer.")
   if pipe is not None and getattr(pipe, "_cache_dit_cfg_parallel_handle", None) is not None:
     from ..distributed.cfg_parallel import disable_cfg_parallel
 

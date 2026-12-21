@@ -83,7 +83,7 @@ class UlyssesAttention(torch.autograd.Function):
     # A caller-supplied global mask is already long enough and is untouched.
     if (attn_mask is not None and attn_mask.ndim == 4 and attn_mask.shape[-2] == 1
         and attn_mask.shape[-1] == key.shape[1]):
-      attn_mask = comm.all_gather_tensor_dim(attn_mask, dim=-1, dim_sizes=k_splits)
+      attn_mask = _gather_broadcast_attn_mask(comm, attn_mask, k_splits)
 
     if cp_gqa_strategy != "replicate_kv_sequence" and comm.fused_enabled:
       query, key, value = comm.send_qkv(query, key, value, seq_split_sizes=q_splits).wait()
@@ -265,6 +265,29 @@ def _resolve_head_chunk_groups(
     sm_count=properties.multi_processor_count,
     batch=batch,
   )
+
+
+@torch.compiler.disable
+def _gather_broadcast_attn_mask(comm: _FusedAll2AllComm, attn_mask: torch.Tensor, dim_sizes):
+  """Gather a sequence-sharded broadcast-query mask outside the traced graph.
+
+  ``all_gather_tensor_dim`` without pre-gathered sizes falls back to
+  ``_gather_size``, a real collective plus a host-syncing ``.item()`` that
+  torch 2.15 refuses to trace. Under equipartition every rank owns the same
+  local length, so the sizes are resolved here from the Ulysses group
+  (``comm.group``) instead of a collective; the gather itself still runs
+  once per attention layer, in rank order, matching the flattened
+  ring-major mesh used for the K/V all-to-all. UAA callers pass the
+  already-resolved ``k_splits``.
+
+  :param comm: The Ulysses all-to-all communicator.
+  :param attn_mask: Local mask shard of shape ``[B, 1, 1, S_local]``.
+  :param dim_sizes: Pre-gathered per-rank lengths, or `None` under equipartition.
+  :returns: Mask gathered across the Ulysses group along the last dimension.
+  """
+  if dim_sizes is None:
+    dim_sizes = [attn_mask.shape[-1]] * dist.get_world_size(comm.group)
+  return comm.all_gather_tensor_dim(attn_mask, dim=-1, dim_sizes=dim_sizes)
 
 
 @torch.compiler.disable
