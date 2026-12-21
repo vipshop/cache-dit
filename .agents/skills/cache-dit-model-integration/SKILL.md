@@ -1,12 +1,12 @@
 ---
 name: cache-dit-model-integration
-description: "High-level guide for integrating a new DiT model into cache-dit: Cache (BlockAdapter/ForwardPattern), Context Parallelism, Tensor Parallelism, Text Encoder Parallelism (TE-P), VAE Parallelism (VAE-P), generate CLI, installation, testing workflow, and detailed references. Use when adding support for a new diffusion transformer model in cache-dit; audio-only (TTS / text-to-audio) models have their own modality notes in references/audio.md (latent layout, CP obstacles, wav CLI path, SI-SDR / mel metrics and their noise floor). Also use when benchmarking or acceptance-testing an already-supported model: full speed + PSNR/SSIM matrix (1-2 GPUs by default, 4/8-GPU hybrid CP+TP on request), see references/perf_matrix.md. Also use when analyzing diffusion precision/quality acceptance (PSNR/SSIM vs visual defects) or cross-process reproducibility/determinism (if local `/model-precision-analysis` skill exists it may be loaded, but follow references/precision-analysys.md). 触发词：全量测试矩阵、验收测试、性能与精度对比、加速比、1/2/4/8 卡验收、量化精度损失、语音模型、TTS、音频扩散、text-to-audio、SI-SDR、mel PSNR、精度分析、质量验收、PSNR/SSIM 误判、可复现性、确定性、跨进程漂移、确定性锁."
+description: "High-level guide for integrating a new DiT model into cache-dit: Cache (BlockAdapter/ForwardPattern), Context Parallelism, Tensor Parallelism, Text Encoder Parallelism (TE-P), VAE Parallelism (VAE-P), generate CLI, installation, testing workflow, and detailed references. Use when adding support for a new diffusion transformer model in cache-dit; audio-only (TTS / text-to-audio) models have their own modality notes in references/audio.md (latent layout, CP obstacles, wav CLI path, SI-SDR / mel metrics and their noise floor). Also use when benchmarking or acceptance-testing an already-supported model: full speed + PSNR/SSIM matrix (1-2 GPUs by default, 4/8-GPU hybrid CP+TP on request), see references/perf_matrix.md. Also use for diffusion precision/quality and determinism/reproducibility (/model-precision-analysis skill optional; see references/precision-analysys.md). 触发词：全量测试矩阵、验收测试、性能与精度对比、加速比、1/2/4/8 卡验收、量化精度损失、语音模型、TTS、音频扩散、text-to-audio、SI-SDR、mel PSNR、精度分析、PSNR/SSIM 误判、可复现性、确定性、确定性锁."
 user-invocable: true
 ---
 
 ## ROUTE FIRST — what is the user actually asking for?
 
-Pick one route before reading anything else; the rest of this file is only route 2.
+Pick one route before reading anything else; the implementation chapters below (GATE CHECK onward) apply to route 2 (new-model integration), while the other routes are dispatch/reference-only.
 
 1. **Benchmarking / acceptance of an ALREADY-supported model** — the model runs (`cdit.generate`
    has an example, cache/CP/TP already work) and the user wants speed + PSNR/SSIM numbers:
@@ -36,7 +36,7 @@ Pick one route before reading anything else; the rest of this file is only route
    semantics, the CP obstacles specific to audio (dataclass return, per-rank RoPE, replicated text,
    duration mask), the wav output path in the CLI, and the audio metrics + their noise floor — the
    image PSNR/SSIM gates below do **not** transfer. The rest of this file (GATE CHECK, phases) still
-   applies — only route 1 skips them.
+   applies for audio-only integration; reference-only routes 1/3/4/6 skip them.
 6. **Analyzing precision / reproducibility / deterministic computation** — diffusion quality acceptance after
    optimization (quantization/compile/cache/parallel/porting/distillation), PSNR/SSIM vs visual defect
    disputes, cross-process/cross-instance output drift, or deterministic lock selection → read
@@ -52,7 +52,7 @@ Pick one route before reading anything else; the rest of this file is only route
 |---|---|
 | `cache-dit-model-integration`（本 skill） | 新 DiT 模型接入（Cache/CP/TP/TE-P/VAE-P/CLI/测试全流程）、已支持模型的性能与精度验收矩阵、待支持模型 RFC 索引（`references/rfc_pending_models_v2.md`） |
 | `cache-dit-quantization` | 量化配置与后端语义：`--quantize-config quant_type=` 选择、precision plan / regional / `per_tensor_fallback`、SVDQ PTQ vs DQ、observer 定位掉精度层、量化精度归因、`cache-dit-convert` 量化管线转换/加载 |
-| `cache-dit-custom-kernel` | 新增/修改/构建/验证 CUDA 与 CuTe 自定义算子：SVDQ INT4/NVFP4 producer、fused LoRA/GEMM、SmoothQuant 与 low-rank residual；CUDA→pybind→Python→`torch.library` 接入链，nunchaku/deepcompressor 移植 |
+| `cache-dit-custom-kernel` | 新增/修改/构建/验证 CUDA 与 CuTe 自定义算子：SVDQ INT4/NVFP4 producer、fused LoRA/GEMM、SmoothQuant 与 low-rank residual；CUDA→pybind→Python→`torch.library` 接入链，nunchaku/deepcompressor 移植；迁移方法论见 `cache-dit-custom-kernel/references/operator-migration.md` |
 | `cache-dit-attention` | attention backend 接入/修复/审查：`_AttnBackend`/registry、NHD dispatch、`--attn-config type=`、CP attention、diffusers bridge、compile-safe wrapper、静默回退 SDPA 排查 |
 | `cache-dit-distributed` | distributed 模块：`--parallel-config`/`ParallelismConfig`、CP plan DSL 与 split/gather hooks、Ring/Ulysses/USP/UAA/head chunk、TP/TE-P/VAE-P planner 与 3D mesh、CP×cache 交互 |
 | `cache-dit-cache-integration` | cache 算法论文评估/选型与 extension seam（DBCache / CalibratorBase / steps mask）；caching 模块鲁棒性、生命周期、config/reset、归一化 pass 与静默失效维护 |
@@ -79,10 +79,10 @@ Pick one route before reading anything else; the rest of this file is only route
 
 ## GATE CHECK
 
-> Scope: route 2 (integrating a new model) only. Route 1 (benchmarking an already-supported model) goes
-> to `./references/perf_matrix.md`, and route 3 (second-pass optimization of a diffusers model, `_NAME`)
-> goes to `./references/custom_models.md` §15 — neither needs transformer source paths or an
-> integration plan.
+> Scope: route 2 (integrating a new model) and route 5 (audio-only integration) only. Reference/optimization-only
+> routes 1 (benchmarking → `./references/perf_matrix.md`), 3 (second-pass optimization → `./references/custom_models.md` §15),
+> 4 (`./references/perf_analysis.md`), and 6 (`./references/precision-analysys.md`) skip it — none needs transformer source
+> paths or an integration plan.
 
 Before writing any code, confirm the following:
 

@@ -7,7 +7,7 @@ Return to [`../SKILL.md`](../SKILL.md) for the integration workflow; see [`./mod
 
 - Last refreshed: **2026-12-21** (diffusers HEAD `5655ab656`, `0.44.0.dev0`; latest release tag `v0.43.0`; cache-dit `594a9f81`).
 - Scope: models not yet supported by cache-dit, covering both (a) newly added diffusers pipelines/transformers and (b) community-hot models without a diffusers implementation. "Supported" means a registered `BlockAdapterRegister` prefix resolves the model's pipeline/transformer class and the repo has the expected CLI/docs/matrix coverage.
-- Refresh method: `git log <last-tag>..HEAD --diff-filter=A -- src/diffusers/pipelines src/diffusers/modular_pipelines src/diffusers/models/transformers`, cross-checked against `BlockAdapterRegister.register(...)` prefixes, `_relaxed_assert` strict class checks, `src/cache_dit/cli/models/`, and `docs/README.md`. Re-check the dispatch pitfalls in v1 `§R.9` before adding any prefix that shares a family name.
+- Refresh method: `git log <last-tag>..HEAD --diff-filter=A -- src/diffusers/pipelines src/diffusers/modular_pipelines src/diffusers/models/transformers`, cross-checked against `BlockAdapterRegister.register(...)` prefixes, `_relaxed_assert` strict class checks, `src/cache_dit/cli/models/`, and `docs/README.md`. Re-check the dispatch pitfalls in v1 `§R.9` before adding any prefix that shares a family name. Local diffusers tags can lag upstream; fetch missing tags first (e.g. `git ls-remote --tags https://github.com/huggingface/diffusers.git` / `git fetch`, see v1 §R.8) so the `<last-tag>..HEAD` window is complete.
 - Status legend: ⬜ pending · 🔄 in progress · ✅ done (move to §3 Closed) · ⚠️ structurally excluded / out of scope · 🧪 family-reuse, unverified.
 
 ## 1. Newly found unsupported models (2026-12-21 scan)
@@ -74,7 +74,7 @@ Detailed notes/caveats stay in the historical v1 file at the referenced sections
 | #11 | BAGEL-7B-MoT | `Qwen2MoTForCausalLM` (cross-step K/V `NaiveCache`; needs custom `CachedAdapter`) | ⬜ |
 | #12 | Lance | `LanceBagel` (BAGEL subclass; vision tower/RoPE differ) | ⬜ |
 | #13 | SenseNova-U1 / U1.5 (incl. A3B-MoE) | `SenseNovaU1ForCausalLM` (paged KV across steps; custom `CachedAdapter`; cache denoise-side stack only) | ⬜ |
-| #14 | HunyuanImage3.0 | `HunyuanImage3ForCausalMM` (`layers` / Pattern_4; `ImageKVCacheManager`; prefix collides with `HunyuanImage` — guard against unguarded mis-dispatch) | ⬜ |
+| #14 | HunyuanImage3.0 | `HunyuanImage3ForCausalMM` (v1 R.6.2 #14 wrote `HunyuanImage3Model`; correct class name is `HunyuanImage3ForCausalMM`; `layers` / Pattern_4; `ImageKVCacheManager`; prefix collides with `HunyuanImage` — guard against unguarded mis-dispatch) | ⬜ |
 | #15 | ABot-World-0.5B | `ABotWorldCausalTransformer3DModel` (causal chunks + per-chunk KV) | ⬜ |
 | #16 | LingBot-World v1 fast / 2.0 causal-fast | `CausalLingBotWorldTransformer3DModel` (causal chunks + streaming accounting) | ⬜ |
 | #19 | Hunyuan3D 2 | `Hunyuan3D2DiT` (mesh/SLat output; needs geometry metric first) | ⬜ |
@@ -104,7 +104,7 @@ Detailed notes/caveats stay in the historical v1 file at the referenced sections
 
 | Model | Evidence in current tree | Notes |
 |---|---|---|
-| Pika-H3-Flex | `PikaH3Flex` adapter (`model_adapters/minimax_h3.py`), CLI `pika_h3_flex*`, docs rows | v1 R.6.2 #28 / R.7 #30 still show ⬜ (stale); 6-step re-noised sampler gives ~0 cache hits, value is CP/TP/offload/quantization |
+| Pika-H3-Flex | `PikaH3Flex` adapter (`model_adapters/minimax_h3.py`), CLI `pika_h3_flex*`, docs rows | v1 R.6.2 #28 still shows ⬜ (stale); R.7 #30 still lists it in the queue; 6-step re-noised sampler gives ~0 cache hits, value is CP/TP/offload/quantization |
 | HY-Nomas | owned `Nomas` adapter, vendored `models/pipelines/hy_nomas`, CLI `hy_nomas`, docs row | v1 R.6.2 #18 still shows ⬜ (stale) |
 | MOVA 360p | owned `MOVA` adapter, vendored `models/pipelines/mova`, CLI `mova_360p`, docs rows (T2VA/I2VA) | v1 R.6.2 #27 "MOVA 360p / 720p" is closed by the MOVA integration; no separate 720p checkpoint/registration is present (the official 720×1280 recipe runs through the same integration) |
 | MiniMax-H3-Image | `MiniMaxH3Image` adapter, CLI `minimax_h3_image*`, docs rows | done 2026-11-12; v1 R.5 entry |
@@ -114,5 +114,5 @@ Detailed notes/caveats stay in the historical v1 file at the referenced sections
 
 1. Add new unsupported models under §1 (recent scan discoveries) or §2 (carried-over backlog); include diffusers commit/PR/version or source stack, task, exact pipeline/transformer class, HF link, difficulty, and status. Include a one-line integration note (block pattern/stack, CFG semantics, prefix-collision or `CacheMixin` caveat, required planners).
 2. When starting work: set the row to 🔄 with the lane/branch or PR. When finished: verify with the standard workflow (`Cache → CP/TP → TE-P/VAE-P → CLI → tests → docs/README.md + supported matrix`), then move the row to §3 with the PR/commit and a one-line result, and delete it from the pending sections.
-3. Before registering a new prefix: read v1 `§R.9` for prefix mis-dispatch and registration ordering rules (`WanAnimate2` before `Wan`, `StableAudio3` before `StableAudio`, `HiDreamO1Image` before `HiDream`, `Sana*` order, etc.); an innocent family prefix can capture an existing adapter.
+3. Before registering a new prefix: read v1 `§R.9` for prefix mis-dispatch and registration ordering rules (`WanAnimate2` before `Wan`, `StableAudio3` before `StableAudio`, `HiDreamO1Image` before `HiDream`, `SanaWM` before `Sana`, etc.); an innocent family prefix can capture an existing adapter.
 4. Detailed historical notes for carried-over rows remain in [`rfc_pending_models.md`](./rfc_pending_models.md) (frozen reference; do not edit for new work).

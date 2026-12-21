@@ -109,7 +109,7 @@
 - 优化属于「数学等价」类（量化、compile、kernel/融合算子、cache）时，优先固定 seed/噪声并保持同轨迹；
   若优化改变采样轨迹（蒸馏/跳步/换 sampler），改用多 seed 分布 + 整体/局部语义验收，不做逐像素 golden。
 - 需要区分「保结构、损高频」时，可补三项同一口径的辅助分析（同一图像库与同一指标实现，切勿混用
-  RGB 与灰度口径；按任务实现）：
+  RGB 与灰度口径；脚本不内置，按任务实现）：
   1. **降采样恢复量**：对同一对图在 `1/2`、`1/4` 分辨率重算 SSIM，比较相对全分辨率的回升；回升很小说明
      不只是高频纹理损失，还有轮廓/结构软化。
   2. **梯度分区 SSIM**：在 golden 灰度图算 Sobel 梯度幅值，取 top 30%（经验值，可按任务分布调整并在
@@ -199,12 +199,12 @@
 ## 8. 辅助脚本 `diff_regions.py` 契约
 
 本地 `/model-precision-analysis` skill 自带 `scripts/diff_regions.py`（仅依赖 `numpy` + `Pillow`；只计算 PSNR 与差异统计，
-**不计算 SSIM**，SSIM 需自行用同一图像库/口径计算并在报告中注明）。在工作区运行：
+**不计算 SSIM**，SSIM 需自行用同一图像库/口径计算并在报告中注明）。在工作区根目录（cache-dit 的上一级目录）运行（仅在本地存在 `/model-precision-analysis` skill 时）：
 
 ```bash
 conda activate cdit  # 本工作区环境；也可用项目约定的 Python 环境
-SKILL_DIR=.agents/skills/model-precision-analysis   # 仅在本地存在该 skill 时
-python "$SKILL_DIR/scripts/diff_regions.py" \
+MODEL_PRECISION_SKILL_DIR=<workspace>/.agents/skills/model-precision-analysis
+python "$MODEL_PRECISION_SKILL_DIR/scripts/diff_regions.py" \
   --golden .tmp/<task>/golden.png \
   --candidate .tmp/<task>/candidate.png \
   --out .tmp/<task>/diff \
