@@ -12,9 +12,8 @@ Every case enables cache v2 through the public adapter path and checks the same 
 * the model resolves to its intended registered adapter prefix;
 * v2 never applies the family's legacy v1 `PatchFunctor`, keeps `state_dict` unchanged and never
   marks the transformer as `_is_patched`;
-* real cache hits happen (`cached_steps > 0` and `compute_blocks < dispatch_blocks` on every stack
-  in the registered arm; the auto arm exempts one-block stacks from compute savings because their
-  only block always belongs to the Fn anchor);
+* real cache hits happen (`cached_steps > 0` and `compute_blocks < dispatch_blocks` on every
+  selected stack; auto excludes one-block stacks because they have no skippable block);
 * the cached outputs stay within float-reassociation tolerance of the stock forward;
 * the model-specific v2 contract still holds: FLUX.1-dev runs on the `flux.v2` normalized surface,
   HunyuanDiT on `hunyuan_dit.v2`, Qwen-Image 2.1 forces its prefix-KV `extract` and first `cached`
@@ -1106,17 +1105,12 @@ def test_cache_v2_hot_model_auto_cpu_simulation(model, monkeypatch):
     assert len(stack_sizes) == len(stats)
     for size, item in zip(stack_sizes, stats):
       # Cross-check stack/coordinator pairing instead of relying on their relative order alone.
+      assert size > 1, f"{model} auto selected a zero-savings one-block stack"
       assert item["decisions"] > 0, f"{model}: no v2 decisions"
       assert item["dispatch_blocks"] == size * item["decisions"], f"{model}: {item}"
-      if size == 1:
-        # A one-block stack never saves compute: Fn >= 1 always recomputes its only block,
-        # even though hit decisions still increment cached_steps.
-        assert item["cached_steps"] > 0, f"{model} auto v2 never hit a one-block stack: {item}"
-        assert item["compute_blocks"] == item["dispatch_blocks"], f"{model}: {item}"
-      else:
-        assert item["cached_steps"] > 0, f"{model} auto v2 never hit the cache: {item}"
-        assert item["compute_blocks"] < item["dispatch_blocks"], (
-          f"{model} auto v2 recomputed every block: {item}")
+      assert item["cached_steps"] > 0, f"{model} auto v2 never hit the cache: {item}"
+      assert item["compute_blocks"] < item["dispatch_blocks"], (
+        f"{model} auto v2 recomputed every block: {item}")
 
     if model != "Qwen-Image-2.1":
       assert all(item["forced_compute_passes"] == 0 for item in stats)

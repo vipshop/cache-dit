@@ -310,7 +310,9 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     auto=getattr(args, "auto", False),
     probe_fake=getattr(args, "probe_fake", True),
     stacks_policy=getattr(args, "stacks_policy", "all"),
-    min_stack_blocks=getattr(args, "min_stack_blocks", 8),
+    min_stack_blocks=getattr(args, "min_stack_blocks", 4),
+    include_blocks_names=getattr(args, "include_blocks_names", None),
+    exclude_blocks_names=getattr(args, "exclude_blocks_names", None),
     mode=getattr(args, "cache_mode", None),
   )
 
@@ -408,7 +410,9 @@ def maybe_apply_optimization(
         auto=getattr(args, "auto", False),
         probe_fake=getattr(args, "probe_fake", True),
         stacks_policy=getattr(args, "stacks_policy", "all"),
-        min_stack_blocks=getattr(args, "min_stack_blocks", 8),
+        min_stack_blocks=getattr(args, "min_stack_blocks", 4),
+        include_blocks_names=getattr(args, "include_blocks_names", None),
+        exclude_blocks_names=getattr(args, "exclude_blocks_names", None),
         mode=getattr(args, "cache_mode", None),
       )
   else:

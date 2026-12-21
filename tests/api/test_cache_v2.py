@@ -792,7 +792,7 @@ def test_v2_force_refresh_matches_v1():
   cache_dit.disable_cache(a2)
 
 
-def test_v2_fn_plus_bn_can_cover_the_whole_stack():
+def test_v2_rejects_fn_plus_bn_covering_the_whole_stack():
   v1 = _ToyTransformer(ForwardPattern.Pattern_3)
   v2 = _ToyTransformer(ForwardPattern.Pattern_3)
   a1 = _adapter(v1, ForwardPattern.Pattern_3)
@@ -802,14 +802,13 @@ def test_v2_fn_plus_bn_can_cover_the_whole_stack():
   c1.Fn_compute_blocks = c2.Fn_compute_blocks = 2
   c1.Bn_compute_blocks = c2.Bn_compute_blocks = 2
   cache_dit.enable_cache(a1, cache_config=c1)
-  cache_dit.enable_cache(a2, cache_config=c2)
+  with pytest.raises(ValueError, match="at least one block can be skipped"):
+    cache_dit.enable_cache(a2, cache_config=c2)
 
   for _ in range(2):
-    assert torch.equal(v2(**_inputs(ForwardPattern.Pattern_3)),
-                       v1(**_inputs(ForwardPattern.Pattern_3)))
+    v1(**_inputs(ForwardPattern.Pattern_3))
 
-  assert _coordinator(v2).total_compute_calls == 8
-  assert _coordinator(v2).total_apply_cache_calls == 1
+  assert not hasattr(v2, "_cache_dit_v2_installer")
   cache_dit.disable_cache(a1)
   cache_dit.disable_cache(a2)
 
@@ -963,6 +962,15 @@ def test_v2_compile_zero_cached_steps_is_bit_exact_with_uncached(compile_kind, _
     cache_dit.disable_cache(compiled_adapter)
 
 
+def test_v2_rejects_zero_savings_fn_bn_at_enable():
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=2)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  with pytest.raises(ValueError, match="at least one block can be skipped"):
+    cache_dit.enable_cache(adapter, cache_config=_config("v2", bn=1))
+  assert not hasattr(transformer, "_cache_dit_v2_installer")
+  cache_dit.disable_cache(adapter)
+
+
 def test_v2_old_forward_wrapper_is_owned_and_restored():
   from types import SimpleNamespace
 
@@ -1014,7 +1022,7 @@ def test_enable_cache_mode_alone_creates_the_default_cache_config():
   from cache_dit.distributed import ParallelismConfig
 
   parallelism_config = ParallelismConfig(ulysses_size=2)
-  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=8)
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=9)
   transformer._is_parallelized = True
   adapter = _adapter(transformer, ForwardPattern.Pattern_3)
   cache_dit.enable_cache(adapter, mode="v2", parallelism_config=parallelism_config)

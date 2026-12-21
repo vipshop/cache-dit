@@ -152,6 +152,8 @@ class AutoCacheAdapter(CachedAdapter):
       "probing": False,
       "owner": None,
       "cancelled": False,
+      "callback_error": None,
+      "callbacks_remaining": 0,
     }
     # A second thread reaching the first inference while the probe runs must wait for it rather
     # than read a half-installed state: returning early would make `new_call` report a bogus
@@ -283,9 +285,23 @@ class AutoCacheAdapter(CachedAdapter):
         # raises does not silently drop the ones behind it, and `ready` is only set once the queue
         # is empty so a waiting thread cannot infer before deferred compilation has been applied.
         callbacks = getattr(pipe_or_adapter, "_after_probe_callbacks", None)
-        while callbacks:
-          callbacks.pop(0)()
+        try:
+          while callbacks:
+            callbacks.pop(0)()
+        except BaseException as exc:
+          state["callback_error"] = exc
+          state["callbacks_remaining"] = len(callbacks or ())
+          raise
         state["ready"] = True
+
+    def _raise_callback_error() -> None:
+      if state["cancelled"] or state["callback_error"] is None:
+        return
+      remaining = state["callbacks_remaining"]
+      raise RuntimeError(
+        "AutoBlockAdapter after-probe initialization failed after the cache was installed; "
+        f"{remaining} callback(s) were not executed. Disable and re-enable the cache before "
+        "retrying.") from state["callback_error"]
 
     original_call = pipe.__class__.__call__
 
@@ -295,6 +311,7 @@ class AutoCacheAdapter(CachedAdapter):
       # reaches it too. Only this instance may probe; anything else runs untouched.
       if self is not pipe:
         return new_call._cache_dit_deferred_original(self, *args, **kwargs)
+      _raise_callback_error()
       if not state["installed"]:
         # A pipeline that calls itself while its own probe runs cannot install anything yet, and
         # waiting on the lock would deadlock. The nested call just runs uncached.
@@ -313,6 +330,7 @@ class AutoCacheAdapter(CachedAdapter):
         # and they may swap modules on the pipeline. Wait for them instead of racing them.
         with probe_lock:
           pass
+        _raise_callback_error()
       return new_call._cache_dit_deferred_original(self, *args, **kwargs)
 
     # Strip inherited cache-dit internal keys copied by `functools.wraps` so unlinking a sibling
@@ -346,6 +364,9 @@ class AutoCacheAdapter(CachedAdapter):
       # Any surviving reference to `new_call` (e.g. a stored `_original_call`) must pass straight
       # through instead of probing again.
       state["installed"] = state["ready"] = True
+      callbacks = getattr(pipe_or_adapter, "_after_probe_callbacks", None)
+      if callbacks:
+        callbacks.clear()
       # Every denoiser carries the release, so `disable_cache(pipe.transformer_2)` finds it too.
       for holder in (pipe, *transformers):
         for attr in ("_cache_dit_auto_adapter", "_cache_dit_auto_release"):

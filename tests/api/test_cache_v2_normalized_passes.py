@@ -1128,11 +1128,11 @@ def _auto_cases():
                               ["transformer_blocks", "single_transformer_blocks"]),
     "bria_fibo2.v2":
     lambda: _auto_stream_case(stream._build_bria_fibo2, stream.BriaFibo2CachePipeline, stream.
-                              _bria_fibo2_steps, "bria_fibo2.v2", ["noise_refiner", "layers"]),
+                              _bria_fibo2_steps, "bria_fibo2.v2", ["layers"]),
     "zimage_controlnet.v2":
-    lambda: _auto_stream_case(
-      stream._build_zimage, stream.ZImageControlNetCachePipeline, lambda: stream._zimage_steps(
-        controlnet=False), "zimage_controlnet.v2", ["noise_refiner", "context_refiner", "layers"]),
+    lambda: _auto_stream_case(stream._build_zimage, stream.ZImageControlNetCachePipeline, lambda:
+                              stream._zimage_steps(controlnet=False
+                                                   ), "zimage_controlnet.v2", ["layers"]),
     "ernie_image.v2":
     lambda: _auto_state_case("ernie_image"),
     "glm_image.v2":
@@ -1191,11 +1191,9 @@ def test_normalized_v2_auto_deferred_probe_covers_registered_families(case_name,
     sizes = [len(stack) for stack in BlockAdapter.flatten(adapter.blocks)]
     assert len(stats) == len(sizes)
     for item, size in zip(stats, sizes):
+      assert size > 1, f"{case_name}: auto selected a zero-savings one-block stack"
       assert item["cached_steps"] > 0, f"{case_name}: {item}"
-      if size == 1:
-        assert item["compute_blocks"] == item["dispatch_blocks"], f"{case_name}: {item}"
-      else:
-        assert item["compute_blocks"] < item["dispatch_blocks"], f"{case_name}: {item}"
+      assert item["compute_blocks"] < item["dispatch_blocks"], f"{case_name}: {item}"
   finally:
     cache_dit.disable_cache(pipe)
 
