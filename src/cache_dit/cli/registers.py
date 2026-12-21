@@ -1444,6 +1444,7 @@ class ModelSpec:
   factory: Callable[..., ModelAdapter]
   path_slot: str = "model_path"
   base_default: Optional[str] = None
+  aliases: Tuple[str, ...] = ()
 
 
 class ModelRegistry:
@@ -1453,13 +1454,14 @@ class ModelRegistry:
 
   @classmethod
   def register(
-    cls,
-    name: str,
-    default: str = "",
-    *,
-    task: TaskType,
-    path_slot: str = "model_path",
-    base_default: Optional[str] = None,
+      cls,
+      name: str,
+      default: str = "",
+      *,
+      task: TaskType,
+      path_slot: str = "model_path",
+      base_default: Optional[str] = None,
+      aliases: Tuple[str, ...] = (),
   ):
 
     def decorator(model_factory: Callable[..., ModelAdapter]):
@@ -1472,6 +1474,7 @@ class ModelRegistry:
         factory=model_factory,
         path_slot=path_slot,
         base_default=base_default,
+        aliases=tuple(aliases),
       )
       return model_factory
 
@@ -1568,7 +1571,7 @@ class ModelRegistry:
 
   @classmethod
   def match_models(cls, model_path: str) -> List[str]:
-    """List the models whose default model is the one at `model_path`.
+    """List the models whose default (or alias) is the one at `model_path`.
 
     Exact repo id matches come first; within a group the registration order is kept.
 
@@ -1578,9 +1581,10 @@ class ModelRegistry:
 
     exact, by_name = [], []
     for name, spec in cls._model_registry.items():
-      if model_path.rstrip("/\\").lower() == spec.default.lower():
+      repo_ids = (spec.default, *spec.aliases)
+      if any(model_path.rstrip("/\\").lower() == repo.lower() for repo in repo_ids):
         exact.append(name)
-      elif same_model(model_path, spec.default):
+      elif any(same_model(model_path, repo) for repo in repo_ids):
         by_name.append(name)
     return exact + by_name
 

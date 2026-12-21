@@ -216,6 +216,9 @@ class BlockAdapter:
 
   # Other Flags
   skip_post_init: bool = False
+  # Set when the forward derives a tensor shape from tensor values (for example Qwen-Image 2.1's
+  # `repeat_interleave` driven by `img_mask`), so an auto probe must run with real tensors.
+  requires_real_probe: bool = False
   v2_contract: V2Contract = dataclasses.field(default_factory=V2Contract)
   v2_normalization: Optional[NormalizationRecipe] = None
   v2_normalization_required: bool = False

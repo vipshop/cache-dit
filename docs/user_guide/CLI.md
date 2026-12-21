@@ -154,7 +154,7 @@ has been renamed.
 | `softcache_tau` | SoftCache threshold | Float; default 0.5 |
 | `softcache_jf_max` | SoftCache JF cap | Integer; default 8 |
 | `auto` | Probe the transformer instead of using a registered adapter | Boolean; default False |
-| `probe_fake` | Probe with fake tensors; set false for forwards that read tensor values | Boolean; default True |
+| `probe_fake` | Probe with fake tensors; set false for forwards that read tensor values (Qwen-Image 2.1, offload hooks and AdaLN plan caching switch to real tensors automatically) | Boolean; default True |
 | `stacks_policy` | Which discovered stacks to cache | `longest` / `all`; default `all` |
 | `min_stack_blocks` | Skip stacks shorter than this in a multi-stack transformer | Integer; default 8 (0 disables) |
 
@@ -182,7 +182,7 @@ Nothing is probed at startup: the first inference runs the pipeline up to the tr
 
 Two knobs matter for real models:
 
-- `probe_fake=false` runs the probe with real tensors. Use this for value-dependent forwards that fake tensors cannot represent (for example, Qwen-Image-2.1 derives `repeat_interleave` lengths from `img_mask`). The validated 8-GPU MiniMax-H3 recipe below also uses a real probe; weights on the meta device (layerwise offload) force one automatically.
+- `probe_fake=false` runs the probe with real tensors. Use this for value-dependent forwards that fake tensors cannot represent (for example, Qwen-Image-2.1 derives `repeat_interleave` lengths from `img_mask`; its registered adapter declares this, so auto probes use real tensors without the flag). The validated 8-GPU MiniMax-H3 recipe below also passes a real probe explicitly; weights on the meta device (layerwise offload), diffusers CPU offload hooks and AdaLN plan caching force one automatically, while placement-only `device_map` hooks stay on the fake path.
 - `stacks_policy=all` (default) caches every discovered stack above the size guard, so FLUX.1 caches both its double and single stacks. `min_stack_blocks=8` skips short stacks in a multi-stack transformer (MiniMax-H3's 2-block `token_refiner`, Lumina2's refiner stacks): they add noise instead of paying for themselves, and a one-block stack can never save compute. The guard only bites under `all` when at least one stack reaches the threshold, so small models made solely of short stacks are still cached as a whole. Use `min_stack_blocks=0` to disable it, `stacks_policy=longest` to cache only the longest stack without applying the size guard (also the escape hatch when the default policy refuses a stack the probe never reached), or `include_blocks_names` (Python API only) to force one short stack. Note the threshold is absolute: FLUX.2-klein-4B's 5-block double stream is skipped too, unlike the handwritten adapter which caches both stacks; `longest` selects the same 20-block single stream for this shape.
 
 ```bash

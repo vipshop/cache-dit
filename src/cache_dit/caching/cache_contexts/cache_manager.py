@@ -374,11 +374,38 @@ class CachedContextManager:
 
     return self.get_buffer(self._seacache_anchor_key(prefix))
 
+  def _seacache_step_index(self) -> int:
+    """Zero-based step index for SeaCache AB lookup, preferring the scheduler's own position.
+
+    The accumulated executed-step counter is not a schedule position: it is not reset at the
+    request boundary for persistent contexts, and a late context refresh can leave the first pass
+    of the next request pointing one step past the schedule. Diffusers schedulers expose the
+    schedule position directly (the pipeline must drive `scheduler.step()`); only a bare sigmas
+    holder falls back to the counter, which is meant for single-request or explicit-schedule use.
+
+    :returns: The zero-based step index to read from the AB schedule.
+    :raises ValueError: When the scheduler exposes a non-integer step index.
+    """
+
+    scheduler = self._seacache_scheduler
+    index = getattr(scheduler, "step_index", _NO_STEP_INDEX)
+    if index is _NO_STEP_INDEX:
+      index = self.get_accumulated_executed_steps() - 1
+    elif index is None:  # diffusers: no `step()` has run yet in this request
+      index = getattr(scheduler, "begin_index", None)
+      index = 0 if index is None else index
+    if (isinstance(index, torch.Tensor) and index.numel() == 1 and not index.is_floating_point()
+        and index.dtype is not torch.bool):
+      return int(index.item())
+    if isinstance(index, bool) or not isinstance(index, int):
+      raise ValueError(f"SeaCache scheduler step index must be an integer, got {index!r}.")
+    return index
+
   def _build_seacache_indicator(self, tensor: torch.Tensor) -> torch.Tensor:
     """Filter one tensor with its own AB coefficients and existing CP/TP layout."""
 
     config = self.get_context().cache_config
-    index = self.get_accumulated_executed_steps() - 1
+    index = self._seacache_step_index()
     a, b = resolve_seacache_ab(
       scheduler=self._seacache_scheduler,
       index=index,

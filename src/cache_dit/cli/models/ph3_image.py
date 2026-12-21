@@ -15,7 +15,7 @@ logger = init_logger(__name__)
 
 from .minimax_h3 import _minimax_h3_demo_asset
 
-# P-H3-Image samples on the checkpoint's own sigma grid (`sample_sigmas` in `modular_model_index`),
+# P-Image-OSS samples on the checkpoint's own sigma grid (`sample_sigmas` in `modular_model_index`),
 # which is 9 points, i.e. 8 denoising evaluations. The grid is not a request parameter.
 _PH3_IMAGE_STEPS = 8
 _PH3_IMAGE_DEFAULT_SIZE = 1024
@@ -102,7 +102,7 @@ def _ph3_image_post_init(upsampler_dir: Optional[str], model_path: str):
 
 
 def _ph3_image_quantize_exclusions(args: argparse.Namespace) -> None:
-  """Install the P-H3-Image default quantization exclusions on ``args``.
+  """Install the P-Image-OSS default quantization exclusions on ``args``.
 
   The list is MiniMax-H3's: the same `_keep_in_fp32_modules` pin these projections to float32, which
   torchao's per-row float8 path rejects, and the per-block AdaLN tables are read by every token of
@@ -127,7 +127,7 @@ def _ph3_image_quantize_exclusions(args: argparse.Namespace) -> None:
 def _ph3_image_bounded(value: int, bound: int, name: str) -> int:
   """Clamp a cache budget to what the eight-step grid leaves room for.
 
-  The CLI defaults are sized for 30-50 step pipelines, so a P-H3-Image run always clamps them; the
+  The CLI defaults are sized for 30-50 step pipelines, so a P-Image-OSS run always clamps them; the
   message goes out at INFO because the value a run actually used is otherwise invisible in the cache
   statistics (the tag would say `MC1` without saying that `MC3` was asked for).
 
@@ -138,13 +138,13 @@ def _ph3_image_bounded(value: int, bound: int, name: str) -> int:
   """
   if value <= bound:
     return value
-  logger.info("P-H3-Image samples in %d steps: using %s=%d instead of %d.", _PH3_IMAGE_STEPS, name,
+  logger.info("P-Image-OSS samples in %d steps: using %s=%d instead of %d.", _PH3_IMAGE_STEPS, name,
               bound, value)
   return bound
 
 
 def _ph3_image_steps_mask(args: argparse.Namespace) -> Optional[List[int]]:
-  """Resolve the computation mask of an eight-step P-H3-Image run.
+  """Resolve the computation mask of an eight-step P-Image-OSS run.
 
   :param args: CLI arguments with `steps_mask` / `scm` in `--cache-config`.
   :returns: One flag per step (`1` compute, `0` reuse), or None for threshold-driven caching.
@@ -182,7 +182,7 @@ def _ph3_image_cache_config(
   args: argparse.Namespace,
   workflow: str = "text2image",
 ) -> Optional[DBCacheConfig]:
-  """DBCache config for the eight-step, guidance-distilled P-H3-Image transformer.
+  """DBCache config for the eight-step, guidance-distilled P-Image-OSS transformer.
 
   Only the block stack is cached; `token_refiner` runs once per step over the text stream alone and
   carries no AdaLN parameters. Eight steps leave very little room for a warmup, so `max_warmup_steps`
@@ -195,7 +195,7 @@ def _ph3_image_cache_config(
   if not args.cache:
     return None
   if workflow not in _PH3_IMAGE_CACHE_THRESHOLDS:
-    raise ValueError(f"No P-H3-Image cache preset for workflow '{workflow}'; expected one of "
+    raise ValueError(f"No P-Image-OSS cache preset for workflow '{workflow}'; expected one of "
                      f"{sorted(_PH3_IMAGE_CACHE_THRESHOLDS)}.")
   threshold = args.residual_diff_threshold
   if threshold == DEFAULT_RESIDUAL_DIFF_THRESHOLD:
@@ -217,33 +217,43 @@ def _ph3_image_cache_config(
   )
 
 
+def _ph3_image_pipeline_cls():
+  """Return the P-Image-OSS modular pipeline class, with the legacy alias as fallback."""
+  try:
+    from diffusers import PImageOSSModularPipeline
+    return PImageOSSModularPipeline
+  except ImportError:
+    from diffusers import PH3ImageModularPipeline
+    return PH3ImageModularPipeline
+
+
 def _ph3_image_init_config(
   args: argparse.Namespace,
   task_type: TaskType,
   workflow: str,
 ) -> ModelConfig:
-  """Build the P-H3-Image init config for one workflow.
+  """Build the P-Image-OSS init config for one workflow.
 
   :param args: CLI arguments.
   :param task_type: Task the model drives.
   :param workflow: Modular workflow to prune the blocks to.
   :returns: The init config.
   """
-  from diffusers import PH3ImageModularPipeline
+  PImageOSSModularPipeline = _ph3_image_pipeline_cls()
 
   if args.num_inference_steps not in (None, _PH3_IMAGE_STEPS):
     # A warning would leave the user nowhere to go: the step count is the checkpoint's sigma grid
-    # and P-H3-Image has no `--sigmas`-style escape hatch, so an explicit request is unsatisfiable.
+    # and P-Image-OSS has no `--sigmas`-style escape hatch, so an explicit request is unsatisfiable.
     raise ValueError(
-      f"P-H3-Image samples on the checkpoint's fixed {_PH3_IMAGE_STEPS}-step grid "
+      f"P-Image-OSS samples on the checkpoint's fixed {_PH3_IMAGE_STEPS}-step grid "
       f"(`sample_sigmas`) and cannot run {args.num_inference_steps} steps; drop --num_inference_steps "
       f"or pass {_PH3_IMAGE_STEPS}.")
 
-  model_path = _path("PrunaAI/P-H3-Image", args=args)
+  model_path = _path("PrunaAI/P-Image-OSS", args=args)
   return ModelConfig(
     task_type=task_type,
     model_name_or_path=model_path,
-    pipeline_class=PH3ImageModularPipeline,
+    pipeline_class=PImageOSSModularPipeline,
     bnb_4bit_components=[],  # ignored: modular pipelines take no quantization_config
     modular_workflow=workflow,
     # The VAE ships float32 and its encoder is pinned to it (`_keep_in_fp32_modules`), so only the
@@ -263,7 +273,7 @@ def _ph3_image_request(
   args: argparse.Namespace,
   default_prompt: str,
 ) -> Tuple[str, int, int]:
-  """Resolve the prompt and the canvas of a P-H3-Image request.
+  """Resolve the prompt and the canvas of a P-Image-OSS request.
 
   With `--prompt-enhancer` the upsampler step stays in the pipeline and writes the caption, so the
   prompt handed to it is a short request; otherwise the pipeline renders the prompt verbatim and the
@@ -279,11 +289,16 @@ def _ph3_image_request(
   return prompt, height, width
 
 
-@ModelRegistry.register("ph3_image", default="PrunaAI/P-H3-Image", task=TaskType.T2I)
+@ModelRegistry.register(
+  "ph3_image",
+  default="PrunaAI/P-Image-OSS",
+  task=TaskType.T2I,
+  aliases=("PrunaAI/P-H3-Image", ),
+)
 def ph3_image_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
-  """Text-to-image with P-H3-Image.
+  """Text-to-image with P-Image-OSS.
 
-  P-H3-Image is MiniMax-H3's post-trained image model: the same transformer, one packed sequence of
+  P-Image-OSS is MiniMax-H3's post-trained image model: the same transformer, one packed sequence of
   `[text | audio | image]` rows denoised in eight guidance-free steps, and the two audio rows it
   carries are discarded at decode. It works best at 8 megapixels (`2912x2912`, `3872x2176`,
   `2176x3872`); this model generates at 1024x1024 unless `--height/--width` say otherwise.
@@ -292,7 +307,7 @@ def ph3_image_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
   is rendered verbatim: feed the long caption the upsampler would have produced, not a short request.
 
   :param args: CLI arguments.
-  :returns: The P-H3-Image text2image model.
+  :returns: The P-Image-OSS text2image model.
   """
   _ph3_image_quantize_exclusions(args)
   default_prompt = (_PH3_IMAGE_REQUEST
@@ -312,9 +327,14 @@ def ph3_image_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
   )
 
 
-@ModelRegistry.register("ph3_image_edit", default="PrunaAI/P-H3-Image", task=TaskType.IE2I)
+@ModelRegistry.register(
+  "ph3_image_edit",
+  default="PrunaAI/P-Image-OSS",
+  task=TaskType.IE2I,
+  aliases=("PrunaAI/P-H3-Image", ),
+)
 def ph3_image_edit_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
-  """Instruction-based image editing with P-H3-Image.
+  """Instruction-based image editing with P-Image-OSS.
 
   Passing `image` selects the `image_conditioned` workflow: the pipeline resizes the image to edit
   onto a 32-aligned canvas (its own size, at least `canvas_min_pixels`), encodes it into the
@@ -324,7 +344,7 @@ def ph3_image_edit_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
   references addressed as `<Picture 2>`, `<Picture 3>`, ...
 
   :param args: CLI arguments.
-  :returns: The P-H3-Image image_conditioned model.
+  :returns: The P-Image-OSS image_conditioned model.
   """
   _ph3_image_quantize_exclusions(args)
   prompt, height, width = _ph3_image_request(args, _PH3_IMAGE_EDIT_PROMPT)

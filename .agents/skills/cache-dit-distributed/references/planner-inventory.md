@@ -89,7 +89,7 @@ async Ulysses（`transformers/async_ulysses/`）：flux、flux2、qwen_image、z
 
 TE-P（`text_encoders/`）：T5、UMT5、Qwen2.5-VL、Qwen3 / Qwen3-VL / Qwen3.5、Llama、Mistral、Gemma 系列、Glm / Glm4 / GlmImage、SmolLM3、MingImageMLLM。
 
-VAE-P（`autoencoders/`）：AutoencoderKL、KLWan、KLHunyuanVideo、KLFlux2、KLLTX2Video、KLQwenImage（含 21）、KLMiniMaxH3（含 image）、KLPH3Image。
+VAE-P（`autoencoders/`）：AutoencoderKL、KLWan、KLHunyuanVideo、KLFlux2、KLLTX2Video、KLQwenImage（含 21）、KLMiniMaxH3（含 image）、KLPImageOSS（旧别名 KLPH3Image）。
 
 ## 3. plan 的五种形态（决定新模型该抄谁）
 

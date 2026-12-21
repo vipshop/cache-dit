@@ -46,11 +46,13 @@ def minimax_h3_image_adapter(pipe, **kwargs) -> BlockAdapter:
 
 
 @BlockAdapterRegister.register("PH3Image")
+@BlockAdapterRegister.register("PImageOSS")
 def ph3_image_adapter(pipe, **kwargs) -> BlockAdapter:
-  # P-H3-Image is the post-trained image MiniMax-H3: same `MiniMaxH3Transformer3DModel`, same packed
+  # P-Image-OSS is the post-trained image MiniMax-H3: same `MiniMaxH3Transformer3DModel`, same packed
   # `[text | audio | image]` block contract, one guidance-free forward per step. Only the pipeline
-  # class differs (`PH3ImageModularPipeline`, which the `MiniMaxH3` prefix does not match), so the
-  # adapter reuses the MiniMax-H3 one instead of duplicating it.
+  # class differs (`PImageOSSModularPipeline`; diffusers 0.43 ships the old `PH3ImageModularPipeline`
+  # name, 0.44 keeps it as a deprecated alias, and 0.45 removes it), neither of which the
+  # `MiniMaxH3` prefix matches, so the adapter reuses the MiniMax-H3 one instead of duplicating it.
   return minimax_h3_adapter(pipe, **kwargs)
 
 
