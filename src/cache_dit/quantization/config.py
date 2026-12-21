@@ -693,8 +693,8 @@ class QuantizeConfig:
     if self.backend == QuantizeBackend.CACHE_DIT and not self.is_svdq():
       if self.quant_type not in _CACHE_DIT_ONLINE_TYPES:
         raise ValueError(
-          "The cache-dit quantization backend supports SVDQuant, three FP8 types, NVFP4, "
-          "native FP8/NVFP4 weight-only, and MXFP4/FP6; supported types are "
+          "The cache-dit quantization backend supports SVDQuant, three FP8 types and NVFP4, "
+          "plus native FP8/NVFP4 weight-only, MXFP4 and FP6; supported types are "
           f"{sorted(_CACHE_DIT_ONLINE_TYPES)} (MXFP4 is weight-only). "
           f"Got {self.quant_type!r}. Use --quantize-config backend=torchao for other quantization "
           "types.")
