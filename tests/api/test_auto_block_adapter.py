@@ -680,6 +680,211 @@ def test_tiny_flux3_per_mode_stacks_can_be_excluded():
   assert adapter.forward_pattern == [ForwardPattern.Pattern_1]
 
 
+def _make_tiny_wan(patch_size=(1, 2, 2)):
+  diffusers = pytest.importorskip("diffusers")
+  if not hasattr(diffusers, "WanTransformer3DModel"):
+    pytest.skip("WanTransformer3DModel needs a diffusers build with Wan support")
+  torch.manual_seed(0)
+  return diffusers.WanTransformer3DModel(patch_size=patch_size,
+                                         num_attention_heads=2,
+                                         attention_head_dim=8,
+                                         in_channels=4,
+                                         out_channels=4,
+                                         text_dim=8,
+                                         freq_dim=8,
+                                         ffn_dim=32,
+                                         num_layers=2,
+                                         cross_attn_norm=True,
+                                         qk_norm="rms_norm_across_heads",
+                                         eps=1e-6,
+                                         rope_max_seq_len=1024).eval()
+
+
+def _tiny_wan_inputs():
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  return dict(hidden_states=torch.randn(1, 4, 1, 4, 4, generator=generator),
+              timestep=torch.tensor([1.0]),
+              encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+              return_dict=False)
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+  (None, (1, 1, 1)),
+  (2, (1, 2, 2)),
+  ((1, 2, 2), (1, 2, 2)),
+  ([1, 2, 2], (1, 2, 2)),
+  ((1, 1), (1, 1, 1)),
+  ([2, 3], (1, 2, 3)),
+])
+def test_patch_size_axes_accepts_int_sequence_and_loaded_list(value, expected):
+  """Loaded Wan configs carry a list while tiny fixtures use a tuple."""
+
+  from cache_dit.caching.block_adapters.auto_block_adapters import _patch_size_axes
+
+  assert _patch_size_axes(value) == expected
+
+
+@pytest.mark.parametrize("value", [(1, 2, 3, 4), (), (0, 2, 2), True, 2.5, {"h": 2}])
+def test_patch_size_axes_rejects_invalid_values(value):
+  """Invalid patch sizes report a readable ValueError instead of a bare TypeError."""
+
+  from cache_dit.caching.block_adapters.auto_block_adapters import _patch_size_axes
+
+  with pytest.raises(ValueError, match="patch_size"):
+    _patch_size_axes(value)
+
+
+def test_synthesize_probe_inputs_for_wan_is_5d_and_uses_text_dim():
+  """Wan needs a `(B, C, T, H, W)` latent and `encoder_hidden_states` width `text_dim`."""
+
+  from cache_dit.caching.block_adapters.auto_block_adapters import _synthesize_probe_inputs
+
+  inputs = _synthesize_probe_inputs(_make_tiny_wan(patch_size=[1, 2, 2]))
+
+  assert inputs["hidden_states"].shape == (1, 4, 1, 4, 4)
+  assert inputs["encoder_hidden_states"].shape == (1, 4, 8)
+
+
+def test_synthesize_probe_inputs_keeps_4d_and_3d_shapes():
+  """The 5D rule must not change existing Qwen 4D or FLUX 3D synthesized inputs."""
+
+  from cache_dit.caching.block_adapters.auto_block_adapters import _synthesize_probe_inputs
+
+  class _SpatialTransformer(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.config = type("Config", (), {
+        "patch_size": 2,
+        "in_channels": 4,
+        "joint_attention_dim": 16,
+      })()
+      self.proj = torch.nn.Linear(4, 4)
+
+    def forward(self, hidden_states, timestep, encoder_hidden_states, return_dict=False):
+      if hidden_states.shape[2] != 4:
+        raise ValueError(hidden_states.shape)
+      return self.proj(hidden_states)
+
+  class _TokenTransformer(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.config = type("Config", (), {
+        "patch_size": 2,
+        "in_channels": 4,
+        "joint_attention_dim": 16,
+      })()
+      self.proj = torch.nn.Linear(4, 4)
+
+    def forward(self, hidden_states, timestep, encoder_hidden_states, return_dict=False):
+      return self.proj(hidden_states)
+
+  spatial = _synthesize_probe_inputs(_SpatialTransformer())
+  tokens = _synthesize_probe_inputs(_TokenTransformer())
+
+  assert spatial["hidden_states"].shape == (1, 4, 8, 8)
+  assert tokens["hidden_states"].shape == (1, 8, 4)
+
+
+def test_tiny_wan_probe_now_detects_video_stack():
+  """Eager probing must find Wan's `blocks` stack and infer Pattern_2."""
+
+  adapter = AutoBlockAdapter(transformer=_make_tiny_wan(), probe_now=True)
+
+  assert adapter.blocks_name == ["blocks"]
+  assert adapter.forward_pattern == [ForwardPattern.Pattern_2]
+  assert len(adapter.blocks[0]) == 2
+
+
+def test_tiny_wan_transformer_only_constructs_and_probes():
+  """Transformer-only construction probes eagerly and reaches the same stack."""
+
+  adapter = AutoBlockAdapter(transformer=_make_tiny_wan())
+
+  assert adapter.blocks_name == ["blocks"]
+  assert adapter.forward_pattern == [ForwardPattern.Pattern_2]
+
+
+def test_invalid_patch_size_reports_value_error():
+  """A malformed patch_size fails with a readable ValueError instead of a raw TypeError."""
+
+  class _Block(torch.nn.Module):
+
+    def forward(self, hidden_states):
+      return hidden_states * 0.5
+
+  class _BadPatchTransformer(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.config = type("Config", (), {"patch_size": (1, 2, 3, 4), "in_channels": 4})()
+      self.blocks = torch.nn.ModuleList([_Block(), _Block()])
+
+    def forward(self, hidden_states):
+      for block in self.blocks:
+        hidden_states = block(hidden_states)
+      return hidden_states
+
+  with pytest.raises(ValueError, match="patch_size"):
+    AutoBlockAdapter(transformer=_BadPatchTransformer(), probe_now=True)
+
+
+def test_tiny_wan_mc0_is_bit_exact_and_cache_hits():
+  """Wan v2 must reproduce stock bit for bit at `mc=0` and hit with cache enabled."""
+
+  import copy
+  import cache_dit
+
+  wan = _make_tiny_wan()
+  stock = copy.deepcopy(wan)
+  inputs = _tiny_wan_inputs()
+  with torch.no_grad():
+    expected = stock(**inputs)
+
+  adapter = AutoBlockAdapter(transformer=wan, probe_now=True)
+  config = cache_dit.DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_cached_steps=0,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+    num_inference_steps=4,
+    enable_separate_cfg=False,
+  )
+  cache_dit.enable_cache(adapter, cache_config=config)
+  try:
+    with torch.no_grad():
+      actual = wan(**inputs)
+    assert isinstance(actual, tuple) and len(actual) == 1
+    assert torch.equal(actual[0], expected[0])
+    stats = [c.stats() for c in wan._cache_dit_v2_installer.coordinators]
+    assert stats
+    for item in stats:
+      assert item["cached_steps"] == 0
+      assert item["compute_blocks"] == item["dispatch_blocks"]
+  finally:
+    cache_dit.disable_cache(adapter)
+
+  wan = _make_tiny_wan()
+  adapter = AutoBlockAdapter(transformer=wan, probe_now=True)
+  config.max_cached_steps = -1
+  cache_dit.enable_cache(adapter, cache_config=config)
+  try:
+    with torch.no_grad():
+      for _ in range(4):
+        wan(**inputs)
+    stats = [c.stats() for c in wan._cache_dit_v2_installer.coordinators]
+    assert stats
+    for item in stats:
+      assert item["cached_steps"] > 0, item
+      assert item["compute_blocks"] < item["dispatch_blocks"], item
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
 def test_block_adapter_auto_no_longer_requires_a_forward_pattern():
   """`BlockAdapter(auto=True)` infers the pattern instead of asserting it.
 
