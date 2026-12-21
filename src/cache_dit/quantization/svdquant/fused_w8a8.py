@@ -1327,6 +1327,8 @@ def fused_w8a8_qwen_block_forward(
 
 def clear_fused_mlp_patches(module: nn.Module) -> None:
   """Restore SVDQ-FP8 fused-MLP forwards and release merged buffers and hooks."""
+  if not isinstance(module, nn.Module):
+    return
   for submodule in module.modules():
     if getattr(submodule, "_svdq_fused_w8a8_patch", False):
       if hasattr(submodule, "_svdq_fused_mlp_block_original_forward"):

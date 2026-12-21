@@ -157,9 +157,10 @@ def remove_quantization_stats(module: torch.nn.Module) -> torch.nn.Module:
   if hasattr(module, "_quantize_config"):
     components_to_quantize = copy.deepcopy(module._quantize_config.components_to_quantize, )
 
-  from .svdquant.fused_w8a8 import clear_fused_mlp_patches
+  if isinstance(module, torch.nn.Module):
+    from .svdquant.fused_w8a8 import clear_fused_mlp_patches
 
-  clear_fused_mlp_patches(module)
+    clear_fused_mlp_patches(module)
 
   def _remove_quantization_stats(module: torch.nn.Module) -> None:
     if hasattr(module, "_svdq_cleanup_pending_quantization"):
