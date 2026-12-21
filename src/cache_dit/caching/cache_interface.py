@@ -131,6 +131,25 @@ def _validate_tp_quantize_configs(
       )
 
 
+def _cfg_owned_transformers(pipe_or_adapter) -> list:
+  """Transformers whose forward is owned by a CFG-parallel pipeline.
+
+  A bare-transformer `BlockAdapter` wraps a `FakeDiffusionPipeline`, so
+  `resolve_pipe` cannot reach the real CFG owner through it; the ownership
+  marker on the transformer is the only reliable signal.
+
+  :param pipe_or_adapter: Pipeline, adapter or transformer to inspect.
+  :returns: Candidate transformers carrying the CFG ownership marker.
+  """
+  if isinstance(pipe_or_adapter, BlockAdapter):
+    if pipe_or_adapter.transformer is None:
+      return []
+    candidates = BlockAdapter.flatten([pipe_or_adapter.transformer])
+  else:
+    candidates = [pipe_or_adapter]
+  return [t for t in candidates if hasattr(t, "_cfg_parallel_only")]
+
+
 def enable_cache(
   pipe_or_adapter: Union[
     DiffusionPipeline,
@@ -482,7 +501,7 @@ def _enable_cache_impl(
   active_cfg = getattr(existing_pipe, "_cache_dit_cfg_parallel_handle", None)
   if active_cfg is not None and parallelism_config is not None:
     raise ValueError("CFG parallelism is already enabled; disable it before re-enabling.")
-  if active_cfg is None and hasattr(pipe_or_adapter, "_cfg_parallel_only"):
+  if active_cfg is None and _cfg_owned_transformers(pipe_or_adapter):
     raise ValueError("Enable caching on the CFG-parallel pipeline, not its transformer.")
   if parallelism_config is not None:
     candidates = ([pipe_or_adapter] if isinstance(pipe_or_adapter, torch.nn.Module) else
@@ -1003,7 +1022,8 @@ def disable_cache(
 
   cls_name = pipe_or_adapter.__class__.__name__
   pipe = resolve_pipe(pipe_or_adapter)
-  if pipe is None and hasattr(pipe_or_adapter, "_cfg_parallel_only"):
+  if getattr(pipe, "_cache_dit_cfg_parallel_handle",
+             None) is None and _cfg_owned_transformers(pipe_or_adapter):
     raise ValueError("CFG parallelism owns this transformer's forward; "
                      "call disable_cache(pipe) on the pipeline, not its transformer.")
   if pipe is not None and getattr(pipe, "_cache_dit_cfg_parallel_handle", None) is not None:

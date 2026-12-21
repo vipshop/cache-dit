@@ -331,6 +331,15 @@ def _exercise_real_sd3(device, rank):
     # the handle must survive so the pipeline-level disable below still works.
     with pytest.raises(ValueError, match="not its transformer"):
       cache_dit.disable_cache(pipe.transformer)
+    # A bare-transformer BlockAdapter wraps a FakeDiffusionPipeline, which
+    # must not bypass the same guard on either the enable or disable path.
+    from cache_dit import BlockAdapter
+
+    bare_adapter = BlockAdapter(transformer=pipe.transformer)
+    with pytest.raises(ValueError, match="not its transformer"):
+      cache_dit.disable_cache(bare_adapter)
+    with pytest.raises(ValueError, match="not its transformer"):
+      cache_dit.enable_cache(bare_adapter, cache_config=DBCacheConfig())
     assert hasattr(pipe, "_cache_dit_cfg_parallel_handle")
     cache_dit.disable_cache(pipe)
     assert not hasattr(pipe, "_cache_dit_cfg_parallel_handle")
