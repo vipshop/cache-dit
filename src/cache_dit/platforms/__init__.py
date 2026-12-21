@@ -20,11 +20,8 @@ def resolve_obj_by_qualname(qualname: str) -> BasePlatform:
 def resolve_current_platform_cls_qualname() -> str:
   if torch.cuda.is_available():
     return "cache_dit.platforms.platform.CudaPlatform"
-  if (
-      hasattr(torch.version, "musa")
-      and torch.version.musa is not None
-      and torch.musa.is_available()
-  ):
+  if (hasattr(torch.version, "musa") and torch.version.musa is not None
+      and torch.musa.is_available()):
     try:
       import torchada  # noqa: F401
     except ImportError:

@@ -15,11 +15,8 @@ import torch  # noqa: E402
 
 
 def _is_musa_available() -> bool:
-  return (
-      hasattr(torch.version, "musa")
-      and torch.version.musa is not None
-      and torch.musa.is_available()
-  )
+  return (hasattr(torch.version, "musa") and torch.version.musa is not None
+          and torch.musa.is_available())
 
 
 @pytest.mark.skipif(not _is_musa_available(), reason="requires available MUSA hardware")
