@@ -69,17 +69,20 @@ def _minimax_h3_quantize_exclusions(args: argparse.Namespace) -> None:
 
 
 def _minimax_h3_drop_lm_head(pipe) -> None:
-  """Drop the LM head of the Qwen3-VL conditioner.
+  """Replace the LM head of the Qwen3-VL conditioner with a parameterless identity.
 
-  MiniMax-H3 conditions on the residual stream read after the 50th decoder layer, so the
-  `lm_head` projection is never executed; dropping it frees about 1.5 GiB of the 63 GiB
-  conditioner.
+  MiniMax-H3 conditions on the residual stream read after the 50th decoder layer and discards
+  the logits. Diffusers calls the top-level text encoder with `logits_to_keep=1`, which still
+  runs `self.lm_head`, so the projection is replaced instead of set to `None`: the forward stays
+  callable while an untied projection (about 1.5 GiB of the 63 GiB conditioner) is freed; tied
+  embeddings share their storage and save nothing.
 
   :param pipe: MiniMax-H3 modular pipeline.
   """
   text_encoder = getattr(pipe, "text_encoder", None)
-  if text_encoder is not None and getattr(text_encoder, "lm_head", None) is not None:
-    text_encoder.lm_head = None
+  lm_head = getattr(text_encoder, "lm_head", None)
+  if isinstance(lm_head, torch.nn.Module) and not isinstance(lm_head, torch.nn.Identity):
+    text_encoder.lm_head = torch.nn.Identity()
 
 
 # The CLI default of the `rdt` key in --cache-config; a value that differs from it is an explicit

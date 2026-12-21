@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from diffusers import DiffusionPipeline
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -31,7 +32,7 @@ import test_cache_v2_stream_functors as stream  # noqa: E402
 
 import cache_dit  # noqa: E402
 from cache_dit import DBCacheConfig  # noqa: E402
-from cache_dit.caching.block_adapters import BlockAdapterRegister  # noqa: E402
+from cache_dit.caching.block_adapters import BlockAdapter, BlockAdapterRegister  # noqa: E402
 from cache_dit.normalization import (  # noqa: E402
   MOTIF_VIDEO_CP_PASS, QWEN_IMAGE21_CACHE_PASS, WAN_ANIMATE_2_CP_PASS, NormalizationGuardError,
   PassRef, get_default_registry, validate_normalization_record, validate_surface_compatibility,
@@ -824,6 +825,38 @@ def test_wan_animate_2_cli_model_forwards_auto_to_post_init_hook(monkeypatch):
   assert seen == [(None, True)]
 
 
+def test_minimax_h3_drop_lm_head_keeps_top_level_forward_callable():
+  from types import SimpleNamespace
+
+  from cache_dit.cli.models.minimax_h3 import _minimax_h3_drop_lm_head
+
+  class _Conditioner(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.embed = torch.nn.Embedding(4, 8)
+      self.lm_head = torch.nn.Linear(8, 16, bias=False)
+
+    def forward(self, input_ids, logits_to_keep=1):
+      hidden = self.embed(input_ids)
+      return self.lm_head(hidden[:, -logits_to_keep:])
+
+  text_encoder = _Conditioner()
+  _minimax_h3_drop_lm_head(SimpleNamespace(text_encoder=text_encoder))
+  assert isinstance(text_encoder.lm_head, torch.nn.Identity)
+  assert list(text_encoder.lm_head.parameters()) == []
+  assert text_encoder(torch.tensor([[1, 2]]), logits_to_keep=1).shape == (1, 1, 8)
+
+  _minimax_h3_drop_lm_head(SimpleNamespace(text_encoder=text_encoder))
+  assert isinstance(text_encoder.lm_head, torch.nn.Identity)
+  _minimax_h3_drop_lm_head(SimpleNamespace(text_encoder=SimpleNamespace(lm_head=None)))
+  _minimax_h3_drop_lm_head(SimpleNamespace(text_encoder=None))
+  sentinel = object()
+  non_module = SimpleNamespace(lm_head=sentinel)
+  _minimax_h3_drop_lm_head(SimpleNamespace(text_encoder=non_module))
+  assert non_module.lm_head is sentinel
+
+
 def test_normalized_v2_model_rejects_in_place_v1_reenable():
   transformer, _ = basic._build("flux")
   adapter = BlockAdapterRegister.get_adapter(transformer)
@@ -882,7 +915,6 @@ def test_normalized_v2_auto_eager_probe_applies_a_canonicalizing_recipe():
 
 
 def test_normalized_v2_auto_deferred_probe_applies_canonicalizing_recipes():
-  from diffusers import DiffusionPipeline
 
   class CustomDeferredPipeline(DiffusionPipeline):
 
@@ -961,6 +993,308 @@ def test_normalized_v2_auto_deferred_probe_applies_canonicalizing_recipes():
                                                                for item in stats)
   finally:
     cache_dit.disable_cache(wan_pipe)
+
+
+class _AutoStepPipeline(DiffusionPipeline):
+  """Minimal deferred-auto pipeline: one transformer forward per recorded pass."""
+
+  def __init__(self, transformer):
+    self.transformer = transformer
+
+  def __call__(self, steps, **kwargs):
+    return [self.transformer(**step) for step in steps]
+
+
+class _GlmAutoPipeline(DiffusionPipeline):
+  """Deferred-auto pipeline for GLM-Image that drives the shared KV cache modes."""
+
+  def __init__(self, transformer):
+    self.transformer = transformer
+
+  def __call__(self, steps):
+    from diffusers.models.transformers.transformer_glm_image import GlmImageKVCache
+
+    kv_caches = GlmImageKVCache(len(self.transformer.transformer_blocks))
+    outputs = []
+    for mode in steps:
+      kv_caches.set_mode(mode)
+      outputs.append(self.transformer(**state._glm_inputs(), kv_caches=kv_caches))
+    return outputs
+
+
+class _RefinerAutoPipeline(DiffusionPipeline):
+  """Deferred-auto pipeline for the SANA-WM refiner that drives the KV modes."""
+
+  def __init__(self, transformer):
+    self.transformer = transformer
+
+  def __call__(self, steps):
+    inputs = state._refiner_inputs(self.transformer)
+    kv_cache = state._refiner_cache(self.transformer, inputs)
+    outputs = []
+    for mode in steps:
+      outputs.append(self.transformer(**inputs, kv_cache=kv_cache, kv_cache_mode=mode))
+    return outputs
+
+
+def _auto_config(n_steps, **overrides):
+  config = DBCacheConfig(
+    mode="v2",
+    num_inference_steps=n_steps,
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+    enable_separate_cfg=False,
+  )
+  for name, value in overrides.items():
+    setattr(config, name, value)
+  return config
+
+
+def _auto_basic_case(family, surface, blocks_name):
+  transformer, inputs = basic._build(family)
+  steps = [copy.deepcopy(inputs) for _ in range(4)]
+  return _AutoStepPipeline(transformer), steps, surface, blocks_name, {}, {}
+
+
+def _auto_kv_case(family,
+                  pipeline_cls,
+                  steps_fn,
+                  surface,
+                  blocks_name,
+                  config=None,
+                  auto_kwargs=None):
+  transformer = kv._FAMILIES[family].build()
+  return (pipeline_cls(transformer), steps_fn(), surface, blocks_name, config or {}, auto_kwargs
+          or {})
+
+
+def _auto_stream_case(build,
+                      pipeline_cls,
+                      steps_fn,
+                      surface,
+                      blocks_name,
+                      config=None,
+                      auto_kwargs=None):
+  transformer = build()
+  return (pipeline_cls(transformer), steps_fn(), surface, blocks_name, config or {}, auto_kwargs
+          or {})
+
+
+def _auto_state_case(name):
+  if name == "ernie_image":
+    transformer = state._tiny_ernie_image()
+    return (_AutoStepPipeline(transformer), [state._ernie_inputs() for _ in range(4)],
+            "ernie_image.v2", ["layers"], {}, {})
+  if name == "glm_image":
+    transformer = state._tiny_glm_image()
+    return (_GlmAutoPipeline(transformer), ["write", "read", "read",
+                                            "read"], "glm_image.v2", ["transformer_blocks"], {}, {})
+  if name == "sana_wm_refiner":
+    transformer = state._tiny_refiner()
+    return (_RefinerAutoPipeline(transformer), ["capture_pre_rope", "inject", "inject", "inject"],
+            "sana_wm_refiner.v2", ["transformer_blocks"], {}, {})
+  raise KeyError(name)
+
+
+def _auto_cases():
+  return {
+    "dit.v2":
+    lambda: _auto_basic_case("dit", "dit.v2", ["transformer_blocks"]),
+    "chroma.v2":
+    lambda: _auto_basic_case("chroma", "chroma.v2",
+                             ["transformer_blocks", "single_transformer_blocks"]),
+    "cosmos3.v2":
+    lambda: _auto_basic_case("cosmos", "cosmos3.v2", ["layers"]),
+    "wan_vace.v2":
+    lambda: _auto_kv_case("wan_vace",
+                          kv.WanVACECachePipeline,
+                          lambda: [copy.deepcopy(step) for step in kv._wan_vace_steps() * 2],
+                          "wan_vace.v2", ["blocks"],
+                          config={"enable_separate_cfg": True},
+                          auto_kwargs={"stacks_policy": "longest"}),
+    "ltx2.v2":
+    lambda: _auto_kv_case("ltx2", kv.LTX2CachePipeline, kv._ltx2_steps, "ltx2.v2",
+                          ["transformer_blocks"]),
+    "echo.ltx2.v2":
+    lambda:
+    (kv.EchoCachePipeline(kv._ltx2()), kv._ltx2_steps(), "ltx2.v2", ["transformer_blocks"], {}, {}),
+    "bria_fibo.v2":
+    lambda: _auto_stream_case(stream._build_bria_fibo, stream.BriaFiboCachePipeline, stream.
+                              _bria_fibo_steps, "bria_fibo.v2",
+                              ["transformer_blocks", "single_transformer_blocks"]),
+    "bria_fibo2.v2":
+    lambda: _auto_stream_case(stream._build_bria_fibo2, stream.BriaFibo2CachePipeline, stream.
+                              _bria_fibo2_steps, "bria_fibo2.v2", ["noise_refiner", "layers"]),
+    "zimage_controlnet.v2":
+    lambda: _auto_stream_case(
+      stream._build_zimage, stream.ZImageControlNetCachePipeline, lambda: stream._zimage_steps(
+        controlnet=False), "zimage_controlnet.v2", ["noise_refiner", "context_refiner", "layers"]),
+    "ernie_image.v2":
+    lambda: _auto_state_case("ernie_image"),
+    "glm_image.v2":
+    lambda: _auto_state_case("glm_image"),
+    "sana_wm_refiner.v2":
+    lambda: _auto_state_case("sana_wm_refiner"),
+  }
+
+
+def _spy_patch_functor(monkeypatch):
+  from cache_dit.caching.v1.lowering import PatchFunctor
+
+  applied = []
+  original = PatchFunctor.apply
+
+  def counted(self, transformer, *args, **kwargs):
+    applied.append(type(self).__name__)
+    return original(self, transformer, *args, **kwargs)
+
+  monkeypatch.setattr(PatchFunctor, "apply", counted)
+  return applied
+
+
+def _flat_blocks_name(adapter):
+  names = adapter.blocks_name
+  if names and isinstance(names[0], (list, tuple)):
+    names = names[0]
+  return list(names)
+
+
+@pytest.mark.parametrize("case_name", list(_auto_cases()))
+def test_normalized_v2_auto_deferred_probe_covers_registered_families(case_name, monkeypatch):
+  pipe, steps, surface, blocks_name, config_overrides, auto_kwargs = _auto_cases()[case_name]()
+  applied = _spy_patch_functor(monkeypatch)
+  cache_dit.enable_cache(pipe,
+                         cache_config=_auto_config(len(steps), **config_overrides),
+                         auto=True,
+                         probe_fake=False,
+                         **auto_kwargs)
+  try:
+    with torch.no_grad():
+      outputs = pipe(steps)
+    assert len(outputs) == len(steps)
+    transformer = pipe.transformer
+    adapter = getattr(pipe, "_cache_dit_auto_adapter", None)
+    assert adapter is not None
+    assert applied == []
+    assert adapter.cache_mode == "v2"
+    assert _flat_blocks_name(adapter) == blocks_name
+    assert getattr(transformer, "_cache_dit_normalization", None) is not None
+    assert transformer._cache_dit_normalization.surface_id == surface
+    assert not getattr(transformer, "_is_patched", False)
+    stats = [
+      coordinator.stats() for coordinator in transformer._cache_dit_v2_installer.coordinators
+    ]
+    sizes = [len(stack) for stack in BlockAdapter.flatten(adapter.blocks)]
+    assert len(stats) == len(sizes)
+    for item, size in zip(stats, sizes):
+      assert item["cached_steps"] > 0, f"{case_name}: {item}"
+      if size == 1:
+        assert item["compute_blocks"] == item["dispatch_blocks"], f"{case_name}: {item}"
+      else:
+        assert item["compute_blocks"] < item["dispatch_blocks"], f"{case_name}: {item}"
+  finally:
+    cache_dit.disable_cache(pipe)
+
+
+def test_auto_v2_wan_vace_default_policy_refuses_the_vace_blocks_accumulation():
+  transformer = kv._wan_vace()
+  pipe = kv.WanVACECachePipeline(transformer)
+  steps = kv._wan_vace_steps()
+  with pytest.raises(ValueError, match=r"accumulates per-layer state"):
+    cache_dit.enable_cache(pipe,
+                           cache_config=_auto_config(len(steps), enable_separate_cfg=True),
+                           auto=True,
+                           probe_fake=False)
+    try:
+      with torch.no_grad():
+        pipe(steps)
+    finally:
+      cache_dit.disable_cache(pipe)
+
+
+def test_auto_v2_motif_video_shared_sliced_stack_fails_closed():
+  transformer = stream._build_motif_video()
+  pipe = stream.MotifVideoCachePipeline(transformer)
+  steps = stream._motif_video_steps()
+  with pytest.raises(ValueError, match=r"transforms 'hidden_states' between blocks"):
+    cache_dit.enable_cache(pipe, cache_config=_auto_config(len(steps)), auto=True, probe_fake=False)
+    try:
+      with torch.no_grad():
+        pipe(steps)
+    finally:
+      cache_dit.disable_cache(pipe)
+
+
+def test_auto_v2_qwen_image_controlnet_residual_chain_fails_closed():
+  transformer = kv._qwen_controlnet()
+  pipe = kv.QwenImageControlNetCachePipeline(transformer)
+  steps = kv._qwen_controlnet_steps()
+  with pytest.raises(ValueError, match=r"transforms 'hidden_states' between blocks"):
+    cache_dit.enable_cache(pipe, cache_config=_auto_config(len(steps)), auto=True, probe_fake=False)
+    try:
+      with torch.no_grad():
+        pipe(steps)
+    finally:
+      cache_dit.disable_cache(pipe)
+
+
+def test_auto_v2_sana_wm_stage1_requires_the_explicit_x_contract():
+  from cache_dit.caching.block_adapters.auto_block_adapters import AutoBlockAdapter
+  from cache_dit.caching.v2.contracts import V2Contract
+
+  inputs = state._sana_wm_inputs()
+  with pytest.raises(ValueError, match=r"No repeated block stack found"):
+    AutoBlockAdapter(transformer=state._tiny_sana_wm(),
+                     probe_inputs=inputs,
+                     probe_now=True,
+                     cache_mode="v2",
+                     probe_fake=False)
+  transformer = state._tiny_sana_wm()
+  adapter = AutoBlockAdapter(transformer=transformer,
+                             probe_inputs=inputs,
+                             probe_now=True,
+                             cache_mode="v2",
+                             probe_fake=False,
+                             v2_contract=V2Contract(hidden_name="x", encoder_name=None))
+  assert adapter.blocks_name == ["blocks"]
+  assert getattr(transformer, "_cache_dit_normalization", None) is None
+  cache_dit.enable_cache(adapter, cache_config=_auto_config(3))
+  try:
+    with torch.no_grad():
+      for _ in range(3):
+        transformer(**inputs)
+    stats = [
+      coordinator.stats() for coordinator in transformer._cache_dit_v2_installer.coordinators
+    ]
+    assert len(stats) == 1
+    assert stats[0]["cached_steps"] > 0
+    assert stats[0]["compute_blocks"] < stats[0]["dispatch_blocks"]
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_auto_v2_zimage_controlnet_hinted_passes_force_compute():
+  transformer = stream._build_zimage()
+  pipe = stream.ZImageControlNetCachePipeline(transformer)
+  steps = stream._zimage_steps(controlnet=True)
+  cache_dit.enable_cache(pipe, cache_config=_auto_config(len(steps)), auto=True, probe_fake=False)
+  try:
+    with torch.no_grad():
+      pipe(steps)
+    stats = [
+      coordinator.stats() for coordinator in transformer._cache_dit_v2_installer.coordinators
+    ]
+    assert stats
+    assert all(item["dispatch_blocks"] > 0 for item in stats)
+    assert all(item["forced_compute_passes"] > 0 for item in stats)
+    assert all(item["cached_steps"] == 0 for item in stats)
+    assert all(item["compute_blocks"] == item["dispatch_blocks"] for item in stats)
+  finally:
+    cache_dit.disable_cache(pipe)
 
 
 def test_wan_vace_v1_gradient_checkpointing_recomputes_without_consuming_hints():

@@ -2218,12 +2218,10 @@ def test_optimize_reports_a_missing_deferred_adapter():
 
 
 def test_meta_device_parameters_force_a_real_tensor_probe(monkeypatch):
-  """Layerwise offload parks weights on meta, where fake activations cannot mix.
+  """Meta-device weights cannot mix with fake activations, so the probe uses real tensors.
 
-  The fallback has to be automatic so the default `probe_fake=True` also works under layerwise
-  offload; callers can independently force a real probe through `enable_cache` or `--cache-config`.
-  Without the fallback, the probe fails with `FakeTensorDeviceMismatchError` on MiniMax-H3 with
-  `--offload-config layerwise`.
+  The fallback is automatic so the default `probe_fake=True` also works under meta offload; callers
+  can independently force a real probe through `enable_cache` or `--cache-config`.
   """
   from cache_dit.caching.block_adapters import auto_block_adapters as aba
 
@@ -2244,7 +2242,7 @@ def test_meta_device_parameters_force_a_real_tensor_probe(monkeypatch):
 
 
 def test_offloaded_parameters_on_real_devices_keep_the_fake_probe(monkeypatch):
-  """Weights on CPU or CUDA are fine for a fake probe; only the meta device is not."""
+  """Weights on CPU or CUDA with no offload hooks keep the fake probe."""
   from cache_dit.caching.block_adapters import auto_block_adapters as aba
 
   seen = {}
@@ -2260,6 +2258,93 @@ def test_offloaded_parameters_on_real_devices_keep_the_fake_probe(monkeypatch):
                      probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)))
 
   assert seen["fake"] is True
+
+
+def test_layerwise_offload_handle_forces_a_real_tensor_probe(monkeypatch):
+  """CPU-parked weights behind layerwise hooks also cannot mix with fake activations."""
+  from cache_dit.caching.block_adapters import auto_block_adapters as aba
+  from cache_dit.offload import layerwise_cpu_offload, remove_layerwise_offload
+
+  seen = {}
+
+  def _record(transformer, inputs, block_fqns, fake=True):
+    seen["fake"] = fake
+    raise RuntimeError("probe-stub")
+
+  monkeypatch.setattr(aba, "probe_transformer", _record)
+
+  transformer = _WeightedTransformer()
+  layerwise_cpu_offload(transformer, onload_device="cpu", async_transfer=False)
+  try:
+    with pytest.raises(RuntimeError, match="probe-stub"):
+      AutoBlockAdapter(transformer=transformer,
+                       probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)))
+    assert seen["fake"] is False, "layerwise offload did not force a real-tensor probe"
+  finally:
+    remove_layerwise_offload(transformer)
+
+
+def test_accelerator_offload_hook_forces_a_real_tensor_probe(monkeypatch):
+  from accelerate.hooks import AlignDevicesHook
+
+  from cache_dit.caching.block_adapters import auto_block_adapters as aba
+
+  seen = {}
+
+  def _record(transformer, inputs, block_fqns, fake=True):
+    seen["fake"] = fake
+    raise RuntimeError("probe-stub")
+
+  monkeypatch.setattr(aba, "probe_transformer", _record)
+
+  transformer = _WeightedTransformer()
+  transformer.transformer_blocks[0]._hf_hook = AlignDevicesHook(execution_device="cpu",
+                                                                offload=True)
+  with pytest.raises(RuntimeError, match="probe-stub"):
+    AutoBlockAdapter(transformer=transformer, probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)))
+
+  assert seen["fake"] is False, "accelerator offload hooks did not force a real-tensor probe"
+
+
+def test_accelerator_placement_hook_keeps_the_fake_probe(monkeypatch):
+  from accelerate.hooks import AlignDevicesHook
+
+  from cache_dit.caching.block_adapters import auto_block_adapters as aba
+
+  seen = {}
+
+  def _record(transformer, inputs, block_fqns, fake=True):
+    seen["fake"] = fake
+    raise RuntimeError("probe-stub")
+
+  monkeypatch.setattr(aba, "probe_transformer", _record)
+
+  transformer = _WeightedTransformer()
+  transformer.transformer_blocks[0]._hf_hook = AlignDevicesHook(execution_device="cpu",
+                                                                offload=False)
+  with pytest.raises(RuntimeError, match="probe-stub"):
+    AutoBlockAdapter(transformer=transformer, probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)))
+
+  assert seen["fake"] is True, "a placement-only hook must not force a real-tensor probe"
+
+
+def test_adaln_plan_cache_forces_a_real_tensor_probe(monkeypatch):
+  from cache_dit.caching.block_adapters import auto_block_adapters as aba
+
+  seen = {}
+
+  def _record(transformer, inputs, block_fqns, fake=True):
+    seen["fake"] = fake
+    raise RuntimeError("probe-stub")
+
+  monkeypatch.setattr(aba, "probe_transformer", _record)
+
+  transformer = _WeightedTransformer()
+  transformer.transformer_blocks[0]._adaln_plan_ctx = object()
+  with pytest.raises(RuntimeError, match="probe-stub"):
+    AutoBlockAdapter(transformer=transformer, probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)))
+
+  assert seen["fake"] is False, "AdaLN plan caching did not force a real-tensor probe"
 
 
 def test_two_threads_share_a_single_probe():

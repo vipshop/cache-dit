@@ -3309,10 +3309,12 @@ class AutoBlockAdapter(BlockAdapter):
   def _probe_fake_for(self, transformer: torch.nn.Module, probe_inputs: Dict[str, Any]) -> bool:
     """Decide whether the probe can run under FakeTensorMode.
 
-    An offloaded transformer keeps its weights on the meta device, and fake activations on the real
-    execution device then fail with `FakeTensorDeviceMismatchError`. A real-tensor probe is the only
-    option there: the offload hooks stream each block's weights in as it executes. This is automatic
-    so leaving `probe_fake` at its default still works under layerwise offload.
+    An offloaded transformer keeps its weights on the meta device, parks them behind layerwise or
+    accelerator offload hooks, or installs AdaLN plan caching; fake activations on the real
+    execution device cannot mix with those transfers or CPU-side plans. A real-tensor probe is the
+    only option there: the offload hooks stream each block's weights in as it executes. This is
+    automatic so leaving `probe_fake` at its default still works under layerwise offload, diffusers
+    CPU offload and AdaLN plan caching.
 
     :param transformer: Transformer about to be probed.
     :param probe_inputs: Inputs the probe will run with.
@@ -3330,13 +3332,31 @@ class AutoBlockAdapter(BlockAdapter):
     meta_params = [
       name for name, param in transformer.named_parameters() if param.device.type == "meta"
     ]
-    if not meta_params:
-      return True
-    logger.warning(
-      f"{transformer.__class__.__name__} has {len(meta_params)} parameter(s) on the "
-      "meta device (layerwise offload), so the probe runs with real tensors instead of "
-      "fake ones: fake activations cannot mix with meta weights.")
-    return False
+    if meta_params:
+      logger.warning(
+        f"{transformer.__class__.__name__} has {len(meta_params)} parameter(s) on the "
+        "meta device (layerwise offload), so the probe runs with real tensors instead of "
+        "fake ones: fake activations cannot mix with meta weights.")
+      return False
+    from ...offload.layerwise import _find_offload_related_hf_hook, get_layerwise_offload_handles
+
+    for module in transformer.modules():
+      if get_layerwise_offload_handles(module):
+        logger.info(
+          f"{transformer.__class__.__name__} is under cache-dit layerwise offload, so the auto "
+          "probe runs with real tensors instead of FakeTensorMode.")
+        return False
+      if getattr(module, "_adaln_plan_ctx", None) is not None:
+        logger.info(
+          f"{transformer.__class__.__name__} has AdaLN plan caching installed, so the auto probe "
+          "runs with real tensors instead of FakeTensorMode.")
+        return False
+    if _find_offload_related_hf_hook(transformer) is not None:
+      logger.info(
+        f"{transformer.__class__.__name__} carries accelerator offload hooks, so the auto probe "
+        "runs with real tensors instead of FakeTensorMode.")
+      return False
+    return True
 
   def _resolve_probe_inputs(
     self,

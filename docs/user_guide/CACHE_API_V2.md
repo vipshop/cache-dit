@@ -317,7 +317,7 @@ The coverage is verified by CPU tests that instantiate tiny real diffusers class
 - `tests/api/test_cache_v2_kv_functors.py`: QwenImage ControlNet/2.1, WanVACE/WanAnimate2, LTX2/Echo.
 - `tests/api/test_cache_v2_stream_functors.py`: BriaFibo/BriaFibo2, MotifVideo, ZImage-ControlNet.
 - `tests/api/test_cache_v2_state_functors.py`: GLM-Image, Ernie-Image, SANA-WM stage 1/refiner.
-- `tests/api/test_cache_v2_normalized_passes.py`: lifecycle, explicit parallel axes, scheduling-field precedence/conflict guards, legacy-pass-to-surface binding, explicit-contract attachment behavior, `mc=0`/hit checks for the basic/stream/state harness families, and `auto=True` deferred/eager surface preservation (including HiDream and WanAnimate2 canonicalizing surfaces). The remaining families' hit/KV behavior is covered by the kv/state suites above.
+- `tests/api/test_cache_v2_normalized_passes.py`: lifecycle, explicit parallel axes, scheduling-field precedence/conflict guards, legacy-pass-to-surface binding, explicit-contract attachment behavior, `mc=0`/hit checks for the basic/stream/state harness families, and `auto=True` deferred/eager surface preservation (including HiDream and WanAnimate2 canonicalizing surfaces). It also covers deferred auto probes for the registered families without a prior auto baseline (DiT, Chroma, Cosmos3, WanVACE, LTX2/Echo, BriaFibo/BriaFibo2, ZImage-ControlNet, Ernie-Image, GLM-Image, SANA-WM Refiner), plus fail-closed guards for WanVACE's default policy, MotifVideo, QwenImage-ControlNet and the explicit SANA-WM stage 1 contract. The remaining families' hit/KV behavior is covered by the kv/state suites above.
 - `tests/api/test_cache_v2_models.py`: the hot set (FLUX.1/2/3, MiniMax-H3(-Image), Qwen-Image 2.1, Wan2.2) plus the Wave 1 default-contract set (SD3, PixArt, Sana, Lumina, CogVideoX, Mochi, AuraFlow, HunyuanDiT, CogView3Plus/4, EasyAnimate, Allegro, OmniGen), with hit assertions, `mc=0` bit-exactness on the registered-adapter path and `auto=True` smoke arms. HunyuanDiT's auto probe is refused by design (the stock loop accumulates `skips` per layer and reads them afterwards), so that family uses the registered adapter.
 - `tests/api/test_seacache_v2.py`: SeaCache probe × v2 (`mc=0` bit-exactness, SEA-gated hits and rejection above the threshold, AB step index, lifecycle/re-enable, transformer-only schedule inference, forced-pass anchor clearing, disabled-path guard, dual-stack anchor isolation).
 
@@ -331,14 +331,14 @@ The v2 regression matrix is exercised by the files above. It checks `mc=0` bit-e
 - **Parallelism**: v2 wraps the block callable a planner leaves in place, so CP, TP and their combination run on top of the per-block dispatch; the contract carries no parallel refusal. A planner that rewrites the block forward does not change the block's I/O contract (parameter names, output slots) which is what v2's dispatch reads, and the hit decision is already all-reduced across ranks (`CachedContextManager.similarity`). A normalized surface still declares which axes it accepts (`allowed_parallel_axes`) and which pass each axis requires (`required_passes_by_axis`); all 18 registered v2 surfaces declare them explicitly, with unsupported axes fail-closed (for example HiDream/Cosmos3/SANA-WM Refiner allow none, HunyuanDiT/GLM-Image allow only `tp`, and Qwen-Image 2.1/BriaFibo/WanAnimate2/MotifVideo/Ernie-Image allow `cp_ulysses` + `tp` without ring). For Qwen-Image 2.1 the stock surface selects the `qwen_image21.cp` normalized surface automatically when parallelism is requested, so `--parallel-config 'ulysses=2' --cache-config 'DBCache,mode=v2'` resolves it without a process-level switch. Verified on real hardware at default size: Qwen-Image 2.1 CP2 4.14 s / CP2+compile 3.66 s / TP2 4.73 s / TP2+compile 4.27 s / CP2+TP2 3.02 s / CP2+TP2+compile 2.73 s (all with `Cache V2 Stats` 6400 / 2370 / 200 / 130 / 10, identical to single card; its normalized surface allows `cp_ulysses` and `tp` but no ring); FLUX.1-dev CP2+compile 5.27 s / CP4 (Ulysses4) 3.54 s / CP4+compile 3.18 s / TP2 5.85 s / TP2+compile 5.16 s / Ring2 5.46 s / Ring2+compile 4.99 s / Ring4 4.31 s / Ring4+compile 4.07 s / USP (Ulysses2 + Ring2) 3.56 s / USP+compile 3.36 s (all with `Cache V2 Stats` 7980 / 4620 / 140 / 60 / 0, identical across ranks). The FLUX Ring/USP arms use the default native attention backend; cache-dit's Sol-Attn backend remains pure-Ulysses only. An axis cache-dit cannot identify is rejected when the surface allows no parallel axes and reported once as a warning (validating only identifiable axes) when the surface allows at least one; other models' CP4/ring/USP combinations and ring on normalized surfaces remain unverified.
 - **Fused Qwen-Image 2.1**: cache-dit's fused `_QwenImage21Pipeline` / fused transformer explicitly rejects `mode="v2"`; use the stock `QwenImage21Pipeline` with v2 or use v1.
 - **Model semantics**: do not rely on automatic generic probing to invent KV, control or auxiliary semantics. Registered adapters carry the required `V2Contract`; complex custom models should provide an explicit contract. `AutoBlockAdapter` adopts a registered contract only when its stream names match what the probe observed, and refuses a contract that contradicts it; an explicit contract keeps its own fields/recipe, merges a compatible registered normalized surface, fails closed when a required surface conflicts, and is stream-checked the same way; a hidden-only probe pattern (`Forward_H_only`) never reads `encoder_name`, so the default contract's encoder name is not treated as a conflict for Qwen-Image 2.1's hidden-only blocks; see [Unified Cache APIs](./CACHE_API.md#autoblockadapter-under-cache-v2).
-- **Quantization and offload**: TorchAO `float8_per_row` × v2 is verified on FLUX.1-dev and Qwen-Image 2.1 at default size; generic `layerwise` offload × v2 is verified on FLUX.1-dev only (see the table below). SVDQuant, cache-dit native FP8/FP4, MXFP4, `cpu_offload`, `sequential_cpu_offload` and the AdaLN modes are not verified with v2. `enable_cache` must run before quantization and before offload.
+- **Quantization and offload**: v2 is verified on real hardware at default size across TorchAO `float8_per_row`, cache-dit native FP8 / NVFP4 (with and without fused MLP), FP6 W6A6 and MXFP4 on FLUX.1-dev and Qwen-Image 2.1, SVDQuant W4A4 on FLUX.1-dev only (Qwen-Image 2.1 SVDQuant remains unverified), and across `layerwise`, `cpu_offload`, `sequential_cpu_offload` and the MiniMax-H3-Image `adaln_online` / `adaln_host` modes (see the 2026-12-21 tables below). SVDQuant remains run-to-run nondeterministic (floor ~22.5 dB on FLUX), so `mc=0` is judged by `compute == dispatch` plus the run-to-run floor rather than a single-run sha256. `enable_cache` must run before quantization and before offload; auto probes automatically switch to real tensors when offload hooks or AdaLN plan caching are attached.
 - **Zero-hit passes are intentional**: ControlNet-sample passes, KV `extract`/`write` passes, control-hint passes that cannot be proven cache-stable and auxiliary/geometry passes may always report zero cached steps because the contract gate forces full computation. HiDream, BriaFibo and WanVACE now canonicalize their loop-side work on registered v2 surfaces, so their ordinary passes cache normally (`cached_steps > 0`, `forced_compute_passes == 0`).
 - **V1 rewrite irreversibility**: a v1 lowering pass rewrites the model in place and `disable_cache` cannot undo it; recreate the model if you need the unpatched surface back. A transformer rewritten by a v1 lowering pass outside a parallel plan is rejected by v2. A parallel planner rewrite is accepted only for adapters that explicitly declare that rewrite v2-safe (Wan-Animate-2); adapters that require a normalized surface fail closed otherwise, so recreate the model before enabling v2.
 - **Floating point**: cached hit reconstruction can differ from full computation by a few ulps due to reassociation; `mc=0` and forced full-compute passes are exact against stock execution.
 
 For general cache APIs and AutoBlockAdapter usage, see [Unified Cache APIs](./CACHE_API.md). For the base residual-caching algorithm, see [DBCache Design](./DBCACHE_DESIGN.md).
 
-## Verified combinations (2026-12-16)
+## Verified combinations (2026-12-16 / 2026-12-21)
 
 Measured at default size with `seed=0`, `--warmup 2 --repeat 3 --cache-summary`, default inductor,
 using `--launcher local`.
@@ -428,3 +428,170 @@ is no longer required.)
   for this seed (Ulysses attention redistributes data without changing per-head arithmetic).
 - Visual inspection of the auto+`float8_per_row`+CP2+compile images shows no phantom objects or
   structural damage.
+
+### Quantization and offload × v2 (2026-12-21)
+
+Measured on `dev` with `--launcher local --warmup 1 --repeat 1 --cache-summary`, default sizes and
+seeds, on GPUs 4-7 (RTX PRO 5000 72GB). These are independent runs from the 2026-12-16 table
+(`--warmup 2 --repeat 3`), so per-arm seconds can differ by roughly 10%. FLUX arms use
+`rdt=0.12,ws=1,fn=1,bn=1`; Qwen-Image 2.1 arms use `rdt=0.24,ws=2,fn=1,bn=1` and pass
+`probe_fake=false` on the auto (`c3`/`c6`) arms. `c0` is the no-cache quantized baseline; `c1` is
+explicit `mode=v2`; `c2` adds `--compile-config transformer`; `c3` is `auto=true`; `c5`/`c6` are
+`mc=0` with `rdt=1e9` (explicit / auto). `Stats` is `dispatch/compute/decisions/cached/forced`
+summed over the warmup and repeat runs; two entries are the two FLUX stacks. PSNR / SSIM compare
+each arm against its own `c0` (skimage, uint8 BGR); `sha` marks PNG sha256 equality with that
+baseline.
+
+#### FLUX.1-dev 1024²×28, seed 0
+
+| Quantization | `c0` (s / GB) | `c1` eager (s; stats; PSNR / SSIM) | `c2` compile (s; stats; PSNR / SSIM) | `c3` auto (s; stats; PSNR / SSIM) | `mc=0` `c5` / `c6` (s; sha) |
+|---|---:|---|---|---|---|
+| TorchAO `float8_per_row` | 13.70 / 22.89 | 7.22; 3192/1652/56/28/0; 21.82 / 0.92198 | — | 8.07; 1064/588/56/28/0 + 2128/1264/56/24/0; 20.74 / 0.90614 | 13.70 / 13.67; ✓ / ✓ |
+| native FP8 | 9.21 / 22.88 | 4.56; 3192/1542/56/30/0; 21.714 / 0.90189 | 3.80; 3192/1652/56/28/0; 21.608 / 0.90688 | 4.75; 1064/554/56/30/0 + 2128/1048/56/30/0; 21.101 / 0.89098 | 9.22 / 9.23; ✓ / ✓ |
+| native FP8 + `fp8_fused_mlp` | 8.97 / 22.88 | 4.44; 3192/1542/56/30/0; 21.297 / 0.89608 | — | 4.61; 1064/554/56/30/0 + 2128/1048/56/30/0; 21.133 / 0.89616 | 8.95 / 8.97; ✓ / ✓ |
+| native NVFP4 | 7.48 / 18.05 | 4.22; 3192/1762/56/26/0; 21.905 / 0.90032 | — | 6.47; 1064/622/56/26/0 + 2128/2128/56/0/0; 21.03 / 0.89099 | 7.52 / 7.55; ✓ / ✓ |
+| native NVFP4 + `fp4_fused_mlp` | 7.33 / 18.05 | 4.13; 3192/1762/56/26/0; 24.633 / 0.93088 | — | 6.31; 1064/622/56/26/0 + 2128/2128/56/0/0; 22.569 / 0.90482 | 7.33 / 7.34; ✓ / ✓ |
+| FP6 W6A6 | 9.16 / 20.56 | 4.83; 3192/1652/56/28/0; 22.471 / 0.89901 | — | 5.39; 1064/588/56/28/0 + 2128/1264/56/24/0; 22.545 / 0.90179 | 9.16 / 9.19; ✓ / ✓ |
+| MXFP4 `mxfp4_weight_only` (all compiled) | 15.35 / 17.75 | 8.03; 3192/1652/56/28/0; 24.024 / 0.9179 | — | 8.66; 1064/588/56/28/0 + 2128/1192/56/26/0; 24.25 / 0.93018 | 15.36 / 15.37; ✓ / ✓ |
+| SVDQuant `svdq_nvfp4_r32_dq` | 7.75 / 18.34 | 4.39; 3192/1762/56/26/0; 25.856 / 0.93578 | — | 6.66; 1064/622/56/26/0 + 2128/2128/56/0/0; 23.01 / 0.89996 | 7.77; 22.046 / 0.899 vs `c0` (within floor) |
+
+- Every deterministic quantization tier (`c5` and `c6`) reproduces its own `c0` PNG bit for bit.
+  `flux.native_nvfp4.c3` and `flux.svdq.c3` leave the 38-block single stack uncached (the auto
+  dispatcher reports `cached_steps=0` there) because its residual diff at `rdt=0.12` stays above
+  the threshold (minimum 0.15 for NVFP4); the double stack still hits and `c6` is bit-exact.
+- SVDQuant W4A4 is run-to-run nondeterministic: two no-cache runs (`c0` vs `c0b`) differ by
+  22.478 dB / 0.89951 SSIM (floor). `c1` (25.856 dB) clears the floor; `c3` / `c5` sit near it, so
+  `mc=0` correctness for SVDQuant is asserted by `compute == dispatch` plus the floor rather than a
+  single-run sha256.
+- FLUX MXFP4 needs compile for its quality, so its arms are `c0c`/`c1c`/`c3c`/`c5c`/`c6c`; the
+  `mc=0` runs are bit-exact against `c0c`.
+
+#### Qwen-Image 2.1 Turbo 1024²×8, seed 0, `true_cfg_scale=1.0`
+
+All `c1`/`c2`/`c3` arms report stats `512/332/16/6/4`; all `c5`/`c6` arms report `512/512/16/0/4`.
+Auto arms use `rdt=0.24,ws=2,probe_fake=false`. Every tier's `c5`/`c6` PNG sha256 equals its own
+`c0`.
+
+| Quantization | `c0` (s / GB) | `c1` eager (s; PSNR / SSIM) | `c2` compile (s; PSNR / SSIM) | `c3` auto (s; PSNR / SSIM) | `mc=0` `c5` / `c6` (s; sha) |
+|---|---:|---|---|---|---|
+| TorchAO `float8_per_row` | 3.20 / 30.31 | 2.20; 27.326 / 0.89813 | — | 2.20; 27.326 / 0.89813 | 3.21 / 3.20; ✓ / ✓ |
+| native FP8 | 2.23 / 30.31 | 1.55; 24.318 / 0.87477 | 3.22; 24.654 / 0.87548 | 1.56; 24.318 / 0.87477 | 2.23 / 2.23; ✓ / ✓ |
+| native FP8 + `fp8_fused_mlp` | 2.16 / 30.31 | 1.51; 24.318 / 0.87477 | — | 1.51; 24.318 / 0.87477 | 2.16 / 2.16; ✓ / ✓ |
+| native NVFP4 | 1.90 / 27.56 | 1.34; 28.724 / 0.91824 | — | 1.34; 28.724 / 0.91824 | 1.90 / 1.90; ✓ / ✓ |
+| native NVFP4 + `fp4_fused_mlp` | 1.86 / 27.56 | 1.32; 28.724 / 0.91824 | — | 1.32; 28.724 / 0.91824 | 1.87 / 1.86; ✓ / ✓ |
+| FP6 W6A6 | 2.31 / 28.92 | 1.61; 24.65 / 0.86114 | — | 1.60; 24.65 / 0.86114 | 2.31 / 2.31; ✓ / ✓ |
+| MXFP4 `mxfp4_weight_only` | 6.89 / 27.30 | 4.60; 26.653 / 0.89266 | — | 4.61; 26.653 / 0.89266 | 6.89 / 6.88; ✓ / ✓ |
+
+#### Offload and AdaLN modes
+
+| Model / mode | Baseline `c0` (s / GB) | v2 arms (s; stats; PSNR / SSIM) | `mc=0` / notes |
+|---|---:|---|---|
+| FLUX.1-dev `layerwise` | 18.19 / 22.49 | `c1` 10.74; 3192/1652/56/28/0; 21.893 / 0.91486; `c1_compile` 10.05; same stats; 21.844 / 0.91249; `c3_auto` 11.40; 1064/588/56/28/0 + 2128/1192/56/26/0; 21.798 / 0.91429 | `c5` 18.21 sha ✓; auto probe uses real tensors automatically |
+| FLUX.1-dev `layerwise,async_transfer=false` | — | `c1` 15.59 / 2.68; 3192/1652/56/28/0 | peak 2.68 GB; no baseline run, PSNR not listed |
+| FLUX.1-dev `cpu_offload` | 29.03 / 22.63 | `c1` 21.01 / 22.73; 3192/1652/56/28/0; 21.893 / 0.91486; `c3_auto` 21.85 / 31.15; 1064/588/56/28/0 + 2128/1192/56/26/0; 21.798 / 0.91429 | `c5` 29.02 sha ✓; auto peak includes the first-inference real probe |
+| Qwen-Image 2.1 Turbo `layerwise` | 4.14 / 16.47 | `c1` 3.15 / 16.47; 512/332/16/6/4; 24.038 / 0.86606; `c3_auto` 3.13 / 16.47; same stats and PSNR / SSIM | `c5` 5.43 sha ✓ |
+| Qwen-Image 2.1 Turbo `cpu_offload` | 15.53 / 16.41 | `c1` 14.92 / 16.41; 512/332/16/6/4; 24.038 / 0.86606; `c3_auto` 13.91 / 29.65; same stats and PSNR / SSIM | no `mc=0` run; auto peak includes the real probe |
+| Qwen-Image 2.1 Turbo `sequential_cpu_offload` | 14.15 / 6.58 | `c1` 9.89 / 6.64; 512/332/16/6/4; 24.038 / 0.86606 | no `mc=0` run |
+| MiniMax-H3-Image `adaln_online` (6 steps, 1024²) | 3.75 / 42.61 | `auto` 2.78 / 42.61; 600/312/12/6/0; 16.115 / 0.60724 | `auto_mc0` 3.76; 600/600/12/0/0; sha ✓ |
+| MiniMax-H3-Image `adaln_host` (6 steps, 1024²) | 6.74 / 42.40 | `auto` 4.33 / 42.40; 600/312/12/6/0; 16.115 / 0.60724 | `adaln_host` and `adaln_online` baselines are sha-identical |
+
+- Offload arms used `async_transfer=false` for the single-GPU H3-Image AdaLN runs: the transformer
+  stays resident at ~62 GiB with ~24 GiB of AdaLN projections parked on the host, and the default
+  async text-encoder prefetch arm OOMed on this 72 GB card; synchronous layerwise streaming fits
+  (42.6 GB peak). H3-Image auto runs a real-tensor probe automatically because AdaLN plan caching
+  (`adaln_online`) or layerwise offload handles (`adaln_host`) are installed (runs without
+  `probe_fake=false` are sha-identical); `rdt=1e9` means the threshold never forces compute, and
+  `cached_steps=6` of 12 is capped by the preset's `max_continuous_cached_steps=1`; `mc=0` is
+  bit-exact.
+- Auto probes now force real-tensor probes automatically when layerwise/accelerator offload hooks
+  or AdaLN plan caching are present, so `auto=true` works under `layerwise`, `cpu_offload` and
+  `adaln_online`/`adaln_host` without extra flags. The higher auto peak memory under `cpu_offload`
+  (22.7→31.2 GB on FLUX, 16.4→29.7 GB on Qwen-Image 2.1) is transient: the first-inference probe
+  holds references to every block's outputs for identity-chain analysis; `layerwise` auto peaks are
+  unchanged (22.59 vs 22.54 GB).
+
+### Auto adapter × v2 E2E (2026-12-21)
+
+Measured on `dev` with `--launcher local --warmup 1 --repeat 1 --cache-summary`, default sizes and
+seeds, on GPUs 4-7. All arms use `auto=true` (deferred probe) unless noted; PSNR / SSIM compare
+against the same model's no-cache `stock` arm (skimage, uint8 BGR).
+
+#### Image models
+
+| Model | Arm | Inference (s) | Peak (GB) | Stats | PSNR / SSIM vs stock | Notes |
+|---|---|---:|---:|---|---|---|
+| FLUX.1-dev 1024²×28 | stock | 16.71 | 33.82 | — | baseline | bf16 |
+| | auto | 9.42 | 33.92 | 1064/588/56/28/0 + 2128/1192/56/26/0 | 21.798 / 0.91429 | `rdt=0.12` |
+| | auto + compile | 8.39 | 33.98 | same | 21.659 / 0.91076 | |
+| | auto + CP2 + compile | 4.96 | 33.90 | same | 21.709 / 0.91197 | |
+| | auto + TP2 + compile | 4.87 | 22.93 | same | 21.886 / 0.91646 | |
+| | auto `mc=0` | 16.77 | 33.92 | 1064/1064/56/0/0 + 2128/2128/56/0/0 | inf / 1.0 | PNG sha ✓ |
+| FLUX.2-klein-4B 1024²×4 | stock | 1.08 | 17.32 | — | baseline | seed 42 |
+| | auto | 0.60 | 17.37 | 160/52/8/6/0 | 16.518 / 0.70629 | skips the 5-block double stack |
+| | auto + compile | 0.54 | 17.40 | same | 16.535 / 0.70599 | |
+| | auto `min_stack_blocks=0` | 0.52 | 17.42 | 40/22/8/6/0 + 160/52/8/6/0 | 16.961 / 0.71123 | both stacks hit |
+| | registered v2 | 0.51 | 17.42 | 40/22/8/6/0 + 160/52/8/6/0 | 16.961 / 0.71123 | matches auto `min_stack_blocks=0` |
+| | auto `mc=0` | 1.08 | 17.37 | 160/160/8/0/0 | inf / 1.0 | PNG sha ✓ |
+| | auto `rdt=0.12` | 1.08 | 17.37 | 160/160/8/0/0 | inf / 1.0 | zero hits, PNG sha ✓ |
+| FLUX.2-klein-9B 1024²×4 | stock | 2.00 | 34.72 | — | baseline | seed 42 |
+| | auto | 0.83 | 34.86 | 64/28/8/6/0 + 192/60/8/6/0 | 16.227 / 0.65841 | both stacks hit |
+| | auto `mc=0` | 2.00 | 34.86 | 64/64/8/0/0 + 192/192/8/0/0 | inf / 1.0 | PNG sha ✓ |
+| flux-3-image-klein 1024²×16 | stock | 4.88 | 21.20 | — | baseline | seed 42 |
+| | auto | 2.34 | 21.25 | 896/320/32/24/0 | 17.031 / 0.50953 | `ws=4,fn=4,bn=0,rdt=1e9` |
+| | auto `stacks_policy=longest` | 2.34 | 21.25 | 896/320/32/24/0 | 17.031 / 0.50953 | identical to default |
+| | auto `mc=0` | 4.87 | 21.25 | 896/896/32/0/0 | inf / 1.0 | PNG sha ✓ |
+| Qwen-Image 2.1 Turbo 1024²×8 | stock | 3.58 | 36.81 | — | baseline | `true_cfg_scale=1.0` |
+| | auto | 2.46 | 36.87 | 512/332/16/6/4 | 24.038 / 0.86606 | `probe_fake=false` |
+| | auto + compile | 5.14 | 38.87 | same | 23.952 / 0.86722 | |
+| | auto + CP2 + compile | 1.44 | 37.90 | same | 23.952 / 0.86722 | |
+| | auto + TP2 + compile | 1.66 | 31.37 | same | 23.947 / 0.86659 | |
+| | auto `mc=0` | 3.57 | 36.87 | 512/512/16/0/4 | inf / 1.0 | PNG sha ✓ |
+| | auto + TorchAO FP8 + CP2 + compile | 1.06 | 31.37 | 512/332/16/6/4 | 25.816 / 0.8831 | vs single-GPU FP8 `c0` |
+| | auto + TorchAO FP8 + TP2 + compile | 1.19 | 28.12 | same | 26.358 / 0.89328 | vs single-GPU FP8 `c0` |
+| MiniMax-H3-Image 1024²×6 | `adaln_online` stock | 3.75 | 42.61 | — | baseline | `async_transfer=false` |
+| | `adaln_online` auto | 2.78 | 42.61 | 600/312/12/6/0 | 16.115 / 0.60724 | real probe automatic, `rdt=1e9` stress arm |
+| | `adaln_online` auto `mc=0` | 3.76 | 42.61 | 600/600/12/0/0 | inf / 1.0 | PNG sha ✓ |
+| | `adaln_host` stock | 6.74 | 42.40 | — | baseline | sha-identical to `adaln_online` stock |
+| | `adaln_host` auto | 4.33 | 42.40 | 600/312/12/6/0 | 16.115 / 0.60724 | real probe automatic, `rdt=1e9` stress arm |
+
+#### Video models
+
+| Model | Arm | Inference (s) | Peak (GB) | Stats | PSNR / SSIM vs stock | Notes |
+|---|---|---:|---:|---|---|---|
+| Wan2.2-T2V-A14B 480×832×49 | stock | 251.26 | 42.42 | — | baseline | TP2, seed 42 |
+| | auto | 98.12 | 47.77 | 1600/820/40/20/0 + 3200/1016/80/56/0 | 17.679 / 0.5416 | `rdt=1e9`, two denoisers |
+| | registered v2 | 97.95 | 43.98 | same | 17.679 / 0.5416 | mp4 sha identical to auto |
+| | auto + compile | 79.67 | 47.77 | same | 17.118 / 0.52332 | compile drift vs auto 20.095 dB / 0.70774 |
+| | auto `mc=0` | 251.34 | 47.77 | 1600/1600/40/0/0 + 3200/3200/80/0/0 | inf / 1.0 | mp4 sha ✓ vs stock |
+| MiniMax-H3 448×768×124 | stock | 83.44 | 60.85 | — | baseline | 4 cards (`ulysses=2,tp=2,UAA,text=true,vae=true,local_weight_shards=true`), seed 42 |
+| | auto | 53.04 | 63.25 | 2500/1540/50/20/0 | 25.432 / 0.83145 | `rdt=0.12,ws=8,fn=1,bn=1,mcc=1` |
+| | registered v2 | 53.02 | 60.98 | same | 25.432 / 0.83145 | mp4 sha identical to auto |
+| | auto `mc=0` | 83.34 | 63.25 | 2500/2500/50/0/0 | inf / 1.0 | mp4 sha ✓ vs stock |
+
+- Deferred and eager auto probes are pixel-identical on FLUX.1-dev and FLUX.2-klein-4B (PSNR inf,
+  identical stats), confirming that the deferred probe resolves the same stacks and contract.
+- The 4-step FLUX.2-klein and 6-step MiniMax-H3-Image `rdt=1e9` arms are stress tests (the
+  threshold never forces compute; FLUX.2-klein hits all available steps, while H3-Image's
+  `cached_steps=6` of 12 is capped by the preset's `max_continuous_cached_steps=1`); their `mc=0`
+  twins are bit-exact, and the 4-step FLUX.2-klein `rdt=0.12` arm logs the zero-cache warning
+  (`ran 4 step(s) and hit the cache 0 times ...`) with a bit-exact PNG.
+- FLUX.3's default auto probe skips its 5-block `mode_blocks.image` / `image_cond` /
+  `txt_mode_blocks` stacks via `min_stack_blocks=8` and caches only the 28-block
+  `single_transformer_blocks`; `stacks_policy=longest` is identical. The CLI has no
+  `include_blocks_names` / `exclude_blocks_names` flags, so custom stack selection stays a Python
+  API feature.
+- Wan2.2 has two denoisers (stats listed high-noise then low-noise); its `mc=0` arm uses the
+  `wan2.1_t2v` selector with the same weights to bypass the Wan2.2 CLI preset that overrides
+  explicit `mc`/`ws`, and its mp4 is sha-identical to stock. MiniMax-H3's auto probe skips the
+  2-block `token_refiner` via `min_stack_blocks=8`; auto and registered v2 produce a sha-identical
+  mp4, and `mc=0` matches stock bit for bit. H3 stats cover 50 total steps (1 counted warmup step
+  + 49 measured steps; 50 blocks × 50 = 2500). The deferred H3 and H3-Image probes log a captured
+  `_ProbeCaptured` traceback from the modular pipeline, which is expected and exits 0.
+- Qwen-Image 2.1's deferred auto probe stays on the stock surface on a single GPU and resolves
+  `qwen_image21.cp` when parallelism is requested, so CP2/TP2 compose with `auto=true` and keep the
+  `512/332/16/6/4` rhythm; its `mc=0` arm is bit-exact.
+- CPU deferred-auto baselines now cover the previously missing registered families (DiT, Chroma,
+  Cosmos3, WanVACE, LTX2/Echo, BriaFibo/BriaFibo2, ZImage-ControlNet, Ernie-Image, GLM-Image,
+  SANA-WM Refiner) in `tests/api/test_cache_v2_normalized_passes.py`, with fail-closed guards for
+  WanVACE's default `stacks_policy="all"`, MotifVideo, QwenImage-ControlNet and the explicit
+  SANA-WM stage 1 `V2Contract(hidden_name="x", encoder_name=None)`.
