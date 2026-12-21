@@ -13,7 +13,8 @@ from ._paths import _path
 
 logger = init_logger(__name__)
 
-from .minimax_h3 import _MINIMAX_H3_DEFAULT_THRESHOLD, _minimax_h3_demo_asset, _minimax_h3_quantize_exclusions
+from .minimax_h3 import (_MINIMAX_H3_DEFAULT_THRESHOLD, _minimax_h3_demo_asset,
+                         _minimax_h3_drop_lm_head, _minimax_h3_quantize_exclusions)
 
 # Pika H3 Flex is the post-trained six-step MiniMax-H3: the base repository holds the same two
 # checkpoint partitions (`transformer/` for `t2va` / `fl2va`, `transformer_ref/` for `ref2va`) and
@@ -66,16 +67,14 @@ def _pika_h3_flex_vendored_binding():
 
 
 def _pika_h3_flex_drop_lm_head(pipe) -> None:
-  """Drop the LM head of the Qwen3-VL conditioner.
+  """Replace the LM head of the Qwen3-VL conditioner with a parameterless identity.
 
-  The transformer conditions on the residual stream read after the 50th decoder layer, so the
-  `lm_head` projection of the 66 GiB conditioner is never executed.
+  The vendored encoder calls `text_encoder.model` directly today, but keeping the top-level
+  forward callable makes the hook safe if the encoder moves back to `text_encoder(...)`.
 
   :param pipe: Pika H3 Flex modular pipeline.
   """
-  text_encoder = getattr(pipe, "text_encoder", None)
-  if text_encoder is not None and getattr(text_encoder, "lm_head", None) is not None:
-    text_encoder.lm_head = None
+  _minimax_h3_drop_lm_head(pipe)
 
 
 def _pika_h3_flex_adapter_name(model_path: str, workflow: str) -> str:
