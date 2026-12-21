@@ -64,8 +64,7 @@ def test_fp6_cli_accepts_canonical_and_alias_types() -> None:
       parser.parse_args(["--quantize-params", f"quant_type={quant_type}"]))
     assert args.quantize is True
     assert args.quantize_type == quant_type
-  args = cli_utils.maybe_postprocess_args(
-    parser.parse_args(["--quantize-config", "fp6_w6a6"]))
+  args = cli_utils.maybe_postprocess_args(parser.parse_args(["--quantize-config", "fp6_w6a6"]))
   assert args.quantize is True
   assert args.quantize_type == "fp6_w6a6"
 
@@ -172,8 +171,8 @@ def test_native_fp6_pads_and_depads_nonaligned_linear(quant_type: str, in_featur
 def test_native_fp6_compile_matches_eager(quant_type: str) -> None:
   torch.manual_seed(3)
   holder = _Holder(256, 128).cuda().to(torch.bfloat16)
-  quantize(holder, QuantizeConfig(backend="cache_dit", quant_type=quant_type,
-                                  regional_quantize=False))
+  quantize(holder,
+           QuantizeConfig(backend="cache_dit", quant_type=quant_type, regional_quantize=False))
   x = torch.randn(2, 4, 256, dtype=torch.bfloat16, device="cuda")
   expected = holder(x)
   actual = torch.compile(holder, fullgraph=True)(x)
@@ -221,8 +220,7 @@ def test_native_fp6_rejects_selection_with_no_supported_linears() -> None:
   holder.bad = nn.Linear(64, 64).cuda().float()
   with pytest.raises(ValueError, match="did not quantize any linear"):
     quantize(holder,
-             QuantizeConfig(backend="cache_dit", quant_type="fp6_w6a6",
-                            regional_quantize=False))
+             QuantizeConfig(backend="cache_dit", quant_type="fp6_w6a6", regional_quantize=False))
 
 
 @requires_native_fp6
@@ -230,8 +228,7 @@ def test_native_fp6_rejects_selection_with_no_supported_linears() -> None:
 def test_native_fp6_component_checkpoint_roundtrip(tmp_path, quant_type: str) -> None:
   torch.manual_seed(11)
   model = _Holder(256, 128).cuda().to(torch.bfloat16)
-  config = QuantizeConfig(backend="cache_dit", quant_type=quant_type,
-                          regional_quantize=False)
+  config = QuantizeConfig(backend="cache_dit", quant_type=quant_type, regional_quantize=False)
   quantized = quantize(model, config)
   component_dir = tmp_path / "transformer"
   manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)

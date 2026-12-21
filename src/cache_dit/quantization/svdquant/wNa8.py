@@ -88,6 +88,7 @@ class SVDQW8A8Linear(nn.Module):
     self.in_features = in_features
     self.out_features = out_features
     self.rank = rank
+    self._identity_smooth = False
     self.quantized_in_features = _pad_to(in_features, 128)
     self.quantized_out_features = _pad_to(out_features, 128)
     kp, np_ = self.quantized_in_features, self.quantized_out_features
@@ -192,7 +193,8 @@ class SVDQW8A8Linear(nn.Module):
     return svdq_quantize_w8a8(flat.contiguous(),
                               self.smooth_factor,
                               self.proj_down if self.rank else None,
-                              pad_rows=True)
+                              pad_rows=True,
+                              identity_smooth=self._identity_smooth)
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
     """Run the fused producer + GEMM chain.
@@ -213,6 +215,32 @@ class SVDQW8A8Linear(nn.Module):
                          lora_up=self.proj_up if self.rank else None,
                          bias=self.bias)
     return out[:rows, :self.out_features].reshape(*shape[:-1], self.out_features)
+
+  def forward_quant(self,
+                    qact: torch.Tensor,
+                    ascales: torch.Tensor,
+                    lora_act: torch.Tensor | None,
+                    rows: int | None = None) -> torch.Tensor:
+    """Run only the fused GEMM from already-produced activation codes and LoRA-down term.
+
+    :param qact: E4M3 activation codes ``[M_pad,K]``.
+    :param ascales: FP32 per-token scales ``[M_pad]``.
+    :param lora_act: Optional BF16 LoRA-down output ``[M_pad,R]``.
+    :param rows: Logical row count to slice back; defaults to all padded rows.
+    :returns: BF16 output ``[rows, out_features]``.
+    """
+    if type(self) is not SVDQW8A8Linear:
+      raise TypeError("forward_quant is only supported on SVDQW8A8Linear instances.")
+    out = svdq_gemm_w8a8(qact,
+                         self.qweight,
+                         ascales,
+                         self.wscales,
+                         lora_act_in=lora_act if self.rank else None,
+                         lora_up=self.proj_up if self.rank else None,
+                         bias=self.bias)
+    if rows is None:
+      rows = qact.shape[0]
+    return out[:rows, :self.out_features]
 
   def tp_overlap_spec(self, collective: str) -> TpOverlapLayerSpec | None:
     """Return the SM120 overlap spec for ``collective``, or ``None`` if not on CUDA."""
@@ -373,13 +401,15 @@ def _quantize_svdq_w8a8(
                                                output_dtype=torch.float32)
   else:
     raise ValueError(f"Unsupported SVDQ-FP8 smooth strategy: {smooth_strategy!r}.")
-  return linear_cls.from_linear(linear,
-                                rank=rank,
-                                smooth_factor=smooth,
-                                alpha=alpha,
-                                torch_dtype=torch_dtype,
-                                device=device,
-                                calibrate_precision=calibrate_precision)
+  module = linear_cls.from_linear(linear,
+                                  rank=rank,
+                                  smooth_factor=smooth,
+                                  alpha=alpha,
+                                  torch_dtype=torch_dtype,
+                                  device=device,
+                                  calibrate_precision=calibrate_precision)
+  module._identity_smooth = smooth_strategy == "identity"
+  return module
 
 
 FP4_EPS = 1e-12

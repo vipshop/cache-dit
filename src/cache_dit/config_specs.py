@@ -451,8 +451,10 @@ CACHE_PARAM_SPECS: Dict[str, Caster] = {
   "auto": _as_bool,
   # Probe with real tensors instead of fake ones, for forwards that read tensor values.
   "probe_fake": _as_bool,
-  # Which discovered stacks to cache: only the longest one, or every stack.
+  # Which discovered stacks to cache: only the longest one, or every stack above the size guard.
   "stacks_policy": _one_of(("longest", "all")),
+  # Automatic selection skips short stacks in a multi-stack transformer (0 disables the guard).
+  "min_stack_blocks": _non_negative_count,
 }
 # Short aliases of the DBCache knob names; every key is lowercase because `parse_param_pairs`
 # lowercases the raw keys.

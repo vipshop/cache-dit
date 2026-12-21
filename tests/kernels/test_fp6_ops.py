@@ -49,8 +49,7 @@ def _dequantize_packed(qdata: torch.Tensor, scales: torch.Tensor) -> torch.Tenso
   rows = qdata.shape[0]
   cols = qdata.shape[1] // 3 * 4
   logical = deblock_sf(
-    _canonical_scale_view(scales, rows, cols).reshape(((rows + 127) // 128) * 128,
-                                                       cols // 32))
+    _canonical_scale_view(scales, rows, cols).reshape(((rows + 127) // 128) * 128, cols // 32))
   codes = unpack_e2m3(qdata).long()
   table = _e2m3_magnitudes(qdata.device)
   values = table[codes & 0x1F] * torch.where(codes >= 0x20, -1.0, 1.0)
@@ -82,23 +81,23 @@ def test_fp6_quantize_matches_reference_and_pads_scales(rows: int, cols: int) ->
 
   padded = (rows + 127) // 128 * 128
   if padded != rows:
-    unswizzled = deblock_sf(
-      _canonical_scale_view(scales, rows, cols).reshape(padded, cols // 32))
+    unswizzled = deblock_sf(_canonical_scale_view(scales, rows, cols).reshape(padded, cols // 32))
     assert torch.count_nonzero(unswizzled[rows:]) == 0
 
 
 @pytest.mark.parametrize("rows,cols", [(128, 128), (17, 256), (129, 512)])
 def test_fp6_dequantize_matches_reference(rows: int, cols: int) -> None:
   generator = torch.Generator(device="cuda").manual_seed(3)
-  codes = torch.randint(0, 64, (rows, cols), device="cuda", dtype=torch.uint8,
-                        generator=generator)
+  codes = torch.randint(0, 64, (rows, cols), device="cuda", dtype=torch.uint8, generator=generator)
   qdata = pack_e2m3(codes)
   rows_pad = (rows + 127) // 128 * 128
   scales = block_sf(
-    torch.randint(118, 130, (rows_pad, cols // 32), device="cuda", dtype=torch.uint8,
+    torch.randint(118,
+                  130, (rows_pad, cols // 32),
+                  device="cuda",
+                  dtype=torch.uint8,
                   generator=generator))
-  scales_canonical = scales.reshape(((rows + 127) // 128 * 32,
-                                     (cols + 127) // 128 * 16))
+  scales_canonical = scales.reshape(((rows + 127) // 128 * 32, (cols + 127) // 128 * 16))
   actual = fp6_dequantize(qdata, scales_canonical)
   padded_qdata = torch.zeros((rows_pad, cols * 3 // 4), dtype=torch.uint8, device="cuda")
   padded_qdata[:rows] = qdata

@@ -31,8 +31,7 @@ def _fp6_ops_module():
 
   ops = _get_required_ops_module()
   missing = [
-    name for name in ("fp6_quantize", "fp6_dequantize", "fp6_gemm")
-    if not hasattr(ops, name)
+    name for name in ("fp6_quantize", "fp6_dequantize", "fp6_gemm") if not hasattr(ops, name)
   ]
   if missing:
     raise RuntimeError(
@@ -222,8 +221,8 @@ def _validate_gemm_metadata(a: torch.Tensor, b: torch.Tensor, a_scales: torch.Te
     raise ValueError("cache-dit FP6 GEMM bias must be bfloat16 with shape [N].")
 
 
-def _call_fp6_gemm(a: torch.Tensor, b: torch.Tensor, a_scales: torch.Tensor,
-                   b_scales: torch.Tensor, bias: torch.Tensor | None, out: torch.Tensor) -> None:
+def _call_fp6_gemm(a: torch.Tensor, b: torch.Tensor, a_scales: torch.Tensor, b_scales: torch.Tensor,
+                   bias: torch.Tensor | None, out: torch.Tensor) -> None:
   """Bridge functional block-scaled GEMM to the out-param extension."""
 
   _fp6_ops_module().fp6_gemm(a, b, a_scales, b_scales, bias, out)
@@ -251,8 +250,8 @@ def _fp6_gemm(a: torch.Tensor, b: torch.Tensor, a_scales: torch.Tensor, b_scales
 
 
 @torch.library.register_fake("cache_dit_cuda_ops::fp6_gemm")
-def _fake_fp6_gemm(a: torch.Tensor, b: torch.Tensor, a_scales: torch.Tensor,
-                   b_scales: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+def _fake_fp6_gemm(a: torch.Tensor, b: torch.Tensor, a_scales: torch.Tensor, b_scales: torch.Tensor,
+                   bias: torch.Tensor | None) -> torch.Tensor:
   _validate_gemm_metadata(a, b, a_scales, b_scales, bias)
   return a.new_empty((a.shape[0], b.shape[0]), dtype=torch.bfloat16)
 

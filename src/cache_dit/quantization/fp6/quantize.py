@@ -125,9 +125,8 @@ def quantize_fp6(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
               len(quantized_layers), num_linear, canonical_type, len(skipped_layers))
   if not quantized_layers:
     reasons = "; ".join(f"{name}: {reason}" for name, reason in list(skipped_layers.items())[:5])
-    raise ValueError(
-      "cache-dit FP6 did not quantize any linear layer. Check repeated_blocks/"
-      f"exclude_layers. First skip reasons: {reasons or 'no linear found'}.")
+    raise ValueError("cache-dit FP6 did not quantize any linear layer. Check repeated_blocks/"
+                     f"exclude_layers. First skip reasons: {reasons or 'no linear found'}.")
 
   module._is_quantized = True
   module._quantize_config = quantize_config

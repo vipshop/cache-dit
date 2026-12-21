@@ -135,17 +135,14 @@ class FP6Linear(nn.Module):
                        f"got {weight.dtype}.")
     out_features, in_features = weight.shape
     compute_device = _resolve_quantize_device(weight, quantize_device)
-    module = cls(in_features,
-                 out_features,
-                 bias=linear.bias is not None,
-                 device=weight.device)
+    module = cls(in_features, out_features, bias=linear.bias is not None, device=weight.device)
     qweight, scales = _quantize_padded_weight(weight, out_features, in_features, compute_device)
     module.qweight.copy_(qweight.to(weight.device))
     module.wscales.copy_(scales.to(weight.device))
     if linear.bias is not None:
       module.bias.data.zero_()
-      module.bias.data[:out_features].copy_(
-        linear.bias.detach().to(device=weight.device, dtype=torch.bfloat16))
+      module.bias.data[:out_features].copy_(linear.bias.detach().to(device=weight.device,
+                                                                    dtype=torch.bfloat16))
     module._is_inner_quantized = True
     return module
 
@@ -185,10 +182,10 @@ class FP6Linear(nn.Module):
 class FP6W6A6Linear(nn.Module):
   """Block-scaled MXFP6 W6A6 replacement for ``torch.nn.Linear``.
 
-  Both the weight and dynamically quantized activation use packed E2M3 codes with one UE8M0
-  micro-scale per 32 K elements. The forward pass quantizes the smoothed activation rows with the
-  native producer and runs the SM120 CUTLASS block-scaled collective; no standalone BF16 GEMM or
-  blockwise promotion pass is used.
+  Both the weight and dynamically quantized activation use packed E2M3 codes with one UE8M0 micro-
+  scale per 32 K elements. The forward pass quantizes the smoothed activation rows with the native
+  producer and runs the SM120 CUTLASS block-scaled collective; no standalone BF16 GEMM or blockwise
+  promotion pass is used.
   """
 
   def __init__(
@@ -275,17 +272,14 @@ class FP6W6A6Linear(nn.Module):
                        f"got {weight.dtype}.")
     out_features, in_features = weight.shape
     compute_device = _resolve_quantize_device(weight, quantize_device)
-    module = cls(in_features,
-                 out_features,
-                 bias=linear.bias is not None,
-                 device=weight.device)
+    module = cls(in_features, out_features, bias=linear.bias is not None, device=weight.device)
     qweight, scales = _quantize_padded_weight(weight, out_features, in_features, compute_device)
     module.qweight.copy_(qweight.to(weight.device))
     module.wscales.copy_(scales.to(weight.device))
     if linear.bias is not None:
       module.bias.data.zero_()
-      module.bias.data[:out_features].copy_(
-        linear.bias.detach().to(device=weight.device, dtype=torch.bfloat16))
+      module.bias.data[:out_features].copy_(linear.bias.detach().to(device=weight.device,
+                                                                    dtype=torch.bfloat16))
     module._is_inner_quantized = True
     return module
 

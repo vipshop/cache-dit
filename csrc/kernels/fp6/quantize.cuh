@@ -59,21 +59,18 @@ __device__ __forceinline__ void pack_e2m3x4(uint8_t* dst, float const* values, f
   for (int i = 0; i < 4; ++i) {
     source[i] = values[i] * inv_scale;
   }
-  auto codes =
-    cutlass::NumericArrayConverter<cutlass::detail::float_e2m3_unpack8bits_t, float, 4,
-                                   cutlass::FloatRoundStyle::round_to_nearest>()(source);
+  auto codes = cutlass::NumericArrayConverter<cutlass::detail::float_e2m3_unpack8bits_t, float, 4,
+                                              cutlass::FloatRoundStyle::round_to_nearest>()(source);
   const uint32_t w = *reinterpret_cast<uint32_t const*>(codes.data());
   const uint32_t packed =
-    (w & 0x3Fu) | ((w >> 8 & 0x3Fu) << 6) | ((w >> 16 & 0x3Fu) << 12) |
-    ((w >> 24 & 0x3Fu) << 18);
+    (w & 0x3Fu) | ((w >> 8 & 0x3Fu) << 6) | ((w >> 16 & 0x3Fu) << 12) | ((w >> 24 & 0x3Fu) << 18);
   dst[0] = static_cast<uint8_t>(packed & 0xFFu);
   dst[1] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
   dst[2] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
 }
 
 // Quantize and pack sixteen FP32 values into twelve bytes (three aligned u32 stores).
-__device__ __forceinline__ void store_e2m3x16(uint8_t* dst, float const* values,
-                                              float inv_scale) {
+__device__ __forceinline__ void store_e2m3x16(uint8_t* dst, float const* values, float inv_scale) {
   uint32_t packed[4];
 #pragma unroll
   for (int quarter = 0; quarter < 4; ++quarter) {
@@ -86,8 +83,8 @@ __device__ __forceinline__ void store_e2m3x16(uint8_t* dst, float const* values,
       cutlass::NumericArrayConverter<cutlass::detail::float_e2m3_unpack8bits_t, float, 4,
                                      cutlass::FloatRoundStyle::round_to_nearest>()(source);
     const uint32_t w = *reinterpret_cast<uint32_t const*>(codes.data());
-    packed[quarter] = (w & 0x3Fu) | ((w >> 8 & 0x3Fu) << 6) | ((w >> 16 & 0x3Fu) << 12) |
-                      ((w >> 24 & 0x3Fu) << 18);
+    packed[quarter] =
+      (w & 0x3Fu) | ((w >> 8 & 0x3Fu) << 6) | ((w >> 16 & 0x3Fu) << 12) | ((w >> 24 & 0x3Fu) << 18);
   }
   const uint32_t w0 = packed[0], w1 = packed[1], w2 = packed[2], w3 = packed[3];
   reinterpret_cast<uint32_t*>(dst)[0] = w0 | ((w1 & 0xFFu) << 24);

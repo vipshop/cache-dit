@@ -71,9 +71,8 @@ __global__ void fp6_dequantize_kernel(const uint8_t* __restrict__ qdata,
 
   const uint8_t* src = qdata + static_cast<int64_t>(row) * (static_cast<int64_t>(cols) * 3 / 4) +
                        static_cast<int64_t>(c4) * 3;
-  const uint32_t word =
-    static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) |
-    (static_cast<uint32_t>(src[2]) << 16);
+  const uint32_t word = static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) |
+                        (static_cast<uint32_t>(src[2]) << 16);
   const uint8_t sf = scales[sf_byte_offset(row, group, nktile)];
   const float scale = ue8m0_scale(sf);
 
@@ -83,8 +82,7 @@ __global__ void fp6_dequantize_kernel(const uint8_t* __restrict__ qdata,
     const uint8_t code = static_cast<uint8_t>((word >> (6 * i)) & 0x3Fu);
     values[i] = __float2bfloat16_rn(decode_e2m3(code) * scale);
   }
-  auto* dst = reinterpret_cast<__nv_bfloat162*>(
-    out + static_cast<int64_t>(row) * cols + col);
+  auto* dst = reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(row) * cols + col);
   dst[0] = __halves2bfloat162(values[0], values[1]);
   dst[1] = __halves2bfloat162(values[2], values[3]);
 }
@@ -99,8 +97,7 @@ void fp6_dequantize(const at::Tensor& qdata, const at::Tensor& scales, at::Tenso
   const int blocks = static_cast<int>((total + kThreads - 1) / kThreads);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   fp6_dequantize_kernel<<<blocks, kThreads, 0, stream>>>(
-    static_cast<const uint8_t*>(qdata.data_ptr()),
-    static_cast<const uint8_t*>(scales.data_ptr()),
+    static_cast<const uint8_t*>(qdata.data_ptr()), static_cast<const uint8_t*>(scales.data_ptr()),
     reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>()), rows, cols);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

@@ -281,8 +281,10 @@ def test_native_fp4_config_only_load_is_rejected() -> None:
 
 @requires_native_fp4
 @pytest.mark.parametrize("kind", ["gelu_mlp", "gelu_proj", "swiglu", "swiglu_half_split"])
-def test_native_fp4_fused_mlp_matches_unfused_and_compiles(kind: str, monkeypatch) -> None:
-  monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 64)
+def test_native_fp4_fused_mlp_matches_unfused_and_compiles(kind: str, request) -> None:
+  config_patch = torch._dynamo.config.patch(recompile_limit=64)
+  config_patch.__enter__()
+  request.addfinalizer(lambda: config_patch.__exit__(None, None, None))
   torch.manual_seed(51)
   model = _fused_mlp_model(kind).cuda().to(torch.bfloat16).eval()
   reference = _fused_mlp_model(kind).cuda().to(torch.bfloat16).eval()
@@ -316,8 +318,10 @@ def test_native_fp4_fused_mlp_matches_unfused_and_compiles(kind: str, monkeypatc
 
 @requires_native_fp4
 @pytest.mark.parametrize("kind", ["swiglu", "swiglu_half_split"])
-def test_native_fp4_fused_swiglu_pads_unaligned_hidden(kind: str, monkeypatch) -> None:
-  monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 64)
+def test_native_fp4_fused_swiglu_pads_unaligned_hidden(kind: str, request) -> None:
+  config_patch = torch._dynamo.config.patch(recompile_limit=64)
+  config_patch.__enter__()
+  request.addfinalizer(lambda: config_patch.__exit__(None, None, None))
   torch.manual_seed(52)
   model = _fused_mlp_model(kind, hidden=960).cuda().to(torch.bfloat16).eval()
   reference = _fused_mlp_model(kind, hidden=960).cuda().to(torch.bfloat16).eval()

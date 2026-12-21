@@ -45,8 +45,7 @@ void check_quantize_inputs(const at::Tensor& input, const at::Tensor& qdata,
   const int64_t cols = input.size(1);
   TORCH_CHECK(rows > 0 && cols > 0, "fp6_quantize does not accept empty input.");
   TORCH_CHECK(cols % 128 == 0, "fp6_quantize requires K to be a multiple of 128.");
-  TORCH_CHECK(rows <= INT32_MAX && cols <= INT32_MAX,
-              "fp6_quantize dimensions must fit in int32.");
+  TORCH_CHECK(rows <= INT32_MAX && cols <= INT32_MAX, "fp6_quantize dimensions must fit in int32.");
   TORCH_CHECK(qdata.dim() == 2 && qdata.size(0) == rows && qdata.size(1) == cols * 3 / 4,
               "fp6_quantize qdata shape must be [R, K*3/4].");
   TORCH_CHECK(scales.numel() == static_cast<int64_t>(sf_buffer_bytes(rows, cols)),
@@ -60,15 +59,14 @@ void check_quantize_inputs(const at::Tensor& input, const at::Tensor& qdata,
 // block amax with one XOR shuffle, writes the shared UE8M0 scale from the even lane, and packs
 // twelve bytes per lane (six bytes per eight values) into the shared 24-byte group.
 __global__ void fp6_quantize_kernel(const __nv_bfloat16* __restrict__ input,
-                                    uint8_t* __restrict__ qdata,
-                                    uint8_t* __restrict__ scales, int rows, int cols) {
+                                    uint8_t* __restrict__ qdata, uint8_t* __restrict__ scales,
+                                    int rows, int cols) {
   const int tid = threadIdx.x;
   const int half = tid & 1;
   const int groups_per_row = cols / kSFVec;
   const int group_in_block = tid >> 1;
   const int groups_per_block = blockDim.x >> 1;
-  const int64_t group_id =
-    static_cast<int64_t>(blockIdx.x) * groups_per_block + group_in_block;
+  const int64_t group_id = static_cast<int64_t>(blockIdx.x) * groups_per_block + group_in_block;
   const int64_t total_groups = static_cast<int64_t>(rows) * groups_per_row;
   if (group_id >= total_groups) {
     return;
@@ -77,8 +75,7 @@ __global__ void fp6_quantize_kernel(const __nv_bfloat16* __restrict__ input,
   const int group = static_cast<int>(group_id % groups_per_row);
   const int col = group * kSFVec + half * 16;
 
-  const auto* src =
-    reinterpret_cast<const uint4*>(input + static_cast<int64_t>(row) * cols + col);
+  const auto* src = reinterpret_cast<const uint4*>(input + static_cast<int64_t>(row) * cols + col);
   Vec8BF16 x[2];
   x[0].raw = src[0];
   x[1].raw = src[1];
@@ -120,8 +117,7 @@ void fp6_quantize(const at::Tensor& input, at::Tensor& qdata, at::Tensor& scales
   const int blocks = static_cast<int>((total_groups + kGroupsPerBlock - 1) / kGroupsPerBlock);
   fp6_quantize_kernel<<<blocks, kThreads, 0, stream>>>(
     reinterpret_cast<const __nv_bfloat16*>(input.data_ptr<at::BFloat16>()),
-    static_cast<uint8_t*>(qdata.data_ptr()), static_cast<uint8_t*>(scales.data_ptr()), rows,
-    cols);
+    static_cast<uint8_t*>(qdata.data_ptr()), static_cast<uint8_t*>(scales.data_ptr()), rows, cols);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

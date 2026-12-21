@@ -79,8 +79,7 @@ void check_gemm_inputs(const at::Tensor& a, const at::Tensor& b, const at::Tenso
 }  // namespace
 
 void fp6_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scales,
-              const at::Tensor& b_scales, const std::optional<at::Tensor>& bias,
-              at::Tensor& out) {
+              const at::Tensor& b_scales, const std::optional<at::Tensor>& bias, at::Tensor& out) {
   const c10::cuda::CUDAGuard device_guard(a.device());
   check_gemm_inputs(a, b, a_scales, b_scales, bias, out);
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();

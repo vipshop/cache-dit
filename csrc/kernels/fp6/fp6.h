@@ -25,8 +25,7 @@ namespace cache_dit::fp6 {
 void fp6_quantize(const at::Tensor& input, at::Tensor& qdata, at::Tensor& scales);
 void fp6_dequantize(const at::Tensor& qdata, const at::Tensor& scales, at::Tensor& out);
 void fp6_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scales,
-              const at::Tensor& b_scales, const std::optional<at::Tensor>& bias,
-              at::Tensor& out);
+              const at::Tensor& b_scales, const std::optional<at::Tensor>& bias, at::Tensor& out);
 void register_fp6_ops(pybind11::module_& ops);
 
 }  // namespace cache_dit::fp6

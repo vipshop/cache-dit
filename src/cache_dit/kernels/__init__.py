@@ -60,7 +60,13 @@ from .models import qwen_image21_silu_mul
 from .svdquant import svdq_gemm_w4a4
 from .svdquant import svdq_quantize_w4a4
 from .svdquant import svdq_gemm_w8a8
+from .svdquant import svdq_gemm_w8a8_act
+from .svdquant import svdq_gemm_w8a8_gate_up
+from .svdquant import svdq_gemm_w8a8_qkv
+from .svdquant import svdq_gemm_w8a8_residual
+from .svdquant import svdq_lora_down_w8a8
 from .svdquant import svdq_quantize_w8a8
+from .svdquant import svdq_quantize_w8a8_concat
 from .svdquant import svdq_gemm_w4a8
 from .svdquant import svdq_gemm_w6a6
 from .svdquant import expand_wna4
@@ -141,6 +147,12 @@ __all__ = [
   "svdq_gemm_w4a4",
   "svdq_gemm_w8a8",
   "svdq_quantize_w8a8",
+  "svdq_gemm_w8a8_act",
+  "svdq_gemm_w8a8_residual",
+  "svdq_gemm_w8a8_gate_up",
+  "svdq_gemm_w8a8_qkv",
+  "svdq_quantize_w8a8_concat",
+  "svdq_lora_down_w8a8",
   "svdq_gemm_w4a8",
   "svdq_gemm_w6a6",
   "svdq_gemm_wna4",

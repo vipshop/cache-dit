@@ -27,11 +27,11 @@ struct Fp6BiasOnly : FusionOperation {
 };
 
 template <class CtaTileShapeMNK, class ElementOutput, class ElementCompute, class ElementBias>
-using Sm90Fp6BiasOnly = Sm90EVT<
-  Sm90Compute<plus, ElementOutput, ElementCompute, FloatRoundStyle::round_to_nearest>,
-  Sm90AccFetch,
-  Sm90RowBroadcast<0, CtaTileShapeMNK, ElementBias, ElementCompute, Stride<_0, _1, int64_t>,
-                   128 / cute::sizeof_bits_v<ElementBias>>>;
+using Sm90Fp6BiasOnly =
+  Sm90EVT<Sm90Compute<plus, ElementOutput, ElementCompute, FloatRoundStyle::round_to_nearest>,
+          Sm90AccFetch,
+          Sm90RowBroadcast<0, CtaTileShapeMNK, ElementBias, ElementCompute, Stride<_0, _1, int64_t>,
+                           128 / cute::sizeof_bits_v<ElementBias>>>;
 
 template <int StagesC, int StagesD, int FragmentSize, bool ReuseSmemC, bool DelayTmaStore,
           class ElementOutput, class ElementCompute, class ElementBias, class CtaTileShapeMNK,
@@ -86,10 +86,9 @@ using Fp6CutlassGemmKernel =
 using Fp6CutlassGemm = cutlass::gemm::device::GemmUniversalAdapter<Fp6CutlassGemmKernel>;
 
 // Launch the CUTLASS SM120 block-scaled MXFP6xMXFP6 collective.
-inline void fp6_gemm_cutlass(const at::Tensor& a, const at::Tensor& b,
-                             const at::Tensor& a_scales, const at::Tensor& b_scales,
-                             const std::optional<at::Tensor>& bias, at::Tensor& out,
-                             cudaStream_t stream) {
+inline void fp6_gemm_cutlass(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scales,
+                             const at::Tensor& b_scales, const std::optional<at::Tensor>& bias,
+                             at::Tensor& out, cudaStream_t stream) {
   using StrideA = typename Fp6CutlassGemm::GemmKernel::StrideA;
   using StrideB = typename Fp6CutlassGemm::GemmKernel::StrideB;
   using StrideC = typename Fp6CutlassGemm::GemmKernel::StrideC;

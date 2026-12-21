@@ -139,7 +139,52 @@ void gemm_w8a8(std::optional<torch::Tensor> act, std::optional<torch::Tensor> wg
 // LoRA-down projection, so the low-rank branch never launches a standalone GEMM either.
 void quantize_w8a8(std::optional<torch::Tensor> input, std::optional<torch::Tensor> output,
                    std::optional<torch::Tensor> ascales, std::optional<torch::Tensor> lora_down,
-                   std::optional<torch::Tensor> lora_act, std::optional<torch::Tensor> smooth);
+                   std::optional<torch::Tensor> lora_act, std::optional<torch::Tensor> smooth,
+                   bool identity_smooth = false,
+                   std::optional<torch::Tensor> partial_amax = std::nullopt);
+
+// Fused MLP helpers: activation/residual epilogue GEMMs, merged gate+up GEMM, two-input concat
+// producer and the D-only LoRA-down producer.
+void gemm_w8a8_act(std::optional<torch::Tensor> act, std::optional<torch::Tensor> wgt,
+                   std::optional<torch::Tensor> out, std::optional<torch::Tensor> ascales,
+                   std::optional<torch::Tensor> wscales, std::optional<torch::Tensor> lora_act_in,
+                   std::optional<torch::Tensor> lora_up, std::optional<torch::Tensor> bias,
+                   int64_t mode, std::optional<torch::Tensor> side,
+                   std::optional<torch::Tensor> partial_amax, int64_t m_in);
+void gemm_w8a8_residual(std::optional<torch::Tensor> act, std::optional<torch::Tensor> wgt,
+                        std::optional<torch::Tensor> out, std::optional<torch::Tensor> ascales,
+                        std::optional<torch::Tensor> wscales,
+                        std::optional<torch::Tensor> lora_act_in,
+                        std::optional<torch::Tensor> lora_up, std::optional<torch::Tensor> bias,
+                        std::optional<torch::Tensor> residual,
+                        std::optional<torch::Tensor> gate_rows,
+                        std::optional<torch::Tensor> gate_mask, int64_t gate_seq_len, int64_t batch,
+                        int64_t m_in);
+void gemm_w8a8_gate_up(std::optional<torch::Tensor> act, std::optional<torch::Tensor> wgt,
+                       std::optional<torch::Tensor> out, std::optional<torch::Tensor> ascales,
+                       std::optional<torch::Tensor> wscales,
+                       std::optional<torch::Tensor> lora_act_gate,
+                       std::optional<torch::Tensor> lora_up,
+                       std::optional<torch::Tensor> lora_act_up, std::optional<torch::Tensor> bias,
+                       std::optional<torch::Tensor> partial_amax, int64_t m_in);
+void gemm_w8a8_qkv(std::optional<torch::Tensor> act, std::optional<torch::Tensor> wgt_q,
+                   std::optional<torch::Tensor> wgt_k, std::optional<torch::Tensor> wgt_v,
+                   std::optional<torch::Tensor> out_q, std::optional<torch::Tensor> out_k,
+                   std::optional<torch::Tensor> out_v, std::optional<torch::Tensor> ascales,
+                   std::optional<torch::Tensor> wscales_q, std::optional<torch::Tensor> wscales_k,
+                   std::optional<torch::Tensor> wscales_v, std::optional<torch::Tensor> lora_act_q,
+                   std::optional<torch::Tensor> lora_up_q, std::optional<torch::Tensor> lora_act_k,
+                   std::optional<torch::Tensor> lora_up_k, std::optional<torch::Tensor> lora_act_v,
+                   std::optional<torch::Tensor> lora_up_v, std::optional<torch::Tensor> bias_q,
+                   std::optional<torch::Tensor> bias_k, std::optional<torch::Tensor> bias_v);
+void quantize_w8a8_concat(std::optional<torch::Tensor> input_a,
+                          std::optional<torch::Tensor> input_b, std::optional<torch::Tensor> smooth,
+                          std::optional<torch::Tensor> lora_down,
+                          std::optional<torch::Tensor> output, std::optional<torch::Tensor> ascales,
+                          std::optional<torch::Tensor> lora_act,
+                          std::optional<torch::Tensor> partial_amax, bool identity_smooth);
+void lora_down_w8a8(std::optional<torch::Tensor> input, std::optional<torch::Tensor> lora_down,
+                    std::optional<torch::Tensor> lora_act);
 
 // W4A8 keeps the W8A8 activation/scratch contract and changes only the packed residual-weight GEMM.
 void gemm_w4a8(std::optional<torch::Tensor> act, std::optional<torch::Tensor> wgt,

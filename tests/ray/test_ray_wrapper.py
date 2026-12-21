@@ -902,7 +902,7 @@ def test_ray_pipeline_worker_uses_no_grad_not_inference_mode() -> None:
   torch.testing.assert_close(result, hidden_states + 1.0)
 
 
-def test_ray_worker_restores_output_capture_registry() -> None:
+def test_ray_worker_restores_output_capture_registry(monkeypatch: pytest.MonkeyPatch) -> None:
   from transformers import PretrainedConfig, PreTrainedModel
   from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
   from cache_dit.ray.worker import _restore_output_capture_registry
@@ -925,6 +925,11 @@ def test_ray_worker_restores_output_capture_registry() -> None:
   finally:
     _CAN_RECORD_REGISTRY.clear()
     _CAN_RECORD_REGISTRY.update(snapshot)
+
+  legacy_registry = {}
+  monkeypatch.setattr("transformers.utils.output_capturing._CAN_RECORD_REGISTRY", legacy_registry)
+  _restore_output_capture_registry(ToyPipeline(model))
+  assert legacy_registry[key] is expected
 
 
 def test_ray_wrapper_defers_cache_hooks_to_workers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1040,6 +1045,7 @@ def test_ray_wrapper_forwards_explicit_auto_probe_options(monkeypatch: pytest.Mo
     auto=True,
     probe_fake=False,
     stacks_policy="all",
+    min_stack_blocks=4,
     include_blocks_names=["transformer_blocks"],
   )
 
@@ -1050,7 +1056,41 @@ def test_ray_wrapper_forwards_explicit_auto_probe_options(monkeypatch: pytest.Mo
   assert context["cache_config"].mode is None
   assert context["probe_fake"] is False
   assert context["stacks_policy"] == "all"
+  assert context["min_stack_blocks"] == 4
   assert context["include_blocks_names"] == ["transformer_blocks"]
+
+
+def test_ray_wrapper_drops_probe_options_for_non_auto_calls(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """Non-auto calls must not leak probe knobs into a truthy Ray cache context."""
+  transformer = _toy_transformer()
+  captured: dict[str, object] = {}
+
+  def fake_enable_ray_parallelism(
+    pipe_or_adapter,
+    parallelism_config_arg,
+    cache_context_kwargs=None,
+    quantize_config=None,
+  ):
+    captured["cache_context_kwargs"] = cache_context_kwargs
+    return pipe_or_adapter
+
+  monkeypatch.setattr(
+    "cache_dit.ray.enable_ray_parallelism",
+    fake_enable_ray_parallelism,
+  )
+
+  returned = cache_dit.enable_cache(
+    transformer,
+    parallelism_config=_toy_parallel_config(),
+    quantize_config=QuantizeConfig(quant_type="float8_per_row"),
+    stacks_policy="all",
+    min_stack_blocks=4,
+    include_blocks_names=["transformer_blocks"],
+  )
+
+  assert returned is transformer
+  assert captured["cache_context_kwargs"] is None
 
 
 @pytest.mark.skipif(
@@ -1198,6 +1238,8 @@ def test_ray_tp_overlap_options_device_compile_and_shutdown(
   from cache_dit.ray import engine as ray_engine
   from cache_dit.ray import worker as ray_worker
 
+  # Config-only CPU test: no kernel launches; native capability is injected for config validation.
+  monkeypatch.setattr("cache_dit.kernels.cuda_ext_is_available", lambda: True)
   cfg = ParallelismConfig(
     tp_size=2,
     tp_overlap=True,

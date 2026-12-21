@@ -96,45 +96,45 @@ struct W8A8QuantTraits {
   using SmemCopyAtom = Copy_Atom<SM75_U32x4_LDSM_N, Element>;
 };
 
-// Per-token amax, one CTA per row and eight warps splitting K. This mirrors the cache-dit FP8
-// producer's parallel decomposition: a row-per-CTA grid exposes enough independent loads to hide
-// HBM latency, which a 128-row tile cannot do on its own.
+// Per-token amax, one warp per row and eight rows per CTA. Each lane streams 8-element chunks
+// along K and the warp reduces with shuffles only, so there is no CTA barrier and the tiny
+// per-row blocks of the old one-CTA-per-row schedule are gone.
+template <bool kIdentitySmooth>
 static __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
   quantize_w8a8_amax_kernel(cutlass::bfloat16_t const *__restrict__ input,
                             cutlass::bfloat16_t const *__restrict__ smooth,
-                            float *__restrict__ ascales, int M_in, int K) {
-  const int tid = threadIdx.x;
-  if (static_cast<int>(blockIdx.x) >= M_in) {
-    if (tid == 0) ascales[blockIdx.x] = kW8A8QuantEps / 448.0f;
+                            float *__restrict__ ascales, int M_in, int M, int K) {
+  constexpr int kWarps = kW8A8QuantThreads / 32;
+  const int warp = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const int row = static_cast<int>(blockIdx.x) * kWarps + warp;
+  if (row >= M) return;
+  if (row >= M_in) {
+    if (lane == 0) ascales[row] = kW8A8QuantEps / 448.0f;
     return;
   }
-  const int warp = tid / 32;
-  const int lane = tid % 32;
-  const auto *row_ptr = input + static_cast<int64_t>(blockIdx.x) * K;
-  __shared__ float warp_amax[kW8A8QuantThreads / 32];
+  const auto *row_ptr = input + static_cast<int64_t>(row) * K;
   float amax = 0.0f;
-  for (int col = tid * 8; col < K; col += kW8A8QuantThreads * 8) {
+  for (int col = lane * 8; col < K; col += 32 * 8) {
     W8A8Vec8BF16 x, s;
     x.raw = *reinterpret_cast<uint4 const *>(row_ptr + col);
-    s.raw = *reinterpret_cast<uint4 const *>(smooth + col);
+    if constexpr (!kIdentitySmooth) {
+      s.raw = *reinterpret_cast<uint4 const *>(smooth + col);
+    }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const float value = static_cast<float>(x.elem[i]) / static_cast<float>(s.elem[i]);
+      float value = static_cast<float>(x.elem[i]);
+      if constexpr (!kIdentitySmooth) {
+        value /= static_cast<float>(s.elem[i]);
+      }
       amax = fmaxf(amax, fabsf(value));
     }
   }
   amax = w8a8_warp_max(amax);
-  if (lane == 0) warp_amax[warp] = amax;
-  __syncthreads();
-  if (tid == 0) {
-    float total = 0.0f;
-#pragma unroll
-    for (int i = 0; i < kW8A8QuantThreads / 32; ++i) total = fmaxf(total, warp_amax[i]);
-    ascales[blockIdx.x] = fmaxf(total, kW8A8QuantEps) / 448.0f;
-  }
+  if (lane == 0) ascales[row] = fmaxf(amax, kW8A8QuantEps) / 448.0f;
 }
 
-template <int kRank>
+template <int kRank, bool kIdentitySmooth, bool kWriteAct = true>
 __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
   quantize_w8a8_kernel(cutlass::bfloat16_t const *__restrict__ input,
                        cutlass::bfloat16_t const *__restrict__ smooth,
@@ -174,7 +174,9 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
 #pragma unroll
   for (int i = 0; i < kXPerThread; ++i) {
     const int row = (tid + i * kW8A8QuantThreads) / kChunksPerRow;
-    inv_scale[i] = 1.0f / ascales[m0 + row];
+    if constexpr (kWriteAct) {
+      inv_scale[i] = 1.0f / ascales[m0 + row];
+    }
     if constexpr (kRank > 0) {
       sx_addr[i] = cast_smem_ptr_to_uint(&sX(row, s_col));
     }
@@ -259,20 +261,27 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
       // Release SMEM right after MMA so FP8 store jitter never stalls other warps at a barrier.
       if (kt + 1 < kt_end) __syncthreads();
     }
-    W8A8Vec8BF16 s;
-    s.raw = *reinterpret_cast<uint4 const *>(smooth + k0 + s_col);
-#pragma unroll
-    for (int i = 0; i < kXPerThread; ++i) {
-      const int row = (tid + i * kW8A8QuantThreads) / kChunksPerRow;
-      const int64_t offset = static_cast<int64_t>(m0 + row) * K + k0 + s_col;
-      W8A8Vec8BF16 x;
-      x.raw = x_regs[buf][i];
-      float values[8];
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        values[j] = static_cast<float>(x.elem[j]) / static_cast<float>(s.elem[j]);
+    if constexpr (kWriteAct) {
+      W8A8Vec8BF16 s;
+      if constexpr (!kIdentitySmooth) {
+        s.raw = *reinterpret_cast<uint4 const *>(smooth + k0 + s_col);
       }
-      w8a8_store_e4m3x8(output + offset, values, inv_scale[i]);
+#pragma unroll
+      for (int i = 0; i < kXPerThread; ++i) {
+        const int row = (tid + i * kW8A8QuantThreads) / kChunksPerRow;
+        const int64_t offset = static_cast<int64_t>(m0 + row) * K + k0 + s_col;
+        W8A8Vec8BF16 x;
+        x.raw = x_regs[buf][i];
+        float values[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          values[j] = static_cast<float>(x.elem[j]);
+          if constexpr (!kIdentitySmooth) {
+            values[j] /= static_cast<float>(s.elem[j]);
+          }
+        }
+        w8a8_store_e4m3x8(output + offset, values, inv_scale[i]);
+      }
     }
   };
 
@@ -297,6 +306,172 @@ __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
       if (lora_scratch != nullptr) {
         // Split-K: each split writes to its own [M, rank] slice so finalize reduces in fixed
         // ascending split order without atomicAdd nondeterminism.
+        *reinterpret_cast<float2 *>(lora_scratch + split_offset + index) =
+          make_float2(tCrD(i), tCrD(i + 1));
+      } else {
+        *reinterpret_cast<__nv_bfloat162 *>(lora_act + index) =
+          __float22bfloat162_rn(make_float2(tCrD(i), tCrD(i + 1)));
+      }
+    }
+  }
+}
+
+// Two-input variant of the identity-smooth producer used by the FLUX single-stream concat
+// fusion: [input_a | input_b] is quantized as one row without materializing the concatenated
+// tensor. The tile loop selects the source by k0 so the E4M3 codes, scales and D match a
+// producer run on the materialized concatenation bit for bit.
+template <int kRank>
+__global__ void __launch_bounds__(kW8A8QuantThreads, 1)
+  quantize_w8a8_concat_kernel(cutlass::bfloat16_t const *__restrict__ input_a,
+                              cutlass::bfloat16_t const *__restrict__ input_b,
+                              cutlass::bfloat16_t const *__restrict__ lora_down,
+                              uint8_t *__restrict__ output, float *__restrict__ ascales,
+                              cutlass::bfloat16_t *__restrict__ lora_act,
+                              float *__restrict__ lora_scratch, int M_in, int K_a, int K_b,
+                              int tiles_per_split) {
+  using Traits = W8A8QuantTraits<kRank>;
+  constexpr int kBM = Traits::kBM;
+  constexpr int kBK = Traits::kBK;
+  const int tid = threadIdx.x;
+  const int m0 = blockIdx.x * kBM;
+  const int K = K_a + K_b;
+  const int nKt_total = K / kBK;
+  const int kt_begin = blockIdx.y * tiles_per_split;
+  const int kt_end = min(nKt_total, kt_begin + tiles_per_split);
+
+  extern __shared__ __align__(1024) uint8_t shm[];
+  auto *x_bytes = reinterpret_cast<cutlass::bfloat16_t *>(shm);
+  auto *l_bytes = reinterpret_cast<cutlass::bfloat16_t *>(shm + Traits::kXBytes);
+
+  auto sX = make_tensor(make_smem_ptr(x_bytes), typename Traits::SmemLayoutX{});
+  auto sL = make_tensor(make_smem_ptr(l_bytes), typename Traits::SmemLayoutL{});
+
+  constexpr int kChunksPerRow = kBK / 8;
+  constexpr int kXChunks = kBM * kChunksPerRow;
+  constexpr int kLChunks = (kRank > 0 ? kRank : 1) * kChunksPerRow;
+  constexpr int kXPerThread = (kXChunks + kW8A8QuantThreads - 1) / kW8A8QuantThreads;
+  constexpr int kLPerThread = (kLChunks + kW8A8QuantThreads - 1) / kW8A8QuantThreads;
+
+  const int s_col = (tid % kChunksPerRow) * 8;
+  float inv_scale[kXPerThread];
+  uint32_t sx_addr[kXPerThread];
+  uint32_t sl_addr[kLPerThread];
+#pragma unroll
+  for (int i = 0; i < kXPerThread; ++i) {
+    const int row = (tid + i * kW8A8QuantThreads) / kChunksPerRow;
+    inv_scale[i] = 1.0f / ascales[m0 + row];
+    if constexpr (kRank > 0) {
+      sx_addr[i] = cast_smem_ptr_to_uint(&sX(row, s_col));
+    }
+  }
+  if constexpr (kRank > 0) {
+#pragma unroll
+    for (int i = 0; i < kLPerThread; ++i) {
+      sl_addr[i] = cast_smem_ptr_to_uint(&sL((tid + i * kW8A8QuantThreads) / kChunksPerRow, s_col));
+    }
+  }
+
+  typename Traits::TiledMma mma;
+  auto thr_mma = mma.get_thread_slice(tid);
+  auto tCrD = partition_fragment_C(mma, Shape<Int<kBM>, Int<(kRank > 0 ? kRank : 16)>>{});
+  clear(tCrD);
+  auto tCrX = thr_mma.partition_fragment_A(sX);
+  auto tCrL = thr_mma.partition_fragment_B(sL);
+  auto s2r_copy_x = make_tiled_copy_A(typename Traits::SmemCopyAtom{}, mma);
+  auto s2r_copy_l = make_tiled_copy_B(typename Traits::SmemCopyAtom{}, mma);
+  auto s2r_thr_x = s2r_copy_x.get_thread_slice(tid);
+  auto s2r_thr_l = s2r_copy_l.get_thread_slice(tid);
+  auto tCsX = s2r_thr_x.partition_S(as_position_independent_swizzle_tensor(sX));
+  auto tCsL = s2r_thr_l.partition_S(as_position_independent_swizzle_tensor(sL));
+  auto tCrX_view = s2r_thr_x.retile_D(tCrX);
+  auto tCrL_view = s2r_thr_l.retile_D(tCrL);
+
+  uint4 x_regs[2][kXPerThread];
+  uint4 l_regs[2][kLPerThread];
+  auto load_tile = [&](int kt, auto buf_tag) {
+    constexpr int buf = decltype(buf_tag)::value;
+    const int k0 = kt * kBK;
+    const bool from_a = k0 < K_a;
+    const cutlass::bfloat16_t *src = from_a ? input_a : input_b;
+    const int src_k = from_a ? K_a : K_b;
+    const int src_col = from_a ? k0 : (k0 - K_a);
+#pragma unroll
+    for (int i = 0; i < kXPerThread; ++i) {
+      const int chunk = tid + i * kW8A8QuantThreads;
+      if constexpr (kXChunks % kW8A8QuantThreads != 0) {
+        if (chunk >= kXChunks) break;
+      }
+      const int row = chunk / kChunksPerRow;
+      const int g_row = m0 + row;
+      x_regs[buf][i] = (g_row < M_in)
+                         ? *reinterpret_cast<uint4 const *>(
+                             src + static_cast<int64_t>(g_row) * src_k + src_col + s_col)
+                         : make_uint4(0u, 0u, 0u, 0u);
+    }
+    if constexpr (kRank > 0) {
+#pragma unroll
+      for (int i = 0; i < kLPerThread; ++i) {
+        const int chunk = tid + i * kW8A8QuantThreads;
+        if constexpr (kLChunks % kW8A8QuantThreads != 0) {
+          if (chunk >= kLChunks) break;
+        }
+        const int row = chunk / kChunksPerRow;
+        l_regs[buf][i] =
+          *reinterpret_cast<uint4 const *>(lora_down + static_cast<int64_t>(row) * K + k0 + s_col);
+      }
+    }
+  };
+
+  auto process_tile = [&](int kt, auto buf_tag) {
+    constexpr int buf = decltype(buf_tag)::value;
+    const int k0 = kt * kBK;
+    if constexpr (kRank > 0) {
+#pragma unroll
+      for (int i = 0; i < kXPerThread; ++i) {
+        w8a8_st_shared_u128(sx_addr[i], x_regs[buf][i]);
+      }
+#pragma unroll
+      for (int i = 0; i < kLPerThread; ++i) {
+        w8a8_st_shared_u128(sl_addr[i], l_regs[buf][i]);
+      }
+    }
+    if (kt + 1 < kt_end) load_tile(kt + 1, Int<buf ^ 1>{});
+    if constexpr (kRank > 0) {
+      __syncthreads();
+      copy(s2r_copy_x, tCsX, tCrX_view);
+      copy(s2r_copy_l, tCsL, tCrL_view);
+      cute::gemm(mma, tCrX, tCrL, tCrD);
+      if (kt + 1 < kt_end) __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < kXPerThread; ++i) {
+      const int row = (tid + i * kW8A8QuantThreads) / kChunksPerRow;
+      const int64_t offset = static_cast<int64_t>(m0 + row) * K + k0 + s_col;
+      W8A8Vec8BF16 x;
+      x.raw = x_regs[buf][i];
+      float values[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) values[j] = static_cast<float>(x.elem[j]);
+      w8a8_store_e4m3x8(output + offset, values, inv_scale[i]);
+    }
+  };
+
+  load_tile(kt_begin, Int<0>{});
+  for (int kt = kt_begin; kt < kt_end; kt += 2) {
+    process_tile(kt, Int<0>{});
+    if (kt + 1 < kt_end) process_tile(kt + 1, Int<1>{});
+  }
+
+  if constexpr (kRank > 0) {
+    auto cD = make_identity_tensor(Shape<Int<kBM>, Int<kRank>>{});
+    auto tScD = thr_mma.partition_C(cD);
+    const int64_t split_offset = static_cast<int64_t>(blockIdx.y) * gridDim.x * kBM * kRank;
+#pragma unroll
+    for (int i = 0; i < size(tCrD); i += 2) {
+      const int row = m0 + get<0>(tScD(i));
+      const int col = get<1>(tScD(i));
+      const int64_t index = static_cast<int64_t>(row) * kRank + col;
+      if (lora_scratch != nullptr) {
         *reinterpret_cast<float2 *>(lora_scratch + split_offset + index) =
           make_float2(tCrD(i), tCrD(i + 1));
       } else {
@@ -333,6 +508,59 @@ static __global__ void quantize_w8a8_finalize_kernel(float const *__restrict__ l
   }
 }
 
+// Deterministic reduction of the per-tile partial row maxima emitted by the fused GEMM
+// epilogues. Real rows use the exact same clamp + division as the amax kernel, so the scales
+// match a producer run without the partial buffer bit for bit; padded rows get eps/448.
+// Each block reduces 32 rows with eight partial-chunk workers so the 192 partials are read
+// coalesced with 8x the parallelism of a single-thread-per-row loop.
+template <bool kCombine>
+__device__ __forceinline__ void partial_amax_reduce_body(float const *__restrict__ partial,
+                                                         float *__restrict__ ascales,
+                                                         int n_partials, int M_in, int M) {
+  constexpr int kChunkWorkers = kW8A8QuantThreads / 32;
+  const int lane = threadIdx.x % 32;
+  const int y = threadIdx.x / 32;
+  const int m = static_cast<int>(blockIdx.x) * 32 + lane;
+  float local = 0.0f;
+  if (m < M_in) {
+    for (int i = y; i < n_partials; i += kChunkWorkers) {
+      local = fmaxf(local, partial[static_cast<int64_t>(i) * M + m]);
+    }
+  }
+  __shared__ float scratch[kChunkWorkers][32];
+  scratch[y][lane] = local;
+  __syncthreads();
+  if (y == 0 && m < M) {
+    if (m >= M_in) {
+      ascales[m] = kW8A8QuantEps / 448.0f;
+    } else {
+      float max_t = 0.0f;
+#pragma unroll
+      for (int j = 0; j < kChunkWorkers; ++j) {
+        max_t = fmaxf(max_t, scratch[j][lane]);
+      }
+      const float ascale = fmaxf(max_t, kW8A8QuantEps) / 448.0f;
+      if constexpr (kCombine) {
+        ascales[m] = fmaxf(ascales[m], ascale);
+      } else {
+        ascales[m] = ascale;
+      }
+    }
+  }
+}
+
+static __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
+  reduce_partial_amax_kernel(float const *__restrict__ partial, float *__restrict__ ascales,
+                             int n_partials, int M_in, int M) {
+  partial_amax_reduce_body<false>(partial, ascales, n_partials, M_in, M);
+}
+
+static __global__ void __launch_bounds__(kW8A8QuantThreads, 1)
+  combine_concat_amax_kernel(float *__restrict__ ascales, float const *__restrict__ partial,
+                             int n_partials, int M_in, int M) {
+  partial_amax_reduce_body<true>(partial, ascales, n_partials, M_in, M);
+}
+
 /// Number of active K splits for the fused producer: fills one full GPU wave (no tail wave at 1
 /// CTA/SM), caps small-M split depth at 32 to bound finalize cost, and guarantees every launched
 /// split covers at least one K tile.
@@ -358,10 +586,11 @@ inline int w8a8_quant_k_splits(int M, int K) {
  * :param K: Channel count, a multiple of 64.
  * :param stream: CUDA stream for the launch.
  */
-template <int kRank>
+template <int kRank, bool kIdentitySmooth>
 void launch_quantize_w8a8(void const *input, void const *smooth, void const *lora_down,
                           void *output, float *ascales, void *lora_act, float *lora_scratch,
-                          int M_in, int M, int K, cudaStream_t stream) {
+                          int M_in, int M, int K, cudaStream_t stream,
+                          float const *partial_amax = nullptr, int n_partials = 0) {
   using Traits = W8A8QuantTraits<kRank>;
   // Rank 0 has no D to reduce, so it always splits K for the extra CTAs; ranked runs split exactly
   // when the dispatcher supplied the FP32 scratch that the finalize pass reduces.
@@ -369,10 +598,17 @@ void launch_quantize_w8a8(void const *input, void const *smooth, void const *lor
   float *scratch = splits > 1 ? lora_scratch : nullptr;
   const int nKt = K / kW8A8QuantBK;
   const int tiles_per_split = (nKt + splits - 1) / splits;
-  quantize_w8a8_amax_kernel<<<M, kW8A8QuantThreads, 0, stream>>>(
-    static_cast<cutlass::bfloat16_t const *>(input),
-    static_cast<cutlass::bfloat16_t const *>(smooth), ascales, M_in, K);
-  quantize_w8a8_kernel<kRank>
+  if (partial_amax != nullptr) {
+    const int blocks = (M + 31) / 32;
+    reduce_partial_amax_kernel<<<blocks, kW8A8QuantThreads, 0, stream>>>(partial_amax, ascales,
+                                                                         n_partials, M_in, M);
+  } else {
+    const int amax_blocks = (M + (kW8A8QuantThreads / 32) - 1) / (kW8A8QuantThreads / 32);
+    quantize_w8a8_amax_kernel<kIdentitySmooth><<<amax_blocks, kW8A8QuantThreads, 0, stream>>>(
+      static_cast<cutlass::bfloat16_t const *>(input),
+      static_cast<cutlass::bfloat16_t const *>(smooth), ascales, M_in, M, K);
+  }
+  quantize_w8a8_kernel<kRank, kIdentitySmooth>
     <<<dim3(M / kW8A8QuantBM, splits), kW8A8QuantThreads, Traits::kSmemBytes, stream>>>(
       static_cast<cutlass::bfloat16_t const *>(input),
       static_cast<cutlass::bfloat16_t const *>(smooth),
@@ -382,6 +618,78 @@ void launch_quantize_w8a8(void const *input, void const *smooth, void const *lor
     const int64_t count = static_cast<int64_t>(M) * kRank;
     const int blocks = static_cast<int>(((count >> 2) + kW8A8QuantThreads - 1) / kW8A8QuantThreads);
     quantize_w8a8_finalize_kernel<<<blocks, kW8A8QuantThreads, 0, stream>>>(
+      lora_scratch, static_cast<cutlass::bfloat16_t *>(lora_act), count, splits);
+  }
+}
+
+/**
+ * Launch the D-only producer: computes the BF16 LoRA-down term with the exact same tile loop,
+ * split-K schedule and finalize order as the full producer, skipping quantization entirely.
+ *
+ * :param input: BF16 activation [M_in,K].
+ * :param lora_down: BF16 [rank,K] down projection.
+ * :param lora_act: BF16 destination [M,rank].
+ * :param lora_scratch: Optional FP32 [splits,M,rank] scratch.
+ * :param M_in: Logical rows; M: padded rows, a multiple of 128; K: a multiple of 64.
+ * :param stream: CUDA stream for the launch.
+ */
+template <int kRank>
+void launch_lora_down_w8a8(void const *input, void const *lora_down, void *lora_act,
+                           float *lora_scratch, int M_in, int M, int K, cudaStream_t stream) {
+  using Traits = W8A8QuantTraits<kRank>;
+  const int splits = lora_scratch == nullptr ? 1 : w8a8_quant_k_splits(M, K);
+  float *scratch = splits > 1 ? lora_scratch : nullptr;
+  const int nKt = K / kW8A8QuantBK;
+  const int tiles_per_split = (nKt + splits - 1) / splits;
+  quantize_w8a8_kernel<kRank, true, false>
+    <<<dim3(M / kW8A8QuantBM, splits), kW8A8QuantThreads, Traits::kSmemBytes, stream>>>(
+      static_cast<cutlass::bfloat16_t const *>(input), nullptr,
+      static_cast<cutlass::bfloat16_t const *>(lora_down), nullptr, nullptr,
+      static_cast<cutlass::bfloat16_t *>(lora_act), scratch, M_in, K, tiles_per_split);
+  if (splits > 1) {
+    const int64_t count = static_cast<int64_t>(M) * kRank;
+    const int blocks = static_cast<int>(((count >> 2) + kW8A8QuantThreads - 1) / kW8A8QuantThreads);
+    quantize_w8a8_finalize_kernel<<<blocks, kW8A8QuantThreads, 0, stream>>>(
+      lora_scratch, static_cast<cutlass::bfloat16_t *>(lora_act), count, splits);
+  }
+}
+
+/**
+ * Launch the two-input concat producer for [input_a | input_b].
+ *
+ * :param input_a: BF16 [M_in,K_a]; input_b: BF16 [M,K_b]; lora_down: BF16 [rank,K_a+K_b].
+ * :param output: E4M3 destination [M,K_a+K_b]; ascales: FP32 [M]; lora_act: BF16 [M,rank].
+ * :param partial_b: FP32 [n_partials,M] partial row maxima of input_b.
+ * :param stream: CUDA stream for the launch.
+ */
+template <int kRank>
+void launch_quantize_w8a8_concat(void const *input_a, void const *input_b, void const *lora_down,
+                                 void *output, float *ascales, void *lora_act, float *lora_scratch,
+                                 float const *partial_b, int n_partials, int M_in, int M, int K_a,
+                                 int K_b, cudaStream_t stream) {
+  using Traits = W8A8QuantTraits<kRank>;
+  const int K = K_a + K_b;
+  const int splits = kRank > 0 && lora_scratch == nullptr ? 1 : w8a8_quant_k_splits(M, K);
+  float *scratch = splits > 1 ? lora_scratch : nullptr;
+  const int nKt = K / kW8A8QuantBK;
+  const int tiles_per_split = (nKt + splits - 1) / splits;
+  const int amax_blocks = (M + (kW8A8QuantThreads / 32) - 1) / (kW8A8QuantThreads / 32);
+  quantize_w8a8_amax_kernel<true><<<amax_blocks, kW8A8QuantThreads, 0, stream>>>(
+    static_cast<cutlass::bfloat16_t const *>(input_a), nullptr, ascales, M_in, M, K_a);
+  const int blocks = (M + 31) / 32;
+  combine_concat_amax_kernel<<<blocks, kW8A8QuantThreads, 0, stream>>>(ascales, partial_b,
+                                                                       n_partials, M_in, M);
+  quantize_w8a8_concat_kernel<kRank>
+    <<<dim3(M / kW8A8QuantBM, splits), kW8A8QuantThreads, Traits::kSmemBytes, stream>>>(
+      static_cast<cutlass::bfloat16_t const *>(input_a),
+      static_cast<cutlass::bfloat16_t const *>(input_b),
+      static_cast<cutlass::bfloat16_t const *>(lora_down), static_cast<uint8_t *>(output), ascales,
+      static_cast<cutlass::bfloat16_t *>(lora_act), scratch, M_in, K_a, K_b, tiles_per_split);
+  if (kRank > 0 && splits > 1) {
+    const int64_t count = static_cast<int64_t>(M) * kRank;
+    const int fblocks =
+      static_cast<int>(((count >> 2) + kW8A8QuantThreads - 1) / kW8A8QuantThreads);
+    quantize_w8a8_finalize_kernel<<<fblocks, kW8A8QuantThreads, 0, stream>>>(
       lora_scratch, static_cast<cutlass::bfloat16_t *>(lora_act), count, splits);
   }
 }
