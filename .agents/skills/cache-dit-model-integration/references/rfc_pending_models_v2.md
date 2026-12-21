@@ -3,6 +3,8 @@
 **This is the primary entry point for RFC model-support tracking and pending-model selection.**
 The previous [`rfc_pending_models.md`](./rfc_pending_models.md) is kept as a **historical reference only** (it is large and carries the detailed per-model notes, old R.5 records and dated analysis); do not add new pending models or status changes there.
 
+Return to [`../SKILL.md`](../SKILL.md) for the integration workflow; see [`./model_download.md`](./model_download.md) for fetching the model weights (ModelScope first, HF fallback).
+
 - Last refreshed: **2026-12-21** (diffusers HEAD `5655ab656`, `0.44.0.dev0`; latest release tag `v0.43.0`; cache-dit `594a9f81`).
 - Scope: models not yet supported by cache-dit, covering both (a) newly added diffusers pipelines/transformers and (b) community-hot models without a diffusers implementation. "Supported" means a registered `BlockAdapterRegister` prefix resolves the model's pipeline/transformer class and the repo has the expected CLI/docs/matrix coverage.
 - Refresh method: `git log <last-tag>..HEAD --diff-filter=A -- src/diffusers/pipelines src/diffusers/modular_pipelines src/diffusers/models/transformers`, cross-checked against `BlockAdapterRegister.register(...)` prefixes, `_relaxed_assert` strict class checks, `src/cache_dit/cli/models/`, and `docs/README.md`. Re-check the dispatch pitfalls in v1 `§R.9` before adding any prefix that shares a family name.
