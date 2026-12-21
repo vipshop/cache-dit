@@ -53,9 +53,14 @@
   },
   detail/.style={font=\sffamily\fontsize{6.6}{8.0}\selectfont, text=muted, align=center},
   flow/.style={-{Stealth[length=2.1mm,width=1.6mm]}, line width=0.75pt, draw=muted},
+  flowblue/.style={flow, draw=blue},
   flowteal/.style={flow, draw=teal},
   flowgold/.style={flow, draw=gold},
-  flowgreen/.style={flow, draw=green}
+  flowgreen/.style={flow, draw=green},
+  dispatchlabel/.style={
+    font=\sffamily\bfseries\fontsize{6.3}{7.4}\selectfont,
+    text=ink, inner sep=1.2pt, fill=panelfill, rounded corners=1pt
+  }
 ]
 
   \path[use as bounding box] (-0.05,1.70) rectangle (23.18,14.85);
@@ -167,6 +172,12 @@
   \draw[flow] (summary.north |- manager.south) -- (summary.north);
   \draw[flowteal] (v2stats.north |- manager.south) -- (v2stats.north);
   \end{scope}
+
+  % Dispatch paths from CachedAdapter.cachify to the V1/V2 execution engines.
+  \draw[flowblue] ($(cachify.south)+(-2.10,0)$) -- ++(0,-0.75) -| (unified.north);
+  \draw[flowteal] ($(cachify.south)+(2.10,0)$) -- ++(0,-0.75) -| (coordinator.north);
+  \node[dispatchlabel] at (10.80,10.70) {v1 (per-stack dispatch)};
+  \node[dispatchlabel, fill=none] at (19.75,10.98) {v2 (per-block dispatch)};
 
 \end{tikzpicture}
 \end{document}
