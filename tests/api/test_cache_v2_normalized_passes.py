@@ -1033,3 +1033,88 @@ def test_normalized_parallel_planners_install_required_passes_without_legacy_pat
   assert not getattr(bria2, "_is_patched", False)
   assert not hasattr(bria2, "_orig_layers")
   assert "layers.*" in bria2_plan and "layers.0" in bria2_plan
+
+
+def test_v2_auto_explicit_compatible_contract_keeps_registered_surface():
+  from cache_dit.caching.block_adapters.auto_block_adapters import AutoBlockAdapter
+  from cache_dit.caching.v2.contracts import V2Contract
+
+  transformer, inputs = basic._build("hidream")
+  surface = BlockAdapterRegister.get_adapter(transformer).v2_contract.normalized_surface
+  adapter = AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=inputs,
+    probe_now=True,
+    cache_mode="v2",
+    probe_fake=False,
+    stacks_policy="longest",
+    v2_contract=V2Contract(readonly_names=surface.readonly_names),
+  )
+  assert adapter.v2_contract.normalized_surface.surface_id == "hidream.v2"
+  assert adapter.v2_contract.readonly_names == surface.readonly_names
+  assert adapter.v2_normalization is not None
+  assert transformer._cache_dit_normalization.surface_id == "hidream.v2"
+  assert adapter.v2_unsupported_reason is None
+
+
+def test_v2_auto_explicit_conflicting_contract_fails_closed_for_required_surface():
+  from cache_dit.caching.block_adapters.auto_block_adapters import AutoBlockAdapter
+  from cache_dit.caching.v2.contracts import V2Contract
+
+  transformer, inputs = basic._build("hidream")
+  adapter = AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=inputs,
+    probe_now=True,
+    cache_mode="v2",
+    probe_fake=False,
+    stacks_policy="longest",
+    v2_contract=V2Contract(force_compute_all=True),
+  )
+  assert adapter.v2_contract.normalized_surface.surface_id == "stock"
+  assert adapter.v2_normalization is None
+  assert "requires a registered normalized surface" in adapter.v2_unsupported_reason
+  assert getattr(transformer, "_cache_dit_normalization", None) is None
+  with pytest.raises(NotImplementedError, match="requires a registered normalized surface"):
+    cache_dit.enable_cache(adapter, cache_config=_config())
+
+
+def test_v2_auto_explicit_recipe_is_applied_before_probe():
+  from cache_dit.caching.block_adapters.auto_block_adapters import AutoBlockAdapter
+
+  transformer, inputs = basic._build("hidream")
+  registered = BlockAdapterRegister.get_adapter(transformer)
+  adapter = AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=inputs,
+    probe_now=True,
+    cache_mode="v2",
+    probe_fake=False,
+    stacks_policy="longest",
+    v2_contract=registered.v2_contract,
+    v2_normalization=registered.v2_normalization,
+  )
+  assert transformer._cache_dit_normalization.surface_id == "hidream.v2"
+  assert adapter.v2_contract.normalized_surface.surface_id == "hidream.v2"
+  assert adapter.v2_normalization is registered.v2_normalization
+
+
+def test_v2_auto_optional_surface_conflict_keeps_explicit_contract():
+  from cache_dit.caching.block_adapters.auto_block_adapters import AutoBlockAdapter
+  from cache_dit.caching.v2.contracts import V2Contract
+
+  transformer, inputs = basic._build("flux")
+  adapter = AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=inputs,
+    probe_now=True,
+    cache_mode="v2",
+    probe_fake=False,
+    stacks_policy="longest",
+    v2_contract=V2Contract(force_compute_all=True),
+  )
+  assert adapter.v2_contract.normalized_surface.surface_id == "stock"
+  assert adapter.v2_contract.force_compute_all is True
+  assert adapter.v2_normalization is None
+  assert adapter.v2_unsupported_reason is None
+  assert getattr(transformer, "_cache_dit_normalization", None) is None

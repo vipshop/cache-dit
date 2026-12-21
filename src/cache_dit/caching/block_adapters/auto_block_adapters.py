@@ -238,6 +238,20 @@ _MUTATING_METHODS = frozenset({
   "reverse",
 })
 
+# v2 also recognizes set/deque mutators; the v1 collapsed-loop check keeps its historical table.
+_V2_MUTATING_METHODS = _MUTATING_METHODS | frozenset({
+  "add",
+  "discard",
+  "difference_update",
+  "intersection_update",
+  "symmetric_difference_update",
+  "appendleft",
+  "extendleft",
+  "popleft",
+  "rotate",
+  "popitem",
+})
+
 
 def _iterates_stack(node: ast.AST, stack_name: str) -> bool:
   """Whether an expression iterates the block list named `stack_name`.
@@ -280,6 +294,133 @@ def _iterates_stack(node: ast.AST, stack_name: str) -> bool:
   return False
 
 
+def _stack_relative_path(node: ast.AST) -> Optional[str]:
+  """Dotted attribute path of a stack expression, without the leading `self.`.
+
+  :param node: Expression to flatten.
+  :returns: Relative path such as `blocks` or `mode_blocks.image`, or None.
+  """
+
+  parts = []
+  current = node
+  while isinstance(current, ast.Attribute):
+    parts.append(current.attr)
+    current = current.value
+  if isinstance(current, ast.Name) and current.id == "self":
+    return ".".join(reversed(parts))
+  return None
+
+
+def _stack_expr_matches(node: ast.AST, stack_name: str, aliases: frozenset = frozenset()) -> bool:
+  """Whether an expression names the block stack `stack_name`, directly or through an alias.
+
+  :param node: Expression to inspect.
+  :param stack_name: Dotted attribute path of the stack, e.g. `mode_blocks.image`.
+  :param aliases: Local names assigned from the stack earlier in the function.
+  :returns: Whether the expression reads that stack (or a subscript/slice of it).
+  """
+
+  if isinstance(node, ast.Name):
+    return node.id in aliases
+  if isinstance(node, ast.Attribute):
+    return _stack_relative_path(node) == stack_name
+  if isinstance(node, ast.Subscript):
+    base = node.value
+    if _stack_expr_matches(base, stack_name, aliases):
+      return True
+    base_path = _stack_relative_path(base)
+    if base_path is not None:
+      index = node.slice
+      if isinstance(index, ast.Constant) and isinstance(index.value, str):
+        return f"{base_path}.{index.value}" == stack_name
+  return False
+
+
+def _stack_aliases(tree: ast.AST, stack_name: str) -> Set[str]:
+  """Local names a function assigns from the block stack.
+
+  :param tree: Parsed function source.
+  :param stack_name: Dotted attribute path of the stack.
+  :returns: Local alias names, including chained assignments.
+  """
+
+  aliases: Set[str] = set()
+  changed = True
+  while changed:
+    changed = False
+    for node in ast.walk(tree):
+      if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        target, value = node.targets[0], node.value
+      elif isinstance(node, ast.AnnAssign) and node.value is not None:
+        target, value = node.target, node.value
+      else:
+        continue
+      if not isinstance(target, ast.Name) or target.id in aliases:
+        continue
+      if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript)):
+        matches = _stack_expr_matches(value, stack_name, frozenset(aliases))
+      elif isinstance(value, ast.Call) and _callee_root(
+          value.func) in ("list", "tuple", "reversed", "iter", "sorted"):
+        matches = _iterates_stack_expr(value, stack_name, frozenset(aliases))
+      elif isinstance(value, (ast.ListComp, ast.GeneratorExp)):
+        matches = _iterates_stack_expr(value, stack_name, frozenset(aliases))
+      else:
+        matches = False
+      if matches:
+        aliases.add(target.id)
+        changed = True
+  return aliases
+
+
+def _iterates_stack_expr(expr: ast.AST, stack_name: str, aliases: frozenset) -> bool:
+  """Whether an expression references the block stack, directly or through an alias.
+
+  :param expr: Expression to inspect.
+  :param stack_name: Dotted attribute path of the stack.
+  :param aliases: Local alias names.
+  :returns: Whether any subexpression reads the stack.
+  """
+
+  return any(_stack_expr_matches(sub, stack_name, aliases) for sub in ast.walk(expr))
+
+
+def _callee_is_stack_index(callee: ast.AST, stack_name: str, aliases: frozenset) -> bool:
+  """Whether a call callee is an indexed access into the block stack.
+
+  :param callee: The `func` of a call.
+  :param stack_name: Dotted attribute path of the stack.
+  :param aliases: Local alias names.
+  :returns: Whether the callee indexes the stack (`self.blocks[i](...)`).
+  """
+
+  return isinstance(callee, ast.Subscript) and _stack_expr_matches(callee.value, stack_name,
+                                                                   aliases)
+
+
+def _is_block_loop(loop: ast.AST, stack_name: str, aliases: frozenset) -> bool:
+  """Whether a `for` or `while` loop walks the block stack and calls a block.
+
+  :param loop: Loop node to inspect.
+  :param stack_name: Dotted attribute path of the stack.
+  :param aliases: Local alias names.
+  :returns: Whether the loop is a block loop.
+  """
+
+  if isinstance(loop, (ast.For, ast.AsyncFor)):
+    header = _iterates_stack_expr(loop.iter, stack_name, aliases)
+  elif isinstance(loop, ast.While):
+    header = _iterates_stack_expr(loop.test, stack_name, aliases)
+  else:
+    return False
+  if not _uses_loop_target(loop, stack_name, aliases):
+    return False
+  if header:
+    return True
+  return any(
+    isinstance(node, ast.Call) and _callee_is_stack_index(node.func, stack_name, aliases)
+    for node in ast.walk(loop))
+
+
 def _callee_root(node: ast.AST) -> Optional[str]:
   """Name a call's callee ultimately resolves to, looking through attribute and index access.
 
@@ -307,24 +448,27 @@ def _is_checkpoint_call(node: ast.Call) -> bool:
   return isinstance(func, ast.Attribute) and "checkpoint" in func.attr
 
 
-def _loop_target_names(loop: ast.For) -> set:
-  """Names the `for` loop binds, including every element of a tuple target.
+def _loop_target_names(loop: ast.AST) -> set:
+  """Names the loop binds, including every element of a tuple target.
 
-  :param loop: The `for` loop to read.
+  :param loop: The loop to read (`while` binds no target).
   :returns: The bound names.
   """
 
-  return {node.id for node in ast.walk(loop.target) if isinstance(node, ast.Name)}
+  target = getattr(loop, "target", None)
+  if target is None:
+    return set()
+  return {node.id for node in ast.walk(target) if isinstance(node, ast.Name)}
 
 
-def _loop_element_name(loop: ast.For) -> Optional[str]:
+def _loop_element_name(loop: ast.AST) -> Optional[str]:
   """Name the loop binds the block itself to.
 
-  :param loop: The `for` loop to read.
+  :param loop: The loop to read.
   :returns: The name, or `None` when the target is not a plain name or a tuple of them.
   """
 
-  target = loop.target
+  target = getattr(loop, "target", None)
   if isinstance(target, ast.Name):
     return target.id
   if isinstance(target, ast.Tuple) and target.elts:
@@ -431,25 +575,35 @@ def _switched_on(value: Any) -> bool:
   return True
 
 
-def _uses_loop_target(loop: ast.For) -> bool:
-  """Whether the loop body calls the variable the loop binds.
+def _uses_loop_target(loop: ast.AST,
+                      stack_name: Optional[str] = None,
+                      aliases: frozenset = frozenset()) -> bool:
+  """Whether the loop body calls a block.
 
   A loop that only reads the stack's length builds a mask or a table and never calls a block, so its
   statements are not the block loop's and must not be judged as such.
 
-  :param loop: The `for` loop to scan.
-  :returns: Whether the loop target is called, or handed to a call such as a checkpointing helper.
+  :param loop: The loop to scan.
+  :param stack_name: Dotted attribute path of the block stack, when known.
+  :param aliases: Local alias names for the stack.
+  :returns: Whether a block callable is invoked directly, indexed or via a checkpoint helper.
   """
 
-  if not isinstance(loop.target, ast.Name):
+  target = getattr(loop, "target", None)
+  if target is None:
+    return bool(stack_name) and any(
+      _is_block_call(node, set(), stack_name, aliases) for node in ast.walk(loop))
+  if not isinstance(target, ast.Name):
     return True
-  name = loop.target.id
+  name = target.id
   for node in ast.walk(loop):
     if not isinstance(node, ast.Call):
       continue
     if _callee_root(node.func) == name:
       return True
     if any(isinstance(argument, ast.Name) and argument.id == name for argument in node.args):
+      return True
+    if stack_name and _callee_is_stack_index(node.func, stack_name, aliases):
       return True
   return False
 
@@ -531,41 +685,121 @@ def _stack_methods(transformer: torch.nn.Module) -> List[Any]:
 
 
 def _block_input_names(block: torch.nn.Module) -> Set[str]:
-  """Every parameter name the block's own forward accepts.
+  """Every named parameter the block's own forward accepts.
+
+  Variadic `*args` / `**kwargs` parameter names are not input names: a block called with `**kwargs`
+  receives the actual names from the call site, which the probe records separately.
 
   :param block: Block module to inspect.
   :returns: Parameter names, empty when the signature can not be read.
   """
 
   try:
-    return set(inspect.signature(block.forward).parameters) - {"self"}
+    parameters = inspect.signature(block.forward).parameters
   except (TypeError, ValueError):
     return set()
+  return {
+    name
+    for name, parameter in parameters.items()
+    if name != "self" and parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
+  }
 
 
-def _block_target_names(loop: ast.For) -> Set[str]:
+def _probe_call_input_names(calls: List[ProbeCall]) -> Set[str]:
+  """Input names observed across probe calls, including kwargs on a `**kwargs` block.
+
+  :param calls: Probe calls of one stack.
+  :returns: Names the block received, as keyword, bound or positional arguments.
+  """
+
+  names: Set[str] = set()
+  for call in calls:
+    for mapping in (call.tensor_kwargs, call.non_tensor_kwargs, call.scalar_kwargs,
+                    call.object_kwargs, call.bound_tensor_args, call.bound_scalar_args,
+                    call.bound_object_args):
+      names.update(mapping)
+    names.update(call.positional_names)
+  names.discard("self")
+  names.discard("args")
+  names.discard("kwargs")
+  return names
+
+
+def _names_in_target(target: ast.AST) -> Set[str]:
+  """Every name bound by a target node.
+
+  :param target: Assignment or loop target.
+  :returns: Bound names.
+  """
+
+  return {node.id for node in ast.walk(target) if isinstance(node, ast.Name)}
+
+
+def _block_target_names(loop: ast.AST,
+                        stack_name: Optional[str] = None,
+                        aliases: frozenset = frozenset()) -> Set[str]:
   """Names that can be the block callable bound by the loop header.
 
   `enumerate(...)` binds the index first and the block last, so passing the index to an unrelated
-  method call such as `index.bit_length()` must not look like a block invocation.
+  method call such as `index.bit_length()` must not look like a block invocation. For `zip(...)` and
+  `enumerate(...)` the position that comes from the stack decides which target name is the block.
 
-  :param loop: The `for` loop to inspect.
+  :param loop: The loop to inspect.
+  :param stack_name: Dotted attribute path of the block stack, when known.
+  :param aliases: Local alias names for the stack.
   :returns: Candidate block names.
   """
 
-  element = _loop_element_name(loop)
-  return {element} if element else _loop_target_names(loop)
+  target = getattr(loop, "target", None)
+  if target is None:
+    return set()
+  if isinstance(target, ast.Name):
+    if (stack_name and isinstance(loop, ast.For) and isinstance(loop.iter, ast.Call)
+        and _callee_root(loop.iter.func) == "range"
+        and _iterates_stack_expr(loop.iter, stack_name, aliases)):
+      return set()
+    return {target.id}
+  if not isinstance(target, (ast.Tuple, ast.List)):
+    return set()
+  if stack_name is None:
+    element = _loop_element_name(loop)
+    return {element} if element else _loop_target_names(loop)
+  iterable = getattr(loop, "iter", None)
+  if not isinstance(iterable, ast.Call):
+    return _loop_target_names(loop)
+  callee = _callee_root(iterable.func)
+  if callee == "enumerate" and iterable.args:
+    if not _iterates_stack_expr(iterable.args[0], stack_name, aliases):
+      return set()
+    if len(target.elts) >= 2:
+      return _names_in_target(target.elts[1])
+    return set()
+  if callee == "zip":
+    names: Set[str] = set()
+    for index, argument in enumerate(iterable.args):
+      if not _iterates_stack_expr(argument, stack_name, aliases):
+        continue
+      if index < len(target.elts):
+        names |= _names_in_target(target.elts[index])
+    return names
+  return _loop_target_names(loop)
 
 
-def _is_block_call(node: ast.AST, loop_targets: Set[str]) -> bool:
+def _is_block_call(node: ast.AST,
+                   loop_targets: Set[str],
+                   stack_name: Optional[str] = None,
+                   aliases: frozenset = frozenset()) -> bool:
   """Whether a call invokes the loop's block (directly or through a checkpoint helper).
 
   Passing the loop index to an unrelated call such as `kv_cache.get_double(index)` must not make
   that call look like a block invocation: only a checkpointing helper receives the block itself
-  as an argument.
+  as an argument. An indexed access into the stack itself (`self.blocks[i](...)`) is also a block
+  call, even when the loop binds only the index.
 
   :param node: AST node to inspect.
   :param loop_targets: Names bound by the loop header.
+  :param stack_name: Dotted attribute path of the block stack, when known.
+  :param aliases: Local alias names for the stack.
   :returns: Whether the node is a call carrying the loop target.
   """
 
@@ -573,8 +807,15 @@ def _is_block_call(node: ast.AST, loop_targets: Set[str]) -> bool:
     return False
   if _callee_root(node.func) in loop_targets:
     return True
-  return _is_checkpoint_call(node) and any(
-    isinstance(argument, ast.Name) and argument.id in loop_targets for argument in node.args)
+  if stack_name and _callee_is_stack_index(node.func, stack_name, aliases):
+    return True
+  if _is_checkpoint_call(node):
+    for argument in node.args:
+      if isinstance(argument, ast.Name) and argument.id in loop_targets:
+        return True
+      if stack_name and _callee_is_stack_index(argument, stack_name, aliases):
+        return True
+  return False
 
 
 def _assignment_targets(target: ast.AST) -> List[ast.AST]:
@@ -609,13 +850,152 @@ def _reference_paths(expr: Optional[ast.AST]) -> Set[str]:
   return paths
 
 
-def _expr_depends_on_stream(expr: Optional[ast.AST], stream_paths: Set[str],
-                            loop_targets: Set[str]) -> bool:
-  """Whether an expression reads an evolving stream or a block result.
+def _self_root_attribute(node: ast.AST) -> Optional[str]:
+  """First-level attribute of `self` an expression is rooted at.
+
+  `self.buffer`, `self.buffer[i]` and `self.nested.buffer` all resolve to the attribute a block
+  method reads or mutates.
+
+  :param node: Expression to inspect.
+  :returns: The attribute name, or None when the expression is not rooted at `self`.
+  """
+
+  while isinstance(node, (ast.Subscript, ast.Attribute)):
+    if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+        and node.value.id == "self"):
+      return node.attr
+    node = node.value
+  return None
+
+
+def _block_state_attributes(transformer: torch.nn.Module, stack_name: str) -> Optional[Set[str]]:
+  """Attributes a block stack updates outside `__init__`.
+
+  A block attribute that is only set at construction time is static metadata (`block.resnets`), not
+  per-forward state; treating it as state would reject loops that read it. Mutations through a
+  container (`self.buffer.append(...)`, `self.state["k"] = ...`) or `setattr(self, ...)` count as
+  updates too. When the block sources can not be inspected the result is None, which makes the
+  caller fail closed and treat every attribute read as state.
+
+  :param transformer: Transformer owning the stack.
+  :param stack_name: Dotted attribute path of the block stack.
+  :returns: Attributes assigned or mutated in block methods, or None when not inspectable.
+  """
+
+  stack = dict(transformer.named_modules()).get(stack_name)
+  if stack is None:
+    return None
+  attributes: Set[str] = set()
+  readable = False
+  for block in stack:
+    if not isinstance(block, torch.nn.Module):
+      continue
+    for klass in type(block).__mro__:
+      if klass in (torch.nn.Module, object):
+        break
+      for name, value in vars(klass).items():
+        if name.startswith("__") or not inspect.isfunction(value):
+          continue
+        try:
+          source = inspect.getsource(value)
+        except (OSError, TypeError):
+          continue
+        readable = True
+        try:
+          tree = ast.parse(textwrap.dedent(source))
+        except SyntaxError:
+          continue
+        aliases: Dict[str, str] = {}
+        for node in ast.walk(tree):
+          if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+            continue
+          attr = _self_root_attribute(node.value)
+          if attr is None:
+            continue
+          targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+          for target in targets:
+            if isinstance(target, ast.Name):
+              aliases[target.id] = attr
+        for node in ast.walk(tree):
+          if isinstance(node, ast.Assign):
+            targets = node.targets
+          elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets = [node.target]
+          elif isinstance(node, ast.Delete):
+            targets = node.targets
+          else:
+            targets = []
+          for target in targets:
+            for leaf in _assignment_targets(target):
+              attr = _self_root_attribute(leaf)
+              if attr is not None:
+                attributes.add(attr)
+          if not isinstance(node, ast.Call):
+            continue
+          func = node.func
+          if isinstance(func, ast.Attribute) and func.attr in _V2_MUTATING_METHODS:
+            attr = _self_root_attribute(func.value)
+            if attr is None and isinstance(func.value, ast.Name):
+              attr = aliases.get(func.value.id)
+            if attr is not None:
+              attributes.add(attr)
+          elif (isinstance(func, ast.Name) and func.id == "setattr" and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name) and node.args[0].id == "self"
+                and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)):
+            attributes.add(node.args[1].value)
+  return attributes if readable else None
+
+
+def _reads_block_state(expr: Optional[ast.AST],
+                       loop_targets: Set[str],
+                       stack_name: Optional[str],
+                       aliases: frozenset,
+                       state_attrs: Optional[Set[str]] = None) -> bool:
+  """Whether an expression reads state off a block object inside the loop.
+
+  A skipped block does not run its forward under cache v2, so a value it exposes as an attribute
+  (`block.last_scale`) is frozen on a hit even though the loop body still executes.
+
+  :param expr: Expression to inspect, or None.
+  :param loop_targets: Names bound by the loop header.
+  :param stack_name: Dotted attribute path of the block stack, when known.
+  :param aliases: Local alias names for the stack.
+  :param state_attrs: Attributes the block updates in its methods; None means any attribute.
+  :returns: Whether the expression reads `block.<attr>` or `self.blocks[i].<attr>`.
+  """
+
+  if expr is None:
+    return False
+  for node in ast.walk(expr):
+    if not isinstance(node, ast.Attribute) or not isinstance(node.ctx, ast.Load):
+      continue
+    if state_attrs is not None and node.attr not in state_attrs:
+      continue
+    base = node.value
+    if isinstance(base, ast.Name) and base.id in loop_targets:
+      return True
+    if (stack_name and isinstance(base, ast.Subscript)
+        and _callee_is_stack_index(base, stack_name, aliases)):
+      return True
+  return False
+
+
+def _expr_depends_on_stream(expr: Optional[ast.AST],
+                            stream_paths: Set[str],
+                            loop_targets: Set[str],
+                            stack_name: Optional[str] = None,
+                            aliases: frozenset = frozenset(),
+                            block_state: bool = False,
+                            state_attrs: Optional[Set[str]] = None) -> bool:
+  """Whether an expression reads an evolving stream, a block result or block state.
 
   :param expr: Expression to inspect, or None.
   :param stream_paths: Paths currently carrying the evolving hidden/encoder streams.
   :param loop_targets: Names bound by the loop header.
+  :param stack_name: Dotted attribute path of the block stack, when known.
+  :param aliases: Local alias names for the stack.
+  :param block_state: Whether block attribute reads count as state dependency.
+  :param state_attrs: Attributes the block updates in its methods; None means any attribute.
   :returns: Whether the expression depends on per-layer block output/stream data.
   """
 
@@ -623,7 +1003,53 @@ def _expr_depends_on_stream(expr: Optional[ast.AST], stream_paths: Set[str],
     return False
   if any(path in stream_paths for path in _reference_paths(expr)):
     return True
-  return any(_is_block_call(node, loop_targets) for node in ast.walk(expr))
+  if any(_is_block_call(node, loop_targets, stack_name, aliases) for node in ast.walk(expr)):
+    return True
+  return block_state and _reads_block_state(expr, loop_targets, stack_name, aliases, state_attrs)
+
+
+def _loop_block_state_paths(loop: ast.AST,
+                            loop_targets: Set[str],
+                            stack_name: Optional[str],
+                            aliases: frozenset,
+                            state_attrs: Optional[Set[str]] = None) -> Set[str]:
+  """Paths the loop derives from block state through local assignments.
+
+  A block attribute read often lands in a local before it is accumulated (`scale = block.scale;
+  scales.append(scale)`). Propagating those paths separately from the evolving streams keeps the
+  stream state machine untouched while still catching the two-hop accumulation.
+
+  :param loop: The loop to inspect.
+  :param loop_targets: Names bound by the loop header.
+  :param stack_name: Dotted attribute path of the block stack, when known.
+  :param aliases: Local alias names for the stack.
+  :param state_attrs: Attributes the block updates in its methods; None means any attribute.
+  :returns: Local paths carrying values derived from block attributes.
+  """
+
+  state_paths: Set[str] = set()
+  changed = True
+  while changed:
+    changed = False
+    for node in ast.walk(loop):
+      if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+        continue
+      value = node.value
+      if value is None:
+        continue
+      targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+      target_paths = [path for target in targets for path in _target_paths_for_assignment(target)]
+      if not target_paths:
+        continue
+      depends = (_reads_block_state(value, loop_targets, stack_name, aliases, state_attrs)
+                 or bool(_reference_paths(value) & state_paths))
+      if not depends:
+        continue
+      for path in target_paths:
+        if path not in state_paths:
+          state_paths.add(path)
+          changed = True
+  return state_paths
 
 
 def _is_container_literal(expr: ast.AST) -> bool:
@@ -657,25 +1083,30 @@ def _is_rebind_accumulation(expr: ast.AST, target_paths: List[str]) -> bool:
   return False
 
 
-def _loop_stream_state(loop: ast.For,
-                       loop_targets: Set[str],
-                       stream_names: Tuple[str, ...] = _STREAM_ARGS) -> Tuple[Set[str], Set[str]]:
+def _loop_stream_state(
+  loop: ast.AST,
+  loop_targets: Set[str],
+  stream_names: Tuple[str, ...] = _STREAM_ARGS,
+  stack_name: Optional[str] = None,
+  aliases: frozenset = frozenset()) -> Tuple[Set[str], Set[str]]:
   """Paths holding evolving streams inside a loop and paths serving as stream targets.
 
-  The stock loop keeps running under cache v2, so loop-local values, counters and arguments
-  derived from the loop index are recomputed for every layer and are safe. Only values derived
-  from the evolving streams (or a block call result) differ on a cache hit.
+  The stock loop keeps running under cache v2, so loop-local values, counters and arguments derived
+  from the loop index are recomputed for every layer and are safe. Only values derived from the
+  evolving streams (or a block call result) differ on a cache hit.
 
-  :param loop: The `for` loop to inspect.
+  :param loop: The loop to inspect.
   :param loop_targets: Names bound by the loop header.
   :param stream_names: Block parameter names carrying the cacheable streams.
-  :returns: `(stream_paths, evolving_targets)`.
+  :param stack_name: Dotted attribute path of the block stack, when known.
+  :param aliases: Local alias names for the stack.
+  :returns: Tuple of `(stream_paths, evolving_targets)`.
   """
 
   stream_paths = set(stream_names)
   evolving_targets = set(stream_names)
   for node in ast.walk(loop):
-    if not _is_block_call(node, loop_targets):
+    if not _is_block_call(node, loop_targets, stack_name, aliases):
       continue
     for keyword in node.keywords:
       if keyword.arg in stream_names:
@@ -697,7 +1128,7 @@ def _loop_stream_state(loop: ast.For,
       target_paths = [path for target in targets for path in _target_paths_for_assignment(target)]
       if not target_paths:
         continue
-      if not _expr_depends_on_stream(value, stream_paths, loop_targets):
+      if not _expr_depends_on_stream(value, stream_paths, loop_targets, stack_name, aliases):
         continue
       if _is_rebind_accumulation(value, target_paths):
         # `collected = collected + [hidden_states]` is an accumulation, not an alias.
@@ -749,10 +1180,12 @@ def _statement_expressions(statement: ast.stmt) -> List[ast.AST]:
     return [statement.value] if statement.value is not None else []
   if isinstance(statement, (ast.If, ast.While)):
     return [statement.test]
-  if isinstance(statement, ast.For):
+  if isinstance(statement, (ast.For, ast.AsyncFor)):
     return [statement.iter]
-  if isinstance(statement, ast.With):
+  if isinstance(statement, (ast.With, ast.AsyncWith)):
     return [item.context_expr for item in statement.items]
+  if isinstance(statement, ast.Delete):
+    return list(statement.targets)
   if isinstance(statement, ast.Assert):
     return [statement.test]
   return []
@@ -781,25 +1214,46 @@ def _nested_statement_blocks(statement: ast.stmt) -> List[List[ast.stmt]]:
   return blocks
 
 
-def _stream_accumulation_paths(loop: ast.For, stream_paths: Set[str], evolving_targets: Set[str],
-                               loop_targets: Set[str]) -> Dict[str, Tuple[int, str]]:
+def _stream_accumulation_paths(
+    loop: ast.AST,
+    stream_paths: Set[str],
+    evolving_targets: Set[str],
+    loop_targets: Set[str],
+    stack_name: Optional[str] = None,
+    aliases: frozenset = frozenset(),
+    state_attrs: Optional[Set[str]] = None) -> Dict[str, Tuple[int, str]]:
   """Paths the loop body accumulates from evolving stream data and state.
 
-  Only mutations whose written value depends on an evolving stream or block call can differ on a
-  cache hit; loop-local counters, index-keyed argument dicts and in-place stream writes are either
-  recomputed every layer or caught by the transport guard. Container mutation shapes include
-  `values.append(x)`, `values[i] = x`, `values += [x]` and the rebinding form
-  `values = values + [x]`. Guarded and nested statements are included because v2 runs the loop
-  body for every block.
+  Only mutations whose written value depends on an evolving stream, block call or block attribute
+  can differ on a cache hit; loop-local counters, index-keyed argument dicts and in-place stream
+  writes are either recomputed every layer or caught by the transport guard. Container mutation
+  shapes include `values.append(x)`, `values[i] = x`, `values += [x]` and the rebinding form `values
+  = values + [x]`. Guarded and nested statements are included because v2 runs the loop body for
+  every block.
 
-  :param loop: The `for` loop to scan.
+  :param loop: The loop to scan.
   :param stream_paths: Paths carrying the evolving hidden/encoder streams.
   :param evolving_targets: Paths that are stream targets rather than accumulators.
   :param loop_targets: Names bound by the loop header.
+  :param stack_name: Dotted attribute path of the block stack, when known.
+  :param aliases: Local alias names for the stack.
+  :param state_attrs: Attributes the block updates in its methods; None means any attribute.
   :returns: Mapping of accumulated path to `(lineno, source)`.
   """
 
   mutated: Dict[str, Tuple[int, str]] = {}
+  block_state_paths = _loop_block_state_paths(loop, loop_targets, stack_name, aliases, state_attrs)
+
+  def depends_on_state(expr: Optional[ast.AST]) -> bool:
+    if _expr_depends_on_stream(expr,
+                               stream_paths,
+                               loop_targets,
+                               stack_name,
+                               aliases,
+                               block_state=True,
+                               state_attrs=state_attrs):
+      return True
+    return bool(_reference_paths(expr) & block_state_paths)
 
   def record(path: Optional[str], node: ast.AST, source: str) -> None:
     if path and path not in evolving_targets:
@@ -811,7 +1265,7 @@ def _stream_accumulation_paths(loop: ast.For, stream_paths: Set[str], evolving_t
       if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
         value = statement.value
         targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-        if _expr_depends_on_stream(value, stream_paths, loop_targets):
+        if depends_on_state(value):
           for target in targets:
             for leaf in _assignment_targets(target):
               if isinstance(leaf, ast.Subscript):
@@ -826,15 +1280,13 @@ def _stream_accumulation_paths(loop: ast.For, stream_paths: Set[str], evolving_t
       for expression in _statement_expressions(statement):
         for node in ast.walk(expression):
           if (not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute)
-              or node.func.attr not in _MUTATING_METHODS):
+              or node.func.attr not in _V2_MUTATING_METHODS):
             continue
           path = _subscript_base_path(node.func.value)
           if path is None or path in evolving_targets:
             continue
           arguments = list(node.args) + [keyword.value for keyword in node.keywords]
-          if any(
-              _expr_depends_on_stream(argument, stream_paths, loop_targets)
-              for argument in arguments):
+          if any(depends_on_state(argument) for argument in arguments):
             record(path, node, source)
       for child in _nested_statement_blocks(statement):
         visit(child)
@@ -872,13 +1324,16 @@ def _subscript_base_path(node: ast.AST) -> Optional[str]:
   return _attribute_path(node)
 
 
-def _path_alias_groups(tree: ast.AST) -> Dict[str, Set[str]]:
+def _path_alias_groups(tree: ast.AST, protected: frozenset = frozenset()) -> Dict[str, Set[str]]:
   """Group paths that a simple assignment aliases to one another.
 
   `folder = collected` makes both names refer to the same container, so a mutation recorded on one
-  must match a consumption of the other.
+  must match a consumption of the other. `slot = buffers["out"]` is grouped with the container's
+  base path `buffers`, because both accumulation and consumption paths are recorded against that
+  base.
 
   :param tree: Parsed function source.
+  :param protected: Paths (the evolving streams) that must not join an alias group.
   :returns: Mapping from each aliased path to every path in its group.
   """
 
@@ -892,6 +1347,8 @@ def _path_alias_groups(tree: ast.AST) -> Dict[str, Set[str]]:
     return path
 
   def union(left: str, right: str) -> None:
+    if left in protected or right in protected:
+      return
     root_left, root_right = find(left), find(right)
     if root_left != root_right:
       parent[root_right] = root_left
@@ -903,8 +1360,12 @@ def _path_alias_groups(tree: ast.AST) -> Dict[str, Set[str]]:
     if not isinstance(target, (ast.Name, ast.Attribute)):
       continue
     target_path = _attribute_path(target)
-    value_path = (_attribute_path(node.value) if isinstance(node.value,
-                                                            (ast.Name, ast.Attribute)) else None)
+    value_path = None
+    if isinstance(node.value, (ast.Name, ast.Attribute)):
+      value_path = _attribute_path(node.value)
+    elif (isinstance(node.value, ast.Subscript) and isinstance(node.value.slice, ast.Constant)
+          and isinstance(node.value.slice.value, str)):
+      value_path = _subscript_base_path(node.value)
     if target_path and value_path and target_path != value_path:
       union(target_path, value_path)
 
@@ -965,16 +1426,19 @@ def _loop_derived_consumers(loop: ast.For, consumed: Set[str], aliases: Dict[str
   return known
 
 
-def _names_read_after_loop(loop: ast.For) -> Set[str]:
+def _names_read_after_loop(loop: ast.AST, tree: Optional[ast.AST] = None) -> Set[str]:
   """Paths the enclosing function reads once the loop has finished.
 
   A per-layer accumulation only corrupts a result when something consumes it afterwards: while the
   loop runs, cache v2 hands every skipped block the same reconstructed tensor, so a collection that
   nobody reads afterwards stays correct. The statements after the loop are collected along the chain
   of enclosing bodies, so a loop nested in an `if` or a `with` still sees the consumer that follows
-  the enclosing block.
+  the enclosing block. A local function or lambda defined in the same function is expanded to the
+  names it reads when its own name is read after the loop, which catches a closure consumer defined
+  before the loop.
 
-  :param loop: The `for` loop to scan.
+  :param loop: The loop to scan.
+  :param tree: Parsed source of the enclosing function, for local closure expansion.
   :returns: Dotted paths loaded after the loop.
   """
 
@@ -997,6 +1461,37 @@ def _names_read_after_loop(loop: ast.For) -> Set[str]:
           if path:
             read.add(path)
     node = getattr(node, "_cache_dit_parent_node", None)
+  if tree is None or not read:
+    return read
+  function_reads: Dict[str, Set[str]] = {}
+
+  def _loaded_names(nodes: List[ast.AST]) -> Set[str]:
+    names: Set[str] = set()
+    for root in nodes:
+      for sub in ast.walk(root):
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+          names.add(sub.id)
+        elif isinstance(sub, ast.Attribute) and isinstance(sub.ctx, ast.Load):
+          path = _attribute_path(sub)
+          if path:
+            names.add(path)
+    return names
+
+  for node in ast.walk(tree):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+      function_reads.setdefault(node.name, set()).update(_loaded_names(node.body))
+    elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Lambda):
+      for target in node.targets:
+        if isinstance(target, ast.Name):
+          function_reads.setdefault(target.id, set()).update(_loaded_names([node.value.body]))
+  changed = True
+  while changed:
+    changed = False
+    for name in list(read):
+      for dependency in function_reads.get(name, ()):
+        if dependency not in read:
+          read.add(dependency)
+          changed = True
   return read
 
 
@@ -1023,6 +1518,7 @@ def _check_v2_loop_body_accumulation(transformer: torch.nn.Module,
 
   details: List[str] = []
   seen: Set[Tuple[int, str]] = set()
+  parsed: List[Tuple[str, ast.AST]] = []
   for function in _stack_methods(transformer):
     try:
       source = inspect.getsource(function)
@@ -1033,27 +1529,61 @@ def _check_v2_loop_body_accumulation(transformer: torch.nn.Module,
     except SyntaxError:
       continue
     _annotate_parent_bodies(tree)
-    aliases = _path_alias_groups(tree)
+    parsed.append((function.__name__, tree))
+  self_reads: List[Set[str]] = []
+  for _, tree in parsed:
+    reads: Set[str] = set()
     for node in ast.walk(tree):
-      if not (isinstance(node, ast.For) and _iterates_stack(node.iter, stack_name)
-              and _uses_loop_target(node)):
+      if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+        path = _attribute_path(node)
+        if path and path.startswith("self."):
+          reads.add(path)
+    self_reads.append(reads)
+  state_attrs = _block_state_attributes(transformer, stack_name)
+  found_loop = False
+  for index, (method_name, tree) in enumerate(parsed):
+    other_self_reads = (set().union(*(reads for position, reads in enumerate(self_reads)
+                                      if position != index)) if len(parsed) > 1 else set())
+    protected = frozenset(stream_names)
+    aliases = _path_alias_groups(tree, protected)
+    stack_aliases = frozenset(_stack_aliases(tree, stack_name))
+    for node in ast.walk(tree):
+      if not _is_block_loop(node, stack_name, stack_aliases):
         continue
-      consumed = _names_read_after_loop(node)
-      loop_targets = _block_target_names(node)
-      stream_paths, evolving_targets = _loop_stream_state(node, loop_targets, stream_names)
-      accumulated = _stream_accumulation_paths(node, stream_paths, evolving_targets, loop_targets)
+      found_loop = True
+      consumed = _names_read_after_loop(node, tree=tree)
+      loop_targets = _block_target_names(node, stack_name, stack_aliases)
+      stream_paths, evolving_targets = _loop_stream_state(node,
+                                                          loop_targets,
+                                                          stream_names,
+                                                          stack_name=stack_name,
+                                                          aliases=stack_aliases)
+      accumulated = _stream_accumulation_paths(node,
+                                               stream_paths,
+                                               evolving_targets,
+                                               loop_targets,
+                                               stack_name=stack_name,
+                                               aliases=stack_aliases,
+                                               state_attrs=state_attrs)
+      if other_self_reads:
+        self_accumulated = {name for name in accumulated if name.startswith("self.")}
+        consumed |= other_self_reads & self_accumulated
       consumed = _loop_derived_consumers(node, consumed, aliases)
       for name, (lineno, code) in sorted(accumulated.items()):
         if name in consumed and (lineno, name) not in seen:
           seen.add((lineno, name))
-          details.append(f"line {lineno} `{code}` fills '{name}' per layer, and '{name}' is read "
-                         "after the loop")
+          details.append(f"{method_name} line {lineno} `{code}` fills '{name}' per layer, and "
+                         f"'{name}' is read after the loop")
 
+  if not found_loop:
+    logger.info(f"No `for`/`while` loop over '{stack_name}' found in "
+                f"{transformer.__class__.__name__}, so its loop body is not checked statically.")
+    return
   if not details:
     return
 
   raise ValueError(
-    f"Stack '{stack_name}' cannot be cached in v2: the `for` loop over it accumulates per-layer "
+    f"Stack '{stack_name}' cannot be cached in v2: the loop over it accumulates per-layer "
     f"state that is read afterwards -- {'; '.join(details)}. Cache v2 replays the cached residual "
     "by identity, so every skipped block hands the loop the same reconstructed tensor and the "
     "collection collapses onto one value for all of them. Exclude the stack with "
@@ -2121,9 +2651,11 @@ class AutoBlockAdapter(BlockAdapter):
     all_blocks: List[List[torch.nn.ModuleList]] = []
     all_blocks_name: List[List[str]] = []
     all_patterns: List[List[ForwardPattern]] = []
+    all_observed_names: List[Set[str]] = []
     for index, transformer in enumerate(transformers):
       try:
-        blocks, blocks_name, patterns = self._probe_one(transformer, captured_inputs)
+        blocks, blocks_name, patterns, observed_names = self._probe_one(
+          transformer, captured_inputs)
       except (ValueError, RuntimeError) as e:
         # Denoisers in a staged pipeline usually share a class, so name which half failed.
         if len(transformers) > 1:
@@ -2133,6 +2665,8 @@ class AutoBlockAdapter(BlockAdapter):
       all_blocks.append(blocks)
       all_blocks_name.append(blocks_name)
       all_patterns.append(patterns)
+      all_observed_names.append(observed_names)
+    self._probe_observed_names = all_observed_names
 
     single = len(transformers) == 1
     self.transformer = transformers[0] if single else list(transformers)
@@ -2160,6 +2694,11 @@ class AutoBlockAdapter(BlockAdapter):
     probe, parallelism plan or cache assembly -- keeps both entry points on one surface; the probe
     still validates the contract before adopting it.
 
+    An explicit caller contract keeps its own fields, including any recipe or normalized surface it
+    already carries. The registered surface is merged only when compatible; a conflict is fail-
+    closed for models that require a normalized surface and otherwise keeps the caller's contract
+    with a warning.
+
     :param transformers: Denoisers that are about to be probed or parallelized.
     """
 
@@ -2167,9 +2706,18 @@ class AutoBlockAdapter(BlockAdapter):
       return
     if not transformers:
       return
-    contract = self.v2_contract
-    recipe = self.v2_normalization
-    if recipe is None and contract == _DEFAULT_V2_CONTRACT:
+    if getattr(self, "_v2_normalization_prepared", False):
+      return
+    if self.v2_normalization is not None:
+      # A caller-supplied recipe wins over the registry; still apply it before probing/parallelism.
+      from ...normalization.pipeline import apply_v2_normalization_recipe
+      for transformer in transformers:
+        if isinstance(transformer, torch.nn.Module):
+          apply_v2_normalization_recipe(transformer, self.v2_contract, self.v2_normalization)
+      self._v2_normalization_prepared = True
+      return
+    registered = getattr(self, "_pending_registered_adapter", None)
+    if registered is None:
       axes = getattr(self, "_requested_parallel_axes", None)
       try:
         if axes is not None and requested_parallel_axes() is None:
@@ -2177,27 +2725,94 @@ class AutoBlockAdapter(BlockAdapter):
             registered = self._resolve_registered_adapter(transformers)
         else:
           registered = self._resolve_registered_adapter(transformers)
-      except (AssertionError, AttributeError, TypeError, KeyError, ValueError) as exc:
+      except (AssertionError, AttributeError, ImportError, TypeError, KeyError, ValueError) as exc:
         logger.warning(f"auto=True could not read the registered adapter's v2 contract for "
                        f"{self.pipe.__class__.__name__} ({type(exc).__name__}: {exc}); keeping the "
                        "contract the probe inferred.")
         registered = None
       if registered is not None:
         self._pending_registered_adapter = registered
-        reason = getattr(registered, "v2_unsupported_reason", None)
-        if reason and not getattr(self, "v2_unsupported_reason", None):
-          self.v2_unsupported_reason = reason
-        registered_contract = getattr(registered, "v2_contract", None)
-        if registered_contract is not None:
-          contract = registered_contract
-        recipe = getattr(registered, "v2_normalization", None)
-    if recipe is None:
+    if registered is None:
       return
+    reason = getattr(registered, "v2_unsupported_reason", None)
+    if reason and not getattr(self, "v2_unsupported_reason", None):
+      self.v2_unsupported_reason = reason
+    registered_contract = getattr(registered, "v2_contract", None)
+    registered_recipe = getattr(registered, "v2_normalization", None)
+    if registered_contract is None:
+      return
+    surface = getattr(registered_contract, "normalized_surface", None)
+    has_surface = surface is not None and getattr(surface, "surface_id", "stock") != "stock"
+    if registered_recipe is None:
+      if has_surface:
+        detail = f"registered surface '{surface.surface_id}' has no v2_normalization recipe"
+        if getattr(registered, "v2_normalization_required", False):
+          if not getattr(self, "v2_unsupported_reason", None):
+            self.v2_unsupported_reason = (
+              "cache v2 requires a registered normalized surface for this model, but " + detail +
+              ".")
+          logger.warning(f"auto=True cannot apply the registered normalized surface for "
+                         f"{self.pipe.__class__.__name__}: {detail}; cache v2 will be rejected.")
+        else:
+          logger.warning(f"auto=True keeps the current v2 contract for "
+                         f"{self.pipe.__class__.__name__} instead of the registered surface "
+                         f"'{surface.surface_id}': {detail}.")
+        self._pending_registered_adapter = None
+        self._v2_registry_contract_skipped = True
+        self._v2_normalization_prepared = True
+      return
+    if not has_surface:
+      return
+    current = self.v2_contract
+    current_surface = getattr(current, "normalized_surface", None)
+    has_explicit_surface = (current_surface is not None
+                            and getattr(current_surface, "surface_id", "stock") != "stock")
+    if has_explicit_surface:
+      if current_surface != surface:
+        self._handle_surface_conflict(
+          registered,
+          f"the explicit v2 contract declares normalized surface '{current_surface.surface_id}', "
+          f"which conflicts with registered surface '{surface.surface_id}'")
+        return
+      candidate = current
+    else:
+      candidate = dataclasses.replace(current, normalized_surface=surface)
+      from ...normalization.guards import NormalizationGuardError, validate_surface_compatibility
+      try:
+        validate_surface_compatibility(candidate)
+      except NormalizationGuardError as exc:
+        self._handle_surface_conflict(registered, str(exc))
+        return
+    self.v2_contract = candidate
+    self.v2_normalization = registered_recipe
     from ...normalization.pipeline import apply_v2_normalization_recipe
 
     for transformer in transformers:
       if isinstance(transformer, torch.nn.Module):
-        apply_v2_normalization_recipe(transformer, contract, recipe)
+        apply_v2_normalization_recipe(transformer, self.v2_contract, self.v2_normalization)
+    self._v2_normalization_prepared = True
+
+  def _handle_surface_conflict(self, registered, detail: str) -> None:
+    """Fail closed or keep the explicit contract when the registered surface cannot be merged.
+
+    :param registered: Registered adapter whose surface/recipe conflicts with the explicit contract.
+    :param detail: Human-readable conflict description.
+    """
+
+    self._pending_registered_adapter = None
+    self._v2_registry_contract_skipped = True
+    self._v2_normalization_prepared = True
+    detail = detail.rstrip(".")
+    if getattr(registered, "v2_normalization_required", False):
+      if not getattr(self, "v2_unsupported_reason", None):
+        self.v2_unsupported_reason = (
+          "cache v2 requires a registered normalized surface for this model, but " + detail + ".")
+      logger.warning(f"auto=True cannot apply the registered normalized surface for "
+                     f"{self.pipe.__class__.__name__}: {detail}; cache v2 will be rejected.")
+      return
+    logger.warning(f"auto=True keeps the explicit v2 contract for "
+                   f"{self.pipe.__class__.__name__} instead of the registered normalized surface: "
+                   f"{detail}.")
 
   def _inherit_registry_contract(self, transformers: List[torch.nn.Module]) -> None:
     """Adopt the registered `v2_contract` / `v2_normalization` when they match what the probe saw.
@@ -2217,12 +2832,21 @@ class AutoBlockAdapter(BlockAdapter):
     :raises ValueError: When a registered contract contradicts the observed block inputs.
     """
 
-    if self.v2_contract != _DEFAULT_V2_CONTRACT or self.v2_normalization is not None:
-      # The caller (or `from_legacy`) already said what contract to use; overwriting it would drop
-      # a `force_compute_all` the caller asked for and cache a surface it must compute in full.
+    explicit = (self.v2_contract != _DEFAULT_V2_CONTRACT or self.v2_normalization is not None)
+    if explicit:
+      # The caller (or `from_legacy`, or `_prepare_deferred_v2_normalization`) already said what
+      # contract to use; overwriting it would drop a field the caller asked for. Still validate
+      # its stream names against the loop the probe observed, and drop any pending registered
+      # adapter so a later axes re-read cannot resurrect a skipped surface.
       self._pending_registered_adapter = None
+      self._validate_contract_streams(self.v2_contract, transformers, source="explicit v2 contract")
       logger.info(f"auto=True keeps the v2 contract passed to "
-                  f"{self.__class__.__name__} and does not read the registered one.")
+                  f"{self.__class__.__name__} and does not replace it with the registered one.")
+      return
+
+    if getattr(self, "_v2_registry_contract_skipped", False):
+      self._pending_registered_adapter = None
+      self._validate_contract_streams(self.v2_contract, transformers)
       return
 
     registered = getattr(self, "_pending_registered_adapter", None)
@@ -2236,7 +2860,7 @@ class AutoBlockAdapter(BlockAdapter):
             registered = self._resolve_registered_adapter(transformers)
         else:
           registered = self._resolve_registered_adapter(transformers)
-      except (AssertionError, AttributeError, TypeError, KeyError, ValueError) as exc:
+      except (AssertionError, AttributeError, ImportError, TypeError, KeyError, ValueError) as exc:
         # A factory may assert on a pipeline shape the probe did not expect. That is not a contract
         # conflict, so the default contract stays -- but say so rather than dropping it silently.
         logger.warning(f"auto=True could not read the registered adapter's v2 contract for "
@@ -2254,56 +2878,7 @@ class AutoBlockAdapter(BlockAdapter):
     if contract is None:
       return
 
-    # Each denoiser is checked on its own: the contract is applied to all of them, so one that
-    # never receives the declared stream must not hide behind another that does.
-    surface = getattr(contract, "normalized_surface", None)
-    if surface is not None and surface.surface_id != "stock":
-      # A normalized surface overrides the stock names at run time (`BlockContract`), so comparing
-      # the stock fields would let a surface that renames a stream pass the check unnoticed.
-      declared_hidden = surface.hidden_name
-      declared_encoder = surface.encoder_name
-    else:
-      declared_hidden = contract.hidden_name
-      declared_encoder = contract.encoder_name
-
-    conflicts = []
-    all_patterns = self.forward_pattern
-    for index, (transformer, stacks) in enumerate(
-        zip(transformers, self.blocks if len(transformers) > 1 else [self.blocks])):
-      patterns = all_patterns if len(transformers) == 1 else all_patterns[index]
-      if not isinstance(patterns, (list, tuple)):
-        patterns = (patterns, )
-      observed = set()
-      for blocks in stacks:
-        observed |= _block_input_names(blocks[0])
-      if not observed:
-        logger.warning(f"auto=True could not read block signatures for "
-                       f"{transformer.__class__.__name__}; skipping the v2 contract stream checks "
-                       f"for {self.pipe.__class__.__name__}.")
-        continue
-      if declared_hidden not in observed:
-        conflicts.append(f"{transformer.__class__.__name__}: hidden_name="
-                         f"'{declared_hidden}' is not a block input (observed: "
-                         f"{sorted(observed)})")
-      # A hidden-only loop never reads `encoder_name` (`BlockContract.bind` ignores it when the
-      # observed pattern is `Forward_H_only`), so the default contract's encoder name must not be
-      # treated as a conflict for e.g. Qwen-Image 2.1, whose blocks take only `hidden_states`.
-      hidden_only = bool(patterns) and all(
-        getattr(pattern, "Forward_H_only", False) for pattern in patterns)
-      if declared_encoder is None:
-        if not hidden_only:
-          conflicts.append(f"{transformer.__class__.__name__}: encoder_name=None contradicts the "
-                           f"observed two-stream loop (observed: {sorted(observed)})")
-      elif declared_encoder not in observed and not hidden_only:
-        conflicts.append(f"{transformer.__class__.__name__}: encoder_name="
-                         f"'{declared_encoder}' is not a block input (observed: "
-                         f"{sorted(observed)})")
-    if conflicts:
-      raise ValueError(
-        f"The registered adapter for {self.pipe.__class__.__name__} declares a v2 contract that "
-        f"contradicts what the auto probe observed: {'; '.join(conflicts)}. A registered contract "
-        "describes the loop the adapter was written for; adopting it for a different one would "
-        "bind the wrong stream. Drop `auto=True` to use the registered adapter.")
+    self._validate_contract_streams(contract, transformers)
 
     inherited = [
       name for name in _V2_CONTRACT_FIELDS
@@ -2315,9 +2890,87 @@ class AutoBlockAdapter(BlockAdapter):
       return
 
     self.v2_contract = contract
-    self.v2_normalization = registered.v2_normalization
+    if self.v2_normalization is None:
+      self.v2_normalization = registered.v2_normalization
+    label = ', '.join(inherited)
+    if not label and has_surface:
+      label = f"normalized_surface='{surface_declared.surface_id}'"
     logger.info(f"auto=True inherited the registered v2 contract for "
-                f"{self.pipe.__class__.__name__}: {', '.join(inherited) or 'defaults'}.")
+                f"{self.pipe.__class__.__name__}: {label or 'defaults'}.")
+
+  def _validate_contract_streams(self,
+                                 contract,
+                                 transformers: List[torch.nn.Module],
+                                 source: str = "registered adapter") -> None:
+    """Check a v2 contract's stream names against the block inputs the probe observed.
+
+    :param contract: Effective v2 contract (explicit, merged or registered).
+    :param transformers: Denoisers the probe described.
+    :raises ValueError: When a declared stream name contradicts the observed block inputs.
+    """
+
+    surface = getattr(contract, "normalized_surface", None)
+    if surface is not None and surface.surface_id != "stock":
+      # A normalized surface overrides the stock names at run time (`BlockContract`), so comparing
+      # the stock fields would let a surface that renames a stream pass the check unnoticed.
+      declared_hidden = surface.hidden_name
+      declared_encoder = surface.encoder_name
+    else:
+      declared_hidden = contract.hidden_name
+      declared_encoder = contract.encoder_name
+
+    observed_by_transformer = getattr(self, "_probe_observed_names", None) or []
+    conflicts = []
+    all_patterns = self.forward_pattern
+    for index, (transformer, stacks) in enumerate(
+        zip(transformers, self.blocks if len(transformers) > 1 else [self.blocks])):
+      patterns = all_patterns if len(transformers) == 1 else all_patterns[index]
+      if not isinstance(patterns, (list, tuple)):
+        patterns = (patterns, )
+      observed = set()
+      for blocks in stacks:
+        observed |= _block_input_names(blocks[0])
+      if index < len(observed_by_transformer):
+        observed |= observed_by_transformer[index]
+      hidden_only = bool(patterns) and all(
+        getattr(pattern, "Forward_H_only", False) for pattern in patterns)
+      if not observed:
+        default_names = (declared_hidden == HIDDEN_STATES_KEY
+                         and declared_encoder in (None, ENCODER_STATES_KEY))
+        if not default_names:
+          raise ValueError(
+            f"The v2 contract for {self.pipe.__class__.__name__} declares stream names "
+            f"hidden_name='{declared_hidden}', encoder_name={declared_encoder!r}, but the block "
+            "signatures could not be read to verify them. Set the block adapter manually.")
+        logger.warning(f"auto=True could not read block signatures for "
+                       f"{transformer.__class__.__name__}; skipping the v2 contract stream checks "
+                       f"for {self.pipe.__class__.__name__}.")
+        continue
+      if declared_hidden not in observed:
+        conflicts.append(f"{transformer.__class__.__name__}: hidden_name="
+                         f"'{declared_hidden}' is not a block input (observed: "
+                         f"{sorted(observed)})")
+      # A hidden-only loop never reads `encoder_name` (`BlockContract.bind` ignores it when the
+      # observed pattern is `Forward_H_only`), so the default contract's encoder name must not be
+      # treated as a conflict for e.g., Qwen-Image 2.1, whose blocks take only `hidden_states`.
+      if declared_encoder is None:
+        if not hidden_only:
+          conflicts.append(f"{transformer.__class__.__name__}: encoder_name=None contradicts the "
+                           f"observed two-stream loop (observed: {sorted(observed)})")
+      elif declared_encoder not in observed and not hidden_only:
+        conflicts.append(f"{transformer.__class__.__name__}: encoder_name="
+                         f"'{declared_encoder}' is not a block input (observed: "
+                         f"{sorted(observed)})")
+    if conflicts:
+      if source == "registered adapter":
+        raise ValueError(
+          f"The registered adapter for {self.pipe.__class__.__name__} declares a v2 contract that "
+          f"contradicts what the auto probe observed: {'; '.join(conflicts)}. A registered contract "
+          "describes the loop the adapter was written for; adopting it for a different one would "
+          "bind the wrong stream. Drop `auto=True` to use the registered adapter.")
+      raise ValueError(
+        f"The explicit v2 contract for {self.pipe.__class__.__name__} contradicts what the auto "
+        f"probe observed: {'; '.join(conflicts)}. Set the block adapter or v2_contract manually.")
 
   def _resolve_registered_adapter(self, transformers: List[torch.nn.Module]):
     """Look the registry up by pipeline first, then by denoiser class.
@@ -2350,15 +3003,7 @@ class AutoBlockAdapter(BlockAdapter):
 
     if normalize_cache_mode(self.cache_mode) != "v2":
       return None
-    contract = self.v2_contract
-    surface = getattr(contract, "normalized_surface", None)
-    pending = getattr(self, "_pending_registered_adapter", None)
-    if pending is not None and (contract == _DEFAULT_V2_CONTRACT or surface is None
-                                or surface.surface_id == "stock"):
-      pending_contract = getattr(pending, "v2_contract", None)
-      if pending_contract is not None:
-        contract = pending_contract
-        surface = getattr(contract, "normalized_surface", None)
+    surface = getattr(self.v2_contract, "normalized_surface", None)
     if surface is not None and getattr(surface, "surface_id", "stock") != "stock":
       return surface
     return None
@@ -2367,8 +3012,8 @@ class AutoBlockAdapter(BlockAdapter):
     self,
     transformer: torch.nn.Module,
     captured_inputs: Optional[Dict[str, Any]] = None,
-  ) -> Tuple[List[torch.nn.ModuleList], List[str], List[ForwardPattern]]:
-    """Discover the block stacks and forward patterns of one transformer."""
+  ) -> Tuple[List[torch.nn.ModuleList], List[str], List[ForwardPattern], Set[str]]:
+    """Discover the block stacks, forward patterns and observed input names of one transformer."""
 
     surface = self._normalized_surface_for_probe()
     if surface is not None:
@@ -2416,6 +3061,7 @@ class AutoBlockAdapter(BlockAdapter):
     blocks: List[torch.nn.ModuleList] = []
     blocks_name: List[str] = []
     patterns: List[ForwardPattern] = []
+    observed_names: Set[str] = set()
     skipped: List[str] = []
     branch_names: set = set()
     for stack in selected:
@@ -2423,6 +3069,7 @@ class AutoBlockAdapter(BlockAdapter):
       if calls is None:
         skipped.append(stack.name)
         continue
+      observed_names |= _probe_call_input_names(calls)
       # These two gates belong to cache v1 only. V1 replaces the ModuleList with a one-element
       # wrapper, so the upstream loop runs once and extra loop-body statements, per-layer values
       # or accumulated state would be lost -- reject them instead of caching a wrong surface.
@@ -2468,7 +3115,7 @@ class AutoBlockAdapter(BlockAdapter):
     if spec is not None:
       self._install_probe_guard(transformer, spec[0], spec[1])
 
-    return blocks, blocks_name, patterns
+    return blocks, blocks_name, patterns, observed_names
 
   def _resolve_probe_guard(
     self,
