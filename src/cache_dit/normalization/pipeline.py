@@ -1,5 +1,6 @@
 """Orchestration for model normalization passes."""
 
+import dataclasses
 from typing import Optional, Sequence, Union
 
 from ..logger import init_logger
@@ -194,6 +195,27 @@ class ModelNormalizer:
       f"surface='{surface_id}', passes={[str(ref.name) + '@' + str(ref.version) for ref in ordered_passes]}."
     )
     return record
+
+
+def refresh_normalization_state_dict_digest(model) -> Optional[NormalizationRecord]:
+  """Re-anchor the recorded state_dict key digest after a structural transform.
+
+  Quantizers such as native FP8/NVFP4/FP6 replace linear submodules and add packed buffers,
+  which legitimately changes state_dict keys after normalization. Refreshing the recorded
+  post-normalization key digest keeps subsequent drift detection active while letting the
+  normalized surface validate the quantized model. Transformations that also rewrite block
+  forward signatures (for example SVDQ fused MLP) still fail the signature guard.
+
+  :param model: Module carrying an optional `NormalizationRecord`.
+  :returns: The updated record, or None when the module is not normalized.
+  """
+
+  record = getattr(model, "_cache_dit_normalization", None)
+  if record is None:
+    return None
+  updated = dataclasses.replace(record, state_dict_key_digest_after=state_dict_key_digest(model))
+  model._cache_dit_normalization = updated
+  return updated
 
 
 def validate_v2_normalization_recipe(contract, recipe) -> None:

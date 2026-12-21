@@ -277,6 +277,59 @@ def test_normalized_contract_validation_rejects_missing_or_stale_record():
   with pytest.raises(NormalizationGuardError, match="state_dict keys changed"):
     validate_normalization_record(stale, contract)
 
+  from cache_dit.normalization.pipeline import refresh_normalization_state_dict_digest
+
+  refresh_normalization_state_dict_digest(stale)
+  validate_normalization_record(stale, contract)
+  stale.register_buffer("another_buffer", torch.zeros(1))
+  with pytest.raises(NormalizationGuardError, match="state_dict keys changed"):
+    validate_normalization_record(stale, contract)
+
+
+def test_quantize_refreshes_normalization_digest_for_structural_backend(monkeypatch):
+  """`quantize()` must re-anchor the normalization record after replacing layers."""
+
+  import sys
+  from types import SimpleNamespace
+
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.dispatch import quantize
+
+  transformer = _NormTransformer()
+  contract = V2Contract(normalized_surface=_normalized_contract("test.surface"))
+  ModelNormalizer().normalize(transformer, (PassRef("test.signature", 1), ),
+                              surface_id="test.surface")
+
+  def fake_quantize_ao(module, config, **kwargs):
+    module.register_buffer("packed_scale", torch.zeros(1))
+    return module
+
+  fake_backend = SimpleNamespace(quantize_ao=fake_quantize_ao)
+  monkeypatch.setitem(sys.modules, "cache_dit.quantization.torchao", fake_backend)
+  quantize(transformer, SimpleNamespace(backend=QuantizeBackend.TORCHAO))
+  validate_normalization_record(transformer, contract)
+
+
+def test_quantize_digest_refresh_is_skipped_without_normalization(monkeypatch):
+  """Quantizing an unnormalized transformer must not create a normalization record."""
+
+  import sys
+  from types import SimpleNamespace
+
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.dispatch import quantize
+
+  transformer = _NormTransformer()
+
+  def fake_quantize_ao(module, config, **kwargs):
+    module.register_buffer("packed_scale", torch.zeros(1))
+    return module
+
+  monkeypatch.setitem(sys.modules, "cache_dit.quantization.torchao",
+                      SimpleNamespace(quantize_ao=fake_quantize_ao))
+  quantize(transformer, SimpleNamespace(backend=QuantizeBackend.TORCHAO))
+  assert not hasattr(transformer, "_cache_dit_normalization")
+
 
 def test_normalization_passes_package_does_not_eagerly_import_qwen21(monkeypatch):
   import sys
