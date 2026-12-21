@@ -1,8 +1,10 @@
-"""CPU-only guards for the P-H3-Image VAE data-parallel planner (`vae=true` in `--parallel-params`).
+"""CPU-only guards for the P-Image-OSS VAE data-parallel planner (`vae=true` in `--parallel-
+params`).
 
-The planner is a tile distributor: `AutoencoderKLPH3Image` lays 256-pixel tiles with a 64-pixel
-overlap and stitches them back, so a tile is the only independent unit of work. Three things can go
-wrong without any shape error, and each one is covered here:
+The planner is a tile distributor: `AutoencoderKLPImageOSS` (or its deprecated `AutoencoderKLPH3Image`
+alias) lays 256-pixel tiles with a 64-pixel overlap and stitches them back, so a tile is the only
+independent unit of work. Three things can go wrong without any shape error, and each one is covered
+here:
 
 1. **Registration.** The auto-encoder registry matches the **full** class name, so a missing or
    misspelled `_safe_import` falls back to the generic `AutoencoderKL` planner, which patches
@@ -24,6 +26,15 @@ from cache_dit.distributed.autoencoders.planners import _activate_auto_encoder_d
 from cache_dit.distributed.autoencoders.register import AutoEncoderDataParallelismPlannerRegister
 
 
+def _vae_cls():
+  import diffusers
+
+  cls = getattr(diffusers, "AutoencoderKLPImageOSS", None)
+  if cls is not None:
+    return cls
+  return diffusers.AutoencoderKLPH3Image
+
+
 @pytest.fixture
 def single_rank_group(tmp_path):
   """A one-process `gloo` group: `TileSafeP2PComm` reads the default backend at construction.
@@ -43,11 +54,12 @@ def single_rank_group(tmp_path):
     dist.destroy_process_group()
 
 
-def _tiny_vae():
-  from diffusers import AutoencoderKLPH3Image
+def _tiny_vae(cls=None):
+  if cls is None:
+    cls = _vae_cls()
 
   torch.manual_seed(0)
-  return AutoencoderKLPH3Image(
+  return cls(
     in_channels=3,
     out_channels=3,
     latent_channels=4,
@@ -73,10 +85,43 @@ class _SingleRankMesh:
 def test_planner_is_reachable_through_the_activation_path():
   _activate_auto_encoder_dp_planners()
 
-  assert "AutoencoderKLPH3Image" in AutoEncoderDataParallelismPlannerRegister.supported_planners(
-  )[1]
+  supported = AutoEncoderDataParallelismPlannerRegister.supported_planners()[1]
+  assert "AutoencoderKLPImageOSS" in supported
+  assert "AutoencoderKLPH3Image" in supported
+  assert (AutoEncoderDataParallelismPlannerRegister.get_planner("AutoencoderKLPImageOSS")
+          is AutoencoderKLPH3ImageDataParallelismPlanner)
   assert (AutoEncoderDataParallelismPlannerRegister.get_planner("AutoencoderKLPH3Image")
           is AutoencoderKLPH3ImageDataParallelismPlanner)
+
+
+def test_apply_accepts_canonical_and_legacy_aliases(monkeypatch):
+  planner = AutoencoderKLPH3ImageDataParallelismPlanner()
+  monkeypatch.setattr(planner, "mesh", lambda parallelism_config: "mesh")
+  monkeypatch.setattr(planner, "parallelize_tiling", lambda auto_encoder, dp_mesh:
+                      (auto_encoder, dp_mesh)[0])
+  vae = _tiny_vae()
+  assert planner._apply(vae, parallelism_config=None) is vae
+
+  diffusers = pytest.importorskip("diffusers")
+  legacy = getattr(diffusers, "AutoencoderKLPH3Image", None)
+  if legacy is not None:
+    legacy_vae = _tiny_vae(legacy)
+    assert planner._apply(legacy_vae, parallelism_config=None) is legacy_vae
+
+
+def test_apply_falls_back_to_the_legacy_vae_class(monkeypatch):
+  import sys
+  import types
+
+  planner = AutoencoderKLPH3ImageDataParallelismPlanner()
+  monkeypatch.setattr(planner, "mesh", lambda parallelism_config: "mesh")
+  monkeypatch.setattr(planner, "parallelize_tiling", lambda auto_encoder, dp_mesh: auto_encoder)
+  legacy = type("AutoencoderKLPH3Image", (), {})
+  vae = legacy()
+  fake = types.ModuleType("diffusers")
+  fake.AutoencoderKLPH3Image = legacy
+  monkeypatch.setitem(sys.modules, "diffusers", fake)
+  assert planner._apply(vae, parallelism_config=None) is vae
 
 
 def test_planner_patches_the_tiled_clip_methods(single_rank_group):

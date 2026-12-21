@@ -1,21 +1,23 @@
-"""CPU-only guards for the P-H3-Image adapter.
+"""CPU-only guards for the P-Image-OSS adapter.
 
-P-H3-Image drives the **video** MiniMax-H3 transformer (`MiniMaxH3Transformer3DModel`), so its block
+P-Image-OSS drives the **video** MiniMax-H3 transformer (`MiniMaxH3Transformer3DModel`), so its block
 contract, CP plan and TP plan are the video ones. Two things are specific to it and are what this
 file pins down:
 
-1. **The pipeline prefix.** `PH3ImageModularPipeline` matches none of the registered prefixes, so
-   `enable_cache` used to reject it. The `PH3Image` entry has to be registered *and* whitelisted as a
-   verified modular pipeline — the whitelist only warns, so a missing entry would degrade silently.
+1. **The pipeline prefix.** Neither `PImageOSSModularPipeline` nor the deprecated
+   `PH3ImageModularPipeline` alias matches any of the other registered prefixes, so `enable_cache`
+   used to reject it. Both entries have to be registered *and* whitelisted as verified modular
+   pipelines — the whitelist only warns, so a missing entry would degrade silently.
 2. **The forward signature.** A modular denoise step forwards only the kwargs that appear in
-   `inspect.signature(transformer.forward)`, and P-H3-Image's step does exactly that
-   (`p_h3_image/denoise.py:119-133`). A `(*args, **kwargs)` replacement would silently drop
+   `inspect.signature(transformer.forward)`, and P-Image-OSS's step does exactly that
+   (`p_image_oss/denoise.py:119-133`). A `(*args, **kwargs)` replacement would silently drop
    `audio_hidden_states` / `timestep_indices` / `token_tags` / `position_ids` / the three index
    tensors, and the first denoise step would raise inside the transformer.
 """
 
 import inspect
 
+import pytest
 import torch
 
 import cache_dit
@@ -34,6 +36,15 @@ PH3_FORWARD_INPUTS = (
   "audio_indices",
   "text_indices",
 )
+
+
+def _pipeline_cls():
+  import diffusers
+
+  cls = getattr(diffusers, "PImageOSSModularPipeline", None)
+  if cls is not None:
+    return cls
+  return diffusers.PH3ImageModularPipeline
 
 
 def _tiny_transformer():
@@ -93,17 +104,22 @@ def _packed_inputs(num_text=2, num_audio=2, num_video=4):
 
 
 def test_pipeline_prefix_resolves_to_the_h3_family_adapter():
-  """`PH3ImageModularPipeline` must hit the `PH3Image` entry, not "no adapter"."""
-  assert BlockAdapterRegister.is_supported("PH3ImageModularPipeline")
-  prefix, factory = BlockAdapterRegister._match_adapter("PH3ImageModularPipeline")
-  assert prefix == "PH3Image"
-  assert factory is not None
-  # The video `MiniMaxH3` prefix does not match this class name, which is why the entry is needed.
-  assert not "PH3ImageModularPipeline".startswith("MiniMaxH3")
+  """Both canonical and legacy pipeline names must hit the H3 family adapter."""
+  for cls_name, expected in (
+    ("PImageOSSModularPipeline", "PImageOSS"),
+    ("PH3ImageModularPipeline", "PH3Image"),
+  ):
+    assert BlockAdapterRegister.is_supported(cls_name)
+    prefix, factory = BlockAdapterRegister._match_adapter(cls_name)
+    assert prefix == expected
+    assert factory is not None
+    # The video `MiniMaxH3` prefix does not match these class names, which is why the entries exist.
+    assert not cls_name.startswith("MiniMaxH3")
 
 
 def test_pipeline_is_whitelisted_as_a_verified_modular_pipeline():
   """The whitelist only warns, so a missing entry would pass every functional check."""
+  assert "PImageOSS" in BlockAdapterRegister._verified_modular_pipelines
   assert "PH3Image" in BlockAdapterRegister._verified_modular_pipelines
 
 
@@ -133,8 +149,8 @@ def test_forward_signature_preserved_after_enable_cache():
   assert audio_output.shape == (1, 2, 4)
 
 
-def test_cp_and_tp_planners_cover_the_transformer_ph3_drives():
-  """P-H3-Image gets CP / TP from the video planners: assert they resolve for its class."""
+def test_cp_and_tp_planners_cover_the_transformer_p_image_oss_drives():
+  """P-Image-OSS gets CP / TP from the video planners: assert they resolve for its class."""
   from cache_dit.distributed.transformers.dispatch import (
     _ensure_cp_planners_activated,
     _ensure_tp_planners_activated,
@@ -160,12 +176,10 @@ def test_enable_cache_takes_the_pipeline_not_only_the_transformer():
 
   `test_forward_signature_preserved_after_enable_cache` hands cache-dit the transformer, which skips
   the prefix match, the whitelist and the adapter's `resolve_transformer`. This one drives the public
-  entry point with a real `PH3ImageModularPipeline` so a broken adapter cannot hide behind a
+  entry point with a real P-Image-OSS pipeline so a broken adapter cannot hide behind a
   transformer-level test.
   """
-  from diffusers import PH3ImageModularPipeline
-
-  pipe = PH3ImageModularPipeline()
+  pipe = _pipeline_cls()()
   pipe.update_components(transformer=_tiny_transformer())
   transformer = pipe.transformer
   signature_before = inspect.signature(transformer.forward)
@@ -189,3 +203,27 @@ def test_enable_cache_takes_the_pipeline_not_only_the_transformer():
   assert getattr(transformer, "_is_cached", False) is True
   assert tuple(inspect.signature(transformer.forward).parameters) == tuple(
     signature_before.parameters)
+
+
+def test_legacy_alias_pipeline_still_resolves_when_present():
+  """The deprecated PH3Image alias keeps resolving until diffusers 0.45 removes it."""
+  diffusers = pytest.importorskip("diffusers")
+  legacy = getattr(diffusers, "PH3ImageModularPipeline", None)
+  if legacy is None:
+    pytest.skip("diffusers no longer ships the PH3Image alias")
+  pipe = legacy()
+  pipe.update_components(transformer=_tiny_transformer())
+  returned = cache_dit.enable_cache(
+    pipe,
+    cache_config=DBCacheConfig(
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=1,
+      residual_diff_threshold=0.12,
+      max_warmup_steps=2,
+      num_inference_steps=8,
+      enable_separate_cfg=False,
+      max_continuous_cached_steps=1,
+    ),
+  )
+  assert returned is pipe
+  assert getattr(pipe.transformer, "_is_cached", False) is True

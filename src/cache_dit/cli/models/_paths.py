@@ -64,7 +64,8 @@ _env_path_mapping = {
   "ANY_FLOW_FAR_DIR": "nvidia/AnyFlow-FAR-Wan2.1-1.3B-Diffusers",
   "MINIMAX_H3_DIR": "MiniMaxAI/MiniMax-H3",
   "MINIMAX_H3_IMAGE_DIR": "MiniMaxAI/MiniMax-H3-Image",
-  "PH3_IMAGE_DIR": "PrunaAI/P-H3-Image",
+  # Kept under the pre-rename env var name; the default repo is the canonical P-Image-OSS one.
+  "PH3_IMAGE_DIR": "PrunaAI/P-Image-OSS",
   "FASTH3_DIR": "FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree",
   "FASTH3_V2_DIR": "FastVideo/FastVideo-FastH3-8-Step-V2",
   "PRX_PIXEL_DIR": "Photoroom/prxpixel-t2i",

@@ -36,13 +36,18 @@ class BlockAdapterRegister:
   _adapters: Dict[str, Callable[..., BlockAdapter]] = {}
   # Prefixes whose adapter is only valid for cache-dit's own pipeline/transformer implementation.
   _owned_adapters: Set[str] = set()
+  # Prefixes whose forward derives a shape from tensor values, so auto probes need real tensors.
+  _requires_real_probe: Set[str] = set()
   # De-duplicates the foreign-object warning; a single enable can probe the registry several times.
   _warned_owned_mismatch: Set[str] = set()
   # Modular pipeline families whose adapter has been verified end to end (see the
-  # cache-dit-model-integration skill, `references/modular_pipeline.md`).
-  _verified_modular_pipelines: Tuple[str, ...] = ("Flux3", "QwenImage21", "MiniMaxH3",
-                                                  "MiniMaxH3Image", "FastH3", "PikaH3Flex",
-                                                  "PH3Image", "Anima", "Echo", "WanAnimate2")
+  # cache-dit-model-integration skill, `references/modular_pipeline.md`). `PImageOSS` is the
+  # canonical rename of the verified `PH3Image` pipeline (same MiniMax-H3 adapter; the old class is
+  # an alias subclass), so it reuses that acceptance.
+  _verified_modular_pipelines: Tuple[str,
+                                     ...] = ("Flux3", "QwenImage21", "MiniMaxH3", "MiniMaxH3Image",
+                                             "FastH3", "PikaH3Flex", "PImageOSS", "PH3Image",
+                                             "Anima", "Echo", "WanAnimate2")
   # QwenImage / QwenImage21 are deliberately absent: their adapters decide per checkpoint
   # (Qwen-Image 2.1 samples without guidance by default, so a fixed True would halve the step count).
   # Wan is absent for the same reason: `WanAnimate2` shares the "Wan" prefix but its distilled
@@ -63,13 +68,20 @@ class BlockAdapterRegister:
   ]
 
   @classmethod
-  def register(cls, name: str, *, supported: bool = True, owned: bool = False):
+  def register(cls,
+               name: str,
+               *,
+               supported: bool = True,
+               owned: bool = False,
+               requires_real_probe: bool = False):
     """Register an adapter factory under a class-name prefix.
 
     :param name: Class-name prefix associated with the adapter factory.
     :param supported: Whether the registered prefix should appear in the supported-model registry.
     :param owned: Whether the adapter is only valid for cache-dit's own pipeline/transformer. Owned
         adapters are skipped for foreign objects whose class name happens to match the prefix.
+    :param requires_real_probe: Whether the model's forward derives a tensor shape from tensor
+        values, so an auto probe must run with real tensors instead of `FakeTensorMode`.
     """
 
     if owned and not supported:
@@ -80,9 +92,28 @@ class BlockAdapterRegister:
         cls._adapters[name] = func
         if owned:
           cls._owned_adapters.add(name)
+        if requires_real_probe:
+          cls._requires_real_probe.add(name)
+        else:
+          cls._requires_real_probe.discard(name)
       return func
 
     return decorator
+
+  @classmethod
+  def requires_real_probe_for(cls, pipe_or_module: Any) -> bool:
+    """Whether the registered adapter for this pipeline or module needs a real-tensor probe.
+
+    The lookup uses the same first-match prefix rule as `get_adapter` without constructing the
+    adapter, so it is safe to call before probing in every cache mode and does not trigger the
+    factory's assertions or v2 normalization setup.
+
+    :param pipe_or_module: Pipeline instance, transformer module, or class name to resolve.
+    :returns: True when the matching registered adapter declares `requires_real_probe`.
+    """
+
+    name, factory = cls._match_adapter(pipe_or_module)
+    return factory is not None and name in cls._requires_real_probe
 
   @classmethod
   def _is_cache_dit_owned(cls, pipe_or_module: Any) -> bool:

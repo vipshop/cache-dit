@@ -367,7 +367,7 @@ def timestep_sets_from_pipeline(pipe) -> List[List[float]]:
   """Read the fixed sampling grid of a MiniMax-H3 pipeline.
 
   The noise level the conditioning rows are pinned at is named after the task that first needed it:
-  MiniMax-H3's own pipelines expose `reference_noise_aug`, while P-H3-Image calls the same constant
+  MiniMax-H3's own pipelines expose `reference_noise_aug`, while P-Image-OSS calls the same constant
   `keyframe_noise_aug`. Reading only the first name silently drops the two-row timestep vectors the
   `image_conditioned` workflow visits, and every one of those steps then misses the memoized table
   and streams its 520 MiB projection again -- correct, but no faster than `--adaln-host-residency`.

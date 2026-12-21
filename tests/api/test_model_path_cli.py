@@ -63,6 +63,15 @@ def test_hf_cache_matching_follows_the_repo_layout():
   assert not same_model("/hf/models--Qwen/snapshots/x", "Qwen/Qwen-Image-2.1")
 
 
+def test_registered_aliases_keep_old_repo_paths_matching():
+  assert "ph3_image" in ModelRegistry.match_models("PrunaAI/P-H3-Image")
+  assert "ph3_image_edit" in ModelRegistry.match_models("PrunaAI/P-H3-Image")
+  assert "ph3_image" in ModelRegistry.match_models("/hf/models--PrunaAI--P-H3-Image/snapshots/abc")
+  assert "ph3_image" not in ModelRegistry.match_models("/data/P-H3-Image-optimized")
+  assert ModelRegistry.select_model("/data/P-H3-Image", TaskType.T2I)[0] == "ph3_image"
+  assert ModelRegistry.select_model("/data/P-H3-Image", TaskType.IE2I)[0] == "ph3_image_edit"
+
+
 # ----------------------------------------------------------------------------------------------
 # Default task and --task
 # ----------------------------------------------------------------------------------------------

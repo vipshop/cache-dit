@@ -14,17 +14,9 @@ Return to [`../SKILL.md`](../SKILL.md) for the integration workflow; see [`./mod
 
 | # | Model | Difficulty | Source / date | Task | Pipeline / Transformer classes | HF | Status |
 |---:|---|---|---|---|---|---|---|
-| V2-1 | **P-Image-OSS** (rename of P-H3-Image) | ★☆☆☆☆ | diffusers post-v0.43.0 `2e09bbcf1` (#15362, 2026-11-23); originally #15171 (2026-11-03) | t2i / image-conditioned edit; modular-only; 8-step guidance-distilled, prompt-upsampler stage | `PImageOSSModularPipeline` / `PImageOSSBlocks`; `AutoencoderKLPImageOSS`; transformer stays `MiniMaxH3Transformer3DModel` | [PrunaAI/P-Image-OSS](https://huggingface.co/PrunaAI/P-Image-OSS) | ⬜ P0 |
 | V2-2 | **Ideogram 4.6 dev** | ★★☆☆☆ | diffusers post-v0.43.0 `7db8167be` (#15555, 2026-12-09) | t2i + reference-image edit; 12-step default, guidance 1.0 default (optional second pass) | `Ideogram46Pipeline` / `Ideogram46ModularPipeline` / `Ideogram46AutoBlocks`; `Ideogram46Transformer2DModel` (`layers`, 34 blocks, `_repeated_blocks = ["Ideogram46TransformerBlock"]`) | [ideogram-ai/Ideogram-4.6-dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) | ⬜ P1 |
 | V2-3 | **PAN 2** | ★★★☆☆ | diffusers v0.43.0 `a17ab726a` (#15202, 2026-11-10) | t2v / i2v world model (29B dual-stream); modular-only | `PAN2ModularPipeline` / `PAN2Blocks`; `PAN2Transformer3DModel` (`transformer_blocks` 44 blocks + `context_refiner` 4 blocks) | [IFM/PAN2](https://huggingface.co/IFM/PAN2) | ⬜ P2 |
 | V2-4 | **Kandinsky S2V 1.0** | ★★★★☆ | diffusers v0.43.0 `9904951ec` (#15164, 2026-11-03) | speech-to-video avatar; Lite 2B / Pro 21B + 16-step distilled variants; modular-only | `KandinskyS2VModularPipeline` / `KandinskyS2VDistilledModularPipeline` / `KandinskyS2VAutoBlocks` / `KandinskyS2VDistilledAutoBlocks`; `KandinskyS2VTransformer3DModel` (2 text + 2 audio + 32 visual blocks) | [Lite](https://huggingface.co/kandinskylab/Kandinsky-S2V-1.0-Lite-Diffusers), [Pro](https://huggingface.co/kandinskylab/Kandinsky-S2V-1.0-Pro-Diffusers), [Lite-distill](https://huggingface.co/kandinskylab/Kandinsky-S2V-1.0-Lite-distill-Diffusers), [Pro-distill](https://huggingface.co/kandinskylab/Kandinsky-S2V-1.0-Pro-distill-Diffusers) | ⬜ P2 (Cache-only first) |
-
-### V2-1. P-Image-OSS — rename regression (P0)
-
-- Upstream renamed every canonical class while keeping the same `MiniMaxH3Transformer3DModel` backbone: `PImageOSSModularPipeline` / `PImageOSSBlocks` / `AutoencoderKLPImageOSS` / `PImageOSSTextConnector`. Old names `PH3ImageModularPipeline` / `PH3ImageBlocks` / `AutoencoderKLPH3Image` are deprecated alias subclasses and will be removed in diffusers 0.45.0.
-- cache-dit only registers `"PH3Image"` (`model_adapters/minimax_h3.py:48`), and its CLI (`cli/models/ph3_image.py`) still imports `PH3ImageModularPipeline` with default repo `PrunaAI/P-H3-Image`. The VAE-P planner (`distributed/autoencoders/autoencoder_kl_p_h3_image.py:37`) matches only the exact old class name `AutoencoderKLPH3Image`.
-- Effect: `enable_cache(PImageOSSModularPipeline(...))` finds no prefix and raises `ValueError ... is not officially supported`; the deprecated alias name still resolves but is not a stable target.
-- Work: register `"PImageOSS"` reusing `minimax_h3_adapter` (keep `"PH3Image"` fallback); register/reuse the tile-parallel VAE-P planner for `AutoencoderKLPImageOSS` and avoid relying on the removed alias import; switch CLI default to new pipeline class/repo (keep old alias fallback); rename docs row to P-Image-OSS. No new block-contract work.
 
 ### V2-2. Ideogram 4.6 dev
 
@@ -108,7 +100,7 @@ Detailed notes/caveats stay in the historical v1 file at the referenced sections
 | HY-Nomas | owned `Nomas` adapter, vendored `models/pipelines/hy_nomas`, CLI `hy_nomas`, docs row | v1 R.6.2 #18 still shows ⬜ (stale) |
 | MOVA 360p | owned `MOVA` adapter, vendored `models/pipelines/mova`, CLI `mova_360p`, docs rows (T2VA/I2VA) | v1 R.6.2 #27 "MOVA 360p / 720p" is closed by the MOVA integration; no separate 720p checkpoint/registration is present (the official 720×1280 recipe runs through the same integration) |
 | MiniMax-H3-Image | `MiniMaxH3Image` adapter, CLI `minimax_h3_image*`, docs rows | done 2026-11-12; v1 R.5 entry |
-| P-H3-Image (old name) | old `PH3Image` alias supported; canonical P-Image-OSS tracking moved to V2-1 | naming regression is tracked in §1 |
+| P-Image-OSS (rename of P-H3-Image) | `PImageOSS` + legacy `PH3Image` adapters (`model_adapters/minimax_h3.py`), CLI `ph3_image*` uses canonical `PImageOSSModularPipeline` with old-alias fallback and default repo `PrunaAI/P-Image-OSS` (old repo kept via `ModelSpec.aliases`), VAE-P registered under `AutoencoderKLPImageOSS` + `AutoencoderKLPH3Image`, docs rows renamed | done 2026-12-21; same adapter/acceptance as the verified `PH3Image` pipeline (old class is an alias subclass) |
 
 ## 4. How to update this file
 

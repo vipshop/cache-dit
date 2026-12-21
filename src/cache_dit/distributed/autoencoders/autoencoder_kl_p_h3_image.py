@@ -1,8 +1,8 @@
-"""Auto-encoder data-parallel planner for `AutoencoderKLPH3Image` (VAE-P).
+"""Auto-encoder data-parallel planner for `AutoencoderKLPImageOSS` (VAE-P).
 
-The P-H3-Image VAE is MiniMax-H3's causal 3D CNN encoder with a ViT decoder that decodes a single
-latent frame. The decoder attends over the whole latent grid of a tile, so a tile cannot be split
-further without changing the result: the only independent unit of work is a tile.
+P-Image-OSS (formerly P-H3-Image) uses MiniMax-H3's causal 3D CNN encoder with a ViT decoder that
+decodes a single latent frame. The decoder attends over the whole latent grid of a tile, so a tile
+cannot be split further without changing the result: the only independent unit of work is a tile.
 
 The model already ships that tiling (`use_tiling = True` by default): `_encode_clip` /
 `_decode_clip` lay 256-pixel tiles with a 64-pixel overlap over the image and stitch them back with
@@ -35,12 +35,14 @@ logger = init_logger(__name__)
 
 
 @AutoEncoderDataParallelismPlannerRegister.register("AutoencoderKLPH3Image")
+@AutoEncoderDataParallelismPlannerRegister.register("AutoencoderKLPImageOSS")
 class AutoencoderKLPH3ImageDataParallelismPlanner(AutoEncoderDataParallelismPlanner):
-  """Tile-parallel encoder / decoder for the P-H3-Image VAE.
+  """Tile-parallel encoder / decoder for the P-Image-OSS VAE.
 
-  Registered under the exact class name: the auto-encoder registry matches names exactly, so the
+  Registered under both exact class names: the auto-encoder registry matches names exactly, so the
   generic `AutoencoderKL` planner (which patches `tiled_decode` / `blend_v`, neither of which this
-  model has) never applies.
+  model has) never applies. `AutoencoderKLPImageOSS` is the canonical class; `AutoencoderKLPH3Image`
+  is the old name (canonical in diffusers 0.43, deprecated alias in 0.44, removed in 0.45).
 
   Images travel as single-frame videos, `(batch_size, channels, 1, height, width)`, so a tile is a
   5-D tensor and the comm announces five dimensions.
@@ -52,10 +54,14 @@ class AutoencoderKLPH3ImageDataParallelismPlanner(AutoEncoderDataParallelismPlan
     parallelism_config: ParallelismConfig,
     **kwargs,
   ) -> torch.nn.Module:
-    from diffusers import AutoencoderKLPH3Image
+    try:
+      from diffusers import AutoencoderKLPImageOSS as vae_cls
+    except ImportError:
+      from diffusers import AutoencoderKLPH3Image as vae_cls
 
-    assert isinstance(auto_encoder, AutoencoderKLPH3Image), (
-      "AutoencoderKLPH3ImageDataParallelismPlanner can only be applied to AutoencoderKLPH3Image")
+    assert isinstance(
+      auto_encoder, vae_cls), ("AutoencoderKLPH3ImageDataParallelismPlanner can only be applied to "
+                               "AutoencoderKLPImageOSS / AutoencoderKLPH3Image")
     dp_mesh = self.mesh(parallelism_config=parallelism_config)
     return self.parallelize_tiling(auto_encoder=auto_encoder, dp_mesh=dp_mesh)
 
@@ -66,7 +72,7 @@ class AutoencoderKLPH3ImageDataParallelismPlanner(AutoEncoderDataParallelismPlan
   ) -> torch.nn.Module:
     """Distribute the model's own tiles across the DP ranks.
 
-    :param auto_encoder: P-H3-Image VAE.
+    :param auto_encoder: P-Image-OSS VAE.
     :param dp_mesh: Data-parallel mesh of the auto-encoder group.
     :returns: The patched auto-encoder.
     """
