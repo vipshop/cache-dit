@@ -66,8 +66,9 @@ __device__ void store_bf16_pack(__nv_bfloat16* output, const __nv_bfloat16* valu
 }
 
 __device__ void load_fp8_pack(const uint8_t* input, uint8_t* values) {
-  if (is_aligned_16(input)) {
-    const uint4 pack = *reinterpret_cast<const uint4*>(input);
+  static_assert(sizeof(uint2) == kPackSize, "load_fp8_pack width must match kPackSize");
+  if (reinterpret_cast<uintptr_t>(input) % alignof(uint2) == 0) {
+    const uint2 pack = *reinterpret_cast<const uint2*>(input);
     std::memcpy(values, &pack, sizeof(pack));
   } else if (reinterpret_cast<uintptr_t>(input) % 4 == 0) {
 #pragma unroll
@@ -89,13 +90,13 @@ __device__ void load_fp8_pack(const uint8_t* input, uint8_t* values) {
   }
 }
 
-// kPackSize is exactly eight bytes, so an aligned uint2 is the natural register/store container.
-// A uint4 spans two packs and is not inherently faster: warp transaction counts depend on lane
-// addresses and active masks, not just per-thread store width. For D=128/G16 QKV quant, using one
-// uint2 instead of two u32 stores reduced global-store sectors 393216 -> 196608 and requests
-// 86016 -> 61440, with nsys 6.208 -> 6.048 us. Other shapes keep the 4/2/1-byte fallbacks below.
-// Do not generalize this to loads: a uint2 dequant-load experiment increased registers 40 -> 72
-// and nsys 3.392 -> 4.480 us, so load/store widths must be profiled independently.
+// kPackSize is exactly eight bytes, so an aligned uint2 is the natural register/load/store
+// container. A uint4 spans two packs and is both out-of-bounds for an 8-byte pack and not
+// inherently faster: warp transaction counts depend on lane addresses and active masks, not just
+// per-thread width. For D=128/G16 QKV quant, using one uint2 instead of two u32 stores reduced
+// global-store sectors 393216 -> 196608 and requests 86016 -> 61440, with nsys 6.208 -> 6.048 us.
+// Other shapes keep the 4/2/1-byte fallbacks below. Keep load/store register usage verified
+// independently (see `#pragma unroll 1` in `dequantize_row_groups`).
 __device__ void store_fp8_pack(uint8_t* output, const uint8_t* values) {
   if (reinterpret_cast<uintptr_t>(output) % 8 == 0) {
     uint2 pack;
@@ -356,6 +357,9 @@ __device__ void dequantize_row_groups(const uint8_t* input, __nv_bfloat16* outpu
   if (head_size % kPackSize == 0 && is_aligned_16(output)) {
     const int lanes_per_group = group_size / kPackSize;
     const int groups_per_iteration = lanes_per_row / lanes_per_group;
+    // Prevent nvcc from auto-unrolling the group loop (typically 1 iteration for D<=256), which
+    // otherwise inflates registers 40 -> 69-72 and cuts SM occupancy on sm_120a.
+#pragma unroll 1
     for (int64_t first_group = 0; first_group < groups; first_group += groups_per_iteration) {
       const int lane_in_group = lane % lanes_per_group;
       const int64_t group = first_group + lane / lanes_per_group;
