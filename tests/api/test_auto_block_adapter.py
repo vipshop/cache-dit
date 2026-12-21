@@ -2285,6 +2285,7 @@ def test_layerwise_offload_handle_forces_a_real_tensor_probe(monkeypatch):
 
 
 def test_accelerator_offload_hook_forces_a_real_tensor_probe(monkeypatch):
+  pytest.importorskip("accelerate")
   from accelerate.hooks import AlignDevicesHook
 
   from cache_dit.caching.block_adapters import auto_block_adapters as aba
@@ -2307,6 +2308,7 @@ def test_accelerator_offload_hook_forces_a_real_tensor_probe(monkeypatch):
 
 
 def test_accelerator_placement_hook_keeps_the_fake_probe(monkeypatch):
+  pytest.importorskip("accelerate")
   from accelerate.hooks import AlignDevicesHook
 
   from cache_dit.caching.block_adapters import auto_block_adapters as aba
