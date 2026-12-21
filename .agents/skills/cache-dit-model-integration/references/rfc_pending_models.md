@@ -1,5 +1,8 @@
 # RFC: Pending Model Support — diffusers v0.38+ and Non-diffusers Community Models Not Yet Supported by cache-dit
 
+> **HISTORICAL REFERENCE ONLY (superseded by [rfc_pending_models_v2.md](./rfc_pending_models_v2.md)).**
+> This v1 file is frozen as historical detail/record. New pending-model tracking and future RFC model-support work use `rfc_pending_models_v2.md` as the entry point; do not add new models or update statuses here.
+
 When to read this: when picking the next model to integrate into cache-dit, or when starting/finishing work on a model listed here (update its Status entry and add a line to R.5). Use R.7 for the unified support-priority queue, R.2/R.6 for implementation difficulty, and R.9 before scheduling any family whose class name shares a prefix with an existing adapter. Return to `../SKILL.md` for the integration workflow; see [`./model_download.md`](./model_download.md) for fetching the weights.
 
 ## R.1 Background, Scope and Method

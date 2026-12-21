@@ -231,7 +231,7 @@ flowchart TD
 
 | Situation | Section |
 |---|---|
-| **Picking the next model to integrate / checking the pending-model list** | `./references/rfc_pending_models.md` |
+| **Picking the next model to integrate / checking the pending-model list** | `./references/rfc_pending_models_v2.md` (v2 is the primary entry and index; old `./references/rfc_pending_models.md` is historical reference only) |
 | **Benchmarking / acceptance-testing an already-supported model** (row list, commands, 1/2-GPU default, on-request 4/8-GPU hybrid) | `./references/perf_matrix.md`; gates in `./references/testing.md` §7.6 |
 | **A measured speedup looks wrong (fp8/svdq/compile flat), or choosing which optimizations can pay off before benchmarking** | `./references/perf_analysis.md` — FLOPs budget (attention vs GEMM share), the 6-step diagnostic ladder, ffpa case study |
 | **Downloading model weights to the local model root** | `./references/model_download.md` |
@@ -674,4 +674,4 @@ Read these only when the current phase needs them:
 | Testing | [`./references/testing.md`](./references/testing.md) | Running baseline, Cache, CP, TP, TE-P, VAE-P, final metrics, and debugging checks; §7.6 holds the acceptance gates of the full matrix. |
 | Performance matrix | [`./references/perf_matrix.md`](./references/perf_matrix.md) | Benchmarking an already-supported model: row checklist (Tier A 1/2 GPUs default, Tier B 4 GPUs / Tier C 8 GPUs on request), `--parallel-config` degree × world-size mapping and hybrid preflight, command templates, mean/min measurement, audio metrics (`-a1/-a2`, `mel_ssim`/`si_sdr`, the `inf` = bit-identical reading), table conventions, and the modality-agnostic latency\|quality chart template (§8). |
 | Model download | [`./references/model_download.md`](./references/model_download.md) | Fetching model weights to `/workspace/dev/vipdev/hf_models/` — ModelScope first (`modelscope-hub` CLI), HF fallback. |
-| Pending models RFC | [`./references/rfc_pending_models.md`](./references/rfc_pending_models.md) | Models not yet supported by cache-dit, ordered by integration difficulty, with per-model notes, exclusions, and status tracking: diffusers v0.38+ (R.2) plus community-hot models without a diffusers implementation (R.6). |
+| Pending models RFC | [`./references/rfc_pending_models_v2.md`](./references/rfc_pending_models_v2.md) | Primary pending-model index and entry point for RFC model-support work; concise status/table for newly found and carried-over unsupported models, closed entries, and links to v1 historical detail. The older [`./references/rfc_pending_models.md`](./references/rfc_pending_models.md) is kept as a historical reference only. |
