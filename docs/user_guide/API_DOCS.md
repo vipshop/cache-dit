@@ -233,7 +233,10 @@ This function seamlessly integrates with both standard diffusion pipelines and c
   `attention_backend` / `quantize_config` raises `ValueError`, because `auto` needs a cache to wire;
   passing nothing at all still gets the default `DBCacheConfig`. It can only be installed once per
   pipeline: call `disable_cache` before reconfiguring. `kwargs` also accepts `probe_fake` (bool,
-  default True) for forwards that read tensor values, `stacks_policy` (`"all"`, default, or
+  default True) for forwards that read tensor values (registered adapters can declare
+  `requires_real_probe` — Qwen-Image 2.1 does — and meta-device weights, offload hooks and AdaLN
+  plan caching force real tensors automatically; placement-only `device_map` hooks stay on the fake
+  path), `stacks_policy` (`"all"`, default, or
   `"longest"`), `min_stack_blocks` (int, default 8, 0 disables), and `include_blocks_names` /
   `exclude_blocks_names` (list of dotted stack paths). By default every discovered stack above the
   size guard is cached, so FLUX.1 caches both its double and single stacks, while short auxiliary
