@@ -20,15 +20,49 @@ from .coordinator import (
 logger = init_logger(__name__)
 
 
+def _callable_fullgraph(fn: Any) -> bool:
+  """Whether a callable carries a `fullgraph=True` Dynamo context in its closure.
+
+  `torch.compile(module.forward, fullgraph=True)` returns a plain function whose closure holds the
+  `OptimizeContext`; neither `dynamo_ctx` nor `_compiled_call_impl` exists on the module in that
+  spelling.
+
+  :param fn: Callable to inspect.
+  :returns: Whether the callable wraps a full-graph compile.
+  """
+
+  pending = [fn]
+  seen: set = set()
+  while pending:
+    current = pending.pop()
+    if current is None or id(current) in seen:
+      continue
+    seen.add(id(current))
+    for cell in getattr(current, "__closure__", None) or ():
+      try:
+        contents = cell.cell_contents
+      except ValueError:
+        continue
+      if (type(contents).__name__ in ("OptimizeContext", "_TorchDynamoContext")
+          and getattr(contents, "fullgraph", False) is True):
+        return True
+    for attribute in ("__wrapped__", "__func__", "func"):
+      nested = getattr(current, attribute, None)
+      if nested is not None and nested is not current:
+        pending.append(nested)
+  return False
+
+
 def _compiled_fullgraph(module: torch.nn.Module) -> bool:
   """Whether the module was already compiled with `fullgraph=True`.
 
   Both spellings leave a readable trace: `torch.compile(module)` returns an `OptimizedModule` whose
-  `dynamo_ctx` carries the flag, and `module.compile(...)` binds a call implementation whose
-  closure holds the same context. Reading it here is what turns a trace-time failure into a message
-  that names the cause.
+  `dynamo_ctx` carries the flag, `module.compile(...)` binds a call implementation whose closure
+  holds the same context, and `module.forward = torch.compile(module.forward, ...)` puts the
+  context in the instance `forward` function's closure. Reading them here is what turns a
+  trace-time failure into a message that names the cause.
 
-  :param module: Transformer to inspect, possibly an `OptimizedModule`.
+  :param module: Transformer (or block) to inspect, possibly an `OptimizedModule`.
   :returns: Whether a full-graph compilation is in effect.
   """
 
@@ -37,14 +71,13 @@ def _compiled_fullgraph(module: torch.nn.Module) -> bool:
     return True
 
   compiled_call = module.__dict__.get("_compiled_call_impl")
-  for cell in getattr(compiled_call, "__closure__", None) or ():
-    try:
-      contents = cell.cell_contents
-    except ValueError:
-      continue
-    if type(contents).__name__ == "OptimizeContext" and getattr(contents, "fullgraph", False):
-      return True
-  return False
+  if _callable_fullgraph(compiled_call):
+    return True
+  instance_forward = module.__dict__.get("forward")
+  if instance_forward is not None and _callable_fullgraph(instance_forward):
+    return True
+  bound_forward = getattr(module, "forward", None)
+  return bound_forward is not None and _callable_fullgraph(bound_forward)
 
 
 def _optimized_wrapper_of(module: torch.nn.Module) -> Optional[torch.nn.Module]:
@@ -64,6 +97,22 @@ def _optimized_wrapper_of(module: torch.nn.Module) -> Optional[torch.nn.Module]:
   return module if _compiled_fullgraph(module) else None
 
 
+def _iter_owner_modules(values: Any, depth: int = 2):
+  """Yield modules nested in owner containers, limited to avoid walking whole model graphs."""
+
+  if depth < 0:
+    return
+  if isinstance(values, torch.nn.Module):
+    yield values
+    return
+  if isinstance(values, (list, tuple, set, frozenset)):
+    for value in values:
+      yield from _iter_owner_modules(value, depth - 1)
+  elif isinstance(values, dict):
+    for value in values.values():
+      yield from _iter_owner_modules(value, depth - 1)
+
+
 def _fullgraph_wrapper_on(owner: Any, module: torch.nn.Module) -> Optional[torch.nn.Module]:
   """A full-graph `OptimizedModule` an owner holds for this module, if any.
 
@@ -75,14 +124,16 @@ def _fullgraph_wrapper_on(owner: Any, module: torch.nn.Module) -> Optional[torch
   if owner is None or not hasattr(owner, "__dict__"):
     return None
   for value in vars(owner).values():
-    if (isinstance(value, torch.nn.Module) and getattr(value, "_orig_mod", None) is module
-        and _compiled_fullgraph(value)):
-      return value
+    for candidate in _iter_owner_modules(value):
+      if (getattr(candidate, "_orig_mod", None) is module and _compiled_fullgraph(candidate)):
+        return candidate
   return None
 
 
-def _reject_fullgraph_compilation(transformer: torch.nn.Module, owner: Any = None) -> None:
-  """Refuse a transformer that was compiled with `fullgraph=True` before the cache was enabled.
+def _reject_fullgraph_compilation(transformer: torch.nn.Module,
+                                  owner: Any = None,
+                                  blocks: Optional[Any] = None) -> None:
+  """Refuse a transformer or block compiled with `fullgraph=True` before the cache is enabled.
 
   v2 schedules every block from Python, which a full graph can not represent. The failure surfaces
   only when the graph is traced, as `Unsupported: Skip calling torch.compiler.disable()d function`
@@ -92,18 +143,31 @@ def _reject_fullgraph_compilation(transformer: torch.nn.Module, owner: Any = Non
 
   :param transformer: Transformer the cache is about to instrument.
   :param owner: Pipeline that may hold the compiled wrapper instead of the module.
-  :raises ValueError: When the transformer is already compiled with `fullgraph=True`.
+  :param blocks: Optional iterable of block modules belonging to the transformer.
+  :raises ValueError: When the transformer or a block is already compiled with `fullgraph=True`.
   """
 
   compiled = (_compiled_fullgraph(transformer) or _optimized_wrapper_of(transformer) is not None
               or _fullgraph_wrapper_on(owner, transformer) is not None)
-  if not compiled:
-    return
-  raise ValueError(
-    f"{transformer.__class__.__name__} is already compiled with fullgraph=True, which cache v2 "
-    "can not support: every block is dispatched from Python, so the schedule needs a graph break. "
-    "Use regional compile (`--compile-config 'transformer'`), whole-module `fullgraph=False`, or "
-    "mode=v1.")
+  if compiled:
+    raise ValueError(
+      f"{transformer.__class__.__name__} is already compiled with fullgraph=True, which cache v2 "
+      "can not support: every block is dispatched from Python, so the schedule needs a graph "
+      "break. Use regional compile (`--compile-config 'transformer'`), whole-module "
+      "`fullgraph=False`, or mode=v1.")
+  if blocks:
+    names = {id(module): name for name, module in transformer.named_modules()}
+    for block in blocks:
+      if (not isinstance(block, torch.nn.Module) or block is transformer):
+        continue
+      if _compiled_fullgraph(block) or _optimized_wrapper_of(block) is not None:
+        name = names.get(id(block), block.__class__.__name__)
+        raise ValueError(
+          f"block '{name}' of {transformer.__class__.__name__} is already compiled with "
+          "fullgraph=True, which cache v2 can not support: every block is dispatched from "
+          "Python, so the schedule needs a graph break. Compile blocks with fullgraph=False "
+          "(or disable regional full-graph compile via `--disable-compile-repeated-blocks`), or "
+          "use mode=v1.")
 
 
 def _reject_unexpected_v1_patch(transformer: torch.nn.Module, *, after_assembly: bool) -> None:
@@ -145,7 +209,10 @@ class BlockDispatchInstaller:
 
     transformer = self.transformer
     _reject_unexpected_v1_patch(transformer, after_assembly=False)
-    _reject_fullgraph_compilation(transformer, block_adapter.pipe)
+    _reject_fullgraph_compilation(
+      transformer,
+      block_adapter.pipe,
+      blocks=[block for stack in block_adapter.blocks[transformer_index] for block in stack])
     validate_surface_compatibility(block_adapter.v2_contract)
     validate_normalization_record(transformer, block_adapter.v2_contract)
     names = block_adapter.unique_blocks_name[transformer_index]
@@ -229,7 +296,10 @@ class BlockDispatchInstaller:
       raise RuntimeError("A released cache v2 installer cannot be installed again.")
     try:
       _reject_unexpected_v1_patch(self.transformer, after_assembly=True)
-      _reject_fullgraph_compilation(self.transformer, self.block_adapter.pipe)
+      _reject_fullgraph_compilation(
+        self.transformer,
+        self.block_adapter.pipe,
+        blocks=[block for coordinator in self.coordinators for block in coordinator.blocks])
       validate_surface_compatibility(self.block_adapter.v2_contract)
       validate_normalization_record(self.transformer, self.block_adapter.v2_contract)
       self._capture_forward_signature()
