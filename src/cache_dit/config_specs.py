@@ -344,6 +344,13 @@ def _degree(text: str) -> int:
   return value
 
 
+def _cfg_degree(text: str) -> int:
+  value = int(text.strip())
+  if value not in (1, 2):
+    raise ValueError(f"expects 1 or 2, got '{text}'.")
+  return value
+
+
 def _non_negative_count(text: str) -> int:
   value = int(text.strip())
   if value < 0:
@@ -352,11 +359,15 @@ def _non_negative_count(text: str) -> int:
 
 
 # `--parallel-config` keys. `ulysses` / `ring` / `tp` are the parallelism degrees; their product
-# must equal the world size. The other keys select parallel components and Ulysses / Ring options.
+# must equal the world size. `cfg` is the orthogonal classifier-free-guidance degree (1 or 2);
+# it multiplies the world size too but is not one of `PARALLEL_AXES`, so it never changes
+# `parallel_type` or the `parallel_degrees` shape. The other keys select parallel components
+# and Ulysses / Ring options.
 PARALLEL_PARAM_SPECS: Dict[str, Caster] = {
   "ulysses": _degree,
   "ring": _degree,
   "tp": _degree,
+  "cfg": _cfg_degree,
   "vae": _as_bool,
   "text": _as_bool,
   "controlnet": _as_bool,
@@ -374,6 +385,7 @@ PARALLEL_PARAM_ALIASES = {
   "uaa": "ulysses_anything",
   "uaqkv": "ulysses_async",
   "rotate": "ring_rotate_method",
+  "cfg_size": "cfg",
 }
 PARALLEL_AXES = ("ulysses", "ring", "tp")
 # Name of the hybrid parallelism types, by the axes they combine.

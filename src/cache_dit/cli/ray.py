@@ -91,6 +91,8 @@ def _rank_env(rank: int, world_size: int, port: int, cwd: str) -> dict[str, str]
 
 
 def _world_size(args) -> int:
+  # CFG degree is intentionally absent: `cfg=2` requires an explicit
+  # WORLD_SIZE and is rejected before the Ray launcher starts workers.
   degrees = args.parallel_degrees
   return degrees["ulysses"] * degrees["ring"] * degrees["tp"]
 

@@ -104,6 +104,69 @@ def test_components_without_degrees_do_not_enable_parallel_groups() -> None:
   assert (args.parallel_type, args.parallel_vae) == (None, True)
 
 
+def test_cfg_degree_lives_in_parallel_config(monkeypatch) -> None:
+  # `cfg` is an orthogonal degree: it must not become a `parallel_type`
+  # axis, but it must multiply the world-size check and reach the
+  # internal `cfg_parallel_size` attribute.
+  monkeypatch.setenv("WORLD_SIZE", "4")
+  args = resolve(["--parallel-config", "cfg=2,tp=2"])
+  assert args.parallel_type == "tp"
+  assert args.parallel_degrees == {"ulysses": 1, "ring": 1, "tp": 2}
+  assert args.cfg_parallel_size == 2
+  monkeypatch.setenv("WORLD_SIZE", "2")
+  args = resolve(["--parallel-config", "cfg_size=2"])
+  assert args.parallel_type is None
+  assert args.cfg_parallel_size == 2
+
+
+def test_cfg_degree_rejects_invalid_values() -> None:
+  for text in ("cfg=3", "cfg=0", "cfg=2,cfg_size=2"):
+    with pytest.raises(ValueError):
+      resolve(["--parallel-config", text])
+
+
+def test_launch_config_parallel_section_supports_cfg() -> None:
+  from cache_dit.launch_config import load_launch_config
+
+  parallelism_config = load_launch_config({
+    "parallel": {
+      "cfg": 2
+    }
+  }).cache_kwargs()["parallelism_config"]
+  assert parallelism_config.cfg_size == 2
+  assert parallelism_config._get_world_size() == 2
+  alias_config = load_launch_config({
+    "parallel": {
+      "cfg_size": 2,
+      "tp": 2
+    }
+  }).cache_kwargs()["parallelism_config"]
+  assert alias_config.cfg_size == 2 and alias_config.tp_size == 2
+  assert alias_config._get_world_size() == 4
+
+
+def test_cfg_cli_conflicts_with_config_cfg_size() -> None:
+  from cache_dit import ParallelismConfig
+  from cache_dit.cli.parallel import _validate_cfg_parallel_args
+
+  with pytest.raises(ValueError, match="conflicts with the supplied"):
+    _validate_cfg_parallel_args(SimpleNamespace(cfg_parallel_size=2), ParallelismConfig(tp_size=2))
+
+
+def test_launch_yaml_cfg_flows_through_cli_resolution(tmp_path, monkeypatch) -> None:
+  from cache_dit.cli.entrypoint import get_args, maybe_postprocess_args
+
+  launch = tmp_path / "launch.yaml"
+  launch.write_text("parallel:\n  cfg: 2\n")
+  monkeypatch.setenv("WORLD_SIZE", "2")
+  args = maybe_postprocess_args(get_args(parse=False).parse_args(["--launch-config", str(launch)]))
+  assert args.cfg_parallel_size == 2
+  assert args.parallel_type is None
+  monkeypatch.setenv("WORLD_SIZE", "1")
+  with pytest.raises(ValueError, match="world size"):
+    maybe_postprocess_args(get_args(parse=False).parse_args(["--launch-config", str(launch)]))
+
+
 def test_local_weight_shards_reaches_core_config(monkeypatch) -> None:
   import torch
 
@@ -439,6 +502,11 @@ def test_bad_values_are_rejected(text, message) -> None:
 def test_removed_parallel_flags_are_rejected(flag) -> None:
   with pytest.raises(SystemExit):
     parser.parse_args([flag, "ulysses"])
+
+
+def test_removed_cfg_parallel_size_flag_is_rejected() -> None:
+  with pytest.raises(SystemExit):
+    parser.parse_args(["--cfg-parallel-size", "2"])
 
 
 def test_strify_reflects_the_ring_and_component_options() -> None:

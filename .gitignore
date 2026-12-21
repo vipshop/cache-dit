@@ -173,6 +173,7 @@ init_env.sh
 *.json
 !comfyui/examples/*.json
 !.github/scripts/pr-review/*.json
+!bench/cfg_parallel/benchmark_cases.json
 !.github/scripts/issue-task/*.json
 *.npy
 *.npz

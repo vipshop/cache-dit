@@ -15,7 +15,7 @@ from .cache import (
 from .compile import _resolve_cli_compile
 from .extra import _resolve_cli_extra, parse_extra_params
 from .offload import _resolve_cli_offload, parse_offload_params
-from .parallel import _resolve_cli_parallelism
+from .parallel import _resolve_cli_parallelism, _validate_cfg_parallel_args
 from .params import pairs_parser, parse_attn_params, parse_cache_params
 from .quantize import _resolve_cli_quantization, parse_quant_communicate_params
 from .sampling import _resolve_cli_sampling, parse_sampling_params
@@ -211,7 +211,9 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     type=pairs_parser("--parallel-config", "'ulysses=2,ring=1,tp=1'", allow_empty=False),
     default=None,
     help="Enable parallelism; options as a comma separated key=value list. The degrees are "
-    "'ulysses', 'ring' and 'tp' (their product must equal the number of processes). Components: "
+    "'ulysses', 'ring' and 'tp' (their product times 'cfg' must equal the number of "
+    "processes). 'cfg=2' (alias 'cfg_size=2') runs two classifier-free guidance branches "
+    "with torchrun. Components: "
     "'vae=true', 'text=true', 'controlnet=true'. Plain 'tp=N' keeps the default PyTorch DTensor "
     "TP path. 'tp_overlap=true' or 'tp_sequence_parallel=true' explicitly opts into the native "
     "zero-DTensor TP runtime: 'tp_overlap=true' enables SM120 GEMM + PCIe AllReduce/RS/AG "
@@ -365,6 +367,7 @@ def maybe_postprocess_args(args: argparse.Namespace) -> argparse.Namespace:
                      "ulysses_head_chunk_groups=1.")
   _resolve_cli_extra(args)
   _apply_attn_params(args)
+  _validate_cfg_parallel_args(args)
 
   raw_calibrator = args.calibrator_params
   args.calibrator = None

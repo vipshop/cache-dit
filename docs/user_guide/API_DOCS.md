@@ -161,6 +161,13 @@ This function seamlessly integrates with both standard diffusion pipelines and c
     This setting is only valid when backend is `NATIVE_PYTORCH`. Plain `tp_size > 1` (without
     `tp_overlap` or `tp_sequence_parallel`) keeps the default PyTorch DTensor TP path; set either
     explicit opt-in flag to use the native zero-DTensor TP runtime.
+    - <span style="color:#c77dff;">cfg_size</span>: (`int`, *optional*, defaults to None):
+        Classifier-free-guidance parallelism degree. Set to `2` to run the positive and negative
+        guidance branches on separate rank groups (the CLI requires torchrun; via the API an
+        initialized process group with `use_ray=False` is required; eager execution, DBCache v1,
+        synchronous Ulysses); supported pipelines are an explicit per-model adapter list, see
+        `CFG_PARALLEL.md`. The world size is `cfg_size * ring_size * ulysses_size * tp_size`
+        (omitted degrees count as one).
     - <span style="color:#c77dff;">local_weight_shards</span> (`bool`, *optional*, defaults to `False`).
         Initialize eligible TP projections from CPU slices for MiniMax-H3 video DiT (`tp_size > 1`)
         and `Qwen3VLForConditionalGeneration` in `extra_parallel_modules`, including with CP-only DiT.

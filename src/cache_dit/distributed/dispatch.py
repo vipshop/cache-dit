@@ -76,7 +76,11 @@ def _enable_parallelism(
   transformers: list[torch.nn.Module],
   parallelism_config: ParallelismConfig,
   extra_parallel_modules: list[str | torch.nn.Module] | None,
+  *,
+  _pipeline_cfg: bool = False,
 ) -> list[torch.nn.Module]:
+  if getattr(parallelism_config, "cfg_size", None) == 2 and not _pipeline_cfg:
+    raise ValueError("CFG parallelism requires cache_dit.enable_cache() on a complete pipeline.")
   extra_modules = [] if extra_parallel_modules is None else extra_parallel_modules
   assert isinstance(
     extra_modules,
@@ -105,7 +109,13 @@ def _apply_parallelism(
     (torch.nn.Module,
      ModelMixin)), ("transformer must be an instance of torch.nn.Module or ModelMixin, "
                     f"but got {type(transformer)}")
+  # CFG is optional on legacy/config-like objects used by existing CP/TP callers.
+  cfg_enabled = getattr(parallelism_config, "cfg_size", None) == 2
   if getattr(transformer, "_is_parallelized", False):
+    if cfg_enabled and getattr(transformer, "_parallelism_config", None) is not parallelism_config:
+      raise ValueError(
+        "The transformer retains a different model-parallel topology; reload it or reuse its original ParallelismConfig."
+      )
     logger.warning("The transformer is already parallelized. Skipping parallelism enabling.")
     return transformer
 
@@ -133,6 +143,9 @@ def _apply_parallelism(
     parallelism_config=parallelism_config,
     tp_apply=tp_apply_by_module.get(transformer),
   )
+  if cfg_enabled:
+    # These sharded parameters and CP hooks survive disable_cache().
+    transformer._cache_dit_preserve_model_parallel = True
 
   for module in extra_parallel_modules:
     if check_parallelized(module):
@@ -197,6 +210,8 @@ def remove_parallelism_stats(
   def _remove_parallel_stats(module: torch.nn.Module) -> None:
     target = unwrap_module(module)
     owners = (module, target) if target is not module else (module, )
+    if any(getattr(owner, "_cache_dit_preserve_model_parallel", False) for owner in owners):
+      return
     for owner in owners:
       for attr in (
           "_is_parallelized",

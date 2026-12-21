@@ -378,7 +378,7 @@ class TensorParallelismPlanner:
   def mesh(self, parallelism_config: ParallelismConfig, **kwargs):
     assert (parallelism_config.tp_enabled()
             ), "tp_size must be set and greater than 1 for tensor parallelism"
-    if parallelism_config.hybrid_enabled() and parallelism_config._tp_mesh is not None:
+    if parallelism_config._tp_mesh is not None:
       return parallelism_config._tp_mesh
 
     device_type = ("cpu" if torch.distributed.is_initialized()

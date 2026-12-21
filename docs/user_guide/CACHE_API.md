@@ -493,6 +493,8 @@ The hooks are tracked per instance: instances of one pipeline class are enabled 
 
 After a single transformer was released with `disable_cache(pipe.transformer)`, enabling the cache again wires it back into the contexts the pipeline keeps, with any adapter built for the same block groups (a fresh `enable_cache(pipe)` included). An adapter for other block groups, or for the same ones in another order, is refused with a `ValueError` until the pipeline itself is released.
 
+Exception: while CFG parallelism (`ParallelismConfig(cfg_size=2)`) is active, `disable_cache(pipe.transformer)` is refused with a `ValueError` because CFG owns the transformer's forward; call `disable_cache(pipe)` on the pipeline instead.
+
 ## DBCache: Dual Block Cache  
 
 <div id="dbcache"></div>

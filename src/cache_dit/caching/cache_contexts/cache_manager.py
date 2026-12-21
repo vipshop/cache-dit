@@ -1082,6 +1082,86 @@ class CachedContextManager:
     return True
 
   @torch.compiler.disable
+  def cfg_parallel_similarity(
+    self,
+    t1: torch.Tensor,
+    t2: torch.Tensor,
+    *,
+    threshold: float,
+    process_group,
+    prefix: str = "Fn",
+  ) -> bool:
+    """Similarity for one CFG branch, reduced over its own MP subgroup.
+
+    Kept separate from `similarity` on purpose: the shared method keeps its
+    upstream signature and semantics for every other caller (including
+    downstream frameworks that patch it), while CFG ranks need sufficient
+    statistics reduced within a single conditioning branch. The comparability
+    verdict is MIN-reduced over the same subgroup so a shape/device change on
+    one shard sends the entire branch to recompute instead of hanging the
+    statistics collective.
+
+    :param t1: Probe tensor stored by the previous full compute step.
+    :param t2: Probe tensor of the current step.
+    :param threshold: Relative residual-diff threshold.
+    :param process_group: MP subgroup spanning this conditioning branch.
+    :param prefix: Debug prefix for the residual-diff record.
+    :returns: Whether the branch may reuse its cached residual.
+    """
+    if threshold <= 0.0:
+      self.add_residual_diff(-0.0)
+      return False
+
+    comparable = t1.shape == t2.shape and t1.device == t2.device
+    verdict = torch.tensor(int(comparable), device=t2.device, dtype=torch.int32)
+    dist.all_reduce(verdict, op=dist.ReduceOp.MIN, group=process_group)
+    if not bool(verdict.item()):
+      if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(f"{prefix}, CFG probe states not comparable: {tuple(t1.shape)}@{t1.device} "
+                     f"vs {tuple(t2.shape)}@{t2.device}")
+      self.add_residual_diff(-2.0)
+      return False
+
+    if threshold >= 1.0:
+      self.add_residual_diff(-1.0)
+      return True
+
+    # Sum sufficient statistics within ONE CFG branch. This also handles
+    # uneven CP shards and differing numbers of important tokens. Averaging
+    # local means would overweight shorter shards or sparse selections.
+    condition_thresh = self.get_important_condition_threshold()
+    raw_diff = (t1 - t2).abs()
+    base = t1.abs()
+    full_diff, full_base = raw_diff.float().sum(), base.float().sum()
+    if condition_thresh > 0.0:
+      condition = (raw_diff.mean(dim=-1) /
+                   base.mean(dim=-1).clamp_min(torch.finfo(base.dtype).tiny)) > condition_thresh
+      selected = condition.unsqueeze(-1).expand_as(raw_diff)
+      stats = torch.stack((raw_diff[selected].float().sum(), base[selected].float().sum(),
+                           selected.sum().float(), full_diff, full_base))
+      dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=process_group)
+      mean_diff, mean_t1 = (stats[0], stats[1]) if stats[2].item() > 0 else (stats[3], stats[4])
+    else:
+      stats = torch.stack((full_diff, full_base))
+      dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=process_group)
+      mean_diff, mean_t1 = stats.unbind()
+
+    mean_diff_v, mean_t1_v = torch.stack([mean_diff, mean_t1]).tolist()
+    if mean_t1_v > 0.0:
+      diff = mean_diff_v / mean_t1_v
+      if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(f"{prefix}, CFG branch diff: {diff:.6f}, threshold: {threshold:.6f}")
+      self.add_residual_diff(diff)
+      return diff < threshold
+
+    # Same zero-reference rule as `similarity`: identical all-zero probes are
+    # similar; any other zero reference is not cacheable.
+    if mean_diff_v == 0.0:
+      self.add_residual_diff(0.0)
+      return True
+    return False
+
+  @torch.compiler.disable
   def seacache_similarity(
     self,
     t1: torch.Tensor,
@@ -1397,6 +1477,7 @@ class CachedContextManager:
     parallelized: bool = False,
     threshold: Optional[float] = None,  # can manually set threshold
     prefix: str = "Fn",
+    process_group=None,
   ) -> bool:
 
     if self.is_in_warmup():
@@ -1509,17 +1590,28 @@ class CachedContextManager:
       )
     else:
       # Short-circuit in the original order: no previous value, then comparability, then diff.
+      # A CFG branch takes the dedicated subgroup method so the shared
+      # `similarity` keeps its upstream signature for every other caller.
       can_cache = prev_states_tensor is not None
-      if can_cache:
-        can_cache = self._states_comparable(prev_states_tensor, states_tensor)
-      if can_cache:
-        can_cache = self.similarity(
+      if can_cache and process_group is not None:
+        can_cache = self.cfg_parallel_similarity(
           prev_states_tensor,
           states_tensor,
           threshold=threshold,
-          parallelized=parallelized,
+          process_group=process_group,
           prefix=prefix,
         )
+      else:
+        if can_cache:
+          can_cache = self._states_comparable(prev_states_tensor, states_tensor)
+        if can_cache:
+          can_cache = self.similarity(
+            prev_states_tensor,
+            states_tensor,
+            threshold=threshold,
+            parallelized=parallelized,
+            prefix=prefix,
+          )
     if can_cache and self.is_seacache_enabled():
       self.remove_buffer(self._seacache_current_key(prefix))
     return can_cache

@@ -358,6 +358,7 @@ requires Ulysses > 1:
 | `ulysses` | Ulysses context-parallel degree | Integer >= 1; default 1 |
 | `ring` | Ring context-parallel degree | Integer >= 1; default 1 |
 | `tp` | Tensor-parallel degree | Integer >= 1; default 1 |
+| `cfg` (alias `cfg_size`) | Classifier-free-guidance parallel degree; runs the two guidance branches on separate rank groups (torchrun only) | 1 or 2; default 1 |
 | `vae` | Add the VAE to the parallel modules | Boolean; default False |
 | `text` | Add the primary text encoder (TE-P) | Boolean; default False |
 | `controlnet` | Add ControlNet | Boolean; default False |
@@ -370,8 +371,8 @@ requires Ulysses > 1:
 | `ring_rotate_method` | Ring rotation implementation | `p2p`, `allgather`; default `p2p` |
 | `ring_convert_to_fp32` | Keep Ring rotation in fp32 | Boolean; default True |
 
-The product of `ulysses × ring × tp` must equal the number of processes. Component modifiers require
-an active degree greater than one.
+The product of `ulysses × ring × tp × cfg` must equal the number of processes (omitted degrees
+count as one). Component modifiers require an active degree greater than one.
 
 `--launcher {auto,ray,local}` selects how `generate` starts extra workers on one node. On CUDA,
 `auto` uses Ray when installed and local subprocesses otherwise. On Ascend, `auto` and `local`

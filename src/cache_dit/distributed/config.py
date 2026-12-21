@@ -176,6 +176,11 @@ class ParallelismConfig:
   # Explicit opt-in to the native zero-DTensor TP runtime with 2D sequence parallelism inside
   # the TP group (``token_sharded`` activation layout); also selects native TP without overlap.
   tp_sequence_parallel: bool = dataclasses.field(default=False, kw_only=True)
+  # cfg_size (`int`, *optional*):
+  #   Run the two classifier-free guidance branches on separate ranks. The
+  #   CFG is an outer mesh dimension and may be combined with CP and TP.
+  #   Ray workers and parallel extra modules are not supported with CFG.
+  cfg_size: Optional[int] = dataclasses.field(default=None, kw_only=True)
 
   # Ray wrapper config
   # use_ray (`bool`, *optional*):
@@ -346,15 +351,19 @@ class ParallelismConfig:
   _mesh: Optional[dist.device_mesh.DeviceMesh] = None
   _cp_mesh: Optional[dist.device_mesh.DeviceMesh] = None
   _tp_mesh: Optional[dist.device_mesh.DeviceMesh] = None
+  _cfg_mesh: Optional[dist.device_mesh.DeviceMesh] = None
   _flat_mesh: Optional[dist.device_mesh.DeviceMesh] = None
   _flat_cp_mesh: Optional[dist.device_mesh.DeviceMesh] = None
   _flat_tp_mesh: Optional[dist.device_mesh.DeviceMesh] = None
   _rank: Optional[int] = None
   _cp_rank: Optional[int] = None
   _tp_rank: Optional[int] = None
+  _cfg_rank: Optional[int] = None
   _world_size: Optional[int] = None
   _cp_world_size: Optional[int] = None
   _tp_world_size: Optional[int] = None
+  _cfg_world_size: Optional[int] = None
+  _cfg_world_group: Optional[dist.ProcessGroup] = None
   _device: Optional[torch.device] = None
   _device_type: Optional[str] = None
   _device_module: Optional[Any] = None
@@ -395,6 +404,27 @@ class ParallelismConfig:
       raise ValueError("ulysses_async=True requires Ulysses parallelism with ulysses_size > 1.")
     self._validate_ulysses_head_chunk()
 
+    if self.cfg_size is not None and (isinstance(
+        self.cfg_size, bool) or not isinstance(self.cfg_size, int) or self.cfg_size not in (1, 2)):
+      raise ValueError("cfg_size must be 1 (disabled) or 2.")
+    if self.cfg_enabled():
+      for name in ("ring_size", "ulysses_size", "tp_size"):
+        value = getattr(self, name)
+        if value is not None and (type(value) is not int or value < 1):
+          raise ValueError(f"{name} must be a positive integer when CFG parallelism is enabled.")
+      if self.use_ray:
+        raise ValueError("CFG parallelism does not currently support the Ray wrapper.")
+      if self.ulysses_async:
+        raise ValueError("CFG parallelism requires synchronous Ulysses; disable ulysses_async.")
+      if self.ulysses_head_chunk:
+        raise ValueError("CFG parallelism does not currently support Ulysses head chunk.")
+      if self.local_weight_shards:
+        raise ValueError("CFG parallelism does not currently support local_weight_shards.")
+      if self.extra_parallel_modules:
+        raise ValueError("CFG parallelism cannot currently parallelize extra modules.")
+      if not self.cp_enabled() and (self.cp_plan is not None or self.extra_parallel_kwargs):
+        raise ValueError("CFG parallelism does not accept context-parallel plans or options.")
+
     if isinstance(self.backend, str):
       self.backend = ParallelismBackend.from_str(self.backend)
     self.backend = ParallelismBackend.canonicalize(self.backend)
@@ -409,7 +439,7 @@ class ParallelismConfig:
         self.backend = ParallelismBackend.NATIVE_HYBRID
       elif self.cp_enabled() or self.usp_enabled():
         self.backend = ParallelismBackend.CACHE_DIT
-      elif self.tp_enabled():
+      elif self.tp_enabled() or self.cfg_enabled():
         self.backend = ParallelismBackend.NATIVE_PYTORCH
       else:
         self.backend = ParallelismBackend.NONE
@@ -435,14 +465,14 @@ class ParallelismConfig:
     elif self.cp_enabled() or self.usp_enabled():
       assert (self.backend == ParallelismBackend.CACHE_DIT
               ), "Context parallelism requires the backend to be CACHE_DIT."
-    elif self.tp_enabled():
+    elif self.tp_enabled() or self.cfg_enabled():
       assert (self.backend == ParallelismBackend.NATIVE_PYTORCH
-              ), "Tensor parallelism requires the backend to be NATIVE_PYTORCH."
+              ), "Tensor or CFG parallelism requires the backend to be NATIVE_PYTORCH."
     elif not (self.use_ray and self.ray_allow_single_worker):
-      raise ValueError("No parallelism is enabled. Please set ulysses_size, ring_size, or tp_size "
-                       "to enable parallelism.")
+      raise ValueError("No parallelism is enabled. Please set ulysses_size, ring_size, tp_size, "
+                       "or cfg_size to enable parallelism.")
 
-    if self.hybrid_enabled() and not self.use_ray:
+    if self.hybrid_enabled() and not self.cfg_enabled() and not self.use_ray:
       try:
         self._maybe_init_hybrid_meshes()
       except Exception as e:
@@ -533,6 +563,59 @@ class ParallelismConfig:
         return True
     return False
 
+  def _maybe_init_cfg_meshes(self):
+    """Create orthogonal CFG/CP/TP groups once, after distributed initialization.
+
+    All ranks must call this method in the same order. ``_flat_mesh`` covers
+    one conditioning branch, while ``_cfg_mesh`` connects matching MP ranks.
+    The config owns these meshes; pipeline handles only borrow their groups.
+    Meshes can only be reused during the lifetime of the same default WORLD.
+    """
+    if not self.cfg_enabled():
+      return
+    if not dist.is_available() or not dist.is_initialized():
+      raise RuntimeError("Initialize torch.distributed before installing CFG parallelism.")
+    shape = (self.cfg_size, self.ring_size or 1, self.ulysses_size or 1, self.tp_size or 1)
+    expected = self._get_world_size()
+    if dist.get_world_size() != expected:
+      raise ValueError(
+        f"CFG/CP/TP topology requires {expected} ranks, got {dist.get_world_size()}.")
+    if self._cfg_mesh is not None:
+      if self._cfg_world_group is not dist.group.WORLD:
+        raise ValueError(
+          "The CFG mesh belongs to a previous distributed WORLD; create a new ParallelismConfig and reload the pipeline."
+        )
+      if tuple(self._mesh.shape) != shape:
+        raise ValueError("Cannot change an initialized CFG/CP/TP topology; reload the pipeline.")
+      return
+    self._device_type = self._device_type or ("cpu" if str(dist.get_backend()) == "gloo" else
+                                              torch._C._get_accelerator().type)
+    self._device_module = torch.get_device_module(self._device_type)
+    import os
+    local_rank = int(os.environ.get("LOCAL_RANK", str(dist.get_rank())))
+    self._device = (torch.device("cpu") if self._device_type == "cpu" else torch.device(
+      self._device_type, local_rank % self._device_module.device_count()))
+    self._mesh = dist.device_mesh.init_device_mesh(self._device_type,
+                                                   shape,
+                                                   mesh_dim_names=("cfg", "ring", "ulysses", "tp"))
+    self._cfg_world_group = dist.group.WORLD
+    self._cfg_mesh = self._mesh["cfg"]
+    self._cp_mesh = self._mesh["ring", "ulysses"]
+    self._tp_mesh = self._mesh["tp"]
+    self._flat_mesh = self._mesh["ring", "ulysses", "tp"]._flatten()
+    self._flat_cp_mesh = self._cp_mesh._flatten()
+    # TP is already one-dimensional; flattening it again is not supported by
+    # some PyTorch versions and is unnecessary for parallelize_module.
+    self._flat_tp_mesh = self._tp_mesh
+    self._rank = self._flat_mesh.get_local_rank()
+    self._world_size = self._flat_mesh.size()
+    self._cp_rank = self._flat_cp_mesh.get_local_rank()
+    self._cp_world_size = self._flat_cp_mesh.size()
+    self._tp_rank = self._tp_mesh.get_local_rank()
+    self._tp_world_size = self._tp_mesh.size()
+    self._cfg_rank = self._cfg_mesh.get_local_rank()
+    self._cfg_world_size = self._cfg_mesh.size()
+
   def _maybe_init_hybrid_meshes(self):
     if self._mesh is not None or not self.hybrid_enabled():
       return  # already initialized or not hybrid enabled
@@ -582,12 +665,16 @@ class ParallelismConfig:
   def enabled(self) -> bool:
     """Return whether any parallel execution mode is enabled.
 
-    :returns: `True` when any context, ring, or tensor parallel setting is active.
+    :returns: `True` when any context, ring, tensor, or CFG parallel setting is active.
     """
 
     return ((self.ulysses_size is not None and self.ulysses_size > 1)
             or (self.ring_size is not None and self.ring_size > 1)
-            or (self.tp_size is not None and self.tp_size > 1))
+            or (self.tp_size is not None and self.tp_size > 1) or self.cfg_enabled())
+
+  def cfg_enabled(self) -> bool:
+    """Return whether the two classifier-free guidance branches run on separate ranks."""
+    return self.cfg_size == 2
 
   def cp_enabled(self) -> bool:
     """Return whether context parallelism is enabled.
@@ -687,6 +774,8 @@ class ParallelismConfig:
         parallel_str += "tp_sequence_parallel=True, "
       if self.local_weight_shards:
         parallel_str += "local_weight_shards=True, "
+      if self.cfg_enabled():
+        parallel_str += f"cfg_size={self.cfg_size}, "
       parallel_str = parallel_str.rstrip(", ") + ")"
       return parallel_str
     else:
@@ -724,6 +813,8 @@ class ParallelismConfig:
         parallel_str += "TPSP_"
       if self.local_weight_shards:
         parallel_str += "LWS_"
+      if self.cfg_enabled():
+        parallel_str += f"CFG{self.cfg_size}_"
       if text_encoder or self._has_text_encoder:
         parallel_str += "TEP_"  # Text Encoder Parallelism
       if vae or self._has_auto_encoder:
@@ -736,9 +827,11 @@ class ParallelismConfig:
   def _get_world_size(self) -> Optional[int]:
     """Resolve the effective world size for extra parallelized modules.
 
-    :returns: The largest world size implied by the currently enabled parallel mode.
+    :returns: Required ranks, including the outer CFG dimension when enabled.
     """
     # Maximize the parallel size for extra modules
+    if self.cfg_enabled():
+      return self.cfg_size * (self.ring_size or 1) * (self.ulysses_size or 1) * (self.tp_size or 1)
     sizes = []
     ring_size = self.ring_size if self.ring_size is not None else 1
     ulysses_size = self.ulysses_size if self.ulysses_size is not None else 1

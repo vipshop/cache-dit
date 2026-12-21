@@ -403,13 +403,14 @@ def load_parallelism_config(path_or_dict: str | dict,
     ulysses_size = parallelism_config_kwargs.get("ulysses_size", 1)
     ring_size = parallelism_config_kwargs.get("ring_size", 1)
     tp_size = parallelism_config_kwargs.get("tp_size", 1)
+    cfg_size = parallelism_config_kwargs.get("cfg_size", 1) or 1
     partial_max_size = None
     if isinstance(ulysses_size, str) and ulysses_size.lower() == "auto":
-      partial_max_size = ring_size * tp_size
+      partial_max_size = (ring_size or 1) * (tp_size or 1) * cfg_size
     elif isinstance(ring_size, str) and ring_size.lower() == "auto":
-      partial_max_size = ulysses_size * tp_size
+      partial_max_size = (ulysses_size or 1) * (tp_size or 1) * cfg_size
     elif isinstance(tp_size, str) and tp_size.lower() == "auto":
-      partial_max_size = ulysses_size * ring_size
+      partial_max_size = (ulysses_size or 1) * (ring_size or 1) * cfg_size
 
     for key in ["ulysses_size", "ring_size", "tp_size"]:
       if key in parallelism_config_kwargs:

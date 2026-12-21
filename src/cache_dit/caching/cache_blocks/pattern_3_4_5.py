@@ -110,6 +110,7 @@ class CachedBlocks_Pattern_3_4_5(CachedBlocks_Pattern_Base):
       (Fn_hidden_states_residual
        if not self.context_manager.is_l1_diff_enabled() else hidden_states),
       parallelized=self._is_parallelized(),
+      process_group=self._cache_process_group(),
       prefix=(f"{self.cache_prefix}_Fn_residual" if not self.context_manager.is_l1_diff_enabled()
               else f"{self.cache_prefix}_Fn_hidden_states"),
     )
