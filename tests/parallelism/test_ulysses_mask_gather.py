@@ -71,16 +71,22 @@ def test_mask_gather_reuses_uaa_k_splits(monkeypatch):
   group = object()
   comm = _FakeComm(group)
   mask = torch.ones(1, 1, 1, 5)
-
-  def _unexpected_world_size(group=None):
-    raise AssertionError("UAA sizes must come from k_splits, not a world-size query")
-
-  monkeypatch.setattr(ulysses.dist, "get_world_size", _unexpected_world_size)
+  monkeypatch.setattr(ulysses.dist, "get_world_size", lambda group=None: 3)
 
   gathered = ulysses._gather_broadcast_attn_mask(comm, mask, [5, 4, 6])
 
   assert comm.calls == [(-1, (5, 4, 6))]
   assert gathered.shape == (1, 1, 1, 15)
+
+
+def test_mask_gather_is_identity_for_single_rank_group(monkeypatch):
+  group = object()
+  comm = _FakeComm(group)
+  mask = torch.ones(1, 1, 1, 5)
+  monkeypatch.setattr(ulysses.dist, "get_world_size", lambda group=None: 1)
+
+  assert ulysses._gather_broadcast_attn_mask(comm, mask, None) is mask
+  assert comm.calls == []
 
 
 def test_ulysses_forward_gathers_local_mask_through_helper(monkeypatch):

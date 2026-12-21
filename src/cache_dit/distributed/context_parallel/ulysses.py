@@ -285,6 +285,8 @@ def _gather_broadcast_attn_mask(comm: _FusedAll2AllComm, attn_mask: torch.Tensor
   :param dim_sizes: Pre-gathered per-rank lengths, or `None` under equipartition.
   :returns: Mask gathered across the Ulysses group along the last dimension.
   """
+  if dist.get_world_size(comm.group) <= 1:
+    return attn_mask
   if dim_sizes is None:
     dim_sizes = [attn_mask.shape[-1]] * dist.get_world_size(comm.group)
   return comm.all_gather_tensor_dim(attn_mask, dim=-1, dim_sizes=dim_sizes)

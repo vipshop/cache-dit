@@ -23,13 +23,6 @@ from .cfg_adapters import get_cfg_adapter
 
 logger = init_logger(__name__)
 
-_BATCH_FIELDS = {
-  "ZImagePipeline": ("x", "t", "cap_feats"),
-  "StableDiffusion3Pipeline":
-  ("hidden_states", "encoder_hidden_states", "pooled_projections", "timestep"),
-  "CogVideoXPipeline": ("hidden_states", "encoder_hidden_states", "timestep"),
-}
-
 
 def validate_cfg_cache_config(cache_config: Any) -> None:
   from ..caching.cache_contexts.cache_config import normalize_cache_mode
