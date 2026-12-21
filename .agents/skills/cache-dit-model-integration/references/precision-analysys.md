@@ -551,7 +551,19 @@ compiled = torch.compile(model, dynamic=dynamic, options=options)
    模板案例最终方案：稳态 case1 `2.689s`、case2 `2.678s`（基线 ~`2.70s`），全局
    `use_deterministic_algorithms(True)` 版本为 `2.897/2.863s`（+6%）；最终方案保持逐位一致且无回退。
 
-### 15.3 常用测量陷阱
+### 15.3 性能验收表模板
+
+| 项 | 基线（无锁/旧配置） | 候选（最终方案） | 备注 |
+|---|---:|---:|---|
+| 首次编译耗时（s） | | | 单独报告，不算稳态 |
+| 稳态 e2e 中位（s） | | | `repeat>=5`，排除首帧 |
+| 稳态范围 min–max（s） | | | 多实例/多轮 |
+| denoise（s） | | | DiT 步数固定 |
+| VAE / preprocess / post（s） | | | 分段归因 |
+| GPU 峰值显存（GiB） | | | 同卡同配置 |
+| 逐位一致（raw/head/final/cond） | — | 是/否 | 需附 SHA256 对照 |
+
+### 15.4 常用测量陷阱
 
 - 把首帧编译/autotune 算入稳态 → 误报回归；只测一次也被噪声误导。
 - cache 状态不一致（一 warm 一 cold 或共享 cache 只有一方命中）。

@@ -106,7 +106,7 @@ Detailed notes/caveats stay in the historical v1 file at the referenced sections
 |---|---|---|
 | Pika-H3-Flex | `PikaH3Flex` adapter (`model_adapters/minimax_h3.py`), CLI `pika_h3_flex*`, docs rows | v1 R.6.2 #28 / R.7 #30 still show ⬜ (stale); 6-step re-noised sampler gives ~0 cache hits, value is CP/TP/offload/quantization |
 | HY-Nomas | owned `Nomas` adapter, vendored `models/pipelines/hy_nomas`, CLI `hy_nomas`, docs row | v1 R.6.2 #18 still shows ⬜ (stale) |
-| MOVA 360p | owned `MOVA` adapter, vendored `models/pipelines/mova`, CLI `mova_360p`, docs rows (T2VA/I2VA) | v1 R.6.2 #27 "MOVA 360p / 720p" is closed by the 360p integration; no separate 720p checkpoint/registration exists |
+| MOVA 360p | owned `MOVA` adapter, vendored `models/pipelines/mova`, CLI `mova_360p`, docs rows (T2VA/I2VA) | v1 R.6.2 #27 "MOVA 360p / 720p" is closed by the MOVA integration; no separate 720p checkpoint/registration is present (the official 720×1280 recipe runs through the same integration) |
 | MiniMax-H3-Image | `MiniMaxH3Image` adapter, CLI `minimax_h3_image*`, docs rows | done 2026-11-12; v1 R.5 entry |
 | P-H3-Image (old name) | old `PH3Image` alias supported; canonical P-Image-OSS tracking moved to V2-1 | naming regression is tracked in §1 |
 
