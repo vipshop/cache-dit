@@ -1564,11 +1564,12 @@ def _takes_4d_hidden_states(transformer: torch.nn.Module) -> bool:
 def _takes_5d_hidden_states(transformer: torch.nn.Module) -> bool:
   """Decide whether a transformer expects `hidden_states` as a 5D video latent.
 
-  Video transformers unpack the rank off the forward source (`batch_size, num_channels,
-  num_frames, height, width = hidden_states.shape`), which separates them from the 4D
-  pixel-unshuffle forwards. Five unpack targets are checked with the right-hand side anchored to
-  `hidden_states.shape`, so `pose_hidden_states.shape[2]` or encoder streams do not match. This
-  takes precedence over the 4D rule for Wan-Animate and Latte, whose forwards satisfy both.
+  Video transformers unpack the rank off the forward source with exactly five target names
+  (`batch_size, num_channels, num_frames, height, width = hidden_states.shape`, tuple/list
+  targets, parenthesized or multiline), which separates them from the 4D pixel-unshuffle
+  forwards. The AST assignment check requires the right-hand side to be `hidden_states.shape`,
+  so `pose_hidden_states.shape` and six-name unpacks do not match. This takes precedence over
+  the 4D rule for Wan-Animate and Latte, whose forwards satisfy both.
 
   :param transformer: Transformer module to inspect.
   :returns: `True` when the forward expects a 5D latent.
@@ -1576,10 +1577,20 @@ def _takes_5d_hidden_states(transformer: torch.nn.Module) -> bool:
 
   try:
     source = inspect.getsource(transformer.forward)
-  except (OSError, TypeError):
+    tree = ast.parse(textwrap.dedent(source))
+  except (OSError, TypeError, ValueError, SyntaxError):
     return False
-  return bool(
-    re.search(r"(?:[A-Za-z_]\w*\s*,\s*){4}[A-Za-z_]\w*\s*=\s*hidden_states\.shape\b", source))
+  for node in ast.walk(tree):
+    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+      continue
+    target = node.targets[0]
+    value = node.value
+    if (isinstance(target, (ast.Tuple, ast.List)) and len(target.elts) == 5
+        and all(isinstance(elt, ast.Name) for elt in target.elts)
+        and isinstance(value, ast.Attribute) and value.attr == "shape"
+        and isinstance(value.value, ast.Name) and value.value.id == "hidden_states"):
+      return True
+  return False
 
 
 def _patch_size_axes(value: Any) -> Tuple[int, int, int]:

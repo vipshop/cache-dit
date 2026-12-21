@@ -745,6 +745,82 @@ def test_synthesize_probe_inputs_for_wan_is_5d_and_uses_text_dim():
   assert inputs["encoder_hidden_states"].shape == (1, 4, 8)
 
 
+def test_takes_5d_hidden_states_uses_ast_unpack_contract():
+  """Exactly five names unpacked from `hidden_states.shape` identify a 5D latent."""
+
+  from cache_dit.caching.block_adapters.auto_block_adapters import (
+    _synthesize_probe_inputs,
+    _takes_4d_hidden_states,
+    _takes_5d_hidden_states,
+  )
+
+  class _SixNameUnpack(torch.nn.Module):
+
+    def forward(self, hidden_states):
+      batch, patches, channels, frames, height, width = hidden_states.shape
+      return hidden_states
+
+  class _PoseShapeUnpack(torch.nn.Module):
+
+    def forward(self, hidden_states, pose_hidden_states):
+      if pose_hidden_states.shape[2] != hidden_states.shape[2]:
+        batch, channels, frames, height, width = pose_hidden_states.shape
+        return hidden_states
+      return hidden_states
+
+  class _MultilineUnpack(torch.nn.Module):
+
+    def forward(self, hidden_states):
+      (
+        batch,
+        channels,
+        frames,
+        height,
+        width,
+      ) = hidden_states.shape
+      return hidden_states
+
+  class _MixedRankTransformer(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.config = type("Config", (), {
+        "patch_size": 2,
+        "in_channels": 4,
+        "joint_attention_dim": 16,
+      })()
+
+    def forward(self, hidden_states, timestep, encoder_hidden_states, return_dict=False):
+      if hidden_states.shape[2] != 4:
+        raise ValueError(hidden_states.shape)
+      (batch, channels, frames, height, width) = hidden_states.shape
+      return hidden_states
+
+  assert _takes_5d_hidden_states(_SixNameUnpack()) is False
+  assert _takes_5d_hidden_states(_PoseShapeUnpack()) is False
+  assert _takes_5d_hidden_states(_MultilineUnpack()) is True
+  mixed = _MixedRankTransformer()
+  assert _takes_4d_hidden_states(mixed) is True
+  assert _takes_5d_hidden_states(mixed) is True
+  assert _synthesize_probe_inputs(mixed)["hidden_states"].shape == (1, 4, 1, 4, 4)
+
+
+def test_takes_5d_hidden_states_returns_false_on_unparseable_source(monkeypatch):
+  """Broken forward source must fall back to the default latent rank."""
+
+  import inspect
+
+  from cache_dit.caching.block_adapters.auto_block_adapters import _takes_5d_hidden_states
+
+  class _UnusedTransformer(torch.nn.Module):
+
+    def forward(self, hidden_states):
+      return hidden_states
+
+  monkeypatch.setattr(inspect, "getsource", lambda fn: "def forward(:\n")
+  assert _takes_5d_hidden_states(_UnusedTransformer()) is False
+
+
 def test_synthesize_probe_inputs_keeps_4d_and_3d_shapes():
   """The 5D rule must not change existing Qwen 4D or FLUX 3D synthesized inputs."""
 
