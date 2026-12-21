@@ -1,6 +1,6 @@
 # SVDQ NVFP4 Fused MLP 覆盖与后续路线
 
-状态日期：2026-11-20。范围是 cache-dit SVDQ NVFP4 的 Python fused-MLP pass 与 native/CuTe 融合 epilogue，不包含 FP8/FP4 native backend。结论来自对本地 `diffusers`（0.44.0.dev0）和 cache-dit 已集成模型的结构调研；新增 pattern 尚未做全部真实模型 e2e，文中标为"待验收"的项不能当作已支持。
+状态日期：2026-11-20（2026-12 补充：SVDQ-FP8/W8A8 fused MLP 已在 PR #1559 落地，走模型专属 block pass + W8A8 epilogue/producer 融合，与本文 W4A4/NVFP4 的 pass 数量、门控布局和 kernel 模式不同；差异见 `SKILL.md` §8.5.1）。范围是 cache-dit SVDQ NVFP4 的 Python fused-MLP pass 与 native/CuTe 融合 epilogue，不包含 FP8/FP4 native backend。结论来自对本地 `diffusers`（0.44.0.dev0）和 cache-dit 已集成模型的结构调研；新增 pattern 尚未做全部真实模型 e2e，文中标为"待验收"的项不能当作已支持。
 
 ## 1. 一句话结论
 
@@ -39,7 +39,7 @@
 
 | Pattern | 结构要点 | 代表模型 | 当前状态 |
 |---|---|---|---|
-| A. 标准 `FeedForward + tanh GELU` | `net=[GELU(proj), Dropout, Linear]`，bias 默认 True，常见 mult=4 | FLUX.1、SD3/3.5、PixArt、Qwen-Image、GLM、Wan、HunyuanVideo、CogVideoX、LTX、Mochi 等 | ✅ `fused_gelu_mlp`；exact GELU 有误融风险 |
+| A. 标准 `FeedForward + tanh GELU` | `net=[GELU(proj), Dropout, Linear]`，bias 默认 True，常见 mult=4 | FLUX.1、SD3/3.5、PixArt、Qwen-Image 1.x、GLM、Wan、HunyuanVideo、CogVideoX、LTX、Mochi 等 | ✅ `fused_gelu_mlp`；exact GELU 有误融风险 |
 | B. 单流 concat GELU | `proj_mlp -> GELU -> cat(attn, mlp) -> proj_out` | FLUX.1 single block、Chroma | ⚠️ 只有 `fused_gelu_proj`，fc2 输入含 attn 半边，不能全融 |
 | C. 独立 gate SwiGLU（diffusers 命名） | `out(silu(gate_layer(x)) * proj(x))` | Qwen-Image-2.1 等 | ✅ 只认 `proj/gate_layer/out + nn.SiLU` |
 | D. half-split SwiGLU（diffusers 标准类） | 单 Linear 出 `2H`，按列 chunk 后 value/silu(gate) | Mochi、MiniMax-H3、StableAudio(v1) | ✅ `fused_swiglu_mlp(gate=None)`，列序需与 kernel 一致 |

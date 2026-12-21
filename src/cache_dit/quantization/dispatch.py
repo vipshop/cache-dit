@@ -144,8 +144,9 @@ def load(
 def remove_quantization_stats(module: torch.nn.Module) -> torch.nn.Module:
   """Remove cache-dit quantization bookkeeping attributes from a module.
 
-  Installed fused forward patches are intentionally not reverted; re-quantize a float module to
-  rebuild its pass state. This helper only removes metadata.
+  SVDQ-FP8 fused-MLP forward patches installed by this quantization flow are reverted and their
+  merged weight buffers/hooks are released; other fused forward patches are left untouched. Re-
+  quantize a float module to rebuild its pass state.
 
   :param module: Module that may carry cache-dit quantization metadata.
   :returns: The same module with the quantization-related bookkeeping fields removed from the root
@@ -155,6 +156,11 @@ def remove_quantization_stats(module: torch.nn.Module) -> torch.nn.Module:
   components_to_quantize = None
   if hasattr(module, "_quantize_config"):
     components_to_quantize = copy.deepcopy(module._quantize_config.components_to_quantize, )
+
+  if isinstance(module, torch.nn.Module):
+    from .svdquant.fused_w8a8 import clear_fused_mlp_patches
+
+    clear_fused_mlp_patches(module)
 
   def _remove_quantization_stats(module: torch.nn.Module) -> None:
     if hasattr(module, "_svdq_cleanup_pending_quantization"):

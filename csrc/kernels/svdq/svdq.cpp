@@ -251,15 +251,127 @@ static torch::Tensor allocate_lora_scratch(std::optional<torch::Tensor> const &i
   return {};
 }
 
+static torch::Tensor allocate_lora_scratch_dims(torch::Tensor const &like, int64_t M, int64_t K,
+                                                int64_t rank, int (*k_splits)(int, int)) {
+  if (rank > 0) {
+    const int splits = k_splits(static_cast<int>(M), static_cast<int>(K));
+    if (splits > 1) {
+      return at::empty({splits, M, rank}, like.options().dtype(at::kFloat));
+    }
+  }
+  return {};
+}
+
 void quantize_w8a8(std::optional<torch::Tensor> input, std::optional<torch::Tensor> output,
                    std::optional<torch::Tensor> ascales, std::optional<torch::Tensor> lora_down,
-                   std::optional<torch::Tensor> lora_act, std::optional<torch::Tensor> smooth) {
+                   std::optional<torch::Tensor> lora_act, std::optional<torch::Tensor> smooth,
+                   bool identity_smooth, std::optional<torch::Tensor> partial_amax) {
   TorchOpContext ctx;
   torch::Tensor scratch =
     allocate_lora_scratch(output, lora_down, &::svdq::cute_kernels::quantize_w8a8_k_splits);
   ::svdq::cute_kernels::quantize_w8a8(
     get_tensor(input), get_tensor(output), get_tensor(ascales), get_tensor(lora_down),
-    get_tensor(lora_act), get_tensor(smooth), scratch.defined() ? from_torch(scratch) : ::Tensor{});
+    get_tensor(lora_act), get_tensor(smooth), scratch.defined() ? from_torch(scratch) : ::Tensor{},
+    identity_smooth, get_tensor(partial_amax));
+}
+
+void gemm_w8a8_act(std::optional<torch::Tensor> act, std::optional<torch::Tensor> wgt,
+                   std::optional<torch::Tensor> out, std::optional<torch::Tensor> ascales,
+                   std::optional<torch::Tensor> wscales, std::optional<torch::Tensor> lora_act_in,
+                   std::optional<torch::Tensor> lora_up, std::optional<torch::Tensor> bias,
+                   int64_t mode, std::optional<torch::Tensor> side,
+                   std::optional<torch::Tensor> partial_amax, int64_t m_in) {
+  TorchOpContext ctx;
+  ::svdq::cute_kernels::gemm_w8a8_act(
+    get_tensor(act), get_tensor(wgt), get_tensor(out), get_tensor(ascales), get_tensor(wscales),
+    get_tensor(lora_act_in), get_tensor(lora_up), get_tensor(bias), static_cast<int>(mode),
+    get_tensor(side), get_tensor(partial_amax), static_cast<int>(m_in));
+}
+
+void gemm_w8a8_residual(std::optional<torch::Tensor> act, std::optional<torch::Tensor> wgt,
+                        std::optional<torch::Tensor> out, std::optional<torch::Tensor> ascales,
+                        std::optional<torch::Tensor> wscales,
+                        std::optional<torch::Tensor> lora_act_in,
+                        std::optional<torch::Tensor> lora_up, std::optional<torch::Tensor> bias,
+                        std::optional<torch::Tensor> residual,
+                        std::optional<torch::Tensor> gate_rows,
+                        std::optional<torch::Tensor> gate_mask, int64_t gate_seq_len, int64_t batch,
+                        int64_t m_in) {
+  TorchOpContext ctx;
+  ::svdq::cute_kernels::gemm_w8a8_residual(
+    get_tensor(act), get_tensor(wgt), get_tensor(out), get_tensor(ascales), get_tensor(wscales),
+    get_tensor(lora_act_in), get_tensor(lora_up), get_tensor(bias), get_tensor(residual),
+    get_tensor(gate_rows), get_tensor(gate_mask), static_cast<int>(gate_seq_len),
+    static_cast<int>(batch), static_cast<int>(m_in));
+}
+
+void gemm_w8a8_gate_up(std::optional<torch::Tensor> act, std::optional<torch::Tensor> wgt,
+                       std::optional<torch::Tensor> out, std::optional<torch::Tensor> ascales,
+                       std::optional<torch::Tensor> wscales,
+                       std::optional<torch::Tensor> lora_act_gate,
+                       std::optional<torch::Tensor> lora_up,
+                       std::optional<torch::Tensor> lora_act_up, std::optional<torch::Tensor> bias,
+                       std::optional<torch::Tensor> partial_amax, int64_t m_in) {
+  TorchOpContext ctx;
+  ::svdq::cute_kernels::gemm_w8a8_gate_up(
+    get_tensor(act), get_tensor(wgt), get_tensor(out), get_tensor(ascales), get_tensor(wscales),
+    get_tensor(lora_act_gate), get_tensor(lora_up), get_tensor(lora_act_up), get_tensor(bias),
+    get_tensor(partial_amax), static_cast<int>(m_in));
+}
+
+void gemm_w8a8_qkv(std::optional<torch::Tensor> act, std::optional<torch::Tensor> wgt_q,
+                   std::optional<torch::Tensor> wgt_k, std::optional<torch::Tensor> wgt_v,
+                   std::optional<torch::Tensor> out_q, std::optional<torch::Tensor> out_k,
+                   std::optional<torch::Tensor> out_v, std::optional<torch::Tensor> ascales,
+                   std::optional<torch::Tensor> wscales_q, std::optional<torch::Tensor> wscales_k,
+                   std::optional<torch::Tensor> wscales_v, std::optional<torch::Tensor> lora_act_q,
+                   std::optional<torch::Tensor> lora_up_q, std::optional<torch::Tensor> lora_act_k,
+                   std::optional<torch::Tensor> lora_up_k, std::optional<torch::Tensor> lora_act_v,
+                   std::optional<torch::Tensor> lora_up_v, std::optional<torch::Tensor> bias_q,
+                   std::optional<torch::Tensor> bias_k, std::optional<torch::Tensor> bias_v) {
+  TorchOpContext ctx;
+  ::svdq::cute_kernels::gemm_w8a8_qkv(
+    get_tensor(act), get_tensor(wgt_q), get_tensor(wgt_k), get_tensor(wgt_v), get_tensor(out_q),
+    get_tensor(out_k), get_tensor(out_v), get_tensor(ascales), get_tensor(wscales_q),
+    get_tensor(wscales_k), get_tensor(wscales_v), get_tensor(lora_act_q), get_tensor(lora_up_q),
+    get_tensor(lora_act_k), get_tensor(lora_up_k), get_tensor(lora_act_v), get_tensor(lora_up_v),
+    get_tensor(bias_q), get_tensor(bias_k), get_tensor(bias_v));
+}
+
+void quantize_w8a8_concat(std::optional<torch::Tensor> input_a,
+                          std::optional<torch::Tensor> input_b, std::optional<torch::Tensor> smooth,
+                          std::optional<torch::Tensor> lora_down,
+                          std::optional<torch::Tensor> output, std::optional<torch::Tensor> ascales,
+                          std::optional<torch::Tensor> lora_act,
+                          std::optional<torch::Tensor> partial_amax, bool identity_smooth) {
+  TorchOpContext ctx;
+  torch::Tensor scratch;
+  if (output && lora_down && output->dim() == 2 && lora_down->dim() == 2 &&
+      lora_down->size(0) > 0) {
+    scratch =
+      allocate_lora_scratch_dims(*output, output->size(0), output->size(1), lora_down->size(0),
+                                 &::svdq::cute_kernels::quantize_w8a8_k_splits);
+  }
+  ::svdq::cute_kernels::quantize_w8a8_concat(
+    get_tensor(input_a), get_tensor(input_b), get_tensor(smooth), get_tensor(lora_down),
+    get_tensor(output), get_tensor(ascales), get_tensor(lora_act),
+    scratch.defined() ? from_torch(scratch) : ::Tensor{}, get_tensor(partial_amax),
+    identity_smooth);
+}
+
+void lora_down_w8a8(std::optional<torch::Tensor> input, std::optional<torch::Tensor> lora_down,
+                    std::optional<torch::Tensor> lora_act) {
+  TorchOpContext ctx;
+  torch::Tensor scratch;
+  if (input && lora_down && lora_act && input->dim() == 2 && lora_down->dim() == 2 &&
+      lora_act->dim() == 2 && lora_down->size(0) > 0) {
+    scratch =
+      allocate_lora_scratch_dims(*lora_act, lora_act->size(0), input->size(1), lora_down->size(0),
+                                 &::svdq::cute_kernels::quantize_w8a8_k_splits);
+  }
+  ::svdq::cute_kernels::lora_down_w8a8(get_tensor(input), get_tensor(lora_down),
+                                       get_tensor(lora_act),
+                                       scratch.defined() ? from_torch(scratch) : ::Tensor{});
 }
 
 void quantize_w4a8(std::optional<torch::Tensor> input, std::optional<torch::Tensor> output,
@@ -354,7 +466,30 @@ void register_svdq_ops(py::module_ &ops) {
          py::arg("ascales"), py::arg("wscales"), py::arg("lora_act_in"), py::arg("lora_up"),
          py::arg("bias"))
     .def("svdq_quantize_w8a8", &quantize_w8a8, py::arg("input"), py::arg("output"),
-         py::arg("ascales"), py::arg("lora_down"), py::arg("lora_act"), py::arg("smooth"))
+         py::arg("ascales"), py::arg("lora_down"), py::arg("lora_act"), py::arg("smooth"),
+         py::arg("identity_smooth") = false, py::arg("partial_amax") = py::none())
+    .def("svdq_gemm_w8a8_act", &gemm_w8a8_act, py::arg("act"), py::arg("wgt"), py::arg("out"),
+         py::arg("ascales"), py::arg("wscales"), py::arg("lora_act_in"), py::arg("lora_up"),
+         py::arg("bias"), py::arg("mode"), py::arg("side"), py::arg("partial_amax"),
+         py::arg("m_in"))
+    .def("svdq_gemm_w8a8_residual", &gemm_w8a8_residual, py::arg("act"), py::arg("wgt"),
+         py::arg("out"), py::arg("ascales"), py::arg("wscales"), py::arg("lora_act_in"),
+         py::arg("lora_up"), py::arg("bias"), py::arg("residual"), py::arg("gate_rows"),
+         py::arg("gate_mask"), py::arg("gate_seq_len"), py::arg("batch"), py::arg("m_in"))
+    .def("svdq_gemm_w8a8_gate_up", &gemm_w8a8_gate_up, py::arg("act"), py::arg("wgt"),
+         py::arg("out"), py::arg("ascales"), py::arg("wscales"), py::arg("lora_act_gate"),
+         py::arg("lora_up"), py::arg("lora_act_up"), py::arg("bias"), py::arg("partial_amax"),
+         py::arg("m_in"))
+    .def("svdq_gemm_w8a8_qkv", &gemm_w8a8_qkv, py::arg("act"), py::arg("wgt_q"), py::arg("wgt_k"),
+         py::arg("wgt_v"), py::arg("out_q"), py::arg("out_k"), py::arg("out_v"), py::arg("ascales"),
+         py::arg("wscales_q"), py::arg("wscales_k"), py::arg("wscales_v"), py::arg("lora_act_q"),
+         py::arg("lora_up_q"), py::arg("lora_act_k"), py::arg("lora_up_k"), py::arg("lora_act_v"),
+         py::arg("lora_up_v"), py::arg("bias_q"), py::arg("bias_k"), py::arg("bias_v"))
+    .def("svdq_quantize_w8a8_concat", &quantize_w8a8_concat, py::arg("input_a"), py::arg("input_b"),
+         py::arg("smooth"), py::arg("lora_down"), py::arg("output"), py::arg("ascales"),
+         py::arg("lora_act"), py::arg("partial_amax"), py::arg("identity_smooth"))
+    .def("svdq_lora_down_w8a8", &lora_down_w8a8, py::arg("input"), py::arg("lora_down"),
+         py::arg("lora_act"))
     .def("svdq_gemm_w4a8", &gemm_w4a8, py::arg("act"), py::arg("wgt"), py::arg("out"),
          py::arg("ascales"), py::arg("wscales"), py::arg("lora_act_in"), py::arg("lora_up"),
          py::arg("bias"))

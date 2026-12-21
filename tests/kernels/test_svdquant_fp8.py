@@ -103,6 +103,43 @@ def test_producer_matches_reference(rank):
 
 
 @pytest.mark.parametrize("rank", RANKS)
+@pytest.mark.parametrize("m,k", ((1, 512), (130, 3072), (512, 512)))
+def test_producer_identity_smooth_is_bitwise(rank, m, k):
+  generator = torch.Generator(device="cuda").manual_seed(11)
+  x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16, generator=generator)
+  smooth = torch.ones(k, device="cuda", dtype=torch.bfloat16)
+  down = (torch.randn(rank, k, device="cuda", dtype=torch.bfloat16, generator=generator) /
+          16 if rank else None)
+  generic = svdq_quantize_w8a8(x, smooth, down, pad_rows=True)
+  identity = svdq_quantize_w8a8(x, smooth, down, pad_rows=True, identity_smooth=True)
+  assert torch.equal(identity[0].view(torch.uint8), generic[0].view(torch.uint8))
+  assert torch.equal(identity[1], generic[1])
+  if rank:
+    assert torch.equal(identity[2], generic[2])
+  else:
+    assert identity[2] is None and generic[2] is None
+
+
+@pytest.mark.parametrize("strategy", ("identity", "weight"))
+def test_linear_forwards_construction_smooth_metadata(monkeypatch, strategy):
+  import cache_dit.quantization.svdquant.wNa8 as wna8
+
+  linear = nn.Linear(128, 128, dtype=torch.bfloat16, device="cuda")
+  packed = _quantize_svdq_w8a8(linear, rank=32, smooth_strategy=strategy)
+  assert packed._identity_smooth == (strategy == "identity")
+  original = wna8.svdq_quantize_w8a8
+  selected = []
+
+  def spy(*args, **kwargs):
+    selected.append(kwargs["identity_smooth"])
+    return original(*args, **kwargs)
+
+  monkeypatch.setattr(wna8, "svdq_quantize_w8a8", spy)
+  packed(torch.randn(128, 128, device="cuda", dtype=torch.bfloat16))
+  assert selected == [strategy == "identity"]
+
+
+@pytest.mark.parametrize("rank", RANKS)
 def test_producer_accepts_unaligned_input(rank):
   m, k = 256, 512
   storage = torch.empty(m * k + 1, device="cuda", dtype=torch.bfloat16)
@@ -200,9 +237,10 @@ def test_fake_tensor_registration():
     assert q.shape == (100, 128) and scales.shape == (100, ) and d is None
 
 
-def test_fullgraph_compile_smoke():
+@pytest.mark.parametrize("strategy", ("identity", "weight"))
+def test_fullgraph_compile_smoke(strategy):
   linear = nn.Linear(128, 128, dtype=torch.bfloat16, device="cuda")
-  packed = _quantize_svdq_w8a8(linear, rank=32, smooth_strategy="weight")
+  packed = _quantize_svdq_w8a8(linear, rank=32, smooth_strategy=strategy)
   compiled = torch.compile(packed, fullgraph=True)
   x = torch.randn(128, 128, device="cuda", dtype=torch.bfloat16)
   out = compiled(x)
@@ -233,7 +271,6 @@ def test_quantize_config_rejects_bad_fp8_rank():
 @pytest.mark.parametrize("key,value", [
   ("runtime_kernel", "native"),
   ("lora_layout", "native"),
-  ("fused_mlp", True),
   ("layerwise_offload", True),
   ("offload_quantized_layers_to_cpu", True),
   ("svd_refine_iters", 1),
@@ -242,6 +279,12 @@ def test_quantize_config_rejects_bad_fp8_rank():
 def test_quantize_config_rejects_unsupported_fp8_kwargs(key, value):
   with pytest.raises(ValueError, match="not supported.*SVDQ-FP8"):
     QuantizeConfig(quant_type="svdq_fp8_r32_dq", svdq_kwargs={key: value})
+
+
+def test_quantize_config_accepts_fp8_fused_mlp():
+  config = QuantizeConfig(quant_type="svdq_fp8_r128_dq", svdq_kwargs={"fused_mlp": True})
+  assert config.get_svdq_kwargs()["fused_mlp"] is True
+  assert config.strify().endswith("_fused_mlp")
 
 
 def test_producer_empty_and_padded_composition():
