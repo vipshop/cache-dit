@@ -20,7 +20,7 @@ from cache_dit.quantization.svdquant.w6a6 import unpack_e2m3
 
 pytestmark = pytest.mark.skipif(
   not torch.cuda.is_available() or not cuda_ext_is_available()
-  or torch.cuda.get_device_capability(0)[0] != 12,
+  or torch.cuda.get_device_capability(0) != (12, 0),
   reason="cache-dit native FP6 requires the CUDA extension on sm120",
 )
 

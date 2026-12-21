@@ -59,7 +59,7 @@ user-invocable: true
 | svdq_nvfp4_* | >=sm120 | cache-dit CUDA 扩展；支持 default DTensor TP 本地分片与 native TP |
 | svdq_fp8_* | >=sm120 | cache-dit CUDA 扩展；仅 BF16 源权重，支持在线 default DTensor TP 本地分片（`SVDQW8A8ShardLinear`）与 native `TensorParallelLinear`；TP 下拒绝 checkpoint `serialize_to`/load |
 | svdq_w4a8_* / svdq_w6a6_* / svdq_w1a4_* / svdq_w2a4_* / svdq_w3a4_* | >=sm120 | cache-dit CUDA 扩展；仅 BF16 源权重，不支持 TP/DTensor |
-| fp6_weight_only / fp6_w6a6（含 `mxfp6_*`、`w6a6` 别名） | >=sm120（精确 sm120 C++ gate） | cache-dit CUDA 扩展；仅 BF16 源权重，不支持 DTensor/TP 与 fused MLP；支持 component checkpoint 往返 |
+| fp6_weight_only / fp6_w6a6（含 `mxfp6_*`、`w6a6` 别名） | sm120（12.0，精确 C++ gate） | cache-dit CUDA 扩展；仅 BF16 源权重，不支持 DTensor/TP 与 fused MLP；支持 component checkpoint 往返 |
 
 分布式（CP/TP）场景优先 float8，避免 int4/nvfp4 的运行时不兼容；TorchAO 路径下需避开 **`float8_per_block`**（DTensor + bias 层会被跳过；`per_tensor_fallback` 只覆盖 `float8_per_row` 或显式 `precision_plan`），若需在 TP 下使用 `float8_per_block` 请改用 `backend="cache_dit"` 的 native FP8 路径（default DTensor TP 走 `quantization/fp8/dtensor.py`，native zero-DTensor TP 走 `quantization/shard.py` 本地分片）。
 

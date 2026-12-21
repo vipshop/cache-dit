@@ -1013,7 +1013,7 @@ python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
   --quantize-config 'fp6_weight_only'
 ```
 
-Requirements and limits: sm120+ CUDA device with the compiled `cache_dit._C_ops` extension, BF16 source weights, no DTensor/TP weights, no fused MLP passes, and online-only quantization through `QuantizeConfig` (`calibrate_fn`, `serialize_to`, and `precision_plan` are rejected). Pre-quantized components support `save_quantized_component`/`load_quantized_component` and offline conversion through `cache-dit-convert` with `--torch-dtype bfloat16`. The custom kernels are exposed as `fp6_quantize`, `fp6_dequantize`, and `fp6_gemm` with matching fake implementations for `torch.compile(fullgraph=True)`.
+Requirements and limits: sm120 (12.0) CUDA device with the compiled `cache_dit._C_ops` extension, BF16 source weights, no DTensor/TP weights, no fused MLP passes, and online-only quantization through `QuantizeConfig` (`calibrate_fn`, `serialize_to`, and `precision_plan` are rejected). Pre-quantized components support `save_quantized_component`/`load_quantized_component` and offline conversion through `cache-dit-convert` with `--torch-dtype bfloat16`. The custom kernels are exposed as `fp6_quantize`, `fp6_dequantize`, and `fp6_gemm` with matching fake implementations for `torch.compile(fullgraph=True)`.
 
 ## SVDQuant (W4A4) DQ
 

@@ -295,9 +295,6 @@ class FP6W6A6Linear(nn.Module):
     flat = x.reshape(rows, shape[-1])
     if self.quantized_in_features != self.in_features:
       flat = F.pad(flat, (0, self.quantized_in_features - self.in_features))
-    rows_pad = _pad_to(rows, 128)
-    if rows_pad != rows:
-      flat = F.pad(flat, (0, 0, 0, rows_pad - rows))
     return fp6_quantize(flat)
 
   def dequantize_weight(self) -> torch.Tensor:

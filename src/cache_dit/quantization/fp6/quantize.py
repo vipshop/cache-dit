@@ -5,6 +5,7 @@ from torch import nn
 
 from ...logger import init_logger
 from ..config import QuantizeConfig
+from ..observers import QuantizeObserver
 from .linear import FP6Linear
 from .linear import FP6W6A6Linear
 
@@ -60,8 +61,8 @@ def quantize_fp6(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   if not torch.cuda.is_available():
     raise RuntimeError("cache-dit FP6 quantization requires CUDA.")
   capability = torch.cuda.get_device_capability()
-  if capability[0] != 12:
-    raise RuntimeError(f"cache-dit FP6 kernels require sm120, got sm{capability[0]}"
+  if capability != (12, 0):
+    raise RuntimeError(f"cache-dit FP6 kernels require sm120 (12.0), got sm{capability[0]}"
                        f"{capability[1]}.")
 
   from ...utils import check_quantized
@@ -71,6 +72,8 @@ def quantize_fp6(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
                    module.__class__.__name__)
     return module
 
+  observer = QuantizeObserver(getattr(quantize_config, "observer", None))
+  observer_refs = observer.capture_references(module)
   repeated_blocks = getattr(module, "_repeated_blocks", None) or quantize_config.repeated_blocks
   excluded = list(quantize_config.exclude_layers or [])
   filter_fn = quantize_config.filter_fn
@@ -92,16 +95,18 @@ def quantize_fp6(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
         continue
       if filter_fn is not None and not filter_fn(inner, full_name):
         continue
+      if isinstance(child, TensorParallelLinear):
+        reason = "TP/DTensor weights are not supported by cache-dit FP6"
+        skipped_layers[full_name] = reason
+        logger.warning("[FP6] skipping %s: %s", full_name, reason)
+        continue
       reason = _supported_reason(inner)
       if reason is not None:
         skipped_layers[full_name] = reason
         logger.warning("[FP6] skipping %s: %s", full_name, reason)
         continue
       replacement = target_cls.from_linear(inner)
-      if isinstance(child, TensorParallelLinear):
-        child.replace_local_linear(replacement)
-      else:
-        replace_submodule(region, local_name, replacement)
+      replace_submodule(region, local_name, replacement)
       quantized_layers.append(full_name)
 
   if quantize_config.regional_quantize:
@@ -134,6 +139,8 @@ def quantize_fp6(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   module._exclude_layers = excluded
   module._fp6_quantized_layers = tuple(quantized_layers)
   module._fp6_skipped_layers = dict(skipped_layers)
+  if observer_refs:
+    observer.attach(module, observer_refs)
   return module
 
 

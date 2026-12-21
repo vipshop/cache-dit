@@ -22,9 +22,9 @@ void check_runtime_device(const at::Tensor& tensor) {
   TORCH_CHECK(tensor.is_cuda(), "FP6 operators require CUDA tensors.");
   TORCH_CHECK(tensor.get_device() >= 0, "FP6 operators require a concrete CUDA device.");
   const cudaDeviceProp* properties = at::cuda::getDeviceProperties(tensor.get_device());
-  TORCH_CHECK(properties->major == 12,
-              "cache-dit native FP6 kernels require sm120; this device is sm", properties->major,
-              properties->minor, ".");
+  TORCH_CHECK(properties->major == 12 && properties->minor == 0,
+              "cache-dit native FP6 kernels require sm120 (12.0); this device is sm",
+              properties->major, properties->minor, ".");
 }
 
 void check_quantize_inputs(const at::Tensor& input, const at::Tensor& qdata,

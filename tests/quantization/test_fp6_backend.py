@@ -17,7 +17,7 @@ from cache_dit.quantization.serialization import load_quantized_component
 from cache_dit.quantization.serialization import save_quantized_component
 
 requires_native_fp6 = pytest.mark.skipif(
-  not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12
+  not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0)
   or not cuda_ext_is_available(),
   reason="cache-dit native FP6 requires sm120 and the compiled extension",
 )
@@ -189,11 +189,11 @@ def test_w6a6_forward_matches_manual_producer_and_gemm() -> None:
   out = packed(x)
   flat = x.reshape(-1, 192)
   flat = torch.nn.functional.pad(flat, (0, packed.quantized_in_features - 192))
-  rows_pad = (flat.shape[0] + 127) // 128 * 128
-  flat = torch.nn.functional.pad(flat, (0, 0, 0, rows_pad - flat.shape[0]))
   qact, scales = fp6_quantize(flat)
+  rows = flat.shape[0]
+  assert scales.numel() == (rows + 127) // 128 * (packed.quantized_in_features // 128) * 512
   ref = fp6_gemm(qact, packed.qweight, scales, packed.wscales, bias=packed.bias)
-  ref = ref[:x.shape[0] * x.shape[1], :256].reshape(3, 130, 256)
+  ref = ref[:rows, :256].reshape(3, 130, 256)
   assert torch.equal(out, ref)
 
 
@@ -251,3 +251,43 @@ def test_native_fp6_config_only_load_is_rejected() -> None:
   config = QuantizeConfig(backend="cache_dit", quant_type="fp6_weight_only")
   with pytest.raises(ValueError, match="QuantizeConfig loading only supports SVDQuant"):
     load(module, config)
+
+
+@requires_native_fp6
+@pytest.mark.parametrize("quant_type", ["fp6_w6a6", "fp6_weight_only"])
+def test_native_fp6_bias_free_and_empty_batch(quant_type: str) -> None:
+  torch.manual_seed(13)
+
+  class _BiasFree(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.proj = nn.Linear(192, 130, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+      return self.proj(x)
+
+  holder = _BiasFree().cuda().to(torch.bfloat16)
+  out = quantize(
+    holder,
+    QuantizeConfig(backend="cache_dit", quant_type=quant_type, regional_quantize=False),
+  )
+  target_cls = FP6W6A6Linear if quant_type == "fp6_w6a6" else FP6Linear
+  assert isinstance(out.proj, target_cls)
+  assert out.proj.bias is None
+  empty = torch.empty(0, 192, dtype=torch.bfloat16, device="cuda")
+  assert out(empty).shape == (0, 130)
+  actual = out(torch.randn(2, 192, dtype=torch.bfloat16, device="cuda"))
+  assert actual.shape == (2, 130)
+  assert torch.isfinite(actual).all()
+
+
+def test_fp6_converter_rejects_non_bf16_aliases(tmp_path) -> None:
+  from cache_dit.quantization.converter import entrypoint
+
+  for quant_type in ("fp6_w6a6", "mxfp6_w6a6", "w6a6"):
+    with pytest.raises(SystemExit):
+      entrypoint([
+        "--model-path", "unused", "--save-dir",
+        str(tmp_path), "--quantize-config", quant_type, "--torch-dtype", "float16"
+      ])
