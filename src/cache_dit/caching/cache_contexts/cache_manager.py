@@ -967,7 +967,6 @@ class CachedContextManager:
       *,
       threshold: float,
       parallelized: bool = False,
-      process_group=None,
       prefix: str = "Fn",  # for debugging
   ) -> bool:
     # Recorded diff sentinels: -0.0 means the threshold is disabled, -2.0 means the two probes do
@@ -977,11 +976,19 @@ class CachedContextManager:
       self.add_residual_diff(-0.0)
       return False
 
-    if not self._states_comparable(t1, t2, process_group=process_group if parallelized else None):
+    if t1.shape != t2.shape or t1.device != t2.device:
+      # The shape/device comparison has to run before the "always similar" bypass below,
+      # otherwise a mismatched pair would be reported as cacheable.
+      if logger.isEnabledFor(logging.DEBUG):
+        if t1.shape != t2.shape:
+          logger.debug(f"{prefix}, shape error: {t1.shape} != {t2.shape}")
+        else:
+          logger.debug(f"{prefix}, device error: {t1.device} != {t2.device}")
+      self.add_residual_diff(-2.0)
       return False
 
     if threshold >= 1.0:
-      # If threshold is 1.0 or more, we consider comparable probes always similar.
+      # If threshold is 1.0 or more, we consider them always similar.
       self.add_residual_diff(-1.0)
       return True
 
@@ -998,26 +1005,7 @@ class CachedContextManager:
       # consider the diff of the significant token. The more significant,
       # the more important.
       condition_thresh = self.get_important_condition_threshold()
-      if parallelized and process_group is not None:
-        # Sum sufficient statistics within ONE CFG branch. This also handles
-        # uneven CP shards and differing numbers of important tokens. Averaging
-        # local means would overweight shorter shards or sparse selections.
-        raw_diff = (t1 - t2).abs()
-        base = t1.abs()
-        full_diff, full_base = raw_diff.float().sum(), base.float().sum()
-        if condition_thresh > 0.0:
-          condition = (raw_diff.mean(dim=-1) /
-                       base.mean(dim=-1).clamp_min(torch.finfo(base.dtype).tiny)) > condition_thresh
-          selected = condition.unsqueeze(-1).expand_as(raw_diff)
-          stats = torch.stack((raw_diff[selected].float().sum(), base[selected].float().sum(),
-                               selected.sum().float(), full_diff, full_base))
-          dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=process_group)
-          mean_diff, mean_t1 = (stats[0], stats[1]) if stats[2].item() > 0 else (stats[3], stats[4])
-        else:
-          stats = torch.stack((full_diff, full_base))
-          dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=process_group)
-          mean_diff, mean_t1 = stats.unbind()
-      elif condition_thresh > 0.0:
+      if condition_thresh > 0.0:
         raw_diff = (t1 - t2).abs()  # [B, seq_len, d]
         token_m_df = raw_diff.mean(dim=-1)  # [B, seq_len]
         token_m_t1 = t1.abs().mean(dim=-1)  # [B, seq_len]
@@ -1042,7 +1030,7 @@ class CachedContextManager:
 
       # One collective and one read-back for both means: runs on every dynamic decision.
       stats = torch.stack([mean_diff, mean_t1])
-      if parallelized and process_group is None:
+      if parallelized:
         dist.all_reduce(stats, op=dist.ReduceOp.SUM)
         stats.div_(dist.get_world_size())
       mean_diff_v, mean_t1_v = stats.tolist()
@@ -1072,31 +1060,106 @@ class CachedContextManager:
     return diff < threshold
 
   @torch.compiler.disable
-  def _states_comparable(self, prev: torch.Tensor, cur: torch.Tensor, process_group=None) -> bool:
+  def _states_comparable(self, prev: torch.Tensor, cur: torch.Tensor) -> bool:
     """Check that two probe tensors may be handed to `similarity` at all.
 
     This is the only guard a class-level `similarity` patch cannot bypass, so it records the
     `-2.0` sentinel itself instead of relying on the threshold comparison. It returns before any
-    statistics collective. When given an MP subgroup, the verdict is reduced within that
-    subgroup so a shape/device change on one shard sends the entire CFG branch to recompute.
+    collective of `similarity`, so under `parallelized=True` every rank has to reach the same
+    verdict, which holds because the ranks compare shards of one shape on one device.
 
     :param prev: Probe tensor stored by the previous full compute step.
     :param cur: Probe tensor of the current step.
     :returns: Whether both tensors share a shape and a device.
     """
 
-    comparable = prev.shape == cur.shape and prev.device == cur.device
-    if process_group is not None:
-      verdict = torch.tensor(int(comparable), device=cur.device, dtype=torch.int32)
-      dist.all_reduce(verdict, op=dist.ReduceOp.MIN, group=process_group)
-      comparable = bool(verdict.item())
-    if not comparable:
+    if prev.shape != cur.shape or prev.device != cur.device:
       if logger.isEnabledFor(logging.DEBUG):
         logger.debug(f"probe states not comparable: {tuple(prev.shape)}@{prev.device} vs "
                      f"{tuple(cur.shape)}@{cur.device}")
       self.add_residual_diff(-2.0)
       return False
     return True
+
+  @torch.compiler.disable
+  def cfg_parallel_similarity(
+    self,
+    t1: torch.Tensor,
+    t2: torch.Tensor,
+    *,
+    threshold: float,
+    process_group,
+    prefix: str = "Fn",
+  ) -> bool:
+    """Similarity for one CFG branch, reduced over its own MP subgroup.
+
+    Kept separate from `similarity` on purpose: the shared method keeps its
+    upstream signature and semantics for every other caller (including
+    downstream frameworks that patch it), while CFG ranks need sufficient
+    statistics reduced within a single conditioning branch. The comparability
+    verdict is MIN-reduced over the same subgroup so a shape/device change on
+    one shard sends the entire branch to recompute instead of hanging the
+    statistics collective.
+
+    :param t1: Probe tensor stored by the previous full compute step.
+    :param t2: Probe tensor of the current step.
+    :param threshold: Relative residual-diff threshold.
+    :param process_group: MP subgroup spanning this conditioning branch.
+    :param prefix: Debug prefix for the residual-diff record.
+    :returns: Whether the branch may reuse its cached residual.
+    """
+    if threshold <= 0.0:
+      self.add_residual_diff(-0.0)
+      return False
+
+    comparable = t1.shape == t2.shape and t1.device == t2.device
+    verdict = torch.tensor(int(comparable), device=t2.device, dtype=torch.int32)
+    dist.all_reduce(verdict, op=dist.ReduceOp.MIN, group=process_group)
+    if not bool(verdict.item()):
+      if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(f"{prefix}, CFG probe states not comparable: {tuple(t1.shape)}@{t1.device} "
+                     f"vs {tuple(t2.shape)}@{t2.device}")
+      self.add_residual_diff(-2.0)
+      return False
+
+    if threshold >= 1.0:
+      self.add_residual_diff(-1.0)
+      return True
+
+    # Sum sufficient statistics within ONE CFG branch. This also handles
+    # uneven CP shards and differing numbers of important tokens. Averaging
+    # local means would overweight shorter shards or sparse selections.
+    condition_thresh = self.get_important_condition_threshold()
+    raw_diff = (t1 - t2).abs()
+    base = t1.abs()
+    full_diff, full_base = raw_diff.float().sum(), base.float().sum()
+    if condition_thresh > 0.0:
+      condition = (raw_diff.mean(dim=-1) /
+                   base.mean(dim=-1).clamp_min(torch.finfo(base.dtype).tiny)) > condition_thresh
+      selected = condition.unsqueeze(-1).expand_as(raw_diff)
+      stats = torch.stack((raw_diff[selected].float().sum(), base[selected].float().sum(),
+                           selected.sum().float(), full_diff, full_base))
+      dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=process_group)
+      mean_diff, mean_t1 = (stats[0], stats[1]) if stats[2].item() > 0 else (stats[3], stats[4])
+    else:
+      stats = torch.stack((full_diff, full_base))
+      dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=process_group)
+      mean_diff, mean_t1 = stats.unbind()
+
+    mean_diff_v, mean_t1_v = torch.stack([mean_diff, mean_t1]).tolist()
+    if mean_t1_v > 0.0:
+      diff = mean_diff_v / mean_t1_v
+      if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(f"{prefix}, CFG branch diff: {diff:.6f}, threshold: {threshold:.6f}")
+      self.add_residual_diff(diff)
+      return diff < threshold
+
+    # Same zero-reference rule as `similarity`: identical all-zero probes are
+    # similar; any other zero reference is not cacheable.
+    if mean_diff_v == 0.0:
+      self.add_residual_diff(0.0)
+      return True
+    return False
 
   @torch.compiler.disable
   def seacache_similarity(
@@ -1527,22 +1590,28 @@ class CachedContextManager:
       )
     else:
       # Short-circuit in the original order: no previous value, then comparability, then diff.
+      # A CFG branch takes the dedicated subgroup method so the shared
+      # `similarity` keeps its upstream signature for every other caller.
       can_cache = prev_states_tensor is not None
-      if can_cache:
-        can_cache = self._states_comparable(prev_states_tensor,
-                                            states_tensor,
-                                            process_group=process_group if parallelized else None)
-      if can_cache:
-        can_cache = self.similarity(
+      if can_cache and process_group is not None:
+        can_cache = self.cfg_parallel_similarity(
           prev_states_tensor,
           states_tensor,
           threshold=threshold,
-          parallelized=parallelized,
+          process_group=process_group,
           prefix=prefix,
-          **({
-            "process_group": process_group
-          } if process_group is not None else {}),
         )
+      else:
+        if can_cache:
+          can_cache = self._states_comparable(prev_states_tensor, states_tensor)
+        if can_cache:
+          can_cache = self.similarity(
+            prev_states_tensor,
+            states_tensor,
+            threshold=threshold,
+            parallelized=parallelized,
+            prefix=prefix,
+          )
     if can_cache and self.is_seacache_enabled():
       self.remove_buffer(self._seacache_current_key(prefix))
     return can_cache

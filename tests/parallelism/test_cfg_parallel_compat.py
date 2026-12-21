@@ -1,10 +1,21 @@
 """Dependency contracts must fail before CFG hooks or process groups are created."""
 
+import inspect
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+
+
+def test_shared_similarity_keeps_upstream_signature():
+  from cache_dit.caching.cache_contexts import CachedContextManager
+
+  # CFG parallelism must live in the dedicated method; downstream frameworks
+  # patch the shared `similarity` with the upstream signature.
+  assert "process_group" not in inspect.signature(CachedContextManager.similarity).parameters
+  assert "process_group" in inspect.signature(CachedContextManager.can_cache).parameters
+  assert hasattr(CachedContextManager, "cfg_parallel_similarity")
 
 
 class _LegacyQwen(torch.nn.Module):

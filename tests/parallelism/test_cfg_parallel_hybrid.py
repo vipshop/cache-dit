@@ -71,11 +71,7 @@ def _exercise_weighted_cache_decisions(config, rank, world):
   current = previous * (1.0 - difference)
   with manager.enter_context(context), patch("torch.distributed.all_reduce", checked_all_reduce):
     manager.mark_step_begin()
-    hit = manager.similarity(previous,
-                             current,
-                             threshold=0.35,
-                             parallelized=True,
-                             process_group=group)
+    hit = manager.cfg_parallel_similarity(previous, current, threshold=0.35, process_group=group)
     assert hit is (branch == 1)
     if hit:
       manager.add_cached_step()
@@ -89,24 +85,18 @@ def _exercise_weighted_cache_decisions(config, rank, world):
     # tokens and must fall back to full-shard sufficient statistics globally.
     context.extra_cache_config.important_condition_threshold = 0.2
     manager.mark_step_begin()
-    assert manager.similarity(previous,
-                              current,
-                              threshold=0.35,
-                              parallelized=True,
-                              process_group=group) is (branch == 1)
+    assert manager.cfg_parallel_similarity(previous, current, threshold=0.35,
+                                           process_group=group) is (branch == 1)
 
     # A shape change on one shard must send its entire MP group to recompute.
     context.extra_cache_config.important_condition_threshold = 0.0
     manager.mark_step_begin()
     changed = torch.ones(1, size + 1, 2) if branch == 0 and local_rank == 0 else current
-    assert manager.similarity(previous,
-                              changed,
-                              threshold=0.35,
-                              parallelized=True,
-                              process_group=group) is (branch == 1)
-    # The new upstream guard runs before a patchable similarity callback. A
-    # mismatch on one shard must bypass even an always-true patched callback
-    # on every rank in that branch, including threshold >= 1.
+    assert manager.cfg_parallel_similarity(previous, changed, threshold=0.35,
+                                           process_group=group) is (branch == 1)
+    # The CFG path must not consult the shared, patchable similarity callback
+    # at all: a mismatch on one shard sends the whole branch to recompute
+    # (including threshold >= 1), and even an always-true patch is bypassed.
     context.cache_config.max_warmup_steps = 0
     prefix = "subgroup_Fn_probe"
     manager.set_Fn_buffer(previous, prefix=prefix)
@@ -119,7 +109,7 @@ def _exercise_weighted_cache_decisions(config, rank, world):
                                 parallelized=True,
                                 process_group=group)
       assert hit is (branch == 1)
-      assert callback.call_count == int(branch == 1)
+      assert callback.call_count == 0
 
     # Keep the upstream zero-reference rule for important-token selection:
     # identical zeros are cacheable, a changed zero reference is not.
@@ -130,8 +120,8 @@ def _exercise_weighted_cache_decisions(config, rank, world):
       probe = zero.clone()
       if changed_zero and local_rank == 0:
         probe.fill_(1)
-      assert manager.similarity(zero, probe, threshold=0.35, parallelized=True,
-                                process_group=group) is (not changed_zero)
+      assert manager.cfg_parallel_similarity(zero, probe, threshold=0.35,
+                                             process_group=group) is (not changed_zero)
   assert reductions, "test must execute real subgroup collectives"
 
 
