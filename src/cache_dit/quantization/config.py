@@ -475,7 +475,10 @@ _CACHE_DIT_FP8_TYPES = frozenset({
   "float8_per_tensor",
   "float8_per_block",
 })
-_CACHE_DIT_ONLINE_TYPES = _CACHE_DIT_FP8_TYPES.union({"nvfp4", "mxfp4_weight_only"})
+_CACHE_DIT_FP8_WEIGHT_ONLY_TYPES = frozenset({"float8_weight_only"})
+_CACHE_DIT_FP4_WEIGHT_ONLY_TYPES = frozenset({"nvfp4_weight_only"})
+_CACHE_DIT_ONLINE_TYPES = (_CACHE_DIT_FP8_TYPES | _CACHE_DIT_FP8_WEIGHT_ONLY_TYPES
+                           | {"nvfp4", "mxfp4_weight_only"} | _CACHE_DIT_FP4_WEIGHT_ONLY_TYPES)
 
 
 @dataclasses.dataclass
@@ -490,8 +493,8 @@ class QuantizeConfig:
 
   # Quantization backend. AUTO uses MINDIESD for W8A8 on NPU, CACHE_DIT for SVDQ/MXFP4,
   # and TORCHAO otherwise. An explicit CACHE_DIT with one of
-  # the three float8 types selects cache-dit's own FP8 kernels; quant_type="nvfp4"
-  # selects cache-dit's online NVFP4 path (torch._scaled_mm by default).
+  # the three float8 types or float8_weight_only selects cache-dit's own FP8 path;
+  # quant_type="nvfp4" or "nvfp4_weight_only" selects cache-dit's native NVFP4 path.
   backend: str | QuantizeBackend | None = QuantizeBackend.AUTO
   # Quantization type, currently support "float8_weight_only" and "float8_per_row",
   # "float8_per_tensor", "float8_per_block", "int8_per_row", "int8_per_tensor",
@@ -680,7 +683,8 @@ class QuantizeConfig:
     if self.backend == QuantizeBackend.CACHE_DIT and not self.is_svdq():
       if self.quant_type not in _CACHE_DIT_ONLINE_TYPES:
         raise ValueError(
-          "The cache-dit quantization backend supports SVDQuant, three FP8 types and NVFP4; "
+          "The cache-dit quantization backend supports SVDQuant, three FP8 types and NVFP4, "
+          "plus native FP8/NVFP4 weight-only; "
           f"supported types are {sorted(_CACHE_DIT_ONLINE_TYPES)} (MXFP4 is weight-only). "
           f"Got {self.quant_type!r}. Use --quantize-config backend=torchao for other quantization "
           "types.")

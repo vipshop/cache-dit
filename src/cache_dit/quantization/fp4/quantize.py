@@ -3,15 +3,16 @@
 import torch
 from torch import nn
 
-from ...distributed.tensor_parallel.layers import TensorParallelLinear
-from ...distributed.tensor_parallel.sharding import replace_submodule
 from ...logger import init_logger
 from ..config import QuantizeConfig
 from ..observers import QuantizeObserver
 from ..shard import iter_quantizable_linears, resolve_layer_quant_type
 from .linear import NVFP4Linear
+from .linear import NVFP4WeightOnlyLinear
 
 logger = init_logger(__name__)
+
+_NVFP4_SUPPORTED_TYPES = frozenset({"nvfp4", "nvfp4_weight_only"})
 
 
 def _supported_reason(linear: nn.Linear) -> str | None:
@@ -41,8 +42,9 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
 
   if not isinstance(module, nn.Module):
     raise TypeError(f"quantize_fp4 expects nn.Module, got {type(module)}.")
-  if quantize_config.quant_type != "nvfp4":
-    raise ValueError(f"cache-dit FP4 backend only supports quant_type='nvfp4', got "
+  if quantize_config.quant_type not in _NVFP4_SUPPORTED_TYPES:
+    raise ValueError(f"cache-dit FP4 backend only supports quant_type in "
+                     f"{sorted(_NVFP4_SUPPORTED_TYPES)}, got "
                      f"{quantize_config.quant_type!r}.")
   if quantize_config.calibrate_fn is not None or quantize_config.serialize_to is not None:
     raise ValueError("cache-dit NVFP4 is online-only; calibrate_fn and serialize_to are not "
@@ -61,6 +63,9 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
                    module.__class__.__name__)
     return module
 
+  from ...distributed.tensor_parallel.layers import TensorParallelLinear
+  from ...distributed.tensor_parallel.sharding import replace_submodule
+
   # TODO(tp-sp): support TP-sharded native NVFP4 layers in fp4_fused_mlp passes.
   if quantize_config.fp4_fused_mlp and any(
       isinstance(submod, TensorParallelLinear) for submod in module.modules()):
@@ -73,9 +78,9 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   repeated_blocks = getattr(module, "_repeated_blocks", None) or quantize_config.repeated_blocks
   plan = dict(quantize_config.precision_plan or {})
   for quant_type in plan.values():
-    if quant_type != "nvfp4":
+    if quant_type not in _NVFP4_SUPPORTED_TYPES:
       raise ValueError(f"precision_plan contains {quant_type!r}, but the cache-dit FP4 backend "
-                       "only supports 'nvfp4'.")
+                       f"only supports {sorted(_NVFP4_SUPPORTED_TYPES)}.")
   excluded = list(quantize_config.exclude_layers or [])
   filter_fn = quantize_config.filter_fn
   quantized_layers: list[str] = []
@@ -92,14 +97,16 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
         continue
       if filter_fn is not None and not filter_fn(inner, full_name):
         continue
-      if resolve_layer_quant_type(candidate_names, "nvfp4", plan) != "nvfp4":
+      quant_type = resolve_layer_quant_type(candidate_names, quantize_config.quant_type, plan)
+      if quant_type not in _NVFP4_SUPPORTED_TYPES:
         continue
       reason = _supported_reason(inner)
       if reason is not None:
         skipped_layers[full_name] = reason
         logger.warning("[FP4] skipping %s: %s", full_name, reason)
         continue
-      replacement = NVFP4Linear.from_linear(inner)
+      linear_cls = (NVFP4WeightOnlyLinear if quant_type == "nvfp4_weight_only" else NVFP4Linear)
+      replacement = linear_cls.from_linear(inner)
       if isinstance(child, TensorParallelLinear):
         child.replace_local_linear(replacement)
       else:
@@ -123,8 +130,9 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   else:
     quantize_region(module, "")
 
-  logger.info("[FP4] Quantized %d/%d linear layers with nvfp4 (cache_dit backend); "
-              "%d skipped.", len(quantized_layers), num_linear, len(skipped_layers))
+  logger.info("[FP4] Quantized %d/%d linear layers with %s (cache_dit backend); "
+              "%d skipped.", len(quantized_layers), num_linear, quantize_config.quant_type,
+              len(skipped_layers))
   if not quantized_layers:
     reasons = "; ".join(f"{name}: {reason}" for name, reason in list(skipped_layers.items())[:5])
     raise ValueError(
@@ -151,4 +159,4 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   return module
 
 
-__all__ = ["NVFP4Linear", "quantize_fp4"]
+__all__ = ["NVFP4Linear", "NVFP4WeightOnlyLinear", "quantize_fp4"]

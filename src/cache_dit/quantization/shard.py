@@ -284,8 +284,10 @@ def dequantize_native_weights(module: torch.nn.Module) -> int:
       if child.bias is not None:
         dense.bias.copy_(child.bias[:child.out_features])
     is_fp8 = isinstance(child, QW8A8Linear)
-    dense._cache_dit_native_kind = "fp8" if is_fp8 else "fp4"
-    dense._cache_dit_native_mode = child.mode if is_fp8 else None
+    weight_only = bool(getattr(child, "weight_only", False))
+    kind = ("fp8" if is_fp8 else "fp4") + ("_wo" if weight_only else "")
+    dense._cache_dit_native_kind = kind
+    dense._cache_dit_native_mode = child.mode if is_fp8 and not weight_only else None
     replace_submodule(module, name, dense)
     replaced += 1
   return replaced
@@ -305,8 +307,10 @@ def reject_tp_sp_per_tensor_fp8(layer: torch.nn.Module, mode: str) -> None:
 def requantize_native_shards(module: torch.nn.Module) -> int:
   """Re-quantize rank-local bf16 shards of densified native FP8/NVFP4 layers."""
   from .fp4.linear import NVFP4Linear
+  from .fp4.linear import NVFP4WeightOnlyLinear
   from .fp4.passes import apply_fused_mlp_passes as apply_fp4_fused_mlp_passes
   from .fp8.linear import QW8A8Linear
+  from .fp8.linear import QW8A16Linear
   from .fp8.passes import apply_fused_mlp_passes as apply_fp8_fused_mlp_passes
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
   from ..distributed.tensor_parallel.sharding import replace_submodule
@@ -320,18 +324,24 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
     is_tp = isinstance(child, TensorParallelLinear)
     if kind == "fp8":
       reject_tp_sp_per_tensor_fp8(child, child._cache_dit_native_mode)
+    source = child.linear if is_tp else child
+    if kind == "fp8":
+      quantized = QW8A8Linear.from_linear(source, child._cache_dit_native_mode)
+    elif kind == "fp8_wo":
+      quantized = QW8A16Linear.from_linear(source)
+    elif kind == "fp4":
+      quantized = NVFP4Linear.from_linear(source)
+    elif kind == "fp4_wo":
+      quantized = NVFP4WeightOnlyLinear.from_linear(source)
+    else:
+      raise ValueError(f"Unknown native quantization kind {kind!r} at {name!r}.")
     if is_tp:
-      quantized: QW8A8Linear | NVFP4Linear = (QW8A8Linear.from_linear(
-        child.linear, child._cache_dit_native_mode) if kind == "fp8" else NVFP4Linear.from_linear(
-          child.linear))
       child.replace_local_linear(quantized)
       delattr(child, "_cache_dit_native_kind")
       delattr(child, "_cache_dit_native_mode")
       sharded = True
       replaced += 1
       continue
-    quantized = (QW8A8Linear.from_linear(child, child._cache_dit_native_mode)
-                 if kind == "fp8" else NVFP4Linear.from_linear(child))
     replace_submodule(module, name, quantized)
     replaced += 1
 

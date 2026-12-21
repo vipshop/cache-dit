@@ -11,14 +11,14 @@ Quantization is a powerful technique to reduce the memory footprint and computat
 |<span style="color:#c77dff;">float8_per_row</span> |quantize weights and activations to float8 (<span style="color:green;">dynamic quantization</span>) with rowwise method. (**<span style="color:#c77dff;">recommended</span>**)|TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">float8_per_tensor</span>|quantize weights and activations to float8 (<span style="color:green;">dynamic quantization</span>) with tensorwise method.|TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">float8_per_block</span>|block-wise quantization weights and activations (<span style="color:green;">dynamic quantization</span>) to float8, which can provide better precision, activations's blocksize: (1, 128), weight's blocksize: (128, 128) |TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">sm120</span>|
-|<span style="color:#c77dff;">float8_weight_only</span>|quantize <span style="color:green;">only weights</span> to float8, keep activations in full precision|<span style="color:#c77dff;">>=sm89</span>, Ada, Hopper or newer|
+|<span style="color:#c77dff;">float8_weight_only</span>|quantize <span style="color:green;">only weights</span> to float8, keep activations in full precision. Available through TorchAO or cache-dit's native backend.|TorchAO: <span style="color:#c77dff;">>=sm89</span>, Ada, Hopper or newer; cache-dit: <span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">int8_per_row</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with rowwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |<span style="color:#c77dff;">int8_per_tensor</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with tensorwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |`w8a8_npu`|MindIE-SD online INT8 for BF16 Transformer Linear layers. Weights are quantized at startup and activations per token during inference.|Single Ascend NPU with MindIE-SD|
 |<span style="color:#c77dff;">int8_weight_only</span>|quantize <span style="color:green;">only weights</span> to int8, keep activations in full precision|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |<span style="color:#c77dff;">int4_weight_only</span>|quantize <span style="color:green;">only weights</span> to int4, keep activations in full precision|<span style="color:#c77dff;">>=sm90</span>, Hopper or newer, TMA required|
 |<span style="color:#c77dff;">nvfp4</span>|Dynamic activation and NVFP4 weight quantization. Available through TorchAO or cache-dit's native backend.|TorchAO: <span style="color:#c77dff;">>=sm100</span>; cache-dit: <span style="color:#c77dff;">>=sm120</span>|
-|<span style="color:#c77dff;">nvfp4_weight_only</span>|TorchAO NVFP4 weight-only quantization with dynamic per-tensor weight scaling; activations remain in their original precision.|<span style="color:#c77dff;">>=sm100</span>, Blackwell or newer|
+|<span style="color:#c77dff;">nvfp4_weight_only</span>|NVFP4 weight-only quantization with dynamic scaling; activations remain in their original precision. Available through TorchAO or cache-dit's native backend.|TorchAO: <span style="color:#c77dff;">>=sm100</span>, Blackwell or newer; cache-dit: <span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">mxfp4_weight_only</span>|cache-dit native MXFP4 (E2M1 payload + one E8M0 scale per group of 32 along K) weight-only quantization; activations stay in the model dtype. Pure PyTorch packing, no `_C_ops` extension needed.|Any CUDA-like backend without NVFP4 tensor cores; also runs on CPU (slow reference path)|
 |<span style="color:#c77dff;">svdq_int4_r{32...}</span>|post-training <span style="color:green;">SVDQuant (W4A4)</span> with calibration and checkpoint serialization for users who want the higher-accuracy PTQ workflow.|<span style="color:#c77dff;">>=sm89</span>, Ada or newer, excluded Hopper (NO INT4 MMA; the unified `_C_ops` floor)|
 |<span style="color:#c77dff;">svdq_nvfp4_r{32...}</span>|post-training <span style="color:green;">SVDQuant (W4A4)</span> with NVFP4 packed weights/activations, calibration, and checkpoint serialization. Defaults to <span style="color:#c77dff;">runtime_kernel="native"</span>; <span style="color:#c77dff;">cute</span> is an explicit opt-in validation path.|<span style="color:#c77dff;">>=sm120</span>, Blackwell or newer|
@@ -44,7 +44,9 @@ VAE quantization is not available:
 Convenience aliases: `float8` / `fp8` expand to `float8_per_row`; append `torchao` or `cache_dit`
 to pick the backend (`float8,cache_dit`, `nvfp4,cache_dit`); `SVDQ,rank=32` expands to
 `svdq_nvfp4_r32_dq` on sm120 and `svdq_int4_r32_dq` otherwise; `text:float8_wo` is
-`float8_weight_only`.
+`float8_weight_only`, and `nvfp4_wo` is `nvfp4_weight_only`. Native weight-only uses
+`--quantize-config 'float8_weight_only,backend=cache_dit'` or
+`--quantize-config 'nvfp4_weight_only,backend=cache_dit'`.
 
 ```bash
 python3 -m cache_dit.generate flux --quantize-config 'float8_per_row' --compile-config 'transformer'
@@ -63,7 +65,7 @@ The three online FP8 types can run on two independent backends:
 
 For the cache-dit FP8 backend, `fp8_gemm` uses the native CUTLASS collective by default for all three modes. `use_native=False` selects the `torch._scaled_mm` reference path for per-row and per-tensor; per-block always uses the native blockwise path. Unsupported Linear shapes are handled through automatic padding and output slicing, so users do not need to align layer dimensions manually.
 
-`QuantizeConfig(backend=...)` defaults to `AUTO`. AUTO keeps the existing routing: `svdq*` uses the cache-dit SVDQuant path and every other type uses TorchAO. Passing `backend="cache_dit"` with `float8_per_row`, `float8_per_tensor`, or `float8_per_block` selects the native FP8 path; unsupported combinations raise instead of silently falling back. The CLI equivalent is `--quantize-config backend=torchao|cache_dit`.
+`QuantizeConfig(backend=...)` defaults to `AUTO`. AUTO keeps the existing routing: `svdq*` uses the cache-dit SVDQuant path and every other type uses TorchAO. Passing `backend="cache_dit"` with `float8_per_row`, `float8_per_tensor`, `float8_per_block`, or `float8_weight_only` selects the native FP8 path; native NVFP4 selects `nvfp4` or `nvfp4_weight_only`. Unsupported combinations raise instead of silently falling back. The CLI equivalent is `--quantize-config backend=torchao|cache_dit`.
 
 ```python
 import cache_dit
@@ -276,8 +278,57 @@ Requirements and limits:
   `python3 -m cache_dit.convert --quantize-config 'nvfp4,backend=cache_dit'` serializes the
   packed native weights into a complete pipeline checkpoint. The lower-level
   `QuantizeConfig(serialize_to=...)` spelling remains SVDQ-only.
-- `nvfp4_weight_only` continues to use TorchAO, and `AUTO` still routes plain
-  `nvfp4` to TorchAO. Only an explicit `backend="cache_dit"` selects this path.
+- `AUTO` still routes plain `nvfp4` to TorchAO; only an explicit `backend="cache_dit"`
+  selects the native path.
+- Native `nvfp4_weight_only` uses the same two-level NVFP4 weight storage as
+  W4A4 but keeps BF16 activations and runs a native SM120 CUTLASS weight-only
+  collective that decodes the packed E2M1 weights and UE4M3 block scales inside
+  the mainloop; no dense BF16 weight is materialized. It requires
+  `backend="cache_dit"` explicitly; `AUTO` keeps TorchAO for `nvfp4_weight_only`.
+
+### Native FP8 / NVFP4 Weight-only
+
+The native cache-dit backend supports weight-only FP8 and NVFP4 operators:
+weights are stored quantized while activations remain BF16. Both require an
+explicit `backend="cache_dit"` and an SM120 GPU; `AUTO` keeps routing those
+quant types to TorchAO.
+
+- `float8_weight_only` stores each weight with the per-output-channel E4M3
+  recipe and evaluates BF16 activations with a native SM120 CUTLASS weight-only
+  collective that decodes E4M3 weight fragments inside the mainloop and applies
+  the FP32 per-output-channel scale and bias in the epilogue.
+- `nvfp4_weight_only` stores the two-level NVFP4 weight format (per-output
+  FP32 global scale plus UE4M3 per-16 block scales) and evaluates BF16
+  activations with a native SM120 CUTLASS weight-only collective that decodes
+  packed E2M1 weight fragments and block scales inside the mainloop and applies
+  the FP32 global scale and bias in the epilogue.
+
+Both kernels read the quantized weights directly, so no dense BF16 weight tensor
+is materialized on every forward. Non-aligned Linear shapes and native
+checkpoint serialization/TP reload reuse the same native metadata paths as the
+W8A8/W4A4 backends. Structural `fp8_fused_mlp` / `fp4_fused_mlp` passes are not
+enabled for weight-only configurations.
+
+```python
+import cache_dit
+from cache_dit import QuantizeConfig
+
+cache_dit.quantize(
+  pipe.transformer,
+  QuantizeConfig(quant_type="float8_weight_only", backend="cache_dit"),
+)
+cache_dit.quantize(
+  pipe.transformer,
+  QuantizeConfig(quant_type="nvfp4_weight_only", backend="cache_dit"),
+)
+```
+
+```bash
+python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
+  --quantize-config 'float8_weight_only,backend=cache_dit' --compile-config 'transformer'
+python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
+  --quantize-config 'nvfp4_weight_only,backend=cache_dit' --compile-config 'transformer'
+```
 
 ### Native NVFP4 Fused MLP
 
@@ -1460,7 +1511,8 @@ The packed persistent tensors are never replaced by a full-model W4A4 copy. Forw
 Supported conversion paths:
 
 - TorchAO: `float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, and `nvfp4_weight_only`.
-- Cache-DiT native: the three `float8_*` types with `backend=cache_dit`, and native `nvfp4` with `backend=cache_dit`.
+- Cache-DiT native: the three `float8_*` types, `float8_weight_only`, and native
+  `nvfp4`/`nvfp4_weight_only` with `backend=cache_dit`.
 - SVDQ: dynamic quantization types ending in `_dq`, without calibration data. PTQ still uses the Python calibration workflow because the converter has no calibration callback.
 
 TorchAO INT8/INT4, MXFP4, and SVDQ `smooth_strategy=few_shot` are rejected by this checkpoint workflow. TorchAO and native FP8/NVFP4 checkpoints support TP and CP+TP: loading densifies the quantized linears, the regular TP plan shards the bf16 weights, and each rank then re-quantizes its local shard, so the shard-level scales can differ slightly from a single-GPU conversion.
