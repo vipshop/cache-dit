@@ -62,9 +62,12 @@ def set_compile_configs(
   try:
     import torch._dynamo.config as dynamo_config  # type: ignore[attr-defined]
 
-    # Always increase recompile_limit for dynamic shape compilation
-    dynamo_config.recompile_limit = 1024  # default is 8
-    dynamo_config.accumulated_recompile_limit = 8192  # default is 256
+    # Always increase recompile limits for dynamic shape compilation when the running PyTorch
+    # still exposes these settings (their names changed across releases).
+    if hasattr(dynamo_config, "recompile_limit"):
+      dynamo_config.recompile_limit = 1024  # default is 8
+    if hasattr(dynamo_config, "accumulated_recompile_limit"):
+      dynamo_config.accumulated_recompile_limit = 8192  # default is 256
     # https://docs.pytorch.org/docs/stable/nested.html#data-dependent-operation-within-torch-compile
     if hasattr(dynamo_config, "capture_scalar_outputs"):
       if capture_scalar_outputs is None:
@@ -152,7 +155,8 @@ def set_compile_configs(
     if current_platform.device_type == "npu":
       # NPU: skip CUDA-specific inductor configs (triton, coordinate_descent, etc)
       inductor_config.dce = True  # default is False
-      inductor_config.epilogue_fusion = False
+      if hasattr(inductor_config, "epilogue_fusion"):
+        inductor_config.epilogue_fusion = False
     else:
       inductor_config.triton.cudagraphs = cuda_graphs
       inductor_config.triton.use_block_ptr = False
@@ -171,9 +175,12 @@ def set_compile_configs(
         "epilogue_prologue_fusion",
         ENV.CACHE_DIT_EPILOGUE_PROLOGUE_FUSION,
       )
-      inductor_config.epilogue_fusion = fusion_enabled
-      inductor_config.prologue_fusion = fusion_enabled
-      inductor_config.epilogue_fusion_first = fusion_enabled
+      if hasattr(inductor_config, "epilogue_fusion"):
+        inductor_config.epilogue_fusion = fusion_enabled
+      if hasattr(inductor_config, "prologue_fusion"):
+        inductor_config.prologue_fusion = fusion_enabled
+      if hasattr(inductor_config, "epilogue_fusion_first"):
+        inductor_config.epilogue_fusion_first = fusion_enabled
 
       # Dead code elimination
       inductor_config.dce = True  # default is False

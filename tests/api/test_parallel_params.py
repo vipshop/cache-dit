@@ -176,6 +176,9 @@ def test_local_weight_shards_is_rejected_before_ray_serve_starts() -> None:
 
 
 def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
+  # Config-only CPU test: no kernel launches; the negative capability branch is covered by
+  # tests/quantization/test_mxfp4.py.
+  monkeypatch.setattr("cache_dit.kernels.cuda_ext_is_available", lambda: True)
   for text, expected in (
     ("tp=2,tp_overlap=false", False),
     ("tp=2,tp_overlap=true", True),
@@ -453,6 +456,9 @@ def test_unregistered_pipeline_and_bare_adapter_transformer_discovery(monkeypatc
   from cache_dit.caching import cache_interface
   from cache_dit.cli.quantize import prepare_cli_transformer_quantize_config
 
+  # Config-only CPU test: no kernel launches; the negative capability branch is covered by
+  # tests/quantization/test_mxfp4.py.
+  monkeypatch.setattr("cache_dit.kernels.cuda_ext_is_available", lambda: True)
   pipe = SimpleNamespace(transformer_ref=torch.nn.Linear(4, 4), transformer_2=torch.nn.Linear(4, 4))
   seen: list[torch.nn.Module] = []
   monkeypatch.setattr(cache_interface, "is_pipeline", lambda obj: obj is pipe)

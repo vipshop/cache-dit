@@ -129,7 +129,8 @@ these startup defaults per request.
 | `softcache_jf_max` | 8 | SoftCache JF cap |
 | `auto` | False | Probe the transformer instead of using a registered adapter |
 | `probe_fake` | True | Probe with fake tensors; set false for forwards that read tensor values |
-| `stacks_policy` | longest | Which discovered stacks to cache: `longest` or `all` |
+| `stacks_policy` | all | Which discovered stacks to cache: `longest` or `all` |
+| `min_stack_blocks` | 8 | Skip stacks shorter than this in a multi-stack transformer (0 disables) |
 
 `auto=true` adapts the model itself: the first inference probes the transformer, discovers every
 block stack and infers the forward pattern. Auto defaults to v2 when `mode` is omitted; set `mode=v1`
@@ -141,9 +142,11 @@ aborted capture run, once for real -- while the denoising loop executes once, so
 text-encoder pass. Transformer compilation is deferred until the probe has found the repeated
 blocks. `probe_fake=false` runs the probe with real tensors for value-dependent forwards (for
 example, Qwen-Image-2.1 derives `repeat_interleave` lengths from `img_mask`); the validated 8-GPU
-MiniMax-H3 recipe also uses a real probe. Weights on the meta device force that automatically. `stacks_policy=longest` caches only the longest
-homogeneous stack, so MiniMax-H3's 2-block `token_refiner` stays uncached; FLUX.1 needs
-`stacks_policy=all` to cache both its double and single stacks.
+MiniMax-H3 recipe also uses a real probe. Weights on the meta device force that automatically. `stacks_policy=all`
+(default) caches every discovered stack above the size guard, so FLUX.1 caches both its double and
+single stacks; `min_stack_blocks=8` skips short stacks in a multi-stack transformer (MiniMax-H3's
+2-block `token_refiner`) only under `all` when at least one stack reaches the threshold. `longest`
+keeps its legacy unfiltered behavior.
 
 ```bash
 python3 -m cache_dit.generate /path/to/custom-model --task T2I \
