@@ -309,7 +309,8 @@ def _maybe_apply_ray_optimization(args, pipe_or_adapter, **kwargs):
     quantize_config=quantize_config,
     auto=getattr(args, "auto", False),
     probe_fake=getattr(args, "probe_fake", True),
-    stacks_policy=getattr(args, "stacks_policy", "longest"),
+    stacks_policy=getattr(args, "stacks_policy", "all"),
+    min_stack_blocks=getattr(args, "min_stack_blocks", 8),
     mode=getattr(args, "cache_mode", None),
   )
 
@@ -399,7 +400,8 @@ def maybe_apply_optimization(
         attention_backend=(None if args.parallel_type is not None else (args.attn or "native")),
         auto=getattr(args, "auto", False),
         probe_fake=getattr(args, "probe_fake", True),
-        stacks_policy=getattr(args, "stacks_policy", "longest"),
+        stacks_policy=getattr(args, "stacks_policy", "all"),
+        min_stack_blocks=getattr(args, "min_stack_blocks", 8),
         mode=getattr(args, "cache_mode", None),
       )
   else:

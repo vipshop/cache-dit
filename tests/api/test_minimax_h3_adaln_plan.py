@@ -175,7 +175,7 @@ class _SplitFirstBlockHook(ModelHook):
     return (x[:, :4], temb), kwargs
 
 
-def test_adaln_plan_cache_does_not_recompile_under_torch_compile(monkeypatch):
+def test_adaln_plan_cache_does_not_recompile_under_torch_compile():
   """Compiled repeated blocks with HookRegistry must not recompile on AdaLN cache hits.
 
   Without `@torch.compiler.disable` on the patched `adaln_proj.forward`, block 0 graph-breaks on
@@ -184,7 +184,8 @@ def test_adaln_plan_cache_does_not_recompile_under_torch_compile(monkeypatch):
   """
   # Raise above the default 8 so an unpatched run keeps recompiling into round 1 instead of
   # saturating during warmup and false-passing the steady-state check.
-  monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 64)
+  config_patch = torch._dynamo.config.patch(recompile_limit=64)
+  config_patch.__enter__()
   torch._dynamo.reset()
   counters.clear()
   try:
@@ -227,6 +228,7 @@ def test_adaln_plan_cache_does_not_recompile_under_torch_compile(monkeypatch):
       state_keys = set(transformer.state_dict())
       assert not any("_adaln_" in key for key in state_keys)
   finally:
+    config_patch.__exit__(None, None, None)
     torch._dynamo.reset()
 
 

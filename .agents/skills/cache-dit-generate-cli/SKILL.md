@@ -351,17 +351,22 @@ adapter 的模型」用的。启动时不探针：首次推理会把 pipeline �
 （一次是被中止的 capture run，一次是真跑），去噪循环只跑一次，即多付一次 text-encoder 开销；transformer
 compile 推迟到探针找到 repeated blocks 之后。
 
-默认 `stacks_policy=longest` 只缓存最长栈，同长度保留发现顺序的第一条；`stacks_policy=all` 缓存全部已发现
-栈。显式 `include_blocks_names` / `exclude_blocks_names` 优先于该策略。`probe_fake=false` 用真张量探针，
+默认 `stacks_policy=all` 缓存全部已发现栈；`stacks_policy=longest` 只缓存最长栈，同长度保留发现顺序的
+第一条。多栈 transformer 里 `min_stack_blocks=8` 会跳过短栈（MiniMax-H3 的 2-block `token_refiner`、
+Lumina2 的 refiner 栈）：短栈只添噪声且单块栈省不了任何计算；过滤只对 `all` 生效，`longest`
+保持旧的未过滤行为；只有存在达到阈值的栈时过滤才生效，全小栈模型整体仍可缓存；
+`min_stack_blocks=0` 关闭。阈值是绝对值：FLUX.2-klein-4B 的 5-block 双流栈
+也会被跳过（手写 adapter 缓存两栈），需要时用 `include_blocks_names` 或调低阈值。显式
+`include_blocks_names` / `exclude_blocks_names` 优先于该策略与尺寸过滤。`probe_fake=false` 用真张量探针，
 适用于 forward 读取张量值（如 `.item()`）的模型；meta-device 权重会自动使用真张量。
 
 ```bash
-# 未注册的单栈模型：使用默认 longest。
+# 未注册的单栈模型：默认 all 即可（单栈无选择问题）。
 python3 -m cache_dit.generate /path/to/custom-model --task T2I \
   --cache-config 'DBCache,rdt=0.12,auto=True' \
   --sampling-config 'height=1024,width=1024,steps=28,seed=0'
 
-# MiniMax-H3：真张量探针，默认只选 50-block transformer_blocks。
+# MiniMax-H3：真张量探针，min_stack_blocks=8 自动排除 2-block token_refiner，只缓存 50-block 主栈。
 python3 -m cache_dit.serve /path/to/MiniMax-H3 \
   --cache-config 'DBCache,rdt=0.12,auto=True,probe_fake=false' --port 8000
 
@@ -393,7 +398,7 @@ CUDA_VISIBLE_DEVICES=4,5 python3 -m cache_dit.generate /path/to/FLUX.1-dev --tas
 或 block forward 没有 `hidden_states` 参数，一律 raise。这里要求字面参数名：`forward(x, y, ...)`
 即使 `x` 是主流也会在发现栈时被拒绝，需改用手写 `BlockAdapter`。它不是全部注册 adapter 的通用替代：
 手写 `PatchFunctor` 承担逐层状态、额外流或 control hints 等模型语义时，以及多 denoiser 场景，仍必须
-使用注册/手写 adapter；`stacks_policy` 只能选择已发现的栈，无法补回这些语义。
+使用注册/手写 adapter；`stacks_policy` 只能选择已发现的栈、`min_stack_blocks` 只能按尺寸过滤，无法补回这些语义。
 `auto=True` 绕过 registry，但 auto 默认的 v2 下 `AutoBlockAdapter` 会在 probe/并行前解析注册 adapter 并应用其
 `v2_normalization` recipe，按 normalized surface 的 `hidden_name` / `encoder_name` 观测，eager 与延迟
 探针落同一 surface。未指定模式的 deferred adapter 到 `enable_cache` 才解析模式，因此显式 `mode=v1`

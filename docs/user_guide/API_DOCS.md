@@ -226,12 +226,14 @@ This function seamlessly integrates with both standard diffusion pipelines and c
   `attention_backend` / `quantize_config` raises `ValueError`, because `auto` needs a cache to wire;
   passing nothing at all still gets the default `DBCacheConfig`. It can only be installed once per
   pipeline: call `disable_cache` before reconfiguring. `kwargs` also accepts `probe_fake` (bool,
-  default True) for forwards that read tensor values, `stacks_policy` (`"longest"`, default, or
-  `"all"`), and `include_blocks_names` / `exclude_blocks_names` (list of dotted stack paths). By
-  default only the longest homogeneous stack is cached, so an auxiliary stack such as MiniMax-H3's
-  `token_refiner` is left uncached; FLUX.1 needs `stacks_policy="all"` to cache both its double and
-  single stacks. A pipeline returns itself, but `BlockAdapter(auto=True)` returns the probed,
-  normalized `AutoBlockAdapter`, so use the return value. Please check [CACHE_API.md](https://github.com/vipshop/cache-dit/blob/main/docs/user_guide/CACHE_API.md#autoblockadapter) for more details.
+  default True) for forwards that read tensor values, `stacks_policy` (`"all"`, default, or
+  `"longest"`), `min_stack_blocks` (int, default 8, 0 disables), and `include_blocks_names` /
+  `exclude_blocks_names` (list of dotted stack paths). By default every discovered stack above the
+  size guard is cached, so FLUX.1 caches both its double and single stacks, while short auxiliary
+  stacks such as MiniMax-H3's `token_refiner` are skipped; the guard only applies when at least
+  one stack reaches the threshold, and an explicit `include_blocks_names` overrides it. A pipeline
+  returns itself, but `BlockAdapter(auto=True)` returns the probed, normalized `AutoBlockAdapter`,
+  so use the return value. Please check [CACHE_API.md](https://github.com/vipshop/cache-dit/blob/main/docs/user_guide/CACHE_API.md#autoblockadapter) for more details.
 
 - **<span style="color:#c77dff;">kwargs</span>** (`dict`, *optional*, defaults to {}):   
   Other cache context keyword arguments. Please check [cache_contexts/cache_context.py](https://github.com/vipshop/cache-dit/blob/main/src/cache_dit/caching/cache_contexts/cache_context.py) for more details.
