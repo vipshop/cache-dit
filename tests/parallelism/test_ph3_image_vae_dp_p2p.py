@@ -1,4 +1,4 @@
-"""Two-rank regression for the P-H3-Image VAE planner (`vae=true` in `--parallel-params`) on a
+"""Two-rank regression for the P-Image-OSS VAE planner (`vae=true` in `--parallel-params`) on a
 CPU/gloo build.
 
 The single-round tests in `test_ph3_image_vae_dp.py` only prove the patch point and the pass-through.
@@ -38,10 +38,13 @@ def _free_port() -> int:
 
 
 def _tiny_vae():
-  from diffusers import AutoencoderKLPH3Image
+  import diffusers
 
+  cls = getattr(diffusers, "AutoencoderKLPImageOSS", None)
+  if cls is None:
+    cls = diffusers.AutoencoderKLPH3Image
   torch.manual_seed(0)
-  return AutoencoderKLPH3Image(
+  return cls(
     in_channels=3,
     out_channels=3,
     latent_channels=4,

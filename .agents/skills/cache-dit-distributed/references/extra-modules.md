@@ -31,7 +31,7 @@ for module in extra_parallel_modules:
 
 - planner 基类 `AutoEncoderDataParallelismPlanner`：`mesh()` 用 `auto_encoder_world_size`（同样是 `_get_world_size()`）建 1D DP mesh。
 - 思路是 **tile 级 DP**：`auto_encoder.enable_tiling()` 后，按 `count % world_size == rank` 把 tile 轮转分给各 rank 编码/解码，然后 **rank 0 收齐所有 tile、做 `blend_v`/`blend_h` 拼接**，再把结果沿 rank 链 `rank → rank+1` 接力传回所有 rank。
-- 每个模型几何不同（`tile_sample_min_size` / `tile_latent_min_size` / `tile_overlap_factor`），所以是一模型一个 planner：`AutoencoderKL`、`AutoencoderKLWan`、`AutoencoderKLHunyuanVideo`、`AutoencoderKLFlux2`、`AutoencoderKLLTX2Video`、`AutoencoderKLQwenImage`（含 21）、`AutoencoderKLMiniMaxH3`（含 image）、`AutoencoderKLPH3Image`。
+- 每个模型几何不同（`tile_sample_min_size` / `tile_latent_min_size` / `tile_overlap_factor`），所以是一模型一个 planner：`AutoencoderKL`、`AutoencoderKLWan`、`AutoencoderKLHunyuanVideo`、`AutoencoderKLFlux2`、`AutoencoderKLLTX2Video`、`AutoencoderKLQwenImage`（含 21）、`AutoencoderKLMiniMaxH3`（含 image）、`AutoencoderKLPImageOSS`（旧别名 `AutoencoderKLPH3Image`）。
 - 输出必须**逐比特**与单卡一致（tile 几何与 blend 顺序都不能动）；`test_*_vae_dp.py` 就是干这个的。
 
 ### 3.2 tile P2P 协议（`autoencoders/utils.py`）

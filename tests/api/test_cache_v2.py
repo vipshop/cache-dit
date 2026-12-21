@@ -441,6 +441,24 @@ def test_v2_separate_cfg_uses_both_cache_sequences():
   cache_dit.disable_cache(adapter)
 
 
+def test_v2_separate_cfg_branch_label_matches_the_pass():
+  """`cursor.cfg_branch` must name the branch this pass actually runs in."""
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  config = _config("v2")
+  config.enable_separate_cfg = True
+  cache_dit.enable_cache(adapter, cache_config=config)
+  coordinator = _coordinator(transformer)
+  branches = []
+  inputs = _inputs(ForwardPattern.Pattern_3)
+  for scale in (1.0, 2.0, 1.0, 2.0):
+    transformer(hidden_states=inputs["hidden_states"] * scale)
+    branches.append(coordinator.cursor.cfg_branch)
+  assert branches == [False, True, False, True]
+  assert set(coordinator._skip_signatures) == {False, True}
+  cache_dit.disable_cache(adapter)
+
+
 def test_v2_static_steps_mask_reuses_the_existing_policy():
   transformer = _ToyTransformer(ForwardPattern.Pattern_3)
   adapter = _adapter(transformer, ForwardPattern.Pattern_3)

@@ -419,6 +419,90 @@ def test_qwen21_disable_then_enable_keeps_the_normalized_surface():
     cache_dit.disable_cache(pipe)
 
 
+def test_qwen21_single_gpu_eager_auto_probes_with_real_tensors():
+  """The registered Qwen-Image 2.1 adapter marks the model as requiring a real-tensor probe."""
+  transformer = _tiny_transformer()
+  assert cache_dit.AutoBlockAdapter(transformer=transformer,
+                                    skip_post_init=True)._probe_fake_for(transformer, {}) is False
+  probe_inputs = dict(
+    _inputs(),
+    timestep=torch.tensor([1.0]),
+    kv_cache=None,
+    kv_cache_mode=None,
+    return_dict=False,
+  )
+  adapter = cache_dit.AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=probe_inputs,
+    probe_now=True,
+  )
+  assert adapter.blocks_name == ["transformer_blocks"]
+  assert adapter.v2_contract.normalized_surface.surface_id == "stock"
+
+
+def test_qwen21_single_gpu_deferred_auto_probes_with_real_tensors():
+  from diffusers import DiffusionPipeline
+
+  class QwenImage21TinyAutoPipeline(DiffusionPipeline):
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self,
+                 hidden_states,
+                 encoder_hidden_states,
+                 timestep,
+                 img_shapes,
+                 img_mask,
+                 steps=3,
+                 true_cfg_scale=1.0):
+      output = None
+      for _ in range(steps):
+        output = self.transformer(
+          hidden_states=hidden_states,
+          encoder_hidden_states=encoder_hidden_states,
+          timestep=timestep,
+          img_shapes=img_shapes,
+          img_mask=img_mask,
+          kv_cache=None,
+          kv_cache_mode=None,
+          return_dict=False,
+        )[0]
+      return output
+
+  transformer = _tiny_transformer()
+  pipe = QwenImage21TinyAutoPipeline(transformer)
+  assert cache_dit.AutoBlockAdapter(transformer=transformer,
+                                    skip_post_init=True)._probe_fake_for(transformer, {}) is False
+  config = DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+    enable_separate_cfg=False,
+    num_inference_steps=3,
+  )
+  cache_dit.enable_cache(pipe, cache_config=config, auto=True)
+  try:
+    inputs = _inputs()
+    output = pipe(
+      hidden_states=inputs["hidden_states"],
+      encoder_hidden_states=inputs["encoder_hidden_states"],
+      timestep=torch.tensor([1.0]),
+      img_shapes=inputs["img_shapes"],
+      img_mask=inputs["img_mask"],
+      steps=3,
+    )
+    assert torch.isfinite(output).all()
+    stats = transformer._cache_dit_v2_installer.coordinators[0].stats()
+    assert stats["cached_steps"] > 0
+  finally:
+    cache_dit.disable_cache(pipe)
+
+
 def test_qwen21_eager_auto_default_v2_reinherits_the_parallel_surface(monkeypatch):
   """An eager auto probe must re-read the Qwen contract when parallel axes become known."""
 

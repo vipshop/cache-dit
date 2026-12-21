@@ -2,7 +2,8 @@ import torch
 
 import dataclasses
 import inspect
-from typing import Any, Dict, List, Optional, Set, Tuple
+import weakref
+from typing import Any, Dict, List, Optional, Tuple
 
 from ...logger import init_logger
 
@@ -113,14 +114,14 @@ class ProbeCall:
 
   :param fqn: Fully qualified name of the block inside the transformer.
   :param cls_name: Class name of the block module.
-  :param tensor_kwargs: Mapping of keyword argument name to tensor id, for tensor inputs only.
-  :param tensor_args: Tensor ids of the positional tensor inputs.
+  :param tensor_kwargs: Mapping of keyword argument name to identity token, for tensor inputs only.
+  :param tensor_args: Identity tokens of the positional tensor inputs.
   :param non_tensor_kwargs: Mapping of keyword argument name to the type name of non-tensor inputs.
   :param scalar_kwargs: Mapping of keyword argument name to the value of a scalar input, for
     `None` / `bool` / `int` / `float` / `str` / `bytes` only. A scalar is the one non-tensor input
     whose identity can be compared across calls without ambiguity, so a value that changes from
     block to block is observable.
-  :param bound_tensor_args: Mapping of the block's own parameter name to tensor id, for tensors
+  :param bound_tensor_args: Mapping of the block's own parameter name to identity token, for tensors
     passed positionally. A stack may be called positionally (FLUX.3 runs its per-mode blocks as
     `block(hidden_states, early_mod, rotary_emb)`), so the parameter names have to be recovered from
     the block signature rather than read off the call site.
@@ -129,17 +130,19 @@ class ProbeCall:
   :param object_kwargs: Mapping of keyword argument name to the fingerprint of an input that is
     neither a tensor nor a comparable scalar, taken when the block is called. A per-layer KV cache is
     such an object: two calls handing the block different ones is what collapses every layer onto
-    layer 0's cache. The leaves the fingerprint visited are held in `ProbeResult.refs` so their ids
-    stay unique.
+    layer 0's cache. The fingerprint compares leaf identities through per-probe identity tokens;
+    only leaves and cycle containers that cannot be weak-referenced are held in
+    `ProbeResult.refs` so their ids stay unique.
   :param bound_object_args: The same for objects passed positionally.
   :param positional_names: The block's own positional parameter names, in order. The cached-blocks
     wrapper re-calls every block positionally, so these decide which parameter a threaded stream
     lands on.
   :param has_var_args: Whether the block absorbs extra positional arguments through `*args`.
-  :param outputs: Tensor ids of the tensor outputs, in returned order.
+  :param outputs: Identity tokens of the tensor outputs, in returned order.
   :param output_is_sequence: Whether the block returned a tuple or list rather than a bare tensor.
   :param output_kinds: Type name of every returned element, tensor or not.
-  :param shapes: Mapping of tensor id to shape, covering both inputs and outputs of this call.
+  :param shapes: Mapping of tensor identity token to shape, covering both inputs and outputs of
+    this call.
   """
 
   fqn: str
@@ -167,11 +170,10 @@ class ProbeResult:
   :param calls: Block invocations in forward order.
   :param call_counts: Mapping of block fqn to how many times it was called.
   :param block_fqns: Fqn of every block module that was hooked for this probe.
-  :param refs: Objects whose ids the ordering inference and the argument checks compare: each
-    block's hidden-states input, every block output, every other tensor argument, and every leaf a
-    fingerprint walked. Holding them keeps those ids unique for the lifetime of the result, since a
-    freed temporary's id can be reused by a later object and would make the identity chain point at
-    the wrong one. An object several calls share is held once.
+  :param refs: Strong references kept only for objects that cannot be weak-referenced (including
+    cycle containers), because those objects need a strong reference to keep their object id from
+    being reused. Tensors and other weak-referencable objects are released as soon as the forward
+    drops them, so the probe does not hold every block output alive until analysis finishes.
   """
 
   calls: List[ProbeCall]
@@ -180,23 +182,70 @@ class ProbeResult:
   refs: List[Any]
 
 
-def _flatten_outputs(output: Any) -> Tuple[List[int], bool, List[str], Dict[int, Tuple[int, ...]]]:
+class _ProbeIdentities:
+  """Per-probe identity tokens that preserve object identity without holding tensors alive.
+
+  `id(value)` alone is not a stable identity: a temporary the loop builds inline is freed as soon
+  as the block returns, and the next layer's temporary can be allocated at the same address. Tokens
+  are monotonic and never reused; a weak reference detects whether the object that owned an id is
+  still alive, so a new object at a recycled address gets a fresh token. Objects that cannot be
+  weak-referenced keep a strong reference in `refs` instead.
+  """
+
+  def __init__(self):
+    self._entries: Dict[int, Tuple[Any, int]] = {}
+    self._next = 0
+    self._refs: List[Any] = []
+
+  def token(self, value: Any) -> int:
+    """Return the stable identity token for a live object.
+
+    :param value: Object to identify for the duration of one probe.
+    :returns: A monotonic token that changes only when the object identity changes.
+    """
+
+    key = id(value)
+    entry = self._entries.get(key)
+    if entry is not None:
+      ref, token = entry
+      if ref() is value:
+        return token
+    token = self._next
+    self._next += 1
+    try:
+      ref = weakref.ref(value)
+    except TypeError:
+      self._refs.append(value)
+      ref = lambda: value
+    self._entries[key] = (ref, token)
+    return token
+
+  @property
+  def refs(self) -> List[Any]:
+    return self._refs
+
+
+def _flatten_outputs(
+  output: Any,
+  identities: _ProbeIdentities,
+) -> Tuple[List[int], bool, List[str], Dict[int, Tuple[int, ...]]]:
   is_sequence = isinstance(output, (tuple, list))
   elements = list(output) if is_sequence else [output]
 
-  tensor_ids: List[int] = []
+  tensor_tokens: List[int] = []
   kinds: List[str] = []
   shapes: Dict[int, Tuple[int, ...]] = {}
   for element in elements:
     if torch.is_tensor(element):
-      tensor_ids.append(id(element))
+      token = identities.token(element)
+      tensor_tokens.append(token)
       kinds.append("Tensor")
-      shapes[id(element)] = tuple(element.shape)
+      shapes[token] = tuple(element.shape)
     elif element is None:
       kinds.append("None")
     else:
       kinds.append(type(element).__name__)
-  return tensor_ids, is_sequence, kinds, shapes
+  return tensor_tokens, is_sequence, kinds, shapes
 
 
 def _positional_parameter_names(module: torch.nn.Module) -> List[str]:
@@ -239,6 +288,7 @@ def _accepts_var_args(module: torch.nn.Module) -> bool:
 def _bind_positional_tensor_names(
   module: torch.nn.Module,
   args: Tuple[Any, ...],
+  identities: _ProbeIdentities,
 ) -> Dict[str, int]:
   """Map the block's own parameter names to the tensors passed positionally.
 
@@ -247,7 +297,8 @@ def _bind_positional_tensor_names(
 
   :param module: Block module being called.
   :param args: Positional arguments of the call.
-  :returns: Mapping of parameter name to tensor id, for positional tensors only.
+  :param identities: Per-probe identity token registry.
+  :returns: Mapping of parameter name to identity token, for positional tensors only.
   """
 
   if not args:
@@ -256,7 +307,7 @@ def _bind_positional_tensor_names(
   bound: Dict[str, int] = {}
   for name, value in zip(names, args):
     if torch.is_tensor(value):
-      bound[name] = id(value)
+      bound[name] = identities.token(value)
   return bound
 
 
@@ -273,22 +324,41 @@ def _is_comparable_scalar(value: Any) -> bool:
   return value is None or isinstance(value, (bool, int, float, str, bytes))
 
 
-def _object_fingerprint(value: Any, refs: List[Any], visited: Optional[set] = None) -> Any:
+def _fingerprint_sort_key(value: Any) -> Tuple[int, Any]:
+  """Total ordering key for fingerprints that compares tokens numerically.
+
+  Fingerprints mix strings, numbers and nested tuples; sorting by `repr` would compare token numbers
+  lexicographically ("10" < "2"), which can flip the canonical order as tokens grow wider.
+
+  :param value: Fingerprint node to order.
+  :returns: A comparable key preserving the original canonical order.
+  """
+
+  if isinstance(value, tuple):
+    return (0, tuple(_fingerprint_sort_key(item) for item in value))
+  if isinstance(value, (int, float)):
+    return (1, value)
+  return (2, repr(value))
+
+
+def _object_fingerprint(value: Any,
+                        identities: _ProbeIdentities,
+                        visited: Optional[set] = None) -> Any:
   """Fingerprint a non-tensor, non-scalar input, at the moment the block receives it.
 
   Identity alone reads two shapes wrong: a container the loop rebuilds per layer out of the same
   elements (Joy-Image's `image_rotary_emb=(vis_freqs, txt_freqs)`) looks per-layer, and one object
   the loop rewrites per layer (FLUX.2's `kv_attn_kwargs['kv_cache']`) looks constant. Structure plus
   leaf identity tells the three apart at any nesting depth; a container that holds itself is cut at
-  the cycle and compared by id from there on.
+  the cycle and compared by identity from there on.
 
   The fingerprint is taken when the block is called and never recomputed later: a dict rewritten
   inside the loop would otherwise read as one final state in every call. Every leaf it visits is
-  appended to `refs`, since a value the loop drops can hand its id to the next one and make two
-  different per-layer objects read as the same.
+  compared through the per-probe identity token registry, so a value the loop drops cannot hand its
+  id to the next one and make two different per-layer objects read as the same.
 
   :param value: Value to fingerprint.
-  :param refs: List every visited leaf is appended to, so their ids stay unique for the probe.
+  :param identities: Per-probe identity token registry.
   :param visited: Ids of the containers on the current path, used to stop at a cycle.
   :returns: A hashable fingerprint.
   """
@@ -296,26 +366,26 @@ def _object_fingerprint(value: Any, refs: List[Any], visited: Optional[set] = No
   if _is_comparable_scalar(value):
     return ("scalar", type(value).__name__, value)
   if not isinstance(value, (dict, list, tuple, set, frozenset)):
-    refs.append(value)
-    return ("id", id(value))
+    return ("id", identities.token(value))
   if visited is None:
     visited = set()
   if id(value) in visited:
-    refs.append(value)
-    return ("cycle", id(value))
+    return ("cycle", identities.token(value))
   visited.add(id(value))
   try:
     if isinstance(value, dict):
       # Keys are fingerprinted too, so a tensor key is compared by identity rather than by the value
       # its `repr` renders, and insertion order does not decide the fingerprint.
-      items = [(_object_fingerprint(key, refs, visited), _object_fingerprint(item, refs, visited))
+      items = [(_object_fingerprint(key, identities,
+                                    visited), _object_fingerprint(item, identities, visited))
                for key, item in value.items()]
-      items.sort(key=repr)
+      items.sort(key=_fingerprint_sort_key)
       return ("dict", tuple(items))
     if isinstance(value, (set, frozenset)):
       return (type(value).__name__,
-              frozenset(_object_fingerprint(item, refs, visited) for item in value))
-    return (type(value).__name__, tuple(_object_fingerprint(item, refs, visited) for item in value))
+              frozenset(_object_fingerprint(item, identities, visited) for item in value))
+    return (type(value).__name__,
+            tuple(_object_fingerprint(item, identities, visited) for item in value))
   finally:
     # Leaving the container pops it off the path, so a sibling that happens to hold the same
     # sub-container is walked in full instead of being read as a cycle.
@@ -349,13 +419,13 @@ def _bind_positional_scalar_names(
 def _bind_positional_object_names(
   module: torch.nn.Module,
   args: Tuple[Any, ...],
-  refs: List[Any],
+  identities: _ProbeIdentities,
 ) -> Dict[str, Any]:
   """Map the block's own parameter names to the fingerprints of the positional objects.
 
   :param module: Block module being called.
   :param args: Positional arguments of the call.
-  :param refs: List every fingerprint leaf is appended to, so their ids stay unique.
+  :param identities: Per-probe identity token registry.
   :returns: Mapping of parameter name to object fingerprint.
   """
 
@@ -366,8 +436,64 @@ def _bind_positional_object_names(
   for name, value in zip(names, args):
     if torch.is_tensor(value) or _is_comparable_scalar(value):
       continue
-    bound[name] = _object_fingerprint(value, refs)
+    bound[name] = _object_fingerprint(value, identities)
   return bound
+
+
+def _find_cpu_offload_hook(
+  transformer: torch.nn.Module, ) -> Optional[Tuple[str, torch.nn.Module, Any]]:
+  """Find a `CpuOffload` hook anywhere in the transformer's module tree.
+
+  `_find_offload_related_hf_hook` returns the first offload-related hook, which may be an
+  `AlignDevicesHook(offload=True)`; restoring only that hook would skip a `CpuOffload` parked on
+  another module or later in a `SequentialHook` chain. This lookup filters for `CpuOffload`
+  specifically.
+
+  :param transformer: Transformer to inspect.
+  :returns: `(submodule_name, module, hook)` for the first `CpuOffload`, or None.
+  """
+
+  from ...offload.layerwise import _AccelerateCpuOffload
+
+  def _iter_hooks(hook):
+    if hook is None:
+      return
+    yield hook
+    children = getattr(hook, "hooks", None)
+    if not isinstance(children, (list, tuple)):
+      return
+    for child in children:
+      yield from _iter_hooks(child)
+
+  for name, module in transformer.named_modules():
+    for hook in _iter_hooks(getattr(module, "_hf_hook", None)):
+      if _AccelerateCpuOffload is not None:
+        if isinstance(hook, _AccelerateCpuOffload):
+          return name, module, hook
+      elif type(hook).__name__ == "CpuOffload":
+        return name, module, hook
+  return None
+
+
+def _restore_cpu_offload_after_probe(transformer: torch.nn.Module) -> None:
+  """Park a `CpuOffload`-hooked transformer back on CPU after the probe forward.
+
+  `accelerate.CpuOffload` keeps the model on the execution device after a forward until the next
+  pipeline component's hook offloads it. A probe runs the transformer outside the pipeline chain, so
+  the transformer would stay resident on the accelerator while the pipeline's front half reloads;
+  the next component hook then pushes peak memory up. Calling the hook's `init_hook` restores the
+  CPU-parked state `CpuOffload` starts from.
+
+  :param transformer: Transformer whose probe just ran.
+  """
+
+  found = _find_cpu_offload_hook(transformer)
+  if found is None:
+    return
+  _, module, hook = found
+  init_hook = getattr(hook, "init_hook", None)
+  if callable(init_hook):
+    init_hook(module)
 
 
 def probe_transformer(
@@ -402,23 +528,13 @@ def probe_transformer(
       continue
     modules_by_id[id(module)] = fqn
 
+  params = list(transformer.parameters())
+  cpu_before = bool(params) and all(param.device.type == "cpu" for param in params)
+
   calls: List[ProbeCall] = []
   pending: Dict[int, ProbeCall] = {}
-  refs: List[Any] = []
-  held: Set[int] = set()
+  identities = _ProbeIdentities()
   handles = []
-
-  def _keep(value: Any) -> bool:
-    # Every tensor an argument check compares by identity needs a strong reference: a temporary the
-    # loop builds inline is freed as soon as the block returns, and the next layer's temporary can
-    # be allocated at the same address, which would make two different per-layer tensors read as
-    # one. An argument a stack keeps constant is the same object in every call, so it is held once.
-    if torch.is_tensor(value):
-      if id(value) not in held:
-        held.add(id(value))
-        refs.append(value)
-      return True
-    return False
 
   def _pre_hook(module: torch.nn.Module, args: Tuple[Any, ...], kwargs: Dict[str, Any]):
     tensor_kwargs = {}
@@ -427,28 +543,29 @@ def probe_transformer(
     object_kwargs = {}
     shapes: Dict[int, Tuple[int, ...]] = {}
     for name, value in kwargs.items():
-      if _keep(value):
-        tensor_kwargs[name] = id(value)
-        shapes[id(value)] = tuple(value.shape)
+      if torch.is_tensor(value):
+        token = identities.token(value)
+        tensor_kwargs[name] = token
+        shapes[token] = tuple(value.shape)
       else:
         non_tensor_kwargs[name] = type(value).__name__
         if _is_comparable_scalar(value):
           scalar_kwargs[name] = value
         else:
           # Fingerprinted here rather than at check time: a container the loop rewrites would
-          # otherwise read as one final state in every call. `refs` holds every leaf it visited, so
-          # a value the loop drops can not hand its id to the next one.
-          object_kwargs[name] = _object_fingerprint(value, refs)
+          # otherwise read as one final state in every call. Identity tokens keep each leaf's
+          # identity without holding the leaf alive.
+          object_kwargs[name] = _object_fingerprint(value, identities)
 
-    bound_tensor_args = _bind_positional_tensor_names(module, args)
+    bound_tensor_args = _bind_positional_tensor_names(module, args, identities)
 
     tensor_args = []
     for value in args:
-      # Positional tensors are bound to their parameter names and compared by identity too, so they
-      # are held for the same reason as the keyword ones.
-      if _keep(value):
-        tensor_args.append(id(value))
-        shapes[id(value)] = tuple(value.shape)
+      # Positional tensors are bound to their parameter names and compared by identity too.
+      if torch.is_tensor(value):
+        token = identities.token(value)
+        tensor_args.append(token)
+        shapes[token] = tuple(value.shape)
 
     call = ProbeCall(
       fqn=modules_by_id.get(id(module), module.__class__.__name__),
@@ -460,7 +577,7 @@ def probe_transformer(
       object_kwargs=object_kwargs,
       bound_tensor_args=bound_tensor_args,
       bound_scalar_args=_bind_positional_scalar_names(module, args),
-      bound_object_args=_bind_positional_object_names(module, args, refs),
+      bound_object_args=_bind_positional_object_names(module, args, identities),
       positional_names=_positional_parameter_names(module),
       has_var_args=_accepts_var_args(module),
       shapes=shapes,
@@ -480,11 +597,8 @@ def probe_transformer(
     if call is None:
       raise RuntimeError("Block forward hook fired without a matching pre-hook; "
                          f"module: {module.__class__.__name__}.")
-    tensor_ids, is_sequence, kinds, shapes = _flatten_outputs(output)
-    # Every output is an end of the identity chain, so all of them stay referenced.
-    for element in (output if is_sequence else [output]):
-      _keep(element)
-    call.outputs = tensor_ids
+    tensor_tokens, is_sequence, kinds, shapes = _flatten_outputs(output, identities)
+    call.outputs = tensor_tokens
     call.output_is_sequence = is_sequence
     call.output_kinds = kinds
     call.shapes.update(shapes)
@@ -512,16 +626,33 @@ def probe_transformer(
   except Exception as e:
     # Never fall back to signature inspection: a probe failure means the real I/O contract is
     # unknown, and guessing it would silently install the wrong block wrapper.
-    hint = ("Pass explicit `probe_inputs` to AutoBlockAdapter, or set the block adapter manually."
-            if not fake else "Pass `probe_fake=False` if this model derives a shape from tensor "
-            "values, or pass explicit `probe_inputs`.")
+    message = f"{type(e).__name__}: {e}"
+    if fake:
+      hint = ("Pass `probe_fake=False` (Python: `enable_cache(..., probe_fake=False)` or "
+              "`AutoBlockAdapter(..., probe_fake=False)`; CLI: `--cache-config "
+              "'auto=true,probe_fake=false'`) if this model derives a shape from tensor values, or "
+              "pass explicit `probe_inputs`.")
+      data_dependent = ("DataDependentOutputException", "DynamicOutputShapeException",
+                        "GuardOnDataDependentSymNode", "CouldNotExtractSpecializedInt")
+      if (any(name in message for name in data_dependent) or "data-dependent" in message.lower()
+          or "could not extract specialized integer" in message.lower()):
+        hint = ("The forward derives a tensor shape from input tensor values, which fake tensors "
+                "cannot represent. " + hint)
+    else:
+      hint = (
+        "Pass explicit `probe_inputs` to AutoBlockAdapter, or set the block adapter manually.")
     raise RuntimeError("Auto block adapter probe failed while running "
                        f"{transformer.__class__.__name__}.forward "
-                       f"({'fake' if fake else 'real'} tensors): "
-                       f"{type(e).__name__}: {e}. {hint}") from e
+                       f"({'fake' if fake else 'real'} tensors): {message}. {hint}") from e
   finally:
     for handle in handles:
       handle.remove()
+    if cpu_before:
+      try:
+        _restore_cpu_offload_after_probe(transformer)
+      except Exception as restore_error:
+        logger.warning(f"Could not restore CpuOffload state after the auto probe: "
+                       f"{type(restore_error).__name__}: {restore_error}")
 
   call_counts: Dict[str, int] = {}
   for call in calls:
@@ -534,5 +665,5 @@ def probe_transformer(
     calls=calls,
     call_counts=call_counts,
     block_fqns=sorted(modules_by_id.values()),
-    refs=refs,
+    refs=identities.refs,
   )

@@ -346,13 +346,10 @@ class BlockCoordinator:
         reason = self._default_kv_reason(inputs, kv_mode)
         if reason is not None:
           reasons.append(reason)
-    context = self.context_manager.get_context(self.context_name)
     self.cursor = BlockCursor(
       force_compute_reason="; ".join(reasons) or None,
       record_step=record_step,
       preserve_history=preserve_history,
-      cfg_branch=(context.is_separate_cfg_step()
-                  if self.cache_config.enable_separate_cfg else None),
     )
     self.cursor.metadata["kv_mode"] = kv_mode
     self.cursor.metadata["geometry_markers"] = geometry_markers
@@ -425,6 +422,11 @@ class BlockCoordinator:
     residual = self._fn_residual(cursor.original_hidden, hidden)
     if cursor.record_step:
       self.context_manager.mark_step_begin()
+      if self.cache_config.enable_separate_cfg:
+        # `is_separate_cfg_step()` reads the step counter that `mark_step_begin()` just advanced, so
+        # this has to run after the advance to label the branch this pass actually executes in.
+        context = self.context_manager.get_context(self.context_name)
+        cursor.cfg_branch = context.is_separate_cfg_step()
     cursor.decision_calls += 1
     cursor.metadata["decision_index"] = call.index
     self.total_decision_calls += 1

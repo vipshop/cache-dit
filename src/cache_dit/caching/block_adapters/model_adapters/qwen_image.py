@@ -44,8 +44,8 @@ def _qwenimage21_default_cfg_scale(pipe) -> Optional[float]:
 
 # NOTE: The registry returns the first class-name prefix that matches, so "QwenImage21" must be
 # registered before "QwenImage" ("QwenImage21*" class names also start with "QwenImage").
-@BlockAdapterRegister.register("_QwenImage21")
-@BlockAdapterRegister.register("QwenImage21")
+@BlockAdapterRegister.register("_QwenImage21", requires_real_probe=True)
+@BlockAdapterRegister.register("QwenImage21", requires_real_probe=True)
 def qwenimage21_adapter(pipe, **kwargs) -> BlockAdapter:
   try:
     from diffusers import QwenImage21Transformer2DModel
@@ -53,6 +53,8 @@ def qwenimage21_adapter(pipe, **kwargs) -> BlockAdapter:
     QwenImage21Transformer2DModel = None  # requires a diffusers build with Qwen-Image 2.1
 
   _relaxed_assert(pipe.transformer, QwenImage21Transformer2DModel)
+
+  kwargs.setdefault("requires_real_probe", True)
 
   from ...v1.lowering import QwenImage21PatchFunctor
 

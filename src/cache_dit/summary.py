@@ -407,6 +407,7 @@ def supported_matrix() -> str | None:
       "VisualCloze",
       "MiniMaxH3",
       "MiniMaxH3Image",
+      "PImageOSS",
       "PH3Image",
       # Pika H3 Flex is a MiniMax-H3 trunk behind a different pipeline name; CP2 is measured
       # (`--parallel-config 'ulysses=N,ulysses_anything=true'`) and the packed-sequence split is
@@ -418,6 +419,7 @@ def supported_matrix() -> str | None:
       "VisualCloze",
       "MiniMaxH3",
       "MiniMaxH3Image",
+      "PImageOSS",
       "PH3Image",
       "PikaH3Flex",
       # FastH3 has its own transformer planner (`FastH3Transformer3DModel`). Only the tensor axis is
