@@ -21,6 +21,12 @@
   <img src=assets/arch_v3.png >
 </div>
 
+<p align="justify"><b>Cache-DiT Cache Runtime</b>: A <a href="https://cache-dit.readthedocs.io/en/latest/user_guide/CACHE_API/">unified cache runtime</a> for <b>Cache V1</b> and <b>Cache V2</b>. V1 collapses each block stack into a unified wrapper; V2 dispatches every physical block and preserves the stock transformer loop. Both share the same adapter and context abstraction, and <a href="https://cache-dit.readthedocs.io/en/latest/user_guide/CACHE_API/#autoblockadapter">AutoCache</a> defaults to V2.</p>
+
+<div align="center">
+  <img src=assets/cache_runtime_architecture.png alt="Cache-DiT Cache Runtime architecture">
+</div>
+
 <div align="center">
   <img src=assets/parallel_speedup_flux_h3.png >
 </div>
