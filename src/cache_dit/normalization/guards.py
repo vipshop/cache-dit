@@ -3,11 +3,32 @@
 import hashlib
 import inspect
 import json
+import types
 from typing import Any, Optional, Sequence
 
 import torch
 
 from .contracts import ModelTargetSpec, NormalizedModelContract
+
+_SVDQ_FUSED_MLP_MODULE = "cache_dit.quantization.svdquant.fused_w8a8"
+# forward name -> (expected block class name, expected pass name, saved original forward attribute)
+_SANCTIONED_SVDQ_FUSED_MLP_FORWARDS = {
+  "fused_w8a8_flux_block_forward": (
+    "FluxTransformerBlock",
+    "fused_gelu_mlp",
+    "_svdq_fused_mlp_original_forward",
+  ),
+  "fused_w8a8_flux_single_block_forward": (
+    "FluxSingleTransformerBlock",
+    "fused_gelu_proj",
+    "_svdq_fused_mlp_original_forward",
+  ),
+  "fused_w8a8_qwen_block_forward": (
+    "QwenImage21TransformerBlock",
+    "fused_swiglu_mlp",
+    "_svdq_fused_mlp_block_original_forward",
+  ),
+}
 
 
 class NormalizationGuardError(ValueError):
@@ -59,23 +80,60 @@ def surface_fingerprint(model, extra_block_classes: Sequence[type] = ()) -> str:
   return hashlib.sha256(encoded).hexdigest()
 
 
-def surface_signature_digest(model) -> str:
-  """Digest the effective transformer/block signatures after normalization.
+def _effective_forward_owner(module):
+  """Return the module owning the effective forward and that callable.
 
-  :param model: Transformer module to inspect.
-  :returns: Hex SHA-256 signature digest.
+  accelerate offload captures the wrapped forward in ``_old_forward``; compile may expose
+  ``_orig_mod``. Markers and saved forwards are read from the same owner to avoid mixing
+  attributes across wrapper layers.
+
+  :param module: Module to inspect.
+  :returns: Tuple of the owner module and its effective forward callable.
   """
 
-  def effective_forward(module):
-    # accelerate offload captures the wrapped forward in `_old_forward`; compile may expose `_orig_mod`.
-    if getattr(module, "_hf_hook", None) is not None and getattr(module, "_old_forward",
-                                                                 None) is not None:
-      return module._old_forward
-    origin = getattr(module, "_orig_mod", None)
-    if origin is not None and origin is not module:
-      return origin.forward
-    return module.forward
+  if getattr(module, "_hf_hook", None) is not None and getattr(module, "_old_forward",
+                                                               None) is not None:
+    return module, module._old_forward
+  origin = getattr(module, "_orig_mod", None)
+  if origin is not None and origin is not module:
+    return origin, origin.forward
+  return module, module.forward
 
+
+def _effective_forward(module):
+  return _effective_forward_owner(module)[1]
+
+
+def _sanctioned_fused_mlp_original_forward(module) -> Optional[Any]:
+  """Resolve a sanctioned SVDQ fused-MLP top-level block patch back to its saved forward.
+
+  :param module: Top-level block module to inspect.
+  :returns: The saved bound original forward when every sanctioned marker matches, else None.
+  """
+
+  owner, forward = _effective_forward_owner(module)
+  if not isinstance(forward, types.MethodType) or forward.__self__ is not owner:
+    return None
+  func = forward.__func__
+  if getattr(func, "__module__", None) != _SVDQ_FUSED_MLP_MODULE:
+    return None
+  spec = _SANCTIONED_SVDQ_FUSED_MLP_FORWARDS.get(getattr(func, "__name__", ""))
+  if spec is None:
+    return None
+  block_class_name, pass_name, original_attr = spec
+  if type(owner).__name__ != block_class_name:
+    return None
+  if getattr(owner, "_svdq_fused_w8a8_patch", False) is not True:
+    return None
+  if getattr(owner, "_svdq_fused_mlp_pass", None) != pass_name:
+    return None
+  original = getattr(owner, original_attr, None)
+  if not isinstance(original, types.MethodType) or original.__self__ is not owner:
+    return None
+  return original
+
+
+def _surface_signature_digest(model, *, resolve_sanctioned_fused_mlp: bool) -> str:
   modules = getattr(model, "_modules", {})
   block_payload = []
   for name in sorted(modules):
@@ -83,18 +141,46 @@ def surface_signature_digest(model) -> str:
     if isinstance(value, torch.nn.ModuleList):
       for block in value:
         if isinstance(block, torch.nn.Module):
+          forward = None
+          if resolve_sanctioned_fused_mlp:
+            forward = _sanctioned_fused_mlp_original_forward(block)
+          if forward is None:
+            forward = _effective_forward(block)
           block_payload.append([
             type(block).__module__,
             type(block).__qualname__,
-            _signature_fingerprint(effective_forward(block)),
+            _signature_fingerprint(forward),
           ])
   payload = {
     "target": [type(model).__module__, type(model).__qualname__],
-    "forward": _signature_fingerprint(effective_forward(model)),
+    "forward": _signature_fingerprint(_effective_forward(model)),
     "blocks": block_payload,
   }
   encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
   return hashlib.sha256(encoded).hexdigest()
+
+
+def surface_signature_digest(model) -> str:
+  """Digest the effective transformer/block signatures after normalization.
+
+  :param model: Transformer module to inspect.
+  :returns: Hex SHA-256 signature digest.
+  """
+
+  return _surface_signature_digest(model, resolve_sanctioned_fused_mlp=False)
+
+
+def surface_signature_baseline_digest(model) -> str:
+  """Digest transformer/block signatures with sanctioned SVDQ fused-MLP patches resolved.
+
+  Only top-level blocks carrying a complete, class-matching sanctioned SVDQ fused-MLP patch are
+  resolved back to their saved original forward; every other effective forward is hashed as-is.
+
+  :param model: Transformer module to inspect.
+  :returns: Hex SHA-256 baseline signature digest.
+  """
+
+  return _surface_signature_digest(model, resolve_sanctioned_fused_mlp=True)
 
 
 def block_topology_digest(model) -> str:
@@ -292,6 +378,8 @@ def validate_normalization_record(model, contract) -> None:
   if record.post_surface_signature_digest:
     observed = surface_signature_digest(model)
     if observed != record.post_surface_signature_digest:
-      raise NormalizationGuardError(
-        "model surface changed after normalization; recreate the model.")
+      if (not record.surface_signature_baseline_digest
+          or surface_signature_baseline_digest(model) != record.surface_signature_baseline_digest):
+        raise NormalizationGuardError(
+          "model surface changed after normalization; recreate the model.")
   return None

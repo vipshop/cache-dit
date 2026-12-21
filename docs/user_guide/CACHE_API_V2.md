@@ -170,6 +170,14 @@ parallelism; no environment switch is involved. Registered passes are declared b
 forward and validates the `NormalizationRecord` before wrapping blocks. Normalization passes must
 finish before cache-v2 instrumentation; normalization after instrumentation is rejected.
 
+Structural transforms applied after normalization re-anchor the record's `state_dict` key digest
+through `sync_normalization_record()`: tensor-parallel sharding, quantization, SVDQ few-shot
+materialization, quantized checkpoint loading, and `remove_quantization_stats`. Sanctioned
+SVDQ-FP8 `fused_mlp` patches that replace a top-level FLUX or Qwen-Image 2.1 block forward are
+attributed through the record's baseline surface-signature digest; any other observed top-level
+forward signature change still fails validation. Qwen-Image 2.1 normalization must run before
+fused-MLP patches, so enable cache before quantizing.
+
 All 18 model families that previously relied on legacy v1 `PatchFunctor` passes now have
 registered normalized-v2 surfaces. Registration is lazy and tolerant of missing optional upstream
 symbols. The surfaces are attached automatically to adapters by exact `ModelTargetSpec` through

@@ -341,6 +341,106 @@ def test_interleaved_merged_weight_layout_and_lifecycle() -> None:
   assert not torch.equal(merged_qw, original_merged)
 
 
+def test_real_apply_passes_keeps_normalization_record_valid_via_baseline() -> None:
+  from cache_dit.caching.v2.contracts import V2Contract
+  from cache_dit.normalization import (
+    ModelNormalizer,
+    NormalizedModelContract,
+    surface_signature_baseline_digest,
+    surface_signature_digest,
+    validate_normalization_record,
+  )
+  from cache_dit.quantization.svdquant.fused_w8a8 import clear_fused_mlp_patches
+  from cache_dit.quantization.svdquant.fused_w8a8 import fused_w8a8_flux_block_forward
+
+  class _Wrapper(nn.Module):
+
+    def __init__(self, block: nn.Module) -> None:
+      super().__init__()
+      self.transformer_blocks = nn.ModuleList([block])
+
+    def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
+      hidden, encoder = hidden_states, encoder_hidden_states
+      for block in self.transformer_blocks:
+        hidden, encoder = block(hidden_states=hidden, encoder_hidden_states=encoder, **kwargs)
+      return hidden, encoder
+
+  class FluxTransformerBlock(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.norm1 = nn.Identity()
+      self.norm1_context = nn.Identity()
+      self.attn = nn.Identity()
+      self.norm2 = nn.Identity()
+      self.norm2_context = nn.Identity()
+      self.ff = FeedForward(256, 512, "tanh")
+      self.ff_context = FeedForward(256, 512, "tanh")
+
+    def forward(self, hidden_states, encoder_hidden_states, temb, image_rotary_emb,
+                joint_attention_kwargs):
+      return hidden_states, encoder_hidden_states
+
+  block = FluxTransformerBlock().eval()
+  transformer = _Wrapper(block)
+  record = ModelNormalizer().normalize(transformer, (), surface_id="test.surface")
+  contract = V2Contract(normalized_surface=NormalizedModelContract(surface_id="test.surface"))
+  validate_normalization_record(transformer, contract)
+  assert apply_passes(transformer, ["fused_gelu_mlp"]) == {"fused_gelu_mlp": 2}
+  assert block.forward.__func__ is fused_w8a8_flux_block_forward
+  assert surface_signature_digest(transformer) != record.post_surface_signature_digest
+  assert surface_signature_baseline_digest(transformer) == record.surface_signature_baseline_digest
+  validate_normalization_record(transformer, contract)
+  clear_fused_mlp_patches(transformer)
+  validate_normalization_record(transformer, contract)
+
+
+def test_real_qwen_apply_passes_keeps_normalization_record_valid_via_baseline() -> None:
+  from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21TransformerBlock
+
+  from cache_dit.caching.v2.contracts import V2Contract
+  from cache_dit.normalization import (
+    ModelNormalizer,
+    NormalizedModelContract,
+    surface_signature_baseline_digest,
+    surface_signature_digest,
+    validate_normalization_record,
+  )
+  from cache_dit.quantization.svdquant.fused_w8a8 import clear_fused_mlp_patches
+  from cache_dit.quantization.svdquant.fused_w8a8 import fused_w8a8_qwen_block_forward
+
+  class _Wrapper(nn.Module):
+
+    def __init__(self, block: nn.Module) -> None:
+      super().__init__()
+      self.transformer_blocks = nn.ModuleList([block])
+
+    def forward(self, hidden_states, modulation, **kwargs):
+      return self.transformer_blocks[0](hidden_states=hidden_states,
+                                        modulation=modulation,
+                                        **kwargs)
+
+  block = QwenImage21TransformerBlock(dim=256,
+                                      num_attention_heads=4,
+                                      attention_head_dim=64,
+                                      mlp_ratio=3)
+  block.img_mlp.proj = _w8a8(256, 768, bias=False)
+  block.img_mlp.gate_layer = _w8a8(256, 768, bias=False)
+  block.img_mlp.out = _w8a8(768, 256, bias=False)
+  block.eval()
+  transformer = _Wrapper(block)
+  record = ModelNormalizer().normalize(transformer, (), surface_id="test.surface")
+  contract = V2Contract(normalized_surface=NormalizedModelContract(surface_id="test.surface"))
+  validate_normalization_record(transformer, contract)
+  assert apply_passes(transformer, ["fused_swiglu_mlp"]) == {"fused_swiglu_mlp": 1}
+  assert block.forward.__func__ is fused_w8a8_qwen_block_forward
+  assert surface_signature_digest(transformer) != record.post_surface_signature_digest
+  assert surface_signature_baseline_digest(transformer) == record.surface_signature_baseline_digest
+  validate_normalization_record(transformer, contract)
+  clear_fused_mlp_patches(transformer)
+  validate_normalization_record(transformer, contract)
+
+
 def test_remove_quantization_stats_restores_patched_forwards() -> None:
   from cache_dit.quantization.dispatch import remove_quantization_stats
 

@@ -253,6 +253,50 @@ def test_qwen21_normalized_v2_is_opt_in():
   assert adapter.v2_contract.normalized_surface.surface_id == "stock"
 
 
+def test_qwen21_normalization_rejects_pre_quantized_fused_mlp_blocks():
+  from cache_dit.normalization import (
+    NormalizationGuardError,
+    QWEN_IMAGE21_CACHE_PASS,
+  )
+
+  model = _tiny_transformer()
+  model.transformer_blocks[1]._svdq_fused_mlp_pass = "fused_swiglu_mlp"
+  with pytest.raises(NormalizationGuardError, match="must run before SVDQ fused-MLP"):
+    ModelNormalizer().normalize(
+      model,
+      (QWEN_IMAGE21_CACHE_PASS, ),
+      surface_id="qwen_image21.cp",
+      context=NormalizationContext(mode="v2-normalized", surface_id="qwen_image21.cp"),
+    )
+  assert not hasattr(model.transformer_blocks[0], "_idx")
+  assert "forward" not in model.transformer_blocks[0].__dict__
+  assert not hasattr(model, "_cache_dit_normalization_pass")
+
+
+def test_qwen21_incremental_cp_rejects_fused_mlp_patched_blocks():
+  from cache_dit.normalization import (
+    NormalizationGuardError,
+    QWEN_IMAGE21_CACHE_PASS,
+    QWEN_IMAGE21_CP_PASS,
+    ensure_parallel_normalization,
+  )
+
+  model = _tiny_transformer()
+  ModelNormalizer().normalize(
+    model,
+    (QWEN_IMAGE21_CACHE_PASS, ),
+    surface_id="qwen_image21.cp",
+    context=NormalizationContext(mode="v2-normalized", surface_id="qwen_image21.cp"),
+  )
+  model.transformer_blocks[0]._svdq_fused_mlp_pass = "fused_swiglu_mlp"
+  with pytest.raises(NormalizationGuardError, match="must run before SVDQ fused-MLP"):
+    ensure_parallel_normalization(
+      model,
+      QWEN_IMAGE21_CP_PASS,
+      legacy_fallback=lambda: pytest.fail("legacy fallback must not run"),
+    )
+
+
 def test_qwen21_incremental_parallel_normalization_preserves_record_and_keys():
   from cache_dit.normalization import (
     QWEN_IMAGE21_CACHE_PASS,

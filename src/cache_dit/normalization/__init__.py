@@ -23,6 +23,7 @@ from .guards import (
   model_target_key,
   state_dict_key_digest,
   surface_fingerprint,
+  surface_signature_baseline_digest,
   surface_signature_digest,
   target_from_model,
   validate_normalization_record,
@@ -31,7 +32,7 @@ from .guards import (
   validate_target,
 )
 from .parallel import ensure_parallel_normalization
-from .pipeline import ModelNormalizer
+from .pipeline import ModelNormalizer, sync_normalization_record
 from .records import InstrumentationRecord, NormalizationRecord
 from .registry import (
   NormalizationRegistry,
@@ -64,7 +65,9 @@ __all__ = [
   "register_normalization_pass",
   "state_dict_key_digest",
   "surface_fingerprint",
+  "surface_signature_baseline_digest",
   "surface_signature_digest",
+  "sync_normalization_record",
   "target_from_model",
   "validate_normalization_record",
   "validate_stock_surface",

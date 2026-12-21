@@ -19,6 +19,10 @@ class NormalizationRecord:
   :param state_dict_key_digest_after: state_dict key digest after normalization, re-anchored
     when a legitimate structural transform such as quantization replaces submodules.
   :param class_patches: Identifiers of class-level side effects recorded by passes.
+  :param surface_signature_baseline_digest: Digest of post-normalization forward signatures with
+    sanctioned SVDQ fused-MLP top-level block forward patches resolved back to their saved original
+    forwards. Recorded at normalization and never refreshed by structural transforms; equals
+    ``post_surface_signature_digest`` when normalization runs on an unpatched model.
   """
 
   target_key: tuple[str, str, str]
@@ -29,6 +33,7 @@ class NormalizationRecord:
   state_dict_key_digest_before: str = ""
   state_dict_key_digest_after: str = ""
   class_patches: tuple[str, ...] = ()
+  surface_signature_baseline_digest: str = ""
 
 
 @dataclasses.dataclass(frozen=True)

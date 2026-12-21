@@ -102,12 +102,12 @@ def quantize(
 
   # Quantizers that replace linear layers and add packed buffers change state_dict keys; keep a
   # normalized model's v2 key digest valid against the quantized surface without disabling later
-  # drift detection. Signature-changing rewrites of a top-level normalized block's forward (for
-  # example FLUX-family SVDQ fused MLP) still fail the guard; inner-module fusions are outside it.
+  # drift detection. Sanctioned SVDQ fused-MLP top-level block rewrites are attributed by the
+  # normalization baseline digest; other signature changes still fail closed.
   if getattr(module, "_cache_dit_normalization", None) is not None:
-    from ..normalization.pipeline import refresh_normalization_state_dict_digest
+    from ..normalization.pipeline import sync_normalization_record
 
-    refresh_normalization_state_dict_digest(module)
+    sync_normalization_record(module, reason="quantize")
 
   return module
 
@@ -232,4 +232,8 @@ def remove_quantization_stats(module: torch.nn.Module) -> torch.nn.Module:
     extra_modules = parse_extra_modules(module, components_to_quantize)
     for extra_module in extra_modules:
       _remove_quantization_stats(extra_module)
+  if getattr(module, "_cache_dit_normalization", None) is not None:
+    from ..normalization.pipeline import sync_normalization_record
+
+    sync_normalization_record(module, reason="remove_quantization_stats")
   return module

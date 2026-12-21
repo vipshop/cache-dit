@@ -1331,12 +1331,24 @@ def clear_fused_mlp_patches(module: nn.Module) -> None:
     return
   for submodule in module.modules():
     if getattr(submodule, "_svdq_fused_w8a8_patch", False):
+      patched_forward = getattr(submodule, "forward", None)
+      restored_forward = None
       if hasattr(submodule, "_svdq_fused_mlp_block_original_forward"):
-        submodule.forward = submodule._svdq_fused_mlp_block_original_forward
+        restored_forward = submodule._svdq_fused_mlp_block_original_forward
+        submodule.forward = restored_forward
         del submodule._svdq_fused_mlp_block_original_forward
       if hasattr(submodule, "_svdq_fused_mlp_original_forward"):
-        submodule.forward = submodule._svdq_fused_mlp_original_forward
+        restored_forward = submodule._svdq_fused_mlp_original_forward
+        submodule.forward = restored_forward
         del submodule._svdq_fused_mlp_original_forward
+      if restored_forward is not None and getattr(submodule, "_old_forward", None) is not None:
+        old_forward = submodule._old_forward
+        old_func = getattr(old_forward, "__func__", None)
+        old_is_patch = (old_forward == patched_forward
+                        or (getattr(old_func, "__module__", None) == __name__
+                            and getattr(old_func, "__name__", "").startswith("fused_w8a8_")))
+        if old_is_patch and old_forward != restored_forward:
+          submodule._old_forward = restored_forward
       for attr in ("_svdq_fused_mlp_pass", "_svdq_fused_w8a8_patch",
                    "_svdq_qwen_block_accepts_kv_kwargs"):
         if hasattr(submodule, attr):
