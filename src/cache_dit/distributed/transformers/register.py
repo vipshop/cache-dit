@@ -161,11 +161,12 @@ class TensorParallelismPlanner:
   ) -> torch.nn.Module:
     validate_planner_tp_sp(type(self), parallelism_config)
     if not native_tp_enabled(parallelism_config):
-      return self._apply_legacy(
+      transformer = self._apply_legacy(
         transformer=transformer,
         parallelism_config=parallelism_config,
         **kwargs,
       )
+      return self._sync_normalization_record(transformer)
     if parallelism_config.tp_overlap or parallelism_config.tp_sequence_parallel:
       quant_config = getattr(transformer, "_quantize_config", None)
       validate_tp_compatibility(
@@ -200,7 +201,7 @@ class TensorParallelismPlanner:
         self.mesh(parallelism_config),
         tp_plan_override=override_plan,
       )
-      return transformer
+      return self._sync_normalization_record(transformer)
 
     pending_quantize = None
     pending_native = False
@@ -239,6 +240,14 @@ class TensorParallelismPlanner:
 
       requantize_native_shards(transformer)
 
+    return self._sync_normalization_record(transformer)
+
+  @staticmethod
+  def _sync_normalization_record(transformer: torch.nn.Module) -> torch.nn.Module:
+    if getattr(transformer, "_cache_dit_normalization", None) is not None:
+      from ...normalization.pipeline import sync_normalization_record
+
+      sync_normalization_record(transformer, reason="tensor_parallel")
     return transformer
 
   def _apply_legacy(

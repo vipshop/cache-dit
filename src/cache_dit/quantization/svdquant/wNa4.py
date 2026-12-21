@@ -1479,6 +1479,10 @@ def _quantize_svdq_w4a4(module: nn.Module, quantize_config: QuantizeConfig) -> n
     checkpoint_path=quantize_config.serialize_to,
     quantize_config=quantize_config,
   )
+  if getattr(module, "_cache_dit_normalization", None) is not None:
+    from ...normalization.pipeline import sync_normalization_record
+
+    sync_normalization_record(module, reason="svdq_quantize")
   if not is_dq or quantize_config.serialize_to is not None:
     writer_rank = _save_quantized_module(
       module,

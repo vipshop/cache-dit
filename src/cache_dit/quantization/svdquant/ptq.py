@@ -1106,6 +1106,10 @@ class SVDQFewShotRuntimeController:
       onload_device=self.quantize_device,
       svdq_kwargs=self.context.svdq_kwargs,
     )
+    if getattr(module, "_cache_dit_normalization", None) is not None:
+      from ...normalization.pipeline import sync_normalization_record
+
+      sync_normalization_record(module, reason="svdq_few_shot_materialization")
     module._svdq_runtime_quantize_time_s = runtime_quantize_time_s
     module._svdq_runtime_quantized_after_forwards = self.completed_forwards
     _log_quantize_summary(
@@ -1897,6 +1901,10 @@ def load_svdq(
     quantize_config=(quantize_config_or_path
                      if isinstance(quantize_config_or_path, QuantizeConfig) else None),
   )
+  if getattr(module, "_cache_dit_normalization", None) is not None:
+    from ...normalization.pipeline import sync_normalization_record
+
+    sync_normalization_record(module, reason="svdq_load")
   module.train(was_training)
   _log_load_summary(
     module=module,

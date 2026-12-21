@@ -146,6 +146,10 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
     from .passes import apply_passes
 
     apply_passes(result)
+  if getattr(result, "_cache_dit_normalization", None) is not None:
+    from ...normalization.pipeline import sync_normalization_record
+
+    sync_normalization_record(result, reason="svdq_quantize")
   if quantize_config.serialize_to is not None:
     writer_rank = _save_quantized_module(
       result,

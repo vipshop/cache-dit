@@ -15,8 +15,9 @@ from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.utils.peft_utils import apply_lora_scale
 
 from ._legacy import LegacyCacheNormalizer
-from ..base import PassCapabilities
+from ..base import NormalizationContext, PassCapabilities
 from ..contracts import ModelTargetSpec, QWEN_IMAGE21_CACHE_PASS
+from ..guards import NormalizationGuardError
 from ..registry import register_normalization_pass
 from ...logger import init_logger
 
@@ -114,6 +115,16 @@ class QwenImage21CacheNormalizer(LegacyCacheNormalizer):
   - the per-layer cache has to be forwarded as a whole container instead of one layer.
   """
 
+  def _check_no_fused_mlp_patches(self, model: QwenImage21Transformer2DModel) -> None:
+    for block in getattr(model, "transformer_blocks", ()):
+      if getattr(block, "_svdq_fused_mlp_pass", None) is not None:
+        raise NormalizationGuardError(
+          f"normalization pass {self.ref.name}@{self.ref.version} must run before SVDQ "
+          "fused-MLP patches; enable cache before quantizing.")
+
+  def preflight(self, model, ctx: NormalizationContext) -> None:
+    self._check_no_fused_mlp_patches(model)
+
   def _apply(
     self,
     transformer: QwenImage21Transformer2DModel,
@@ -121,6 +132,7 @@ class QwenImage21CacheNormalizer(LegacyCacheNormalizer):
     **kwargs,
   ) -> QwenImage21Transformer2DModel:
 
+    self._check_no_fused_mlp_patches(transformer)
     real_blocks = transformer.transformer_blocks
     for index, block in enumerate(real_blocks):
       assert isinstance(block, QwenImage21TransformerBlock)

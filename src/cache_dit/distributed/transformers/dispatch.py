@@ -270,6 +270,10 @@ def parallelize_transformer(
   transformer._is_parallelized = True  # type: ignore[attr-defined]
   # Use `parallelism` not `parallel` to avoid name conflict with diffusers.
   transformer._parallelism_config = parallelism_config  # type: ignore[attr-defined]
+  if getattr(transformer, "_cache_dit_normalization", None) is not None:
+    from ...normalization.pipeline import sync_normalization_record
+
+    sync_normalization_record(transformer, reason="parallelize_transformer")
   logger.info(f"Parallelize Transformer: {transformer.__class__.__name__}, "
               f"id:{id(transformer)}, {parallelism_config.strify(True)}")
   return transformer

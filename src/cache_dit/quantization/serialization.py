@@ -877,7 +877,12 @@ def load_quantized_component(
   module.requires_grad_(False)
   if manifest.get("tp_plan"):
     module._cache_dit_tp_plan = manifest["tp_plan"]
-  return module.eval()
+  module = module.eval()
+  if getattr(module, "_cache_dit_normalization", None) is not None:
+    from ..normalization.pipeline import sync_normalization_record
+
+    sync_normalization_record(module, reason="load_quantized_component")
+  return module
 
 
 def component_checkpoint_dir(

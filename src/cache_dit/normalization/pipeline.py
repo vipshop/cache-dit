@@ -12,6 +12,7 @@ from .guards import (
   model_target_key,
   resolve_normalized_contract,
   state_dict_key_digest,
+  surface_signature_baseline_digest,
   surface_signature_digest,
   validate_stock_surface,
   validate_surface_compatibility,
@@ -91,6 +92,7 @@ class ModelNormalizer:
         block_topology_digest=block_topology_digest(model),
         state_dict_key_digest_before=state_dict_key_digest(model),
         state_dict_key_digest_after=state_dict_key_digest(model),
+        surface_signature_baseline_digest=surface_signature_baseline_digest(model),
       )
       model._cache_dit_normalization = record
       return record
@@ -188,6 +190,7 @@ class ModelNormalizer:
       state_dict_key_digest_after=state_dict_key_digest(model),
       class_patches=previous_patches + tuple(patch for _, token in applied_tokens
                                              for patch in token.class_side_effects),
+      surface_signature_baseline_digest=surface_signature_baseline_digest(model),
     )
     model._cache_dit_normalization = record
     logger.info(
@@ -197,26 +200,35 @@ class ModelNormalizer:
     return record
 
 
-def refresh_normalization_state_dict_digest(model) -> Optional[NormalizationRecord]:
-  """Re-anchor the recorded state_dict key digest after a structural transform.
+def sync_normalization_record(
+  model,
+  *,
+  reason: str,
+) -> Optional[NormalizationRecord]:
+  """Re-anchor a normalized model's recorded state_dict key digest after a structural transform.
 
-  Quantizers such as native FP8/NVFP4/FP6 replace linear submodules and add packed buffers,
-  which legitimately changes state_dict keys after normalization. Refreshing the recorded
-  post-normalization key digest keeps subsequent drift detection active while letting the
-  normalized surface validate the quantized model. Rewrites that change a top-level normalized
-  block's forward signature (for example SVDQ fused MLP on FLUX-family blocks) still fail the
-  signature guard; fusions applied only inside a block (for example on a FeedForward submodule)
-  are outside that signature check.
+  TP sharding, quantization, SVDQ few-shot materialization and quantized checkpoint loading replace
+  submodules or add buffers, which legitimately changes state_dict keys after normalization. This
+  seam refreshes ``state_dict_key_digest_after`` so later drift detection stays active while the
+  transformed surface validates. The post-normalization and baseline surface signature digests are
+  never refreshed here: sanctioned SVDQ fused-MLP top-level block rewrites are attributed through
+  the baseline digest, and any other signature change remains fail-closed.
 
-  :param model: Module carrying an optional `NormalizationRecord`.
+  :param model: Module carrying an optional ``NormalizationRecord``.
+  :param reason: Human-readable structural transform reason used for debug logging.
   :returns: The updated record, or None when the module is not normalized.
   """
 
   record = getattr(model, "_cache_dit_normalization", None)
   if record is None:
     return None
-  updated = dataclasses.replace(record, state_dict_key_digest_after=state_dict_key_digest(model))
+  digest = state_dict_key_digest(model)
+  if record.state_dict_key_digest_after == digest:
+    return record
+  updated = dataclasses.replace(record, state_dict_key_digest_after=digest)
   model._cache_dit_normalization = updated
+  logger.debug("Refreshed normalization state_dict digest on %s after %s.",
+               model.__class__.__name__, reason)
   return updated
 
 
