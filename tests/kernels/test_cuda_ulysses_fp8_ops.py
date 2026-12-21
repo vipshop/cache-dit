@@ -381,6 +381,20 @@ def test_ulysses_fp8_group_matches_reference_and_misaligned_path(head_size: int,
                              rtol=0,
                              atol=0)
 
+  if head_size == 128:
+    packed_storage = torch.empty(expected.numel() + 16, device="cuda", dtype=torch.uint8)
+    for offset in (1, 2, 4, 8):
+      packed_view = packed_storage[offset:offset + expected.numel()].view(expected.shape).view(
+        torch.float8_e4m3fn)
+      packed_view.copy_(expected)
+      assert packed_view.data_ptr() % 16 == offset
+      torch.testing.assert_close(
+        ulysses_fp8_per_token_dequant(packed_view, head_size, group_size).view(torch.uint16),
+        expected_dequantized.view(torch.uint16),
+        rtol=0,
+        atol=0,
+      )
+
   packed_head_size = expected.shape[-1] + 7
   padded = ulysses_fp8_per_token_quant(x, packed_head_size, group_size)
   torch.testing.assert_close(padded.reshape(-1, packed_head_size)[..., :expected.shape[-1]].view(
@@ -558,3 +572,35 @@ def test_ulysses_fp8_group_improves_outlier_reconstruction() -> None:
   group32_error = (_round_trip(32).float() - x.float()).square().mean()
   assert group16_error <= group32_error <= per_token_error
   assert group16_error < per_token_error
+
+
+@pytest.mark.parametrize("head_size,group_size,bf16_rows,fp32_rows", [
+  (8, 0, 1, 1),
+  (8, 16, 1, 1),
+  (24, 32, 1, 1),
+  (128, 0, 5, 3),
+])
+def test_ulysses_fp8_dequant_16b_aligned_8b_tail(head_size: int, group_size: int, bf16_rows: int,
+                                                 fp32_rows: int) -> None:
+  _require_runtime()
+  torch.manual_seed(100 + head_size + group_size)
+  cases = (
+    (bf16_rows, 1e-4, torch.bfloat16, (
+      lambda p: ulysses_fp8_per_token_dequant(p, head_size, group_size),
+      lambda p: ulysses_fp8_o_permute_dequant(p.view(bf16_rows, 1, 1, -1), head_size, group_size).
+      reshape(bf16_rows, head_size),
+    )),
+    (fp32_rows, 1e-6, torch.float32, (lambda p: ulysses_fp8_qkv_permute_dequant(
+      p.view(1, 1, fp32_rows, -1), head_size, group_size).reshape(fp32_rows, head_size), )),
+  )
+  for rows, eps, scale_dtype, dequant_fns in cases:
+    packed = _pack_rows(torch.randn((rows, head_size), device="cuda", dtype=torch.bfloat16), eps,
+                        scale_dtype, group_size)
+    last_pack = (rows - 1) * packed.shape[-1] + head_size - 8
+    assert (packed.data_ptr() + last_pack) % 16 == 0 and packed.numel() - last_pack < 16
+    expected = _dequant_rows(packed, head_size, scale_dtype, group_size)
+    for dequant in dequant_fns:
+      torch.testing.assert_close(dequant(packed).view(torch.uint16),
+                                 expected.view(torch.uint16),
+                                 rtol=0,
+                                 atol=0)
