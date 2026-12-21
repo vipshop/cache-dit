@@ -1,24 +1,34 @@
-"""CPU-only cache v2 model coverage for the current hot models.
+"""CPU-only cache v2 model coverage for hot models and the Wave 1 default-contract set.
 
 Each model is simulated with a tiny real diffusers transformer (random weights, no checkpoint
 downloads) and a minimal pipeline stub whose class name resolves through the registered
-`BlockAdapterRegister` prefix. The current hot set is FLUX.1-dev, FLUX.2-klein-base-9B,
-MiniMax-H3, Qwen-Image-2.1, flux-3-image-klein, Wan2.2-T2V-A14B-Diffusers and MiniMax-H3-Image.
+`BlockAdapterRegister` prefix. The hot set is FLUX.1-dev, FLUX.2-klein-base-9B, MiniMax-H3,
+Qwen-Image-2.1, flux-3-image-klein, Wan2.2-T2V-A14B-Diffusers and MiniMax-H3-Image. The Wave 1
+set (`_WAVE1_CASES`) covers default-only adapters: SD3, PixArt, Sana, Lumina, CogVideoX, Mochi,
+AuraFlow, HunyuanDiT, CogView3Plus, CogView4, EasyAnimate, Allegro and OmniGen.
 
 Every case enables cache v2 through the public adapter path and checks the same invariants:
 
 * the model resolves to its intended registered adapter prefix;
 * v2 never applies the family's legacy v1 `PatchFunctor`, keeps `state_dict` unchanged and never
   marks the transformer as `_is_patched`;
-* real cache hits happen (`cached_steps > 0` and `compute_blocks < dispatch_blocks` on every block
-  stack) and the cached outputs stay within float-reassociation tolerance of the stock forward;
+* real cache hits happen (`cached_steps > 0` and `compute_blocks < dispatch_blocks` on every stack
+  in the registered arm; the auto arm exempts one-block stacks from compute savings because their
+  only block always belongs to the Fn anchor);
+* the cached outputs stay within float-reassociation tolerance of the stock forward;
 * the model-specific v2 contract still holds: FLUX.1-dev runs on the `flux.v2` normalized surface,
-  Qwen-Image 2.1 forces its prefix-KV `extract` and first `cached` passes, and Wan2.2 gives each
-  denoiser (`transformer` / `transformer_2`) its own v2 coordinator.
+  HunyuanDiT on `hunyuan_dit.v2`, Qwen-Image 2.1 forces its prefix-KV `extract` and first `cached`
+  passes, and Wan2.2 gives each denoiser (`transformer` / `transformer_2`) its own v2 coordinator.
 
 A second parameterized test runs every model through `enable_cache(..., auto=True)` (deferred
 probe on the first inference, real probe tensors) and verifies the probed adapter still hits the
-cache and matches the stock outputs.
+cache and matches the stock outputs. A third runs the Wave 1 set with `max_cached_steps=0` and
+requires bit-exact stock outputs on the registered-adapter path.
+
+Coverage ledger: the remaining default-only prefixes are intentionally not constructed yet
+(long-tail Wave 2/3 models); the 14 `owned=True` prefixes can only be built from cache-dit's own
+transformers, not diffusers classes, and `HunyuanDiTPAG` is unreachable because `HunyuanDiT`
+shadows it in first-hit prefix matching. Do not mark them as covered without a real case here.
 """
 
 import copy
@@ -38,7 +48,7 @@ from diffusers import (
 
 import cache_dit
 from cache_dit import DBCacheConfig
-from cache_dit.caching.block_adapters import BlockAdapterRegister
+from cache_dit.caching.block_adapters import BlockAdapter, BlockAdapterRegister
 from cache_dit.caching.v1.lowering import PatchFunctor
 from cache_dit.envs import ENV
 
@@ -399,6 +409,494 @@ def _build_wan22_t2v_a14b():
   return WanPipeline(high_noise, low_noise), steps
 
 
+class StableDiffusion3Pipeline(_StepPipeline):
+  """Pipeline stub routed to the `StableDiffusion3` adapter (SD3)."""
+
+
+class PixArtAlphaPipeline(_StepPipeline):
+  """Pipeline stub routed to the `PixArt` adapter."""
+
+
+class SanaPipeline(_StepPipeline):
+  """Pipeline stub routed to the `Sana` adapter (non-WM variants)."""
+
+
+class Lumina2Pipeline(_StepPipeline):
+  """Pipeline stub routed to the `Lumina` adapter."""
+
+
+class CogVideoXPipeline(_StepPipeline):
+  """Pipeline stub routed to the `CogVideoX` adapter."""
+
+
+class MochiPipeline(_StepPipeline):
+  """Pipeline stub routed to the `Mochi` adapter."""
+
+
+class AuraFlowPipeline(_StepPipeline):
+  """Pipeline stub routed to the `AuraFlow` adapter."""
+
+
+class HunyuanDiTPipeline(_StepPipeline):
+  """Pipeline stub routed to the `HunyuanDiT` adapter (`hunyuan_dit.v2` surface)."""
+
+
+class CogView3PlusPipeline(_StepPipeline):
+  """Pipeline stub routed to the `CogView3Plus` adapter."""
+
+
+class CogView4Pipeline(_StepPipeline):
+  """Pipeline stub routed to the `CogView4` adapter."""
+
+
+class EasyAnimatePipeline(_StepPipeline):
+  """Pipeline stub routed to the `EasyAnimate` adapter."""
+
+
+class AllegroPipeline(_StepPipeline):
+  """Pipeline stub routed to the `Allegro` adapter."""
+
+
+class OmniGenPipeline(_StepPipeline):
+  """Pipeline stub routed to the `OmniGen` adapter."""
+
+
+def _wave1_transformer(cls_name: str):
+  """Import a Wave 1 diffusers transformer lazily so released diffusers can skip.
+
+  :param cls_name: Transformer class name looked up on the `diffusers` module.
+  :returns: The transformer class, or the whole case skips when it is unavailable.
+  """
+
+  diffusers = pytest.importorskip("diffusers")
+  cls = getattr(diffusers, cls_name, None)
+  if cls is None:
+    pytest.skip(f"{cls_name} needs a diffusers build that provides it")
+  return cls
+
+
+def _build_sd3():
+  """Build a tiny SD3 transformer and its repeated passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("SD3Transformer2DModel")
+  torch.manual_seed(0)
+  transformer = cls(sample_size=8,
+                    patch_size=2,
+                    in_channels=4,
+                    num_layers=2,
+                    attention_head_dim=8,
+                    num_attention_heads=2,
+                    joint_attention_dim=8,
+                    caption_projection_dim=16,
+                    pooled_projection_dim=8,
+                    out_channels=4,
+                    pos_embed_max_size=8).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 8, 8, generator=generator),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    pooled_projections=torch.randn(1, 8, generator=generator),
+    timestep=torch.tensor([1.0]),
+    return_dict=False,
+  )
+  return StableDiffusion3Pipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_pixart():
+  """Build a tiny PixArt transformer and its repeated passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("PixArtTransformer2DModel")
+  torch.manual_seed(0)
+  transformer = cls(num_attention_heads=2,
+                    attention_head_dim=8,
+                    in_channels=4,
+                    out_channels=4,
+                    num_layers=2,
+                    cross_attention_dim=8,
+                    sample_size=8,
+                    patch_size=2,
+                    num_embeds_ada_norm=8,
+                    norm_type="ada_norm_single").eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 8, 8, generator=generator),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    encoder_attention_mask=torch.ones(1, 3),
+    timestep=torch.tensor([1.0]),
+    return_dict=False,
+  )
+  return PixArtAlphaPipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_sana():
+  """Build a tiny Sana transformer and its repeated passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("SanaTransformer2DModel")
+  torch.manual_seed(0)
+  transformer = cls(in_channels=4,
+                    out_channels=4,
+                    num_attention_heads=2,
+                    attention_head_dim=8,
+                    num_layers=2,
+                    num_cross_attention_heads=2,
+                    cross_attention_head_dim=8,
+                    cross_attention_dim=16,
+                    caption_channels=8,
+                    sample_size=8,
+                    patch_size=2).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 8, 8, generator=generator),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    timestep=torch.tensor([1.0]),
+    return_dict=False,
+  )
+  return SanaPipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_lumina():
+  """Build a tiny Lumina2 transformer (refiner stacks included) and its passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("Lumina2Transformer2DModel")
+  torch.manual_seed(0)
+  transformer = cls(sample_size=8,
+                    patch_size=2,
+                    in_channels=4,
+                    out_channels=4,
+                    hidden_size=32,
+                    num_layers=2,
+                    num_refiner_layers=1,
+                    num_attention_heads=2,
+                    num_kv_heads=2,
+                    axes_dim_rope=[4, 4, 8],
+                    axes_lens=[8, 8, 8],
+                    cap_feat_dim=8).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 8, 8, generator=generator),
+    timestep=torch.tensor([1.0]),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    encoder_attention_mask=torch.ones(1, 3, dtype=torch.bool),
+    return_dict=False,
+  )
+  return Lumina2Pipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_cogvideox():
+  """Build a tiny CogVideoX transformer and its repeated passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("CogVideoXTransformer3DModel")
+  torch.manual_seed(0)
+  transformer = cls(num_attention_heads=2,
+                    attention_head_dim=8,
+                    in_channels=4,
+                    out_channels=4,
+                    num_layers=2,
+                    text_embed_dim=8,
+                    sample_width=8,
+                    sample_height=8,
+                    sample_frames=2,
+                    patch_size=2,
+                    patch_size_t=1,
+                    max_text_seq_length=3).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 2, 4, 8, 8, generator=generator),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    timestep=torch.tensor([1.0]),
+    return_dict=False,
+  )
+  return CogVideoXPipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_mochi():
+  """Build a tiny Mochi transformer and its repeated passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("MochiTransformer3DModel")
+  torch.manual_seed(0)
+  transformer = cls(patch_size=2,
+                    num_attention_heads=2,
+                    attention_head_dim=8,
+                    num_layers=2,
+                    pooled_projection_dim=8,
+                    in_channels=4,
+                    out_channels=4,
+                    text_embed_dim=8,
+                    time_embed_dim=8,
+                    max_sequence_length=3).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 1, 4, 4, generator=generator),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    encoder_attention_mask=torch.ones(1, 3),
+    timestep=torch.tensor([1.0]),
+    return_dict=False,
+  )
+  return MochiPipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_auraflow():
+  """Build a tiny AuraFlow transformer (joint + single stacks) and its passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("AuraFlowTransformer2DModel")
+  torch.manual_seed(0)
+  transformer = cls(sample_size=8,
+                    patch_size=2,
+                    in_channels=4,
+                    num_mmdit_layers=1,
+                    num_single_dit_layers=2,
+                    attention_head_dim=8,
+                    num_attention_heads=2,
+                    joint_attention_dim=8,
+                    caption_projection_dim=16,
+                    out_channels=4,
+                    pos_embed_max_size=8).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 8, 8, generator=generator),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    timestep=torch.tensor([1.0]),
+    return_dict=False,
+  )
+  return AuraFlowPipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_hunyuan_dit():
+  """Build a tiny HunyuanDiT transformer and its repeated passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("HunyuanDiT2DModel")
+  torch.manual_seed(0)
+  transformer = cls(num_attention_heads=2,
+                    attention_head_dim=4,
+                    in_channels=4,
+                    patch_size=2,
+                    sample_size=8,
+                    hidden_size=8,
+                    num_layers=2,
+                    learn_sigma=False,
+                    cross_attention_dim=8,
+                    cross_attention_dim_t5=8,
+                    pooled_projection_dim=8,
+                    text_len=3,
+                    text_len_t5=2,
+                    use_style_cond_and_image_meta_size=False).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 8, 8, generator=generator),
+    timestep=torch.tensor([1.0]),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    text_embedding_mask=torch.ones(1, 3, dtype=torch.bool),
+    encoder_hidden_states_t5=torch.randn(1, 2, 8, generator=generator),
+    text_embedding_mask_t5=torch.ones(1, 2, dtype=torch.bool),
+    return_dict=False,
+  )
+  return HunyuanDiTPipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_cogview3_plus():
+  """Build a tiny CogView3Plus transformer and its repeated passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("CogView3PlusTransformer2DModel")
+  torch.manual_seed(0)
+  transformer = cls(patch_size=2,
+                    in_channels=4,
+                    num_layers=2,
+                    attention_head_dim=8,
+                    num_attention_heads=2,
+                    out_channels=4,
+                    text_embed_dim=8,
+                    time_embed_dim=8,
+                    condition_dim=8,
+                    pos_embed_max_size=8,
+                    sample_size=8).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 8, 8, generator=generator),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    timestep=torch.tensor([1.0]),
+    original_size=torch.tensor([[8, 8]]),
+    target_size=torch.tensor([[8, 8]]),
+    crop_coords=torch.tensor([[0, 0]]),
+    return_dict=False,
+  )
+  return CogView3PlusPipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_cogview4():
+  """Build a tiny CogView4 transformer and its repeated passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("CogView4Transformer2DModel")
+  torch.manual_seed(0)
+  transformer = cls(patch_size=2,
+                    in_channels=4,
+                    num_layers=2,
+                    attention_head_dim=8,
+                    num_attention_heads=2,
+                    out_channels=4,
+                    text_embed_dim=8,
+                    time_embed_dim=8,
+                    condition_dim=8,
+                    pos_embed_max_size=8,
+                    sample_size=8,
+                    rope_axes_dim=[2, 2, 4]).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 8, 8, generator=generator),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    timestep=torch.tensor([1.0]),
+    original_size=torch.tensor([[8, 8]]),
+    target_size=torch.tensor([[8, 8]]),
+    crop_coords=torch.tensor([[0, 0]]),
+    return_dict=False,
+  )
+  return CogView4Pipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_easyanimate():
+  """Build a tiny EasyAnimate transformer and its repeated passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("EasyAnimateTransformer3DModel")
+  torch.manual_seed(0)
+  transformer = cls(num_attention_heads=2,
+                    attention_head_dim=16,
+                    in_channels=4,
+                    out_channels=4,
+                    patch_size=2,
+                    sample_width=8,
+                    sample_height=8,
+                    num_layers=2,
+                    mmdit_layers=1,
+                    text_embed_dim=8,
+                    text_embed_dim_t5=8).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 1, 8, 8, generator=generator),
+    timestep=torch.tensor([1.0]),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    encoder_hidden_states_t5=torch.randn(1, 2, 8, generator=generator),
+    return_dict=False,
+  )
+  return EasyAnimatePipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_allegro():
+  """Build a tiny Allegro transformer and its repeated passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("AllegroTransformer3DModel")
+  torch.manual_seed(0)
+  transformer = cls(patch_size=2,
+                    patch_size_t=1,
+                    num_attention_heads=2,
+                    attention_head_dim=8,
+                    in_channels=4,
+                    out_channels=4,
+                    num_layers=2,
+                    cross_attention_dim=16,
+                    sample_height=8,
+                    sample_width=8,
+                    sample_frames=1,
+                    caption_channels=8).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 1, 8, 8, generator=generator),
+    encoder_hidden_states=torch.randn(1, 3, 8, generator=generator),
+    timestep=torch.tensor([1.0]),
+    return_dict=False,
+  )
+  return AllegroPipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+def _build_omnigen():
+  """Build a tiny OmniGen transformer and its repeated passes.
+
+  :returns:`(pipeline, steps)` ready to run on CPU.
+  """
+
+  cls = _wave1_transformer("OmniGenTransformer2DModel")
+  torch.manual_seed(0)
+  transformer = cls(in_channels=4,
+                    patch_size=2,
+                    hidden_size=32,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                    intermediate_size=64,
+                    num_layers=2,
+                    vocab_size=32,
+                    pad_token_id=0,
+                    max_position_embeddings=64,
+                    original_max_position_embeddings=64,
+                    rope_scaling={
+                      "short_factor": [1.0] * 8,
+                      "long_factor": [1.0] * 8
+                    },
+                    pos_embed_max_size=8,
+                    time_step_dim=8).eval()
+  generator = torch.Generator(device="cpu").manual_seed(1)
+  step = dict(
+    hidden_states=torch.randn(1, 4, 8, 8, generator=generator),
+    timestep=torch.tensor([1.0]),
+    input_ids=None,
+    input_img_latents=[],
+    input_image_sizes={},
+    attention_mask=torch.ones(1, 17),
+    position_ids=torch.arange(17).unsqueeze(0),
+    return_dict=False,
+  )
+  return OmniGenPipeline(transformer), [copy.deepcopy(step) for _ in range(_PASSES)]
+
+
+_WAVE1_CASES = {
+  "SD3": ("StableDiffusion3", _build_sd3),
+  "PixArt": ("PixArt", _build_pixart),
+  "Sana": ("Sana", _build_sana),
+  "Lumina": ("Lumina", _build_lumina),
+  "CogVideoX": ("CogVideoX", _build_cogvideox),
+  "Mochi": ("Mochi", _build_mochi),
+  "AuraFlow": ("AuraFlow", _build_auraflow),
+  "HunyuanDiT": ("HunyuanDiT", _build_hunyuan_dit),
+  "CogView3Plus": ("CogView3Plus", _build_cogview3_plus),
+  "CogView4": ("CogView4", _build_cogview4),
+  "EasyAnimate": ("EasyAnimate", _build_easyanimate),
+  "Allegro": ("Allegro", _build_allegro),
+  "OmniGen": ("OmniGen", _build_omnigen),
+}
+
 _CASES = {
   "FLUX.1-dev": ("Flux", _build_flux1_dev),
   "FLUX.2-klein-base-9B": ("Flux", _build_flux2_klein_base_9b),
@@ -407,6 +905,7 @@ _CASES = {
   "flux-3-image-klein": ("Flux3", _build_flux3_image_klein),
   "Wan2.2-T2V-A14B-Diffusers": ("Wan", _build_wan22_t2v_a14b),
   "MiniMax-H3-Image": ("MiniMaxH3Image", _build_minimax_h3_image),
+  **_WAVE1_CASES,
 }
 
 
@@ -518,17 +1017,28 @@ def test_cache_v2_hot_model_cpu_simulation(model, monkeypatch):
       compute, dispatch = item["compute_blocks"], item["dispatch_blocks"]
       assert compute < dispatch, f"{model} recomputed every block: {item}"
 
+    if model != "Qwen-Image-2.1":
+      assert all(item["forced_compute_passes"] == 0 for item in stats)
     if model == "FLUX.1-dev":
       assert adapter.v2_contract.normalized_surface.surface_id == "flux.v2"
+    elif model == "HunyuanDiT":
+      assert adapter.v2_contract.normalized_surface.surface_id == "hunyuan_dit.v2"
     elif model == "Qwen-Image-2.1":
       assert sum(item["forced_compute_passes"] for item in stats) == 2
     elif model == "Wan2.2-T2V-A14B-Diffusers":
       assert len(stats) == 2
       assert len(transformers) == 2
-    else:
-      assert all(item["forced_compute_passes"] == 0 for item in stats)
   finally:
     cache_dit.disable_cache(adapter)
+
+
+_AUTO_PROBE_KWARGS = {
+  # Keep this T2I-shaped smoke test on the main flow, matching the handwritten adapter's
+  # deliberate exclusion of the image-conditioning stack.
+  "flux-3-image-klein": {
+    "exclude_blocks_names": ["mode_blocks.image_cond"]
+  },
+}
 
 
 @pytest.mark.parametrize("model", list(_CASES))
@@ -554,8 +1064,23 @@ def test_cache_v2_hot_model_auto_cpu_simulation(model, monkeypatch):
   applied = _spy_patch_functor(monkeypatch)
   config = _config()
   config.mode = None  # auto=True must default to v2 without an explicit mode.
-  returned = cache_dit.enable_cache(pipe, cache_config=config, auto=True, probe_fake=False)
+  returned = cache_dit.enable_cache(pipe,
+                                    cache_config=config,
+                                    auto=True,
+                                    probe_fake=False,
+                                    **_AUTO_PROBE_KWARGS.get(model, {}))
   assert returned is pipe
+  if model == "HunyuanDiT":
+    # The stock loop appends `skips` per layer and reads them after the loop, so the v2 loop-body
+    # accumulation guard refuses the auto probe by design; the registered adapter (which carries
+    # the explicit `hunyuan_dit.v2` contract) is the supported path for this family.
+    try:
+      with pytest.raises(ValueError, match="accumulates per-layer state"):
+        with torch.no_grad():
+          pipe(steps)
+    finally:
+      cache_dit.disable_cache(pipe)
+    return
   try:
     with torch.no_grad():
       actual = pipe(steps)
@@ -577,11 +1102,24 @@ def test_cache_v2_hot_model_auto_cpu_simulation(model, monkeypatch):
       for coordinator in transformer._cache_dit_v2_installer.coordinators
     ]
     assert stats, f"{model} auto v2 installed no v2 coordinators"
-    for item in stats:
-      assert item["cached_steps"] > 0, f"{model} auto v2 never hit the cache: {item}"
-      assert item["compute_blocks"] < item["dispatch_blocks"], (
-        f"{model} auto v2 recomputed every block: {item}")
+    stack_sizes = [len(stack) for stack in BlockAdapter.flatten(adapter.blocks)]
+    assert len(stack_sizes) == len(stats)
+    for size, item in zip(stack_sizes, stats):
+      # Cross-check stack/coordinator pairing instead of relying on their relative order alone.
+      assert item["decisions"] > 0, f"{model}: no v2 decisions"
+      assert item["dispatch_blocks"] == size * item["decisions"], f"{model}: {item}"
+      if size == 1:
+        # A one-block stack never saves compute: Fn >= 1 always recomputes its only block,
+        # even though hit decisions still increment cached_steps.
+        assert item["cached_steps"] > 0, f"{model} auto v2 never hit a one-block stack: {item}"
+        assert item["compute_blocks"] == item["dispatch_blocks"], f"{model}: {item}"
+      else:
+        assert item["cached_steps"] > 0, f"{model} auto v2 never hit the cache: {item}"
+        assert item["compute_blocks"] < item["dispatch_blocks"], (
+          f"{model} auto v2 recomputed every block: {item}")
 
+    if model != "Qwen-Image-2.1":
+      assert all(item["forced_compute_passes"] == 0 for item in stats)
     if model == "FLUX.1-dev":
       assert transformers[0]._cache_dit_normalization.surface_id == "flux.v2"
     elif model == "Qwen-Image-2.1":
@@ -589,7 +1127,67 @@ def test_cache_v2_hot_model_auto_cpu_simulation(model, monkeypatch):
     elif model == "Wan2.2-T2V-A14B-Diffusers":
       assert len(stats) == 2
       assert len(transformers) == 2
-    else:
-      assert all(item["forced_compute_passes"] == 0 for item in stats)
   finally:
     cache_dit.disable_cache(pipe)
+
+
+def _assert_bit_exact(actual, expected, label: str):
+  """Compare nested outputs for bitwise equality with a stock reference.
+
+  :param actual: Cached output.
+  :param expected: Stock reference output.
+  :param label: Prefix for failure messages.
+  """
+
+  if isinstance(expected, torch.Tensor):
+    assert torch.equal(actual, expected), f"{label}: output is not bit exact"
+    return
+  if isinstance(expected, dict):
+    assert set(actual) == set(expected), f"{label}: output keys differ"
+    for key in expected:
+      _assert_bit_exact(actual[key], expected[key], f"{label}.{key}")
+    return
+  if isinstance(expected, (list, tuple)):
+    assert isinstance(actual, (list, tuple)), f"{label}: output container type differs"
+    assert len(actual) == len(expected), f"{label}: output arity differs"
+    for index, (got, want) in enumerate(zip(actual, expected)):
+      _assert_bit_exact(got, want, f"{label}[{index}]")
+    return
+  assert actual == expected, f"{label}: non-tensor output differs"
+
+
+@pytest.mark.parametrize("model", list(_WAVE1_CASES))
+def test_cache_v2_wave1_zero_cached_steps_is_bit_exact(model):
+  """`max_cached_steps=0` must reproduce the stock forward bit for bit (Wave 1).
+
+  Registered-adapter path only: auto would discover extra stacks (AuraFlow's joint stack,
+  Lumina2's refiner stacks) whose sizes differ from the handwritten selection.
+
+  :param model: Wave 1 model key from `_WAVE1_CASES`.
+  """
+
+  _, build = _WAVE1_CASES[model]
+  stock_pipe, stock_steps = build()
+  with torch.no_grad():
+    expected = stock_pipe(stock_steps)
+
+  pipe, steps = build()
+  adapter = BlockAdapterRegister.get_adapter(pipe)
+  assert adapter is not None, f"{model} has no registered adapter"
+  config = _config()
+  config.max_cached_steps = 0
+  cache_dit.enable_cache(adapter, cache_config=config)
+  try:
+    with torch.no_grad():
+      actual = pipe(steps)
+    _assert_bit_exact(actual, expected, model)
+    for transformer in _pipeline_transformers(pipe):
+      assert transformer._cache_dit_v2_installed is True
+      assert transformer._cache_dit_v2_installer.coordinators, f"{model}: no v2 coordinators"
+      for coordinator in transformer._cache_dit_v2_installer.coordinators:
+        stats = coordinator.stats()
+        assert stats["dispatch_blocks"] > 0, f"{model}: no dispatch at all (0 == 0 guard)"
+        assert stats["compute_blocks"] == stats["dispatch_blocks"], f"{model}: {stats}"
+        assert stats["cached_steps"] == 0, f"{model}: {stats}"
+  finally:
+    cache_dit.disable_cache(adapter)

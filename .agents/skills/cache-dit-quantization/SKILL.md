@@ -28,7 +28,7 @@ user-invocable: true
 | `src/cache_dit/quantization/torchao/` | TorchAO online 路径：`quantize_ao.py`（quant_type → AO config、过滤与 fallback）、`scaled_mm.py` |
 | `src/cache_dit/quantization/mindiesd.py` | Ascend 动态 INT8 的运行时检查、BF16 层筛选和 `fallback_layers` 映射 |
 | `src/cache_dit/quantization/fp8/` | cache-dit 自有 online FP8：`quantize.py`（regional/exclude/precision plan/observer）、`linear.py`（`CacheDitFP8Linear`、权重离线量化） |
-| `src/cache_dit/quantization/svdquant/` | SVDQuant：`ptq.py`（校准 + 序列化 + load）、`quantizer.py`（DQ/PTQ 量化数学）、`linear.py`/`fused.py`（运行模块）、`packing.py`/`lowrank.py`/`passes.py`/`dtensor.py` |
+| `src/cache_dit/quantization/svdquant/` | SVDQuant：`ptq.py`（校准 + 序列化 + load）、`quantizer.py`（DQ/PTQ 量化数学）、`linear.py`/`fused.py`（运行模块）、`fused_w8a8.py`（SVDQ-FP8/W8A8 fused_mlp 运行时与 block 级融合）、`packing.py`/`lowrank.py`/`passes.py`/`dtensor.py` |
 | `src/cache_dit/quantization/observers.py` | 逐层精度观察器（默认关闭） |
 | `src/cache_dit/quantization/serialization.py` | TorchAO/native/SVDQ 的 component/pipeline manifest、权重与 tensor state 序列化/恢复 |
 | `src/cache_dit/quantization/converter.py` | 独立完整 pipeline 转换 CLI（`cache-dit-convert`，TorchAO FP8/NVFP4、native FP8/NVFP4、SVDQ `_dq`） |
@@ -43,7 +43,8 @@ user-invocable: true
 - **TorchAO online quantization**（`quant_type` 直接是 torchao 类型）：`float8_per_row`（推荐）、`float8_per_tensor`、`float8_per_block`、`float8_weight_only`、`int8_per_row`、`int8_per_tensor`、`int8_weight_only`、`int4_weight_only`、`nvfp4`、`nvfp4_weight_only`。
 - **MindIE-SD online INT8**（`quant_type="w8a8_npu"`，默认选择 MindIE-SD）：Ascend 单卡原生 `generate`、Ray `generate` 与 `serve`。适用范围和示例见 `QUANTIZATION.md` 的 “MindIE-SD dynamic INT8 on Ascend”。
 - **cache-dit native FP8 / NVFP4**（`backend="cache_dit"` + 三种 `float8_*` 或 `nvfp4`）：自有量化与 CuTe GEMM；`per_row` = 激活 per-token + 权重 per-output-channel，`per_block` = 激活 `(1,128)` + 权重 `(128,128)` 且逐 K block 重标定。无 torchao runtime 依赖；默认普通 `tp=N` 保留 PyTorch DTensor TP，online native FP8 同时支持 legacy DTensor（`quantization/fp8/dtensor.py`）与显式 native zero-DTensor TP（`tp_overlap=true` / `tp_sequence_parallel=true`，纯本地 `TensorParallelLinear` + `quantization/shard.py`），已序列化的 native checkpoint 支持本地分片重量化；NVFP4（`backend="cache_dit"`）拒绝 DTensor 权重，TP 下需显式 native opt-in；TorchAO 默认后端继续支持 DTensor TP（依赖 `per_tensor_fallback` 回退）。在线 TP/2D SP 的 `fp8_fused_mlp=True`（及 `QuantizeObserver`）只支持显式 native zero-DTensor TP，默认 DTensor TP 会拒绝；SM120 TP2/TP4 可通过 `tp_overlap=true` 开启 GEMM + PCIe AR/RS/AG 重叠。`per_tensor_fallback` 仅对 legacy DTensor / TorchAO TP 路径有效。
-- **SVDQuant W4A4 / W8A8 / W4A8 / W1A4 / W2A4 / W3A4**（`svdq_{int4,nvfp4,fp8,w4a8,w1a4,w2a4,w3a4}_r{rank}[_dq]`，A8 格式 rank 为 32/64/128，W1/W2A4 为 0/32/64/128/256/512）：有 `_dq` 后缀是 DQ（无校准），无后缀是 PTQ（需要校准）。七者共用 `{quant_type}.safetensors + quant_config.json` 与 `cache_dit.load`；manifest 的 `precision` 决定运行时模块与解包路径，不能混用。W4A8 是 E4M3 激活 + packed E2M1 残差权重；W1/2/3A4 是 E2M1 激活 + 1/2/3-bit packed 残差权重，持久 checkpoint 保持低位宽，forward 用单层瞬时 E2M1 workspace 与 producer 双流并行，再走 W4A4。W1/W2 默认 `packed_a4_stages=3`，在 per-16 FP8 scale 之外增加 2-bit E2M1 exponent（`wmicroscales`）；`packed_a4_inner_group` 默认 4，可显式设 2 让每 2 个 K 元素共享 exponent（W1/W2 三阶段限定，micro 行宽翻倍）。显式 stages=2 回到标准 NVFP4，W3 固定 stages=2/inner_group=4。FLUX 实测 W2 r32+g2 可正常出图（约 5.15GiB/6.78s），但 W1 r32/r64+g2 仍无效。FLUX 实测 rank512 的 LoRA 占 23.2%，W2r512s3 总权重约 9.27GiB 高于 W4A4r32 6.53GiB，只承诺质量救援，不作为省显存配置。唯一公共模块级量化入口是 `wNaN.py::quantize_svdq_wNaN`，加载入口为 `load_svdq`；A4/A8 共用的 PTQ/DQ/checkpoint 家族实现是 `wNaN.py::_quantize_svdq_wNaN`。单层量化器均为私有语义函数：`wNa4.py` 提供 `_quantize_svdq_w1a4/_w2a4/_w3a4/_wNa4`，`wNa8.py` 提供 `_quantize_svdq_w8a8/_w4a8`；A4/A8 注册表统一返回 `(module, config) -> module` 处理器，INT4/NVFP4 由 `wNa4.py::_quantize_svdq_w4a4` 在同一函数内按 config 选择 DQ/PTQ，通用入口不再特判调用约定，也不包含格式量化逻辑；`partial` 仅存在于各格式注册表，用于把私有单层量化器绑定成模块处理器。`wNa4.py` 含 W4A4/W1A4/W2A4/W3A4，`wNa8.py` 含 W8A8/W4A8，`linear.py` 仅为所有 SVDQ Linear 的公共 facade；W8A8 明确拒绝 INT8 源权重。
+- **cache-dit native FP6**（`backend="cache_dit"` + `fp6_weight_only` / `fp6_w6a6`，别名 `mxfp6_*` / `w6a6`）：OCP MXFP6 E2M3 packed 代码 + 每 32 K 一个 UE8M0 micro-scale，canonical CUTLASS 128x128 scale atom。`fp6_weight_only` 权重离线打包、激活保持 BF16，由原生 dequant kernel 展开后 `F.linear`；`fp6_w6a6` 动态量化激活并走 SM120 CUTLASS block-scaled collective。两者均为 online-only `QuantizeConfig`（拒绝 `calibrate_fn`/`serialize_to`/`precision_plan`），checkpoint 通过 `save_quantized_component`/`load_quantized_component` 与 `cache-dit-convert --torch-dtype bfloat16` 往返；仅 BF16 源权重、不支持 DTensor/TP 与 fused MLP。
+- **SVDQuant W4A4 / W8A8 / W4A8 / W1A4 / W2A4 / W3A4**（`svdq_{int4,nvfp4,fp8,w4a8,w1a4,w2a4,w3a4}_r{rank}[_dq]`，A8 格式 rank 为 32/64/128，W1/W2A4 为 0/32/64/128/256/512）：有 `_dq` 后缀是 DQ（无校准），无后缀是 PTQ（需要校准）。七者共用 `{quant_type}.safetensors + quant_config.json` 与 `cache_dit.load`；manifest 的 `precision` 决定运行时模块与解包路径，不能混用。W4A8 是 E4M3 激活 + packed E2M1 残差权重；W1/2/3A4 是 E2M1 激活 + 1/2/3-bit packed 残差权重，持久 checkpoint 保持低位宽，forward 用单层瞬时 E2M1 workspace 与 producer 双流并行，再走 W4A4。W1/W2 默认 `packed_a4_stages=3`，在 per-16 FP8 scale 之外增加 2-bit E2M1 exponent（`wmicroscales`）；`packed_a4_inner_group` 默认 4，可显式设 2 让每 2 个 K 元素共享 exponent（W1/W2 三阶段限定，micro 行宽翻倍）。显式 stages=2 回到标准 NVFP4，W3 固定 stages=2/inner_group=4。FLUX 实测 W2 r32+g2 可正常出图（约 5.15GiB/6.78s），但 W1 r32/r64+g2 仍无效。FLUX 实测 rank512 的 LoRA 占 23.2%，W2r512s3 总权重约 9.27GiB 高于 W4A4r32 6.53GiB，只承诺质量救援，不作为省显存配置。唯一公共模块级量化入口是 `wNaN.py::quantize_svdq_wNaN`，加载入口为 `load_svdq`；A4/A8 共用的 PTQ/DQ/checkpoint 家族实现是 `wNaN.py::_quantize_svdq_wNaN`。单层量化器均为私有语义函数：`wNa4.py` 提供 `_quantize_svdq_w1a4/_w2a4/_w3a4/_wNa4`，`wNa8.py` 提供 `_quantize_svdq_w8a8/_w4a8`；A4/A8 注册表统一返回 `(module, config) -> module` 处理器，INT4/NVFP4 由 `wNa4.py::_quantize_svdq_w4a4` 在同一函数内按 config 选择 DQ/PTQ，通用入口不再特判调用约定，也不包含格式量化逻辑；`partial` 仅存在于各格式注册表，用于把私有单层量化器绑定成模块处理器。`wNa4.py` 含 W4A4/W1A4/W2A4/W3A4，`wNa8.py` 含 W8A8/W4A8，`linear.py` 仅为所有 SVDQ Linear 的公共 facade；W8A8 明确拒绝 INT8 源权重。SVDQ-FP8 现支持 `svdq_kwargs["fused_mlp"]=True`（PR #1559，仅 `svdq_fp8_r{32|64|128}_dq`）：W8A8 GEMM epilogue/producer 融合 + FLUX/Qwen block 级融合；full-chain 需 `smooth_strategy="identity"`，`weight`/PTQ `activation` 仅 epilogue 级；不支持 TP-sharded 层；与 W4A4/NVFP4 `fused_mlp` 的差异见 §5.5。
 
 门槛与依赖（细节与最新版本要求见 `QUANTIZATION.md` 的 Overview）：
 
@@ -58,6 +59,7 @@ user-invocable: true
 | svdq_nvfp4_* | >=sm120 | cache-dit CUDA 扩展；支持 default DTensor TP 本地分片与 native TP |
 | svdq_fp8_* | >=sm120 | cache-dit CUDA 扩展；仅 BF16 源权重，支持在线 default DTensor TP 本地分片（`SVDQW8A8ShardLinear`）与 native `TensorParallelLinear`；TP 下拒绝 checkpoint `serialize_to`/load |
 | svdq_w4a8_* / svdq_w6a6_* / svdq_w1a4_* / svdq_w2a4_* / svdq_w3a4_* | >=sm120 | cache-dit CUDA 扩展；仅 BF16 源权重，不支持 TP/DTensor |
+| fp6_weight_only / fp6_w6a6（含 `mxfp6_*`、`w6a6` 别名） | sm120（12.0，精确 C++ gate） | cache-dit CUDA 扩展；仅 BF16 源权重，不支持 DTensor/TP 与 fused MLP；支持 component checkpoint 往返 |
 
 分布式（CP/TP）场景优先 float8，避免 int4/nvfp4 的运行时不兼容；TorchAO 路径下需避开 **`float8_per_block`**（DTensor + bias 层会被跳过；`per_tensor_fallback` 只覆盖 `float8_per_row` 或显式 `precision_plan`），若需在 TP 下使用 `float8_per_block` 请改用 `backend="cache_dit"` 的 native FP8 路径（default DTensor TP 走 `quantization/fp8/dtensor.py`，native zero-DTensor TP 走 `quantization/shard.py` 本地分片）。
 
@@ -112,7 +114,7 @@ CLI：`--quantize-config "k=v,k=v"`（`quant_type`（省略时默认 `float8_per
 | 产物 | 可 `serialize_to` 落盘并 `load` | 可直接运行，也可 `serialize_to` 落盘并 `load`（few-shot 延迟路径除外） |
 | 适用 | 想要更高精度、可复现交付 | 想零数据、直接开箱 |
 
-两者共享 runtime：`runtime_kernel` 只接受 `None/native/cute`；`None` 一律解析为 `native`（`svdquant/linear.py` 实际实现；`config.py` 里 "NVFP4 -> CuTe" 的注释是过期描述，别照抄），`cute` 是显式 opt-in 验证路径，且要求 `precision="nvfp4"` + `torch_dtype=bfloat16`。
+两者共享 runtime：`runtime_kernel` 只接受 `None/native/cute`；`None` 一律解析为 `native`（`svdquant/linear.py` 实际实现；`config.py` 里 "NVFP4 -> CuTe" 的注释是过期描述，别照抄），`cute` 是显式 opt-in 验证路径，且要求 `precision="nvfp4"` + `torch_dtype=bfloat16`。SVDQ-FP8 的 `fused_mlp=True` 不使用这两个 selector：`runtime_kernel`/`lora_layout` 必须保持默认（走 CuTe W8A8 runtime），显式设置会被 config 拒绝（见 §5.5）。
 
 ### 5.2 PTQ 流程要点
 
@@ -137,6 +139,22 @@ CLI：`--quantize-config "k=v,k=v"`（`quant_type`（省略时默认 `float8_per
 - 独立 `--save-dir`：先预检磁盘，再完整复制源目录；逐字节校验后只删除已量化组件的旧模型权重和分片索引。空间不足时复制前退出并提示原地命令。
 - 原地 `--save-dir MODEL_DIR`：不复制、不删除、不改写源文件，只新增 `cache_dit_quant/` 与根 `quant_manifest.json`；原浮点权重保留，总磁盘占用增加。
 - 两种模式都把量化 config、manifest 和权重写到 `cache_dit_quant/<component>/`。`source_model` 只用于模型选择与溯源；搬迁后不读取原源目录或 Hub 权重。
+
+### 5.5 SVDQ fused_mlp：W8A8（FP8）vs W4A4（INT4/NVFP4）
+
+使用方式：`QuantizeConfig(quant_type="svdq_fp8_r128_dq", svdq_kwargs={"fused_mlp": True, "smooth_strategy": "identity"})`，或 CLI `--quantize-config quant_type=svdq_fp8_r128_dq --svdq-config fused_mlp=true`；`cache_dit.load(float_model, config)` 在 `fused_mlp=True` 时自动重放 pass（load 时在 eval 下应用再恢复 training 标志）。`fused_mlp` 只对 `precision="fp8"` 放开，`w4a8`/`fp6`/`w6a6`/`w1a4~w3a4` 仍拒绝。
+
+| 维度 | SVDQ-FP8（W8A8） | SVDQ-W4A4（INT4/NVFP4） |
+|---|---|---|
+| 格式 / runtime | 仅 `svdq_fp8_r32/r64/r128_dq`；CuTe W8A8 runtime；拒绝 `runtime_kernel`/`lora_layout` 非默认、`layerwise_offload`；TP-sharded 层跳过 | `svdq_int4_*`/`svdq_nvfp4_*`；`runtime_kernel=native/cute`、`lora_layout=native/row_major` 可选；FlashInfer runtime 拒绝 `fused_mlp` |
+| 结构 pass | **3 个**：`fused_gelu_mlp`（tanh GELU）、`fused_gelu_proj`（tanh GELU，single-stream concat）、`fused_swiglu_mlp`（仅独立 gate `proj/gate_layer/out` + SiLU） | **4 个**：上述 3 个 + `fused_geglu_mlp`；`fused_swiglu_mlp` 还覆盖 half-split、FLUX2/3 gate-first packed、更多投影别名，`gate_act` 支持 silu/gelu_tanh/exact gelu |
+| 模型专属 block 级融合 | ✅ FLUX 双流/单流与 Qwen-Image 2.1 block forward 重绑：复用 qk norm+RoPE、LN+modulation 核，把 attention 输出和 MLP 输出的 residual gate 折进 GEMM epilogue；Qwen 还有 QKV 共享 producer + merged QKV（eager） | ❌ 仅 MLP 级 forward 替换，无 block 级 attention/norm/residual 融合 |
+| GEMM epilogue 模式 | **7 种**：0 plain、1 GELU、2 SiLU、3 `BF16(acc)*side`、4 residual gate（`svdq_gemm_w8a8_residual`）、5 merged gate+up（`svdq_gemm_w8a8_gate_up`）、6 fused QKV（`svdq_gemm_w8a8_qkv`，eager；compile 禁用） | GELU dense/qout epilogue（`qout/oscales` 4-bit pack，`write_dense=False`）、低层 `fuse_silu` dense-only；无 residual gate / merged gate+up / QKV |
+| Producer 融合 | **3 类**：plain + `partial_amax`（消费上一层局部 amax，跳过独立 amax kernel）、concat（`svdq_quantize_w8a8_concat`）、D-only（`svdq_lora_down_w8a8`） | **1 类**：`fuse_glu`（gate 在 down producer 内，`gate_act` + `gate_first`） |
+| 全链约束 | `smooth_strategy="identity"` 才有 merged gate+up / partial_amax / concat / QKV 共享；`weight` 与 PTQ `activation` 仅 epilogue 级融合；训练态/active dropout/非 BF16/非 CUDA 回退原 forward | 行主序 D 链要求 identity per-rank scales；native/CuTe 与 native/row_major 均支持 |
+| 显存 / 数值要点 | merged gate+up 为非持久 buffer，复制 gate+up 权重（Qwen-Image 2.1 32 层约 3.0 GiB，实测 compile 峰值 +3.25 GiB，预算 ≤4 GiB）；Qwen 复用算子遵守 `CACHE_DIT_FUSED_OPS`；FLUX norm 核只在 `torch.compiler.is_compiling()` 下启用；Qwen gated residual 保留 eager 表达式（compile 由 inductor 融合），避免现有 kernel 的 FMA 单舍入 1 ulp 差异 | 无 merged 权重复制；e2e 图像 PSNR 受 SVDQ 原子顺序噪声影响，不能作为等价性判据 |
+
+实现落点：`svdquant/fused_w8a8.py`（block/MLP 融合与运行时）、`passes.py`（block/MLP pass 绑定）、`kernels/svdquant.py`（新 W8A8 op wrapper）、`csrc/kernels/svdq/cute/fp8/`（epilogue/producer）。验收测试见 `tests/kernels/test_svdquant_fp8_fused.py`、`test_svdquant_fp8_fused_chain.py`、`tests/quantization/test_svdquant_fp8_fused_passes.py`。
 
 ## 6. 逐层精度观察器（默认关闭）
 
@@ -202,6 +220,8 @@ MindIE-SD W8A8 通过 Python API 启用观察器，按量化资格和层名正�
 | `test_svdquant_ptq.py` | PTQ 公共 API、序列化与 load 往返、元数据失败 |
 | `test_svdquant_dq.py` | DQ 公共 API、CLI 映射、smooth 策略、layerwise offload 相关 |
 | `test_svdquant_fp8_serialization.py` | FP8 DQ/PTQ checkpoint 往返、三种 load 入参、CPU 格式路径、坏 manifest、compile |
+| `test_svdquant_fp8_fused.py` / `test_svdquant_fp8_fused_chain.py` | W8A8 epilogue/producer/merged gate+up/QKV 数值对拍与 FLUX/Qwen block 级融合链（含 compile） |
+| `test_svdquant_fp8_fused_passes.py` | W8A8 结构 pass 命中/跳过、merged buffer 生命周期、`install_fused_modules` 与 `remove_quantization_stats` 交互 |
 | `test_svdquant_w4a8.py` / `test_svdquant_w4a8_serialization.py` | packed E2M1 位型、混合 GEMM、producer、compile 与 W4A8 checkpoint 往返 |
 | `test_svdquant_wNa4.py` | W1/W2/W3 pack/unpack 与 packed GEMM 对展开 W4A4 的逐位 oracle |
 | `test_svdquant_quantizer.py` / `test_svdquant_padding.py` | 量化数学、padding 行为 |
@@ -238,7 +258,7 @@ MindIE-SD W8A8 通过 Python API 启用观察器，按量化资格和层名正�
 - `docs/user_guide/QUANTIZATION.md`（用户视角的唯一权威）
 - `src/cache_dit/quantization/config.py`、`backend.py`、`dispatch.py`
 - `src/cache_dit/quantization/torchao/quantize_ao.py`
-- `src/cache_dit/quantization/svdquant/{ptq.py,quantizer.py,linear.py,fused.py}`
+- `src/cache_dit/quantization/svdquant/{ptq.py,quantizer.py,linear.py,fused.py,fused_w8a8.py,passes.py}`
 - `src/cache_dit/quantization/observers.py`
 - `src/cache_dit/quantization/converter.py`
 - `tests/quantization/`

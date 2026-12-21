@@ -8,6 +8,7 @@ import cache_dit.kernels.attn as attn_ops
 import cache_dit.kernels.ulysses as ulysses_ops
 import cache_dit.kernels.cuda_ext as cuda_ext
 import cache_dit.kernels.fp4 as fp4_ops
+import cache_dit.kernels.fp6 as fp6_ops
 import cache_dit.kernels.fp8 as fp8_ops
 import cache_dit.kernels.gc_tp as gc_tp_ops
 import cache_dit.kernels.models as models_ops
@@ -21,10 +22,15 @@ import cache_dit.kernels.svdquant as svdq_ops
     ("fp4_quantize", fp4_ops),
     ("fp4_quantize_swiglu", fp4_ops),
     ("fp4_gemm", fp4_ops),
+    ("fp4_gemm_weight_only", fp4_ops),
+    ("fp6_quantize", fp6_ops),
+    ("fp6_dequantize", fp6_ops),
+    ("fp6_gemm", fp6_ops),
     ("fp8_quantize", fp8_ops),
     ("fp8_quantize_gemm", fp8_ops),
     ("fp8_quantize_swiglu", fp8_ops),
     ("fp8_gemm", fp8_ops),
+    ("fp8_gemm_weight_only", fp8_ops),
     ("gc_tp_plans", gc_tp_ops),
     ("gc_tp_bf16_allgather_gemm", gc_tp_ops),
     ("gc_tp_bf16_gemm_allreduce", gc_tp_ops),
@@ -62,6 +68,12 @@ import cache_dit.kernels.svdquant as svdq_ops
     ("svdq_gemm_w4a4", svdq_ops),
     ("svdq_quantize_w8a8", svdq_ops),
     ("svdq_gemm_w8a8", svdq_ops),
+    ("svdq_gemm_w8a8_act", svdq_ops),
+    ("svdq_gemm_w8a8_residual", svdq_ops),
+    ("svdq_gemm_w8a8_gate_up", svdq_ops),
+    ("svdq_gemm_w8a8_qkv", svdq_ops),
+    ("svdq_quantize_w8a8_concat", svdq_ops),
+    ("svdq_lora_down_w8a8", svdq_ops),
     ("svdq_quantize_w4a8", svdq_ops),
     ("svdq_gemm_w4a8", svdq_ops),
   ],
@@ -85,7 +97,8 @@ def test_public_api_matches_all() -> None:
 
 
 @pytest.mark.parametrize(
-  "module", [kernels, attn_ops, fp4_ops, fp8_ops, gc_tp_ops, ulysses_ops, models_ops, svdq_ops])
+  "module",
+  [kernels, attn_ops, fp4_ops, fp6_ops, fp8_ops, gc_tp_ops, ulysses_ops, models_ops, svdq_ops])
 @pytest.mark.parametrize(
   "symbol",
   [
@@ -119,6 +132,8 @@ def test_svdq_has_single_public_gemm() -> None:
 def test_svdq_pybind_exports_are_module_prefixed() -> None:
   ops = cuda_ext._get_required_ops_module()
   for name in ("svdq_gemm_w4a4", "svdq_quantize_w4a4", "svdq_gemm_w8a8", "svdq_quantize_w8a8",
+               "svdq_gemm_w8a8_act", "svdq_gemm_w8a8_residual", "svdq_gemm_w8a8_gate_up",
+               "svdq_gemm_w8a8_qkv", "svdq_quantize_w8a8_concat", "svdq_lora_down_w8a8",
                "svdq_gemm_w4a8", "svdq_quantize_w4a8"):
     assert hasattr(ops, name)
   for name in ("gemm_w4a4", "quantize_w4a4", "gemm_w8a8", "quantize_w8a8", "gemm_w4a8",

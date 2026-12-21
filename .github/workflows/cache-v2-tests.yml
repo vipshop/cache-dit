@@ -1,6 +1,7 @@
 # CPU-only coverage for the cache v2 test suites (test_cache_v2, test_cache_v2_basic_functors,
-# test_cache_v2_kv_functors, test_cache_v2_state_functors, test_cache_v2_stream_functors and
-# test_cache_v2_auto_guards) and the AutoBlockAdapter probe/cache wiring suite. Keep this file
+# test_cache_v2_kv_functors, test_cache_v2_state_functors, test_cache_v2_stream_functors,
+# test_cache_v2_auto_guards, test_cache_v2_normalized_passes and test_seacache_v2) and the
+# AutoBlockAdapter probe/cache wiring suite. Keep this file
 # cache-v2 specific instead of expanding cpu-tests.yml; new cache-v2 files belong here too (keep
 # the list above in sync with the steps below).
 # pytest >= 9.1 is required: caplog only captures loggers with propagate=False from 9.1.0 on
@@ -117,3 +118,15 @@ jobs:
         run: |
           cd tests
           pytest api/test_cache_v2_auto_guards.py -v -s
+
+      - name: Run Cache V2 Normalized Passes CPU Tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        run: |
+          cd tests
+          pytest api/test_cache_v2_normalized_passes.py -v -s
+
+      - name: Run SeaCache V2 CPU Tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        run: |
+          cd tests
+          pytest api/test_seacache_v2.py -v -s

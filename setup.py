@@ -312,6 +312,7 @@ def _required_svdquant_sources() -> list[str]:
     "csrc/kernels/svdq/cute/fp4/quantize/quantize_r128.cu",
     # CuTe W8A8 (SVDQ-FP8) GEMM with the fused BF16 LoRA-up epilogue.
     "csrc/kernels/svdq/cute/fp8/gemm/gemm_w8a8.cu",
+    "csrc/kernels/svdq/cute/fp8/gemm/gemm_w8a8_epilogue.cu",
     "csrc/kernels/svdq/cute/fp8/quantize/quantize_w8a8.cu",
     "csrc/kernels/svdq/cute/fp8/quantize/quantize_w8a8_r32.cu",
     "csrc/kernels/svdq/cute/fp8/quantize/quantize_w8a8_r64.cu",
@@ -335,6 +336,7 @@ def _required_fp8_sources() -> list[str]:
     "csrc/kernels/fp8/gemm/per_row.cu",
     "csrc/kernels/fp8/gemm/per_tensor.cu",
     "csrc/kernels/fp8/gemm/per_block.cu",
+    "csrc/kernels/fp8/gemm/weight_only.cu",
   ]
 
 
@@ -354,6 +356,16 @@ def _required_fp4_sources() -> list[str]:
     "csrc/kernels/fp4/fp4.cpp",
     "csrc/kernels/fp4/quantize.cu",
     "csrc/kernels/fp4/gemm.cu",
+    "csrc/kernels/fp4/gemm_weight_only.cu",
+  ]
+
+
+def _required_fp6_sources() -> list[str]:
+  return [
+    "csrc/kernels/fp6/fp6.cpp",
+    "csrc/kernels/fp6/quantize.cu",
+    "csrc/kernels/fp6/dequant.cu",
+    "csrc/kernels/fp6/gemm.cu",
   ]
 
 
@@ -437,6 +449,7 @@ def _required_cuda_sources(*, include_fp8_overlap: bool = True) -> list[str]:
     *_required_fp8_sources(),
     *(_required_overlap_sources() if include_fp8_overlap else []),
     *_required_fp4_sources(),
+    *_required_fp6_sources(),
     *_required_ulysses_sources(),
     *_required_attn_sources(),
     *_required_models_sources(),
@@ -645,6 +658,7 @@ def _get_cuda_extension():
     "-DBUILD_CACHE_DIT_SVDQUANT=1",
     "-DBUILD_CACHE_DIT_FP8=1",
     "-DBUILD_CACHE_DIT_FP4=1",
+    "-DBUILD_CACHE_DIT_FP6=1",
     "-DBUILD_CACHE_DIT_ULYSSES=1",
     "-DBUILD_CACHE_DIT_ATTN=1",
     "-DBUILD_CACHE_DIT_MODELS=1",
@@ -657,6 +671,7 @@ def _get_cuda_extension():
     "/DBUILD_CACHE_DIT_SVDQUANT=1",
     "/DBUILD_CACHE_DIT_FP8=1",
     "/DBUILD_CACHE_DIT_FP4=1",
+    "/DBUILD_CACHE_DIT_FP6=1",
     "/DBUILD_CACHE_DIT_ULYSSES=1",
     "/DBUILD_CACHE_DIT_ATTN=1",
     "/DBUILD_CACHE_DIT_MODELS=1",
@@ -670,6 +685,7 @@ def _get_cuda_extension():
     "-DBUILD_CACHE_DIT_SVDQUANT=1",
     "-DBUILD_CACHE_DIT_FP8=1",
     "-DBUILD_CACHE_DIT_FP4=1",
+    "-DBUILD_CACHE_DIT_FP6=1",
     "-DBUILD_CACHE_DIT_ULYSSES=1",
     "-DBUILD_CACHE_DIT_ATTN=1",
     "-DBUILD_CACHE_DIT_MODELS=1",
@@ -710,6 +726,7 @@ def _get_cuda_extension():
     str(ROOT_DIR / "csrc" / "kernels" / "fp8"),
     str(ROOT_DIR / "csrc" / "kernels" / "gc_tp"),
     str(ROOT_DIR / "csrc" / "kernels" / "fp4"),
+    str(ROOT_DIR / "csrc" / "kernels" / "fp6"),
     str(ROOT_DIR / "csrc" / "kernels" / "ulysses"),
     str(ROOT_DIR / "csrc" / "kernels" / "attn"),
     str(ROOT_DIR / "csrc" / "kernels" / "models"),

@@ -147,8 +147,14 @@ def install_fused_modules(transformer: torch.nn.Module) -> None:
 
   for index, block in enumerate(transformer.transformer_blocks):
     block._idx = index
-    block.forward = fused_block_forward.__get__(block)
-    block.img_mlp.forward = fused_swiglu_forward.__get__(block.img_mlp)
+    # An SVDQ fused-MLP pass may already have installed a fused block forward; keep it so the
+    # block-level attention/MLP fusion survives this cache/fused-ops install.
+    if not hasattr(block, "_svdq_fused_mlp_pass"):
+      block.forward = fused_block_forward.__get__(block)
+    # An SVDQ fused-MLP pass may already have installed a fused SwiGLU forward; keep it so the
+    # MLP fusion survives this cache/fused-ops install.
+    if not hasattr(block.img_mlp, "_svdq_fused_mlp_pass"):
+      block.img_mlp.forward = fused_swiglu_forward.__get__(block.img_mlp)
 
   # Read through the module, not a local binding: `activate_fused_ops()` has just written it.
   if fused_ops.FUSED_OPS_ENABLED and "qk_norm_rope" in fused_ops.ACTIVE_OPS:

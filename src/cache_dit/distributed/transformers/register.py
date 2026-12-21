@@ -216,8 +216,9 @@ class TensorParallelismPlanner:
         dequantize_torchao_weights(transformer)
         transformer._is_quantized = False
       elif (config is not None and getattr(config, "backend", None) == QuantizeBackend.CACHE_DIT
-            and getattr(config, "quant_type", "")
-            in ("float8_per_row", "float8_per_tensor", "float8_per_block", "nvfp4")):
+            and getattr(config, "quant_type",
+                        "") in ("float8_per_row", "float8_per_tensor", "float8_per_block",
+                                "float8_weight_only", "nvfp4", "nvfp4_weight_only")):
         if dequantize_native_weights(transformer):
           pending_native = True
           transformer._is_quantized = False
@@ -286,8 +287,9 @@ class TensorParallelismPlanner:
         transformer._cache_dit_requantize_shards = True
         transformer._is_quantized = False
       elif (config is not None and getattr(config, "backend", None) == QuantizeBackend.CACHE_DIT
-            and getattr(config, "quant_type", "")
-            in ("float8_per_row", "float8_per_tensor", "float8_per_block", "nvfp4")):
+            and getattr(config, "quant_type",
+                        "") in ("float8_per_row", "float8_per_tensor", "float8_per_block",
+                                "float8_weight_only", "nvfp4", "nvfp4_weight_only")):
         from ...quantization.native_shard import dequantize_native_weights
 
         if dequantize_native_weights(transformer):

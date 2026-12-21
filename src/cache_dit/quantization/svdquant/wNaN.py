@@ -142,6 +142,10 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
     checkpoint_path=quantize_config.serialize_to,
     quantize_config=quantize_config,
   )
+  if context.svdq_kwargs.get("fused_mlp", False):
+    from .passes import apply_passes
+
+    apply_passes(result)
   if quantize_config.serialize_to is not None:
     writer_rank = _save_quantized_module(
       result,

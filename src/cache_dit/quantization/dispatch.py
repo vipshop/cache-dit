@@ -68,14 +68,18 @@ def quantize(
       from .svdquant.wNaN import quantize_svdq_wNaN
 
       module = quantize_svdq_wNaN(module, quantize_config)
-    elif quantize_config.quant_type == "nvfp4":
-      from .fp4 import quantize_fp4
-
-      module = quantize_fp4(module, quantize_config)
     elif quantize_config.is_mxfp4():
       from .mxfp4 import quantize_mxfp4
 
       module = quantize_mxfp4(module, quantize_config)
+    elif quantize_config.quant_type in ("nvfp4", "nvfp4_weight_only"):
+      from .fp4 import quantize_fp4
+
+      module = quantize_fp4(module, quantize_config)
+    elif quantize_config.is_fp6():
+      from .fp6 import quantize_fp6
+
+      module = quantize_fp6(module, quantize_config)
     else:
       from .fp8 import quantize_fp8
 
@@ -144,8 +148,9 @@ def load(
 def remove_quantization_stats(module: torch.nn.Module) -> torch.nn.Module:
   """Remove cache-dit quantization bookkeeping attributes from a module.
 
-  Installed fused forward patches are intentionally not reverted; re-quantize a float module to
-  rebuild its pass state. This helper only removes metadata.
+  SVDQ-FP8 fused-MLP forward patches installed by this quantization flow are reverted and their
+  merged weight buffers/hooks are released; other fused forward patches are left untouched. Re-
+  quantize a float module to rebuild its pass state.
 
   :param module: Module that may carry cache-dit quantization metadata.
   :returns: The same module with the quantization-related bookkeeping fields removed from the root
@@ -155,6 +160,11 @@ def remove_quantization_stats(module: torch.nn.Module) -> torch.nn.Module:
   components_to_quantize = None
   if hasattr(module, "_quantize_config"):
     components_to_quantize = copy.deepcopy(module._quantize_config.components_to_quantize, )
+
+  if isinstance(module, torch.nn.Module):
+    from .svdquant.fused_w8a8 import clear_fused_mlp_patches
+
+    clear_fused_mlp_patches(module)
 
   def _remove_quantization_stats(module: torch.nn.Module) -> None:
     if hasattr(module, "_svdq_cleanup_pending_quantization"):
@@ -199,6 +209,10 @@ def remove_quantization_stats(module: torch.nn.Module) -> torch.nn.Module:
       del module._mxfp4_quantized_layers
     if hasattr(module, "_mxfp4_skipped_layers"):
       del module._mxfp4_skipped_layers
+    if hasattr(module, "_fp6_quantized_layers"):
+      del module._fp6_quantized_layers
+    if hasattr(module, "_fp6_skipped_layers"):
+      del module._fp6_skipped_layers
 
   _remove_quantization_stats(module)
 

@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from ..logger import init_logger
 from .fp4 import linear as fp4_linear_mod
 from .fp4.linear import NVFP4Linear
+from .fp4.linear import NVFP4WeightOnlyLinear
 from .fp4.passes import apply_fused_mlp_passes as apply_fp4_fused_mlp_passes
 from .fp8.dtensor import quantize_fp8_linear
 from .fp8.linear import QW8A8Linear
@@ -33,6 +34,7 @@ logger = init_logger(__name__)
 
 __all__ = [
   "NVFP4ShardLinear",
+  "NVFP4WeightOnlyShardLinear",
   "dequantize_native_weights",
   "requantize_native_shards",
 ]
@@ -91,8 +93,10 @@ def dequantize_native_weights(module: torch.nn.Module) -> int:
       if child.bias is not None:
         dense.bias.copy_(child.bias[:child.out_features])
     is_fp8 = isinstance(child, QW8A8Linear)
-    dense._cache_dit_native_kind = "fp8" if is_fp8 else "fp4"
-    dense._cache_dit_native_mode = child.mode if is_fp8 else None
+    weight_only = bool(getattr(child, "weight_only", False))
+    kind = ("fp8" if is_fp8 else "fp4") + ("_wo" if weight_only else "")
+    dense._cache_dit_native_kind = kind
+    dense._cache_dit_native_mode = child.mode if is_fp8 and not weight_only else None
     replace_submodule(module, full_name, dense)
     replaced += 1
   return replaced
@@ -128,6 +132,25 @@ class NVFP4ShardLinear(NVFP4Linear, TpShardLinearMixin):
     return F.gelu(out, approximate="tanh" if activation == "gelu_tanh" else "none")
 
 
+class NVFP4WeightOnlyShardLinear(NVFP4WeightOnlyLinear, TpShardLinearMixin):
+  """TP local-shard ``NVFP4WeightOnlyLinear`` with explicit collectives."""
+
+  def forward(self, x: torch.Tensor, activation: str | None = None) -> torch.Tensor:
+    if activation is not None:
+      raise ValueError("NVFP4 weight-only linear does not support fused activations.")
+    spec = self._cache_dit_tp_spec
+    if not spec.is_rowwise:
+      local_x = prepare_non_rowwise_input(x, spec)
+      out = super().forward(local_x)
+      return finalize_non_rowwise_output(out, spec)
+
+    local_x = slice_rowwise_input(x, spec)
+    out = self._forward_weight_only(local_x, None)
+    dist.all_reduce(out, op=dist.ReduceOp.SUM, group=spec.group)
+    bias = None if self.bias is None else self.bias[:self.out_features]
+    return out if bias is None else out + bias
+
+
 def requantize_native_shards(module: torch.nn.Module) -> int:
   """Quantize the local bf16 shard of every densified native layer.
 
@@ -145,9 +168,15 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
     if kind is None:
       continue
     if kind == "fp8":
-      quantized: QW8A8Linear | NVFP4Linear = quantize_fp8_linear(child,
-                                                                 child._cache_dit_native_mode,
-                                                                 style_flags, full_name)
+      quantized = quantize_fp8_linear(child, child._cache_dit_native_mode, style_flags, full_name)
+    elif kind == "fp8_wo":
+      quantized = quantize_fp8_linear(child, "per_row", style_flags, full_name, weight_only=True)
+    elif kind == "fp4_wo":
+      source, spec = localize_linear(child, style_flags, full_name)
+      quantized = (NVFP4WeightOnlyLinear.from_linear(source)
+                   if spec is None else NVFP4WeightOnlyShardLinear.from_linear(source))
+      if spec is not None:
+        quantized._init_tp_shard(spec)
     else:
       source, spec = localize_linear(child, style_flags, full_name)
       quantized = (NVFP4Linear.from_linear(source)

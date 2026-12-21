@@ -9,7 +9,7 @@ user-invocable: true
 
 ## 使用范围与路由
 
-本 skill 处理 `csrc/kernels/` 下**所有**算子族（现有 `comm`、`attn`、`fp8`、`gc_tp`、`svdq`、`models`，目前全部是 CUDA/CuTe C++ kernel）的接入、移植、构建、profile 与优化。读完本节再动手：
+本 skill 处理 `csrc/kernels/` 下**所有**算子族（现有 `comm`、`attn`、`fp4`、`fp6`、`fp8`、`gc_tp`、`svdq`、`models`，目前全部是 CUDA/CuTe C++ kernel）的接入、移植、构建、profile 与优化。读完本节再动手：
 
 | 任务 | 判据 | 读哪里 |
 |---|---|---|
@@ -19,6 +19,7 @@ user-invocable: true
 | 改现有算子实现 | 只改 `.cu/.cuh/.h`，schema、`setup.py`、Python 包装都不动 | 本文 §5 + 该族 Python 模块 + 对应测试 |
 | 改 SVDQ 融合输出 / 门控 | 动 `qout/oscales/D`、`write_dense`、`fuse_silu/fuse_glu`、`gate` 或 `lora_layout` 的语义 | 本文 §8.3–8.4 + `references/svdq-nvfp4-cute.md` §32 |
 | 规划/扩展 SVDQ fused MLP 覆盖 | 新增/泛化 fused pass、exact GELU、GEGLU、更多 FFN/MLP 结构或 activation | `references/svdq-fused-mlp-roadmap.md` + 本文 §8.5 |
+| 改 SVDQ-FP8（W8A8）fused MLP / 对比 W4A4 | 动 `fused_w8a8.py`、W8A8 epilogue/producer 或 FLUX/Qwen block 级融合 | 本文 §8.5.1 + 对应 `test_svdquant_fp8_fused*.py` |
 | 性能优化 | 数值契约与链路不变 | 本文 §6；SVDQ 另读下列专项 ref |
 | SVDQuant 原理 | 推导、误差上界、scale 粒度、低秩残差 | `references/svdquant-mathematics.md` |
 
@@ -105,7 +106,7 @@ SVDQW4A4Linear.quantize / forward_quant
 
 公开 `runtime_kernel` 只接受 `None/native/cute`。INT4 与 NVFP4 都走同一个 native `gemm_w4a4`，差别只在 packed 权重/scale 格式（`fp4` 开关）；显式 `cute` 时 Python 默认 `lora_layout="row_major"`。
 
-`fused_mlp` 已不再绑定 `lora_layout`：两个 runtime、两种 D 契约都能跑融合链（native 写 FP32 fragment 原地原子加；`row_major` 先累到 FP32 scratch 再由 `finalize_lora_rows_kernel` 转 BF16）。融合能力清单与硬约束（tile 只能是 BN=256/BK=128、`row_major` 融合 D 只允许 identity rank scale、独立 gate 张量必须 pad 到 256 对齐）见 `references/svdq-nvfp4-cute.md` §32。GEMM 本身尚未达到相对 native 的 5% 验收目标，见 §8.1。
+`fused_mlp`（W4A4/NVFP4）已不再绑定 `lora_layout`：两个 runtime、两种 D 契约都能跑融合链（native 写 FP32 fragment 原地原子加；`row_major` 先累到 FP32 scratch 再由 `finalize_lora_rows_kernel` 转 BF16）。融合能力清单与硬约束（tile 只能是 BN=256/BK=128、`row_major` 融合 D 只允许 identity rank scale、独立 gate 张量必须 pad 到 256 对齐）见 `references/svdq-nvfp4-cute.md` §32。GEMM 本身尚未达到相对 native 的 5% 验收目标，见 §8.1。SVDQ-FP8（W8A8）的 fused MLP 是另一条实现路径，见 §8.5.1。
 
 SVDQ 在通用模板之外的偏离（C++ 侧几乎无 `TORCH_CHECK`、形状/通道校验在 Python；`RuntimeParams`/`LoraLayout` 仍属全局 `svdq`）见 `references/kernel-integration-chain.md` §2 与 §4.2，照抄前先看。
 
@@ -308,7 +309,7 @@ INT4 侧的同类 A/B 是 op 级脚本另测的（同一台机器，M=4096/n=122
 
 结论：**主体 kernel 已具备，后续瓶颈在 pass 覆盖率和正确性护栏，不在继续优化 GEMM 微架构。** 完整 pattern 矩阵、目标模型、落点和验收见 `references/svdq-fused-mlp-roadmap.md`。
 
-**SVDQ-FP8 的 fused MLP 尚未支持（2026-11-23）**：`svdq_fp8_*` 在配置层明确拒绝 `fused_mlp=True`，W8A8 GEMM 当前只有 dense BF16 输出，没有 W4A4 的 `qout/oscales/lora_down/lora_act_out/write_dense` 融合 epilogue。这是后续重点之一：先定义 E4M3 qout + per-token scale 的链间 ABI，再让 FP8 GEMM 在融合 epilogue 中完成 activation、下一层量化与 LoRA-down；可以复用 W4A4 pass 的 pattern 检测，但不能复用 4-bit pack 或 scale 布局。验收必须包含同 runtime 的 unfused 对照、rank32/64/128、ragged-M、compile、save/load 和数值对拍，禁止只测 latency。
+**SVDQ-FP8（W8A8）的 fused MLP 已支持（PR #1559，2026-12）**：`svdq_fp8_r{32|64|128}_dq` 可通过 `svdq_kwargs["fused_mlp"]=True` 启用，配置层仍只对 `precision="fp8"` 放开；实现与 W4A4 不同（模型专属 block pass + W8A8 epilogue/producer 融合，不走 `qout/oscales` 4-bit pack ABI），详见 §8.5.1。W4A4 的 pattern 路线仍适用，但不能直接套到 W8A8。
 
 按三类优先级推进：
 
@@ -331,6 +332,28 @@ INT4 侧的同类 A/B 是 op 级脚本另测的（同一台机器，M=4096/n=122
    - FLUX.2/3 packed QKV+MLP、FLUX.1 concat 整链融合属于架构专项，不混进 activation enum。
 
 禁止把量化收益算成融合收益：FLUX 上融合本身约 +3.1%、Qwen21 约 +4.4%；e2e PSNR 受 SVDQ 原子顺序噪声影响，不能作为等价性判据。不要重复已证伪的 CuTe D 归约微优化、INT4 fused store 或 MoE 强行融合。
+
+### 8.5.1 SVDQ-FP8（W8A8）fused MLP 与 W4A4/NVFP4 的差异（PR #1559）
+
+**入口与约束**：仅 `svdq_fp8_r{32|64|128}_dq` 接受 `svdq_kwargs["fused_mlp"]=True`（`w4a8`/`fp6`/`w6a6`/`w1a4~w3a4` 仍拒绝）；`runtime_kernel`/`lora_layout` 必须保持默认（CuTe W8A8 runtime），拒绝 `layerwise_offload`；TP-sharded 层（`TensorParallelLinear`/`SVDQW8A8ShardLinear`）按 `tp_sharded` 跳过；训练态、active dropout、非 BF16/CUDA 回退原 forward。`smooth_strategy="identity"` 才有完整链融合（merged gate+up、partial amax、concat producer、QKV 共享）；`weight`/PTQ `activation` 仅保留 epilogue 级融合。
+
+**结构 pass 差异（W8A8 3 个 vs W4A4 4 个）**：
+
+| pass | W8A8 | W4A4/NVFP4 |
+|---|---|---|
+| `fused_gelu_mlp` | 支持（仅 tanh GELU；FeedForward/Sequential/attribute 链；FLUX 双流 block 额外挂 block 级 patch） | 支持（tanh GELU，qout 路径 + `write_dense=False`） |
+| `fused_gelu_proj` | 支持（仅 tanh GELU；single-stream concat；FLUX single block 额外挂 block 级 patch） | 支持（GELU epilogue dense/qout，concat 保持） |
+| `fused_swiglu_mlp` | 仅独立 gate 的 `proj/gate_layer/out` + SiLU 布局；Qwen block 额外挂 block 级 patch | 支持更多别名/布局：`up_proj/gate_proj/down_proj`、`up/gate/down`、`w3/w1/w2`、half-split、FLUX2/3 gate-first packed；`gate_act` 支持 silu/gelu_tanh/exact gelu |
+| `fused_geglu_mlp` | ❌ 不支持 | ✅ 支持（value-first packed GEGLU，exact/tanh GELU gate） |
+
+**Kernel / epilogue / producer 模式差异（W8A8 更多）**：
+
+- **W8A8 GEMM epilogue 7 种**：`0` plain、`1` GELU(tanh)（`svdq_gemm_w8a8_act(mode=1)`，带 partial_amax）、`2` SiLU（mode=2）、`3` `BF16(acc)*side`（mode=3）、`4` residual gate（`svdq_gemm_w8a8_residual`：`BF16(hidden + BF16(gate * BF16(acc)))`，支持 `gate_rows`/`gate_mask`）、`5` merged gate+up（`svdq_gemm_w8a8_gate_up`：交错权重 + `silu(gate)*up` epilogue + partial amax）、`6` fused QKV（`svdq_gemm_w8a8_qkv`，eager 生效，compile 关闭）。
+- **W8A8 producer 3 类**：plain producer（`svdq_quantize_w8a8`，支持 `identity_smooth` 与消费上一层 `partial_amax`）、concat producer（`svdq_quantize_w8a8_concat`，不物化 `[attn | mlp]`）、D-only（`svdq_lora_down_w8a8`，共享 qact 时只算 LoRA-down）。
+- **W4A4/NVFP4**：GELU dense/qout epilogue（`qout/oscales` 4-bit pack，`write_dense=False` 跳过 dense HBM store）、低层 `fuse_silu` dense-only epilogue、producer `fuse_glu`（`gate_act` 三选一 + `gate_first`），支持 native/CuTe 两 runtime 与 `lora_layout=native/row_major`；没有 residual gate、merged gate+up、fused QKV、concat producer、partial amax 或 block 级 attention/norm/residual 融合。
+- **W8A8 block 级融合**：pass 重绑 FLUX 双流/单流与 Qwen-Image 2.1 的 `block.forward`，复用已有模型融合核（Qwen `qwen_image21_ln_modulate` / `qwen_image21_qk_norm_rope`；FLUX fused qk-norm+RoPE 与 compile 下 LN-modulate），把 attention 输出投影和 MLP 输出投影的 residual gate 折进 mode 4 epilogue，Qwen 还复用 QKV 共享 producer + mode 6；`install_fused_modules` 必须保留带 `_svdq_fused_mlp_pass` 的 block forward，`remove_quantization_stats` 只还原带 `_svdq_fused_w8a8_patch` 的 W8A8 patch；Qwen 复用算子遵守 `CACHE_DIT_FUSED_OPS`，FLUX norm 核仅在 `is_compiling()` 下启用。
+- **显存与数值**：merged gate+up 是非持久 buffer，复制 gate+up 权重（Qwen-Image 2.1 32 层约 3.0 GiB；实测 compile 峰值 +3.25 GiB，预算 ≤4 GiB）；W8A8 的 chain 验收门槛 rel-L2 < 5e-3；Qwen gated residual 保留 eager 表达式（compile 由 inductor 融合），不要换成现有 `qwen_image21_gated_residual` 核（`__hadd2(__hmul2)` 被 nvcc 收缩成单舍入 FMA，与 eager 差 1 bf16 ulp，会累积超过 5e-3）。
+- **落点与验收**：实现 `src/cache_dit/quantization/svdquant/fused_w8a8.py`、`passes.py`、`src/cache_dit/kernels/svdquant.py`、`csrc/kernels/svdq/cute/fp8/{gemm/gemm_w8a8_epilogue.cu,quantize/quantize_w8a8.cuh}`；测试 `tests/kernels/test_svdquant_fp8_fused.py`、`test_svdquant_fp8_fused_chain.py`、`tests/quantization/test_svdquant_fp8_fused_passes.py`。PR #1559 四模式 5 对 ABBA 配对验收：FLUX eager 20.46%、FLUX compile 7.38%、Qwen eager 20.60%、Qwen compile 7.66%。
 
 ### 8.6 SVDQ-FP8 per-block 预研方案（未实现，2026-11-23）
 

@@ -30,9 +30,14 @@ from .ulysses import ulysses_fp8_qkv_permute_quant
 from .cuda_ext import cuda_ext_get_load_error
 from .cuda_ext import cuda_ext_is_available
 from .fp4 import fp4_gemm
+from .fp4 import fp4_gemm_weight_only
 from .fp4 import fp4_quantize
 from .fp4 import fp4_quantize_swiglu
+from .fp6 import fp6_dequantize
+from .fp6 import fp6_gemm
+from .fp6 import fp6_quantize
 from .fp8 import fp8_gemm
+from .fp8 import fp8_gemm_weight_only
 from .fp8 import fp8_quantize
 from .fp8 import fp8_quantize_gemm
 from .fp8 import fp8_quantize_swiglu
@@ -57,7 +62,13 @@ from .models import qwen_image21_silu_mul
 from .svdquant import svdq_gemm_w4a4
 from .svdquant import svdq_quantize_w4a4
 from .svdquant import svdq_gemm_w8a8
+from .svdquant import svdq_gemm_w8a8_act
+from .svdquant import svdq_gemm_w8a8_gate_up
+from .svdquant import svdq_gemm_w8a8_qkv
+from .svdquant import svdq_gemm_w8a8_residual
+from .svdquant import svdq_lora_down_w8a8
 from .svdquant import svdq_quantize_w8a8
+from .svdquant import svdq_quantize_w8a8_concat
 from .svdquant import svdq_gemm_w4a8
 from .svdquant import svdq_gemm_w6a6
 from .svdquant import expand_wna4
@@ -107,10 +118,15 @@ __all__ = [
   "fp4_quantize",
   "fp4_quantize_swiglu",
   "fp4_gemm",
+  "fp4_gemm_weight_only",
+  "fp6_quantize",
+  "fp6_dequantize",
+  "fp6_gemm",
   "fp8_quantize",
   "fp8_quantize_gemm",
   "fp8_quantize_swiglu",
   "fp8_gemm",
+  "fp8_gemm_weight_only",
   "cuda_ext_is_available",
   "cuda_ext_get_load_error",
   "boogu_scaled_rms_norm",
@@ -135,6 +151,12 @@ __all__ = [
   "svdq_gemm_w4a4",
   "svdq_gemm_w8a8",
   "svdq_quantize_w8a8",
+  "svdq_gemm_w8a8_act",
+  "svdq_gemm_w8a8_residual",
+  "svdq_gemm_w8a8_gate_up",
+  "svdq_gemm_w8a8_qkv",
+  "svdq_quantize_w8a8_concat",
+  "svdq_lora_down_w8a8",
   "svdq_gemm_w4a8",
   "svdq_gemm_w6a6",
   "svdq_gemm_wna4",

@@ -11,15 +11,17 @@ Quantization is a powerful technique to reduce the memory footprint and computat
 |<span style="color:#c77dff;">float8_per_row</span> |quantize weights and activations to float8 (<span style="color:green;">dynamic quantization</span>) with rowwise method. (**<span style="color:#c77dff;">recommended</span>**)|TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">float8_per_tensor</span>|quantize weights and activations to float8 (<span style="color:green;">dynamic quantization</span>) with tensorwise method.|TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">float8_per_block</span>|block-wise quantization weights and activations (<span style="color:green;">dynamic quantization</span>) to float8, which can provide better precision, activations's blocksize: (1, 128), weight's blocksize: (128, 128) |TorchAO: <span style="color:#c77dff;">>=sm89</span>; cache-dit: <span style="color:#c77dff;">sm120</span>|
-|<span style="color:#c77dff;">float8_weight_only</span>|quantize <span style="color:green;">only weights</span> to float8, keep activations in full precision|<span style="color:#c77dff;">>=sm89</span>, Ada, Hopper or newer|
+|<span style="color:#c77dff;">float8_weight_only</span>|quantize <span style="color:green;">only weights</span> to float8, keep activations in full precision. Available through TorchAO or cache-dit's native backend.|TorchAO: <span style="color:#c77dff;">>=sm89</span>, Ada, Hopper or newer; cache-dit: <span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">int8_per_row</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with rowwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |<span style="color:#c77dff;">int8_per_tensor</span>|quantize weights and activations to int8 (<span style="color:green;">dynamic quantization</span>) with tensorwise method.|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |`w8a8_npu`|MindIE-SD online INT8 for BF16 Transformer Linear layers. Weights are quantized at startup and activations per token during inference.|Single Ascend NPU with MindIE-SD|
 |<span style="color:#c77dff;">int8_weight_only</span>|quantize <span style="color:green;">only weights</span> to int8, keep activations in full precision|<span style="color:#c77dff;">>=sm80</span>, Ampere or newer|
 |<span style="color:#c77dff;">int4_weight_only</span>|quantize <span style="color:green;">only weights</span> to int4, keep activations in full precision|<span style="color:#c77dff;">>=sm90</span>, Hopper or newer, TMA required|
 |<span style="color:#c77dff;">nvfp4</span>|Dynamic activation and NVFP4 weight quantization. Available through TorchAO or cache-dit's native backend.|TorchAO: <span style="color:#c77dff;">>=sm100</span>; cache-dit: <span style="color:#c77dff;">>=sm120</span>|
-|<span style="color:#c77dff;">nvfp4_weight_only</span>|TorchAO NVFP4 weight-only quantization with dynamic per-tensor weight scaling; activations remain in their original precision.|<span style="color:#c77dff;">>=sm100</span>, Blackwell or newer|
+|<span style="color:#c77dff;">nvfp4_weight_only</span>|NVFP4 weight-only quantization with dynamic scaling; activations remain in their original precision. Available through TorchAO or cache-dit's native backend.|TorchAO: <span style="color:#c77dff;">>=sm100</span>, Blackwell or newer; cache-dit: <span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">mxfp4_weight_only</span>|cache-dit native MXFP4 (E2M1 payload + one E8M0 scale per group of 32 along K) weight-only quantization; activations stay in the model dtype. Pure PyTorch packing, no `_C_ops` extension needed.|Any CUDA-like backend without NVFP4 tensor cores; also runs on CPU (slow reference path)|
+|<span style="color:#c77dff;">fp6_weight_only</span>|cache-dit native MXFP6 weight-only quantization: packed E2M3 weights + one UE8M0 micro-scale per 32 K elements; activations stay BF16. Native quantize/dequantize kernels from the `_C_ops` extension; aliases `mxfp6_weight_only`.|<span style="color:#c77dff;">sm120</span>|
+|<span style="color:#c77dff;">fp6_w6a6</span>|cache-dit native block-scaled MXFP6 W6A6 quantization: packed E2M3 activations and weights with UE8M0 per-32 K micro-scales, evaluated by the SM120 CUTLASS block-scaled collective. Aliases `mxfp6_w6a6` and `w6a6`.|<span style="color:#c77dff;">sm120</span>|
 |<span style="color:#c77dff;">svdq_int4_r{32...}</span>|post-training <span style="color:green;">SVDQuant (W4A4)</span> with calibration and checkpoint serialization for users who want the higher-accuracy PTQ workflow.|<span style="color:#c77dff;">>=sm89</span>, Ada or newer, excluded Hopper (NO INT4 MMA; the unified `_C_ops` floor)|
 |<span style="color:#c77dff;">svdq_nvfp4_r{32...}</span>|post-training <span style="color:green;">SVDQuant (W4A4)</span> with NVFP4 packed weights/activations, calibration, and checkpoint serialization. Defaults to <span style="color:#c77dff;">runtime_kernel="native"</span>; <span style="color:#c77dff;">cute</span> is an explicit opt-in validation path.|<span style="color:#c77dff;">>=sm120</span>, Blackwell or newer|
 |<span style="color:#c77dff;">svdq_int4_r{32...}_dq</span>|quantize weights and activations to int4 with <span style="color:green;">SVDQuant dynamic quantization (W4A4)</span> without any calibration. Defaults to the native W4A4 GEMM.|<span style="color:#c77dff;">>=sm89</span>, Ada or newer, excluded Hopper (NO INT4 MMA; the unified `_C_ops` floor)|
@@ -44,7 +46,9 @@ VAE quantization is not available:
 Convenience aliases: `float8` / `fp8` expand to `float8_per_row`; append `torchao` or `cache_dit`
 to pick the backend (`float8,cache_dit`, `nvfp4,cache_dit`); `SVDQ,rank=32` expands to
 `svdq_nvfp4_r32_dq` on sm120 and `svdq_int4_r32_dq` otherwise; `text:float8_wo` is
-`float8_weight_only`.
+`float8_weight_only`, and `nvfp4_wo` is `nvfp4_weight_only`. Native weight-only uses
+`--quantize-config 'float8_weight_only,backend=cache_dit'` or
+`--quantize-config 'nvfp4_weight_only,backend=cache_dit'`.
 
 ```bash
 python3 -m cache_dit.generate flux --quantize-config 'float8_per_row' --compile-config 'transformer'
@@ -63,7 +67,7 @@ The three online FP8 types can run on two independent backends:
 
 For the cache-dit FP8 backend, `fp8_gemm` uses the native CUTLASS collective by default for all three modes. `use_native=False` selects the `torch._scaled_mm` reference path for per-row and per-tensor; per-block always uses the native blockwise path. Unsupported Linear shapes are handled through automatic padding and output slicing, so users do not need to align layer dimensions manually.
 
-`QuantizeConfig(backend=...)` defaults to `AUTO`. AUTO keeps the existing routing: `svdq*` uses the cache-dit SVDQuant path and every other type uses TorchAO. Passing `backend="cache_dit"` with `float8_per_row`, `float8_per_tensor`, or `float8_per_block` selects the native FP8 path; unsupported combinations raise instead of silently falling back. The CLI equivalent is `--quantize-config backend=torchao|cache_dit`.
+`QuantizeConfig(backend=...)` defaults to `AUTO`. AUTO keeps the existing routing: `svdq*` uses the cache-dit SVDQuant path and every other type uses TorchAO. Passing `backend="cache_dit"` with `float8_per_row`, `float8_per_tensor`, `float8_per_block`, or `float8_weight_only` selects the native FP8 path; native NVFP4 selects `nvfp4` or `nvfp4_weight_only`. Unsupported combinations raise instead of silently falling back. The CLI equivalent is `--quantize-config backend=torchao|cache_dit`.
 
 ```python
 import cache_dit
@@ -111,7 +115,7 @@ Before enabling `tp_overlap=true` on dual-socket hosts, verify with `nvidia-smi 
 
 ### Native FP8 Fused MLP
 
-The cache-dit FP8 backend can fuse supported FeedForward structures after online module replacement. Set `QuantizeConfig(fp8_fused_mlp=True)` or pass `--quantize-config fp8_fused_mlp=true` together with `backend=cache_dit`. The option is disabled by default and is rejected for TorchAO, SVDQ, and native NVFP4 configurations.
+The cache-dit FP8 backend can fuse supported FeedForward structures after online module replacement. Set `QuantizeConfig(fp8_fused_mlp=True)` or pass `--quantize-config fp8_fused_mlp=true` together with `backend=cache_dit`. The option is disabled by default and is rejected for TorchAO, SVDQ, and native NVFP4 configurations; SVDQ-FP8 uses the separate `svdq_kwargs["fused_mlp"]` switch described under [SVDQ with Fused MLP](#svdq-with-fused-mlp).
 
 ```python
 config = QuantizeConfig(
@@ -276,8 +280,57 @@ Requirements and limits:
   `python3 -m cache_dit.convert --quantize-config 'nvfp4,backend=cache_dit'` serializes the
   packed native weights into a complete pipeline checkpoint. The lower-level
   `QuantizeConfig(serialize_to=...)` spelling remains SVDQ-only.
-- `nvfp4_weight_only` continues to use TorchAO, and `AUTO` still routes plain
-  `nvfp4` to TorchAO. Only an explicit `backend="cache_dit"` selects this path.
+- `AUTO` still routes plain `nvfp4` to TorchAO; only an explicit `backend="cache_dit"`
+  selects the native path.
+- Native `nvfp4_weight_only` uses the same two-level NVFP4 weight storage as
+  W4A4 but keeps BF16 activations and runs a native SM120 CUTLASS weight-only
+  collective that decodes the packed E2M1 weights and UE4M3 block scales inside
+  the mainloop; no dense BF16 weight is materialized. It requires
+  `backend="cache_dit"` explicitly; `AUTO` keeps TorchAO for `nvfp4_weight_only`.
+
+### Native FP8 / NVFP4 Weight-only
+
+The native cache-dit backend supports weight-only FP8 and NVFP4 operators:
+weights are stored quantized while activations remain BF16. Both require an
+explicit `backend="cache_dit"` and an SM120 GPU; `AUTO` keeps routing those
+quant types to TorchAO.
+
+- `float8_weight_only` stores each weight with the per-output-channel E4M3
+  recipe and evaluates BF16 activations with a native SM120 CUTLASS weight-only
+  collective that decodes E4M3 weight fragments inside the mainloop and applies
+  the FP32 per-output-channel scale and bias in the epilogue.
+- `nvfp4_weight_only` stores the two-level NVFP4 weight format (per-output
+  FP32 global scale plus UE4M3 per-16 block scales) and evaluates BF16
+  activations with a native SM120 CUTLASS weight-only collective that decodes
+  packed E2M1 weight fragments and block scales inside the mainloop and applies
+  the FP32 global scale and bias in the epilogue.
+
+Both kernels read the quantized weights directly, so no dense BF16 weight tensor
+is materialized on every forward. Non-aligned Linear shapes and native
+checkpoint serialization/TP reload reuse the same native metadata paths as the
+W8A8/W4A4 backends. Structural `fp8_fused_mlp` / `fp4_fused_mlp` passes are not
+enabled for weight-only configurations.
+
+```python
+import cache_dit
+from cache_dit import QuantizeConfig
+
+cache_dit.quantize(
+  pipe.transformer,
+  QuantizeConfig(quant_type="float8_weight_only", backend="cache_dit"),
+)
+cache_dit.quantize(
+  pipe.transformer,
+  QuantizeConfig(quant_type="nvfp4_weight_only", backend="cache_dit"),
+)
+```
+
+```bash
+python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
+  --quantize-config 'float8_weight_only,backend=cache_dit' --compile-config 'transformer'
+python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
+  --quantize-config 'nvfp4_weight_only,backend=cache_dit' --compile-config 'transformer'
+```
 
 ### Native NVFP4 Fused MLP
 
@@ -949,7 +1002,7 @@ pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
 pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.1-dev-svdq-fp8-r128/")
 ```
 
-The converter CLI also accepts FP8 DQ types, for example <span style="color:#c77dff;">python3 -m cache_dit.convert --quantize-config svdq_fp8_r128_dq ...</span>. Checkpoint loading currently supports ordinary single-GPU modules; default PyTorch DTensor/TP serialization and checkpoint loading, plus layerwise-offload checkpoint paths, are rejected. Online SVDQ-FP8 quantization supports the default PyTorch DTensor TP path (`SVDQW8A8ShardLinear`, row-wise all-reduce) and the explicit native zero-DTensor TP path (including TP2 2D SP and SM120 TP overlap); checkpoint save/load still rejects DTensor/TP weights. The W4A4 fused-MLP epilogue is not yet implemented for SVDQ-FP8, so <span style="color:#c77dff;">fused_mlp=True</span> is explicitly rejected.
+The converter CLI also accepts FP8 DQ types, for example <span style="color:#c77dff;">python3 -m cache_dit.convert --quantize-config svdq_fp8_r128_dq ...</span>. Checkpoint loading currently supports ordinary single-GPU modules; default PyTorch DTensor/TP serialization and checkpoint loading, plus layerwise-offload checkpoint paths, are rejected. Online SVDQ-FP8 quantization supports the default PyTorch DTensor TP path (`SVDQW8A8ShardLinear`, row-wise all-reduce) and the explicit native zero-DTensor TP path (including TP2 2D SP and SM120 TP overlap); checkpoint save/load still rejects DTensor/TP weights. SVDQ-FP8 supports <span style="color:#c77dff;">fused_mlp=True</span> through its W8A8 GEMM epilogues and producers (full-chain fusion requires `smooth_strategy="identity"`; other smooth strategies fall back to epilogue-only fusion, see [SVDQ with Fused MLP](#svdq-with-fused-mlp)); other SVDQ precisions still reject it.
 
 ## SVDQuant-W4A8
 
@@ -986,6 +1039,32 @@ cache_dit.enable_cache(
 The generate CLI accepts <span style="color:#c77dff;">--quantize-config quant_type=svdq_fp6_r{32|64|128}_dq</span>; the manifest precision is `fp6`, so the packed layout stays separate from the W4A4/W8A8/W4A8 loaders. Requirements and limits are the same as W4A8: sm120+, BF16 source weights, and no DTensor/TP, fused MLP, or layerwise offload.
 
 Packing is the OCP MXFP6 layout: four codes per three bytes, little-endian within each 24-bit group, so K must be a multiple of 128 (96 bytes per 128 elements). The activation producer derives each block exponent from the group amax of the smoothed activation, which means the quantized activation carries its own `[M, K/32]` scale row instead of a per-token vector.
+
+## Native FP6 (MXFP6) Weight-only and W6A6
+
+Cache-DiT includes a native FP6 family in `csrc/kernels/fp6/` for the `cache_dit` quantization backend. Both public types use the OCP MXFP6 E2M3 encoding with one UE8M0 micro-scale per 32 K elements and the canonical CUTLASS 128x128 scale-atom layout:
+
+- <span style="color:#c77dff;">fp6_weight_only</span> (alias `mxfp6_weight_only`): weights are packed once by the native FP6 quantization kernel; activations remain BF16. Each forward expands the packed weight with the native dequantization kernel and calls `F.linear`. Weights and linear geometry are padded to 128 and sliced back automatically.
+- <span style="color:#c77dff;">fp6_w6a6</span> (aliases `mxfp6_w6a6`, `w6a6`): both weights and dynamically quantized activations are packed to E2M3 with UE8M0 block scales and evaluated by the SM120 CUTLASS block-scaled MXFP6 collective, with an optional fused BF16 bias.
+
+```python
+import cache_dit
+from cache_dit import QuantizeConfig
+
+cache_dit.quantize(
+  pipe.transformer,
+  QuantizeConfig(quant_type="fp6_w6a6"),
+)
+```
+
+```bash
+python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
+  --quantize-config 'fp6_w6a6'
+python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
+  --quantize-config 'fp6_weight_only'
+```
+
+Requirements and limits: sm120 (12.0) CUDA device with the compiled `cache_dit._C_ops` extension, BF16 source weights, no DTensor/TP weights, no fused MLP passes, and online-only quantization through `QuantizeConfig` (`calibrate_fn`, `serialize_to`, and `precision_plan` are rejected). Pre-quantized components support `save_quantized_component`/`load_quantized_component` and offline conversion through `cache-dit-convert` with `--torch-dtype bfloat16`. The custom kernels are exposed as `fp6_quantize`, `fp6_dequantize`, and `fp6_gemm` with matching fake implementations for `torch.compile(fullgraph=True)`.
 
 ## SVDQuant (W4A4) DQ
 
@@ -1460,7 +1539,8 @@ The packed persistent tensors are never replaced by a full-model W4A4 copy. Forw
 Supported conversion paths:
 
 - TorchAO: `float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, and `nvfp4_weight_only`.
-- Cache-DiT native: the three `float8_*` types with `backend=cache_dit`, and native `nvfp4` with `backend=cache_dit`.
+- Cache-DiT native: the three `float8_*` types, `float8_weight_only`, and native
+  `nvfp4`/`nvfp4_weight_only` with `backend=cache_dit`.
 - SVDQ: dynamic quantization types ending in `_dq`, without calibration data. PTQ still uses the Python calibration workflow because the converter has no calibration callback.
 
 TorchAO INT8/INT4, MXFP4, and SVDQ `smooth_strategy=few_shot` are rejected by this checkpoint workflow. TorchAO and native FP8/NVFP4 checkpoints support TP and CP+TP: loading densifies the quantized linears, the regular TP plan shards the bf16 weights, and each rank then re-quantizes its local shard, so the shard-level scales can differ slightly from a single-GPU conversion.
@@ -1595,7 +1675,7 @@ The SVDQ W4A4 entry points are organized around two orthogonal selectors: <span 
 - <span style="color:#c77dff;">runtime</span>: <span style="color:green;">native</span> | <span style="color:green;">cute</span> | <span style="color:green;">flashinfer</span> | <span style="color:green;">flashinfer+cute-dsl</span> | <span style="color:green;">flashinfer+cutlass-sm120</span>. `None`/`native` selects the single native W4A4 GEMM for both INT4 and NVFP4; the rest are NVFP4-only. Bare `flashinfer` maps to `flashinfer+cutlass-sm120`.
 - <span style="color:#c77dff;">lora_layout</span>: <span style="color:green;">native</span> | <span style="color:green;">row_major</span>. `native` consumes the producer's packed FP32 MMA-fragment `D`, while `row_major` consumes row-major BF16 `D` with the per-rank scales already folded in. For `runtime="cute"`, the default (`None`) is `row_major`; other runtimes default to `native`. `fused_mlp` does not change that default: the fused epilogue writes either layout.
 
-Only four combinations are legal: <span style="color:green;">native+native</span>, <span style="color:green;">cute+native</span>, <span style="color:green;">cute+row_major</span>, and <span style="color:green;">flashinfer*+native</span>. `runtime="native"` accepts nothing but `lora_layout="native"`, enforced in both the public wrapper and the op implementation. `lora_layout="row_major"` is accepted with <span style="color:#c77dff;">fused_mlp</span> as well: the CuTe fused epilogue stages the next layer's down-projection slice in shared memory, accumulates the LoRA-down term in an FP32 scratch, and rounds it into the row-major BF16 `D`, so a fused GELU MLP chain can stay entirely on the CuTe runtime. Both fused passes work on either layout: the gate of a SwiGLU block is applied by whichever producer the layout selects (native or CuTe row-major). Because the row-major finalize folds one scale per 16-rank group into the *next* layer's `D` and the ABI has no channel for that layer's scales, a fused row-major chain requires identity per-rank scales, which is what the operator synthesizes when `lora_scales` is omitted. Every `flashinfer` runtime (`flashinfer`, `flashinfer+cute-dsl`, `flashinfer+cutlass-sm120`) runs FlashInfer's own chain, so `lora_layout` is unused and stays `native`.
+Only four combinations are legal: <span style="color:green;">native+native</span>, <span style="color:green;">cute+native</span>, <span style="color:green;">cute+row_major</span>, and <span style="color:green;">flashinfer*+native</span>. `runtime="native"` accepts nothing but `lora_layout="native"`, enforced in both the public wrapper and the op implementation. `lora_layout="row_major"` is accepted with <span style="color:#c77dff;">fused_mlp</span> as well: the CuTe fused epilogue stages the next layer's down-projection slice in shared memory, accumulates the LoRA-down term in an FP32 scratch, and rounds it into the row-major BF16 `D`, so a fused GELU MLP chain can stay entirely on the CuTe runtime. Both fused passes work on either layout: the gate of a SwiGLU block is applied by whichever producer the layout selects (native or CuTe row-major). Because the row-major finalize folds one scale per 16-rank group into the *next* layer's `D` and the ABI has no channel for that layer's scales, a fused row-major chain requires identity per-rank scales, which is what the operator synthesizes when `lora_scales` is omitted. Every `flashinfer` runtime (`flashinfer`, `flashinfer+cute-dsl`, `flashinfer+cutlass-sm120`) runs FlashInfer's own chain, so `lora_layout` is unused and stays `native`. These selectors belong to the W4A4/NVFP4 paths; SVDQ-FP8 fused MLP uses the CuTe W8A8 runtime and rejects non-default `runtime_kernel`/`lora_layout`.
 
 Both selectors are configurable through `svdq_kwargs` and are carried into every quantized `SVDQW4A4Linear` layer at runtime (the per-rank `lora_scales` contract is a kernel-internal detail; checkpoints do not store it). Explicit `lora_layout="native"` preserves the fragment-D behavior with either runtime. Older cute checkpoints whose metadata omits the layout now resolve to `row_major`; producer and consumer switch together, but D changes from packed FP32 to BF16 and is not expected to remain bitwise identical to the old execution path.
 
@@ -1706,6 +1786,8 @@ All three cache-dit paths agree numerically: `rel_l2` against native is 3.1–3.
 When SVDQ quantizes a diffusers transformer whose ``FeedForward`` blocks use plain GELU activation, the default execution path runs three GPU kernels per MLP block: the first quantized GEMM, a separate GELU activation kernel, and the second quantized GEMM.  Enabling fused MLP combines the first GEMM and GELU into a single kernel (``gemm_w4a4``): the activated tile is quantized in-register into the 4-bit activation pack that the second GEMM consumes, and the next layer's LoRA-down term is reduced in the same kernel, eliminating one kernel launch and one full-size HBM write per block. Both runtimes implement it, so the whole chain can stay on ``runtime_kernel="cute"`` with either ``lora_layout``.
 
 The feature is controlled by ``svdq_kwargs["fused_mlp"]`` and works automatically with most diffusers transformer families — no per-model configuration is needed.
+
+SVDQ-FP8 (``svdq_fp8_r{32|64|128}_dq``) uses the same switch with a different implementation: the W8A8 GEMM applies GELU, SiLU, residual gating, or the merged SwiGLU product in its epilogue, while the producer writes deterministic partial row maxima so the next layer skips its amax kernel. With the identity smooth strategy, SwiGLU gate/up weights are also interleaved into non-persistent merged buffers and the single-stream ``attn | mlp -> proj_out`` input is quantized in one concatenating producer. Full-chain fusion requires ``smooth_strategy="identity"``; other smooth strategies (including the activation-smoothing PTQ path) fall back to epilogue-only fusion. The merged gate/up buffers duplicate the quantized gate and up weights (and their scales/LoRA-up/bias), so the fused SwiGLU path costs roughly the gate+up weight storage in extra GPU memory: for Qwen-Image 2.1 (32 layers, 12288-wide MLP) that is about 3.0 GiB of persistent buffers (measured compile peak increase 3.19 GiB on top of the 32.99 GiB baseline). They are non-persistent and excluded from ``state_dict``. SVDQ-FP8 fused MLP targets the FLUX dual-stream/single-stream GELU blocks and Qwen-Image 2.1 SwiGLU blocks, and is supported under ``torch.compile`` repeated-block compilation.
 
 **Quick start (CLI)**
 

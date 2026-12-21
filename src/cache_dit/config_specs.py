@@ -451,8 +451,10 @@ CACHE_PARAM_SPECS: Dict[str, Caster] = {
   "auto": _as_bool,
   # Probe with real tensors instead of fake ones, for forwards that read tensor values.
   "probe_fake": _as_bool,
-  # Which discovered stacks to cache: only the longest one, or every stack.
+  # Which discovered stacks to cache: only the longest one, or every stack above the size guard.
   "stacks_policy": _one_of(("longest", "all")),
+  # Automatic selection skips short stacks in a multi-stack transformer (0 disables the guard).
+  "min_stack_blocks": _non_negative_count,
 }
 # Short aliases of the DBCache knob names; every key is lowercase because `parse_param_pairs`
 # lowercases the raw keys.
@@ -521,6 +523,7 @@ QUANT_TYPE_ALIASES = {
   "float8": "float8_per_row",
   "fp8": "float8_per_row",
   "float8_wo": "float8_weight_only",
+  "nvfp4_wo": "nvfp4_weight_only",
   "int8_wo": "int8_weight_only",
   "int4_wo": "int4_weight_only",
 }

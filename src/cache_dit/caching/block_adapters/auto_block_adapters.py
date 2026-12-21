@@ -1820,12 +1820,24 @@ class AutoBlockAdapter(BlockAdapter):
   include_blocks_names: Optional[List[str]] = None
   exclude_blocks_names: Optional[List[str]] = None
 
-  # How many discovered stacks to cache when neither filter is given. `longest` caches only the
-  # longest homogeneous stack, so a short auxiliary stack (MiniMax-H3's two-block `token_refiner`)
-  # does not pollute the residual statistics; `all` caches every discovered stack (FLUX.1's double
-  # and single stacks are both cached by the handwritten adapter).
-  stacks_policy: str = dataclasses.field(default="longest",
+  # How many discovered stacks to cache when neither filter is given. `all` caches every
+  # discovered stack above the size guard below (FLUX.1's double and single stacks are both
+  # cached by the handwritten adapter); `longest` keeps its legacy behavior and caches only the
+  # longest stack without applying the size guard.
+  stacks_policy: str = dataclasses.field(default="all",
                                          metadata={"allowed_values": ["longest", "all"]})
+
+  # Size guard for automatic selection in a multi-stack transformer: stacks shorter than this
+  # are skipped (MiniMax-H3's two-block `token_refiner`, Lumina2's refiner stacks), because a
+  # short auxiliary stack adds noise to the residual statistics instead of paying for itself:
+  # a one-block stack can never hit, and a stack with no blocks beyond `Fn_compute_blocks`
+  # saves nothing either. The guard only bites when `stacks_policy="all"` and at least one stack
+  # reaches the threshold, so small models made solely of short
+  # stacks are still cached as a whole. Set 0 to disable, or name the stack explicitly through
+  # `include_blocks_names` to cache it regardless of its size. Note this is an absolute
+  # threshold: FLUX.2-klein-4B's five-block double stream is skipped too, unlike the handwritten
+  # adapter which caches both stacks.
+  min_stack_blocks: int = 8
 
   # Effective cache implementation, set before probing. Auto cache defaults to v2; an eager probe
   # targeting v1 must pass `cache_mode="v1"` at construction, and a deferred probe inherits the
@@ -1833,6 +1845,8 @@ class AutoBlockAdapter(BlockAdapter):
   cache_mode: Optional[str] = None
 
   def __post_init__(self):
+    if self.min_stack_blocks < 0:
+      raise ValueError(f"min_stack_blocks must be >= 0, got {self.min_stack_blocks}.")
     if not hasattr(self, "_requested_parallel_axes"):
       # Keep the axes of the `enable_cache` call this adapter was built in: a deferred probe runs
       # on the first inference, after the contextvar has been reset, and still has to resolve the
@@ -2371,7 +2385,9 @@ class AutoBlockAdapter(BlockAdapter):
         f"Probing {transformer.__class__.__name__} could not describe stack(s) {skipped}: the "
         "probe did not call each of their blocks exactly once, consecutively and in container "
         "order. Pass `probe_inputs`/`probe_fn` that exercise them, add them to "
-        "`exclude_blocks_names` to leave them uncached, or set the block adapter manually.")
+        "`exclude_blocks_names` (Python API only) to leave them uncached, use "
+        "`stacks_policy=\"longest\"` to cache only the longest stack instead (the CLI escape "
+        "hatch), or set the block adapter manually.")
 
     # Installed only once the adapter is known to be usable: a hook left behind by a failed probe
     # would refuse every later forward of a transformer that is not cached at all. The runtime
@@ -2509,10 +2525,14 @@ class AutoBlockAdapter(BlockAdapter):
   def _select_stacks(self, stacks: List[BlockStack], rejected: Dict[str, str]) -> List[BlockStack]:
     """Choose which discovered stacks to cache.
 
-    Explicit `include` / `exclude_blocks_names` win. By default only the **longest** homogeneous
-    stack is cached: a short auxiliary stack (MiniMax-H3's two-block `token_refiner`, which carries
-    no AdaLN parameters and only processes the text stream) adds noise to the residual statistics
-    instead of paying for itself. `max` keeps the first stack on a tie, so the choice is stable.
+    Explicit `include` / `exclude_blocks_names` win. Under `all`, the size guard drops stacks
+    shorter than `min_stack_blocks` from a multi-stack transformer, as long as at least one stack
+    reaches the threshold: a short auxiliary stack (MiniMax-H3's two-block `token_refiner`, which
+    carries no AdaLN parameters and only processes the text stream) adds noise to the residual
+    statistics instead of paying for itself, and a one-block stack can never hit. Models whose
+    stacks are all below the threshold skip the guard entirely, so small models stay cacheable.
+    `all` then caches every eligible stack; `longest` retains its legacy behavior and caches only
+    the longest unfiltered stack (`max` keeps the first stack on a tie, so the choice is stable).
 
     :param stacks: Candidate stacks that passed discovery.
     :param rejected: Stacks discovery rejected, keyed by name with the reason. Naming one of them is
@@ -2540,17 +2560,35 @@ class AutoBlockAdapter(BlockAdapter):
 
     if self.stacks_policy not in ("longest", "all"):
       raise ValueError(f"stacks_policy must be 'longest' or 'all', got {self.stacks_policy!r}.")
+
+    eligible = stacks
+    if self.stacks_policy == "all" and len(stacks) > 1 and self.min_stack_blocks > 0:
+      big = [stack for stack in stacks if len(stack.blocks) >= self.min_stack_blocks]
+      if big:
+        skipped = [
+          f"{stack.name} ({len(stack.blocks)} blocks)" for stack in stacks
+          if len(stack.blocks) < self.min_stack_blocks
+        ]
+        if skipped:
+          logger.info(f"Skipping short block stack(s) {skipped}: fewer than "
+                      f"min_stack_blocks={self.min_stack_blocks} blocks, so caching them would "
+                      "add noise to the residual statistics (and a one-block stack can never "
+                      "save compute). Pass the Python API's `include_blocks_names` to cache one "
+                      "anyway, or `min_stack_blocks=0` to disable this guard.")
+        eligible = big
+
     if self.stacks_policy == "all":
-      return stacks
-    if len(stacks) > 1:
-      longest = max(stacks, key=lambda stack: len(stack.blocks))
+      return eligible
+    if len(eligible) > 1:
+      longest = max(eligible, key=lambda stack: len(stack.blocks))
       logger.info(
         "Multiple block stacks discovered; caching only the longest one "
         f"('{longest.name}', {len(longest.blocks)} blocks). The others "
-        f"({[stack.name for stack in stacks if stack is not longest]}) are left uncached; "
-        "pass `stacks_policy='all'` or `include_blocks_names` to cache more than one.")
+        f"({[stack.name for stack in eligible if stack is not longest]}) are left uncached; "
+        "pass `stacks_policy='all'` (plus `min_stack_blocks=0` to retain short stacks) or "
+        "`include_blocks_names` to cache more than one.")
       return [longest]
-    return stacks
+    return eligible
 
   def _probe_fake_for(self, transformer: torch.nn.Module, probe_inputs: Dict[str, Any]) -> bool:
     """Decide whether the probe can run under FakeTensorMode.

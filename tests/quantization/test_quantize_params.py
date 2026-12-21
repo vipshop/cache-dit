@@ -123,6 +123,10 @@ def test_quantize_type_param() -> None:
       "quant_type": "float8_per_row",
       "text_encoder": "float8_weight_only"
     }),
+    ("nvfp4_wo,backend=cache_dit", {
+      "quant_type": "nvfp4_weight_only",
+      "backend": "cache_dit"
+    }),
   ],
 )
 def test_quantize_config_convenience_aliases(text, expected) -> None:

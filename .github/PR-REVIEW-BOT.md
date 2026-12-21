@@ -63,6 +63,8 @@ REPOSITORY=vipshop/cache-dit TRUSTED_ROOT="$(pwd)" GH_TOKEN="$(gh auth token)" \
 
 `SOURCE_ENV`、`HF_MODELS` 未设置时 workflow 仍可跑，但审查会把 GPU / 真实模型验证写进 `Not covered`。
 
+review job 的 checkout/preflight/run/finalize 步骤设置 `GIT_CONFIG_GLOBAL=${{ runner.temp }}/gitconfig-review`，隔离 runner 用户的全局 `~/.gitconfig`（例如失效镜像的 `insteadOf` / `pushInsteadOf` 重写），确保 checkout、mirror refresh 与 PR head fetch 走直接的 GitHub HTTPS 并保留 token 凭证路径；`MIRROR_REPO` 自身的 `origin` 也必须指向可达的 GitHub URL。
+
 ## 5. 仓库变量
 
 | 变量 | 默认 | 说明 |
@@ -112,6 +114,7 @@ GitHub 会在每个 step 开头把 workflow 里定义的 `env:` 打印进日志�
 | 评论后没有任何反应 | workflow 是否已合入默认分支；评论者是否在 `PR_REVIEW_ALLOWED_USERS` 名单内且为仓库 `admin`；命令是否在行首 |
 | 一直 `queued` | runner 是否在线且四个标签齐全 |
 | `codebuddy is not logged in` | 在 runner 上交互执行 `codebuddy` → `/login` |
+| Checkout 报 `Could not resolve host: ghfast.top` 或 git fetch 超时 | runner 用户 `~/.gitconfig` 或 `MIRROR_REPO` origin 还指向失效镜像；workflow 已用 `GIT_CONFIG_GLOBAL` 隔离，检查 mirror `origin` 与运行的是最新 main 版本 workflow |
 | review 未发布但 run 成功 | 看 `job-status.md` 的 `reason` 与 `logs/codebuddy.err` |
 | job 日志出现 `comes from a fork` | 正常：说明这是 fork PR，已由名单内管理员授权执行 |
 | job 日志仍打印 `HF_MODELS` / `MIRROR_REPO` 等变量 | 触发时的默认分支还是旧 workflow；或改了 runner `.env` 但没重启 runner |
