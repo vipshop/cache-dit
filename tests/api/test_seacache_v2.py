@@ -391,10 +391,13 @@ def test_v2_seacache_lifecycle_releases_providers_and_hits_again():
 
 
 def test_v2_seacache_transformer_only_infers_the_request_length_from_ab_schedule():
-  """A persistent transformer-only SeaCache rewrites `num_inference_steps` and installs lazily."""
+  """A persistent transformer-only SeaCache rewrites `num_inference_steps` and installs lazily.
+
+  Nine blocks leave one block beyond the eight-block Fn prefix so v2 has a skippable block.
+  """
 
   torch.manual_seed(0)
-  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=8)
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=9)
   config = _pipeline_sea_config(num_inference_steps=None)
   adapter = _adapter(transformer, ForwardPattern.Pattern_3)
   assert config.num_inference_steps is None

@@ -37,6 +37,30 @@ class CacheStats:
   parallelism_config: ParallelismConfig = None
   # Quantization Stats
   quantize_config: QuantizeConfig = None
+  # AutoBlockAdapter stack selection report.
+  auto_stack_report: dict = dataclasses.field(default_factory=dict)
+
+
+def _attach_auto_stack_report(source, blocks_stats: List[CacheStats],
+                              logging: bool) -> List[CacheStats]:
+  adapter = (source if isinstance(source, BlockAdapter) else getattr(
+    source, "_cache_dit_auto_adapter", None))
+  report = getattr(adapter, "_auto_stack_report", None)
+  if not report:
+    return blocks_stats
+  if blocks_stats:
+    blocks_stats[0].auto_stack_report = report
+    blocks_stats[-1].auto_stack_report = report
+  else:
+    blocks_stats = [CacheStats(auto_stack_report=report)]
+  if logging:
+    cached = [item["name"] for item in report["cached"]]
+    skipped = [f"{item['name']} ({item['reason']})" for item in report["skipped"]]
+    rejected = report["rejected"]
+    rejected_sample = [f"{item['name']}: {item['reason']}" for item in rejected[:3]]
+    logger.info(f"Auto stack selection: cached={cached}, skipped={skipped}, "
+                f"rejected={len(rejected)} ({rejected_sample})")
+  return blocks_stats
 
 
 def summary(
@@ -97,7 +121,7 @@ def summary(
       if (stats.cache_options or stats.parallelism_config or stats.quantize_config)
     ]
 
-    return blocks_stats if len(blocks_stats) else [CacheStats()]
+    return _attach_auto_stack_report(adapter_or_others, blocks_stats, logging)
 
   # BlockAdapter, which will have cache stats for each unique blocks and transformers.
   adapter = adapter_or_others
@@ -120,7 +144,9 @@ def summary(
       ))
 
   # Add the overall transformer-level stats at the end of the list.
-  for transformer in BlockAdapter.flatten(adapter.transformer):
+  transformers = (adapter.transformer
+                  if isinstance(adapter.transformer, list) else [adapter.transformer])
+  for transformer in BlockAdapter.flatten(transformers):
     blocks_stats.append(_summary(
       transformer,
       details=details,
@@ -133,7 +159,7 @@ def summary(
     if (stats.cache_options or stats.parallelism_config or stats.quantize_config)
   ]
 
-  return blocks_stats if len(blocks_stats) else [CacheStats()]
+  return _attach_auto_stack_report(adapter_or_others, blocks_stats, logging)
 
 
 def strify(

@@ -352,13 +352,13 @@ adapter 的模型」用的。启动时不探针：首次推理会把 pipeline �
 compile 推迟到探针找到 repeated blocks 之后。
 
 默认 `stacks_policy=all` 缓存全部已发现栈；`stacks_policy=longest` 只缓存最长栈，同长度保留发现顺序的
-第一条。多栈 transformer 里 `min_stack_blocks=8` 会跳过短栈（MiniMax-H3 的 2-block `token_refiner`、
-Lumina2 的 refiner 栈）：短栈只添噪声且单块栈省不了任何计算；过滤只对 `all` 生效，`longest`
-保持旧的未过滤行为；只有存在达到阈值的栈时过滤才生效，全小栈模型整体仍可缓存；
-`min_stack_blocks=0` 关闭。阈值是绝对值：FLUX.2-klein-4B 的 5-block 双流栈
-也会被跳过（手写 adapter 缓存两栈），需要时用 `include_blocks_names` 或调低阈值。显式
-`include_blocks_names` / `exclude_blocks_names` 优先于该策略与尺寸过滤。`probe_fake=false` 用真张量探针，
-适用于 forward 读取张量值（如 `.item()`）的模型；meta-device 权重会自动使用真张量。
+第一条。多栈 transformer 里 `min_stack_blocks=4` 会跳过短栈（MiniMax-H3 的 2-block `token_refiner`、
+Lumina2 的 refiner 栈），同时保留 FLUX.2-klein-4B 的 5-block 双流栈；过滤只对 `all` 生效，
+`longest` 保持旧的未过滤行为；只有存在达到阈值的栈时过滤才生效，全小栈模型整体仍可缓存；
+`min_stack_blocks=0` 关闭。自动选择会排除零省算的单块栈，显式 v2 配置要求 `Fn + Bn < N`。显式
+`include_blocks_names` / `exclude_blocks_names` 优先于该策略与尺寸过滤，CLI 里多个 dotted stack 名用
+`+` 分隔。`probe_fake=false` 用真张量探针，适用于 forward 读取张量值（如 `.item()`）的模型；
+meta-device 权重会自动使用真张量。
 
 ```bash
 # 未注册的单栈模型：默认 all 即可（单栈无选择问题）。
@@ -366,7 +366,7 @@ python3 -m cache_dit.generate /path/to/custom-model --task T2I \
   --cache-config 'DBCache,rdt=0.12,auto=True' \
   --sampling-config 'height=1024,width=1024,steps=28,seed=0'
 
-# MiniMax-H3：真张量探针，min_stack_blocks=8 自动排除 2-block token_refiner，只缓存 50-block 主栈。
+# MiniMax-H3：真张量探针，min_stack_blocks=4 自动排除 2-block token_refiner，只缓存 50-block 主栈。
 python3 -m cache_dit.serve /path/to/MiniMax-H3 \
   --cache-config 'DBCache,rdt=0.12,auto=True,probe_fake=false' --port 8000
 

@@ -112,6 +112,13 @@ def _plus_list(text: str) -> list:
   return [item.strip() for item in text.split("+") if item.strip()]
 
 
+def _plus_names(text: str) -> list:
+  names = _plus_list(text)
+  if not names or any(not item.strip() for item in text.split("+")):
+    raise ValueError(f"expects non-empty names separated by '+', got '{text}'.")
+  return names
+
+
 def _snake(text: str) -> str:
   return text.strip().lower().replace("-", "_")
 
@@ -467,6 +474,9 @@ CACHE_PARAM_SPECS: Dict[str, Caster] = {
   "stacks_policy": _one_of(("longest", "all")),
   # Automatic selection skips short stacks in a multi-stack transformer (0 disables the guard).
   "min_stack_blocks": _non_negative_count,
+  # Plus-separated dotted stack names, e.g. exclude_blocks_names=mode_blocks.image+txt_mode_blocks.
+  "include_blocks_names": _plus_names,
+  "exclude_blocks_names": _plus_names,
 }
 # Short aliases of the DBCache knob names; every key is lowercase because `parse_param_pairs`
 # lowercases the raw keys.

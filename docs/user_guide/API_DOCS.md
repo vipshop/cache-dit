@@ -237,7 +237,7 @@ This function seamlessly integrates with both standard diffusion pipelines and c
   `requires_real_probe` — Qwen-Image 2.1 does — and meta-device weights, offload hooks and AdaLN
   plan caching force real tensors automatically; placement-only `device_map` hooks stay on the fake
   path), `stacks_policy` (`"all"`, default, or
-  `"longest"`), `min_stack_blocks` (int, default 8, 0 disables), and `include_blocks_names` /
+  `"longest"`), `min_stack_blocks` (int, default 4, 0 disables), and `include_blocks_names` /
   `exclude_blocks_names` (list of dotted stack paths). By default every discovered stack above the
   size guard is cached, so FLUX.1 caches both its double and single stacks, while short auxiliary
   stacks such as MiniMax-H3's `token_refiner` are skipped; the guard only applies when at least
