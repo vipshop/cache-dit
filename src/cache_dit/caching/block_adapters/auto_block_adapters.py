@@ -1100,7 +1100,7 @@ def _loop_stream_state(
   :param stream_names: Block parameter names carrying the cacheable streams.
   :param stack_name: Dotted attribute path of the block stack, when known.
   :param aliases: Local alias names for the stack.
-  :returns:`(stream_paths, evolving_targets)`.
+  :returns: Tuple of `(stream_paths, evolving_targets)`.
   """
 
   stream_paths = set(stream_names)
