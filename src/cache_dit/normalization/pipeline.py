@@ -203,8 +203,10 @@ def refresh_normalization_state_dict_digest(model) -> Optional[NormalizationReco
   Quantizers such as native FP8/NVFP4/FP6 replace linear submodules and add packed buffers,
   which legitimately changes state_dict keys after normalization. Refreshing the recorded
   post-normalization key digest keeps subsequent drift detection active while letting the
-  normalized surface validate the quantized model. Transformations that also rewrite block
-  forward signatures (for example SVDQ fused MLP) still fail the signature guard.
+  normalized surface validate the quantized model. Rewrites that change a top-level normalized
+  block's forward signature (for example SVDQ fused MLP on FLUX-family blocks) still fail the
+  signature guard; fusions applied only inside a block (for example on a FeedForward submodule)
+  are outside that signature check.
 
   :param model: Module carrying an optional `NormalizationRecord`.
   :returns: The updated record, or None when the module is not normalized.

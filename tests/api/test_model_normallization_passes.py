@@ -310,6 +310,60 @@ def test_quantize_refreshes_normalization_digest_for_structural_backend(monkeypa
   validate_normalization_record(transformer, contract)
 
 
+def test_quantize_digest_refresh_keeps_surface_signature_guard(monkeypatch):
+  """Digest refresh must not bypass a rewritten normalized block forward signature."""
+
+  import sys
+  from types import SimpleNamespace
+
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.dispatch import quantize
+
+  transformer = _NormTransformer()
+  contract = V2Contract(normalized_surface=_normalized_contract("test.surface"))
+  ModelNormalizer().normalize(transformer, (PassRef("test.signature", 1), ),
+                              surface_id="test.surface")
+
+  def fused_block_forward(*args, **kwargs):
+    return args[1], None
+
+  def fake_quantize_ao(module, config, **kwargs):
+    module.transformer_blocks[0].forward = fused_block_forward
+    return module
+
+  monkeypatch.setitem(sys.modules, "cache_dit.quantization.torchao",
+                      SimpleNamespace(quantize_ao=fake_quantize_ao))
+  quantize(transformer, SimpleNamespace(backend=QuantizeBackend.TORCHAO))
+  with pytest.raises(NormalizationGuardError, match="model surface changed"):
+    validate_normalization_record(transformer, contract)
+
+
+def test_quantize_digest_refresh_allows_inner_block_fusion(monkeypatch):
+  """Inner-module fusion outside top-level block forwards stays valid after refresh."""
+
+  import sys
+  from types import SimpleNamespace
+
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.dispatch import quantize
+
+  transformer = _NormTransformer()
+  contract = V2Contract(normalized_surface=_normalized_contract("test.surface"))
+  ModelNormalizer().normalize(transformer, (PassRef("test.signature", 1), ),
+                              surface_id="test.surface")
+
+  def fake_quantize_ao(module, config, **kwargs):
+    block = module.transformer_blocks[0]
+    block.ff = torch.nn.Linear(4, 4)
+    block.ff.forward = lambda hidden: hidden
+    return module
+
+  monkeypatch.setitem(sys.modules, "cache_dit.quantization.torchao",
+                      SimpleNamespace(quantize_ao=fake_quantize_ao))
+  quantize(transformer, SimpleNamespace(backend=QuantizeBackend.TORCHAO))
+  validate_normalization_record(transformer, contract)
+
+
 def test_quantize_digest_refresh_is_skipped_without_normalization(monkeypatch):
   """Quantizing an unnormalized transformer must not create a normalization record."""
 
