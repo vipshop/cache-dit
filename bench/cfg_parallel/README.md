@@ -54,7 +54,3 @@ excludes prompt encoding and includes the decoded output and applicable VAE
 conditioning. Compare uncached runs first, then report approximate-cache results
 and observed cache hits separately. The aggregator checks case fingerprints and
 the latent capture scope. The metric tool requires `scikit-image` for SSIM.
-
-[Historical December 4 measurements](results_20261204.json) contain the full
-matrix results, including peak memory and output hashes. Those measurements were
-collected against upstream `6ea9292` on RTX 5090 GPUs.
