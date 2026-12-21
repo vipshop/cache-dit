@@ -1,4 +1,5 @@
-# CPU-only coverage for the cache v2 test suites (test_cache_v2, test_cache_v2_basic_functors,
+# CPU-only coverage for the cache v2 test suites (test_cache_v2, test_cache_v2_calibrators,
+# test_cache_v2_quant_offload, test_cache_v2_basic_functors,
 # test_cache_v2_kv_functors, test_cache_v2_state_functors, test_cache_v2_stream_functors,
 # test_cache_v2_auto_guards, test_model_normallization_passes, test_cache_v2_normalized_passes
 # and test_seacache_v2) and the AutoBlockAdapter probe/cache wiring suite. Keep this file
@@ -82,6 +83,18 @@ jobs:
         run: |
           cd tests
           pytest api/test_cache_v2.py -v -s
+
+      - name: Run Cache V2 Calibrators CPU Tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        run: |
+          cd tests
+          pytest api/test_cache_v2_calibrators.py -v -s
+
+      - name: Run Cache V2 Quant Offload CPU Tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        run: |
+          cd tests
+          pytest api/test_cache_v2_quant_offload.py -v -s
 
       - name: Run Cache V2 Basic Functors CPU Tests (pytest)
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}

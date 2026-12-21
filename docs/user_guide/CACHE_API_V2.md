@@ -421,7 +421,7 @@ is no longer required.)
 - FLUX.1-dev with `auto=True` caches both stacks under the default `all` policy, each with its own
   context and Fn decision (120 cached replays total across the two stacks, 60 each). The explicit
   `stacks_policy=longest` policy caches only `single_transformer_blocks`, whose residual diff
-  stays above 0.12, yielding zero hits; the `min_stack_blocks` guard (default 8) keeps short
+  stays above 0.12, yielding zero hits; the `min_stack_blocks` guard (default 4) keeps short
   auxiliary stacks such as MiniMax-H3's `token_refiner` out of the automatic selection.
 - Qwen-Image 2.1 `auto=True` applies the registered normalization recipe before parallelism, so
   its deferred probe lands on the `qwen_image21.cp` surface instead of the CP planner's legacy
@@ -570,20 +570,24 @@ against the same model's no-cache `stock` arm (skimage, uint8 BGR).
 
 - Deferred and eager auto probes are pixel-identical on FLUX.1-dev and FLUX.2-klein-4B (PSNR inf,
   identical stats), confirming that the deferred probe resolves the same stacks and contract.
+- The FLUX.2-klein-4B `auto` row above used the former default `min_stack_blocks=8`, which skipped
+  the 5-block double stream. The current default is 4 and retains that stream, matching the
+  `min_stack_blocks=0` row's stack selection.
 - The 4-step FLUX.2-klein and 6-step MiniMax-H3-Image `rdt=1e9` arms are stress tests (the
   threshold never forces compute; FLUX.2-klein hits all available steps, while H3-Image's
   `cached_steps=6` of 12 is capped by the preset's `max_continuous_cached_steps=1`); their `mc=0`
   twins are bit-exact, and the 4-step FLUX.2-klein `rdt=0.12` arm logs the zero-cache warning
   (`ran 4 step(s) and hit the cache 0 times ...`) with a bit-exact PNG.
-- FLUX.3's default auto probe skips its 5-block `mode_blocks.image` / `image_cond` /
-  `txt_mode_blocks` stacks via `min_stack_blocks=8` and caches only the 28-block
-  `single_transformer_blocks`; `stacks_policy=longest` is identical. The CLI has no
-  `include_blocks_names` / `exclude_blocks_names` flags, so custom stack selection stays a Python
-  API feature.
+- The FLUX.3 rows used `min_stack_blocks=8` to skip the 5-block `mode_blocks.image` / `image_cond`
+  / `txt_mode_blocks` stacks and cache only `single_transformer_blocks`. The current default is 4;
+  to preserve that selection, pass
+  `exclude_blocks_names=mode_blocks.image+mode_blocks.image_cond+txt_mode_blocks` (the same
+  plus-separated syntax works in `--cache-config`). In particular, explicitly exclude an optional
+  stack such as `mode_blocks.image_cond` when the request does not execute it.
 - Wan2.2 has two denoisers (stats listed high-noise then low-noise); its `mc=0` arm uses the
   `wan2.1_t2v` selector with the same weights to bypass the Wan2.2 CLI preset that overrides
   explicit `mc`/`ws`, and its mp4 is sha-identical to stock. MiniMax-H3's auto probe skips the
-  2-block `token_refiner` via `min_stack_blocks=8`; auto and registered v2 produce a sha-identical
+  2-block `token_refiner` via `min_stack_blocks=4`; auto and registered v2 produce a sha-identical
   mp4, and `mc=0` matches stock bit for bit. H3 stats cover 50 total steps (1 counted warmup step
   + 49 measured steps; 50 blocks × 50 = 2500). The deferred H3 and H3-Image probes log a captured
   `_ProbeCaptured` traceback from the modular pipeline, which is expected and exits 0.

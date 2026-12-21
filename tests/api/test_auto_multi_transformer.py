@@ -110,6 +110,9 @@ def test_both_denoisers_cache_their_own_steps():
 
   assert pipe.per_step == [NUM_BLOCKS, 2, NUM_BLOCKS, 2], f"unexpected trace: {pipe.per_step}"
   assert len(pipe.calls) == 2 * PROBE_CALLS + sum(pipe.per_step)
+  report = cache_dit.summary(pipe, logging=False)[-1].auto_stack_report
+  assert len(report["cached"]) == 2
+  assert {item["transformer"] for item in report["cached"]} == {"_Transformer"}
 
 
 def test_disable_through_the_second_denoiser_releases_the_deferred_wrapper():

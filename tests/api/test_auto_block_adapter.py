@@ -307,7 +307,7 @@ def _make_stack_transformer(sizes: dict) -> torch.nn.Module:
 def test_default_policy_caches_all_stacks_when_every_stack_is_small():
   """All-short models skip the size guard entirely, so the default caches every stack."""
   probe = dict(hidden_states=torch.randn(1, 8, 16))
-  transformer = _make_stack_transformer({"transformer_blocks": 4, "extra_blocks": 2})
+  transformer = _make_stack_transformer({"transformer_blocks": 3, "extra_blocks": 2})
 
   adapter = AutoBlockAdapter(transformer=transformer, probe_inputs=probe)
   assert adapter.blocks_name == ["transformer_blocks", "extra_blocks"]
@@ -327,12 +327,11 @@ def test_default_policy_caches_all_stacks_when_every_stack_is_small():
       "transformer_blocks": 8,
       "extra_blocks": 2
     }, ["transformer_blocks"]),
-    # FLUX.2-klein-4B's shape: the five-block double stream falls below the absolute threshold,
-    # so unlike the handwritten adapter only the 20-block single stream is cached.
+    # FLUX.2-klein-4B's shape: the default four-block threshold retains both stacks.
     ({
       "transformer_blocks": 5,
       "extra_blocks": 20
-    }, ["extra_blocks"]),
+    }, ["transformer_blocks", "extra_blocks"]),
   ])
 def test_default_policy_skips_short_stacks_above_the_size_guard(sizes, expected):
   probe = dict(hidden_states=torch.randn(1, 8, 16))
@@ -345,7 +344,7 @@ def test_default_policy_skips_short_stacks_above_the_size_guard(sizes, expected)
   assert unguarded.blocks_name == list(sizes)
 
   longest = AutoBlockAdapter(transformer=transformer, probe_inputs=probe, stacks_policy="longest")
-  assert longest.blocks_name == expected
+  assert longest.blocks_name == [max(sizes, key=sizes.get)]
 
 
 def test_min_stack_blocks_discriminates_candidates():
@@ -377,6 +376,43 @@ def test_explicit_stack_filters_override_the_size_guard():
                               probe_inputs=probe,
                               exclude_blocks_names=["transformer_blocks"])
   assert excluded.blocks_name == ["extra_blocks"]
+
+
+def test_auto_rejects_only_one_block_stacks_as_zero_savings():
+  probe = dict(hidden_states=torch.randn(1, 8, 16))
+  transformer = _make_stack_transformer({"transformer_blocks": 1})
+  with pytest.raises(ValueError, match="zero-savings one-block"):
+    AutoBlockAdapter(transformer=transformer, probe_inputs=probe)
+
+
+def test_auto_stack_report_is_structured_in_summary():
+  import cache_dit
+
+  probe = dict(hidden_states=torch.randn(1, 8, 16))
+  transformer = _make_stack_transformer({"transformer_blocks": 5, "extra_blocks": 2})
+  adapter = AutoBlockAdapter(transformer=transformer, probe_inputs=probe)
+
+  report = adapter._auto_stack_report
+  assert [item["name"] for item in report["cached"]] == ["transformer_blocks"]
+  assert report["skipped"] == [{
+    "name": "extra_blocks",
+    "blocks": 2,
+    "reason": "fewer than min_stack_blocks=4",
+    "transformer": "StackTransformer",
+  }]
+  assert cache_dit.summary(adapter, logging=False)[0].auto_stack_report == report
+
+  pipe, _ = _deferred_pipe()
+  cache_dit.enable_cache(pipe,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1),
+                         auto=True)
+  pipe(steps=2)
+  pipeline_report = cache_dit.summary(pipe, logging=False)[-1].auto_stack_report
+  assert [item["name"] for item in pipeline_report["cached"]] == ["transformer_blocks"]
+  cache_dit.disable_cache(pipe)
 
 
 def test_min_stack_blocks_rejects_negative_values():
@@ -414,7 +450,7 @@ def test_size_guard_logs_skipped_stacks_with_block_counts(caplog, monkeypatch):
   assert adapter.blocks_name == ["transformer_blocks"]
   assert "Skipping short block stack" in caplog.text
   assert "extra_blocks (2 blocks)" in caplog.text
-  assert "min_stack_blocks=8" in caplog.text
+  assert "min_stack_blocks=4" in caplog.text
 
 
 def test_longest_policy_escapes_an_unreached_stack():
@@ -439,7 +475,7 @@ def test_longest_policy_escapes_an_unreached_stack():
   with pytest.raises(ValueError, match="could not describe.*extra_blocks") as excinfo:
     AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe)
   assert '`stacks_policy="longest"`' in str(excinfo.value)
-  assert "CLI escape hatch" in str(excinfo.value)
+  assert "exclude_blocks_names=stack.a+stack.b" in str(excinfo.value)
 
   adapter = AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe, stacks_policy="longest")
   assert adapter.blocks_name == ["transformer_blocks"]
@@ -525,7 +561,8 @@ def test_ambiguous_hidden_output_order_raises():
 
   with pytest.raises(ValueError, match="hidden states"):
     AutoBlockAdapter(transformer=AmbiguousTransformer(),
-                     probe_inputs=dict(hidden_states=torch.randn(1, 8, 16)))
+                     probe_inputs=dict(hidden_states=torch.randn(1, 8, 16)),
+                     include_blocks_names=["transformer_blocks"])
 
 
 def test_no_block_stack_raises():
@@ -1175,7 +1212,7 @@ def test_module_dict_key_order_survives_a_cached_forward():
 
   cache_dit.enable_cache(adapter,
                          cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
-                                                              Bn_compute_blocks=1,
+                                                              Bn_compute_blocks=0,
                                                               residual_diff_threshold=1e9,
                                                               max_warmup_steps=1))
 
@@ -1565,7 +1602,7 @@ def test_deferred_probe_does_not_advance_the_global_rng():
   adapter = AutoBlockAdapter(pipe=probed)
   cache_dit.enable_cache(adapter,
                          cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
-                                                              Bn_compute_blocks=1,
+                                                              Bn_compute_blocks=0,
                                                               residual_diff_threshold=1e9,
                                                               max_warmup_steps=1))
   torch.manual_seed(1234)
@@ -1600,7 +1637,7 @@ def test_deferred_probe_does_not_advance_an_explicit_generator():
   adapter = AutoBlockAdapter(pipe=probed)
   cache_dit.enable_cache(adapter,
                          cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
-                                                              Bn_compute_blocks=1,
+                                                              Bn_compute_blocks=0,
                                                               residual_diff_threshold=1e9,
                                                               max_warmup_steps=1))
   actual = probed(torch.Generator().manual_seed(1234))
@@ -1629,7 +1666,7 @@ def test_deferred_probe_restores_a_generator_passed_in_a_list():
   adapter = AutoBlockAdapter(pipe=probed)
   cache_dit.enable_cache(adapter,
                          cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
-                                                              Bn_compute_blocks=1,
+                                                              Bn_compute_blocks=0,
                                                               residual_diff_threshold=1e9,
                                                               max_warmup_steps=1))
   actual = probed([torch.Generator().manual_seed(7), torch.Generator().manual_seed(8)])
@@ -2117,6 +2154,85 @@ def test_after_probe_callbacks_run_in_order_after_the_cache_is_installed():
   assert ran == [("first", True), ("second", True)]
 
 
+def test_after_probe_callback_failure_is_sticky_until_disable():
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+  adapter = AutoBlockAdapter(pipe=pipe)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  ran = []
+
+  def fail_compile():
+    raise ValueError("compile boom")
+
+  adapter._after_probe_callbacks = [
+    lambda: ran.append("first"),
+    fail_compile,
+    lambda: ran.append("second"),
+  ]
+
+  with pytest.raises(ValueError, match="compile boom"):
+    pipe(steps=1)
+  assert ran == ["first"]
+  with pytest.raises(RuntimeError, match="after-probe initialization failed.*1 callback"):
+    pipe(steps=1)
+  assert ran == ["first"]
+
+  cache_dit.disable_cache(pipe)
+  assert adapter._after_probe_callbacks == []
+  pipe(steps=1)
+  assert pipe.per_step == [4]
+
+
+def test_after_probe_callback_failure_reaches_waiting_threads():
+  import threading
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+  adapter = AutoBlockAdapter(pipe=pipe)
+  cache_dit.enable_cache(adapter,
+                         cache_config=cache_dit.DBCacheConfig(Fn_compute_blocks=1,
+                                                              Bn_compute_blocks=1,
+                                                              residual_diff_threshold=1e9,
+                                                              max_warmup_steps=1))
+  entered = threading.Event()
+  finish = threading.Event()
+
+  def fail_compile():
+    entered.set()
+    assert finish.wait(timeout=5)
+    raise ValueError("compile boom")
+
+  adapter._after_probe_callbacks = [fail_compile]
+  errors = []
+
+  def invoke():
+    try:
+      pipe(steps=1)
+    except BaseException as exc:
+      errors.append(exc)
+
+  first = threading.Thread(target=invoke)
+  first.start()
+  assert entered.wait(timeout=5)
+  second = threading.Thread(target=invoke)
+  second.start()
+  finish.set()
+  first.join(timeout=5)
+  second.join(timeout=5)
+
+  assert not first.is_alive() and not second.is_alive()
+  assert sum(isinstance(exc, ValueError) for exc in errors) == 1
+  assert sum(isinstance(exc, RuntimeError) for exc in errors) == 1
+  cache_dit.disable_cache(pipe)
+  pipe(steps=1)
+  assert pipe.per_step == [4]
+
+
 def test_cli_cache_config_parses_auto():
   """`--cache-config 'auto=true'` must reach `args.auto`.
 
@@ -2139,22 +2255,27 @@ def test_cli_cache_config_parses_auto():
 
 
 def test_cli_cache_config_parses_probe_knobs():
-  """`probe_fake`, `stacks_policy` and `min_stack_blocks` must reach the parsed args."""
+  """Auto probe and stack-selection options must reach the parsed args."""
   from cache_dit.cli import utils as cli_utils
 
   parser = cli_utils.get_args(parse=False)
   args = cli_utils.maybe_postprocess_args(
-    parser.parse_args(
-      ["--cache-config",
-       "DBCache,auto=true,probe_fake=false,stacks_policy=all,min_stack_blocks=4"]))
+    parser.parse_args([
+      "--cache-config",
+      "DBCache,auto=true,probe_fake=false,stacks_policy=all,min_stack_blocks=4,"
+      "include_blocks_names=transformer_blocks+extra_blocks,"
+      "exclude_blocks_names=mode_blocks.image+txt_mode_blocks",
+    ]))
 
   assert (args.auto, args.probe_fake, args.stacks_policy) == (True, False, "all")
   assert args.min_stack_blocks == 4
+  assert args.include_blocks_names == ["transformer_blocks", "extra_blocks"]
+  assert args.exclude_blocks_names == ["mode_blocks.image", "txt_mode_blocks"]
 
   args = cli_utils.maybe_postprocess_args(parser.parse_args(["--cache-config",
                                                              "DBCache,auto=true"]))
   assert (args.probe_fake, args.stacks_policy) == (True, "all")
-  assert args.min_stack_blocks == 8
+  assert args.min_stack_blocks == 4
 
   with pytest.raises(Exception):
     cli_utils.maybe_postprocess_args(
@@ -2162,6 +2283,12 @@ def test_cli_cache_config_parses_probe_knobs():
   with pytest.raises(Exception):
     cli_utils.maybe_postprocess_args(
       parser.parse_args(["--cache-config", "DBCache,min_stack_blocks=-1"]))
+  with pytest.raises(ValueError, match="non-empty names"):
+    cli_utils.maybe_postprocess_args(
+      parser.parse_args(["--cache-config", "DBCache,include_blocks_names="]))
+  with pytest.raises(ValueError, match="non-empty names"):
+    cli_utils.maybe_postprocess_args(
+      parser.parse_args(["--cache-config", "DBCache,exclude_blocks_names=a++b"]))
 
 
 def test_enable_cache_forwards_python_auto_probe_options():
@@ -2173,16 +2300,18 @@ def test_enable_cache_forwards_python_auto_probe_options():
                          cache_config=cache_dit.DBCacheConfig(),
                          auto=True,
                          stacks_policy="longest",
-                         min_stack_blocks=4)
+                         min_stack_blocks=4,
+                         include_blocks_names=["transformer_blocks"])
   try:
     adapter = pipe._cache_dit_auto_adapter
     assert (adapter.stacks_policy, adapter.min_stack_blocks) == ("longest", 4)
+    assert adapter.include_blocks_names == ["transformer_blocks"]
   finally:
     cache_dit.disable_cache(pipe)
 
 
 @pytest.mark.parametrize("probe_options,expected_probe_fields", [
-  ("", ("all", 8)),
+  ("", ("all", 4)),
   (",stacks_policy=longest,min_stack_blocks=4", ("longest", 4)),
 ])
 def test_optimize_forwards_auto_and_defers_transformer_compile(monkeypatch, probe_options,

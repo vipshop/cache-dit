@@ -105,7 +105,7 @@ downstreams depend on:
   raises where the prefix match used to work. The old selection is kept as
   `BlockAdapter._legacy_auto_block_adapter` but is no longer reached. Which stacks get cached is
   configurable via `stacks_policy` (`"all"` by default, `"longest"` to cache only the longest
-  stack without size filtering) and `min_stack_blocks` (default 8, 0 disables): under `"all"`,
+  stack without size filtering) and `min_stack_blocks` (default 4, 0 disables): under `"all"`,
   short stacks in a multi-stack transformer are skipped whenever at least one stack reaches it, and
   explicit `include_blocks_names` / `exclude_blocks_names` win over the guard. Auto
   cache now defaults to v2 for both eager and deferred probes; pass `cache_mode="v1"` to an eager
@@ -121,7 +121,7 @@ downstreams depend on:
   installed once per pipeline -- call `disable_cache` before reconfiguring. `probe_fake=False`
   (real-tensor probe) and `stacks_policy` / `min_stack_blocks` are accepted both as `enable_cache`
   keywords and as `--cache-config` keys; `include_blocks_names` / `exclude_blocks_names` are
-  accepted as `enable_cache` keywords.
+  accepted in both places too, with `+` separating multiple dotted stack names on the CLI.
 - `enable_cache(BlockAdapter(..., auto=True), cache_config=...)` now returns the **probed,
   normalized** `AutoBlockAdapter`, not the adapter the caller passed in. The caller's own object
   stays unpopulated (`blocks is None`), so a downstream that keeps using its own reference must

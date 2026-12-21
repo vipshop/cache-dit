@@ -83,10 +83,11 @@ class BlockCoordinator:
       raise ValueError("cache v2 does not support SoftCache's transformer-level padded calls.")
     if self.num_blocks == 0:
       raise ValueError(f"cache v2 cannot install an empty stack '{self.blocks_name}'.")
-    if self.fn < 1 or self.bn < 0 or self.fn + self.bn > self.num_blocks:
+    if self.fn < 1 or self.bn < 0 or self.fn + self.bn >= self.num_blocks:
       raise ValueError(
         f"Invalid cache v2 Fn/Bn for '{self.blocks_name}': Fn={self.fn}, Bn={self.bn}, "
-        f"N={self.num_blocks}; require Fn >= 1, Bn >= 0 and Fn + Bn <= N.")
+        f"N={self.num_blocks}; require Fn >= 1, Bn >= 0 and Fn + Bn < N so at least one "
+        "block can be skipped. Reduce Fn/Bn or disable caching for this zero-savings stack.")
 
   def _refresh_cache_config(self) -> None:
     self._set_context()

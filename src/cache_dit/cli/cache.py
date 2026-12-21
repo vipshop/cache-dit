@@ -254,7 +254,9 @@ def _resolve_cli_cache_params(args) -> None:
   # Which discovered stacks to cache: all above the size guard (default) or only the longest.
   args.stacks_policy = fields.get("stacks_policy", "all")
   # Automatic selection skips stacks shorter than this in a multi-stack transformer (0 disables).
-  args.min_stack_blocks = fields.get("min_stack_blocks", 8)
+  args.min_stack_blocks = fields.get("min_stack_blocks", 4)
+  args.include_blocks_names = fields.get("include_blocks_names")
+  args.exclude_blocks_names = fields.get("exclude_blocks_names")
 
   if args.seacache_feature_shape is not None:
     if not args.seacache:

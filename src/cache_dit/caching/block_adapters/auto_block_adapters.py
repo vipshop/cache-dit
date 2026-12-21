@@ -2428,15 +2428,13 @@ class AutoBlockAdapter(BlockAdapter):
 
   # Size guard for automatic selection in a multi-stack transformer: stacks shorter than this
   # are skipped (MiniMax-H3's two-block `token_refiner`, Lumina2's refiner stacks), because a
-  # short auxiliary stack adds noise to the residual statistics instead of paying for itself:
-  # a one-block stack can never hit, and a stack with no blocks beyond `Fn_compute_blocks`
-  # saves nothing either. The guard only bites when `stacks_policy="all"` and at least one stack
-  # reaches the threshold, so small models made solely of short
-  # stacks are still cached as a whole. Set 0 to disable, or name the stack explicitly through
-  # `include_blocks_names` to cache it regardless of its size. Note this is an absolute
-  # threshold: FLUX.2-klein-4B's five-block double stream is skipped too, unlike the handwritten
-  # adapter which caches both stacks.
-  min_stack_blocks: int = 8
+  # short auxiliary stack adds noise to the residual statistics instead of paying for itself.
+  # The guard only bites when `stacks_policy="all"` and at least one stack reaches the threshold,
+  # so small models made solely of short stacks are still cached as a whole. Set 0 to disable, or
+  # name the stack explicitly through `include_blocks_names` to cache it regardless of its size.
+  # The default retains FLUX.2-klein-4B's five-block double stream, matching the handwritten
+  # adapter; one-block stacks are always excluded from automatic v2 selection as zero-savings.
+  min_stack_blocks: int = 4
 
   # Effective cache implementation, set before probing. Auto cache defaults to v2; an eager probe
   # targeting v1 must pass `cache_mode="v1"` at construction, and a deferred probe inherits the
@@ -2654,6 +2652,7 @@ class AutoBlockAdapter(BlockAdapter):
     all_blocks_name: List[List[str]] = []
     all_patterns: List[List[ForwardPattern]] = []
     all_observed_names: List[Set[str]] = []
+    self._auto_stack_reports = []
     for index, transformer in enumerate(transformers):
       try:
         blocks, blocks_name, patterns, observed_names = self._probe_one(
@@ -3047,8 +3046,16 @@ class AutoBlockAdapter(BlockAdapter):
                        f"with a '{hidden_name}' parameter; if this model names it "
                        "differently, set the block adapter manually.")
 
-    selected = self._select_stacks(stacks, rejected)
+    selected = self._select_stacks(stacks, rejected, transformer)
     if not selected:
+      if (normalize_cache_mode(self.cache_mode) == "v2" and self.include_blocks_names is None
+          and self.exclude_blocks_names is None
+          and all(len(stack.blocks) == 1 for stack in stacks)):
+        raise ValueError(
+          f"AutoBlockAdapter found only zero-savings one-block stack(s) on "
+          f"{transformer.__class__.__name__}: {[stack.name for stack in stacks]}. Cache v2 "
+          "requires at least one skippable block; disable caching for this transformer or use a "
+          "manual adapter with a stack containing at least two blocks.")
       raise ValueError(f"No block stack left after filtering on {transformer.__class__.__name__} "
                        f"(include={self.include_blocks_names}, "
                        f"exclude={self.exclude_blocks_names}); set the block adapter manually.")
@@ -3103,9 +3110,9 @@ class AutoBlockAdapter(BlockAdapter):
         f"Probing {transformer.__class__.__name__} could not describe stack(s) {skipped}: the "
         "probe did not call each of their blocks exactly once, consecutively and in container "
         "order. Pass `probe_inputs`/`probe_fn` that exercise them, add them to "
-        "`exclude_blocks_names` (Python API only) to leave them uncached, use "
-        "`stacks_policy=\"longest\"` to cache only the longest stack instead (the CLI escape "
-        "hatch), or set the block adapter manually.")
+        "`exclude_blocks_names` (Python), use CLI `exclude_blocks_names=stack.a+stack.b`, use "
+        "`stacks_policy=\"longest\"` to cache only the longest stack instead, or set the block "
+        "adapter manually.")
 
     # Installed only once the adapter is known to be usable: a hook left behind by a failed probe
     # would refuse every later forward of a transformer that is not cached at all. The runtime
@@ -3240,7 +3247,8 @@ class AutoBlockAdapter(BlockAdapter):
     for transformer, watched, positional in list(getattr(self, "_probe_guard_specs", [])):
       self._install_probe_guard(transformer, watched, positional)
 
-  def _select_stacks(self, stacks: List[BlockStack], rejected: Dict[str, str]) -> List[BlockStack]:
+  def _select_stacks(self, stacks: List[BlockStack], rejected: Dict[str, str],
+                     transformer: torch.nn.Module) -> List[BlockStack]:
     """Choose which discovered stacks to cache.
 
     Explicit `include` / `exclude_blocks_names` win. Under `all`, the size guard drops stacks
@@ -3249,10 +3257,11 @@ class AutoBlockAdapter(BlockAdapter):
     carries no AdaLN parameters and only processes the text stream) adds noise to the residual
     statistics instead of paying for itself, and a one-block stack can never hit. Models whose
     stacks are all below the threshold skip the guard entirely, so small models stay cacheable.
-    `all` then caches every eligible stack; `longest` retains its legacy behavior and caches only
-    the longest unfiltered stack (`max` keeps the first stack on a tie, so the choice is stable).
+    `all` then caches every eligible stack; `longest` caches only the longest remaining stack after
+    the v2 zero-savings filter (`max` keeps the first stack on a tie, so the choice is stable).
 
     :param stacks: Candidate stacks that passed discovery.
+    :param transformer: Denoiser that owns the candidate stacks.
     :param rejected: Stacks discovery rejected, keyed by name with the reason. Naming one of them is
         allowed so a caller can acknowledge a list that is deliberately left uncached.
     :returns: The stacks to cache.
@@ -3266,47 +3275,94 @@ class AutoBlockAdapter(BlockAdapter):
         raise ValueError(f"{arg} names unknown stack(s) {sorted(unknown)}; discovered stacks: "
                          f"{[stack.name for stack in stacks]}, rejected: {sorted(rejected)}.")
 
+    skipped: Dict[str, str] = {}
     if self.include_blocks_names is not None:
       _unknown(self.include_blocks_names, "include_blocks_names")
       wanted = set(self.include_blocks_names)
-      return [stack for stack in stacks if stack.name in wanted]
+      selected = [stack for stack in stacks if stack.name in wanted]
+      skipped.update({
+        stack.name: "not selected by include_blocks_names"
+        for stack in stacks if stack.name not in wanted
+      })
+    else:
+      if self.exclude_blocks_names is not None:
+        _unknown(self.exclude_blocks_names, "exclude_blocks_names")
+        excluded = set(self.exclude_blocks_names)
+        eligible = [stack for stack in stacks if stack.name not in excluded]
+        skipped.update({
+          stack.name: "excluded by exclude_blocks_names"
+          for stack in stacks if stack.name in excluded
+        })
+      else:
+        eligible = list(stacks)
 
-    if self.exclude_blocks_names is not None:
-      _unknown(self.exclude_blocks_names, "exclude_blocks_names")
-      excluded = set(self.exclude_blocks_names)
-      return [stack for stack in stacks if stack.name not in excluded]
+      if self.stacks_policy not in ("longest", "all"):
+        raise ValueError(f"stacks_policy must be 'longest' or 'all', got {self.stacks_policy!r}.")
 
-    if self.stacks_policy not in ("longest", "all"):
-      raise ValueError(f"stacks_policy must be 'longest' or 'all', got {self.stacks_policy!r}.")
+      if normalize_cache_mode(self.cache_mode) == "v2":
+        for stack in eligible:
+          if len(stack.blocks) == 1:
+            skipped[stack.name] = "one block leaves no skippable block under cache v2"
+        eligible = [stack for stack in eligible if len(stack.blocks) > 1]
 
-    eligible = stacks
-    if self.stacks_policy == "all" and len(stacks) > 1 and self.min_stack_blocks > 0:
-      big = [stack for stack in stacks if len(stack.blocks) >= self.min_stack_blocks]
-      if big:
-        skipped = [
-          f"{stack.name} ({len(stack.blocks)} blocks)" for stack in stacks
-          if len(stack.blocks) < self.min_stack_blocks
-        ]
-        if skipped:
-          logger.info(f"Skipping short block stack(s) {skipped}: fewer than "
-                      f"min_stack_blocks={self.min_stack_blocks} blocks, so caching them would "
-                      "add noise to the residual statistics (and a one-block stack can never "
-                      "save compute). Pass the Python API's `include_blocks_names` to cache one "
-                      "anyway, or `min_stack_blocks=0` to disable this guard.")
-        eligible = big
+      if self.stacks_policy == "all" and len(eligible) > 1 and self.min_stack_blocks > 0:
+        big = [stack for stack in eligible if len(stack.blocks) >= self.min_stack_blocks]
+        if big:
+          short = [
+            f"{stack.name} ({len(stack.blocks)} blocks)" for stack in eligible
+            if len(stack.blocks) < self.min_stack_blocks
+          ]
+          if short:
+            logger.info(f"Skipping short block stack(s) {short}: fewer than "
+                        f"min_stack_blocks={self.min_stack_blocks} blocks, so caching them would "
+                        "add noise to the residual statistics. Pass `include_blocks_names` to "
+                        "cache one anyway, or `min_stack_blocks=0` to disable this guard.")
+          skipped.update({
+            stack.name: f"fewer than min_stack_blocks={self.min_stack_blocks}"
+            for stack in eligible if len(stack.blocks) < self.min_stack_blocks
+          })
+          eligible = big
 
-    if self.stacks_policy == "all":
-      return eligible
-    if len(eligible) > 1:
-      longest = max(eligible, key=lambda stack: len(stack.blocks))
-      logger.info(
-        "Multiple block stacks discovered; caching only the longest one "
-        f"('{longest.name}', {len(longest.blocks)} blocks). The others "
-        f"({[stack.name for stack in eligible if stack is not longest]}) are left uncached; "
-        "pass `stacks_policy='all'` (plus `min_stack_blocks=0` to retain short stacks) or "
-        "`include_blocks_names` to cache more than one.")
-      return [longest]
-    return eligible
+      if self.stacks_policy == "longest" and len(eligible) > 1:
+        longest = max(eligible, key=lambda stack: len(stack.blocks))
+        logger.info(
+          "Multiple block stacks discovered; caching only the longest one "
+          f"('{longest.name}', {len(longest.blocks)} blocks). The others "
+          f"({[stack.name for stack in eligible if stack is not longest]}) are left uncached; "
+          "pass `stacks_policy='all'` (plus `min_stack_blocks=0` to retain short stacks) or "
+          "`include_blocks_names` to cache more than one.")
+        skipped.update({
+          stack.name: "not the longest stack under stacks_policy=longest"
+          for stack in eligible if stack is not longest
+        })
+        eligible = [longest]
+      selected = eligible
+
+    selected_names = {stack.name for stack in selected}
+    selection_report = {
+      "cached": [{
+        "name": stack.name,
+        "blocks": len(stack.blocks),
+      } for stack in selected],
+      "skipped": [{
+        "name": stack.name,
+        "blocks": len(stack.blocks),
+        "reason": skipped.get(stack.name, "not selected"),
+      } for stack in stacks if stack.name not in selected_names],
+      "rejected": [{
+        "name": name,
+        "reason": reason,
+      } for name, reason in sorted(rejected.items())],
+    }
+    self._auto_stack_reports.append((transformer.__class__.__name__, selection_report))
+    self._auto_stack_report = {
+      kind: [
+        dict(item, transformer=transformer_name)
+        for transformer_name, report in self._auto_stack_reports for item in report[kind]
+      ]
+      for kind in ("cached", "skipped", "rejected")
+    }
+    return selected
 
   def _probe_fake_for(self, transformer: torch.nn.Module, probe_inputs: Dict[str, Any]) -> bool:
     """Decide whether the probe can run under FakeTensorMode.
