@@ -181,8 +181,11 @@ two-stream describes a different loop than the one just probed, so adopting it w
 stream: that case raises instead. A hidden-only loop pattern (`Forward_H_only`, such as
 Qwen-Image 2.1's blocks) never reads `encoder_name`, so the default contract's encoder name is not
 treated as a conflict there, and an explicit `encoder_name=None` is adopted as-is. A contract passed
-to the constructor, or carried by `BlockAdapter(auto=True)`, is never overwritten unless it is
-exactly the default `V2Contract()`.
+to the constructor, or carried by `BlockAdapter(auto=True)`, keeps its own fields and recipe. When
+the registered adapter has a normalized surface, that surface is merged into the explicit contract
+only if it is compatible; a conflict is fail-closed for models that require a normalized surface
+and otherwise keeps the explicit contract with a warning. The effective contract's stream names are
+always checked against the loop the probe observed.
 The registered `patch_functor` is not carried over: v2 never applies it, and v1 would install a
 functor picked by class-name prefix onto a model the probe already described.
 
@@ -194,7 +197,11 @@ v2 wraps every block in place and leaves the upstream loop running, so the loop-
 rejects still executes per block. What v2 cannot reproduce is the value a skipped block hands back:
 it replays the reconstructed tensor by identity, so a collection filled per layer and read after
 the loop collapses onto one value for every skipped layer. That shape is refused at probe time
-(`append`, index assignment, `+=`, `self.` paths and guarded statements all count). An
+(`append`/`extend`/`add`/`update`/`discard` and other mutators, index assignment, `+=`, subscript
+aliases such as `slot = buffers["out"]`, block-attribute reads accumulated per layer (attributes a
+block assigns or mutates in its methods; construction-time metadata stays static), stack aliases,
+indexed `range`/`while` loops, closure consumers and `self.` paths read from another method all
+count; tuple targets of `zip`/`enumerate` are mapped to the block position). An
 accumulation nobody reads afterwards stays cacheable, which is the support v2 adds over v1.
 
 ### Eager probing

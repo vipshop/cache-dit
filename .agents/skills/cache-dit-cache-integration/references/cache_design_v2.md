@@ -55,9 +55,9 @@ v2:  transformer.blocks           → 原样（N 个 block）               # �
      transformer.blocks[i].forward → Coordinator.dispatch(i, ...)    # 逐 block 调度
 ```
 
-`for block in blocks:` 照常跑 N 圈，循环体内的一切（per-index 取值、状态累积、`continue`、临时量、第二个 module 调用）全部照常执行。
+`for block in blocks:` 照常跑 N 圈，循环体内的一切（per-index 取值、状态累积、`continue`、临时量、第二个 module 调用）全部照常执行。**例外**：循环体内从流派生/block 属性累积写入、且循环后被读取的状态（如 `collected.append(hidden)`、`scales.append(block.last_scale)`）在跳过 block 时会拿到同一重建值而静默错图，v2 探针期由 `_check_v2_loop_body_accumulation` 拒绝（覆盖闭包消费、下标/栈别名、`range` 索引、`while`、集合/deque mutator、`self.` 跨方法消费与 `zip`/`enumerate` tuple target；block 方法内赋值或容器变更的属性算状态，仅 `__init__` 设置的静态元数据不算；未消费的累积仍放行）。
 
-**AutoBlockAdapter 与 cache mode（2026-12-17 默认迁移）**：auto cache 在未指定模式时默认 v2，非 auto 路径仍默认 v1。v1 的塌缩语义决定了 auto 在显式 v1 下必须继续拒绝循环体操作、状态累积、逐层参数和循环内第二个 module（probe invariants + AST + probe guard）。v2 不塌缩循环，`AutoBlockAdapter` 在这些点跳过 v1-only 检查与 probe guard，循环体内操作仍按层执行且可正常缓存（实测 loop-body `append` 每层调用、`cached_steps > 0`）；pattern inference 仍保留，block 之间改写 hidden stream 这类无法证明逐 block I/O 契约的栈仍被拒绝。未指定模式的 deferred adapter 在构造时不应用 normalization，直到 `enable_cache` 解析实际模式；因此显式 `mode="v1"` 能在 probe/并行前覆盖 auto 默认 v2。eager probe 同样默认 v2，只有目标是 v1 时才必须在构造时显式传 `cache_mode="v1"`。v2 下 `AutoBlockAdapter` 在 probe/并行前先解析注册 adapter 并应用其 `v2_normalization` recipe（延迟路径用构造/`enable_cache` 时的 requested axes），probe 按 normalized surface 的 `hidden_name`/`encoder_name` 观测；eager/deferred 均落同一 surface。
+**AutoBlockAdapter 与 cache mode（2026-12-17 默认迁移）**：auto cache 在未指定模式时默认 v2，非 auto 路径仍默认 v1。v1 的塌缩语义决定了 auto 在显式 v1 下必须继续拒绝循环体操作、状态累积、逐层参数和循环内第二个 module（probe invariants + AST + probe guard）。v2 不塌缩循环，`AutoBlockAdapter` 在这些点跳过 v1-only 检查与 probe guard，循环体内操作仍按层执行且可正常缓存（实测 loop-body `append` 每层调用、`cached_steps > 0`），但循环后消费的累积状态由上述 v2 护栏拒绝；pattern inference 仍保留，block 之间改写 hidden stream 这类无法证明逐 block I/O 契约的栈仍被拒绝。未指定模式的 deferred adapter 在构造时不应用 normalization，直到 `enable_cache` 解析实际模式；因此显式 `mode="v1"` 能在 probe/并行前覆盖 auto 默认 v2。eager probe 同样默认 v2，只有目标是 v1 时才必须在构造时显式传 `cache_mode="v1"`。v2 下 `AutoBlockAdapter` 在 probe/并行前先解析注册 adapter 并应用其 `v2_normalization` recipe（延迟路径用构造/`enable_cache` 时的 requested axes），probe 按 normalized surface 的 `hidden_name`/`encoder_name` 观测；eager/deferred 均落同一 surface。显式 `v2_contract` 保留调用方字段/recipe，仅合并兼容的注册 normalized surface，required surface 冲突即 fail-closed；生效契约的流名始终按 probe 观测校验。
 
 ### 2.2 协调器状态机
 
@@ -97,7 +97,7 @@ v2:  transformer.blocks           → 原样（N 个 block）               # �
 | 被跳过的 block | 整段不迭代 | 迭代但不计算，循环体操作照常作用于缓存后的值 |
 | per-index 参数 | 每层拿第 0 份 | 按真实 index 取值 |
 | 条件跳过（`continue`） | 失效 | 照常生效 |
-| 状态累积 | 丢失 | 保留 |
+| 状态累积 | 丢失 | 保留（循环后消费的流派生/block 属性累积被 v2 护栏拒绝） |
 
 v2 的近似语义**更接近原模型**：v1 跳过 block 计算的同时也丢掉了 block 之间的操作，v2 只跳过 block 计算。
 
@@ -366,7 +366,7 @@ v2 完成前，v1 的 auto 路径已加入六道检查，五道在探针侧、�
 conda run -n cdit python -m pytest tests/api/test_auto_block_adapter.py -q
 ```
 
-`tests/api/test_auto_block_adapter.py` **不在任何 GitHub workflow 里**（项目硬约束不改 CI），合入前必须手工跑一遍。
+`tests/api/test_auto_block_adapter.py` 与 `tests/api/test_cache_v2_auto_guards.py` 由 `cache-v2-tests.yml` 在 PR/push 到 `main` 时运行（`test_cache_v2_models.py` 在 `model-cache-cpu-tests.yml`），本地合入前仍建议手工跑一遍。
 
 **两条容易被忽略的判据**：
 
@@ -398,7 +398,7 @@ conda run -n cdit python -m pytest tests/api/test_auto_block_adapter.py -q
 ### 9.2 D5 的边界
 
 - **只拦循环体顶层（无条件执行）的语句**。被 `if` 守卫的 per-layer 效果可能属于探针从未走到的分支——FLUX.2 只在传入 KV cache 时写 `kv_attn_kwargs["kv_cache"]`，Wan-Animate-2 只在 uncond CFG 分支 `continue`——静态拒绝会误杀默认路径正确的模型。**这一类由 D1/D3 的张量 id 与容器指纹比较在运行时覆盖**：探针走到该分支时，逐层不同的 KV cache 会被 D3 拦住。
-- **分支内的累积语句 D5 不判，也没有任何门禁兜住**。HunyuanDiT 的 `skips.append/pop`、Wan-VACE 的 `control_hidden_states_list.pop()` 都在 `if` 里，D5 对它们一条违规都报不出来；若累积值不进任何 block 实参、循环后才消费，D1/D4 也留不下痕迹。**不下探是刻意的**：`if index == 0:` 这类分支在折叠后与原始完全等价，下探会误拒。
+- **分支内的累积语句 D5 不判，也没有任何门禁兜住**（v2 路径例外：`_check_v2_loop_body_accumulation` 会下探 if/for/while/try 分支，拦截循环后消费的累积）。HunyuanDiT 的 `skips.append/pop`、Wan-VACE 的 `control_hidden_states_list.pop()` 都在 `if` 里，D5 对它们一条违规都报不出来；若累积值不进任何 block 实参、循环后才消费，D1/D4 也留不下痕迹。**v1 下探是刻意的**：`if index == 0:` 这类分支在折叠后与原始完全等价，下探会误拒。
 - **不判 per-index 参数**（D1/D2/D3 的职责）。
 - **流不按「block 是否返回它」豁免链检查**。D4 判的是「下一个 block 收到的是不是上一个 block 收到的同一个对象（或上一个 block 的返回值）」，与输出个数无关：block 不返回某条流但循环也没碰它 → 折叠不丢东西（LTX-2）；block 不返回它而循环逐层重建它 → 折叠后每层都拿第 0 层的值（Bria-Fibo2）。
 - **拿不到源码或找不到循环时降级**为 `logger.info`——动态生成的 `forward` 没有可读的循环体；ModuleDict 栈（`self.mode_blocks["image"]`）与切片迭代（`self.blocks[:n]`）也能被识别。

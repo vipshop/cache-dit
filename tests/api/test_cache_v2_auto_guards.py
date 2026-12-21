@@ -31,6 +31,7 @@ class _Block(torch.nn.Module):
     self.scale = scale
 
   def forward(self, hidden_states, temb=None):
+    self.last_scale = self.scale
     return self.linear(hidden_states) * self.scale
 
 
@@ -1348,3 +1349,775 @@ def test_v2_auto_probe_reads_explicit_contract_stream_names():
   )
   assert adapter.blocks_name == ["transformer_blocks"]
   assert adapter.v2_contract.hidden_name == "x"
+
+
+class _ClosureConsumerTransformer(torch.nn.Module):
+  """Consumes the per-layer collection through a closure defined before the loop."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    collected = []
+
+    def fold():
+      return sum(collected) / len(collected)
+
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      collected.append(hidden_states)
+    return hidden_states + fold()
+
+
+class _SubscriptAliasTransformer(torch.nn.Module):
+  """Aliases a container out of a dict key and accumulates through the alias."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    buffers = {"out": []}
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      slot = buffers["out"]
+      slot.append(hidden_states)
+    return hidden_states + sum(buffers["out"]) / len(buffers["out"])
+
+
+class _StackAliasAccumulationTransformer(torch.nn.Module):
+  """Binds the block stack to a local alias before looping over it."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    blocks = self.transformer_blocks
+    collected = []
+    for block in blocks:
+      hidden_states = block(hidden_states)
+      collected.append(hidden_states)
+    return hidden_states + sum(collected) / len(collected)
+
+
+class _StackAliasPureTransformer(torch.nn.Module):
+  """A stack alias without accumulated state stays cacheable."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    blocks = self.transformer_blocks
+    for block in blocks:
+      hidden_states = block(hidden_states)
+    return hidden_states
+
+
+class _IndexRangeAccumulationTransformer(torch.nn.Module):
+  """Walks the stack by index and accumulates each layer's output."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    collected = []
+    for index in range(len(self.transformer_blocks)):
+      hidden_states = self.transformer_blocks[index](hidden_states)
+      collected.append(hidden_states)
+    return hidden_states + sum(collected) / len(collected)
+
+
+class _IndexRangePureTransformer(torch.nn.Module):
+  """An indexed loop with no accumulated state stays cacheable."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    for index in range(len(self.transformer_blocks)):
+      hidden_states = self.transformer_blocks[index](hidden_states)
+    return hidden_states
+
+
+class _WhileAccumulationTransformer(torch.nn.Module):
+  """Walks the stack with `while` and accumulates each layer's output."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    index = 0
+    collected = []
+    while index < len(self.transformer_blocks):
+      hidden_states = self.transformer_blocks[index](hidden_states)
+      collected.append(hidden_states)
+      index += 1
+    return hidden_states + sum(collected) / len(collected)
+
+
+class _WhilePureTransformer(torch.nn.Module):
+  """A while loop with no accumulated state stays cacheable."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    index = 0
+    while index < len(self.transformer_blocks):
+      hidden_states = self.transformer_blocks[index](hidden_states)
+      index += 1
+    return hidden_states
+
+
+class _BlockAttributeAccumulationTransformer(torch.nn.Module):
+  """Accumulates state a block exposes as an attribute (frozen when the block is skipped)."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    scales = []
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      scales.append(block.last_scale)
+    return hidden_states + sum(scales)
+
+
+class _BlockAttributeTwoHopTransformer(torch.nn.Module):
+  """A block-state read through a local variable is still an accumulation."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    scales = []
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      scale = block.last_scale
+      scales.append(scale)
+    return hidden_states + sum(scales)
+
+
+class _BlockAttributeRewriteTransformer(torch.nn.Module):
+  """Reading a block attribute without accumulating it stays cacheable."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states) * block.last_scale
+    return hidden_states
+
+
+class _BufferMutatingBlock(torch.nn.Module):
+  """Updates a container attribute in forward; skipped blocks freeze it on a cache hit."""
+
+  def __init__(self, scale=1.0):
+    super().__init__()
+    self.linear = torch.nn.Linear(8, 8)
+    self.scale = scale
+    self.buffer = []
+
+  def forward(self, hidden_states):
+    self.buffer.append(self.scale)
+    return self.linear(hidden_states) * self.scale
+
+
+class _MappingMutatingBlock(torch.nn.Module):
+  """Updates a mapping attribute by subscript in forward."""
+
+  def __init__(self, scale=1.0):
+    super().__init__()
+    self.linear = torch.nn.Linear(8, 8)
+    self.scale = scale
+    self.state = {}
+
+  def forward(self, hidden_states):
+    self.state["scale"] = self.scale
+    return self.linear(hidden_states) * self.scale
+
+
+class _AliasMutatingBlock(torch.nn.Module):
+  """Mutates a container attribute through a local alias in forward."""
+
+  def __init__(self, scale=1.0):
+    super().__init__()
+    self.linear = torch.nn.Linear(8, 8)
+    self.scale = scale
+    self.buffer = []
+
+  def forward(self, hidden_states):
+    buffer = self.buffer
+    buffer.append(self.scale)
+    return self.linear(hidden_states) * self.scale
+
+
+class _StaticAttributeBlock(torch.nn.Module):
+  """Only sets `scale` in __init__; reading it is static metadata, not per-forward state."""
+
+  def __init__(self, scale=1.0):
+    super().__init__()
+    self.linear = torch.nn.Linear(8, 8)
+    self.scale = scale
+
+  def forward(self, hidden_states):
+    return self.linear(hidden_states) * self.scale
+
+
+class _BlockBufferAccumulationTransformer(torch.nn.Module):
+  """Accumulates a container attribute a block mutates in forward."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_BufferMutatingBlock(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    scales = []
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      scales.append(block.buffer[-1])
+    return hidden_states + sum(scales)
+
+
+class _BlockMappingAccumulationTransformer(torch.nn.Module):
+  """Accumulates a mapping attribute a block mutates by subscript."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_MappingMutatingBlock(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    scales = []
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      scales.append(block.state["scale"])
+    return hidden_states + sum(scales)
+
+
+class _BlockAliasBufferAccumulationTransformer(torch.nn.Module):
+  """Accumulates a container attribute mutated through a local alias in forward."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_AliasMutatingBlock(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    scales = []
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      scales.append(block.buffer[-1])
+    return hidden_states + sum(scales)
+
+
+class _StaticAttributeReadTransformer(torch.nn.Module):
+  """Reads an attribute set only in __init__; skipping a block leaves it unchanged."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_StaticAttributeBlock(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    scales = []
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      scales.append(block.scale)
+    return hidden_states + sum(scales)
+
+
+class _SetAddAccumulationTransformer(torch.nn.Module):
+  """Accumulates into a set through `.add()`."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    seen = set()
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      seen.add(hidden_states.shape)
+    return hidden_states + len(seen)
+
+
+class _OtherMethodSelfAccumulationTransformer(torch.nn.Module):
+  """Accumulates on `self` and consumes the attribute from another method."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+    self.collected = []
+
+  def forward(self, hidden_states, return_dict=False):
+    self.collected = []
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+      self.collected.append(hidden_states)
+    return hidden_states
+
+  def fold(self):
+    return sum(self.collected) / len(self.collected)
+
+
+class _TupleBlockFirstTransformer(torch.nn.Module):
+  """`for block, gate in zip(...)`: the block is the first tuple element."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+    self.gates = [1.0, 1.0, 1.0, 1.0]
+
+  def forward(self, hidden_states, return_dict=False):
+    collected = []
+    for block, gate in zip(self.transformer_blocks, self.gates):
+      stream = block(hidden_states) * gate
+      hidden_states = stream
+      collected.append(stream)
+    return hidden_states + sum(collected) / len(collected)
+
+
+class _TupleBlockFirstAttributeTransformer(torch.nn.Module):
+  """`zip` position mapping is the only way to know `block` is the block callable here."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+    self.gates = [1.0, 1.0, 1.0, 1.0]
+
+  def forward(self, hidden_states, return_dict=False):
+    scales = []
+    for block, gate in zip(self.transformer_blocks, self.gates):
+      hidden_states = block(hidden_states) * gate
+      scales.append(block.last_scale)
+    return hidden_states + sum(scales)
+
+
+class _RangeNIterationTransformer(torch.nn.Module):
+  """`n = len(stack); for i in range(n)` with accumulation consumed after the loop."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    n = len(self.transformer_blocks)
+    collected = []
+    for index in range(n):
+      hidden_states = self.transformer_blocks[index](hidden_states)
+      collected.append(hidden_states)
+    return hidden_states + sum(collected) / len(collected)
+
+
+class _WhileNIterationTransformer(torch.nn.Module):
+  """`while i < n` with accumulation consumed after the loop."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    n = len(self.transformer_blocks)
+    index = 0
+    collected = []
+    while index < n:
+      hidden_states = self.transformer_blocks[index](hidden_states)
+      collected.append(hidden_states)
+      index += 1
+    return hidden_states + sum(collected) / len(collected)
+
+
+class _ListAliasAccumulationTransformer(torch.nn.Module):
+  """`blocks = list(self.transformer_blocks)` with accumulation consumed after the loop."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    blocks = list(self.transformer_blocks)
+    collected = []
+    for block in blocks:
+      hidden_states = block(hidden_states)
+      collected.append(hidden_states)
+    return hidden_states + sum(collected) / len(collected)
+
+
+class _RangeIndexMethodTransformer(torch.nn.Module):
+  """`index.bit_length()` inside a `range(len(stack))` loop is index-derived, not stream-derived."""
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_Block(1.0 + index) for index in range(4)])
+
+  def forward(self, hidden_states, return_dict=False):
+    mask = [0] * len(self.transformer_blocks)
+    for index in range(len(self.transformer_blocks)):
+      hidden_states = self.transformer_blocks[index](hidden_states)
+      mask[index] = index.bit_length()
+    return hidden_states + sum(mask)
+
+
+@pytest.mark.parametrize("factory", [
+  _ClosureConsumerTransformer,
+  _SubscriptAliasTransformer,
+  _StackAliasAccumulationTransformer,
+  _IndexRangeAccumulationTransformer,
+  _WhileAccumulationTransformer,
+  _BlockAttributeAccumulationTransformer,
+  _BlockAttributeTwoHopTransformer,
+  _BlockBufferAccumulationTransformer,
+  _BlockMappingAccumulationTransformer,
+  _BlockAliasBufferAccumulationTransformer,
+  _SetAddAccumulationTransformer,
+  _OtherMethodSelfAccumulationTransformer,
+  _TupleBlockFirstTransformer,
+  _TupleBlockFirstAttributeTransformer,
+  _RangeNIterationTransformer,
+  _WhileNIterationTransformer,
+  _ListAliasAccumulationTransformer,
+])
+def test_v2_auto_rejects_remaining_consumed_accumulation_shapes(factory):
+  """Every previously-missed accumulation shape is rejected before caching."""
+
+  with pytest.raises(ValueError, match=r"cannot be cached in v2"):
+    AutoBlockAdapter(transformer=factory(), probe_inputs=_inputs(), probe_now=True, cache_mode="v2")
+
+
+@pytest.mark.parametrize("factory", [
+  _StackAliasPureTransformer,
+  _IndexRangePureTransformer,
+  _WhilePureTransformer,
+  _BlockAttributeRewriteTransformer,
+  _StaticAttributeReadTransformer,
+])
+def test_v2_auto_keeps_safe_loop_rewrites_cacheable(factory):
+  """Aliases, indexed/while loops and block reads without accumulation stay cacheable."""
+
+  adapter = AutoBlockAdapter(transformer=factory(),
+                             probe_inputs=_inputs(),
+                             probe_now=True,
+                             cache_mode="v2")
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_v2_auto_keeps_range_index_method_call_cacheable():
+  """The range branch excludes the loop index from block-callable candidates."""
+
+  adapter = AutoBlockAdapter(transformer=_RangeIndexMethodTransformer(),
+                             probe_inputs=_inputs(),
+                             probe_now=True,
+                             cache_mode="v2")
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+class _KwargsEncoderBlock(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.linear = torch.nn.Linear(8, 8)
+
+  def forward(self, hidden_states, **kwargs):
+    return self.linear(hidden_states) * 0.9, kwargs["encoder_hidden_states"] * 0.9
+
+
+class _KwargsEncoderTransformer(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_KwargsEncoderBlock() for _ in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states=None, return_dict=False):
+    encoder = encoder_hidden_states
+    for block in self.transformer_blocks:
+      hidden_states, encoder = block(hidden_states=hidden_states, encoder_hidden_states=encoder)
+    return hidden_states
+
+
+def test_v2_auto_accepts_encoder_passed_through_kwargs():
+  """A `**kwargs` block receives `encoder_hidden_states` at the call site; that is its name."""
+
+  transformer = _KwargsEncoderTransformer()
+
+  @BlockAdapterRegister.register("_KwargsProbe")
+  def _factory(pipe, **kwargs):
+    return BlockAdapter(
+      transformer=pipe.transformer if hasattr(pipe, "transformer") else pipe,
+      blocks=transformer.transformer_blocks,
+      blocks_name="transformer_blocks",
+      forward_pattern=__import__("cache_dit").ForwardPattern.Pattern_0,
+      **kwargs,
+    )
+
+  class _KwargsProbe(_KwargsEncoderTransformer):
+    pass
+
+  adapter = AutoBlockAdapter(
+    transformer=_KwargsProbe(),
+    probe_inputs={
+      "hidden_states": torch.randn(1, 8),
+      "encoder_hidden_states": torch.randn(1, 8),
+    },
+    probe_now=True,
+    cache_mode="v2",
+  )
+  assert adapter.blocks_name == ["transformer_blocks"]
+  assert adapter.v2_contract == V2Contract()
+  assert adapter.forward_pattern
+
+
+def test_v2_auto_unreadable_signature_with_renamed_contract_fails_closed(monkeypatch, caplog):
+  """An unreadable signature can not verify a renamed contract, while default names warn."""
+
+  from cache_dit.caching.block_adapters import auto_block_adapters as auto_mod
+
+  transformer = _UnusedAccumulationTransformer()
+  adapter = AutoBlockAdapter(transformer=transformer,
+                             probe_inputs=_inputs(),
+                             probe_now=True,
+                             cache_mode="v2")
+  adapter._probe_observed_names = []
+  monkeypatch.setattr(auto_mod, "_block_input_names", lambda block: set())
+  with pytest.raises(ValueError, match="could not be read to verify"):
+    adapter._validate_contract_streams(V2Contract(hidden_name="x", encoder_name=None),
+                                       [transformer])
+  adapter._validate_contract_streams(V2Contract(), [transformer])
+  assert "skipping the v2 contract stream checks" in caplog.text
+
+
+def test_v2_auto_keeps_explicit_recipe_and_surface():
+  """A caller-provided recipe/surface is kept and applied before the probe; registry never wins."""
+
+  from cache_dit.normalization.contracts import NormalizationRecipe, NormalizedModelContract
+
+  registered_surface = NormalizedModelContract(surface_id="guard.v2")
+  registered_recipe = NormalizationRecipe(surface=registered_surface, passes=())
+  caller_surface = NormalizedModelContract(surface_id="caller.v2")
+  caller_recipe = NormalizationRecipe(surface=caller_surface, passes=())
+
+  @BlockAdapterRegister.register("_RecipeProbe")
+  def _factory(pipe, **kwargs):
+    transformer = pipe.transformer if hasattr(pipe, "transformer") else pipe
+    return BlockAdapter(
+      transformer=transformer,
+      blocks=transformer.transformer_blocks,
+      blocks_name="transformer_blocks",
+      forward_pattern=__import__("cache_dit").ForwardPattern.Pattern_3,
+      v2_contract=V2Contract(normalized_surface=registered_surface),
+      v2_normalization=registered_recipe,
+      **kwargs,
+    )
+
+  class _RecipeProbe(torch.nn.Module):
+
+    def __init__(self, inner):
+      super().__init__()
+      self.transformer_blocks = inner.transformer_blocks
+
+    def forward(self, hidden_states, return_dict=False):
+      for block in self.transformer_blocks:
+        hidden_states = block(hidden_states)
+      return hidden_states
+
+  transformer = _RecipeProbe(_UnusedAccumulationTransformer())
+  adapter = AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=_inputs(),
+    probe_now=True,
+    cache_mode="v2",
+    v2_contract=V2Contract(normalized_surface=caller_surface),
+    v2_normalization=caller_recipe,
+  )
+  assert adapter.v2_normalization is caller_recipe
+  assert adapter.v2_contract.normalized_surface.surface_id == "caller.v2"
+  assert transformer._cache_dit_normalization.surface_id == "caller.v2"
+
+  transformer2 = _RecipeProbe(_UnusedAccumulationTransformer())
+  adapter2 = AutoBlockAdapter(
+    transformer=transformer2,
+    probe_inputs=_inputs(),
+    probe_now=True,
+    cache_mode="v2",
+    v2_contract=V2Contract(normalized_surface=caller_surface),
+  )
+  assert adapter2.v2_contract.normalized_surface.surface_id == "caller.v2"
+  assert adapter2.v2_normalization is None
+
+
+def test_v2_auto_skips_registered_surface_without_recipe():
+  """A registered surface without a recipe is skipped instead of resurrected at inheritance."""
+
+  import cache_dit
+  from cache_dit.normalization.contracts import NormalizedModelContract
+
+  surface = NormalizedModelContract(surface_id="probe.v2")
+
+  @BlockAdapterRegister.register("_NoRecipeProbe")
+  def _factory(pipe, **kwargs):
+    transformer = pipe.transformer if hasattr(pipe, "transformer") else pipe
+    return BlockAdapter(
+      transformer=transformer,
+      blocks=transformer.transformer_blocks,
+      blocks_name="transformer_blocks",
+      forward_pattern=__import__("cache_dit").ForwardPattern.Pattern_3,
+      v2_contract=V2Contract(normalized_surface=surface),
+      **kwargs,
+    )
+
+  class _NoRecipeProbe(torch.nn.Module):
+
+    def __init__(self, inner):
+      super().__init__()
+      self.transformer_blocks = inner.transformer_blocks
+
+    def forward(self, hidden_states, return_dict=False):
+      for block in self.transformer_blocks:
+        hidden_states = block(hidden_states)
+      return hidden_states
+
+  transformer = _NoRecipeProbe(_UnusedAccumulationTransformer())
+  adapter = AutoBlockAdapter(
+    transformer=transformer,
+    probe_inputs=_inputs(),
+    probe_now=True,
+    cache_mode="v2",
+  )
+  assert adapter.v2_contract.normalized_surface.surface_id == "stock"
+  assert adapter.v2_normalization is None
+  assert adapter.v2_unsupported_reason is None
+  cache_dit.enable_cache(adapter, cache_config=_v2_config())
+  assert getattr(transformer, "_is_cached", False)
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_auto_fails_closed_when_required_registered_surface_has_no_recipe():
+  """A required surface without a recipe keeps the required-surface failure, not a stream
+  conflict."""
+
+  import cache_dit
+  from cache_dit.normalization.contracts import NormalizedModelContract
+
+  surface = NormalizedModelContract(surface_id="probe.v2")
+
+  @BlockAdapterRegister.register("_NoRecipeRequiredProbe")
+  def _factory(pipe, **kwargs):
+    transformer = pipe.transformer if hasattr(pipe, "transformer") else pipe
+    return BlockAdapter(
+      transformer=transformer,
+      blocks=transformer.transformer_blocks,
+      blocks_name="transformer_blocks",
+      forward_pattern=__import__("cache_dit").ForwardPattern.Pattern_3,
+      v2_contract=V2Contract(normalized_surface=surface),
+      v2_normalization_required=True,
+      **kwargs,
+    )
+
+  class _NoRecipeRequiredProbe(torch.nn.Module):
+
+    def __init__(self, inner):
+      super().__init__()
+      self.transformer_blocks = inner.transformer_blocks
+
+    def forward(self, hidden_states, return_dict=False):
+      for block in self.transformer_blocks:
+        hidden_states = block(hidden_states)
+      return hidden_states
+
+  adapter = AutoBlockAdapter(
+    transformer=_NoRecipeRequiredProbe(_UnusedAccumulationTransformer()),
+    probe_inputs=_inputs(),
+    probe_now=True,
+    cache_mode="v2",
+  )
+  assert adapter.v2_contract.normalized_surface.surface_id == "stock"
+  assert adapter.v2_normalization is None
+  assert "requires a registered normalized surface" in adapter.v2_unsupported_reason
+  with pytest.raises(NotImplementedError, match="requires a registered normalized surface"):
+    cache_dit.enable_cache(adapter, cache_config=_v2_config())
+
+
+def test_v2_refuses_a_forward_wrapped_fullgraph_compilation():
+  """`transformer.forward = torch.compile(..., fullgraph=True)` is caught at enable time."""
+
+  import cache_dit
+
+  transformer = _UnusedAccumulationTransformer()
+  transformer.forward = torch.compile(transformer.forward, fullgraph=True)
+  with pytest.raises(ValueError, match="already compiled with fullgraph=True"):
+    cache_dit.enable_cache(_plain_adapter(transformer), cache_config=_v2_config())
+
+
+def test_v2_refuses_a_block_level_fullgraph_compilation():
+  """A block compiled in place with fullgraph=True is caught at enable time."""
+
+  import cache_dit
+
+  transformer = _UnusedAccumulationTransformer()
+  transformer.transformer_blocks[0].compile(fullgraph=True)
+  with pytest.raises(ValueError, match=r"transformer_blocks\.0.*fullgraph=True"):
+    cache_dit.enable_cache(_plain_adapter(transformer), cache_config=_v2_config())
+
+
+def test_v2_refuses_a_fullgraph_wrapper_held_in_a_pipeline_container():
+  """A wrapper stored in a pipeline list is found as well."""
+
+  import cache_dit
+
+  transformer = _UnusedAccumulationTransformer()
+  adapter = _plain_adapter(transformer)
+  adapter.pipe.compiled_transformers = [torch.compile(transformer, fullgraph=True)]
+  with pytest.raises(ValueError, match="already compiled with fullgraph=True"):
+    cache_dit.enable_cache(adapter, cache_config=_v2_config())
+
+  transformer2 = _UnusedAccumulationTransformer()
+  adapter2 = _plain_adapter(transformer2)
+  adapter2.pipe.holder = {"compiled": [torch.compile(transformer2, fullgraph=True)]}
+  with pytest.raises(ValueError, match="already compiled with fullgraph=True"):
+    cache_dit.enable_cache(adapter2, cache_config=_v2_config())
+
+
+@pytest.mark.parametrize("style", ["forward", "block"])
+def test_v2_keeps_non_fullgraph_forward_and_block_compilations(style):
+  """`fullgraph=False` on an instance forward or a block must stay usable."""
+
+  import cache_dit
+
+  transformer = _UnusedAccumulationTransformer()
+  if style == "forward":
+    transformer.forward = torch.compile(transformer.forward, fullgraph=False)
+  else:
+    transformer.transformer_blocks[0].compile(fullgraph=False)
+  adapter = _plain_adapter(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_v2_config())
+  assert getattr(transformer, "_cache_dit_v2_installer", None) is not None
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_refuses_a_block_fullgraph_marker_before_the_first_forward():
+  """A block compiled after assembly is refused at install time without installing."""
+
+  import cache_dit
+
+  transformer = _UnusedAccumulationTransformer()
+  adapter = _plain_adapter(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_v2_config())
+  installer = transformer._cache_dit_v2_installer
+  transformer.transformer_blocks[0].compile(fullgraph=True)
+  with pytest.raises(ValueError, match=r"transformer_blocks\.0.*fullgraph=True"):
+    transformer(**_inputs())
+  assert installer.installed is False
+  assert installer.released is True
+  cache_dit.disable_cache(adapter)
