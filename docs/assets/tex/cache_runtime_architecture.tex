@@ -175,9 +175,9 @@
 
   % Dispatch paths from CachedAdapter.cachify to the V1/V2 execution engines.
   \draw[flowblue] ($(cachify.south)+(-2.10,0)$) -- ++(0,-0.75) -| (unified.north);
-  \draw[flowteal] ($(cachify.south)+(2.10,0)$) -- ++(0,-0.75) -| (coordinator.north);
+  \draw[flowteal] (cachify.south -| coordinator.north) -- (coordinator.north);
   \node[dispatchlabel] at (10.80,10.70) {v1 (per-stack dispatch)};
-  \node[dispatchlabel, fill=none] at (19.75,10.98) {v2 (per-block dispatch)};
+  \node[dispatchlabel, fill=none] at (19.00,10.98) {v2 (per-block dispatch)};
 
 \end{tikzpicture}
 \end{document}
