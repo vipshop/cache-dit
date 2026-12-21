@@ -1241,13 +1241,11 @@ def test_explicit_pattern_checks_are_reported_as_overridden(caplog, monkeypatch)
   assert "check_num_outputs" in caplog.text
 
 
-def test_positional_probe_keeps_every_compared_tensor_reference():
-  """A positionally called stack compares every tensor argument by identity, so it keeps them.
+def test_positional_probe_tokens_preserve_identity_without_holding_outputs():
+  """Identity tokens keep per-call tensor identity without pinning every block output alive."""
+  import weakref
 
-  A temporary the loop builds inline is freed as soon as the block returns, and the next layer's
-  temporary can land on the same address; holding the arguments is what keeps two different per-
-  layer tensors from reading as one.
-  """
+  from cache_dit.caching.block_adapters.auto_probe import _ProbeIdentities, probe_transformer
 
   class PositionalBlock(torch.nn.Module):
 
@@ -1260,13 +1258,13 @@ def test_positional_probe_keeps_every_compared_tensor_reference():
     def __init__(self):
       super().__init__()
       self.transformer_blocks = torch.nn.ModuleList([PositionalBlock() for _ in range(3)])
+      self.output_refs = []
 
     def forward(self, hidden_states: torch.Tensor, temb: torch.Tensor, rotary: torch.Tensor):
       for block in self.transformer_blocks:
         hidden_states = block(hidden_states, temb, rotary)
+        self.output_refs.append(weakref.ref(hidden_states))
       return hidden_states
-
-  from cache_dit.caching.block_adapters.auto_probe import probe_transformer
 
   transformer = PositionalTransformer()
   result = probe_transformer(
@@ -1278,9 +1276,30 @@ def test_positional_probe_keeps_every_compared_tensor_reference():
     fake=False,
   )
 
-  # The original hidden states, the three outputs (each one is the next block's input), and `temb`
-  # and `rotary`, which are the same object in every call and are therefore held once.
-  assert len(result.refs) == 6
+  calls = result.calls
+  assert len(calls) == 3
+  # Shared positional arguments keep one token across calls; each block output chains into the
+  # next block's hidden input under the same token, and distinct temporaries get distinct tokens.
+  assert len({call.bound_tensor_args["temb"] for call in calls}) == 1
+  assert len({call.bound_tensor_args["rotary"] for call in calls}) == 1
+  assert len({call.outputs[0] for call in calls}) == 3
+  assert calls[0].outputs[0] == calls[1].bound_tensor_args["hidden_states"]
+  assert calls[1].outputs[0] == calls[2].bound_tensor_args["hidden_states"]
+  assert calls[0].bound_tensor_args["hidden_states"] != calls[1].bound_tensor_args["hidden_states"]
+  assert result.refs == [], "weak-referencable tensors must not be held alive"
+  assert all(ref() is None for ref in transformer.output_refs), "block outputs stayed referenced"
+
+  class _Obj:
+    pass
+
+  registry = _ProbeIdentities()
+  dead = _Obj()
+  dead_ref = weakref.ref(dead)
+  dead_token = registry.token(dead)
+  del dead
+  candidate = _Obj()
+  registry._entries[id(candidate)] = (dead_ref, dead_token)
+  assert registry.token(candidate) != dead_token, "a stale entry reused the old token"
 
 
 def test_deferred_probe_wires_the_cache_on_the_first_inference():
@@ -2330,6 +2349,22 @@ def test_accelerator_placement_hook_keeps_the_fake_probe(monkeypatch):
   assert seen["fake"] is True, "a placement-only hook must not force a real-tensor probe"
 
 
+def test_fake_probe_failure_hint_names_python_and_cli_switches():
+  from cache_dit.caching.block_adapters.auto_probe import probe_transformer
+
+  class Boom(torch.nn.Module):
+
+    def forward(self, hidden_states):
+      raise RuntimeError("data-dependent shape: Could not extract specialized integer")
+
+  with pytest.raises(RuntimeError) as excinfo:
+    probe_transformer(Boom(), dict(hidden_states=torch.randn(1, 8)), [], fake=True)
+  message = str(excinfo.value)
+  assert "derives a tensor shape from input tensor values" in message
+  assert "enable_cache(..., probe_fake=False)" in message
+  assert "--cache-config 'auto=true,probe_fake=false'" in message
+
+
 def test_adaln_plan_cache_forces_a_real_tensor_probe(monkeypatch):
   from cache_dit.caching.block_adapters import auto_block_adapters as aba
 
@@ -2347,6 +2382,257 @@ def test_adaln_plan_cache_forces_a_real_tensor_probe(monkeypatch):
     AutoBlockAdapter(transformer=transformer, probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)))
 
   assert seen["fake"] is False, "AdaLN plan caching did not force a real-tensor probe"
+
+
+def test_adapter_declared_requires_real_probe_forces_the_real_probe(monkeypatch):
+  from cache_dit.caching.block_adapters import auto_block_adapters as aba
+
+  seen = {}
+
+  def _record(transformer, inputs, block_fqns, fake=True):
+    seen["fake"] = fake
+    raise RuntimeError("probe-stub")
+
+  monkeypatch.setattr(aba, "probe_transformer", _record)
+
+  transformer = _WeightedTransformer()
+  with pytest.raises(RuntimeError, match="probe-stub"):
+    AutoBlockAdapter(transformer=transformer,
+                     probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)),
+                     requires_real_probe=True)
+
+  assert seen["fake"] is False, "an adapter-level requires_real_probe did not force a real probe"
+
+
+def test_registry_declares_which_adapters_need_a_real_probe():
+  from cache_dit.caching.block_adapters.block_registers import BlockAdapterRegister
+
+  assert BlockAdapterRegister.requires_real_probe_for("QwenImage21Transformer2DModel")
+  assert BlockAdapterRegister.requires_real_probe_for("_QwenImage21Transformer2DModel")
+  assert not BlockAdapterRegister.requires_real_probe_for("QwenImageTransformer2DModel")
+  assert not BlockAdapterRegister.requires_real_probe_for("FLUX")
+
+
+def test_registry_requires_real_probe_flag_can_be_cleared(monkeypatch):
+  from cache_dit.caching.block_adapters.block_registers import BlockAdapterRegister
+
+  monkeypatch.setitem(BlockAdapterRegister._adapters, "_TmpProbe", lambda *a, **k: None)
+  monkeypatch.setattr(BlockAdapterRegister, "_requires_real_probe",
+                      set(BlockAdapterRegister._requires_real_probe))
+  BlockAdapterRegister.register("_TmpProbe", requires_real_probe=True)(lambda *a, **k: None)
+  assert BlockAdapterRegister.requires_real_probe_for("_TmpProbeThing")
+  BlockAdapterRegister.register("_TmpProbe")(lambda *a, **k: None)
+  assert not BlockAdapterRegister.requires_real_probe_for("_TmpProbeThing")
+
+
+def test_offload_hook_helper_only_flags_real_offload_hooks():
+  pytest.importorskip("accelerate")
+  from accelerate.hooks import AlignDevicesHook
+
+  from cache_dit.offload.layerwise import _find_offload_related_hf_hook
+
+  block = torch.nn.Linear(8, 8)
+  block._hf_hook = AlignDevicesHook(execution_device="cpu", offload=False)
+  assert _find_offload_related_hf_hook(block) is None
+  block._hf_hook = AlignDevicesHook(execution_device="cpu", offload=True)
+  found = _find_offload_related_hf_hook(block)
+  assert found is not None and found[0] == ""
+
+
+def test_probe_restores_cpu_offload_after_a_real_forward():
+  pytest.importorskip("accelerate")
+  from accelerate import cpu_offload_with_hook
+
+  from cache_dit.caching.block_adapters.auto_probe import probe_transformer
+
+  transformer = _WeightedTransformer()
+  cpu_offload_with_hook(transformer, execution_device="cpu")
+  hook = transformer._hf_hook
+  calls = []
+  original = hook.init_hook
+
+  def init_hook(module):
+    calls.append(module)
+    return original(module)
+
+  hook.init_hook = init_hook
+  result = probe_transformer(
+    transformer,
+    dict(hidden_states=torch.randn(1, 8, 8)),
+    [f"transformer_blocks.{index}" for index in range(4)],
+    fake=False,
+  )
+  assert len(result.calls) == 4
+  assert calls == [transformer], "CpuOffload was not restored after the probe"
+
+
+def test_probe_restores_cpu_offload_on_a_submodule():
+  pytest.importorskip("accelerate")
+  from accelerate import cpu_offload_with_hook
+
+  from cache_dit.caching.block_adapters.auto_probe import probe_transformer
+
+  transformer = _WeightedTransformer()
+  block = transformer.transformer_blocks[0]
+  cpu_offload_with_hook(block, execution_device="cpu")
+  hook = block._hf_hook
+  calls = []
+  original = hook.init_hook
+
+  def init_hook(module):
+    calls.append(module)
+    return original(module)
+
+  hook.init_hook = init_hook
+  result = probe_transformer(
+    transformer,
+    dict(hidden_states=torch.randn(1, 8, 8)),
+    [f"transformer_blocks.{index}" for index in range(4)],
+    fake=False,
+  )
+  assert len(result.calls) == 4
+  assert calls == [block], "a submodule CpuOffload hook was not restored after the probe"
+
+
+def test_probe_restores_cpu_offload_behind_another_offload_hook():
+  pytest.importorskip("accelerate")
+  from accelerate import cpu_offload_with_hook
+
+  from cache_dit.caching.block_adapters.auto_probe import probe_transformer
+
+  transformer = _WeightedTransformer()
+  # A fake AlignDevicesHook-like offload hook earlier in named_modules() order must not hide the
+  # CpuOffload hook parked on the next block.
+  transformer.transformer_blocks[0]._hf_hook = type("AlignDevicesHook", (), {
+    "offload": True,
+    "hooks": [],
+  })()
+  block = transformer.transformer_blocks[1]
+  cpu_offload_with_hook(block, execution_device="cpu")
+  hook = block._hf_hook
+  calls = []
+  original = hook.init_hook
+
+  def init_hook(module):
+    calls.append(module)
+    return original(module)
+
+  hook.init_hook = init_hook
+  result = probe_transformer(
+    transformer,
+    dict(hidden_states=torch.randn(1, 8, 8)),
+    [f"transformer_blocks.{index}" for index in range(4)],
+    fake=False,
+  )
+  assert len(result.calls) == 4
+  assert calls == [block], "CpuOffload behind another offload hook was not restored"
+
+
+class _DispatchBlock(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.proj = torch.nn.Linear(8, 8)
+    self.register_buffer("scale", torch.ones(1))
+
+  def forward(self, hidden_states):
+    return torch.tanh(self.proj(hidden_states)) * self.scale
+
+
+class _DispatchTransformer(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_DispatchBlock(), _DispatchBlock()])
+
+  def forward(self, hidden_states):
+    for block in self.transformer_blocks:
+      hidden_states = block(hidden_states)
+    return hidden_states
+
+
+def test_accelerator_dispatch_model_cpu_device_map_keeps_the_fake_probe(monkeypatch):
+  pytest.importorskip("accelerate")
+  from accelerate import dispatch_model
+
+  from cache_dit.caching.block_adapters import auto_block_adapters as aba
+  from cache_dit.offload.layerwise import _find_offload_related_hf_hook
+
+  seen = {}
+
+  def _record(transformer, inputs, block_fqns, fake=True):
+    seen["fake"] = fake
+    raise RuntimeError("probe-stub")
+
+  monkeypatch.setattr(aba, "probe_transformer", _record)
+
+  model = dispatch_model(_DispatchTransformer(), device_map={"": "cpu"}, force_hooks=True)
+  assert getattr(model, "_hf_hook", None) is not None
+  assert _find_offload_related_hf_hook(model) is None
+  with pytest.raises(RuntimeError, match="probe-stub"):
+    AutoBlockAdapter(transformer=model, probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)))
+  assert seen["fake"] is True
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
+def test_accelerator_dispatch_model_mixed_cpu_cuda_forces_the_real_probe(monkeypatch):
+  pytest.importorskip("accelerate")
+  from accelerate import dispatch_model
+
+  from cache_dit.caching.block_adapters import auto_block_adapters as aba
+  from cache_dit.offload.layerwise import _find_offload_related_hf_hook
+
+  seen = {}
+
+  def _record(transformer, inputs, block_fqns, fake=True):
+    seen["fake"] = fake
+    raise RuntimeError("probe-stub")
+
+  monkeypatch.setattr(aba, "probe_transformer", _record)
+
+  model = dispatch_model(
+    _DispatchTransformer(),
+    device_map={
+      "transformer_blocks.0": "cuda:0",
+      "transformer_blocks.1": "cpu",
+    },
+  )
+  assert _find_offload_related_hf_hook(model) is not None
+  with pytest.raises(RuntimeError, match="probe-stub"):
+    AutoBlockAdapter(transformer=model, probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)))
+  assert seen["fake"] is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2,
+                    reason="needs two CUDA devices")
+def test_accelerator_dispatch_model_multi_gpu_placement_keeps_the_fake_probe(monkeypatch):
+  pytest.importorskip("accelerate")
+  from accelerate import dispatch_model
+
+  from cache_dit.caching.block_adapters import auto_block_adapters as aba
+  from cache_dit.offload.layerwise import _find_offload_related_hf_hook
+
+  model = dispatch_model(
+    _DispatchTransformer(),
+    device_map={
+      "transformer_blocks.0": "cuda:0",
+      "transformer_blocks.1": "cuda:1",
+    },
+  )
+  assert _find_offload_related_hf_hook(model) is None
+  seen = {}
+  original = aba.probe_transformer
+
+  def record(transformer, inputs, block_fqns, fake=True):
+    seen["fake"] = fake
+    return original(transformer, inputs, block_fqns, fake=fake)
+
+  monkeypatch.setattr(aba, "probe_transformer", record)
+  adapter = AutoBlockAdapter(transformer=model,
+                             probe_inputs=dict(hidden_states=torch.randn(1, 8, 8)))
+  assert seen["fake"] is True
+  assert adapter.blocks_name == ["transformer_blocks"]
+  assert adapter.forward_pattern is not None
 
 
 def test_two_threads_share_a_single_probe():

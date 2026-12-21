@@ -1,4 +1,4 @@
-"""CPU-only guards for the two P-H3-Image CLI workflows.
+"""CPU-only guards for the two P-Image-OSS CLI workflows.
 
 Three things are pinned here, all of them wiring rather than model behaviour (the model itself is
 covered by the acceptance run):
@@ -14,10 +14,18 @@ covered by the acceptance run):
 """
 
 import argparse
+import sys
+import types
 
 import pytest
 
-from cache_dit.cli.models.ph3_image import _ph3_image_cache_config, _ph3_image_post_init, ph3_image_edit_model, ph3_image_model
+from cache_dit.cli.models.ph3_image import (
+  _ph3_image_cache_config,
+  _ph3_image_pipeline_cls,
+  _ph3_image_post_init,
+  ph3_image_edit_model,
+  ph3_image_model,
+)
 from cache_dit.cli.registers import ModelRegistry
 
 
@@ -40,6 +48,15 @@ class _FakePipe:
 
   def update_components(self, **kwargs):
     self.updated.update(kwargs)
+
+
+def _blocks_cls():
+  import diffusers
+
+  cls = getattr(diffusers, "PImageOSSBlocks", None)
+  if cls is not None:
+    return cls
+  return diffusers.PH3ImageBlocks
 
 
 def _args(**overrides) -> argparse.Namespace:
@@ -71,15 +88,36 @@ def _args(**overrides) -> argparse.Namespace:
 def test_both_workflows_are_registered():
   assert "ph3_image" in ModelRegistry.list_models()
   assert "ph3_image_edit" in ModelRegistry.list_models()
-  assert ModelRegistry.get_default("ph3_image") == "PrunaAI/P-H3-Image"
-  assert ModelRegistry.get_default("ph3_image_edit") == "PrunaAI/P-H3-Image"
+  assert ModelRegistry.get_default("ph3_image") == "PrunaAI/P-Image-OSS"
+  assert ModelRegistry.get_default("ph3_image_edit") == "PrunaAI/P-Image-OSS"
+  # The pre-rename repo id stays matched so existing local checkouts keep selecting the model.
+  assert "ph3_image" in ModelRegistry.match_models("PrunaAI/P-H3-Image")
+  assert "ph3_image_edit" in ModelRegistry.match_models("PrunaAI/P-H3-Image")
+  assert "ph3_image" in ModelRegistry.match_models("/models/P-H3-Image")
+
+
+def test_pipeline_import_prefers_canonical_and_falls_back(monkeypatch):
+  sentinel_new = type("PImageOSSModularPipeline", (), {})
+  sentinel_old = type("PH3ImageModularPipeline", (), {})
+  fake = types.ModuleType("diffusers")
+  fake.PImageOSSModularPipeline = sentinel_new
+  fake.PH3ImageModularPipeline = sentinel_old
+  monkeypatch.setitem(sys.modules, "diffusers", fake)
+  assert _ph3_image_pipeline_cls() is sentinel_new
+
+  del fake.PImageOSSModularPipeline
+  monkeypatch.setitem(sys.modules, "diffusers", fake)
+  assert _ph3_image_pipeline_cls() is sentinel_old
+
+  del fake.PH3ImageModularPipeline
+  monkeypatch.setitem(sys.modules, "diffusers", fake)
+  with pytest.raises(ImportError):
+    _ph3_image_pipeline_cls()
 
 
 def test_each_workflow_prunes_to_its_own_block_chain():
   """The two workflows differ by the reference-image path, not by "more blocks in general"."""
-  from diffusers.modular_pipelines.p_h3_image import PH3ImageBlocks
-
-  blocks = PH3ImageBlocks()
+  blocks = _blocks_cls()()
   assert list(blocks.sub_blocks) == [
     "before_encode", "prompt_upsampler", "text_encoder", "vae_encoder", "denoise", "decode"
   ]
@@ -102,6 +140,8 @@ def test_examples_select_their_workflow_and_skip_the_step_count():
 
   assert text2image.init_config.modular_workflow == "text2image"
   assert edit.init_config.modular_workflow == "image_conditioned"
+  assert text2image.init_config.pipeline_class is _ph3_image_pipeline_cls()
+  assert edit.init_config.pipeline_class is _ph3_image_pipeline_cls()
   # the checkpoint's sigma grid decides the step count
   assert text2image.input_data.use_num_inference_steps is False
   assert edit.input_data.use_num_inference_steps is False
@@ -130,9 +170,7 @@ def test_the_hook_pops_the_real_tree_not_the_deepcopy():
   Constructed without weights: the block tree and the component specs are all this needs, and a fake
   pipeline here is what let the first version of the hook ship a no-op `--prompt-enhancer`.
   """
-  from diffusers import PH3ImageModularPipeline
-
-  pipe = PH3ImageModularPipeline()
+  pipe = _ph3_image_pipeline_cls()()
   before = list(pipe._blocks.sub_blocks)
   assert before == [
     "before_encode", "prompt_upsampler", "text_encoder", "vae_encoder", "denoise", "decode"
@@ -166,15 +204,13 @@ def _stub_component_loaders(monkeypatch, loaded):
 def test_post_init_hook_keeps_the_step_on_a_real_pipeline_for_a_foreign_directory(monkeypatch):
   """A foreign enhancer directory swaps the component and leaves the block tree alone.
 
-  Real `PH3ImageModularPipeline`, no weights: the point is that the step survives a reload, because
+  Real P-Image-OSS pipeline, no weights: the point is that the step survives a reload, because
   `update_components` cannot put a popped block back.
   """
-  from diffusers import PH3ImageModularPipeline
-
   loaded = {}
   _stub_component_loaders(monkeypatch, loaded)
 
-  pipe = PH3ImageModularPipeline()
+  pipe = _ph3_image_pipeline_cls()()
   before = list(pipe._blocks.sub_blocks)
   _ph3_image_post_init("/models/p-h3-image", "/models/other-checkpoint")(pipe)
 

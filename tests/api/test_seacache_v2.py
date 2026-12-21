@@ -1,5 +1,7 @@
+from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 import torch
 from diffusers import DiffusionPipeline
 
@@ -561,3 +563,291 @@ def test_v2_seacache_dual_stacks_keep_independent_anchors_and_step_index():
     },
   ]
   cache_dit.disable_cache(adapter)
+
+
+def test_v2_seacache_scheduler_derived_ab_follows_scheduler_step_index_across_requests():
+  """Persistent transformer-only requests read AB from the scheduler's own step index."""
+  torch.manual_seed(0)
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=16)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  scheduler = SimpleNamespace(sigmas=torch.linspace(0.99, 0.01, 5), step_index=None, begin_index=0)
+  config = _pipeline_sea_config(seacache_ab_schedule=None,
+                                num_inference_steps=4,
+                                seacache_feature_shape=(2, 3))
+  adapter.pipe.scheduler = scheduler
+  cache_dit.enable_cache(adapter, cache_config=config)
+  inputs = _inputs(ForwardPattern.Pattern_3)
+  expected = [(round(1.0 - float(sigma), 6), round(float(sigma), 6))
+              for sigma in scheduler.sigmas[:4]]
+  observed = []
+
+  def record(tensor, a, b, **kwargs):
+    observed.append((round(a, 6), round(b, 6)))
+    return build_seacache_indicator(tensor, a, b, **kwargs)
+
+  try:
+    with mock.patch(
+        "cache_dit.caching.cache_contexts.cache_manager.build_seacache_indicator",
+        side_effect=record,
+    ):
+      for request in range(2):
+        for step in range(4):
+          scheduler.step_index = None if step == 0 else step
+          observed.clear()
+          transformer(**inputs)
+          assert set(observed) == {
+            expected[step]
+          }, (f"request {request} step {step} used {observed}, expected {expected[step]}")
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("mode", ["flow", "vp"])
+def test_v2_seacache_scheduler_derived_modes_resolve_expected_ab(mode):
+  torch.manual_seed(0)
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  if mode == "flow":
+    scheduler = SimpleNamespace(sigmas=torch.tensor([0.99, 0.8, 0.5, 0.2, 0.0]),
+                                step_index=None,
+                                begin_index=0)
+    expected = [(round(1.0 - float(sigma), 6), round(float(sigma), 6))
+                for sigma in scheduler.sigmas[:4]]
+  else:
+    alphas = torch.tensor([0.9, 0.6, 0.3, 0.1])
+    scheduler = SimpleNamespace(alphas_cumprod=alphas,
+                                timesteps=torch.tensor([0, 1, 2, 3]),
+                                step_index=None,
+                                begin_index=0)
+    expected = [(round(float(alpha.sqrt()), 6), round(float((1 - alpha).sqrt()), 6))
+                for alpha in alphas]
+  config = _sea_config(seacache_mode=mode,
+                       seacache_ab_schedule=None,
+                       num_inference_steps=4,
+                       max_continuous_cached_steps=-1)
+  adapter.pipe.scheduler = scheduler
+  cache_dit.enable_cache(adapter, cache_config=config)
+  inputs = _inputs(ForwardPattern.Pattern_3)
+  observed = []
+
+  def record(tensor, a, b, **kwargs):
+    observed.append((round(a, 6), round(b, 6)))
+    return build_seacache_indicator(tensor, a, b, **kwargs)
+
+  try:
+    with mock.patch(
+        "cache_dit.caching.cache_contexts.cache_manager.build_seacache_indicator",
+        side_effect=record,
+    ):
+      for step in range(4):
+        scheduler.step_index = None if step == 0 else step
+        observed.clear()
+        transformer(**inputs)
+        assert set(observed) == {expected[step]}
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_seacache_forced_pass_advances_ab_index_but_auxiliary_does_not():
+  torch.manual_seed(0)
+  contract = V2Contract(force_compute_inputs=frozenset({"cache_hint"}),
+                        auxiliary_inputs=frozenset({"aux_hint"}))
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=8)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, contract=contract)
+  schedule = ((0.9, 0.1), (0.8, 0.2), (0.7, 0.3), (0.6, 0.4), (0.5, 0.5))
+  cache_dit.enable_cache(adapter, cache_config=_sea_config(seacache_ab_schedule=schedule))
+  inputs = _inputs(ForwardPattern.Pattern_3)
+  observed = []
+
+  def record(tensor, a, b, **kwargs):
+    observed.append((a, b))
+    return build_seacache_indicator(tensor, a, b, **kwargs)
+
+  def run(**extra):
+    observed.clear()
+    transformer(**inputs, **extra)
+    return set(observed)
+
+  try:
+    with mock.patch(
+        "cache_dit.caching.cache_contexts.cache_manager.build_seacache_indicator",
+        side_effect=record,
+    ):
+      assert run() == {schedule[0]}
+      assert run(aux_hint=torch.ones(1)) == set()
+      assert run() == {schedule[1]}
+      assert run(cache_hint=torch.ones(1)) == set()
+      assert run() == {schedule[3]}
+      assert run() == {schedule[4]}
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_seacache_separate_cfg_keeps_branch_anchors_apart():
+  torch.manual_seed(0)
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=16)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  config = _sea_config(enable_separate_cfg=True, max_continuous_cached_steps=-1)
+  cache_dit.enable_cache(adapter, cache_config=config)
+  inputs = _inputs(ForwardPattern.Pattern_3)
+  try:
+    for scale in (1.0, 2.0, 1.0, 2.0):
+      transformer(hidden_states=inputs["hidden_states"] * scale)
+    keys = set(_context(transformer).buffers)
+    assert "__seacache_anchor_transformer_blocks_Fn_residual_default" in keys
+    assert "__seacache_anchor_transformer_blocks_Fn_residual_cfg" in keys
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("calibrator", ["taylorseer", "residual_motion"])
+def test_v2_seacache_composes_with_calibrators(calibrator):
+  from cache_dit.caching.cache_contexts.calibrators import (
+    ResidualMotionCalibratorConfig,
+    TaylorSeerCalibratorConfig,
+  )
+
+  torch.manual_seed(0)
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=16)
+
+  class _VaryingPipeline(DiffusionPipeline):
+
+    def __init__(self, transformer, scheduler):
+      self.transformer = transformer
+      self.scheduler = scheduler
+
+    def __call__(self, hidden_states, num_inference_steps=8):
+      output = None
+      for step in range(num_inference_steps):
+        output = self.transformer(hidden_states=hidden_states * (1.0 + 0.1 * step))
+      return output
+
+  pipe = _VaryingPipeline(transformer, SimpleNamespace(sigmas=torch.linspace(0.99, 0.01, 9)))
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, pipe=pipe)
+  calibrator = (TaylorSeerCalibratorConfig()
+                if calibrator == "taylorseer" else ResidualMotionCalibratorConfig())
+  config = _pipeline_sea_config(max_warmup_steps=4,
+                                max_continuous_cached_steps=-1,
+                                Bn_compute_blocks=1)
+  cache_dit.enable_cache(adapter, cache_config=config, calibrator_config=calibrator)
+
+  plain_transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=16)
+  plain_pipe = _VaryingPipeline(plain_transformer,
+                                SimpleNamespace(sigmas=torch.linspace(0.99, 0.01, 9)))
+  plain_adapter = _adapter(plain_transformer, ForwardPattern.Pattern_3, pipe=plain_pipe)
+  cache_dit.enable_cache(plain_adapter,
+                         cache_config=_pipeline_sea_config(max_warmup_steps=4,
+                                                           max_continuous_cached_steps=-1,
+                                                           Bn_compute_blocks=1))
+  try:
+    hidden = torch.randn(1, 64, 16)
+    output = pipe(hidden, num_inference_steps=8)
+    plain_output = plain_pipe(hidden, num_inference_steps=8)
+    assert torch.isfinite(output).all()
+    assert sum(_context(transformer).get_cached_steps()) > 0
+    assert not torch.equal(output,
+                           plain_output), (f"{calibrator} did not change the SeaCache output")
+  finally:
+    cache_dit.disable_cache(adapter)
+    cache_dit.disable_cache(plain_adapter)
+
+
+def test_v2_seacache_with_whole_module_compile():
+  torch.manual_seed(0)
+  eager = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=16)
+  compiled = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=16)
+  eager_adapter = _adapter(eager, ForwardPattern.Pattern_3)
+  compiled_adapter = _adapter(compiled, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(eager_adapter, cache_config=_sea_config(max_continuous_cached_steps=-1))
+  cache_dit.enable_cache(compiled_adapter, cache_config=_sea_config(max_continuous_cached_steps=-1))
+  compiled_call = torch.compile(compiled, backend="eager", fullgraph=False)
+  inputs = _inputs(ForwardPattern.Pattern_3)
+  try:
+    for _ in range(4):
+      expected = eager(**inputs)
+      actual = compiled_call(**inputs)
+      assert torch.equal(actual, expected)
+    assert _context(compiled).get_cached_steps() == _context(eager).get_cached_steps()
+    assert sum(_context(compiled).get_cached_steps()) > 0
+  finally:
+    cache_dit.disable_cache(eager_adapter)
+    cache_dit.disable_cache(compiled_adapter)
+
+
+@pytest.mark.parametrize("step_index", [True, 1.5, torch.tensor([0, 1]), torch.tensor(True)])
+def test_v2_seacache_step_index_rejects_non_integer_values(step_index):
+  torch.manual_seed(0)
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  scheduler = SimpleNamespace(sigmas=torch.linspace(0.99, 0.01, 5),
+                              step_index=step_index,
+                              begin_index=0)
+  config = _sea_config(seacache_ab_schedule=None, num_inference_steps=4)
+  adapter.pipe.scheduler = scheduler
+  cache_dit.enable_cache(adapter, cache_config=config)
+  try:
+    with pytest.raises(ValueError, match="step index must be an integer"):
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_seacache_step_index_accepts_integer_tensor():
+  torch.manual_seed(0)
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  scheduler = SimpleNamespace(sigmas=torch.linspace(0.99, 0.01, 5),
+                              step_index=torch.tensor(0),
+                              begin_index=0)
+  config = _sea_config(seacache_ab_schedule=None, num_inference_steps=4)
+  adapter.pipe.scheduler = scheduler
+  cache_dit.enable_cache(adapter, cache_config=config)
+  try:
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_seacache_dual_stack_v1_and_v2_use_the_same_per_step_ab_pairs():
+  schedule = ((0.9, 0.1), (0.8, 0.2), (0.7, 0.3))
+  inputs = _inputs(ForwardPattern.Pattern_0)
+
+  def run(mode):
+    torch.manual_seed(0)
+    transformer = _DualStackTransformer()
+    adapter = BlockAdapter(
+      transformer=transformer,
+      blocks=[transformer.transformer_blocks, transformer.single_transformer_blocks],
+      blocks_name=["transformer_blocks", "single_transformer_blocks"],
+      forward_pattern=[ForwardPattern.Pattern_0, ForwardPattern.Pattern_3],
+    )
+    cache_dit.enable_cache(
+      adapter,
+      cache_config=_sea_config(mode=mode,
+                               seacache_ab_schedule=schedule,
+                               max_continuous_cached_steps=-1),
+    )
+    observed = []
+
+    def record(tensor, a, b, **kwargs):
+      observed.append((a, b))
+      return build_seacache_indicator(tensor, a, b, **kwargs)
+
+    per_step = []
+    try:
+      with mock.patch(
+          "cache_dit.caching.cache_contexts.cache_manager.build_seacache_indicator",
+          side_effect=record,
+      ):
+        for _ in range(3):
+          observed.clear()
+          transformer(**inputs)
+          per_step.append(list(observed))
+    finally:
+      cache_dit.disable_cache(adapter)
+    return per_step
+
+  v1 = run("v1")
+  v2 = run("v2")
+  assert v1 == v2
+  assert v2 == [[schedule[step], schedule[step]] for step in range(3)]

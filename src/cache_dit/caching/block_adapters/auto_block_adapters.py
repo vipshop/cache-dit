@@ -2576,6 +2576,7 @@ class AutoBlockAdapter(BlockAdapter):
     if adapter.blocks_policy != "max":
       logger.warning(f"`blocks_policy={adapter.blocks_policy}` is ignored: stack selection uses "
                      "`stacks_policy` or `include_blocks_names` / `exclude_blocks_names`.")
+    requires_real_probe = kwargs.pop("requires_real_probe", adapter.requires_real_probe)
     obj = cls(
       pipe=adapter.pipe,
       transformer=adapter.transformer,
@@ -2583,6 +2584,7 @@ class AutoBlockAdapter(BlockAdapter):
       params_modifiers=adapter.params_modifiers,
       dummy_blocks_names=adapter.dummy_blocks_names,
       has_separate_cfg=adapter.has_separate_cfg,
+      requires_real_probe=requires_real_probe,
       v2_contract=adapter.v2_contract,
       v2_normalization=adapter.v2_normalization,
       v2_unsupported_reason=adapter.v2_unsupported_reason,
@@ -3322,6 +3324,13 @@ class AutoBlockAdapter(BlockAdapter):
     """
 
     if not self.probe_fake:
+      return False
+    if (self.requires_real_probe or BlockAdapterRegister.requires_real_probe_for(transformer)
+        or BlockAdapterRegister.requires_real_probe_for(self.pipe)):
+      logger.info(
+        f"{transformer.__class__.__name__} requires a real-tensor probe (its forward derives a "
+        "shape from tensor values), so the auto probe runs with real tensors instead of "
+        "FakeTensorMode.")
       return False
     if (getattr(transformer, "_parallelism_config", None) is not None
         or getattr(transformer, "_cache_dit_tp_runtime", None) is not None):

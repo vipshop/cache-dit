@@ -228,8 +228,8 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[core]" # default archs: sm_89, sm_120a.
 | Video | MiniMax-H3 (Ref2VA) 🔥 | [`🤗diffusers@0.40.0`][diffusers-url], [`🤗HF`](https://huggingface.co/MiniMaxAI/MiniMax-H3) | 1 |
 | Image | H3-Image (T2I) 🔥 | [`🤗diffusers@0.42.0`][diffusers-url], [`🤗HF`](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) | 1 |
 | Image | H3-Image (Edit) 🔥 | [`🤗diffusers@0.42.0`][diffusers-url], [`🤗HF`](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) | 1 |
-| Image | P-H3-Image (T2I) 🔥 | [`🤗diffusers@0.43.0`][diffusers-url], [`🤗HF`](https://huggingface.co/PrunaAI/P-H3-Image) | 1 |
-| Image | P-H3-Image (Edit) 🔥 | [`🤗diffusers@0.43.0`][diffusers-url], [`🤗HF`](https://huggingface.co/PrunaAI/P-H3-Image) | 1 |
+| Image | P-Image-OSS (T2I) 🔥 | [`🤗diffusers@0.44.0`][diffusers-url], [`🤗HF`](https://huggingface.co/PrunaAI/P-Image-OSS) | 1 |
+| Image | P-Image-OSS (Edit) 🔥 | [`🤗diffusers@0.44.0`][diffusers-url], [`🤗HF`](https://huggingface.co/PrunaAI/P-Image-OSS) | 1 |
 | Image | Joy-Image| [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/jdopensource/JoyAI-Image-Edit-Diffusers) | 1 |
 | Image | Krea-2 | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/krea/Krea-2-Raw) | 1 |
 | Image | Ideogram 4 🔥 | [`🤗diffusers@0.39.0`][diffusers-url], [`🤗HF`](https://huggingface.co/ideogram-ai/ideogram-4-fp8) | 1 |
