@@ -233,3 +233,33 @@ def test_fused_qkv_rejects_undersized_width(bits: int, min_width: int) -> None:
   packed = torch.empty((32, chunk), dtype=torch.uint8, device="cuda")
   with pytest.raises(RuntimeError, match="row widths leave no room"):
     ulysses_fN_fused_qkv_dequant(packed, 1, 1, 1, 128, *widths, chunk, 16, bits, True)
+
+
+@pytest.mark.parametrize("head_size,group_size,local_heads", [
+  (8, 0, (2, 2, 1)),
+  (8, 16, (2, 2, 1)),
+  (24, 32, (2, 2, 1)),
+  (128, 0, (1, 1, 1)),
+])
+def test_fused_qkv_fp8_dequant_16b_aligned_8b_tail(head_size: int, group_size: int,
+                                                   local_heads: tuple[int, int, int]) -> None:
+  _require_runtime(8)
+  torch.manual_seed(300 + head_size + group_size)
+  q_heads, k_heads, v_heads = local_heads
+  width = _fN_row_min_width(head_size, group_size, 4, 8)
+  widths = (width, width, width)
+  chunk = sum(local_heads) * width
+  q, k, v = (torch.randn((1, 1, h, head_size), device="cuda", dtype=torch.bfloat16)
+             for h in local_heads)
+  packed, legacy = _reference_buffer(q, k, v, local_heads, widths, group_size, 8, True)
+  last_v_pack = (sum(local_heads) - 1) * width + head_size - 8
+  assert (packed.data_ptr() + last_v_pack) % 16 == 0 and packed.numel() - last_v_pack < 16
+
+  actual = ulysses_fN_fused_qkv_dequant(packed, q_heads, k_heads, v_heads, head_size, *widths,
+                                        chunk, group_size, 8, True)
+  for actual_tensor, legacy_packed in zip(actual, legacy):
+    expected_tensor = _legacy_dequant(legacy_packed.flatten(0, 1), head_size, group_size, 8)
+    torch.testing.assert_close(actual_tensor.view(torch.uint16),
+                               expected_tensor.view(torch.uint16),
+                               rtol=0,
+                               atol=0)
