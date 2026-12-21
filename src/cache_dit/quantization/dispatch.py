@@ -100,6 +100,15 @@ def quantize(
 
       enable_tp_overlap(roots)
 
+  # Quantizers that replace linear layers and add packed buffers change state_dict keys; keep a
+  # normalized model's v2 key digest valid against the quantized surface without disabling later
+  # drift detection. Signature-changing rewrites of a top-level normalized block's forward (for
+  # example FLUX-family SVDQ fused MLP) still fail the guard; inner-module fusions are outside it.
+  if getattr(module, "_cache_dit_normalization", None) is not None:
+    from ..normalization.pipeline import refresh_normalization_state_dict_digest
+
+    refresh_normalization_state_dict_digest(module)
+
   return module
 
 

@@ -1561,6 +1561,66 @@ def _takes_4d_hidden_states(transformer: torch.nn.Module) -> bool:
   return bool(re.search(r"hidden_states\.shape\[2\]|hidden_states\.shape\[-2\]", source))
 
 
+def _takes_5d_hidden_states(transformer: torch.nn.Module) -> bool:
+  """Decide whether a transformer expects `hidden_states` as a 5D video latent.
+
+  Video transformers unpack the rank off the forward source with exactly five target names
+  (`batch_size, num_channels, num_frames, height, width = hidden_states.shape`, tuple/list
+  targets, parenthesized or multiline), which separates them from the 4D pixel-unshuffle
+  forwards. The AST assignment check requires the right-hand side to be `hidden_states.shape`,
+  so `pose_hidden_states.shape` and six-name unpacks do not match. This takes precedence over
+  the 4D rule for Wan-Animate and Latte, whose forwards satisfy both.
+
+  :param transformer: Transformer module to inspect.
+  :returns: `True` when the forward expects a 5D latent.
+  """
+
+  try:
+    source = inspect.getsource(transformer.forward)
+    tree = ast.parse(textwrap.dedent(source))
+  except (OSError, TypeError, ValueError, SyntaxError):
+    return False
+  for node in ast.walk(tree):
+    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+      continue
+    target = node.targets[0]
+    value = node.value
+    if (isinstance(target, (ast.Tuple, ast.List)) and len(target.elts) == 5
+        and all(isinstance(elt, ast.Name) for elt in target.elts)
+        and isinstance(value, ast.Attribute) and value.attr == "shape"
+        and isinstance(value.value, ast.Name) and value.value.id == "hidden_states"):
+      return True
+  return False
+
+
+def _patch_size_axes(value: Any) -> Tuple[int, int, int]:
+  """Normalize a config `patch_size` to `(p_t, p_h, p_w)`.
+
+  Image transformers use a scalar patch size for the spatial dims, video transformers declare
+  all three axes, and loaded configs may carry the value as a list rather than a tuple.
+
+  :param value: `patch_size` read from the transformer config.
+  :returns: Positive patch sizes per temporal, height and width axis.
+  """
+
+  if value is None:
+    return 1, 1, 1
+  if isinstance(value, int) and not isinstance(value, bool):
+    if value <= 0:
+      raise ValueError(f"patch_size must be positive, got {value!r}.")
+    return 1, value, value
+  if isinstance(value, (tuple, list)):
+    axes = tuple(value)
+    if len(axes) == 2:
+      axes = (1, *axes)
+    if (len(axes) == 3
+        and all(isinstance(axis, int) and not isinstance(axis, bool) and axis > 0
+                for axis in axes)):
+      return axes
+  raise ValueError("patch_size must be an int, a 2-element sequence, or a 3-element sequence "
+                   f"of positive ints, got {value!r}.")
+
+
 class _ProbeCaptured(Exception):
   """Sentinel that stops `probe_fn` as soon as the transformer inputs are captured.
 
@@ -1650,10 +1710,14 @@ def _synthesize_probe_inputs(transformer: torch.nn.Module) -> Dict[str, Any]:
 
   in_channels = _config("in_channels", 4)
   # Qwen-Image-2.1 names its text conditioning width `context_in_dim` and leaves
-  # `joint_attention_dim` unset; the FLUX family does the opposite.
-  joint_dim = _config("joint_attention_dim", None) or _config("context_in_dim", None) or 16
+  # `joint_attention_dim` unset; the FLUX family does the opposite, while Wan uses `text_dim`.
+  joint_dim = (_config("joint_attention_dim", None) or _config("context_in_dim", None)
+               or _config("text_dim", None) or 16)
   pooled_dim = _config("pooled_projection_dim", 16)
-  patch_size = int(_config("patch_size", 1) or 1)
+  patch_t, patch_h, patch_w = _patch_size_axes(_config("patch_size", 1))
+  # Token-stream rules below use a scalar patch size; the last axis preserves the existing
+  # scalar behavior and keeps FLUX/Qwen `seq_len` and `img_shapes` unchanged.
+  patch_size = patch_w
   axes_dims = _config("axes_dims_rope", None)
   num_axes = len(axes_dims) if axes_dims else 3
   first_param = next(transformer.parameters(), None)
@@ -1664,9 +1728,12 @@ def _synthesize_probe_inputs(transformer: torch.nn.Module) -> Dict[str, Any]:
 
   seq_len = 4 * patch_size
   text_len = 4
+  # Video transformers take a 5D `(B, C, T, H, W)` latent and unpack it in the forward; that
+  # rank check comes before the 4D rule because Wan-Animate/Latte forwards match both.
   # Qwen-Image and the other pixel-unshuffle transformers take the latent as (B, C, H, W) and
   # patchify it inside the forward; the FLUX family takes pre-patchified (B, seq, C). A 4D rule
   # would break the FLUX family and vice versa, so the shape follows the forward annotation.
+  hidden_is_5d = _takes_5d_hidden_states(transformer)
   hidden_is_4d = _takes_4d_hidden_states(transformer)
   # Qwen-Image-2.1 takes a VLM sequence of image slots instead of a latent grid: each masked slot
   # stands for 4 latent tokens, and `img_shapes[-1]` must account for all of them.
@@ -1689,6 +1756,8 @@ def _synthesize_probe_inputs(transformer: torch.nn.Module) -> Dict[str, Any]:
   guidance_embeds = bool(_config("guidance_embeds", False))
 
   def _hidden_states_input() -> torch.Tensor:
+    if hidden_is_5d:
+      return _tensor(1, in_channels, patch_t, 2 * patch_h, 2 * patch_w)
     if hidden_is_4d:
       return _tensor(1, in_channels, seq_len, seq_len)
     if takes_img_mask:
