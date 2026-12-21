@@ -387,6 +387,28 @@ def test_pika_h3_flex_wires_model_config_lora(tmp_path, model_name, expected_ada
     assert model.init_config.post_init_hook is _pika_h3_flex_drop_lm_head
 
 
+def test_drop_lm_head_hook_keeps_the_text_encoder_forward_callable():
+  text_encoder = SimpleNamespace(lm_head=torch.nn.Linear(4, 8, bias=False))
+  _pika_h3_flex_drop_lm_head(SimpleNamespace(text_encoder=text_encoder))
+  assert isinstance(text_encoder.lm_head, torch.nn.Identity)
+  assert list(text_encoder.lm_head.parameters()) == []
+
+  class _Conditioner(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.embed = torch.nn.Embedding(4, 8)
+      self.lm_head = torch.nn.Linear(8, 8, bias=False)
+
+    def forward(self, input_ids, logits_to_keep=1):
+      return self.lm_head(self.embed(input_ids)[:, -logits_to_keep:])
+
+  conditioner = _Conditioner()
+  _pika_h3_flex_drop_lm_head(SimpleNamespace(text_encoder=conditioner))
+  assert isinstance(conditioner.lm_head, torch.nn.Identity)
+  assert conditioner(torch.tensor([[1, 2]]), logits_to_keep=1).shape == (1, 1, 8)
+
+
 def test_adapter_guard_fails_fast_instead_of_sampling_the_bare_trunk(tmp_path):
   with pytest.raises(FileNotFoundError, match="adapter"):
     _pika_h3_flex_adapter_name(str(tmp_path), "fl2va")
