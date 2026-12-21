@@ -591,7 +591,8 @@ class QuantizeConfig:
   #    inside ``svdq_kwargs``.  See the comment on that key for details.
   svdq_kwargs: Optional[Dict[str, Any]] = None
   # Enable structural GELU/SwiGLU fusion after native FP8 module replacement.
-  # This switch is intentionally invalid for TorchAO, SVDQ and native NVFP4.
+  # This top-level switch is intentionally invalid for TorchAO, SVDQ and native NVFP4;
+  # SVDQ-FP8 enables the same structural fusion through ``svdq_kwargs['fused_mlp']``.
   fp8_fused_mlp: bool = False
   # Enable the same structural fusion after native NVFP4 module replacement.
   fp4_fused_mlp: bool = False
@@ -742,6 +743,9 @@ class QuantizeConfig:
           "activation_buffer_flush_sample_count": 1,
           "activation_buffer_flush_cpu_bytes": None,
         }
+        if precision == "fp8":
+          # SVDQ-FP8 supports the structural fused-MLP passes; other A8 formats stay rejected.
+          unsupported.pop("fused_mlp")
         for key, default in unsupported.items():
           if precision in ("fp8", "w1a4") and key == "few_shot_auto_compile":
             # Few-shot runtime path: defer compile until the controller materializes the layers.

@@ -59,7 +59,10 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout trusted review scripts
+        id: checkout
         uses: actions/checkout@v5
+        env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/gitconfig-review
         with:
           persist-credentials: true
           token: ${{ secrets.PR_REVIEW_TOKEN || github.token }}
@@ -71,12 +74,14 @@ jobs:
 
       - name: Preflight
         env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/gitconfig-review
           REPOSITORY: ${{ github.repository }}
           PR: ${{ needs.gate.outputs.pr }}
         run: bash .github/scripts/pr-review/run-review.sh --preflight
 
       - name: Run review
         env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/gitconfig-review
           REPOSITORY: ${{ github.repository }}
           PR: ${{ needs.gate.outputs.pr }}
           HEAD_SHA: ${{ needs.gate.outputs.sha }}
@@ -86,8 +91,9 @@ jobs:
         run: bash .github/scripts/pr-review/run-review.sh
 
       - name: Finalize
-        if: always()
+        if: always() && steps.checkout.outcome == 'success'
         env:
+          GIT_CONFIG_GLOBAL: ${{ runner.temp }}/gitconfig-review
           REPOSITORY: ${{ github.repository }}
           PR: ${{ needs.gate.outputs.pr }}
           HEAD_SHA: ${{ needs.gate.outputs.sha }}

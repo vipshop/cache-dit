@@ -191,8 +191,13 @@ def enable_cache(
     from tensor values (Qwen-Image-2.1 uses `img_mask` to derive `repeat_interleave` lengths),
     which fake tensors cannot represent; the probe then runs a real forward. `mode` selects `v1`
     (the non-auto default), `stacks`, `v2` or `block`; auto cache defaults to `v2` when mode is
-    omitted. Specifying mode without a cache config creates a default `DBCacheConfig` even when
-    parallelism, attention or quantization options are also present.
+    omitted. `stacks_policy` (`all` by default, or `longest`) and `min_stack_blocks` (default 8,
+    0 disables) control which discovered stacks get cached: under `all`, short stacks below the
+    threshold are skipped in a multi-stack transformer unless every stack is short or they are
+    named through `include_blocks_names` / `exclude_blocks_names`; `longest` retains its legacy
+    unfiltered behavior. Specifying mode without a cache config
+    creates a default `DBCacheConfig` even when parallelism, attention or quantization options
+    are also present.
   :returns: The object that was passed in, with cache-dit hooks and optional optimizations applied.
     A single transformer module comes back as that module. `auto=True` on a pipeline still returns
     that pipeline, but `BlockAdapter(auto=True)` returns the probed, normalized `AutoBlockAdapter`
@@ -224,7 +229,8 @@ def enable_cache(
   # Stack selection for the probe, forwarded through the Ray ctx as well.
   auto_probe_kwargs = {
     name: kwargs.pop(name)
-    for name in ("include_blocks_names", "exclude_blocks_names", "stacks_policy") if name in kwargs
+    for name in ("include_blocks_names", "exclude_blocks_names", "stacks_policy",
+                 "min_stack_blocks") if name in kwargs
   }
 
   if auto and cache_config is None and (parallelism_config is not None or attention_backend
@@ -367,7 +373,7 @@ def _enable_cache_with_ray_impl(
   if not ctx.get("auto", False):
     # Defaults for the deferred probe must not turn an otherwise empty context into a truthy one:
     # quantization-only Ray calls historically pass `cache_context_kwargs=None` to the engine.
-    for name in ("auto", "probe_fake", "stacks_policy", "include_blocks_names",
+    for name in ("auto", "probe_fake", "stacks_policy", "min_stack_blocks", "include_blocks_names",
                  "exclude_blocks_names"):
       ctx.pop(name, None)
 
@@ -446,7 +452,10 @@ def _enable_cache_impl(
     the transformer on the first inference instead of using a registered adapter; and `probe_fake`
     (bool, default True): whether that probe runs under FakeTensorMode. Pass `probe_fake=False` for
     value-dependent forwards (Qwen-Image-2.1 derives `repeat_interleave` lengths from `img_mask`),
-    which fake tensors cannot represent; the probe then runs a real forward.
+    which fake tensors cannot represent; the probe then runs a real forward. `stacks_policy`
+    (`all` by default, or `longest`) and `min_stack_blocks` (default 8, 0 disables) control which
+    discovered stacks get cached; `include_blocks_names` / `exclude_blocks_names` override the
+    automatic selection.
 
   Calling it again with the same mode on a pipeline that is already cached changes nothing: the
   cache keeps running the configuration it was enabled with. Requesting a different mode raises;
@@ -470,7 +479,8 @@ def _enable_cache_impl(
   # Stack selection for the probe, e.g. `exclude_blocks_names=["token_refiner.refiner_blocks"]`.
   auto_probe_kwargs = {
     name: kwargs.pop(name)
-    for name in ("include_blocks_names", "exclude_blocks_names", "stacks_policy") if name in kwargs
+    for name in ("include_blocks_names", "exclude_blocks_names", "stacks_policy",
+                 "min_stack_blocks") if name in kwargs
   }
   if cache_config is None:
     # Allow empty cache_config when other optimization configs are provided, but

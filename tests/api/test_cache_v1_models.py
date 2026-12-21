@@ -519,6 +519,15 @@ def test_cache_v1_hot_model_cpu_simulation(model, monkeypatch):
     cache_dit.disable_cache(adapter)
 
 
+_AUTO_PROBE_KWARGS = {
+  # Keep this T2I-shaped smoke test on the main flow, matching the handwritten adapter's
+  # deliberate exclusion of the image-conditioning stack.
+  "flux-3-image-klein": {
+    "exclude_blocks_names": ["mode_blocks.image_cond"]
+  },
+}
+
+
 @pytest.mark.parametrize("model", list(_CASES))
 def test_cache_v1_hot_model_auto_cpu_simulation(model, monkeypatch):
   """Run one hot model through `enable_cache(..., auto=True)` under cache v1.
@@ -550,7 +559,11 @@ def test_cache_v1_hot_model_auto_cpu_simulation(model, monkeypatch):
       cache_dit.disable_cache(pipe)
     return
 
-  returned = cache_dit.enable_cache(pipe, cache_config=_config(), auto=True, probe_fake=False)
+  returned = cache_dit.enable_cache(pipe,
+                                    cache_config=_config(),
+                                    auto=True,
+                                    probe_fake=False,
+                                    **_AUTO_PROBE_KWARGS.get(model, {}))
   assert returned is pipe
   try:
     with torch.no_grad():

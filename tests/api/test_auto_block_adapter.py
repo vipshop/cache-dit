@@ -251,8 +251,8 @@ def test_unreached_stack_must_be_excluded_explicitly():
   """A stack the probe never entered has no observable contract.
 
   Silently caching only the stacks that happened to run would leave part of the model uncached
-  without saying so, so the adapter reports it and asks for an explicit decision. That only bites
-  with `stacks_policy="all"`: the default longest-stack policy would not have selected it anyway.
+  without saying so, so the default `all` policy reports it and asks for an explicit decision.
+  The legacy `longest` policy remains available as an explicit escape hatch.
   """
 
   class TwoStack(torch.nn.Module):
@@ -285,38 +285,164 @@ def test_unreached_stack_must_be_excluded_explicitly():
   assert adapter.forward_pattern == [ForwardPattern.Pattern_3]
 
 
-def test_default_policy_caches_only_the_longest_stack():
-  """The default caches the longest homogeneous stack, not every discovered stack.
+def _make_stack_transformer(sizes: dict) -> torch.nn.Module:
+  """Build a transformer whose forward runs every stack in order, e.g. {"a": 8, "b": 2}."""
 
-  MiniMax-H3's two-block `token_refiner` carries no AdaLN parameters, so caching it would only add
-  noise to the residual statistics; the 50-block main stack is the one worth caching.
-  """
+  class StackTransformer(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      for name, count in sizes.items():
+        setattr(self, name, torch.nn.ModuleList([_SimpleBlock() for _ in range(count)]))
+
+    def forward(self, hidden_states: torch.Tensor, return_dict: bool = False):
+      for name in sizes:
+        for block in getattr(self, name):
+          hidden_states = block(hidden_states)
+      return hidden_states
+
+  return StackTransformer()
+
+
+def test_default_policy_caches_all_stacks_when_every_stack_is_small():
+  """All-short models skip the size guard entirely, so the default caches every stack."""
+  probe = dict(hidden_states=torch.randn(1, 8, 16))
+  transformer = _make_stack_transformer({"transformer_blocks": 4, "extra_blocks": 2})
+
+  adapter = AutoBlockAdapter(transformer=transformer, probe_inputs=probe)
+  assert adapter.blocks_name == ["transformer_blocks", "extra_blocks"]
+  assert adapter.forward_pattern == [ForwardPattern.Pattern_3, ForwardPattern.Pattern_3]
+
+  longest = AutoBlockAdapter(transformer=transformer, probe_inputs=probe, stacks_policy="longest")
+  assert longest.blocks_name == ["transformer_blocks"]
+
+  with pytest.raises(ValueError, match="stacks_policy"):
+    AutoBlockAdapter(transformer=transformer, probe_inputs=probe, stacks_policy="bogus")
+
+
+@pytest.mark.parametrize(
+  "sizes,expected",
+  [
+    ({
+      "transformer_blocks": 8,
+      "extra_blocks": 2
+    }, ["transformer_blocks"]),
+    # FLUX.2-klein-4B's shape: the five-block double stream falls below the absolute threshold,
+    # so unlike the handwritten adapter only the 20-block single stream is cached.
+    ({
+      "transformer_blocks": 5,
+      "extra_blocks": 20
+    }, ["extra_blocks"]),
+  ])
+def test_default_policy_skips_short_stacks_above_the_size_guard(sizes, expected):
+  probe = dict(hidden_states=torch.randn(1, 8, 16))
+  transformer = _make_stack_transformer(sizes)
+
+  adapter = AutoBlockAdapter(transformer=transformer, probe_inputs=probe)
+  assert adapter.blocks_name == expected
+
+  unguarded = AutoBlockAdapter(transformer=transformer, probe_inputs=probe, min_stack_blocks=0)
+  assert unguarded.blocks_name == list(sizes)
+
+  longest = AutoBlockAdapter(transformer=transformer, probe_inputs=probe, stacks_policy="longest")
+  assert longest.blocks_name == expected
+
+
+def test_min_stack_blocks_discriminates_candidates():
+  """The threshold, not `longest`, decides: 8+2+2 with min=3 keeps only the 8-block stack."""
+  probe = dict(hidden_states=torch.randn(1, 8, 16))
+  transformer = _make_stack_transformer({
+    "transformer_blocks": 8,
+    "extra_blocks": 2,
+    "tail_blocks": 2
+  })
+
+  adapter = AutoBlockAdapter(transformer=transformer, probe_inputs=probe, min_stack_blocks=3)
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+  everything = AutoBlockAdapter(transformer=transformer, probe_inputs=probe, min_stack_blocks=2)
+  assert everything.blocks_name == ["transformer_blocks", "extra_blocks", "tail_blocks"]
+
+
+def test_explicit_stack_filters_override_the_size_guard():
+  probe = dict(hidden_states=torch.randn(1, 8, 16))
+  transformer = _make_stack_transformer({"transformer_blocks": 8, "extra_blocks": 2})
+
+  included = AutoBlockAdapter(transformer=transformer,
+                              probe_inputs=probe,
+                              include_blocks_names=["extra_blocks"])
+  assert included.blocks_name == ["extra_blocks"]
+
+  excluded = AutoBlockAdapter(transformer=transformer,
+                              probe_inputs=probe,
+                              exclude_blocks_names=["transformer_blocks"])
+  assert excluded.blocks_name == ["extra_blocks"]
+
+
+def test_min_stack_blocks_rejects_negative_values():
+  probe = dict(hidden_states=torch.randn(1, 8, 16))
+  transformer = _make_stack_transformer({"transformer_blocks": 8, "extra_blocks": 2})
+  with pytest.raises(ValueError, match="min_stack_blocks"):
+    AutoBlockAdapter(transformer=transformer, probe_inputs=probe, min_stack_blocks=-1)
+
+
+def test_min_stack_blocks_negative_is_rejected_even_with_explicit_filters():
+  """Validation happens at construction, so include/exclude cannot bypass it."""
+  probe = dict(hidden_states=torch.randn(1, 8, 16))
+  transformer = _make_stack_transformer({"transformer_blocks": 8, "extra_blocks": 2})
+  with pytest.raises(ValueError, match="min_stack_blocks"):
+    AutoBlockAdapter(transformer=transformer,
+                     probe_inputs=probe,
+                     include_blocks_names=["extra_blocks"],
+                     min_stack_blocks=-1)
+
+
+def test_size_guard_logs_skipped_stacks_with_block_counts(caplog, monkeypatch):
+  """The guard must name the skipped stacks and their sizes, not drop them silently."""
+  import logging
+
+  from cache_dit.caching.block_adapters import auto_block_adapters
+
+  # The logger does not propagate, so the handler is attached directly.
+  monkeypatch.setattr(auto_block_adapters.logger, "handlers", [caplog.handler])
+  monkeypatch.setattr(auto_block_adapters.logger, "level", logging.INFO)
+  probe = dict(hidden_states=torch.randn(1, 8, 16))
+  transformer = _make_stack_transformer({"transformer_blocks": 8, "extra_blocks": 2})
+
+  adapter = AutoBlockAdapter(transformer=transformer, probe_inputs=probe)
+
+  assert adapter.blocks_name == ["transformer_blocks"]
+  assert "Skipping short block stack" in caplog.text
+  assert "extra_blocks (2 blocks)" in caplog.text
+  assert "min_stack_blocks=8" in caplog.text
+
+
+def test_longest_policy_escapes_an_unreached_stack():
+  """Default `all` refuses a stack the probe never reached; `longest` is the escape hatch."""
 
   class TwoStack(torch.nn.Module):
 
     def __init__(self):
       super().__init__()
-      self.transformer_blocks = torch.nn.ModuleList([_SimpleBlock() for _ in range(4)])
+      self.transformer_blocks = torch.nn.ModuleList([_SimpleBlock() for _ in range(2)])
       self.extra_blocks = torch.nn.ModuleList([_SimpleBlock() for _ in range(2)])
 
-    def forward(self, hidden_states: torch.Tensor, return_dict: bool = False):
+    def forward(self, hidden_states: torch.Tensor, use_extra: bool = False):
       for block in self.transformer_blocks:
         hidden_states = block(hidden_states)
-      for block in self.extra_blocks:
-        hidden_states = block(hidden_states)
+      if use_extra:
+        for block in self.extra_blocks:
+          hidden_states = block(hidden_states)
       return hidden_states
 
-  probe = dict(hidden_states=torch.randn(1, 8, 16))
+  probe = dict(hidden_states=torch.randn(1, 8, 16), use_extra=False)
+  with pytest.raises(ValueError, match="could not describe.*extra_blocks") as excinfo:
+    AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe)
+  assert '`stacks_policy="longest"`' in str(excinfo.value)
+  assert "CLI escape hatch" in str(excinfo.value)
 
-  adapter = AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe)
+  adapter = AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe, stacks_policy="longest")
   assert adapter.blocks_name == ["transformer_blocks"]
-  assert adapter.forward_pattern == [ForwardPattern.Pattern_3]
-
-  every = AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe, stacks_policy="all")
-  assert every.blocks_name == ["transformer_blocks", "extra_blocks"]
-
-  with pytest.raises(ValueError, match="stacks_policy"):
-    AutoBlockAdapter(transformer=TwoStack(), probe_inputs=probe, stacks_policy="bogus")
 
 
 def test_include_and_exclude_blocks_names():
@@ -478,8 +604,8 @@ def test_cache_runs_end_to_end_with_the_inferred_adapter():
 def test_tiny_flux1_matches_the_handwritten_adapter():
   """The auto result must equal what `flux_adapter` declares for FLUX.1.
 
-  The handwritten adapter caches both the double and the single stacks, so the comparison needs
-  `stacks_policy="all"`; the default longest policy caches only the single stack.
+  The handwritten adapter caches both the double and the single stacks; the default `all` policy
+  matches it, while the explicit `longest` policy caches only one stack.
   """
   from diffusers import FluxTransformer2DModel
 
@@ -494,12 +620,12 @@ def test_tiny_flux1_matches_the_handwritten_adapter():
                                        axes_dims_rope=[2, 2, 4],
                                        guidance_embeds=True).eval()
 
-  adapter = AutoBlockAdapter(transformer=transformer, probe_now=True, stacks_policy="all")
+  adapter = AutoBlockAdapter(transformer=transformer, probe_now=True)
 
   assert adapter.blocks_name == ["transformer_blocks", "single_transformer_blocks"]
   assert adapter.forward_pattern == [ForwardPattern.Pattern_1, ForwardPattern.Pattern_1]
 
-  longest = AutoBlockAdapter(transformer=transformer, probe_now=True)
+  longest = AutoBlockAdapter(transformer=transformer, probe_now=True, stacks_policy="longest")
   # Both stacks hold two blocks here, so `max` keeps the first one in discovery order.
   assert longest.blocks_name == ["transformer_blocks"]
 
@@ -1713,26 +1839,55 @@ def test_cli_cache_config_parses_auto():
 
 
 def test_cli_cache_config_parses_probe_knobs():
-  """`probe_fake` and `stacks_policy` must be accepted and reach the parsed args."""
+  """`probe_fake`, `stacks_policy` and `min_stack_blocks` must reach the parsed args."""
   from cache_dit.cli import utils as cli_utils
 
   parser = cli_utils.get_args(parse=False)
   args = cli_utils.maybe_postprocess_args(
-    parser.parse_args(["--cache-config", "DBCache,auto=true,probe_fake=false,stacks_policy=all"]))
+    parser.parse_args(
+      ["--cache-config",
+       "DBCache,auto=true,probe_fake=false,stacks_policy=all,min_stack_blocks=4"]))
 
   assert (args.auto, args.probe_fake, args.stacks_policy) == (True, False, "all")
+  assert args.min_stack_blocks == 4
 
   args = cli_utils.maybe_postprocess_args(parser.parse_args(["--cache-config",
                                                              "DBCache,auto=true"]))
-  assert (args.probe_fake, args.stacks_policy) == (True, "longest")
+  assert (args.probe_fake, args.stacks_policy) == (True, "all")
+  assert args.min_stack_blocks == 8
 
   with pytest.raises(Exception):
     cli_utils.maybe_postprocess_args(
       parser.parse_args(["--cache-config", "DBCache,stacks_policy=bogus"]))
+  with pytest.raises(Exception):
+    cli_utils.maybe_postprocess_args(
+      parser.parse_args(["--cache-config", "DBCache,min_stack_blocks=-1"]))
 
 
-def test_optimize_forwards_auto_and_defers_transformer_compile(monkeypatch):
-  """`maybe_apply_optimization` must forward `args.auto` and defer compilation past the probe.
+def test_enable_cache_forwards_python_auto_probe_options():
+  """The direct Python API must preserve probe options on its deferred auto adapter."""
+  import cache_dit
+
+  pipe, _ = _deferred_pipe()
+  cache_dit.enable_cache(pipe,
+                         cache_config=cache_dit.DBCacheConfig(),
+                         auto=True,
+                         stacks_policy="longest",
+                         min_stack_blocks=4)
+  try:
+    adapter = pipe._cache_dit_auto_adapter
+    assert (adapter.stacks_policy, adapter.min_stack_blocks) == ("longest", 4)
+  finally:
+    cache_dit.disable_cache(pipe)
+
+
+@pytest.mark.parametrize("probe_options,expected_probe_fields", [
+  ("", ("all", 8)),
+  (",stacks_policy=longest,min_stack_blocks=4", ("longest", 4)),
+])
+def test_optimize_forwards_auto_and_defers_transformer_compile(monkeypatch, probe_options,
+                                                               expected_probe_fields):
+  """`maybe_apply_optimization` must forward auto probe options and defer compilation.
 
   Compiling before the probe would compile a transformer whose repeated blocks have not been
   discovered yet, and the result would then be thrown away by `mock_blocks`.
@@ -1744,7 +1899,7 @@ def test_optimize_forwards_auto_and_defers_transformer_compile(monkeypatch):
   args = cli_utils.maybe_postprocess_args(
     parser.parse_args([
       "--cache-config",
-      "DBCache,Fn=1,Bn=1,rdt=1e9,ws=1,auto=true",
+      f"DBCache,Fn=1,Bn=1,rdt=1e9,ws=1,auto=true{probe_options}",
       "--compile-config",
       "transformer",
     ]))
@@ -1759,6 +1914,7 @@ def test_optimize_forwards_auto_and_defers_transformer_compile(monkeypatch):
   optimize.maybe_apply_optimization(args, pipe)
 
   adapter = pipe._cache_dit_auto_adapter
+  assert (adapter.stacks_policy, adapter.min_stack_blocks) == expected_probe_fields
   assert adapter._deferred_transformer is not None
   assert compiled == [], "the transformer was compiled before the probe ran"
   assert len(adapter._after_probe_callbacks) == 1

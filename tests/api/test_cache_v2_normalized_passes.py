@@ -732,7 +732,8 @@ def test_auto_on_heterogeneous_denoisers_does_not_borrow_a_family_contract(caplo
     def __call__(self):
       raise NotImplementedError
 
-  adapter = AutoBlockAdapter(pipe=CustomPipeline())
+  # This case only guards recipe resolution; pin legacy single-stack selection independently of it.
+  adapter = AutoBlockAdapter(pipe=CustomPipeline(), stacks_policy="longest")
   with caplog.at_level(logging.WARNING):
     assert adapter._resolve_registered_adapter([hidream, flux]) is None
   assert adapter.v2_contract.normalized_surface.surface_id == "stock"
@@ -864,12 +865,14 @@ def test_normalized_v2_auto_eager_probe_applies_a_canonicalizing_recipe():
   from cache_dit.caching.block_adapters.auto_block_adapters import AutoBlockAdapter
 
   transformer, inputs = basic._build("hidream")
+  # Keep this recipe test on its historical main stack; all-of-them selection is covered elsewhere.
   adapter = AutoBlockAdapter(
     transformer=transformer,
     probe_inputs=inputs,
     probe_now=True,
     cache_mode="v2",
     probe_fake=False,
+    stacks_policy="longest",
   )
   assert transformer._cache_dit_normalization.surface_id == "hidream.v2"
   assert adapter.v2_contract.normalized_surface.surface_id == "hidream.v2"

@@ -1173,7 +1173,7 @@ def test_uaa_head_chunk_uneven_post_tp_heads_fallback(monkeypatch):
                                                      None, lambda: None, None, explicit_cfg)
 
 
-def test_head_chunk_rejects_compiled_cudagraphs_after_eager_validation(monkeypatch):
+def test_head_chunk_rejects_compiled_cudagraphs_after_eager_validation(monkeypatch, request):
   config = SimpleNamespace(ulysses_head_chunk=True,
                            ulysses_head_chunk_groups=2,
                            ulysses_anything=False,
@@ -1189,7 +1189,9 @@ def test_head_chunk_rejects_compiled_cudagraphs_after_eager_validation(monkeypat
   monkeypatch.setattr(ulysses_module, "_validated_groups", {group.group_name})
   monkeypatch.setattr(ulysses_module, "_head_chunk_schedule_validated", True)
   monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-  monkeypatch.setattr(torch._inductor.config.triton, "cudagraphs", True)
+  config_patch = torch._inductor.config.patch({"triton.cudagraphs": True})
+  config_patch.__enter__()
+  request.addfinalizer(lambda: config_patch.__exit__(None, None, None))
 
   with pytest.raises(RuntimeError, match="CUDA Graph capture"):
     ulysses_module.UlyssesAttentionHeadChunk.forward(SimpleNamespace(), query, query, query, None,
