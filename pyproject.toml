@@ -97,6 +97,11 @@ core = [
     "cache-dit[serving]",
 ]
 
+musa = [
+    "cache-dit[core]",
+    "torchada>=0.1.122",
+]
+
 all = [
     "cache-dit[parallelism]",
     "cache-dit[quantization]",

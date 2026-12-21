@@ -1,7 +1,9 @@
 import torch
 import importlib
 from typing import TYPE_CHECKING
-from .platform import BasePlatform, CudaPlatform, CpuPlatform, NPUPlatform  # noqa: F401
+from .platform import (  # noqa: F401
+  BasePlatform, CudaPlatform, CpuPlatform, MusaPlatform, NPUPlatform,
+)
 
 
 def resolve_obj_by_qualname(qualname: str) -> BasePlatform:
@@ -18,6 +20,17 @@ def resolve_obj_by_qualname(qualname: str) -> BasePlatform:
 def resolve_current_platform_cls_qualname() -> str:
   if torch.cuda.is_available():
     return "cache_dit.platforms.platform.CudaPlatform"
+  if (
+      hasattr(torch.version, "musa")
+      and torch.version.musa is not None
+      and torch.musa.is_available()
+  ):
+    try:
+      import torchada  # noqa: F401
+    except ImportError:
+      return "cache_dit.platforms.platform.CpuPlatform"
+
+    return "cache_dit.platforms.platform.MusaPlatform"
   try:
     import torch_npu  # type: ignore  # noqa
 
