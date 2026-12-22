@@ -119,7 +119,7 @@ def _transformer_autocast(device: torch.device, transformer_dtype: torch.dtype):
 
   if not is_cuda_alike_device(device) or transformer_dtype not in {torch.bfloat16, torch.float16}:
     return nullcontext()
-  return torch.autocast(device_type="cuda", dtype=transformer_dtype)
+  return torch.autocast(device_type=device.type, dtype=transformer_dtype)
 
 
 def _disable_unused_vlm_lm_head(text_encoder: torch.nn.Module) -> bool:
@@ -499,7 +499,7 @@ class LingBotVideoPipeline(DiffusionPipeline):
     autocast_dtype = (vae_dtype if is_cuda_alike_device(vae_device)
                       and vae_dtype in {torch.bfloat16, torch.float16} else None)
     with torch.autocast(
-        "cuda",
+        device_type=vae_device.type,
         dtype=autocast_dtype or torch.bfloat16,
         enabled=autocast_dtype is not None,
     ):

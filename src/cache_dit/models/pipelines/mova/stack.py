@@ -66,7 +66,7 @@ def _fp32_autocast(device: torch.device):
   """
 
   if is_cuda_alike_device(device):
-    return torch.autocast("cuda", dtype=torch.float32)
+    return torch.autocast(device_type=device.type, dtype=torch.float32)
   return contextlib.nullcontext()
 
 
