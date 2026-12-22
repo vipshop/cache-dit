@@ -1,5 +1,6 @@
-import torch
+import copy
 import dataclasses
+import torch
 from typing import Any, Optional, Union, List
 from ..cache_types import CacheType
 from ...logger import init_logger
@@ -220,21 +221,29 @@ class BasicCacheConfig:
 
     return self.empty(**kwargs)
 
+  def __deepcopy__(self, memo):
+    """Deep-copy all fields except `comm_group`, which is preserved by identity."""
+
+    cls = type(self)
+    result = cls.__new__(cls)
+    memo[id(self)] = result
+    for name, value in vars(self).items():
+      setattr(result, name, value if name == "comm_group" else copy.deepcopy(value, memo))
+    return result
+
   def as_dict(self) -> dict:
     """Return the configuration as a plain dictionary.
 
     :returns: A plain dictionary representation of the cache config.
     """
 
-    # `comm_group` may hold a non-deepcopyable ProcessGroup handle.
-    saved_group = self.comm_group
-    try:
-      self.comm_group = None
-      out = dataclasses.asdict(self)
-    finally:
-      self.comm_group = saved_group
-    out.pop("comm_group", None)
-    return out
+    # `comm_group` may hold a non-deepcopyable ProcessGroup handle; exclude it without mutating
+    # `self` so concurrent readers never observe a transient `None`.
+    return copy.deepcopy({
+      field.name: getattr(self, field.name)
+      for field in dataclasses.fields(self)
+      if field.name != "comm_group"
+    })
 
   def strify(self) -> str:
     """Build a compact cache configuration summary string for logs and filenames.

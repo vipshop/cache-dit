@@ -971,7 +971,10 @@ class CachedAdapter:
           assert isinstance(current_config,
                             BasicCacheConfig), (f"cache_config must be BasicCacheConfig, but got "
                                                 f"{type(current_config)}.")
-          current_config.update(**new_cache_config.as_dict())
+          current_config.update(
+            comm_group=new_cache_config.comm_group,
+            **new_cache_config.as_dict(),
+          )
       # Modify calibrator_config
       if new_calibrator_config is not None:
         assert isinstance(

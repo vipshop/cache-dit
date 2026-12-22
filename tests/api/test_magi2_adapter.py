@@ -317,16 +317,27 @@ def test_cache_is_applied_and_skips_steps():
 
 
 def test_magi2_cli_cache_preset_bounds_consecutive_skips():
-  """The CLI MAGI-2 preset must bound consecutive skips (`MC=3`) and scale warmup to 20 at 100
-  steps."""
+  """MAGI-2 CLI preset guards short schedules, bounds skips, and honors explicit overrides."""
   import argparse
+  from cache_dit.cli.cache import _resolve_cli_cache_params
   from cache_dit.cli.models.magi2 import _magi2_cache_config
+  from cache_dit.cli.optimize import _build_dbcache_config
 
-  args_off = argparse.Namespace(cache=False)
-  assert _magi2_cache_config(args_off, 100) is None
+  def _make_args(cache_params):
+    ns = argparse.Namespace(cache_params=cache_params, num_inference_steps=None)
+    _resolve_cli_cache_params(ns)
+    return ns
 
-  args_default = argparse.Namespace(cache=True, cache_params=None)
+  # Cache disabled -> None.
+  assert _magi2_cache_config(_make_args(None), 100) is None
+  # Short smoke schedules (including CLI 4-step default and <= 8) stay on generic CLI config.
+  assert _magi2_cache_config(_make_args({"type": "DBCache"}), 4) is None
+  assert _magi2_cache_config(_make_args({"type": "DBCache"}), 8) is None
+
+  # 100-step default preset: W=20, MC=3, RDT=0.24.
+  args_default = _make_args({"type": "DBCache"})
   cfg = _magi2_cache_config(args_default, 100)
+  assert cfg is not None
   assert cfg.Fn_compute_blocks == 1
   assert cfg.Bn_compute_blocks == 0
   assert cfg.max_warmup_steps == 20
@@ -335,42 +346,116 @@ def test_magi2_cli_cache_preset_bounds_consecutive_skips():
   assert cfg.residual_diff_threshold == pytest.approx(0.24)
   assert cfg.enable_separate_cfg is False
 
-  args_override = argparse.Namespace(cache=True, cache_params={"ws": "30", "mcc": "2"})
-  cfg_ov = _magi2_cache_config(args_override, 100)
+  # Explicit overrides (including values equal to the CLI default rdt=0.12) must win.
+  args_ov = _make_args({"type": "DBCache", "ws": "30", "mcc": "2", "rdt": "0.12"})
+  cfg_ov = _magi2_cache_config(args_ov, 100)
   assert cfg_ov.max_warmup_steps == 30
   assert cfg_ov.max_continuous_cached_steps == 2
+  assert cfg_ov.residual_diff_threshold == pytest.approx(0.12)
+
+  # Explicit scm / steps_mask must be attached through _build_dbcache_config.
+  args_scm = _make_args({"type": "DBCache", "scm": "fast"})
+  preset_scm = _magi2_cache_config(args_scm, 100)
+  built_scm = _build_dbcache_config(args_scm, preset_scm, default_num_inference_steps=100)
+  assert built_scm.steps_computation_mask is not None
+  assert len(built_scm.steps_computation_mask) == 100
+  assert built_scm.steps_computation_policy == "dynamic"
 
 
-def test_dbcache_config_comm_group_excluded_from_as_dict():
-  """Non-deepcopyable ProcessGroup handles on `comm_group` must not break `as_dict()`."""
+def test_comm_group_deepcopy_enable_cache_and_refresh_context():
+  """Non-deepcopyable ProcessGroup handles must survive deepcopy, enable_cache, and refresh."""
 
   class _NonCopyableGroup:
 
     def __deepcopy__(self, _memo):
       raise TypeError("ProcessGroup cannot be deepcopied")
 
-  grp = _NonCopyableGroup()
-  cfg = DBCacheConfig(Fn_compute_blocks=1, comm_group=grp)
-  assert cfg.comm_group is grp
+  grp1 = _NonCopyableGroup()
+  grp2 = _NonCopyableGroup()
+  mask = [1, 0, 1]
+  cfg = DBCacheConfig(
+    num_inference_steps=NUM_STEPS,
+    Fn_compute_blocks=1,
+    steps_computation_mask=mask,
+    comm_group=grp1,
+  )
+  # as_dict() excludes comm_group without mutating self.
   d = cfg.as_dict()
   assert "comm_group" not in d
-  assert cfg.comm_group is grp
+  assert cfg.comm_group is grp1
+
+  # copy.deepcopy preserves comm_group by identity while deep-copying mutable fields.
+  copied = copy.deepcopy(cfg)
+  assert copied.comm_group is grp1
+  assert copied.steps_computation_mask is not cfg.steps_computation_mask
+
+  # Full enable_cache + refresh_context path on persistent MAGI-2 transformer (both v1 and v2).
+  model_args, _ = step_inputs()
+  for mode in ("v1", "v2"):
+    transformer = tiny_transformer(seed=0)
+    pipe = Magi2PreviewTestPipeline(transformer)
+    adapter = cache_dit.BlockAdapter(
+      transformer=transformer.block,
+      blocks=transformer.block.layers,
+      forward_pattern=ForwardPattern.Pattern_3,
+      has_separate_cfg=False,
+    )
+    cache_dit.enable_cache(
+      adapter,
+      cache_config=DBCacheConfig(
+        num_inference_steps=NUM_STEPS,
+        Fn_compute_blocks=1,
+        Bn_compute_blocks=0,
+        mode=mode,
+        comm_group=grp1,
+      ),
+    )
+    mgr = transformer.block._context_manager
+    pipe(model_args)
+    ctx_name = next(iter(mgr._cached_context_manager))
+    with mgr.enter_context(ctx_name):
+      assert mgr.get_comm_group() is grp1
+
+    # Explicit refresh_context updates comm_group.
+    cache_dit.refresh_context(
+      transformer.block,
+      cache_config=DBCacheConfig().reset(comm_group=grp2),
+    )
+    pipe(model_args)
+    with mgr.enter_context(ctx_name):
+      assert mgr.get_comm_group() is grp2
+
+    # Refresh with comm_group=None retains the active comm_group while updating other fields.
+    cache_dit.refresh_context(
+      transformer.block,
+      cache_config=DBCacheConfig().reset(residual_diff_threshold=0.2),
+    )
+    pipe(model_args)
+    with mgr.enter_context(ctx_name):
+      assert mgr.get_comm_group() is grp2
+      assert mgr.get_residual_diff_threshold() == pytest.approx(0.2)
+
+    # Shorthand dict refresh_context(comm_group=...) via load_configs also preserves identity.
+    cache_dit.refresh_context(transformer.block, comm_group=grp1)
+    pipe(model_args)
+    with mgr.enter_context(ctx_name):
+      assert mgr.get_comm_group() is grp1
 
 
 def test_similarity_scopes_all_reduce_to_comm_group():
-  """`CachedContextManager.similarity` must pass `comm_group` to both all_reduce and
-  get_world_size."""
+  """`similarity()` respects `comm_group`, default `WORLD`, and `world_size == 1`."""
   from unittest.mock import patch
   import torch.distributed as dist
   from cache_dit.caching.cache_contexts.cache_manager import CachedContextManager
 
+  t1 = torch.ones(4, 8)
+  t2 = torch.ones(4, 8) * 1.05
+
+  # Case 1: explicit comm_group with world_size=4 -> passes group to both calls.
   mgr = CachedContextManager(name="comm_group_test")
   fake_group = object()
   cfg = DBCacheConfig(Fn_compute_blocks=1, residual_diff_threshold=0.24, comm_group=fake_group)
   mgr.set_context(mgr.new_context(name="ctx", cache_config=cfg))
-
-  t1 = torch.ones(4, 8)
-  t2 = torch.ones(4, 8) * 1.05
   with (
       patch.object(dist, "get_world_size", return_value=4) as mock_ws,
       patch.object(dist, "all_reduce") as mock_ar,
@@ -380,3 +465,24 @@ def test_similarity_scopes_all_reduce_to_comm_group():
     mock_ar.assert_called_once()
     assert mock_ar.call_args.kwargs["group"] is fake_group
     assert mock_ar.call_args.kwargs["op"] == dist.ReduceOp.SUM
+
+  # Case 2: comm_group=None -> default WORLD behavior preserved.
+  mgr_world = CachedContextManager(name="world_group_test")
+  cfg_world = DBCacheConfig(Fn_compute_blocks=1, residual_diff_threshold=0.24, comm_group=None)
+  mgr_world.set_context(mgr_world.new_context(name="ctx", cache_config=cfg_world))
+  with (
+      patch.object(dist, "get_world_size", return_value=2) as mock_ws,
+      patch.object(dist, "all_reduce") as mock_ar,
+  ):
+    assert mgr_world.similarity(t1, t2, threshold=0.24, parallelized=True) is True
+    mock_ws.assert_called_once_with(None)
+    mock_ar.assert_called_once()
+    assert mock_ar.call_args.kwargs["group"] is None
+
+  # Case 3: world_size=1 -> skips all_reduce completely.
+  with (
+      patch.object(dist, "get_world_size", return_value=1),
+      patch.object(dist, "all_reduce") as mock_ar,
+  ):
+    assert mgr.similarity(t1, t2, threshold=0.24, parallelized=True) is True
+    mock_ar.assert_not_called()

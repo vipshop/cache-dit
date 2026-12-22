@@ -131,3 +131,24 @@ def test_foca_linear_exact_across_multi_step_cache_gap():
   foca.mark_step_begin()
   pred5 = foca.approximate()
   assert pred5.item() == pytest.approx(5.0, abs=1e-5)
+
+
+def test_foca_calibrator_lazy_warmup1_exact_linear():
+  """Lazy state init records the first anchor at step -1; warmup=1 gaps must stay exact."""
+  foca = FoCaCalibrator()
+  # Step 0 (full, lazy state creation: mark_step_begin runs before any state exists, so first
+  # update records current_step=last_full_step=-1).
+  foca.mark_step_begin()
+  foca.update(torch.tensor(0.0, dtype=torch.float32))
+  # Steps 1, 2, 3 (cached, single-anchor fallback reuses 0.0 without advancing k_step).
+  for _ in range(3):
+    foca.mark_step_begin()
+    assert foca.approximate().item() == pytest.approx(0.0, abs=1e-5)
+  # Step 4 (second full anchor, true span from step 0 -> step 4 is 4 steps): y(4) = 4.0.
+  foca.mark_step_begin()
+  foca.update(torch.tensor(4.0, dtype=torch.float32))
+  # Step 5 & 6 (cached): both anchor_span and curr_span are 4 -> must predict 5.0 and 6.0.
+  foca.mark_step_begin()
+  assert foca.approximate().item() == pytest.approx(5.0, abs=1e-5)
+  foca.mark_step_begin()
+  assert foca.approximate().item() == pytest.approx(6.0, abs=1e-5)

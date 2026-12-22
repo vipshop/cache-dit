@@ -29,21 +29,23 @@ def _magi2_cache_config(
   args: argparse.Namespace,
   steps: int,
 ) -> Optional[DBCacheConfig]:
-  """DBCache preset for MAGI-2 Preview (100-step FlowUniPC audio-video MoE DiT).
+  """DBCache preset for MAGI-2 Preview on multi-step schedules (`steps > 8`).
 
   Because MAGI-2 packs 4-stream mHC hidden states and writes diffusion time into the leading token
   channels before the layer stack, its Fn=1 relative-L1 residual diffs stay <= 0.08 across nearly
-  the entire trajectory. Under generic defaults (`max_warmup_steps=8,
-  max_continuous_cached_steps=-1, residual_diff_threshold=0.08`), the threshold never binds and
-  caching skips unboundedly (PSNR ~2.5 dB). Bounding consecutive skips
-  (`max_continuous_cached_steps=3`) after a 20% warmup window (`max_warmup_steps=20` at 100 steps)
-  yields ~2.0-2.3x denoise speedup at ~29 dB PSNR / ~0.90 SSIM.
+  the entire 100-step trajectory. Under `BasicCacheConfig` dataclass defaults
+  (`max_warmup_steps=8, max_continuous_cached_steps=-1, residual_diff_threshold=0.08`), caching
+  skips unboundedly after warmup; under the generic CLI defaults (`ws=8, mcc=3, rdt=0.12`), warmup
+  remains too short for 100-step clips. For schedules with `steps > 8`, this preset sets a 20%
+  warmup window (capped at 20), `max_continuous_cached_steps=3`, and `residual_diff_threshold=0.24`
+  while letting explicit `--cache-config` keys win. Short smoke schedules (`steps <= 8`, including
+  the 4-step CLI default) return `None` to keep the generic CLI configuration unchanged.
 
   :param args: CLI arguments.
   :param steps: Resolved number of inference steps.
-  :returns: The DBCacheConfig, or None when `--cache` is not enabled.
+  :returns: The DBCacheConfig, or None when caching is disabled or `steps <= 8`.
   """
-  if not getattr(args, "cache", False):
+  if not getattr(args, "cache", False) or steps <= 8:
     return None
   raw = getattr(args, "cache_params", None) or {}
   _, explicit = resolve_cache_params(raw)
