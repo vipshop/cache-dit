@@ -35,6 +35,7 @@ import torch.nn as nn
 from diffusers.configuration_utils import ConfigMixin
 from diffusers.models.modeling_utils import ModelMixin
 
+from ....platforms import is_cuda_alike_device
 from .bridge import DualTowerConditionalBridge, apply_bridge_directions
 from .wan_video_dit import WanAudioModel, WanModel, audio_freqs, video_freqs
 
@@ -61,10 +62,10 @@ def _fp32_autocast(device: torch.device):
   """Context that forces the timestep path to run in float32, as upstream does.
 
   :param device: Device the timestep embedding runs on.
-  :returns: An autocast context on CUDA, a no-op elsewhere.
+  :returns: An autocast context on a CUDA-like device, a no-op elsewhere.
   """
 
-  if device.type == "cuda":
+  if is_cuda_alike_device(device):
     return torch.autocast("cuda", dtype=torch.float32)
   return contextlib.nullcontext()
 

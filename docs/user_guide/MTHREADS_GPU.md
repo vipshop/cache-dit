@@ -30,5 +30,13 @@ Cache-DiT imports `torchada` when it resolves the MUSA platform. If your entry
 point imports `torch` or `diffusers` before `cache_dit`, still import `torchada`
 first.
 
-Then, refer to the [Installation section](./INSTALL.md) and [Examples](../EXAMPLES.md)
-in the user guide for more details.
+## CUDA-like device paths
+
+Cache-DiT routes ordinary device-family checks through `current_platform.is_cuda_alike()` and
+`is_cuda_alike_device()`: CUDA and MUSA both take the CUDA-compatible device paths used by the
+model pipelines, autocast gates, layerwise offload copy streams, and FlexAttention. The optional
+`cache_dit._C_ops` extension and backends that require NVIDIA CUDA APIs (for example FlashInfer,
+FFPA, Sol-Attn, and CUDA-only quantized kernels) remain CUDA-only and are not enabled on MUSA.
+
+Refer to the [Installation section](./INSTALL.md) and [Examples](../EXAMPLES.md) in
+the user guide for more details.

@@ -33,6 +33,7 @@ from diffusers.video_processor import VideoProcessor
 from PIL import Image
 from transformers.models import T5TokenizerFast, UMT5EncoderModel
 
+from ....platforms import is_cuda_alike_device
 from .bridge import DualTowerConditionalBridge
 from .dac_vae import DAC_KEY_PREFIXES_TO_DROP, MovaAudioDAC
 from .scheduler import FlowMatchPairScheduler
@@ -639,10 +640,11 @@ class MOVAPipeline(DiffusionPipeline):
     video_latents = self.denormalize_video_latents(latents)
     with torch.autocast(device_type=device.type,
                         dtype=torch.bfloat16,
-                        enabled=device.type == "cuda"):
+                        enabled=is_cuda_alike_device(device)):
       video = self.video_vae.decode(video_latents).sample
-    with torch.autocast(device_type=device.type, dtype=torch.float32,
-                        enabled=device.type == "cuda"):
+    with torch.autocast(device_type=device.type,
+                        dtype=torch.float32,
+                        enabled=is_cuda_alike_device(device)):
       audio = self.audio_vae.decode(audio_latents.float())
 
     if output_type == "pt":

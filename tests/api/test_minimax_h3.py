@@ -332,6 +332,7 @@ def test_profiler_preserves_minimax_loop_and_captures_complete_steps(workflow, d
     monkeypatch.setattr(
       profiler_module, "current_platform",
       SimpleNamespace(device_type="cuda",
+                      is_cuda_alike=lambda: True,
                       is_accelerator_available=lambda: True,
                       synchronize=lambda device: None))
   torch.manual_seed(31)

@@ -746,6 +746,7 @@ def profiled_workflow(request, monkeypatch, tmp_path):
   monkeypatch.setattr(
     module, "current_platform",
     SimpleNamespace(device_type="cuda",
+                    is_cuda_alike=lambda: True,
                     is_accelerator_available=lambda: True,
                     synchronize=lambda device: None))
   nvtx_module = importlib.import_module("cache_dit.profile.nvtx")

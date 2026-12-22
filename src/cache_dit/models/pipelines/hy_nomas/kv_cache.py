@@ -10,7 +10,7 @@ executions:
 
 * ``fa3``: dense FlashAttention-3 over the visible prefix ``[visible history | current video | head
   text]``, plus one small pass per action over that action's text, merged by log-sum-exp.
-* ``flex``: a FlexAttention block mask (CUDA).
+* ``flex``: a FlexAttention block mask (CUDA or MUSA).
 * ``sdpa``: a bounded dense mask, the CPU and test reference.
 
 ``NomasAttentionPlan.__call__`` is the **single** place in this package allowed to bypass
@@ -26,6 +26,8 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from torch.nn import functional as F
+
+from ....platforms import is_cuda_alike_device
 
 
 @dataclass
@@ -369,8 +371,8 @@ class NomasAttentionPlan:
       self._prepare_fa3(history_mask, valid, text_offsets, video_windows, spatial_tokens)
       return
     if backend == "flex":
-      if device.type != "cuda":
-        raise ValueError("FlexAttention requires CUDA; use sdpa for the CPU reference")
+      if not is_cuda_alike_device(device):
+        raise ValueError("FlexAttention requires CUDA or MUSA; use sdpa for the CPU reference")
       self.mask = _block_mask_builder()(mask_mod, 1, None, n, key_valid.numel(), device=str(device))
     else:
       # Bounded debug/reference backend, never silently allocate an enormous mask.

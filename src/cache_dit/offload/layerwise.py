@@ -58,6 +58,7 @@ from torch import nn
 
 from ..distributed.config import validate_tp_compatibility
 from ..logger import init_logger
+from ..platforms import current_platform, is_cuda_alike_device
 
 _TP_SP_HOOKS_ATTR = "_cache_dit_tp_sp_hooks"
 
@@ -1010,8 +1011,8 @@ class LayerwiseOffloadHandle:
 
   The handle owns the forward pre/post hooks that move selected submodules to the onload device
   just in time, preserve the caller-visible tensor device for outputs, and offload the submodule
-  state back after execution. When ``async_transfer=True``, the handle owns separate CUDA onload
-  and offload copy stream pools sized by ``transfer_buckets`` so offload waits on the current
+  state back after execution. When ``async_transfer=True``, the handle owns separate CUDA-like
+  onload and offload copy stream pools sized by ``transfer_buckets`` so offload waits on the current
   compute stream do not serialize later onload prefetch behind the same copy lane.
 
   :param root_module: Root module that owns the registered hooks.
@@ -1022,8 +1023,8 @@ class LayerwiseOffloadHandle:
   :param output_device: Optional fixed output device. When omitted, outputs are returned to the
     first tensor device observed in the input tree for each call.
   :param non_blocking: Whether visible tensor transfers should request non-blocking copies.
-  :param async_transfer: Whether module state onload/offload should use dedicated CUDA onload and
-    offload copy stream pools.
+  :param async_transfer: Whether module state onload/offload should use dedicated CUDA-like onload
+    and offload copy stream pools.
   :param keep_activations_onload_device: Whether the root module forward should keep intermediate
     activations on the onload device and only move the final root output back to the caller-
     visible device. This is the runtime behavior toggle, not a parameter-residency toggle:
@@ -2154,8 +2155,8 @@ def _apply_layerwise_offload(
     to the first tensor device seen in that call's input tree.
   :param non_blocking: Whether visible tensor transfers should request non-blocking copies.
   :param eager_offload: Whether to move selected submodules to the offload device immediately.
-  :param async_transfer: Whether module state onload/offload should use dedicated CUDA onload and
-    offload copy stream pools. The async path currently supports CUDA onload plus CPU offload
+  :param async_transfer: Whether module state onload/offload should use dedicated CUDA-like onload
+    and offload copy stream pools. The async path supports CUDA or MUSA onload plus CPU offload
     only.
   :param transfer_buckets: Base future-prefetch depth when ``async_transfer`` is enabled.
     Runtime uses this to size the async copy-stream pools and as the base depth for optional
@@ -2212,12 +2213,12 @@ def _apply_layerwise_offload(
   if persistent_bins < 1:
     raise ValueError(f"persistent_bins must be >= 1, got {persistent_bins}.")
   if async_transfer:
-    if resolved_onload_device.type != "cuda":
-      raise ValueError("async_transfer requires a CUDA onload device.")
+    if not is_cuda_alike_device(resolved_onload_device):
+      raise ValueError("async_transfer requires a CUDA or MUSA onload device.")
     if resolved_offload_device.type != "cpu":
       raise ValueError("async_transfer currently supports CPU offload only.")
-    if not torch.cuda.is_available():
-      raise RuntimeError("async_transfer requires CUDA, but CUDA is unavailable.")
+    if not current_platform.is_cuda_alike() or not current_platform.is_accelerator_available():
+      raise RuntimeError("async_transfer requires an available CUDA or MUSA device.")
 
   resolved_targets = _resolve_target_modules(
     root_module,
@@ -2400,8 +2401,8 @@ def layerwise_offload(
   :param output_device: Optional fixed output device for all selected submodules.
   :param non_blocking: Whether visible tensor transfers should request non-blocking copies.
   :param eager_offload: Whether to move selected submodules to the offload device immediately.
-  :param async_transfer: Whether module state onload/offload should use dedicated CUDA onload and
-    offload copy stream pools. The async path currently supports CUDA onload plus CPU offload
+  :param async_transfer: Whether module state onload/offload should use dedicated CUDA-like onload
+    and offload copy stream pools. The async path supports CUDA or MUSA onload plus CPU offload
     only.
   :param transfer_buckets: How many future targets should be prefetched when ``async_transfer``
     is enabled.
@@ -2469,8 +2470,8 @@ def layerwise_cpu_offload(
   :param output_device: Optional fixed output device for all selected submodules.
   :param non_blocking: Whether visible tensor transfers should request non-blocking copies.
   :param eager_offload: Whether to move selected submodules to CPU immediately.
-  :param async_transfer: Whether module state onload/offload should use dedicated CUDA onload and
-    offload copy stream pools.
+  :param async_transfer: Whether module state onload/offload should use dedicated CUDA-like onload
+    and offload copy stream pools.
   :param transfer_buckets: How many future targets should be prefetched when ``async_transfer``
     is enabled.
   :param prefetch_limit: Whether to enable the conservative future-prefetch target-count

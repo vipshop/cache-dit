@@ -36,6 +36,7 @@ from diffusers.utils import BaseOutput
 from diffusers.utils.torch_utils import randn_tensor
 
 from ....logger import init_logger
+from ....platforms import current_platform, is_cuda_alike_device
 from .scheduler import FlowUniPCMultistepScheduler
 from .utils import LOW_NOISE_TAIL_V1_DEFAULT_STEPS, compute_refiner_sigmas
 
@@ -116,7 +117,7 @@ def _transformer_timestep(timestep: torch.Tensor, transformer_dtype: torch.dtype
 def _transformer_autocast(device: torch.device, transformer_dtype: torch.dtype):
   from contextlib import nullcontext
 
-  if device.type != "cuda" or transformer_dtype not in {torch.bfloat16, torch.float16}:
+  if not is_cuda_alike_device(device) or transformer_dtype not in {torch.bfloat16, torch.float16}:
     return nullcontext()
   return torch.autocast(device_type="cuda", dtype=transformer_dtype)
 
@@ -495,7 +496,7 @@ class LingBotVideoPipeline(DiffusionPipeline):
     vae_latents = self._dit_latent_to_vae(latents).to(device=vae_device, dtype=torch.float32)
     if vae_latents.ndim == 5:
       vae_latents = vae_latents.contiguous(memory_format=torch.channels_last_3d)
-    autocast_dtype = (vae_dtype if vae_device.type == "cuda"
+    autocast_dtype = (vae_dtype if is_cuda_alike_device(vae_device)
                       and vae_dtype in {torch.bfloat16, torch.float16} else None)
     with torch.autocast(
         "cuda",
@@ -628,9 +629,9 @@ class LingBotVideoPipeline(DiffusionPipeline):
     vae_offloaded = False
     if offload_vae_during_denoise and output_type in {"np", "pil"} and self.vae is not None:
       vae_device = _module_device(self.vae)
-      if vae_device.type == "cuda":
+      if is_cuda_alike_device(vae_device):
         self.vae.to("cpu")
-        torch.cuda.empty_cache()
+        current_platform.empty_cache()
         vae_restore_device = vae_device
         vae_offloaded = True
 
@@ -675,7 +676,7 @@ class LingBotVideoPipeline(DiffusionPipeline):
     elif output_type in {"np", "pil"}:
       if vae_offloaded and vae_restore_device is not None:
         self.vae.to(device=vae_restore_device)
-        torch.cuda.empty_cache()
+        current_platform.empty_cache()
       frames = self._decode_latents(latents, output_type)
     else:
       raise ValueError(f"Unsupported output_type: {output_type}")

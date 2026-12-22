@@ -1,4 +1,4 @@
-"""MUSA platform detection tests.
+"""MUSA platform detection and CUDA-alike routing tests.
 
 These tests only run on available MUSA hardware. They verify that importing
 `cache_dit` selects the MUSA platform instead of silently falling back to CPU
@@ -9,6 +9,7 @@ import pytest
 
 # Resolve the platform from cache_dit; MUSA resolution imports torchada inline.
 from cache_dit.platforms import current_platform
+from cache_dit.platforms import is_cuda_alike_device
 from cache_dit.platforms import resolve_current_platform_cls_qualname
 
 import torch  # noqa: E402
@@ -27,6 +28,14 @@ def test_musa_platform_is_selected():
   assert current_platform.dist_backend == "mccl"
   assert current_platform.full_dist_backend == "musa:mccl"
   assert current_platform.device_control_env_var == "MUSA_VISIBLE_DEVICES"
+
+
+@pytest.mark.skipif(not _is_musa_available(), reason="requires available MUSA hardware")
+def test_musa_device_is_cuda_alike():
+  tensor = torch.empty(1, device="musa")
+  assert is_cuda_alike_device(tensor) is True
+  assert is_cuda_alike_device(tensor.device) is True
+  assert current_platform.is_cuda_alike() is True
 
 
 @pytest.mark.skipif(not _is_musa_available(), reason="requires available MUSA hardware")

@@ -48,6 +48,7 @@ from diffusers.models.modeling_utils import ModelMixin
 
 from ....attention import _dispatch_attention_fn
 from ....logger import init_logger
+from ....platforms import is_cuda_alike_device
 from .attention import (
   NomasParallelInfo,
   local_token_range,
@@ -101,7 +102,8 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch
 
 def modulate_for_linear(x, shift, scale):
   """``modulate`` followed by the cast the next ``nn.Linear`` would apply under autocast."""
-  if not (x.dtype == torch.float32 and x.is_cuda and torch.is_autocast_enabled(x.device.type)):
+  if not (x.dtype == torch.float32 and is_cuda_alike_device(x)
+          and torch.is_autocast_enabled(x.device.type)):
     return modulate(x, shift, scale)
   dtype = torch.get_autocast_dtype(x.device.type)
   return modulate(x, shift, scale).to(dtype)

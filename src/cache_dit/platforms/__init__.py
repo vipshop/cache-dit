@@ -2,7 +2,7 @@ import torch
 import importlib
 from typing import TYPE_CHECKING
 from .platform import (  # noqa: F401
-  BasePlatform, CudaPlatform, CpuPlatform, MusaPlatform, NPUPlatform,
+  BasePlatform, CudaPlatform, CpuPlatform, MusaPlatform, NPUPlatform, is_cuda_alike_device,
 )
 
 
@@ -65,4 +65,4 @@ def __setattr__(name: str, value):
     raise AttributeError(f"No attribute named '{name}' exists in {__name__}.")
 
 
-__all__ = ["BasePlatform", "current_platform"]
+__all__ = ["BasePlatform", "current_platform", "is_cuda_alike_device"]
