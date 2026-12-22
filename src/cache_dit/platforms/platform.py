@@ -27,7 +27,7 @@ def is_cuda_alike_device(device: Union[torch.Tensor, torch.device, str]) -> bool
 
 
 class BasePlatform(ABC):
-  device_type: str = ""
+  device_type: str
   device_control_env_var: str
   dispatch_key: str
   dist_backend: str

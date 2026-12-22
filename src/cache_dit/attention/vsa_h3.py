@@ -9,22 +9,23 @@ branch, dense attention over the pooled tile means::
     out += gate * softmax(pooled_q @ pooled_k.T * scale) @ pooled_v
 
 Both branches exist in the reference implementations (FastVideo ``VIDEO_SPARSE_ATTN_H3``, xDiT
-``FLEX_VSA_H3``); this module reproduces their semantics with stock PyTorch so it runs on any CUDA
-device, including sm_120, which neither project's Blackwell block-sparse kernel covers.
+``FLEX_VSA_H3``); this module reproduces their semantics with stock PyTorch so it runs on CUDA
+(including sm_120, which neither project's Blackwell block-sparse kernel covers) and on MUSA.
 
 Two interchangeable kernels, same math:
 
-* ``impl="flex"`` (default where supported) hands a `BlockMask` built from k/v block index tensors
-  to `torch.nn.attention.flex_attention`, which keeps one fused block-sparse kernel per layer.
-  Requires torch >= 2.12: the block-sparse Triton template of torch 2.11 does not compile
-  ("Loop-carried variable kv_offset has initial type int32 but is re-assigned to int64").
+* ``impl="flex"`` (default on CUDA where supported) hands a `BlockMask` built from k/v block index
+  tensors to `torch.nn.attention.flex_attention`, which keeps one fused block-sparse kernel per
+  layer. It requires CUDA and torch >= 2.12: the block-sparse Triton template of torch 2.11 does not
+  compile ("Loop-carried variable kv_offset has initial type int32 but is re-assigned to int64"),
+  and the Triton MUSA LLVM backend aborts on the template, so FlexAttention is CUDA-only.
 * ``impl="gather"`` is the portable baseline: query tiles are gathered per chunk with only the
   selected key rows and handed to `scaled_dot_product_attention` with a padding mask. It is exact
   but launch-bound (one small attention per query-tile chunk), which is why the fused path exists.
 
-``impl="auto"`` picks flex when the interpreter's torch has a working block-sparse template and
-gather otherwise. Both paths share the tile selection, the fp32 pooling and the gate fold, so an
-A/B between them isolates the kernel.
+``impl="auto"`` picks flex only when the interpreter has CUDA and a working block-sparse template,
+and gather otherwise (including all MUSA runs). Both paths share the tile selection, the fp32
+pooling and the gate fold, so an A/B between them isolates the kernel.
 
 Implementation notes:
 
@@ -72,23 +73,37 @@ def _torch_has_block_sparse_flex() -> bool:
   return version >= (2, 12)
 
 
+def _flex_attention_available() -> bool:
+  """Whether this process can run FlexAttention block sparsity.
+
+  FlexAttention is CUDA-only here: the block-sparse template aborts in the Triton MUSA LLVM
+  backend on the validated stack. This must stay a CUDA capability check, not a device-family
+  check, so MUSA takes the portable gather path.
+  """
+  return torch.cuda.is_available() and _torch_has_block_sparse_flex()
+
+
 def vsa_h3_impl(impl: Optional[str] = None) -> str:
   """Resolve which kernel implementation to use.
 
-  :param impl: ``"flex"``, ``"gather"`` or ``"auto"``/``None``; ``"auto"`` follows the torch
-    version, and `CACHE_DIT_VSA_H3_IMPL` overrides the default.
+  :param impl: ``"flex"``, ``"gather"`` or ``"auto"``/``None``; ``"auto"`` selects flex only on CUDA
+    when torch has a working block-sparse template, and `CACHE_DIT_VSA_H3_IMPL` overrides the
+    default.
   :returns: ``"flex"`` or ``"gather"``.
   """
   requested = (impl or os.getenv(VSA_H3_IMPL_ENV) or "auto").lower()
   if requested not in ("auto", "flex", "gather"):
     raise ValueError(f"{VSA_H3_IMPL_ENV} must be 'flex', 'gather' or 'auto', got {requested!r}.")
+  if requested == "flex" and not torch.cuda.is_available():
+    raise ValueError("FlexAttention block sparsity is CUDA-only; MUSA and CPU must use "
+                     f"{VSA_H3_IMPL_ENV}=gather or impl='gather'.")
   if requested == "flex" and not _torch_has_block_sparse_flex():
     raise ValueError(f"torch {torch.__version__} cannot run FlexAttention block sparsity: its "
                      "Triton template compiles but returns wrong values here (checked against the "
                      "gather baseline on torch 2.11). Use torch >= 2.12 or "
                      f"{VSA_H3_IMPL_ENV}=gather.")
   if requested == "auto":
-    return "flex" if _torch_has_block_sparse_flex() else "gather"
+    return "flex" if _flex_attention_available() else "gather"
   return requested
 
 

@@ -46,7 +46,7 @@ from .sampling import (
   segment_camera_embedding,
   to_unit_range,
 )
-from .transformer import NomasTransformer3DModel
+from .transformer import NomasTransformer3DModel, default_attention_backend
 
 logger = init_logger(__name__)
 
@@ -142,7 +142,8 @@ class NomasPipeline(DiffusionPipeline):
     if transformer is None:
       weight = _single_file(
         os.path.join(model_path, "DiT", variant, "diffusion_pytorch_model*.safetensors"))
-      transformer = NomasTransformer3DModel(attention_backend="flex").to(torch_dtype)
+      transformer = NomasTransformer3DModel(attention_backend=default_attention_backend()).to(
+        torch_dtype)
       from safetensors.torch import load_file
 
       state = load_file(weight)

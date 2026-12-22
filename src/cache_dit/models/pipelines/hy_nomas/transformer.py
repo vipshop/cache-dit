@@ -60,6 +60,15 @@ from .kv_cache import NomasAttentionPlan, NomasCache
 logger = init_logger(__name__)
 
 
+def default_attention_backend() -> str:
+  """Default HY-Nomas attention backend for this process.
+
+  FlexAttention is CUDA-only (the block-sparse template aborts in the Triton MUSA LLVM backend),
+  so MUSA and CPU use the SDPA reference path.
+  """
+  return "flex" if torch.cuda.is_available() else "sdpa"
+
+
 def get_meshgrid_nd(start, stop, device=None):
   """``[len(start), *sizes]`` grid stepping by 1 from ``start`` up to ``stop``."""
   axes = [
@@ -553,6 +562,8 @@ class NomasTransformer3DModel(ModelMixin, ConfigMixin):
       raise ValueError("Nomas requires patch_size=(1, 1, 1)")
     if attention_backend not in ("fa3", "flex", "sdpa"):
       raise ValueError("Nomas attention backend must be fa3, flex or sdpa")
+    if attention_backend == "flex" and not torch.cuda.is_available():
+      raise ValueError("FlexAttention is CUDA-only; use attention_backend='sdpa' on MUSA and CPU.")
     if camera_chunk_size != 1:
       # That branch keeps an upstream-faithful raw SDPA over a camera chunk instead of going
       # through cache-dit's dispatcher; it must be converted before it is ever enabled.

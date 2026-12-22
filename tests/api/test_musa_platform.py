@@ -51,3 +51,108 @@ def test_musa_platform_falls_back_to_cpu_without_torchada(monkeypatch):
 
   monkeypatch.setattr(builtins, "__import__", fail_torchada_import)
   assert (resolve_current_platform_cls_qualname() == "cache_dit.platforms.platform.CpuPlatform")
+
+
+@pytest.mark.skipif(not _is_musa_available(), reason="requires available MUSA hardware")
+def test_musa_vsa_auto_uses_gather_and_rejects_flex():
+  from cache_dit.attention.vsa_h3 import (
+    vsa_h3_attention,
+    vsa_h3_attention_reference,
+    vsa_h3_impl,
+  )
+  from cache_dit.attention.vsa_h3_geometry import build_vsa_h3_meta
+
+  assert vsa_h3_impl("auto") == "gather"
+  with pytest.raises(ValueError, match="CUDA-only"):
+    vsa_h3_impl("flex")
+
+  device = torch.device("musa")
+  meta = build_vsa_h3_meta((9, 5), (4, 8, 8), device, sparsity=0.9)
+  shape = (1, meta.total_seq_length, 4, 32)
+  generator = torch.Generator(device="cpu").manual_seed(0)
+  q, k, v = (torch.randn(shape, generator=generator).to(device, torch.float32) for _ in range(3))
+  gate = torch.randn(shape, generator=generator).to(device, torch.float32) * 0.1
+  reference = vsa_h3_attention_reference(q, k, v, meta, gate=gate, sparsity=0.9)
+  out = vsa_h3_attention(q, k, v, meta, gate=gate, sparsity=0.9, impl="auto")
+  assert (out - reference).abs().max().item() < 5e-3
+
+
+@pytest.mark.skipif(not _is_musa_available(), reason="requires available MUSA hardware")
+def test_musa_anyflow_far_causal_flex_is_rejected():
+  from cache_dit.distributed.transformers.anyflow import _patch_anyflow_far_causal_backend
+
+  class AnyFlowFARTransformer:
+    pass
+
+  with pytest.raises(ValueError, match="FlexAttention"):
+    _patch_anyflow_far_causal_backend(AnyFlowFARTransformer())
+
+
+@pytest.mark.skipif(not _is_musa_available(), reason="requires available MUSA hardware")
+def test_musa_pixelumm_local_attention_is_disabled():
+  from cache_dit.models.pipelines.hy_nomas.components import local_attention_layout
+
+  # FlexAttention's sliding-tile local layout is CUDA-only; MUSA uses full SDPA instead.
+  assert local_attention_layout((1, 32, 32), 8, torch.device("musa")) is None
+  assert local_attention_layout((1, 32, 32), 8, "musa") is None
+
+
+@pytest.mark.skipif(not _is_musa_available(), reason="requires available MUSA hardware")
+def test_musa_layerwise_cpu_offload_prefetches_and_runs():
+  from torch import nn
+
+  from cache_dit.offload import layerwise_cpu_offload
+
+  class Block(nn.Module):
+
+    def __init__(self, dim=64):
+      super().__init__()
+      self.norm = nn.LayerNorm(dim)
+      self.to_q = nn.Linear(dim, dim)
+      self.to_k = nn.Linear(dim, dim)
+      self.to_v = nn.Linear(dim, dim)
+      self.to_out = nn.Linear(dim, dim)
+
+    def forward(self, hidden_states):
+      hidden_states = self.norm(hidden_states)
+      query = self.to_q(hidden_states)
+      key = self.to_k(hidden_states)
+      value = self.to_v(hidden_states)
+      attended = torch.softmax(query @ key.transpose(-1, -2) / (query.shape[-1] ** 0.5),
+                               dim=-1) @ value
+      return self.to_out(attended)
+
+  class ProbeModel(nn.Module):
+
+    def __init__(self, dim=64):
+      super().__init__()
+      self.block = Block(dim)
+
+    def forward(self, hidden_states):
+      return self.block(hidden_states)
+
+  torch.manual_seed(123)
+  model = ProbeModel().to("musa").eval()
+  observed_next_devices = []
+  handle = layerwise_cpu_offload(
+    model,
+    module_names=["block.to_q", "block.to_k", "block.to_v", "block.to_out"],
+    onload_device="musa",
+    async_transfer=True,
+  )
+  capture = model.block.to_q.register_forward_pre_hook(
+    lambda _module, _args: observed_next_devices.append(model.block.to_k.weight.device.type))
+  try:
+    with torch.inference_mode():
+      output = model(torch.randn(2, 8, 64, device="musa"))
+    torch.musa.synchronize()
+  finally:
+    capture.remove()
+    handle.remove()
+
+  assert handle.async_transfer is True
+  assert len(handle._onload_copy_streams) == 1
+  assert len(handle._offload_copy_streams) == 1
+  assert observed_next_devices == ["musa"]
+  assert output.device.type == "musa"
+  assert bool(torch.isfinite(output).all().item())

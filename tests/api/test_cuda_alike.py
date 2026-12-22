@@ -4,11 +4,10 @@ import pytest
 import torch
 
 from cache_dit.platforms import current_platform, is_cuda_alike_device
-from cache_dit.platforms.platform import BasePlatform, CpuPlatform, CudaPlatform, MusaPlatform, NPUPlatform
+from cache_dit.platforms.platform import CpuPlatform, CudaPlatform, MusaPlatform, NPUPlatform
 
 
 def test_platform_cuda_alike_capability():
-  assert BasePlatform.is_cuda_alike() is False
   assert CudaPlatform.is_cuda_alike() is True
   assert MusaPlatform.is_cuda_alike() is True
   assert CpuPlatform.is_cuda_alike() is False

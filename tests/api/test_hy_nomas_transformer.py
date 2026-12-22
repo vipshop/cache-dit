@@ -22,7 +22,10 @@ from cache_dit.models.pipelines.hy_nomas import (
   NomasCache,
   NomasTransformer3DModel,
 )
-from cache_dit.models.pipelines.hy_nomas.transformer import NomasDoubleStreamBlock
+from cache_dit.models.pipelines.hy_nomas.transformer import (
+  NomasDoubleStreamBlock,
+  default_attention_backend,
+)
 
 HIDDEN = 32
 HEADS = 2
@@ -65,6 +68,25 @@ def _inputs(model: NomasTransformer3DModel, cache: NomasCache, seed: int = 1):
   latent = torch.randn(1, 32, FRAMES, SIDE, SIDE, generator=generator)
   timestep = torch.tensor([500.0])
   return latent, text_states, timestep, text_mask
+
+
+def test_default_attention_backend_follows_cuda():
+  expected = "flex" if torch.cuda.is_available() else "sdpa"
+  assert default_attention_backend() == expected
+
+
+def test_flex_backend_requires_cuda():
+  if torch.cuda.is_available():
+    pytest.skip("CUDA is available")
+  with pytest.raises(ValueError, match="CUDA-only"):
+    NomasTransformer3DModel(hidden_size=HIDDEN,
+                           num_attention_heads=HEADS,
+                           num_layers=1,
+                           in_channels=32,
+                           out_channels=32,
+                           text_states_dim=TEXT_DIM,
+                           rope_dim_list=(4, 6, 6),
+                           attention_backend="flex")
 
 
 def test_block_contract_matches_pattern_0():
