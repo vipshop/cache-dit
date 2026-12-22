@@ -3,6 +3,8 @@ import torch
 from abc import ABC
 from typing import Union
 
+CUDA_ALIKE_DEVICE_TYPES = ("cuda", "musa")
+
 
 def is_cuda_alike_device(device: Union[torch.Tensor, torch.device, str]) -> bool:
   """Whether a tensor, device or device string targets CUDA or MUSA.
@@ -21,11 +23,11 @@ def is_cuda_alike_device(device: Union[torch.Tensor, torch.device, str]) -> bool
     device_type = device.split(":", 1)[0]
   else:
     return False
-  return device_type in ("cuda", "musa")
+  return device_type in CUDA_ALIKE_DEVICE_TYPES
 
 
 class BasePlatform(ABC):
-  device_type: str
+  device_type: str = ""
   device_control_env_var: str
   dispatch_key: str
   dist_backend: str
@@ -63,10 +65,10 @@ class BasePlatform(ABC):
   def is_accelerator_available(*args, **kwargs):
     raise NotImplementedError
 
-  @staticmethod
-  def is_cuda_alike() -> bool:
+  @classmethod
+  def is_cuda_alike(cls) -> bool:
     """Whether this platform uses CUDA-compatible device code paths."""
-    return False
+    return cls.device_type in CUDA_ALIKE_DEVICE_TYPES
 
   @staticmethod
   def current_device(*args, **kwargs):
@@ -153,10 +155,6 @@ class CudaPlatform(BasePlatform):
     return torch.cuda.is_available()
 
   @staticmethod
-  def is_cuda_alike() -> bool:
-    return True
-
-  @staticmethod
   def current_device():
     return torch.cuda.current_device()
 
@@ -220,10 +218,6 @@ class MusaPlatform(BasePlatform):
   @staticmethod
   def is_accelerator_available():
     return torch.musa.is_available()
-
-  @staticmethod
-  def is_cuda_alike() -> bool:
-    return True
 
   @staticmethod
   def current_device():
