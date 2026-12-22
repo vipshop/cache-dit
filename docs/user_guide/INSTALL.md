@@ -139,4 +139,4 @@ Please refer to [AMD GPU Support](./AMD_GPU.md) documentation for more details.
 
 ## Installation with Moore Threads MUSA
 
-Please refer to [Moore Threads MUSA Support](./MUSA.md) documentation for more details.
+Please refer to [Moore Threads MUSA Support](./MTHREADS_GPU.md) documentation for more details.
