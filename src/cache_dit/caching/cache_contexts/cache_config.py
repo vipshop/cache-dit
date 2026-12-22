@@ -1,6 +1,6 @@
 import torch
 import dataclasses
-from typing import Optional, Union, List
+from typing import Any, Optional, Union, List
 from ..cache_types import CacheType
 from ...logger import init_logger
 
@@ -175,6 +175,11 @@ class BasicCacheConfig:
   # Cache implementation: None/v1/stacks select stack collapsing; v2/block selects per-block dispatch.
   mode: Optional[str] = None
 
+  # Optional torch.distributed.ProcessGroup scoping residual reductions in `similarity()`.
+  # When None (default), `dist.all_reduce` uses the default global group (`WORLD`).
+  # Passing a replica-local TP/SP process group isolates independent DP or CFG replicas.
+  comm_group: Optional[Any] = dataclasses.field(default=None, repr=False, compare=False)
+
   def __post_init__(self):
     self.mode = normalize_cache_mode(self.mode)
 
@@ -221,7 +226,15 @@ class BasicCacheConfig:
     :returns: A plain dictionary representation of the cache config.
     """
 
-    return dataclasses.asdict(self)
+    # `comm_group` may hold a non-deepcopyable ProcessGroup handle.
+    saved_group = self.comm_group
+    try:
+      self.comm_group = None
+      out = dataclasses.asdict(self)
+    finally:
+      self.comm_group = saved_group
+    out.pop("comm_group", None)
+    return out
 
   def strify(self) -> str:
     """Build a compact cache configuration summary string for logs and filenames.
