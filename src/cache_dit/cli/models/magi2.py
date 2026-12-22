@@ -33,10 +33,11 @@ def _magi2_cache_config(
 
   Because MAGI-2 packs 4-stream mHC hidden states and writes diffusion time into the leading token
   channels before the layer stack, its Fn=1 relative-L1 residual diffs stay <= 0.08 across nearly
-  the entire trajectory. Under generic defaults (`max_warmup_steps=8, max_continuous_cached_steps=-1,
-  residual_diff_threshold=0.08`), the threshold never binds and caching skips unboundedly (PSNR ~2.5
-  dB). Bounding consecutive skips (`max_continuous_cached_steps=3`) after a 20% warmup window
-  (`max_warmup_steps=20` at 100 steps) yields ~2.0-2.3x denoise speedup at ~29 dB PSNR / ~0.90 SSIM.
+  the entire trajectory. Under generic defaults (`max_warmup_steps=8,
+  max_continuous_cached_steps=-1, residual_diff_threshold=0.08`), the threshold never binds and
+  caching skips unboundedly (PSNR ~2.5 dB). Bounding consecutive skips
+  (`max_continuous_cached_steps=3`) after a 20% warmup window (`max_warmup_steps=20` at 100 steps)
+  yields ~2.0-2.3x denoise speedup at ~29 dB PSNR / ~0.90 SSIM.
 
   :param args: CLI arguments.
   :param steps: Resolved number of inference steps.
@@ -60,7 +61,8 @@ def _magi2_cache_config(
     warmup_interval=_value("warmup_interval", 1, 1),
     num_inference_steps=steps,
     enable_separate_cfg=False,
-    residual_diff_threshold=_value("residual_diff_threshold", DEFAULT_RESIDUAL_DIFF_THRESHOLD, 0.24),
+    residual_diff_threshold=_value("residual_diff_threshold", DEFAULT_RESIDUAL_DIFF_THRESHOLD,
+                                   0.24),
     max_cached_steps=_value("max_cached_steps", -1, -1),
     max_continuous_cached_steps=_value("max_continuous_cached_steps", 3, 3),
   )

@@ -317,7 +317,8 @@ def test_cache_is_applied_and_skips_steps():
 
 
 def test_magi2_cli_cache_preset_bounds_consecutive_skips():
-  """The CLI MAGI-2 preset must bound consecutive skips (`MC=3`) and scale warmup to 20 at 100 steps."""
+  """The CLI MAGI-2 preset must bound consecutive skips (`MC=3`) and scale warmup to 20 at 100
+  steps."""
   import argparse
   from cache_dit.cli.models.magi2 import _magi2_cache_config
 
@@ -342,7 +343,9 @@ def test_magi2_cli_cache_preset_bounds_consecutive_skips():
 
 def test_dbcache_config_comm_group_excluded_from_as_dict():
   """Non-deepcopyable ProcessGroup handles on `comm_group` must not break `as_dict()`."""
+
   class _NonCopyableGroup:
+
     def __deepcopy__(self, _memo):
       raise TypeError("ProcessGroup cannot be deepcopied")
 
@@ -355,7 +358,8 @@ def test_dbcache_config_comm_group_excluded_from_as_dict():
 
 
 def test_similarity_scopes_all_reduce_to_comm_group():
-  """`CachedContextManager.similarity` must pass `comm_group` to both all_reduce and get_world_size."""
+  """`CachedContextManager.similarity` must pass `comm_group` to both all_reduce and
+  get_world_size."""
   from unittest.mock import patch
   import torch.distributed as dist
   from cache_dit.caching.cache_contexts.cache_manager import CachedContextManager
@@ -368,8 +372,8 @@ def test_similarity_scopes_all_reduce_to_comm_group():
   t1 = torch.ones(4, 8)
   t2 = torch.ones(4, 8) * 1.05
   with (
-    patch.object(dist, "get_world_size", return_value=4) as mock_ws,
-    patch.object(dist, "all_reduce") as mock_ar,
+      patch.object(dist, "get_world_size", return_value=4) as mock_ws,
+      patch.object(dist, "all_reduce") as mock_ar,
   ):
     assert mgr.similarity(t1, t2, threshold=0.24, parallelized=True) is True
     mock_ws.assert_called_once_with(fake_group)

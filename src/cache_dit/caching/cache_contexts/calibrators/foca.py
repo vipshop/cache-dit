@@ -185,8 +185,8 @@ class FoCaState:
       return self.F_full.clone() if self.F_full is not None else self.F_k.clone()
 
     elapsed = float(self.current_step - self.last_full_step)
-    anchor_span = (max(1.0, float(self.last_full_step - self.prev_full_step))
-                   if self.prev_full_step >= 0 else 1.0)
+    anchor_span = (max(1.0, float(self.last_full_step -
+                                  self.prev_full_step)) if self.prev_full_step >= 0 else 1.0)
     deriv_full = (self.F_full - self.F_full_prev) / anchor_span
     deriv_curr = self.F_k - self.F_km1
     # Heun trapezoidal rule anchored to the most recent full-compute step.
