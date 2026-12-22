@@ -163,9 +163,9 @@ def _npu_experimental_config(npu_profiler):
 class ProfilerContext:
   """Profile a request or selected complete denoising steps.
 
-  Torch exports CUDA gzip traces/memory or full Ascend CANN directories. Nsight uses CUDA gates,
-  ignores Torch capture options and leaves reports to the external collector. Distributed Nsight
-  requests use an existing unbound CPU/Gloo default group.
+  Torch exports gzip traces/memory on CUDA and MUSA or full Ascend CANN directories. Nsight uses
+  CUDA gates, ignores Torch capture options and leaves reports to the external collector.
+  Distributed Nsight requests use an existing unbound CPU/Gloo default group.
   """
 
   def __init__(
@@ -185,7 +185,8 @@ class ProfilerContext:
 
     :param enabled: Whether profiling should actually be activated.
     :param activities: Activity names such as `CPU`, `GPU`, or `MEM`. `GPU` maps to the
-      platform accelerator activity (CUDA on CUDA devices, NPU on Ascend devices).
+      platform accelerator activity (CUDA on CUDA devices, MUSA on MUSA devices, NPU on Ascend
+      devices).
     :param output_dir: Directory where traces and memory snapshots are written.
     :param profile_name: Base name used for profiler output files.
     :param with_stack: Whether to capture Python stacks for profiled ops.
@@ -219,7 +220,7 @@ class ProfilerContext:
     if self.collector not in ("torch", "nsys"):
       raise ValueError(f"Invalid profiler collector: {self.collector!r}; use 'torch' or 'nsys'.")
     if self.collector == "torch" and not current_platform.is_accelerator_available():
-      raise RuntimeError("Torch ProfilerContext only supports CUDA or Ascend NPU devices, "
+      raise RuntimeError("Torch ProfilerContext only supports CUDA, MUSA, or Ascend NPU devices, "
                          f"got device_type={current_platform.device_type!r}.")
     if self.collector == "nsys" and current_platform.device_type != "cuda":
       raise RuntimeError("Nsight collection requires a CUDA platform.")
@@ -423,7 +424,7 @@ class ProfilerContext:
       logger.warning("Profiler cleanup failed while preserving the original exception: %s", errors)
 
   def _export_trace(self):
-    if current_platform.device_type == "cuda":
+    if current_platform.device_type in ("cuda", "musa"):
       path = self.output_dir / f"{self._window_name}.trace.json.gz"
       self.profiler.export_chrome_trace(str(path))
       return path

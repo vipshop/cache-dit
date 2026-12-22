@@ -1,0 +1,34 @@
+# Moore Threads MUSA Support
+
+## Prerequisites
+
+- A Moore Threads GPU with the MUSA driver and runtime installed.
+- A PyTorch build with [torch_musa](https://github.com/MooreThreads/torch_musa) support.
+
+## Install Cache-DiT for MUSA
+
+The `musa` extra installs Cache-DiT's core dependencies and
+[torchada](https://github.com/MooreThreads/torchada):
+
+```bash
+pip install -U "cache-dit[musa]"
+```
+
+## Import order
+
+Import `torchada` before `torch` or `diffusers` so that its CUDA-to-MUSA mappings
+are installed before those libraries capture CUDA symbols:
+
+```python
+import torchada
+import torch
+import diffusers
+import cache_dit
+```
+
+Cache-DiT imports `torchada` when it resolves the MUSA platform. If your entry
+point imports `torch` or `diffusers` before `cache_dit`, still import `torchada`
+first.
+
+Then, refer to the [Installation section](./INSTALL.md) and [Examples](../EXAMPLES.md)
+in the user guide for more details.

@@ -151,6 +151,71 @@ class CudaPlatform(BasePlatform):
     return torch.cuda.get_device_capability(device)
 
 
+class MusaPlatform(BasePlatform):
+  device_type: str = "musa"
+  device_control_env_var: str = "MUSA_VISIBLE_DEVICES"
+  dispatch_key: str = "MUSA"
+  dist_backend: str = "mccl"
+  full_dist_backend: str = "musa:mccl"
+
+  @staticmethod
+  def empty_cache():
+    torch.musa.empty_cache()
+
+  @staticmethod
+  def ipc_collect():
+    if hasattr(torch.musa, "ipc_collect"):
+      torch.musa.ipc_collect()
+
+  @staticmethod
+  def get_device_name():
+    return torch.musa.get_device_name(torch.musa.current_device())
+
+  @staticmethod
+  def device_ctx(device):
+    return torch.musa.device(device)
+
+  @staticmethod
+  def default_device():
+    return torch.device("musa")
+
+  @staticmethod
+  def synchronize(device=None):
+    torch.musa.synchronize(device)
+
+  @staticmethod
+  def device_count():
+    return torch.musa.device_count()
+
+  @staticmethod
+  def is_accelerator_available():
+    return torch.musa.is_available()
+
+  @staticmethod
+  def current_device():
+    return torch.musa.current_device()
+
+  @staticmethod
+  def reset_peak_memory_stats(device=None):
+    return torch.musa.reset_peak_memory_stats(device)
+
+  @staticmethod
+  def max_memory_allocated(device=None):
+    return torch.musa.max_memory_allocated(device)
+
+  @staticmethod
+  def get_device_properties(device=None):
+    return torch.musa.get_device_properties(device)
+
+  @staticmethod
+  def set_device(device):
+    return torch.musa.set_device(device)
+
+  @staticmethod
+  def get_device_capability(device=None):
+    return torch.musa.get_device_capability(device)
+
+
 class NPUPlatform(BasePlatform):
   device_type: str = "npu"
   device_control_env_var: str = "ASCEND_RT_VISIBLE_DEVICES"
