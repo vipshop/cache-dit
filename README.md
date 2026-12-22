@@ -32,9 +32,6 @@
 pip install -U "cache-dit[core]" # core: cache, parallelism, quantization and serving.
 # cu13 wheel: CUDA extensions (SVDQuant-W{2,3,4,6,8}-A{4,6,8}, FP8/FP6/FP4 communication, etc).
 pip install -U "cache-dit[core]" --extra-index-url https://vipshop.github.io/cache-dit/whl/cu13/
-# Moore Threads MUSA: core + torchada. Import torchada before torch/diffusers on
-# MUSA so it can map CUDA symbols; cache-dit imports it when resolving MUSA.
-pip install -U "cache-dit[musa]"
 ```
 <div align="center">
   <img src=docs/assets/parallel_speedup_flux_h3.png >

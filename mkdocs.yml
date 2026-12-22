@@ -76,6 +76,7 @@ nav:
       - Layerwise Offload: user_guide/OFFLOAD.md
       - Huawei Ascend NPU: user_guide/ASCEND_NPU.md
       - AMD GPUs: user_guide/AMD_GPU.md
+      - Moore Threads MUSA: user_guide/MUSA.md
       - Config with YAML: user_guide/LOAD_CONFIGS.md
       - Environment Variables: user_guide/ENV.md
       - Serving Deployment: user_guide/SERVING.md
