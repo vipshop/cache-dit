@@ -30,8 +30,6 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from ....platforms import is_cuda_alike_device
-
 TUBELET = (4, 16, 16)
 TUBE_DIM = TUBELET[0] * TUBELET[1] * TUBELET[2] * 3
 LATENT_CHANNELS = 32
@@ -231,11 +229,10 @@ def _compiled_flex():
 
 
 def _flex_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, block_mask) -> torch.Tensor:
-  """``[B,heads,N,D]`` x GQA ``[B,kv,N,D]``; compiled on CUDA-like devices because eager flex is
-  quadratic."""
+  """``[B,heads,N,D]`` x GQA ``[B,kv,N,D]``; compiled on CUDA because eager flex is quadratic."""
   from torch.nn.attention.flex_attention import flex_attention
 
-  if not is_cuda_alike_device(q) or torch.compiler.is_compiling():
+  if q.device.type != "cuda" or torch.compiler.is_compiling():
     return flex_attention(q, k, v, block_mask=block_mask, enable_gqa=True)
   return _compiled_flex()(q, k, v, block_mask=block_mask, enable_gqa=True)
 
