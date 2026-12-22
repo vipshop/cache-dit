@@ -1,6 +1,8 @@
 """Public profiler contracts; real model and CLI coverage lives in the H3 tests."""
 
+import gzip
 import importlib
+import json
 from contextlib import nullcontext
 from contextvars import Context
 from pathlib import Path
@@ -81,6 +83,21 @@ def test_unsupported_platform_fails_at_entry(collector, monkeypatch):
   with pytest.raises(RuntimeError):
     with ProfilerContext(collector=collector):
       pass
+
+
+def test_musa_torch_profiler_exports_chrome_trace(monkeypatch, tmp_path):
+  monkeypatch.setattr(
+    profiler_module, "current_platform",
+    SimpleNamespace(device_type="musa",
+                    is_accelerator_available=lambda: True,
+                    synchronize=lambda device: None))
+  with ProfilerContext(activities=["CPU"], output_dir=tmp_path, with_stack=False) as request:
+    torch.ones(8) + 1
+  path = request.trace_path
+  assert request.results[0].status == "completed"
+  assert path is not None and path.name.endswith(".trace.json.gz")
+  with gzip.open(path, "rt") as trace_file:
+    assert "traceEvents" in json.load(trace_file)
 
 
 @pytest.mark.parametrize("status", ["completed", "interrupted", "error", "exhausted"])
