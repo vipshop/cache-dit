@@ -118,8 +118,8 @@ def test_musa_layerwise_cpu_offload_prefetches_and_runs():
       query = self.to_q(hidden_states)
       key = self.to_k(hidden_states)
       value = self.to_v(hidden_states)
-      attended = torch.softmax(query @ key.transpose(-1, -2) / (query.shape[-1] ** 0.5),
-                               dim=-1) @ value
+      attended = torch.softmax(query @ key.transpose(-1, -2) /
+                               (query.shape[-1] ** 0.5), dim=-1) @ value
       return self.to_out(attended)
 
   class ProbeModel(nn.Module):

@@ -142,8 +142,8 @@ class NomasPipeline(DiffusionPipeline):
     if transformer is None:
       weight = _single_file(
         os.path.join(model_path, "DiT", variant, "diffusion_pytorch_model*.safetensors"))
-      transformer = NomasTransformer3DModel(attention_backend=default_attention_backend()).to(
-        torch_dtype)
+      transformer = NomasTransformer3DModel(
+        attention_backend=default_attention_backend()).to(torch_dtype)
       from safetensors.torch import load_file
 
       state = load_file(weight)

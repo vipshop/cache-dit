@@ -63,8 +63,8 @@ logger = init_logger(__name__)
 def default_attention_backend() -> str:
   """Default HY-Nomas attention backend for this process.
 
-  FlexAttention is CUDA-only (the block-sparse template aborts in the Triton MUSA LLVM backend),
-  so MUSA and CPU use the SDPA reference path.
+  FlexAttention is CUDA-only (the block-sparse template aborts in the Triton MUSA LLVM backend), so
+  MUSA and CPU use the SDPA reference path.
   """
   return "flex" if torch.cuda.is_available() else "sdpa"
 

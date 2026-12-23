@@ -80,13 +80,13 @@ def test_flex_backend_requires_cuda():
     pytest.skip("CUDA is available")
   with pytest.raises(ValueError, match="CUDA-only"):
     NomasTransformer3DModel(hidden_size=HIDDEN,
-                           num_attention_heads=HEADS,
-                           num_layers=1,
-                           in_channels=32,
-                           out_channels=32,
-                           text_states_dim=TEXT_DIM,
-                           rope_dim_list=(4, 6, 6),
-                           attention_backend="flex")
+                            num_attention_heads=HEADS,
+                            num_layers=1,
+                            in_channels=32,
+                            out_channels=32,
+                            text_states_dim=TEXT_DIM,
+                            rope_dim_list=(4, 6, 6),
+                            attention_backend="flex")
 
 
 def test_block_contract_matches_pattern_0():
