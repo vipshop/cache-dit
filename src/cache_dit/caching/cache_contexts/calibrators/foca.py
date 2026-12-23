@@ -119,6 +119,8 @@ class FoCaState:
     self.current_step = -1
     self.last_full_step = -1
     self.prev_full_step = -1
+    self.k_step = -1
+    self.km1_step = -1
     self.F_k: torch.Tensor | None = None
     self.F_km1: torch.Tensor | None = None
     self.F_full: torch.Tensor | None = None
@@ -130,6 +132,8 @@ class FoCaState:
     self.current_step = -1
     self.last_full_step = -1
     self.prev_full_step = -1
+    self.k_step = -1
+    self.km1_step = -1
     self.F_k = None
     self.F_km1 = None
     self.F_full = None
@@ -162,6 +166,8 @@ class FoCaState:
     self._check_shape(Y)
     self.prev_full_step = self.last_full_step
     self.last_full_step = self.current_step
+    self.km1_step = self.k_step
+    self.k_step = self.current_step
     self.F_full_prev = self.F_full
     self.F_full = Y.detach().clone()
     self.F_km1 = self.F_k
@@ -185,8 +191,10 @@ class FoCaState:
       return self.F_full.clone() if self.F_full is not None else self.F_k.clone()
 
     elapsed = float(self.current_step - self.last_full_step)
-    deriv_full = self.F_full - self.F_full_prev
-    deriv_curr = self.F_k - self.F_km1
+    anchor_span = max(1.0, float(self.last_full_step - self.prev_full_step))
+    curr_span = max(1.0, float(self.k_step - self.km1_step))
+    deriv_full = (self.F_full - self.F_full_prev) / anchor_span
+    deriv_curr = (self.F_k - self.F_km1) / curr_span
     # Heun trapezoidal rule anchored to the most recent full-compute step.
     # Clamp the effective horizon to at most 3 steps — beyond that the linear
     # assumption breaks down on real denoising trajectories and the prediction
@@ -200,6 +208,8 @@ class FoCaState:
       F_heun3 = self.F_full + (max_horizon / 2.0) * (deriv_full + deriv_curr)
       F_pred = w * F_heun3 + (1.0 - w) * self.F_full
 
+    self.km1_step = self.k_step
+    self.k_step = self.current_step
     self.F_km1 = self.F_k
     self.F_k = F_pred.detach().clone()
     return F_pred

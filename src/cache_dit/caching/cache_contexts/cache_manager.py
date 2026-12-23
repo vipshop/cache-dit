@@ -831,6 +831,13 @@ class CachedContextManager:
     cached_context.add_residual_diff(diff)
 
   @torch.compiler.disable
+  def get_comm_group(self):
+    cached_context = self.get_context()
+    if cached_context is None:
+      return None
+    return getattr(cached_context.cache_config, "comm_group", None)
+
+  @torch.compiler.disable
   def get_residual_diffs(self) -> Dict[str, float]:
     cached_context = self.get_context()
     assert cached_context is not None, "cached_context must be set before"
@@ -1058,8 +1065,11 @@ class CachedContextManager:
       # One collective and one read-back for both means: runs on every dynamic decision.
       stats = torch.stack([mean_diff, mean_t1])
       if parallelized:
-        dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-        stats.div_(dist.get_world_size())
+        comm_group = self.get_comm_group()
+        world_size = dist.get_world_size(comm_group)
+        if world_size > 1:
+          dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=comm_group)
+          stats.div_(world_size)
       mean_diff_v, mean_t1_v = stats.tolist()
       if mean_t1_v > 0.0:
         # D = (t1 - t2) / t1 = 1 - (t2 / t1), if D = 0, then t1 = t2.

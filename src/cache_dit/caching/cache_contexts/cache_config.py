@@ -1,6 +1,7 @@
-import torch
+import copy
 import dataclasses
-from typing import Optional, Union, List
+import torch
+from typing import Any, Optional, Union, List
 from ..cache_types import CacheType
 from ...logger import init_logger
 
@@ -175,6 +176,11 @@ class BasicCacheConfig:
   # Cache implementation: None/v1/stacks select stack collapsing; v2/block selects per-block dispatch.
   mode: Optional[str] = None
 
+  # Optional torch.distributed.ProcessGroup scoping residual reductions in `similarity()`.
+  # When None (default), `dist.all_reduce` uses the default global group (`WORLD`).
+  # Passing a replica-local TP/SP process group isolates independent DP or CFG replicas.
+  comm_group: Optional[Any] = dataclasses.field(default=None, repr=False, compare=False)
+
   def __post_init__(self):
     self.mode = normalize_cache_mode(self.mode)
 
@@ -215,13 +221,28 @@ class BasicCacheConfig:
 
     return self.empty(**kwargs)
 
+  def __deepcopy__(self, memo):
+    """Deep-copy all fields except `comm_group`, which is preserved by identity."""
+
+    cls = type(self)
+    result = cls.__new__(cls)
+    memo[id(self)] = result
+    for name, value in vars(self).items():
+      setattr(result, name, value if name == "comm_group" else copy.deepcopy(value, memo))
+    return result
+
   def as_dict(self) -> dict:
     """Return the configuration as a plain dictionary.
 
     :returns: A plain dictionary representation of the cache config.
     """
 
-    return dataclasses.asdict(self)
+    # `comm_group` may hold a non-deepcopyable ProcessGroup handle; exclude it without mutating
+    # `self` so concurrent readers never observe a transient `None`.
+    return copy.deepcopy({
+      field.name: getattr(self, field.name)
+      for field in dataclasses.fields(self) if field.name != "comm_group"
+    })
 
   def strify(self) -> str:
     """Build a compact cache configuration summary string for logs and filenames.
