@@ -353,13 +353,18 @@ def test_magi2_cli_cache_preset_bounds_consecutive_skips():
   assert cfg_ov.max_continuous_cached_steps == 2
   assert cfg_ov.residual_diff_threshold == pytest.approx(0.12)
 
-  # Explicit scm / steps_mask must be attached through _build_dbcache_config.
+  # Explicit scm / steps_mask must attach the exact requested mask through _build_dbcache_config.
   args_scm = _make_args({"type": "DBCache", "scm": "fast"})
   preset_scm = _magi2_cache_config(args_scm, 100)
   built_scm = _build_dbcache_config(args_scm, preset_scm, default_num_inference_steps=100)
-  assert built_scm.steps_computation_mask is not None
-  assert len(built_scm.steps_computation_mask) == 100
+  expected_fast = cache_dit.steps_mask(total_steps=100, mask_policy="fast")
+  assert built_scm.steps_computation_mask == expected_fast
   assert built_scm.steps_computation_policy == "dynamic"
+
+  # Policy-less steps_mask=true on an unsupported short schedule (e.g. 5 steps) must not raise.
+  args_no_policy = _make_args({"type": "DBCache", "steps_mask": "true"})
+  built_short = _build_dbcache_config(args_no_policy, None, default_num_inference_steps=5)
+  assert built_short.steps_computation_mask is None
 
 
 def test_comm_group_deepcopy_enable_cache_and_refresh_context():
@@ -440,6 +445,36 @@ def test_comm_group_deepcopy_enable_cache_and_refresh_context():
     pipe(model_args)
     with mgr.enter_context(ctx_name):
       assert mgr.get_comm_group() is grp1
+
+    # Direct CachedContextManager.set_context(force_refresh=True) deep-copies cache_config safely.
+    mgr.set_context(ctx_name, force_refresh=True, reason="force_refresh_step_hint")
+    assert mgr.get_context(ctx_name).cache_config.comm_group is grp1
+
+  # ParamsModifier channel with a non-deepcopyable comm_group.
+  transformer_pm = tiny_transformer(seed=0)
+  pipe_pm = Magi2PreviewTestPipeline(transformer_pm)
+  pm = cache_dit.ParamsModifier(cache_config=DBCacheConfig().reset(comm_group=grp2))
+  adapter_pm = cache_dit.BlockAdapter(
+    transformer=transformer_pm.block,
+    blocks=transformer_pm.block.layers,
+    forward_pattern=ForwardPattern.Pattern_3,
+    has_separate_cfg=False,
+    params_modifiers=pm,
+  )
+  cache_dit.enable_cache(
+    adapter_pm,
+    cache_config=DBCacheConfig(
+      num_inference_steps=NUM_STEPS,
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=0,
+      comm_group=grp1,
+    ),
+  )
+  pipe_pm(model_args)
+  mgr_pm = transformer_pm.block._context_manager
+  ctx_pm = next(iter(mgr_pm._cached_context_manager))
+  with mgr_pm.enter_context(ctx_pm):
+    assert mgr_pm.get_comm_group() is grp2
 
 
 def test_similarity_scopes_all_reduce_to_comm_group():

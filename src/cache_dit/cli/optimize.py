@@ -77,13 +77,13 @@ def _steps_mask_total(args, cache_config, default_num_inference_steps):
 
 def _build_dbcache_config(args, cache_config, default_num_inference_steps, **kwargs):
   steps_computation_mask = None
-  if args.steps_mask and getattr(cache_config, "steps_computation_mask", None) is None:
-    policy = args.mask_policy or "slow"
-    logger.info(f"Using steps computation mask with policy: {policy} for caching.")
+  if (args.steps_mask and args.mask_policy is not None
+      and getattr(cache_config, "steps_computation_mask", None) is None):
+    logger.info(f"Using steps computation mask with policy: {args.mask_policy} for caching.")
     num_inference_steps = _steps_mask_total(args, cache_config, default_num_inference_steps)
     steps_computation_mask = steps_mask(
       total_steps=num_inference_steps,
-      mask_policy=policy,
+      mask_policy=args.mask_policy,
     )
     if cache_config is not None:
       cache_config.update(steps_computation_mask=steps_computation_mask)

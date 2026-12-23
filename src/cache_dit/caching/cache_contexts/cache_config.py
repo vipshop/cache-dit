@@ -241,8 +241,7 @@ class BasicCacheConfig:
     # `self` so concurrent readers never observe a transient `None`.
     return copy.deepcopy({
       field.name: getattr(self, field.name)
-      for field in dataclasses.fields(self)
-      if field.name != "comm_group"
+      for field in dataclasses.fields(self) if field.name != "comm_group"
     })
 
   def strify(self) -> str:
