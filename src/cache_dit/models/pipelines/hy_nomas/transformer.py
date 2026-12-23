@@ -48,6 +48,7 @@ from diffusers.models.modeling_utils import ModelMixin
 
 from ....attention import _dispatch_attention_fn
 from ....logger import init_logger
+from ....platforms import is_cuda_alike_device
 from .attention import (
   NomasParallelInfo,
   local_token_range,
@@ -57,6 +58,15 @@ from .attention import (
 from .kv_cache import NomasAttentionPlan, NomasCache
 
 logger = init_logger(__name__)
+
+
+def default_attention_backend() -> str:
+  """Default HY-Nomas attention backend for this process.
+
+  FlexAttention is CUDA-only (the block-sparse template aborts in the Triton MUSA LLVM backend), so
+  MUSA and CPU use the SDPA reference path.
+  """
+  return "flex" if torch.cuda.is_available() else "sdpa"
 
 
 def get_meshgrid_nd(start, stop, device=None):
@@ -101,7 +111,8 @@ def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch
 
 def modulate_for_linear(x, shift, scale):
   """``modulate`` followed by the cast the next ``nn.Linear`` would apply under autocast."""
-  if not (x.dtype == torch.float32 and x.is_cuda and torch.is_autocast_enabled(x.device.type)):
+  if not (x.dtype == torch.float32 and is_cuda_alike_device(x)
+          and torch.is_autocast_enabled(x.device.type)):
     return modulate(x, shift, scale)
   dtype = torch.get_autocast_dtype(x.device.type)
   return modulate(x, shift, scale).to(dtype)
@@ -551,6 +562,8 @@ class NomasTransformer3DModel(ModelMixin, ConfigMixin):
       raise ValueError("Nomas requires patch_size=(1, 1, 1)")
     if attention_backend not in ("fa3", "flex", "sdpa"):
       raise ValueError("Nomas attention backend must be fa3, flex or sdpa")
+    if attention_backend == "flex" and not torch.cuda.is_available():
+      raise ValueError("FlexAttention is CUDA-only; use attention_backend='sdpa' on MUSA and CPU.")
     if camera_chunk_size != 1:
       # That branch keeps an upstream-faithful raw SDPA over a camera chunk instead of going
       # through cache-dit's dispatcher; it must be converted before it is ever enabled.

@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 from diffusers import DiffusionPipeline
 
+from ....platforms import current_platform
 from .configuration import MAGI2_GENERATION_CONFIG, Magi2PreviewConfig
 from .data_proxy import Magi2DataProxy
 from .sampler import CFGConfig, Magi2PreviewSampler, Magi2SamplerInput, build_magi2_preview_schedulers
@@ -428,7 +429,9 @@ class Magi2PreviewPipeline(DiffusionPipeline):
     from .wan_vae import load_wan22_vae
 
     decoder = load_wan22_vae(vae_path, dtype=torch.float32)
-    decoder = decoder.to(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+    device = (current_platform.default_device()
+              if current_platform.is_cuda_alike() else torch.device("cpu"))
+    decoder = decoder.to(device)
     decoder.requires_grad_(False)
     self._resolved_video_decoder = decoder
     return decoder

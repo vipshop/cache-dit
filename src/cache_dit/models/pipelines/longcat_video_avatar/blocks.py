@@ -20,6 +20,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ....platforms import is_cuda_alike_device
+
 
 def linear_fp32(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
   """Run a linear layer in float32 regardless of the parameter dtype.
@@ -32,10 +34,14 @@ def linear_fp32(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
 
   :param linear: a linear module whose parameters are still in the checkpoint dtype.
   :param x: float32 input.
-  :returns: float32 output on CUDA, the native dtype on CPU.
+  :returns: float32 output on a CUDA-like device, the native dtype on CPU.
   """
 
-  with torch.autocast(device_type=x.device.type, dtype=torch.float32, enabled=x.is_cuda):
+  with torch.autocast(
+      device_type=x.device.type,
+      dtype=torch.float32,
+      enabled=is_cuda_alike_device(x),
+  ):
     return linear(x.float())
 
 

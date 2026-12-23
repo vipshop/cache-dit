@@ -26,6 +26,7 @@ from diffusers.pipelines.pipeline_utils import DiffusionPipeline
 from diffusers.utils import BaseOutput
 
 from ....logger import init_logger
+from ....platforms import is_cuda_alike_device
 from .components import NomasPixelUMMDecoder
 from .sampling import (
   DEFAULT_CACHE_NOISE_SIGMA,
@@ -45,7 +46,7 @@ from .sampling import (
   segment_camera_embedding,
   to_unit_range,
 )
-from .transformer import NomasTransformer3DModel
+from .transformer import NomasTransformer3DModel, default_attention_backend
 
 logger = init_logger(__name__)
 
@@ -141,7 +142,8 @@ class NomasPipeline(DiffusionPipeline):
     if transformer is None:
       weight = _single_file(
         os.path.join(model_path, "DiT", variant, "diffusion_pytorch_model*.safetensors"))
-      transformer = NomasTransformer3DModel(attention_backend="flex").to(torch_dtype)
+      transformer = NomasTransformer3DModel(
+        attention_backend=default_attention_backend()).to(torch_dtype)
       from safetensors.torch import load_file
 
       state = load_file(weight)
@@ -294,7 +296,7 @@ class NomasPipeline(DiffusionPipeline):
       cache_capacity((segment.end - segment.start, *latent_hw), condition["text_mask"].shape[1])
       for segment, condition in zip(plan[:-1], conditions[:-1]))
     free_bytes = None
-    if device.type == "cuda":
+    if is_cuda_alike_device(device):
       free_bytes = torch.cuda.mem_get_info(device)[0] + torch.cuda.memory_reserved(device) \
         - torch.cuda.memory_allocated(device)
     check_cache_budget(max(capacity, 1),

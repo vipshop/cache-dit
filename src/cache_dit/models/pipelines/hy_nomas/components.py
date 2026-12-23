@@ -30,6 +30,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from ....logger import init_logger
+
+logger = init_logger(__name__)
+
 TUBELET = (4, 16, 16)
 TUBE_DIM = TUBELET[0] * TUBELET[1] * TUBELET[2] * 3
 LATENT_CHANNELS = 32
@@ -37,6 +41,7 @@ LATENT_CHANNELS = 32
 LATENT_TOKEN_GRID = 2
 # Target float32 bytes per QK-normalisation chunk.
 _QK_CHUNK_BYTES = 256 * 2 ** 20
+_MUSA_LOCAL_ATTENTION_WARNED = False
 
 
 @dataclass(frozen=True)
@@ -176,8 +181,20 @@ def _prepare_qk_chunked(x, cos, sin, norm_t, norm_hw, dtype, sections):
 
 
 def local_attention_layout(grid: Tuple[int, int, int], tile: int, device):
-  """``(perm, inverse, block_mask)`` of the sliding-tile attention, or ``None`` for tiny planes."""
+  """``(perm, inverse, block_mask)`` of the sliding-tile attention, or ``None``.
+
+  Returns ``None`` for tiny planes and for MUSA: the local layout needs FlexAttention, which is
+  CUDA-only. MUSA therefore takes the decoder's full SDPA path instead of compiling the broken
+  block-sparse template.
+  """
   if tile <= 0:
+    return None
+  if torch.device(device).type == "musa":
+    global _MUSA_LOCAL_ATTENTION_WARNED
+    if not _MUSA_LOCAL_ATTENTION_WARNED:
+      logger.warning("PixelUMM local attention requires FlexAttention, which is CUDA-only; "
+                     "using full SDPA on MUSA.")
+      _MUSA_LOCAL_ATTENTION_WARNED = True
     return None
   _, height, width = grid
   if -(-height // tile) <= 3 and -(-width // tile) <= 3:
