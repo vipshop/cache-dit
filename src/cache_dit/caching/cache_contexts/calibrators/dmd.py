@@ -117,15 +117,6 @@ def validate_dmd_params(
     raise ValueError(f"dmd_ridge must be a finite number >= 0, got {ridge!r}.")
 
 
-def _svd_rng_devices(X: torch.Tensor) -> list[int]:
-  if X.device.type != "cuda":
-    return []
-  idx = X.device.index
-  if idx is None:
-    idx = torch.cuda.current_device()
-  return [idx]
-
-
 def _dmd_svd(
   X: torch.Tensor,
   svd_precision: str,
@@ -150,8 +141,15 @@ def _dmd_svd(
     raise ValueError(f"svd_precision must be one of {_SVD_PRECISIONS}, got {svd_precision!r}")
   n = X.shape[-1]
   if svd_precision == "low":
-    with torch.random.fork_rng(devices=_svd_rng_devices(X)):
-      torch.manual_seed(_SVD_LOWRANK_SEED)
+    # svd_lowrank samples on X.device and has no generator argument. Seed only
+    # that device: torch.manual_seed would also reset every unforked accelerator.
+    devices = [] if X.device.type == "cpu" else [X.device]
+    with torch.random.fork_rng(devices=devices, device_type=X.device.type):
+      state = torch.Generator(device=X.device).manual_seed(_SVD_LOWRANK_SEED).get_state()
+      if X.device.type == "cpu":
+        torch.set_rng_state(state)
+      else:
+        torch.get_device_module(X.device).set_rng_state(state, X.device)
       U, S, V = torch.svd_lowrank(X, q=n, niter=_SVD_LOWRANK_NITER)
       Vh = V.mH
   elif svd_precision == "high":
