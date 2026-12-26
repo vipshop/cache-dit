@@ -160,6 +160,55 @@ def test_dmd_non_finite_forecast_falls_back_and_is_reported_once(monkeypatch, ca
   assert len(reports) == 1, reports
 
 
+def test_dmd_amplitude_includes_the_newest_snapshot_outside_the_input_span():
+  """The final snapshot adds a new direction that must enter the least-squares fit."""
+  state = DMDState(history=4, rank=1, ridge=0.0)
+  for a, b in [(1, 0), (2, 0), (4, 0), (8, 5)]:
+    state.mark_step_begin()
+    state.update(torch.tensor([a, b] + [0] * 30, dtype=torch.float64))
+  state.mark_step_begin()
+  # X's right singular vector is proportional to [1, 2, 4]. The exact mode
+  # points along X' @ [1, 2, 4] = [42, 20, ...], with eigenvalue 2.
+  mode = torch.tensor([42, 20] + [0] * 30, dtype=torch.float64)
+  projection = mode * ((8 * 42 + 5 * 20) / (42 ** 2 + 20 ** 2))
+  torch.testing.assert_close(state.approximate(), 2 * projection)
+
+
+@pytest.mark.parametrize("width", [3, 1027])
+def test_dmd_oscillatory_batch_at_fractional_horizons(width, monkeypatch):
+  """Reuse each batch item's decay and rotation fit over several skips."""
+  t = torch.arange(width, dtype=torch.float64)
+  basis = torch.stack([torch.ones_like(t), t.cos(), t.sin()], dim=1)
+  rates = torch.tensor([0.96, 0.91], dtype=torch.float64)
+  angles = torch.tensor([0.4, 0.7], dtype=torch.float64)
+
+  def signal(step):
+    phase = angles * step
+    coeffs = torch.stack([rates ** step, phase.cos(), phase.sin()])
+    return (basis @ coeffs).mT
+
+  rows = []
+  lstsq = torch.linalg.lstsq
+
+  def record_rows(modes, target):
+    rows.append(modes.shape[0])
+    return lstsq(modes, target)
+
+  monkeypatch.setattr(torch.linalg, "lstsq", record_rows)
+  # Include a final chunk shorter than the history window.
+  monkeypatch.setattr(dmd_module, "_DMD_CHUNK_ROWS", 512)
+  state = DMDState(history=6, ridge=0.0)
+  for step in range(11):
+    state.mark_step_begin()
+    if step % 2 == 0:
+      state.update(signal(step / 2))
+  for step in (11, 12, 13):
+    state.mark_step_begin()
+    torch.testing.assert_close(state.approximate(), signal(step / 2), rtol=1e-9, atol=1e-9)
+  assert rows == [min(width, state.history)] * 2
+  assert state._fallback_count == 0
+
+
 def test_partial_reset_dmd_config_works_as_a_refresh_increment():
   """Re-filled fields merge into an existing DMD config, which is the supported entry point."""
   gc.collect()

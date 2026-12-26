@@ -56,7 +56,7 @@
 #             → _uniform_tail()                 # extract uniformly-spaced tail
 #             → if _fit_key != key:             # window changed since last fit?
 #                 → _dmd_fit(vels)              # ★ re-fit: SVD + eig (once per window)
-#                   → _dmd_fit_one()            #     economy SVD → A_tilde → eig(λ)
+#                   → _dmd_fit_one()            #     QR → SVD → A_tilde → eig(λ)
 #             → _dmd_eval(self._fit, k)         # cheap: Φ @ (λ^k * b)
 #
 #       cache_manager.set_Bn_buffer()           # full-compute step → store truth
@@ -66,7 +66,7 @@
 #             → del snapshots[:oldest]          # evict oldest
 #             → _fit_key = None                 # invalidate cached fit
 import math
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import torch
 
@@ -79,6 +79,8 @@ logger = init_logger(__name__)
 _SVD_PRECISIONS = ("low", "medium", "high")
 _SVD_LOWRANK_NITER = 1
 _SVD_LOWRANK_SEED = 0
+# At the default history of six this caps each float64 stack at 48 MiB.
+_DMD_CHUNK_ROWS = 1 << 20
 
 # Names the config class by hand: importing it here would be circular.
 _DMD_PARTIAL_RESET_HINT = PARTIAL_RESET_HINT_TEMPLATE.format(config="DMDCalibratorConfig")
@@ -165,32 +167,63 @@ def _dmd_svd(
   return U, S, Vh
 
 
+def _dmd_reduce_trajectory(snapshots: Sequence[torch.Tensor]) -> torch.Tensor:
+  """Compress a complete window by thin QR without materializing Q.
+
+  Left multiplication by Q preserves inner products and least-squares residual norms. Including the
+  newest snapshot keeps both sides of the amplitude solve in the same coordinates. Avoid forming the
+  Gram matrix, which would square the condition number of nearly dependent snapshots.
+  """
+
+  d, n = snapshots[0].numel(), len(snapshots)
+  # Reduce large activations in chunks before stacking them in float64.
+  # Each recursive call fits in one chunk, including a possibly short tail.
+  if d > _DMD_CHUNK_ROWS:
+    chunks = zip(*(s.flatten().split(_DMD_CHUNK_ROWS) for s in snapshots))
+    factors = torch.cat([_dmd_reduce_trajectory(chunk) for chunk in chunks])
+    return torch.linalg.qr(factors, mode="r").R
+
+  traj = torch.stack(snapshots).reshape(n, d).to(torch.float64).mT
+  if d <= n:
+    return traj
+  # On CUDA, factor independent short tiles in parallel, then factor the
+  # stacked R factors and any leftover rows (two-level tall-skinny QR).
+  tile = 256
+  if traj.is_cuda and d >= 2 * tile and n < tile:
+    end = d // tile * tile
+    blocks = traj[:end].unflatten(0, (-1, tile))
+    factors = torch.linalg.qr(blocks, mode="r").R.flatten(0, 1)
+    traj = torch.cat((factors, traj[end:])) if end < d else factors
+  return torch.linalg.qr(traj, mode="r").R
+
+
 def _dmd_fit_one(
-  traj: torch.Tensor,
+  snapshots: Sequence[torch.Tensor],
   rank: int = 0,
   ridge: float = 1e-8,
   svd_precision: str = "medium",
 ):
-  """Fit the DMD eigendecomposition for ONE ``[d, n]`` trajectory (a single batch item's snapshot
-  history, columns OLDEST..NEWEST).
+  """Fit DMD for one batch item's snapshots, ordered oldest to newest.
 
   Identify the linear propagator ``A`` from the snapshot pairs
   (``Y_{t+1} ~= A Y_t``) through one economy SVD and eigendecompose it once. The
   fit is horizon-free, so the caller caches it and advances it cheaply (see
   :func:`_dmd_eval`).
 
+  :param snapshots: One sample from each of the n snapshots, with d features each.
   :param rank: SVD truncation rank; 0 selects it from the spectrum (drop modes
       below 1e-4 of the leading singular value — this is what rejects noise).
   :param ridge: Tikhonov term added to the inverted singular values.
   :param svd_precision: SVD precision mode; ``"low"`` uses randomised
       ``torch.svd_lowrank`` (fastest), ``"medium"`` uses default ``gesdd``,
       ``"high"`` uses ``driver="gesvd"``.
-  :returns: ``(Phi, evals, b)`` or ``None`` on a degenerate fit (caller reuses
-      the last value).
+  :returns: ``(coeffs, evals, b)``, with modes ``Phi = traj[:, 1:] @ coeffs``
+      in the original coordinates, or ``None`` on a degenerate fit.
   """
 
-  X, Xp = traj[:, :-1], traj[:, 1:]
   try:
+    traj = _dmd_reduce_trajectory(snapshots)
+    X, Xp = traj[:, :-1], traj[:, 1:]
     U, S, Vh = _dmd_svd(X, svd_precision)
   except torch.OutOfMemoryError:
     # An OOM is not a degenerate fit: silently reusing the newest snapshot here would hide
@@ -204,18 +237,23 @@ def _dmd_fit_one(
     r = int((S > S[0] * 1e-4).sum().clamp(min=1).item())
   r = max(1, min(r, S.numel()))
   Ur, Sr, Vr = U[:, :r], S[:r], Vh[:r].mH
-  Sinv = (1.0 / (Sr + ridge)).to(torch.complex128)
-  Atil = (Ur.mH @ Xp @ Vr).to(torch.complex128) * Sinv.unsqueeze(0)
+  # The reduced operator is real. eig returns complex eigenpairs even for
+  # real input, including the conjugate pairs needed for oscillatory modes.
+  Sinv = 1.0 / (Sr + ridge)
+  Atil = (Ur.mH @ Xp @ Vr) * Sinv.unsqueeze(0)
   try:
     evals, W = torch.linalg.eig(Atil)
-    Phi = ((Xp @ Vr).to(torch.complex128) * Sinv.unsqueeze(0)) @ W
+    Phi = ((Xp @ Vr) * Sinv.unsqueeze(0)).to(W.dtype) @ W
     b = torch.linalg.lstsq(Phi, traj[:, -1].to(torch.complex128).unsqueeze(1)).solution.squeeze(1)
   except torch.OutOfMemoryError:
     raise
   except Exception as e:  # noqa: BLE001 — degenerate fit: caller falls back to reuse
     logger.debug(f"DMD fit failed: {type(e).__name__}: {e}")
     return None
-  return (Phi, evals, b)
+  # Keep the small coefficients of the modes in the existing real snapshots
+  # instead of materializing and caching a [d, rank] complex128 tensor.
+  coeffs = (Vr * Sinv.unsqueeze(0)).to(W.dtype) @ W
+  return (coeffs, evals, b)
 
 
 def _dmd_fit(
@@ -233,21 +271,18 @@ def _dmd_fit(
   :class:`DMDState` caches the returned object and reuses it for every skip step
   until a new snapshot arrives (one SVD/eig per window, not per skipped step).
 
-  :returns: ``(per_item_fits, shape, dtype)``, or ``None`` when the window is
+  :returns: ``(per_item_fits, shifted_snapshots)``, or ``None`` when the window is
       too short. ``per_item_fits[i]`` is ``None`` for a degenerate batch item.
   """
 
   if len(snapshots) < 4:
     return None
-  newest = snapshots[-1]
-  shp, dt = newest.shape, newest.dtype
-  bsz = shp[0] if newest.dim() > 1 else 1
-  # (B, d, n): per-item trajectories; B == 1 reproduces the un-batched fit.
-  V = torch.stack([s.reshape(bsz, -1) for s in snapshots], dim=-1).to(torch.float64)
+  # Stack one batch item at a time to bound the float64 workspace.
+  batches = zip(*snapshots) if snapshots[-1].dim() > 1 else [snapshots]
   fits = [
-    _dmd_fit_one(V[i], rank=rank, ridge=ridge, svd_precision=svd_precision) for i in range(bsz)
+    _dmd_fit_one(batch, rank=rank, ridge=ridge, svd_precision=svd_precision) for batch in batches
   ]
-  return (fits, shp, dt)
+  return (fits, snapshots[1:])
 
 
 def _dmd_eval(fit, k: float):
@@ -261,15 +296,21 @@ def _dmd_eval(fit, k: float):
       must catch and fall back from rather than feed downstream.
   """
 
-  fits, shp, dt = fit
+  fits, snapshots = fit
   rows = []
   for f in fits:
     if f is None:
       return None
-    Phi, evals, b = f
-    rows.append((Phi @ (evals.pow(float(k)) * b)).real)
-  pred = torch.stack(rows, dim=0) if len(shp) > 1 else rows[0]
-  out = pred.to(dt).reshape(shp)
+    coeffs, evals, b = f
+    rows.append((coeffs @ (evals.pow(float(k)) * b)).real)
+  # Reconstruct only the requested horizon. The snapshots are real, so we
+  # can take the real part before combining them and accumulate in float64.
+  newest = snapshots[-1]
+  shape = (len(fits), ) + (1, ) * (newest.dim() - 1) if newest.dim() > 1 else ()
+  pred = torch.zeros_like(newest, dtype=torch.float64)
+  for snapshot, weight in zip(snapshots, torch.stack(rows, dim=1)):
+    pred.addcmul_(snapshot, weight.reshape(shape))
+  out = pred.to(newest.dtype)
   if not torch.isfinite(out).all():
     return None
   return out
@@ -394,6 +435,7 @@ class DMDState:
       del self.snapshots[:len(self.snapshots) - self.history]
     self.last_non_approximated_step = self.current_step
     # A new snapshot changes the window, so the cached fit is stale.
+    self._fit = None
     self._fit_key = None
 
   def _uniform_tail(self) -> Tuple[List[torch.Tensor], int]:
