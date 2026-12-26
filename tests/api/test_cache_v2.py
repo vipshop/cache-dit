@@ -218,7 +218,8 @@ def _clean_dynamo():
 
 @pytest.mark.parametrize("pattern", PATTERNS)
 @pytest.mark.parametrize("bn", [0, 1, 2])
-def test_v2_matches_v1_and_counts_real_block_compute(pattern, bn):
+@pytest.mark.parametrize("inference", [False, True])
+def test_v2_matches_v1_and_counts_real_block_compute(pattern, bn, inference):
   v1 = _ToyTransformer(pattern)
   v2 = _ToyTransformer(pattern)
   v1_adapter = _adapter(v1, pattern)
@@ -226,10 +227,11 @@ def test_v2_matches_v1_and_counts_real_block_compute(pattern, bn):
   cache_dit.enable_cache(v1_adapter, cache_config=_config("v1", bn))
   cache_dit.enable_cache(v2_adapter, cache_config=_config("v2", bn))
 
-  for _ in range(3):
-    expected = v1(**_inputs(pattern))
-    actual = v2(**_inputs(pattern))
-    assert torch.equal(actual, expected)
+  with torch.inference_mode(inference):
+    for _ in range(3):
+      expected = v1(**_inputs(pattern))
+      actual = v2(**_inputs(pattern))
+      assert torch.equal(actual, expected)
 
   coordinator = _coordinator(v2)
   assert _cached_steps(v2) == [1, 2]
@@ -247,14 +249,16 @@ def test_v2_matches_v1_and_counts_real_block_compute(pattern, bn):
 
 
 @pytest.mark.parametrize("pattern", PATTERNS)
-def test_v2_zero_cached_steps_is_bit_exact_with_uncached(pattern):
+@pytest.mark.parametrize("inference", [False, True])
+def test_v2_zero_cached_steps_is_bit_exact_with_uncached(pattern, inference):
   cached = _ToyTransformer(pattern)
   uncached = _ToyTransformer(pattern)
   adapter = _adapter(cached, pattern)
   cache_dit.enable_cache(adapter, cache_config=_config("block", bn=1, max_cached_steps=0))
 
-  for _ in range(3):
-    assert torch.equal(cached(**_inputs(pattern)), uncached(**_inputs(pattern)))
+  with torch.inference_mode(inference):
+    for _ in range(3):
+      assert torch.equal(cached(**_inputs(pattern)), uncached(**_inputs(pattern)))
 
   coordinator = _coordinator(cached)
   assert _cached_steps(cached) == []
@@ -1368,16 +1372,19 @@ def test_v2_stock_surface_keeps_a_ring_only_config_running():
 
 class _MutatingLoopTransformer(torch.nn.Module):
 
-  def __init__(self, update):
+  def __init__(self, update, mutate_at=0):
     super().__init__()
     self.update = update
+    self.mutate_at = mutate_at
     self.transformer_blocks = torch.nn.ModuleList(
       [_ToyBlock(ForwardPattern.Pattern_3, index) for index in range(4)])
 
   def forward(self, hidden_states, **kwargs):
     hidden = hidden_states
-    for block in self.transformer_blocks:
+    for index, block in enumerate(self.transformer_blocks):
       hidden = block(hidden_states=hidden)
+      if index != self.mutate_at:
+        continue
       if self.update == "inplace":
         hidden.add_(0.5)
       else:
@@ -1389,20 +1396,24 @@ class _MutatingLoopTransformer(torch.nn.Module):
   ("inplace", "mutated a cached stream in place"),
   ("rebind", "transformed hidden_states"),
 ])
-def test_v2_rejects_a_loop_that_moves_the_cached_stream(update, match):
+@pytest.mark.parametrize("inference", [False, True])
+@pytest.mark.parametrize("mutate_at", [0, 1], ids=["after-fn", "after-replay"])
+def test_v2_rejects_a_loop_that_moves_the_cached_stream(update, match, inference, mutate_at):
   """The first cache hit replays residuals by identity, so a loop update has to fail loudly."""
 
-  transformer = _MutatingLoopTransformer(update)
+  transformer = _MutatingLoopTransformer(update, mutate_at)
   adapter = _adapter(transformer, ForwardPattern.Pattern_3)
   cache_dit.enable_cache(adapter, cache_config=_config("v2"))
-  transformer(**_inputs(ForwardPattern.Pattern_3))
-  coordinator = _coordinator(transformer)
-  assert coordinator.stats()["compute_blocks"] == 4
-
-  with pytest.raises(RuntimeError, match=match):
+  with torch.inference_mode(inference):
     transformer(**_inputs(ForwardPattern.Pattern_3))
+    coordinator = _coordinator(transformer)
+    assert coordinator.stats()["compute_blocks"] == 4
 
-  assert coordinator.stats()["cached_steps"] == 0
+    with pytest.raises(RuntimeError, match=match):
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  # A mutation after the first skipped block is detected after one cache application.
+  assert coordinator.stats()["cached_steps"] == int(mutate_at == 1)
   assert coordinator.stats()["compute_blocks"] == 5
   cache_dit.disable_cache(adapter)
 
