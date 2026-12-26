@@ -208,6 +208,7 @@ CACHE_DIT_BUILD_CUDA=1 pip install -e ".[core]" # default archs: sm_89, sm_120a.
 
 | Modality | Pipeline Series | Model Sources | Variants |
 |:----------|:----------------|:-------------|:----------|
+| Video | Kandinsky S2V 1.0 (S2V) 🔥 | [`🤗diffusers@0.43.0`][diffusers-url], [`🤗HF`](https://huggingface.co/kandinskylab/Kandinsky-S2V-1.0-Pro-distill-Diffusers) | 4 |
 | Video | Pika H3 Flex (T2VA) 🔥 | [`🤗diffusers@0.43.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Pika-Labs/Pika-H3-Flex) | 1 |
 | Video | Pika H3 Flex (FL2VA) 🔥 | [`🤗diffusers@0.43.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Pika-Labs/Pika-H3-Flex) | 1 |
 | Video | Pika H3 Flex (REF2VA) 🔥 | [`🤗diffusers@0.43.0`][diffusers-url], [`🤗HF`](https://huggingface.co/Pika-Labs/Pika-H3-Flex) | 1 |

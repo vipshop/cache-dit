@@ -1,3 +1,5 @@
+import copy
+
 from ..block_adapters import BlockAdapter
 from ..block_registers import BlockAdapterRegister
 from ....logger import init_logger
@@ -79,6 +81,81 @@ def kandinsky6_adapter(pipe, **kwargs) -> BlockAdapter:
     blocks_name="visual_transformer_blocks",
     forward_pattern=ForwardPattern.Pattern_0,
     # The block parameters are `vis` / `aud`, and the second output slot is the audio stream.
+    check_forward_pattern=False,
+    check_num_outputs=False,
+    has_separate_cfg=has_separate_cfg,
+    **kwargs,
+  )
+
+
+def _kandinsky_s2v_refresh_at_chunk_start(transformer, args, kwargs) -> None:
+  """Transformer pre-hook: refresh the cache context on the first forward of a new chunk.
+
+  Timesteps strictly decrease within a chunk and restart from the top at the next one; the
+  unconditional pass of a CFG step repeats the timestep and does not trigger.
+
+  :param transformer: The Kandinsky S2V transformer.
+  :param args: Positional forward arguments.
+  :param kwargs: Keyword forward arguments.
+  """
+  timestep = kwargs["timestep"] if "timestep" in kwargs else args[5]
+  timestep = float(timestep.flatten()[0])
+  previous = getattr(transformer, "_kandinsky_s2v_last_timestep", None)
+  transformer._kandinsky_s2v_last_timestep = timestep
+  if previous is None or timestep <= previous:
+    return
+  manager = getattr(transformer, "_context_manager", None)
+  context = manager.get_context() if manager is not None else None
+  if context is None:
+    return
+  # Same mechanism as the CausVid chunk boundary: the next forward recomputes every block and
+  # restarts the step counter. "once" drops the hint again in the refreshed context. The first
+  # context of a call shares its config with the template every later call is reset from, so arm a
+  # private copy: a hint left on the template would fire at a fixed step of the next call.
+  context.cache_config = copy.deepcopy(context.cache_config)
+  context.cache_config.force_refresh_step_hint = context.get_current_transformer_step() + 1
+  context.cache_config.force_refresh_step_policy = "once"
+
+
+@BlockAdapterRegister.register("KandinskyS2V")
+def kandinsky_s2v_adapter(pipe, **kwargs) -> BlockAdapter:
+  """BlockAdapter for Kandinsky S2V 1.0 (`KandinskyS2V[Distilled]ModularPipeline`).
+
+  Only `visual_transformer_blocks` is cached: it runs over the packed `[memory | ref | noisy]`
+  sequence and carries almost all of the FLOPs, while the text and audio towers (2+2 blocks on
+  Lite, 4+4 on Pro) run once per step over short sequences. The block contract is
+  `(visual, text, audio, time_embed, rope, time_embed_idx, num_visual_tokens, audio_index,
+  audio_mask) -> visual`, called positionally, so `Pattern_3` matches it without a PatchFunctor;
+  the first parameter is named `visual_embed`, hence the disabled signature check. The speech
+  cross-attention sits inside the block, so a cached step cannot drop it.
+
+  The base checkpoints run classifier-free guidance as two forwards per step (the guider's
+  conditional pass first), the distilled ones have no guider and one forward per step.
+
+  Generation is chunked: every chunk restarts from noise with its own step loop (16 forwards for
+  the distilled checkpoints, `num_inference_steps - 1` CFG steps for the base ones), inside one
+  pipeline call. A transformer pre-hook therefore arms `force_refresh_step_hint` whenever the
+  timestep goes up, i.e. at every chunk start: the first step of a chunk is never served from the
+  previous chunk's residuals and every chunk gets its own warmup.
+
+  :param pipe: `KandinskyS2VModularPipeline` or `KandinskyS2VDistilledModularPipeline` instance.
+  :param kwargs: Additional keyword arguments forwarded to the `BlockAdapter`.
+  :returns: The BlockAdapter covering the `visual_transformer_blocks` denoising stack.
+  """
+  from diffusers import KandinskyS2VTransformer3DModel
+
+  _relaxed_assert(pipe.transformer, KandinskyS2VTransformer3DModel)
+  if getattr(pipe.transformer, "_kandinsky_s2v_chunk_hook", None) is None:
+    pipe.transformer._kandinsky_s2v_chunk_hook = pipe.transformer.register_forward_pre_hook(
+      _kandinsky_s2v_refresh_at_chunk_start, with_kwargs=True)
+  guider = getattr(pipe, "guider", None)
+  has_separate_cfg = bool(guider is not None and getattr(guider, "num_conditions", 1) > 1)
+  return BlockAdapter(
+    pipe=pipe,
+    transformer=pipe.transformer,
+    blocks=pipe.transformer.visual_transformer_blocks,
+    blocks_name="visual_transformer_blocks",
+    forward_pattern=ForwardPattern.Pattern_3,
     check_forward_pattern=False,
     check_num_outputs=False,
     has_separate_cfg=has_separate_cfg,

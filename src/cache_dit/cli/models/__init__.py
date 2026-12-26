@@ -51,6 +51,7 @@ _MODEL_MODULES = (
   "hidream_o1",
   "nucleus_image",
   "kandinsky6",
+  "kandinsky_s2v",
   "longcat_audio",
   "stable_audio_3",
   "sana_wm",
