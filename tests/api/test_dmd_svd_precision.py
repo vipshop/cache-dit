@@ -20,6 +20,31 @@ def _trajectory(t: int) -> torch.Tensor:
   return (basis @ coeffs).float().reshape(1, 4, 8)
 
 
+def test_dmd_lowrank_svd_does_not_seed_other_devices(monkeypatch):
+  """A CPU fit must not even enqueue a seed for a lazily initialized CUDA device."""
+  seeds = []
+  monkeypatch.setattr(torch.cuda, "manual_seed_all", seeds.append)
+  matrix = torch.arange(32, dtype=torch.float64).reshape(8, 4)
+  before = torch.get_rng_state()
+  dmd_module._dmd_svd(matrix, "low")
+  assert torch.equal(torch.get_rng_state(), before)
+  assert seeds == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_dmd_lowrank_svd_preserves_rng_states(device):
+  matrix = torch.arange(32, device=device, dtype=torch.float64).reshape(8, 4)
+  with torch.random.fork_rng(devices=range(torch.cuda.device_count())):
+    torch.cuda.manual_seed_all(123)
+    cpu_state = torch.get_rng_state()
+    gpu_states = torch.cuda.get_rng_state_all()
+    dmd_module._dmd_svd(matrix, "low")
+    assert torch.equal(torch.get_rng_state(), cpu_state)
+    for old, new in zip(gpu_states, torch.cuda.get_rng_state_all()):
+      assert torch.equal(old, new)
+
+
 @pytest.mark.parametrize("svd_precision", ["low", "medium", "high"])
 def test_dmd_forecast_on_cpu_for_every_svd_precision(svd_precision):
   # Rank-3 linear dynamics are exactly representable by DMD, so every precision
