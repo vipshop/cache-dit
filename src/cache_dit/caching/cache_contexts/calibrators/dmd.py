@@ -351,18 +351,17 @@ class DMDState:
   def _update_taylor(self, Y: torch.Tensor):
     """Maintain the TaylorSeer divided-difference ladder (warm-up fallback)."""
 
+    # The window starts at the last compute step. Shift first so the differences
+    # use the ladder from that same step, even after a change in cache cadence.
+    self.state["dY_prev"] = self.state["dY_current"]
     dY_current: List[torch.Tensor] = [None] * self.order
     dY_current[0] = Y
     window = self.current_step - self.last_non_approximated_step
-    if self.state["dY_prev"][0] is not None:
-      if dY_current[0].shape != self.state["dY_prev"][0].shape:
-        self.reset()
     for i in range(self.n_derivatives):
       if self.state["dY_prev"][i] is not None and self.current_step > 1 and window > 0:
         dY_current[i + 1] = (dY_current[i] - self.state["dY_prev"][i]) / window
       else:
         break
-    self.state["dY_prev"] = self.state["dY_current"]
     self.state["dY_current"] = dY_current
 
   def _approximate_taylor(self) -> torch.Tensor:
@@ -385,11 +384,11 @@ class DMDState:
 
     if self.snapshots and self.snapshots[-1][1].shape != Y.shape:
       self.reset()
-    self._update_taylor(Y)
-    # detach().clone(): a bare detached view shares storage with the pipeline
-    # tensor, so buffer-reusing inference (torch.compile / CUDA graphs) could
-    # silently overwrite the snapshot history in place.
-    self.snapshots.append((self.current_step, Y.detach().clone()))
+    # Both predictors need the owned snapshot. The caller may overwrite its
+    # input buffer in place on the next step (torch.compile / CUDA graphs).
+    snapshot = Y.detach().clone()
+    self._update_taylor(snapshot)
+    self.snapshots.append((self.current_step, snapshot))
     if len(self.snapshots) > self.history:
       del self.snapshots[:len(self.snapshots) - self.history]
     self.last_non_approximated_step = self.current_step
