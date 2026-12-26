@@ -320,6 +320,72 @@ def test_token_level_diff_with_zero_reference_tokens(reference, probe, similar, 
     assert diffs == {"0": pytest.approx(recorded)}
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+@pytest.mark.parametrize("condition", [0.125, 0.5, 0.9])
+def test_important_token_diff_matches_selected_features(dtype, condition):
+  """Compare dense, partial and empty selections with explicit feature indexing."""
+  reference = torch.arange(1, 49, dtype=dtype).reshape(2, 8, 3).transpose(1, 2)
+  scales = torch.tensor([0.25, 0.5, 0.75], dtype=dtype).reshape(1, 3, 1)
+  probe = reference * (1 - scales)
+  delta = (reference - probe).abs()
+  selected = delta.mean(-1) / reference.abs().mean(-1) > condition
+  if selected.any():
+    expected = delta[selected].mean().item() / reference[selected].abs().mean().item()
+  else:
+    expected = delta.mean().item() / reference.abs().mean().item()
+
+  manager = _manager(DBCacheConfig(max_warmup_steps=0),
+                     ExtraCacheConfig(important_condition_threshold=condition))
+  manager.mark_step_begin()
+  assert manager.similarity(reference, probe, threshold=0.6) is (expected < 0.6)
+  assert manager.get_residual_diffs()["0"] == pytest.approx(expected)
+
+
+def test_important_token_diff_avoids_rounding_twice_in_bfloat16():
+  """Rounding each token before averaging would turn a hit into a miss."""
+  reference = torch.full((1, 2, 3), 64.0, dtype=torch.bfloat16)
+  delta = torch.tensor([[[25, 59, 24], [8, 43, 13]]], dtype=torch.bfloat16)
+  manager = _manager(DBCacheConfig(max_warmup_steps=0),
+                     ExtraCacheConfig(important_condition_threshold=0.1))
+  manager.mark_step_begin()
+  # The feature mean is 28.625 in bf16. Averaging rounded token means gives 28.75.
+  assert manager.similarity(reference, reference - delta, threshold=0.448) is True
+  assert manager.get_residual_diffs()["0"] == 28.625 / 64
+
+
+def test_important_token_diff_ignores_unselected_non_finite_values():
+  """Multiplying by a zero mask would let an unselected NaN poison the reduction."""
+  manager = _manager(DBCacheConfig(max_warmup_steps=0),
+                     ExtraCacheConfig(important_condition_threshold=0.25))
+  manager.mark_step_begin()
+  reference = torch.ones(1, 2, 3)
+  probe = torch.tensor([[[float("nan")] * 3, [1.5] * 3]])
+  assert manager.similarity(reference, probe, threshold=0.6) is True
+  assert manager.get_residual_diffs() == {"0": 0.5}
+
+
+@pytest.mark.parametrize("peer_selected,expected", [(True, 0.5), (False, 0.125)])
+def test_cfg_important_token_fallback_uses_the_whole_branch(peer_selected, expected):
+  """A local shard without matches must still defer to selected tokens on a peer."""
+  manager = _manager(DBCacheConfig(max_warmup_steps=0),
+                     ExtraCacheConfig(important_condition_threshold=0.25))
+  manager.mark_step_begin()
+  branch = object()
+
+  def reduce(stats, op, group):
+    assert group is branch
+    if stats.numel() == 5:
+      # The local shard contributes two unchanged features. The peer has six.
+      peer = [3, 6, 6, 3, 6] if peer_selected else [0, 0, 0, 1, 6]
+      stats.add_(stats.new_tensor(peer))
+
+  local = torch.ones(1, 1, 2)
+  with mock.patch("torch.distributed.all_reduce", side_effect=reduce):
+    hit = manager.cfg_parallel_similarity(local, local, threshold=0.3, process_group=branch)
+  assert hit is (expected < 0.3)
+  assert manager.get_residual_diffs()["0"] == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
 def test_add_residual_diff_drops_non_finite_values(value):
   """A non-finite diff would poison the per-step statistics and the accumulated threshold."""

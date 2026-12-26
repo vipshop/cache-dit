@@ -28,6 +28,45 @@ logger = init_logger(__name__)
 _NO_STEP_INDEX = object()
 
 
+def _important_token_stats(t1: torch.Tensor, t2: torch.Tensor, threshold: float, *,
+                           global_fallback: bool) -> torch.Tensor:
+  """Reduce token-selected relative L1 without gathering individual features.
+
+  Each token has the same width. Averaging its channel means over the selected tokens therefore
+  gives the mean over the selected features. Keep the means in at least fp32 for the second
+  reduction, but round for the threshold test just as a native-dtype per-token mean would.
+
+  :param t1: Reference features with channels on the last axis.
+  :param t2: Current features of the same shape.
+  :param threshold: Strict per-token relative difference threshold.
+  :param global_fallback: Defer the empty-selection decision to the CFG subgroup.
+  :returns: Two local means, or the selected sums, count and full sums for a subgroup reduction.
+  """
+
+  def token_mean(values):
+    dtype = torch.promote_types(values.dtype, torch.float32)
+    return values.mean(dim=-1, dtype=dtype), values.dtype
+
+  diff, diff_dtype = token_mean((t1 - t2).abs())
+  base, base_dtype = token_mean(t1.abs())
+  # Unchanged zeros have ratio zero. A change to a zero reference must
+  # still participate in the step's zero-reference rule.
+  ratio = diff.to(diff_dtype) / base.to(base_dtype).clamp_min(torch.finfo(base_dtype).tiny)
+  selected = ratio > threshold
+  if not global_fallback:
+    # Keep all tokens if none qualified, without a device-to-host read.
+    selected = selected | ~selected.any()
+  count = selected.sum()
+  diff_sum = torch.where(selected, diff, 0.0).sum()
+  base_sum = torch.where(selected, base, 0.0).sum()
+  if global_fallback:
+    # A shard with no selected tokens cannot fall back until the whole CFG
+    # branch has voted. Preserve feature counts and sums for uneven shards.
+    stats = torch.stack((diff_sum, base_sum, count, diff.sum(), base.sum()))
+    return stats.float() * t1.shape[-1]
+  return torch.stack(((diff_sum / count).to(diff_dtype), (base_sum / count).to(base_dtype)))
+
+
 class ContextNotExistError(Exception):
   pass
 
@@ -1028,35 +1067,13 @@ class CachedContextManager:
       # Reuse computed diff value from non-CFG step
       diff = self.get_current_step_residual_diff()
     else:
-      # Find the most significant token through t1 and t2, and
-      # consider the diff of the significant token. The more significant,
-      # the more important.
       condition_thresh = self.get_important_condition_threshold()
       if condition_thresh > 0.0:
-        raw_diff = (t1 - t2).abs()  # [B, seq_len, d]
-        token_m_df = raw_diff.mean(dim=-1)  # [B, seq_len]
-        token_m_t1 = t1.abs().mean(dim=-1)  # [B, seq_len]
-        # D = (t1 - t2) / t1 = 1 - (t2 / t1), if D = 0, then t1 = t2. The divisor is clamped so
-        # that an unchanged zero reference token gives 0 instead of nan. A zero reference token
-        # that did change has an unbounded relative diff: it stays selected as an important
-        # token, and the zero-reference rule below then answers for the whole step.
-        token_diff = token_m_df / token_m_t1.clamp_min(torch.finfo(token_m_t1.dtype).tiny)
-        condition: torch.Tensor = token_diff > condition_thresh  # [B, seq_len]
-        if condition.sum() > 0:
-          condition = condition.unsqueeze(-1)  # [B, seq_len, 1]
-          condition = condition.expand_as(raw_diff)  # [B, seq_len, d]
-          mean_diff = raw_diff[condition].mean()
-          mean_t1 = t1[condition].abs().mean()
-        else:
-          mean_diff = (t1 - t2).abs().mean()
-          mean_t1 = t1.abs().mean()
+        stats = _important_token_stats(t1, t2, condition_thresh, global_fallback=False)
       else:
-        # Use the mean of the absolute difference of the tensors
-        mean_diff = (t1 - t2).abs().mean()
-        mean_t1 = t1.abs().mean()
+        stats = torch.stack([(t1 - t2).abs().mean(), t1.abs().mean()])
 
       # One collective and one read-back for both means: runs on every dynamic decision.
-      stats = torch.stack([mean_diff, mean_t1])
       if parallelized:
         dist.all_reduce(stats, op=dist.ReduceOp.SUM)
         stats.div_(dist.get_world_size())
@@ -1157,18 +1174,12 @@ class CachedContextManager:
     # uneven CP shards and differing numbers of important tokens. Averaging
     # local means would overweight shorter shards or sparse selections.
     condition_thresh = self.get_important_condition_threshold()
-    raw_diff = (t1 - t2).abs()
-    base = t1.abs()
-    full_diff, full_base = raw_diff.float().sum(), base.float().sum()
     if condition_thresh > 0.0:
-      condition = (raw_diff.mean(dim=-1) /
-                   base.mean(dim=-1).clamp_min(torch.finfo(base.dtype).tiny)) > condition_thresh
-      selected = condition.unsqueeze(-1).expand_as(raw_diff)
-      stats = torch.stack((raw_diff[selected].float().sum(), base[selected].float().sum(),
-                           selected.sum().float(), full_diff, full_base))
+      stats = _important_token_stats(t1, t2, condition_thresh, global_fallback=True)
       dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=process_group)
-      mean_diff, mean_t1 = (stats[0], stats[1]) if stats[2].item() > 0 else (stats[3], stats[4])
+      mean_diff, mean_t1 = torch.where(stats[2] > 0, stats[:2], stats[3:]).unbind()
     else:
+      full_diff, full_base = (t1 - t2).abs().float().sum(), t1.abs().float().sum()
       stats = torch.stack((full_diff, full_base))
       dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=process_group)
       mean_diff, mean_t1 = stats.unbind()
