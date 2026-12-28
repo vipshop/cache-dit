@@ -424,7 +424,7 @@ class ProfilerContext:
       logger.warning("Profiler cleanup failed while preserving the original exception: %s", errors)
 
   def _export_trace(self):
-    if current_platform.device_type in ("cuda", "musa"):
+    if current_platform.is_cuda_alike():
       path = self.output_dir / f"{self._window_name}.trace.json.gz"
       self.profiler.export_chrome_trace(str(path))
       return path
