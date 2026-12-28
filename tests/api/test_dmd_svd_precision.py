@@ -45,6 +45,20 @@ def test_dmd_lowrank_svd_preserves_rng_states(device):
       assert torch.equal(old, new)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_dmd_lowrank_svd_ignores_the_caller_rng(device):
+  """The scoped seed keeps low-rank fits deterministic for any caller RNG state."""
+  if device == "cuda" and not torch.cuda.is_available():
+    pytest.skip("requires CUDA")
+  matrix = torch.arange(32, device=device, dtype=torch.float64).reshape(8, 4)
+  torch.manual_seed(1)
+  first = dmd_module._dmd_svd(matrix, "low")
+  torch.manual_seed(2)
+  second = dmd_module._dmd_svd(matrix, "low")
+  for left, right in zip(first, second):
+    assert torch.equal(left, right)
+
+
 @pytest.mark.parametrize("svd_precision", ["low", "medium", "high"])
 def test_dmd_forecast_on_cpu_for_every_svd_precision(svd_precision):
   # Rank-3 linear dynamics are exactly representable by DMD, so every precision
