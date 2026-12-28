@@ -50,11 +50,15 @@ def _kandinsky_s2v_cache_config(
   mask = None
   if args.steps_mask and args.mask_policy is not None:
     mask = steps_mask(total_steps=steps_per_chunk, mask_policy=args.mask_policy)
+  # The CP planner gathers the video stream on the last block's output, so a CP run needs at
+  # least one tail block; default to it (an explicit `Bn` still wins, and CP rejects `Bn=0`
+  # through `check_min_bn_blocks`).
+  bn_compute_blocks = args.Bn_compute_blocks
+  if "Bn_compute_blocks" not in explicit:
+    bn_compute_blocks = max(bn_compute_blocks, 1)
   return DBCacheConfig(
     Fn_compute_blocks=args.Fn_compute_blocks,
-    # The CP planner gathers the video stream on the last block's output, so a CP run needs at
-    # least one tail block; keep it here as well so the two paths share one config.
-    Bn_compute_blocks=max(args.Bn_compute_blocks, 1),
+    Bn_compute_blocks=bn_compute_blocks,
     max_warmup_steps=warmup,
     warmup_interval=args.warmup_interval,
     steps_computation_mask=mask,

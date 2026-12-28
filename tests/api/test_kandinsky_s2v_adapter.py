@@ -134,6 +134,14 @@ def test_modular_pipelines_dispatch_to_the_s2v_adapter(pipe_name):
   assert matches and matches[0] == "KandinskyS2V", f"wrong adapter for {pipe_name}: {matches}"
 
 
+def test_supported_matrix_shows_s2v_cache_cp_and_tp():
+  from cache_dit.summary import supported_matrix
+
+  rows = [line for line in supported_matrix().splitlines() if "[KandinskyS2V]" in line]
+  assert len(rows) == 1, rows
+  assert "| ✅ | ✅ | ✅ |" in rows[0], rows[0]
+
+
 @pytest.mark.parametrize(("num_conditions", "expected"), [(2, True), (1, False), (None, False)])
 def test_has_separate_cfg_follows_the_guider(num_conditions, expected):
   from cache_dit.caching.block_adapters import kandinsky_s2v_adapter
@@ -378,11 +386,17 @@ def test_s2v_cli_cache_overrides(distilled, steps):
   default = _kandinsky_s2v_cache_config(args, steps, distilled)
   assert default.max_warmup_steps == (4 if distilled else 8)
   assert default.residual_diff_threshold == (0.08 if distilled else 0.12)
+  assert default.Bn_compute_blocks == 1
 
-  args.cache_params.update(residual_diff_threshold="0.12", max_warmup_steps="7", wi="2", scm="fast")
+  args.cache_params.update(residual_diff_threshold="0.12",
+                           max_warmup_steps="7",
+                           wi="2",
+                           Bn="0",
+                           scm="fast")
   _resolve_cli_cache_params(args)
   config = _kandinsky_s2v_cache_config(args, steps, distilled)
   assert config.max_warmup_steps == 7
   assert config.residual_diff_threshold == 0.12
   assert config.warmup_interval == 2
+  assert config.Bn_compute_blocks == 0
   assert config.steps_computation_mask == steps_mask(total_steps=steps, mask_policy="fast")

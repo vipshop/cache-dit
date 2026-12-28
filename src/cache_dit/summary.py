@@ -439,6 +439,7 @@ def supported_matrix() -> str | None:
       # (`--parallel-config 'ulysses=N,ulysses_anything=true'`) and the packed-sequence split is
       # the H3 one.
       "PikaH3Flex",
+      "KandinskyS2V",
     ]
     _pipelines_supported_tensor_parallelism += [
       "Wan",
@@ -451,6 +452,7 @@ def supported_matrix() -> str | None:
       # FastH3 has its own transformer planner (`FastH3Transformer3DModel`). Only the tensor axis is
       # listed: its VSA compression gate is per block and no context-parallel path has been verified.
       "FastH3",
+      "KandinskyS2V",
     ]
 
     # Generate the supported matrix, markdown table format
