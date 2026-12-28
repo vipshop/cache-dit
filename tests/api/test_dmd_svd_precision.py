@@ -148,6 +148,53 @@ def test_partially_reset_config_still_strifies(details, expected):
   assert DMDCalibratorConfig().reset(dmd_rank=8).strify(details=details) == expected
 
 
+@pytest.mark.parametrize("anchors", [(0, 1, 2), (0, 2, 5), (0, 1, 2, 3, 6)])
+def test_dmd_taylor_uses_consecutive_compute_anchors(anchors):
+  """A linear signal stays linear during warmup and after a change of cadence."""
+  state = DMDState()
+  for t in range(anchors[-1] + 1):
+    state.mark_step_begin()
+    if t in anchors:
+      state.update(torch.full((1, 2, 3), float(t)))
+    else:
+      state.approximate()
+  state.mark_step_begin()
+  expected = torch.full((1, 2, 3), float(anchors[-1] + 1))
+  torch.testing.assert_close(state.approximate(), expected)
+
+
+def test_dmd_taylor_keeps_anchors_when_the_input_buffer_is_reused():
+  """Both the value and its slope must survive writes to the caller's tensor."""
+  state = DMDState(history=1)
+  buffer = torch.empty(1, 2, 3)
+  for t in range(3):
+    state.mark_step_begin()
+    state.update(buffer.fill_(t))
+  buffer.fill_(-1)
+  state.mark_step_begin()
+  torch.testing.assert_close(state.approximate(), torch.full_like(buffer, 3.0))
+
+
+def test_dmd_shape_change_resets_snapshots_and_taylor_ladder():
+  """A new shape must drop the old ladder instead of broadcasting stale anchors."""
+  state = DMDState(history=3)
+  for t in range(3):
+    state.mark_step_begin()
+    state.update(torch.full((1, 4, 3), float(t)))
+  state.mark_step_begin()
+  state.update(torch.full((1, 1, 3), 10.0))
+  assert len(state.snapshots) == 1
+  assert state.snapshots[0][1].shape == (1, 1, 3)
+  assert state.state["dY_prev"][0] is None
+  assert state.state["dY_current"][0].shape == (1, 1, 3)
+  torch.testing.assert_close(state.approximate(), torch.full((1, 1, 3), 10.0))
+  for t in range(3):
+    state.mark_step_begin()
+    state.update(torch.full((1, 1, 3), 11.0 + t))
+  state.mark_step_begin()
+  torch.testing.assert_close(state.approximate(), torch.full((1, 1, 3), 14.0))
+
+
 def _four_snapshot_state() -> DMDState:
   state = DMDState(history=6)
   for t in range(4):
