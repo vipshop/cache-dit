@@ -9,6 +9,19 @@
 > `test_seacache_v2.py` 均由 `.github/workflows/cache-v2-tests.yml` 独立 step 执行，复用既有
 > install/verify 条件且不使用 `-x`；`cpu-tests.yml` 与 `cache-stability-tests.yml` 不改。
 >
+> 2026-12-29（基线 HEAD `b4ed12f8`）补充 CI 守门与 GPU CI 事实：`test_normalization_qwen21.py`（13 函数 / 14 用例）
+> 已作为独立 step 加入 `.github/workflows/cache-v2-tests.yml`（本地用 `.tmp/gpu_ci_v2_auto/sim_ci.py` 通过 meta-path
+> blocker 拦截 `ray`/`accelerate`/`peft`/`skimage` 导入并设 `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` 模拟 CI 裸依赖，跑出
+> 14 passed / 0 skipped，完整日志在本机 `.tmp/gpu_ci_first_tier/test_normalization_qwen21_sim_ci.log`；模块级 skip
+> 仅在 `diffusers` 不可导入或缺少 `QwenImage21Transformer2DModel` 时触发，CI 侧 `test_cache_v2_models.py` 顶层
+> import 该类且 `model-cache-cpu-tests.yml` 在 `main` 跑绿，已排除静默全跳过）；`cpu-tests.yml` 与
+> `cache-stability-tests.yml` 仍不改。GPU CI（`.github/workflows/gpu-ci.yml`）默认矩阵已扩为每模型 7 格共 14 格
+> （新增 `cache_v2`、`auto_v2`，含 `V2` tag 段、`Cache V2 active`、全 context `Cache V2 Stats` 物理跳块及 auto 选栈
+> 精确匹配的防假绿门），PR 作用域的 GPU CI 运行（open PR 评论 `/run-gpu-ci` 或 `workflow_dispatch` 填 `pr`）还会在
+> PR head SHA 发布并完结 `GPU CI / matrix` Check Run（`gate`/`report` 持 `checks: write`；脚本 checkout 自仓库默认
+> 分支 `main`，被测代码 checkout 自 PR 当前 `headRefOid`）。14 格只覆盖 DBCache（v1/v2/auto）× Ulysses2 ×
+> torchao FP8+compile 固定组合，不替代 §1–§7 其他量化/offload/CP 变体的长尾验收。
+>
 > 范围：`DBCacheConfig(mode="v2")` 与 **并行（CP / TP / USP / CP+TP）、量化、layerwise offload、
 > 更多模型 E2E** 的覆盖性支持与验收矩阵。`fullgraph=True` / CUDA Graph 在 v1 下也难支持，
 > 不是 v2 专属缺口，当前与未来均不作为支持目标；SoftCache 不在 cache v2 支持范围（后续不再
@@ -397,7 +410,7 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
 | 生命周期 / pass 事务 / 请求边界 | 2026-12-28 起（详见 `v2-auto-stability.md` 与 `caching-stability.md` §12）：v1/v2 pass 异常回滚 context 语义状态与 4 个 calibrator 槽位内部状态（`total_*` 物理计数与 SoftCache 不回滚；always_call hook + 下一次 `begin()` 懒回滚）；persistent context 在 `num_inference_steps > 0` 时 pre-pass 请求边界刷新（sep CFG pair 起点对齐、重复 `set_context` 幂等），`force_refresh_step_hint > 0`（transformer 调用单位）在 sep 下按首个 `tes >= hint` 的偶数 pair 起点对齐（不劈开 cond/uncond 且不改变 chunk hook 时机）；`refresh_context` 对 v2 全量校验后两阶段原子提交；calibrator-only `ParamsModifier`（R19）与 `maybe_refresh(None)`（R25）已修；顺序 CFG 自定义/未注册 pipeline 需显式 `DBCacheConfig(enable_separate_cfg=True)` |
 | Ray / serve | Ray worker 透传 `mode`、`auto` 及 auto 选栈参数（`_maybe_apply_ray_optimization` → `enable_cache(..., parallelism_config=ParallelismConfig(use_ray=True))`）与 v2 counters（`dispatch_blocks_total` 等）；`RayPipelineEngine.cache_stats` 原本已 RPC 聚合，2026-12-28 补齐 `RayParallelEngine.cache_stats` 与 `DiTTransformerWorker.cache_stats`（均返回 per-rank `list[dict]` / 单 rank dict 含 `v2_contexts`），非 CFG 并行下跨 rank 累计计数不一致 warn-once（CFG 豁免、不比 per-request 列表）；Ray 无 `refresh_context` RPC，`enable_ray_parallelism` 不接 `BlockAdapter`（AssertionError）；多卡组合通过 launcher/serve 跑一臂；serve 禁止 fullgraph/cuda_graph/dynamic compile 等限制仍适用；serve HTTP 协议不暴露 per-request summaries（`SERVING.md` 已准确描述，未改） |
 | 异构 per-block shape 栈 | 不同 tensor shape 的重复 block 可能超过 Dynamo `recompile_limit`（默认 8；CLI 提升到 1024/8192）退回 eager；长尾模型排查时用 `TORCH_LOGS=recompiles`/stats 检查，必要时把 per-layer 查询下沉到 disabled helper |
-| 测试 CI / CPU 兼容 | 新增模型/组合单测优先用 tiny CPU + `backend="eager"`（只验 Dynamo trace），不依赖 GPU；GPU 真机验收放 `.tmp/` 产物与本文件证据；cache v2 专用 CPU 守门归 `.github/workflows/cache-v2-tests.yml`（新文件独立 step），模型 cache 守门归 `.github/workflows/model-cache-cpu-tests.yml`；`cpu-tests.yml` 与 `cache-stability-tests.yml` 不改 |
+| 测试 CI / CPU 兼容 | 新增模型/组合单测优先用 tiny CPU + `backend="eager"`（只验 Dynamo trace），不依赖 GPU；GPU 真机验收放 `.tmp/` 产物与本文件证据；cache v2 专用 CPU 守门归 `.github/workflows/cache-v2-tests.yml`（新文件独立 step，已含 `test_normalization_qwen21.py`），模型 cache 守门归 `.github/workflows/model-cache-cpu-tests.yml`；`cpu-tests.yml` 与 `cache-stability-tests.yml` 不改。GPU 真机快速回归可走 `/run-gpu-ci` 默认 14 格矩阵（含 `cache_v2`/`auto_v2` 防假绿断言，PR 上同步出 `GPU CI / matrix` Check Run），长尾量化/offload/CP 组合仍需按本矩阵按需补真机证据 |
 
 ## 8. 推荐推进顺序与最小交付
 
