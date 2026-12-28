@@ -222,8 +222,8 @@ done
 cache-dit is designed to work Context Parallelism, Tensor Parallelism. For examples:
 
 For single-node generation, select the cards with `ASCEND_RT_VISIBLE_DEVICES`. The number of
-visible NPUs must equal the product of `ulysses × ring × tp`. On Ascend, `--launcher auto` (the
-default) and `--launcher local` start one local process per visible NPU. Each worker inherits the
+visible NPUs must be at least the product of `ulysses × ring × tp`. On Ascend, `--launcher auto`
+(the default) and `--launcher local` start one local process per rank. Each worker inherits the
 same visibility and selects its logical NPU by rank.
 
 ```bash
