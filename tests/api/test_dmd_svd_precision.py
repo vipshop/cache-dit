@@ -209,6 +209,34 @@ def test_dmd_oscillatory_batch_at_fractional_horizons(width, monkeypatch):
   assert state._fallback_count == 0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("chunk_rows", [None, 512])
+def test_dmd_cuda_tall_skinny_qr_matches_cpu(chunk_rows, monkeypatch):
+  """The CUDA two-level QR reduction must match the CPU reduction on the same window."""
+  if chunk_rows is not None:
+    monkeypatch.setattr(dmd_module, "_DMD_CHUNK_ROWS", chunk_rows)
+  gen = torch.Generator().manual_seed(0)
+  width = 1027
+  basis = torch.linalg.qr(torch.randn(width, 4, generator=gen, dtype=torch.float64))[0][:, :3]
+  steps = torch.arange(8, dtype=torch.float64)
+  coeffs = torch.stack([0.95 ** steps, (0.4 * steps).cos(), (0.4 * steps).sin()])
+  frames = (basis @ coeffs).mT.float().reshape(len(steps), 1, width)
+
+  def forecast(device):
+    state = DMDState(history=6)
+    for t in range(6):
+      state.mark_step_begin()
+      state.update(frames[t].to(device))
+    state.mark_step_begin()
+    assert state._fit_failures == 0
+    assert state._fallback_count == 0
+    return state.approximate().cpu()
+
+  cuda_pred = forecast("cuda")
+  torch.testing.assert_close(cuda_pred, forecast("cpu"), rtol=1e-5, atol=1e-5)
+  torch.testing.assert_close(cuda_pred, frames[6], rtol=1e-4, atol=1e-4)
+
+
 def test_partial_reset_dmd_config_works_as_a_refresh_increment():
   """Re-filled fields merge into an existing DMD config, which is the supported entry point."""
   gc.collect()
