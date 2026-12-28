@@ -16,7 +16,6 @@ Return to [`../SKILL.md`](../SKILL.md) for the integration workflow; see [`./mod
 |---:|---|---|---|---|---|---|---|
 | V2-2 | **Ideogram 4.6 dev** | ★★☆☆☆ | diffusers post-v0.43.0 `7db8167be` (#15555, 2026-12-09) | t2i + reference-image edit; 12-step default, guidance 1.0 default (optional second pass) | `Ideogram46Pipeline` / `Ideogram46ModularPipeline` / `Ideogram46AutoBlocks`; `Ideogram46Transformer2DModel` (`layers`, 34 blocks, `_repeated_blocks = ["Ideogram46TransformerBlock"]`) | [ideogram-ai/Ideogram-4.6-dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) | ⬜ P1 |
 | V2-3 | **PAN 2** | ★★★☆☆ | diffusers v0.43.0 `a17ab726a` (#15202, 2026-11-10) | t2v / i2v world model (29B dual-stream); modular-only | `PAN2ModularPipeline` / `PAN2Blocks`; `PAN2Transformer3DModel` (`transformer_blocks` 44 blocks + `context_refiner` 4 blocks) | [IFM/PAN2](https://huggingface.co/IFM/PAN2) | ⬜ P2 |
-| V2-4 | **Kandinsky S2V 1.0** | ★★★★☆ | diffusers v0.43.0 `9904951ec` (#15164, 2026-11-03) | speech-to-video avatar; Lite 2B / Pro 21B + 16-step distilled variants; modular-only | `KandinskyS2VModularPipeline` / `KandinskyS2VDistilledModularPipeline` / `KandinskyS2VAutoBlocks` / `KandinskyS2VDistilledAutoBlocks`; `KandinskyS2VTransformer3DModel` (2 text + 2 audio + 32 visual blocks) | [Lite](https://huggingface.co/kandinskylab/Kandinsky-S2V-1.0-Lite-Diffusers), [Pro](https://huggingface.co/kandinskylab/Kandinsky-S2V-1.0-Pro-Diffusers), [Lite-distill](https://huggingface.co/kandinskylab/Kandinsky-S2V-1.0-Lite-distill-Diffusers), [Pro-distill](https://huggingface.co/kandinskylab/Kandinsky-S2V-1.0-Pro-distill-Diffusers) | ⬜ P2 (Cache-only first) |
 
 ### V2-2. Ideogram 4.6 dev
 
@@ -32,16 +31,6 @@ Return to [`../SKILL.md`](../SKILL.md) for the integration workflow; see [`./mod
 - CFG: `ClassifierFreeGuidance(guidance_scale=2.5)` runs cond/uncond twice per step (`has_separate_cfg=True`). `PAN2Transformer3DModel` inherits diffusers `CacheMixin` and the modular denoise step calls `transformer.cache_context(...)`; audit/guard coexistence before installing cache-dit hooks.
 - Parallelism: upstream already ships a `_cp_plan` (split `encoder_hidden_states`, split `rope` outputs, split `transformer_blocks.0` hidden states, gather at `proj_out`; use `ulysses_anything`/`ring_anything` since text/video token counts usually are not divisible). `_keep_in_fp32_modules = ["time_embedder", "scale_shift_table_context", "linear"]` — respect under quantization. 29B model needs offload/quantization planning; guardrail step needs the `pan2-guardrail` package.
 - Work: full adapter + modular CLI for t2v/i2v + CP/TP planners + cache/CFG tests; acceptance is video frame PSNR/SSIM + visual.
-
-### V2-4. Kandinsky S2V 1.0
-
-- Modular-only; no registered prefix matches `KandinskyS2V*` (does not collide with `Kandinsky5`/`Kandinsky6`) → `enable_cache` raises `ValueError ... is not officially supported`.
-- `KandinskyS2VTransformer3DModel` has three independent `ModuleList`s: `text_transformer_blocks` (2), `audio_transformer_blocks` (2), `visual_transformer_blocks` (32, main denoise stack). Cache scope should be `visual_transformer_blocks` only; text/audio run once per forward and are cheap. `_repeated_blocks` lists all three block classes, so quantization/compile discovery needs an explicit scope.
-- `KandinskyS2VTransformerDecoderBlock.forward` takes 9 inputs (`visual_embed, text_embed, audio_embed, time_embed, rope, time_embed_idx, num_visual_tokens, audio_index, audio_mask`): per-token `time_embed_idx` selects clean `t=0` modulation for memory/ref rows vs real `t` for noisy visual tokens; layers in `audio_inject_layers` add an audio cross-attention with frame-local block-diagonal `kv_index`/`kv_mask`. Not a plain Pattern_0/2/3 block — needs a dedicated adapter and careful CP design.
-- Chunking: 5 s chunks (125 frames @ 25 fps) with FramePack memory rolled from the previous chunk; validate cache step accounting/reset at chunk boundaries and whether clean memory/ref rows can be skipped safely.
-- CFG: base checkpoints run 50 steps with `ClassifierFreeGuidance(guidance_scale=3.0)` (cond/uncond two forwards; uncond also silences speech), distilled checkpoints run 16 steps with `PiflowScheduler` and no guider (single forward). Derive `has_separate_cfg` from the modular guider/workflow, not a constant.
-- Other components: TE is `Qwen2_5OmniThinkerForConditionalGeneration` (Qwen2.5-Omni-7B; needs a new TE-P planner — existing `qwen2_5.py` only covers `Qwen2_5_VL*`; also check the companion `CLIPTextModel`). VAE is `AutoencoderKLHunyuanVideo` (existing VAE-P planner can be reused). Inherits diffusers `CacheMixin` and uses `cache_context`; audit coexistence. No `_cp_plan` upstream yet. Pro + encoders do not fit 80 GB without offload.
-- Work: Cache-only adapter + CLI + CPU tests first; CP/TP/TE-P follow-ups. Acceptance is frame PSNR/SSIM + visual mouth/identity sync (audio is input, not generated).
 
 ## 2. Carried forward from v1 (still pending as of 2026-12-21)
 
@@ -100,6 +89,7 @@ Detailed notes/caveats stay in the historical v1 file at the referenced sections
 | HY-Nomas | owned `Nomas` adapter, vendored `models/pipelines/hy_nomas`, CLI `hy_nomas`, docs row | v1 R.6.2 #18 still shows ⬜ (stale) |
 | MOVA 360p | owned `MOVA` adapter, vendored `models/pipelines/mova`, CLI `mova_360p`, docs rows (T2VA/I2VA) | v1 R.6.2 #27 "MOVA 360p / 720p" is closed by the MOVA integration; no separate 720p checkpoint/registration is present (the official 720×1280 recipe runs through the same integration) |
 | MiniMax-H3-Image | `MiniMaxH3Image` adapter, CLI `minimax_h3_image*`, docs rows | done 2026-11-12; v1 R.5 entry |
+| Kandinsky S2V 1.0 | `KandinskyS2V` adapter (`model_adapters/kandinsky.py`), CP/TP planners (`distributed/transformers/kandinsky_s2v.py`), CLI `kandinsky_s2v_{lite,pro}[_distill]`, docs rows | PR #1594; chunk-boundary refresh, frame-aligned speech attention under CP, 4 checkpoints; TE-P / VAE-P not done |
 | P-Image-OSS (rename of P-H3-Image) | `PImageOSS` + legacy `PH3Image` adapters (`model_adapters/minimax_h3.py`), CLI `ph3_image*` uses canonical `PImageOSSModularPipeline` with old-alias fallback and default repo `PrunaAI/P-Image-OSS` (old repo kept via `ModelSpec.aliases`), VAE-P registered under `AutoencoderKLPImageOSS` + `AutoencoderKLPH3Image`, docs rows renamed | done 2026-12-21; same adapter/acceptance as the verified `PH3Image` pipeline (old class is an alias subclass) |
 
 ## 4. How to update this file
