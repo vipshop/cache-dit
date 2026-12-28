@@ -301,6 +301,9 @@ def _patch_anyflow_far_causal_backend(transformer):
   """
   if "FAR" not in transformer.__class__.__name__:
     return
+  if not torch.cuda.is_available():
+    raise ValueError("AnyFlow-FAR causal attention requires FlexAttention, which is CUDA-only; "
+                     "tensor parallelism for this model is disabled on MUSA and CPU.")
   from diffusers.models.transformers.transformer_anyflow_far import (
     AnyFlowCausalAttnProcessor, )
 

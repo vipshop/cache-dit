@@ -370,7 +370,7 @@ class NomasAttentionPlan:
       return
     if backend == "flex":
       if device.type != "cuda":
-        raise ValueError("FlexAttention requires CUDA; use sdpa for the CPU reference")
+        raise ValueError("FlexAttention requires CUDA; use sdpa on CPU and MUSA")
       self.mask = _block_mask_builder()(mask_mod, 1, None, n, key_valid.numel(), device=str(device))
     else:
       # Bounded debug/reference backend, never silently allocate an enormous mask.

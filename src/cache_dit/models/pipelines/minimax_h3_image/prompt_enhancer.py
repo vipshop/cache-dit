@@ -31,6 +31,7 @@ from typing import Optional, Sequence, Tuple
 import torch
 
 from ....logger import init_logger
+from ....platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -183,8 +184,8 @@ def expand_prompt(
   finally:
     del pipe
     gc.collect()
-    if torch.cuda.is_available():
-      torch.cuda.empty_cache()
+    if current_platform.is_cuda_alike():
+      current_platform.empty_cache()
 
   if not caption:
     raise ValueError(
