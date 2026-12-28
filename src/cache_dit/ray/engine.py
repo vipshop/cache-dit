@@ -29,6 +29,58 @@ from .worker import RayPipelineWorker
 logger = init_logger(__name__)
 
 
+def _cache_rank_mismatch_summary(stats_list: list[dict[str, Any]],
+                                 parallelism_config: Any) -> str | None:
+  """Describe cross-rank cumulative cache counter divergence when it is unexpected.
+
+  CFG parallel (`cfg_size == 2`, `ParallelismConfig.cfg_enabled()`) gives ranks different
+  branches, so diverging counters are expected there and skipped. Per-request `cached_steps`
+  lists are not compared because `cache_stats()` can be called at arbitrary points mid-request.
+
+  :param stats_list: Per-rank mappings returned by `cache_stats()`.
+  :param parallelism_config: Parallelism configuration of the engine, or `None`.
+  :returns: A diagnostic message when non-CFG ranks disagree on cumulative counts, else `None`.
+  """
+  if parallelism_config is not None:
+    cfg_enabled = getattr(parallelism_config, "cfg_enabled", None)
+    if callable(cfg_enabled):
+      if cfg_enabled():
+        return None
+    elif getattr(parallelism_config, "cfg_size", None) == 2:
+      return None
+  non_empty = [(idx, s) for idx, s in enumerate(stats_list) if s]
+  if len(non_empty) < 2:
+    return None
+
+  def _signature(s: dict[str, Any]) -> tuple:
+    v2_totals = tuple(
+      sorted((c.get("blocks_name"), c.get("cached_steps_total")) for c in s.get("v2_contexts", ())))
+    return s.get("accumulated_cached_steps"), v2_totals
+
+  baseline_idx, baseline = non_empty[0]
+  diffs = [(idx, s) for idx, s in non_empty[1:] if _signature(s) != _signature(baseline)]
+  if not diffs:
+    return None
+  shown = [(baseline_idx, _signature(baseline))] + [(i, _signature(s)) for i, s in diffs]
+  return (f"Ray cache counters diverge across non-CFG-parallel ranks: (rank, "
+          f"(accumulated_cached_steps, v2 cached_steps_total by blocks_name)) = {shown}")
+
+
+def _warn_rank_mismatch_once(engine: Any, stats_list: list[dict[str, Any]]) -> None:
+  """Log a cross-rank cache counter mismatch at most once per engine instance.
+
+  :param engine: Engine instance holding `parallelism_config`.
+  :param stats_list: Per-rank `cache_stats()` results.
+  :returns: None.
+  """
+  if getattr(engine, "_cache_rank_mismatch_warned", False):
+    return
+  message = _cache_rank_mismatch_summary(stats_list, getattr(engine, "parallelism_config", None))
+  if message is not None:
+    engine._cache_rank_mismatch_warned = True
+    logger.warning(message)
+
+
 def _qualified_class_name(cls: type) -> str:
   """Encode a class as ``module:qualname`` to avoid pickle serialization of class objects.
 
@@ -463,6 +515,18 @@ class RayParallelEngine:
       rank0_output = device_tensor_tree(rank0_output, output_device)
     return rank0_output
 
+  def cache_stats(self, logging: bool = False) -> list[dict[str, Any]]:
+    """Collect cache counters from every bare-transformer actor.
+
+    :param logging: Whether each actor should log its cache summary (defaults to False).
+    :returns: One serializable counter mapping per rank.
+    """
+    if not self._actors:
+      return []
+    stats = ray.get([actor.cache_stats.remote(logging) for actor in self._actors])
+    _warn_rank_mismatch_once(self, stats)
+    return stats
+
   def shutdown(self) -> None:
     """Shutdown worker actors and optionally the Ray runtime initialized by this engine."""
 
@@ -769,7 +833,9 @@ class RayPipelineEngine:
 
     if not self._actors:
       return []
-    return ray.get([actor.cache_stats.remote(logging) for actor in self._actors])
+    stats = ray.get([actor.cache_stats.remote(logging) for actor in self._actors])
+    _warn_rank_mismatch_once(self, stats)
+    return stats
 
   def _kill_workers(self) -> None:
     for actor in self._actors:

@@ -6,6 +6,7 @@ downstream `CachedAdapter` subclasses and repeated enable/disable cycles from cr
 silently leaving the cache disabled.
 """
 import functools
+import inspect
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest import mock
@@ -24,7 +25,17 @@ from cache_dit import (
   ResidualMotionCalibratorConfig,
 )
 from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+from cache_dit.caching.cache_blocks.pattern_utils import apply_stats
+from cache_dit.caching.cache_contexts.calibrators import (
+  BRACECalibratorConfig,
+  BeziCastCalibratorConfig,
+  FoCaCalibratorConfig,
+  HiCacheCalibratorConfig,
+  SVDCalibratorConfig,
+  TaylorSeerCalibratorConfig,
+)
 from cache_dit.caching.cache_contexts.context_manager import ContextManager
+from cache_dit.caching.v2.contracts import V2Contract
 from utils import (
   RandPipeline,
   RandPipelineOutput,
@@ -1550,3 +1561,834 @@ def test_disable_cache_preserves_tp_overlap_sessions_until_explicit_release():
   assert "_cache_dit_tp_overlap_sessions" not in pipe.transformer.__dict__
   release_tp_overlap(pipe)
   assert closed == [1]
+
+
+class _PassBoundaryBlock(torch.nn.Module):
+
+  def __init__(self, owner, index):
+    super().__init__()
+    self.owner = owner
+    self.index = index
+
+  def forward(self, hidden_states):
+    owner = self.owner
+    if owner.fail_block == self.index:
+      owner.fail_block = -1
+      raise RuntimeError(f"injected failure at block {self.index}")
+    if self.index == 0:
+      return hidden_states + owner.fn_offset
+    if self.index < owner.num_blocks - 1:
+      return hidden_states + owner.mn_delta
+    return hidden_states + 0.5
+
+
+class _PassBoundaryTransformer(torch.nn.Module):
+
+  def __init__(self, num_blocks=8):
+    super().__init__()
+    self.num_blocks = num_blocks
+    self.fn_offset = 0.0
+    self.mn_delta = 10.0
+    self.fail_block = -1
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_PassBoundaryBlock(self, index) for index in range(num_blocks)])
+
+  def forward(self, hidden_states, **kwargs):
+    hidden = hidden_states
+    for block in self.transformer_blocks:
+      hidden = block(hidden_states=hidden)
+    return hidden
+
+
+def _pass_boundary_make(mode="v2",
+                        rdt=1e9,
+                        warmup=0,
+                        num_steps=None,
+                        calibrator=None,
+                        extra=None,
+                        contract=None):
+  t = _PassBoundaryTransformer(num_blocks=8)
+  adapter = BlockAdapter(
+    transformer=t,
+    blocks=t.transformer_blocks,
+    blocks_name="transformer_blocks",
+    forward_pattern=ForwardPattern.Pattern_3,
+    v2_contract=contract,
+  )
+  cfg_kwargs = dict(
+    mode=mode,
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=1,
+    max_warmup_steps=warmup,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=rdt,
+    enable_separate_cfg=False,
+    num_inference_steps=num_steps,
+  )
+  cfg_kwargs.update(extra or {})
+  cfg = DBCacheConfig(**cfg_kwargs)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=cfg, calibrator_config=calibrator)
+  except BaseException:
+    cache_dit.disable_cache(adapter)
+    raise
+  return t, adapter
+
+
+def _pass_boundary_run(t, x, fn_off, mn_d):
+  t.fn_offset = fn_off
+  t.mn_delta = mn_d
+  with torch.no_grad():
+    return t(hidden_states=x.clone()).clone()
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+def test_persistent_num_steps_refreshes_before_request_boundary(mode):
+  t, adapter = _pass_boundary_make(mode=mode, rdt=1e9, warmup=1, num_steps=4)
+  try:
+    manager = t._context_manager
+    name = t._context_names[0]
+    x = torch.ones(1, 4)
+    ids, ordinal = {}, {}
+    for req in range(3):
+      for _ in range(4):
+        with torch.no_grad():
+          t(hidden_states=(x * (1.0 + req)).clone())
+        ctx = manager.get_context(name)
+        ordinal.setdefault(id(ctx), len(ordinal) + 1)
+        ids.setdefault(ordinal[id(ctx)], []).append(ctx.get_current_step())
+    flat_ids = [k for k, vals in ids.items() for _ in vals]
+    assert flat_ids == [1] * 4 + [2] * 4 + [3] * 4
+    for vals in ids.values():
+      assert vals == [0, 1, 2, 3]
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+@pytest.mark.parametrize("cfg_first", [False, True])
+def test_persistent_separate_cfg_refreshes_only_between_pairs(mode, cfg_first):
+  t, adapter = _pass_boundary_make(
+    mode=mode,
+    rdt=1e9,
+    warmup=0,
+    num_steps=2,
+    extra={
+      "enable_separate_cfg": True,
+      "cfg_compute_first": cfg_first,
+      "cfg_diff_compute_separate": False,
+    },
+  )
+  try:
+    manager = t._context_manager
+    name = t._context_names[0]
+    x = torch.ones(1, 4)
+    pair_states = []
+    seen = {}
+    for pair in range(3):
+      before_a = manager.get_context(name)
+      _pass_boundary_run(t, x, 0.0 + pair, 10.0 + pair)
+      after_a = manager.get_context(name)
+      _pass_boundary_run(t, x, 100.0 + pair, 1000.0 + pair)
+      after_b = manager.get_context(name)
+      for c in (after_a, after_b):
+        seen.setdefault(id(c), len(seen) + 1)
+      pair_states.append(
+        (before_a is after_a, after_a is after_b, seen[id(after_a)], seen[id(after_b)],
+         after_b.transformer_executed_steps, after_b.executed_steps))
+    assert pair_states == [
+      (True, True, 1, 1, 2, 1),
+      (True, True, 1, 1, 4, 2),
+      (False, True, 2, 2, 2, 1),
+    ]
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+@pytest.mark.parametrize(
+  "extra",
+  [
+    {
+      "num_inference_steps": 2
+    },
+    {
+      "force_refresh_step_hint": 1,
+      "force_refresh_step_policy": "repeat"
+    },
+    {
+      "force_refresh_step_hint": 2,
+      "force_refresh_step_policy": "once"
+    },
+  ],
+)
+def test_double_set_context_per_pass_refreshes_at_most_once(mode, extra, monkeypatch):
+  t, adapter = _pass_boundary_make(mode=mode, rdt=1e9, warmup=0, num_steps=None, extra=extra)
+  try:
+    manager = t._context_manager
+    resets = []
+    orig_reset = manager.reset_context
+
+    def spy_reset(*args, **kwargs):
+      resets.append(1)
+      return orig_reset(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "reset_context", spy_reset)
+    x = torch.ones(1, 4)
+    saw_refresh = False
+    for p in range(5):
+      before = len(resets)
+      _pass_boundary_run(t, x, float(p), 10.0)
+      delta = len(resets) - before
+      assert delta <= 1, f"{mode} pass {p} refreshed {delta} times"
+      saw_refresh = saw_refresh or delta == 1
+    assert saw_refresh
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+@pytest.mark.parametrize("cfg_first", [False, True])
+@pytest.mark.parametrize("policy", ["once", "repeat"])
+def test_separate_cfg_force_refresh_hint_preserves_pair_parity(mode, cfg_first, policy):
+  common = {
+    "enable_separate_cfg": True,
+    "cfg_compute_first": cfg_first,
+    "cfg_diff_compute_separate": False,
+  }
+
+  def collect(hint):
+    extra = dict(common)
+    if hint is not None:
+      extra["force_refresh_step_hint"] = hint
+      extra["force_refresh_step_policy"] = policy
+    t, adapter = _pass_boundary_make(mode=mode, rdt=1e9, warmup=0, num_steps=None, extra=extra)
+    labels, refresh_pre_tes = [], []
+    try:
+      manager = t._context_manager
+      name = t._context_names[0]
+      handle = t.transformer_blocks[-1].register_forward_hook(
+        lambda *args: labels.append(manager.get_context(name).is_separate_cfg_step()))
+      orig_bound = manager.reset_context
+
+      def spy_reset(*args, **kwargs):
+        refresh_pre_tes.append(manager.get_context(name).transformer_executed_steps)
+        return orig_bound(*args, **kwargs)
+
+      manager.reset_context = spy_reset
+      try:
+        x = torch.ones(1, 4)
+        for p in range(10):
+          _pass_boundary_run(t, x, 0.1 * p, 1.0)
+      finally:
+        manager.reset_context = orig_bound
+        handle.remove()
+      return labels, refresh_pre_tes
+    finally:
+      cache_dit.disable_cache(adapter)
+
+  ref_labels, _ = collect(None)
+  labels, refresh_pre_tes = collect(3)
+  assert labels == ref_labels
+  assert refresh_pre_tes == ([4] if policy == "once" else [4, 4])
+  assert all(t % 2 == 0 for t in refresh_pre_tes)
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+def test_persistent_cross_request_first_pass_is_cold_and_mc0_bitwise(mode):
+  t, adapter = _pass_boundary_make(mode=mode, rdt=1e9, warmup=0, num_steps=4)
+  stock = _PassBoundaryTransformer(num_blocks=8)
+  x = torch.ones(1, 4)
+  try:
+    for s in range(4):
+      _pass_boundary_run(t, x, 0.5 * s, 50.0)
+    got = _pass_boundary_run(t, x, 100.0, 500.0)
+    expected = _pass_boundary_run(stock, x, 100.0, 500.0)
+    assert torch.equal(got, expected)
+    ctx = t._context_manager.get_context(t._context_names[0])
+    assert ctx.get_cached_steps() == []
+    for s in range(3):
+      _pass_boundary_run(t, x, 100.0 + 0.1 * s, 500.0)
+    assert len(ctx.get_cached_steps()) > 0
+  finally:
+    cache_dit.disable_cache(adapter)
+
+  t0, ad0 = _pass_boundary_make(mode=mode,
+                                rdt=1e9,
+                                warmup=0,
+                                num_steps=4,
+                                extra={"max_cached_steps": 0})
+  stock0 = _PassBoundaryTransformer(num_blocks=8)
+  try:
+    for s in range(10):
+      fn_off, mn_d = 0.3 * s, (50.0 if s < 4 else 900.0 + s)
+      assert torch.equal(_pass_boundary_run(t0, x, fn_off, mn_d),
+                         _pass_boundary_run(stock0, x, fn_off, mn_d))
+  finally:
+    cache_dit.disable_cache(ad0)
+
+
+def _context_state_signature(ctx):
+  cal_states = []
+  for cal in ctx.get_calibrators() + ctx.get_cfg_calibrators():
+    if cal is not None and hasattr(cal, "states"):
+      cal_states.append({name: tuple(sorted(vars(st).keys())) for name, st in cal.states.items()})
+  return {
+    "es": ctx.executed_steps,
+    "tes": ctx.transformer_executed_steps,
+    "aes": ctx.accumulated_executed_steps,
+    "ates": ctx.accumulated_transformer_executed_steps,
+    "acs": ctx.accumulated_cached_steps,
+    "cac_s": ctx.cfg_accumulated_cached_steps,
+    "ard": ctx.accumulated_residual_diff,
+    "card": ctx.cfg_accumulated_residual_diff,
+    "ccs": ctx.continuous_cached_steps,
+    "cccs": ctx.cfg_continuous_cached_steps,
+    "cached": list(ctx.cached_steps),
+    "cfg_cached": list(ctx.cfg_cached_steps),
+    "rd": dict(ctx.residual_diffs),
+    "crd": dict(ctx.cfg_residual_diffs),
+    "bn": (ctx._bn_value_stored, ctx._bn_value_stored_cfg),
+    "bufs": {
+      k: v.clone()
+      for k, v in ctx.buffers.items() if torch.is_tensor(v)
+    },
+    "buf_keys": set(ctx.buffers.keys()),
+    "cal_keys": cal_states,
+  }
+
+
+def _assert_same_context_state(a, b):
+  for key in a:
+    if key != "bufs":
+      assert a[key] == b[key], f"context state field {key} differs: {a[key]} vs {b[key]}"
+  assert set(a["bufs"]) == set(b["bufs"])
+  for key in a["bufs"]:
+    assert torch.equal(a["bufs"][key], b["bufs"][key])
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+@pytest.mark.parametrize("site", ["mn_compute", "tail_after_hit"])
+def test_pass_exception_rolls_back_context_like_call_never_ran(mode, site):
+  t_f, ad_f = _pass_boundary_make(mode=mode, rdt=0.2 if site == "mn_compute" else 1e9, warmup=0)
+  t_c, ad_c = _pass_boundary_make(mode=mode, rdt=0.2 if site == "mn_compute" else 1e9, warmup=0)
+  x = torch.ones(1, 4)
+  try:
+    if site == "mn_compute":
+      _pass_boundary_run(t_f, x, 0.0, 10.0)
+      _pass_boundary_run(t_c, x, 0.0, 10.0)
+      seq = [(1.0, -50.0), (1.05, -50.0), (1.02, -50.0), (50.0, 300.0)]
+      fault_index, fault_block = 0, 4
+    else:
+      _pass_boundary_run(t_f, x, 0.0, 10.0)
+      _pass_boundary_run(t_c, x, 0.0, 10.0)
+      seq = [(0.0, 10.0), (0.0, 10.0), (0.0, 10.0), (0.0, 10.0)]
+      fault_index, fault_block = 0, 7
+
+    pre_state = _context_state_signature(t_f._context_manager.get_context(t_f._context_names[0]))
+    t_f.fail_block = fault_block
+    with pytest.raises(RuntimeError, match="injected failure"):
+      _pass_boundary_run(t_f, x, *seq[fault_index])
+    post_state = _context_state_signature(t_f._context_manager.get_context(t_f._context_names[0]))
+    _assert_same_context_state(pre_state, post_state)
+
+    for item in seq[fault_index:]:
+      got = _pass_boundary_run(t_f, x, *item)
+      ref = _pass_boundary_run(t_c, x, *item)
+      assert torch.equal(got, ref)
+    ctx = t_f._context_manager.get_context(t_f._context_names[0])
+    assert len(ctx.get_cached_steps()) > 0
+  finally:
+    cache_dit.disable_cache(ad_f)
+    cache_dit.disable_cache(ad_c)
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+def test_pass_exception_on_hit_does_not_leave_fake_hit_in_context(mode):
+  t, adapter = _pass_boundary_make(mode=mode, rdt=1e9, warmup=0)
+  x = torch.ones(1, 4)
+  try:
+    _pass_boundary_run(t, x, 0.0, 10.0)
+    name = t._context_names[0]
+    ctx = t._context_manager.get_context(name)
+    before = list(ctx.get_cached_steps())
+    acc_before = ctx.accumulated_cached_steps
+    t.fail_block = 7
+    with pytest.raises(RuntimeError, match="injected failure"):
+      _pass_boundary_run(t, x, 0.0, 10.0)
+    assert ctx.get_cached_steps() == before
+    assert ctx.accumulated_cached_steps == acc_before
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+class _TxCalibBlock(torch.nn.Module):
+
+  def __init__(self, index):
+    super().__init__()
+    self.scale = 0.85 + index * 0.03
+    self.index = index
+    self.fail = False
+
+  def forward(self, hidden_states):
+    if self.fail:
+      raise RuntimeError("injected calibrator rollback failure")
+    return hidden_states * self.scale + 0.01 * (self.index + 1)
+
+
+class _TxCalibTransformer(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_TxCalibBlock(i) for i in range(8)])
+
+  def forward(self, hidden_states):
+    hidden = hidden_states
+    for block in self.transformer_blocks:
+      hidden = block(hidden_states=hidden)
+    return hidden
+
+
+_ROLLBACK_CALIBRATOR_CONFIGS = {
+  "taylorseer": TaylorSeerCalibratorConfig,
+  "hicache": HiCacheCalibratorConfig,
+  "brace": BRACECalibratorConfig,
+  "bezicast": BeziCastCalibratorConfig,
+  "dmd": DMDCalibratorConfig,
+  "foca": FoCaCalibratorConfig,
+  "svd": SVDCalibratorConfig,
+  "residual_motion": ResidualMotionCalibratorConfig,
+}
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+@pytest.mark.parametrize("calib_name", list(_ROLLBACK_CALIBRATOR_CONFIGS))
+def test_calibrator_internal_state_rolls_back_on_pass_exception(mode, calib_name):
+  sigmas = torch.linspace(1.0, 0.0, 64)
+
+  def make():
+    t = _TxCalibTransformer()
+    adapter = BlockAdapter(
+      transformer=t,
+      blocks=t.transformer_blocks,
+      blocks_name="transformer_blocks",
+      forward_pattern=ForwardPattern.Pattern_3,
+    )
+    cfg = DBCacheConfig(
+      mode=mode,
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=1,
+      max_warmup_steps=1,
+      max_cached_steps=-1,
+      max_continuous_cached_steps=-1,
+      residual_diff_threshold=1e9,
+      num_inference_steps=50 if calib_name == "residual_motion" else None,
+    )
+    kwargs = {
+      "calibrator_config": _ROLLBACK_CALIBRATOR_CONFIGS[calib_name](enable_calibrator=True),
+    }
+    if calib_name == "residual_motion":
+      kwargs["residual_motion_scheduler"] = SimpleNamespace(sigmas=sigmas.clone())
+    cache_dit.enable_cache(adapter, cache_config=cfg, **kwargs)
+    return t, adapter
+
+  ad_f = ad_c = None
+  seq = [1.0, 1.3, 1.6, 1.9, 2.2, 2.5, 2.8, 3.1, 3.4, 3.7]
+  try:
+    t_f, ad_f = make()
+    t_c, ad_c = make()
+    for s in seq[:4]:
+      with torch.no_grad():
+        torch.testing.assert_close(t_f(torch.full((1, 6), s)),
+                                   t_c(torch.full((1, 6), s)),
+                                   rtol=0,
+                                   atol=1e-5)
+    t_f.transformer_blocks[7].fail = True
+    with pytest.raises(RuntimeError, match="injected calibrator rollback failure"):
+      with torch.no_grad():
+        t_f(torch.full((1, 6), seq[4]))
+    t_f.transformer_blocks[7].fail = False
+
+    ctx_f = t_f._context_manager.get_context(t_f._context_names[0])
+    ctx_c = t_c._context_manager.get_context(t_c._context_names[0])
+    assert ctx_f.executed_steps == ctx_c.executed_steps
+    assert ctx_f.get_cached_steps() == ctx_c.get_cached_steps()
+    assert ctx_f.get_residual_diffs() == ctx_c.get_residual_diffs()
+
+    for s in seq[4:]:
+      with torch.no_grad():
+        o1 = t_f(torch.full((1, 6), s))
+        o2 = t_c(torch.full((1, 6), s))
+      torch.testing.assert_close(o1, o2, rtol=0, atol=1e-5)
+  finally:
+    if ad_f is not None:
+      cache_dit.disable_cache(ad_f)
+    if ad_c is not None:
+      cache_dit.disable_cache(ad_c)
+
+
+def test_v2_finish_error_lazily_rolls_back_on_next_begin():
+  t_f, ad_f = _pass_boundary_make(mode="v2", rdt=0.0, warmup=0)
+  t_c, ad_c = _pass_boundary_make(mode="v2", rdt=0.0, warmup=0)
+  x = torch.ones(1, 4)
+  try:
+    _pass_boundary_run(t_f, x, 0.0, 10.0)
+    _pass_boundary_run(t_c, x, 0.0, 10.0)
+    coord = t_f._cache_dit_v2_installer.coordinators[0]
+    orig_store_bn = coord._store_bn
+    fired = []
+
+    def bad_store_bn(*args, **kwargs):
+      if not fired:
+        fired.append(True)
+        raise RuntimeError("injected finish failure")
+      return orig_store_bn(*args, **kwargs)
+
+    coord._store_bn = bad_store_bn
+    try:
+      with pytest.raises(RuntimeError, match="injected finish failure"):
+        _pass_boundary_run(t_f, x, 2.0, -20.0)
+    finally:
+      coord._store_bn = orig_store_bn
+    assert fired == [True]
+
+    for fn_off, mn_d in [(2.0, -20.0), (2.5, -30.0), (3.0, -40.0)]:
+      assert torch.equal(_pass_boundary_run(t_f, x, fn_off, mn_d),
+                         _pass_boundary_run(t_c, x, fn_off, mn_d))
+  finally:
+    cache_dit.disable_cache(ad_f)
+    cache_dit.disable_cache(ad_c)
+
+
+def test_cached_blocks_forward_signatures_preserved():
+  from cache_dit.caching.cache_blocks.pattern_3_4_5 import CachedBlocks_Pattern_3_4_5
+  from cache_dit.caching.cache_blocks.pattern_base import CachedBlocks_Pattern_Base
+
+  assert list(inspect.signature(CachedBlocks_Pattern_Base.forward).parameters) == [
+    "self", "hidden_states", "encoder_hidden_states", "args", "kwargs"
+  ]
+  assert list(inspect.signature(
+    CachedBlocks_Pattern_3_4_5.forward).parameters) == ["self", "hidden_states", "args", "kwargs"]
+
+
+def test_apply_stats_neither_refreshes_nor_leaks_current_context():
+  t, adapter = _pass_boundary_make(mode="v2", rdt=1e9, warmup=0, num_steps=2)
+  x = torch.ones(1, 4)
+  try:
+    _pass_boundary_run(t, x, 0.0, 10.0)
+    _pass_boundary_run(t, x, 0.0, 10.0)
+    manager = t._context_manager
+    name = t._context_names[0]
+    ctx1 = manager.get_context(name)
+    assert ctx1.executed_steps == 2
+    apply_stats(t, cache_context=name, context_manager=manager)
+    assert manager.get_context() is ctx1
+    assert manager.get_context(name) is ctx1
+    assert t._cached_steps == [1]
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+def test_pass_exception_rollback_with_regional_eager_compile(mode):
+  t_f, ad_f = _pass_boundary_make(mode=mode, rdt=1e9, warmup=0)
+  t_c, ad_c = _pass_boundary_make(mode=mode, rdt=1e9, warmup=0)
+  x = torch.ones(1, 4)
+  try:
+    t_f.forward = torch.compile(t_f.forward, backend="eager", fullgraph=False)
+    t_c.forward = torch.compile(t_c.forward, backend="eager", fullgraph=False)
+    for item in [(0.0, 10.0), (0.0, 10.0)]:
+      assert torch.equal(_pass_boundary_run(t_f, x, *item), _pass_boundary_run(t_c, x, *item))
+    assert t_f._context_manager.get_context(t_f._context_names[0]).get_cached_steps()
+
+    t_f.fail_block = 7
+    with pytest.raises(RuntimeError, match="injected failure"):
+      _pass_boundary_run(t_f, x, 0.0, 10.0)
+    for item in [(0.0, 10.0), (0.0, 10.0), (5.0, 50.0)]:
+      assert torch.equal(_pass_boundary_run(t_f, x, *item), _pass_boundary_run(t_c, x, *item))
+  finally:
+    cache_dit.disable_cache(ad_f)
+    cache_dit.disable_cache(ad_c)
+
+
+def test_v2_auxiliary_pass_does_not_advance_step_or_boundary_phase():
+  t_aux, ad_aux = _pass_boundary_make(
+    mode="v2",
+    rdt=1e9,
+    warmup=1,
+    num_steps=4,
+    contract=V2Contract(auxiliary_inputs=frozenset({"aux_flag"})),
+  )
+  t_ref, ad_ref = _pass_boundary_make(mode="v2", rdt=1e9, warmup=1, num_steps=4)
+  stock = _PassBoundaryTransformer(num_blocks=8)
+  x = torch.ones(1, 4)
+  try:
+    name = t_aux._context_names[0]
+    ref_name = t_ref._context_names[0]
+    trace = []
+    for p in range(5):
+      t_aux.fn_offset = t_ref.fn_offset = stock.fn_offset = 0.1 * p
+      t_aux.mn_delta = t_ref.mn_delta = stock.mn_delta = 10.0
+      if p == 2:
+        es_before = t_aux._context_manager.get_context(name).executed_steps
+        with torch.no_grad():
+          aux_out = t_aux(hidden_states=x.clone(), aux_flag=True)
+          stock_out = stock(hidden_states=x.clone())
+        assert torch.equal(aux_out, stock_out)
+        assert t_aux._context_manager.get_context(name).executed_steps == es_before
+      with torch.no_grad():
+        out_aux = t_aux(hidden_states=x.clone())
+        out_ref = t_ref(hidden_states=x.clone())
+      assert torch.equal(out_aux, out_ref)
+      ctx = t_aux._context_manager.get_context(name)
+      ref_ctx = t_ref._context_manager.get_context(ref_name)
+      trace.append(
+        (ctx.executed_steps, list(ctx.get_cached_steps()), list(ref_ctx.get_cached_steps())))
+    assert [item[0] for item in trace] == [1, 2, 3, 4, 1]
+    assert [item[1] for item in trace] == [item[2] for item in trace]
+  finally:
+    cache_dit.disable_cache(ad_aux)
+    cache_dit.disable_cache(ad_ref)
+
+
+def test_calibrator_only_params_modifier_is_merged_on_enable():
+  for mode in ("v1", "v2"):
+    t = _PassBoundaryTransformer(num_blocks=8)
+    adapter = BlockAdapter(
+      transformer=t,
+      blocks=t.transformer_blocks,
+      blocks_name="transformer_blocks",
+      forward_pattern=ForwardPattern.Pattern_3,
+    )
+    ts_cfg = TaylorSeerCalibratorConfig(enable_calibrator=True, taylorseer_order=2)
+    try:
+      cache_dit.enable_cache(
+        adapter,
+        cache_config=DBCacheConfig(mode=mode, Fn_compute_blocks=1, Bn_compute_blocks=1),
+        params_modifiers=[ParamsModifier(calibrator_config=ts_cfg)],
+      )
+      ctx = t._context_manager.get_context(t._context_names[0])
+      assert ctx.calibrator_config is not None and ctx.calibrator_config.taylorseer_order == 2
+      assert ctx.get_calibrators()[0] is not None
+    finally:
+      cache_dit.disable_cache(adapter)
+
+
+class _PassBoundaryDualModuleListTransformer(_PassBoundaryTransformer):
+
+  def __init__(self):
+    super().__init__(num_blocks=10)
+    self.single_transformer_blocks = torch.nn.ModuleList(
+      [_PassBoundaryBlock(self, 100 + index) for index in range(6)])
+
+  def forward(self, hidden_states, **kwargs):
+    hidden = hidden_states
+    for block in self.transformer_blocks:
+      hidden = block(hidden_states=hidden)
+    for block in self.single_transformer_blocks:
+      hidden = block(hidden_states=hidden)
+    return hidden
+
+
+def test_v2_prevalidation_per_stack_params_modifier_rejects_before_wiring():
+  t = _PassBoundaryDualModuleListTransformer()
+  x = torch.linspace(-1.0, 1.0, 24, dtype=torch.float32).reshape(1, 6, 4)
+  with torch.no_grad():
+    expected = t(hidden_states=x)
+  adapter = BlockAdapter(
+    transformer=t,
+    blocks=[t.transformer_blocks, t.single_transformer_blocks],
+    blocks_name=["transformer_blocks", "single_transformer_blocks"],
+    forward_pattern=[ForwardPattern.Pattern_3, ForwardPattern.Pattern_3],
+  )
+  # Stack 0 has N=10 (Fn=6, Bn=1 valid); stack 1 has N=6 (same Fn=6 invalid via modifier).
+  # `params_modifiers` override Fn per context, so selection-time budget pre-filtering is skipped
+  # and only post-merge per-stack validation before v2 installation can catch this.
+  modifier = ParamsModifier(
+    cache_config=DBCacheConfig().reset(Fn_compute_blocks=6, Bn_compute_blocks=1))
+  with pytest.raises(ValueError, match="at least one block can be skipped"):
+    cache_dit.enable_cache(
+      adapter,
+      cache_config=DBCacheConfig(mode="v2", Fn_compute_blocks=1, Bn_compute_blocks=1),
+      params_modifiers=[modifier, modifier],
+    )
+  try:
+    assert not hasattr(t, "_cache_dit_v2_installer")
+    assert not getattr(t, "_is_cached", False)
+    with torch.no_grad():
+      actual = t(hidden_states=x)
+    assert torch.equal(actual, expected)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_prevalidation_across_transformers_leaves_first_unwired():
+  t_first = _PassBoundaryTransformer(num_blocks=8)
+  t_second = _PassBoundaryTransformer(num_blocks=6)
+  adapter = BlockAdapter(
+    transformer=[t_first, t_second],
+    blocks=[t_first.transformer_blocks, t_second.transformer_blocks],
+    forward_pattern=[ForwardPattern.Pattern_3, ForwardPattern.Pattern_3],
+  )
+  # Fn=6, Bn=1 is valid for the 8-block first transformer and invalid for the 6-block second.
+  with pytest.raises(ValueError, match="at least one block can be skipped"):
+    cache_dit.enable_cache(
+      adapter,
+      cache_config=DBCacheConfig(mode="v2", Fn_compute_blocks=6, Bn_compute_blocks=1),
+    )
+  try:
+    for t in (t_first, t_second):
+      assert not hasattr(t, "_cache_dit_v2_installer")
+      assert not getattr(t, "_is_cached", False)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+@pytest.mark.parametrize("cfg_first", [False, True])
+def test_separate_cfg_chunk_hook_hint_fires_on_next_pair_boundary(mode, cfg_first):
+  # Mirrors KandinskyS2V / CausVid chunk hooks: `hint = cts + 1` (transformer-call units),
+  # `policy="once"`, with `num_inference_steps=None` (B1 pre-pass refresh does not mask hint).
+  import copy
+
+  t, adapter = _pass_boundary_make(
+    mode=mode,
+    rdt=1e9,
+    warmup=1,
+    num_steps=None,
+    extra={
+      "enable_separate_cfg": True,
+      "cfg_compute_first": cfg_first,
+      "cfg_diff_compute_separate": False,
+    },
+  )
+  x = torch.ones(1, 4)
+  try:
+    mgr = t._context_manager
+    name = t._context_names[0]
+
+    def run_chunk():
+      trace, ctx_ids = [], []
+      for _ in range(6):
+        with torch.no_grad():
+          t(hidden_states=x.clone())
+        ctx = mgr.get_context(name)
+        trace.append((ctx.executed_steps, len(ctx.get_cached_steps())))
+        ctx_ids.append(id(ctx))
+      return trace, ctx_ids
+
+    chunk0_trace, chunk0_ids = run_chunk()
+    ctx = mgr.get_context(name)
+    ctx.cache_config = copy.deepcopy(ctx.cache_config)
+    ctx.cache_config.force_refresh_step_hint = ctx.get_current_transformer_step() + 1
+    ctx.cache_config.force_refresh_step_policy = "once"
+
+    chunk1_trace, chunk1_ids = run_chunk()
+    assert len(set(chunk0_ids)) == 1 and len(set(chunk1_ids)) == 1
+    assert chunk1_ids[0] != chunk0_ids[0], "chunk hint failed to refresh context on next pass"
+    assert chunk1_trace == chunk0_trace
+    assert mgr.get_context(name).cache_config.force_refresh_step_hint is None
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_set_context_stale_instance_rebinds_registered_context():
+  t, adapter = _pass_boundary_make(mode="v2", rdt=1e9, warmup=0, num_steps=2)
+  x = torch.ones(1, 4)
+  try:
+    mgr = t._context_manager
+    name = t._context_names[0]
+    stale_ctx = mgr.get_context(name)
+    for _ in range(3):
+      with torch.no_grad():
+        t(hidden_states=x.clone())
+    live_ctx = mgr.get_context(name)
+    assert live_ctx is not stale_ctx and mgr._cached_context_manager[name] is live_ctx
+    assert live_ctx.executed_steps == 1  # mid-request on live context: must not refresh again
+
+    resets = []
+    orig_reset = mgr.reset_context
+
+    def spy_reset(*args, **kwargs):
+      resets.append(True)
+      return orig_reset(*args, **kwargs)
+
+    mgr.reset_context = spy_reset
+    try:
+      mgr.set_context(stale_ctx)
+      assert mgr.get_context() is live_ctx
+      mgr.set_context(stale_ctx)
+      assert mgr.get_context() is live_ctx
+    finally:
+      mgr.reset_context = orig_reset
+    assert resets == []
+    assert mgr._cached_context_manager[name] is live_ctx
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_auxiliary_clear_history_pass_fault_rolls_back_history():
+  t, adapter = _pass_boundary_make(
+    mode="v2",
+    rdt=1e9,
+    warmup=0,
+    num_steps=None,
+    contract=V2Contract(
+      auxiliary_inputs=frozenset({"aux_flag"}),
+      force_compute_inputs=frozenset({"force_flag"}),
+    ),
+  )
+  x = torch.ones(1, 4)
+  try:
+    with torch.no_grad():
+      t(hidden_states=x.clone())
+    ctx = t._context_manager.get_context(t._context_names[0])
+    assert ctx.buffers, "expected residual buffers before auxiliary clear-history pass"
+    es_before = ctx.executed_steps
+    cached_before = list(ctx.get_cached_steps())
+    bufs_before = {k: v.clone() for k, v in ctx.buffers.items()}
+
+    t.fail_block = 7
+    try:
+      with pytest.raises(RuntimeError, match="injected failure"):
+        with torch.no_grad():
+          t(hidden_states=x.clone(), aux_flag=True, force_flag=True)
+    finally:
+      t.fail_block = -1
+
+    assert ctx.executed_steps == es_before
+    assert list(ctx.get_cached_steps()) == cached_before
+    assert set(ctx.buffers) == set(bufs_before)
+    for k, v in bufs_before.items():
+      assert torch.equal(ctx.buffers[k], v)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+def test_snapshot_failure_degrades_without_breaking_forward(mode, monkeypatch, caplog):
+  import logging
+  from cache_dit.caching.cache_contexts import _pass_snapshot as ps
+
+  def broken_shallow_copy(_val, _seen=None):
+    raise TypeError("simulated container snapshot failure")
+
+  monkeypatch.setattr(ps, "_shallow_container", broken_shallow_copy)
+  monkeypatch.setattr(ps, "_WARNED_SNAPSHOT_FAILURE", False)
+
+  # All 3 passes stay in warmup (full compute), so outputs must match uncached stock exactly.
+  t, adapter = _pass_boundary_make(mode=mode, rdt=1e9, warmup=10, num_steps=None)
+  stock = _PassBoundaryTransformer(num_blocks=8)
+  x = torch.ones(1, 4)
+  try:
+    with caplog.at_level(logging.WARNING):
+      for fn_off, mn_d in [(0.0, 10.0), (1.0, -20.0), (2.0, 30.0)]:
+        got = _pass_boundary_run(t, x, fn_off, mn_d)
+        exp = _pass_boundary_run(stock, x, fn_off, mn_d)
+        assert torch.equal(got, exp)
+    assert t._context_manager.get_context(t._context_names[0]).executed_steps == 3
+    warns = [r for r in caplog.records if "cache pass snapshot failed" in r.getMessage()]
+    assert len(warns) == 1
+  finally:
+    cache_dit.disable_cache(adapter)

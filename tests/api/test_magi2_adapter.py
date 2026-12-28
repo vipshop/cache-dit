@@ -446,8 +446,11 @@ def test_comm_group_deepcopy_enable_cache_and_refresh_context():
     with mgr.enter_context(ctx_name):
       assert mgr.get_comm_group() is grp1
 
-    # Direct CachedContextManager.set_context(force_refresh=True) deep-copies cache_config safely.
-    mgr.set_context(ctx_name, force_refresh=True, reason="force_refresh_step_hint")
+    # At the request boundary set_context refreshes the context and preserves comm_group identity
+    # through cache_config deepcopy (extra kwargs would be forwarded to CachedContext).
+    prev_ctx = mgr.get_context(ctx_name)
+    mgr.set_context(ctx_name)
+    assert mgr.get_context(ctx_name) is not prev_ctx
     assert mgr.get_context(ctx_name).cache_config.comm_group is grp1
 
   # ParamsModifier channel with a non-deepcopyable comm_group.

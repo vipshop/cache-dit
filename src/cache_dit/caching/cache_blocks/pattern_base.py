@@ -6,6 +6,7 @@ from ..cache_contexts.cache_manager import (
   CachedContextManager,
   ContextNotExistError,
 )
+from ..cache_contexts._pass_snapshot import run_v1_forward_with_snapshot
 from ..forward_pattern import ForwardPattern
 from ..cache_types import CacheType
 from ...logger import init_logger
@@ -187,6 +188,23 @@ class CachedBlocks_Pattern_Base(torch.nn.Module):
     )
 
   def forward(
+    self,
+    hidden_states: torch.Tensor,
+    encoder_hidden_states: torch.Tensor,
+    *args,
+    **kwargs,
+  ):
+    return run_v1_forward_with_snapshot(
+      self.context_manager,
+      self.cache_context,
+      self._cached_forward_impl,
+      hidden_states,
+      encoder_hidden_states,
+      *args,
+      **kwargs,
+    )
+
+  def _cached_forward_impl(
     self,
     hidden_states: torch.Tensor,
     encoder_hidden_states: torch.Tensor,

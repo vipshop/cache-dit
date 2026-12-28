@@ -1,5 +1,7 @@
 """Coverage for `--cache-config` and the cache-config string it produces."""
 
+import copy
+
 import pytest
 
 from cache_dit import DBCacheConfig, steps_mask
@@ -210,3 +212,85 @@ def test_steps_mask_explicit_bins_ignore_mask_policy():
 
   assert steps_mask(compute_bins=[4], cache_bins=[2], total_steps=6,
                     mask_policy="bogus") == [1, 1, 1, 1, 0, 0]
+
+
+@pytest.mark.parametrize(
+  "argv,expected_high,expected_low",
+  [
+    (["--cache-params", "type=DBCache"], (4, 8), (2, 20)),
+    (["--cache-params", "type=DBCache,mc=0"], (4, 0), (2, 0)),
+    (["--cache-params", "type=DBCache,ws=1"], (1, 8), (1, 20)),
+    (["--cache-params", "type=DBCache,ws=1,mc=0"], None, None),
+    (["--cache-params", "type=DBCache,ws=5,mc=7"], None, None),
+  ],
+)
+def test_wan_2_2_preset_respects_explicit_ws_and_mc(argv, expected_high, expected_low):
+  from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+  from cache_dit.cli.models.wan import _wan_2_2_params_modifiers
+
+  args = resolve(argv)
+  assert args.cache is True
+  modifiers = _wan_2_2_params_modifiers(args)
+  if expected_high is None:
+    assert modifiers is None
+    return
+
+  assert modifiers is not None and len(modifiers) == 2
+  raw = args.cache_params or {}
+  for m in modifiers:
+    mc_cfg = m._context_kwargs["cache_config"]
+    if "ws" in raw:
+      assert mc_cfg.max_warmup_steps is None
+    if "mc" in raw:
+      assert mc_cfg.max_cached_steps is None
+
+  # Merge through the real modifier path onto the base CLI cache config (built from args):
+  # explicit ws/mc survive, omitted fields take preset values.
+  base = DBCacheConfig(max_warmup_steps=args.max_warmup_steps,
+                       max_cached_steps=args.max_cached_steps)
+  merged = []
+  for m in modifiers:
+    merged.append(
+      CachedAdapter._modify_context_params(m._context_kwargs,
+                                           {"cache_config": copy.deepcopy(base)})["cache_config"])
+  assert (merged[0].max_warmup_steps, merged[0].max_cached_steps) == expected_high
+  assert (merged[1].max_warmup_steps, merged[1].max_cached_steps) == expected_low
+
+
+def test_wan_2_2_preset_cache_disabled_returns_none():
+  from cache_dit.cli.models.wan import _wan_2_2_params_modifiers
+
+  assert _wan_2_2_params_modifiers(resolve([])) is None
+
+
+@pytest.mark.parametrize(
+  "cache_params",
+  [
+    "type=DBCache,mode=v2,auto=true,Fn=1,min_stack_blocks=6,stacks_policy=all",
+    "type=DBCache,mode=v1,Fn=2,mc=0",
+  ],
+)
+def test_ray_cli_optimization_forwards_v2_and_auto_options(cache_params):
+  from types import SimpleNamespace
+  from unittest.mock import Mock, patch
+  from cache_dit.cli.optimize import _maybe_apply_ray_optimization
+
+  args = resolve(["--cache-params", cache_params])
+  args.ray_address = None
+  args.ray_runtime_env = None
+  args.ray_transfer_backend = "object_store"
+  args.ray_transfer_fn = Mock()
+
+  with patch("cache_dit.cli.optimize.enable_cache", return_value="enabled") as enable_cache:
+    assert _maybe_apply_ray_optimization(args, SimpleNamespace(), cache_config=None) == "enabled"
+
+  kwargs = enable_cache.call_args.kwargs
+  assert kwargs["auto"] == bool(args.auto)
+  if args.cache_params.get("mode") == "v2":
+    assert kwargs["mode"] == "v2"
+    assert kwargs["min_stack_blocks"] == 6
+    assert kwargs["stacks_policy"] == "all"
+  else:
+    assert kwargs["mode"] == "v1"
+  # `_build_dbcache_config` does not write `mode` onto `DBCacheConfig`; `mode=` kwarg carries it.
+  assert kwargs["cache_config"].mode is None

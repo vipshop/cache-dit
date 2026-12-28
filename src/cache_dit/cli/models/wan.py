@@ -10,25 +10,39 @@ from diffusers.utils import load_image
 from ...caching import DBCacheConfig, ParamsModifier
 from ...caching.cache_contexts.cache_config import normalize_cache_mode
 from ...logger import init_logger
+from ..params import resolve_cache_params
 from ..registers import ModelAdapter, ModelConfig, ModelInput, ModelRegistry, TaskType
 from ._paths import CACHE_DIT_DIR, _force_use_local_data, _path
 
 logger = init_logger(__name__)
 
 
-def _wan_2_2_params_modifiers(args: argparse.Namespace) -> List[ParamsModifier]:
+def _wan_2_2_params_modifiers(args: argparse.Namespace) -> Optional[List[ParamsModifier]]:
+  """Build Wan2.2 high/low-noise DBCache presets without overriding explicit `ws`/`mc`.
+
+  :param args: CLI arguments with `cache` and optional `cache_params`.
+  :returns: Two per-denoiser `ParamsModifier` presets, or `None` when cache is off or both
+    `max_warmup_steps` and `max_cached_steps` were explicitly set by the caller.
+  """
   if not args.cache:
+    return None
+  _, explicit = resolve_cache_params(getattr(args, "cache_params", None) or {})
+  ws_high = None if "max_warmup_steps" in explicit else 4
+  mc_high = None if "max_cached_steps" in explicit else 8
+  ws_low = None if "max_warmup_steps" in explicit else 2
+  mc_low = None if "max_cached_steps" in explicit else 20
+  if ws_high is None and mc_high is None:
     return None
   return [
     ParamsModifier(
       # high-noise transformer only have 30% steps
       cache_config=DBCacheConfig().reset(
-        max_warmup_steps=4,
-        max_cached_steps=8,
+        max_warmup_steps=ws_high,
+        max_cached_steps=mc_high,
       ), ),
     ParamsModifier(cache_config=DBCacheConfig().reset(
-      max_warmup_steps=2,
-      max_cached_steps=20,
+      max_warmup_steps=ws_low,
+      max_cached_steps=mc_low,
     ), ),
   ]
 
