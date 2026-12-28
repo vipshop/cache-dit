@@ -1,7 +1,11 @@
 import argparse
+from typing import Optional
 
+from ...caching import DBCacheConfig
 from ...logger import init_logger
+from ..params import resolve_cache_params
 from ..registers import ModelAdapter, ModelConfig, ModelInput, ModelRegistry, TaskType
+from ..utils import DEFAULT_RESIDUAL_DIFF_THRESHOLD
 from ._paths import _path
 
 logger = init_logger(__name__)
@@ -19,6 +23,51 @@ _MAGI2_I2VA_PROMPT = (
   'while the background stays still. Natural daylight, shallow depth of field.\n'
   'aesthetics: style=photographic; mood=calm; color=neutral\n'
   'audio: language=en; ambience=quiet room tone')
+
+
+def _magi2_cache_config(
+  args: argparse.Namespace,
+  steps: int,
+) -> Optional[DBCacheConfig]:
+  """DBCache preset for MAGI-2 Preview on multi-step schedules (`steps > 8`).
+
+  Because MAGI-2 packs 4-stream mHC hidden states and writes diffusion time into the leading token
+  channels before the layer stack, its Fn=1 relative-L1 residual diffs stay <= 0.08 across nearly
+  the entire 100-step trajectory. Under `BasicCacheConfig` dataclass defaults
+  (`max_warmup_steps=8, max_continuous_cached_steps=-1, residual_diff_threshold=0.08`), caching
+  skips unboundedly after warmup; under the generic CLI defaults (`ws=8, mcc=3, rdt=0.12`), warmup
+  remains too short for 100-step clips. For schedules with `steps > 8`, this preset sets a 20%
+  warmup window (capped at 20), `max_continuous_cached_steps=3`, and `residual_diff_threshold=0.24`
+  while letting explicit `--cache-config` keys win. Short smoke schedules (`steps <= 8`, including
+  the 4-step CLI default) return `None` to keep the generic CLI configuration unchanged.
+
+  :param args: CLI arguments.
+  :param steps: Resolved number of inference steps.
+  :returns: The DBCacheConfig, or None when caching is disabled or `steps <= 8`.
+  """
+  if not getattr(args, "cache", False) or steps <= 8:
+    return None
+  raw = getattr(args, "cache_params", None) or {}
+  _, explicit = resolve_cache_params(raw)
+
+  def _value(name: str, cli_default, preset):
+    if name in explicit:
+      return explicit[name]
+    value = getattr(args, name, cli_default)
+    return preset if value == cli_default else value
+
+  return DBCacheConfig(
+    Fn_compute_blocks=_value("Fn_compute_blocks", 1, 1),
+    Bn_compute_blocks=_value("Bn_compute_blocks", 0, 0),
+    max_warmup_steps=_value("max_warmup_steps", 8, min(20, max(1, steps // 5))),
+    warmup_interval=_value("warmup_interval", 1, 1),
+    num_inference_steps=steps,
+    enable_separate_cfg=False,
+    residual_diff_threshold=_value("residual_diff_threshold", DEFAULT_RESIDUAL_DIFF_THRESHOLD,
+                                   0.24),
+    max_cached_steps=_value("max_cached_steps", -1, -1),
+    max_continuous_cached_steps=_value("max_continuous_cached_steps", 3, 3),
+  )
 
 
 def _magi2_model(args: argparse.Namespace, *, with_image: bool) -> ModelAdapter:
@@ -63,6 +112,7 @@ def _magi2_model(args: argparse.Namespace, *, with_image: bool) -> ModelAdapter:
       task_type=TaskType.T2VA,
       model_name_or_path=_path("sand-ai/MAGI-2-preview", args),
       pipeline_class=Magi2PreviewPipeline,
+      extra_optimize_kwargs={"cache_config": _magi2_cache_config(args, num_inference_steps)},
     ),
     input_data=input_data,
   )

@@ -24,6 +24,20 @@ from ..logger import init_logger
 logger = init_logger(__name__)
 
 
+def _deepcopy_config_dict(cfg: dict) -> dict:
+  """Deep-copy a config dict while preserving `comm_group` handles by identity."""
+
+  memo = {}
+  grp = cfg.get("comm_group")
+  if grp is not None:
+    memo[id(grp)] = grp
+  nested = cfg.get("cache_config")
+  if isinstance(nested, dict) and nested.get("comm_group") is not None:
+    nested_grp = nested["comm_group"]
+    memo[id(nested_grp)] = nested_grp
+  return copy.deepcopy(cfg, memo)
+
+
 def load_cache_options_from_dict(cache_kwargs: dict, reset: bool = False) -> dict:
   """Load cache options from a dictionary.
 
@@ -38,7 +52,7 @@ def load_cache_options_from_dict(cache_kwargs: dict, reset: bool = False) -> dic
   """
   try:
     # deep copy to avoid modifying original kwargs
-    kwargs: dict = copy.deepcopy(cache_kwargs)
+    kwargs: dict = _deepcopy_config_dict(cache_kwargs)
     cache_context_kwargs = {}
 
     # All forecasting calibrators are mutually exclusive.
@@ -274,7 +288,7 @@ def load_cache_config(path_or_dict: str | dict,
     except yaml.YAMLError as e:
       raise yaml.YAMLError(f"YAML file parsing error: {str(e)}")
   elif isinstance(path_or_dict, dict):
-    cache_kwargs: dict = copy.deepcopy(path_or_dict)
+    cache_kwargs: dict = _deepcopy_config_dict(path_or_dict)
   else:
     raise ValueError("Input must be a file path (str) or a configuration dictionary (dict).")
 
