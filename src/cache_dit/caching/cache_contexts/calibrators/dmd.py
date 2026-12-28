@@ -382,6 +382,7 @@ class DMDState:
     :param Y: Fully computed tensor to record at the current step.
     """
 
+    # The Taylor ladder relies on this reset as its only shape-change entry point.
     if self.snapshots and self.snapshots[-1][1].shape != Y.shape:
       self.reset()
     # Both predictors need the owned snapshot. The caller may overwrite its
