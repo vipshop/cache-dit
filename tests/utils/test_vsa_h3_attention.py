@@ -48,9 +48,18 @@ def _impls():
 
 requires_flex = pytest.mark.skipif(
   not FLEX_SUPPORTED,
-  reason="torch < 2.12: FlexAttention's block-sparse template compiles but returns wrong values, "
-  "so only the gather baseline is exercised",
+  reason="FlexAttention block sparsity is CUDA-only (needs CUDA and torch >= 2.12), so only the "
+  "gather baseline is exercised",
 )
+
+
+def test_auto_falls_back_to_gather_without_cuda():
+  """FlexAttention is CUDA-only, so MUSA/CPU must take the portable gather path."""
+  if torch.cuda.is_available():
+    pytest.skip("CUDA is available; auto selects flex for torch >= 2.12")
+  assert vsa_h3_impl("auto") == "gather"
+  with pytest.raises(ValueError, match="CUDA-only"):
+    vsa_h3_impl("flex")
 
 
 @requires_flex
