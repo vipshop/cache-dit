@@ -429,7 +429,40 @@ class BlockCoordinator:
   def _activate_context(self) -> None:
     self.context_manager.activate_context(self.context_name)
 
+  @torch.compiler.disable
+  def _cache_process_group(self):
+    """Resolve the branch MP process group for cache-dit CFG parallelism.
+
+    Only takes over when `cfg_size == 2` and `_flat_mesh` is initialized (non-None).
+    Foreign metadata without `_flat_mesh` and uninitialized `ParallelismConfig`
+    instances return `None` here and keep the caller's existing `similarity` path.
+
+    :returns: The branch MP process group when `_flat_mesh` spans multiple ranks,
+      otherwise `None`.
+    """
+    config = getattr(self.transformer, "_parallelism_config", None)
+    mesh = getattr(config, "_flat_mesh", None)
+    if getattr(config, "cfg_size", None) == 2 and mesh is not None and mesh.size() > 1:
+      return mesh.get_group()
+    return None
+
+  @torch.compiler.disable
   def _is_parallelized(self) -> bool:
+    """Return whether similarity statistics participate in collective reduction.
+
+    Unlike v1, when `_flat_mesh` is missing or not yet initialized this keeps v2's
+    pre-existing formula so downstream-patched `similarity` methods or explicit
+    `comm_group` settings are not silently switched to local-only decisions.
+
+    :returns: `False` for pure CFG branches (one rank per branch) so no collective
+      runs; otherwise `True` when parallel execution or `world_size > 1` applies.
+    """
+    config = getattr(self.transformer, "_parallelism_config", None)
+    if getattr(config, "cfg_size", None) == 2 and getattr(config, "_flat_mesh", None) is not None:
+      # Only route pure CFG (size-1 `_flat_mesh`) to no-collective local similarity.
+      # With a branch MP group, `process_group` also routes `can_cache` through
+      # `cfg_parallel_similarity` (SeaCache's own branch still uses `parallelized`).
+      return self._cache_process_group() is not None
     return bool(
       getattr(self.transformer, "_is_parallelized", False)
       or (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1))
@@ -497,6 +530,7 @@ class BlockCoordinator:
       can_use_cache = self.context_manager.can_cache(
         hidden if self.context_manager.is_l1_diff_enabled() else residual,
         parallelized=self._is_parallelized(),
+        process_group=self._cache_process_group(),
         prefix=(f"{self.blocks_name}_Fn_hidden_states" if self.context_manager.is_l1_diff_enabled()
                 else f"{self.blocks_name}_Fn_residual"),
       )

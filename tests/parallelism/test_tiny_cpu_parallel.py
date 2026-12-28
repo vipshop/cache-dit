@@ -8,6 +8,7 @@ backend / DTensor / context-parallel contracts so a deleted or silently rerouted
 
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -17,7 +18,7 @@ import torch.multiprocessing as mp
 from diffusers import FluxTransformer2DModel
 from torch.distributed.tensor import DTensor
 
-from cache_dit import ParallelismConfig, enable_cache
+from cache_dit import DBCacheConfig, ParallelismConfig, enable_cache
 from cache_dit.distributed.backend import ParallelismBackend
 
 _HEADS = 4
@@ -170,5 +171,232 @@ def test_flux1_default_parallel_paths_cpu(tmp_path: Path, mode: str) -> None:
     _run_rank,
     args=(world_size, str(tmp_path / f"{mode}-rendezvous"), mode),
     nprocs=world_size,
+    join=True,
+  )
+
+
+class _MeshView:
+
+  def __init__(self, size, group):
+    self._size = size
+    self._group = group
+
+  def size(self):
+    return self._size
+
+  def get_group(self):
+    return self._group
+
+
+def _v2_cfg_dbcache_config(rdt: float = 0.2) -> DBCacheConfig:
+  return DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=1,
+    max_warmup_steps=0,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=rdt,
+    enable_seacache=False,
+  )
+
+
+def _perturbed_step_input(factor: float) -> dict:
+  inputs = _inputs()
+  inputs["hidden_states"] = inputs["hidden_states"] * factor
+  inputs["encoder_hidden_states"] = inputs["encoder_hidden_states"] * factor
+  return inputs
+
+
+def _global_diff_ratio(pairs) -> float:
+  numerator = sum((t1 - t2).abs().double().sum().item() for t1, t2 in pairs)
+  denominator = sum(t1.abs().double().sum().item() for t1, _ in pairs)
+  return numerator / denominator if denominator > 0 else 0.0
+
+
+def _run_v2_cfg_branch_similarity_rank(rank: int, world_size: int, rendezvous: str) -> None:
+  torch.set_num_threads(1)
+  dist.init_process_group(
+    "gloo",
+    init_method=f"file://{rendezvous}",
+    rank=rank,
+    world_size=world_size,
+    timeout=_TIMEOUT,
+  )
+  try:
+    # All ranks create both branch groups in the same order; each rank keeps only its branch group.
+    grp01 = dist.new_group([0, 1])
+    grp23 = dist.new_group([2, 3])
+    my_group = grp01 if rank < 2 else grp23
+    factor = 1.02 if rank < 2 else 1.50
+
+    transformer = _build_tiny_flux()
+    enable_cache(transformer, cache_config=_v2_cfg_dbcache_config())
+    transformer._parallelism_config = SimpleNamespace(cfg_size=2, _flat_mesh=_MeshView(2, my_group))
+
+    manager = transformer._context_manager
+    orig_similarity = manager.similarity
+    orig_cfg_similarity = manager.cfg_parallel_similarity
+    probes = []
+    reduce_groups = []
+
+    def wrapped_similarity(t1, t2, *, threshold, parallelized=False, prefix="Fn"):
+      probes.append((t1.detach().clone(), t2.detach().clone()))
+      return orig_similarity(t1, t2, threshold=threshold, parallelized=parallelized, prefix=prefix)
+
+    def wrapped_cfg_similarity(t1, t2, *, threshold, process_group, prefix="Fn"):
+      probes.append((t1.detach().clone(), t2.detach().clone()))
+      return orig_cfg_similarity(t1,
+                                 t2,
+                                 threshold=threshold,
+                                 process_group=process_group,
+                                 prefix=prefix)
+
+    orig_all_reduce = dist.all_reduce
+
+    def recording_all_reduce(tensor, *args, **kwargs):
+      group = kwargs.get("group", args[1] if len(args) > 1 else None)
+      reduce_groups.append(group)
+      return orig_all_reduce(tensor, *args, **kwargs)
+
+    with (
+        patch.object(manager, "similarity", wrapped_similarity),
+        patch.object(manager, "cfg_parallel_similarity", wrapped_cfg_similarity),
+        patch.object(dist, "all_reduce", recording_all_reduce),
+        torch.no_grad(),
+    ):
+      transformer(**_inputs())
+      assert manager.get_important_condition_threshold() == 0.0
+      transformer(**_perturbed_step_input(factor))
+
+    assert len(probes) == 1, (rank, len(probes))
+    branch_probes = [None, None]
+    dist.all_gather_object(branch_probes, probes[0], group=my_group)
+    world_probes = [None] * world_size
+    dist.all_gather_object(world_probes, probes[0], group=None)
+    branch_expected = _global_diff_ratio(branch_probes)
+    world_expected = _global_diff_ratio(world_probes)
+    assert abs(branch_expected - world_expected) > 1e-3, (branch_expected, world_expected)
+
+    diffs = [v for v in manager.get_residual_diffs().values() if v >= 0.0]
+    assert diffs, (rank, manager.get_residual_diffs())
+    assert diffs[-1] == pytest.approx(branch_expected, rel=1e-5), (rank, diffs[-1], branch_expected)
+    assert reduce_groups and all(g is my_group for g in reduce_groups), (rank, reduce_groups)
+  finally:
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
+def test_v2_cfg_hybrid_similarity_scopes_to_branch_group(tmp_path: Path) -> None:
+  """Cache v2 reduces similarity only inside each conditioning branch under cfg2 x MP2."""
+  mp.spawn(
+    _run_v2_cfg_branch_similarity_rank,
+    args=(4, str(tmp_path / "v2cfg-hybrid-rendezvous")),
+    nprocs=4,
+    join=True,
+  )
+
+
+def _run_v2_pure_cfg_divergent_rank(rank: int, world_size: int, rendezvous: str) -> None:
+  torch.set_num_threads(1)
+  dist.init_process_group(
+    "gloo",
+    init_method=f"file://{rendezvous}",
+    rank=rank,
+    world_size=world_size,
+    timeout=_TIMEOUT,
+  )
+  try:
+    transformer = _build_tiny_flux()
+    enable_cache(transformer, cache_config=_v2_cfg_dbcache_config())
+    # Pure CFG: each conditioning branch lives on a single rank (no intra-branch MP peers).
+    transformer._parallelism_config = SimpleNamespace(cfg_size=2, _flat_mesh=_MeshView(1, None))
+
+    all_reduce_calls = []
+
+    def forbidden_all_reduce(tensor, *args, **kwargs):
+      group = kwargs.get("group", args[1] if len(args) > 1 else None)
+      all_reduce_calls.append(group)
+      raise AssertionError(f"unexpected all_reduce on pure CFG branch {rank}")
+
+    with patch.object(dist, "all_reduce", forbidden_all_reduce), torch.no_grad():
+      transformer(**_inputs())
+      for k in range(1, 4):
+        # Branch 0 holds a steady input (keeps hitting); branch 1 oscillates strongly
+        # against each freshly computed anchor so it never hits.
+        scale = 1.0 if rank == 0 else (0.2 if k % 2 == 1 else 2.0)
+        transformer(**_perturbed_step_input(scale))
+
+    assert all_reduce_calls == []
+    manager = transformer._context_manager
+    cached = list(manager.get_cached_steps())
+    if rank == 0:
+      assert len(cached) >= 1, cached
+    else:
+      assert len(cached) == 0, cached
+  finally:
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
+def test_v2_pure_cfg_no_world_collective_under_divergent_branches(tmp_path: Path) -> None:
+  """Two independent CFG ranks with divergent cache trajectories must never collective."""
+  mp.spawn(
+    _run_v2_pure_cfg_divergent_rank,
+    args=(2, str(tmp_path / "v2cfg-pure-rendezvous")),
+    nprocs=2,
+    join=True,
+  )
+
+
+def _run_v2_real_cfg_mesh_rank(rank: int, world_size: int, rendezvous: str) -> None:
+  torch.set_num_threads(1)
+  dist.init_process_group(
+    "gloo",
+    init_method=f"file://{rendezvous}",
+    rank=rank,
+    world_size=world_size,
+    timeout=_TIMEOUT,
+  )
+  try:
+    pc = ParallelismConfig(cfg_size=2, ulysses_size=2)
+    pc._maybe_init_cfg_meshes()
+    transformer = _build_tiny_flux()
+    enable_cache(transformer, cache_config=_v2_cfg_dbcache_config())
+    transformer._parallelism_config = pc
+
+    reduce_groups = []
+    orig_all_reduce = dist.all_reduce
+
+    def recording_all_reduce(tensor, *args, **kwargs):
+      group = kwargs.get("group", args[1] if len(args) > 1 else None)
+      reduce_groups.append(group)
+      return orig_all_reduce(tensor, *args, **kwargs)
+
+    factor = 1.02 if rank < 2 else 1.50
+    with patch.object(dist, "all_reduce", recording_all_reduce), torch.no_grad():
+      transformer(**_inputs())
+      transformer(**_perturbed_step_input(factor))
+
+    expected_ranks = {0, 1} if rank < 2 else {2, 3}
+    assert reduce_groups, rank
+    for g in reduce_groups:
+      assert g is not None and g is not dist.group.WORLD, (rank, g)
+      assert set(dist.get_process_group_ranks(g)) == expected_ranks
+
+    coordinators = transformer._cache_dit_v2_installer.coordinators
+    assert coordinators and all(c._cache_process_group() is pc._flat_mesh.get_group()
+                                for c in coordinators)
+  finally:
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
+def test_v2_cfg_real_parallelism_config_mesh_group(tmp_path: Path) -> None:
+  """Cache v2 resolves the branch group from a real ParallelismConfig DeviceMesh."""
+  mp.spawn(
+    _run_v2_real_cfg_mesh_rank,
+    args=(4, str(tmp_path / "v2cfg-realmesh-rendezvous")),
+    nprocs=4,
     join=True,
   )

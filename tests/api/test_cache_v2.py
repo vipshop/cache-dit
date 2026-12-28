@@ -1,5 +1,8 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
+import torch.distributed as dist
 
 import cache_dit
 from cache_dit import BlockAdapter, DBCacheConfig, ForwardPattern
@@ -1636,3 +1639,229 @@ def test_v2_cuda_graph_capture_guard_raises_and_keeps_install_clean(monkeypatch)
     assert transformer._cache_dit_v2_installer.installed is False
   finally:
     cache_dit.disable_cache(adapter)
+
+
+class _FakeBranchMesh:
+
+  def __init__(self, size, group):
+    self._size = size
+    self._group = group
+
+  def size(self):
+    return self._size
+
+  def get_group(self):
+    return self._group
+
+
+def _cfg_branch_similarity_config(comm_group=None, enable_seacache=False):
+  return DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=1,
+    max_warmup_steps=0,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=0.2,
+    enable_seacache=enable_seacache,
+    comm_group=comm_group,
+  )
+
+
+def _spy_v2_similarity_collectives(monkeypatch, transformer, get_world_size=2):
+  manager = transformer._context_manager
+  orig_similarity = manager.similarity
+  orig_cfg_similarity = manager.cfg_parallel_similarity
+  observed = {"all_reduce_groups": [], "similarity_parallelized": [], "cfg_process_groups": []}
+
+  def fake_all_reduce(tensor, *args, **kwargs):
+    group = kwargs.get("group", args[1] if len(args) > 1 else None)
+    observed["all_reduce_groups"].append(group)
+    return None
+
+  def wrapped_similarity(t1, t2, *, threshold, parallelized=False, prefix="Fn"):
+    observed["similarity_parallelized"].append(parallelized)
+    return orig_similarity(t1, t2, threshold=threshold, parallelized=parallelized, prefix=prefix)
+
+  def wrapped_cfg_similarity(t1, t2, *, threshold, process_group, prefix="Fn"):
+    observed["cfg_process_groups"].append(process_group)
+    return orig_cfg_similarity(t1,
+                               t2,
+                               threshold=threshold,
+                               process_group=process_group,
+                               prefix=prefix)
+
+  monkeypatch.setattr(dist, "is_initialized", lambda: True)
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: get_world_size)
+  monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+  monkeypatch.setattr(manager, "similarity", wrapped_similarity)
+  monkeypatch.setattr(manager, "cfg_parallel_similarity", wrapped_cfg_similarity)
+  return observed
+
+
+def test_v2_cfg_parallel_can_cache_uses_branch_process_group(monkeypatch):
+  branch_group = object()
+  explicit_comm_group = object()
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter,
+                         cache_config=_cfg_branch_similarity_config(comm_group=explicit_comm_group))
+  # Install v2 before attaching CFG parallel metadata, matching cache-before-parallel dispatch.
+  transformer._parallelism_config = SimpleNamespace(cfg_size=2,
+                                                    _flat_mesh=_FakeBranchMesh(2, branch_group))
+  observed = _spy_v2_similarity_collectives(monkeypatch, transformer)
+  try:
+    for _ in range(2):
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+    assert observed["cfg_process_groups"]
+    assert all(g is branch_group for g in observed["cfg_process_groups"])
+    assert observed["similarity_parallelized"] == []
+    assert observed["all_reduce_groups"]
+    assert all(g is branch_group for g in observed["all_reduce_groups"])
+    assert _coordinator(transformer)._cache_process_group() is branch_group
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_pure_cfg_branch_never_reduces_over_world(monkeypatch):
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_cfg_branch_similarity_config())
+  transformer._parallelism_config = SimpleNamespace(cfg_size=2,
+                                                    _flat_mesh=_FakeBranchMesh(1, object()))
+  observed = _spy_v2_similarity_collectives(monkeypatch, transformer)
+  try:
+    for _ in range(2):
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+    assert observed["all_reduce_groups"] == []
+    assert observed["cfg_process_groups"] == []
+    assert observed["similarity_parallelized"] == [False]
+    coordinator = _coordinator(transformer)
+    assert coordinator._is_parallelized() is False
+    process_group_resolver = getattr(coordinator, "_cache_process_group", None)
+    assert process_group_resolver is not None and process_group_resolver() is None
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_foreign_cfg_metadata_keeps_parallelized_similarity(monkeypatch):
+  # External frameworks may attach duck-typed metadata with cfg_size but without `_flat_mesh`
+  # (and own/patch `similarity` themselves). They must keep the pre-existing parallelized path.
+  external_group = object()
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  transformer._is_parallelized = True
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter,
+                         cache_config=_cfg_branch_similarity_config(comm_group=external_group))
+  transformer._parallelism_config = SimpleNamespace(cfg_size=2)
+  observed = _spy_v2_similarity_collectives(monkeypatch, transformer)
+  try:
+    for _ in range(2):
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+    assert observed["cfg_process_groups"] == []
+    assert observed["similarity_parallelized"] == [True]
+    assert observed["all_reduce_groups"]
+    assert all(g is external_group for g in observed["all_reduce_groups"])
+    assert _coordinator(transformer)._is_parallelized() is True
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_non_cfg_parallel_does_not_use_flat_mesh_for_branch_group(monkeypatch):
+  # Non-CFG configs may flatten the whole WORLD into `_flat_mesh`, which is not a branch group.
+  explicit_comm_group = object()
+  world_flat_mesh_group = object()
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter,
+                         cache_config=_cfg_branch_similarity_config(comm_group=explicit_comm_group))
+  transformer._parallelism_config = SimpleNamespace(cfg_size=None,
+                                                    tp_size=2,
+                                                    _flat_mesh=_FakeBranchMesh(
+                                                      4, world_flat_mesh_group))
+  observed = _spy_v2_similarity_collectives(monkeypatch, transformer, get_world_size=4)
+  try:
+    for _ in range(2):
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+    assert observed["cfg_process_groups"] == []
+    assert observed["similarity_parallelized"] == [True]
+    assert observed["all_reduce_groups"]
+    assert all(g is explicit_comm_group for g in observed["all_reduce_groups"])
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("uninitialized_config", [
+  SimpleNamespace(cfg_size=2, _flat_mesh=None),
+  "real_parallelism_config",
+])
+def test_v2_cfg_uninitialized_flat_mesh_keeps_legacy_parallelized_path(
+    monkeypatch, uninitialized_config):
+  # ParallelismConfig carries `_flat_mesh` as a dataclass field defaulting to None; until
+  # mesh init runs we must not treat it as a one-rank-per-branch pure CFG topology.
+  if uninitialized_config == "real_parallelism_config":
+    config_obj = cache_dit.ParallelismConfig(cfg_size=2, ulysses_size=2)
+  else:
+    config_obj = uninitialized_config
+  explicit_comm_group = object()
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  transformer._is_parallelized = True
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter,
+                         cache_config=_cfg_branch_similarity_config(comm_group=explicit_comm_group))
+  transformer._parallelism_config = config_obj
+  observed = _spy_v2_similarity_collectives(monkeypatch, transformer)
+  try:
+    for _ in range(2):
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+    assert observed["cfg_process_groups"] == []
+    assert observed["similarity_parallelized"] == [True]
+    assert observed["all_reduce_groups"]
+    assert all(g is explicit_comm_group for g in observed["all_reduce_groups"])
+    coordinator = _coordinator(transformer)
+    assert coordinator._is_parallelized() is True
+    assert coordinator._cache_process_group() is None
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_cfg_seacache_hybrid_keeps_similarity_fallback(monkeypatch):
+  # Known remaining boundary: SeaCache's `can_cache` branch calls `seacache_similarity`
+  # (which delegates to `similarity` with `parallelized` and `comm_group`) and does not
+  # consume `process_group`; in hybrid cfg x MP it still reduces over `comm_group` (WORLD
+  # when unset). Pinned so a future SeaCache fix intentionally updates this expectation.
+  branch_group = object()
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cfg = DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=1,
+    max_warmup_steps=0,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=1,
+    residual_diff_threshold=0.5,
+    enable_seacache=True,
+    seacache_feature_shape=(2, 3),
+    seacache_ab_schedule=tuple((0.9 - i * 0.05, 0.1 + i * 0.05) for i in range(8)),
+  )
+  cache_dit.enable_cache(adapter, cache_config=cfg)
+  transformer._parallelism_config = SimpleNamespace(cfg_size=2,
+                                                    _flat_mesh=_FakeBranchMesh(2, branch_group))
+  observed = _spy_v2_similarity_collectives(monkeypatch, transformer)
+  try:
+    for _ in range(4):
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+    assert observed["cfg_process_groups"] == []
+    assert observed["all_reduce_groups"]
+    assert all(g is None for g in observed["all_reduce_groups"])
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_inner_cfg_parallel_entry_still_rejects_mode_v2():
+  from cache_dit.distributed.cfg_parallel import validate_cfg_cache_config
+
+  with pytest.raises(ValueError, match="CFG parallelism requires DBCache mode=v1"):
+    validate_cfg_cache_config(DBCacheConfig(mode="v2"))
+  validate_cfg_cache_config(DBCacheConfig(mode="v1"))
