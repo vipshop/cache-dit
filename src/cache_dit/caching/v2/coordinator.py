@@ -419,7 +419,6 @@ class BlockCoordinator:
     cursor = self.cursor
     cursor.fn_hidden = hidden
     cursor.fn_encoder = encoder
-    cursor.metadata["fn_versions"] = self._stream_versions(hidden, encoder)
     residual = self._fn_residual(cursor.original_hidden, hidden)
     if cursor.record_step:
       self.context_manager.mark_step_begin()
@@ -453,20 +452,42 @@ class BlockCoordinator:
     self.context_manager.add_cached_step()
     if call.index >= self.store_index:
       return self._apply_cached(call, output, hidden, encoder)
+    cursor.fn_hidden, cursor.fn_encoder = self._track_transport(hidden, encoder, "fn_versions")
+    if cursor.fn_hidden is not hidden or cursor.fn_encoder is not encoder:
+      self._record_output(cursor.fn_hidden, cursor.fn_encoder)
+      return self.contract.make_output(cursor.fn_hidden, cursor.fn_encoder, call)
     return output
 
+  @property
+  def _transports_encoder(self) -> bool:
+    return not self.forward_pattern.Forward_H_only and not self.forward_pattern.Return_H_Only
+
+  def _track_transport(self, hidden, encoder, key):
+    # Inference tensors have no version counter. Only on hits, give the loop
+    # a versioned tensor at each replay boundary. The same object then passes
+    # through every skipped block, with no per-block copies or device syncs.
+    def versioned(tensor):
+      if isinstance(tensor, torch.Tensor) and torch.is_inference(tensor):
+        with torch.inference_mode(False), torch.no_grad():
+          return tensor.clone()
+      return tensor
+
+    hidden = versioned(hidden)
+    if self._transports_encoder:
+      encoder = versioned(encoder)
+    self.cursor.metadata[key] = self._stream_versions(hidden, encoder)
+    return hidden, encoder
+
   def _stream_versions(self, hidden, encoder) -> tuple:
-    transports_encoder = not self.forward_pattern.Forward_H_only and not self.forward_pattern.Return_H_Only
-    return (getattr(hidden, "_version",
-                    None), getattr(encoder, "_version", None) if transports_encoder else None)
+    encoder_version = getattr(encoder, "_version", None) if self._transports_encoder else None
+    return getattr(hidden, "_version", None), encoder_version
 
   def _assert_transport(self, hidden, encoder, expected_hidden, expected_encoder) -> None:
     cursor = self.cursor
     if hidden is not expected_hidden:
       raise self._error(f"the loop transformed hidden_states around block {cursor.last_index}; "
                         "cached identity replay cannot preserve that side effect.")
-    if not self.forward_pattern.Forward_H_only and not self.forward_pattern.Return_H_Only \
-        and expected_encoder is not None and encoder is not expected_encoder:
+    if self._transports_encoder and expected_encoder is not None and encoder is not expected_encoder:
       raise self._error(f"the loop transformed encoder_hidden_states around block "
                         f"{cursor.last_index}; cached identity replay is unsafe.")
     versions_key = None
@@ -498,9 +519,10 @@ class BlockCoordinator:
                                                        encoder_prefix=encoder_prefix)
     cursor.apply_cache_calls = 1
     self.total_apply_cache_calls += 1
+    if call.index < self.num_blocks - 1:
+      hidden, encoder = self._track_transport(hidden, encoder, "skip_versions")
     cursor.skip_hidden = hidden
     cursor.skip_encoder = encoder
-    cursor.metadata["skip_versions"] = self._stream_versions(hidden, encoder)
     self._record_output(hidden, encoder)
     return self.contract.make_output(hidden, encoder, call)
 
