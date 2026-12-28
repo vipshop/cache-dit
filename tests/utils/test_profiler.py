@@ -39,6 +39,7 @@ def cpu_collector(monkeypatch):
   monkeypatch.setattr(
     profiler_module, "current_platform",
     SimpleNamespace(device_type="cuda",
+                    is_cuda_alike=lambda: True,
                     is_accelerator_available=lambda: True,
                     synchronize=lambda device: None))
 
@@ -78,8 +79,11 @@ def test_invalid_or_unconnected_request(options, error, cpu_collector):
 
 @pytest.mark.parametrize("collector", ["torch", "nsys"])
 def test_unsupported_platform_fails_at_entry(collector, monkeypatch):
-  monkeypatch.setattr(profiler_module, "current_platform",
-                      SimpleNamespace(device_type="cpu", is_accelerator_available=lambda: False))
+  monkeypatch.setattr(
+    profiler_module, "current_platform",
+    SimpleNamespace(device_type="cpu",
+                    is_cuda_alike=lambda: False,
+                    is_accelerator_available=lambda: False))
   with pytest.raises(RuntimeError):
     with ProfilerContext(collector=collector):
       pass
@@ -89,6 +93,7 @@ def test_musa_torch_profiler_exports_chrome_trace(monkeypatch, tmp_path):
   monkeypatch.setattr(
     profiler_module, "current_platform",
     SimpleNamespace(device_type="musa",
+                    is_cuda_alike=lambda: True,
                     is_accelerator_available=lambda: True,
                     synchronize=lambda device: None))
   with ProfilerContext(activities=["CPU"], output_dir=tmp_path, with_stack=False) as request:
