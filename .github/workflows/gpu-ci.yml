@@ -1,0 +1,199 @@
+name: GPU CI
+
+# Manual-only GPU end-to-end CI on the self-hosted GPU runner.
+# Triggered ONLY by an allowlisted repository admin commenting `/run-gpu-ci` on an open PR
+# or by `workflow_dispatch`. Never triggered automatically by push or pull_request.
+# Covers FLUX.1-dev and Qwen-Image-2.1 (local checkpoints): 1-GPU bf16 baseline,
+# Ulysses2 bf16 baseline, 1-GPU DBCache, 1-GPU torchao FP8 + compile, and
+# Ulysses2 + DBCache + torchao FP8 + compile. Keep this workflow scoped to this matrix;
+# do not fold CPU test suites into it.
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to test (leave empty to test ref instead)"
+        required: false
+        type: string
+        default: ""
+      ref:
+        description: "Branch, tag, or commit SHA to test when pr is empty"
+        required: true
+        type: string
+        default: main
+      gpus:
+        description: "Two physical GPU indices, e.g. 0,1 (single-GPU cells use the first)"
+        required: true
+        type: string
+        default: "0,1"
+      recreate_env:
+        description: "Re-clone the gpu-ci conda env from cdit before testing"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null && github.event.comment.user.type != 'Bot' && github.event.sender.type != 'Bot') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      pr: ${{ steps.gate.outputs.pr }}
+      sha: ${{ steps.gate.outputs.sha }}
+      gpus: ${{ steps.gate.outputs.gpus }}
+      recreate_env: ${{ steps.gate.outputs.recreate_env }}
+      actor: ${{ steps.gate.outputs.actor }}
+    steps:
+      - name: Checkout trusted gate script from default branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts/gpu-ci
+          persist-credentials: false
+
+      - name: Parse, authorize, and acknowledge
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_PATH: ${{ github.event_path }}
+          REPOSITORY: ${{ github.repository }}
+          SENDER_LOGIN: ${{ github.actor }}
+          ALLOWED_USERS: ${{ vars.GPU_CI_ALLOWED_USERS || 'DefTruth' }}
+          DEFAULT_GPUS: ${{ vars.GPU_CI_CUDA_VISIBLE_DEVICES || '0,1' }}
+          ALLOW_FORK: ${{ vars.GPU_CI_ALLOW_FORK || 'false' }}
+          BOT_LOGIN: ${{ vars.GPU_CI_BOT_LOGIN || 'github-actions[bot]' }}
+          INPUT_PR: ${{ inputs.pr }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_GPUS: ${{ inputs.gpus }}
+          INPUT_RECREATE_ENV: ${{ inputs.recreate_env || 'false' }}
+        run: bash .github/scripts/gpu-ci/gate.sh
+
+  gpu:
+    needs: gate
+    if: ${{ needs.gate.outputs.run == 'true' }}
+    runs-on: [self-hosted, linux, x64, cache-dit-review]
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    concurrency:
+      group: cache-dit-gpu-ci
+      cancel-in-progress: false
+    # Job-level env may only reference github/needs/strategy/matrix/vars/secrets/inputs
+    # (the `runner` context is not available here), so anchor paths under github.workspace.
+    env:
+      GIT_CONFIG_GLOBAL: ${{ github.workspace }}/.gitconfig-gpu-ci
+      CUDA_HOME: /usr/local/cuda
+      PYTHONUNBUFFERED: "1"
+      RESULTS_DIR: ${{ github.workspace }}/gpu-ci-results/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout trusted GPU CI scripts from default branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: trusted
+          sparse-checkout: .github/scripts/gpu-ci
+          persist-credentials: false
+
+      - name: Checkout pull request code at exact tested SHA
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          path: repo
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Prepare gpu-ci env and build CUDA extension
+        env:
+          REPO_DIR: ${{ github.workspace }}/repo
+          EXPECTED_SHA: ${{ needs.gate.outputs.sha }}
+          SOURCE_ENV: ${{ vars.GPU_CI_SOURCE_ENV || 'cdit' }}
+          TARGET_ENV: gpu-ci
+          RECREATE_ENV: ${{ needs.gate.outputs.recreate_env }}
+          EXPECTED_GPUS: ${{ needs.gate.outputs.gpus }}
+        run: bash "$GITHUB_WORKSPACE/trusted/.github/scripts/gpu-ci/setup_env.sh"
+
+      - name: Run GPU CI matrix
+        env:
+          GPUS: ${{ needs.gate.outputs.gpus }}
+          GPU_CI_HF_MODELS: ${{ vars.GPU_CI_HF_MODELS || '/workspace/dev/vipshop/hf_models' }}
+          NCCL_P2P_DISABLE: ${{ vars.GPU_CI_NCCL_P2P_DISABLE || '0' }}
+        run: |
+          set -euo pipefail
+          unset PYTHONPATH
+          "$PYTHON_BIN" "$GITHUB_WORKSPACE/trusted/.github/scripts/gpu-ci/run_matrix.py" \
+            --python "$PYTHON_BIN" \
+            --out-dir "$RESULTS_DIR" \
+            --gpus "$GPUS" \
+            --hf-models "$GPU_CI_HF_MODELS" \
+            --deadline-min 240
+
+      - name: Upload GPU CI artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-ci-results-${{ github.run_attempt }}
+          path: |
+            ${{ env.RESULTS_DIR }}/summary.json
+            ${{ env.RESULTS_DIR }}/summary.md
+            ${{ env.RESULTS_DIR }}/env-report.txt
+            ${{ env.RESULTS_DIR }}/*.log
+            ${{ env.RESULTS_DIR }}/*.png
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Write job summary
+        if: ${{ always() }}
+        run: |
+          if [ -f "$RESULTS_DIR/summary.md" ]; then
+            cat "$RESULTS_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## GPU CI did not produce a matrix summary (setup/build failed or job cancelled). Check workflow logs." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  report:
+    needs: [gate, gpu]
+    if: ${{ always() && needs.gate.outputs.run == 'true' && needs.gate.outputs.pr != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout trusted report script from default branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts/gpu-ci
+          persist-credentials: false
+
+      - name: Download GPU CI summary
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: gpu-ci-results-${{ github.run_attempt }}
+          path: summary-artifact
+
+      - name: Post PR result comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR: ${{ needs.gate.outputs.pr }}
+          GPU_RESULT: ${{ needs.gpu.result }}
+          HEAD_SHA: ${{ needs.gate.outputs.sha }}
+          BOT_LOGIN: ${{ vars.GPU_CI_BOT_LOGIN || 'github-actions[bot]' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS_DIR: ${{ github.workspace }}/summary-artifact
+        run: bash .github/scripts/gpu-ci/post_result.sh
