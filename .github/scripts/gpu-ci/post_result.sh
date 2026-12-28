@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Post or update the sticky GPU CI result comment on a pull request.
-# Runs on ubuntu-latest with issues:write; never executes PR code. Summary text
+# Runs on ubuntu-latest with pull-requests: write; never executes PR code. Summary text
 # comes from PR runtime logs, so it is sanitized and wrapped in a backtick fence
 # sized larger than any backtick run inside it to block markdown/HTML injection.
 set -euo pipefail
