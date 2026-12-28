@@ -7,9 +7,11 @@ worker wrappers or hand-built rank environments). Multi-GPU cells pass `--parall
 Cells per model:
   1. baseline (single GPU, bf16, uncached)
   2. ulysses2_baseline (2 GPUs, bf16, Ulysses=2, uncached, no compile, no quant)
-  3. cache (single GPU, bf16, default DBCache)
-  4. fp8_compile (single GPU, torchao float8_per_row + transformer compile)
-  5. ulysses2_cache_fp8_compile (2 GPUs, Ulysses=2 + DBCache + torchao float8_per_row + compile)
+  3. cache (single GPU, bf16, DBCache; v1 by default, --cache-config override respected)
+  4. cache_v2 (single GPU, bf16, non-auto DBCache mode=v2)
+  5. auto_v2 (single GPU, bf16, auto=true with DBCache mode=v2)
+  6. fp8_compile (single GPU, torchao float8_per_row + transformer compile)
+  7. ulysses2_cache_fp8_compile (2 GPUs, Ulysses=2 + DBCache + torchao float8_per_row + compile)
 """
 
 import argparse
@@ -44,6 +46,14 @@ OPT_RE = re.compile(r"Optimization:\s*([^\s]+)")
 TIME_RE = re.compile(r"Inference Time:\s*([0-9.]+)s")
 S_TAG_RE = re.compile(r"(?:^|_)S(\d+)(?:_|$)")
 COMPILE_LOG_LINE = "Compiling repeated blocks in transformer"
+V2_TAG_RE = re.compile(r"(?:^|_)V2(?:_|$)")
+V2_ACTIVE_TEXT = "Cache V2 active on "
+V2_STATS_TEXT = "Cache V2 Stats:"
+V2_STATS_CTX_RE = re.compile(r"\bcontext=([^,\s]+)")
+V2_DISPATCH_RE = re.compile(r"\bdispatch_blocks=(\d+)")
+V2_COMPUTE_RE = re.compile(r"\bcompute_blocks=(\d+)")
+V2_CACHED_STEPS_RE = re.compile(r"\bcached_steps=(\d+)")
+AUTO_STACK_RE = re.compile(r"Auto selected stack '([^']+)':")
 MIN_IMAGE_STD = 2.0
 
 
@@ -73,9 +83,11 @@ def parse_args():
   parser.add_argument("--models",
                       default="flux,qwen_image_21",
                       help="Comma-separated subset of model keys to run (default: both).")
-  parser.add_argument("--cache-config",
-                      default="DBCache",
-                      help="Value passed to --cache-config in cache cells.")
+  parser.add_argument(
+    "--cache-config",
+    default="DBCache",
+    help="Base --cache-config for cache cells (cache uses it verbatim; cache_v2/auto_v2 "
+    "override mode/auto keys while keeping other keys).")
   parser.add_argument("--deadline-min",
                       type=float,
                       default=240.0,
@@ -152,6 +164,10 @@ def parse_log_metrics(log_path):
   cache_steps_rows = []
   compile_log_lines = 0
   in_cache_table = False
+  v2_active_count = 0
+  v2_stats_contexts = set()
+  v2_skipping_contexts = set()
+  auto_selected_stacks = []
 
   for raw_line in clean.splitlines():
     is_rank0, body = strip_log_prefix(raw_line)
@@ -166,6 +182,22 @@ def parse_log_metrics(log_path):
     time_m = TIME_RE.search(body)
     if time_m:
       times.append(float(time_m.group(1)))
+    if V2_ACTIVE_TEXT in body:
+      v2_active_count += 1
+    if V2_STATS_TEXT in body:
+      ctx_m = V2_STATS_CTX_RE.search(body)
+      if ctx_m:
+        ctx_name = ctx_m.group(1)
+        v2_stats_contexts.add(ctx_name)
+        dispatch_m = V2_DISPATCH_RE.search(body)
+        compute_m = V2_COMPUTE_RE.search(body)
+        cached_m = V2_CACHED_STEPS_RE.search(body)
+        if dispatch_m and compute_m and cached_m:
+          if int(cached_m.group(1)) > 0 and int(compute_m.group(1)) < int(dispatch_m.group(1)):
+            v2_skipping_contexts.add(ctx_name)
+    auto_m = AUTO_STACK_RE.search(body)
+    if auto_m and auto_m.group(1) not in auto_selected_stacks:
+      auto_selected_stacks.append(auto_m.group(1))
 
     stripped = body.strip()
     if "| Cache Steps |" in stripped:
@@ -192,18 +224,103 @@ def parse_log_metrics(log_path):
     "cache_steps": max_cached,
     "s_tag_steps": max((int(x) for x in s_matches), default=None),
     "compile_log_lines": compile_log_lines,
+    "v2_active_count": v2_active_count,
+    "v2_stats_contexts": sorted(v2_stats_contexts),
+    "v2_skipping_contexts": sorted(v2_skipping_contexts),
+    "auto_selected_stacks": auto_selected_stacks,
   }
 
 
+def with_cache_overrides(cache_config, mode=None, auto=None):
+  """Return a `--cache-config` string with `mode` and/or `auto` keys replaced.
+
+  A bare first entry such as ``DBCache`` or ``SeaCache`` becomes ``type=<entry>``. Existing
+  `mode=`/`auto=` keys (case-insensitive) are replaced once and deduplicated so the output
+  never carries repeated `mode` or `auto` entries.
+
+  :param cache_config: Base ``--cache-config`` string.
+  :param mode: Optional `mode` value to force (for example ``"v2"``).
+  :param auto: Optional `auto` value to force (for example ``"true"`` or ``"false"``).
+  :returns: Comma-joined ``--cache-config`` string.
+  """
+  tokens = [tok.strip() for tok in cache_config.split(",") if tok.strip()]
+  if tokens and "=" not in tokens[0]:
+    tokens[0] = f"type={tokens[0]}"
+  for key, value in (("mode", mode), ("auto", auto)):
+    if value is None:
+      continue
+    new_tokens = []
+    replaced = False
+    for tok in tokens:
+      tok_key = tok.split("=", 1)[0].strip().lower()
+      if tok_key == key:
+        if not replaced:
+          new_tokens.append(f"{key}={value}")
+          replaced = True
+        continue
+      new_tokens.append(tok)
+    if not replaced:
+      new_tokens.append(f"{key}={value}")
+    tokens = new_tokens
+  return ",".join(tokens)
+
+
+def _cache_config_is_v2(cache_config):
+  """Return whether an explicit `mode=` key in `--cache-config` selects v2.
+
+  Only explicit ``mode=`` keys are inspected; an omitted `mode` returns `False` even when
+  `auto=true` is set (the GPU CI `cache` cell is pinned to v1 by default).
+
+  :param cache_config: ``--cache-config`` string.
+  :returns: `True` when an explicit `mode` key is `v2` or `block`, otherwise `False`.
+  """
+  for tok in cache_config.split(","):
+    if "=" in tok:
+      key, value = tok.split("=", 1)
+      if key.strip().lower() == "mode" and value.strip().lower() in ("v2", "block"):
+        return True
+  return False
+
+
+def _cache_config_auto(cache_config):
+  """Return whether an explicit `auto=true` key is present in `--cache-config`.
+
+  :param cache_config: ``--cache-config`` string.
+  :returns: `True` when an explicit `auto` key is set to a truthy word, otherwise `False`.
+  """
+  for tok in cache_config.split(","):
+    if "=" in tok:
+      key, value = tok.split("=", 1)
+      if key.strip().lower() == "auto" and value.strip().lower() in ("1", "true", "yes", "on"):
+        return True
+  return False
+
+
+def _context_matches_stack(ctx, stack_name):
+  """Return whether a v2 context name belongs to a stack (`<stack>_<numeric_id>`).
+
+  Context names are generated as ``f"{stack_name}_{hash(id(blocks))}"``, so splitting at
+  the last underscore avoids `blocks` matching `blocks_2_123`.
+
+  :param ctx: Context name from a `Cache V2 Stats` line.
+  :param stack_name: Stack name from an `Auto selected stack` line.
+  :returns: `True` when `ctx` has the exact `<stack_name>_<digits>` shape.
+  """
+  stem, sep, suffix = ctx.rpartition("_")
+  return bool(sep and suffix.isdigit() and stem == stack_name)
+
+
 def build_cells(g0, g1, cache_config, args):
-  """Build the ordered 5-cell specification list for one model.
+  """Build the ordered 7-cell specification list for one model.
 
   :param g0: First physical GPU index string.
   :param g1: Second physical GPU index string.
-  :param cache_config: Value for ``--cache-config``.
+  :param cache_config: Base value for ``--cache-config``.
   :param args: Parsed argument namespace carrying thresholds.
   :returns: List of cell specification dicts.
   """
+  cache_is_v2 = _cache_config_is_v2(cache_config)
+  cache_forbid_auto = not _cache_config_auto(cache_config)
   return [
     {
       "kind": "baseline",
@@ -215,6 +332,9 @@ def build_cells(g0, g1, cache_config, args):
       "min_ssim": None,
       "expect_cache": False,
       "expect_compile": False,
+      "expect_v2": False,
+      "expect_auto": False,
+      "forbid_auto": True,
       "require_opt_contains": [],
       "require_opt_absent": ["DBCache", "Ulysses2", "float8_per_row"],
       "timeout_s": 20 * 60,
@@ -229,6 +349,9 @@ def build_cells(g0, g1, cache_config, args):
       "min_ssim": args.min_ssim_ulysses_baseline,
       "expect_cache": False,
       "expect_compile": False,
+      "expect_v2": False,
+      "expect_auto": False,
+      "forbid_auto": True,
       "require_opt_contains": ["Ulysses2"],
       "require_opt_absent": ["DBCache", "float8_per_row"],
       "timeout_s": 20 * 60,
@@ -243,6 +366,45 @@ def build_cells(g0, g1, cache_config, args):
       "min_ssim": args.min_ssim_cache,
       "expect_cache": True,
       "expect_compile": False,
+      "expect_v2": cache_is_v2,
+      "expect_auto": False,
+      "forbid_auto": cache_forbid_auto,
+      "require_opt_contains": ["DBCache"],
+      "require_opt_absent": ["float8_per_row", "Ulysses2"],
+      "timeout_s": 20 * 60,
+    },
+    {
+      "kind": "cache_v2",
+      "gpus": g0,
+      "dual": False,
+      "extra": ["--cache-config",
+                with_cache_overrides(cache_config, mode="v2", auto="false")],
+      "ref": "baseline",
+      "min_psnr": args.min_psnr_cache,
+      "min_ssim": args.min_ssim_cache,
+      "expect_cache": True,
+      "expect_compile": False,
+      "expect_v2": True,
+      "expect_auto": False,
+      "forbid_auto": True,
+      "require_opt_contains": ["DBCache"],
+      "require_opt_absent": ["float8_per_row", "Ulysses2"],
+      "timeout_s": 20 * 60,
+    },
+    {
+      "kind": "auto_v2",
+      "gpus": g0,
+      "dual": False,
+      "extra": ["--cache-config",
+                with_cache_overrides(cache_config, mode="v2", auto="true")],
+      "ref": "baseline",
+      "min_psnr": args.min_psnr_cache,
+      "min_ssim": args.min_ssim_cache,
+      "expect_cache": True,
+      "expect_compile": False,
+      "expect_v2": True,
+      "expect_auto": True,
+      "forbid_auto": False,
       "require_opt_contains": ["DBCache"],
       "require_opt_absent": ["float8_per_row", "Ulysses2"],
       "timeout_s": 20 * 60,
@@ -269,6 +431,12 @@ def build_cells(g0, g1, cache_config, args):
       "expect_cache":
       False,
       "expect_compile":
+      True,
+      "expect_v2":
+      False,
+      "expect_auto":
+      False,
+      "forbid_auto":
       True,
       "require_opt_contains": ["float8_per_row"],
       "require_opt_absent": ["DBCache", "Ulysses2"],
@@ -302,12 +470,92 @@ def build_cells(g0, g1, cache_config, args):
       True,
       "expect_compile":
       True,
+      "expect_v2":
+      cache_is_v2,
+      "expect_auto":
+      False,
+      "forbid_auto":
+      cache_forbid_auto,
       "require_opt_contains": ["Ulysses2", "DBCache", "float8_per_row"],
       "require_opt_absent": [],
       "timeout_s":
       40 * 60,
     },
   ]
+
+
+def evaluate_runtime_gates(cell, metrics):
+  """Evaluate non-image runtime gates for one cell against parsed log metrics.
+
+  :param cell: Cell specification dict from `build_cells`.
+  :param metrics: Metrics dictionary as returned by `parse_log_metrics`.
+  :returns: List of failure messages (empty when every runtime gate passes).
+  """
+  errors = []
+  opt = metrics.get("optimization", "")
+  if not opt:
+    errors.append("Optimization tag not found in log")
+  if cell["expect_compile"]:
+    if not (opt == "C1" or opt.startswith("C1_")):
+      errors.append(f"compile cell expected C1 Optimization tag, got '{opt}'")
+    if metrics.get("compile_log_lines", 0) <= 0:
+      errors.append("compile log line 'Compiling repeated blocks in transformer' not found")
+  else:
+    if not (opt == "C0" or opt.startswith("C0_")):
+      errors.append(f"non-compile cell expected C0 Optimization tag, got '{opt}'")
+    if metrics.get("compile_log_lines", 0) > 0:
+      errors.append("non-compile cell logged transformer compilation unexpectedly")
+  for token in cell["require_opt_contains"]:
+    if token not in opt:
+      errors.append(f"Optimization tag missing '{token}' (got '{opt}')")
+  for token in cell["require_opt_absent"]:
+    if token in opt:
+      errors.append(f"Optimization tag unexpectedly contains '{token}' (got '{opt}')")
+
+  cache_steps = metrics.get("cache_steps")
+  if cell["expect_cache"]:
+    if cache_steps is None or cache_steps <= 0:
+      errors.append(f"Cache Steps not > 0 (table value={cache_steps})")
+    s_tag = metrics.get("s_tag_steps")
+    if s_tag is not None and s_tag <= 0:
+      errors.append(f"_S tag step count not > 0 ({s_tag})")
+  elif cache_steps is not None and cache_steps > 0:
+    errors.append(f"non-cache cell unexpectedly cached {cache_steps} steps")
+
+  has_v2_tag = bool(V2_TAG_RE.search(opt))
+  v2_active_count = metrics.get("v2_active_count", 0)
+  skipping_contexts = metrics.get("v2_skipping_contexts") or []
+  stats_contexts = metrics.get("v2_stats_contexts", skipping_contexts) or []
+  if cell.get("expect_v2", False):
+    if not has_v2_tag:
+      errors.append(f"v2 cell expected 'V2' Optimization tag segment (got '{opt}')")
+    if v2_active_count <= 0:
+      errors.append("v2 cell did not log 'Cache V2 active on ...' (cache v2 never activated)")
+    if not skipping_contexts:
+      errors.append("v2 cell showed no physical block skipping in 'Cache V2 Stats' "
+                    "(need compute_blocks < dispatch_blocks with cached_steps > 0)")
+    non_skipping = [ctx for ctx in stats_contexts if ctx not in skipping_contexts]
+    if non_skipping:
+      errors.append(
+        f"v2 contexts without physical block skipping in 'Cache V2 Stats': {non_skipping}")
+  else:
+    if has_v2_tag:
+      errors.append(f"non-v2 cell unexpectedly has 'V2' Optimization tag segment (got '{opt}')")
+    if v2_active_count > 0:
+      errors.append("non-v2 cell unexpectedly logged 'Cache V2 active on ...'")
+
+  auto_stacks = metrics.get("auto_selected_stacks") or []
+  if cell.get("forbid_auto", False) and auto_stacks:
+    errors.append("cell with auto disabled unexpectedly logged 'Auto selected stack ...' lines")
+  if cell.get("expect_auto", False):
+    if not auto_stacks:
+      errors.append("auto cell did not log any 'Auto selected stack ...' line")
+    for stack_name in auto_stacks:
+      matched = any(_context_matches_stack(ctx, stack_name) for ctx in skipping_contexts)
+      if not matched:
+        errors.append(
+          f"auto-selected stack '{stack_name}' showed no physical block skipping in v2 stats")
+  return errors
 
 
 def blank_record(cell, model_key, status):
@@ -343,6 +591,10 @@ def blank_record(cell, model_key, status):
     "cache_steps": None,
     "s_tag_steps": None,
     "compile_log_lines": 0,
+    "v2_active_count": 0,
+    "v2_stats_contexts": [],
+    "v2_skipping_contexts": [],
+    "auto_selected_stacks": [],
     "errors": [],
   }
 
@@ -456,35 +708,7 @@ def run_one_cell(cell, model_key, model_dir, args, out_dir, results_by_kind, dea
     errors.append(f"exit code {returncode}")
 
   metrics = parse_log_metrics(log_path)
-  opt = metrics["optimization"]
-  if not opt:
-    errors.append("Optimization tag not found in log")
-  if cell["expect_compile"]:
-    if not (opt == "C1" or opt.startswith("C1_")):
-      errors.append(f"compile cell expected C1 Optimization tag, got '{opt}'")
-    if metrics["compile_log_lines"] <= 0:
-      errors.append("compile log line 'Compiling repeated blocks in transformer' not found")
-  else:
-    if not (opt == "C0" or opt.startswith("C0_")):
-      errors.append(f"non-compile cell expected C0 Optimization tag, got '{opt}'")
-    if metrics["compile_log_lines"] > 0:
-      errors.append("non-compile cell logged transformer compilation unexpectedly")
-  for token in cell["require_opt_contains"]:
-    if token not in opt:
-      errors.append(f"Optimization tag missing '{token}' (got '{opt}')")
-  for token in cell["require_opt_absent"]:
-    if token in opt:
-      errors.append(f"Optimization tag unexpectedly contains '{token}' (got '{opt}')")
-
-  if cell["expect_cache"]:
-    cs = metrics["cache_steps"]
-    if cs is None or cs <= 0:
-      errors.append(f"Cache Steps not > 0 (table value={cs})")
-    s_tag = metrics["s_tag_steps"]
-    if s_tag is not None and s_tag <= 0:
-      errors.append(f"_S tag step count not > 0 ({s_tag})")
-  elif metrics["cache_steps"] is not None and metrics["cache_steps"] > 0:
-    errors.append(f"non-cache cell unexpectedly cached {metrics['cache_steps']} steps")
+  errors.extend(evaluate_runtime_gates(cell, metrics))
 
   png_ok = False
   shape = None

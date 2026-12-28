@@ -18,6 +18,7 @@ DEFAULT_GPUS="${DEFAULT_GPUS:-0,1}"
 ALLOW_FORK="${ALLOW_FORK:-true}"
 BOT_LOGIN="${BOT_LOGIN:-github-actions[bot]}"
 ACK_MARKER="<!-- cache-dit-gpu-ci:ack -->"
+CHECK_RUN_NAME="GPU CI / matrix"
 
 emit() {
   local key="$1" value="$2"
@@ -268,10 +269,60 @@ if [ -n "$PR" ]; then
   fi
 fi
 
+# Create the PR Checks entry on the PR head commit after the ack comment succeeded (an
+# issue_comment workflow run itself sits on main and never enters the PR Checks list).
+# Only the Actions GITHUB_TOKEN can create Check Runs (PAT/OAuth get 403). Creation is
+# idempotent via external_id and fail-open: GPU CI still runs and reports in PR comments
+# if this fails, and post_result.sh notes the missing Check Run in its sticky comment.
+RUN_URL="${GITHUB_SERVER_URL}/${REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+CHECK_RUN_ID=""
+if [ -n "$PR" ]; then
+  external_id="cache-dit-gpu-ci:${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}"
+  started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  check_err="${RUNNER_TEMP:-/tmp}/gpu-ci-check-run-${GITHUB_RUN_ID}.err"
+  check_payload="${RUNNER_TEMP:-/tmp}/gpu-ci-check-create-${GITHUB_RUN_ID}.json"
+  jq -n \
+    --arg name "$CHECK_RUN_NAME" \
+    --arg head_sha "$SHA" \
+    --arg status "in_progress" \
+    --arg details_url "$RUN_URL" \
+    --arg external_id "$external_id" \
+    --arg started_at "$started_at" \
+    --arg summary "GPU CI is running for commit ${SHA}. See ${RUN_URL}" \
+    '{name: $name, head_sha: $head_sha, status: $status, details_url: $details_url, external_id: $external_id, started_at: $started_at, output: {title: "GPU CI running", summary: $summary}}' \
+    > "$check_payload"
+
+  for attempt in 1 2 3; do
+    ids_out="$(gh api "repos/${REPOSITORY}/commits/${SHA}/check-runs" --method GET --paginate \
+      -f "check_name=${CHECK_RUN_NAME}" -f filter=all -f per_page=100 \
+      -H "Content-Type: application/json" \
+      --jq ".check_runs[] | select(.external_id == \"${external_id}\") | .id" 2>"$check_err" || true)"
+    CHECK_RUN_ID="${ids_out%%$'\n'*}"
+    CHECK_RUN_ID="${CHECK_RUN_ID//[[:space:]]/}"
+    if [ -z "$CHECK_RUN_ID" ]; then
+      CHECK_RUN_ID="$(gh api "repos/${REPOSITORY}/check-runs" -X POST \
+        -H "Content-Type: application/json" \
+        --input "$check_payload" --jq .id 2>"$check_err" || true)"
+    fi
+    if [[ "$CHECK_RUN_ID" =~ ^[0-9]+$ ]]; then
+      break
+    fi
+    CHECK_RUN_ID=""
+    [ "$attempt" -lt 3 ] && sleep 2
+  done
+
+  if [[ ! "$CHECK_RUN_ID" =~ ^[0-9]+$ ]]; then
+    CHECK_RUN_ID=""
+    echo "::warning::Could not create GitHub Check Run '${CHECK_RUN_NAME}' on ${SHA}; GPU CI still runs and reports in PR comments."
+    cat "$check_err" >&2 || true
+  fi
+fi
+
 emit run true
 emit pr "$PR"
 emit sha "$SHA"
 emit gpus "$GPUS"
 emit recreate_env "$RECREATE_ENV"
 emit actor "$ACTOR"
+emit check_run_id "$CHECK_RUN_ID"
 echo "queued GPU CI at ${SHA} on GPUs ${GPUS} (PR=${PR:-none})"
