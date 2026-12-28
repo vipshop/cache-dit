@@ -5,9 +5,16 @@ manager, the mocked transformer). These tests pin the ownership rules that keep 
 downstream `CachedAdapter` subclasses and repeated enable/disable cycles from crashing, or from
 silently leaving the cache disabled.
 """
+import argparse
 import functools
+import importlib.util
 import inspect
+import json
+import os
+import shutil
+import subprocess
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -2392,3 +2399,797 @@ def test_snapshot_failure_degrades_without_breaking_forward(mode, monkeypatch, c
     assert len(warns) == 1
   finally:
     cache_dit.disable_cache(adapter)
+
+
+_FAKE_GH_PY = '''#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+
+
+def _method_and_path(args):
+  method = None
+  if "-X" in args:
+    method = args[args.index("-X") + 1]
+  elif "--method" in args:
+    method = args[args.index("--method") + 1]
+  elif any(a in ("-f", "-F") for a in args):
+    method = "POST"
+  else:
+    method = "GET"
+  path = next((a for a in args if a.startswith("repos/")), "")
+  return method, path
+
+
+def _load_state():
+  p = os.environ.get("FAKE_GH_STATE", "")
+  if p and os.path.isfile(p):
+    return json.loads(open(p, encoding="utf-8").read())
+  return {}
+
+
+def _save_state(state):
+  p = os.environ.get("FAKE_GH_STATE", "")
+  if p:
+    with open(p, "w", encoding="utf-8") as fh:
+      fh.write(json.dumps(state))
+
+
+def main():
+  args = sys.argv[1:]
+  record = {"args": args}
+  if "--input" in args:
+    p = args[args.index("--input") + 1]
+    if p != "-" and os.path.isfile(p):
+      record["body"] = json.loads(open(p, encoding="utf-8").read())
+  fields = {}
+  for i, a in enumerate(args[:-1]):
+    if a in ("-f", "-F"):
+      kv = args[i + 1]
+      if "=" in kv:
+        k, v = kv.split("=", 1)
+        if a == "-F" and v.startswith("@") and os.path.isfile(v[1:]):
+          v = open(v[1:], encoding="utf-8").read()
+        fields[k] = v
+  if fields:
+    record["fields"] = fields
+  with open(os.environ["GH_CALLS_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(record) + "\\n")
+
+  state = _load_state()
+  method, raw_path = _method_and_path(args)
+  path = raw_path.split("?", 1)[0]
+  sha = os.environ.get("FAKE_GH_SHA", "a" * 40)
+  if args and args[0] == "pr" and "view" in args:
+    raw = {
+      "state": os.environ.get("FAKE_GH_PR_STATE", "OPEN"),
+      "isCrossRepository": False,
+      "headRefOid": sha,
+    }
+  elif "/permission" in path:
+    raw = {"role_name": "admin"}
+  elif path.endswith("/check-runs") and method == "POST":
+    if "--input" not in args:
+      sys.stderr.write("fake gh: POST on check-runs list endpoint is invalid\\n")
+      sys.exit(2)
+    if os.environ.get("FAKE_GH_FAIL_CHECK_CREATE") == "1":
+      sys.stderr.write("gh: Resource not accessible by integration (HTTP 403)\\n")
+      sys.exit(1)
+    if os.environ.get("FAKE_GH_FAIL_CHECK_CREATE_ONCE") == "1" and not state.get("create_timed_out"):
+      state["create_timed_out"] = True
+      created = state.setdefault("created_checks", [])
+      created.append({
+        "id": 777,
+        "external_id": (record.get("body") or {}).get("external_id", ""),
+      })
+      _save_state(state)
+      sys.stderr.write("fake gh: simulated client timeout after server created check run\\n")
+      sys.exit(1)
+    created = state.setdefault("created_checks", [])
+    created.append({
+      "id": 777,
+      "external_id": (record.get("body") or {}).get("external_id", ""),
+    })
+    _save_state(state)
+    raw = {"id": 777}
+  elif path.endswith("/check-runs") and method == "GET":
+    raw = {
+      "check_runs": json.loads(os.environ.get("FAKE_GH_EXISTING_CHECKS", "[]"))
+      + state.get("created_checks", []),
+    }
+  elif "/check-runs/" in path and method == "PATCH":
+    fail_mode = os.environ.get("FAKE_GH_FAIL_CHECK_PATCH", "")
+    if fail_mode == "always":
+      sys.stderr.write("fake gh: simulated HTTP 500 on PATCH\\n")
+      sys.exit(1)
+    if fail_mode == "reject_summary" and len((record.get("body") or {}).get("output", {}).get("summary", "")) > 1000:
+      sys.stderr.write("fake gh: simulated 422 on large output summary\\n")
+      sys.exit(1)
+    if fail_mode == "once" and not state.get("patch_failed_once"):
+      state["patch_failed_once"] = True
+      _save_state(state)
+      sys.stderr.write("fake gh: simulated transient HTTP 500 on first PATCH\\n")
+      sys.exit(1)
+    raw = {"id": int(path.rsplit("/", 1)[-1])}
+  elif path.endswith("/comments") and method == "GET":
+    raw = json.loads(os.environ.get("FAKE_GH_EXISTING_COMMENTS", "[]"))
+  elif "/comments" in path:
+    raw = {"id": 888}
+  elif "/commits/" in path:
+    raw = {"sha": sha}
+  else:
+    raw = []
+
+  if "--jq" in args:
+    expr = args[args.index("--jq") + 1]
+    proc = subprocess.run(["jq", "-r", expr], input=json.dumps(raw), text=True, capture_output=True)
+    if proc.returncode != 0:
+      sys.stderr.write(proc.stderr)
+      sys.exit(proc.returncode)
+    sys.stdout.write(proc.stdout)
+  else:
+    sys.stdout.write(json.dumps(raw))
+
+
+if __name__ == "__main__":
+  main()
+'''
+
+
+def _gh_call_method(call):
+  args = call["args"]
+  if "-X" in args:
+    return args[args.index("-X") + 1]
+  if "--method" in args:
+    return args[args.index("--method") + 1]
+  return "POST" if any(a in ("-f", "-F") for a in args) else "GET"
+
+
+def _gpu_ci_script_dir():
+  return Path(__file__).resolve().parents[2] / ".github" / "scripts" / "gpu-ci"
+
+
+def _load_run_matrix():
+  script = _gpu_ci_script_dir() / "run_matrix.py"
+  spec = importlib.util.spec_from_file_location("gpu_ci_run_matrix_tests", script)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  return module
+
+
+def _gpu_ci_threshold_args():
+  return argparse.Namespace(
+    python="python3",
+    min_psnr_ulysses_baseline=20.0,
+    min_psnr_cache=24.0,
+    min_psnr_fp8_compile=18.0,
+    min_psnr_ulysses_combo=17.0,
+    min_ssim_ulysses_baseline=0.85,
+    min_ssim_cache=0.85,
+    min_ssim_fp8_compile=0.82,
+    min_ssim_ulysses_combo=0.82,
+  )
+
+
+_HAS_SHELL_DEPS = all(shutil.which(cmd) is not None for cmd in ("bash", "jq", "python3"))
+
+
+def _install_fake_gh(tmp_path, monkeypatch):
+  tmp_path.mkdir(parents=True, exist_ok=True)
+  gh_path = tmp_path / "gh"
+  gh_path.write_text(_FAKE_GH_PY, encoding="utf-8")
+  gh_path.chmod(0o755)
+  calls_log = tmp_path / "gh_calls.jsonl"
+  calls_log.write_text("", encoding="utf-8")
+  monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+  monkeypatch.setenv("GH_CALLS_LOG", str(calls_log))
+  monkeypatch.setenv("FAKE_GH_STATE", str(tmp_path / "fake_gh_state.json"))
+  monkeypatch.setenv("FAKE_GH_SHA", "a" * 40)
+  return calls_log
+
+
+def _read_gh_calls(calls_log):
+  return [
+    json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()
+  ]
+
+
+def _v1_cache_metrics():
+  return {
+    "optimization": "C0_DBCache_F1B0_W8I1M0MC3_R0.12_CFG0_T0O0_S12",
+    "inference_time_s": 8.5,
+    "cache_steps": 12,
+    "s_tag_steps": 12,
+    "compile_log_lines": 0,
+    "v2_active_count": 0,
+    "v2_stats_contexts": [],
+    "v2_skipping_contexts": [],
+    "auto_selected_stacks": [],
+  }
+
+
+def _v2_auto_metrics():
+  metrics = _v1_cache_metrics()
+  metrics.update({
+    "optimization":
+    "C0_DBCache_F1B0_W8I1M0MC3_R0.12_CFG0_V2_T0O0_S12",
+    "v2_active_count":
+    1,
+    "v2_stats_contexts": [
+      "single_transformer_blocks_222",
+      "transformer_blocks_111",
+    ],
+    "v2_skipping_contexts": [
+      "single_transformer_blocks_222",
+      "transformer_blocks_111",
+    ],
+    "auto_selected_stacks": ["transformer_blocks", "single_transformer_blocks"],
+  })
+  return metrics
+
+
+def _post_result_env(tmp_path, monkeypatch, gpu_result="success", check_run_id="777"):
+  calls_log = _install_fake_gh(tmp_path / "bin", monkeypatch)
+  runner_temp = tmp_path / "runner_temp"
+  runner_temp.mkdir(exist_ok=True)
+  results_dir = tmp_path / "results"
+  results_dir.mkdir(exist_ok=True)
+  (results_dir / "summary.md").write_text(
+    "### GPU CI matrix — PASS\n\n| Model | Cell | Details |\n|---|---|---|\n| flux | cache_v2 | <script>x</script> [link](https://evil.example) |\n",
+    encoding="utf-8",
+  )
+  n_pass = 14 if gpu_result == "success" else (3 if gpu_result == "failure" else 0)
+  cells_payload = [{"passed": i < n_pass} for i in range(14)]
+  (results_dir / "summary.json").write_text(json.dumps({"cells": cells_payload}), encoding="utf-8")
+  env = {
+    "GH_TOKEN": "dummy-token",
+    "REPOSITORY": "vipshop/cache-dit",
+    "PR": "123",
+    "GPU_RESULT": gpu_result,
+    "RUN_URL": "https://github.com/vipshop/cache-dit/actions/runs/12345",
+    "HEAD_SHA": "b" * 40,
+    "RESULTS_DIR": str(results_dir),
+    "RUNNER_TEMP": str(runner_temp),
+    "CHECK_RUN_ID": check_run_id,
+  }
+  return env, calls_log
+
+
+def test_gpu_ci_run_matrix_cell_specs_and_cache_overrides():
+  rm = _load_run_matrix()
+  args = _gpu_ci_threshold_args()
+  cells = rm.build_cells("4", "5", "DBCache", args)
+  kinds = [c["kind"] for c in cells]
+  assert kinds == [
+    "baseline",
+    "ulysses2_baseline",
+    "cache",
+    "cache_v2",
+    "auto_v2",
+    "fp8_compile",
+    "ulysses2_cache_fp8_compile",
+  ]
+  by_kind = {c["kind"]: c for c in cells}
+  assert by_kind["cache"]["extra"] == ["--cache-config", "DBCache"]
+  assert by_kind["cache"]["expect_v2"] is False and by_kind["cache"]["forbid_auto"] is True
+  assert by_kind["cache_v2"]["extra"] == ["--cache-config", "type=DBCache,mode=v2,auto=false"]
+  assert by_kind["cache_v2"]["expect_v2"] is True and by_kind["cache_v2"]["expect_auto"] is False
+  assert by_kind["cache_v2"]["forbid_auto"] is True
+  assert by_kind["auto_v2"]["extra"] == ["--cache-config", "type=DBCache,mode=v2,auto=true"]
+  assert by_kind["auto_v2"]["expect_v2"] is True and by_kind["auto_v2"]["expect_auto"] is True
+  assert by_kind["auto_v2"]["forbid_auto"] is False
+  for kind in ("cache_v2", "auto_v2"):
+    c = by_kind[kind]
+    assert c["ref"] == "baseline" and c["dual"] is False
+    assert c["min_psnr"] == args.min_psnr_cache and c["min_ssim"] == args.min_ssim_cache
+    assert c["expect_cache"] is True and c["expect_compile"] is False
+
+  got = rm.with_cache_overrides("DBCache,rdt=0.2", mode="v2", auto="true")
+  assert got == "type=DBCache,rdt=0.2,mode=v2,auto=true"
+  got = rm.with_cache_overrides("SeaCache,rdt=0.1", mode="v2", auto="false")
+  assert got == "type=SeaCache,rdt=0.1,mode=v2,auto=false"
+  got = rm.with_cache_overrides("type=DBCache,mode=v1,auto=true", mode="v2", auto="false")
+  assert got == "type=DBCache,mode=v2,auto=false"
+
+  v2_override_cells = rm.build_cells("4", "5", "type=DBCache,mode=v2", args)
+  v2_by_kind = {c["kind"]: c for c in v2_override_cells}
+  assert v2_by_kind["cache"]["expect_v2"] is True
+  assert v2_by_kind["ulysses2_cache_fp8_compile"]["expect_v2"] is True
+  assert v2_by_kind["baseline"]["expect_v2"] is False
+  auto_override = rm.build_cells("4", "5", "DBCache,auto=true", args)
+  assert auto_override[2]["forbid_auto"] is False and auto_override[2]["expect_v2"] is False
+
+
+def test_gpu_ci_parse_log_metrics_rank_and_marker_filters(tmp_path):
+  rm = _load_run_matrix()
+  lines = [
+    "\x1b[32m[12-29 00:26:19] [Cache-DiT]\x1b[0m Cache V2 pending on ToyModel: stacks=['a']",
+    "[12-29 00:26:20] [Cache-DiT] Cache V2 active on ToyModel: 4 block dispatcher(s) installed.\r",
+    "[rank1]: [12-29 00:26:20] [Cache-DiT] Cache V2 active on ToyModel: 4 block dispatcher(s) installed.",
+    "(DiTWorker pid=12345) [12-29 00:26:20] [Cache-DiT] Auto selected stack 'ray_rank0_stack': ToyBlock x4, pattern X.",
+    "[rank1]: [12-29 00:26:21] [Cache-DiT] Auto selected stack 'fake_stack': ToyBlock x4",
+    "[12-29 00:26:21] [Cache-DiT] Auto selected stack 'blk_a': ToyBlock x4, pattern X.",
+    "[12-29 00:26:21] [Cache-DiT] Auto selected stack 'blk_a': ToyBlock x4, pattern X.",
+    "[12-29 00:26:21] [Cache-DiT] Auto selected stack 'blk_b': ToyBlock x4, pattern X.",
+    "[12-29 00:26:22] [Cache-DiT] Cache V2 Stats: ToyModel, context=blk_a_111, dispatch_blocks=100, compute_blocks=100, decisions=4, cached_steps=3, forced_compute_passes=0",
+    "[12-29 00:26:23] [Cache-DiT] Cache V2 Stats: ToyModel, context=blk_a_111, dispatch_blocks=200, compute_blocks=150, decisions=8, cached_steps=6, forced_compute_passes=0",
+    "[12-29 00:26:23] [Cache-DiT] Cache V2 Stats: ToyModel, context=blk_b_222, dispatch_blocks=200, compute_blocks=200, decisions=8, cached_steps=0, forced_compute_passes=8",
+    "[rank1]: [12-29 00:26:23] [Cache-DiT] Cache V2 Stats: ToyModel, context=evil_ctx, dispatch_blocks=200, compute_blocks=10, decisions=8, cached_steps=6",
+    "- Optimization: C0_DBCache_F1B0_W8I1M0MC3_R0.12_CFG0_V2_T0O0_S6",
+    "| Cache Steps | Diffs P00 |",
+    "|---|---|",
+    "| 6 | 0.1 |",
+    "plain non-table line",
+  ]
+  log_path = tmp_path / "sample.log"
+  log_path.write_bytes("\r\n".join(lines).encode("utf-8"))
+  m = rm.parse_log_metrics(log_path)
+  assert m["v2_active_count"] == 1, "pending and non-rank0 lines must not count as v2 active"
+  assert m["v2_stats_contexts"] == ["blk_a_111", "blk_b_222"], "rank1 stats must be ignored"
+  assert m["v2_skipping_contexts"] == ["blk_a_111"], "compute==dispatch or cached=0 must not count"
+  assert m["auto_selected_stacks"] == ["ray_rank0_stack", "blk_a", "blk_b"]
+  assert m["cache_steps"] == 6 and m["s_tag_steps"] == 6
+
+  cells = {c["kind"]: c for c in rm.build_cells("4", "5", "DBCache", _gpu_ci_threshold_args())}
+  # blk_b_222 reported Stats without skipping -> cache_v2 rejects it even though blk_a_111 skipped.
+  assert rm.evaluate_runtime_gates(cells["cache_v2"], m) != []
+  only_a = dict(m, v2_stats_contexts=["blk_a_111"], auto_selected_stacks=[])
+  assert rm.evaluate_runtime_gates(cells["cache_v2"], only_a) == []
+
+
+def test_gpu_ci_evaluate_runtime_gates_positive_and_false_green_controls():
+  rm = _load_run_matrix()
+  cells = {c["kind"]: c for c in rm.build_cells("4", "5", "DBCache", _gpu_ci_threshold_args())}
+  v1_m = _v1_cache_metrics()
+  v2_auto_m = _v2_auto_metrics()
+  v2_plain_m = dict(
+    v1_m,
+    optimization="C0_DBCache_F1B0_W8I1M0MC3_R0.12_CFG0_V2_T0O0_S12",
+    v2_active_count=1,
+    v2_stats_contexts=["transformer_blocks_111"],
+    v2_skipping_contexts=["transformer_blocks_111"],
+  )
+
+  assert rm.evaluate_runtime_gates(cells["cache"], v1_m) == []
+  assert rm.evaluate_runtime_gates(cells["cache_v2"], v2_plain_m) == []
+  assert rm.evaluate_runtime_gates(cells["auto_v2"], v2_auto_m) == []
+
+  # Silent fallback to v1: DBCache tag and Cache Steps>0 are still present, v2 gates must fail.
+  assert rm.evaluate_runtime_gates(cells["cache_v2"], v1_m) != []
+  assert rm.evaluate_runtime_gates(cells["auto_v2"], v1_m) != []
+  # V1 cache cell must also reject a silent flip to v2; auto_v2 rejects non-auto v2.
+  assert rm.evaluate_runtime_gates(cells["cache"], v2_plain_m) != []
+  assert rm.evaluate_runtime_gates(cells["auto_v2"], v2_plain_m) != []
+
+  # auto=false cell that actually ran auto probing must fail forbid_auto even with V2 active.
+  assert rm.evaluate_runtime_gates(cells["cache_v2"], v2_auto_m) != []
+
+  # Auto selected two stacks but only one physically skipped -> both gates fail.
+  partial_skip = dict(v2_auto_m, v2_skipping_contexts=["transformer_blocks_111"])
+  errs = rm.evaluate_runtime_gates(cells["auto_v2"], partial_skip)
+  assert any("single_transformer_blocks" in e for e in errs)
+  assert rm.evaluate_runtime_gates(cells["cache_v2"], partial_skip) != []
+
+  # Stack-name prefix collision: stack 'blocks' must not match context 'blocks_2_123'.
+  collision = dict(
+    v2_auto_m,
+    auto_selected_stacks=["blocks"],
+    v2_stats_contexts=["blocks_2_123"],
+    v2_skipping_contexts=["blocks_2_123"],
+  )
+  assert rm.evaluate_runtime_gates(cells["auto_v2"], collision) != []
+  exact_dotted = dict(
+    v2_auto_m,
+    auto_selected_stacks=["blocks_2"],
+    v2_stats_contexts=["blocks_2_123"],
+    v2_skipping_contexts=["blocks_2_123"],
+  )
+  assert rm.evaluate_runtime_gates(cells["auto_v2"], exact_dotted) == []
+
+  # Tag claims V2 and active log exists, but all dispatched blocks ran -> fail.
+  no_skip = dict(v2_plain_m, v2_skipping_contexts=[])
+  assert rm.evaluate_runtime_gates(cells["cache_v2"], no_skip) != []
+
+
+@pytest.mark.parametrize("cell_kind,overrides,expected", [
+  ("cache_v2", {
+    "optimization": ""
+  }, "Optimization tag not found in log"),
+  ("fp8_compile", {
+    "optimization": "C1_float8_per_row",
+    "compile_log_lines": 0
+  }, "compile log line 'Compiling repeated blocks in transformer' not found"),
+  ("cache_v2", {
+    "compile_log_lines": 2
+  }, "non-compile cell logged transformer compilation unexpectedly"),
+  ("cache", {
+    "s_tag_steps": 0
+  }, "_S tag step count not > 0 (0)"),
+  ("baseline", {
+    "cache_steps": 3
+  }, "non-cache cell unexpectedly cached 3 steps"),
+])
+def test_gpu_ci_legacy_gate_error_messages_pinned(cell_kind, overrides, expected):
+  rm = _load_run_matrix()
+  cells = {c["kind"]: c for c in rm.build_cells("4", "5", "DBCache", _gpu_ci_threshold_args())}
+  base = _v1_cache_metrics()
+  errs = rm.evaluate_runtime_gates(cells[cell_kind], dict(base, **overrides))
+  assert expected in errs
+
+
+def test_gpu_ci_run_one_cell_end_to_end_with_stubbed_subprocess(tmp_path, monkeypatch):
+  import time
+
+  import numpy as np
+  from PIL import Image
+
+  rm = _load_run_matrix()
+  cells = {c["kind"]: c for c in rm.build_cells("4", "5", "DBCache", _gpu_ci_threshold_args())}
+  checker = (np.indices((32, 32)).sum(axis=0) % 2 * 200).astype(np.uint8)
+  pixels = np.stack([checker, checker, checker], axis=-1)
+  base_img = tmp_path / "base.png"
+  Image.fromarray(pixels).save(base_img)
+  results_by_kind = {"baseline": {"image_path": str(base_img)}}
+
+  log_text = "\n".join([
+    "Cache V2 active on ToyModel: 8 block dispatcher(s) installed.",
+    "Cache V2 Stats: ToyModel, context=transformer_blocks_1, dispatch_blocks=200, compute_blocks=120, decisions=10, cached_steps=4, forced_compute_passes=0",
+    "| Cache Steps | Diffs P00 |",
+    "|---|---|",
+    "| 4 | 0.02 |",
+    "- Optimization: C0_DBCache_F1B0_W8I1M0MC3_R0.12_CFG0_V2_T0O0_S4",
+    "- Inference Time: 1.00s",
+  ]) + "\n"
+
+  def fake_run(cmd, cwd, env, log_path, timeout_s):
+    Path(log_path).write_text(log_text, encoding="utf-8")
+    save_idx = cmd.index("--save-path") + 1
+    Image.fromarray(pixels).save(cmd[save_idx])
+    assert env["CUDA_VISIBLE_DEVICES"] == "4"
+    return 0, False, 1.0
+
+  monkeypatch.setattr(rm, "run_cli_process", fake_run)
+  monkeypatch.setattr(rm, "compute_psnr", lambda a, b: 99.0)
+  monkeypatch.setattr(rm, "compute_ssim", lambda a, b: 0.99)
+
+  rec = rm.run_one_cell(cells["cache_v2"], "flux", tmp_path, _gpu_ci_threshold_args(), tmp_path,
+                        results_by_kind,
+                        time.monotonic() + 600)
+  assert rec["passed"] is True and rec["errors"] == []
+  assert rec["cache_steps"] == 4 and rec["v2_skipping_contexts"] == ["transformer_blocks_1"]
+
+  # Swap in a v1-looking log: the same cell fails its v2 gates and summary.json stays strict.
+  log_text = log_text.replace("C0_DBCache_F1B0_W8I1M0MC3_R0.12_CFG0_V2_T0O0_S4",
+                              "C0_DBCache_F1B0_W8I1M0MC3_R0.12_CFG0_T0O0_S4")
+  rec2 = rm.run_one_cell(cells["cache_v2"], "flux", tmp_path, _gpu_ci_threshold_args(), tmp_path,
+                         results_by_kind,
+                         time.monotonic() + 600)
+  assert rec2["passed"] is False and any("V2" in e for e in rec2["errors"])
+  rm.write_summary([rec, rec2], tmp_path, "unit-test context")
+  payload = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+  assert payload["passed"] is False and len(payload["cells"]) == 2
+  skipped = rm.blank_record(cells["auto_v2"], "flux", "skipped_deadline")
+  assert set(skipped) == set(rec)
+
+
+def _gate_env(tmp_path, monkeypatch, input_pr="123"):
+  calls_log = _install_fake_gh(tmp_path / "bin", monkeypatch)
+  runner_temp = tmp_path / "runner_temp"
+  runner_temp.mkdir(parents=True, exist_ok=True)
+  event_file = tmp_path / "event.json"
+  event_file.write_text(json.dumps({"sender": {"login": "DefTruth"}}), encoding="utf-8")
+  out_file = tmp_path / "github_output"
+  out_file.write_text("", encoding="utf-8")
+  env = {
+    "EVENT_NAME": "workflow_dispatch",
+    "EVENT_PATH": str(event_file),
+    "REPOSITORY": "vipshop/cache-dit",
+    "GITHUB_OUTPUT": str(out_file),
+    "GITHUB_SERVER_URL": "https://github.com",
+    "GITHUB_RUN_ID": "12345",
+    "GITHUB_RUN_ATTEMPT": "1",
+    "ALLOWED_USERS": "DefTruth",
+    "DEFAULT_GPUS": "4,5",
+    "SENDER_LOGIN": "DefTruth",
+    "INPUT_PR": input_pr,
+    "INPUT_REF": "main",
+    "INPUT_GPUS": "4,5",
+    "INPUT_RECREATE_ENV": "false",
+    "RUNNER_TEMP": str(runner_temp),
+    "GH_TOKEN": "dummy-token",
+  }
+  return env, out_file, calls_log
+
+
+def _parse_github_output(out_file):
+  result = {}
+  for line in out_file.read_text(encoding="utf-8").splitlines():
+    if "=" in line:
+      k, v = line.split("=", 1)
+      result[k] = v
+  return result
+
+
+@pytest.mark.skipif(not _HAS_SHELL_DEPS, reason="bash, jq and python3 are required")
+def test_gpu_ci_gate_creates_pr_check_run_and_is_idempotent(tmp_path, monkeypatch):
+  env, out_file, calls_log = _gate_env(tmp_path, monkeypatch, input_pr="123")
+  script = str(_gpu_ci_script_dir() / "gate.sh")
+
+  proc = subprocess.run(["bash", script], env={**os.environ, **env}, capture_output=True, text=True)
+  assert proc.returncode == 0, proc.stderr
+  out = _parse_github_output(out_file)
+  assert out["run"] == "true" and out["check_run_id"] == "777" and out["pr"] == "123"
+
+  calls = _read_gh_calls(calls_log)
+  creates = [
+    c for c in calls
+    if "repos/vipshop/cache-dit/check-runs" in c["args"] and _gh_call_method(c) == "POST"
+  ]
+  assert len(creates) == 1
+  body = creates[0]["body"]
+  assert body["name"] == "GPU CI / matrix" and body["head_sha"] == "a" * 40
+  assert body["status"] == "in_progress" and body["external_id"] == "cache-dit-gpu-ci:12345:1"
+  assert "Content-Type: application/json" in creates[0]["args"]
+  gets = [
+    c for c in calls if "/commits/" in " ".join(c["args"]) and "check-runs" in " ".join(c["args"])
+  ]
+  assert gets and all(_gh_call_method(c) == "GET" and "--method" in c["args"] for c in gets)
+  assert all(
+    c.get("fields") == {
+      "check_name": "GPU CI / matrix",
+      "filter": "all",
+      "per_page": "100"
+    } for c in gets)
+  ack_posts = [
+    c for c in calls
+    if "/issues/123/comments" in " ".join(c["args"]) and _gh_call_method(c) == "POST"
+  ]
+  assert len(ack_posts) == 1 and "GPU CI queued by @DefTruth" in ack_posts[0]["fields"]["body"]
+
+  # Retry with an existing check run carrying our external_id: reuse id, never POST again.
+  out_file.write_text("", encoding="utf-8")
+  calls_log.write_text("", encoding="utf-8")
+  Path(os.environ["FAKE_GH_STATE"]).unlink(missing_ok=True)
+  monkeypatch.setenv("FAKE_GH_EXISTING_CHECKS",
+                     json.dumps([{
+                       "id": 555,
+                       "external_id": "cache-dit-gpu-ci:12345:1",
+                     }]))
+  proc2 = subprocess.run(["bash", script],
+                         env={
+                           **os.environ,
+                           **env
+                         },
+                         capture_output=True,
+                         text=True)
+  assert proc2.returncode == 0, proc2.stderr
+  out2 = _parse_github_output(out_file)
+  assert out2["check_run_id"] == "555"
+  calls2 = _read_gh_calls(calls_log)
+  posts2 = [
+    c for c in calls2
+    if "repos/vipshop/cache-dit/check-runs" in c["args"] and _gh_call_method(c) == "POST"
+  ]
+  assert posts2 == []
+
+
+@pytest.mark.skipif(not _HAS_SHELL_DEPS, reason="bash, jq and python3 are required")
+def test_gpu_ci_gate_create_timeout_recovers_via_external_id_without_second_post(
+    tmp_path, monkeypatch):
+  env, out_file, calls_log = _gate_env(tmp_path, monkeypatch, input_pr="123")
+  monkeypatch.setenv("FAKE_GH_FAIL_CHECK_CREATE_ONCE", "1")
+  script = str(_gpu_ci_script_dir() / "gate.sh")
+  proc = subprocess.run(["bash", script], env={**os.environ, **env}, capture_output=True, text=True)
+  assert proc.returncode == 0, proc.stderr
+  assert _parse_github_output(out_file)["check_run_id"] == "777"
+  calls = _read_gh_calls(calls_log)
+  posts = [
+    c for c in calls
+    if "repos/vipshop/cache-dit/check-runs" in c["args"] and _gh_call_method(c) == "POST"
+  ]
+  gets = [
+    c for c in calls if "/commits/" in " ".join(c["args"]) and "check-runs" in " ".join(c["args"])
+  ]
+  assert len(posts) == 1, "timeout after server-side create must recover via GET, not re-POST"
+  assert len(gets) == 2
+
+
+@pytest.mark.skipif(not _HAS_SHELL_DEPS, reason="bash, jq and python3 are required")
+def test_gpu_ci_gate_issue_comment_production_path_and_dedupe(tmp_path, monkeypatch):
+  env, out_file, calls_log = _gate_env(tmp_path, monkeypatch, input_pr="")
+  env["EVENT_NAME"] = "issue_comment"
+  event_file = Path(env["EVENT_PATH"])
+  comment_payload = {
+    "issue": {
+      "number": 123,
+      "pull_request": {
+        "url": "https://api.github.com/repos/vipshop/cache-dit/pulls/123"
+      },
+    },
+    "comment": {
+      "body": "/run-gpu-ci",
+      "user": {
+        "login": "DefTruth"
+      },
+      "id": 987654,
+      "html_url": "https://github.com/vipshop/cache-dit/pull/123#issuecomment-987654",
+    },
+  }
+  event_file.write_text(json.dumps(comment_payload), encoding="utf-8")
+  script = str(_gpu_ci_script_dir() / "gate.sh")
+
+  proc = subprocess.run(["bash", script], env={**os.environ, **env}, capture_output=True, text=True)
+  assert proc.returncode == 0, proc.stderr
+  out = _parse_github_output(out_file)
+  assert out["run"] == "true" and out["pr"] == "123" and out["check_run_id"] == "777"
+  creates = [
+    c for c in _read_gh_calls(calls_log)
+    if "repos/vipshop/cache-dit/check-runs" in c["args"] and _gh_call_method(c) == "POST"
+  ]
+  assert len(creates) == 1 and creates[0]["body"]["head_sha"] == "a" * 40
+
+  # Non-command comment skips without creating a check run.
+  out_file.write_text("", encoding="utf-8")
+  calls_log.write_text("", encoding="utf-8")
+  Path(os.environ["FAKE_GH_STATE"]).unlink(missing_ok=True)
+  comment_payload["comment"]["body"] = "please mention /run-gpu-ci inline only"
+  event_file.write_text(json.dumps(comment_payload), encoding="utf-8")
+  proc2 = subprocess.run(["bash", script],
+                         env={
+                           **os.environ,
+                           **env
+                         },
+                         capture_output=True,
+                         text=True)
+  assert proc2.returncode == 0 and _parse_github_output(out_file).get("run") == "false"
+  assert all("check-runs" not in " ".join(c["args"]) for c in _read_gh_calls(calls_log))
+
+  # Duplicate delivery of an already-queued comment id skips via dedupe check.
+  out_file.write_text("", encoding="utf-8")
+  comment_payload["comment"]["body"] = "/run-gpu-ci"
+  event_file.write_text(json.dumps(comment_payload), encoding="utf-8")
+  monkeypatch.setenv(
+    "FAKE_GH_EXISTING_COMMENTS",
+    json.dumps([{
+      "id": 888,
+      "user": {
+        "login": "github-actions[bot]"
+      },
+      "body": "<!-- cache-dit-gpu-ci:ack -->\ncomment_id=987654\n",
+    }]))
+  proc3 = subprocess.run(["bash", script],
+                         env={
+                           **os.environ,
+                           **env
+                         },
+                         capture_output=True,
+                         text=True)
+  assert proc3.returncode == 0 and _parse_github_output(out_file).get("run") == "false"
+  assert all("check-runs" not in " ".join(c["args"]) for c in _read_gh_calls(calls_log))
+
+
+@pytest.mark.skipif(not _HAS_SHELL_DEPS, reason="bash, jq and python3 are required")
+def test_gpu_ci_gate_without_pr_or_check_permission_failure_still_runs(tmp_path, monkeypatch):
+  env, out_file, calls_log = _gate_env(tmp_path, monkeypatch, input_pr="")
+  script = str(_gpu_ci_script_dir() / "gate.sh")
+  proc = subprocess.run(["bash", script], env={**os.environ, **env}, capture_output=True, text=True)
+  assert proc.returncode == 0, proc.stderr
+  out = _parse_github_output(out_file)
+  assert out["run"] == "true" and out["check_run_id"] == ""
+  calls = _read_gh_calls(calls_log)
+  assert all("check-runs" not in " ".join(c["args"]) for c in calls)
+
+  # PR mode with failing Check Run creation: fail-open after ack comment succeeded.
+  out_file.write_text("", encoding="utf-8")
+  calls_log.write_text("", encoding="utf-8")
+  Path(os.environ["FAKE_GH_STATE"]).unlink(missing_ok=True)
+  monkeypatch.setenv("FAKE_GH_FAIL_CHECK_CREATE", "1")
+  env_pr = dict(env, INPUT_PR="123")
+  proc2 = subprocess.run(["bash", script],
+                         env={
+                           **os.environ,
+                           **env_pr
+                         },
+                         capture_output=True,
+                         text=True)
+  assert proc2.returncode == 0, proc2.stderr
+  out2 = _parse_github_output(out_file)
+  assert out2["run"] == "true" and out2["check_run_id"] == ""
+  assert "::warning::Could not create GitHub Check Run" in proc2.stdout
+  ack_posts = [
+    c for c in _read_gh_calls(calls_log)
+    if "/issues/123/comments" in " ".join(c["args"]) and _gh_call_method(c) == "POST"
+  ]
+  assert len(ack_posts) == 1
+
+
+@pytest.mark.skipif(not _HAS_SHELL_DEPS, reason="bash, jq and python3 are required")
+@pytest.mark.parametrize("gpu_result,expected_conclusion,expected_prefix", [
+  ("success", "success", "GPU CI: PASS (14/14 cells)"),
+  ("failure", "failure", "GPU CI: FAIL (3/14 cells)"),
+  ("cancelled", "cancelled", "GPU CI: CANCELLED (0/14 cells)"),
+])
+def test_gpu_ci_post_result_updates_check_run_and_comment(tmp_path, monkeypatch, gpu_result,
+                                                          expected_conclusion, expected_prefix):
+  env, calls_log = _post_result_env(tmp_path, monkeypatch, gpu_result, check_run_id="777")
+  script = str(_gpu_ci_script_dir() / "post_result.sh")
+  proc = subprocess.run(["bash", script], env={**os.environ, **env}, capture_output=True, text=True)
+  assert proc.returncode == 0, proc.stderr
+
+  calls = _read_gh_calls(calls_log)
+  patches = [
+    c for c in calls
+    if "repos/vipshop/cache-dit/check-runs/777" in c["args"] and _gh_call_method(c) == "PATCH"
+  ]
+  assert len(patches) == 1
+  assert "Content-Type: application/json" in patches[0]["args"]
+  body = patches[0]["body"]
+  assert body["status"] == "completed" and body["conclusion"] == expected_conclusion
+  assert body["output"]["title"] == expected_prefix
+  summary = body["output"]["summary"]
+  assert "<script>" not in summary and "[link](" not in summary
+  assert "&lt;script&gt;" in summary and len(summary) < 65535
+  comment_posts = [
+    c for c in calls
+    if "issues/123/comments" in " ".join(c["args"]) and _gh_call_method(c) == "POST"
+  ]
+  assert len(comment_posts) == 1 and "## GPU CI:" in comment_posts[0]["fields"]["body"]
+
+
+@pytest.mark.skipif(not _HAS_SHELL_DEPS, reason="bash, jq and python3 are required")
+@pytest.mark.parametrize("mode,expect_rc,n_patches", [
+  ("once", 0, 2),
+  ("reject_summary", 0, 3),
+  ("always", 1, 3),
+])
+def test_gpu_ci_post_result_patch_retry_and_minimal_fallback(tmp_path, monkeypatch, mode, expect_rc,
+                                                             n_patches):
+  env, calls_log = _post_result_env(tmp_path / mode, monkeypatch, "success", check_run_id="777")
+  if mode == "reject_summary":
+    md_file = Path(env["RESULTS_DIR"]) / "summary.md"
+    md_file.write_text(md_file.read_text(encoding="utf-8") + "\n" + "x" * 5000, encoding="utf-8")
+  monkeypatch.setenv("FAKE_GH_FAIL_CHECK_PATCH", mode)
+  script = str(_gpu_ci_script_dir() / "post_result.sh")
+  proc = subprocess.run(["bash", script], env={**os.environ, **env}, capture_output=True, text=True)
+  assert proc.returncode == expect_rc, proc.stderr
+  calls = _read_gh_calls(calls_log)
+  patches = [
+    c for c in calls
+    if "repos/vipshop/cache-dit/check-runs/777" in c["args"] and _gh_call_method(c) == "PATCH"
+  ]
+  assert len(patches) == n_patches
+  if mode == "reject_summary":
+    first_out = patches[0]["body"]["output"]
+    last_out = patches[-1]["body"]["output"]
+    assert last_out["title"] == first_out["title"]
+    assert len(last_out["summary"]) < 100 < len(first_out["summary"])
+  comment_posts = [
+    c for c in calls
+    if "issues/123/comments" in " ".join(c["args"]) and _gh_call_method(c) == "POST"
+  ]
+  assert len(comment_posts) == 1, "sticky result comment must be posted before check-run update"
+  if expect_rc != 0:
+    assert "::error::" in proc.stdout and "in_progress" in proc.stdout
+
+
+@pytest.mark.skipif(not _HAS_SHELL_DEPS, reason="bash, jq and python3 are required")
+@pytest.mark.parametrize("check_run_id", ["", None, "abc; echo bad"])
+def test_gpu_ci_post_result_without_valid_check_run_keeps_comment_only(
+    tmp_path, monkeypatch, check_run_id):
+  env, calls_log = _post_result_env(tmp_path, monkeypatch, "failure", check_run_id="")
+  if check_run_id is None:
+    env.pop("CHECK_RUN_ID")
+  else:
+    env["CHECK_RUN_ID"] = check_run_id
+  script = str(_gpu_ci_script_dir() / "post_result.sh")
+  proc = subprocess.run(["bash", script], env={**os.environ, **env}, capture_output=True, text=True)
+  assert proc.returncode == 0, proc.stderr
+  calls = _read_gh_calls(calls_log)
+  assert all("check-runs" not in " ".join(c["args"]) for c in calls)
+  comment_posts = [
+    c for c in calls
+    if "issues/123/comments" in " ".join(c["args"]) and _gh_call_method(c) == "POST"
+  ]
+  assert len(comment_posts) == 1
+  assert "authoritative GPU CI result" in comment_posts[0]["fields"]["body"]

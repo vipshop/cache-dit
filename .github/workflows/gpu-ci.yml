@@ -4,9 +4,11 @@ name: GPU CI
 # Triggered ONLY by an allowlisted repository admin commenting `/run-gpu-ci` on an open PR
 # or by `workflow_dispatch`. Never triggered automatically by push or pull_request.
 # Covers FLUX.1-dev and Qwen-Image-2.1 (local checkpoints): 1-GPU bf16 baseline,
-# Ulysses2 bf16 baseline, 1-GPU DBCache, 1-GPU torchao FP8 + compile, and
-# Ulysses2 + DBCache + torchao FP8 + compile. Keep this workflow scoped to this matrix;
-# do not fold CPU test suites into it.
+# Ulysses2 bf16 baseline, 1-GPU DBCache, 1-GPU DBCache mode=v2, 1-GPU auto=true mode=v2,
+# 1-GPU torchao FP8 + compile, and Ulysses2 + DBCache + torchao FP8 + compile.
+# For PR triggers, gate/report publish a "GPU CI / matrix" Check Run on the PR head SHA
+# so status is visible in the PR Checks list alongside the sticky comments. Keep this
+# workflow scoped to this matrix; do not fold CPU test suites into it.
 
 on:
   issue_comment:
@@ -46,6 +48,7 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
+      checks: write
     outputs:
       run: ${{ steps.gate.outputs.run }}
       pr: ${{ steps.gate.outputs.pr }}
@@ -53,6 +56,7 @@ jobs:
       gpus: ${{ steps.gate.outputs.gpus }}
       recreate_env: ${{ steps.gate.outputs.recreate_env }}
       actor: ${{ steps.gate.outputs.actor }}
+      check_run_id: ${{ steps.gate.outputs.check_run_id }}
     steps:
       - name: Checkout trusted gate script from default branch
         uses: actions/checkout@v5
@@ -172,6 +176,7 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
+      checks: write
     steps:
       - name: Checkout trusted report script from default branch
         uses: actions/checkout@v5
@@ -195,6 +200,7 @@ jobs:
           PR: ${{ needs.gate.outputs.pr }}
           GPU_RESULT: ${{ needs.gpu.result }}
           HEAD_SHA: ${{ needs.gate.outputs.sha }}
+          CHECK_RUN_ID: ${{ needs.gate.outputs.check_run_id }}
           BOT_LOGIN: ${{ vars.GPU_CI_BOT_LOGIN || 'github-actions[bot]' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RESULTS_DIR: ${{ github.workspace }}/summary-artifact
