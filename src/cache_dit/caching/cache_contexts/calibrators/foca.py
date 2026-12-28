@@ -50,51 +50,72 @@
 #   via get_Bn_buffer() → calibrator.approximate().
 #
 # ============================================================
-# Core algorithm (simplified for cache-dit's uniform step size h=1)
+# Core algorithm (per-step slopes normalized by step spans)
 # ============================================================
 #
-#   State per stream (4 tensors + 3 ints):
+#   State per stream (4 tensors + 5 step counters):
+#     current_step    — logical step counter, advanced by mark_step_begin()
+#                        on EVERY denoising step (full-compute or cache)
 #     F_k, F_km1      — rolling window of the two most recent values
-#                        (updated on EVERY step: full-compute or cache)
+#                        (updated in both update() and approximate())
+#     k_step, km1_step — logical steps at which F_k and F_km1 were recorded
+#                        (tracked alongside F_k/F_km1 on every advance)
 #     F_full, F_full_prev — anchors from the two most recent FULL-COMPUTE steps
 #                        (updated only on full-compute steps via update())
+#     last_full_step, prev_full_step — logical steps of F_full and F_full_prev
 #
-#   BDF2 predictor (h=1 simplified):
-#     F_bdf2 = 2 * F_k - F_km1
-#     (linear extrapolation from the last two values)
+#   Span-normalized derivatives (per logical denoising step):
+#     elapsed = current_step - last_full_step
+#     anchor_span = max(1.0, last_full_step - prev_full_step)
+#     curr_span = max(1.0, k_step - km1_step)
+#     deriv_full = (F_full - F_full_prev) / anchor_span
+#                        # anchor slope normalized by anchor step span
+#     deriv_curr = (F_k - F_km1) / curr_span
+#                        # local slope normalized by rolling-window span
+#                        # (may contain cache drift)
 #
 #   Heun corrector (anchored to most recent full-compute step):
-#     elapsed = current_step - last_full_step
-#     deriv_full = F_full - F_full_prev  # reliable derivative at full-compute anchor
-#     deriv_curr = F_k - F_km1           # local derivative (may contain cache drift)
-#     F_heun = F_full + (elapsed / 2) * (deriv_full + deriv_curr)
+#     # For elapsed <= 3:
+#     F_pred = F_full + (elapsed / 2) * (deriv_full + deriv_curr)
+#     # For elapsed > 3 (damped toward anchor, w = 3 / elapsed):
+#     F_pred = w * (F_full + (3 / 2) * (deriv_full + deriv_curr)) + (1 - w) * F_full
 #
 #   The Heun formula is the trapezoidal rule: start from the full-compute
 #   anchor F_full, advance by elapsed steps, using the average of (a) the
-#   reliable derivative at the anchor, and (b) the local derivative estimated
-#   from the two most recent values.  This is fundamentally different from
-#   TaylorSeer which multiplies deriv_full by elapsed directly — the Heun
-#   average suppresses overshoot when the local derivative is noisy.
+#   span-normalized derivative between the two most recent full-compute
+#   anchors, and (b) the span-normalized local derivative estimated from the
+#   two most recent values. Dividing by anchor_span / curr_span keeps both
+#   slopes per-step quantities even when full-compute anchors or rolling
+#   window entries are separated by multiple cached steps (or lazy state
+#   init shifts the logical step indices). This is fundamentally different
+#   from TaylorSeer which multiplies deriv_full by elapsed directly — the
+#   Heun average suppresses overshoot when the local derivative is noisy.
 #
-#   After approximate() returns, F_k/F_km1 are advanced with the predicted
-#   value, enabling recursive prediction on the next cache step.
+#   After approximate() returns, F_k/F_km1 (and k_step/km1_step) are advanced
+#   with the predicted value and current_step, enabling recursive prediction
+#   on the next cache step.
 #
 # ============================================================
 # Calling chain
 # ============================================================
 #
+#   cache_manager.mark_step_begin()        # every step → advance logical clock
+#     → FoCaCalibrator.mark_step_begin()
+#       → FoCaState.mark_step_begin()      # current_step += 1
+#
 #   cache_manager.get_Bn_buffer()          # cache hit → need forecast
 #     → FoCaCalibrator.approximate()
 #       → FoCaState.approximate()
-#         → BDF2: 2 * F_k - F_km1
-#         → Heun: + 0.5 * (deriv_full - deriv_curr)
-#         → advance F_k, F_km1 with prediction
+#         → span-normalized deriv_full (/ anchor_span), deriv_curr (/ curr_span)
+#         → Heun: F_full + (elapsed / 2) * (deriv_full + deriv_curr)
+#           (damped toward F_full when elapsed > 3)
+#         → advance F_k, F_km1 and k_step, km1_step with prediction
 #
 #   cache_manager.set_Bn_buffer()          # full-compute step → store truth
 #     → FoCaCalibrator.update()
 #       → FoCaState.update()
-#         → advance F_full, F_full_prev anchors
-#         → advance F_k, F_km1 rolling window
+#         → advance F_full, F_full_prev anchors and last_full_step, prev_full_step
+#         → advance F_k, F_km1 rolling window and k_step, km1_step
 
 from typing import Dict
 
@@ -119,6 +140,8 @@ class FoCaState:
     self.current_step = -1
     self.last_full_step = -1
     self.prev_full_step = -1
+    self.k_step = -1
+    self.km1_step = -1
     self.F_k: torch.Tensor | None = None
     self.F_km1: torch.Tensor | None = None
     self.F_full: torch.Tensor | None = None
@@ -130,6 +153,8 @@ class FoCaState:
     self.current_step = -1
     self.last_full_step = -1
     self.prev_full_step = -1
+    self.k_step = -1
+    self.km1_step = -1
     self.F_k = None
     self.F_km1 = None
     self.F_full = None
@@ -162,6 +187,8 @@ class FoCaState:
     self._check_shape(Y)
     self.prev_full_step = self.last_full_step
     self.last_full_step = self.current_step
+    self.km1_step = self.k_step
+    self.k_step = self.current_step
     self.F_full_prev = self.F_full
     self.F_full = Y.detach().clone()
     self.F_km1 = self.F_k
@@ -171,7 +198,9 @@ class FoCaState:
     """Forecast the tensor for the current step using the Heun trapezoidal rule.
 
     Anchors the prediction to the most recent full-compute step F_full and advances by
-    ``elapsed`` steps using the average of the anchor derivative and the local derivative.
+    ``elapsed`` steps using the average of the anchor derivative (divided by ``anchor_span``)
+    and the local derivative (divided by ``curr_span``), where the spans come from the
+    tracked ``last_full_step``/``prev_full_step`` and ``k_step``/``km1_step`` counters.
     For large cache gaps (elapsed > 3), the extrapolation is damped toward the anchor to
     prevent divergence on non-linear feature trajectories.  Falls back to reusing F_full
     when insufficient data is available.
@@ -185,8 +214,10 @@ class FoCaState:
       return self.F_full.clone() if self.F_full is not None else self.F_k.clone()
 
     elapsed = float(self.current_step - self.last_full_step)
-    deriv_full = self.F_full - self.F_full_prev
-    deriv_curr = self.F_k - self.F_km1
+    anchor_span = max(1.0, float(self.last_full_step - self.prev_full_step))
+    curr_span = max(1.0, float(self.k_step - self.km1_step))
+    deriv_full = (self.F_full - self.F_full_prev) / anchor_span
+    deriv_curr = (self.F_k - self.F_km1) / curr_span
     # Heun trapezoidal rule anchored to the most recent full-compute step.
     # Clamp the effective horizon to at most 3 steps — beyond that the linear
     # assumption breaks down on real denoising trajectories and the prediction
@@ -200,6 +231,8 @@ class FoCaState:
       F_heun3 = self.F_full + (max_horizon / 2.0) * (deriv_full + deriv_curr)
       F_pred = w * F_heun3 + (1.0 - w) * self.F_full
 
+    self.km1_step = self.k_step
+    self.k_step = self.current_step
     self.F_km1 = self.F_k
     self.F_k = F_pred.detach().clone()
     return F_pred

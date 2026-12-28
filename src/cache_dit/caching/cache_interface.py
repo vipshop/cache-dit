@@ -215,9 +215,10 @@ def enable_cache(
     cache defaults to `v2` when mode is omitted. `stacks_policy` (`all` by default, or `longest`) and `min_stack_blocks`
     (default 4,
     0 disables) control which discovered stacks get cached: under `all`, short stacks below the
-    threshold are skipped in a multi-stack transformer unless every stack is short or they are
-    named through `include_blocks_names` / `exclude_blocks_names`; `longest` retains its legacy
-    unfiltered behavior. Specifying mode without a cache config
+    threshold are skipped in a multi-stack transformer unless every stack is short or the stack is
+    named through `include_blocks_names` (`exclude_blocks_names` removes a stack instead of keeping
+    it); under `longest`, the cache v2 one-block filter still applies before the longest remaining
+    stack is chosen. Specifying mode without a cache config
     creates a default `DBCacheConfig` even when parallelism, attention or quantization options
     are also present.
   :returns: The object that was passed in, with cache-dit hooks and optional optimizations applied.

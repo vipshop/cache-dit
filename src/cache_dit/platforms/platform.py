@@ -1,6 +1,29 @@
 # Adapted from: https://github.com/vllm-project/vllm/tree/main/vllm/platforms
 import torch
 from abc import ABC
+from typing import Union
+
+CUDA_ALIKE_DEVICE_TYPES = ("cuda", "musa")
+
+
+def is_cuda_alike_device(device: Union[torch.Tensor, torch.device, str]) -> bool:
+  """Whether a tensor, device or device string targets CUDA or MUSA.
+
+  This is a device-family test, not a capability check: it does not imply CUDA-only extensions or
+  backends are available. Keep those checks explicitly CUDA-only.
+
+  :param device: Tensor, `torch.device`, or device string such as `"cuda:0"` or `"musa"`.
+  :returns: True when the device type is `cuda` or `musa`.
+  """
+  if isinstance(device, torch.Tensor):
+    device_type = device.device.type
+  elif isinstance(device, torch.device):
+    device_type = device.type
+  elif isinstance(device, str):
+    device_type = device.split(":", 1)[0]
+  else:
+    return False
+  return device_type in CUDA_ALIKE_DEVICE_TYPES
 
 
 class BasePlatform(ABC):
@@ -41,6 +64,11 @@ class BasePlatform(ABC):
   @staticmethod
   def is_accelerator_available(*args, **kwargs):
     raise NotImplementedError
+
+  @classmethod
+  def is_cuda_alike(cls) -> bool:
+    """Whether this platform uses CUDA-compatible device code paths."""
+    return cls.device_type in CUDA_ALIKE_DEVICE_TYPES
 
   @staticmethod
   def current_device(*args, **kwargs):
