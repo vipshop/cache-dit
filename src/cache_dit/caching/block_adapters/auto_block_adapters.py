@@ -22,7 +22,8 @@ from ..parallel_request import (
   publish_requested_parallel_axes,
   requested_parallel_axes,
 )
-from ..v2.contracts import V2Contract
+from ..v2.contracts import V2Contract, switched_on
+from .._auto_budget import auto_stack_budget
 
 from ...logger import init_logger
 from ...utils import is_pipeline, iter_transformer_modules
@@ -479,20 +480,18 @@ def _loop_element_name(loop: ast.AST) -> Optional[str]:
 
 
 def _loop_read_names(loop: ast.For) -> Set[str]:
-  """Names the loop body reads per layer, which a runtime guard has to watch.
+  """Argument names read in the loop body that a runtime guard can watch.
 
-  A per-layer value the loop derives -- `is_skip = index_block in skip_layers`, `layer_cache =
-  kv_cache.get_layer(i)`, `temb = kv_cache[index]` -- is built from a name the forward was given,
-  and a branch the probe never took leaves no trace in the observed calls. Only a statement that
-  mentions the loop's own binding counts: `if kv_cache_mode is not None and kv_cache is not None`
-  reads no index, so the flag it tests is the same on every layer and must not be watched, while
-  `kv_cache.get_double(index_block)` on the next line does.
+  Because `ast.walk(loop)` visits the `For` statement node itself (and the body inside it), the
+  scan records names from the loop body that are not loop-bound variables and not plain arguments
+  forwarded into `block(...)` (or checkpoint helpers). That includes per-layer lookups such as
+  `is_skip = index_block in skip_layers` and `kv_cache[index_block]`, and also loop-body flags such
+  as `if use_kv:` that do not reference the loop index -- watching the latter is conservative (it
+  can trigger an extra compute pass when the flag turns on, never an unsafe skip).
 
-  A call that forwards to the block -- `block(...)` itself, or a checkpointing helper that takes the
-  block as an argument -- is different: the names it passes plainly are what the probe's argument
-  checks already cover, and watching them would refuse forwards that merely hand a mask or a kwargs
-  dict to every layer. Only the names such a call reads *per layer* (inside a subscript or a
-  conditional expression, as in `kv=kv_cache[i] if use_cache else None`) are reported.
+  Names passed plainly to the block -- `block(...)` itself, or a checkpointing helper that takes
+  the block as an argument -- are excluded unless read *per layer* inside the call arguments (for
+  example `kv=kv_cache[i] if use_cache else None`).
 
   :param loop: The `for` loop to scan.
   :returns: Names read per layer and not bound anywhere in the loop.
@@ -556,23 +555,14 @@ def _loop_read_names(loop: ast.For) -> Set[str]:
 def _switched_on(value: Any) -> bool:
   """Whether a forward argument counts as turning a branch on.
 
-  An empty container, `False`, `0` and `None` all leave a branch off, so passing them explicitly is
-  the same as not passing them at all -- a pipeline that hands `joint_attention_kwargs={}` to
-  every forward must not be read as turning a per-layer path on.
+  Delegates to the shared `switched_on` predicate so probe-time selection and runtime checks
+  agree that `None`, `False`, `0`, `""` and empty containers leave a branch off.
 
   :param value: Argument value to classify.
   :returns: Whether the value switches a branch on.
   """
 
-  if value is None:
-    return False
-  if torch.is_tensor(value):
-    return True
-  if isinstance(value, (bool, int, float, str, bytes)):
-    return bool(value)
-  if isinstance(value, (list, tuple, set, frozenset, dict)):
-    return len(value) > 0
-  return True
+  return switched_on(value)
 
 
 def _uses_loop_target(loop: ast.AST,
@@ -1497,8 +1487,8 @@ def _names_read_after_loop(loop: ast.AST, tree: Optional[ast.AST] = None) -> Set
 
 def _check_v2_loop_body_accumulation(transformer: torch.nn.Module,
                                      stack_name: str,
-                                     stream_names: Tuple[str, ...] = _STREAM_ARGS) -> None:
-  """Reject a loop that accumulates per-layer state and consumes it after the loop.
+                                     stream_names: Tuple[str, ...] = _STREAM_ARGS) -> Set[str]:
+  """Reject consumed per-layer accumulation and return per-layer read argument names.
 
   Cache v2 wraps each block in place and leaves the upstream loop running, so the loop-body
   statements v1 rejects are still executed per block here. What v2 cannot reproduce is the *value*
@@ -1513,11 +1503,13 @@ def _check_v2_loop_body_accumulation(transformer: torch.nn.Module,
   :param transformer: Transformer whose methods are inspected.
   :param stack_name: Dotted attribute path of the block list.
   :param stream_names: Block parameter names carrying the cacheable streams.
+  :returns: Names read per layer in block loops (`_loop_read_names`), empty when no block loop found.
   :raises ValueError: When a per-layer collection is read after the loop.
   """
 
   details: List[str] = []
   seen: Set[Tuple[int, str]] = set()
+  read_names: Set[str] = set()
   parsed: List[Tuple[str, ast.AST]] = []
   for function in _stack_methods(transformer):
     try:
@@ -1551,6 +1543,7 @@ def _check_v2_loop_body_accumulation(transformer: torch.nn.Module,
       if not _is_block_loop(node, stack_name, stack_aliases):
         continue
       found_loop = True
+      read_names |= _loop_read_names(node)
       consumed = _names_read_after_loop(node, tree=tree)
       loop_targets = _block_target_names(node, stack_name, stack_aliases)
       stream_paths, evolving_targets = _loop_stream_state(node,
@@ -1576,11 +1569,13 @@ def _check_v2_loop_body_accumulation(transformer: torch.nn.Module,
                          f"'{name}' is read after the loop")
 
   if not found_loop:
-    logger.info(f"No `for`/`while` loop over '{stack_name}' found in "
-                f"{transformer.__class__.__name__}, so its loop body is not checked statically.")
-    return
+    logger.warning(f"No `for`/`while` loop over '{stack_name}' found in "
+                   f"{transformer.__class__.__name__}, so its loop body is not checked statically "
+                   "(loops written as comprehensions or inside external helper methods are also "
+                   "not covered by this static check).")
+    return set()
   if not details:
-    return
+    return read_names
 
   raise ValueError(
     f"Stack '{stack_name}' cannot be cached in v2: the loop over it accumulates per-layer "
@@ -2449,6 +2444,9 @@ class AutoBlockAdapter(BlockAdapter):
       # on the first inference, after the contextvar has been reset, and still has to resolve the
       # same registered contract/surface an eager probe would.
       self._requested_parallel_axes = requested_parallel_axes()
+    self._auto_v2_switch_inputs = {}
+    if not hasattr(self, "_auto_stack_budget"):
+      self._auto_stack_budget = auto_stack_budget()
     if self.skip_post_init:
       return
 
@@ -2653,16 +2651,22 @@ class AutoBlockAdapter(BlockAdapter):
     all_patterns: List[List[ForwardPattern]] = []
     all_observed_names: List[Set[str]] = []
     self._auto_stack_reports = []
+    self._auto_v2_switch_inputs = {}
+    path_by_id = {id(module): name for name, module in iter_transformer_modules(self.pipe)}
+    multi_denoiser = len(transformers) > 1
     for index, transformer in enumerate(transformers):
+      label = (path_by_id.get(id(transformer))
+               or ("transformer" if index == 0 else f"transformer_{index}"))
       try:
         blocks, blocks_name, patterns, observed_names = self._probe_one(
-          transformer, captured_inputs)
+          transformer, captured_inputs, transformer_label=label if multi_denoiser else None)
       except (ValueError, RuntimeError) as e:
         # Denoisers in a staged pipeline usually share a class, so name which half failed.
         if len(transformers) > 1:
           raise type(e)(f"denoiser {index + 1} of {len(transformers)} "
                         f"({transformer.__class__.__name__}): {e}") from e
         raise
+      self._auto_v2_switch_inputs[index] = getattr(self, "_probe_switch_inputs", {})
       all_blocks.append(blocks)
       all_blocks_name.append(blocks_name)
       all_patterns.append(patterns)
@@ -3013,8 +3017,11 @@ class AutoBlockAdapter(BlockAdapter):
     self,
     transformer: torch.nn.Module,
     captured_inputs: Optional[Dict[str, Any]] = None,
+    *,
+    transformer_label: Optional[str] = None,
   ) -> Tuple[List[torch.nn.ModuleList], List[str], List[ForwardPattern], Set[str]]:
     """Discover the block stacks, forward patterns and observed input names of one transformer."""
+    self._probe_switch_inputs = {}
 
     surface = self._normalized_surface_for_probe()
     if surface is not None:
@@ -3046,7 +3053,10 @@ class AutoBlockAdapter(BlockAdapter):
                        f"with a '{hidden_name}' parameter; if this model names it "
                        "differently, set the block adapter manually.")
 
-    selected = self._select_stacks(stacks, rejected, transformer)
+    selected = self._select_stacks(stacks,
+                                   rejected,
+                                   transformer,
+                                   transformer_label=transformer_label)
     if not selected:
       if (normalize_cache_mode(self.cache_mode) == "v2" and self.include_blocks_names is None
           and self.exclude_blocks_names is None
@@ -3073,6 +3083,7 @@ class AutoBlockAdapter(BlockAdapter):
     observed_names: Set[str] = set()
     skipped: List[str] = []
     branch_names: set = set()
+    switch_inputs: Dict[str, Tuple[str, ...]] = {}
     for stack in selected:
       calls = _calls_for_stack(probe, stack)
       if calls is None:
@@ -3094,7 +3105,14 @@ class AutoBlockAdapter(BlockAdapter):
         # unsafe: a skipped block replays one reconstructed tensor into every slot of the
         # collection, and the block inputs keep their identity, so no runtime guard sees it.
         stream_names = tuple(name for name in (hidden_name, encoder_name) if name is not None)
-        _check_v2_loop_body_accumulation(transformer, stack.name, stream_names)
+        v2_read_names = _check_v2_loop_body_accumulation(transformer, stack.name, stream_names)
+        # Optional arguments left off during probing but read per layer inside the loop can
+        # still change what a skipped block would have computed (e.g. `block(h, kv=kv_cache[i])`
+        # when `kv_cache` was None at probe time). Watch them and force a single full-compute
+        # pass at runtime instead of rejecting the stack.
+        watched, _ = self._resolve_watched_parameters(transformer, probe_inputs, v2_read_names)
+        if watched:
+          switch_inputs[stack.name] = tuple(watched)
       pattern = _infer_pattern(calls, stack.name, hidden_name, encoder_name)
       logger.info(f"Auto selected stack '{stack.name}': {stack.blocks[0].__class__.__name__} "
                   f"x{len(stack.blocks)}, pattern {pattern}, "
@@ -3115,14 +3133,15 @@ class AutoBlockAdapter(BlockAdapter):
         "adapter manually.")
 
     # Installed only once the adapter is known to be usable: a hook left behind by a failed probe
-    # would refuse every later forward of a transformer that is not cached at all. The runtime
-    # guard is also v1-only: it protects the collapsed loop from an optional per-layer argument
-    # the probe left off, while v2 preserves the stock loop and needs no guard.
+    # would refuse every later forward of a transformer that is not cached at all. The raising
+    # forward pre-hook guard stays v1-only; v2 handles probed-off optional per-layer arguments
+    # per pass through `BlockCoordinator`'s `auto_switch_inputs` force-compute path.
     spec = (None if normalize_cache_mode(self.cache_mode) == "v2" else self._resolve_probe_guard(
       transformer, probe_inputs, branch_names))
     self._remember_probe_guard(transformer, spec)
     if spec is not None:
       self._install_probe_guard(transformer, spec[0], spec[1])
+    self._probe_switch_inputs = switch_inputs
 
     return blocks, blocks_name, patterns, observed_names
 
@@ -3132,7 +3151,7 @@ class AutoBlockAdapter(BlockAdapter):
     probe_inputs: Dict[str, Any],
     read_names: Set[str],
   ) -> Optional[Tuple[List[str], List[str]]]:
-    """Decide which parameters a guard has to watch, while the forward is still the original one.
+    """Decide which parameters a v1 guard has to watch, while `forward` is still the original one.
 
     The probe runs once, so a per-layer value the loop derives from an argument it left at its
     default -- SD3's `is_skip = index_block in skip_layers`, FLUX.2's `kv_attn_kwargs['kv_cache']`,
@@ -3156,12 +3175,32 @@ class AutoBlockAdapter(BlockAdapter):
 
     # A PatchFunctor has already moved the per-layer work into the block, so the loop this guard
     # would watch no longer runs as written; refusing a forward on its behalf would undo the functor.
-    if getattr(transformer, "_is_patched", False) or not read_names:
+    if getattr(transformer, "_is_patched", False):
       return None
+    watched, positional = self._resolve_watched_parameters(transformer, probe_inputs, read_names)
+    if not watched:
+      return None
+    return watched, positional
+
+  def _resolve_watched_parameters(
+    self,
+    transformer: torch.nn.Module,
+    probe_inputs: Dict[str, Any],
+    read_names: Set[str],
+  ) -> Tuple[List[str], List[str]]:
+    """Map loop per-layer read names to forward parameters left off during probing.
+
+    :param transformer: Transformer whose `forward` signature and aliases are inspected.
+    :param probe_inputs: Inputs used during the probe.
+    :param read_names: Names read per layer inside the block loops.
+    :returns: `(watched, positional)` parameter lists; `watched` is empty when none qualify.
+    """
+    if not read_names:
+      return [], []
     try:
       signature = inspect.signature(transformer.forward)
     except (TypeError, ValueError):
-      return None
+      return [], []
 
     positional = [
       name for name, param in signature.parameters.items()
@@ -3182,8 +3221,6 @@ class AutoBlockAdapter(BlockAdapter):
                                      param.default if param.default is not param.empty else None)
       if not _switched_on(probe_value) and name not in watched:
         watched.append(name)
-    if not watched:
-      return None
     return watched, positional
 
   def _install_probe_guard(
@@ -3247,8 +3284,12 @@ class AutoBlockAdapter(BlockAdapter):
     for transformer, watched, positional in list(getattr(self, "_probe_guard_specs", [])):
       self._install_probe_guard(transformer, watched, positional)
 
-  def _select_stacks(self, stacks: List[BlockStack], rejected: Dict[str, str],
-                     transformer: torch.nn.Module) -> List[BlockStack]:
+  def _select_stacks(self,
+                     stacks: List[BlockStack],
+                     rejected: Dict[str, str],
+                     transformer: torch.nn.Module,
+                     *,
+                     transformer_label: Optional[str] = None) -> List[BlockStack]:
     """Choose which discovered stacks to cache.
 
     Explicit `include` / `exclude_blocks_names` win. Under `all`, the size guard drops stacks
@@ -3264,10 +3305,25 @@ class AutoBlockAdapter(BlockAdapter):
     :param transformer: Denoiser that owns the candidate stacks.
     :param rejected: Stacks discovery rejected, keyed by name with the reason. Naming one of them is
         allowed so a caller can acknowledge a list that is deliberately left uncached.
+    :param transformer_label: Optional denoiser attribute label added to report entries when set.
     :returns: The stacks to cache.
     """
 
     known = {stack.name for stack in stacks} | set(rejected)
+    is_v2 = normalize_cache_mode(self.cache_mode) == "v2"
+    # Only filter by budget when `enable_cache` explicitly published one (and no per-context
+    # `Fn`/`Bn` modifier overrode it). Unknown budget never filters, preserving pre-probed
+    # `AutoBlockAdapter` selection semantics; merged per-stack configs are validated before
+    # v2 installation as the backstop.
+    budget = getattr(self, "_auto_stack_budget", None) if is_v2 else None
+
+    def _budget_bad(stack: BlockStack) -> bool:
+      fn, bn = budget
+      return fn < 1 or bn < 0 or fn + bn >= len(stack.blocks)
+
+    def _budget_detail(stack: BlockStack) -> str:
+      fn, bn = budget
+      return f"{stack.name} (N={len(stack.blocks)}, max Fn for Fn + Bn < N is {len(stack.blocks) - bn - 1})"
 
     def _unknown(names: List[str], arg: str) -> None:
       unknown = set(names) - known
@@ -3284,6 +3340,16 @@ class AutoBlockAdapter(BlockAdapter):
         stack.name: "not selected by include_blocks_names"
         for stack in stacks if stack.name not in wanted
       })
+      if budget is not None:
+        bad = [stack for stack in selected if _budget_bad(stack)]
+        if bad:
+          fn, bn = budget
+          raise ValueError(
+            f"Explicit include_blocks_names stack(s) {[s.name for s in bad]} cannot be cached "
+            f"under the configured Fn={fn}, Bn={bn}: " + "; ".join(_budget_detail(s) for s in bad) +
+            "; require Fn >= 1, Bn >= 0 and Fn + Bn < N so at least one block can be skipped. "
+            "Adjust Fn_compute_blocks / Bn_compute_blocks explicitly (auto does not modify them) "
+            "or include a stack that satisfies the budget.")
     else:
       if self.exclude_blocks_names is not None:
         _unknown(self.exclude_blocks_names, "exclude_blocks_names")
@@ -3299,11 +3365,39 @@ class AutoBlockAdapter(BlockAdapter):
       if self.stacks_policy not in ("longest", "all"):
         raise ValueError(f"stacks_policy must be 'longest' or 'all', got {self.stacks_policy!r}.")
 
-      if normalize_cache_mode(self.cache_mode) == "v2":
+      if is_v2:
         for stack in eligible:
           if len(stack.blocks) == 1:
             skipped[stack.name] = "one block leaves no skippable block under cache v2"
         eligible = [stack for stack in eligible if len(stack.blocks) > 1]
+
+      if budget is not None and eligible:
+        bad = [stack for stack in eligible if _budget_bad(stack)]
+        good = [stack for stack in eligible if not _budget_bad(stack)]
+        if bad:
+          fn, bn = budget
+          detail = "; ".join(_budget_detail(s) for s in bad)
+          for s in bad:
+            skipped[s.name] = (
+              f"Fn={fn}, Bn={bn} budget cannot skip any block in N={len(s.blocks)} "
+              "(requires Fn >= 1, Bn >= 0 and Fn + Bn < N)")
+          if not good:
+            raise ValueError(
+              f"No discovered block stack on {transformer.__class__.__name__} can be skipped "
+              f"under cache v2 budget Fn={fn}, Bn={bn} (candidate details: {detail}; require "
+              "Fn >= 1, Bn >= 0 and Fn + Bn < N so at least one block can be skipped). Auto does "
+              "not modify Fn_compute_blocks automatically: choose explicit Fn_compute_blocks / "
+              "Bn_compute_blocks satisfying Fn >= 1, Bn >= 0 and Fn + Bn < N (Python DBCacheConfig "
+              "default Fn is 8 while CLI default Fn is 1), or choose stacks via "
+              "include_blocks_names/exclude_blocks_names.")
+          logger.warning(
+            f"Auto stack selection skipped block stack(s) {[s.name for s in bad]} because the "
+            f"configured Fn={fn}, Bn={bn} budget leaves no skippable block in them (details: "
+            f"{detail}); caching continues on {[s.name for s in good]}. Python DBCacheConfig "
+            "defaults to Fn=8 while the CLI defaults to Fn=1; set a smaller explicit "
+            "Fn_compute_blocks or adjust include_blocks_names/exclude_blocks_names to change "
+            "stack selection. The configured Fn is left unchanged.")
+        eligible = good
 
       if self.stacks_policy == "all" and len(eligible) > 1 and self.min_stack_blocks > 0:
         big = [stack for stack in eligible if len(stack.blocks) >= self.min_stack_blocks]
@@ -3338,20 +3432,35 @@ class AutoBlockAdapter(BlockAdapter):
         eligible = [longest]
       selected = eligible
 
+    if budget is not None and selected:
+      fn, bn = budget
+      low = [f"{s.name} (N={len(s.blocks)})" for s in selected if len(s.blocks) - fn - bn <= 1]
+      if low:
+        logger.warning(
+          f"Low cache v2 skip budget on stack(s) {low} with Fn={fn}, Bn={bn}: at most 1 block can "
+          "be skipped per cache hit, so cache benefit is limited. Consider a smaller explicit "
+          "Fn_compute_blocks for larger skip intervals (Python default Fn=8, CLI default Fn=1).")
+
+    extra_report_fields = ({
+      "transformer_path": transformer_label
+    } if transformer_label is not None else {})
     selected_names = {stack.name for stack in selected}
     selection_report = {
       "cached": [{
         "name": stack.name,
         "blocks": len(stack.blocks),
+        **extra_report_fields,
       } for stack in selected],
       "skipped": [{
         "name": stack.name,
         "blocks": len(stack.blocks),
         "reason": skipped.get(stack.name, "not selected"),
+        **extra_report_fields,
       } for stack in stacks if stack.name not in selected_names],
       "rejected": [{
         "name": name,
         "reason": reason,
+        **extra_report_fields,
       } for name, reason in sorted(rejected.items())],
     }
     self._auto_stack_reports.append((transformer.__class__.__name__, selection_report))

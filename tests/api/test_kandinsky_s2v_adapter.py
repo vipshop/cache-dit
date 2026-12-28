@@ -301,10 +301,12 @@ def test_every_chunk_restarts_the_cache_context(num_conditions):
     assert uncond == cond
 
 
-def test_without_the_chunk_hook_a_chunk_starts_from_stale_residuals():
-  # Guards the test above: cache-dit's own refresh lags one forward behind every chunk start.
+def test_without_the_chunk_hook_phase_fix_restarts_every_chunk():
+  # Pass-boundary `num_inference_steps` refresh now runs before a chunk's first forward, so chunk
+  # starts restart their cache phase even without the chunk hint hook.
   _, patterns, _ = _run_chunks(1, keep_hook=False)
-  assert patterns[1][0] != (0, False), patterns
+  expected = [(0, False), (1, False)] + [(step, True) for step in range(2, 6)]
+  assert patterns == [expected] * 3, patterns
 
 
 def test_chunk_hook_leaves_the_template_config_untouched():

@@ -94,6 +94,25 @@ Concrete example: if the selected target list has 32 targets, `persistent_bucket
 
 Notes: <span style="color:#c77dff;">async_transfer=True</span> requires a CUDA-like (CUDA or MUSA) onload device and CPU offload. <span style="color:#c77dff;">transfer_buckets</span> mainly controls copy-lane sizing, while <span style="color:#c77dff;">prefetch_limit</span> optionally enables the conservative future-target count cap <span style="color:#c77dff;">min(4 * transfer_buckets, 8)</span>. <span style="color:#c77dff;">max_copy_streams</span> limits copy-lane concurrency and <span style="color:#c77dff;">max_inflight_prefetch_bytes</span> limits how much future-target weight state may already be resident on GPU across both pending and ready prefetched targets, but only when you set it explicitly. If you leave <span style="color:#c77dff;">prefetch_limit</span> disabled and do not set a byte budget, runtime may aggressively prefetch many future targets, which can improve overlap but also increase peak/reserved CUDA memory. Prefer starting with <span style="color:#c77dff;">transfer_buckets=1</span> or <span style="color:#c77dff;">2</span>, keeping <span style="color:#c77dff;">max_copy_streams</span> modest, and only adding <span style="color:#c77dff;">prefetch_limit</span> or <span style="color:#c77dff;">max_inflight_prefetch_bytes</span> when you specifically need to rein in memory pressure.
 
+## Cache V2 and Offload
+
+Cache v2 composes with layerwise offload, diffusers/accelerate `cpu_offload`, `sequential_cpu_offload` and per-module accelerate offload hooks:
+
+- **Enable cache first, then attach offload** (`enable_cache(...)` before `layerwise_cpu_offload` / `pipe.enable_model_cpu_offload()` / `cpu_offload(...)`). This preserves the stock forward's positional parameter contract. V2 installs its block dispatchers lazily on the first transformer forward when offload hooks are present; auto probes automatically switch to real tensors when offload hooks are attached.
+- **Cache hits reduce weight movement as well as compute.** V2 skips Mn blocks by not calling their module forwards, so onload pre-hooks of skipped blocks never fire on a hit pass. Only the `Fn` prefix blocks, `Bn` suffix blocks, non-skipped top-level modules and any prefetched-but-not-yet-skipped async buckets are moved to the device on a hit pass. No special offload state machine is required.
+- **Parallelism limits are unchanged.** TP sequence-parallel (`tp_sequence_parallel=True`) rejects `layerwise`, `sequential_cpu_offload` and `svdq` offload; `tp_overlap=True` rejects `cpu_offload`, `sequential_cpu_offload`, `layerwise` and `svdq` (`cpu_offload` is not rejected by `tp_sequence_parallel` alone). TP × offload × cache v2 combinations are not claimed as verified on real hardware here.
+
+Mechanism microbenchmark on one NVIDIA RTX PRO 5000 (72 GB): FLUX.1-dev, `bf16`, captured real transformer inputs at 1024² repeated for 28 passes, v2 `Fn_compute_blocks=2, Bn_compute_blocks=0`, comparing `mc=0` (every pass computes all blocks) against `rdt=1e9, ws=1` (27 of 28 passes hit and skip the Mn region). This isolates weight-movement behavior and is not an end-to-end image-quality setting:
+
+| Offload mode | `mc=0` wall | `rdt=1e9` wall | Speedup vs `mc=0` | Total H2D onload | Mean H2D per compute pass / hit pass |
+|---|---:|---:|---:|---:|---:|
+| `layerwise_cpu_offload` (`async_transfer=False`) | 25.75 s | 2.18 s | 11.8× | 666.5 → 64.0 GB | 23.80 GB / 1.49 GB |
+| `layerwise_cpu_offload` (`async_transfer=True`, `transfer_buckets=1`) | 16.33 s | 1.90 s | 8.6× | 666.5 → 86.3 GB | 23.80 GB / 2.31 GB (incl. async over-prefetch) |
+| Per-block accelerate `attach_align_device_hook(offload=True)` | 58.16 s | 4.97 s | 11.7× | 662.9 → 60.4 GB | 23.68 GB / 1.36 GB |
+| `accelerate.cpu_offload` | 52.23 s | 4.78 s | 10.9× | 666.5 → 64.0 GB | 23.80 GB / 1.49 GB |
+
+For natural-threshold end-to-end pipeline results (`rdt=0.12` etc., with PSNR/SSIM against stock), see the offload table in [CACHE_API_V2.md](./CACHE_API_V2.md#offload-and-adaln-modes). `mc=0` is verified bit-exact against uncached stock execution for v2 with layerwise and accelerate `cpu_offload`.
+
 ## Torch Compile 
 
 Layerwise offload is compatible with torch compile. Just apply the layerwise offload wrapper before compiling the model or pipeline. The offload hooks will be preserved and work as expected after compilation.

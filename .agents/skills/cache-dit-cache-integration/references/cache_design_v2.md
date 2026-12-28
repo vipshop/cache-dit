@@ -135,29 +135,47 @@ step 边界由 `mark_step_begin()`（`cache_manager.py:602`）在 wrapper forwar
 
 step 边界不再由「一次 wrapper forward」给出，协调器必须自己跟踪：
 
+> 注：以下为早期设计示意，最终实现以 `src/cache_dit/caching/v2/cursor.py` 与 `coordinator.py` 为准（见下方真实字段与机制说明）。历史草案里的 `index`/`expected`/`calls_this_step` 字段与「按 (a)/(b) 归零游标」并未实现。
+
+真实 `BlockCursor`（`cursor.py`）是**一次 transformer forward（pass）一个游标**，而不是一个 denoising step 一个游标：
+
 ```python
 @dataclasses.dataclass
 class BlockCursor:
-  """一个 stack 在一次 step 内的 block 游标与调度状态。"""
-  index: int = 0                  # 当前 block 在 stack 内的位置
-  expected: int = 0               # stack 长度
-  phase: str = "idle"             # idle | deciding | skipping | computing | tailing
-  calls_this_step: int = 0        # 本 step 实际调用次数（用于检出条件跳过）
-  original_hidden: torch.Tensor   # Fn 段入口的 hidden，用于算残差
-  fn_output: torch.Tensor         # Fn 段出口的 hidden
-  skip_value: torch.Tensor        # SKIPPING 期间每个 block 返回的值
-  skip_encoder: torch.Tensor      # 同上，encoder 流
+  active: bool = True
+  phase: str = "prefix"
+  calls: int = 0
+  compute_calls: int = 0
+  decision_calls: int = 0
+  apply_cache_calls: int = 0
+  last_index: int = -1
+  seen_indices: list[int] = dataclasses.field(default_factory=list)
+  force_compute_reason: Optional[str] = None
+  record_step: bool = True
+  preserve_history: bool = True
+  cfg_branch: Optional[bool] = None
+  cache_hit: bool = False
+  bn_stored: bool = False
+  original_hidden: Optional[torch.Tensor] = None
+  original_encoder: Optional[torch.Tensor] = None
+  fn_hidden: Optional[torch.Tensor] = None
+  fn_encoder: Optional[torch.Tensor] = None
+  last_hidden: Optional[torch.Tensor] = None
+  last_encoder: Optional[torch.Tensor] = None
+  skip_hidden: Optional[torch.Tensor] = None
+  skip_encoder: Optional[torch.Tensor] = None
+  metadata: dict[str, Any] = dataclasses.field(default_factory=dict)
 ```
 
-### 3.3 step 边界与条件跳过的处理
+### 3.3 step 边界与条件跳过的处理（实现现状）
 
-协调器不能假设「每个 step 恰好 N 次 block 调用」——v2 的卖点就是支持 `continue`。因此：
+v2 不在游标里做 `(a)` 自归零或依赖 `(b)` pipeline reset 推断 step 边界，而是由 transformer 级 hook 显式驱动 pass 生命周期：
 
-- **step 开始**：游标归零发生在「上一次 step 结束后的第一次调用」。判定方式二选一：
-  - (a) `calls_this_step >= expected` 后归零（前提：循环体无条件跳过）
-  - (b) 由 pipeline 层显式 reset（v1 的 `new_call` wrapper 已有这个能力，`cache_adapter.py:552-592`）
-  - v2 两者都支持：pipeline 路径用 (b)，transformer-only 路径用 (a) 并在 `calls_this_step != expected` 时降级为「本 step 不缓存」+ 记一条 warning。
-- **条件跳过**（`continue`）：被跳过的 block 根本不被调用，协调器看不到它。这正是 v1 静默多跑一层的场景，v2 天然正确——但协调器需要容忍 `calls_this_step < expected`，并把它记录为「该 stack 有数据相关控制流」，供诊断与统计使用。
+- **pass 开始**：`BlockDispatchInstaller` 在 transformer 上注册 `forward_pre_hook`（`_pre_forward`）与 `always_call=True` 的 `forward_hook`（`_post_forward`）。每次 transformer forward 进入时，`_pre_forward` 对每个 coordinator 调 `begin(inputs)`：第一行先幂等 `self.abort_pass()`（回滚上一次未正常结束的 pass），再解析 KV mode / chunk 刷新 / contract gate，构造**全新的 `BlockCursor`**（`cursor.active=True`、`calls=0`），刷新 `cache_config` 绑定，决定 `force_compute_reason` 与 `record_step`/`preserve_history`（auxiliary pass `record_step=False`，不推进 denoising 步号），并在 `record_step` 时通过 `snapshot_pass_state` 记录事务快照（位于 `_clear_residual_history()` 之前）。
+- **pass 内**：`BlockDispatchHandle`（`block.forward` 的替换包装，不改 `transformer.forward` 与 stock loop）按调用顺序把 `(index, ...)` 交给 `coordinator`：严格检查索引顺序与 `seen_indices`（重入、乱序、重复调用直接报错），累计 `cursor.calls`/`compute_calls`/`decision_calls`/`apply_cache_calls`。`begin()`/`finish()` 在已装饰 `@torch.compiler.disable` 的 hook 路径执行；`_pre_forward` 还在 `torch.cuda.is_current_stream_capturing()` 时直接抛 `RuntimeError` 拒绝 CUDA Graph capture（防止 capture 时 Python 计数污染一次后 `replay()` 只重放单一 kernel 分支）。
+- **pass 结束与严格校验**：`finish()` 校验 `cursor.calls == 0`（空调用直接收尾清快照）、`decision_calls == 1`（每 pass 恰好一次 Fn 决策）、命中时 `apply_cache_calls == 1` 且已存 Bn（`bn_stored`）、以及条件跳过签名与 CFG branch 一致性；正常结束后清空 `_pass_snapshot`。
+- **失败原子性（2026-12-28 起）**：pre-hook 或 transformer `forward` 抛错时，PyTorch 以 `output=None` 调用 `always_call=True` 的 `_post_forward`，此时对全部 coordinator 调 `abort_pass()`（回滚 context 语义状态并置 `cursor.active=False`），**不**执行 `finish()`/`apply_stats_hooks`。若 `finish()` 自身抛错，PyTorch 不会二次调用同一 always hook，下一次 `begin()` 首行的 `abort_pass()` 懒回滚兜底。回滚只恢复 context 语义字段（步号、累计命中数、`cached_steps`/`residual_diffs` 列表、`residual_diffs`/`buffers` 字典、`calibrator` 等 4 槽位内部状态）；`total_*` 物理调度计数不回滚；`enable_softcache=True` 不建快照（v1-only，且原地改 scheduler sigmas 不可回滚）。v1 两类 `CachedBlocks` wrapper 也通过 `run_v1_forward_with_snapshot` 复用同一快照/回滚逻辑，对外 `forward` 签名保持逐字不变。
+- **条件跳过**（`continue` 或 `if ...` 分支）：未满足 `allow_conditional_skips` 契约或签名在 CFG 两分支间不一致时由 `finish()`/契约检查拦截；契约允许的条件跳过按 branch 记录 `skip_signatures` 并要求 Fn 决策块物理身份稳定。
 
 ### 3.4 缓冲区语义不变
 
@@ -401,13 +419,16 @@ conda run -n cdit python -m pytest tests/api/test_auto_block_adapter.py -q
 - **分支内的累积语句 D5 不判，也没有任何门禁兜住**（v2 路径例外：`_check_v2_loop_body_accumulation` 会下探 if/for/while/try 分支，拦截循环后消费的累积）。HunyuanDiT 的 `skips.append/pop`、Wan-VACE 的 `control_hidden_states_list.pop()` 都在 `if` 里，D5 对它们一条违规都报不出来；若累积值不进任何 block 实参、循环后才消费，D1/D4 也留不下痕迹。**v1 下探是刻意的**：`if index == 0:` 这类分支在折叠后与原始完全等价，下探会误拒。
 - **不判 per-index 参数**（D1/D2/D3 的职责）。
 - **流不按「block 是否返回它」豁免链检查**。D4 判的是「下一个 block 收到的是不是上一个 block 收到的同一个对象（或上一个 block 的返回值）」，与输出个数无关：block 不返回某条流但循环也没碰它 → 折叠不丢东西（LTX-2）；block 不返回它而循环逐层重建它 → 折叠后每层都拿第 0 层的值（Bria-Fibo2）。
-- **拿不到源码或找不到循环时降级**为 `logger.info`——动态生成的 `forward` 没有可读的循环体；ModuleDict 栈（`self.mode_blocks["image"]`）与切片迭代（`self.blocks[:n]`）也能被识别。
+- **拿不到源码或找不到循环时的降级分 v1 与 v2**（2026-12-28 更新）：v1 D5 探针仍为 `logger.info`（不拦）；ModuleDict 栈（`self.mode_blocks["image"]`）与切片迭代（`self.blocks[:n]`）也能被识别。v2 的 `_check_v2_loop_body_accumulation` 在找不到 `for`/`while` 块循环（包括只有 ListComp 推导式或循环在外部 helper 方法里）时，由 `logger.info` 升为 **`logger.warning`** 并明确提示推导式/外部 helper 循环不在静态覆盖内，返回空 `read_names`（即无 watched 输入），**不拒栈**。有 block 循环但无违规时返回 `_loop_read_names(loop)` 的并集供 v2 运行时 watch 使用。另外注意 `ast.walk(loop)` 会遍历 `For` 根节点本身，因此循环体内未平铺转发给 `block(...)` 的普通参数名（含循环常量开关）也会进 `read_names`（偏安全方向）；平铺实参（`forwarded=True, per_layer=False`）与 `*args/**kwargs` 不进。
 
-### 9.3 探针只跑一次的运行时护栏（`_install_probe_guard`）
+### 9.3 探针只跑一次的运行时护栏（v1 `_install_probe_guard` vs v2 `auto_switch_inputs`）
 
-探针只跑一次，所以「探针没走到的分支」是真实缺口：FLUX.2 的 `kv_attn_kwargs["kv_cache"]`、Qwen-Image-2.1 的 `layer_cache`、LTX-2 的 STG mask、Sana 的 controlnet 残差都挂在可选参数上，装好 adapter 后再打开那个开关就会静默错图。
+探针只跑一次，所以「探针没走到的分支」是真实缺口：FLUX.2 的 `kv_attn_kwargs["kv_cache"]`、Qwen-Image-2.1 的 `layer_cache`、LTX-2 的 STG mask、Sana 的 controlnet 残差都挂在可选参数上，装好 adapter 后再打开那个开关就会静默错图（2026-12-28 在 toy 模型上实测：探针 `gate=None`、运行时开 `gate`，基线 auto v2 静默复用命中输出，最大绝对误差达 **34.5**）。
 
-护栏的做法：`_loop_read_names` 收集 block 循环里**按层**读到的名字——只有提到循环自身绑定（`index_block` 等）的语句才算，且跳过转发给 block 的调用（`block(...)` 与 checkpoint 辅助调用）里平铺的实参，那批由 D1–D3 负责。因此同时覆盖两种形状——分支里的 `if kv_cache is not None: temb = kv_cache[index]`，和无条件 per-index 推导 `is_skip = index_block in skip_layers`（SD3）、`layer_cache = kv_cache.get_layer(i)`（Qwen-Image-2.1）；而 `if kv_cache_mode is not None and kv_cache is not None` 这种每层取值相同的判断不会被监视（FLUX.2 Klein 参考图的 `extract` 步因此不会被误拒）。名字与 `transformer.forward` 的形参求交（跳过 `*args`/`**kwargs`），基线取「探针实参，没有就用签名默认值」，再按 `_switched_on` 判定：只有探针时是关（`None`/空容器/`False`/`0`）而本次是开的，才在 forward 前**抛错**，把静默错图变成一条指名道姓的报错（提示改传 `probe_inputs` 覆盖该分支，或手工指定 adapter）。
+v1 与 v2 的护栏自 2026-12-28 起分道：
+
+- **v1（抛错护栏 `_install_probe_guard`）**：维持原语义。`_resolve_probe_guard` 在 `_is_patched` 或无 `read_names` 时返回 `None`，否则调共用的 `_resolve_watched_parameters` 计算监视名单；命中「探针关、运行开」时在 transformer `forward` 前**抛错**，提示改传 `probe_inputs` 或手工指定 adapter。生命周期与 v1 缓存一致（`maybe_release_hooks` 摘除、`mock_transformer` 装回、`reinstall_probe_guards` 回放）。`_is_patched` 的 transformer 不装护栏。
+- **v2（`auto_switch_inputs` 单拍强制全算，不抛错）**：v2 保留 stock loop，探针关运行开的可选 per-layer 参数不再抛错拒服，而是把 `_resolve_watched_parameters` 得到的参数名单存到 `BlockCoordinator.auto_switch_inputs`（非 auto 手写 adapter 默认空元组 `()`，行为不变）。探针与运行时共用 `v2/contracts.py` 的 `switched_on` 谓词（`None`/`False`/`0`/`0.0`/`""`/空容器为 off；tensor 与非空对象为 on；`_switched_on` 委托给它）。每次 `begin()` 在普通门控判定后遍历 `sorted(self.auto_switch_inputs)`：若 `switched_on(inputs.get(name))` 为真，追加 `force_compute` 原因、`preserve_history=False`（并清残差 buffers），通过 `logger.warning` **每个 coordinator 只告警一次**（含「同时清掉 CFG 另一分支残差历史」提示）；当拍所有块全算、不命中，后续拍恢复普通残差阈值判定（残差重建需若干全算拍自然收敛）。为此快照 `_clear_residual_history()` 必须在快照之后执行，保证异常回滚也能恢复到 pass 前状态。监视名单同样在探针时定稿（`_probe_switch_inputs` 按 `transformer` 下标存入 `self._auto_v2_switch_inputs`），`_install_probe_guard` 本身仍仅 v1 安装。
 
 **监视名单在探针时定稿**（`_resolve_probe_guard`），重装只回放：缓存会把 `transformer.forward` 换成 wrapper，届时再推导只会读到 wrapper 的源码，别名解析（Cosmos 的 `controlnet_block_index_map`）会静默失效。护栏的生命周期与缓存一致——`maybe_release_hooks` 摘掉它（此时循环每层都跑，拒绝没有意义），`mock_transformer` 装配缓存后再装回来；`reinstall_probe_guards()` 只按存好的名单重新注册 hook。`_is_patched` 的 transformer 不装护栏：functor 已把 per-layer 工作搬进 block。
 

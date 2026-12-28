@@ -761,11 +761,23 @@ def test_v2_num_inference_steps_refresh_happens_only_at_pass_boundary():
   adapter = _adapter(transformer, ForwardPattern.Pattern_3)
   cache_dit.enable_cache(adapter, cache_config=config)
 
+  context_name = transformer._context_names[0]
+  manager = transformer._context_manager
+  pass_contexts = []
   for _ in range(5):
     transformer(**_inputs(ForwardPattern.Pattern_3))
+    pass_contexts.append(manager.get_context(context_name))
 
-  assert _cached_steps(transformer) == [1]
-  assert _coordinator(transformer).total_apply_cache_calls == 3
+  # Requests of `num_inference_steps=2`: passes 0-1 run on c1, 2-3 on c2 (refreshed before pass 2),
+  # pass 4 on c3 (refreshed before pass 4, i.e. before the next request rather than one step late).
+  assert [pass_contexts[0]] * 2 == pass_contexts[:2]
+  assert pass_contexts[2] is pass_contexts[3] and pass_contexts[2] is not pass_contexts[0]
+  assert pass_contexts[4] is manager.get_context(context_name)
+  assert pass_contexts[4] is not pass_contexts[2]
+  assert pass_contexts[2].get_cached_steps() == [1]
+  assert pass_contexts[4].get_cached_steps() == []
+  assert transformer._cached_steps == [1]
+  assert _coordinator(transformer).total_apply_cache_calls == 2
   stats = cache_dit.summary(transformer, logging=False)
   assert any(item.accumulated_cached_steps > 0 for item in stats)
   cache_dit.disable_cache(adapter)
@@ -1589,3 +1601,38 @@ def test_v2_mode_transition_refresh_keeps_the_user_force_refresh_hint(policy, hi
   assert context.cache_config.force_refresh_step_policy == policy
   assert (config.force_refresh_step_hint, config.force_refresh_step_policy) == (7, policy)
   cache_dit.disable_cache(adapter)
+
+
+def test_ray_bare_transformer_worker_cache_stats():
+  from cache_dit.ray.worker import DiTTransformerWorker
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  try:
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+
+    worker = DiTTransformerWorker.__new__(DiTTransformerWorker)
+    worker.transformer = None
+    assert worker.cache_stats() == {}
+    worker.transformer = transformer
+    stats = worker.cache_stats(logging=False)
+    assert "accumulated_cached_steps" in stats
+    assert "v2_contexts" in stats and stats["v2_contexts"][0]["cached_steps_total"] == 1
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_cuda_graph_capture_guard_raises_and_keeps_install_clean(monkeypatch):
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  try:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="CUDA Graph capture"):
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+    assert transformer._cache_dit_v2_installer.installed is False
+  finally:
+    cache_dit.disable_cache(adapter)

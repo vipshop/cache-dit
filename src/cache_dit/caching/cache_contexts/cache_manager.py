@@ -480,8 +480,7 @@ class CachedContextManager:
     if cached_context is None:
       _context = self._current_context
       assert _context is not None, "Current context is not set!"
-
-    if isinstance(cached_context, CachedContext):
+    elif isinstance(cached_context, CachedContext):
       _context = cached_context
     else:
       if cached_context not in self._cached_context_manager:
@@ -489,27 +488,43 @@ class CachedContextManager:
       _context = self._cached_context_manager[cached_context]
 
     if getattr(_context, "_cache_dit_v2_refresh", False):
+      # KV/mode transitions are assumed to happen at request boundaries and intentionally
+      # take precedence over the CFG pair-start gate below.
       return True, "v2_mode_transition"
 
     num_inference_steps = _context.cache_config.num_inference_steps
-    if num_inference_steps is not None:
-      current_step = _context.get_current_step()  # e.g, 0~49,50~99,...
-      # Another round of inference, need to refresh cache context.
-      if current_step >= num_inference_steps:
+    if num_inference_steps is not None and num_inference_steps > 0:
+      # `set_context` runs pre-pass, before `mark_step_begin`, so `executed_steps` counts
+      # completed denoising steps. Refresh before the first step of the next request rather
+      # than one step into it. Under separate CFG each pair advances `executed_steps` once
+      # (on odd `transformer_executed_steps` after `mark_step_begin`), so only refresh at a
+      # pair boundary (`transformer_executed_steps` even) to never split a cond/uncond pair.
+      pair_start = (not _context.cache_config.enable_separate_cfg
+                    or _context.transformer_executed_steps % 2 == 0)
+      if ((0 < num_inference_steps <= _context.executed_steps) and pair_start):
         if logger.isEnabledFor(logging.DEBUG):
           logger.debug(f"Refreshing cache context '{_context.name}' "
-                       f"as current step: {current_step} >= "
+                       f"as executed steps: {_context.executed_steps} >= "
                        f"num_inference_steps: {num_inference_steps}.")
         return True, "num_inference_steps"
 
     force_refresh_step_hint = _context.get_force_refresh_step_hint()
-    if force_refresh_step_hint is not None:
-      # should use transformer step here
-      current_transformer_step = _context.get_current_transformer_step()
-      if current_transformer_step == force_refresh_step_hint - 1:
+    if force_refresh_step_hint is not None and force_refresh_step_hint > 0:
+      # `hint` is in transformer-call units (`cts + 1` in chunk hooks). Non-separate CFG keeps
+      # `cts == hint - 1` (equivalent to `tes == hint`); separate CFG fires at the first pair
+      # boundary (`tes` even) with `tes >= hint`, so chunk-boundary hints fire on the very next
+      # pair start without splitting a cond/uncond pair.
+      if _context.cache_config.enable_separate_cfg:
+        hit_hint = (_context.transformer_executed_steps % 2 == 0
+                    and _context.transformer_executed_steps >= force_refresh_step_hint)
+        step_label = _context.transformer_executed_steps
+      else:
+        step_label = _context.get_current_transformer_step()
+        hit_hint = step_label == force_refresh_step_hint - 1
+      if hit_hint:
         if logger.isEnabledFor(logging.DEBUG):
           logger.debug(f"Force refreshing cache context '{_context.name}' "
-                       f"at step: {current_transformer_step} as force_refresh_step_hint "
+                       f"at step: {step_label} as force_refresh_step_hint "
                        f"is set to {force_refresh_step_hint}.")
         return True, "force_refresh_step_hint"
 
@@ -544,7 +559,11 @@ class CachedContextManager:
     """
 
     if isinstance(cached_context, CachedContext):
-      self._current_context = cached_context
+      # Re-resolve by name when registered so a caller holding an older instance (e.g. a v1
+      # `CachedBlocks` wrapper's stored `self.cache_context`) follows context replacement
+      # instead of resurrecting a detached object and re-triggering refresh every pass.
+      registered = self._cached_context_manager.get(cached_context.name)
+      self._current_context = cached_context if registered is None else registered
     else:
       if cached_context not in self._cached_context_manager:
         if not self._persistent_context:

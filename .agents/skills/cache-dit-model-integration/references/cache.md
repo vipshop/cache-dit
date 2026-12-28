@@ -54,7 +54,8 @@ picks `Pattern_3`, matching the handwritten adapter.
 
 - The block forward must declare a `hidden_states` parameter. A model that names it `x` (Z-Image,
   Ming-Image, Bria Fibo 2.0) is rejected.
-- One transformer per pipeline; a second denoiser (`transformer_2`) raises.
+- Multi-denoiser pipelines (`transformer` + `transformer_2`, e.g. Wan 2.2) are fully probed: each denoiser gets its own stacks and cache contexts. `include_blocks_names`/`exclude_blocks_names` match stack names independently on each denoiser. In `summary().auto_stack_report`, `"transformer"` is still the denoiser **class name**; multi-denoiser reports also add `"transformer_path"` (attribute path such as `"transformer"` / `"transformer_2"`) to distinguish same-class denoisers. A pipeline with no `transformer`/`transformer_ref` still raises.
+- Under cache v2, auto stack selection also applies the `Fn`/`Bn` budget (`Fn + Bn < N`) when `enable_cache` supplies it: budget-incompatible stacks are skipped with a warning (explicit `include_blocks_names` naming one raises `ValueError`), and if no stack fits, auto raises instead of rewriting `Fn`. Python `DBCacheConfig` defaults to `Fn=8` (CLI defaults to `Fn=1`), so large-`Fn` Python auto calls on short stacks rely on budget filtering or an explicit smaller `Fn`. Probe-off optional loop arguments that turn on at runtime force a single full-compute pass on that stack and clear its residual history (both CFG branches).
 - Anything needing a legacy v1 lowering pass, a dummy-blocks trick, or an externally injected stack.
   Auto cache defaults to v2, which keeps the stock loop and skips the v1-only loop-body rejection/probe
   guard, so loop-body operations and per-layer state are cacheable unless the probe proves their values

@@ -13,10 +13,13 @@ Usage:
   python -m pytest tests/api/test_cache_v2_auto_guards.py -q
 """
 
+import logging
+
 import pytest
 import torch
 
-from cache_dit import AutoBlockAdapter
+import cache_dit
+from cache_dit import AutoBlockAdapter, DBCacheConfig
 from cache_dit.caching.block_adapters import BlockAdapterRegister
 from cache_dit.caching.block_adapters.block_adapters import BlockAdapter
 from cache_dit.caching.v2.contracts import V2Contract
@@ -2121,3 +2124,516 @@ def test_v2_refuses_a_block_fullgraph_marker_before_the_first_forward():
   assert installer.installed is False
   assert installer.released is True
   cache_dit.disable_cache(adapter)
+
+
+class _BudgetScaleBlock(torch.nn.Module):
+
+  def __init__(self, scale):
+    super().__init__()
+    self.scale = torch.nn.Parameter(torch.tensor(scale))
+
+  def forward(self, hidden_states):
+    return hidden_states * self.scale
+
+
+class _BudgetTwoStack(torch.nn.Module):
+
+  def __init__(self, n1=5, n2=20):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_BudgetScaleBlock(1.0 + 0.01 * i) for i in range(n1)])
+    self.single_transformer_blocks = torch.nn.ModuleList(
+      [_BudgetScaleBlock(1.0 + 0.02 * i) for i in range(n2)])
+
+  def forward(self, hidden_states):
+    h = hidden_states
+    for b in self.transformer_blocks:
+      h = b(hidden_states=h)
+    for b in self.single_transformer_blocks:
+      h = b(hidden_states=h)
+    return h
+
+
+class _BudgetOneStack(torch.nn.Module):
+
+  def __init__(self, n):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_BudgetScaleBlock(1.0 + 0.01 * i) for i in range(n)])
+
+  def forward(self, hidden_states):
+    h = hidden_states
+    for b in self.transformer_blocks:
+      h = b(hidden_states=h)
+    return h
+
+
+def test_b6_auto_default_fn8_two_stacks_skips_infeasible_without_modifying_fn(caplog):
+  t = _BudgetTwoStack(n1=5, n2=20)
+  x = torch.ones(2, 4)
+  cfg = DBCacheConfig(max_warmup_steps=0, residual_diff_threshold=1e9)
+  try:
+    with caplog.at_level(logging.WARNING):
+      cache_dit.enable_cache(t, cfg, auto=True)
+      with torch.no_grad():
+        t(hidden_states=x.clone())
+        t(hidden_states=x.clone())
+    assert cfg.Fn_compute_blocks == 8
+    inst = t._cache_dit_v2_installer
+    assert [c.blocks_name for c in inst.coordinators] == ["single_transformer_blocks"]
+    assert inst.coordinators[0].num_blocks == 20
+    assert "forward" not in t.transformer_blocks[0].__dict__
+    assert any("Fn=8" in r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING)
+    st = inst.coordinators[0].stats()
+    assert st["cached_steps"] > 0 and st["compute_blocks"] < st["dispatch_blocks"]
+  finally:
+    cache_dit.disable_cache(t)
+
+
+def test_b6_single_infeasible_stack_fails_closed_and_leaves_clean_model():
+  torch.manual_seed(0)
+  t = _BudgetOneStack(n=5)
+  twin = _BudgetOneStack(n=5)
+  twin.load_state_dict(t.state_dict())
+  x = torch.randn(2, 4, generator=torch.Generator().manual_seed(3))
+  try:
+    with pytest.raises(ValueError) as exc_info:
+      cache_dit.enable_cache(t, DBCacheConfig(max_warmup_steps=0), auto=True)
+      with torch.no_grad():
+        t(hidden_states=x.clone())
+  finally:
+    cache_dit.disable_cache(t)
+  msg = str(exc_info.value)
+  assert "Fn=8" in msg and "N=5" in msg and "max Fn for Fn + Bn < N is 4" in msg
+  with torch.no_grad():
+    assert torch.equal(t(hidden_states=x.clone()), twin(hidden_states=x.clone()))
+
+
+def test_b6_explicit_include_infeasible_stack_hard_fails_and_leaves_clean_model():
+  torch.manual_seed(0)
+  t = _BudgetTwoStack(n1=5, n2=20)
+  twin = _BudgetTwoStack(n1=5, n2=20)
+  twin.load_state_dict(t.state_dict())
+  x = torch.randn(2, 4, generator=torch.Generator().manual_seed(3))
+  try:
+    with pytest.raises(ValueError) as exc_info:
+      cache_dit.enable_cache(t,
+                             DBCacheConfig(max_warmup_steps=0),
+                             auto=True,
+                             include_blocks_names=["transformer_blocks"])
+      with torch.no_grad():
+        t(hidden_states=x.clone())
+  finally:
+    cache_dit.disable_cache(t)
+  assert "transformer_blocks" in str(exc_info.value) and "Fn=8" in str(exc_info.value)
+  with torch.no_grad():
+    assert torch.equal(t(hidden_states=x.clone()), twin(hidden_states=x.clone()))
+
+
+def test_b6_legal_low_skip_budget_warns_but_caches(caplog):
+  t = _BudgetOneStack(n=9)
+  cfg = DBCacheConfig(max_warmup_steps=0, residual_diff_threshold=1e9)
+  try:
+    with caplog.at_level(logging.WARNING):
+      cache_dit.enable_cache(t, cfg, auto=True)
+      with torch.no_grad():
+        for _ in range(3):
+          t(hidden_states=torch.ones(2, 4))
+    inst = getattr(t, "_cache_dit_v2_installer", None)
+    assert inst is not None
+    st = inst.coordinators[0].stats()
+    assert st["cached_steps"] > 0 and st["compute_blocks"] < st["dispatch_blocks"]
+    assert (st["dispatch_blocks"] - st["compute_blocks"]) <= st["cached_steps"] * 1
+    assert any("at most 1 block can be skipped" in r.getMessage() for r in caplog.records
+               if r.levelno >= logging.WARNING)
+  finally:
+    cache_dit.disable_cache(t)
+
+
+def test_b6_unknown_budget_direct_adapter_construction_does_not_filter():
+  t = _BudgetOneStack(n=5)
+  adapter = AutoBlockAdapter(transformer=t,
+                             probe_inputs={"hidden_states": torch.ones(2, 4)},
+                             cache_mode="v2")
+  assert adapter.blocks_name == ["transformer_blocks"]
+
+
+def test_b6_prebuilt_adapter_large_fn_rejected_before_install():
+  t = _BudgetOneStack(n=5)
+  adapter = AutoBlockAdapter(transformer=t,
+                             probe_inputs={"hidden_states": torch.ones(2, 4)},
+                             cache_mode="v2")
+  with pytest.raises(ValueError, match="at least one block can be skipped"):
+    cache_dit.enable_cache(adapter, DBCacheConfig(mode="v2", Fn_compute_blocks=8))
+  assert not hasattr(t, "_cache_dit_v2_installer")
+  assert not getattr(t, "_is_cached", False)
+  cache_dit.disable_cache(adapter)
+
+
+def test_b6_legacy_auto_adapter_eager_path_records_skipped_reason_in_summary():
+  legacy = BlockAdapter(transformer=_BudgetTwoStack(n1=5, n2=20), auto=True)
+  t = legacy.transformer
+  cfg = DBCacheConfig(max_warmup_steps=0, residual_diff_threshold=1e9)
+  try:
+    main = cache_dit.enable_cache(legacy, cfg, auto=True)
+    assert BlockAdapter.flatten(main.blocks_name) == ["single_transformer_blocks"]
+    assert cfg.Fn_compute_blocks == 8
+    rep = cache_dit.summary(main, logging=False)[0].auto_stack_report
+    assert [i["name"] for i in rep["skipped"] if "Fn=" in i["reason"]] == ["transformer_blocks"]
+  finally:
+    cache_dit.disable_cache(t)
+
+
+def test_b6_v1_auto_does_not_apply_v2_budget_filter():
+  t = _BudgetOneStack(n=5)
+  cfg = DBCacheConfig(mode="v1", Fn_compute_blocks=4, Bn_compute_blocks=1, max_warmup_steps=0)
+  try:
+    cache_dit.enable_cache(t, cfg, auto=True)
+    with torch.no_grad():
+      t(hidden_states=torch.ones(2, 4))
+    assert getattr(t, "_is_cached", False)
+  finally:
+    cache_dit.disable_cache(t)
+
+
+class _SwitchBlock(torch.nn.Module):
+
+  def __init__(self, scale):
+    super().__init__()
+    self.scale = scale
+
+  def forward(self, hidden_states, extra=None, flag=False):
+    out = hidden_states * self.scale
+    if extra is not None:
+      out = out + extra
+    if flag:
+      out = out * 2.0
+    return out
+
+
+class _SwitchTransformer(torch.nn.Module):
+
+  def __init__(self, n=8):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_SwitchBlock(1.0 + 0.02 * i) for i in range(n)])
+
+  def forward(self, hidden_states, gate=None, use_kv=False, step_tag=0):
+    h = hidden_states
+    for i, b in enumerate(self.transformer_blocks):
+      extra = gate[i] if gate is not None else None
+      h = b(h, extra=extra, flag=use_kv)
+      bias = step_tag * i
+      if bias:
+        h = h + bias
+    return h
+
+
+def _switch_cfg(**extra):
+  base = dict(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+  )
+  base.update(extra)
+  return DBCacheConfig(**base)
+
+
+def test_auto_v2_optional_switch_forces_full_pass_and_matches_stock():
+  t = _SwitchTransformer()
+  stock = _SwitchTransformer()
+  stock.load_state_dict(t.state_dict())
+  cache_dit.enable_cache(t, _switch_cfg(), auto=True)
+  try:
+    coord = t._cache_dit_v2_installer.coordinators[0]
+    assert "gate" in coord.auto_switch_inputs
+    assert "step_tag" in coord.auto_switch_inputs
+    # A plain block argument is forwarded to every block and not watched per layer.
+    assert "use_kv" not in coord.auto_switch_inputs
+
+    x = torch.randn(1, 6, generator=torch.Generator().manual_seed(0))
+    with torch.no_grad():
+      t(hidden_states=x)
+      t(hidden_states=x)
+      assert coord.stats()["cached_steps"] > 0
+
+      cached_before = coord.stats()["cached_steps"]
+      t(hidden_states=x, step_tag=0)
+      assert coord.stats()["cached_steps"] == cached_before + 1
+
+      g = [torch.full_like(x, 3.0 + 0.1 * i) for i in range(8)]
+      forced_before = coord.stats()["forced_compute_passes"]
+      cached_before = coord.stats()["cached_steps"]
+      got = t(hidden_states=x, gate=g)
+      exp = stock(hidden_states=x, gate=g)
+      assert torch.equal(got, exp)
+      assert coord.stats()["forced_compute_passes"] == forced_before + 1
+      assert coord.stats()["cached_steps"] == cached_before
+
+      for _ in range(4):
+        t(hidden_states=x)
+      assert coord.stats()["cached_steps"] > cached_before
+  finally:
+    cache_dit.disable_cache(t)
+
+
+def test_auto_v2_optional_switch_deferred_pipe_probe():
+
+  class _Pipe:
+
+    def __init__(self, t):
+      self.transformer = t
+
+    def __call__(self, steps=2, gate=None):
+      out = None
+      x = torch.ones(1, 6)
+      for s in range(steps):
+        out = self.transformer(hidden_states=x * (1.0 + 0.1 * s), gate=gate)
+      return out
+
+  t = _SwitchTransformer()
+  stock = _SwitchTransformer()
+  stock.load_state_dict(t.state_dict())
+  pipe = _Pipe(t)
+  cache_dit.enable_cache(pipe, _switch_cfg(), auto=True)
+  try:
+    with torch.no_grad():
+      pipe(steps=3, gate=None)
+    inst = t._cache_dit_v2_installer
+    coord = inst.coordinators[0]
+    assert "gate" in coord.auto_switch_inputs
+
+    g = [torch.full_like(torch.ones(1, 6), 2.0 + 0.1 * i) for i in range(8)]
+    forced_before = coord.stats()["forced_compute_passes"]
+    with torch.no_grad():
+      got = pipe(steps=1, gate=g)
+      x = torch.ones(1, 6)
+      exp = stock(hidden_states=x, gate=g)
+    assert coord.stats()["forced_compute_passes"] == forced_before + 1
+    # steps=1 uses `s=0`, i.e. `hidden_states = ones(1, 6)`; forced pass computes every block.
+    assert torch.equal(got, exp)
+  finally:
+    cache_dit.disable_cache(pipe)
+
+
+def test_auto_v2_optional_switch_warn_once_and_clears_history(caplog):
+
+  class _SepSwitchTransformer(torch.nn.Module):
+
+    def __init__(self, n=6):
+      super().__init__()
+      self.transformer_blocks = torch.nn.ModuleList(
+        [_SwitchBlock(1.0 + 0.02 * i) for i in range(n)])
+
+    def forward(self, hidden_states, gate=None):
+      h = hidden_states
+      for i, b in enumerate(self.transformer_blocks):
+        extra = gate[i] if gate is not None else None
+        h = b(h, extra=extra)
+      return h
+
+  t = _SepSwitchTransformer()
+  adapter = BlockAdapter(transformer=t,
+                         blocks=t.transformer_blocks,
+                         blocks_name="transformer_blocks",
+                         forward_pattern=cache_dit.ForwardPattern.Pattern_3)
+  # Handwritten BlockAdapter gets no auto switch guard.
+  cache_dit.enable_cache(adapter, _switch_cfg())
+  try:
+    coord = t._cache_dit_v2_installer.coordinators[0]
+    assert coord.auto_switch_inputs == ()
+  finally:
+    cache_dit.disable_cache(adapter)
+
+  t2 = _SepSwitchTransformer()
+  cache_dit.enable_cache(t2, _switch_cfg(), auto=True)
+  try:
+    with caplog.at_level(logging.WARNING):
+      x = torch.ones(1, 6)
+      with torch.no_grad():
+        t2(hidden_states=x)
+        t2(hidden_states=x)
+      coord = t2._cache_dit_v2_installer.coordinators[0]
+      ctx = t2._context_manager.get_context(coord.context_name)
+      assert ctx.buffers
+      g = [torch.ones(1, 6) * 5.0 for _ in range(6)]
+      with torch.no_grad():
+        t2(hidden_states=x, gate=g)
+      assert not ctx.buffers
+      matched = [
+        r.getMessage() for r in caplog.records
+        if "switched on after the auto probe" in r.getMessage()
+      ]
+      assert len(matched) == 1
+      with torch.no_grad():
+        t2(hidden_states=x, gate=g)
+        t2(hidden_states=x, gate=g)
+      matched2 = [
+        r.getMessage() for r in caplog.records
+        if "switched on after the auto probe" in r.getMessage()
+      ]
+      assert len(matched2) == 1
+  finally:
+    cache_dit.disable_cache(t2)
+
+
+class _ComprehensionOnlyTransformer(torch.nn.Module):
+
+  def __init__(self, n=4):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_SwitchBlock(1.0 + 0.05 * i) for i in range(n)])
+
+  def forward(self, hidden_states):
+    outs = [b(hidden_states) for b in self.transformer_blocks]
+    out = outs[0]
+    for item in outs[1:]:
+      out = out + item
+    return out / len(outs)
+
+
+def test_v2_comprehension_loop_body_is_warned_and_not_rejected(caplog):
+  t = _ComprehensionOnlyTransformer()
+  with caplog.at_level(logging.WARNING):
+    adapter = AutoBlockAdapter(transformer=t,
+                               probe_inputs={"hidden_states": torch.randn(1, 8)},
+                               cache_mode="v2")
+  assert adapter.blocks_name == ["transformer_blocks"]
+  assert any("not checked statically" in r.getMessage() and r.levelno >= logging.WARNING
+             for r in caplog.records)
+
+
+class _DualDenoiserPipe:
+
+  def __init__(self):
+    self.calls = []
+    self.transformer = _SwitchTransformer(n=6)
+    self.transformer_2 = _SwitchTransformer(n=6)
+
+  def __call__(self, steps=4):
+    out = None
+    for step in range(steps):
+      model = self.transformer if step < 2 else self.transformer_2
+      out = model(hidden_states=torch.ones(1, 6))
+    return out
+
+
+def test_multi_denoiser_report_distinguishes_transformer_path_without_changing_class_key():
+  pipe = _DualDenoiserPipe()
+  adapter = AutoBlockAdapter(pipe=pipe)
+  cache_dit.enable_cache(adapter, cache_config=_switch_cfg(Bn_compute_blocks=1))
+  try:
+    pipe(steps=4)
+    report = adapter._auto_stack_report
+    paths = {item.get("transformer_path") for item in report["cached"]}
+    assert paths == {"transformer", "transformer_2"}, report
+    assert {item["transformer"] for item in report["cached"]} == {"_SwitchTransformer"}
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_single_denoiser_report_has_no_transformer_path_key():
+  t = _SwitchTransformer(n=6)
+  adapter = AutoBlockAdapter(transformer=t,
+                             probe_inputs={"hidden_states": torch.ones(1, 6)},
+                             cache_mode="v2")
+  for item in adapter._auto_stack_report["cached"]:
+    assert "transformer_path" not in item
+
+
+def test_auto_v2_params_modifier_fn_override_skips_pre_filter_and_installs():
+  from cache_dit import ParamsModifier
+
+  t = _BudgetTwoStack(n1=5, n2=20)
+  x = torch.ones(2, 4)
+  cfg = DBCacheConfig(max_warmup_steps=0, residual_diff_threshold=1e9)  # base Fn=8 (default)
+  mod = ParamsModifier(cache_config=DBCacheConfig().reset(Fn_compute_blocks=1))
+  try:
+    cache_dit.enable_cache(t, cfg, auto=True, params_modifiers=[mod, mod])
+    with torch.no_grad():
+      t(hidden_states=x.clone())
+      t(hidden_states=x.clone())
+    # Modifier overrides Fn per context -> selection-time budget filter is skipped and both
+    # stacks install with merged Fn=1; base cfg.Fn_compute_blocks stays 8.
+    inst = t._cache_dit_v2_installer
+    assert {c.blocks_name
+            for c in inst.coordinators} == {"transformer_blocks", "single_transformer_blocks"}
+    for c in inst.coordinators:
+      ctx = c.context_manager.get_context(c.context_name)
+      assert ctx.cache_config.Fn_compute_blocks == 1
+    assert cfg.Fn_compute_blocks == 8
+  finally:
+    cache_dit.disable_cache(t)
+
+
+def test_auto_v2_switch_probe_on_not_watched_and_falsy_runtime_not_forced():
+  from cache_dit.caching.v2.contracts import switched_on
+
+  for off in (None, False, 0, 0.0, "", [], {}, set()):
+    assert switched_on(off) is False
+  for on in (True, 1, "x", [0], torch.zeros(1)):
+    assert switched_on(on) is True
+
+  # `step_tag` is ON during probing -> must not be watched at runtime.
+  t = _SwitchTransformer(n=8)
+  adapter = AutoBlockAdapter(transformer=t,
+                             probe_inputs={
+                               "hidden_states": torch.ones(1, 6),
+                               "step_tag": 2
+                             },
+                             cache_mode="v2")
+  cache_dit.enable_cache(adapter, cache_config=_switch_cfg())
+  try:
+    coord = t._cache_dit_v2_installer.coordinators[0]
+    assert "gate" in coord.auto_switch_inputs
+    assert "step_tag" not in coord.auto_switch_inputs
+  finally:
+    cache_dit.disable_cache(adapter)
+
+  # `step_tag` OFF during probing (`0`) is watched, but falsy runtime values do not force compute.
+  t2 = _SwitchTransformer(n=8)
+  cache_dit.enable_cache(t2, _switch_cfg(), auto=True)
+  try:
+    coord2 = t2._cache_dit_v2_installer.coordinators[0]
+    assert "step_tag" in coord2.auto_switch_inputs
+    x = torch.ones(1, 6)
+    with torch.no_grad():
+      t2(hidden_states=x)
+      t2(hidden_states=x)
+    cached_before = coord2.stats()["cached_steps"]
+    forced_before = coord2.stats()["forced_compute_passes"]
+    with torch.no_grad():
+      t2(hidden_states=x, step_tag=False)
+    assert coord2.stats()["cached_steps"] == cached_before + 1
+    assert coord2.stats()["forced_compute_passes"] == forced_before
+  finally:
+    cache_dit.disable_cache(t2)
+
+
+def test_enable_auto_on_prebuilt_auto_adapter_preserves_include_and_checks_mode():
+  # M1: re-probing a prebuilt `AutoBlockAdapter` via `enable_cache(..., auto=True)` must keep its
+  # selection options (so include+budget hard rejection applies) and reject mode conflicts.
+  t = _BudgetTwoStack(n1=5, n2=20)
+  adapter = AutoBlockAdapter(
+    pipe=None,
+    transformer=t,
+    include_blocks_names=["transformer_blocks"],
+    cache_mode="v2",
+  )
+  try:
+    # Include names a 5-block stack that cannot fit Fn=8 -> must raise rather than silently drop.
+    with pytest.raises(ValueError, match="include_blocks_names"):
+      cache_dit.enable_cache(adapter, DBCacheConfig(mode="v2", Fn_compute_blocks=8), auto=True)
+  finally:
+    cache_dit.disable_cache(t)
+
+  # Mode conflict between a pre-probed v1 AutoBlockAdapter and explicit v2 config raises like cachify.
+  t_v1 = _BudgetTwoStack(n1=6, n2=10)
+  adapter_v1 = AutoBlockAdapter(pipe=None, transformer=t_v1, cache_mode="v1", skip_post_init=False)
+  try:
+    with pytest.raises(ValueError, match="probed for cache mode 'v1'"):
+      cache_dit.enable_cache(adapter_v1, DBCacheConfig(mode="v2", Fn_compute_blocks=1), auto=True)
+  finally:
+    cache_dit.disable_cache(t_v1)

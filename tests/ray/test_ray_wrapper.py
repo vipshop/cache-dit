@@ -1453,3 +1453,238 @@ def test_ray_pipeline_tp2_overlap_bit_exact(quant_type: str | None) -> None:
     torch.testing.assert_close(actual, ref, rtol=1e-2, atol=1e-2)
   else:
     assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))
+
+
+@ray.remote(num_cpus=1)
+class _CacheStatsRpcActor:
+  """Lightweight Ray actor exposing `cache_stats(logging)` for real RPC aggregation tests."""
+
+  def __init__(self, payload: dict) -> None:
+    self._payload = payload
+
+  def cache_stats(self, logging: bool = False) -> dict:
+    import copy
+    result = copy.deepcopy(self._payload)
+    result["_received_logging"] = logging
+    return result
+
+
+def _start_local_cpu_ray() -> None:
+  import cache_dit as _cd
+
+  src_root = str(Path(_cd.__file__).resolve().parent.parent)
+  if not ray.is_initialized():
+    ray.init(
+      num_cpus=4,
+      include_dashboard=False,
+      ignore_reinit_error=True,
+      runtime_env={
+        "env_vars": {
+          "PYTHONPATH": f"{src_root}:{_REPO_ROOT}:{_REPO_ROOT / 'tests' / 'ray'}"
+        }
+      },
+    )
+
+
+def test_ray_engines_cache_stats_aggregate_via_real_actor_rpc() -> None:
+  from cache_dit.ray.engine import RayParallelEngine, RayPipelineEngine
+
+  _start_local_cpu_ray()
+  actors = [
+    _CacheStatsRpcActor.remote({"accumulated_cached_steps": 7}),
+    _CacheStatsRpcActor.remote({"accumulated_cached_steps": 9}),
+  ]
+  try:
+    eng = RayParallelEngine.__new__(RayParallelEngine)
+    eng._actors = actors
+    eng.parallelism_config = SimpleNamespace(cfg_size=None, cfg_enabled=lambda: False)
+    stats = eng.cache_stats(logging=True)
+    assert len(stats) == 2 and all(s["_received_logging"] is True for s in stats)
+    assert eng._cache_rank_mismatch_warned is True
+
+    cfg_eng = RayPipelineEngine.__new__(RayPipelineEngine)
+    cfg_eng._actors = actors
+    cfg_eng.parallelism_config = SimpleNamespace(cfg_size=2, cfg_enabled=lambda: True)
+    cfg_stats = cfg_eng.cache_stats(logging=False)
+    assert len(cfg_stats) == 2 and cfg_stats[0]["_received_logging"] is False
+    assert not getattr(cfg_eng, "_cache_rank_mismatch_warned", False)
+  finally:
+    for a in actors:
+      ray.kill(a)
+
+
+class _BareRayBlock(torch.nn.Module):
+
+  def __init__(self, idx: int) -> None:
+    super().__init__()
+    self.scale = 0.85 + 0.03 * idx
+    self.idx = idx
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    return hidden_states * self.scale + 0.01 * (self.idx + 1)
+
+
+class _BareRayTransformer(torch.nn.Module):
+
+  def __init__(self, n: int = 8) -> None:
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_BareRayBlock(i) for i in range(n)])
+
+  def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    h = hidden_states
+    for block in self.transformer_blocks:
+      h = block(hidden_states=h)
+    return h
+
+
+@ray.remote(num_cpus=1)
+class _BareTransformerCacheActor:
+  """Runs cache-enabled bare transformer requests via `DiTTransformerWorker`'s enable path."""
+
+  def run_requests(self, mode: str) -> tuple[list, list, dict]:
+    from cache_dit.caching.cache_interface import _enable_cache_impl
+    from cache_dit.ray.worker import DiTTransformerWorker
+
+    torch.manual_seed(0)
+    t = _BareRayTransformer(8)
+    # Unregistered toy model wraps its blocks in BlockAdapter (registered models resolve to the
+    # same BlockAdapter inside CachedAdapter); `enable_cache` internals are identical.
+    adapter = cache_dit.BlockAdapter(
+      transformer=t,
+      blocks=t.transformer_blocks,
+      blocks_name="transformer_blocks",
+      forward_pattern=cache_dit.ForwardPattern.Pattern_3,
+    )
+    _enable_cache_impl(
+      adapter,
+      parallelism_config=None,
+      quantize_config=None,
+      attention_backend="native",
+      cache_config=DBCacheConfig(
+        mode=mode,
+        Fn_compute_blocks=1,
+        Bn_compute_blocks=1,
+        max_warmup_steps=1,
+        max_cached_steps=-1,
+        max_continuous_cached_steps=-1,
+        residual_diff_threshold=1e9,
+        num_inference_steps=4,
+      ),
+    )
+    stock = _BareRayTransformer(8)
+    manager = t._context_manager
+    ordinal_map: dict[int, int] = {}
+    ctx_ids: list[int] = []
+    records: list[tuple] = []
+    with torch.no_grad():
+      for req in range(3):
+        for step in range(4):
+          x = torch.ones(1, 8) * (1.0 + req * 10.0 + step * 0.25)
+          y = t(hidden_states=x)
+          ys = stock(hidden_states=x)
+          ctx = manager.get_context(t._context_names[0])
+          ordinal_map.setdefault(id(ctx), len(ordinal_map))
+          ctx_ids.append(ordinal_map[id(ctx)])
+          records.append((y, ys, len(ctx.get_cached_steps()), ctx.executed_steps))
+    worker = DiTTransformerWorker.__new__(DiTTransformerWorker)
+    worker.transformer = t
+    stats = worker.cache_stats(logging=False)
+    return ctx_ids, records, stats
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+def test_ray_bare_transformer_worker_cross_request_refresh_in_actor(mode: str) -> None:
+  _start_local_cpu_ray()
+  actor = _BareTransformerCacheActor.remote()
+  try:
+    ctx_ids, records, stats = ray.get(actor.run_requests.remote(mode))
+  finally:
+    ray.kill(actor)
+
+  assert ctx_ids == [0] * 4 + [1] * 4 + [2] * 4
+  for req in range(3):
+    for step in range(4):
+      y, ys, cached_len, executed_steps = records[req * 4 + step]
+      if step == 0:
+        assert torch.equal(y, ys), f"{mode} request {req} first step reused stale cache"
+        assert executed_steps == 1
+    assert any(records[req * 4 + s][2] > 0
+               for s in (1, 2, 3)), f"{mode} request {req} never hit cache"
+  assert stats.get("accumulated_cached_steps", 0) > 0
+
+
+def test_ray_rank_mismatch_summary_and_warn_once(monkeypatch, caplog) -> None:
+  import logging
+  from cache_dit.ray import engine as ray_engine_mod
+  from cache_dit.ray.engine import _cache_rank_mismatch_summary, _warn_rank_mismatch_once
+
+  s0 = {
+    "accumulated_cached_steps": 3,
+    "cached_steps": [0],
+    "v2_contexts": [{
+      "blocks_name": "b",
+      "cached_steps_total": 3
+    }],
+  }
+  s_same_diff_request = {
+    "accumulated_cached_steps": 3,
+    "cached_steps": [1, 2],
+    "v2_contexts": [{
+      "blocks_name": "b",
+      "cached_steps_total": 3
+    }],
+  }
+  s_diff = {
+    "accumulated_cached_steps": 5,
+    "cached_steps": [0],
+    "v2_contexts": [{
+      "blocks_name": "b",
+      "cached_steps_total": 5
+    }],
+  }
+  assert _cache_rank_mismatch_summary([s0, s_same_diff_request],
+                                      ParallelismConfig(tp_size=2)) is None
+  assert _cache_rank_mismatch_summary([s0, s_diff], ParallelismConfig(tp_size=2)) is not None
+  assert _cache_rank_mismatch_summary([s0, s_diff], ParallelismConfig(cfg_size=2)) is None
+  assert _cache_rank_mismatch_summary([s0, s_diff], SimpleNamespace(cfg_enabled=False,
+                                                                    cfg_size=4)) is not None
+  assert _cache_rank_mismatch_summary([s0, s_diff], SimpleNamespace(cfg_enabled=False,
+                                                                    cfg_size=2)) is None
+
+  eng = SimpleNamespace(parallelism_config=ParallelismConfig(tp_size=2))
+  with caplog.at_level(logging.WARNING):
+    _warn_rank_mismatch_once(eng, [s0, s_same_diff_request])
+    assert not getattr(eng, "_cache_rank_mismatch_warned", False)
+    _warn_rank_mismatch_once(eng, [s0, s_diff])
+    _warn_rank_mismatch_once(eng, [s0, s_diff])
+  hits = [r for r in caplog.records if "Ray cache counters diverge" in r.getMessage()]
+  assert len(hits) == 1
+  assert eng._cache_rank_mismatch_warned is True
+
+  class _Method:
+
+    def __init__(self, val):
+      self.val = val
+
+    def remote(self, logging_flag=False):
+      return ("ok", self.val)
+
+  class _Actor:
+
+    def __init__(self, val):
+      self.cache_stats = _Method(val)
+
+  fake_ray = SimpleNamespace(get=lambda refs: [r[1] for r in refs])
+  monkeypatch.setattr(ray_engine_mod, "ray", fake_ray)
+  for engine_cls in (ray_engine_mod.RayParallelEngine, ray_engine_mod.RayPipelineEngine):
+    eng2 = engine_cls.__new__(engine_cls)
+    eng2._actors = [_Actor(s0), _Actor(s_diff)]
+    eng2.parallelism_config = ParallelismConfig(cfg_size=2)
+    assert eng2.cache_stats(logging=False) == [s0, s_diff]
+    assert not getattr(eng2, "_cache_rank_mismatch_warned", False)
+  for engine_cls in (ray_engine_mod.RayParallelEngine, ray_engine_mod.RayPipelineEngine):
+    eng3 = engine_cls.__new__(engine_cls)
+    eng3._actors = [_Actor(s0), _Actor(s_diff)]
+    eng3.parallelism_config = ParallelismConfig(tp_size=2)
+    assert eng3.cache_stats(logging=False) == [s0, s_diff]
+    assert eng3._cache_rank_mismatch_warned is True

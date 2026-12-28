@@ -216,6 +216,8 @@ class BlockDispatchInstaller:
     validate_surface_compatibility(block_adapter.v2_contract)
     validate_normalization_record(transformer, block_adapter.v2_contract)
     names = block_adapter.unique_blocks_name[transformer_index]
+    switch_map = getattr(block_adapter, "_auto_v2_switch_inputs", {}) or {}
+    switch_by_stack = switch_map.get(transformer_index, {}) if isinstance(switch_map, dict) else {}
     for stack_index, (blocks, blocks_name, pattern, context_name) in enumerate(
         zip(block_adapter.blocks[transformer_index], block_adapter.blocks_name[transformer_index],
             block_adapter.forward_pattern[transformer_index], names)):
@@ -232,10 +234,11 @@ class BlockDispatchInstaller:
           cache_config=config,
           forward_pattern=pattern,
           contract=block_adapter.v2_contract,
+          auto_switch_inputs=switch_by_stack.get(blocks_name, ()),
         ))
 
     self._pre_handle = transformer.register_forward_pre_hook(self._pre_forward, with_kwargs=True)
-    self._post_handle = transformer.register_forward_hook(self._post_forward)
+    self._post_handle = transformer.register_forward_hook(self._post_forward, always_call=True)
 
     transformer._context_manager = self.context_manager
     transformer._context_names = names
@@ -269,6 +272,10 @@ class BlockDispatchInstaller:
   def _pre_forward(self, module, args, kwargs) -> None:
     if self.released:
       raise RuntimeError("A released cache v2 installer was called by a remaining forward hook.")
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+      raise RuntimeError("cache v2 does not support CUDA Graph capture/replay; use regional "
+                         "compile or torch.compile with fullgraph=False (mode='default'), or "
+                         "mode=v1 for CUDA Graphs.")
     if not self.installed:
       self.install()
     inputs = self._inputs(args, kwargs)
@@ -277,6 +284,12 @@ class BlockDispatchInstaller:
 
   @torch.compiler.disable
   def _post_forward(self, module, args, output) -> None:
+    if output is None:
+      # Called by PyTorch with `output=None` when pre-hooks or `forward` raised and this hook
+      # has `always_call=True`. Commit nothing from an incomplete pass.
+      for coordinator in self.coordinators:
+        coordinator.abort_pass()
+      return
     for coordinator in self.coordinators:
       coordinator.finish()
     if self.context_manager.persistent_context and self.context_manager.is_pre_refreshed():
@@ -371,6 +384,8 @@ class BlockDispatchInstaller:
     self.records.clear()
     for handle in (self._pre_handle, self._post_handle):
       handle.remove()
+    for coordinator in self.coordinators:
+      coordinator.abort_pass()
     self.installed = False
     self.released = True
     if (self._instrumentation_record is not None

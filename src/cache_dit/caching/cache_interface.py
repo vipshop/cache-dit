@@ -16,6 +16,7 @@ from .cache_contexts import CalibratorConfig
 from .cache_contexts.cache_config import normalize_cache_mode
 from .cache_contexts.cache_config import normalize_mask_policy
 from .params_modifier import ParamsModifier
+from ._auto_budget import auto_stack_budget_of, auto_stack_budget_scope
 from ..distributed import ParallelismConfig
 from ..distributed.config import validate_tp_compatibility
 from ..distributed.dispatch import _enable_parallelism
@@ -662,51 +663,80 @@ def _enable_cache_impl(
     if auto_requested:
       from .block_adapters.auto_block_adapters import AutoBlockAdapter
 
-      if not isinstance(pipe_or_adapter,
-                        BlockAdapter) and BlockAdapterRegister.is_supported(pipe_or_adapter):
-        # `auto` deliberately bypasses the registry, so a registered adapter's `patch_functor`,
-        # `dummy_blocks_names` and hand-picked `blocks` are dropped. Say so instead of letting the
-        # output drift silently. Under v2 the registered `v2_contract` / `v2_normalization` are
-        # re-read once the probe has described the loop, so those are not part of the warning.
-        logger.warning(f"auto=True bypasses the registered BlockAdapter for "
-                       f"{pipe_or_adapter.__class__.__name__}: its patch functor, dummy blocks and "
-                       "block selection are not applied (a parallel planner may still install the "
-                       "model's legacy functor). Drop auto=True to use it.")
-      if isinstance(pipe_or_adapter, BlockAdapter):
-        # A caller that builds the adapter itself inspects it as soon as `enable_cache` returns
-        # (xDiT reads `transformer._context_manager` right away), so the hooks have to be in place
-        # by then. Deferring is only safe when the caller holds a pipeline and calls it later.
-        auto_input = resolve_pipe(pipe_or_adapter) or getattr(pipe_or_adapter, "transformer", None)
-        pipe_or_adapter = AutoBlockAdapter.from_legacy(pipe_or_adapter,
-                                                       probe_now=True,
+      budget_modifiers = (
+        pipe_or_adapter.params_modifiers if isinstance(pipe_or_adapter, BlockAdapter)
+        and getattr(pipe_or_adapter, "params_modifiers", None) is not None else params_modifiers)
+      with auto_stack_budget_scope(auto_stack_budget_of(cache_config, budget_modifiers)):
+        if not isinstance(pipe_or_adapter,
+                          BlockAdapter) and BlockAdapterRegister.is_supported(pipe_or_adapter):
+          # `auto` deliberately bypasses the registry, so a registered adapter's `patch_functor`,
+          # `dummy_blocks_names` and hand-picked `blocks` are dropped. Say so instead of letting the
+          # output drift silently. Under v2 the registered `v2_contract` / `v2_normalization` are
+          # re-read once the probe has described the loop, so those are not part of the warning.
+          logger.warning(
+            f"auto=True bypasses the registered BlockAdapter for "
+            f"{pipe_or_adapter.__class__.__name__}: its patch functor, dummy blocks and "
+            "block selection are not applied (a parallel planner may still install the "
+            "model's legacy functor). Drop auto=True to use it.")
+        if isinstance(pipe_or_adapter, BlockAdapter):
+          # A caller that builds the adapter itself inspects it as soon as `enable_cache` returns
+          # (xDiT reads `transformer._context_manager` right away), so the hooks have to be in place
+          # by then. Deferring is only safe when the caller holds a pipeline and calls it later.
+          auto_input = resolve_pipe(pipe_or_adapter) or getattr(pipe_or_adapter, "transformer",
+                                                                None)
+          from_legacy_kwargs = dict(auto_probe_kwargs)
+          from_legacy_mode = cache_config.mode
+          if isinstance(pipe_or_adapter, AutoBlockAdapter):
+            # Re-probing an already constructed `AutoBlockAdapter` with `auto=True` must not drop
+            # its stack selection options or silently override its probed `cache_mode`.
+            for name in ("include_blocks_names", "exclude_blocks_names", "stacks_policy",
+                         "min_stack_blocks"):
+              if name not in from_legacy_kwargs and getattr(pipe_or_adapter, name,
+                                                            None) is not None:
+                from_legacy_kwargs[name] = getattr(pipe_or_adapter, name)
+            adapter_mode = normalize_cache_mode(getattr(pipe_or_adapter, "cache_mode", None))
+            requested_mode = normalize_cache_mode(cache_mode) or normalize_cache_mode(
+              cache_config.mode)
+            if (adapter_mode is not None and requested_mode is not None
+                and adapter_mode != requested_mode):
+              raise ValueError(f"AutoBlockAdapter was probed for cache mode '{adapter_mode}' "
+                               f"but enable_cache requested '{requested_mode}'.")
+            from_legacy_mode = requested_mode or adapter_mode or cache_config.mode
+          pipe_or_adapter = AutoBlockAdapter.from_legacy(pipe_or_adapter,
+                                                         probe_now=True,
+                                                         probe_fake=probe_fake,
+                                                         cache_mode=from_legacy_mode,
+                                                         **from_legacy_kwargs)
+          # An adapter is not callable, so handing back the probed one is what the caller needs:
+          # `main` returned the populated, normalized adapter and `disable_cache` asserts on it.
+          auto_return = None
+        else:
+          auto_input = auto_return = pipe_or_adapter
+          pipe_or_adapter = AutoBlockAdapter.from_pipe(pipe_or_adapter,
                                                        probe_fake=probe_fake,
                                                        cache_mode=cache_config.mode,
                                                        **auto_probe_kwargs)
-        # An adapter is not callable, so handing back the probed one is what the caller needs:
-        # `main` returned the populated, normalized adapter and `disable_cache` asserts on it.
-        auto_return = None
-      else:
-        auto_input = auto_return = pipe_or_adapter
-        pipe_or_adapter = AutoBlockAdapter.from_pipe(pipe_or_adapter,
-                                                     probe_fake=probe_fake,
-                                                     cache_mode=cache_config.mode,
-                                                     **auto_probe_kwargs)
-        if getattr(pipe_or_adapter, "transformer", None) is None:
-          # No denoising transformer to probe: `cachify` would only warn and install nothing, which
-          # is a silent no-op rather than a failure.
-          raise ValueError(f"{pipe_or_adapter.pipe.__class__.__name__} exposes no denoising "
-                           "transformer ('transformer' / 'transformer_ref'), so there is nothing "
-                           "to probe. Set the block adapter manually.")
-        if (getattr(pipe_or_adapter, "_deferred_transformer", None) is not None
-            and (parallelism_config is not None or quantize_config is not None)):
-          logger.warning("auto=True probes on the first inference, i.e. after parallelism and "
-                         "quantization have been applied. If the probe fails, set the block "
-                         "adapter manually.")
+          if getattr(pipe_or_adapter, "transformer", None) is None:
+            # No denoising transformer to probe: `cachify` would only warn and install nothing, which
+            # is a silent no-op rather than a failure.
+            raise ValueError(f"{pipe_or_adapter.pipe.__class__.__name__} exposes no denoising "
+                             "transformer ('transformer' / 'transformer_ref'), so there is nothing "
+                             "to probe. Set the block adapter manually.")
+          if (getattr(pipe_or_adapter, "_deferred_transformer", None) is not None
+              and (parallelism_config is not None or quantize_config is not None)):
+            logger.warning("auto=True probes on the first inference, i.e. after parallelism and "
+                           "quantization have been applied. If the probe fails, set the block "
+                           "adapter manually.")
 
     from .block_adapters.auto_block_adapters import AutoBlockAdapter
     from .parallel_request import requested_parallel_axes
 
     if isinstance(pipe_or_adapter, AutoBlockAdapter):
+      if (getattr(pipe_or_adapter, "_deferred_transformer", None) is not None
+          and getattr(pipe_or_adapter, "_auto_stack_budget", None) is None):
+        budget_modifiers = (pipe_or_adapter.params_modifiers if getattr(
+          pipe_or_adapter, "params_modifiers", None) is not None else params_modifiers)
+        pipe_or_adapter._auto_stack_budget = auto_stack_budget_of(cache_config, budget_modifiers)
       axes = requested_parallel_axes()
       if getattr(pipe_or_adapter, "_requested_parallel_axes", None) != axes:
         pipe_or_adapter._requested_parallel_axes = axes

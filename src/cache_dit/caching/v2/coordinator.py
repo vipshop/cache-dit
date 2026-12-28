@@ -8,12 +8,40 @@ import torch.distributed as dist
 
 from ..cache_types import CacheType
 from ..cache_blocks.cp_residual import get_fn_residual
+from ..cache_contexts._pass_snapshot import (
+  rollback_token_quietly,
+  snapshot_pass_state,
+)
 from ..forward_pattern import ForwardPattern
 from ...logger import init_logger
-from .contracts import BlockCall, BlockContract, V2Contract
+from .contracts import BlockCall, BlockContract, V2Contract, switched_on
 from .cursor import BlockCursor
 
 logger = init_logger(__name__)
+
+
+def validate_cache_v2_config(cache_config, num_blocks: int, blocks_name: str) -> None:
+  """Validate cache v2 configuration and stack size constraints without touching state.
+
+  :param cache_config: Cache configuration with `cache_type`, `Fn_compute_blocks` and
+    `Bn_compute_blocks` attributes.
+  :param num_blocks: Number of blocks in the target stack.
+  :param blocks_name: Stack name used in error messages.
+  :raises ValueError: When cache type, SoftCache or `Fn`/`Bn` budget is invalid for v2.
+  """
+  if CacheType.type(cache_config.cache_type) != CacheType.DBCache:
+    raise ValueError(f"cache v2 requires DBCache, got {cache_config.cache_type}.")
+  if getattr(cache_config, "enable_softcache", False):
+    raise ValueError("cache v2 does not support SoftCache's transformer-level padded calls.")
+  if num_blocks == 0:
+    raise ValueError(f"cache v2 cannot install an empty stack '{blocks_name}'.")
+  fn = cache_config.Fn_compute_blocks
+  bn = cache_config.Bn_compute_blocks
+  if fn < 1 or bn < 0 or fn + bn >= num_blocks:
+    raise ValueError(
+      f"Invalid cache v2 Fn/Bn for '{blocks_name}': Fn={fn}, Bn={bn}, "
+      f"N={num_blocks}; require Fn >= 1, Bn >= 0 and Fn + Bn < N so at least one "
+      "block can be skipped. Reduce Fn/Bn or disable caching for this zero-savings stack.")
 
 
 class BlockDispatchHandle:
@@ -42,7 +70,8 @@ class BlockCoordinator:
                context_manager,
                cache_config,
                forward_pattern: ForwardPattern,
-               contract: Optional[V2Contract] = None):
+               contract: Optional[V2Contract] = None,
+               auto_switch_inputs: tuple = ()):
     self.transformer = transformer
     self.blocks = blocks
     self.blocks_name = blocks_name
@@ -57,6 +86,9 @@ class BlockCoordinator:
     self.fn_index = self.fn - 1
     self.store_index = self.num_blocks - self.bn - 1
     self.cursor = BlockCursor(active=False)
+    self.auto_switch_inputs = tuple(auto_switch_inputs or ())
+    self._warned_auto_switch = False
+    self._pass_snapshot = None
     self.total_dispatch_calls = 0
     self.total_compute_calls = 0
     self.total_decision_calls = 0
@@ -77,17 +109,7 @@ class BlockCoordinator:
     self._validate_cache_config()
 
   def _validate_cache_config(self) -> None:
-    if self.cache_config.cache_type != CacheType.DBCache:
-      raise ValueError(f"cache v2 requires DBCache, got {self.cache_config.cache_type}.")
-    if self.cache_config.enable_softcache:
-      raise ValueError("cache v2 does not support SoftCache's transformer-level padded calls.")
-    if self.num_blocks == 0:
-      raise ValueError(f"cache v2 cannot install an empty stack '{self.blocks_name}'.")
-    if self.fn < 1 or self.bn < 0 or self.fn + self.bn >= self.num_blocks:
-      raise ValueError(
-        f"Invalid cache v2 Fn/Bn for '{self.blocks_name}': Fn={self.fn}, Bn={self.bn}, "
-        f"N={self.num_blocks}; require Fn >= 1, Bn >= 0 and Fn + Bn < N so at least one "
-        "block can be skipped. Reduce Fn/Bn or disable caching for this zero-savings stack.")
+    validate_cache_v2_config(self.cache_config, self.num_blocks, self.blocks_name)
 
   def _refresh_cache_config(self) -> None:
     self._set_context()
@@ -110,6 +132,9 @@ class BlockCoordinator:
 
   def stats(self) -> dict[str, int]:
     """Return cumulative physical scheduling counters for this context.
+
+    These physical totals are never rolled back by pass-failure recovery, so after a failed
+    pass they may temporarily exceed the rolled-back context-level `cached_steps`.
 
     :returns: Dispatch, compute, decision, cache-application and forced-compute counts.
     """
@@ -292,74 +317,111 @@ class BlockCoordinator:
       return "the first cached pass for this prefix-KV state must refresh residual buffers"
     return None
 
+  def abort_pass(self) -> None:
+    """Roll back context state recorded for an unfinished or failed pass, if any.
+
+    Idempotent; safe to call when no pass is open. Physical cumulative scheduling counters
+    (`total_*`) are intentionally left untouched.
+    """
+    token = self._pass_snapshot
+    self._pass_snapshot = None
+    self.cursor.active = False
+    rollback_token_quietly(token)
+
   def begin(self, inputs: dict) -> None:
     """Start a transformer pass and validate its model-level cache contract."""
+    # Lazily roll back a pass that failed without running `finish()` (or whose `finish()` itself
+    # raised, in which case PyTorch does not invoke an `always_call` hook a second time).
+    self.abort_pass()
     contract = self.contract
     kv_mode = self._kv_mode(inputs)
     self._prepare_chunk_refresh(kv_mode)
     self._refresh_cache_config()
-    self._validate_forward_inputs(inputs)
-    reasons = []
-    record_step = True
-    preserve_history = True
-    if contract.force_compute_all:
-      reasons.append("the stock loop has functional updates outside block calls")
-      preserve_history = False
-    for name in sorted(contract.force_compute_inputs):
-      if self._enabled(inputs.get(name)):
-        reasons.append(f"{name} requires every stock block and loop update")
+    try:
+      self._validate_forward_inputs(inputs)
+      reasons = []
+      record_step = True
+      preserve_history = True
+      if contract.force_compute_all:
+        reasons.append("the stock loop has functional updates outside block calls")
         preserve_history = False
-    for name in sorted(contract.auxiliary_inputs):
-      if self._enabled(inputs.get(name)):
-        reasons.append(f"{name} is an auxiliary pass outside the nominal cache history")
-        record_step = False
-    geometry_markers = {}
-    for name in sorted(contract.geometry_inputs | contract.auxiliary_geometry_inputs):
-      value = inputs.get(name)
-      if value is None:
-        continue
-      marker = self._geometry_marker(value)
-      geometry_markers[name] = marker
-      if name in self._geometry_markers and self._geometry_markers[name] != marker:
-        reasons.append(f"{name} changed the token geometry")
-        if name in contract.auxiliary_geometry_inputs:
-          record_step = False
-        else:
+      for name in sorted(contract.force_compute_inputs):
+        if self._enabled(inputs.get(name)):
+          reasons.append(f"{name} requires every stock block and loop update")
           preserve_history = False
-    allowed_kv_modes = contract.allowed_kv_modes
-    if allowed_kv_modes is None:
-      reason = self._default_kv_reason(inputs, kv_mode)
-      if reason is not None:
-        reasons.append(reason)
-    else:
-      if kv_mode not in allowed_kv_modes:
-        raise self._error(f"unknown kv_cache_mode={kv_mode!r}; expected {allowed_kv_modes}.")
-      if kv_mode == "extract":
-        self._kv_extracted = False
-        self._kv_cache_ref = None
-        self._kv_needs_refresh = True
-      if kv_mode in contract.force_compute_kv_modes:
-        reasons.append(f"kv_cache_mode={kv_mode} must populate caller-owned KV state")
-        preserve_history = False
-        if kv_mode in contract.auxiliary_kv_modes:
+      for name in sorted(self.auto_switch_inputs):
+        if switched_on(inputs.get(name)):
+          reasons.append(f"{name} switched on after the auto probe")
+          preserve_history = False
+          if not self._warned_auto_switch:
+            self._warned_auto_switch = True
+            logger.warning(
+              f"cache v2 stack '{self.blocks_name}' disabled caching for this pass because "
+              f"optional per-layer argument '{name}' was switched on after the auto probe; "
+              "residual history (including the other CFG branch's buffers in separate-CFG mode) "
+              "is cleared and re-established over subsequent full-compute passes before "
+              "caching resumes.")
+      for name in sorted(contract.auxiliary_inputs):
+        if self._enabled(inputs.get(name)):
+          reasons.append(f"{name} is an auxiliary pass outside the nominal cache history")
           record_step = False
-      if kv_mode == "cached":
+      geometry_markers = {}
+      for name in sorted(contract.geometry_inputs | contract.auxiliary_geometry_inputs):
+        value = inputs.get(name)
+        if value is None:
+          continue
+        marker = self._geometry_marker(value)
+        geometry_markers[name] = marker
+        if name in self._geometry_markers and self._geometry_markers[name] != marker:
+          reasons.append(f"{name} changed the token geometry")
+          if name in contract.auxiliary_geometry_inputs:
+            record_step = False
+          else:
+            preserve_history = False
+      allowed_kv_modes = contract.allowed_kv_modes
+      if allowed_kv_modes is None:
         reason = self._default_kv_reason(inputs, kv_mode)
         if reason is not None:
           reasons.append(reason)
-    self.cursor = BlockCursor(
-      force_compute_reason="; ".join(reasons) or None,
-      record_step=record_step,
-      preserve_history=preserve_history,
-    )
-    self.cursor.metadata["kv_mode"] = kv_mode
-    self.cursor.metadata["geometry_markers"] = geometry_markers
-    if kv_mode == "cached":
-      self.cursor.metadata["kv_cache_ref"] = self._reference(inputs["kv_cache"])
-    if reasons and not preserve_history:
-      self._clear_residual_history()
-    if reasons:
-      self.total_forced_compute_passes += 1
+      else:
+        if kv_mode not in allowed_kv_modes:
+          raise self._error(f"unknown kv_cache_mode={kv_mode!r}; expected {allowed_kv_modes}.")
+        if kv_mode == "extract":
+          self._kv_extracted = False
+          self._kv_cache_ref = None
+          self._kv_needs_refresh = True
+        if kv_mode in contract.force_compute_kv_modes:
+          reasons.append(f"kv_cache_mode={kv_mode} must populate caller-owned KV state")
+          preserve_history = False
+          if kv_mode in contract.auxiliary_kv_modes:
+            record_step = False
+        if kv_mode == "cached":
+          reason = self._default_kv_reason(inputs, kv_mode)
+          if reason is not None:
+            reasons.append(reason)
+      self.cursor = BlockCursor(
+        force_compute_reason="; ".join(reasons) or None,
+        record_step=record_step,
+        preserve_history=preserve_history,
+      )
+      self.cursor.metadata["kv_mode"] = kv_mode
+      self.cursor.metadata["geometry_markers"] = geometry_markers
+      if kv_mode == "cached":
+        self.cursor.metadata["kv_cache_ref"] = self._reference(inputs["kv_cache"])
+      if self.cursor.record_step or (reasons and not preserve_history):
+        # Also snapshot passes that do not advance step counters but clear residual history
+        # (`record_step=False, preserve_history=False`), so an exception can restore them.
+        context = self.context_manager.get_context(self.context_name)
+        snap = snapshot_pass_state(context)
+        if snap is not None:
+          self._pass_snapshot = (context, snap)
+      if reasons and not preserve_history:
+        self._clear_residual_history()
+      if reasons:
+        self.total_forced_compute_passes += 1
+    except BaseException:
+      self.abort_pass()
+      raise
 
   def _set_context(self) -> None:
     self.context_manager.set_context(self.context_name)
@@ -628,6 +690,7 @@ class BlockCoordinator:
       return
     if cursor.calls == 0:
       cursor.active = False
+      self._pass_snapshot = None
       return
     if cursor.decision_calls != 1:
       raise self._error(f"the pass reached the Fn decision {cursor.decision_calls} times; "
@@ -651,6 +714,7 @@ class BlockCoordinator:
       self._last_kv_mode = cursor.metadata.get("kv_mode")
     cursor.phase = "done"
     cursor.active = False
+    self._pass_snapshot = None
     for name in ("original_hidden", "original_encoder", "fn_hidden", "fn_encoder", "last_hidden",
                  "last_encoder", "skip_hidden", "skip_encoder"):
       setattr(cursor, name, None)

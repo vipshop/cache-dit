@@ -45,6 +45,36 @@ from .dist import resolve_worker_device as _resolve_worker_device
 logger = init_logger(__name__)
 
 
+def _collect_v2_contexts(transformers: list[Any]) -> list[dict[str, Any]]:
+  """Collect per-stack v2 coordinator counters and current cached-step indices.
+
+  :param transformers: Transformer modules to inspect for cache v2 installers.
+  :returns: Serializable per-coordinator counter dictionaries.
+  """
+  contexts = []
+  for transformer in transformers:
+    installer = getattr(transformer, "_cache_dit_v2_installer", None)
+    if installer is None:
+      continue
+    for coordinator in installer.coordinators:
+      context = coordinator.context_manager._cached_context_manager.get(coordinator.context_name)
+      totals = {f"{name}_total": value for name, value in coordinator.stats().items()}
+      contexts.append({
+        "transformer":
+        transformer.__class__.__name__,
+        "blocks_name":
+        coordinator.blocks_name,
+        "context":
+        coordinator.context_name,
+        **totals,
+        "cached_step_indices":
+        list(context.get_cached_steps()) if context is not None else [],
+        "cfg_cached_step_indices":
+        (list(context.get_cfg_cached_steps()) if context is not None else []),
+      })
+  return contexts
+
+
 def _restore_output_capture_registry(pipe_or_module: Any) -> None:
   """Restore Transformers output-capture registrations after object-store deserialization.
 
@@ -181,6 +211,37 @@ class DiTTransformerWorker:
       self.parallelism_config._maybe_init_hybrid_meshes()
 
     self.transformer: torch.nn.Module | ModelMixin | None = None
+
+  def cache_stats(self, logging: bool = False) -> dict[str, Any]:
+    """Return rank-local cache counters for the bare transformer owned by this worker.
+
+    :param logging: Whether the summary helper logs its table; defaults to False (may log config
+        warnings).
+    :returns: Cache step counters and v2 per-context counters, or `{}` before loading.
+    """
+    if self.transformer is None:
+      return {}
+    from ..summary import summary
+
+    stats = summary(self.transformer, logging=logging)
+    result = {}
+    if stats:
+      last = stats[-1]
+      result = {
+        name: getattr(last, name)
+        for name in (
+          "accumulated_cached_steps",
+          "accumulated_executed_steps",
+          "accumulated_transformer_executed_steps",
+          "cfg_accumulated_cached_steps",
+          "cached_steps",
+          "cfg_cached_steps",
+        )
+      }
+    contexts = _collect_v2_contexts([self.transformer])
+    if contexts:
+      result["v2_contexts"] = contexts
+    return result
 
   def load_transformer(self, transformer: torch.nn.Module | ModelMixin) -> dict[str, Any]:
     """Load and parallelize the transformer copy owned by this actor.
@@ -789,27 +850,7 @@ class DiTPipelineWorker:
     for transformer in getattr(self.pipe, "__dict__", {}).get("_cache_dit_cached_transformers", []):
       if all(transformer is not wired for wired in transformers):
         transformers.append(transformer)
-    contexts = []
-    for transformer in transformers:
-      installer = getattr(transformer, "_cache_dit_v2_installer", None)
-      if installer is None:
-        continue
-      for coordinator in installer.coordinators:
-        context = coordinator.context_manager._cached_context_manager.get(coordinator.context_name)
-        totals = {f"{name}_total": value for name, value in coordinator.stats().items()}
-        contexts.append({
-          "transformer":
-          transformer.__class__.__name__,
-          "blocks_name":
-          coordinator.blocks_name,
-          "context":
-          coordinator.context_name,
-          **totals,
-          "cached_step_indices":
-          list(context.get_cached_steps()) if context is not None else [],
-          "cfg_cached_step_indices":
-          (list(context.get_cfg_cached_steps()) if context is not None else []),
-        })
+    contexts = _collect_v2_contexts(transformers)
     if contexts:
       result["v2_contexts"] = contexts
     return result

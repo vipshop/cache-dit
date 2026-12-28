@@ -10,6 +10,27 @@ from ...normalization.contracts import NormalizedModelContract
 from ..forward_pattern import ForwardPattern
 
 
+def switched_on(value: Any) -> bool:
+  """Whether a forward argument counts as switching an optional branch on.
+
+  `None`, `False`, `0`, `0.0`, `""` and empty containers all leave a branch off; tensors and
+  other non-empty objects count as on. Probed watch lists and runtime checks must share this
+  exact predicate so passing `0` at runtime never looks like switching a branch on.
+
+  :param value: Argument value to classify.
+  :returns: Whether the value switches a branch on.
+  """
+  if value is None:
+    return False
+  if torch.is_tensor(value):
+    return True
+  if isinstance(value, (bool, int, float, str, bytes)):
+    return bool(value)
+  if isinstance(value, (list, tuple, set, frozenset, dict)):
+    return len(value) > 0
+  return True
+
+
 @dataclasses.dataclass(frozen=True)
 class V2Contract:
   """Declare stock-model semantics that are not encoded by ``ForwardPattern``.

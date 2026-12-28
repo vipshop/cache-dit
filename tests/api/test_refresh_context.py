@@ -221,3 +221,215 @@ def test_refresh_context(device, pattern, dtype):
   if encoder_hidden_states is not None:
     del encoder_hidden_states
   gc.collect()
+
+
+class _AtomicRefreshBlock(torch.nn.Module):
+
+  def __init__(self, scale):
+    super().__init__()
+    self.scale = scale
+
+  def forward(self, hidden_states):
+    return hidden_states * self.scale + 0.1
+
+
+class _AtomicRefreshDualStack(torch.nn.Module):
+
+  def __init__(self, n1=8, n2=6):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_AtomicRefreshBlock(0.9 + 0.01 * i) for i in range(n1)])
+    self.single_transformer_blocks = torch.nn.ModuleList(
+      [_AtomicRefreshBlock(1.1 + 0.01 * i) for i in range(n2)])
+
+  def forward(self, hidden_states):
+    h = hidden_states
+    for block in self.transformer_blocks:
+      h = block(hidden_states=h)
+    for block in self.single_transformer_blocks:
+      h = block(hidden_states=h)
+    return h
+
+
+def _enable_atomic_dual_stack(mode="v2"):
+  t = _AtomicRefreshDualStack()
+  adapter = BlockAdapter(
+    transformer=t,
+    blocks=[t.transformer_blocks, t.single_transformer_blocks],
+    blocks_name=["transformer_blocks", "single_transformer_blocks"],
+    forward_pattern=[ForwardPattern.Pattern_3, ForwardPattern.Pattern_3],
+  )
+  cache_dit.enable_cache(
+    adapter,
+    cache_config=DBCacheConfig(
+      mode=mode,
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=1,
+      max_warmup_steps=0,
+      max_cached_steps=-1,
+      max_continuous_cached_steps=-1,
+      residual_diff_threshold=1e9,
+    ),
+  )
+  return t, adapter
+
+
+def test_refresh_context_invalid_v2_config_is_rejected_atomically():
+  t = _AtomicRefreshDualStack(n1=8, n2=6)
+  adapter = BlockAdapter(
+    transformer=t,
+    blocks=t.transformer_blocks,
+    blocks_name="transformer_blocks",
+    forward_pattern=ForwardPattern.Pattern_3,
+  )
+  x = torch.ones(1, 4)
+  try:
+    cache_dit.enable_cache(
+      adapter,
+      cache_config=DBCacheConfig(mode="v2",
+                                 Fn_compute_blocks=1,
+                                 Bn_compute_blocks=1,
+                                 max_warmup_steps=0,
+                                 max_cached_steps=-1,
+                                 max_continuous_cached_steps=-1,
+                                 residual_diff_threshold=1e9),
+    )
+    with torch.no_grad():
+      t(hidden_states=x)
+      t(hidden_states=x)
+    name = t._context_names[0]
+    manager = t._context_manager
+    old_ctx = manager.get_context(name)
+    assert old_ctx.buffers
+    buf_snapshot = {k: v.clone() for k, v in old_ctx.buffers.items()}
+
+    for bad_cfg in (
+        DBCacheConfig().reset(Fn_compute_blocks=7, Bn_compute_blocks=2),
+        DBCacheConfig().reset(Fn_compute_blocks=0),
+        DBCacheConfig().reset(enable_softcache=True),
+    ):
+      with pytest.raises(ValueError):
+        cache_dit.refresh_context(t, cache_config=bad_cfg)
+      assert manager.get_context(name) is old_ctx
+      assert set(old_ctx.buffers) == set(buf_snapshot)
+      for k, v in old_ctx.buffers.items():
+        assert torch.equal(v, buf_snapshot[k])
+
+    with torch.no_grad():
+      t(hidden_states=x)
+    assert manager.get_context(name) is old_ctx
+    assert len(old_ctx.get_cached_steps()) >= 2
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_refresh_context_multi_context_commit_is_atomic_across_contexts():
+  adapter = None
+  x = torch.ones(1, 4)
+  try:
+    t, adapter = _enable_atomic_dual_stack(mode="v2")
+    with torch.no_grad():
+      t(hidden_states=x)
+      t(hidden_states=x)
+    manager = t._context_manager
+    names = list(t._context_names)
+    assert len(names) == 2
+    old0 = manager.get_context(names[0])
+    old1 = manager.get_context(names[1])
+    bufs0 = {k: v.clone() for k, v in old0.buffers.items()}
+
+    # Fn=6, Bn=1 is valid on N1=8 (6+1 < 8) and invalid on N2=6 (6+1 >= 6).
+    with pytest.raises(ValueError, match="at least one block can be skipped"):
+      cache_dit.refresh_context(t, cache_config=DBCacheConfig().reset(Fn_compute_blocks=6))
+
+    assert manager.get_context(names[0]) is old0
+    assert manager.get_context(names[1]) is old1
+    assert set(old0.buffers) == set(bufs0)
+    for k, v in old0.buffers.items():
+      assert torch.equal(v, bufs0[k])
+
+    with torch.no_grad():
+      t(hidden_states=x)
+    assert len(old0.get_cached_steps()) >= 2 and len(old1.get_cached_steps()) >= 2
+  finally:
+    if adapter is not None:
+      cache_dit.disable_cache(adapter)
+
+
+def test_calibrator_only_params_modifier_alongside_cache_modifier():
+  from cache_dit import ParamsModifier
+  from cache_dit.caching.cache_contexts.calibrators import TaylorSeerCalibratorConfig
+
+  t = _AtomicRefreshDualStack()
+  adapter = BlockAdapter(
+    transformer=t,
+    blocks=[t.transformer_blocks, t.single_transformer_blocks],
+    blocks_name=["transformer_blocks", "single_transformer_blocks"],
+    forward_pattern=[ForwardPattern.Pattern_3, ForwardPattern.Pattern_3],
+  )
+  try:
+    ts_cfg = TaylorSeerCalibratorConfig(enable_calibrator=True, taylorseer_order=2)
+    cache_dit.enable_cache(
+      adapter,
+      cache_config=DBCacheConfig(mode="v2",
+                                 Fn_compute_blocks=1,
+                                 Bn_compute_blocks=1,
+                                 max_warmup_steps=1,
+                                 max_cached_steps=-1,
+                                 max_continuous_cached_steps=-1,
+                                 residual_diff_threshold=1e9),
+      params_modifiers=[
+        ParamsModifier(cache_config=DBCacheConfig().reset(max_warmup_steps=3)),
+        ParamsModifier(calibrator_config=ts_cfg),
+      ],
+    )
+    c0 = t._context_manager.get_context(t._context_names[0])
+    c1 = t._context_manager.get_context(t._context_names[1])
+    assert c0.cache_config.max_warmup_steps == 3
+    assert c0.get_calibrators()[0] is None
+    assert c1.get_calibrators()[0] is not None
+    assert c1.calibrator_config.taylorseer_order == 2
+
+    # Incremental calibrator-only refresh_context still merges and keeps cache_config.
+    cache_dit.refresh_context(t,
+                              calibrator_config=TaylorSeerCalibratorConfig(enable_calibrator=True,
+                                                                           taylorseer_order=1))
+    c1_new = t._context_manager.get_context(t._context_names[1])
+    assert c1_new.calibrator_config.taylorseer_order == 1
+    assert c1_new.cache_config.Fn_compute_blocks == 1
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_refresh_context_cached_context_init_failure_keeps_old_contexts():
+  t, adapter = _enable_atomic_dual_stack(mode="v2")
+  x = torch.ones(1, 4)
+  try:
+    with torch.no_grad():
+      t(hidden_states=x)
+      t(hidden_states=x)
+    manager = t._context_manager
+    names = list(t._context_names)
+    old0 = manager.get_context(names[0])
+    old1 = manager.get_context(names[1])
+    bufs0 = {k: v.clone() for k, v in old0.buffers.items()}
+
+    # `DBCacheConfig` accepts these flags; the assert lives in `CachedContext.__post_init__`
+    # (`Stage 1`), which must run before any registered context is replaced.
+    bad_cfg = DBCacheConfig().reset(
+      enable_separate_cfg=True,
+      cfg_compute_first=True,
+      cfg_diff_compute_separate=True,
+    )
+    with pytest.raises(AssertionError, match="cfg_compute_first"):
+      cache_dit.refresh_context(t, cache_config=bad_cfg)
+
+    assert manager.get_context(names[0]) is old0
+    assert manager.get_context(names[1]) is old1
+    for k, v in bufs0.items():
+      assert torch.equal(old0.buffers[k], v)
+    with torch.no_grad():
+      t(hidden_states=x)
+    assert manager.get_context(names[0]) is old0
+  finally:
+    cache_dit.disable_cache(adapter)

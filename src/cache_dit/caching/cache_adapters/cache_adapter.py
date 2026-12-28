@@ -400,8 +400,23 @@ class CachedAdapter:
         raise ValueError(f"All cache contexts in one installation must use one mode, got {modes}.")
       if modes == {"v2"}:
         from ..v2 import install_block_cache
+        from ..v2.coordinator import validate_cache_v2_config
 
         try:
+          # Validate every merged stack budget before constructing any installer, using the
+          # exact per-transformer stack layout of `install_block_cache` / `BlockDispatchInstaller`
+          # (Python `list` stacks are flattened by `BlockAdapter.flatten`, so do not flatten here).
+          offset = 0
+          for index, stacks in enumerate(block_adapter.blocks):
+            if getattr(block_adapter.transformer[index], "_is_cached", False):
+              offset += len(stacks)
+              continue
+            for stack_index, stack_blocks in enumerate(stacks):
+              config = contexts_kwargs[offset + stack_index].get("cache_config")
+              if config is not None:
+                stack_name = block_adapter.blocks_name[index][stack_index]
+                validate_cache_v2_config(config, len(stack_blocks), stack_name)
+            offset += len(stacks)
           install_block_cache(block_adapter, contexts_kwargs)
         except BaseException:
           cls.maybe_release_hooks(block_adapter)
@@ -951,7 +966,6 @@ class CachedAdapter:
     modified_context_kwargs = copy.deepcopy(old_context_kwargs)
     if "cache_config" in new_context_kwargs:
       new_cache_config = new_context_kwargs.get("cache_config", None)
-      new_calibrator_config = new_context_kwargs.get("calibrator_config", None)
       # Modify cache_config
       if new_cache_config is not None:
         assert isinstance(new_cache_config,
@@ -975,20 +989,20 @@ class CachedAdapter:
             comm_group=new_cache_config.comm_group,
             **new_cache_config.as_dict(),
           )
-      # Modify calibrator_config
-      if new_calibrator_config is not None:
+    # Modify calibrator_config (a `ParamsModifier` may carry `calibrator_config` alone)
+    new_calibrator_config = new_context_kwargs.get("calibrator_config", None)
+    if new_calibrator_config is not None:
+      assert isinstance(new_calibrator_config,
+                        CalibratorConfig), (f"calibrator_config must be CalibratorConfig, but got "
+                                            f"{type(new_calibrator_config)}.")
+      if modified_context_kwargs.get("calibrator_config", None) is None:
+        modified_context_kwargs["calibrator_config"] = new_calibrator_config
+      else:
         assert isinstance(
-          new_calibrator_config,
+          modified_context_kwargs["calibrator_config"],
           CalibratorConfig), (f"calibrator_config must be CalibratorConfig, but got "
-                              f"{type(new_calibrator_config)}.")
-        if modified_context_kwargs.get("calibrator_config", None) is None:
-          modified_context_kwargs["calibrator_config"] = new_calibrator_config
-        else:
-          assert isinstance(
-            modified_context_kwargs["calibrator_config"],
-            CalibratorConfig), (f"calibrator_config must be CalibratorConfig, but got "
-                                f"{type(modified_context_kwargs['calibrator_config'])}.")
-          modified_context_kwargs["calibrator_config"].update(**new_calibrator_config.as_dict())
+                              f"{type(modified_context_kwargs['calibrator_config'])}.")
+        modified_context_kwargs["calibrator_config"].update(**new_calibrator_config.as_dict())
     return modified_context_kwargs
 
   @classmethod
@@ -1586,23 +1600,41 @@ class CachedAdapter:
                      "skip refreshing cache context.")
       return
 
+    from ..cache_contexts import CachedContext
+    from ..v2.coordinator import validate_cache_v2_config
+
+    installer = getattr(transformer, "_cache_dit_v2_installer", None)
+    v2_stacks = ({
+      c.context_name: (c.num_blocks, c.blocks_name)
+      for c in installer.coordinators
+    } if installer is not None else {})
+
+    # Stage 1: merge, validate and construct every replacement without touching registered
+    # contexts, buffers or pointers. Any merge error, invalid v2 Fn/Bn or SoftCache config, or
+    # `CachedContext.__post_init__` failure leaves all old contexts untouched.
+    built = []
     for context_name in context_names:
       old_context = context_manager.get_context(context_name)
       old_init_kwargs = getattr(old_context, "_init_kwargs", {})  # type: dict
-      # Build the replacement before touching the old context: when merging the new parameters
-      # or constructing the context fails, the old one is still registered and the next forward
-      # keeps using it. `_modify_context_params` copies `old_init_kwargs` before it merges.
       new_init_kwargs = cls._modify_context_params(
         force_refresh_kwargs,
         old_init_kwargs,
       )
-      # `new_context` registers under the name it is handed, where `reset_context` forced the
-      # name of the context it replaced.
       new_init_kwargs["name"] = context_name
-      context_manager.new_context(**new_init_kwargs)
+      new_cache_config = new_init_kwargs.get("cache_config", None)
+      if new_cache_config is not None and context_name in v2_stacks:
+        num_blocks, blocks_name = v2_stacks[context_name]
+        validate_cache_v2_config(new_cache_config, num_blocks, blocks_name)
+      new_context = CachedContext(**new_init_kwargs)
+      new_context._init_args = ()
+      new_context._init_kwargs = dict(new_init_kwargs)
+      built.append((context_name, old_context, new_init_kwargs, new_context))
+
+    # Stage 2: all validation and construction already succeeded; commit registrations.
+    for context_name, _, _, new_context in built:
+      context_manager._cached_context_manager[context_name] = new_context
+    for context_name, old_context, new_init_kwargs, _ in built:
       old_context.clear_buffers()
-      # `new_context` registers under the same name but leaves the pointer alone, so a
-      # `get_context()` right after the refresh would still return the replaced context.
       _repoint_current_context(context_manager, context_name)
       if verbose:
         logger.info(f"✅ Refreshed cache context: {context_name}, "

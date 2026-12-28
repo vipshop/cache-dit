@@ -134,6 +134,10 @@ has been renamed.
 --cache-config 'DBCache,rdt=0.12'
 ```
 
+CLI defaults differ from the Python defaults in two places: `Fn` defaults to `1` on the CLI (`DBCacheConfig` defaults to `Fn_compute_blocks=8`), and `ws` defaults to `8` (`DBCacheConfig` also defaults to `max_warmup_steps=8`, while auto probes commonly pair `ws=1`–`4` with a smaller `Fn`). Under `--cache-config 'auto=true,mode=v2'` (or `auto=true` with default mode v2), `Fn=1` fits almost all discovered stacks; when you explicitly pass a larger `Fn` (for example `Fn=8`), auto v2 skips stacks whose `Fn + Bn >= N` with a warning and caches the remaining stacks, and raises `ValueError` if no stack fits the budget. Auto never changes `Fn`/`Bn` for you.
+
+For Wan2.2 (`wan2.2_t2v` and other Wan2.2 selectors), the built-in high/low-noise `ws`/`mc` presets (`ws=4, mc=8` for high-noise and `ws=2, mc=20` for low-noise) now respect explicitly passed `ws`/`mc`: passing `ws` or `mc` in `--cache-config` keeps your explicit value on both denoisers and only fills the unpassed field from the preset; passing both `ws` and `mc` disables the preset override entirely. The Ray CLI path (`_maybe_apply_ray_optimization`, used with `--parallel-type` / Ray parallel configs) forwards parsed `mode` (`--cache-mode` / `cache_mode`), `auto`, `probe_fake`, `stacks_policy`, `min_stack_blocks`, `include_blocks_names` and `exclude_blocks_names` from CLI arguments into `enable_cache(..., parallelism_config=ParallelismConfig(use_ray=True, ...))`, which applies them on the Ray workers.
+
 | Key | Meaning | Values (default) |
 |---|---|---|
 | `Fn` / `Fn_compute_blocks` | First N blocks always computed | Integer; default 1 |
