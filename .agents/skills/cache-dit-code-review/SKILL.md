@@ -30,6 +30,7 @@ user-invocable: true
 | verdict、英文 review 模板、幂等发布、self-authored PR | `references/review-publish.md` |
 | 只读静态 reviewer 的输入输出规范 | `--agents` 注入的 `Code-Review` 定义，见 `.github/scripts/pr-review/agents.json` |
 | 给仓库接入评论触发的自动化 review bot（触发/闸门/runner/上线顺序） | `references/automation-bot.md` |
+| 停用/迁移自托管 runner、在新环境重建 PR review bot 与 issue task bot | `references/runner-migration.md` |
 
 ## 1. 选择并锁定 PR
 
