@@ -1418,6 +1418,72 @@ def test_v2_rejects_a_loop_that_moves_the_cached_stream(update, match, inference
   cache_dit.disable_cache(adapter)
 
 
+class _MutatingEncoderLoopTransformer(torch.nn.Module):
+
+  def __init__(self, update, mutate_at=0):
+    super().__init__()
+    self.update = update
+    self.mutate_at = mutate_at
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_ToyBlock(ForwardPattern.Pattern_0, index) for index in range(4)])
+
+  def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
+    hidden, encoder = hidden_states, encoder_hidden_states
+    for index, block in enumerate(self.transformer_blocks):
+      hidden, encoder = block(hidden_states=hidden, encoder_hidden_states=encoder)
+      if index != self.mutate_at:
+        continue
+      if self.update == "inplace":
+        encoder.add_(0.5)
+      else:
+        encoder = encoder + 0.5
+    return hidden, encoder
+
+
+@pytest.mark.parametrize("update, match", [
+  ("inplace", "mutated a cached stream in place"),
+  ("rebind", "transformed encoder_hidden_states"),
+])
+@pytest.mark.parametrize("inference", [False, True])
+def test_v2_rejects_a_loop_that_moves_the_cached_encoder_stream(update, match, inference):
+  """The transported encoder stream keeps its replay guards under inference mode."""
+
+  transformer = _MutatingEncoderLoopTransformer(update)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_0)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  with torch.inference_mode(inference):
+    transformer(**_inputs(ForwardPattern.Pattern_0))
+    coordinator = _coordinator(transformer)
+    assert coordinator.stats()["compute_blocks"] == 4
+
+    with pytest.raises(RuntimeError, match=match):
+      transformer(**_inputs(ForwardPattern.Pattern_0))
+
+  assert coordinator.stats()["cached_steps"] == 0
+  assert coordinator.stats()["compute_blocks"] == 5
+  cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_v2_two_block_stack_replays_its_final_block_under_inference_mode(inference):
+  """The last block skips version tracking because no replay boundary follows it."""
+
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=2)
+  reference = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=2)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  with torch.inference_mode(inference):
+    transformer(**_inputs(ForwardPattern.Pattern_3))
+    expected = reference(**_inputs(ForwardPattern.Pattern_3))
+    actual = transformer(**_inputs(ForwardPattern.Pattern_3))
+
+  torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+  coordinator = _coordinator(transformer)
+  assert coordinator.stats()["compute_blocks"] == 3
+  assert coordinator.stats()["cached_steps"] == 1
+  cache_dit.disable_cache(adapter)
+
+
 def test_v2_refresh_rebuilds_the_skip_signature_after_fn_bn_change():
   """A new Fn moves the decision block, so the recorded skip signature has to be rebuilt."""
 
