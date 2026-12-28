@@ -71,7 +71,7 @@ jobs:
           SENDER_LOGIN: ${{ github.actor }}
           ALLOWED_USERS: ${{ vars.GPU_CI_ALLOWED_USERS || 'DefTruth' }}
           DEFAULT_GPUS: ${{ vars.GPU_CI_CUDA_VISIBLE_DEVICES || '0,1' }}
-          ALLOW_FORK: ${{ vars.GPU_CI_ALLOW_FORK || 'false' }}
+          ALLOW_FORK: ${{ vars.GPU_CI_ALLOW_FORK || 'true' }}
           BOT_LOGIN: ${{ vars.GPU_CI_BOT_LOGIN || 'github-actions[bot]' }}
           INPUT_PR: ${{ inputs.pr }}
           INPUT_REF: ${{ inputs.ref }}
@@ -105,9 +105,10 @@ jobs:
           sparse-checkout: .github/scripts/gpu-ci
           persist-credentials: false
 
-      - name: Checkout pull request code at exact tested SHA
+      - name: Checkout tested code at exact tested SHA
         uses: actions/checkout@v5
         with:
+          # Base repository serves fork PR head commits by SHA via refs/pull/* (no cross-repo token needed).
           ref: ${{ needs.gate.outputs.sha }}
           path: repo
           fetch-depth: 0

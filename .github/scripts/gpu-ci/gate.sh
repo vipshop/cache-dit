@@ -15,7 +15,7 @@ export GIT_TERMINAL_PROMPT=0
 
 ALLOWED_USERS="${ALLOWED_USERS:-DefTruth}"
 DEFAULT_GPUS="${DEFAULT_GPUS:-0,1}"
-ALLOW_FORK="${ALLOW_FORK:-false}"
+ALLOW_FORK="${ALLOW_FORK:-true}"
 BOT_LOGIN="${BOT_LOGIN:-github-actions[bot]}"
 ACK_MARKER="<!-- cache-dit-gpu-ci:ack -->"
 
@@ -178,8 +178,11 @@ if [ -n "$PR" ]; then
     skip "PR #${PR} is ${pr_state}"
   fi
   IS_FORK="$is_fork_raw"
-  if [ "$IS_FORK" = "true" ] && [ "$ALLOW_FORK" != "true" ]; then
-    skip "PR #${PR} is from a fork and GPU_CI_ALLOW_FORK is not 'true'"
+  if [ "$IS_FORK" = "true" ]; then
+    if [ "${ALLOW_FORK,,}" != "true" ]; then
+      skip "PR #${PR} is from a fork and GPU_CI_ALLOW_FORK is '${ALLOW_FORK}'"
+    fi
+    echo "PR #${PR} comes from a fork; continuing because an allowlisted admin triggered GPU CI"
   fi
   SHA="$pr_sha"
 else
@@ -239,7 +242,7 @@ ack_file="${RUNNER_TEMP:-/tmp}/gpu-ci-ack-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
   echo "- recreate gpu-ci env from cdit: \`${RECREATE_ENV}\`"
   echo "- note: GPU runs are serialized on a shared runner; if another GPU CI is already running, newer queued runs may supersede older queued ones. Add another \`/run-gpu-ci\` comment anytime to queue a fresh run."
   if [ "$IS_FORK" = "true" ]; then
-    echo "- **WARNING**: this is a fork PR; code from the fork will build and run on the self-hosted runner (explicitly allowed by \`GPU_CI_ALLOW_FORK=true\`)."
+    echo "- note: this PR head lives in a fork repository; running because an allowlisted repo admin triggered it."
   fi
 } > "$ack_file"
 

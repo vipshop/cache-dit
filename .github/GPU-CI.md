@@ -18,14 +18,14 @@ Manual-only GPU end-to-end CI for `cache-dit` on the self-hosted GPU runner. It 
 ## Authorization and security model
 
 - **Who can trigger:** `gate` (running on `ubuntu-latest`, never on the self-hosted runner) requires the actor to be in `GPU_CI_ALLOWED_USERS` (default `DefTruth`, extendable via repository variable) **and** have `role_name == admin` via `GET /repos/{owner}/{repo}/collaborators/{user}/permission`. Both checks fail closed.
-- **No automatic execution of untrusted forks:** plain issue comments, bot comments, and non-admin users are skipped silently without starting a self-hosted job.
-- **Fork PRs are denied by default** (`GPU_CI_ALLOW_FORK` defaults to `false`). The self-hosted runner runs as `root` and holds runner credentials; setting `GPU_CI_ALLOW_FORK=true` allows an allowlisted admin to explicitly run fork PR code on that host (each trigger is an explicit admin decision and is marked in the ack comment).
+- **No execution from untrusted triggers:** plain issue comments, bot comments, and non-admin users are skipped silently without starting a self-hosted job (so fork PR authors cannot trigger runs themselves).
+- **Fork PRs are allowed by default when an admin triggers them** (`GPU_CI_ALLOW_FORK` defaults to `true`), matching `pr-review-bot`'s policy: the trust anchor is the allowlisted repository admin who explicitly commented `/run-gpu-ci` (after inspecting the PR), never the PR author or other commenters. Fork origin is logged in `gate` and noted in the sticky ack comment. Set `GPU_CI_ALLOW_FORK=false` to disable fork PR runs entirely if desired. As with any self-hosted runner on a public repo, running untrusted code builds executes it on that host, so only admins should trigger PRs they have reviewed (ideally on a dedicated host / non-root runner user).
 - **Token separation:**
   - `gate` and `report` run on `ubuntu-latest` with `issues: write` to post/update sticky ack and result comments (marker searches always filter `.user.login == BOT_LOGIN` so another user cannot pre-post a marker to hijack the sticky comment id); `gate` additionally has `pull-requests: read` for `gh pr view`.
   - The `gpu` job on the self-hosted runner has only `permissions: contents: read` and never receives `GH_TOKEN` in its environment. Checkouts use `persist-credentials: false` and an isolated `GIT_CONFIG_GLOBAL`.
 - **Trusted scripts vs. tested code:** the `gpu` job does two checkouts:
   - `trusted/`: from the default branch (`main`), sparse checkout of `.github/scripts/gpu-ci` only — `setup_env.sh` and `run_matrix.py` are executed from here so a PR cannot edit pass/fail criteria to make itself green.
-  - `repo/`: the exact commit SHA resolved by `gate` (verified with `git rev-parse HEAD == EXPECTED_SHA`), used only as the source for `pip install` and submodules.
+  - `repo/`: the exact commit SHA resolved by `gate` (`headRefOid` for PRs, verified with `git rev-parse HEAD == EXPECTED_SHA`), fetched from the base repository (`github.repository`) by 40-char SHA — GitHub exposes fork PR head commits in the base repo's object database via `refs/pull/*` (verified with a real fork PR head `git fetch origin <sha>`), so checkout uses `github.token` on the base repo and does not need cross-repo access to the fork. Used only as the source for `pip install` and submodules.
   - Note: because we build and run the PR's `setup.py` and `src/`, PR code still executes on the runner host during build and inference — that is inherent to self-hosted CI and is why triggers are admin-only.
 - **Concurrency:** `gpu` job uses `concurrency.group = cache-dit-gpu-ci` with `cancel-in-progress: false`, so at most one GPU CI run occupies physical GPUs 0 and 1 at a time. A newer trigger supersedes an older *pending* GPU job (`report` then posts `CANCELLED` for the superseded run); running builds are never cancelled mid-way. `gate` is outside the concurrency group so ack comments are not delayed behind a running GPU matrix.
 
@@ -82,7 +82,7 @@ Notes on evidence and metrics:
 | `GPU_CI_CUDA_VISIBLE_DEVICES` | `0,1` | Default two GPUs for `/run-gpu-ci` comments |
 | `GPU_CI_SOURCE_ENV` | `cdit` | Source conda env name for `--clone` (target is fixed `gpu-ci`) |
 | `GPU_CI_HF_MODELS` | `/workspace/dev/vipshop/hf_models` | Root containing `FLUX.1-dev` and `Qwen-Image-2.1` |
-| `GPU_CI_ALLOW_FORK` | `false` | Set `'true'` to allow admin-triggered fork PR runs on the self-hosted runner |
+| `GPU_CI_ALLOW_FORK` | `true` | Allow admin-triggered fork PR runs on the self-hosted runner; set `'false'` to reject fork PRs |
 | `GPU_CI_BOT_LOGIN` | `github-actions[bot]` | Bot login used to find its own sticky ack/result comments (so other users' comments cannot hijack sticky PATCH ids) |
 | `GPU_CI_NCCL_P2P_DISABLE` | `0` | Passed as `NCCL_P2P_DISABLE` to CLI subprocesses; default `'0'` keeps native NCCL P2P enabled (set `'1'` only as emergency SHM fallback if a rebuilt image reintroduces the driver/compat mismatch) |
 
