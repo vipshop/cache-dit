@@ -64,11 +64,24 @@ def test_no_launch_under_torchrun(monkeypatch):
   assert launcher.maybe_launch_parallel(_args(), []) is False
 
 
-def test_degree_product_must_match_the_visible_gpus(monkeypatch):
+def test_degree_product_must_not_exceed_the_visible_gpus(monkeypatch):
+  monkeypatch.delenv("WORLD_SIZE", raising=False)
+  monkeypatch.setattr(launcher, "_visible_devices", lambda: ["4"])
+  with pytest.raises(ValueError, match="multiply to 2, but only 1 GPU"):
+    launcher.maybe_launch_parallel(_args(ulysses=2), [])
+
+
+def test_degree_product_below_the_visible_gpus_is_allowed(monkeypatch):
   monkeypatch.delenv("WORLD_SIZE", raising=False)
   monkeypatch.setattr(launcher, "_visible_devices", lambda: ["4", "5", "6", "7"])
-  with pytest.raises(ValueError, match="multiply to 2, but 4 GPU"):
-    launcher.maybe_launch_parallel(_args(ulysses=2), [])
+  monkeypatch.setattr(launcher, "_free_port", lambda: 29500)
+  run = Mock()
+  monkeypatch.setattr(launcher, "_run_local", run.local)
+  monkeypatch.setattr(launcher, "_run_ray", run.ray)
+  args = _args(ulysses=2)
+  args.launcher = "local"
+  assert launcher.maybe_launch_parallel(args, []) is True
+  assert run.mock_calls == [call.local([], 2, 29500)]
 
 
 @pytest.mark.parametrize("launcher_name", ["local", "ray"])
@@ -120,7 +133,8 @@ def test_ascend_launch_checks_runtime_device_count(monkeypatch):
 
   with pytest.raises(
       ValueError,
-      match=r"multiply to 2, but 1 NPU\(s\) are visible; set ASCEND_RT_VISIBLE_DEVICES"):
+      match=r"multiply to 2, but only 1 NPU\(s\) are visible; expose at least 2 devices through "
+      r"ASCEND_RT_VISIBLE_DEVICES"):
     launcher.maybe_launch_parallel(_args(), [])
 
 

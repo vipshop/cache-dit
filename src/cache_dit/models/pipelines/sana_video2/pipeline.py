@@ -41,6 +41,7 @@ from PIL import Image
 from transformers import AutoTokenizer, Gemma2Model
 
 from ....logger import init_logger
+from ....platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -267,7 +268,7 @@ class SanaVideo2Pipeline(DiffusionPipeline):
     `--layerwise-offload` parks the transformer weights on the host and streams them per block, so
     `transformer.device` reports CPU while the blocks still need accelerator tensors. Fall back to
     the generator's device first (it is created on the accelerator by cache-dit) and to the current
-    CUDA device otherwise.
+    CUDA-like device otherwise.
 
     :param generator: Optional torch generator.
     :returns: Device for latents, prompt embeddings and the decoded video.
@@ -277,8 +278,8 @@ class SanaVideo2Pipeline(DiffusionPipeline):
       return device
     if generator is not None and generator.device.type != "cpu":
       return generator.device
-    if torch.cuda.is_available():
-      return torch.device("cuda", torch.cuda.current_device())
+    if current_platform.is_cuda_alike():
+      return torch.device(current_platform.device_type, current_platform.current_device())
     return device
 
   def _latent_stats(self, dtype: torch.dtype, device: torch.device):

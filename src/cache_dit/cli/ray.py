@@ -1,7 +1,8 @@
 """Launch the generate CLI on several GPUs or Ascend NPUs without torchrun.
 
 `--parallel-config` already carries the explicit degrees, so when the user does not start under
-torchrun this module derives the world size from them and starts one worker per visible accelerator.
+torchrun this module derives the world size from them and starts one worker per rank on the first
+`world_size` visible accelerators.
 On CUDA, Ray schedules the workers when it is installed (each task reserves one GPU). On Ascend,
 local subprocesses use the same visible devices and rank mapping as torchrun.
 """
@@ -204,8 +205,8 @@ def maybe_launch_parallel(args, argv: list[str]) -> bool:
   """Start the parallel workers and return True when this process is only the launcher.
 
   Under torchrun the workers already exist (`WORLD_SIZE` is exported), so the normal single-process
-  path continues. Without it, the explicit degrees must match the number of visible accelerators:
-  the same rule `--parallel-config` enforces against `WORLD_SIZE`.
+  path continues. Without it, the explicit degrees must not exceed the number of visible
+  accelerators; extra visible devices stay unused.
 
   :param args: Parsed CLI namespace.
   :param argv: The original command line, replayed by every worker.
@@ -232,12 +233,12 @@ def maybe_launch_parallel(args, argv: list[str]) -> bool:
     visible_count = len(_visible_devices())
     device_label = "GPU"
     visible_devices_var = "CUDA_VISIBLE_DEVICES"
-  if visible_count != world_size:
+  if visible_count < world_size:
     raise ValueError(
       f"--parallel-config degrees (ulysses={args.parallel_degrees['ulysses']},"
       f"ring={args.parallel_degrees['ring']},tp={args.parallel_degrees['tp']}) multiply to "
-      f"{world_size}, but {visible_count} {device_label}(s) are visible; set {visible_devices_var} "
-      f"to exactly {world_size} devices or use torchrun.")
+      f"{world_size}, but only {visible_count} {device_label}(s) are visible; expose at least "
+      f"{world_size} devices through {visible_devices_var} or use torchrun.")
 
   port = _free_port()
   if use_npu:

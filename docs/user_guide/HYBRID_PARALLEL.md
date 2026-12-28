@@ -93,7 +93,7 @@ cache_dit.enable_cache(
 
 ## Quick Examples
 
-`--parallel-config` states the degree of every axis explicitly, so the CLI starts the workers itself: one per visible GPU (Ray when installed, local subprocesses otherwise). The degree product must equal the number of visible devices, so make exactly that many GPUs visible through `CUDA_VISIBLE_DEVICES` (the commands below do); pass `--launcher local` or `--launcher ray` to choose the launcher. Starting the ranks with `torchrun` instead remains equivalent:
+`--parallel-config` states the degree of every axis explicitly, so the CLI starts the workers itself: one per rank (Ray when installed, local subprocesses otherwise). The degree product must not exceed the number of visible devices; make at least that many GPUs visible through `CUDA_VISIBLE_DEVICES` (the commands below make exactly that many). Pass `--launcher local` or `--launcher ray` to choose the launcher. Starting the ranks with `torchrun` instead remains equivalent:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate flux2 --parallel-config 'tp=4,text=true' --track-memory
