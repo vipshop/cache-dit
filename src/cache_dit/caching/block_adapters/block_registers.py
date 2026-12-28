@@ -47,7 +47,7 @@ class BlockAdapterRegister:
   _verified_modular_pipelines: Tuple[str,
                                      ...] = ("Flux3", "QwenImage21", "MiniMaxH3", "MiniMaxH3Image",
                                              "FastH3", "PikaH3Flex", "PImageOSS", "PH3Image",
-                                             "Anima", "Echo", "WanAnimate2")
+                                             "Anima", "Echo", "WanAnimate2", "KandinskyS2V")
   # QwenImage / QwenImage21 are deliberately absent: their adapters decide per checkpoint
   # (Qwen-Image 2.1 samples without guidance by default, so a fixed True would halve the step count).
   # Wan is absent for the same reason: `WanAnimate2` shares the "Wan" prefix but its distilled

@@ -94,6 +94,7 @@ moss_image_adapter = _safe_import(".model_adapters.moss_image", "moss_image_adap
 hidream_o1_image_adapter = _safe_import(".model_adapters.hidream", "hidream_o1_image_adapter")
 nucleus_moe_adapter = _safe_import(".model_adapters.nucleus_moe", "nucleus_moe_adapter")
 kandinsky6_adapter = _safe_import(".model_adapters.kandinsky", "kandinsky6_adapter")
+kandinsky_s2v_adapter = _safe_import(".model_adapters.kandinsky", "kandinsky_s2v_adapter")
 lingbot_video_adapter = _safe_import(".model_adapters.lingbot_video", "lingbot_video_adapter")
 hy_nomas_adapter = _safe_import(".model_adapters.nomas", "hy_nomas_adapter")
 magi2_preview_adapter = _safe_import(".model_adapters.magi2", "magi2_preview_adapter")

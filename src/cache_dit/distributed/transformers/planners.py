@@ -159,6 +159,8 @@ def _activate_cp_planners():
     ".moss_image", "MOSSImageContextParallelismPlanner", ImportErrorContextParallelismPlanner)
   Kandinsky6ContextParallelismPlanner = _safe_import(  # noqa: F841
     ".kandinsky6", "Kandinsky6ContextParallelismPlanner", ImportErrorContextParallelismPlanner)
+  KandinskyS2VContextParallelismPlanner = _safe_import(  # noqa: F841
+    ".kandinsky_s2v", "KandinskyS2VContextParallelismPlanner", ImportErrorContextParallelismPlanner)
   HiDreamO1ImageContextParallelismPlanner = _safe_import(  # noqa: F841
     ".hidream_o1_image", "HiDreamO1ImageContextParallelismPlanner",
     ImportErrorContextParallelismPlanner)
@@ -296,6 +298,8 @@ def _activate_tp_planners():
     ImportErrorTensorParallelismPlanner)
   Kandinsky6TensorParallelismPlanner = _safe_import(  # noqa: F841
     ".kandinsky6", "Kandinsky6TensorParallelismPlanner", ImportErrorTensorParallelismPlanner)
+  KandinskyS2VTensorParallelismPlanner = _safe_import(  # noqa: F841
+    ".kandinsky_s2v", "KandinskyS2VTensorParallelismPlanner", ImportErrorTensorParallelismPlanner)
   SanaVideoTensorParallelismPlanner = _safe_import(  # noqa: F841
     ".sana_video", "SanaVideoTensorParallelismPlanner", ImportErrorTensorParallelismPlanner)
   SanaVideo2TensorParallelismPlanner = _safe_import(  # noqa: F841
