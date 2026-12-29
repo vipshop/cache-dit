@@ -15,13 +15,27 @@
 # test_pika_h3_flex_adapter, test_qwenimage21_adapter, test_qwenimage_controlnet_adapter,
 # test_sana_video2_adapter, test_sana_video_adapter, test_sana_wm_adapter,
 # test_sana_wm_refiner_adapter, test_wan_animate_2_adapter and test_wan_s2v_adapter
-# (keep the list above in sync with the steps below). This file is deliberately narrower
-# than cpu-tests.yml: source install instead of a wheel artifact, a hard job timeout, and an
-# offline HF environment. einops is installed explicitly for adapter suites whose modules or
-# planners require it (same as distributed-cpu-tests.yml). `accelerate>=1.0` is also installed
-# so the `accelerate.hooks` CPU tests in test_qwenimage_controlnet_adapter.py do not silently
-# `importorskip("accelerate.hooks")`; this lane therefore is not a minimal-deps lane (minimal-deps
-# coverage stays on cpu-tests.yml, model-cache-cpu-tests.yml and distributed-cpu-tests.yml).
+# (keep the list above and the three `matrix.include` `files` lists in sync; each of the 54
+# files must appear in exactly one shard). The same 54 files run in parallel across three
+# matrix shards (18 files per shard, balanced by measured GitHub per-step durations) so wall
+# time drops from ~7-8 min of sequential steps to ~3.5 min per shard. Inside each shard the
+# bash loop runs each file in its own fresh `pytest` process (`pytest api/<file>.py -v -s`),
+# continues past failing or collection-crashing files, prints each file in a collapsible log
+# group, and exits non-zero at the end listing every failed file. `test_load_configs.py`
+# (in cpu-tests.yml) pins that the three shard lists partition all 54 files exactly once and
+# pins the fail-closed install/verify wiring below.
+# Dependencies are installed by the shared local composite action
+# `.github/actions/install-cpu-deps` (`id: install_deps` kept on the `uses:` step so downstream
+# `steps.install_deps.outcome` guards stay valid), which reuses a cached base site-packages
+# snapshot written by non-PR runs. `einops>=0.8.1` is installed explicitly via the `einops`
+# input for adapter suites whose modules or planners require it.
+# `accelerate>=1.0` is also installed via the `accelerate` input so the `accelerate.hooks`
+# CPU tests in test_qwenimage_controlnet_adapter.py do not silently `importorskip("accelerate.hooks")`;
+# this lane therefore is not a minimal-deps lane (minimal-deps coverage stays on cpu-tests.yml,
+# model-cache-cpu-tests.yml and distributed-cpu-tests.yml).
+# Workflow-level `concurrency` below is safe for the 3 matrix legs (GitHub keys concurrency
+# per workflow run for pull_request/push refs); do not move it to job level without adding
+# `-${{ matrix.shard }}` to the group, or same-ref shards would cancel each other.
 # pytest >= 9.1 is required: caplog only captures loggers with propagate=False from 9.1.0 on
 # (pytest#3697), and cache-dit sets propagate=False on every logger.
 # No -x on purpose: each file reports every failure instead of stopping at the first one.
@@ -59,12 +73,76 @@ permissions:
 
 jobs:
   Cache_Stability_CPU_Tests:
+    name: Cache_Stability_CPU_Tests (${{ matrix.python-version }}, shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12"]
+        include:
+          - python-version: "3.12"
+            shard: 1
+            files: |
+              api/test_auto_multi_transformer.py
+              api/test_brace_calibrator.py
+              api/test_dmd_config.py
+              api/test_foca.py
+              api/test_foca_config.py
+              api/test_hicache_config.py
+              api/test_kandinsky_s2v_adapter.py
+              api/test_magi2_adapter.py
+              api/test_ming_image_adapter.py
+              api/test_minimax_h3_image_adapter.py
+              api/test_model_warmup_seed.py
+              api/test_moss_image_adapter.py
+              api/test_sana_video_adapter.py
+              api/test_sana_wm_adapter.py
+              api/test_sana_wm_refiner_adapter.py
+              api/test_softcache.py
+              api/test_svd_calibrator.py
+              api/test_wan_s2v_adapter.py
+          - python-version: "3.12"
+            shard: 2
+            files: |
+              api/test_anima_adapter.py
+              api/test_bezicast_calibrator.py
+              api/test_bezicast_config.py
+              api/test_bria_fibo2_adapter.py
+              api/test_cache_boundaries.py
+              api/test_cache_lifecycle.py
+              api/test_cache_params.py
+              api/test_cache_v1_inplace.py
+              api/test_kandinsky6_adapter.py
+              api/test_longcat_audio_dit_adapter.py
+              api/test_longlive2_adapter.py
+              api/test_multi_transformer_is_cached.py
+              api/test_params_aliases.py
+              api/test_ph3_image_adapter.py
+              api/test_qwenimage21_adapter.py
+              api/test_sana_video2_adapter.py
+              api/test_seacache.py
+              api/test_zero_cache_warnings.py
+          - python-version: "3.12"
+            shard: 3
+            files: |
+              api/test_block_adapter_register_owned.py
+              api/test_brace_config.py
+              api/test_calibrator_reset.py
+              api/test_causvid_wan_adapter.py
+              api/test_compile_configs.py
+              api/test_echo_adapter.py
+              api/test_hicache_calibrator.py
+              api/test_hidream_o1_image_adapter.py
+              api/test_ideogram4_adapter.py
+              api/test_lingbot_video_adapter.py
+              api/test_mova_adapter.py
+              api/test_nucleusmoe_adapter.py
+              api/test_pika_h3_flex_adapter.py
+              api/test_qwenimage_controlnet_adapter.py
+              api/test_residual_motion.py
+              api/test_svd_config.py
+              api/test_unified_params.py
+              api/test_wan_animate_2_adapter.py
     env:
       HF_HUB_OFFLINE: '1'
       TRANSFORMERS_OFFLINE: '1'
@@ -83,14 +161,10 @@ jobs:
 
       - name: Install dependencies
         id: install_deps
-        run: |
-          pip install -U pip
-          pip install "pytest>=9.1"
-          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install packaging wheel ninja cmake setuptools setuptools_scm
-          pip install "einops>=0.8.1"
-          pip install -e . --no-build-isolation
-          pip install "accelerate>=1.0"
+        uses: ./.github/actions/install-cpu-deps
+        with:
+          einops: 'true'
+          accelerate: 'true'
 
       - name: Verify cache_dit installation
         id: verify
@@ -98,326 +172,24 @@ jobs:
           python -c "import cache_dit; print(f'cache_dit imported successfully, version: {cache_dit.__version__}')"
           python -c "import torch; assert torch.version.cuda is None, f'Expected CPU-only torch, got {torch.__version__} with CUDA {torch.version.cuda}'"
 
-      - name: Run Cache Lifecycle CPU Tests (pytest)
+      - name: Run Cache Stability CPU Tests shard ${{ matrix.shard }} (pytest)
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        env:
+          TEST_FILES: ${{ matrix.files }}
         run: |
           cd tests
-          pytest api/test_cache_lifecycle.py -v -s
-
-      - name: Run Cache Boundaries CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_cache_boundaries.py -v -s
-
-      - name: Run Cache Params CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_cache_params.py -v -s
-
-      - name: Run Calibrator Reset CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_calibrator_reset.py -v -s
-
-      - name: Run Zero Cache Warnings CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_zero_cache_warnings.py -v -s
-
-      - name: Run Auto Multi Transformer CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_auto_multi_transformer.py -v -s
-
-      - name: Run Cache V1 In-place CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_cache_v1_inplace.py -v -s
-
-      - name: Run SeaCache CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_seacache.py -v -s
-
-      - name: Run SoftCache CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_softcache.py -v -s
-
-      - name: Run FoCa CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_foca.py -v -s
-
-      - name: Run FoCa Config CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_foca_config.py -v -s
-
-      - name: Run SVD Calibrator CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_svd_calibrator.py -v -s
-
-      - name: Run SVD Config CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_svd_config.py -v -s
-
-      - name: Run HiCache Calibrator CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_hicache_calibrator.py -v -s
-
-      - name: Run HiCache Config CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_hicache_config.py -v -s
-
-      - name: Run BRACE Calibrator CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_brace_calibrator.py -v -s
-
-      - name: Run BRACE Config CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_brace_config.py -v -s
-
-      - name: Run BezICAST Calibrator CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_bezicast_calibrator.py -v -s
-
-      - name: Run BezICAST Config CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_bezicast_config.py -v -s
-
-      - name: Run DMD Config CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_dmd_config.py -v -s
-
-      - name: Run Residual Motion CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_residual_motion.py -v -s
-
-      - name: Run Multi Transformer Is Cached CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_multi_transformer_is_cached.py -v -s
-
-      - name: Run Params Aliases CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_params_aliases.py -v -s
-
-      - name: Run Unified Params CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_unified_params.py -v -s
-
-      - name: Run Compile Configs CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_compile_configs.py -v -s
-
-      - name: Run Model Warmup Seed CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_model_warmup_seed.py -v -s
-
-      - name: Run Anima Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_anima_adapter.py -v -s
-
-      - name: Run Block Adapter Register Owned CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_block_adapter_register_owned.py -v -s
-
-      - name: Run Bria Fibo2 Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_bria_fibo2_adapter.py -v -s
-
-      - name: Run CausVid Wan Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_causvid_wan_adapter.py -v -s
-
-      - name: Run Echo Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_echo_adapter.py -v -s
-
-      - name: Run HiDream O1 Image Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_hidream_o1_image_adapter.py -v -s
-
-      - name: Run Ideogram4 Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_ideogram4_adapter.py -v -s
-
-      - name: Run Kandinsky 6 Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_kandinsky6_adapter.py -v -s
-
-      - name: Run Kandinsky S2V Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_kandinsky_s2v_adapter.py -v -s
-
-      - name: Run LingBot Video Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_lingbot_video_adapter.py -v -s
-
-      - name: Run LongCat Audio DiT Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_longcat_audio_dit_adapter.py -v -s
-
-      - name: Run LongLive2 Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_longlive2_adapter.py -v -s
-
-      - name: Run MAGI-2 Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_magi2_adapter.py -v -s
-
-      - name: Run Ming Image Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_ming_image_adapter.py -v -s
-
-      - name: Run MiniMax H3 Image Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_minimax_h3_image_adapter.py -v -s
-
-      - name: Run MOSS Image Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_moss_image_adapter.py -v -s
-
-      - name: Run MOVA Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_mova_adapter.py -v -s
-
-      - name: Run NucleusMoE Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_nucleusmoe_adapter.py -v -s
-
-      - name: Run P-H3-Image Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_ph3_image_adapter.py -v -s
-
-      - name: Run Pika H3 Flex Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_pika_h3_flex_adapter.py -v -s
-
-      - name: Run QwenImage21 Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_qwenimage21_adapter.py -v -s
-
-      - name: Run QwenImage ControlNet Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_qwenimage_controlnet_adapter.py -v -s
-
-      - name: Run SANA Video2 Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_sana_video2_adapter.py -v -s
-
-      - name: Run SANA Video Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_sana_video_adapter.py -v -s
-
-      - name: Run SANA WM Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_sana_wm_adapter.py -v -s
-
-      - name: Run SANA WM Refiner Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_sana_wm_refiner_adapter.py -v -s
-
-      - name: Run Wan Animate 2 Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_wan_animate_2_adapter.py -v -s
-
-      - name: Run Wan S2V Adapter CPU Tests (pytest)
-        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
-        run: |
-          cd tests
-          pytest api/test_wan_s2v_adapter.py -v -s
+          failed_files=""
+          for test_file in $TEST_FILES; do
+            echo "::group::pytest $test_file"
+            status=0
+            pytest "$test_file" -v -s || status=$?
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::Cache stability test failed: $test_file"
+              failed_files="$failed_files $test_file"
+            fi
+          done
+          if [ -n "$failed_files" ]; then
+            echo "Failed test files:$failed_files"
+            exit 1
+          fi

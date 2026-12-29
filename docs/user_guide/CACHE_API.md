@@ -709,6 +709,8 @@ cache_dit.enable_cache(
 )
 ```
 
+Note on `mode="v2"` (including `auto=True`, which defaults to v2): when you leave `enable_separate_cfg=None`, cache-dit resolves it from the adapter/register and also checks the runtime `timestep` cadence of ordinary step-recording passes. A clear mismatch raises `RuntimeError` telling you which `enable_separate_cfg` value to set. Passing `enable_separate_cfg=True` or `False` explicitly opts out of this inference-time guard. `mode="v1"` behavior is unchanged.
+
 ## TaylorSeer Calibrator: Taylor Series Extrapolation
 
 <div id="taylorseer"></div>

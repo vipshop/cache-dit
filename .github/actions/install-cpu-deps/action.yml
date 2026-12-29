@@ -1,0 +1,105 @@
+# Shared CPU test dependency installer with base site-packages reuse across runs and PRs.
+# Optional `einops` / `accelerate` inputs cover non-minimal lanes; minimal lanes leave them 'false'.
+# Inner step ids and outputs (meta, restore_site_packages, verify_restored, full_install) are local
+# to this composite action and are NOT exposed in calling jobs' `steps` context (declare `outputs:`
+# on this action if a caller ever needs them). Callers that gate later steps on install success must
+# put `id: install_deps` on the calling `uses:` step and check `steps.install_deps.outcome`.
+# `restore-keys` is an intentional prefix match: `-U` on the non-exact branch upgrades versions on
+# top of a restored prefix cache, but does not remove packages deleted from pyproject.toml.
+# Exact-hit verification (isolated venv with pre-existing editable cache_dit, then bin/pytest and
+# bin/cache-dit-* removed to mimic purelib/platlib-only restore): the two exact-hit commands below
+# rebuild bin/pytest, bin/py.test and all four bin/cache-dit-* entry points in ~3s (pip always
+# rebuilds and reinstalls local path `-e .`), and force-reinstall on pytest is required because
+# plain `pip install` skips already-satisfied packages and never recreates missing bin/ scripts.
+name: Install CPU test dependencies
+description: >-
+  Install CPU-only torch, pytest>=9.1, build tools and cache-dit with site-packages
+  reuse across runs and shards; optional einops and accelerate inputs for non-minimal lanes.
+
+inputs:
+  einops:
+    description: Install einops>=0.8.1 after the cached base dependencies.
+    required: false
+    default: 'false'
+  accelerate:
+    description: Install accelerate>=1.0 after the cached base dependencies.
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Compute site-packages cache key
+      id: meta
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        SITE_PACKAGES="$(python -c 'import sysconfig; print(sysconfig.get_paths()["platlib"])')"
+        PY_TAG="py$(python -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
+        SPEC_HASH="$(sha256sum pyproject.toml "$ACTION_PATH/action.yml" | cut -d' ' -f1 | sha256sum | cut -c1-16)"
+        TODAY="$(date -u +%Y-%m-%d)"
+        PREFIX="cpu-base-deps-${RUNNER_OS_NAME}-${RUNNER_ARCH_NAME}-${PY_TAG}-"
+        {
+          echo "site-packages=${SITE_PACKAGES}"
+          echo "full-key=${PREFIX}${SPEC_HASH}-${TODAY}"
+          echo "restore-prefix=${PREFIX}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore base site-packages
+      id: restore_site_packages
+      continue-on-error: true
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.meta.outputs.site-packages }}
+        key: ${{ steps.meta.outputs.full-key }}
+        restore-keys: |
+          ${{ steps.meta.outputs.restore-prefix }}
+
+    - name: Verify restored base dependencies are importable CPU-only
+      id: verify_restored
+      if: ${{ steps.restore_site_packages.outcome == 'success' && steps.restore_site_packages.outputs.cache-hit == 'true' }}
+      continue-on-error: true
+      shell: bash
+      run: |
+        python -c "import pytest, torch, setuptools, setuptools_scm, diffusers, transformers, cache_dit; assert torch.version.cuda is None"
+
+    - name: Refresh pytest and editable package from exact cache hit
+      if: ${{ steps.restore_site_packages.outcome == 'success' && steps.restore_site_packages.outputs.cache-hit == 'true' && steps.verify_restored.outcome == 'success' }}
+      shell: bash
+      run: |
+        python -m pip install --force-reinstall --no-deps "pytest>=9.1"
+        python -m pip install --no-deps -e . --no-build-isolation
+
+    - name: Install base dependencies
+      id: full_install
+      if: ${{ steps.restore_site_packages.outcome != 'success' || steps.restore_site_packages.outputs.cache-hit != 'true' || steps.verify_restored.outcome != 'success' }}
+      shell: bash
+      run: |
+        python -m pip install -U pip
+        python -m pip install -U "pytest>=9.1"
+        python -m pip install -U torch torchvision --index-url https://download.pytorch.org/whl/cpu
+        python -m pip install -U packaging wheel ninja cmake setuptools setuptools_scm
+        python -m pip install -e . --no-build-isolation
+
+    - name: Save base site-packages cache
+      if: ${{ success() && github.event_name != 'pull_request' && steps.full_install.outcome == 'success' }}
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.meta.outputs.site-packages }}
+        key: ${{ steps.meta.outputs.full-key }}
+
+    - name: Install einops
+      if: ${{ inputs.einops == 'true' }}
+      shell: bash
+      run: |
+        python -m pip install "einops>=0.8.1"
+
+    - name: Install accelerate
+      if: ${{ inputs.accelerate == 'true' }}
+      shell: bash
+      run: |
+        python -m pip install "accelerate>=1.0"

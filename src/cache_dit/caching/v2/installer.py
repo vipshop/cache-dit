@@ -290,8 +290,16 @@ class BlockDispatchInstaller:
       for coordinator in self.coordinators:
         coordinator.abort_pass()
       return
-    for coordinator in self.coordinators:
-      coordinator.finish()
+    try:
+      for coordinator in self.coordinators:
+        coordinator.finish()
+    except BaseException:
+      # `always_call` hooks are not re-entered when a post-hook itself raises: abort every
+      # stack so sibling passes on this transformer never keep open snapshots or cursors.
+      # Stacks whose finish() already completed have closed snapshots and are no-ops here.
+      for coordinator in self.coordinators:
+        coordinator.abort_pass()
+      raise
     if self.context_manager.persistent_context and self.context_manager.is_pre_refreshed():
       from ..cache_adapters.cache_adapter import CachedAdapter
 

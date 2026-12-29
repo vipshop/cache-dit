@@ -70,13 +70,10 @@ jobs:
 
       - name: Install dependencies
         id: install_deps
-        run: |
-          pip install -U pip
-          pip install "pytest>=9.1"
-          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install packaging wheel ninja cmake setuptools setuptools_scm
-          pip install -e . --no-build-isolation
-          pip install "accelerate>=1.0"
+        uses: ./.github/actions/install-cpu-deps
+        with:
+          einops: 'false'
+          accelerate: 'true'
 
       - name: Verify cache_dit installation
         id: verify

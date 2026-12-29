@@ -1,11 +1,14 @@
+import re
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch.nn as nn
 
 import cache_dit
 from cache_dit import BlockAdapter, DBCacheConfig, ForwardPattern
+from cache_dit.caching.v2.contracts import V2Contract
 
 PATTERNS = list(ForwardPattern.supported_patterns())
 
@@ -2394,3 +2397,664 @@ def test_v2_inplace_guard_inference_mode_no_version_crash():
   finally:
     cache_dit.disable_cache(adapter_clean)
     cache_dit.disable_cache(adapter_mut)
+
+
+class _ToyTimestepTransformer(torch.nn.Module):
+
+  def __init__(self, num_blocks=4):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_ToyBlock(ForwardPattern.Pattern_3, index) for index in range(num_blocks)])
+
+  def forward(self,
+              hidden_states,
+              timestep=None,
+              encoder_hidden_states=None,
+              aux_hint=None,
+              force_hint=None,
+              kv_cache_mode=None,
+              return_dict=False):
+    hidden = hidden_states
+    for block in self.transformer_blocks:
+      hidden = block(hidden_states=hidden)
+    return hidden
+
+
+class _ToyTParamTransformer(torch.nn.Module):
+
+  def __init__(self, num_blocks=4):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_ToyBlock(ForwardPattern.Pattern_3, index) for index in range(num_blocks)])
+
+  def forward(self, hidden_states, t=None):
+    hidden = hidden_states
+    for block in self.transformer_blocks:
+      hidden = block(hidden_states=hidden)
+    return hidden
+
+
+class _ToyDualTimestepTransformer(torch.nn.Module):
+
+  def __init__(self):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_ToyBlock(ForwardPattern.Pattern_3, index) for index in range(3)])
+    self.single_transformer_blocks = torch.nn.ModuleList(
+      [_ToyBlock(ForwardPattern.Pattern_3, index + 3) for index in range(3)])
+
+  def forward(self, hidden_states, timestep=None):
+    hidden = hidden_states
+    for block in self.transformer_blocks:
+      hidden = block(hidden_states=hidden)
+    for block in self.single_transformer_blocks:
+      hidden = block(hidden_states=hidden)
+    return hidden
+
+
+def _cfg_cadence_config(**overrides):
+  kwargs = dict(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+  )
+  kwargs.update(overrides)
+  return DBCacheConfig(**kwargs)
+
+
+def _cfg_context(transformer):
+  return transformer._context_manager.get_context(transformer._context_names[0])
+
+
+def _cfg_inferred_context(transformer):
+  context = _cfg_context(transformer)
+  assert getattr(context.cache_config, "_separate_cfg_explicit", None) is False
+  return context
+
+
+def _run_cfg_pass(transformer, t_value, mode="kw_tensor", scale=1.0, **extra):
+  hidden = torch.linspace(-1.0, 1.0, 24, dtype=torch.float32).reshape(1, 6, 4) * scale
+  if isinstance(t_value, torch.Tensor) or t_value is None:
+    ts = t_value
+  else:
+    ts = float(t_value)
+  if mode == "pos_tensor":
+    tensor_ts = ts if isinstance(ts, torch.Tensor) else torch.tensor([ts], dtype=torch.float32)
+    return transformer(hidden, tensor_ts, **extra)
+  if mode == "kw_float":
+    float_ts = float(ts.item()) if isinstance(ts, torch.Tensor) else ts
+    return transformer(hidden_states=hidden, timestep=float_ts, **extra)
+  tensor_ts = ts if isinstance(ts, torch.Tensor) or ts is None else torch.tensor(
+    [ts], dtype=torch.float32)
+  return transformer(hidden_states=hidden, timestep=tensor_ts, **extra)
+
+
+def _assert_v2_all_passes_closed(transformer):
+  installer = transformer._cache_dit_v2_installer
+  assert all(c.cursor.active is False and c._pass_snapshot is None for c in installer.coordinators)
+
+
+def test_v2_inferred_separate_cfg_rejects_single_call_per_timestep():
+  """Inferred enable_separate_cfg=True rejects a verified single-call-per-timestep stream."""
+  stock = _ToyTimestepTransformer()
+  transformer = _ToyTimestepTransformer()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=True)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+    context = _cfg_inferred_context(transformer)
+    coordinator = _coordinator(transformer)
+    assert context.cache_config.enable_separate_cfg is True
+
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 1.0)
+    assert context.transformer_executed_steps == 1
+    with pytest.raises(RuntimeError) as excinfo, torch.no_grad():
+      _run_cfg_pass(transformer, 0.9)
+    message = str(excinfo.value)
+    assert "inferred" in message
+    assert "Set enable_separate_cfg=False" in message
+    assert context.transformer_executed_steps == 1
+    _assert_v2_all_passes_closed(transformer)
+    assert coordinator.cache_config.enable_separate_cfg is True
+  finally:
+    cache_dit.disable_cache(adapter)
+
+  fixed_config = _cfg_cadence_config(enable_separate_cfg=False, max_cached_steps=0)
+  fixed_adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  try:
+    cache_dit.enable_cache(fixed_adapter, cache_config=fixed_config)
+    stock_outputs = []
+    cached_outputs = []
+    with torch.no_grad():
+      for step, t_value in enumerate((1.0, 0.9, 0.8)):
+        hidden = torch.linspace(-1.0, 1.0, 24, dtype=torch.float32).reshape(1, 6,
+                                                                            4) * (1.0 + 0.25 * step)
+        stock_outputs.append(stock(hidden_states=hidden))
+        cached_outputs.append(transformer(hidden_states=hidden, timestep=torch.tensor([t_value])))
+    for got, want in zip(cached_outputs, stock_outputs):
+      assert torch.allclose(got, want)
+  finally:
+    cache_dit.disable_cache(fixed_adapter)
+
+
+def test_v2_inferred_separate_cfg_rejects_sequential_cfg_when_disabled():
+  """Inferred enable_separate_cfg=False rejects sequential CFG pairs sharing one timestep."""
+  transformer = _ToyTimestepTransformer()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+    context = _cfg_inferred_context(transformer)
+    assert context.cache_config.enable_separate_cfg is False
+
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 1.0)
+      _run_cfg_pass(transformer, 1.0, scale=1.5)
+    assert context.transformer_executed_steps == 2
+    with pytest.raises(RuntimeError) as excinfo, torch.no_grad():
+      _run_cfg_pass(transformer, 0.9)
+    message = str(excinfo.value)
+    assert "inferred" in message
+    assert "Set enable_separate_cfg=True" in message
+    assert context.transformer_executed_steps == 2
+    assert context.executed_steps == 2
+    _assert_v2_all_passes_closed(transformer)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+  fixed_config = _cfg_cadence_config(enable_separate_cfg=True)
+  fixed_adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  try:
+    cache_dit.enable_cache(fixed_adapter, cache_config=fixed_config)
+    with torch.no_grad():
+      for index, t_value in enumerate((1.0, 1.0, 0.9, 0.9)):
+        _run_cfg_pass(transformer, t_value, scale=1.0 + 0.1 * (index // 2))
+    assert _cfg_context(transformer).transformer_executed_steps == 4
+  finally:
+    cache_dit.disable_cache(fixed_adapter)
+
+
+@pytest.mark.parametrize("mode", ["kw_tensor", "kw_float", "pos_tensor"])
+def test_v2_inferred_separate_cfg_accepts_single_call_when_disabled(mode):
+  """Inferred False accepts one call per advancing timestep (keyword/positional/float)."""
+  transformer = _ToyTimestepTransformer()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+    context = _cfg_inferred_context(transformer)
+    assert context.cache_config.enable_separate_cfg is False
+    with torch.no_grad():
+      for t_value in (1.0, 0.9, 0.8, 0.7, 0.6, 0.5):
+        _run_cfg_pass(transformer, t_value, mode=mode)
+    assert context.transformer_executed_steps == 6
+    assert context.executed_steps == 6
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_inferred_separate_cfg_accepts_pairs_when_enabled():
+  """Inferred True accepts matched pairs, including consecutive steps sharing a value."""
+  transformer = _ToyTimestepTransformer()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=True)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+    context = _cfg_inferred_context(transformer)
+    assert context.cache_config.enable_separate_cfg is True
+    with torch.no_grad():
+      for index, t_value in enumerate((1.0, 1.0, 0.9, 0.9, 0.5, 0.5, 0.5, 0.5)):
+        _run_cfg_pass(transformer, t_value, scale=1.0 + 0.05 * (index // 2))
+    assert context.transformer_executed_steps == 8
+    assert context.executed_steps == 4
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize(
+  "has_separate_cfg,sequence",
+  [
+    (False, [0.5, 0.5, 0.5, 0.9]),
+    (True, [0.5, 0.5, 0.5, 0.9]),
+    (True, [0.5, 0.5, 0.5, 0.4, 0.4, 0.3, 0.3]),
+    (False, [0.5, 0.5, 0.5, 0.4, 0.3]),
+  ],
+)
+def test_v2_inferred_separate_cfg_marks_non_step_timestep_runs_untrusted(
+  has_separate_cfg,
+  sequence,
+):
+  """Runs repeating a timestep three or more times never trigger a cadence error on close."""
+  transformer = _ToyTimestepTransformer()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=has_separate_cfg)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+    with torch.no_grad():
+      for t_value in sequence:
+        _run_cfg_pass(transformer, t_value)
+    assert _cfg_context(transformer).transformer_executed_steps == len(sequence)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("bad_timestep", [None, "empty", "nan", "large"])
+def test_v2_inferred_separate_cfg_skips_unobservable_timesteps(bad_timestep):
+  """Untrackable timestep values reset tracking instead of producing false positives."""
+  if bad_timestep is None:
+    ts = None
+  elif bad_timestep == "empty":
+    ts = torch.tensor([])
+  elif bad_timestep == "nan":
+    ts = torch.tensor([float("nan")])
+  else:
+    ts = torch.zeros(300)
+
+  transformer = _ToyTimestepTransformer()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+    with torch.no_grad():
+      for _ in range(3):
+        _run_cfg_pass(transformer, ts)
+    assert _cfg_context(transformer).transformer_executed_steps == 3
+    # The first run right after an untracked gap is untrusted; the next clean run is checked.
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 0.95)
+      _run_cfg_pass(transformer, 1.0)
+      _run_cfg_pass(transformer, 1.0, scale=1.3)
+    with pytest.raises(RuntimeError, match=re.escape("Set enable_separate_cfg=True")):
+      with torch.no_grad():
+        _run_cfg_pass(transformer, 0.9)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_inferred_separate_cfg_ignores_non_timestep_parameter_name():
+  """A timestep passed as `t` is not tracked and never causes false positives."""
+  transformer = _ToyTParamTransformer()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+    with torch.no_grad():
+      for t_value in (1.0, 1.0, 0.9):
+        transformer(torch.ones(1, 6, 4), t=torch.tensor([t_value]))
+    assert _cfg_context(transformer).transformer_executed_steps == 3
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_explicit_separate_cfg_is_never_second_guessed():
+  """Explicit True/False via direct, refresh or ParamsModifier is untouched; unchanged reuse stays
+  inferred."""
+  transformer = _ToyTimestepTransformer()
+  explicit_true_cfg = _cfg_cadence_config(enable_separate_cfg=True)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=explicit_true_cfg)
+    context = _cfg_context(transformer)
+    assert context.cache_config.enable_separate_cfg is True
+    assert getattr(context.cache_config, "_separate_cfg_explicit", None) is True
+    with torch.no_grad():
+      for t_value in (1.0, 0.9, 0.8):
+        _run_cfg_pass(transformer, t_value)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+  explicit_false_cfg = _cfg_cadence_config(enable_separate_cfg=False)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=True)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=explicit_false_cfg)
+    context = _cfg_context(transformer)
+    assert context.cache_config.enable_separate_cfg is False
+    assert getattr(context.cache_config, "_separate_cfg_explicit", None) is True
+    with torch.no_grad():
+      for t_value in (1.0, 1.0, 0.9, 0.9, 2.0, 2.0, 2.0, 2.0):
+        _run_cfg_pass(transformer, t_value)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+  inferred_adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(inferred_adapter, cache_config=_cfg_cadence_config())
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 0.8)
+    cache_dit.refresh_context(transformer, enable_separate_cfg=True)
+    refreshed = _cfg_context(transformer)
+    assert refreshed.cache_config.enable_separate_cfg is True
+    assert getattr(refreshed.cache_config, "_separate_cfg_explicit", None) is True
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 1.0)
+      _run_cfg_pass(transformer, 0.9)
+  finally:
+    cache_dit.disable_cache(inferred_adapter)
+
+  inferred_true = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=True)
+  try:
+    cache_dit.enable_cache(inferred_true, cache_config=_cfg_cadence_config())
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 1.0)
+      _run_cfg_pass(transformer, 1.0, scale=1.3)
+    cache_dit.refresh_context(
+      transformer,
+      cache_config=DBCacheConfig().reset(enable_separate_cfg=False),
+    )
+    refreshed = _cfg_context(transformer)
+    assert refreshed.cache_config.enable_separate_cfg is False
+    assert getattr(refreshed.cache_config, "_separate_cfg_explicit", None) is True
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 0.9)
+      _run_cfg_pass(transformer, 0.9, scale=1.2)
+  finally:
+    cache_dit.disable_cache(inferred_true)
+
+  from cache_dit import ParamsModifier
+
+  modifier_adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=True)
+  try:
+    cache_dit.enable_cache(
+      modifier_adapter,
+      cache_config=_cfg_cadence_config(enable_separate_cfg=True),
+      params_modifiers=[
+        ParamsModifier(cache_config=DBCacheConfig().reset(enable_separate_cfg=False))
+      ],
+    )
+    modified = _cfg_context(transformer)
+    assert modified.cache_config.enable_separate_cfg is False
+    assert getattr(modified.cache_config, "_separate_cfg_explicit", None) is True
+    with torch.no_grad():
+      for t_value in (1.0, 1.0, 0.9, 0.9, 2.0, 2.0, 2.0, 2.0):
+        _run_cfg_pass(transformer, t_value)
+  finally:
+    cache_dit.disable_cache(modifier_adapter)
+
+  shared_config = _cfg_cadence_config()
+  first = _ToyTimestepTransformer()
+  first_adapter = _adapter(first, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(first_adapter, cache_config=shared_config)
+  finally:
+    cache_dit.disable_cache(first_adapter)
+
+  second = _ToyTimestepTransformer()
+  second_adapter = _adapter(second, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(second_adapter, cache_config=shared_config)
+    with torch.no_grad():
+      _run_cfg_pass(second, 1.0)
+      _run_cfg_pass(second, 1.0, scale=1.4)
+    with pytest.raises(RuntimeError,
+                       match=re.escape("Set enable_separate_cfg=True")), torch.no_grad():
+      _run_cfg_pass(second, 0.8)
+  finally:
+    cache_dit.disable_cache(second_adapter)
+
+
+def test_v2_inferred_separate_cfg_aux_interruptions_do_not_false_positive():
+  """Auxiliary passes mark open/adjacent runs untrusted without blinding later runs."""
+  contract = V2Contract(auxiliary_inputs=frozenset({"aux_hint"}))
+  cases = [
+    ([(1.0, False), (1.0, True), (1.0, False), (0.9, False)], [1, 1, 2, 3]),
+    ([(1.2, False), (1.2, True), (1.0, False), (0.9, False)], [1, 1, 2, 3]),
+  ]
+  for passes, expected_steps in cases:
+    transformer = _ToyTimestepTransformer()
+    adapter = _adapter(transformer,
+                       ForwardPattern.Pattern_3,
+                       has_separate_cfg=True,
+                       v2_contract=contract)
+    try:
+      cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+      context = _cfg_inferred_context(transformer)
+      for (t_value, is_aux), expected_t_steps in zip(passes, expected_steps):
+        with torch.no_grad():
+          _run_cfg_pass(transformer, t_value, aux_hint=True if is_aux else None)
+        assert context.transformer_executed_steps == expected_t_steps
+    finally:
+      cache_dit.disable_cache(adapter)
+
+
+def test_v2_inferred_separate_cfg_recovers_detection_after_aux_gap():
+  """Persistent single-call cadence after one aux gap still raises one step later."""
+  contract = V2Contract(auxiliary_inputs=frozenset({"aux_hint"}))
+  transformer = _ToyTimestepTransformer()
+  adapter = _adapter(transformer,
+                     ForwardPattern.Pattern_3,
+                     has_separate_cfg=True,
+                     v2_contract=contract)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+    context = _cfg_inferred_context(transformer)
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 1.0, aux_hint=True)
+      _run_cfg_pass(transformer, 1.0)
+      _run_cfg_pass(transformer, 0.9)
+    assert context.transformer_executed_steps == 2
+    with pytest.raises(RuntimeError,
+                       match=re.escape("Set enable_separate_cfg=False")), torch.no_grad():
+      _run_cfg_pass(transformer, 0.8)
+    assert context.transformer_executed_steps == 2
+    _assert_v2_all_passes_closed(transformer)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_inferred_separate_cfg_kv_interruption_does_not_false_positive():
+  """KV-mode passes sit outside nominal cadence tracking and never split-trigger Case A."""
+  transformer = _ToyTimestepTransformer()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=True)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 1.0)
+      _run_cfg_pass(transformer, 1.0, kv_cache_mode="extract")
+      _run_cfg_pass(transformer, 0.9)
+      _run_cfg_pass(transformer, 0.8)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_inferred_separate_cfg_still_checks_force_compute_passes():
+  """Non-auxiliary force_compute passes still advance steps and participate in tracking."""
+  contract = V2Contract(force_compute_inputs=frozenset({"force_hint"}))
+  transformer = _ToyTimestepTransformer()
+  adapter = _adapter(transformer,
+                     ForwardPattern.Pattern_3,
+                     has_separate_cfg=False,
+                     v2_contract=contract)
+  try:
+    cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 1.0, force_hint=True)
+      _run_cfg_pass(transformer, 1.0, force_hint=True, scale=1.3)
+    with pytest.raises(RuntimeError,
+                       match=re.escape("Set enable_separate_cfg=True")), torch.no_grad():
+      _run_cfg_pass(transformer, 0.9, force_hint=True)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_auto_inferred_separate_cfg_guard_applies_to_auto_v2():
+  """`enable_cache(..., auto=True)` (default v2) applies the inferred CFG cadence guard."""
+
+  class Block(nn.Module):
+
+    def forward(self, hidden_states, *args, **kwargs):
+      return hidden_states * 0.9 + 0.01
+
+  class TinyTransformer(nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.transformer_blocks = nn.ModuleList([Block() for _ in range(4)])
+
+    def forward(self, hidden_states, timestep=None, encoder_hidden_states=None, return_dict=False):
+      hidden = hidden_states
+      for block in self.transformer_blocks:
+        hidden = block(hidden_states=hidden)
+      return hidden
+
+  class CustomSeqCfgTinyPipeline:
+
+    def __init__(self):
+      self.transformer = TinyTransformer()
+
+    def __call__(self, steps=3):
+      out = None
+      for i in range(steps):
+        t = torch.tensor([1.0 - 0.1 * i], dtype=torch.float32)
+        h = torch.full((1, 8, 16), 0.5 + 0.1 * i, dtype=torch.float32)
+        self.transformer(
+          hidden_states=h,
+          timestep=t,
+          encoder_hidden_states=torch.zeros(1, 4, 8),
+        )
+        out = self.transformer(
+          hidden_states=h,
+          timestep=t,
+          encoder_hidden_states=torch.ones(1, 4, 8),
+        )
+      return out
+
+  pipe = CustomSeqCfgTinyPipeline()
+  try:
+    cache_dit.enable_cache(
+      pipe,
+      cache_config=DBCacheConfig(
+        Fn_compute_blocks=1,
+        Bn_compute_blocks=0,
+        max_warmup_steps=1,
+        max_cached_steps=-1,
+        residual_diff_threshold=1e9,
+      ),
+      auto=True,
+    )
+    with pytest.raises(RuntimeError, match=re.escape("Set enable_separate_cfg=True")):
+      with torch.no_grad():
+        pipe(steps=3)
+  finally:
+    cache_dit.disable_cache(pipe)
+
+
+@pytest.mark.parametrize("fragment_kind", ["refresh", "params_modifier"])
+def test_v2_reused_inferred_config_fragment_keeps_guard_enabled(fragment_kind):
+  """Passing an unchanged inferred config as a fragment must not mark it explicit.
+
+  :param fragment_kind: Fragment delivery path, either `refresh` or `params_modifier`.
+  """
+  inferred_cfg = _cfg_cadence_config()
+  first = _ToyTimestepTransformer()
+  first_adapter = _adapter(first, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(first_adapter, cache_config=inferred_cfg)
+    assert inferred_cfg.enable_separate_cfg is False
+  finally:
+    cache_dit.disable_cache(first_adapter)
+  assert getattr(inferred_cfg, "_separate_cfg_explicit", None) is False
+  assert getattr(inferred_cfg, "_separate_cfg_inferred", None) is False
+
+  transformer = _ToyTimestepTransformer()
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    if fragment_kind == "refresh":
+      cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config(enable_separate_cfg=True))
+      cache_dit.refresh_context(transformer, cache_config=inferred_cfg)
+    else:
+      from cache_dit import ParamsModifier
+
+      cache_dit.enable_cache(
+        adapter,
+        cache_config=_cfg_cadence_config(enable_separate_cfg=True),
+        params_modifiers=[ParamsModifier(cache_config=inferred_cfg)],
+      )
+    context = _cfg_inferred_context(transformer)
+    assert context.cache_config.enable_separate_cfg is False
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 1.0)
+      _run_cfg_pass(transformer, 1.0, scale=1.3)
+    with pytest.raises(RuntimeError,
+                       match=re.escape("Set enable_separate_cfg=True")), torch.no_grad():
+      _run_cfg_pass(transformer, 0.9)
+    _assert_v2_all_passes_closed(transformer)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_reused_inferred_config_explicit_change_is_respected():
+  """Explicitly changing a reused config after inference disables guard; resetting to None restores
+  it."""
+  config = _cfg_cadence_config()
+  first = _ToyTimestepTransformer()
+  first_adapter = _adapter(first, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(first_adapter, cache_config=config)
+    assert config.enable_separate_cfg is False
+  finally:
+    cache_dit.disable_cache(first_adapter)
+  assert getattr(config, "_separate_cfg_explicit", None) is False
+  assert getattr(config, "_separate_cfg_inferred", None) is False
+
+  config.update(enable_separate_cfg=True)
+  transformer = _ToyTimestepTransformer()
+  explicit_adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(explicit_adapter, cache_config=config)
+    context = _cfg_context(transformer)
+    assert context.cache_config.enable_separate_cfg is True
+    assert getattr(context.cache_config, "_separate_cfg_explicit", None) is True
+    with torch.no_grad():
+      for t_value in (1.0, 0.9, 0.8):
+        _run_cfg_pass(transformer, t_value)
+  finally:
+    cache_dit.disable_cache(explicit_adapter)
+
+  # `BasicCacheConfig.update` ignores None fields, so clear back to inference via attribute set.
+  config.enable_separate_cfg = None
+  assert config.enable_separate_cfg is None
+  inferred_adapter = _adapter(transformer, ForwardPattern.Pattern_3, has_separate_cfg=False)
+  try:
+    cache_dit.enable_cache(inferred_adapter, cache_config=config)
+    context = _cfg_inferred_context(transformer)
+    assert context.cache_config.enable_separate_cfg is False
+    with torch.no_grad():
+      _run_cfg_pass(transformer, 1.0)
+      _run_cfg_pass(transformer, 1.0, scale=1.3)
+    with pytest.raises(RuntimeError,
+                       match=re.escape("Set enable_separate_cfg=True")), torch.no_grad():
+      _run_cfg_pass(transformer, 0.9)
+  finally:
+    cache_dit.disable_cache(inferred_adapter)
+
+
+def test_v2_multi_coordinator_finish_error_aborts_all_coordinators():
+  """A cadence error in one stack's finish() closes and rolls back all sibling coordinators."""
+  transformer = _ToyDualTimestepTransformer()
+  adapter = BlockAdapter(
+    transformer=transformer,
+    blocks=[transformer.transformer_blocks, transformer.single_transformer_blocks],
+    blocks_name=["transformer_blocks", "single_transformer_blocks"],
+    forward_pattern=[ForwardPattern.Pattern_3, ForwardPattern.Pattern_3],
+    has_separate_cfg=True,
+  )
+  try:
+    cache_dit.enable_cache(adapter, cache_config=_cfg_cadence_config())
+    installer = transformer._cache_dit_v2_installer
+    assert len(installer.coordinators) == 2
+    assert len(transformer._context_names) == 2
+    hidden = torch.ones(1, 6, 4, dtype=torch.float32)
+    with torch.no_grad():
+      transformer(hidden_states=hidden, timestep=torch.tensor([1.0]))
+    with pytest.raises(RuntimeError, match=re.escape("Set enable_separate_cfg=False")):
+      with torch.no_grad():
+        transformer(hidden_states=hidden, timestep=torch.tensor([0.9]))
+    assert all(c.cursor.active is False and c._pass_snapshot is None
+               for c in installer.coordinators)
+    _assert_v2_all_passes_closed(transformer)
+    for name in transformer._context_names:
+      assert transformer._context_manager.get_context(name).transformer_executed_steps == 1
+    with torch.no_grad():
+      out = transformer(hidden_states=hidden, timestep=torch.tensor([0.8]))
+    assert torch.isfinite(out).all()
+    _assert_v2_all_passes_closed(transformer)
+  finally:
+    cache_dit.disable_cache(adapter)
