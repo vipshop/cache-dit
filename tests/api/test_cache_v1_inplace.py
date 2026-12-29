@@ -1,6 +1,6 @@
 """CPU regression coverage for V1 cache residuals with in-place blocks."""
 
-import copy
+import math
 
 import pytest
 import torch
@@ -9,21 +9,29 @@ import cache_dit
 from cache_dit import BlockAdapter, DBCacheConfig, ForwardPattern
 
 PATTERNS = list(ForwardPattern.supported_patterns())
+RESIDUAL_DIFF_THRESHOLD = 0.2
 
 
-class _InPlaceBlock(torch.nn.Module):
+class _ToyBlock(torch.nn.Module):
 
-  def __init__(self, pattern, index):
+  def __init__(self, pattern, index, in_place):
     super().__init__()
     self.pattern = pattern
+    self.in_place = in_place
     self.scale = 0.8 + index * 0.025
     self.offset = 0.01 * (index + 1)
 
   def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
-    hidden = hidden_states.add_(self.offset).mul_(self.scale)
+    if self.in_place:
+      hidden = hidden_states.add_(self.offset).mul_(self.scale)
+    else:
+      hidden = hidden_states.add(self.offset).mul(self.scale)
     if self.pattern in (ForwardPattern.Pattern_0, ForwardPattern.Pattern_1,
                         ForwardPattern.Pattern_2):
-      encoder = encoder_hidden_states.add_(self.offset).mul_(self.scale)
+      if self.in_place:
+        encoder = encoder_hidden_states.add_(self.offset).mul_(self.scale)
+      else:
+        encoder = encoder_hidden_states.add(self.offset).mul(self.scale)
       if self.pattern == ForwardPattern.Pattern_0:
         return hidden, encoder
       if self.pattern == ForwardPattern.Pattern_1:
@@ -31,19 +39,21 @@ class _InPlaceBlock(torch.nn.Module):
       return hidden
     if self.pattern == ForwardPattern.Pattern_3:
       return hidden
-    encoder = hidden * 0.5
+    # A view exposes the Pattern 4/5 pre-Mn encoder alias as well as the
+    # hidden/encoder residual snapshots covered by every other pattern.
+    encoder = hidden[..., :2]
     if self.pattern == ForwardPattern.Pattern_4:
       return hidden, encoder
     return encoder, hidden
 
 
-class _InPlaceTransformer(torch.nn.Module):
+class _ToyTransformer(torch.nn.Module):
 
-  def __init__(self, pattern):
+  def __init__(self, pattern, in_place):
     super().__init__()
     self.pattern = pattern
     self.transformer_blocks = torch.nn.ModuleList(
-      [_InPlaceBlock(pattern, index) for index in range(4)])
+      [_ToyBlock(pattern, index, in_place) for index in range(4)])
 
   def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
     hidden = hidden_states
@@ -63,21 +73,20 @@ class _InPlaceTransformer(torch.nn.Module):
     return hidden
 
 
-def _inputs(pattern):
-  hidden = torch.linspace(-1.0, 1.0, 24, dtype=torch.float32).reshape(1, 6, 4)
+def _inputs(pattern, step):
+  scale = 1.0 + 0.002 * step
+  hidden = torch.linspace(-1.0, 1.0, 24, dtype=torch.float32).reshape(1, 6, 4) * scale
   if pattern in (ForwardPattern.Pattern_0, ForwardPattern.Pattern_1, ForwardPattern.Pattern_2):
-    encoder = torch.linspace(0.5, 1.5, 24, dtype=torch.float32).reshape(1, 6, 4)
+    encoder = torch.linspace(0.5, 1.5, 24, dtype=torch.float32).reshape(1, 6, 4) * scale
     return {"hidden_states": hidden, "encoder_hidden_states": encoder}
   return {"hidden_states": hidden}
 
 
-@pytest.mark.parametrize("pattern", PATTERNS)
-def test_v1_in_place_blocks_preserve_fn_and_mn_residuals(pattern):
-  reference = _InPlaceTransformer(pattern)
-  cached = copy.deepcopy(reference)
+def _run_cached(pattern, in_place):
+  transformer = _ToyTransformer(pattern, in_place)
   adapter = BlockAdapter(
-    transformer=cached,
-    blocks=cached.transformer_blocks,
+    transformer=transformer,
+    blocks=transformer.transformer_blocks,
     blocks_name="transformer_blocks",
     forward_pattern=pattern,
   )
@@ -87,18 +96,33 @@ def test_v1_in_place_blocks_preserve_fn_and_mn_residuals(pattern):
     max_warmup_steps=1,
     max_cached_steps=-1,
     max_continuous_cached_steps=-1,
-    residual_diff_threshold=1e9,
+    residual_diff_threshold=RESIDUAL_DIFF_THRESHOLD,
   )
 
   cache_dit.enable_cache(adapter, cache_config=config)
   try:
-    with torch.no_grad():
-      expected = [reference(**_inputs(pattern)) for _ in range(3)]
-      actual = [cached(**_inputs(pattern)) for _ in range(3)]
-      cached_steps = list(getattr(cached, "_cached_steps", []))
+    with torch.inference_mode():
+      outputs = [transformer(**_inputs(pattern, step)) for step in range(3)]
+    context = transformer._context_manager.get_context()
+    cached_steps = list(context.get_cached_steps())
+    residual_diffs = dict(context.get_residual_diffs())
+    residual = context.get_buffer("transformer_blocks_Bn_residual_buffer").clone()
   finally:
     cache_dit.disable_cache(adapter)
+  return outputs, cached_steps, residual_diffs, residual
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_v1_in_place_blocks_preserve_fn_and_mn_residuals(pattern):
+  expected, expected_steps, _, _ = _run_cached(pattern, in_place=False)
+  actual, cached_steps, residual_diffs, residual = _run_cached(pattern, in_place=True)
 
   for got, want in zip(actual, expected):
-    torch.testing.assert_close(got, want, rtol=0.0, atol=1e-6)
+    torch.testing.assert_close(got, want, rtol=0.0, atol=0.0)
+  assert expected_steps == [1, 2]
   assert cached_steps == [1, 2]
+
+  hit_diffs = [residual_diffs[str(step)] for step in cached_steps]
+  assert all(math.isfinite(diff) and 0.0 < diff < RESIDUAL_DIFF_THRESHOLD for diff in hit_diffs)
+  assert torch.isfinite(residual).all()
+  assert residual.abs().max() > 0.0

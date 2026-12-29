@@ -166,7 +166,8 @@ class CachedBlocks_Pattern_3_4_5(CachedBlocks_Pattern_Base):
         )
       del Fn_hidden_states_residual
 
-      old_encoder_hidden_states = new_encoder_hidden_states
+      old_encoder_hidden_states = (new_encoder_hidden_states.clone()
+                                   if new_encoder_hidden_states is not None else None)
       (
         hidden_states,
         new_encoder_hidden_states,
