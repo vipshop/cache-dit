@@ -1865,3 +1865,287 @@ def test_v2_inner_cfg_parallel_entry_still_rejects_mode_v2():
   with pytest.raises(ValueError, match="CFG parallelism requires DBCache mode=v1"):
     validate_cfg_cache_config(DBCacheConfig(mode="v2"))
   validate_cfg_cache_config(DBCacheConfig(mode="v1"))
+
+
+class _InplaceProbeBlock(torch.nn.Module):
+  """Toy block that optionally mutates one input stream in place during its compute."""
+
+  def __init__(self, pattern, index, spec):
+    super().__init__()
+    self.pattern = pattern
+    self.index = index
+    # Shared mutable spec: [enabled, kind, target_index, return_same, delta].
+    self.spec = spec
+    self.scale = 0.8 + index * 0.025
+    self.offset = 0.01 * (index + 1)
+
+  def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
+    h_in = hidden_states
+    e_in = encoder_hidden_states
+    enabled, kind, target_index, return_same, delta = self.spec
+    fired = enabled and self.index == target_index
+    if fired and kind == "hidden" and h_in is not None:
+      h_in.add_(delta)
+    if fired and kind == "encoder" and e_in is not None:
+      e_in.add_(delta)
+
+    hidden = h_in * self.scale + self.offset
+    if self.pattern in (ForwardPattern.Pattern_0, ForwardPattern.Pattern_1,
+                        ForwardPattern.Pattern_2):
+      hidden = hidden + e_in * 0.01
+      encoder = e_in * self.scale
+      if self.pattern == ForwardPattern.Pattern_0:
+        result = (hidden, encoder)
+      elif self.pattern == ForwardPattern.Pattern_1:
+        result = (encoder, hidden)
+      else:
+        result = hidden
+    elif self.pattern == ForwardPattern.Pattern_3:
+      result = hidden
+    else:
+      extra = hidden * 0.5
+      result = (hidden, extra) if self.pattern == ForwardPattern.Pattern_4 else (extra, hidden)
+
+    if fired and return_same and kind == "hidden":
+      if self.pattern == ForwardPattern.Pattern_3:
+        result = h_in
+      elif self.pattern == ForwardPattern.Pattern_0:
+        result = (h_in, result[1])
+      elif self.pattern == ForwardPattern.Pattern_1:
+        result = (result[0], h_in)
+    if fired and return_same and kind == "encoder" and isinstance(result, tuple):
+      result = (result[0], e_in) if self.pattern == ForwardPattern.Pattern_0 else (e_in, result[1])
+    return result
+
+
+class _InplaceProbeTransformer(torch.nn.Module):
+
+  def __init__(self, pattern, spec, num_blocks=4):
+    super().__init__()
+    self.pattern = pattern
+    self.transformer_blocks = torch.nn.ModuleList(
+      [_InplaceProbeBlock(pattern, index, spec) for index in range(num_blocks)])
+
+  def forward(self, hidden_states, encoder_hidden_states=None, **kwargs):
+    hidden = hidden_states
+    encoder = encoder_hidden_states
+    for block in self.transformer_blocks:
+      if self.pattern in (ForwardPattern.Pattern_0, ForwardPattern.Pattern_1,
+                          ForwardPattern.Pattern_2):
+        output = block(hidden_states=hidden, encoder_hidden_states=encoder)
+      else:
+        output = block(hidden_states=hidden)
+      if isinstance(output, torch.Tensor):
+        hidden = output
+      elif self.pattern.Return_H_First:
+        hidden, encoder = output
+      else:
+        encoder, hidden = output
+    return hidden if encoder is None else hidden + encoder
+
+
+def _inplace_guard_config(bn=1, fn=1, separate_cfg=False, rdt=0.5):
+  config = DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=fn,
+    Bn_compute_blocks=bn,
+    max_warmup_steps=0,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=rdt,
+  )
+  if separate_cfg:
+    config.enable_separate_cfg = True
+  return config
+
+
+@pytest.mark.parametrize("fn, target_index", [(1, 0), (2, 0)])
+@pytest.mark.parametrize("separate_cfg", [False, True])
+@pytest.mark.parametrize("pattern, return_same", [
+  (ForwardPattern.Pattern_3, False),
+  (ForwardPattern.Pattern_3, True),
+  (ForwardPattern.Pattern_0, False),
+  (ForwardPattern.Pattern_0, True),
+  (ForwardPattern.Pattern_1, False),
+])
+def test_v2_rejects_block_internal_inplace_fn_baseline(pattern, return_same, separate_cfg, fn,
+                                                       target_index):
+  """Mutating block 0's hidden input inside Fn corrupts the saved Fn baseline in place."""
+  spec = [True, "hidden", target_index, return_same, 0.7]
+  transformer = _InplaceProbeTransformer(pattern, spec)
+  adapter = _adapter(transformer, pattern)
+  cache_dit.enable_cache(adapter,
+                         cache_config=_inplace_guard_config(bn=1, fn=fn, separate_cfg=separate_cfg))
+  try:
+    with torch.no_grad(), pytest.raises(RuntimeError, match="residual baseline"):
+      transformer(**_inputs(pattern))
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("bn", [0, 1])
+@pytest.mark.parametrize("pattern, kind, return_same", [
+  (ForwardPattern.Pattern_3, "hidden", False),
+  (ForwardPattern.Pattern_3, "hidden", True),
+  (ForwardPattern.Pattern_0, "hidden", False),
+  (ForwardPattern.Pattern_0, "encoder", False),
+  (ForwardPattern.Pattern_0, "encoder", True),
+  (ForwardPattern.Pattern_4, "hidden", False),
+  (ForwardPattern.Pattern_5, "hidden", False),
+  (ForwardPattern.Pattern_2, "encoder", False),
+])
+def test_v2_rejects_block_internal_inplace_mn_baseline(pattern, kind, return_same, bn):
+  """Mutating the Fn output stream inside an Mn block corrupts the Mn residual baseline."""
+  spec = [True, kind, 1, return_same, 0.7]
+  transformer = _InplaceProbeTransformer(pattern, spec)
+  adapter = _adapter(transformer, pattern)
+  cache_dit.enable_cache(adapter, cache_config=_inplace_guard_config(bn=bn, fn=1))
+  try:
+    with torch.no_grad(), pytest.raises(RuntimeError, match="residual baseline"):
+      transformer(**_inputs(pattern))
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_inplace_guard_allows_out_of_place_and_unrelated_mutation():
+  """Out-of-place blocks and mutations of non-baseline tensors must not be rejected."""
+  # Pure out-of-place blocks still cache and reconstruct identically.
+  clean = _ToyTransformer(ForwardPattern.Pattern_3)
+  cached = _InplaceProbeTransformer(ForwardPattern.Pattern_3, [False, "hidden", 0, False, 0.7])
+  clean_adapter = _adapter(clean, ForwardPattern.Pattern_3)
+  cached_adapter = _adapter(cached, ForwardPattern.Pattern_3)
+  cfg = _inplace_guard_config(bn=1, fn=1, rdt=0.5)
+  cache_dit.enable_cache(clean_adapter, cache_config=cfg)
+  cache_dit.enable_cache(cached_adapter, cache_config=_inplace_guard_config(bn=1, fn=1, rdt=0.5))
+  try:
+    for _ in range(3):
+      with torch.no_grad():
+        expected = clean(**_inputs(ForwardPattern.Pattern_3))
+        actual = cached(**_inputs(ForwardPattern.Pattern_3))
+      torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    assert _coordinator(cached).total_apply_cache_calls >= 1
+  finally:
+    cache_dit.disable_cache(clean_adapter)
+    cache_dit.disable_cache(cached_adapter)
+
+  # Block 1 (last Fn block when Fn=2) mutates its own input from block 0, not `original_hidden`,
+  # and returns a fresh tensor, so neither the Fn nor the Mn residual baseline is touched.
+  mid_spec = [True, "hidden", 1, False, 0.3]
+  mid_transformer = _InplaceProbeTransformer(ForwardPattern.Pattern_3, mid_spec)
+  mid_adapter = _adapter(mid_transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(mid_adapter, cache_config=_inplace_guard_config(bn=1, fn=2))
+  try:
+    for _ in range(2):
+      with torch.no_grad():
+        out = mid_transformer(**_inputs(ForwardPattern.Pattern_3))
+      assert torch.isfinite(out).all()
+    assert _coordinator(mid_transformer).total_decision_calls == 2
+  finally:
+    cache_dit.disable_cache(mid_adapter)
+
+  # With Bn=1 (`store_index=2`), the tailing block 3 runs after `_store_bn` has completed;
+  # mutating its input stream is outside both saved residual baselines.
+  tail_spec = [True, "hidden", 3, True, 0.4]
+  tail_transformer = _InplaceProbeTransformer(ForwardPattern.Pattern_3, tail_spec)
+  tail_adapter = _adapter(tail_transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(tail_adapter, cache_config=_inplace_guard_config(bn=1, fn=1))
+  try:
+    with torch.no_grad():
+      tail_transformer(**_inputs(ForwardPattern.Pattern_3))
+    coordinator = _coordinator(tail_transformer)
+    assert coordinator.cursor.bn_stored
+  finally:
+    cache_dit.disable_cache(tail_adapter)
+
+
+@pytest.mark.parametrize("stage, backend", [
+  ("fn", None),
+  ("mn", None),
+  ("fn", "eager"),
+  ("mn", "eager"),
+  ("fn", "aot_eager"),
+  ("mn", "aot_eager"),
+  ("fn", "inductor"),
+  ("mn", "inductor"),
+])
+def test_v2_inplace_guard_rolls_back_and_recovers(stage, backend, monkeypatch, _clean_dynamo):
+  """A rejected pass rolls back context state immediately and the next pass recovers."""
+  target_index = 0 if stage == "fn" else 1
+  spec = [False, "hidden", target_index, True, 0.8]
+  transformer = _InplaceProbeTransformer(ForwardPattern.Pattern_3, spec)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_inplace_guard_config(bn=1, fn=1, rdt=0.05))
+  try:
+    with torch.no_grad():
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+
+    coordinator = _coordinator(transformer)
+    manager = transformer._context_manager
+    context = manager.get_context(coordinator.context_name)
+    base_t_steps = context.transformer_executed_steps
+    base_cached = list(context.get_cached_steps())
+    base_apply = coordinator.stats()["cached_steps"]
+    fn_prefix = f"{coordinator.blocks_name}_Fn_residual"
+    bn_prefix = f"{coordinator.blocks_name}_Bn_residual"
+    fn_snap = manager.get_Fn_buffer(prefix=fn_prefix).clone()
+    bn_snap = manager.get_Bn_buffer(prefix=bn_prefix).clone()
+
+    can_cache_calls = []
+    orig_can_cache = manager.can_cache
+
+    def spy_can_cache(*args, **kwargs):
+      can_cache_calls.append(1)
+      return orig_can_cache(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "can_cache", spy_can_cache)
+    call_fn = transformer if backend is None else torch.compile(
+      transformer, backend=backend, fullgraph=False)
+    # An Mn-baseline mutation happens inside Mn blocks, which only execute on a miss pass;
+    # perturb the pass-1 input so `can_cache` does not skip Mn before block 1 runs.
+    fail_scale = 1.0 if stage == "fn" else 1.5
+    spec[0] = True
+    with torch.no_grad(), pytest.raises(RuntimeError, match="residual baseline"):
+      call_fn(**_inputs(ForwardPattern.Pattern_3, scale=fail_scale))
+
+    assert coordinator.cursor.active is False
+    assert context.transformer_executed_steps == base_t_steps
+    assert list(context.get_cached_steps()) == base_cached
+    assert coordinator.stats()["cached_steps"] == base_apply
+    assert torch.equal(manager.get_Fn_buffer(prefix=fn_prefix), fn_snap)
+    assert torch.equal(manager.get_Bn_buffer(prefix=bn_prefix), bn_snap)
+    if stage == "fn":
+      assert can_cache_calls == []
+    else:
+      assert coordinator.cursor.compute_calls >= 2
+
+    spec[0] = False
+    compute_before = coordinator.stats()["compute_blocks"]
+    with torch.no_grad():
+      out = call_fn(**_inputs(ForwardPattern.Pattern_3, scale=fail_scale))
+    assert torch.isfinite(out).all()
+    assert coordinator.stats()["compute_blocks"] > compute_before
+    assert context.transformer_executed_steps > base_t_steps
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_inplace_guard_inference_mode_no_version_crash():
+  """Inference-mode tensors have no `_version` and must never raise on version lookup."""
+  clean = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter_clean = _adapter(clean, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter_clean, cache_config=_inplace_guard_config())
+  mutating = _InplaceProbeTransformer(ForwardPattern.Pattern_3, [True, "hidden", 0, True, 0.5])
+  adapter_mut = _adapter(mutating, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter_mut, cache_config=_inplace_guard_config())
+  try:
+    with torch.inference_mode():
+      for _ in range(2):
+        clean(**_inputs(ForwardPattern.Pattern_3))
+      assert _coordinator(clean).total_apply_cache_calls >= 1
+      # The in-place mutation inside an inference-mode block is not version-checked, but
+      # the guard must never crash on missing `_version`; the whole pass must complete.
+      mutating(**_inputs(ForwardPattern.Pattern_3))
+      assert _coordinator(mutating).stats()["compute_blocks"] == 4
+  finally:
+    cache_dit.disable_cache(adapter_clean)
+    cache_dit.disable_cache(adapter_mut)
