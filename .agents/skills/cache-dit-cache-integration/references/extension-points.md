@@ -157,7 +157,7 @@ for gamma in ratios:
 | CP（ulysses/ring） | `Bn >= 1` 被 planner 要求（`_cp_requires_min_bn_blocks`）；Fn 残差要按同一 split hook 切分后再相减。要 CP 就用 `DBCacheConfig(Bn_compute_blocks>=1)` | `cache_interface.py::check_min_bn_blocks`、`pattern_base.py` 的 `_get_Fn_residual` |
 | TP | `similarity()` 里 `mean_diff/mean_t1` 走 `all_reduce(AVG)`；batch 分片下是近似 | `cache_manager.py` |
 | 量化 | 无显式耦合 | — |
-| offload | `cache_blocks/offload_utils.py` 是死代码；group offloading 有 TODO「仍不完全兼容」 | `cache_adapter.py` 的 `new_forward_with_hf_hook` |
+| offload | 旧 `cache_blocks/offload_utils.py` 是零调用死代码，已于 2026-12-29 删除（R23 收口）；group offloading 有 TODO「仍不完全兼容」 | `cache_adapter.py` 的 `new_forward_with_hf_hook`、`src/cache_dit/offload/` |
 | compile | 判定路径全部 `@torch.compiler.disable`（图外 Python 控制流）；快照类状态要 `detach().clone()`，否则被 CUDA-graph buffer 复用踩踏 | `dmd.py` 的 snapshot 注释 |
 | CFG | `enable_separate_cfg` 影响计步与计 diff；两分支各有独立计数 | `cache_context.py` |
 | 多流（video+audio） | 每条流要独立断言逐比特，不能只测一条 | 参考 MAGI-2 / Kandinsky6 的 adapter 测试 |
