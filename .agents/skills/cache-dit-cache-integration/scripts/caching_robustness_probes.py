@@ -1,3 +1,4 @@
+import logging
 import math
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ from cache_dit.caching.cache_interface import _enable_cache_impl
 from cache_dit.caching.cache_blocks.pattern_utils import apply_stats
 from cache_dit.caching.cache_contexts.cache_manager import CachedContextManager
 from cache_dit.caching.cache_contexts.calibrators.dmd import DMDState
+import cache_dit.caching.cache_contexts.calibrators.foca as foca_module
 from cache_dit.caching.cache_contexts.calibrators.foca import FoCaState
 from cache_dit.caching.cache_contexts.calibrators.svd import SVDCalibrator
 from cache_dit.caching.cache_contexts.context_manager import ContextManager
@@ -166,16 +168,55 @@ def probe_dmd_invalid_precision():
   }
 
 
-def probe_foca_reentry():
+def _damped_foca_state():
   state = FoCaState()
-  for value in (0.0, 1.0, 4.0):
+  state.mark_step_begin()
+  state.update(torch.tensor([0.0]))
+  state.mark_step_begin()
+  state.update(torch.tensor([1.0]))
+  for _ in range(5):
     state.mark_step_begin()
-    state.update(torch.tensor([value]))
-  state.mark_step_begin()
-  state.mark_step_begin()
-  first = state.approximate().item()
-  second = state.approximate().item()
-  return {"first": first, "second_same_step": second, "idempotent": first == second}
+  return state
+
+
+def probe_foca_reentry():
+  # FoCa is a recursive predictor: approximate() advances F_k/F_km1 on every call, so it is only
+  # well-defined once per logical step. Damping (elapsed > 3) breaks collinearity so a repeated
+  # same-step call yields a visibly different value rather than the collinear 10.0 -> 10.0 coincidence.
+  warnings = []
+
+  class _Capture(logging.Handler):
+
+    def emit(self, record):
+      warnings.append(record.getMessage())
+
+  handler = _Capture(level=logging.WARNING)
+  old_level = foca_module.logger.level
+  foca_module.logger.addHandler(handler)
+  foca_module.logger.setLevel(logging.WARNING)
+  try:
+    state = _damped_foca_state()
+    first = state.approximate().item()
+    state.mark_step_begin()
+    next_step = state.approximate().item()
+    repeat_state = _damped_foca_state()
+    r1 = repeat_state.approximate().item()
+    r2 = repeat_state.approximate().item()
+  finally:
+    foca_module.logger.removeHandler(handler)
+    foca_module.logger.setLevel(old_level)
+
+  messages = [w for w in warnings if "same logical step" in w]
+  # One warning for the second call on repeat_state only; none for the one-call-per-step states.
+  assert len(messages) == 1, messages
+  assert first != next_step and r1 != r2
+  return {
+    "first": round(first, 4),
+    "same_step_first": round(r1, 4),
+    "same_step_second": round(r2, 4),
+    "next_step_forecast": round(next_step, 4),
+    "same_step_warnings": len(messages),
+  }
 
 
 def probe_force_refresh_stats():
@@ -300,6 +341,8 @@ def probe_cache_type_none(repo):
   adapter = make_adapter(pipe)
   with mock.patch.object(CachedAdapter, "apply", return_value=adapter) as apply:
     _enable_cache_impl(adapter, cache_type=cache_dit.CacheType.NONE)
+  assert apply.call_count == 0, f"cache_type=NONE still called CachedAdapter.apply {apply.call_count}x"
+  assert not cache_dit.BlockAdapter.is_cached(pipe.transformer)
   return {"cached_adapter_apply_calls": apply.call_count}
 
 

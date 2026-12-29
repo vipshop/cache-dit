@@ -333,6 +333,12 @@ class CachedAdapter:
           installed_mode = sorted(installed_modes)[0]
           raise ValueError(f"Cannot change cache mode from {installed_mode} to {mode} on an active "
                            "installation; disable_cache first and use a fresh contract.")
+        logger.warning(
+          "enable_cache is a no-op on an already-cached target: keeping the existing cache "
+          "configuration and ignoring new cache_config/params_modifiers. Call "
+          "cache_dit.disable_cache(...) followed by enable_cache(...) to change pipeline cache "
+          "settings, or cache_dit.refresh_context(transformer, cache_config=...) on a persistent "
+          "transformer-only context to rebuild its cache context.")
         return block_adapter
 
       if mode == "v2":

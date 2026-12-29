@@ -1,3 +1,4 @@
+import math
 import sys
 import torch
 import dataclasses
@@ -5,7 +6,7 @@ import dataclasses
 import numpy as np
 from diffusers import DiffusionPipeline
 
-from typing import Dict, Any, List, Union
+from typing import Dict, Any, List, Optional, Tuple, Union
 from .caching import CacheType
 from .caching import BlockAdapter
 from .caching import BasicCacheConfig
@@ -258,6 +259,37 @@ def strify(
   return summary_str.strip("_")
 
 
+def _residual_diff_percentiles(residual_diffs: dict) -> Optional[Tuple[float, ...]]:
+  """Compute summary quantiles from comparable (finite, non-negative) residual diffs.
+
+  Threshold sentinel values recorded in place of a diff (`-1.0` for always-similar and `-2.0` for
+  shape/device mismatch) and non-finite values are excluded. `-0.0` (numerically 0.0) is kept.
+
+  :param residual_diffs: Mapping of step index to a residual diff float or list of floats.
+  :returns: `(q0, q1, q2, q3, q4, qmin, qmax)` tuple, or `None` when no comparable diff exists.
+  """
+  if not residual_diffs:
+    return None
+  diffs_values = list(residual_diffs.values())
+  if isinstance(diffs_values[0], list):
+    diffs_values = [v for sublist in diffs_values for v in sublist]
+  comparable = [
+    v for v in diffs_values
+    if isinstance(v, (int, float, np.number)) and math.isfinite(v) and v >= 0.0
+  ]
+  if not comparable:
+    return None
+  return (
+    np.percentile(comparable, 0),
+    np.percentile(comparable, 25),
+    np.percentile(comparable, 50),
+    np.percentile(comparable, 75),
+    np.percentile(comparable, 95),
+    np.min(comparable),
+    np.max(comparable),
+  )
+
+
 def _summary(
   pipe_or_module: Union[
     DiffusionPipeline,
@@ -267,6 +299,20 @@ def _summary(
   logging: bool = True,
   **kwargs,
 ) -> CacheStats:
+  """Collect cache/parallel/quantization stats for one module and optionally log them.
+
+  Residual diff quantiles exclude negative sentinel markers (`-1.0`/`-2.0`) and non-finite values;
+  when none remain the `Cache Steps` table is still printed with `-` placeholders in the diff columns
+  so its first-column integer stays parseable. `cache_stats.residual_diffs` and `details=True` logs
+  keep the raw recorded values. On a multi-stack transformer the transformer-level row still carries
+  the last installed context's counters; per-stack rows carry each stack's own counters.
+
+  :param pipe_or_module: Transformer module, pipeline or block container to read stats from.
+  :param details: Whether to also log raw step and residual diff lists.
+  :param logging: Whether to emit log lines for the collected stats.
+  :param kwargs: Unused extra keyword arguments accepted for call-site compatibility.
+  :returns: Populated `CacheStats` for the module.
+  """
   cache_stats = CacheStats()
 
   # Get stats from transformer
@@ -322,16 +368,7 @@ def _summary(
     cache_stats.accumulated_transformer_executed_steps = accumulated_transformer_executed_steps
 
     if residual_diffs and logging:
-      diffs_values = list(residual_diffs.values())
-      if isinstance(diffs_values[0], list):
-        diffs_values = [v for sublist in diffs_values for v in sublist]
-      qmin = np.min(diffs_values)
-      q0 = np.percentile(diffs_values, 0)
-      q1 = np.percentile(diffs_values, 25)
-      q2 = np.percentile(diffs_values, 50)
-      q3 = np.percentile(diffs_values, 75)
-      q4 = np.percentile(diffs_values, 95)
-      qmax = np.max(diffs_values)
+      quantiles = _residual_diff_percentiles(residual_diffs)
 
       # WARN: The stats here may not be accurate if the force_refresh_step_hint and
       # force_refresh_step_policy are used, since the cache context will be reset
@@ -350,10 +387,16 @@ def _summary(
       logger.info(
         "|-------------|-----------|-----------|-----------|-----------|-----------|-----------|-----------|",
       )
-      logger.info(
-        f"| {accumulated_cached_steps:<11} | {round(q0, 3):<9} | {round(q1, 3):<9} "
-        f"| {round(q2, 3):<9} | {round(q3, 3):<9} | {round(q4, 3):<9} "
-        f"| {round(qmin, 3):<9} | {round(qmax, 3):<9} |", )
+      if quantiles is not None:
+        q0, q1, q2, q3, q4, qmin, qmax = quantiles
+        logger.info(
+          f"| {accumulated_cached_steps:<11} | {round(q0, 3):<9} | {round(q1, 3):<9} "
+          f"| {round(q2, 3):<9} | {round(q3, 3):<9} | {round(q4, 3):<9} "
+          f"| {round(qmin, 3):<9} | {round(qmax, 3):<9} |", )
+      else:
+        logger.info(f"| {accumulated_cached_steps:<11} | {'-':<9} | {'-':<9} "
+                    f"| {'-':<9} | {'-':<9} | {'-':<9} | {'-':<9} | {'-':<9} |")
+        logger.info("No comparable residual diffs (excluding sentinels); showing '-' placeholders.")
       logger.info("")
 
       if details:
@@ -373,16 +416,7 @@ def _summary(
     cache_stats.cfg_accumulated_cached_steps = cfg_accumulated_cached_steps
 
     if cfg_residual_diffs and logging:
-      cfg_diffs_values = list(cfg_residual_diffs.values())
-      if isinstance(cfg_diffs_values[0], list):
-        cfg_diffs_values = [v for sublist in cfg_diffs_values for v in sublist]
-      qmin = np.min(cfg_diffs_values)
-      q0 = np.percentile(cfg_diffs_values, 0)
-      q1 = np.percentile(cfg_diffs_values, 25)
-      q2 = np.percentile(cfg_diffs_values, 50)
-      q3 = np.percentile(cfg_diffs_values, 75)
-      q4 = np.percentile(cfg_diffs_values, 95)
-      qmax = np.max(cfg_diffs_values)
+      cfg_quantiles = _residual_diff_percentiles(cfg_residual_diffs)
 
       logger.info(f"\n⚡️CFG Cache Steps and Residual Diffs Statistics: {cls_name}\n")
 
@@ -392,9 +426,16 @@ def _summary(
       logger.info(
         "|-----------------|-----------|-----------|-----------|-----------|-----------|-----------|-----------|"
       )
-      logger.info(f"| {cfg_accumulated_cached_steps:<15} | {round(q0, 3):<9} | {round(q1, 3):<9} "
-                  f"| {round(q2, 3):<9} | {round(q3, 3):<9} | {round(q4, 3):<9} "
-                  f"| {round(qmin, 3):<9} | {round(qmax, 3):<9} |")
+      if cfg_quantiles is not None:
+        q0, q1, q2, q3, q4, qmin, qmax = cfg_quantiles
+        logger.info(f"| {cfg_accumulated_cached_steps:<15} | {round(q0, 3):<9} | {round(q1, 3):<9} "
+                    f"| {round(q2, 3):<9} | {round(q3, 3):<9} | {round(q4, 3):<9} "
+                    f"| {round(qmin, 3):<9} | {round(qmax, 3):<9} |")
+      else:
+        logger.info(f"| {cfg_accumulated_cached_steps:<15} | {'-':<9} | {'-':<9} "
+                    f"| {'-':<9} | {'-':<9} | {'-':<9} | {'-':<9} | {'-':<9} |")
+        logger.info(
+          "No comparable CFG residual diffs (excluding sentinels); showing '-' placeholders.")
 
       if details:
         logger.info(f"📚CFG Cache Steps and Residual Diffs Details: {cls_name}\n")

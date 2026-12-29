@@ -59,6 +59,8 @@
 > 单独分支为 144 passed，rebase 叠加前序原地改守卫 PR 后全文件为 190 passed；
 > `test_tiny_cpu_parallel.py` 新增 2 条真实 Gloo（4-rank 子组 diff/判决隔离 + 2-rank 纯 CFG 零 `all_reduce`）。
 >
+> 2026-12-29 后续契约与可观测性小专项（S1/S2，不改任何 workflow、纯 CPU 测试）：R05（`cache_type` kwarg 严格解析与 `NONE` 跳过缓存）、R12（`is_cached` 多 transformer/list 全查 `all` + 重复 enable 告警）、R14（ControlNet adapter 透传 `kwargs`/`v2_contract` 与 `skip_post_init`）、R20（FoCa `_last_approx_step` 同拍重调告警与探针断言化，递归算法不改）、R26（`summary` 分位数剔除 `-1.0`/`-2.0` 哨兵与非有限值，全哨兵时保留表格首列真实步数整数、分位列填 `-` 占位以兼容 GPU CI 解析，多栈数值口径与 `_S` 标签不变）、R27（51 个 adapter 系列模块按原序逐模块隔离 `(ImportError, AttributeError)`、三表回滚半注册前缀、`import_failures()`/`failed_prefixes()` 可观测与失败前缀明确报错）已收口。`tools/v2_adapter_audit.py` 拆出 `build_report()` 并在已在 CI 的 `test_block_adapter_register_owned.py` 中钉住注册完整性、语义前缀遮蔽顺序与精确 9 个强制全算 surface 集合。所有新增测试均放在已在 `cache-stability-tests.yml` 的 5 个既有文件中，54 文件/54 step 清单不变。用例规模实测（与 §1 同一 `^\s*def test_` 口径）：54 文件 `635 → 658` 个 `def test_` 函数（净增 23，5 个改动文件 95 → 118）/ `1012 → 1049` 个收集用例（净增 37，5 个改动文件 172 → 209）。在裸核心依赖 venv（无 accelerate/ray/torchao/soundfile）按 CI 逐文件隔离方式串行实测 54/54 全过：合计 **1044 passed, 5 skipped**（5 个 skip 全部为既有可选依赖跳过，37 条新增用例全部通过、0 新增 skip）；`cdit-latest` 环境 5 个改动文件合计 **209 passed**。
+>
 > 范围：`DBCacheConfig(mode="v2")` 与 **并行（CP / TP / USP / CP+TP）、量化、layerwise offload、
 > 更多模型 E2E** 的覆盖性支持与验收矩阵。`fullgraph=True` / CUDA Graph 在 v1 下也难支持，
 > 不是 v2 专属缺口，当前与未来均不作为支持目标；SoftCache 不在 cache v2 支持范围（后续不再
@@ -416,7 +418,9 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
   这是 v1/v2 所有模型的最低测试基线；无法下载权重不阻塞合入；
   防止未来 upstream block 改动造成静默错图。
 - 审计脚本报告新增 registered v2 surfaces 与 forcing surfaces；后续新 adapter 若依赖 default contract，
-  需在对应模型行记录验证证据或补 `v2_normalization` recipe。
+  需在对应模型行记录验证证据或补 `v2_normalization` recipe。审计不变量已断言化（2026-12-29 起）：
+  注册零导入失败、语义前缀遮蔽顺序与精确 forcing surfaces 集合由已在 CI 的
+  `tests/api/test_block_adapter_register_owned.py` 直接调用 `build_report()` 守门（未改 workflow）。
 
 ### 6.3 模型 E2E 的统一检查清单（每个模型照抄）
 

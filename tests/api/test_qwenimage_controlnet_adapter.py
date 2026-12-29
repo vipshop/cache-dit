@@ -8,8 +8,10 @@ import torch
 from diffusers import QwenImageControlNetInpaintPipeline, QwenImageTransformer2DModel
 
 import cache_dit
-from cache_dit import DBCacheConfig
+from cache_dit import BlockAdapterRegister, DBCacheConfig
+from cache_dit.caching.block_adapters.model_adapters.qwen_image import qwenimage_adapter
 from cache_dit.caching.v1.lowering import QwenImageControlNetPatchFunctor
+from cache_dit.caching.v2.contracts import V2Contract
 
 
 def _tiny_transformer():
@@ -120,3 +122,57 @@ def test_controlnet_residuals_survive_cache_adapter(allow_hits, preinstalled_hoo
   if preinstalled_hooks:
     assert hook_calls.count(pipe.transformer) == 4
     assert hook_calls.count(pipe.transformer.transformer_blocks[0]) == 4
+
+
+def _controlnet_pipe():
+
+  class QwenImageControlNetKwargsFixture(QwenImageControlNetInpaintPipeline):
+
+    def __call__(self, step_inputs):
+      return [self.transformer(**inputs)[0] for inputs in step_inputs]
+
+  return QwenImageControlNetKwargsFixture(
+    scheduler=None,
+    vae=None,
+    text_encoder=None,
+    tokenizer=None,
+    transformer=_tiny_transformer(),
+    controlnet=None,
+  )
+
+
+def test_controlnet_factory_forwards_kwargs_and_v2_contract():
+  """The ControlNet factory must forward `kwargs` and let callers override `v2_contract`."""
+  pipe = _controlnet_pipe()
+  adapter = qwenimage_adapter(pipe, skip_post_init=True)
+  assert adapter.skip_post_init is True
+  assert adapter.blocks_name is None
+  assert isinstance(adapter.patch_functor, QwenImageControlNetPatchFunctor)
+  default_inputs = frozenset({"controlnet_block_samples", "controlnet_single_block_samples"})
+  assert adapter.v2_contract.force_compute_inputs == default_inputs
+
+  custom_contract = V2Contract(force_compute_inputs=frozenset({"custom_hint"}))
+  custom_adapter = qwenimage_adapter(pipe, skip_post_init=True, v2_contract=custom_contract)
+  assert custom_adapter.skip_post_init is True
+  assert custom_adapter.v2_contract is custom_contract
+
+
+def test_controlnet_get_adapter_skip_post_init_and_default_contract():
+  """`get_adapter` forwards `skip_post_init` while preserving default ControlNet v2 policy."""
+  pipe = _controlnet_pipe()
+  default_inputs = frozenset({"controlnet_block_samples", "controlnet_single_block_samples"})
+
+  adapter = BlockAdapterRegister.get_adapter(pipe, skip_post_init=True)
+  assert adapter is not None
+  assert adapter.skip_post_init is True
+  assert adapter.v2_contract.force_compute_inputs == default_inputs
+  adapter.apply_patch_functor(mode="v1")
+  assert not getattr(pipe.transformer, "_is_patched", False)
+
+  normal = BlockAdapterRegister.get_adapter(pipe)
+  assert normal is not None
+  assert normal.skip_post_init is False
+  assert normal.blocks_name is not None
+  assert normal.v2_contract.force_compute_inputs == default_inputs
+  assert normal.has_separate_cfg is True
+  assert BlockAdapterRegister.has_separate_cfg(pipe) is True

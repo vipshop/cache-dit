@@ -815,11 +815,21 @@ class BlockAdapter:
 
   @classmethod
   def is_cached(cls, adapter: Any) -> bool:
+    """Return whether the target (and all of its transformers, for multi-transformer inputs) is
+    cached.
+
+    :param adapter: A `BlockAdapter`, pipeline/transformer module, list of transformer modules, or
+      an object carrying `_is_cached`.
+    :returns: `True` only when every transformer in a `BlockAdapter` or list is cached (and the
+      adapter's pipeline is marked cached for a `BlockAdapter`); `False` for an empty list.
+    """
     if isinstance(adapter, cls):
       cls.assert_normalized(adapter)
-      return all((
+      transformers = (adapter.transformer
+                      if isinstance(adapter.transformer, list) else [adapter.transformer])
+      return bool(transformers) and all((
         getattr(adapter.pipe, "_is_cached", False),
-        getattr(adapter.transformer[0], "_is_cached", False),
+        all(getattr(t, "_is_cached", False) for t in transformers),
       ))
     elif isinstance(
         adapter,
@@ -827,8 +837,10 @@ class BlockAdapter:
     ):
       return getattr(adapter, "_is_cached", False)
     elif isinstance(adapter, list):  # [TRN_0,...]
-      assert isinstance(adapter[0], torch.nn.Module)
-      return getattr(adapter[0], "_is_cached", False)
+      if not adapter:
+        return False
+      assert all(isinstance(t, torch.nn.Module) for t in adapter)
+      return all(getattr(t, "_is_cached", False) for t in adapter)
     else:
       return getattr(adapter, "_is_cached", False)
 

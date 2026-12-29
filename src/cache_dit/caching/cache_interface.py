@@ -51,6 +51,25 @@ def _apply_cache_mode(cache_config: Optional[DBCacheConfig],
   return cache_config
 
 
+def _resolve_cache_type(value: Union[CacheType, str]) -> CacheType:
+  """Resolve an explicit `cache_type` value strictly, never defaulting typos to `NONE`.
+
+  :param value: A `CacheType` enum member or a case-insensitive string alias.
+  :returns: The resolved `CacheType` member (`DBCache` or `NONE`).
+  :raises ValueError: When `value` is neither a `CacheType` nor a recognized string alias.
+  """
+  if isinstance(value, CacheType):
+    return value
+  if isinstance(value, str):
+    normalized = value.strip().upper()
+    if normalized in ("NONE", "NO_CACHE", "NOCACHE", "NC"):
+      return CacheType.NONE
+    if normalized in ("DBCACHE", "DB_CACHE", "DUAL_BLOCK_CACHE", "DB"):
+      return CacheType.DBCache
+  raise ValueError(f"Unsupported cache_type value: {value!r}; expected a CacheType or one of "
+                   "'DBCache'/'NONE' (or their aliases).")
+
+
 def check_min_bn_blocks(
   transformers: List[torch.nn.Module],
   cache_config: Optional[DBCacheConfig],
@@ -221,14 +240,20 @@ def enable_cache(
     it); under `longest`, the cache v2 one-block filter still applies before the longest remaining
     stack is chosen. Specifying mode without a cache config
     creates a default `DBCacheConfig` even when parallelism, attention or quantization options
-    are also present.
+    are also present. `cache_type` (`CacheType` or str) selects `"DBCache"` or `NONE` without needing a
+    `DBCacheConfig`: `NONE` skips enabling cache on this call (it does not disable an already-cached
+    target, does not normalize a `BlockAdapter` by itself, and does not block other optimization
+    configs), while conflicting `mode`/`cache_config`/`calibrator_config`/`params_modifiers`/
+    deprecated cache or TaylorSeer kwargs/`residual_motion_scheduler`/`auto=True` or unknown values
+    raise `ValueError`. Note `DBCacheConfig(cache_type=NONE)` itself is still rejected.
   :returns: The object that was passed in, with cache-dit hooks and optional optimizations applied.
     A single transformer module comes back as that module. `auto=True` on a pipeline still returns
     that pipeline, but `BlockAdapter(auto=True)` returns the probed, normalized `AutoBlockAdapter`
     instead, because the caller's own adapter stays empty.
 
   Calling it again with the same mode on a pipeline that is already cached changes nothing: the
-  cache keeps running the configuration it was enabled with. Requesting a different mode raises;
+  cache keeps running the configuration it was enabled with and logs a warning. Requesting a
+  different mode raises;
   release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor rewrites the model in
   place and is irreversible, so recreate the model if you need its unpatched surface back.
 
@@ -247,6 +272,10 @@ def enable_cache(
   auto = kwargs.pop("auto", False)
   probe_fake = kwargs.pop("probe_fake", True)
   cache_mode = kwargs.pop("mode", None)
+  cache_type_kwarg = kwargs.get("cache_type")
+  if (cache_type_kwarg is not None and _resolve_cache_type(cache_type_kwarg) == CacheType.NONE
+      and cache_mode is not None):
+    raise ValueError("cache_type=NONE cannot be combined with an explicit `mode`; omit `mode`.")
   if cache_config is None and cache_mode is not None:
     cache_config = DBCacheConfig()
   if cache_config is not None and (
@@ -483,10 +512,15 @@ def _enable_cache_impl(
     which fake tensors cannot represent; the probe then runs a real forward. `stacks_policy`
     (`all` by default, or `longest`) and `min_stack_blocks` (default 4, 0 disables) control which
     discovered stacks get cached; `include_blocks_names` / `exclude_blocks_names` override the
-    automatic selection.
+    automatic selection. `cache_type` (`CacheType` or str) selects `DBCache` or `NONE` explicitly;
+    `NONE` skips cache wiring on this call while leaving non-cache optimization configs applicable
+    (it does not disable an already-cached target or normalize a `BlockAdapter` by itself), and
+    conflicting `mode`/`cache_config`/`calibrator_config`/`params_modifiers`/deprecated cache or
+    TaylorSeer kwargs/`residual_motion_scheduler`/`auto=True` or unknown values raise `ValueError`.
 
   Calling it again with the same mode on a pipeline that is already cached changes nothing: the
-  cache keeps running the configuration it was enabled with. Requesting a different mode raises;
+  cache keeps running the configuration it was enabled with and logs a warning. Requesting a
+  different mode raises;
   release the pipeline with `disable_cache(pipe)` first. A v1 PatchFunctor rewrites the model in
   place and is irreversible, so recreate the model if you need its unpatched surface back.
 
@@ -552,32 +586,6 @@ def _enable_cache_impl(
     for name in ("include_blocks_names", "exclude_blocks_names", "stacks_policy",
                  "min_stack_blocks") if name in kwargs
   }
-  if cache_config is None:
-    # Allow empty cache_config when other optimization configs are provided, but
-    # log a info to remind users to set up cache_config later for better performance.
-    # We will set default cache config only when all configs are None (e.g, all configs:
-    # parallelism_config, attention_backend, cache_config, quantize_config are None).
-    if parallelism_config is None and attention_backend is None and quantize_config is None:
-      # Set default cache config only when parallelism is not enabled
-      logger.info("cache_config is None, using default DBCacheConfig")
-      cache_config = DBCacheConfig()
-
-  cache_config = _apply_cache_mode(cache_config, cache_mode)
-
-  # Collect cache context kwargs
-  context_kwargs = {}
-  # What the caller passed, kept so the auto path can hand it back: `enable_cache` must return the
-  # object it was given, because callers do `pipe = cache_dit.enable_cache(pipe, ...)` and then
-  # call it, while a `BlockAdapter` is a plain dataclass with no `__call__`. Declared here rather
-  # than in the cache branch below, which is skipped when `cache_config` is None.
-  auto_return = None
-  # What the caller passed, kept so the attention-backend selector can read a real device off it:
-  # the auto path swaps in an adapter, which has neither `.device` nor `.parameters()`.
-  auto_input = None
-  if (cache_type := context_kwargs.get("cache_type", None)) is not None:
-    if cache_type == CacheType.NONE:
-      return pipe_or_adapter
-
   # NOTE: Deprecated cache config params. These parameters are now retained
   # for backward compatibility but will be removed in the future.
   deprecated_kwargs = {
@@ -593,6 +601,67 @@ def _enable_cache_impl(
   }
 
   deprecated_kwargs = {k: v for k, v in deprecated_kwargs.items() if v is not None}
+
+  cache_type_kwarg = kwargs.pop("cache_type", None)
+  resolved_cache_type = _resolve_cache_type(
+    cache_type_kwarg) if cache_type_kwarg is not None else None
+  skip_cache = False
+  if resolved_cache_type == CacheType.NONE:
+    if cache_mode is not None:
+      raise ValueError("cache_type=NONE cannot be combined with an explicit `mode`; omit `mode`.")
+    if cache_config is not None and _resolve_cache_type(cache_config.cache_type) != CacheType.NONE:
+      raise ValueError(
+        "cache_type=NONE conflicts with the cache_type in `cache_config`; pass only one.")
+    if calibrator_config is not None:
+      raise ValueError("cache_type=NONE cannot be combined with `calibrator_config`.")
+    if params_modifiers is not None:
+      raise ValueError("cache_type=NONE cannot be combined with `params_modifiers`.")
+    if deprecated_kwargs:
+      raise ValueError("cache_type=NONE cannot be combined with deprecated cache kwargs: "
+                       f"{sorted(deprecated_kwargs)}.")
+    taylorseer_kwargs = [
+      k for k in ("enable_taylorseer", "enable_encoder_taylorseer", "taylorseer_cache_type",
+                  "taylorseer_order") if kwargs.get(k) is not None
+    ]
+    if taylorseer_kwargs:
+      raise ValueError("cache_type=NONE cannot be combined with deprecated TaylorSeer kwargs: "
+                       f"{sorted(taylorseer_kwargs)}.")
+    if kwargs.get("residual_motion_scheduler") is not None:
+      raise ValueError("cache_type=NONE cannot be combined with `residual_motion_scheduler`.")
+    if not isinstance(
+        pipe_or_adapter,
+      (DiffusionPipeline, BlockAdapter, torch.nn.Module, ModelMixin),
+    ) and not is_pipeline(pipe_or_adapter):
+      raise ValueError(f"type: {type(pipe_or_adapter)} is not valid, "
+                       "Please pass DiffusionPipeline or BlockAdapter"
+                       "for the 1's position param: pipe_or_adapter")
+    skip_cache = True
+    cache_config = None
+
+  if not skip_cache and cache_config is None:
+    # Allow empty cache_config when other optimization configs are provided, but set a default
+    # DBCacheConfig only when all other optimization configs are None or cache is explicitly asked for.
+    if (resolved_cache_type == CacheType.DBCache
+        or (parallelism_config is None and attention_backend is None and quantize_config is None)):
+      logger.info("cache_config is None, using default DBCacheConfig")
+      cache_config = DBCacheConfig()
+
+  if resolved_cache_type == CacheType.DBCache and cache_config is not None:
+    if _resolve_cache_type(cache_config.cache_type) != CacheType.DBCache:
+      raise ValueError("cache_type=DBCache conflicts with the cache_type in `cache_config`.")
+
+  cache_config = _apply_cache_mode(cache_config, cache_mode)
+
+  # Collect cache context kwargs
+  context_kwargs = {}
+  # What the caller passed, kept so the auto path can hand it back: `enable_cache` must return the
+  # object it was given, because callers do `pipe = cache_dit.enable_cache(pipe, ...)` and then
+  # call it, while a `BlockAdapter` is a plain dataclass with no `__call__`. Declared here rather
+  # than in the cache branch below, which is skipped when `cache_config` is None.
+  auto_return = None
+  # What the caller passed, kept so the attention-backend selector can read a real device off it:
+  # the auto path swaps in an adapter, which has neither `.device` nor `.parameters()`.
+  auto_input = None
 
   if deprecated_kwargs:
     logger.warning("Manually settup DBCache context without DBCacheConfig is "
@@ -814,8 +883,14 @@ def _enable_cache_impl(
   transformers = []
   if parallelism_config is not None or quantize_config is not None:
     if is_pipeline(pipe_or_adapter):
-      adapter = BlockAdapterRegister.get_adapter(pipe_or_adapter,
-                                                 skip_post_init=cache_config is None)
+      try:
+        adapter = BlockAdapterRegister.get_adapter(pipe_or_adapter,
+                                                   skip_post_init=cache_config is None)
+      except ImportError as exc:
+        # A matched prefix whose module failed to import must not block non-cache optimizations;
+        # fall back to enumerating transformers just like an unregistered pipeline.
+        logger.warning(f"Skipping registered adapter lookup for parallelism/quantization: {exc}")
+        adapter = None
       if adapter is None:
         transformers = [
           transformer for _, transformer in iter_transformer_modules(pipe_or_adapter)
@@ -1092,7 +1167,8 @@ def get_adapter(pipe: DiffusionPipeline | str | Any, ) -> BlockAdapter:
   """Resolve a registered `BlockAdapter` for a pipeline instance or name.
 
   :param pipe: Pipeline instance or registered pipeline name.
-  :returns: The resolved adapter.
+  :returns: The resolved adapter, or `None` when no predefined adapter matches.
+  :raises ImportError: When the class name matches a prefix whose adapter module failed to import.
   """
 
   return BlockAdapterRegister.get_adapter(pipe)

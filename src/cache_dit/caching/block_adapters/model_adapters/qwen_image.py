@@ -139,6 +139,13 @@ def qwenimage_adapter(pipe, **kwargs) -> BlockAdapter:
     from ...v1.lowering import (
       QwenImageControlNetPatchFunctor, )
 
+    # The ControlNet residuals are injected into every block's stream from outside the block
+    # call, so a cached pass would apply them a different number of times; v2 must recompute.
+    # Callers passing their own `v2_contract` (or `skip_post_init` from probe/CFG checks) win.
+    kwargs.setdefault(
+      "v2_contract",
+      V2Contract(force_compute_inputs=frozenset(
+        {"controlnet_block_samples", "controlnet_single_block_samples"}), ))
     return BlockAdapter(
       pipe=pipe,
       transformer=pipe.transformer,
@@ -147,10 +154,7 @@ def qwenimage_adapter(pipe, **kwargs) -> BlockAdapter:
       patch_functor=QwenImageControlNetPatchFunctor(),
       check_forward_pattern=True,
       has_separate_cfg=True,
-      # The ControlNet residuals are injected into every block's stream from outside the block
-      # call, so a cached pass would apply them a different number of times; v2 must recompute.
-      v2_contract=V2Contract(force_compute_inputs=frozenset(
-        {"controlnet_block_samples", "controlnet_single_block_samples"}), ),
+      **kwargs,
     )
   else:
     return BlockAdapter(

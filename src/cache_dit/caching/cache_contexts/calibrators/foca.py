@@ -146,6 +146,7 @@ class FoCaState:
     self.F_km1: torch.Tensor | None = None
     self.F_full: torch.Tensor | None = None
     self.F_full_prev: torch.Tensor | None = None
+    self._last_approx_step: int | None = None
 
   def reset(self):
     """Clear all stored tensors and step counters."""
@@ -159,6 +160,7 @@ class FoCaState:
     self.F_km1 = None
     self.F_full = None
     self.F_full_prev = None
+    self._last_approx_step = None
 
   def mark_step_begin(self):
     """Advance the logical step counter by one."""
@@ -205,11 +207,20 @@ class FoCaState:
     prevent divergence on non-linear feature trajectories.  Falls back to reusing F_full
     when insufficient data is available.
 
+    Expected to be called at most once per logical step after ``mark_step_begin()``. Calling it
+    again on the same logical step still advances the recursive ``F_k``/``F_km1`` window (it is
+    not a pure function) and logs a warning so accidental re-entry is visible.
+
     :returns: The forecast tensor for the current logical step.
     """
 
     if self.F_k is None:
       raise RuntimeError("FoCaState.approximate() called before any update().")
+    if self.current_step == self._last_approx_step:
+      logger.warning(f"FoCaState.approximate() called again on the same logical step "
+                     f"{self.current_step}; each call advances the recursive F_k/F_km1 window. "
+                     "Call approximate() at most once per logical step after mark_step_begin().")
+    self._last_approx_step = self.current_step
     if self.F_km1 is None or self.F_full_prev is None:
       return self.F_full.clone() if self.F_full is not None else self.F_k.clone()
 

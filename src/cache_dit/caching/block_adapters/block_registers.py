@@ -1,5 +1,5 @@
 import torch
-from typing import Any, Optional, Set, Tuple, List, Dict, Callable, Union
+from typing import Any, Iterable, Optional, Set, Tuple, List, Dict, Callable, Union
 
 from diffusers import DiffusionPipeline
 from .block_adapters import (
@@ -40,6 +40,11 @@ class BlockAdapterRegister:
   _requires_real_probe: Set[str] = set()
   # De-duplicates the foreign-object warning; a single enable can probe the registry several times.
   _warned_owned_mismatch: Set[str] = set()
+  # Model-series modules that failed to import (`ImportError`/`AttributeError`): full module -> reason.
+  _import_failures: Dict[str, str] = {}
+  # Prefixes owned by failed modules (or rolled back partial imports) that must not silently match.
+  _failed_prefixes: Dict[str, str] = {}
+  _warned_failed_prefixes: Set[str] = set()
   # Modular pipeline families whose adapter has been verified end to end (see the
   # cache-dit-model-integration skill, `references/modular_pipeline.md`). `PImageOSS` is the
   # canonical rename of the verified `PH3Image` pipeline (same MiniMax-H3 adapter; the old class is
@@ -190,6 +195,59 @@ class BlockAdapterRegister:
     return None, None
 
   @classmethod
+  def _record_import_failure(
+    cls,
+    module_name: str,
+    error: Exception,
+    prefixes: Iterable[str],
+  ) -> None:
+    """Record a failed module import and remove any prefixes it partially registered.
+
+    :param module_name: Fully qualified module name that failed to import.
+    :param error: The caught `ImportError` or `AttributeError` instance.
+    :param prefixes: Prefixes to remove from all registry tables and mark as failed.
+    """
+    reason = f"{type(error).__name__}: {error}"
+    cls._import_failures[module_name] = reason
+    for prefix in prefixes:
+      cls._adapters.pop(prefix, None)
+      cls._owned_adapters.discard(prefix)
+      cls._requires_real_probe.discard(prefix)
+      cls._failed_prefixes[prefix] = reason
+
+  @classmethod
+  def import_failures(cls) -> Dict[str, str]:
+    """Return a copy of model-series modules that failed to import and their failure reasons.
+
+    :returns: Mapping from fully qualified module name to `"ErrorType: message"`.
+    """
+    return dict(cls._import_failures)
+
+  @classmethod
+  def failed_prefixes(cls) -> Dict[str, str]:
+    """Return a copy of prefixes that are unavailable because their module failed to import.
+
+    :returns: Mapping from class-name prefix to its module's failure reason.
+    """
+    return dict(cls._failed_prefixes)
+
+  @classmethod
+  def _match_failed_prefix(cls, pipe_or_module: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Match a class-name prefix belonging to a failed module, longest prefix first.
+
+    :param pipe_or_module: Pipeline instance, transformer module, or class name to resolve.
+    :returns:`(prefix, reason)` for the longest failed prefix, or `(None, None)` when none matches.
+    """
+    if not cls._failed_prefixes:
+      return None, None
+    cls_name = pipe_or_module if isinstance(pipe_or_module,
+                                            str) else pipe_or_module.__class__.__name__
+    for prefix in sorted(cls._failed_prefixes, key=len, reverse=True):
+      if cls_name.startswith(prefix):
+        return prefix, cls._failed_prefixes[prefix]
+    return None, None
+
+  @classmethod
   def get_adapter(
     cls,
     pipe_or_module: DiffusionPipeline | torch.nn.Module | str | Any,
@@ -200,10 +258,20 @@ class BlockAdapterRegister:
     :param pipe_or_module: Pipeline instance, transformer module, or class name to resolve.
     :param kwargs: Additional keyword arguments forwarded to the underlying implementation.
     :returns: The matched adapter, or `None` when no predefined adapter applies.
+    :raises ImportError: When the class name matches a prefix whose adapter module failed to import.
     """
 
     name, factory = cls._match_adapter(pipe_or_module, log_owned_mismatch=True)
     if factory is None:
+      failed_prefix, reason = cls._match_failed_prefix(pipe_or_module)
+      if failed_prefix is not None:
+        target_name = pipe_or_module if isinstance(pipe_or_module,
+                                                   str) else pipe_or_module.__class__.__name__
+        raise ImportError(
+          f"Predefined adapter for '{target_name}' matched failed prefix "
+          f"'{failed_prefix}': {reason}. See BlockAdapterRegister.import_failures() for the "
+          "affected modules and check compatible `diffusers`/optional dependencies "
+          "(or pass an explicit BlockAdapter).")
       return None
 
     if not is_pipeline(pipe_or_module):
@@ -255,10 +323,14 @@ class BlockAdapterRegister:
 
     if isinstance(pipe_or_adapter_or_module,
                   torch.nn.Module) or is_pipeline(pipe_or_adapter_or_module):
-      adapter = cls.get_adapter(
-        pipe_or_adapter_or_module,
-        skip_post_init=True,  # check cfg setting only
-      )
+      try:
+        adapter = cls.get_adapter(
+          pipe_or_adapter_or_module,
+          skip_post_init=True,  # check cfg setting only
+        )
+      except ImportError as exc:
+        logger.warning(f"CFG probe skipped failed adapter import, using prefix fallback: {exc}")
+        adapter = None
       if adapter is not None:
         has_separate_cfg = adapter.has_separate_cfg
 
@@ -283,13 +355,26 @@ class BlockAdapterRegister:
 
     An owned registration only counts for cache-dit's own implementation, so a foreign class that
     reuses the same family name is reported as unsupported (and `get_adapter` returns `None`).
+    A class whose matching adapter failed to import is also reported `False`, with a warning.
 
     :param pipe_or_module: Pipeline or transformer to inspect.
     :returns: `True` when a predefined adapter is usable for the object type.
     """
 
     _, factory = cls._match_adapter(pipe_or_module, log_owned_mismatch=True)
-    return factory is not None
+    if factory is not None:
+      return True
+    failed_prefix, reason = cls._match_failed_prefix(pipe_or_module)
+    if failed_prefix is not None:
+      cls_name = pipe_or_module if isinstance(pipe_or_module,
+                                              str) else pipe_or_module.__class__.__name__
+      warn_key = f"{cls_name}:{failed_prefix}"
+      if warn_key not in cls._warned_failed_prefixes:
+        cls._warned_failed_prefixes.add(warn_key)
+        logger.warning(f"{cls_name} matches adapter prefix '{failed_prefix}', but that adapter "
+                       f"failed to import ({reason}); reporting is_supported=False rather than "
+                       "falling back silently. See BlockAdapterRegister.import_failures().")
+    return False
 
   @classmethod
   def supported_pipelines(cls, **kwargs) -> Tuple[int, List[str]]:
