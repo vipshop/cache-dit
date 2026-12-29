@@ -854,3 +854,130 @@ def test_seacache_dual_stack_v1_and_v2_use_the_same_per_step_ab_pairs():
   v2 = run("v2")
   assert v1 == v2
   assert v2 == [[schedule[step], schedule[step]] for step in range(3)]
+
+
+_SEACACHE_AB16 = tuple((0.95 - i * 0.02, 0.05 + i * 0.02) for i in range(16))
+
+
+def _compile_sea_config(mode="v2", **kwargs):
+  values = dict(
+    mode=mode,
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=0.05,
+    enable_seacache=True,
+    seacache_feature_shape=(2, 3),
+    seacache_ab_schedule=_SEACACHE_AB16,
+  )
+  values.update(kwargs)
+  return DBCacheConfig(**values)
+
+
+def _varying_sea_inputs(count):
+  # Deterministic inputs (`_ToyBlock` has constant weights): even steps perturb strongly enough to
+  # miss (`residual_diff` ~0.045-0.058 at threshold 0.02), odd steps perturb slightly to hit (~0.0017).
+  base = torch.linspace(-1.0, 1.0, 24, dtype=torch.float32).reshape(1, 6, 4)
+  scale = 1.0
+  inputs = []
+  for index in range(count):
+    scale += 0.002 if index % 2 == 1 else 0.06
+    inputs.append({"hidden_states": (base * scale).clone()})
+  return inputs
+
+
+def _wrap_disabled_can_cache(manager, trace):
+  original = manager.can_cache
+
+  @torch.compiler.disable
+  def spy(*args, **kwargs):
+    result = original(*args, **kwargs)
+    trace.append(bool(result))
+    return result
+
+  # Keep `can_cache` opaque to Dynamo just like the production `@torch.compiler.disable` method so
+  # the spy records decisions without changing graph breaks.
+  manager.can_cache = spy
+
+
+@pytest.mark.parametrize("mode", ["v1", "v2"])
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_seacache_mc0_compile_is_bit_exact_with_uncached_compile(mode, backend):
+  """Zero-cache-step SeaCache under `torch.compile` matches uncached `torch.compile` bit for bit.
+
+  `max_cached_steps=0` still lets `set_Fn_buffer` write the SEA anchor (the FFT probe runs), but
+  `can_cache` never calls `seacache_similarity` and never skips block compute, so attaching the cache
+  wrappers must introduce zero numerical drift relative to compiling the same un-cached transformer.
+  """
+  torch._dynamo.reset()
+  plain = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=16)
+  mc0 = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=16)
+  adapter = _adapter(mc0, ForwardPattern.Pattern_3)
+  config = _compile_sea_config(mode=mode, max_cached_steps=0)
+  cache_dit.enable_cache(adapter, cache_config=config)
+  manager = mc0._context_manager
+  manager.seacache_similarity = mock.Mock(wraps=manager.seacache_similarity)
+  spy = manager.seacache_similarity
+  compiled_plain = torch.compile(plain, backend=backend, fullgraph=False)
+  compiled_mc0 = torch.compile(mc0, backend=backend, fullgraph=False)
+  frames_before = torch._dynamo.utils.counters["frames"]["ok"]
+  try:
+    for inputs in _varying_sea_inputs(8):
+      expected = compiled_plain(**inputs)
+      actual = compiled_mc0(**inputs)
+      assert torch.equal(actual, expected), (mode, backend, (expected - actual).abs().max().item())
+    assert spy.call_count == 0
+    anchor_keys = [k for k in _context(mc0).buffers if k.startswith(_ANCHOR_PREFIX)]
+    assert anchor_keys, (mode, backend)
+    assert torch._dynamo.utils.counters["frames"]["ok"] - frames_before >= 1
+    if mode == "v2":
+      stats = _coordinator(mc0).stats()
+      assert stats["compute_blocks"] == stats["dispatch_blocks"], stats
+      assert stats["cached_steps"] == 0, stats
+  finally:
+    cache_dit.disable_cache(adapter)
+    torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("backend", ["eager", "aot_eager"])
+def test_v2_seacache_compile_matches_eager_decisions_and_anchors(backend):
+  """Compiled v2 SeaCache reproduces eager per-pass decisions, outputs and SEA anchors.
+
+  Runs 12 passes with alternating miss/hit perturbations and compares the full decision trace and
+  every `__seacache_anchor_` buffer after each pass, rather than only summary `cached_steps` counts.
+  """
+  torch._dynamo.reset()
+  eager = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=16)
+  compiled = _ToyTransformer(ForwardPattern.Pattern_3, num_blocks=16)
+  eager_adapter = _adapter(eager, ForwardPattern.Pattern_3)
+  compiled_adapter = _adapter(compiled, ForwardPattern.Pattern_3)
+  config = _compile_sea_config(mode="v2", residual_diff_threshold=0.02)
+  cache_dit.enable_cache(eager_adapter, cache_config=config)
+  cache_dit.enable_cache(compiled_adapter, cache_config=config)
+  eager_trace, compiled_trace = [], []
+  _wrap_disabled_can_cache(eager._context_manager, eager_trace)
+  _wrap_disabled_can_cache(compiled._context_manager, compiled_trace)
+  compiled_call = torch.compile(compiled, backend=backend, fullgraph=False)
+  frames_before = torch._dynamo.utils.counters["frames"]["ok"]
+  try:
+    for step, inputs in enumerate(_varying_sea_inputs(12)):
+      expected = eager(**inputs)
+      actual = compiled_call(**inputs)
+      assert torch.equal(actual, expected), (backend, step, (expected - actual).abs().max().item())
+      assert compiled_trace == eager_trace, (backend, step, eager_trace, compiled_trace)
+      eager_context = _context(eager)
+      compiled_context = _context(compiled)
+      eager_keys = sorted(k for k in eager_context.buffers if k.startswith(_ANCHOR_PREFIX))
+      compiled_keys = sorted(k for k in compiled_context.buffers if k.startswith(_ANCHOR_PREFIX))
+      assert eager_keys and eager_keys == compiled_keys, (backend, step, eager_keys, compiled_keys)
+      for key in eager_keys:
+        assert torch.equal(eager_context.buffers[key],
+                           compiled_context.buffers[key]), (backend, step, key)
+    assert torch._dynamo.utils.counters["frames"]["ok"] - frames_before >= 1
+    hits = sum(eager_trace)
+    assert hits >= 2 and len(eager_trace) - hits >= 2, eager_trace
+  finally:
+    cache_dit.disable_cache(eager_adapter)
+    cache_dit.disable_cache(compiled_adapter)
+    torch._dynamo.reset()
