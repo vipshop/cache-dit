@@ -108,7 +108,8 @@ class CachedBlocks_Pattern_3_4_5(CachedBlocks_Pattern_Base):
       )
       return self._process_forward_outputs(hidden_states, new_encoder_hidden_states)
 
-    original_hidden_states = hidden_states
+    # Preserve the pre-Fn value when a block updates hidden_states in place.
+    original_hidden_states = hidden_states.clone()
     # Call first `n` blocks to process the hidden states for
     # more stable diff calculation.
     hidden_states, new_encoder_hidden_states = self.call_Fn_blocks(
@@ -239,7 +240,8 @@ class CachedBlocks_Pattern_3_4_5(CachedBlocks_Pattern_Base):
     *args,
     **kwargs,
   ):
-    original_hidden_states = hidden_states
+    # Preserve the pre-Mn value when a block updates hidden_states in place.
+    original_hidden_states = hidden_states.clone()
     new_encoder_hidden_states = None
     for block in self._Mn_blocks():
       hidden_states = block(

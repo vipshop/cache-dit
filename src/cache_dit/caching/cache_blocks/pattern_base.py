@@ -229,7 +229,8 @@ class CachedBlocks_Pattern_Base(torch.nn.Module):
         encoder_hidden_states,
       )
 
-    original_hidden_states = hidden_states
+    # Preserve the pre-Fn value when a block updates hidden_states in place.
+    original_hidden_states = hidden_states.clone()
     # Call first `n` blocks to process the hidden states for
     # more stable diff calculation.
     hidden_states, encoder_hidden_states = self.call_Fn_blocks(
@@ -425,8 +426,10 @@ class CachedBlocks_Pattern_Base(torch.nn.Module):
     *args,
     **kwargs,
   ):
-    original_hidden_states = hidden_states
-    original_encoder_hidden_states = encoder_hidden_states
+    # Preserve the pre-Mn value when a block updates hidden_states in place.
+    original_hidden_states = hidden_states.clone()
+    original_encoder_hidden_states = (encoder_hidden_states.clone()
+                                      if encoder_hidden_states is not None else None)
 
     for block in self._Mn_blocks():
       hidden_states = block(
