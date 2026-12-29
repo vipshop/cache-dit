@@ -14,7 +14,7 @@ from cache_dit.attention.backends.register import (
   _default_active_backend,
   _dispatch_attention_fn,
 )
-from cache_dit.attention.backends import native, sage
+from cache_dit.attention.backends import native, npu, sage
 from cache_dit.attention.diffusers_bridge import (
   _register_cache_dit_attn_backends_to_diffusers, )
 
@@ -35,6 +35,40 @@ def test_dispatch_attention_fn_uses_cache_dit_native_backend():
   assert out.shape == expected.shape
   assert torch.allclose(out, expected)
   assert _AttnBackendRegistry.get_backend(_AttnBackend.NATIVE) is native._native_attention
+
+
+@pytest.mark.parametrize("via_diffusers", [False, True])
+def test_npu_fia_returns_only_the_attention_output(monkeypatch, via_diffusers):
+  query = torch.randn(2, 5, 3, 4)
+  expected = torch.randn_like(query)
+
+  def _fia(q, k, v, **kwargs):
+    return expected, torch.empty(0)
+
+  monkeypatch.setattr(npu, "npu_fused_infer_attention_score", _fia)
+  backend = _AttnBackend._NPU_FIA
+  if via_diffusers:
+    _register_cache_dit_attn_backends_to_diffusers()
+    fn = _AttentionBackendRegistry._backends[AttentionBackendName(backend.value)]
+    out = fn(query, query, query)
+  else:
+    out = _dispatch_attention_fn(query, query, query, backend=backend)
+  assert out is expected
+
+
+def test_dispatch_npu_fia_rejects_unsupported_lse(monkeypatch):
+  query = torch.randn(2, 5, 3, 4)
+
+  def _fia(q, k, v, **kwargs):
+    raise AssertionError("Unsupported return_lse should be rejected before dispatch")
+
+  monkeypatch.setattr(npu, "npu_fused_infer_attention_score", _fia)
+  with pytest.raises(ValueError, match="return_lse"):
+    _dispatch_attention_fn(query,
+                           query,
+                           query,
+                           backend="_npu_fia",
+                           attention_kwargs={"return_lse": True})
 
 
 def test_diffusers_bridge_registers_cache_dit_native_backend():

@@ -105,8 +105,10 @@ def _npu_fused_infer_attention(
   _cp_config: Optional["_ContextParallelConfig"] = None,
 ) -> torch.Tensor:
   if _cp_config is None:
+    if return_lse:
+      raise ValueError("NPU FIA backend does not support setting `return_lse=True`.")
     attn_mask = _maybe_modify_attn_mask_npu(query, key, attn_mask)
-    out = npu_fused_infer_attention_score(
+    out, _ = npu_fused_infer_attention_score(
       query,
       key,
       value,
