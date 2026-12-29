@@ -105,6 +105,8 @@ class BlockCoordinator:
     self._skip_signatures = {}
     self._skip_decision_index = None
     self._geometry_markers = {}
+    self._cfg_cadence_state = None
+    self._cfg_cadence_after_gap = False
 
     self._validate_cache_config()
 
@@ -321,11 +323,16 @@ class BlockCoordinator:
     """Roll back context state recorded for an unfinished or failed pass, if any.
 
     Idempotent; safe to call when no pass is open. Physical cumulative scheduling counters
-    (`total_*`) are intentionally left untouched.
+    (`total_*`) are intentionally left untouched. When a pass was actually open, its uncommitted
+    inferred CFG cadence tracking state is also reset and the next run treated as post-gap.
     """
+    was_open = self.cursor.active
     token = self._pass_snapshot
     self._pass_snapshot = None
     self.cursor.active = False
+    if was_open:
+      self._cfg_cadence_state = None
+      self._cfg_cadence_after_gap = True
     rollback_token_quietly(token)
 
   def begin(self, inputs: dict) -> None:
@@ -406,6 +413,8 @@ class BlockCoordinator:
       )
       self.cursor.metadata["kv_mode"] = kv_mode
       self.cursor.metadata["geometry_markers"] = geometry_markers
+      if not getattr(self.cache_config, "_separate_cfg_explicit", True):
+        self.cursor.metadata["cfg_cadence_timestep"] = self._timestep_key(inputs.get("timestep"))
       if kv_mode == "cached":
         self.cursor.metadata["kv_cache_ref"] = self._reference(inputs["kv_cache"])
       if self.cursor.record_step or (reasons and not preserve_history):
@@ -785,6 +794,131 @@ class BlockCoordinator:
         f"{previous} -> {signature}; residual histories would be incomparable.{cfg_hint}")
     self._skip_signatures[cursor.cfg_branch] = signature
 
+  @staticmethod
+  def _timestep_key(value):
+    """Build a comparable marker for `timestep` without reading across model assumptions.
+
+    NaN values return None so they never look like a constant stream; infinities are kept as
+    comparable markers. Scalars and small tensors normalize to numeric tuples, though different
+    dtypes/rounding (e.g. float32 tensor vs python float) may compare unequal, which only splits
+    runs conservatively. Exotic tensors (meta/Fake/sparse/fp8) that fail conversion return None
+    so optional cadence observation never introduces a new forward failure.
+
+    :param value: Raw `timestep` entry from the transformer forward arguments.
+    :returns: Tuple of numeric elements for equality comparison, or None to skip tracking.
+    """
+    try:
+      if isinstance(value, bool):
+        return None
+      if isinstance(value, (int, float)):
+        number = float(value)
+        return None if number != number else (number, )
+      if not isinstance(value, torch.Tensor):
+        return None
+      if value.numel() == 0 or value.numel() > 256:
+        return None
+      values = tuple(value.detach().to("cpu").reshape(-1).tolist())
+      for item in values:
+        if isinstance(item, float) and item != item:
+          return None
+      return values
+    except Exception:  # noqa: BLE001 - observation must never break the model's forward
+      return None
+
+  def _update_cfg_cadence(self) -> None:
+    """Check inferred separate-CFG step cadence on completed nominal step-recorded passes.
+
+    Only runs when `enable_separate_cfg` was inferred (None on entry at `enable_cache`), never
+    overrides or warns on an explicit caller setting. Uses `transformer_executed_steps` lockstep
+    so auxiliary/refresh boundaries resync cleanly. Runs and runs adjacent to untracked
+    auxiliary/KV passes are marked untrusted and skipped at close; persistent mismatches are
+    still caught on subsequent clean runs.
+
+    :raises RuntimeError: When a trusted run proves an inferred CFG cadence mismatch.
+    """
+    # Missing marker means a foreign/unmanaged config object: keep the guard off (fail-safe).
+    if getattr(self.cache_config, "_separate_cfg_explicit", True):
+      self._cfg_cadence_state = None
+      self._cfg_cadence_after_gap = False
+      return
+    cursor = self.cursor
+    if not cursor.record_step:
+      self._cfg_cadence_after_gap = True
+      if self._cfg_cadence_state is not None:
+        self._cfg_cadence_state["trusted"] = False
+      return
+    kv_mode = cursor.metadata.get("kv_mode")
+    t_key = cursor.metadata.get("cfg_cadence_timestep")
+    if kv_mode is not None or t_key is None:
+      self._cfg_cadence_after_gap = True
+      self._cfg_cadence_state = None
+      return
+
+    separate_cfg = bool(self.cache_config.enable_separate_cfg)
+    context = self.context_manager.get_context(self.context_name)
+    t_steps = context.transformer_executed_steps
+    was_after_gap = self._cfg_cadence_after_gap
+    state = self._cfg_cadence_state
+    continuous = (state is not None and state["separate_cfg"] == separate_cfg
+                  and t_steps == state["t_steps"] + 1)
+    if not continuous:
+      self._cfg_cadence_state = {
+        "t_key": t_key,
+        "count": 1,
+        "trusted": not was_after_gap,
+        "separate_cfg": separate_cfg,
+        "t_steps": t_steps,
+      }
+      self._cfg_cadence_after_gap = False
+      return
+
+    if t_key == state["t_key"]:
+      state["count"] += 1
+      if state["count"] >= 3:
+        self._cfg_cadence_state["trusted"] = False
+      state["t_steps"] = t_steps
+      self._cfg_cadence_after_gap = False
+      return
+
+    error_kind = None
+    if state["trusted"]:
+      if separate_cfg and state["count"] == 1:
+        error_kind = "single_call"
+      elif not separate_cfg and state["count"] >= 2:
+        error_kind = "paired_calls"
+    if error_kind is None:
+      self._cfg_cadence_state = {
+        "t_key": t_key,
+        "count": 1,
+        "trusted": not was_after_gap,
+        "separate_cfg": separate_cfg,
+        "t_steps": t_steps,
+      }
+      self._cfg_cadence_after_gap = False
+      return
+
+    count = state["count"]
+    prev_label = state["t_key"][0] if len(state["t_key"]) == 1 else state["t_key"][:4]
+    next_label = t_key[0] if len(t_key) == 1 else t_key[:4]
+    self._cfg_cadence_state = None
+    self._cfg_cadence_after_gap = True
+    self.abort_pass()
+    if error_kind == "single_call":
+      raise self._error(
+        "enable_separate_cfg was inferred (not explicitly set in DBCacheConfig), but timestep "
+        f"{prev_label} ran only {count} recorded transformer pass(es) before advancing to "
+        f"timestep {next_label}; separate-CFG branch parity would alternate across denoising "
+        "steps. Set enable_separate_cfg=False in DBCacheConfig (or enable CFG so each denoising "
+        "step runs separate cond/uncond forwards). If this cadence is intentional, pass "
+        "enable_separate_cfg explicitly.")
+    raise self._error(
+      "enable_separate_cfg was inferred (not explicitly set in DBCacheConfig), but timestep "
+      f"{prev_label} ran for {count} recorded transformer passes before advancing to timestep "
+      f"{next_label}, which looks like separate sequential CFG calls; with "
+      "enable_separate_cfg=False logical steps advance on every call and cond/uncond residuals "
+      "mix. Set enable_separate_cfg=True in DBCacheConfig (or has_separate_cfg=True on "
+      "BlockAdapter). If this cadence is intentional, pass enable_separate_cfg explicitly.")
+
   def finish(self) -> None:
     """Close the current pass and reject an incomplete cache state transition."""
     cursor = self.cursor
@@ -793,6 +927,8 @@ class BlockCoordinator:
     if cursor.calls == 0:
       cursor.active = False
       self._pass_snapshot = None
+      self._cfg_cadence_state = None
+      self._cfg_cadence_after_gap = True
       return
     if cursor.decision_calls != 1:
       raise self._error(f"the pass reached the Fn decision {cursor.decision_calls} times; "
@@ -800,6 +936,9 @@ class BlockCoordinator:
     if cursor.cache_hit and cursor.apply_cache_calls != 1:
       raise self._error("a cache hit never injected its reconstructed Mn output; the model's "
                         "control flow bypassed every remaining block.")
+    # Run cadence check before skip-signature bookkeeping so an abort rolls back context state
+    # before this pass mutates _skip_signatures / _skip_decision_index.
+    self._update_cfg_cadence()
     self._validate_skip_signature()
     if not cursor.cache_hit and not cursor.bn_stored:
       self._activate_context()

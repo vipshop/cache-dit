@@ -62,16 +62,11 @@ jobs:
           path: dist/                           
 
       - name: Install dependencies
-        run: |
-          pip install -U pip 
-          pip install pytest
-          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu 
-          pip install packaging wheel ninja cmake setuptools setuptools_scm 
-          if [ -f "dist/*.whl" ]; then
-            pip install dist/*.whl --no-build-isolation
-          else
-            pip install -e . --no-build-isolation
-          fi
+        id: install_deps
+        uses: ./.github/actions/install-cpu-deps
+        with:
+          einops: 'false'
+          accelerate: 'false'
           
       - name: Run Forward Pattern CPU Tests (pytest)
         run: |

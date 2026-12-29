@@ -1,7 +1,10 @@
+import copy
+import re
 from pathlib import Path
 
 import pytest
 import torch
+import yaml
 
 import cache_dit
 from cache_dit import BlockAdapter, ForwardPattern
@@ -209,3 +212,236 @@ def test_loaded_mask_policy_string_expands_short_alias():
         "num_inference_steps": 12,
         "steps_computation_mask": "bogus",
       }})
+
+
+CPU_TEST_WORKFLOW_SPECS = {
+  "cache-stability-tests.yml": ("Cache_Stability_CPU_Tests", {
+    "einops": "true",
+    "accelerate": "true"
+  }, True),
+  "cache-v2-tests.yml": ("Cache_V2_CPU_Tests", {
+    "einops": "false",
+    "accelerate": "true"
+  }, True),
+  "model-cache-cpu-tests.yml": ("Model_Cache_CPU_Tests", {
+    "einops": "false",
+    "accelerate": "false"
+  }, True),
+  "distributed-cpu-tests.yml": ("Distributed_CPU_Tests", {
+    "einops": "true",
+    "accelerate": "false"
+  }, True),
+  "cpu-tests.yml": ("Basic_CPU_Tests", {
+    "einops": "false",
+    "accelerate": "false"
+  }, False),
+}
+
+
+def _stability_job_from_repo() -> dict:
+  job_id, _, _ = CPU_TEST_WORKFLOW_SPECS["cache-stability-tests.yml"]
+  return _job_from_repo("cache-stability-tests.yml", job_id)
+
+
+def _job_from_repo(workflow_name: str, job_id: str) -> dict:
+  """Load a job mapping from a repository workflow file.
+
+  :param workflow_name: File name under `.github/workflows/`.
+  :param job_id: Job key inside `jobs`.
+  :returns: Parsed job mapping.
+  """
+  repo_root = Path(__file__).resolve().parents[2]
+  workflow = yaml.safe_load(
+    (repo_root / ".github/workflows" / workflow_name).read_text(encoding="utf-8"))
+  return workflow["jobs"][job_id]
+
+
+def _assert_cpu_install_wiring(steps: list,
+                               expected_with: dict,
+                               outcome_guarded: bool = True) -> None:
+  """Assert shared install action wiring, ordering and guards on CPU test steps.
+
+  :param steps: Workflow job `steps` list parsed from YAML.
+  :param expected_with: Expected `with` inputs passed to the composite action.
+  :param outcome_guarded: Whether test steps must gate on install and verify outcomes.
+  """
+  install_indices = [i for i, step in enumerate(steps) if step.get("id") == "install_deps"]
+  assert len(install_indices) == 1, f"Expected exactly one install_deps step, got {install_indices}"
+  install_idx = install_indices[0]
+
+  install_step = steps[install_idx]
+  assert install_step.get("name") == "Install dependencies"
+  assert install_step.get("uses") == "./.github/actions/install-cpu-deps"
+  assert "run" not in install_step
+  assert install_step.get("with") == expected_with
+
+  test_indices = [i for i, step in enumerate(steps) if "pytest" in step.get("run", "")]
+  assert test_indices, "Expected at least one pytest test step"
+  for idx in test_indices:
+    condition = steps[idx].get("if", "")
+    assert "always()" not in condition, f"Test step {idx} overrides prior failure with always()"
+    assert install_idx < idx, f"Test step {idx} must run after install_deps"
+
+  if not outcome_guarded:
+    return
+
+  verify_indices = [i for i, step in enumerate(steps) if step.get("id") == "verify"]
+  assert len(verify_indices) == 1, f"Expected exactly one verify step, got {verify_indices}"
+  verify_idx = verify_indices[0]
+  verify_step = steps[verify_idx]
+  assert "run" in verify_step and "uses" not in verify_step
+  assert install_idx < verify_idx, "Verify step must run after install_deps"
+
+  for idx in test_indices:
+    condition = steps[idx].get("if", "")
+    assert "!cancelled()" in condition, f"Test step {idx} must guard on !cancelled()"
+    assert "steps.install_deps.outcome" in condition, f"Test step {idx} ignores install_deps outcome"
+    assert "steps.verify.outcome" in condition, f"Test step {idx} ignores verify outcome"
+    assert verify_idx < idx, f"Test step {idx} must run after verify"
+
+
+def test_cache_stability_workflow_shards_partition_all_files():
+  """The three cache-stability matrix shards partition the 54 header files exactly once."""
+  repo_root = Path(__file__).resolve().parents[2]
+  workflow_path = repo_root / ".github/workflows/cache-stability-tests.yml"
+  job = _stability_job_from_repo()
+  assert job[
+    "name"] == "Cache_Stability_CPU_Tests (${{ matrix.python-version }}, shard ${{ matrix.shard }})"
+
+  include = job["strategy"]["matrix"]["include"]
+  assert [item["shard"] for item in include] == [1, 2, 3]
+  assert all(item["python-version"] == "3.12" for item in include)
+
+  all_files = []
+  for item in include:
+    shard_files = item["files"].split()
+    assert shard_files == sorted(shard_files)
+    all_files.extend(shard_files)
+
+  assert len(all_files) == 54, f"Expected 54 files across 3 shards, got {len(all_files)}"
+  assert len(set(all_files)) == len(all_files), "Duplicate test file across stability shards"
+  for rel_path in all_files:
+    assert rel_path.startswith("api/") and rel_path.endswith(".py"), rel_path
+    assert (repo_root / "tests" / rel_path).is_file(), f"Missing test file: {rel_path}"
+
+  lines = workflow_path.read_text(encoding="utf-8").splitlines()
+  start = next(i for i, line in enumerate(lines) if line.startswith("# CPU-only coverage"))
+  end = next(i for i, line in enumerate(lines) if "keep the list above" in line)
+  header = "\n".join(line.lstrip("# ") for line in lines[start:end])
+  header_stems = set(re.findall(r"test_[a-z0-9_]+", header))
+  assert len(header_stems) == 54
+  assert header_stems == {Path(rel_path).stem for rel_path in all_files}
+
+
+@pytest.mark.parametrize("spec_item",
+                         list(CPU_TEST_WORKFLOW_SPECS.items()),
+                         ids=lambda item: item[0])
+def test_cpu_test_workflows_share_install_cpu_deps(spec_item):
+  """All five CPU test workflows reuse install-cpu-deps with lane-specific switches.
+
+  :param spec_item:`(workflow_name, (job_id, expected_with, outcome_guarded))` tuple.
+  """
+  workflow_name, (job_id, expected_with, outcome_guarded) = spec_item
+  steps = _job_from_repo(workflow_name, job_id)["steps"]
+  _assert_cpu_install_wiring(steps, expected_with, outcome_guarded)
+
+
+def test_cpu_test_workflow_install_wiring_checker_rejects_broken_steps():
+  """Negative control: each silent-green miswiring is rejected by the wiring checker."""
+  _, expected_with, outcome_guarded = CPU_TEST_WORKFLOW_SPECS["cache-stability-tests.yml"]
+  steps = _stability_job_from_repo()["steps"]
+
+  drop_id = copy.deepcopy(steps)
+  next(s for s in drop_id if s.get("id") == "install_deps").pop("id")
+
+  run_instead_of_uses = copy.deepcopy(steps)
+  broken_install = next(s for s in run_instead_of_uses if s.get("id") == "install_deps")
+  broken_install.pop("uses")
+  broken_install["run"] = "echo install"
+
+  drop_install_guard = copy.deepcopy(steps)
+  next(s for s in drop_install_guard if "pytest" in s.get("run", ""))["if"] = "${{ !cancelled() }}"
+
+  verify_after_tests = copy.deepcopy(steps)
+  verify_step = next(s for s in verify_after_tests if s.get("id") == "verify")
+  verify_after_tests.remove(verify_step)
+  verify_after_tests.append(verify_step)
+
+  wrong_inputs = copy.deepcopy(steps)
+  next(s for s in wrong_inputs if s.get("id") == "install_deps")["with"]["accelerate"] = "false"
+
+  for broken in (drop_id, run_instead_of_uses, drop_install_guard, verify_after_tests,
+                 wrong_inputs):
+    with pytest.raises(AssertionError):
+      _assert_cpu_install_wiring(broken, expected_with, outcome_guarded)
+
+
+def test_install_cpu_deps_composite_action_contract():
+  """Composite action reuses site-packages safely and never masks install failures."""
+  repo_root = Path(__file__).resolve().parents[2]
+  action_path = repo_root / ".github/actions/install-cpu-deps/action.yml"
+  action = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+
+  assert action["runs"]["using"] == "composite"
+  assert action["inputs"]["einops"]["default"] == "false"
+  assert action["inputs"]["accelerate"]["default"] == "false"
+
+  inner = action["runs"]["steps"]
+  for step in inner:
+    if "run" in step:
+      assert step.get("shell") == "bash", f"run step missing shell: {step.get('name')}"
+      assert "${{" not in step[
+        "run"], f"Expression must be passed via env, not run: {step.get('name')}"
+
+  meta_idx = next(i for i, s in enumerate(inner) if s.get("id") == "meta")
+  restore_idx = next(i for i, s in enumerate(inner)
+                     if str(s.get("uses", "")).startswith("actions/cache/restore@"))
+  verify_restored_idx = next(i for i, s in enumerate(inner) if s.get("id") == "verify_restored")
+  exact_idx = next(i for i, s in enumerate(inner) if "--force-reinstall" in s.get("run", ""))
+  full_idx = next(i for i, s in enumerate(inner) if s.get("id") == "full_install")
+  save_idx = next(i for i, s in enumerate(inner)
+                  if str(s.get("uses", "")).startswith("actions/cache/save@"))
+  einops_idx = next(i for i, s in enumerate(inner) if "inputs.einops == 'true'" in s.get("if", ""))
+  accel_idx = next(i for i, s in enumerate(inner)
+                   if "inputs.accelerate == 'true'" in s.get("if", ""))
+
+  assert meta_idx < restore_idx < verify_restored_idx < exact_idx < full_idx < save_idx
+  assert einops_idx > save_idx and accel_idx > save_idx
+
+  restore = inner[restore_idx]
+  assert restore.get("continue-on-error") is True
+  assert restore["with"]["path"] == "${{ steps.meta.outputs.site-packages }}"
+  assert restore["with"]["key"] and restore["with"]["restore-keys"].strip()
+
+  verify_restored = inner[verify_restored_idx]
+  assert verify_restored.get("continue-on-error") is True
+  assert "torch.version.cuda is None" in verify_restored["run"]
+  assert "cache_dit" in verify_restored["run"]
+
+  exact = inner[exact_idx]
+  assert not exact.get("continue-on-error", False)
+  assert "steps.restore_site_packages.outcome == 'success'" in exact["if"]
+  assert "steps.restore_site_packages.outputs.cache-hit == 'true'" in exact["if"]
+  assert "steps.verify_restored.outcome == 'success'" in exact["if"]
+  assert 'pytest>=9.1' in exact["run"] and "--no-deps -e ." in exact["run"]
+
+  full = inner[full_idx]
+  assert not full.get("continue-on-error", False)
+  assert "steps.restore_site_packages.outcome != 'success'" in full["if"]
+  assert "steps.restore_site_packages.outputs.cache-hit != 'true'" in full["if"]
+  assert "steps.verify_restored.outcome != 'success'" in full["if"]
+  assert "-U torch torchvision --index-url https://download.pytorch.org/whl/cpu" in full["run"]
+  assert '-U "pytest>=9.1"' in full["run"] and "pip install -e . --no-build-isolation" in full["run"]
+
+  save = inner[save_idx]
+  assert "success()" in save["if"] and "github.event_name != 'pull_request'" in save["if"]
+  assert "steps.full_install.outcome == 'success'" in save["if"]
+  assert save["with"]["path"] == restore["with"]["path"]
+  assert save["with"]["key"] == restore["with"]["key"]
+
+  assert "einops>=0.8.1" in inner[einops_idx]["run"]
+  assert "accelerate>=1.0" in inner[accel_idx]["run"]
+  for base_run in (exact["run"], full["run"]):
+    assert "einops" not in base_run and "accelerate" not in base_run
+  for non_optional in (exact, inner[einops_idx], inner[accel_idx]):
+    assert not non_optional.get("continue-on-error", False)

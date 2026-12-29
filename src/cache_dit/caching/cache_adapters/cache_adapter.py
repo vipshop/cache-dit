@@ -576,6 +576,14 @@ class CachedAdapter:
     cache_config: BasicCacheConfig = context_kwargs["cache_config"]  # ref
     assert cache_config is not None, "cache_config can not be None."
     cache_config.mode = normalize_cache_mode(cache_config.mode) or "v1"
+    # Non-field provenance markers: preserved by deepcopy, ignored by as_dict/strify/update/reset.
+    # Re-checking a reused config keeps inference provenance when the value is unchanged from our
+    # last inference, and treats an explicit value change (or reset to None) by the caller as explicit.
+    value = cache_config.enable_separate_cfg
+    prev_inferred = getattr(cache_config, "_separate_cfg_inferred", None)
+    if not hasattr(cache_config,
+                   "_separate_cfg_explicit") or value is None or value != prev_inferred:
+      cache_config._separate_cfg_explicit = value is not None
     if cache_config.enable_separate_cfg is None:
       # Check cfg for some specific case if users don't set it as True
       if BlockAdapterRegister.has_separate_cfg(block_adapter):
@@ -591,6 +599,8 @@ class CachedAdapter:
       logger.info(f"Use custom 'enable_separate_cfg' from cache context "
                   f"kwargs: {cache_config.enable_separate_cfg}. "
                   f"Pipeline: {block_adapter.pipe.__class__.__name__}.")
+    if not cache_config._separate_cfg_explicit:
+      cache_config._separate_cfg_inferred = cache_config.enable_separate_cfg
 
     cache_type = context_kwargs.pop("cache_type", None)
     if cache_type is not None:
@@ -963,6 +973,26 @@ class CachedAdapter:
                        f"max_cached_steps={cache_config.max_cached_steps}). The threshold may be "
                        "too strict, or steps_computation_mask may mark every step as compute.")
 
+  @staticmethod
+  def _is_explicit_separate_cfg_fragment(fragment: BasicCacheConfig) -> bool:
+    """Return whether a fragment explicitly sets ``enable_separate_cfg``.
+
+    Fresh fragments (or fragments that set the field directly) count as explicit when the field
+    is non-None. A config object already resolved by ``check_context_kwargs`` carries an inferred
+    leftover value in ``enable_separate_cfg``; it only counts as explicit here if the caller changed
+    that value after inference.
+
+    :param fragment: Incoming ``cache_config`` fragment from refresh or ParamsModifier.
+    :returns: True when the fragment explicitly requests an ``enable_separate_cfg`` value.
+    """
+    value = fragment.enable_separate_cfg
+    if value is None:
+      return False
+    if not getattr(fragment, "_separate_cfg_explicit", True):
+      inferred = getattr(fragment, "_separate_cfg_inferred", None)
+      return inferred is not None and value != inferred
+    return True
+
   @classmethod
   def _modify_context_params(
     cls,
@@ -986,7 +1016,10 @@ class CachedAdapter:
                              "through refresh_context or ParamsModifier. Call disable_cache and "
                              "enable_cache again to reinstall the block wrappers.")
         if current_config is None:
-          modified_context_kwargs["cache_config"] = new_cache_config
+          merged_config = copy.deepcopy(new_cache_config)
+          if cls._is_explicit_separate_cfg_fragment(new_cache_config):
+            merged_config._separate_cfg_explicit = True
+          modified_context_kwargs["cache_config"] = merged_config
         else:
           assert isinstance(current_config,
                             BasicCacheConfig), (f"cache_config must be BasicCacheConfig, but got "
@@ -995,6 +1028,13 @@ class CachedAdapter:
             comm_group=new_cache_config.comm_group,
             **new_cache_config.as_dict(),
           )
+          # Explicit fragment values mark the merged config explicit; an inferred leftover value
+          # merged into the target overwrites enable_separate_cfg and stays inference-derived.
+          if cls._is_explicit_separate_cfg_fragment(new_cache_config):
+            current_config._separate_cfg_explicit = True
+          elif new_cache_config.enable_separate_cfg is not None:
+            current_config._separate_cfg_explicit = False
+            current_config._separate_cfg_inferred = current_config.enable_separate_cfg
     # Modify calibrator_config (a `ParamsModifier` may carry `calibrator_config` alone)
     new_calibrator_config = new_context_kwargs.get("calibrator_config", None)
     if new_calibrator_config is not None:

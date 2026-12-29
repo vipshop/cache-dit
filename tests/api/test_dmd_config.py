@@ -1,7 +1,9 @@
-import pytest
-import yaml
-import tempfile
 import os
+import tempfile
+
+import pytest
+import torch
+import yaml
 
 from cache_dit.caching.load_configs import load_configs, load_cache_config
 from cache_dit.caching.cache_contexts import (
@@ -9,6 +11,7 @@ from cache_dit.caching.cache_contexts import (
   TaylorSeerCalibratorConfig,
   DBCacheConfig,
 )
+from cache_dit.caching.cache_contexts.calibrators.dmd import DMDState
 
 
 class TestDMDConfigLoading:
@@ -154,3 +157,32 @@ class TestDMDConfigLoading:
     assert kwargs["rank"] == 0
     assert kwargs["ridge"] == 1e-8
     assert kwargs["svd_precision"] == "medium"
+
+
+def _dmd_trajectory(t: int) -> torch.Tensor:
+  """Build a rank-3 decaying linear-dynamics snapshot at the given step.
+
+  :param t: Integer step index along the decay trajectory.
+  :returns: Snapshot tensor shaped `(1, 4, 8)`.
+  """
+  gen = torch.Generator().manual_seed(0)
+  basis = torch.linalg.qr(torch.randn(32, 32, dtype=torch.float64, generator=gen))[0][:, :3]
+  coeffs = torch.tensor([0.95 ** t, 0.9 ** t, 0.8 ** t], dtype=torch.float64)
+  return (basis @ coeffs).float().reshape(1, 4, 8)
+
+
+@pytest.mark.parametrize("svd_precision", ["low", "medium", "high"])
+def test_dmd_state_forecasts_linear_dynamics_not_last_frame(svd_precision):
+  """DMD extrapolates rank-3 linear dynamics rather than reusing the last snapshot.
+
+  :param svd_precision: SVD precision level forwarded to ``DMDState``.
+  """
+  state = DMDState(history=6, svd_precision=svd_precision)
+  for t in range(6):
+    state.mark_step_begin()
+    state.update(_dmd_trajectory(t))
+  state.mark_step_begin()
+  pred = state.approximate()
+  assert torch.isfinite(pred).all()
+  assert not torch.equal(pred, _dmd_trajectory(5))
+  assert torch.allclose(pred, _dmd_trajectory(6), rtol=1e-4, atol=1e-5)
