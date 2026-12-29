@@ -28,6 +28,8 @@ output = pipe(...)
 cache_dit.disable_cache(pipe)
 ```
 
+- `cache_type` keyword argument: accepts `cache_dit.CacheType` (`DBCache` or `NONE`) or a case-insensitive string alias (`"DBCache"`, `"none"`, `"NO_CACHE"`, etc.) to select the cache family without constructing a `DBCacheConfig`. Passing `cache_type="NONE"` skips enabling cache on this call without blocking other optimization configs (`parallelism_config`, `attention_backend`, `quantize_config`); it does not disable an already-cached target (use `disable_cache` for that) and does not normalize a `BlockAdapter` by itself. Unknown values, or combining `cache_type="NONE"` with `mode`, a `DBCache` `cache_config`, `calibrator_config`, `params_modifiers`, `auto=True`, deprecated cache or TaylorSeer kwargs, or `residual_motion_scheduler` raise `ValueError`. Passing `cache_type="DBCache"` enables DBCache (creating a default `DBCacheConfig` if needed). `DBCacheConfig(cache_type=CacheType.NONE)` itself still raises `ValueError` (`Unsupported cache_type`).
+
 ## Per-Block Cache Dispatch (mode: v2)
 
 For design details, runtime architecture, pass lifecycles and the full coverage matrix, see [Per-block Cache V2](./CACHE_API_V2.md).
@@ -72,7 +74,9 @@ probing cannot infer safely. All 18 legacy functor families now have registered 
 surfaces: 17 are auto-attached to their adapters by exact target and Qwen-Image 2.1 selects its
 opt-in `qwen_image21.cp` surface from requested parallel axes or an existing normalization record.
 `tools/v2_adapter_audit.py` reports the registered recipes and every surface with a forced
-full-compute input, KV mode or auxiliary policy.
+full-compute input, KV mode or auxiliary policy (`build_report()` returns the same report dict).
+Registry prefix-order invariants, clean import health, and the exact set of surfaces with forced
+policies are pinned by CI tests in `tests/api/test_block_adapter_register_owned.py`.
 
 Functional coverage does not imply a cache hit on every pass. A loop update outside a block call
 must not be applied a different number of times after blocks are skipped. V2 therefore computes

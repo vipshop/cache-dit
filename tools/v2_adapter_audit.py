@@ -135,11 +135,35 @@ def _registered_v2_surfaces() -> List[Dict[str, Any]]:
   return rows
 
 
-def main() -> int:
-  parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--json", default=None, help="Write the full report to this path.")
-  args = parser.parse_args()
+def _forcing_labels(item: Dict[str, Any]) -> List[str]:
+  """List the force-compute fields set on one surface row.
 
+  :param item: One entry of `v2_surfaces` produced by `_registered_v2_surfaces()`.
+  :returns: Human-readable labels for every non-empty force-compute policy field.
+  """
+  force = []
+  if item["force_compute_all"]:
+    force.append("force_compute_all")
+  if item["force_compute_inputs"]:
+    force.append(f"force_compute_inputs={item['force_compute_inputs']}")
+  if item["auxiliary_inputs"]:
+    force.append(f"auxiliary_inputs={item['auxiliary_inputs']}")
+  if item["geometry_inputs"]:
+    force.append(f"geometry_inputs={item['geometry_inputs']}")
+  if item["auxiliary_geometry_inputs"]:
+    force.append(f"auxiliary_geometry_inputs={item['auxiliary_geometry_inputs']}")
+  if item["force_compute_kv_modes"]:
+    force.append(f"force_compute_kv_modes={item['force_compute_kv_modes']}")
+  if item["auxiliary_kv_modes"]:
+    force.append(f"auxiliary_kv_modes={item['auxiliary_kv_modes']}")
+  return force
+
+
+def build_report() -> Dict[str, Any]:
+  """Build the adapter/surface audit report as a plain JSON-serializable dict.
+
+  :returns: Report dict with keys `explicit`, `default_only`, `v2_surfaces`, `forcing_surfaces`.
+  """
   rows: List[Dict[str, Any]] = []
   for prefix, factory in sorted(BlockAdapterRegister._adapters.items()):
     declared = _declared_fields(factory)
@@ -161,8 +185,28 @@ def main() -> int:
 
   explicit = [row for row in rows if row["declared"] or row["has_v2_normalization"]]
   implicit = [row for row in rows if not (row["declared"] or row["has_v2_normalization"])]
+  surfaces = _registered_v2_surfaces()
+  forcing = [item["surface_id"] for item in surfaces if _forcing_labels(item)]
+  return {
+    "explicit": explicit,
+    "default_only": implicit,
+    "v2_surfaces": surfaces,
+    "forcing_surfaces": forcing,
+  }
 
-  print(f"registered prefixes: {len(rows)}")
+
+def main() -> int:
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument("--json", default=None, help="Write the full report to this path.")
+  args = parser.parse_args()
+
+  report = build_report()
+  explicit = report["explicit"]
+  implicit = report["default_only"]
+  surfaces = report["v2_surfaces"]
+  forcing = report["forcing_surfaces"]
+
+  print(f"registered prefixes: {len(explicit) + len(implicit)}")
   print(f"explicit v2 contract: {len(explicit)}")
   for row in explicit:
     fields = ", ".join(f"{name}={value}" for name, value in sorted(row["declared"].items()))
@@ -172,27 +216,9 @@ def main() -> int:
   print(f"\ndefault contract only: {len(implicit)}")
   print("  " + ", ".join(row["prefix"] for row in implicit))
 
-  surfaces = _registered_v2_surfaces()
   print(f"\nv2 normalization surfaces auto-attached by model target: {len(surfaces)}")
-  forcing = []
   for item in surfaces:
-    force = []
-    if item["force_compute_all"]:
-      force.append("force_compute_all")
-    if item["force_compute_inputs"]:
-      force.append(f"force_compute_inputs={item['force_compute_inputs']}")
-    if item["auxiliary_inputs"]:
-      force.append(f"auxiliary_inputs={item['auxiliary_inputs']}")
-    if item["geometry_inputs"]:
-      force.append(f"geometry_inputs={item['geometry_inputs']}")
-    if item["auxiliary_geometry_inputs"]:
-      force.append(f"auxiliary_geometry_inputs={item['auxiliary_geometry_inputs']}")
-    if item["force_compute_kv_modes"]:
-      force.append(f"force_compute_kv_modes={item['force_compute_kv_modes']}")
-    if item["auxiliary_kv_modes"]:
-      force.append(f"auxiliary_kv_modes={item['auxiliary_kv_modes']}")
-    if force:
-      forcing.append(item["surface_id"])
+    force = _forcing_labels(item)
     print(f"  {item['surface_id']:<22} {item['pass']:<18} target={item['target'][2]} "
           f"hidden={item['hidden_name']} encoder={item['encoder_name']} "
           f"axes={','.join(item['allowed_parallel_axes']) or '-'} "
@@ -203,15 +229,7 @@ def main() -> int:
     output_path = Path(args.json)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w") as handle:
-      json.dump(
-        {
-          "explicit": explicit,
-          "default_only": implicit,
-          "v2_surfaces": surfaces,
-          "forcing_surfaces": forcing,
-        },
-        handle,
-        indent=2)
+      json.dump(report, handle, indent=2)
     print(f"\nwrote {output_path}")
   return 0
 

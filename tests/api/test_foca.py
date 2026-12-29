@@ -1,7 +1,15 @@
+import logging
+from contextlib import contextmanager
+
 import pytest
 import torch
 
-from cache_dit.caching.cache_contexts.calibrators import FoCaCalibrator
+import cache_dit
+from cache_dit import BlockAdapter, DBCacheConfig, ForwardPattern
+import cache_dit.caching.cache_contexts.calibrators.foca as foca_module
+from cache_dit.caching.cache_contexts.calibrators import FoCaCalibrator, FoCaCalibratorConfig
+from cache_dit.caching.cache_contexts.calibrators.foca import FoCaState
+from utils import RandPipeline
 
 
 def test_foca_state_bdf2_linear():
@@ -152,3 +160,143 @@ def test_foca_calibrator_lazy_warmup1_exact_linear():
   assert foca.approximate().item() == pytest.approx(5.0, abs=1e-5)
   foca.mark_step_begin()
   assert foca.approximate().item() == pytest.approx(6.0, abs=1e-5)
+
+
+@contextmanager
+def _capture_foca_logs(level=logging.WARNING):
+  """Capture records from the FoCa module logger regardless of its propagate setting."""
+  records = []
+
+  class _Collector(logging.Handler):
+
+    def emit(self, record):
+      records.append(record)
+
+  handler = _Collector(level=level)
+  old_level = foca_module.logger.level
+  foca_module.logger.addHandler(handler)
+  foca_module.logger.setLevel(level)
+  try:
+    yield records
+  finally:
+    foca_module.logger.removeHandler(handler)
+    foca_module.logger.setLevel(old_level)
+
+
+def _foca_same_step_warnings(records):
+  return [r.getMessage() for r in records if "same logical step" in r.getMessage()]
+
+
+def _damped_foca_state():
+  """Build a FoCa state at a damped step (`elapsed > 3`) where repeat forecasts differ."""
+  state = FoCaState()
+  state.mark_step_begin()
+  state.update(torch.tensor([0.0]))
+  state.mark_step_begin()
+  state.update(torch.tensor([1.0]))
+  for _ in range(5):
+    state.mark_step_begin()
+  return state
+
+
+def test_foca_same_step_approximate_warns_and_keeps_recursive_window():
+  """Repeat `approximate()` on one logical step warns while advancing the window as designed."""
+  state = _damped_foca_state()
+  with _capture_foca_logs() as records:
+    first = state.approximate()
+  assert _foca_same_step_warnings(records) == []
+
+  with _capture_foca_logs() as records:
+    second = state.approximate()
+  warnings = _foca_same_step_warnings(records)
+  assert len(warnings) == 1, warnings
+  assert "mark_step_begin" in warnings[0]
+  assert first.item() == pytest.approx(2.8, abs=1e-5)
+  assert second.item() == pytest.approx(2.224, abs=1e-5)
+
+  state.mark_step_begin()
+  with _capture_foca_logs() as records:
+    third = state.approximate()
+  assert _foca_same_step_warnings(records) == []
+  assert third.item() == pytest.approx(1.318, abs=1e-5)
+  assert state._last_approx_step == state.current_step
+
+  state.reset()
+  assert state._last_approx_step is None
+
+
+def test_foca_cold_start_fallback_and_calibrator_reset_track_sentinel():
+  """Early-return fallback also records the step sentinel and `reset_cache()` clears it."""
+  state = FoCaState()
+  state.mark_step_begin()
+  state.update(torch.tensor([3.0]))
+  state.mark_step_begin()
+  with _capture_foca_logs() as records:
+    first = state.approximate()
+    second = state.approximate()
+  assert torch.equal(first, second)
+  assert len(_foca_same_step_warnings(records)) == 1
+
+  foca = FoCaCalibrator()
+  foca.mark_step_begin()
+  foca.update(torch.tensor([0.0]))
+  foca.mark_step_begin()
+  foca.update(torch.tensor([1.0]))
+  foca.mark_step_begin()
+  with _capture_foca_logs() as records:
+    foca.approximate()
+  assert _foca_same_step_warnings(records) == []
+
+  foca.reset_cache()
+  foca.mark_step_begin()
+  foca.update(torch.tensor([5.0]))
+  foca.mark_step_begin()
+  with _capture_foca_logs() as records:
+    foca.approximate()
+  assert _foca_same_step_warnings(records) == []
+
+
+def test_foca_main_path_once_per_step_emits_no_same_step_warning(monkeypatch):
+  """Real DBCache + FoCa cache hits call `approximate` once per step without warnings."""
+  calls = []
+  orig_approximate = FoCaCalibrator.approximate
+
+  def _counting_approximate(self, *args, **kwargs):
+    calls.append(1)
+    return orig_approximate(self, *args, **kwargs)
+
+  monkeypatch.setattr(FoCaCalibrator, "approximate", _counting_approximate)
+  pipe_cls = type("FoCaMainPathPipeline", (RandPipeline, ), {})
+  pipe = pipe_cls(pattern=ForwardPattern.Pattern_0)
+  transformer = pipe.transformer
+  adapter = cache_dit.enable_cache(
+    BlockAdapter(
+      pipe=pipe,
+      transformer=transformer,
+      blocks=transformer.transformer_blocks,
+      forward_pattern=ForwardPattern.Pattern_0,
+    ),
+    cache_config=DBCacheConfig(
+      Fn_compute_blocks=1,
+      Bn_compute_blocks=0,
+      max_warmup_steps=0,
+      # `rdt=1e9` forces post-warmup cache hits on every step so the real `apply_cache` ->
+      # `get_Bn_buffer` -> `approximate()` path runs regardless of torch/diffusers RNG drift.
+      residual_diff_threshold=1e9,
+      num_inference_steps=6,
+    ),
+    calibrator_config=FoCaCalibratorConfig(),
+  )
+  try:
+    with _capture_foca_logs() as records, torch.no_grad():
+      pipe(
+        hidden_states=torch.ones(1, 4, 8),
+        encoder_hidden_states=torch.ones(1, 4, 8),
+        num_inference_steps=6,
+      )
+    stats = cache_dit.summary(pipe, logging=False)
+    assert len(calls) > 0, "expected FoCaCalibrator.approximate to run on forced cache hits"
+    assert any(len(s.cached_steps) > 0 for s in stats), stats
+    assert _foca_same_step_warnings(records) == [], _foca_same_step_warnings(records)
+  finally:
+    cache_dit.disable_cache(adapter)

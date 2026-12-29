@@ -10,6 +10,8 @@ from cache_dit.logger import init_logger
 logger = init_logger(__name__)
 
 
+# Legacy generic placeholder kept for backward compatibility; new failures use
+# `_make_import_error_adapter` to carry the specific failure reason.
 def import_error_adapter(
   *args,
   **kwargs,
@@ -18,16 +20,47 @@ def import_error_adapter(
                     "Please install diffusers from source.")
 
 
+def _make_import_error_adapter(module_name: str, func_name: str,
+                               reason: str) -> Callable[..., BlockAdapter]:
+  """Build a placeholder factory that raises the specific import failure on call.
+
+  :param module_name: Fully qualified module the factory belongs to.
+  :param func_name: Public factory function name to preserve on the placeholder.
+  :param reason: Original failure description (`ErrorType: message`).
+  :returns: Callable placeholder raising `ImportError` with the recorded reason.
+  """
+
+  def _failing_adapter(*args, **kwargs) -> BlockAdapter:
+    raise ImportError(f"BlockAdapter '{func_name}' from {module_name} failed to import and is "
+                      f"unavailable: {reason}")
+
+  _failing_adapter.__name__ = func_name
+  _failing_adapter._cache_dit_import_error = True
+  return _failing_adapter
+
+
 def _safe_import(module_name: str, func_name: str) -> Callable[..., BlockAdapter]:
+  package = __package__ if __package__ is not None else ""
+  full_module = module_name if module_name.startswith("cache_dit.") else f"{package}{module_name}"
+  recorded = BlockAdapterRegister._import_failures.get(full_module)
+  if recorded is not None:
+    return _make_import_error_adapter(full_module, func_name, recorded)
+
+  # e.g., module_name = ".model_adapters.flux", func_name = "flux3_adapter"
   try:
-    # e.g., module_name = ".model_adapters.flux", func_name = "flux3_adapter"
-    package = __package__ if __package__ is not None else ""
     module = importlib.import_module(module_name, package=package)
-    target_func = getattr(module, func_name)
-    return target_func
-  except (ImportError, AttributeError) as e:
-    logger.debug(f"Failed to import {func_name} from {module_name}: {e}")
-    return import_error_adapter
+  except ImportError as e:
+    BlockAdapterRegister._record_import_failure(full_module, e, ())
+    reason = f"{type(e).__name__}: {e}"
+    logger.warning(f"Failed to import model adapter module {full_module}: {reason}")
+    return _make_import_error_adapter(full_module, func_name, reason)
+
+  try:
+    return getattr(module, func_name)
+  except AttributeError as e:
+    reason = f"{type(e).__name__}: {e}"
+    logger.warning(f"Model adapter factory {func_name} missing in {full_module}: {reason}")
+    return _make_import_error_adapter(full_module, func_name, reason)
 
 
 # NOTE: Each adapter lives in its model-series module under `.model_adapters/`. Importing any of

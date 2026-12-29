@@ -10,6 +10,7 @@ import functools
 import importlib.util
 import inspect
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -31,8 +32,10 @@ from cache_dit import (
   ParamsModifier,
   ResidualMotionCalibratorConfig,
 )
+from cache_dit.caching.cache_adapters import cache_adapter as cache_adapter_module
 from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
 from cache_dit.caching.cache_blocks.pattern_utils import apply_stats
+from cache_dit.summary import _summary, logger as summary_logger
 from cache_dit.caching.cache_contexts.calibrators import (
   BRACECalibratorConfig,
   BeziCastCalibratorConfig,
@@ -3193,3 +3196,343 @@ def test_gpu_ci_post_result_without_valid_check_run_keeps_comment_only(
   ]
   assert len(comment_posts) == 1
   assert "authoritative GPU CI result" in comment_posts[0]["fields"]["body"]
+
+
+@contextmanager
+def _capture_logger_records(logger_obj, level=logging.WARNING):
+  """Capture records emitted to a specific logger even when propagate is False."""
+  records = []
+
+  class _Collector(logging.Handler):
+
+    def emit(self, record):
+      records.append(record)
+
+  handler = _Collector(level=level)
+  old_level = logger_obj.level
+  logger_obj.addHandler(handler)
+  logger_obj.setLevel(level)
+  try:
+    yield records
+  finally:
+    logger_obj.removeHandler(handler)
+    logger_obj.setLevel(old_level)
+
+
+def test_repeated_enable_cache_warns_and_keeps_existing_manager():
+  """Repeated `enable_cache` keeps the original context manager and warns with remedies."""
+  pipe = _small_pipe(_pipeline_cls())
+  manager_before = None
+  cache_dit.enable_cache(_adapter(pipe), cache_config=_config())
+  try:
+    manager_before = pipe._context_manager
+    with _capture_logger_records(cache_adapter_module.logger) as records:
+      cache_dit.enable_cache(
+        _adapter(pipe),
+        cache_config=_config(residual_diff_threshold=0.42),
+      )
+    no_op_warnings = [
+      r.getMessage() for r in records
+      if "enable_cache is a no-op on an already-cached target" in r.getMessage()
+    ]
+    assert len(no_op_warnings) == 1, [r.getMessage() for r in records]
+    assert "refresh_context" in no_op_warnings[0]
+    assert "disable_cache" in no_op_warnings[0]
+    assert pipe._context_manager is manager_before
+  finally:
+    cache_dit.disable_cache(pipe)
+
+
+@pytest.mark.parametrize("cache_type_kwarg", [cache_dit.CacheType.NONE, "none", "NO_CACHE"])
+def test_enable_cache_cache_type_none_kwarg_skips_cache(cache_type_kwarg):
+  """`cache_type=NONE` via kwarg must skip cache wiring instead of enabling default DBCache."""
+  pipe = _small_pipe(_pipeline_cls())
+  adapter = _adapter(pipe)
+  try:
+    cache_dit.enable_cache(adapter, cache_type=cache_type_kwarg)
+    assert not BlockAdapter.is_cached(pipe.transformer)
+    assert not getattr(pipe, "_is_cached", False)
+    assert not hasattr(pipe, "_context_manager")
+  finally:
+    cache_dit.disable_cache(pipe)
+
+
+def test_enable_cache_cache_type_none_kwarg_preserves_other_configs(monkeypatch):
+  """`cache_type=NONE` skips cache wiring while still applying `parallelism_config`."""
+  from cache_dit import ParallelismConfig
+  from cache_dit.caching import cache_interface as ci_module
+
+  called = []
+
+  def _fake_enable_parallelism(transformers, *args, **kwargs):
+    called.append(list(transformers))
+    return transformers
+
+  monkeypatch.setattr(ParallelismConfig, "_get_world_size", lambda self: 2)
+  monkeypatch.setattr(ci_module, "_enable_parallelism", _fake_enable_parallelism)
+  monkeypatch.setattr(ci_module, "check_min_bn_blocks", lambda *args, **kwargs: None)
+  monkeypatch.setattr(ci_module, "check_controlnet", lambda pipe: False)
+  monkeypatch.setattr(ci_module, "validate_tp_compatibility", lambda *args, **kwargs: None)
+  parallel_cfg = ParallelismConfig(ulysses_size=2)
+
+  pipe = _small_pipe(_pipeline_cls())
+  try:
+    with mock.patch.object(ci_module, "CachedAdapter") as cached_cls:
+      out = ci_module._enable_cache_impl(pipe,
+                                         cache_type=cache_dit.CacheType.NONE,
+                                         parallelism_config=parallel_cfg)
+    assert out is pipe
+    assert cached_cls.apply.call_count == 0
+    assert len(called) == 1 and len(called[0]) >= 1
+    assert not BlockAdapter.is_cached(pipe.transformer)
+  finally:
+    cache_dit.disable_cache(pipe)
+
+
+def test_enable_cache_cache_type_dbcache_string_kwarg_enables_db_cache(monkeypatch):
+  """Explicit `cache_type='DBCache'` string enables DBCache, also alongside `parallelism_config`."""
+  from cache_dit import ParallelismConfig
+  from cache_dit.caching import cache_interface as ci_module
+
+  pipe = _small_pipe(_pipeline_cls())
+  adapter = _adapter(pipe)
+  try:
+    cache_dit.enable_cache(adapter, cache_type="dbcache", cache_config=_config())
+    assert BlockAdapter.is_cached(pipe.transformer) is True
+  finally:
+    cache_dit.disable_cache(pipe)
+
+  monkeypatch.setattr(ParallelismConfig, "_get_world_size", lambda self: 2)
+  called = []
+
+  def _fake_enable_parallelism(transformers, *args, **kwargs):
+    called.append(list(transformers))
+    return transformers
+
+  monkeypatch.setattr(ci_module, "_enable_parallelism", _fake_enable_parallelism)
+  monkeypatch.setattr(ci_module, "check_min_bn_blocks", lambda *args, **kwargs: None)
+  monkeypatch.setattr(ci_module, "check_controlnet", lambda pipe: False)
+  monkeypatch.setattr(ci_module, "validate_tp_compatibility", lambda *args, **kwargs: None)
+  parallel_cfg = ParallelismConfig(ulysses_size=2)
+
+  pipe2 = _small_pipe(_pipeline_cls())
+  adapter2 = _adapter(pipe2)
+  try:
+    out = ci_module._enable_cache_impl(adapter2,
+                                       cache_type="DBCache",
+                                       parallelism_config=parallel_cfg)
+    assert out is adapter2
+    assert BlockAdapter.is_cached(pipe2.transformer) is True
+    assert len(called) == 1
+  finally:
+    cache_dit.disable_cache(pipe2)
+
+
+def test_enable_cache_cache_type_none_kwarg_invalid_target_raises():
+  """`cache_type=NONE` still validates the target type instead of silently ignoring it."""
+  pipe = _small_pipe(_pipeline_cls())
+  with pytest.raises(ValueError, match="not valid"):
+    cache_dit.enable_cache({"a": 1}, cache_type=cache_dit.CacheType.NONE)
+  cache_dit.disable_cache(pipe)
+
+
+@pytest.mark.parametrize(
+  "kwargs, match_text",
+  [
+    pytest.param(
+      {
+        "cache_type": cache_dit.CacheType.NONE,
+        "cache_config": DBCacheConfig()
+      },
+      "conflicts with the cache_type in",
+      id="none_vs_dbcache_config",
+    ),
+    pytest.param(
+      {
+        "cache_type": cache_dit.CacheType.NONE,
+        "mode": "v2"
+      },
+      "cannot be combined with an explicit",
+      id="none_vs_mode_kwarg_v2",
+    ),
+    pytest.param(
+      {
+        "cache_type": "NONE",
+        "mode": "v1"
+      },
+      "cannot be combined with an explicit",
+      id="none_vs_mode_kwarg_v1_str",
+    ),
+    pytest.param(
+      {
+        "cache_type": cache_dit.CacheType.NONE,
+        "Fn_compute_blocks": 1
+      },
+      "deprecated cache kwargs",
+      id="none_vs_deprecated_cache_kwarg",
+    ),
+    pytest.param(
+      {
+        "cache_type": cache_dit.CacheType.NONE,
+        "enable_taylorseer": True
+      },
+      "deprecated TaylorSeer kwargs",
+      id="none_vs_taylorseer_kwarg",
+    ),
+    pytest.param(
+      {
+        "cache_type": cache_dit.CacheType.NONE,
+        "taylorseer_order": 2
+      },
+      "deprecated TaylorSeer kwargs",
+      id="none_vs_taylorseer_order_kwarg",
+    ),
+    pytest.param(
+      {
+        "cache_type": cache_dit.CacheType.NONE,
+        "residual_motion_scheduler": object()
+      },
+      "residual_motion_scheduler",
+      id="none_vs_residual_motion_scheduler",
+    ),
+    pytest.param(
+      {
+        "cache_type": cache_dit.CacheType.NONE,
+        "params_modifiers": ParamsModifier(cache_config=DBCacheConfig())
+      },
+      "`params_modifiers`",
+      id="none_vs_params_modifiers",
+    ),
+    pytest.param(
+      {
+        "cache_type": cache_dit.CacheType.NONE,
+        "calibrator_config": TaylorSeerCalibratorConfig()
+      },
+      "`calibrator_config`",
+      id="none_vs_calibrator_config",
+    ),
+    pytest.param(
+      {
+        "cache_type": cache_dit.CacheType.NONE,
+        "auto": True
+      },
+      "auto=True",
+      id="none_vs_auto_true",
+    ),
+    pytest.param(
+      {"cache_type": "not-a-cache-type"},
+      "Unsupported cache_type value",
+      id="typo_string",
+    ),
+    pytest.param(
+      {"cache_type": 123},
+      "Unsupported cache_type value",
+      id="non_string_int",
+    ),
+    pytest.param(
+      {
+        "cache_type": "NONE",
+        "cache_config": DBCacheConfig()
+      },
+      "conflicts with the cache_type in",
+      id="str_none_vs_dbcache_config",
+    ),
+  ],
+)
+def test_enable_cache_cache_type_kwarg_conflicts_and_typos_raise(kwargs, match_text):
+  """Contradictory or unrecognized `cache_type` kwarg values must fail closed with clear errors."""
+  pipe = _small_pipe(_pipeline_cls())
+  adapter = _adapter(pipe)
+  try:
+    with pytest.raises(ValueError, match=match_text):
+      cache_dit.enable_cache(adapter, **kwargs)
+    assert not BlockAdapter.is_cached(pipe.transformer)
+  finally:
+    cache_dit.disable_cache(pipe)
+
+
+def test_dbcache_config_cache_type_none_still_rejected():
+  """The documented `DBCacheConfig(cache_type=NONE)` rejection is unchanged."""
+  pipe = _small_pipe(_pipeline_cls())
+  adapter = _adapter(pipe)
+  try:
+    with pytest.raises(ValueError, match="Unsupported cache_type"):
+      cache_dit.enable_cache(adapter,
+                             cache_config=DBCacheConfig(cache_type=cache_dit.CacheType.NONE))
+  finally:
+    cache_dit.disable_cache(pipe)
+
+
+def _summary_stats_module(residual_diffs, cfg_residual_diffs=None, accumulated_cached_steps=1):
+  module = torch.nn.Module()
+  module._cached_steps = [1]
+  module._residual_diffs = dict(residual_diffs)
+  module._accumulated_cached_steps = accumulated_cached_steps
+  module._accumulated_executed_steps = 2
+  module._accumulated_transformer_executed_steps = 2
+  if cfg_residual_diffs is not None:
+    module._cfg_cached_steps = [1]
+    module._cfg_residual_diffs = dict(cfg_residual_diffs)
+    module._cfg_accumulated_cached_steps = accumulated_cached_steps
+  return module
+
+
+def test_summary_quantiles_filter_negative_sentinels():
+  """Summary residual diff quantiles ignore `-1.0`/`-2.0` markers and keep finite values."""
+  module = _summary_stats_module({"0": -2.0, "1": -1.0, "2": 0.25, "3": 0.75})
+  with _capture_logger_records(summary_logger, level=logging.INFO) as records:
+    stats = _summary(module, details=True, logging=True)
+  lines = [r.getMessage() for r in records]
+  header_idx = next((i for i, line in enumerate(lines) if line.startswith("| Cache Steps |")), None)
+  assert header_idx is not None, lines
+  table_row = lines[header_idx + 2]
+  cells = [c.strip() for c in table_row.strip("|").split("|")]
+  assert cells[1] == "0.25", table_row
+  assert cells[3] == "0.5", table_row
+  assert cells[6] == "0.25", table_row
+  assert "-2.0" not in table_row and "-1.0" not in table_row
+  assert stats.residual_diffs == {"0": -2.0, "1": -1.0, "2": 0.25, "3": 0.75}
+  assert any("Residual Diffs:" in line for line in lines)
+
+
+def test_summary_quantiles_placeholder_row_when_only_sentinels():
+  """All-sentinel diffs keep the `Cache Steps` integer row with `-` placeholders in diff columns."""
+  module = _summary_stats_module(
+    {
+      "0": -1.0,
+      "1": -2.0
+    },
+    cfg_residual_diffs={"0": -1.0},
+    accumulated_cached_steps=4,
+  )
+  with _capture_logger_records(summary_logger, level=logging.INFO) as records:
+    stats = _summary(module, details=True, logging=True)
+  lines = [r.getMessage() for r in records]
+  header_idx = next(i for i, line in enumerate(lines) if line.startswith("| Cache Steps |"))
+  table_row = lines[header_idx + 2]
+  cells = [c.strip() for c in table_row.strip("|").split("|")]
+  assert cells == ["4"] + ["-"] * 7, table_row
+  assert cells[0].isdigit()
+
+  cfg_header_idx = next(i for i, line in enumerate(lines) if line.startswith("| CFG Cache Steps |"))
+  cfg_row = lines[cfg_header_idx + 2]
+  cfg_cells = [c.strip() for c in cfg_row.strip("|").split("|")]
+  assert cfg_cells == ["4"] + ["-"] * 7, cfg_row
+
+  assert stats.residual_diffs == {"0": -1.0, "1": -2.0}
+  assert stats.accumulated_cached_steps == 4
+  assert any("Residual Diffs:" in line for line in lines)
+  assert any("showing '-' placeholders" in line for line in lines)
+
+
+def test_summary_quantiles_normal_and_negative_zero_unchanged():
+  """Finite non-negative residual diffs (including `-0.0`) keep exact prior quantiles."""
+  module = _summary_stats_module({"0": -0.0, "1": 0.5, "2": 1.0})
+  with _capture_logger_records(summary_logger, level=logging.INFO) as records:
+    _summary(module, logging=True)
+  lines = [r.getMessage() for r in records]
+  header_idx = next(i for i, line in enumerate(lines) if line.startswith("| Cache Steps |"))
+  table_row = lines[header_idx + 2]
+  cells = [c.strip() for c in table_row.strip("|").split("|")]
+  # p0=0.0, p25=0.25, p50=0.5, p75=0.75, p95=0.95, min=-0.0, max=1.0
+  assert cells == ["1", "0.0", "0.25", "0.5", "0.75", "0.95", "-0.0", "1.0"], table_row
