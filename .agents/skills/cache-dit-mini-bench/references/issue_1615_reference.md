@@ -32,15 +32,16 @@ H3 月产出（12h/天 / 24h/天，小时数与下表一致保留 2 位小数）
 
 统一参数：`--task T2I --sampling-config 'height=1024,width=1024,seed=42' --warmup 2 --repeat 3`（不传 `num_inference_steps`：Klein 走默认 4 步，Qwen 走 checkpoint `sample_sigmas` 8 步）。
 
-| 模型 | BF16 时延（加速比 / 峰值显存） | native FP8 + FFPA FP8 + compile 主行 | TorchAO FP8 + FFPA FP8 + compile 旧参考 | native FP8 + fused MLP |
+| 模型 | BF16 时延（加速比 / 峰值显存） | native FP8 + FFPA FP8 + compile 主行 | TorchAO FP8 + FFPA FP8 + compile 旧参考 | native FP8 + fused MLP（基准 commit `f0533ed8` 时实测） |
 |---|---|---|---|---|
-| FLUX.2-klein-4B | 1.02 s（1.00× / 20.08 GiB） | **0.54 s（1.89×，PSNR 30.59 / SSIM 0.9674 / 16.40 GiB）** | 0.56 s（1.82×，PSNR 27.91 / SSIM 0.9531） | 启动报 `ValueError`（不支持） |
-| FLUX.2-klein-9B | 1.98 s（1.00× / 37.54 GiB） | **1.01 s（1.96×，PSNR 30.98 / SSIM 0.9588 / 29.10 GiB）** | 1.03 s（1.92×，PSNR 28.97 / SSIM 0.9504） | 启动报 `ValueError`（不支持） |
+| FLUX.2-klein-4B | 1.02 s（1.00× / 20.08 GiB） | **0.54 s（1.89×，PSNR 30.59 / SSIM 0.9674 / 16.40 GiB）** | 0.56 s（1.82×，PSNR 27.91 / SSIM 0.9531） | 基准 commit `f0533ed8` 时启动报 `ValueError`（当前已支持，见下方时效说明） |
+| FLUX.2-klein-9B | 1.98 s（1.00× / 37.54 GiB） | **1.01 s（1.96×，PSNR 30.98 / SSIM 0.9588 / 29.10 GiB）** | 1.03 s（1.92×，PSNR 28.97 / SSIM 0.9504） | 基准 commit `f0533ed8` 时启动报 `ValueError`（当前已支持，见下方时效说明） |
 | Qwen-Image-2.1-Turbo | 3.46 s（1.00× / 38.77 GiB） | **1.82 s（1.90×，PSNR 36.24 / SSIM 0.9770 / 34.22 GiB）** | 1.88 s（1.84×，PSNR 35.67 / SSIM 0.9742） | 1.82 s（1.90×，PSNR 37.26 / SSIM 0.9777，`swiglu: 32`） |
 
 - 主行追加参数：`--quantize-config 'float8_per_row,backend=cache_dit' --attn-config 'FFPA,bits=8' --compile-config 'transformer'`。
 - TorchAO 旧参考行：`--quantize-config 'float8_per_row'`（不写 backend，落到 TorchAO）+ 同样的 `attn-config` 与 `compile-config`。
 - fused MLP 行：在主行 `--quantize-config` 末尾加 `,fp8_fused_mlp=true`。
+- **时效说明**：上表 `native FP8 + fused MLP` 列是基准 commit `f0533ed8` 的历史实测结果（当时 FLUX.2-klein 的 gate-first `Flux2FeedForward` 与合并 `to_qkv_mlp_proj` 不在 pass 匹配范围内，故抛 `ValueError`）。**当前代码已支持非 TP FLUX.2-klein 的 `fp8_fused_mlp=true`**：4B 匹配 `swiglu:10, swiglu_parallel:20`、9B 匹配 `swiglu:16, swiglu_parallel:24`，eager 比不开快约 6% 且逐像素一致（PSNR=inf），compile 约 1.003–1.005×；最新用法与边界以 `../SKILL.md` 的 `fp8_fused_mlp=true` 行和 `docs/user_guide/QUANTIZATION.md` 的 `Native FP8 Fused MLP` 一节为准。
 
 月产量（8 卡独立副本折算，12h/天）：BF16 → FP8 主行：
 - Klein-4B：`10.16 M → 19.20 M` imgs/月（每卡吞吐 `58.82 → 111.11` imgs/min）；

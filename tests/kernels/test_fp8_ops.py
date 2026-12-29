@@ -203,6 +203,192 @@ def test_swiglu_producer_profile_has_no_standalone_gating() -> None:
   assert not any("silu_kernel" in name for name in names), names
 
 
+@pytest.mark.parametrize("mode", ["per_row", "per_tensor", "per_block"])
+def test_swiglu_gate_first_matches_reference(mode: str) -> None:
+  from cache_dit.kernels import fp8_quantize_swiglu_gate_first
+
+  torch.manual_seed(141)
+  rows, cols = 33, 384
+  gate = torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda")
+  value = torch.randn(rows, cols, dtype=torch.bfloat16, device="cuda")
+  packed = torch.cat((gate, value), dim=-1)
+  expected_gated = F.silu(gate) * value
+  expected_q, expected_scale = fp8_quantize(expected_gated, mode)
+
+  actual_q, actual_scale = fp8_quantize_swiglu_gate_first(packed, mode)
+  assert torch.equal(actual_q, expected_q)
+  assert torch.equal(actual_scale, expected_scale)
+
+  # Non-contiguous packed rows are also accepted (made contiguous by the wrapper).
+  wider = torch.randn(rows, 2 * cols + 64, dtype=torch.bfloat16, device="cuda")
+  wider[:, 32:32 + 2 * cols].copy_(packed)
+  actual_q, actual_scale = fp8_quantize_swiglu_gate_first(wider[:, 32:32 + 2 * cols], mode)
+  assert torch.equal(actual_q, expected_q)
+  assert torch.equal(actual_scale, expected_scale)
+
+
+def test_swiglu_gate_first_fake_compile_graph_and_profile() -> None:
+  from torch._subclasses.fake_tensor import FakeTensorMode
+
+  from cache_dit.kernels import fp8_quantize_swiglu_gate_first
+
+  with FakeTensorMode():
+    value = torch.empty(11, 256, dtype=torch.bfloat16, device="cuda")
+    q, scale = fp8_quantize_swiglu_gate_first(value, "per_block")
+    assert q.shape == (11, 128) and q.dtype == torch.float8_e4m3fn
+    assert scale.shape == (11, 1) and scale.dtype == torch.float32
+
+  value = torch.randn(64, 256, dtype=torch.bfloat16, device="cuda")
+  run = lambda v: fp8_quantize_swiglu_gate_first(v, "per_row")
+  expected_q, expected_scale = run(value)
+  compiled_q, compiled_scale = torch.compile(run, fullgraph=True)(value)
+  assert torch.equal(compiled_q, expected_q)
+  assert torch.equal(compiled_scale, expected_scale)
+
+  graph = torch.cuda.CUDAGraph()
+  with torch.cuda.graph(graph):
+    captured_q, captured_scale = run(value)
+  graph.replay()
+  assert torch.equal(captured_q, expected_q)
+  value.copy_(torch.randn_like(value))
+  expected_q, expected_scale = run(value)
+  graph.replay()
+  assert torch.equal(captured_q, expected_q)
+  assert torch.equal(captured_scale, expected_scale)
+
+  from torch.profiler import ProfilerActivity, profile
+
+  torch.cuda.synchronize()
+  with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    run(value)
+    torch.cuda.synchronize()
+  names = [event.key for event in prof.key_averages()]
+  assert any("quantize_swiglu_per_row_kernel" in name for name in names), names
+  assert not any("silu_kernel" in name for name in names), names
+  assert not any("elementwise_kernel" in name for name in names), names
+
+
+@pytest.mark.parametrize("mode", ["per_row", "per_tensor", "per_block"])
+def test_swiglu_concat_matches_unfused_quantize(mode: str) -> None:
+  from cache_dit.kernels import fp8_quantize_swiglu_concat
+
+  torch.manual_seed(142)
+  shapes = ([(384, 640), (192, 192), (192, 832)] if mode == "per_block" else [(384, 640), (144, 64),
+                                                                              (192, 192)])
+  for a_cols, h_cols in shapes:
+    rows = 29
+    attn_buf = torch.randn(rows, a_cols + 32, dtype=torch.bfloat16, device="cuda")
+    attn = attn_buf[:, :a_cols]
+    mlp_buf = torch.randn(rows, 3 * 256 + 2 * h_cols, dtype=torch.bfloat16, device="cuda")
+    mlp = mlp_buf[:, 3 * 256:]
+    assert not mlp.is_contiguous() and not attn.is_contiguous()
+
+    gated = F.silu(mlp[:, :h_cols]) * mlp[:, h_cols:]
+    expected_q, expected_scale = fp8_quantize(torch.cat((attn, gated), dim=-1), mode)
+    actual_q, actual_scale = fp8_quantize_swiglu_concat(attn, mlp, mode)
+    assert torch.equal(actual_scale, expected_scale)
+    assert torch.equal(actual_q, expected_q)
+
+  attn_1 = torch.randn(1, 256, dtype=torch.bfloat16, device="cuda")
+  mlp_1 = torch.randn(1, 512, dtype=torch.bfloat16, device="cuda")
+  gated_1 = F.silu(mlp_1[:, :256]) * mlp_1[:, 256:]
+  expected_q1, expected_s1 = fp8_quantize(torch.cat((attn_1, gated_1), dim=-1), mode)
+  actual_q1, actual_s1 = fp8_quantize_swiglu_concat(attn_1, mlp_1, mode)
+  assert torch.equal(actual_q1, expected_q1) and torch.equal(actual_s1, expected_s1)
+
+
+def test_swiglu_concat_fake_compile_graph_and_profile() -> None:
+  from torch._subclasses.fake_tensor import FakeTensorMode
+
+  from cache_dit.kernels import fp8_quantize_swiglu_concat
+
+  with FakeTensorMode():
+    attn = torch.empty(11, 256, dtype=torch.bfloat16, device="cuda")
+    mlp_buf = torch.empty(11, 3 * 128 + 512, dtype=torch.bfloat16, device="cuda")
+    mlp = mlp_buf[:, 3 * 128:]
+    for mode, scale_shape in (("per_row", (11, )), ("per_tensor", (1, )), ("per_block", (11, 4))):
+      q, scale = fp8_quantize_swiglu_concat(attn, mlp, mode)
+      assert q.shape == (11, 512) and q.dtype == torch.float8_e4m3fn
+      assert scale.shape == scale_shape and scale.dtype == torch.float32
+
+  attn = torch.randn(37, 256, dtype=torch.bfloat16, device="cuda")
+  mlp_buf = torch.randn(37, 3 * 128 + 512, dtype=torch.bfloat16, device="cuda")
+
+  def run(a, buf):
+    return fp8_quantize_swiglu_concat(a, buf[:, 3 * 128:], "per_row")
+
+  expected_q, expected_scale = run(attn, mlp_buf)
+  compiled_q, compiled_scale = torch.compile(run, fullgraph=True)(attn, mlp_buf)
+  assert torch.equal(compiled_q, expected_q)
+  assert torch.equal(compiled_scale, expected_scale)
+
+  graph = torch.cuda.CUDAGraph()
+  with torch.cuda.graph(graph):
+    captured_q, captured_scale = run(attn, mlp_buf)
+  graph.replay()
+  assert torch.equal(captured_q, expected_q)
+  attn.copy_(torch.randn_like(attn))
+  mlp_buf.copy_(torch.randn_like(mlp_buf))
+  expected_q, expected_scale = run(attn, mlp_buf)
+  graph.replay()
+  assert torch.equal(captured_q, expected_q)
+  assert torch.equal(captured_scale, expected_scale)
+
+  from torch.profiler import ProfilerActivity, profile
+
+  torch.cuda.synchronize()
+  with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    run(attn, mlp_buf)
+    torch.cuda.synchronize()
+  names = [event.key for event in prof.key_averages()]
+  assert any("quantize_swiglu_per_row_kernel" in name for name in names), names
+  assert not any("silu_kernel" in name for name in names), names
+  assert not any("CatArrayBatched" in name or "elementwise_kernel" in name for name in names), names
+
+
+@pytest.mark.parametrize("fake", [False, True])
+def test_swiglu_new_producers_reject_invalid_inputs(fake: bool) -> None:
+  from contextlib import nullcontext
+
+  from torch._subclasses.fake_tensor import FakeTensorMode
+
+  from cache_dit.kernels import fp8_quantize_swiglu_concat
+  from cache_dit.kernels import fp8_quantize_swiglu_gate_first
+
+  ctx = FakeTensorMode() if fake else nullcontext()
+  with ctx:
+    with pytest.raises(ValueError, match="packed value"):
+      fp8_quantize_swiglu_gate_first(torch.randn(8, 255, dtype=torch.bfloat16, device="cuda"))
+    with pytest.raises(ValueError, match="per-block requires H"):
+      fp8_quantize_swiglu_gate_first(torch.randn(8, 320, dtype=torch.bfloat16, device="cuda"),
+                                     "per_block")
+    with pytest.raises(ValueError, match="multiples of 8"):
+      fp8_quantize_swiglu_concat(torch.randn(8, 12, dtype=torch.bfloat16, device="cuda"),
+                                 torch.randn(8, 256, dtype=torch.bfloat16, device="cuda"))
+    with pytest.raises(ValueError, match="multiple of 16"):
+      fp8_quantize_swiglu_concat(torch.randn(8, 24, dtype=torch.bfloat16, device="cuda"),
+                                 torch.randn(8, 32, dtype=torch.bfloat16, device="cuda"))
+    with pytest.raises(ValueError, match="per-block requires"):
+      fp8_quantize_swiglu_concat(torch.randn(8, 128, dtype=torch.bfloat16, device="cuda"),
+                                 torch.randn(8, 128, dtype=torch.bfloat16, device="cuda"),
+                                 "per_block")
+    with pytest.raises(ValueError, match="matching M"):
+      fp8_quantize_swiglu_concat(torch.randn(8, 128, dtype=torch.bfloat16, device="cuda"),
+                                 torch.randn(9, 128, dtype=torch.bfloat16, device="cuda"))
+    with pytest.raises(ValueError, match="unit inner stride"):
+      mlp_non_unit = torch.randn(256, 8, dtype=torch.bfloat16, device="cuda").t()
+      fp8_quantize_swiglu_concat(torch.randn(8, 128, dtype=torch.bfloat16, device="cuda"),
+                                 mlp_non_unit)
+    with pytest.raises(ValueError, match="row strides"):
+      attn_expanded = torch.randn(1, 128, dtype=torch.bfloat16, device="cuda").expand(8, 128)
+      fp8_quantize_swiglu_concat(attn_expanded,
+                                 torch.randn(8, 128, dtype=torch.bfloat16, device="cuda"))
+    with pytest.raises(ValueError, match="row strides"):
+      mlp_expanded = torch.randn(1, 128, dtype=torch.bfloat16, device="cuda").expand(8, 128)
+      fp8_quantize_swiglu_concat(torch.randn(8, 128, dtype=torch.bfloat16, device="cuda"),
+                                 mlp_expanded)
+
+
 @pytest.mark.parametrize("mode,is_weight", [("per_row", False), ("per_tensor", False),
                                             ("per_block", False), ("per_block", True)])
 def test_torch_quantize_safe_scale_option(mode: str, is_weight: bool) -> None:

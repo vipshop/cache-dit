@@ -384,33 +384,59 @@ void fp8_quantize(const at::Tensor& input, at::Tensor& output, at::Tensor& scale
 
 namespace {
 
+__device__ __forceinline__ Vec8BF16 swiglu_vec8(const Vec8BF16& values, const Vec8BF16& gates) {
+  Vec8BF16 result;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float g = __bfloat162float(gates.elem[i]);
+    const float silu = g / (1.0f + __expf(-g));
+    const __nv_bfloat16 silu_bf16 = __float2bfloat16_rn(silu);
+    const float product = __bfloat162float(values.elem[i]) * __bfloat162float(silu_bf16);
+    result.elem[i] = __float2bfloat16_rn(product);
+  }
+  return result;
+}
+
 struct SwigluInput {
   const __nv_bfloat16* value;
   const __nv_bfloat16* gate;
   int64_t input_cols;
   int64_t cols;
+  bool gate_first;
 
   __device__ __forceinline__ Vec8BF16 load8(int64_t row, int64_t col) const {
-    const Vec8BF16 values = *reinterpret_cast<const Vec8BF16*>(value + row * input_cols + col);
+    const __nv_bfloat16* row_ptr = value + row * input_cols;
+    const Vec8BF16 values = *reinterpret_cast<const Vec8BF16*>(
+      row_ptr + (gate == nullptr && gate_first ? cols : 0) + col);
     const __nv_bfloat16* gate_row =
-      gate == nullptr ? value + row * input_cols + cols : gate + row * cols;
+      gate == nullptr ? row_ptr + (gate_first ? 0 : cols) : gate + row * cols;
     const Vec8BF16 gates = *reinterpret_cast<const Vec8BF16*>(gate_row + col);
-    Vec8BF16 result;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const float g = __bfloat162float(gates.elem[i]);
-      const float silu = g / (1.0f + __expf(-g));
-      const __nv_bfloat16 silu_bf16 = __float2bfloat16_rn(silu);
-      const float product = __bfloat162float(values.elem[i]) * __bfloat162float(silu_bf16);
-      result.elem[i] = __float2bfloat16_rn(product);
-    }
-    return result;
+    return swiglu_vec8(values, gates);
   }
 };
 
-template <bool kCacheInput>
-__global__ void quantize_swiglu_per_row_kernel(SwigluInput input,
-                                               __nv_fp8_e4m3* __restrict__ output,
+struct SwigluConcatInput {
+  const __nv_bfloat16* attn;
+  const __nv_bfloat16* mlp;
+  int64_t attn_stride;
+  int64_t mlp_stride;
+  int64_t attn_cols;
+  int64_t mlp_hidden;
+
+  __device__ __forceinline__ Vec8BF16 load8(int64_t row, int64_t col) const {
+    if (col < attn_cols) {
+      return *reinterpret_cast<const Vec8BF16*>(attn + row * attn_stride + col);
+    }
+    const int64_t mc = col - attn_cols;
+    const __nv_bfloat16* mlp_row = mlp + row * mlp_stride;
+    const Vec8BF16 values = *reinterpret_cast<const Vec8BF16*>(mlp_row + mlp_hidden + mc);
+    const Vec8BF16 gates = *reinterpret_cast<const Vec8BF16*>(mlp_row + mc);
+    return swiglu_vec8(values, gates);
+  }
+};
+
+template <typename InputT, bool kCacheInput>
+__global__ void quantize_swiglu_per_row_kernel(InputT input, __nv_fp8_e4m3* __restrict__ output,
                                                float* __restrict__ scale, int64_t rows,
                                                int64_t cols) {
   constexpr int kWarpsPerRow = 8;
@@ -468,7 +494,8 @@ __global__ void quantize_swiglu_per_row_kernel(SwigluInput input,
   }
 }
 
-__global__ void swiglu_tensor_amax_kernel(SwigluInput input, int64_t rows, int64_t cols,
+template <typename InputT>
+__global__ void swiglu_tensor_amax_kernel(InputT input, int64_t rows, int64_t cols,
                                           float* __restrict__ scale) {
   const int64_t numel = rows * cols;
   float amax = 0.0f;
@@ -500,8 +527,8 @@ __global__ void swiglu_tensor_amax_kernel(SwigluInput input, int64_t rows, int64
   }
 }
 
-__global__ void quantize_swiglu_per_tensor_kernel(SwigluInput input,
-                                                  __nv_fp8_e4m3* __restrict__ output,
+template <typename InputT>
+__global__ void quantize_swiglu_per_tensor_kernel(InputT input, __nv_fp8_e4m3* __restrict__ output,
                                                   const float* __restrict__ scale, int64_t rows,
                                                   int64_t cols) {
   const int64_t numel = rows * cols;
@@ -521,8 +548,8 @@ __global__ void quantize_swiglu_per_tensor_kernel(SwigluInput input,
   }
 }
 
-__global__ void quantize_swiglu_per_block_kernel(SwigluInput input,
-                                                 __nv_fp8_e4m3* __restrict__ output,
+template <typename InputT>
+__global__ void quantize_swiglu_per_block_kernel(InputT input, __nv_fp8_e4m3* __restrict__ output,
                                                  float* __restrict__ scale, int64_t rows,
                                                  int64_t cols) {
   const int warp = threadIdx.x / kWarpSize;
@@ -559,6 +586,65 @@ __global__ void quantize_swiglu_per_block_kernel(SwigluInput input,
       store_e4m3x8(dst + begin + col, values, safe_scale);
     }
   }
+}
+
+void check_swiglu_scale(const at::Tensor& ref, const at::Tensor& scale, int64_t rows, int64_t cols,
+                        int64_t mode) {
+  TORCH_CHECK(scale.is_cuda() && scale.device() == ref.device() &&
+                scale.scalar_type() == at::kFloat && scale.is_contiguous(),
+              "FP8 SwiGLU scale must be contiguous float32 on the input device.");
+  const int64_t num_k_blocks = cols / kScaleBlock;
+  if (mode == kPerRow) {
+    TORCH_CHECK(scale.numel() == rows, "per-row SwiGLU scale must have M elements.");
+  } else if (mode == kPerTensor) {
+    TORCH_CHECK(scale.numel() == 1, "per-tensor SwiGLU scale must be a scalar.");
+  } else {
+    TORCH_CHECK(cols % kScaleBlock == 0,
+                "per-block SwiGLU quantization requires H to be a multiple of 128.");
+    TORCH_CHECK(scale.numel() == rows * num_k_blocks,
+                "per-block SwiGLU scale must have M * H / 128 elements.");
+  }
+}
+
+void check_sm120_swiglu_device(const at::Tensor& value) {
+  const cudaDeviceProp* properties = at::cuda::getDeviceProperties(value.get_device());
+  TORCH_CHECK(properties->major == 12 && properties->minor == 0,
+              "cache-dit FP8 kernels require sm120.");
+}
+
+template <typename InputT>
+void launch_swiglu_quantize(const InputT& input, __nv_fp8_e4m3* dst, float* scales, int64_t rows,
+                            int64_t cols, int64_t mode, int64_t smem_cache_max_cols,
+                            cudaStream_t stream) {
+  TORCH_CHECK(rows > 0 && rows <= INT32_MAX && cols > 0 && cols <= INT32_MAX,
+              "SwiGLU quantizer dimensions must fit in positive int32.");
+  if (mode == kPerRow) {
+    constexpr int kWarpsPerRow = 8;
+    constexpr int kRowsPerBlock = kWarpsPerBlock / kWarpsPerRow;
+    const int blocks = static_cast<int>(rows);
+    if (cols <= smem_cache_max_cols) {
+      const int cache_bytes = static_cast<int>(kRowsPerBlock * cols * sizeof(__nv_bfloat16));
+      quantize_swiglu_per_row_kernel<InputT, true>
+        <<<blocks, kThreads, cache_bytes, stream>>>(input, dst, scales, rows, cols);
+    } else {
+      quantize_swiglu_per_row_kernel<InputT, false>
+        <<<blocks, kThreads, 0, stream>>>(input, dst, scales, rows, cols);
+    }
+  } else if (mode == kPerTensor) {
+    const int64_t numel = rows * cols;
+    const int blocks =
+      static_cast<int>(std::min<int64_t>((numel / 8 + kThreads - 1) / kThreads, 4096));
+    C10_CUDA_CHECK(cudaMemsetAsync(scales, 0, sizeof(float), stream));
+    swiglu_tensor_amax_kernel<InputT><<<blocks, kThreads, 0, stream>>>(input, rows, cols, scales);
+    finalize_per_tensor_scale_kernel<<<1, 1, 0, stream>>>(scales);
+    quantize_swiglu_per_tensor_kernel<InputT>
+      <<<blocks, kThreads, 0, stream>>>(input, dst, scales, rows, cols);
+  } else {
+    const int blocks = static_cast<int>((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
+    quantize_swiglu_per_block_kernel<InputT>
+      <<<blocks, kThreads, 0, stream>>>(input, dst, scales, rows, cols);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 }  // namespace
@@ -598,58 +684,109 @@ void fp8_quantize_swiglu(const at::Tensor& value, const std::optional<at::Tensor
   } else {
     TORCH_CHECK(input_cols == 2 * cols, "fp8_quantize_swiglu without gate expects value [M, 2H].");
   }
-  const cudaDeviceProp* properties = at::cuda::getDeviceProperties(value.get_device());
-  TORCH_CHECK(properties->major == 12 && properties->minor == 0,
-              "cache-dit FP8 kernels require sm120.");
+  check_sm120_swiglu_device(value);
+  check_swiglu_scale(value, scale, rows, cols, mode);
 
   const c10::cuda::CUDAGuard device_guard(value.device());
-  const int64_t num_k_blocks = cols / kScaleBlock;
-  if (mode == kPerRow) {
-    TORCH_CHECK(scale.numel() == rows, "per-row SwiGLU scale must have M elements.");
-  } else if (mode == kPerTensor) {
-    TORCH_CHECK(scale.numel() == 1, "per-tensor SwiGLU scale must be a scalar.");
-  } else {
-    TORCH_CHECK(cols % kScaleBlock == 0,
-                "per-block SwiGLU quantization requires H to be a multiple of 128.");
-    TORCH_CHECK(scale.numel() == rows * num_k_blocks,
-                "per-block SwiGLU scale must have M * H / 128 elements.");
-  }
-
   SwigluInput input{
     reinterpret_cast<const __nv_bfloat16*>(value.data_ptr<at::BFloat16>()),
     gate_ptr,
     input_cols,
     cols,
+    false,
   };
   auto* dst = reinterpret_cast<__nv_fp8_e4m3*>(output.data_ptr<at::Float8_e4m3fn>());
   float* scales = scale.data_ptr<float>();
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  launch_swiglu_quantize(input, dst, scales, rows, cols, mode, 4096, stream);
+}
 
-  if (mode == kPerRow) {
-    const int blocks = static_cast<int>(rows);
-    if (cols <= 4096) {
-      const int cache_bytes = static_cast<int>(cols * sizeof(__nv_bfloat16));
-      quantize_swiglu_per_row_kernel<true>
-        <<<blocks, kThreads, cache_bytes, stream>>>(input, dst, scales, rows, cols);
-    } else {
-      quantize_swiglu_per_row_kernel<false>
-        <<<blocks, kThreads, 0, stream>>>(input, dst, scales, rows, cols);
-    }
-  } else if (mode == kPerTensor) {
-    const int64_t numel = rows * cols;
-    const int blocks =
-      static_cast<int>(std::min<int64_t>((numel / 8 + kThreads - 1) / kThreads, 4096));
-    C10_CUDA_CHECK(cudaMemsetAsync(scales, 0, sizeof(float), stream));
-    swiglu_tensor_amax_kernel<<<blocks, kThreads, 0, stream>>>(input, rows, cols, scales);
-    finalize_per_tensor_scale_kernel<<<1, 1, 0, stream>>>(scales);
-    quantize_swiglu_per_tensor_kernel<<<blocks, kThreads, 0, stream>>>(input, dst, scales, rows,
-                                                                       cols);
-  } else {
-    const int blocks = static_cast<int>((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
-    quantize_swiglu_per_block_kernel<<<blocks, kThreads, 0, stream>>>(input, dst, scales, rows,
-                                                                      cols);
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+void fp8_quantize_swiglu_gate_first(const at::Tensor& value, at::Tensor& output, at::Tensor& scale,
+                                    int64_t mode) {
+  TORCH_CHECK(value.is_cuda() && value.scalar_type() == at::kBFloat16 && value.dim() == 2 &&
+                value.is_contiguous(),
+              "fp8_quantize_swiglu_gate_first expects a contiguous 2D bfloat16 CUDA value "
+              "tensor with layout [gate | value].");
+  TORCH_CHECK(output.is_cuda() && output.device() == value.device() &&
+                output.scalar_type() == at::kFloat8_e4m3fn && output.dim() == 2 &&
+                output.is_contiguous(),
+              "fp8_quantize_swiglu_gate_first output must be a contiguous 2D E4M3 tensor on the "
+              "input device.");
+  const int64_t rows = value.size(0);
+  const int64_t input_cols = value.size(1);
+  const int64_t cols = output.size(1);
+  TORCH_CHECK(output.size(0) == rows && rows > 0 && cols > 0 && input_cols == 2 * cols,
+              "fp8_quantize_swiglu_gate_first expects value [M, 2H] and output [M, H].");
+  TORCH_CHECK(cols % 16 == 0, "fp8_quantize_swiglu_gate_first requires H to be a multiple of 16.");
+  TORCH_CHECK(mode == kPerRow || mode == kPerTensor || mode == kPerBlock,
+              "fp8_quantize_swiglu_gate_first mode must be 0, 1, or 2.");
+  check_swiglu_scale(value, scale, rows, cols, mode);
+  check_sm120_swiglu_device(value);
+
+  const c10::cuda::CUDAGuard device_guard(value.device());
+  SwigluInput input{
+    reinterpret_cast<const __nv_bfloat16*>(value.data_ptr<at::BFloat16>()),
+    nullptr,
+    input_cols,
+    cols,
+    true,
+  };
+  auto* dst = reinterpret_cast<__nv_fp8_e4m3*>(output.data_ptr<at::Float8_e4m3fn>());
+  float* scales = scale.data_ptr<float>();
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  launch_swiglu_quantize(input, dst, scales, rows, cols, mode, 16384, stream);
+}
+
+void fp8_quantize_swiglu_concat(const at::Tensor& attn, const at::Tensor& mlp, at::Tensor& output,
+                                at::Tensor& scale, int64_t mode) {
+  TORCH_CHECK(
+    attn.is_cuda() && mlp.is_cuda() && attn.device() == mlp.device() &&
+      attn.scalar_type() == at::kBFloat16 && mlp.scalar_type() == at::kBFloat16 &&
+      attn.dim() == 2 && mlp.dim() == 2,
+    "fp8_quantize_swiglu_concat expects 2D bfloat16 CUDA attn and mlp on the same device.");
+  TORCH_CHECK(attn.stride(1) == 1 && mlp.stride(1) == 1,
+              "fp8_quantize_swiglu_concat requires unit inner stride for attn and mlp.");
+  TORCH_CHECK(
+    output.is_cuda() && output.device() == attn.device() &&
+      output.scalar_type() == at::kFloat8_e4m3fn && output.dim() == 2 && output.is_contiguous(),
+    "fp8_quantize_swiglu_concat output must be a contiguous 2D E4M3 tensor on the input device.");
+  const int64_t rows = attn.size(0);
+  const int64_t a_cols = attn.size(1);
+  const int64_t mlp_in_cols = mlp.size(1);
+  const int64_t cols = output.size(1);
+  TORCH_CHECK(mlp_in_cols % 2 == 0, "fp8_quantize_swiglu_concat expects mlp [M, 2H].");
+  const int64_t h_cols = mlp_in_cols / 2;
+  TORCH_CHECK(mlp.size(0) == rows && output.size(0) == rows && rows > 0 && a_cols > 0 &&
+                h_cols > 0 && cols == a_cols + h_cols,
+              "fp8_quantize_swiglu_concat expects attn [M, A], mlp [M, 2H], and output [M, A+H].");
+  TORCH_CHECK(
+    cols % 16 == 0 && a_cols % 8 == 0 && h_cols % 8 == 0,
+    "fp8_quantize_swiglu_concat requires A and H multiples of 8 and A+H a multiple of 16.");
+  TORCH_CHECK(
+    attn.stride(0) % 8 == 0 && mlp.stride(0) % 8 == 0 && attn.stride(0) >= a_cols &&
+      mlp.stride(0) >= mlp_in_cols,
+    "fp8_quantize_swiglu_concat requires row strides to be multiples of 8 covering each row.");
+  TORCH_CHECK(reinterpret_cast<uintptr_t>(attn.data_ptr<at::BFloat16>()) % 16 == 0 &&
+                reinterpret_cast<uintptr_t>(mlp.data_ptr<at::BFloat16>()) % 16 == 0,
+              "fp8_quantize_swiglu_concat requires 16-byte aligned base pointers.");
+  TORCH_CHECK(mode == kPerRow || mode == kPerTensor || mode == kPerBlock,
+              "fp8_quantize_swiglu_concat mode must be 0, 1, or 2.");
+  check_swiglu_scale(attn, scale, rows, cols, mode);
+  check_sm120_swiglu_device(attn);
+
+  const c10::cuda::CUDAGuard device_guard(attn.device());
+  SwigluConcatInput input{
+    reinterpret_cast<const __nv_bfloat16*>(attn.data_ptr<at::BFloat16>()),
+    reinterpret_cast<const __nv_bfloat16*>(mlp.data_ptr<at::BFloat16>()),
+    attn.stride(0),
+    mlp.stride(0),
+    a_cols,
+    h_cols,
+  };
+  auto* dst = reinterpret_cast<__nv_fp8_e4m3*>(output.data_ptr<at::Float8_e4m3fn>());
+  float* scales = scale.data_ptr<float>();
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  launch_swiglu_quantize(input, dst, scales, rows, cols, mode, 16384, stream);
 }
 
 }  // namespace cache_dit::fp8
