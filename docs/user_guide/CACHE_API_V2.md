@@ -117,10 +117,11 @@ A model adapter can keep the legacy v1 normalization pass it needs for v1 loweri
 
 ### Safety invariants
 
-V2 checks the assumptions required for cached identity replay:
+V2 checks the assumptions required for cached identity replay and residual baseline integrity:
 
 - the Fn and replay streams must retain object identity between block calls;
 - tensor `_version` checks reject in-place mutation of cached streams by the stock loop;
+- saved residual baselines must stay unmodified inside blocks on compute passes that record and preserve history (`record_step` and `preserve_history`): `original_hidden` is `_version`-checked before the Fn residual subtraction (and before `mark_step_begin()` / `can_cache`), and `fn_hidden` / `fn_encoder` are `_version`-checked across each Mn block's execution while its residual baseline is still being computed. Block-internal in-place mutation raises `RuntimeError` (`residual baseline`) and the failed pass is rolled back via its pass snapshot (loop-level stream updates between blocks keep the replay-transport checks above). Because this check compares the version counter of the captured baseline tensor objects, it skips inference-mode tensors (which have no version counter), does not observe writes that bypass version counters (such as `.data`, NumPy views or raw storage writes), and does not flag loop-level stream updates between blocks (those keep the replay-transport checks above; where hooks rematerialize streams, such as CP gather views, the replay-transport check remains the backstop);
 - read-only conditioning tensors must keep identity across blocks;
 - repeated, out-of-order or reentrant block indices are rejected;
 - a cached pass cannot cross Fn without a decision or perform replay more than once;
@@ -346,7 +347,7 @@ automatically by exact target:
 
 The coverage is verified by CPU tests that instantiate tiny real diffusers classes with random weights, without loading checkpoints or accessing the network:
 
-- `tests/api/test_cache_v2.py`: scheduler math, lifecycle, mode inheritance, mixed-mode guards, in-place checks, CP residual compatibility, Ray statistics, and compiled block tracing (regional and whole-module).
+- `tests/api/test_cache_v2.py`: scheduler math, lifecycle, mode inheritance, mixed-mode guards, in-place checks (including fail-closed block-internal in-place residual baseline checks and pass-snapshot rollback recovery), CP residual compatibility, Ray statistics, and compiled block tracing (regional and whole-module).
 - `tests/api/test_cache_v2_basic_functors.py`: DiT, Flux, Chroma, Cosmos3, HiDream and HunyuanDiT.
 - `tests/api/test_cache_v2_kv_functors.py`: QwenImage ControlNet/2.1, WanVACE/WanAnimate2, LTX2/Echo.
 - `tests/api/test_cache_v2_stream_functors.py`: BriaFibo/BriaFibo2, MotifVideo, ZImage-ControlNet.

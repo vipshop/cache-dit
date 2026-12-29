@@ -470,6 +470,59 @@ class BlockCoordinator:
   def _fn_residual(self, original, current):
     return get_fn_residual(self.blocks, original, current)
 
+  @staticmethod
+  def _residual_baseline_version(tensor) -> Optional[int]:
+    """Return a baseline tensor's version counter, or `None` when untracked.
+
+    Inference tensors do not track version counters and raise on `_version` access.
+
+    :param tensor: Candidate residual baseline tensor (may be `None`).
+    :returns: The tensor `_version` for tracked tensors, otherwise `None`.
+    """
+    if isinstance(tensor, torch.Tensor) and not torch.is_inference(tensor):
+      return tensor._version
+    return None
+
+  def _assert_residual_baseline_unchanged(self, stream_label: str, tensor,
+                                          expected_version: Optional[int]) -> None:
+    """Fail closed if a saved residual baseline tensor was mutated in place.
+
+    :param stream_label: Stream name reported in the error message.
+    :param tensor: Saved residual baseline tensor captured before the blocks ran.
+    :param expected_version: Version counter recorded when the baseline was captured.
+      `None` (for example, inference tensors) skips the check.
+    :raises RuntimeError: When the baseline tensor's version counter has changed.
+    """
+    if expected_version is None:
+      return
+    current_version = self._residual_baseline_version(tensor)
+    if current_version != expected_version:
+      raise self._error(
+        f"{stream_label} residual baseline tensor was mutated in place while computing "
+        f"residuals (tensor version {expected_version} -> {current_version}); DBCache v2 "
+        "residual caching requires out-of-place updates on residual baseline tensors. "
+        "Disable cache or update the block to modify its streams out of place.")
+
+  def _assert_mn_block_baseline_unchanged(self) -> None:
+    """Reject an Mn block that mutated `fn_hidden` or `fn_encoder` inside its own forward.
+
+    Comparing versions between a block's dispatch entry and finish (until `bn_stored` ends
+    the Mn baseline window) scopes the guard to block-internal mutations; loop-level stream
+    updates between blocks keep their existing replay-transport handling (`_assert_transport`).
+
+    :raises RuntimeError: When an Mn block mutated a residual baseline in place.
+    """
+    cursor = self.cursor
+    if not cursor.record_step or not cursor.preserve_history or cursor.bn_stored:
+      return
+    entry_versions = cursor.metadata.get("mn_block_entry_versions")
+    if entry_versions is None:
+      return
+    self._assert_residual_baseline_unchanged("hidden_states", cursor.fn_hidden, entry_versions[0])
+    if cursor.fn_encoder is not None:
+      self._assert_residual_baseline_unchanged("encoder_hidden_states", cursor.fn_encoder,
+                                               entry_versions[1])
+
   def _record_output(self, hidden, encoder) -> None:
     self.cursor.last_hidden = hidden
     self.cursor.last_encoder = encoder
@@ -514,6 +567,10 @@ class BlockCoordinator:
     cursor = self.cursor
     cursor.fn_hidden = hidden
     cursor.fn_encoder = encoder
+    if cursor.record_step and cursor.preserve_history:
+      self._assert_residual_baseline_unchanged(
+        "hidden_states", cursor.original_hidden,
+        cursor.metadata.get("original_hidden_baseline_version"))
     residual = self._fn_residual(cursor.original_hidden, hidden)
     if cursor.record_step:
       self.context_manager.mark_step_begin()
@@ -651,6 +708,8 @@ class BlockCoordinator:
       self._activate_context()
       cursor.original_hidden = hidden
       cursor.original_encoder = encoder
+      cursor.metadata["original_hidden_baseline_version"] = self._residual_baseline_version(
+        cursor.original_hidden)
 
     if cursor.phase == "skipping":
       if cursor.apply_cache_calls == 0:
@@ -678,6 +737,12 @@ class BlockCoordinator:
     if cursor.phase == "tailing" and self.forward_pattern == ForwardPattern.Pattern_2:
       args, kwargs = self.contract.replace(call, args, kwargs, hidden, cursor.skip_encoder)
 
+    if cursor.phase == "computing" and call.index > self.fn_index and not cursor.bn_stored:
+      cursor.metadata["mn_block_entry_versions"] = (
+        self._residual_baseline_version(cursor.fn_hidden),
+        self._residual_baseline_version(cursor.fn_encoder),
+      )
+
     return False, None, args, kwargs, encoder
 
   def _finish_dispatch(self, call: BlockCall, output, encoder):
@@ -690,8 +755,11 @@ class BlockCoordinator:
 
     if cursor.phase == "prefix" and call.index >= self.fn_index:
       output = self._decide(call, output, hidden_out, encoder_out)
-    elif cursor.phase == "computing" and call.index == self.store_index:
-      self._store_bn(hidden_out, encoder_out)
+    elif cursor.phase == "computing":
+      if call.index > self.fn_index:
+        self._assert_mn_block_baseline_unchanged()
+      if call.index == self.store_index:
+        self._store_bn(hidden_out, encoder_out)
     cursor.last_index = call.index
     return output
 
