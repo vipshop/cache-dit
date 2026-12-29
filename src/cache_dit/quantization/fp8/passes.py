@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import inspect
 import sys
 import types
 
+import torch
 from torch import nn
 
+from ...logger import init_logger
 from ..shard import TpShardLinearMixin
 from .linear import QW8A8Linear
+
+logger = init_logger(__name__)
 
 
 def _is_w8a8_layer(layer: object) -> bool:
@@ -184,17 +189,259 @@ def _patch_swiglu(module: nn.Module) -> int:
   return count
 
 
+def _is_plain_w8a8_layer(layer: object) -> bool:
+  """Return whether ``layer`` is a plain non-TP W8A8 linear (not sharded or weight-only)."""
+
+  return _is_w8a8_layer(layer) and not isinstance(layer, TpShardLinearMixin)
+
+
+def _check_new_fp8_symbols(names: tuple[str, ...]) -> None:
+  """Fail at pass-install time when the loaded extension lacks new FP8 producer entries."""
+
+  from ...kernels.cuda_ext import _get_required_ops_module
+
+  ops = _get_required_ops_module()
+  missing = [name for name in names if not hasattr(ops, name)]
+  if missing:
+    raise RuntimeError(
+      f"fp8_fused_mlp=True requires FP8 producer entries {missing} missing from the loaded "
+      "cache_dit._C_ops extension. Rebuild it with `CACHE_DIT_BUILD_CUDA=1 "
+      "CACHE_DIT_CUDA_ARCH_LIST=120a bash tools/build_fast.sh install -e . "
+      "--no-build-isolation --no-deps`.")
+
+
+_FLUX2_SWIGLU_FORWARD_MARKERS = ("self.gate_fn(x[..., :half]) * x[..., half:]", )
+
+_FLUX2_PARALLEL_PROCESSOR_MARKERS = (
+  "to_qkv_mlp_proj",
+  "mlp_mult_factor",
+  "torch.split",
+  "[local_qkv, hidden_states.shape[-1] - local_qkv]",
+  "qkv.chunk(3, dim=-1)",
+  "norm_q",
+  "norm_k",
+  "apply_rotary_emb",
+  "sequence_dim=1",
+  "dispatch_attention_fn",
+  "_attention_backend",
+  "_parallel_config",
+  "flatten(2, 3)",
+  ".to(query.dtype)",
+  "mlp_hidden_states = attn.mlp_act_fn(mlp_hidden_states)",
+  "torch.cat([hidden_states, mlp_hidden_states], dim=-1)",
+  "attn.to_out(hidden_states)",
+)
+
+
+def _source_matches_markers(fn: object, markers: tuple[str, ...]) -> bool:
+  """Return whether ``fn`` source is readable and contains every marker."""
+
+  try:
+    source = inspect.getsource(fn)
+  except (OSError, TypeError):
+    return False
+  return all(marker in source for marker in markers)
+
+
+def _detect_flux2_feed_forward(parent: nn.Module) -> bool:
+  """Return whether ``parent`` is an unpatched gate-first ``Flux2FeedForward``."""
+
+  if (parent.__class__.__name__ != "Flux2FeedForward"
+      or not parent.__class__.__module__.startswith("diffusers")
+      or hasattr(parent, "_fp8_original_forward")):
+    return False
+  from diffusers.models.transformers.transformer_flux2 import Flux2SwiGLU
+
+  activation = getattr(parent, "act_fn", None)
+  if type(activation) is not Flux2SwiGLU or not isinstance(activation.gate_fn, nn.SiLU):
+    return False
+  up = getattr(parent, "linear_in", None)
+  down = getattr(parent, "linear_out", None)
+  if not (_is_plain_w8a8_layer(up) and _is_plain_w8a8_layer(down)):
+    return False
+  if up.out_features != 2 * down.in_features or down.in_features <= 0:
+    return False
+  return _source_matches_markers(Flux2SwiGLU.forward, _FLUX2_SWIGLU_FORWARD_MARKERS)
+
+
+def _patch_flux2_feed_forward(targets: list[nn.Module]) -> int:
+  """Patch matched FLUX.2 gate-first ``Flux2FeedForward`` modules in ``targets``."""
+
+  if not targets:
+    return 0
+
+  from .fused import fused_swiglu_mlp
+
+  _check_new_fp8_symbols(("fp8_quantize_swiglu_gate_first", ))
+  for parent in targets:
+    parent._fp8_original_forward = parent.forward
+
+    def _forward(self, hidden_states, *args, **kwargs):
+      if (self.training or args or kwargs or hidden_states.dtype != torch.bfloat16
+          or not hidden_states.is_cuda):
+        return self._fp8_original_forward(hidden_states, *args, **kwargs)
+      return fused_swiglu_mlp(
+        hidden_states,
+        self.linear_in,
+        self.linear_out,
+        gate=None,
+        gate_first=True,
+      )
+
+    parent.forward = types.MethodType(_forward, parent)
+  return len(targets)
+
+
+def _detect_flux2_parallel_geometry(parent: nn.Module, down: nn.Module) -> bool:
+  """Return whether packed QKV/MLP and ``to_out`` widths satisfy the concat producer rules."""
+
+  inner_dim = getattr(parent, "inner_dim", None)
+  mlp_hidden_dim = getattr(parent, "mlp_hidden_dim", None)
+  if not (isinstance(inner_dim, int) and isinstance(mlp_hidden_dim, int) and inner_dim > 0
+          and mlp_hidden_dim > 0 and getattr(parent, "mlp_mult_factor", None) == 2):
+    return False
+  cols = inner_dim + mlp_hidden_dim
+  if getattr(parent.to_qkv_mlp_proj, "out_features", None) != 3 * inner_dim + 2 * mlp_hidden_dim:
+    return False
+  if down.in_features != cols or down.quantized_in_features != cols:
+    return False
+  if inner_dim % 8 != 0 or mlp_hidden_dim % 8 != 0 or cols % 16 != 0:
+    return False
+  return down.mode != "per_block" or cols % 128 == 0
+
+
+def _find_flux2_parallel_targets(module: nn.Module) -> tuple[list[nn.Module], dict[str, int]]:
+  """Return patchable single-stream blocks and skip-reason counts without mutating ``module``."""
+
+  candidates = []
+  for _, parent in module.named_modules():
+    cls = parent.__class__
+    if (cls.__name__ == "Flux2ParallelSelfAttention" and cls.__module__.startswith("diffusers")
+        and not hasattr(parent, "_fp8_original_forward")):
+      candidates.append(parent)
+  if not candidates:
+    return [], {}
+
+  from diffusers.models.transformers.transformer_flux2 import (
+    Flux2ParallelSelfAttnProcessor,
+    Flux2SwiGLU,
+  )
+
+  stock_call = Flux2ParallelSelfAttnProcessor.__call__
+  source_supported = _source_matches_markers(stock_call, _FLUX2_PARALLEL_PROCESSOR_MARKERS)
+  swiglu_source_supported = _source_matches_markers(Flux2SwiGLU.forward,
+                                                    _FLUX2_SWIGLU_FORWARD_MARKERS)
+  registry_mod = sys.modules.get("cache_dit.distributed.transformers.async_ulysses.registry")
+  class_async_patched = (registry_mod is not None
+                         and registry_mod.AsyncUlyssesRegistry.get_original_method(
+                           Flux2ParallelSelfAttnProcessor, "__call__") is not None)
+
+  targets: list[nn.Module] = []
+  skipped: dict[str, int] = {}
+  for parent in candidates:
+    proj = getattr(parent, "to_qkv_mlp_proj", None)
+    down = getattr(parent, "to_out", None)
+    activation = getattr(parent, "mlp_act_fn", None)
+    reason = None
+    if not (_is_plain_w8a8_layer(proj) and _is_plain_w8a8_layer(down)):
+      # QW8A8Linear subclasses nn.Module, so a plain nn.Linear here is unquantized/excluded.
+      if isinstance(proj, nn.Linear) or isinstance(down, nn.Linear):
+        reason = "unquantized or excluded linear"
+      else:
+        reason = "TP-sharded or weight-only linear"
+    elif type(activation) is not Flux2SwiGLU or not isinstance(activation.gate_fn, nn.SiLU):
+      reason = "unexpected mlp activation"
+    elif not swiglu_source_supported:
+      reason = "upstream SwiGLU source changed"
+    elif not _detect_flux2_parallel_geometry(parent, down):
+      reason = "unsupported geometry or alignment"
+    elif type(getattr(parent, "processor", None)) is not Flux2ParallelSelfAttnProcessor:
+      reason = "non-stock attention processor"
+    else:
+      cp_cfg = getattr(parent.processor, "_cp_config", None)
+      if class_async_patched or getattr(cp_cfg, "ulysses_async", False):
+        reason = "async Ulysses patched processor"
+      elif not source_supported:
+        reason = "upstream processor source changed"
+    if reason is not None:
+      skipped[reason] = skipped.get(reason, 0) + 1
+    else:
+      targets.append(parent)
+  return targets, skipped
+
+
+def _patch_flux2_parallel_swiglu(targets: list[nn.Module], skipped: dict[str, int]) -> int:
+  """Patch matched single-stream ``Flux2ParallelSelfAttention`` modules with SwiGLU+concat.
+
+  Only non-TP plain linear layers with the exact stock ``Flux2ParallelSelfAttnProcessor``
+  (verified by both ``__call__`` identity and source fingerprint at installation) and no
+  async Ulysses patch are in ``targets``. At runtime the patched forward reverts to
+  ``self._fp8_original_forward`` if kwargs, training mode, dtype, processor instance type
+  or class-level ``__call__`` changed after installation.
+  """
+
+  if skipped:
+    logger.info("[FP8] FLUX.2 single-stream fused SwiGLU skipped on %d block(s): %s.",
+                sum(skipped.values()), skipped)
+  if not targets:
+    return 0
+
+  from diffusers.models.transformers.transformer_flux2 import Flux2ParallelSelfAttnProcessor
+
+  from .fused import flux2_parallel_swiglu_forward
+
+  _check_new_fp8_symbols(("fp8_quantize_swiglu_concat", ))
+  stock_cls = Flux2ParallelSelfAttnProcessor
+  stock_call = stock_cls.__call__
+  for parent in targets:
+    parent._fp8_original_forward = parent.forward
+
+    def _forward(self, hidden_states, attention_mask=None, image_rotary_emb=None, **kwargs):
+      if (self.training or kwargs or hidden_states.dtype != torch.bfloat16
+          or not hidden_states.is_cuda or type(self.processor) is not stock_cls
+          or stock_cls.__call__ is not stock_call):
+        return self._fp8_original_forward(
+          hidden_states,
+          attention_mask=attention_mask,
+          image_rotary_emb=image_rotary_emb,
+          **kwargs,
+        )
+      return flux2_parallel_swiglu_forward(self, hidden_states, attention_mask, image_rotary_emb)
+
+    parent.forward = types.MethodType(_forward, parent)
+  return len(targets)
+
+
 def apply_fused_mlp_passes(module: nn.Module) -> dict[str, int]:
   """Install every supported native FP8 fused-MLP pass and return target counts.
 
+  FLUX.2 target discovery and new-symbol preflight run before any pass mutates ``module``,
+  so a missing extension entry never leaves the module partially patched.
+
   :param module: Root module whose Linear descendants are already quantized.
-  :returns: Target counts keyed by ``gelu_mlp``, ``gelu_proj`` and ``swiglu``.
+  :returns: Target counts keyed by ``gelu_mlp``, ``gelu_proj``, ``swiglu`` (including
+    gate-first ``Flux2FeedForward`` on plain non-TP layers) and ``swiglu_parallel``
+    (single-stream ``Flux2ParallelSelfAttention`` with stock processor on non-TP layers).
   """
 
+  modules = list(module.modules())
+  ff_targets = [m for m in modules if _detect_flux2_feed_forward(m)]
+  par_targets, par_skipped = _find_flux2_parallel_targets(module)
+  if ff_targets:
+    _check_new_fp8_symbols(("fp8_quantize_swiglu_gate_first", ))
+  if par_targets:
+    _check_new_fp8_symbols(("fp8_quantize_swiglu_concat", ))
+
+  swiglu_parallel = _patch_flux2_parallel_swiglu(par_targets, par_skipped)
+  swiglu_flux2 = _patch_flux2_feed_forward(ff_targets)
+  if module.training and (swiglu_parallel or swiglu_flux2):
+    logger.warning("[FP8] Module is in training mode; FLUX.2 fused MLP passes defer to the "
+                   "original forward while self.training is True. Call .eval() for inference.")
   return {
     "gelu_mlp": _patch_gelu_mlp(module),
     "gelu_proj": _patch_gelu_projection(module),
-    "swiglu": _patch_swiglu(module),
+    "swiglu": _patch_swiglu(module) + swiglu_flux2,
+    "swiglu_parallel": swiglu_parallel,
   }
 
 

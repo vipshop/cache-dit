@@ -198,7 +198,8 @@ finally:
 | SGLang 全局 `attention_backend="sage_attn"` + Qwen | TE 输出全坏 | `StageVerificationError ... prompt_embeds ... total 106496 NaN values`（`[1,26,4096]`）→ 改 `component_attention_backends` 后消除 |
 | SGLang H3 原版 `enable_torch_compile=True` | VAE compile 崩溃 | `InternalTorchDynamoError: NotImplementedError`（`minimax_h3_video_vae/base_module.py` `_is_sm120()` → `getattr_and_trace`）；崩溃后 worker 会挂在 teardown 占 ~35 GiB/卡，需只按该 runner 子进程 PGID 清理 |
 | cache-dit H3 `tp_overlap=true` + `float8_per_row`（TorchAO） | 配置阶段 fail-fast | `ValueError: tp_overlap requires TP native FP8, SVDQ W8A8, or BF16 TensorParallelLinear layers, but none were found.`（未进入推理，守门预期失败） |
-| cache-dit Klein FP8 + `fp8_fused_mlp=true` | 量化收尾抛错 | 先打 `Quantized 100/100`（4B）/ `144/144`（9B），随后在 `quantization/fp8/quantize.py` 抛 `ValueError: fp8_fused_mlp=True found no supported GELU or SwiGLU MLP structures.` |
+| cache-dit Klein FP8（非 TP、stock processor）+ `fp8_fused_mlp=true` | 已支持，正常出图 | 4B/9B 分别匹配 `swiglu:10, swiglu_parallel:20`（30 层）/ `swiglu:16, swiglu_parallel:24`（40 层）；eager 约 1.06–1.07× 加速且与不开 fused MLP 逐像素一致（PSNR=inf、SSIM=1.0）；compile / FFPA8+compile 约 1.003–1.005× |
+| cache-dit Klein FP8 + `fp8_fused_mlp=true` 的跳过/报错边界 | `flux2_klein_fused` 部分跳过；TP 或无目标时报错；老 `.so` pass 安装时报错 | `flux2_klein_fused`：`swiglu_parallel=0` 并打 `[FP8] FLUX.2 single-stream fused SwiGLU skipped ... {'non-stock attention processor': ...}`（4B `swiglu:10`）；TP（`tp_overlap`/native TP/SP）下两条 FLUX.2 pass 不匹配 TP-sharded Linear，模块无其他可融合目标时抛 `ValueError: fp8_fused_mlp=True found no supported GELU or SwiGLU MLP structures.`；老 `.so` 缺 `fp8_quantize_swiglu_gate_first`/`fp8_quantize_swiglu_concat` 时抛带重编命令的 `RuntimeError` |
 
 ## 6. CPU / GPU generator 数值证据与代码坐标
 

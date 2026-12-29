@@ -217,6 +217,8 @@ void fp8_gemm_weight_only(const at::Tensor& a, const at::Tensor& b, const at::Te
 void register_fp8_ops(pybind11::module_& ops) {
   ops.def("fp8_quantize", &fp8_quantize);
   ops.def("fp8_quantize_swiglu", &fp8_quantize_swiglu);
+  ops.def("fp8_quantize_swiglu_gate_first", &fp8_quantize_swiglu_gate_first);
+  ops.def("fp8_quantize_swiglu_concat", &fp8_quantize_swiglu_concat);
   ops.def("fp8_gemm", &fp8_gemm);
   ops.def("fp8_gemm_activation", &fp8_gemm_activation);
   ops.def("fp8_quantize_gemm", &fp8_quantize_gemm);

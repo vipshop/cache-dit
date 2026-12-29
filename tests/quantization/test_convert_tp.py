@@ -741,7 +741,12 @@ def test_native_shard_dequantize_nvfp4_and_fused_mlp_skip(
 
   fp8_ff = FeedForward(QW8A8ShardLinear(16, 32, bias=False), QW8A8ShardLinear(32, 16, bias=False))
   fp4_ff = FeedForward(NVFP4ShardLinear(16, 32, bias=False), NVFP4ShardLinear(32, 16, bias=False))
-  assert apply_fp8_passes(fp8_ff) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert apply_fp8_passes(fp8_ff) == {
+    "gelu_mlp": 0,
+    "gelu_proj": 0,
+    "swiglu": 0,
+    "swiglu_parallel": 0
+  }
   assert apply_fp4_passes(fp4_ff) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
 
 
