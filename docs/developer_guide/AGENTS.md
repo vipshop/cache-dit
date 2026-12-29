@@ -21,6 +21,7 @@ Each skill is a `SKILL.md` router plus a `references/` folder, and works with an
 | [`cache-dit-downstream-compat`](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-downstream-compat) | Auditing downstream frameworks that call cache-dit: which symbols, signatures and runtime semantics they pin, and whether a refactor, registry change or bump breaks them. |
 | [`cache-dit-profiler`](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-profiler) | Profiling Cache-DiT pipelines with `ProfilerContext`, `cache_dit.generate --profile` or Nsight Systems, diagnosing common trace pitfalls, and repairing SM120 TP-Overlap / PDL traces. |
 | [`cache-dit-build-release`](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-build-release) | Cutting a release: build the pure-Python wheel and the `+cu13` CUDA-extension wheel, publish the PEP 503 wheel index and GitHub Release assets, upload to PyPI, and verify installs. |
+| [`cache-dit-mini-bench`](https://github.com/vipshop/cache-dit/tree/main/.agents/skills/cache-dit-mini-bench) | Running lightweight benchmarks and cross-framework comparisons against SGLang-Diffusion and vLLM-Omni: portable conda environment discovery (resolve prefixes dynamically, reuse a compatible existing env or create a new one when missing, no hardcoded machine paths), CPU vs CUDA generator and audio-RNG pitfalls, DBCache / native FP8 / `tp_overlap` / Sage2 compatibility, throughput and monthly-capacity formulas, semantic-labeled latency/throughput charts and combined comparison visuals (keyframes, side-by-side images, MP4/GIF), and automated table-to-figure numeric consistency checks. Delivers results and charts locally by default; uploading to `pr-assets` or creating/updating GitHub issues happens **only when the user explicitly asks** (issue-format reference: [issue #1615](https://github.com/vipshop/cache-dit/issues/1615)). |
 
 ## Install
 
@@ -68,6 +69,13 @@ gh skill install vipshop/cache-dit cache-dit-model-integration --allow-hidden-di
 
 # Review a pull request end to end.
 /cache-dit-code-review "Review PR #1234 and check the default path for regressions."
+
+# Run a lightweight benchmark and deliver local results/charts (no issue writes by default).
+/cache-dit-mini-bench "Benchmark MiniMax-H3 BF16 vs native FP8 + FFPA FP4 on 8 GPUs and show me the charts locally."
+/cache-dit-mini-bench "Compare Qwen-Image-2.1-Turbo with SGLang-Diffusion and vLLM-Omni on 1 GPU; reuse compatible existing conda envs."
+
+# Only when the user explicitly asks to publish to GitHub:
+/cache-dit-mini-bench "Upload these benchmark charts to pr-assets and update issue #1615."
 ```
 
 The prompt does not need to spell out the procedure: each skill starts with a route check (is this a new model, a second-pass optimization of a model diffusers already ships, a benchmark, or a fix?), then loads only the references that route needs.
