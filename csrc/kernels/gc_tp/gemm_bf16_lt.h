@@ -21,7 +21,10 @@ class Bf16LtGemm {
   Bf16LtGemm& operator=(Bf16LtGemm&& other) noexcept;
   ~Bf16LtGemm() noexcept { destroy(); }
 
-  bool init(int device_id, int m, int n, int k);
+  // When tune is false, skip stream-timing candidate benchmarking and use the top heuristic algo.
+  // Callers that build Plans lazily inside forward passes can pass tune=false to avoid host-side
+  // cudaEventSynchronize during cuBLASLt tuning.
+  bool init(int device_id, int m, int n, int k, bool tune = true);
   void run(cublasLtHandle_t lt_handle, const void* x, const void* w, void* out,
            cudaStream_t stream) const;
   void destroy() noexcept;

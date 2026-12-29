@@ -77,7 +77,7 @@ def test_local_weight_shards_requires_tp_or_a_text_encoder():
 
 
 def test_tp_overlap_validation_and_strify():
-  for tp_size in (2, 4):
+  for tp_size in (2, 4, 8):
     cfg = ParallelismConfig(tp_size=tp_size, tp_overlap=True)
     assert cfg.tp_overlap is True and cfg.strify() == f"TP{tp_size}_TPOV"
     assert "tp_overlap=True" in cfg.strify(True)
@@ -88,7 +88,7 @@ def test_tp_overlap_validation_and_strify():
   for bad in ("auto", None):
     with pytest.raises(ValueError, match="tp_overlap must be a bool"):
       ParallelismConfig(tp_size=2, tp_overlap=bad)  # type: ignore[arg-type]
-  for kwargs in ({"ulysses_size": 2}, {"tp_size": 8}):
+  for kwargs in ({"ulysses_size": 2}, {"tp_size": 16}):
     with pytest.raises(ValueError, match="tp_size in"):
       ParallelismConfig(tp_overlap=True, **kwargs)
 

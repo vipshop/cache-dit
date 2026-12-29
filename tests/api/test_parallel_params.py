@@ -246,6 +246,7 @@ def test_tp_overlap_cli_native_and_ray_forwarding(monkeypatch) -> None:
     ("tp=2,tp_overlap=false", False),
     ("tp=2,tp_overlap=true", True),
     ("tp=4,tp_overlap=true", True),
+    ("tp=8,tp_overlap=true", True),
     ("ulysses=2,tp=2,tp_overlap=true", True),
   ):
     assert resolve(["--parallel-config", text]).tp_overlap is expected
@@ -476,8 +477,8 @@ def test_syntax_errors_are_rejected_by_argparse(text, message, capsys) -> None:
   ("text=true,local_weight_shards=true", "requires tp > 1 or text=true"),
   ("ulysses=2,local_weight_shards=true", "requires tp > 1 or text=true"),
   ("tp=2,tp_overlap=auto", "Invalid --parallel-config 'tp_overlap=auto'"),
-  ("tp_overlap=true", "requires tp=2 or tp=4"),
-  ("tp=8,tp_overlap=true", "requires tp=2 or tp=4"),
+  ("tp_overlap=true", "requires tp in"),
+  ("tp=3,tp_overlap=true", "requires tp in"),
 ])
 def test_bad_values_are_rejected(text, message) -> None:
   with pytest.raises(ValueError, match=message):

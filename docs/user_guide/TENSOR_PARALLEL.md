@@ -22,3 +22,16 @@ cache_dit.enable_cache(
 
 
 Please note that we have alreay support <span style="color:#c77dff;">Hybrid Parallelism (CP/USP + TP)</span> for 💥**Large DiT's** transformer module. Please refer to [Hybrid 2D and 3D Parallelism](./HYBRID_PARALLEL.md) for more details.
+
+## SM120 TP communication overlap (`tp_overlap=True`)
+
+Setting `tp_overlap=True` opts into the native zero-DTensor TP runtime and overlaps rowwise `TensorParallelLinear` GEMMs with Copy Engine AllReduce over PCIe shared memory:
+
+| Precision (`quant_type`) | `tp_size=2` AR | `tp_size=4` AR | `tp_size=8` AR | 2D SP RS/AG |
+| :--- | :---: | :---: | :---: | :---: |
+| Unquantized BF16 | Yes | Yes | Yes | TP2 only |
+| Native FP8 (`float8_per_row`, `float8_per_tensor`, `float8_per_block`) | Yes | Yes | Yes | TP2 (`per_row`/`per_block` RS, `per_row`/`per_block` AG) |
+| Native NVFP4 (`nvfp4`, `backend=cache_dit`) | Yes | No | Yes | No |
+| SVDQ W8A8 (`svdq_fp8_*` / `svdq_w8a8_*`) | Yes | Yes | No (skipped by discovery) | TP2 only |
+
+TP8 uses a 4+4 two-island hierarchical Copy Engine protocol (intra-island 3-sender partial push to an island owner, symmetric cross-island exchange between `r` and `r ^ 4`, then island AllGather push) with hardware `cuStreamBatchMemOp_v2` flags and fixed tree summation `(((x0+x1)+x2)+x3) + (((x4+x5)+x6)+x7)`. TP8 overlap requires SM120 GPUs with Stream MemOp driver support (`cuStreamBatchMemOp_v2`, `cuMemcpyDtoDAsync_v2`); it does not support `tp_sequence_parallel=True`, SVDQ W4A4, or `nvfp4_weight_only` overlap (unsupported layer types are skipped during discovery, and `tp_overlap` raises `ValueError` if no eligible layers remain).

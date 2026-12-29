@@ -217,7 +217,7 @@ def get_args(parse: bool = True, ) -> argparse.ArgumentParser | argparse.Namespa
     "'vae=true', 'text=true', 'controlnet=true'. Plain 'tp=N' keeps the default PyTorch DTensor "
     "TP path. 'tp_overlap=true' or 'tp_sequence_parallel=true' explicitly opts into the native "
     "zero-DTensor TP runtime: 'tp_overlap=true' enables SM120 GEMM + PCIe AllReduce/RS/AG "
-    "overlap on TP2/TP4, and 'tp_sequence_parallel=true' enables 2D sequence parallelism inside "
+    "overlap on TP2/TP4/TP8, and 'tp_sequence_parallel=true' enables 2D sequence parallelism in "
     "the TP group. 'local_weight_shards=true' initializes supported TP weights from CPU slices. "
     "Ulysses and Ring options are accepted too.",
   )

@@ -109,7 +109,7 @@ void Bf16LtGemm::destroy() noexcept {
   output_layout_ = nullptr;
 }
 
-bool Bf16LtGemm::init(int device_id, int m, int n, int k) {
+bool Bf16LtGemm::init(int device_id, int m, int n, int k, bool tune) {
   destroy();
   cublasLtHandle_t lt_handle = at::cuda::getCurrentCUDABlasLtHandle();
   if (cublasLtMatmulDescCreate(&op_desc_, CUBLAS_COMPUTE_32F, CUDA_R_32F) !=
@@ -132,8 +132,8 @@ bool Bf16LtGemm::init(int device_id, int m, int n, int k) {
   }
 
   static std::mutex cache_mutex;
-  static std::map<std::tuple<int, int, int, int>, cublasLtMatmulAlgo_t> algo_cache;
-  const auto cache_key = std::make_tuple(device_id, m, n, k);
+  static std::map<std::tuple<int, int, int, int, int>, cublasLtMatmulAlgo_t> algo_cache;
+  const auto cache_key = std::make_tuple(device_id, m, n, k, tune ? 1 : 0);
   {
     std::lock_guard<std::mutex> lock(cache_mutex);
     const auto it = algo_cache.find(cache_key);
@@ -161,6 +161,20 @@ bool Bf16LtGemm::init(int device_id, int m, int n, int k) {
   if (heuristic_status != CUBLAS_STATUS_SUCCESS || num_candidates <= 0) {
     destroy();
     return false;
+  }
+
+  if (!tune) {
+    int best = 0;
+    for (int i = 0; i < num_candidates; ++i) {
+      if (candidates[i].state == CUBLAS_STATUS_SUCCESS) {
+        best = i;
+        break;
+      }
+    }
+    algo_ = candidates[best].algo;
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    algo_cache.emplace(cache_key, algo_);
+    return true;
   }
 
   algo_ = select_best_bf16_lt_algo(lt_handle, op_desc_, weight_layout_, input_layout_,

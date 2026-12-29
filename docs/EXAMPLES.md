@@ -106,9 +106,12 @@ projections; see
 [CPU weight requirements](user_guide/API_DOCS.md#parameter-description). A launch YAML sets
 `local_weight_shards: true` in its `parallel` section.
 
-On SM120 GPUs with native FP8 (`backend=cache_dit` or a native FP8 checkpoint), SVDQ W8A8
-(`svdq_fp8_*`), or unquantized BF16 `RowwiseParallel` layers, add `tp_overlap=true` (supports
-`tp=2` and `tp=4`, including hybrid CP+TP) to overlap rowwise GEMM with PCIe AllReduce:
+On SM120 GPUs with native FP8 (`backend=cache_dit` or a native FP8 checkpoint), native NVFP4
+(`nvfp4`, `tp=2`/`tp=8` AllReduce only), SVDQ W8A8 (`svdq_fp8_*`, `tp=2`/`tp=4`), or unquantized
+BF16 `RowwiseParallel` layers, add `tp_overlap=true` (supports `tp=2`, `tp=4` and `tp=8` for
+BF16/native FP8 AllReduce, including hybrid CP+TP) to overlap rowwise GEMM with PCIe AllReduce
+(TP8 uses 4+4 hierarchical Copy Engine AllReduce; see
+[Tensor Parallelism](user_guide/TENSOR_PARALLEL.md)):
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1 python3 -m cache_dit.generate \

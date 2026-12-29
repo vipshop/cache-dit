@@ -381,8 +381,8 @@ class ParallelismConfig:
 
     if not isinstance(self.tp_overlap, bool):
       raise ValueError(f"tp_overlap must be a bool, got {self.tp_overlap!r}.")
-    if self.tp_overlap and (not self.tp_enabled() or self.tp_size not in (2, 4)):
-      raise ValueError("tp_overlap=True requires tensor parallelism with tp_size in (2, 4).")
+    if self.tp_overlap and (not self.tp_enabled() or self.tp_size not in (2, 4, 8)):
+      raise ValueError("tp_overlap=True requires tensor parallelism with tp_size in (2, 4, 8).")
     if not isinstance(self.tp_sequence_parallel, bool):
       raise ValueError(f"tp_sequence_parallel must be a bool, got {self.tp_sequence_parallel!r}.")
     if self.tp_sequence_parallel and not self.tp_enabled():
