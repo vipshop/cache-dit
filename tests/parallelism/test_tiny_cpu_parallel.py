@@ -400,3 +400,180 @@ def test_v2_cfg_real_parallelism_config_mesh_group(tmp_path: Path) -> None:
     nprocs=4,
     join=True,
   )
+
+
+def _v2_cfg_seacache_config(rdt: float) -> DBCacheConfig:
+  return DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=1,
+    max_warmup_steps=0,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=rdt,
+    enable_seacache=True,
+    seacache_mode="flow",
+    # prod(feature_shape) == _SEQ (8): local tokens match global geometry, no CP gather needed.
+    seacache_feature_shape=(2, 4),
+    seacache_ab_schedule=tuple((0.9 - i * 0.05, 0.1 + i * 0.05) for i in range(8)),
+  )
+
+
+def _run_v2_seacache_cfg_hybrid_rank(rank: int, world_size: int, rendezvous: str) -> None:
+  torch.set_num_threads(1)
+  dist.init_process_group(
+    "gloo",
+    init_method=f"file://{rendezvous}",
+    rank=rank,
+    world_size=world_size,
+    timeout=_TIMEOUT,
+  )
+  try:
+    pc = ParallelismConfig(cfg_size=2, ulysses_size=2)
+    pc._maybe_init_cfg_meshes()
+    transformer = _build_tiny_flux()
+    enable_cache(transformer, cache_config=_v2_cfg_seacache_config(rdt=0.05))
+    transformer._parallelism_config = pc
+
+    manager = transformer._context_manager
+    my_branch_group = pc._flat_mesh.get_group()
+    orig_all_reduce = dist.all_reduce
+    orig_cfg_similarity = manager.cfg_parallel_similarity
+    orig_sea_similarity = manager.seacache_similarity
+    orig_similarity = manager.similarity
+    reduce_groups = []
+    cfg_pairs = []
+    sea_calls = []
+    sim_calls = []
+
+    def recording_all_reduce(tensor, *args, **kwargs):
+      group = kwargs.get("group", args[1] if len(args) > 1 else None)
+      reduce_groups.append(group)
+      return orig_all_reduce(tensor, *args, **kwargs)
+
+    def wrapped_cfg_similarity(t1, t2, *, threshold, process_group, prefix="Fn"):
+      cfg_pairs.append((t1.detach().clone(), t2.detach().clone(), process_group))
+      return orig_cfg_similarity(t1,
+                                 t2,
+                                 threshold=threshold,
+                                 process_group=process_group,
+                                 prefix=prefix)
+
+    def spy_sea(*args, **kwargs):
+      sea_calls.append(1)
+      return orig_sea_similarity(*args, **kwargs)
+
+    def spy_sim(*args, **kwargs):
+      sim_calls.append(1)
+      return orig_similarity(*args, **kwargs)
+
+    factor = 1.02 if rank < 2 else 1.50
+    with (
+        patch.object(dist, "all_reduce", recording_all_reduce),
+        patch.object(manager, "cfg_parallel_similarity", wrapped_cfg_similarity),
+        patch.object(manager, "seacache_similarity", spy_sea),
+        patch.object(manager, "similarity", spy_sim),
+        torch.no_grad(),
+    ):
+      transformer(**_inputs())
+      assert manager.get_important_condition_threshold() == 0.0
+      transformer(**_perturbed_step_input(factor))
+
+    expected_ranks = {0, 1} if rank < 2 else {2, 3}
+    assert reduce_groups, (rank, reduce_groups)
+    for g in reduce_groups:
+      assert g is not None and g is not dist.group.WORLD, (rank, g)
+      assert set(dist.get_process_group_ranks(g)) == expected_ranks, (rank, g)
+    assert cfg_pairs, (rank, len(cfg_pairs))
+    for _, _, pg in cfg_pairs:
+      assert pg is my_branch_group, (rank, pg)
+    assert sea_calls == [], (rank, sea_calls)
+    assert sim_calls == [], (rank, sim_calls)
+
+    # Outside the all_reduce patch: verify branch-scoped SEA diff ratio and decisions.
+    branch_cfg_pairs = [None, None]
+    dist.all_gather_object(branch_cfg_pairs, [(t1, t2) for t1, t2, _ in cfg_pairs],
+                           group=my_branch_group)
+    flat_branch_pairs = [pair for sublist in branch_cfg_pairs for pair in sublist]
+    branch_expected = _global_diff_ratio(flat_branch_pairs)
+
+    diffs = [v for v in manager.get_residual_diffs().values() if v >= 0.0]
+    assert diffs, (rank, manager.get_residual_diffs())
+    assert diffs[-1] == pytest.approx(branch_expected, rel=1e-5), (rank, diffs[-1], branch_expected)
+
+    cached = list(manager.get_cached_steps())
+    if rank < 2:
+      assert len(cached) >= 1, (rank, cached, branch_expected)
+    else:
+      assert cached == [], (rank, cached, branch_expected)
+  finally:
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
+def test_v2_seacache_cfg_hybrid_scopes_to_branch_group(tmp_path: Path) -> None:
+  """Cache v2 SeaCache reduces over each branch MP group; branch ranks hold identical inputs."""
+  mp.spawn(
+    _run_v2_seacache_cfg_hybrid_rank,
+    args=(4, str(tmp_path / "v2cfg-sea-hybrid-rendezvous")),
+    nprocs=4,
+    join=True,
+  )
+
+
+def _run_v2_seacache_pure_cfg_divergent_rank(rank: int, world_size: int, rendezvous: str) -> None:
+  torch.set_num_threads(1)
+  dist.init_process_group(
+    "gloo",
+    init_method=f"file://{rendezvous}",
+    rank=rank,
+    world_size=world_size,
+    timeout=_TIMEOUT,
+  )
+  try:
+    transformer = _build_tiny_flux()
+    enable_cache(transformer, cache_config=_v2_cfg_seacache_config(rdt=0.5))
+    transformer._parallelism_config = SimpleNamespace(cfg_size=2, _flat_mesh=_MeshView(1, None))
+
+    all_reduce_calls = []
+    sea_parallelized = []
+    orig_sea = transformer._context_manager.seacache_similarity
+
+    def spy_sea(t1, t2, *, threshold, parallelized=False, prefix="Fn"):
+      sea_parallelized.append(parallelized)
+      return orig_sea(t1, t2, threshold=threshold, parallelized=parallelized, prefix=prefix)
+
+    def forbidden_all_reduce(tensor, *args, **kwargs):
+      all_reduce_calls.append(1)
+      raise AssertionError(f"unexpected all_reduce on pure CFG SeaCache branch {rank}")
+
+    with (
+        patch.object(transformer._context_manager, "seacache_similarity", spy_sea),
+        patch.object(dist, "all_reduce", forbidden_all_reduce),
+        torch.no_grad(),
+    ):
+      transformer(**_inputs())
+      for k in range(1, 5):
+        scale = 1.0 if rank == 0 else (0.2 if k % 2 == 1 else 2.0)
+        transformer(**_perturbed_step_input(scale))
+
+    assert all_reduce_calls == []
+    assert sea_parallelized and all(p is False for p in sea_parallelized), (rank, sea_parallelized)
+    cached = list(transformer._context_manager.get_cached_steps())
+    if rank == 0:
+      assert len(cached) >= 1, (rank, cached)
+    else:
+      assert cached == [], (rank, cached)
+  finally:
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
+def test_v2_seacache_pure_cfg_no_world_collective_under_divergent_branches(tmp_path: Path) -> None:
+  """Pure CFG branches with SeaCache never all-reduce and keep independent decisions."""
+  mp.spawn(
+    _run_v2_seacache_pure_cfg_divergent_rank,
+    args=(2, str(tmp_path / "v2cfg-sea-pure-rendezvous")),
+    nprocs=2,
+    join=True,
+  )

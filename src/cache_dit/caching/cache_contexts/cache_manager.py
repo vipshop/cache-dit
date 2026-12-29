@@ -1277,6 +1277,64 @@ class CachedContextManager:
       prefix=prefix,
     )
 
+  @torch.compiler.disable
+  def seacache_cfg_parallel_similarity(
+    self,
+    t1: torch.Tensor,
+    t2: torch.Tensor,
+    *,
+    threshold: float,
+    process_group,
+    prefix: str = "Fn",
+  ) -> bool:
+    """Compare SEA-filtered probes over one CFG branch's MP subgroup.
+
+    Kept separate from `seacache_similarity` and `similarity` so both keep their signatures
+    and `comm_group` behavior for non-subgroup callers and downstream patches. The current
+    SEA indicator is built and cached under `_seacache_current_key` exactly like
+    `seacache_similarity`, then compared with the stored anchor via `cfg_parallel_similarity`
+    on `process_group`.
+
+    In the separate-CFG reuse branch this delegates to `seacache_similarity`, which reuses
+    the current step's computed diff without a similarity `all_reduce`; when `t2` is a local
+    CP/TP-SP token shard, restoring token geometry gathers only within the branch's CP/TP groups.
+
+    :param t1: Filtered indicator stored by the previous full-compute step.
+    :param t2: Current raw probe tensor, possibly holding a CP-local token shard.
+    :param threshold: Existing DBCache relative-L1 threshold.
+    :param process_group: MP process group spanning one conditioning branch.
+    :param prefix: Probe prefix used for buffers, diagnostics, and statistics.
+    :returns: Whether the filtered probes satisfy the threshold on this conditioning branch.
+    """
+    if threshold >= 1.0:
+      self.add_residual_diff(-1.0)
+      return True
+    if threshold <= 0.0:
+      self.add_residual_diff(-0.0)
+      return False
+    if all((
+        self.enable_separate_cfg(),
+        self.is_separate_cfg_step(),
+        not self.cfg_diff_compute_separate(),
+        self.get_current_step_residual_diff() is not None,
+    )):
+      return self.seacache_similarity(
+        t1,
+        t2,
+        threshold=threshold,
+        parallelized=False,
+        prefix=prefix,
+      )
+    current = self._build_seacache_indicator(t2)
+    self.set_buffer(self._seacache_current_key(prefix), current)
+    return self.cfg_parallel_similarity(
+      t1,
+      current,
+      threshold=threshold,
+      process_group=process_group,
+      prefix=prefix,
+    )
+
   def _debugging_set_buffer(self, prefix):
     if logger.isEnabledFor(logging.DEBUG):
       logger.debug(f"set {prefix}, "
@@ -1637,13 +1695,26 @@ class CachedContextManager:
     if self.is_seacache_enabled():
       # SeaCache compares a probe against a filtered anchor of another shape on purpose, so the
       # comparability guard must not run here (it would skip the SeaCache bookkeeping too).
-      can_cache = prev_states_tensor is not None and self.seacache_similarity(
-        prev_states_tensor,
-        states_tensor,
-        threshold=threshold,
-        parallelized=parallelized,
-        prefix=prefix,
-      )
+      # Like DBCache below, a branch MP group must reduce inside that subgroup instead of
+      # falling back to `similarity` (`comm_group`, WORLD when unset). Keep the public
+      # `seacache_similarity` signature unchanged for all non-subgroup callers.
+      can_cache = prev_states_tensor is not None
+      if can_cache and process_group is not None:
+        can_cache = self.seacache_cfg_parallel_similarity(
+          prev_states_tensor,
+          states_tensor,
+          threshold=threshold,
+          process_group=process_group,
+          prefix=prefix,
+        )
+      elif can_cache:
+        can_cache = self.seacache_similarity(
+          prev_states_tensor,
+          states_tensor,
+          threshold=threshold,
+          parallelized=parallelized,
+          prefix=prefix,
+        )
     else:
       # Short-circuit in the original order: no previous value, then comparability, then diff.
       # A CFG branch takes the dedicated subgroup method so the shared

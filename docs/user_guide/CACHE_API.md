@@ -581,7 +581,7 @@ These case studies demonstrate that even with relatively high thresholds (such a
 
 $$G_t(f)=\frac{a_tS_x(f)}{a_t^2S_x(f)+b_t^2},\qquad \widetilde{\Delta}=\operatorname{RelL1}(\mathcal P(G_{prev},I_{prev}),\mathcal P(G_t,I_t))$$
 
-The default `enable_seacache=False` preserves the original DBCache path, patchable `similarity()` function, buffers, artifact names, and decisions. The dedicated `seacache_similarity()` entry is selected only when explicitly enabled. Fn/Bn, cached values, warmup, masks, calibrators, and all cache guards are unchanged.
+The default `enable_seacache=False` preserves the original DBCache path, patchable `similarity()` function, buffers, artifact names, and decisions. The dedicated `seacache_similarity()` entry is selected only when explicitly enabled. When `enable_seacache=True` and `can_cache` receives a non-`None` `process_group` (a mode-independent rule: cache v2 supplies each branch's MP group automatically when running on an initialized `cfg_size == 2` `_flat_mesh` spanning multiple ranks, and any caller — including v1 — that passes `process_group` to `can_cache` gets the same subgroup routing), `can_cache` routes the comparison to `seacache_cfg_parallel_similarity()` so SEA indicator statistics are reduced inside that branch's MP subgroup; `seacache_similarity()` and `similarity()` keep their upstream signatures and their default/non-subgroup behavior is unchanged. Fn/Bn, cached values, warmup, masks, calibrators, and all cache guards are unchanged.
 
 ```python
 from cache_dit import DBCacheConfig
