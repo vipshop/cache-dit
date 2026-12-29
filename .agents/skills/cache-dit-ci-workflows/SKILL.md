@@ -29,14 +29,14 @@ user-invocable: true
 |---|---|---|---|---|---|
 | `build-wheel.yml` | `Build Wheel` | push/PR → main、dispatch | `build` | `python -m build --no-isolation --wheel`，产纯 Python wheel 并上传 artifact `cache-dist-wheel-py3.12`（15 天）。`fetch-depth: 0` + `fetch-tags: true` 供 `setuptools_scm` 取版本 | 54s |
 | `cpu-tests.yml` | `Run CPU Tests` | push/PR → main、**`workflow_run: Build Wheel`**、dispatch | `Basic_CPU_Tests` | 4 个 api 测试：`test_forward_pattern` / `test_refresh_context` / `test_taylorseers` / `test_load_configs`，命令 `cd tests && pytest api/x.py -v -s -x`（**带 `-x`**）。`workflow_run` 时下载上面的 wheel，否则 `pip install -e . --no-build-isolation` | 2m5s |
-| `cache-stability-tests.yml` | `Run Cache Stability Tests` | push/PR → main、dispatch | `Cache_Stability_CPU_Tests` | 54 个 caching 稳定性/calibrator/参数与 block adapter 契约测试文件（main 上已有 7 个含 `test_cache_v1_inplace.py`，2026-12-29 扩容再加 47 个），一文件一 step，**不带 `-x`**，`install_deps` 额外装纯 Python 的 `einops>=0.8.1`（不装 `accelerate`/`ray`/`torchao`/`soundfile`），`timeout-minutes: 20`，job 级 HF 离线 | 扩容后本地 54 文件累计 ~6.4min（扩容前 GitHub job 1m57s） |
+| `cache-stability-tests.yml` | `Run Cache Stability Tests` | push/PR → main、dispatch | `Cache_Stability_CPU_Tests` | 54 个 caching 稳定性/calibrator/参数与 block adapter 契约测试文件（main 上已有 7 个含 `test_cache_v1_inplace.py`，2026-12-29 扩容再加 47 个），一文件一 step，**不带 `-x`**，`install_deps` 额外装 `einops>=0.8.1` 和 `accelerate>=1.0`（不装 `ray`/`torchao`/`soundfile`），`timeout-minutes: 20`，job 级 HF 离线 | 扩容后本地 54 文件累计 ~6.4min（扩容前 GitHub job 1m57s） |
 | `pre-commit.yml` | `pre-commit` | push/PR → main、dispatch（**无 `paths-ignore`**） | `pre-commit` | `pre-commit/action@v3.0.1`，跑 check-yaml / yapf / flake8 / pydocstyle / docformatter / clang-format | 1m43s |
 | `check-mkdocs.yml` | `Check MkDocs Build` | push/PR → main、dispatch，**忽略 `.github/**`** | `build` | `mkdocs build --strict` + grep 闸门（出现 WARNING/ERROR 即失败）。mkdocs 钉 `1.6.1`、material 钉 `9.7.1` | — |
 | `issue.yml` | `issues` | 每周 cron | `close-issues` | `actions/stale@v9`，1024 天后标 stale/关闭；PR 不处理 | — |
 
 `cpu-tests.yml` 与 `cache-stability-tests.yml` 的覆盖互不重叠：`cpu-tests.yml` 管 forward pattern / refresh / TaylorSeer / YAML 加载，
 `cache-stability-tests.yml` 管 caching 生命周期、判定边界、calibrator reset、cache/CLI 参数配置与 block adapter 契约。
-扩容后（2026-12-29）`cache-stability-tests.yml` 的 54 个文件共 **635 个 test 函数 / 1012 个用例**（54 个文件在干净 CI 依赖 venv 各自运行合计 1007 passed + 5 skipped，均为 CUDA/accelerate/soundfile 等条件跳过，无整文件 skip），干净 CI 依赖 venv（torch 2.16.0+cpu、diffusers 0.43.0、transformers 5.27.1、pytest 9.2.0）在本机 1 核 CPU 上累计约 382s（53 步连跑 376s + `test_cache_v1_inplace.py` 约 6s；按本地/GitHub 耗时比例估算 GitHub job 预计 ~8min、对 20min 超时约有 2x 余量）。扩容时实测排除了缺 `soundfile`/`torchao` 必红的 `test_stable_audio_3_adapter.py`、`test_parallel_params.py`、`test_launch_config.py`（若后续要收编，需另配含对应依赖的 workflow 或单独装依赖 step）。
+截至 2026-12-29（#1616 后、CI 加 `accelerate` 专项），`cache-stability-tests.yml` 的 54 个文件共 **658 个 `def test_`（含类方法口径）/ 1049 个收集用例**：在干净核心依赖 venv（不装 `accelerate`）逐文件隔离运行合计 `1044 passed + 5 skipped`；装 `accelerate` 后 `cache-stability-tests.yml` 与 `cache-v2-tests.yml` 两条 lane 的本地实测分别为 **`1046 passed + 3 skipped`**（54 文件）与 **`750 passed + 5 skipped`**（13 文件），11 个原先因缺 `accelerate` 静默 skip 的 CPU 用例（`test_auto_block_adapter.py` 7 个、`test_cache_v2_quant_offload.py` 2 个、`test_qwenimage_controlnet_adapter.py` 2 个）全部转为通过；剩余 skip 均为 `soundfile`、CUDA-only（`F.grouped_mm`/设备/accelerator 门）或 flex attention 条件跳过，无整文件 skip。两条 lane 的 `Verify cache_dit installation` 同时断言 `torch.version.cuda is None` 防止 `accelerate` 解析变更把 CPU torch 换成 CUDA wheel；它们也不再覆盖 `_accelerate_is_availble=False` 的 adapter 路径（False 分支仍由 `cpu-tests.yml` / `model-cache-cpu-tests.yml` / `distributed-cpu-tests.yml` 等最小依赖 lane 部分覆盖）。干净 CI 依赖 venv（torch 2.16.0+cpu、diffusers 0.43.0、transformers 5.27.1、pytest 9.2.0）在本机 1 核 CPU 上 54 文件累计约 390s（加 `accelerate` 后）或更早裸依赖口径约 382s，GitHub job 对 20min 超时约有 2x 以上余量。扩容时实测排除了缺 `soundfile`/`torchao` 必红的 `test_stable_audio_3_adapter.py`、`test_parallel_params.py`、`test_launch_config.py`（若后续要收编，需另配含对应依赖的 workflow 或单独装依赖 step）。
 
 ## 2. 本地复现 CI
 
@@ -104,7 +104,7 @@ conda run -n <env> python -c "import sys, torch; print(sys.executable, torch.__v
 - **不修改既有 workflow**（`cpu-tests.yml`、`build-wheel.yml` 等一律不动）；新增 = **新建文件**
   `.github/workflows/<name>.yml`，并在文件头注释里写明它覆盖哪些测试、不许被扩张成第二个
   `cpu-tests.yml`。用户明确要求过"不要把新测试加进 `cpu-tests.yml`"。
-  （例外说明：2026-12-29 `cache-stability-tests.yml` 扩至 54 文件并加一行 `einops` 是用户明确授权的一次性专项，不构成一般先例。）
+  （例外说明：2026-12-29 `cache-stability-tests.yml` 扩至 54 文件并加 `einops`、以及当日经用户明确授权给 `cache-v2-tests.yml` / `cache-stability-tests.yml` 安装 `accelerate` 均为一次性专项，不构成一般先例。）
 - **只选新文件**：`path: .github/workflows/<name>.yml`，不要顺手改无关 workflow。
 
 ### 3.2 模板

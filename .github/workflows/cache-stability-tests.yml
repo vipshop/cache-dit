@@ -18,7 +18,10 @@
 # (keep the list above in sync with the steps below). This file is deliberately narrower
 # than cpu-tests.yml: source install instead of a wheel artifact, a hard job timeout, and an
 # offline HF environment. einops is installed explicitly for adapter suites whose modules or
-# planners require it (same as distributed-cpu-tests.yml).
+# planners require it (same as distributed-cpu-tests.yml). `accelerate>=1.0` is also installed
+# so the `accelerate.hooks` CPU tests in test_qwenimage_controlnet_adapter.py do not silently
+# `importorskip("accelerate.hooks")`; this lane therefore is not a minimal-deps lane (minimal-deps
+# coverage stays on cpu-tests.yml, model-cache-cpu-tests.yml and distributed-cpu-tests.yml).
 # pytest >= 9.1 is required: caplog only captures loggers with propagate=False from 9.1.0 on
 # (pytest#3697), and cache-dit sets propagate=False on every logger.
 # No -x on purpose: each file reports every failure instead of stopping at the first one.
@@ -87,11 +90,13 @@ jobs:
           pip install packaging wheel ninja cmake setuptools setuptools_scm
           pip install "einops>=0.8.1"
           pip install -e . --no-build-isolation
+          pip install "accelerate>=1.0"
 
       - name: Verify cache_dit installation
         id: verify
         run: |
           python -c "import cache_dit; print(f'cache_dit imported successfully, version: {cache_dit.__version__}')"
+          python -c "import torch; assert torch.version.cuda is None, f'Expected CPU-only torch, got {torch.__version__} with CUDA {torch.version.cuda}'"
 
       - name: Run Cache Lifecycle CPU Tests (pytest)
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}

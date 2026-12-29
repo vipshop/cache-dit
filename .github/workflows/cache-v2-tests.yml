@@ -8,6 +8,10 @@
 # pytest >= 9.1 is required: caplog only captures loggers with propagate=False from 9.1.0 on
 # (pytest#3697), and cache-dit sets propagate=False on every logger.
 # No -x on purpose: each file reports every failure instead of stopping at the first one.
+# `accelerate>=1.0` is installed explicitly so CPU offload tests in test_auto_block_adapter.py
+# and test_cache_v2_quant_offload.py do not silently `importorskip("accelerate")` in CI. With it,
+# cache-dit's `_accelerate_is_availble` path is active on this lane; minimal-deps coverage stays
+# on cpu-tests.yml, model-cache-cpu-tests.yml and distributed-cpu-tests.yml.
 name: Run Cache V2 Tests
 
 on:
@@ -72,11 +76,13 @@ jobs:
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install packaging wheel ninja cmake setuptools setuptools_scm
           pip install -e . --no-build-isolation
+          pip install "accelerate>=1.0"
 
       - name: Verify cache_dit installation
         id: verify
         run: |
           python -c "import cache_dit; print(f'cache_dit imported successfully, version: {cache_dit.__version__}')"
+          python -c "import torch; assert torch.version.cuda is None, f'Expected CPU-only torch, got {torch.__version__} with CUDA {torch.version.cuda}'"
 
       - name: Run Cache V2 Core CPU Tests (pytest)
         if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
