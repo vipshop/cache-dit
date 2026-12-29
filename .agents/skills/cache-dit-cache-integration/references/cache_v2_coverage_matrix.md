@@ -49,6 +49,16 @@
 > `cache-v2-tests.yml` 13 文件加 SeaCache/boundaries 共 15 文件在 `cdit` 与裸依赖模拟下均 15/15 通过；Code-Review 后另补跑
 > `test_cache_lifecycle.py`（148 passed）、`test_cache_params.py`（52）、`test_refresh_context.py`（19）、`test_cache_v2_models.py`（53）亦全过。
 >
+> 2026-12-29 v2 SeaCache hybrid `cfg×mp` 分支子组归约修复（R31 残留④收口）：`cache_manager.py` 新增独立
+> `seacache_cfg_parallel_similarity`（常规分支沿用 `_seacache_current_key` 写入/清理生命周期，改用 `cfg_parallel_similarity`
+> 在分支 MP 子组归约 SEA indicator 统计量；separate-CFG 复用步复用已算 diff、不做相似度 `all_reduce`；`threshold>=1`/`<=0` 哨兵
+> 与原 `seacache_similarity` 顺序一致），`can_cache` 仅在 `process_group is not None` 时走它，`seacache_similarity`/`similarity`
+> 签名与旧非子组路径不变。触发条件仍为 `cfg_size==2` 且 `_flat_mesh` 已初始化且 `size()>1`；纯 CFG 零通信、外来无 `_flat_mesh`
+> metadata 与内建 `enable_cfg_parallel` 拒 v2 边界不变。测试均在既有 CI 文件（未改任何 workflow）：翻转
+> `test_v2_cfg_seacache_hybrid_uses_branch_process_group` 并新增 4 个单测函数（共 5 函数 / 7 用例），`test_cache_v2.py` 在 rebase 前
+> 单独分支为 144 passed，rebase 叠加前序原地改守卫 PR 后全文件为 190 passed；
+> `test_tiny_cpu_parallel.py` 新增 2 条真实 Gloo（4-rank 子组 diff/判决隔离 + 2-rank 纯 CFG 零 `all_reduce`）。
+>
 > 范围：`DBCacheConfig(mode="v2")` 与 **并行（CP / TP / USP / CP+TP）、量化、layerwise offload、
 > 更多模型 E2E** 的覆盖性支持与验收矩阵。`fullgraph=True` / CUDA Graph 在 v1 下也难支持，
 > 不是 v2 专属缺口，当前与未来均不作为支持目标；SoftCache 不在 cache v2 支持范围（后续不再

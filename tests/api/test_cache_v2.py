@@ -1825,36 +1825,281 @@ def test_v2_cfg_uninitialized_flat_mesh_keeps_legacy_parallelized_path(
     cache_dit.disable_cache(adapter)
 
 
-def test_v2_cfg_seacache_hybrid_keeps_similarity_fallback(monkeypatch):
-  # Known remaining boundary: SeaCache's `can_cache` branch calls `seacache_similarity`
-  # (which delegates to `similarity` with `parallelized` and `comm_group`) and does not
-  # consume `process_group`; in hybrid cfg x MP it still reduces over `comm_group` (WORLD
-  # when unset). Pinned so a future SeaCache fix intentionally updates this expectation.
-  branch_group = object()
-  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
-  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
-  cfg = DBCacheConfig(
+def _seacache_branch_config(rdt=0.5, max_continuous_cached_steps=-1):
+  return DBCacheConfig(
     mode="v2",
     Fn_compute_blocks=1,
     Bn_compute_blocks=1,
     max_warmup_steps=0,
     max_cached_steps=-1,
-    max_continuous_cached_steps=1,
-    residual_diff_threshold=0.5,
+    max_continuous_cached_steps=max_continuous_cached_steps,
+    residual_diff_threshold=rdt,
     enable_seacache=True,
     seacache_feature_shape=(2, 3),
     seacache_ab_schedule=tuple((0.9 - i * 0.05, 0.1 + i * 0.05) for i in range(8)),
   )
+
+
+def test_v2_cfg_seacache_hybrid_uses_branch_process_group(monkeypatch):
+  # Hybrid cfg x MP with an initialized `_flat_mesh` must reduce SeaCache indicators over
+  # the branch MP group, never through `similarity` (WORLD when `comm_group` is unset).
+  branch_group = object()
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cfg = _seacache_branch_config(rdt=0.5, max_continuous_cached_steps=1)
   cache_dit.enable_cache(adapter, cache_config=cfg)
   transformer._parallelism_config = SimpleNamespace(cfg_size=2,
                                                     _flat_mesh=_FakeBranchMesh(2, branch_group))
   observed = _spy_v2_similarity_collectives(monkeypatch, transformer)
+  manager = transformer._context_manager
+  seacache_calls = []
+  orig_seacache_similarity = manager.seacache_similarity
+
+  def spy_seacache_similarity(*args, **kwargs):
+    seacache_calls.append(kwargs)
+    return orig_seacache_similarity(*args, **kwargs)
+
+  monkeypatch.setattr(manager, "seacache_similarity", spy_seacache_similarity)
+  coordinator = _coordinator(transformer)
+  prefix = f"{coordinator.blocks_name}_Fn_residual"
   try:
     for _ in range(4):
       transformer(**_inputs(ForwardPattern.Pattern_3))
-    assert observed["cfg_process_groups"] == []
+    assert observed["cfg_process_groups"]
+    assert all(g is branch_group for g in observed["cfg_process_groups"])
+    assert observed["similarity_parallelized"] == []
     assert observed["all_reduce_groups"]
-    assert all(g is None for g in observed["all_reduce_groups"])
+    assert all(g is branch_group for g in observed["all_reduce_groups"])
+    assert seacache_calls == []
+    assert coordinator.total_apply_cache_calls >= 1
+    assert manager.get_seacache_Fn_buffer(prefix) is not None
+    assert manager.get_buffer(manager._seacache_current_key(prefix)) is None
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_seacache_pure_cfg_branch_never_reduces_over_world(monkeypatch):
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_seacache_branch_config(rdt=0.5))
+  transformer._parallelism_config = SimpleNamespace(cfg_size=2, _flat_mesh=_FakeBranchMesh(1, None))
+  manager = transformer._context_manager
+  sea_parallelized = []
+  cfg_calls = []
+  orig_sea = manager.seacache_similarity
+  orig_cfg = manager.cfg_parallel_similarity
+
+  def spy_sea(t1, t2, *, threshold, parallelized=False, prefix="Fn"):
+    sea_parallelized.append(parallelized)
+    return orig_sea(t1, t2, threshold=threshold, parallelized=parallelized, prefix=prefix)
+
+  def spy_cfg(*args, **kwargs):
+    cfg_calls.append(1)
+    return orig_cfg(*args, **kwargs)
+
+  forbidden = []
+
+  def no_all_reduce(*args, **kwargs):
+    forbidden.append(1)
+    raise AssertionError("pure CFG SeaCache must not all_reduce")
+
+  monkeypatch.setattr(manager, "seacache_similarity", spy_sea)
+  monkeypatch.setattr(manager, "cfg_parallel_similarity", spy_cfg)
+  monkeypatch.setattr(dist, "all_reduce", no_all_reduce)
+  try:
+    for _ in range(3):
+      with torch.no_grad():
+        transformer(**_inputs(ForwardPattern.Pattern_3))
+    assert sea_parallelized and all(p is False for p in sea_parallelized)
+    assert cfg_calls == []
+    assert forbidden == []
+    assert _coordinator(transformer)._is_parallelized() is False
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+@pytest.mark.parametrize("mode_name", ["default", "foreign_metadata", "uninitialized_mesh"])
+def test_v2_seacache_non_subgroup_keeps_patchable_similarity_path(monkeypatch, mode_name):
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  transformer._is_parallelized = mode_name != "default"
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_seacache_branch_config(rdt=0.5))
+  expected_parallelized = False
+  if mode_name == "foreign_metadata":
+    transformer._parallelism_config = SimpleNamespace(cfg_size=2)
+    expected_parallelized = True
+  elif mode_name == "uninitialized_mesh":
+    transformer._parallelism_config = SimpleNamespace(cfg_size=2, _flat_mesh=None)
+    expected_parallelized = True
+  manager = transformer._context_manager
+  sea_calls = []
+  sim_parallelized = []
+  orig_sea = manager.seacache_similarity
+  orig_sim = manager.similarity
+
+  def spy_sea(t1, t2, *, threshold, parallelized=False, prefix="Fn"):
+    sea_calls.append(parallelized)
+    return orig_sea(t1, t2, threshold=threshold, parallelized=parallelized, prefix=prefix)
+
+  def spy_sim(t1, t2, *, threshold, parallelized=False, prefix="Fn"):
+    sim_parallelized.append(parallelized)
+    return orig_sim(t1, t2, threshold=threshold, parallelized=parallelized, prefix=prefix)
+
+  def fail_subgroup(*args, **kwargs):
+    raise AssertionError("seacache_cfg_parallel_similarity must not run without process_group")
+
+  monkeypatch.setattr(manager, "seacache_similarity", spy_sea)
+  monkeypatch.setattr(manager, "similarity", spy_sim)
+  monkeypatch.setattr(manager, "seacache_cfg_parallel_similarity", fail_subgroup, raising=False)
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 1)
+  try:
+    for _ in range(2):
+      with torch.no_grad():
+        transformer(**_inputs(ForwardPattern.Pattern_3))
+    assert sea_calls and all(p is expected_parallelized for p in sea_calls)
+    assert sim_parallelized and all(p is expected_parallelized for p in sim_parallelized)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_seacache_cfg_parallel_similarity_sentinels_and_reuse(monkeypatch):
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_seacache_branch_config(rdt=0.5))
+  try:
+    with torch.no_grad():
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+    manager = transformer._context_manager
+    prefix = f"{_coordinator(transformer).blocks_name}_Fn_residual"
+    current_key = manager._seacache_current_key(prefix)
+    branch_group = object()
+
+    recorded = []
+    orig_add = manager.add_residual_diff
+
+    def spy_add(value):
+      recorded.append(value)
+      return orig_add(value)
+
+    ar_calls = []
+
+    def record_all_reduce(tensor, *args, **kwargs):
+      group = kwargs.get("group", args[1] if len(args) > 1 else None)
+      ar_calls.append(group)
+      if tensor.dtype == torch.int32:
+        tensor.fill_(0)
+      return None
+
+    monkeypatch.setattr(manager, "add_residual_diff", spy_add)
+    monkeypatch.setattr(dist, "all_reduce", record_all_reduce)
+
+    # threshold >= 1.0 and <= 0.0 sentinels return before building any indicator.
+    assert manager.seacache_cfg_parallel_similarity(torch.ones(1, 6, 4),
+                                                    torch.ones(1, 8, 4),
+                                                    threshold=1.0,
+                                                    process_group=branch_group,
+                                                    prefix=prefix) is True
+    assert recorded == [-1.0] and ar_calls == []
+    assert manager.seacache_cfg_parallel_similarity(torch.ones(1, 6, 4),
+                                                    torch.ones(1, 8, 4),
+                                                    threshold=0.0,
+                                                    process_group=branch_group,
+                                                    prefix=prefix) is False
+    assert recorded == [-1.0, -0.0] and ar_calls == []
+    assert manager.get_buffer(current_key) is None
+
+    # Comparability MIN reduced to 0 over the branch group returns -2.0 with no SUM pass.
+    manager.remove_buffer(current_key)
+    assert manager.seacache_cfg_parallel_similarity(torch.ones(1, 6, 4),
+                                                    torch.ones(1, 6, 4),
+                                                    threshold=0.5,
+                                                    process_group=branch_group,
+                                                    prefix=prefix) is False
+    assert recorded[-1] == -2.0
+    assert ar_calls == [branch_group]
+    assert manager.get_buffer(current_key) is not None
+    manager.remove_buffer(current_key)
+
+    # Separate-CFG reuse branch reuses the computed diff without diff reduction.
+    recorded.clear()
+    ar_calls.clear()
+    build_calls = []
+    orig_build = manager._build_seacache_indicator
+
+    def spy_build(*args, **kwargs):
+      build_calls.append(1)
+      return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "enable_separate_cfg", lambda: True)
+    monkeypatch.setattr(manager, "is_separate_cfg_step", lambda: True)
+    monkeypatch.setattr(manager, "cfg_diff_compute_separate", lambda: False)
+    monkeypatch.setattr(manager, "get_current_step_residual_diff", lambda: 0.12)
+    monkeypatch.setattr(manager, "_build_seacache_indicator", spy_build)
+    sentinel_key = manager._seacache_current_key(prefix)
+    manager.set_buffer(sentinel_key, torch.ones(2))
+    assert manager.seacache_cfg_parallel_similarity(torch.ones(1, 6, 4),
+                                                    torch.ones(1, 6, 4),
+                                                    threshold=0.2,
+                                                    process_group=branch_group,
+                                                    prefix=prefix) is True
+    assert manager.seacache_cfg_parallel_similarity(torch.ones(1, 6, 4),
+                                                    torch.ones(1, 6, 4),
+                                                    threshold=0.05,
+                                                    process_group=branch_group,
+                                                    prefix=prefix) is False
+    assert recorded == [0.12, 0.12]
+    assert ar_calls == [] and build_calls == []
+    # Reuse must neither build indicators nor overwrite the current-probe key.
+    assert torch.equal(manager.get_buffer(sentinel_key), torch.ones(2))
+    manager.remove_buffer(sentinel_key)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_cfg_seacache_hybrid_miss_updates_anchor_and_clears_current(monkeypatch):
+  """A subgroup SeaCache miss must consume its cached current indicator into the anchor."""
+  branch_group = object()
+  transformer = _ToyTransformer(ForwardPattern.Pattern_3)
+  adapter = _adapter(transformer, ForwardPattern.Pattern_3)
+  cache_dit.enable_cache(adapter, cache_config=_seacache_branch_config(rdt=1e-4))
+  transformer._parallelism_config = SimpleNamespace(cfg_size=2,
+                                                    _flat_mesh=_FakeBranchMesh(2, branch_group))
+  _spy_v2_similarity_collectives(monkeypatch, transformer)
+  manager = transformer._context_manager
+  prefix = f"{_coordinator(transformer).blocks_name}_Fn_residual"
+  built = []
+  orig_build = manager._build_seacache_indicator
+  subgroup_calls = []
+  orig_subgroup = getattr(manager, "seacache_cfg_parallel_similarity", None)
+
+  def spy_build(tensor):
+    out = orig_build(tensor)
+    built.append(out)
+    return out
+
+  def spy_subgroup(*args, **kwargs):
+    subgroup_calls.append(1)
+    return orig_subgroup(*args, **kwargs)
+
+  monkeypatch.setattr(manager, "_build_seacache_indicator", spy_build)
+  monkeypatch.setattr(manager, "seacache_cfg_parallel_similarity", spy_subgroup, raising=False)
+  try:
+    with torch.no_grad():
+      transformer(**_inputs(ForwardPattern.Pattern_3))
+      current_key = manager._seacache_current_key(prefix)
+      anchor0 = manager.get_seacache_Fn_buffer(prefix).clone()
+      assert anchor0 is not None
+      built.clear()
+      # Perturbed input with tiny rdt enters the subgroup branch, stores `current` under
+      # `current_key` and then misses; `set_Fn_buffer` must reuse that cached indicator.
+      transformer(**_inputs(ForwardPattern.Pattern_3, scale=1.4))
+    assert subgroup_calls == [1], subgroup_calls
+    assert _coordinator(transformer).total_apply_cache_calls == 0
+    assert len(built) == 1, len(built)
+    anchor1 = manager.get_seacache_Fn_buffer(prefix)
+    assert anchor1 is not None and torch.equal(anchor1, built[-1])
+    assert not torch.equal(anchor1, anchor0)
+    assert manager.get_buffer(current_key) is None
   finally:
     cache_dit.disable_cache(adapter)
 

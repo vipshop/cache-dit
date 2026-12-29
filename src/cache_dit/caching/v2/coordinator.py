@@ -460,8 +460,8 @@ class BlockCoordinator:
     config = getattr(self.transformer, "_parallelism_config", None)
     if getattr(config, "cfg_size", None) == 2 and getattr(config, "_flat_mesh", None) is not None:
       # Only route pure CFG (size-1 `_flat_mesh`) to no-collective local similarity.
-      # With a branch MP group, `process_group` also routes `can_cache` through
-      # `cfg_parallel_similarity` (SeaCache's own branch still uses `parallelized`).
+      # With a branch MP group, `process_group` routes `can_cache` to subgroup reduction
+      # (`cfg_parallel_similarity` for DBCache, `seacache_cfg_parallel_similarity` for SeaCache).
       return self._cache_process_group() is not None
     return bool(
       getattr(self.transformer, "_is_parallelized", False)
