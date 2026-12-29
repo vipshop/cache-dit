@@ -524,8 +524,9 @@ class BlockAdapter:
     :param check_suffixes: Whether to restrict candidate blocks to `allow_suffixes`.
     :param kwargs: Additional pattern-matching options such as `forward_pattern`,
       `check_forward_pattern`, and `blocks_policy`.
-
-    :returns: A tuple `(blocks, blocks_name)` for the selected `ModuleList`.
+    :returns: A tuple `(blocks, blocks_name)` for the selected non-empty `ModuleList` (empty
+      `ModuleList` attributes are ignored with a warning).
+    :raises ValueError: When no non-empty candidate `ModuleList` matches.
     """
 
     # Check prefixes
@@ -541,10 +542,16 @@ class BlockAdapter:
     # Check ModuleList
     valid_names = []
     valid_count = []
+    empty_blocks_names = []
     forward_pattern = kwargs.pop("forward_pattern", None)
     for blocks_name in blocks_names:
       if (blocks := getattr(transformer, blocks_name, None)) is not None:
         if isinstance(blocks, torch.nn.ModuleList):
+          # Ignore empty stacks before `blocks[0]` and before pattern matching: pattern matching
+          # vacuously returns True on an empty ModuleList (`all([])`).
+          if len(blocks) == 0:
+            empty_blocks_names.append(blocks_name)
+            continue
           block = blocks[0]
           block_cls_name: str = block.__class__.__name__
           # Check suffixes
@@ -565,8 +572,15 @@ class BlockAdapter:
               valid_names.append(blocks_name)
               valid_count.append(len(blocks))
 
+    if empty_blocks_names:
+      logger.warning("Ignoring empty ModuleList attributes during block matching: "
+                     f"{', '.join(empty_blocks_names)}.")
+
     if not valid_names:
-      raise ValueError("Auto selected transformer blocks failed, please set it manually.")
+      msg = "Auto selected transformer blocks failed, please set it manually."
+      if empty_blocks_names:
+        msg += f" Empty ModuleList attributes were ignored: {', '.join(empty_blocks_names)}."
+      raise ValueError(msg)
 
     final_name = valid_names[0]
     final_count = valid_count[0]

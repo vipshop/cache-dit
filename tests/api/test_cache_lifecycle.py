@@ -12,6 +12,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 from contextlib import ExitStack, contextmanager
@@ -3536,3 +3537,74 @@ def test_summary_quantiles_normal_and_negative_zero_unchanged():
   cells = [c.strip() for c in table_row.strip("|").split("|")]
   # p0=0.0, p25=0.25, p50=0.5, p75=0.75, p95=0.95, min=-0.0, max=1.0
   assert cells == ["1", "0.0", "0.25", "0.5", "0.75", "0.95", "-0.0", "1.0"], table_row
+
+
+class _FindBlocksTinyBlock(torch.nn.Module):
+
+  def forward(self, hidden_states, encoder_hidden_states=None):
+    return hidden_states
+
+
+def test_find_match_blocks_skips_empty_modulelist_and_selects_valid_stack():
+  """`find_match_blocks` ignores empty ModuleLists across pattern and prefix modes."""
+  from cache_dit.caching.block_adapters.block_adapters import logger as ba_logger
+
+  class _WithValid(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.blocks = torch.nn.ModuleList()
+      self.transformer_blocks = torch.nn.ModuleList(
+        [_FindBlocksTinyBlock(), _FindBlocksTinyBlock()])
+
+  combos = [
+    (None, True),
+    (None, False),
+    (ForwardPattern.Pattern_0, True),
+    (ForwardPattern.Pattern_0, False),
+  ]
+  with _capture_logger_records(ba_logger, level=logging.WARNING) as records:
+    for pattern, check_prefixes in combos:
+      before = len(records)
+      blocks, name = BlockAdapter.find_match_blocks(
+        _WithValid(),
+        forward_pattern=pattern,
+        check_prefixes=check_prefixes,
+      )
+      assert name == "transformer_blocks"
+      assert len(blocks) == 2
+      new_warnings = [r.getMessage() for r in records[before:]]
+      assert new_warnings == [
+        "Ignoring empty ModuleList attributes during block matching: blocks."
+      ], new_warnings
+
+  class _NoEmpty(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.transformer_blocks = torch.nn.ModuleList([_FindBlocksTinyBlock()])
+
+  with _capture_logger_records(ba_logger, level=logging.WARNING) as clean_records:
+    blocks, name = BlockAdapter.find_match_blocks(_NoEmpty(),
+                                                  forward_pattern=ForwardPattern.Pattern_0)
+    assert name == "transformer_blocks" and len(blocks) == 1
+  assert clean_records == [], [r.getMessage() for r in clean_records]
+
+
+def test_find_match_blocks_all_empty_modulelists_raises_readable_value_error():
+  """All-empty ModuleList candidates raise a readable ValueError naming the empty stacks."""
+  from cache_dit.caching.block_adapters.block_adapters import logger as ba_logger
+
+  class _OnlyEmpty(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.blocks = torch.nn.ModuleList()
+
+  with _capture_logger_records(ba_logger, level=logging.WARNING) as records:
+    with pytest.raises(ValueError,
+                       match=re.escape("Auto selected transformer blocks failed")) as excinfo:
+      BlockAdapter.find_match_blocks(_OnlyEmpty())
+  assert str(excinfo.value).endswith("Empty ModuleList attributes were ignored: blocks.")
+  warn_msgs = [r.getMessage() for r in records]
+  assert warn_msgs == ["Ignoring empty ModuleList attributes during block matching: blocks."]
