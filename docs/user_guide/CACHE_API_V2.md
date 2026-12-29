@@ -354,7 +354,7 @@ The coverage is verified by CPU tests that instantiate tiny real diffusers class
 - `tests/api/test_cache_v2_calibrators.py`: all eight calibrators (TaylorSeer, HiCache, BRACE, BeziCast, DMD, FoCa, SVD-Cache, Residual Motion) under v2: multi-anchor v1/v2 parity on step-varying trajectories (including an explicit check that each calibrated trajectory differs from plain DBCache), Pattern_0 encoder calibration, `residual`/`hidden_states` cache types, `mc=0` bit-exactness, apply/update call boundaries, forced/auxiliary pass semantics, and whole-module compile.
 - `tests/api/test_cache_v2_normalized_passes.py`: lifecycle, explicit parallel axes, scheduling-field precedence/conflict guards, legacy-pass-to-surface binding, explicit-contract attachment behavior, `mc=0`/hit checks for the basic/stream/state harness families, and `auto=True` deferred/eager surface preservation (including HiDream and WanAnimate2 canonicalizing surfaces). It also covers deferred auto probes for the registered families without a prior auto baseline (DiT, Chroma, Cosmos3, WanVACE, LTX2/Echo, BriaFibo/BriaFibo2, ZImage-ControlNet, Ernie-Image, GLM-Image, SANA-WM Refiner), plus fail-closed guards for WanVACE's default policy, MotifVideo, QwenImage-ControlNet and the explicit SANA-WM stage 1 contract. The remaining families' hit/KV behavior is covered by the kv/state suites above.
 - `tests/api/test_cache_v2_models.py`: the hot set (FLUX.1/2/3, MiniMax-H3(-Image), Qwen-Image 2.1, Wan2.2) plus the Wave 1 default-contract set (SD3, PixArt, Sana, Lumina, CogVideoX, Mochi, AuraFlow, HunyuanDiT, CogView3Plus/4, EasyAnimate, Allegro, OmniGen), with hit assertions, `mc=0` bit-exactness on the registered-adapter path and `auto=True` smoke arms. HunyuanDiT's auto probe is refused by design (the stock loop accumulates `skips` per layer and reads them afterwards), so that family uses the registered adapter.
-- `tests/api/test_seacache_v2.py`: SeaCache probe × v2 (`mc=0` bit-exactness, SEA-gated hits and rejection above the threshold, AB step index, lifecycle/re-enable, transformer-only schedule inference, forced-pass anchor clearing, disabled-path guard, dual-stack anchor isolation).
+- `tests/api/test_seacache_v2.py`: SeaCache probe × v2 (`mc=0` bit-exactness, SEA-gated hits and rejection above the threshold, AB step index, lifecycle/re-enable, transformer-only schedule inference, forced-pass anchor clearing, disabled-path guard, dual-stack anchor isolation, whole-module `fullgraph=False` compile, and compile invariants: `mc=0` compiled output bit-exact with uncached compiled output under `eager`/`aot_eager` backends, and per-pass `can_cache` decisions, outputs and SEA anchor buffers matching eager on an alternating miss/hit sequence).
 - `tests/api/test_normalization_qwen21.py`: Qwen-Image 2.1 `qwen_image21.cp` surface assembly and pass composition (the `cache` pass before the `cp` pass, state_dict keys preserved, no `_is_patched` marker), explicit refusal of the fused Qwen-Image 2.1 pipeline, `enable_cache`/`disable_cache` re-enable lifecycle keeping the normalized surface and real hits, `NormalizationGuardError` guards before SVDQ fused-MLP pre-quantization or incremental CP over fused-MLP-patched blocks, incremental parallel normalization upgrading to the `qwen_image21.cp` surface with unchanged `target_key` and state_dict key digest, and single-GPU eager/deferred auto real-tensor probes plus auto v2 parallel-surface inheritance (normalizing before parallelism on the deferred path).
 
 The v2 regression matrix is exercised by the files above. It checks `mc=0` bit-exactness against stock output, verifies that v2 never applies a v1 lowering wrapper (PatchFunctor) while a fresh v1 model still does, asserts real `cached_steps > 0` with `compute_blocks < dispatch_blocks` for cacheable paths, requires `compute_blocks == dispatch_blocks` for forced paths, and validates per-layer KV population and output numerics on hit passes.
@@ -679,9 +679,12 @@ against the same model's no-cache `stock` arm (skimage, uint8 BGR).
 ### Calibrators and SeaCache × v2 (2026-12-21)
 
 Measured on `dev` with `--launcher local --warmup 1 --repeat 1 --cache-summary --track-memory`,
-default sizes and seeds, on GPUs 4-7 (RTX PRO 5000 72GB). FLUX arms use `rdt=0.12,ws=1,fn=1,bn=1`;
-Qwen-Image 2.1 arms use `rdt=0.24,ws=2,fn=1,bn=1` and `true_cfg_scale=1.0`, except the SeaCache
-arms (no KV, `rdt=1e9,ws=2,mcc=1`, see below) and the targeted warmup reruns noted below.
+default sizes and seeds, on GPUs 4-7 (RTX PRO 5000 72GB). FLUX calibrator arms use
+`rdt=0.12,ws=1,fn=1,bn=1`; FLUX SeaCache arms use
+`type=SeaCache,mode=v2,rdt=0.12,ws=1,fn=1,bn=1,seacache_mode=flow,seacache_feature_shape=64x64,seacache_power_exp=2.0`
+(`hit` runs eager; `compile` adds `--compile-config transformer` for regional compile). Qwen-Image 2.1
+calibrator arms use `rdt=0.24,ws=2,fn=1,bn=1` and `true_cfg_scale=1.0`, except the Qwen-Image 2.1
+SeaCache arms (no KV, `rdt=1e9,ws=2,mcc=1`, see below) and the targeted warmup reruns noted below.
 Calibrator arms use `mode=v2` for `hit`/`compile` and `auto=true` for `auto`; `mc=0` arms use
 `mc=0,rdt=1e9`. Stats are `dispatch/compute/decisions/cached/forced` summed over the warmup and
 repeat runs; PSNR / SSIM compare each arm against its model's stock no-cache baseline (skimage, uint8
@@ -755,8 +758,61 @@ also completed without errors and saved their outputs.
   (the log warns `DMD fit failed ...`), while DMD with `history=2` differs (21.725 / 0.57816). All
   eight calibrators therefore can affect Qwen-Image 2.1 output with suitable
   warmup/hyperparameters.
-- The FLUX SeaCache `compile` arm reported 28.289 dB / 0.96791 against `stock` while the eager
-  `hit` arm reported 38.615 / 0.98945, despite identical cached-step counts and residual-diff
-  tables; compile changes the numerics that SeaCache's residual-diff gate and cached
-  reconstruction see, so this arm is compile wiring evidence rather than an accuracy comparison.
-  The other FLUX/Qwen compile arms differed from their eager hits by 0.06-0.71 dB.
+- The FLUX SeaCache `compile` arm's 28.289 dB / 0.96791 in the table above is its cross-baseline PSNR
+  against eager `stock` (historical measurement kept as recorded), **not** SeaCache's accuracy loss
+  under compile. An earlier footnote here attributed the drop to compile changing the numerics seen
+  by SeaCache's residual-diff gate and reconstruction; controlled re-measurement on 2026-12-29
+  disproved that attribution (see below). The other FLUX/Qwen compile arms differed from their eager
+  hits by only 0.06-0.71 dB against `stock`, which masked the compile-vs-eager baseline drift under
+  their much larger cache approximation error (~21.8 dB PSNR for DBCache/calibrator `hit` arms) rather
+  than proving their compile cache error is that small.
+
+**FLUX.1-dev SeaCache × compile baseline re-measurement (2026-12-29, 1024²×28, same SeaCache config as above)**
+
+`compile base` is a no-cache run with the same `--compile-config transformer` regional compile
+(`compile_repeated_blocks`, `fullgraph=False`) used by the `compile` arm. All values are `PSNR (dB) / SSIM`
+computed with float MSE (peak 255) and `skimage.metrics.structural_similarity` (`channel_axis=2`, `data_range=255`):
+
+| Seed | `compile base` vs `stock` (compile baseline floor) | `eager SeaCache` vs `stock` | `compile SeaCache` vs `compile base` (same-baseline cache error) | `compile SeaCache` vs `stock` (old cross-baseline) |
+|---|---:|---:|---:|---:|
+| 0 | 28.316 / 0.97022 | 38.615 / 0.98945 | 38.558 / 0.99059 | 28.289 / 0.96791 |
+| 1 | 30.947 / 0.98615 | 41.994 / 0.99239 | 41.698 / 0.99143 | 30.882 / 0.98424 |
+| 2 | 35.013 / 0.98486 | 39.721 / 0.98904 | 38.694 / 0.98849 | 34.924 / 0.98179 |
+
+- The pure compile baseline alone (cache completely disabled) differs from eager `stock` by
+  28.316 / 30.947 / 35.013 dB on seeds 0/1/2. The old cross-baseline numbers (28.289 / 30.882 / 34.924)
+  track that floor within 0.027-0.089 dB: they measure Inductor compile-vs-eager trajectory drift,
+  not SeaCache cache loss. Against its **own** compile baseline, SeaCache under compile achieves
+  38.558 / 41.698 / 38.694 dB — matching eager SeaCache (38.615 / 41.994 / 39.721 dB) within seed noise.
+- **Zero-cache-step control (`mc=0,rdt=1e9` + `--compile-config transformer`) is bit-exact with pure
+  regional compile**: PNG sha256 `1bb1248c…` matches `compile base` (`PSNR = inf`), and `PSNR(mc=0 compile)`
+  against `stock` is exactly the 28.316 dB floor. Cache hooks, context buffers and SEA anchor writes
+  add zero perturbation when no step is cached. Multiple independent compile processes (including a
+  separate Inductor cache dir) produced the identical PNG (`sha256 1bb1248c…`, A/A difference 0).
+- **Why SeaCache's gate and reconstruction are not re-numericed by compile**: `can_cache`,
+  `seacache_similarity`, `apply_cache`, `set_Fn_buffer` and context buffer mutators are decorated with
+  `@torch.compiler.disable` (outside compiled graphs). The SEA FFT filter (`apply_sea_filter`) runs in
+  eager fp32 (`torch.fft.fftn`/`ifftn` on `float()` inputs) and its outputs are held in context `buffers`;
+  residual cache reconstruction is a non-in-place `hidden_states_prev + hidden_states`. Per-block
+  Python scheduling and cache decisions stay outside compiled graphs.
+- **Other controls (seed 0)**: `mode=v1` and `mode=v2` SeaCache compile PNGs are bit-identical; forcing
+  `float32_matmul_precision="highest"` on the uncached compile run (verified active at runtime, overriding
+  cache-dit's default `"high"`) or setting `CACHE_DIT_FORCE_DISABLE_CUSTOM_COMPILE_CONFIG=1` both gave
+  PNG sha256 `1bb1248c…` (`PSNR = inf` against default uncached compile), so neither TF32 nor custom
+  Inductor options caused the baseline divergence. The model runs in bf16 (`Torch Dtype: torch.bfloat16`),
+  and Inductor codegen/fusion in bf16 is sufficient to shift the denoising trajectory to the ~28-35 dB
+  floor above.
+- **What is verified at each level**: on GPU the uncached-path equivalence is proven bit-exactly by
+  `mc=0` + compile; on the hit path, `hit` and `compile` reported identical aggregate cache stats
+  (`dispatch/compute/decisions/cached/forced` = `3192/2532/56/12/0` summed over warmup+repeat) and
+  identical 3-decimal residual-diff quantile tables, with matching same-baseline PSNR/SSIM above. We do
+  not dump per-step Inductor decision traces on GPU; per-pass invariants are pinned on CPU tiny models
+  by `tests/api/test_seacache_v2.py` under `torch.compile(..., backend="eager" | "aot_eager", fullgraph=False)`,
+  which assert bit-exact `mc=0` vs uncached compiled outputs, and per-pass equality of `can_cache`
+  decisions, outputs and all `__seacache_anchor_` buffers against eager across an alternating
+  miss/hit sequence (visual inspection on seeds 0-2 also found no structural or text-glyph defects).
+- **Guidance**: when measuring step-caching accuracy with `torch.compile`, always compare cached compile
+  against a **baseline with the identical compile flags and no cache hits** — ideally an `mc=0` control
+  run with the exact same `--compile-config` settings (verify it is bit-exact with your reference compile
+  setup). Never cross-compare cached compile against uncached eager PSNR, and do not treat summary
+  cached-step totals or rounded quantile tables alone as proof of per-step decision identity.
