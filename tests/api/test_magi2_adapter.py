@@ -281,7 +281,7 @@ def test_cached_run_is_bit_exact_when_no_step_is_cached():
 
 
 def test_cache_is_applied_and_skips_steps():
-  """Enabling the cache must actually rewrite the stack and change the trajectory."""
+  """Enabling the cache must rewrite the stack and skip non-Fn layers on cached steps."""
 
   from cache_dit.caching.block_adapters import magi2_preview_adapter
 
@@ -307,13 +307,31 @@ def test_cache_is_applied_and_skips_steps():
   # the call, so the module list itself keeps its real layers; `_is_cached` marks the patched module.
   assert getattr(transformer.block, "_is_cached", False) is True
 
+  # Count real layer executions instead of comparing outputs for inequality: the fixture replays
+  # identical inputs every step, so a cache hit reuses a residual computed from the same hidden
+  # states and `fn_out + (ref - fn_out)` can round to a bit-identical output on some CPU kernels.
+  cached_calls = [0] * len(transformer.block.layers)
+  reference_calls = [0] * len(reference.block.layers)
+  hooks = []
+  for index, layer in enumerate(transformer.block.layers):
+    hooks.append(
+      layer.register_forward_pre_hook(
+        lambda module, args, i=index: cached_calls.__setitem__(i, cached_calls[i] + 1)))
+  for index, layer in enumerate(reference.block.layers):
+    hooks.append(
+      layer.register_forward_pre_hook(
+        lambda module, args, i=index: reference_calls.__setitem__(i, reference_calls[i] + 1)))
+
   outputs = pipe(model_args)
   expected = Magi2PreviewTestPipeline(reference)(model_args)
+  for hook in hooks:
+    hook.remove()
+
   assert torch.equal(outputs[0], expected[0]), "the first step must run the real stack"
-  # The tiny fixture replays the same packed input every step, so only the steps the cache actually
-  # answered differ; real acceptance runs feed evolving latents and measure PSNR/SSIM.
-  assert any(not torch.equal(actual, reference_output) for actual, reference_output in zip(
-    outputs[1:], expected[1:])), "the cache never answered a step"
+  assert reference_calls == [NUM_STEPS] * NUM_LAYERS, reference_calls
+  assert cached_calls[0] == NUM_STEPS, f"Fn block must run every step, got {cached_calls}"
+  # `max_cached_steps=1` allows exactly one cached step; every remaining step must run all Mn layers.
+  assert cached_calls[1:] == [NUM_STEPS - 1] * (NUM_LAYERS - 1), cached_calls
 
 
 def test_magi2_cli_cache_preset_bounds_consecutive_skips():
