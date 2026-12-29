@@ -29,6 +29,15 @@
 > PNG sha256 一致（PSNR `inf`），同基线下 `compile SeaCache` 对 `compile` 基线 3 seed 为 38.558–41.698 dB（eager 为
 > 38.615–41.994 dB），运行时无 bug，不改 `src/`；仅更正文档归因并补守门测试。
 >
+> 2026-12-29 `cache-stability-tests.yml` CI 扩容（经用户明确授权改此一个 workflow）：新增 **47 个**此前未在任何 workflow
+> 出现的测试文件（19 个 cache/calibrator/FoCa/config/CLI 参数套件 + 28 个 block adapter 契约套件），连同 main 已有 7 个
+> （含 `test_cache_v1_inplace.py`）共 **54 文件 / 54 个一文件一 step（不带 `-x`）**，头注释列表与 steps 同步。`install_deps` 仅新增一行
+> `pip install "einops>=0.8.1"`（与 `distributed-cpu-tests.yml` 一致，使 magi2/mova/ph3_image adapter 可用），不装 `torchao`/`soundfile`/`accelerate`/`ray`。
+> 在干净 Python 3.12 venv 按 CI 原样安装（torch 2.16.0+cpu、diffusers 0.43.0、transformers 5.27.1、pytest 9.2.0、einops 0.8.2）下
+> **54 个文件各自实测全绿**（合计 1007 passed, 5 skipped，其中新 47 文件 681 passed, 5 skipped；无整文件 skip 假绿；53 步连跑 376s，
+> 加 `test_cache_v1_inplace.py` 合计约 382s）；共 635 个 `def test_` 函数 / 1012 个收集用例。因非核心可选依赖未纳入的包括 `test_stable_audio_3_adapter.py`（裸 `import soundfile` 在无
+> soundfile 环境必失败）、`test_parallel_params.py` 与 `test_launch_config.py`（各 1 例需 torchao float8 环境支持，在核心依赖环境必失败）。未改其他 workflow。
+>
 > 范围：`DBCacheConfig(mode="v2")` 与 **并行（CP / TP / USP / CP+TP）、量化、layerwise offload、
 > 更多模型 E2E** 的覆盖性支持与验收矩阵。`fullgraph=True` / CUDA Graph 在 v1 下也难支持，
 > 不是 v2 专属缺口，当前与未来均不作为支持目标；SoftCache 不在 cache v2 支持范围（后续不再
@@ -417,7 +426,7 @@ Ovis / OmniGen / SkyReels-V2 / LongCat 等（以当前 `model_adapters/` + `supp
 | 生命周期 / pass 事务 / 请求边界 | 2026-12-28 起（详见 `v2-auto-stability.md` 与 `caching-stability.md` §12）：v1/v2 pass 异常回滚 context 语义状态与 4 个 calibrator 槽位内部状态（`total_*` 物理计数与 SoftCache 不回滚；always_call hook + 下一次 `begin()` 懒回滚）；persistent context 在 `num_inference_steps > 0` 时 pre-pass 请求边界刷新（sep CFG pair 起点对齐、重复 `set_context` 幂等），`force_refresh_step_hint > 0`（transformer 调用单位）在 sep 下按首个 `tes >= hint` 的偶数 pair 起点对齐（不劈开 cond/uncond 且不改变 chunk hook 时机）；`refresh_context` 对 v2 全量校验后两阶段原子提交；calibrator-only `ParamsModifier`（R19）与 `maybe_refresh(None)`（R25）已修；顺序 CFG 自定义/未注册 pipeline 需显式 `DBCacheConfig(enable_separate_cfg=True)` |
 | Ray / serve | Ray worker 透传 `mode`、`auto` 及 auto 选栈参数（`_maybe_apply_ray_optimization` → `enable_cache(..., parallelism_config=ParallelismConfig(use_ray=True))`）与 v2 counters（`dispatch_blocks_total` 等）；`RayPipelineEngine.cache_stats` 原本已 RPC 聚合，2026-12-28 补齐 `RayParallelEngine.cache_stats` 与 `DiTTransformerWorker.cache_stats`（均返回 per-rank `list[dict]` / 单 rank dict 含 `v2_contexts`），非 CFG 并行下跨 rank 累计计数不一致 warn-once（CFG 豁免、不比 per-request 列表）；Ray 无 `refresh_context` RPC，`enable_ray_parallelism` 不接 `BlockAdapter`（AssertionError）；多卡组合通过 launcher/serve 跑一臂；serve 禁止 fullgraph/cuda_graph/dynamic compile 等限制仍适用；serve HTTP 协议不暴露 per-request summaries（`SERVING.md` 已准确描述，未改） |
 | 异构 per-block shape 栈 | 不同 tensor shape 的重复 block 可能超过 Dynamo `recompile_limit`（默认 8；CLI 提升到 1024/8192）退回 eager；长尾模型排查时用 `TORCH_LOGS=recompiles`/stats 检查，必要时把 per-layer 查询下沉到 disabled helper |
-| 测试 CI / CPU 兼容 | 新增模型/组合单测优先用 tiny CPU + `backend="eager"`（只验 Dynamo trace），不依赖 GPU；GPU 真机验收放 `.tmp/` 产物与本文件证据；cache v2 专用 CPU 守门归 `.github/workflows/cache-v2-tests.yml`（新文件独立 step，已含 `test_normalization_qwen21.py`），模型 cache 守门归 `.github/workflows/model-cache-cpu-tests.yml`；`cpu-tests.yml` 与 `cache-stability-tests.yml` 不改。GPU 真机快速回归可走 `/run-gpu-ci` 默认 14 格矩阵（含 `cache_v2`/`auto_v2` 防假绿断言，PR 上同步出 `GPU CI / matrix` Check Run），长尾量化/offload/CP 组合仍需按本矩阵按需补真机证据 |
+| 测试 CI / CPU 兼容 | 新增模型/组合单测优先用 tiny CPU + `backend="eager"`（只验 Dynamo trace），不依赖 GPU；GPU 真机验收放 `.tmp/` 产物与本文件证据；cache v2 专用 CPU 守门归 `.github/workflows/cache-v2-tests.yml`（新文件独立 step，已含 `test_normalization_qwen21.py`），模型 cache 守门归 `.github/workflows/model-cache-cpu-tests.yml`；`cpu-tests.yml` 仍不改；`cache-stability-tests.yml` 于 2026-12-29 经授权扩至 53 个文件（含 block adapter 契约与 calibrator/参数套件，见顶部同日 changelog）。GPU 真机快速回归可走 `/run-gpu-ci` 默认 14 格矩阵（含 `cache_v2`/`auto_v2` 防假绿断言，PR 上同步出 `GPU CI / matrix` Check Run），长尾量化/offload/CP 组合仍需按本矩阵按需补真机证据 |
 
 ## 8. 推荐推进顺序与最小交付
 
