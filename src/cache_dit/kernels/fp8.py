@@ -258,6 +258,136 @@ def _fake_fp8_quantize_swiglu(value: torch.Tensor, gate: torch.Tensor | None, mo
   )
 
 
+def _require_fp8_ops_symbol(name: str):
+  """Return one optional FP8 pybind entry, raising with a rebuild hint when absent.
+
+  These newer entries are intentionally excluded from ``_fp8_ops_module``'s global
+  ``required`` tuple so a stale prebuilt extension keeps working for every older FP8
+  operator and only errors when a caller actually requests the new kernel.
+
+  :param name: Attribute name on the pybind ``ops`` submodule.
+  :returns: Callable pybind operator.
+  """
+
+  ops = _fp8_ops_module()
+  if not hasattr(ops, name):
+    raise RuntimeError(
+      f"The loaded cache_dit._C_ops extension is missing operator {name!r} required by the "
+      "FLUX.2 FP8 fused-MLP producer. Rebuild it with `CACHE_DIT_BUILD_CUDA=1 "
+      "CACHE_DIT_CUDA_ARCH_LIST=120a bash tools/build_fast.sh install -e . "
+      "--no-build-isolation --no-deps`.")
+  return getattr(ops, name)
+
+
+def _validate_swiglu_gate_first_metadata(value: torch.Tensor, mode: int) -> tuple[int, int]:
+  """Validate gate-first half-split metadata and return ``(rows, H)`` (FakeTensor-safe)."""
+
+  if value.dtype != torch.bfloat16 or value.dim() != 2:
+    raise ValueError("fp8_quantize_swiglu_gate_first expects a 2D bfloat16 tensor.")
+  rows, input_cols = value.shape
+  if rows == 0 or input_cols == 0:
+    raise ValueError("fp8_quantize_swiglu_gate_first does not accept empty tensors.")
+  if input_cols % 2 != 0:
+    raise ValueError("fp8_quantize_swiglu_gate_first expects packed value [M, 2H].")
+  cols = input_cols // 2
+  if cols % 16 != 0:
+    raise ValueError("fp8_quantize_swiglu_gate_first requires H to be a multiple of 16.")
+  if mode == _MODE_TO_ID["per_block"] and cols % 128 != 0:
+    raise ValueError("fp8_quantize_swiglu_gate_first per-block requires H to be a multiple of 128.")
+  return rows, cols
+
+
+def _validate_swiglu_concat_metadata(attn: torch.Tensor, mlp: torch.Tensor,
+                                     mode: int) -> tuple[int, int]:
+  """Validate concat-SwiGLU metadata and return ``(rows, A + H)`` (FakeTensor-safe).
+
+  Never call ``data_ptr()`` here: ``FakeTensor.data_ptr()`` returns a dummy value.
+  Actual 16-byte pointer alignment is enforced by the C++ ``TORCH_CHECK`` on CUDA tensors.
+  """
+
+  if (attn.dtype != torch.bfloat16 or mlp.dtype != torch.bfloat16 or attn.dim() != 2
+      or mlp.dim() != 2):
+    raise ValueError("fp8_quantize_swiglu_concat expects 2D bfloat16 attn and mlp tensors.")
+  rows, a_cols = attn.shape
+  mlp_in_cols = mlp.shape[1]
+  if rows == 0 or a_cols == 0 or mlp_in_cols == 0:
+    raise ValueError("fp8_quantize_swiglu_concat does not accept empty tensors.")
+  if mlp.shape[0] != rows or mlp_in_cols % 2 != 0:
+    raise ValueError(
+      "fp8_quantize_swiglu_concat expects attn [M, A] and mlp [M, 2H] with matching M.")
+  h_cols = mlp_in_cols // 2
+  cols = a_cols + h_cols
+  if cols % 16 != 0 or a_cols % 8 != 0 or h_cols % 8 != 0:
+    raise ValueError(
+      "fp8_quantize_swiglu_concat requires A and H multiples of 8 and A+H a multiple "
+      "of 16.")
+  if mode == _MODE_TO_ID["per_block"] and cols % 128 != 0:
+    raise ValueError("fp8_quantize_swiglu_concat per-block requires A+H to be a multiple of 128.")
+  if attn.stride(1) != 1 or mlp.stride(1) != 1:
+    raise ValueError("fp8_quantize_swiglu_concat requires unit inner stride on dim 1.")
+  if (attn.stride(0) % 8 != 0 or mlp.stride(0) % 8 != 0 or attn.stride(0) < a_cols
+      or mlp.stride(0) < mlp_in_cols or attn.storage_offset() % 8 != 0
+      or mlp.storage_offset() % 8 != 0):
+    raise ValueError("fp8_quantize_swiglu_concat requires 16-byte aligned row strides (multiples "
+                     "of 8 elements) covering each input row.")
+  return rows, cols
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::fp8_quantize_swiglu_gate_first",
+  "(Tensor value, int mode) -> (Tensor, Tensor)",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::fp8_quantize_swiglu_gate_first", "CUDA")
+def _fp8_quantize_swiglu_gate_first(value: torch.Tensor, mode: int):
+  rows, cols = _validate_swiglu_gate_first_metadata(value, mode)
+  value = value.contiguous()
+  output = torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=value.device)
+  scale = torch.empty(_scale_shape(rows, cols, mode, False),
+                      dtype=torch.float32,
+                      device=value.device)
+  _require_fp8_ops_symbol("fp8_quantize_swiglu_gate_first")(value, output, scale, mode)
+  return output, scale
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::fp8_quantize_swiglu_gate_first")
+def _fake_fp8_quantize_swiglu_gate_first(value: torch.Tensor, mode: int):
+  rows, cols = _validate_swiglu_gate_first_metadata(value, mode)
+  return (
+    value.new_empty((rows, cols), dtype=torch.float8_e4m3fn),
+    value.new_empty(_scale_shape(rows, cols, mode, False), dtype=torch.float32),
+  )
+
+
+torch.library.define(
+  "cache_dit_cuda_ops::fp8_quantize_swiglu_concat",
+  "(Tensor attn, Tensor mlp, int mode) -> (Tensor, Tensor)",
+)
+
+
+@torch.library.impl("cache_dit_cuda_ops::fp8_quantize_swiglu_concat", "CUDA")
+def _fp8_quantize_swiglu_concat(attn: torch.Tensor, mlp: torch.Tensor, mode: int):
+  rows, cols = _validate_swiglu_concat_metadata(attn, mlp, mode)
+  # Do not make mlp contiguous: it is a strided slice of the fused QKV+MLP projection
+  # and the CUDA kernel reads it in place through its row stride.
+  output = torch.empty((rows, cols), dtype=torch.float8_e4m3fn, device=attn.device)
+  scale = torch.empty(_scale_shape(rows, cols, mode, False),
+                      dtype=torch.float32,
+                      device=attn.device)
+  _require_fp8_ops_symbol("fp8_quantize_swiglu_concat")(attn, mlp, output, scale, mode)
+  return output, scale
+
+
+@torch.library.register_fake("cache_dit_cuda_ops::fp8_quantize_swiglu_concat")
+def _fake_fp8_quantize_swiglu_concat(attn: torch.Tensor, mlp: torch.Tensor, mode: int):
+  rows, cols = _validate_swiglu_concat_metadata(attn, mlp, mode)
+  return (
+    attn.new_empty((rows, cols), dtype=torch.float8_e4m3fn),
+    attn.new_empty(_scale_shape(rows, cols, mode, False), dtype=torch.float32),
+  )
+
+
 def _validate_gemm_metadata(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor,
                             b_scale: torch.Tensor, bias: torch.Tensor | None, mode: int) -> None:
   """Validate metadata shared by the eager and fake GEMM implementations.
@@ -539,6 +669,43 @@ def fp8_quantize_swiglu(value: torch.Tensor,
   return torch.ops.cache_dit_cuda_ops.fp8_quantize_swiglu(value, gate, _resolve_mode(mode))
 
 
+def fp8_quantize_swiglu_gate_first(value: torch.Tensor,
+                                   mode: str = "per_row") -> tuple[torch.Tensor, torch.Tensor]:
+  """Quantize gate-first packed SwiGLU ``silu(value[..., :H]) * value[..., H:]`` directly.
+
+  The input ``value`` holds ``[gate | value]`` columns (for example FLUX.2
+  ``linear_in(x)``), unlike :func:`fp8_quantize_swiglu` whose half-split mode stores
+  ``[value | gate]``. SiLU and the multiplication keep their two BF16 roundings, and
+  the result is quantized directly without materializing a BF16 gated tensor.
+
+  :param value: BF16 packed ``[M, 2H]`` tensor with ``H`` a multiple of 16 (128 for ``per_block``).
+  :param mode: ``per_row``, ``per_tensor`` or ``per_block``.
+  :returns: ``(qdata, scale)`` for the gated BF16 activation ``[M, H]``.
+  """
+
+  return torch.ops.cache_dit_cuda_ops.fp8_quantize_swiglu_gate_first(value, _resolve_mode(mode))
+
+
+def fp8_quantize_swiglu_concat(attn: torch.Tensor,
+                               mlp: torch.Tensor,
+                               mode: str = "per_row") -> tuple[torch.Tensor, torch.Tensor]:
+  """Quantize ``cat([attn, silu(gate) * value])`` into one FP8 tensor and scale set.
+
+  ``mlp`` is a gate-first ``[gate | value]`` packed tensor of shape ``[M, 2H]`` (it may
+  be a strided view such as the MLP slice of a fused QKV+MLP projection). The producer
+  fuses SwiGLU, concatenation and activation quantization into one pass without
+  materializing BF16 ``cat`` input. Alignment rules: ``A`` and ``H`` multiples of 8,
+  ``A + H`` a multiple of 16 (and 128 for ``per_block``), and 16-byte aligned rows.
+
+  :param attn: BF16 activation tensor ``[M, A]`` (e.g. flattened attention output).
+  :param mlp: BF16 packed gate-first activation tensor ``[M, 2H]``.
+  :param mode: ``per_row``, ``per_tensor`` or ``per_block``.
+  :returns: ``(qdata, scale)`` with ``qdata`` of shape ``[M, A + H]``.
+  """
+
+  return torch.ops.cache_dit_cuda_ops.fp8_quantize_swiglu_concat(attn, mlp, _resolve_mode(mode))
+
+
 def _fp8_gemm_scaled_mm(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor,
                         b_scale: torch.Tensor, bias: torch.Tensor | None,
                         mode_id: int) -> torch.Tensor:
@@ -773,5 +940,5 @@ def fp8_gemm_weight_only(a: torch.Tensor,
 
 __all__ = [
   "fp8_gemm", "fp8_gemm_weight_only", "fp8_quantize", "fp8_quantize_gemm", "fp8_quantize_swiglu",
-  "fp8_quantize_torch"
+  "fp8_quantize_swiglu_concat", "fp8_quantize_swiglu_gate_first", "fp8_quantize_torch"
 ]

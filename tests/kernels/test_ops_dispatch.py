@@ -29,6 +29,8 @@ import cache_dit.kernels.svdquant as svdq_ops
     ("fp8_quantize", fp8_ops),
     ("fp8_quantize_gemm", fp8_ops),
     ("fp8_quantize_swiglu", fp8_ops),
+    ("fp8_quantize_swiglu_concat", fp8_ops),
+    ("fp8_quantize_swiglu_gate_first", fp8_ops),
     ("fp8_gemm", fp8_ops),
     ("fp8_gemm_weight_only", fp8_ops),
     ("gc_tp_plans", gc_tp_ops),

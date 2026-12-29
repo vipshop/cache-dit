@@ -533,7 +533,12 @@ def test_native_fp8_dequantize_restore_and_fused_pass_tp(tmp_path, monkeypatch, 
     ff.net[2] = RowParallelLinear(QW8A8Linear(32, 16, mode=mode, bias=bias), rt,
                                   LinearShardSpec(mode="rowwise"),
                                   ActivationLayout("shard_last", "replicate"))
-    assert apply_fused_mlp_passes(ff) == {"gelu_mlp": expected, "gelu_proj": 0, "swiglu": 0}
+    assert apply_fused_mlp_passes(ff) == {
+      "gelu_mlp": expected,
+      "gelu_proj": 0,
+      "swiglu": 0,
+      "swiglu_parallel": 0
+    }
 
 
 @pytest.mark.parametrize("mode", ["per_row", "per_tensor", "per_block"])
@@ -546,7 +551,12 @@ def test_native_fp8_fused_passes_skip_non_gated_silu_mlp(mode: str) -> None:
   block = _PlainSiluBlock()
   block.proj = QW8A8Linear(128, 64, mode, False)
   block.out = QW8A8Linear(64, 128, mode, False)
-  assert apply_fused_mlp_passes(block) == {"gelu_mlp": 0, "gelu_proj": 0, "swiglu": 0}
+  assert apply_fused_mlp_passes(block) == {
+    "gelu_mlp": 0,
+    "gelu_proj": 0,
+    "swiglu": 0,
+    "swiglu_parallel": 0
+  }
   assert not hasattr(block, "_fp8_original_forward")
 
 
