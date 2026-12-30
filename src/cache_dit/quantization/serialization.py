@@ -17,6 +17,7 @@ from torch import nn
 from ..logger import init_logger
 from .backend import QuantizeBackend
 from .config import QuantizeConfig
+from .streaming import geometry as _geometry
 
 logger = init_logger(__name__)
 
@@ -439,8 +440,6 @@ def _save_native_component(
 
 def _local_native_shell(name: str, layer: Mapping[str, str], shell_linear: nn.Linear,
                         tp_plan: Mapping[str, Any] | None, tp_rank: int) -> nn.Linear:
-  from .streaming import geometry as _geometry
-
   mode = layer.get("tp_mode")
   if not mode:
     return shell_linear
