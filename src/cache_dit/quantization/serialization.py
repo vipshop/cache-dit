@@ -786,12 +786,20 @@ def _load_svdq_component(
   return module.eval()
 
 
+_TP_SHARD_SAVE_ERROR = (
+  "save_quantized_component refuses to write TP-sharded local slices without an explicit TP plan; "
+  "saving rank-local shard tensors silently produces broken checkpoints. Use baked TP export "
+  "(cache-dit-convert --parallel-config tp=N) or pass tp_plan explicitly for a per-rank shard.")
+
+
 def save_quantized_component(
   module: nn.Module,
   component_dir: str | os.PathLike[str],
   component_name: str,
   config: QuantizeConfig,
   tp_plan: Mapping[str, Any] | None = None,
+  *,
+  allow_tp_shards: bool = False,
 ) -> Path:
   """Serialize one quantized pipeline component and its manifest.
 
@@ -800,9 +808,16 @@ def save_quantized_component(
   :param component_name: Pipeline component name, such as ``transformer``.
   :param config: Quantization config used to produce the component.
   :param tp_plan: Plan recorded while the component was sharded, for planner-free loading.
+  :param allow_tp_shards: Explicitly allow serializing TP-local shard tensors (used by baked TP
+    pipeline export together with ``sharded_components``).
   :returns: Path to the component manifest.
   """
 
+  if tp_plan is None and not allow_tp_shards:
+    from .shard import has_tp_sharded_weights
+
+    if has_tp_sharded_weights(module):
+      raise ValueError(_TP_SHARD_SAVE_ERROR)
   component_dir = Path(component_dir)
   component_dir.mkdir(parents=True, exist_ok=True)
   kind = _serialization_kind(config)
@@ -1065,7 +1080,16 @@ def save_quantized_pipeline(
   plans = dict(tp_plans or {})
   configs = dict(global_configs or {})
   manifest_components = {}
+  from .shard import has_tp_sharded_weights
+
+  # Preflight every component before writing any config.json or component checkpoint so a
+  # rejected sharded component cannot leave a half-written pipeline directory behind.
+  for name in component_configs:
+    if not (name in sharded and tp_size > 1) and has_tp_sharded_weights(components[name]):
+      raise ValueError(_TP_SHARD_SAVE_ERROR)
+
   for name, config in component_configs.items():
+    allow_shards = name in sharded and tp_size > 1
     if name not in sharded and tp_rank != 0:
       continue
     component_tp = tp_size if name in sharded else 1
@@ -1079,7 +1103,8 @@ def save_quantized_pipeline(
                                              component_dir,
                                              name,
                                              config,
-                                             tp_plan=plans.get(name))
+                                             tp_plan=plans.get(name),
+                                             allow_tp_shards=allow_shards)
     manifest_components[name] = {
       "manifest": manifest_path.relative_to(save_dir).as_posix(),
       "config": (component_dir / "config.json").relative_to(save_dir).as_posix(),

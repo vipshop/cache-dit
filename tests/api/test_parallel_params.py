@@ -545,3 +545,27 @@ def test_unregistered_pipeline_and_bare_adapter_transformer_discovery(monkeypatc
   q_args = resolve(["--quantize-config", "float8_per_row,backend=cache_dit"])
   assert prepare_cli_transformer_quantize_config(q_args, BlockAdapter(transformer=[t1, t2]))
   assert t1._repeated_blocks == ["PRXBlock"] and t2._repeated_blocks == ["PRXBlock"]
+
+
+def test_legacy_dtensor_tp_rejects_svdq_few_shot_all_precisions():
+  import torch
+  from cache_dit import ParallelismConfig, QuantizeConfig
+  from cache_dit.caching.cache_interface import _validate_tp_quantize_configs
+  from cache_dit.distributed.config import validate_tp_compatibility
+
+  legacy_tp = ParallelismConfig(tp_size=2)
+  for quant_type in ("svdq_fp8_r32_dq", "svdq_nvfp4_r32_dq", "svdq_int4_r32_dq"):
+    cfg = QuantizeConfig(quant_type=quant_type, svdq_kwargs={"smooth_strategy": "few_shot"})
+    with pytest.raises(ValueError, match="few_shot"):
+      _validate_tp_quantize_configs(torch.nn.Linear(4, 4), legacy_tp, cfg)
+    with pytest.raises(ValueError, match="few_shot"):
+      validate_tp_compatibility(tp_size=2, svdq_few_shot=True, quant_type=quant_type)
+
+  # Online non-few_shot on legacy TP and native W8A8 few_shot remain allowed by this gate.
+  online_cfg = QuantizeConfig(quant_type="svdq_nvfp4_r32_dq",
+                              svdq_kwargs={"smooth_strategy": "identity"})
+  _validate_tp_quantize_configs(torch.nn.Linear(4, 4), legacy_tp, online_cfg)
+  native_w8a8_tp = ParallelismConfig(tp_size=2, tp_overlap=True)
+  w8a8_fs = QuantizeConfig(quant_type="svdq_fp8_r32_dq",
+                           svdq_kwargs={"smooth_strategy": "few_shot"})
+  _validate_tp_quantize_configs(torch.nn.Linear(4, 4), native_w8a8_tp, w8a8_fs)

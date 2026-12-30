@@ -2340,3 +2340,168 @@ def test_tp4_and_tp2_subgroup_overlap(tmp_path: Path) -> None:
   hybrid_dir = tmp_path / "hybrid"
   _save_rowwise_checkpoint(hybrid_dir / "per_row", "per_row", 257, 17, True)
   torch.multiprocessing.spawn(_check_tp2_subgroup_in_hybrid_mesh, args=(hybrid_dir, ), nprocs=4)
+
+
+def test_tp_overlap_spec_is_device_independent() -> None:
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.svdquant.wNa8 import SVDQW8A8Linear
+
+  fp8 = QW8A8Linear(128, 128, mode="per_row", bias=False)
+  spec = fp8.tp_overlap_spec("all_reduce")
+  assert spec is not None and spec.n_pad == 128 and spec.k_pad == 128
+
+  svdq = SVDQW8A8Linear(128, 128, rank=32, bias=False)
+  sspec = svdq.tp_overlap_spec("all_reduce")
+  assert sspec is not None and sspec.mode == "svdq_w8a8"
+
+  nv = NVFP4Linear(128, 128, bias=False)
+  nspec = nv.tp_overlap_spec("all_reduce")
+  assert nspec is not None and nspec.mode == "nvfp4"
+  assert nv.tp_overlap_spec("all_gather") is None
+
+
+def test_tp_overlap_bf16_cpu_discovery_and_extra_error_delegation(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  monkeypatch.setattr(tp_overlap_mod, "current_platform", SimpleNamespace(device_type="cuda"))
+  monkeypatch.setattr(dist, "is_initialized", lambda: False)
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  rt = TPGroupRuntime(type("_G", (), {"group_name": "tp"})())
+  bf16_ar = RowParallelLinear(nn.Linear(64, 64, bias=False, dtype=torch.bfloat16), rt,
+                              LinearShardSpec(mode="rowwise"),
+                              ActivationLayout("shard_last", "replicate"))
+  # BF16 entry discovery no longer rejects CPU weights locally; residency is negotiated as a group.
+  entry = tp_overlap_mod._entry_for_layer(bf16_ar)
+  assert entry is not None and entry[1].spec == (64, 64, "bf16", "all_reduce")
+
+  class _StopSession(Exception):
+    pass
+
+  monkeypatch.setattr(
+    tp_overlap_mod,
+    "open_gc_tp_session",
+    lambda g, s, **kw: (_ for _ in ()).throw(_StopSession(kw.get("extra_error"))),
+  )
+  # Non-distributed mode still raises locally on CPU residency.
+  with pytest.raises(ValueError, match="on CUDA"):
+    enable_tp_overlap([nn.Sequential(bf16_ar)])
+
+  # Under distributed mode local device errors are forwarded to session negotiation via extra_error.
+  monkeypatch.setattr(dist, "is_initialized", lambda: True)
+  with pytest.raises(_StopSession, match="on CUDA"):
+    enable_tp_overlap([nn.Sequential(bf16_ar)])
+
+  # open_gc_tp_session forwards extra_error as request_error into _negotiate_group.
+  seen = {}
+
+  def _fake_negotiate(group, size, request_error, signature):
+    seen["request_error"] = request_error
+    raise _StopSession(request_error)
+
+  monkeypatch.setattr(gc_tp_mod, "_negotiate_group", _fake_negotiate)
+  fake_group = SimpleNamespace(size=lambda: 2)
+  with pytest.raises(_StopSession):
+    gc_tp_mod.open_gc_tp_session(fake_group, [(128, 128, "per_row", "all_reduce")],
+                                 extra_error="caller preflight failed")
+  assert seen["request_error"] == "caller preflight failed"
+
+
+@torch.no_grad()
+def _tp2_cpu_residency_negotiation_worker(rank: int, rdzv_path: str) -> None:
+  device = torch.device("cuda", rank)
+  torch.cuda.set_device(device)
+  dist.init_process_group("nccl",
+                          init_method=Path(rdzv_path).as_uri(),
+                          rank=rank,
+                          world_size=2,
+                          device_id=device)
+  group = dist.group.WORLD
+  try:
+    rt = TPGroupRuntime(group)
+    inner = nn.Linear(64, 64, bias=False, dtype=torch.bfloat16, device=device)
+    layer = RowParallelLinear(inner, rt, LinearShardSpec(mode="rowwise"),
+                              ActivationLayout("shard_last", "replicate"))
+    if rank == 1:
+      layer.linear.weight = nn.Parameter(layer.linear.weight.detach().cpu(), requires_grad=False)
+    model = nn.Sequential(layer)
+    model._is_parallelized = True
+    with pytest.raises(ValueError, match="on CUDA"):
+      enable_tp_overlap([model])
+    assert not layer.is_overlap_active()
+    # Both ranks caught the negotiated error and can still run collectives together.
+    dist.barrier(group=group)
+  finally:
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not cuda_ext_is_available() or torch.cuda.device_count() < 2,
+                    reason="Requires the CUDA extension and two GPUs")
+def test_tp2_rank_local_cpu_weight_fails_negotiation_without_hang(tmp_path: Path) -> None:
+  if not _has_peer_sm120_gpus(2):
+    pytest.skip("Requires two peer-accessible SM120 GPUs")
+  torch.multiprocessing.spawn(_tp2_cpu_residency_negotiation_worker,
+                              args=(str(tmp_path / "rdzv_residency"), ),
+                              nprocs=2,
+                              join=True)
+
+
+def test_gc_tp_plans_extra_error_reaches_negotiation(monkeypatch) -> None:
+  seen = []
+
+  class _Stop(Exception):
+    pass
+
+  def _fake_negotiate(group, size, request_error, signature):
+    seen.append(request_error)
+    raise _Stop(request_error)
+
+  monkeypatch.setattr(gc_tp_mod, "_negotiate_group", _fake_negotiate)
+  fake_group = SimpleNamespace(size=lambda: 2)
+  with pytest.raises(_Stop):
+    with gc_tp_mod.gc_tp_plans(fake_group, [], extra_error="context preflight failed"):
+      pass
+  assert seen == ["context preflight failed"]
+
+  with pytest.raises(_Stop):
+    with gc_tp_mod.gc_tp_plans(fake_group, []):
+      pass
+  assert seen == ["context preflight failed", None]
+
+
+@torch.no_grad()
+def _tp2_context_cpu_residency_worker(rank: int, rdzv_path: str) -> None:
+  device = torch.device("cuda", rank)
+  torch.cuda.set_device(device)
+  dist.init_process_group("nccl",
+                          init_method=Path(rdzv_path).as_uri(),
+                          rank=rank,
+                          world_size=2,
+                          device_id=device)
+  group = dist.group.WORLD
+  try:
+    rt = TPGroupRuntime(group)
+    inner = nn.Linear(64, 64, bias=False, dtype=torch.bfloat16, device=device)
+    layer = RowParallelLinear(inner, rt, LinearShardSpec(mode="rowwise"),
+                              ActivationLayout("shard_last", "replicate"))
+    if rank == 1:
+      layer.linear.weight = nn.Parameter(layer.linear.weight.detach().cpu(), requires_grad=False)
+    model = nn.Sequential(layer)
+    model._is_parallelized = True
+    with pytest.raises(ValueError, match="weights on CUDA"):
+      with tp_overlap_context(model, row_sizes=[64]):
+        pass
+    assert not layer.is_overlap_active()
+    dist.barrier(group=group)
+  finally:
+    dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not cuda_ext_is_available() or torch.cuda.device_count() < 2,
+                    reason="Requires the CUDA extension and two GPUs")
+def test_tp2_tp_overlap_context_cpu_weight_fails_without_hang(tmp_path: Path) -> None:
+  if not _has_peer_sm120_gpus(2):
+    pytest.skip("Requires two peer-accessible SM120 GPUs")
+  torch.multiprocessing.spawn(_tp2_context_cpu_residency_worker,
+                              args=(str(tmp_path / "rdzv_context_residency"), ),
+                              nprocs=2,
+                              join=True)

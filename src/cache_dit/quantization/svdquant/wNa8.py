@@ -243,10 +243,8 @@ class SVDQW8A8Linear(nn.Module):
     return out[:rows, :self.out_features]
 
   def tp_overlap_spec(self, collective: str) -> TpOverlapLayerSpec | None:
-    """Return the SM120 overlap spec for ``collective``, or ``None`` if not on CUDA."""
+    """Return the SM120 overlap spec for ``collective`` from geometry and mode alone."""
 
-    if not self.qweight.is_cuda:
-      return None
     from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
 
     return TpOverlapLayerSpec(

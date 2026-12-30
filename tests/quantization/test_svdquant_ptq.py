@@ -2079,3 +2079,100 @@ def test_svdq_ptq_flux2_klein_loaded_quantized_transformer_supports_torch_compil
     assert image.size == (plan.width, plan.height)
   finally:
     _cleanup_flux2_pipe(loaded_pipe)
+
+
+def _make_fake_dtensor_model(monkeypatch: pytest.MonkeyPatch):
+  from types import SimpleNamespace
+  import torch.distributed.tensor as dtensor_mod
+
+  mesh2 = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0, get_group=lambda: object())
+
+  class _FakeDTensor:
+
+    def __init__(self, tensor: torch.Tensor, mesh=mesh2):
+      self._t = tensor
+      self.device_mesh = mesh
+      self.dtype = tensor.dtype
+      self.device = tensor.device
+      self.shape = tensor.shape
+      self.placements = (SimpleNamespace(is_shard=lambda d=None: True,
+                                         is_replicate=lambda: False), )
+
+    def to_local(self) -> torch.Tensor:
+      return self._t
+
+  monkeypatch.setattr(dtensor_mod, "DTensor", _FakeDTensor)
+  model = torch.nn.Module()
+  for name in ("lin_a", "lin_b"):
+    linear = torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16)
+    linear._parameters["weight"] = _FakeDTensor(torch.randn(16, 32, dtype=torch.bfloat16))
+    model.add_module(name, linear)
+  return model, _FakeDTensor
+
+
+@pytest.mark.parametrize(
+  "quant_type",
+  ["svdq_nvfp4_r32_dq", "svdq_int4_r32_dq", "svdq_fp8_r32_dq"],
+)
+def test_svdq_low_level_few_shot_rejects_dtensor_tp_before_arming(
+  monkeypatch: pytest.MonkeyPatch,
+  quant_type: str,
+) -> None:
+  from cache_dit.quantization import quantize
+  from cache_dit.quantization.svdquant.ptq import _validate_few_shot_dtensor_tp
+
+  model, _ = _make_fake_dtensor_model(monkeypatch)
+  cfg = QuantizeConfig(backend="cache_dit",
+                       quant_type=quant_type,
+                       regional_quantize=False,
+                       svdq_kwargs={
+                         "smooth_strategy": "few_shot",
+                         "quantize_device": "cpu"
+                       })
+  with pytest.raises(ValueError, match="few_shot.*DTensor"):
+    quantize(model, cfg)
+  assert not getattr(model, "_svdq_pending_quantization", False)
+  assert not getattr(model, "_svdq_few_shot_controller", None)
+
+  # Helper unit checks: online non-few_shot is not blocked by this gate.
+  online_cfg = QuantizeConfig(backend="cache_dit",
+                              quant_type=quant_type,
+                              regional_quantize=False,
+                              svdq_kwargs={
+                                "smooth_strategy": "identity",
+                                "quantize_device": "cpu"
+                              })
+  _validate_few_shot_dtensor_tp(model, online_cfg, ["lin_a"])
+
+
+def test_few_shot_dtensor_gate_ignores_replicated_and_native_tp(monkeypatch: pytest.MonkeyPatch):
+  from types import SimpleNamespace
+  from cache_dit.quantization.svdquant.ptq import _validate_few_shot_dtensor_tp
+
+  model, fake_cls = _make_fake_dtensor_model(monkeypatch)
+  mesh1 = SimpleNamespace(size=lambda: 1)
+  model.lin_a._parameters["weight"] = fake_cls(torch.ones(32, 32), mesh=mesh1)
+  # Native zero-DTensor TensorParallelLinear has plain local tensor weights, not DTensor.
+  from cache_dit.distributed.tensor_parallel import (
+    ActivationLayout,
+    LinearShardSpec,
+    RowParallelLinear,
+    TPGroupRuntime,
+  )
+  import torch.distributed as dist
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  rt = TPGroupRuntime(SimpleNamespace(group_name="tp"))
+  native_row = RowParallelLinear(torch.nn.Linear(32, 32, bias=False, dtype=torch.bfloat16), rt,
+                                 LinearShardSpec(mode="rowwise"),
+                                 ActivationLayout("shard_last", "replicate"))
+  model.add_module("native_row", native_row)
+  cfg = QuantizeConfig(backend="cache_dit",
+                       quant_type="svdq_fp8_r32_dq",
+                       regional_quantize=False,
+                       svdq_kwargs={
+                         "smooth_strategy": "few_shot",
+                         "quantize_device": "cpu"
+                       })
+  _validate_few_shot_dtensor_tp(model, cfg, ["lin_a", "native_row"])

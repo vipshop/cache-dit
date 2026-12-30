@@ -1089,3 +1089,143 @@ def test_native_load_quantized_component_exempt_and_bias_false_roundtrip(tmp_pat
     assert out.proj.bias is None
     assert torch.equal(out.proj.qweight.view(torch.uint8), layer.qweight.view(torch.uint8))
     assert out.proj._cache_dit_native_buffers_ready is True
+
+
+def test_save_quantized_component_rejects_tp_shards_without_plan(tmp_path: Path,
+                                                                 monkeypatch) -> None:
+  from types import SimpleNamespace
+  from torch.distributed.tensor import DTensor as _RealDTensor  # noqa: F401
+  import torch.distributed.tensor as dtensor_mod
+
+  from cache_dit.quantization.shard import TpShardLinearMixin, has_tp_sharded_weights
+
+  config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False)
+
+  # Attribute-only sharded spec: use a real quantized CPU model to test tp_plan pass-through too.
+  spec_model = _fp8_component_model()
+  spec_model.proj._cache_dit_tp_spec = SimpleNamespace(tp_size=2)
+  out_dir = tmp_path / "should_not_exist"
+  with pytest.raises(ValueError, match="TP-sharded"):
+    save_quantized_component(spec_model, out_dir, "transformer", config)
+  assert not out_dir.exists()
+
+  manifest = save_quantized_component(spec_model,
+                                      tmp_path / "allowed_plan",
+                                      "transformer",
+                                      config,
+                                      tp_plan={"tp_size": 2})
+  assert manifest.is_file()
+
+  class _DummyShard(TpShardLinearMixin, nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.weight = nn.Parameter(torch.ones(4, 4))
+
+    def forward(self, x):
+      return x
+
+  cases = []
+
+  attr_model = nn.Module()
+  attr_model.lin = nn.Linear(4, 4)
+  attr_model.lin._tp_spec = SimpleNamespace(tp_size=2)
+  cases.append(attr_model)
+
+  mixin_model = nn.Module()
+  mixin_model.lin = _DummyShard()
+  cases.append(mixin_model)
+
+  cases.append(_make_cpu_tp_linear(monkeypatch))
+
+  mesh = SimpleNamespace(size=lambda: 2)
+
+  class _FakeDTensor:
+
+    def __init__(self, t):
+      self._t = t
+      self.device_mesh = mesh
+
+    def to_local(self):
+      return self._t
+
+  monkeypatch.setattr(dtensor_mod, "DTensor", _FakeDTensor)
+  dt_model = nn.Module()
+  dt_model.lin = nn.Linear(4, 4)
+  dt_model.lin._parameters["weight"] = _FakeDTensor(torch.ones(2, 4))
+  cases.append(dt_model)
+
+  for i, m in enumerate(cases):
+    assert has_tp_sharded_weights(m) is True
+    target = tmp_path / f"case_{i}"
+    with pytest.raises(ValueError, match="TP-sharded"):
+      save_quantized_component(m, target, "transformer", config)
+    assert not target.exists()
+
+  plain_model = _fp8_component_model()
+  assert has_tp_sharded_weights(plain_model) is False
+
+
+def _make_cpu_tp_linear(monkeypatch) -> nn.Module:
+  from types import SimpleNamespace
+  import torch.distributed as dist
+
+  from cache_dit.distributed.tensor_parallel import (
+    ActivationLayout,
+    ColumnParallelLinear,
+    LinearShardSpec,
+    TPGroupRuntime,
+  )
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  runtime = TPGroupRuntime(SimpleNamespace(group_name="tp"))
+  inner = nn.Linear(16, 32, bias=False)
+  wrapper = ColumnParallelLinear(inner, runtime, LinearShardSpec(mode="colwise"),
+                                 ActivationLayout("shard_seq", "shard_last"))
+  return wrapper
+
+
+def test_native_load_state_dict_guard_reports_nested_prefix() -> None:
+  inner = _fp8_component_model()
+  branch = nn.Module()
+  branch.leaf = inner
+  root = nn.Module()
+  root.branch = branch
+  with pytest.raises(RuntimeError, match="branch\\.leaf\\.proj"):
+    root.load_state_dict({}, strict=False)
+
+
+def test_save_quantized_pipeline_prewrites_nothing_on_tp_shard_and_allows_replicate(
+    tmp_path: Path) -> None:
+  from types import SimpleNamespace
+  from cache_dit.quantization.serialization import save_quantized_pipeline
+  from cache_dit.quantization.shard import has_tp_sharded_weights
+
+  rep_model = nn.Module()
+  rep_model.lin = nn.Linear(4, 4)
+  rep_model.lin._cache_dit_tp_spec = SimpleNamespace(tp_size=2, mode="replicate")
+  assert has_tp_sharded_weights(rep_model) is False
+
+  rep_place = nn.Module()
+  rep_place.lin = nn.Linear(4, 4)
+  rep_place.lin._tp_spec = SimpleNamespace(tp_size=2,
+                                           placement=SimpleNamespace(is_replicate=lambda: True))
+  assert has_tp_sharded_weights(rep_place) is False
+
+  good = _fp8_component_model()
+  bad = _fp8_component_model()
+  bad.proj._cache_dit_tp_spec = SimpleNamespace(tp_size=2, mode="col")
+  pipe = SimpleNamespace(components={"alpha_first": good, "zeta_second": bad}, _component_specs={})
+  config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False)
+  save_dir = tmp_path / "pipeline_out"
+  with pytest.raises(ValueError, match="TP-sharded"):
+    save_quantized_pipeline(pipe,
+                            save_dir, {
+                              "alpha_first": config,
+                              "zeta_second": config
+                            },
+                            source_model="dummy",
+                            source_dir=tmp_path / "pipeline_src",
+                            tp_size=1)
+  assert not save_dir.exists()

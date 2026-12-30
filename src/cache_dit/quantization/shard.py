@@ -243,6 +243,51 @@ def install_sharded_linear(module: torch.nn.Module, spec: ShardSpec) -> None:
   module.forward = types.MethodType(_local_shard_forward, module)
 
 
+def has_tp_sharded_weights(module: torch.nn.Module) -> bool:
+  """Return whether a module holds TP-local sharded weights or TP wrapper layers.
+
+  Covers native zero-DTensor ``TensorParallelLinear`` wrappers, legacy ``TpShardLinearMixin``
+  modules, localized layers carrying ``_cache_dit_tp_spec``, SVDQ ``_tp_spec`` shard modules,
+  and unlocalized parameters/buffers that are sharded (non-Replicate) DTensor instances.
+
+  :param module: Root module to inspect.
+  :returns: ``True`` when TP sharding is present; ``False`` for replicated/unsharded modules.
+  """
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+  from torch.distributed.tensor import DTensor, Shard
+
+  def _spec_is_sharded(spec: object) -> bool:
+    if spec is None:
+      return False
+    tp_size = getattr(spec, "tp_size", None)
+    if not (isinstance(tp_size, int) and tp_size > 1):
+      return False
+    if getattr(spec, "mode", None) == "replicate":
+      return False
+    placement = getattr(spec, "placement", None)
+    if placement is not None and hasattr(placement, "is_replicate") and placement.is_replicate():
+      return False
+    return True
+
+  for sub in module.modules():
+    if isinstance(sub, TensorParallelLinear):
+      return True
+    spec = getattr(sub, "_cache_dit_tp_spec", None)
+    if spec is None:
+      spec = getattr(sub, "_tp_spec", None)
+    if spec is not None:
+      if _spec_is_sharded(spec):
+        return True
+    elif isinstance(sub, TpShardLinearMixin):
+      return True
+  for _, value in list(module.named_parameters()) + list(module.named_buffers()):
+    if isinstance(value, DTensor) and value.device_mesh.size() > 1:
+      placements = getattr(value, "placements", None)
+      if placements is None or any(isinstance(p, Shard) for p in placements):
+        return True
+  return False
+
+
 def _restore_fused_mlp_forwards(module: torch.nn.Module) -> int:
   """Undo native fused-MLP forward patches before replacing quantized layers."""
   restored = 0

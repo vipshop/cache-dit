@@ -971,6 +971,8 @@ def _native_plan_args(
 def open_gc_tp_session(
   group: dist.ProcessGroup,
   layer_specs: Sequence[tuple[int, int, str] | tuple[int, int, str, str]],
+  *,
+  extra_error: str | None = None,
 ) -> GcTpSession:
   """Open a group-scoped dynamic gc_tp session for TP AR/RS/AG FP8, NVFP4, SVDQ W8A8, and BF16
   layers.
@@ -979,6 +981,8 @@ def open_gc_tp_session(
 
   :param group: TP2, TP4, or TP8 process group.
   :param layer_specs: Per-layer ``(Npad, Kpad, mode[, collective])`` tuples in module order.
+  :param extra_error: Optional caller-side local error deferred into the same group handshake so
+    all ranks fail together instead of raising on one rank and leaving peers blocked.
   :returns: Active :class:`GcTpSession`.
   """
   size = group.size()
@@ -1002,6 +1006,8 @@ def open_gc_tp_session(
     request_error = _validate_gc_tp_spec(n_pad, k_pad, mode, collective, size, allow_unit=False)
     if request_error is not None:
       break
+  if request_error is None:
+    request_error = extra_error
 
   ops, device = _negotiate_group(
     group,
@@ -1101,6 +1107,8 @@ def _unpack_plan_request(
 def gc_tp_plans(
   group: dist.ProcessGroup,
   requests: Sequence[PlanRequest],
+  *,
+  extra_error: str | None = None,
 ) -> Iterator[list[int]]:
   """Share GEMM + PCIe AR/RS/AG gc_tp plans and one IPC mapping across a TP group.
 
@@ -1111,6 +1119,8 @@ def gc_tp_plans(
 
   :param group: Tensor-parallel process group (TP2, TP4, or TP8).
   :param requests: Sequence of static plan requests per rank.
+  :param extra_error: Optional caller-side local error deferred into the same group handshake so
+    all ranks fail together with this message instead of deadlocking healthy peers.
   :returns: List of active plan ids aligned with ``requests``.
   """
   size = group.size()
@@ -1166,6 +1176,8 @@ def gc_tp_plans(
     else:
       signatures.append((shape[:2], mode, (collective, batch_size)))
 
+  if request_error is None:
+    request_error = extra_error
   negotiated = _negotiate_group(group, size, request_error, signatures)
   if negotiated is None:
     yield []

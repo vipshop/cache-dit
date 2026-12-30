@@ -372,3 +372,64 @@ def test_torchao_nvfp4_tp_auto_localize_flagless() -> None:
   if torch.cuda.is_available() and torch.cuda.get_device_capability(0) < (10, 0):
     pytest.skip("NVFP4 requires Blackwell or newer GPUs (>=sm100)")
   torch.multiprocessing.spawn(_run_nvfp4_quantize_ao, args=(2, ), nprocs=2, join=True)
+
+
+def test_all_rank_local_weight_shapes_vocabularies() -> None:
+  from cache_dit.quantization.torchao.quantize_ao import _all_rank_local_weight_shapes
+
+  assert _all_rank_local_weight_shapes(64, 50, 3, "row") == ((64, 17), (64, 17), (64, 16))
+  assert _all_rank_local_weight_shapes(64, 50, 3, "rowwise") == ((64, 17), (64, 17), (64, 16))
+  assert _all_rank_local_weight_shapes(50, 64, 3, "col") == ((17, 64), (17, 64), (16, 64))
+  assert _all_rank_local_weight_shapes(50, 64, 3, "colwise") == ((17, 64), (17, 64), (16, 64))
+  assert _all_rank_local_weight_shapes(50, 64, 3, "embedding_colwise")[2] == (16, 64)
+  assert _all_rank_local_weight_shapes(64, 50, 2, "replicate") == ((64, 50), (64, 50))
+
+
+def test_basic_filter_shape_skip_is_rank_uniform(monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch.distributed as dist
+
+  from cache_dit.platforms import current_platform
+  from cache_dit.quantization.torchao.quantize_ao import (
+    QuantizeAOContext,
+    _all_rank_local_weight_shapes,
+    _basic_filter_fn,
+  )
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 3)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  monkeypatch.setattr(current_platform, "get_device_capability", lambda: (12, 0))
+
+  m = nn.Linear(32, 17, bias=False)
+  holder = nn.Module()
+  holder.lin = m
+
+  nvfp4_ctx = QuantizeAOContext.from_config(
+    QuantizeConfig(quant_type="nvfp4_weight_only", regional_quantize=False, exclude_layers=[]),
+    holder)
+  nvfp4_ctx.tp_local_weight_shapes[id(m)] = _all_rank_local_weight_shapes(32, 50, 3, "rowwise")
+  results = []
+  for local_k in (17, 16):
+    m.weight = nn.Parameter(torch.zeros(32, local_k), requires_grad=False)
+    results.append(_basic_filter_fn(m, "lin", nvfp4_ctx))
+  assert results == [False, False]
+  m._is_inner_quantized = False
+
+  fp8_ctx = QuantizeAOContext.from_config(
+    QuantizeConfig(quant_type="float8_per_block", regional_quantize=False, exclude_layers=[]),
+    holder)
+  fp8_ctx.tp_local_weight_shapes[id(m)] = _all_rank_local_weight_shapes(128, 255, 2, "rowwise")
+  fp8_results = []
+  for local_k in (128, 127):
+    m.weight = nn.Parameter(torch.zeros(128, local_k), requires_grad=False)
+    m._is_inner_quantized = False
+    fp8_results.append(_basic_filter_fn(m, "lin", fp8_ctx))
+  assert fp8_results == [False, False]
+
+  # Control: all ranks aligned -> all ranks quantize.
+  aligned_ctx = QuantizeAOContext.from_config(
+    QuantizeConfig(quant_type="nvfp4_weight_only", regional_quantize=False, exclude_layers=[]),
+    holder)
+  aligned_ctx.tp_local_weight_shapes[id(m)] = _all_rank_local_weight_shapes(128, 64, 2, "rowwise")
+  m.weight = nn.Parameter(torch.zeros(128, 32), requires_grad=False)
+  m._is_inner_quantized = False
+  assert _basic_filter_fn(m, "lin", aligned_ctx) is True

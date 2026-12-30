@@ -44,6 +44,7 @@ class _OverlapEntry:
   spec: tuple[int, int, str, str]
   is_active: bool
   bind: Callable[[int | dict[int, int]], Callable[[], None]]
+  name: str = ""
 
 
 def _layer_collective(layer: TensorParallelLinear) -> str | None:
@@ -85,7 +86,10 @@ def _bf16_col_n_aligned(layer: TensorParallelLinear) -> bool:
     for rank in range(tp_size))
 
 
-def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _OverlapEntry] | None:
+def _entry_for_layer(
+  layer: torch.nn.Module,
+  name: str = "",
+) -> tuple[dist.ProcessGroup, _OverlapEntry] | None:
   if not isinstance(layer, TensorParallelLinear):
     return None
   collective = _layer_collective(layer)
@@ -105,11 +109,12 @@ def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _Overla
         spec=(ov_spec.n_pad, ov_spec.k_pad, ov_spec.mode, ov_spec.collective),
         is_active=layer.is_overlap_active(),
         bind=layer.bind_overlap_comm,
+        name=name,
       ),
     )
   # TODO(tp-sp): add tp_overlap_spec support for TorchAO and MXFP4 TP layers.
-  if (isinstance(inner, torch.nn.Linear) and inner.weight.is_cuda
-      and inner.weight.dtype == torch.bfloat16 and type(inner.weight.data) is torch.Tensor):
+  if (isinstance(inner, torch.nn.Linear) and inner.weight.dtype == torch.bfloat16
+      and type(inner.weight.data) is torch.Tensor):
     n_local, k_local = inner.weight.shape
     aligned = (n_local % 8 == 0 and _bf16_col_n_aligned(layer) and k_local % 8 == 0
                if collective == "all_gather" else n_local % 8 == 0)
@@ -118,7 +123,47 @@ def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _Overla
         spec=(n_local, k_local, "bf16", collective),
         is_active=layer.is_overlap_active(),
         bind=layer.bind_overlap_comm,
+        name=name,
       )
+  return None
+
+
+def _pending_few_shot_error(modules: Sequence[torch.nn.Module]) -> str | None:
+  """Return the pending few_shot overlap incompatibility message, if any.
+
+  :param modules: Root modules to inspect for pending few-shot SVDQ quantization.
+  :returns: Error string when pending few-shot is incompatible, else ``None``.
+  """
+  for root in modules:
+    if getattr(root, "_svdq_pending_quantization", False):
+      # TODO(tp-sp): remove runtime pending guard only if overlap can bind without bypassing hooks.
+      try:
+        validate_tp_compatibility(tp_overlap=True, svdq_few_shot=True)
+      except ValueError as exc:
+        return str(exc)
+  return None
+
+
+def _device_error_for_layers(modules: Sequence[torch.nn.Module]) -> str | None:
+  """Return an error message if any TP layer's local weight is not resident on CUDA.
+
+  :param modules: Root modules to inspect for ``TensorParallelLinear`` residency.
+  :returns: Error string for non-CUDA local weights, else ``None``.
+  """
+  seen: set[int] = set()
+  for root in modules:
+    for layer in root.modules():
+      if not isinstance(layer, TensorParallelLinear) or id(layer) in seen:
+        continue
+      seen.add(id(layer))
+      inner = layer.linear
+      weight = getattr(inner, "qweight", None)
+      if not isinstance(weight, torch.Tensor):
+        weight = getattr(inner, "weight", None)
+      if isinstance(weight, torch.Tensor) and not weight.is_cuda:
+        return ("tp_overlap requires TP layer weights on CUDA before enabling overlap; "
+                f"found local weight on {weight.device}. Move modules to CUDA before enabling "
+                "tp_overlap.")
   return None
 
 
@@ -128,19 +173,24 @@ def _collect_entries(
   if current_platform.device_type != "cuda":
     raise RuntimeError("tp_overlap=True requires CUDA SM120 GPUs, got "
                        f"device_type={current_platform.device_type!r}.")
+  pending_err = _pending_few_shot_error(modules)
+  if pending_err is not None and not dist.is_initialized():
+    raise ValueError(pending_err)
+  from dataclasses import replace
+
   seen: set[int] = set()
   groups: dict[dist.ProcessGroup, list[_OverlapEntry]] = {}
-  for root in modules:
-    if getattr(root, "_svdq_pending_quantization", False):
-      # TODO(tp-sp): remove runtime pending guard only if overlap can bind without bypassing hooks.
-      validate_tp_compatibility(tp_overlap=True, svdq_few_shot=True)
-    for layer in root.modules():
+  for root_index, root in enumerate(modules):
+    for module_name, layer in root.named_modules():
       if id(layer) in seen:
         continue
       seen.add(id(layer))
       matched = _entry_for_layer(layer)
       if matched is not None:
-        groups.setdefault(matched[0], []).append(matched[1])
+        groups.setdefault(matched[0],
+                          []).append(replace(matched[1], name=f"{root_index}:{module_name}"))
+  for entries in groups.values():
+    entries.sort(key=lambda entry: entry.name)
   return groups
 
 
@@ -239,18 +289,37 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[GcTpSessi
     return existing + enable_tp_overlap(pending) if pending else existing
 
   groups = _collect_entries(transformers)
-  if not groups:
-    _raise_no_eligible_layers(
-      transformers,
-      "tp_overlap requires TP native FP8, native NVFP4 (AllReduce), SVDQ W8A8, or BF16 "
-      "TensorParallelLinear layers, but none were found.")
-  if any(entry.is_active for entries in groups.values() for entry in entries):
-    raise RuntimeError("TP overlap is already active on one or more layers.")
+  distributed = dist.is_initialized()
+  pending_err = _pending_few_shot_error(transformers) if distributed else None
+  device_err = _device_error_for_layers(transformers)
+  active_err = ("TP overlap is already active on one or more layers." if any(
+    entry.is_active for entries in groups.values() for entry in entries) else None)
+  local_error = (pending_err or device_err or active_err) if distributed else None
+
+  if not distributed:
+    if not groups:
+      _raise_no_eligible_layers(
+        transformers,
+        "tp_overlap requires TP native FP8, native NVFP4 (AllReduce), SVDQ W8A8, or BF16 "
+        "TensorParallelLinear layers, but none were found.")
+    if active_err is not None:
+      raise RuntimeError(active_err)
+    if device_err is not None:
+      raise ValueError(device_err)
 
   sessions: list[GcTpSession] = []
   try:
+    if not groups:
+      _raise_no_eligible_layers(
+        transformers, local_error
+        or "tp_overlap requires TP native FP8, native NVFP4 (AllReduce), SVDQ W8A8, or "
+        "BF16 TensorParallelLinear layers, but none were found.")
     for group, entries in groups.items():
-      session = open_gc_tp_session(group, [entry.spec for entry in entries])
+      specs = [entry.spec for entry in entries]
+      if local_error is not None:
+        session = open_gc_tp_session(group, specs, extra_error=local_error)
+      else:
+        session = open_gc_tp_session(group, specs)
       sessions.append(session)
       for entry, plan_id in zip(entries, session.bindings):
         session.add_detach(entry.bind(plan_id))
@@ -342,6 +411,12 @@ def tp_overlap_context(
                               "pass the model's TP group or omit group to infer it.",
                               group=active_group)
 
+  pending_err = _pending_few_shot_error([model]) if dist.is_initialized() else None
+  device_err = _device_error_for_layers([model])
+  local_error = pending_err or device_err
+  if local_error is not None and not dist.is_initialized():
+    raise ValueError(local_error)
+
   if any(entry.is_active for entry in entries):
     raise RuntimeError("Nested tp_overlap_context on the same layers is not supported.")
 
@@ -352,7 +427,11 @@ def tp_overlap_context(
                      for m in rows))) for entry in entries]
   requests = [((m, entry.spec[0], entry.spec[1]), entry.spec[2], None, entry.spec[3])
               for entry, planned_rows in entry_rows for m in planned_rows]
-  with gc_tp_plans(active_group, requests) as keys:
+  if local_error is not None:
+    plans_ctx = gc_tp_plans(active_group, requests, extra_error=local_error)
+  else:
+    plans_ctx = gc_tp_plans(active_group, requests)
+  with plans_ctx as keys:
     detaches: list[Callable[[], None]] = []
     try:
       plan_ids = iter(keys)

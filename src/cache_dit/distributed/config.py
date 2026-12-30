@@ -128,6 +128,13 @@ def validate_tp_compatibility(
   if tp_overlap and svdq_few_shot and not is_svdq_w8a8:
     # TODO(tp-sp): enable deferred few_shot tp_overlap once non-W8A8 SVDQ overlap kernels exist.
     raise ValueError("tp_overlap=True cannot be combined with SVDQ few_shot quantization.")
+  if tp_size is not None and tp_size > 1 and not (tp_overlap
+                                                  or tp_sequence_parallel) and svdq_few_shot:
+    # Legacy DTensor TP breaks few_shot smooth-scale computation and packers for all precisions.
+    raise ValueError(
+      "Legacy DTensor tensor parallel (tp_size > 1 without tp_overlap/tp_sequence_parallel) "
+      "cannot be combined with SVDQ few_shot quantization (including W8A8). Use native "
+      "zero-DTensor tensor parallel or disable few_shot.")
   if tp_sequence_parallel and quant_lower == "float8_per_tensor":
     # TODO(tp-sp): float8_per_tensor conflicts with TP-SP local shards without global amax reduce.
     raise ValueError("tp_sequence_parallel=True cannot be combined with float8_per_tensor "
