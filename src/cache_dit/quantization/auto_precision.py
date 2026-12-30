@@ -1204,8 +1204,10 @@ def _reject_legacy_bf16_high(module: nn.Module,
 
   A legacy quantized DTensor shard layer returns a plain local tensor, while a BF16 DTensor layer
   can only consume DTensor activations through ``F.linear``. No layer order makes that executable:
-  the BF16 layer may be the very first layer that receives a plain input. Legacy acceptance is
-  therefore limited to all-low plans and to plans whose high layers use a native FP8/NVFP4 type.
+  the BF16 layer may be the very first layer that receives a plain input. ``high_quant_type="bf16"``
+  is therefore rejected for legacy DTensor layers even when the budget would select no group; an
+  all-low legacy plan needs a native high type (for example ``float8_per_row``) plus a
+  ``budget_ratio`` small enough that no group fits.
   """
 
   legacy = _legacy_dtensor_candidates(module, metas, surface)
@@ -1220,8 +1222,9 @@ def _reject_legacy_bf16_high(module: nn.Module,
   raise NotImplementedError(
     f"auto_precision cannot keep legacy DTensor layer(s) {bf16_layers[:4]} in BF16: quantized "
     "legacy DTensor shards return plain local tensors and a BF16 DTensor layer cannot consume "
-    "them through F.linear. Use high_quant_type='float8_per_row'/'nvfp4', or an all-low plan "
-    "whose budget fits no high group.")
+    "them through F.linear. high_quant_type='bf16' is rejected for legacy DTensor layers even "
+    "when the budget would select no group; for an all-low legacy plan use a native high type "
+    "(for example 'float8_per_row') together with a budget_ratio small enough that no group fits.")
 
 
 def _s0_policy_surface(module: nn.Module, config: QuantizeConfig, auto: dict[str, Any],

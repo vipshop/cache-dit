@@ -160,7 +160,9 @@ def resolve_context(module: Any) -> DistributedContext:
   one rank with a malformed ``runtime.tp_group`` cannot raise locally while the others walk into a
   collective that will never complete. Every rank that initialized the process group must call
   this function (or :func:`run_auto_precision`) symmetrically. After the bootstrap every stage uses
-  the resolved group, which may be a native TP subgroup of the world group.
+  the resolved group, which may be a native TP subgroup of the world group; a warning is logged
+  whenever that subgroup is smaller than the world group, because every world rank still has to
+  take part in the bootstrap.
 
   :param module: Root module about to be planned or replayed.
   :returns: The resolved context; uninitialized distributed runs stay purely local.
@@ -182,16 +184,25 @@ def resolve_context(module: Any) -> DistributedContext:
   description = run_symmetric(world, "S0-bootstrap", lambda: _local_group_resolution(module))
   if description["group"] is None:
     return world
-  return DistributedContext(initialized=True,
-                            group=description["group"],
-                            group_name=description["group_name"],
-                            members=tuple(description["members"]),
-                            rank=int(description["rank"]),
-                            world_size=int(description["world_size"]),
-                            world_size_all=world.world_size_all,
-                            backend=description["backend"],
-                            native_tp=bool(description["native_tp"]),
-                            global_rank=world.global_rank)
+  context = DistributedContext(initialized=True,
+                               group=description["group"],
+                               group_name=description["group_name"],
+                               members=tuple(description["members"]),
+                               rank=int(description["rank"]),
+                               world_size=int(description["world_size"]),
+                               world_size_all=world.world_size_all,
+                               backend=description["backend"],
+                               native_tp=bool(description["native_tp"]),
+                               global_rank=world.global_rank)
+  if context.world_size < context.world_size_all:
+    logger.warning(
+      "[auto_precision] the S0-bootstrap runs on the world group of %d rank(s) while the "
+      "planning group %r only holds %d rank(s) (%s); every world rank must call the planner "
+      "symmetrically, otherwise the ranks left out of %r wait in the bootstrap until the "
+      "process-group timeout. Initialize the process group with an explicit short "
+      "init_process_group(timeout=...) when only a subgroup plans.", context.world_size_all,
+      context.group_name, context.world_size, list(context.members), context.group_name)
+  return context
 
 
 def _object_device(ctx: DistributedContext) -> torch.device | None:
