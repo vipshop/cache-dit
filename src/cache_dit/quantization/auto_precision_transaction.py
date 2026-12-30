@@ -142,6 +142,10 @@ def _validate_plain_linear(module: nn.Module, name: str, role: str) -> None:
   weight = getattr(module, "weight", None)
   if weight is not None and weight.is_meta:
     raise ValueError(f"auto_precision cannot snapshot meta-device Linear layer {label!r}.")
+  _validate_dtensor_layout(weight, label, "weight")
+  bias_value = getattr(module, "bias", None)
+  if bias_value is not None:
+    _validate_dtensor_layout(bias_value, label, "bias")
   instance_forward = module.__dict__.get("forward", _MISSING)
   if instance_forward is not _MISSING and not _is_hook_registry_forward(module, instance_forward):
     raise ValueError(f"auto_precision cannot safely roll back Linear layer {label!r} with an "
@@ -208,6 +212,79 @@ def _snapshot_registry(module: nn.Module) -> tuple[bool, tuple[str, ...]]:
   return True, names
 
 
+@dataclass(frozen=True)
+class _DtensorLayout:
+  """Placement and global geometry needed to rebuild one legacy DTensor parameter."""
+
+  device_mesh: Any
+  placements: tuple[Any, ...]
+  global_shape: tuple[int, ...]
+  global_stride: tuple[int, ...]
+
+
+def _dtensor_layout(tensor: Any) -> _DtensorLayout | None:
+  from torch.distributed.tensor import DTensor
+
+  if not isinstance(tensor, DTensor):
+    return None
+  return _DtensorLayout(device_mesh=tensor.device_mesh,
+                        placements=tuple(tensor.placements),
+                        global_shape=tuple(int(dim) for dim in tensor.shape),
+                        global_stride=tuple(int(step) for step in tensor.stride()))
+
+
+def _validate_dtensor_layout(tensor: Any, label: str, role: str) -> None:
+  """Accept one-dimensional ``Shard(0)``, ``Shard(1)`` or ``Replicate`` placements only."""
+
+  layout = _dtensor_layout(tensor)
+  if layout is None:
+    return
+  if len(layout.placements) != 1:
+    raise ValueError(f"auto_precision cannot snapshot legacy DTensor {role} of {label!r} with "
+                     f"multi-dimensional placements {list(layout.placements)}; only "
+                     "one-dimensional Shard(0), Shard(1) or Replicate are supported.")
+  placement = layout.placements[0]
+  # Older PyTorch _StridedShard inherits Shard.is_shard; reject strided layouts explicitly.
+  if getattr(placement, "split_factor", None) is not None:
+    raise ValueError(f"auto_precision cannot snapshot strided legacy DTensor {role} of {label!r} "
+                     f"with placement {placement!r}.")
+  is_partial = getattr(placement, "is_partial", None)
+  if callable(is_partial) and is_partial():
+    raise ValueError(f"auto_precision cannot snapshot partial legacy DTensor {role} of {label!r} "
+                     f"with placement {placement!r}; all-reduce partial placements first.")
+  if not (placement.is_shard(0) or placement.is_shard(1) or placement.is_replicate()):
+    raise ValueError(f"auto_precision cannot snapshot legacy DTensor {role} of {label!r} with "
+                     f"placement {placement!r}; only Shard(0), Shard(1) or Replicate are "
+                     "supported.")
+  if int(getattr(layout.device_mesh, "ndim", 1) or 1) != 1:
+    raise ValueError(f"auto_precision cannot snapshot legacy DTensor {role} of {label!r} on a "
+                     f"{layout.device_mesh.ndim}-dimensional device mesh.")
+
+
+def _local_plain_copy(tensor: torch.Tensor) -> torch.Tensor:
+  """Return a plain, detached CPU copy of a local weight shard."""
+
+  from torch.distributed.tensor import DTensor
+
+  local = tensor.to_local() if isinstance(tensor, DTensor) else tensor
+  return local.detach().to("cpu", copy=True)
+
+
+def _rebuild_parameter_value(ref: torch.Tensor, layout: _DtensorLayout | None, device: torch.device,
+                             dtype: torch.dtype) -> torch.Tensor:
+  local = ref.to(device=device, dtype=dtype, copy=True)
+  if layout is None:
+    return local
+  from torch.distributed.tensor import DTensor
+
+  return DTensor.from_local(local,
+                            layout.device_mesh,
+                            layout.placements,
+                            shape=layout.global_shape,
+                            stride=layout.global_stride,
+                            run_check=False)
+
+
 @dataclass
 class _LayerSnapshot:
   name: str
@@ -223,16 +300,26 @@ class _LayerSnapshot:
   weight_device: torch.device
   weight_dtype: torch.dtype
   weight_requires_grad: bool
+  weight_layout: _DtensorLayout | None
   bias_ref: torch.Tensor | None
   bias_device: torch.device | None
   bias_dtype: torch.dtype | None
   bias_requires_grad: bool | None
+  bias_layout: _DtensorLayout | None
   training: bool
   hook_attrs: dict[str, Any]
   registry_present: bool
   registry_names: tuple[str, ...]
   instance_forward: Any
   fused_markers: dict[str, Any]
+
+  @property
+  def weight_shape(self) -> tuple[int, ...]:
+    """:returns: Global weight geometry, independent of the local shard layout."""
+
+    if self.weight_layout is not None:
+      return self.weight_layout.global_shape
+    return tuple(int(dim) for dim in self.weight_ref.shape)
 
 
 @dataclass
@@ -309,8 +396,12 @@ class AutoPrecisionTransaction:
       wrapper_training = bool(target.training) if is_tp else bool(inner.training)
       weight = inner.weight
       bias = getattr(inner, "bias", None)
-      weight_ref = weight.detach().to("cpu", copy=True)
-      bias_ref = None if bias is None else bias.detach().to("cpu", copy=True)
+      weight_layout = _dtensor_layout(weight)
+      bias_layout = None if bias is None else _dtensor_layout(bias)
+      weight_ref = _local_plain_copy(weight)
+      bias_ref = None if bias is None else _local_plain_copy(bias)
+      global_shape = (weight_layout.global_shape if weight_layout is not None else tuple(
+        int(d) for d in weight.shape))
       registry_present, registry_names = _snapshot_registry(inner)
       if registry_present and registry_names:
         instance_forward: Any = _REGISTRY_FORWARD
@@ -329,16 +420,18 @@ class AutoPrecisionTransaction:
         wrapper_type=wrapper_type,
         wrapper_training=wrapper_training,
         inner_type=type(inner),
-        in_features=int(weight.shape[1]),
-        out_features=int(weight.shape[0]),
+        in_features=int(global_shape[1]),
+        out_features=int(global_shape[0]),
         weight_ref=weight_ref,
         weight_device=weight.device,
         weight_dtype=weight.dtype,
         weight_requires_grad=bool(weight.requires_grad),
+        weight_layout=weight_layout,
         bias_ref=bias_ref,
         bias_device=None if bias is None else bias.device,
         bias_dtype=None if bias is None else bias.dtype,
         bias_requires_grad=None if bias is None else bool(bias.requires_grad),
+        bias_layout=bias_layout,
         training=bool(inner.training),
         hook_attrs=_snapshot_attr_values(inner, _TORCH_HOOK_ATTRS),
         registry_present=registry_present,
@@ -370,13 +463,15 @@ class AutoPrecisionTransaction:
       dtype=snapshot.weight_dtype,
     )
     weight = nn.Parameter(
-      snapshot.weight_ref.to(device=snapshot.weight_device, dtype=snapshot.weight_dtype, copy=True),
+      _rebuild_parameter_value(snapshot.weight_ref, snapshot.weight_layout, snapshot.weight_device,
+                               snapshot.weight_dtype),
       requires_grad=snapshot.weight_requires_grad,
     )
     linear.weight = weight
     if snapshot.bias_ref is not None:
       bias = nn.Parameter(
-        snapshot.bias_ref.to(device=snapshot.bias_device, dtype=snapshot.bias_dtype, copy=True),
+        _rebuild_parameter_value(snapshot.bias_ref, snapshot.bias_layout, snapshot.bias_device,
+                                 snapshot.bias_dtype),
         requires_grad=bool(snapshot.bias_requires_grad),
       )
       linear.bias = bias
@@ -514,9 +609,15 @@ class AutoPrecisionTransaction:
     else:
       inner = target
     weight = getattr(inner, "weight", None)
-    return (type(inner) is nn.Linear and isinstance(weight, torch.Tensor)
-            and weight.dtype == snapshot.weight_dtype
-            and tuple(weight.shape) == tuple(snapshot.weight_ref.shape))
+    if not (type(inner) is nn.Linear and isinstance(weight, torch.Tensor)
+            and weight.dtype == snapshot.weight_dtype):
+      return False
+    if snapshot.weight_layout is not None:
+      layout = _dtensor_layout(weight)
+      return (layout is not None and layout.global_shape == snapshot.weight_layout.global_shape
+              and layout.placements == snapshot.weight_layout.placements
+              and layout.global_stride == snapshot.weight_layout.global_stride)
+    return tuple(weight.shape) == snapshot.weight_shape
 
   def rollback(self) -> None:
     """Restore layers, forward wrappers, hooks, HookRegistry and root metadata.

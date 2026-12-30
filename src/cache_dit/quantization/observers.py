@@ -155,6 +155,52 @@ def _dequantized_weight(module):
   return dequantize()
 
 
+def _local_shard_measurement(spec, value: torch.Tensor, output, ref_weight: torch.Tensor):
+  """Slice a legacy shard layer's input and output to the rank-local columns it multiplied.
+
+  Legacy TP shard layers all-gather their input (and their colwise output when the TP style asks
+  for a replicated output) inside their own forward. The local reference GEMM only reproduces the
+  rank-local columns, so both sides must be brought back to that view before comparing: a missing
+  input width repeats the production all-gather.
+
+  :param spec: Legacy ``ShardSpec`` of the measured layer.
+  :param value: Layer input, plain tensor or replicated ``DTensor``.
+  :param output: Layer output; must be a plain local tensor.
+  :param ref_weight: Local bf16 reference weight of this rank.
+  :returns: ``(local_input, local_output)`` all-gathered inputs unwrapped and gathered outputs
+    narrowed back to this rank's columns.
+  :raises RuntimeError: When the local geometry cannot be reproduced.
+  """
+
+  from torch.distributed.tensor import DTensor
+
+  local_x = value.to_local() if isinstance(value, DTensor) else value
+  local_x = local_x.detach()
+  if local_x.shape[-1] != ref_weight.shape[1]:
+    from .shard import prepare_non_rowwise_input
+
+    local_x = prepare_non_rowwise_input(value, spec).detach()
+  if not isinstance(output, torch.Tensor) or isinstance(output, DTensor):
+    raise RuntimeError("auto_precision legacy shard observer requires a plain local output from "
+                       f"{type(output).__name__}; gathered DTensor outputs are not measurable.")
+  local_out = output.detach()
+  if local_x.shape[-1] != ref_weight.shape[1]:
+    raise RuntimeError(
+      f"auto_precision legacy shard observer cannot reproduce the all-gathered input: local input "
+      f"width {local_x.shape[-1]} != local reference width {ref_weight.shape[1]}.")
+  local_columns = ref_weight.shape[0]
+  if local_out.shape[-1] != local_columns:
+    chunk = (int(spec.full_out_features) + int(spec.tp_size) - 1) // int(spec.tp_size)
+    start = int(spec.tp_rank) * chunk
+    end = start + local_columns
+    if end > local_out.shape[-1]:
+      raise RuntimeError(
+        f"auto_precision legacy shard observer cannot narrow gathered output {local_out.shape[-1]}"
+        f" to local columns [{start}, {end}) for full_out_features={spec.full_out_features}.")
+    local_out = local_out[..., start:end]
+  return local_x, local_out
+
+
 class QuantizeObserver:
   """Per-layer accuracy observer for one quantized model.
 
@@ -241,6 +287,8 @@ class QuantizeObserver:
     refs: Optional[dict] = None,
     *,
     quantized_linears: Optional[Mapping[str, torch.nn.Module]] = None,
+    hook_targets: Optional[Mapping[str, torch.nn.Module]] = None,
+    shard_specs: Optional[Mapping[str, object]] = None,
   ) -> int:
     """Register a reference-recomputing forward hook on quantized linears.
 
@@ -249,6 +297,13 @@ class QuantizeObserver:
         references captured by this instance.
     :param quantized_linears: Runtime layers verified by the backend. For these
         layers, skip generic weight reconstruction and only compare outputs.
+    :param hook_targets: Private auto-precision path; registers the hook that
+        owns ``name`` on another module, for example the inner ``linear`` of a
+        native TP wrapper, while the reference and statistic key stay
+        wrapper-qualified.
+    :param shard_specs: Private auto-precision path; legacy local-shard
+        ``ShardSpec`` per key. Those hooks measure only the rank-local columns
+        the layer really multiplied and narrow gathered outputs back first.
     :returns: Number of hooks installed.
     """
     if not self.enabled:
@@ -278,8 +333,11 @@ class QuantizeObserver:
         device = device or torch.device("cuda")
         ref_w = ref_w.to(device)
         ref_b = None if ref_b is None else ref_b.to(device)
-      self._hooks.append(
-        module.register_forward_hook(self._make_hook(name, ref_w, ref_b), with_kwargs=True))
+      target = module if hook_targets is None else hook_targets.get(name, module)
+      shard_spec = None if shard_specs is None else shard_specs.get(name)
+      hook = (self._make_hook(name, ref_w, ref_b) if shard_spec is None else self._make_shard_hook(
+        name, ref_w, ref_b, shard_spec))
+      self._hooks.append(target.register_forward_hook(hook, with_kwargs=True))
       self._sentinel = name
       installed += 1
       if quantized_linears is None:
@@ -292,41 +350,66 @@ class QuantizeObserver:
 
   # -- statistics ------------------------------------------------------------
 
+  def _observe_local(self, key: str, value: torch.Tensor, output: torch.Tensor, ref_weight,
+                     ref_bias) -> None:
+    """Accumulate one reference-versus-quantized comparison for ``key``."""
+
+    if not isinstance(output, torch.Tensor) or not isinstance(value, torch.Tensor):
+      return
+    x = value.detach()
+    # Attention / FFN linears see [B, S, D] and packed varlen inputs; both
+    # the reference GEMM and the statistics work on any leading shape.
+    weight = ref_weight
+    if not self.config.keep_refs_on_gpu:
+      weight = weight.to(x.device)
+    bias = None if ref_bias is None else ref_bias.to(x.device)
+    with torch.no_grad():
+      y_ref = torch.nn.functional.linear(x.to(torch.bfloat16), weight, bias)
+      y_out = output.detach().float()
+      diff = y_out - y_ref.float()
+      xf = x.float().reshape(-1, x.shape[-1])
+      amax_tok = xf.abs().amax(dim=-1)
+      mean_tok = xf.abs().mean(dim=-1).clamp_min(1e-8)
+      self._accumulate(
+        key, {
+          "n": diff.numel(),
+          "sse": float((diff * diff).sum()),
+          "sref": float((y_ref.float() ** 2).sum()),
+          "dot": float((y_out * y_ref.float()).sum()),
+          "nyq": float((y_out ** 2).sum()),
+          "nyref": float((y_ref.float() ** 2).sum()),
+          "out_amax": float(y_ref.float().abs().max()),
+          "in_outlier": float((amax_tok / mean_tok).mean()),
+        })
+    if key == self._sentinel and self.config.max_steps > 0:
+      self._steps += 1
+      if self._steps >= self.config.max_steps:
+        self.dump()
+
   def _make_hook(self, key: str, ref_weight, ref_bias):
 
     def hook(module, inputs, kwargs, output):
       value = inputs[0] if inputs else kwargs.get("x", kwargs.get("input"))
-      if not isinstance(output, torch.Tensor) or not isinstance(value, torch.Tensor):
+      self._observe_local(key, value, output, ref_weight, ref_bias)
+      return None
+
+    return hook
+
+  def _make_shard_hook(self, key: str, ref_weight, ref_bias, spec):
+    """Private auto-precision hook for legacy rank-local TP shard layers.
+
+    The replaced layer performs its own collectives, so the measurement reproduces the production
+    local-input slicing and local-output view before comparing. Only additive column statistics are
+    measurable this way; ``auto_precision`` fails row-wise shards closed before attaching.
+    """
+
+    def hook(module, inputs, kwargs, output):
+      del module
+      value = inputs[0] if inputs else kwargs.get("x", kwargs.get("input"))
+      if not isinstance(value, torch.Tensor):
         return None
-      x = value.detach()
-      # Attention / FFN linears see [B, S, D] and packed varlen inputs; both
-      # the reference GEMM and the statistics work on any leading shape.
-      weight = ref_weight
-      if not self.config.keep_refs_on_gpu:
-        weight = weight.to(x.device)
-      bias = None if ref_bias is None else ref_bias.to(x.device)
-      with torch.no_grad():
-        y_ref = torch.nn.functional.linear(x.to(torch.bfloat16), weight, bias)
-        y_out = output.detach().float()
-        diff = y_out - y_ref.float()
-        xf = x.float().reshape(-1, x.shape[-1])
-        amax_tok = xf.abs().amax(dim=-1)
-        mean_tok = xf.abs().mean(dim=-1).clamp_min(1e-8)
-        self._accumulate(
-          key, {
-            "n": diff.numel(),
-            "sse": float((diff * diff).sum()),
-            "sref": float((y_ref.float() ** 2).sum()),
-            "dot": float((y_out * y_ref.float()).sum()),
-            "nyq": float((y_out ** 2).sum()),
-            "nyref": float((y_ref.float() ** 2).sum()),
-            "out_amax": float(y_ref.float().abs().max()),
-            "in_outlier": float((amax_tok / mean_tok).mean()),
-          })
-      if key == self._sentinel and self.config.max_steps > 0:
-        self._steps += 1
-        if self._steps >= self.config.max_steps:
-          self.dump()
+      local_x, local_out = _local_shard_measurement(spec, value, output, ref_weight)
+      self._observe_local(key, local_x, local_out, ref_weight, ref_bias)
       return None
 
     return hook

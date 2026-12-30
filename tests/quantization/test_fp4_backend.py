@@ -2730,7 +2730,7 @@ def test_auto_precision_native_tp_fixed_role_rollback_and_success(
   assert isinstance(model.proj, _AP2FakeQuantLinear)
 
 
-def test_auto_precision_native_tp_observer_and_legacy_fail_closed(
+def test_auto_precision_native_tp_observer_and_legacy_spec_fail_closed(
     monkeypatch: pytest.MonkeyPatch) -> None:
   import torch.distributed as dist
 
@@ -2753,21 +2753,28 @@ def test_auto_precision_native_tp_observer_and_legacy_fail_closed(
     nn.Linear(8, 8, dtype=torch.bfloat16), runtime,
     LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=8), ActivationLayout())
   model.forward = lambda hidden: model.col(hidden)
-  snapshot = _ap2_capture(model)
   inputs = torch.randn(4, 8, dtype=torch.bfloat16)
+  quantize(model,
+           _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs)))
+  result = model._auto_precision_result
+  assert result["policy"] == "observer"
+  assert result["distributed"]["tp_mode"] == "native"
+  assert result["distributed"]["parallel_mode"] == "tp"
+  plan = model._auto_precision_plan
+  assert plan["layer_metadata"]["col"]["shard_mode"] == "colwise"
+  assert plan["layer_metadata"]["col"]["tp_size"] == 2
+  assert isinstance(model.col, ColumnParallelLinear)
+  assert isinstance(model.col.linear, _AP2FakeQuantLinear)
+  assert [group["statistics"] for group in result["groups"]] == ["additive"]
   with torch.no_grad():
-    expected = model(inputs).clone()
-  with pytest.raises(NotImplementedError, match="TensorParallelLinear"):
-    quantize(model,
-             _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs)))
-  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+    assert torch.isfinite(model(inputs)).all()
 
   legacy, legacy_inputs = _ap2_model(seed=87)
   legacy.blocks[0].attn.to_q._cache_dit_tp_spec = SimpleNamespace(tp_size=2, mode="col")
   legacy_snapshot = _ap2_capture(legacy)
   with torch.no_grad():
     legacy_expected = legacy(legacy_inputs).clone()
-  with pytest.raises(NotImplementedError, match="legacy DTensor"):
+  with pytest.raises(NotImplementedError, match="legacy DTensor TP shard metadata"):
     quantize(legacy, _ap2_fixed_config(high="bf16", budget=0.5))
   _ap2_assert_unchanged(legacy, legacy_snapshot, legacy_inputs, legacy_expected)
 

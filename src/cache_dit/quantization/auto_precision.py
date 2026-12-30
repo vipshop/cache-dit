@@ -19,7 +19,22 @@ from torch import nn
 
 from ..distributed.context_parallel.hooks import HookRegistry
 from ..logger import init_logger
-from .auto_precision_plan import build_auto_precision_plan
+from .auto_precision_distributed import (
+  DistributedContext,
+  broadcast_plan,
+  context_report,
+  gather_fingerprint,
+  group_members,
+  reduce_error_stats,
+  resolve_context,
+  run_symmetric,
+)
+from .auto_precision_plan import (
+  build_auto_precision_plan,
+  candidate_fingerprint,
+  load_auto_precision_plan,
+  validate_auto_precision_plan_data,
+)
 from .auto_precision_transaction import AutoPrecisionTransaction
 from .config import QuantizeConfig
 from .observers import QuantizationObserverConfig, QuantizeObserver
@@ -27,6 +42,7 @@ from .precision_plan import (
   LayerMeta,
   apply_fused_passes,
   collect_auto_meta,
+  dtensor_shard_mode,
   execute_groups,
   native_family,
   require_exact_quantized_layers,
@@ -349,8 +365,69 @@ def preflight_tp_overlap_sessions(module: nn.Module) -> None:
       "quantizing or disable tp_overlap.")
 
 
-def _preflight_tp_support(module: nn.Module, *, policy: str, config: QuantizeConfig) -> str | None:
-  from torch.distributed.tensor import DTensor
+_CP_OUTPUT_HOOK_PREFIX = "cp_output---"
+_ROW_SHARD_UNMEASURABLE = "row_shard_unmeasurable"
+_REPLICATE_SHARD_UNMEASURABLE = "replicate_shard_unmeasurable"
+
+
+@dataclass(frozen=True)
+class _TpSurface:
+  """Preflight view of the tensor-parallel and context-parallel surface of one module."""
+
+  tp_mode: str
+  native_wrappers: tuple[str, ...]
+  cp_size: int
+  cp_gathered_surface: str | None
+  cp_hook_owners: tuple[tuple[str, tuple[str, ...]], ...]
+
+
+def _cp_output_hook_owners(module: nn.Module) -> list[tuple[str, nn.Module, tuple[str, ...]]]:
+  """Find every ``cp_output---*`` hook owner in the whole module tree."""
+
+  owners: list[tuple[str, nn.Module, tuple[str, ...]]] = []
+  for name, sub in module.named_modules():
+    registry = sub.__dict__.get(HookRegistry._registry_attr)
+    if registry is None or getattr(registry, "_module_ref", None) is not sub:
+      continue
+    registered = getattr(registry, "hooks", None) or {}
+    order = getattr(registry, "_hook_order", ()) or ()
+    found = tuple(hook for hook in order
+                  if hook in registered and hook.startswith(_CP_OUTPUT_HOOK_PREFIX))
+    if found:
+      owners.append((name, sub, found))
+  return owners
+
+
+def _is_linear_surface(sub: nn.Module) -> bool:
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  if isinstance(sub, (nn.Linear, TensorParallelLinear)):
+    return True
+  return isinstance(getattr(sub, "linear", None), nn.Linear)
+
+
+def _cp_group_size(module: nn.Module, owners: list[tuple[str, nn.Module, tuple[str, ...]]],
+                   ctx: DistributedContext) -> int:
+  for holder_attr, mesh_attrs in (("_parallelism_config", ("_flat_cp_mesh", )),
+                                  ("_cp_config", ("_flattened_mesh", "_flat_cp_mesh"))):
+    holder = getattr(module, holder_attr, None)
+    if holder is None:
+      continue
+    for attr in mesh_attrs:
+      size = getattr(getattr(holder, attr, None), "size", None)
+      if callable(size):
+        try:
+          return int(size())
+        except (TypeError, ValueError):
+          continue
+  if owners:
+    return max(ctx.world_size, 2)
+  return 1
+
+
+def _preflight_tp_surface(module: nn.Module, config: QuantizeConfig | None,
+                          ctx: DistributedContext) -> _TpSurface:
+  """Reject unsupported TP layers and detect the CP gathered-output surface."""
 
   from ..distributed.tensor_parallel.layers import (
     ColumnParallelLinear,
@@ -382,26 +459,163 @@ def _preflight_tp_support(module: nn.Module, *, policy: str, config: QuantizeCon
           f"{type(sub).__name__} at {label!r}; only ColumnParallelLinear and RowParallelLinear "
           "are supported.")
       native_wrappers.append(label)
-  for name, value in list(module.named_parameters()) + list(module.named_buffers()):
-    if isinstance(value, DTensor):
-      raise NotImplementedError(
-        f"auto_precision does not support legacy DTensor weights/buffers at {name!r}.")
-  if torch.distributed.is_available() and torch.distributed.is_initialized():
-    raise NotImplementedError(
-      "auto_precision distributed execution is not supported yet; use a single process "
-      "without an initialized process group.")
-  if getattr(module, "_cache_dit_tp_runtime", None) is not None and not native_wrappers:
-    raise NotImplementedError("auto_precision v1 supports single-GPU unsharded modules only.")
-  if native_wrappers:
-    if policy in ("observer", "gradient"):
-      raise NotImplementedError(
-        "QuantizeObserver is not supported with TensorParallelLinear layers.")
+  if native_wrappers and config is not None:
     if getattr(config, "fp8_fused_mlp", False) or getattr(config, "fp4_fused_mlp", False):
       raise ValueError(
         "auto_precision fused MLP passes are not supported with TensorParallelLinear layers; "
         "disable fp8_fused_mlp/fp4_fused_mlp.")
-    return "native"
-  return None
+  owners = _cp_output_hook_owners(module)
+  gathered = None
+  for label, sub, hooks in owners:
+    if _is_linear_surface(sub):
+      gathered = (f"context-parallel output-gather hook {hooks[0]!r} is installed on linear "
+                  f"surface {(label or '<root>')!r}")
+      break
+  return _TpSurface(tp_mode="native" if native_wrappers else "unsharded",
+                    native_wrappers=tuple(native_wrappers),
+                    cp_size=_cp_group_size(module, owners, ctx),
+                    cp_gathered_surface=gathered,
+                    cp_hook_owners=tuple((label, hooks) for label, _sub, hooks in owners))
+
+
+def _token_domain(name: str, surface: _TpSurface) -> str:
+  """Classify one candidate's measured token domain for the current CP topology."""
+
+  owners = [owner for owner, _hooks in surface.cp_hook_owners]
+  if any(owner == "" or name == owner or name.startswith(f"{owner}.") for owner in owners):
+    return "replicated"
+  if surface.cp_size > 1 or owners:
+    return "token_disjoint"
+  return "replicated"
+
+
+def _measurement_semantics(name: str, meta: LayerMeta, surface: _TpSurface) -> str:
+  """Describe what summing this layer's raw statistics across ranks actually measures."""
+
+  if meta.shard_mode is None:
+    return "additive"
+  if name in surface.native_wrappers:
+    if meta.shard_mode == "rowwise":
+      return "row_partial_heuristic"
+    return "additive" if meta.shard_mode == "colwise" else "replicated"
+  return "additive" if meta.shard_mode == "colwise" else "row_partial_heuristic"
+
+
+def _validate_dtensor_candidates(module: nn.Module, metas: dict[str,
+                                                                LayerMeta], surface: _TpSurface, *,
+                                 policy: str, ctx: DistributedContext) -> str:
+  """Reject non-candidate or unsupported legacy DTensor layouts and refine ``tp_mode``."""
+
+  from torch.distributed.tensor import DTensor
+
+  allowed = set()
+  for name in metas:
+    allowed.add(f"{name}.weight")
+    allowed.add(f"{name}.bias")
+  for param_name, value in list(module.named_parameters()) + list(module.named_buffers()):
+    if isinstance(value, DTensor) and param_name not in allowed:
+      raise NotImplementedError(
+        f"auto_precision does not support legacy DTensor weights/buffers at {param_name!r}; only "
+        "candidate layer weights and biases may stay sharded.")
+  legacy_modes: list[str] = []
+  for name, meta in sorted(metas.items()):
+    if name in surface.native_wrappers:
+      if (policy == "observer" and meta.shard_mode == "replicate" and meta.tp_size > 1):
+        raise NotImplementedError(
+          f"auto_precision live observer cannot measure replicated native TP layer {name!r} "
+          f"({_REPLICATE_SHARD_UNMEASURABLE}): every rank would measure the same full output, so "
+          "summed statistics double count. Use policy='fixed_role' or policy='replay'.")
+      continue
+    weight = getattr(module.get_submodule(name), "weight", None)
+    if not isinstance(weight, DTensor):
+      continue
+    mode = dtensor_shard_mode(weight)
+    if mode not in ("colwise", "rowwise", "replicate"):
+      raise NotImplementedError(
+        f"auto_precision only supports one-dimensional Shard(0), Shard(1) or Replicate DTensor "
+        f"layouts; layer {name!r} uses {tuple(weight.placements)}.")
+    if int(getattr(weight.device_mesh, "ndim", 1) or 1) != 1:
+      raise NotImplementedError(
+        f"auto_precision only supports one-dimensional DTensor meshes; layer {name!r} uses "
+        f"{weight.device_mesh.ndim} mesh dimensions.")
+    members = group_members(weight.device_mesh.get_group())
+    if ctx.world_size > 1 and members != ctx.members:
+      raise NotImplementedError(
+        f"auto_precision reduces statistics across ranks {list(ctx.members)}, but legacy DTensor "
+        f"layer {name!r} is sharded over ranks {list(members)}; run the planner on the TP group "
+        "only or disable context parallelism.")
+    legacy_modes.append(mode)
+    if policy != "observer":
+      continue
+    if meta.shard_mode == "rowwise" and meta.tp_size > 1:
+      raise NotImplementedError(
+        f"auto_precision live observer cannot measure legacy row-wise DTensor TP layer {name!r} "
+        f"({_ROW_SHARD_UNMEASURABLE}): the shard module all-reduces inside its own forward, so the "
+        "post-forward output is the global sum while the local reference GEMM only reproduces a "
+        "partial sum. Use policy='fixed_role' or policy='replay'.")
+    if meta.shard_mode == "replicate" and meta.tp_size > 1:
+      raise NotImplementedError(
+        f"auto_precision live observer cannot measure replicated legacy DTensor layer {name!r} "
+        f"({_REPLICATE_SHARD_UNMEASURABLE}): every rank measures the same full output, so summed "
+        "statistics double count. Use policy='fixed_role' or policy='replay'.")
+  if surface.tp_mode != "unsharded":
+    return surface.tp_mode
+  if legacy_modes:
+    return "legacy_dtensor" if any(mode != "replicate" for mode in legacy_modes) else "replicated"
+  return "unsharded"
+
+
+def _preflight_observer_surface(module: nn.Module, metas: dict[str, LayerMeta], surface: _TpSurface,
+                                *, policy: str) -> None:
+  """Fail closed for observer surfaces whose hook would silently miss or mis-pair samples."""
+
+  if policy != "observer":
+    return
+  if surface.cp_gathered_surface is not None:
+    raise NotImplementedError(
+      "auto_precision live observer cannot run while " + surface.cp_gathered_surface +
+      "; a context-parallel output gather makes every rank observe the same tokens while the "
+      "input stays local, breaking both shape pairing and additivity. Use policy='fixed_role' or "
+      "policy='replay'.")
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  for name in sorted(metas):
+    layer = module.get_submodule(name)
+    if not isinstance(layer, TensorParallelLinear):
+      continue
+    if layer.layout.input_layout == "shard_seq":
+      raise NotImplementedError(
+        f"auto_precision live observer cannot measure native TP layer {name!r}: "
+        "input_layout='shard_seq' all-gathers before the inner linear call, so the inner hook "
+        "would silently omit samples. Use policy='fixed_role' or policy='replay'.")
+
+
+def _preflight_quantized_observer_surface(module: nn.Module, names: list[str], *,
+                                          policy: str) -> None:
+  """Reject quantized inner surfaces that bypass the inner ``__call__`` hook."""
+
+  if policy != "observer":
+    return
+  from ..distributed.tensor_parallel.layers import (
+    ColumnParallelLinear,
+    TensorParallelLinear,
+    supports_prequantized_all_gather,
+  )
+
+  for name in names:
+    layer = module.get_submodule(name)
+    if not isinstance(layer, TensorParallelLinear):
+      continue
+    inner = layer.linear
+    if isinstance(layer, ColumnParallelLinear) and supports_prequantized_all_gather(inner):
+      raise NotImplementedError(
+        f"auto_precision live observer cannot measure native TP layer {name!r}: its quantized "
+        "inner linear exposes the pre-quantized all-gather/forward_quant path, which bypasses the "
+        "inner __call__ hook.")
+    if getattr(layer, "is_overlap_active", lambda: False)():
+      raise NotImplementedError(
+        f"auto_precision live observer cannot measure native TP layer {name!r}: TP overlap is "
+        "active on the wrapper.")
 
 
 def _validate_fixed_role_invariants(module: nn.Module, supported_low: list[str],
@@ -730,7 +944,9 @@ def _group_payload(groups: list[RoleGroup],
                    *,
                    ineligible_reasons: dict[str, list[str]] | None = None,
                    observed_layers: set[str] | None = None,
-                   benefits: dict[str, float] | None = None) -> list[dict[str, Any]]:
+                   benefits: dict[str, float] | None = None,
+                   statistics: dict[str, str] | None = None,
+                   token_domain: dict[str, str] | None = None) -> list[dict[str, Any]]:
   payload = []
   ineligible_reasons = ineligible_reasons or {}
   for group in groups:
@@ -761,6 +977,10 @@ def _group_payload(groups: list[RoleGroup],
     }
     if benefits is not None:
       row["benefit"] = benefits.get(group.name, 0.0)
+    if statistics is not None:
+      row["statistics"] = statistics.get(group.name, "not_measured")
+    if token_domain is not None:
+      row["token_domain"] = token_domain.get(group.name)
     payload.append(row)
   return payload
 
@@ -771,24 +991,50 @@ def _uses_nvfp4_layers(low_type: str, high_type: str, low_names: list[str],
           or (bool(high_names) and native_family(high_type) == "nvfp4"))
 
 
-def _attach_exact_plan(module: nn.Module, metas: dict[str, LayerMeta], low_type: str,
-                       high_type: str, high_names: list[str], low_names: list[str],
-                       auto_result: dict[str, Any], *, fp4_kwargs: dict[str, Any]) -> None:
+def _plan_payload(module: nn.Module, metas: dict[str, LayerMeta], low_type: str, high_type: str,
+                  high_names: list[str], low_names: list[str], auto_result: dict[str, Any], *,
+                  config: QuantizeConfig) -> dict[str, Any]:
+  """Attach the exact high/low layer maps to ``auto_result`` and build the exact plan."""
+
   high_layers = {name: high_type for name in sorted(high_names)}
   low_layers = {name: low_type for name in sorted(low_names)}
   auto_result["high_layers"] = high_layers
   auto_result["low_layers"] = low_layers
   auto_result["precision_plan"] = {}
-  module._auto_precision_result = auto_result
   uses_nvfp4 = _uses_nvfp4_layers(low_type, high_type, low_names, high_names)
-  module._auto_precision_plan = build_auto_precision_plan(
-    module,
-    metas,
-    low_type,
-    high_layers,
-    low_layers,
-    fp4_kwargs=fp4_kwargs if uses_nvfp4 else {},
-    report=auto_result)
+  plan = build_auto_precision_plan(module,
+                                   metas,
+                                   low_type,
+                                   high_layers,
+                                   low_layers,
+                                   fp4_kwargs=config.get_fp4_kwargs() if uses_nvfp4 else {},
+                                   report=auto_result)
+  return {"plan": plan, "report": auto_result}
+
+
+def _adopt_payload(module: nn.Module, payload: dict[str, Any]) -> None:
+  """Attach the rank-0 exact plan and report that every rank received."""
+
+  module._auto_precision_result = payload["report"]
+  module._auto_precision_plan = payload["plan"]
+
+
+def _validate_plan_payload(payload: Any) -> None:
+  """Schema-validate the broadcast plan and require the report to match it exactly."""
+
+  if not isinstance(payload, dict) or set(payload) != {"plan", "report"}:
+    raise ValueError("Auto-precision planning payload must contain exactly plan and report.")
+  plan = validate_auto_precision_plan_data(payload["plan"])
+  report = payload["report"]
+  if not isinstance(report, dict):
+    raise ValueError("Auto-precision planning report must be a JSON object.")
+  if report.get("high_layers") != plan["high_layers"] or report.get(
+      "low_layers") != plan["low_layers"]:
+    raise ValueError("Auto-precision report high/low layer maps do not match the exact plan.")
+
+
+def _payload_fingerprint(payload: dict[str, Any]) -> str:
+  return payload["plan"]["model"]["candidate_fingerprint"]
 
 
 def _split_by_family(layers: list[str], quant_type: str) -> tuple[list[str], list[str]]:
@@ -844,39 +1090,79 @@ def _install_observer_step_hooks(
   return step_stats, handles
 
 
-def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
-  """Resolve auto_precision and quantize ``module`` with the resulting plan."""
+def _reject_legacy_shard_before_bf16(module: nn.Module, metas: dict[str, LayerMeta],
+                                     surface: _TpSurface, *, high_layers: dict[str, str],
+                                     low_layers: dict[str, str]) -> None:
+  """Reject legacy plans where a quantized shard layer precedes a BF16 DTensor layer.
 
-  auto = config.get_auto_precision()
-  low_type = config.quant_type
-  policy = auto["policy"]
-  replay_plan = None
-  if policy == "replay":
-    from .auto_precision_replay import prepare_auto_precision_replay
+  Legacy DTensor shard layers return plain local tensors while a BF16 DTensor layer can only
+  consume DTensor activations through ``F.linear``. Scope option (A) therefore accepts only
+  all-low plans or plans whose quantized layers follow every BF16 DTensor layer in module
+  registration order.
+  """
 
-    replay_plan = prepare_auto_precision_replay(module, config)
-    _preflight_fused_surface(module, config)
-    _preflight_tp_support(module, policy=policy, config=config)
-    supported_low = list(replay_plan["supported_low_layers"])
-  else:
+  from torch.distributed.tensor import DTensor
+
+  bf16_layers: list[str] = []
+  shard_layers: list[str] = []
+  for name, meta in metas.items():
+    if name in surface.native_wrappers or meta.shard_mode is None:
+      continue
+    if not isinstance(getattr(module.get_submodule(name), "weight", None), DTensor):
+      continue
+    if high_layers.get(name) == "bf16":
+      bf16_layers.append(name)
+    elif (name in high_layers or name in low_layers) and meta.tp_size > 1:
+      if meta.shard_mode in ("colwise", "rowwise"):
+        shard_layers.append(name)
+  if not bf16_layers or not shard_layers:
+    return
+  order = {name: index for index, (name, _sub) in enumerate(module.named_modules())}
+  shard_layers.sort(key=lambda item: order.get(item, 0))
+  bf16_layers.sort(key=lambda item: order.get(item, 0))
+  for shard in shard_layers:
+    for high in bf16_layers:
+      if order.get(shard, 0) < order.get(high, 0):
+        raise NotImplementedError(
+          f"auto_precision cannot quantize legacy DTensor shard layer {shard!r} before the BF16 "
+          f"DTensor layer {high!r}: quantized legacy shards return plain local tensors that a BF16 "
+          "DTensor layer cannot consume. Select an all-low plan or a plan whose quantized layers "
+          "follow the BF16 layers.")
+
+
+def _s0_policy_surface(module: nn.Module, config: QuantizeConfig, auto: dict[str, Any], policy: str,
+                       ctx: DistributedContext) -> _TpSurface:
+  """Validate policy-level surfaces before any layer collection or module mutation."""
+
+  if policy != "replay":
     if policy not in ("observer", "fixed_role", "gradient"):
       raise ValueError(f"Unsupported auto_precision policy {policy!r}.")
-    calibration_fn = auto.get("calibration_fn")
-    calibration_plan: _CalibrationCallPlan | None = None
     if policy in ("observer", "gradient"):
-      if calibration_fn is None:
+      if auto.get("calibration_fn") is None:
         raise ValueError(f"auto_precision policy={policy!r} requires calibration_fn.")
-      calibration_plan = _preflight_calibration_callback(calibration_fn, policy)
-    _preflight_fused_surface(module, config)
-    if policy in ("observer", "gradient"):
-      _preflight_live_calibration_surface(module, policy)
-    tp_mode = _preflight_tp_support(module, policy=policy, config=config)
-    if policy == "gradient":
-      raise NotImplementedError(
-        "auto_precision policy='gradient' is reserved for AP-6 and is not implemented yet.")
-    high_type = auto["high_quant_type"]
-    budget_ratio = auto["budget_ratio"]
+      _preflight_calibration_callback(auto["calibration_fn"], policy)
+  _preflight_fused_surface(module, config)
+  if policy in ("observer", "gradient"):
+    _preflight_live_calibration_surface(module, policy)
+  surface = _preflight_tp_surface(module, config, ctx)
+  if policy == "gradient":
+    raise NotImplementedError(
+      "auto_precision policy='gradient' is reserved for AP-6 and is not implemented yet.")
+  return surface
 
+
+def _s0_metadata(module: nn.Module, config: QuantizeConfig, auto: dict[str, Any], policy: str,
+                 surface: _TpSurface, replay_plan: dict[str, Any] | None,
+                 ctx: DistributedContext) -> dict[str, Any]:
+  """Collect candidate metadata, validate the DTensor/observer surface and fingerprint locally."""
+
+  low_type = config.quant_type
+  if replay_plan is not None:
+    high_type = "bf16"
+    metas = collect_auto_meta(module, config, low_type, high_type)
+    supported_low = list(replay_plan["supported_low_layers"])
+  else:
+    high_type = auto["high_quant_type"]
     metas = collect_auto_meta(module, config, low_type, high_type)
     if not metas:
       raise ValueError("auto_precision did not find any quantizable linear layer. Check "
@@ -886,311 +1172,660 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
       details = "; ".join(f"{name}: {meta.low_reason}" for name, meta in list(metas.items())[:5])
       raise ValueError(f"auto_precision found no layer supported by {low_type!r}. First skip "
                        f"reasons: {details}")
-  transaction = AutoPrecisionTransaction(module, supported_low)
-  observer: QuantizeObserver | None = None
-  try:
-    if replay_plan is not None:
-      from .auto_precision_replay import execute_auto_precision_plan
+  tp_mode = _validate_dtensor_candidates(module, metas, surface, policy=policy, ctx=ctx)
+  _preflight_observer_surface(module, metas, surface, policy=policy)
+  if replay_plan is not None:
+    _reject_legacy_shard_before_bf16(module,
+                                     metas,
+                                     surface,
+                                     high_layers=replay_plan["high_layers"],
+                                     low_layers=replay_plan["low_layers"])
+  return {
+    "metas": metas,
+    "supported_low": supported_low,
+    "high_type": high_type,
+    "tp_mode": tp_mode,
+    "fingerprint": candidate_fingerprint(module, metas),
+  }
 
-      module = execute_auto_precision_plan(module, config, replay_plan)
-      transaction.commit()
-      return module
-    if policy == "fixed_role":
-      groups = build_role_groups(module, metas, set(supported_low))
-      if not groups:
-        raise ValueError("auto_precision found no eligible role group.")
-      eligible_groups = [
-        group for group in groups
-        if high_type == "bf16" or all(metas[name].high_reason is None for name in group.layer_names)
-      ]
-      ineligible_reasons = {
-        group.name: [
-          f"{name}: {metas[name].high_reason}" for name in group.layer_names
-          if metas[name].high_reason is not None
-        ]
-        for group in groups if group not in eligible_groups
-      }
-      ineligible = sorted(ineligible_reasons)
-      if ineligible:
-        logger.warning(
-          "[auto_precision] %d group(s) ineligible for %s and excluded from the high "
-          "budget: %s.", len(ineligible), high_type, ineligible[:5])
-      budget_scope = auto.get("budget_scope", "eligible")
-      selected, budget_params, selected_params = select_groups(groups,
-                                                               budget_ratio,
-                                                               policy="fixed_role",
-                                                               eligible_groups=eligible_groups,
-                                                               budget_scope=budget_scope)
-      high_names = sorted(name for group in selected for name in group.layer_names)
-      high_set = set(high_names)
-      total_params = sum(group.num_params for group in groups)
-      eligible_params = sum(group.num_params for group in eligible_groups)
-      low_names = [name for name in supported_low if name not in high_set]
-      exclude_layers = list(config.exclude_layers or [])
-      groups_to_run = {}
-      if low_names:
-        groups_to_run[low_type] = low_names
-      if high_type != "bf16" and high_names:
-        groups_to_run[high_type] = high_names
-      uses_nvfp4 = _uses_nvfp4_layers(low_type, high_type, low_names, high_names)
-      effective = dataclasses.replace(config,
-                                      auto_precision=None,
-                                      precision_plan=None,
-                                      exclude_layers=exclude_layers,
-                                      _auto_precision_has_nvfp4=uses_nvfp4,
-                                      fp4_kwargs=config.fp4_kwargs if uses_nvfp4 else None)
-      auto_result = {
-        "policy":
-        policy,
-        "low_quant_type":
-        low_type,
-        "high_quant_type":
-        high_type,
-        "budget_ratio":
-        budget_ratio,
-        "total_params":
-        total_params,
-        "eligible_params":
-        eligible_params,
-        "budget_scope":
-        budget_scope,
-        "budget_base":
-        total_params if budget_scope == "total" else eligible_params,
-        "budget_params":
-        budget_params,
-        "selected_params":
-        selected_params,
-        "precision_plan": {},
-        "exclude_layers":
-        list(exclude_layers),
-        "unsupported_layers": [{
-          "name": name,
-          "reason": meta.low_reason,
-        } for name, meta in metas.items() if meta.low_reason is not None],
-        "ineligible_groups": [{
-          "name": name,
-          "reasons": reasons,
-        } for name, reasons in sorted(ineligible_reasons.items())],
-        "allocator":
-        "fixed_role",
-        "aggregation":
-        "none",
-        "distributed": {
-          "world_size": 1,
-          "selection_rank": 0,
-          "statistics": "local",
-          "tp_mode": tp_mode or "unsharded",
-        },
-        "groups":
-        _group_payload(groups,
-                       None, {group.name
-                              for group in selected},
-                       ineligible_reasons=ineligible_reasons),
-      }
-      logger.info(
-        "[auto_precision] policy=fixed_role budget=%.2f selected %d/%d groups "
-        "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
-        100.0 * selected_params / max(total_params, 1), high_type, low_type)
-      module = execute_groups(module, config, effective, groups_to_run, auto_result, strict=True)
-      _attach_exact_plan(module,
-                         metas,
-                         low_type,
-                         high_type,
-                         high_names,
-                         low_names,
-                         auto_result,
-                         fp4_kwargs=config.get_fp4_kwargs())
-      _validate_fixed_role_invariants(module, supported_low, high_names, high_type)
-      transaction.commit()
-      return module
 
-    observer = QuantizeObserver(
-      QuantizationObserverConfig(enabled=True, json_path=None, max_steps=0, keep_refs_on_gpu=False))
-    refs = transaction.refs
-    if not refs:
-      raise RuntimeError("auto_precision found no BF16 linear references for calibration.")
-    low_q, low_skip = run_group(module, config, low_type, supported_low)
-    if not low_q and supported_low:
-      raise RuntimeError(f"auto_precision low-precision quantization produced no layers; requested "
-                         f"{len(supported_low)} layer(s). Rolling back the whole transaction.")
-    require_exact_quantized_layers("low", supported_low, low_q)
-    low_fp8, low_fp4 = _split_by_family(low_q, low_type)
-    quantized_map = {name: module.get_submodule(name) for name in low_q}
-    attach_refs = {name: refs[name] for name in low_q if name in refs}
-    observer.attach(module, attach_refs, quantized_linears=quantized_map)
-    step_stats, step_hooks = _install_observer_step_hooks(module, observer)
-    try:
-      _invoke_calibration_callback(calibration_fn, module, calibration_plan, policy=policy)
-      if not observer.has_samples():
-        raise RuntimeError(
-          "auto_precision calibration_fn did not run any observed quantized layer; no observer "
-          "samples were collected.")
-      if not step_stats:
-        raise RuntimeError(
-          "auto_precision calibration collected layer samples but no root-forward step statistics.")
-      stats = observer.error_stats()
-    finally:
-      for handle in step_hooks:
-        handle.remove()
-      _safe_detach_observer(observer, clear_refs=False)
-    low_set = set(low_q)
-    groups = build_role_groups(module, metas, low_set)
-    eligible_groups = []
-    ineligible_reasons = {}
-    for group in groups:
-      reasons: list[str] = []
-      for name in group.layer_names:
-        if name not in refs:
-          reasons.append(f"{name}: missing bf16 reference")
-        elif high_type != "bf16" and metas[name].high_reason is not None:
-          reasons.append(f"{name}: {metas[name].high_reason}")
-      if reasons:
-        ineligible_reasons[group.name] = reasons
-        logger.warning("[auto_precision] group %s ineligible for high precision: %s", group.name,
-                       reasons[0])
-        continue
-      eligible_groups.append(group)
-    aggregation = auto.get("score_aggregation", "weighted")
-    allocator = auto.get("allocator", "score")
-    scores = aggregate_group_scores(groups, step_stats, aggregation)
-    benefits = group_benefits(groups, step_stats) if allocator == "density" else None
-    budget_scope = auto.get("budget_scope", "eligible")
-    selected, budget_params, selected_params = select_groups(groups,
-                                                             budget_ratio,
-                                                             scores,
-                                                             policy="observer",
-                                                             eligible_groups=eligible_groups,
-                                                             budget_scope=budget_scope,
-                                                             allocator=allocator,
-                                                             benefit_by_group=benefits)
-    selected_names = {name for group in selected for name in group.layer_names}
-    high_names = sorted(selected_names)
-    total_params = sum(group.num_params for group in groups)
-    eligible_params = sum(group.num_params for group in eligible_groups)
-    for name in high_names:
-      transaction.replace_with_bf16_shell(name)
-    if high_names:
-      require_exact_quantized_layers(
-        "high", high_names, [name for name in high_names if transaction.is_bf16_shell(name)])
-    exclude_layers = list(config.exclude_layers or [])
-    if high_type == "bf16":
-      high_q: list[str] = []
-      high_skip: dict[str, str] = {}
-    elif high_names:
-      high_q, high_skip = run_group(module, config, high_type, high_names)
-      require_exact_quantized_layers("high", high_names, high_q)
+def _replay_plan(module: nn.Module, config: QuantizeConfig,
+                 ctx: DistributedContext) -> dict[str, Any]:
+  """Load the exact replay plan on rank 0 only, broadcast it and validate it on every rank."""
+
+  from .auto_precision_replay import prepare_auto_precision_replay
+
+  auto = config.get_auto_precision()
+  loaded = broadcast_plan(ctx,
+                          lambda: load_auto_precision_plan(auto["plan_path"]),
+                          stage="S0-replay",
+                          validate=validate_auto_precision_plan_data)
+  return run_symmetric(ctx, "S0-replay",
+                       lambda: prepare_auto_precision_replay(module, config, plan=loaded))
+
+
+def _distributed_section(ctx: DistributedContext, surface: _TpSurface, tp_mode: str, *,
+                         statistics: str) -> dict[str, Any]:
+  """Build the ``distributed`` report section for one auto-precision result."""
+
+  tp_active = tp_mode != "unsharded"
+  if tp_active and surface.cp_size > 1:
+    parallel_mode = "tp_context_parallel"
+  elif tp_active:
+    parallel_mode = "tp"
+  elif surface.cp_size > 1:
+    parallel_mode = "context_parallel"
+  else:
+    parallel_mode = "unsharded"
+  return context_report(ctx,
+                        parallel_mode=parallel_mode,
+                        tp_mode=tp_mode,
+                        statistics=statistics,
+                        reduction="rank_order_fsum" if ctx.reduces else "none",
+                        cp_size=surface.cp_size)
+
+
+def _group_semantics(groups: list[RoleGroup], metas: dict[str, LayerMeta], surface: _TpSurface, *,
+                     measure: bool) -> tuple[dict[str, str], dict[str, str]]:
+  """Report per-group statistics semantics and enforce token-domain homogeneity."""
+
+  statistics: dict[str, str] = {}
+  token_domain: dict[str, str] = {}
+  for group in groups:
+    domains = {_token_domain(name, surface) for name in group.layer_names}
+    if measure and len(domains) > 1:
+      raise NotImplementedError(
+        f"auto_precision cannot mix token-disjoint and replicated-token measurements inside role "
+        f"group {group.name!r}: token domains {sorted(domains)}. A context-parallel output gather "
+        "must not cover only part of a group.")
+    token_domain[group.name] = "mixed" if len(domains) > 1 else next(iter(domains))
+    if not measure:
+      statistics[group.name] = "not_measured"
+      continue
+    kinds = {_measurement_semantics(name, metas[name], surface) for name in group.layer_names}
+    if "replicated" in kinds:
+      raise NotImplementedError(
+        f"auto_precision cannot reduce replicated measurements of role group {group.name!r}; "
+        "every rank would measure the same output.")
+    if kinds == {"additive"}:
+      statistics[group.name] = "additive"
+    elif kinds == {"row_partial_heuristic"}:
+      statistics[group.name] = "row_partial_heuristic"
     else:
-      high_q, high_skip = [], {}
-    remaining_low = [name for name in low_q if name not in selected_names]
-    fp8_layers, fp4_layers = [], []
-    for name in remaining_low:
-      if name in low_fp8:
-        fp8_layers.append(name)
-      elif name in low_fp4:
-        fp4_layers.append(name)
-    high_fp8, high_fp4 = _split_by_family(high_q, high_type) if high_names else ([], [])
-    fp8_layers.extend(high_fp8)
-    fp4_layers.extend(high_fp4)
-    expected_final = ([name for name in supported_low
-                       if name not in selected_names] if high_type == "bf16" else supported_low)
-    require_exact_quantized_layers("final", expected_final, fp8_layers + fp4_layers)
-    fp8_skip = {}
-    fp4_skip = {}
-    low_skip_remaining = {k: v for k, v in low_skip.items() if k not in selected_names}
-    if native_family(low_type) == "fp8":
-      fp8_skip.update(low_skip_remaining)
-    else:
-      fp4_skip.update(low_skip_remaining)
-    if high_names:
-      if native_family(high_type) == "fp8":
-        fp8_skip.update(high_skip)
-      else:
-        fp4_skip.update(high_skip)
-    uses_nvfp4 = _uses_nvfp4_layers(low_type, high_type, remaining_low, high_names)
-    effective = dataclasses.replace(config,
-                                    auto_precision=None,
-                                    precision_plan=None,
-                                    exclude_layers=exclude_layers,
-                                    _auto_precision_has_nvfp4=uses_nvfp4,
-                                    fp4_kwargs=config.fp4_kwargs if uses_nvfp4 else None)
-    set_mixed_metadata(module, effective, fp8_layers, fp8_skip, fp4_layers, fp4_skip)
-    auto_result = {
-      "policy":
-      policy,
-      "low_quant_type":
-      low_type,
-      "high_quant_type":
-      high_type,
-      "budget_ratio":
-      budget_ratio,
-      "total_params":
-      total_params,
-      "eligible_params":
-      eligible_params,
-      "budget_scope":
-      budget_scope,
-      "budget_base":
-      total_params if budget_scope == "total" else eligible_params,
-      "budget_params":
-      budget_params,
-      "selected_params":
-      selected_params,
-      "precision_plan": {},
-      "exclude_layers":
-      list(exclude_layers),
-      "unsupported_layers": [{
-        "name": name,
-        "reason": meta.low_reason,
-      } for name, meta in metas.items() if meta.low_reason is not None],
-      "ineligible_groups": [{
-        "name": name,
-        "reasons": reasons,
-      } for name, reasons in sorted(ineligible_reasons.items())],
-      "allocator":
-      allocator,
-      "aggregation":
-      aggregation,
-      "calibration_steps":
-      len(step_stats),
-      "distributed": {
-        "world_size": 1,
-        "selection_rank": 0,
-        "statistics": "local",
-        "tp_mode": tp_mode or "unsharded",
-      },
-      "groups":
-      _group_payload(groups,
-                     scores, {group.name
-                              for group in selected},
-                     ineligible_reasons=ineligible_reasons,
-                     observed_layers=set(stats),
-                     benefits=benefits),
-    }
-    _attach_exact_plan(module,
+      statistics[group.name] = "mixed_additive_row_partial"
+  return statistics, token_domain
+
+
+def _statistics_notes(groups: list[RoleGroup], statistics: dict[str, str], surface: _TpSurface,
+                      ctx: DistributedContext) -> list[str]:
+  """Describe heuristic statistics explicitly so reports never claim global error."""
+
+  notes: list[str] = []
+  for group in groups:
+    kind = statistics.get(group.name)
+    if kind == "row_partial_heuristic":
+      notes.append(
+        f"group {group.name!r} only exposes local-row-partial heuristic statistics: native "
+        "row-wise TP inner outputs are partial sums, so the reduced score is a local-row-partial "
+        "sensitivity heuristic, not post-collective global error.")
+    elif kind == "mixed_additive_row_partial":
+      notes.append(
+        f"group {group.name!r} mixes additive column statistics with local-row-partial heuristic "
+        "statistics: row-wise native TP inner outputs are partial sums, so the mixture is a "
+        "local-row-partial sensitivity heuristic, not post-collective global error.")
+  if surface.cp_size > 1:
+    notes.append(f"statistics were reduced across {ctx.world_size} rank(s) with context-parallel "
+                 f"degree {surface.cp_size}; token-disjoint inputs keep local input/output "
+                 "pairing additive.")
+  return notes
+
+
+def _build_fixed_role_payload(module: nn.Module, config: QuantizeConfig, metas: dict[str,
+                                                                                     LayerMeta],
+                              supported_low: list[str], auto: dict[str, Any], surface: _TpSurface,
+                              tp_mode: str, ctx: DistributedContext) -> dict[str, Any]:
+  """Select fixed-role groups on the calling (rank 0) process and build plan plus report."""
+
+  low_type = config.quant_type
+  high_type = auto["high_quant_type"]
+  budget_ratio = auto["budget_ratio"]
+  groups = build_role_groups(module, metas, set(supported_low))
+  if not groups:
+    raise ValueError("auto_precision found no eligible role group.")
+  eligible_groups = [
+    group for group in groups
+    if high_type == "bf16" or all(metas[name].high_reason is None for name in group.layer_names)
+  ]
+  ineligible_reasons = {
+    group.name: [
+      f"{name}: {metas[name].high_reason}" for name in group.layer_names
+      if metas[name].high_reason is not None
+    ]
+    for group in groups if group not in eligible_groups
+  }
+  ineligible = sorted(ineligible_reasons)
+  if ineligible:
+    logger.warning(
+      "[auto_precision] %d group(s) ineligible for %s and excluded from the high "
+      "budget: %s.", len(ineligible), high_type, ineligible[:5])
+  budget_scope = auto.get("budget_scope", "eligible")
+  selected, budget_params, selected_params = select_groups(groups,
+                                                           budget_ratio,
+                                                           policy="fixed_role",
+                                                           eligible_groups=eligible_groups,
+                                                           budget_scope=budget_scope)
+  high_names = sorted(name for group in selected for name in group.layer_names)
+  high_set = set(high_names)
+  total_params = sum(group.num_params for group in groups)
+  eligible_params = sum(group.num_params for group in eligible_groups)
+  low_names = [name for name in supported_low if name not in high_set]
+  statistics, token_domain = _group_semantics(groups, metas, surface, measure=False)
+  auto_result = {
+    "policy":
+    "fixed_role",
+    "low_quant_type":
+    low_type,
+    "high_quant_type":
+    high_type,
+    "budget_ratio":
+    budget_ratio,
+    "total_params":
+    total_params,
+    "eligible_params":
+    eligible_params,
+    "budget_scope":
+    budget_scope,
+    "budget_base":
+    total_params if budget_scope == "total" else eligible_params,
+    "budget_params":
+    budget_params,
+    "selected_params":
+    selected_params,
+    "precision_plan": {},
+    "exclude_layers":
+    list(config.exclude_layers or []),
+    "unsupported_layers": [{
+      "name": name,
+      "reason": meta.low_reason,
+    } for name, meta in metas.items() if meta.low_reason is not None],
+    "ineligible_groups": [{
+      "name": name,
+      "reasons": reasons,
+    } for name, reasons in sorted(ineligible_reasons.items())],
+    "allocator":
+    "fixed_role",
+    "aggregation":
+    "none",
+    "distributed":
+    _distributed_section(ctx, surface, tp_mode, statistics="not_measured"),
+    "groups":
+    _group_payload(groups,
+                   None, {group.name
+                          for group in selected},
+                   ineligible_reasons=ineligible_reasons,
+                   statistics=statistics,
+                   token_domain=token_domain),
+  }
+  return _plan_payload(module,
+                       metas,
+                       low_type,
+                       high_type,
+                       high_names,
+                       low_names,
+                       auto_result,
+                       config=config)
+
+
+def _build_observer_payload(module: nn.Module, config: QuantizeConfig, metas: dict[str, LayerMeta],
+                            supported_low: list[str], low_q: list[str],
+                            step_stats: list[dict[str, dict[str, float]]], *, ref_names: set[str],
+                            observed_layers: set[str], auto: dict[str, Any], surface: _TpSurface,
+                            tp_mode: str, ctx: DistributedContext) -> dict[str, Any]:
+  """Select observer groups on the calling (rank 0) process and build plan plus report."""
+
+  low_type = config.quant_type
+  high_type = auto["high_quant_type"]
+  budget_ratio = auto["budget_ratio"]
+  groups = build_role_groups(module, metas, set(low_q))
+  eligible_groups = []
+  ineligible_reasons: dict[str, list[str]] = {}
+  for group in groups:
+    reasons: list[str] = []
+    for name in group.layer_names:
+      if name not in ref_names:
+        reasons.append(f"{name}: missing bf16 reference")
+      elif high_type != "bf16" and metas[name].high_reason is not None:
+        reasons.append(f"{name}: {metas[name].high_reason}")
+    if reasons:
+      ineligible_reasons[group.name] = reasons
+      logger.warning("[auto_precision] group %s ineligible for high precision: %s", group.name,
+                     reasons[0])
+      continue
+    eligible_groups.append(group)
+  aggregation = auto.get("score_aggregation", "weighted")
+  allocator = auto.get("allocator", "score")
+  scores = aggregate_group_scores(groups, step_stats, aggregation)
+  benefits = group_benefits(groups, step_stats) if allocator == "density" else None
+  budget_scope = auto.get("budget_scope", "eligible")
+  selected, budget_params, selected_params = select_groups(groups,
+                                                           budget_ratio,
+                                                           scores,
+                                                           policy="observer",
+                                                           eligible_groups=eligible_groups,
+                                                           budget_scope=budget_scope,
+                                                           allocator=allocator,
+                                                           benefit_by_group=benefits)
+  selected_names = {name for group in selected for name in group.layer_names}
+  high_names = sorted(selected_names)
+  total_params = sum(group.num_params for group in groups)
+  eligible_params = sum(group.num_params for group in eligible_groups)
+  remaining_low = [name for name in low_q if name not in selected_names]
+  statistics, token_domain = _group_semantics(groups, metas, surface, measure=True)
+  auto_result = {
+    "policy":
+    "observer",
+    "low_quant_type":
+    low_type,
+    "high_quant_type":
+    high_type,
+    "budget_ratio":
+    budget_ratio,
+    "total_params":
+    total_params,
+    "eligible_params":
+    eligible_params,
+    "budget_scope":
+    budget_scope,
+    "budget_base":
+    total_params if budget_scope == "total" else eligible_params,
+    "budget_params":
+    budget_params,
+    "selected_params":
+    selected_params,
+    "precision_plan": {},
+    "exclude_layers":
+    list(config.exclude_layers or []),
+    "unsupported_layers": [{
+      "name": name,
+      "reason": meta.low_reason,
+    } for name, meta in metas.items() if meta.low_reason is not None],
+    "ineligible_groups": [{
+      "name": name,
+      "reasons": reasons,
+    } for name, reasons in sorted(ineligible_reasons.items())],
+    "allocator":
+    allocator,
+    "aggregation":
+    aggregation,
+    "calibration_steps":
+    len(step_stats),
+    "distributed":
+    _distributed_section(ctx,
+                         surface,
+                         tp_mode,
+                         statistics="global_rank_order_fsum" if ctx.reduces else "local"),
+    "observed_layers":
+    sorted(observed_layers),
+    "statistics_notes":
+    _statistics_notes(groups, statistics, surface, ctx),
+    "groups":
+    _group_payload(groups,
+                   scores, {group.name
+                            for group in selected},
+                   ineligible_reasons=ineligible_reasons,
+                   observed_layers=observed_layers,
+                   benefits=benefits,
+                   statistics=statistics,
+                   token_domain=token_domain),
+  }
+  return _plan_payload(module,
                        metas,
                        low_type,
                        high_type,
                        high_names,
                        remaining_low,
                        auto_result,
-                       fp4_kwargs=config.get_fp4_kwargs())
-    apply_fused_passes(module, config)
-    logger.info(
-      "[auto_precision] policy=observer budget=%.2f selected %d/%d groups "
-      "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
-      100.0 * selected_params / max(total_params, 1), high_type, low_type)
+                       config=config)
+
+
+def _observer_attach_targets(
+    module: nn.Module,
+    names: list[str]) -> tuple[dict[str, nn.Module], dict[str, nn.Module], dict[str, Any]]:
+  """Map wrapper-qualified layer names onto private observer hook targets and shard specs."""
+
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  quantized: dict[str, nn.Module] = {}
+  targets: dict[str, nn.Module] = {}
+  shards: dict[str, Any] = {}
+  for name in names:
+    layer = module.get_submodule(name)
+    quantized[name] = layer
+    if isinstance(layer, TensorParallelLinear):
+      targets[name] = layer.linear
+      continue
+    spec = getattr(layer, "_cache_dit_tp_spec", None)
+    if spec is not None:
+      shards[name] = spec
+  return quantized, targets, shards
+
+
+def _stage_low_pass(module: nn.Module, config: QuantizeConfig, policy: str,
+                    observer: QuantizeObserver | None, supported_low: list[str],
+                    transaction: AutoPrecisionTransaction,
+                    step_hooks: list[Any]) -> tuple[list[str], dict[str, str], list[Any]]:
+  """S1: low-precision pass plus private observer attachment."""
+
+  if observer is None:
+    return [], {}, []
+  refs = transaction.refs
+  if not refs:
+    raise RuntimeError("auto_precision found no BF16 linear references for calibration.")
+  low_q, low_skip = run_group(module, config, config.quant_type, supported_low)
+  if not low_q and supported_low:
+    raise RuntimeError(f"auto_precision low-precision quantization produced no layers; requested "
+                       f"{len(supported_low)} layer(s). Rolling back the whole transaction.")
+  require_exact_quantized_layers("low", supported_low, low_q)
+  _preflight_quantized_observer_surface(module, low_q, policy=policy)
+  quantized_map, hook_targets, shard_specs = _observer_attach_targets(module, low_q)
+  attach_refs = {name: refs[name] for name in low_q if name in refs}
+  observer.attach(module,
+                  attach_refs,
+                  quantized_linears=quantized_map,
+                  hook_targets=hook_targets,
+                  shard_specs=shard_specs)
+  step_stats, handles = _install_observer_step_hooks(module, observer)
+  step_hooks.extend(handles)
+  return low_q, low_skip, step_stats
+
+
+def _stage_calibrate(module: nn.Module, auto: dict[str, Any], policy: str,
+                     observer: QuantizeObserver, step_stats: list[dict[str, dict[str,
+                                                                                 float]]]) -> None:
+  """S2: symmetric user calibration and local sample checks."""
+
+  calibration_fn = auto.get("calibration_fn")
+  calibration_plan = _preflight_calibration_callback(calibration_fn, policy)
+  _invoke_calibration_callback(calibration_fn, module, calibration_plan, policy=policy)
+  if not observer.has_samples():
+    raise RuntimeError(
+      "auto_precision calibration_fn did not run any observed quantized layer; no observer "
+      "samples were collected.")
+  if not step_stats:
+    raise RuntimeError(
+      "auto_precision calibration collected layer samples but no root-forward step statistics.")
+
+
+def _reduce_step_stats(
+  ctx: DistributedContext, step_stats: list[dict[str, dict[str, float]]]
+) -> tuple[list[dict[str, dict[str, float]]], set[str]]:
+  """Reduce per-step observer accumulators across ranks and union the observed layers."""
+
+  if not ctx.reduces:
+    reduced = []
+    observed: set[str] = set()
+    for stats in step_stats:
+      global_stats, step_observed = reduce_error_stats(ctx, stats, stage="S3")
+      reduced.append(global_stats)
+      observed |= step_observed
+    return reduced, observed
+  gather_fingerprint(ctx,
+                     str(len(step_stats)),
+                     stage="S2",
+                     label="calibration root-forward step count")
+  reduced = []
+  observed = set()
+  for index in range(len(step_stats)):
+    global_stats, step_observed = reduce_error_stats(ctx, step_stats[index], stage="S3")
+    reduced.append(global_stats)
+    observed |= step_observed
+  return reduced, observed
+
+
+def _accept_selection(module: nn.Module, payload: dict[str, Any], metas: dict[str, LayerMeta],
+                      surface: _TpSurface) -> None:
+  """Validate the received selection against legacy ordering and adopt plan plus report."""
+
+  _reject_legacy_shard_before_bf16(module,
+                                   metas,
+                                   surface,
+                                   high_layers=payload["plan"]["high_layers"],
+                                   low_layers=payload["plan"]["low_layers"])
+  _adopt_payload(module, payload)
+
+
+def _replace_with_bf16_shells(transaction: AutoPrecisionTransaction, high_names: list[str]) -> None:
+  """S4: replace every selected high-precision layer with a BF16 shell."""
+
+  for name in high_names:
+    transaction.replace_with_bf16_shell(name)
+  if high_names:
+    require_exact_quantized_layers("high", high_names,
+                                   [name for name in high_names if transaction.is_bf16_shell(name)])
+
+
+def _finish_fixed_role(module: nn.Module, config: QuantizeConfig, payload: dict[str, Any],
+                       supported_low: list[str]) -> nn.Module:
+  """S5: run the fixed-role quantize passes and validate the resulting layer sets."""
+
+  low_type = config.quant_type
+  report = payload["report"]
+  high_type = report["high_quant_type"]
+  high_names = sorted(report["high_layers"])
+  low_names = sorted(report["low_layers"])
+  exclude_layers = list(report["exclude_layers"])
+  groups_to_run: dict[str, list[str]] = {}
+  if low_names:
+    groups_to_run[low_type] = low_names
+  if high_type != "bf16" and high_names:
+    groups_to_run[high_type] = high_names
+  uses_nvfp4 = _uses_nvfp4_layers(low_type, high_type, low_names, high_names)
+  effective = dataclasses.replace(config,
+                                  auto_precision=None,
+                                  precision_plan=None,
+                                  exclude_layers=exclude_layers,
+                                  _auto_precision_has_nvfp4=uses_nvfp4,
+                                  fp4_kwargs=config.fp4_kwargs if uses_nvfp4 else None)
+  module = execute_groups(module, config, effective, groups_to_run, None, strict=True)
+  _validate_fixed_role_invariants(module, supported_low, high_names, high_type)
+  logger.info(
+    "[auto_precision] policy=fixed_role budget=%.2f selected %d group(s) (%.2f%% params); "
+    "high=%s low=%s.", report["budget_ratio"], len(high_names),
+    100.0 * report["selected_params"] / max(report["total_params"], 1), high_type, low_type)
+  return module
+
+
+def _finish_observer(module: nn.Module, config: QuantizeConfig, payload: dict[str, Any],
+                     supported_low: list[str], low_q: list[str], low_skip: dict[str,
+                                                                                str]) -> nn.Module:
+  """S5: high precision pass, mixed metadata, final invariants and fused passes."""
+
+  low_type = config.quant_type
+  report = payload["report"]
+  high_type = report["high_quant_type"]
+  high_names = sorted(report["high_layers"])
+  selected_names = set(high_names)
+  if high_type == "bf16":
+    high_q: list[str] = []
+    high_skip: dict[str, str] = {}
+  elif high_names:
+    high_q, high_skip = run_group(module, config, high_type, high_names)
+    require_exact_quantized_layers("high", high_names, high_q)
+  else:
+    high_q, high_skip = [], {}
+  remaining_low = [name for name in low_q if name not in selected_names]
+  if native_family(low_type) == "fp8":
+    fp8_layers, fp4_layers = list(remaining_low), []
+  else:
+    fp8_layers, fp4_layers = [], list(remaining_low)
+  high_fp8, high_fp4 = _split_by_family(high_q, high_type) if high_names else ([], [])
+  fp8_layers.extend(high_fp8)
+  fp4_layers.extend(high_fp4)
+  expected_final = ([name for name in supported_low
+                     if name not in selected_names] if high_type == "bf16" else supported_low)
+  require_exact_quantized_layers("final", expected_final, fp8_layers + fp4_layers)
+  fp8_skip: dict[str, str] = {}
+  fp4_skip: dict[str, str] = {}
+  low_skip_remaining = {k: v for k, v in low_skip.items() if k not in selected_names}
+  if native_family(low_type) == "fp8":
+    fp8_skip.update(low_skip_remaining)
+  else:
+    fp4_skip.update(low_skip_remaining)
+  if high_names:
+    if native_family(high_type) == "fp8":
+      fp8_skip.update(high_skip)
+    else:
+      fp4_skip.update(high_skip)
+  uses_nvfp4 = _uses_nvfp4_layers(low_type, high_type, remaining_low, high_names)
+  effective = dataclasses.replace(config,
+                                  auto_precision=None,
+                                  precision_plan=None,
+                                  exclude_layers=list(report["exclude_layers"]),
+                                  _auto_precision_has_nvfp4=uses_nvfp4,
+                                  fp4_kwargs=config.fp4_kwargs if uses_nvfp4 else None)
+  set_mixed_metadata(module, effective, fp8_layers, fp8_skip, fp4_layers, fp4_skip)
+  apply_fused_passes(module, config)
+  logger.info(
+    "[auto_precision] policy=observer budget=%.2f selected %d/%d groups "
+    "(%.2f%% params); high=%s low=%s.", report["budget_ratio"], len(high_names),
+    len(report["groups"]), 100.0 * report["selected_params"] / max(report["total_params"], 1),
+    high_type, low_type)
+  return module
+
+
+def _require_observed_samples(low_q: list[str], observed_layers: set[str]) -> None:
+  """Every hooked low layer needs a global sample; absence is a hard error, not a zero score."""
+
+  missing = [name for name in low_q if name not in observed_layers]
+  if missing:
+    raise RuntimeError(
+      f"auto_precision observer collected no global samples for {len(missing)} hooked layer(s): "
+      f"{missing[:5]}. A missing sample is a hard error, not a zero score.")
+
+
+def _publish_plan(ctx: DistributedContext, module: nn.Module, config: QuantizeConfig,
+                  auto: dict[str, Any], policy: str, surface: _TpSurface, tp_mode: str,
+                  metas: dict[str, LayerMeta], supported_low: list[str], low_q: list[str],
+                  step_stats: list[dict[str, dict[str, float]]], observed_layers: set[str],
+                  ref_names: set[str], fingerprint: str) -> dict[str, Any]:
+  """S3: rank 0 selects groups, builds the exact plan/report and broadcasts both."""
+
+  if policy == "fixed_role":
+
+    def _factory() -> dict[str, Any]:
+      return _build_fixed_role_payload(module, config, metas, supported_low, auto, surface, tp_mode,
+                                       ctx)
+  else:
+
+    def _factory() -> dict[str, Any]:
+      return _build_observer_payload(module,
+                                     config,
+                                     metas,
+                                     supported_low,
+                                     low_q,
+                                     step_stats,
+                                     ref_names=ref_names,
+                                     observed_layers=observed_layers,
+                                     auto=auto,
+                                     surface=surface,
+                                     tp_mode=tp_mode,
+                                     ctx=ctx)
+
+  return broadcast_plan(ctx,
+                        _factory,
+                        stage="S3",
+                        validate=_validate_plan_payload,
+                        fingerprint_of=_payload_fingerprint,
+                        local_fingerprint=fingerprint)
+
+
+def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
+  """Resolve auto_precision and quantize ``module`` with the resulting plan.
+
+  The pipeline is symmetric across the resolved process group: S0 validates replay, preflight,
+  TP/CP surface, metadata and the transaction before any forward, S1 runs the low-precision pass
+  and attaches the private observer, S2 runs user calibration, S3 reduces statistics and lets rank
+  0 build plus broadcast the exact plan, S4 replaces selected layers with BF16 shells and S5 runs
+  the high pass, metadata, invariants and fused passes. The transaction commits only after S5
+  succeeded on every rank; any stage failure rolls every rank back.
+  """
+
+  auto = config.get_auto_precision()
+  policy = auto["policy"]
+  ctx = resolve_context(module)
+  transaction: AutoPrecisionTransaction | None = None
+  observer: QuantizeObserver | None = None
+  step_hooks: list[Any] = []
+  try:
+    surface = run_symmetric(ctx, "S0",
+                            lambda: _s0_policy_surface(module, config, auto, policy, ctx))
+    replay_plan = _replay_plan(module, config, ctx) if policy == "replay" else None
+    state = run_symmetric(
+      ctx, "S0", lambda: _s0_metadata(module, config, auto, policy, surface, replay_plan, ctx))
+    metas: dict[str, LayerMeta] = state["metas"]
+    supported_low: list[str] = state["supported_low"]
+    tp_mode: str = state["tp_mode"]
+    fingerprint = gather_fingerprint(ctx, state["fingerprint"])
+    transaction = run_symmetric(ctx, "S0", lambda: AutoPrecisionTransaction(module, supported_low))
+    if replay_plan is not None:
+      from .auto_precision_replay import execute_auto_precision_plan
+
+      module = run_symmetric(ctx, "S5",
+                             lambda: execute_auto_precision_plan(module, config, replay_plan))
+      transaction.commit()
+      return module
+    if policy == "observer":
+      observer = QuantizeObserver(
+        QuantizationObserverConfig(enabled=True,
+                                   json_path=None,
+                                   max_steps=0,
+                                   keep_refs_on_gpu=False))
+      try:
+        low_q, low_skip, step_stats = run_symmetric(
+          ctx, "S1", lambda: _stage_low_pass(module, config, policy, observer, supported_low,
+                                             transaction, step_hooks))
+        run_symmetric(ctx, "S2",
+                      lambda: _stage_calibrate(module, auto, policy, observer, step_stats))
+      finally:
+        for handle in step_hooks:
+          handle.remove()
+        step_hooks.clear()
+        _safe_detach_observer(observer, clear_refs=False)
+      global_step_stats, observed_layers = _reduce_step_stats(ctx, step_stats)
+      run_symmetric(ctx, "S3", lambda: _require_observed_samples(low_q, observed_layers))
+    else:
+      low_q, low_skip, step_stats, observed_layers = [], {}, [], set()
+      global_step_stats = []
+    payload = _publish_plan(ctx, module, config, auto, policy, surface, tp_mode, metas,
+                            supported_low, low_q, global_step_stats, observed_layers,
+                            set(transaction.refs), fingerprint)
+    run_symmetric(ctx, "S3", lambda: _accept_selection(module, payload, metas, surface))
+    high_names = sorted(payload["report"]["high_layers"])
+    if policy == "observer":
+      run_symmetric(ctx, "S4", lambda: _replace_with_bf16_shells(transaction, high_names))
+      module = run_symmetric(
+        ctx, "S5",
+        lambda: _finish_observer(module, config, payload, supported_low, low_q, low_skip))
+    else:
+      module = run_symmetric(ctx, "S5",
+                             lambda: _finish_fixed_role(module, config, payload, supported_low))
     transaction.commit()
     return module
   except BaseException as exc:
-    try:
-      transaction.rollback()
-    except BaseException as rollback_exc:
-      logger.exception("[auto_precision] transaction rollback failed.")
-      exc.add_note(
-        "auto_precision rollback also failed "
-        f"({type(rollback_exc).__name__}: {rollback_exc}); the module may be partially restored.")
+    if transaction is not None:
+      try:
+        transaction.rollback()
+      except BaseException as rollback_exc:
+        logger.exception("[auto_precision] transaction rollback failed.")
+        exc.add_note(
+          "auto_precision rollback also failed "
+          f"({type(rollback_exc).__name__}: {rollback_exc}); the module may be partially "
+          "restored.")
     raise
   finally:
+    for handle in step_hooks:
+      handle.remove()
+    step_hooks.clear()
     _safe_detach_observer(observer, clear_refs=True)
 
 

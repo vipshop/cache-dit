@@ -242,6 +242,20 @@ def _validate_schema(plan: Any) -> dict[str, Any]:
   }
 
 
+def candidate_fingerprint(module: nn.Module,
+                          metas: Mapping[str, Any],
+                          topology: Mapping[str, Any] | None = None) -> str:
+  """Return the canonical candidate fingerprint every rank must agree on.
+
+  :param module: Root module whose class identity is fingerprinted.
+  :param metas: Collected candidate metadata for the base low type.
+  :param topology: Optional topology override; defaults to the active process-group size.
+  :returns: SHA-256 hex digest of the canonical metadata payload.
+  """
+  resolved = _json_clone(dict(topology or _default_topology()), "Auto-precision topology")
+  return _candidate_fingerprint(_module_class_ref(module), metas, resolved)
+
+
 def build_auto_precision_plan(module: nn.Module,
                               metas: Mapping[str, Any],
                               low_quant_type: str,
@@ -348,6 +362,25 @@ def validate_auto_precision_plan(module: nn.Module,
   if resolved["model"]["candidate_fingerprint"] != fingerprint:
     raise ValueError("Auto-precision candidate fingerprint mismatch; layer geometry or support "
                      "metadata changed.")
+  recorded = resolved["layer_metadata"]
+  for name, meta in sorted(metas.items()):
+    entry = recorded.get(name)
+    if entry is None:
+      continue
+    actual = {
+      "candidate_names": list(meta.candidate_names),
+      "num_params": int(meta.num_params),
+      "weight_shape": list(meta.weight_shape),
+      "low_reason": meta.low_reason,
+      "shard_mode": meta.shard_mode,
+      "tp_size": int(meta.tp_size),
+      "has_bias": bool(meta.has_bias),
+    }
+    drifted = {key: (entry[key], value) for key, value in actual.items() if entry[key] != value}
+    if drifted:
+      raise ValueError(f"Auto-precision layer {name!r} metadata changed; replay refused: "
+                       f"{drifted}. Rebuild the exact plan instead of tampering with its recorded "
+                       "sharding metadata.")
   for high_type in sorted(set(resolved["high_layers"].values()) - {"bf16"}):
     high_metas = collect_auto_meta(module, config, low_type, high_type)
     for name, quant_type in resolved["high_layers"].items():
@@ -524,6 +557,7 @@ def load_auto_precision_plan(path: str | os.PathLike[str]) -> dict[str, Any]:
 __all__ = [
   "AUTO_PRECISION_PLAN_FORMAT_VERSION",
   "build_auto_precision_plan",
+  "candidate_fingerprint",
   "dump_auto_precision_plan",
   "load_auto_precision_plan",
   "validate_auto_precision_plan",
