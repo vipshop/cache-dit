@@ -669,6 +669,12 @@ def _group_payload(groups: list[RoleGroup],
   return payload
 
 
+def _uses_nvfp4_layers(low_type: str, high_type: str, low_names: list[str],
+                       high_names: list[str]) -> bool:
+  return ((bool(low_names) and native_family(low_type) == "nvfp4")
+          or (bool(high_names) and native_family(high_type) == "nvfp4"))
+
+
 def _attach_exact_plan(module: nn.Module, metas: dict[str, LayerMeta], low_type: str,
                        high_type: str, high_names: list[str], low_names: list[str],
                        auto_result: dict[str, Any], *, fp4_kwargs: dict[str, Any]) -> None:
@@ -678,13 +684,15 @@ def _attach_exact_plan(module: nn.Module, metas: dict[str, LayerMeta], low_type:
   auto_result["low_layers"] = low_layers
   auto_result["precision_plan"] = {}
   module._auto_precision_result = auto_result
-  module._auto_precision_plan = build_auto_precision_plan(module,
-                                                          metas,
-                                                          low_type,
-                                                          high_layers,
-                                                          low_layers,
-                                                          fp4_kwargs=fp4_kwargs,
-                                                          report=auto_result)
+  uses_nvfp4 = _uses_nvfp4_layers(low_type, high_type, low_names, high_names)
+  module._auto_precision_plan = build_auto_precision_plan(
+    module,
+    metas,
+    low_type,
+    high_layers,
+    low_layers,
+    fp4_kwargs=fp4_kwargs if uses_nvfp4 else {},
+    report=auto_result)
 
 
 def _split_by_family(layers: list[str], quant_type: str) -> tuple[list[str], list[str]]:
@@ -714,7 +722,7 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
 
     replay_plan = prepare_auto_precision_replay(module, config)
     _preflight_fused_surface(module, config)
-    tp_mode = _preflight_tp_support(module, policy=policy, config=config)
+    _preflight_tp_support(module, policy=policy, config=config)
     supported_low = list(replay_plan["supported_low_layers"])
   else:
     if policy not in ("observer", "fixed_role", "gradient"):
@@ -793,7 +801,9 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
       effective = dataclasses.replace(config,
                                       auto_precision=None,
                                       precision_plan=None,
-                                      exclude_layers=exclude_layers)
+                                      exclude_layers=exclude_layers,
+                                      fp4_kwargs=(config.fp4_kwargs if _uses_nvfp4_layers(
+                                        low_type, high_type, low_names, high_names) else None))
       auto_result = {
         "policy":
         policy,
@@ -953,7 +963,9 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
     effective = dataclasses.replace(config,
                                     auto_precision=None,
                                     precision_plan=None,
-                                    exclude_layers=exclude_layers)
+                                    exclude_layers=exclude_layers,
+                                    fp4_kwargs=(config.fp4_kwargs if _uses_nvfp4_layers(
+                                      low_type, high_type, remaining_low, high_names) else None))
     set_mixed_metadata(module, effective, fp8_layers, fp8_skip, fp4_layers, fp4_skip)
     auto_result = {
       "policy":

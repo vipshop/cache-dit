@@ -241,7 +241,7 @@ def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dic
     metas[full_name] = LayerMeta(full_name=full_name,
                                  candidate_names=tuple(candidate_names),
                                  num_params=num_params,
-                                 weight_shape=_global_weight_shape(child, inner),
+                                 weight_shape=_global_weight_shape(child, inner, full_name),
                                  leaf_name=leaf_name,
                                  parent_path=parent_path,
                                  low_reason=reason)

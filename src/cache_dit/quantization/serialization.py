@@ -582,8 +582,11 @@ def _load_native_component(
   if "auto_precision" in manifest:
     from .auto_precision_plan import validate_auto_precision_plan_snapshot
 
-    auto_plan = validate_auto_precision_plan_snapshot(module, _restore_config(snapshot),
-                                                      manifest["auto_precision"])
+    auto_plan = validate_auto_precision_plan_snapshot(
+      module,
+      _restore_config(snapshot),
+      manifest["auto_precision"],
+      unsharded_tp_plan=manifest.get("tp_plan") if assign_local else None)
     _validate_auto_precision_native_layers(manifest)
   tp_plan = manifest.get("tp_plan") if assign_local else None
   module = _replace_native_layers(module, layers, tp_plan=tp_plan, tp_rank=tp_rank)

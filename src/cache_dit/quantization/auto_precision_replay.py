@@ -80,10 +80,14 @@ def execute_auto_precision_plan(module: nn.Module, config: Any, plan: Mapping[st
   _require_exact("final NVFP4 set", expected_fp4, fp4_layers)
   _validate_bf16_layers(module, bf16_high)
 
+  uses_nvfp4 = any(
+    native_family(quant_type) == "nvfp4"
+    for quant_type in (*low_layers.values(), *high_layers.values()))
   effective = dataclasses.replace(config,
                                   auto_precision=None,
                                   precision_plan=None,
-                                  exclude_layers=list(config.exclude_layers or []))
+                                  exclude_layers=list(config.exclude_layers or []),
+                                  fp4_kwargs=config.fp4_kwargs if uses_nvfp4 else None)
   set_mixed_metadata(module, effective, fp8_layers, fp8_skipped, fp4_layers, fp4_skipped)
   actual_fp8 = list(getattr(module, "_fp8_quantized_layers", ()))
   actual_fp4 = list(getattr(module, "_fp4_quantized_layers", ()))

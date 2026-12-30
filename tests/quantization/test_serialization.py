@@ -1394,6 +1394,94 @@ def test_auto_precision_component_and_standalone_plan_roundtrip(work_dir: Path) 
 
 
 @requires_native_fp4
+def test_auto_precision_component_loads_default_dtype_meta_shell(work_dir: Path) -> None:
+
+  class DefaultDtypeToy(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.proj_out = nn.Linear(256, 256, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+      return self.proj_out(hidden_states)
+
+  torch.manual_seed(20)
+  source = DefaultDtypeToy().cuda().to(torch.bfloat16)
+  config = _native_config("nvfp4",
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                          })
+  quantized = quantize(source, config)
+  component_dir = work_dir / "auto_precision_meta_shell"
+  save_quantized_component(quantized, component_dir, "transformer", config)
+  with torch.device("meta"):
+    shell = DefaultDtypeToy()
+  assert shell.proj_out.weight.dtype == torch.float32
+  assert shell.proj_out.weight.is_meta
+  restored = load_quantized_component(shell, component_dir, device="cuda")
+  assert restored._auto_precision_plan == quantized._auto_precision_plan
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+
+@requires_native_fp4
+def test_auto_precision_native_tp_checkpoint_loads_unsharded_shell(work_dir: Path,
+                                                                   monkeypatch) -> None:
+  from types import SimpleNamespace
+  import torch.distributed as dist
+  from cache_dit.distributed.tensor_parallel import ActivationLayout
+  from cache_dit.distributed.tensor_parallel import ColumnParallelLinear
+  from cache_dit.distributed.tensor_parallel import LinearShardSpec
+  from cache_dit.distributed.tensor_parallel import TPGroupRuntime
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  monkeypatch.setattr(dist, "is_initialized", lambda: False)
+  runtime = TPGroupRuntime(SimpleNamespace(group_name="tp"))
+  model = nn.Module()
+  inner = nn.Linear(8, 6, bias=False, dtype=torch.bfloat16, device="cuda")
+  model.col = ColumnParallelLinear(
+    inner,
+    runtime,
+    LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=12),
+    ActivationLayout(),
+  )
+  model.proj = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16, device="cuda")
+  config = _native_config("nvfp4",
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.75,
+                          })
+  quantized = quantize(model, config)
+  assert quantized._auto_precision_plan["high_layers"] == {"col": "float8_per_row"}
+  tp_plan = {
+    "tp_size": 2,
+    "layers": {
+      "col": {
+        "mode": "colwise",
+        "full_in_features": 8,
+        "full_out_features": 12,
+      }
+    },
+    "fused_projections": [],
+  }
+  component_dir = work_dir / "auto_precision_native_tp"
+  save_quantized_component(quantized, component_dir, "transformer", config, tp_plan=tp_plan)
+
+  shell = nn.Module()
+  shell.col = nn.Linear(8, 12, bias=False, dtype=torch.bfloat16, device="cuda")
+  shell.proj = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16, device="cuda")
+  restored = load_quantized_component(shell, component_dir, assign_local=True, tp_rank=0)
+  assert isinstance(restored.col, QW8A8Linear)
+  assert isinstance(restored.proj, NVFP4Linear)
+  assert restored.col.out_features == 6
+  assert restored._auto_precision_plan == quantized._auto_precision_plan
+  assert restored._auto_precision_result["distributed"]["tp_mode"] == "native"
+
+
+@requires_native_fp4
 def test_auto_precision_component_roundtrip_does_not_require_filter_fn(work_dir: Path) -> None:
   torch.manual_seed(19)
   config = _native_config("nvfp4",

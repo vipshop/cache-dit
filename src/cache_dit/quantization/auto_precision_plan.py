@@ -120,9 +120,8 @@ def _validate_layer_metadata(value: Any, candidate_layers: list[str]) -> dict[st
     if type(num_params) is not int or num_params < 0:
       raise ValueError(f"layer_metadata[{name!r}].num_params must be a non-negative integer.")
     shape = entry["weight_shape"]
-    if (not isinstance(shape, list) or len(shape) != 2
-        or any(type(dim) is not int or dim <= 0 for dim in shape)):
-      raise ValueError(f"layer_metadata[{name!r}].weight_shape must contain two positive integers.")
+    if (not isinstance(shape, list) or any(type(dim) is not int or dim <= 0 for dim in shape)):
+      raise ValueError(f"layer_metadata[{name!r}].weight_shape must contain positive integers.")
     for key in ("low_reason", "high_reason", "shard_mode"):
       if entry[key] is not None and not isinstance(entry[key], str):
         raise ValueError(f"layer_metadata[{name!r}].{key} must be a string or null.")
@@ -366,20 +365,38 @@ def validate_auto_precision_plan_snapshot(
     config: Any,
     plan: Mapping[str, Any],
     *,
-    topology: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    topology: Mapping[str, Any] | None = None,
+    unsharded_tp_plan: Mapping[str, Any] | None = None) -> dict[str, Any]:
   """Validate recorded layer geometry without reconstructing transient selection callbacks.
 
   Component checkpoints intentionally do not serialize ``filter_fn``. This validator binds every
   recorded candidate to the current shell and checks high-precision support directly; the native
-  layer map is checked separately by the checkpoint loader.
+  layer map is checked separately by the checkpoint loader. It does not recompute the candidate
+  fingerprint. Meta shells may have the default FP32 dtype, and an unsharded TP shell is compared
+  using global geometry before ``tp_plan`` localization.
 
   :param module: Pristine float shell targeted by the checkpoint.
   :param config: Restored quantization config without transient callbacks.
   :param plan: Exact plan stored in the component manifest.
   :param topology: Optional active process-group topology override.
+  :param unsharded_tp_plan: TP plan used to localize an unsharded shell after this validation.
   :returns: The validated plan.
   """
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  def support_reason(target: nn.Module, inner: nn.Module, quant_type: str,
+                     expected_reason: str | None) -> str | None:
+    weight = getattr(inner, "weight", None)
+    reason = layer_support_reason(target, inner, quant_type)
+    dtype_reason = (None if weight is None else f"weight dtype {weight.dtype} != bfloat16")
+    if expected_reason is None and weight is not None and weight.is_meta and reason == dtype_reason:
+      return None
+    if reason is None:
+      if weight is None or weight.dim() != 2:
+        return "weight is not 2D"
+      if weight.dtype != torch.bfloat16:
+        return dtype_reason
+    return reason
 
   resolved = _validate_plan_binding(module, config, plan, topology)
   for name, expected in resolved["layer_metadata"].items():
@@ -389,15 +406,7 @@ def validate_auto_precision_plan_snapshot(
       raise ValueError(
         f"Auto-precision checkpoint layer {name!r} is missing from the shell.") from exc
     inner = target.linear if isinstance(target, TensorParallelLinear) else target
-    weight = getattr(inner, "weight", None)
-    dtype_reason = None
-    if weight is None or weight.dim() != 2:
-      dtype_reason = "weight is not 2D"
-    elif weight.dtype != torch.bfloat16:
-      dtype_reason = f"weight dtype {weight.dtype} != bfloat16"
-    low_reason = layer_support_reason(target, inner, resolved["low_quant_type"])
-    if low_reason is None:
-      low_reason = dtype_reason
+    low_reason = support_reason(target, inner, resolved["low_quant_type"], expected["low_reason"])
     shard_mode, tp_size, has_bias = _layer_shard_metadata(target, inner)
     actual = {
       "num_params": _global_weight_num_params(target, inner, name),
@@ -407,6 +416,13 @@ def validate_auto_precision_plan_snapshot(
       "tp_size": tp_size,
       "has_bias": has_bias,
     }
+    if unsharded_tp_plan is not None and expected["shard_mode"] is not None:
+      plan_tp_size = int(unsharded_tp_plan.get("tp_size", 1) or 1)
+      if plan_tp_size != expected["tp_size"]:
+        raise ValueError(f"Auto-precision checkpoint layer {name!r} TP degree changed: "
+                         f"plan={expected['tp_size']}, checkpoint={plan_tp_size}.")
+      actual["shard_mode"] = expected["shard_mode"]
+      actual["tp_size"] = expected["tp_size"]
     expected_fields = {key: expected[key] for key in actual}
     if actual != expected_fields:
       raise ValueError(f"Auto-precision checkpoint layer {name!r} geometry/support changed: "
@@ -416,13 +432,7 @@ def validate_auto_precision_plan_snapshot(
       continue
     target = module.get_submodule(name)
     inner = target.linear if isinstance(target, TensorParallelLinear) else target
-    high_reason = layer_support_reason(target, inner, high_type)
-    weight = getattr(inner, "weight", None)
-    if high_reason is None:
-      if weight is None or weight.dim() != 2:
-        high_reason = "weight is not 2D"
-      elif weight.dtype != torch.bfloat16:
-        high_reason = f"weight dtype {weight.dtype} != bfloat16"
+    high_reason = support_reason(target, inner, high_type, None)
     if high_reason is not None:
       raise ValueError(f"Auto-precision checkpoint cannot restore {name!r} to {high_type!r}: "
                        f"{high_reason}.")

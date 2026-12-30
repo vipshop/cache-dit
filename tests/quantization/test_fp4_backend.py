@@ -3104,6 +3104,7 @@ def test_auto_precision_result_reports_explicit_total_and_eligible_budget_fields
   assert fixed_result["budget_params"] == int(0.5 * fixed_result["eligible_params"])
   assert fixed_result["allocator"] == "fixed_role"
   assert fixed_result["aggregation"] == "none"
+  assert fixed_result["distributed"]["tp_mode"] == "unsharded"
   assert all(group["score"] is None for group in fixed_result["groups"])
   model, inputs = _ap2_model(seed=98)
   quantize(
@@ -3161,6 +3162,39 @@ def test_auto_precision_budget_scope_changes_real_selection_when_high_is_ineligi
   assert total["budget_params"] == int(0.5 * total["total_params"])
   assert total["budget_params"] > eligible["budget_params"]
   assert total["high_layers"] != eligible["high_layers"]
+
+
+def test_auto_precision_unused_fp4_recipe_is_empty_when_no_nvfp4_is_selected(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  import dataclasses
+  from cache_dit.quantization import auto_precision
+
+  original_collect = auto_precision.collect_auto_meta
+
+  def collect_without_nvfp4_support(module, config, low_type, high_type):
+    metas = original_collect(module, config, low_type, high_type)
+    return {
+      name: dataclasses.replace(meta, high_reason="nvfp4 disabled for test")
+      for name, meta in metas.items()
+    }
+
+  monkeypatch.setattr(auto_precision, "collect_auto_meta", collect_without_nvfp4_support)
+  model, _ = _ap2_model(seed=105)
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="float8_per_row",
+                          regional_quantize=False,
+                          fp4_kwargs={"weight_scale_search": "4o6"},
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "nvfp4",
+                            "budget_ratio": 0.5,
+                          })
+  quantize(model, config)
+  assert model._auto_precision_result["high_layers"] == {}
+  assert model._auto_precision_plan["fp4_kwargs"] == {}
+  assert set(model._auto_precision_result["low_layers"]) == set(
+    model._auto_precision_plan["supported_low_layers"])
 
 
 @pytest.mark.parametrize("policy", ["fixed_role", "observer"])
