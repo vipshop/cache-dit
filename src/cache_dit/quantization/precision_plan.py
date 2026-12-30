@@ -257,8 +257,19 @@ def collect_auto_meta(module: nn.Module, config: QuantizeConfig, low_type: str,
       continue
     num_params = _global_weight_num_params(child, inner, full_name)
     parent_path, _, leaf_name = full_name.rpartition(".")
+    dtype_reason: str | None = None
+    if weight is None or weight.dim() != 2:
+      dtype_reason = "weight is not 2D"
+    elif weight.dtype != torch.bfloat16:
+      dtype_reason = f"weight dtype {weight.dtype} != bfloat16"
     low_reason = layer_support_reason(child, inner, low_type)
-    high_reason = (None if high_type == "bf16" else layer_support_reason(child, inner, high_type))
+    if low_reason is None:
+      low_reason = dtype_reason
+    high_reason = None
+    if high_type != "bf16":
+      high_reason = layer_support_reason(child, inner, high_type)
+      if high_reason is None:
+        high_reason = dtype_reason
     metas[full_name] = LayerMeta(full_name=full_name,
                                  candidate_names=tuple(candidate_names),
                                  num_params=num_params,
@@ -394,12 +405,47 @@ def apply_fused_passes(module: nn.Module, config: QuantizeConfig) -> None:
     logger.info("[FP4] Applied fused MLP passes to %d target(s): %s.", total, fused_targets)
 
 
+def require_exact_quantized_layers(stage: str, requested: list[str] | tuple[str, ...] | set[str],
+                                   actual: list[str] | tuple[str, ...]) -> None:
+  """Raise when a quantization pass did not quantize exactly the requested layer set.
+
+  :param stage: Human-readable pass name included in the error.
+  :param requested: Requested full layer names.
+  :param actual: Layer names the native backend reported as quantized.
+  :raises RuntimeError: When names are missing, extra or duplicated.
+  """
+
+  requested_set = set(requested)
+  actual_list = list(actual)
+  actual_set = set(actual_list)
+  duplicates = sorted({name for name in actual_list if actual_list.count(name) > 1})
+  if len(actual_list) == len(actual_set) and actual_set == requested_set:
+    return
+  missing = sorted(requested_set - actual_set)
+  extra = sorted(actual_set - requested_set)
+  raise RuntimeError(
+    f"auto_precision {stage} pass quantized layers {actual_list!r} do not match the requested "
+    f"set {sorted(requested_set)!r}; missing={missing}, extra={extra}, duplicates={duplicates}. "
+    "Rolling back the whole transaction.")
+
+
 def execute_groups(module: nn.Module,
                    config: QuantizeConfig,
                    effective_config: QuantizeConfig,
                    groups: dict[str, list[str]],
-                   auto_result: dict[str, Any] | None = None) -> nn.Module:
-  """Execute one or more native family passes and finalize mixed metadata."""
+                   auto_result: dict[str, Any] | None = None,
+                   *,
+                   strict: bool = False) -> nn.Module:
+  """Execute one or more native family passes and finalize mixed metadata.
+
+  :param module: Root module mutated in place.
+  :param config: Original config carrying fused-MLP pass switches.
+  :param effective_config: Resolved config stored on the quantized root.
+  :param groups: Mapping from native quant_type to requested exact layer names.
+  :param auto_result: Optional auto-precision result attached to the root.
+  :param strict: When True, each backend pass must quantize exactly its requested names.
+  :returns: The mutated root module.
+  """
 
   fp8_layers: list[str] = []
   fp8_skipped: dict[str, str] = {}
@@ -409,6 +455,8 @@ def execute_groups(module: nn.Module,
     if not names:
       continue
     quantized, skipped = run_group(module, config, quant_type, names)
+    if strict:
+      require_exact_quantized_layers(f"fixed_role {native_family(quant_type)}", names, quantized)
     if native_family(quant_type) == "fp8":
       fp8_layers.extend(quantized)
       fp8_skipped.update(skipped)
@@ -468,6 +516,7 @@ __all__ = [
   "native_family",
   "needs_unified_router",
   "quantize_mixed_native",
+  "require_exact_quantized_layers",
   "resolve_quant_type",
   "run_group",
   "set_mixed_metadata",

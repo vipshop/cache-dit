@@ -5,7 +5,9 @@ parameter budget, either from QuantizeObserver group-level error statistics or f
 free late-block role ordering.
 """
 
+import dataclasses
 import inspect
+import itertools
 import math
 import re
 from dataclasses import dataclass
@@ -14,7 +16,9 @@ from typing import Any
 import torch
 from torch import nn
 
+from ..distributed.context_parallel.hooks import HookRegistry
 from ..logger import init_logger
+from .auto_precision_transaction import AutoPrecisionTransaction
 from .config import QuantizeConfig
 from .observers import QuantizationObserverConfig, QuantizeObserver
 from .precision_plan import (
@@ -23,6 +27,7 @@ from .precision_plan import (
   collect_auto_meta,
   execute_groups,
   native_family,
+  require_exact_quantized_layers,
   run_group,
   set_mixed_metadata,
 )
@@ -60,16 +65,366 @@ class RoleGroup:
   num_params: int
 
 
-def _call_with_supported_kwargs(callback: Any, **kwargs) -> Any:
+@dataclass(frozen=True)
+class _CalibrationCallPlan:
+  """Resolved way to call one calibration callback for a policy."""
+
+  positional: bool
+  keyword_names: tuple[str, ...]
+
+
+def _preflight_calibration_callback(callback: Any, policy: str) -> _CalibrationCallPlan:
+  """Validate ``calibration_fn`` before any layer collection or module mutation.
+
+  Observer callbacks may be zero-argument callables, single positional ``lambda m`` callables,
+  ``module=`` / ``model=`` keyword callbacks or ``**kwargs`` callbacks; observers never receive
+  ``phase``. Gradient callbacks (reserved for AP-6) must accept ``phase`` or ``**kwargs``.
+
+  :param callback: User calibration callable.
+  :param policy: ``observer`` or reserved ``gradient``.
+  :returns: Invocation plan consumed by :func:`_invoke_calibration_callback`.
+  :raises TypeError: When the signature has required parameters the policy cannot supply.
+  """
+
+  if policy not in ("observer", "gradient"):
+    raise ValueError(f"Unsupported calibration callback policy {policy!r}.")
+  if not callable(callback):
+    raise TypeError(f"auto_precision calibration_fn must be callable, got {type(callback)}.")
   try:
     signature = inspect.signature(callback)
-  except (TypeError, ValueError):
-    return callback(**kwargs)
-  if any(parameter.kind == inspect.Parameter.VAR_KEYWORD
-         for parameter in signature.parameters.values()):
-    return callback(**kwargs)
-  accepted = {name: value for name, value in kwargs.items() if name in signature.parameters}
-  return callback(**accepted)
+  except (TypeError, ValueError) as exc:
+    raise TypeError(
+      f"auto_precision calibration_fn {callback!r} has no inspectable signature; pass a Python "
+      "callable with explicit parameters or **kwargs.") from exc
+
+  parameters = list(signature.parameters.values())
+  has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+  has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters)
+  if policy == "gradient":
+    phase_param = next((p for p in parameters if p.name == "phase"), None)
+    phase_accepts_keyword = phase_param is not None and phase_param.kind in (
+      inspect.Parameter.POSITIONAL_OR_KEYWORD,
+      inspect.Parameter.KEYWORD_ONLY,
+    )
+    if not has_var_kw and not phase_accepts_keyword:
+      raise TypeError(
+        "auto_precision policy='gradient' calibration_fn must accept a keyword 'phase' "
+        f"parameter or **kwargs; got signature {signature}.")
+  required = [
+    p for p in parameters
+    if p.default is inspect.Parameter.empty and p.kind not in (inspect.Parameter.VAR_POSITIONAL,
+                                                               inspect.Parameter.VAR_KEYWORD)
+  ]
+  if policy == "observer":
+    required_phase = [p.name for p in required if p.name == "phase"]
+    if required_phase:
+      raise TypeError(
+        f"auto_precision calibration_fn {callback!r} has unsupported required parameter(s) "
+        "['phase'] for policy='observer'; observer calibration never passes phase. Remove the "
+        "required phase parameter or accept **kwargs.")
+
+  available = ("module", "model") + (("phase", ) if policy == "gradient" else ())
+  subsets = []
+  for size in range(len(available), -1, -1):
+    for indices in itertools.combinations(range(len(available)), size):
+      subsets.append(tuple(available[index] for index in indices))
+
+  probe = object()
+  candidates: list[_CalibrationCallPlan] = []
+  for positional in (False, True):
+    for keyword_names in subsets:
+      args = (probe, ) if positional else ()
+      kwargs = {name: probe for name in keyword_names}
+      try:
+        signature.bind(*args, **kwargs)
+      except TypeError:
+        continue
+      candidates.append(_CalibrationCallPlan(positional, keyword_names))
+  if not candidates:
+    best_unbound: list[str] | None = None
+    for positional in (False, True):
+      for keyword_names in subsets:
+        args = (probe, ) if positional else ()
+        kwargs = {name: probe for name in keyword_names}
+        try:
+          bound = signature.bind_partial(*args, **kwargs)
+        except TypeError:
+          continue
+        unbound = [p.name for p in required if p.name not in bound.arguments]
+        if best_unbound is None or len(unbound) < len(best_unbound):
+          best_unbound = unbound
+    unbound_names = best_unbound if best_unbound is not None else [p.name for p in required]
+    supported = ("fn(), fn(m), fn(module=..., model=...), or fn(**kwargs)" +
+                 (" with phase=..." if policy == "gradient" else ""))
+    raise TypeError(
+      f"auto_precision calibration_fn {callback!r} has unsupported required parameter(s) "
+      f"{unbound_names} for policy={policy!r}; supported forms are {supported}; observer calls "
+      "never pass phase.")
+
+  def _preference(plan: _CalibrationCallPlan):
+    prefer_positional_varargs = 0 if (plan.positional and has_var_pos and not has_var_kw) else 1
+    return (-len(plan.keyword_names), prefer_positional_varargs, 0 if plan.positional else 1)
+
+  return sorted(candidates, key=_preference)[0]
+
+
+def _invoke_calibration_callback(callback: Any,
+                                 module: nn.Module,
+                                 plan: _CalibrationCallPlan,
+                                 *,
+                                 policy: str,
+                                 phase: str | None = None) -> Any:
+  """Invoke a preflighted calibration callback for ``policy``."""
+
+  args = (module, ) if plan.positional else ()
+  kwargs: dict[str, Any] = {}
+  for name in plan.keyword_names:
+    if name == "module":
+      kwargs["module"] = module
+    elif name == "model":
+      kwargs["model"] = module
+    elif name == "phase" and policy == "gradient":
+      if phase is None:
+        raise ValueError("auto_precision gradient calibration requires a phase.")
+      kwargs["phase"] = phase
+  return callback(*args, **kwargs)
+
+
+def _compiled_callable_reason(fn: Any) -> bool:
+  """Whether ``fn`` carries a Dynamo compile context in its closure."""
+
+  pending = [fn]
+  seen: set[int] = set()
+  while pending:
+    current = pending.pop()
+    if current is None or id(current) in seen:
+      continue
+    seen.add(id(current))
+    if type(current).__name__ in ("OptimizeContext", "_TorchDynamoContext", "OptimizedModule"):
+      return True
+    if getattr(current, "_torchdynamo_orig_callable", None) is not None:
+      return True
+    for cell in getattr(current, "__closure__", None) or ():
+      try:
+        contents = cell.cell_contents
+      except ValueError:
+        continue
+      if type(contents).__name__ in ("OptimizeContext", "_TorchDynamoContext"):
+        return True
+    for attribute in ("__wrapped__", "__func__", "func"):
+      nested = getattr(current, attribute, None)
+      if nested is not None and nested is not current:
+        pending.append(nested)
+  return False
+
+
+def _compiled_surface_reason(module: nn.Module) -> str | None:
+  dynamo = getattr(torch, "_dynamo", None)
+  optimized_cls = getattr(dynamo, "OptimizedModule", ()) if dynamo is not None else ()
+  for name, sub in module.named_modules():
+    label = name or "<root>"
+    if getattr(sub, "_orig_mod", None) is not None or (optimized_cls
+                                                       and isinstance(sub, optimized_cls)):
+      return f"a compiled wrapper is live at {label!r}"
+    if getattr(sub, "_compiled_call_impl", None) is not None:
+      return f"a compiled call implementation is live at {label!r}"
+    if getattr(sub, "dynamo_ctx", None) is not None:
+      return f"a torch.compile context is attached at {label!r}"
+    if getattr(sub, "_is_torch_compile", False):
+      return f"a compiled transformer marker is set at {label!r}"
+    instance_forward = sub.__dict__.get("forward")
+    if instance_forward is not None and _compiled_callable_reason(instance_forward):
+      return f"a compiled instance forward is installed at {label!r}"
+  return None
+
+
+def _live_calibration_surface_reason(module: nn.Module) -> str | None:
+  for name, sub in module.named_modules():
+    label = name or "<root>"
+    installer = getattr(sub, "_cache_dit_v2_installer", None)
+    if installer is not None:
+      state = "installed" if getattr(installer, "installed", False) else "pending"
+      return f"cache v2 installer is {state} at {label!r}"
+    if getattr(sub, "_cache_dit_v2_installed", False):
+      return f"cache v2 is installed at {label!r}"
+    installer_ref = sub.__dict__.get("_cache_dit_v2_installer_ref")
+    if installer_ref is not None:
+      target = installer_ref() if callable(installer_ref) else installer_ref
+      state = "installed" if getattr(target, "installed", False) else "pending"
+      return f"cache v2 installer is {state} at {label!r}"
+    if getattr(sub, "_cache_dit_instrumentation", None) is not None:
+      return f"cache v2 instrumentation is live at {label!r}"
+    if getattr(sub, "_cache_dit_cache_mode", None) == "v2":
+      return f"cache v2 mode is installed at {label!r}"
+  for name, sub in module.named_modules():
+    label = name or "<root>"
+    if getattr(sub, "_cache_dit_cache_mode", None) == "v2":
+      continue
+    if (getattr(sub, "_is_cached", False)
+        or getattr(sub, "_cache_dit_cached_forward", None) is not None
+        or getattr(sub, "_original_forward", None) is not None):
+      return f"cache v1 is live at {label!r}"
+  compiled_reason = _compiled_surface_reason(module)
+  if compiled_reason is not None:
+    return compiled_reason
+  for name, sub in module.named_modules():
+    label = name or "<root>"
+    handles = getattr(sub, "_cache_dit_layerwise_offload_handles", None)
+    if handles:
+      return f"layerwise offload is live at {label!r}"
+    hf_hook = getattr(sub, "_hf_hook", None)
+    if hf_hook is not None and (getattr(hf_hook, "pre_forward", None) is not None
+                                or getattr(hf_hook, "hooks", None) is not None):
+      return f"accelerate/offload hook is live at {label!r}"
+  return None
+
+
+def _hook_registry_forward_reason(module: nn.Module) -> str | None:
+  for name, sub in module.named_modules():
+    registry = sub.__dict__.get(HookRegistry._registry_attr)
+    if registry is None or getattr(registry, "_module_ref", None) is not sub:
+      continue
+    if sub.__dict__.get("forward") is not None:
+      return f"HookRegistry owns an instance forward at {(name or '<root>')!r}"
+  return None
+
+
+def _preflight_live_calibration_surface(module: nn.Module, policy: str) -> None:
+  reason = _live_calibration_surface_reason(module)
+  if reason is None:
+    return
+  raise RuntimeError(
+    f"auto_precision policy={policy!r} live calibration cannot run while {reason}; PR-AP-1 does "
+    "not suspend cache, compile or offload wrappers. Use policy='fixed_role' or policy='replay', "
+    "or quantize before enable_cache()/compile/offload (quantize before enable_cache).")
+
+
+def _preflight_fused_surface(module: nn.Module, config: QuantizeConfig) -> None:
+  if not (getattr(config, "fp8_fused_mlp", False) or getattr(config, "fp4_fused_mlp", False)):
+    return
+  reasons = []
+  surface = _live_calibration_surface_reason(module)
+  if surface is not None:
+    reasons.append(surface)
+  hook_registry = _hook_registry_forward_reason(module)
+  if hook_registry is not None:
+    reasons.append(hook_registry)
+  if not reasons:
+    return
+  raise RuntimeError(
+    "auto_precision fused MLP passes (fp8_fused_mlp/fp4_fused_mlp) are not supported while "
+    f"{'; '.join(reasons)}; AP-2 keeps cache/compile/offload/HookRegistry state untouched. "
+    "Disable fp8_fused_mlp/fp4_fused_mlp or quantize before enable_cache()/compile/offload.")
+
+
+def _active_tp_overlap_reason(module: nn.Module) -> str | None:
+  for name, sub in module.named_modules():
+    label = name or "<root>"
+    if getattr(sub, "_cache_dit_tp_overlap_sessions", None):
+      return f"TP overlap sessions are active at {label!r}"
+    if getattr(sub, "_cache_dit_tp_overlap_pending", False):
+      return f"TP overlap is pending at {label!r}"
+    if getattr(sub, "_overlap_plan", None) is not None:
+      return f"TP overlap is bound at {label!r}"
+  return None
+
+
+def preflight_tp_overlap_sessions(module: nn.Module) -> None:
+  """Reject active TP overlap sessions before dispatch releases or rebinds them.
+
+  :param module: Root module or compiled wrapper about to be quantized.
+  :raises NotImplementedError: When TP overlap sessions or pending overlap markers are live.
+  """
+
+  from ..distributed.context_parallel.hooks import unwrap_module
+
+  reason = _active_tp_overlap_reason(module)
+  if reason is None and unwrap_module(module) is not module:
+    reason = _active_tp_overlap_reason(unwrap_module(module))
+  if reason is not None:
+    raise NotImplementedError(
+      f"auto_precision does not support active TP overlap: {reason}; release TP overlap before "
+      "quantizing or disable tp_overlap.")
+
+
+def _preflight_tp_support(module: nn.Module, *, policy: str, config: QuantizeConfig) -> str | None:
+  from torch.distributed.tensor import DTensor
+
+  from ..distributed.tensor_parallel.layers import (
+    ColumnParallelLinear,
+    RowParallelLinear,
+    TensorParallelLinear,
+  )
+  from .shard import TpShardLinearMixin
+
+  overlap_reason = _active_tp_overlap_reason(module)
+  if overlap_reason is not None:
+    raise NotImplementedError(
+      f"auto_precision does not support active TP overlap: {overlap_reason}.")
+  native_wrappers: list[str] = []
+  for name, sub in module.named_modules():
+    label = name or "<root>"
+    if isinstance(sub, TpShardLinearMixin):
+      raise NotImplementedError(
+        f"auto_precision does not support legacy DTensor TP layer {label!r}.")
+    spec = getattr(sub, "_cache_dit_tp_spec", None)
+    if spec is None:
+      spec = getattr(sub, "_tp_spec", None)
+    if spec is not None:
+      raise NotImplementedError(
+        f"auto_precision does not support legacy DTensor TP shard metadata at {label!r}.")
+    if isinstance(sub, TensorParallelLinear):
+      if type(sub) not in (ColumnParallelLinear, RowParallelLinear):
+        raise NotImplementedError(
+          f"auto_precision does not support TensorParallelLinear subclass "
+          f"{type(sub).__name__} at {label!r}; only ColumnParallelLinear and RowParallelLinear "
+          "are supported.")
+      native_wrappers.append(label)
+  for name, value in list(module.named_parameters()) + list(module.named_buffers()):
+    if isinstance(value, DTensor):
+      raise NotImplementedError(
+        f"auto_precision does not support legacy DTensor weights/buffers at {name!r}.")
+  if torch.distributed.is_available() and torch.distributed.is_initialized():
+    raise NotImplementedError(
+      "auto_precision distributed execution is not supported yet; use a single process "
+      "without an initialized process group.")
+  if getattr(module, "_cache_dit_tp_runtime", None) is not None and not native_wrappers:
+    raise NotImplementedError("auto_precision v1 supports single-GPU unsharded modules only.")
+  if native_wrappers:
+    if policy in ("observer", "gradient"):
+      raise NotImplementedError(
+        "QuantizeObserver is not supported with TensorParallelLinear layers.")
+    if getattr(config, "fp8_fused_mlp", False) or getattr(config, "fp4_fused_mlp", False):
+      raise ValueError(
+        "auto_precision fused MLP passes are not supported with TensorParallelLinear layers; "
+        "disable fp8_fused_mlp/fp4_fused_mlp.")
+    return "native"
+  return None
+
+
+def _validate_bf16_substring_excludes(high_names: list[str], low_names: list[str], *,
+                                      policy: str) -> None:
+  collisions = []
+  for high in high_names:
+    for low in low_names:
+      if high in low:
+        collisions.append((high, low))
+  if collisions:
+    first = "; ".join(f"{high!r} in {low!r}" for high, low in collisions[:5])
+    raise RuntimeError(
+      f"auto_precision policy={policy!r} with high_quant_type='bf16' encodes exact high layers "
+      "as exclude_layers substrings, which collide with remaining low layers: "
+      f"{first}. Use high_quant_type instead of bf16 or rename layers.")
+
+
+def _validate_fixed_role_invariants(module: nn.Module, supported_low: list[str],
+                                    high_names: list[str], high_type: str) -> None:
+  high_set = set(high_names)
+  expected_low = [name for name in supported_low if name not in high_set]
+  actual_quantized = list(getattr(module, "_fp8_quantized_layers",
+                                  ())) + list(getattr(module, "_fp4_quantized_layers", ()))
+  expected_final = expected_low if high_type == "bf16" else supported_low
+  require_exact_quantized_layers("fixed_role final", expected_final, actual_quantized)
 
 
 def _child_dim(module: nn.Module, name: str) -> tuple[int, int] | None:
@@ -273,34 +628,6 @@ def select_groups(groups: list[RoleGroup],
   return selected, int(budget), int(used)
 
 
-def _module_device(module: nn.Module) -> torch.device:
-  for parameter in module.parameters():
-    if not parameter.is_meta:
-      return parameter.device
-  for buffer in module.buffers():
-    if buffer is not None and not buffer.is_meta:
-      return buffer.device
-  return torch.device("cpu")
-
-
-def _replace_with_bf16_shell(module: nn.Module, name: str,
-                             refs: dict[str, tuple[torch.Tensor, torch.Tensor | None]],
-                             device: torch.device) -> None:
-  parent_path, _, child_name = name.rpartition(".")
-  parent = module.get_submodule(parent_path) if parent_path else module
-  ref_w, ref_b = refs[name]
-  linear = nn.Linear(ref_w.shape[1],
-                     ref_w.shape[0],
-                     bias=ref_b is not None,
-                     device=device,
-                     dtype=torch.bfloat16)
-  with torch.no_grad():
-    linear.weight.copy_(ref_w.to(device))
-    if ref_b is not None:
-      linear.bias.copy_(ref_b.to(device))
-  setattr(parent, child_name, linear)
-
-
 def _group_payload(groups: list[RoleGroup], scores: dict[str, float] | None,
                    selected_names: set[str]) -> list[dict[str, Any]]:
   payload = []
@@ -332,6 +659,15 @@ def _split_by_family(layers: list[str], quant_type: str) -> tuple[list[str], lis
   return [], list(layers)
 
 
+def _safe_detach_observer(observer: QuantizeObserver | None, *, clear_refs: bool) -> None:
+  if observer is None:
+    return
+  try:
+    observer.detach(clear_refs=clear_refs)
+  except Exception:
+    logger.exception("[auto_precision] failed to detach observer during cleanup.")
+
+
 def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   """Resolve auto_precision and quantize ``module`` with the resulting plan."""
 
@@ -341,18 +677,24 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   if policy == "replay":
     raise NotImplementedError("auto_precision exact-plan replay execution is not implemented yet; "
                               "the current release only validates replay configuration.")
+  if policy not in ("observer", "fixed_role", "gradient"):
+    raise ValueError(f"Unsupported auto_precision policy {policy!r}.")
+  calibration_fn = auto.get("calibration_fn")
+  calibration_plan: _CalibrationCallPlan | None = None
+  if policy in ("observer", "gradient"):
+    if calibration_fn is None:
+      raise ValueError(f"auto_precision policy={policy!r} requires calibration_fn.")
+    calibration_plan = _preflight_calibration_callback(calibration_fn, policy)
+  _preflight_fused_surface(module, config)
+  if policy in ("observer", "gradient"):
+    _preflight_live_calibration_surface(module, policy)
+  _preflight_tp_support(module, policy=policy, config=config)
+  if policy == "gradient":
+    raise NotImplementedError(
+      "auto_precision policy='gradient' is reserved for AP-6 and is not implemented yet.")
   high_type = auto["high_quant_type"]
   budget_ratio = auto["budget_ratio"]
-  from .shard import has_tp_sharded_weights
 
-  if has_tp_sharded_weights(module):
-    raise NotImplementedError("auto_precision v1 supports single-GPU unsharded modules only.")
-  if getattr(
-      module, "_cache_dit_tp_runtime",
-      None) is not None or torch.distributed.is_available() and torch.distributed.is_initialized():
-    raise NotImplementedError("auto_precision v1 supports single-GPU unsharded modules only.")
-  if auto["calibration_fn"] is None and policy == "observer":
-    raise ValueError("auto_precision policy='observer' requires calibration_fn.")
   metas = collect_auto_meta(module, config, low_type, high_type)
   if not metas:
     raise ValueError("auto_precision did not find any quantizable linear layer. Check "
@@ -362,121 +704,129 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
     details = "; ".join(f"{name}: {meta.low_reason}" for name, meta in list(metas.items())[:5])
     raise ValueError(f"auto_precision found no layer supported by {low_type!r}. First skip "
                      f"reasons: {details}")
+  transaction = AutoPrecisionTransaction(module, supported_low)
+  observer: QuantizeObserver | None = None
+  try:
+    if policy == "fixed_role":
+      groups = build_role_groups(module, metas, set(supported_low))
+      if not groups:
+        raise ValueError("auto_precision found no eligible role group.")
+      eligible_groups = [
+        group for group in groups
+        if high_type == "bf16" or all(metas[name].high_reason is None for name in group.layer_names)
+      ]
+      ineligible = [group.name for group in groups if group not in eligible_groups]
+      if ineligible:
+        logger.warning(
+          "[auto_precision] %d group(s) ineligible for %s and excluded from the high "
+          "budget: %s.", len(ineligible), high_type, ineligible[:5])
+      selected, budget_params, selected_params = select_groups(eligible_groups,
+                                                               budget_ratio,
+                                                               policy="fixed_role")
+      high_names = sorted(name for group in selected for name in group.layer_names)
+      high_set = set(high_names)
+      total_params = sum(group.num_params for group in groups)
+      eligible_params = sum(group.num_params for group in eligible_groups)
+      low_names = [name for name in supported_low if name not in high_set]
+      if high_type == "bf16":
+        _validate_bf16_substring_excludes(high_names, low_names, policy=policy)
+        exclude_layers = _dedupe_layers(list(config.exclude_layers or []) + high_names)
+        precision_plan = None
+        groups_to_run = {low_type: low_names} if low_names else {}
+      else:
+        exclude_layers = list(config.exclude_layers or [])
+        precision_plan = {name: high_type for name in high_names} if high_names else None
+        groups_to_run = {}
+        if low_names:
+          groups_to_run[low_type] = low_names
+        if high_names:
+          if high_type in groups_to_run:
+            groups_to_run[high_type] = list(groups_to_run[high_type]) + high_names
+          else:
+            groups_to_run[high_type] = high_names
+      effective = dataclasses.replace(config,
+                                      auto_precision=None,
+                                      precision_plan=precision_plan,
+                                      exclude_layers=exclude_layers)
+      auto_result = {
+        "policy": policy,
+        "low_quant_type": low_type,
+        "high_quant_type": high_type,
+        "budget_ratio": budget_ratio,
+        "total_params": total_params,
+        "eligible_params": eligible_params,
+        "budget_scope": "eligible",
+        "budget_params": budget_params,
+        "selected_params": selected_params,
+        "precision_plan": dict(precision_plan or {}),
+        "exclude_layers": list(exclude_layers),
+        "groups": _group_payload(groups, None, {group.name
+                                                for group in selected}),
+      }
+      logger.info(
+        "[auto_precision] policy=fixed_role budget=%.2f selected %d/%d groups "
+        "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
+        100.0 * selected_params / max(total_params, 1), high_type, low_type)
+      module = execute_groups(module, config, effective, groups_to_run, auto_result, strict=True)
+      _validate_fixed_role_invariants(module, supported_low, high_names, high_type)
+      transaction.commit()
+      return module
 
-  if policy == "fixed_role":
-    groups = build_role_groups(module, metas, set(supported_low))
-    if not groups:
-      raise ValueError("auto_precision found no eligible role group.")
-    eligible_groups = [
-      group for group in groups
-      if high_type == "bf16" or all(metas[name].high_reason is None for name in group.layer_names)
-    ]
-    ineligible = [group.name for group in groups if group not in eligible_groups]
-    if ineligible:
-      logger.warning(
-        "[auto_precision] %d group(s) ineligible for %s and excluded from the high "
-        "budget: %s.", len(ineligible), high_type, ineligible[:5])
+    observer = QuantizeObserver(
+      QuantizationObserverConfig(enabled=True, json_path=None, max_steps=0, keep_refs_on_gpu=False))
+    refs = transaction.refs
+    if not refs:
+      raise RuntimeError("auto_precision found no BF16 linear references for calibration.")
+    low_q, low_skip = run_group(module, config, low_type, supported_low)
+    if not low_q and supported_low:
+      raise RuntimeError(f"auto_precision low-precision quantization produced no layers; requested "
+                         f"{len(supported_low)} layer(s). Rolling back the whole transaction.")
+    require_exact_quantized_layers("low", supported_low, low_q)
+    low_fp8, low_fp4 = _split_by_family(low_q, low_type)
+    quantized_map = {name: module.get_submodule(name) for name in low_q}
+    attach_refs = {name: refs[name] for name in low_q if name in refs}
+    observer.attach(module, attach_refs, quantized_linears=quantized_map)
+    try:
+      _invoke_calibration_callback(calibration_fn, module, calibration_plan, policy=policy)
+      if not observer.has_samples():
+        raise RuntimeError(
+          "auto_precision calibration_fn did not run any observed quantized layer; no observer "
+          "samples were collected.")
+      stats = observer.error_stats()
+    finally:
+      _safe_detach_observer(observer, clear_refs=False)
+    low_set = set(low_q)
+    groups = build_role_groups(module, metas, low_set)
+    eligible_groups = []
+    for group in groups:
+      reasons: list[str] = []
+      for name in group.layer_names:
+        if name not in refs:
+          reasons.append("missing bf16 reference")
+        elif high_type != "bf16" and metas[name].high_reason is not None:
+          reasons.append(str(metas[name].high_reason))
+      if reasons:
+        logger.warning("[auto_precision] group %s ineligible for high precision: %s", group.name,
+                       reasons[0])
+        continue
+      eligible_groups.append(group)
+    scores = group_scores(groups, stats)
     selected, budget_params, selected_params = select_groups(eligible_groups,
                                                              budget_ratio,
-                                                             policy="fixed_role")
-    high_names = sorted(name for group in selected for name in group.layer_names)
-    high_set = set(high_names)
+                                                             scores,
+                                                             policy="observer")
+    selected_names = {name for group in selected for name in group.layer_names}
+    high_names = sorted(selected_names)
     total_params = sum(group.num_params for group in groups)
-    low_names = [name for name in supported_low if name not in high_set]
+    eligible_params = sum(group.num_params for group in eligible_groups)
+    remaining_low_names = [name for name in low_q if name not in selected_names]
     if high_type == "bf16":
-      exclude_layers = _dedupe_layers(list(config.exclude_layers or []) + high_names)
-      precision_plan = None
-      groups_to_run = {low_type: low_names} if low_names else {}
-    else:
-      exclude_layers = list(config.exclude_layers or [])
-      precision_plan = {name: high_type for name in high_names} if high_names else None
-      groups_to_run = {}
-      if low_names:
-        groups_to_run[low_type] = low_names
-      if high_names:
-        if high_type in groups_to_run:
-          groups_to_run[high_type] = list(groups_to_run[high_type]) + high_names
-        else:
-          groups_to_run[high_type] = high_names
-    import dataclasses
-
-    effective = dataclasses.replace(config,
-                                    auto_precision=None,
-                                    precision_plan=precision_plan,
-                                    exclude_layers=exclude_layers)
-    auto_result = {
-      "policy": policy,
-      "low_quant_type": low_type,
-      "high_quant_type": high_type,
-      "budget_ratio": budget_ratio,
-      "total_params": total_params,
-      "budget_params": budget_params,
-      "selected_params": selected_params,
-      "precision_plan": dict(precision_plan or {}),
-      "exclude_layers": list(exclude_layers),
-      "groups": _group_payload(groups, None, {group.name
-                                              for group in selected}),
-    }
-    logger.info(
-      "[auto_precision] policy=fixed_role budget=%.2f selected %d/%d groups "
-      "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
-      100.0 * selected_params / max(total_params, 1), high_type, low_type)
-    module = execute_groups(module, config, effective, groups_to_run, auto_result)
-    return module
-
-  observer = QuantizeObserver(
-    QuantizationObserverConfig(enabled=True, json_path=None, max_steps=0, keep_refs_on_gpu=False))
-  refs = observer.capture_references(module, layer_names=set(metas))
-  if not refs:
-    raise RuntimeError("auto_precision found no BF16 linear references for calibration.")
-  low_q, low_skip = run_group(module, config, low_type, supported_low)
-  low_fp8, low_fp4 = _split_by_family(low_q, low_type)
-  if not low_q:
-    set_mixed_metadata(module, config, low_fp8, low_skip, low_fp4, {})
-    raise RuntimeError("auto_precision low-precision quantization produced no layers.")
-  quantized_map = {name: module.get_submodule(name) for name in low_q}
-  attach_refs = {name: refs[name] for name in low_q if name in refs}
-  observer.attach(module, attach_refs, quantized_linears=quantized_map)
-  try:
-    _call_with_supported_kwargs(auto["calibration_fn"], module=module, model=module)
-    if not observer.has_samples():
-      raise RuntimeError(
-        "auto_precision calibration_fn did not run any observed quantized layer; no observer "
-        "samples were collected.")
-    stats = observer.error_stats()
-  except Exception:
-    observer.detach(clear_refs=True)
-    set_mixed_metadata(module, config, low_fp8, low_skip, low_fp4, {})
-    raise
-  observer.detach(clear_refs=False)
-  low_set = set(low_q)
-  groups = build_role_groups(module, metas, low_set)
-  eligible_groups = []
-  for group in groups:
-    reasons: list[str] = []
-    for name in group.layer_names:
-      if name not in refs:
-        reasons.append("missing bf16 reference")
-      elif high_type != "bf16" and metas[name].high_reason is not None:
-        reasons.append(str(metas[name].high_reason))
-    if reasons:
-      logger.warning("[auto_precision] group %s ineligible for high precision: %s", group.name,
-                     reasons[0])
-      continue
-    eligible_groups.append(group)
-  scores = group_scores(groups, stats)
-  selected, budget_params, selected_params = select_groups(eligible_groups,
-                                                           budget_ratio,
-                                                           scores,
-                                                           policy="observer")
-  selected_names = {name for group in selected for name in group.layer_names}
-  high_names = sorted(selected_names)
-  total_params = sum(group.num_params for group in groups)
-  try:
-    device = _module_device(module)
+      _validate_bf16_substring_excludes(high_names, remaining_low_names, policy=policy)
     for name in high_names:
-      _replace_with_bf16_shell(module, name, refs, device)
-    refs.clear()
+      transaction.replace_with_bf16_shell(name)
+    if high_names:
+      require_exact_quantized_layers(
+        "high", high_names, [name for name in high_names if transaction.is_bf16_shell(name)])
     if high_type == "bf16":
       exclude_layers = _dedupe_layers(list(config.exclude_layers or []) + high_names)
       precision_plan = None
@@ -487,59 +837,73 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
       precision_plan = {name: high_type for name in high_names} if high_names else None
       if high_names:
         high_q, high_skip = run_group(module, config, high_type, high_names)
+        require_exact_quantized_layers("high", high_names, high_q)
       else:
         high_q, high_skip = [], {}
-  finally:
-    observer.detach(clear_refs=True)
-  remaining_low = [name for name in low_q if name not in selected_names]
-  fp8_layers, fp4_layers = [], []
-  for name in remaining_low:
-    if name in low_fp8:
-      fp8_layers.append(name)
-    elif name in low_fp4:
-      fp4_layers.append(name)
-  high_fp8, high_fp4 = _split_by_family(high_q, high_type) if high_names else ([], [])
-  fp8_layers.extend(high_fp8)
-  fp4_layers.extend(high_fp4)
-  fp8_skip = {}
-  fp4_skip = {}
-  low_skip_remaining = {k: v for k, v in low_skip.items() if k not in selected_names}
-  if native_family(low_type) == "fp8":
-    fp8_skip.update(low_skip_remaining)
-  else:
-    fp4_skip.update(low_skip_remaining)
-  if high_names:
-    if native_family(high_type) == "fp8":
-      fp8_skip.update(high_skip)
+    remaining_low = [name for name in low_q if name not in selected_names]
+    fp8_layers, fp4_layers = [], []
+    for name in remaining_low:
+      if name in low_fp8:
+        fp8_layers.append(name)
+      elif name in low_fp4:
+        fp4_layers.append(name)
+    high_fp8, high_fp4 = _split_by_family(high_q, high_type) if high_names else ([], [])
+    fp8_layers.extend(high_fp8)
+    fp4_layers.extend(high_fp4)
+    expected_final = ([name for name in supported_low
+                       if name not in selected_names] if high_type == "bf16" else supported_low)
+    require_exact_quantized_layers("final", expected_final, fp8_layers + fp4_layers)
+    fp8_skip = {}
+    fp4_skip = {}
+    low_skip_remaining = {k: v for k, v in low_skip.items() if k not in selected_names}
+    if native_family(low_type) == "fp8":
+      fp8_skip.update(low_skip_remaining)
     else:
-      fp4_skip.update(high_skip)
-  import dataclasses
-
-  effective = dataclasses.replace(config,
-                                  auto_precision=None,
-                                  precision_plan=precision_plan,
-                                  exclude_layers=exclude_layers)
-  set_mixed_metadata(module, effective, fp8_layers, fp8_skip, fp4_layers, fp4_skip)
-  auto_result = {
-    "policy": policy,
-    "low_quant_type": low_type,
-    "high_quant_type": high_type,
-    "budget_ratio": budget_ratio,
-    "total_params": total_params,
-    "budget_params": budget_params,
-    "selected_params": selected_params,
-    "precision_plan": dict(precision_plan or {}),
-    "exclude_layers": list(exclude_layers),
-    "groups": _group_payload(groups, scores, {group.name
-                                              for group in selected}),
-  }
-  module._auto_precision_result = auto_result
-  apply_fused_passes(module, config)
-  logger.info(
-    "[auto_precision] policy=observer budget=%.2f selected %d/%d groups "
-    "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
-    100.0 * selected_params / max(total_params, 1), high_type, low_type)
-  return module
+      fp4_skip.update(low_skip_remaining)
+    if high_names:
+      if native_family(high_type) == "fp8":
+        fp8_skip.update(high_skip)
+      else:
+        fp4_skip.update(high_skip)
+    effective = dataclasses.replace(config,
+                                    auto_precision=None,
+                                    precision_plan=precision_plan,
+                                    exclude_layers=exclude_layers)
+    set_mixed_metadata(module, effective, fp8_layers, fp8_skip, fp4_layers, fp4_skip)
+    auto_result = {
+      "policy": policy,
+      "low_quant_type": low_type,
+      "high_quant_type": high_type,
+      "budget_ratio": budget_ratio,
+      "total_params": total_params,
+      "eligible_params": eligible_params,
+      "budget_scope": "eligible",
+      "budget_params": budget_params,
+      "selected_params": selected_params,
+      "precision_plan": dict(precision_plan or {}),
+      "exclude_layers": list(exclude_layers),
+      "groups": _group_payload(groups, scores, {group.name
+                                                for group in selected}),
+    }
+    module._auto_precision_result = auto_result
+    apply_fused_passes(module, config)
+    logger.info(
+      "[auto_precision] policy=observer budget=%.2f selected %d/%d groups "
+      "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
+      100.0 * selected_params / max(total_params, 1), high_type, low_type)
+    transaction.commit()
+    return module
+  except BaseException as exc:
+    try:
+      transaction.rollback()
+    except BaseException as rollback_exc:
+      logger.exception("[auto_precision] transaction rollback failed.")
+      exc.add_note(
+        "auto_precision rollback also failed "
+        f"({type(rollback_exc).__name__}: {rollback_exc}); the module may be partially restored.")
+    raise
+  finally:
+    _safe_detach_observer(observer, clear_refs=True)
 
 
 __all__ = [
@@ -547,6 +911,7 @@ __all__ = [
   "build_role_groups",
   "fixed_role_key",
   "group_scores",
+  "preflight_tp_overlap_sessions",
   "run_auto_precision",
   "select_groups",
 ]

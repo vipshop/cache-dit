@@ -2003,3 +2003,1208 @@ def test_auto_precision_observer_and_fixed_role_policies() -> None:
     assert torch.isfinite(bf16_model(inputs)).all()
   remove_quantization_stats(bf16_model)
   assert not hasattr(bf16_model, "_auto_precision_result")
+
+
+class _AP2FakeQuantLinear(nn.Module):
+  """CPU forward stand-in returned by patched native ``from_linear`` hooks."""
+
+  def __init__(self, linear: nn.Linear, tag: str) -> None:
+    super().__init__()
+    self.in_features = linear.in_features
+    self.out_features = linear.out_features
+    self.tag = tag
+    self.weight = nn.Parameter(linear.weight.detach().clone() * 0.97, requires_grad=False)
+    self.bias = (None if linear.bias is None else nn.Parameter(linear.bias.detach().clone(),
+                                                               requires_grad=False))
+
+  def forward(self, hidden_states: torch.Tensor, activation=None) -> torch.Tensor:
+    del activation
+    return torch.nn.functional.linear(hidden_states, self.weight, self.bias)
+
+
+class _AP2FeedForward(nn.Module):
+
+  def __init__(self, dim: int = 8) -> None:
+    super().__init__()
+    self.net = nn.ModuleList([
+      nn.GELU(approximate="tanh"),
+      nn.Identity(),
+      nn.Linear(dim * 2, dim),
+    ])
+    self.net[0].proj = nn.Linear(dim, dim * 2)
+
+  def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    hidden = self.net[0](self.net[0].proj(hidden))
+    return self.net[2](hidden)
+
+
+class _AP2Block(nn.Module):
+
+  def __init__(self, dim: int = 8) -> None:
+    super().__init__()
+    self.attn = nn.Module()
+    for name in ("to_q", "to_k", "to_v", "to_out"):
+      setattr(self.attn, name, nn.Linear(dim, dim, bias=(name == "to_q")))
+    self.ff = _AP2FeedForward(dim)
+
+  def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    attn = self.attn.to_q(hidden) + self.attn.to_k(hidden) + self.attn.to_v(hidden)
+    attn = self.attn.to_out(attn)
+    return hidden + attn + self.ff(hidden)
+
+
+class _AP2Model(nn.Module):
+
+  def __init__(self, dim: int = 8) -> None:
+    super().__init__()
+    self.blocks = nn.ModuleList([_AP2Block(dim), _AP2Block(dim)])
+    self.proj_out = nn.Linear(dim, dim, bias=False)
+
+  def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    for block in self.blocks:
+      hidden = block(hidden)
+    return self.proj_out(hidden)
+
+
+class _AP2LinearSubclass(nn.Linear):
+  pass
+
+
+def _ap2_model(seed: int = 31, dim: int = 8):
+  torch.manual_seed(seed)
+  model = _AP2Model(dim).to(torch.bfloat16).eval()
+  inputs = torch.randn(4, dim, dtype=torch.bfloat16)
+  return model, inputs
+
+
+def _ap2_install_cpu_native(monkeypatch: pytest.MonkeyPatch, *, fp4_hook=None, fp8_hook=None):
+  from cache_dit.quantization import precision_plan
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.fp8 import linear as fp8_linear_mod
+
+  monkeypatch.setattr(precision_plan, "_check_cuda_gate", lambda _types: None)
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a: (12, 0))
+  fp4_calls: list[nn.Linear] = []
+  fp8_calls: list[tuple[nn.Linear, str]] = []
+
+  @classmethod
+  def _fp4(cls, linear, *, quantize_device=None, weight_scale_search="rtn"):
+    del cls, quantize_device, weight_scale_search
+    fp4_calls.append(linear)
+    if fp4_hook is not None:
+      return fp4_hook(linear)
+    return _AP2FakeQuantLinear(linear, "fp4")
+
+  @classmethod
+  def _fp8(cls, linear, mode, *, quantize_device=None):
+    del cls, quantize_device
+    fp8_calls.append((linear, mode))
+    if fp8_hook is not None:
+      return fp8_hook(linear, mode)
+    return _AP2FakeQuantLinear(linear, "fp8:" + mode)
+
+  monkeypatch.setattr(NVFP4Linear, "from_linear", _fp4)
+  monkeypatch.setattr(fp8_linear_mod.QW8A8Linear, "from_linear", _fp8)
+  return fp4_calls, fp8_calls
+
+
+def _ap2_tensor_bytes(tensor: torch.Tensor) -> bytes:
+  flat = tensor.detach().cpu().contiguous().reshape(-1)
+  return flat.view(torch.uint8).numpy().tobytes()
+
+
+def _ap2_is_managed_root_meta(key: str) -> bool:
+  return key in {
+    "_is_quantized",
+    "_quantize_config",
+    "_quantize_type",
+    "_exclude_layers",
+    "_auto_precision_result",
+  } or key.startswith(("_fp8_", "_fp4_", "_fused_", "fused_", "_auto_precision_"))
+
+
+def _ap2_capture(model: nn.Module) -> dict:
+  modules = dict(model.named_modules())
+
+  def _hook_keys(sub: nn.Module) -> dict[str, tuple]:
+    result = {}
+    for attr in ("_forward_pre_hooks", "_forward_pre_hooks_with_kwargs", "_forward_hooks",
+                 "_forward_hooks_with_kwargs", "_forward_hooks_always_called",
+                 "_backward_pre_hooks", "_backward_hooks", "_full_backward_hooks",
+                 "_state_dict_hooks", "_state_dict_pre_hooks", "_load_state_dict_pre_hooks",
+                 "_load_state_dict_post_hooks"):
+      hook_dict = getattr(sub, attr, None)
+      if isinstance(hook_dict, dict):
+        result[attr] = tuple(hook_dict.keys())
+    return result
+
+  state = {}
+  for name, tensor in model.state_dict().items():
+    if isinstance(tensor, torch.Tensor):
+      state[name] = (tuple(tensor.shape), str(tensor.dtype), str(tensor.device),
+                     _ap2_tensor_bytes(tensor))
+    else:
+      state[name] = repr(tensor)
+  return {
+    "state": state,
+    "types": {
+      name: type(sub).__name__
+      for name, sub in modules.items()
+    },
+    "training": {
+      name: bool(sub.training)
+      for name, sub in modules.items()
+    },
+    "requires_grad": {
+      name: bool(param.requires_grad)
+      for name, param in model.named_parameters()
+    },
+    "hooks": {
+      name: _hook_keys(sub)
+      for name, sub in modules.items()
+    },
+    "registry": {
+      name: tuple(getattr(getattr(sub, "_cache_dit_hook", None), "_hook_order", ()))
+      for name, sub in modules.items()
+    },
+    "instance_forward": {
+      name: "forward" in sub.__dict__
+      for name, sub in modules.items()
+    },
+    "meta": {
+      key: repr(value)
+      for key, value in model.__dict__.items() if _ap2_is_managed_root_meta(key)
+    },
+  }
+
+
+def _ap2_assert_unchanged(model: nn.Module, snapshot: dict, inputs: torch.Tensor,
+                          expected_output: torch.Tensor) -> None:
+  after = _ap2_capture(model)
+  assert after == snapshot
+  with torch.no_grad():
+    actual = model(inputs)
+  assert torch.equal(actual, expected_output)
+
+
+def _ap2_observer_config(calibration_fn,
+                         *,
+                         high: str = "float8_per_row",
+                         budget: float = 0.5,
+                         fp4_fused_mlp: bool = False):
+  return QuantizeConfig(backend="cache_dit",
+                        quant_type="nvfp4",
+                        regional_quantize=False,
+                        fp4_fused_mlp=fp4_fused_mlp,
+                        auto_precision={
+                          "high_quant_type": high,
+                          "budget_ratio": budget,
+                          "policy": "observer",
+                          "calibration_fn": calibration_fn,
+                        })
+
+
+def _ap2_fixed_config(*,
+                      high: str = "float8_per_row",
+                      budget: float = 0.5,
+                      fp4_fused_mlp: bool = False):
+  return QuantizeConfig(backend="cache_dit",
+                        quant_type="nvfp4",
+                        regional_quantize=False,
+                        fp4_fused_mlp=fp4_fused_mlp,
+                        auto_precision={
+                          "high_quant_type": high,
+                          "budget_ratio": budget,
+                          "policy": "fixed_role",
+                        })
+
+
+def _ap2_calibrate(module, inputs):
+  with torch.no_grad():
+    module(inputs)
+
+
+def test_auto_precision_callback_forms_are_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  seen_phase: list[tuple[object, bool]] = []
+
+  def _run(factory, seed: int) -> None:
+    model, inputs = _ap2_model(seed=seed)
+    quantize(model, _ap2_observer_config(factory(model, inputs)))
+    assert hasattr(model, "_auto_precision_result")
+    assert model._auto_precision_result["groups"]
+
+  _run(
+    lambda model, inputs:
+    (lambda module=None, model=None: _ap2_calibrate(module
+                                                    if module is not None else model, inputs)), 41)
+  _run(lambda model, inputs: (lambda module: _ap2_calibrate(module, inputs)), 41)
+  _run(lambda model, inputs: (lambda model: _ap2_calibrate(model, inputs)), 41)
+  _run(lambda model, inputs: (lambda **kwargs: _ap2_calibrate(kwargs["module"], inputs)), 41)
+
+  def _optional_phase(module=None, model=None, phase="default", **kwargs):
+    seen_phase.append((phase, "phase" in kwargs))
+    _ap2_calibrate(module if module is not None else model, inputs)
+
+  model, inputs = _ap2_model(seed=42)
+  quantize(model, _ap2_observer_config(_optional_phase))
+  assert seen_phase == [("default", False)]
+
+  model, inputs = _ap2_model(seed=43)
+  quantize(model, _ap2_observer_config(lambda: _ap2_calibrate(model, inputs)))
+  assert hasattr(model, "_auto_precision_result")
+
+
+def test_auto_precision_callback_preflight_and_positional_lambda(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization import auto_precision
+
+  model, inputs = _ap2_model(seed=44)
+  original_collect = auto_precision.collect_auto_meta
+
+  def _forbid_collect(*_args, **_kwargs):
+    raise AssertionError("collect_auto_meta must not run before callback preflight")
+
+  monkeypatch.setattr(auto_precision, "collect_auto_meta", _forbid_collect)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+
+  def _bad_extra(module=None, model=None, *, extra):
+    del module, model, extra
+
+  def _bad_phase(module=None, model=None, *, phase):
+    del module, model, phase
+
+  for bad in (_bad_extra, _bad_phase):
+    with pytest.raises(TypeError, match="unsupported required parameter|never pass phase") as exc:
+      quantize(model, _ap2_observer_config(bad))
+    assert "extra" in str(exc.value) or "phase" in str(exc.value)
+    _ap2_assert_unchanged(model, snapshot, inputs, expected)
+  monkeypatch.setattr(auto_precision, "collect_auto_meta", original_collect)
+
+  model, inputs = _ap2_model(seed=45)
+  quantize(model, _ap2_observer_config(lambda m: _ap2_calibrate(m, inputs)))
+  assert hasattr(model, "_auto_precision_result")
+
+
+def test_auto_precision_gradient_phase_contract_reserved(monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization import auto_precision
+
+  helper = getattr(auto_precision, "_preflight_calibration_callback", None)
+  assert helper is not None
+  plan = helper(lambda module=None, phase=None: None, "gradient")
+  assert plan is not None
+  with pytest.raises(TypeError, match="phase"):
+    helper(lambda module: None, "gradient")
+
+  model, inputs = _ap2_model(seed=46)
+  original_collect = auto_precision.collect_auto_meta
+
+  def _forbid_collect(*_args, **_kwargs):
+    raise AssertionError("gradient reservation must fail before collect")
+
+  monkeypatch.setattr(auto_precision, "collect_auto_meta", _forbid_collect)
+  config = _ap2_observer_config(lambda module=None: _ap2_calibrate(module, inputs))
+  monkeypatch.setattr(
+    config, "get_auto_precision", lambda: {
+      "enabled": True,
+      "policy": "gradient",
+      "high_quant_type": "float8_per_row",
+      "budget_ratio": 0.5,
+      "calibration_fn": lambda module=None, phase=None: None,
+    })
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with pytest.raises(NotImplementedError, match="gradient"):
+    auto_precision.run_auto_precision(model, config)
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+  monkeypatch.setattr(auto_precision, "collect_auto_meta", original_collect)
+
+
+def test_auto_precision_fixed_role_ignores_calibration_fn(monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  model, inputs = _ap2_model(seed=47)
+
+  def _ignored(module, model, extra):
+    raise AssertionError("fixed_role must ignore calibration_fn")
+
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                            "calibration_fn": _ignored,
+                          })
+  quantize(model, config)
+  assert model._auto_precision_result["policy"] == "fixed_role"
+
+
+def test_auto_precision_live_surface_preflight_rejects_before_mutation(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  states = ("cache_v1", "cache_v2_pending", "cache_v2_installed", "compiled", "offload")
+  for index, state in enumerate(states):
+    model, inputs = _ap2_model(seed=50 + index)
+    if state == "cache_v1":
+      model._is_cached = True
+    elif state == "cache_v2_pending":
+      model._cache_dit_v2_installer = type("_Installer", (), {"installed": False})()
+    elif state == "cache_v2_installed":
+      model._cache_dit_v2_installer = type("_Installer", (), {"installed": True})()
+    elif state == "compiled":
+      model.__dict__["_orig_mod"] = object()
+    else:
+      model.__dict__["_cache_dit_layerwise_offload_handles"] = [object()]
+    snapshot = _ap2_capture(model)
+    with torch.no_grad():
+      expected = model(inputs).clone()
+    config = _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs))
+    with pytest.raises(RuntimeError, match="fixed_role") as exc:
+      quantize(model, config)
+    assert "replay" in str(exc.value) and "enable_cache" in str(exc.value)
+    _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_fused_surface_fail_closed_all_policies(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  states = ("hook", "cache_v1", "cache_v2_pending", "cache_v2_installed", "compiled", "offload")
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
+
+  for index, state in enumerate(states):
+    model, inputs = _ap2_model(seed=60 + index)
+    if state == "hook":
+      HookRegistry.check_if_exists_or_initialize(model.blocks[0].attn.to_q).register_hook(
+        ModelHook(), "ap2_hook")
+    elif state == "cache_v1":
+      model._is_cached = True
+    elif state == "cache_v2_pending":
+      model._cache_dit_v2_installer = type("_Installer", (), {"installed": False})()
+    elif state == "cache_v2_installed":
+      model._cache_dit_v2_installer = type("_Installer", (), {"installed": True})()
+    elif state == "compiled":
+      model.__dict__["_orig_mod"] = object()
+    else:
+      model.__dict__["_cache_dit_layerwise_offload_handles"] = [object()]
+    snapshot = _ap2_capture(model)
+    with torch.no_grad():
+      expected = model(inputs).clone()
+    with pytest.raises(RuntimeError, match="fused MLP"):
+      quantize(model, _ap2_fixed_config(high="bf16", fp4_fused_mlp=True))
+    _ap2_assert_unchanged(model, snapshot, inputs, expected)
+    with pytest.raises(RuntimeError, match="fused MLP"):
+      quantize(
+        model,
+        _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs),
+                             fp4_fused_mlp=True))
+    _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_rejects_unrebuildable_layers_before_mutation(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  import types
+
+  cases = ("custom_linear", "lora_attr", "external_forward", "buffer", "extra_param", "extra_state",
+           "aliased")
+  for index, case in enumerate(cases):
+    model, inputs = _ap2_model(seed=70 + index)
+    if case == "custom_linear":
+      model.blocks[0].attn.to_out = _AP2LinearSubclass(8, 8, bias=False)
+      model.blocks[0].attn.to_out = model.blocks[0].attn.to_out.to(torch.bfloat16)
+    elif case == "lora_attr":
+      model.blocks[0].attn.to_out.lora_A = nn.Parameter(torch.zeros(2, 8, dtype=torch.bfloat16))
+    elif case == "buffer":
+      model.blocks[0].attn.to_out.register_buffer("scale", torch.ones(8, dtype=torch.bfloat16))
+    elif case == "extra_param":
+      model.blocks[0].attn.to_out.register_parameter(
+        "scale", nn.Parameter(torch.ones(8, dtype=torch.bfloat16)))
+    elif case == "extra_state":
+      model.blocks[0].attn.to_out.custom_state = {"scale": 1}
+    elif case == "aliased":
+      model.blocks[0].attn.to_k = model.blocks[0].attn.to_q
+    else:
+      linear = model.blocks[0].attn.to_out
+      linear.forward = types.MethodType(
+        lambda self, hidden: torch.nn.functional.linear(hidden, self.weight, self.bias), linear)
+    snapshot = _ap2_capture(model)
+    with torch.no_grad():
+      expected = model(inputs).clone()
+    with pytest.raises(
+        ValueError,
+        match=("custom Linear|LoRA|external instance forward|child modules|registered buffers|"
+               "extra parameters|extra instance state|aliased")):
+      quantize(model,
+               _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs)))
+    _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_low_pass_failure_rolls_back_full_state(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
+
+  calls = {"n": 0}
+
+  def _fail_second(linear):
+    calls["n"] += 1
+    if calls["n"] == 2:
+      raise RuntimeError("low pass boom")
+    return _AP2FakeQuantLinear(linear, "fp4")
+
+  _ap2_install_cpu_native(monkeypatch, fp4_hook=_fail_second)
+  model, inputs = _ap2_model(seed=80)
+  model.train()
+  target = model.blocks[0].attn.to_q
+  target.eval()
+  target.weight.requires_grad_(False)
+  target.bias = nn.Parameter(torch.randn_like(target.bias), requires_grad=False)
+  model.blocks[1].ff.eval()
+  model._fp4_quantized_layers = ("pre-existing", )
+  forward_hook_calls: list[str] = []
+  backward_hook_calls: list[str] = []
+  target.register_forward_hook(lambda *_args: forward_hook_calls.append("fwd"))
+  target.register_full_backward_hook(lambda *_args: backward_hook_calls.append("bwd"))
+  registry_events: list[str] = []
+
+  class _Hook(ModelHook):
+
+    def pre_forward(self, module, *args, **kwargs):
+      registry_events.append("pre")
+      return args, kwargs
+
+    def post_forward(self, module, output):
+      registry_events.append("post")
+      return output
+
+  HookRegistry.check_if_exists_or_initialize(model.blocks[0].attn.to_k).register_hook(
+    _Hook(), "ap2_hook")
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with pytest.raises(RuntimeError, match="low pass boom"):
+    quantize(model,
+             _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs)))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+  restored = model.blocks[0].attn.to_q
+  assert restored.training is False
+  assert restored.weight.requires_grad is False
+  assert restored.bias.dtype == torch.bfloat16 and restored.bias.requires_grad is False
+  assert tuple(model.blocks[0].attn.to_k._cache_dit_hook._hook_order) == ("ap2_hook", )
+  registry_events.clear()
+  with torch.no_grad():
+    model(inputs)
+  assert "pre" in registry_events and "post" in registry_events
+  assert forward_hook_calls
+
+
+def test_auto_precision_calibration_failure_rolls_back_full_state(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  model, inputs = _ap2_model(seed=81)
+  model._fp4_quantized_layers = ("pre-existing", )
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+
+  def _calibrate_then_raise(module=None, model=None):
+    with torch.no_grad():
+      (module if module is not None else model)(inputs)
+    raise RuntimeError("calibration boom")
+
+  with pytest.raises(RuntimeError, match="calibration boom"):
+    quantize(model, _ap2_observer_config(_calibrate_then_raise))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_low_and_high_set_mismatch_roll_back(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization import auto_precision
+
+  original_run_group = auto_precision.run_group
+
+  def _drop_low(module, config, quant_type, names):
+    requested = list(names)
+    if quant_type == "nvfp4":
+      requested = requested[:-1]
+    return original_run_group(module, config, quant_type, requested)
+
+  model, inputs = _ap2_model(seed=82)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with monkeypatch.context() as patch:
+    patch.setattr(auto_precision, "run_group", _drop_low)
+    with pytest.raises(RuntimeError, match="low pass|do not match|Rolling back"):
+      quantize(model,
+               _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs)))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+  def _drop_high(module, config, quant_type, names):
+    requested = list(names)
+    if quant_type == "float8_per_row":
+      requested = requested[:-1]
+    return original_run_group(module, config, quant_type, requested)
+
+  model, inputs = _ap2_model(seed=83)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with monkeypatch.context() as patch:
+    patch.setattr(auto_precision, "run_group", _drop_high)
+    with pytest.raises(RuntimeError, match="high pass|do not match|Rolling back"):
+      quantize(
+        model,
+        _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs),
+                             budget=0.8))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_high_pass_failure_rolls_back_full_state(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  calls = {"n": 0}
+
+  def _fail_high(linear, mode):
+    del mode
+    calls["n"] += 1
+    if calls["n"] == 2:
+      raise RuntimeError("high pass boom")
+    return _AP2FakeQuantLinear(linear, "fp8")
+
+  _ap2_install_cpu_native(monkeypatch, fp8_hook=_fail_high)
+  model, inputs = _ap2_model(seed=84)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with pytest.raises(RuntimeError, match="high pass boom"):
+    quantize(
+      model,
+      _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs),
+                           budget=0.8))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_fused_pass_failure_rolls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  import types
+
+  from cache_dit.quantization import auto_precision, precision_plan
+
+  def _bad_apply(module, config):
+    del config
+    module._fp4_fused_mlp_targets = {"bad": 1}
+    block = module.blocks[0]
+    block.forward = types.MethodType(lambda self, hidden: hidden, block)
+    block._fp4_original_forward = block.forward
+    raise RuntimeError("fused pass boom")
+
+  model, inputs = _ap2_model(seed=85)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with monkeypatch.context() as patch:
+    patch.setattr(precision_plan, "apply_fused_passes", _bad_apply)
+    patch.setattr(auto_precision, "apply_fused_passes", _bad_apply)
+    with pytest.raises(RuntimeError, match="fused pass boom"):
+      quantize(model, _ap2_fixed_config(high="bf16", fp4_fused_mlp=True))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+  model, inputs = _ap2_model(seed=86)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with pytest.raises(ValueError, match="fp4_fused_mlp=True found no supported"):
+    quantize(model, _ap2_fixed_config(high="bf16", fp4_fused_mlp=True))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_native_tp_fixed_role_rollback_and_success(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch.distributed as dist
+
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
+  from cache_dit.distributed.tensor_parallel import (
+    ActivationLayout,
+    ColumnParallelLinear,
+    LinearShardSpec,
+    RowParallelLinear,
+    TPGroupRuntime,
+  )
+
+  def _fail_fp8(linear, mode):
+    del linear, mode
+    raise RuntimeError("tp high boom")
+
+  _ap2_install_cpu_native(monkeypatch, fp8_hook=_fail_fp8)
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  monkeypatch.setattr(dist, "is_initialized", lambda: False)
+
+  def _build():
+    from types import SimpleNamespace
+
+    runtime = TPGroupRuntime(SimpleNamespace(group_name="tp"))
+    col_inner = nn.Linear(8, 8, bias=True, dtype=torch.bfloat16)
+    col = ColumnParallelLinear(
+      col_inner, runtime, LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=8),
+      ActivationLayout())
+    row_inner = nn.Linear(6, 5, bias=False, dtype=torch.bfloat16)
+    row = RowParallelLinear(row_inner,
+                            runtime,
+                            LinearShardSpec(mode="rowwise",
+                                            full_in_features=12,
+                                            full_out_features=5),
+                            ActivationLayout("replicate", "replicate"),
+                            bias=nn.Parameter(torch.ones(5, dtype=torch.bfloat16)))
+    model = nn.Module()
+    model.col = col
+    model.row = row
+    model.proj = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+    model._cache_dit_tp_runtime = runtime
+
+    def _forward(hidden):
+      return model.proj(model.col(hidden))
+
+    model.forward = _forward
+    col_inner.weight.requires_grad_(False)
+    col.eval()
+    col_inner.train()
+    col_inner.weight.requires_grad_(False)
+    col_inner.register_forward_hook(lambda *_args: None)
+    HookRegistry.check_if_exists_or_initialize(col_inner).register_hook(ModelHook(), "tp_hook")
+    return model, runtime, col, row
+
+  model, runtime, col, row = _build()
+  snapshot = _ap2_capture(model)
+  inputs = torch.randn(4, 8, dtype=torch.bfloat16)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  config = _ap2_fixed_config(high="float8_per_row", budget=0.5)
+  with pytest.raises(RuntimeError, match="tp high boom"):
+    quantize(model, config)
+  assert model.col is col and model.row is row
+  assert model.col.runtime is runtime and model.row.runtime is runtime
+  assert model.col.layout == ActivationLayout()
+  assert model.row.shard_spec == LinearShardSpec(mode="rowwise",
+                                                 full_in_features=12,
+                                                 full_out_features=5)
+  assert type(model.col.linear) is nn.Linear and type(model.row.linear) is nn.Linear
+  assert tuple(model.col.linear._cache_dit_hook._hook_order) == ("tp_hook", )
+  assert model.col.linear.training is True and model.col.training is False
+  assert model.col.linear.weight.requires_grad is False
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+  from cache_dit.quantization.fp8 import linear as fp8_linear_mod
+
+  monkeypatch.setattr(
+    fp8_linear_mod.QW8A8Linear, "from_linear",
+    classmethod(lambda cls, linear, mode, *, quantize_device=None: _AP2FakeQuantLinear(
+      linear, "fp8:" + mode)))
+  quantize(model, config)
+  assert model._auto_precision_result["precision_plan"] == {"col": "float8_per_row"}
+  assert model.col is col and model.row is row
+  assert model.col.runtime is runtime and model.row.runtime is runtime
+  assert isinstance(model.row.linear, _AP2FakeQuantLinear)
+  assert isinstance(model.col.linear, _AP2FakeQuantLinear)
+  assert isinstance(model.proj, _AP2FakeQuantLinear)
+
+
+def test_auto_precision_native_tp_observer_and_legacy_fail_closed(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch.distributed as dist
+
+  from cache_dit.distributed.tensor_parallel import (
+    ActivationLayout,
+    ColumnParallelLinear,
+    LinearShardSpec,
+    TPGroupRuntime,
+  )
+
+  _ap2_install_cpu_native(monkeypatch)
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  monkeypatch.setattr(dist, "is_initialized", lambda: False)
+  from types import SimpleNamespace
+
+  runtime = TPGroupRuntime(SimpleNamespace(group_name="tp"))
+  model = nn.Module()
+  model.col = ColumnParallelLinear(
+    nn.Linear(8, 8, dtype=torch.bfloat16), runtime,
+    LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=8), ActivationLayout())
+  model.forward = lambda hidden: model.col(hidden)
+  snapshot = _ap2_capture(model)
+  inputs = torch.randn(4, 8, dtype=torch.bfloat16)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with pytest.raises(NotImplementedError, match="TensorParallelLinear"):
+    quantize(model,
+             _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs)))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+  legacy, legacy_inputs = _ap2_model(seed=87)
+  legacy.blocks[0].attn.to_q._cache_dit_tp_spec = SimpleNamespace(tp_size=2, mode="col")
+  legacy_snapshot = _ap2_capture(legacy)
+  with torch.no_grad():
+    legacy_expected = legacy(legacy_inputs).clone()
+  with pytest.raises(NotImplementedError, match="legacy DTensor"):
+    quantize(legacy, _ap2_fixed_config(high="bf16", budget=0.5))
+  _ap2_assert_unchanged(legacy, legacy_snapshot, legacy_inputs, legacy_expected)
+
+  overlap_model, overlap_inputs = _ap2_model(seed=88)
+  sessions = [object()]
+  overlap_model._cache_dit_tp_overlap_sessions = sessions
+  overlap_snapshot = _ap2_capture(overlap_model)
+  with torch.no_grad():
+    overlap_expected = overlap_model(overlap_inputs).clone()
+  with pytest.raises(NotImplementedError, match="TP overlap"):
+    quantize(overlap_model, _ap2_fixed_config(high="bf16", budget=0.5))
+  assert overlap_model._cache_dit_tp_overlap_sessions is sessions
+  _ap2_assert_unchanged(overlap_model, overlap_snapshot, overlap_inputs, overlap_expected)
+
+
+def test_auto_precision_non_bf16_recorded_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization import precision_plan
+
+  monkeypatch.setattr(precision_plan, "layer_support_reason", lambda _child, _inner, _qtype: None)
+  model, inputs = _ap2_model(seed=89)
+  fp32_layer = nn.Linear(8, 8, bias=False)
+  model.blocks[1].attn.to_out = fp32_layer
+  config = _ap2_fixed_config(high="bf16", budget=0.5)
+  metas = precision_plan.collect_auto_meta(model, config, "nvfp4", "float8_per_row")
+  assert metas["blocks.1.attn.to_out"].low_reason
+  assert "bfloat16" in metas["blocks.1.attn.to_out"].low_reason
+  quantize(model, config)
+  assert model.blocks[1].attn.to_out is fp32_layer
+  assert all("blocks.1.attn.to_out" not in name
+             for name in getattr(model, "_fp4_quantized_layers", ()))
+  assert all("blocks.1.attn.to_out" not in name
+             for name in getattr(model, "_fp8_quantized_layers", ()))
+
+
+def test_auto_precision_fixed_bf16_substring_collision_fails_closed(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  torch.manual_seed(90)
+  model = nn.Module()
+  model.x = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+  model.x_extra = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+  model.y = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+
+  def _forward(hidden):
+    return model.y(model.x_extra(model.x(hidden)))
+
+  model.forward = _forward
+  inputs = torch.randn(4, 8, dtype=torch.bfloat16)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with pytest.raises(RuntimeError, match="fixed_role|do not match|Rolling back"):
+    quantize(model, _ap2_fixed_config(high="bf16", budget=0.4))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_transaction_rollback_failure_still_restores_root_metadata(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization import auto_precision
+
+  transaction_cls = getattr(auto_precision, "AutoPrecisionTransaction", None)
+  assert transaction_cls is not None
+  model, _inputs = _ap2_model(seed=91)
+  second_before = model.blocks[0].attn.to_k.weight.detach().clone()
+  model._fp4_quantized_layers = ("pre-existing", )
+  model._auto_precision_result = {"old": True}
+  transaction = transaction_cls(model, ["blocks.0.attn.to_q", "blocks.0.attn.to_k"])
+  model._is_quantized = True
+  model._quantize_config = object()
+  model._auto_precision_result = {"new": True}
+  model._fp4_quantized_layers = ("mutated", )
+  model._auto_precision_temp = "temp"
+  model.blocks[0].train()
+  for name in ("blocks.0.attn.to_q", "blocks.0.attn.to_k"):
+    parent_path, _, leaf = name.rpartition(".")
+    parent = model.get_submodule(parent_path)
+    setattr(parent, leaf, _AP2FakeQuantLinear(getattr(parent, leaf), "fp4"))
+  restore_calls = []
+  original_restore_layer = transaction._restore_layer
+
+  def _flaky_restore(snapshot):
+    restore_calls.append(snapshot.name)
+    if snapshot.name == "blocks.0.attn.to_q":
+      raise RuntimeError("restore layer boom")
+    return original_restore_layer(snapshot)
+
+  monkeypatch.setattr(transaction, "_restore_layer", _flaky_restore)
+  with pytest.raises(RuntimeError, match="rollback failed") as excinfo:
+    transaction.rollback()
+  message = str(excinfo.value)
+  assert "restore layer boom" in message and "blocks.0.attn.to_q" in message
+  assert restore_calls == ["blocks.0.attn.to_q", "blocks.0.attn.to_k"]
+  restored = model.blocks[0].attn.to_k
+  assert type(restored) is nn.Linear
+  assert _ap2_tensor_bytes(restored.weight) == _ap2_tensor_bytes(second_before)
+  assert model.blocks[0].training is False
+  assert model._fp4_quantized_layers == ("pre-existing", )
+  assert model._auto_precision_result == {"old": True}
+  assert not hasattr(model, "_is_quantized")
+  assert not hasattr(model, "_quantize_config")
+  assert not hasattr(model, "_auto_precision_temp")
+  assert not transaction.refs and not transaction._layers
+  transaction.rollback()
+
+
+def test_auto_precision_rollback_failure_adds_note_and_preserves_original_error(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization import auto_precision
+
+  transaction_cls = getattr(auto_precision, "AutoPrecisionTransaction", None)
+  assert transaction_cls is not None
+
+  class _FailingRollbackTransaction(transaction_cls):
+
+    def rollback(self):
+      super().rollback()
+      raise RuntimeError("secondary rollback boom")
+
+  monkeypatch.setattr(auto_precision, "AutoPrecisionTransaction", _FailingRollbackTransaction)
+  model, inputs = _ap2_model(seed=100)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+
+  def _calibrate_then_raise(module=None, model=None):
+    del module, model
+    raise RuntimeError("original calibration boom")
+
+  with pytest.raises(RuntimeError, match="original calibration boom") as excinfo:
+    quantize(model, _ap2_observer_config(_calibrate_then_raise))
+  notes = getattr(excinfo.value, "__notes__", ())
+  assert any("rollback also failed" in note and "secondary rollback boom" in note for note in notes)
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_with_kwargs_and_load_state_dict_hooks_are_live_after_rollback(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  calls = {"n": 0}
+
+  def _fail_second(linear):
+    calls["n"] += 1
+    if calls["n"] == 2:
+      raise RuntimeError("hooks rollback boom")
+    return _AP2FakeQuantLinear(linear, "fp4")
+
+  _ap2_install_cpu_native(monkeypatch, fp4_hook=_fail_second)
+  model, inputs = _ap2_model(seed=92)
+  target = model.blocks[0].attn.to_q
+  events: list[tuple] = []
+
+  def _pre_hook(module, args, kwargs):
+    events.append(("pre", tuple(args), dict(kwargs)))
+    return args, kwargs
+
+  def _post_hook(module, args, kwargs, output):
+    events.append(("post", tuple(args), dict(kwargs), tuple(output.shape)))
+    return output
+
+  def _state_pre_hook(module, prefix, keep_vars):
+    events.append(("state_pre", prefix))
+
+  def _state_post_hook(module, state_dict, prefix, local_metadata):
+    events.append(("state_post", prefix))
+
+  def _load_pre_hook(module, state_dict, prefix, local_metadata, strict, missing_keys,
+                     unexpected_keys, error_msgs):
+    events.append(("load_pre", prefix))
+
+  def _load_post_hook(module, incompatible_keys):
+    events.append(("load_post", tuple(incompatible_keys.missing_keys)))
+
+  target.register_forward_pre_hook(_pre_hook, with_kwargs=True)
+  target.register_forward_hook(_post_hook, with_kwargs=True)
+  target.register_state_dict_pre_hook(_state_pre_hook)
+  target.register_state_dict_post_hook(_state_post_hook)
+  target.register_load_state_dict_pre_hook(_load_pre_hook)
+  target.register_load_state_dict_post_hook(_load_post_hook)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  events.clear()
+  with pytest.raises(RuntimeError, match="hooks rollback boom"):
+    quantize(model,
+             _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs)))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+  restored = model.blocks[0].attn.to_q
+  assert type(restored) is nn.Linear
+  events.clear()
+  with torch.no_grad():
+    output = model(inputs)
+  assert torch.equal(output, expected)
+  kinds = [event[0] for event in events]
+  assert "pre" in kinds and "post" in kinds
+  pre_event = next(event for event in events if event[0] == "pre")
+  post_event = next(event for event in events if event[0] == "post")
+  assert pre_event[2] == {} and post_event[2] == {} and pre_event[1] == post_event[1]
+  events.clear()
+  state_dict = restored.state_dict()
+  kinds = [event[0] for event in events]
+  assert "state_pre" in kinds and "state_post" in kinds
+  events.clear()
+  result = restored.load_state_dict(state_dict)
+  assert not result.missing_keys and not result.unexpected_keys
+  kinds = [event[0] for event in events]
+  assert "load_pre" in kinds and "load_post" in kinds
+
+
+def test_auto_precision_empty_hook_registry_restores_without_forward_override(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
+
+  calls = {"n": 0}
+
+  def _fail_second(linear):
+    calls["n"] += 1
+    if calls["n"] == 2:
+      raise RuntimeError("empty registry boom")
+    return _AP2FakeQuantLinear(linear, "fp4")
+
+  _ap2_install_cpu_native(monkeypatch, fp4_hook=_fail_second)
+  model, inputs = _ap2_model(seed=93)
+  target = model.blocks[0].attn.to_q
+  registry = HookRegistry.check_if_exists_or_initialize(target)
+  assert tuple(registry._hook_order) == ()
+  assert "forward" not in target.__dict__
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with pytest.raises(RuntimeError, match="empty registry boom"):
+    quantize(model,
+             _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs)))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+  restored = model.blocks[0].attn.to_q
+  assert type(restored) is nn.Linear
+  restored_registry = getattr(restored, "_cache_dit_hook", None)
+  assert restored_registry is not None and restored_registry._module_ref is restored
+  assert tuple(restored_registry._hook_order) == ()
+  assert "forward" not in restored.__dict__
+  events: list[str] = []
+
+  class _Hook(ModelHook):
+
+    def post_forward(self, module, output):
+      events.append("post")
+      return output
+
+  restored_registry.register_hook(_Hook(), "after_restore")
+  with torch.no_grad():
+    model(inputs)
+  assert events == ["post"]
+
+
+def test_explicit_precision_plan_partial_skip_keeps_non_strict_execute_groups(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  import inspect
+
+  from cache_dit.quantization.precision_plan import execute_groups
+
+  _ap2_install_cpu_native(monkeypatch)
+  assert inspect.signature(execute_groups).parameters["strict"].default is False
+  model, _inputs = _ap2_model(seed=94)
+  skipped = nn.Linear(8, 8, bias=False, dtype=torch.float32)
+  model.blocks[0].attn.to_out = skipped
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          precision_plan={"blocks.0.attn.to_q": "float8_per_row"})
+  quantize(model, config)
+  assert model.blocks[0].attn.to_out is skipped
+  assert isinstance(model.blocks[0].attn.to_q, _AP2FakeQuantLinear)
+  assert isinstance(model.blocks[1].attn.to_q, _AP2FakeQuantLinear)
+  assert "blocks.0.attn.to_out" not in model._fp4_quantized_layers
+  assert "blocks.0.attn.to_out" in model._fp4_skipped_layers
+  assert "bfloat16" in model._fp4_skipped_layers["blocks.0.attn.to_out"]
+
+
+def test_explicit_precision_plan_with_overlap_still_releases_and_rebinds(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.distributed import tp_overlap
+
+  model, _inputs = _ap2_model(seed=96)
+  sessions = [object()]
+  model._cache_dit_tp_overlap_sessions = sessions
+  calls: list[str] = []
+
+  def _fake_roots(module):
+    calls.append("rebind_roots")
+    assert module is model
+    return [module]
+
+  def _fake_release(module):
+    calls.append("release")
+    assert module is model
+    assert module.__dict__.get("_cache_dit_tp_overlap_sessions") is sessions
+    delattr(module, "_cache_dit_tp_overlap_sessions")
+
+  def _fake_enable(roots):
+    calls.append("enable")
+    assert roots == [model]
+    assert "_cache_dit_tp_overlap_sessions" not in model.__dict__
+    model._cache_dit_tp_overlap_sessions = sessions
+    return sessions
+
+  monkeypatch.setattr(tp_overlap, "_tp_overlap_rebind_roots", _fake_roots)
+  monkeypatch.setattr(tp_overlap, "release_tp_overlap", _fake_release)
+  monkeypatch.setattr(tp_overlap, "enable_tp_overlap", _fake_enable)
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          precision_plan={"blocks.0.attn.to_q": "float8_per_row"})
+  quantize(model, config)
+  assert calls == ["rebind_roots", "release", "enable"]
+  assert model._cache_dit_tp_overlap_sessions is sessions
+  assert isinstance(model.blocks[0].attn.to_q, _AP2FakeQuantLinear)
+
+
+def test_auto_precision_result_reports_explicit_total_and_eligible_budget_fields(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  model, _inputs = _ap2_model(seed=97)
+  quantize(model, _ap2_fixed_config(budget=0.5))
+  fixed_result = model._auto_precision_result
+  for key in ("total_params", "eligible_params", "budget_scope", "budget_params",
+              "selected_params"):
+    assert key in fixed_result
+  assert fixed_result["budget_scope"] == "eligible"
+  assert (0 < fixed_result["selected_params"] <= fixed_result["budget_params"] <=
+          fixed_result["eligible_params"] <= fixed_result["total_params"])
+  assert fixed_result["budget_params"] == int(0.5 * fixed_result["eligible_params"])
+  model, inputs = _ap2_model(seed=98)
+  quantize(
+    model,
+    _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs),
+                         budget=0.5))
+  observer_result = model._auto_precision_result
+  assert observer_result["budget_scope"] == "eligible"
+  assert (0 < observer_result["selected_params"] <= observer_result["budget_params"] <=
+          observer_result["eligible_params"] <= observer_result["total_params"])
+  assert observer_result["budget_params"] == int(0.5 * observer_result["eligible_params"])
+
+
+def test_auto_precision_observer_bf16_substring_collision_fails_closed(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization import auto_precision
+
+  torch.manual_seed(99)
+  model = nn.Module()
+  model.x = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+  model.x_extra = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+  model.y = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+
+  def _forward(hidden):
+    return model.y(model.x_extra(model.x(hidden)))
+
+  model.forward = _forward
+  inputs = torch.randn(4, 8, dtype=torch.bfloat16)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  monkeypatch.setattr(auto_precision, "group_scores",
+                      lambda groups, _stats: {group.name: 0.0
+                                              for group in groups})
+  with pytest.raises(RuntimeError, match="observer|collide|Rolling back"):
+    quantize(
+      model,
+      _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs),
+                           high="bf16",
+                           budget=0.4))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+@requires_native_fp4
+def test_auto_precision_observer_calibration_failure_rolls_back_real_native(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+
+  class _RealFeedForward(nn.Module):
+
+    def __init__(self, dim: int = 256) -> None:
+      super().__init__()
+      self.net = nn.ModuleList([
+        nn.GELU(approximate="tanh"),
+        nn.Identity(),
+        nn.Linear(dim * 2, dim),
+      ])
+      self.net[0].proj = nn.Linear(dim, dim * 2)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+      hidden = self.net[0](self.net[0].proj(hidden))
+      return self.net[2](hidden)
+
+  class _RealBlock(nn.Module):
+
+    def __init__(self, dim: int = 256) -> None:
+      super().__init__()
+      self.attn = nn.Module()
+      for name in ("to_q", "to_k", "to_v", "to_out"):
+        setattr(self.attn, name, nn.Linear(dim, dim, bias=(name == "to_q")))
+      self.ff = _RealFeedForward(dim)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+      attn = self.attn.to_q(hidden) + self.attn.to_k(hidden) + self.attn.to_v(hidden)
+      return hidden + self.attn.to_out(attn) + self.ff(hidden)
+
+  class _RealModel(nn.Module):
+
+    def __init__(self, dim: int = 256) -> None:
+      super().__init__()
+      self.blocks = nn.ModuleList([_RealBlock(dim), _RealBlock(dim)])
+      self.proj_out = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+      for block in self.blocks:
+        hidden = block(hidden)
+      return self.proj_out(hidden)
+
+  torch.manual_seed(91)
+  model = _RealModel().cuda().to(torch.bfloat16).eval()
+  inputs = torch.randn(2, 256, dtype=torch.bfloat16, device="cuda")
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  before_state = {name: value.detach().clone() for name, value in model.state_dict().items()}
+
+  def _calibrate_then_raise(module=None, model=None):
+    with torch.no_grad():
+      (module if module is not None else model)(inputs)
+    raise RuntimeError("calibration boom")
+
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          auto_precision={
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                            "policy": "observer",
+                            "calibration_fn": _calibrate_then_raise,
+                          })
+  with pytest.raises(RuntimeError, match="calibration boom"):
+    quantize(model, config)
+  assert isinstance(model.blocks[0].attn.to_q, nn.Linear)
+  assert isinstance(model.proj_out, nn.Linear)
+  assert not hasattr(model, "_is_quantized")
+  assert not hasattr(model, "_auto_precision_result")
+  current_state = model.state_dict()
+  assert set(current_state) == set(before_state)
+  for name, value in before_state.items():
+    assert torch.equal(current_state[name], value)
+  with torch.no_grad():
+    actual = model(inputs)
+  assert torch.equal(actual, expected)
