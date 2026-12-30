@@ -1108,6 +1108,19 @@ def test_auto_precision_score_aggregation_modes_and_missing_steps() -> None:
   weighted = aggregate_group_scores(groups, steps, "weighted")
   assert weighted["x"] == pytest.approx(math.sqrt(126.0 / 300.0))
   assert weighted["y"] == pytest.approx(math.sqrt(9.0 / 200.0))
+  from cache_dit.quantization.auto_precision import group_scores
+  cumulative = {
+    "x": {
+      "sse": 126.0,
+      "sref": 300.0
+    },
+    "y": {
+      "sse": 9.0,
+      "sref": 200.0
+    },
+  }
+  assert aggregate_group_scores(groups, [cumulative],
+                                "weighted") == group_scores(groups, cumulative)
   mean = aggregate_group_scores(groups, steps, "mean")
   assert mean["x"] == pytest.approx((0.1 + 1.0 + 0.5) / 3.0)
   assert mean["y"] == pytest.approx(0.15)
@@ -1189,3 +1202,8 @@ def test_auto_precision_aggregation_and_allocator_config_validation() -> None:
                      "plan_path": "plan.json",
                      "allocator": "density",
                    })
+  from cache_dit.config_specs import _auto_precision
+  parsed = _auto_precision("policy=fixed_role+allocator=density")
+  assert parsed["allocator"] == "density"
+  with pytest.raises(ValueError, match="requires policy='observer'"):
+    QuantizeConfig(backend="cache_dit", quant_type="nvfp4", auto_precision=parsed)

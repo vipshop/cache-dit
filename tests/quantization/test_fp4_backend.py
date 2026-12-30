@@ -3152,13 +3152,14 @@ def test_auto_precision_multi_step_aggregation_and_density_report(
     monkeypatch: pytest.MonkeyPatch) -> None:
   _ap2_install_cpu_native(monkeypatch)
   model, inputs = _ap2_model(seed=106)
+  inputs_b = inputs + 0.5
   calls = []
 
   def calibrate(module=None, model=None):
     target = module if module is not None else model
-    for _ in range(2):
+    for value in (inputs, inputs_b):
       calls.append(1)
-      _ap2_calibrate(target, inputs)
+      _ap2_calibrate(target, value)
 
   config = _ap2_observer_config(calibrate, budget=0.5, aggregation="mean", allocator="density")
   quantize(model, config)
@@ -3170,6 +3171,110 @@ def test_auto_precision_multi_step_aggregation_and_density_report(
   assert result["groups"]
   assert all("benefit" in group for group in result["groups"])
   assert result["selected_params"] <= result["budget_params"]
+  assert not model._forward_hooks and not model._forward_pre_hooks
+
+  weighted_model, _ = _ap2_model(seed=106)
+  quantize(weighted_model, _ap2_observer_config(calibrate, budget=0.5))
+  weighted = weighted_model._auto_precision_result
+  mean_scores = {group["name"]: group["score"] for group in result["groups"]}
+  weighted_scores = {group["name"]: group["score"] for group in weighted["groups"]}
+  assert mean_scores.keys() == weighted_scores.keys()
+  assert any(mean_scores[name] != pytest.approx(weighted_scores[name]) for name in mean_scores)
+  assert not weighted_model._forward_hooks and not weighted_model._forward_pre_hooks
+
+
+def test_auto_precision_rejects_samples_outside_root_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  model, inputs = _ap2_model(seed=107)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+
+  def calibrate(module):
+    _ap2_calibrate(module, inputs)
+    module.blocks[0].attn.to_q(inputs)
+
+  with pytest.raises(RuntimeError, match="fully attributed to root-forward steps"):
+    quantize(model, _ap2_observer_config(calibrate))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_direct_root_forward_call_has_actionable_error(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  model, inputs = _ap2_model(seed=108)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  config = _ap2_observer_config(lambda module: module.forward(inputs))
+  with pytest.raises(RuntimeError, match="not module.forward"):
+    quantize(model, config)
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_swallowed_forward_error_has_dedicated_depth_error(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+
+  class FailingModel(_AP2Model):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.fail = True
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+      output = super().forward(hidden)
+      if self.fail:
+        self.fail = False
+        raise RuntimeError("expected forward failure")
+      return output
+
+  torch.manual_seed(110)
+  model = FailingModel().to(torch.bfloat16).eval()
+  inputs = torch.randn(4, 8, dtype=torch.bfloat16)
+  snapshot = _ap2_capture(model)
+  model.fail = False
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  model.fail = True
+
+  def calibrate(module):
+    try:
+      module(inputs)
+    except RuntimeError as exc:
+      assert "expected forward failure" in str(exc)
+
+  with pytest.raises(RuntimeError, match="unclosed root-forward step"):
+    quantize(model, _ap2_observer_config(calibrate))
+  model.fail = False
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_nested_root_forward_is_one_attributed_step(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+
+  class NestedModel(_AP2Model):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.nested = False
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+      if self.nested:
+        self.nested = False
+        return super().forward(hidden)
+      self.nested = True
+      first = super().forward(hidden)
+      second = self(hidden)
+      return first + second
+
+  torch.manual_seed(109)
+  model = NestedModel().to(torch.bfloat16).eval()
+  inputs = torch.randn(4, 8, dtype=torch.bfloat16)
+  quantize(model, _ap2_observer_config(lambda module: _ap2_calibrate(module, inputs)))
+  assert model._auto_precision_result["calibration_steps"] == 1
+  assert not model._forward_hooks and not model._forward_pre_hooks
 
 
 def test_auto_precision_budget_scope_changes_real_selection_when_high_is_ineligible(

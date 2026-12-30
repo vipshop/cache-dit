@@ -704,9 +704,12 @@ cache_dit.quantize(transformer, config)
   and `to_qkv_mlp_proj`+`to_out`), and single layers are never split across precisions.
 - `policy="observer"` runs the low-precision quantization first with a private
   `QuantizeObserver` session, calls `calibration_fn` (signature `module`/`model` or no
-  args), scores each group by `sqrt(sum(sse) / sum(sref))`, and greedily selects groups
-  in score order (first-fit: a group that does not fit is skipped and later groups are
-  still considered). It requires a calibration forward over the quantized transformer
+  args), scores each group by `sqrt(sum(sse) / sum(sref))`, and with the default
+  `allocator="score"` greedily selects groups in score order (first-fit: a group that
+  does not fit is skipped and later groups are still considered). Call the root module
+  as `module(...)`; direct `module.forward(...)` bypasses root-step hooks. Every observer
+  sample must be attributable to a root-forward step, otherwise calibration fails and
+  rolls back. It requires a calibration forward over the quantized transformer
   and snapshots BF16 references on host memory (roughly the model's BF16 weight size),
   so use it as an offline planning step, not for benchmarks. Selected groups are
   re-quantized from those BF16 references.
@@ -725,8 +728,10 @@ cache_dit.quantize(transformer, config)
   `score_aggregation="mean"`, `"median"`, or `"max"` to aggregate per-root-forward
   group scores over steps with actual samples; `calibration_steps` records the number
   of observed root forwards. `allocator="density"` ranks additive per-layer mean
-  relative-error benefit per parameter, then compares the first-fit set with the best
-  feasible single group using deterministic benefit/cost/name tie-breaking. The default
+  relative-error benefit per parameter (always a per-step mean, independent of
+  `score_aggregation`), then compares the first-fit set with the best feasible single
+  group using deterministic benefit/cost/name tie-breaking. These two options are
+  observer-only Python API fields. The default
   `score_aggregation="weighted"` and `allocator="score"` preserve the legacy plan.
   `distributed.world_size=1` describes the
   current planning process, and `distributed.tp_mode` separately records native TP

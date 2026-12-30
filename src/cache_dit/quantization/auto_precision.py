@@ -11,6 +11,7 @@ import itertools
 import math
 import re
 import statistics
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -833,7 +834,12 @@ def aggregate_group_scores(groups: list[RoleGroup],
 
 def group_benefits(groups: list[RoleGroup],
                    step_stats: list[dict[str, dict[str, float]]]) -> dict[str, float]:
-  """Sum per-layer mean relative errors, an additive benefit for density allocation."""
+  """Sum per-layer mean relative errors, an additive benefit for density allocation.
+
+  :param groups: Atomic role groups used for allocation.
+  :param step_stats: Per-forward raw ``sse/sref`` accumulators.
+  :returns: Additive benefit per role group, independent of score aggregation mode.
+  """
   benefits: dict[str, float] = {}
   for group in groups:
     layer_benefits = []
@@ -1055,21 +1061,28 @@ def _safe_detach_observer(observer: QuantizeObserver | None, *, clear_refs: bool
 def _install_observer_step_hooks(
   module: nn.Module,
   observer: QuantizeObserver,
-) -> tuple[list[dict[str, dict[str, float]]], list[Any]]:
+) -> tuple[list[dict[str, dict[str, float]]], list[Any], Callable[[], int]]:
   """Capture per-root-forward observer deltas without changing the public observer lifecycle.
 
   :param module: Root module whose forward boundaries define calibration steps.
   :param observer: Private auto-precision observer with cumulative statistics.
-  :returns: Per-step raw statistics and removable root hook handles.
+  :returns: Per-step raw statistics, removable root hooks, and a depth consistency probe.
   """
   step_stats: list[dict[str, dict[str, float]]] = []
-  snapshots: list[dict[str, dict[str, float]]] = []
+  depth = 0
+  before: dict[str, dict[str, float]] | None = None
 
   def pre_forward(_module, _args) -> None:
-    snapshots.append(observer.error_stats())
+    nonlocal depth, before
+    if depth == 0:
+      before = observer.error_stats()
+    depth += 1
 
   def post_forward(_module, _args, _output) -> None:
-    before = snapshots.pop()
+    nonlocal depth
+    depth -= 1
+    if depth != 0:
+      return
     after = observer.error_stats()
     delta: dict[str, dict[str, float]] = {}
     for name, entry in after.items():
@@ -1083,11 +1096,41 @@ def _install_observer_step_hooks(
     if delta:
       step_stats.append(delta)
 
-  handles = [
-    module.register_forward_pre_hook(pre_forward),
-    module.register_forward_hook(post_forward),
-  ]
-  return step_stats, handles
+  handles = [module.register_forward_pre_hook(pre_forward)]
+  try:
+    handles.append(module.register_forward_hook(post_forward))
+  except BaseException:
+    handles[0].remove()
+    raise
+  return step_stats, handles, lambda: depth
+
+
+def _validate_observer_step_attribution(
+  step_stats: list[dict[str, dict[str, float]]],
+  stats: dict[str, dict[str, float]],
+) -> None:
+  """Require per-step deltas to account for every cumulative observer sample."""
+  attributed: dict[str, dict[str, float]] = {}
+  for step in step_stats:
+    for name, entry in step.items():
+      row = attributed.setdefault(name, {"sse": 0.0, "sref": 0.0})
+      row["sse"] += entry["sse"]
+      row["sref"] += entry["sref"]
+  mismatch = set(attributed) != set(stats)
+  if not mismatch:
+    for name, entry in stats.items():
+      for key in ("sse", "sref"):
+        if not math.isclose(attributed[name][key], entry[key], rel_tol=1e-9, abs_tol=1e-12):
+          mismatch = True
+          break
+      if mismatch:
+        break
+  if mismatch:
+    raise RuntimeError(
+      "auto_precision observer samples were not fully attributed to root-forward steps. "
+      "calibration_fn must call the root module through module(...); direct module.forward(...) "
+      "calls bypass root hooks. Nested or interrupted forwards must be paired and not silently "
+      "swallowed.")
 
 
 def _reject_legacy_shard_before_bf16(module: nn.Module, metas: dict[str, LayerMeta],
@@ -1510,14 +1553,14 @@ def _observer_attach_targets(
   return quantized, targets, shards
 
 
-def _stage_low_pass(module: nn.Module, config: QuantizeConfig, policy: str,
-                    observer: QuantizeObserver | None, supported_low: list[str],
-                    transaction: AutoPrecisionTransaction,
-                    step_hooks: list[Any]) -> tuple[list[str], dict[str, str], list[Any]]:
-  """S1: low-precision pass plus private observer attachment."""
+def _stage_low_pass(
+    module: nn.Module, config: QuantizeConfig, policy: str, observer: QuantizeObserver | None,
+    supported_low: list[str], transaction: AutoPrecisionTransaction, step_hooks: list[Any]
+) -> tuple[list[str], dict[str, str], list[dict[str, dict[str, float]]], Callable[[], int]]:
+  """S1: low-precision pass plus private observer attachment and step hooks."""
 
   if observer is None:
-    return [], {}, []
+    return [], {}, [], lambda: 0
   refs = transaction.refs
   if not refs:
     raise RuntimeError("auto_precision found no BF16 linear references for calibration.")
@@ -1534,26 +1577,32 @@ def _stage_low_pass(module: nn.Module, config: QuantizeConfig, policy: str,
                   quantized_linears=quantized_map,
                   hook_targets=hook_targets,
                   shard_specs=shard_specs)
-  step_stats, handles = _install_observer_step_hooks(module, observer)
+  step_stats, handles, step_depth = _install_observer_step_hooks(module, observer)
   step_hooks.extend(handles)
-  return low_q, low_skip, step_stats
+  return low_q, low_skip, step_stats, step_depth
 
 
 def _stage_calibrate(module: nn.Module, auto: dict[str, Any], policy: str,
-                     observer: QuantizeObserver, step_stats: list[dict[str, dict[str,
-                                                                                 float]]]) -> None:
+                     observer: QuantizeObserver, step_stats: list[dict[str, dict[str, float]]],
+                     step_depth: Callable[[], int]) -> None:
   """S2: symmetric user calibration and local sample checks."""
 
   calibration_fn = auto.get("calibration_fn")
   calibration_plan = _preflight_calibration_callback(calibration_fn, policy)
   _invoke_calibration_callback(calibration_fn, module, calibration_plan, policy=policy)
+  if step_depth() != 0:
+    raise RuntimeError(
+      "auto_precision calibration ended with an unclosed root-forward step. A forward "
+      "exception was raised and swallowed before the root post-forward hook ran.")
   if not observer.has_samples():
     raise RuntimeError(
       "auto_precision calibration_fn did not run any observed quantized layer; no observer "
       "samples were collected.")
   if not step_stats:
     raise RuntimeError(
-      "auto_precision calibration collected layer samples but no root-forward step statistics.")
+      "auto_precision calibration collected layer samples but no root-forward step statistics; "
+      "calibration_fn must call the root module through module(...), not module.forward(...).")
+  _validate_observer_step_attribution(step_stats, observer.error_stats())
 
 
 def _reduce_step_stats(
@@ -1781,11 +1830,12 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
                                    max_steps=0,
                                    keep_refs_on_gpu=False))
       try:
-        low_q, low_skip, step_stats = run_symmetric(
+        low_q, low_skip, step_stats, step_depth = run_symmetric(
           ctx, "S1", lambda: _stage_low_pass(module, config, policy, observer, supported_low,
                                              transaction, step_hooks))
-        run_symmetric(ctx, "S2",
-                      lambda: _stage_calibrate(module, auto, policy, observer, step_stats))
+        run_symmetric(
+          ctx, "S2",
+          lambda: _stage_calibrate(module, auto, policy, observer, step_stats, step_depth))
       finally:
         for handle in step_hooks:
           handle.remove()
