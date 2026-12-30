@@ -1,6 +1,6 @@
 # SM120 TP-Overlap 内核设计说明
 
-本目录实现 SM120 单机 TP2/TP4 的**行分段 GEMM + PCIe AllReduce / TP2 2D SP ReduceScatter & AllGather 通算重叠算子**，统一覆盖 **Native FP8**、**SVDQ W8A8（AR）** 与原生 **BF16** 并行层。仅在构建目标包含 `120a` 时由 `setup.py` 编入单一扩展 `cache_dit._C_ops`（经 `gc_tp.h` 注册进 `../ops.cpp`）。
+本目录实现 SM120 单机 TP2/TP4/TP8 的**行分段 GEMM + PCIe AllReduce / TP2 2D SP ReduceScatter & AllGather 通算重叠算子**，覆盖 **Native FP8**、**Native NVFP4（TP2/TP8 AR）**、**SVDQ W8A8（TP2/TP4 AR）** 与原生 **BF16** 并行层。TP8 使用 4+4 双岛分层 Copy Engine AllReduce（仅 AR），TP2/TP4 支持 AR 及 TP2 的 2D SP RS/AG。仅在构建目标包含 `120a` 时由 `setup.py` 编入单一扩展 `cache_dit._C_ops`（经 `gc_tp.h` 注册进 `../ops.cpp`）。
 
 ---
 
@@ -34,8 +34,8 @@
 1. **Green Context 隔离换确定性**：让 GEMM 与 AllReduce 独占各自的物理 SM 和独立硬件工作队列（`GREEN_CTX_BALANCED`），以资源隔离换取低干扰、可预期的计算与通信性能。
 2. **少量专用 SM + 按负载权衡通信开销**：
    - **少量 SM 保通信**：按 8 SM 对齐保住计算区，余数给通信（PRO 6000 `184+4`、PRO 5000 `104+6`）——4 SM 归约即达 `418 GB/s`，远超 PCIe 5.0 传输速率，多切反而触发 GEMM wave 掉速（`176+12` 慢 `22.6%`）。
-   - **特化实现走 Copy Engine**：TP2/TP4 特化路径采用零 SM 占用的 Copy Engine + 硬件 `cuStreamBatchMemOp_v2`（TP4 辅以 1-CTA 设备屏障），消灭 SM-Push 自旋并打到 `~53.5 GB/s`（折合 97.6% PCIe 5.0 线速）。
-   - **FlashInfer 仅复用两模板**：只在 Unit E4M3、TP8 或无 MemOp 时回退，绕过顶层分发，仅直调 `ipc_tp2_remote_push_kernel`（TP2）与 `ipc_rsag_push_param_kernel`（TP4/8）两个 SM-Push 模板。
+   - **特化实现走 Copy Engine**：TP2/TP4/TP8 特化路径采用零 SM 占用的 Copy Engine + 硬件 `cuStreamBatchMemOp_v2`（TP4 辅以 1-CTA 设备屏障），消灭 SM-Push 自旋并打到 `~53.5 GB/s`（折合 97.6% PCIe 5.0 线速）。
+   - **FlashInfer 仅复用两模板**：只在 TP2/TP4 的 Unit E4M3 或 TP4 极小静态槽位触发，绕过顶层分发，仅直调 `ipc_tp2_remote_push_kernel`（TP2）与 `ipc_rsag_push_param_kernel`（TP4）两个 SM-Push 模板；TP8 不使用 FlashInfer 回退（TP8 仅支持 CE AllReduce，无 Stream MemOp 时在组协商阶段直接报错）。
 3. **CUTLASS 模板解耦“硬件 × 负载 × PCIe 拓扑”调优**：C++ 侧通过 5 档 CUTLASS SM120 SOL 模板与 active SM wave 代价模型（`ceil(tiles / active_sms) × wave_cost`）自动选型，Python 侧按无量纲通算比 $R = T_{\text{gemm}} / T_{\text{comm}}$ 动态分块，将硬件规模、算子形状和 PCIe 拓扑彻底解耦，一套代码泛化 PRO 5000 / PRO 6000。
 4. **协议解耦 + 零 `DTensor` 收口**：Torch/pybind 编排与纯 CUDA 通信协议拆分（2,400 行 FlashInfer 头文件锁死在单一回退 TU），计算 kernel 直接复用既有 `../fp8/`、`../svdq/` 与 `cuBLASLt`；框架层经纯本地 `TensorParallelLinear` 协议统一接入，仅暴露布尔开关 `tp_overlap`（叠加 `tp_sequence_parallel` 开启 B2 RS/AG）。
 
@@ -53,12 +53,12 @@
 | `green_ctx.h` | X-macro 动态解析 CUDA Driver API；RAII 管理 `GreenContextPair` 及均衡工作队列回检 |
 | `comm_common.h` | 共享 IPC Slab 字节布局、`IpcGroup`、`CeCommStreams`、`Tp4SpanDesc`、状态检查宏与后端声明 |
 | `comm_tp2_ce.cu` | **TP2 AR / RS / 2D SP AG 特化实现**：Copy Engine + `cuStreamBatchMemOp_v2` 3 槽无自旋环协议（AR、无 `dma_done` 交错环 RS，以及 0-SM 推送 + 188-SM 单槽/满区直读 GEMM 的 AG）+ 共享 `bf16_add_inplace_kernel`（无 FlashInfer 依赖） |
-| `comm_tp4_ce.cu` | **TP4 特化实现**：Dual-Half Bijection Copy Engine 协议 + `tp4_barrier4_kernel`（复用 `launch_bf16_add_inplace`，无 FlashInfer 依赖） |
+| `comm_tp4_ce.cu` | **TP4 / TP8 特化实现**：TP4 Dual-Half Bijection Copy Engine 协议 + `tp4_barrier4_kernel`；TP8 4+4 分层 CE 协议（`ce_tp8_begin/chunk/finish`）与有序 4 路 `bf16_sum4_ordered_kernel`（无 FlashInfer 依赖） |
 | `comm_flashinfer.cu` | **回退与 E4M3**：唯一 `#include <flashinfer/comm/pcie_ipc_all_reduce.cuh>` 的 TU，封装 `reduce_e4m3_chunk` 与 `reduce_bf16_chunk` |
-| `gemm_bf16_lt.{h,cpp}` | `Bf16LtGemm`：按 `(device, m, n, k)` 预基准选优并缓存 `splitK=1, workspace=0` cuBLASLt 执行器 |
+| `gemm_bf16_lt.{h,cpp}` | `Bf16LtGemm`：按 `(device, m, n, k, tune)` 缓存 `splitK=1, workspace=0` cuBLASLt 执行器；默认预基准选优，TP8 传 `tune=false` 直取启发式首选 algo（避免前向内懒构造 Plan 时做 `cudaEventSynchronize` 计时） |
 | `gemm_unit_e4m3.cu` | Unit-scale SM120 CUTLASS E4M3 行分段 GEMM（配对 FlashInfer） |
 
-> 既有内核仅做最小接线：`../fp8/gemm/gemm.cuh` 与 `per_*.cu` 增加 `max_sm_count` 透传和 bias-free SOL 波次分发；`../fp8/quantize.cu` 补单行非 16B 对齐安全克隆；`../svdq/cute/fp8/gemm/gemm_w8a8.{h,cu}` 新增 128 行分段直调入口 `launch_gemm_w8a8_rows`。
+> 既有内核仅做最小接线：`../fp8/gemm/gemm.cuh` 与 `per_*.cu` 增加 `max_sm_count` 透传和 bias-free SOL 波次分发；`../fp8/quantize.cu` 补单行非 16B 对齐安全克隆；`../svdq/cute/fp8/gemm/gemm_w8a8.{h,cu}` 新增 128 行分段直调入口 `launch_gemm_w8a8_rows`；`../fp4/gemm.{cuh,cu}` 新增指定 `stream` 与 `max_sm_count` 的行分段直调入口 `launch_fp4_gemm_rows`（NVFP4 overlap 复用）。
 
 ---
 
@@ -68,7 +68,8 @@
 | :--- | :--- | :--- |
 | **TP2 CE + MemOp** | TP2 BF16 / Scaled FP8 / SVDQ | 3 流 4 事件：Copy Engine 搬运 + 硬件 MemOp 维护 3 槽环形标志（零自旋，~53.5 GB/s），末块回计算流全宽收尾 |
 | **TP4 Dual-Half CE** | TP4 BF16 / Scaled FP8 / SVDQ | 每片拆双半区在 4 槽间无冲突对传，靠 1-CTA 设备屏障同步，按固定 rank 顺序归约 |
-| **FlashInfer SM-Push** | Unit E4M3、TP8 或无 MemOp | 4 CTA 由 SM 直接写对端并以全 0 哨兵轮询，模板特化零改动支持 E4M3 与位精确 BF16 |
+| **TP8 4+4 分层 CE** | TP8 BF16 / Scaled FP8 / NVFP4（AR） | 7 流分工（1 条纯 GEMM 流 `compute_stream` + 6 条通信/拷贝流）：非 owner 经 `ce_stream` 推送岛内部分和到 owner 的 `intra_inbox`，owner 在 Comm GC `comm_stream` 做有序 `sum4`；owner 随后经独立 `ce2_stream` 与 cross-buddy（`r ^ 4`）对称互推 `sum` 结果，Comm GC `barrier_stream`（与 `sum4` 解耦）等本地 `cross_sent_events` 与对端 `cross_recv` 后做 `cross_add`；再由 `ag_push_stream` 在岛内广播、`ag_copy_stream` 本地 D2D 落盘；全部锁/标志经 `cuStreamBatchMemOp_v2` 无自旋握手并自归零，owner 的 `reduce_stream` 不等 cross 阶段 |
+| **FlashInfer SM-Push** | Unit E4M3（仅 TP2/TP4）或 TP4 极小槽 | 4 CTA 由 SM 直接写对端并以全 0 哨兵轮询，模板特化零改动支持 E4M3 与位精确 BF16；TP8 不走 FlashInfer 回退，仅使用 4+4 分层 CE（无 Stream MemOp 时直接报错） |
 
 ### 1. TP2 三引擎执行流水线
 
@@ -110,7 +111,9 @@ FlashInfer 不使用独立信号量，而是以全 `0` 作为空槽哨兵原地�
 
 #### 1.3 回退触发边界与共享 IPC 头隔离
 
-FlashInfer 仅在三类场景触发回退：调用无缩放的 Unit-scale E4M3（`mode=None`，输出为 FP8 E4M3 而 Copy Engine 归约 kernel 仅支持 BF16）、TP8（Copy Engine 仅覆盖 TP2/TP4，含 TP4 单槽 `< 256 B` 极小张量），或 TP2 运行时未能从 `libcuda.so.1` 加载 `cuStreamBatchMemOp_v2`/`cuMemcpyDtoDAsync_v2` 驱动符号时。动态 TP2/TP4 会话默认仅启用单 arena CE slab（`include_flashinfer=False`，TP2 下 12 MiB capacity 对应 48 MiB 单 arena）；仅在启用 FlashInfer 回退时按双 arena 分配（`[0..263]` 归 FlashInfer、`[272..511]` 归 Copy Engine，后接两个独立 `2 * world_size * capacity` 字节数据区），隔离 CE 非零 payload 与 FlashInfer 全零哨兵。
+FlashInfer 仅在 TP2/TP4 以下场景触发回退：调用无缩放的 Unit-scale E4M3（`mode=None`，输出为 FP8 E4M3 而 Copy Engine 归约 kernel 仅支持 BF16）、TP4 单槽 `< 256 B` 极小张量（静态路径）；TP8 仅支持 CE AllReduce 模式，无 MemOp 时在组协商阶段直接报错而不启用也不回退 FlashInfer。动态 TP2/TP4/TP8 会话均只启用单 arena CE slab（`include_flashinfer=False`，TP2 capacity 12 MiB → 48 MiB 单 arena；TP4/TP8 capacity 8 MiB，TP8 对应 128 MiB CE arena，均分为 27 个 `~4.97 MB` staging 槽：12 intra inbox + 3 cross inbox + 12 AG inbox）。静态 `gc_tp_plans` 在 TP8 同样固定使用单 arena CE slab（capacity 取 TP8 `max_cap = 8 MiB` 以保证 27 槽环容量按满配计算，`include_flashinfer=False`）；仅在 TP2/TP4 启用 FlashInfer 回退时按双 arena 分配（`[0..263]` 归 FlashInfer、`[272..511]` 归 Copy Engine，后接独立数据区），CE 协议始终用 `ce_data_base` 计算数据基址，两种分配下地址均一致。
+
+TP8 的 `Tp8CeHeader`（216 B，位于 `[272..488)`）包含六组 `uint32` 标志：`intra_busy[4][3]`（发送者本地锁）、`intra_recv[3][4]`（owner 本地到达标志）、`cross_busy[3]` / `cross_recv[3]`（跨岛锁/到达标志）、`ag_busy[4][3]`（owner 本地发送锁）与 `ag_recv[3][4]`（接收者本地到达标志）。所有锁和标志在每次调用内成对 `0 → 1 → 0` 复位（同一 batch 内本地标志清零项排在远端 busy 释放项之前），并配合入口 `entry_event` 扇出与出口 7 个 done event 汇合到 `caller_stream`，保证 CUDA Graph capture/replay 安全。`sum4` 严格按岛内 local index `0..3` 升序左折叠（所有源先读入寄存器再写回 `out`），跨岛相加满足交换律，因此 8 卡结果与固定树 `(((r0+r1)+r2)+r3) + (((r4+r5)+r6)+r7)` 逐位一致。TP8 非末段行块统一 128 对齐（NVFP4 据此直接切 `qx`/`sx`/`gx`，每 128 行 `sx` 占 `8*K` 连续字节），段长由 Python 单侧按实际 `slot_bytes` 计算，C++ 只做 `TORCH_CHECK` 校验不静默重切。
 
 ### 2. Green Context 与多流同步
 
@@ -124,7 +127,7 @@ TP2 的锁槽、等数据与写标志全部由 GPU 前端命令处理器经 `cuS
 
 #### 2.3 排空在途任务后的逆序资源释放
 
-为避免 Green Context 上仍有在途异步任务时销毁流或上下文触发驱动报错，`~PcieWorkspace()` 先经 `GreenContextPair::destroy()` 用 `cuGreenCtxRecordEvent` 排空两个上下文，再严格按“流（`barrier` → `compute` → `comm`）→ Green Context → 事件与 `ce_stream`”的逆序释放资源。
+为避免 Green Context 上仍有在途异步任务时销毁流或上下文触发驱动报错，`~PcieWorkspace()` 先经 `GreenContextPair::destroy()` 用 `cuGreenCtxRecordEvent` 排空两个 Green Context 并销毁其内部流与上下文，再销毁 TP8/TP4 事件池与各同步事件，最后销毁普通流 `ce_stream`/`ag_push_stream`/`ce2_stream`/`ag_copy_stream` 及非 GC 回退的 `comm_stream`/`barrier_stream`。
 
 ---
 
@@ -162,7 +165,30 @@ TP2 的锁槽、等数据与写标志全部由 GPU 前端命令处理器经 `cuS
 | `local` | `true` | `2.41 s` | `1.137×` (`-12.0%`) | 逐位一致 |
 | `auto` → Ray | `true` | `2.40 s` | `1.142×` (`-12.4%`) | 逐位一致 |
 
-### 3. 复现与回归
+### 3. TP8 分层 CE AllReduce 实测（FLUX.1-dev）
+
+硬件为 8× RTX PRO 5000 72GB SM120（Green Context `104+6` SM，NUMA0=GPU0–3、NUMA1=GPU4–7），模型 FLUX.1-dev，采样尺寸 `1024×1024`、28 步、`seed=42`、prompt `"A cat holding a sign that says hello world"`。下文配对开关测试与公共 CLI 测试分别采用各自计时/预热口径。
+需要区分两种“纯 TP8”基线：
+- **默认 `tp=8,tp_overlap=false`（DTensor TP，`B_legacy`）**：CLI `cache_dit.generate` 实测 BF16 `6.45 s`、FP8 `float8_per_row` `5.97 s`；NVFP4 在 DTensor 权重下被原生量化拒绝（`quantize_fp4` 不支持 DTensor 权重）。
+- **Native 纯 TP8（`B_native`）**：`tp_overlap=False` 的零 DTensor `RowParallelLinear`（本地 GEMM + NCCL `all_reduce`）。动态 session 的 `run_nvfp4` 与 native TP 层绑定，对照组取同一已加载模型在同一进程内配对开关的 OFF 值。
+
+下表为同一模型进程内严格配对 5 轮 `OFF → enable_tp_overlap → ON → release_tp_overlap` 结果（正式计时前先跑一次 8 步预热并 `dist.barrier`；每轮先测 1 次 OFF 再测 1 次 ON，每次均为完整 28 步、`torch.cuda.synchronize` 计时；PSNR 与 SSIM 均取末轮 OFF/ON PNG 对比），三种精度均 5/5 轮 `ON < OFF`：
+
+| 精度 | `B_native` OFF 均值 (5 轮) | `tp_overlap=True` ON 均值 (5 轮) | ON 中位数 | 配对均值加速比 | 胜场 | 末轮 ON vs OFF PNG PSNR | 末轮 ON vs OFF SSIM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 | `6.703 s` | `6.196 s` | `6.189 s` | `1.082×`（-7.6%） | `5/5` | `36.68 dB` | `0.988` |
+| Native FP8 (`float8_per_row`) | `6.091 s` | `5.692 s` | `5.688 s` | `1.070×`（-6.6%） | `5/5` | `35.81 dB` | `0.989` |
+| Native NVFP4 (`nvfp4`) | `5.996 s` | `5.652 s` | `5.652 s` | `1.061×`（-5.7%） | `5/5` | `26.47 dB` | `0.963` |
+
+其中 SSIM 为 `skimage.metrics.structural_similarity`（`data_range=255, channel_axis=2, gaussian_weights=True, sigma=1.5, use_sample_covariance=False`）在 RGB PNG 上的结果。
+
+公共 CLI `tp=8,tp_overlap=true`（`--warmup 1 --repeat 3`）端到端全部开启 114 个 Rowwise AR 层重叠（`Enabled tp_overlap on TP8 group (114 layer(s), 3 dynamic plan(s))`），Inference Time 为 BF16 `6.17 s`、FP8 `5.69 s`、NVFP4 `5.65 s`——均优于默认 DTensor `tp=8,tp_overlap=false`（`6.45 s` / `5.97 s`；NVFP4 无 DTensor 基线可比），也优于对应 `B_native`（BF16 约 `6.72 s`、FP8 约 `6.09 s`、NVFP4 `5.996 s`）。出图与基线 PSNR：BF16 ON 对 `B_legacy` 为 `33.99 dB`、对 `B_native` 为 `36.68 dB`（作为参照，两种纯 TP8 基线 `B_legacy` 与 `B_native` 彼此也差 `37.67 dB`，源于 28 步扩散放大的 BF16 归约顺序差异），FP8 为 `35.81 dB`，NVFP4 对 `B_native` 为 `26.47 dB`；抽样人工看图均无伪影、文字清晰。
+
+协议级精度：BF16 `reduce_` 与固定树 `(((x0+x1)+x2)+x3)+(((x4+x5)+x6)+x7)` 满足 `torch.equal`；NVFP4 自定义算子与按同一 Python 行分段计划逐段调用 `fp4_gemm` 再做同一固定树求和的参考**逐位相等**（验证分段协议与归约顺序），与整 M 一次 `fp4_gemm` 再做同一固定树参考的 `rel_l2 < 1e-3`（独立验证行分段数值精度）。单层 `RowwiseParallel`（GEMM + AR）50 次调用 CUDA event 中位数 12 组形状全部加速：BF16 `1.032×–1.066×`、FP8 `1.027×–1.054×`、NVFP4 `1.019×–1.045×`。
+
+TP8 BF16 的 `init_bf16_lt_cache` 固定走 `tune=false`（启发式首选 algo）：前向过程中按 `(m, batch_size)` 懒构造 C++ `Plan` 时若运行 cuBLASLt 计时 benchmark 的 `cudaEventSynchronize`，在前序 CE/MemOp 通信在途与对端 CPU 队列反压下会与慢 rank 形成跨 rank 死锁；改用无计时同步的启发式首选后，5 轮完整开关循环与多轮偏斜压测均稳定通过且层性能保持上表加速。
+
+### 4. 复现与回归
 
 切换 `tp_overlap=false/true`（`height/width` 设为 `2048/4096`；BF16 省略 `--quantize-config`；SVDQ 改传 `svdq_fp8_r128_dq`；Ray 路径加 `--launcher auto`）：
 
@@ -179,4 +205,20 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python3 -m cache_dit.generate \
   --prompt "$PROMPT" --warmup 2 --repeat 8
 ```
 
-日常回归跑 `tests/kernels/test_tp_overlap.py`、SVDQ 对齐测试与 `tests/ray/test_ray_wrapper.py`。
+TP8 复现（公共 CLI 的 `tp=8,tp_overlap=false` 对应 DTensor `B_legacy`；native 纯 TP8 `B_native` 与逐轮配对开关测试需在 Python 脚本内用 `with force_native_tp_runtime(): enable_cache(..., ParallelismConfig(tp_size=8, tp_overlap=False), quantize_config=...)` 加载，再循环 `enable_tp_overlap([pipe.transformer])` / `release_tp_overlap(pipe.transformer)`，正式计时前先跑一次 8 步预热）：
+
+```bash
+# BF16 overlap ON（省略 --quantize-config；对照组改为 tp=8,tp_overlap=false）
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python3 -m torch.distributed.run \
+  --nproc_per_node=8 --master_port=32111 -m cache_dit.generate flux \
+  --model-path /PATH/TO/FLUX.1-dev \
+  --parallel-config 'tp=8,tp_overlap=true' \
+  --sampling-config 'seed=42,num_inference_steps=28' \
+  --warmup 1 --repeat 3
+
+# Native FP8 / NVFP4 overlap ON：分别加
+#   --quantize-config 'float8_per_row,backend=cache_dit'
+#   --quantize-config 'nvfp4,cache_dit'
+```
+
+日常回归跑 `tests/kernels/test_tp_overlap.py`、`tests/kernels/test_tp8_overlap.py`、SVDQ 对齐测试与 `tests/ray/test_ray_wrapper.py`。

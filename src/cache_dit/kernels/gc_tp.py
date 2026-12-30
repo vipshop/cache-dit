@@ -1,4 +1,4 @@
-"""SM120 gc_tp: row-segmented FP8, SVDQ W8A8, and BF16 GEMM + PCIe AR/RS/AG overlap on a TP group."""
+"""SM120 gc_tp: row-segmented FP8, NVFP4, SVDQ W8A8, and BF16 GEMM + PCIe AR/RS/AG overlap."""
 
 import math
 import os
@@ -28,6 +28,7 @@ __all__ = [
   "gc_tp_fp8_gemm_allreduce",
   "gc_tp_fp8_scaled_gemm_allreduce",
   "gc_tp_fp8_scaled_gemm_reducescatter",
+  "gc_tp_nvfp4_gemm_allreduce",
   "gc_tp_svdq_w8a8_allgather_gemm",
   "gc_tp_svdq_w8a8_gemm_allreduce",
   "gc_tp_svdq_w8a8_gemm_reducescatter",
@@ -42,6 +43,9 @@ _DEFAULT_FIRST_CHUNK_ROWS = 32
 _BF16_ELEMENT_BYTES = 2
 _CHUNK_RATIO_MIN_BYTES = 4 << 20
 _TP2_CE_SLOTS = 3
+_TP8_STAGING_SLOTS = 27
+_TP8_ROW_ALIGN = 128
+_TP8_CE_MODES = frozenset({"bf16", "per_row", "per_tensor", "per_block", "nvfp4"})
 # SM120 dense Tensor Core throughput (FLOP/cycle/SM) and PCIe 5.0 x16 sustained P2P payload ceiling.
 _SM120_FLOPS_PER_SM_CYCLE_BF16 = 1024.0
 _SM120_FLOPS_PER_SM_CYCLE_FP8 = 2048.0
@@ -49,7 +53,7 @@ _SM120_GEMM_EFFICIENCY = 0.90
 _PCIE5_X16_PAYLOAD_GB_S = 53.0
 _DYNAMIC_PLAN_CACHE_SIZE = 64
 _SUPPORTED_TP_SIZES = (2, 4, 8)
-_DYNAMIC_TP_SIZES = (2, 4)
+_DYNAMIC_TP_SIZES = (2, 4, 8)
 _COLLECTIVE_TO_ID: dict[str, int] = {
   "all_reduce": 0,
   "reduce_scatter": 1,
@@ -69,7 +73,7 @@ def _max_workspace_capacity_bytes(tp_size: int, native_plan: object | None = Non
     return int(getter(tp_size))
   # Fallback mirroring csrc/kernels/gc_tp/comm_common.h:max_workspace_capacity_bytes when _C_ops
   # is absent (e.g. CPU unit tests).
-  return {2: 12 << 20, 4: 8 << 20}.get(tp_size, 4 << 20)
+  return {2: 12 << 20, 4: 8 << 20, 8: 8 << 20}.get(tp_size, 4 << 20)
 
 
 def _ipc_marker(rank: int) -> int:
@@ -94,6 +98,7 @@ _MODE_SPECS: dict[str | None, _ModeSpec] = {
   "per_block": _ModeSpec(_MODE_TO_ID["per_block"], 128, 128, 2, 32, 4),
   "bf16": _ModeSpec(3, 8, 1, 2, 8, 6),
   "svdq_w8a8": _ModeSpec(4, 128, 128, 2, 128, 8),
+  "nvfp4": _ModeSpec(5, 128, 256, 2, 128, 12),
 }
 
 
@@ -128,6 +133,52 @@ def _chunked_row_counts(
   leftover = m - sum(counts)
   if leftover:
     counts[-1] += leftover
+  return tuple(counts)
+
+
+def _tp8_slot_bytes(capacity_bytes: int, native_plan: object | None = None) -> int:
+  getter = getattr(native_plan, "tp8_slot_bytes", None)
+  if callable(getter):
+    return int(getter(capacity_bytes))
+  # Fallback mirroring csrc/kernels/gc_tp/comm_common.h:tp8_ce_slot_cap when _C_ops is absent.
+  return ((2 * 8 * capacity_bytes) // _TP8_STAGING_SLOTS) & ~15
+
+
+def _tp8_row_counts(
+  m: int,
+  n_pad: int,
+  capacity_bytes: int,
+  native_plan: object | None = None,
+) -> tuple[int, ...]:
+  """Split ``m`` rows into TP8 AllReduce segments that fit 27-ring staging slots.
+
+  Non-last segments are 128-aligned. At most ``min(12, blocks)`` base segments are
+  targeted so common shapes use each of the 3 ring slots at most once per island
+  sequence, while wide ``n_pad`` or very large ``m`` may produce more segments and
+  wrap the 3-slot ring. ``m < 128`` returns a single ``(m,)`` segment.
+
+  :param m: Total number of rows to split.
+  :param n_pad: Padded output columns used to compute per-row bytes.
+  :param capacity_bytes: CE arena byte capacity backing the staging ring.
+  :param native_plan: Optional native plan class exposing ``tp8_slot_bytes``.
+  :returns: Tuple of row segment sizes summing to ``m``.
+  """
+  align = _TP8_ROW_ALIGN
+  slot_bytes = _tp8_slot_bytes(capacity_bytes, native_plan)
+  max_rows = (slot_bytes // (n_pad * _BF16_ELEMENT_BYTES)) // align * align
+  blocks = m // align
+  rem = m - blocks * align
+  if blocks == 0:
+    return (m, )
+  max_blocks = max(1, max_rows // align)
+  segs = max(math.ceil(blocks / max_blocks), min(12, blocks))
+  base, extra = divmod(blocks, segs)
+  counts = [(base + (1 if i < extra else 0)) * align for i in range(segs)]
+  if rem:
+    if counts[-1] + rem <= max_rows:
+      counts[-1] += rem
+    else:
+      counts.append(rem)
   return tuple(counts)
 
 
@@ -257,18 +308,21 @@ def _select_row_counts(
   device: torch.device | None = None,
   collective: str = "all_reduce",
   capacity_bytes: int | None = None,
+  native_plan: object | None = None,
 ) -> tuple[int, ...]:
   if explicit_counts is not None:
     return explicit_counts
   if m <= 0:
     return ()
+  cap = _max_workspace_capacity_bytes(tp_size) if capacity_bytes is None else capacity_bytes
+  if tp_size == 8 and collective == "all_reduce":
+    return _tp8_row_counts(m, n_pad, cap, native_plan)
   spec = _MODE_SPECS[mode]
   # Unit-scale E4M3 (row_align == 0) uses a fixed 32-row warmup prefix.
   if spec.row_align == 0:
     return ((_DEFAULT_FIRST_CHUNK_ROWS,
              m - _DEFAULT_FIRST_CHUNK_ROWS) if m > _DEFAULT_FIRST_CHUNK_ROWS else (m, ))
 
-  cap = _max_workspace_capacity_bytes(tp_size) if capacity_bytes is None else capacity_bytes
   ratio = (_compute_to_comm_ratio(mode, k_pad, tp_size, device, collective=collective)
            if m * n_pad * _BF16_ELEMENT_BYTES > _CHUNK_RATIO_MIN_BYTES
            and mode in ("per_row", "per_tensor", "per_block", "bf16", "svdq_w8a8") else None)
@@ -416,6 +470,7 @@ class _DynamicScaledPlan:
         device=self._device,
         collective="all_reduce",
         capacity_bytes=self._capacity_bytes,
+        native_plan=self._native_plan,
       )
       peer_rows: tuple[int, ...] = ()
     elif self._collective == "reduce_scatter":
@@ -494,6 +549,11 @@ class _DynamicScaledPlan:
 
   def run_bf16(self, x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> None:
     self._plan_for(x.size(0)).run_bf16(x, weight, out)
+
+  def run_nvfp4(self, qx: torch.Tensor, weight: torch.Tensor, sx: torch.Tensor,
+                wscales: torch.Tensor, gx: torch.Tensor, wglobal_scales: torch.Tensor,
+                out: torch.Tensor) -> None:
+    self._plan_for(qx.size(0)).run_nvfp4(qx, weight, sx, wscales, gx, wglobal_scales, out)
 
   def run_svdq_w8a8(self, act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
                     wscales: torch.Tensor, lora_act: torch.Tensor | None,
@@ -804,6 +864,9 @@ def _negotiate_group(
                  "older _C_ops without the renamed gc_tp_* symbols is loaded")
   elif os.getenv("NCCL_P2P_DISABLE") == "1" or p2p_level == "LOC":
     env_error = "NCCL_P2P_DISABLE=1 and NCCL_P2P_LEVEL=LOC are incompatible with tp_overlap"
+  elif size == 8 and callable(getattr(ops.gc_tp_fp8_plan, "memop_available",
+                                      None)) and not bool(ops.gc_tp_fp8_plan.memop_available()):
+    env_error = "TP8 tp_overlap requires cuStreamBatchMemOp_v2 and cuMemcpyDtoDAsync_v2 support"
 
   if env_error is not None:
     device_uuid: str | None = None
@@ -880,6 +943,10 @@ def _validate_gc_tp_spec(
     return f"Unsupported gc_tp collective {collective!r}"
   if n_pad <= 0 or k_pad <= 0 or n_pad % spec.n_align or k_pad % spec.k_align:
     return f"Invalid physical N or K (Npad={n_pad}, Kpad={k_pad}) for mode {mode!r}"
+  if mode == "nvfp4" and tp_size not in (2, 8):
+    return f"Unsupported gc_tp mode {mode!r} for TP{tp_size} overlap (supports TP2/TP8 AllReduce)"
+  if tp_size == 8 and collective == "all_reduce" and mode not in _TP8_CE_MODES:
+    return f"Unsupported gc_tp mode {mode!r} for TP8 AllReduce overlap"
   if collective in ("reduce_scatter", "all_gather"):
     return _validate_sp_collective(collective, mode, k_pad, tp_size)
   return None
@@ -905,15 +972,18 @@ def open_gc_tp_session(
   group: dist.ProcessGroup,
   layer_specs: Sequence[tuple[int, int, str] | tuple[int, int, str, str]],
 ) -> GcTpSession:
-  """Open a group-scoped dynamic gc_tp session for TP AR/RS/AG FP8, SVDQ W8A8, and BF16 layers.
+  """Open a group-scoped dynamic gc_tp session for TP AR/RS/AG FP8, NVFP4, SVDQ W8A8, and BF16
+  layers.
 
-  :param group: TP2 or TP4 process group.
+  TP8 dynamic sessions support AllReduce overlap for ``bf16``, scaled FP8 modes, and ``nvfp4``.
+
+  :param group: TP2, TP4, or TP8 process group.
   :param layer_specs: Per-layer ``(Npad, Kpad, mode[, collective])`` tuples in module order.
   :returns: Active :class:`GcTpSession`.
   """
   size = group.size()
   if size not in _DYNAMIC_TP_SIZES:
-    raise ValueError(f"tp_overlap requires a TP2 or TP4 process group, got TP{size}.")
+    raise ValueError(f"tp_overlap requires a TP2, TP4, or TP8 process group, got TP{size}.")
   if not layer_specs:
     raise ValueError("layer_specs must be non-empty for tp_overlap.")
 
@@ -949,7 +1019,7 @@ def open_gc_tp_session(
       size,
       [k_pad for _, k_pad, _, collective in normalized if collective in _ROW_CHUNKED_COLLECTIVES],
     ))
-  # Dynamic TP2/TP4 sessions only run CE-capable modes (never unit E4M3 or TP8), halving slab VRAM.
+  # Dynamic sessions only run CE-capable modes (never unit E4M3), halving slab VRAM.
   include_flashinfer = False
   capacity = native_plan.workspace_bytes(max_cap, size, include_flashinfer)
   ipc = _open_ipc_workspace(
@@ -1035,8 +1105,9 @@ def gc_tp_plans(
   """Share GEMM + PCIe AR/RS/AG gc_tp plans and one IPC mapping across a TP group.
 
   Each request is ``((M, Npad, Kpad), mode, row_counts[, collective[, batch_size]])``. Native FP8
-  scale modes (``per_row``, ``per_tensor``, ``per_block``), ``bf16``, and ``svdq_w8a8`` produce
-  BF16; ``mode=None`` selects unit-scale E4M3.
+  scale modes (``per_row``, ``per_tensor``, ``per_block``), ``bf16``, ``nvfp4`` (AllReduce on TP2/TP8),
+  and ``svdq_w8a8`` produce BF16; ``mode=None`` selects unit-scale E4M3. TP8 CE plans use 128-aligned
+  non-last row segments sized to the 27-slot staging ring.
 
   :param group: Tensor-parallel process group (TP2, TP4, or TP8).
   :param requests: Sequence of static plan requests per rank.
@@ -1079,6 +1150,9 @@ def gc_tp_plans(
     if mode == "svdq_w8a8" and counts is not None and any(r % 128 for r in counts):
       request_error = "SVDQ W8A8 row segments must be multiples of 128"
       break
+    if counts is not None and (mode == "nvfp4" or size == 8) and any(r % 128 for r in counts[:-1]):
+      request_error = "Non-last row segments must be multiples of 128 for this TP/mode"
+      break
     parsed.append(
       ((m, n, k), mode, None if counts is None else tuple(counts), collective, batch_size))
 
@@ -1108,6 +1182,21 @@ def gc_tp_plans(
       [shape[2] for shape, _, _, collective, _ in parsed if collective in _ROW_CHUNKED_COLLECTIVES],
     ))
 
+  unique_parsed = list(dict.fromkeys(parsed))
+  need_whole_bytes = []
+  for shape, mode, _, collective, batch_size in unique_parsed:
+    if collective != "all_gather":
+      rows_need = (max(128, ((batch_size * ((shape[0] + 1) // 2) + 127) // 128) *
+                       128) if collective == "reduce_scatter" and mode == "svdq_w8a8" else shape[0])
+      need_whole_bytes.append(rows_need * shape[1] * _MODE_SPECS[mode].elem_bytes)
+      continue
+    m_half = (shape[0] + 1) // 2
+    if mode == "svdq_w8a8":
+      m_half = max(128, batch_size * m_half)
+    row_bytes = int(native_plan.ag_row_pack_bytes(shape[2], _MODE_SPECS[mode].mode_id))
+    need_whole_bytes.append(max(16, ((m_half * row_bytes + 15) // 16) * 16))
+  max_whole = max(need_whole_bytes)
+
   specs: list[tuple[Shape, str | None, tuple[int, ...], tuple[int, ...], str, int]] = []
   for shape, mode, counts, collective, batch_size in parsed:
     m, n, k = shape
@@ -1122,6 +1211,7 @@ def gc_tp_plans(
         device=device,
         collective="all_reduce",
         capacity_bytes=max_cap,
+        native_plan=native_plan,
       )
       specs.append((shape, mode, rows, (), collective, batch_size))
     elif collective == "reduce_scatter":
@@ -1139,22 +1229,11 @@ def gc_tp_plans(
       specs.append((shape, mode, (), (), collective, batch_size))
 
   unique_specs = list(dict.fromkeys(specs))
-  need_whole_bytes = []
-  for shape, mode, _, _, collective, batch_size in unique_specs:
-    if collective != "all_gather":
-      rows_need = (max(128, ((batch_size * ((shape[0] + 1) // 2) + 127) // 128) *
-                       128) if collective == "reduce_scatter" and mode == "svdq_w8a8" else shape[0])
-      need_whole_bytes.append(rows_need * shape[1] * _MODE_SPECS[mode].elem_bytes)
-      continue
-    m_half = (shape[0] + 1) // 2
-    if mode == "svdq_w8a8":
-      m_half = max(128, batch_size * m_half)
-    row_bytes = int(native_plan.ag_row_pack_bytes(shape[2], _MODE_SPECS[mode].mode_id))
-    need_whole_bytes.append(max(16, ((m_half * row_bytes + 15) // 16) * 16))
-  max_whole = max(need_whole_bytes)
-  include_flashinfer = (size == 8 or any(mode is None for _, mode, _, _, _, _ in unique_specs)
-                        or (size == 4 and max_whole < 256))
-  capacity = native_plan.workspace_bytes(max_whole, size, include_flashinfer)
+  # TP8 supports only CE AllReduce modes, so static TP8 always uses the single-arena CE slab.
+  include_flashinfer = (size != 8 and (any(mode is None for _, mode, _, _, _, _ in unique_specs) or
+                                       (size == 4 and max_whole < 256)))
+  capacity = native_plan.workspace_bytes(max_cap if size == 8 else max_whole, size,
+                                         include_flashinfer)
 
   ipc = _open_ipc_workspace(
     group,
@@ -1691,6 +1770,77 @@ def _fake_svdq_w8a8_ag(
   return x_local.new_empty((batch_size * global_m, wgt.size(0)), dtype=torch.bfloat16)
 
 
+def _check_nvfp4_operands(
+  qx: torch.Tensor,
+  weight: torch.Tensor,
+  sx: torch.Tensor,
+  wscales: torch.Tensor,
+  gx: torch.Tensor,
+  wglobal_scales: torch.Tensor,
+) -> None:
+  torch._check(qx.dim() == 2 and weight.dim() == 2)
+  torch._check(qx.device == weight.device and qx.device.type == "cuda")
+  torch._check(qx.dtype == weight.dtype == torch.float4_e2m1fn_x2)
+  torch._check(qx.is_contiguous() and weight.is_contiguous())
+  rows, packed_k = qx.shape
+  n_pad = weight.size(0)
+  k_pad = packed_k * 2
+  torch._check(rows > 0 and weight.size(1) == packed_k and k_pad % 256 == 0 and n_pad % 128 == 0)
+  torch._check(sx.dtype == torch.float8_e4m3fn and wscales.dtype == torch.float8_e4m3fn)
+  torch._check(sx.is_contiguous() and wscales.is_contiguous())
+  torch._check(gx.dtype == torch.float32 and wglobal_scales.dtype == torch.float32)
+  torch._check(gx.dim() == 1 and wglobal_scales.dim() == 1)
+  torch._check(gx.is_contiguous() and wglobal_scales.is_contiguous())
+  torch._check(gx.device == qx.device and wglobal_scales.device == qx.device
+               and sx.device == qx.device and wscales.device == qx.device)
+  torch._check(sx.numel() == ((rows + 127) // 128) * (k_pad // 64) * 512)
+  torch._check(wscales.numel() == (n_pad // 128) * (k_pad // 64) * 512)
+  torch._check(gx.numel() == rows and wglobal_scales.numel() == n_pad)
+
+
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_nvfp4_gemm_allreduce",
+                         mutates_args=(),
+                         device_types="cuda")
+def gc_tp_nvfp4_gemm_allreduce(
+  qx: torch.Tensor,
+  weight: torch.Tensor,
+  sx: torch.Tensor,
+  wscales: torch.Tensor,
+  gx: torch.Tensor,
+  wglobal_scales: torch.Tensor,
+  plan: int,
+) -> torch.Tensor:
+  """Sum rank-local two-level NVFP4 GEMMs into replicated BF16 ``[M, Npad]``.
+
+  :param qx: Packed E2M1 activation ``[M, Kpad / 2]`` on CUDA.
+  :param weight: Packed E2M1 weight ``[Npad, Kpad / 2]`` on CUDA.
+  :param sx: Canonical UE4M3 activation block scales.
+  :param wscales: Canonical UE4M3 weight block scales.
+  :param gx: Per-row FP32 activation global scales ``[M]``.
+  :param wglobal_scales: Per-channel FP32 weight global scales ``[Npad]``.
+  :param plan: Active NVFP4 plan id created by ``open_gc_tp_session`` or ``gc_tp_plans``.
+  :returns: Replicated BF16 output ``[M, Npad]``.
+  """
+  plan_obj = _require_plan(plan, "NVFP4")
+  out = qx.new_empty((qx.size(0), weight.size(0)), dtype=torch.bfloat16)
+  plan_obj.run_nvfp4(qx, weight, sx, wscales, gx, wglobal_scales, out)
+  return out
+
+
+@gc_tp_nvfp4_gemm_allreduce.register_fake
+def _fake_nvfp4(
+  qx: torch.Tensor,
+  weight: torch.Tensor,
+  sx: torch.Tensor,
+  wscales: torch.Tensor,
+  gx: torch.Tensor,
+  wglobal_scales: torch.Tensor,
+  plan: int,
+) -> torch.Tensor:
+  _check_nvfp4_operands(qx, weight, sx, wscales, gx, wglobal_scales)
+  return qx.new_empty((qx.size(0), weight.size(0)), dtype=torch.bfloat16)
+
+
 # Guard import on torch>=2.7.1: CustomOpDef.register_effect requires newer PyTorch,
 # and without EffectType.ORDERED torch.compile may reorder or eliminate these collectives.
 _HAS_ORDERED_EFFECTS = hasattr(gc_tp_fp8_gemm_allreduce, "register_effect")
@@ -1699,6 +1849,7 @@ if _HAS_ORDERED_EFFECTS:
       gc_tp_fp8_gemm_allreduce,
       gc_tp_fp8_scaled_gemm_allreduce,
       gc_tp_bf16_gemm_allreduce,
+      gc_tp_nvfp4_gemm_allreduce,
       gc_tp_svdq_w8a8_gemm_allreduce,
       gc_tp_fp8_scaled_gemm_reducescatter,
       gc_tp_bf16_gemm_reducescatter,

@@ -16,6 +16,7 @@ import torch
 import torch.distributed as dist
 
 from ..kernels.gc_tp import (
+  _TP8_CE_MODES,
   GcTpSession,
   gc_tp_plans,
   open_gc_tp_session,
@@ -94,7 +95,11 @@ def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _Overla
   spec_fn = getattr(inner, "tp_overlap_spec", None)
   if callable(spec_fn):
     ov_spec = spec_fn(collective)
-    return None if ov_spec is None else (
+    if ov_spec is None:
+      return None
+    if layer.runtime.tp_size == 8 and ov_spec.mode not in _TP8_CE_MODES:
+      return None
+    return (
       layer.runtime.tp_group,
       _OverlapEntry(
         spec=(ov_spec.n_pad, ov_spec.k_pad, ov_spec.mode, ov_spec.collective),
@@ -102,7 +107,7 @@ def _entry_for_layer(layer: torch.nn.Module) -> tuple[dist.ProcessGroup, _Overla
         bind=layer.bind_overlap_comm,
       ),
     )
-  # TODO(tp-sp): add tp_overlap_spec support for TorchAO, native NVFP4, and MXFP4 TP layers.
+  # TODO(tp-sp): add tp_overlap_spec support for TorchAO and MXFP4 TP layers.
   if (isinstance(inner, torch.nn.Linear) and inner.weight.is_cuda
       and inner.weight.dtype == torch.bfloat16 and type(inner.weight.data) is torch.Tensor):
     n_local, k_local = inner.weight.shape
@@ -213,8 +218,9 @@ def _tp_overlap_rebind_roots(module: torch.nn.Module) -> list[torch.nn.Module]:
 def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[GcTpSession]:
   """Attach dynamic SM120 GEMM + PCIe AR/RS/AG overlap sessions across eligible TP layers.
 
-  Merges all eligible native FP8, SVDQ W8A8, and BF16 ``RowParallelLinear`` /
-  ``ColumnParallelLinear`` layers on the same TP process group into one shared IPC workspace.
+  Merges all eligible native FP8, native NVFP4 (AllReduce on TP2/TP8), SVDQ W8A8, and BF16
+  ``RowParallelLinear`` / ``ColumnParallelLinear`` layers on the same TP process group into one
+  shared IPC workspace. TP8 sessions support AllReduce overlap only.
   Repeating the same fully attached call is a no-op.
 
   :param transformers: Parallelized and optionally quantized transformer modules.
@@ -235,7 +241,8 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[GcTpSessi
   groups = _collect_entries(transformers)
   if not groups:
     _raise_no_eligible_layers(
-      transformers, "tp_overlap requires TP native FP8, SVDQ W8A8, or BF16 "
+      transformers,
+      "tp_overlap requires TP native FP8, native NVFP4 (AllReduce), SVDQ W8A8, or BF16 "
       "TensorParallelLinear layers, but none were found.")
   if any(entry.is_active for entries in groups.values() for entry in entries):
     raise RuntimeError("TP overlap is already active on one or more layers.")

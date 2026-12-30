@@ -1,5 +1,7 @@
 """Online NVFP4 W4A4 linear backed by cache-dit's native operators."""
 
+from typing import TYPE_CHECKING
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -7,6 +9,10 @@ from torch import nn
 from ...kernels import fp4_gemm
 from ...kernels import fp4_gemm_weight_only
 from ...kernels import fp4_quantize
+
+if TYPE_CHECKING:
+  from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
+  from ...distributed.tensor_parallel.runtime import SequenceShardGeometry
 
 _FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0,
                -6.0)
@@ -257,6 +263,49 @@ class NVFP4Linear(nn.Module):
     qx, sx, gx = self.quantize_input(x)
     return self.forward_quant(qx, sx, gx, x.shape[:-1], activation=activation)
 
+  def tp_overlap_spec(self, collective: str) -> "TpOverlapLayerSpec | None":
+    """Return the SM120 gc_tp spec for AllReduce overlap, or ``None``.
+
+    :param collective: Collective name requested by ``tp_overlap``.
+    :returns: ``TpOverlapLayerSpec`` for ``all_reduce`` on CUDA, else ``None``.
+    """
+    if not self.qweight.is_cuda or collective != "all_reduce":
+      return None
+    from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
+
+    return TpOverlapLayerSpec(
+      n_pad=self.quantized_out_features,
+      k_pad=self.quantized_in_features,
+      mode="nvfp4",
+      collective=collective,
+    )
+
+  def forward_overlap_rowwise(
+    self,
+    local_x: torch.Tensor,
+    plan: int,
+    *,
+    geom: "SequenceShardGeometry | None" = None,
+  ) -> torch.Tensor:
+    """Evaluate rowwise NVFP4 W4A4 GEMM + AllReduce overlap without adding bias.
+
+    :param local_x: Local BF16 input activation ``[..., in_features]``.
+    :param plan: Active gc_tp plan id created by ``open_gc_tp_session`` or ``gc_tp_plans``.
+    :param geom: Must be ``None``; NVFP4 overlap only supports AllReduce.
+    :returns: Replicated BF16 output ``[..., out_features]``.
+    """
+    if geom is not None:
+      raise ValueError("NVFP4 rowwise gc_tp overlap only supports AllReduce (geom=None).")
+    rows = local_x.numel() // local_x.shape[-1]
+    if rows == 0:
+      return local_x.new_empty((*local_x.shape[:-1], self.out_features), dtype=torch.bfloat16)
+    from ...kernels import gc_tp as gc_tp_ops
+
+    qx, sx, gx = self.quantize_input(local_x)
+    padded = gc_tp_ops.gc_tp_nvfp4_gemm_allreduce(qx, self.qweight, sx, self.wscales, gx,
+                                                  self.wglobal_scales, plan)
+    return padded[:, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
+
   def dequantize_weight(self) -> torch.Tensor:
     """Reconstruct the dense weight for diagnostics.
 
@@ -345,6 +394,31 @@ class NVFP4WeightOnlyLinear(NVFP4Linear):
                                bias=bias)
     out = out[:, :self.out_features]
     return out.reshape(*x.shape[:-1], self.out_features)
+
+  def tp_overlap_spec(self, collective: str) -> "TpOverlapLayerSpec | None":
+    """Return ``None``: NVFP4 weight-only tp_overlap is not supported yet.
+
+    :param collective: Collective name requested by ``tp_overlap``.
+    :returns: Always ``None``.
+    """
+    return None
+
+  def forward_overlap_rowwise(
+    self,
+    local_x: torch.Tensor,
+    plan: int,
+    *,
+    geom: "SequenceShardGeometry | None" = None,
+  ) -> torch.Tensor:
+    """Reject manual overlap binding on NVFP4 weight-only layers.
+
+    :param local_x: Unused local activation.
+    :param plan: Unused gc_tp plan id.
+    :param geom: Unused sequence shard geometry.
+    :returns: Never returns; always raises ``NotImplementedError``.
+    """
+    raise NotImplementedError(
+      "NVFP4 weight-only linear does not support tp_overlap rowwise forward.")
 
   def forward(self, x: torch.Tensor, activation: str | None = None) -> torch.Tensor:
     """Run the native SM120 NVFP4 weight-only GEMM with BF16 activations.

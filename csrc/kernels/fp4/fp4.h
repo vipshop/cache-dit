@@ -27,6 +27,10 @@ void fp4_gemm_activation(const at::Tensor& a, const at::Tensor& b, const at::Ten
                          const at::Tensor& b_scales, const at::Tensor& a_global_scales,
                          const at::Tensor& b_global_scales, const std::optional<at::Tensor>& bias,
                          at::Tensor& out, int64_t activation);
+void launch_fp4_gemm_rows(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scales,
+                          const at::Tensor& b_scales, const at::Tensor& a_global_scales,
+                          const at::Tensor& b_global_scales, at::Tensor& out, int max_sm_count,
+                          cudaStream_t stream);
 void launch_fp4_gemm_weight_only(const void* a, const void* b, const void* block_scales,
                                  const float* global_scales, const void* bias, void* out, int M,
                                  int N, int K, cudaStream_t stream);

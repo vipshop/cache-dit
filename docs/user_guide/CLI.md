@@ -369,7 +369,7 @@ requires Ulysses > 1:
 | `text` | Add the primary text encoder (TE-P) | Boolean; default False |
 | `controlnet` | Add ControlNet | Boolean; default False |
 | `tp_sequence_parallel` | Opt into the native zero-DTensor TP runtime and enable 2D sequence parallelism inside the TP group; plain `tp=N` keeps the default PyTorch DTensor TP path (SP applies to the DiT packed sequence; text encoders still use replicated-sequence TP plans) | Boolean; default False (requires `tp > 1` on a planner with SP support; incompatible with `ulysses_async`, `float8_per_tensor`, `bitsandbytes_4bit`, `layerwise`/`sequential_cpu_offload`/`svdq` offload) |
-| `tp_overlap` | Opt into the native zero-DTensor TP runtime with SM120 GEMM + PCIe AR / 2D SP RS & AG overlap | Boolean; default False (`tp=2` or `tp=4` for AR, `tp=2` for 2D SP RS/AG; native FP8 / `svdq_fp8_*` AR and TP2 SP / BF16; supports Ray; incompatible with `bitsandbytes_4bit`) |
+| `tp_overlap` | Opt into the native zero-DTensor TP runtime with SM120 GEMM + PCIe AR / 2D SP RS & AG overlap | Boolean; default False (`tp` in `(2, 4, 8)` for AR: BF16 and native FP8; `nvfp4` for AllReduce on `tp` in `(2, 8)`; SVDQ W8A8 on `tp` in `(2, 4)`; 2D SP RS/AG requires `tp=2`; TP8 supports AllReduce overlap only, using a hierarchical 4+4 Copy Engine protocol and `cuStreamBatchMemOp_v2`; supports Ray; incompatible with `bitsandbytes_4bit`) |
 | `ulysses_anything` | Uneven Ulysses split (UAA) | Boolean; default False |
 | `ulysses_async` | Async Ulysses QKV overlap (model-specific; incompatible with `ulysses_head_chunk`) | Boolean; default False |
 | `ulysses_head_chunk` | Generalize Async Ulysses with Head Chunk (FFPA recommended; no per-model async patch) | Boolean; default False |

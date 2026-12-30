@@ -5,6 +5,7 @@
 
 #include "fp8/fp8.h"
 #include "fp8/gemm.h"
+#include "fp4/fp4.h"
 #include "svdq/svdq.h"
 #include "svdq/cute/fp8/gemm/gemm_w8a8.h"
 
@@ -33,6 +34,7 @@ namespace native_fp8 = ::cache_dit::fp8;
 constexpr int kModeUnitE4m3 = -1;
 constexpr int kModeBf16 = 3;
 constexpr int kModeSvdqW8a8 = 4;
+constexpr int kModeNvfp4 = 5;
 
 constexpr int kCollectiveAllReduce = 0;
 constexpr int kCollectiveReduceScatter = 1;
@@ -174,8 +176,9 @@ class PcieWorkspace {
     fallback_ready_event.record(fallback_comm_stream);
     init_ce_streams();
     if (!include_flashinfer) {
-      TORCH_CHECK(use_ce_tp2() || use_ce_tp4(),
-                  "Single-arena PCIe workspace requires TP2/TP4 Copy Engine support");
+      TORCH_CHECK(use_ce_tp2() || use_ce_tp4() || use_ce_tp8(),
+                  "Single-arena PCIe workspace requires TP2/TP4/TP8 Copy Engine and Stream MemOp "
+                  "support");
     }
   }
 
@@ -185,18 +188,26 @@ class PcieWorkspace {
       const bool gc_owned = gc_pair.active();
       // Retire Green Contexts before destroying any streams or events they used.
       gc_pair.destroy();
-      for (cudaEvent_t ev : tp4_gemm_events) {
+      for (auto* pool :
+           {&tp4_gemm_events, &tp8_sum4_events, &tp8_cross_sent_events, &tp8_ag_ready_events}) {
+        for (cudaEvent_t ev : *pool) {
+          if (ev) cudaEventDestroy(ev);
+        }
+        pool->clear();
+      }
+      for (cudaEvent_t ev :
+           {ce_streams.entry_event, ce_streams.gemm_done_event, ce_streams.comm_done_event,
+            ce_streams.ce_done_event, ce_streams.send_buf_free_event[0],
+            ce_streams.send_buf_free_event[1], ce_streams.local_gemm_done_event,
+            ce_streams.barrier_ce_event, ce_streams.barrier_comm_event,
+            ce_streams.barrier_done_event, ce_streams.ag_push_done_event, ce_streams.ce2_done_event,
+            ce_streams.ag_copy_done_event}) {
         if (ev) cudaEventDestroy(ev);
       }
-      tp4_gemm_events.clear();
-      for (cudaEvent_t ev : {ce_streams.entry_event, ce_streams.gemm_done_event,
-                             ce_streams.comm_done_event, ce_streams.ce_done_event,
-                             ce_streams.send_buf_free_event[0], ce_streams.send_buf_free_event[1],
-                             ce_streams.local_gemm_done_event, ce_streams.barrier_ce_event,
-                             ce_streams.barrier_comm_event, ce_streams.barrier_done_event}) {
-        if (ev) cudaEventDestroy(ev);
+      for (cudaStream_t st : {ce_streams.ce_stream, ce_streams.ag_push_stream,
+                              ce_streams.ce2_stream, ce_streams.ag_copy_stream}) {
+        if (st) cudaStreamDestroy(st);
       }
-      if (ce_streams.ce_stream) cudaStreamDestroy(ce_streams.ce_stream);
       if (!gc_owned && ce_streams.comm_stream) cudaStreamDestroy(ce_streams.comm_stream);
       if (!gc_owned && ce_streams.barrier_stream) cudaStreamDestroy(ce_streams.barrier_stream);
     } catch (...) {
@@ -210,6 +221,9 @@ class PcieWorkspace {
   bool use_ce_tp2() const { return ce_streams.ce_stream != nullptr && ipc.size == 2; }
   bool use_ce_tp4() const {
     return ce_streams.ce_stream != nullptr && ipc.size == 4 && ipc.capacity >= 256;
+  }
+  bool use_ce_tp8() const {
+    return ce_streams.ce_stream != nullptr && ipc.size == 8 && cuda_driver_api().memop_available;
   }
 
   void ensure_rs_send_scratch() const {
@@ -239,6 +253,18 @@ class PcieWorkspace {
       cudaEvent_t ev = nullptr;
       C10_CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
       tp4_gemm_events.push_back(ev);
+    }
+  }
+
+  void ensure_tp8_events(size_t count) const {
+    if (tp8_sum4_events.size() >= count) return;
+    const c10::cuda::CUDAGuard guard(device);
+    for (auto* pool : {&tp8_sum4_events, &tp8_cross_sent_events, &tp8_ag_ready_events}) {
+      while (pool->size() < count) {
+        cudaEvent_t ev = nullptr;
+        C10_CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        pool->push_back(ev);
+      }
     }
   }
 
@@ -273,6 +299,21 @@ class PcieWorkspace {
       C10_CUDA_CHECK(ce_tp4_reduce_spans(&span, 1, ipc, ce_streams, caller_stream, nullptr));
       return;
     }
+    if (use_ce_tp8()) {
+      TORCH_CHECK(bytes <= static_cast<size_t>(tp8_ce_slot_cap(ipc.capacity)),
+                  "Expected BF16 payload within one TP8 CE staging slot");
+      ensure_tp8_events(1);
+      cudaStream_t exec_compute = caller_stream;
+      cudaEvent_t gemm_ev = ce_streams.gemm_done_event;
+      C10_CUDA_CHECK(ce_tp8_begin(ce_streams, caller_stream, exec_compute));
+      C10_CUDA_CHECK(cudaEventRecord(gemm_ev, exec_compute));
+      C10_CUDA_CHECK(ce_tp8_chunk(static_cast<char*>(partial.data_ptr()),
+                                  static_cast<int64_t>(bytes), /*chunk_idx=*/0, ipc, ce_streams,
+                                  &gemm_ev, tp8_sum4_events.data(), tp8_cross_sent_events.data(),
+                                  tp8_ag_ready_events.data()));
+      C10_CUDA_CHECK(ce_tp8_finish(ce_streams, caller_stream, exec_compute));
+      return;
+    }
 
     TORCH_CHECK(ipc.has_flashinfer_arena,
                 "FlashInfer fallback requires a dual-arena PCIe workspace");
@@ -293,12 +334,16 @@ class PcieWorkspace {
   GreenContextPair gc_pair;
   CeCommStreams ce_streams{};
   mutable std::vector<cudaEvent_t> tp4_gemm_events;
+  mutable std::vector<cudaEvent_t> tp8_sum4_events;
+  mutable std::vector<cudaEvent_t> tp8_cross_sent_events;
+  mutable std::vector<cudaEvent_t> tp8_ag_ready_events;
   mutable at::Tensor rs_send_scratch;
 
  private:
   void init_ce_streams() {
-    if (ipc.size != 2 && ipc.size != 4) return;
+    if (ipc.size != 2 && ipc.size != 4 && ipc.size != 8) return;
     const bool is_tp4 = (ipc.size == 4);
+    const bool is_tp8 = (ipc.size == 8);
     if (!is_tp4 && !cuda_driver_api().memop_available) return;
 
     int low_priority = 0;
@@ -307,7 +352,7 @@ class PcieWorkspace {
     C10_CUDA_CHECK(
       cudaStreamCreateWithPriority(&ce_streams.ce_stream, cudaStreamNonBlocking, high_priority));
 
-    if (gc_pair.init(device.index(), kCommCtas, high_priority, is_tp4)) {
+    if (gc_pair.init(device.index(), kCommCtas, high_priority, is_tp4 || is_tp8)) {
       ce_streams.comm_stream = gc_pair.comm_stream();
       ce_streams.compute_stream = gc_pair.compute_stream();
       ce_streams.barrier_stream = gc_pair.barrier_stream();
@@ -315,7 +360,7 @@ class PcieWorkspace {
     } else {
       C10_CUDA_CHECK(cudaStreamCreateWithPriority(&ce_streams.comm_stream, cudaStreamNonBlocking,
                                                   high_priority));
-      if (is_tp4) {
+      if (is_tp4 || is_tp8) {
         C10_CUDA_CHECK(cudaStreamCreateWithPriority(&ce_streams.barrier_stream,
                                                     cudaStreamNonBlocking, high_priority));
       }
@@ -326,7 +371,7 @@ class PcieWorkspace {
                             &ce_streams.comm_done_event, &ce_streams.ce_done_event}) {
       C10_CUDA_CHECK(cudaEventCreateWithFlags(ev, cudaEventDisableTiming));
     }
-    if (!is_tp4) {
+    if (ipc.size == 2) {
       for (cudaEvent_t* ev :
            {&ce_streams.send_buf_free_event[0], &ce_streams.send_buf_free_event[1],
             &ce_streams.local_gemm_done_event}) {
@@ -336,6 +381,18 @@ class PcieWorkspace {
     if (is_tp4) {
       for (cudaEvent_t* ev : {&ce_streams.barrier_ce_event, &ce_streams.barrier_comm_event,
                               &ce_streams.barrier_done_event}) {
+        C10_CUDA_CHECK(cudaEventCreateWithFlags(ev, cudaEventDisableTiming));
+      }
+    }
+    if (is_tp8) {
+      C10_CUDA_CHECK(cudaStreamCreateWithPriority(&ce_streams.ag_push_stream, cudaStreamNonBlocking,
+                                                  high_priority));
+      C10_CUDA_CHECK(
+        cudaStreamCreateWithPriority(&ce_streams.ce2_stream, cudaStreamNonBlocking, high_priority));
+      C10_CUDA_CHECK(cudaStreamCreateWithPriority(&ce_streams.ag_copy_stream, cudaStreamNonBlocking,
+                                                  low_priority));
+      for (cudaEvent_t* ev : {&ce_streams.ag_push_done_event, &ce_streams.ce2_done_event,
+                              &ce_streams.ag_copy_done_event, &ce_streams.barrier_done_event}) {
         C10_CUDA_CHECK(cudaEventCreateWithFlags(ev, cudaEventDisableTiming));
       }
     }
@@ -361,15 +418,19 @@ class Plan {
         collective_(collective),
         batch_size_(batch_size) {
     TORCH_CHECK(workspace_ != nullptr, "Expected a valid PCIe workspace");
-    TORCH_CHECK(mode >= kModeUnitE4m3 && mode <= kModeSvdqW8a8, "Invalid overlap mode");
+    TORCH_CHECK(mode >= kModeUnitE4m3 && mode <= kModeNvfp4, "Invalid overlap mode");
     TORCH_CHECK(collective_ >= kCollectiveAllReduce && collective_ <= kCollectiveAllGather,
                 "Invalid overlap collective");
     TORCH_CHECK(batch_size_ >= 1, "Expected positive batch_size");
     const int k_align =
-      mode == kModeBf16 ? 1 : (mode == native_fp8::kPerBlock || mode == kModeSvdqW8a8 ? 128 : 16);
-    const int n_align = mode == native_fp8::kPerBlock || mode == kModeSvdqW8a8
-                          ? 128
-                          : (mode == kModeUnitE4m3 ? 16 : 8);
+      mode == kModeNvfp4
+        ? 256
+        : (mode == kModeBf16 ? 1
+                             : (mode == native_fp8::kPerBlock || mode == kModeSvdqW8a8 ? 128 : 16));
+    const int n_align =
+      (mode == kModeNvfp4 || mode == native_fp8::kPerBlock || mode == kModeSvdqW8a8)
+        ? 128
+        : (mode == kModeUnitE4m3 ? 16 : 8);
     TORCH_CHECK(m > 0 && n > 0 && k > 0 && n % n_align == 0 && k % k_align == 0,
                 "Invalid physical M/N/K for this overlap mode");
 
@@ -379,7 +440,22 @@ class Plan {
       TORCH_CHECK(mode != kModeSvdqW8a8 || m % 128 == 0,
                   "SVDQ W8A8 overlap requires M multiple of 128");
       validate_row_cover(rows_, m_, mode_ == kModeSvdqW8a8 ? 128 : 1);
-      if (workspace_->use_ce_tp4()) {
+      if (workspace_->use_ce_tp8()) {
+        TORCH_CHECK(mode_ == kModeBf16 ||
+                      (mode_ >= native_fp8::kPerRow && mode_ <= native_fp8::kPerBlock) ||
+                      mode_ == kModeNvfp4,
+                    "TP8 CE overlap supports bf16, per_row/per_tensor/per_block FP8, and nvfp4");
+        const int64_t slot_cap = tp8_ce_slot_cap(workspace_->ipc.capacity);
+        const int64_t out_row_bytes = int64_t(n_) * kBf16Bytes;
+        for (size_t i = 0; i < rows_.size(); ++i) {
+          TORCH_CHECK(i + 1 == rows_.size() || rows_[i] % 128 == 0,
+                      "TP8 row segments (except last) must be multiples of 128");
+          TORCH_CHECK(int64_t(rows_[i]) * out_row_bytes <= slot_cap,
+                      "TP8 row segment exceeds Copy Engine IPC staging slot capacity");
+        }
+        workspace_->ensure_tp4_events(rows_.size());
+        workspace_->ensure_tp8_events(rows_.size());
+      } else if (workspace_->use_ce_tp4()) {
         workspace_->ensure_tp4_events(rows_.size());
       }
       init_bf16_lt_cache(rows_);
@@ -628,6 +704,76 @@ class Plan {
           lora_act_ptr ? lora_act_ptr + row_offset * lora_row_bytes : nullptr, lora_up_ptr, nullptr,
           chunk_rows, n_, k_, lora_rank, stream);
       });
+  }
+
+  static int64_t tp8_slot_bytes(int capacity) { return tp8_ce_slot_cap(capacity); }
+  static bool memop_available() { return cuda_driver_api().memop_available; }
+
+  void run_nvfp4(const at::Tensor& qx, const at::Tensor& w, const at::Tensor& sx,
+                 const at::Tensor& wscales, const at::Tensor& gx, const at::Tensor& wglobal_scales,
+                 const at::Tensor& out) const {
+    TORCH_CHECK(collective_ == kCollectiveAllReduce && mode_ == kModeNvfp4,
+                "Expected an NVFP4 AllReduce plan");
+    TORCH_CHECK(workspace_->use_ce_tp2() || workspace_->use_ce_tp8(),
+                "NVFP4 overlap requires a TP2 or TP8 Copy Engine workspace");
+    TORCH_CHECK(qx.sizes() == at::IntArrayRef({m_, k_ / 2}) &&
+                  w.sizes() == at::IntArrayRef({n_, k_ / 2}) &&
+                  out.sizes() == at::IntArrayRef({m_, n_}),
+                "NVFP4 overlap expects qx[M,K/2], w[N,K/2], out[M,N]");
+    TORCH_CHECK(
+      qx.scalar_type() == at::kFloat4_e2m1fn_x2 && w.scalar_type() == at::kFloat4_e2m1fn_x2,
+      "NVFP4 qx and weight must be float4_e2m1fn_x2");
+    TORCH_CHECK(
+      sx.scalar_type() == at::kFloat8_e4m3fn && wscales.scalar_type() == at::kFloat8_e4m3fn,
+      "NVFP4 block scales must be float8_e4m3fn");
+    const int64_t k_scale_bytes = (k_ / 64) * 512;
+    TORCH_CHECK(sx.numel() == ((int64_t(m_) + 127) / 128) * k_scale_bytes &&
+                  wscales.numel() == ((int64_t(n_) + 127) / 128) * k_scale_bytes,
+                "NVFP4 block scale buffers do not match operand shapes");
+    for (const at::Tensor* tensor : {&qx, &w, &sx, &wscales, &gx, &wglobal_scales, &out}) {
+      check_tensor_device_contig_aligned(*tensor, true);
+    }
+    TORCH_CHECK(gx.scalar_type() == at::kFloat && gx.dim() == 1 && gx.numel() == m_ &&
+                  wglobal_scales.scalar_type() == at::kFloat && wglobal_scales.dim() == 1 &&
+                  wglobal_scales.numel() == n_,
+                "NVFP4 global scales must be FP32 [M] and [N]");
+    TORCH_CHECK(out.scalar_type() == at::kBFloat16, "NVFP4 output must be bfloat16");
+    for (size_t i = 0; i + 1 < rows_.size(); ++i) {
+      TORCH_CHECK(rows_[i] % 128 == 0, "NVFP4 non-last row segments must be multiples of 128");
+    }
+    for (const auto& slab : workspace_->slabs) at::assert_no_overlap(out, slab);
+
+    const c10::cuda::CUDAGuard guard(workspace_->device);
+    const auto dev_opts = at::TensorOptions().device(workspace_->device);
+    const auto qx_opts = dev_opts.dtype(at::kFloat4_e2m1fn_x2);
+    const auto sf_opts = dev_opts.dtype(at::kFloat8_e4m3fn);
+    const auto f32_opts = dev_opts.dtype(at::kFloat);
+    const auto bf16_opts = dev_opts.dtype(at::kBFloat16);
+    const char* qx_base = static_cast<const char*>(qx.data_ptr());
+    const char* sx_base = static_cast<const char*>(sx.data_ptr());
+    const float* gx_base = gx.data_ptr<float>();
+    auto* out_base = static_cast<char*>(out.data_ptr());
+    const int64_t out_row_bytes = int64_t(n_) * kBf16Bytes;
+    const int64_t qx_row_bytes = k_ / 2;
+    const int64_t sf_128row_bytes = int64_t(8) * k_;
+    const int max_sm = workspace_->compute_sms();
+
+    run_overlapped(
+      out_base, out_row_bytes, m_, /*is_unit=*/false, /*allow_compute_gctx=*/true,
+      [&](size_t /*chunk_idx*/, int64_t row_offset, int chunk_rows, cudaStream_t stream) {
+        at::Tensor a_view = at::from_blob(const_cast<char*>(qx_base + row_offset * qx_row_bytes),
+                                          {chunk_rows, k_ / 2}, qx_opts);
+        at::Tensor sa_view =
+          at::from_blob(const_cast<char*>(sx_base + (row_offset / 128) * sf_128row_bytes),
+                        {((int64_t(chunk_rows) + 127) / 128) * k_scale_bytes}, sf_opts);
+        at::Tensor ga_view =
+          at::from_blob(const_cast<float*>(gx_base + row_offset), {chunk_rows}, f32_opts);
+        at::Tensor d_view =
+          at::from_blob(out_base + row_offset * out_row_bytes, {chunk_rows, n_}, bf16_opts);
+        ::cache_dit::fp4::launch_fp4_gemm_rows(a_view, w, sa_view, wscales, ga_view, wglobal_scales,
+                                               d_view, max_sm, stream);
+      });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 
   void run_svdq_w8a8_rs(const at::Tensor& act_local, const at::Tensor& ascales_local,
@@ -929,8 +1075,9 @@ class Plan {
 
   void init_bf16_lt_cache(const std::vector<int>& heights) {
     // Use cached splitK=1 cuBLASLt on DiT projection shapes; small or odd-K shapes fall back to
-    // at::mm_out on the caller stream.
-    if (mode_ != kModeBf16 || k_ < 512 || n_ < 128 || (k_ % 8) != 0) return;
+    // at::mm_out. TP8 lowers the K floor so narrow shards like K_local=384 also use Compute GC.
+    const int min_k = workspace_->use_ce_tp8() ? 128 : 512;
+    if (mode_ != kModeBf16 || k_ < min_k || n_ < 128 || (k_ % 8) != 0) return;
     std::set<int> unique_heights;
     for (const int h : heights) {
       if (h > 0) unique_heights.insert(h);
@@ -938,7 +1085,9 @@ class Plan {
     bf16_lt_by_m_.reserve(unique_heights.size());
     for (const int h : unique_heights) {
       Bf16LtGemm gemm;
-      if (!gemm.init(workspace_->device.index(), h, n_, k_)) {
+      // TP8 builds Plans lazily inside forward passes while earlier layers' CE/MemOp work may still
+      // be in flight; heuristic-only selection avoids cudaEventSynchronize-based algo tuning there.
+      if (!gemm.init(workspace_->device.index(), h, n_, k_, /*tune=*/!workspace_->use_ce_tp8())) {
         bf16_lt_by_m_.clear();
         return;
       }
@@ -1122,6 +1271,29 @@ class Plan {
     const auto& ipc = workspace_->ipc;
     const auto caller_stream = at::cuda::getCurrentCUDAStream();
 
+    if (!is_unit && workspace_->use_ce_tp8()) {
+      const auto& streams = workspace_->ce_streams;
+      cudaStream_t exec_compute = (allow_compute_gctx && streams.compute_stream != nullptr)
+                                    ? streams.compute_stream
+                                    : caller_stream;
+      C10_CUDA_CHECK(ce_tp8_begin(streams, caller_stream, exec_compute));
+      int64_t row_offset = 0;
+      for (size_t chunk_idx = 0; chunk_idx < rows_.size(); ++chunk_idx) {
+        if (row_offset >= limit_rows) break;
+        const int chunk_rows = rows_[chunk_idx];
+        launch_chunk(chunk_idx, row_offset, chunk_rows, exec_compute);
+        C10_CUDA_CHECK(cudaEventRecord(workspace_->tp4_gemm_events[chunk_idx], exec_compute));
+        const int64_t valid_rows = std::min<int64_t>(chunk_rows, limit_rows - row_offset);
+        C10_CUDA_CHECK(ce_tp8_chunk(
+          out_base + row_offset * row_bytes, valid_rows * row_bytes, static_cast<int>(chunk_idx),
+          ipc, streams, workspace_->tp4_gemm_events.data(), workspace_->tp8_sum4_events.data(),
+          workspace_->tp8_cross_sent_events.data(), workspace_->tp8_ag_ready_events.data()));
+        row_offset += chunk_rows;
+      }
+      C10_CUDA_CHECK(ce_tp8_finish(streams, caller_stream, exec_compute));
+      return;
+    }
+
     if (!is_unit && workspace_->use_ce_tp2()) {
       const auto& streams = workspace_->ce_streams;
       const int total_sub_chunks = count_tp2_sub_chunks(row_bytes, limit_rows);
@@ -1232,6 +1404,8 @@ class Plan {
     }
     auto src_tensor = at::from_blob(const_cast<void*>(x_ptr), {rows, k_}, bf16_opts);
     auto dst_tensor = at::from_blob(dst_ptr, {rows, n_}, bf16_opts);
+    const c10::cuda::CUDAStreamGuard stream_guard(
+      c10::cuda::getStreamFromExternal(stream, workspace_->device.index()));
     at::mm_out(dst_tensor, src_tensor, w_transposed);
   }
 
@@ -1278,10 +1452,13 @@ void register_gc_tp_ops(pybind11::module_& ops) {
     .def_static("workspace_bytes", &workspace_bytes, pybind11::arg("whole_bytes"),
                 pybind11::arg("world_size"), pybind11::arg("include_flashinfer") = true)
     .def_static("max_workspace_capacity_bytes", &max_workspace_capacity_bytes)
+    .def_static("tp8_slot_bytes", &Plan::tp8_slot_bytes, pybind11::arg("capacity"))
+    .def_static("memop_available", &Plan::memop_available)
     .def_static("ag_row_pack_bytes", &Plan::ag_row_pack_bytes)
     .def("run", &Plan::run)
     .def("run_scaled", &Plan::run_scaled)
     .def("run_bf16", &Plan::run_bf16)
+    .def("run_nvfp4", &Plan::run_nvfp4)
     .def("run_svdq_w8a8", &Plan::run_svdq_w8a8)
     .def(
       "run_scaled_rs",

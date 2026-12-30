@@ -41,6 +41,7 @@ import cache_dit.kernels.svdquant as svdq_ops
     ("gc_tp_fp8_gemm_allreduce", gc_tp_ops),
     ("gc_tp_fp8_scaled_gemm_allreduce", gc_tp_ops),
     ("gc_tp_fp8_scaled_gemm_reducescatter", gc_tp_ops),
+    ("gc_tp_nvfp4_gemm_allreduce", gc_tp_ops),
     ("gc_tp_svdq_w8a8_allgather_gemm", gc_tp_ops),
     ("gc_tp_svdq_w8a8_gemm_allreduce", gc_tp_ops),
     ("gc_tp_svdq_w8a8_gemm_reducescatter", gc_tp_ops),

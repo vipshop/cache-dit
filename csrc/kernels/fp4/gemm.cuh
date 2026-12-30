@@ -12,6 +12,7 @@
 #include <cutlass/gemm/kernel/gemm_universal.hpp>
 #include <cutlass/detail/collective/moe_stride_utils.hpp>
 
+#include <algorithm>
 #include <type_traits>
 
 /*
@@ -466,6 +467,15 @@ template <template <class> class ActivationFn>
 using Fp4CutlassSimpleActivationGemm =
   cutlass::gemm::device::GemmUniversalAdapter<Fp4CutlassSimpleActivationGemmKernel<ActivationFn>>;
 
+inline cutlass::KernelHardwareInfo fp4_hw_info(int max_sm_count = 0) {
+  const int device_id = c10::cuda::current_device();
+  const int device_sms = at::cuda::getDeviceProperties(device_id)->multiProcessorCount;
+  cutlass::KernelHardwareInfo hw_info{};
+  hw_info.device_id = device_id;
+  hw_info.sm_count = max_sm_count > 0 ? std::min(max_sm_count, device_sms) : device_sms;
+  return hw_info;
+}
+
 // Launch the two-level collective.
 //
 // Host argument construction mirrors the mathematical data flow:
@@ -483,7 +493,7 @@ inline void fp4_gemm_cutlass_2x(const at::Tensor& a, const at::Tensor& b,
                                 const at::Tensor& a_global_scales,
                                 const at::Tensor& b_global_scales,
                                 const std::optional<at::Tensor>& bias, at::Tensor& out,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, int max_sm_count = 0) {
   using StrideA = typename Fp4CutlassGemm::GemmKernel::StrideA;
   using StrideB = typename Fp4CutlassGemm::GemmKernel::StrideB;
   using StrideC = typename Fp4CutlassGemm::GemmKernel::StrideC;
@@ -526,6 +536,7 @@ inline void fp4_gemm_cutlass_2x(const at::Tensor& a, const at::Tensor& b,
       layout_sfb,
     },
     {fusion_args, out_ptr, stride_c, out_ptr, stride_d},
+    fp4_hw_info(max_sm_count),
   };
 
   Fp4CutlassGemm gemm;

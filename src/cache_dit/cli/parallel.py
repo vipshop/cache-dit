@@ -89,9 +89,9 @@ def _resolve_cli_parallelism(args) -> None:
   if args.local_weight_shards and getattr(args, "executor", None) == "ray":
     raise ValueError("--parallel-config local_weight_shards=true is not supported by the Ray "
                      "serve executor; use --launcher ray or a local launcher.")
-  if args.tp_overlap and degrees["tp"] not in (2, 4):
+  if args.tp_overlap and degrees["tp"] not in (2, 4, 8):
     raise ValueError(
-      f"--parallel-config tp_overlap=true requires tp=2 or tp=4, got tp={degrees['tp']}.")
+      f"--parallel-config tp_overlap=true requires tp in (2, 4, 8), got tp={degrees['tp']}.")
   if args.tp_sequence_parallel and degrees["tp"] <= 1:
     raise ValueError(
       f"--parallel-config tp_sequence_parallel=true requires tp > 1, got tp={degrees['tp']}.")

@@ -188,9 +188,13 @@ This function seamlessly integrates with both standard diffusion pipelines and c
         use replicated-sequence TP plans.
     - <span style="color:#c77dff;">tp_overlap</span> (`bool`, *optional*, defaults to `False`):
         Explicitly opt into the native zero-DTensor TP runtime with SM120 GEMM + PCIe
-        AllReduce / ReduceScatter / AllGather overlap for native FP8, SVDQ W8A8 (AR and TP2 2D SP
-        ReduceScatter / AllGather), or unquantized BF16 TP layers (supports `tp_size in (2, 4)`
-        for AR, `tp_size=2` for 2D SP RS/AG, hybrid CP+TP, and `use_ray=True`). Fails fast with
+        AllReduce / ReduceScatter / AllGather overlap for native FP8, native NVFP4 (AllReduce on
+        TP2/TP8), SVDQ W8A8 (TP2/TP4 AllReduce and TP2 2D SP ReduceScatter / AllGather), or
+        unquantized BF16 TP layers (supports `tp_size in (2, 4, 8)` for BF16/native FP8 AllReduce,
+        `tp_size in (2, 8)` for native NVFP4 AllReduce, `tp_size in (2, 4)` for SVDQ W8A8 AllReduce,
+        `tp_size=2` for 2D SP RS/AG, hybrid CP+TP, and `use_ray=True`). TP8 AllReduce overlap uses
+        hierarchical 4+4 Copy Engine DMA with `cuStreamBatchMemOp_v2` handshakes and requires
+        Stream MemOp driver support. Fails fast with
         `RuntimeError` if SM120, SM120a CUDA extension, ordered custom-op effects, peer P2P access,
         or IPC addressing verification is unavailable, or when `NCCL_P2P_DISABLE=1` /
         `NCCL_P2P_LEVEL=LOC` is set. `disable_cache` releases cache hooks but keeps active persistent

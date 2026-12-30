@@ -108,6 +108,24 @@ void fp4_gemm(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scal
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void launch_fp4_gemm_rows(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scales,
+                          const at::Tensor& b_scales, const at::Tensor& a_global_scales,
+                          const at::Tensor& b_global_scales, at::Tensor& out, int max_sm_count,
+                          cudaStream_t stream) {
+  const c10::cuda::CUDAGuard device_guard(a.device());
+  check_runtime_device(a);
+  TORCH_CHECK(a.scalar_type() == at::kFloat4_e2m1fn_x2 && b.scalar_type() == at::kFloat4_e2m1fn_x2,
+              "launch_fp4_gemm_rows expects float4_e2m1fn_x2 operands.");
+  const int64_t M = a.size(0);
+  const int64_t N = b.size(0);
+  const int64_t K = a.size(1) * 2;
+  TORCH_CHECK(M > 0 && K % 256 == 0 && N % 128 == 0,
+              "launch_fp4_gemm_rows requires M > 0, K % 256 == 0 and N % 128 == 0.");
+  fp4_gemm_cutlass_2x(a, b, a_scales, b_scales, a_global_scales, b_global_scales, std::nullopt, out,
+                      stream, max_sm_count);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void fp4_gemm_activation(const at::Tensor& a, const at::Tensor& b, const at::Tensor& a_scales,
                          const at::Tensor& b_scales, const at::Tensor& a_global_scales,
                          const at::Tensor& b_global_scales, const std::optional<at::Tensor>& bias,

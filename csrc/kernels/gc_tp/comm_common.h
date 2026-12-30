@@ -39,7 +39,8 @@ namespace cache_dit::gc_tp {
 //
 //   [  0 .. 263]  FlashInfer SM-push header (64 epoch_slots + 2 scratch ints)
 //   [264 .. 271]  Alignment padding
-//   [272 .. 511]  Copy Engine protocol header (Tp2CeHeader 36 B or Tp4DualHalfHeader 20 B)
+//   [272 .. 511]  Copy Engine protocol header (Tp2CeHeader 36 B, Tp4DualHalfHeader 20 B,
+//                 or Tp8CeHeader 216 B)
 //   [512 .. 512 + arena_bytes)                  FlashInfer staging (if has_flashinfer_arena)
 //   [ce_data_base .. ce_data_base + arena_bytes) CE staging (3-slot TP2 ring or
 //                                               4-slot x 3-channel TP4 ring)
@@ -56,22 +57,32 @@ constexpr int64_t kE4m3Bytes = 1;
 constexpr int64_t kBf16Bytes = 2;
 constexpr int kTp2CeSlots = 3;
 constexpr int kTp4CeSlots = 4;
+constexpr int kTp8CeSlots = 3;
+constexpr int kTp8CeCrossSlots = 3;
+// 12 intra inbox + 3 cross inbox + 12 AG inbox staging slots on each TP8 slab.
+constexpr int kTp8StagingSlots = 27;
 constexpr int kReduceThreads = 512;
 constexpr int kTailReduceMaxCtas = 128;
 
 // Single-source per-rank capacity ceiling by TP world size:
 //   TP2: 12 MiB -> tp2_ce_slot_cap = 16 MiB (single-slot 2K FP8 AG, 48 MiB single-arena slab)
 //   TP4:  8 MiB -> channel_stride = 5.33 MiB (avoids splitting 1024-row BF16 spans)
-//   TP8:  4 MiB -> FlashInfer fallback ceiling
+//   TP8:  8 MiB -> CE arena 128 MiB, tp8_ce_slot_cap ~4.97 MB per slot (27 slots)
+//         (FlashInfer dual-arena fallback, when used, scales with the same capacity)
 inline int64_t max_workspace_capacity_bytes(int world_size) {
   if (world_size == 2) return int64_t(12) << 20;
-  if (world_size == 4) return int64_t(8) << 20;
+  if (world_size == 4 || world_size == 8) return int64_t(8) << 20;
   return int64_t(4) << 20;
 }
 
 // Per-slot staging capacity for TP2's 3-slot Copy Engine ring over the 4 * capacity data region.
 inline int64_t tp2_ce_slot_cap(int capacity) {
   return ((int64_t(4) * capacity) / kTp2CeSlots) & ~int64_t(kPackBytes - 1);
+}
+
+// Per-slot staging capacity for TP8's 27 staging slots over the CE arena (2 * 8 * capacity bytes).
+inline int64_t tp8_ce_slot_cap(int capacity) {
+  return ((int64_t(2) * 8 * capacity) / kTp8StagingSlots) & ~int64_t(kPackBytes - 1);
 }
 
 struct Tp2CeHeader {
@@ -81,8 +92,22 @@ struct Tp2CeHeader {
 };
 static_assert(kCeHeaderOffset + sizeof(Tp2CeHeader) <= kHeaderBytes);
 
+struct Tp8CeHeader {
+  uint32_t intra_busy[4][kTp8CeSlots];
+  uint32_t intra_recv[kTp8CeSlots][4];
+  uint32_t cross_busy[kTp8CeCrossSlots];
+  uint32_t cross_recv[kTp8CeCrossSlots];
+  uint32_t ag_busy[4][kTp8CeSlots];
+  uint32_t ag_recv[kTp8CeSlots][4];
+};
+static_assert(kCeHeaderOffset + sizeof(Tp8CeHeader) <= kHeaderBytes);
+
 inline Tp2CeHeader* tp2_header(void* slab) {
   return reinterpret_cast<Tp2CeHeader*>(static_cast<char*>(slab) + kCeHeaderOffset);
+}
+
+inline Tp8CeHeader* tp8_header(void* slab) {
+  return reinterpret_cast<Tp8CeHeader*>(static_cast<char*>(slab) + kCeHeaderOffset);
 }
 
 inline CUstreamBatchMemOpParams make_wait_eq_u32(const uint32_t* addr, uint32_t value) {
@@ -127,6 +152,9 @@ struct CeCommStreams {
   cudaStream_t comm_stream = nullptr;
   cudaStream_t compute_stream = nullptr;
   cudaStream_t barrier_stream = nullptr;
+  cudaStream_t ag_push_stream = nullptr;
+  cudaStream_t ce2_stream = nullptr;
+  cudaStream_t ag_copy_stream = nullptr;
   cudaEvent_t entry_event = nullptr;
   cudaEvent_t gemm_done_event = nullptr;
   cudaEvent_t comm_done_event = nullptr;
@@ -136,6 +164,9 @@ struct CeCommStreams {
   cudaEvent_t barrier_ce_event = nullptr;
   cudaEvent_t barrier_comm_event = nullptr;
   cudaEvent_t barrier_done_event = nullptr;
+  cudaEvent_t ag_push_done_event = nullptr;
+  cudaEvent_t ce2_done_event = nullptr;
+  cudaEvent_t ag_copy_done_event = nullptr;
   int comm_reduce_ctas = 8;
 };
 
@@ -195,5 +226,21 @@ cudaError_t ce_tp2_ag_finish(const CeCommStreams& streams, cudaStream_t caller_s
 cudaError_t ce_tp4_reduce_spans(const Tp4SpanDesc* spans, int num_spans, const IpcGroup& group,
                                 const CeCommStreams& streams, cudaStream_t compute_stream,
                                 cudaEvent_t entry_event = nullptr);
+
+// Deterministic island-order 4-way BF16 sum (((s0 + s1) + s2) + s3) written to dst
+// (comm_tp4_ce.cu).
+cudaError_t launch_bf16_sum4_ordered(const void* s0, const void* s1, const void* s2, const void* s3,
+                                     void* dst, int num_packs, int max_ctas, cudaStream_t stream);
+
+// TP8 two-island (4+4) Stream-MemOp + Copy Engine AllReduce helpers (comm_tp4_ce.cu).
+// All worker streams are forked from entry_event on caller_stream and joined back before return.
+cudaError_t ce_tp8_begin(const CeCommStreams& streams, cudaStream_t caller_stream,
+                         cudaStream_t exec_compute);
+cudaError_t ce_tp8_chunk(char* out_ptr, int64_t chunk_bytes, int chunk_idx, const IpcGroup& group,
+                         const CeCommStreams& streams, cudaEvent_t* gemm_events,
+                         cudaEvent_t* sum4_events, cudaEvent_t* cross_sent_events,
+                         cudaEvent_t* ag_ready_events);
+cudaError_t ce_tp8_finish(const CeCommStreams& streams, cudaStream_t caller_stream,
+                          cudaStream_t exec_compute);
 
 }  // namespace cache_dit::gc_tp
