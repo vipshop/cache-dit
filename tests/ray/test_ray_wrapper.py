@@ -136,6 +136,35 @@ def _toy_init_fn() -> ToyPipeline:
   return ToyPipeline(_toy_transformer())
 
 
+def test_ray_auto_precision_preflight_and_callback_warning(tmp_path, caplog, monkeypatch) -> None:
+  from cache_dit.caching.cache_interface import _enable_cache_with_ray_impl
+  from cache_dit.caching.cache_interface import _validate_ray_quantize_config_serializable
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  plan_path = tmp_path / "plan.json"
+  plan_path.write_text("{}", encoding="utf-8")
+  replay = QuantizeConfig(backend="cache_dit",
+                          quant_type="float8_per_row",
+                          auto_precision={"plan_path": str(plan_path)})
+  _validate_ray_quantize_config_serializable(replay)
+  missing = QuantizeConfig(backend="cache_dit",
+                           quant_type="float8_per_row",
+                           auto_precision={"plan_path": str(tmp_path / "missing.json")})
+  with pytest.raises(ValueError, match="not readable on the Ray driver"):
+    _validate_ray_quantize_config_serializable(missing)
+
+  calibration = lambda module=None, model=None: None
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          auto_precision={"calibration_fn": calibration})
+  monkeypatch.setattr("cache_dit.ray.enable_ray_parallelism", lambda *args, **kwargs: kwargs)
+  with caplog.at_level("WARNING"):
+    result = _enable_cache_with_ray_impl(quantize_config=config)
+  assert result["quantize_config"].get_auto_precision()["calibration_fn"] is calibration
+  assert "auto_precision.calibration_fn is executed symmetrically" in caplog.text
+
+
 def test_parallelism_config_rejects_short_aliases() -> None:
   """ParallelismConfig should require canonical size field names."""
 

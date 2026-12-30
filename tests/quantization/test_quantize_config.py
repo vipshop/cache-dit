@@ -391,6 +391,45 @@ def test_auto_precision_config_validation(monkeypatch: pytest.MonkeyPatch) -> No
   assert fixed.get_auto_precision()["high_quant_type"] == "bf16"
   assert fixed.get_auto_precision()["policy"] == "fixed_role"
 
+  replay = QuantizeConfig(backend="cache_dit",
+                          quant_type="float8_per_row",
+                          auto_precision={"plan_path": "/tmp/auto-plan.json"})
+  assert replay.get_auto_precision() == {
+    "enabled": True,
+    "policy": "replay",
+    "plan_path": "/tmp/auto-plan.json",
+  }
+  explicit_replay = QuantizeConfig(backend="cache_dit",
+                                   quant_type="float8_per_row",
+                                   auto_precision={
+                                     "policy": "replay",
+                                     "plan_path": "/tmp/auto-plan.json",
+                                   })
+  assert explicit_replay.get_auto_precision() == replay.get_auto_precision()
+  import torch
+  from cache_dit.quantization.auto_precision import run_auto_precision
+
+  with pytest.raises(NotImplementedError, match="exact-plan replay execution"):
+    run_auto_precision(torch.nn.Linear(4, 4), replay)
+  for conflict in ({
+      "budget_ratio": 0.2
+  }, {
+      "high_quant_type": "bf16"
+  }, {
+      "calibration_fn": calibration
+  }):
+    with pytest.raises(ValueError, match="plan-generation"):
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="float8_per_row",
+                     auto_precision={
+                       "plan_path": "/tmp/auto-plan.json",
+                       **conflict
+                     })
+  with pytest.raises(ValueError, match="requires plan_path"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="float8_per_row",
+                   auto_precision={"policy": "replay"})
+
   cases = [
     ({
       "auto_precision": "observer"
@@ -474,6 +513,24 @@ def test_auto_precision_config_validation(monkeypatch: pytest.MonkeyPatch) -> No
     QuantizeConfig(backend="cache_dit",
                    quant_type="float8_per_row",
                    auto_precision={"policy": "fixed_role"})
+
+
+def test_auto_precision_plan_path_preflight_without_ray(tmp_path, monkeypatch) -> None:
+  from cache_dit.caching.cache_interface import _validate_auto_precision_plan_path
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  plan_path = tmp_path / "plan.json"
+  plan_path.write_text("{}", encoding="utf-8")
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="float8_per_row",
+                          auto_precision={"plan_path": str(plan_path)})
+  _validate_auto_precision_plan_path(config)
+  missing = QuantizeConfig(backend="cache_dit",
+                           quant_type="float8_per_row",
+                           auto_precision={"plan_path": str(tmp_path / "missing.json")})
+  with pytest.raises(ValueError, match="not readable on the Ray driver"):
+    _validate_auto_precision_plan_path(missing)
 
 
 def test_needs_unified_router_family_selection(monkeypatch: pytest.MonkeyPatch) -> None:

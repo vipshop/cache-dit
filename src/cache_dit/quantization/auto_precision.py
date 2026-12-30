@@ -331,9 +331,12 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
 
   auto = config.get_auto_precision()
   low_type = config.quant_type
+  policy = auto["policy"]
+  if policy == "replay":
+    raise NotImplementedError("auto_precision exact-plan replay execution is not implemented yet; "
+                              "the current release only validates replay configuration.")
   high_type = auto["high_quant_type"]
   budget_ratio = auto["budget_ratio"]
-  policy = auto["policy"]
   from .shard import has_tp_sharded_weights
 
   if has_tp_sharded_weights(module):
