@@ -119,7 +119,8 @@ def _validate_tp_quantize_configs(
     pc for pc in (
       parallelism_config,
       *(getattr(mod, "_parallelism_config", None) for mod in attached_mods),
-    ) if isinstance(pc, ParallelismConfig) and (pc.tp_overlap or pc.tp_sequence_parallel)
+    ) if isinstance(pc, ParallelismConfig) and (
+      pc.tp_overlap or pc.tp_sequence_parallel or pc.tp_enabled())
   ]
   if not par_configs:
     return

@@ -155,6 +155,58 @@ def _check_tp_sp_per_tensor_guard(
       validate_tp_compatibility(tp_sequence_parallel=True, quant_type=qtype)
 
 
+_TP_COLWISE_MODES = frozenset({"col", "colwise", "embedding_colwise"})
+_TP_ROWWISE_MODES = frozenset({"row", "rowwise"})
+
+
+def _all_rank_local_weight_shapes(
+    full_out: int,
+    full_in: int,
+    tp_size: int,
+    mode: str,
+    packed_blocks: tuple[int, ...] = (1, ),
+) -> tuple[tuple[int, int], ...]:
+  """Compute every TP rank's local ``(out_features, in_features)`` from global geometry.
+
+  :param full_out: Full output width before TP sharding.
+  :param full_in: Full input width before TP sharding.
+  :param tp_size: Tensor-parallel world size.
+  :param mode: Shard mode in legacy (``col``/``row``/``replicate``) or native
+    (``colwise``/``rowwise``/``replicate``/``embedding_colwise``) vocabulary.
+  :param packed_blocks: Optional packed QKV block multiplicities along the sharded dim.
+  :returns: Tuple of per-rank local ``(out, in)`` shapes in rank order.
+  """
+  from ...distributed.tensor_parallel.layers import local_chunk_bounds
+
+  if tp_size <= 1:
+    return ((full_out, full_in), )
+  if mode == "replicate":
+    return tuple((full_out, full_in) for _ in range(tp_size))
+  if mode in _TP_COLWISE_MODES:
+    sharded_size, fixed_other = full_out, full_in
+    sharded_dim = 0
+  elif mode in _TP_ROWWISE_MODES:
+    sharded_size, fixed_other = full_in, full_out
+    sharded_dim = 1
+  else:
+    raise ValueError(f"Unsupported TP shard mode for local weight shapes: {mode!r}.")
+
+  blocks = tuple(packed_blocks) if packed_blocks else (1, )
+  total_blocks = sum(blocks)
+  if total_blocks > 0 and sharded_size % total_blocks == 0:
+    unit = sharded_size // total_blocks
+    widths = [
+      sum(local_chunk_bounds(block * unit, tp_size, r)[1] for block in blocks)
+      for r in range(tp_size)
+    ]
+  else:
+    widths = [local_chunk_bounds(sharded_size, tp_size, r)[1] for r in range(tp_size)]
+
+  if sharded_dim == 0:
+    return tuple((width, fixed_other) for width in widths)
+  return tuple((fixed_other, width) for width in widths)
+
+
 def quantize_ao(
   module: torch.nn.Module,
   quantize_config: QuantizeConfig,
@@ -186,6 +238,13 @@ def quantize_ao(
     localized_shards = _localize_dtensor_linears(module)
 
   quant_ctx = QuantizeAOContext.from_config(quantize_config, module, **kwargs)
+  for _, submodule, spec in localized_shards:
+    quant_ctx.tp_local_weight_shapes[id(submodule)] = _all_rank_local_weight_shapes(
+      spec.full_out_features,
+      spec.full_in_features,
+      spec.tp_size,
+      spec.mode,
+    )
   if getattr(module, "_cache_dit_requantize_shards", False):
     module._cache_dit_requantize_shards = False
   # Regional quantization for transformer modules in Diffusers, users can
@@ -325,6 +384,9 @@ class QuantizeAOContext:
   first_quantize_pass_applied: bool = False
   # Maps id(tp_layer.linear) -> (parent_logical_name, *source_layer_names) for zero-DTensor TP.
   tp_linear_names: dict[int, tuple[str, ...]] = dataclasses.field(default_factory=dict)
+  # Maps id(local_linear) -> every TP rank's local (out, in) shape for rank-uniform skip checks.
+  tp_local_weight_shapes: dict[int, tuple[tuple[int, int],
+                                          ...]] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self):
     self.quant_type = self.quant_type.lower()
@@ -447,6 +509,13 @@ class QuantizeAOContext:
       for parent_name, submod in self.module_ref.named_modules():
         if isinstance(submod, TensorParallelLinear):
           self.tp_linear_names[id(submod.linear)] = (parent_name, *submod._source_layer_names)
+          self.tp_local_weight_shapes[id(submod.linear)] = _all_rank_local_weight_shapes(
+            submod.out_features,
+            submod.in_features,
+            submod.runtime.tp_size,
+            submod.shard_spec.mode,
+            getattr(submod.shard_spec, "packed_blocks", (1, )),
+          )
     if self.precision_plan:
       for layer_name, quant_type in self.precision_plan.items():
         quant_type = quant_type.lower()
@@ -823,26 +892,32 @@ def _basic_filter_fn(
       logger.debug(skip_reason)
       return False
 
+    candidate_shapes = (quant_ctx.tp_local_weight_shapes.get(id(m)) or (tuple(m.weight.shape), ))
+
     if curr_quant_type in ("nvfp4", "nvfp4_weight_only"):
-      weight_shape = tuple(m.weight.shape)
-      if weight_shape[-2] % 16 != 0 or weight_shape[-1] % 16 != 0:
-        skip_reason = _skip_reason(f"weight_shape{weight_shape}%16!=0")
+      bad_shape = next((s for s in candidate_shapes if s[-2] % 16 != 0 or s[-1] % 16 != 0), None)
+      if bad_shape is not None:
+        skip_reason = _skip_reason(f"weight_shape{bad_shape}%16!=0")
         quant_ctx.skipped_map[curr_quant_type].append(skip_reason)
         logger.debug(skip_reason)
         return False
-      if (curr_quant_type == "nvfp4"
-          and (weight_shape[-2] <= 64 or (weight_shape[-1] <= 1024 and weight_shape[-2] <= 1024))):
-        skip_reason = _skip_reason(f"weight_shape{weight_shape} is too small")
-        quant_ctx.skipped_map[curr_quant_type].append(skip_reason)
-        logger.debug(skip_reason)
-        return False
+      if curr_quant_type == "nvfp4":
+        small_shape = next(
+          (s for s in candidate_shapes if s[-2] <= 64 or (s[-1] <= 1024 and s[-2] <= 1024)),
+          None,
+        )
+        if small_shape is not None:
+          skip_reason = _skip_reason(f"weight_shape{small_shape} is too small")
+          quant_ctx.skipped_map[curr_quant_type].append(skip_reason)
+          logger.debug(skip_reason)
+          return False
 
     # check blockwise fp8 support for linear layers, if not supported,
     # skip quantization for that layer.
-    if curr_quant_type in [
+    if (curr_quant_type in [
         "float8_per_block",
-    ] and not _check_if_linear_fp8_blockwise_can_support(m):
-      weight_shape = tuple(m.weight.shape)
+    ] and not all(_fp8_blockwise_shape_supported(s) for s in candidate_shapes)):
+      weight_shape = candidate_shapes[0]
       skip_reason = _skip_reason(f"w{weight_shape} % blocksize(128, 128) != 0")
       quant_ctx.skipped_map[curr_quant_type].append(skip_reason)
       logger.debug(skip_reason)
@@ -904,31 +979,23 @@ def _fallback_filter_fn(
   return False
 
 
-def _check_if_linear_fp8_blockwise_can_support(module: torch.nn.Linear) -> bool:
+def _fp8_blockwise_shape_supported(weight_shape: tuple[int, ...]) -> bool:
+  """Return whether a ``(out, in)`` weight shape supports 128x128 blockwise FP8."""
+
   try:
     from torchao.quantization.utils import get_block_size
     from torchao.quantization import PerBlock
   except ImportError:
     return False
 
-  weight_tensor = getattr(module, "weight", None)  # type: torch.Tensor
-  if weight_tensor is None:
-    return False
-
-  # Currently, torchao only supports blockwise FP8 quantization for linear
-  # layers with weight tensors that are divisible by block size (128, 128).
-  # We will check the block size of the weight tensor and skip quantization
-  # if it's not supported. Only '_granularity_is_a_1_128_w_128_128' pattern
-  # is supported now, we will add more patterns in the future once torchao
-  # supports more blockwise FP8 quantization patterns.
   weight_granularity = PerBlock([128, 128])  # hardcode
   try:
-    block_size = get_block_size(weight_tensor.shape, weight_granularity)
+    block_size = get_block_size(weight_shape, weight_granularity)
     logger.debug(f"block_size: {block_size}, weight_granularity.block_size: "
                  f"{weight_granularity.block_size}")
     return block_size == weight_granularity.block_size
   except Exception as e:
-    logger.debug(f"Failed to get block size for module {module}: {e}")
+    logger.debug(f"Failed to get block size for shape {weight_shape}: {e}")
     return False
 
 

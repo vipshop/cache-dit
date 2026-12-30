@@ -272,9 +272,9 @@ class NVFP4Linear(NativeQuantizedLinearMixin, nn.Module):
     """Return the SM120 gc_tp spec for AllReduce overlap, or ``None``.
 
     :param collective: Collective name requested by ``tp_overlap``.
-    :returns: ``TpOverlapLayerSpec`` for ``all_reduce`` on CUDA, else ``None``.
+    :returns: ``TpOverlapLayerSpec`` for ``all_reduce``, else ``None``.
     """
-    if not self.qweight.is_cuda or collective != "all_reduce":
+    if collective != "all_reduce":
       return None
     from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
 

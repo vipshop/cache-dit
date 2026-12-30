@@ -891,6 +891,44 @@ class SVDQPTQCalibrator:
         self.activation_spans[layer_name] = accumulator.finalize()
 
 
+def _validate_few_shot_dtensor_tp(
+  module: nn.Module,
+  quantize_config: QuantizeConfig,
+  candidate_layer_names: list[str] | None = None,
+) -> None:
+  """Reject SVDQ few_shot on legacy DTensor TP weights before hooks are armed.
+
+  Legacy DTensor weights break few_shot smooth-scale computation (data-dependent scalar
+  branching on DTensor) and the few_shot packers for both W4A4 and W8A8. Native zero-DTensor
+  TP layers hold plain local tensors and are intentionally not matched here.
+
+  :param module: Root module being quantized.
+  :param quantize_config: SVDQ quantization config to inspect for ``smooth_strategy``.
+  :param candidate_layer_names: Optional candidate layer names to restrict the check to.
+  """
+  if not quantize_config.is_svdq():
+    return
+  if quantize_config.get_svdq_kwargs().get("smooth_strategy") != "few_shot":
+    return
+  from torch.distributed.tensor import DTensor
+
+  if candidate_layer_names is not None:
+    targets = [_get_named_submodule(module, name) for name in candidate_layer_names]
+  else:
+    targets = [sub for sub in module.modules() if isinstance(sub, nn.Linear)]
+  for target in targets:
+    for sub in target.modules():
+      if not isinstance(sub, nn.Linear):
+        continue
+      weight = sub.weight
+      if isinstance(weight, DTensor) and weight.device_mesh.size() > 1:
+        raise ValueError(
+          "SVDQ few_shot quantization does not support legacy DTensor tensor parallel weights "
+          f"(found DTensor weight on mesh size {weight.device_mesh.size()}). Use native "
+          "zero-DTensor tensor parallel (e.g. tp_overlap=True / tp_sequence_parallel=True for "
+          "W8A8 few_shot) or disable few_shot.")
+
+
 @dataclasses.dataclass
 class SVDQFewShotRuntimeController:
   """Defer SVDQ DQ materialization until enough runtime activations are observed.
@@ -955,6 +993,11 @@ class SVDQFewShotRuntimeController:
     return output
 
   def arm(self) -> nn.Module:
+    _validate_few_shot_dtensor_tp(
+      self.context.root_module,
+      self.context.quantize_config,
+      self.context.candidate_layer_names,
+    )
     if "" in self.context.candidate_layer_names:
       raise NotImplementedError(
         "SVDQuant few-shot DQ does not support quantizing a root nn.Linear directly; wrap it in a "

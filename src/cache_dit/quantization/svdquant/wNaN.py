@@ -57,6 +57,8 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
   quantize_device = _resolve_svdq_quantize_device(module, kwargs)
   is_dq = quantize_config.is_svdq_dq()
   if is_dq and quantize_config.is_svdq_dq_few_shot():
+    from .ptq import _validate_few_shot_dtensor_tp
+    _validate_few_shot_dtensor_tp(module, quantize_config, context.candidate_layer_names)
     from .ptq import SVDQFewShotRuntimeController
     controller = SVDQFewShotRuntimeController(
       context=context,
