@@ -576,6 +576,66 @@ def test_auto_precision_native_tp_budget_uses_global_weight(monkeypatch) -> None
     collect_auto_meta(model, config, "nvfp4", "float8_per_row")
 
 
+def test_auto_precision_exact_plan_roundtrip(tmp_path, monkeypatch) -> None:
+  import copy
+  import importlib.util
+  import json
+  import torch
+  from torch import nn
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.precision_plan import collect_auto_meta
+
+  spec = importlib.util.find_spec("cache_dit.quantization.auto_precision_plan")
+  assert spec is not None, "exact auto-precision plan module is missing"
+  from cache_dit.quantization.auto_precision_plan import build_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import load_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import validate_auto_precision_plan
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr("cache_dit.quantization.precision_plan._check_cuda_gate", lambda *_a: None)
+
+  class ExactToy(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+      self.single_transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+
+  model = ExactToy()
+  config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4", regional_quantize=False)
+  metas = collect_auto_meta(model, config, "nvfp4", "bf16")
+  plan = build_auto_precision_plan(model,
+                                   metas,
+                                   "nvfp4", {"transformer_blocks.0": "bf16"},
+                                   {"single_transformer_blocks.0": "nvfp4"},
+                                   report={"budget_ratio": 0.2})
+  path = tmp_path / "plan.json"
+  dump_auto_precision_plan(path, plan)
+  loaded = load_auto_precision_plan(path)
+  assert loaded == plan
+  assert validate_auto_precision_plan(model, config, loaded) == loaded
+  with pytest.raises(ValueError, match="topology"):
+    validate_auto_precision_plan(model, config, loaded, topology={"world_size": 2})
+  with pytest.raises(ValueError, match="not.*Sequential|built for"):
+    validate_auto_precision_plan(nn.Sequential(), config, loaded)
+
+  changed = copy.deepcopy(loaded)
+  changed["candidate_layers"] = sorted(set(changed["candidate_layers"]) | {"new.layer"})
+  with pytest.raises(ValueError, match="candidate set changed"):
+    validate_auto_precision_plan(model, config, changed)
+
+  duplicate = tmp_path / "duplicate.json"
+  duplicate.write_text('{"format_version": 1, "format_version": 1}', encoding="utf-8")
+  with pytest.raises(ValueError, match="Duplicate JSON key"):
+    load_auto_precision_plan(duplicate)
+  unsafe = copy.deepcopy(plan)
+  unsafe["report"]["calibration_fn"] = lambda: None
+  with pytest.raises(ValueError, match="JSON-safe"):
+    dump_auto_precision_plan(tmp_path / "unsafe.json", unsafe)
+  assert json.loads(path.read_text())["match"] == "exact"
+
+
 def test_needs_unified_router_family_selection(monkeypatch: pytest.MonkeyPatch) -> None:
   from cache_dit.quantization.backend import QuantizeBackend
   from cache_dit.quantization.precision_plan import needs_unified_router
