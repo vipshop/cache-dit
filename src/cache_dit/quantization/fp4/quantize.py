@@ -1,5 +1,7 @@
 """Online NVFP4 quantization workflow for cache-dit's native backend."""
 
+from typing import NamedTuple
+
 import torch
 from torch import nn
 
@@ -13,6 +15,21 @@ from .linear import NVFP4WeightOnlyLinear
 logger = init_logger(__name__)
 
 _NVFP4_SUPPORTED_TYPES = frozenset({"nvfp4", "nvfp4_weight_only"})
+_FUSED_TP_ERROR = ("fp4_fused_mlp=True is not supported with TP-sharded native NVFP4 layers: "
+                   "fused MLP passes call quantized GEMMs directly and bypass the per-layer "
+                   "rowwise all-reduce.")
+_OBSERVER_TP_ERROR = ("QuantizeObserver is not supported with TP-sharded native NVFP4 "
+                      "layers.")
+
+
+class _Nvfp4Target(NamedTuple):
+  region: nn.Module
+  local_name: str
+  full_name: str
+  quant_type: str
+  is_tp: bool
+  is_dtensor: bool
+  is_sharded_dtensor: bool
 
 
 def _supported_reason(linear: nn.Linear) -> str | None:
@@ -25,10 +42,27 @@ def _supported_reason(linear: nn.Linear) -> str | None:
   weight = getattr(linear, "weight", None)
   if weight is None or weight.dim() != 2:
     return "weight is not 2D"
-  if type(weight).__name__ == "DTensor":
-    return "DTensor/TP weights are not supported by cache-dit NVFP4"
   if weight.dtype != torch.bfloat16:
     return f"weight dtype {weight.dtype} != bfloat16"
+
+  # Keep function-local so tests can monkeypatch torch.distributed.tensor.DTensor.
+  from torch.distributed.tensor import DTensor
+
+  if isinstance(weight, DTensor):
+    placements = tuple(weight.placements or ())
+    if len(placements) != 1:
+      return f"Unsupported DTensor placements {placements!r} for native NVFP4"
+    placement = placements[0]
+    # Older PyTorch _StridedShard inherits Shard.is_shard; reject strided layouts explicitly.
+    if getattr(placement, "split_factor", None) is not None:
+      return f"Unsupported DTensor placement {placement!r} for native NVFP4"
+    if not (placement.is_shard(0) or placement.is_shard(1) or placement.is_replicate()):
+      return f"Unsupported DTensor placement {placement!r} for native NVFP4"
+    if placement.is_shard(0):
+      tp_size = weight.device_mesh.size()
+      full_out = getattr(linear, "out_features", 0)
+      if tp_size > 1 and full_out % tp_size != 0:
+        return f"Column-wise out_features {full_out} is not divisible by TP size {tp_size}"
   return None
 
 
@@ -63,18 +97,18 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
                    module.__class__.__name__)
     return module
 
+  # Keep function-local so tests can monkeypatch torch.distributed.tensor.DTensor.
+  from torch.distributed.tensor import DTensor
+
   from ...distributed.tensor_parallel.layers import TensorParallelLinear
   from ...distributed.tensor_parallel.sharding import replace_submodule
+  from ..native_shard import quantize_fp4_linear
 
   # TODO(tp-sp): support TP-sharded native NVFP4 layers in fp4_fused_mlp passes.
   if quantize_config.fp4_fused_mlp and any(
       isinstance(submod, TensorParallelLinear) for submod in module.modules()):
-    raise ValueError("fp4_fused_mlp=True is not supported with TP-sharded native NVFP4 layers: "
-                     "fused MLP passes call quantized GEMMs directly and bypass the per-layer "
-                     "rowwise all-reduce.")
+    raise ValueError(_FUSED_TP_ERROR)
 
-  observer = QuantizeObserver(getattr(quantize_config, "observer", None))
-  observer_refs = observer.capture_references(module)
   repeated_blocks = getattr(module, "_repeated_blocks", None) or quantize_config.repeated_blocks
   plan = dict(quantize_config.precision_plan or {})
   for quant_type in plan.values():
@@ -83,13 +117,27 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
                        f"only supports {sorted(_NVFP4_SUPPORTED_TYPES)}.")
   excluded = list(quantize_config.exclude_layers or [])
   filter_fn = quantize_config.filter_fn
-  quantized_layers: list[str] = []
+
+  if quantize_config.regional_quantize:
+    if not repeated_blocks:
+      logger.warning(
+        "%s declares no repeated blocks; cache-dit NVFP4 will quantize the whole "
+        "module. Set repeated_blocks explicitly to keep regional scoping.",
+        module.__class__.__name__)
+      regions: list[tuple[str, nn.Module]] = [("", module)]
+    else:
+      regions = [(name, submodule) for name, submodule in module.named_modules()
+                 if submodule.__class__.__name__ in repeated_blocks]
+      if not regions:
+        raise ValueError(f"Regional cache-dit NVFP4 found no blocks matching {repeated_blocks}.")
+  else:
+    regions = [("", module)]
+
+  targets: list[_Nvfp4Target] = []
   skipped_layers: dict[str, str] = {}
   seen_linears: set[int] = set()
   num_linear = 0
-
-  def quantize_region(region: nn.Module, prefix: str) -> None:
-    nonlocal num_linear
+  for prefix, region in regions:
     for local_name, full_name, child, inner, candidate_names in iter_quantizable_linears(
         region, prefix, seen_linears):
       num_linear += 1
@@ -105,39 +153,52 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
         skipped_layers[full_name] = reason
         logger.warning("[FP4] skipping %s: %s", full_name, reason)
         continue
-      linear_cls = (NVFP4WeightOnlyLinear if quant_type == "nvfp4_weight_only" else NVFP4Linear)
-      replacement = linear_cls.from_linear(inner)
-      if isinstance(child, TensorParallelLinear):
-        child.replace_local_linear(replacement)
-      else:
-        replace_submodule(region, local_name, replacement)
-      quantized_layers.append(full_name)
+      is_tp = isinstance(child, TensorParallelLinear)
+      weight = getattr(inner, "weight", None)
+      is_dtensor = isinstance(weight, DTensor)
+      is_sharded_dtensor = is_dtensor and weight.device_mesh.size() > 1
+      # Keep only paths/metadata here: holding old linear modules in this list keeps every
+      # original BF16 weight alive until the last layer is replaced and doubles peak memory.
+      targets.append(
+        _Nvfp4Target(region, local_name, full_name, quant_type, is_tp, is_dtensor,
+                     is_sharded_dtensor))
 
-  if quantize_config.regional_quantize:
-    if not repeated_blocks:
-      logger.warning(
-        "%s declares no repeated blocks; cache-dit NVFP4 will quantize the whole "
-        "module. Set repeated_blocks explicitly to keep regional scoping.",
-        module.__class__.__name__)
-      quantize_region(module, "")
-    else:
-      blocks = [(name, submodule) for name, submodule in module.named_modules()
-                if submodule.__class__.__name__ in repeated_blocks]
-      if not blocks:
-        raise ValueError(f"Regional cache-dit NVFP4 found no blocks matching {repeated_blocks}.")
-      for name, block in blocks:
-        quantize_region(block, name)
-  else:
-    quantize_region(module, "")
-
-  logger.info("[FP4] Quantized %d/%d linear layers with %s (cache_dit backend); "
-              "%d skipped.", len(quantized_layers), num_linear, quantize_config.quant_type,
-              len(skipped_layers))
-  if not quantized_layers:
+  if not targets:
     reasons = "; ".join(f"{name}: {reason}" for name, reason in list(skipped_layers.items())[:5])
     raise ValueError(
       "cache-dit NVFP4 did not quantize any linear layer. Check repeated_blocks/"
       f"exclude_layers/precision_plan. First skip reasons: {reasons or 'no linear found'}.")
+
+  observer = QuantizeObserver(getattr(quantize_config, "observer", None))
+  style_flags = getattr(module, "_tp_layer_style_flags", {})
+
+  if quantize_config.fp4_fused_mlp and any(target.is_sharded_dtensor for target in targets):
+    raise ValueError(_FUSED_TP_ERROR)
+  # capture_references walks every linear module, so reject sharded DTensor weights even if excluded.
+  if observer.enabled and any(
+      isinstance(getattr(submod, "weight", None), DTensor) and submod.weight.device_mesh.size() > 1
+      for submod in module.modules()):
+    raise NotImplementedError(_OBSERVER_TP_ERROR)
+  observer_refs = observer.capture_references(module)
+  quantized_layers: list[str] = []
+  for target in targets:
+    linear_cls = (NVFP4WeightOnlyLinear
+                  if target.quant_type == "nvfp4_weight_only" else NVFP4Linear)
+    if target.is_tp:
+      child = target.region.get_submodule(target.local_name)
+      child.replace_local_linear(linear_cls.from_linear(child.linear))
+    else:
+      source = target.region.get_submodule(target.local_name)
+      if target.is_dtensor:
+        replacement = quantize_fp4_linear(source, target.quant_type, style_flags, target.full_name)
+      else:
+        replacement = linear_cls.from_linear(source)
+      replace_submodule(target.region, target.local_name, replacement)
+    quantized_layers.append(target.full_name)
+
+  logger.info("[FP4] Quantized %d/%d linear layers with %s (cache_dit backend); "
+              "%d skipped.", len(quantized_layers), num_linear, quantize_config.quant_type,
+              len(skipped_layers))
 
   module._is_quantized = True
   module._quantize_config = quantize_config
@@ -148,12 +209,12 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   if quantize_config.fp4_fused_mlp:
     from .passes import apply_fused_mlp_passes
 
-    targets = apply_fused_mlp_passes(module)
-    total = sum(targets.values())
+    fused_targets = apply_fused_mlp_passes(module)
+    total = sum(fused_targets.values())
     if total == 0:
       raise ValueError("fp4_fused_mlp=True found no supported GELU or SwiGLU MLP structures.")
-    module._fp4_fused_mlp_targets = targets
-    logger.info("[FP4] Applied fused MLP passes to %d target(s): %s.", total, targets)
+    module._fp4_fused_mlp_targets = fused_targets
+    logger.info("[FP4] Applied fused MLP passes to %d target(s): %s.", total, fused_targets)
   if observer_refs:
     observer.attach(module, observer_refs)
   return module

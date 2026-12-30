@@ -1,8 +1,10 @@
-"""Local-shard lifecycle for cache-dit native FP8/NVFP4 checkpoints under TP.
+"""Local-shard lifecycle and online quantization helpers for native TP on DTensor models.
 
 The native quantized modules (``QW8A8Linear`` / ``NVFP4Linear``) keep packed buffers instead of a
-``weight`` parameter, so DTensor cannot shard them. The loader densifies them to bf16, the regular
-TP plan shards those weights, and each rank re-quantizes its local shard with the native kernels.
+``weight`` parameter, so DTensor cannot shard them. For serialized checkpoints the loader densifies
+them to bf16, the regular TP plan shards those weights, and each rank re-quantizes its local shard
+with the native kernels. For online quantization after TP sharding, :func:`quantize_fp4_linear`
+quantizes each rank's local ``DTensor`` shard directly into the same local-shard modules.
 
 This module serves the default legacy PyTorch DTensor TP path; the native zero-DTensor TP runtime
 uses ``quantization/shard.py`` for its corresponding helpers.
@@ -36,6 +38,7 @@ __all__ = [
   "NVFP4ShardLinear",
   "NVFP4WeightOnlyShardLinear",
   "dequantize_native_weights",
+  "quantize_fp4_linear",
   "requantize_native_shards",
 ]
 
@@ -80,6 +83,9 @@ def dequantize_native_weights(module: torch.nn.Module) -> int:
   for full_name, parent, child_name, child in _iter_named_children(module):
     if not isinstance(child, (QW8A8Linear, NVFP4Linear)):
       continue
+    if isinstance(child, TpShardLinearMixin):
+      raise ValueError("Cannot densify TP local-shard native layers for runtime re-sharding; "
+                       "re-apply TP from an unquantized model or a pre-sharded checkpoint.")
     dense_weight = child.dequantize_weight()
     dense = torch.nn.Linear(
       child.in_features,
@@ -145,10 +151,38 @@ class NVFP4WeightOnlyShardLinear(NVFP4WeightOnlyLinear, TpShardLinearMixin):
       return finalize_non_rowwise_output(out, spec)
 
     local_x = slice_rowwise_input(x, spec)
-    out = self._forward_weight_only(local_x, None)
+    out = self._forward_weight_only(local_x, None).contiguous()
     dist.all_reduce(out, op=dist.ReduceOp.SUM, group=spec.group)
     bias = None if self.bias is None else self.bias[:self.out_features]
     return out if bias is None else out + bias
+
+
+def quantize_fp4_linear(
+  linear: torch.nn.Linear,
+  quant_type: str,
+  style_flags: dict[str, tuple[bool, bool]],
+  full_name: str,
+) -> NVFP4Linear:
+  """Quantize a plain or DTensor TP-sharded BF16 ``nn.Linear`` into a native NVFP4 layer.
+
+  :param linear: Source linear layer; a ``DTensor`` weight is localized to its rank-local shard.
+  :param quant_type: Either ``"nvfp4"`` (W4A4) or ``"nvfp4_weight_only"``.
+  :param style_flags: Per-layer ``(input_replicate, output_replicate)`` flags from the TP planner.
+  :param full_name: Absolute module path used to resolve ``style_flags``.
+  :returns: ``NVFP4Linear`` / ``NVFP4WeightOnlyLinear`` or their TP local-shard subclass.
+  """
+  if quant_type not in ("nvfp4", "nvfp4_weight_only"):
+    raise ValueError("quantize_fp4_linear expects 'nvfp4' or 'nvfp4_weight_only', "
+                     f"got {quant_type!r}.")
+  source, spec = localize_linear(linear, style_flags, full_name)
+  weight_only = quant_type == "nvfp4_weight_only"
+  if spec is None:
+    linear_cls = NVFP4WeightOnlyLinear if weight_only else NVFP4Linear
+    return linear_cls.from_linear(source)
+  shard_cls = NVFP4WeightOnlyShardLinear if weight_only else NVFP4ShardLinear
+  replacement = shard_cls.from_linear(source)
+  replacement._init_tp_shard(spec)
+  return replacement
 
 
 def requantize_native_shards(module: torch.nn.Module) -> int:
@@ -172,17 +206,9 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
     elif kind == "fp8_wo":
       quantized = quantize_fp8_linear(child, "per_row", style_flags, full_name, weight_only=True)
     elif kind == "fp4_wo":
-      source, spec = localize_linear(child, style_flags, full_name)
-      quantized = (NVFP4WeightOnlyLinear.from_linear(source)
-                   if spec is None else NVFP4WeightOnlyShardLinear.from_linear(source))
-      if spec is not None:
-        quantized._init_tp_shard(spec)
+      quantized = quantize_fp4_linear(child, "nvfp4_weight_only", style_flags, full_name)
     else:
-      source, spec = localize_linear(child, style_flags, full_name)
-      quantized = (NVFP4Linear.from_linear(source)
-                   if spec is None else NVFP4ShardLinear.from_linear(source))
-      if spec is not None:
-        quantized._init_tp_shard(spec)
+      quantized = quantize_fp4_linear(child, "nvfp4", style_flags, full_name)
     sharded = sharded or isinstance(quantized, TpShardLinearMixin)
     replace_submodule(module, full_name, quantized)
     replaced += 1
