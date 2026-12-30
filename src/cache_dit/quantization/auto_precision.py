@@ -798,12 +798,13 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
         groups_to_run[low_type] = low_names
       if high_type != "bf16" and high_names:
         groups_to_run[high_type] = high_names
+      uses_nvfp4 = _uses_nvfp4_layers(low_type, high_type, low_names, high_names)
       effective = dataclasses.replace(config,
                                       auto_precision=None,
                                       precision_plan=None,
                                       exclude_layers=exclude_layers,
-                                      fp4_kwargs=(config.fp4_kwargs if _uses_nvfp4_layers(
-                                        low_type, high_type, low_names, high_names) else None))
+                                      _auto_precision_has_nvfp4=uses_nvfp4,
+                                      fp4_kwargs=config.fp4_kwargs if uses_nvfp4 else None)
       auto_result = {
         "policy":
         policy,
@@ -960,12 +961,13 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
         fp8_skip.update(high_skip)
       else:
         fp4_skip.update(high_skip)
+    uses_nvfp4 = _uses_nvfp4_layers(low_type, high_type, remaining_low, high_names)
     effective = dataclasses.replace(config,
                                     auto_precision=None,
                                     precision_plan=None,
                                     exclude_layers=exclude_layers,
-                                    fp4_kwargs=(config.fp4_kwargs if _uses_nvfp4_layers(
-                                      low_type, high_type, remaining_low, high_names) else None))
+                                    _auto_precision_has_nvfp4=uses_nvfp4,
+                                    fp4_kwargs=config.fp4_kwargs if uses_nvfp4 else None)
     set_mixed_metadata(module, effective, fp8_layers, fp8_skip, fp4_layers, fp4_skip)
     auto_result = {
       "policy":

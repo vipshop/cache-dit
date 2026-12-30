@@ -1008,6 +1008,14 @@ def save_quantized_component(
   component_dir = Path(component_dir)
   component_dir.mkdir(parents=True, exist_ok=True)
   kind = _serialization_kind(config)
+  snapshot_config = config
+  if getattr(module, "_auto_precision_plan", None) is not None:
+    snapshot_config = getattr(module, "_quantize_config", None)
+    if not isinstance(snapshot_config, QuantizeConfig):
+      raise ValueError("Auto-precision component is missing its effective quantization config.")
+    if (snapshot_config.backend != config.backend
+        or snapshot_config.quant_type != config.quant_type):
+      raise ValueError("Auto-precision component config does not match its effective base type.")
   manifest = {
     "format": _COMPONENT_FORMAT,
     "version": _MANIFEST_VERSION,
@@ -1016,7 +1024,7 @@ def save_quantized_component(
     "quant_type": config.quant_type,
     "serialization": kind,
     "class": _class_ref(type(module)),
-    "quantize_config": _config_snapshot(config),
+    "quantize_config": _config_snapshot(snapshot_config),
   }
   if tp_plan is not None:
     manifest["tp_plan"] = tp_plan

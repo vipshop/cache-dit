@@ -87,6 +87,7 @@ def execute_auto_precision_plan(module: nn.Module, config: Any, plan: Mapping[st
                                   auto_precision=None,
                                   precision_plan=None,
                                   exclude_layers=list(config.exclude_layers or []),
+                                  _auto_precision_has_nvfp4=uses_nvfp4,
                                   fp4_kwargs=config.fp4_kwargs if uses_nvfp4 else None)
   set_mixed_metadata(module, effective, fp8_layers, fp8_skipped, fp4_layers, fp4_skipped)
   actual_fp8 = list(getattr(module, "_fp8_quantized_layers", ()))
