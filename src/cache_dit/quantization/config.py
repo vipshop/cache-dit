@@ -82,7 +82,7 @@ _SVDQ_FEW_SHOT_RELAX_STRATEGIES = ("fixed", "top", "auto", "stable_auto", "power
 _SVDQ_FEW_SHOT_RELAX_WARN_THRESHOLD = 3.0
 _FP4_WEIGHT_SCALE_SEARCHES = ("rtn", "4o6")
 _AUTO_PRECISION_KEYS = ("enabled", "high_quant_type", "budget_ratio", "policy", "calibration_fn",
-                        "plan_path")
+                        "plan_path", "budget_scope")
 _AUTO_PRECISION_POLICIES = ("observer", "fixed_role", "replay")
 _FP4_KWARGS_DEFAULTS: dict[str, Any] = {
   # Offline weight block-scale packing for native NVFP4 layers. It only changes the
@@ -473,7 +473,8 @@ def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
   if policy == "replay":
     if plan_path is None:
       raise ValueError("auto_precision policy='replay' requires plan_path.")
-    conflicts = sorted(provided & {"calibration_fn", "high_quant_type", "budget_ratio"})
+    conflicts = sorted(provided
+                       & {"calibration_fn", "high_quant_type", "budget_ratio", "budget_scope"})
     if conflicts:
       raise ValueError("auto_precision replay takes all plan-generation options from plan_path; "
                        f"do not also provide {conflicts}.")
@@ -488,6 +489,15 @@ def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
     "policy": policy,
     "calibration_fn": None,
   }
+  if "budget_scope" in auto_precision:
+    value = auto_precision["budget_scope"]
+    if not isinstance(value, str):
+      raise TypeError(f"auto_precision['budget_scope'] must be a str, got {type(value)}.")
+    normalized = value.strip().lower()
+    if normalized not in ("eligible", "total"):
+      raise ValueError("auto_precision['budget_scope'] must be 'eligible' or 'total', "
+                       f"got {value!r}.")
+    resolved["budget_scope"] = normalized
   if "high_quant_type" in auto_precision:
     value = auto_precision["high_quant_type"]
     if not isinstance(value, str):

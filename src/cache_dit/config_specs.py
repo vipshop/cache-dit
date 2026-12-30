@@ -322,7 +322,8 @@ def _auto_precision(value: Any) -> Dict[str, Any]:
   else:
     raise ValueError(f"expects key=value options separated by '+' or a mapping, got {value!r}.")
 
-  allowed = ("enabled", "high_quant_type", "budget_ratio", "policy", "calibration_fn", "plan_path")
+  allowed = ("enabled", "high_quant_type", "budget_ratio", "policy", "calibration_fn", "plan_path",
+             "budget_scope")
   result: Dict[str, Any] = {}
   for key, raw in pairs:
     k = str(key).strip().lower()
@@ -349,7 +350,7 @@ def _auto_precision(value: Any) -> Dict[str, Any]:
       text = str(raw).strip()
       if not text or (k == "plan_path" and text.lower() in _NULL_WORDS):
         raise ValueError(f"auto_precision {k} must be a non-empty value.")
-      result[k] = text.lower() if k in ("high_quant_type", "policy") else text
+      result[k] = text.lower() if k in ("high_quant_type", "policy", "budget_scope") else text
 
   if result.get("enabled", True):
     policy = result.get("policy")

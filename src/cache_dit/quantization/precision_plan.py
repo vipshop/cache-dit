@@ -157,6 +157,22 @@ def _is_excluded(candidate_names: tuple[str, ...], excluded: list[str]) -> bool:
   return any(pattern in name for pattern in excluded for name in candidate_names)
 
 
+def _global_weight_num_params(child: nn.Module, inner: nn.Module, full_name: str) -> int:
+  """Return global weight elements, never a native-TP local shard count."""
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  if isinstance(child, TensorParallelLinear):
+    spec = child.shard_spec
+    full_in = int(spec.full_in_features or 0)
+    full_out = int(spec.full_out_features or 0)
+    if full_in <= 0 or full_out <= 0:
+      raise ValueError(f"TP layer {full_name!r} has no valid full_in_features/full_out_features; "
+                       "cannot compute a global parameter budget.")
+    return full_in * full_out
+  weight = getattr(inner, "weight", None)
+  return int(weight.numel()) if weight is not None else 0
+
+
 def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dict[str, list[str]],
                           supports: dict[str, dict[str, bool]]) -> dict[str, LayerMeta]:
   """Resolve plan targets and collect metadata without retaining layer modules."""
@@ -181,8 +197,7 @@ def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dic
       continue
     if config.filter_fn is not None and not config.filter_fn(inner, full_name):
       continue
-    weight = getattr(inner, "weight", None)
-    num_params = int(weight.numel()) if weight is not None else 0
+    num_params = _global_weight_num_params(child, inner, full_name)
     parent_path, _, leaf_name = full_name.rpartition(".")
     if qtype not in _CACHE_DIT_NATIVE_TYPES:
       raise ValueError(f"precision_plan resolves {full_name!r} to unsupported quant_type "
@@ -225,8 +240,7 @@ def collect_auto_meta(module: nn.Module, config: QuantizeConfig, low_type: str,
       continue
     if config.filter_fn is not None and not config.filter_fn(inner, full_name):
       continue
-    weight = getattr(inner, "weight", None)
-    num_params = int(weight.numel()) if weight is not None else 0
+    num_params = _global_weight_num_params(child, inner, full_name)
     parent_path, _, leaf_name = full_name.rpartition(".")
     low_reason = layer_support_reason(child, inner, low_type)
     high_reason = (None if high_type == "bf16" else layer_support_reason(child, inner, high_type))

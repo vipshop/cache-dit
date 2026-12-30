@@ -92,7 +92,8 @@ def test_quantize_config_auto_precision_cli(monkeypatch: pytest.MonkeyPatch, tmp
   monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
   args = resolve([
     "--quantize-config",
-    "nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=bf16+budget_ratio=0.25",
+    "nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=bf16+budget_ratio=0.25+"
+    "budget_scope=total",
   ])
   qcfg = build_quantize_config(args)
   assert qcfg.get_auto_precision() == {
@@ -101,6 +102,7 @@ def test_quantize_config_auto_precision_cli(monkeypatch: pytest.MonkeyPatch, tmp
     "budget_ratio": 0.25,
     "policy": "fixed_role",
     "calibration_fn": None,
+    "budget_scope": "total",
   }
 
   plan_path = str(tmp_path / "plan.json")

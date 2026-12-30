@@ -390,6 +390,21 @@ def test_auto_precision_config_validation(monkeypatch: pytest.MonkeyPatch) -> No
                          })
   assert fixed.get_auto_precision()["high_quant_type"] == "bf16"
   assert fixed.get_auto_precision()["policy"] == "fixed_role"
+  scoped = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "bf16",
+                            "budget_scope": "total",
+                          })
+  assert scoped.get_auto_precision()["budget_scope"] == "total"
+  with pytest.raises(ValueError, match="budget_scope"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "policy": "fixed_role",
+                     "budget_scope": "invalid",
+                   })
 
   replay = QuantizeConfig(backend="cache_dit",
                           quant_type="float8_per_row",
@@ -417,6 +432,8 @@ def test_auto_precision_config_validation(monkeypatch: pytest.MonkeyPatch) -> No
       "high_quant_type": "bf16"
   }, {
       "calibration_fn": calibration
+  }, {
+      "budget_scope": "total"
   }):
     with pytest.raises(ValueError, match="plan-generation"):
       QuantizeConfig(backend="cache_dit",
@@ -533,6 +550,32 @@ def test_auto_precision_plan_path_preflight_without_ray(tmp_path, monkeypatch) -
     _validate_auto_precision_plan_path(missing)
 
 
+def test_auto_precision_native_tp_budget_uses_global_weight(monkeypatch) -> None:
+  from types import SimpleNamespace
+  import torch
+  from torch import nn
+  from cache_dit.distributed.tensor_parallel.layers import TensorParallelLinear
+  from cache_dit.distributed.tensor_parallel.plans import ActivationLayout
+  from cache_dit.distributed.tensor_parallel.plans import LinearShardSpec
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.precision_plan import collect_auto_meta
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr("cache_dit.quantization.precision_plan._check_cuda_gate", lambda *_a: None)
+  inner = nn.Linear(8, 6, bias=False, dtype=torch.bfloat16)
+  spec = LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=12)
+  wrapper = TensorParallelLinear(inner, SimpleNamespace(tp_size=2), spec, ActivationLayout())
+  model = nn.Module()
+  model.proj = wrapper
+  config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4", regional_quantize=False)
+  metas = collect_auto_meta(model, config, "nvfp4", "float8_per_row")
+  assert metas["proj"].num_params == 96
+
+  wrapper.shard_spec = LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=0)
+  with pytest.raises(ValueError, match="global parameter budget"):
+    collect_auto_meta(model, config, "nvfp4", "float8_per_row")
+
+
 def test_needs_unified_router_family_selection(monkeypatch: pytest.MonkeyPatch) -> None:
   from cache_dit.quantization.backend import QuantizeBackend
   from cache_dit.quantization.precision_plan import needs_unified_router
@@ -630,6 +673,34 @@ def test_auto_precision_role_grouping_and_selection() -> None:
   assert [group.name for group in selected] == ["b", "c"]
   assert budget == 57
   assert used == 55
+
+  eligible = synthetic[1:]
+  selected, budget, used = select_groups(synthetic,
+                                         0.5, {
+                                           "a": 0.9,
+                                           "b": 0.8,
+                                           "c": 0.1
+                                         },
+                                         "observer",
+                                         eligible_groups=eligible,
+                                         budget_scope="eligible")
+  assert [group.name for group in selected] == ["c"]
+  assert budget == 27
+  assert used == 25
+  selected, budget, used = select_groups(synthetic,
+                                         0.5, {
+                                           "a": 0.9,
+                                           "b": 0.8,
+                                           "c": 0.1
+                                         },
+                                         "observer",
+                                         eligible_groups=eligible,
+                                         budget_scope="total")
+  assert [group.name for group in selected] == ["b", "c"]
+  assert budget == 57
+  assert used == 55
+  with pytest.raises(ValueError, match="budget_scope"):
+    select_groups(synthetic, 0.5, budget_scope="unknown")
 
   # fixed_role favors later blocks; a 50% budget selects exactly all block-1 groups.
   selected, _, used = select_groups(groups, 0.5, None, "fixed_role")
