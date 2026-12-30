@@ -675,12 +675,12 @@ def _load_streaming_native_tensors(
 ) -> None:
   from safetensors import safe_open
 
-  from .streaming.journal import validate_streaming_spec
-  from .streaming.writer import storage_tensor_sha256
+  from .streaming.journal import _validate_streaming_spec_metadata
+  from .streaming.writer import verify_streaming_tensor_sha256
 
   # Validate every key and its metadata before mutating the shell. Hashing is deferred to the
   # assignment pass below so each tensor is read exactly once, never skipped.
-  index = validate_streaming_spec(manifest, component_dir, _metadata_only=True)
+  index = _validate_streaming_spec_metadata(manifest, component_dir)
   weight_files = list(manifest["streaming"]["weight_files"])
   normalized: dict[str, tuple[str, Mapping[str, Any]]] = {}
   for raw_key, meta in index["tensors"].items():
@@ -702,23 +702,26 @@ def _load_streaming_native_tensors(
   from .native_guard import native_component_load
 
   with native_component_load():
+    hashed: set[str] = set()
     for file_name in weight_files:
       file_path = component_dir / file_name
       with safe_open(str(file_path), framework="pt", device="cpu") as handle:
         for raw_key in index_files[file_name]:
           mapped = key_map.get(raw_key, raw_key)
-          try:
-            tensor = handle.get_tensor(raw_key)
-            actual_sha256 = storage_tensor_sha256(tensor)
-          except Exception as exc:
-            raise ValueError(f"Streaming weight file {file_path} tensor {raw_key!r} cannot be "
-                             f"read and hashed: {exc}") from exc
-          expected_sha256 = index["tensors"][raw_key]["sha256"]
-          if actual_sha256 != expected_sha256:
-            raise ValueError(f"Streaming weight file {file_path} tensor {raw_key!r} SHA-256 "
-                             f"mismatch: index={expected_sha256}, actual={actual_sha256}.")
+          tensor = verify_streaming_tensor_sha256(
+            handle,
+            raw_key,
+            index["tensors"][raw_key]["sha256"],
+            context=f"Streaming weight file {file_path} tensor",
+          )
+          hashed.add(raw_key)
           _assign_streaming_native_tensor(module, mapped, tensor, buffer_layers, storage_dtypes)
           del tensor
+    expected_hashed = set(index["tensors"])
+    if hashed != expected_hashed:
+      raise ValueError(f"Streaming native load did not hash every indexed tensor: "
+                       f"missing={sorted(expected_hashed - hashed)[:8]}, "
+                       f"unexpected={sorted(hashed - expected_hashed)[:8]}")
 
 
 def _load_native_component(
@@ -1579,11 +1582,11 @@ def _validate_pipeline_streaming_block(manifest: Mapping[str, Any], root: Path) 
     if len(rank_dirs) != component_tp:
       raise ValueError(f"Streaming entry for component {name!r} at {root} has {len(rank_dirs)} "
                        f"rank_dirs, expected exactly tp_size={component_tp}.")
+    for rank_dir in rank_dirs:
+      _quantized_artifact_path(root, rank_dir)
     if len(set(rank_dirs)) != len(rank_dirs):
       raise ValueError(f"Streaming entry for component {name!r} at {root} has duplicate "
                        "rank_dirs.")
-    for rank_dir in rank_dirs:
-      _quantized_artifact_path(root, rank_dir)
     digest = entry.get("digest")
     if not isinstance(digest, str) or not digest:
       raise ValueError(f"Streaming entry for component {name!r} at {root} has no digest.")

@@ -112,6 +112,32 @@ def storage_tensor_sha256(tensor: torch.Tensor) -> str:
   return hashlib.sha256(memoryview(byte_view)).hexdigest()
 
 
+def verify_streaming_tensor_sha256(
+  handle: Any,
+  key: str,
+  expected: str,
+  *,
+  context: str = "Streaming tensor",
+) -> torch.Tensor:
+  """Read a tensor once, verify its storage digest, and return it for optional assignment.
+
+  :param handle: Open safetensors-compatible handle.
+  :param key: Tensor key to read.
+  :param expected: Expected hex SHA-256 digest.
+  :param context: Artifact description used in errors.
+  :returns: The verified tensor without a second read.
+  """
+
+  try:
+    stored = handle.get_tensor(key)
+    actual = storage_tensor_sha256(stored)
+  except Exception as exc:
+    raise ValueError(f"{context} {key!r} cannot be read and hashed: {exc}") from exc
+  if actual != expected:
+    raise ValueError(f"{context} {key!r} SHA-256 mismatch: expected={expected}, actual={actual}.")
+  return stored
+
+
 def _materialize_for_flush(
   pending: dict[str, torch.Tensor],
   seen_storages: set[int],

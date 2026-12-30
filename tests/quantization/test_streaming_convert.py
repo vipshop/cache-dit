@@ -573,7 +573,8 @@ def test_streaming_loader_rejects_missing_unexpected_and_parameter_dtype(
     },
     "files": [],
   }
-  monkeypatch.setattr(journal_mod, "validate_streaming_spec", lambda *_args, **_kwargs: index)
+  monkeypatch.setattr(journal_mod, "_validate_streaming_spec_metadata",
+                      lambda *_args, **_kwargs: index)
   manifest = {"streaming": {"weight_files": []}}
   with pytest.raises(ValueError, match="missing tensors"):
     _load_streaming_native_tensors(nn.Module(), tmp_path, manifest, {"weight", "bias"}, {}, {}, {})
@@ -591,6 +592,49 @@ def test_streaming_loader_rejects_missing_unexpected_and_parameter_dtype(
   with pytest.raises(ValueError, match="expected.*bfloat16"):
     _validate_streaming_native_entry(nn.Module(), "weight", index["tensors"]["weight"], {}, {},
                                      {"weight": float_shell_target})
+
+
+def test_streaming_loader_rejects_unhashed_index_keys(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  import cache_dit.quantization.streaming.journal as journal_mod
+  from cache_dit.quantization.serialization import _load_streaming_native_tensors
+  from safetensors.torch import save_file
+
+  stored = {
+    "weight": torch.arange(4, dtype=torch.bfloat16).reshape(2, 2),
+    "bias": torch.arange(2, dtype=torch.bfloat16),
+  }
+  save_file(stored, str(tmp_path / "weights.safetensors"))
+  complete_index = {
+    "tensors": {
+      key: {
+        "shape": list(value.shape),
+        "dtype": str(value.dtype),
+        "sha256": storage_tensor_sha256(value),
+      }
+      for key, value in stored.items()
+    },
+    "files": [],
+  }
+  manifest = {"streaming": {"weight_files": ["weights.safetensors"]}}
+  for omitted in stored:
+    partial_index = {
+      **complete_index,
+      "files": [{
+        "name": "weights.safetensors",
+        "keys": [key for key in stored if key != omitted],
+      }],
+    }
+    monkeypatch.setattr(journal_mod,
+                        "_validate_streaming_spec_metadata",
+                        lambda *_args, _index=partial_index, **_kwargs: _index)
+    with torch.device("meta"):
+      module = nn.Linear(2, 2, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match=f"did not hash every indexed tensor.*{omitted}"):
+      _load_streaming_native_tensors(module, tmp_path, manifest, set(stored), {}, {}, {})
+    assert getattr(module, omitted).is_meta
 
 
 # Geometry and binding

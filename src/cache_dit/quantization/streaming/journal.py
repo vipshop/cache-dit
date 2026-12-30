@@ -12,7 +12,12 @@ from typing import Any, Mapping, Sequence
 import torch
 from safetensors import safe_open
 
-from .writer import FileRecord, TensorRecord, storage_tensor_sha256
+from .writer import (
+  FileRecord,
+  TensorRecord,
+  storage_tensor_sha256,
+  verify_streaming_tensor_sha256,
+)
 
 JOURNAL_FILENAME = "streaming_journal.json"
 INDEX_FILENAME = "streaming_index.json"
@@ -625,16 +630,12 @@ def validate_artifact_files(
           raise ValueError(f"Streaming artifact {path} tensor {item.key!r} metadata "
                            f"({shape}, {dtype}) mismatches the journal "
                            f"({tuple(item.shape)}, {item.dtype}).")
-        try:
-          stored = handle.get_tensor(item.key)
-          actual_sha256 = storage_tensor_sha256(stored)
-          del stored
-        except Exception as exc:
-          raise ValueError(f"Streaming artifact {path} tensor {item.key!r} cannot be hashed: "
-                           f"{exc}") from exc
-        if actual_sha256 != item.sha256:
-          raise ValueError(f"Streaming artifact {path} tensor {item.key!r} SHA-256 mismatch: "
-                           f"journal={item.sha256}, actual={actual_sha256}.")
+        verify_streaming_tensor_sha256(
+          handle,
+          item.key,
+          item.sha256,
+          context=f"Streaming artifact {path} tensor",
+        )
 
 
 def build_index(files: Sequence[FileRecord]) -> dict[str, Any]:
@@ -684,19 +685,30 @@ def write_index(component_dir: str | os.PathLike[str],
   return index
 
 
-def validate_streaming_spec(manifest: Mapping[str, Any],
-                            component_dir: Path,
-                            *,
-                            _metadata_only: bool = False) -> dict[str, Any]:
-  """Validate a component manifest ``streaming`` block and its index/artifacts.
+def validate_streaming_spec(manifest: Mapping[str, Any], component_dir: Path) -> dict[str, Any]:
+  """Validate a streaming block, its index/artifact metadata, and every tensor digest.
 
   :param manifest: Component manifest carrying the optional ``streaming`` block.
   :param component_dir: Component checkpoint directory.
-  :param _metadata_only: Internal loader mode that defers hashing to the single-pass assignment
-    loop. Public validation always hashes every tensor.
   :returns: Validated index payload.
   """
 
+  return _validate_streaming_spec(manifest, component_dir, metadata_only=False)
+
+
+def _validate_streaming_spec_metadata(manifest: Mapping[str, Any],
+                                      component_dir: Path) -> dict[str, Any]:
+  """Validate metadata for the loader, which must hash every tensor during assignment."""
+
+  return _validate_streaming_spec(manifest, component_dir, metadata_only=True)
+
+
+def _validate_streaming_spec(
+  manifest: Mapping[str, Any],
+  component_dir: Path,
+  *,
+  metadata_only: bool,
+) -> dict[str, Any]:
   spec = manifest.get("streaming")
   if not isinstance(spec, Mapping):
     raise ValueError(f"Component manifest at {component_dir} has an invalid streaming block.")
@@ -773,17 +785,13 @@ def validate_streaming_spec(manifest: Mapping[str, Any],
           raise ValueError(f"Streaming index tensor {key!r} metadata "
                            f"({tuple(shape)}, {dtype}) mismatches {path} "
                            f"({actual_shape}, {actual_dtype}).")
-        if not _metadata_only:
-          try:
-            stored = handle.get_tensor(key)
-            actual_sha256 = storage_tensor_sha256(stored)
-            del stored
-          except Exception as exc:
-            raise ValueError(f"Streaming weight file {path} tensor {key!r} cannot be hashed: "
-                             f"{exc}") from exc
-          if actual_sha256 != expected_sha256:
-            raise ValueError(f"Streaming weight file {path} tensor {key!r} SHA-256 mismatch: "
-                             f"index={expected_sha256}, actual={actual_sha256}.")
+        if not metadata_only:
+          verify_streaming_tensor_sha256(
+            handle,
+            key,
+            expected_sha256,
+            context=f"Streaming weight file {path} tensor",
+          )
   if set(tensors) != seen_keys:
     raise ValueError(f"Streaming index tensor table does not match its file key lists at "
                      f"{index_path}: "
