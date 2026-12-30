@@ -56,16 +56,21 @@ def main() -> None:
       )
     plan = collector.plan(model, world_size)
   rank_dir = component_checkpoint_dir(root, "transformer", world_size, local_rank)
+  exclude = [entry for entry in os.environ.get("EXCLUDE", "").split(",") if entry]
   if quant_type.startswith("svdq"):
     config = QuantizeConfig(
       quant_type=quant_type,
       regional_quantize=False,
+      exclude_layers=exclude or None,
       serialize_to=str(rank_dir / f"{quant_type}.safetensors"),
       svdq_kwargs={"quantize_device": "cuda"},
     )
     config._tp_baked_local_shards = True
   else:
-    config = QuantizeConfig(backend="cache_dit", quant_type=quant_type, regional_quantize=False)
+    config = QuantizeConfig(backend="cache_dit",
+                            quant_type=quant_type,
+                            regional_quantize=False,
+                            exclude_layers=exclude or None)
   model = cache_dit.quantize(model, config)
   save_quantized_component(model,
                            rank_dir,

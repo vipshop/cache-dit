@@ -1,14 +1,11 @@
 """Online NVFP4 quantization workflow for cache-dit's native backend."""
 
-from typing import NamedTuple
-
 import torch
 from torch import nn
 
 from ...logger import init_logger
 from ..config import QuantizeConfig
 from ..observers import QuantizeObserver
-from ..shard import iter_quantizable_linears, resolve_layer_quant_type
 from .linear import NVFP4Linear
 from .linear import NVFP4WeightOnlyLinear
 
@@ -20,16 +17,6 @@ _FUSED_TP_ERROR = ("fp4_fused_mlp=True is not supported with TP-sharded native N
                    "rowwise all-reduce.")
 _OBSERVER_TP_ERROR = ("QuantizeObserver is not supported with TP-sharded native NVFP4 "
                       "layers.")
-
-
-class _Nvfp4Target(NamedTuple):
-  region: nn.Module
-  local_name: str
-  full_name: str
-  quant_type: str
-  is_tp: bool
-  is_dtensor: bool
-  is_sharded_dtensor: bool
 
 
 def _supported_reason(linear: nn.Linear) -> str | None:
@@ -114,62 +101,22 @@ def quantize_fp4(module: nn.Module,
       isinstance(submod, TensorParallelLinear) for submod in module.modules()):
     raise ValueError(_FUSED_TP_ERROR)
 
-  repeated_blocks = getattr(module, "_repeated_blocks", None) or quantize_config.repeated_blocks
-  plan = dict(quantize_config.precision_plan or {})
-  for quant_type in plan.values():
-    if quant_type not in _NVFP4_SUPPORTED_TYPES:
-      raise ValueError(f"precision_plan contains {quant_type!r}, but the cache-dit FP4 backend "
-                       f"only supports {sorted(_NVFP4_SUPPORTED_TYPES)}.")
+  from ..native_select import NATIVE_NVFP4_TYPES, select_native_targets
+
+  selection = select_native_targets(
+    module,
+    quantize_config,
+    allowed_types=NATIVE_NVFP4_TYPES,
+    label="cache-dit NVFP4",
+    log_tag="FP4",
+    only_layers=only_layers,
+    skip_unsupported_types=True,
+    plan_error_label="cache-dit FP4",
+  )
+  targets = selection.targets
   excluded = list(quantize_config.exclude_layers or [])
-  filter_fn = quantize_config.filter_fn
-
-  if quantize_config.regional_quantize:
-    if not repeated_blocks:
-      logger.warning(
-        "%s declares no repeated blocks; cache-dit NVFP4 will quantize the whole "
-        "module. Set repeated_blocks explicitly to keep regional scoping.",
-        module.__class__.__name__)
-      regions: list[tuple[str, nn.Module]] = [("", module)]
-    else:
-      regions = [(name, submodule) for name, submodule in module.named_modules()
-                 if submodule.__class__.__name__ in repeated_blocks]
-      if not regions:
-        raise ValueError(f"Regional cache-dit NVFP4 found no blocks matching {repeated_blocks}.")
-  else:
-    regions = [("", module)]
-
-  targets: list[_Nvfp4Target] = []
-  skipped_layers: dict[str, str] = {}
-  seen_linears: set[int] = set()
-  num_linear = 0
-  for prefix, region in regions:
-    for local_name, full_name, child, inner, candidate_names in iter_quantizable_linears(
-        region, prefix, seen_linears):
-      if only_layers is not None and full_name not in only_layers:
-        continue
-      num_linear += 1
-      if any(pattern in name for pattern in excluded for name in candidate_names):
-        continue
-      if filter_fn is not None and not filter_fn(inner, full_name):
-        continue
-      quant_type = resolve_layer_quant_type(candidate_names, quantize_config.quant_type, plan)
-      if quant_type not in _NVFP4_SUPPORTED_TYPES:
-        continue
-      reason = _supported_reason(inner)
-      if reason is not None:
-        skipped_layers[full_name] = reason
-        logger.warning("[FP4] skipping %s: %s", full_name, reason)
-        continue
-      is_tp = isinstance(child, TensorParallelLinear)
-      weight = getattr(inner, "weight", None)
-      is_dtensor = isinstance(weight, DTensor)
-      is_sharded_dtensor = is_dtensor and weight.device_mesh.size() > 1
-      # Keep only paths/metadata here: holding old linear modules in this list keeps every
-      # original BF16 weight alive until the last layer is replaced and doubles peak memory.
-      targets.append(
-        _Nvfp4Target(region, local_name, full_name, quant_type, is_tp, is_dtensor,
-                     is_sharded_dtensor))
-
+  skipped_layers = dict(selection.skipped_layers)
+  num_linear = selection.num_linear
   if not targets:
     reasons = "; ".join(f"{name}: {reason}" for name, reason in list(skipped_layers.items())[:5])
     raise ValueError(

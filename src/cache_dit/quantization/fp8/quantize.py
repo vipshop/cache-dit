@@ -107,70 +107,21 @@ def quantize_fp8(module: nn.Module,
                    module.__class__.__name__)
     return module
 
-  repeated_blocks = getattr(module, "_repeated_blocks", None) or quantize_config.repeated_blocks
-  plan = dict(quantize_config.precision_plan or {})
-  for quant_type in plan.values():
-    if quant_type not in _FP8_SUPPORTED_TYPES:
-      raise ValueError(f"precision_plan contains {quant_type!r}, but the cache-dit FP8 backend "
-                       f"only supports {sorted(_FP8_SUPPORTED_TYPES)}.")
-  excluded = list(quantize_config.exclude_layers or [])
-  filter_fn = quantize_config.filter_fn
-
-  if quantize_config.regional_quantize and not repeated_blocks:
-    logger.warning(
-      "%s declares no repeated blocks; cache-dit FP8 will quantize the whole "
-      "module. Set repeated_blocks explicitly to keep regional scoping.", module.__class__.__name__)
-    regions: list[tuple[str, nn.Module]] = [("", module)]
-  elif quantize_config.regional_quantize:
-    regions = [(name, submodule) for name, submodule in module.named_modules()
-               if submodule.__class__.__name__ in repeated_blocks]
-    if not regions:
-      raise ValueError(f"Regional cache-dit FP8 found no blocks matching {repeated_blocks}.")
-  else:
-    regions = [("", module)]
-
-  from ...distributed.tensor_parallel.layers import TensorParallelLinear
   from ...distributed.tensor_parallel.sharding import replace_submodule
-  from ..shard import (
-    iter_quantizable_linears,
-    reject_tp_sp_per_tensor_fp8,
-    resolve_layer_quant_type,
+  from ..native_select import select_native_targets
+
+  selection = select_native_targets(
+    module,
+    quantize_config,
+    allowed_types=_FP8_SUPPORTED_TYPES,
+    label="cache-dit FP8",
+    log_tag="FP8",
+    only_layers=only_layers,
   )
-
-  from torch.distributed.tensor import DTensor
-
-  targets: list[tuple[nn.Module, str, str, bool, bool, bool, str, bool]] = []
-  skipped_layers: dict[str, str] = {}
-  seen_linears: set[int] = set()
-  num_linear = 0
-  for prefix, region in regions:
-    for local_name, full_name, child, inner, candidate_names in iter_quantizable_linears(
-        region, prefix, seen_linears):
-      if only_layers is not None and full_name not in only_layers:
-        continue
-      num_linear += 1
-      if any(pattern in name for pattern in excluded for name in candidate_names):
-        continue
-      if filter_fn is not None and not filter_fn(inner, full_name):
-        continue
-      quant_type = resolve_layer_quant_type(candidate_names, quantize_config.quant_type, plan)
-      weight_only = quant_type == "float8_weight_only"
-      mode = "per_row" if weight_only else quant_type.removeprefix("float8_")
-      reject_tp_sp_per_tensor_fp8(child, mode)
-      reason = _mode_supported_reason(inner, mode)
-      if reason is not None:
-        skipped_layers[full_name] = reason
-        logger.warning("[FP8] skipping %s: %s", full_name, reason)
-        continue
-      is_tp = isinstance(child, TensorParallelLinear)
-      weight = getattr(inner, "weight", None)
-      is_dtensor = isinstance(weight, DTensor)
-      is_sharded_dtensor = is_dtensor and weight.device_mesh.size() > 1
-      # Keep only paths/metadata here: holding old linear modules in this list keeps every
-      # original BF16 weight alive until the last layer is replaced and doubles peak memory.
-      targets.append(
-        (region, local_name, full_name, is_tp, is_dtensor, is_sharded_dtensor, mode, weight_only))
-
+  targets = selection.targets
+  excluded = list(quantize_config.exclude_layers or [])
+  skipped_layers = dict(selection.skipped_layers)
+  num_linear = selection.num_linear
   if not targets:
     reasons = "; ".join(f"{name}: {reason}" for name, reason in list(skipped_layers.items())[:5])
     raise ValueError(
@@ -181,7 +132,7 @@ def quantize_fp8(module: nn.Module,
 
   style_flags = getattr(module, "_tp_layer_style_flags", {})
   if quantize_config.fp8_fused_mlp or observer.enabled:
-    if any(is_sharded for _, _, _, _, _, is_sharded, _, _ in targets):
+    if any(target.is_sharded_dtensor for target in targets):
       if quantize_config.fp8_fused_mlp:
         raise ValueError("fp8_fused_mlp=True is not supported with TP-sharded native FP8 layers: "
                          "fused MLP passes call quantized GEMMs directly and bypass the per-layer "
@@ -190,7 +141,14 @@ def quantize_fp8(module: nn.Module,
                                 "layers.")
   observer_refs = observer.capture_references(module)
   quantized_layers: list[str] = []
-  for region, local_name, full_name, is_tp, is_dtensor, _, mode, weight_only in targets:
+  for target in targets:
+    region = target.region
+    local_name = target.local_name
+    full_name = target.full_name
+    is_tp = target.is_tp
+    is_dtensor = target.is_dtensor
+    mode = target.mode
+    weight_only = target.weight_only
     linear_cls = QW8A16Linear if weight_only else QW8A8Linear
     if is_tp:
       child = region.get_submodule(local_name)

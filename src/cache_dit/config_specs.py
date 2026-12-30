@@ -2,6 +2,8 @@
 
 import argparse
 import ast
+from decimal import Decimal
+import re
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from .caching.cache_contexts.cache_config import normalize_mask_policy
@@ -14,6 +16,20 @@ Caster = Callable[[str], Any]
 _TRUE_WORDS = ("1", "true", "yes", "on")
 _FALSE_WORDS = ("0", "false", "no", "off")
 _NULL_WORDS = ("auto", "none")
+
+_BYTE_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?i?b)?\s*$", re.IGNORECASE)
+_BYTE_SIZE_UNITS = {
+  None: 1,
+  "b": 1,
+  "kb": 10 ** 3,
+  "mb": 10 ** 6,
+  "gb": 10 ** 9,
+  "tb": 10 ** 12,
+  "kib": 2 ** 10,
+  "mib": 2 ** 20,
+  "gib": 2 ** 30,
+  "tib": 2 ** 40,
+}
 
 
 def parse_param_pairs(
@@ -117,6 +133,48 @@ def _plus_names(text: str) -> list:
   if not names or any(not item.strip() for item in text.split("+")):
     raise ValueError(f"expects non-empty names separated by '+', got '{text}'.")
   return names
+
+
+def parse_byte_size(value: str | int) -> int:
+  """Parse a positive byte size with decimal and binary suffixes.
+
+  Decimal suffixes ``KB``/``MB``/``GB``/``TB`` are powers of 1000; binary suffixes
+  ``KiB``/``MiB``/``GiB``/``TiB`` are powers of 1024. Raw integers are bytes, and fractional
+  values are accepted when they resolve to a whole number of bytes.
+
+  :param value: Byte-size text or positive integer byte count.
+  :returns: Positive size in bytes.
+  """
+
+  if isinstance(value, int) and not isinstance(value, bool):
+    if value <= 0:
+      raise argparse.ArgumentTypeError(f"Byte-size value must be > 0, got {value!r}.")
+    return value
+  if not isinstance(value, str):
+    raise argparse.ArgumentTypeError(
+      f"Expected a positive byte value like 4096, 512MiB, 4GiB, or 4GB, got {value!r}.")
+  match = _BYTE_SIZE_RE.match(value)
+  if match is None:
+    raise argparse.ArgumentTypeError(
+      "Expected a positive byte value like 4096, 512MiB, 4GiB, or 4GB.")
+  number_text, unit_text = match.groups()
+  try:
+    number = Decimal(number_text)
+  except Exception as exc:
+    raise argparse.ArgumentTypeError(
+      f"Invalid byte-size value {value!r}; expected a positive number.") from exc
+  if number <= 0:
+    raise argparse.ArgumentTypeError(f"Byte-size value must be > 0, got {value!r}.")
+  unit = unit_text.lower() if unit_text is not None else None
+  multiplier = _BYTE_SIZE_UNITS.get(unit)
+  if multiplier is None:
+    raise argparse.ArgumentTypeError(
+      f"Unsupported byte-size suffix in {value!r}; use B, KB/MB/GB/TB, or KiB/MiB/GiB/TiB.")
+  byte_value = number * multiplier
+  if byte_value != byte_value.to_integral_value():
+    raise argparse.ArgumentTypeError(
+      f"Byte-size value {value!r} does not resolve to a whole number of bytes.")
+  return int(byte_value)
 
 
 def _snake(text: str) -> str:
