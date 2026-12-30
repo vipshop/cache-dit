@@ -947,8 +947,9 @@ def build_packed_weights(entry: Mapping[str, Any],
   :param allow_unverified: Explicit test-only exemption for an injected fake class. The default
     class still requires installed provenance and identity verification.
   :param observed_provenance: Optional already-observed installed provenance.
-  :param require_cuda: Require CUDA payload for a production direct load. Device migration uses
-    ``False`` so an already-materialized packed object can move between CPU and CUDA.
+  :param require_cuda: For a verified production class, require the payload to share one CUDA
+    device. ``False`` permits a verified object on one CPU or CUDA device during ``_apply`` device
+    migration. The explicit ``allow_unverified`` fake-class test exemption bypasses this check.
   :returns: The packed weights object.
   :raises ValueError: When the class cannot be imported, has the wrong identity, the payload schema
     is invalid, or its device does not satisfy the requested runtime contract.
@@ -1017,7 +1018,8 @@ def assert_packed_ready(module: nn.Module) -> None:
 
   :param module: Packed ``Magi2FormalMultiHeadMoE`` module.
   :raises RuntimeError: When the module was not loaded through :func:`from_packed`.
-  :raises ValueError: When any non-persistent packed buffer is missing or invalid.
+  :raises ValueError: When any non-persistent packed buffer is missing or invalid, packed tensors
+    span devices, or the packed object no longer references the exact module buffers.
   """
 
   if not getattr(module, "magi2_packed_ready", False):
@@ -1026,10 +1028,26 @@ def assert_packed_ready(module: nn.Module) -> None:
   entry = getattr(module, "_magi2_packed_entry", None)
   if not isinstance(entry, Mapping):
     raise RuntimeError("packed MAGI-2 MoE has no loaded manifest entry")
-  if getattr(module, "_magi2_packed_weights", None) is None:
+  packed_weights = getattr(module, "_magi2_packed_weights", None)
+  if packed_weights is None:
     raise RuntimeError("packed MAGI-2 MoE has no packed weights object")
   payload = payload_from_module(module)
   validate_magi2_packed_tensors(entry, payload)
+  devices = {tensor.device for tensor in payload.values()}
+  if len(devices) != 1:
+    raise ValueError(f"packed MAGI-2 MoE buffers (including bias) must share one device, got "
+                     f"{sorted(map(str, devices))}")
+  if getattr(packed_weights, "router3", None) is not payload["router3"]:
+    raise ValueError("packed weights router3 identity/device no longer matches the module buffer; "
+                     "direct buffer rebinding is unsupported")
+  experts = getattr(packed_weights, "experts", None)
+  if not isinstance(experts, (tuple, list)) or len(experts) != len(MAGI2_PACKED_EXPERT_NAMES):
+    raise ValueError("packed weights experts do not match the five module expert buffers")
+  for index in range(len(MAGI2_PACKED_EXPERT_NAMES)):
+    key = f"expert_{index}"
+    if experts[index] is not payload[key]:
+      raise ValueError(f"packed weights {key} identity/device no longer matches the module buffer; "
+                       "direct buffer rebinding is unsupported")
   geometry = _entry_geometry(entry)
   expected_attrs = {
     "local_heads": geometry["local_heads"],
@@ -1270,6 +1288,10 @@ def run_packed_experts(module: nn.Module, x_heads: torch.Tensor) -> torch.Tensor
     raise RuntimeError("packed MAGI-2 experts require a CUDA input tensor")
   if x_heads.dtype != torch.bfloat16:
     raise RuntimeError(f"packed MAGI-2 experts require BF16 input, got {x_heads.dtype}")
+  weight_device = module.router3.device
+  if weight_device != x_heads.device:
+    raise RuntimeError(f"packed MAGI-2 experts require input and weights on the same CUDA device, "
+                       f"got input {x_heads.device} and weights {weight_device}")
   if x_heads.ndim != 3 or tuple(x_heads.shape[1:]) != (module.local_heads, module.d_head):
     raise ValueError(f"packed MAGI-2 experts expect [T, {module.local_heads}, {module.d_head}], "
                      f"got {tuple(x_heads.shape)}")

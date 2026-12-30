@@ -19,6 +19,7 @@ from cache_dit.models.pipelines.magi2.formal_configuration import (
 from cache_dit.models.pipelines.magi2.formal_layers import (
   Magi2FormalAttention,
   Magi2FormalFourierRope,
+  Magi2FormalGroupedLinear,
   Magi2FormalHyperConnection,
   Magi2FormalRMSNorm,
   attention_with_sinks,
@@ -331,6 +332,8 @@ def test_formal_fp32_guard_covers_direct_leaf_and_intermediate_casts():
   model = tiny_transformer(seed=20)
   targets = (
     ("rms_norm", Magi2FormalRMSNorm(4)),
+    ("fp32_grouped_linear", Magi2FormalGroupedLinear(4, 4, dtype=torch.float32)),
+    ("fourier_rope", Magi2FormalFourierRope(8, True)),
     ("attention", model.layers[0].attention),
     ("hyper_connection", model.layers[0].mhc_attn),
     ("reference_moe", model.layers[1].mlp.moe_mlp),

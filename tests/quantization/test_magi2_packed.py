@@ -329,6 +329,14 @@ def test_from_packed_registers_buffers_without_prepare_or_bf16_staging(monkeypat
     assert name not in shell.state_dict()
     assert name in dict(shell.named_buffers())
   mp.assert_packed_ready(shell)
+  # Direct buffer rebinding bypasses _apply and must not leave stale packed-object aliases.
+  for key in ("router3", "expert_0", "expert_1", "expert_2", "expert_3", "expert_4"):
+    original = shell._buffers[key]
+    shell._buffers[key] = original.view_as(original)
+    with pytest.raises(ValueError, match=rf"{key} identity/device"):
+      mp.assert_packed_ready(shell)
+    shell._buffers[key] = original
+  mp.assert_packed_ready(shell)
   assert not any(isinstance(module, torch.nn.Linear) for module in shell.modules())
   assert list(iter_quantizable_linears(shell, "", set())) == []
   for attr in ("_quantize_config", "_is_quantized", "_regional_quantize"):
@@ -742,17 +750,6 @@ def test_sm120_d512_packed_round_trip():
     pytest.skip(reason)
   device = torch.device("cuda:0")
   torch.cuda.set_device(device)
-  manifest_path = _ARTIFACT_MANIFEST
-  expected_output = None
-  if manifest_path.is_file() and _ARTIFACT_WEIGHTS.is_file():
-    artifact_manifest, artifact_payload = mp.load_magi2_packed_artifact(manifest_path)
-    if _ARTIFACT_OUTPUTS.is_file():
-      from safetensors.torch import load_file
-
-      expected_output = load_file(str(_ARTIFACT_OUTPUTS))["actual"]
-  else:
-    raise pytest.skip(f"real packed artifact not found: {manifest_path}")
-
   prepare_calls = []
   real_prepare = mp._load_prepare_fn()
 
@@ -825,6 +822,13 @@ def test_sm120_d512_packed_round_trip():
       # A materialized packed shell supports CUDA -> CPU offload -> CUDA without reprepare/casts.
       shell2.to("cpu")
       assert all(getattr(shell2, key).device.type == "cpu" for key in mp.MAGI2_PACKED_PAYLOAD_KEYS)
+      original_bias = shell2._buffers["bias"]
+      shell2._buffers["bias"] = original_bias.to(device)
+      with pytest.raises(ValueError, match="including bias.*device"):
+        mp.assert_packed_ready(shell2)
+      shell2._buffers["bias"] = original_bias
+      with pytest.raises(RuntimeError, match="same CUDA device"):
+        mp.run_packed_experts(shell2, x)
       with pytest.raises(RuntimeError, match="CUDA"):
         mp.run_packed_experts(shell2, x.cpu())
       shell2.to(device)
@@ -834,20 +838,26 @@ def test_sm120_d512_packed_round_trip():
       assert torch.equal(first, remigrated)
       assert monkeypatch_prepare == []
 
-    # Real layer2/rank0 artifact direct load + optional comparison to conversion output.
-    artifact_shell = _packed_shell()
-    mp.from_packed(artifact_shell, artifact_manifest, artifact_payload, device=device)
-    if expected_output is not None:
-      real_x = torch.randn(8,
-                           2,
-                           512,
-                           generator=torch.Generator(device=device).manual_seed(20261231),
-                           device=device,
-                           dtype=torch.bfloat16) * 0.1
-      with torch.no_grad():
-        actual = mp.run_packed_experts(artifact_shell, real_x)
-      torch.cuda.synchronize(device)
-      assert torch.equal(actual.cpu(), expected_output), "conversion output mismatch"
+    # The synthetic path above is self-contained. Only the optional real-artifact comparison
+    # depends on external files; its absence must not skip pack/from_packed/round-trip coverage.
+    if _ARTIFACT_MANIFEST.is_file() and _ARTIFACT_WEIGHTS.is_file():
+      artifact_manifest, artifact_payload = mp.load_magi2_packed_artifact(_ARTIFACT_MANIFEST)
+      artifact_shell = _packed_shell()
+      mp.from_packed(artifact_shell, artifact_manifest, artifact_payload, device=device)
+      if _ARTIFACT_OUTPUTS.is_file():
+        from safetensors.torch import load_file
+
+        expected_output = load_file(str(_ARTIFACT_OUTPUTS))["actual"]
+        real_x = torch.randn(8,
+                             2,
+                             512,
+                             generator=torch.Generator(device=device).manual_seed(20261231),
+                             device=device,
+                             dtype=torch.bfloat16) * 0.1
+        with torch.no_grad():
+          actual = mp.run_packed_experts(artifact_shell, real_x)
+        torch.cuda.synchronize(device)
+        assert torch.equal(actual.cpu(), expected_output), "conversion output mismatch"
   finally:
     packed_module._load_prepare_fn = original_loader
 

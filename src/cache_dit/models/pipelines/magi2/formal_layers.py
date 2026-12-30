@@ -134,7 +134,7 @@ class Magi2FormalRMSNorm(_FormalFP32GuardMixin, nn.Module):
     return rms_norm(x, self.weight, sizes, self.eps, self.out_dtype or x.dtype)
 
 
-class Magi2FormalGroupedLinear(Magi2GroupedLinear):
+class Magi2FormalGroupedLinear(_FormalFP32GuardMixin, Magi2GroupedLinear):
   """Modality-grouped linear built on the Preview sharding geometry.
 
   Reuses :class:`~.common_layers.Magi2GroupedLinear` for ``_column_slices`` / ``shard_for_tp`` /
@@ -175,6 +175,8 @@ class Magi2FormalGroupedLinear(Magi2GroupedLinear):
       tp_group=tp_group,
     )
     self.num_modality = num_modality
+    # Remember construction-time precision so later direct tampering cannot remove the guard.
+    self._formal_fp32_weight = self.weight.dtype == torch.float32
 
   def shard_checkpoint_weight(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
     """Convert the released grouped weight into this rank's shard.
@@ -310,7 +312,7 @@ def _freq_bands(num_bands: int) -> torch.Tensor:
   return (1.0 / (10000.0 ** exponent)).to(dtype=torch.float32, device="cpu")
 
 
-class Magi2FormalFourierRope(nn.Module):
+class Magi2FormalFourierRope(_FormalFP32GuardMixin, nn.Module):
   """``[sin | cos]`` RoPE features of every row's 10-axis (or 9-axis) coordinates.
 
   ``multimodal=True`` coords are ``[tokens, 10]``: ``(text_order, t, h, w, T, H, W, ref_T,
@@ -1150,6 +1152,10 @@ def _formal_fp32_paths(module: nn.Module) -> tuple:
     if isinstance(child, (Magi2FormalRMSNorm, Magi2FormalPreAdapter, Magi2FormalPostAdapter)):
       for name, _ in child.named_parameters(recurse=True):
         _add(prefix, name)
+    if isinstance(child, Magi2FormalGroupedLinear) and getattr(child, "_formal_fp32_weight", False):
+      _add(prefix, "weight")
+    if isinstance(child, Magi2FormalFourierRope):
+      _add(prefix, "bands")
     if isinstance(child, Magi2FormalHyperConnection):
       _add(prefix, "bias")
       _add(prefix, "proj.weight")
@@ -1166,22 +1172,33 @@ def _formal_fp32_paths(module: nn.Module) -> tuple:
   return tuple(sorted(paths))
 
 
+def _formal_fp32_tensors(module: nn.Module) -> dict:
+  """Collect registered FP32 state plus RoPE's intentionally plain CPU tensor attribute."""
+
+  tensors = dict(module.named_parameters())
+  tensors.update(dict(module.named_buffers()))
+  for prefix, child in module.named_modules():
+    if isinstance(child, Magi2FormalFourierRope):
+      path = f"{prefix}.bands" if prefix else "bands"
+      tensors[path] = child.bands
+  return tensors
+
+
 def assert_formal_fp32_whitelist(module: nn.Module) -> None:
   """Assert that every formal FP32-only weight and buffer is present and still FP32.
 
-  Loaders call this after materialization. It covers q/k and other RMSNorms, mHC
-  projections/biases, ``linear_g``, full attention sinks, reference router state, packed expert
-  bias, and pre/post adapters without casting any tensor.
+  Loaders call this after materialization. It covers q/k and other RMSNorms, FP32 grouped
+  projections, Fourier RoPE bands, mHC projections/biases, ``linear_g``, full attention sinks,
+  reference router state, packed expert bias, and pre/post adapters without casting any tensor.
 
   :param module: Formal leaf, intermediate module, block or outer transformer.
   :raises ValueError: When a whitelisted tensor is missing or has silently changed dtype.
   """
 
-  tensors = dict(module.named_parameters())
-  tensors.update(dict(module.named_buffers()))
+  tensors = _formal_fp32_tensors(module)
   for path in _formal_fp32_paths(module):
     tensor = tensors.get(path)
-    if tensor is None:
+    if not isinstance(tensor, torch.Tensor):
       raise ValueError(f"formal FP32 whitelist tensor {path!r} is missing")
     if tensor.dtype != torch.float32:
       raise ValueError(f"formal FP32 whitelist tensor {path!r} must stay torch.float32, got "
@@ -1192,8 +1209,7 @@ def _apply_formal_with_fp32_guard(module: nn.Module, fn, recurse: bool, super_ap
   """Preflight FP32 dtype preservation before recursing, then verify the result."""
 
   assert_formal_fp32_whitelist(module)
-  tensors = dict(module.named_parameters())
-  tensors.update(dict(module.named_buffers()))
+  tensors = _formal_fp32_tensors(module)
   devices = {tensors[path].device for path in _formal_fp32_paths(module)}
   for device in devices:
     probe = fn(torch.empty(0, dtype=torch.float32, device=device))
