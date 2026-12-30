@@ -6,6 +6,8 @@ its output with the same tiny model's single-rank baseline, and each mode assert
 backend / DTensor / context-parallel contracts so a deleted or silently rerouted default path fails.
 """
 
+import os
+import sys
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -129,6 +131,20 @@ def _assert_default_path_contract(transformer: FluxTransformer2DModel, mode: str
   assert single_block.attn.heads == expected_heads
 
 
+def _exit_rank_cleanly() -> None:
+  """Skip Python interpreter teardown after a successful Gloo rank.
+
+  ``destroy_process_group()`` does not stop Gloo ``runLoop`` threads on torch 2.x
+  (reproduced on 2.16.0+cpu; upstream fix pytorch/pytorch#205282 unmerged), so they
+  can release Python objects while the interpreter finalizes and abort the worker with
+  ``SIGABRT``. Flushing and exiting directly keeps the completed test result from
+  racing interpreter teardown.
+  """
+  sys.stdout.flush()
+  sys.stderr.flush()
+  os._exit(0)
+
+
 def _run_rank(rank: int, world_size: int, rendezvous: str, mode: str) -> None:
   torch.set_num_threads(1)
   dist.init_process_group(
@@ -157,8 +173,10 @@ def _run_rank(rank: int, world_size: int, rendezvous: str, mode: str) -> None:
 
     assert output.shape == reference.shape, (mode, output.shape, reference.shape)
     torch.testing.assert_close(output, reference, rtol=_RTOL, atol=_ATOL)
+    dist.barrier()
   finally:
     dist.destroy_process_group()
+  _exit_rank_cleanly()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
@@ -282,8 +300,10 @@ def _run_v2_cfg_branch_similarity_rank(rank: int, world_size: int, rendezvous: s
     assert diffs, (rank, manager.get_residual_diffs())
     assert diffs[-1] == pytest.approx(branch_expected, rel=1e-5), (rank, diffs[-1], branch_expected)
     assert reduce_groups and all(g is my_group for g in reduce_groups), (rank, reduce_groups)
+    dist.barrier()
   finally:
     dist.destroy_process_group()
+  _exit_rank_cleanly()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
@@ -334,8 +354,11 @@ def _run_v2_pure_cfg_divergent_rank(rank: int, world_size: int, rendezvous: str)
       assert len(cached) >= 1, cached
     else:
       assert len(cached) == 0, cached
+    # Teardown fence only: runs after the no-world-collective assertions above.
+    dist.barrier()
   finally:
     dist.destroy_process_group()
+  _exit_rank_cleanly()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
@@ -387,8 +410,10 @@ def _run_v2_real_cfg_mesh_rank(rank: int, world_size: int, rendezvous: str) -> N
     coordinators = transformer._cache_dit_v2_installer.coordinators
     assert coordinators and all(c._cache_process_group() is pc._flat_mesh.get_group()
                                 for c in coordinators)
+    dist.barrier()
   finally:
     dist.destroy_process_group()
+  _exit_rank_cleanly()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
@@ -506,8 +531,10 @@ def _run_v2_seacache_cfg_hybrid_rank(rank: int, world_size: int, rendezvous: str
       assert len(cached) >= 1, (rank, cached, branch_expected)
     else:
       assert cached == [], (rank, cached, branch_expected)
+    dist.barrier()
   finally:
     dist.destroy_process_group()
+  _exit_rank_cleanly()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
@@ -564,8 +591,11 @@ def _run_v2_seacache_pure_cfg_divergent_rank(rank: int, world_size: int, rendezv
       assert len(cached) >= 1, (rank, cached)
     else:
       assert cached == [], (rank, cached)
+    # Teardown fence only: runs after the no-world-collective assertions above.
+    dist.barrier()
   finally:
     dist.destroy_process_group()
+  _exit_rank_cleanly()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="needs Gloo")
