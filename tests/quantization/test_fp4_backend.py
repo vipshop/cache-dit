@@ -21,6 +21,10 @@ from cache_dit.quantization.fp4.linear import _FP4_VALUES
 from cache_dit.quantization.fp4.linear import _dequantize_fp4
 from cache_dit.quantization.fp4.packing import pack_nvfp4_weight
 
+# Captured before any test monkeypatches `torch.cuda.is_available` (the CPU-native fakes patch it).
+_REAL_CUDA_IS_AVAILABLE = torch.cuda.is_available
+_CUDA_AVAILABLE = _REAL_CUDA_IS_AVAILABLE()
+
 requires_native_fp4 = pytest.mark.skipif(
   not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12
   or not cuda_ext_is_available(),
@@ -2093,6 +2097,8 @@ def _ap2_install_cpu_native(monkeypatch: pytest.MonkeyPatch, *, fp4_hook=None, f
   monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
   monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
   monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a: (12, 0))
+  # `is_available` is faked, so cache v2's CUDA-graph guard must not touch a real device.
+  monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
   fp4_calls: list[nn.Linear] = []
   fp8_calls: list[tuple[nn.Linear, str]] = []
 
@@ -2546,6 +2552,74 @@ def test_auto_precision_pending_cache_v2_calibration_failure_restores_state(
   assert installer.installed is False
   assert model._cache_dit_v2_installer is installer
   assert model._cache_dit_cache_mode == "v2" and model._is_cached is True
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_suspends_every_pending_cache_v2_installer(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  model, inputs = _ap2_model(seed=58)
+  root_installer = _PendingV2Installer(model)
+  block_installer = _PendingV2Installer(model.blocks[0])
+  model._cache_dit_v2_installer = root_installer
+  model.blocks[0]._cache_dit_v2_installer = block_installer
+  model._cache_dit_cache_mode = "v2"
+  model._is_cached = True
+  seen: list[tuple[bool, bool]] = []
+
+  def _calibrate(module=None, model=None):
+    seen.append((root_installer.suspended, block_installer.suspended))
+    with torch.no_grad():
+      (module if module is not None else model)(inputs)
+
+  quantize(model, _ap2_observer_config(_calibrate))
+  assert seen == [(True, True)]
+  assert root_installer.suspensions == 1
+  assert block_installer.suspensions == 1
+  assert root_installer.suspended is False and block_installer.suspended is False
+  assert model._cache_dit_v2_installer is root_installer
+  assert model.blocks[0]._cache_dit_v2_installer is block_installer
+
+
+def test_auto_precision_installed_submodule_installer_is_not_shadowed_by_a_pending_root(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization import auto_precision
+
+  _ap2_install_cpu_native(monkeypatch)
+  model, inputs = _ap2_model(seed=59)
+  pending_root = _PendingV2Installer(model)
+  installed_child = _PendingV2Installer(model.blocks[0], installed=True)
+  model._cache_dit_v2_installer = pending_root
+  model.blocks[0]._cache_dit_v2_installer = installed_child
+  model._cache_dit_cache_mode = "v2"
+  model._is_cached = True
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  assert auto_precision.collect_pending_v2_installers(model) == [pending_root]
+  with pytest.raises(RuntimeError, match="cache v2 installer is installed at 'blocks.0'") as exc:
+    auto_precision.assert_calibration_allowed(model, "observer", allow_pending_v2=True)
+  assert "fixed_role" in str(exc.value) and "replay" in str(exc.value)
+  with pytest.raises(RuntimeError, match="cache v2 installer is installed at 'blocks.0'"):
+    quantize(model,
+             _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs)))
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+def test_auto_precision_pending_installer_without_suspend_calibration_is_rejected(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  model, inputs = _ap2_model(seed=61)
+  model._cache_dit_v2_installer = SimpleNamespace(installed=False, released=False)
+  model._cache_dit_cache_mode = "v2"
+  model._is_cached = True
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with pytest.raises(RuntimeError, match="without a callable suspend_calibration") as exc:
+    quantize(model,
+             _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs)))
+  assert "BlockDispatchInstaller" in str(exc.value)
   _ap2_assert_unchanged(model, snapshot, inputs, expected)
 
 
@@ -3715,18 +3789,19 @@ def test_auto_precision_observer_calibration_failure_rolls_back_real_native(
   assert torch.equal(actual, expected)
 
 
-def _normalized_cache_v2_fixture(family: str = "dit"):
-  """Build one tiny normalized cache v2 transformer plus its bfloat16 inputs."""
+def _normalized_cache_v2_fixture(family: str = "dit", device: str = "cpu"):
+  """Build one tiny normalized cache v2 transformer plus its bfloat16 inputs on ``device``."""
   api_dir = str(Path(__file__).resolve().parent.parent / "api")
   if api_dir not in sys.path:
     sys.path.insert(0, api_dir)
   import test_cache_v2_basic_functors as basic
 
   transformer, inputs = basic._build(family)
-  transformer = transformer.to(torch.bfloat16).eval()
+  transformer = transformer.to(device=device, dtype=torch.bfloat16).eval()
   converted = {
-    name:
-    (value.to(torch.bfloat16) if torch.is_tensor(value) and value.is_floating_point() else value)
+    name: (value.to(device=device, dtype=torch.bfloat16)
+           if torch.is_tensor(value) and value.is_floating_point() else
+           (value.to(device=device) if torch.is_tensor(value) else value))
     for name, value in inputs.items()
   }
   return transformer, converted
@@ -3922,14 +3997,17 @@ def test_auto_precision_private_observer_keeps_reference_copies_on_cpu(
   assert hasattr(model, "_auto_precision_result")
 
 
-@pytest.mark.parametrize("wrapper", ["cache_v1", "cache_v2", "compile"])
+@pytest.mark.parametrize("wrapper", ["cache_v1", "cache_v2", "compile", "offload"])
 def test_auto_precision_mixed_model_keeps_supported_wrappers_outside_calibration(
     monkeypatch: pytest.MonkeyPatch, wrapper: str) -> None:
   import cache_dit
   from cache_dit.caching.block_adapters import BlockAdapterRegister
 
+  if wrapper == "offload" and not _CUDA_AVAILABLE:
+    pytest.skip("layerwise offload requires CUDA.")
   _ap2_install_cpu_native(monkeypatch)
-  transformer, inputs = _normalized_cache_v2_fixture("dit")
+  device = "cuda" if wrapper == "offload" else "cpu"
+  transformer, inputs = _normalized_cache_v2_fixture("dit", device=device)
 
   def _calibrate(module):
     with torch.no_grad():
@@ -3939,6 +4017,9 @@ def test_auto_precision_mixed_model_keeps_supported_wrappers_outside_calibration
   result = transformer._auto_precision_result
   assert result["high_layers"] and result["low_layers"]
   if wrapper == "compile":
+    # The fake quantizer fakes `torch.cuda.is_available`; restore the real probe so Dynamo does
+    # not try to initialize CUDA on a CPU-only host.
+    monkeypatch.setattr(torch.cuda, "is_available", _REAL_CUDA_IS_AVAILABLE)
     torch._dynamo.reset()
     try:
       compiled = torch.compile(transformer, backend="eager", fullgraph=False)
@@ -3947,6 +4028,22 @@ def test_auto_precision_mixed_model_keeps_supported_wrappers_outside_calibration
     finally:
       torch._dynamo.reset()
     assert torch.isfinite(output).all()
+    return
+  if wrapper == "offload":
+    from cache_dit.offload import layerwise_offload, remove_layerwise_offload
+
+    layerwise_offload(transformer,
+                      module_names=["transformer_blocks.0.attn1"],
+                      onload_device="cuda")
+    try:
+      assert getattr(transformer, "_cache_dit_layerwise_offload_handles", None)
+      with torch.no_grad():
+        output = _cache_v2_output_tensor(transformer(**inputs))
+      torch.cuda.synchronize()
+    finally:
+      remove_layerwise_offload(transformer)
+    assert torch.isfinite(output).all()
+    assert not getattr(transformer, "_cache_dit_layerwise_offload_handles", None)
     return
   adapter = BlockAdapterRegister.get_adapter(transformer)
   cache_dit.enable_cache(adapter, cache_config=_cache_v2_config(wrapper.removeprefix("cache_")))
