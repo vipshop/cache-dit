@@ -298,9 +298,9 @@ MindIE-SD W8A8 通过 Python API 启用观察器，按量化资格和层名正�
 - **代数恒等**：`(X H_blk)(W H_blk)^T = X W^T`（`H_blk` 为组对角块阵），因此 **GEMM 主循环完全不用改**：在线 producer 输出与 `fp4_quantize` 同格式、同 swizzle 的 `(qdata, block_scales, global_scales)`，直接喂现有 `fp4_gemm` / `torch._scaled_mm`；TP collective、fake tensor、manifest 全部继承。
 - **不可绕过的代数约束**：权重离线乘了 `H`，激活在线就必须乘同一个 `H`——**不存在「离线只转权重、运行时零开销」的旋转版本**（若只想离线动权重、运行时零开销，走 §13.3 的 scale 搜索路线）。由于 AdaLN 的逐通道 `γ/β` 与非线性激活不与 `H` 交换，激活旋转必须在线做。
 
-#### B. 第 0 波原型探针（`[ ]` P-ConvRot，零新 CUDA）
+#### B. 第 0 波原型探针（`[~]` P-ConvRot，零新 CUDA）
 
-- [ ] **P-ConvRot：ConvRot-NVFP4 纯 Python 原型探针**
+- [~] **P-ConvRot：ConvRot-NVFP4 纯 Python 原型探针（2026-12-30 探针否定，按红线放弃）**
   - 做法（直接调生产 CUDA 算子，不写 Python 近似量化器）：
     1. 权重离线旋转：`W_rot = (reshape(W.float(), N, K/G, G) @ H_G).reshape(N, K).to(torch.bfloat16)`，包进临时 `nn.Linear` 调生产 `NVFP4Linear.from_linear(...)` 得到 `qweight/wscales/wglobal_scales`。
     2. 激活在线旋转后走生产 kernel：`x_rot = (reshape(x, ..., G) @ H_G).to(torch.bfloat16)`，调生产 `fp4_quantize` 与现有 Linear/GEMM 路径对拍（探针做了 BF16 中间舍入，属于保守下界；生产 producer 可在 FP32 直接量化只会更好）。
@@ -310,6 +310,7 @@ MindIE-SD W8A8 通过 Python API 启用观察器，按量化资格和层名正�
     1. 机制指标：每行 `block_amax`（块 scale）变异系数变化、被量化为 0 的小元素比例；
     2. **主判据**：全模型单步 velocity 相对 L2（固定 `(x_t, t, cond)` 跑完整 transformer 对 BF16，不看单层 MSE 单独下结论，更不看单图 PSNR）；
     3. **Go / No-Go 红线**：相对无旋转 native NVFP4 的单步模型误差相对下降 **<15–20% → 标 `[~]` 放弃**（不值在线旋转开销）；**>30% 且显著缩小与 FP8 差距 → 在至少两个不同结构模型（如 FLUX.1-dev 与 Qwen-Image-2.1-Turbo）复核仍成立后，才进入 Wave 1 写融合 producer**。
+  - **探针结论（2026-12-30，`[~]` 放弃，未进入 W1-A）**：FLUX.1-dev 固定 5 个 timestep（0/7/14/21/27，1024²×28-步固定 prompt/seed 0）全 496 个 target linear（11.853B 参数，`regional_quantize=False`；权重离线旋转 BF16 舍入 + 生产 `NVFP4Linear.from_linear`，激活在线旋转 BF16 舍入 + 生产 `fp4_quantize`）。恒等校验 `||X_rot W_rot^T − X W^T|| / ||X W^T||` rel-L2 = **0.00230–0.00235**（H 正交/索引方向正确）。机制指标明显改善：8 个代表层激活 block_amax CV **0.970 → 0.330 (R256) / 0.422 (R64) / 0.334 (Syl256)**，非零激活被量化为 0 比例 **20.58% → 6.18% (R256) / 5.86% (R64) / 6.16% (Syl256)**；权重 block_amax CV 0.267 → 0.235–0.239、零量化比例 7.67% → 6.78–6.80%。但主判据全模型单步 velocity rel-L2（无旋转 native NVFP4 基线 **0.10519**，同批 FP8 `float8_per_row` **0.04202**）：Regular G64 **0.10268 (−2.38%)**、Regular G256 **0.10123 (−3.77%)**、Sylvester G256 **0.09879 (−6.08%)**，全部远低于 15–20% 放弃红线（且离 FP8 仍差 0.057）；加权主要由 step27（各臂 ~0.161–0.163）主导、步间方差大，Sylvester 略优于 regular 不具显著性。**判定：机制有效但端到端收益不足，按红线放弃 W1-A**（不触发第二模型复核）。探针脚本/结果：`.tmp/quant_probes/probe_convrot.py`、`results/p_convrot_flux.json`。
 
 #### C. 第 1 波生产融合 producer（仅 P-ConvRot 过线后做）
 
@@ -355,28 +356,36 @@ MindIE-SD W8A8 通过 Python API 启用观察器，按量化资格和层名正�
 
 **第 0 波探针队列（产物落 `.tmp/` 下，脚本不入主库，数字写回 §13）**：
 
-- [ ] **P-NVFP4-Scale：离线权重 scale 精修（0 运行时开销、0 GEMM 改动）**
+- [x] **P-NVFP4-Scale：离线权重 scale 精修（0 运行时开销、0 GEMM 改动）（2026-12-30 完成）**
   - 测两组纯离线打包方法对 native NVFP4 权重的提升（对照默认 RTN）：
     1. **4-over-6（Four Over Six，arXiv:2512.02010）**：每 16 块分别按 `M=6`（`Δ=block_amax/6`）和 `M=4`（`Δ=block_amax/4`）量化取块内 MSE 小者。**关键防 E4M3 溢出**：权重全局 scale 分母改用 **256**（`wglobal = amax/(6*256)`），使 `M=4` 时块 scale 最大码值为 `256*6/4 = 384 ≤ 448`（`M=6` 时约 256）。`wglobal_scales` 按新值常量广播填充即可，激活 `gx` 仍按原 `row_amax/(6*448)` 算——GEMM 乘 `gx[m]*wglobal[n]` 完全不用改。
     2. **连续范围 MSE 搜索**：候选块 scale 倍率（如 `0.8×`–`1.8×` 原始块尺度扫约 100 个候选）逐个模拟 E4M3 舍入与 E2M1 量化后选 QDQ MSE 最小者；检查 `wscales ≤ 448` 过滤溢出候选。`llm-compressor` 的 `nvfp4_expanded_mse` 注释称其在对比 PR #2950 中优于离散 4/6，在本仓 DiT 上自行 A/B 验证，不盲信。
   - 顺带测 SVDQ 已有但默认 `0` 从未实测的 `svd_refine_iters`（`src/cache_dit/quantization/config.py` 与 `svdquant/quantizer.py` `_refine_lowrank_split`）取 `1/2/3` 的收益与打包耗时。
   - 判据：单层权重重构误差只是初筛，**必须看固定噪声多 timestep 的全模型单步 velocity 相对 L2**（SVDQ 涉及原子累加时不拿跨进程 e2e PSNR 当判据）。
-- [ ] **P-Mixed20：自动混合精度 vs 简单「20% 角色/随机」基线（为 Wave 1 决策）**
+  - **探针结论（2026-12-30，FLUX 496 target linears / 11.853B 参数，固定 5-timestep velocity vs BF16，GPU 1）**：Python 离线打包器已与生产 `fp4_quantize` 逐位一致（qweight/wscales/wglobal_scales 全相等，含全零行与精确 E2M1 中点；除法需 float64 舍入模拟 `__fdiv_rn`，见 `.tmp/quant_probes/nvfp4_offline.py`）。全模型结果（weight rel-L2 / velocity rel-L2 / pack time / replace+pack wall）：
+    - RTN 基线：weight **0.09449**、velocity **0.10519**、pack **0.40s**（replace_all 2.67s）。
+    - **4-over-6**（block 内 M=6/M=4 取 MSE 小者，global denom 6×256）：weight **0.08601**、velocity **0.09888（−6.00%）**、pack **2.67s**（replace_all 4.65s）。
+    - **连续范围 MSE 搜索**（0.8×–1.8× 101 候选，过滤 >448 溢出候选）：weight **0.08106**、velocity **0.10199（−3.04%）**、pack **158.88s**（replace_all 160.59s）。
+    - 注意 MSE 搜索的权重误差更小但 velocity 反而差于 4o6（权重 MSE 与全模型 velocity 排序不一致）；4o6/连续搜索相对 RTN 的单步 velocity 降幅只有 6.0%/3.0%，远不及 FP8 `float8_per_row` 的 0.04202。→ **W1-B 结论：仅 4o6 有 −6% 零运行时收益（pack 2.7s），MSE 搜索完全不值得（−3% 且 pack 159s）；是否把 4o6 固化为可选打包档位由用户拍板。**
+  - **`svd_refine_iters` 顺带实测（同一探针，`svdq_nvfp4_r32_dq`，`smooth_strategy="identity"`）**：单层初筛（4 个层 × iters 0/1/2/3）权重 rel-L2 单调小幅改善，to_q 0.08282→0.08147→0.08052→0.07983（−3.6%），ff.proj 0.08971→0.08752（−2.4%），to_v 0.09543→0.09192（−3.7%），proj_mlp 0.09864→0.09629（−2.4%），单层 quantize 约 0.31→0.37s。全模型 496 层（`regional_quantize=False`）velocity rel-L2：iters 0 **0.08814**（quantize **9.20s**）、iters 1 **0.08584（−2.61%，15.60s）**、iters 2 **0.08559（−2.89%，22.13s）**、iters 3 **0.08346（−5.31%，29.00s）**。→ 收益真实但边际递减且打包/量化耗时近线性增长（3 轮约 3.15×）；默认保持 0，若用户愿意接受 3× 离线量化耗时可推荐 `svd_refine_iters=3`（−5.3% 单步误差），否则 1 档已拿 −2.6%。脚本/结果：`.tmp/quant_probes/probe_nvfp4_scale.py`、`probe_svd_refine.py`、`results/p_nvfp4_scale.json`、`results/p_svd_refine.json`。
+- [x] **P-Mixed20：自动混合精度 vs 简单「20% 角色/随机」基线（为 Wave 1 决策）（2026-12-30 完成）**
   - 三臂同预算对比：① 全低精度（如 native `nvfp4` 或 `float8_per_row`）；② 按固定角色/末段 block 规则（参考 ConvRot 附录角色规律，但换成 FP8/BF16 保精度）或固定 seed 选 ~20% 的 role 组保 `float8_per_row`/`exclude`；③ 用现有 `QuantizeObserver` 按 **role 组聚合绝对 `sse`（`Σsse` 或 `sqrt(Σsse/Σsref)`，不要拿单层 `rel_err` 跨层直接比）** 贪心选同样 ~20% 预算。
   - 判据：固定初始噪声多 `t` 的 `||v_q − v_ref||²`。若 Observer 组级方案打不过简单角色/随机 20%，Wave 1 混合精度只做「简单规则 + 预算生成 `precision_plan`/`exclude_layers`」，**不做复杂敏感度搜索**。
-- [ ] **P-FP8-Block：复测 native `float8_per_block` 当前性价比**
+  - **探针结论（2026-12-30，FLUX 496 层/11.853B 参数，306 个 role 组，预算 20% = 2.3689B 参数=19.985%，低精度=native NVFP4 RTN、高精度=`float8_per_row`，固定 5-timestep velocity rel-L2 vs BF16）**：全 NVFP4 **0.10519**；② 末段 block role 规则（single37→0/double18→0，块内按 `proj_out/proj_mlp/attn_out_img/attn_out_txt/mlp_img/mlp_txt/attn_qkv_img/attn_qkv_txt/norm...` 顺序，69 组/101 层）**0.08734（−16.97%）**；②b 固定 seed=20 随机 role 组（63 组/103 层）**0.09475（−9.92%）**；③ Observer 按组聚合 `sqrt(Σsse/Σsref)` 贪心（496 层全量 5 步采样，77 组/123 层）**0.08704（−17.25%）**。**Observer 组级贪心只比简单末段-role 规则好 0.28 个百分点（0.08734→0.08704）** → 按 §13.4 结论，**Wave 1 混合精度只做「简单规则 + 预算生成 `precision_plan`/`exclude_layers`」，不做复杂敏感度搜索**；另 20% 预算 mixed 仍 0.087，明显不及全 FP8 per_row 0.042，是否值得做混合精度本身需结合性能/显存权衡。脚本/结果：`.tmp/quant_probes/probe_mixed20.py`、`results/p_mixed20*.json`。
+- [x] **P-FP8-Block：复测 native `float8_per_block` 当前性价比（2026-12-30 完成）**
   - 早期慢 1.2 s 结论来自手写 GEMM 时代，11 月已切 CUTLASS collective。在当前代码上测 `backend="cache_dit"` `float8_per_block`（1×128 激活 scale）的 FLUX e2e（eager/compile）与相对 `float8_per_row` 的单步误差下降，作为「FP8 提精度不想上 SVDQ」的零开发推荐档验证。
+  - **探针结论（2026-12-30，FLUX.1-dev 1024²×28，`backend="cache_dit"`、`regional_quantize=False`、496/504 层完成量化，GPU 0）**：固定 5 个 timestep 单步 velocity rel-L2：`float8_per_row` **0.04202** → `float8_per_block` **0.03629（相对下降 13.63%）**，各 step 一致下降（0.03318→0.02918 / 0.03173→0.02779 / 0.03158→0.02832 / 0.03404→0.03015 / 0.06960→0.05869）。e2e 时延：eager 第 2 次 **9.21s → 9.69s（+5.3%）**；`compile_repeated_blocks(fullgraph=False, dynamic=False)` 稳态 **7.18s → 7.35s（+2.4%）**；首次编译含编译 **61.4s → 176.1s**（block 编译明显更贵，冷缓存一次性）；峰值显存 31.90 → 31.54 GiB。→ **成立：作为「FP8 提精度不想上 SVDQ」的零开发推荐档**，精度提升 13.6%、稳态时延代价约 2–5%（首次编译时间需告知用户）。脚本/结果：`.tmp/quant_probes/probe_fp8_block.py`、`results/p_fp8_block.json`（PNG 同目录）。
 
 ### 13.4 第 1 波候选队列（第 0 波后逐个做；**不含任何 ModelOpt 项**）
 
 按依赖与实测结论挑选，不是一次全做：
 
-- [ ] **W1-A ConvRot-NVFP4 融合 producer 落地**（前置：`P-ConvRot` 达标）
+- [~] **W1-A ConvRot-NVFP4 融合 producer 落地**（前置 P-ConvRot 已否定：FLUX velocity 降幅仅 2.38–6.08% << 15–20% 红线，2026-12-30 放弃，见 §13.3；不进入实现）
   - 按 §13.2.C 实现；验收：与原型探针（FP32 旋转直接量化版 oracle）数值容差对齐（`qdata`/scale 码偏差在舍入级、输出 rel-L2 < 1e-2）、`torch.compile(fullgraph=True)` 与 CUDA Graph 通过、`fp4_fused_mlp`/`nvfp4_weight_only`/不整除 `G` 的分片显式拒绝、manifest save/load 往返一致，e2e 报 fused producer vs 独立 rotate 的 kernel 时间与 FLUX 多轮中位时延。
-- [ ] **W1-B NVFP4 权重 scale 搜索 / SVDQ `svd_refine_iters` 固化**（前置：`P-NVFP4-Scale` 有显著单步模型收益）
+- [ ] **W1-B NVFP4 权重 scale 搜索 / SVDQ `svd_refine_iters` 固化**（前置 P-NVFP4-Scale 探针：4-over-6 仅 −6.0% velocity/零运行时开销，MSE 搜索 −3.0% 且打包 159s，收益有限；`svd_refine_iters` 1 已 −2.6% velocity/打包 15.6s，是否固化待用户拍板，MSE 搜索不建议）
   - native NVFP4 在 scoped kwargs（如 `fp4_kwargs["weight_scale_search"]`）提供离线打包选项；它只改变量化产物 `wscales`/`wglobal_scales` 字节，加载与推理完全走原 `NVFP4Linear` 路径（manifest 记录 provenance 即可，load 不需重跑搜索），checkpoint 往返必须与 online 结果逐位一致。
   - SVDQ `svd_refine_iters` 若收益确定，在 `QUANTIZATION.md` 给出推荐值与打包耗时说明（默认行为改动需用户明确拍板）。
-- [ ] **W1-C 跨后端统一 `precision_plan` 编排 + 轻量自动混合精度**（前置：`P-Mixed20` 证明规则/plan 有效）
+- [ ] **W1-C 跨后端统一 `precision_plan` 编排 + 轻量自动混合精度**（前置 P-Mixed20：20% 预算简单末段-role 规则 −16.97% velocity，Observer 组级仅 −17.25%（仅好 0.28 个百分点）→ 按退化结论只做简单规则+预算，不做复杂敏感度搜索/v2 梯度归因）
   - **外层统一 plan resolver（避免 O(N²) 后端内白名单）**：在公共 `quantize` 分派前把 `precision_plan` 解析为 `{quant_type: [matched_layers]}` 与 BF16 `exclude_layers`（`precision_plan` 本身不允许 `bf16` 值），按层名拆成子模块分组调用各后端已有的 `quantize_*` 入口（解决 native FP8 只准 FP8 三档、native NVFP4 只准 NVFP4 两档、SVDQ 全拒 plan 的隔离）。先支持 `nvfp4`/`float8_per_row`/BF16 少数常用组合，明确优先级与冲突报错（例如同一 layer 被两条 pattern 匹配时按最长 pattern 规则，与现有 `shard.py` 语义一致）。不支持 TorchAO `regional_quantize=False` 静默丢 plan 的路径。
   - **自动 plan v1**：新增独立 scoped 配置（如 `auto_precision` dict 配 `_resolve_*`，校准回调字段**不要复用** native 拒绝的 `calibrate_fn`）；按 **role 组**分配（QKV 组、SwiGLU/GEGLU MLP 组、单流合并 QKV-MLP 投影对——不能逐单层拆散 fused MLP 对），v1 用 Observer 组级 `sse` + 参数预算贪心输出 `precision_plan` + `exclude_layers`；报告强制附带「同预算固定角色/随机基线」与「全低精度基线」的 velocity MSE 对比。v1 先只支持单卡（Observer 在 TP 下仍拒绝；后续需要时再做 per-rank local shard 观测）。
   - **自动 plan v2（仅当 v1 打不过基线时做）**：teacher-forced 一阶梯度归因——对 BF16 参考图（block 级 `torch.utils.checkpoint` 控显存）求导 `L=||v_ref − v_q.detach()||²`，在**参考输入 `x_ref`** 上 `no_grad` 算各层 `Δy_l`（现有 Observer 在量化输入上算 `y_ref`，不可直接照搬），分数 `|⟨g_l, Δy_l⟩|`，内置自洽检查 `Σ⟨g_l, Δy_l⟩ ≈ 2L`（偏差过大自动告警回退 v1）。绝不穿过量化 custom op 反传（无 backward 且 self-bias）。
