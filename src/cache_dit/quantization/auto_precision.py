@@ -248,16 +248,22 @@ def fixed_role_key(group: RoleGroup) -> tuple[int, int, str]:
 def select_groups(groups: list[RoleGroup],
                   budget_ratio: float,
                   score_by_group: dict[str, float] | None = None,
-                  policy: str = "observer") -> tuple[list[RoleGroup], int, int]:
-  """Greedy first-fit selection under a parameter budget."""
-
-  total_params = sum(group.num_params for group in groups)
+                  policy: str = "observer",
+                  *,
+                  eligible_groups: list[RoleGroup] | None = None,
+                  budget_scope: str = "eligible") -> tuple[list[RoleGroup], int, int]:
+  """Greedy first-fit selection with independently explicit candidates and budget base."""
+  if budget_scope not in ("eligible", "total"):
+    raise ValueError(f"Unknown auto_precision budget_scope {budget_scope!r}.")
+  candidates = groups if eligible_groups is None else eligible_groups
+  budget_groups = candidates if budget_scope == "eligible" else groups
+  total_params = sum(group.num_params for group in budget_groups)
   budget = budget_ratio * total_params
   if policy == "fixed_role":
-    ordered = sorted(groups, key=fixed_role_key)
+    ordered = sorted(candidates, key=fixed_role_key)
   else:
     scores = score_by_group or {}
-    ordered = sorted(groups, key=lambda g: (-scores.get(g.name, 0.0), g.name))
+    ordered = sorted(candidates, key=lambda g: (-scores.get(g.name, 0.0), g.name))
   selected: list[RoleGroup] = []
   used = 0
   for group in ordered:
@@ -331,9 +337,12 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
 
   auto = config.get_auto_precision()
   low_type = config.quant_type
+  policy = auto["policy"]
+  if policy == "replay":
+    raise NotImplementedError("auto_precision exact-plan replay execution is not implemented yet; "
+                              "the current release only validates replay configuration.")
   high_type = auto["high_quant_type"]
   budget_ratio = auto["budget_ratio"]
-  policy = auto["policy"]
   from .shard import has_tp_sharded_weights
 
   if has_tp_sharded_weights(module):

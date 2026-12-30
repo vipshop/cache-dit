@@ -137,6 +137,63 @@ def test_launch_config_precision_plan_and_observer_roundtrip(tmp_path, plan_as_m
   assert qcfg_cli.observer.max_steps == 3
 
 
+@pytest.mark.parametrize("policy", ["fixed_role", "replay"])
+def test_launch_config_auto_precision_roundtrip(tmp_path, monkeypatch, policy):
+  from cache_dit.cli.quantize import build_quantize_config
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  auto_precision = ({
+    "policy": "fixed_role",
+    "high_quant_type": "bf16",
+    "budget_ratio": 0.3
+  } if policy == "fixed_role" else {
+    "plan_path": str(tmp_path / "plan.json")
+  })
+  cfg = {
+    "quantize": {
+      "quant_type": "nvfp4" if policy == "fixed_role" else "float8_per_row",
+      "backend": "cache_dit",
+      "auto_precision": auto_precision,
+    }
+  }
+  path = tmp_path / f"auto-{policy}.yaml"
+  path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+  launch = load_launch_config(path)
+  qcfg_direct = launch.cache_kwargs()["quantize_config"]
+  expected = qcfg_direct.get_auto_precision()
+  assert expected["policy"] == policy
+
+  parser = get_args(parse=False)
+  args = maybe_postprocess_args(parser.parse_args(["--launch-config", str(path)]))
+  assert args.quantize_fields["auto_precision"] == launch.quantize["auto_precision"]
+  assert build_quantize_config(args).get_auto_precision() == expected
+
+
+def test_launch_config_disabled_auto_precision_is_noop():
+  launch = load_launch_config({"quantize": {"auto_precision": {"enabled": False}}})
+  assert launch.cache_kwargs()["quantize_config"] is None
+  all_low = load_launch_config({
+    "quantize": {
+      "quant_type": "nvfp4",
+      "backend": "cache_dit",
+      "auto_precision": {
+        "enabled": False
+      },
+    }
+  }).cache_kwargs()["quantize_config"]
+  assert all_low.quant_type == "nvfp4"
+  assert all_low.get_auto_precision() == {}
+  with pytest.raises(ValueError, match="plan_path"):
+    load_launch_config(
+      {"quantize": {
+        "quant_type": "float8_per_row",
+        "auto_precision": {
+          "plan_path": None
+        },
+      }})
+
+
 def test_launch_config_fp4_kwargs_roundtrip(tmp_path, monkeypatch):
   from cache_dit.cli.quantize import build_quantize_config
   from cache_dit.quantization.backend import QuantizeBackend

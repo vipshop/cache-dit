@@ -146,8 +146,15 @@ def _resolve_cli_quantization(args) -> None:
   args.quantize_params = normalize_quantize_params(args.quantize_params)
   fields = resolve_param_pairs(args.quantize_params, QUANTIZE_PARAM_SPECS, "--quantize-config")
 
-  # `text_encoder` on its own only quantizes the text encoder.
-  args.quantize = bool(set(fields) - {"text_encoder"})
+  auto_precision = fields.get("auto_precision")
+  disabled_auto_only = (auto_precision is not None and auto_precision.get("enabled") is False
+                        and set(fields) == {"auto_precision"})
+  if auto_precision is not None and "quant_type" not in fields and not disabled_auto_only:
+    raise ValueError("--quantize-config auto_precision requires an explicit quant_type in the "
+                     "same option group; only auto_precision=enabled=false may appear alone.")
+  # `text_encoder` on its own only quantizes the text encoder. A disabled auto-precision block on
+  # its own is a no-op; with an explicit base type it deliberately requests all-low quantization.
+  args.quantize = False if disabled_auto_only else bool(set(fields) - {"text_encoder"})
   args.quantize_type = (fields.get("quant_type") or "float8_per_row") if args.quantize else None
   if fields.get("text_encoder") is True:
     if args.quantize_type is None:
@@ -276,6 +283,7 @@ def build_quantize_config(args, **overrides) -> QuantizeConfig:
       "exclude_layers": _resolve_cli_quantize_exclude_layers(args),
       "precision_plan": fields.get("precision_plan"),
       "observer": fields.get("observer"),
+      "auto_precision": fields.get("auto_precision"),
       "fp4_kwargs": fields.get("fp4_kwargs"),
       "svdq_kwargs": svdq_kwargs,
       "fp8_fused_mlp": bool(fields.get("fp8_fused_mlp")),
