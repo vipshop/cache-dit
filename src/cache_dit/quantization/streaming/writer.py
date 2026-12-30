@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ class TensorRecord:
   shape: tuple[int, ...]
   dtype: str
   bytes: int
+  sha256: str
 
   def to_dict(self) -> dict[str, Any]:
     """:returns: JSON-ready tensor metadata."""
@@ -34,6 +36,7 @@ class TensorRecord:
       "shape": list(self.shape),
       "dtype": self.dtype,
       "bytes": self.bytes,
+      "sha256": self.sha256,
     }
 
 
@@ -88,6 +91,25 @@ def _prepare_storage(tensor: torch.Tensor) -> torch.Tensor:
   if tensor.device.type != "cpu":
     tensor = tensor.cpu()
   return tensor
+
+
+def storage_tensor_sha256(tensor: torch.Tensor) -> str:
+  """Hash the exact contiguous storage bytes written for one tensor.
+
+  Packed FP4 tensors must already have their writer-facing uint8 view. The uint8 view also covers
+  other dtypes without converting their values or including unused storage capacity.
+
+  :param tensor: CPU tensor in its storage layout.
+  :returns: Hex SHA-256 digest of the contiguous payload bytes.
+  """
+
+  if tensor.device.type != "cpu":
+    raise ValueError("Streaming content hashes require a CPU storage tensor.")
+  stored = tensor.detach().contiguous()
+  if stored.numel() == 0:
+    return hashlib.sha256(b"").hexdigest()
+  byte_view = stored.reshape(-1).view(torch.uint8).numpy()
+  return hashlib.sha256(memoryview(byte_view)).hexdigest()
 
 
 def _materialize_for_flush(
@@ -214,7 +236,11 @@ class ShardedSafetensorsWriter:
     if self._pending and self._pending_bytes + byte_count > self.shard_size_bytes:
       self.flush()
     self._pending[key] = stored
-    self._pending_meta[key] = TensorRecord(key=key, shape=shape, dtype=dtype, bytes=byte_count)
+    self._pending_meta[key] = TensorRecord(key=key,
+                                           shape=shape,
+                                           dtype=dtype,
+                                           bytes=byte_count,
+                                           sha256="")
     self._pending_bytes += byte_count
     if self._pending_bytes > self.shard_size_bytes:
       # The only pending tensor is larger than the budget: emit it as an indivisible shard.
@@ -253,7 +279,12 @@ class ShardedSafetensorsWriter:
         partial_path.unlink()
       raise
     size_bytes = final_path.stat().st_size
-    tensors = tuple(pending_meta[key] for key in pending)
+    tensors = tuple(
+      TensorRecord(key=pending_meta[key].key,
+                   shape=pending_meta[key].shape,
+                   dtype=pending_meta[key].dtype,
+                   bytes=pending_meta[key].bytes,
+                   sha256=storage_tensor_sha256(state[key])) for key in pending)
     record = FileRecord(name=name, size_bytes=size_bytes, tensors=tensors, indivisible=indivisible)
     self._next_index += 1
     self._files.append(record)

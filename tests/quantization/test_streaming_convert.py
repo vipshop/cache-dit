@@ -43,6 +43,7 @@ from cache_dit.quantization.streaming.geometry import (
 from cache_dit.quantization.streaming.journal import (
   INDEX_FILENAME,
   StreamingJournal,
+  _file_index,
   build_index,
   validate_streaming_spec,
   write_json_atomic,
@@ -52,11 +53,13 @@ from cache_dit.quantization.streaming.runner import (
   ExistingOutputReader,
   _emit_tensor,
   _storage_target_specs,
+  _validate_exact_target_components,
 )
-from cache_dit.quantization.streaming.writer import ShardedSafetensorsWriter
+from cache_dit.quantization.streaming.writer import ShardedSafetensorsWriter, storage_tensor_sha256
 from tests.quantization._streaming_toy import (
   StreamingAttributeToy,
   StreamingBufferToy,
+  StreamingConfigOnlyToyTransformer,
   StreamingCopyToyTransformer,
   StreamingHeadsConfigToyTransformer,
   StreamingPermuteToyTransformer,
@@ -239,6 +242,9 @@ def test_writer_multishard_alias_indivisible_and_faults(tmp_path: Path, monkeypa
   assert set(stored) == {f"t{index}" for index in range(5)}
   for index, tensor in enumerate(values):
     assert torch.equal(stored[f"t{index}"], tensor)
+  for record in records:
+    for item in record.tensors:
+      assert item.sha256 == storage_tensor_sha256(stored[item.key])
 
   alias_root = tmp_path / "alias"
   alias_writer = ShardedSafetensorsWriter(alias_root, 1024)
@@ -286,6 +292,11 @@ def test_writer_fp4_stores_uint8(tmp_path: Path) -> None:
   assert stored.dtype == torch.uint8
   assert tuple(stored.shape) == (8, 16)
   assert records[0].tensors[0].dtype == "torch.uint8"
+  assert records[0].tensors[0].sha256 == storage_tensor_sha256(stored)
+  assert _file_index("weights-00000.safetensors") == 0
+  assert _file_index("weights-100000.safetensors") == 100000
+  assert storage_tensor_sha256(torch.tensor(1.0, dtype=torch.bfloat16)) == storage_tensor_sha256(
+    torch.tensor([1.0], dtype=torch.bfloat16))
 
 
 def _make_journal(root: Path, *, tp_size: int = 1, tp_rank: int = 0, budget: int = 64):
@@ -327,6 +338,49 @@ def test_journal_strict_resume_and_orphan_adoption(tmp_path: Path, monkeypatch) 
                           shard_size_bytes=64,
                           digests=digests,
                           target_specs=specs)
+  for overrides, needle in (
+    ({
+      "shard_size_bytes": 32
+    }, "shard_size_bytes"),
+    ({
+      "tp_size": 2
+    }, "tp_size"),
+    ({
+      "tp_rank": 1
+    }, "tp_rank"),
+  ):
+    resume_args = {
+      "component": "transformer",
+      "tp_size": 1,
+      "tp_rank": 0,
+      "shard_size_bytes": 64,
+      "digests": digests,
+      "target_specs": specs,
+      **overrides,
+    }
+    with pytest.raises(ValueError, match=needle):
+      journal.validate_resume(root, **resume_args)
+  original_name = journal.payload["files"][0]["name"]
+  journal.payload["files"][0]["name"] = "weights-00001.safetensors"
+  with pytest.raises(ValueError, match="out of sequence"):
+    journal.validate_resume(root,
+                            component="transformer",
+                            tp_size=1,
+                            tp_rank=0,
+                            shard_size_bytes=64,
+                            digests=digests,
+                            target_specs=specs)
+  journal.payload["files"][0]["name"] = original_name
+  journal.payload["output_bytes"] += 1
+  with pytest.raises(ValueError, match="output_bytes"):
+    journal.validate_resume(root,
+                            component="transformer",
+                            tp_size=1,
+                            tp_rank=0,
+                            shard_size_bytes=64,
+                            digests=digests,
+                            target_specs=specs)
+  journal.payload["output_bytes"] -= 1
   with pytest.raises(ValueError, match="digest changed"):
     journal.validate_resume(root,
                             component="transformer",
@@ -429,8 +483,29 @@ def test_journal_rejects_partial_job_value_mismatch(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="Resume recomputation mismatch"):
       _emit_tensor(writer2, reader, {"existing"}, "existing", torch.zeros(4, dtype=torch.bfloat16))
     _emit_tensor(writer2, reader, {"existing"}, "existing", torch.ones(4, dtype=torch.bfloat16))
+    nan_values = torch.tensor([1.0, float("nan"), 3.0, float("nan")], dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="Resume recomputation mismatch"):
+      _emit_tensor(writer2, reader, {"existing"}, "existing", nan_values)
   finally:
     reader.close()
+
+  nan_root = tmp_path / "nan"
+  nan_journal = _make_journal(nan_root, budget=1024)
+  nan_writer = ShardedSafetensorsWriter(nan_root, 1024, on_file_written=nan_journal.record_file)
+  nan_values = torch.tensor([1.0, float("nan"), 3.0, float("nan")], dtype=torch.bfloat16)
+  nan_writer.add("existing", nan_values)
+  nan_writer.close()
+  nan_reader = ExistingOutputReader(nan_journal, nan_root)
+  try:
+    resumed = ShardedSafetensorsWriter(nan_root, 1024, start_file_index=1)
+    _emit_tensor(resumed, nan_reader, {"existing"}, "existing", nan_values.clone())
+    different_mask = nan_values.clone()
+    different_mask[1] = 2.0
+    different_mask[2] = float("nan")
+    with pytest.raises(RuntimeError, match="Resume recomputation mismatch"):
+      _emit_tensor(resumed, nan_reader, {"existing"}, "existing", different_mask)
+  finally:
+    nan_reader.close()
 
 
 def test_streaming_index_and_spec_validation(tmp_path: Path) -> None:
@@ -454,6 +529,17 @@ def test_streaming_index_and_spec_validation(tmp_path: Path) -> None:
   }
   parsed = validate_streaming_spec(manifest, comp)
   assert set(parsed["tensors"]) == {"a"}
+  shard = comp / records[0].name
+  original_shard = shard.read_bytes()
+  stored = _read_safetensors_file(shard)
+  stored["a"].view(torch.uint8).reshape(-1)[0] ^= 1
+  from safetensors.torch import save_file
+
+  save_file(stored, str(shard))
+  assert shard.stat().st_size == len(original_shard)
+  with pytest.raises(ValueError, match="SHA-256 mismatch"):
+    validate_streaming_spec(manifest, comp)
+  shard.write_bytes(original_shard)
   corrupt = dict(index)
   corrupt["tensors"] = {
     "a": {
@@ -465,6 +551,45 @@ def test_streaming_index_and_spec_validation(tmp_path: Path) -> None:
   write_json_atomic(comp / INDEX_FILENAME, corrupt)
   with pytest.raises(ValueError, match="metadata"):
     validate_streaming_spec(manifest, comp)
+
+
+def test_streaming_loader_rejects_missing_unexpected_and_parameter_dtype(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  import cache_dit.quantization.streaming.journal as journal_mod
+  from cache_dit.quantization.serialization import (
+    _load_streaming_native_tensors,
+    _validate_streaming_native_entry,
+  )
+
+  index = {
+    "tensors": {
+      "weight": {
+        "shape": [2, 2],
+        "dtype": "torch.float32"
+      }
+    },
+    "files": [],
+  }
+  monkeypatch.setattr(journal_mod, "validate_streaming_spec", lambda *_args: index)
+  manifest = {"streaming": {"weight_files": []}}
+  with pytest.raises(ValueError, match="missing tensors"):
+    _load_streaming_native_tensors(nn.Module(), tmp_path, manifest, {"weight", "bias"}, {}, {}, {})
+  with pytest.raises(ValueError, match="unexpected tensors"):
+    _load_streaming_native_tensors(nn.Module(), tmp_path, manifest, set(), {}, {}, {})
+
+  target = torch.empty(2, 2, dtype=torch.bfloat16)
+  with pytest.raises(ValueError, match="shape/dtype"):
+    _validate_streaming_native_entry(nn.Module(), "weight", index["tensors"]["weight"], {}, {},
+                                     {"weight": target})
+  float_shell_target = torch.empty(2, 2, dtype=torch.float32)
+  bf16_meta = {**index["tensors"]["weight"], "dtype": "torch.bfloat16"}
+  _validate_streaming_native_entry(nn.Module(), "weight", bf16_meta, {}, {},
+                                   {"weight": float_shell_target})
+  with pytest.raises(ValueError, match="expected.*bfloat16"):
+    _validate_streaming_native_entry(nn.Module(), "weight", index["tensors"]["weight"], {}, {},
+                                     {"weight": float_shell_target})
 
 
 # Geometry and binding
@@ -649,6 +774,55 @@ def test_build_binding_exact_targets_and_precision_plan(tmp_path: Path) -> None:
     build_binding(component="transformer", shell=shell, config=bad_config, source_index=index)
 
 
+def test_exact_targets_require_complete_multi_component_coverage() -> None:
+  components = ["transformer", "transformer_2"]
+  _validate_exact_target_components({"transformer": {}, "transformer_2": {}}, components)
+  for targets, needle in (
+    ({
+      "transformer": {}
+    }, "missing=.*transformer_2"),
+    ({
+      "transformer": {},
+      "transformer_2": {},
+      "extra": {}
+    }, "unexpected=.*extra"),
+    ({
+      "transformer": {},
+      "transformer_typo": {}
+    }, "missing=.*transformer_2"),
+  ):
+    with pytest.raises(ValueError, match=needle):
+      _validate_exact_target_components(targets, components)
+  with pytest.raises(TypeError, match="every component"):
+    _validate_exact_target_components([], components)
+
+
+def test_native_selection_conflict_precedes_exclude_for_unified_router() -> None:
+  module = nn.Module()
+  module.abcdef = nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+  config = _toy_config(quant_type="nvfp4",
+                       exclude_layers=["abcdef"],
+                       precision_plan={
+                         "abc": "float8_per_row",
+                         "bcd": "nvfp4_weight_only",
+                       })
+  with pytest.raises(ValueError, match="Conflicting precision_plan patterns"):
+    select_native_targets(module,
+                          config,
+                          allowed_types=frozenset({"float8_per_row", "nvfp4", "nvfp4_weight_only"}),
+                          label="cache-dit streaming",
+                          log_tag="STREAM",
+                          resolve_conflicts=True)
+  selection = select_native_targets(module,
+                                    config,
+                                    allowed_types=frozenset(
+                                      {"float8_per_row", "nvfp4", "nvfp4_weight_only"}),
+                                    label="cache-dit FP4",
+                                    log_tag="FP4",
+                                    resolve_conflicts=False)
+  assert selection.targets == ()
+
+
 @pytest.mark.parametrize("toy_cls,needle,key", [
   (StreamingBufferToy, "non-persistent buffer", "rope"),
   (StreamingAttributeToy, "tensor attribute", "freqs"),
@@ -825,6 +999,17 @@ def test_build_binding_tp_geometry_slices_and_wrapper_keys(tmp_path: Path) -> No
   assert col_job.records[0].target_shape == (12, 32)
   assert col_job.records[1].target_shape == (12, )
   assert col_job.weight_slices[0].row_range == (0, 12)
+
+  unsupported_plan = json.loads(json.dumps(plan))
+  unsupported_plan["layers"]["packed"]["source_out_features"] = [32, 32]
+  with pytest.raises(ValueError, match="source_out_features"):
+    build_binding(component="transformer",
+                  shell=_WrapperToy(0),
+                  config=_toy_config(),
+                  source_index=index,
+                  tp_plan=unsupported_plan,
+                  tp_size=2,
+                  tp_rank=0)
 
 
 def test_planner_allowlist_rejects_unlisted_and_flux_aliases(monkeypatch) -> None:
@@ -1034,6 +1219,21 @@ def _truncate_journal(comp_dir: Path,
   if top.exists():
     top.unlink()
   return removed_names
+
+
+def _tamper_stored_tensor(comp_dir: Path, key: str) -> Path:
+  from safetensors import safe_open
+  from safetensors.torch import save_file
+
+  index = _read_json(comp_dir / INDEX_FILENAME)
+  path = comp_dir / index["tensors"][key]["file"]
+  original_size = path.stat().st_size
+  with safe_open(str(path), framework="pt", device="cpu") as handle:
+    tensors = {name: handle.get_tensor(name) for name in handle.keys()}
+  tensors[key].view(torch.uint8).reshape(-1)[0] ^= 1
+  save_file(tensors, str(path))
+  assert path.stat().st_size == original_size
+  return path
 
 
 @requires_gpu1
@@ -1261,6 +1461,25 @@ def test_streaming_resume_completed_orphan_and_partial_readback(tmp_path: Path) 
     for path in component_dir.glob("weights-*.safetensors")
   } == shard_before
 
+  # A same-size payload flip invalidates both completed resume and the direct streaming loader.
+  completed_tamper_root = tmp_path / "completed_tamper"
+  shutil.copytree(root, completed_tamper_root)
+  _tamper_stored_tensor(_component_dir(completed_tamper_root), "proj_out.qweight")
+  completed, results, _ = _run_worker(tmp_path,
+                                      completed_tamper_root,
+                                      env={
+                                        **base_env, "RESUME": "1",
+                                        "EXPECT_ERROR": "1"
+                                      },
+                                      tag="completed_tamper_resume")
+  assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+  assert results[0]["ok"] is False
+  assert "SHA-256 mismatch" in results[0]["error"]
+  from cache_dit.quantization.serialization import load_quantized_pipeline_components
+
+  with pytest.raises(ValueError, match="SHA-256 mismatch"):
+    load_quantized_pipeline_components(completed_tamper_root)
+
   # Second conversion without --resume is rejected by the directory guard.
   completed, results, _ = _run_worker(
     tmp_path,
@@ -1360,7 +1579,7 @@ def test_streaming_resume_completed_orphan_and_partial_readback(tmp_path: Path) 
   assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
   result = results[0]
   assert result["ok"] is False
-  assert "Resume recomputation mismatch" in result["error"]
+  assert "SHA-256 mismatch" in result["error"]
   assert not (tamper_root / "quant_manifest.json").exists()
 
   # Resume rejects a changed source fingerprint (mtime change, same bytes).
@@ -1496,62 +1715,93 @@ def test_streaming_faults_disk_budget_and_oversized_source(tmp_path: Path) -> No
 
 @requires_gpu2
 def test_streaming_tp2_rank1_fault_syncs_error_without_hang(tmp_path: Path) -> None:
-  root = tmp_path / "model"
+  for fault, needle in (
+    ("read", "injected read fault"),
+    ("binding_digest", "binding digests"),
+    ("binding_geometry", "local geometry mismatch"),
+  ):
+    root = tmp_path / fault
+    _write_source_model(root, dim=32, hidden=48, heads=2)
+    completed, results, _ = _run_worker(
+      tmp_path,
+      root,
+      tp=2,
+      tag=f"rank1_{fault}",
+      timeout=300,
+      env={
+        "QCFG": "float8_per_row,backend=cache_dit,regional_quantize=false",
+        "SHARD": "512",
+        "FAULT": fault,
+        "FAULT_RANK": "1",
+        "EXPECT_ERROR": "1",
+        "ALLOWLIST_EXTRA": TOY_ALLOWLIST,
+      },
+    )
+    # Worker catches the synchronized failure and exits cleanly instead of hanging.
+    assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+    assert [result["ok"] for result in results] == [False, False]
+    assert all(needle in result["error"] for result in results)
+    assert not (root / "quant_manifest.json").exists()
+    if fault != "read":
+      assert not _component_dir(root, 2, 0).exists()
+      assert not _component_dir(root, 2, 1).exists()
+    else:
+      assert not list(_component_dir(root, 2, 0).glob("*.partial"))
+      assert not list(_component_dir(root, 2, 1).glob("*.partial"))
+
+
+@requires_gpu2
+def test_streaming_tp2_disk_budget_sums_all_ranks_before_writes(tmp_path: Path) -> None:
+  root = tmp_path / "disk_sum"
   _write_source_model(root, dim=32, hidden=48, heads=2)
   completed, results, _ = _run_worker(
     tmp_path,
     root,
     tp=2,
-    tag="rank1_fault",
-    timeout=300,
     env={
       "QCFG": "float8_per_row,backend=cache_dit,regional_quantize=false",
       "SHARD": "512",
-      "FAULT": "read",
-      "FAULT_RANK": "1",
+      "DISK_FREE": "1500",
+      "DISK_REQUIREMENT": "1000",
       "EXPECT_ERROR": "1",
       "ALLOWLIST_EXTRA": TOY_ALLOWLIST,
     },
+    tag="disk_sum",
   )
-  # Worker catches the synchronized failure and exits cleanly instead of hanging.
   assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
   assert [result["ok"] for result in results] == [False, False]
-  assert all("injected read fault" in result["error"] for result in results)
+  assert all("2000 bytes" in result["error"] for result in results)
+  assert all("1500 bytes" in result["error"] for result in results)
+  assert not _component_dir(root, 2, 0).exists()
+  assert not _component_dir(root, 2, 1).exists()
   assert not (root / "quant_manifest.json").exists()
 
 
 @requires_gpu2
-def test_streaming_heads_config_snapshot_and_single_tp_division(tmp_path: Path) -> None:
-  root = tmp_path / "model"
-  _write_source_model(root, cls=StreamingHeadsConfigToyTransformer, dim=32, hidden=48, heads=4)
-  completed, results, _ = _run_worker(
-    tmp_path,
-    root,
-    tp=2,
-    env={
-      "QCFG":
-      "float8_per_row,backend=cache_dit,regional_quantize=false",
-      "SHARD":
-      "512",
-      "LOAD":
-      "1",
-      "SKIP_FORWARD":
-      "1",
-      "CHECK_HEADS":
-      "1",
-      "ALLOWLIST_EXTRA": (f"{TOY_ALLOWLIST},tests.quantization._streaming_toy:"
-                          "StreamingHeadsConfigTensorParallelismPlanner"),
-    },
-  )
-  assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
-  for rank, result in enumerate(results):
-    assert result["ok"] is True, result
-    assert result["loaded_class"] == "StreamingHeadsConfigToyTransformer"
-    assert result["attn_heads"]["heads"] == 2, result["attn_heads"]
-    saved_config = _read_json(_component_dir(root, 2, rank) / "config.json")
-    assert saved_config["heads"] == 4
-    manifest = _read_json(_component_dir(root, 2, rank) / "component_manifest.json")
-    assert manifest["quantize_config"]["quant_type"] == "float8_per_row"
+def test_streaming_planner_rejects_unrecorded_config_rewrite(tmp_path: Path) -> None:
+  for model_cls, planner_name in (
+    (StreamingHeadsConfigToyTransformer, "StreamingHeadsConfigTensorParallelismPlanner"),
+    (StreamingConfigOnlyToyTransformer, "StreamingConfigOnlyTensorParallelismPlanner"),
+  ):
+    root = tmp_path / model_cls.__name__
+    _write_source_model(root, cls=model_cls, dim=32, hidden=48, heads=4)
+    completed, results, _ = _run_worker(
+      tmp_path,
+      root,
+      tp=2,
+      env={
+        "QCFG": "float8_per_row,backend=cache_dit,regional_quantize=false",
+        "SHARD": "512",
+        "EXPECT_ERROR": "1",
+        "ALLOWLIST_EXTRA": (f"{TOY_ALLOWLIST},tests.quantization._streaming_toy:{planner_name}"),
+      },
+      tag=f"config_guard_{planner_name}",
+    )
+    assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+    assert [result["ok"] for result in results] == [False, False]
+    assert all("rewrote shell.config" in result["error"] for result in results)
+    assert not (root / "quant_manifest.json").exists()
+    assert not _component_dir(root, 2, 0).exists()
 
 
 @requires_gpu2

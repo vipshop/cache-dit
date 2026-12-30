@@ -12,12 +12,13 @@ from typing import Any, Mapping, Sequence
 import torch
 from safetensors import safe_open
 
-from .writer import FileRecord, TensorRecord
+from .writer import FileRecord, TensorRecord, storage_tensor_sha256
 
 JOURNAL_FILENAME = "streaming_journal.json"
 INDEX_FILENAME = "streaming_index.json"
 STREAMING_FORMAT_VERSION = 1
-_SHARD_NAME_RE = re.compile(r"^weights-(\d{5})\.safetensors$")
+_SHARD_NAME_RE = re.compile(r"^weights-(\d{5,})\.safetensors$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _SAFETENSORS_DTYPE_NAMES = {
   "F64": "torch.float64",
@@ -206,7 +207,8 @@ class StreamingJournal:
         TensorRecord(key=item["key"],
                      shape=tuple(int(dim) for dim in item["shape"]),
                      dtype=item["dtype"],
-                     bytes=int(item["bytes"])) for item in entry["tensors"])
+                     bytes=int(item["bytes"]),
+                     sha256=item["sha256"]) for item in entry["tensors"])
       records.append(
         FileRecord(name=entry["name"],
                    size_bytes=int(entry["size_bytes"]),
@@ -353,6 +355,9 @@ class StreamingJournal:
           raise ValueError(f"Invalid dtype for tensor {key!r} in streaming journal at {path}.")
         if item.get("bytes") != tensor_nbytes(shape, dtype):
           raise ValueError(f"Byte size mismatch for tensor {key!r} in streaming journal at {path}.")
+        sha256 = item.get("sha256")
+        if not isinstance(sha256, str) or _SHA256_RE.fullmatch(sha256) is None:
+          raise ValueError(f"Invalid SHA-256 for tensor {key!r} in streaming journal at {path}.")
 
   def save(self) -> None:
     """Persist the journal atomically."""
@@ -543,7 +548,15 @@ class StreamingJournal:
                              f"({tuple(shape)}, {dtype}).")
           byte_count = tensor_nbytes(shape, dtype)
           total_bytes += byte_count
-          tensors.append(TensorRecord(key=key, shape=tuple(shape), dtype=dtype, bytes=byte_count))
+          try:
+            stored = handle.get_tensor(key)
+            sha256 = storage_tensor_sha256(stored)
+            del stored
+          except Exception as exc:
+            raise ValueError(f"Cannot resume streaming checkpoint at {component_dir}: unrecorded "
+                             f"shard {path.name!r} tensor {key!r} cannot be hashed: {exc}") from exc
+          tensors.append(
+            TensorRecord(key=key, shape=tuple(shape), dtype=dtype, bytes=byte_count, sha256=sha256))
       indivisible = len(tensors) == 1 and total_bytes > shard_size_bytes
       adopted.append(
         FileRecord(name=path.name,
@@ -612,6 +625,16 @@ def validate_artifact_files(
           raise ValueError(f"Streaming artifact {path} tensor {item.key!r} metadata "
                            f"({shape}, {dtype}) mismatches the journal "
                            f"({tuple(item.shape)}, {item.dtype}).")
+        try:
+          stored = handle.get_tensor(item.key)
+          actual_sha256 = storage_tensor_sha256(stored)
+          del stored
+        except Exception as exc:
+          raise ValueError(f"Streaming artifact {path} tensor {item.key!r} cannot be hashed: "
+                           f"{exc}") from exc
+        if actual_sha256 != item.sha256:
+          raise ValueError(f"Streaming artifact {path} tensor {item.key!r} SHA-256 mismatch: "
+                           f"journal={item.sha256}, actual={actual_sha256}.")
 
 
 def build_index(files: Sequence[FileRecord]) -> dict[str, Any]:
@@ -638,6 +661,7 @@ def build_index(files: Sequence[FileRecord]) -> dict[str, Any]:
         "shape": list(item.shape),
         "dtype": item.dtype,
         "bytes": item.bytes,
+        "sha256": item.sha256,
       }
   return {
     "format_version": STREAMING_FORMAT_VERSION,
@@ -730,6 +754,9 @@ def validate_streaming_spec(manifest: Mapping[str, Any], component_dir: Path) ->
           raise ValueError(f"Streaming index tensor {key!r} has invalid metadata.")
         if meta.get("bytes") != tensor_nbytes(shape, dtype):
           raise ValueError(f"Streaming index tensor {key!r} has inconsistent byte size.")
+        expected_sha256 = meta.get("sha256")
+        if not isinstance(expected_sha256, str) or _SHA256_RE.fullmatch(expected_sha256) is None:
+          raise ValueError(f"Streaming index tensor {key!r} has an invalid SHA-256.")
         try:
           tensor_slice = handle.get_slice(key)
           actual_shape = tuple(int(dim) for dim in tensor_slice.get_shape())
@@ -741,6 +768,16 @@ def validate_streaming_spec(manifest: Mapping[str, Any], component_dir: Path) ->
           raise ValueError(f"Streaming index tensor {key!r} metadata "
                            f"({tuple(shape)}, {dtype}) mismatches {path} "
                            f"({actual_shape}, {actual_dtype}).")
+        try:
+          stored = handle.get_tensor(key)
+          actual_sha256 = storage_tensor_sha256(stored)
+          del stored
+        except Exception as exc:
+          raise ValueError(f"Streaming weight file {path} tensor {key!r} cannot be hashed: "
+                           f"{exc}") from exc
+        if actual_sha256 != expected_sha256:
+          raise ValueError(f"Streaming weight file {path} tensor {key!r} SHA-256 mismatch: "
+                           f"index={expected_sha256}, actual={actual_sha256}.")
   if set(tensors) != seen_keys:
     raise ValueError(f"Streaming index tensor table does not match its file key lists at "
                      f"{index_path}: "

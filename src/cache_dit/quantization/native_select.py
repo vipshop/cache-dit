@@ -4,8 +4,8 @@ Public contract:
 
 - :class:`NativeTarget` carries every field the online FP8 path needs for its legacy
   8-tuple ``(region, local_name, full_name, is_tp, is_dtensor, is_sharded_dtensor, mode,
-  weight_only)`` plus ``child``/``inner``/``candidate_names`` and the FP4 ``quant_type``
-  field. ``quantize_fp8`` unpacks those fields; ``quantize_fp4`` consumes ``quant_type``.
+  weight_only)`` plus ``candidate_names`` and the FP4 ``quant_type`` field. ``quantize_fp8``
+  consumes those fields; ``quantize_fp4`` consumes ``quant_type``.
 - :func:`select_native_targets` returns :class:`NativeSelection` with ``targets`` (in scan
   order), ``skipped_layers`` (support-rejection reasons), ``num_linear`` (candidates after
   ``only_layers`` filtering) and ``regions``. It preserves the online skip/log/error
@@ -163,10 +163,6 @@ def select_native_targets(
       if only_layers is not None and full_name not in only_layers:
         continue
       num_linear += 1
-      if any(pattern in name for pattern in excluded for name in candidate_names):
-        continue
-      if filter_fn is not None and not filter_fn(inner, full_name):
-        continue
       if resolve_conflicts:
         from .precision_plan import resolve_quant_type
 
@@ -175,7 +171,11 @@ def select_native_targets(
         if conflicts:
           raise ValueError(f"Conflicting precision_plan patterns for layer {full_name!r}: "
                            f"{conflicts}; use different pattern lengths to set priority.")
-      else:
+      if any(pattern in name for pattern in excluded for name in candidate_names):
+        continue
+      if filter_fn is not None and not filter_fn(inner, full_name):
+        continue
+      if not resolve_conflicts:
         quant_type = resolve_layer_quant_type(candidate_names, config.quant_type, plan)
       if quant_type not in allowed_types:
         if skip_unsupported_types:

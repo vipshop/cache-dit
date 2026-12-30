@@ -222,6 +222,10 @@ def _check_plan_supported(plan: Mapping[str, Any]) -> None:
     if mode is None or str(mode).lower() not in ("col", "colwise", "row", "rowwise", "replicate"):
       raise ValueError(f"Streaming conversion does not support TP shard mode {mode!r} at "
                        f"{path!r}.")
+    if "source_out_features" in raw_layer:
+      raise ValueError("Streaming conversion does not support source_out_features in TP plan "
+                       f"layer {path!r}; fused source geometry cannot be bound to one source "
+                       "Linear weight.")
     layer_packed_blocks(raw_layer)
 
 
@@ -719,6 +723,20 @@ def _matched_planner_registration(transformer_name: str) -> tuple[str | None, ty
   return None, None
 
 
+def _planner_config_digest(module: torch.nn.Module) -> str:
+  """Hash the JSON-compatible config surfaces visible to a TP planner."""
+
+  surfaces = {}
+  for name in ("config", "_internal_dict"):
+    value = getattr(module, name, None)
+    surfaces[name] = dict(value) if isinstance(value, Mapping) else value
+  try:
+    return canonical_digest(surfaces)
+  except TypeError as exc:
+    raise ValueError("Streaming TP planning requires a JSON-compatible transformer config; "
+                     f"cannot fingerprint {type(module).__name__}.") from exc
+
+
 def plan_tensor_parallel(
   shell: torch.nn.Module,
   tp_size: int,
@@ -775,6 +793,7 @@ def plan_tensor_parallel(
   }
   tracked = _tracked_parameter_storages(shell)
   snapshot = _snapshot_plan_inputs(shell)
+  config_digest = _planner_config_digest(shell)
   with _ParameterMutationGuard(tracked), force_native_tp_runtime(), defer_tp_device_move():
     collector = TpPlanCollector(shell)
     with collector:
@@ -784,6 +803,10 @@ def plan_tensor_parallel(
     raise ValueError(f"The TP planner of {type(planned).__name__} recorded no sharded layer, so "
                      "the per-rank checkpoint would not be replayable. Convert without "
                      "--parallel-config and use runtime TP for it.")
+  if _planner_config_digest(planned) != config_digest:
+    raise ValueError("TP planner rewrote shell.config or shell._internal_dict without an "
+                     "authoritative TPPlan config record; streaming conversion only allows "
+                     "pure-geometry planners and recorded shard_div_attr module updates.")
   _check_plan_supported(plan)
   _validate_plan_classes(original_classes, planned, plan)
   _verify_plan_preserved(original_classes, snapshot, planned, plan)

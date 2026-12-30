@@ -218,6 +218,26 @@ def _install_fault(fault: str, fault_rank: int, rank: int) -> None:
     wrap(fp4_linear.NVFP4Linear)
     wrap(fp4_linear.NVFP4WeightOnlyLinear)
     return
+  if fault == "binding_digest":
+    original = runner.ComponentBinding.structural_digests
+
+    def inconsistent_digests(self):
+      value = original(self)
+      value["jobs"] = "rank-local-injected-mismatch"
+      return value
+
+    runner.ComponentBinding.structural_digests = inconsistent_digests
+    return
+  if fault == "binding_geometry":
+    original = runner.ComponentBinding.geometry_summary
+
+    def inconsistent_geometry(self):
+      value = original(self)
+      value["injected_rank_local_geometry"] = {"rank": int(os.environ.get("RANK", "0"))}
+      return value
+
+    runner.ComponentBinding.geometry_summary = inconsistent_geometry
+    return
   if fault == "flush":
     import safetensors.torch as st
 
@@ -325,6 +345,13 @@ def main() -> None:
 
       runner_mod.shutil.disk_usage = lambda path: SimpleNamespace(
         total=free_value, used=0, free=free_value)
+    if os.environ.get("DISK_REQUIREMENT"):
+      import cache_dit.quantization.streaming.runner as runner_mod
+
+      required = int(os.environ["DISK_REQUIREMENT"])
+      runner_mod.ComponentBinding.disk_requirement = lambda self, shard_size: {
+        "required_bytes": required
+      }
     if os.environ.get("MAX_SOURCE_READ_BYTES"):
       import cache_dit.quantization.streaming.runner as runner_mod
 

@@ -1356,6 +1356,7 @@ def _convert_to_streaming_component_dir(source_dir: Path,
                                         shard_size_bytes: int = 4096) -> dict:
   from safetensors import safe_open
   from safetensors.torch import save_file
+  from cache_dit.quantization.streaming.writer import storage_tensor_sha256
 
   shutil.copytree(source_dir, target_dir)
   manifest_path = target_dir / COMPONENT_MANIFEST
@@ -1388,6 +1389,7 @@ def _convert_to_streaming_component_dir(source_dir: Path,
         "shape": list(value.shape),
         "dtype": str(value.dtype),
         "bytes": value.numel() * value.element_size(),
+        "sha256": storage_tensor_sha256(value),
       }
   index_name = "streaming_index.json"
   (target_dir / index_name).write_text(
@@ -1502,3 +1504,7 @@ def test_pipeline_manifest_streaming_block_validation(tmp_path: Path) -> None:
   del no_digest["streaming"]["components"]["transformer"]["digest"]
   with pytest.raises(ValueError, match="digest"):
     detect_quantized_pipeline(_write("no_digest", no_digest))
+  bad_rank_count = json.loads(json.dumps(manifest))
+  bad_rank_count["streaming"]["components"]["transformer"]["tp_size"] = 2
+  with pytest.raises(ValueError, match="rank_dirs.*tp_size=2"):
+    detect_quantized_pipeline(_write("bad_rank_count", bad_rank_count))

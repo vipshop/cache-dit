@@ -658,9 +658,10 @@ def _validate_streaming_native_entry(
   target = target_state.get(key)
   if target is None:
     return
-  if shape != tuple(int(dim) for dim in target.shape):
-    raise ValueError(f"Native checkpoint tensor {key!r} has shape {shape}, expected "
-                     f"{tuple(target.shape)}.")
+  expected_dtype = str(torch.bfloat16) if target.is_floating_point() else str(target.dtype)
+  if shape != tuple(int(dim) for dim in target.shape) or stored_dtype != expected_dtype:
+    raise ValueError(f"Native checkpoint tensor {key!r} has shape/dtype {shape}/{stored_dtype}, "
+                     f"expected {tuple(target.shape)}/{expected_dtype}.")
 
 
 def _load_streaming_native_tensors(
@@ -1559,12 +1560,15 @@ def _validate_pipeline_streaming_block(manifest: Mapping[str, Any], root: Path) 
     rank_dirs = entry.get("rank_dirs")
     if not isinstance(rank_dirs, list) or not rank_dirs:
       raise ValueError(f"Streaming entry for component {name!r} at {root} has no rank_dirs.")
-    for rank_dir in rank_dirs:
-      _quantized_artifact_path(root, rank_dir)
     component_tp = entry.get("tp_size")
     if not isinstance(component_tp, int) or component_tp < 1:
       raise ValueError(f"Streaming entry for component {name!r} at {root} has invalid tp_size "
                        f"{component_tp!r}.")
+    if len(rank_dirs) != component_tp:
+      raise ValueError(f"Streaming entry for component {name!r} at {root} has {len(rank_dirs)} "
+                       f"rank_dirs, expected exactly tp_size={component_tp}.")
+    for rank_dir in rank_dirs:
+      _quantized_artifact_path(root, rank_dir)
     digest = entry.get("digest")
     if not isinstance(digest, str) or not digest:
       raise ValueError(f"Streaming entry for component {name!r} at {root} has no digest.")

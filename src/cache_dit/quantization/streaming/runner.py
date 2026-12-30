@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import torch
 from safetensors import safe_open
@@ -246,7 +246,13 @@ def _verify_existing_tensor(
     raise RuntimeError(f"Resume recomputation mismatch for existing streaming tensor {key!r}: "
                        f"existing metadata ({tuple(existing.shape)}, {existing.dtype}) differs "
                        f"from recomputed ({tuple(expected.shape)}, {expected.dtype}).")
-  if not torch.equal(existing, expected):
+  values_match = torch.equal(existing, expected)
+  if not values_match and (existing.is_floating_point() or existing.is_complex()):
+    existing_nan = torch.isnan(existing)
+    expected_nan = torch.isnan(expected)
+    values_match = (torch.equal(existing_nan, expected_nan)
+                    and torch.equal(existing[~existing_nan], expected[~expected_nan]))
+  if not values_match:
     raise RuntimeError(f"Resume recomputation mismatch for existing streaming tensor {key!r}; "
                        "existing output cannot be stitched deterministically.")
 
@@ -362,6 +368,23 @@ def _transformer_components(model_index: Mapping[str, Any]) -> list[tuple[str, t
                      "expected one of "
                      f"{list(_TRANSFORMER_NAMES)}.")
   return components
+
+
+def _validate_exact_target_components(
+  exact_targets: Mapping[str, Mapping[str, str]],
+  component_names: Sequence[str],
+) -> None:
+  """Require exact targets to cover exactly the components discovered in the model index."""
+
+  if not isinstance(exact_targets, Mapping):
+    raise TypeError("exact_targets must map every component name to an exact layer mapping.")
+  expected = set(component_names)
+  actual = set(exact_targets)
+  missing = sorted(expected - actual)
+  unexpected = sorted(actual - expected)
+  if missing or unexpected:
+    raise ValueError(f"exact_targets component coverage mismatch: missing={missing}, "
+                     f"unexpected={unexpected}; expected exactly {sorted(expected)}.")
 
 
 def _validate_streaming_runtime(args: Any) -> tuple[torch.dtype, int]:
@@ -1007,6 +1030,8 @@ def run_streaming_conversion(
 
   def _phase_a() -> dict[str, Any]:
     components = _transformer_components(model_index)
+    if exact_targets is not None:
+      _validate_exact_target_components(exact_targets, [name for name, _cls in components])
     summary = []
     for name, cls in components:
       component_dir = save_dir / name
@@ -1065,9 +1090,7 @@ def run_streaming_conversion(
     summary = {}
     for name, info in phase_a_infos.items():
       shell, plan = planned_shells[name]
-      component_targets = None
-      if exact_targets is not None:
-        component_targets = exact_targets.get(name)
+      component_targets = exact_targets[name] if exact_targets is not None else None
       binding = build_binding(
         component=name,
         shell=shell,
@@ -1214,18 +1237,21 @@ def run_streaming_conversion(
         "adopted_files": adopted_files,
       }
     free_bytes = int(shutil.disk_usage(_nearest_existing_path(save_dir)).free)
-    if free_bytes < required_total:
-      raise OSError(
-        errno.ENOSPC, f"Streaming conversion requires about "
-        f"{required_total / 2 ** 30:.2f} GiB free under {save_dir}, but only "
-        f"{free_bytes / 2 ** 30:.2f} GiB is available.")
     return {
       "components": summary,
       "required_bytes": required_total,
       "available_bytes": free_bytes,
     }
 
-  _sync_phase(dist, world_size, "resume-check", _phase_d)
+  _, gathered_d = _sync_phase(dist, world_size, "resume-check", _phase_d)
+  required_total = sum(int(item["value"]["required_bytes"]) for item in gathered_d)
+  free_bytes = min(int(item["value"]["available_bytes"]) for item in gathered_d)
+  if free_bytes < required_total:
+    raise OSError(
+      errno.ENOSPC, f"Streaming conversion across {world_size} rank(s) requires "
+      f"{required_total} bytes ({required_total / 2 ** 30:.2f} GiB) free under {save_dir}, "
+      f"but the conservative rank-visible minimum is only {free_bytes} bytes "
+      f"({free_bytes / 2 ** 30:.2f} GiB).")
 
   # Phase E: actual bounded conversion (no collectives inside; errors sync at the end).
   monitor = ResourceMonitor(device)

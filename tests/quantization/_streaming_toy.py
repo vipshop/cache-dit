@@ -152,6 +152,38 @@ class StreamingHeadsConfigTensorParallelismPlanner(StreamingToyTensorParallelism
     return super()._apply(transformer, parallelism_config, **kwargs)
 
 
+class StreamingConfigOnlyToyTransformer(StreamingToyTransformer):
+  """Toy transformer whose bad planner rewrites config without a recorded attribute shard."""
+
+
+@TensorParallelismPlannerRegister.register("StreamingConfigOnlyToyTransformer")
+class StreamingConfigOnlyTensorParallelismPlanner(StreamingToyTensorParallelismPlanner):
+
+  def _apply(self, transformer, parallelism_config, **kwargs):
+    from diffusers.configuration_utils import FrozenDict
+
+    tp_mesh = self.mesh(parallelism_config=parallelism_config)
+    internal = getattr(transformer, "_internal_dict", None)
+    if internal is not None and "heads" in internal:
+      mutated = dict(internal)
+      mutated["heads"] = max(1, int(mutated["heads"]) // tp_mesh.size())
+      transformer._internal_dict = FrozenDict(mutated)
+    for block in transformer.blocks:
+      parallelize_module(
+        block,
+        tp_mesh,
+        {
+          "attn.to_q": ColwiseParallel(),
+          "attn.to_k": ColwiseParallel(),
+          "attn.to_v": ColwiseParallel(),
+          "attn.to_out": RowwiseParallel(),
+          "mlp.fc1": ColwiseParallel(),
+          "mlp.fc2": RowwiseParallel(),
+        },
+      )
+    return transformer, []
+
+
 class StreamingBufferToy(nn.Module):
   """Meta shell carrying a non-persistent buffer; streaming conversion must fail closed."""
 
