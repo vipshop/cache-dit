@@ -417,29 +417,41 @@ def validate_auto_precision_plan_snapshot(
       "has_bias": has_bias,
     }
     if unsharded_tp_plan is not None:
-      tp_spec = (unsharded_tp_plan.get("layers") or {}).get(name)
+      tp_layers = unsharded_tp_plan.get("layers") or {}
+      if not isinstance(tp_layers, Mapping):
+        raise ValueError("Auto-precision checkpoint tp_plan.layers must be an object.")
+      tp_spec = tp_layers.get(name)
+      default_mode = "replicate"
       if tp_spec is None:
         tp_spec = next(
           (fused for fused in (unsharded_tp_plan.get("fused_projections") or ())
            if isinstance(fused, Mapping) and fused.get("target_path") == name),
           None,
         )
+        default_mode = "colwise"
+      checkpoint_mode = None
+      if tp_spec is not None:
+        if not isinstance(tp_spec, Mapping):
+          raise ValueError(
+            f"Auto-precision checkpoint layer {name!r} has an invalid TP plan entry.")
+        checkpoint_mode = str(tp_spec.get("mode") or default_mode).strip().lower()
+        checkpoint_mode = {
+          "col": "colwise",
+          "row": "rowwise",
+          "shard0": "colwise",
+          "shard1": "rowwise",
+        }.get(checkpoint_mode, checkpoint_mode)
       if expected["shard_mode"] is None:
-        if tp_spec is not None:
+        if tp_spec is not None and checkpoint_mode != "replicate":
           raise ValueError(f"Auto-precision checkpoint layer {name!r} unexpectedly has a TP plan "
                            "entry, but the exact plan recorded an unsharded layer.")
       else:
-        if not isinstance(tp_spec, Mapping):
+        if tp_spec is None:
           raise ValueError(f"Auto-precision checkpoint layer {name!r} TP plan entry is missing.")
         plan_tp_size = int(unsharded_tp_plan.get("tp_size", 1) or 1)
         if plan_tp_size != expected["tp_size"]:
           raise ValueError(f"Auto-precision checkpoint layer {name!r} TP degree changed: "
                            f"plan={expected['tp_size']}, checkpoint={plan_tp_size}.")
-        checkpoint_mode = str(tp_spec.get("mode") or "").strip().lower()
-        checkpoint_mode = {
-          "col": "colwise",
-          "row": "rowwise",
-        }.get(checkpoint_mode, checkpoint_mode)
         if checkpoint_mode != expected["shard_mode"]:
           raise ValueError(f"Auto-precision checkpoint layer {name!r} TP mode changed: "
                            f"plan={expected['shard_mode']}, checkpoint={checkpoint_mode}.")

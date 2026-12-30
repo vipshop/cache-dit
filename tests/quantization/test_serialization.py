@@ -613,7 +613,10 @@ def test_config_snapshot_covers_every_serializable_field() -> None:
     }},
   )
   snapshot = _config_snapshot(config)
-  transient = {"calibrate_fn", "serialize_to", "filter_fn", "observer", "auto_precision"}
+  transient = {
+    "calibrate_fn", "serialize_to", "filter_fn", "observer", "auto_precision",
+    "_auto_precision_has_nvfp4"
+  }
   assert set(snapshot) == {field.name for field in dataclasses.fields(config)} - transient
   assert snapshot["components_to_quantize"] == config.components_to_quantize
 
@@ -1412,11 +1415,16 @@ def test_auto_precision_fp8_base_nvfp4_high_recipe_roundtrip(work_dir: Path) -> 
   assert generated_plan["high_layers"] and generated_plan["low_layers"]
   assert quantized._quantize_config._auto_precision_has_nvfp4 is True
   assert quantized._quantize_config.get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+  high_name = next(iter(generated_plan["high_layers"]))
+  high_layer = quantized.get_submodule(high_name)
+  expected_global = (source_state[f"{high_name}.weight"].float().abs().amax(dim=1).double() /
+                     (6.0 * 256.0)).float()
+  assert torch.equal(high_layer.wglobal_scales, expected_global)
 
   component_dir = work_dir / "auto_precision_fp8_nvfp4_4o6"
   manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
   manifest = _read_json(manifest_path)
-  assert manifest["quantize_config"]["_auto_precision_has_nvfp4"] is True
+  assert "_auto_precision_has_nvfp4" not in manifest["quantize_config"]
   assert manifest["quantize_config"]["fp4_kwargs"] == {"weight_scale_search": "4o6"}
   nvfp4_layers = [
     layer for layer in manifest["native_layers"].values() if layer["type"].startswith("NVFP4")
@@ -1425,6 +1433,7 @@ def test_auto_precision_fp8_base_nvfp4_high_recipe_roundtrip(work_dir: Path) -> 
   assert all(layer["weight_scale_search"] == "4o6" for layer in nvfp4_layers)
   restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
   assert restored._auto_precision_plan == generated_plan
+  assert restored._quantize_config._auto_precision_has_nvfp4 is True
   assert restored._quantize_config.get_fp4_kwargs() == {"weight_scale_search": "4o6"}
   _assert_same_outputs(quantized, restored, _probe_input(4, 256))
 
@@ -1511,7 +1520,11 @@ def test_auto_precision_native_tp_checkpoint_loads_unsharded_shell(work_dir: Pat
         "mode": "col",
         "full_in_features": 8,
         "full_out_features": 12,
-      }
+      },
+      "proj": {
+        "full_in_features": 8,
+        "full_out_features": 8,
+      },
     },
     "fused_projections": [],
   }
@@ -1555,6 +1568,18 @@ def test_auto_precision_native_tp_checkpoint_loads_unsharded_shell(work_dir: Pat
     manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
     with pytest.raises(ValueError, match=error):
       load_quantized_component(make_shell(), component_dir, assign_local=True, tp_rank=0)
+
+  fused = copy.deepcopy(manifest)
+  col_spec = fused["tp_plan"]["layers"].pop("col")
+  fused["tp_plan"]["fused_projections"] = [{
+    "target_path": "col",
+    "source_paths": ["col"],
+    **col_spec,
+  }]
+  manifest_path.write_text(json.dumps(fused), encoding="utf-8")
+  restored = load_quantized_component(make_shell(), component_dir, assign_local=True, tp_rank=0)
+  assert isinstance(restored.col, QW8A8Linear)
+  assert restored.col.out_features == 6
 
 
 @requires_native_fp4

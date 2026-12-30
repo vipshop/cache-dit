@@ -74,7 +74,10 @@ def _resolve_class(class_ref: str) -> type:
 
 
 def _config_snapshot(config: QuantizeConfig) -> dict[str, Any]:
-  transient_fields = {"calibrate_fn", "serialize_to", "filter_fn", "observer", "auto_precision"}
+  transient_fields = {
+    "calibrate_fn", "serialize_to", "filter_fn", "observer", "auto_precision",
+    "_auto_precision_has_nvfp4"
+  }
   snapshot = {}
   for field in dataclasses.fields(config):
     if field.name in transient_fields:
@@ -89,8 +92,11 @@ def _restore_config(
   *,
   serialize_to: str | None = None,
   svdq_overrides: Mapping[str, Any] | None = None,
+  auto_precision_has_nvfp4: bool = False,
 ) -> QuantizeConfig:
   kwargs = copy.deepcopy(dict(snapshot))
+  kwargs.pop("_auto_precision_has_nvfp4", None)
+  kwargs["_auto_precision_has_nvfp4"] = auto_precision_has_nvfp4
   if serialize_to is not None:
     kwargs["serialize_to"] = serialize_to
   if svdq_overrides:
@@ -578,14 +584,28 @@ def _load_native_component(
   if not isinstance(layers, dict) or not layers:
     raise ValueError(f"Native quantization manifest at {component_dir} has no native_layers.")
   snapshot = manifest["quantize_config"]
-  auto_plan = None
+  auto_plan_data = None
+  auto_has_nvfp4 = False
   if "auto_precision" in manifest:
+    from .auto_precision_plan import validate_auto_precision_plan_data
+    from .precision_plan import native_family
+
+    auto_plan_data = validate_auto_precision_plan_data(manifest["auto_precision"])
+    quant_types = {
+      auto_plan_data["low_quant_type"],
+      *auto_plan_data["high_layers"].values(),
+      *auto_plan_data["low_layers"].values(),
+    }
+    auto_has_nvfp4 = any(native_family(quant_type) == "nvfp4" for quant_type in quant_types)
+  restored_config = _restore_config(snapshot, auto_precision_has_nvfp4=auto_has_nvfp4)
+  auto_plan = None
+  if auto_plan_data is not None:
     from .auto_precision_plan import validate_auto_precision_plan_snapshot
 
     auto_plan = validate_auto_precision_plan_snapshot(
       module,
-      _restore_config(snapshot),
-      manifest["auto_precision"],
+      restored_config,
+      auto_plan_data,
       unsharded_tp_plan=manifest.get("tp_plan") if assign_local else None)
     _validate_auto_precision_native_layers(manifest)
   tp_plan = manifest.get("tp_plan") if assign_local else None
@@ -638,7 +658,7 @@ def _load_native_component(
 
   snapshot = manifest["quantize_config"]
   module._is_quantized = True
-  module._quantize_config = _restore_config(snapshot)
+  module._quantize_config = restored_config
   module._quantize_type = manifest["quant_type"]
   module._exclude_layers = list(snapshot.get("exclude_layers") or [])
   fp8_layers = tuple(name for name, layer in layers.items()
