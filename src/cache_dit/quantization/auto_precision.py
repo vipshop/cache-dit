@@ -1554,8 +1554,8 @@ def _observer_attach_targets(
 
 
 def _stage_low_pass(
-    module: nn.Module, config: QuantizeConfig, policy: str, observer: QuantizeObserver | None,
-    supported_low: list[str], transaction: AutoPrecisionTransaction, step_hooks: list[Any]
+  module: nn.Module, config: QuantizeConfig, policy: str, observer: QuantizeObserver | None,
+  supported_low: list[str], transaction: AutoPrecisionTransaction, step_hooks: list[Any]
 ) -> tuple[list[str], dict[str, str], list[dict[str, dict[str, float]]], Callable[[], int]]:
   """S1: low-precision pass plus private observer attachment and step hooks."""
 

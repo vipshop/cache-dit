@@ -341,7 +341,7 @@ def _score_oracle(eta0: float, eta1: float, *, rank1_scale: float) -> float:
   return math.sqrt(numerator / (1.0 + rank1_scale ** 2))
 
 
-def _optimizer_free_calibrator(inputs: torch.Tensor):
+def _module_calibrator(inputs: torch.Tensor):
 
   def _calibrate(module):
     with torch.no_grad():
@@ -474,7 +474,7 @@ def _worker_statistics_oracle(rank: int, out_dir: Path) -> dict:
                        dtype=torch.bfloat16,
                        generator=torch.Generator().manual_seed(77 + rank))
   calls = _install_cpu_native(scale_for=lambda family, index: scales[index])
-  calibrate = _optimizer_free_calibrator(inputs)
+  calibrate = _module_calibrator(inputs)
 
   local_model = _oracle_model()
   quantize(local_model, _observer_config(calibrate))
@@ -819,7 +819,7 @@ def _worker_native_tp(rank: int, out_dir: Path) -> dict:
                                                                                       copy=True)
 
     _install_cpu_native()
-    quantize(observer_model, _observer_config(_optimizer_free_calibrator(inputs), budget=0.6))
+    quantize(observer_model, _observer_config(_module_calibrator(inputs), budget=0.6))
     report = observer_model._auto_precision_result
     plan = observer_model._auto_precision_plan
     statistics = {row["name"]: row["statistics"] for row in report["groups"]}
@@ -843,7 +843,7 @@ def _worker_native_tp(rank: int, out_dir: Path) -> dict:
     report_scores = {row["name"]: row["score"] for row in report["groups"]}
     oracle = _replay_calibration_scores(
       lambda: _TpModel(runtime, weights).to(torch.bfloat16).eval(),
-      _observer_config(_optimizer_free_calibrator(inputs), budget=0.6), plan, report, inputs,
+      _observer_config(_module_calibrator(inputs), budget=0.6), plan, report, inputs,
       group.world_size)
     result["local_stats"] = oracle["local"]
     assert oracle["global_scores"].keys() == report_scores.keys()
@@ -1122,8 +1122,7 @@ def _worker_legacy_dtensor(rank: int, out_dir: Path) -> dict:
     _install_legacy_dtensor_native()
     base = torch.randn(3, 8, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(71))
     observer_inputs = base.contiguous()
-    quantize(observer_model,
-             _observer_config(_optimizer_free_calibrator(observer_inputs), budget=0.5))
+    quantize(observer_model, _observer_config(_module_calibrator(observer_inputs), budget=0.5))
     observer_report = observer_model._auto_precision_result
     observer_plan = observer_model._auto_precision_plan
     assert observer_report["distributed"]["tp_mode"] == "legacy_dtensor"
@@ -1267,7 +1266,7 @@ def _worker_context_parallel(rank: int, out_dir: Path) -> dict:
                          generator=torch.Generator().manual_seed(19 + rank))
     scales = {0: (0.90, 0.915, 0.99), 1: (0.80, 0.915, 0.99)}[rank]
     _install_cpu_native(scale_for=lambda family, index: scales[index])
-    calibrate = _optimizer_free_calibrator(inputs)
+    calibrate = _module_calibrator(inputs)
 
     model = _oracle_model(seed=5150)
     _mark_context_parallel(model, mesh)
@@ -1434,7 +1433,7 @@ def test_auto_precision_world_size_one_initialized_group_skips_collectives(
     _skip_or_fail("torch.distributed Gloo is unavailable")
   _install_cpu_native(patch=lambda *args, **kwargs: monkeypatch.setattr(*args, **kwargs))
   inputs = torch.randn(4, 8, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(23))
-  calibrate = _optimizer_free_calibrator(inputs)
+  calibrate = _module_calibrator(inputs)
 
   plain_fixed = _oracle_model(seed=1717)
   quantize(plain_fixed, _fixed_config(high="float8_per_row", budget=0.4))

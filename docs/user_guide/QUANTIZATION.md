@@ -733,9 +733,14 @@ cache_dit.quantize(transformer, config)
   group using deterministic benefit/cost/name tie-breaking. These two options are
   observer-only Python API fields. The default
   `score_aggregation="weighted"` and `allocator="score"` preserve the legacy plan.
-  `distributed.world_size=1` describes the
-  current planning process, and `distributed.tp_mode` separately records native TP
-  wrappers without claiming distributed planning support.
+  `distributed` records the resolved reduction group: `world_size` is the process world
+  size while `group_size` is the selected group (the shared native TP group when the model
+  has native TP wrappers, otherwise WORLD), `selection_rank=0`, `statistics` is `local`
+  or `global_rank_order_fsum`, `reduction` is `none` or `rank_order_fsum`, `tp_mode` is
+  `unsharded`, `native`, `legacy_dtensor` or `replicated`, `parallel_mode` is
+  `unsharded`, `tp`, `context_parallel` or `tp_context_parallel`, and `cp_size` records
+  the context-parallel degree. Each group row also reports its `statistics` semantics and
+  `token_domain`.
 - Calibration signatures and unsupported runtime surfaces are checked before mutation.
   Low-precision conversion, calibration, high-precision conversion and fused passes are
   transactional: a failure restores the original module tree and quantization metadata.
@@ -755,9 +760,36 @@ cache_dit.quantize(transformer, config)
   original `filter_fn`. The block is provenance metadata: removing it does not change
   the packed weights, but it also removes this plan-binding validation. Both the report
   and plan are cleared by `remove_quantization_stats`.
-- Live observer calibration currently requires a single process without initialized
-  distributed process groups. Single-process `fixed_role`/`replay` also accept supported
-  native TP wrappers; legacy DTensor TP and distributed planning are not yet supported.
+- Distributed planning is symmetric across the resolved group and keeps every
+  single-process guarantee. Each stage validates locally, exchanges one status and turns
+  any failure into the same error on every rank, so a failing rank rolls all ranks back
+  and no rank commits while another rolls back. Rank 0 alone selects groups, builds the
+  exact plan and report, JSON-validates both and broadcasts them; the other ranks
+  schema-validate the received plan and compare their locally recomputed candidate
+  fingerprint. Replay reads the plan file on rank 0 only. An initialized world-size-1
+  group is valid and skips every collective; statistics are summed with `math.fsum` in
+  rank order and never through tensor `all_reduce`.
+- Native TP wrappers support `fixed_role`, `replay` and live observer planning. The
+  private observer hooks the wrapper's inner `linear` while keeping the wrapper-qualified
+  layer name, so column-wise output shards stay additive across ranks. Row-wise inner
+  outputs are partial sums, so a group containing them reports
+  `statistics="row_partial_heuristic"` (or `mixed_additive_row_partial`) and
+  `statistics_notes` states that the reduced score is a local-row-partial sensitivity
+  heuristic, not post-collective global error. Sequence-parallel inputs
+  (`input_layout="shard_seq"`), pre-quantized all-gather inner linears, active TP overlap
+  and replicated shards are rejected before any forward.
+- Legacy DTensor TP plans support `fixed_role`, `replay` and column-wise live observer
+  planning. Transactions snapshot the local CPU shard plus device mesh, placements, global
+  shape and stride and restore the original layout, and the recorded `shard_mode`/`tp_size`
+  metadata uses the native `colwise`/`rowwise`/`replicate` vocabulary. Row-wise and
+  replicated legacy layers fail closed for the live observer (`row_shard_unmeasurable`,
+  `replicate_shard_unmeasurable`), and a plan whose quantized shard layer precedes a BF16
+  DTensor layer is rejected because legacy shards return plain local tensors. Only
+  candidate weights may stay sharded; other DTensor tensors are rejected.
+- Context parallelism keeps token-disjoint statistics additive. A `cp_output---*` hook on a
+  linear surface gathers outputs so every rank observes the same tokens; that surface fails
+  closed for the live observer while `fixed_role` and `replay` stay available, and a role
+  group may not mix token-disjoint and replicated-token measurements.
 
 Export the exact plan once, then replay it without calibration or substring routing:
 
