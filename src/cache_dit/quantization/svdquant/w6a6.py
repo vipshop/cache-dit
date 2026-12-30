@@ -184,6 +184,14 @@ class SVDQW6A6Linear(nn.Module):
   which is what allows the fused producer to run the low-rank branch on the raw activation.
   """
 
+  _cache_dit_immutable_state = frozenset({
+    "qweight",
+    "wsf",
+    "smooth_factor",
+    "proj_down",
+    "proj_up",
+  })
+
   def __init__(
     self,
     in_features: int,

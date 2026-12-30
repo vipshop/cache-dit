@@ -88,6 +88,7 @@ class QW8A8Linear(NativeQuantizedLinearMixin, nn.Module):
   """
 
   _weight_only_layout = False
+  _cache_dit_immutable_state = frozenset({"qweight", "wscales"})
 
   def __init__(
     self,
@@ -474,10 +475,48 @@ class QW8A16Linear(QW8A8Linear):
       raise ValueError(f"QW8A16Linear only supports per-row weight-only FP8, got mode={mode!r}.")
     return super().from_linear(linear, "per_row", quantize_device=quantize_device)
 
-  def tp_overlap_spec(self, collective: str) -> None:
-    """Weight-only FP8 uses the local weight-only GEMM and cannot overlap GEMM."""
+  def tp_overlap_spec(self, collective: str) -> TpOverlapLayerSpec | None:
+    """Return the SM120 overlap spec for weight-only FP8 AllReduce, or None."""
 
-    return None
+    if collective != "all_reduce":
+      return None
+    from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
+
+    return TpOverlapLayerSpec(
+      n_pad=self.quantized_out_features,
+      k_pad=self.quantized_in_features,
+      mode="fp8_weight_only",
+      collective=collective,
+    )
+
+  def forward_overlap_rowwise(
+    self,
+    local_x: torch.Tensor,
+    plan: int,
+    *,
+    geom: SequenceShardGeometry | None = None,
+  ) -> torch.Tensor:
+    """Evaluate rowwise FP8 weight-only GEMM + AllReduce overlap without adding bias."""
+
+    if geom is not None:
+      raise ValueError("FP8 weight-only rowwise gc_tp overlap only supports AllReduce "
+                       "(geom=None).")
+    if local_x.dtype != torch.bfloat16:
+      raise ValueError(f"QW8A16Linear expects bfloat16 activations, got {local_x.dtype}.")
+    if self.qweight.dtype != torch.float8_e4m3fn or self.wscales.dtype != torch.float32:
+      raise RuntimeError("QW8A16Linear buffers were cast after quantization; do not call "
+                         "`.to(dtype)` on a quantized module.")
+    rows = local_x.numel() // local_x.shape[-1]
+    if rows == 0:
+      return local_x.new_empty((*local_x.shape[:-1], self.out_features), dtype=torch.bfloat16)
+    flat = local_x.reshape(-1, self.in_features)
+    if self.quantized_in_features != self.in_features:
+      flat = F.pad(flat, (0, self.quantized_in_features - self.in_features))
+    from ...kernels import gc_tp as gc_tp_ops
+
+    padded = gc_tp_ops.gc_tp_fp8_weight_only_gemm_allreduce(flat.contiguous(), self.qweight,
+                                                            self.wscales, plan)
+    return padded[:, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
 
   def _forward_weight_only(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
     if x.dtype != torch.bfloat16:

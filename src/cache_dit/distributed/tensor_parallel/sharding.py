@@ -253,6 +253,13 @@ def _copy_native_quant_tags(source: nn.Module, dest: nn.Module) -> None:
     dest._cache_dit_native_mode = getattr(source, "_cache_dit_native_mode", None)
 
 
+def _is_native_quantized_layer(module: nn.Module) -> bool:
+  """Return whether ``module`` is a local native/SVDQ quantized linear shard."""
+
+  return (not isinstance(module, nn.Linear) and hasattr(module, "qweight")
+          and hasattr(module, "in_features") and hasattr(module, "out_features"))
+
+
 def mesh_target_device(device_mesh: dist.DeviceMesh) -> torch.device | None:
   """Return the target accelerator device implied by ``device_mesh``, or ``None`` on CPU."""
 
@@ -576,7 +583,33 @@ def apply_tensor_parallel_plan(
                        device=target_device)
       continue
     if not isinstance(target, nn.Linear):
-      raise TypeError(f"Expected nn.Linear or nn.Embedding at {path!r}, got {type(target)}.")
+      if not _is_native_quantized_layer(target):
+        raise TypeError(f"Expected nn.Linear or nn.Embedding at {path!r}, got {type(target)}.")
+      if spec.mode == "replicate":
+        if target_device is not None:
+          target = target.to(target_device)
+        replace_submodule(module, path, target)
+      elif spec.mode == "colwise":
+        replacement = ColumnParallelLinear(linear=target,
+                                           runtime=group_runtime,
+                                           shard_spec=spec,
+                                           layout=layout)
+        _copy_native_quant_tags(target, replacement)
+        replace_submodule(module, path, replacement)
+      elif spec.mode == "rowwise":
+        bias = getattr(target, "bias", None)
+        if bias is not None:
+          bias = bias[:int(getattr(target, "out_features", bias.numel()))]
+        replacement = RowParallelLinear(linear=target,
+                                        runtime=group_runtime,
+                                        shard_spec=spec,
+                                        layout=layout,
+                                        bias=bias)
+        _copy_native_quant_tags(target, replacement)
+        replace_submodule(module, path, replacement)
+      else:
+        raise ValueError(f"Unsupported native quantized shard mode {spec.mode!r} at {path!r}.")
+      continue
     # TODO(tp-sp): support bare root nn.Linear wrapping if callers invoke TP without a parent.
     if not path:
       raise ValueError(

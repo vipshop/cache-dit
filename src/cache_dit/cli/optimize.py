@@ -32,6 +32,7 @@ from .quantize import (
   _register_deferred_few_shot_pipeline_move_callbacks,
   _should_skip_initial_few_shot_pipeline_move,
   _text_encoder_exclude_layers,
+  _text_encoder_fp4_kwargs,
   build_quantize_config,
   maybe_quantize_text_encoder,
   maybe_quantize_transformer,
@@ -238,6 +239,7 @@ def _ray_text_encoder_quantize_config(args):
     svdq_kwargs=None,
     fp8_fused_mlp=False,
     fp4_fused_mlp=False,
+    fp4_kwargs=_text_encoder_fp4_kwargs(args, text_type),
     exclude_layers=_text_encoder_exclude_layers(),
   )
 

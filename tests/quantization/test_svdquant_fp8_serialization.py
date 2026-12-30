@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -180,24 +183,13 @@ def test_svdq_fp8_tp_layer_quantize_and_serialize_rejection(tmp_path: Path, monk
     RowParallelLinear(orig_inner, rt, LinearShardSpec(mode="rowwise"),
                       ActivationLayout("shard_last", "replicate")))
 
-  # serialize_to and SVDQ-W4A8 reject TP layers before mutating the model.
+  # SVDQ-W4A8 still rejects TP layers before mutating the model.
   from unittest.mock import patch
 
   from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
   from cache_dit.quantization.backend import QuantizeBackend
   from cache_dit.quantization.svdquant.wNaN import _quantize_svdq_wNaN, quantize_svdq_wNaN
 
-  with pytest.raises(NotImplementedError, match="serialization does not support TP"):
-    cache_dit.quantize(
-      model,
-      QuantizeConfig(
-        quant_type="svdq_fp8_r32_dq",
-        serialize_to=str(tmp_path / "tp"),
-        svdq_kwargs={"quantize_device": "cpu"},
-      ),
-    )
-  assert model[0].linear is orig_inner and not (tmp_path / "tp" /
-                                                "svdq_fp8_r32_dq.safetensors").exists()
   with patch.object(QuantizeBackend, "is_supported", return_value=True):
     with pytest.raises(NotImplementedError, match="SVDQ-W4A8"):
       quantize_svdq_wNaN(
@@ -205,10 +197,17 @@ def test_svdq_fp8_tp_layer_quantize_and_serialize_rejection(tmp_path: Path, monk
         QuantizeConfig(quant_type="svdq_w4a8_r32_dq", backend="cache_dit", regional_quantize=False),
       )
 
+  # SVDQ-FP8 now accepts TP layers and serializes a TP checkpoint.
   quantized = cache_dit.quantize(
     model,
-    QuantizeConfig(quant_type="svdq_fp8_r32_dq", svdq_kwargs={"quantize_device": "cpu"}),
+    QuantizeConfig(
+      quant_type="svdq_fp8_r32_dq",
+      serialize_to=str(tmp_path / "tp"),
+      svdq_kwargs={"quantize_device": "cpu"},
+    ),
   )
+  assert (tmp_path / "tp" / "svdq_fp8_r32_dq.safetensors").is_file()
+  assert (tmp_path / "tp" / "quant_config.json").is_file()
   tp_layer = quantized[0]
   assert isinstance(tp_layer, RowParallelLinear) and isinstance(tp_layer.linear, SVDQW8A8Linear)
   assert tp_layer.linear.in_features == 64 and tp_layer.linear.out_features == 64
@@ -270,21 +269,15 @@ def test_svdq_fp8_dtensor_tp_shard_and_serialize_rejection(tmp_path: Path, monke
   orig_linear._parameters["weight"] = fake_dtensor_cls(  # type: ignore[assignment]
     torch.randn(64, 64, dtype=torch.bfloat16))
 
-  with pytest.raises(NotImplementedError, match="serialization does not support DTensor/TP"):
-    cache_dit.quantize(
-      model,
-      QuantizeConfig(
-        quant_type="svdq_fp8_r32_dq",
-        serialize_to=str(tmp_path / "tp"),
-        svdq_kwargs={"quantize_device": "cpu"},
-      ),
-    )
-  assert model[0] is orig_linear and not (tmp_path / "tp" / "svdq_fp8_r32_dq.safetensors").exists()
-
   quantized = cache_dit.quantize(
     model,
-    QuantizeConfig(quant_type="svdq_fp8_r32_dq", svdq_kwargs={"quantize_device": "cpu"}),
+    QuantizeConfig(
+      quant_type="svdq_fp8_r32_dq",
+      serialize_to=str(tmp_path / "tp"),
+      svdq_kwargs={"quantize_device": "cpu"},
+    ),
   )
+  assert (tmp_path / "tp" / "svdq_fp8_r32_dq.safetensors").is_file()
   layer = quantized[0]
   assert isinstance(layer, SVDQW8A8ShardLinear) and isinstance(layer, TpShardLinearMixin)
   assert layer.in_features == 64 and layer.out_features == 64
@@ -394,3 +387,39 @@ def test_fp8_loaded_model_compiles_fullgraph(tmp_path: Path) -> None:
     expected = loaded(x)
     actual = compiled(x)
   torch.testing.assert_close(actual, expected, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2
+                    or torch.cuda.get_device_capability()[0] < 12 or not cuda_ext_is_available(),
+                    reason="SVDQ-FP8 TP save/load roundtrip requires two sm120 GPUs")
+@pytest.mark.parametrize("mode", ["colwise", "rowwise"])
+def test_svdq_fp8_tp_save_load_roundtrip_two_ranks(tmp_path: Path, mode: str) -> None:
+  repo_root = Path(__file__).resolve().parents[2]
+  torchrun = Path(sys.executable).with_name("torchrun")
+  if not torchrun.is_file():
+    pytest.skip("The current interpreter's torchrun binary is unavailable.")
+  visible = os.getenv("CACHE_DIT_SVDQ_TP_TEST_CUDA_VISIBLE_DEVICES", "0,1")
+  if len([device for device in visible.split(",") if device.strip()]) < 2:
+    pytest.skip("SVDQ-FP8 TP save/load roundtrip requires two visible devices.")
+  checkpoint = tmp_path / "svdq_fp8_r32_dq.safetensors"
+  env = os.environ.copy()
+  env["PYTHONPATH"] = f"{repo_root / 'src'}:{repo_root}"
+  env["CUDA_VISIBLE_DEVICES"] = visible
+  env["CACHE_DIT_SVDQ_TP_SAVE_LOAD_PATH"] = str(checkpoint)
+  env["CACHE_DIT_SVDQ_TP_TEST_QUANT_TYPE"] = "svdq_fp8_r32_dq"
+  env["CACHE_DIT_SVDQ_TP_TEST_MODE"] = mode
+  env["CACHE_DIT_SVDQ_TP_TEST_SHAPE"] = "300,300"
+  completed = subprocess.run(
+    [
+      str(torchrun),
+      "--nproc_per_node=2",
+      str(repo_root / "tests" / "quantization" / "_svdq_tp_save_load_worker.py"),
+    ],
+    cwd=repo_root,
+    env=env,
+    capture_output=True,
+    text=True,
+  )
+  assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+  assert checkpoint.is_file()
+  assert (tmp_path / "quant_config.json").is_file()

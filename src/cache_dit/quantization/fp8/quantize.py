@@ -52,7 +52,10 @@ def _mode_supported_reason(linear: nn.Linear, mode: str) -> str | None:
   return None
 
 
-def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Module:
+def quantize_fp8(module: nn.Module,
+                 quantize_config: QuantizeConfig,
+                 *,
+                 only_layers: set[str] | None = None) -> nn.Module:
   """Replace eligible Linear layers with online W8A8 modules, in place.
 
   With ``regional_quantize=True`` and repeated-block metadata, only blocks whose
@@ -73,6 +76,8 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   :param quantize_config: Validated config selecting one native FP8 type.
     ``calibrate_fn`` and ``serialize_to`` must be absent; this backend is
     online-only. The current device must satisfy the backend architecture gate.
+  :param only_layers: Optional exact full-name allowlist used by the unified
+    mixed-precision router; layers outside it are skipped.
   :returns: The same ``module`` object with ``QW8A8Linear`` or
     ``QW8A16Linear`` descendants and quantization metadata. Optional observers
     are attached after replacement, using references captured before mutation.
@@ -141,6 +146,8 @@ def quantize_fp8(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   for prefix, region in regions:
     for local_name, full_name, child, inner, candidate_names in iter_quantizable_linears(
         region, prefix, seen_linears):
+      if only_layers is not None and full_name not in only_layers:
+        continue
       num_linear += 1
       if any(pattern in name for pattern in excluded for name in candidate_names):
         continue

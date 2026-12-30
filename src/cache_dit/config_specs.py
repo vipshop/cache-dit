@@ -257,6 +257,43 @@ def _observer(value: Any) -> Dict[str, Any]:
   return _coerce_observer_fields(pairs)
 
 
+def _fp4_kwargs(value: Any) -> Dict[str, Any]:
+  """Parse ``weight_scale_search=rtn|4o6`` (or a mapping) into native NVFP4 kwargs.
+
+  :param value: ``key=value`` string separated by ``+``, or a mapping.
+  :returns: Normalized native NVFP4 keyword arguments.
+  """
+  from collections.abc import Mapping
+
+  if isinstance(value, Mapping):
+    pairs = list(value.items())
+  elif isinstance(value, str):
+    if not value.strip():
+      raise ValueError("expects at least one 'key=value' entry.")
+    pairs = []
+    for item in value.split("+"):
+      key, sep, raw = item.partition("=")
+      if not sep:
+        raise ValueError(f"expected 'key=value' in fp4_kwargs, got '{item}'.")
+      pairs.append((key, raw))
+  else:
+    raise ValueError(f"expects key=value options separated by '+' or a mapping, got {value!r}.")
+  result: Dict[str, Any] = {}
+  for key, raw in pairs:
+    k = str(key).strip().lower()
+    if k != "weight_scale_search":
+      raise ValueError("unknown fp4_kwargs option "
+                       f"'{k}'; valid options: ['weight_scale_search'].")
+    if k in result:
+      raise ValueError(f"fp4_kwargs option '{k}' is given twice.")
+    text = str(raw).strip().lower()
+    if text not in ("rtn", "4o6"):
+      raise ValueError(f"fp4_kwargs weight_scale_search expects one of ['rtn', '4o6'], "
+                       f"got '{raw}'.")
+    result[k] = text
+  return result
+
+
 # `--quantize-config` keys. All but `text_encoder` are `QuantizeConfig` fields and share their name;
 # `text_encoder` selects a component on the CLI and dispatches to the text encoder quantization
 # helpers.
@@ -268,6 +305,7 @@ QUANTIZE_PARAM_SPECS: Dict[str, Caster] = {
   "exclude_layers": _plus_list,
   "precision_plan": _precision_plan,
   "observer": _observer,
+  "fp4_kwargs": _fp4_kwargs,
   "text_encoder": _text_encoder,
   "verbose": _as_bool,
   "fp8_fused_mlp": _as_bool,

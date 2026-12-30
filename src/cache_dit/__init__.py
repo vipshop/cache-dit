@@ -82,6 +82,10 @@ from .quantization import QuantizeConfig
 from .quantization import QuantizationObserverConfig
 from .quantization import QuantizeObserver
 from .quantization import QuantizeBackend
+from .quantization import save_quantized_component
+from .quantization import load_quantized_component
+from .quantization import save_quantized_pipeline
+from .quantization import load_quantized_pipeline_components
 from .offload import LayerwiseOffloadHandle
 from .offload import LayerwiseOffloadHandleGroup
 from .offload import get_layerwise_offload_handles

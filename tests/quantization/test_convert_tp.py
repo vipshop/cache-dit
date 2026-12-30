@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -51,13 +54,16 @@ def test_convert_rejects_runtime_only_parallel_keys(tmp_path: Path, extra: str) 
     _get_args(_argv(tmp_path, "--parallel-config", f"tp=2,{extra}"))
 
 
-def test_convert_rejects_native_tp(tmp_path: Path) -> None:
-  argv = [
-    "/org/model", "--quantize-config", "backend=cache_dit,nvfp4", "--save-dir",
-    str(tmp_path / "out"), "--parallel-config", "tp=2"
-  ]
-  with pytest.raises(SystemExit):
-    _get_args(argv)
+def test_convert_accepts_native_tp(tmp_path: Path) -> None:
+  for quant_type in ("nvfp4", "float8_per_row", "svdq_fp8_r32_dq"):
+    args = _get_args([
+      "/org/model", "--quantize-config",
+      (f"backend=cache_dit,{quant_type}" if not quant_type.startswith("svdq") else quant_type),
+      "--save-dir",
+      str(tmp_path / "out"), "--parallel-config", "tp=2"
+    ])
+    assert args.tp_size == 2
+    assert args.parallel_type == "tp"
 
 
 def test_convert_rejects_non_nvfp4_tp(tmp_path: Path) -> None:
@@ -520,7 +526,10 @@ def test_native_shard_dequantize_and_requantize_tp(monkeypatch: pytest.MonkeyPat
   monkeypatch.setattr(dist, "get_rank", lambda group=None: 1)
   rt = TPGroupRuntime(SimpleNamespace(group_name="tp"))
 
-  def _fake_from_linear(cls: type[NVFP4Linear], linear: torch.nn.Linear) -> NVFP4Linear:
+  def _fake_from_linear(cls: type[NVFP4Linear],
+                        linear: torch.nn.Linear,
+                        *,
+                        weight_scale_search: str = "rtn") -> NVFP4Linear:
     return cls(linear.in_features, linear.out_features, bias=linear.bias is not None)
 
   model = torch.nn.Module()
@@ -664,7 +673,10 @@ def test_native_shard_dequantize_nvfp4_and_fused_mlp_skip(
     def to_local(self) -> torch.Tensor:
       return self._t
 
-  def _fake_from_linear(cls: type[NVFP4Linear], linear: torch.nn.Linear) -> NVFP4Linear:
+  def _fake_from_linear(cls: type[NVFP4Linear],
+                        linear: torch.nn.Linear,
+                        *,
+                        weight_scale_search: str = "rtn") -> NVFP4Linear:
     mod = cls(linear.in_features, linear.out_features, bias=linear.bias is not None)
     if linear.bias is not None:
       mod.bias.data.fill_(-999)
@@ -830,3 +842,43 @@ def test_svdq_w4a4_legacy_tp_marks_non_norm_replicate_output(
   plain = _quantize_weight({"adaln_proj": (True, False)})
   assert isinstance(plain, SVDQW4A4ShardLinear)
   assert plain._tp_output_replicate is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2
+                    or torch.cuda.get_device_capability()[0] < 12,
+                    reason="Baked native TP save/load requires two sm120 GPUs")
+@pytest.mark.parametrize("quant_type", ["float8_per_row", "nvfp4", "svdq_fp8_r32_dq"])
+def test_baked_native_tp_component_roundtrip_two_ranks(tmp_path: Path, quant_type: str) -> None:
+  from cache_dit.kernels import cuda_ext_is_available
+
+  if not cuda_ext_is_available():
+    pytest.skip("Baked native TP save/load requires the CUDA extension.")
+  repo_root = Path(__file__).resolve().parents[2]
+  torchrun = Path(sys.executable).with_name("torchrun")
+  if not torchrun.is_file():
+    pytest.skip("The current interpreter's torchrun binary is unavailable.")
+  visible = os.getenv("CACHE_DIT_SVDQ_TP_TEST_CUDA_VISIBLE_DEVICES", "0,1")
+  if len([device for device in visible.split(",") if device.strip()]) < 2:
+    pytest.skip("Baked native TP save/load requires two visible devices.")
+  test_root = tmp_path / quant_type
+  env = os.environ.copy()
+  env["PYTHONPATH"] = f"{repo_root / 'src'}:{repo_root}"
+  env["CUDA_VISIBLE_DEVICES"] = visible
+  env["TEST_ROOT"] = str(test_root)
+  env["QUANT_TYPE"] = quant_type
+  completed = subprocess.run(
+    [
+      str(torchrun),
+      "--nproc_per_node=2",
+      str(repo_root / "tests" / "quantization" / "_native_tp_baked_worker.py"),
+    ],
+    cwd=repo_root,
+    env=env,
+    capture_output=True,
+    text=True,
+  )
+  assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+  rank_dirs = [
+    test_root / "cache_dit_quant" / "transformer" / "tp2" / f"rank{rank}" for rank in range(2)
+  ]
+  assert all((rank_dir / "component_manifest.json").is_file() for rank_dir in rank_dirs)

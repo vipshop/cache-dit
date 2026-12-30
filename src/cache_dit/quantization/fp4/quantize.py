@@ -66,11 +66,16 @@ def _supported_reason(linear: nn.Linear) -> str | None:
   return None
 
 
-def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Module:
+def quantize_fp4(module: nn.Module,
+                 quantize_config: QuantizeConfig,
+                 *,
+                 only_layers: set[str] | None = None) -> nn.Module:
   """Quantize supported linear layers with native online NVFP4.
 
   :param module: Transformer or other module to quantize in place.
   :param quantize_config: Validated quantization configuration.
+  :param only_layers: Optional exact full-name allowlist used by the unified
+    mixed-precision router; layers outside it are skipped.
   :returns: The same module with supported layers replaced by ``NVFP4Linear``.
   """
 
@@ -140,6 +145,8 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
   for prefix, region in regions:
     for local_name, full_name, child, inner, candidate_names in iter_quantizable_linears(
         region, prefix, seen_linears):
+      if only_layers is not None and full_name not in only_layers:
+        continue
       num_linear += 1
       if any(pattern in name for pattern in excluded for name in candidate_names):
         continue
@@ -180,19 +187,25 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
       for submod in module.modules()):
     raise NotImplementedError(_OBSERVER_TP_ERROR)
   observer_refs = observer.capture_references(module)
+  weight_scale_search = quantize_config.get_fp4_kwargs().get("weight_scale_search", "rtn")
   quantized_layers: list[str] = []
   for target in targets:
     linear_cls = (NVFP4WeightOnlyLinear
                   if target.quant_type == "nvfp4_weight_only" else NVFP4Linear)
     if target.is_tp:
       child = target.region.get_submodule(target.local_name)
-      child.replace_local_linear(linear_cls.from_linear(child.linear))
+      child.replace_local_linear(
+        linear_cls.from_linear(child.linear, weight_scale_search=weight_scale_search))
     else:
       source = target.region.get_submodule(target.local_name)
       if target.is_dtensor:
-        replacement = quantize_fp4_linear(source, target.quant_type, style_flags, target.full_name)
+        replacement = quantize_fp4_linear(source,
+                                          target.quant_type,
+                                          style_flags,
+                                          target.full_name,
+                                          weight_scale_search=weight_scale_search)
       else:
-        replacement = linear_cls.from_linear(source)
+        replacement = linear_cls.from_linear(source, weight_scale_search=weight_scale_search)
       replace_submodule(target.region, target.local_name, replacement)
     quantized_layers.append(target.full_name)
 

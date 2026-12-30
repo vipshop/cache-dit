@@ -164,6 +164,8 @@ def quantize_fp4_linear(
   quant_type: str,
   style_flags: dict[str, tuple[bool, bool]],
   full_name: str,
+  *,
+  weight_scale_search: str = "rtn",
 ) -> NVFP4Linear:
   """Quantize a plain or DTensor TP-sharded BF16 ``nn.Linear`` into a native NVFP4 layer.
 
@@ -171,6 +173,7 @@ def quantize_fp4_linear(
   :param quant_type: Either ``"nvfp4"`` (W4A4) or ``"nvfp4_weight_only"``.
   :param style_flags: Per-layer ``(input_replicate, output_replicate)`` flags from the TP planner.
   :param full_name: Absolute module path used to resolve ``style_flags``.
+  :param weight_scale_search: Offline NVFP4 block-scale search (``"rtn"`` or ``"4o6"``).
   :returns: ``NVFP4Linear`` / ``NVFP4WeightOnlyLinear`` or their TP local-shard subclass.
   """
   if quant_type not in ("nvfp4", "nvfp4_weight_only"):
@@ -180,9 +183,9 @@ def quantize_fp4_linear(
   weight_only = quant_type == "nvfp4_weight_only"
   if spec is None:
     linear_cls = NVFP4WeightOnlyLinear if weight_only else NVFP4Linear
-    return linear_cls.from_linear(source)
+    return linear_cls.from_linear(source, weight_scale_search=weight_scale_search)
   shard_cls = NVFP4WeightOnlyShardLinear if weight_only else NVFP4ShardLinear
-  replacement = shard_cls.from_linear(source)
+  replacement = shard_cls.from_linear(source, weight_scale_search=weight_scale_search)
   replacement._init_tp_shard(spec)
   return replacement
 
@@ -195,6 +198,9 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
   :returns: Number of re-quantized modules.
   """
   style_flags = getattr(module, "_tp_layer_style_flags", {})
+  config = getattr(module, "_quantize_config", None)
+  weight_scale_search = ((config.get_fp4_kwargs().get("weight_scale_search", "rtn")
+                          if config is not None and hasattr(config, "get_fp4_kwargs") else "rtn"))
   from ..distributed.tensor_parallel.sharding import replace_submodule
 
   replaced = 0
@@ -208,14 +214,21 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
     elif kind == "fp8_wo":
       quantized = quantize_fp8_linear(child, "per_row", style_flags, full_name, weight_only=True)
     elif kind == "fp4_wo":
-      quantized = quantize_fp4_linear(child, "nvfp4_weight_only", style_flags, full_name)
+      quantized = quantize_fp4_linear(child,
+                                      "nvfp4_weight_only",
+                                      style_flags,
+                                      full_name,
+                                      weight_scale_search=weight_scale_search)
     else:
-      quantized = quantize_fp4_linear(child, "nvfp4", style_flags, full_name)
+      quantized = quantize_fp4_linear(child,
+                                      "nvfp4",
+                                      style_flags,
+                                      full_name,
+                                      weight_scale_search=weight_scale_search)
     sharded = sharded or isinstance(quantized, TpShardLinearMixin)
     replace_submodule(module, full_name, quantized)
     replaced += 1
 
-  config = getattr(module, "_quantize_config", None)
   if config is not None and (config.fp8_fused_mlp or config.fp4_fused_mlp):
     if sharded:
       # Fused passes call quantized GEMMs directly and would bypass the per-layer rowwise all-reduce.

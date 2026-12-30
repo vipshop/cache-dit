@@ -91,7 +91,7 @@ def _quantize_raw_mapping(values: Mapping[str, Any]) -> dict[str, Any]:
   """Serialize quantize options, preserving dict values across ``apply_to_args`` round-trips."""
   raw: dict[str, Any] = {}
   for key, value in values.items():
-    if key in ("precision_plan", "observer") and isinstance(value, Mapping):
+    if key in ("precision_plan", "observer", "fp4_kwargs") and isinstance(value, Mapping):
       raw[key] = dict(value)
     else:
       raw[key] = _text(value)
@@ -286,6 +286,7 @@ class LaunchConfig:
       exclude_layers=exclude_layers,
       precision_plan=fields.get("precision_plan"),
       observer=fields.get("observer"),
+      fp4_kwargs=fields.get("fp4_kwargs"),
       svdq_kwargs=self._svdq_kwargs(quant_type),
       fp8_fused_mlp=fields.get("fp8_fused_mlp", False),
       fp4_fused_mlp=fields.get("fp4_fused_mlp", False),

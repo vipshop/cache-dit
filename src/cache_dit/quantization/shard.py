@@ -364,6 +364,9 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
 
   replaced = 0
   sharded = False
+  config = getattr(module, "_quantize_config", None)
+  weight_scale_search = ((config.get_fp4_kwargs().get("weight_scale_search", "rtn")
+                          if config is not None and hasattr(config, "get_fp4_kwargs") else "rtn"))
   for name, child in list(module.named_modules()):
     kind = getattr(child, "_cache_dit_native_kind", None) if name else None
     if kind is None:
@@ -377,9 +380,9 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
     elif kind == "fp8_wo":
       quantized = QW8A16Linear.from_linear(source)
     elif kind == "fp4":
-      quantized = NVFP4Linear.from_linear(source)
+      quantized = NVFP4Linear.from_linear(source, weight_scale_search=weight_scale_search)
     elif kind == "fp4_wo":
-      quantized = NVFP4WeightOnlyLinear.from_linear(source)
+      quantized = NVFP4WeightOnlyLinear.from_linear(source, weight_scale_search=weight_scale_search)
     else:
       raise ValueError(f"Unknown native quantization kind {kind!r} at {name!r}.")
     if is_tp:
@@ -392,7 +395,6 @@ def requantize_native_shards(module: torch.nn.Module) -> int:
     replace_submodule(module, name, quantized)
     replaced += 1
 
-  config = getattr(module, "_quantize_config", None)
   if config is not None and config.fp8_fused_mlp:
     module._fp8_fused_mlp_targets = apply_fp8_fused_mlp_passes(module)
   # TODO(tp-sp): support TP-sharded native NVFP4 layers in requantize_native_shards fp4_fused_mlp.

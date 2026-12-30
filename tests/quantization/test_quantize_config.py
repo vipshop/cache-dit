@@ -359,3 +359,291 @@ def test_quantize_config_rejects_fp8_fused_mlp_on_other_paths(backend: str,
                                                               quant_type: str) -> None:
   with pytest.raises(ValueError, match="fp8_fused_mlp=True requires"):
     QuantizeConfig(backend=backend, quant_type=quant_type, fp8_fused_mlp=True)
+
+
+def test_auto_precision_config_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  calibration = lambda module=None, model=None: None
+  cfg = QuantizeConfig(backend="cache_dit",
+                       quant_type="nvfp4",
+                       auto_precision={"calibration_fn": calibration})
+  assert cfg.get_auto_precision() == {
+    "enabled": True,
+    "high_quant_type": "float8_per_row",
+    "budget_ratio": 0.2,
+    "policy": "observer",
+    "calibration_fn": calibration,
+  }
+  disabled = QuantizeConfig(backend="cache_dit",
+                            quant_type="nvfp4",
+                            auto_precision={"enabled": False})
+  assert disabled.auto_precision is None
+  assert disabled.get_auto_precision() == {}
+  fixed = QuantizeConfig(backend="cache_dit",
+                         quant_type="nvfp4",
+                         auto_precision={
+                           "policy": "fixed_role",
+                           "high_quant_type": "BF16",
+                           "budget_ratio": 0.5,
+                         })
+  assert fixed.get_auto_precision()["high_quant_type"] == "bf16"
+  assert fixed.get_auto_precision()["policy"] == "fixed_role"
+
+  cases = [
+    ({
+      "auto_precision": "observer"
+    }, TypeError, "must be a dict"),
+    ({
+      "auto_precision": {
+        "bogus": 1
+      }
+    }, ValueError, "Unsupported auto_precision keys"),
+    ({
+      "auto_precision": {
+        "policy": "other"
+      }
+    }, ValueError, "policy"),
+    ({
+      "auto_precision": {
+        "high_quant_type": "int8_per_row"
+      }
+    }, ValueError, "high_quant_type"),
+    ({
+      "auto_precision": {
+        "high_quant_type": "nvfp4",
+        "policy": "fixed_role"
+      }
+    }, ValueError, "must differ"),
+    ({
+      "auto_precision": {
+        "budget_ratio": 0.0
+      }
+    }, ValueError, "budget_ratio"),
+    ({
+      "auto_precision": {
+        "budget_ratio": 1.5
+      }
+    }, ValueError, "budget_ratio"),
+    ({
+      "auto_precision": {
+        "budget_ratio": True
+      }
+    }, TypeError, "budget_ratio"),
+    ({
+      "auto_precision": {
+        "max_steps": 1
+      }
+    }, ValueError, "Unsupported auto_precision keys"),
+    ({
+      "auto_precision": {
+        "calibration_fn": 1
+      }
+    }, TypeError, "calibration_fn"),
+    ({
+      "auto_precision": {
+        "enabled": True
+      }
+    }, ValueError, "requires a callable calibration_fn"),
+    ({
+      "auto_precision": {
+        "policy": "fixed_role"
+      },
+      "observer": {
+        "enabled": True
+      }
+    }, ValueError, "manages its own calibration observer"),
+    ({
+      "auto_precision": {
+        "policy": "fixed_role"
+      },
+      "precision_plan": {
+        "to_q": "float8_per_row"
+      }
+    }, ValueError, "mutually exclusive"),
+  ]
+  for kwargs, exc_type, match in cases:
+    with pytest.raises(exc_type, match=match):
+      QuantizeConfig(backend="cache_dit", quant_type="nvfp4", **kwargs)
+  with pytest.raises(ValueError, match="requires backend='cache_dit'"):
+    QuantizeConfig(backend="torchao",
+                   quant_type="float8_per_row",
+                   auto_precision={"policy": "fixed_role"})
+  with pytest.raises(ValueError, match="must differ"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="float8_per_row",
+                   auto_precision={"policy": "fixed_role"})
+
+
+def test_needs_unified_router_family_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.precision_plan import needs_unified_router
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  same_nv = QuantizeConfig(backend="cache_dit",
+                           quant_type="nvfp4",
+                           precision_plan={"to_q": "NVFP4_WEIGHT_ONLY"})
+  assert same_nv.precision_plan == {"to_q": "nvfp4_weight_only"}
+  same_fp8 = QuantizeConfig(backend="cache_dit",
+                            quant_type="float8_per_row",
+                            precision_plan={"to_q": "float8_per_block"})
+  mixed = QuantizeConfig(backend="cache_dit",
+                         quant_type="nvfp4",
+                         precision_plan={"to_q": "float8_per_row"})
+  auto = QuantizeConfig(backend="cache_dit",
+                        quant_type="nvfp4",
+                        auto_precision={"policy": "fixed_role"})
+  torchao = QuantizeConfig(backend="torchao",
+                           quant_type="float8_per_row",
+                           precision_plan={"to_q": "float8_weight_only"})
+  assert needs_unified_router(same_nv) is False
+  assert needs_unified_router(same_fp8) is False
+  assert needs_unified_router(mixed) is True
+  assert needs_unified_router(auto) is True
+  assert needs_unified_router(torchao) is False
+
+
+def test_auto_precision_role_grouping_and_selection() -> None:
+  import torch
+  from torch import nn
+
+  from cache_dit.quantization.auto_precision import RoleGroup
+  from cache_dit.quantization.auto_precision import build_role_groups
+  from cache_dit.quantization.auto_precision import select_groups
+  from cache_dit.quantization.precision_plan import LayerMeta
+
+  def _records(module: nn.Module) -> dict[str, LayerMeta]:
+    records = {}
+    for name, submodule in module.named_modules():
+      if isinstance(submodule, nn.Linear):
+        parent, _, leaf = name.rpartition(".")
+        records[name] = LayerMeta(full_name=name,
+                                  candidate_names=(name, ),
+                                  num_params=submodule.weight.numel(),
+                                  leaf_name=leaf,
+                                  parent_path=parent)
+    return records
+
+  class FeedForward(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.net = nn.ModuleList([
+        nn.GELU(approximate="tanh"),
+        nn.Identity(),
+        nn.Linear(128, 128, bias=False),
+      ])
+      self.net[0].proj = nn.Linear(128, 128, bias=False)
+
+  class _Block(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.ff = FeedForward()
+      self.attn = nn.Module()
+      for name in ("to_q", "to_k", "to_v", "to_out"):
+        setattr(self.attn, name, nn.Linear(128, 128, bias=False))
+
+  model = nn.Module()
+  model.blocks = nn.ModuleList([_Block(), _Block()])
+  records = _records(model)
+  groups = build_role_groups(model, records, set(records))
+  mlp_groups = [group for group in groups if group.role == "mlp"]
+  qkv_groups = [group for group in groups if group.role == "qkv"]
+  assert len(mlp_groups) == 2
+  assert len(qkv_groups) == 2
+  assert set(mlp_groups[0].layer_names) == {
+    "blocks.0.ff.net.0.proj",
+    "blocks.0.ff.net.2",
+  }
+  assert set(qkv_groups[0].layer_names) == {
+    "blocks.0.attn.to_q",
+    "blocks.0.attn.to_k",
+    "blocks.0.attn.to_v",
+  }
+
+  # First-fit skip: "a" exceeds the budget and is skipped, "b" and "c" then fit.
+  synthetic = [
+    RoleGroup("a", "qkv", ("x", ), 60),
+    RoleGroup("b", "mlp", ("y", ), 30),
+    RoleGroup("c", "other", ("z", ), 25),
+  ]
+  selected, budget, used = select_groups(synthetic, 0.5, {"a": 0.9, "b": 0.8, "c": 0.1}, "observer")
+  assert [group.name for group in selected] == ["b", "c"]
+  assert budget == 57
+  assert used == 55
+
+  # fixed_role favors later blocks; a 50% budget selects exactly all block-1 groups.
+  selected, _, used = select_groups(groups, 0.5, None, "fixed_role")
+  total_params = sum(group.num_params for group in groups)
+  assert used <= total_params * 0.5 + 1e-9
+  assert selected
+  assert all(all(name.startswith("blocks.1.") for name in group.layer_names) for group in selected)
+
+  class FluxBlock(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.attn = nn.Module()
+      for name in ("to_q", "to_k", "to_v"):
+        setattr(self.attn, name, nn.Linear(64, 64, bias=False))
+      self.proj_mlp = nn.Linear(64, 128, bias=False)
+      self.act_mlp = nn.GELU(approximate="tanh")
+      self.proj_out = nn.Linear(192, 64, bias=False)
+
+  flux = FluxBlock()
+  flux_records = _records(flux)
+  flux_groups = build_role_groups(flux, flux_records, set(flux_records))
+  flux_mlp = [group for group in flux_groups if group.role == "mlp"]
+  assert len(flux_mlp) == 1
+  assert set(flux_mlp[0].layer_names) == {"proj_mlp", "proj_out"}
+
+  class Flux2FeedForward(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.linear_in = nn.Linear(64, 128, bias=False)
+      self.linear_out = nn.Linear(64, 64, bias=False)
+
+  class Flux2ParallelSelfAttention(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.to_qkv_mlp_proj = nn.Linear(64, 192, bias=False)
+      self.to_out = nn.Linear(128, 64, bias=False)
+
+  flux2 = nn.Module()
+  flux2.ff = Flux2FeedForward()
+  flux2.attn = Flux2ParallelSelfAttention()
+  flux2_records = _records(flux2)
+  flux2_groups = build_role_groups(flux2, flux2_records, set(flux2_records))
+  assert {frozenset(group.layer_names)
+          for group in flux2_groups} == {
+            frozenset({"ff.linear_in", "ff.linear_out"}),
+            frozenset({"attn.to_qkv_mlp_proj", "attn.to_out"}),
+          }
+  del torch
+
+
+def test_auto_precision_meta_support_reasons(monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch
+  from torch import nn
+
+  from cache_dit.quantization import precision_plan
+
+  monkeypatch.setattr(precision_plan, "_check_cuda_gate", lambda _types: None)
+  monkeypatch.setattr(
+    precision_plan, "layer_support_reason", lambda _child, inner, _quant_type:
+    (None if getattr(inner, "weight", None) is not None and inner.weight.dtype == torch.bfloat16
+     else "weight dtype float32 != bfloat16"))
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          auto_precision={"policy": "fixed_role"})
+  model = nn.Module()
+  model.good = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+  model.bad = nn.Linear(8, 8, bias=False)
+  metas = precision_plan.collect_auto_meta(model, config, "nvfp4", "float8_per_row")
+  assert metas["good"].low_reason is None and metas["good"].high_reason is None
+  assert metas["bad"].low_reason == "weight dtype float32 != bfloat16"
+  assert metas["bad"].high_reason == "weight dtype float32 != bfloat16"

@@ -51,6 +51,8 @@ class FP6Linear(NativeQuantizedLinearMixin, nn.Module):
   back to the logical feature sizes.
   """
 
+  _cache_dit_immutable_state = frozenset({"qweight", "wscales"})
+
   def __init__(
     self,
     in_features: int,
@@ -190,6 +192,8 @@ class FP6W6A6Linear(NativeQuantizedLinearMixin, nn.Module):
   producer and runs the SM120 CUTLASS block-scaled collective; no standalone BF16 GEMM or blockwise
   promotion pass is used.
   """
+
+  _cache_dit_immutable_state = frozenset({"qweight", "wscales"})
 
   def __init__(
     self,

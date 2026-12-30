@@ -86,6 +86,28 @@ def test_quantize_config_precision_plan_and_observer_cli():
     QuantizeConfig(quant_type="float8_per_row", precision_plan="to_q:float8_per_row")
 
 
+def test_quantize_config_fp4_kwargs_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.cli.quantize import build_quantize_config
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  args = resolve(["--quantize-config", "nvfp4,cache_dit,fp4_kwargs=weight_scale_search=4o6"])
+  qcfg = build_quantize_config(args)
+  assert qcfg.fp4_kwargs == {"weight_scale_search": "4o6"}
+  assert qcfg.get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+
+  default_args = resolve(["--quantize-config", "nvfp4,cache_dit"])
+  assert build_quantize_config(default_args).get_fp4_kwargs() == {"weight_scale_search": "rtn"}
+
+  for bad in (
+      "nvfp4,cache_dit,fp4_kwargs=weight_scale_search=mse",
+      "nvfp4,cache_dit,fp4_kwargs=weight_scale_search=4o6+weight_scale_search=rtn",
+      "nvfp4,cache_dit,fp4_kwargs=bogus=1",
+      "float8_per_row,cache_dit,fp4_kwargs=weight_scale_search=4o6",
+  ):
+    with pytest.raises(ValueError):
+      build_quantize_config(resolve(["--quantize-config", bad]))
+
+
 def test_svdq_dq_quant_types_parse() -> None:
   for quant_type in SVDQ_DQ_QUANT_TYPES:
     assert _parse_svdq_quant_type(quant_type)[2] is True
@@ -280,6 +302,8 @@ def test_text_encoder_param() -> None:
   assert args.quantize_fields["text_encoder"] == "float8_per_row"
   args = resolve(["--quantize-params", "text_encoder=int8_per_row"])
   assert args.quantize_fields["text_encoder"] == "int8_per_row"
+  args = resolve(["--quantize-params", "text_encoder=nvfp4_weight_only"])
+  assert args.quantize_fields["text_encoder"] == "nvfp4_weight_only"
   with pytest.raises(ValueError, match="'text_encoder=true' needs a transformer quant_type"):
     resolve(["--quantize-params", "text_encoder=true"])
   with pytest.raises(ValueError, match="Invalid --quantize-config 'text_encoder=nvfp4'"):

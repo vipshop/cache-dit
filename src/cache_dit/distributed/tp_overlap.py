@@ -300,7 +300,8 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[GcTpSessi
     if not groups:
       _raise_no_eligible_layers(
         transformers,
-        "tp_overlap requires TP native FP8, native NVFP4 (AllReduce), SVDQ W8A8, or BF16 "
+        "tp_overlap requires TP native FP8 (including float8_weight_only), native NVFP4 "
+        "(W4A4 and nvfp4_weight_only, AllReduce), SVDQ W8A8, or BF16 "
         "TensorParallelLinear layers, but none were found.")
     if active_err is not None:
       raise RuntimeError(active_err)
@@ -312,8 +313,9 @@ def enable_tp_overlap(transformers: Sequence[torch.nn.Module]) -> list[GcTpSessi
     if not groups:
       _raise_no_eligible_layers(
         transformers, local_error
-        or "tp_overlap requires TP native FP8, native NVFP4 (AllReduce), SVDQ W8A8, or "
-        "BF16 TensorParallelLinear layers, but none were found.")
+        or "tp_overlap requires TP native FP8 (including float8_weight_only), native NVFP4 "
+        "(W4A4 and nvfp4_weight_only, AllReduce), SVDQ W8A8, or BF16 TensorParallelLinear "
+        "layers, but none were found.")
     for group, entries in groups.items():
       specs = [entry.spec for entry in entries]
       if local_error is not None:

@@ -717,6 +717,14 @@ def _supports_tensor_state_mirror(module: nn.Module) -> bool:
   return True
 
 
+def _state_is_immutable(module: nn.Module, kind: str, name: str) -> bool:
+  """Return whether a direct module buffer is declared inference-immutable by its class."""
+  if kind != "buffer":
+    return False
+  immutable = getattr(module, "_cache_dit_immutable_state", None)
+  return bool(immutable) and name in immutable
+
+
 @dataclasses.dataclass
 class _LayerwiseTensorState:
   """Pinned CPU mirror entry for a single parameter or buffer of a target module.
@@ -725,11 +733,13 @@ class _LayerwiseTensorState:
   :ivar name: Direct attribute name on the target module.
   :ivar requires_grad: Original ``requires_grad`` flag (only meaningful for parameters).
   :ivar cpu_tensor: CPU storage backing the mirror (pinned when the host allocator allows it).
+  :ivar immutable: Whether inference never mutates this buffer, skipping D2H sync-back.
   """
   kind: str
   name: str
   requires_grad: bool
   cpu_tensor: torch.Tensor
+  immutable: bool = False
 
 
 @dataclasses.dataclass
@@ -1314,17 +1324,20 @@ class LayerwiseOffloadHandle:
     """Decide whether the live GPU tensor for ``tensor_state`` needs a D2H copy on offload."""
     # Cache-DiT only serves inference/eval workloads, so parameter tensors are treated as
     # immutable after forward in eval mode and can keep using the pinned CPU mirror that was
-    # prepared ahead of time. Buffers still sync back because custom inference modules may update
-    # them even when training is disabled.
+    # prepared ahead of time. Quantized packed weights may declare themselves immutable even
+    # though they are registered as buffers; other buffers still sync back because custom
+    # inference modules may update them even when training is disabled.
+    if tensor_state.immutable:
+      return False
     if tensor_state.kind != "parameter":
       return True
     return target.module.training
 
   def _materialize_onload_sync(self, target: _LayerwiseTarget) -> None:
-    """Synchronously materialize ``target`` on the onload device, draining any pending transfers."""
+    """Materialize ``target`` on the onload device, draining pending transfers first."""
     self._drain_target_transfers(target)
     for tensor_state in target.tensor_states:
-      onload_tensor = tensor_state.cpu_tensor.to(device=self.onload_device, non_blocking=False)
+      onload_tensor = tensor_state.cpu_tensor.to(device=self.onload_device, non_blocking=True)
       _assign_direct_state_tensor(
         target.module,
         kind=tensor_state.kind,
@@ -1332,6 +1345,9 @@ class LayerwiseOffloadHandle:
         tensor=onload_tensor,
         requires_grad=tensor_state.requires_grad,
       )
+    if (target.tensor_states and torch.device(self.onload_device).type == "cuda"
+        and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())):
+      torch.cuda.current_stream(device=self.onload_device).synchronize()
     target.resident_device = self.onload_device
 
   def _materialize_offload_sync(self, target: _LayerwiseTarget) -> None:
@@ -1468,12 +1484,21 @@ class LayerwiseOffloadHandle:
       self._pending_offload_targets.add(target.index)
       return
 
+    current_stream = torch.cuda.current_stream(device=self.onload_device)
+    sync_pairs = []
+    async_only_tensors = []
+    for tensor_state, current_tensor in zip(target.tensor_states, inflight_gpu_tensors):
+      if self._tensor_state_requires_sync_back(target, tensor_state):
+        sync_pairs.append((tensor_state, current_tensor))
+      else:
+        async_only_tensors.append(current_tensor)
+    for current_tensor in async_only_tensors:
+      current_tensor.record_stream(current_stream)
     stream_index, copy_stream = self._select_offload_copy_stream()
 
-    current_stream = torch.cuda.current_stream(device=self.onload_device)
     copy_stream.wait_stream(current_stream)
     with torch.cuda.stream(copy_stream):
-      for tensor_state, current_tensor in zip(target.tensor_states, inflight_gpu_tensors):
+      for tensor_state, current_tensor in sync_pairs:
         current_tensor.record_stream(copy_stream)
         tensor_state.cpu_tensor.copy_(current_tensor, non_blocking=True)
       event = torch.cuda.Event()
@@ -1874,6 +1899,7 @@ def _prepare_async_target(module: nn.Module, *, index: int, name: str) -> _Layer
         name=tensor_name,
         requires_grad=requires_grad,
         cpu_tensor=cpu_tensor,
+        immutable=_state_is_immutable(module, kind, tensor_name),
       ))
     if tensor.device.type == "cpu" and cpu_tensor.data_ptr() != tensor.data_ptr():
       _assign_direct_state_tensor(

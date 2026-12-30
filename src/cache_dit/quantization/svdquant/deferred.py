@@ -307,3 +307,21 @@ def cleanup_pending_few_shot(pipe_or_adapter: Any) -> None:
                                                     "_svdq_cleanup_pending_quantization", None)
     if cleanup is not None:
       cleanup()
+
+
+def assert_no_pending_few_shot(module: Any) -> None:
+  """Raise when a module has not materialized its armed SVDQ few-shot quantization.
+
+  :param module: Module or pipeline component that is about to be serialized.
+  """
+  if module is None:
+    return
+  pending = bool(getattr(module, "_svdq_pending_quantization", False))
+  if not pending and isinstance(module, torch.nn.Module):
+    pending = any(
+      getattr(submodule, "_svdq_pending_quantization", False) for submodule in module.modules())
+  if pending:
+    raise RuntimeError(
+      "SVDQ few_shot quantization has not materialized yet; run at least the configured "
+      "few_shot_steps forward passes before saving. Materialized modules write their checkpoint "
+      "through serialize_to; few_shot cannot be serialized offline by cache-dit-convert.")

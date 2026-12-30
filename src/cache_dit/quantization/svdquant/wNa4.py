@@ -1039,6 +1039,17 @@ class SVDQWNA4Linear(nn.Module):
   enough on its own, so W3 keeps the two-stage default to avoid the extra selector bits.
   """
 
+  _cache_dit_immutable_state = frozenset({
+    "qweight",
+    "qweight_hi",
+    "wmicroscales",
+    "wscales",
+    "wcscales",
+    "smooth_factor",
+    "proj_down",
+    "proj_up",
+  })
+
   def __init__(self,
                in_features: int,
                out_features: int,

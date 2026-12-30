@@ -35,6 +35,8 @@ class MXFP4Linear(torch.nn.Module):
   quantizing a CPU-resident module never moves it.
   """
 
+  _cache_dit_immutable_state = frozenset({"weight_packed", "weight_scales"})
+
   def __init__(self,
                linear: torch.nn.Linear,
                block_size: int = MXFP4_BLOCK_SIZE,

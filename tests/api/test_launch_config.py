@@ -137,6 +137,32 @@ def test_launch_config_precision_plan_and_observer_roundtrip(tmp_path, plan_as_m
   assert qcfg_cli.observer.max_steps == 3
 
 
+def test_launch_config_fp4_kwargs_roundtrip(tmp_path, monkeypatch):
+  from cache_dit.cli.quantize import build_quantize_config
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  cfg = {
+    "quantize": {
+      "quant_type": "nvfp4",
+      "backend": "cache_dit",
+      "fp4_kwargs": {
+        "weight_scale_search": "4o6"
+      },
+    }
+  }
+  path = tmp_path / "launch.yaml"
+  path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+  launch = load_launch_config(path)
+  assert launch.quantize["fp4_kwargs"] == {"weight_scale_search": "4o6"}
+  assert launch.cache_kwargs()["quantize_config"].get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+
+  parser = get_args(parse=False)
+  args = maybe_postprocess_args(parser.parse_args(["--launch-config", str(path)]))
+  assert args.quantize_fields["fp4_kwargs"] == {"weight_scale_search": "4o6"}
+  assert build_quantize_config(args).get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+
+
 def test_legacy_compile_unions_with_launch_components(tmp_path):
   path = tmp_path / "launch.yaml"
   path.write_text(yaml.safe_dump({"compile": {"components": ["vae"]}}), encoding="utf-8")

@@ -1467,6 +1467,52 @@ def _check_tp2_quantize_rebind_few_shot(rank: int, device: torch.device,
 
 
 @torch.no_grad()
+def _check_tp2_weight_only_overlap(rank: int, device: torch.device, group: dist.ProcessGroup,
+                                   mesh: torch.distributed.device_mesh.DeviceMesh) -> None:
+  """Weight-only FP8/NVFP4 RowParallelLinear overlap matches the non-overlap path."""
+
+  from torch.distributed.tensor import Replicate
+
+  from cache_dit.distributed.tensor_parallel import collectives as tp_collectives
+  from cache_dit.quantization.fp4.linear import NVFP4WeightOnlyLinear
+  from cache_dit.quantization.fp8.linear import QW8A16Linear
+
+  torch.manual_seed(511 + rank)
+  x = torch.randn(2, 5, 256, dtype=torch.bfloat16, device=device) * 0.25
+  for quant_type, expected_cls in (("float8_weight_only", QW8A16Linear), ("nvfp4_weight_only",
+                                                                          NVFP4WeightOnlyLinear)):
+    model = nn.Sequential(nn.Linear(256, 128, bias=True, dtype=torch.bfloat16, device=device))
+    parallelize_module(model, mesh, {"0": RowwiseParallel(input_layouts=Replicate())})
+    model._is_parallelized = True
+    cache_dit.quantize(
+      model, QuantizeConfig(backend="cache_dit", quant_type=quant_type, regional_quantize=False))
+    layer = model[0]
+    assert isinstance(layer, RowParallelLinear)
+    assert isinstance(layer.linear, expected_cls)
+    x2 = torch.randn(1, 7, 256, dtype=torch.bfloat16, device=device) * 0.25
+    with patch.object(tp_collectives, "all_reduce_sum",
+                      wraps=tp_collectives.all_reduce_sum) as reduce_spy:
+      ref = layer(x)
+    reduce_spy.assert_called_once()
+    ref2 = layer(x2)
+    sessions = enable_tp_overlap([model])
+    try:
+      assert sessions
+      with patch.object(tp_collectives, "all_reduce_sum",
+                        wraps=tp_collectives.all_reduce_sum) as reduce_spy:
+        out = layer(x)
+      reduce_spy.assert_not_called()
+      torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+      out2 = layer(x2)
+      torch.testing.assert_close(out2, ref2, rtol=1e-2, atol=1e-2)
+      empty = layer(x[:0])
+      assert empty.shape == (0, 5, 128)
+      assert empty.dtype == torch.bfloat16
+    finally:
+      dist_dispatch.remove_parallelism_stats(model)
+
+
+@torch.no_grad()
 def _check_tp2_no_layer_negotiation(rank: int, device: torch.device,
                                     group: dist.ProcessGroup) -> None:
   """A rank that discovers no eligible layer must fail the whole group instead of hanging."""
@@ -2158,6 +2204,9 @@ def _check_tp2_overlap_suite(rank: int, path: Path) -> None:
 
     # 10. A rank without eligible layers fails the whole group instead of hanging the handshake.
     _check_tp2_no_layer_negotiation(rank, device, group)
+
+    # 11. Weight-only FP8/NVFP4 RowParallelLinear overlap matches the non-overlap path.
+    _check_tp2_weight_only_overlap(rank, device, group, mesh)
   finally:
     dist.destroy_process_group()
 
@@ -2344,6 +2393,8 @@ def test_tp4_and_tp2_subgroup_overlap(tmp_path: Path) -> None:
 
 def test_tp_overlap_spec_is_device_independent() -> None:
   from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp4.linear import NVFP4WeightOnlyLinear
+  from cache_dit.quantization.fp8.linear import QW8A16Linear
   from cache_dit.quantization.svdquant.wNa8 import SVDQW8A8Linear
 
   fp8 = QW8A8Linear(128, 128, mode="per_row", bias=False)
@@ -2358,6 +2409,18 @@ def test_tp_overlap_spec_is_device_independent() -> None:
   nspec = nv.tp_overlap_spec("all_reduce")
   assert nspec is not None and nspec.mode == "nvfp4"
   assert nv.tp_overlap_spec("all_gather") is None
+
+  fp8_wo = QW8A16Linear(128, 128, bias=False)
+  wo_spec = fp8_wo.tp_overlap_spec("all_reduce")
+  assert wo_spec is not None
+  assert (wo_spec.n_pad, wo_spec.k_pad, wo_spec.mode) == (128, 128, "fp8_weight_only")
+  assert fp8_wo.tp_overlap_spec("all_gather") is None
+
+  nv_wo = NVFP4WeightOnlyLinear(128, 128, bias=False)
+  nv_wo_spec = nv_wo.tp_overlap_spec("all_reduce")
+  assert nv_wo_spec is not None
+  assert (nv_wo_spec.n_pad, nv_wo_spec.k_pad, nv_wo_spec.mode) == (128, 256, "nvfp4_weight_only")
+  assert nv_wo.tp_overlap_spec("all_gather") is None
 
 
 def test_tp_overlap_bf16_cpu_discovery_and_extra_error_delegation(

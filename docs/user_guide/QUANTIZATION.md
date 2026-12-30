@@ -40,7 +40,7 @@ VAE quantization is not available:
 
 | Option | Meaning |
 |:---|:---|
-| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`\|`mindiesd`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback` (legacy PyTorch DTensor TP fallback; native zero-DTensor TP ignores it), `exclude_layers` (`+`-separated), `precision_plan` (`pattern1:type1+pattern2:type2`, see [Precision Plan](#hybrid-precision-plan)), `observer` (`true`/`false` or `enabled=true+json_path=./obs.json+max_steps=1+keep_refs_on_gpu=false`), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. Because `,` separates top-level entries, inner plan/observer separators are `+` and `:`/`=`, never `,`. |
+| `--quantize-config "float8_per_row,text:float8_wo"` | Generic options: a bare or `quant_type=` transformer type (without it the type is `float8_per_row`), `backend` (`torchao`\|`cache_dit`\|`mindiesd`, omitted = `AUTO`), `regional_quantize`, `per_tensor_fallback` (legacy PyTorch DTensor TP fallback; native zero-DTensor TP ignores it), `exclude_layers` (`+`-separated), `precision_plan` (`pattern1:type1+pattern2:type2`, see [Precision Plan](#hybrid-precision-plan)), `observer` (`true`/`false` or `enabled=true+json_path=./obs.json+max_steps=1+keep_refs_on_gpu=false`), `fp4_kwargs` (`weight_scale_search=rtn\|4o6`, native NVFP4 offline weight packing), `text:`/`text_encoder:` (a text encoder type, or `true` to reuse the transformer type), `verbose`, `fp8_fused_mlp`, `fp4_fused_mlp`, `mxfp4_quantize_device`. Because `,` separates top-level entries, inner plan/observer separators are `+` and `:`/`=`, never `,`. |
 | `--svdq-config "k=v,k=v"` | SVDQuant options for an `svdq_*` type; the keys are the `svdq_kwargs` fields (`smooth_strategy`, `calibrate_precision`, `runtime_kernel`, `lora_layout`, `few_shot_*`, `packed_a4_*`, ...). Layerwise enable, placement and transfer options belong to `--offload-config 'svdq,...'`. |
 
 Convenience aliases: `float8` / `fp8` expand to `float8_per_row`; append `torchao` or `cache_dit`
@@ -88,7 +88,7 @@ The native backend keeps the exact TorchAO granularity semantics: `float8_per_ro
 
 ### SM120 TP overlap (AR / 2D SP RS & AG)
 
-Online native FP8 (`backend="cache_dit"`), serialized native FP8 checkpoints, native NVFP4 (`nvfp4`, TP2/TP8 AllReduce only), SVDQ W8A8 (`svdq_fp8_*`, TP2/TP4 AR and TP2 2D SP ReduceScatter / AllGather), and unquantized BF16 TP layers support SM120 GEMM + PCIe communication overlap. TP8 AllReduce overlap uses a 4+4 two-island hierarchical Copy Engine reduction (BF16, native FP8 `per_row`/`per_tensor`/`per_block`, and `nvfp4`); TP8 ReduceScatter / AllGather overlap and TP8 SVDQ W8A8 overlap are not supported. For rowwise TP (`all_reduce` / `reduce_scatter`), each rank overlaps row-segmented GEMM with PCIe copy-engine transfer over a shared symmetric-memory workspace and adds bias once after reduction. Under TP2 2D sequence parallelism (`tp_sequence_parallel=true`), colwise layers also overlap copy-engine AllGather with full-SM local GEMM. Rowwise AR/RS layers (with or without bias) and bias-free colwise AG layers are bit-exact against the non-overlap path; FP8 colwise AG with `bias=True` adds bias after BF16 GEMM (≤1 ULP BF16 vs. FP32 epilogue). Both `tp_overlap=true` and `tp_sequence_parallel=true` explicitly opt into the native zero-DTensor TP runtime; plain `tp=N` keeps the default PyTorch DTensor TP path.
+Online native FP8 (`backend="cache_dit"`), serialized native FP8 checkpoints, native NVFP4 (`nvfp4`, TP2/TP8 AllReduce only), native weight-only FP8/NVFP4 (`float8_weight_only`, `nvfp4_weight_only`, TP2/TP4 row-wise AllReduce; TP2 numeric parity is covered by the TP2 overlap suite), SVDQ W8A8 (`svdq_fp8_*`, TP2/TP4 AR and TP2 2D SP ReduceScatter / AllGather), and unquantized BF16 TP layers support SM120 GEMM + PCIe communication overlap. TP8 AllReduce overlap uses a 4+4 two-island hierarchical Copy Engine reduction (BF16, native FP8 `per_row`/`per_tensor`/`per_block`, and `nvfp4`); TP8 ReduceScatter / AllGather overlap and TP8 SVDQ W8A8 / weight-only overlap are not supported. For rowwise TP (`all_reduce` / `reduce_scatter`), each rank overlaps row-segmented GEMM with PCIe copy-engine transfer over a shared symmetric-memory workspace and adds bias once after reduction. Under TP2 2D sequence parallelism (`tp_sequence_parallel=true`), colwise layers also overlap copy-engine AllGather with full-SM local GEMM. Rowwise AR/RS layers (with or without bias) and bias-free colwise AG layers are bit-exact against the non-overlap path; FP8 colwise AG with `bias=True` adds bias after BF16 GEMM (≤1 ULP BF16 vs. FP32 epilogue). Both `tp_overlap=true` and `tp_sequence_parallel=true` explicitly opt into the native zero-DTensor TP runtime; plain `tp=N` keeps the default PyTorch DTensor TP path.
 
 On the CLI or in `ParallelismConfig`, enable it with the boolean flag `tp_overlap=true` (`ParallelismConfig(tp_size=2|4|8, tp_overlap=True)`, including hybrid CP+TP):
 
@@ -186,7 +186,7 @@ cache_dit.enable_cache(
 )
 ```
 
-Users can also specify different quantization configs for different components. For example, quantize the <span style="color:#c77dff;">transformer</span> to <span style="color:#c77dff;">float8_per_row</span> and the <span style="color:#c77dff;">text encoder</span> to <span style="color:#c77dff;">float8_weight_only</span>.
+Users can also specify different quantization configs for different components. For example, quantize the <span style="color:#c77dff;">transformer</span> to <span style="color:#c77dff;">float8_per_row</span> and the <span style="color:#c77dff;">text encoder</span> to <span style="color:#c77dff;">float8_weight_only</span>. Text encoders accept the online FP8 types, `float8_weight_only`, INT8/INT4 weight-only types, and `nvfp4_weight_only` (native NVFP4 weight-only needs `backend="cache_dit"`, BF16 weights, and an SM120 GPU; `AUTO` still routes plain `nvfp4_weight_only` to TorchAO). `fp6_weight_only` and `mxfp4_weight_only` remain transformer-only: FP6 weight-only currently dequantizes to BF16 and calls `F.linear` instead of a native weight-only collective, so it has no dedicated text-encoder path.
 
 ```python
 import cache_dit
@@ -360,6 +360,51 @@ Requirements and limits:
   convert on one GPU first and reload with TP (the densify → shard → re-quantize
   path above), or use baked TP export.
 
+### NVFP4 Weight Scale Search
+
+Native NVFP4 (`nvfp4` and `nvfp4_weight_only` with `backend="cache_dit"`) accepts
+an offline weight-packing option through `fp4_kwargs`:
+
+```python
+config = QuantizeConfig(
+  quant_type="nvfp4",
+  backend="cache_dit",
+  fp4_kwargs={"weight_scale_search": "4o6"},
+)
+```
+
+```bash
+python3 -m cache_dit.generate flux --model-path /PATH/TO/FLUX.1-dev \
+  --quantize-config 'nvfp4,backend=cache_dit,fp4_kwargs=weight_scale_search=4o6'
+```
+
+`weight_scale_search` selects how the weight block scales are chosen once at
+quantization time:
+
+- `rtn` (default): the CUDA kernel's round-to-nearest block scale with a
+  `row_amax / 2688` global scale. Packing takes ~0.40s for FLUX.1-dev.
+- `4o6` (Four Over Six): each 16-value scale group picks the lower-MSE block
+  scale between `M=6` (`block_amax / 6`) and `M=4` (`block_amax / 4`), with a
+  `row_amax / (6 * 256)` global scale. The `M=4` scale code then peaks at
+  `384 <= 448`, the largest finite UE4M3 value, so no scale overflows and the
+  activation quantizer/GEMM path is unchanged. Packing takes ~2.67s for
+  FLUX.1-dev (one-time offline cost).
+
+On FLUX.1-dev (496 target linears, 11.85B parameters, fixed 5-timestep velocity
+relative L2 against BF16), `weight_scale_search="4o6"` reduced weight error from
+`0.09449` to `0.08601` and single-step velocity error from `0.10519` to
+`0.09888` (-6.0%) with zero runtime overhead. A continuous MSE block-scale
+search was also measured: weight error `0.08106` but only -3.04% velocity error
+at ~159s packing time, so it is intentionally not exposed.
+
+`fp4_kwargs` only changes the packed `wscales` / `wglobal_scales` bytes.
+Inference uses the same `NVFP4Linear` / `NVFP4WeightOnlyLinear` kernels, and
+component checkpoints record `weight_scale_search` in both `quantize_config` and
+each `native_layers` entry, so loading replays the stored bytes without re-running
+the search and matches online quantization bit-for-bit. It works with W4A4,
+weight-only, `fp4_fused_mlp`, and both TP paths. `fp4_kwargs` is rejected for
+non-NVFP4 or non-`cache_dit` configurations.
+
 ### Native FP8 / NVFP4 Weight-only
 
 The native cache-dit backend supports weight-only FP8 and NVFP4 operators:
@@ -381,7 +426,9 @@ Both kernels read the quantized weights directly, so no dense BF16 weight tensor
 is materialized on every forward. Non-aligned Linear shapes and native
 checkpoint serialization/TP reload reuse the same native metadata paths as the
 W8A8/W4A4 backends. Structural `fp8_fused_mlp` / `fp4_fused_mlp` passes are not
-enabled for weight-only configurations.
+enabled for weight-only configurations. Row-wise native weight-only layers
+support SM120 `tp_overlap` AllReduce on TP2/TP4 (their GEMM chunks reuse the
+existing weight-only CUTLASS launchers; overlap vs non-overlap outputs match).
 
 ```python
 import cache_dit
@@ -580,7 +627,7 @@ The <span style="color:green;">precision_plan</span> option in <span style="colo
 
 - Layers not matched by <span style="color:green;">precision_plan</span> continue to use the base <span style="color:#c77dff;">quant_type</span>.
 - <span style="color:green;">precision_plan</span> is independent of <span style="color:#c77dff;">regional_quantize</span> on the TorchAO backend. With `regional_quantize=False` (or when a model has no `_repeated_blocks` and no explicit `repeated_blocks` while `regional_quantize=True`), the plan applies across the whole module — setting `regional_quantize=False` never drops the plan (when the fallback from `regional_quantize=True` happens, a warning notes that `precision_plan` still applies). With `regional_quantize=True` and resolved repeated blocks, the plan is applied per repeated block as before.
-- <span style="color:green;">precision_plan</span> does not accept `bf16` values (rejected both by the CLI parser and by `QuantizeConfig.__post_init__`); use `exclude_layers` to keep specific layers in BF16. TorchAO plans select from the TorchAO quant types (`float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`, `int8_*`, `int4_weight_only`); native FP8 plans use native FP8 types (`float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`) and native NVFP4 plans use native NVFP4 types. Validation layering: `QuantizeConfig.__post_init__` checks non-empty string patterns/types and rejects `bf16`, the CLI caster additionally enforces the cross-backend whitelist above, and each quantization backend validates its own supported plan values when `quantize` runs.
+- <span style="color:green;">precision_plan</span> does not accept `bf16` values (rejected both by the CLI parser and by `QuantizeConfig.__post_init__`); use `exclude_layers` to keep specific layers in BF16. TorchAO plans select from the TorchAO quant types (`float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`, `int8_*`, `int4_weight_only`); single-family native FP8 plans use native FP8 types (`float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`) and single-family native NVFP4 plans use native NVFP4 types (`nvfp4`, `nvfp4_weight_only`). For `backend="cache_dit"`, a plan may also mix native FP8 and native NVFP4 types (for example base `nvfp4` with `attn.to_q: float8_per_row`): the unified native router partitions eligible linears by exact full layer name and invokes each native family independently, recording per-family `_fp8_quantized_layers` / `_fp4_quantized_layers` metadata. Patterns use longest-match priority; equal-length patterns with different types for one layer raise `ValueError` before any layer is mutated, and unmatched patterns log a warning. Validation layering: `QuantizeConfig.__post_init__` checks non-empty string patterns/types and rejects `bf16`, the CLI caster additionally enforces the cross-backend whitelist above, and each quantization backend validates its own supported plan values when `quantize` runs.
 - When `precision_plan` mixes quantization formats inside an MLP block (for example `float8_per_row` on gate/up and `float8_weight_only` on `linear_2`/`proj`) together with `fp8_fused_mlp=True` or `fp4_fused_mlp=True`, mixed-format MLP pairs cannot share a fused producer and are skipped by the fused pass rather than mispaired. Skip counts are recorded per pass (including `mixed_quant_format`) on `module._fp8_fused_mlp_skipped` / `module._fp4_fused_mlp_skipped` (and cleaned by `remove_quantization_stats`); `per_row` + `per_block` both quantize activations and still fuse together. If zero targets remain fusible, both `fp8_fused_mlp` and `fp4_fused_mlp` raise `ValueError` listing the skipped candidate reasons; if only some MLP candidates are skipped for `mixed_quant_format`, quantization still completes and logs a warning reporting the mixed-format skip count so the partial fusion is not silent.
 - <span style="color:green;">precision_plan</span> is compatible with <span style="color:#c77dff;">per_tensor_fallback</span> on the default DTensor TP path. If a selected plan type is not supported by a specific layer/hardware path (case: rowwise tensor parallel is used and the basic quantize type is float8_per_row), fallback logic still works automatically when enabled. Native zero-DTensor TP quantizes local layers directly. Under TorchAO TP, shape-based skips (`% 16` divisibility / minimum size for NVFP4 and `float8_per_block`) are evaluated rank-uniformly across all TP ranks' local shard shapes so ranks never disagree on which layers are quantized.
 
@@ -629,6 +676,48 @@ Skipped   Linear Layers: 0     (total)                                          
 Linear           Layers: 144   (total)                                             |
 -----------------------------------------------------------------------------------
 ```
+
+### Automatic Mixed-Precision Plan (`auto_precision`, v1)
+
+For native `backend="cache_dit"` FP8/NVFP4 configs, `QuantizeConfig(auto_precision={...})`
+can choose which role groups stay at a high precision under a parameter budget instead
+of writing a `precision_plan` by hand:
+
+```python
+config = QuantizeConfig(
+  quant_type="nvfp4",              # low-precision base type
+  backend="cache_dit",
+  regional_quantize=False,
+  auto_precision={
+    "high_quant_type": "float8_per_row",  # or "bf16" to keep selected groups in BF16
+    "budget_ratio": 0.2,                  # fraction of quantizable parameters
+    "policy": "observer",                 # or "fixed_role"
+    "calibration_fn": lambda module: run_calibration_forward(module),
+  },
+)
+cache_dit.quantize(transformer, config)
+```
+
+- Role groups are atomic allocation units: QKV projections (`to_q/to_k/to_v`,
+  `add_q/k/v_proj`, `q_proj/k_proj/v_proj`), MLP blocks (`FeedForward` / SwiGLU /
+  GEGLU pairs, including FLUX `proj_mlp`+`proj_out` and FLUX.2 `linear_in`+`linear_out`
+  and `to_qkv_mlp_proj`+`to_out`), and single layers are never split across precisions.
+- `policy="observer"` runs the low-precision quantization first with a private
+  `QuantizeObserver` session, calls `calibration_fn` (signature `module`/`model` or no
+  args), scores each group by `sqrt(sum(sse) / sum(sref))`, and greedily selects groups
+  in score order under `budget_ratio * total_params` (first-fit: a group that does not
+  fit is skipped and later groups are still considered). It requires a calibration
+  forward over the quantized transformer and snapshots BF16 references on host memory
+  (roughly the model's BF16 weight size), so use it as an offline planning step, not for
+  benchmarks. Selected groups are re-quantized from those BF16 references.
+- `policy="fixed_role"` needs no calibration callback or observer; it selects late-block
+  groups first in a deterministic role order under the same budget.
+- `auto_precision` v1 is single-GPU only (rejected with TP/DTensor shards),
+  mutually exclusive with `precision_plan` and `observer`, and records the resolved
+  `precision_plan` / `exclude_layers` and a JSON-safe summary on
+  `module._auto_precision_result` (cleared by `remove_quantization_stats`). Resolved
+  per-layer types are saved in the component manifest; `auto_precision` itself is a
+  quantization-time control and is not serialized.
 
 ## Per-Layer Accuracy Observers (diagnostics, OFF by default)
 
@@ -934,13 +1023,25 @@ The returns flatten quickly, and they survive on real weights: averaged over 14 
 
 These are still single-layer reconstruction numbers, not end-to-end image metrics. Treat them as a guide to where the returns flatten rather than as an expected PSNR gain, and measure PSNR on your own model before committing to a round count.
 
+End-to-end guidance from the same probe on FLUX.1-dev (496 layers,
+`svdq_nvfp4_r32_dq`, `smooth_strategy="identity"`, fixed 5-timestep velocity
+relative L2 against BF16): `svd_refine_iters` 0 / 1 / 2 / 3 gives `0.08814` /
+`0.08584` (-2.61%) / `0.08559` (-2.89%) / `0.08346` (-5.31%), while quantization
+time grows from 9.2s to 15.6s / 22.1s / 29.0s. The default stays `0`, so behavior
+is unchanged unless requested. `svd_refine_iters=1` is the recommended
+low-overhead accuracy option (~1.7x quantization time for -2.6% single-step
+error); `svd_refine_iters=3` is reasonable when the offline quantization budget
+allows (~3.15x time). The option is currently valid only for INT4 and NVFP4
+SVDQuant types (`svdq_int4_*` / `svdq_nvfp4_*`); other SVDQ precisions reject a
+non-zero value in `QuantizeConfig` validation.
+
 ```python
 quant_config = QuantizeConfig(
   quant_type="svdq_nvfp4_r32",
   calibrate_fn=calibrate_fn,
   serialize_to="./FLUX.2-klein-4B-svdq-nvfp4/",
   svdq_kwargs={
-    "svd_refine_iters": 5,
+    "svd_refine_iters": 1,
   },
 )
 pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
@@ -1083,7 +1184,7 @@ pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
 pipe.transformer = cache_dit.load(pipe.transformer, "./FLUX.1-dev-svdq-fp8-r128/")
 ```
 
-The converter CLI also accepts FP8 DQ types, for example <span style="color:#c77dff;">python3 -m cache_dit.convert --quantize-config svdq_fp8_r128_dq ...</span>. Checkpoint loading currently supports ordinary single-GPU modules; default PyTorch DTensor/TP serialization and checkpoint loading, plus layerwise-offload checkpoint paths, are rejected. Online SVDQ-FP8 quantization supports the default PyTorch DTensor TP path (`SVDQW8A8ShardLinear`, row-wise all-reduce) and the explicit native zero-DTensor TP path (including TP2 2D SP and SM120 TP overlap); checkpoint save/load still rejects DTensor/TP weights. SVDQ-FP8 supports <span style="color:#c77dff;">fused_mlp=True</span> through its W8A8 GEMM epilogues and producers (full-chain fusion requires `smooth_strategy="identity"`; other smooth strategies fall back to epilogue-only fusion, see [SVDQ with Fused MLP](#svdq-with-fused-mlp)); other SVDQ precisions still reject it.
+The converter CLI also accepts FP8 DQ types, for example <span style="color:#c77dff;">python3 -m cache_dit.convert --quantize-config svdq_fp8_r128_dq ...</span>. Checkpoint loading supports ordinary single-GPU modules and tensor-parallel targets: SVDQ-FP8 TP checkpoints gather logical per-rank tensors with W8A8-specific shard rules (colwise: `qweight`/`wscales`/`bias`/`proj_up` concatenated on the output axis, `proj_down`/`smooth_factor` stacked per rank; rowwise: `qweight`/`proj_down`/`smooth_factor` split on the input axis, `wscales`/`proj_up` stacked per rank, `bias` replicated), and `load_svdq` shards either a TP-gathered checkpoint (requires a matching TP target) or a single-GPU checkpoint into local `SVDQW8A8Linear`/`SVDQW8A8ShardLinear` modules; layerwise-offload checkpoint paths are still rejected. Per-rank baked TP checkpoints (written by the converter with `--parallel-config 'tp=N'`) are loaded with `load_quantized_component(..., assign_local=True, tp_rank=rank)` (or `load_svdq(..., assign_local=True, tp_plan=..., tp_rank=rank)`), restore each rank's local slices without re-quantization, and are then wrapped by `apply_tensor_parallel_plan`. Online SVDQ-FP8 quantization supports the default PyTorch DTensor TP path (`SVDQW8A8ShardLinear`, row-wise all-reduce) and the explicit native zero-DTensor TP path (including TP2 2D SP and SM120 TP overlap). SVDQ-FP8 supports <span style="color:#c77dff;">fused_mlp=True</span> through its W8A8 GEMM epilogues and producers (full-chain fusion requires `smooth_strategy="identity"`; other smooth strategies fall back to epilogue-only fusion, see [SVDQ with Fused MLP](#svdq-with-fused-mlp)); other SVDQ precisions still reject it.
 
 ## SVDQuant-W4A8
 
@@ -1274,7 +1375,7 @@ Here are some preliminary results on the impact of identity, weight-only, and we
 |-| PSNR: 28.71 | PSNR: 29.62 | PSNR: 29.35 |
 |![](../assets/flux2_klein_4b.1024x1024.C0.png)|![](../assets/flux2_klein_4b.1024x1024.C0_svdq_int4_r128_dq.png)|![](../assets/flux2_klein_4b.1024x1024.C0_svdq_int4_r128_dq_weight.png)|![](../assets/flux2_klein_4b.1024x1024.C0_svdq_int4_r128_dq_weight_inv.png)|
 
-<span style="color:green;">few_shot</span>: delay SVDQ DQ materialization until the runtime has observed a small number of real inference forwards. Cache-DiT will keep the transformer in float mode during the first <span style="color:#c77dff;">few_shot_steps</span> root-module forwards, stream per-layer activation spans by layer name, and after the last observed forward finishes it will relax those activation spans according to a configurable few-shot policy, recompute activation-derived smooth scales, quantize the eligible linear layers in place, and use the quantized transformer from the next forward onward. `few_shot` is rejected with `ValueError` on the default legacy PyTorch DTensor TP path (`tp=N > 1` without `tp_overlap` or `tp_sequence_parallel`) for **all** SVDQ precisions (W4A4, NVFP4, W8A8, etc.), both in `ParallelismConfig`/`QuantizeConfig` validation and at the low-level SVDQ entry points when `Linear.weight` is a `DTensor` on a mesh of size > 1 (before the few-shot controller is armed). The explicit native zero-DTensor TP path (`tp_overlap=True` or `tp_sequence_parallel=True`, where `TensorParallelLinear` holds plain local weights) still supports W8A8 `few_shot`. Under TP overlap, `tp_overlap_spec` checks depend only on layer geometry/type (never rank-local `is_cuda`), entries are sorted by name before group negotiation, and negotiation rejects rank-local CPU-resident weights group-wide via the existing negotiation rendezvous instead of hanging.
+<span style="color:green;">few_shot</span>: delay SVDQ DQ materialization until the runtime has observed a small number of real inference forwards. Cache-DiT will keep the transformer in float mode during the first <span style="color:#c77dff;">few_shot_steps</span> root-module forwards, stream per-layer activation spans by layer name, and after the last observed forward finishes it will relax those activation spans according to a configurable few-shot policy, recompute activation-derived smooth scales, quantize the eligible linear layers in place, and use the quantized transformer from the next forward onward. Checkpoint persistence requires materialization: `.safetensors` is written through `serialize_to` once the controller finalizes (saving an armed but unmaterialized model raises `RuntimeError` in `save_quantized_component`/`save_quantized_pipeline`), and the offline `cache-dit-convert` CLI still rejects `few_shot` because it has no calibration forwards—use runtime `serialize_to` plus the configured forwards instead. `few_shot` is rejected with `ValueError` on the default legacy PyTorch DTensor TP path (`tp=N > 1` without `tp_overlap` or `tp_sequence_parallel`) for **all** SVDQ precisions (W4A4, NVFP4, W8A8, etc.), both in `ParallelismConfig`/`QuantizeConfig` validation and at the low-level SVDQ entry points when `Linear.weight` is a `DTensor` on a mesh of size > 1 (before the few-shot controller is armed). The explicit native zero-DTensor TP path (`tp_overlap=True` or `tp_sequence_parallel=True`, where `TensorParallelLinear` holds plain local weights) still supports W8A8 `few_shot`. Under TP overlap, `tp_overlap_spec` checks depend only on layer geometry/type (never rank-local `is_cuda`), entries are sorted by name before group negotiation, and negotiation rejects rank-local CPU-resident weights group-wide via the existing negotiation rendezvous instead of hanging.
 
 This mode exposes four backend-local knobs:
 
@@ -1626,7 +1727,7 @@ Supported conversion paths:
 
 TorchAO INT8/INT4, MXFP4, and SVDQ `smooth_strategy=few_shot` are rejected by this checkpoint workflow. TorchAO and native FP8/NVFP4 checkpoints support TP and CP+TP: loading densifies the quantized linears, the regular TP plan shards the bf16 weights, and each rank then re-quantizes its local shard, so the shard-level scales can differ slightly from a single-GPU conversion.
 
-Passing `--parallel-config 'tp=N'` to the converter bakes that layout in instead: the transformer is sharded first, each rank quantizes its own local shard, and the checkpoint stores per-rank slices under `cache_dit_quant/transformer/tp{N}/rank{R}/` plus the layer plan in the component manifest. Loading such a checkpoint skips densification, re-quantization and planner replay, and only restores the slices, so startup no longer pays the per-layer quantization cost. Workers start automatically, so no manual `torchrun` is required. This baked path currently supports TorchAO NVFP4 checkpoints; other types keep the runtime TP path below. The checkpoint is bound to its TP degree: serving with another `tp` fails with an explicit error, while context parallelism stays a runtime choice (`--parallel-config 'ulysses=2,tp=2'`).
+Passing `--parallel-config 'tp=N'` to the converter bakes that layout in instead: the transformer is sharded first, each rank quantizes its own local shard, and the checkpoint stores per-rank slices under `cache_dit_quant/transformer/tp{N}/rank{R}/` plus the layer plan in the component manifest. Loading such a checkpoint skips densification, re-quantization and planner replay, and only restores the slices, so startup no longer pays the per-layer quantization cost. Workers start automatically, so no manual `torchrun` is required. This baked path supports TorchAO NVFP4 checkpoints, native cache-dit FP8 (`float8_per_row`/`float8_per_tensor`/`float8_per_block`/`float8_weight_only`) and native NVFP4 (`nvfp4`/`nvfp4_weight_only`) checkpoints, and SVDQ-FP8 DQ checkpoints (`svdq_fp8_r*_dq`); other types keep the runtime TP path below. The checkpoint is bound to its TP degree: serving with another `tp` fails with an explicit error, while context parallelism stays a runtime choice (`--parallel-config 'ulysses=2,tp=2'`).
 
 ### CLI reference
 
@@ -1748,6 +1849,8 @@ The manifest's `source_model` is model-selection and provenance metadata only. I
 Do not pass `--quantize-config` again: quantized checkpoints reject a second quantization pass. For SVDQ checkpoints, only the runtime-only `runtime_kernel` and `lora_layout` overrides are accepted through `--svdq-config`; quantization algorithms, devices, smoothing, and fused-MLP settings are fixed by the checkpoint.
 
 `cache_dit.load` also accepts an individual `cache_dit_quant/<component>/` directory containing `component_manifest.json`. The legacy SVDQ checkpoint file/directory forms remain supported. LoRA must be fused before conversion, and `device_map=balanced` is not supported for pre-quantized pipeline components.
+
+The component-level helpers are exported from the package root: `cache_dit.save_quantized_component` / `load_quantized_component` and `cache_dit.save_quantized_pipeline` / `load_quantized_pipeline_components` (also in `cache_dit.quantization`), matching the pipeline converters below for per-component save/load workflows.
 
 ## SVDQ Runtime Kernel
 

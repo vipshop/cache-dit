@@ -10,6 +10,7 @@ from ...kernels import fp4_gemm
 from ...kernels import fp4_gemm_weight_only
 from ...kernels import fp4_quantize
 from ..native_guard import NativeQuantizedLinearMixin
+from .packing import pack_nvfp4_weight
 
 if TYPE_CHECKING:
   from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
@@ -98,6 +99,8 @@ class NVFP4Linear(NativeQuantizedLinearMixin, nn.Module):
   original mathematical result while aligned shapes avoid all padding copies.
   """
 
+  _cache_dit_immutable_state = frozenset({"qweight", "wscales", "wglobal_scales"})
+
   def __init__(self,
                in_features: int,
                out_features: int,
@@ -165,11 +168,13 @@ class NVFP4Linear(NativeQuantizedLinearMixin, nn.Module):
     linear: nn.Linear,
     *,
     quantize_device: torch.device | str | None = None,
+    weight_scale_search: str = "rtn",
   ) -> "NVFP4Linear":
     """Quantize a BF16 linear weight once.
 
     :param linear: Source linear layer.
     :param quantize_device: Device used for one-time weight quantization.
+    :param weight_scale_search: Offline weight block-scale search (``"rtn"`` or ``"4o6"``).
     :returns: Native NVFP4 linear on the source weight device.
     """
 
@@ -191,7 +196,7 @@ class NVFP4Linear(NativeQuantizedLinearMixin, nn.Module):
       (0, module.quantized_in_features - in_features, 0,
        module.quantized_out_features - out_features),
     )
-    qweight, wscales, wglobal_scales = fp4_quantize(quant_weight)
+    qweight, wscales, wglobal_scales = pack_nvfp4_weight(quant_weight, weight_scale_search)
     module.qweight.copy_(qweight.to(weight.device))
     module.wscales.copy_(wscales.to(weight.device))
     module.wglobal_scales.copy_(wglobal_scales.to(weight.device))
@@ -370,15 +375,19 @@ class NVFP4WeightOnlyLinear(NVFP4Linear):
     linear: nn.Linear,
     *,
     quantize_device: torch.device | str | None = None,
+    weight_scale_search: str = "rtn",
   ) -> "NVFP4WeightOnlyLinear":
     """Quantize a BF16 linear weight once with the NVFP4 recipe.
 
     :param linear: Source linear layer.
     :param quantize_device: Device used for one-time weight quantization.
+    :param weight_scale_search: Offline weight block-scale search (``"rtn"`` or ``"4o6"``).
     :returns: Native NVFP4 weight-only linear on the source weight device.
     """
 
-    return super().from_linear(linear, quantize_device=quantize_device)
+    return super().from_linear(linear,
+                               quantize_device=quantize_device,
+                               weight_scale_search=weight_scale_search)
 
   def _forward_weight_only(self, x: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
     if x.dtype != torch.bfloat16:
@@ -401,12 +410,21 @@ class NVFP4WeightOnlyLinear(NVFP4Linear):
     return out.reshape(*x.shape[:-1], self.out_features)
 
   def tp_overlap_spec(self, collective: str) -> "TpOverlapLayerSpec | None":
-    """Return ``None``: NVFP4 weight-only tp_overlap is not supported yet.
+    """Return the SM120 gc_tp spec for weight-only NVFP4 AllReduce, or ``None``.
 
     :param collective: Collective name requested by ``tp_overlap``.
-    :returns: Always ``None``.
+    :returns: ``TpOverlapLayerSpec`` for ``all_reduce``, else ``None``.
     """
-    return None
+    if collective != "all_reduce":
+      return None
+    from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
+
+    return TpOverlapLayerSpec(
+      n_pad=self.quantized_out_features,
+      k_pad=self.quantized_in_features,
+      mode="nvfp4_weight_only",
+      collective=collective,
+    )
 
   def forward_overlap_rowwise(
     self,
@@ -415,15 +433,34 @@ class NVFP4WeightOnlyLinear(NVFP4Linear):
     *,
     geom: "SequenceShardGeometry | None" = None,
   ) -> torch.Tensor:
-    """Reject manual overlap binding on NVFP4 weight-only layers.
+    """Evaluate rowwise NVFP4 weight-only GEMM + AllReduce overlap without bias.
 
-    :param local_x: Unused local activation.
-    :param plan: Unused gc_tp plan id.
-    :param geom: Unused sequence shard geometry.
-    :returns: Never returns; always raises ``NotImplementedError``.
+    :param local_x: Local BF16 input activation ``[..., in_features]``.
+    :param plan: Active gc_tp plan id.
+    :param geom: Must be ``None``; weight-only overlap only supports AllReduce.
+    :returns: Replicated BF16 output ``[..., out_features]``.
     """
-    raise NotImplementedError(
-      "NVFP4 weight-only linear does not support tp_overlap rowwise forward.")
+    if geom is not None:
+      raise ValueError("NVFP4 weight-only rowwise gc_tp overlap only supports AllReduce "
+                       "(geom=None).")
+    if local_x.dtype != torch.bfloat16:
+      raise ValueError(f"NVFP4WeightOnlyLinear expects bfloat16 activations, got {local_x.dtype}.")
+    if (self.qweight.dtype != torch.float4_e2m1fn_x2 or self.wscales.dtype != torch.float8_e4m3fn
+        or self.wglobal_scales.dtype != torch.float32):
+      raise RuntimeError("NVFP4WeightOnlyLinear buffers were cast after quantization; do not call "
+                         "`.to(dtype)` on a quantized module.")
+    rows = local_x.numel() // local_x.shape[-1]
+    if rows == 0:
+      return local_x.new_empty((*local_x.shape[:-1], self.out_features), dtype=torch.bfloat16)
+    flat = local_x.reshape(-1, self.in_features)
+    if self.quantized_in_features != self.in_features:
+      flat = F.pad(flat, (0, self.quantized_in_features - self.in_features))
+    from ...kernels import gc_tp as gc_tp_ops
+
+    padded = gc_tp_ops.gc_tp_nvfp4_weight_only_gemm_allreduce(flat.contiguous(), self.qweight,
+                                                              self.wscales, self.wglobal_scales,
+                                                              plan)
+    return padded[:, :self.out_features].reshape(*local_x.shape[:-1], self.out_features)
 
   def forward(self, x: torch.Tensor, activation: str | None = None) -> torch.Tensor:
     """Run the native SM120 NVFP4 weight-only GEMM with BF16 activations.

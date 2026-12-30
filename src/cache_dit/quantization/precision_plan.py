@@ -1,0 +1,443 @@
+"""Cross-backend native precision-plan routing for cache-dit quantization.
+
+The native FP8 and NVFP4 backends each accept only their own quant_type family.
+When a ``precision_plan`` mixes both families (or ``auto_precision`` resolves a
+mixed plan), this module partitions the eligible linear layers by exact full name
+and invokes each backend with an ``only_layers`` allowlist so every layer is
+quantized exactly once with its target family.
+"""
+
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+from torch import nn
+
+from ..logger import init_logger
+from .config import (
+  QuantizeConfig,
+  _CACHE_DIT_FP8_TYPES,
+  _CACHE_DIT_FP8_WEIGHT_ONLY_TYPES,
+  _CACHE_DIT_NATIVE_TYPES,
+  _CACHE_DIT_NVFP4_TYPES,
+)
+
+logger = init_logger(__name__)
+
+_FP8_FAMILY_TYPES = _CACHE_DIT_FP8_TYPES | _CACHE_DIT_FP8_WEIGHT_ONLY_TYPES
+_NVFP4_FAMILY_TYPES = _CACHE_DIT_NVFP4_TYPES
+
+
+@dataclass(frozen=True)
+class LayerMeta:
+  """Lightweight metadata for one eligible linear layer."""
+
+  full_name: str
+  candidate_names: tuple[str, ...]
+  num_params: int
+  leaf_name: str
+  parent_path: str
+  low_reason: str | None = None
+  high_reason: str | None = None
+
+
+def native_family(quant_type: str) -> str | None:
+  """Return the native backend family for a quant_type, or None for unsupported types."""
+
+  if quant_type in _FP8_FAMILY_TYPES:
+    return "fp8"
+  if quant_type in _NVFP4_FAMILY_TYPES:
+    return "nvfp4"
+  return None
+
+
+def needs_unified_router(config: QuantizeConfig) -> bool:
+  """Whether ``config`` needs the cross-family native precision-plan router."""
+
+  if config.backend.value != "CACHE_DIT":
+    return False
+  if config.is_svdq() or config.is_mxfp4() or config.is_fp6():
+    return False
+  if config.auto_precision is not None:
+    return True
+  plan = config.precision_plan
+  if not plan:
+    return False
+  families = {native_family(config.quant_type)}
+  for value in plan.values():
+    if not isinstance(value, str):
+      raise ValueError(f"precision_plan values must be strings, got {value!r}.")
+    families.add(native_family(value.strip().lower()))
+  return len(families - {None}) > 1 or (None in families and len(families) > 1)
+
+
+def _check_cuda_gate(types: set[str]) -> None:
+  families = {native_family(qtype) for qtype in types if native_family(qtype) is not None}
+  if not families:
+    return
+  if not torch.cuda.is_available():
+    raise RuntimeError("cache-dit native mixed precision requires CUDA.")
+  capability = torch.cuda.get_device_capability()
+  if "fp8" in families and capability != (12, 0):
+    raise RuntimeError(f"cache-dit native FP8 kernels require sm120, got sm{capability[0]}"
+                       f"{capability[1]}.")
+  if "nvfp4" in families and capability[0] != 12:
+    raise RuntimeError(f"cache-dit native NVFP4 kernels require sm120, got sm{capability[0]}"
+                       f"{capability[1]}.")
+
+
+def layer_support_reason(child: nn.Module, inner: nn.Module, quant_type: str) -> str | None:
+  """Return why a layer cannot be quantized with ``quant_type``, or None when supported."""
+
+  family = native_family(quant_type)
+  if family is None:
+    raise ValueError(f"native mixed precision only supports {sorted(_CACHE_DIT_NATIVE_TYPES)}, "
+                     f"got {quant_type!r}.")
+  if family == "fp8":
+    from .fp8.quantize import _mode_supported_reason
+    from .shard import reject_tp_sp_per_tensor_fp8
+
+    weight_only = quant_type == "float8_weight_only"
+    mode = "per_row" if weight_only else quant_type.removeprefix("float8_")
+    reject_tp_sp_per_tensor_fp8(child, mode)
+    return _mode_supported_reason(inner, mode)
+  from .fp4.quantize import _supported_reason
+
+  return _supported_reason(inner)
+
+
+def iter_region_linears(module: nn.Module, config: QuantizeConfig):
+  """Yield the backend-compatible eligible linear tuples for ``module`` and ``config``."""
+
+  from .shard import iter_quantizable_linears
+
+  repeated_blocks = getattr(module, "_repeated_blocks", None) or config.repeated_blocks
+  if config.regional_quantize and not repeated_blocks:
+    logger.warning(
+      "%s declares no repeated blocks; cache-dit mixed precision will quantize the whole "
+      "module. Set repeated_blocks explicitly to keep regional scoping.",
+      module.__class__.__name__)
+    regions: list[tuple[str, nn.Module]] = [("", module)]
+  elif config.regional_quantize:
+    regions = [(name, submodule) for name, submodule in module.named_modules()
+               if submodule.__class__.__name__ in repeated_blocks]
+    if not regions:
+      raise ValueError(f"Regional cache-dit mixed precision found no blocks matching "
+                       f"{repeated_blocks}.")
+  else:
+    regions = [("", module)]
+  seen: set[int] = set()
+  for prefix, region in regions:
+    yield from iter_quantizable_linears(region, prefix, seen)
+
+
+def resolve_quant_type(candidate_names: tuple[str, ...], base_type: str,
+                       plan: dict[str, str]) -> tuple[str, list[str], list[tuple[str, str]]]:
+  """Resolve one layer's plan target with longest-pattern priority.
+
+  :returns: ``(quant_type, matched_patterns, conflicts)`` where ``conflicts`` lists
+    equal-length patterns that matched with different quant types.
+  """
+
+  matches = []
+  for pattern, qtype in plan.items():
+    if any(pattern in name for name in candidate_names):
+      matches.append((pattern, qtype.strip().lower()))
+  matched_patterns = [pattern for pattern, _ in matches]
+  if not matches:
+    return base_type, matched_patterns, []
+  max_len = max(len(pattern) for pattern, _ in matches)
+  top = [(pattern, qtype) for pattern, qtype in matches if len(pattern) == max_len]
+  top_types = {qtype for _, qtype in top}
+  if len(top_types) > 1:
+    return base_type, matched_patterns, top
+  return top[0][1], matched_patterns, []
+
+
+def _is_excluded(candidate_names: tuple[str, ...], excluded: list[str]) -> bool:
+  return any(pattern in name for pattern in excluded for name in candidate_names)
+
+
+def collect_explicit_meta(module: nn.Module, config: QuantizeConfig,
+                          groups: dict[str, list[str]],
+                          supports: dict[str, dict[str, bool]]) -> dict[str, LayerMeta]:
+  """Resolve plan targets and collect metadata without retaining layer modules."""
+
+  plan = dict(config.precision_plan or {})
+  for value in plan.values():
+    if value not in _CACHE_DIT_NATIVE_TYPES:
+      raise ValueError(f"precision_plan contains {value!r}, but unified native mixed precision "
+                       f"only supports {sorted(_CACHE_DIT_NATIVE_TYPES)}.")
+  target_types = {config.quant_type, *plan.values()}
+  _check_cuda_gate(target_types)
+  excluded = list(config.exclude_layers or [])
+  matched_patterns: set[str] = set()
+  metas: dict[str, LayerMeta] = {}
+  for local_name, full_name, child, inner, candidate_names in iter_region_linears(module, config):
+    qtype, matched, conflicts = resolve_quant_type(candidate_names, config.quant_type, plan)
+    matched_patterns.update(matched)
+    if conflicts:
+      raise ValueError(f"Conflicting precision_plan patterns for layer {full_name!r}: "
+                       f"{conflicts}; use different pattern lengths to set priority.")
+    if _is_excluded(candidate_names, excluded):
+      continue
+    if config.filter_fn is not None and not config.filter_fn(inner, full_name):
+      continue
+    weight = getattr(inner, "weight", None)
+    num_params = int(weight.numel()) if weight is not None else 0
+    parent_path, _, leaf_name = full_name.rpartition(".")
+    if qtype not in _CACHE_DIT_NATIVE_TYPES:
+      raise ValueError(f"precision_plan resolves {full_name!r} to unsupported quant_type "
+                       f"{qtype!r}; unified native mixed precision supports "
+                       f"{sorted(_CACHE_DIT_NATIVE_TYPES)}.")
+    reason = layer_support_reason(child, inner, qtype)
+    supports.setdefault(qtype, {})[full_name] = reason is None
+    groups.setdefault(qtype, []).append(full_name)
+    metas[full_name] = LayerMeta(full_name=full_name,
+                                 candidate_names=tuple(candidate_names),
+                                 num_params=num_params,
+                                 leaf_name=leaf_name,
+                                 parent_path=parent_path,
+                                 low_reason=reason)
+  for pattern in plan:
+    if pattern not in matched_patterns:
+      logger.warning("precision_plan pattern %r did not match any quantizable layer.", pattern)
+  return metas
+
+
+def validate_group_supports(quant_type: str, names: list[str],
+                            supports: dict[str, dict[str, bool]]) -> None:
+  supported = [name for name in names if supports.get(quant_type, {}).get(name, False)]
+  if supported:
+    return
+  skipped = "; ".join(
+    f"{name}: unsupported for {quant_type}" for name in names[:5])
+  raise ValueError(f"cache-dit mixed precision found no supported layer for quant_type "
+                   f"{quant_type!r}. First skip reasons: {skipped or 'no linear found'}.")
+
+
+def collect_auto_meta(module: nn.Module, config: QuantizeConfig, low_type: str,
+                      high_type: str) -> dict[str, LayerMeta]:
+  """Collect eligible layer metadata and low/high support flags for auto precision."""
+
+  _check_cuda_gate({low_type, high_type} - {"bf16"})
+  excluded = list(config.exclude_layers or [])
+  metas: dict[str, LayerMeta] = {}
+  for _local_name, full_name, child, inner, candidate_names in iter_region_linears(module, config):
+    if _is_excluded(candidate_names, excluded):
+      continue
+    if config.filter_fn is not None and not config.filter_fn(inner, full_name):
+      continue
+    weight = getattr(inner, "weight", None)
+    num_params = int(weight.numel()) if weight is not None else 0
+    parent_path, _, leaf_name = full_name.rpartition(".")
+    low_reason = layer_support_reason(child, inner, low_type)
+    high_reason = (None if high_type == "bf16" else layer_support_reason(child, inner, high_type))
+    metas[full_name] = LayerMeta(full_name=full_name,
+                                 candidate_names=tuple(candidate_names),
+                                 num_params=num_params,
+                                 leaf_name=leaf_name,
+                                 parent_path=parent_path,
+                                 low_reason=low_reason,
+                                 high_reason=high_reason)
+  return metas
+
+
+def derived_group_config(config: QuantizeConfig, quant_type: str) -> QuantizeConfig:
+  """Build a single-family config for one native backend pass."""
+
+  family = native_family(quant_type)
+  if family is None:
+    raise ValueError(f"Unsupported native quant_type {quant_type!r}.")
+  import dataclasses
+
+  return dataclasses.replace(
+    config,
+    quant_type=quant_type,
+    precision_plan=None,
+    observer=None,
+    auto_precision=None,
+    fp4_kwargs=config.fp4_kwargs if family == "nvfp4" else None,
+    fp8_fused_mlp=False,
+    fp4_fused_mlp=False,
+  )
+
+
+def run_group(module: nn.Module, config: QuantizeConfig, quant_type: str,
+              names: list[str]) -> tuple[list[str], dict[str, str]]:
+  """Run one native backend pass restricted to ``names`` and return its metadata."""
+
+  if not names:
+    return [], {}
+  derived = derived_group_config(config, quant_type)
+  if hasattr(module, "_is_quantized"):
+    delattr(module, "_is_quantized")
+  if native_family(quant_type) == "fp8":
+    from .fp8.quantize import quantize_fp8
+
+    quantize_fp8(module, derived, only_layers=set(names))
+    quantized = list(getattr(module, "_fp8_quantized_layers", ()))
+    skipped = dict(getattr(module, "_fp8_skipped_layers", {}))
+    for attr in ("_fp8_quantized_layers", "_fp8_skipped_layers"):
+      if hasattr(module, attr):
+        delattr(module, attr)
+    for attr in ("_fp8_fused_mlp_targets", "_fp8_fused_mlp_skipped"):
+      if hasattr(module, attr):
+        delattr(module, attr)
+    return quantized, skipped
+  from .fp4.quantize import quantize_fp4
+
+  quantize_fp4(module, derived, only_layers=set(names))
+  quantized = list(getattr(module, "_fp4_quantized_layers", ()))
+  skipped = dict(getattr(module, "_fp4_skipped_layers", {}))
+  for attr in ("_fp4_quantized_layers", "_fp4_skipped_layers"):
+    if hasattr(module, attr):
+      delattr(module, attr)
+  for attr in ("_fp4_fused_mlp_targets", "_fp4_fused_mlp_skipped"):
+    if hasattr(module, attr):
+      delattr(module, attr)
+  return quantized, skipped
+
+
+def set_mixed_metadata(module: nn.Module, config: QuantizeConfig, fp8_layers: list[str],
+                       fp8_skipped: dict[str, str], fp4_layers: list[str],
+                       fp4_skipped: dict[str, str]) -> None:
+  """Attach root quantization metadata for a mixed-family module."""
+
+  module._is_quantized = True
+  module._quantize_config = config
+  module._quantize_type = config.quant_type
+  module._exclude_layers = list(config.exclude_layers or [])
+  if fp8_layers:
+    module._fp8_quantized_layers = tuple(fp8_layers)
+    module._fp8_skipped_layers = dict(fp8_skipped)
+  else:
+    for attr in ("_fp8_quantized_layers", "_fp8_skipped_layers"):
+      if hasattr(module, attr):
+        delattr(module, attr)
+  if fp4_layers:
+    module._fp4_quantized_layers = tuple(fp4_layers)
+    module._fp4_skipped_layers = dict(fp4_skipped)
+  else:
+    for attr in ("_fp4_quantized_layers", "_fp4_skipped_layers"):
+      if hasattr(module, attr):
+        delattr(module, attr)
+
+
+def apply_fused_passes(module: nn.Module, config: QuantizeConfig) -> None:
+  """Apply configured native fused-MLP passes once after all layer replacements."""
+
+  if config.fp8_fused_mlp:
+    from .fp8.passes import apply_fused_mlp_passes
+
+    fused_targets = apply_fused_mlp_passes(module)
+    skipped_info = getattr(module, "_fp8_fused_mlp_skipped", {})
+    total = sum(fused_targets.values())
+    if total == 0:
+      details = ", ".join(f"{k}={v}" for k, v in skipped_info.items()) or "no candidate MLP layers"
+      raise ValueError(
+        "fp8_fused_mlp=True found no supported GELU or SwiGLU MLP structures. "
+        f"Skipped candidates: {details}. Check precision_plan/exclude_layers (weight-only or "
+        "unquantized sides cannot fuse with activation-quantized layers).")
+    module._fp8_fused_mlp_targets = fused_targets
+    mixed = skipped_info.get("mixed_quant_format", 0)
+    if mixed:
+      logger.warning(
+        "[FP8] fused_mlp skipped %d MLP candidate(s) with mixed_quant_format "
+        "(e.g., precision_plan weight-only downgrade); fused targets: %s.", mixed, fused_targets)
+    logger.info("[FP8] Applied fused MLP passes to %d target(s): %s.", total, fused_targets)
+  if config.fp4_fused_mlp:
+    from .fp4.passes import apply_fused_mlp_passes
+
+    fused_targets = apply_fused_mlp_passes(module)
+    skipped_info = getattr(module, "_fp4_fused_mlp_skipped", {})
+    total = sum(fused_targets.values())
+    if total == 0:
+      details = ", ".join(f"{k}={v}" for k, v in skipped_info.items()) or "no candidate MLP layers"
+      raise ValueError(
+        "fp4_fused_mlp=True found no supported GELU or SwiGLU MLP structures. "
+        f"Skipped candidates: {details}. Check precision_plan/exclude_layers (weight-only or "
+        "unquantized sides cannot fuse with activation-quantized layers).")
+    module._fp4_fused_mlp_targets = fused_targets
+    mixed = skipped_info.get("mixed_quant_format", 0)
+    if mixed:
+      logger.warning(
+        "[FP4] fused_mlp skipped %d MLP candidate(s) with mixed_quant_format "
+        "(e.g., precision_plan weight-only downgrade); fused targets: %s.", mixed, fused_targets)
+    logger.info("[FP4] Applied fused MLP passes to %d target(s): %s.", total, fused_targets)
+
+
+def execute_groups(module: nn.Module, config: QuantizeConfig, effective_config: QuantizeConfig,
+                   groups: dict[str, list[str]], auto_result: dict[str, Any] | None = None) -> nn.Module:
+  """Execute one or more native family passes and finalize mixed metadata."""
+
+  fp8_layers: list[str] = []
+  fp8_skipped: dict[str, str] = {}
+  fp4_layers: list[str] = []
+  fp4_skipped: dict[str, str] = {}
+  for quant_type, names in groups.items():
+    if not names:
+      continue
+    quantized, skipped = run_group(module, config, quant_type, names)
+    if native_family(quant_type) == "fp8":
+      fp8_layers.extend(quantized)
+      fp8_skipped.update(skipped)
+    else:
+      fp4_layers.extend(quantized)
+      fp4_skipped.update(skipped)
+  set_mixed_metadata(module, effective_config, fp8_layers, fp8_skipped, fp4_layers, fp4_skipped)
+  if auto_result is not None:
+    module._auto_precision_result = auto_result
+  apply_fused_passes(module, config)
+  return module
+
+
+def quantize_mixed_native(module: nn.Module, config: QuantizeConfig) -> nn.Module:
+  """Route a mixed native precision plan or auto precision config."""
+
+  if not isinstance(module, nn.Module):
+    raise TypeError(f"cache-dit mixed precision expects nn.Module, got {type(module)}.")
+  from ..utils import check_quantized
+
+  if check_quantized(module):
+    logger.warning("Module %s is already quantized, skipping cache-dit mixed precision.",
+                   module.__class__.__name__)
+    return module
+  if config.auto_precision is not None:
+    from .auto_precision import run_auto_precision
+
+    return run_auto_precision(module, config)
+  if getattr(config, "observer", None) is not None:
+    raise ValueError("QuantizeObserver is not supported with cross-family native precision plans; "
+                     "use a single-family plan for per-layer observers.")
+  groups: dict[str, list[str]] = {}
+  supports: dict[str, dict[str, bool]] = {}
+  collect_explicit_meta(module, config, groups, supports)
+  if not groups:
+    raise ValueError("cache-dit precision_plan did not select any quantizable layer. Check "
+                     "repeated_blocks/exclude_layers/precision_plan.")
+  for quant_type, names in groups.items():
+    validate_group_supports(quant_type, names, supports)
+  logger.info("[mixed] Quantizing %d layer(s) across %d native type group(s): %s.",
+              sum(len(names) for names in groups.values()), len(groups),
+              {qtype: len(names) for qtype, names in groups.items()})
+  return execute_groups(module, config, config, groups)
+
+
+__all__ = [
+  "LayerMeta",
+  "apply_fused_passes",
+  "collect_auto_meta",
+  "collect_explicit_meta",
+  "derived_group_config",
+  "execute_groups",
+  "iter_region_linears",
+  "layer_support_reason",
+  "native_family",
+  "needs_unified_router",
+  "quantize_mixed_native",
+  "resolve_quant_type",
+  "run_group",
+  "set_mixed_metadata",
+  "validate_group_supports",
+]

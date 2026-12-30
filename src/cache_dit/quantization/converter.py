@@ -31,6 +31,7 @@ from ..cli.params import pairs_parser
 from ..cli.quantize import (
   _resolve_cli_quantization,
   _text_encoder_exclude_layers,
+  _text_encoder_fp4_kwargs,
   build_quantize_config,
 )
 from ..config_specs import parse_quantize_params, resolve_parallel_params
@@ -173,9 +174,16 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     from .serialization import _serialization_kind
 
     config = build_quantize_config(args)
-    if _serialization_kind(config) != "torchao" or not config.quant_type.startswith("nvfp4"):
-      parser.error("--parallel-config currently supports TorchAO NVFP4 checkpoints only; convert "
-                   "without it and use TP at serve time for other quantization types.")
+    kind = _serialization_kind(config)
+    allowed = kind in ("native_fp8", "native_fp4") or (
+      kind == "torchao"
+      and config.quant_type.startswith("nvfp4")) or (kind == "svdq"
+                                                     and config.quant_type.startswith("svdq_fp8_")
+                                                     and config.quant_type.endswith("_dq"))
+    if not allowed:
+      parser.error("--parallel-config currently supports TorchAO NVFP4, native FP8/NVFP4, and "
+                   "SVDQ-FP8 DQ checkpoints; convert without it and use TP at serve time for "
+                   "other quantization types.")
   if args.quantize_type is not None and args.quantize_type.startswith("svdq"):
     if not args.quantize_type.endswith("_dq"):
       parser.error("Offline conversion supports SVDQ dynamic quantization (_dq) only; "
@@ -185,8 +193,10 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.torch_dtype != "bfloat16" and args.quantize_type.startswith(bf16_only):
       parser.error(f"{args.quantize_type} requires --torch-dtype bfloat16.")
     if args.svdq_kwargs.get("smooth_strategy") == "few_shot":
-      parser.error("SVDQ smooth_strategy=few_shot cannot be serialized as an offline checkpoint; "
-                   "use identity, weight or weight_inv.")
+      parser.error("SVDQ smooth_strategy=few_shot needs forward passes to materialize and cannot "
+                   "be serialized offline by cache-dit-convert; quantize at runtime with "
+                   "QuantizeConfig(serialize_to=..., svdq_kwargs={'smooth_strategy': 'few_shot'}) "
+                   "and run the configured few_shot_steps forwards before saving.")
   elif args.quantize_type is not None and args.quantize_type.startswith(("fp6_", "mxfp6_", "w6a6")):
     if args.torch_dtype != "bfloat16":
       parser.error(f"{args.quantize_type} requires --torch-dtype bfloat16.")
@@ -384,12 +394,15 @@ def _copy_source_tree(source: Path, destination: Path, source_model: str,
   logger.info("Copied %s.", source)
 
 
-def _component_checkpoint_dir(save_dir: Path, name: str) -> Path:
+def _component_checkpoint_dir(save_dir: Path,
+                              name: str,
+                              tp_size: int = 1,
+                              tp_rank: int = 0) -> Path:
   """Component directory for checkpoints a quantizer writes itself (SVDQ)."""
 
   from .serialization import component_checkpoint_dir
 
-  path = component_checkpoint_dir(save_dir, name)
+  path = component_checkpoint_dir(save_dir, name, tp_size, tp_rank)
   path.mkdir(parents=True, exist_ok=True)
   return path
 
@@ -407,6 +420,7 @@ def _validate_checkpoint_quantization(args: argparse.Namespace) -> None:
       svdq_kwargs=None,
       fp8_fused_mlp=False,
       fp4_fused_mlp=False,
+      fp4_kwargs=_text_encoder_fp4_kwargs(args, text_type),
       exclude_layers=_text_encoder_exclude_layers(),
     )
     _serialization_kind(config)
@@ -545,8 +559,11 @@ def entrypoint(argv: list[str] | None = None) -> None:
         transformer.to(device)
       overrides = {}
       if args.quantize_type.startswith("svdq"):
-        overrides["serialize_to"] = str(_component_checkpoint_dir(save_dir, name))
+        overrides["serialize_to"] = str(
+          _component_checkpoint_dir(save_dir, name, args.tp_size, rank))
       config = build_quantize_config(args, **overrides)
+      if args.tp_size > 1 and config.is_svdq():
+        config._tp_baked_local_shards = True
       logger.info("Quantizing transformer %s (%s) to %s (backend=%s) ...", name,
                   type(transformer).__name__, config.quant_type, config.backend.name)
       transformer = quantize(transformer, config)
@@ -570,6 +587,7 @@ def entrypoint(argv: list[str] | None = None) -> None:
       svdq_kwargs=None,
       fp8_fused_mlp=False,
       fp4_fused_mlp=False,
+      fp4_kwargs=_text_encoder_fp4_kwargs(args, text_type),
       exclude_layers=_text_encoder_exclude_layers(),
     )
     if modular:

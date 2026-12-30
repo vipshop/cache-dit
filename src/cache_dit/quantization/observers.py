@@ -183,6 +183,7 @@ class QuantizeObserver:
     self._sentinel = ""
     self._steps = 0
     self._dumped = False
+    self._closed = False
 
   # -- capture ---------------------------------------------------------------
 
@@ -453,13 +454,40 @@ class QuantizeObserver:
     """:returns: True when at least one layer produced a reference sample."""
     return any(row["sref"] > 0 for row in self._stats.values())
 
+  def error_stats(self) -> dict[str, dict[str, float]]:
+    """Return raw error accumulators for layers with observed activation samples.
+
+    :returns: Mapping from layer name to ``{"sse", "sref"}``.
+    """
+    stats = {}
+    for name, row in self._stats.items():
+      if row["n"] <= 0 or row["sref"] <= 0:
+        continue
+      stats[name] = {"sse": float(row["sse"]), "sref": float(row["sref"])}
+    return stats
+
+  def detach(self, *, clear_refs: bool = True) -> None:
+    """Remove observer hooks and stop future dumps; safe to call more than once.
+
+    :param clear_refs: Whether to release the captured bf16 reference weights.
+    """
+    for handle in self._hooks:
+      handle.remove()
+    self._hooks.clear()
+    self._closed = True
+    self.enabled = False
+    if clear_refs:
+      self._refs = {}
+    if self in _INSTANCES:
+      _INSTANCES.remove(self)
+
 
 _INSTANCES: List[QuantizeObserver] = []
 
 
 def _atexit_dump() -> None:
   for observer in _INSTANCES:
-    if not observer._dumped and observer.has_samples():  # pylint: disable=protected-access
+    if (not observer._closed and not observer._dumped and observer.has_samples()):  # pylint: disable=protected-access
       observer.dump()
 
 

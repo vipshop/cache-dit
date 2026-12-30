@@ -273,6 +273,7 @@ def build_quantize_config(args, **overrides) -> QuantizeConfig:
       "exclude_layers": _resolve_cli_quantize_exclude_layers(args),
       "precision_plan": fields.get("precision_plan"),
       "observer": fields.get("observer"),
+      "fp4_kwargs": fields.get("fp4_kwargs"),
       "svdq_kwargs": svdq_kwargs,
       "fp8_fused_mlp": bool(fields.get("fp8_fused_mlp")),
       "fp4_fused_mlp": bool(fields.get("fp4_fused_mlp")),
@@ -388,6 +389,19 @@ def _text_encoder_exclude_layers() -> List[str]:
   return [pattern for pattern in DEFAULT_EXCLUDE_LAYERS if pattern != "mod"]
 
 
+def _text_encoder_fp4_kwargs(args, text_encoder_type: str) -> Optional[Dict[str, Any]]:
+  """Return the transformer ``fp4_kwargs`` only for NVFP4 text-encoder quantization.
+
+  :param args: Parsed CLI namespace.
+  :param text_encoder_type: Resolved text-encoder quant type.
+  :returns: Inherited ``fp4_kwargs`` for NVFP4 encoders, else ``None``.
+  """
+
+  if text_encoder_type not in ("nvfp4", "nvfp4_weight_only"):
+    return None
+  return _quantize_fields(args).get("fp4_kwargs")
+
+
 def maybe_quantize_text_encoder(
   args,
   pipe_or_adapter: DiffusionPipeline | BlockAdapter,
@@ -398,6 +412,7 @@ def maybe_quantize_text_encoder(
   if text_encoder_type in ("bitsandbytes_4bit", "bnb_4bit"):
     logger.debug("bitsandbytes_4bit quantization is handled by PipelineQuantizationConfig.")
     return pipe_or_adapter
+  fp4_kwargs = _text_encoder_fp4_kwargs(args, text_encoder_type)
   return quantize_text_encoder(
     pipe_or_adapter,
     build_quantize_config(
@@ -406,6 +421,7 @@ def maybe_quantize_text_encoder(
       svdq_kwargs=None,
       fp8_fused_mlp=False,
       fp4_fused_mlp=False,
+      fp4_kwargs=fp4_kwargs,
       exclude_layers=_text_encoder_exclude_layers(),
     ),
   )
