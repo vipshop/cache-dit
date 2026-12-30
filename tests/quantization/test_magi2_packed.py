@@ -12,7 +12,9 @@ import dataclasses
 import hashlib
 import json
 import os
+import sys
 import tempfile
+import types
 from pathlib import Path
 
 import pytest
@@ -92,8 +94,9 @@ def _tamper(entry, path, value):
 def test_packed_entry_schema_and_tamper():
   """Every manifest field must match the pinned schema; tampering fails validation."""
 
-  entry = mp.build_magi2_packed_entry(layer_path="block.layers.2.mlp.moe_mlp", layer_index=2,
-                                       tp_rank=3)
+  entry = mp.build_magi2_packed_entry(layer_path="block.layers.2.mlp.moe_mlp",
+                                      layer_index=2,
+                                      tp_rank=3)
   geometry = mp.validate_magi2_packed_entry(entry)
   assert geometry["local_heads"] == 2
   assert geometry["head_start"] == 6 and geometry["head_stop"] == 8
@@ -214,8 +217,7 @@ def test_packed_payload_validation_rejects_bad_tensors():
     mp.validate_magi2_packed_tensors(entry, misaligned)
 
 
-def test_from_packed_registers_buffers_without_prepare_or_bf16_staging(monkeypatch,
-                                                                       tmp_path):
+def test_from_packed_registers_buffers_without_prepare_or_bf16_staging(monkeypatch, tmp_path):
   """from_packed loads non-persistent buffers, rebuilds packed weights, prepare count 0."""
 
   reset_magi2_groups()
@@ -234,6 +236,9 @@ def test_from_packed_registers_buffers_without_prepare_or_bf16_staging(monkeypat
     raise AssertionError("prepare_weights must not be called by from_packed")
 
   monkeypatch.setattr(mp, "_load_prepare_fn", _forbidden_prepare)
+  upstream_api = types.ModuleType("flashinfer.fused_moe.multi_head_latent_moe.api")
+  upstream_api.prepare_weights = _forbidden_prepare
+  monkeypatch.setitem(sys.modules, upstream_api.__name__, upstream_api)
   shell = _packed_shell()
   assert shell.state_dict() == {}
   assert list(shell.parameters()) == []
@@ -244,7 +249,7 @@ def test_from_packed_registers_buffers_without_prepare_or_bf16_staging(monkeypat
 
   spy = _AllocSpy()
   with spy:
-    loaded = mp.from_packed(shell, entry, payload, weights_cls=_stub_cls)
+    loaded = shell.load_from_packed(entry, payload, weights_cls=_stub_cls, allow_unverified=True)
   assert loaded is shell
   assert spy.bank_allocs == []
   assert prepare_calls == []
@@ -304,7 +309,7 @@ def test_from_packed_geometry_adoption_and_error_paths(monkeypatch):
 
   world1 = _packed_shell(tp_group=Magi2ParallelGroup(None, 1, 0, replicated_sequence=True))
   assert world1.local_heads == 16 and world1.tp_size == 1
-  mp.from_packed(world1, entry, payload, weights_cls=_stub_cls)
+  mp.from_packed(world1, entry, payload, weights_cls=_stub_cls, allow_unverified=True)
   assert world1.local_heads == 2
   assert world1.head_start == 6 and world1.head_stop == 8
   assert world1.tp_size == 8 and world1.tp_rank == 3
@@ -313,42 +318,49 @@ def test_from_packed_geometry_adoption_and_error_paths(monkeypatch):
 
   # An already TP-sharded shell with matching geometry loads directly.
   pre_sharded = _packed_shell(tp_group=Magi2ParallelGroup(None, 8, 3, replicated_sequence=True))
-  mp.from_packed(pre_sharded, entry, payload, weights_cls=_stub_cls)
+  mp.from_packed(pre_sharded, entry, payload, weights_cls=_stub_cls, allow_unverified=True)
   assert pre_sharded.head_start == 6 and pre_sharded.tp_rank == 3
   assert pre_sharded._is_tp_sharded is True
 
   # Geometry mismatch on an already TP-sharded shell is rejected.
   other = _packed_shell(tp_group=Magi2ParallelGroup(None, 8, 0, replicated_sequence=True))
   with pytest.raises(ValueError, match="geometry"):
-    mp.from_packed(other, entry, payload, weights_cls=_stub_cls)
+    mp.from_packed(other, entry, payload, weights_cls=_stub_cls, allow_unverified=True)
 
   # Shell mutations that indicate generic quantization or wrong mode are rejected.
-  reference = Magi2FormalMultiHeadMoE(Magi2FormalMoEConfig(), 8192,
-                                      tp_group=Magi2ParallelGroup(None, 8, 0, True), packed=False)
+  reference = Magi2FormalMultiHeadMoE(Magi2FormalMoEConfig(),
+                                      8192,
+                                      tp_group=Magi2ParallelGroup(None, 8, 0, True),
+                                      packed=False)
   with pytest.raises(ValueError, match="packed=True"):
-    mp.from_packed(reference, entry, payload, weights_cls=_stub_cls)
+    mp.from_packed(reference, entry, payload, weights_cls=_stub_cls, allow_unverified=True)
   with pytest.raises(ValueError, match="Magi2FormalMultiHeadMoE"):
-    mp.from_packed(torch.nn.Linear(2, 2), entry, payload, weights_cls=_stub_cls)
+    mp.from_packed(torch.nn.Linear(2, 2),
+                   entry,
+                   payload,
+                   weights_cls=_stub_cls,
+                   allow_unverified=True)
   tainted = _packed_shell(tp_group=Magi2ParallelGroup(None, 8, 0, replicated_sequence=True))
   tainted._quantize_config = object()
   with pytest.raises(ValueError, match="quantization state"):
-    mp.from_packed(tainted, entry, payload, weights_cls=_stub_cls)
+    mp.from_packed(tainted, entry, payload, weights_cls=_stub_cls, allow_unverified=True)
 
   bad_recipe = _packed_shell(tp_group=Magi2ParallelGroup(None, 8, 3, replicated_sequence=True))
   bad_recipe.route_scale = 5.0
   with pytest.raises(ValueError, match="recipe"):
-    mp.from_packed(bad_recipe, entry, payload, weights_cls=_stub_cls)
+    mp.from_packed(bad_recipe, entry, payload, weights_cls=_stub_cls, allow_unverified=True)
 
   # Missing/meta payload tensors fail load-time validation.
   missing = dict(payload)
   missing.pop("bias")
   with pytest.raises(ValueError, match="missing"):
-    mp.from_packed(_packed_shell(), entry, missing, weights_cls=_stub_cls)
+    mp.from_packed(_packed_shell(), entry, missing, weights_cls=_stub_cls, allow_unverified=True)
   meta = dict(payload)
   meta["expert_0"] = torch.empty(mp.magi2_packed_expert_layout()[0][1],
-                                 dtype=torch.uint8, device="meta")
+                                 dtype=torch.uint8,
+                                 device="meta")
   with pytest.raises(ValueError, match="meta"):
-    mp.from_packed(_packed_shell(), entry, meta, weights_cls=_stub_cls)
+    mp.from_packed(_packed_shell(), entry, meta, weights_cls=_stub_cls, allow_unverified=True)
 
 
 def test_component_block_has_no_tp_plan_and_validates_layers():
@@ -361,28 +373,101 @@ def test_component_block_has_no_tp_plan_and_validates_layers():
       layer_path=f"block.layers.{layer}.mlp.moe_mlp", layer_index=layer, tp_rank=rank)
   block = mp.build_magi2_packed_component_block(entries)
   assert "tp_plan" not in json.dumps(block)
-  mp.validate_magi2_packed_component_block(block)
+  mp.validate_magi2_packed_component_block(block, allow_unverified=True)
 
   tampered = copy.deepcopy(block)
   tampered["tp_plan"] = {"tp_size": 8}
   with pytest.raises(ValueError, match="tp_plan"):
-    mp.validate_magi2_packed_component_block(tampered)
+    mp.validate_magi2_packed_component_block(tampered, allow_unverified=True)
   tampered = copy.deepcopy(block)
   tampered["recipe"]["route_scale"] = 5.0
   with pytest.raises(ValueError):
-    mp.validate_magi2_packed_component_block(tampered)
+    mp.validate_magi2_packed_component_block(tampered, allow_unverified=True)
   tampered = copy.deepcopy(block)
   tampered["layers"]["block.layers.2.mlp.moe_mlp"]["route_scale"] = 5.0
   with pytest.raises(ValueError):
-    mp.validate_magi2_packed_component_block(tampered)
+    mp.validate_magi2_packed_component_block(tampered, allow_unverified=True)
   tampered = copy.deepcopy(block)
   tampered["layers"]["block.layers.2.mlp.moe_mlp"]["flashinfer"]["directory_digest"] = "0" * 64
   with pytest.raises(ValueError):
-    mp.validate_magi2_packed_component_block(tampered)
+    mp.validate_magi2_packed_component_block(tampered, allow_unverified=True)
   tampered = copy.deepcopy(block)
   tampered["layers"]["block.layers.2.mlp.moe_mlp"]["layer_path"] = "wrong"
   with pytest.raises(ValueError, match="layer_path"):
-    mp.validate_magi2_packed_component_block(tampered)
+    mp.validate_magi2_packed_component_block(tampered, allow_unverified=True)
+
+
+def test_component_default_reads_installed_and_weights_injection_cannot_bypass(monkeypatch):
+  """Production defaults inspect installed provenance, class identity and one CUDA device."""
+
+  path = "block.layers.2.mlp.moe_mlp"
+  entry = mp.build_magi2_packed_entry(layer_path=path, layer_index=2, tp_rank=0)
+  block = mp.build_magi2_packed_component_block({path: entry})
+  observed = copy.deepcopy(entry["flashinfer"])
+  calls = []
+
+  def _installed():
+    calls.append(1)
+    return copy.deepcopy(observed)
+
+  monkeypatch.setattr(mp, "installed_flashinfer_provenance", _installed)
+  mp.validate_magi2_packed_component_block(block)
+  assert calls == [1]
+
+  payload = _empty_payload()
+  with pytest.raises(ValueError, match="class identity"):
+    mp.build_packed_weights(entry, payload, weights_cls=lambda **kwargs: _StubWeights(**kwargs))
+  assert len(calls) == 2
+
+  real_import = mp.importlib.import_module
+
+  def _wrong_default_class(name):
+    if name == "flashinfer.fused_moe.multi_head_latent_moe.api":
+      return types.SimpleNamespace(MultiHeadLatentMoEWeights=lambda **kwargs: None)
+    return real_import(name)
+
+  monkeypatch.setattr(mp.importlib, "import_module", _wrong_default_class)
+  with pytest.raises(ValueError, match="class identity"):
+    mp.build_packed_weights(entry, payload)
+  assert len(calls) == 3
+  monkeypatch.setattr(mp.importlib, "import_module", real_import)
+
+  class _PinnedStubWeights(_StubWeights):
+    pass
+
+  _PinnedStubWeights.__module__ = "flashinfer.fused_moe.multi_head_latent_moe.api"
+  _PinnedStubWeights.__qualname__ = "MultiHeadLatentMoEWeights"
+  with pytest.raises(ValueError, match="CUDA"):
+    mp.build_packed_weights(entry, payload, weights_cls=_PinnedStubWeights)
+  assert len(calls) == 4
+
+  with pytest.raises(ValueError, match="CUDA"):
+    mp.from_packed(_packed_shell(), entry, payload, weights_cls=_PinnedStubWeights)
+  assert len(calls) == 5
+
+
+def test_installed_provenance_cache_returns_isolated_copies(monkeypatch):
+  """Callers cannot mutate the cached directory file map shared with later validations."""
+
+  fake = types.ModuleType("flashinfer")
+  fake.__file__ = "/tmp/flashinfer/__init__.py"
+  fake.__version__ = mp.MAGI2_FLASHINFER_VERSION
+  monkeypatch.setitem(sys.modules, "flashinfer", fake)
+  monkeypatch.setattr(mp, "_locate_installed_multi_head_latent_moe_dir",
+                      lambda: Path("/tmp/flashinfer/fused_moe/multi_head_latent_moe"))
+  monkeypatch.setattr(mp, "_compute_directory_provenance", lambda _:
+                      (mp.MAGI2_FLASHINFER_DIR_DIGEST, dict(mp.MAGI2_FLASHINFER_FILES)))
+  mp.installed_flashinfer_provenance.cache_clear()
+  try:
+    first = mp.installed_flashinfer_provenance()
+    first["directory_files"]["api.py"] = "poisoned"
+    first["flashinfer_version"] = "poisoned"
+    second = mp.installed_flashinfer_provenance()
+    assert second["directory_files"] == mp.MAGI2_FLASHINFER_FILES
+    assert second["flashinfer_version"] == mp.MAGI2_FLASHINFER_VERSION
+    assert first is not second and first["directory_files"] is not second["directory_files"]
+  finally:
+    mp.installed_flashinfer_provenance.cache_clear()
 
 
 def test_flashinfer_provenance_directory_and_constants_tamper(monkeypatch):
@@ -424,8 +509,7 @@ def test_flashinfer_provenance_directory_and_constants_tamper(monkeypatch):
     "directory_files": dict(mp.MAGI2_FLASHINFER_FILES),
   }
   mp.validate_flashinfer_provenance(valid)
-  for key, value in (("flashinfer_version", "0.7.3"),
-                     ("source_commit", "0" * 40),
+  for key, value in (("flashinfer_version", "0.7.3"), ("source_commit", "0" * 40),
                      ("directory_digest", "0" * 64)):
     tampered = dict(valid)
     tampered[key] = value
@@ -500,7 +584,7 @@ def test_real_nvfp4_artifact_from_packed_without_prepare(monkeypatch):
   shell = _packed_shell()
   spy = _AllocSpy()
   with spy:
-    mp.from_packed(shell, manifest, payload, weights_cls=_stub_cls)
+    mp.from_packed(shell, manifest, payload, weights_cls=_stub_cls, allow_unverified=True)
   assert prepare_calls == []
   assert spy.bank_allocs == []
   assert len(calls) == 1
@@ -508,8 +592,9 @@ def test_real_nvfp4_artifact_from_packed_without_prepare(monkeypatch):
   mp.assert_packed_ready(shell)
   assert shell.state_dict() == {}
   assert list(shell.parameters()) == []
-  assert all(getattr(shell, key).data_ptr() % 16 == 0
-             for key in ("expert_0", "expert_1", "expert_2", "expert_3", "expert_4"))
+  assert all(
+    getattr(shell, key).data_ptr() % 16 == 0
+    for key in ("expert_0", "expert_1", "expert_2", "expert_3", "expert_4"))
 
 
 def _fixed_flashinfer_available():
@@ -563,8 +648,11 @@ def test_sm120_d512_packed_round_trip():
                        dtype=torch.bfloat16) * 0.02
   router = torch.randn(2, 256, 512, generator=generator, device=device, dtype=torch.float32) * 0.02
   bias = torch.randn(2, 256, generator=generator, device=device, dtype=torch.float32) * 0.02
-  packed_payload = mp.pack_sm120_nvfp4_experts(
-    w_gate_up, w_down, router, bias, prepare_fn=_counted_prepare)
+  packed_payload = mp.pack_sm120_nvfp4_experts(w_gate_up,
+                                               w_down,
+                                               router,
+                                               bias,
+                                               prepare_fn=_counted_prepare)
   assert len(prepare_calls) == 1
   del w_gate_up, w_down, router, bias
   torch.cuda.empty_cache()
@@ -618,8 +706,12 @@ def test_sm120_d512_packed_round_trip():
     artifact_shell = _packed_shell()
     mp.from_packed(artifact_shell, artifact_manifest, artifact_payload, device=device)
     if expected_output is not None:
-      real_x = torch.randn(8, 2, 512, generator=torch.Generator(device=device).manual_seed(
-        20261231), device=device, dtype=torch.bfloat16) * 0.1
+      real_x = torch.randn(8,
+                           2,
+                           512,
+                           generator=torch.Generator(device=device).manual_seed(20261231),
+                           device=device,
+                           dtype=torch.bfloat16) * 0.1
       with torch.no_grad():
         actual = mp.run_packed_experts(artifact_shell, real_x)
       torch.cuda.synchronize(device)
@@ -627,7 +719,7 @@ def test_sm120_d512_packed_round_trip():
   finally:
     packed_module._load_prepare_fn = original_loader
 
-  peak_user = torch.cuda.max_memory_allocated(device) / 2**30
+  peak_user = torch.cuda.max_memory_allocated(device) / 2 ** 30
   print(f"[magi2 packed round trip] prepare_calls={len(prepare_calls)} "
         f"cuda_peak_allocated_gib={peak_user:.2f}")
   assert peak_user < 12.0

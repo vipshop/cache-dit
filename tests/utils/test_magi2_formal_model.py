@@ -8,6 +8,7 @@ multi-head MoE and 10-axis Fourier RoPE. Preview semantics (``weight + 1``, inte
 ``tests/utils/test_magi2_model.py``.
 """
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -26,6 +27,7 @@ from cache_dit.models.pipelines.magi2.formal_layers import (
 from cache_dit.models.pipelines.magi2.formal_transformer import (
   Magi2FormalTransformer,
   Magi2FormalTransformerBlock,
+  assert_formal_fp32_whitelist,
 )
 from cache_dit.models.pipelines.magi2.parallel import Magi2ParallelGroup, reset_magi2_groups
 
@@ -143,7 +145,9 @@ def test_formal_config_round_trip_and_released_aliases():
     "intermediate_size": 16384,
     "mm_layers": [0, 1, 38, 39],
     "use_multimodal_rope": True,
-    "mhc_config": {"num_stream": 4},
+    "mhc_config": {
+      "num_stream": 4
+    },
     "moe_config": {
       "num_experts": 256,
       "top_k": 8,
@@ -172,7 +176,7 @@ def test_formal_config_rejects_invalid_geometry():
   ]
   for overrides in bad_cases:
     try:
-      cfg = tiny_config(**overrides)
+      tiny_config(**overrides)
     except ValueError:
       continue
     raise AssertionError(f"config unexpectedly validated: {overrides}")
@@ -205,8 +209,8 @@ def test_formal_swiglu7_uses_halves_not_interleaving():
   gate = torch.tensor([[0.5, -1.0]])
   linear = torch.tensor([[0.25, 3.0]])
   packed = torch.cat([gate, linear], dim=-1)
-  expected = gate.clamp(max=7.0) * torch.sigmoid(1.702 * gate.clamp(max=7.0)) * (
-    linear.clamp(-7.0, 7.0) + 1.0)
+  expected = gate.clamp(max=7.0) * torch.sigmoid(
+    1.702 * gate.clamp(max=7.0)) * (linear.clamp(-7.0, 7.0) + 1.0)
   torch.testing.assert_close(swiglu7(packed), expected, atol=0, rtol=0)
   interleaved = torch.tensor([[0.5, 0.25, -1.0, 3.0]])
   assert not torch.allclose(swiglu7(interleaved), expected)
@@ -240,10 +244,12 @@ def test_formal_fourier_rope_10_axis_and_meta_context():
   centers[:, 0] = 0
   pos = torch.cat([coords10[:, :1], (thw - centers) * scales], dim=-1)
   exponent = torch.arange(12, dtype=torch.int64).to(torch.float32) / 12
-  bands = 1.0 / (10000.0**exponent)
+  bands = 1.0 / (10000.0 ** exponent)
   proj = pos.unsqueeze(-1) * bands
-  torch.testing.assert_close(out10, torch.cat([proj.sin(), proj.cos()], dim=1).flatten(1),
-                             atol=0, rtol=0)
+  torch.testing.assert_close(out10,
+                             torch.cat([proj.sin(), proj.cos()], dim=1).flatten(1),
+                             atol=0,
+                             rtol=0)
 
   wide3 = Magi2FormalFourierRope(96, False)
   coords9 = coords10[:, 1:]
@@ -278,11 +284,53 @@ def test_formal_block_meta_shell_and_explicit_config_rebuild():
     assert "layers.0.attention.linear_g.weight" in rebuilt2.state_dict()
 
 
-def test_formal_attention_gqa_sink_matches_explicit_formula():
-  """GQA attention rescales rows by the learned sink mass and zeroes padding rows."""
+def test_formal_fp32_whitelist_and_rejected_casts_are_atomic():
+  """Every FP32-only region is checked and rejected casts leave the whole model untouched."""
+
+  model = tiny_transformer(seed=19)
+  assert_formal_fp32_whitelist(model)
+  assert_formal_fp32_whitelist(model.block)
+  before = {key: (value.dtype, value.detach().clone()) for key, value in model.state_dict().items()}
+  for target in (model.block, model):
+    with pytest.raises(ValueError, match="FP32 whitelist"):
+      target.to(torch.bfloat16)
+    for key, value in model.state_dict().items():
+      dtype, snapshot = before[key]
+      assert value.dtype == dtype, key
+      assert torch.equal(value, snapshot), key
+
+  paths = (
+    "pre_adapter.video_embedder.weight",
+    "post_adapter.final_linear_audio.weight",
+    "block.layers.0.attention.q_norm.weight",
+    "block.layers.0.attention.k_norm.weight",
+    "block.layers.0.attention.linear_g.weight",
+    "block.layers.0.attention.sinks",
+    "block.layers.0.mhc_attn.proj.weight",
+    "block.layers.0.mhc_mlp.bias",
+    "block.layers.1.mlp.moe_mlp.router.weight",
+    "block.layers.1.mlp.moe_mlp.router.expert_bias",
+  )
+  for path in paths:
+    owner_path, name = path.rsplit(".", 1)
+    owner = model.get_submodule(owner_path)
+    original = getattr(owner, name)
+    replacement = original.detach().bfloat16()
+    if isinstance(original, torch.nn.Parameter):
+      replacement = torch.nn.Parameter(replacement, requires_grad=original.requires_grad)
+    setattr(owner, name, replacement)
+    with pytest.raises(ValueError, match="FP32 whitelist"):
+      assert_formal_fp32_whitelist(model)
+    setattr(owner, name, original)
+  assert_formal_fp32_whitelist(model)
+
+
+@pytest.mark.parametrize("heads,groups", [(4, 2), (64, 8)])
+def test_formal_attention_gqa_sink_matches_explicit_formula(heads, groups):
+  """GQA parity covers 2:1 and the formal 64Q/8KV 8:1 layout with sinks and padding."""
 
   torch.manual_seed(0)
-  rows, heads, groups, dim = 7, 4, 2, 8
+  rows, dim = 7, 8
   valid = 5
   q = torch.randn(rows, heads, dim).bfloat16()
   k = torch.randn(rows, groups, dim).bfloat16()
@@ -294,12 +342,24 @@ def test_formal_attention_gqa_sink_matches_explicit_formula():
 
   k_full = k[:valid].float().repeat_interleave(heads // groups, dim=1)
   v_full = v[:valid].float().repeat_interleave(heads // groups, dim=1)
-  scores = torch.einsum("qhd,khd->hqk", q[:valid].float(), k_full) * dim**-0.5
+  scores = torch.einsum("qhd,khd->hqk", q[:valid].float(), k_full) * dim ** -0.5
   lse = torch.logsumexp(scores, dim=-1)
   base = torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v_full).to(q.dtype)
   weight = torch.sigmoid(lse.float().T - sinks.float())
   expected = (base.float() * weight[..., None]).to(q.dtype)
   torch.testing.assert_close(out[:valid], expected, atol=0, rtol=0)
+
+
+def test_formal_attention_valid_zero_is_finite_zero():
+  """An empty valid prefix must not evaluate logsumexp/softmax over an empty key axis."""
+
+  q = torch.randn(3, 64, 8).bfloat16()
+  k = torch.randn(3, 8, 8).bfloat16()
+  v = torch.randn(3, 8, 8).bfloat16()
+  out = attention_with_sinks(q, k, v, torch.randn(64), valid=0)
+  assert out.shape == q.shape
+  assert torch.equal(out, torch.zeros_like(out))
+  assert torch.isfinite(out).all()
 
 
 def test_formal_mhc_pre_post_matches_formula():
@@ -400,7 +460,7 @@ def _oracle_sink_attention(q, k, v, sinks, valid):
   repeat = heads // k.shape[1]
   k_full = k[:valid].float().repeat_interleave(repeat, dim=1)
   v_full = v[:valid].float().repeat_interleave(repeat, dim=1)
-  scores = torch.einsum("qhd,khd->hqk", q[:valid].float(), k_full) * dim**-0.5
+  scores = torch.einsum("qhd,khd->hqk", q[:valid].float(), k_full) * dim ** -0.5
   lse = torch.logsumexp(scores, dim=-1)
   base = torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v_full).to(q.dtype)
   weight = torch.sigmoid(lse.float().T - sinks.float())
@@ -478,9 +538,9 @@ def oracle_forward(sd, config, x, text, coords, modality, time_features, valid):
   pos = (thw - centers) * scales
   if first:
     pos = torch.cat([coords[:, :1], pos], dim=-1)
-  exponent = torch.arange(config.rope_dim // 8, dtype=torch.int64).to(torch.float32) / (
-    config.rope_dim // 8)
-  bands = 1.0 / (10000.0**exponent)
+  exponent = torch.arange(config.rope_dim // 8, dtype=torch.int64).to(
+    torch.float32) / (config.rope_dim // 8)
+  bands = 1.0 / (10000.0 ** exponent)
   proj = pos.unsqueeze(-1) * bands
   rope = torch.cat([proj.sin(), proj.cos()], dim=1).flatten(1)
 
@@ -489,13 +549,13 @@ def oracle_forward(sd, config, x, text, coords, modality, time_features, valid):
   outputs = hidden.split(sizes)
   index_parts = perm.split(sizes)
   if sizes[2]:
-    outputs[2].copy_(F.linear(text.float(), sd["pre_adapter.text_embedder.weight"],
-                              sd["pre_adapter.text_embedder.bias"]))
-  for kind, name, channels in ((1, "audio", config.audio_in_channels),
-                               (0, "video", config.video_in_channels)):
+    outputs[2].copy_(
+      F.linear(text.float(), sd["pre_adapter.text_embedder.weight"],
+               sd["pre_adapter.text_embedder.bias"]))
+  for kind, name, channels in ((1, "audio", config.audio_in_channels), (0, "video",
+                                                                        config.video_in_channels)):
     if sizes[kind]:
-      linear = (sd[f"pre_adapter.{name}_embedder.weight"],
-                sd[f"pre_adapter.{name}_embedder.bias"])
+      linear = (sd[f"pre_adapter.{name}_embedder.weight"], sd[f"pre_adapter.{name}_embedder.bias"])
       tokens = x[index_parts[kind], :channels].float()
       outputs[kind].copy_(F.linear(tokens, *linear))
   hidden[:, :time_features.shape[-1]] = time_features[perm].to(hidden.dtype)
@@ -503,8 +563,8 @@ def oracle_forward(sd, config, x, text, coords, modality, time_features, valid):
   def mhc_pre(streams, prefix, num_modality):
     flat = streams.flatten(1)
     normed = _oracle_rms(flat, None, [], 1e-6, torch.float32)
-    h = _oracle_grouped(normed, sd[f"{prefix}.proj.weight"], num_modality, sizes) + sd[
-      f"{prefix}.bias"]
+    h = _oracle_grouped(normed, sd[f"{prefix}.proj.weight"], num_modality,
+                        sizes) + sd[f"{prefix}.bias"]
     pre, post, res = h.split([n, n, n * n], dim=-1)
     weights = torch.sigmoid(pre).to(streams.dtype)
     m = torch.softmax(res.view(rows, n, n), dim=-1) + 1e-12
@@ -517,8 +577,7 @@ def oracle_forward(sd, config, x, text, coords, modality, time_features, valid):
 
   def mhc_post(streams, branch_out, h_post, h_res):
     spread = torch.einsum("tn,tc->tnc", h_post.float(), branch_out.float())
-    return (torch.einsum("tij,tjc->tic", h_res.float(), streams.float()) + spread).to(
-      streams.dtype)
+    return (torch.einsum("tij,tjc->tic", h_res.float(), streams.float()) + spread).to(streams.dtype)
 
   streams = hidden.view(rows, n, -1)
   for layer in range(config.num_layers):
@@ -533,10 +592,10 @@ def oracle_forward(sd, config, x, text, coords, modality, time_features, valid):
     q = q.view(rows, config.num_heads_q, head_dim)
     k = k.view(rows, config.num_heads_kv, head_dim)
     v = v.view(rows, config.num_heads_kv, head_dim)
-    q = _oracle_rope(_oracle_rms(q, sd[f"{attention}.q_norm.weight"], sizes, 1e-6,
-                                 torch.float32)[inv_perm], rope)
-    k = _oracle_rope(_oracle_rms(k, sd[f"{attention}.k_norm.weight"], sizes, 1e-6,
-                                 torch.float32)[inv_perm], rope)
+    q = _oracle_rope(
+      _oracle_rms(q, sd[f"{attention}.q_norm.weight"], sizes, 1e-6, torch.float32)[inv_perm], rope)
+    k = _oracle_rope(
+      _oracle_rms(k, sd[f"{attention}.k_norm.weight"], sizes, 1e-6, torch.float32)[inv_perm], rope)
     v = v[inv_perm]
     attention_out = _oracle_sink_attention(q, k, v, sd[f"{attention}.sinks"], valid)
     gate = torch.sigmoid(gate).view(rows, config.num_heads_q).float()
@@ -548,18 +607,17 @@ def oracle_forward(sd, config, x, text, coords, modality, time_features, valid):
     h_post, h_res, branch = mhc_pre(streams, f"{prefix}.mhc_mlp", num_modality)
     mlp = f"{prefix}.mlp"
     if layer in config.moe.layers:
-      moe = config.moe
-      mid = config.moe_width
       normed = _oracle_rms(branch, sd[f"{mlp}.pre_norm.weight"], sizes, 1e-6, torch.bfloat16)
       split = _oracle_grouped(normed, sd[f"{mlp}.split_linear.weight"], 1, [rows])
       routed = _oracle_grouped(_oracle_moe(split, sd, f"{mlp}.moe_mlp", config),
                                sd[f"{mlp}.merge_linear.weight"], 1, [rows])
       shared = _oracle_grouped(normed, sd[f"{mlp}.shared_gate_up_proj.weight"], 1, [rows])
-      shared = _oracle_grouped(_oracle_swiglu(shared).to(torch.bfloat16),
-                               sd[f"{mlp}.shared_down_proj.weight"], 1, [rows])
+      shared = _oracle_grouped(
+        _oracle_swiglu(shared).to(torch.bfloat16), sd[f"{mlp}.shared_down_proj.weight"], 1, [rows])
       specific = _oracle_grouped(normed, sd[f"{mlp}.modality_gate_up_proj.weight"], 3, sizes)
-      specific = _oracle_grouped(_oracle_swiglu(specific).to(torch.bfloat16),
-                                 sd[f"{mlp}.modality_down_proj.weight"], 3, sizes)
+      specific = _oracle_grouped(
+        _oracle_swiglu(specific).to(torch.bfloat16), sd[f"{mlp}.modality_down_proj.weight"], 3,
+        sizes)
       mlp_out = routed + (shared + specific)
     else:
       normed = _oracle_rms(branch, sd[f"{mlp}.pre_norm.weight"], sizes, 1e-6, torch.bfloat16)
@@ -572,8 +630,8 @@ def oracle_forward(sd, config, x, text, coords, modality, time_features, valid):
   out_dim = max(config.video_in_channels, config.audio_in_channels)
   out = torch.zeros(rows, out_dim, dtype=torch.float32)
   inputs = hidden.split(sizes)
-  for kind, name, channels in ((0, "video", config.video_in_channels),
-                               (1, "audio", config.audio_in_channels)):
+  for kind, name, channels in ((0, "video", config.video_in_channels), (1, "audio",
+                                                                        config.audio_in_channels)):
     if sizes[kind]:
       weight = sd[f"post_adapter.final_linear_{name}.weight"].float()
       y = F.linear(_oracle_rms(inputs[kind], None, [], 1e-6, torch.float32), weight)
@@ -620,7 +678,44 @@ def test_formal_transformer_padding_time_features_and_text_slice():
   extra_text = torch.cat([text, torch.full((1, 8), 1000.0)], dim=0)
   with torch.no_grad():
     sliced = model(x, extra_text, coords, modality, time_features, modality.shape[0])
-  torch.testing.assert_close(sliced, model(x, text, coords, modality, time_features,
-                                           modality.shape[0]), atol=0, rtol=0)
+  torch.testing.assert_close(sliced,
+                             model(x, text, coords, modality, time_features, modality.shape[0]),
+                             atol=0,
+                             rtol=0)
   # SP1 identity: output rows stay in sequence order and the model exposes no split/gather.
   assert model.prepare_metadata(coords, modality, 6)[0].split_sizes == [6]
+
+
+@pytest.mark.parametrize("modality_rows,valid", [
+  ([2, 0, 1, 0, 2, 1], 0),
+  ([0, 0, 0, 0], 4),
+  ([2, 2, 2], 2),
+  ([2, 0, 2, 0], 3),
+])
+def test_formal_transformer_valid_zero_and_missing_modalities(modality_rows, valid):
+  """Empty valid prefixes and absent video/audio/text modalities match the independent oracle."""
+
+  reset_magi2_groups()
+  model = tiny_transformer(seed=23)
+  state = {key: value.detach().clone() for key, value in model.state_dict().items()}
+  modality = torch.tensor(modality_rows)
+  rows = modality.shape[0]
+  generator = torch.Generator().manual_seed(29)
+  x = torch.randn(rows, 4, generator=generator)
+  text = torch.randn(int((modality == 2).sum()), 8, generator=generator)
+  coords = torch.zeros(rows, 10)
+  coords[:, 1:4] = torch.rand(rows, 3, generator=generator) * 4
+  coords[:, 4:7] = 4.0
+  coords[:, 7:10] = 4.0
+  coords[:, 0] = torch.arange(rows, dtype=torch.float32)
+  time_features = torch.randn(rows, 64, generator=generator)
+  with torch.no_grad():
+    actual = model(x, text, coords, modality, time_features, valid)
+    expected = oracle_forward(state, model.config, x, text, coords, modality, time_features, valid)
+  assert actual.shape == expected.shape == (rows, 4)
+  assert torch.isfinite(actual).all()
+  if not expected.any():
+    assert torch.equal(actual, expected)
+  else:
+    rel = float((actual - expected).norm() / expected.norm().clamp_min(1e-6))
+    assert rel < 5e-3, f"degenerate relative error {rel:.3e}"

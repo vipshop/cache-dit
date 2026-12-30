@@ -32,9 +32,6 @@ __all__ = [
   "Magi2FormalPostAdapter",
   "Magi2FormalPreAdapter",
   "Magi2FormalRMSNorm",
-  "_freq_bands",
-  "_scale_sink",
-  "_torch_attention_with_lse",
   "apply_formal_rope",
   "attention_with_sinks",
   "rms_norm",
@@ -62,7 +59,10 @@ _PACKED_SWIGLU_ALPHA = 1.702
 _PACKED_SWIGLU_LIMIT = 7.0
 
 
-def rms_norm(x: torch.Tensor, weight: torch.Tensor = None, sizes=None, eps: float = 1e-6,
+def rms_norm(x: torch.Tensor,
+             weight: torch.Tensor = None,
+             sizes=None,
+             eps: float = 1e-6,
              out_dtype: torch.dtype = None) -> torch.Tensor:
   """RMSNorm over the last dimension in fp32, applying gamma directly.
 
@@ -102,7 +102,11 @@ class Magi2FormalRMSNorm(nn.Module):
   :param device: Parameter device.
   """
 
-  def __init__(self, dim: int, num_modality: int = 1, out_dtype=None, eps: float = 1e-6,
+  def __init__(self,
+               dim: int,
+               num_modality: int = 1,
+               out_dtype=None,
+               eps: float = 1e-6,
                device=None) -> None:
     super().__init__()
     self.dim = dim
@@ -141,8 +145,15 @@ class Magi2FormalGroupedLinear(Magi2GroupedLinear):
   :param tp_group: Parameter-parallel group; defaults to the installed group.
   """
 
-  def __init__(self, in_features: int, out_features: int, *, num_modality: int = 1, dtype=None,
-               device=None, parallel_mode=None, splits=None,
+  def __init__(self,
+               in_features: int,
+               out_features: int,
+               *,
+               num_modality: int = 1,
+               dtype=None,
+               device=None,
+               parallel_mode=None,
+               splits=None,
                tp_group: Magi2ParallelGroup = None) -> None:
     super().__init__(
       in_features,
@@ -211,7 +222,9 @@ class Magi2FormalGroupedLinear(Magi2GroupedLinear):
     return out.to(tensor.dtype)
 
 
-def swiglu7_pair(gate: torch.Tensor, linear: torch.Tensor, alpha: float = 1.702,
+def swiglu7_pair(gate: torch.Tensor,
+                 linear: torch.Tensor,
+                 alpha: float = 1.702,
                  limit: float = 7.0) -> torch.Tensor:
   """Clamped SwiGLU7 from separately projected gate/linear halves, in fp32.
 
@@ -349,8 +362,13 @@ class Magi2FormalHyperConnection(nn.Module):
   :param sinkhorn_epsilon: Sinkhorn epsilon.
   """
 
-  def __init__(self, num_streams: int, hidden_size: int, num_modality: int = 1, *,
-               sinkhorn_iterations: int = 20, sinkhorn_epsilon: float = 1e-12) -> None:
+  def __init__(self,
+               num_streams: int,
+               hidden_size: int,
+               num_modality: int = 1,
+               *,
+               sinkhorn_iterations: int = 20,
+               sinkhorn_epsilon: float = 1e-12) -> None:
     super().__init__()
     self.n = num_streams
     self.hidden_size = hidden_size
@@ -362,8 +380,8 @@ class Magi2FormalHyperConnection(nn.Module):
       num_modality=num_modality,
       dtype=torch.float32,
     )
-    self.bias = nn.Parameter(torch.empty(2 * num_streams + num_streams * num_streams,
-                                         dtype=torch.float32))
+    self.bias = nn.Parameter(
+      torch.empty(2 * num_streams + num_streams * num_streams, dtype=torch.float32))
 
   def pre(self, s: torch.Tensor, ctx):
     """Streams ``s [T, n, c]`` -> (h_post ``[T, n]``, h_res ``[T, n, n]``, branch input ``[T, c]``).
@@ -413,7 +431,9 @@ class Magi2FormalHyperConnection(nn.Module):
     return (torch.einsum("tij,tjc->tic", h_res.float(), s.float()) + spread).to(s.dtype)
 
 
-def _torch_attention_with_lse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+def _torch_attention_with_lse(q: torch.Tensor,
+                              k: torch.Tensor,
+                              v: torch.Tensor,
                               query_chunk_size: int = 512):
   """Portable grouped-query attention returning ``(out [S, H, D], lse [H, S] fp32)``.
 
@@ -437,7 +457,7 @@ def _torch_attention_with_lse(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
   v_full = v.float().repeat_interleave(repeat, dim=1)
   out = torch.empty(rows, heads, dim, dtype=q.dtype, device=q.device)
   lse = torch.empty(heads, rows, dtype=torch.float32, device=q.device)
-  scale = dim**-0.5
+  scale = dim ** -0.5
   for start in range(0, rows, query_chunk_size):
     stop = min(rows, start + query_chunk_size)
     scores = torch.einsum("qhd,khd->hqk", q[start:stop].float(), k_full) * scale
@@ -502,8 +522,7 @@ class Magi2FormalAttention(nn.Module):
   :param tp_group: Parameter-parallel group; defaults to the installed group.
   """
 
-  def __init__(self, config, num_modality: int = 1,
-               tp_group: Magi2ParallelGroup = None) -> None:
+  def __init__(self, config, num_modality: int = 1, tp_group: Magi2ParallelGroup = None) -> None:
     super().__init__()
     self.config = config
     self.num_modality = num_modality
@@ -538,9 +557,11 @@ class Magi2FormalAttention(nn.Module):
       tp_group=self.tp_group,
     )
     self.sinks = nn.Parameter(torch.empty(config.num_heads_q, dtype=torch.float32))
-    self.q_norm = Magi2FormalRMSNorm(self.head_dim, num_modality=num_modality,
+    self.q_norm = Magi2FormalRMSNorm(self.head_dim,
+                                     num_modality=num_modality,
                                      out_dtype=torch.float32)
-    self.k_norm = Magi2FormalRMSNorm(self.head_dim, num_modality=num_modality,
+    self.k_norm = Magi2FormalRMSNorm(self.head_dim,
+                                     num_modality=num_modality,
                                      out_dtype=torch.float32)
     self._refresh_head_geometry()
 
@@ -625,8 +646,7 @@ class Magi2FormalMLP(nn.Module):
   :param tp_group: Parameter-parallel group; defaults to the installed group.
   """
 
-  def __init__(self, config, num_modality: int = 1,
-               tp_group: Magi2ParallelGroup = None) -> None:
+  def __init__(self, config, num_modality: int = 1, tp_group: Magi2ParallelGroup = None) -> None:
     super().__init__()
     intermediate = config.intermediate_size
     self.pre_norm = Magi2FormalRMSNorm(config.hidden_size, num_modality=num_modality)
@@ -680,7 +700,11 @@ class Magi2FormalMultiHeadMoE(nn.Module):
   :param packed: Build the packed FlashInfer shell instead of BF16 expert banks.
   """
 
-  def __init__(self, config, hidden_size: int, *, tp_group: Magi2ParallelGroup = None,
+  def __init__(self,
+               config,
+               hidden_size: int,
+               *,
+               tp_group: Magi2ParallelGroup = None,
                packed: bool = False) -> None:
     super().__init__()
     if hidden_size % config.num_heads:
@@ -717,6 +741,34 @@ class Magi2FormalMultiHeadMoE(nn.Module):
     self.W_down = nn.Parameter(
       torch.empty(self.local_experts, self.d_head, self.d_expert, dtype=torch.bfloat16))
 
+  def load_from_packed(self,
+                       entry,
+                       payload,
+                       *,
+                       device=None,
+                       weights_cls=None,
+                       allow_unverified: bool = False):
+    """Delegate to the verified packed loader without staging BF16 expert banks.
+
+    :param entry: Packed layer manifest entry.
+    :param payload: Canonical packed tensor mapping.
+    :param device: Optional target device.
+    :param weights_cls: Optional packed class; production identity checks still apply.
+    :param allow_unverified: Explicit CPU-test-only exemption for fake classes and host payloads.
+    :returns: ``self`` after the packed buffers and runtime object are ready.
+    """
+
+    from ....quantization.magi2_packed import from_packed
+
+    return from_packed(
+      self,
+      entry,
+      payload,
+      device=device,
+      weights_cls=weights_cls,
+      allow_unverified=allow_unverified,
+    )
+
   @staticmethod
   def packed_buffer_names() -> tuple:
     """Canonical names of the non-persistent packed buffers.
@@ -734,8 +786,9 @@ class Magi2FormalMultiHeadMoE(nn.Module):
       D=512, I=2048, top_k=8)`` and the pinned routing/SwiGLU constants.
     """
 
-    if (self.num_heads, self.num_experts, self.d_head, self.d_expert) != (
-        _PACKED_NUM_HEADS, _PACKED_NUM_EXPERTS, _PACKED_D_HEAD, _PACKED_D_EXPERT):
+    if (self.num_heads, self.num_experts, self.d_head,
+        self.d_expert) != (_PACKED_NUM_HEADS, _PACKED_NUM_EXPERTS, _PACKED_D_HEAD,
+                           _PACKED_D_EXPERT):
       raise ValueError(
         "packed MAGI-2 MoE requires (num_heads, num_experts, d_head, d_expert) = "
         f"({_PACKED_NUM_HEADS}, {_PACKED_NUM_EXPERTS}, {_PACKED_D_HEAD}, {_PACKED_D_EXPERT}), "
@@ -799,16 +852,13 @@ class Magi2FormalMultiHeadMoE(nn.Module):
       "W_gate_up": self.W_gate_up.requires_grad,
       "W_down": self.W_down.requires_grad,
     }
-    self.router.weight = nn.Parameter(
-      self.router.weight.data[start:start + count].contiguous(),
-      requires_grad=requires_grad["router.weight"])
+    self.router.weight = nn.Parameter(self.router.weight.data[start:start + count].contiguous(),
+                                      requires_grad=requires_grad["router.weight"])
     self.router.expert_bias = self.router.expert_bias.data[start:start + count].contiguous()
-    self.W_gate_up = nn.Parameter(
-      self.W_gate_up.data[start:start + count].contiguous(),
-      requires_grad=requires_grad["W_gate_up"])
-    self.W_down = nn.Parameter(
-      self.W_down.data[start:start + count].contiguous(),
-      requires_grad=requires_grad["W_down"])
+    self.W_gate_up = nn.Parameter(self.W_gate_up.data[start:start + count].contiguous(),
+                                  requires_grad=requires_grad["W_gate_up"])
+    self.W_down = nn.Parameter(self.W_down.data[start:start + count].contiguous(),
+                               requires_grad=requires_grad["W_down"])
     self.tp_group = tp_group
     self._refresh_geometry()
     self._is_tp_sharded = True
@@ -862,8 +912,7 @@ class Magi2FormalMultiHeadMoE(nn.Module):
       inputs = x[:, head].index_select(0, tokens)
       outputs = torch.empty_like(inputs)
       start = 0
-      for expert, count in enumerate(
-          torch.bincount(flat, minlength=self.num_experts).tolist()):
+      for expert, count in enumerate(torch.bincount(flat, minlength=self.num_experts).tolist()):
         if count:
           w_gate, w_up, w_down = self._expert_weights(head * self.num_experts + expert)
           expert_rows = inputs[start:start + count]
@@ -919,16 +968,22 @@ class Magi2FormalMoELayer(nn.Module):
   :param packed: Build the routed experts as a parameter-free packed FlashInfer shell.
   """
 
-  def __init__(self, config, *, tp_group: Magi2ParallelGroup = None,
-               packed: bool = False) -> None:
+  def __init__(self, config, *, tp_group: Magi2ParallelGroup = None, packed: bool = False) -> None:
     super().__init__()
     hidden, moe, mid = config.hidden_size, config.moe, config.moe_width
     self.pre_norm = Magi2FormalRMSNorm(hidden, num_modality=NUM_MODALITY)
-    self.split_linear = Magi2FormalGroupedLinear(
-      hidden, mid, num_modality=1, dtype=torch.bfloat16, parallel_mode="column",
-      tp_group=tp_group)
-    self.merge_linear = Magi2FormalGroupedLinear(
-      mid, hidden, num_modality=1, dtype=torch.bfloat16, parallel_mode="row", tp_group=tp_group)
+    self.split_linear = Magi2FormalGroupedLinear(hidden,
+                                                 mid,
+                                                 num_modality=1,
+                                                 dtype=torch.bfloat16,
+                                                 parallel_mode="column",
+                                                 tp_group=tp_group)
+    self.merge_linear = Magi2FormalGroupedLinear(mid,
+                                                 hidden,
+                                                 num_modality=1,
+                                                 dtype=torch.bfloat16,
+                                                 parallel_mode="row",
+                                                 tp_group=tp_group)
     self.moe_mlp = Magi2FormalMultiHeadMoE(moe, mid, tp_group=tp_group, packed=packed)
     shared = moe.shared_expert_intermediate_size
     specific = moe.modality_specific_expert_intermediate_size
@@ -941,9 +996,12 @@ class Magi2FormalMoELayer(nn.Module):
       splits=(shared, shared),
       tp_group=tp_group,
     )
-    self.shared_down_proj = Magi2FormalGroupedLinear(
-      shared, hidden, num_modality=1, dtype=torch.bfloat16, parallel_mode="row",
-      tp_group=tp_group)
+    self.shared_down_proj = Magi2FormalGroupedLinear(shared,
+                                                     hidden,
+                                                     num_modality=1,
+                                                     dtype=torch.bfloat16,
+                                                     parallel_mode="row",
+                                                     tp_group=tp_group)
     self.modality_gate_up_proj = Magi2FormalGroupedLinear(
       hidden,
       2 * specific,
@@ -953,9 +1011,12 @@ class Magi2FormalMoELayer(nn.Module):
       splits=(specific, specific),
       tp_group=tp_group,
     )
-    self.modality_down_proj = Magi2FormalGroupedLinear(
-      specific, hidden, num_modality=NUM_MODALITY, dtype=torch.bfloat16, parallel_mode="row",
-      tp_group=tp_group)
+    self.modality_down_proj = Magi2FormalGroupedLinear(specific,
+                                                       hidden,
+                                                       num_modality=NUM_MODALITY,
+                                                       dtype=torch.bfloat16,
+                                                       parallel_mode="row",
+                                                       tp_group=tp_group)
 
   def forward(self, hidden_states: torch.Tensor, ctx) -> torch.Tensor:
     """Run the formal MoE layer branch.
@@ -966,10 +1027,9 @@ class Magi2FormalMoELayer(nn.Module):
     """
 
     x = self.pre_norm(hidden_states, ctx.sizes)
-    routed = self.merge_linear(
-      self.moe_mlp(self.split_linear(x, ctx.sizes), ctx.split_sizes), ctx.sizes)
-    shared = self.shared_down_proj(
-      swiglu7_cast(self.shared_gate_up_proj(x, ctx.sizes)), ctx.sizes)
+    routed = self.merge_linear(self.moe_mlp(self.split_linear(x, ctx.sizes), ctx.split_sizes),
+                               ctx.sizes)
+    shared = self.shared_down_proj(swiglu7_cast(self.shared_gate_up_proj(x, ctx.sizes)), ctx.sizes)
     specific = swiglu7_cast(self.modality_gate_up_proj(x, ctx.sizes))
     return routed + (shared + self.modality_down_proj(specific, ctx.sizes))
 
@@ -1035,10 +1095,14 @@ class Magi2FormalPostAdapter(nn.Module):
     super().__init__()
     self.config = config
     self.out_dim = max(config.video_in_channels, config.audio_in_channels)
-    self.final_linear_video = nn.Linear(
-      config.virtual_width, config.video_in_channels, bias=False, dtype=torch.float32)
-    self.final_linear_audio = nn.Linear(
-      config.virtual_width, config.audio_in_channels, bias=False, dtype=torch.float32)
+    self.final_linear_video = nn.Linear(config.virtual_width,
+                                        config.video_in_channels,
+                                        bias=False,
+                                        dtype=torch.float32)
+    self.final_linear_audio = nn.Linear(config.virtual_width,
+                                        config.audio_in_channels,
+                                        bias=False,
+                                        dtype=torch.float32)
 
   def forward(self, x: torch.Tensor, ctx) -> torch.Tensor:
     """Project sorted residuals and restore sequence order on the narrow FP32 output.
@@ -1057,8 +1121,7 @@ class Magi2FormalPostAdapter(nn.Module):
       rows, target = inputs[kind], indices[kind]
       weight = linear.weight.float()
       chunk = rows.shape[0]
-      if rows.is_cuda and torch.cuda.get_device_properties(
-          rows.device).total_memory < (200 << 30):
+      if rows.is_cuda and torch.cuda.get_device_properties(rows.device).total_memory < (200 << 30):
         chunk = _POST_ADAPTER_ROW_CHUNK
       for start in range(0, rows.shape[0], chunk):
         stop = min(rows.shape[0], start + chunk)

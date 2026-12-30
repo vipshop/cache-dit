@@ -239,13 +239,8 @@ def _locate_installed_multi_head_latent_moe_dir() -> Path:
 
 
 @functools.cache
-def installed_flashinfer_provenance() -> Dict[str, Any]:
-  """Return the observed provenance of the imported FlashInfer build (cached once).
-
-  :returns: Mapping with ``flashinfer_version``, ``directory_digest``, ``directory_files``,
-    ``installed_package`` and ``installed_api_file``.
-  :raises ValueError: When the package is missing or its files cannot be hashed.
-  """
+def _installed_flashinfer_provenance_cached() -> Dict[str, Any]:
+  """Read and cache the private, mutable provenance snapshot."""
 
   try:
     import flashinfer
@@ -263,6 +258,21 @@ def installed_flashinfer_provenance() -> Dict[str, Any]:
     "installed_package": str(Path(flashinfer.__file__).resolve().parent),
     "installed_api_file": str(package_dir / "api.py"),
   }
+
+
+def installed_flashinfer_provenance() -> Dict[str, Any]:
+  """Return an isolated copy of the imported FlashInfer build's cached provenance.
+
+  :returns: Fresh mapping with ``flashinfer_version``, ``directory_digest``, ``directory_files``,
+    ``installed_package`` and ``installed_api_file``. Mutating it cannot poison the cache.
+  :raises ValueError: When the package is missing or its files cannot be hashed.
+  """
+
+  return copy.deepcopy(_installed_flashinfer_provenance_cached())
+
+
+installed_flashinfer_provenance.cache_clear = _installed_flashinfer_provenance_cached.cache_clear
+installed_flashinfer_provenance.cache_info = _installed_flashinfer_provenance_cached.cache_info
 
 
 def _normalize_flashinfer_block(block: Mapping[str, Any]) -> Dict[str, Any]:
@@ -322,7 +332,8 @@ def validate_flashinfer_provenance(provenance: Mapping[str, Any]) -> None:
                      f"extra={extra[:4]}, changed={changed[:4]})")
 
 
-def _validate_flashinfer_manifest_block(block: Mapping[str, Any], *,
+def _validate_flashinfer_manifest_block(block: Mapping[str, Any],
+                                        *,
                                         observed: Mapping[str, Any] = None,
                                         require_files: bool = True) -> None:
   """Validate a manifest FlashInfer block against code constants and optional observed build."""
@@ -362,8 +373,8 @@ def _packed_tensor_specs() -> Dict[str, Tuple[Tuple[int, ...], torch.dtype]]:
   """Return the expected payload tensor shapes and dtypes."""
 
   specs = {
-    "router3": ((3, MAGI2_PACKED_LOCAL_HEADS, MAGI2_PACKED_NUM_EXPERTS, MAGI2_PACKED_D_HEAD),
-                torch.bfloat16),
+    "router3":
+    ((3, MAGI2_PACKED_LOCAL_HEADS, MAGI2_PACKED_NUM_EXPERTS, MAGI2_PACKED_D_HEAD), torch.bfloat16),
     "bias": ((MAGI2_PACKED_LOCAL_HEADS, MAGI2_PACKED_NUM_EXPERTS), torch.float32),
   }
   for index, (_, shape, dtype) in enumerate(magi2_packed_expert_layout()):
@@ -371,9 +382,15 @@ def _packed_tensor_specs() -> Dict[str, Tuple[Tuple[int, ...], torch.dtype]]:
   return specs
 
 
-def build_magi2_packed_entry(*, layer_path: str = None, layer_index: int = None, tp_size: int = 8,
-                             tp_rank: int = 0, sp_size: int = 1, weight_file: str = None,
-                             weight_sha256: str = None, weight_bytes: int = None,
+def build_magi2_packed_entry(*,
+                             layer_path: str = None,
+                             layer_index: int = None,
+                             tp_size: int = 8,
+                             tp_rank: int = 0,
+                             sp_size: int = 1,
+                             weight_file: str = None,
+                             weight_sha256: str = None,
+                             weight_bytes: int = None,
                              source: Mapping[str, Any] = None) -> Dict[str, Any]:
   """Build a complete standalone packed manifest entry for one formal MoE layer.
 
@@ -405,12 +422,18 @@ def build_magi2_packed_entry(*, layer_path: str = None, layer_index: int = None,
     "serialization": MAGI2_PACKED_SERIALIZATION,
     "arch": MAGI2_PACKED_ARCH,
     "packed": {
-      "class": MAGI2_PACKED_CLASS_REF,
-      "backend": MAGI2_PACKED_BACKEND,
-      "inter": MAGI2_PACKED_INTER,
-      "paired": False,
-      "quantization": MAGI2_PACKED_QUANTIZATION,
-      "localized_experts": None,
+      "class":
+      MAGI2_PACKED_CLASS_REF,
+      "backend":
+      MAGI2_PACKED_BACKEND,
+      "inter":
+      MAGI2_PACKED_INTER,
+      "paired":
+      False,
+      "quantization":
+      MAGI2_PACKED_QUANTIZATION,
+      "localized_experts":
+      None,
       "router3": {
         "shape": [3, MAGI2_PACKED_LOCAL_HEADS, MAGI2_PACKED_NUM_EXPERTS, MAGI2_PACKED_D_HEAD],
         "dtype": _dtype_name(torch.bfloat16),
@@ -461,9 +484,10 @@ def build_magi2_packed_entry(*, layer_path: str = None, layer_index: int = None,
     if layer_index is not None:
       recorded_source.setdefault("layer", int(layer_index))
     recorded_source.setdefault("rank", int(tp_rank))
-    recorded_source.setdefault("rows", [head_start * MAGI2_PACKED_NUM_EXPERTS,
-                                        (head_start + MAGI2_PACKED_LOCAL_HEADS) *
-                                        MAGI2_PACKED_NUM_EXPERTS])
+    recorded_source.setdefault("rows", [
+      head_start * MAGI2_PACKED_NUM_EXPERTS,
+      (head_start + MAGI2_PACKED_LOCAL_HEADS) * MAGI2_PACKED_NUM_EXPERTS
+    ])
     entry["source"] = recorded_source
   if weight_file is not None:
     entry["weight_file"] = str(weight_file)
@@ -508,7 +532,7 @@ def _entry_geometry(entry: Mapping[str, Any]) -> Dict[str, int]:
 
   local_heads = _paired("local_heads", "heads", MAGI2_PACKED_LOCAL_HEADS)
   num_experts = _paired("num_experts", "experts", MAGI2_PACKED_NUM_EXPERTS)
-  d_head = _paired("d_head", "dim", MAGI2_PACKED_D_HEAD)
+  _paired("d_head", "dim", MAGI2_PACKED_D_HEAD)
   _paired("d_expert", "inter", MAGI2_PACKED_D_EXPERT, required=False)
   if geometry.get("num_heads") is not None and geometry["num_heads"] != MAGI2_PACKED_NUM_HEADS:
     raise ValueError(f"packed entry num_heads must be {MAGI2_PACKED_NUM_HEADS}, got "
@@ -625,7 +649,9 @@ def validate_magi2_arch(entry_or_arch: Mapping[str, Any] | str, capability) -> N
                      f"{tuple(capability)}")
 
 
-def validate_magi2_packed_entry(entry: Mapping[str, Any], *, device=None,
+def validate_magi2_packed_entry(entry: Mapping[str, Any],
+                                *,
+                                device=None,
                                 observed_provenance: Mapping[str, Any] = None,
                                 require_provenance_files: bool = True) -> Dict[str, Any]:
   """Validate the full schema of one packed layer manifest entry.
@@ -690,8 +716,9 @@ def validate_magi2_packed_entry(entry: Mapping[str, Any], *, device=None,
   flashinfer = entry.get("flashinfer")
   if not isinstance(flashinfer, Mapping):
     raise ValueError("packed entry is missing its flashinfer provenance block")
-  _validate_flashinfer_manifest_block(
-    flashinfer, observed=observed_provenance, require_files=require_provenance_files)
+  _validate_flashinfer_manifest_block(flashinfer,
+                                      observed=observed_provenance,
+                                      require_files=require_provenance_files)
 
   if device is not None:
     device = torch.device(device)
@@ -724,8 +751,10 @@ def _validate_manifest_tensor(name: str, spec: Any, shape: Tuple[int, ...],
                        f"{expected_bytes}, got {spec['bytes']!r}")
 
 
-def validate_magi2_packed_tensors(entry: Mapping[str, Any], payload: Mapping[str, torch.Tensor],
-                                  *, check_alignment: bool = True) -> Dict[str, torch.Tensor]:
+def validate_magi2_packed_tensors(entry: Mapping[str, Any],
+                                  payload: Mapping[str, torch.Tensor],
+                                  *,
+                                  check_alignment: bool = True) -> Dict[str, torch.Tensor]:
   """Validate the packed payload tensors against their manifest entry.
 
   :param entry: Validated packed manifest entry.
@@ -790,9 +819,13 @@ def _load_run_fn() -> Any:
   return run
 
 
-def pack_sm120_nvfp4_experts(w_gate_up: torch.Tensor, w_down: torch.Tensor,
-                             router_weight: torch.Tensor, expert_bias: torch.Tensor, *,
-                             backend: str = "auto", prepare_fn=None) -> Dict[str, torch.Tensor]:
+def pack_sm120_nvfp4_experts(w_gate_up: torch.Tensor,
+                             w_down: torch.Tensor,
+                             router_weight: torch.Tensor,
+                             expert_bias: torch.Tensor,
+                             *,
+                             backend: str = "auto",
+                             prepare_fn=None) -> Dict[str, torch.Tensor]:
   """Quantize one local BF16 expert bank into the fixed SM120 NVFP4 packed payload.
 
   This is the only function that calls FlashInfer ``prepare_weights``.
@@ -809,7 +842,7 @@ def pack_sm120_nvfp4_experts(w_gate_up: torch.Tensor, w_down: torch.Tensor,
   """
 
   local_experts = MAGI2_PACKED_LOCAL_HEADS * MAGI2_PACKED_NUM_EXPERTS
-  d_head, d_expert = MAGI2_PACKED_D_HEAD, MAGI2_PACKED_D_EXPERT
+  d_expert = MAGI2_PACKED_D_EXPERT
   if tuple(w_gate_up.shape) != (local_experts, 2 * d_expert, d_head):
     raise ValueError(f"w_gate_up must be [{local_experts}, {2 * d_expert}, {d_head}], got "
                      f"{tuple(w_gate_up.shape)}")
@@ -842,7 +875,11 @@ def pack_sm120_nvfp4_experts(w_gate_up: torch.Tensor, w_down: torch.Tensor,
     raise ValueError("expert_bias must share the expert bank device")
   prepare = prepare_fn or _load_prepare_fn()
   gate, up = w_gate_up.chunk(2, dim=1)
-  packed = prepare(gate.mT, up.mT, w_down.mT, router, backend=backend,
+  packed = prepare(gate.mT,
+                   up.mT,
+                   w_down.mT,
+                   router,
+                   backend=backend,
                    quantization=MAGI2_PACKED_QUANTIZATION)
   if getattr(packed, "backend", None) != MAGI2_PACKED_BACKEND:
     raise ValueError(f"FlashInfer resolved backend {getattr(packed, 'backend', None)!r} != "
@@ -867,7 +904,7 @@ def pack_sm120_nvfp4_experts(w_gate_up: torch.Tensor, w_down: torch.Tensor,
                        f"{tuple(tensor.shape)} {tensor.dtype}, expected {shape} {dtype}")
   router3 = packed.router3
   if tuple(router3.shape) != (3, MAGI2_PACKED_LOCAL_HEADS, MAGI2_PACKED_NUM_EXPERTS,
-                               MAGI2_PACKED_D_HEAD) or router3.dtype != torch.bfloat16:
+                              MAGI2_PACKED_D_HEAD) or router3.dtype != torch.bfloat16:
     raise ValueError(f"FlashInfer prepared router3 layout mismatch: got {tuple(router3.shape)} "
                      f"{router3.dtype}")
   payload = {
@@ -879,28 +916,58 @@ def pack_sm120_nvfp4_experts(w_gate_up: torch.Tensor, w_down: torch.Tensor,
   return payload
 
 
-def build_packed_weights(entry: Mapping[str, Any], payload: Mapping[str, torch.Tensor], *,
-                         weights_cls=None) -> Any:
+def _runtime_flashinfer_provenance(observed_provenance: Mapping[str, Any] = None,
+                                   allow_unverified: bool = False):
+  """Resolve and validate installed provenance unless a test explicitly opts out."""
+
+  if not isinstance(allow_unverified, bool):
+    raise ValueError("allow_unverified must be a bool")
+  observed = observed_provenance
+  if observed is None and not allow_unverified:
+    observed = installed_flashinfer_provenance()
+  if observed is not None:
+    validate_flashinfer_provenance(observed)
+  return observed
+
+
+def build_packed_weights(entry: Mapping[str, Any],
+                         payload: Mapping[str, torch.Tensor],
+                         *,
+                         weights_cls=None,
+                         allow_unverified: bool = False,
+                         observed_provenance: Mapping[str, Any] = None) -> Any:
   """Construct the FlashInfer packed weights object without calling ``prepare_weights``.
 
   :param entry: Validated packed manifest entry.
   :param payload: Validated payload mapping.
-  :param weights_cls: Optional injected packed class (tests); defaults to the real fixed
-    FlashInfer ``MultiHeadLatentMoEWeights``.
+  :param weights_cls: Optional packed class. Injection does not bypass production identity,
+    installed-provenance or single-CUDA-device checks.
+  :param allow_unverified: Explicit CPU-test-only exemption from all three runtime checks.
+  :param observed_provenance: Optional already-observed installed provenance.
   :returns: The packed weights object.
-  :raises ValueError: When the real packed class cannot be imported or has the wrong identity.
+  :raises ValueError: When the class cannot be imported, has the wrong identity, or a production
+    payload is not resident on exactly one CUDA device with verified installed provenance.
   """
 
+  observed = _runtime_flashinfer_provenance(observed_provenance, allow_unverified)
   if weights_cls is None:
     try:
       api = importlib.import_module(f"{_MULTI_HEAD_PACKAGE}.api")
       weights_cls = getattr(api, "MultiHeadLatentMoEWeights")
     except (ImportError, AttributeError) as exc:
       raise ValueError("FlashInfer MultiHeadLatentMoEWeights is unavailable") from exc
+  if not allow_unverified:
     class_ref = f"{weights_cls.__module__}:{weights_cls.__qualname__}"
     if class_ref != MAGI2_PACKED_CLASS_REF:
       raise ValueError(f"packed class identity mismatch: expected {MAGI2_PACKED_CLASS_REF}, got "
                        f"{class_ref}")
+    devices = {tensor.device for tensor in payload.values()}
+    if len(devices) != 1:
+      raise ValueError("real packed MAGI-2 weights require all payload tensors on one CUDA device")
+    payload_device = next(iter(devices))
+    if payload_device.type != "cuda":
+      raise ValueError("real packed MAGI-2 weights require CUDA payload tensors")
+    validate_magi2_packed_entry(entry, device=payload_device, observed_provenance=observed)
   geometry = _entry_geometry(entry)
   experts = tuple(payload[f"expert_{index}"] for index in range(len(MAGI2_PACKED_EXPERT_NAMES)))
   return weights_cls(
@@ -981,8 +1048,10 @@ def _adopt_or_check_geometry(module: nn.Module, geometry: Mapping[str, int]) -> 
     "tp_rank": getattr(module, "tp_rank", None),
   }
   if sharded:
-    mismatched = {name: (current[name], geometry[name]) for name in geometry
-                  if name in current and current[name] != geometry[name]}
+    mismatched = {
+      name: (current[name], geometry[name])
+      for name in geometry if name in current and current[name] != geometry[name]
+    }
     if mismatched:
       raise ValueError(f"packed shell geometry disagrees with the manifest: {mismatched}")
     module._is_tp_sharded = True
@@ -1007,9 +1076,13 @@ def _adopt_or_check_geometry(module: nn.Module, geometry: Mapping[str, int]) -> 
   module._is_tp_sharded = True
 
 
-def from_packed(module: nn.Module, entry: Mapping[str, Any],
-                payload: Mapping[str, torch.Tensor], *, device=None,
-                weights_cls=None) -> nn.Module:
+def from_packed(module: nn.Module,
+                entry: Mapping[str, Any],
+                payload: Mapping[str, torch.Tensor],
+                *,
+                device=None,
+                weights_cls=None,
+                allow_unverified: bool = False) -> nn.Module:
   """Load one packed FlashInfer NVFP4 MoE layer into a packed shell.
 
   Registers the seven packed tensors as non-persistent buffers, rebuilds the FlashInfer packed
@@ -1020,8 +1093,9 @@ def from_packed(module: nn.Module, entry: Mapping[str, Any],
   :param entry: Packed layer manifest (standalone artifact shape or canonical builder shape).
   :param payload: Mapping with keys ``router3``, ``bias``, ``expert_0`` .. ``expert_4``.
   :param device: Optional target device for the packed tensors; meta is rejected.
-  :param weights_cls: Optional injected packed class for CPU schema tests; by default the real
-    fixed FlashInfer class is imported and verified against the installed build.
+  :param weights_cls: Optional packed class. Injection does not bypass installed provenance,
+    class identity or single-CUDA-device validation in the production default.
+  :param allow_unverified: Explicit CPU-test-only exemption for fake classes and host payloads.
   :returns: The loaded module.
   :raises ValueError: On schema/geometry/provenance/tensor mismatch or a non-packed module.
   """
@@ -1043,12 +1117,8 @@ def from_packed(module: nn.Module, entry: Mapping[str, Any],
     if getattr(module, attr, None):
       raise ValueError(f"packed MAGI-2 MoE cannot carry generic quantization state {attr}")
 
-  observed = None
-  if weights_cls is None:
-    observed = installed_flashinfer_provenance()
-    validate_flashinfer_provenance(observed)
-  geometry = validate_magi2_packed_entry(entry, device=device,
-                                         observed_provenance=observed)
+  observed = _runtime_flashinfer_provenance(allow_unverified=allow_unverified)
+  geometry = validate_magi2_packed_entry(entry, device=device, observed_provenance=observed)
   validated = validate_magi2_packed_tensors(entry, payload, check_alignment=False)
   recipe = _entry_recipe(entry)
   module_recipe = {
@@ -1094,7 +1164,7 @@ def from_packed(module: nn.Module, entry: Mapping[str, Any],
       for key, tensor in validated.items()
     }
   validated = validate_magi2_packed_tensors(entry, validated)
-  if observed is not None:
+  if not allow_unverified:
     devices = {tensor.device for tensor in validated.values()}
     if len(devices) != 1:
       raise ValueError("real packed MAGI-2 load requires all payload tensors on one CUDA device")
@@ -1107,17 +1177,23 @@ def from_packed(module: nn.Module, entry: Mapping[str, Any],
   for key in MAGI2_PACKED_PAYLOAD_KEYS:
     module.register_buffer(key, validated[key].detach(), persistent=False)
   stored = payload_from_module(module)
-  packed_object = build_packed_weights(entry, stored, weights_cls=weights_cls)
+  packed_object = build_packed_weights(
+    entry,
+    stored,
+    weights_cls=weights_cls,
+    allow_unverified=allow_unverified,
+    observed_provenance=observed,
+  )
   module._magi2_packed_entry = copy.deepcopy(dict(entry))
   module._magi2_weights_cls = weights_cls
+  module._magi2_allow_unverified = allow_unverified
   module._magi2_packed_weights = packed_object
   module.magi2_packed_ready = True
   assert_packed_ready(module)
   return module
 
 
-def apply_packed_to_module(module: nn.Module, fn, *, recurse: bool = True,
-                           super_apply=None):
+def apply_packed_to_module(module: nn.Module, fn, *, recurse: bool = True, super_apply=None):
   """``_apply`` hook for loaded packed MoE shells: device moves only, never dtype casts.
 
   :param module: Loaded packed MoE module.
@@ -1149,7 +1225,11 @@ def apply_packed_to_module(module: nn.Module, fn, *, recurse: bool = True,
     raise ValueError(
       f"packed MAGI-2 MoE buffers ended on multiple devices: {sorted(map(str, devices))}")
   module._magi2_packed_weights = build_packed_weights(
-    entry, after, weights_cls=getattr(module, "_magi2_weights_cls", None))
+    entry,
+    after,
+    weights_cls=getattr(module, "_magi2_weights_cls", None),
+    allow_unverified=getattr(module, "_magi2_allow_unverified", False),
+  )
   return applied
 
 
@@ -1172,8 +1252,7 @@ def run_packed_experts(module: nn.Module, x_heads: torch.Tensor) -> torch.Tensor
     raise RuntimeError("packed MAGI-2 experts require a CUDA input tensor")
   if x_heads.dtype != torch.bfloat16:
     raise RuntimeError(f"packed MAGI-2 experts require BF16 input, got {x_heads.dtype}")
-  if x_heads.ndim != 3 or tuple(x_heads.shape[1:]) != (
-      module.local_heads, module.d_head):
+  if x_heads.ndim != 3 or tuple(x_heads.shape[1:]) != (module.local_heads, module.d_head):
     raise ValueError(f"packed MAGI-2 experts expect [T, {module.local_heads}, {module.d_head}], "
                      f"got {tuple(x_heads.shape)}")
   x_heads = x_heads.contiguous()
@@ -1233,8 +1312,7 @@ def load_magi2_packed_tensors(path) -> Dict[str, torch.Tensor]:
   return {key: tensors[key] for key in MAGI2_PACKED_PAYLOAD_KEYS}
 
 
-def load_magi2_packed_artifact(manifest_path, *, weights_path=None,
-                               verify_weights: bool = True):
+def load_magi2_packed_artifact(manifest_path, *, weights_path=None, verify_weights: bool = True):
   """Load a standalone packed layer manifest plus its safetensors payload.
 
   :param manifest_path: Path to the JSON layer manifest.
@@ -1297,19 +1375,27 @@ def build_magi2_packed_component_block(entries: Mapping[str, Mapping[str, Any]])
       "directory_digest": MAGI2_FLASHINFER_DIR_DIGEST,
       "directory_files": dict(MAGI2_FLASHINFER_FILES),
     },
-    "layers": {str(path): copy.deepcopy(dict(entry)) for path, entry in entries.items()},
+    "layers": {
+      str(path): copy.deepcopy(dict(entry))
+      for path, entry in entries.items()
+    },
   }
   return block
 
 
-def validate_magi2_packed_component_block(block: Mapping[str, Any], *, device=None,
-                                          observed_provenance: Mapping[str, Any] = None) -> None:
+def validate_magi2_packed_component_block(block: Mapping[str, Any],
+                                          *,
+                                          device=None,
+                                          observed_provenance: Mapping[str, Any] = None,
+                                          allow_unverified: bool = False) -> None:
   """Validate a ``magi2_packed`` component block and every layer entry.
 
   :param block: Component block from :func:`build_magi2_packed_component_block` (or an artifact
     manifest with ``layers``).
   :param device: Optional target device forwarded to the layer entry checks.
-  :param observed_provenance: Optional observed FlashInfer provenance for the real runtime.
+  :param observed_provenance: Optional observed FlashInfer provenance. By default the installed
+    build is inspected; passing a fake class elsewhere never disables this check.
+  :param allow_unverified: Explicit CPU-test-only exemption when no observed provenance is given.
   :raises ValueError: On a generic ``tp_plan``, missing/inconsistent provenance, recipe or geometry.
   """
 
@@ -1318,6 +1404,7 @@ def validate_magi2_packed_component_block(block: Mapping[str, Any], *, device=No
   assert_no_generic_tp_plan(block)
   if not isinstance(block, Mapping):
     raise ValueError("magi2_packed component block must be a mapping")
+  observed_provenance = _runtime_flashinfer_provenance(observed_provenance, allow_unverified)
   if block.get("format_version") != MAGI2_PACKED_FORMAT_VERSION:
     raise ValueError(f"unsupported magi2_packed format_version {block.get('format_version')!r}")
   if block.get("serialization") != MAGI2_PACKED_SERIALIZATION:

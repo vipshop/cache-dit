@@ -51,6 +51,15 @@ def test_tp1_binding_is_identity():
     assert torch.equal(bound[key], tensor), key
 
 
+def test_binding_forwards_sp_size_to_geometry_validation():
+  """SP>1 is rejected by the public binding builder before any source slicing."""
+
+  config = tiny_config()
+  build_formal_source_binding(config, 1, 0, sp_size=1)
+  with pytest.raises(NotImplementedError, match="SP=1"):
+    build_formal_source_binding(config, 1, 0, sp_size=2)
+
+
 def test_tp8_binding_matches_sharded_model_byte_exact():
   """TP8 binding applied to full weights equals ``shard_for_tp`` state bytes for every rank."""
 
@@ -66,6 +75,9 @@ def test_tp8_binding_matches_sharded_model_byte_exact():
     sharded.shard_for_tp(group)
     records = build_formal_source_binding(config, 8, rank)
     bound = apply_formal_binding(records, snapshot)
+    for record in records:
+      if len(record.slices) == 1 and record.slices[0].col_range is not None:
+        assert bound[record.target_key].is_contiguous(), record.target_key
     state = sharded.state_dict()
     assert set(bound) == set(state)
     for key, local in state.items():
@@ -149,10 +161,9 @@ def test_binding_concat_order_is_modality_major_then_segment_order():
 
   linear_g = records["block.layers.0.attention.linear_g.weight"]
   local_heads = config.num_heads_q // 8
-  assert [item.row_range for item in linear_g.slices] == [
-    (modality * config.num_heads_q + rank * local_heads,
-     modality * config.num_heads_q + (rank + 1) * local_heads) for modality in range(3)
-  ]
+  assert [item.row_range for item in linear_g.slices
+          ] == [(modality * config.num_heads_q + rank * local_heads,
+                 modality * config.num_heads_q + (rank + 1) * local_heads) for modality in range(3)]
   assert linear_g.target_dtype == "torch.float32"
 
 
@@ -163,21 +174,19 @@ def test_binding_keeps_fp32_whitelist_and_full_sinks():
   records = {record.source_key: record for record in build_formal_source_binding(config, 8, 6)}
   full_width = config.virtual_width
   replicated = {
-    "pre_adapter.video_embedder.weight": ((full_width, config.video_in_channels),
-                                          "torch.float32"),
+    "pre_adapter.video_embedder.weight": ((full_width, config.video_in_channels), "torch.float32"),
     "pre_adapter.text_embedder.bias": ((full_width, ), "torch.float32"),
-    "post_adapter.final_linear_audio.weight": ((config.audio_in_channels, full_width),
-                                               "torch.float32"),
+    "post_adapter.final_linear_audio.weight":
+    ((config.audio_in_channels, full_width), "torch.float32"),
     "block.layers.0.attention.sinks": ((config.num_heads_q, ), "torch.float32"),
     "block.layers.2.attention.q_norm.weight": ((config.head_dim, ), "torch.float32"),
     "block.layers.0.attention.pre_norm.weight": ((3 * config.hidden_size, ), "torch.float32"),
     "block.layers.2.mlp.pre_norm.weight": ((3 * config.hidden_size, ), "torch.float32"),
-    "block.layers.0.mhc_attn.proj.weight": ((3 * (2 * config.num_streams +
-                                                  config.num_streams**2),
-                                             config.num_streams * config.hidden_size),
-                                            "torch.float32"),
-    "block.layers.0.mhc_mlp.bias": ((2 * config.num_streams + config.num_streams**2, ),
-                                    "torch.float32"),
+    "block.layers.0.mhc_attn.proj.weight":
+    ((3 * (2 * config.num_streams + config.num_streams ** 2),
+      config.num_streams * config.hidden_size), "torch.float32"),
+    "block.layers.0.mhc_mlp.bias":
+    ((2 * config.num_streams + config.num_streams ** 2, ), "torch.float32"),
   }
   for key, (shape, dtype) in replicated.items():
     record = records[key]
@@ -244,9 +253,8 @@ def test_real_formal_config_metadata_coverage_856():
   for key in expected:
     if key.startswith(("pre_adapter.", "post_adapter.")):
       counts["adapter"] += 1
-    elif any(token in key for token in (".mlp.moe_mlp.", ".mlp.split_linear.",
-                                        ".mlp.merge_linear.", ".mlp.shared_",
-                                        ".mlp.modality_")):
+    elif any(token in key for token in (".mlp.moe_mlp.", ".mlp.split_linear.", ".mlp.merge_linear.",
+                                        ".mlp.shared_", ".mlp.modality_")):
       counts["moe"] += 1
     elif ".mlp.gate_up_proj." in key or ".mlp.down_proj." in key:
       counts["dense"] += 1

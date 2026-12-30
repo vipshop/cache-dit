@@ -107,8 +107,11 @@ def _resolve_dtype(name: str) -> torch.dtype:
   return dtype
 
 
-def validate_formal_tp_geometry(config: Magi2FormalConfig, tp_size: int, *,
-                                require_formal_tp: bool = False, sp_size: int = 1) -> None:
+def validate_formal_tp_geometry(config: Magi2FormalConfig,
+                                tp_size: int,
+                                *,
+                                require_formal_tp: bool = False,
+                                sp_size: int = 1) -> None:
   """Validate the formal TP geometry before any module mutation.
 
   :param config: Formal architecture config.
@@ -151,8 +154,13 @@ def validate_formal_tp_geometry(config: Magi2FormalConfig, tp_size: int, *,
       raise ValueError(f"{name}={width} must divide by TP={tp_size}")
 
 
-def _column_slices(full_rows_per_modality: int, num_modality: int, splits, tp_size: int,
-                   tp_rank: int, *, base_offset: int = 0):
+def _column_slices(full_rows_per_modality: int,
+                   num_modality: int,
+                   splits,
+                   tp_size: int,
+                   tp_rank: int,
+                   *,
+                   base_offset: int = 0):
   """Return row slices of a column-parallel grouped weight.
 
   :param full_rows_per_modality: Full output rows of one modality block.
@@ -184,13 +192,12 @@ def _column_slices(full_rows_per_modality: int, num_modality: int, splits, tp_si
   return collected, local_per_modality
 
 
-def _grouped_column_record(source_key: str, full_rows_per_modality: int, num_modality: int,
-                           splits, in_features: int, tp_size: int, tp_rank: int,
-                           dtype: torch.dtype, transform: str) -> FormalBindingRecord:
+def _grouped_column_record(source_key: str, full_rows_per_modality: int, num_modality: int, splits,
+                           in_features: int, tp_size: int, tp_rank: int, dtype: torch.dtype,
+                           transform: str) -> FormalBindingRecord:
   """Build one grouped column-parallel weight record."""
 
-  slices, local_out = _column_slices(full_rows_per_modality, num_modality, splits, tp_size,
-                                     tp_rank)
+  slices, local_out = _column_slices(full_rows_per_modality, num_modality, splits, tp_size, tp_rank)
   return FormalBindingRecord(
     source_key=source_key,
     slices=tuple(slices),
@@ -238,7 +245,9 @@ def _row_record(source_key: str, num_modality: int, out_features: int, in_featur
   )
 
 
-def _copy_record(source_key: str, shape: Tuple[int, ...], dtype: torch.dtype,
+def _copy_record(source_key: str,
+                 shape: Tuple[int, ...],
+                 dtype: torch.dtype,
                  transform: str = "copy") -> FormalBindingRecord:
   """Build a replicated full-copy record."""
 
@@ -267,29 +276,35 @@ def _layer_source_records(config: Magi2FormalConfig, layer_index: int, tp_size: 
   records = []
 
   attention = f"{prefix}.attention"
-  records.append(_copy_record(f"{attention}.pre_norm.weight", (num_modality * hidden, ),
-                              torch.float32))
-  records.append(_copy_record(f"{attention}.q_norm.weight", (num_modality * head_dim, ),
-                              torch.float32))
-  records.append(_copy_record(f"{attention}.k_norm.weight", (num_modality * head_dim, ),
-                              torch.float32))
+  records.append(
+    _copy_record(f"{attention}.pre_norm.weight", (num_modality * hidden, ), torch.float32))
+  records.append(
+    _copy_record(f"{attention}.q_norm.weight", (num_modality * head_dim, ), torch.float32))
+  records.append(
+    _copy_record(f"{attention}.k_norm.weight", (num_modality * head_dim, ), torch.float32))
   # Sinks stay full FP32 on every rank; forward selects the local head slice.
   records.append(_copy_record(f"{attention}.sinks", (config.num_heads_q, ), torch.float32))
   records.append(
-    _grouped_column_record(f"{attention}.linear_g.weight", config.num_heads_q, num_modality,
-                           None, hidden, tp_size, tp_rank, torch.float32, "grouped_column"))
+    _grouped_column_record(f"{attention}.linear_g.weight", config.num_heads_q, num_modality, None,
+                           hidden, tp_size, tp_rank, torch.float32, "grouped_column"))
   records.append(
     _grouped_column_record(f"{attention}.linear_qkv.weight", q_size + 2 * kv_size, num_modality,
                            (q_size, kv_size, kv_size), hidden, tp_size, tp_rank, torch.bfloat16,
                            "grouped_qkv_column"))
   records.append(
-    _row_record(f"{attention}.linear_proj.weight", num_modality, hidden, q_size, tp_size, tp_rank,
-                torch.bfloat16, grouped=True))
+    _row_record(f"{attention}.linear_proj.weight",
+                num_modality,
+                hidden,
+                q_size,
+                tp_size,
+                tp_rank,
+                torch.bfloat16,
+                grouped=True))
 
   for branch in ("attn", "mlp"):
     mhc = f"{prefix}.mhc_{branch}"
-    records.append(_copy_record(f"{mhc}.proj.weight", (num_modality * mhc_out, n * hidden),
-                                torch.float32))
+    records.append(
+      _copy_record(f"{mhc}.proj.weight", (num_modality * mhc_out, n * hidden), torch.float32))
     records.append(_copy_record(f"{mhc}.bias", (mhc_out, ), torch.float32))
 
   mlp = f"{prefix}.mlp"
@@ -301,23 +316,45 @@ def _layer_source_records(config: Magi2FormalConfig, layer_index: int, tp_size: 
     head_start = tp_rank * local_heads
     row_range = (head_start * moe.num_experts, (head_start + local_heads) * moe.num_experts)
     records.append(_copy_record(f"{mlp}.pre_norm.weight", (3 * hidden, ), torch.float32))
-    records.append(_plain_column_record(f"{mlp}.split_linear.weight", config.moe_width, hidden,
-                                        tp_size, tp_rank, torch.bfloat16))
-    records.append(_row_record(f"{mlp}.merge_linear.weight", 1, hidden, config.moe_width, tp_size,
-                               tp_rank, torch.bfloat16, grouped=False))
+    records.append(
+      _plain_column_record(f"{mlp}.split_linear.weight", config.moe_width, hidden, tp_size, tp_rank,
+                           torch.bfloat16))
+    records.append(
+      _row_record(f"{mlp}.merge_linear.weight",
+                  1,
+                  hidden,
+                  config.moe_width,
+                  tp_size,
+                  tp_rank,
+                  torch.bfloat16,
+                  grouped=False))
     shared = moe.shared_expert_intermediate_size
     records.append(
       _grouped_column_record(f"{mlp}.shared_gate_up_proj.weight", 2 * shared, 1, (shared, shared),
                              hidden, tp_size, tp_rank, torch.bfloat16, "grouped_column"))
-    records.append(_row_record(f"{mlp}.shared_down_proj.weight", 1, hidden, shared, tp_size,
-                               tp_rank, torch.bfloat16, grouped=False))
+    records.append(
+      _row_record(f"{mlp}.shared_down_proj.weight",
+                  1,
+                  hidden,
+                  shared,
+                  tp_size,
+                  tp_rank,
+                  torch.bfloat16,
+                  grouped=False))
     specific = moe.modality_specific_expert_intermediate_size
     records.append(
       _grouped_column_record(f"{mlp}.modality_gate_up_proj.weight", 2 * specific, 3,
                              (specific, specific), hidden, tp_size, tp_rank, torch.bfloat16,
                              "grouped_column"))
-    records.append(_row_record(f"{mlp}.modality_down_proj.weight", 3, hidden, specific, tp_size,
-                               tp_rank, torch.bfloat16, grouped=True))
+    records.append(
+      _row_record(f"{mlp}.modality_down_proj.weight",
+                  3,
+                  hidden,
+                  specific,
+                  tp_size,
+                  tp_rank,
+                  torch.bfloat16,
+                  grouped=True))
     expert_target_rows = local_heads * moe.num_experts
     records.append(
       FormalBindingRecord(
@@ -357,19 +394,28 @@ def _layer_source_records(config: Magi2FormalConfig, layer_index: int, tp_size: 
       ))
   else:
     intermediate = config.intermediate_size
-    records.append(_copy_record(f"{mlp}.pre_norm.weight", (num_modality * hidden, ),
-                                torch.float32))
+    records.append(_copy_record(f"{mlp}.pre_norm.weight", (num_modality * hidden, ), torch.float32))
     records.append(
       _grouped_column_record(f"{mlp}.gate_up_proj.weight", 2 * intermediate, num_modality,
-                             (intermediate, intermediate), hidden, tp_size, tp_rank,
-                             torch.bfloat16, "grouped_column"))
-    records.append(_row_record(f"{mlp}.down_proj.weight", num_modality, hidden, intermediate,
-                               tp_size, tp_rank, torch.bfloat16, grouped=True))
+                             (intermediate, intermediate), hidden, tp_size, tp_rank, torch.bfloat16,
+                             "grouped_column"))
+    records.append(
+      _row_record(f"{mlp}.down_proj.weight",
+                  num_modality,
+                  hidden,
+                  intermediate,
+                  tp_size,
+                  tp_rank,
+                  torch.bfloat16,
+                  grouped=True))
   return records
 
 
-def build_formal_source_binding(config: Magi2FormalConfig, tp_size: int,
-                                tp_rank: int) -> Tuple[FormalBindingRecord, ...]:
+def build_formal_source_binding(config: Magi2FormalConfig,
+                                tp_size: int,
+                                tp_rank: int,
+                                *,
+                                sp_size: int = 1) -> Tuple[FormalBindingRecord, ...]:
   """Build the model-owned source slicing records for one TP rank.
 
   For ``tp_size == 1`` every source key is a full ``copy`` (identity); for ``tp_size > 1`` each
@@ -378,13 +424,14 @@ def build_formal_source_binding(config: Magi2FormalConfig, tp_size: int,
   :param config: Formal architecture config.
   :param tp_size: Tensor-parallel degree.
   :param tp_rank: Tensor-parallel rank in ``[0, tp_size)``.
+  :param sp_size: Sequence-parallel degree; forwarded to the formal geometry validator.
   :returns: Records sorted by ``source_key``.
   :raises ValueError: On an invalid rank or sharded width.
   """
 
   if tp_size < 1 or not 0 <= tp_rank < tp_size:
     raise ValueError(f"invalid tp_rank {tp_rank} for tp_size {tp_size}")
-  validate_formal_tp_geometry(config, tp_size)
+  validate_formal_tp_geometry(config, tp_size, sp_size=sp_size)
 
   if tp_size == 1:
     records = []
@@ -394,19 +441,24 @@ def build_formal_source_binding(config: Magi2FormalConfig, tp_size: int,
 
   records = []
   width = config.virtual_width
-  records.append(_copy_record("pre_adapter.video_embedder.weight",
-                              (width, config.video_in_channels), torch.float32))
+  records.append(
+    _copy_record("pre_adapter.video_embedder.weight", (width, config.video_in_channels),
+                 torch.float32))
   records.append(_copy_record("pre_adapter.video_embedder.bias", (width, ), torch.float32))
-  records.append(_copy_record("pre_adapter.text_embedder.weight",
-                              (width, config.text_in_channels), torch.float32))
+  records.append(
+    _copy_record("pre_adapter.text_embedder.weight", (width, config.text_in_channels),
+                 torch.float32))
   records.append(_copy_record("pre_adapter.text_embedder.bias", (width, ), torch.float32))
-  records.append(_copy_record("pre_adapter.audio_embedder.weight",
-                              (width, config.audio_in_channels), torch.float32))
+  records.append(
+    _copy_record("pre_adapter.audio_embedder.weight", (width, config.audio_in_channels),
+                 torch.float32))
   records.append(_copy_record("pre_adapter.audio_embedder.bias", (width, ), torch.float32))
-  records.append(_copy_record("post_adapter.final_linear_video.weight",
-                              (config.video_in_channels, width), torch.float32))
-  records.append(_copy_record("post_adapter.final_linear_audio.weight",
-                              (config.audio_in_channels, width), torch.float32))
+  records.append(
+    _copy_record("post_adapter.final_linear_video.weight", (config.video_in_channels, width),
+                 torch.float32))
+  records.append(
+    _copy_record("post_adapter.final_linear_audio.weight", (config.audio_in_channels, width),
+                 torch.float32))
   for layer_index in range(config.num_layers):
     records.extend(_layer_source_records(config, layer_index, tp_size, tp_rank))
   return tuple(sorted(records, key=lambda record: record.source_key))
@@ -428,8 +480,7 @@ def expected_formal_source_shapes(config: Magi2FormalConfig) -> Dict[str, Tuple[
   q_size = config.num_heads_q * head_dim
   kv_size = config.num_heads_kv * head_dim
 
-  shapes["pre_adapter.video_embedder.weight"] = ((width, config.video_in_channels),
-                                                 torch.float32)
+  shapes["pre_adapter.video_embedder.weight"] = ((width, config.video_in_channels), torch.float32)
   shapes["pre_adapter.video_embedder.bias"] = ((width, ), torch.float32)
   shapes["pre_adapter.text_embedder.weight"] = ((width, config.text_in_channels), torch.float32)
   shapes["pre_adapter.text_embedder.bias"] = ((width, ), torch.float32)
@@ -450,10 +501,9 @@ def expected_formal_source_shapes(config: Magi2FormalConfig) -> Dict[str, Tuple[
     shapes[f"{attention}.sinks"] = ((config.num_heads_q, ), torch.float32)
     shapes[f"{attention}.linear_g.weight"] = ((num_modality * config.num_heads_q, hidden),
                                               torch.float32)
-    shapes[f"{attention}.linear_qkv.weight"] = (
-      (num_modality * (q_size + 2 * kv_size), hidden), torch.bfloat16)
-    shapes[f"{attention}.linear_proj.weight"] = ((num_modality * hidden, q_size),
-                                                 torch.bfloat16)
+    shapes[f"{attention}.linear_qkv.weight"] = ((num_modality * (q_size + 2 * kv_size), hidden),
+                                                torch.bfloat16)
+    shapes[f"{attention}.linear_proj.weight"] = ((num_modality * hidden, q_size), torch.bfloat16)
     for branch in ("attn", "mlp"):
       mhc = f"{prefix}.mhc_{branch}"
       shapes[f"{mhc}.proj.weight"] = ((num_modality * mhc_out, n * hidden), torch.float32)
@@ -470,12 +520,10 @@ def expected_formal_source_shapes(config: Magi2FormalConfig) -> Dict[str, Tuple[
       shapes[f"{mlp}.merge_linear.weight"] = ((hidden, config.moe_width), torch.bfloat16)
       shapes[f"{mlp}.shared_gate_up_proj.weight"] = ((2 * shared, hidden), torch.bfloat16)
       shapes[f"{mlp}.shared_down_proj.weight"] = ((hidden, shared), torch.bfloat16)
-      shapes[f"{mlp}.modality_gate_up_proj.weight"] = ((3 * 2 * specific, hidden),
-                                                       torch.bfloat16)
+      shapes[f"{mlp}.modality_gate_up_proj.weight"] = ((3 * 2 * specific, hidden), torch.bfloat16)
       shapes[f"{mlp}.modality_down_proj.weight"] = ((3 * hidden, specific), torch.bfloat16)
       expert_rows = moe.num_heads * moe.num_experts
-      shapes[f"{mlp}.moe_mlp.W_gate_up"] = ((expert_rows, 2 * d_expert, d_head),
-                                            torch.bfloat16)
+      shapes[f"{mlp}.moe_mlp.W_gate_up"] = ((expert_rows, 2 * d_expert, d_head), torch.bfloat16)
       shapes[f"{mlp}.moe_mlp.W_down"] = ((expert_rows, d_head, d_expert), torch.bfloat16)
       shapes[f"{mlp}.moe_mlp.router.weight"] = ((expert_rows, d_head), torch.float32)
       shapes[f"{mlp}.moe_mlp.router.expert_bias"] = ((expert_rows, ), torch.float32)
@@ -484,8 +532,7 @@ def expected_formal_source_shapes(config: Magi2FormalConfig) -> Dict[str, Tuple[
       shapes[f"{mlp}.pre_norm.weight"] = ((num_modality * hidden, ), torch.float32)
       shapes[f"{mlp}.gate_up_proj.weight"] = ((num_modality * 2 * intermediate, hidden),
                                               torch.bfloat16)
-      shapes[f"{mlp}.down_proj.weight"] = ((num_modality * hidden, intermediate),
-                                           torch.bfloat16)
+      shapes[f"{mlp}.down_proj.weight"] = ((num_modality * hidden, intermediate), torch.bfloat16)
   return shapes
 
 
@@ -520,7 +567,8 @@ def _apply_slice(source: torch.Tensor, item: FormalSlice) -> torch.Tensor:
 
 def apply_formal_binding(records: Iterable[FormalBindingRecord],
                          source_tensors: Mapping[str, torch.Tensor],
-                         *, strict: bool = True) -> Dict[str, torch.Tensor]:
+                         *,
+                         strict: bool = True) -> Dict[str, torch.Tensor]:
   """Apply binding records to in-memory full source tensors (tests / converter oracle).
 
   :param records: Records from :func:`build_formal_source_binding`.
@@ -545,6 +593,8 @@ def apply_formal_binding(records: Iterable[FormalBindingRecord],
     pieces = [_apply_slice(source, item) for item in record.slices]
     if len(pieces) == 1:
       local = pieces[0]
+      if record.slices[0].col_range is not None:
+        local = local.contiguous()
     elif all(item.col_range is None for item in record.slices):
       local = torch.cat(pieces, dim=0)
     elif all(item.row_range is None for item in record.slices):
