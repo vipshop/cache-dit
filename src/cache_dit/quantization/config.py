@@ -808,6 +808,8 @@ class QuantizeConfig:
   _auto_precision_has_nvfp4: bool = dataclasses.field(default=False, repr=False)
 
   def __post_init__(self):
+    if type(self._auto_precision_has_nvfp4) is not bool:
+      raise TypeError("_auto_precision_has_nvfp4 is internal and must be a bool.")
     # Accept a plain dict from CLI/JSON callers; `None` keeps the feature off.
     if isinstance(self.observer, dict):
       self.observer = QuantizationObserverConfig(**self.observer)
@@ -1181,7 +1183,7 @@ class QuantizeConfig:
     """
 
     for key, value in kwargs.items():
-      if hasattr(self, key) and value is not None:
+      if hasattr(self, key) and not key.startswith("_") and value is not None:
         setattr(self, key, value)
     self.__post_init__()
     return self
@@ -1321,6 +1323,6 @@ class QuantizeConfig:
 
     valid_kwargs = {}
     for key, value in kwargs.items():
-      if key in cls.__dataclass_fields__:
+      if key in cls.__dataclass_fields__ and not key.startswith("_"):
         valid_kwargs[key] = value
     return cls(**valid_kwargs)
