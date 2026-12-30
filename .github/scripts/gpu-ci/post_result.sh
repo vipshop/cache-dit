@@ -2,9 +2,10 @@
 # Post or update the sticky GPU CI result comment on a pull request, and complete the
 # "GPU CI / matrix" Check Run created by gate.sh when CHECK_RUN_ID is set.
 # Runs on ubuntu-latest with pull-requests: write and checks: write; never executes PR
-# code. Summary text comes from PR runtime logs: the comment wraps it in a backtick fence
-# sized larger than any backtick run inside it, and the Check Run summary escapes HTML and
-# link brackets and is bounded well below the 65535-character API limit.
+# code. The sticky comment renders summary.md as GFM Markdown so its table renders
+# (run_matrix.py confines log-derived fields to inline code spans and strips control
+# characters). The Check Run summary still escapes HTML and link brackets as
+# defense-in-depth; both outputs stay well below GitHub's size limits.
 set -euo pipefail
 
 : "${GH_TOKEN:?GH_TOKEN is required}"
@@ -43,25 +44,21 @@ summary_file="${RESULTS_DIR:-}/summary.md"
   echo
   if [ -n "${RESULTS_DIR:-}" ] && [ -f "$summary_file" ]; then
     python3 - "$summary_file" "$MAX_BODY_CHARS" <<'PY'
-import pathlib, re, sys
+import pathlib, sys
 
 text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-limit = int(sys.argv[2])
-text = text.replace("<!--", "< !--").replace("-->", "-- >")
-if len(text) > 40000:
-  text = text[:40000] + "\n... (summary truncated; see run artifacts) ...\n"
-max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
-fence = "`" * max(3, max_ticks + 1)
-# Bound the text before printing the fence pair so the closing fence is never cut.
-budget = limit - 800 - 2 * len(fence)
-if 2 * len(fence) + 800 >= limit:
-  print("Summary omitted from comment because of an unusually long backtick run; see run artifacts.")
-else:
-  if len(text) > budget:
-    text = text[:budget] + "\n... (summary truncated; see run artifacts) ...\n"
-  print(fence)
-  print(text)
-  print(fence)
+text = text.replace("\x00", "").strip()
+if not text:
+  print("Matrix summary was empty; check the workflow run logs.")
+  sys.exit(0)
+budget = int(sys.argv[2]) - 800
+if len(text) > budget:
+  # Cut on a row boundary so inline code spans (closed on their own line) are
+  # never split, and keep the note out of the GFM table via a blank line.
+  cut = text.rfind("\n", 0, budget)
+  end = cut if cut > 0 else budget
+  text = text[:end] + "\n\n... (summary truncated; see run artifacts) ...\n"
+print(text)
 PY
   else
     echo "Matrix summary was not produced (setup or build stage may have failed, or the job was cancelled). Check the workflow run logs."

@@ -808,6 +808,26 @@ def _json_safe(value):
   return value
 
 
+def _inline_code(text, escape_pipe=False):
+  """Wrap untrusted text in a single-line CommonMark inline code span.
+
+  Log-derived values sit inside ``<code>`` on GitHub, so HTML tags, links and
+  ``@mentions`` in them stay literal text instead of rendering as active markup.
+
+  :param text: Raw text, possibly containing backticks, HTML or newlines.
+  :param escape_pipe: Escape ``|`` for use inside a GFM table row.
+  :returns: Inline code span string that renders as literal text.
+  """
+  clean = re.sub(r"[\x00-\x1f\x7f]", "", " ".join(str(text).split())) or "-"
+  max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", clean)), default=0)
+  if escape_pipe:
+    clean = clean.replace("|", "\\|")
+  ticks = "`" * (max_ticks + 1)
+  if clean.startswith("`") or clean.endswith("`"):
+    return f"{ticks} {clean} {ticks}"
+  return f"{ticks}{clean}{ticks}"
+
+
 def write_summary(records, out_dir, context):
   """Write summary.json and summary.md for all executed/planned cells.
 
@@ -823,15 +843,16 @@ def write_summary(records, out_dir, context):
   lines = [
     f"### GPU CI matrix — {'PASS' if all_passed else 'FAIL'}",
     "",
-    f"- Context: `{context}`",
+    f"- Context: {_inline_code(context)}",
     "- All cells run `python -m cache_dit.generate` directly; Ulysses 2 uses the default Ray worker launcher.",
     "- PSNR uses peak=255; `vs` is the reference row (`base` = 1-GPU baseline, `u2base` = Ulysses2 bf16 baseline).",
     "- `Speedup` is vs the 1-GPU baseline and reported for information only (not a gate).",
     "",
-    "| Model | Cell | GPUs | Result | Infer (s) | Speedup | Cache Steps | PSNR (dB) | SSIM | vs | Details |",
-    "|---|---|---|---|---:|---:|---:|---:|---:|---|---|",
+    "| Model | Cell | GPUs | Result | Infer (s) | Speedup | Cache Steps | PSNR (dB) | SSIM | vs |",
+    "|---|---|---|---|---:|---:|---:|---:|---:|---|",
   ]
   by_key = {(r["model"], r["kind"]): r for r in records}
+  detail_rows = []
   for r in records:
     base_rec = by_key.get((r["model"], "baseline"))
     speedup = "-"
@@ -843,12 +864,22 @@ def write_summary(records, out_dir, context):
     elif r["ref"] == "ulysses2_baseline":
       vs = "u2base"
     cs = "-" if r.get("cache_steps") is None else str(r["cache_steps"])
-    details = "; ".join(r["errors"]) if r["errors"] else f"opt=`{r['optimization']}`"
-    details = details.replace("|", "\\|").replace("\n", " ")[:300]
-    lines.append(
-      f"| {r['model']} | {r['kind']} | {r['gpus']} | {r['status']} | "
-      f"{format_float(r.get('inference_time_s'))} | {speedup} | {cs} | "
-      f"{format_float(r['psnr_db'])} | {format_float(r['ssim'], 4)} | {vs} | {details} |")
+    lines.append(f"| {r['model']} | {r['kind']} | {r['gpus']} | {r['status']} | "
+                 f"{format_float(r.get('inference_time_s'))} | {speedup} | {cs} | "
+                 f"{format_float(r['psnr_db'])} | {format_float(r['ssim'], 4)} | {vs} |")
+    if r["errors"]:
+      details = _inline_code("; ".join(r["errors"])[:300], escape_pipe=True)
+    else:
+      details = f"opt={_inline_code(str(r['optimization'])[:300], escape_pipe=True)}"
+    detail_rows.append(f"| {r['cell_id']} | {details} |")
+  lines += [
+    "",
+    "#### Cell details",
+    "",
+    "| Cell | Details |",
+    "|---|---|",
+    *detail_rows,
+  ]
   (out_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
