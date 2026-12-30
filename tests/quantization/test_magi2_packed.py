@@ -822,6 +822,18 @@ def test_sm120_d512_packed_round_trip():
       assert monkeypatch_prepare == []
       assert "W_gate_up" not in vars(shell2) and "W_down" not in vars(shell2)
 
+      # A materialized packed shell supports CUDA -> CPU offload -> CUDA without reprepare/casts.
+      shell2.to("cpu")
+      assert all(getattr(shell2, key).device.type == "cpu" for key in mp.MAGI2_PACKED_PAYLOAD_KEYS)
+      with pytest.raises(RuntimeError, match="CUDA"):
+        mp.run_packed_experts(shell2, x.cpu())
+      shell2.to(device)
+      with torch.no_grad():
+        remigrated = mp.run_packed_experts(shell2, x)
+      torch.cuda.synchronize(device)
+      assert torch.equal(first, remigrated)
+      assert monkeypatch_prepare == []
+
     # Real layer2/rank0 artifact direct load + optional comparison to conversion output.
     artifact_shell = _packed_shell()
     mp.from_packed(artifact_shell, artifact_manifest, artifact_payload, device=device)
