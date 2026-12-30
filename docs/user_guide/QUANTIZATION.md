@@ -751,7 +751,10 @@ cache_dit.quantize(transformer, config)
   must run its forwards on the calling thread: a forward from another thread (a background
   pipeline, a producer thread) installs the dispatchers behind the suspension, and
   quantization then fails closed before continuing because the suspended installer is no
-  longer pending. Only pending cache v2 is suspendable: installed cache
+  longer pending. Every installer that is no longer pending is released before that error is
+  raised (`installed=False`, `released=True`, block forwards restored), so the transaction
+  rollback never meets live block dispatchers; a failing release is attached to the original
+  error as a note and never masks it. Only pending cache v2 is suspendable: installed cache
   v2, cache v1, compiled wrappers and offload surfaces are still rejected before mutation,
   and fused MLP passes stay fail-closed even for pending cache v2. Low-precision conversion,
   calibration, high-precision conversion and fused passes are transactional: a failure
@@ -782,7 +785,9 @@ cache_dit.quantize(transformer, config)
   the exact plan: `high_quant_type` must equal the single native high type of
   `plan.high_layers` (or a known type for an all-low plan), `policy`, `exclude_layers`
   and the numeric report scalars are type-checked and must match the plan's own report
-  copy, and S5 derives the high pass from the plan rather than from the report.
+  copy, and S5 derives the high pass from the plan rather than from the report. S5 also
+  requires the plan's recorded `fp4_kwargs` to equal the FP4 recipe derived from the plan
+  quant types and the config, so the effective quantize config keeps the plan's own recipe.
 - Distributed planning is symmetric across the resolved group and keeps every
   single-process guarantee. Group resolution itself runs inside an `S0-bootstrap`
   symmetric stage on the default world group, so a rank with a malformed
@@ -792,7 +797,9 @@ cache_dit.quantize(transformer, config)
   then gathers every rank's resolved group and validates one partition of the world ranks:
   some ranks staying on the world group while others resolve a subgroup, a group whose
   members disagree about its name, or overlapping/incomplete groups all fail on every rank
-  instead of hanging in a later collective. A planning
+  instead of hanging in a later collective. A native TP group that happens to span the whole
+  world group stays native and is never folded into the world group, so a rank planning on a
+  TP group while its peer plans on the world group is rejected too. A planning
   group smaller than the world group logs a warning for exactly that reason, and a
   deployment that only plans inside a subgroup should initialize its process group with
   an explicit short `init_process_group(timeout=...)` so a missed rank fails fast instead

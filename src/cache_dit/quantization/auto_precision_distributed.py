@@ -156,29 +156,39 @@ def _local_group_resolution(module: Any) -> dict[str, Any]:
 def _group_partition_problems(gathered: list[Any], world_members: tuple[int, ...]) -> list[str]:
   """Return readable problems with the per-rank resolved group partition.
 
-  Every rank reports either ``members=None`` (it stays on the world group) or the members and name
-  of the native TP subgroup it resolved. The only accepted shapes are "every rank stays on the
-  world group" and a complete, disjoint partition of the world ranks into subgroups whose members
-  all report the same ``(group_name, members)`` pair.
+  Every rank reports whether it resolved a native TP group (``native_tp``) together with that
+  group's name and members. A native TP group spanning the whole world group is still a native TP
+  resolution and is never rewritten into a world-group one: the rank would run its stages on
+  communicator A while a peer staying on the world group runs them on communicator B, and both
+  would wait for each other until the process-group timeout. The only accepted shapes are "every
+  rank stays on the world group" and a complete, disjoint partition of the world ranks into native
+  TP groups whose members all report the same ``(group_name, members)`` pair.
 
-  :param gathered: One entry per world rank with ``rank``, ``group_name`` and ``members``.
+  :param gathered: One entry per world rank with ``rank``, ``native_tp``, ``group_name`` and
+    ``members``.
   :param world_members: Global ranks of the default world group.
   :returns: Human readable problem descriptions; empty when the partition is valid.
   """
 
   world_ranks = set(world_members)
-  world_only = sorted(entry["rank"] for entry in gathered if entry["members"] is None)
-  subgroup = sorted(entry["rank"] for entry in gathered if entry["members"] is not None)
-  if world_only and subgroup:
+  native = [entry for entry in gathered if entry.get("native_tp")]
+  world_only = sorted(int(entry["rank"]) for entry in gathered if not entry.get("native_tp"))
+  if world_only and native:
+    native_ranks = sorted(int(entry["rank"]) for entry in native)
     return [
-      f"ranks {subgroup} resolve a native TP subgroup while ranks {world_only} stay on the world "
-      "group; every world rank must resolve the same planning topology"
+      f"ranks {native_ranks} resolve a native TP subgroup while ranks {world_only} stay on the "
+      "world group; every world rank must resolve the same planning topology"
     ]
-  if not subgroup:
+  if not native:
     return []
+  incomplete = sorted(
+    int(entry["rank"]) for entry in native
+    if entry.get("members") is None or entry.get("group_name") is None)
+  if incomplete:
+    return [f"ranks {incomplete} report a native TP group without a group name and member list"]
   problems: list[str] = []
   groups: dict[tuple[int, ...], list[Any]] = {}
-  for entry in gathered:
+  for entry in native:
     groups.setdefault(tuple(int(item) for item in entry["members"]), []).append(entry)
   covered: set[int] = set()
   for members, entries in sorted(groups.items()):
@@ -208,7 +218,9 @@ def _validate_group_partition(world: DistributedContext, description: dict[str, 
 
   The bootstrap only transports failures. A rank that resolves a different topology than its peers
   would otherwise run its stages on the wrong group and hang until the process-group timeout, so
-  every rank gathers the resolved identities and validates the same partition locally.
+  every rank gathers the resolved identities and validates the same partition locally. A native TP
+  group that equals the world group stays native in the exchange: folding it into the world group
+  would accept a world where one rank plans on the TP group and its peer plans on the world group.
 
   :param world: World-group context used for the exchange.
   :param description: This rank's resolved group description.
@@ -220,13 +232,10 @@ def _validate_group_partition(world: DistributedContext, description: dict[str, 
     return
   local = {
     "rank": world.global_rank,
+    "native_tp": bool(description["native_tp"]),
     "group_name": description["group_name"] if description["native_tp"] else None,
     "members": list(description["members"]) if description["native_tp"] else None,
   }
-  if tuple(description["members"]) == tuple(world.members):
-    # A native TP group that covers the whole world group is the world group for the partition.
-    local["group_name"] = None
-    local["members"] = None
   gathered: list[Any] = [None] * world.world_size
   dist.all_gather_object(gathered, local, group=world.group)
   problems = _group_partition_problems(gathered, world.members)

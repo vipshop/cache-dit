@@ -1730,6 +1730,38 @@ def _worker_mixed_topology(rank: int, out_dir: Path) -> dict:
   return result
 
 
+def _worker_world_spanning_tp_mixture(rank: int, out_dir: Path) -> dict:
+  """Rank 0 wraps a TP group equal to the world group while rank 1 has no wrappers at all."""
+
+  import torch.distributed as dist
+
+  from cache_dit.distributed.tensor_parallel import TPGroupRuntime
+  from cache_dit.quantization import quantize
+
+  del out_dir
+  result: dict = {}
+  with _GlooGroup(timeout=30) as group:
+    assert group.world_size == 2
+    first = dist.new_group([0, 1])
+    _install_cpu_native()
+    if rank == 0:
+      runtime = TPGroupRuntime(first)
+      model = _TpModel(runtime, _tp_weights(seed=2024, dim=8)).to(torch.bfloat16).eval()
+    else:
+      model = _oracle_model(seed=5150)
+    failure = None
+    try:
+      quantize(model, _fixed_config(high="float8_per_row", budget=0.6))
+    except BaseException as exc:
+      failure = exc
+    assert isinstance(failure, RuntimeError), failure
+    message = str(failure)
+    assert "S0-bootstrap" in message, message
+    assert "GroupResolutionMismatch" in message, message
+    result["spanning_tp_mixture_error"] = message
+  return result
+
+
 _CASES = {
   "statistics_oracle": _worker_statistics_oracle,
   "stage_failures": _worker_stage_failures,
@@ -1740,6 +1772,7 @@ _CASES = {
   "save_load_replay": _worker_save_load_replay,
   "two_tp_subgroups": _worker_two_tp_subgroups,
   "mixed_topology": _worker_mixed_topology,
+  "world_spanning_tp_mixture": _worker_world_spanning_tp_mixture,
   "malformed_tp_group": _worker_malformed_tp_group,
 }
 
@@ -2069,42 +2102,95 @@ def test_auto_precision_group_partition_problems() -> None:
   from cache_dit.quantization.auto_precision_distributed import _group_partition_problems
 
   world = (0, 1, 2, 3)
-  world_only = [{"rank": rank, "group_name": None, "members": None} for rank in world]
+  world_only = [{
+    "rank": rank,
+    "native_tp": False,
+    "group_name": None,
+    "members": None
+  } for rank in world]
   assert _group_partition_problems(world_only, world) == []
   subgroups = [
     {
       "rank": 0,
+      "native_tp": True,
       "group_name": "1",
       "members": [0, 1]
     },
     {
       "rank": 1,
+      "native_tp": True,
       "group_name": "1",
       "members": [0, 1]
     },
     {
       "rank": 2,
+      "native_tp": True,
       "group_name": "2",
       "members": [2, 3]
     },
     {
       "rank": 3,
+      "native_tp": True,
       "group_name": "2",
       "members": [2, 3]
     },
   ]
   assert _group_partition_problems(subgroups, world) == []
 
+  # A native TP group spanning the whole world group stays native: collapsing it into the world
+  # group would accept a peer that plans on the world group while this rank plans on the TP group.
+  spanning = [
+    {
+      "rank": 0,
+      "native_tp": True,
+      "group_name": "1",
+      "members": [0, 1]
+    },
+    {
+      "rank": 1,
+      "native_tp": True,
+      "group_name": "1",
+      "members": [0, 1]
+    },
+  ]
+  assert _group_partition_problems(spanning, (0, 1)) == []
+  spanning_mixture = [
+    spanning[0],
+    {
+      "rank": 1,
+      "native_tp": False,
+      "group_name": None,
+      "members": None
+    },
+  ]
+  problems = _group_partition_problems(spanning_mixture, (0, 1))
+  assert problems and "stay on the world group" in problems[0], problems
+  assert problems[0].startswith("ranks [0] resolve a native TP subgroup"), problems
+
+  incomplete = [
+    {
+      "rank": 0,
+      "native_tp": True,
+      "group_name": None,
+      "members": None
+    },
+    spanning[1],
+  ]
+  problems = _group_partition_problems(incomplete, (0, 1))
+  assert any("without a group name and member list" in problem for problem in problems), problems
+
   mixed = [
     subgroups[0],
     subgroups[1],
     {
       "rank": 2,
+      "native_tp": False,
       "group_name": None,
       "members": None
     },
     {
       "rank": 3,
+      "native_tp": False,
       "group_name": None,
       "members": None
     },
@@ -2121,21 +2207,25 @@ def test_auto_precision_group_partition_problems() -> None:
   overlapping = [
     {
       "rank": 0,
+      "native_tp": True,
       "group_name": "a",
       "members": [0, 1]
     },
     {
       "rank": 1,
+      "native_tp": True,
       "group_name": "a",
       "members": [0, 1]
     },
     {
       "rank": 2,
+      "native_tp": True,
       "group_name": "b",
       "members": [1, 2]
     },
     {
       "rank": 3,
+      "native_tp": True,
       "group_name": "b",
       "members": [1, 2]
     },
@@ -2156,6 +2246,17 @@ def test_auto_precision_mixed_world_and_subgroup_resolution_fails_symmetrically(
   message = results[0]["mixed_topology_error"]
   assert "stay on the world group" in message
   assert "[0, 1]" in message and "[2, 3]" in message
+
+
+def test_auto_precision_world_spanning_tp_subgroup_is_not_the_world_group(tmp_path: Path) -> None:
+  """A TP subgroup equal to the world group is native, so a mixed world of two fails together."""
+
+  results = _run_case(tmp_path, "world_spanning_tp_mixture", timeout=300)
+  assert results[0]["spanning_tp_mixture_error"] == results[1]["spanning_tp_mixture_error"]
+  message = results[0]["spanning_tp_mixture_error"]
+  assert "GroupResolutionMismatch" in message
+  assert "ranks [0] resolve a native TP subgroup" in message
+  assert "ranks [1] stay on the world group" in message
 
 
 if __name__ == "__main__":

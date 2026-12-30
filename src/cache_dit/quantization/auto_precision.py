@@ -1874,28 +1874,61 @@ def _stage_low_pass(
   return low_q, low_skip, step_stats, step_depth
 
 
+def _release_calibration_installers(installers: list[Any], error: BaseException) -> None:
+  """Release every suspended installer the calibration callback no longer leaves pending.
+
+  Quantization rolls back its transaction on a calibration failure, so a cache v2 installer that
+  installed itself behind the thread-local suspension would keep block dispatchers on layers whose
+  quantization is gone. The released installer reports ``installed=False, released=True`` and its
+  blocks are restored. A failing release never replaces ``error``: it is attached as a note so the
+  calibration failure stays the primary error.
+
+  :param installers: Pending installers that were suspended for the calibration callback.
+  :param error: The calibration failure whose identity must survive the cleanup.
+  """
+
+  for installer in installers:
+    if not (getattr(installer, "installed", False) or getattr(installer, "released", False)):
+      continue
+    try:
+      installer.release()
+    except BaseException as release_exc:
+      error.add_note(
+        f"releasing cache v2 installer {installer!r} after the calibration failure also failed "
+        f"({type(release_exc).__name__}: {release_exc}); its block dispatchers may still be "
+        "attached.")
+
+
 def _require_pending_installers_untouched(installers: list[Any]) -> None:
   """Fail when calibration let a suspended pending cache v2 installer install or release itself.
 
   :func:`BlockDispatchInstaller.suspend_calibration` only suspends the calling thread, so a
   calibration forward on another thread installs the cache v2 dispatchers behind the suspension's
-  back. Quantization must not continue with a cache surface it never validated.
+  back. Quantization must not continue with a cache surface it never validated, and it must not
+  roll its transaction back while those dispatchers stay active either: every installer that is no
+  longer pending is released before the error is raised, so the transformer keeps a plain forward
+  surface that matches the rolled-back quantization.
 
   :param installers: Pending installers that were suspended for the calibration callback.
   :raises RuntimeError: When any suspended installer is no longer pending.
   """
 
   changed = [
-    f"{installer!r} (installed={bool(getattr(installer, 'installed', False))}, "
-    f"released={bool(getattr(installer, 'released', False))})" for installer in installers
+    installer for installer in installers
     if getattr(installer, "installed", False) or getattr(installer, "released", False)
   ]
-  if changed:
-    raise RuntimeError(
-      f"auto_precision calibration left {len(changed)} pending cache v2 installer(s) no longer "
-      f"pending: {', '.join(changed)}. Calibration forwards must run on the calling thread of the "
-      "calibration_fn: the suspension only covers this thread, so a forward on another thread "
-      "installs the cache v2 dispatchers and begins real cache passes behind quantization.")
+  if not changed:
+    return
+  described = ", ".join(f"{installer!r} (installed={bool(getattr(installer, 'installed', False))}, "
+                        f"released={bool(getattr(installer, 'released', False))})"
+                        for installer in changed)
+  error = RuntimeError(
+    f"auto_precision calibration left {len(changed)} pending cache v2 installer(s) no longer "
+    f"pending: {described}. Calibration forwards must run on the calling thread of the "
+    "calibration_fn: the suspension only covers this thread, so a forward on another thread "
+    "installs the cache v2 dispatchers and begins real cache passes behind quantization.")
+  _release_calibration_installers(changed, error)
+  raise error
 
 
 def _stage_calibrate(module: nn.Module, auto: dict[str, Any], policy: str,
@@ -1907,15 +1940,20 @@ def _stage_calibrate(module: nn.Module, auto: dict[str, Any], policy: str,
   installation and pass accounting, so calibration can measure the transformer without installing
   dispatchers or committing cached steps. The suspension is thread-local, so the calibration
   callback must run its forwards on the calling thread; every suspended installer is re-checked to
-  be still pending once the suspension exits. The AP-7 step-depth guard and observer attribution
-  run after the suspension exits.
+  be still pending once the suspension exits. A calibration failure that leaves such an installer
+  installed releases it as well, so the transaction rollback never meets live cache v2 dispatchers.
+  The AP-7 step-depth guard and observer attribution run after the suspension exits.
   """
   calibration_fn = auto.get("calibration_fn")
   calibration_plan = _preflight_calibration_callback(calibration_fn, policy)
-  with contextlib.ExitStack() as suspend:
-    for installer in pending_v2_installers:
-      suspend.enter_context(installer.suspend_calibration())
-    _invoke_calibration_callback(calibration_fn, module, calibration_plan, policy=policy)
+  try:
+    with contextlib.ExitStack() as suspend:
+      for installer in pending_v2_installers:
+        suspend.enter_context(installer.suspend_calibration())
+      _invoke_calibration_callback(calibration_fn, module, calibration_plan, policy=policy)
+  except BaseException as exc:
+    _release_calibration_installers(pending_v2_installers, exc)
+    raise
   _require_pending_installers_untouched(pending_v2_installers)
   if step_depth() != 0:
     raise RuntimeError(
@@ -1983,14 +2021,24 @@ def _replace_with_bf16_shells(transaction: AutoPrecisionTransaction, high_names:
 def _plan_finish_view(payload: Mapping[str, Any], config: QuantizeConfig) -> dict[str, Any]:
   """Derive the S5 inputs from the exact plan instead of trusting report fields.
 
+  The FP4 recipe is recomputed from the plan's own quant types and required to equal the recipe
+  the plan records, so S5 can never quantize with a different NVFP4 recipe than the plan (or its
+  replay) declares.
+
   :param payload: Validated ``plan``/``report`` payload adopted from rank 0.
   :param config: Config that generated the plan.
   :returns: Low type, plan-derived high type, exact layer sets, exclude list and FP4 recipe.
+  :raises ValueError: When the plan records a different FP4 recipe than the plan implies.
   """
 
   plan = payload["plan"]
   low_type = plan["low_quant_type"]
   recipe = _plan_fp4_recipe(config, low_type, plan["high_layers"])
+  recorded = dict(plan.get("fp4_kwargs") or {})
+  if recipe != recorded:
+    raise ValueError(f"Auto-precision plan fp4_kwargs {recorded} do not match the FP4 recipe "
+                     f"{recipe} derived from the plan quant types and the configured fp4_kwargs; "
+                     "the plan was generated with a different NVFP4 recipe, regenerate it.")
   return {
     "low_type": low_type,
     "high_type": _plan_high_type(plan),
@@ -2000,6 +2048,12 @@ def _plan_finish_view(payload: Mapping[str, Any], config: QuantizeConfig) -> dic
     "fp4_recipe": recipe,
     "uses_nvfp4": bool(recipe),
   }
+
+
+def _selected_group_count(report: Mapping[str, Any]) -> int:
+  """Count the groups the report marks as selected, independent of their layer count."""
+
+  return sum(1 for row in report["groups"] if row.get("selected"))
 
 
 def _finish_fixed_role(module: nn.Module, config: QuantizeConfig, payload: dict[str, Any],
@@ -2027,7 +2081,7 @@ def _finish_fixed_role(module: nn.Module, config: QuantizeConfig, payload: dict[
   _validate_fixed_role_invariants(module, supported_low, high_names, high_type)
   logger.info(
     "[auto_precision] policy=fixed_role budget=%.2f selected %d group(s) (%.2f%% params); "
-    "high=%s low=%s.", report["budget_ratio"], len(high_names),
+    "high=%s low=%s.", report["budget_ratio"], _selected_group_count(report),
     100.0 * report["selected_params"] / max(report["total_params"], 1), high_type, low_type)
   return module
 
@@ -2085,7 +2139,7 @@ def _finish_observer(module: nn.Module, config: QuantizeConfig, payload: dict[st
   apply_fused_passes(module, config)
   logger.info(
     "[auto_precision] policy=observer budget=%.2f selected %d/%d groups "
-    "(%.2f%% params); high=%s low=%s.", report["budget_ratio"], len(high_names),
+    "(%.2f%% params); high=%s low=%s.", report["budget_ratio"], _selected_group_count(report),
     len(report["groups"]), 100.0 * report["selected_params"] / max(report["total_params"], 1),
     high_type, low_type)
   return module

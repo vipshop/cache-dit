@@ -4248,22 +4248,31 @@ def test_auto_precision_finish_uses_plan_high_type_not_report(
 
 def test_auto_precision_cross_thread_calibration_forward_is_rejected(
     monkeypatch: pytest.MonkeyPatch) -> None:
-  """A calibration forward on another thread installs cache v2 behind the suspension."""
+  """A calibration forward on another thread installs cache v2 behind the suspension.
+
+  The rejected installer is released before the error is raised, so the transformer keeps a plain
+  forward surface that matches the rolled-back quantization instead of live dispatchers on layers
+  whose quantization was stripped.
+  """
 
   import threading
 
   import cache_dit
   from cache_dit.caching.block_adapters import BlockAdapterRegister
-  from cache_dit.caching.v2.installer import BlockDispatchInstaller
+  from cache_dit.caching.v2.installer import BlockDispatchInstaller, verify_dispatch_wrappers
 
   _ap2_install_cpu_native(monkeypatch)
   transformer, inputs = _normalized_cache_v2_fixture("dit")
   adapter = BlockAdapterRegister.get_adapter(transformer)
+  blocks = list(adapter.blocks)
+  assert blocks, "the fixture adapter owns no block"
   observed: list[str] = []
+  captured: list[object] = []
 
   def _calibrate(module):
     with torch.no_grad():
       module(**inputs)
+    captured.append(module.__dict__.get("_cache_dit_v2_installer"))
     observed.append("main")
 
     def _worker():
@@ -4279,12 +4288,34 @@ def test_auto_precision_cross_thread_calibration_forward_is_rejected(
     cache_dit.enable_cache(adapter,
                            cache_config=_cache_v2_config(),
                            quantize_config=_cache_v2_observer_config(_calibrate))
-  installer = transformer._cache_dit_v2_installer
+  assert len(captured) == 1
+  installer = captured[0]
   assert isinstance(installer, BlockDispatchInstaller)
-  assert installer.installed is True
   assert observed == ["main", "worker"]
   assert "installed=True" in str(exc.value)
   assert "calling thread" in str(exc.value)
+  # The installer is released instead of staying installed over a rolled-back transformer.
+  assert installer.installed is False
+  assert installer.released is True
+  assert installer.records == []
+  assert transformer.__dict__.get("_cache_dit_v2_installer") is None
+  assert not hasattr(transformer, "_cache_dit_v2_installed")
+  assert not hasattr(transformer, "_cache_dit_instrumentation")
+  assert not hasattr(transformer, "_auto_precision_plan")
+  # Every block is back on its stock forward: no dispatcher wrapper, no installer back-reference.
+  for block in blocks:
+    assert block.__dict__.get("forward") is None, type(block).__name__
+    assert "_cache_dit_v2_installer_ref" not in block.__dict__, type(block).__name__
+  verify_dispatch_wrappers(transformer)
+  # The plain transformer still runs and the cache surface can be released cleanly. The fixture
+  # forward returns a diffusers `Transformer2DModelOutput`, so unwrap `.sample` explicitly and
+  # require a real tensor instead of trusting the wrapper blindly.
+  with torch.no_grad():
+    raw_output = transformer(**inputs)
+  output = _cache_v2_output_tensor(raw_output)
+  assert isinstance(output, torch.Tensor), (type(raw_output).__name__, type(output).__name__)
+  assert torch.isfinite(output).all()
+  cache_dit.disable_cache(adapter)
 
 
 def test_auto_precision_replay_rejects_recorded_high_reason_drift(monkeypatch: pytest.MonkeyPatch,
@@ -4373,3 +4404,119 @@ def test_auto_precision_replay_requires_matching_exclude_layers(monkeypatch: pyt
   assert "blocks.1.attn.to_v" in str(exc.value)
   assert "proj_out" in str(exc.value)
   assert "order does not matter" in str(exc.value)
+
+
+def test_auto_precision_pending_installer_release_failure_keeps_primary_error() -> None:
+  """Every installer that left pending is released; a failing release is only a note."""
+
+  from cache_dit.quantization.auto_precision import _require_pending_installers_untouched
+
+  class _Installer:
+
+    def __init__(self,
+                 name: str,
+                 *,
+                 installed: bool = False,
+                 released: bool = False,
+                 fail: bool = False) -> None:
+      self.name = name
+      self.installed = installed
+      self.released = released
+      self.fail = fail
+      self.release_calls = 0
+
+    def release(self) -> None:
+      self.release_calls += 1
+      if self.fail:
+        raise RuntimeError(f"release of {self.name} refused")
+      self.installed = False
+      self.released = True
+
+    def __repr__(self) -> str:
+      return f"<{self.name}>"
+
+  pending = _Installer("pending")
+  installed = _Installer("installed", installed=True)
+  released = _Installer("released", released=True)
+  broken = _Installer("broken", installed=True, fail=True)
+
+  _require_pending_installers_untouched([pending])
+  assert pending.release_calls == 0
+
+  with pytest.raises(RuntimeError, match="no longer pending") as exc:
+    _require_pending_installers_untouched([pending, installed, released, broken])
+  # A still-pending installer is never touched; every changed one is released.
+  assert pending.release_calls == 0 and (pending.installed, pending.released) == (False, False)
+  assert installed.release_calls == 1 and (installed.installed, installed.released) == (False, True)
+  assert released.release_calls == 1 and (released.installed, released.released) == (False, True)
+  assert broken.release_calls == 1 and broken.installed is True
+  message = str(exc.value)
+  assert "left 3 pending cache v2 installer(s) no longer pending" in message
+  assert "installed=True" in message and "calling thread" in message
+  notes = getattr(exc.value, "__notes__", [])
+  assert len(notes) == 1 and "release of broken refused" in notes[0], notes
+  assert "<broken>" in notes[0]
+
+
+def test_auto_precision_finish_view_requires_recorded_fp4_recipe(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """S5 refuses a plan whose recorded ``fp4_kwargs`` differ from the recipe the plan implies."""
+
+  import copy
+
+  from cache_dit.quantization import auto_precision
+
+  _ap2_install_cpu_native(monkeypatch)
+  recipe = {"weight_scale_search": "4o6"}
+  model, _ = _ap2_model(seed=121)
+  config = _ap2_plan_config("fixed_role",
+                            low="nvfp4",
+                            high="float8_per_row",
+                            budget=1.0,
+                            fp4_kwargs=recipe)
+  quantize(model, config)
+  payload = {
+    "plan": copy.deepcopy(model._auto_precision_plan),
+    "report": copy.deepcopy(model._auto_precision_result),
+  }
+  view = auto_precision._plan_finish_view(payload, config)
+  assert view["fp4_recipe"] == recipe and view["uses_nvfp4"] is True
+
+  payload["plan"]["fp4_kwargs"] = {}
+  with pytest.raises(ValueError, match="do not match the FP4 recipe") as exc:
+    auto_precision._plan_finish_view(payload, config)
+  assert "regenerate" in str(exc.value)
+  payload["plan"]["fp4_kwargs"] = {"weight_scale_search": "rtn"}
+  with pytest.raises(ValueError, match="do not match the FP4 recipe"):
+    auto_precision._plan_finish_view(payload, config)
+
+
+def test_auto_precision_fixed_role_log_counts_selected_groups(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """The fixed-role S5 summary reports selected groups, not the layers those groups hold."""
+
+  import logging
+
+  _ap2_install_cpu_native(monkeypatch)
+  captured: list[str] = []
+
+  class _Capture(logging.Handler):
+
+    def emit(self, record) -> None:
+      captured.append(record.getMessage())
+
+  ap_logger = logging.getLogger("cache_dit.quantization.auto_precision")
+  handler = _Capture()
+  model, _ = _ap2_model(seed=127)
+  ap_logger.addHandler(handler)
+  try:
+    quantize(model, _ap2_fixed_config(budget=1.0))
+  finally:
+    ap_logger.removeHandler(handler)
+  report = model._auto_precision_result
+  selected_groups = sum(1 for row in report["groups"] if row["selected"])
+  assert selected_groups == 7 and len(report["high_layers"]) == 13, report["high_layers"]
+  lines = [text for text in captured if "policy=fixed_role" in text]
+  assert lines, captured
+  assert f"selected {selected_groups} group(s)" in lines[-1], lines[-1]
+  assert f"selected {len(report['high_layers'])} group(s)" not in lines[-1]
