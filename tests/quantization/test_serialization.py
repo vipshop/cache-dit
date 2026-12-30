@@ -1349,3 +1349,156 @@ def test_component_serialization_helpers_are_exported() -> None:
   for name in ("save_quantized_component", "load_quantized_component", "save_quantized_pipeline",
                "load_quantized_pipeline_components"):
     assert getattr(cache_dit, name) is getattr(quantization, name)
+
+
+def _convert_to_streaming_component_dir(source_dir: Path,
+                                        target_dir: Path,
+                                        shard_size_bytes: int = 4096) -> dict:
+  from safetensors import safe_open
+  from safetensors.torch import save_file
+
+  shutil.copytree(source_dir, target_dir)
+  manifest_path = target_dir / COMPONENT_MANIFEST
+  manifest = _read_json(manifest_path)
+  weights_path = target_dir / manifest.pop("weights")
+  with safe_open(str(weights_path), framework="pt", device="cpu") as handle:
+    state = {key: handle.get_tensor(key) for key in handle.keys()}
+  weights_path.unlink()
+  items = list(state.items())
+  midpoint = max(len(items) // 2, 1)
+  groups = [items[:midpoint], items[midpoint:]]
+  files = []
+  tensors = {}
+  for index, group in enumerate(groups):
+    if not group:
+      continue
+    name = f"weights-{index:05d}.safetensors"
+    tensors_in_file = {key: value for key, value in group}
+    save_file(tensors_in_file, str(target_dir / name))
+    file_size = (target_dir / name).stat().st_size
+    files.append({
+      "name": name,
+      "size_bytes": file_size,
+      "indivisible": False,
+      "keys": [key for key, _ in group],
+    })
+    for key, value in group:
+      tensors[key] = {
+        "file": name,
+        "shape": list(value.shape),
+        "dtype": str(value.dtype),
+        "bytes": value.numel() * value.element_size(),
+      }
+  index_name = "streaming_index.json"
+  (target_dir / index_name).write_text(
+    json.dumps({
+      "format_version": 1,
+      "files": files,
+      "tensors": tensors,
+    }),
+    encoding="utf-8",
+  )
+  manifest["streaming"] = {
+    "format_version": 1,
+    "weight_files": [entry["name"] for entry in files],
+    "index": index_name,
+    "shard_size_bytes": shard_size_bytes,
+    "file_count": len(files),
+    "output_bytes": sum(entry["bytes"] for entry in tensors.values()),
+    "digests": {
+      "source": "s",
+      "config": "c",
+      "tp_plan": "p",
+      "jobs": "j",
+      "output": "o",
+    },
+  }
+  manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+  return manifest
+
+
+@requires_native_fp8
+def test_streaming_native_component_direct_load_and_corrupt_index(
+  work_dir: Path,
+  monkeypatch,
+) -> None:
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  torch.manual_seed(17)
+  config = _native_config("float8_per_row")
+  quantized = quantize(ToyTransformer().cuda(), config)
+  source_dir = work_dir / "single"
+  save_quantized_component(quantized, source_dir, "transformer", config)
+  stream_dir = work_dir / "streaming"
+  manifest = _convert_to_streaming_component_dir(source_dir, stream_dir)
+  assert manifest["streaming"]["file_count"] == 2
+  calls = []
+  original = nn.Module.load_state_dict
+
+  def forbidden(self, *args, **kwargs):
+    calls.append(1)
+    raise AssertionError("streaming load must not merge a full state dict")
+
+  shell = ToyTransformer().cuda()
+  with monkeypatch.context() as patch:
+    patch.setattr(nn.Module, "load_state_dict", forbidden)
+    restored = load_quantized_component(shell, stream_dir)
+  assert calls == []
+  assert nn.Module.load_state_dict is original
+  assert isinstance(restored.proj_out, QW8A8Linear)
+  assert restored._fp8_quantized_layers == tuple(manifest["native_layers"])
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+  # Corrupt index metadata fails closed.
+  index_path = stream_dir / "streaming_index.json"
+  index = _read_json(index_path)
+  first_key = next(iter(index["tensors"]))
+  index["tensors"][first_key]["shape"] = [1, 2, 3]
+  index_path.write_text(json.dumps(index), encoding="utf-8")
+  with pytest.raises(ValueError, match="metadata|byte size"):
+    load_quantized_component(ToyTransformer().cuda(), stream_dir)
+
+
+def test_pipeline_manifest_streaming_block_validation(tmp_path: Path) -> None:
+  manifest = {
+    "format": "cache_dit_quantized_pipeline",
+    "version": 1,
+    "pipeline_class": "x:Y",
+    "source_model": "org/tiny-model",
+    "components": {
+      "transformer": {
+        "config": "cache_dit_quant/transformer/config.json",
+        "manifest": "cache_dit_quant/transformer/component_manifest.json",
+      }
+    },
+    "streaming": {
+      "format_version": 1,
+      "components": {
+        "transformer": {
+          "tp_size": 1,
+          "rank_dirs": ["cache_dit_quant/transformer"],
+          "digest": "abc",
+        }
+      },
+    },
+  }
+
+  def _write(name: str, payload: dict) -> Path:
+    root = tmp_path / name
+    root.mkdir()
+    (root / PIPELINE_MANIFEST).write_text(json.dumps(payload), encoding="utf-8")
+    return root
+
+  assert detect_quantized_pipeline(_write("good", manifest)) == manifest
+  bad_version = json.loads(json.dumps(manifest))
+  bad_version["streaming"]["format_version"] = 2
+  with pytest.raises(ValueError, match="format_version"):
+    detect_quantized_pipeline(_write("bad_version", bad_version))
+  bad_dir = json.loads(json.dumps(manifest))
+  bad_dir["streaming"]["components"]["transformer"]["rank_dirs"] = ["../outside"]
+  with pytest.raises(ValueError, match="cache_dit_quant"):
+    detect_quantized_pipeline(_write("bad_dir", bad_dir))
+  no_digest = json.loads(json.dumps(manifest))
+  del no_digest["streaming"]["components"]["transformer"]["digest"]
+  with pytest.raises(ValueError, match="digest"):
+    detect_quantized_pipeline(_write("no_digest", no_digest))

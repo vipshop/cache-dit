@@ -93,40 +93,20 @@ def layer_support_reason(child: nn.Module, inner: nn.Module, quant_type: str) ->
   if family is None:
     raise ValueError(f"native mixed precision only supports {sorted(_CACHE_DIT_NATIVE_TYPES)}, "
                      f"got {quant_type!r}.")
-  if family == "fp8":
-    from .fp8.quantize import _mode_supported_reason
-    from .shard import reject_tp_sp_per_tensor_fp8
+  from .native_select import native_layer_support
 
-    weight_only = quant_type == "float8_weight_only"
-    mode = "per_row" if weight_only else quant_type.removeprefix("float8_")
-    reject_tp_sp_per_tensor_fp8(child, mode)
-    return _mode_supported_reason(inner, mode)
-  from .fp4.quantize import _supported_reason
-
-  return _supported_reason(inner)
+  reason, _mode, _weight_only = native_layer_support(child, inner, quant_type)
+  return reason
 
 
 def iter_region_linears(module: nn.Module, config: QuantizeConfig):
   """Yield the backend-compatible eligible linear tuples for ``module`` and ``config``."""
 
+  from .native_select import resolve_native_regions
   from .shard import iter_quantizable_linears
 
-  repeated_blocks = getattr(module, "_repeated_blocks", None) or config.repeated_blocks
-  if config.regional_quantize and not repeated_blocks:
-    logger.warning(
-      "%s declares no repeated blocks; cache-dit mixed precision will quantize the whole "
-      "module. Set repeated_blocks explicitly to keep regional scoping.", module.__class__.__name__)
-    regions: list[tuple[str, nn.Module]] = [("", module)]
-  elif config.regional_quantize:
-    regions = [(name, submodule) for name, submodule in module.named_modules()
-               if submodule.__class__.__name__ in repeated_blocks]
-    if not regions:
-      raise ValueError(f"Regional cache-dit mixed precision found no blocks matching "
-                       f"{repeated_blocks}.")
-  else:
-    regions = [("", module)]
   seen: set[int] = set()
-  for prefix, region in regions:
+  for prefix, region in resolve_native_regions(module, config, label="cache-dit mixed precision"):
     yield from iter_quantizable_linears(region, prefix, seen)
 
 
