@@ -3230,20 +3230,163 @@ def test_v2_nested_suspension_contexts_restore_depth_and_allow_nested_roots():
     cache_dit.disable_cache(adapter)
 
 
-def test_v2_suspended_post_forward_without_pre_forward_does_not_warn_or_pop(caplog):
+def test_v2_post_forward_without_pre_forward_at_depth_zero_keeps_the_abort_path(caplog):
   transformer, adapter, installer = _pending_v2_transformer()
   try:
     coordinator = installer.coordinators[0]
     assert not hasattr(installer._calibration_local, "forward_suspended")
-    caplog.clear()
-    with caplog.at_level(logging.WARNING):
-      installer._post_forward(transformer, (), None)
+    calls: list[str] = []
+    restorers = [
+      _record_method_calls(coordinator, "begin", calls),
+      _record_method_calls(coordinator, "finish", calls),
+      _record_method_calls(coordinator, "abort_pass", calls),
+    ]
+    try:
+      caplog.clear()
+      with caplog.at_level(logging.WARNING):
+        installer._post_forward(transformer, (), None)
+    finally:
+      for restore in restorers:
+        restore()
+    assert calls == ["abort_pass"]
     assert not hasattr(installer._calibration_local, "forward_suspended")
     assert coordinator.cursor.active is False
     assert coordinator._pass_snapshot is None
     assert installer.installed is False
     assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
   finally:
+    cache_dit.disable_cache(adapter)
+
+
+def _register_arming_root_pre_hook(transformer):
+  """Register before ``enable_cache`` a root pre-hook that raises only while ``state['on']``."""
+  state = {"on": False, "raised": 0}
+
+  def earlier_root_pre_hook(module, args, kwargs):
+    if state["on"]:
+      state["raised"] += 1
+      raise RuntimeError("earlier root pre-hook failed")
+    return None
+
+  handle = transformer.register_forward_pre_hook(earlier_root_pre_hook, with_kwargs=True)
+  return handle, state
+
+
+def test_v2_suspended_empty_stack_post_after_an_earlier_pre_hook_failure_skips_abort():
+  pattern = ForwardPattern.Pattern_3
+  transformer = _ToyTransformer(pattern)
+  adapter = _adapter(transformer, pattern)
+  earlier_handle, armed = _register_arming_root_pre_hook(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  try:
+    installer = transformer._cache_dit_v2_installer
+    coordinator = installer.coordinators[0]
+    calls: list[str] = []
+    restorers = [
+      _record_method_calls(installer, "install", calls),
+      _record_method_calls(coordinator, "begin", calls),
+      _record_method_calls(coordinator, "finish", calls),
+      _record_method_calls(coordinator, "abort_pass", calls),
+    ]
+    try:
+      with installer.suspend_calibration():
+        assert torch.isfinite(transformer(**_inputs(pattern))).all()
+        armed["on"] = True
+        with pytest.raises(RuntimeError, match="earlier root pre-hook failed"):
+          transformer(**_inputs(pattern))
+        armed["on"] = False
+        assert calls == []
+        assert installer._calibration_local.depth == 1
+        assert installer._calibration_local.forward_suspended == []
+        assert coordinator.cursor.active is False
+        assert coordinator._pass_snapshot is None
+      assert calls == []
+    finally:
+      for restore in restorers:
+        restore()
+    assert armed["raised"] == 1
+    assert installer._calibration_local.depth == 0
+    assert installer._calibration_local.forward_suspended == []
+    assert installer.installed is False
+    assert _cached_steps(transformer) == []
+    earlier_handle.remove()
+    assert torch.isfinite(transformer(**_inputs(pattern))).all()
+    assert installer.installed is True
+  finally:
+    earlier_handle.remove()
+    cache_dit.disable_cache(adapter)
+
+
+def test_v2_suspended_nested_pre_hook_failure_still_skips_finish_and_stats(monkeypatch, caplog):
+  pattern = ForwardPattern.Pattern_3
+  transformer = _ToyTransformer(pattern)
+  adapter = _adapter(transformer, pattern)
+  earlier_handle, armed = _register_arming_root_pre_hook(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_config("v2"))
+  try:
+    from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+
+    installer = transformer._cache_dit_v2_installer
+    coordinator = installer.coordinators[0]
+    calls: list[str] = []
+
+    def record_stats_hooks(cls, block_adapter):
+      calls.append("apply_stats_hooks")
+
+    def record_zero_cache(cls, block_adapter, context_manager, only_when_run_finished=False):
+      calls.append("warn_zero_cache")
+
+    monkeypatch.setattr(CachedAdapter, "apply_stats_hooks", classmethod(record_stats_hooks))
+    monkeypatch.setattr(CachedAdapter, "_warn_zero_cache", classmethod(record_zero_cache))
+    restorers = [
+      _record_method_calls(installer, "install", calls),
+      _record_method_calls(coordinator, "begin", calls),
+      _record_method_calls(coordinator, "finish", calls),
+      _record_method_calls(coordinator, "abort_pass", calls),
+    ]
+    nested = {"done": False, "error": None}
+
+    def nested_root_call(module, args, kwargs):
+      if nested["done"]:
+        return None
+      nested["done"] = True
+      armed["on"] = True
+      try:
+        transformer(**_inputs(pattern))
+      except RuntimeError as error:
+        nested["error"] = str(error)
+      finally:
+        armed["on"] = False
+      return None
+
+    block = transformer.transformer_blocks[0]
+    block_handle = block.register_forward_pre_hook(nested_root_call, with_kwargs=True)
+    try:
+      caplog.clear()
+      with installer.suspend_calibration():
+        with caplog.at_level(logging.WARNING):
+          assert torch.isfinite(transformer(**_inputs(pattern))).all()
+        assert calls == []
+        assert installer._calibration_local.depth == 1
+        assert installer._calibration_local.forward_suspended == []
+      assert calls == []
+    finally:
+      block_handle.remove()
+      for restore in restorers:
+        restore()
+    assert nested == {"done": True, "error": "earlier root pre-hook failed"}
+    assert armed["raised"] == 1
+    assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
+    assert installer._calibration_local.depth == 0
+    assert installer._calibration_local.forward_suspended == []
+    assert installer.installed is False
+    earlier_handle.remove()
+    assert torch.isfinite(transformer(**_inputs(pattern))).all()
+    assert installer.installed is True
+    assert torch.isfinite(transformer(**_inputs(pattern))).all()
+    assert _cached_steps(transformer) == [1]
+  finally:
+    earlier_handle.remove()
     cache_dit.disable_cache(adapter)
 
 
@@ -3340,6 +3483,10 @@ def test_v2_real_forward_rejects_a_leaked_suspended_marker():
   transformer, adapter, installer = _pending_v2_transformer(pattern)
   try:
     installer._suspended_markers().append(True)
+    with pytest.raises(RuntimeError, match="suspended calibration forward"):
+      installer.install()
+    assert installer.installed is False
+    assert installer._calibration_local.forward_suspended == [True]
     with pytest.raises(RuntimeError, match="suspended calibration forward"):
       transformer(**_inputs(pattern))
     assert installer._calibration_local.forward_suspended == []

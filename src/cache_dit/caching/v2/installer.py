@@ -392,8 +392,13 @@ class BlockDispatchInstaller:
 
   @torch.compiler.disable
   def _post_forward(self, module, args, output) -> None:
-    stack = getattr(self._calibration_local, "forward_suspended", None) or []
-    suspended = stack.pop() if stack else False
+    local = self._calibration_local
+    stack = getattr(local, "forward_suspended", None) or []
+    # A nested forward whose pre-hook never ran (an earlier root pre-hook raised) still gets this
+    # `always_call` hook and pops the marker of the outer suspended forward. An empty stack inside
+    # a suspension therefore still belongs to that suspended forward: fall back to the thread's
+    # depth so a suspended post-hook never aborts, finishes or reports statistics.
+    suspended = stack.pop() if stack else getattr(local, "depth", 0) > 0
     if suspended:
       # A suspended forward never installed, began or finished a pass, so it must not abort,
       # commit cached steps or emit zero-cache warnings either. `always_call` still delivers
@@ -430,9 +435,9 @@ class BlockDispatchInstaller:
       return
     if self.released:
       raise RuntimeError("A released cache v2 installer cannot be installed again.")
-    assert not any(getattr(self._calibration_local, "forward_suspended", None) or []), (
-      "cache v2 installer can not install while a suspended calibration forward is in flight on "
-      "this thread.")
+    if any(getattr(self._calibration_local, "forward_suspended", None) or []):
+      raise RuntimeError("cache v2 installer cannot install while a suspended calibration forward "
+                         "is in flight on this thread.")
     try:
       _reject_unexpected_v1_patch(self.transformer, after_assembly=True)
       _reject_fullgraph_compilation(
