@@ -864,8 +864,9 @@ class QuantizeConfig:
     uses_nvfp4 = self.quant_type in _CACHE_DIT_NVFP4_TYPES or (
       isinstance(self.precision_plan, dict) and any(value in _CACHE_DIT_NVFP4_TYPES
                                                     for value in self.precision_plan.values())
-    ) or (isinstance(self.auto_precision, dict)
-          and self.auto_precision.get("high_quant_type") in _CACHE_DIT_NVFP4_TYPES)
+    ) or (isinstance(self.auto_precision, dict) and
+          (self.auto_precision.get("high_quant_type") in _CACHE_DIT_NVFP4_TYPES or
+           (self.auto_precision.get("policy") == "replay" and self.fp4_kwargs is not None)))
     if self.fp4_kwargs is not None:
       if not (self.backend == QuantizeBackend.CACHE_DIT and uses_nvfp4):
         raise ValueError("fp4_kwargs is only valid for native NVFP4 quantization "

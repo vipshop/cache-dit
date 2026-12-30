@@ -801,6 +801,48 @@ def test_auto_precision_replay_executes_exact_plan(tmp_path, monkeypatch, high_t
   assert result._fp4_quantized_layers == ("single_transformer_blocks.0", )
 
 
+def test_auto_precision_replay_fp4_kwargs_requires_nvfp4(tmp_path, monkeypatch) -> None:
+  import torch
+  from torch import nn
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.precision_plan import collect_auto_meta
+  from cache_dit.quantization.auto_precision_plan import build_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import validate_auto_precision_plan
+  from cache_dit.quantization.auto_precision_replay import replay_auto_precision
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr("cache_dit.quantization.precision_plan._check_cuda_gate", lambda *_a: None)
+
+  class ReplayToy(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+      self.single_transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+
+  model = ReplayToy()
+  config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False)
+  metas = collect_auto_meta(model, config, "float8_per_row", "bf16")
+  for high_type in ("nvfp4", "bf16"):
+    plan = build_auto_precision_plan(model, metas, "float8_per_row",
+                                     {"transformer_blocks.0": high_type},
+                                     {"single_transformer_blocks.0": "float8_per_row"})
+    path = tmp_path / f"{high_type}.json"
+    dump_auto_precision_plan(path, plan)
+    replay_config = QuantizeConfig(backend="cache_dit",
+                                   quant_type="float8_per_row",
+                                   regional_quantize=False,
+                                   auto_precision={"plan_path": str(path)},
+                                   fp4_kwargs={"weight_scale_search": "4o6"})
+    assert replay_config.get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+    if high_type == "nvfp4":
+      assert validate_auto_precision_plan(model, replay_config, plan) == plan
+    else:
+      with pytest.raises(ValueError, match="requires at least one NVFP4"):
+        replay_auto_precision(model, replay_config)
+
+
 def test_needs_unified_router_family_selection(monkeypatch: pytest.MonkeyPatch) -> None:
   from cache_dit.quantization.backend import QuantizeBackend
   from cache_dit.quantization.precision_plan import needs_unified_router

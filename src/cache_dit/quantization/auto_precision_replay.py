@@ -107,6 +107,11 @@ def replay_auto_precision(module: nn.Module, config: Any) -> nn.Module:
   if auto.get("policy") != "replay":
     raise ValueError("auto_precision replay execution requires policy='replay' and plan_path.")
   plan = load_auto_precision_plan(auto["plan_path"])
+  quant_types = {plan["low_quant_type"], *plan["high_layers"].values()}
+  if config.fp4_kwargs is not None and not any(
+      native_family(qtype) == "nvfp4" for qtype in quant_types):
+    raise ValueError("auto_precision fp4_kwargs requires at least one NVFP4 layer in the exact "
+                     "replay plan.")
   resolved = validate_auto_precision_plan(module, config, plan)
   return execute_auto_precision_plan(module, config, resolved)
 
