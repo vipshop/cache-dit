@@ -45,6 +45,14 @@ class _StubWeights:
   localized_experts: object = None
 
 
+class _PinnedStubWeights(_StubWeights):
+  pass
+
+
+_PinnedStubWeights.__module__ = "flashinfer.fused_moe.multi_head_latent_moe.api"
+_PinnedStubWeights.__qualname__ = "MultiHeadLatentMoEWeights"
+
+
 class _AllocSpy(torch.overrides.TorchFunctionMode):
   """Count BF16 expert-bank shaped tensor allocations inside a context."""
 
@@ -215,6 +223,56 @@ def test_packed_payload_validation_rejects_bad_tensors():
   misaligned["expert_4"] = misaligned_expert
   with pytest.raises(ValueError, match="16-byte aligned"):
     mp.validate_magi2_packed_tensors(entry, misaligned)
+
+
+def test_pack_sm120_d512_geometry_with_meta_tensors():
+  """Default CPU collection covers every local D512 geometry use before the opt-in GPU test."""
+
+  local_experts = mp.MAGI2_PACKED_LOCAL_HEADS * mp.MAGI2_PACKED_NUM_EXPERTS
+  w_gate_up = torch.empty(local_experts,
+                          2 * mp.MAGI2_PACKED_D_EXPERT,
+                          mp.MAGI2_PACKED_D_HEAD,
+                          dtype=torch.bfloat16,
+                          device="meta")
+  w_down = torch.empty(local_experts,
+                       mp.MAGI2_PACKED_D_HEAD,
+                       mp.MAGI2_PACKED_D_EXPERT,
+                       dtype=torch.bfloat16,
+                       device="meta")
+  router = torch.empty(local_experts, mp.MAGI2_PACKED_D_HEAD, dtype=torch.float32, device="meta")
+  bias = torch.empty(local_experts, dtype=torch.float32, device="meta")
+  calls = []
+
+  def _prepare(gate, up, down, prepared_router, *, backend, quantization):
+    calls.append((gate, up, down, prepared_router, backend, quantization))
+    experts = tuple(
+      torch.empty(shape, dtype=dtype, device="meta")
+      for _, shape, dtype in mp.magi2_packed_expert_layout())
+    router3 = torch.empty(3,
+                          mp.MAGI2_PACKED_LOCAL_HEADS,
+                          mp.MAGI2_PACKED_NUM_EXPERTS,
+                          mp.MAGI2_PACKED_D_HEAD,
+                          dtype=torch.bfloat16,
+                          device="meta")
+    return _StubWeights(
+      backend=mp.MAGI2_PACKED_BACKEND,
+      router3=router3,
+      experts=experts,
+      inter=mp.MAGI2_PACKED_INTER,
+      quantization=mp.MAGI2_PACKED_QUANTIZATION,
+    )
+
+  payload = mp.pack_sm120_nvfp4_experts(w_gate_up, w_down, router, bias, prepare_fn=_prepare)
+  assert len(calls) == 1
+  gate, up, down, prepared_router, backend, quantization = calls[0]
+  assert gate.shape == up.shape == (local_experts, mp.MAGI2_PACKED_D_HEAD, mp.MAGI2_PACKED_D_EXPERT)
+  assert down.shape == (local_experts, mp.MAGI2_PACKED_D_EXPERT, mp.MAGI2_PACKED_D_HEAD)
+  assert prepared_router.shape == (mp.MAGI2_PACKED_LOCAL_HEADS, mp.MAGI2_PACKED_NUM_EXPERTS,
+                                   mp.MAGI2_PACKED_D_HEAD)
+  assert backend == "auto" and quantization == mp.MAGI2_PACKED_QUANTIZATION
+  assert payload["bias"].shape == (mp.MAGI2_PACKED_LOCAL_HEADS, mp.MAGI2_PACKED_NUM_EXPERTS)
+  assert set(payload) == set(mp.MAGI2_PACKED_PAYLOAD_KEYS)
+  assert all(tensor.device.type == "meta" for tensor in payload.values())
 
 
 def test_from_packed_registers_buffers_without_prepare_or_bf16_staging(monkeypatch, tmp_path):
@@ -432,11 +490,6 @@ def test_component_default_reads_installed_and_weights_injection_cannot_bypass(m
   assert len(calls) == 3
   monkeypatch.setattr(mp.importlib, "import_module", real_import)
 
-  class _PinnedStubWeights(_StubWeights):
-    pass
-
-  _PinnedStubWeights.__module__ = "flashinfer.fused_moe.multi_head_latent_moe.api"
-  _PinnedStubWeights.__qualname__ = "MultiHeadLatentMoEWeights"
   with pytest.raises(ValueError, match="CUDA"):
     mp.build_packed_weights(entry, payload, weights_cls=_PinnedStubWeights)
   assert len(calls) == 4
@@ -444,6 +497,73 @@ def test_component_default_reads_installed_and_weights_injection_cannot_bypass(m
   with pytest.raises(ValueError, match="CUDA"):
     mp.from_packed(_packed_shell(), entry, payload, weights_cls=_PinnedStubWeights)
   assert len(calls) == 5
+
+
+def test_default_class_prepare_zero_and_cpu_device_migration(monkeypatch):
+  """Default-class load verifies provenance, never prepares, and permits packed CPU migration."""
+
+  entry = mp.build_magi2_packed_entry(layer_index=2, tp_rank=0)
+  payload = _empty_payload()
+  observed = copy.deepcopy(entry["flashinfer"])
+  installed_calls = []
+  prepare_calls = []
+
+  def _installed():
+    installed_calls.append(1)
+    return copy.deepcopy(observed)
+
+  def _forbidden_prepare(*args, **kwargs):
+    prepare_calls.append(1)
+    raise AssertionError("prepare_weights must not be called by packed reconstruction")
+
+  api_name = "flashinfer.fused_moe.multi_head_latent_moe.api"
+  fake_api = types.ModuleType(api_name)
+  fake_api.MultiHeadLatentMoEWeights = _PinnedStubWeights
+  fake_api.prepare_weights = _forbidden_prepare
+  real_import = mp.importlib.import_module
+
+  def _import(name):
+    if name == api_name:
+      return fake_api
+    return real_import(name)
+
+  monkeypatch.setattr(mp, "installed_flashinfer_provenance", _installed)
+  monkeypatch.setattr(mp, "_load_prepare_fn", _forbidden_prepare)
+  monkeypatch.setattr(mp.importlib, "import_module", _import)
+  shell = _packed_shell()
+  mp.from_packed(shell, entry, payload, allow_unverified=True)
+  assert installed_calls == [1]
+  assert prepare_calls == []
+  assert isinstance(shell._magi2_packed_weights, _PinnedStubWeights)
+
+  assert shell.to("cpu") is shell
+  assert len(installed_calls) == 2
+  assert prepare_calls == []
+  assert all(getattr(shell, key).device.type == "cpu" for key in mp.MAGI2_PACKED_PAYLOAD_KEYS)
+  assert shell._magi2_packed_weights.router3 is shell.router3
+  assert shell._magi2_packed_weights.experts[0] is shell.expert_0
+  with pytest.raises(RuntimeError, match="CUDA"):
+    shell(torch.zeros(4, 1024, dtype=torch.bfloat16))
+
+  rebuilt = mp.build_packed_weights(entry,
+                                    payload,
+                                    weights_cls=_PinnedStubWeights,
+                                    require_cuda=False)
+  assert isinstance(rebuilt, _PinnedStubWeights)
+  assert len(installed_calls) == 3
+
+  def _stub_cls(**kwargs):
+    return _StubWeights(**kwargs)
+
+  bad_shape = dict(payload)
+  bad_shape["bias"] = torch.empty(512, dtype=torch.float32)
+  with pytest.raises(ValueError, match="shape"):
+    mp.build_packed_weights(entry, bad_shape, weights_cls=_stub_cls, allow_unverified=True)
+  bad_dtype = dict(payload)
+  bad_dtype["bias"] = torch.empty(2, 256, dtype=torch.bfloat16)
+  with pytest.raises(ValueError, match="dtype"):
+    mp.build_packed_weights(entry, bad_dtype, weights_cls=_stub_cls, allow_unverified=True)
+  assert prepare_calls == []
 
 
 def test_installed_provenance_cache_returns_isolated_copies(monkeypatch):

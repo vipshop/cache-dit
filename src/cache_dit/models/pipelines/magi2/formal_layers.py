@@ -34,6 +34,7 @@ __all__ = [
   "Magi2FormalRMSNorm",
   "apply_formal_rope",
   "attention_with_sinks",
+  "assert_formal_fp32_whitelist",
   "rms_norm",
   "swiglu7",
   "swiglu7_cast",
@@ -89,7 +90,14 @@ def rms_norm(x: torch.Tensor,
   return (t * w).to(out_dtype or x.dtype)
 
 
-class Magi2FormalRMSNorm(nn.Module):
+class _FormalFP32GuardMixin:
+  """Reject formal FP32 casts before any child tensor is mutated."""
+
+  def _apply(self, fn, recurse: bool = True):
+    return _apply_formal_with_fp32_guard(self, fn, recurse, super()._apply)
+
+
+class Magi2FormalRMSNorm(_FormalFP32GuardMixin, nn.Module):
   """Direct-gamma modality RMSNorm of the formal MAGI-2 network.
 
   Unlike Preview, the released formal checkpoint stores the multiplier itself (initialized to
@@ -347,7 +355,7 @@ class Magi2FormalFourierRope(nn.Module):
     return torch.cat([proj.sin(), proj.cos()], dim=1).flatten(1)
 
 
-class Magi2FormalHyperConnection(nn.Module):
+class Magi2FormalHyperConnection(_FormalFP32GuardMixin, nn.Module):
   """Formal mHC around one branch (one FP32 grouped projection plus bias per layer).
 
   The ``n`` residual streams are mixed into the branch input (pre), and the branch output is
@@ -509,7 +517,7 @@ def attention_with_sinks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sink
   return _scale_sink(out, lse, sinks, q)
 
 
-class Magi2FormalAttention(nn.Module):
+class Magi2FormalAttention(_FormalFP32GuardMixin, nn.Module):
   """Formal GQA attention: grouped Q/KV projections, per-head gating and learned sinks.
 
   The module owns the formal 64Q/8KV head split: ``linear_qkv`` is a column-parallel grouped
@@ -638,7 +646,7 @@ class Magi2FormalAttention(nn.Module):
     return self.linear_proj(out, ctx.sizes)
 
 
-class Magi2FormalMLP(nn.Module):
+class Magi2FormalMLP(_FormalFP32GuardMixin, nn.Module):
   """Dense SwiGLU7 MLP of the formal MAGI-2 transformer.
 
   :param config: Formal architecture config.
@@ -954,13 +962,13 @@ class Magi2FormalMultiHeadMoE(nn.Module):
 
   def _apply(self, fn, recurse: bool = True):
     if not self.packed or not self.magi2_packed_ready:
-      return super()._apply(fn, recurse=recurse)
+      return _apply_formal_with_fp32_guard(self, fn, recurse, super()._apply)
     from ....quantization.magi2_packed import apply_packed_to_module
 
     return apply_packed_to_module(self, fn, recurse=recurse, super_apply=super()._apply)
 
 
-class Magi2FormalMoELayer(nn.Module):
+class Magi2FormalMoELayer(_FormalFP32GuardMixin, nn.Module):
   """Formal MoE layer: split/merge projected routed experts plus shared and modality experts.
 
   :param config: Formal architecture config.
@@ -1050,7 +1058,7 @@ class Magi2FormalMoELayer(nn.Module):
     self.modality_down_proj.shard_for_tp(tp_group)
 
 
-class Magi2FormalPreAdapter(nn.Module):
+class Magi2FormalPreAdapter(_FormalFP32GuardMixin, nn.Module):
   """Formal pre-adapter: FP32 per-modality embedders plus the 10-axis Fourier RoPE.
 
   :param config: Formal architecture config.
@@ -1085,7 +1093,7 @@ class Magi2FormalPreAdapter(nn.Module):
     return out
 
 
-class Magi2FormalPostAdapter(nn.Module):
+class Magi2FormalPostAdapter(_FormalFP32GuardMixin, nn.Module):
   """Formal post-adapter: RMS-normalized video/audio rows through FP32 output linears.
 
   :param config: Formal architecture config.
@@ -1128,3 +1136,70 @@ class Magi2FormalPostAdapter(nn.Module):
         y = F.linear(rms_norm(rows[start:stop], None, [], 1e-6, torch.float32), weight)
         out[target[start:stop], :linear.out_features] = y
     return out
+
+
+def _formal_fp32_paths(module: nn.Module) -> tuple:
+  """Return every parameter/buffer path covered by the formal FP32 whitelist."""
+
+  paths = set()
+
+  def _add(prefix, name):
+    paths.add(f"{prefix}.{name}" if prefix else name)
+
+  for prefix, child in module.named_modules():
+    if isinstance(child, (Magi2FormalRMSNorm, Magi2FormalPreAdapter, Magi2FormalPostAdapter)):
+      for name, _ in child.named_parameters(recurse=True):
+        _add(prefix, name)
+    if isinstance(child, Magi2FormalHyperConnection):
+      _add(prefix, "bias")
+      _add(prefix, "proj.weight")
+    if isinstance(child, Magi2FormalAttention):
+      _add(prefix, "linear_g.weight")
+      _add(prefix, "sinks")
+    if isinstance(child, Magi2FormalMultiHeadMoE):
+      if child.packed:
+        if child.magi2_packed_ready:
+          _add(prefix, "bias")
+      else:
+        _add(prefix, "router.weight")
+        _add(prefix, "router.expert_bias")
+  return tuple(sorted(paths))
+
+
+def assert_formal_fp32_whitelist(module: nn.Module) -> None:
+  """Assert that every formal FP32-only weight and buffer is present and still FP32.
+
+  Loaders call this after materialization. It covers q/k and other RMSNorms, mHC
+  projections/biases, ``linear_g``, full attention sinks, reference router state, packed expert
+  bias, and pre/post adapters without casting any tensor.
+
+  :param module: Formal leaf, intermediate module, block or outer transformer.
+  :raises ValueError: When a whitelisted tensor is missing or has silently changed dtype.
+  """
+
+  tensors = dict(module.named_parameters())
+  tensors.update(dict(module.named_buffers()))
+  for path in _formal_fp32_paths(module):
+    tensor = tensors.get(path)
+    if tensor is None:
+      raise ValueError(f"formal FP32 whitelist tensor {path!r} is missing")
+    if tensor.dtype != torch.float32:
+      raise ValueError(f"formal FP32 whitelist tensor {path!r} must stay torch.float32, got "
+                       f"{tensor.dtype}")
+
+
+def _apply_formal_with_fp32_guard(module: nn.Module, fn, recurse: bool, super_apply):
+  """Preflight FP32 dtype preservation before recursing, then verify the result."""
+
+  assert_formal_fp32_whitelist(module)
+  tensors = dict(module.named_parameters())
+  tensors.update(dict(module.named_buffers()))
+  devices = {tensors[path].device for path in _formal_fp32_paths(module)}
+  for device in devices:
+    probe = fn(torch.empty(0, dtype=torch.float32, device=device))
+    if not isinstance(probe, torch.Tensor) or probe.dtype != torch.float32:
+      raise ValueError("formal MAGI-2 FP32 whitelist tensors cannot be cast; use device-only "
+                       "migration and leave q/k norms, mHC, linear_g, adapters and sinks in FP32")
+  applied = super_apply(fn, recurse=recurse)
+  assert_formal_fp32_whitelist(module)
+  return applied

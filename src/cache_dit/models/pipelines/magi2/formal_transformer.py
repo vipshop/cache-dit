@@ -17,14 +17,15 @@ from .formal_configuration import Magi2FormalConfig
 from .formal_layers import (
   NUM_MODALITY,
   TEXT,
+  _apply_formal_with_fp32_guard,
+  _FormalFP32GuardMixin,
   Magi2FormalAttention,
   Magi2FormalHyperConnection,
   Magi2FormalMLP,
   Magi2FormalMoELayer,
-  Magi2FormalMultiHeadMoE,
   Magi2FormalPostAdapter,
   Magi2FormalPreAdapter,
-  Magi2FormalRMSNorm,
+  assert_formal_fp32_whitelist,
 )
 
 __all__ = [
@@ -34,73 +35,6 @@ __all__ = [
   "Magi2FormalTransformerLayer",
   "assert_formal_fp32_whitelist",
 ]
-
-
-def _formal_fp32_paths(module: nn.Module) -> tuple:
-  """Return every parameter/buffer path covered by the formal FP32 whitelist."""
-
-  paths = set()
-
-  def _add(prefix, name):
-    paths.add(f"{prefix}.{name}" if prefix else name)
-
-  for prefix, child in module.named_modules():
-    if isinstance(child, (Magi2FormalRMSNorm, Magi2FormalPreAdapter, Magi2FormalPostAdapter)):
-      for name, _ in child.named_parameters(recurse=True):
-        _add(prefix, name)
-    if isinstance(child, Magi2FormalHyperConnection):
-      _add(prefix, "bias")
-      _add(prefix, "proj.weight")
-    if isinstance(child, Magi2FormalAttention):
-      _add(prefix, "linear_g.weight")
-      _add(prefix, "sinks")
-    if isinstance(child, Magi2FormalMultiHeadMoE):
-      if child.packed:
-        if child.magi2_packed_ready:
-          _add(prefix, "bias")
-      else:
-        _add(prefix, "router.weight")
-        _add(prefix, "router.expert_bias")
-  return tuple(sorted(paths))
-
-
-def assert_formal_fp32_whitelist(module: nn.Module) -> None:
-  """Assert that every formal FP32-only weight and buffer is present and still FP32.
-
-  Loaders should call this after materialization. It covers q/k and other RMSNorms, mHC
-  projections/biases, ``linear_g``, full attention sinks, reference router state, packed expert
-  bias, and pre/post adapters without casting any tensor.
-
-  :param module: Formal transformer block or outer transformer.
-  :raises ValueError: When a whitelisted tensor is missing or has silently changed dtype.
-  """
-
-  tensors = dict(module.named_parameters())
-  tensors.update(dict(module.named_buffers()))
-  for path in _formal_fp32_paths(module):
-    tensor = tensors.get(path)
-    if tensor is None:
-      raise ValueError(f"formal FP32 whitelist tensor {path!r} is missing")
-    if tensor.dtype != torch.float32:
-      raise ValueError(f"formal FP32 whitelist tensor {path!r} must stay torch.float32, got "
-                       f"{tensor.dtype}")
-
-
-def _apply_formal_with_fp32_guard(module: nn.Module, fn, recurse: bool, super_apply):
-  """Preflight FP32 dtype preservation before recursing, then verify the result."""
-
-  assert_formal_fp32_whitelist(module)
-  tensors = dict(module.named_parameters())
-  tensors.update(dict(module.named_buffers()))
-  devices = {tensors[path].device for path in _formal_fp32_paths(module)}
-  for device in devices:
-    probe = fn(torch.empty(0, dtype=torch.float32, device=device))
-    if not isinstance(probe, torch.Tensor) or probe.dtype != torch.float32:
-      raise ValueError("formal MAGI-2 FP32 whitelist tensors cannot be cast; use device-only "
-                       "migration and leave q/k norms, mHC, linear_g, adapters and sinks in FP32")
-  applied = super_apply(fn, recurse=recurse)
-  assert_formal_fp32_whitelist(module)
-  return applied
 
 
 class FormalForwardContext:
@@ -143,7 +77,7 @@ class FormalForwardContext:
     self.groups = modality[self.perm].to(torch.int32)
 
 
-class Magi2FormalTransformerLayer(nn.Module):
+class Magi2FormalTransformerLayer(_FormalFP32GuardMixin, nn.Module):
   """One formal MAGI-2 layer: attention, mHC hyper-connect and a dense or MoE MLP.
 
   :param config: Formal architecture config.

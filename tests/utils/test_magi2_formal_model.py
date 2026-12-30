@@ -325,6 +325,43 @@ def test_formal_fp32_whitelist_and_rejected_casts_are_atomic():
   assert_formal_fp32_whitelist(model)
 
 
+def test_formal_fp32_guard_covers_direct_leaf_and_intermediate_casts():
+  """Direct leaf/container casts fail atomically, while legal CPU migration remains available."""
+
+  model = tiny_transformer(seed=20)
+  targets = (
+    ("rms_norm", Magi2FormalRMSNorm(4)),
+    ("attention", model.layers[0].attention),
+    ("hyper_connection", model.layers[0].mhc_attn),
+    ("reference_moe", model.layers[1].mlp.moe_mlp),
+    ("dense_mlp", model.layers[0].mlp),
+    ("moe_layer", model.layers[1].mlp),
+    ("transformer_layer", model.layers[0]),
+    ("pre_adapter", model.pre_adapter),
+    ("post_adapter", model.post_adapter),
+  )
+  for name, target in targets:
+    before = {
+      key: (value.dtype, value.detach().clone())
+      for key, value in target.state_dict().items()
+    }
+    with pytest.raises(ValueError, match="FP32 whitelist"):
+      target.to(torch.bfloat16)
+    for key, value in target.state_dict().items():
+      dtype, snapshot = before[key]
+      assert value.dtype == dtype, f"{name}: {key}"
+      assert torch.equal(value, snapshot), f"{name}: {key}"
+    assert_formal_fp32_whitelist(target)
+
+  before = {key: (value.dtype, value.detach().clone()) for key, value in model.state_dict().items()}
+  assert model.to("cpu") is model
+  for key, value in model.state_dict().items():
+    dtype, snapshot = before[key]
+    assert value.device.type == "cpu" and value.dtype == dtype, key
+    assert torch.equal(value, snapshot), key
+  assert_formal_fp32_whitelist(model)
+
+
 @pytest.mark.parametrize("heads,groups", [(4, 2), (64, 8)])
 def test_formal_attention_gqa_sink_matches_explicit_formula(heads, groups):
   """GQA parity covers 2:1 and the formal 64Q/8KV 8:1 layout with sinks and padding."""

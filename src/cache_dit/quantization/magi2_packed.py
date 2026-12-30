@@ -842,6 +842,7 @@ def pack_sm120_nvfp4_experts(w_gate_up: torch.Tensor,
   """
 
   local_experts = MAGI2_PACKED_LOCAL_HEADS * MAGI2_PACKED_NUM_EXPERTS
+  d_head = MAGI2_PACKED_D_HEAD
   d_expert = MAGI2_PACKED_D_EXPERT
   if tuple(w_gate_up.shape) != (local_experts, 2 * d_expert, d_head):
     raise ValueError(f"w_gate_up must be [{local_experts}, {2 * d_expert}, {d_head}], got "
@@ -935,38 +936,48 @@ def build_packed_weights(entry: Mapping[str, Any],
                          *,
                          weights_cls=None,
                          allow_unverified: bool = False,
-                         observed_provenance: Mapping[str, Any] = None) -> Any:
+                         observed_provenance: Mapping[str, Any] = None,
+                         require_cuda: bool = True) -> Any:
   """Construct the FlashInfer packed weights object without calling ``prepare_weights``.
 
   :param entry: Validated packed manifest entry.
   :param payload: Validated payload mapping.
   :param weights_cls: Optional packed class. Injection does not bypass production identity,
     installed-provenance or single-CUDA-device checks.
-  :param allow_unverified: Explicit CPU-test-only exemption from all three runtime checks.
+  :param allow_unverified: Explicit test-only exemption for an injected fake class. The default
+    class still requires installed provenance and identity verification.
   :param observed_provenance: Optional already-observed installed provenance.
+  :param require_cuda: Require CUDA payload for a production direct load. Device migration uses
+    ``False`` so an already-materialized packed object can move between CPU and CUDA.
   :returns: The packed weights object.
-  :raises ValueError: When the class cannot be imported, has the wrong identity, or a production
-    payload is not resident on exactly one CUDA device with verified installed provenance.
+  :raises ValueError: When the class cannot be imported, has the wrong identity, the payload schema
+    is invalid, or its device does not satisfy the requested runtime contract.
   """
 
-  observed = _runtime_flashinfer_provenance(observed_provenance, allow_unverified)
+  if not isinstance(require_cuda, bool):
+    raise ValueError("require_cuda must be a bool")
+  unverified_class = allow_unverified and weights_cls is not None
+  observed = _runtime_flashinfer_provenance(observed_provenance, unverified_class)
   if weights_cls is None:
     try:
       api = importlib.import_module(f"{_MULTI_HEAD_PACKAGE}.api")
       weights_cls = getattr(api, "MultiHeadLatentMoEWeights")
     except (ImportError, AttributeError) as exc:
       raise ValueError("FlashInfer MultiHeadLatentMoEWeights is unavailable") from exc
-  if not allow_unverified:
+  payload = validate_magi2_packed_tensors(entry, payload)
+  if not unverified_class:
     class_ref = f"{weights_cls.__module__}:{weights_cls.__qualname__}"
     if class_ref != MAGI2_PACKED_CLASS_REF:
       raise ValueError(f"packed class identity mismatch: expected {MAGI2_PACKED_CLASS_REF}, got "
                        f"{class_ref}")
     devices = {tensor.device for tensor in payload.values()}
     if len(devices) != 1:
-      raise ValueError("real packed MAGI-2 weights require all payload tensors on one CUDA device")
+      raise ValueError("real packed MAGI-2 weights require all payload tensors on one device")
     payload_device = next(iter(devices))
-    if payload_device.type != "cuda":
-      raise ValueError("real packed MAGI-2 weights require CUDA payload tensors")
+    if require_cuda and payload_device.type != "cuda":
+      raise ValueError("real packed MAGI-2 direct loads require CUDA payload tensors")
+    if payload_device.type not in ("cpu", "cuda"):
+      raise ValueError("packed MAGI-2 weights support CPU/CUDA device migration only")
     validate_magi2_packed_entry(entry, device=payload_device, observed_provenance=observed)
   geometry = _entry_geometry(entry)
   experts = tuple(payload[f"expert_{index}"] for index in range(len(MAGI2_PACKED_EXPERT_NAMES)))
@@ -1100,7 +1111,10 @@ def from_packed(module: nn.Module,
   :raises ValueError: On schema/geometry/provenance/tensor mismatch or a non-packed module.
   """
 
-  from ..models.pipelines.magi2.formal_layers import Magi2FormalMultiHeadMoE
+  from ..models.pipelines.magi2.formal_layers import (
+    Magi2FormalMultiHeadMoE,
+    assert_formal_fp32_whitelist,
+  )
 
   if not isinstance(module, Magi2FormalMultiHeadMoE):
     raise ValueError(f"from_packed expects a Magi2FormalMultiHeadMoE, got "
@@ -1117,7 +1131,8 @@ def from_packed(module: nn.Module,
     if getattr(module, attr, None):
       raise ValueError(f"packed MAGI-2 MoE cannot carry generic quantization state {attr}")
 
-  observed = _runtime_flashinfer_provenance(allow_unverified=allow_unverified)
+  unverified_class = allow_unverified and weights_cls is not None
+  observed = _runtime_flashinfer_provenance(allow_unverified=unverified_class)
   geometry = validate_magi2_packed_entry(entry, device=device, observed_provenance=observed)
   validated = validate_magi2_packed_tensors(entry, payload, check_alignment=False)
   recipe = _entry_recipe(entry)
@@ -1183,6 +1198,7 @@ def from_packed(module: nn.Module,
     weights_cls=weights_cls,
     allow_unverified=allow_unverified,
     observed_provenance=observed,
+    require_cuda=not allow_unverified,
   )
   module._magi2_packed_entry = copy.deepcopy(dict(entry))
   module._magi2_weights_cls = weights_cls
@@ -1190,6 +1206,7 @@ def from_packed(module: nn.Module,
   module._magi2_packed_weights = packed_object
   module.magi2_packed_ready = True
   assert_packed_ready(module)
+  assert_formal_fp32_whitelist(module)
   return module
 
 
@@ -1229,6 +1246,7 @@ def apply_packed_to_module(module: nn.Module, fn, *, recurse: bool = True, super
     after,
     weights_cls=getattr(module, "_magi2_weights_cls", None),
     allow_unverified=getattr(module, "_magi2_allow_unverified", False),
+    require_cuda=False,
   )
   return applied
 
