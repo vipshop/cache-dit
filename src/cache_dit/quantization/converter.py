@@ -147,6 +147,13 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     "Defaults to 4GiB with --streaming.",
   )
   parser.add_argument(
+    "--auto-precision-plan",
+    default=None,
+    metavar="JSON",
+    help="Replay a standalone AP-4/AP-5 exact plan during --streaming conversion. Only ordinary "
+    "nn.Linear layers are eligible; grouped, fused and packed-expert targets fail closed.",
+  )
+  parser.add_argument(
     "--resume",
     action="store_true",
     default=False,
@@ -233,6 +240,8 @@ def _resolve_streaming_args(args: argparse.Namespace, parser: argparse.ArgumentP
       parser.error("--resume requires --streaming.")
     if args.streaming_output_shard_size is not None:
       parser.error("--streaming-output-shard-size requires --streaming.")
+    if args.auto_precision_plan is not None:
+      parser.error("--auto-precision-plan requires --streaming.")
     return
   if args.streaming_output_shard_size is None:
     args.streaming_output_shard_size = parse_byte_size("4GiB")

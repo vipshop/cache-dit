@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import time
 from typing import Any
 
 import torch
@@ -207,6 +208,7 @@ class ShardedSafetensorsWriter:
     self._files: list[FileRecord] = []
     self._on_file_written = on_file_written
     self.output_bytes = 0
+    self.io_seconds = 0.0
 
   @property
   def pending_bytes(self) -> int:
@@ -282,6 +284,7 @@ class ShardedSafetensorsWriter:
 
     if not self._pending:
       return None
+    started = time.monotonic()
     pending = self._pending
     pending_meta = self._pending_meta
     total_pending = self._pending_bytes
@@ -324,6 +327,7 @@ class ShardedSafetensorsWriter:
       except Exception:
         logger.exception("Streaming journal update failed after writing %s.", name)
         raise
+    self.io_seconds += time.monotonic() - started
     return record
 
   def close(self) -> tuple[FileRecord, ...]:

@@ -405,6 +405,8 @@ def main() -> None:
       argv.extend(["--parallel-config", f"tp={tp}"])
     if resume:
       argv.append("--resume")
+    if os.environ.get("EXACT_PLAN_JSON"):
+      argv.extend(["--auto-precision-plan", os.environ["EXACT_PLAN_JSON"]])
 
     spy = ConversionSpy(test_root) if spy_enabled else None
     _install_fault(fault, fault_rank, rank)

@@ -11,6 +11,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -933,6 +934,66 @@ def test_formal_streaming_binding_has_rank_invariant_digest_and_local_geometry()
   assert len(rank0.target_specs) == len(rank0.geometry_summary()) + 6
   with pytest.raises(ValueError, match="tp=8"):
     _formal_streaming_binding(0, tp_size=4)
+
+
+def test_formal_streaming_resource_report_counts_router_as_fp32():
+  """Packed expert weights, BF16 weights and the FP32 router use disjoint exact counts."""
+
+  from cache_dit.models.pipelines.magi2.formal_binding import expected_formal_source_shapes
+  from cache_dit.models.pipelines.magi2.formal_configuration import Magi2FormalConfig
+  from cache_dit.quantization.streaming.binding import CopyJob, SourceTensor, SourceWeightIndex
+  from cache_dit.quantization.streaming.magi2 import Magi2PackedJob
+  from cache_dit.quantization.streaming.runner import _conversion_resource_report
+
+  config, _shell, quantize_config, binding = _formal_streaming_binding(0)
+  assert isinstance(config, Magi2FormalConfig)
+  tensors = {
+    key: SourceTensor(key, "model.safetensors", shape, str(dtype))
+    for key, (shape, dtype) in expected_formal_source_shapes(config).items()
+  }
+  index = SourceWeightIndex(
+    Path("/formal-source-metadata"),
+    tensors,
+    ("model.safetensors", ),
+    {"model.safetensors": (1, 0)},
+    None,
+  )
+  report = _conversion_resource_report(
+    binding,
+    index,
+    quantize_config,
+    torch.device("cpu"),
+    types.SimpleNamespace(output_bytes=0),
+    source_io_seconds=0.0,
+    output_io_seconds=0.0,
+    resume_verify_io_seconds=0.0,
+    quantization_seconds=0.0,
+    resume_check_seconds=0.0,
+  )
+  quantized = 0
+  bf16 = 0
+  fp32 = 0
+  router = 0
+  for job in binding.jobs:
+    if isinstance(job, Magi2PackedJob):
+      for record in job.sources:
+        count = math.prod(record.target_shape)
+        if record.target_key.endswith(("W_gate_up", "W_down")):
+          quantized += count
+        elif record.target_key.endswith("router.weight"):
+          router += count
+    elif isinstance(job, CopyJob) and job.record.target_key.endswith(".weight"):
+      count = math.prod(job.record.target_shape)
+      if job.record.target_dtype == "torch.bfloat16":
+        bf16 += count
+      elif job.record.target_dtype == "torch.float32":
+        fp32 += count
+  fp32 += router
+  assert router > 0
+  assert report["quantized_weight_params"] == quantized
+  assert report["bf16_weight_params"] == bf16
+  assert report["fp32_weight_params"] == fp32
+  assert report["provenance"]["packed_quantization"] == "nvfp4"
 
 
 def test_formal_streaming_direct_load_crosses_shards_without_prepare_or_bf16_banks(

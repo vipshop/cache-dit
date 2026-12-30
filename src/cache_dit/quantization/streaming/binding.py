@@ -16,6 +16,7 @@ from ...logger import init_logger
 from ..config import QuantizeConfig
 from ..native_select import NATIVE_QUANT_TYPES, native_layer_support, select_native_targets
 from ..shard import iter_quantizable_linears
+from .exact_plan import resolve_streaming_exact_targets
 from .geometry import (
   column_slice_ranges,
   layer_packed_blocks,
@@ -533,6 +534,7 @@ class ComponentBinding:
   tp_plan: Mapping[str, Any] | None
   tp_size: int
   tp_rank: int
+  auto_precision: Mapping[str, Any] | None = None
 
   def records(self) -> tuple[BindingRecord, ...]:
     """:returns: Flattened unified binding records in job order."""
@@ -1065,6 +1067,7 @@ def build_binding(
   tp_size: int = 1,
   tp_rank: int = 0,
   exact_targets: Mapping[str, str] | None = None,
+  exact_plan: Mapping[str, Any] | None = None,
   torch_dtype: torch.dtype = torch.bfloat16,
   component_config_digest: str | None = None,
 ) -> ComponentBinding:
@@ -1081,6 +1084,7 @@ def build_binding(
   :param tp_size: Tensor-parallel degree.
   :param tp_rank: Tensor-parallel rank.
   :param exact_targets: Optional in-memory exact ``full_name -> quant_type|'bf16'`` mapping.
+  :param exact_plan: Optional AP-4/AP-5 exact plan for ordinary ``nn.Linear`` replay.
   :param torch_dtype: Required runtime dtype of the bundled shell (native FP8/FP4 needs bf16).
   :param component_config_digest: Optional digest of the pre-planning component config snapshot.
   :returns: The validated component binding.
@@ -1123,6 +1127,16 @@ def build_binding(
     if is_wrapper and not isinstance(submodule.linear, torch.nn.Linear):
       raise ValueError(f"TensorParallelLinear at {module_name!r} does not wrap nn.Linear; "
                        "streaming conversion supports plain nn.Linear layers only.")
+  if exact_plan is not None:
+    if exact_targets is not None:
+      raise ValueError("exact_targets and exact_plan cannot be combined.")
+    exact_targets = resolve_streaming_exact_targets(
+      exact_plan,
+      shell=shell,
+      linears=linears,
+      config=config,
+      tp_size=tp_size,
+    )
   for path in plan_layers:
     raw_layer = plan_layers[path]
     if path:
@@ -1440,6 +1454,11 @@ def build_binding(
                                  _class_ref(type(shell)),
                                  component,
                                  component_config_digest=component_config_digest)
+  if exact_plan is not None:
+    config_digest = canonical_digest({
+      "base": config_digest,
+      "auto_precision": exact_plan,
+    })
   return ComponentBinding(
     component=component,
     jobs=tuple(jobs),
@@ -1454,4 +1473,5 @@ def build_binding(
     tp_plan=plan,
     tp_size=tp_size,
     tp_rank=tp_rank,
+    auto_precision=dict(exact_plan) if exact_plan is not None else None,
   )
