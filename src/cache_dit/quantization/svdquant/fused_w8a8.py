@@ -1329,26 +1329,42 @@ def clear_fused_mlp_patches(module: nn.Module) -> None:
   """Restore SVDQ-FP8 fused-MLP forwards and release merged buffers and hooks."""
   if not isinstance(module, nn.Module):
     return
+  from ...caching.v2.installer import _block_forward_attribute
+
   for submodule in module.modules():
     if getattr(submodule, "_svdq_fused_w8a8_patch", False):
-      patched_forward = getattr(submodule, "forward", None)
-      restored_forward = None
-      if hasattr(submodule, "_svdq_fused_mlp_block_original_forward"):
-        restored_forward = submodule._svdq_fused_mlp_block_original_forward
-        submodule.forward = restored_forward
-        del submodule._svdq_fused_mlp_block_original_forward
+      restored_forward = getattr(submodule, "_svdq_fused_mlp_block_original_forward", None)
       if hasattr(submodule, "_svdq_fused_mlp_original_forward"):
         restored_forward = submodule._svdq_fused_mlp_original_forward
-        submodule.forward = restored_forward
-        del submodule._svdq_fused_mlp_original_forward
-      if restored_forward is not None and getattr(submodule, "_old_forward", None) is not None:
-        old_forward = submodule._old_forward
-        old_func = getattr(old_forward, "__func__", None)
-        old_is_patch = (old_forward == patched_forward
-                        or (getattr(old_func, "__module__", None) == __name__
-                            and getattr(old_func, "__name__", "").startswith("fused_w8a8_")))
-        if old_is_patch and old_forward != restored_forward:
+      handled_by_installer = False
+      ref = submodule.__dict__.get("_cache_dit_v2_installer_ref")
+      installer = ref() if ref is not None else None
+      if (installer is not None and getattr(installer, "installed", False)
+          and not getattr(installer, "released", True) and restored_forward is not None):
+        record = next((r for r in reversed(installer.records) if r.block is submodule), None)
+        if record is not None and submodule.__dict__.get(record.attribute) is record.wrapper:
+          installer.replace_block_forward(submodule, restored_forward)
+          handled_by_installer = True
+      if restored_forward is not None and not handled_by_installer:
+        target_attr = _block_forward_attribute(submodule)
+        if target_attr == "_old_forward":
+          # Offload owns the outer block.forward wrapper; restore the inner slot it calls.
           submodule._old_forward = restored_forward
+        else:
+          submodule.forward = restored_forward
+        # If a fused forward also sits behind _old_forward (patch applied before the offload
+        # hook wrapped it), restore that inner slot too so no fused reference leaks.
+        old_forward = getattr(submodule, "_old_forward", None)
+        if old_forward is not None and old_forward != restored_forward:
+          old_func = getattr(old_forward, "__func__", None)
+          if (getattr(old_func, "__module__", None) == __name__
+              and getattr(old_func, "__name__", "").startswith("fused_w8a8_")):
+            submodule._old_forward = restored_forward
+      if restored_forward is not None:
+        for orig_attr in ("_svdq_fused_mlp_block_original_forward",
+                          "_svdq_fused_mlp_original_forward"):
+          if hasattr(submodule, orig_attr):
+            delattr(submodule, orig_attr)
       for attr in ("_svdq_fused_mlp_pass", "_svdq_fused_w8a8_patch",
                    "_svdq_qwen_block_accepts_kv_kwargs"):
         if hasattr(submodule, attr):

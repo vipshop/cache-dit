@@ -31,7 +31,7 @@ from __future__ import annotations
 import inspect
 import sys
 import types
-from typing import Any
+from typing import Any, Callable
 
 from torch import nn
 from torch.nn import functional as F
@@ -519,6 +519,40 @@ def apply_passes(module: nn.Module, pass_names: list[str] | None = None) -> dict
   return counts
 
 
+def _patch_top_level_block_forward(
+  block: nn.Module,
+  new_forward: Callable,
+  *,
+  original_attr: str,
+) -> Callable:
+  """Install a sanctioned top-level block forward without detaching cache v2 dispatchers.
+
+  When cache v2 has already wrapped ``block`` in a dispatcher, the installer replaces its
+  underlying forward and ``original_attr`` records the true pre-dispatch callable rather than
+  the dispatcher partial. Otherwise this assigns the attribute ``install()`` will wrap later
+  (``_old_forward`` behind an offload hook, otherwise ``forward``).
+
+  :param block: Top-level transformer block to patch.
+  :param new_forward: Fused forward method bound to ``block``.
+  :param original_attr: Attribute name used to save the pre-patch original forward.
+  :returns: The pre-patch original forward callable.
+  """
+  from ...caching.v2.installer import _block_forward_attribute
+
+  ref = block.__dict__.get("_cache_dit_v2_installer_ref")
+  installer = ref() if ref is not None else None
+  if (installer is not None and installer.installed and not installer.released
+      and any(r.block is block for r in installer.records)):
+    original = installer.replace_block_forward(block, new_forward)
+    setattr(block, original_attr, original)
+    return original
+  attribute = _block_forward_attribute(block)
+  original = getattr(block, attribute)
+  setattr(block, original_attr, original)
+  setattr(block, attribute, new_forward)
+  return original
+
+
 @register_pass
 class FusedGeluMlpPass(BasePass):
   """Fuse standard diffusers ``FeedForward`` GELU MLP blocks.
@@ -721,10 +755,13 @@ class FusedGeluMlpPass(BasePass):
         parent.forward = types.MethodType(fused_w8a8_gelu_mlp_forward, parent)
         block = target.get("flux_block")
         if block is not None and not hasattr(block, _PASS_MARKER):
-          block._svdq_fused_mlp_original_forward = block.forward
+          _patch_top_level_block_forward(
+            block,
+            types.MethodType(fused_w8a8_flux_block_forward, block),
+            original_attr="_svdq_fused_mlp_original_forward",
+          )
           block._svdq_fused_mlp_pass = self.name
           block._svdq_fused_w8a8_patch = True
-          block.forward = types.MethodType(fused_w8a8_flux_block_forward, block)
       else:
 
         def _patched_forward(self, hidden_states, *args, _fc1=fc1, _fc2=fc2, **kwargs):
@@ -963,8 +1000,11 @@ class FusedGeluProjPass(BasePass):
             and getattr(parent, "proj_mlp", None) is fc1
             and getattr(parent, "proj_out", None) is fc2
             and getattr(parent, "act_mlp", None) is gelu_mod):
-          parent._svdq_fused_mlp_original_forward = parent.forward
-          parent.forward = types.MethodType(fused_w8a8_flux_single_block_forward, parent)
+          _patch_top_level_block_forward(
+            parent,
+            types.MethodType(fused_w8a8_flux_single_block_forward, parent),
+            original_attr="_svdq_fused_mlp_original_forward",
+          )
         else:
           fc1._svdq_fused_mlp_original_forward = fc1.forward
           gelu_mod._svdq_fused_mlp_original_forward = gelu_mod.forward
@@ -1173,15 +1213,17 @@ class FusedSwiGluMlpPass(BasePass):
 
           fused_ops.activate_fused_ops()
         if block is not None and not hasattr(block, _PASS_MARKER):
-          original_block_forward = block.forward
-          block._svdq_fused_mlp_block_original_forward = original_block_forward
+          original_block_forward = _patch_top_level_block_forward(
+            block,
+            types.MethodType(fused_w8a8_qwen_block_forward, block),
+            original_attr="_svdq_fused_mlp_block_original_forward",
+          )
           block._svdq_fused_mlp_pass = self.name
           block._svdq_fused_w8a8_patch = True
           params = inspect.signature(original_block_forward).parameters
           block._svdq_qwen_block_accepts_kv_kwargs = ("kv_caches" in params or "cp_meta" in params
                                                       or any(p.kind == inspect.Parameter.VAR_KEYWORD
                                                              for p in params.values()))
-          block.forward = types.MethodType(fused_w8a8_qwen_block_forward, block)
         logger.debug(
           "Fused W8A8 gated MLP patched: %s (up=%s, gate=%s, down=%s, block=%s)",
           target["parent_name"],

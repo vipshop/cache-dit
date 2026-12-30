@@ -462,3 +462,351 @@ def test_v2_wraps_the_offload_old_forward_and_restores_it_on_release():
   assert [block.compute_calls for block in blocks] == [5, 3, 3, 3]
   cache_dit.disable_cache(fresh)
   assert [block._old_forward for block in blocks] == originals
+
+
+class GELU(torch.nn.Module):
+
+  def __init__(self, proj, approximate):
+    super().__init__()
+    self.proj = proj
+    self.approximate = approximate
+
+  def forward(self, x):
+    return torch.nn.functional.gelu(self.proj(x), approximate=self.approximate)
+
+
+class FeedForward(torch.nn.Module):
+
+  def __init__(self, in_features, hidden):
+    super().__init__()
+    from cache_dit.quantization.svdquant.wNa8 import SVDQW8A8Linear
+
+    def _w8a8(a, b):
+      layer = SVDQW8A8Linear(a, b, rank=32, bias=True)
+      layer._identity_smooth = True
+      return layer
+
+    self.net = torch.nn.ModuleList(
+      [GELU(_w8a8(in_features, hidden), "tanh"),
+       torch.nn.Dropout(0.0),
+       _w8a8(hidden, in_features)])
+
+  def forward(self, hidden_states):
+    return self.net[2](self.net[0](hidden_states))
+
+
+class FluxTransformerBlock(torch.nn.Module):
+  """Minimal FLUX dual-stream block surface matching ``fused_gelu_mlp``'s block guard."""
+
+  def __init__(self, scale):
+    super().__init__()
+    self.scale = scale
+    self.compute_calls = 0
+    self.norm1 = torch.nn.Identity()
+    self.norm1_context = torch.nn.Identity()
+    self.attn = torch.nn.Identity()
+    self.norm2 = torch.nn.Identity()
+    self.norm2_context = torch.nn.Identity()
+    self.ff = FeedForward(256, 512)
+    self.ff_context = FeedForward(256, 512)
+
+  def forward(self,
+              hidden_states,
+              encoder_hidden_states=None,
+              temb=None,
+              image_rotary_emb=None,
+              joint_attention_kwargs=None):
+    self.compute_calls += 1
+    hidden = hidden_states * self.scale + 0.01
+    enc = encoder_hidden_states if encoder_hidden_states is not None else hidden_states * 0.5
+    return enc * self.scale, hidden
+
+
+class _FluxStackTransformer(torch.nn.Module):
+
+  def __init__(self, num_blocks=2):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList(
+      [FluxTransformerBlock(0.85 + 0.05 * i) for i in range(num_blocks)])
+
+  def forward(self, hidden_states, **kwargs):
+    enc = hidden_states * 0.5
+    for block in self.transformer_blocks:
+      enc, hidden_states = block(hidden_states=hidden_states,
+                                 encoder_hidden_states=enc,
+                                 temb=None,
+                                 image_rotary_emb=None,
+                                 joint_attention_kwargs=None)
+    return hidden_states
+
+
+def _few_shot_context(transformer, qcfg):
+  return SimpleNamespace(
+    root_module=transformer,
+    quantize_config=qcfg,
+    svdq_kwargs=dict(qcfg.get_svdq_kwargs(), fused_mlp=True),
+    candidate_layer_names=[],
+    exclude_layers=[],
+    skipped_reasons={},
+    rank=32,
+    precision="fp8",
+    regional_quantize=True,
+    repeated_blocks=None,
+    verbose=False,
+  )
+
+
+def _run_real_few_shot_materialize(monkeypatch, transformer):
+  from cache_dit import kernels
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.svdquant import ptq
+
+  # Pass execution is mocked below, so allow QuantizeConfig on hosts without _C_ops.
+  monkeypatch.setattr(kernels, "cuda_ext_is_available", lambda: True)
+  qcfg = QuantizeConfig(
+    backend="cache_dit",
+    quant_type="svdq_fp8_r32_dq",
+    svdq_kwargs={
+      "smooth_strategy": "few_shot",
+      "fused_mlp": True
+    },
+  )
+  monkeypatch.setattr(ptq, "_resolve_few_shot_smooth_scales", lambda *args, **kwargs: {})
+  monkeypatch.setattr(ptq, "_maybe_collect_svdq_garbage", lambda device: None)
+  monkeypatch.setattr(ptq, "_log_quantize_summary", lambda *args, **kwargs: None)
+
+  def _fake_layers(module, context, **kwargs):
+    return module, ["transformer_blocks.0.ff.net.0.proj"]
+
+  monkeypatch.setattr(ptq, "_quantize_context_layers", _fake_layers)
+  controller = ptq.SVDQFewShotRuntimeController(context=_few_shot_context(transformer, qcfg),
+                                                quantize_device=torch.device("cpu"))
+  controller._finalize_runtime_quantization(transformer)
+
+
+def test_v2_few_shot_materialization_after_install_keeps_dispatch_and_clean_release(monkeypatch):
+  from cache_dit.quantization.svdquant.fused_w8a8 import fused_w8a8_flux_block_forward
+
+  transformer = _FluxStackTransformer().eval()
+  adapter = _adapter(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_config())
+  installer = transformer._cache_dit_v2_installer
+  transformer(**_inputs())
+  assert installer.installed is True
+  original_pre_dispatch = [r.original_forward for r in installer.records]
+
+  _run_real_few_shot_materialize(monkeypatch, transformer)
+
+  for record, original in zip(installer.records, original_pre_dispatch):
+    assert record.block.__dict__["forward"] is record.wrapper
+    assert record.original_forward.__func__ is fused_w8a8_flux_block_forward
+    assert record.block._svdq_fused_mlp_original_forward == original
+
+  coordinator = _coordinator(transformer)
+  for _ in range(4):
+    transformer(**_inputs())
+  assert len(_cached_steps(transformer)) >= 2
+  assert coordinator.total_apply_cache_calls > 0
+  assert [block.compute_calls for block in transformer.transformer_blocks][-1] == 1
+
+  cache_dit.disable_cache(adapter)
+  for block in transformer.transformer_blocks:
+    # disable_cache also runs remove_quantization_stats, restoring the clean stock forward.
+    assert block.forward.__name__ == "forward"
+    assert not hasattr(block, "_svdq_fused_w8a8_patch")
+    assert "_cache_dit_v2_installer_ref" not in block.__dict__
+    assert "_cache_dit_v2_installer" not in transformer.__dict__
+  transformer(**_inputs())
+  cache_dit.disable_cache(adapter)
+
+
+def test_v2_post_install_apply_passes_and_remove_stats_keep_dispatcher():
+  from cache_dit.quantization.dispatch import remove_quantization_stats
+  from cache_dit.quantization.svdquant.passes import apply_passes
+
+  transformer = _FluxStackTransformer().eval()
+  adapter = _adapter(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_config())
+  installer = transformer._cache_dit_v2_installer
+  transformer(**_inputs())
+  pre_quant = [r.original_forward for r in installer.records]
+
+  counts = apply_passes(transformer, ["fused_gelu_mlp"])
+  assert sum(counts.values()) > 0
+  for record in installer.records:
+    assert record.block.__dict__["forward"] is record.wrapper
+
+  coordinator = _coordinator(transformer)
+  for _ in range(3):
+    transformer(**_inputs())
+  assert len(_cached_steps(transformer)) >= 2
+  assert coordinator.total_apply_cache_calls > 0
+
+  remove_quantization_stats(transformer)
+  for record, original in zip(installer.records, pre_quant):
+    assert not hasattr(record.block, "_svdq_fused_w8a8_patch")
+    assert record.block.__dict__["forward"] is record.wrapper
+    assert record.original_forward == original
+
+  before_compute = coordinator.total_compute_calls
+  for _ in range(3):
+    transformer(**_inputs())
+  assert coordinator.total_compute_calls - before_compute < coordinator.total_dispatch_calls
+  cache_dit.disable_cache(adapter)
+  for block, original in zip(transformer.transformer_blocks, pre_quant):
+    assert block.forward == original
+
+
+def test_v2_nonsanctioned_block_forward_overwrite_in_quantize_fails_fast(monkeypatch):
+  import cache_dit.quantization.fp8 as fp8_mod
+  from cache_dit import kernels
+  from cache_dit.quantization.dispatch import quantize
+  from cache_dit.quantization import QuantizeConfig
+
+  # quantize_fp8 is mocked below, so bypass the host _C_ops support probe only.
+  monkeypatch.setattr(kernels, "cuda_ext_is_available", lambda: True)
+  transformer = _ToyTransformer()
+  adapter = _adapter(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_config())
+  transformer(**_inputs())
+  assert transformer._cache_dit_v2_installer.installed is True
+
+  def _bad_backend(module, config, **kwargs):
+    module.transformer_blocks[0].forward = lambda hidden_states: hidden_states
+    return module
+
+  monkeypatch.setattr(fp8_mod, "quantize_fp8", _bad_backend)
+  with pytest.raises(RuntimeError, match="outside cache v2"):
+    quantize(transformer, QuantizeConfig(backend="cache_dit", quant_type="float8_per_row"))
+
+
+def test_v2_quantize_config_before_first_forward_still_allows_top_level_pass():
+  from cache_dit.quantization.svdquant.passes import apply_passes
+
+  transformer = _FluxStackTransformer().eval()
+  adapter = _adapter(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_config())
+  installer = transformer._cache_dit_v2_installer
+  assert installer.installed is False
+
+  counts = apply_passes(transformer, ["fused_gelu_mlp"])
+  assert sum(counts.values()) > 0
+  for _ in range(3):
+    transformer(**_inputs())
+  assert installer.installed is True
+  assert len(_cached_steps(transformer)) >= 2
+  cache_dit.disable_cache(adapter)
+  assert transformer.transformer_blocks[0].forward.__name__ == "forward"
+
+
+def test_v2_offload_forward_slots_survive_fused_rewrap_and_fail_on_outer_overwrite():
+  import types
+  from cache_dit.caching.v2.installer import verify_dispatch_wrappers
+  from cache_dit.quantization.svdquant.fused_w8a8 import fused_w8a8_flux_block_forward
+  from cache_dit.quantization.svdquant.passes import apply_passes
+
+  transformer = _FluxStackTransformer().eval()
+  adapter = _adapter(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_config())
+  installer = transformer._cache_dit_v2_installer
+  assert installer.installed is False
+
+  hooked = _install_fake_offload(transformer)
+  offload_calls = {"n": 0}
+  for block in transformer.transformer_blocks:
+    orig_pre = block._hf_hook.pre_forward
+
+    def _counting_pre(module, args, kwargs, _orig=orig_pre):
+      offload_calls["n"] += 1
+      return _orig(module, args, kwargs)
+
+    block._hf_hook.pre_forward = _counting_pre
+
+  counts = apply_passes(transformer, ["fused_gelu_mlp"])
+  assert sum(counts.values()) > 0
+  blocks = transformer.transformer_blocks
+  assert all(blocks[i].forward is hooked[i] for i in range(len(blocks)))
+  assert all("fused" in block._old_forward.__name__ for block in blocks)
+
+  for _ in range(4):
+    transformer(**_inputs())
+  assert installer.installed is True
+  assert all(blocks[i].forward is hooked[i] for i in range(len(blocks)))
+  for record in installer.records:
+    assert record.attribute == "_old_forward"
+    assert record.original_forward.__func__ is fused_w8a8_flux_block_forward
+    assert record.block.__dict__["_old_forward"] is record.wrapper
+  verify_dispatch_wrappers(transformer)
+  assert len(_cached_steps(transformer)) >= 2
+  assert offload_calls["n"] > 0
+
+  installer.release()
+  assert all(blocks[i].forward is hooked[i] for i in range(len(blocks)))
+  cache_dit.disable_cache(adapter)
+
+  second = _FluxStackTransformer().eval()
+  adapter2 = _adapter(second)
+  cache_dit.enable_cache(adapter2, cache_config=_config())
+  _install_fake_offload(second)
+  for _ in range(2):
+    second(**_inputs())
+  inst2 = second._cache_dit_v2_installer
+  assert inst2.installed is True
+  verify_dispatch_wrappers(second)
+
+  block0 = second.transformer_blocks[0]
+  saved_forward = block0.__dict__["forward"]
+  block0.forward = lambda *a, **kw: None
+  assert block0.__dict__["_old_forward"] is inst2.records[0].wrapper
+  with pytest.raises(RuntimeError, match="outside cache v2"):
+    verify_dispatch_wrappers(second)
+  with pytest.raises(RuntimeError, match="outside cache v2"):
+    inst2.replace_block_forward(block0, types.MethodType(block0.__class__.forward, block0))
+
+  block0.forward = saved_forward
+  verify_dispatch_wrappers(second)
+  block0._old_forward = lambda *a, **kw: None
+  with pytest.raises(RuntimeError, match="outside cache v2"):
+    verify_dispatch_wrappers(second)
+  cache_dit.disable_cache(adapter2)
+
+
+def test_v2_offload_active_installer_clear_and_disable_restore_old_forward():
+  from cache_dit.caching.v2.installer import verify_dispatch_wrappers
+  from cache_dit.quantization.dispatch import remove_quantization_stats
+  from cache_dit.quantization.svdquant.passes import apply_passes
+
+  transformer = _FluxStackTransformer().eval()
+  adapter = _adapter(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_config())
+  blocks = transformer.transformer_blocks
+  originals = [block.forward for block in blocks]
+  hooked = _install_fake_offload(transformer)
+
+  transformer(**_inputs())
+  installer = transformer._cache_dit_v2_installer
+  assert installer.installed is True
+  assert all(r.attribute == "_old_forward" for r in installer.records)
+
+  counts = apply_passes(transformer, ["fused_gelu_mlp"])
+  assert sum(counts.values()) > 0
+  assert all(blocks[i].forward is hooked[i] for i in range(len(blocks)))
+  verify_dispatch_wrappers(transformer)
+
+  remove_quantization_stats(transformer)
+  for i, record in enumerate(installer.records):
+    assert blocks[i].forward is hooked[i]
+    assert record.original_forward == originals[i]
+    assert record.block.__dict__["_old_forward"] is record.wrapper
+    assert not hasattr(blocks[i], "_svdq_fused_w8a8_patch")
+  verify_dispatch_wrappers(transformer)
+
+  for _ in range(3):
+    transformer(**_inputs())
+  assert len(_cached_steps(transformer)) >= 2
+
+  cache_dit.disable_cache(adapter)
+  for i, block in enumerate(blocks):
+    assert block._old_forward == originals[i]
+    assert block.forward is hooked[i]
+    assert not hasattr(block, "_svdq_fused_mlp_original_forward")

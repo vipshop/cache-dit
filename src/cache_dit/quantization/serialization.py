@@ -460,7 +460,12 @@ def _load_native_component(
   if unexpected:
     raise ValueError(f"Native checkpoint has unexpected tensors: {sorted(unexpected)[:8]}")
 
-  module.load_state_dict({key: state[key] for key in expected}, assign=True, strict=True)
+  # Non-persistent buffers are restored manually below (bias=False leaves expected empty), so
+  # this internal load must run inside the native_component_load exemption context.
+  from .native_guard import native_component_load
+
+  with native_component_load():
+    module.load_state_dict({key: state[key] for key in expected}, assign=True, strict=True)
   storage_dtypes = manifest.get("storage_dtypes") or {}
   for key, (name, buffer_name) in buffer_layers.items():
     tensor = state[key]
@@ -472,6 +477,16 @@ def _load_native_component(
       raise ValueError(f"Native buffer {key!r} has shape/dtype {tensor.shape}/{tensor.dtype}, "
                        f"expected {target.shape}/{target.dtype}.")
     setattr(submodule, buffer_name, tensor)
+  for layer_name in layers:
+    layer_obj = module if not layer_name else module.get_submodule(layer_name)
+    for non_persistent in layer_obj._non_persistent_buffers_set:
+      buf = layer_obj._buffers.get(non_persistent)
+      if buf is not None and buf.is_meta:
+        raise RuntimeError(
+          f"Native buffer {layer_name}.{non_persistent} remained on meta after load.")
+  for layer_name in layers:
+    layer_obj = module if not layer_name else module.get_submodule(layer_name)
+    layer_obj.mark_native_buffers_ready()
 
   snapshot = manifest["quantize_config"]
   module._is_quantized = True
@@ -492,6 +507,10 @@ def _load_native_component(
       from .fp4.passes import apply_fused_mlp_passes
 
       module._fp4_fused_mlp_targets = apply_fused_mlp_passes(module)
+
+  from ..caching.v2.installer import verify_dispatch_wrappers
+
+  verify_dispatch_wrappers(module)
   return module.eval()
 
 

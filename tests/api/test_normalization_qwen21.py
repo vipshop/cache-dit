@@ -655,3 +655,147 @@ def test_qwen21_deferred_auto_normalizes_before_parallelism_and_keeps_the_surfac
     assert stats["cached_steps"] > 0
   finally:
     cache_dit.disable_cache(pipe)
+
+
+def _sm120_cuda_ext_available() -> bool:
+  if not torch.cuda.is_available():
+    return False
+  from cache_dit.kernels import cuda_ext_is_available
+  return bool(cuda_ext_is_available()) and torch.cuda.get_device_capability() == (12, 0)
+
+
+@pytest.mark.skipif(not _sm120_cuda_ext_available(),
+                    reason="Qwen SVDQ fused path requires SM120 CUDA extension")
+def test_qwen21_v2_fused_rewrap_survives_disable_and_reenable():
+  from diffusers import DiffusionPipeline
+  from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21TransformerBlock  # noqa: F401
+
+  from cache_dit.caching.parallel_request import (reset_requested_parallel_axes,
+                                                  set_requested_parallel_axes)
+  from cache_dit.quantization.svdquant.fused_w8a8 import fused_w8a8_qwen_block_forward
+  from cache_dit.quantization.svdquant.passes import apply_passes
+  from cache_dit.quantization.svdquant.wNa8 import SVDQW8A8Linear
+
+  def _pack(linear):
+    return SVDQW8A8Linear.from_linear(linear.to(device="cuda", dtype=torch.bfloat16),
+                                      rank=32,
+                                      torch_dtype=torch.bfloat16,
+                                      device="cuda")
+
+  class QwenImage21V2FusedTinyPipeline(DiffusionPipeline):
+
+    def __init__(self, transformer):
+      self.transformer = transformer
+
+    def __call__(self,
+                 hidden_states,
+                 encoder_hidden_states,
+                 timestep,
+                 img_shapes,
+                 img_mask,
+                 steps=3):
+      output = None
+      for _ in range(steps):
+        output = self.transformer(
+          hidden_states=hidden_states,
+          encoder_hidden_states=encoder_hidden_states,
+          timestep=timestep,
+          img_shapes=img_shapes,
+          img_mask=img_mask,
+          kv_cache=None,
+          kv_cache_mode=None,
+          return_dict=False,
+        )[0]
+      return output
+
+  from diffusers import QwenImage21Transformer2DModel
+
+  torch.manual_seed(0)
+  transformer = QwenImage21Transformer2DModel(
+    in_channels=4,
+    context_in_dim=16,
+    num_layers=2,
+    num_attention_heads=2,
+    attention_head_dim=64,
+    axes_dims_rope=(16, 16, 32),
+    mlp_ratio=2,
+  )
+  # Convert the dense model BEFORE packing SVDQ layers so .to(dtype) never touches float8 qweight.
+  transformer = transformer.to(device="cuda", dtype=torch.bfloat16).eval()
+  for block in transformer.transformer_blocks:
+    assert type(block).__name__ == "QwenImage21TransformerBlock"
+    a = block.img_mlp.proj.in_features
+    h = block.img_mlp.proj.out_features
+    block.img_mlp.proj = _pack(torch.nn.Linear(a, h, bias=False))
+    block.img_mlp.gate_layer = _pack(torch.nn.Linear(a, h, bias=False))
+    block.img_mlp.out = _pack(torch.nn.Linear(h, a, bias=False))
+  pipe = QwenImage21V2FusedTinyPipeline(transformer)
+
+  token = set_requested_parallel_axes(frozenset({"cp_ulysses"}))
+  try:
+    adapter = BlockAdapterRegister.get_adapter(pipe)
+  finally:
+    reset_requested_parallel_axes(token)
+  config = DBCacheConfig(
+    mode="v2",
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+    enable_separate_cfg=False,
+    num_inference_steps=3,
+  )
+  inputs = _inputs()
+
+  cuda_inputs = {
+    k: (v.to(device="cuda", dtype=torch.bfloat16) if v.is_floating_point() else v.to("cuda"))
+    if isinstance(v, torch.Tensor) else v
+    for k, v in inputs.items()
+  }
+
+  def _run(steps):
+    return pipe(
+      hidden_states=cuda_inputs["hidden_states"],
+      encoder_hidden_states=cuda_inputs["encoder_hidden_states"],
+      timestep=torch.tensor([1.0], device="cuda", dtype=torch.bfloat16),
+      img_shapes=inputs["img_shapes"],
+      img_mask=cuda_inputs["img_mask"],
+      steps=steps,
+    )
+
+  cache_dit.enable_cache(adapter, cache_config=config)
+  _run(1)
+  installer = transformer._cache_dit_v2_installer
+  assert installer.installed is True
+
+  apply_passes(transformer, ["fused_swiglu_mlp"])
+  from cache_dit.normalization.pipeline import sync_normalization_record
+  sync_normalization_record(transformer, reason="test_fused_apply")
+
+  for record in installer.records:
+    assert record.block.__dict__["forward"] is record.wrapper
+    assert record.original_forward.__func__ is fused_w8a8_qwen_block_forward
+
+  _run(4)
+  stats = transformer._cache_dit_v2_installer.coordinators[0].stats()
+  assert stats["cached_steps"] > 0 and stats["compute_blocks"] < stats["dispatch_blocks"]
+
+  cache_dit.disable_cache(adapter)
+  for block in transformer.transformer_blocks:
+    assert block.forward.__name__ == "__patch_block_forward__"
+    assert not hasattr(block, "_svdq_fused_w8a8_patch")
+  validate_normalization_record(transformer, adapter.v2_contract)
+  assert torch.isfinite(_run(2)).all()
+
+  # Re-enabling v2 on the retained fused surface must pass normalization guards and cache.
+  token = set_requested_parallel_axes(frozenset({"cp_ulysses"}))
+  try:
+    fresh_adapter = BlockAdapterRegister.get_adapter(pipe)
+  finally:
+    reset_requested_parallel_axes(token)
+  cache_dit.enable_cache(fresh_adapter, cache_config=config)
+  _run(3)
+  assert transformer._cache_dit_v2_installer.coordinators[0].stats()["cached_steps"] > 0
+  cache_dit.disable_cache(fresh_adapter)

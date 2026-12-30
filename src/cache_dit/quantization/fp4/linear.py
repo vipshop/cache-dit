@@ -9,6 +9,7 @@ from torch import nn
 from ...kernels import fp4_gemm
 from ...kernels import fp4_gemm_weight_only
 from ...kernels import fp4_quantize
+from ..native_guard import NativeQuantizedLinearMixin
 
 if TYPE_CHECKING:
   from ...distributed.tensor_parallel.layers import TpOverlapLayerSpec
@@ -68,7 +69,7 @@ def _dequantize_fp4(qdata: torch.Tensor, scales: torch.Tensor,
   return values * scales.repeat_interleave(16, dim=1) * global_scales[:, None]
 
 
-class NVFP4Linear(nn.Module):
+class NVFP4Linear(NativeQuantizedLinearMixin, nn.Module):
   """Online two-level NVFP4 W4A4 replacement for ``torch.nn.Linear``.
 
   ``from_linear`` quantizes the BF16 weight once and stores three derived,
@@ -137,6 +138,7 @@ class NVFP4Linear(nn.Module):
     self.bias = nn.Parameter(torch.empty(
       self.quantized_out_features, dtype=torch.bfloat16, device=device),
                              requires_grad=False) if bias else None
+    self._cache_dit_native_buffers_ready = False
 
   @classmethod
   def from_linear_meta(cls, linear: nn.Linear) -> "NVFP4Linear":
@@ -198,6 +200,7 @@ class NVFP4Linear(nn.Module):
       module.bias.data[:out_features].copy_(linear.bias.detach().to(device=weight.device,
                                                                     dtype=torch.bfloat16))
     module._is_inner_quantized = True
+    module.mark_native_buffers_ready()
     return module
 
   def forward_quant(

@@ -2,6 +2,7 @@
 
 import functools
 import inspect
+import weakref
 from typing import Any, Optional
 
 import torch
@@ -18,6 +19,34 @@ from .coordinator import (
 )
 
 logger = init_logger(__name__)
+
+
+def _block_forward_attribute(block: torch.nn.Module) -> str:
+  """Return the attribute cache v2 owns for ``block`` (``_old_forward`` under offload).
+
+  :param block: Block module to inspect.
+  :returns: ``"_old_forward"`` when an accelerate-style pre-forward hook wraps ``_old_forward``,
+    else ``"forward"``.
+  """
+  hook = getattr(block, "_hf_hook", None)
+  if getattr(hook, "pre_forward", None) is not None and getattr(block, "_old_forward",
+                                                                None) is not None:
+    return "_old_forward"
+  return "forward"
+
+
+def _record_detached(record: BlockCall) -> bool:
+  """Return whether an owned block attribute or outer ``block.forward`` left its wrapper.
+
+  :param record: Block call record created by the installer.
+  :returns: ``True`` if the block would no longer call ``record.wrapper``.
+  """
+  block = record.block
+  if block.__dict__.get(record.attribute) is not record.wrapper:
+    return True
+  if record.outer_forward is not None and block.__dict__.get("forward") is not record.outer_forward:
+    return True
+  return False
 
 
 def _callable_fullgraph(fn: Any) -> bool:
@@ -330,10 +359,7 @@ class BlockDispatchInstaller:
           raise ValueError(
             f"cache v2 stack '{coordinator.blocks_name}' contains duplicate modules.")
         for index, block in enumerate(coordinator.blocks):
-          hook = getattr(block, "_hf_hook", None)
-          use_inner = (getattr(hook, "pre_forward", None) is not None
-                       and getattr(block, "_old_forward", None) is not None)
-          attribute = "_old_forward" if use_inner else "forward"
+          attribute = _block_forward_attribute(block)
           original = getattr(block, attribute)
           record = BlockCall(
             block=block,
@@ -342,23 +368,12 @@ class BlockDispatchInstaller:
             signature=inspect.signature(original),
             had_instance_forward=attribute in block.__dict__,
             attribute=attribute,
+            outer_forward=(getattr(block, "forward", None) if attribute != "forward" else None),
           )
 
-          handle = BlockDispatchHandle(coordinator, record)
-
-          def dispatch(*args, _cache_dit_handle=handle, _cache_dit_forward=original, **kwargs):
-            skip, cached, compute_args, compute_kwargs, encoder = prepare_block_dispatch(
-              _cache_dit_handle, args, kwargs)
-            if skip:
-              return cached
-            output = _cache_dit_forward(*compute_args, **compute_kwargs)
-            return finish_block_dispatch(_cache_dit_handle, output, encoder)
-
-          wrapped = functools.partial(dispatch)
-          functools.update_wrapper(wrapped, original)
-          wrapped.__signature__ = inspect.signature(original)
-          record.wrapper = wrapped
-          setattr(block, attribute, wrapped)
+          record.wrapper = self._build_block_wrapper(coordinator, record, original)
+          setattr(block, attribute, record.wrapper)
+          block.__dict__["_cache_dit_v2_installer_ref"] = weakref.ref(self)
           self.records.append(record)
       normalized = getattr(self.block_adapter.v2_contract, "normalized_surface", None)
       surface_id = normalized.surface_id if normalized is not None else "stock"
@@ -377,6 +392,70 @@ class BlockDispatchInstaller:
       CachedAdapter.maybe_release_hooks(self.block_adapter)
       raise
 
+  @staticmethod
+  def _build_block_wrapper(coordinator: BlockCoordinator, record: BlockCall, original: Any) -> Any:
+    """Build one dispatcher callable wrapping ``original`` for an owned ``record``.
+
+    :param coordinator: Coordinator that schedules the wrapped block.
+    :param record: Owned block call record shared with ``coordinator``.
+    :param original: Callable to invoke on compute passes.
+    :returns: A partial dispatcher wrapping ``original``.
+    """
+    handle = BlockDispatchHandle(coordinator, record)
+
+    def dispatch(*args, _cache_dit_handle=handle, _cache_dit_forward=original, **kwargs):
+      skip, cached, compute_args, compute_kwargs, encoder = prepare_block_dispatch(
+        _cache_dit_handle, args, kwargs)
+      if skip:
+        return cached
+      output = _cache_dit_forward(*compute_args, **compute_kwargs)
+      return finish_block_dispatch(_cache_dit_handle, output, encoder)
+
+    wrapped = functools.partial(dispatch)
+    functools.update_wrapper(wrapped, original)
+    wrapped.__signature__ = inspect.signature(original)
+    return wrapped
+
+  @torch.compiler.disable
+  def replace_block_forward(self, block: torch.nn.Module, new_forward: Any) -> Any:
+    """Replace an installed block's underlying forward while keeping its v2 dispatcher.
+
+    The ``BlockCall`` identity and coordinator linkage stay unchanged so cache scheduling,
+    release(), and normalization baseline digests keep working. ``new_forward`` must preserve
+    the block's output structure contract.
+
+    :param block: Installed block whose underlying forward should be replaced.
+    :param new_forward: Replacement callable to wrap in the dispatcher (e.g. a bound method or
+      ``functools.partial`` of ``block``; must not be another module's bound method).
+    :returns: The previous pre-dispatch ``record.original_forward`` callable.
+    """
+    if not self.installed or self.released:
+      raise RuntimeError(
+        "replace_block_forward requires an installed, unreleased cache v2 installer.")
+    record = next((r for r in reversed(self.records) if r.block is block), None)
+    coordinator = next((c for c in self.coordinators if any(b is block for b in c.blocks)), None)
+    if record is None or coordinator is None:
+      raise ValueError(f"Block {type(block).__name__} is not managed by this cache v2 installer.")
+    if _record_detached(record):
+      raise RuntimeError(
+        f"{type(block).__name__} block forward was rewritten outside cache v2; use "
+        "enable_cache(..., quantize_config=...), a supported fused-MLP pass, or disable_cache "
+        "first.")
+    owner = getattr(new_forward, "__self__", None)
+    if owner is not None and owner is not block:
+      raise ValueError(f"new_forward is bound to {type(owner).__name__}, expected "
+                       f"{type(block).__name__} instance.")
+
+    old_forward = record.original_forward
+    record.original_forward = new_forward
+    record.signature = inspect.signature(new_forward)
+    # The replacement lives on the instance even when the stock forward did not, so release()
+    # restores it via setattr instead of delattr (which would drop the replacement).
+    record.had_instance_forward = True
+    record.wrapper = self._build_block_wrapper(coordinator, record, new_forward)
+    setattr(block, record.attribute, record.wrapper)
+    return old_forward
+
   def release(self) -> None:
     """Restore every owned callable and remove this installer's pass hooks."""
     if self.released:
@@ -389,6 +468,10 @@ class BlockDispatchInstaller:
         setattr(record.block, record.attribute, record.original_forward)
       else:
         delattr(record.block, record.attribute)
+    for record in self.records:
+      ref = record.block.__dict__.get("_cache_dit_v2_installer_ref")
+      if ref is not None and ref() is self:
+        record.block.__dict__.pop("_cache_dit_v2_installer_ref", None)
     self.records.clear()
     for handle in (self._pre_handle, self._post_handle):
       handle.remove()
@@ -407,6 +490,43 @@ class BlockDispatchInstaller:
 
 
 BlockCacheInstaller = BlockDispatchInstaller
+
+
+@torch.compiler.disable
+def verify_dispatch_wrappers(module: torch.nn.Module) -> None:
+  """Fail fast if a quantization flow overwrote an active v2 block dispatcher.
+
+  Sanctioned rewrites go through :meth:`BlockDispatchInstaller.replace_block_forward`, which
+  updates ``record.wrapper`` in place; any other top-level assignment leaves the current block
+  attribute pointing at a non-dispatcher callable and silently bypasses caching.
+
+  :param module: Root module whose subtree (and owning v2 installers) should be verified.
+  """
+  installers: dict[int, BlockDispatchInstaller] = {}
+  for sub in module.modules():
+    inst = getattr(sub, "_cache_dit_v2_installer", None)
+    if isinstance(inst, BlockDispatchInstaller):
+      installers[id(inst)] = inst
+    ref = sub.__dict__.get("_cache_dit_v2_installer_ref")
+    inst = ref() if ref is not None else None
+    if isinstance(inst, BlockDispatchInstaller):
+      installers[id(inst)] = inst
+
+  detached: list[str] = []
+  for inst in installers.values():
+    if not inst.installed or inst.released:
+      continue
+    latest_by_block: dict[int, BlockCall] = {}
+    for record in inst.records:
+      latest_by_block[id(record.block)] = record
+    for record in latest_by_block.values():
+      if _record_detached(record):
+        detached.append(type(record.block).__name__)
+  if detached:
+    raise RuntimeError(
+      "Quantization pass rewrote top-level block.forward outside cache v2's dispatcher "
+      f"(blocks: {', '.join(sorted(set(detached)))}). Enable cache before the first forward with "
+      "enable_cache(..., quantize_config=...), or disable_cache before applying such passes.")
 
 
 def install_block_cache(block_adapter, contexts_kwargs) -> list[BlockDispatchInstaller]:
