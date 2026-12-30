@@ -100,6 +100,10 @@ def quantize(
 
       enable_tp_overlap(roots)
 
+  from ..caching.v2.installer import verify_dispatch_wrappers
+
+  verify_dispatch_wrappers(module)
+
   # Quantizers that replace linear layers and add packed buffers change state_dict keys; keep a
   # normalized model's v2 key digest valid against the quantized surface without disabling later
   # drift detection. Sanctioned SVDQ fused-MLP top-level block rewrites are attributed by the

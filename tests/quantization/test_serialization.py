@@ -978,3 +978,114 @@ def test_nonpersistent_buffers_roundtrip_svdq(work_dir: Path) -> None:
   assert all(
     torch.equal(actual, expected)
     for actual, expected in zip(restored.rope_table, quantized.rope_table))
+
+
+def _fill_native_shell(layer: nn.Module) -> nn.Module:
+  with torch.no_grad():
+    q_bytes = layer.qweight.view(torch.uint8)
+    q_bytes.copy_(torch.randint(1, 100, q_bytes.shape, dtype=torch.uint8))
+    if hasattr(layer, "wscales"):
+      if layer.wscales.dtype == torch.float8_e4m3fn:
+        layer.wscales.view(torch.uint8).fill_(56)
+      elif layer.wscales.is_floating_point():
+        layer.wscales.fill_(0.5)
+      else:
+        layer.wscales.fill_(2)
+    if hasattr(layer, "wglobal_scales"):
+      layer.wglobal_scales.fill_(1.0)
+  return layer
+
+
+@pytest.mark.parametrize(
+  "cls_name",
+  [
+    "QW8A8Linear",
+    "QW8A16Linear",
+    "NVFP4Linear",
+    "NVFP4WeightOnlyLinear",
+    "FP6Linear",
+    "FP6W6A6Linear",
+  ],
+)
+def test_native_uninitialized_buffers_reject_plain_load_state_dict(cls_name: str) -> None:
+  from cache_dit.quantization.fp4 import linear as fp4_lin
+  from cache_dit.quantization.fp6 import linear as fp6_lin
+  from cache_dit.quantization.fp8 import linear as fp8_lin
+
+  factories = {
+    "QW8A8Linear": (fp8_lin.QW8A8Linear,
+                    lambda dev: fp8_lin.QW8A8Linear(16, 32, mode="per_row", bias=True, device=dev)),
+    "QW8A16Linear":
+    (fp8_lin.QW8A16Linear, lambda dev: fp8_lin.QW8A16Linear(16, 32, bias=True, device=dev)),
+    "NVFP4Linear":
+    (fp4_lin.NVFP4Linear, lambda dev: fp4_lin.NVFP4Linear(16, 32, bias=True, device=dev)),
+    "NVFP4WeightOnlyLinear":
+    (fp4_lin.NVFP4WeightOnlyLinear,
+     lambda dev: fp4_lin.NVFP4WeightOnlyLinear(16, 32, bias=True, device=dev)),
+    "FP6Linear": (fp6_lin.FP6Linear, lambda dev: fp6_lin.FP6Linear(16, 32, bias=True, device=dev)),
+    "FP6W6A6Linear":
+    (fp6_lin.FP6W6A6Linear, lambda dev: fp6_lin.FP6W6A6Linear(16, 32, bias=True, device=dev)),
+  }
+  meta_cls, build_on = factories[cls_name]
+  layer = build_on("cpu")
+  assert getattr(layer, "_cache_dit_native_buffers_ready") is False
+
+  for state, strict in (({}, True), ({}, False), ({
+      "bias": torch.ones(32, dtype=torch.bfloat16)
+  }, True), ({
+      "bias": torch.ones(32, dtype=torch.bfloat16)
+  }, False)):
+    with pytest.raises(RuntimeError, match="load_quantized_component"):
+      layer.load_state_dict(state, strict=strict)
+
+  dense = {"weight": torch.randn(32, 16, dtype=torch.bfloat16)}
+  with pytest.raises(RuntimeError, match="load_quantized_component"):
+    layer.load_state_dict(dense, strict=False)
+
+  meta_shell = build_on("meta")
+  assert meta_shell.qweight.is_meta
+  with pytest.raises(RuntimeError, match="load_quantized_component"):
+    meta_shell.load_state_dict({}, strict=False)
+  with pytest.raises(RuntimeError, match="load_quantized_component"):
+    meta_shell.load_state_dict({}, strict=True)
+
+  _fill_native_shell(layer)
+  layer.mark_native_buffers_ready()
+  layer.load_state_dict({"bias": torch.zeros_like(layer.bias)}, strict=True)
+
+
+def test_native_load_quantized_component_exempt_and_bias_false_roundtrip(tmp_path: Path) -> None:
+  from cache_dit.quantization.fp4.linear import NVFP4Linear
+  from cache_dit.quantization.fp6.linear import FP6Linear
+
+  config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False)
+
+  model = _fp8_component_model()
+  model.proj.mark_native_buffers_ready()
+  cdir = tmp_path / "fp8_comp"
+  save_quantized_component(model, cdir, "transformer", config)
+  restored = load_quantized_component(_fp8_float_shell(), cdir)
+  assert torch.equal(restored.proj.qweight, model.proj.qweight)
+  assert restored.proj._cache_dit_native_buffers_ready is True
+  # Already materialized native modules may still receive bias updates via state_dict.
+  restored.load_state_dict(restored.state_dict(), strict=True)
+
+  for cls, qtype in ((QW8A8Linear, "float8_per_row"), (NVFP4Linear, "nvfp4"), (FP6Linear,
+                                                                               "fp6_weight_only")):
+    cfg = QuantizeConfig(backend="cache_dit", quant_type=qtype, regional_quantize=False)
+    src = nn.Module()
+    lin = nn.Linear(16, 32, bias=False, dtype=torch.bfloat16)
+    if cls is QW8A8Linear:
+      layer = cls.from_linear_meta(lin, "per_row")
+    else:
+      layer = cls.from_linear_meta(lin)
+    _fill_native_shell(layer)
+    src.proj = layer
+    cdir = tmp_path / f"nobias_{qtype}"
+    save_quantized_component(src, cdir, "transformer", cfg)
+    shell = nn.Module()
+    shell.proj = nn.Linear(16, 32, bias=False, dtype=torch.bfloat16)
+    out = load_quantized_component(shell, cdir)
+    assert out.proj.bias is None
+    assert torch.equal(out.proj.qweight.view(torch.uint8), layer.qweight.view(torch.uint8))
+    assert out.proj._cache_dit_native_buffers_ready is True

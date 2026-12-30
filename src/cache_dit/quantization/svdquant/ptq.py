@@ -1064,6 +1064,8 @@ class SVDQFewShotRuntimeController:
     if self.context.svdq_kwargs.get("fused_mlp", False):
       from .passes import apply_passes
       apply_passes(module)
+      from ...caching.v2.installer import verify_dispatch_wrappers
+      verify_dispatch_wrappers(module)
 
     self.cleanup()
     _attach_quantization_metadata(
@@ -1888,6 +1890,8 @@ def load_svdq(
       module.eval()
     apply_passes(module)
     module.train(was_training)
+    from ...caching.v2.installer import verify_dispatch_wrappers
+    verify_dispatch_wrappers(module)
 
   _attach_quantization_metadata(
     module,

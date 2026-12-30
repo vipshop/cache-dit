@@ -95,6 +95,7 @@ class BlockCall:
   output_kind: Optional[str] = None
   hidden_output_index: Optional[int] = None
   output_is_list: bool = False
+  outer_forward: Optional[Any] = None
 
 
 class BlockContract:

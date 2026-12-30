@@ -1,5 +1,6 @@
 """Provenance and surface-integrity guards for normalized models."""
 
+import functools
 import hashlib
 import inspect
 import json
@@ -107,11 +108,17 @@ def _effective_forward(module):
 def _sanctioned_fused_mlp_original_forward(module) -> Optional[Any]:
   """Resolve a sanctioned SVDQ fused-MLP top-level block patch back to its saved forward.
 
+  Cache v2 wraps an installed top-level forward in a ``functools.partial`` dispatcher whose
+  ``__wrapped__`` is the underlying bound forward; unwrap that single dispatcher layer so a
+  sanctioned fused patch installed through the v2 installer still resolves.
+
   :param module: Top-level block module to inspect.
   :returns: The saved bound original forward when every sanctioned marker matches, else None.
   """
 
   owner, forward = _effective_forward_owner(module)
+  if isinstance(forward, functools.partial) and getattr(forward, "__wrapped__", None) is not None:
+    forward = forward.__wrapped__
   if not isinstance(forward, types.MethodType) or forward.__self__ is not owner:
     return None
   func = forward.__func__

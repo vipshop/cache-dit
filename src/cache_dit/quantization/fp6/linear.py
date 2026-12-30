@@ -9,6 +9,7 @@ from torch import nn
 from ...kernels import fp6_dequantize
 from ...kernels import fp6_gemm
 from ...kernels import fp6_quantize
+from ..native_guard import NativeQuantizedLinearMixin
 
 
 def _pad_to(value: int, multiple: int) -> int:
@@ -41,7 +42,7 @@ def _quantize_padded_weight(weight: torch.Tensor, out_features: int, in_features
   return fp6_quantize(padded)
 
 
-class FP6Linear(nn.Module):
+class FP6Linear(NativeQuantizedLinearMixin, nn.Module):
   """Weight-only native MXFP6 replacement for ``torch.nn.Linear``.
 
   Weights are stored as packed E2M3 codes with canonical UE8M0 per-32 K block scales. Activations
@@ -92,6 +93,7 @@ class FP6Linear(nn.Module):
     self.bias = nn.Parameter(torch.zeros(np_, dtype=torch_dtype, device=device),
                              requires_grad=False) if bias else None
     self._is_inner_quantized = True
+    self._cache_dit_native_buffers_ready = False
 
   @classmethod
   def from_linear_meta(cls, linear: nn.Linear) -> "FP6Linear":
@@ -144,6 +146,7 @@ class FP6Linear(nn.Module):
       module.bias.data[:out_features].copy_(linear.bias.detach().to(device=weight.device,
                                                                     dtype=torch.bfloat16))
     module._is_inner_quantized = True
+    module.mark_native_buffers_ready()
     return module
 
   def dequantize_weight(self) -> torch.Tensor:
@@ -179,7 +182,7 @@ class FP6Linear(nn.Module):
     return out[:, :self.out_features].reshape(*shape[:-1], self.out_features)
 
 
-class FP6W6A6Linear(nn.Module):
+class FP6W6A6Linear(NativeQuantizedLinearMixin, nn.Module):
   """Block-scaled MXFP6 W6A6 replacement for ``torch.nn.Linear``.
 
   Both the weight and dynamically quantized activation use packed E2M3 codes with one UE8M0 micro-
@@ -230,6 +233,7 @@ class FP6W6A6Linear(nn.Module):
     self.bias = nn.Parameter(torch.zeros(np_, dtype=torch_dtype, device=device),
                              requires_grad=False) if bias else None
     self._is_inner_quantized = True
+    self._cache_dit_native_buffers_ready = False
 
   @classmethod
   def from_linear_meta(cls, linear: nn.Linear) -> "FP6W6A6Linear":
@@ -281,6 +285,7 @@ class FP6W6A6Linear(nn.Module):
       module.bias.data[:out_features].copy_(linear.bias.detach().to(device=weight.device,
                                                                     dtype=torch.bfloat16))
     module._is_inner_quantized = True
+    module.mark_native_buffers_ready()
     return module
 
   def quantize_input(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

@@ -11,6 +11,7 @@ from ...kernels import fp8_gemm_weight_only
 from ...kernels import fp8_quantize
 from ...kernels.fp8 import fp8_quantize_torch
 from ...logger import init_logger
+from ..native_guard import NativeQuantizedLinearMixin
 
 logger = init_logger(__name__)
 
@@ -50,7 +51,7 @@ def _expand_block_scale(scale: torch.Tensor, rows: int, cols: int, is_weight: bo
   return expanded[:, :cols]
 
 
-class QW8A8Linear(nn.Module):
+class QW8A8Linear(NativeQuantizedLinearMixin, nn.Module):
   """Online W8A8 E4M3 replacement for ``torch.nn.Linear``.
 
   Both weights and activations use the same quantization convention: each scale
@@ -139,6 +140,7 @@ class QW8A8Linear(nn.Module):
     )
     self.bias = nn.Parameter(torch.empty(self.quantized_out_features, dtype=dtype, device=device),
                              requires_grad=False) if bias else None
+    self._cache_dit_native_buffers_ready = False
 
   @classmethod
   def from_linear_meta(cls, linear: nn.Linear, mode: str) -> "QW8A8Linear":
@@ -224,6 +226,7 @@ class QW8A8Linear(nn.Module):
       module.bias.data[:out_features].copy_(linear.bias.detach().to(device=weight.device,
                                                                     dtype=torch.bfloat16))
     module._is_inner_quantized = True
+    module.mark_native_buffers_ready()
     return module
 
   def forward_quant(
