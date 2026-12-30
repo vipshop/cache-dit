@@ -402,13 +402,20 @@ def assert_calibration_allowed(
   """
   pending = collect_pending_v2_installers(module) if allow_pending_v2 else []
   reason = _calibration_surface_reason(module, allow_pending_v2=allow_pending_v2)
-  if reason is None:
-    return pending
-  raise RuntimeError(
-    f"auto_precision policy={policy!r} live calibration cannot run while {reason}; only a pending "
-    "cache v2 installer is suspended during calibration, so installed cache v2, cache v1, "
-    "compiled and offloaded surfaces remain rejected. Use policy='fixed_role' or policy='replay', "
-    "or quantize before enable_cache()/compile/offload (quantize before enable_cache).")
+  if reason is not None:
+    raise RuntimeError(
+      f"auto_precision policy={policy!r} live calibration cannot run while {reason}; only a "
+      "pending cache v2 installer is suspended during calibration, so installed cache v2, cache "
+      "v1, compiled and offloaded surfaces remain rejected. Use policy='fixed_role' or "
+      "policy='replay', or quantize before enable_cache()/compile/offload (quantize before "
+      "enable_cache).")
+  for installer in pending:
+    if not callable(getattr(installer, "suspend_calibration", None)):
+      raise RuntimeError(
+        f"auto_precision policy={policy!r} live calibration found a pending cache v2 installer "
+        f"{installer!r} without a callable suspend_calibration(); a pending installer must be a "
+        "cache-dit BlockDispatchInstaller so calibration can suspend its forwards.")
+  return pending
 
 
 def _preflight_live_calibration_surface(module: nn.Module,
