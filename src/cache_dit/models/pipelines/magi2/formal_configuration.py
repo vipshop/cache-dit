@@ -64,8 +64,7 @@ class Magi2FormalMoEConfig:
       raise ValueError("MAGI-2 MoE route_scale must be positive and finite")
     if not (self.norm_eps > 0.0) or self.norm_eps == float("inf"):
       raise ValueError("MAGI-2 MoE norm_eps must be positive and finite")
-    if self.swiglu_alpha != self.swiglu_alpha or self.swiglu_alpha in (
-        float("inf"), float("-inf")):
+    if self.swiglu_alpha != self.swiglu_alpha or self.swiglu_alpha in (float("inf"), float("-inf")):
       raise ValueError("MAGI-2 MoE swiglu_alpha must be finite")
     if not (self.swiglu_limit > 0.0):
       raise ValueError("MAGI-2 MoE swiglu_limit must be positive or +inf")
@@ -96,8 +95,7 @@ class Magi2FormalMoEConfig:
     if config.get("layers") is not None:
       config["layers"] = tuple(int(index) for index in config["layers"])
     known = {field.name for field in dataclasses.fields(cls)}
-    config = {key: value for key, value in config.items()
-              if key in known and value is not None}
+    config = {key: value for key, value in config.items() if key in known and value is not None}
     return cls(**config)
 
 
@@ -120,6 +118,7 @@ class Magi2FormalConfig:
   :param sinkhorn_iterations: Sinkhorn-Knopp iterations of the mHC residual matrix.
   :param sinkhorn_epsilon: Numerical epsilon of the Sinkhorn normalization.
   :param moe: MoE settings.
+  :param packed_experts: Build routed experts as parameter-free packed FlashInfer shells.
   """
 
   num_layers: int = 40
@@ -137,6 +136,7 @@ class Magi2FormalConfig:
   sinkhorn_iterations: int = 20
   sinkhorn_epsilon: float = 1e-12
   moe: Magi2FormalMoEConfig = dataclasses.field(default_factory=Magi2FormalMoEConfig)
+  packed_experts: bool = False
 
   @property
   def virtual_width(self) -> int:
@@ -162,6 +162,8 @@ class Magi2FormalConfig:
     :raises ValueError: When a head/width relation, layer index or RoPE width is invalid.
     """
 
+    if not isinstance(self.packed_experts, bool):
+      raise ValueError("MAGI-2 packed_experts must be a bool")
     if self.num_layers <= 0 or self.hidden_size <= 0 or self.head_dim <= 0:
       raise ValueError("MAGI-2 layer/hidden/head dimensions must be positive")
     if self.num_heads_q <= 0 or self.num_heads_kv <= 0:
@@ -211,6 +213,7 @@ class Magi2FormalConfig:
       "sinkhorn_iterations": int(self.sinkhorn_iterations),
       "sinkhorn_epsilon": float(self.sinkhorn_epsilon),
       "moe": self.moe.to_dict(),
+      "packed_experts": self.packed_experts,
     }
 
   @classmethod
@@ -248,8 +251,7 @@ class Magi2FormalConfig:
     if config.get("multimodal_layers") is not None:
       config["multimodal_layers"] = tuple(int(index) for index in config["multimodal_layers"])
     known = {field.name for field in dataclasses.fields(cls)}
-    config = {key: value for key, value in config.items()
-              if key in known and value is not None}
+    config = {key: value for key, value in config.items() if key in known and value is not None}
     instance = cls(**config)
     instance.validate()
     return instance

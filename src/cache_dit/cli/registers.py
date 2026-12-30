@@ -792,11 +792,15 @@ class ModelConfig:
           pipe, model_path, quantized_manifest.get("local_components", []))
         logger.info("Loading quantized modular pipeline components from %s ...", model_path)
         tp_size = int((getattr(args, "parallel_degrees", None) or {}).get("tp", 1) or 1)
+        quantized_device = (get_rank_device()[1] if any(
+          entry.get("serialization") == "magi2_flashinfer_nvfp4"
+          for entry in quantized_manifest["components"].values()) else None)
         quantized_components = load_quantized_pipeline_components(
           model_path,
           svdq_overrides=getattr(args, "quantized_svdq_overrides", None),
           tp_size=tp_size,
           tp_rank=_runtime_tp_rank(tp_size),
+          device=quantized_device,
         )
         for name, component in quantized_components.items():
           logger.info("Restored %s (%s, %s).", name,
@@ -836,12 +840,16 @@ class ModelConfig:
       from ..quantization.serialization import load_quantized_pipeline_components
 
       tp_size = int((getattr(args, "parallel_degrees", None) or {}).get("tp", 1) or 1)
+      quantized_device = (get_rank_device()[1] if any(
+        entry.get("serialization") == "magi2_flashinfer_nvfp4"
+        for entry in quantized_manifest["components"].values()) else None)
       logger.info("Loading quantized pipeline components from %s ...", model_path)
       quantized_components = load_quantized_pipeline_components(
         model_path,
         svdq_overrides=getattr(args, "quantized_svdq_overrides", None),
         tp_size=tp_size,
         tp_rank=_runtime_tp_rank(tp_size),
+        device=quantized_device,
       )
       for name, component in quantized_components.items():
         logger.info("Restored %s (%s, %s).", name,

@@ -8,6 +8,10 @@ sequence-order permutation, and the first release supports TP8/SP1 only (no Ulys
 parallelism and no sequence splitting inside the model).
 """
 
+import dataclasses
+import json
+from pathlib import Path
+
 import torch
 import torch.nn as nn
 from diffusers.configuration_utils import ConfigMixin
@@ -91,7 +95,7 @@ class Magi2FormalTransformerLayer(_FormalFP32GuardMixin, nn.Module):
                layer_index: int,
                *,
                tp_group=None,
-               packed_experts: bool = False) -> None:
+               packed_experts: bool | None = None) -> None:
     super().__init__()
     self.config = config
     self.layer_index = layer_index
@@ -165,7 +169,7 @@ class Magi2FormalTransformerBlock(ModelMixin, ConfigMixin):
   _supports_gradient_checkpointing = False
   _repeated_blocks = ["Magi2FormalTransformerLayer"]
 
-  def __init__(self, config=None, *, packed_experts: bool = False) -> None:
+  def __init__(self, config=None, *, packed_experts: bool | None = None) -> None:
     super().__init__()
     if config is None:
       config = Magi2FormalConfig()
@@ -173,13 +177,15 @@ class Magi2FormalTransformerBlock(ModelMixin, ConfigMixin):
       config = Magi2FormalConfig.from_dict(config)
     if not isinstance(config, Magi2FormalConfig):
       raise TypeError(f"formal MAGI-2 block needs Magi2FormalConfig, got {type(config).__name__}")
+    if packed_experts is not None:
+      config = dataclasses.replace(config, packed_experts=packed_experts)
     config.validate()
     self.register_to_config(**config.to_dict())
     self.block_config = config
-    self.packed_experts = packed_experts
+    self.packed_experts = config.packed_experts
     self._is_tp_sharded = False
     self.layers = nn.ModuleList(
-      Magi2FormalTransformerLayer(config, index, packed_experts=packed_experts)
+      Magi2FormalTransformerLayer(config, index, packed_experts=config.packed_experts)
       for index in range(config.num_layers))
 
   def __setattr__(self, name, value):
@@ -271,11 +277,12 @@ class Magi2FormalTransformer(ModelMixin):
   :param packed_experts: Build MoE routed experts as parameter-free packed shells.
   """
 
+  config_name = "config.json"
   _repeated_blocks = ["Magi2FormalTransformerLayer"]
   _layerwise_offload_blocks_attrs = ["block"]
   _supports_gradient_checkpointing = False
 
-  def __init__(self, config=None, *, packed_experts: bool = False) -> None:
+  def __init__(self, config=None, *, packed_experts: bool | None = None) -> None:
     super().__init__()
     if config is None:
       config = Magi2FormalConfig()
@@ -284,12 +291,69 @@ class Magi2FormalTransformer(ModelMixin):
     if not isinstance(config, Magi2FormalConfig):
       raise TypeError(f"formal MAGI-2 transformer needs Magi2FormalConfig, got "
                       f"{type(config).__name__}")
+    if packed_experts is not None:
+      config = dataclasses.replace(config, packed_experts=packed_experts)
     config.validate()
     self.config = config
-    self.packed_experts = packed_experts
+    self.packed_experts = config.packed_experts
     self.pre_adapter = Magi2FormalPreAdapter(config)
     self.post_adapter = Magi2FormalPostAdapter(config)
-    self.block = Magi2FormalTransformerBlock(config, packed_experts=packed_experts)
+    self.block = Magi2FormalTransformerBlock(config)
+
+  def save_config(self, save_directory) -> None:
+    """Save the formal architecture and packed-shell runtime flag as JSON.
+
+    :param save_directory: Directory receiving ``config.json``.
+    """
+
+    config = self.config
+    payload = dict(config) if isinstance(config, dict) else config.to_dict()
+    if not isinstance(config, Magi2FormalConfig):
+      payload["packed_experts"] = bool(payload.get("packed_experts", self.packed_experts))
+    else:
+      payload["packed_experts"] = config.packed_experts
+    root = Path(save_directory)
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / self.config_name).open("w", encoding="utf-8") as handle:
+      json.dump(payload, handle, indent=2, sort_keys=True)
+      handle.write("\n")
+
+  @classmethod
+  def load_config(cls, save_directory):
+    """Load a formal JSON config from a component directory or explicit file.
+
+    :param save_directory: Component directory or ``config.json`` path.
+    :returns: Plain mapping accepted by :meth:`from_config`.
+    """
+
+    path = Path(save_directory)
+    if path.is_dir():
+      path = path / cls.config_name
+    with path.open("r", encoding="utf-8") as handle:
+      return json.load(handle)
+
+  @classmethod
+  def from_dict(cls, config) -> "Magi2FormalTransformer":
+    """Rebuild an outer formal transformer from a plain mapping.
+
+    :param config: Mapping accepted by :meth:`Magi2FormalConfig.from_dict`.
+    :returns: A newly constructed outer transformer.
+    """
+
+    return cls(Magi2FormalConfig.from_dict(dict(config)))
+
+  @classmethod
+  def from_config(cls, config=None, **kwargs) -> "Magi2FormalTransformer":
+    """Rebuild an outer formal transformer from its saved component config.
+
+    :param config: Mapping accepted by :meth:`Magi2FormalConfig.from_dict`.
+    :param kwargs: Unused extra keyword arguments.
+    :returns: A newly constructed outer transformer.
+    """
+
+    if config is None:
+      raise ValueError("Magi2FormalTransformer.from_config requires a config mapping")
+    return cls(Magi2FormalConfig.from_dict(dict(config)))
 
   @property
   def layers(self) -> nn.ModuleList:

@@ -965,7 +965,11 @@ def build_packed_weights(entry: Mapping[str, Any],
       weights_cls = getattr(api, "MultiHeadLatentMoEWeights")
     except (ImportError, AttributeError) as exc:
       raise ValueError("FlashInfer MultiHeadLatentMoEWeights is unavailable") from exc
-  payload = validate_magi2_packed_tensors(entry, payload)
+  payload = validate_magi2_packed_tensors(
+    entry,
+    payload,
+    check_alignment=any(tensor.is_cuda for tensor in payload.values()),
+  )
   if not unverified_class:
     class_ref = f"{weights_cls.__module__}:{weights_cls.__qualname__}"
     if class_ref != MAGI2_PACKED_CLASS_REF:
@@ -1032,7 +1036,11 @@ def assert_packed_ready(module: nn.Module) -> None:
   if packed_weights is None:
     raise RuntimeError("packed MAGI-2 MoE has no packed weights object")
   payload = payload_from_module(module)
-  validate_magi2_packed_tensors(entry, payload)
+  validate_magi2_packed_tensors(
+    entry,
+    payload,
+    check_alignment=any(tensor.is_cuda for tensor in payload.values()),
+  )
   devices = {tensor.device for tensor in payload.values()}
   if len(devices) != 1:
     raise ValueError(f"packed MAGI-2 MoE buffers (including bias) must share one device, got "
@@ -1196,7 +1204,13 @@ def from_packed(module: nn.Module,
       key: (tensor if tensor.device == device else tensor.to(device))
       for key, tensor in validated.items()
     }
-  validated = validate_magi2_packed_tensors(entry, validated)
+  # safetensors CPU reads need not be 16-byte aligned; the pinned kernel only imposes that
+  # requirement after the payload has been moved to CUDA.
+  validated = validate_magi2_packed_tensors(
+    entry,
+    validated,
+    check_alignment=any(tensor.is_cuda for tensor in validated.values()),
+  )
   if not allow_unverified:
     devices = {tensor.device for tensor in validated.values()}
     if len(devices) != 1:
@@ -1254,7 +1268,11 @@ def apply_packed_to_module(module: nn.Module, fn, *, recurse: bool = True, super
       raise ValueError("packed MAGI-2 MoE buffers cannot move to the meta device")
   applied = super_apply(fn, recurse=recurse) if super_apply is not None else None
   after = payload_from_module(module)
-  validate_magi2_packed_tensors(entry, after)
+  validate_magi2_packed_tensors(
+    entry,
+    after,
+    check_alignment=any(tensor.is_cuda for tensor in after.values()),
+  )
   devices = {tensor.device for tensor in after.values()}
   if len(devices) != 1:
     raise ValueError(

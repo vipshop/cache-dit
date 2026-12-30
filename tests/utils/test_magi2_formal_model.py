@@ -8,6 +8,8 @@ multi-head MoE and 10-axis Fourier RoPE. Preview semantics (``weight + 1``, inte
 ``tests/utils/test_magi2_model.py``.
 """
 
+import dataclasses
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -759,3 +761,27 @@ def test_formal_transformer_valid_zero_and_missing_modalities(modality_rows, val
   else:
     rel = float((actual - expected).norm() / expected.norm().clamp_min(1e-6))
     assert rel < 5e-3, f"degenerate relative error {rel:.3e}"
+
+
+def test_packed_experts_config_round_trip_never_builds_bf16_banks():
+  """The formal config preserves packed mode through both outer and inner reconstruction."""
+
+  moe = dataclasses.replace(Magi2FormalMoEConfig(), layers=(1, ))
+  config = dataclasses.replace(
+    Magi2FormalConfig(),
+    num_layers=2,
+    multimodal_layers=(),
+    moe=moe,
+    packed_experts=True,
+  )
+  with torch.device("meta"):
+    outer = Magi2FormalTransformer(config)
+    inner = Magi2FormalTransformerBlock.from_dict(config.to_dict())
+  assert outer.packed_experts is True
+  assert inner.packed_experts is True
+  assert outer.block.block_config.packed_experts is True
+  for model in (outer, inner):
+    moe_shell = model.layers[1].mlp.moe_mlp
+    assert moe_shell.packed is True
+    assert list(moe_shell.parameters()) == []
+    assert moe_shell.state_dict() == {}
