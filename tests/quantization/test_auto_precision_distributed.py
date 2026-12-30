@@ -1578,6 +1578,8 @@ def _worker_save_load_replay(rank: int, out_dir: Path) -> dict:
 def _worker_two_tp_subgroups(rank: int, out_dir: Path) -> dict:
   """World of four ranks with two independent TP2 subgroups: source, sizes and rank wording."""
 
+  import logging
+
   import torch.distributed as dist
 
   from cache_dit.distributed.tensor_parallel import TPGroupRuntime
@@ -1595,9 +1597,29 @@ def _worker_two_tp_subgroups(rank: int, out_dir: Path) -> dict:
     runtime = TPGroupRuntime(first if rank < 2 else second)
     assert runtime.tp_size == 2 and runtime.tp_rank == rank % 2
 
+    captured: list[tuple[str, str]] = []
+
+    class _Capture(logging.Handler):
+
+      def emit(self, record) -> None:
+        captured.append((record.levelname, record.getMessage()))
+
+    ap5_logger = logging.getLogger("cache_dit.quantization.auto_precision_distributed")
+    capture = _Capture()
     _install_cpu_native()
     model = _TpModel(runtime, weights).to(torch.bfloat16).eval()
-    quantize(model, _fixed_config(high="float8_per_row", budget=0.6))
+    ap5_logger.addHandler(capture)
+    try:
+      quantize(model, _fixed_config(high="float8_per_row", budget=0.6))
+    finally:
+      ap5_logger.removeHandler(capture)
+    bootstrap_warnings = [
+      text for level, text in captured if level == "WARNING" and "S0-bootstrap" in text
+    ]
+    assert bootstrap_warnings, captured
+    assert "init_process_group(timeout=..." in bootstrap_warnings[0], bootstrap_warnings
+    assert "every world rank must call the planner symmetrically" in bootstrap_warnings[0]
+    result["bootstrap_warning"] = bootstrap_warnings[0]
     distributed = model._auto_precision_result["distributed"]
     assert distributed["world_size"] == 4
     assert distributed["group_size"] == 2
@@ -1930,6 +1952,13 @@ def test_auto_precision_two_tp_subgroups_in_world_of_four(tmp_path: Path) -> Non
   assert "rank 1:" in results[0]["rank_message"]
   assert "global rank" not in results[0]["rank_message"]
   assert "rank 1 (global rank 3)" in results[2]["rank_message"]
+  # A planning group smaller than the world group warns every world rank.
+  assert results[0]["bootstrap_warning"] == results[1]["bootstrap_warning"]
+  assert results[2]["bootstrap_warning"] == results[3]["bootstrap_warning"]
+  assert results[0]["bootstrap_warning"] != results[2]["bootstrap_warning"]
+  assert "S0-bootstrap" in results[0]["bootstrap_warning"]
+  assert "[0, 1]" in results[0]["bootstrap_warning"]
+  assert "[2, 3]" in results[2]["bootstrap_warning"]
 
 
 def test_auto_precision_malformed_tp_group_fails_symmetrically(tmp_path: Path) -> None:

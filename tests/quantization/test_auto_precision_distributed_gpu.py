@@ -51,8 +51,8 @@ def _require_nccl_lane() -> None:
     _skip_or_fail("the NCCL lane needs CUDA")
   if torch.cuda.device_count() < 2:
     _skip_or_fail("the NCCL lane needs two visible GPUs")
-  if torch.cuda.get_device_capability()[0] < 10:
-    _skip_or_fail("cache-dit native FP8/NVFP4 quantization needs sm100+")
+  if tuple(torch.cuda.get_device_capability()) != (12, 0):
+    _skip_or_fail("this lane quantizes with cache-dit native NVFP4, which needs an sm120 device")
   from cache_dit.kernels import cuda_ext_is_available
 
   if not cuda_ext_is_available():
@@ -214,6 +214,12 @@ def _dtensor_layout(module: nn.Module, names: list[str]) -> dict:
       list(dist.get_process_group_ranks(weight.device_mesh.get_group())),
       "device":
       str(weight.device),
+      "dtype":
+      str(weight.dtype),
+      "local_dtype":
+      str(weight.to_local().dtype),
+      "local_bytes":
+      weight.to_local().detach().cpu().contiguous().float().numpy().tobytes().hex(),
     }
   return snapshot
 
@@ -302,7 +308,7 @@ def _worker_native_tp(rank: int, out_dir: Path) -> dict:
     difference = (tp2_out.float() - reference.float()).abs()
     result["tp1_max_abs_diff"] = float(difference.max())
     result["tp1_scale"] = float(reference.float().abs().max())
-    torch.testing.assert_close(tp2_out.float(), reference.float(), rtol=2e-2, atol=2e-1)
+    torch.testing.assert_close(tp2_out.float(), reference.float(), rtol=5e-3, atol=5e-2)
     result["tp2_matches_tp1"] = True
 
     fixed = _TpModel(runtime, weights).to(torch.bfloat16).to(_device()).eval()
@@ -734,7 +740,16 @@ def test_auto_precision_nccl_legacy_dtensor_two_rank(tmp_path: Path) -> None:
     assert all(entry["mesh_ranks"] == [0, 1] for entry in layout.values())
     assert all(entry["shape"] == [_DIM, _DIM] for entry in layout.values())
     assert all(entry["device"].startswith("cuda") for entry in layout.values())
+    assert all(entry["dtype"] == "torch.bfloat16" for entry in layout.values())
+    assert all(entry["local_dtype"] == "torch.bfloat16" for entry in layout.values())
+    # A rank-local [dim/2, dim] float32 shard serializes to 8 hex characters per element.
+    assert all(len(entry["local_bytes"]) == (_DIM // 2) * _DIM * 8 for entry in layout.values())
+    # The rollback restored the same local shard values, byte for byte.
     assert results[rank]["rollback_layout"] == results[rank]["rollback_layout_before"]
+  # Each rank keeps its own local shard, never a replicated copy of the full weight.
+  for name in results[0]["rollback_layout"]:
+    assert (results[0]["rollback_layout"][name]["local_bytes"]
+            != results[1]["rollback_layout"][name]["local_bytes"]), name
 
 
 def test_auto_precision_nccl_context_parallel_two_rank(tmp_path: Path) -> None:

@@ -773,7 +773,12 @@ cache_dit.quantize(transformer, config)
   symmetric stage on the default world group, so a rank with a malformed
   `runtime.tp_group` fails together with the others instead of raising before the
   first collective; every initialized rank must call the planner (or `resolve_context`)
-  symmetrically. After the bootstrap each stage validates locally, exchanges one status
+  symmetrically, including when the planning group is a native TP subgroup. A planning
+  group smaller than the world group logs a warning for exactly that reason, and a
+  deployment that only plans inside a subgroup should initialize its process group with
+  an explicit short `init_process_group(timeout=...)` so a missed rank fails fast instead
+  of sitting in the bootstrap for the default timeout. After the bootstrap each stage
+  validates locally, exchanges one status
   and turns any failure into the same error on every rank, so a failing rank rolls all
   ranks back and no rank commits while another rolls back. Errors name both the
   in-group rank and the global rank once they differ. The S0 fingerprint covers the
@@ -804,7 +809,9 @@ cache_dit.quantize(transformer, config)
   `replicate_shard_unmeasurable`). A legacy plan may not keep any layer in BF16: quantized
   legacy DTensor shards return plain local tensors and a BF16 DTensor layer cannot consume
   them through `F.linear`, so every `high_quant_type="bf16"` legacy run fails closed in S0
-  before any mutation or forward, whatever the layer order. All-low legacy plans and plans
+  before any mutation or forward, whatever the layer order and even when the budget would
+  select no group. An all-low legacy plan therefore uses a native high type (for example
+  `float8_per_row`) together with a `budget_ratio` small enough that no group fits, and plans
   whose high layers use a native FP8/NVFP4 type stay fully supported. Only candidate
   weights may stay sharded; other DTensor tensors are rejected.
 - Context parallelism keeps token-disjoint statistics additive. Any `cp_output---*` hook in
