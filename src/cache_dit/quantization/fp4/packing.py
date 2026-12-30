@@ -3,7 +3,8 @@
 import torch
 
 WEIGHT_SCALE_SEARCHES = ("rtn", "4o6")
-_FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+_FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0,
+               -6.0)
 
 
 def _div_rn(numerator: torch.Tensor, denominator: torch.Tensor | float) -> torch.Tensor:
@@ -64,9 +65,7 @@ def _validate_padded_weight(weight: torch.Tensor) -> tuple[int, int]:
   return rows, cols
 
 
-def _pack_four_over_six(
-  weight: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _pack_four_over_six(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
   """Pack weights with the Four Over Six per-16 block scale selection.
 
   Each 16-value scale group chooses the block scale with the smaller quantized MSE
@@ -89,10 +88,8 @@ def _pack_four_over_six(
   scale4_f8 = _div_rn(block_amax, 4.0).to(torch.float8_e4m3fn)
   scale6 = scale6_f8.float()
   scale4 = scale4_f8.float()
-  inv6 = torch.where(scale6 > 0, _div_rn(torch.ones_like(scale6), scale6),
-                     torch.zeros_like(scale6))
-  inv4 = torch.where(scale4 > 0, _div_rn(torch.ones_like(scale4), scale4),
-                     torch.zeros_like(scale4))
+  inv6 = torch.where(scale6 > 0, _div_rn(torch.ones_like(scale6), scale6), torch.zeros_like(scale6))
+  inv4 = torch.where(scale4 > 0, _div_rn(torch.ones_like(scale4), scale4), torch.zeros_like(scale4))
   codes6 = _e2m1_codes(normalized * inv6[..., None])
   codes4 = _e2m1_codes(normalized * inv4[..., None])
   value6 = _codes_to_table(codes6) * scale6[..., None]
@@ -120,8 +117,7 @@ def pack_nvfp4_weight(
   """
 
   if not isinstance(weight_scale_search, str):
-    raise TypeError(
-      f"weight_scale_search must be a str, got {type(weight_scale_search)}.")
+    raise TypeError(f"weight_scale_search must be a str, got {type(weight_scale_search)}.")
   search = weight_scale_search.lower()
   if search not in WEIGHT_SCALE_SEARCHES:
     raise ValueError(f"Unsupported NVFP4 weight_scale_search {weight_scale_search!r}; "

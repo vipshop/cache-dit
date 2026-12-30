@@ -115,8 +115,7 @@ def iter_region_linears(module: nn.Module, config: QuantizeConfig):
   if config.regional_quantize and not repeated_blocks:
     logger.warning(
       "%s declares no repeated blocks; cache-dit mixed precision will quantize the whole "
-      "module. Set repeated_blocks explicitly to keep regional scoping.",
-      module.__class__.__name__)
+      "module. Set repeated_blocks explicitly to keep regional scoping.", module.__class__.__name__)
     regions: list[tuple[str, nn.Module]] = [("", module)]
   elif config.regional_quantize:
     regions = [(name, submodule) for name, submodule in module.named_modules()
@@ -158,8 +157,7 @@ def _is_excluded(candidate_names: tuple[str, ...], excluded: list[str]) -> bool:
   return any(pattern in name for pattern in excluded for name in candidate_names)
 
 
-def collect_explicit_meta(module: nn.Module, config: QuantizeConfig,
-                          groups: dict[str, list[str]],
+def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dict[str, list[str]],
                           supports: dict[str, dict[str, bool]]) -> dict[str, LayerMeta]:
   """Resolve plan targets and collect metadata without retaining layer modules."""
 
@@ -210,8 +208,7 @@ def validate_group_supports(quant_type: str, names: list[str],
   supported = [name for name in names if supports.get(quant_type, {}).get(name, False)]
   if supported:
     return
-  skipped = "; ".join(
-    f"{name}: unsupported for {quant_type}" for name in names[:5])
+  skipped = "; ".join(f"{name}: unsupported for {quant_type}" for name in names[:5])
   raise ValueError(f"cache-dit mixed precision found no supported layer for quant_type "
                    f"{quant_type!r}. First skip reasons: {skipped or 'no linear found'}.")
 
@@ -367,8 +364,11 @@ def apply_fused_passes(module: nn.Module, config: QuantizeConfig) -> None:
     logger.info("[FP4] Applied fused MLP passes to %d target(s): %s.", total, fused_targets)
 
 
-def execute_groups(module: nn.Module, config: QuantizeConfig, effective_config: QuantizeConfig,
-                   groups: dict[str, list[str]], auto_result: dict[str, Any] | None = None) -> nn.Module:
+def execute_groups(module: nn.Module,
+                   config: QuantizeConfig,
+                   effective_config: QuantizeConfig,
+                   groups: dict[str, list[str]],
+                   auto_result: dict[str, Any] | None = None) -> nn.Module:
   """Execute one or more native family passes and finalize mixed metadata."""
 
   fp8_layers: list[str] = []
@@ -419,8 +419,10 @@ def quantize_mixed_native(module: nn.Module, config: QuantizeConfig) -> nn.Modul
   for quant_type, names in groups.items():
     validate_group_supports(quant_type, names, supports)
   logger.info("[mixed] Quantizing %d layer(s) across %d native type group(s): %s.",
-              sum(len(names) for names in groups.values()), len(groups),
-              {qtype: len(names) for qtype, names in groups.items()})
+              sum(len(names) for names in groups.values()), len(groups), {
+                qtype: len(names)
+                for qtype, names in groups.items()
+              })
   return execute_groups(module, config, config, groups)
 
 

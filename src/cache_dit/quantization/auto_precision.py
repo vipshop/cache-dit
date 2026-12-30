@@ -1,8 +1,8 @@
 """Lightweight automatic mixed-precision planning and quantization (v1).
 
-Role groups (QKV, SwiGLU/GEGLU MLP, fused MLP pairs) are allocated the high
-precision type under a parameter budget, either from QuantizeObserver group-level
-error statistics or from a calibration-free late-block role ordering.
+Role groups (QKV, SwiGLU/GEGLU MLP, fused MLP pairs) are allocated the high precision type under a
+parameter budget, either from QuantizeObserver group-level error statistics or from a calibration-
+free late-block role ordering.
 """
 
 import inspect
@@ -30,9 +30,20 @@ from .precision_plan import (
 logger = init_logger(__name__)
 
 _QKV_TOKENS = frozenset({
-  "to_q", "to_k", "to_v", "q_proj", "k_proj", "v_proj",
-  "add_q_proj", "add_k_proj", "add_v_proj", "query", "key", "value",
-  "to_qkv", "qkv_proj",
+  "to_q",
+  "to_k",
+  "to_v",
+  "q_proj",
+  "k_proj",
+  "v_proj",
+  "add_q_proj",
+  "add_k_proj",
+  "add_v_proj",
+  "query",
+  "key",
+  "value",
+  "to_qkv",
+  "qkv_proj",
 })
 _BLOCK_RE = re.compile(r"(?:^|\.)(?:single_transformer_blocks|double_blocks|transformer_blocks|"
                        r"blocks|layers)\.(\d+)(?:\.|$)")
@@ -116,8 +127,7 @@ def build_role_groups(module: nn.Module, records: dict[str, LayerMeta],
       if names:
         _make_group(f"{path or '<root>'}:mlp", "mlp", names)
         continue
-      names = sorted(f"{path}.{attr}" if path else attr
-                     for attr in ("linear_in", "linear_out")
+      names = sorted(f"{path}.{attr}" if path else attr for attr in ("linear_in", "linear_out")
                      if (f"{path}.{attr}" if path else attr) in remains)
       if names:
         _make_group(f"{path or '<root>'}:mlp", "mlp", names)
@@ -192,8 +202,7 @@ def build_role_groups(module: nn.Module, records: dict[str, LayerMeta],
   return groups
 
 
-def group_scores(groups: list[RoleGroup],
-                 stats: dict[str, dict[str, float]]) -> dict[str, float]:
+def group_scores(groups: list[RoleGroup], stats: dict[str, dict[str, float]]) -> dict[str, float]:
   """Compute ``sqrt(sum(sse) / sum(sref))`` per role group."""
 
   scores: dict[str, float] = {}
@@ -215,8 +224,9 @@ def group_scores(groups: list[RoleGroup],
       scores[group.name] = 0.0
       missing.append(group.name)
   if missing:
-    logger.warning("[auto_precision] %d role group(s) had no observer samples and receive "
-                   "score 0: %s.", len(missing), missing[:5])
+    logger.warning(
+      "[auto_precision] %d role group(s) had no observer samples and receive "
+      "score 0: %s.", len(missing), missing[:5])
   return scores
 
 
@@ -235,7 +245,8 @@ def fixed_role_key(group: RoleGroup) -> tuple[int, int, str]:
   return (-_block_index(group), _ROLE_PRIORITY.get(group.role, 4), group.name)
 
 
-def select_groups(groups: list[RoleGroup], budget_ratio: float,
+def select_groups(groups: list[RoleGroup],
+                  budget_ratio: float,
                   score_by_group: dict[str, float] | None = None,
                   policy: str = "observer") -> tuple[list[RoleGroup], int, int]:
   """Greedy first-fit selection under a parameter budget."""
@@ -327,8 +338,9 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
 
   if has_tp_sharded_weights(module):
     raise NotImplementedError("auto_precision v1 supports single-GPU unsharded modules only.")
-  if getattr(module, "_cache_dit_tp_runtime", None) is not None or torch.distributed.is_available(
-  ) and torch.distributed.is_initialized():
+  if getattr(
+      module, "_cache_dit_tp_runtime",
+      None) is not None or torch.distributed.is_available() and torch.distributed.is_initialized():
     raise NotImplementedError("auto_precision v1 supports single-GPU unsharded modules only.")
   if auto["calibration_fn"] is None and policy == "observer":
     raise ValueError("auto_precision policy='observer' requires calibration_fn.")
@@ -347,14 +359,16 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
     if not groups:
       raise ValueError("auto_precision found no eligible role group.")
     eligible_groups = [
-      group for group in groups if high_type == "bf16" or all(
-        metas[name].high_reason is None for name in group.layer_names)
+      group for group in groups
+      if high_type == "bf16" or all(metas[name].high_reason is None for name in group.layer_names)
     ]
     ineligible = [group.name for group in groups if group not in eligible_groups]
     if ineligible:
-      logger.warning("[auto_precision] %d group(s) ineligible for %s and excluded from the high "
-                     "budget: %s.", len(ineligible), high_type, ineligible[:5])
-    selected, budget_params, selected_params = select_groups(eligible_groups, budget_ratio,
+      logger.warning(
+        "[auto_precision] %d group(s) ineligible for %s and excluded from the high "
+        "budget: %s.", len(ineligible), high_type, ineligible[:5])
+    selected, budget_params, selected_params = select_groups(eligible_groups,
+                                                             budget_ratio,
                                                              policy="fixed_role")
     high_names = sorted(name for group in selected for name in group.layer_names)
     high_set = set(high_names)
@@ -391,19 +405,18 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
       "selected_params": selected_params,
       "precision_plan": dict(precision_plan or {}),
       "exclude_layers": list(exclude_layers),
-      "groups": _group_payload(groups, None, {group.name for group in selected}),
+      "groups": _group_payload(groups, None, {group.name
+                                              for group in selected}),
     }
-    logger.info("[auto_precision] policy=fixed_role budget=%.2f selected %d/%d groups "
-                "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
-                100.0 * selected_params / max(total_params, 1), high_type, low_type)
+    logger.info(
+      "[auto_precision] policy=fixed_role budget=%.2f selected %d/%d groups "
+      "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
+      100.0 * selected_params / max(total_params, 1), high_type, low_type)
     module = execute_groups(module, config, effective, groups_to_run, auto_result)
     return module
 
   observer = QuantizeObserver(
-    QuantizationObserverConfig(enabled=True,
-                               json_path=None,
-                               max_steps=0,
-                               keep_refs_on_gpu=False))
+    QuantizationObserverConfig(enabled=True, json_path=None, max_steps=0, keep_refs_on_gpu=False))
   refs = observer.capture_references(module, layer_names=set(metas))
   if not refs:
     raise RuntimeError("auto_precision found no BF16 linear references for calibration.")
@@ -443,7 +456,9 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
       continue
     eligible_groups.append(group)
   scores = group_scores(groups, stats)
-  selected, budget_params, selected_params = select_groups(eligible_groups, budget_ratio, scores,
+  selected, budget_params, selected_params = select_groups(eligible_groups,
+                                                           budget_ratio,
+                                                           scores,
                                                            policy="observer")
   selected_names = {name for group in selected for name in group.layer_names}
   high_names = sorted(selected_names)
@@ -506,13 +521,15 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
     "selected_params": selected_params,
     "precision_plan": dict(precision_plan or {}),
     "exclude_layers": list(exclude_layers),
-    "groups": _group_payload(groups, scores, {group.name for group in selected}),
+    "groups": _group_payload(groups, scores, {group.name
+                                              for group in selected}),
   }
   module._auto_precision_result = auto_result
   apply_fused_passes(module, config)
-  logger.info("[auto_precision] policy=observer budget=%.2f selected %d/%d groups "
-              "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
-              100.0 * selected_params / max(total_params, 1), high_type, low_type)
+  logger.info(
+    "[auto_precision] policy=observer budget=%.2f selected %d/%d groups "
+    "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
+    100.0 * selected_params / max(total_params, 1), high_type, low_type)
   return module
 
 
