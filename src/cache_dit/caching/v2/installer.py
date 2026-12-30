@@ -1,9 +1,11 @@
 """Install and release per-block cache dispatchers without replacing transformer.forward."""
 
+import contextlib
 import functools
 import inspect
+import threading
 import weakref
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import torch
 
@@ -235,6 +237,7 @@ class BlockDispatchInstaller:
     self._instrumentation_record = None
     self._forward_signature = None
     self._positional_names: list[str] = []
+    self._calibration_local = threading.local()
 
     transformer = self.transformer
     _reject_unexpected_v1_patch(transformer, after_assembly=False)
@@ -280,6 +283,73 @@ class BlockDispatchInstaller:
     logger.info(f"Cache V2 pending on {transformer.__class__.__name__}: "
                 f"stacks={block_adapter.blocks_name[transformer_index]}, contexts={names}.")
 
+  @contextlib.contextmanager
+  def suspend_calibration(self) -> Iterator["BlockDispatchInstaller"]:
+    """Suspend lazy installation and pass accounting for this installer on the current thread.
+
+    A pending cache v2 installer is allowed to stay attached while a live calibration forward
+    runs: the transformer keeps its pass hooks, but a suspended forward neither installs block
+    dispatchers nor begins, finishes or aborts a cache pass. The context is re-entrant per thread;
+    only the outermost exit owns the marker cleanup, so nested suspending callers restore the
+    previous depth exactly. Depth and markers live in a per-installer `threading.local()`, so two
+    threads never pop each other's markers.
+
+    :returns: Context manager yielding this installer.
+    :raises RuntimeError: On a normal exit that still has unclosed suspended forward markers.
+    """
+    local = self._calibration_local
+    depth = getattr(local, "depth", 0)
+    outermost = depth == 0
+    if outermost:
+      local.marker_base = len(getattr(local, "forward_suspended", None) or [])
+    local.depth = depth + 1
+    try:
+      yield self
+    except BaseException:
+      # PyTorch skips an `always_call` post-hook for a `BaseException`, so the marker of the
+      # interrupted forward is still on the stack here. Drop it and keep the original exception.
+      self._end_suspension(local, depth, outermost)
+      raise
+    residual = self._end_suspension(local, depth, outermost)
+    if residual:
+      raise RuntimeError(
+        f"cache v2 calibration suspension on {self.transformer.__class__.__name__} ended with "
+        f"{residual} unclosed suspended forward marker(s): a suspended forward raised and its "
+        "post-hook never unwound the marker, so the next real pass would reuse it. Propagate "
+        "forward failures out of calibration instead of swallowing them.")
+
+  def _suspended_markers(self) -> list[bool]:
+    """Return the calling thread's per-forward suspension markers, created on first use.
+
+    :returns: Marker stack owned by this installer for the calling thread.
+    """
+    local = self._calibration_local
+    stack = getattr(local, "forward_suspended", None)
+    if stack is None:
+      stack = []
+      local.forward_suspended = stack
+    return stack
+
+  def _end_suspension(self, local: threading.local, depth: int, outermost: bool) -> int:
+    """Release one suspension level and drop the markers an interrupted forward left behind.
+
+    :param local: Calling thread's calibration state.
+    :param depth: Depth that was current before this level was entered.
+    :param outermost: Whether this level is the outermost suspension on the thread.
+    :returns: Number of residual markers removed by the outermost level, else zero.
+    """
+    local.depth = depth
+    assert local.depth >= 0, "cache v2 calibration suspension depth went negative."
+    if not outermost:
+      return 0
+    stack = getattr(local, "forward_suspended", None)
+    base = getattr(local, "marker_base", 0)
+    if not stack or len(stack) <= base:
+      return 0
+    residual = len(stack) - base
+    del stack[base:]
+    return residual
+
   def _capture_forward_signature(self) -> None:
     self._forward_signature = inspect.signature(self.transformer.forward)
     self._positional_names = [
@@ -301,6 +371,15 @@ class BlockDispatchInstaller:
   def _pre_forward(self, module, args, kwargs) -> None:
     if self.released:
       raise RuntimeError("A released cache v2 installer was called by a remaining forward hook.")
+    depth = getattr(self._calibration_local, "depth", 0)
+    stack = self._suspended_markers()
+    if depth == 0 and any(stack):
+      raise RuntimeError("cache v2 installer refused a real forward while a suspended calibration "
+                         "forward is still open on this thread; exit the suspension context "
+                         "before the next real pass.")
+    stack.append(depth > 0)
+    if depth > 0:
+      return
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
       raise RuntimeError("cache v2 does not support CUDA Graph capture/replay; use regional "
                          "compile or torch.compile with fullgraph=False (mode='default'), or "
@@ -313,6 +392,18 @@ class BlockDispatchInstaller:
 
   @torch.compiler.disable
   def _post_forward(self, module, args, output) -> None:
+    local = self._calibration_local
+    stack = getattr(local, "forward_suspended", None) or []
+    # A nested forward whose pre-hook never ran (an earlier root pre-hook raised) still gets this
+    # `always_call` hook and pops the marker of the outer suspended forward. An empty stack inside
+    # a suspension therefore still belongs to that suspended forward: fall back to the thread's
+    # depth so a suspended post-hook never aborts, finishes or reports statistics.
+    suspended = stack.pop() if stack else getattr(local, "depth", 0) > 0
+    if suspended:
+      # A suspended forward never installed, began or finished a pass, so it must not abort,
+      # commit cached steps or emit zero-cache warnings either. `always_call` still delivers
+      # `output=None` here for an ordinary Exception raised inside the suspended forward.
+      return
     if output is None:
       # Called by PyTorch with `output=None` when pre-hooks or `forward` raised and this hook
       # has `always_call=True`. Commit nothing from an incomplete pass.
@@ -344,6 +435,9 @@ class BlockDispatchInstaller:
       return
     if self.released:
       raise RuntimeError("A released cache v2 installer cannot be installed again.")
+    if any(getattr(self._calibration_local, "forward_suspended", None) or []):
+      raise RuntimeError("cache v2 installer cannot install while a suspended calibration forward "
+                         "is in flight on this thread.")
     try:
       _reject_unexpected_v1_patch(self.transformer, after_assembly=True)
       _reject_fullgraph_compilation(

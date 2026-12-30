@@ -1,5 +1,11 @@
 """Tests for cache-dit's native online NVFP4 backend and routing."""
 
+import contextlib
+import sys
+import weakref
+from pathlib import Path
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
@@ -2362,13 +2368,13 @@ def test_auto_precision_fixed_role_ignores_calibration_fn(monkeypatch: pytest.Mo
 def test_auto_precision_live_surface_preflight_rejects_before_mutation(
     monkeypatch: pytest.MonkeyPatch) -> None:
   _ap2_install_cpu_native(monkeypatch)
-  states = ("cache_v1", "cache_v2_pending", "cache_v2_installed", "compiled", "offload")
+  # A pending cache v2 installer is the one suspendable live surface; it is covered positively by
+  # `test_auto_precision_pending_cache_v2_observer_is_allowed_and_suspends_installer`.
+  states = ("cache_v1", "cache_v2_installed", "compiled", "offload")
   for index, state in enumerate(states):
     model, inputs = _ap2_model(seed=50 + index)
     if state == "cache_v1":
       model._is_cached = True
-    elif state == "cache_v2_pending":
-      model._cache_dit_v2_installer = type("_Installer", (), {"installed": False})()
     elif state == "cache_v2_installed":
       model._cache_dit_v2_installer = type("_Installer", (), {"installed": True})()
     elif state == "compiled":
@@ -2383,6 +2389,164 @@ def test_auto_precision_live_surface_preflight_rejects_before_mutation(
       quantize(model, config)
     assert "replay" in str(exc.value) and "enable_cache" in str(exc.value)
     _ap2_assert_unchanged(model, snapshot, inputs, expected)
+
+
+class _PendingV2Installer:
+  """Duck-typed pending cache v2 installer for live-calibration preflight tests."""
+
+  def __init__(self, transformer=None, *, installed: bool = False, released: bool = False):
+    self.transformer = transformer
+    self.installed = installed
+    self.released = released
+    self.suspensions = 0
+    self.suspended = False
+
+  @contextlib.contextmanager
+  def suspend_calibration(self):
+    self.suspensions += 1
+    self.suspended = True
+    try:
+      yield self
+    finally:
+      self.suspended = False
+
+
+def test_auto_precision_pending_cache_v2_observer_is_allowed_and_suspends_installer(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  model, inputs = _ap2_model(seed=52)
+  installer = _PendingV2Installer(model)
+  model._cache_dit_v2_installer = installer
+  model._cache_dit_cache_mode = "v2"
+  model._is_cached = True
+  seen: list[tuple[bool, bool, bool]] = []
+
+  def _calibrate(module=None, model=None):
+    target = module if module is not None else model
+    seen.append((installer.suspended, installer.installed, installer.released))
+    with torch.no_grad():
+      target(inputs)
+
+  quantize(model, _ap2_observer_config(_calibrate))
+  assert seen == [(True, False, False)]
+  assert installer.suspensions == 1
+  assert installer.suspended is False
+  assert installer.installed is False
+  assert model._cache_dit_v2_installer is installer
+  assert model._cache_dit_cache_mode == "v2" and model._is_cached is True
+  assert model._auto_precision_result["policy"] == "observer"
+  with torch.no_grad():
+    assert torch.isfinite(model(inputs)).all()
+
+
+def test_auto_precision_collect_pending_v2_installers_dedupes_in_registration_order() -> None:
+  from cache_dit.quantization import auto_precision
+
+  model, _ = _ap2_model(seed=53)
+  first = _PendingV2Installer(model)
+  second = _PendingV2Installer(model)
+  model._cache_dit_v2_installer = first
+  model.blocks[0].attn.to_q._cache_dit_v2_installer = first
+  model.blocks[1]._cache_dit_v2_installer_ref = weakref.ref(second)
+  model.proj_out._cache_dit_v2_installer = second
+  model.blocks[1].attn.to_v.__dict__["_cache_dit_v2_installer_ref"] = lambda: None
+  assert auto_precision.collect_pending_v2_installers(model) == [first, second]
+
+  installed = _PendingV2Installer(model, installed=True)
+  released = _PendingV2Installer(model, released=True)
+  model.blocks[0].attn.to_k._cache_dit_v2_installer = installed
+  model.blocks[0].attn.to_v._cache_dit_v2_installer = released
+  assert auto_precision.collect_pending_v2_installers(model) == [first, second]
+
+
+def test_auto_precision_assert_calibration_allowed_pending_and_rejections() -> None:
+  from cache_dit.quantization import auto_precision
+
+  model, _ = _ap2_model(seed=54)
+  pending = _PendingV2Installer(model)
+  model._cache_dit_v2_installer = pending
+  model._cache_dit_cache_mode = "v2"
+  model._is_cached = True
+  assert auto_precision.assert_calibration_allowed(model, "observer",
+                                                   allow_pending_v2=True) == [pending]
+  with pytest.raises(RuntimeError, match="cache v2 installer is pending") as exc:
+    auto_precision.assert_calibration_allowed(model, "observer", allow_pending_v2=False)
+  assert "fixed_role" in str(exc.value) and "replay" in str(exc.value)
+  assert "enable_cache" in str(exc.value)
+
+  rejections = (
+    ("cache v2 installer is installed", lambda target: setattr(
+      target, "_cache_dit_v2_installer", _PendingV2Installer(target, installed=True))),
+    ("cache v2 installer is released", lambda target: setattr(
+      target, "_cache_dit_v2_installer", _PendingV2Installer(target, released=True))),
+    ("cache v2 is installed", lambda target: setattr(target, "_cache_dit_v2_installed", True)),
+    ("cache v2 instrumentation is live",
+     lambda target: setattr(target, "_cache_dit_instrumentation", object())),
+    ("cache v2 mode is installed", lambda target: setattr(target, "_cache_dit_cache_mode", "v2")),
+    ("cache v1 is live", lambda target: setattr(target, "_is_cached", True)),
+    ("cache v1 is live", lambda target: setattr(target, "_cache_dit_cached_forward", object())),
+    ("cache v1 is live", lambda target: setattr(target, "_original_forward", object())),
+    ("layerwise offload is live",
+     lambda target: setattr(target, "_cache_dit_layerwise_offload_handles", [object()])),
+    ("accelerate/offload hook is live",
+     lambda target: setattr(target, "_hf_hook", SimpleNamespace(pre_forward=lambda: None))),
+  )
+  for index, (reason, mutate) in enumerate(rejections):
+    broken, _ = _ap2_model(seed=60 + index)
+    mutate(broken)
+    with pytest.raises(RuntimeError, match=reason) as exc:
+      auto_precision.assert_calibration_allowed(broken, "observer", allow_pending_v2=True)
+    assert "fixed_role" in str(exc.value) and "replay" in str(exc.value)
+    assert "enable_cache" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+  "kind", ["orig_mod", "compiled_call_impl", "dynamo_ctx", "is_torch_compile", "instance_forward"])
+def test_auto_precision_compiled_forms_stay_rejected_for_live_calibration(kind: str) -> None:
+  from cache_dit.quantization import auto_precision
+
+  model, _ = _ap2_model(seed=70)
+  if kind == "orig_mod":
+    model.__dict__["_orig_mod"] = object()
+  elif kind == "compiled_call_impl":
+    model.__dict__["_compiled_call_impl"] = object()
+  elif kind == "dynamo_ctx":
+    model.__dict__["dynamo_ctx"] = object()
+  elif kind == "is_torch_compile":
+    model._is_torch_compile = True
+  else:
+    model.__dict__["forward"] = torch.compile(model.forward)
+  with pytest.raises(RuntimeError, match="compiled") as exc:
+    auto_precision.assert_calibration_allowed(model, "observer", allow_pending_v2=True)
+  assert "fixed_role" in str(exc.value) and "replay" in str(exc.value)
+
+
+def test_auto_precision_pending_cache_v2_calibration_failure_restores_state(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  model, inputs = _ap2_model(seed=57)
+  installer = _PendingV2Installer(model)
+  model._cache_dit_v2_installer = installer
+  model._cache_dit_cache_mode = "v2"
+  model._is_cached = True
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+
+  def _calibrate_then_raise(module=None, model=None):
+    with torch.no_grad():
+      (module if module is not None else model)(inputs)
+    assert installer.suspended is True
+    raise RuntimeError("calibration boom")
+
+  with pytest.raises(RuntimeError, match="calibration boom"):
+    quantize(model, _ap2_observer_config(_calibrate_then_raise))
+  assert installer.suspensions == 1
+  assert installer.suspended is False
+  assert installer.installed is False
+  assert model._cache_dit_v2_installer is installer
+  assert model._cache_dit_cache_mode == "v2" and model._is_cached is True
+  _ap2_assert_unchanged(model, snapshot, inputs, expected)
 
 
 def test_auto_precision_fused_surface_fail_closed_all_policies(
@@ -3549,3 +3713,247 @@ def test_auto_precision_observer_calibration_failure_rolls_back_real_native(
   with torch.no_grad():
     actual = model(inputs)
   assert torch.equal(actual, expected)
+
+
+def _normalized_cache_v2_fixture(family: str = "dit"):
+  """Build one tiny normalized cache v2 transformer plus its bfloat16 inputs."""
+  api_dir = str(Path(__file__).resolve().parent.parent / "api")
+  if api_dir not in sys.path:
+    sys.path.insert(0, api_dir)
+  import test_cache_v2_basic_functors as basic
+
+  transformer, inputs = basic._build(family)
+  transformer = transformer.to(torch.bfloat16).eval()
+  converted = {
+    name:
+    (value.to(torch.bfloat16) if torch.is_tensor(value) and value.is_floating_point() else value)
+    for name, value in inputs.items()
+  }
+  return transformer, converted
+
+
+def _cache_v2_config(mode: str = "v2"):
+  from cache_dit import DBCacheConfig
+
+  return DBCacheConfig(
+    mode=mode,
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    max_warmup_steps=1,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=-1,
+    residual_diff_threshold=1e9,
+  )
+
+
+def _cache_v2_observer_config(calibration_fn):
+  return QuantizeConfig(backend="cache_dit",
+                        quant_type="nvfp4",
+                        regional_quantize=False,
+                        auto_precision={
+                          "policy": "observer",
+                          "high_quant_type": "float8_per_row",
+                          "budget_ratio": 0.5,
+                          "calibration_fn": calibration_fn,
+                        })
+
+
+def _cache_v2_output_tensor(output):
+  return output.sample if hasattr(output, "sample") else output
+
+
+def test_auto_precision_observer_calibration_under_pending_cache_v2_entry_point(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  import cache_dit
+  from cache_dit.caching.block_adapters import BlockAdapterRegister
+  from cache_dit.caching.v2.coordinator import BlockCoordinator
+  from cache_dit.caching.v2.installer import BlockDispatchInstaller
+  from cache_dit.normalization import pipeline as normalization_pipeline
+  from cache_dit.normalization import validate_normalization_record
+
+  _ap2_install_cpu_native(monkeypatch)
+  transformer, inputs = _normalized_cache_v2_fixture("dit")
+  adapter = BlockAdapterRegister.get_adapter(transformer)
+  observations: list[tuple[int, list]] = []
+
+  def _calibrate(module):
+    assert module is transformer
+    installer = module._cache_dit_v2_installer
+    with torch.no_grad():
+      module(**inputs)
+    observations.append(
+      (installer._calibration_local.depth, list(installer._calibration_local.forward_suspended)))
+
+  calls: list[str] = []
+
+  def _spy(cls, name):
+    original = getattr(cls, name)
+
+    def spy(self, *args, **kwargs):
+      calls.append(name)
+      return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(cls, name, spy)
+
+  _spy(BlockDispatchInstaller, "install")
+  for coordinator_call in ("begin", "finish", "abort_pass"):
+    _spy(BlockCoordinator, coordinator_call)
+
+  synced: list[str] = []
+  original_sync = normalization_pipeline.sync_normalization_record
+
+  def _sync(model, *, reason):
+    synced.append(reason)
+    return original_sync(model, reason=reason)
+
+  monkeypatch.setattr(normalization_pipeline, "sync_normalization_record", _sync)
+  cache_dit.enable_cache(adapter,
+                         cache_config=_cache_v2_config(),
+                         quantize_config=_cache_v2_observer_config(_calibrate))
+
+  installer = transformer._cache_dit_v2_installer
+  assert isinstance(installer, BlockDispatchInstaller)
+  assert synced == ["quantize"]
+  assert calls == []
+  assert installer.installed is False and installer.records == []
+  assert observations == [(1, [])]
+  assert installer._calibration_local.depth == 0
+  assert installer._calibration_local.forward_suspended == []
+  context = transformer._context_manager.get_context(transformer._context_names[0])
+  assert list(context.get_cached_steps()) == []
+  assert context.transformer_executed_steps == 0
+  validate_normalization_record(transformer, adapter.v2_contract)
+
+  calls.clear()
+  outputs = []
+  for _ in range(5):
+    with torch.no_grad():
+      outputs.append(_cache_v2_output_tensor(transformer(**inputs)).clone())
+  assert calls.count("install") == 1
+  assert calls.count("begin") == 5 and calls.count("finish") == 5
+  assert installer.installed is True
+  assert len(installer.records) == 3
+  assert installer._instrumentation_record.installer_generation == 1
+  assert list(context.get_cached_steps()) == [1, 2, 3, 4]
+  assert context.transformer_executed_steps == 5
+  assert context.accumulated_cached_steps == 4
+  assert installer.coordinators[0].cursor.active is False
+  assert all(torch.isfinite(output).all() for output in outputs)
+
+  control, control_inputs = _normalized_cache_v2_fixture("dit")
+
+  def _control_calibrate(module):
+    with torch.no_grad():
+      module(**control_inputs)
+
+  quantize(control, _cache_v2_observer_config(_control_calibrate))
+  control_adapter = BlockAdapterRegister.get_adapter(control)
+  cache_dit.enable_cache(control_adapter, cache_config=_cache_v2_config())
+  control_installer = control._cache_dit_v2_installer
+  control_outputs = []
+  for _ in range(5):
+    with torch.no_grad():
+      control_outputs.append(_cache_v2_output_tensor(control(**control_inputs)).clone())
+  control_context = control._context_manager.get_context(control._context_names[0])
+  assert list(control_context.get_cached_steps()) == [1, 2, 3, 4]
+  assert control_context.transformer_executed_steps == context.transformer_executed_steps
+  assert control_context.accumulated_cached_steps == context.accumulated_cached_steps
+  assert len(control_installer.records) == len(installer.records) == 3
+  assert (control_installer._instrumentation_record.installer_generation ==
+          installer._instrumentation_record.installer_generation == 1)
+  assert control_installer.coordinators[0].cursor.active is False
+  assert (control._auto_precision_result["high_layers"] ==
+          transformer._auto_precision_result["high_layers"])
+  for actual, expected in zip(outputs, control_outputs):
+    assert torch.equal(actual, expected)
+
+
+def test_auto_precision_reference_stash_is_exact_cpu_and_independent(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization.auto_precision_transaction import AutoPrecisionTransaction
+  from cache_dit.quantization.precision_plan import collect_auto_meta
+
+  model, _ = _ap2_model(seed=120)
+  config = _ap2_observer_config(lambda module=None, model=None: None)
+  metas = collect_auto_meta(model, config, "nvfp4", "float8_per_row")
+  supported_low = [name for name, meta in metas.items() if meta.low_reason is None]
+  assert supported_low
+  transaction = AutoPrecisionTransaction(model, supported_low)
+  assert set(transaction.refs) == set(supported_low)
+  for name, (weight_ref, bias_ref) in transaction.refs.items():
+    module = model.get_submodule(name)
+    assert weight_ref.device.type == "cpu" and weight_ref.dtype == torch.bfloat16
+    assert weight_ref.data_ptr() != module.weight.data_ptr()
+    assert torch.equal(weight_ref, module.weight.detach())
+    if module.bias is None:
+      assert bias_ref is None
+      continue
+    assert bias_ref.device.type == "cpu" and bias_ref.dtype == torch.bfloat16
+    assert bias_ref.data_ptr() != module.bias.data_ptr()
+    assert torch.equal(bias_ref, module.bias.detach())
+
+  stashed = supported_low[0]
+  stashed_weight = transaction.refs[stashed][0].clone()
+  model.get_submodule(stashed).weight.data.zero_()
+  assert torch.equal(transaction.refs[stashed][0], stashed_weight)
+
+
+def test_auto_precision_private_observer_keeps_reference_copies_on_cpu(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization import auto_precision
+
+  created = []
+  original_observer = auto_precision.QuantizeObserver
+
+  def _observer(config):
+    created.append(config)
+    return original_observer(config)
+
+  monkeypatch.setattr(auto_precision, "QuantizeObserver", _observer)
+  model, inputs = _ap2_model(seed=121)
+  quantize(model,
+           _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs)))
+  assert len(created) == 1
+  assert created[0].keep_refs_on_gpu is False
+  assert created[0].max_steps == 0
+  assert created[0].json_path is None
+  assert hasattr(model, "_auto_precision_result")
+
+
+@pytest.mark.parametrize("wrapper", ["cache_v1", "cache_v2", "compile"])
+def test_auto_precision_mixed_model_keeps_supported_wrappers_outside_calibration(
+    monkeypatch: pytest.MonkeyPatch, wrapper: str) -> None:
+  import cache_dit
+  from cache_dit.caching.block_adapters import BlockAdapterRegister
+
+  _ap2_install_cpu_native(monkeypatch)
+  transformer, inputs = _normalized_cache_v2_fixture("dit")
+
+  def _calibrate(module):
+    with torch.no_grad():
+      module(**inputs)
+
+  quantize(transformer, _cache_v2_observer_config(_calibrate))
+  result = transformer._auto_precision_result
+  assert result["high_layers"] and result["low_layers"]
+  if wrapper == "compile":
+    torch._dynamo.reset()
+    try:
+      compiled = torch.compile(transformer, backend="eager", fullgraph=False)
+      with torch.no_grad():
+        output = _cache_v2_output_tensor(compiled(**inputs))
+    finally:
+      torch._dynamo.reset()
+    assert torch.isfinite(output).all()
+    return
+  adapter = BlockAdapterRegister.get_adapter(transformer)
+  cache_dit.enable_cache(adapter, cache_config=_cache_v2_config(wrapper.removeprefix("cache_")))
+  try:
+    with torch.no_grad():
+      first = _cache_v2_output_tensor(transformer(**inputs))
+      second = _cache_v2_output_tensor(transformer(**inputs))
+    assert torch.isfinite(first).all() and torch.isfinite(second).all()
+  finally:
+    cache_dit.disable_cache(adapter)
