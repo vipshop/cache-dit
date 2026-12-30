@@ -5,6 +5,10 @@ from .observers import QuantizeObserver
 from .dispatch import load
 from .dispatch import quantize
 from .dispatch import remove_quantization_stats
+from .serialization import load_quantized_component
+from .serialization import load_quantized_pipeline_components
+from .serialization import save_quantized_component
+from .serialization import save_quantized_pipeline
 from .fp4 import NVFP4A16Linear
 from .fp4 import NVFP4WeightOnlyLinear
 from .fp8 import FP8WeightOnlyLinear

@@ -60,6 +60,14 @@ class SVDQW8A8Linear(nn.Module):
   which is what allows the fused producer to run the low-rank branch on the raw activation.
   """
 
+  _cache_dit_immutable_state = frozenset({
+    "qweight",
+    "wscales",
+    "smooth_factor",
+    "proj_down",
+    "proj_up",
+  })
+
   def __init__(
     self,
     in_features: int,
@@ -454,6 +462,14 @@ def quantize_residual_fp4_per_row(residual: torch.Tensor) -> tuple[torch.Tensor,
 
 class SVDQW4A8Linear(nn.Module):
   """Runtime module for SVDQ-W4A8 with packed E2M1 residual weights."""
+
+  _cache_dit_immutable_state = frozenset({
+    "qweight",
+    "wscales",
+    "smooth_factor",
+    "proj_down",
+    "proj_up",
+  })
 
   def __init__(
     self,

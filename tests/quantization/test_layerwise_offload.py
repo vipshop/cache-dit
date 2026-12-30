@@ -782,73 +782,79 @@ def test_layerwise_cpu_offload_eval_module_skips_parameter_sync_back() -> None:
   finally:
     offload_handle.remove()
 
-  def test_layerwise_cpu_offload_eval_module_skips_offload_copy_stream(monkeypatch, ) -> None:
-    model = make_toy_model(
-      embed_dim=128,
-      num_heads=4,
-      seed=923,
-      device="cpu",
-      dtype=torch.float32,
-    )
-    model.eval()
 
-    offload_handle = layerwise_cpu_offload(
-      model,
-      module_names=["block.to_q"],
-      onload_device="cuda",
-      async_transfer=True,
-    )
-    target = offload_handle.targets[0]
+def test_layerwise_cpu_offload_eval_module_skips_offload_copy_stream(monkeypatch, ) -> None:
+  model = make_toy_model(
+    embed_dim=128,
+    num_heads=4,
+    seed=923,
+    device="cpu",
+    dtype=torch.float32,
+  )
+  model.eval()
 
-    class _FakeCurrentStream:
+  offload_handle = layerwise_cpu_offload(
+    model,
+    module_names=["block.to_q"],
+    onload_device="cuda",
+    async_transfer=True,
+  )
+  target = offload_handle.targets[0]
 
-      def __init__(self) -> None:
-        self.recorded_events = 0
+  class _FakeCurrentStream:
 
-    fake_current_stream = _FakeCurrentStream()
+    def __init__(self) -> None:
+      self.recorded_events = 0
+      self.sync_calls = 0
 
-    class _FakeEvent:
+    def synchronize(self) -> None:
+      self.sync_calls += 1
 
-      def __init__(self) -> None:
-        self.recorded_stream = None
+  fake_current_stream = _FakeCurrentStream()
 
-      def record(self, stream=None) -> None:
-        self.recorded_stream = stream
-        if stream is fake_current_stream:
-          fake_current_stream.recorded_events += 1
+  class _FakeEvent:
 
-      def synchronize(self) -> None:
-        return
+    def __init__(self) -> None:
+      self.recorded_stream = None
 
-      def query(self) -> bool:
-        return True
+    def record(self, stream=None) -> None:
+      self.recorded_stream = stream
+      if stream is fake_current_stream:
+        fake_current_stream.recorded_events += 1
 
-    monkeypatch.setattr(
-      offload_handle,
-      "_select_offload_copy_stream",
-      lambda: (_ for _ in ()).throw(
-        AssertionError("Eval parameter-only offload should not allocate an offload copy stream.")),
-    )
-    monkeypatch.setattr(
-      layerwise_module.torch.cuda,
-      "current_stream",
-      lambda *_args, **_kwargs: fake_current_stream,
-    )
-    monkeypatch.setattr(layerwise_module.torch.cuda, "Event", _FakeEvent)
+    def synchronize(self) -> None:
+      return
 
-    scheduled_event = None
-    scheduled_pending_stream_index = None
-    try:
-      offload_handle._materialize_onload_sync(target)
-      offload_handle._schedule_target_offload(target)
-      scheduled_event = target.pending_offload_event
-      scheduled_pending_stream_index = target.pending_offload_stream_index
-    finally:
-      offload_handle.remove()
+    def query(self) -> bool:
+      return True
 
-    assert fake_current_stream.recorded_events == 1
-    assert scheduled_event is not None
-    assert scheduled_pending_stream_index is None
+  monkeypatch.setattr(
+    offload_handle,
+    "_select_offload_copy_stream",
+    lambda: (_ for _ in ()).throw(
+      AssertionError("Eval parameter-only offload should not allocate an offload copy stream.")),
+  )
+  monkeypatch.setattr(
+    layerwise_module.torch.cuda,
+    "current_stream",
+    lambda *_args, **_kwargs: fake_current_stream,
+  )
+  monkeypatch.setattr(layerwise_module.torch.cuda, "Event", _FakeEvent)
+  monkeypatch.setattr(torch.Tensor, "record_stream", lambda _self, _stream: None)
+
+  scheduled_event = None
+  scheduled_pending_stream_index = None
+  try:
+    offload_handle._materialize_onload_sync(target)
+    offload_handle._schedule_target_offload(target)
+    scheduled_event = target.pending_offload_event
+    scheduled_pending_stream_index = target.pending_offload_stream_index
+  finally:
+    offload_handle.remove()
+
+  assert fake_current_stream.recorded_events == 1
+  assert scheduled_event is not None
+  assert scheduled_pending_stream_index is None
 
 
 def test_layerwise_cpu_offload_eval_module_keeps_buffer_sync_back() -> None:
@@ -885,6 +891,105 @@ def test_layerwise_cpu_offload_eval_module_keeps_buffer_sync_back() -> None:
     "weight": False,
     "scale": True,
   }
+
+
+def test_quantized_immutable_state_names_exist_on_modules() -> None:
+  from cache_dit.quantization.fp4.linear import NVFP4Linear, NVFP4WeightOnlyLinear
+  from cache_dit.quantization.fp6.linear import FP6Linear, FP6W6A6Linear
+  from cache_dit.quantization.fp8.linear import QW8A8Linear, QW8A16Linear
+  from cache_dit.quantization.mxfp4.linear import MXFP4Linear
+  from cache_dit.quantization.svdquant.w6a6 import SVDQW6A6Linear
+  from cache_dit.quantization.svdquant.wNa4 import SVDQWNA4Linear
+  from cache_dit.quantization.svdquant.wNa8 import SVDQW4A8Linear, SVDQW8A8Linear
+
+  linear = nn.Linear(16, 16, bias=False, dtype=torch.bfloat16)
+  modules = {
+    "QW8A8Linear": QW8A8Linear.from_linear_meta(linear, "per_row"),
+    "QW8A16Linear": QW8A16Linear.from_linear_meta(linear, "per_row"),
+    "NVFP4Linear": NVFP4Linear.from_linear_meta(linear),
+    "NVFP4WeightOnlyLinear": NVFP4WeightOnlyLinear.from_linear_meta(linear),
+    "FP6Linear": FP6Linear.from_linear_meta(linear),
+    "FP6W6A6Linear": FP6W6A6Linear.from_linear_meta(linear),
+    "MXFP4Linear": MXFP4Linear(nn.Linear(32, 16, bias=False, dtype=torch.bfloat16)),
+    "SVDQW8A8Linear": SVDQW8A8Linear(16, 16, rank=32, bias=False),
+    "SVDQW4A8Linear": SVDQW4A8Linear(16, 16, rank=32, bias=False),
+    "SVDQW6A6Linear": SVDQW6A6Linear(16, 16, rank=32, bias=False),
+    "SVDQWNA4Linear": SVDQWNA4Linear(16, 16, bits=3, rank=32, stages=3, bias=False),
+  }
+  for name, module in modules.items():
+    declared = set(getattr(module, "_cache_dit_immutable_state", ()))
+    buffers = {buffer_name for buffer_name, value in module._buffers.items() if value is not None}
+    assert declared, name
+    assert declared <= buffers, f"{name}: declared={sorted(declared - buffers)}"
+
+
+def test_layerwise_cpu_offload_immutable_quantized_buffers_skip_sync_back(monkeypatch) -> None:
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  layer = QW8A8Linear.from_linear_meta(nn.Linear(16, 16, bias=False, dtype=torch.bfloat16),
+                                       "per_row").eval()
+  with torch.no_grad():
+    layer.qweight.fill_(0)
+    layer.wscales.fill_(1.0)
+  model = nn.Sequential(layer)
+  offload_handle = layerwise_cpu_offload(
+    model,
+    module_names=["0"],
+    onload_device="cuda",
+    async_transfer=True,
+  )
+  target = offload_handle.targets[0]
+  try:
+    assert target.tensor_states
+    assert {
+      state.name: state.immutable
+      for state in target.tensor_states
+    } == {
+      "qweight": True,
+      "wscales": True,
+    }
+    assert all(not offload_handle._tensor_state_requires_sync_back(target, state)
+               for state in target.tensor_states)
+
+    class _FakeCurrentStream:
+
+      def __init__(self) -> None:
+        self.sync_calls = 0
+
+      def synchronize(self) -> None:
+        self.sync_calls += 1
+
+    fake_stream = _FakeCurrentStream()
+
+    class _FakeEvent:
+
+      def record(self, _stream=None) -> None:
+        return
+
+      def query(self) -> bool:
+        return True
+
+      def synchronize(self) -> None:
+        return
+
+    monkeypatch.setattr(
+      offload_handle,
+      "_select_offload_copy_stream",
+      lambda: (_ for _ in ()).throw(
+        AssertionError("Immutable quantized weights should not allocate an offload copy stream.")),
+    )
+    monkeypatch.setattr(layerwise_module.torch.cuda, "current_stream",
+                        lambda *_args, **_kwargs: fake_stream)
+    monkeypatch.setattr(layerwise_module.torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda _self, _stream: None)
+
+    offload_handle._materialize_onload_sync(target)
+    assert fake_stream.sync_calls == 1
+    offload_handle._schedule_target_offload(target)
+    assert target.pending_offload_stream_index is None
+    assert target.pending_offload_event is not None
+  finally:
+    offload_handle.remove()
 
 
 def test_layerwise_cpu_offload_full_leaf_coverage_keeps_internal_outputs_on_cuda() -> None:

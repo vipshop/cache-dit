@@ -1076,7 +1076,7 @@ def test_load_quantized_component_refreshes_normalization_record(tmp_path, monke
   }
   (component_dir / "component_manifest.json").write_text(json.dumps(manifest))
 
-  def fake_load_native(module, component_dir, manifest, device):
+  def fake_load_native(module, component_dir, manifest, device, **kwargs):
     module.register_buffer("native_packed", torch.zeros(1))
     return module
 

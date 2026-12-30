@@ -373,7 +373,10 @@ def test_native_fp4_component_roundtrip_packed_buffers(work_dir: Path) -> None:
 
   manifest = _read_json(manifest_path)
   assert manifest["serialization"] == "native_fp4"
-  assert manifest["native_layers"]["proj_out"] == {"type": "NVFP4Linear"}
+  assert manifest["native_layers"]["proj_out"] == {
+    "type": "NVFP4Linear",
+    "weight_scale_search": "rtn"
+  }
   storage = manifest["storage_dtypes"]
   assert storage["blocks.0.attn.to_q.qweight"] == "torch.float4_e2m1fn_x2"
   assert storage["blocks.0.attn.to_q.wglobal_scales"] == "torch.float32"
@@ -392,6 +395,61 @@ def test_native_fp4_component_roundtrip_packed_buffers(work_dir: Path) -> None:
   assert layer.qweight.dtype == torch.float4_e2m1fn_x2
   assert layer.qweight.shape == packed_shape
   assert torch.equal(layer.wglobal_scales, quantized.blocks[0].attn.to_q.wglobal_scales)
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+
+@requires_native_fp4
+def test_native_fp4_four_over_six_component_roundtrip(work_dir: Path) -> None:
+  """4-over-6 packed weights record provenance and reload bit-identically."""
+
+  torch.manual_seed(6)
+  model = ToyTransformer().cuda()
+  source_weight = model.blocks[0].attn.to_q.weight.detach().clone()
+  rtn_model = ToyTransformer().cuda()
+  rtn_model.load_state_dict(model.state_dict())
+  rtn = quantize(rtn_model, _native_config("nvfp4"))
+  config = _native_config("nvfp4", fp4_kwargs={"weight_scale_search": "4o6"})
+  quantized = quantize(model, config)
+
+  layer = quantized.blocks[0].attn.to_q
+  rtn_layer = rtn.blocks[0].attn.to_q
+  expected_global = (source_weight.float().abs().amax(dim=1).double() / (6.0 * 256.0)).float()
+  assert layer.qweight.dtype == torch.float4_e2m1fn_x2
+  assert layer.wscales.dtype == torch.float8_e4m3fn
+  assert torch.equal(layer.wglobal_scales, expected_global)
+  assert float(layer.wscales.float().max()) <= 384.0
+  assert not torch.equal(layer.wglobal_scales, rtn_layer.wglobal_scales)
+
+  reference = source_weight.float()
+  err_4o6 = (layer.dequantize_weight().float() - reference).norm() / reference.norm()
+  err_rtn = (rtn_layer.dequantize_weight().float() - reference).norm() / reference.norm()
+  assert float(err_4o6) < float(err_rtn)
+
+  component_dir = work_dir / "nvfp4_four_over_six"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+  manifest = _read_json(manifest_path)
+  assert manifest["serialization"] == "native_fp4"
+  assert manifest["native_layers"]["blocks.0.attn.to_q"] == {
+    "type": "NVFP4Linear",
+    "weight_scale_search": "4o6",
+  }
+  assert manifest["quantize_config"]["fp4_kwargs"] == {"weight_scale_search": "4o6"}
+
+  with safe_open(str(component_dir / manifest["weights"]), framework="pt", device="cpu") as handle:
+    saved_qweight = handle.get_tensor("blocks.0.attn.to_q.qweight")
+    saved_wscales = handle.get_tensor("blocks.0.attn.to_q.wscales")
+    saved_wglobal = handle.get_tensor("blocks.0.attn.to_q.wglobal_scales")
+  assert torch.equal(saved_qweight, layer.qweight.view(torch.uint8).cpu())
+  assert torch.equal(saved_wscales, layer.wscales.cpu())
+  assert torch.equal(saved_wglobal, layer.wglobal_scales.cpu())
+
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  restored_layer = restored.blocks[0].attn.to_q
+  assert isinstance(restored_layer, NVFP4Linear)
+  assert restored._quantize_config.get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+  assert torch.equal(restored_layer.qweight.view(torch.uint8), layer.qweight.view(torch.uint8))
+  assert torch.equal(restored_layer.wscales, layer.wscales)
+  assert torch.equal(restored_layer.wglobal_scales, layer.wglobal_scales)
   _assert_same_outputs(quantized, restored, _probe_input(4, 256))
 
 
@@ -520,6 +578,12 @@ def test_svdq_runtime_override_reaches_the_runtime(work_dir: Path) -> None:
   assert restored._svdq_kwargs["smooth_strategy"] == "identity"
   assert restored._quantize_config.get_svdq_kwargs()["runtime_kernel"] == "native"
 
+  by_config = cache_dit.load(SVDQToy(), config, svdq_overrides={"runtime_kernel": "native"})
+  assert by_config._svdq_kwargs["runtime_kernel"] == "native"
+  assert by_config._svdq_kwargs["smooth_strategy"] == "identity"
+  with pytest.raises(ValueError, match="svdq_overrides requires a QuantizeConfig or a component"):
+    cache_dit.load(SVDQToy(), str(config.serialize_to), svdq_overrides={"runtime_kernel": "native"})
+
 
 def test_restore_config_merges_runtime_overrides() -> None:
   """The manifest snapshot plus overrides rebuilds the config recorded at convert time."""
@@ -548,7 +612,7 @@ def test_config_snapshot_covers_every_serializable_field() -> None:
     }},
   )
   snapshot = _config_snapshot(config)
-  transient = {"calibrate_fn", "serialize_to", "filter_fn", "observer"}
+  transient = {"calibrate_fn", "serialize_to", "filter_fn", "observer", "auto_precision"}
   assert set(snapshot) == {field.name for field in dataclasses.fields(config)} - transient
   assert snapshot["components_to_quantize"] == config.components_to_quantize
 
@@ -1229,3 +1293,59 @@ def test_save_quantized_pipeline_prewrites_nothing_on_tp_shard_and_allows_replic
                             source_dir=tmp_path / "pipeline_src",
                             tp_size=1)
   assert not save_dir.exists()
+
+
+def test_save_rejects_pending_few_shot_before_creating_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.svdquant.deferred import assert_no_pending_few_shot
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+
+  class _Pending(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.child = nn.Module()
+      self.child.proj = nn.Linear(8, 8)
+      self.child._svdq_pending_quantization = True
+
+  module = _Pending()
+  with pytest.raises(RuntimeError, match="few_shot quantization has not materialized"):
+    assert_no_pending_few_shot(module)
+  config = QuantizeConfig(quant_type="svdq_fp8_r32_dq",
+                          backend="cache_dit",
+                          regional_quantize=False)
+  target = tmp_path / "pending_component"
+  with pytest.raises(RuntimeError, match="few_shot quantization has not materialized"):
+    save_quantized_component(module, target, "transformer", config)
+  assert not target.exists()
+
+
+@requires_native_fp4
+def test_mixed_native_component_preserves_per_family_metadata(work_dir: Path) -> None:
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  torch.manual_seed(8)
+  config = _native_config("nvfp4", precision_plan={"blocks.0.attn.to_q": "float8_per_row"})
+  quantized = quantize(ToyTransformer().cuda(), config)
+  component_dir = work_dir / "mixed_native"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+  manifest = _read_json(manifest_path)
+  assert manifest["native_layers"]["blocks.0.attn.to_q"]["type"] == "QW8A8Linear"
+  assert manifest["native_layers"]["proj_out"]["type"] == "NVFP4Linear"
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  assert isinstance(restored.blocks[0].attn.to_q, QW8A8Linear)
+  assert isinstance(restored.proj_out, NVFP4Linear)
+  assert restored._fp8_quantized_layers == ("blocks.0.attn.to_q", )
+  assert restored._fp4_quantized_layers is not None
+  assert "blocks.0.attn.to_q" not in restored._fp4_quantized_layers
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+
+def test_component_serialization_helpers_are_exported() -> None:
+  import cache_dit.quantization as quantization
+
+  for name in ("save_quantized_component", "load_quantized_component", "save_quantized_pipeline",
+               "load_quantized_pipeline_components"):
+    assert getattr(cache_dit, name) is getattr(quantization, name)

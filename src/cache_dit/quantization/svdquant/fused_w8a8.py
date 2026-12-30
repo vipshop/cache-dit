@@ -111,6 +111,10 @@ def _set_merged_buffer(module: nn.Module, name: str, tensor: torch.Tensor) -> No
     module._buffers[name] = tensor
   else:
     module.register_buffer(name, tensor, persistent=False)
+  declared = set(getattr(module, "_cache_dit_immutable_state", ()))
+  if name not in declared:
+    declared.add(name)
+    module._cache_dit_immutable_state = frozenset(declared)
 
 
 def _build_merged_weights(gate: SVDQW8A8Linear, up: SVDQW8A8Linear) -> None:

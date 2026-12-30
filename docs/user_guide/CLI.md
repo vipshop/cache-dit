@@ -287,6 +287,7 @@ The `SVDQ,rank=N` shorthand is CLI-only; in launch YAML write the full `quant_ty
 | `fp4_fused_mlp` | Fuse native NVFP4 MLP epilogues | Boolean; default False; requires `backend=cache_dit` and `quant_type=nvfp4` |
 | `mxfp4_quantize_device` | Device for one-time MXFP4 packing | `auto`, `cpu`, `cuda`; default `auto` |
 | `precision_plan` | Per-pattern quant type overrides; applies even when `regional_quantize=false` | `pattern1:type1+pattern2:type2` (or a YAML mapping); types from `float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`, `int8_per_row`, `int8_per_tensor`, `int8_weight_only`, `int4_weight_only` (and aliases such as `float8`, `fp8`); `bf16` is rejected (use `exclude_layers`); default None |
+| `fp4_kwargs` | Offline native NVFP4 weight-packing options | `key=value` pairs (`+`-separated); `weight_scale_search=rtn\|4o6` (default `rtn`); only valid with `backend=cache_dit` and a native NVFP4 type |
 | `observer` | Per-layer accuracy observer options | `true` / `false`, or `+`-separated `key=value` with keys `enabled`, `json_path`, `max_steps`, `keep_refs_on_gpu` (e.g. `observer=enabled=true+json_path=./obs.json+max_steps=4`); default None |
 
 `--svdq-config` requires an `svdq_*` transformer type:

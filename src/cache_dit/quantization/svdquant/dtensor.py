@@ -263,8 +263,8 @@ def quantize_svdq_w8a8_module(
   """Quantize plain or TP-sharded BF16 linears in ``module`` into SVDQ W8A8 modules."""
   from .wNaN import _quantize_svdq_wNaN
 
-  if (quantize_config.serialize_to is not None and isinstance(module, torch.nn.Module)
-      and not check_quantized(module)):
+  if (quantize_config.serialize_to is not None and precision != "fp8"
+      and isinstance(module, torch.nn.Module) and not check_quantized(module)):
     from torch.distributed.tensor import DTensor
 
     from .ptq import SVDQPTQContext, _get_named_submodule

@@ -11,6 +11,9 @@ from cache_dit.quantization import load
 from cache_dit.quantization import quantize
 from cache_dit.quantization.backend import QuantizeBackend
 from cache_dit.quantization.fp4.linear import NVFP4Linear
+from cache_dit.quantization.fp4.linear import _FP4_VALUES
+from cache_dit.quantization.fp4.linear import _dequantize_fp4
+from cache_dit.quantization.fp4.packing import pack_nvfp4_weight
 
 requires_native_fp4 = pytest.mark.skipif(
   not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12
@@ -305,6 +308,7 @@ def test_backend_routing_and_validation() -> None:
   assert auto.strify() == "nvfp4"
   explicit = QuantizeConfig(backend="cache_dit", quant_type="nvfp4")
   assert explicit.strify() == "nvfp4_cache_dit"
+  assert explicit.get_fp4_kwargs() == {"weight_scale_search": "rtn"}
   mixed = QuantizeConfig(
     quant_type="nvfp4",
     components_to_quantize={
@@ -497,7 +501,10 @@ def test_nvfp4_tp_shard_requantize_and_fused_pass_skip(monkeypatch: pytest.Monke
   from cache_dit.quantization.fp4.passes import apply_fused_mlp_passes
   from cache_dit.quantization.shard import requantize_native_shards
 
-  def _fake_from_linear(cls: type[NVFP4Linear], linear: nn.Linear) -> NVFP4Linear:
+  def _fake_from_linear(cls: type[NVFP4Linear],
+                        linear: nn.Linear,
+                        *,
+                        weight_scale_search: str = "rtn") -> NVFP4Linear:
     mod = cls(linear.in_features, linear.out_features, bias=linear.bias is not None)
     if linear.bias is not None:
       mod.bias.data.fill_(-999)
@@ -675,6 +682,7 @@ def _fake_nvfp4_from_linear(
   linear: nn.Linear,
   *,
   quantize_device: torch.device | str | None = None,
+  weight_scale_search: str = "rtn",
 ) -> NVFP4Linear:
   mod = cls(linear.in_features, linear.out_features, bias=linear.bias is not None)
   if linear.bias is not None:
@@ -882,9 +890,13 @@ def test_native_fp4_online_dtensor_tp_gates_fail_before_mutation(monkeypatch: py
   def _recording_from_linear(cls: type[NVFP4Linear],
                              linear: nn.Linear,
                              *,
-                             quantize_device=None) -> NVFP4Linear:
+                             quantize_device=None,
+                             weight_scale_search: str = "rtn") -> NVFP4Linear:
     calls.append(cls)
-    return _fake_nvfp4_from_linear(cls, linear, quantize_device=quantize_device)
+    return _fake_nvfp4_from_linear(cls,
+                                   linear,
+                                   quantize_device=quantize_device,
+                                   weight_scale_search=weight_scale_search)
 
   monkeypatch.setattr(NVFP4Linear, "from_linear", classmethod(_recording_from_linear))
   mesh = _FakeTpMesh(world_size=2, rank=0)
@@ -1486,3 +1498,508 @@ def test_native_fp4_fused_mlp_reports_mixed_quant_format_from_plan() -> None:
   with pytest.raises(ValueError, match="found no supported.*mixed_quant_format"):
     quantize(all_mixed, bad_cfg)
   assert all_mixed._fp4_fused_mlp_skipped.get("mixed_quant_format") == 2
+
+
+def test_fp4_kwargs_config_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  default = QuantizeConfig(backend="cache_dit", quant_type="nvfp4")
+  assert default.get_fp4_kwargs() == {"weight_scale_search": "rtn"}
+  four_over_six = QuantizeConfig(backend="cache_dit",
+                                 quant_type="nvfp4_weight_only",
+                                 fp4_kwargs={"weight_scale_search": "4O6"})
+  assert four_over_six.get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+  assert QuantizeConfig(backend="cache_dit", quant_type="float8_per_row").get_fp4_kwargs() == {}
+  with pytest.raises(ValueError, match="only valid for native NVFP4"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="float8_per_row",
+                   fp4_kwargs={"weight_scale_search": "4o6"})
+  with pytest.raises(TypeError, match="fp4_kwargs must be a dict"):
+    QuantizeConfig(backend="cache_dit", quant_type="nvfp4", fp4_kwargs="4o6")
+  with pytest.raises(ValueError, match="Unsupported native NVFP4 kwargs"):
+    QuantizeConfig(backend="cache_dit", quant_type="nvfp4", fp4_kwargs={"unknown": True})
+  with pytest.raises(ValueError, match="weight_scale_search"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   fp4_kwargs={"weight_scale_search": "mse"})
+  with pytest.raises(TypeError, match="weight_scale_search"):
+    QuantizeConfig(backend="cache_dit", quant_type="nvfp4", fp4_kwargs={"weight_scale_search": 1})
+
+  mixed = QuantizeConfig(quant_type="nvfp4",
+                         backend="cache_dit",
+                         fp4_kwargs={"weight_scale_search": "4o6"},
+                         components_to_quantize={
+                           "transformer": {
+                             "quant_type": "nvfp4",
+                             "backend": "cache_dit"
+                           },
+                           "text_encoder": {
+                             "quant_type": "float8_per_row",
+                             "backend": "cache_dit"
+                           },
+                         })
+  expanded = {cfg.components_to_quantize[0]: cfg for cfg in QuantizeConfig.expand_configs(mixed)}
+  assert expanded["transformer"].get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+  assert expanded["text_encoder"].get_fp4_kwargs() == {}
+
+  mixed_torchao = QuantizeConfig(quant_type="nvfp4",
+                                 backend="cache_dit",
+                                 components_to_quantize={
+                                   "transformer": {
+                                     "quant_type": "nvfp4",
+                                     "backend": "cache_dit"
+                                   },
+                                   "text_encoder": {
+                                     "quant_type": "nvfp4",
+                                     "backend": "torchao"
+                                   },
+                                 })
+  expanded_torchao = {
+    cfg.components_to_quantize[0]: cfg
+    for cfg in QuantizeConfig.expand_configs(mixed_torchao)
+  }
+  assert expanded_torchao["transformer"].get_fp4_kwargs() == {"weight_scale_search": "rtn"}
+  assert expanded_torchao["text_encoder"].get_fp4_kwargs() == {}
+
+
+def test_nvfp4_four_over_six_packing_properties() -> None:
+  torch.manual_seed(7)
+  weight = torch.randn(128, 256, dtype=torch.bfloat16)
+  qweight, wscales, wglobal_scales = pack_nvfp4_weight(weight, "4o6")
+  assert qweight.shape == (128, 128)
+  assert qweight.dtype == torch.float4_e2m1fn_x2
+  assert wscales.shape == (32, 64)
+  assert wscales.dtype == torch.float8_e4m3fn
+  assert wglobal_scales.shape == (128, )
+  assert wglobal_scales.dtype == torch.float32
+  expected_global = (weight.float().abs().amax(dim=1).double() / (6.0 * 256.0)).float()
+  assert torch.equal(wglobal_scales, expected_global)
+  assert float(wscales.float().max()) <= 384.0
+
+  dense = _dequantize_fp4(qweight, wscales, wglobal_scales)
+  reference = weight.float()
+  err_4o6 = float((dense - reference).norm() / reference.norm())
+  assert err_4o6 < 0.10
+
+  magnitude_table = torch.tensor(_FP4_VALUES[:8], dtype=torch.float32)
+
+  def _nearest_e2m1(values: torch.Tensor) -> torch.Tensor:
+    sign = torch.signbit(values)
+    magnitude = values.abs()[..., None]
+    dist = (magnitude - magnitude_table).abs()
+    min_dist = dist.min(dim=-1, keepdim=True).values
+    ties = dist == min_dist
+    even_ties = ties & ((torch.arange(8) % 2 == 0)[None, None, :])
+    index = torch.where(even_ties.any(dim=-1),
+                        even_ties.float().argmax(dim=-1),
+                        ties.float().argmax(dim=-1))
+    return magnitude_table[index] * torch.where(sign, -1.0, 1.0)
+
+  normalized = (reference * (torch.ones_like(expected_global).double() /
+                             expected_global.double()).float()[:, None]).reshape(128, 16, 16)
+  scale6 = ((normalized.abs().amax(dim=-1).double() / 6.0).float().to(torch.float8_e4m3fn).float())
+  inv_scale6 = torch.where(scale6 > 0, (torch.ones_like(scale6).double() / scale6.double()).float(),
+                           torch.zeros_like(scale6))
+  dense_m6 = (_nearest_e2m1(normalized * inv_scale6[..., None]) * scale6[..., None] *
+              expected_global[:, None, None]).reshape(128, 256)
+  err_m6 = float((dense_m6 - reference).norm() / reference.norm())
+  assert err_4o6 <= err_m6 + 1e-6
+
+  with pytest.raises(ValueError, match="weight_scale_search"):
+    pack_nvfp4_weight(weight, "mse")
+  with pytest.raises(TypeError, match="weight_scale_search"):
+    pack_nvfp4_weight(weight, 4)
+  with pytest.raises(ValueError, match="N % 128"):
+    pack_nvfp4_weight(torch.zeros((64, 256), dtype=torch.bfloat16), "4o6")
+
+
+@requires_native_fp4
+@pytest.mark.parametrize("quant_type", ["nvfp4", "nvfp4_weight_only"])
+def test_native_fp4_four_over_six_quantize(quant_type: str) -> None:
+  torch.manual_seed(11)
+  holder = nn.Module()
+  holder.proj = nn.Linear(256, 256, bias=True).cuda().to(torch.bfloat16)
+  source = holder.proj.weight.detach().clone()
+  quantize(
+    holder,
+    QuantizeConfig(backend="cache_dit",
+                   quant_type=quant_type,
+                   regional_quantize=False,
+                   fp4_kwargs={"weight_scale_search": "4o6"}))
+  layer = holder.proj
+  assert isinstance(layer, NVFP4Linear)
+  expected_global = (source.float().abs().amax(dim=1).double() / (6.0 * 256.0)).float()
+  assert torch.equal(layer.wglobal_scales, expected_global)
+  assert float(layer.wscales.float().max()) <= 384.0
+  reference = source.float()
+  err = float((layer.dequantize_weight().float() - reference).norm() / reference.norm())
+  assert err < 0.10
+  x = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda")
+  with torch.no_grad():
+    out = layer(x)
+  assert out.dtype == torch.bfloat16
+  assert torch.isfinite(out).all()
+
+
+def test_nvfp4_requantize_forwards_weight_scale_search(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.native_shard import requantize_native_shards as dtensor_requantize
+  from cache_dit.quantization.shard import requantize_native_shards as shard_requantize
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  captured: list[str] = []
+
+  def _fake_from_linear(cls, linear, *, quantize_device=None, weight_scale_search="rtn"):
+    captured.append(weight_scale_search)
+    return cls(linear.in_features, linear.out_features, bias=linear.bias is not None)
+
+  monkeypatch.setattr(NVFP4Linear, "from_linear", classmethod(_fake_from_linear))
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          fp4_kwargs={"weight_scale_search": "4o6"})
+
+  def _make_model() -> nn.Module:
+    model = nn.Module()
+    model.proj = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+    model.proj._cache_dit_native_kind = "fp4"
+    model.proj._cache_dit_native_mode = None
+    model._quantize_config = config
+    return model
+
+  assert shard_requantize(_make_model()) == 1
+  assert captured == ["4o6"]
+  captured.clear()
+  assert dtensor_requantize(_make_model()) == 1
+  assert captured == ["4o6"]
+
+
+@requires_native_fp4
+def test_native_fp4_weight_only_text_encoder_quantize_and_roundtrip(tmp_path) -> None:
+  from cache_dit.cli.quantize import _text_encoder_exclude_layers
+  from cache_dit.quantization.components import quantize_text_encoder
+  from cache_dit.quantization.serialization import load_quantized_component
+  from cache_dit.quantization.serialization import save_quantized_component
+
+  class _ToyTextEncoder(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.embed = nn.Embedding(16, 64)
+      self.proj = nn.Linear(64, 128, bias=True)
+      self.proj_out = nn.Linear(256, 128, bias=True)
+      self.modulation = nn.Linear(128, 128, bias=False)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+      hidden = self.proj(self.embed(ids))
+      return self.modulation(self.proj_out(torch.cat([hidden, hidden], dim=-1)))
+
+  class _FakePipe:
+
+    def __init__(self, text_encoder: nn.Module) -> None:
+      self.text_encoder = text_encoder
+
+  class _Holder:
+
+    def __init__(self, pipe: _FakePipe) -> None:
+      self.pipe = pipe
+
+  torch.manual_seed(13)
+  encoder = _ToyTextEncoder().cuda().to(torch.bfloat16).eval()
+  reference = _ToyTextEncoder().cuda().to(torch.bfloat16).eval()
+  reference.load_state_dict(encoder.state_dict())
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4_weight_only",
+                          regional_quantize=False,
+                          exclude_layers=_text_encoder_exclude_layers())
+  holder = _Holder(_FakePipe(encoder))
+  quantize_text_encoder(holder, config)
+  quantized = holder.pipe.text_encoder
+  assert isinstance(quantized.embed, nn.Embedding)
+  assert isinstance(quantized.modulation, nn.Linear)
+  assert isinstance(quantized.proj, NVFP4Linear)
+  assert isinstance(quantized.proj_out, NVFP4Linear)
+  ids = torch.randint(0, 16, (2, 5), device="cuda")
+  with torch.no_grad():
+    expected = reference(ids)
+    actual = quantized(ids)
+  assert actual.dtype == torch.bfloat16
+  assert torch.isfinite(actual).all()
+  rel_l2 = float((actual.float() - expected.float()).norm() / expected.float().norm())
+  assert rel_l2 < 0.2
+
+  component_dir = tmp_path / "te_nvfp4"
+  save_quantized_component(quantized, component_dir, "text_encoder", config)
+  restored = load_quantized_component(_ToyTextEncoder().cuda().to(torch.bfloat16).eval(),
+                                      component_dir)
+  assert isinstance(restored.proj, NVFP4Linear)
+  with torch.no_grad():
+    restored_out = restored(ids)
+  assert torch.equal(actual, restored_out)
+
+
+@requires_native_fp4
+def test_mixed_native_plan_routes_layers_and_merges_metadata() -> None:
+  from cache_dit.quantization.dispatch import remove_quantization_stats
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  class _Mixed(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.blocks = nn.ModuleList([nn.Module() for _ in range(2)])
+      for block in self.blocks:
+        block.proj = nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+      self.head = nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+      for block in self.blocks:
+        hidden_states = block.proj(hidden_states)
+      return self.head(hidden_states)
+
+  torch.manual_seed(21)
+  model = _Mixed().cuda().eval()
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          precision_plan={"blocks.0.proj": "float8_per_row"})
+  quantize(model, config)
+  assert isinstance(model.blocks[0].proj, QW8A8Linear)
+  assert isinstance(model.blocks[1].proj, NVFP4Linear)
+  assert isinstance(model.head, NVFP4Linear)
+  assert model._fp8_quantized_layers == ("blocks.0.proj", )
+  assert model._fp4_quantized_layers == ("blocks.1.proj", "head")
+  assert model._quantize_type == "nvfp4"
+  assert model._quantize_config is config
+  inputs = torch.randn(2, 256, dtype=torch.bfloat16, device="cuda")
+  with torch.no_grad():
+    output = model(inputs)
+  assert output.dtype == torch.bfloat16
+  assert torch.isfinite(output).all()
+  remove_quantization_stats(model)
+  assert not hasattr(model, "_quantize_config")
+  assert not hasattr(model, "_fp8_quantized_layers")
+  assert not hasattr(model, "_fp4_quantized_layers")
+  assert not hasattr(model, "_auto_precision_result")
+
+
+@requires_native_fp4
+def test_mixed_native_plan_conflict_and_prevalidation_are_atomic() -> None:
+
+  class _Conflict(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.abcdef = nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+
+  torch.manual_seed(22)
+  model = _Conflict().cuda()
+  with pytest.raises(ValueError, match="Conflicting precision_plan patterns"):
+    quantize(
+      model,
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     regional_quantize=False,
+                     precision_plan={
+                       "abc": "float8_per_row",
+                       "bcd": "nvfp4_weight_only",
+                     }))
+  assert isinstance(model.abcdef, nn.Linear)
+  assert not hasattr(model, "_is_quantized")
+
+  model2 = nn.Module()
+  model2.good = nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+  model2.bad = nn.Linear(256, 256, bias=False)
+  model2 = model2.cuda()
+  with pytest.raises(ValueError, match="found no supported layer for quant_type 'nvfp4'"):
+    quantize(
+      model2,
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     regional_quantize=False,
+                     precision_plan={"good": "float8_per_row"}))
+  assert isinstance(model2.good, nn.Linear)
+  assert isinstance(model2.bad, nn.Linear)
+  assert not hasattr(model2, "_is_quantized")
+
+  with pytest.raises(ValueError, match="only supports"):
+    quantize(
+      _Conflict().cuda(),
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     regional_quantize=False,
+                     precision_plan={"abcdef": "int8_per_row"}))
+
+
+@requires_native_fp4
+def test_mixed_native_plan_respects_regional_scope() -> None:
+
+  class _Block(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.proj = nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+
+  class _Regional(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self._repeated_blocks = ["_Block"]
+      self.blocks = nn.ModuleList([_Block(), _Block()])
+      self.head = nn.Linear(256, 256, bias=False, dtype=torch.bfloat16)
+
+  torch.manual_seed(23)
+  model = _Regional().cuda().eval()
+  quantize(
+    model,
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   regional_quantize=True,
+                   precision_plan={"blocks.0.proj": "float8_per_row"}))
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  assert isinstance(model.blocks[0].proj, QW8A8Linear)
+  assert isinstance(model.blocks[1].proj, NVFP4Linear)
+  assert isinstance(model.head, nn.Linear)
+  assert model._fp8_quantized_layers == ("blocks.0.proj", )
+  assert model._fp4_quantized_layers == ("blocks.1.proj", )
+
+
+@requires_native_fp4
+def test_auto_precision_observer_and_fixed_role_policies() -> None:
+  from cache_dit.quantization.dispatch import remove_quantization_stats
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  class FeedForward(nn.Module):
+
+    def __init__(self, dim: int = 256, inner: int = 512) -> None:
+      super().__init__()
+      self.net = nn.ModuleList([
+        nn.GELU(approximate="tanh"),
+        nn.Identity(),
+        nn.Linear(inner, dim, bias=False),
+      ])
+      self.net[0].proj = nn.Linear(dim, inner, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+      hidden = self.net[0](self.net[0].proj(hidden_states))
+      return self.net[2](hidden)
+
+  class _AutoBlock(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.attn = nn.Module()
+      for name in ("to_q", "to_k", "to_v"):
+        setattr(self.attn, name, nn.Linear(256, 256, bias=False))
+      self.attn.to_out = nn.Linear(256, 256, bias=False)
+      self.ff = FeedForward()
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+      attn = self.attn.to_q(hidden_states) + self.attn.to_k(hidden_states) + self.attn.to_v(
+        hidden_states)
+      attn = self.attn.to_out(attn)
+      return hidden_states + attn + self.ff(hidden_states)
+
+  class _AutoModel(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.blocks = nn.ModuleList([_AutoBlock(), _AutoBlock()])
+      self.proj_out = nn.Linear(256, 256, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+      for block in self.blocks:
+        hidden_states = block(hidden_states)
+      return self.proj_out(hidden_states)
+
+  def _all_linears(module: nn.Module) -> list[nn.Module]:
+    return [
+      sub for sub in module.modules() if isinstance(sub, (nn.Linear, NVFP4Linear, QW8A8Linear))
+    ]
+
+  torch.manual_seed(31)
+  model = _AutoModel().cuda().to(torch.bfloat16).eval()
+  inputs = torch.randn(2, 256, dtype=torch.bfloat16, device="cuda")
+
+  def _calibrate(module=None, model=None):
+    target = module if module is not None else model
+    with torch.no_grad():
+      target(inputs)
+
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          auto_precision={
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                            "policy": "observer",
+                            "calibration_fn": _calibrate,
+                          })
+  quantize(model, config)
+  result = model._auto_precision_result
+  assert result["policy"] == "observer"
+  assert result["high_quant_type"] == "float8_per_row"
+  assert result["precision_plan"]
+  assert 0 < result["selected_params"] <= result["budget_params"]
+  assert any(group["score"] is not None for group in result["groups"])
+  selected_names = set(result["precision_plan"])
+  selected_groups = {group["name"] for group in result["groups"] if group["selected"]}
+  expected_groups = {
+    group["name"]
+    for group in result["groups"] if set(group["layer_names"]) <= selected_names
+  }
+  assert selected_groups == expected_groups
+  assert selected_groups
+  high_layers = [layer for layer in _all_linears(model) if isinstance(layer, QW8A8Linear)]
+  low_layers = [layer for layer in _all_linears(model) if isinstance(layer, NVFP4Linear)]
+  assert high_layers and low_layers
+  assert len(high_layers) == len(selected_names)
+  assert set(model._fp8_quantized_layers) == selected_names
+  assert len(model._fp4_quantized_layers) == len(_all_linears(model)) - len(selected_names)
+  with torch.no_grad():
+    output = model(inputs)
+  assert torch.isfinite(output).all()
+  assert not hasattr(model, "_fp8_fused_mlp_targets")
+
+  torch.manual_seed(32)
+  fixed_model = _AutoModel().cuda().to(torch.bfloat16).eval()
+  fixed_config = QuantizeConfig(backend="cache_dit",
+                                quant_type="nvfp4",
+                                regional_quantize=False,
+                                auto_precision={
+                                  "high_quant_type": "float8_per_row",
+                                  "budget_ratio": 0.5,
+                                  "policy": "fixed_role",
+                                })
+  quantize(fixed_model, fixed_config)
+  fixed_result = fixed_model._auto_precision_result
+  assert fixed_result["policy"] == "fixed_role"
+  assert fixed_result["precision_plan"]
+  selected = set(fixed_result["precision_plan"])
+  assert selected and all(name.startswith("blocks.1.") for name in selected)
+  assert isinstance(fixed_model.blocks[1].attn.to_q, QW8A8Linear)
+  assert isinstance(fixed_model.blocks[0].attn.to_q, NVFP4Linear)
+  assert isinstance(fixed_model.proj_out, NVFP4Linear)
+
+  torch.manual_seed(33)
+  bf16_model = _AutoModel().cuda().to(torch.bfloat16).eval()
+  bf16_config = QuantizeConfig(backend="cache_dit",
+                               quant_type="nvfp4",
+                               regional_quantize=False,
+                               auto_precision={
+                                 "high_quant_type": "bf16",
+                                 "budget_ratio": 0.35,
+                                 "policy": "fixed_role",
+                               })
+  quantize(bf16_model, bf16_config)
+  bf16_result = bf16_model._auto_precision_result
+  assert bf16_result["precision_plan"] == {}
+  assert bf16_result["exclude_layers"]
+  excluded = set(bf16_result["exclude_layers"])
+  named_modules = dict(bf16_model.named_modules())
+  selected_excluded = [name for name in excluded if name in named_modules]
+  assert selected_excluded
+  assert all(isinstance(named_modules[name], nn.Linear) for name in selected_excluded)
+  with torch.no_grad():
+    assert torch.isfinite(bf16_model(inputs)).all()
+  remove_quantization_stats(bf16_model)
+  assert not hasattr(bf16_model, "_auto_precision_result")

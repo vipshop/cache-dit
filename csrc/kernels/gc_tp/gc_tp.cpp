@@ -35,6 +35,8 @@ constexpr int kModeUnitE4m3 = -1;
 constexpr int kModeBf16 = 3;
 constexpr int kModeSvdqW8a8 = 4;
 constexpr int kModeNvfp4 = 5;
+constexpr int kModeFp8WeightOnly = 6;
+constexpr int kModeNvfp4WeightOnly = 7;
 
 constexpr int kCollectiveAllReduce = 0;
 constexpr int kCollectiveReduceScatter = 1;
@@ -418,19 +420,24 @@ class Plan {
         collective_(collective),
         batch_size_(batch_size) {
     TORCH_CHECK(workspace_ != nullptr, "Expected a valid PCIe workspace");
-    TORCH_CHECK(mode >= kModeUnitE4m3 && mode <= kModeNvfp4, "Invalid overlap mode");
+    TORCH_CHECK(mode >= kModeUnitE4m3 && mode <= kModeNvfp4WeightOnly, "Invalid overlap mode");
     TORCH_CHECK(collective_ >= kCollectiveAllReduce && collective_ <= kCollectiveAllGather,
                 "Invalid overlap collective");
     TORCH_CHECK(batch_size_ >= 1, "Expected positive batch_size");
+    const bool is_weight_only = (mode == kModeFp8WeightOnly || mode == kModeNvfp4WeightOnly);
+    TORCH_CHECK(!is_weight_only || collective_ == kCollectiveAllReduce,
+                "Weight-only overlap only supports AllReduce");
     const int k_align =
       mode == kModeNvfp4
         ? 256
         : (mode == kModeBf16 ? 1
-                             : (mode == native_fp8::kPerBlock || mode == kModeSvdqW8a8 ? 128 : 16));
-    const int n_align =
-      (mode == kModeNvfp4 || mode == native_fp8::kPerBlock || mode == kModeSvdqW8a8)
-        ? 128
-        : (mode == kModeUnitE4m3 ? 16 : 8);
+                             : (mode == native_fp8::kPerBlock || mode == kModeSvdqW8a8
+                                  ? 128
+                                  : (is_weight_only ? 64 : 16)));
+    const int n_align = (mode == kModeNvfp4 || mode == native_fp8::kPerBlock ||
+                         mode == kModeSvdqW8a8 || is_weight_only)
+                          ? 128
+                          : (mode == kModeUnitE4m3 ? 16 : 8);
     TORCH_CHECK(m > 0 && n > 0 && k > 0 && n % n_align == 0 && k % k_align == 0,
                 "Invalid physical M/N/K for this overlap mode");
 
@@ -772,6 +779,78 @@ class Plan {
           at::from_blob(out_base + row_offset * out_row_bytes, {chunk_rows, n_}, bf16_opts);
         ::cache_dit::fp4::launch_fp4_gemm_rows(a_view, w, sa_view, wscales, ga_view, wglobal_scales,
                                                d_view, max_sm, stream);
+      });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  void run_fp8_weight_only(const at::Tensor& x, const at::Tensor& w, const at::Tensor& wscales,
+                           const at::Tensor& out) const {
+    TORCH_CHECK(collective_ == kCollectiveAllReduce && mode_ == kModeFp8WeightOnly,
+                "Expected an FP8 weight-only AllReduce plan");
+    TORCH_CHECK(x.sizes() == at::IntArrayRef({m_, k_}) && w.sizes() == at::IntArrayRef({n_, k_}) &&
+                  out.sizes() == at::IntArrayRef({m_, n_}),
+                "FP8 weight-only overlap expects X[M,K], W[N,K], D[M,N]");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && w.scalar_type() == at::kFloat8_e4m3fn &&
+                  out.scalar_type() == at::kBFloat16 && wscales.scalar_type() == at::kFloat,
+                "FP8 weight-only overlap expects BF16 X/out, E4M3 W and FP32 scales");
+    TORCH_CHECK(wscales.dim() == 1 && wscales.numel() == n_,
+                "FP8 weight-only overlap expects one FP32 scale per output channel");
+    for (const at::Tensor* tensor : {&x, &w, &wscales, &out}) {
+      check_tensor_device_contig_aligned(*tensor, true);
+    }
+    const c10::cuda::CUDAGuard guard(workspace_->device);
+    const int64_t x_row_bytes = int64_t(k_) * kBf16Bytes;
+    const int64_t out_row_bytes = int64_t(n_) * kBf16Bytes;
+    const auto* x_base = static_cast<const char*>(x.data_ptr());
+    auto* out_base = static_cast<char*>(out.data_ptr());
+    const void* w_ptr = w.data_ptr();
+    const float* wscales_ptr = wscales.data_ptr<float>();
+    run_overlapped(
+      out_base, out_row_bytes, m_, /*is_unit=*/false, /*allow_compute_gctx=*/true,
+      [&](size_t /*chunk_idx*/, int64_t row_offset, int chunk_rows, cudaStream_t stream) {
+        native_fp8::launch_fp8_gemm_weight_only(
+          x_base + row_offset * x_row_bytes, w_ptr, wscales_ptr, nullptr,
+          out_base + row_offset * out_row_bytes, chunk_rows, n_, k_, stream);
+      });
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+
+  void run_nvfp4_weight_only(const at::Tensor& x, const at::Tensor& w, const at::Tensor& wscales,
+                             const at::Tensor& wglobal_scales, const at::Tensor& out) const {
+    TORCH_CHECK(collective_ == kCollectiveAllReduce && mode_ == kModeNvfp4WeightOnly,
+                "Expected an NVFP4 weight-only AllReduce plan");
+    TORCH_CHECK(x.sizes() == at::IntArrayRef({m_, k_}) &&
+                  w.sizes() == at::IntArrayRef({n_, k_ / 2}) &&
+                  out.sizes() == at::IntArrayRef({m_, n_}),
+                "NVFP4 weight-only overlap expects X[M,K], W[N,K/2], D[M,N]");
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && w.scalar_type() == at::kFloat4_e2m1fn_x2 &&
+                  out.scalar_type() == at::kBFloat16 &&
+                  wscales.scalar_type() == at::kFloat8_e4m3fn &&
+                  wglobal_scales.scalar_type() == at::kFloat,
+                "NVFP4 weight-only overlap expects BF16 X/out, E2M1 W, E4M3 block scales and FP32 "
+                "global scales");
+    const int64_t k_scale_bytes = (k_ / 64) * 512;
+    TORCH_CHECK(wscales.numel() == ((int64_t(n_) + 127) / 128) * k_scale_bytes,
+                "NVFP4 weight-only block scales do not match the weight shape");
+    TORCH_CHECK(wglobal_scales.dim() == 1 && wglobal_scales.numel() == n_,
+                "NVFP4 weight-only overlap expects FP32 global scales [N]");
+    for (const at::Tensor* tensor : {&x, &w, &wscales, &wglobal_scales, &out}) {
+      check_tensor_device_contig_aligned(*tensor, true);
+    }
+    const c10::cuda::CUDAGuard guard(workspace_->device);
+    const int64_t x_row_bytes = int64_t(k_) * kBf16Bytes;
+    const int64_t out_row_bytes = int64_t(n_) * kBf16Bytes;
+    const auto* x_base = static_cast<const char*>(x.data_ptr());
+    auto* out_base = static_cast<char*>(out.data_ptr());
+    const void* w_ptr = w.data_ptr();
+    const void* wscales_ptr = wscales.data_ptr();
+    const float* wglobal_ptr = wglobal_scales.data_ptr<float>();
+    run_overlapped(
+      out_base, out_row_bytes, m_, /*is_unit=*/false, /*allow_compute_gctx=*/true,
+      [&](size_t /*chunk_idx*/, int64_t row_offset, int chunk_rows, cudaStream_t stream) {
+        ::cache_dit::fp4::launch_fp4_gemm_weight_only(
+          x_base + row_offset * x_row_bytes, w_ptr, wscales_ptr, wglobal_ptr, nullptr,
+          out_base + row_offset * out_row_bytes, chunk_rows, n_, k_, stream);
       });
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
@@ -1459,6 +1538,8 @@ void register_gc_tp_ops(pybind11::module_& ops) {
     .def("run_scaled", &Plan::run_scaled)
     .def("run_bf16", &Plan::run_bf16)
     .def("run_nvfp4", &Plan::run_nvfp4)
+    .def("run_fp8_weight_only", &Plan::run_fp8_weight_only)
+    .def("run_nvfp4_weight_only", &Plan::run_nvfp4_weight_only)
     .def("run_svdq_w8a8", &Plan::run_svdq_w8a8)
     .def(
       "run_scaled_rs",

@@ -298,10 +298,14 @@ def apply_tp_plan(
     return 0
 
   recorded = plan.get("classes") or {}
+  from ..distributed.tensor_parallel.sharding import _is_native_quantized_layer
+
   for name, module in transformer.named_modules():
     expected = recorded.get(name)
     # TODO(tp-sp): support baked TP checkpoint replay for planners that replace module classes.
-    if expected is not None and expected != type(module).__name__:
+    class_matches = expected is None or expected == type(module).__name__ or (
+      expected == "Linear" and _is_native_quantized_layer(module))
+    if expected is not None and not class_matches:
       raise ValueError(
         f"TP checkpoint was built with {expected} at {name!r}, but loading rebuilt "
         f"{type(module).__name__}. This planner replaces modules, which a baked TP checkpoint "
@@ -318,7 +322,8 @@ def apply_tp_plan(
   fused_paths = [spec.target_path for spec in tp_plan.weight_plan.fused_projections]
   for path in (*sharded_paths, *fused_paths):
     module = transformer.get_submodule(path) if path else transformer
-    if not isinstance(module, (torch.nn.Linear, torch.nn.Embedding)):
+    if not isinstance(
+        module, (torch.nn.Linear, torch.nn.Embedding)) and not (_is_native_quantized_layer(module)):
       raise ValueError(f"TP plan records a sharded layer at {path!r}, but the shell holds "
                        f"{type(module).__name__}. Re-convert the checkpoint.")
 

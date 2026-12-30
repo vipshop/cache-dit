@@ -28,7 +28,9 @@ __all__ = [
   "gc_tp_fp8_gemm_allreduce",
   "gc_tp_fp8_scaled_gemm_allreduce",
   "gc_tp_fp8_scaled_gemm_reducescatter",
+  "gc_tp_fp8_weight_only_gemm_allreduce",
   "gc_tp_nvfp4_gemm_allreduce",
+  "gc_tp_nvfp4_weight_only_gemm_allreduce",
   "gc_tp_svdq_w8a8_allgather_gemm",
   "gc_tp_svdq_w8a8_gemm_allreduce",
   "gc_tp_svdq_w8a8_gemm_reducescatter",
@@ -99,6 +101,8 @@ _MODE_SPECS: dict[str | None, _ModeSpec] = {
   "bf16": _ModeSpec(3, 8, 1, 2, 8, 6),
   "svdq_w8a8": _ModeSpec(4, 128, 128, 2, 128, 8),
   "nvfp4": _ModeSpec(5, 128, 256, 2, 128, 12),
+  "fp8_weight_only": _ModeSpec(6, 128, 64, 2, 32, 8),
+  "nvfp4_weight_only": _ModeSpec(7, 128, 64, 2, 32, 8),
 }
 
 
@@ -554,6 +558,14 @@ class _DynamicScaledPlan:
                 wscales: torch.Tensor, gx: torch.Tensor, wglobal_scales: torch.Tensor,
                 out: torch.Tensor) -> None:
     self._plan_for(qx.size(0)).run_nvfp4(qx, weight, sx, wscales, gx, wglobal_scales, out)
+
+  def run_fp8_weight_only(self, x: torch.Tensor, weight: torch.Tensor, wscales: torch.Tensor,
+                          out: torch.Tensor) -> None:
+    self._plan_for(x.size(0)).run_fp8_weight_only(x, weight, wscales, out)
+
+  def run_nvfp4_weight_only(self, x: torch.Tensor, weight: torch.Tensor, wscales: torch.Tensor,
+                            wglobal_scales: torch.Tensor, out: torch.Tensor) -> None:
+    self._plan_for(x.size(0)).run_nvfp4_weight_only(x, weight, wscales, wglobal_scales, out)
 
   def run_svdq_w8a8(self, act: torch.Tensor, wgt: torch.Tensor, ascales: torch.Tensor,
                     wscales: torch.Tensor, lora_act: torch.Tensor | None,
@@ -1853,6 +1865,96 @@ def _fake_nvfp4(
   return qx.new_empty((qx.size(0), weight.size(0)), dtype=torch.bfloat16)
 
 
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_fp8_weight_only_gemm_allreduce",
+                         mutates_args=(),
+                         device_types="cuda")
+def gc_tp_fp8_weight_only_gemm_allreduce(
+  x: torch.Tensor,
+  weight: torch.Tensor,
+  wscales: torch.Tensor,
+  plan: int,
+) -> torch.Tensor:
+  """Sum rank-local BF16 x FP8 weight-only GEMMs into replicated BF16 ``[M, Npad]``.
+
+  :param x: Contiguous BF16 activation ``[M, Kpad]`` on CUDA.
+  :param weight: Packed E4M3 weight ``[Npad, Kpad]`` on CUDA.
+  :param wscales: Per-output-channel FP32 weight scales ``[Npad]``.
+  :param plan: Active fp8_weight_only plan id.
+  :returns: Replicated BF16 output ``[M, Npad]``.
+  """
+  plan_obj = _require_plan(plan, "FP8 weight-only")
+  out = x.new_empty((x.size(0), weight.size(0)), dtype=torch.bfloat16)
+  plan_obj.run_fp8_weight_only(x, weight, wscales, out)
+  return out
+
+
+@gc_tp_fp8_weight_only_gemm_allreduce.register_fake
+def _fake_fp8_weight_only(
+  x: torch.Tensor,
+  weight: torch.Tensor,
+  wscales: torch.Tensor,
+  plan: int,
+) -> torch.Tensor:
+  torch._check(x.dim() == 2 and weight.dim() == 2 and wscales.dim() == 1)
+  torch._check(x.device == weight.device and x.device.type == "cuda")
+  torch._check(x.dtype == torch.bfloat16 and weight.dtype == torch.float8_e4m3fn)
+  torch._check(wscales.dtype == torch.float32 and wscales.device == x.device)
+  torch._check(x.is_contiguous() and weight.is_contiguous() and wscales.is_contiguous())
+  torch._check(x.size(0) > 0 and x.size(1) == weight.size(1))
+  torch._check(x.size(1) % 64 == 0 and weight.size(0) % 128 == 0)
+  torch._check(wscales.numel() == weight.size(0))
+  return x.new_empty((x.size(0), weight.size(0)), dtype=torch.bfloat16)
+
+
+@torch.library.custom_op("cache_dit_cuda_ops::gc_tp_nvfp4_weight_only_gemm_allreduce",
+                         mutates_args=(),
+                         device_types="cuda")
+def gc_tp_nvfp4_weight_only_gemm_allreduce(
+  x: torch.Tensor,
+  weight: torch.Tensor,
+  wscales: torch.Tensor,
+  wglobal_scales: torch.Tensor,
+  plan: int,
+) -> torch.Tensor:
+  """Sum rank-local BF16 x NVFP4 weight-only GEMMs into replicated BF16 ``[M, Npad]``.
+
+  :param x: Contiguous BF16 activation ``[M, Kpad]`` on CUDA.
+  :param weight: Packed E2M1 weight ``[Npad, Kpad / 2]`` on CUDA.
+  :param wscales: Canonical UE4M3 weight block scales.
+  :param wglobal_scales: Per-channel FP32 weight global scales ``[Npad]``.
+  :param plan: Active nvfp4_weight_only plan id.
+  :returns: Replicated BF16 output ``[M, Npad]``.
+  """
+  plan_obj = _require_plan(plan, "NVFP4 weight-only")
+  out = x.new_empty((x.size(0), weight.size(0)), dtype=torch.bfloat16)
+  plan_obj.run_nvfp4_weight_only(x, weight, wscales, wglobal_scales, out)
+  return out
+
+
+@gc_tp_nvfp4_weight_only_gemm_allreduce.register_fake
+def _fake_nvfp4_weight_only(
+  x: torch.Tensor,
+  weight: torch.Tensor,
+  wscales: torch.Tensor,
+  wglobal_scales: torch.Tensor,
+  plan: int,
+) -> torch.Tensor:
+  torch._check(x.dim() == 2 and weight.dim() == 2)
+  torch._check(x.device == weight.device and x.device.type == "cuda")
+  torch._check(x.dtype == torch.bfloat16 and weight.dtype == torch.float4_e2m1fn_x2)
+  torch._check(x.is_contiguous() and weight.is_contiguous())
+  k_pad = weight.size(1) * 2
+  n_pad = weight.size(0)
+  torch._check(x.size(0) > 0 and x.size(1) == k_pad and k_pad % 64 == 0 and n_pad % 128 == 0)
+  torch._check(wscales.dtype == torch.float8_e4m3fn and wscales.is_contiguous())
+  torch._check(wscales.device == x.device)
+  torch._check(wscales.numel() == (n_pad // 128) * (k_pad // 64) * 512)
+  torch._check(wglobal_scales.dtype == torch.float32 and wglobal_scales.dim() == 1)
+  torch._check(wglobal_scales.device == x.device and wglobal_scales.is_contiguous())
+  torch._check(wglobal_scales.numel() == n_pad)
+  return x.new_empty((x.size(0), weight.size(0)), dtype=torch.bfloat16)
+
+
 # Guard import on torch>=2.7.1: CustomOpDef.register_effect requires newer PyTorch,
 # and without EffectType.ORDERED torch.compile may reorder or eliminate these collectives.
 _HAS_ORDERED_EFFECTS = hasattr(gc_tp_fp8_gemm_allreduce, "register_effect")
@@ -1861,7 +1963,9 @@ if _HAS_ORDERED_EFFECTS:
       gc_tp_fp8_gemm_allreduce,
       gc_tp_fp8_scaled_gemm_allreduce,
       gc_tp_bf16_gemm_allreduce,
+      gc_tp_fp8_weight_only_gemm_allreduce,
       gc_tp_nvfp4_gemm_allreduce,
+      gc_tp_nvfp4_weight_only_gemm_allreduce,
       gc_tp_svdq_w8a8_gemm_allreduce,
       gc_tp_fp8_scaled_gemm_reducescatter,
       gc_tp_bf16_gemm_reducescatter,

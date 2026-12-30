@@ -58,7 +58,9 @@ TRANSFORMER_QUANT_TYPES = ONLINE_QUANT_TYPES + SVDQ_DQ_QUANT_TYPES + (
   *_FP6_QUANT_TYPE_ALIASES,
 )
 # Text encoders are quantized online after loading (or by bitsandbytes at load time); low-bit and
-# SVDQ runtimes are transformer-only.
+# SVDQ runtimes are transformer-only. Native NVFP4 weight-only is allowed for BF16 text encoders
+# when backend='cache_dit' is explicit (AUTO keeps TorchAO); fp6_weight_only stays transformer-only
+# because it has no native weight-only collective.
 TEXT_ENCODER_QUANT_TYPES = (
   "float8_per_row",
   "float8_per_tensor",
@@ -68,6 +70,7 @@ TEXT_ENCODER_QUANT_TYPES = (
   "int8_per_tensor",
   "int8_weight_only",
   "int4_weight_only",
+  "nvfp4_weight_only",
   "bitsandbytes_4bit",
 )
 _SVDQ_CALIBRATE_PRECISIONS = ("low", "medium", "high")
@@ -77,6 +80,18 @@ _SVDQ_QUANTIZE_DEVICES = ("auto", "cpu", "cuda")
 _SVDQ_SMOOTH_STRATEGIES = ("activation", "identity", "weight", "weight_inv", "few_shot")
 _SVDQ_FEW_SHOT_RELAX_STRATEGIES = ("fixed", "top", "auto", "stable_auto", "power", "log", "rank")
 _SVDQ_FEW_SHOT_RELAX_WARN_THRESHOLD = 3.0
+_FP4_WEIGHT_SCALE_SEARCHES = ("rtn", "4o6")
+_AUTO_PRECISION_KEYS = ("enabled", "high_quant_type", "budget_ratio", "policy", "calibration_fn")
+_AUTO_PRECISION_POLICIES = ("observer", "fixed_role")
+_FP4_KWARGS_DEFAULTS: dict[str, Any] = {
+  # Offline weight block-scale packing for native NVFP4 layers. It only changes the
+  # packed ``wscales`` / ``wglobal_scales`` bytes; inference uses the same NVFP4Linear
+  # path. "rtn" runs the CUDA kernel's round-to-nearest scale, "4o6" selects per-16
+  # block M=6 (block_amax/6) vs M=4 (block_amax/4) by local MSE with a 6*256 global
+  # denominator, which measured -6.0% single-step velocity error on FLUX at ~2.7s
+  # one-time packing cost.
+  "weight_scale_search": "rtn",
+}
 # FlashInfer's fused SVDQuant GEMM infers the LoRA rank from the residual operands and requires a
 # positive multiple of this granularity.
 _FLASHINFER_LORA_RANK_GRANULARITY = 32
@@ -400,6 +415,92 @@ def _resolve_svdq_few_shot_relax_strategy(key: str, value: Any) -> str:
   return normalized
 
 
+def _resolve_fp4_kwargs(fp4_kwargs: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+  if fp4_kwargs is None:
+    return dict(_FP4_KWARGS_DEFAULTS)
+  if not isinstance(fp4_kwargs, dict):
+    raise TypeError(f"fp4_kwargs must be a dict, got {type(fp4_kwargs)}.")
+  unknown_keys = set(fp4_kwargs) - set(_FP4_KWARGS_DEFAULTS)
+  if unknown_keys:
+    raise ValueError("Unsupported native NVFP4 kwargs: "
+                     f"{sorted(unknown_keys)}. Allowed keys: {sorted(_FP4_KWARGS_DEFAULTS)}.")
+  resolved = dict(_FP4_KWARGS_DEFAULTS)
+  if "weight_scale_search" in fp4_kwargs:
+    value = fp4_kwargs["weight_scale_search"]
+    if not isinstance(value, str):
+      raise TypeError(f"fp4_kwargs['weight_scale_search'] must be a str, got {type(value)}.")
+    normalized = value.lower()
+    if normalized not in _FP4_WEIGHT_SCALE_SEARCHES:
+      raise ValueError(f"fp4_kwargs['weight_scale_search'] must be one of "
+                       f"{_FP4_WEIGHT_SCALE_SEARCHES}, got {value!r}.")
+    resolved["weight_scale_search"] = normalized
+  return resolved
+
+
+def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
+                            base_quant_type: str) -> Optional[Dict[str, Any]]:
+  if auto_precision is None:
+    return None
+  if not isinstance(auto_precision, dict):
+    raise TypeError(f"auto_precision must be a dict, got {type(auto_precision)}.")
+  unknown = sorted(set(auto_precision) - set(_AUTO_PRECISION_KEYS))
+  if unknown:
+    raise ValueError(f"Unsupported auto_precision keys: {unknown}. Allowed keys: "
+                     f"{list(_AUTO_PRECISION_KEYS)}.")
+  resolved: Dict[str, Any] = {
+    "enabled": True,
+    "high_quant_type": "float8_per_row",
+    "budget_ratio": 0.2,
+    "policy": "observer",
+    "calibration_fn": None,
+  }
+  if "enabled" in auto_precision:
+    value = auto_precision["enabled"]
+    if not isinstance(value, bool):
+      raise TypeError(f"auto_precision['enabled'] must be a bool, got {type(value)}.")
+    resolved["enabled"] = value
+  if not resolved["enabled"]:
+    return None
+  if "high_quant_type" in auto_precision:
+    value = auto_precision["high_quant_type"]
+    if not isinstance(value, str):
+      raise TypeError(f"auto_precision['high_quant_type'] must be a str, got {type(value)}.")
+    normalized = value.strip().lower()
+    high_types = ("bf16", "float8_per_row", "float8_per_tensor", "float8_per_block",
+                  "float8_weight_only", "nvfp4", "nvfp4_weight_only")
+    if normalized not in high_types:
+      raise ValueError(f"auto_precision['high_quant_type'] must be one of {high_types}, "
+                       f"got {value!r}.")
+    resolved["high_quant_type"] = normalized
+  if "budget_ratio" in auto_precision:
+    value = auto_precision["budget_ratio"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+      raise TypeError(f"auto_precision['budget_ratio'] must be a float, got {type(value)}.")
+    if not 0.0 < float(value) <= 1.0:
+      raise ValueError(f"auto_precision['budget_ratio'] must be in (0, 1], got {value!r}.")
+    resolved["budget_ratio"] = float(value)
+  if "policy" in auto_precision:
+    value = auto_precision["policy"]
+    if not isinstance(value, str):
+      raise TypeError(f"auto_precision['policy'] must be a str, got {type(value)}.")
+    normalized = value.strip().lower()
+    if normalized not in _AUTO_PRECISION_POLICIES:
+      raise ValueError(f"auto_precision['policy'] must be one of {_AUTO_PRECISION_POLICIES}, "
+                       f"got {value!r}.")
+    resolved["policy"] = normalized
+  if "calibration_fn" in auto_precision:
+    value = auto_precision["calibration_fn"]
+    if value is not None and not callable(value):
+      raise TypeError("auto_precision['calibration_fn'] must be callable or None.")
+    resolved["calibration_fn"] = value
+  if resolved["policy"] == "observer" and resolved["calibration_fn"] is None:
+    raise ValueError("auto_precision policy='observer' requires a callable calibration_fn.")
+  if resolved["high_quant_type"] == base_quant_type:
+    raise ValueError("auto_precision['high_quant_type'] must differ from the base quant_type "
+                     f"{base_quant_type!r}.")
+  return resolved
+
+
 def _warn_about_aggressive_svdq_few_shot_relax_factor(svdq_kwargs: Dict[str, Any]) -> None:
   if svdq_kwargs.get("smooth_strategy") != "few_shot":
     return
@@ -485,6 +586,9 @@ _CACHE_DIT_FP8_TYPES = frozenset({
 })
 _CACHE_DIT_FP8_WEIGHT_ONLY_TYPES = frozenset({"float8_weight_only"})
 _CACHE_DIT_FP4_WEIGHT_ONLY_TYPES = frozenset({"nvfp4_weight_only"})
+_CACHE_DIT_NVFP4_TYPES = frozenset({"nvfp4", "nvfp4_weight_only"})
+_CACHE_DIT_NATIVE_TYPES = (_CACHE_DIT_FP8_TYPES | _CACHE_DIT_FP8_WEIGHT_ONLY_TYPES
+                           | _CACHE_DIT_NVFP4_TYPES)
 _CACHE_DIT_ONLINE_TYPES = (_CACHE_DIT_FP8_TYPES | _CACHE_DIT_FP8_WEIGHT_ONLY_TYPES
                            | {"nvfp4", "mxfp4_weight_only", "fp6_weight_only", "fp6_w6a6"}
                            | _CACHE_DIT_FP4_WEIGHT_ONLY_TYPES)
@@ -634,6 +738,27 @@ class QuantizeConfig:
   # (or on device with keep_refs_on_gpu=True). Never enable it while measuring
   # latency or throughput.
   observer: Optional[QuantizationObserverConfig] = None
+  # Native NVFP4 offline packing options. Only valid with backend='cache_dit' and
+  # quant_type in ('nvfp4', 'nvfp4_weight_only'). ``weight_scale_search`` selects
+  # "rtn" (default, CUDA kernel scale) or "4o6" (Four Over Six per-block scale
+  # search). It only changes packed weight bytes; loading and inference reuse the
+  # original NVFP4Linear path without re-running the search.
+  fp4_kwargs: Optional[Dict[str, Any]] = None
+  # Automatic mixed-precision planner (single GPU, native FP8/NVFP4 only). When
+  # enabled, role groups (QKV, MLP, fused MLP pairs) are ordered by the selected
+  # policy under a parameter budget:
+  #   auto_precision={
+  #     "high_quant_type": "float8_per_row",  # or "bf16" to exclude
+  #     "budget_ratio": 0.2,
+  #     "policy": "observer",                  # or "fixed_role"
+  #     "calibration_fn": lambda model: ...,   # required for policy="observer"
+  #   }
+  # The observer policy uses QuantizeObserver's group-level sqrt(sum(sse)/sum(sref))
+  # after low-precision quantization; fixed_role needs no calibration. The plan is
+  # resolved before any layer is replaced, and the resolved plan/exclude_layers
+  # become the effective config metadata. Mutually exclusive with precision_plan
+  # and config.observer; single-GPU only.
+  auto_precision: Optional[Dict[str, Any]] = None
 
   def __post_init__(self):
     # Accept a plain dict from CLI/JSON callers; `None` keeps the feature off.
@@ -650,6 +775,7 @@ class QuantizeConfig:
       if any(v.strip().lower() == "bf16" for v in self.precision_plan.values()):
         raise ValueError("precision_plan values must be quant_type strings, not 'bf16'; "
                          "use exclude_layers to keep layers in BF16.")
+      self.precision_plan = {k: v.strip().lower() for k, v in self.precision_plan.items()}
     if self.observer is not None and self.observer.enabled:
       logger.warning("[observer] per-layer quantization observers are ENABLED: the "
                      "transformer forward gets ~1.5-2x slower. Use it for analysis only, "
@@ -694,6 +820,32 @@ class QuantizeConfig:
         and (self.backend != QuantizeBackend.CACHE_DIT or self.quant_type != "nvfp4")):
       raise ValueError("fp4_fused_mlp=True requires backend='cache_dit' and quant_type='nvfp4'; "
                        f"got backend={self.backend}, quant_type={self.quant_type!r}.")
+    if self.auto_precision is not None:
+      if self.precision_plan is not None:
+        raise ValueError("auto_precision and precision_plan are mutually exclusive.")
+      if not (self.backend == QuantizeBackend.CACHE_DIT
+              and self.quant_type in _CACHE_DIT_NATIVE_TYPES):
+        raise ValueError(
+          "auto_precision requires backend='cache_dit' and a native FP8/NVFP4 quant_type "
+          f"in {sorted(_CACHE_DIT_NATIVE_TYPES)}; got backend={self.backend}, "
+          f"quant_type={self.quant_type!r}.")
+      if self.observer is not None:
+        raise ValueError("auto_precision manages its own calibration observer; leave "
+                         "observer unset.")
+      self.auto_precision = _resolve_auto_precision(self.auto_precision, self.quant_type)
+    uses_nvfp4 = self.quant_type in _CACHE_DIT_NVFP4_TYPES or (
+      isinstance(self.precision_plan, dict) and any(value in _CACHE_DIT_NVFP4_TYPES
+                                                    for value in self.precision_plan.values())
+    ) or (isinstance(self.auto_precision, dict)
+          and self.auto_precision.get("high_quant_type") in _CACHE_DIT_NVFP4_TYPES)
+    if self.fp4_kwargs is not None:
+      if not (self.backend == QuantizeBackend.CACHE_DIT and uses_nvfp4):
+        raise ValueError("fp4_kwargs is only valid for native NVFP4 quantization "
+                         "(backend='cache_dit' with a native NVFP4 quant_type); "
+                         f"got backend={self.backend}, quant_type={self.quant_type!r}.")
+      self.fp4_kwargs = _resolve_fp4_kwargs(self.fp4_kwargs)
+    elif self.backend == QuantizeBackend.CACHE_DIT and self.quant_type in _CACHE_DIT_NVFP4_TYPES:
+      self.fp4_kwargs = _resolve_fp4_kwargs(None)
     # MindIE-SD checks its optional runtime before loading or modifying the model.
     assert self.backend == QuantizeBackend.MINDIESD or QuantizeBackend.is_supported(
       self.backend, self.quant_type, raw_svdq_kwargs
@@ -955,6 +1107,24 @@ class QuantizeConfig:
       return {}
     return dict(self.svdq_kwargs or _SVDQ_KWARGS_DEFAULTS)
 
+  def get_fp4_kwargs(self) -> Dict[str, Any]:
+    """Return validated native NVFP4 kwargs or an empty dict for other configs.
+
+    :returns: The validated native NVFP4 kwargs, or `{}` when unset.
+    """
+
+    if self.backend != QuantizeBackend.CACHE_DIT or self.fp4_kwargs is None:
+      return {}
+    return dict(self.fp4_kwargs)
+
+  def get_auto_precision(self) -> Dict[str, Any]:
+    """Return the validated auto mixed-precision options, or an empty dict when unset.
+
+    :returns: Validated auto precision kwargs (including ``calibration_fn``), or `{}`.
+    """
+
+    return dict(self.auto_precision or {})
+
   def update(self, **kwargs) -> "QuantizeConfig":
     """Update non-`None` fields in place and re-run configuration validation.
 
@@ -1054,29 +1224,42 @@ class QuantizeConfig:
       ]
 
     if isinstance(config.components_to_quantize, dict):
-      return [
-        dataclasses.replace(
-          config,
-          backend=cfg.get("backend", config.backend),
-          components_to_quantize=[component],
-          quant_type=cfg.get("quant_type", config.quant_type),
-          exclude_layers=cfg.get("exclude_layers", config.exclude_layers),
-          regional_quantize=cfg.get("regional_quantize", config.regional_quantize),
-          repeated_blocks=cfg.get("repeated_blocks", config.repeated_blocks),
-          filter_fn=cfg.get("filter_fn", config.filter_fn),
-          per_tensor_fallback=cfg.get("per_tensor_fallback", config.per_tensor_fallback),
-          precision_plan=cfg.get("precision_plan", config.precision_plan),
-          calibrate_fn=cfg.get("calibrate_fn", config.calibrate_fn),
-          serialize_to=cfg.get("serialize_to", config.serialize_to),
-          svdq_kwargs=cfg.get("svdq_kwargs", config.svdq_kwargs),
-          fp8_fused_mlp=cfg.get("fp8_fused_mlp", config.fp8_fused_mlp),
-          fp4_fused_mlp=cfg.get("fp4_fused_mlp", config.fp4_fused_mlp),
-          mxfp4_block_size=cfg.get("mxfp4_block_size", config.mxfp4_block_size),
-          mxfp4_quantize_device=cfg.get("mxfp4_quantize_device", config.mxfp4_quantize_device),
-          verbose=cfg.get("verbose", config.verbose),
-          observer=cfg.get("observer", config.observer),
-        ) for component, cfg in config.components_to_quantize.items()
-      ]
+      expanded = []
+      for component, cfg in config.components_to_quantize.items():
+        component_quant_type = cfg.get("quant_type", config.quant_type)
+        component_backend = cfg.get("backend", config.backend)
+        normalized_backend = (component_backend.value
+                              if hasattr(component_backend, "value") else str(component_backend))
+        component_fp4_kwargs = cfg.get(
+          "fp4_kwargs",
+          config.fp4_kwargs if component_quant_type in ("nvfp4", "nvfp4_weight_only")
+          and str(normalized_backend).upper() == "CACHE_DIT" else None,
+        )
+        expanded.append(
+          dataclasses.replace(
+            config,
+            backend=cfg.get("backend", config.backend),
+            components_to_quantize=[component],
+            quant_type=component_quant_type,
+            exclude_layers=cfg.get("exclude_layers", config.exclude_layers),
+            regional_quantize=cfg.get("regional_quantize", config.regional_quantize),
+            repeated_blocks=cfg.get("repeated_blocks", config.repeated_blocks),
+            filter_fn=cfg.get("filter_fn", config.filter_fn),
+            per_tensor_fallback=cfg.get("per_tensor_fallback", config.per_tensor_fallback),
+            precision_plan=cfg.get("precision_plan", config.precision_plan),
+            calibrate_fn=cfg.get("calibrate_fn", config.calibrate_fn),
+            serialize_to=cfg.get("serialize_to", config.serialize_to),
+            svdq_kwargs=cfg.get("svdq_kwargs", config.svdq_kwargs),
+            fp8_fused_mlp=cfg.get("fp8_fused_mlp", config.fp8_fused_mlp),
+            fp4_fused_mlp=cfg.get("fp4_fused_mlp", config.fp4_fused_mlp),
+            mxfp4_block_size=cfg.get("mxfp4_block_size", config.mxfp4_block_size),
+            mxfp4_quantize_device=cfg.get("mxfp4_quantize_device", config.mxfp4_quantize_device),
+            verbose=cfg.get("verbose", config.verbose),
+            observer=cfg.get("observer", config.observer),
+            fp4_kwargs=component_fp4_kwargs,
+            auto_precision=cfg.get("auto_precision", config.auto_precision),
+          ))
+      return expanded
 
     raise ValueError("components_to_quantize should be either a list or a dict.")
 

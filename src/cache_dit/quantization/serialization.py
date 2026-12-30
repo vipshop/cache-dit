@@ -72,7 +72,7 @@ def _resolve_class(class_ref: str) -> type:
 
 
 def _config_snapshot(config: QuantizeConfig) -> dict[str, Any]:
-  transient_fields = {"calibrate_fn", "serialize_to", "filter_fn", "observer"}
+  transient_fields = {"calibrate_fn", "serialize_to", "filter_fn", "observer", "auto_precision"}
   snapshot = {}
   for field in dataclasses.fields(config):
     if field.name in transient_fields:
@@ -307,7 +307,7 @@ def _build_component_shell(cls: type, config: Any) -> nn.Module:
     return cls(copy.deepcopy(config))
 
 
-def _native_layer_map(module: nn.Module) -> dict[str, dict[str, str]]:
+def _native_layer_entry(submodule: nn.Module) -> dict[str, str] | None:
   from .fp4.linear import NVFP4Linear
   from .fp4.linear import NVFP4WeightOnlyLinear
   from .fp6.linear import FP6Linear
@@ -315,20 +315,44 @@ def _native_layer_map(module: nn.Module) -> dict[str, dict[str, str]]:
   from .fp8.linear import QW8A8Linear
   from .fp8.linear import QW8A16Linear
 
+  if isinstance(submodule, QW8A16Linear):
+    return {"type": "QW8A16Linear"}
+  if isinstance(submodule, QW8A8Linear):
+    return {"type": "QW8A8Linear", "mode": submodule.mode}
+  if isinstance(submodule, NVFP4WeightOnlyLinear):
+    return {"type": "NVFP4WeightOnlyLinear"}
+  if isinstance(submodule, NVFP4Linear):
+    return {"type": "NVFP4Linear"}
+  if isinstance(submodule, FP6Linear):
+    return {"type": "FP6Linear"}
+  if isinstance(submodule, FP6W6A6Linear):
+    return {"type": "FP6W6A6Linear"}
+  return None
+
+
+def _native_layer_map(module: nn.Module) -> dict[str, dict[str, str]]:
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  config = getattr(module, "_quantize_config", None)
+  fp4_kwargs = config.get_fp4_kwargs() if config is not None and hasattr(config,
+                                                                         "get_fp4_kwargs") else {}
+  weight_scale_search = fp4_kwargs.get("weight_scale_search", "rtn")
   layers = {}
+  skipped: set[str] = set()
   for name, submodule in module.named_modules():
-    if isinstance(submodule, QW8A16Linear):
-      layers[name] = {"type": "QW8A16Linear"}
-    elif isinstance(submodule, QW8A8Linear):
-      layers[name] = {"type": "QW8A8Linear", "mode": submodule.mode}
-    elif isinstance(submodule, NVFP4WeightOnlyLinear):
-      layers[name] = {"type": "NVFP4WeightOnlyLinear"}
-    elif isinstance(submodule, NVFP4Linear):
-      layers[name] = {"type": "NVFP4Linear"}
-    elif isinstance(submodule, FP6Linear):
-      layers[name] = {"type": "FP6Linear"}
-    elif isinstance(submodule, FP6W6A6Linear):
-      layers[name] = {"type": "FP6W6A6Linear"}
+    if name in skipped:
+      continue
+    wrapper = submodule if isinstance(submodule, TensorParallelLinear) else None
+    target = wrapper.linear if wrapper is not None else submodule
+    entry = _native_layer_entry(target)
+    if entry is None:
+      continue
+    if entry["type"] in {"NVFP4Linear", "NVFP4WeightOnlyLinear"}:
+      entry["weight_scale_search"] = weight_scale_search
+    if wrapper is not None:
+      entry["tp_mode"] = wrapper.shard_spec.mode
+      skipped.add(f"{name}.linear" if name else "linear")
+    layers[name] = entry
   if not layers:
     raise ValueError("No cache-dit native FP8/FP4/FP6 layers were found for serialization.")
   return layers
@@ -348,17 +372,44 @@ def _native_state_dict(
   module: nn.Module,
   layers: Mapping[str, Mapping[str, str]],
 ) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
-  state = {key: _safe_tensor(value) for key, value in module.state_dict().items()}
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  excluded_prefixes = [f"{name}." if name else "" for name in layers]
+  state = {}
+  for key, value in module.state_dict().items():
+    if any(key.startswith(prefix) for prefix in excluded_prefixes if prefix):
+      continue
+    state[key] = _safe_tensor(value)
+  if "" in layers:
+    state = {}
   storage_dtypes = {}
   for name, layer in layers.items():
     submodule = module if not name else module.get_submodule(name)
+    wrapper = submodule if isinstance(submodule, TensorParallelLinear) else None
+    target = wrapper.linear if wrapper is not None else submodule
     for buffer_name in _native_buffer_names(layer):
       key = f"{name}.{buffer_name}" if name else buffer_name
-      tensor = getattr(submodule, buffer_name)
+      tensor = getattr(target, buffer_name)
       storage_dtypes[key] = str(tensor.dtype)
       if tensor.dtype == torch.float4_e2m1fn_x2:
         tensor = tensor.view(torch.uint8)
       state[key] = _safe_tensor(tensor)
+    if getattr(target, "bias",
+               None) is not None or (wrapper is not None
+                                     and getattr(wrapper, "bias", None) is not None):
+      bias_key = f"{name}.bias" if name else "bias"
+      if wrapper is not None and layer.get("tp_mode") == "rowwise" and getattr(
+          wrapper, "bias", None) is not None:
+        padded = torch.zeros(target.quantized_out_features,
+                             dtype=torch.bfloat16,
+                             device=wrapper.bias.device)
+        padded[:target.out_features].copy_(wrapper.bias[:target.out_features].detach().bfloat16())
+        bias_tensor = padded
+      elif getattr(target, "bias", None) is not None:
+        bias_tensor = target.bias.detach()
+      else:
+        bias_tensor = wrapper.bias.detach()
+      state[bias_key] = _safe_tensor(bias_tensor)
   return state, storage_dtypes
 
 
@@ -378,9 +429,51 @@ def _save_native_component(
   }
 
 
+def _local_native_shell(name: str, layer: Mapping[str, str], shell_linear: nn.Linear,
+                        tp_plan: Mapping[str, Any] | None, tp_rank: int) -> nn.Linear:
+  mode = layer.get("tp_mode")
+  if not mode:
+    return shell_linear
+  if tp_plan is None:
+    raise ValueError(f"Native TP layer {name!r} requires a recorded tp_plan to load local shards.")
+  spec = (tp_plan.get("layers") or {}).get(name)
+  if spec is None:
+    spec = next(
+      (fused
+       for fused in (tp_plan.get("fused_projections") or ()) if fused.get("target_path") == name),
+      None)
+  full_in = int((spec or {}).get("full_in_features") or getattr(shell_linear, "in_features", 0))
+  full_out = int((spec or {}).get("full_out_features") or getattr(shell_linear, "out_features", 0))
+  tp_size = max(int(tp_plan.get("tp_size", 1) or 1), 1)
+  from ..distributed.tensor_parallel.layers import local_chunk_bounds
+
+  normalized = str(mode).lower()
+  if normalized in ("col", "colwise", "shard0"):
+    local_in = full_in
+    local_out = local_chunk_bounds(full_out, tp_size, tp_rank)[1]
+  elif normalized in ("row", "rowwise", "shard1"):
+    local_in = local_chunk_bounds(full_in, tp_size, tp_rank)[1]
+    local_out = full_out
+  elif normalized == "replicate":
+    local_in, local_out = full_in, full_out
+  else:
+    raise ValueError(f"Unsupported native TP shard mode {mode!r} for layer {name!r}.")
+  if local_in <= 0 or local_out <= 0:
+    raise ValueError(f"Invalid local shard geometry for {name!r}: local_in={local_in}, "
+                     f"local_out={local_out}.")
+  return nn.Linear(local_in,
+                   local_out,
+                   bias=getattr(shell_linear, "bias", None) is not None,
+                   device="meta",
+                   dtype=torch.bfloat16)
+
+
 def _replace_native_layers(
   module: nn.Module,
   layers: Mapping[str, Mapping[str, str]],
+  *,
+  tp_plan: Mapping[str, Any] | None = None,
+  tp_rank: int = 0,
 ) -> nn.Module:
   from .fp4.linear import NVFP4Linear
   from .fp4.linear import NVFP4WeightOnlyLinear
@@ -409,14 +502,15 @@ def _replace_native_layers(
     if not name:
       if not isinstance(module, nn.Linear):
         raise TypeError("The root native quantized layer must replace an nn.Linear.")
-      module = _make_layer(layer, module)
+      module = _make_layer(layer, _local_native_shell(name, layer, module, tp_plan, tp_rank))
       continue
     parent_name, _, child_name = name.rpartition(".")
     parent = module.get_submodule(parent_name) if parent_name else module
     child = getattr(parent, child_name)
     if not isinstance(child, nn.Linear):
       raise TypeError(f"Expected nn.Linear at {name!r}, got {type(child).__name__}.")
-    setattr(parent, child_name, _make_layer(layer, child))
+    local_child = _local_native_shell(name, layer, child, tp_plan, tp_rank)
+    setattr(parent, child_name, _make_layer(layer, local_child))
   return module
 
 
@@ -435,13 +529,17 @@ def _load_native_component(
   component_dir: Path,
   manifest: Mapping[str, Any],
   device: torch.device,
+  *,
+  assign_local: bool = False,
+  tp_rank: int = 0,
 ) -> nn.Module:
   from safetensors import safe_open
 
   layers = manifest.get("native_layers")
   if not isinstance(layers, dict) or not layers:
     raise ValueError(f"Native quantization manifest at {component_dir} has no native_layers.")
-  module = _replace_native_layers(module, layers)
+  tp_plan = manifest.get("tp_plan") if assign_local else None
+  module = _replace_native_layers(module, layers, tp_plan=tp_plan, tp_rank=tp_rank)
   weights_path = component_dir / str(manifest["weights"])
   with safe_open(str(weights_path), framework="pt", device="cpu") as handle:
     state = {key: handle.get_tensor(key) for key in handle.keys()}
@@ -493,20 +591,26 @@ def _load_native_component(
   module._quantize_config = _restore_config(snapshot)
   module._quantize_type = manifest["quant_type"]
   module._exclude_layers = list(snapshot.get("exclude_layers") or [])
-  if manifest["serialization"] == "native_fp8":
-    module._fp8_quantized_layers = tuple(layers)
-    if snapshot.get("fp8_fused_mlp"):
-      from .fp8.passes import apply_fused_mlp_passes
+  fp8_layers = tuple(name for name, layer in layers.items()
+                     if layer["type"] in {"QW8A8Linear", "QW8A16Linear"})
+  fp4_layers = tuple(name for name, layer in layers.items()
+                     if layer["type"] in {"NVFP4Linear", "NVFP4WeightOnlyLinear"})
+  fp6_layers = tuple(name for name, layer in layers.items()
+                     if layer["type"] in {"FP6Linear", "FP6W6A6Linear"})
+  if fp8_layers:
+    module._fp8_quantized_layers = fp8_layers
+  if fp4_layers:
+    module._fp4_quantized_layers = fp4_layers
+  if fp6_layers:
+    module._fp6_quantized_layers = fp6_layers
+  if snapshot.get("fp8_fused_mlp"):
+    from .fp8.passes import apply_fused_mlp_passes
 
-      module._fp8_fused_mlp_targets = apply_fused_mlp_passes(module)
-  elif manifest["serialization"] == "native_fp6":
-    module._fp6_quantized_layers = tuple(layers)
-  else:
-    module._fp4_quantized_layers = tuple(layers)
-    if snapshot.get("fp4_fused_mlp"):
-      from .fp4.passes import apply_fused_mlp_passes
+    module._fp8_fused_mlp_targets = apply_fused_mlp_passes(module)
+  if snapshot.get("fp4_fused_mlp"):
+    from .fp4.passes import apply_fused_mlp_passes
 
-      module._fp4_fused_mlp_targets = apply_fused_mlp_passes(module)
+    module._fp4_fused_mlp_targets = apply_fused_mlp_passes(module)
 
   from ..caching.v2.installer import verify_dispatch_wrappers
 
@@ -723,7 +827,9 @@ def _save_svdq_component(
   config: QuantizeConfig,
 ) -> dict[str, Any]:
   from safetensors.torch import save_file
+  from .svdquant.deferred import assert_no_pending_few_shot
 
+  assert_no_pending_few_shot(module)
   if config.serialize_to is None:
     raise ValueError(
       "SVDQ serialization requires serialize_to to point at the component directory.")
@@ -759,6 +865,9 @@ def _load_svdq_component(
   manifest: Mapping[str, Any],
   svdq_overrides: Mapping[str, Any] | None,
   device: torch.device,
+  *,
+  assign_local: bool = False,
+  tp_rank: int = 0,
 ) -> nn.Module:
   from safetensors.torch import load_file
   from .svdquant.ptq import load_svdq
@@ -769,7 +878,12 @@ def _load_svdq_component(
     serialize_to=str(checkpoint),
     svdq_overrides=svdq_overrides,
   )
-  module = load_svdq(module, config, device=device)
+  module = load_svdq(module,
+                     config,
+                     device=device,
+                     assign_local=assign_local,
+                     tp_plan=manifest.get("tp_plan"),
+                     tp_rank=tp_rank)
 
   base_weights = manifest.get("base_weights")
   if base_weights:
@@ -818,6 +932,9 @@ def save_quantized_component(
 
     if has_tp_sharded_weights(module):
       raise ValueError(_TP_SHARD_SAVE_ERROR)
+  from .svdquant.deferred import assert_no_pending_few_shot
+
+  assert_no_pending_few_shot(module)
   component_dir = Path(component_dir)
   component_dir.mkdir(parents=True, exist_ok=True)
   kind = _serialization_kind(config)
@@ -842,8 +959,12 @@ def save_quantized_component(
   excluded = set()
   if kind in {"native_fp8", "native_fp4", "native_fp6"}:
     for name, layer in manifest["native_layers"].items():
-      excluded.update(f"{name}.{buffer}" if name else buffer
-                      for buffer in _native_buffer_names(layer))
+      prefixes = [name]
+      if layer.get("tp_mode"):
+        prefixes.append(f"{name}.linear" if name else "linear")
+      for prefix in prefixes:
+        excluded.update(f"{prefix}.{buffer}" if prefix else buffer
+                        for buffer in _native_buffer_names(layer))
   elif kind == "svdq":
     layers = manifest["quantized_layers"]
     excluded = {
@@ -869,6 +990,7 @@ def load_quantized_component(
   svdq_overrides: Mapping[str, Any] | None = None,
   assign_local: bool = False,
   tp_rank: int = 0,
+  device: torch.device | str | None = None,
 ) -> nn.Module:
   """Load a quantized component into a float module shell.
 
@@ -876,6 +998,8 @@ def load_quantized_component(
   :param component_dir: Directory containing ``component_manifest.json``.
   :param svdq_overrides: Optional runtime-only SVDQ keyword overrides.
   :param assign_local: Assign per-rank TP shards whose shapes differ from the float shell.
+  :param tp_rank: Rank of the per-rank shard to load when ``assign_local`` is set.
+  :param device: Optional target device; defaults to the shell's execution device.
   :returns: The quantized module.
   """
 
@@ -887,10 +1011,10 @@ def load_quantized_component(
     raise ValueError(f"Unsupported component manifest version at {component_dir}: "
                      f"{manifest.get('version')!r}.")
   kind = manifest.get("serialization")
-  device = _component_load_device(module)
-  if assign_local and kind != "torchao":
-    raise ValueError(f"Per-rank TP checkpoints currently support TorchAO serialization only, "
-                     f"but this component was saved as {kind!r}.")
+  device = torch.device(device) if device is not None else _component_load_device(module)
+  if assign_local and kind not in ("torchao", "native_fp8", "native_fp4", "svdq"):
+    raise ValueError(f"Per-rank TP checkpoints currently support TorchAO, native FP8/NVFP4, "
+                     f"and SVDQ-FP8 serialization, but this component was saved as {kind!r}.")
   if kind == "torchao":
     module = _load_torchao_component(module,
                                      component_dir,
@@ -899,9 +1023,20 @@ def load_quantized_component(
                                      assign_local=assign_local,
                                      tp_rank=tp_rank)
   elif kind in {"native_fp8", "native_fp4", "native_fp6"}:
-    module = _load_native_component(module, component_dir, manifest, device)
+    module = _load_native_component(module,
+                                    component_dir,
+                                    manifest,
+                                    device,
+                                    assign_local=assign_local,
+                                    tp_rank=tp_rank)
   elif kind == "svdq":
-    module = _load_svdq_component(module, component_dir, manifest, svdq_overrides, device)
+    module = _load_svdq_component(module,
+                                  component_dir,
+                                  manifest,
+                                  svdq_overrides,
+                                  device,
+                                  assign_local=assign_local,
+                                  tp_rank=tp_rank)
   else:
     raise ValueError(f"Unsupported quantized component serialization {kind!r}.")
   _load_nonpersistent_buffers(module, component_dir, manifest)
@@ -1084,7 +1219,10 @@ def save_quantized_pipeline(
 
   # Preflight every component before writing any config.json or component checkpoint so a
   # rejected sharded component cannot leave a half-written pipeline directory behind.
+  from .svdquant.deferred import assert_no_pending_few_shot
+
   for name in component_configs:
+    assert_no_pending_few_shot(components[name])
     if not (name in sharded and tp_size > 1) and has_tp_sharded_weights(components[name]):
       raise ValueError(_TP_SHARD_SAVE_ERROR)
 

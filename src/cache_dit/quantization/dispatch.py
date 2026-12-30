@@ -44,6 +44,7 @@ def quantize(
   # Every TP rank has to call quantize() in the same order once a session is attached, because
   # detaching and rebinding are group collectives.
   original_module = module
+  was_training = bool(module.training) if isinstance(module, torch.nn.Module) else True
   from ..distributed.context_parallel.hooks import unwrap_module
 
   rebind_tp_overlap = bool(getattr(unwrap_module(module), "_cache_dit_tp_overlap_sessions", None))
@@ -64,7 +65,11 @@ def quantize(
 
     module = quantize_mindiesd(module, quantize_config)
   elif quantize_config.backend == QuantizeBackend.CACHE_DIT:
-    if quantize_config.is_svdq():
+    from .precision_plan import needs_unified_router, quantize_mixed_native
+
+    if needs_unified_router(quantize_config):
+      module = quantize_mixed_native(module, quantize_config)
+    elif quantize_config.is_svdq():
       from .svdquant.wNaN import quantize_svdq_wNaN
 
       module = quantize_svdq_wNaN(module, quantize_config)
@@ -86,6 +91,9 @@ def quantize(
       module = quantize_fp8(module, quantize_config)
   else:
     raise ValueError(f"backend: {quantize_config.backend} is not supported now!")
+
+  if isinstance(module, torch.nn.Module) and not was_training:
+    module.eval()
 
   if rebind_tp_overlap:
     roots = [module if root is original_module else root for root in rebind_roots]
@@ -119,12 +127,21 @@ def quantize(
 def load(
   module: torch.nn.Module,
   quantize_config_or_path: QuantizeConfig | str,
+  *,
+  device: torch.device | str | None = None,
+  svdq_overrides: dict | None = None,
+  assign_local: bool = False,
+  tp_rank: int = 0,
 ) -> torch.nn.Module:
   """Load a serialized quantized module according to the inferred backend.
 
   :param module: The float module shell that should receive the quantized weights.
   :param quantize_config_or_path: Either a `QuantizeConfig` or a serialized checkpoint
-  path. String paths currently imply cache-dit's native quantized format.
+    path. String paths currently imply cache-dit's native quantized format.
+  :param device: Optional target device for loaded tensors.
+  :param svdq_overrides: Optional runtime-only SVDQ keyword overrides.
+  :param assign_local: Assign per-rank TP shard shapes from the component manifest.
+  :param tp_rank: Per-rank shard index used with ``assign_local``.
 
   :returns: The module with quantized weights or quantized submodules loaded.
   """
@@ -134,7 +151,12 @@ def load(
     if component_dir.is_dir() and (component_dir / "component_manifest.json").is_file():
       from .serialization import load_quantized_component
 
-      return load_quantized_component(module, component_dir)
+      return load_quantized_component(module,
+                                      component_dir,
+                                      svdq_overrides=svdq_overrides,
+                                      assign_local=assign_local,
+                                      tp_rank=tp_rank,
+                                      device=device)
 
   if isinstance(quantize_config_or_path, QuantizeConfig):
     backend = quantize_config_or_path.backend
@@ -151,9 +173,24 @@ def load(
       raise ValueError("Pass a component checkpoint directory containing component_manifest.json "
                        "to load native FP8/NVFP4 weights; QuantizeConfig loading only supports "
                        "SVDQuant.")
+    if svdq_overrides:
+      if not isinstance(quantize_config_or_path, QuantizeConfig):
+        raise ValueError("svdq_overrides requires a QuantizeConfig or a component checkpoint "
+                         "directory; direct SVDQ checkpoint paths have no config to override.")
+      import dataclasses
+
+      quantize_config_or_path = dataclasses.replace(quantize_config_or_path,
+                                                    svdq_kwargs={
+                                                      **quantize_config_or_path.get_svdq_kwargs(),
+                                                      **dict(svdq_overrides),
+                                                    })
     from .svdquant.ptq import load_svdq
 
-    return load_svdq(module, quantize_config_or_path)
+    return load_svdq(module,
+                     quantize_config_or_path,
+                     device=device,
+                     assign_local=assign_local,
+                     tp_rank=tp_rank)
 
   raise ValueError(f"backend: {backend} does not support module loading now.")
 
@@ -230,6 +267,8 @@ def remove_quantization_stats(module: torch.nn.Module) -> torch.nn.Module:
       del module._fp6_quantized_layers
     if hasattr(module, "_fp6_skipped_layers"):
       del module._fp6_skipped_layers
+    if hasattr(module, "_auto_precision_result"):
+      del module._auto_precision_result
 
   _remove_quantization_stats(module)
 
