@@ -298,6 +298,56 @@ Requirements and limits:
   collective that decodes the packed E2M1 weights and UE4M3 block scales inside
   the mainloop; no dense BF16 weight is materialized. It requires
   `backend="cache_dit"` explicitly; `AUTO` keeps TorchAO for `nvfp4_weight_only`.
+- Online native NVFP4 (`nvfp4` and `nvfp4_weight_only` with `backend="cache_dit"`)
+  supports both the default PyTorch DTensor TP (`tp=N` with `tp_overlap=False`)
+  and the native zero-DTensor TP (`tp_overlap=True` or `tp_sequence_parallel=True`).
+  Under default DTensor TP, the TP plan shards weights and biases into `DTensor`
+  shards first; `quantize_fp4` then quantizes each rank's local `Shard(0)`,
+  `Shard(1)`, or `Replicate` shard into `NVFP4ShardLinear` or
+  `NVFP4WeightOnlyShardLinear` (plain `NVFP4Linear` when the mesh size is 1) via
+  `quantize_fp4_linear` in `quantization/native_shard.py`. Those wrappers run
+  local NVFP4 GEMMs with explicit collectives and no DTensor hooks: rowwise
+  slices full-width inputs into local `ceil(full_in / tp)` chunks (passing through
+  already-local inputs of width `full_in / tp`), runs the local GEMM without bias,
+  `all_reduce` sums across the TP group, and then adds `bias` (and optional fused
+  activation for W4A4, applied after bias; weight-only layers reject fused
+  `activation` with `ValueError`). Rowwise layers always produce replicated
+  outputs (`output_replicate` is ignored on the rowwise branch). Non-rowwise
+  layers unwrap the input (all-gathering it only if its last dim differs from
+  `full_in_features`) and all-gather the output only when the layer is column-wise
+  (`Shard(0)`) and the planner's `output_replicate` flag is set. The
+  `input_replicate` flag is recorded for completeness but input slicing follows
+  this width heuristic.
+- Online versus checkpoint TP: online quantization is what
+  `cache_dit.generate --parallel-config tp=N --quantize-config 'nvfp4,backend=cache_dit'`
+  (with default `tp_overlap=false`) uses — it shards the BF16 `DTensor` weights
+  first and then quantizes each local shard on every rank. This differs from
+  reloading a serialized native NVFP4 checkpoint under TP, which dequantizes
+  packed weights to BF16, shards them, and re-quantizes the local shards.
+- TP placement and divisibility limits: only 1-D `Shard(0)`, `Shard(1)`, and
+  `Replicate()` weight placements are supported; `Shard(2)`, `_StridedShard`,
+  and multi-axis mesh placements are skipped. Column-wise (`Shard(0)`) layers
+  whose full `out_features` is not divisible by `tp` are also skipped (so output
+  all-gather never sees uneven local chunk sizes).
+- TP numerics: rowwise layers quantize weights and activations on local K-slices,
+  so their outputs are approximate relative to single-GPU NVFP4 rather than
+  bit-exact; column-wise shards quantize complete K rows and keep the same per-row
+  weight scales as single-GPU quantization.
+- TP fused-MLP and observer limits: `fp4_fused_mlp=True` raises `ValueError` when
+  any target is a TP-sharded layer (`TensorParallelLinear` or a `DTensor` weight on
+  a mesh of size > 1). `QuantizeObserver` raises `NotImplementedError` whenever
+  the module contains any `DTensor` weight on a mesh of size > 1 (even on layers
+  excluded from quantization, because observer reference capture walks all
+  linears). Both fail before `observer.capture_references` and before any layer
+  is replaced.
+- TP serialization and re-sharding limits: applying runtime TP densification or
+  TP re-sharding to modules that already contain TP local-shard native layers
+  (`dequantize_native_weights` in `quantization/native_shard.py`) raises
+  `ValueError` instead of re-sharding local slices. `save_quantized_component`
+  currently has no shard guard and would silently write local-shard slices, so do
+  not pass TP-sharded online native NVFP4 modules to it. To build an offline TP
+  checkpoint, convert on one GPU first and reload with TP (the
+  densify → shard → re-quantize path above).
 
 ### Native FP8 / NVFP4 Weight-only
 

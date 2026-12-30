@@ -609,3 +609,831 @@ def test_nvfp4_tp_shard_requantize_and_fused_pass_skip(monkeypatch: pytest.Monke
                      regional_quantize=False,
                      fp4_fused_mlp=True),
     )
+
+
+class _FakeTpMesh:
+  """Minimal 1-D mesh stand-in for CPU DTensor unit tests."""
+
+  def __init__(self, world_size: int = 2, rank: int = 0) -> None:
+    self._world_size = world_size
+    self._rank = rank
+
+  def size(self) -> int:
+    return self._world_size
+
+  def get_local_rank(self) -> int:
+    return self._rank
+
+  def get_group(self) -> object:
+    return self
+
+
+class _FakeDTensorWeight:
+  """Minimal DTensor stand-in carrying local tensor, dtype, mesh, and placements."""
+
+  def __init__(self, tensor: torch.Tensor, mesh: _FakeTpMesh, placements: tuple) -> None:
+    self._t = tensor
+    self.device_mesh = mesh
+    self.placements = tuple(placements)
+    self.dtype = tensor.dtype
+
+  def dim(self) -> int:
+    return self._t.dim()
+
+  def to_local(self) -> torch.Tensor:
+    return self._t
+
+
+# Keep type(weight).__name__ == "DTensor" matching this fake so anti-regression runs on the old
+# rejection branch fail for the right reason. Set once at import (not via monkeypatch, whose
+# teardown runs delattr for dunder names); nothing outside this test module uses the class.
+_FakeDTensorWeight.__name__ = "DTensor"
+
+
+def _fake_dtensor_linear(
+  in_features: int,
+  out_features: int,
+  local_weight: torch.Tensor,
+  placements: tuple,
+  mesh: _FakeTpMesh,
+  local_bias: torch.Tensor | None = None,
+) -> nn.Linear:
+  from torch.distributed.tensor import Replicate, Shard
+
+  linear = nn.Linear(in_features, out_features, bias=local_bias is not None, dtype=torch.bfloat16)
+  linear._parameters["weight"] = _FakeDTensorWeight(local_weight, mesh, placements)
+  if local_bias is not None:
+    # Colwise bias is Shard(0); rowwise and Replicate weights keep replicated bias.
+    is_col = len(placements) == 1 and placements[0].is_shard(0)
+    bias_pl = (Shard(0), ) if is_col else (Replicate(), )
+    linear._parameters["bias"] = _FakeDTensorWeight(local_bias, mesh, bias_pl)
+  return linear
+
+
+def _fake_nvfp4_from_linear(
+  cls: type[NVFP4Linear],
+  linear: nn.Linear,
+  *,
+  quantize_device: torch.device | str | None = None,
+) -> NVFP4Linear:
+  mod = cls(linear.in_features, linear.out_features, bias=linear.bias is not None)
+  if linear.bias is not None:
+    local_b = linear.bias.to_local() if hasattr(linear.bias, "to_local") else linear.bias
+    mod.bias.data.fill_(-999)
+    mod.bias.data[:local_b.shape[0]].copy_(local_b.detach())
+  return mod
+
+
+def _patch_fake_dtensor(monkeypatch: pytest.MonkeyPatch) -> None:
+  import torch.distributed.tensor as dtensor_mod
+
+  monkeypatch.setattr(dtensor_mod, "DTensor", _FakeDTensorWeight)
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_kw: (12, 0))
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr(NVFP4Linear, "from_linear", classmethod(_fake_nvfp4_from_linear))
+
+
+class _FakeDtensorBlock(nn.Module):
+
+  def __init__(self, mesh: _FakeTpMesh) -> None:
+    from types import SimpleNamespace
+
+    super().__init__()
+    from torch.distributed.tensor import Replicate, Shard
+
+    self.attn = nn.Module()
+    self.attn.to_q = _fake_dtensor_linear(16, 16, torch.ones(8, 16, dtype=torch.bfloat16),
+                                          (Shard(0), ), mesh, torch.arange(8, dtype=torch.bfloat16))
+    self.attn.to_out = nn.Sequential(
+      _fake_dtensor_linear(16, 16, torch.ones(16, 8, dtype=torch.bfloat16), (Shard(1), ), mesh,
+                           torch.arange(16, dtype=torch.bfloat16)))
+    self.norm1 = nn.Module()
+    self.norm1.linear = _fake_dtensor_linear(16, 16, torch.ones(16, 16, dtype=torch.bfloat16),
+                                             (Replicate(), ), mesh,
+                                             torch.ones(16, dtype=torch.bfloat16))
+    self.keep_row = _fake_dtensor_linear(16, 16, torch.ones(16, 8, dtype=torch.bfloat16),
+                                         (Shard(1), ), mesh)
+    self.bad_dim = _fake_dtensor_linear(16, 16, torch.ones(8, 16, dtype=torch.bfloat16),
+                                        (Shard(2), ), mesh)
+    self.bad_mesh = _fake_dtensor_linear(16, 16, torch.ones(8, 16, dtype=torch.bfloat16),
+                                         (Replicate(), Shard(0)), mesh)
+    self.uneven_col = _fake_dtensor_linear(16, 15, torch.ones(8, 15, dtype=torch.bfloat16),
+                                           (Shard(0), ), mesh)
+    strided_pl = SimpleNamespace(is_shard=lambda d=None: d is None or d == 0,
+                                 is_replicate=lambda: False,
+                                 split_factor=2)
+    self.strided = _fake_dtensor_linear(16, 16, torch.ones(8, 16, dtype=torch.bfloat16),
+                                        (strided_pl, ), mesh)
+
+
+class _FakeDtensorModel(nn.Module):
+  """Nested model for exercising regional quantization on fake DTensor weights."""
+
+  def __init__(self, mesh: _FakeTpMesh) -> None:
+    super().__init__()
+    self._repeated_blocks = ["_FakeDtensorBlock"]
+    self.blocks = nn.ModuleList([_FakeDtensorBlock(mesh), _FakeDtensorBlock(mesh)])
+    self._tp_layer_style_flags = {
+      "attn.to_q": (True, False),
+      "attn.to_out.0": (False, True),
+      "norm1.linear": (True, True),
+    }
+
+
+def test_native_fp4_online_dtensor_tp_localizes_and_filters(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from torch.distributed.tensor import Shard
+
+  from cache_dit.quantization.fp4.linear import NVFP4WeightOnlyLinear
+  from cache_dit.quantization.fp4.quantize import quantize_fp4
+  from cache_dit.quantization.native_shard import (
+    NVFP4ShardLinear,
+    NVFP4WeightOnlyShardLinear,
+    quantize_fp4_linear,
+  )
+  from cache_dit.quantization.shard import TpShardLinearMixin
+
+  _patch_fake_dtensor(monkeypatch)
+  mesh = _FakeTpMesh(world_size=2, rank=0)
+  model = _FakeDtensorModel(mesh)
+  orig_keep = [b.keep_row for b in model.blocks]
+  orig_bad = [(b.bad_dim, b.bad_mesh, b.uneven_col, b.strided) for b in model.blocks]
+
+  out = quantize_fp4(
+    model,
+    QuantizeConfig(quant_type="nvfp4", backend="cache_dit", exclude_layers=["keep_row"]),
+  )
+  assert out is model
+  for idx, block in enumerate(model.blocks):
+    to_q = block.attn.to_q
+    assert type(to_q) is NVFP4ShardLinear
+    spec_q = to_q._cache_dit_tp_spec
+    assert spec_q.is_colwise and spec_q.tp_size == 2
+    assert spec_q.input_replicate is True and spec_q.output_replicate is False
+    assert (to_q.in_features, to_q.out_features) == (16, 8)
+    assert (spec_q.full_in_features, spec_q.full_out_features) == (16, 16)
+
+    row = block.attn.to_out[0]
+    assert type(row) is NVFP4ShardLinear
+    spec_r = row._cache_dit_tp_spec
+    assert spec_r.is_rowwise
+    assert spec_r.input_replicate is False and spec_r.output_replicate is True
+    assert (row.in_features, row.out_features) == (8, 16)
+    assert spec_r.full_in_features == 16
+
+    rep = block.norm1.linear
+    assert type(rep) is NVFP4ShardLinear
+    assert rep._cache_dit_tp_spec.mode == "replicate"
+    assert rep._cache_dit_tp_spec.input_replicate is True
+    assert rep._cache_dit_tp_spec.output_replicate is True
+
+    assert block.keep_row is orig_keep[idx]
+    assert f"blocks.{idx}.keep_row" not in model._fp4_quantized_layers
+    assert f"blocks.{idx}.keep_row" not in model._fp4_skipped_layers
+    assert block.bad_dim is orig_bad[idx][0]
+    assert block.bad_mesh is orig_bad[idx][1]
+    assert block.uneven_col is orig_bad[idx][2]
+    assert block.strided is orig_bad[idx][3]
+    assert model._fp4_skipped_layers[f"blocks.{idx}.bad_dim"].startswith(
+      "Unsupported DTensor placement ")
+    assert model._fp4_skipped_layers[f"blocks.{idx}.bad_mesh"].startswith(
+      "Unsupported DTensor placements ")
+    assert model._fp4_skipped_layers[f"blocks.{idx}.strided"].startswith(
+      "Unsupported DTensor placement ")
+    assert model._fp4_skipped_layers[f"blocks.{idx}.uneven_col"].startswith(
+      "Column-wise out_features 15 is not divisible")
+
+  assert len(out._fp4_quantized_layers) == 6
+  assert len(out._fp4_skipped_layers) == 8
+
+  row_lin = _fake_dtensor_linear(16, 16, torch.ones(16, 8, dtype=torch.bfloat16), (Shard(1), ),
+                                 mesh)
+  wo = quantize_fp4_linear(row_lin, "nvfp4_weight_only", {}, "row")
+  assert type(wo) is NVFP4WeightOnlyShardLinear and wo._cache_dit_tp_spec.is_rowwise
+  assert isinstance(wo, NVFP4WeightOnlyLinear)
+
+  mesh1 = _FakeTpMesh(world_size=1, rank=0)
+  tp1_lin = _fake_dtensor_linear(16, 16, torch.ones(8, 16, dtype=torch.bfloat16), (Shard(0), ),
+                                 mesh1)
+  tp1_q = quantize_fp4_linear(tp1_lin, "nvfp4", {}, "tp1")
+  assert type(tp1_q) is NVFP4Linear and not isinstance(tp1_q, TpShardLinearMixin)
+
+  plain_q = quantize_fp4_linear(nn.Linear(8, 8, dtype=torch.bfloat16), "nvfp4_weight_only", {}, "p")
+  assert type(plain_q) is NVFP4WeightOnlyLinear
+
+  with pytest.raises(ValueError, match="nvfp4_weight_only"):
+    quantize_fp4_linear(nn.Linear(8, 8), "float8", {}, "bad")
+
+
+def test_native_fp4_online_dtensor_tp_mixed_plain_and_all_skipped(
+  monkeypatch: pytest.MonkeyPatch, ) -> None:
+  from torch.distributed.tensor import Shard
+
+  from cache_dit.quantization.fp4.quantize import quantize_fp4
+  from cache_dit.quantization.native_shard import NVFP4ShardLinear
+
+  _patch_fake_dtensor(monkeypatch)
+  mesh = _FakeTpMesh(world_size=2, rank=0)
+  holder = nn.Module()
+  holder.plain = nn.Linear(16, 16, dtype=torch.bfloat16)
+  holder.dt = _fake_dtensor_linear(16, 16, torch.ones(8, 16, dtype=torch.bfloat16), (Shard(0), ),
+                                   mesh)
+  quantize_fp4(
+    holder,
+    QuantizeConfig(quant_type="nvfp4", backend="cache_dit", regional_quantize=False),
+  )
+  assert type(holder.plain) is NVFP4Linear
+  assert type(holder.dt) is NVFP4ShardLinear
+  assert holder._fp4_skipped_layers == {}
+  assert holder._fp4_quantized_layers == ("plain", "dt")
+
+  only_bad = nn.Module()
+  only_bad.bad = _fake_dtensor_linear(16, 16, torch.ones(8, 16, dtype=torch.bfloat16), (Shard(2), ),
+                                      mesh)
+  orig_bad = only_bad.bad
+  with pytest.raises(ValueError, match="did not quantize any linear"):
+    quantize_fp4(
+      only_bad,
+      QuantizeConfig(quant_type="nvfp4", backend="cache_dit", regional_quantize=False),
+    )
+  assert only_bad.bad is orig_bad
+  assert not hasattr(only_bad, "_is_quantized")
+
+
+def test_native_fp4_online_dtensor_tp_gates_fail_before_mutation(monkeypatch: pytest.MonkeyPatch,
+                                                                 tmp_path) -> None:
+  from types import SimpleNamespace
+
+  import torch.distributed as dist
+  from torch.distributed.tensor import Shard
+
+  from cache_dit.distributed.tensor_parallel import (
+    ActivationLayout,
+    ColumnParallelLinear,
+    LinearShardSpec,
+    TPGroupRuntime,
+  )
+  from cache_dit.quantization.fp4.quantize import quantize_fp4
+
+  _patch_fake_dtensor(monkeypatch)
+  calls: list[type] = []
+
+  def _recording_from_linear(cls: type[NVFP4Linear],
+                             linear: nn.Linear,
+                             *,
+                             quantize_device=None) -> NVFP4Linear:
+    calls.append(cls)
+    return _fake_nvfp4_from_linear(cls, linear, quantize_device=quantize_device)
+
+  monkeypatch.setattr(NVFP4Linear, "from_linear", classmethod(_recording_from_linear))
+  mesh = _FakeTpMesh(world_size=2, rank=0)
+
+  fused_model = nn.Module()
+  fused_model.lin = _fake_dtensor_linear(16, 16, torch.ones(8, 16, dtype=torch.bfloat16),
+                                         (Shard(0), ), mesh)
+  orig_fused = fused_model.lin
+  with pytest.raises(ValueError,
+                     match="fp4_fused_mlp=True is not supported with TP-sharded native NVFP4"):
+    quantize_fp4(
+      fused_model,
+      QuantizeConfig(quant_type="nvfp4",
+                     backend="cache_dit",
+                     regional_quantize=False,
+                     exclude_layers=[],
+                     fp4_fused_mlp=True),
+    )
+  assert fused_model.lin is orig_fused and calls == []
+
+  obs_model = nn.Module()
+  obs_model.lin = _fake_dtensor_linear(16, 16, torch.ones(8, 16, dtype=torch.bfloat16),
+                                       (Shard(0), ), mesh)
+  orig_obs = obs_model.lin
+  with pytest.raises(NotImplementedError,
+                     match="QuantizeObserver is not supported with TP-sharded native NVFP4"):
+    quantize_fp4(
+      obs_model,
+      QuantizeConfig(
+        quant_type="nvfp4",
+        backend="cache_dit",
+        regional_quantize=False,
+        exclude_layers=[],
+        observer={
+          "enabled": True,
+          "json_path": str(tmp_path / "obs.json")
+        },
+      ),
+    )
+  assert obs_model.lin is orig_obs and calls == []
+
+  # An excluded sharded DTensor layer must also block observer capture (which walks all linears).
+  obs_excl_model = nn.Module()
+  obs_excl_model.plain = nn.Linear(16, 16, dtype=torch.bfloat16)
+  obs_excl_model.excluded_dt = _fake_dtensor_linear(16, 16, torch.ones(8, 16, dtype=torch.bfloat16),
+                                                    (Shard(0), ), mesh)
+  orig_plain = obs_excl_model.plain
+  with pytest.raises(NotImplementedError,
+                     match="QuantizeObserver is not supported with TP-sharded native NVFP4"):
+    quantize_fp4(
+      obs_excl_model,
+      QuantizeConfig(
+        quant_type="nvfp4",
+        backend="cache_dit",
+        regional_quantize=False,
+        exclude_layers=["excluded_dt"],
+        observer={
+          "enabled": True,
+          "json_path": str(tmp_path / "obs_excl.json")
+        },
+      ),
+    )
+  assert obs_excl_model.plain is orig_plain and calls == []
+
+  group = SimpleNamespace(group_name="tp")
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 1)
+  rt = TPGroupRuntime(group)
+  tp_holder = nn.Module()
+  tp_holder.col = ColumnParallelLinear(
+    nn.Linear(8, 4, bias=False, dtype=torch.bfloat16),
+    rt,
+    LinearShardSpec(mode="colwise"),
+    ActivationLayout("replicate", "replicate"),
+  )
+  quantize_fp4(
+    tp_holder,
+    QuantizeConfig(quant_type="nvfp4",
+                   backend="cache_dit",
+                   regional_quantize=False,
+                   exclude_layers=[]),
+  )
+  assert isinstance(tp_holder.col, ColumnParallelLinear)
+  assert type(tp_holder.col.linear) is NVFP4Linear
+  assert tp_holder._fp4_quantized_layers == ("col", )
+
+  tp_fused = nn.Module()
+  tp_fused.col = ColumnParallelLinear(
+    nn.Linear(8, 4, bias=False, dtype=torch.bfloat16),
+    rt,
+    LinearShardSpec(mode="colwise"),
+    ActivationLayout("replicate", "replicate"),
+  )
+  with pytest.raises(ValueError, match="fp4_fused_mlp=True is not supported"):
+    quantize_fp4(
+      tp_fused,
+      QuantizeConfig(quant_type="nvfp4",
+                     backend="cache_dit",
+                     regional_quantize=False,
+                     exclude_layers=[],
+                     fp4_fused_mlp=True),
+    )
+  assert not isinstance(tp_fused.col.linear, NVFP4Linear)
+
+
+def test_native_fp4_online_dtensor_tp_densify_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.fp4.quantize import quantize_fp4
+  from cache_dit.quantization.native_shard import (
+    NVFP4ShardLinear,
+    dequantize_native_weights,
+  )
+
+  _patch_fake_dtensor(monkeypatch)
+  mesh = _FakeTpMesh(world_size=2, rank=0)
+  model = _FakeDtensorModel(mesh)
+  quantize_fp4(
+    model,
+    QuantizeConfig(quant_type="nvfp4", backend="cache_dit", exclude_layers=["keep_row"]),
+  )
+  assert isinstance(model.blocks[0].attn.to_q, NVFP4ShardLinear)
+  with pytest.raises(ValueError, match="Cannot densify TP local-shard native layers"):
+    dequantize_native_weights(model)
+  assert isinstance(model.blocks[0].attn.to_q, NVFP4ShardLinear)
+
+  # Plain (non-shard) NVFP4Linear from single-GPU online quantization still densifies for runtime TP.
+  plain_holder = nn.Module()
+  plain_holder.proj = nn.Linear(16, 16, dtype=torch.bfloat16)
+  quantize_fp4(
+    plain_holder,
+    QuantizeConfig(quant_type="nvfp4",
+                   backend="cache_dit",
+                   regional_quantize=False,
+                   exclude_layers=[]),
+  )
+  assert type(plain_holder.proj) is NVFP4Linear
+  assert dequantize_native_weights(plain_holder) == 1
+  assert type(plain_holder.proj) is nn.Linear
+  assert plain_holder.proj.in_features == 16 and plain_holder.proj.out_features == 16
+  assert plain_holder.proj.bias is not None
+
+
+def _has_two_sm120_gpus() -> bool:
+  if not cuda_ext_is_available() or torch.cuda.device_count() < 2:
+    return False
+  return all(torch.cuda.get_device_capability(i) == (12, 0) for i in range(2))
+
+
+requires_two_sm120_gpus = pytest.mark.skipif(
+  not _has_two_sm120_gpus(),
+  reason="native NVFP4 DTensor TP tests require 2 sm120 GPUs and the compiled extension",
+)
+
+
+class _DtensorToyBlock(nn.Module):
+
+  def __init__(self, dim: int = 512, ff: int = 1408) -> None:
+    super().__init__()
+    self.norm1 = nn.LayerNorm(dim)
+    self.to_q = nn.Linear(dim, dim, bias=True)
+    self.to_k = nn.Linear(dim, dim, bias=True)
+    self.to_out = nn.Linear(dim, dim, bias=True)
+    self.norm2 = nn.LayerNorm(dim)
+    self.proj_in = nn.Linear(dim, ff, bias=True)
+    self.proj_out = nn.Linear(ff, dim, bias=True)
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    h = self.norm1(x)
+    q = self.to_q(h)
+    k = self.to_k(h)
+    x = x + self.to_out(torch.nn.functional.silu(k) + q)
+    x = x + self.proj_out(torch.nn.functional.gelu(self.proj_in(self.norm2(x))))
+    return x
+
+
+class _DtensorToyModel(nn.Module):
+
+  def __init__(self) -> None:
+    super().__init__()
+    self._repeated_blocks = ["_DtensorToyBlock"]
+    self.blocks = nn.ModuleList([_DtensorToyBlock(), _DtensorToyBlock()])
+    self.out = nn.Linear(512, 512)
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    for block in self.blocks:
+      x = block(x)
+    return self.out(x)
+
+
+def _rel_l2(a: torch.Tensor, b: torch.Tensor) -> float:
+  return float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-6))
+
+
+def _assert_cross_rank_equal(tensor: torch.Tensor, world_size: int) -> None:
+  import torch.distributed as dist
+
+  gathered = [torch.empty_like(tensor) for _ in range(world_size)]
+  dist.all_gather(gathered, tensor.contiguous())
+  for peer in gathered[1:]:
+    assert torch.equal(gathered[0], peer)
+
+
+@torch.no_grad()
+def _nvfp4_dtensor_tp_worker(rank: int, world_size: int, rdzv_dir: str) -> None:
+  import faulthandler
+  import os
+  import sys
+  import traceback
+  from datetime import timedelta
+  from pathlib import Path
+
+  import torch.distributed as dist
+  from torch.distributed.device_mesh import init_device_mesh
+  from torch.distributed.tensor import DTensor, Replicate, Shard
+  from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+
+  from cache_dit.quantization.native_shard import (
+    NVFP4ShardLinear,
+    NVFP4WeightOnlyShardLinear,
+  )
+
+  faulthandler.dump_traceback_later(180, exit=True)
+  device = torch.device("cuda", rank)
+  torch.cuda.set_device(device)
+  dist.init_process_group(
+    "nccl",
+    init_method=(Path(rdzv_dir) / "rdzv").as_uri(),
+    rank=rank,
+    world_size=world_size,
+    device_id=device,
+    timeout=timedelta(minutes=5),
+  )
+  try:
+    mesh = init_device_mesh("cuda", (world_size, ))
+    gen = torch.Generator(device="cpu").manual_seed(1234)
+    x = torch.randn(2, 64, 512, generator=gen).to(device=device, dtype=torch.bfloat16)
+
+    torch.manual_seed(1234)
+    ref_model = _DtensorToyModel().to(device=device, dtype=torch.bfloat16).eval()
+    bf16_out = ref_model(x)
+
+    single_model = _DtensorToyModel().to(device=device, dtype=torch.bfloat16).eval()
+    single_model.load_state_dict(ref_model.state_dict())
+    quantize(
+      single_model,
+      QuantizeConfig(quant_type="nvfp4", backend="cache_dit", regional_quantize=False),
+    )
+    rel_single_w4a4 = _rel_l2(single_model(x), bf16_out)
+
+    def _flux_plan(num_blocks: int) -> dict:
+      plan: dict = {}
+      for idx in range(num_blocks):
+        prefix = f"blocks.{idx}"
+        plan[f"{prefix}.to_q"] = ColwiseParallel(input_layouts=Replicate(),
+                                                 output_layouts=Replicate())
+        plan[f"{prefix}.to_k"] = ColwiseParallel(input_layouts=Replicate(),
+                                                 output_layouts=Replicate())
+        plan[f"{prefix}.to_out"] = RowwiseParallel(input_layouts=Replicate(),
+                                                   output_layouts=Replicate())
+        plan[f"{prefix}.proj_in"] = ColwiseParallel(input_layouts=Replicate(),
+                                                    output_layouts=Replicate())
+        plan[f"{prefix}.proj_out"] = RowwiseParallel(input_layouts=Replicate(),
+                                                     output_layouts=Replicate())
+      plan["out"] = ColwiseParallel(input_layouts=Replicate(), output_layouts=Replicate())
+      return plan
+
+    def _new_tp_model() -> _DtensorToyModel:
+      torch.manual_seed(1234)
+      model = _DtensorToyModel().to(device=device, dtype=torch.bfloat16).eval()
+      plan = _flux_plan(len(model.blocks))
+      parallelize_module(model, mesh, plan)
+      assert type(model.blocks[0].to_q.weight) is DTensor
+      # Deliberately use relative suffix keys (e.g. "to_q") to exercise resolve_style_flags.
+      model._tp_layer_style_flags = {
+        key.rpartition(".")[2]: (
+          any(p.is_replicate() for p in style.input_layouts),
+          any(p.is_replicate() for p in style.output_layouts),
+        )
+        for key, style in plan.items()
+      }
+      return model
+
+    # Case 1: regional_quantize=True (CLI default), style flags keyed by relative names.
+    model = _new_tp_model()
+    quantize(
+      model,
+      QuantizeConfig(quant_type="nvfp4", backend="cache_dit", exclude_layers=[]),
+    )
+    assert all(type(b.to_q) is NVFP4ShardLinear for b in model.blocks)
+    assert all(type(b.proj_out) is NVFP4ShardLinear for b in model.blocks)
+    assert isinstance(model.out, nn.Linear) and type(model.out.weight) is DTensor
+    assert len(model._fp4_quantized_layers) == 10 and model._fp4_skipped_layers == {}
+    assert model.blocks[0].to_q._cache_dit_tp_spec.output_replicate is True
+    assert model.blocks[0].to_out._cache_dit_tp_spec.input_replicate is True
+    out_w4a4 = model(x)
+    rel_w4a4 = _rel_l2(out_w4a4, bf16_out)
+    # Measured ~0.17 W4A4 / ~0.13 weight-only; lower bounds reject BF16 passthrough false-greens.
+    assert torch.isfinite(out_w4a4).all() and 0.05 < rel_w4a4 < 0.28, f"rel_w4a4={rel_w4a4}"
+    _assert_cross_rank_equal(out_w4a4, world_size)
+    del model
+    torch.cuda.empty_cache()
+
+    # Case 2: exclude one colwise layer (kept as DTensor nn.Linear) + per-layer weight_only plan.
+    model = _new_tp_model()
+    quantize(
+      model,
+      QuantizeConfig(
+        quant_type="nvfp4",
+        backend="cache_dit",
+        regional_quantize=False,
+        exclude_layers=["blocks.0.to_q"],
+        precision_plan={"blocks.1.to_k": "nvfp4_weight_only"},
+      ),
+    )
+    assert isinstance(model.blocks[0].to_q, nn.Linear)
+    assert type(model.blocks[0].to_q.weight) is DTensor
+    assert type(model.blocks[0].to_k) is NVFP4ShardLinear
+    assert type(model.blocks[1].to_k) is NVFP4WeightOnlyShardLinear
+    assert type(model.out) is NVFP4ShardLinear
+    out_mixed = model(x)
+    rel_mixed = _rel_l2(out_mixed, bf16_out)
+    assert torch.isfinite(out_mixed).all() and 0.05 < rel_mixed < 0.28, f"rel_mixed={rel_mixed}"
+    _assert_cross_rank_equal(out_mixed, world_size)
+    del model
+    torch.cuda.empty_cache()
+
+    # Case 3: nvfp4_weight_only on all layers + dequantized weight/bias shard provenance.
+    model = _new_tp_model()
+    quantize(
+      model,
+      QuantizeConfig(
+        quant_type="nvfp4_weight_only",
+        backend="cache_dit",
+        regional_quantize=False,
+        exclude_layers=[],
+      ),
+    )
+    assert all(type(b.to_out) is NVFP4WeightOnlyShardLinear for b in model.blocks)
+    assert type(model.out) is NVFP4WeightOnlyShardLinear
+    out_wo = model(x)
+    rel_wo = _rel_l2(out_wo, bf16_out)
+    assert torch.isfinite(out_wo).all() and 0.005 < rel_wo < rel_single_w4a4, (
+      f"rel_wo={rel_wo}, single_w4a4={rel_single_w4a4}")
+
+    col_layer = model.blocks[0].to_q
+    col_w_full = ref_model.blocks[0].to_q.weight
+    local_n = col_layer.out_features
+    deq_col = col_layer.dequantize_weight()
+    assert _rel_l2(deq_col, col_w_full[rank * local_n:(rank + 1) * local_n]) < 0.2
+    torch.testing.assert_close(col_layer.bias[:col_layer.out_features],
+                               ref_model.blocks[0].to_q.bias[rank * local_n:(rank + 1) * local_n],
+                               rtol=0,
+                               atol=0)
+    row_layer = model.blocks[0].proj_out
+    row_w_full = ref_model.blocks[0].proj_out.weight
+    local_k = row_layer.in_features
+    deq_row = row_layer.dequantize_weight()
+    assert _rel_l2(deq_row, row_w_full[:, rank * local_k:(rank + 1) * local_k]) < 0.2
+    torch.testing.assert_close(row_layer.bias[:row_layer.out_features],
+                               ref_model.blocks[0].proj_out.bias,
+                               rtol=0,
+                               atol=0)
+    del model, single_model
+    torch.cuda.empty_cache()
+
+    # Case 4: bare PyTorch ColwiseParallel()/RowwiseParallel() with no style flags on model.
+    class _PlainChain(nn.Module):
+
+      def __init__(self) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(512)
+        self.c = nn.Linear(512, 1536)
+        self.r = nn.Linear(1536, 512)
+
+      def forward(self, value: torch.Tensor) -> torch.Tensor:
+        h = self.norm(value)
+        return self.r(self.c(h))
+
+    torch.manual_seed(42)
+    base = _PlainChain().to(device=device, dtype=torch.bfloat16).eval()
+    plain = _PlainChain().to(device=device, dtype=torch.bfloat16).eval()
+    plain.load_state_dict(base.state_dict())
+    parallelize_module(plain, mesh, {"c": ColwiseParallel(), "r": RowwiseParallel()})
+    assert not hasattr(plain, "_tp_layer_style_flags")
+
+    # Independent local references built before quantize_fp4 mutates the layers.
+    shard_n = 768
+    local_c = nn.Linear(512, shard_n, bias=True, device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+      local_c.weight.copy_(base.c.weight[rank * shard_n:(rank + 1) * shard_n])
+      local_c.bias.copy_(base.c.bias[rank * shard_n:(rank + 1) * shard_n])
+    ref_c_local = NVFP4Linear.from_linear(local_c)
+
+    local_r_nobias = nn.Linear(shard_n, 512, bias=False, device=device, dtype=torch.bfloat16)
+    with torch.no_grad():
+      local_r_nobias.weight.copy_(base.r.weight[:, rank * shard_n:(rank + 1) * shard_n])
+    ref_r_local = NVFP4Linear.from_linear(local_r_nobias)
+
+    quantize(
+      plain,
+      QuantizeConfig(quant_type="nvfp4", backend="cache_dit", regional_quantize=False),
+    )
+    assert type(plain.c) is NVFP4ShardLinear and type(plain.r) is NVFP4ShardLinear
+    xb = torch.randn(2, 64, 512, generator=gen).to(device=device, dtype=torch.bfloat16)
+    h_ref = torch.nn.functional.layer_norm(xb, (512, ), base.norm.weight, base.norm.bias)
+    h = plain.norm(xb)
+
+    got_c = plain.c(h)
+    assert got_c.shape == (2, 64, shard_n)
+    assert torch.equal(got_c, ref_c_local(h_ref))
+
+    got_r = plain.r(got_c)
+    padded_ref = ref_r_local(got_c)
+    dist.all_reduce(padded_ref, op=dist.ReduceOp.SUM)
+    expected_r = padded_ref[:, :512].reshape(*got_c.shape[:-1], 512) + base.r.bias
+    assert torch.equal(got_r, expected_r), (
+      f"rowwise manual max_abs={(got_r.float() - expected_r.float()).abs().max().item()}")
+
+    full_ref_c = torch.nn.functional.linear(h_ref, base.c.weight, base.c.bias)
+    c_part_ref = full_ref_c[..., rank * shard_n:(rank + 1) * shard_n]
+    r_part_ref = torch.nn.functional.linear(c_part_ref,
+                                            base.r.weight[:, rank * shard_n:(rank + 1) * shard_n])
+    dist.all_reduce(r_part_ref, op=dist.ReduceOp.SUM)
+    ref_chain_out = r_part_ref + base.r.bias
+    out_plain = plain(xb)
+    rel_raw = _rel_l2(out_plain, ref_chain_out)
+    assert torch.isfinite(out_plain).all() and 0.05 < rel_raw < 0.30, f"rel_raw={rel_raw}"
+    _assert_cross_rank_equal(got_r, world_size)
+    del plain, ref_c_local, ref_r_local
+    torch.cuda.empty_cache()
+
+    # Case 5: single-layer torch.compile(fullgraph=True) on online-quantized shard layers.
+    for quant_type in ("nvfp4", "nvfp4_weight_only"):
+      torch.manual_seed(777)
+      comp_model = nn.Module()
+      comp_model.col = nn.Linear(512, 512, bias=True, device=device, dtype=torch.bfloat16)
+      comp_model.row = nn.Linear(1024, 512, bias=True, device=device, dtype=torch.bfloat16)
+      parallelize_module(
+        comp_model, mesh, {
+          "col": ColwiseParallel(input_layouts=Replicate(), output_layouts=Replicate()),
+          "row": RowwiseParallel(input_layouts=Shard(-1), output_layouts=Replicate()),
+        })
+      quantize(
+        comp_model,
+        QuantizeConfig(quant_type=quant_type,
+                       backend="cache_dit",
+                       regional_quantize=False,
+                       exclude_layers=[]),
+      )
+      assert type(comp_model.col) is (NVFP4ShardLinear
+                                      if quant_type == "nvfp4" else NVFP4WeightOnlyShardLinear)
+      x_col = torch.randn(2, 16, 512, device=device, dtype=torch.bfloat16)
+      x_row_local = torch.randn(2, 16, 512, device=device, dtype=torch.bfloat16)
+      x_row_dt = DTensor.from_local(x_row_local, mesh, (Shard(-1), ))
+      for layer, x_in in ((comp_model.col, x_col), (comp_model.row, x_row_dt)):
+        torch._dynamo.reset()
+        eager = layer(x_in)
+        compiled = torch.compile(layer, fullgraph=True, dynamic=False)(x_in)
+        if quant_type == "nvfp4_weight_only":
+          assert torch.equal(compiled, eager), "weight-only shard compile must be bit-exact"
+        else:
+          assert _rel_l2(compiled, eager) < 5e-3
+        torch._dynamo.reset()
+      del comp_model
+      torch.cuda.empty_cache()
+
+    # Case 6: non-128-aligned rowwise out_features (WO crop is non-contiguous before reduce).
+    from cache_dit.quantization.fp4 import linear as fp4_linear_mod
+    from cache_dit.quantization.fp4.linear import NVFP4WeightOnlyLinear
+
+    for quant_type in ("nvfp4_weight_only", "nvfp4"):
+      torch.manual_seed(888)
+      holder = nn.Module()
+      holder.lin = nn.Linear(520, 320, bias=True, device=device, dtype=torch.bfloat16)
+      full_w = holder.lin.weight.detach().clone()
+      full_b = holder.lin.bias.detach().clone()
+      parallelize_module(
+        holder, mesh,
+        {"lin": RowwiseParallel(input_layouts=Replicate(), output_layouts=Replicate())})
+      local_w = holder.lin.weight.to_local().detach().clone()
+      local_b = holder.lin.bias.to_local().detach().clone()
+      local_shell = nn.Linear(260, 320, bias=False, device=device, dtype=torch.bfloat16)
+      with torch.no_grad():
+        local_shell.weight.copy_(local_w)
+      ref_cls = NVFP4WeightOnlyLinear if quant_type == "nvfp4_weight_only" else NVFP4Linear
+      ref_layer = ref_cls.from_linear(local_shell)
+
+      quantize(
+        holder,
+        QuantizeConfig(quant_type=quant_type,
+                       backend="cache_dit",
+                       regional_quantize=False,
+                       exclude_layers=[]),
+      )
+      layer = holder.lin
+      assert layer.out_features == 320 and layer.in_features == 260
+      if quant_type == "nvfp4_weight_only":
+        assert layer.quantized_out_features != layer.out_features
+      x_in = torch.randn(2, 16, 520, generator=gen).to(device=device, dtype=torch.bfloat16)
+      got = layer(x_in)
+      assert got.shape == (2, 16, 320) and torch.isfinite(got).all()
+
+      local_x = x_in[..., rank * 260:(rank + 1) * 260]
+      if quant_type == "nvfp4_weight_only":
+        partial = ref_layer._forward_weight_only(local_x, None).contiguous()
+      else:
+        qx, sx, gx = ref_layer.quantize_input(local_x)
+        raw = fp4_linear_mod.fp4_gemm(qx,
+                                      ref_layer.qweight,
+                                      sx,
+                                      ref_layer.wscales,
+                                      gx,
+                                      ref_layer.wglobal_scales,
+                                      bias=None)
+        partial = raw[:, :320].contiguous()
+      # Independent all_gather + local sum oracle instead of all_reduce.
+      parts = [torch.empty_like(partial) for _ in range(world_size)]
+      dist.all_gather(parts, partial)
+      summed = parts[0]
+      for peer in parts[1:]:
+        summed = summed + peer
+      expected = summed.reshape(*x_in.shape[:-1], 320) + local_b
+      assert torch.equal(got, expected), (
+        f"non-aligned {quant_type} max_abs={(got.float() - expected.float()).abs().max().item()}")
+      _assert_cross_rank_equal(got, world_size)
+      bf16_ref = torch.nn.functional.linear(x_in, full_w, full_b)
+      assert _rel_l2(got, bf16_ref) < 0.25
+      del holder, ref_layer
+      torch.cuda.empty_cache()
+
+    dist.barrier()
+  except BaseException:
+    traceback.print_exc()
+    sys.stderr.flush()
+    os._exit(1)
+  finally:
+    if dist.is_initialized():
+      dist.destroy_process_group()
+    faulthandler.cancel_dump_traceback_later()
+
+
+@requires_two_sm120_gpus
+def test_native_fp4_online_dtensor_tp_two_gpu(tmp_path) -> None:
+  import torch.multiprocessing as mp
+
+  rdzv_dir = tmp_path / "rdzv"
+  rdzv_dir.mkdir()
+  mp.spawn(
+    _nvfp4_dtensor_tp_worker,
+    args=(2, str(rdzv_dir)),
+    nprocs=2,
+    join=True,
+  )
