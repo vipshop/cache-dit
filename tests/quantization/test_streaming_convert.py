@@ -63,6 +63,7 @@ from tests.quantization._streaming_toy import (
   StreamingCopyToyTransformer,
   StreamingHeadsConfigToyTransformer,
   StreamingPermuteToyTransformer,
+  StreamingReturnedConfigToyTransformer,
   StreamingToyTransformer,
 )
 
@@ -572,7 +573,7 @@ def test_streaming_loader_rejects_missing_unexpected_and_parameter_dtype(
     },
     "files": [],
   }
-  monkeypatch.setattr(journal_mod, "validate_streaming_spec", lambda *_args: index)
+  monkeypatch.setattr(journal_mod, "validate_streaming_spec", lambda *_args, **_kwargs: index)
   manifest = {"streaming": {"weight_files": []}}
   with pytest.raises(ValueError, match="missing tensors"):
     _load_streaming_native_tensors(nn.Module(), tmp_path, manifest, {"weight", "bias"}, {}, {}, {})
@@ -1010,6 +1011,17 @@ def test_build_binding_tp_geometry_slices_and_wrapper_keys(tmp_path: Path) -> No
                   tp_plan=unsupported_plan,
                   tp_size=2,
                   tp_rank=0)
+
+
+def test_planner_config_digest_requires_a_mapping_surface() -> None:
+  import cache_dit.quantization.streaming.binding as binding_mod
+
+  for shell in (nn.Module(), SimpleNamespace(config=None), SimpleNamespace(_internal_dict=None)):
+    with pytest.raises(ValueError, match="requires a mapping config or _internal_dict"):
+      binding_mod._planner_config_digest(shell)
+  configured = SimpleNamespace(config={"heads": 4})
+  assert binding_mod._planner_config_digest(configured) != binding_mod._planner_config_digest(
+    SimpleNamespace(config={"heads": 2}))
 
 
 def test_planner_allowlist_rejects_unlisted_and_flux_aliases(monkeypatch) -> None:
@@ -1782,6 +1794,7 @@ def test_streaming_planner_rejects_unrecorded_config_rewrite(tmp_path: Path) -> 
   for model_cls, planner_name in (
     (StreamingHeadsConfigToyTransformer, "StreamingHeadsConfigTensorParallelismPlanner"),
     (StreamingConfigOnlyToyTransformer, "StreamingConfigOnlyTensorParallelismPlanner"),
+    (StreamingReturnedConfigToyTransformer, "StreamingReturnedConfigTensorParallelismPlanner"),
   ):
     root = tmp_path / model_cls.__name__
     _write_source_model(root, cls=model_cls, dim=32, hidden=48, heads=4)
@@ -1994,3 +2007,39 @@ def test_streaming_exact_targets_tp1(tmp_path: Path) -> None:
   assert "proj_out.weight" in index["tensors"]
   assert "proj_out.bias" in index["tensors"]
   assert "blocks.0.attn.to_q.weight" in index["tensors"]
+
+
+@requires_gpu2
+def test_streaming_exact_targets_missing_component_fails_both_ranks_without_writes(
+  tmp_path: Path, ) -> None:
+  root = tmp_path / "multi_component"
+  _write_source_model(root, dim=32, hidden=48, heads=2)
+  shutil.copytree(root / "transformer", root / "transformer_2")
+  model_index = _read_json(root / "model_index.json")
+  model_index["transformer_2"] = model_index["transformer"]
+  (root / "model_index.json").write_text(json.dumps(model_index), encoding="utf-8")
+
+  completed, results, _ = _run_worker(
+    tmp_path,
+    root,
+    tp=2,
+    env={
+      "QCFG": "float8_per_row,backend=cache_dit,regional_quantize=false",
+      "SHARD": "512",
+      "EXPECT_ERROR": "1",
+      "ALLOWLIST_EXTRA": TOY_ALLOWLIST,
+      "EXACT_TARGETS_JSON": json.dumps({
+        "transformer": {},
+        "transformer_2": {}
+      }),
+      "EXACT_TARGETS_RANK1_ONLY": "1",
+    },
+    tag="exact_missing_component",
+  )
+  assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+  assert [result["ok"] for result in results] == [False, False]
+  assert all("preflight failed" in result["error"] for result in results)
+  assert all("rank1: ValueError" in result["error"] for result in results)
+  assert all("missing=['transformer_2']" in result["error"] for result in results)
+  assert not (root / "cache_dit_quant").exists()
+  assert not (root / "quant_manifest.json").exists()

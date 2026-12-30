@@ -253,6 +253,33 @@ def _install_fault(fault: str, fault_rank: int, rank: int) -> None:
   raise ValueError(f"Unknown fault {fault!r}")
 
 
+def _run_exact_targets(args_obj, *, tp: int, device, planner_allowlist) -> None:
+  """Exercise the runner with the same distributed initialization as the converter entrypoint."""
+
+  from cache_dit.quantization.streaming.runner import run_streaming_conversion
+
+  dist = None
+  conversion_rank = 0
+  conversion_device = device
+  if tp > 1:
+    import torch.distributed as torch_dist
+    from cache_dit.cli.parallel import maybe_init_distributed
+
+    conversion_rank, conversion_device = maybe_init_distributed(args_obj)
+    dist = torch_dist
+  exact_targets = json.loads(os.environ["EXACT_TARGETS_JSON"])
+  if os.environ.get("EXACT_TARGETS_RANK1_ONLY") == "1" and int(os.environ.get("RANK", "0")) == 1:
+    exact_targets.pop("transformer_2")
+  run_streaming_conversion(
+    args_obj,
+    exact_targets=exact_targets,
+    dist=dist,
+    rank=conversion_rank,
+    device=conversion_device,
+    planner_allowlist=planner_allowlist,
+  )
+
+
 def main() -> None:
   test_root = Path(os.environ["TEST_ROOT"])
   result_dir = Path(os.environ.get("RESULT_DIR", str(test_root.parent / "_result")))
@@ -386,16 +413,7 @@ def main() -> None:
         with spy:
           if os.environ.get("EXACT_TARGETS_JSON"):
             args_obj = converter._get_args(argv)
-            from cache_dit.quantization.streaming.runner import run_streaming_conversion
-
-            run_streaming_conversion(
-              args_obj,
-              exact_targets=json.loads(os.environ["EXACT_TARGETS_JSON"]),
-              dist=None,
-              rank=0,
-              device=device,
-              planner_allowlist=planner_allowlist,
-            )
+            _run_exact_targets(args_obj, tp=tp, device=device, planner_allowlist=planner_allowlist)
           elif planner_allowlist is None:
             converter.entrypoint(argv)
           else:
@@ -403,16 +421,7 @@ def main() -> None:
       else:
         if os.environ.get("EXACT_TARGETS_JSON"):
           args_obj = converter._get_args(argv)
-          from cache_dit.quantization.streaming.runner import run_streaming_conversion
-
-          run_streaming_conversion(
-            args_obj,
-            exact_targets=json.loads(os.environ["EXACT_TARGETS_JSON"]),
-            dist=None,
-            rank=0,
-            device=device,
-            planner_allowlist=planner_allowlist,
-          )
+          _run_exact_targets(args_obj, tp=tp, device=device, planner_allowlist=planner_allowlist)
         elif planner_allowlist is None:
           converter.entrypoint(argv)
         else:

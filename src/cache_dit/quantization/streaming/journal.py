@@ -684,11 +684,16 @@ def write_index(component_dir: str | os.PathLike[str],
   return index
 
 
-def validate_streaming_spec(manifest: Mapping[str, Any], component_dir: Path) -> dict[str, Any]:
+def validate_streaming_spec(manifest: Mapping[str, Any],
+                            component_dir: Path,
+                            *,
+                            _metadata_only: bool = False) -> dict[str, Any]:
   """Validate a component manifest ``streaming`` block and its index/artifacts.
 
   :param manifest: Component manifest carrying the optional ``streaming`` block.
   :param component_dir: Component checkpoint directory.
+  :param _metadata_only: Internal loader mode that defers hashing to the single-pass assignment
+    loop. Public validation always hashes every tensor.
   :returns: Validated index payload.
   """
 
@@ -768,16 +773,17 @@ def validate_streaming_spec(manifest: Mapping[str, Any], component_dir: Path) ->
           raise ValueError(f"Streaming index tensor {key!r} metadata "
                            f"({tuple(shape)}, {dtype}) mismatches {path} "
                            f"({actual_shape}, {actual_dtype}).")
-        try:
-          stored = handle.get_tensor(key)
-          actual_sha256 = storage_tensor_sha256(stored)
-          del stored
-        except Exception as exc:
-          raise ValueError(f"Streaming weight file {path} tensor {key!r} cannot be hashed: "
-                           f"{exc}") from exc
-        if actual_sha256 != expected_sha256:
-          raise ValueError(f"Streaming weight file {path} tensor {key!r} SHA-256 mismatch: "
-                           f"index={expected_sha256}, actual={actual_sha256}.")
+        if not _metadata_only:
+          try:
+            stored = handle.get_tensor(key)
+            actual_sha256 = storage_tensor_sha256(stored)
+            del stored
+          except Exception as exc:
+            raise ValueError(f"Streaming weight file {path} tensor {key!r} cannot be hashed: "
+                             f"{exc}") from exc
+          if actual_sha256 != expected_sha256:
+            raise ValueError(f"Streaming weight file {path} tensor {key!r} SHA-256 mismatch: "
+                             f"index={expected_sha256}, actual={actual_sha256}.")
   if set(tensors) != seen_keys:
     raise ValueError(f"Streaming index tensor table does not match its file key lists at "
                      f"{index_path}: "

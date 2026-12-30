@@ -184,6 +184,27 @@ class StreamingConfigOnlyTensorParallelismPlanner(StreamingToyTensorParallelismP
     return transformer, []
 
 
+class StreamingReturnedConfigToyTransformer(StreamingToyTransformer):
+  """Toy planner hides an in-place input config rewrite behind a returned shallow copy."""
+
+
+@TensorParallelismPlannerRegister.register("StreamingReturnedConfigToyTransformer")
+class StreamingReturnedConfigTensorParallelismPlanner(StreamingToyTensorParallelismPlanner):
+
+  def _apply(self, transformer, parallelism_config, **kwargs):
+    import copy
+    from diffusers.configuration_utils import FrozenDict
+
+    planned, layer_plans = super()._apply(transformer, parallelism_config, **kwargs)
+    returned = copy.copy(planned)
+    internal = getattr(transformer, "_internal_dict", None)
+    if internal is not None and "heads" in internal:
+      mutated = dict(internal)
+      mutated["heads"] = max(1, int(mutated["heads"]) // 2)
+      transformer._internal_dict = FrozenDict(mutated)
+    return returned, layer_plans
+
+
 class StreamingBufferToy(nn.Module):
   """Meta shell carrying a non-persistent buffer; streaming conversion must fail closed."""
 

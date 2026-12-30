@@ -727,9 +727,18 @@ def _planner_config_digest(module: torch.nn.Module) -> str:
   """Hash the JSON-compatible config surfaces visible to a TP planner."""
 
   surfaces = {}
+  has_mapping = False
   for name in ("config", "_internal_dict"):
-    value = getattr(module, name, None)
-    surfaces[name] = dict(value) if isinstance(value, Mapping) else value
+    if not hasattr(module, name):
+      continue
+    value = getattr(module, name)
+    if isinstance(value, Mapping):
+      has_mapping = True
+      value = dict(value)
+    surfaces[name] = value
+  if not has_mapping:
+    raise ValueError("Streaming TP planning requires a mapping config or _internal_dict; "
+                     f"cannot fingerprint {type(module).__name__}.")
   try:
     return canonical_digest(surfaces)
   except TypeError as exc:
@@ -803,10 +812,17 @@ def plan_tensor_parallel(
     raise ValueError(f"The TP planner of {type(planned).__name__} recorded no sharded layer, so "
                      "the per-rank checkpoint would not be replayable. Convert without "
                      "--parallel-config and use runtime TP for it.")
-  if _planner_config_digest(planned) != config_digest:
-    raise ValueError("TP planner rewrote shell.config or shell._internal_dict without an "
-                     "authoritative TPPlan config record; streaming conversion only allows "
+  # Check the input shell independently: a planner may return a different object while having
+  # already rewritten the original config in place.
+  if _planner_config_digest(shell) != config_digest:
+    raise ValueError("TP planner rewrote shell.config or shell._internal_dict in place without "
+                     "an authoritative TPPlan config record; streaming conversion only allows "
                      "pure-geometry planners and recorded shard_div_attr module updates.")
+  if planned is not shell and _planner_config_digest(planned) != config_digest:
+    raise ValueError("TP planner returned a new transformer with rewritten shell.config or "
+                     "shell._internal_dict without an authoritative TPPlan config record; "
+                     "streaming conversion only allows pure-geometry planners and recorded "
+                     "shard_div_attr module updates.")
   _check_plan_supported(plan)
   _validate_plan_classes(original_classes, planned, plan)
   _verify_plan_preserved(original_classes, snapshot, planned, plan)

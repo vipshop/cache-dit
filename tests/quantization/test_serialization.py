@@ -1442,14 +1442,65 @@ def test_streaming_native_component_direct_load_and_corrupt_index(
     raise AssertionError("streaming load must not merge a full state dict")
 
   shell = ToyTransformer().cuda()
+  from collections import Counter
+  import safetensors
+  import cache_dit.quantization.streaming.journal as journal_mod
+
+  reads = Counter()
+  real_safe_open = safetensors.safe_open
+
+  class SafeOpenSpy:
+
+    def __init__(self, context) -> None:
+      self.context = context
+      self.handle = None
+
+    def __enter__(self):
+      self.handle = self.context.__enter__()
+      return self
+
+    def __exit__(self, exc_type, exc, tb):
+      return self.context.__exit__(exc_type, exc, tb)
+
+    def keys(self):
+      return self.handle.keys()
+
+    def get_slice(self, key):
+      return self.handle.get_slice(key)
+
+    def get_tensor(self, key):
+      reads[key] += 1
+      return self.handle.get_tensor(key)
+
+  def spying_safe_open(*args, **kwargs):
+    return SafeOpenSpy(real_safe_open(*args, **kwargs))
+
+  streaming_index = _read_json(stream_dir / "streaming_index.json")
   with monkeypatch.context() as patch:
     patch.setattr(nn.Module, "load_state_dict", forbidden)
+    patch.setattr(safetensors, "safe_open", spying_safe_open)
+    patch.setattr(journal_mod, "safe_open", spying_safe_open)
     restored = load_quantized_component(shell, stream_dir)
+  assert reads == Counter({key: 1 for key in streaming_index["tensors"]})
   assert calls == []
   assert nn.Module.load_state_dict is original
   assert isinstance(restored.proj_out, QW8A8Linear)
   assert restored._fp8_quantized_layers == tuple(manifest["native_layers"])
   _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+  # A same-size payload bit flip is detected by the assignment pass itself.
+  first_key = next(iter(streaming_index["tensors"]))
+  shard_path = stream_dir / streaming_index["tensors"][first_key]["file"]
+  original_shard = shard_path.read_bytes()
+  tensors = load_file(str(shard_path))
+  tensors[first_key].view(torch.uint8).reshape(-1)[0] ^= 1
+  save_file(tensors, str(shard_path))
+  assert shard_path.stat().st_size == len(original_shard)
+  try:
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+      load_quantized_component(ToyTransformer().cuda(), stream_dir)
+  finally:
+    shard_path.write_bytes(original_shard)
 
   # Corrupt index metadata fails closed.
   index_path = stream_dir / "streaming_index.json"
@@ -1508,3 +1559,10 @@ def test_pipeline_manifest_streaming_block_validation(tmp_path: Path) -> None:
   bad_rank_count["streaming"]["components"]["transformer"]["tp_size"] = 2
   with pytest.raises(ValueError, match="rank_dirs.*tp_size=2"):
     detect_quantized_pipeline(_write("bad_rank_count", bad_rank_count))
+  duplicate_ranks = json.loads(json.dumps(manifest))
+  duplicate_ranks["streaming"]["components"]["transformer"].update(
+    tp_size=2,
+    rank_dirs=["cache_dit_quant/transformer", "cache_dit_quant/transformer"],
+  )
+  with pytest.raises(ValueError, match="duplicate rank_dirs"):
+    detect_quantized_pipeline(_write("duplicate_ranks", duplicate_ranks))
