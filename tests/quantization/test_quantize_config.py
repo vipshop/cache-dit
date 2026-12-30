@@ -576,7 +576,8 @@ def test_auto_precision_native_tp_budget_uses_global_weight(monkeypatch) -> None
     collect_auto_meta(model, config, "nvfp4", "float8_per_row")
 
 
-def test_auto_precision_exact_plan_roundtrip(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("high_type", ["bf16", "float8_per_row"])
+def test_auto_precision_exact_plan_roundtrip(tmp_path, monkeypatch, high_type) -> None:
   import copy
   import importlib.util
   import json
@@ -607,7 +608,7 @@ def test_auto_precision_exact_plan_roundtrip(tmp_path, monkeypatch) -> None:
   metas = collect_auto_meta(model, config, "nvfp4", "bf16")
   plan = build_auto_precision_plan(model,
                                    metas,
-                                   "nvfp4", {"transformer_blocks.0": "bf16"},
+                                   "nvfp4", {"transformer_blocks.0": high_type},
                                    {"single_transformer_blocks.0": "nvfp4"},
                                    report={"budget_ratio": 0.2})
   path = tmp_path / "plan.json"
