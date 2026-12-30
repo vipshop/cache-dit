@@ -50,6 +50,7 @@ import dataclasses
 import json
 import os
 import re
+import tempfile
 from collections.abc import Collection, Mapping
 from typing import Dict, List, Optional
 
@@ -411,19 +412,42 @@ class QuantizeObserver:
   def dump(self, path: Optional[str] = None) -> Optional[str]:
     """Write the aggregated per-layer statistics as JSON.
 
+    In multi-rank runs (``torch.distributed`` initialized with world size > 1) each rank
+    writes ``<stem>.rank<rank><ext>`` so ranks never overwrite one another. The write is
+    atomic (temp file + ``os.replace``).
+
     :param path: Target file; defaults to the config path, else
         ``./quant_observer.json``.
-    :returns: Path actually written, or None when there is nothing to write.
+    :returns: Absolute path actually written (with ``.rank<rank>`` inserted when
+        world size > 1), or None when there is nothing to write.
     """
     rows = self.rows()
     if not rows:
       return None
     target = path or self.config.json_path or os.path.abspath("quant_observer.json")
-    with open(target, "w", encoding="utf-8") as handle:
-      json.dump(rows, handle, indent=2)
+    if torch.distributed.is_available() and torch.distributed.is_initialized() and (
+        torch.distributed.get_world_size() > 1):
+      root, ext = os.path.splitext(target)
+      target = f"{root}.rank{torch.distributed.get_rank()}{ext or '.json'}"
+    abs_target = os.path.abspath(target)
+    parent_dir = os.path.dirname(abs_target)
+    tmp_name = None
+    try:
+      with tempfile.NamedTemporaryFile(mode="w",
+                                       encoding="utf-8",
+                                       dir=parent_dir,
+                                       prefix=".obs_",
+                                       suffix=".tmp",
+                                       delete=False) as handle:
+        tmp_name = handle.name
+        json.dump(rows, handle, indent=2)
+      os.replace(tmp_name, abs_target)
+    finally:
+      if tmp_name is not None and os.path.exists(tmp_name):
+        os.remove(tmp_name)
     self._dumped = True
-    logger.info(f"[observer] wrote {len(rows)} layer stats to {target}")
-    return target
+    logger.info(f"[observer] wrote {len(rows)} layer stats to {abs_target}")
+    return abs_target
 
   def has_samples(self) -> bool:
     """:returns: True when at least one layer produced a reference sample."""

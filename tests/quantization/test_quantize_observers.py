@@ -6,6 +6,38 @@ from cache_dit.quantization import QuantizationObserverConfig
 from cache_dit.quantization.observers import QuantizeObserver
 
 
+def test_observer_dump_multi_rank_names_and_atomic_write(tmp_path, monkeypatch):
+  import json
+  import os
+
+  json_path = str(tmp_path / "obs.json")
+  obs = QuantizeObserver(QuantizationObserverConfig(enabled=True, json_path=json_path))
+  monkeypatch.setattr(obs, "rows", lambda: [{"layer_name": "to_q", "rel_err": 0.25}])
+
+  monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+  monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+  monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+
+  for rank in (0, 1):
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None, r=rank: r)
+    obs2 = QuantizeObserver(QuantizationObserverConfig(enabled=True, json_path=json_path))
+    monkeypatch.setattr(obs2, "rows", lambda r=rank: [{"layer_name": f"rank{r}", "rel_err": 0.1}])
+    written = obs2.dump()
+    expected = str(tmp_path / f"obs.rank{rank}.json")
+    assert written == expected
+    assert os.path.isfile(expected)
+    with open(expected, encoding="utf-8") as f:
+      assert json.load(f)[0]["layer_name"] == f"rank{rank}"
+    leftovers = [p for p in os.listdir(tmp_path) if p.endswith(".tmp")]
+    assert not leftovers
+
+  # Single-rank / non-distributed writes the original path verbatim.
+  monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+  single_path = str(tmp_path / "single.json")
+  written = obs.dump(single_path)
+  assert written == single_path and os.path.isfile(single_path)
+
+
 class _Block(torch.nn.Module):
 
   def __init__(self, dim: int = 16):

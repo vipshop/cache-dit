@@ -2176,3 +2176,38 @@ def test_few_shot_dtensor_gate_ignores_replicated_and_native_tp(monkeypatch: pyt
                          "quantize_device": "cpu"
                        })
   _validate_few_shot_dtensor_tp(model, cfg, ["lin_a", "native_row"])
+
+
+def test_svdq_save_module_and_snapshot_write_only_on_global_rank0(monkeypatch, tmp_path):
+  import cache_dit.quantization.svdquant.ptq as ptq_mod
+
+  saved_calls = []
+  monkeypatch.setattr(
+    ptq_mod, "_import_safetensors", lambda: (None, lambda tensors, path, **kw: saved_calls.append(
+      (path, len(tensors)))))
+
+  for rank in (1, 0):
+    monkeypatch.setattr(ptq_mod.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(ptq_mod.dist, "get_rank", lambda rank=rank: rank)
+    result = ptq_mod._save_quantized_module(
+      torch.nn.Module(),
+      serialize_to=str(tmp_path / "model.safetensors"),
+      quant_type="svdq_int4_r32_dq",
+      rank=32,
+      precision="int4",
+      quantized_layer_names=[],
+      svdq_kwargs={},
+    )
+    assert result is (rank == 0)
+    assert len(saved_calls) == (1 if rank == 0 else 0)
+
+  snap_ckpt = str(tmp_path / "snap" / "model.safetensors")
+  Path(snap_ckpt).parent.mkdir(parents=True, exist_ok=True)
+  monkeypatch.setattr(ptq_mod.dist, "get_rank", lambda: 1)
+  ptq_mod._save_quant_config_snapshot({"q": 1}, checkpoint_path=snap_ckpt)
+  snap_path = Path(snap_ckpt).parent / _SVDQ_QUANT_CONFIG_FILENAME
+  assert not snap_path.exists()
+
+  monkeypatch.setattr(ptq_mod.dist, "get_rank", lambda: 0)
+  returned = ptq_mod._save_quant_config_snapshot({"q": 1}, checkpoint_path=snap_ckpt)
+  assert returned == str(snap_path) and snap_path.is_file()

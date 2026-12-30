@@ -55,7 +55,38 @@ def _match_fp8_mlp_layers(
           and (gate.runtime.tp_group, gate.runtime.tp_size) == down_group)
 
 
-def _patch_gelu_mlp(module: nn.Module) -> int:
+def _is_tp_shard_module(layer: object) -> bool:
+  if layer is None or isinstance(layer, TpShardLinearMixin):
+    return layer is not None
+  tp_layers = sys.modules.get("cache_dit.distributed.tensor_parallel.layers")
+  return tp_layers is not None and isinstance(layer, tp_layers.TensorParallelLinear)
+
+
+def _fp8_pair_skip_reason(*layers: object) -> str | None:
+  """Classify why an MLP projection pair did not match plain W8A8 fusion.
+
+  Pairs where neither side is activation-quantized return ``None`` so unquantized or
+  weight-only models do not produce skip noise. One activation-quantized side paired with
+  weight-only or BF16 layers is reported as ``mixed_quant_format`` (matching the SVDQ
+  convention); TP-sharded layers are reported as ``tp_sharded``.
+  """
+  present = [layer for layer in layers if layer is not None]
+  act_flags = [_is_w8a8_layer(getattr(layer, "linear", layer)) for layer in present]
+  if not any(act_flags):
+    return None
+  if any(_is_tp_shard_module(layer) for layer in present):
+    return "tp_sharded"
+  if all(act_flags):
+    return "tp_layout_mismatch"
+  return "mixed_quant_format"
+
+
+def _record_skip(skipped: dict[str, int], reason: str | None) -> None:
+  if reason:
+    skipped[reason] = skipped.get(reason, 0) + 1
+
+
+def _patch_gelu_mlp(module: nn.Module, skipped: dict[str, int]) -> int:
   """Patch standard diffusers FeedForward blocks with plain GELU."""
 
   from .fused import fused_gelu_mlp
@@ -70,7 +101,10 @@ def _patch_gelu_mlp(module: nn.Module) -> int:
     activation = net[0]
     fc1 = getattr(activation, "proj", None)
     fc2 = net[2]
-    if (activation.__class__.__name__ != "GELU" or not _match_fp8_mlp_layers(fc1, fc2)):
+    if activation.__class__.__name__ != "GELU":
+      continue
+    if not _match_fp8_mlp_layers(fc1, fc2):
+      _record_skip(skipped, _fp8_pair_skip_reason(fc1, fc2))
       continue
     approximate = getattr(activation, "approximate", "none")
     parent._fp8_original_forward = parent.forward
@@ -89,7 +123,7 @@ def _patch_gelu_mlp(module: nn.Module) -> int:
   return count
 
 
-def _patch_gelu_projection(module: nn.Module) -> int:
+def _patch_gelu_projection(module: nn.Module, skipped: dict[str, int]) -> int:
   """Patch single-stream ``proj_mlp -> GELU -> concat`` blocks."""
 
   from .fused import fused_gelu_proj
@@ -107,6 +141,9 @@ def _patch_gelu_projection(module: nn.Module) -> int:
       if _is_w8a8_layer(child) and not isinstance(child, TpShardLinearMixin):
         layers.append(child)
     if gelu is None or len(layers) < 2 or hasattr(gelu, "_fp8_original_forward"):
+      if gelu is not None and len(layers) < 2 and not hasattr(gelu, "_fp8_original_forward"):
+        linears = [c for c in parent.children() if isinstance(c, (nn.Linear, QW8A8Linear))]
+        _record_skip(skipped, _fp8_pair_skip_reason(*linears))
       continue
 
     pair = None
@@ -166,7 +203,26 @@ def _detect_swiglu(parent: nn.Module) -> tuple[nn.Module, nn.Module | None, nn.M
   return None
 
 
-def _patch_swiglu(module: nn.Module) -> int:
+def _swiglu_candidate_layers(parent: nn.Module) -> tuple[object, ...] | None:
+  """Return the linear projections of a SwiGLU-shaped parent for skip classification."""
+  if (getattr(parent, "gate_layer", None) is not None
+      and isinstance(getattr(parent, "activation_fn", None), nn.SiLU)):
+    return (
+      getattr(parent, "proj", None),
+      getattr(parent, "out", None),
+      getattr(parent, "gate_layer", None),
+    )
+  if parent.__class__.__name__ != "FeedForward":
+    return None
+  net = getattr(parent, "net", None)
+  if not isinstance(net, nn.ModuleList) or len(net) < 3:
+    return None
+  if net[0].__class__.__name__ != "SwiGLU":
+    return None
+  return getattr(net[0], "proj", None), net[2]
+
+
+def _patch_swiglu(module: nn.Module, skipped: dict[str, int]) -> int:
   """Patch supported gated MLPs to quantize the gated product directly."""
 
   from .fused import fused_swiglu_mlp
@@ -177,6 +233,9 @@ def _patch_swiglu(module: nn.Module) -> int:
       continue
     target = _detect_swiglu(parent)
     if target is None:
+      candidate_layers = _swiglu_candidate_layers(parent)
+      if candidate_layers is not None:
+        _record_skip(skipped, _fp8_pair_skip_reason(*candidate_layers))
       continue
     up, gate, down = target
     parent._fp8_original_forward = parent.forward
@@ -418,6 +477,10 @@ def apply_fused_mlp_passes(module: nn.Module) -> dict[str, int]:
   FLUX.2 target discovery and new-symbol preflight run before any pass mutates ``module``,
   so a missing extension entry never leaves the module partially patched.
 
+  Skip counts (including ``mixed_quant_format`` when one side of an MLP pair was downgraded to
+  weight-only or left unquantized) are stored on ``module._fp8_fused_mlp_skipped`` without
+  changing the returned target-count dictionary.
+
   :param module: Root module whose Linear descendants are already quantized.
   :returns: Target counts keyed by ``gelu_mlp``, ``gelu_proj``, ``swiglu`` (including
     gate-first ``Flux2FeedForward`` on plain non-TP layers) and ``swiglu_parallel``
@@ -432,15 +495,34 @@ def apply_fused_mlp_passes(module: nn.Module) -> dict[str, int]:
   if par_targets:
     _check_new_fp8_symbols(("fp8_quantize_swiglu_concat", ))
 
+  skipped_stats: dict[str, int] = {}
   swiglu_parallel = _patch_flux2_parallel_swiglu(par_targets, par_skipped)
   swiglu_flux2 = _patch_flux2_feed_forward(ff_targets)
   if module.training and (swiglu_parallel or swiglu_flux2):
     logger.warning("[FP8] Module is in training mode; FLUX.2 fused MLP passes defer to the "
                    "original forward while self.training is True. Call .eval() for inference.")
+  for m in modules:
+    cls = m.__class__
+    if (cls.__name__ == "Flux2ParallelSelfAttention" and cls.__module__.startswith("diffusers")
+        and not hasattr(m, "_fp8_original_forward") and m not in par_targets):
+      _record_skip(
+        skipped_stats,
+        _fp8_pair_skip_reason(getattr(m, "to_qkv_mlp_proj", None), getattr(m, "to_out", None)))
+    elif (cls.__name__ == "Flux2FeedForward" and cls.__module__.startswith("diffusers")
+          and m not in ff_targets and not hasattr(m, "_fp8_original_forward")):
+      _record_skip(
+        skipped_stats,
+        _fp8_pair_skip_reason(getattr(m, "linear_in", None), getattr(m, "linear_out", None)))
+  gelu_mlp = _patch_gelu_mlp(module, skipped_stats)
+  gelu_proj = _patch_gelu_projection(module, skipped_stats)
+  swiglu = _patch_swiglu(module, skipped_stats) + swiglu_flux2
+  for reason, count in par_skipped.items():
+    skipped_stats[reason] = skipped_stats.get(reason, 0) + count
+  module._fp8_fused_mlp_skipped = dict(sorted(skipped_stats.items()))
   return {
-    "gelu_mlp": _patch_gelu_mlp(module),
-    "gelu_proj": _patch_gelu_projection(module),
-    "swiglu": _patch_swiglu(module) + swiglu_flux2,
+    "gelu_mlp": gelu_mlp,
+    "gelu_proj": gelu_proj,
+    "swiglu": swiglu,
     "swiglu_parallel": swiglu_parallel,
   }
 

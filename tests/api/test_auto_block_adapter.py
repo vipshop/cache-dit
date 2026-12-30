@@ -4421,3 +4421,73 @@ def test_deferred_auto_explicit_v1_applies_legacy_patch_before_probe():
   stats = cache_dit.summary(adapter, details=True, logging=False)
   assert any(getattr(entry, "accumulated_cached_steps", 0) > 0 for entry in stats)
   cache_dit.disable_cache(adapter)
+
+
+def test_auto_probe_real_tensors_when_inner_layers_quantized():
+  from types import SimpleNamespace
+  from cache_dit.caching.block_adapters.auto_block_adapters import _synthesize_probe_inputs
+  from cache_dit.utils import has_quantized_modules
+
+  class _TinyModel(torch.nn.Module):
+
+    def __init__(self, dtype=torch.float32, inner_quantized=False):
+      super().__init__()
+      self.config = SimpleNamespace(in_channels=16, patch_size=1)
+      self.norm = torch.nn.LayerNorm(16, dtype=dtype)
+      self.lin = torch.nn.Linear(16, 16, dtype=dtype)
+      self.lin._is_inner_quantized = inner_quantized
+
+    def forward(self, hidden_states):
+      return self.lin(self.norm(hidden_states))
+
+  plain = _TinyModel()
+  assert AutoBlockAdapter()._probe_fake_for(plain, {}) is True
+  assert has_quantized_modules(plain) is False
+
+  partial_q = _TinyModel(dtype=torch.bfloat16, inner_quantized=True)
+  partial_q.norm = torch.nn.LayerNorm(16, dtype=torch.float32)
+  assert not getattr(partial_q, "_is_quantized", False)
+  assert has_quantized_modules(partial_q) is True
+  assert AutoBlockAdapter()._probe_fake_for(partial_q, {}) is False
+
+  dtype_inputs = _synthesize_probe_inputs(partial_q)
+  tensor_inputs = [
+    v for v in dtype_inputs.values() if isinstance(v, torch.Tensor) and v.is_floating_point()
+  ]
+  assert tensor_inputs and all(t.dtype == torch.bfloat16 for t in tensor_inputs)
+  assert torch.isfinite(partial_q(**dtype_inputs)).all()
+
+  all_fp32 = _TinyModel()
+  fp32_inputs = _synthesize_probe_inputs(all_fp32)
+  assert next(v for v in fp32_inputs.values() if isinstance(v, torch.Tensor)).dtype == torch.float32
+
+
+@pytest.mark.skipif(
+  not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+  reason="native FP8 probe input check requires sm120",
+)
+def test_synthesized_probe_inputs_feed_real_fp8_linear():
+  from types import SimpleNamespace
+  from cache_dit.caching.block_adapters.auto_block_adapters import _synthesize_probe_inputs
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  class _Fp32FirstFp8Model(torch.nn.Module):
+
+    def __init__(self):
+      super().__init__()
+      self.config = SimpleNamespace(in_channels=16, patch_size=1)
+      self.fp32_param = torch.nn.Parameter(torch.ones(16, dtype=torch.float32, device="cuda"))
+      lin = torch.nn.Linear(16, 16, bias=True, dtype=torch.bfloat16, device="cuda")
+      self.proj = QW8A8Linear.from_linear(lin, "per_row", quantize_device="cuda")
+
+    def forward(self, hidden_states):
+      return self.proj(hidden_states)
+
+  model = _Fp32FirstFp8Model().eval()
+  assert model.fp32_param.dtype == torch.float32
+  assert AutoBlockAdapter()._probe_fake_for(model, {}) is False
+  inputs = _synthesize_probe_inputs(model)
+  assert inputs["hidden_states"].dtype == torch.bfloat16
+  assert inputs["hidden_states"].device.type == "cuda"
+  out = model(**inputs)
+  assert torch.isfinite(out).all()

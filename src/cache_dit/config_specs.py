@@ -134,6 +134,129 @@ def _text_encoder(text: str) -> Any:
   return _text_encoder_type(text)
 
 
+# Quant types accepted inside `precision_plan` (matches TorchAO `_ALLOWED_QUANTIZE_TYPES` and
+# native FP8/NVFP4 plan whitelists; `bf16` is intentionally excluded).
+_PRECISION_PLAN_QUANT_TYPES = frozenset({
+  "float8_per_row",
+  "float8_per_tensor",
+  "float8_per_block",
+  "float8_weight_only",
+  "nvfp4",
+  "nvfp4_weight_only",
+  "int8_per_row",
+  "int8_per_tensor",
+  "int8_weight_only",
+  "int4_weight_only",
+})
+
+
+def _precision_plan_type(text: Any) -> str:
+  """Validate and normalize one ``precision_plan`` quant type string.
+
+  :param text: Raw quant type name or alias.
+  :returns: Canonical quant type string from ``_PRECISION_PLAN_QUANT_TYPES``.
+  """
+  if not isinstance(text, str):
+    raise ValueError(f"precision_plan quant_type must be a string, got {text!r}.")
+  snake = _snake(text)
+  value = QUANT_TYPE_ALIASES.get(snake, snake)
+  if value == "bf16" or value not in _PRECISION_PLAN_QUANT_TYPES:
+    raise ValueError(f"expects one of {sorted(_PRECISION_PLAN_QUANT_TYPES)} in precision_plan, "
+                     f"got '{text}' (use exclude_layers to keep layers in BF16).")
+  return value
+
+
+def _precision_plan(value: Any) -> Dict[str, str]:
+  """Parse ``pattern1:type1+pattern2:type2`` (or a mapping) into ``precision_plan``.
+
+  :param value: ``pattern:quant_type`` string separated by ``+``, or a mapping.
+  :returns: Mapping of pattern to canonical quant type.
+  """
+  from collections.abc import Mapping
+
+  if isinstance(value, Mapping):
+    pairs = list(value.items())
+  elif isinstance(value, str):
+    if not value.strip():
+      raise ValueError("expects non-empty 'pattern:quant_type' entries separated by '+'.")
+    pairs = []
+    for item in value.split("+"):
+      pattern, sep, qtype = item.strip().partition(":")
+      if not sep:
+        raise ValueError(f"expected 'pattern:quant_type', got '{item}'.")
+      pairs.append((pattern, qtype))
+  else:
+    raise ValueError(f"expects 'pattern1:type1+pattern2:type2' or a mapping, got {value!r}.")
+
+  plan: Dict[str, str] = {}
+  for key, raw_type in pairs:
+    pattern = str(key).strip()
+    if not pattern:
+      raise ValueError("precision_plan pattern must be non-empty.")
+    if pattern in plan:
+      raise ValueError(f"precision_plan pattern '{pattern}' is given twice.")
+    plan[pattern] = _precision_plan_type(raw_type)
+  return plan
+
+
+def _coerce_observer_fields(pairs: list[Tuple[str, Any]]) -> Dict[str, Any]:
+  """Validate observer option pairs and apply defaults.
+
+  :param pairs: Sequence of ``(option_name, raw_value)`` pairs.
+  :returns: Normalized observer keyword arguments (``enabled`` defaults to True).
+  """
+  allowed = ("enabled", "json_path", "max_steps", "keep_refs_on_gpu")
+  result: Dict[str, Any] = {}
+  for key, value in pairs:
+    k = str(key).strip()
+    if k not in allowed:
+      raise ValueError(f"unknown observer option '{k}'; valid options: {list(allowed)}.")
+    if k in result:
+      raise ValueError(f"observer option '{k}' is given twice.")
+    if k in ("enabled", "keep_refs_on_gpu"):
+      result[k] = value if isinstance(value, bool) else _as_bool(str(value))
+    elif k == "max_steps":
+      try:
+        result[k] = int(str(value).strip())
+      except ValueError as e:
+        raise ValueError(f"observer max_steps expects an integer, got {value!r}.") from e
+    else:
+      text = str(value).strip()
+      if not text or text.lower() in _NULL_WORDS:
+        raise ValueError("observer json_path must be a non-empty file path.")
+      result[k] = text
+  result.setdefault("enabled", True)
+  return result
+
+
+def _observer(value: Any) -> Dict[str, Any]:
+  """Parse ``true``/``false`` or ``key=value+...`` (or a mapping) into observer kwargs.
+
+  :param value: Boolean or ``key=value`` string separated by ``+``, or a mapping.
+  :returns: Normalized observer keyword arguments.
+  """
+  from collections.abc import Mapping
+
+  if isinstance(value, Mapping):
+    return _coerce_observer_fields(list(value.items()))
+  if isinstance(value, bool):
+    return {"enabled": value}
+  if not isinstance(value, str):
+    raise ValueError(f"expects true/false or key=value options separated by '+', got {value!r}.")
+  text = value.strip()
+  if text.lower() in _TRUE_WORDS:
+    return {"enabled": True}
+  if text.lower() in _FALSE_WORDS:
+    return {"enabled": False}
+  pairs: list[Tuple[str, Any]] = []
+  for item in text.split("+"):
+    key, sep, raw = item.partition("=")
+    if not sep:
+      raise ValueError(f"expected 'key=value' in observer config, got '{item}'.")
+    pairs.append((key, raw))
+  return _coerce_observer_fields(pairs)
+
+
 # `--quantize-config` keys. All but `text_encoder` are `QuantizeConfig` fields and share their name;
 # `text_encoder` selects a component on the CLI and dispatches to the text encoder quantization
 # helpers.
@@ -143,6 +266,8 @@ QUANTIZE_PARAM_SPECS: Dict[str, Caster] = {
   "regional_quantize": _as_bool,
   "per_tensor_fallback": _as_bool,
   "exclude_layers": _plus_list,
+  "precision_plan": _precision_plan,
+  "observer": _observer,
   "text_encoder": _text_encoder,
   "verbose": _as_bool,
   "fp8_fused_mlp": _as_bool,

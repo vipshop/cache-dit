@@ -1233,6 +1233,8 @@ def _build_quant_config_snapshot(
 
 def _save_quant_config_snapshot(snapshot: dict[str, Any], *, checkpoint_path: str) -> str:
   quant_config_path = _get_quant_config_path(checkpoint_path)
+  if dist.is_initialized() and dist.get_rank() != 0:
+    return quant_config_path
   with open(quant_config_path, "w", encoding="utf-8") as file:
     json.dump(snapshot, file, indent=2, sort_keys=True)
     file.write("\n")
@@ -1299,6 +1301,9 @@ def _save_quantized_module(
     for key, tensor in layer_state_dict.items():
       tensors[f"{serialized_name}.{key}"] = tensor
 
+  # All ranks completed any TP gather collectives above; only global rank 0 writes the file
+  # so replicated ranks or extra TP groups never race on the same checkpoint path.
+  should_write = should_write and (not dist.is_initialized() or dist.get_rank() == 0)
   if not should_write:
     return False
 

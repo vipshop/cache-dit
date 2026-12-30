@@ -99,6 +99,44 @@ def test_launch_cli_normalization_and_whole_section_override(tmp_path):
   assert args.parallel_degrees == {"ulysses": 2, "ring": 1, "tp": 1}
 
 
+@pytest.mark.parametrize("plan_as_mapping", [False, True])
+def test_launch_config_precision_plan_and_observer_roundtrip(tmp_path, plan_as_mapping):
+  from cache_dit.cli.quantize import build_quantize_config
+
+  plan_value = ({
+    "attn.to_q": "float8_weight_only"
+  } if plan_as_mapping else "attn.to_q:float8_weight_only")
+  cfg = {
+    "quantize": {
+      "quant_type": "float8_per_row",
+      "regional_quantize": False,
+      "precision_plan": plan_value,
+      "observer": {
+        "enabled": True,
+        "json_path": str(tmp_path / "obs.json"),
+        "max_steps": 3
+      },
+    }
+  }
+  path = tmp_path / "launch.yaml"
+  path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+  launch = load_launch_config(path)
+  expected_plan = {"attn.to_q": "float8_weight_only"}
+  assert launch.quantize["precision_plan"] == expected_plan
+  qcfg_direct = launch.cache_kwargs()["quantize_config"]
+  assert qcfg_direct.precision_plan == expected_plan
+  assert qcfg_direct.observer.enabled is True and qcfg_direct.observer.max_steps == 3
+
+  parser = get_args(parse=False)
+  args = maybe_postprocess_args(parser.parse_args(["--launch-config", str(path)]))
+  assert args.quantize_fields["precision_plan"] == expected_plan
+  assert args.quantize_fields["observer"]["json_path"] == str(tmp_path / "obs.json")
+  qcfg_cli = build_quantize_config(args)
+  assert qcfg_cli.precision_plan == expected_plan
+  assert qcfg_cli.observer.json_path == str(tmp_path / "obs.json")
+  assert qcfg_cli.observer.max_steps == 3
+
+
 def test_legacy_compile_unions_with_launch_components(tmp_path):
   path = tmp_path / "launch.yaml"
   path.write_text(yaml.safe_dump({"compile": {"components": ["vae"]}}), encoding="utf-8")

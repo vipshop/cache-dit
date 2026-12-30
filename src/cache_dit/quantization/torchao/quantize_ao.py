@@ -263,59 +263,58 @@ def quantize_ao(
   if quant_ctx.regional_quantize:
     assert (quant_ctx.repeated_blocks
             is not None), "repeated_blocks must be specified when regional_quantize is True."
-    has_quantized_region = False
+    regions = [
+      submod for submod in module.modules()
+      if submod.__class__.__name__ in quant_ctx.repeated_blocks
+    ]
+    if not regions:
+      raise ValueError(f"Regional quantization failed because {quant_ctx.repeated_blocks} "
+                       "classes are not found in the module.")
+  else:
+    # precision_plan also applies when regional quantization is off by matching layer names
+    # across the whole module; unmatched layers still fall back to the base quant_type pass.
+    regions = [module]
 
-    if quant_ctx.precision_plan is not None:
-      logger.debug(f"Precision plan is enabled with the following plan: {quant_ctx.precision_plan}")
-      # If precision_plan is specified, we will quantize the layers according to the precision_plan.
-      for quant_type in _PREFERRED_PRECISION_PLAN_ORDER:
-        layer_names = quant_ctx.reverse_precision_plan.get(quant_type, [])
-        if not layer_names:  # no layers for this quant_type, skip directly.
-          continue
-        # Update layers allowed to quantize for better summary and analysis.
-        quant_ctx.layers_allowed_to_quantize = layer_names
-        submod_ao_config = _get_torchao_config(quant_type, **quant_ctx.kwargs)
-        submod_filter_fn = partial(
-          _basic_filter_fn,
-          quant_ctx=quant_ctx,
-          override_quant_type=quant_type,
-        )
-        for submod in module.modules():
-          if submod.__class__.__name__ in quant_ctx.repeated_blocks:
-            _quantize_module(submod, submod_ao_config, submod_filter_fn, device=quantize_device)
-            has_quantized_region = True
-        quant_ctx.first_quantize_pass_applied = True
+  if quant_ctx.precision_plan is not None:
+    logger.debug(f"Precision plan is enabled with the following plan: {quant_ctx.precision_plan}")
+    # If precision_plan is specified, we will quantize the layers according to the precision_plan.
+    for quant_type in _PREFERRED_PRECISION_PLAN_ORDER:
+      layer_names = quant_ctx.reverse_precision_plan.get(quant_type, [])
+      if not layer_names:  # no layers for this quant_type, skip directly.
+        continue
+      # Update layers allowed to quantize for better summary and analysis.
+      quant_ctx.layers_allowed_to_quantize = layer_names
+      submod_ao_config = _get_torchao_config(quant_type, **quant_ctx.kwargs)
+      submod_filter_fn = partial(
+        _basic_filter_fn,
+        quant_ctx=quant_ctx,
+        override_quant_type=quant_type,
+      )
+      for submod in regions:
+        _quantize_module(submod, submod_ao_config, submod_filter_fn, device=quantize_device)
+      quant_ctx.first_quantize_pass_applied = True
 
-      # The default pass for layers that are not specified in the precision_plan, we will quantize
-      # them with the basic config. DON'T forget to reset the layers_allowed_to_quantize to None
-      # for the default pass.
-      quant_ctx.precision_plan_pass_applied = True  # IMPORTANT!
-      quant_ctx.layers_allowed_to_quantize = None
-      for submod in module.modules():
-        if submod.__class__.__name__ in quant_ctx.repeated_blocks:
-          _quantize_module(submod, basic_ao_config, basic_filter_fn, device=quantize_device)
-          has_quantized_region = True
-    else:
-      for submod in module.modules():
-        if submod.__class__.__name__ in quant_ctx.repeated_blocks:
-          _quantize_module(submod, basic_ao_config, basic_filter_fn, device=quantize_device)
-          has_quantized_region = True
+    # The default pass for layers that are not specified in the precision_plan, we will quantize
+    # them with the basic config. DON'T forget to reset the layers_allowed_to_quantize to None
+    # for the default pass.
+    quant_ctx.precision_plan_pass_applied = True  # IMPORTANT!
+    quant_ctx.layers_allowed_to_quantize = None
+    for submod in regions:
+      _quantize_module(submod, basic_ao_config, basic_filter_fn, device=quantize_device)
+  else:
+    for submod in regions:
+      _quantize_module(submod, basic_ao_config, basic_filter_fn, device=quantize_device)
+    if quant_ctx.regional_quantize:
       quant_ctx.first_quantize_pass_applied = True
       if quant_ctx.required_fallback():
         fallback_ao_config = _get_torchao_config("float8_per_tensor", **quant_ctx.kwargs)
         fallback_filter_fn = partial(_fallback_filter_fn, quant_ctx=quant_ctx)
-        for submod in module.modules():
-          if submod.__class__.__name__ in quant_ctx.repeated_blocks:
-            _quantize_module(submod, fallback_ao_config, fallback_filter_fn, device=quantize_device)
-            has_quantized_region = True
-    if not has_quantized_region:
-      raise ValueError(f"Regional quantization failed because {quant_ctx.repeated_blocks} "
-                       "classes are not found in the module.")
-  else:
-    _quantize_module(module, basic_ao_config, basic_filter_fn, device=quantize_device)
+        for submod in regions:
+          _quantize_module(submod, fallback_ao_config, fallback_filter_fn, device=quantize_device)
 
   if localized_shards:
     _finalize_local_shards(localized_shards)
+  quant_ctx.tp_local_weight_shapes.clear()
 
   maybe_empty_cache()
   quant_ctx.summary()
@@ -546,7 +545,8 @@ class QuantizeAOContext:
         logger.warning(
           f"{self.module_ref.__class__.__name__} declares no repeated blocks, so regional "
           "quantization cannot scope the denoising stack. Falling back to whole-module "
-          "quantization; check the component allow/deny lists if that is unintended.")
+          "quantization; check the component allow/deny lists if that is unintended." +
+          (" precision_plan still applies across the whole module." if self.precision_plan else ""))
       self.regional_quantize = False
 
     if self.module_ref is not None and self.is_float8_per_row():

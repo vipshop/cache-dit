@@ -562,8 +562,8 @@ class QuantizeConfig:
   # be quantized to different types according to the precision_plan. This is useful for
   # cases when users want to have more control over the quantization type of each layer,
   # and want to achieve better accuracy by using different quantization types for different
-  # layers based on their sensitivity to quantization. Only valid when the regional quantize
-  # is True, otherwise it will be ignored.
+  # layers based on their sensitivity to quantization. Applies whether regional_quantize is
+  # True (within repeated blocks) or False (across the whole module).
   precision_plan: Optional[Dict[str, str]] = None
   # Calibrate function for SVDQuant PTQ workflow, it will be called in the format of:
   # calibrate_fn(model) -> Any, users can run their calibration data through the model
@@ -639,6 +639,17 @@ class QuantizeConfig:
     # Accept a plain dict from CLI/JSON callers; `None` keeps the feature off.
     if isinstance(self.observer, dict):
       self.observer = QuantizationObserverConfig(**self.observer)
+    if self.precision_plan is not None:
+      from collections.abc import Mapping
+
+      if (not isinstance(self.precision_plan, Mapping)
+          or any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
+                 for k, v in self.precision_plan.items())):
+        raise ValueError("precision_plan must be a mapping of layer name patterns to non-empty "
+                         f"quant_type strings, got {self.precision_plan!r}.")
+      if any(v.strip().lower() == "bf16" for v in self.precision_plan.values()):
+        raise ValueError("precision_plan values must be quant_type strings, not 'bf16'; "
+                         "use exclude_layers to keep layers in BF16.")
     if self.observer is not None and self.observer.enabled:
       logger.warning("[observer] per-layer quantization observers are ENABLED: the "
                      "transformer forward gets ~1.5-2x slower. Use it for analysis only, "

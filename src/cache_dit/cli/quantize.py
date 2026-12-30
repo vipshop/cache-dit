@@ -271,6 +271,8 @@ def build_quantize_config(args, **overrides) -> QuantizeConfig:
       "regional_quantize": fields.get("regional_quantize", True),
       "per_tensor_fallback": fields.get("per_tensor_fallback", True),
       "exclude_layers": _resolve_cli_quantize_exclude_layers(args),
+      "precision_plan": fields.get("precision_plan"),
+      "observer": fields.get("observer"),
       "svdq_kwargs": svdq_kwargs,
       "fp8_fused_mlp": bool(fields.get("fp8_fused_mlp")),
       "fp4_fused_mlp": bool(fields.get("fp4_fused_mlp")),

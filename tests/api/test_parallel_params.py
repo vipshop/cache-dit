@@ -569,3 +569,32 @@ def test_legacy_dtensor_tp_rejects_svdq_few_shot_all_precisions():
   w8a8_fs = QuantizeConfig(quant_type="svdq_fp8_r32_dq",
                            svdq_kwargs={"smooth_strategy": "few_shot"})
   _validate_tp_quantize_configs(torch.nn.Linear(4, 4), native_w8a8_tp, w8a8_fs)
+
+
+def test_ray_quantize_config_cloudpickle_preflight(monkeypatch, tmp_path):
+  pytest.importorskip("ray")
+  import threading
+  import torch
+  from types import SimpleNamespace
+  import cache_dit.ray as ray_pkg
+  from cache_dit.caching.cache_interface import _enable_cache_with_ray_impl
+
+  calls = []
+
+  def _fake_enable(*args, **kwargs):
+    calls.append(kwargs)
+    return "ray_ok"
+
+  monkeypatch.setattr(ray_pkg, "enable_ray_parallelism", _fake_enable)
+
+  def _make_bad():
+    lock = threading.Lock()
+    return SimpleNamespace(calibrate_fn=lambda m: lock.acquire(), filter_fn=None)
+
+  with pytest.raises(ValueError, match="cloudpickle"):
+    _enable_cache_with_ray_impl(torch.nn.Module(), quantize_config=_make_bad())
+  assert calls == []
+
+  good = SimpleNamespace(calibrate_fn=lambda m: None, filter_fn=None)
+  out = _enable_cache_with_ray_impl(torch.nn.Module(), quantize_config=good)
+  assert out == "ray_ok" and len(calls) == 1

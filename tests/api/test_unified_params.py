@@ -157,3 +157,16 @@ def test_layerwise_targets_include_all_components_behind_block_adapter():
 def test_removed_flags_are_rejected(flag):
   with pytest.raises(SystemExit):
     parser.parse_args([flag])
+
+
+def test_quantize_config_precision_plan_parses_via_unified_parser():
+  from cache_dit.config_specs import parse_quantize_params, resolve_param_pairs, QUANTIZE_PARAM_SPECS
+
+  raw = parse_quantize_params(
+    "float8_per_row,precision_plan=attn.to_q:float8_wo+attn.to_k:float8_per_row")
+  assert raw["precision_plan"] == "attn.to_q:float8_wo+attn.to_k:float8_per_row"
+  fields = resolve_param_pairs(raw, QUANTIZE_PARAM_SPECS, "--quantize-config")
+  assert fields["precision_plan"] == {
+    "attn.to_q": "float8_weight_only",
+    "attn.to_k": "float8_per_row",
+  }

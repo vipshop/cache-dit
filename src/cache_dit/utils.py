@@ -15,6 +15,33 @@ from .logger import init_logger
 logger = init_logger(__name__)
 
 
+def has_quantized_modules(module: torch.nn.Module) -> bool:
+  """Return whether a module tree contains quantized linear layers, even partially.
+
+  Used by auto cache probing to switch from FakeTensorMode to real tensors whenever
+  native packed linears, SVDQ linears, or TorchAO quantized tensor subclasses are present.
+
+  :param module: Root module to inspect.
+  :returns: ``True`` when quantized linear layers are present, else ``False``.
+  """
+  if getattr(module, "_is_quantized", False):
+    return True
+  for sub in module.modules():
+    weight = getattr(sub, "weight", None)
+    if (getattr(sub, "_is_inner_quantized", False) or getattr(sub, "qweight", None) is not None
+        or getattr(sub, "weight_packed", None) is not None):
+      return True
+    if weight is not None:
+      if type(weight).__name__ in ("Float8Tensor", "Int8Tensor", "Int4Tensor",
+                                   "AffineQuantizedTensor", "Params4bit", "Int8Params"):
+        return True
+      if type(weight).__module__.startswith("torchao") and hasattr(weight, "dequantize"):
+        return True
+      if getattr(weight, "dtype", None) in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return True
+  return False
+
+
 # Utils for checking module types and states, e.g., whether a module
 # is text encoder, controlnet, auto encoder, or whether it's already
 # parallelized, quantized or cached. These utils are used in the

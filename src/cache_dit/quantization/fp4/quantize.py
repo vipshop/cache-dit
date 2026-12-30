@@ -210,10 +210,20 @@ def quantize_fp4(module: nn.Module, quantize_config: QuantizeConfig) -> nn.Modul
     from .passes import apply_fused_mlp_passes
 
     fused_targets = apply_fused_mlp_passes(module)
+    skipped_info = getattr(module, "_fp4_fused_mlp_skipped", {})
     total = sum(fused_targets.values())
     if total == 0:
-      raise ValueError("fp4_fused_mlp=True found no supported GELU or SwiGLU MLP structures.")
+      details = ", ".join(f"{k}={v}" for k, v in skipped_info.items()) or "no candidate MLP layers"
+      raise ValueError(
+        "fp4_fused_mlp=True found no supported GELU or SwiGLU MLP structures. "
+        f"Skipped candidates: {details}. Check precision_plan/exclude_layers (weight-only or "
+        "unquantized sides cannot fuse with activation-quantized layers).")
     module._fp4_fused_mlp_targets = fused_targets
+    mixed = skipped_info.get("mixed_quant_format", 0)
+    if mixed:
+      logger.warning(
+        "[FP4] fused_mlp skipped %d MLP candidate(s) with mixed_quant_format "
+        "(e.g. precision_plan weight-only downgrade); fused targets: %s.", mixed, fused_targets)
     logger.info("[FP4] Applied fused MLP passes to %d target(s): %s.", total, fused_targets)
   if observer_refs:
     observer.attach(module, observer_refs)
