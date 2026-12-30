@@ -405,10 +405,8 @@ class _GradientPhaseRunner:
       raise GradientCalibrationError(
         "auto_precision gradient requires the 'reference' phase before "
         f"{phase!r}; forced input replay has nothing to replay yet.")
-    if grad_phase:
+    if phase != "reference":
       self._restore_rng()
-    if phase == "reference":
-      self._save_rng()
     capture = _PhaseCapture(phase)
     if grad_phase:
       capture.saved = _SavedTensorStash()
@@ -483,6 +481,7 @@ class _GradientPhaseRunner:
       self._replay_args = _record_replay(tuple(args), "args")
       self._replay_kwargs = _record_replay(dict(kwargs), "kwargs")
       self._replay_recorded = True
+      self._save_rng()
       runtime.input_refs = [(tensor, tensor._version)
                             for tensor in _iter_tensors((tuple(args), dict(kwargs)))]
       return None
@@ -676,7 +675,7 @@ class _GradientPhaseRunner:
     if self._rng_cpu is None:
       raise GradientCalibrationError(
         "auto_precision gradient requires the 'reference' phase to save the RNG state before "
-        "'reference_grad'; stochastic eval-mode ops would otherwise break phase alignment.")
+        "the later phases; stochastic eval-mode ops would otherwise break phase alignment.")
     torch.random.set_rng_state(self._rng_cpu)
     for index, state in self._rng_cuda.items():
       torch.cuda.set_rng_state(state, index)
@@ -762,6 +761,7 @@ class _HostStash:
     self.limit = limit
     self.peak = self.weights
     self.peak_by_stage: dict[str, int] = {}
+    self.components_by_stage: dict[str, dict[str, int]] = {}
     self.last: dict[str, Any] = {}
 
   def check(self, stage: str, *, replay: int, root: int, saved: int, layers: int) -> int:
@@ -788,6 +788,10 @@ class _HostStash:
     }
     self.peak = max(self.peak, total)
     self.peak_by_stage[stage] = max(self.peak_by_stage.get(stage, 0), total)
+    record = self.components_by_stage.setdefault(stage, {})
+    for key, value in (("replay", replay), ("root", root), ("saved", saved), ("layers", layers),
+                       ("total", total)):
+      record[key] = max(record.get(key, 0), value)
     if self.limit is not None and total > self.limit:
       raise GradientCalibrationError(
         f"auto_precision gradient_max_host_bytes={self.limit} exceeded at the {stage!r} "
@@ -1167,10 +1171,6 @@ def _teacher_forced_deltas(
 
 def _local_delta(name: str, module: nn.Module, x_ref: torch.Tensor, x_device: torch.device,
                  y_ref: torch.Tensor) -> torch.Tensor:
-  if not callable(getattr(module, "forward", None)):
-    raise GradientCalibrationError(
-      f"auto_precision gradient low layer {name!r} exposes no forward for the teacher-forced "
-      "local evaluation.")
   y_low = module.forward(x_ref.to(device=x_device))
   if not isinstance(y_low, torch.Tensor):
     raise GradientCalibrationError("auto_precision gradient teacher-forced low evaluation of "
@@ -1359,6 +1359,9 @@ def run_gradient_calibration(
                   root=_root_stash_bytes(reference, quantized),
                   saved=0,
                   layers=_layer_stash_bytes(reference, quantized) + delta_layers)
+      reference.layer_x.clear()
+      reference.layer_y.clear()
+      reference.layer_x_device.clear()
       delta_v = _output_delta(quantized, reference)
       delta_v_bytes = sum(_tensor_nbytes(tensor) for tensor in delta_v)
       peaks.begin("restore")
@@ -1478,10 +1481,13 @@ def run_gradient_calibration(
     name: math.fsum(abs(value) for value in values) / float(len(values))
     for name, values in per_layer_steps.items()
   }
-  layer_benefits = {
+  layer_signed = {
     name: math.fsum(values) / float(len(values))
     for name, values in per_layer_steps.items()
   }
+  # Group ``score`` and ``benefit`` are both sums of the member-layer magnitude score; the signed
+  # per-layer mean is diagnostic evidence and never feeds selection.
+  layer_benefits = layer_scores
   gc.collect()
   peaks.begin("final_low_build")
   low_q, low_skip = _build_low_surface(module, config, supported_low, fingerprint)
@@ -1514,8 +1520,8 @@ def run_gradient_calibration(
       for name in sorted(layer_scores)
     },
     "layer_signed_benefits": {
-      name: float(layer_benefits[name])
-      for name in sorted(layer_benefits)
+      name: float(layer_signed[name])
+      for name in sorted(layer_signed)
     },
     "layer_observed_steps": {
       name: int(len(per_layer_steps[name]))
@@ -1532,6 +1538,13 @@ def run_gradient_calibration(
       "peak_by_stage": {
         key: int(value)
         for key, value in sorted(stash.peak_by_stage.items())
+      },
+      "components_by_stage": {
+        stage: {
+          key: int(value)
+          for key, value in sorted(record.items())
+        }
+        for stage, record in sorted(stash.components_by_stage.items())
       },
       "formula": "weights + replay + root + saved + sum(layer_x_ref, y_ref, delta_y, grad)",
     },
@@ -1600,9 +1613,11 @@ def _build_gradient_payload(module: nn.Module, config: QuantizeConfig, metas: di
   ineligible_reasons: dict[str, list[str]] = {}
   for group in groups:
     reasons = [
-      f"{name}: {metas[name].high_reason}" for name in group.layer_names
-      if high_type != "bf16" and metas[name].high_reason is not None
+      f"{name}: unobserved_gradient" for name in group.layer_names
+      if name not in result.observed_layers
     ]
+    reasons.extend(f"{name}: {metas[name].high_reason}" for name in group.layer_names
+                   if high_type != "bf16" and metas[name].high_reason is not None)
     if reasons:
       ineligible_reasons[group.name] = reasons
       logger.warning("[auto_precision] group %s ineligible for high precision: %s", group.name,

@@ -3601,6 +3601,43 @@ class _AP6GradGate(nn.Module):
     return self.b(out)
 
 
+class _AP6Skipped(nn.Module):
+  """Candidate ``b`` exists but the root forward never calls it."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.a = nn.Linear(6, 6, bias=False)
+    self.b = nn.Linear(6, 3, bias=False)
+
+  def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    return self.a(hidden)
+
+
+class _AP6ZeroGrad(nn.Module):
+  """Candidate ``b`` participates in the graph with a zero-multiplied output."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.a = nn.Linear(6, 6, bias=False)
+    self.b = nn.Linear(6, 6, bias=False)
+
+  def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    return self.a(hidden) + self.b(hidden) * 0.0
+
+
+class _AP6PartialQkv(nn.Module):
+  """QKV role group whose ``to_k`` candidate is never called."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.to_q = nn.Linear(6, 6, bias=False)
+    self.to_k = nn.Linear(6, 6, bias=False)
+    self.to_v = nn.Linear(6, 6, bias=False)
+
+  def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    return self.to_q(hidden) + self.to_v(hidden)
+
+
 class _AP6NoBiasChain(nn.Module):
   """Bias-free chain whose zero input produces zero reference and quantized outputs."""
 
@@ -4084,9 +4121,11 @@ def test_auto_precision_gradient_minimal_run(monkeypatch: pytest.MonkeyPatch) ->
   assert result.observed_layers == {"a", "b", "c"}
   assert set(result.scores) == {"a", "b", "c"}
   assert set(result.benefits) == {"a", "b", "c"}
-  for name in result.scores:
-    assert result.scores[name] >= abs(result.benefits[name]) - 1e-9
   report = result.report_fields
+  for name in result.scores:
+    assert result.benefits[name] == pytest.approx(result.scores[name])
+    assert result.benefits[name] == pytest.approx(report["layer_scores"][name])
+    assert result.scores[name] >= abs(report["layer_signed_benefits"][name]) - 1e-9
   assert report["gradient_steps"] == 1
   assert report["phase_forwards"] == 3
   assert report["gradient_builds"] == 2
@@ -4182,8 +4221,8 @@ def test_auto_precision_gradient_signs_and_multi_step(monkeypatch: pytest.Monkey
   assert report["layer_observed_steps"] == {"a": 2, "b": 2, "c": 2}
   for name in ("a", "b", "c"):
     assert result.scores[name] == pytest.approx(report["layer_scores"][name])
-    assert result.benefits[name] == pytest.approx(report["layer_signed_benefits"][name])
-    assert result.scores[name] >= abs(result.benefits[name]) - 1e-9
+    assert result.benefits[name] == pytest.approx(result.scores[name])
+    assert result.scores[name] >= abs(report["layer_signed_benefits"][name]) - 1e-9
   assert any(report["layer_signed_benefits"][name] < 0
              for name in report["layer_signed_benefits"]), (
                "the rescaled-weight candidate must produce at least one negative signed dot")
@@ -4289,16 +4328,21 @@ def test_auto_precision_gradient_forced_replay_and_rng(monkeypatch: pytest.Monke
   noisy_inputs = torch.randn(4, 6).to(torch.bfloat16)
   noisy_runner = _ap6_runner(noisy, _ap6_calibrate(noisy_inputs))
   noisy_reference = noisy_runner.run("reference")
-  noisy_runner.run("quantized").release()
+  noisy_quantized = noisy_runner.run("quantized")
   noisy_grad = noisy_runner.run("reference_grad")
   assert _alignment_report(noisy_grad, noisy_reference) == 0.0
+  assert _alignment_report(noisy_quantized, noisy_reference) == 0.0
   noisy_grad.release()
+  noisy_quantized.release()
   noisy_reference.release()
 
   monkeypatch.setattr(torch.random, "set_rng_state", lambda state: None)
   noisy_runner = _ap6_runner(noisy, _ap6_calibrate(noisy_inputs))
   noisy_reference = noisy_runner.run("reference")
-  noisy_runner.run("quantized").release()
+  stale_quantized = noisy_runner.run("quantized")
+  with pytest.raises(GradientCalibrationError, match="rel_l2"):
+    _alignment_report(stale_quantized, noisy_reference)
+  stale_quantized.release()
   stale = noisy_runner.run("reference_grad")
   with pytest.raises(GradientCalibrationError, match="rel_l2"):
     _alignment_report(stale, noisy_reference)
@@ -4681,6 +4725,14 @@ def test_auto_precision_gradient_memory_accounting(monkeypatch: pytest.MonkeyPat
     "final_low_build",
   }
   assert host["formula"].startswith("weights + replay + root + saved")
+  layers = [model.get_submodule(name) for name in ("a", "b", "c")]
+  x_y_bytes = sum(4 * (layer.in_features + layer.out_features) * 2 for layer in layers)
+  delta_bytes = sum(4 * layer.out_features * 4 for layer in layers)
+  grad_bytes = sum(4 * layer.out_features * 2 for layer in layers)
+  components = host["components_by_stage"]
+  assert components["quantized"]["layers"] == x_y_bytes + delta_bytes
+  assert components["reference_grad"]["layers"] == delta_bytes
+  assert components["backward"]["layers"] == delta_bytes + grad_bytes
   assert "process_memory" in report and report["process_memory"]["rss_bytes"] > 0
   assert report["calibration_wall_seconds"] > 0
 
@@ -4885,6 +4937,8 @@ def test_auto_precision_gradient_payload_and_plan(monkeypatch: pytest.MonkeyPatc
   density_rows = {row["name"]: row for row in density["report"]["groups"]}
   assert all(density_rows[name]["benefit"] == pytest.approx(result.benefits[name])
              for name in density_rows)
+  assert all(density_rows[name]["benefit"] == pytest.approx(result.scores[name])
+             for name in density_rows)
   manual, _budget, manual_selected = select_groups(groups,
                                                    0.5,
                                                    result.scores,
@@ -4903,6 +4957,224 @@ def test_auto_precision_gradient_payload_and_plan(monkeypatch: pytest.MonkeyPatc
   assert reloaded == payload["plan"]
   assert reloaded["report"]["gradient_steps"] == 1
   assert validate_auto_precision_plan_data(reloaded) == reloaded
+
+
+def test_auto_precision_gradient_unobserved_candidate_is_ineligible(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.auto_precision import _preflight_tp_surface
+  from cache_dit.quantization.auto_precision_gradient import _build_gradient_payload
+
+  _ap6_install_cpu_native(monkeypatch)
+  model, inputs = _ap6_model(_AP6Skipped, seed=112, requires_grad=True)
+  calibration_fn = _ap6_calibrate(inputs)
+  state = _ap6_state(model, _ap6_config(calibration_fn))
+  result = _ap6_run(state, calibration_fn)
+  assert result.observed_layers == {"a"}
+  assert result.scores["b"] == 0.0
+  assert result.report_fields["layer_observed_steps"] == {"a": 1}
+  surface = _preflight_tp_surface(model, state["config"], state["ctx"])
+  for budget, expected_high in ((0.5, []), (1.0, ["a"])):
+    payload = _build_gradient_payload(model,
+                                      state["config"],
+                                      state["metas"],
+                                      state["supported_low"],
+                                      result,
+                                      auto={
+                                        **state["auto"], "budget_ratio": budget
+                                      },
+                                      surface=surface,
+                                      tp_mode="unsharded",
+                                      ctx=state["ctx"])
+    report = payload["report"]
+    assert sorted(report["high_layers"]) == expected_high
+    assert set(report["low_layers"]) == {"a", "b"} - set(expected_high)
+    assert "b" in report["low_layers"]
+    rows = {row["name"]: row for row in report["groups"]}
+    assert rows["b"]["eligible"] is False
+    assert rows["b"]["observed"] is False
+    assert rows["b"]["selection_reason"] == "ineligible_high_precision"
+    assert [entry["name"] for entry in report["ineligible_groups"]] == ["b"]
+    assert report["ineligible_groups"][0]["reasons"] == ["b: unobserved_gradient"]
+    assert report["eligible_params"] == state["metas"]["a"].num_params
+
+
+def test_auto_precision_gradient_density_uses_magnitude_benefit(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.auto_precision import build_role_groups, select_groups
+  from cache_dit.quantization.auto_precision import _preflight_tp_surface
+  from cache_dit.quantization.auto_precision_gradient import _build_gradient_payload
+
+  _ap6_install_cpu_native(monkeypatch, scales={(5, 6): (1.03, 1.0)})
+  model, inputs = _ap6_model(_AP6Chain, seed=71, requires_grad=True)
+  generated: list[torch.Tensor] = []
+
+  def calibration_fn(module=None, phase=None):
+    torch.manual_seed(1000 + len(generated))
+    current = torch.randn(4, 6).to(torch.bfloat16)
+    generated.append(current)
+    module(current)
+
+  state = _ap6_state(model, _ap6_config(calibration_fn, gradient_steps=2, budget_ratio=0.7))
+  result = _ap6_run(state, calibration_fn)
+  signed = result.report_fields["layer_signed_benefits"]
+  assert any(value < 0 for value in signed.values())
+  assert all(result.benefits[name] == pytest.approx(result.scores[name]) for name in result.scores)
+  assert all(result.scores[name] >= abs(signed[name]) - 1e-9 for name in result.scores)
+  surface = _preflight_tp_surface(model, state["config"], state["ctx"])
+  payload = _build_gradient_payload(model,
+                                    state["config"],
+                                    state["metas"],
+                                    state["supported_low"],
+                                    result,
+                                    auto={
+                                      **state["auto"], "allocator": "density"
+                                    },
+                                    surface=surface,
+                                    tp_mode="unsharded",
+                                    ctx=state["ctx"])
+  report = payload["report"]
+  groups = build_role_groups(model, state["metas"], set(result.low_q))
+  magnitude_benefit = {group.name: result.scores[group.name] for group in groups}
+  expected, _budget, expected_params = select_groups(groups,
+                                                     0.7,
+                                                     result.scores,
+                                                     policy="gradient",
+                                                     eligible_groups=groups,
+                                                     budget_scope="eligible",
+                                                     allocator="density",
+                                                     benefit_by_group=magnitude_benefit)
+  assert sorted(report["high_layers"]) == sorted(name for group in expected
+                                                 for name in group.layer_names)
+  assert report["selected_params"] == expected_params
+  signed_benefit = {group.name: signed[group.name] for group in groups}
+  rejected, _budget, _params = select_groups(groups,
+                                             0.7,
+                                             result.scores,
+                                             policy="gradient",
+                                             eligible_groups=groups,
+                                             budget_scope="eligible",
+                                             allocator="density",
+                                             benefit_by_group=signed_benefit)
+  assert sorted(name for group in expected for name in group.layer_names) != sorted(
+    name for group in rejected for name in group.layer_names), (
+      "the signed diagnostic must not reproduce the magnitude selection")
+  rows = {row["name"]: row for row in report["groups"]}
+  assert all(rows[name]["benefit"] == pytest.approx(result.scores[name]) for name in rows)
+  assert sorted(report["high_layers"]) == ["b", "c"]
+  assert sorted(name for group in rejected for name in group.layer_names) == ["a", "c"]
+
+
+def test_auto_precision_gradient_partial_group_is_atomic(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.auto_precision import _preflight_tp_surface
+  from cache_dit.quantization.auto_precision_gradient import _build_gradient_payload
+
+  _ap6_install_cpu_native(monkeypatch)
+  model, inputs = _ap6_model(_AP6PartialQkv, seed=115, requires_grad=True)
+  calibration_fn = _ap6_calibrate(inputs)
+  state = _ap6_state(model, _ap6_config(calibration_fn, budget_ratio=1.0))
+  result = _ap6_run(state, calibration_fn)
+  assert result.observed_layers == {"to_q", "to_v"}
+  assert set(result.scores) == {"<root>:qkv"}
+  assert result.scores["<root>:qkv"] > 0
+  payload = _build_gradient_payload(model,
+                                    state["config"],
+                                    state["metas"],
+                                    state["supported_low"],
+                                    result,
+                                    auto=state["auto"],
+                                    surface=_preflight_tp_surface(model, state["config"],
+                                                                  state["ctx"]),
+                                    tp_mode="unsharded",
+                                    ctx=state["ctx"])
+  report = payload["report"]
+  assert report["high_layers"] == {}
+  assert sorted(report["low_layers"]) == ["to_k", "to_q", "to_v"]
+  assert [entry["name"] for entry in report["ineligible_groups"]] == ["<root>:qkv"]
+  assert report["ineligible_groups"][0]["reasons"] == ["to_k: unobserved_gradient"]
+  rows = {row["name"]: row for row in report["groups"]}
+  assert rows["<root>:qkv"]["eligible"] is False
+  assert rows["<root>:qkv"]["observed"] is True
+  assert rows["<root>:qkv"]["selection_reason"] == "ineligible_high_precision"
+
+
+def test_auto_precision_gradient_observed_zero_gradient_stays_eligible(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.auto_precision import _preflight_tp_surface
+  from cache_dit.quantization.auto_precision_gradient import _build_gradient_payload
+
+  _ap6_install_cpu_native(monkeypatch)
+  model, inputs = _ap6_model(_AP6ZeroGrad, seed=114, requires_grad=True)
+  calibration_fn = _ap6_calibrate(inputs)
+  state = _ap6_state(model, _ap6_config(calibration_fn))
+  result = _ap6_run(state, calibration_fn)
+  assert result.observed_layers == {"a", "b"}
+  assert result.scores["a"] > 0
+  assert result.scores["b"] == 0.0
+  assert result.report_fields["layer_observed_steps"] == {"a": 1, "b": 1}
+  payload = _build_gradient_payload(model,
+                                    state["config"],
+                                    state["metas"],
+                                    state["supported_low"],
+                                    result,
+                                    auto=state["auto"],
+                                    surface=_preflight_tp_surface(model, state["config"],
+                                                                  state["ctx"]),
+                                    tp_mode="unsharded",
+                                    ctx=state["ctx"])
+  report = payload["report"]
+  assert report["ineligible_groups"] == []
+  assert report["high_layers"] == {"a": "float8_per_row"}
+  assert sorted(report["low_layers"]) == ["b"]
+  rows = {row["name"]: row for row in report["groups"]}
+  assert rows["b"]["eligible"] is True
+  assert rows["b"]["observed"] is True
+  assert rows["b"]["score"] == 0.0
+
+
+def test_auto_precision_gradient_stochastic_root_aligns(monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap6_install_cpu_native(monkeypatch)
+  for steps in (1, 2):
+    model, inputs = _ap6_model(_AP6Noisy, seed=113)
+    calibration_fn = _ap6_calibrate(inputs)
+    state = _ap6_state(model, _ap6_config(calibration_fn, gradient_steps=steps))
+    result = _ap6_run(state, calibration_fn)
+    report = result.report_fields
+    assert report["reference_grad_alignment_rel_l2"] == 0.0
+    assert report["signaled_steps"] == steps
+    assert len(report["consistency_per_step"]) == steps
+    assert all(0.95 <= value <= 1.05 for value in report["consistency_per_step"])
+    assert 0.95 <= report["consistency"] <= 1.05
+    assert result.observed_layers == {"a", "b"}
+
+
+def test_auto_precision_gradient_rng_saved_after_replay_recording(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization import auto_precision_gradient as gradient
+
+  _ap6_install_cpu_native(monkeypatch)
+  model, inputs = _ap6_model(_AP6Single)
+  events: list[str] = []
+  original_record = gradient._record_replay
+  original_save = gradient._GradientPhaseRunner._save_rng
+
+  def _spy_record(value, path):
+    events.append("record")
+    return original_record(value, path)
+
+  def _spy_save(self):
+    events.append("save")
+    assert self._replay_args is not None
+    assert gradient._replay_devices(self._replay_args) == {inputs.device}
+    return original_save(self)
+
+  monkeypatch.setattr(gradient, "_record_replay", _spy_record)
+  monkeypatch.setattr(gradient._GradientPhaseRunner, "_save_rng", _spy_save)
+  runner = _ap6_runner(model, _ap6_calibrate(inputs))
+  reference = runner.run("reference")
+  assert events.count("save") == 1
+  assert events.index("save") > events.index("record")
+  assert runner._rng_cpu is not None
+  reference.release()
 
 
 def test_auto_precision_gradient_cpu_endpoint_counterproof() -> None:
