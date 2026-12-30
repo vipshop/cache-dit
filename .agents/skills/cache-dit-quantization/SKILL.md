@@ -88,6 +88,7 @@ restored = cache_dit.load(module, "path/to/cache_dit_quant/component")  # 带 co
 | `components_to_quantize` | `list[str]` 或 `{组件: {quant_type: ...}}`，跨 transformer/text_encoder/controlnet |
 | `per_tensor_fallback` | fp8 per-row/per-block 不受支持时回退 per-tensor（默认 True；仅默认 PyTorch DTensor TP / TorchAO 路径需要，native zero-DTensor TP 忽略） |
 | `precision_plan` | `{层名片段: quant_type}`，粒度最细；TorchAO 下不再依赖 `regional_quantize=True`（`regional_quantize=False` 也生效），值不允许 `bf16`（保留 BF16 用 `exclude_layers`）；native FP8/NVFP4 限各自后端类型；与 `fp8_fused_mlp`/`fp4_fused_mlp` 混格式跳过统计见 §13.3 B-5 |
+| `auto_precision` | native FP8/NVFP4 自动 role-group 混合精度；observer 可用 `score_aggregation=weighted/mean/median/max` 与 `allocator=score/density`，默认 weighted+score 保持旧计划；density 用逐层平均相对误差之和并按预算比较 first-fit 与最佳单组；报告记录 `calibration_steps`，exact plan 可持久化并重放 |
 | `calibrate_fn` / `serialize_to` | SVDQ PTQ 的校准回调与落盘路径；Ray 下 `calibrate_fn` 在每个 worker/rank 对称执行（返回值忽略，统计靠 forward hook），多 rank 落盘只由 global rank 0 写 |
 | `svdq_kwargs` | SVDQ 后端专用参数（经 `_resolve_svdq_*` 统一校验，含 `streaming`/`calibrate_precision`/`runtime_kernel`/`quantize_device`/`smooth_strategy` 等） |
 | `observer` | `QuantizationObserverConfig`（或 CLI dict），默认 `None` = 关闭；多 rank `dump()` 自动写 `<stem>.rank{r}<ext>` 原子落盘并返回真实路径 |

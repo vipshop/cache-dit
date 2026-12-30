@@ -2194,17 +2194,24 @@ def _ap2_observer_config(calibration_fn,
                          *,
                          high: str = "float8_per_row",
                          budget: float = 0.5,
-                         fp4_fused_mlp: bool = False):
+                         fp4_fused_mlp: bool = False,
+                         aggregation: str | None = None,
+                         allocator: str | None = None):
+  auto_precision = {
+    "high_quant_type": high,
+    "budget_ratio": budget,
+    "policy": "observer",
+    "calibration_fn": calibration_fn,
+  }
+  if aggregation is not None:
+    auto_precision["score_aggregation"] = aggregation
+  if allocator is not None:
+    auto_precision["allocator"] = allocator
   return QuantizeConfig(backend="cache_dit",
                         quant_type="nvfp4",
                         regional_quantize=False,
                         fp4_fused_mlp=fp4_fused_mlp,
-                        auto_precision={
-                          "high_quant_type": high,
-                          "budget_ratio": budget,
-                          "policy": "observer",
-                          "calibration_fn": calibration_fn,
-                        })
+                        auto_precision=auto_precision)
 
 
 def _ap2_fixed_config(*,
@@ -3118,6 +3125,7 @@ def test_auto_precision_result_reports_explicit_total_and_eligible_budget_fields
   assert observer_result["budget_params"] == int(0.5 * observer_result["eligible_params"])
   assert observer_result["allocator"] == "score"
   assert observer_result["aggregation"] == "weighted"
+  assert observer_result["calibration_steps"] == 1
   assert any(group["observed"] for group in observer_result["groups"])
   assert all(
     group["selection_reason"] in {
@@ -3131,6 +3139,30 @@ def test_auto_precision_result_reports_explicit_total_and_eligible_budget_fields
   assert scoped_result["budget_scope"] == "total"
   assert scoped_result["budget_base"] == scoped_result["total_params"]
   assert scoped_result["budget_params"] == int(0.5 * scoped_result["total_params"])
+
+
+def test_auto_precision_multi_step_aggregation_and_density_report(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  model, inputs = _ap2_model(seed=106)
+  calls = []
+
+  def calibrate(module=None, model=None):
+    target = module if module is not None else model
+    for _ in range(2):
+      calls.append(1)
+      _ap2_calibrate(target, inputs)
+
+  config = _ap2_observer_config(calibrate, budget=0.5, aggregation="mean", allocator="density")
+  quantize(model, config)
+  result = model._auto_precision_result
+  assert len(calls) == 2
+  assert result["calibration_steps"] == 2
+  assert result["aggregation"] == "mean"
+  assert result["allocator"] == "density"
+  assert result["groups"]
+  assert all("benefit" in group for group in result["groups"])
+  assert result["selected_params"] <= result["budget_params"]
 
 
 def test_auto_precision_budget_scope_changes_real_selection_when_high_is_ineligible(

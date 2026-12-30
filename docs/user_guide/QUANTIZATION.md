@@ -721,7 +721,14 @@ cache_dit.quantize(transformer, config)
 - Report fields distinguish the policies: `allocator="fixed_role"` means late-block
   role ordering without scores, while `allocator="score"` uses observer scores.
   `aggregation="weighted"` is the legacy `sqrt(sum(sse) / sum(sref))` aggregation;
-  fixed-role uses `aggregation="none"`. `distributed.world_size=1` describes the
+  fixed-role uses `aggregation="none"`. Observer runs may instead set
+  `score_aggregation="mean"`, `"median"`, or `"max"` to aggregate per-root-forward
+  group scores over steps with actual samples; `calibration_steps` records the number
+  of observed root forwards. `allocator="density"` ranks additive per-layer mean
+  relative-error benefit per parameter, then compares the first-fit set with the best
+  feasible single group using deterministic benefit/cost/name tie-breaking. The default
+  `score_aggregation="weighted"` and `allocator="score"` preserve the legacy plan.
+  `distributed.world_size=1` describes the
   current planning process, and `distributed.tp_mode` separately records native TP
   wrappers without claiming distributed planning support.
 - Calibration signatures and unsupported runtime surfaces are checked before mutation.

@@ -82,7 +82,7 @@ _SVDQ_FEW_SHOT_RELAX_STRATEGIES = ("fixed", "top", "auto", "stable_auto", "power
 _SVDQ_FEW_SHOT_RELAX_WARN_THRESHOLD = 3.0
 _FP4_WEIGHT_SCALE_SEARCHES = ("rtn", "4o6")
 _AUTO_PRECISION_KEYS = ("enabled", "high_quant_type", "budget_ratio", "policy", "calibration_fn",
-                        "plan_path", "budget_scope")
+                        "plan_path", "budget_scope", "score_aggregation", "allocator")
 _AUTO_PRECISION_POLICIES = ("observer", "fixed_role", "replay")
 _FP4_KWARGS_DEFAULTS: dict[str, Any] = {
   # Offline weight block-scale packing for native NVFP4 layers. It only changes the
@@ -473,8 +473,11 @@ def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
   if policy == "replay":
     if plan_path is None:
       raise ValueError("auto_precision policy='replay' requires plan_path.")
-    conflicts = sorted(provided
-                       & {"calibration_fn", "high_quant_type", "budget_ratio", "budget_scope"})
+    conflicts = sorted(
+      provided & {
+        "calibration_fn", "high_quant_type", "budget_ratio", "budget_scope", "score_aggregation",
+        "allocator"
+      })
     if conflicts:
       raise ValueError("auto_precision replay takes all plan-generation options from plan_path; "
                        f"do not also provide {conflicts}.")
@@ -498,6 +501,19 @@ def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
       raise ValueError("auto_precision['budget_scope'] must be 'eligible' or 'total', "
                        f"got {value!r}.")
     resolved["budget_scope"] = normalized
+  for key, allowed in (("score_aggregation", ("weighted", "mean", "median", "max")),
+                       ("allocator", ("score", "density"))):
+    if key not in auto_precision:
+      continue
+    if policy != "observer":
+      raise ValueError(f"auto_precision[{key!r}] requires policy='observer'.")
+    value = auto_precision[key]
+    if not isinstance(value, str):
+      raise TypeError(f"auto_precision[{key!r}] must be a str, got {type(value)}.")
+    normalized = value.strip().lower()
+    if normalized not in allowed:
+      raise ValueError(f"auto_precision[{key!r}] must be one of {allowed}, got {value!r}.")
+    resolved[key] = normalized
   if "high_quant_type" in auto_precision:
     value = auto_precision["high_quant_type"]
     if not isinstance(value, str):

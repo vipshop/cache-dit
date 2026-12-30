@@ -10,6 +10,7 @@ import inspect
 import itertools
 import math
 import re
+import statistics
 from dataclasses import dataclass
 from typing import Any
 
@@ -543,32 +544,94 @@ def build_role_groups(module: nn.Module, records: dict[str, LayerMeta],
   return groups
 
 
-def group_scores(groups: list[RoleGroup], stats: dict[str, dict[str, float]]) -> dict[str, float]:
-  """Compute ``sqrt(sum(sse) / sum(sref))`` per role group."""
-
+def _scores_for_step(
+  groups: list[RoleGroup],
+  stats: dict[str, dict[str, float]],
+) -> tuple[dict[str, float], set[str]]:
   scores: dict[str, float] = {}
-  missing: list[str] = []
+  observed: set[str] = set()
   for group in groups:
-    sse = 0.0
-    sref = 0.0
-    observed = False
-    for name in group.layer_names:
-      entry = stats.get(name)
-      if entry is None:
-        continue
-      observed = True
-      sse += entry["sse"]
-      sref += entry["sref"]
-    if observed and sref > 0.0:
+    entries = [stats[name] for name in group.layer_names if stats.get(name, {}).get("sref", 0) > 0]
+    if entries:
+      observed.add(group.name)
+      sse = math.fsum(entry["sse"] for entry in entries)
+      sref = math.fsum(entry["sref"] for entry in entries)
       scores[group.name] = math.sqrt(sse / sref)
     else:
       scores[group.name] = 0.0
-      missing.append(group.name)
+  return scores, observed
+
+
+def _warn_unobserved(groups: list[RoleGroup], observed: set[str]) -> None:
+  missing = [group.name for group in groups if group.name not in observed]
   if missing:
     logger.warning(
       "[auto_precision] %d role group(s) had no observer samples and receive "
       "score 0: %s.", len(missing), missing[:5])
+
+
+def group_scores(groups: list[RoleGroup], stats: dict[str, dict[str, float]]) -> dict[str, float]:
+  """Compute ``sqrt(sum(sse) / sum(sref))`` per role group."""
+
+  scores, observed = _scores_for_step(groups, stats)
+  _warn_unobserved(groups, observed)
   return scores
+
+
+def aggregate_group_scores(groups: list[RoleGroup],
+                           step_stats: list[dict[str, dict[str, float]]],
+                           aggregation: str = "weighted") -> dict[str, float]:
+  """Aggregate per-root-forward observer statistics without treating missing steps as zeros.
+
+  :param groups: Atomic role groups used for allocation.
+  :param step_stats: Per-forward raw ``sse/sref`` accumulators.
+  :param aggregation: ``weighted``, ``mean``, ``median`` or ``max``.
+  :returns: One deterministic score per role group.
+  """
+  if aggregation not in ("weighted", "mean", "median", "max"):
+    raise ValueError(f"Unknown auto_precision score_aggregation {aggregation!r}.")
+  if aggregation == "weighted":
+    combined: dict[str, dict[str, float]] = {}
+    for stats in step_stats:
+      for name, entry in stats.items():
+        row = combined.setdefault(name, {"sse": 0.0, "sref": 0.0})
+        row["sse"] += entry["sse"]
+        row["sref"] += entry["sref"]
+    return group_scores(groups, combined)
+  per_step = [_scores_for_step(groups, stats) for stats in step_stats]
+  observed = set().union(*(seen for _scores, seen in per_step)) if per_step else set()
+  scores: dict[str, float] = {}
+  for group in groups:
+    values = [
+      scores_by_group[group.name] for scores_by_group, seen in per_step if group.name in seen
+    ]
+    if not values:
+      scores[group.name] = 0.0
+    elif aggregation == "mean":
+      scores[group.name] = math.fsum(values) / len(values)
+    elif aggregation == "median":
+      scores[group.name] = float(statistics.median(values))
+    else:
+      scores[group.name] = max(values)
+  _warn_unobserved(groups, observed)
+  return scores
+
+
+def group_benefits(groups: list[RoleGroup],
+                   step_stats: list[dict[str, dict[str, float]]]) -> dict[str, float]:
+  """Sum per-layer mean relative errors, an additive benefit for density allocation."""
+  benefits: dict[str, float] = {}
+  for group in groups:
+    layer_benefits = []
+    for name in group.layer_names:
+      values = [
+        math.sqrt(stats[name]["sse"] / stats[name]["sref"]) for stats in step_stats
+        if stats.get(name, {}).get("sref", 0) > 0
+      ]
+      if values:
+        layer_benefits.append(math.fsum(values) / len(values))
+    benefits[group.name] = math.fsum(layer_benefits)
+  return benefits
 
 
 def _block_index(group: RoleGroup) -> int:
@@ -586,14 +649,30 @@ def fixed_role_key(group: RoleGroup) -> tuple[int, int, str]:
   return (-_block_index(group), _ROLE_PRIORITY.get(group.role, 4), group.name)
 
 
-def select_groups(groups: list[RoleGroup],
-                  budget_ratio: float,
-                  score_by_group: dict[str, float] | None = None,
-                  policy: str = "observer",
-                  *,
-                  eligible_groups: list[RoleGroup] | None = None,
-                  budget_scope: str = "eligible") -> tuple[list[RoleGroup], int, int]:
-  """Greedy first-fit selection with independently explicit candidates and budget base.
+def _density_is_better(candidate: list[RoleGroup], candidate_benefit: float,
+                       incumbent: list[RoleGroup], incumbent_benefit: float) -> bool:
+  if candidate_benefit != incumbent_benefit:
+    return candidate_benefit > incumbent_benefit
+  candidate_cost = sum(group.num_params for group in candidate)
+  incumbent_cost = sum(group.num_params for group in incumbent)
+  if candidate_cost != incumbent_cost:
+    return candidate_cost < incumbent_cost
+  candidate_names = sorted(group.name for group in candidate)
+  incumbent_names = sorted(group.name for group in incumbent)
+  return candidate_names < incumbent_names
+
+
+def select_groups(
+    groups: list[RoleGroup],
+    budget_ratio: float,
+    score_by_group: dict[str, float] | None = None,
+    policy: str = "observer",
+    *,
+    eligible_groups: list[RoleGroup] | None = None,
+    budget_scope: str = "eligible",
+    allocator: str = "score",
+    benefit_by_group: dict[str, float] | None = None) -> tuple[list[RoleGroup], int, int]:
+  """Select role groups under a parameter budget with deterministic tie-breaking.
 
   :param groups: All low-supported role groups; also the budget base for ``scope='total'``.
   :param budget_ratio: Fraction of the selected budget base available for high precision.
@@ -601,25 +680,47 @@ def select_groups(groups: list[RoleGroup],
   :param policy: Allocation ordering policy.
   :param eligible_groups: High-precision candidates; defaults to ``groups``.
   :param budget_scope: ``eligible`` budgets from candidates, ``total`` from all groups.
+  :param allocator: ``score`` preserves legacy ordering; ``density`` optimizes additive benefit.
+  :param benefit_by_group: Additive per-group benefits required by density allocation.
   :returns: ``(selected_groups, integer_budget_params, selected_params)``.
   """
   if budget_scope not in ("eligible", "total"):
     raise ValueError(f"Unknown auto_precision budget_scope {budget_scope!r}.")
+  if allocator not in ("score", "density"):
+    raise ValueError(f"Unknown auto_precision allocator {allocator!r}.")
   candidates = groups if eligible_groups is None else eligible_groups
   budget_groups = candidates if budget_scope == "eligible" else groups
   total_params = sum(group.num_params for group in budget_groups)
   budget = budget_ratio * total_params
   if policy == "fixed_role":
+    if allocator != "score":
+      raise ValueError("fixed_role selection only supports allocator='score'.")
     ordered = sorted(candidates, key=fixed_role_key)
-  else:
+  elif allocator == "score":
     scores = score_by_group or {}
     ordered = sorted(candidates, key=lambda g: (-scores.get(g.name, 0.0), g.name))
+  else:
+    if benefit_by_group is None:
+      raise ValueError("allocator='density' requires additive benefit_by_group values.")
+    ordered = sorted(candidates,
+                     key=lambda g:
+                     (-benefit_by_group.get(g.name, 0.0) / max(g.num_params, 1), g.name))
   selected: list[RoleGroup] = []
   used = 0
   for group in ordered:
     if used + group.num_params <= budget + 1e-9:
       selected.append(group)
       used += group.num_params
+  if allocator == "density":
+    selected_benefit = math.fsum(benefit_by_group.get(group.name, 0.0) for group in selected)
+    for group in candidates:
+      if group.num_params > budget + 1e-9:
+        continue
+      single_benefit = benefit_by_group.get(group.name, 0.0)
+      if _density_is_better([group], single_benefit, selected, selected_benefit):
+        selected = [group]
+        selected_benefit = single_benefit
+    used = sum(group.num_params for group in selected)
   return selected, int(budget), int(used)
 
 
@@ -628,7 +729,8 @@ def _group_payload(groups: list[RoleGroup],
                    selected_names: set[str],
                    *,
                    ineligible_reasons: dict[str, list[str]] | None = None,
-                   observed_layers: set[str] | None = None) -> list[dict[str, Any]]:
+                   observed_layers: set[str] | None = None,
+                   benefits: dict[str, float] | None = None) -> list[dict[str, Any]]:
   payload = []
   ineligible_reasons = ineligible_reasons or {}
   for group in groups:
@@ -644,28 +746,22 @@ def _group_payload(groups: list[RoleGroup],
       selection_reason = "unobserved_zero_score"
     else:
       selection_reason = "budget_exhausted"
-    payload.append({
-      "name":
-      group.name,
-      "role":
-      group.role,
-      "layer_names":
-      list(group.layer_names),
-      "num_params":
-      group.num_params,
-      "score":
-      None if scores is None else scores.get(group.name, 0.0),
-      "selected":
-      selected,
-      "eligible":
-      not reasons,
-      "observed":
-      observed,
+    row = {
+      "name": group.name,
+      "role": group.role,
+      "layer_names": list(group.layer_names),
+      "num_params": group.num_params,
+      "score": None if scores is None else scores.get(group.name, 0.0),
+      "selected": selected,
+      "eligible": not reasons,
+      "observed": observed,
       "reason": (reasons[0] if reasons else
                  ("unobserved_zero_score" if observed is False else None)),
-      "selection_reason":
-      selection_reason,
-    })
+      "selection_reason": selection_reason,
+    }
+    if benefits is not None:
+      row["benefit"] = benefits.get(group.name, 0.0)
+    payload.append(row)
   return payload
 
 
@@ -708,6 +804,44 @@ def _safe_detach_observer(observer: QuantizeObserver | None, *, clear_refs: bool
     observer.detach(clear_refs=clear_refs)
   except Exception:
     logger.exception("[auto_precision] failed to detach observer during cleanup.")
+
+
+def _install_observer_step_hooks(
+  module: nn.Module,
+  observer: QuantizeObserver,
+) -> tuple[list[dict[str, dict[str, float]]], list[Any]]:
+  """Capture per-root-forward observer deltas without changing the public observer lifecycle.
+
+  :param module: Root module whose forward boundaries define calibration steps.
+  :param observer: Private auto-precision observer with cumulative statistics.
+  :returns: Per-step raw statistics and removable root hook handles.
+  """
+  step_stats: list[dict[str, dict[str, float]]] = []
+  snapshots: list[dict[str, dict[str, float]]] = []
+
+  def pre_forward(_module, _args) -> None:
+    snapshots.append(observer.error_stats())
+
+  def post_forward(_module, _args, _output) -> None:
+    before = snapshots.pop()
+    after = observer.error_stats()
+    delta: dict[str, dict[str, float]] = {}
+    for name, entry in after.items():
+      previous = before.get(name, {"sse": 0.0, "sref": 0.0})
+      sse = entry["sse"] - previous["sse"]
+      sref = entry["sref"] - previous["sref"]
+      if sse < 0.0 or sref < 0.0:
+        raise RuntimeError(f"auto_precision observer statistics went backwards for {name!r}.")
+      if sref > 0.0:
+        delta[name] = {"sse": sse, "sref": sref}
+    if delta:
+      step_stats.append(delta)
+
+  handles = [
+    module.register_forward_pre_hook(pre_forward),
+    module.register_forward_hook(post_forward),
+  ]
+  return step_stats, handles
 
 
 def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
@@ -884,14 +1018,20 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
     quantized_map = {name: module.get_submodule(name) for name in low_q}
     attach_refs = {name: refs[name] for name in low_q if name in refs}
     observer.attach(module, attach_refs, quantized_linears=quantized_map)
+    step_stats, step_hooks = _install_observer_step_hooks(module, observer)
     try:
       _invoke_calibration_callback(calibration_fn, module, calibration_plan, policy=policy)
       if not observer.has_samples():
         raise RuntimeError(
           "auto_precision calibration_fn did not run any observed quantized layer; no observer "
           "samples were collected.")
+      if not step_stats:
+        raise RuntimeError(
+          "auto_precision calibration collected layer samples but no root-forward step statistics.")
       stats = observer.error_stats()
     finally:
+      for handle in step_hooks:
+        handle.remove()
       _safe_detach_observer(observer, clear_refs=False)
     low_set = set(low_q)
     groups = build_role_groups(module, metas, low_set)
@@ -910,14 +1050,19 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
                        reasons[0])
         continue
       eligible_groups.append(group)
-    scores = group_scores(groups, stats)
+    aggregation = auto.get("score_aggregation", "weighted")
+    allocator = auto.get("allocator", "score")
+    scores = aggregate_group_scores(groups, step_stats, aggregation)
+    benefits = group_benefits(groups, step_stats) if allocator == "density" else None
     budget_scope = auto.get("budget_scope", "eligible")
     selected, budget_params, selected_params = select_groups(groups,
                                                              budget_ratio,
                                                              scores,
                                                              policy="observer",
                                                              eligible_groups=eligible_groups,
-                                                             budget_scope=budget_scope)
+                                                             budget_scope=budget_scope,
+                                                             allocator=allocator,
+                                                             benefit_by_group=benefits)
     selected_names = {name for group in selected for name in group.layer_names}
     high_names = sorted(selected_names)
     total_params = sum(group.num_params for group in groups)
@@ -1002,9 +1147,11 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
         "reasons": reasons,
       } for name, reasons in sorted(ineligible_reasons.items())],
       "allocator":
-      "score",
+      allocator,
       "aggregation":
-      "weighted",
+      aggregation,
+      "calibration_steps":
+      len(step_stats),
       "distributed": {
         "world_size": 1,
         "selection_rank": 0,
@@ -1016,7 +1163,8 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
                      scores, {group.name
                               for group in selected},
                      ineligible_reasons=ineligible_reasons,
-                     observed_layers=set(stats)),
+                     observed_layers=set(stats),
+                     benefits=benefits),
     }
     _attach_exact_plan(module,
                        metas,
@@ -1048,8 +1196,10 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
 
 __all__ = [
   "RoleGroup",
+  "aggregate_group_scores",
   "build_role_groups",
   "fixed_role_key",
+  "group_benefits",
   "group_scores",
   "preflight_tp_overlap_sessions",
   "run_auto_precision",
