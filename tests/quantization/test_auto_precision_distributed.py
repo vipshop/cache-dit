@@ -1695,6 +1695,41 @@ def _worker_malformed_tp_group(rank: int, out_dir: Path) -> dict:
   return result
 
 
+def _worker_mixed_topology(rank: int, out_dir: Path) -> dict:
+  """Half the world resolves a native TP subgroup while the other half stays on the world group."""
+
+  import torch.distributed as dist
+
+  from cache_dit.distributed.tensor_parallel import TPGroupRuntime
+  from cache_dit.quantization import quantize
+
+  del out_dir
+  result: dict = {}
+  with _GlooGroup(timeout=30) as group:
+    assert group.world_size == 4
+    first = dist.new_group([0, 1])
+    dist.new_group([2, 3])
+    if rank < 2:
+      runtime = TPGroupRuntime(first)
+      weights = _tp_weights(seed=2024, dim=8)
+      _install_cpu_native()
+      model = _TpModel(runtime, weights).to(torch.bfloat16).eval()
+    else:
+      _install_cpu_native()
+      model = _oracle_model(seed=5150)
+    failure = None
+    try:
+      quantize(model, _fixed_config(high="float8_per_row", budget=0.6))
+    except BaseException as exc:
+      failure = exc
+    assert isinstance(failure, RuntimeError), failure
+    message = str(failure)
+    assert "S0-bootstrap" in message, message
+    assert "GroupResolutionMismatch" in message, message
+    result["mixed_topology_error"] = message
+  return result
+
+
 _CASES = {
   "statistics_oracle": _worker_statistics_oracle,
   "stage_failures": _worker_stage_failures,
@@ -1704,6 +1739,7 @@ _CASES = {
   "context_parallel": _worker_context_parallel,
   "save_load_replay": _worker_save_load_replay,
   "two_tp_subgroups": _worker_two_tp_subgroups,
+  "mixed_topology": _worker_mixed_topology,
   "malformed_tp_group": _worker_malformed_tp_group,
 }
 
@@ -2025,6 +2061,101 @@ def test_auto_precision_accept_selection_requires_matching_low_type(
   with pytest.raises(ValueError, match="does not match the locally configured base type"):
     _accept_selection(model, payload, metas, surface, config=config)
   assert not hasattr(model, "_auto_precision_plan")
+
+
+def test_auto_precision_group_partition_problems() -> None:
+  """Only a complete, disjoint partition of the world ranks into subgroups is accepted."""
+
+  from cache_dit.quantization.auto_precision_distributed import _group_partition_problems
+
+  world = (0, 1, 2, 3)
+  world_only = [{"rank": rank, "group_name": None, "members": None} for rank in world]
+  assert _group_partition_problems(world_only, world) == []
+  subgroups = [
+    {
+      "rank": 0,
+      "group_name": "1",
+      "members": [0, 1]
+    },
+    {
+      "rank": 1,
+      "group_name": "1",
+      "members": [0, 1]
+    },
+    {
+      "rank": 2,
+      "group_name": "2",
+      "members": [2, 3]
+    },
+    {
+      "rank": 3,
+      "group_name": "2",
+      "members": [2, 3]
+    },
+  ]
+  assert _group_partition_problems(subgroups, world) == []
+
+  mixed = [
+    subgroups[0],
+    subgroups[1],
+    {
+      "rank": 2,
+      "group_name": None,
+      "members": None
+    },
+    {
+      "rank": 3,
+      "group_name": None,
+      "members": None
+    },
+  ]
+  problems = _group_partition_problems(mixed, world)
+  assert problems and "stay on the world group" in problems[0]
+  assert "[0, 1]" in problems[0] and "[2, 3]" in problems[0]
+
+  renamed = [dict(entry) for entry in subgroups]
+  renamed[1]["group_name"] = "other"
+  problems = _group_partition_problems(renamed, world)
+  assert any("report different group names" in problem for problem in problems), problems
+
+  overlapping = [
+    {
+      "rank": 0,
+      "group_name": "a",
+      "members": [0, 1]
+    },
+    {
+      "rank": 1,
+      "group_name": "a",
+      "members": [0, 1]
+    },
+    {
+      "rank": 2,
+      "group_name": "b",
+      "members": [1, 2]
+    },
+    {
+      "rank": 3,
+      "group_name": "b",
+      "members": [1, 2]
+    },
+  ]
+  problems = _group_partition_problems(overlapping, world)
+  assert any("only the members of a group may report it" in problem for problem in problems)
+  assert any("resolve more than one planning group" in problem for problem in problems)
+  assert any("leaving" in problem for problem in problems), problems
+
+
+def test_auto_precision_mixed_world_and_subgroup_resolution_fails_symmetrically(
+    tmp_path: Path) -> None:
+  """Ranks split between a TP subgroup and the world group fail together, not at PG timeout."""
+
+  results = _run_case(tmp_path, "mixed_topology", nproc=4)
+  for rank in range(1, 4):
+    assert results[rank]["mixed_topology_error"] == results[0]["mixed_topology_error"], rank
+  message = results[0]["mixed_topology_error"]
+  assert "stay on the world group" in message
+  assert "[0, 1]" in message and "[2, 3]" in message
 
 
 if __name__ == "__main__":

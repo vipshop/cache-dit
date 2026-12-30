@@ -339,7 +339,9 @@ class BlockDispatchInstaller:
     :returns: Number of residual markers removed by the outermost level, else zero.
     """
     local.depth = depth
-    assert local.depth >= 0, "cache v2 calibration suspension depth went negative."
+    if local.depth < 0:
+      raise RuntimeError(f"cache v2 calibration suspension depth went negative on "
+                         f"{self.transformer.__class__.__name__}: previous depth {depth}.")
     if not outermost:
       return 0
     stack = getattr(local, "forward_suspended", None)

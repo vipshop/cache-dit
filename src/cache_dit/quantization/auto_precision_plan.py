@@ -334,7 +334,45 @@ def _validate_plan_binding(module: nn.Module, config: Any, plan: Mapping[str, An
   if recipe != resolved["fp4_kwargs"]:
     raise ValueError(f"Auto-precision FP4 recipe mismatch: plan={resolved['fp4_kwargs']}, "
                      f"config={recipe}.")
+  _validate_plan_exclusions(resolved, config)
   return resolved
+
+
+def _validate_plan_exclusions(plan: Mapping[str, Any], config: Any) -> None:
+  """Bind the recorded exclude patterns to the config that replays the plan.
+
+  :param plan: Schema-validated exact plan.
+  :param config: Config replaying the plan.
+  :raises ValueError: When the plan and the replay config disagree on the exclude patterns.
+  """
+
+  report = plan.get("report")
+  if not isinstance(report, Mapping) or "exclude_layers" not in report:
+    return
+  planned = report.get("exclude_layers")
+  if planned is None:
+    planned = []
+  if not isinstance(planned, list) or any(not isinstance(item, str) for item in planned):
+    raise ValueError("Auto-precision plan report exclude_layers must be a list of patterns.")
+  configured = list(getattr(config, "exclude_layers", None) or [])
+  if sorted(planned) != sorted(configured):
+    raise ValueError(
+      "Auto-precision plan exclude_layers mismatch: plan="
+      f"{sorted(planned)}, config={sorted(configured)}. The exact plan records the exclude "
+      "patterns it was built with, so replay must pass the same exclude_layers (order does not "
+      "matter) or drop them from the replay config.")
+
+
+def _recorded_high_type(plan: Mapping[str, Any]) -> str | None:
+  """Return the high precision type a plan was generated with, when it recorded one."""
+
+  report = plan.get("report")
+  if not isinstance(report, Mapping):
+    return None
+  recorded = report.get("high_quant_type")
+  if not isinstance(recorded, str) or not recorded.strip():
+    return None
+  return recorded.strip().lower()
 
 
 def validate_auto_precision_plan(module: nn.Module,
@@ -363,6 +401,10 @@ def validate_auto_precision_plan(module: nn.Module,
     raise ValueError("Auto-precision candidate fingerprint mismatch; layer geometry or support "
                      "metadata changed.")
   recorded = resolved["layer_metadata"]
+  recorded_high_type = _recorded_high_type(resolved)
+  high_metas: dict[str, Any] | None = None
+  if recorded_high_type not in (None, "bf16"):
+    high_metas = collect_auto_meta(module, config, low_type, recorded_high_type)
   for name, meta in sorted(metas.items()):
     entry = recorded.get(name)
     if entry is None:
@@ -376,6 +418,11 @@ def validate_auto_precision_plan(module: nn.Module,
       "tp_size": int(meta.tp_size),
       "has_bias": bool(meta.has_bias),
     }
+    if recorded_high_type == "bf16":
+      actual["high_reason"] = None
+    elif high_metas is not None:
+      actual["high_reason"] = (high_metas[name].high_reason
+                               if name in high_metas else "layer is missing")
     drifted = {key: (entry[key], value) for key, value in actual.items() if entry[key] != value}
     if drifted:
       raise ValueError(f"Auto-precision layer {name!r} metadata changed; replay refused: "

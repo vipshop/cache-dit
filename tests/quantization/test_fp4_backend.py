@@ -3562,17 +3562,29 @@ def test_auto_precision_unused_fp4_recipe_is_empty_when_no_nvfp4_is_selected(
     }
 
   monkeypatch.setattr(auto_precision, "collect_auto_meta", collect_without_nvfp4_support)
-  model, _ = _ap2_model(seed=105)
-  config = QuantizeConfig(backend="cache_dit",
+
+  def _config(fp4_kwargs):
+    return QuantizeConfig(backend="cache_dit",
                           quant_type="float8_per_row",
                           regional_quantize=False,
-                          fp4_kwargs={"weight_scale_search": "4o6"},
+                          fp4_kwargs=fp4_kwargs,
                           auto_precision={
                             "policy": "fixed_role",
                             "high_quant_type": "nvfp4",
                             "budget_ratio": 0.5,
                           })
-  quantize(model, config)
+
+  # A plan without any NVFP4 layer records an empty recipe only when the config does not ask for
+  # one: an explicit NVFP4 recipe with no NVFP4 layer must fail at plan generation.
+  model, _ = _ap2_model(seed=105)
+  with pytest.raises(ValueError,
+                     match="fp4_kwargs requires at least one NVFP4 layer in the "
+                     "exact plan"):
+    quantize(model, _config({"weight_scale_search": "4o6"}))
+  assert not hasattr(model, "_auto_precision_plan")
+
+  model, _ = _ap2_model(seed=105)
+  quantize(model, _config(None))
   assert model._auto_precision_result["high_layers"] == {}
   assert model._auto_precision_plan["fp4_kwargs"] == {}
   assert set(model._auto_precision_result["low_layers"]) == set(
@@ -4054,3 +4066,310 @@ def test_auto_precision_mixed_model_keeps_supported_wrappers_outside_calibration
     assert torch.isfinite(first).all() and torch.isfinite(second).all()
   finally:
     cache_dit.disable_cache(adapter)
+
+
+def _ap2_plan_config(policy: str,
+                     *,
+                     low: str,
+                     high: str,
+                     budget: float,
+                     fp4_kwargs,
+                     calibration_fn=None):
+  """Build one auto-precision config with an explicit low/high family and FP4 recipe."""
+
+  auto_precision = {
+    "policy": policy,
+    "high_quant_type": high,
+    "budget_ratio": budget,
+  }
+  if calibration_fn is not None:
+    auto_precision["calibration_fn"] = calibration_fn
+  return QuantizeConfig(backend="cache_dit",
+                        quant_type=low,
+                        regional_quantize=False,
+                        fp4_kwargs=fp4_kwargs,
+                        auto_precision=auto_precision)
+
+
+@pytest.mark.parametrize("policy", ["fixed_role", "observer"])
+@pytest.mark.parametrize(
+  "low,high,budget,plan_fails",
+  [
+    ("nvfp4", "float8_per_row", 1.0, False),
+    ("nvfp4", "float8_per_row", 0.01, False),
+    ("float8_per_row", "nvfp4", 1.0, False),
+    ("float8_per_row", "nvfp4", 0.01, True),
+  ],
+)
+def test_auto_precision_generated_plan_replays_with_the_same_fp4_recipe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str, low: str, high: str,
+    budget: float, plan_fails: bool) -> None:
+  """A plan generated from a config replays with that same config for every budget direction."""
+
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+
+  recipe = {"weight_scale_search": "4o6"}
+  model, inputs = _ap2_model(seed=107)
+  calibrate = None if policy == "fixed_role" else (
+    lambda module=None, model=None: _ap2_calibrate(module if module is not None else model, inputs))
+  config = _ap2_plan_config(policy,
+                            low=low,
+                            high=high,
+                            budget=budget,
+                            fp4_kwargs=recipe,
+                            calibration_fn=calibrate)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+
+  if plan_fails:
+    # No NVFP4 layer in the produced plan: an explicit NVFP4 recipe must fail at plan time with
+    # the same error replay would raise, not be dropped silently.
+    with pytest.raises(ValueError,
+                       match="fp4_kwargs requires at least one NVFP4 layer in the exact plan"):
+      quantize(model, config)
+    _ap2_assert_unchanged(model, snapshot, inputs, expected)
+    assert not hasattr(model, "_auto_precision_plan")
+    return
+
+  quantize(model, config)
+  plan = model._auto_precision_plan
+  assert plan["fp4_kwargs"] == recipe
+  assert model._quantize_config.get_fp4_kwargs() == recipe
+  assert set(plan["high_layers"]) | set(plan["low_layers"]) == set(plan["supported_low_layers"])
+  path = tmp_path / f"{policy}_{low}_{budget}.json"
+  dump_auto_precision_plan(path, plan)
+  with torch.no_grad():
+    produced = model(inputs).clone()
+
+  replay_model, _ = _ap2_model(seed=107)
+  replay_config = QuantizeConfig(backend="cache_dit",
+                                 quant_type=low,
+                                 regional_quantize=False,
+                                 fp4_kwargs=recipe,
+                                 auto_precision={
+                                   "policy": "replay",
+                                   "plan_path": str(path),
+                                 })
+  quantize(replay_model, replay_config)
+  assert replay_model._auto_precision_plan == plan
+  assert replay_model._quantize_config.get_fp4_kwargs() == recipe
+  assert replay_model._auto_precision_result["high_layers"] == plan["high_layers"]
+  assert replay_model._auto_precision_result["low_layers"] == plan["low_layers"]
+  with torch.no_grad():
+    assert torch.equal(replay_model(inputs), produced)
+
+
+def test_auto_precision_plan_high_type_derivation() -> None:
+  """The high type comes from the plan high layers; mixed families are refused."""
+
+  from cache_dit.quantization.auto_precision import _plan_high_type
+
+  assert _plan_high_type({"high_layers": {}}) == "bf16"
+  assert _plan_high_type({"high_layers": {"a": "bf16"}}) == "bf16"
+  assert _plan_high_type({"high_layers": {"a": "float8_per_row"}}) == "float8_per_row"
+  assert _plan_high_type({"high_layers": {"a": "nvfp4", "b": "nvfp4"}}) == "nvfp4"
+  with pytest.raises(ValueError, match="mixes bf16 high layers"):
+    _plan_high_type({"high_layers": {"a": "bf16", "b": "float8_per_row"}})
+  with pytest.raises(ValueError, match="2 native high precision types"):
+    _plan_high_type({"high_layers": {"a": "nvfp4", "b": "float8_per_row"}})
+
+
+def test_auto_precision_plan_payload_rejects_tampered_report(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """A broadcast report that disagrees with the exact plan cannot reach S4/S5."""
+
+  import copy
+
+  from cache_dit.quantization.auto_precision import _validate_plan_payload
+
+  _ap2_install_cpu_native(monkeypatch)
+  model, _ = _ap2_model(seed=109)
+  quantize(model, _ap2_fixed_config(budget=0.5))
+  payload = {
+    "plan": copy.deepcopy(model._auto_precision_plan),
+    "report": copy.deepcopy(model._auto_precision_result),
+  }
+  _validate_plan_payload(payload)
+
+  def _mutate(target, mutate, needle):
+    tampered = copy.deepcopy(target)
+    mutate(tampered)
+    with pytest.raises(ValueError, match=needle):
+      _validate_plan_payload(tampered)
+
+  _mutate(payload, lambda tp: tp["report"].__setitem__("high_quant_type", "bf16"),
+          "does not match the high precision type")
+  _mutate(payload, lambda tp: tp["report"].__setitem__("low_quant_type", "float8_per_block"),
+          "report low_quant_type")
+  _mutate(payload, lambda tp: tp["report"].__setitem__("policy", "replay"),
+          "report policy must be one of")
+  _mutate(payload, lambda tp: tp["report"].__setitem__("exclude_layers", "bogus"),
+          "exclude_layers must be a list of exclude patterns")
+  _mutate(payload, lambda tp: tp["report"].__setitem__("exclude_layers", ["blocks.0"]),
+          "do not match the exact plan report")
+  _mutate(payload, lambda tp: tp["report"].__setitem__("budget_ratio", float("inf")),
+          "budget_ratio must be finite")
+  _mutate(payload, lambda tp: tp["report"]["groups"][0].__setitem__("score", float("nan")),
+          "must be finite")
+  _mutate(payload, lambda tp: tp["report"]["groups"][0].__setitem__("num_params", -1),
+          "non-negative integer")
+
+
+def test_auto_precision_finish_uses_plan_high_type_not_report(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """S5 derives the high type from the plan, so a tampered report cannot skip the high pass."""
+
+  from cache_dit.quantization import auto_precision
+
+  _ap2_install_cpu_native(monkeypatch)
+  original_publish = auto_precision._publish_plan
+
+  def _tampered_publish(*args, **kwargs):
+    payload = original_publish(*args, **kwargs)
+    payload["report"]["high_quant_type"] = "bf16"
+    payload["plan"]["report"]["high_quant_type"] = "bf16"
+    return payload
+
+  monkeypatch.setattr(auto_precision, "_publish_plan", _tampered_publish)
+  monkeypatch.setattr(auto_precision, "_validate_plan_payload", lambda payload: None)
+  model, inputs = _ap2_model(seed=113)
+  quantize(model, _ap2_fixed_config(high="float8_per_row", budget=0.5))
+  plan = model._auto_precision_plan
+  assert plan["high_layers"]
+  for name in plan["high_layers"]:
+    layer = model.get_submodule(name)
+    assert isinstance(layer, _AP2FakeQuantLinear), (name, type(layer).__name__)
+    assert layer.tag.startswith("fp8"), (name, layer.tag)
+  with torch.no_grad():
+    assert torch.isfinite(model(inputs)).all()
+
+
+def test_auto_precision_cross_thread_calibration_forward_is_rejected(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """A calibration forward on another thread installs cache v2 behind the suspension."""
+
+  import threading
+
+  import cache_dit
+  from cache_dit.caching.block_adapters import BlockAdapterRegister
+  from cache_dit.caching.v2.installer import BlockDispatchInstaller
+
+  _ap2_install_cpu_native(monkeypatch)
+  transformer, inputs = _normalized_cache_v2_fixture("dit")
+  adapter = BlockAdapterRegister.get_adapter(transformer)
+  observed: list[str] = []
+
+  def _calibrate(module):
+    with torch.no_grad():
+      module(**inputs)
+    observed.append("main")
+
+    def _worker():
+      with torch.no_grad():
+        module(**inputs)
+      observed.append("worker")
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join()
+
+  with pytest.raises(RuntimeError, match="no longer pending") as exc:
+    cache_dit.enable_cache(adapter,
+                           cache_config=_cache_v2_config(),
+                           quantize_config=_cache_v2_observer_config(_calibrate))
+  installer = transformer._cache_dit_v2_installer
+  assert isinstance(installer, BlockDispatchInstaller)
+  assert installer.installed is True
+  assert observed == ["main", "worker"]
+  assert "installed=True" in str(exc.value)
+  assert "calling thread" in str(exc.value)
+
+
+def test_auto_precision_replay_rejects_recorded_high_reason_drift(monkeypatch: pytest.MonkeyPatch,
+                                                                  tmp_path: Path) -> None:
+  """The recorded high_support reason decides eligibility, so drift must refuse replay."""
+
+  import json
+
+  _ap2_install_cpu_native(monkeypatch)
+  model, _ = _ap2_model(seed=117)
+  quantize(model, _ap2_fixed_config(high="float8_per_row", budget=0.5))
+  plan = model._auto_precision_plan
+  tampered = json.loads(json.dumps(plan))
+  name = sorted(plan["candidate_layers"])[0]
+  tampered["layer_metadata"][name]["high_reason"] = "recorded drift"
+  path = tmp_path / "drifted_high_reason.json"
+  path.write_text(json.dumps(tampered, sort_keys=True), encoding="utf-8")
+  replay_model, _ = _ap2_model(seed=117)
+  with pytest.raises(ValueError, match="metadata changed") as exc:
+    quantize(
+      replay_model,
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     regional_quantize=False,
+                     auto_precision={
+                       "policy": "replay",
+                       "plan_path": str(path),
+                     }))
+  assert "high_reason" in str(exc.value)
+
+
+def test_auto_precision_replay_requires_matching_exclude_layers(monkeypatch: pytest.MonkeyPatch,
+                                                                tmp_path: Path) -> None:
+  """The recorded exclude patterns bind the replay config; order is not significant."""
+
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+
+  _ap2_install_cpu_native(monkeypatch)
+  excludes = ["blocks.1.attn.to_v", "proj_out"]
+  model, inputs = _ap2_model(seed=119)
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          exclude_layers=excludes,
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                          })
+  quantize(model, config)
+  plan = model._auto_precision_plan
+  assert plan["report"]["exclude_layers"] == excludes
+  assert not any("blocks.1.attn.to_v" in name or name == "proj_out"
+                 for name in plan["candidate_layers"])
+  path = tmp_path / "excluded_plan.json"
+  dump_auto_precision_plan(path, plan)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+
+  reordered, _ = _ap2_model(seed=119)
+  quantize(
+    reordered,
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   regional_quantize=False,
+                   exclude_layers=list(reversed(excludes)),
+                   auto_precision={
+                     "policy": "replay",
+                     "plan_path": str(path),
+                   }))
+  with torch.no_grad():
+    assert torch.equal(reordered(inputs), expected)
+
+  mismatched, _ = _ap2_model(seed=119)
+  with pytest.raises(ValueError, match="exclude_layers mismatch") as exc:
+    quantize(
+      mismatched,
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     regional_quantize=False,
+                     exclude_layers=["blocks.1.attn.to_v"],
+                     auto_precision={
+                       "policy": "replay",
+                       "plan_path": str(path),
+                     }))
+  assert "blocks.1.attn.to_v" in str(exc.value)
+  assert "proj_out" in str(exc.value)
+  assert "order does not matter" in str(exc.value)

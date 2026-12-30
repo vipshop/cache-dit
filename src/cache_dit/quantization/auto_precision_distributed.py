@@ -153,20 +153,108 @@ def _local_group_resolution(module: Any) -> dict[str, Any]:
   }
 
 
+def _group_partition_problems(gathered: list[Any], world_members: tuple[int, ...]) -> list[str]:
+  """Return readable problems with the per-rank resolved group partition.
+
+  Every rank reports either ``members=None`` (it stays on the world group) or the members and name
+  of the native TP subgroup it resolved. The only accepted shapes are "every rank stays on the
+  world group" and a complete, disjoint partition of the world ranks into subgroups whose members
+  all report the same ``(group_name, members)`` pair.
+
+  :param gathered: One entry per world rank with ``rank``, ``group_name`` and ``members``.
+  :param world_members: Global ranks of the default world group.
+  :returns: Human readable problem descriptions; empty when the partition is valid.
+  """
+
+  world_ranks = set(world_members)
+  world_only = sorted(entry["rank"] for entry in gathered if entry["members"] is None)
+  subgroup = sorted(entry["rank"] for entry in gathered if entry["members"] is not None)
+  if world_only and subgroup:
+    return [
+      f"ranks {subgroup} resolve a native TP subgroup while ranks {world_only} stay on the world "
+      "group; every world rank must resolve the same planning topology"
+    ]
+  if not subgroup:
+    return []
+  problems: list[str] = []
+  groups: dict[tuple[int, ...], list[Any]] = {}
+  for entry in gathered:
+    groups.setdefault(tuple(int(item) for item in entry["members"]), []).append(entry)
+  covered: set[int] = set()
+  for members, entries in sorted(groups.items()):
+    names = sorted({str(entry["group_name"]) for entry in entries})
+    reporters = sorted(int(entry["rank"]) for entry in entries)
+    if len(names) > 1:
+      problems.append(f"group ranks {list(members)} report different group names {names}")
+    if not set(members) <= world_ranks:
+      problems.append(f"group ranks {list(members)} are not all inside the world group "
+                      f"{sorted(world_ranks)}")
+    if reporters != sorted(members):
+      problems.append(f"ranks {reporters} report group members {list(members)}; only the members "
+                      "of a group may report it and every member must report it")
+    overlap = sorted(covered & set(members))
+    if overlap:
+      problems.append(f"ranks {overlap} resolve more than one planning group")
+    covered |= set(members)
+  if covered != world_ranks:
+    missing = sorted(world_ranks - covered)
+    problems.append(f"the resolved planning groups cover ranks {sorted(covered)}, leaving "
+                    f"{missing} out of the world group {sorted(world_ranks)}")
+  return problems
+
+
+def _validate_group_partition(world: DistributedContext, description: dict[str, Any]) -> None:
+  """Compare every rank's resolved group across the world group before any stage uses one.
+
+  The bootstrap only transports failures. A rank that resolves a different topology than its peers
+  would otherwise run its stages on the wrong group and hang until the process-group timeout, so
+  every rank gathers the resolved identities and validates the same partition locally.
+
+  :param world: World-group context used for the exchange.
+  :param description: This rank's resolved group description.
+  :raises SymmetricStageError: When the resolved groups do not form one valid world partition.
+  """
+
+  if world.world_size <= 1:
+    # An initialized world-size-1 group skips every collective; there is no peer to compare with.
+    return
+  local = {
+    "rank": world.global_rank,
+    "group_name": description["group_name"] if description["native_tp"] else None,
+    "members": list(description["members"]) if description["native_tp"] else None,
+  }
+  if tuple(description["members"]) == tuple(world.members):
+    # A native TP group that covers the whole world group is the world group for the partition.
+    local["group_name"] = None
+    local["members"] = None
+  gathered: list[Any] = [None] * world.world_size
+  dist.all_gather_object(gathered, local, group=world.group)
+  problems = _group_partition_problems(gathered, world.members)
+  if problems:
+    raise _stage_error("S0-bootstrap", [{
+      "rank": None,
+      "type": "GroupResolutionMismatch",
+      "message": "; ".join(problems),
+    }])
+
+
 def resolve_context(module: Any) -> DistributedContext:
   """Resolve the collective group shared by every rank running ``module``.
 
   Group resolution and validation run inside a symmetric bootstrap on the default world group, so
   one rank with a malformed ``runtime.tp_group`` cannot raise locally while the others walk into a
   collective that will never complete. Every rank that initialized the process group must call
-  this function (or :func:`run_auto_precision`) symmetrically. After the bootstrap every stage uses
-  the resolved group, which may be a native TP subgroup of the world group; a warning is logged
-  whenever that subgroup is smaller than the world group, because every world rank still has to
-  take part in the bootstrap.
+  this function (or :func:`run_auto_precision`) symmetrically. The bootstrap also gathers every
+  rank's resolved group and validates one consistent partition of the world ranks, so rank-local
+  topology drift fails on all ranks instead of waiting for a process-group timeout. After the
+  bootstrap every stage uses the resolved group, which may be a native TP subgroup of the world
+  group; a warning is logged whenever that subgroup is smaller than the world group, because every
+  world rank still has to take part in the bootstrap.
 
   :param module: Root module about to be planned or replayed.
   :returns: The resolved context; uninitialized distributed runs stay purely local.
-  :raises SymmetricStageError: When any rank cannot resolve its group.
+  :raises SymmetricStageError: When any rank cannot resolve its group or the resolved groups do not
+    form one valid partition of the world group.
   """
 
   if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
@@ -182,6 +270,7 @@ def resolve_context(module: Any) -> DistributedContext:
                               global_rank=0)
   world = _world_context(group_members(None))
   description = run_symmetric(world, "S0-bootstrap", lambda: _local_group_resolution(module))
+  _validate_group_partition(world, description)
   if description["group"] is None:
     return world
   context = DistributedContext(initialized=True,

@@ -3597,3 +3597,19 @@ def test_v2_suspension_depth_and_markers_are_thread_local():
     assert installer.installed is True
   finally:
     cache_dit.disable_cache(adapter)
+
+
+def test_v2_suspension_depth_underflow_raises_runtime_error():
+  """A negative suspension depth is an explicit runtime error, not an assert."""
+
+  pattern = ForwardPattern.Pattern_3
+  transformer, adapter, installer = _pending_v2_transformer(pattern)
+  try:
+    local = installer._calibration_local
+    local.depth = 0
+    with pytest.raises(RuntimeError, match="suspension depth went negative") as exc:
+      installer._end_suspension(local, -1, True)
+    assert "previous depth -1" in str(exc.value)
+    assert local.depth == -1
+  finally:
+    cache_dit.disable_cache(adapter)

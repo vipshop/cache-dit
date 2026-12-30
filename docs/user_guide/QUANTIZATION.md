@@ -747,7 +747,11 @@ cache_dit.quantize(transformer, config)
   (`enable_cache(..., cache_config=DBCacheConfig(mode="v2"), quantize_config=...)`): every
   pending installer is suspended for the calibration callback only, so calibration forwards
   neither install block dispatchers nor begin/finish a cache pass, and the first real
-  inference afterwards installs once. Only pending cache v2 is suspendable: installed cache
+  inference afterwards installs once. The suspension is thread-local and `calibration_fn`
+  must run its forwards on the calling thread: a forward from another thread (a background
+  pipeline, a producer thread) installs the dispatchers behind the suspension, and
+  quantization then fails closed before continuing because the suspended installer is no
+  longer pending. Only pending cache v2 is suspendable: installed cache
   v2, cache v1, compiled wrappers and offload surfaces are still rejected before mutation,
   and fused MLP passes stay fail-closed even for pending cache v2. Low-precision conversion,
   calibration, high-precision conversion and fused passes are transactional: a failure
@@ -761,19 +765,34 @@ cache_dit.quantize(transformer, config)
 - Every successful run also stores a versioned exact plan on
   `module._auto_precision_plan`, including model identity, per-layer geometry/support
   metadata, TP mode/size, bias presence, topology and the NVFP4 packing recipe
-  (`fp4_kwargs.weight_scale_search`, default `rtn`). Replay requires the same recipe,
-  so `4o6` and `rtn` cannot be silently interchanged. Native component manifests retain
+  (`fp4_kwargs.weight_scale_search`, default `rtn`). One rule decides that recipe for
+  plan generation, replay and checkpoint restore alike: the base `quant_type` declares it
+  even with zero low layers, a high layer declares it only when `plan.high_layers`
+  actually names NVFP4, and a configured recipe without any NVFP4 layer in the plan fails
+  while the plan is generated instead of being dropped. The same recipe is kept on the
+  resulting `_quantize_config`, so replay with the generating config works for every
+  budget. `exclude_layers` is recorded in the plan report and replay must pass the same
+  patterns (order does not matter), so `4o6` and `rtn` or two exclude sets cannot be
+  silently interchanged. Native component manifests retain
   this optional `auto_precision` block at manifest version 1 and validate the recorded
   layers against the float shell and actual native layer types without requiring the
   original `filter_fn`. The block is provenance metadata: removing it does not change
   the packed weights, but it also removes this plan-binding validation. Both the report
-  and plan are cleared by `remove_quantization_stats`.
+  and plan are cleared by `remove_quantization_stats`. The broadcast report is bound to
+  the exact plan: `high_quant_type` must equal the single native high type of
+  `plan.high_layers` (or a known type for an all-low plan), `policy`, `exclude_layers`
+  and the numeric report scalars are type-checked and must match the plan's own report
+  copy, and S5 derives the high pass from the plan rather than from the report.
 - Distributed planning is symmetric across the resolved group and keeps every
   single-process guarantee. Group resolution itself runs inside an `S0-bootstrap`
   symmetric stage on the default world group, so a rank with a malformed
   `runtime.tp_group` fails together with the others instead of raising before the
   first collective; every initialized rank must call the planner (or `resolve_context`)
-  symmetrically, including when the planning group is a native TP subgroup. A planning
+  symmetrically, including when the planning group is a native TP subgroup. The bootstrap
+  then gathers every rank's resolved group and validates one partition of the world ranks:
+  some ranks staying on the world group while others resolve a subgroup, a group whose
+  members disagree about its name, or overlapping/incomplete groups all fail on every rank
+  instead of hanging in a later collective. A planning
   group smaller than the world group logs a warning for exactly that reason, and a
   deployment that only plans inside a subgroup should initialize its process group with
   an explicit short `init_process_group(timeout=...)` so a missed rank fails fast instead

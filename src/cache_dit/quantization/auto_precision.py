@@ -34,6 +34,7 @@ from .auto_precision_distributed import (
   run_symmetric,
 )
 from .auto_precision_plan import (
+  _validate_fp4_recipe,
   build_auto_precision_plan,
   candidate_fingerprint,
   load_auto_precision_plan,
@@ -1114,10 +1115,54 @@ def _group_payload(groups: list[RoleGroup],
   return payload
 
 
-def _uses_nvfp4_layers(low_type: str, high_type: str, low_names: list[str],
-                       high_names: list[str]) -> bool:
-  return ((bool(low_names) and native_family(low_type) == "nvfp4")
-          or (bool(high_names) and native_family(high_type) == "nvfp4"))
+def _plan_quant_types(low_type: str, high_layers: Mapping[str, str]) -> set[str]:
+  """Exact quant-type set of one plan: the base type plus every declared high type."""
+
+  return {low_type, *high_layers.values()}
+
+
+def _plan_fp4_recipe(config: QuantizeConfig, low_type: str,
+                     high_layers: Mapping[str, str]) -> dict[str, str]:
+  """Resolve the FP4 recipe of one exact plan through the replay-side validator.
+
+  This is the single rule shared by plan generation, replay and checkpoint restoration: the base
+  type declares the recipe even with zero low layers, a native NVFP4 high layer only counts once
+  ``plan.high_layers`` actually declares it, and a configured recipe without any NVFP4 layer in the
+  plan fails closed here with the same error replay would raise later.
+
+  :param config: Config that generated the plan.
+  :param low_type: Base low-precision type of the plan.
+  :param high_layers: Exact high-precision layer-to-type map of the plan.
+  :returns: Validated recipe to store in the plan and in the effective quantize config.
+  :raises ValueError: When the configured recipe has no NVFP4 layer to apply to.
+  """
+
+  return _validate_fp4_recipe(config.get_fp4_kwargs(), _plan_quant_types(low_type, high_layers))
+
+
+def _plan_high_type(plan: Mapping[str, Any]) -> str:
+  """Derive the single high precision type from the exact plan high layers.
+
+  An empty ``high_layers`` map means no layer was promoted, so no native high pass runs and the
+  derived type is ``bf16``; the report may still record the configured high type for that all-low
+  plan. A map holding only BF16 entries also derives ``bf16``. Any mixture of BF16 with a native
+  type, or of two native types, is rejected instead of silently picking one.
+
+  :param plan: Schema-validated exact plan.
+  :returns: ``bf16`` when no native high pass runs, else the one native high type of the plan.
+  :raises ValueError: When the plan mixes high precision types.
+  """
+
+  types = set(plan["high_layers"].values())
+  if not types or types == {"bf16"}:
+    return "bf16"
+  if "bf16" in types:
+    raise ValueError(f"Auto-precision plan mixes bf16 high layers with native high types "
+                     f"{sorted(types - {'bf16'})}; a plan may use one high precision family.")
+  if len(types) > 1:
+    raise ValueError(f"Auto-precision plan declares {len(types)} native high precision types "
+                     f"{sorted(types)}; a plan may declare only one.")
+  return next(iter(types))
 
 
 def _plan_payload(module: nn.Module, metas: dict[str, LayerMeta], low_type: str, high_type: str,
@@ -1130,13 +1175,12 @@ def _plan_payload(module: nn.Module, metas: dict[str, LayerMeta], low_type: str,
   auto_result["high_layers"] = high_layers
   auto_result["low_layers"] = low_layers
   auto_result["precision_plan"] = {}
-  uses_nvfp4 = _uses_nvfp4_layers(low_type, high_type, low_names, high_names)
   plan = build_auto_precision_plan(module,
                                    metas,
                                    low_type,
                                    high_layers,
                                    low_layers,
-                                   fp4_kwargs=config.get_fp4_kwargs() if uses_nvfp4 else {},
+                                   fp4_kwargs=_plan_fp4_recipe(config, low_type, high_layers),
                                    report=auto_result)
   return {"plan": plan, "report": auto_result}
 
@@ -1146,6 +1190,57 @@ def _adopt_payload(module: nn.Module, payload: dict[str, Any]) -> None:
 
   module._auto_precision_result = payload["report"]
   module._auto_precision_plan = payload["plan"]
+
+
+_PLAN_POLICIES = ("fixed_role", "observer")
+
+
+def _require_report_number(label: str, value: Any) -> None:
+  """Require one finite JSON number in a planning report."""
+
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    raise ValueError(f"Auto-precision report {label} must be a number, got {type(value)}.")
+  if not math.isfinite(float(value)):
+    raise ValueError(f"Auto-precision report {label} must be finite, got {value!r}.")
+
+
+def _require_report_count(label: str, value: Any) -> None:
+  """Require one non-negative integer count in a planning report."""
+
+  if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    raise ValueError(f"Auto-precision report {label} must be a non-negative integer, got "
+                     f"{value!r}.")
+
+
+def _validate_report_scalars(report: Mapping[str, Any]) -> None:
+  """Type-check and finiteness-check the report scalars the planning stages rely on."""
+
+  _require_report_number("budget_ratio", report.get("budget_ratio"))
+  for key in ("total_params", "eligible_params", "budget_params", "selected_params"):
+    _require_report_count(key, report.get(key))
+  if "calibration_steps" in report:
+    _require_report_count("calibration_steps", report["calibration_steps"])
+  observed_layers = report.get("observed_layers")
+  if observed_layers is not None and (not isinstance(observed_layers, list)
+                                      or any(not isinstance(name, str) or not name
+                                             for name in observed_layers)):
+    raise ValueError("Auto-precision report observed_layers must be a list of layer names.")
+  groups = report.get("groups")
+  if not isinstance(groups, list):
+    raise ValueError("Auto-precision report groups must be a list.")
+  for index, row in enumerate(groups):
+    if not isinstance(row, Mapping):
+      raise ValueError(f"Auto-precision report groups[{index}] must be an object.")
+    names = row.get("layer_names")
+    if (not isinstance(names, list)
+        or any(not isinstance(name, str) or not name for name in names)):
+      raise ValueError(f"Auto-precision report groups[{index}].layer_names must be non-empty "
+                       "layer names.")
+    _require_report_count(f"groups[{index}].num_params", row.get("num_params"))
+    if row.get("score") is not None:
+      _require_report_number(f"groups[{index}].score", row["score"])
+    if "benefit" in row:
+      _require_report_number(f"groups[{index}].benefit", row["benefit"])
 
 
 def _validate_plan_payload(payload: Any) -> None:
@@ -1160,6 +1255,34 @@ def _validate_plan_payload(payload: Any) -> None:
   if report.get("high_layers") != plan["high_layers"] or report.get(
       "low_layers") != plan["low_layers"]:
     raise ValueError("Auto-precision report high/low layer maps do not match the exact plan.")
+  if report.get("low_quant_type") != plan["low_quant_type"]:
+    raise ValueError(f"Auto-precision report low_quant_type {report.get('low_quant_type')!r} does "
+                     f"not match the exact plan low_quant_type {plan['low_quant_type']!r}.")
+  expected_high = _plan_high_type(plan)
+  declared_high = report.get("high_quant_type")
+  if plan["high_layers"] and declared_high != expected_high:
+    raise ValueError(f"Auto-precision report high_quant_type {declared_high!r} does not match the "
+                     f"high precision type {expected_high!r} derived from the exact plan "
+                     "high_layers.")
+  if not plan["high_layers"] and declared_high != "bf16" and native_family(declared_high) is None:
+    raise ValueError(f"Auto-precision report high_quant_type {declared_high!r} is not a supported "
+                     "high precision type; an all-low plan reports either 'bf16' or the configured "
+                     "native high type.")
+  policy = report.get("policy")
+  if policy not in _PLAN_POLICIES:
+    raise ValueError(f"Auto-precision report policy must be one of {list(_PLAN_POLICIES)}, got "
+                     f"{policy!r}.")
+  exclude_layers = report.get("exclude_layers")
+  if not isinstance(exclude_layers, list) or any(not isinstance(pattern, str)
+                                                 for pattern in exclude_layers):
+    raise ValueError("Auto-precision report exclude_layers must be a list of exclude patterns.")
+  _validate_report_scalars(report)
+  embedded = plan.get("report")
+  if isinstance(embedded, Mapping) and report != dict(embedded):
+    drifted = sorted(key for key in set(report) | set(embedded)
+                     if report.get(key) != embedded.get(key))
+    raise ValueError(f"Auto-precision report fields {drifted} do not match the exact plan report; "
+                     "regenerate the plan instead of editing the broadcast report.")
 
 
 def _payload_fingerprint(payload: dict[str, Any]) -> str:
@@ -1751,6 +1874,30 @@ def _stage_low_pass(
   return low_q, low_skip, step_stats, step_depth
 
 
+def _require_pending_installers_untouched(installers: list[Any]) -> None:
+  """Fail when calibration let a suspended pending cache v2 installer install or release itself.
+
+  :func:`BlockDispatchInstaller.suspend_calibration` only suspends the calling thread, so a
+  calibration forward on another thread installs the cache v2 dispatchers behind the suspension's
+  back. Quantization must not continue with a cache surface it never validated.
+
+  :param installers: Pending installers that were suspended for the calibration callback.
+  :raises RuntimeError: When any suspended installer is no longer pending.
+  """
+
+  changed = [
+    f"{installer!r} (installed={bool(getattr(installer, 'installed', False))}, "
+    f"released={bool(getattr(installer, 'released', False))})" for installer in installers
+    if getattr(installer, "installed", False) or getattr(installer, "released", False)
+  ]
+  if changed:
+    raise RuntimeError(
+      f"auto_precision calibration left {len(changed)} pending cache v2 installer(s) no longer "
+      f"pending: {', '.join(changed)}. Calibration forwards must run on the calling thread of the "
+      "calibration_fn: the suspension only covers this thread, so a forward on another thread "
+      "installs the cache v2 dispatchers and begins real cache passes behind quantization.")
+
+
 def _stage_calibrate(module: nn.Module, auto: dict[str, Any], policy: str,
                      observer: QuantizeObserver, step_stats: list[dict[str, dict[str, float]]],
                      step_depth: Callable[[], int], pending_v2_installers: list[Any]) -> None:
@@ -1758,8 +1905,10 @@ def _stage_calibrate(module: nn.Module, auto: dict[str, Any], policy: str,
 
   Every pending cache v2 installer is suspended for the callback only: its forwards skip lazy
   installation and pass accounting, so calibration can measure the transformer without installing
-  dispatchers or committing cached steps. The AP-7 step-depth guard and observer attribution run
-  after the suspension exits.
+  dispatchers or committing cached steps. The suspension is thread-local, so the calibration
+  callback must run its forwards on the calling thread; every suspended installer is re-checked to
+  be still pending once the suspension exits. The AP-7 step-depth guard and observer attribution
+  run after the suspension exits.
   """
   calibration_fn = auto.get("calibration_fn")
   calibration_plan = _preflight_calibration_callback(calibration_fn, policy)
@@ -1767,6 +1916,7 @@ def _stage_calibrate(module: nn.Module, auto: dict[str, Any], policy: str,
     for installer in pending_v2_installers:
       suspend.enter_context(installer.suspend_calibration())
     _invoke_calibration_callback(calibration_fn, module, calibration_plan, policy=policy)
+  _require_pending_installers_untouched(pending_v2_installers)
   if step_depth() != 0:
     raise RuntimeError(
       "auto_precision calibration ended with an unclosed root-forward step. A forward "
@@ -1830,28 +1980,49 @@ def _replace_with_bf16_shells(transaction: AutoPrecisionTransaction, high_names:
                                    [name for name in high_names if transaction.is_bf16_shell(name)])
 
 
+def _plan_finish_view(payload: Mapping[str, Any], config: QuantizeConfig) -> dict[str, Any]:
+  """Derive the S5 inputs from the exact plan instead of trusting report fields.
+
+  :param payload: Validated ``plan``/``report`` payload adopted from rank 0.
+  :param config: Config that generated the plan.
+  :returns: Low type, plan-derived high type, exact layer sets, exclude list and FP4 recipe.
+  """
+
+  plan = payload["plan"]
+  low_type = plan["low_quant_type"]
+  recipe = _plan_fp4_recipe(config, low_type, plan["high_layers"])
+  return {
+    "low_type": low_type,
+    "high_type": _plan_high_type(plan),
+    "high_names": sorted(plan["high_layers"]),
+    "low_names": sorted(plan["low_layers"]),
+    "exclude_layers": list(payload["report"]["exclude_layers"]),
+    "fp4_recipe": recipe,
+    "uses_nvfp4": bool(recipe),
+  }
+
+
 def _finish_fixed_role(module: nn.Module, config: QuantizeConfig, payload: dict[str, Any],
                        supported_low: list[str]) -> nn.Module:
   """S5: run the fixed-role quantize passes and validate the resulting layer sets."""
 
-  low_type = config.quant_type
   report = payload["report"]
-  high_type = report["high_quant_type"]
-  high_names = sorted(report["high_layers"])
-  low_names = sorted(report["low_layers"])
-  exclude_layers = list(report["exclude_layers"])
+  view = _plan_finish_view(payload, config)
+  low_type = view["low_type"]
+  high_type = view["high_type"]
+  high_names = view["high_names"]
+  low_names = view["low_names"]
   groups_to_run: dict[str, list[str]] = {}
   if low_names:
     groups_to_run[low_type] = low_names
   if high_type != "bf16" and high_names:
     groups_to_run[high_type] = high_names
-  uses_nvfp4 = _uses_nvfp4_layers(low_type, high_type, low_names, high_names)
   effective = dataclasses.replace(config,
                                   auto_precision=None,
                                   precision_plan=None,
-                                  exclude_layers=exclude_layers,
-                                  _auto_precision_has_nvfp4=uses_nvfp4,
-                                  fp4_kwargs=config.fp4_kwargs if uses_nvfp4 else None)
+                                  exclude_layers=view["exclude_layers"],
+                                  _auto_precision_has_nvfp4=view["uses_nvfp4"],
+                                  fp4_kwargs=view["fp4_recipe"] or None)
   module = execute_groups(module, config, effective, groups_to_run, None, strict=True)
   _validate_fixed_role_invariants(module, supported_low, high_names, high_type)
   logger.info(
@@ -1866,10 +2037,11 @@ def _finish_observer(module: nn.Module, config: QuantizeConfig, payload: dict[st
                                                                                 str]) -> nn.Module:
   """S5: high precision pass, mixed metadata, final invariants and fused passes."""
 
-  low_type = config.quant_type
   report = payload["report"]
-  high_type = report["high_quant_type"]
-  high_names = sorted(report["high_layers"])
+  view = _plan_finish_view(payload, config)
+  low_type = view["low_type"]
+  high_type = view["high_type"]
+  high_names = view["high_names"]
   selected_names = set(high_names)
   if high_type == "bf16":
     high_q: list[str] = []
@@ -1902,13 +2074,13 @@ def _finish_observer(module: nn.Module, config: QuantizeConfig, payload: dict[st
       fp8_skip.update(high_skip)
     else:
       fp4_skip.update(high_skip)
-  uses_nvfp4 = _uses_nvfp4_layers(low_type, high_type, remaining_low, high_names)
+  uses_nvfp4 = view["uses_nvfp4"]
   effective = dataclasses.replace(config,
                                   auto_precision=None,
                                   precision_plan=None,
-                                  exclude_layers=list(report["exclude_layers"]),
+                                  exclude_layers=view["exclude_layers"],
                                   _auto_precision_has_nvfp4=uses_nvfp4,
-                                  fp4_kwargs=config.fp4_kwargs if uses_nvfp4 else None)
+                                  fp4_kwargs=view["fp4_recipe"] or None)
   set_mixed_metadata(module, effective, fp8_layers, fp8_skip, fp4_layers, fp4_skip)
   apply_fused_passes(module, config)
   logger.info(
