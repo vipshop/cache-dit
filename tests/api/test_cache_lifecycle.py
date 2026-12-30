@@ -2639,6 +2639,8 @@ def _post_result_env(tmp_path, monkeypatch, gpu_result="success", check_run_id="
   runner_temp.mkdir(exist_ok=True)
   results_dir = tmp_path / "results"
   results_dir.mkdir(exist_ok=True)
+  # Intentionally non-conforming summary.md (raw HTML/link outside code spans) to
+  # verify the Check Run path's own escaping as defense-in-depth.
   (results_dir / "summary.md").write_text(
     "### GPU CI matrix — PASS\n\n| Model | Cell | Details |\n|---|---|---|\n| flux | cache_v2 | <script>x</script> [link](https://evil.example) |\n",
     encoding="utf-8",
@@ -3197,6 +3199,207 @@ def test_gpu_ci_post_result_without_valid_check_run_keeps_comment_only(
   ]
   assert len(comment_posts) == 1
   assert "authoritative GPU CI result" in comment_posts[0]["fields"]["body"]
+
+
+def _strip_inline_code(text):
+  """Strip complete single-line CommonMark inline code spans for assertions."""
+  return re.sub(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)", "", text)
+
+
+def _unescaped_pipe_count(line):
+  return len(re.findall(r"(?<!\\)\|", line))
+
+
+def _injection_summary_records(rm):
+  cells = {c["kind"]: c for c in rm.build_cells("4", "5", "DBCache", _gpu_ci_threshold_args())}
+  base = rm.blank_record(cells["baseline"], "flux", "pass")
+  base.update({"passed": True, "inference_time_s": 14.45, "optimization": "C0"})
+
+  evil_opt = rm.blank_record(cells["cache"], "flux", "pass")
+  evil_opt.update({
+    "passed":
+    True,
+    "inference_time_s":
+    8.5,
+    "cache_steps":
+    12,
+    "psnr_db":
+    31.72,
+    "ssim":
+    0.9706,
+    "optimization":
+    "`lead` a\\|b | <img src=x onerror=alert(1)> @DefTruth "
+    "[click](https://evil.example) \x00 \r\n `tail",
+  })
+
+  evil_err = rm.blank_record(cells["cache_v2"], "flux", "fail")
+  evil_err.update({
+    "inference_time_s":
+    9.1,
+    "cache_steps":
+    12,
+    "psnr_db":
+    30.0,
+    "ssim":
+    0.9,
+    "errors": [
+      "<script>alert(1)</script> @DefTruth [x](https://evil.example) <!-- hide -->",
+      "pipe a\\|b and `tick` and ``double`` and trailing\\ \r\n next",
+    ],
+  })
+
+  empty_opt = rm.blank_record(cells["auto_v2"], "flux", "pass")
+  empty_opt.update({"passed": True, "inference_time_s": 8.6})
+  return [base, evil_opt, evil_err, empty_opt]
+
+
+_SUMMARY_HEADER = "| Model | Cell | GPUs | Result | Infer (s) | Speedup | Cache Steps | PSNR (dB) | SSIM | vs |"
+_SUMMARY_SEP = "|---|---|---|---|---:|---:|---:|---:|---:|---|"
+_DETAILS_HEADER = "| Cell | Details |"
+_DETAILS_SEP = "|---|---|"
+
+
+def _assert_split_summary_tables(text, n_rows):
+  summary_part, marker, details_part = text.partition("#### Cell details")
+  assert marker
+  summary_lines = summary_part.splitlines()
+  summary_tables = [line for line in summary_lines if line.startswith("|")]
+  assert len(summary_tables) == 2 + n_rows
+  assert summary_tables[0] == _SUMMARY_HEADER and summary_tables[1] == _SUMMARY_SEP
+  assert all(_unescaped_pipe_count(line) == 11 for line in summary_tables)
+
+  details_tables = [line for line in details_part.splitlines() if line.startswith("|")]
+  assert len(details_tables) == 2 + n_rows
+  assert details_tables[0] == _DETAILS_HEADER and details_tables[1] == _DETAILS_SEP
+  assert all(_unescaped_pipe_count(line) == 3 for line in details_tables)
+  return summary_tables, details_tables
+
+
+def test_gpu_ci_write_summary_confines_untrusted_markdown_to_code_spans(tmp_path):
+  rm = _load_run_matrix()
+  records = _injection_summary_records(rm)
+  context = "gpus=4,5, hf_models=`bad` @DefTruth <b>x</b>\r\nnext"
+  rm.write_summary(records, tmp_path, context)
+  md = (tmp_path / "summary.md").read_text(encoding="utf-8")
+
+  assert "\x00" not in md and "\r" not in md
+  assert not any(re.fullmatch(r"`+\s*", line) for line in md.splitlines())
+  _, details_tables = _assert_split_summary_tables(md, len(records))
+  for r, line in zip(records, details_tables[2:]):
+    assert line.startswith(f"| {r['cell_id']} | ")
+
+  outside = _strip_inline_code(md)
+  for forbidden in ("<script", "<img", "<b>", "@DefTruth", "](", "https://evil.example", "<!--"):
+    assert forbidden not in outside
+  assert "<script>alert(1)</script>" in md and "@DefTruth" in md
+  auto_line = next(line for line in details_tables if line.startswith("| flux_auto_v2 |"))
+  assert "opt=`-`" in auto_line
+
+
+@pytest.mark.skipif(not _HAS_SHELL_DEPS, reason="bash, jq and python3 are required")
+def test_gpu_ci_post_result_comment_renders_markdown_table(tmp_path, monkeypatch):
+  env, calls_log = _post_result_env(tmp_path, monkeypatch, "success", check_run_id="777")
+  rm = _load_run_matrix()
+  records = _injection_summary_records(rm)
+  out_dir = Path(env["RESULTS_DIR"])
+  rm.write_summary(records, out_dir, "gpus=4,5 @DefTruth <script>x</script>")
+
+  script = str(_gpu_ci_script_dir() / "post_result.sh")
+  proc = subprocess.run(["bash", script], env={**os.environ, **env}, capture_output=True, text=True)
+  assert proc.returncode == 0, proc.stderr
+
+  calls = _read_gh_calls(calls_log)
+  comment_posts = [
+    c for c in calls
+    if "issues/123/comments" in " ".join(c["args"]) and _gh_call_method(c) == "POST"
+  ]
+  assert len(comment_posts) == 1
+  body = comment_posts[0]["fields"]["body"]
+  assert "## GPU CI: PASS" in body
+  assert not any(re.fullmatch(r"`+\s*", line) for line in body.splitlines())
+  _assert_split_summary_tables(body, len(records))
+
+  outside = _strip_inline_code(body.replace("<!-- cache-dit-gpu-ci:result -->", ""))
+  for forbidden in ("<script", "<img", "@DefTruth", "https://evil.example", "<!--"):
+    assert forbidden not in outside
+
+
+@pytest.mark.skipif(not _HAS_SHELL_DEPS, reason="bash, jq and python3 are required")
+def test_gpu_ci_post_result_truncates_summary_on_line_boundary(tmp_path, monkeypatch):
+  env, calls_log = _post_result_env(tmp_path, monkeypatch, "success", check_run_id="777")
+  rm = _load_run_matrix()
+  cells = {c["kind"]: c for c in rm.build_cells("4", "5", "DBCache", _gpu_ci_threshold_args())}
+  base = rm.blank_record(cells["cache"], "flux", "pass")
+  base.update({
+    "passed": True,
+    "inference_time_s": 8.5,
+    "cache_steps": 12,
+    "optimization": "C0_DBCache"
+  })
+  rm.write_summary([base] * 1200, tmp_path, "gpus=4,5")
+  summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+  n_table_lines = sum(1 for line in summary.splitlines() if line.startswith("|"))
+  assert len(summary) > 60000
+  (Path(env["RESULTS_DIR"]) / "summary.md").write_text(summary, encoding="utf-8")
+
+  script = str(_gpu_ci_script_dir() / "post_result.sh")
+  proc = subprocess.run(["bash", script], env={**os.environ, **env}, capture_output=True, text=True)
+  assert proc.returncode == 0, proc.stderr
+
+  calls = _read_gh_calls(calls_log)
+  comment_posts = [
+    c for c in calls
+    if "issues/123/comments" in " ".join(c["args"]) and _gh_call_method(c) == "POST"
+  ]
+  assert len(comment_posts) == 1
+  body = comment_posts[0]["fields"]["body"]
+  note = "... (summary truncated; see run artifacts) ..."
+  assert len(body) < 65536
+  assert f"\n\n{note}" in body
+  assert body.rstrip().endswith(note)
+  table_lines = [line for line in body.splitlines() if line.startswith("|")]
+  assert 0 < len(table_lines) < n_table_lines
+  assert all(_unescaped_pipe_count(line) in (3, 11) and line.endswith("|") for line in table_lines)
+
+
+@pytest.mark.skipif(not _HAS_SHELL_DEPS, reason="bash, jq and python3 are required")
+def test_gpu_ci_post_result_check_run_renders_split_tables(tmp_path, monkeypatch):
+  env, calls_log = _post_result_env(tmp_path, monkeypatch, "success", check_run_id="777")
+  rm = _load_run_matrix()
+  records = _injection_summary_records(rm)
+  rm.write_summary(records, Path(env["RESULTS_DIR"]), "gpus=4,5 <b>x</b>")
+
+  script = str(_gpu_ci_script_dir() / "post_result.sh")
+  proc = subprocess.run(["bash", script], env={**os.environ, **env}, capture_output=True, text=True)
+  assert proc.returncode == 0, proc.stderr
+
+  patches = [
+    c for c in _read_gh_calls(calls_log)
+    if "repos/vipshop/cache-dit/check-runs/777" in c["args"] and _gh_call_method(c) == "PATCH"
+  ]
+  assert len(patches) == 1
+  summary = patches[0]["body"]["output"]["summary"]
+  assert len(summary) < 65535
+  assert "<script" not in summary and "&lt;script&gt;" in summary
+  _assert_split_summary_tables(summary, len(records))
+
+
+@pytest.mark.parametrize("raw,expected", [
+  ("", "`-`"),
+  ("   \x00\x01 ", "`-`"),
+  ("a|b", "`a|b`"),
+  ("a\nb\tc", "`a b c`"),
+  ("cat`", "`` cat` ``"),
+  ("`cat", "`` `cat ``"),
+  ("``x``", "``` ``x`` ```"),
+])
+def test_gpu_ci_inline_code_edge_cases(raw, expected):
+  rm = _load_run_matrix()
+  assert rm._inline_code(raw) == expected
+  assert rm._inline_code("a|b", escape_pipe=True) == "`a\\|b`"
+  long_run = "`" * 300
+  span = rm._inline_code(long_run)
+  assert span == "`" * 301 + " " + long_run + " " + "`" * 301
 
 
 @contextmanager
