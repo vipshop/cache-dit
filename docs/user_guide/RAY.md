@@ -204,6 +204,21 @@ cache_dit.enable_cache(
 )
 ```
 
+Quantization notes on the Ray path:
+
+- Before actors start, `quantize_config` is preflight-checked with `cloudpickle` (ahead of
+  `copy.deepcopy`); non-serializable `calibrate_fn` / `filter_fn` closures (for example ones
+  capturing locks, open file handles, or CUDA streams) fail fast with `ValueError` instead of
+  failing deep inside actor launch.
+- `calibrate_fn` runs **symmetrically on every Ray worker/rank** (a warning is logged when it is
+  set). Its return value is ignored — activation statistics are collected by forward hooks during
+  `calibrate_fn`'s forward passes. Do not restrict calibration forwards to rank 0, because TP/CP
+  collectives would deadlock. SVDQ PTQ checkpoint/snapshot writes are performed only by global
+  rank 0 after collectives complete.
+- `QuantizeObserver.dump()` also avoids multi-rank overwrite races: when distributed world size
+  is greater than 1 it writes `<stem>.rank{rank}<suffix>` per global rank via an atomic temp file
+  and `os.replace`, and returns the actual written path.
+
 ## Ray Runtime Env
 
 When your application code (custom pipeline classes, helper modules) lives in a directory that is **not** part of the default Python path, Ray workers cannot import those modules.  This causes ``ModuleNotFoundError`` during worker-side model loading or pickle deserialization.

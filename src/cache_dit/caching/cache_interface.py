@@ -222,7 +222,8 @@ def enable_cache(
   :param parallelism_config: Optional parallelism configuration applied after cache hooks are
     installed.
   :param attention_backend: Optional attention backend override for non-parallel execution.
-  :param quantize_config: Optional quantization configuration applied after cache and parallelism.
+  :param quantize_config: Optional quantization configuration applied after parallelism (and after
+    cache hooks unless cache installation is deferred by auto=True on a pipeline).
   :param kwargs: Deprecated cache-context keyword arguments kept for backward compatibility, and
     `residual_motion_scheduler`, the flow-matching scheduler Residual Motion reads sigmas from when
     caching a transformer without its pipeline. Also accepts `auto` (bool, default False): discover
@@ -380,6 +381,21 @@ def _publishes_parallel_axes(fn):
   return wrapper
 
 
+def _validate_ray_quantize_config_serializable(quantize_config: QuantizeConfig) -> None:
+  """Preflight cloudpickle serialization of a Ray quantize config before actor launch.
+
+  :param quantize_config: Quantization config scheduled to run inside Ray workers.
+  """
+  from ray import cloudpickle
+
+  try:
+    cloudpickle.dumps(quantize_config)
+  except Exception as exc:
+    raise ValueError("quantize_config passed to Ray must be cloudpickle-serializable "
+                     "(calibrate_fn/filter_fn closures cannot capture open file handles, locks, "
+                     f"or CUDA streams): {exc}") from exc
+
+
 def _enable_cache_with_ray_impl(
   pipe_or_adapter: Union[
     DiffusionPipeline,
@@ -436,7 +452,16 @@ def _enable_cache_with_ray_impl(
       ctx.pop(name, None)
 
   ray_kwargs = copy.deepcopy(ctx) if ctx else None
+  if quantize_config is not None:
+    _validate_ray_quantize_config_serializable(quantize_config)
   ray_qconfig = copy.deepcopy(quantize_config) if quantize_config is not None else None
+  if ray_qconfig is not None:
+    if getattr(ray_qconfig, "calibrate_fn", None) is not None:
+      logger.warning(
+        "[Ray] quantize_config.calibrate_fn is executed symmetrically on every Ray worker/rank; "
+        "its return value is ignored and activation statistics are collected by hooks during "
+        "forward. Do not restrict forward to rank 0 inside calibrate_fn (TP/CP collectives would "
+        "deadlock).")
 
   from ..ray import enable_ray_parallelism
 
@@ -504,7 +529,8 @@ def _enable_cache_impl(
   :param parallelism_config: Optional parallelism configuration applied after cache hooks are
     installed.
   :param attention_backend: Optional attention backend override for non-parallel execution.
-  :param quantize_config: Optional quantization configuration applied after cache and parallelism.
+  :param quantize_config: Optional quantization configuration applied after parallelism (and after
+    cache hooks unless cache installation is deferred by auto=True on a pipeline).
   :param kwargs: Deprecated cache-context keyword arguments kept for backward compatibility. Also
     accepts `auto` (bool, default False): discover the block stacks and forward pattern by probing
     the transformer on the first inference instead of using a registered adapter; and `probe_fake`
@@ -879,8 +905,12 @@ def _enable_cache_impl(
     else:
       set_attn_backend(pipe_or_adapter, attention_backend)
 
-  # NOTE: Users should always enable parallelism/quantization after applying
-  # cache to avoid hooks conflict.
+  # NOTE: Cache hooks (and the v2 normalization recipe) were installed by CachedAdapter.apply
+  # above, followed by parallelism and then quantization below; cache v2's block dispatchers
+  # wrap block forwards lazily on the first root forward. Calibration/few-shot observation
+  # forwards run with cache hooks already attached, so cache v2 guards post-install top-level
+  # block.forward rewrites. For deferred auto=True on a pipeline, probing and cache installation
+  # happen on the first inference instead (after quantization below).
   transformers = []
   if parallelism_config is not None or quantize_config is not None:
     if is_pipeline(pipe_or_adapter):

@@ -158,7 +158,7 @@ For Wan2.2 (`wan2.2_t2v` and other Wan2.2 selectors), the built-in high/low-nois
 | `softcache_tau` | SoftCache threshold | Float; default 0.5 |
 | `softcache_jf_max` | SoftCache JF cap | Integer; default 8 |
 | `auto` | Probe the transformer instead of using a registered adapter | Boolean; default False |
-| `probe_fake` | Probe with fake tensors; set false for forwards that read tensor values (Qwen-Image 2.1, offload hooks and AdaLN plan caching switch to real tensors automatically) | Boolean; default True |
+| `probe_fake` | Probe with fake tensors; set false for forwards that read tensor values (Qwen-Image 2.1, offload hooks, AdaLN plan caching and models containing quantized linear layers switch to real tensors automatically) | Boolean; default True |
 | `stacks_policy` | Which discovered stacks to cache | `longest` / `all`; default `all` |
 | `min_stack_blocks` | Skip stacks shorter than this in a multi-stack transformer | Integer; default 4 (0 disables) |
 | `include_blocks_names` | Cache only these dotted stack paths; separate multiple names with `+` | String list; default None |
@@ -286,6 +286,8 @@ The `SVDQ,rank=N` shorthand is CLI-only; in launch YAML write the full `quant_ty
 | `fp8_fused_mlp` | Fuse native FP8 MLP epilogues | Boolean; default False; requires `backend=cache_dit` and an FP8 `quant_type`; under TP only supported by the explicit native zero-DTensor runtime (`tp_overlap=true` / `tp_sequence_parallel=true`) |
 | `fp4_fused_mlp` | Fuse native NVFP4 MLP epilogues | Boolean; default False; requires `backend=cache_dit` and `quant_type=nvfp4` |
 | `mxfp4_quantize_device` | Device for one-time MXFP4 packing | `auto`, `cpu`, `cuda`; default `auto` |
+| `precision_plan` | Per-pattern quant type overrides; applies even when `regional_quantize=false` | `pattern1:type1+pattern2:type2` (or a YAML mapping); types from `float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, `nvfp4_weight_only`, `int8_per_row`, `int8_per_tensor`, `int8_weight_only`, `int4_weight_only` (and aliases such as `float8`, `fp8`); `bf16` is rejected (use `exclude_layers`); default None |
+| `observer` | Per-layer accuracy observer options | `true` / `false`, or `+`-separated `key=value` with keys `enabled`, `json_path`, `max_steps`, `keep_refs_on_gpu` (e.g. `observer=enabled=true+json_path=./obs.json+max_steps=4`); default None |
 
 `--svdq-config` requires an `svdq_*` transformer type:
 

@@ -193,7 +193,7 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 |---|---|---|
 | 缓存 | `--cache-config` | `type=DBCache|SeaCache|SoftCache`、`mode=v1|stacks|v2|block`、`Fn`、`Bn`、`rdt`、`ws`、`wi`、`mc`、`mcc`、`scm`、`steps_mask`、`seacache_*`、`softcache_*`、`auto` |
 | 校准器 | `--calibrator-config` | `type=taylorseer|dmd|foca|svd|hicache|brace|bezicast|residual_motion` + 各自键 |
-| 量化 | `--quantize-config` | 首个裸项或 `quant_type` 选 transformer 类型，`text:<type>` 选主 text encoder；`backend`、`exclude_layers`、`regional_quantize`、`per_tensor_fallback`、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`；不支持 VAE |
+| 量化 | `--quantize-config` | 首个裸项或 `quant_type` 选 transformer 类型，`text:<type>` 选主 text encoder；`backend`、`exclude_layers`、`regional_quantize`、`per_tensor_fallback`、`precision_plan`（`p1:t1+p2:t2`，不用 `,`）、`observer`（`true` 或 `k=v+...`）、`verbose`、`fp8_fused_mlp`、`fp4_fused_mlp`；不支持 VAE |
 | SVDQuant | `--svdq-config` | `runtime_kernel`、`lora_layout`、`smooth_strategy`、`few_shot_*`、`fused_mlp`、`packed_a4_*`；offload/placement 走 `--offload-config svdq` |
 | 注意力 | `--attn-config` | `type=native|flash|flash_varlen|sage|sage3|ffpa[,bits=16|8|4]|sol_attn|...` + 后端专属键 |
 | 并行 | `--parallel-config` | `ulysses`、`ring`、`tp`、`vae`、`text`、`controlnet`、`tp_overlap`、`ulysses_anything`、`ulysses_async`、`ring_rotate_method`、`ring_convert_to_fp32` |
@@ -358,7 +358,7 @@ Lumina2 的 refiner 栈），同时保留 FLUX.2-klein-4B 的 5-block 双流栈�
 `min_stack_blocks=0` 关闭。自动选择会排除零省算的单块栈，显式 v2 配置要求 `Fn + Bn < N`。显式
 `include_blocks_names` / `exclude_blocks_names` 优先于该策略与尺寸过滤，CLI 里多个 dotted stack 名用
 `+` 分隔。`probe_fake=false` 用真张量探针，适用于 forward 读取张量值（如 `.item()`）的模型；
-meta-device 权重会自动使用真张量。
+meta-device 权重、offload hooks、AdaLN plan caching 以及包含量化 linear 层的模型会自动使用真张量。
 
 ```bash
 # 未注册的单栈模型：默认 all 即可（单栈无选择问题）。

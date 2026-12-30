@@ -573,3 +573,72 @@ def test_native_fp8_rejects_non_sm120_architectures(
       model,
       QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False),
     )
+
+
+class _SwiGluToy(nn.Module):
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.proj = nn.Linear(128, 256, bias=False, dtype=torch.bfloat16)
+    self.gate_layer = nn.Linear(128, 256, bias=False, dtype=torch.bfloat16)
+    self.out = nn.Linear(256, 128, bias=False, dtype=torch.bfloat16)
+    self.activation_fn = nn.SiLU()
+
+  def forward(self, x):
+    return self.out(self.activation_fn(self.gate_layer(x)) * self.proj(x))
+
+
+class _TwoMlpToy(nn.Module):
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.mlp_a = _SwiGluToy()
+    self.mlp_b = _SwiGluToy()
+
+  def forward(self, x):
+    return self.mlp_b(x + self.mlp_a(x))
+
+
+@requires_native_fp8
+def test_native_fp8_fused_mlp_reports_mixed_quant_format_from_plan(caplog) -> None:
+  torch.manual_seed(0)
+  model = _TwoMlpToy().eval()
+  cfg = QuantizeConfig(backend="cache_dit",
+                       quant_type="float8_per_row",
+                       regional_quantize=False,
+                       fp8_fused_mlp=True,
+                       precision_plan={"mlp_b.gate_layer": "float8_weight_only"})
+  with caplog.at_level("WARNING"):
+    quantize(model, cfg)
+  assert model._fp8_fused_mlp_targets["swiglu"] == 1
+  assert model._fp8_fused_mlp_skipped.get("mixed_quant_format") == 1
+  assert any("mixed_quant_format" in rec.message for rec in caplog.records)
+
+  torch.manual_seed(0)
+  all_mixed = _TwoMlpToy().eval()
+  bad_cfg = QuantizeConfig(backend="cache_dit",
+                           quant_type="float8_per_row",
+                           regional_quantize=False,
+                           fp8_fused_mlp=True,
+                           precision_plan={"gate_layer": "float8_weight_only"})
+  with pytest.raises(ValueError, match="found no supported.*mixed_quant_format"):
+    quantize(all_mixed, bad_cfg)
+  assert all_mixed._fp8_fused_mlp_skipped.get("mixed_quant_format") == 2
+
+
+@requires_native_fp8
+def test_native_fp8_mixed_per_row_per_block_plan_still_fuses() -> None:
+  from cache_dit.quantization.dispatch import remove_quantization_stats
+
+  torch.manual_seed(0)
+  model = _TwoMlpToy().eval()
+  cfg = QuantizeConfig(backend="cache_dit",
+                       quant_type="float8_per_row",
+                       regional_quantize=False,
+                       fp8_fused_mlp=True,
+                       precision_plan={"mlp_a": "float8_per_block"})
+  quantize(model, cfg)
+  assert model._fp8_fused_mlp_targets["swiglu"] == 2
+  assert not model._fp8_fused_mlp_skipped.get("mixed_quant_format", 0)
+  remove_quantization_stats(model)
+  assert not hasattr(model, "_fp8_fused_mlp_skipped")

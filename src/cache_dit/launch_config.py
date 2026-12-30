@@ -87,6 +87,17 @@ def _raw_mapping(values: Mapping[str, Any]) -> dict[str, str]:
   return {key: _text(value) for key, value in values.items()}
 
 
+def _quantize_raw_mapping(values: Mapping[str, Any]) -> dict[str, Any]:
+  """Serialize quantize options, preserving dict values across ``apply_to_args`` round-trips."""
+  raw: dict[str, Any] = {}
+  for key, value in values.items():
+    if key in ("precision_plan", "observer") and isinstance(value, Mapping):
+      raw[key] = dict(value)
+    else:
+      raw[key] = _text(value)
+  return raw
+
+
 def _raw_sampling(values: Mapping[str, Any], extras: Mapping[str, Any]) -> dict[str, Any]:
   raw: dict[str, Any] = {}
   for key, value in values.items():
@@ -273,6 +284,8 @@ class LaunchConfig:
       regional_quantize=fields.get("regional_quantize", True),
       per_tensor_fallback=fields.get("per_tensor_fallback", True),
       exclude_layers=exclude_layers,
+      precision_plan=fields.get("precision_plan"),
+      observer=fields.get("observer"),
       svdq_kwargs=self._svdq_kwargs(quant_type),
       fp8_fused_mlp=fields.get("fp8_fused_mlp", False),
       fp4_fused_mlp=fields.get("fp4_fused_mlp", False),
@@ -308,7 +321,7 @@ class LaunchConfig:
          "type": self.calibrator.get("type"),
          **self.calibrator.get("params", {}),
        } if self.calibrator else {})),
-      ("quantize_params", _raw_mapping(self.quantize)),
+      ("quantize_params", _quantize_raw_mapping(self.quantize)),
       ("svdq_params", _raw_mapping(self.svdq)),
       ("attn_params", _raw_mapping(self.attn)),
       ("compile_params", {
@@ -369,7 +382,8 @@ def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchCo
   if calibrator and not cache:
     raise ValueError("launch.calibrator requires a non-empty launch.cache section.")
   quantize = resolve_param_pairs(
-    normalize_quantize_params(_raw_mapping(_yaml_mapping(source.get("quantize"), "quantize"))),
+    normalize_quantize_params(
+      _quantize_raw_mapping(_yaml_mapping(source.get("quantize"), "quantize"))),
     QUANTIZE_PARAM_SPECS,
     "--quantize-config",
   )

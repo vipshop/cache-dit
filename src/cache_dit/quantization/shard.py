@@ -302,6 +302,8 @@ def _restore_fused_mlp_forwards(module: torch.nn.Module) -> int:
   for prefix in ("fp8", "fp4"):
     if hasattr(module, f"_{prefix}_fused_mlp_targets"):
       delattr(module, f"_{prefix}_fused_mlp_targets")
+    if hasattr(module, f"_{prefix}_fused_mlp_skipped"):
+      delattr(module, f"_{prefix}_fused_mlp_skipped")
   return restored
 
 

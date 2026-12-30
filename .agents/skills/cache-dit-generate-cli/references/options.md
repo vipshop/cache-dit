@@ -194,6 +194,8 @@ transformer type means `float8_per_row`. A `vae:` component is rejected.
 | `verbose` | Per-layer logging |
 | `fp8_fused_mlp`, `fp4_fused_mlp` | Fused MLP epilogues |
 | `mxfp4_quantize_device` | `auto` (default), `cpu`, `cuda` |
+| `precision_plan` | `pattern1:type1+pattern2:type2` (or a YAML mapping); `+`-separated because `,` separates top-level entries; applies even with `regional_quantize=false`; `bf16` rejected (use `exclude_layers`) |
+| `observer` | `true`/`false` or `key=value` pairs joined by `+` over `enabled`, `json_path`, `max_steps`, `keep_refs_on_gpu` (e.g. `observer=enabled=true+json_path=./obs.json+max_steps=4`) |
 
 Convenience aliases: `float8`/`fp8` = `float8_per_row`; append `torchao` or `cache_dit` to pick the
 backend (`float8,cache_dit`, `nvfp4,cache_dit`); `SVDQ,rank=32` = `svdq_nvfp4_r32_dq` on sm120,

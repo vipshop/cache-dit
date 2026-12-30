@@ -46,6 +46,46 @@ def test_param_specs_match_quantize_config() -> None:
   }
 
 
+def test_quantize_config_precision_plan_and_observer_cli():
+  from cache_dit.cli.quantize import build_quantize_config
+
+  args = resolve([
+    "--quantize-config",
+    "float8_per_row,regional_quantize=false,"
+    "precision_plan=attn.to_q:float8_wo+attn.to_k:float8_per_tensor,"
+    "observer=json_path=/tmp/obs_cli.json+max_steps=2",
+  ])
+  qcfg = build_quantize_config(args)
+  assert qcfg.precision_plan == {
+    "attn.to_q": "float8_weight_only",
+    "attn.to_k": "float8_per_tensor",
+  }
+  assert qcfg.observer.enabled is True
+  assert qcfg.observer.json_path == "/tmp/obs_cli.json"
+  assert qcfg.observer.max_steps == 2
+
+  args2 = resolve(["--quantize-config", "float8_per_row,observer=false"])
+  assert build_quantize_config(args2).observer.enabled is False
+  args3 = resolve(["--quantize-config", "float8_per_row,observer=true"])
+  assert build_quantize_config(args3).observer.enabled is True
+
+  for bad in (
+      "float8_per_row,precision_plan=attn.to_q:bf16",
+      "float8_per_row,precision_plan=attn.to_q",
+      "float8_per_row,precision_plan=:float8_per_row",
+      "float8_per_row,precision_plan=attn.to_q:",
+      "float8_per_row,precision_plan=to_q:float8_wo+to_q:float8_per_row",
+      "float8_per_row,precision_plan=to_q:mxfp4_weight_only",
+      "float8_per_row,observer=bogus_key=1",
+      "float8_per_row,observer=max_steps=abc",
+  ):
+    with pytest.raises(ValueError):
+      resolve(["--quantize-config", bad])
+
+  with pytest.raises(ValueError, match="precision_plan"):
+    QuantizeConfig(quant_type="float8_per_row", precision_plan="to_q:float8_per_row")
+
+
 def test_svdq_dq_quant_types_parse() -> None:
   for quant_type in SVDQ_DQ_QUANT_TYPES:
     assert _parse_svdq_quant_type(quant_type)[2] is True
@@ -360,3 +400,15 @@ def test_build_quantize_config_uses_the_resolved_options() -> None:
 def test_removed_quantization_flags_are_rejected(flag) -> None:
   with pytest.raises(SystemExit):
     parser.parse_args([flag])
+
+
+def test_quantize_config_precision_plan_rejects_bf16_and_empty_keys_in_python_api() -> None:
+  from cache_dit import QuantizeConfig
+
+  with pytest.raises(ValueError, match="bf16"):
+    QuantizeConfig(quant_type="float8_per_row", precision_plan={"attn.to_q": "bf16"})
+  with pytest.raises(ValueError, match="precision_plan"):
+    QuantizeConfig(quant_type="float8_per_row", precision_plan={" ": "float8_per_row"})
+  cfg = QuantizeConfig(quant_type="float8_per_row",
+                       precision_plan={"attn.to_q": "float8_weight_only"})
+  assert cfg.precision_plan == {"attn.to_q": "float8_weight_only"}

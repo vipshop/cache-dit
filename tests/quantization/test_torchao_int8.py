@@ -53,3 +53,90 @@ def test_int8_dynamic_quantization_matches_bf16(quant_type: str) -> None:
 
   rel_err = (out.float() - ref.float()).norm() / ref.float().norm()
   assert rel_err < 5e-2
+
+
+class _PlanTiny(torch.nn.Module):
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.to_q = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+    self.to_k = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+
+  def forward(self, x):
+    return self.to_k(self.to_q(x))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="quantize_ao requires CUDA available")
+def test_torchao_precision_plan_applies_without_regional_quantize(monkeypatch) -> None:
+  import importlib
+  ao_mod = importlib.import_module("cache_dit.quantization.torchao.quantize_ao")
+
+  warnings: list[str] = []
+  orig_warning = ao_mod.logger.warning
+
+  def _record_warning(msg, *args, **kwargs):
+    warnings.append(msg % args if args else str(msg))
+    return orig_warning(msg, *args, **kwargs)
+
+  monkeypatch.setattr(ao_mod.logger, "warning", _record_warning)
+
+  model = _PlanTiny()
+  quantize(
+    model,
+    QuantizeConfig(backend="torchao",
+                   quant_type="float8_weight_only",
+                   regional_quantize=False,
+                   precision_plan={"to_q": "int8_weight_only"}),
+  )
+  assert type(model.to_q.weight).__name__ == "Int8Tensor"
+  assert type(model.to_k.weight).__name__ == "Float8Tensor"
+
+  # Models without repeated_blocks silently drop regional_quantize, but must NOT drop plan.
+  warnings.clear()
+  no_region_model = _PlanTiny()
+  quantize(
+    no_region_model,
+    QuantizeConfig(backend="torchao",
+                   quant_type="float8_weight_only",
+                   regional_quantize=True,
+                   precision_plan={"to_q": "int8_weight_only"}),
+  )
+  assert type(no_region_model.to_q.weight).__name__ == "Int8Tensor"
+  assert type(no_region_model.to_k.weight).__name__ == "Float8Tensor"
+  assert any("precision_plan still applies" in m for m in warnings)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="quantize_ao requires CUDA available")
+def test_torchao_precision_plan_regional_true_with_repeated_blocks_keeps_behavior() -> None:
+
+  class _TinyBlock(torch.nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.to_q = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+      self.to_k = torch.nn.Linear(64, 64, bias=False, dtype=torch.bfloat16)
+
+    def forward(self, x):
+      return self.to_k(self.to_q(x))
+
+  class _Root(torch.nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self._repeated_blocks = ["_TinyBlock"]
+      self.blocks = torch.nn.ModuleList([_TinyBlock(), _TinyBlock()])
+
+    def forward(self, x):
+      return self.blocks[1](self.blocks[0](x))
+
+  model = _Root()
+  quantize(
+    model,
+    QuantizeConfig(backend="torchao",
+                   quant_type="float8_weight_only",
+                   regional_quantize=True,
+                   precision_plan={"to_q": "int8_weight_only"}),
+  )
+  for block in model.blocks:
+    assert type(block.to_q.weight).__name__ == "Int8Tensor"
+    assert type(block.to_k.weight).__name__ == "Float8Tensor"

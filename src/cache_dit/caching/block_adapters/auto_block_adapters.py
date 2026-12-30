@@ -26,7 +26,7 @@ from ..v2.contracts import V2Contract, switched_on
 from .._auto_budget import auto_stack_budget
 
 from ...logger import init_logger
-from ...utils import is_pipeline, iter_transformer_modules
+from ...utils import has_quantized_modules, is_pipeline, iter_transformer_modules
 
 logger = init_logger(__name__)
 
@@ -2214,6 +2214,32 @@ def _capture_transformer_inputs(
   return captured
 
 
+def _probe_input_dtype(transformer: torch.nn.Module,
+                       first_param: Optional[torch.Tensor] = None) -> torch.dtype:
+  """Pick an activation dtype for probe inputs that quantized layers can consume.
+
+  Unquantized models keep ``first_param.dtype`` unchanged. On quantized models,
+  ``next(transformer.parameters())`` is often an FP32 norm or FP32 ``wscales`` buffers
+  sit next to BF16 activations, so bf16/fp16 weights take priority.
+
+  :param transformer: Transformer to inspect.
+  :param first_param: Optional first parameter used for unquantized models.
+  :returns: Preferred floating-point dtype for synthesized activations.
+  """
+  if not has_quantized_modules(transformer):
+    return first_param.dtype if first_param is not None else torch.float32
+  input_dtype = getattr(transformer, "input_dtype", None)
+  if callable(input_dtype):
+    input_dtype = input_dtype()
+  if isinstance(input_dtype, torch.dtype):
+    return input_dtype
+  tensors = list(transformer.parameters()) + list(transformer.buffers())
+  for t in tensors:
+    if t.dtype in (torch.bfloat16, torch.float16):
+      return t.dtype
+  return torch.bfloat16
+
+
 def _synthesize_probe_inputs(transformer: torch.nn.Module) -> Dict[str, Any]:
   """Synthesize minimal legal inputs for a transformer forward from its signature and config.
 
@@ -2246,7 +2272,7 @@ def _synthesize_probe_inputs(transformer: torch.nn.Module) -> Dict[str, Any]:
   axes_dims = _config("axes_dims_rope", None)
   num_axes = len(axes_dims) if axes_dims else 3
   first_param = next(transformer.parameters(), None)
-  dtype = first_param.dtype if first_param is not None else torch.float32
+  dtype = _probe_input_dtype(transformer, first_param)
   # Synthesized inputs must live where the weights do, otherwise a GPU transformer-only probe
   # fails on a device mismatch.
   device = first_param.device if first_param is not None else torch.device("cpu")
@@ -3489,6 +3515,11 @@ class AutoBlockAdapter(BlockAdapter):
     """
 
     if not self.probe_fake:
+      return False
+    if has_quantized_modules(transformer):
+      logger.info(
+        f"{transformer.__class__.__name__} contains quantized linear layers; auto probe runs "
+        "with real tensors instead of FakeTensorMode.")
       return False
     if (self.requires_real_probe or BlockAdapterRegister.requires_real_probe_for(transformer)
         or BlockAdapterRegister.requires_real_probe_for(self.pipe)):

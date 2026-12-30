@@ -1437,3 +1437,52 @@ def test_native_fp4_online_dtensor_tp_two_gpu(tmp_path) -> None:
     nprocs=2,
     join=True,
   )
+
+
+class _SwiGluFp4Toy(nn.Module):
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.proj = nn.Linear(128, 256, bias=False, dtype=torch.bfloat16)
+    self.gate_layer = nn.Linear(128, 256, bias=False, dtype=torch.bfloat16)
+    self.out = nn.Linear(256, 128, bias=False, dtype=torch.bfloat16)
+    self.activation_fn = nn.SiLU()
+
+  def forward(self, x):
+    return self.out(self.activation_fn(self.gate_layer(x)) * self.proj(x))
+
+
+class _TwoMlpFp4Toy(nn.Module):
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.mlp_a = _SwiGluFp4Toy()
+    self.mlp_b = _SwiGluFp4Toy()
+
+  def forward(self, x):
+    return self.mlp_b(x + self.mlp_a(x))
+
+
+@requires_native_fp4
+def test_native_fp4_fused_mlp_reports_mixed_quant_format_from_plan() -> None:
+  torch.manual_seed(0)
+  model = _TwoMlpFp4Toy().eval()
+  cfg = QuantizeConfig(backend="cache_dit",
+                       quant_type="nvfp4",
+                       regional_quantize=False,
+                       fp4_fused_mlp=True,
+                       precision_plan={"mlp_b.gate_layer": "nvfp4_weight_only"})
+  quantize(model, cfg)
+  assert model._fp4_fused_mlp_targets["swiglu"] == 1
+  assert model._fp4_fused_mlp_skipped.get("mixed_quant_format") == 1
+
+  torch.manual_seed(0)
+  all_mixed = _TwoMlpFp4Toy().eval()
+  bad_cfg = QuantizeConfig(backend="cache_dit",
+                           quant_type="nvfp4",
+                           regional_quantize=False,
+                           fp4_fused_mlp=True,
+                           precision_plan={"gate_layer": "nvfp4_weight_only"})
+  with pytest.raises(ValueError, match="found no supported.*mixed_quant_format"):
+    quantize(all_mixed, bad_cfg)
+  assert all_mixed._fp4_fused_mlp_skipped.get("mixed_quant_format") == 2
