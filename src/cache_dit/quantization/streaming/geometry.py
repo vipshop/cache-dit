@@ -5,7 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ...distributed.tensor_parallel.layers import local_chunk_bounds
+
+def _lazy_chunk_bounds(*args) -> tuple[int, int]:
+  from ...distributed.tensor_parallel.layers import local_chunk_bounds
+
+  return local_chunk_bounds(*args)
+
 
 _SHORT_MODE_ALIASES = {
   "col": "col",
@@ -71,9 +76,9 @@ def packed_local_len(
   total_units = sum(packed_blocks)
   if (not use_packed or len(packed_blocks) <= 1 or total_units <= 0
       or full_size % total_units != 0):
-    return local_chunk_bounds(full_size, tp_size, tp_rank)[1]
+    return _lazy_chunk_bounds(full_size, tp_size, tp_rank)[1]
   unit = full_size // total_units
-  return sum(local_chunk_bounds(unit * block, tp_size, tp_rank)[1] for block in packed_blocks)
+  return sum(_lazy_chunk_bounds(unit * block, tp_size, tp_rank)[1] for block in packed_blocks)
 
 
 def col_local_len(
@@ -190,11 +195,11 @@ def column_slice_ranges(
     offset = 0
     for block in packed:
       block_rows = unit * block
-      start, length = local_chunk_bounds(block_rows, tp_size, tp_rank)
+      start, length = _lazy_chunk_bounds(block_rows, tp_size, tp_rank)
       ranges.append((offset + start, offset + start + length))
       offset += block_rows
     return tuple(ranges)
-  start, length = local_chunk_bounds(full_rows, tp_size, tp_rank)
+  start, length = _lazy_chunk_bounds(full_rows, tp_size, tp_rank)
   return ((start, start + length), )
 
 
@@ -211,5 +216,5 @@ def row_slice_range(
   :returns: Half-open ``(start, end)`` column range.
   """
 
-  start, length = local_chunk_bounds(full_cols, tp_size, tp_rank)
+  start, length = _lazy_chunk_bounds(full_cols, tp_size, tp_rank)
   return start, start + length
