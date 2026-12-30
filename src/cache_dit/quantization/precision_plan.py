@@ -39,6 +39,7 @@ class LayerMeta:
   parent_path: str
   low_reason: str | None = None
   high_reason: str | None = None
+  weight_shape: tuple[int, ...] = ()
 
 
 def native_family(quant_type: str) -> str | None:
@@ -173,6 +174,19 @@ def _global_weight_num_params(child: nn.Module, inner: nn.Module, full_name: str
   return int(weight.numel()) if weight is not None else 0
 
 
+def _global_weight_shape(child: nn.Module, inner: nn.Module) -> tuple[int, ...]:
+  """Return global weight geometry using the same TP contract as the budget."""
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  if isinstance(child, TensorParallelLinear):
+    spec = child.shard_spec
+    if spec.full_in_features and spec.full_out_features:
+      return (int(spec.full_out_features), int(spec.full_in_features))
+    return ()
+  weight = getattr(inner, "weight", None)
+  return tuple(weight.shape) if weight is not None else ()
+
+
 def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dict[str, list[str]],
                           supports: dict[str, dict[str, bool]]) -> dict[str, LayerMeta]:
   """Resolve plan targets and collect metadata without retaining layer modules."""
@@ -209,6 +223,7 @@ def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dic
     metas[full_name] = LayerMeta(full_name=full_name,
                                  candidate_names=tuple(candidate_names),
                                  num_params=num_params,
+                                 weight_shape=_global_weight_shape(child, inner),
                                  leaf_name=leaf_name,
                                  parent_path=parent_path,
                                  low_reason=reason)
@@ -247,6 +262,7 @@ def collect_auto_meta(module: nn.Module, config: QuantizeConfig, low_type: str,
     metas[full_name] = LayerMeta(full_name=full_name,
                                  candidate_names=tuple(candidate_names),
                                  num_params=num_params,
+                                 weight_shape=_global_weight_shape(child, inner),
                                  leaf_name=leaf_name,
                                  parent_path=parent_path,
                                  low_reason=low_reason,

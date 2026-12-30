@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Mapping
 
+import torch
 from torch import nn
 
 from .precision_plan import collect_auto_meta
@@ -32,6 +34,12 @@ _AUTO_PLAN_KEYS = {
 def _module_class_ref(module: nn.Module) -> str:
   cls = type(module)
   return f"{cls.__module__}:{cls.__qualname__}"
+
+
+def _default_topology() -> dict[str, int]:
+  if torch.distributed.is_available() and torch.distributed.is_initialized():
+    return {"world_size": torch.distributed.get_world_size()}
+  return {"world_size": 1}
 
 
 def _json_clone(value: Any, label: str) -> Any:
@@ -79,6 +87,7 @@ def _candidate_fingerprint(model_class: str, metas: Mapping[str, Any],
       name: {
         "candidate_names": list(meta.candidate_names),
         "num_params": int(meta.num_params),
+        "weight_shape": list(getattr(meta, "weight_shape", ())),
         "low_reason": meta.low_reason,
       }
       for name, meta in sorted(metas.items())
@@ -89,15 +98,15 @@ def _candidate_fingerprint(model_class: str, metas: Mapping[str, Any],
 
 
 def _validate_schema(plan: Any) -> dict[str, Any]:
-  if not isinstance(plan, dict):
+  if not isinstance(plan, Mapping):
     raise ValueError("Auto-precision plan must be a JSON object.")
   unknown = sorted(set(plan) - _AUTO_PLAN_KEYS)
   if unknown:
     raise ValueError(f"Unsupported auto-precision plan fields: {unknown}.")
-  if plan.get("format_version") != AUTO_PRECISION_PLAN_FORMAT_VERSION:
-    raise ValueError(
-      f"Unsupported auto-precision plan format_version "
-      f"{plan.get('format_version')!r}; expected {AUTO_PRECISION_PLAN_FORMAT_VERSION}.")
+  version = plan.get("format_version")
+  if type(version) is not int or version != AUTO_PRECISION_PLAN_FORMAT_VERSION:
+    raise ValueError(f"Unsupported auto-precision plan format_version {version!r}; expected "
+                     f"{AUTO_PRECISION_PLAN_FORMAT_VERSION}.")
   if plan.get("match") != "exact":
     raise ValueError("Auto-precision plan match must be 'exact'.")
   low_type = plan.get("low_quant_type")
@@ -133,9 +142,10 @@ def _validate_schema(plan: Any) -> dict[str, Any]:
   except ValueError as exc:
     raise ValueError("Auto-precision plan candidate_fingerprint must be hexadecimal.") from exc
   topology = plan.get("topology")
-  if not isinstance(topology, dict) or not isinstance(topology.get("world_size"), int):
+  world_size = topology.get("world_size") if isinstance(topology, dict) else None
+  if type(world_size) is not int:
     raise ValueError("Auto-precision plan topology must contain integer world_size.")
-  if topology["world_size"] <= 0:
+  if world_size <= 0:
     raise ValueError("Auto-precision plan topology.world_size must be positive.")
   _json_clone(topology, "Auto-precision plan topology")
   if "report" in plan:
@@ -157,9 +167,19 @@ def build_auto_precision_plan(module: nn.Module,
                               *,
                               topology: Mapping[str, Any] | None = None,
                               report: Mapping[str, Any] | None = None) -> dict[str, Any]:
-  """Build a deterministic exact plan from collected layer metadata."""
+  """Build a deterministic exact plan from collected layer metadata.
+
+  :param module: Root module whose class identity is recorded.
+  :param metas: Candidate metadata collected for the base low type.
+  :param low_quant_type: Base low-precision type shared by all low entries.
+  :param high_layers: Exact high-precision layer-to-type mapping, optionally BF16.
+  :param low_layers: Exact low-precision layer-to-type mapping.
+  :param topology: Distributed topology; defaults to the active process-group size.
+  :param report: Optional JSON-safe allocation provenance.
+  :returns: A schema-validated exact plan.
+  """
   model_class = _module_class_ref(module)
-  resolved_topology = _json_clone(dict(topology or {"world_size": 1}),
+  resolved_topology = _json_clone(dict(topology or _default_topology()),
                                   "Auto-precision plan topology")
   plan = {
     "format_version": AUTO_PRECISION_PLAN_FORMAT_VERSION,
@@ -183,10 +203,20 @@ def validate_auto_precision_plan(module: nn.Module,
                                  config: Any,
                                  plan: Mapping[str, Any],
                                  *,
-                                 metas: Mapping[str, Any] | None = None,
                                  topology: Mapping[str, Any] | None = None) -> dict[str, Any]:
-  """Validate model identity, exact candidates and high-precision support for replay."""
-  resolved = _validate_schema(dict(plan))
+  """Validate model identity, exact candidates and high-precision support for replay.
+
+  :param module: Pristine, unquantized root module targeted by the plan.
+  :param config: Replay quantization config with an empty substring precision plan.
+  :param plan: Exact plan to validate.
+  :param topology: Replay topology; defaults to the active process-group size.
+  :returns: The validated plan.
+  """
+  if getattr(module, "_is_quantized", False):
+    raise ValueError("Auto-precision replay requires a pristine, unquantized module.")
+  if getattr(config, "precision_plan", None):
+    raise ValueError("Auto-precision exact replay requires an empty precision_plan.")
+  resolved = _validate_schema(plan)
   low_type = config.quant_type
   if resolved["low_quant_type"] != low_type:
     raise ValueError(f"Auto-precision plan low type {resolved['low_quant_type']!r} does not match "
@@ -195,13 +225,12 @@ def validate_auto_precision_plan(module: nn.Module,
   if resolved["model"]["class"] != model_class:
     raise ValueError(f"Auto-precision plan was built for {resolved['model']['class']!r}, not "
                      f"{model_class!r}.")
-  resolved_topology = _json_clone(dict(topology or {"world_size": 1}),
+  resolved_topology = _json_clone(dict(topology or _default_topology()),
                                   "Auto-precision replay topology")
   if resolved["topology"] != resolved_topology:
     raise ValueError(f"Auto-precision plan topology {resolved['topology']} does not match replay "
                      f"topology {resolved_topology}.")
-  if metas is None:
-    metas = collect_auto_meta(module, config, low_type, "bf16")
+  metas = collect_auto_meta(module, config, low_type, "bf16")
   if resolved["candidate_layers"] != sorted(metas):
     raise ValueError("Auto-precision candidate set changed: missing or newly eligible layers.")
   supported_low = sorted(name for name, meta in metas.items() if meta.low_reason is None)
@@ -224,8 +253,12 @@ def validate_auto_precision_plan(module: nn.Module,
 
 
 def dump_auto_precision_plan(path: str | os.PathLike[str], plan: Mapping[str, Any]) -> None:
-  """Atomically write a validated exact plan JSON file."""
-  resolved = _validate_schema(dict(plan))
+  """Atomically write a validated exact plan JSON file.
+
+  :param path: Destination JSON path.
+  :param plan: Exact plan to validate and write.
+  """
+  resolved = _validate_schema(plan)
   destination = Path(path).expanduser()
   destination.parent.mkdir(parents=True, exist_ok=True)
   payload = json.dumps(resolved, indent=2, sort_keys=True, allow_nan=False) + "\n"
@@ -241,10 +274,17 @@ def dump_auto_precision_plan(path: str | os.PathLike[str], plan: Mapping[str, An
       handle.write(payload)
       handle.flush()
       os.fsync(handle.fileno())
+    os.chmod(temporary, 0o644)
     os.replace(temporary, destination)
+    directory_fd = os.open(destination.parent, os.O_RDONLY)
+    try:
+      os.fsync(directory_fd)
+    finally:
+      os.close(directory_fd)
   finally:
-    if temporary is not None and temporary.exists():
-      temporary.unlink()
+    if temporary is not None:
+      with suppress(OSError):
+        temporary.unlink()
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -257,10 +297,17 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def load_auto_precision_plan(path: str | os.PathLike[str]) -> dict[str, Any]:
-  """Read and schema-validate an exact plan without executing it."""
+  """Read and schema-validate an exact plan without executing it.
+
+  :param path: Source JSON path.
+  :returns: The schema-validated exact plan.
+  """
   source = Path(path).expanduser()
-  with source.open("r", encoding="utf-8") as handle:
-    plan = json.load(handle, object_pairs_hook=_reject_duplicate_keys)
+  try:
+    with source.open("r", encoding="utf-8-sig") as handle:
+      plan = json.load(handle, object_pairs_hook=_reject_duplicate_keys)
+  except json.JSONDecodeError as exc:
+    raise ValueError(f"Invalid auto-precision plan JSON at {source}: {exc}") from exc
   return _validate_schema(plan)
 
 
