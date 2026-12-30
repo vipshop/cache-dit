@@ -18,6 +18,7 @@ from torch import nn
 
 from ..distributed.context_parallel.hooks import HookRegistry
 from ..logger import init_logger
+from .auto_precision_plan import build_auto_precision_plan
 from .auto_precision_transaction import AutoPrecisionTransaction
 from .config import QuantizeConfig
 from .observers import QuantizationObserverConfig, QuantizeObserver
@@ -402,21 +403,6 @@ def _preflight_tp_support(module: nn.Module, *, policy: str, config: QuantizeCon
   return None
 
 
-def _validate_bf16_substring_excludes(high_names: list[str], low_names: list[str], *,
-                                      policy: str) -> None:
-  collisions = []
-  for high in high_names:
-    for low in low_names:
-      if high in low:
-        collisions.append((high, low))
-  if collisions:
-    first = "; ".join(f"{high!r} in {low!r}" for high, low in collisions[:5])
-    raise RuntimeError(
-      f"auto_precision policy={policy!r} with high_quant_type='bf16' encodes exact high layers "
-      "as exclude_layers substrings, which collide with remaining low layers: "
-      f"{first}. Use high_quant_type instead of bf16 or rename layers.")
-
-
 def _validate_fixed_role_invariants(module: nn.Module, supported_low: list[str],
                                     high_names: list[str], high_type: str) -> None:
   high_set = set(high_names)
@@ -628,29 +614,67 @@ def select_groups(groups: list[RoleGroup],
   return selected, int(budget), int(used)
 
 
-def _group_payload(groups: list[RoleGroup], scores: dict[str, float] | None,
-                   selected_names: set[str]) -> list[dict[str, Any]]:
+def _group_payload(groups: list[RoleGroup],
+                   scores: dict[str, float] | None,
+                   selected_names: set[str],
+                   *,
+                   ineligible_reasons: dict[str, list[str]] | None = None,
+                   observed_layers: set[str] | None = None) -> list[dict[str, Any]]:
   payload = []
+  ineligible_reasons = ineligible_reasons or {}
   for group in groups:
+    selected = group.name in selected_names
+    reasons = ineligible_reasons.get(group.name, [])
+    observed = (None if observed_layers is None else any(name in observed_layers
+                                                         for name in group.layer_names))
+    if reasons:
+      selection_reason = "ineligible_high_precision"
+    elif selected:
+      selection_reason = "selected_within_budget"
+    elif observed is False:
+      selection_reason = "unobserved_zero_score"
+    else:
+      selection_reason = "budget_exhausted"
     payload.append({
-      "name": group.name,
-      "role": group.role,
-      "layer_names": list(group.layer_names),
-      "num_params": group.num_params,
-      "score": None if scores is None else scores.get(group.name, 0.0),
-      "selected": group.name in selected_names,
+      "name":
+      group.name,
+      "role":
+      group.role,
+      "layer_names":
+      list(group.layer_names),
+      "num_params":
+      group.num_params,
+      "score":
+      None if scores is None else scores.get(group.name, 0.0),
+      "selected":
+      selected,
+      "eligible":
+      not reasons,
+      "observed":
+      observed,
+      "reason": (reasons[0] if reasons else
+                 ("unobserved_zero_score" if observed is False else None)),
+      "selection_reason":
+      selection_reason,
     })
   return payload
 
 
-def _dedupe_layers(layers: list[str]) -> list[str]:
-  seen: set[str] = set()
-  result = []
-  for name in layers:
-    if name not in seen:
-      seen.add(name)
-      result.append(name)
-  return result
+def _attach_exact_plan(module: nn.Module, metas: dict[str, LayerMeta], low_type: str,
+                       high_type: str, high_names: list[str], low_names: list[str],
+                       auto_result: dict[str, Any]) -> None:
+  high_layers = {name: high_type for name in sorted(high_names)}
+  low_layers = {name: low_type for name in sorted(low_names)}
+  auto_result["high_layers"] = high_layers
+  auto_result["low_layers"] = low_layers
+  auto_result["precision_plan"] = {}
+  module._auto_precision_result = auto_result
+  module._auto_precision_plan = build_auto_precision_plan(module,
+                                                          metas,
+                                                          low_type,
+                                                          high_layers,
+                                                          low_layers,
+                                                          report=auto_result)
 
 
 def _split_by_family(layers: list[str], quant_type: str) -> tuple[list[str], list[str]]:
@@ -674,39 +698,51 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   auto = config.get_auto_precision()
   low_type = config.quant_type
   policy = auto["policy"]
+  replay_plan = None
   if policy == "replay":
-    raise NotImplementedError("auto_precision exact-plan replay execution is not implemented yet; "
-                              "the current release only validates replay configuration.")
-  if policy not in ("observer", "fixed_role", "gradient"):
-    raise ValueError(f"Unsupported auto_precision policy {policy!r}.")
-  calibration_fn = auto.get("calibration_fn")
-  calibration_plan: _CalibrationCallPlan | None = None
-  if policy in ("observer", "gradient"):
-    if calibration_fn is None:
-      raise ValueError(f"auto_precision policy={policy!r} requires calibration_fn.")
-    calibration_plan = _preflight_calibration_callback(calibration_fn, policy)
-  _preflight_fused_surface(module, config)
-  if policy in ("observer", "gradient"):
-    _preflight_live_calibration_surface(module, policy)
-  _preflight_tp_support(module, policy=policy, config=config)
-  if policy == "gradient":
-    raise NotImplementedError(
-      "auto_precision policy='gradient' is reserved for AP-6 and is not implemented yet.")
-  high_type = auto["high_quant_type"]
-  budget_ratio = auto["budget_ratio"]
+    from .auto_precision_plan import load_auto_precision_plan
 
-  metas = collect_auto_meta(module, config, low_type, high_type)
-  if not metas:
-    raise ValueError("auto_precision did not find any quantizable linear layer. Check "
-                     "repeated_blocks/exclude_layers.")
-  supported_low = [name for name, meta in metas.items() if meta.low_reason is None]
-  if not supported_low:
-    details = "; ".join(f"{name}: {meta.low_reason}" for name, meta in list(metas.items())[:5])
-    raise ValueError(f"auto_precision found no layer supported by {low_type!r}. First skip "
-                     f"reasons: {details}")
+    replay_plan = load_auto_precision_plan(auto["plan_path"])
+    _preflight_fused_surface(module, config)
+    _preflight_tp_support(module, policy=policy, config=config)
+    supported_low = list(replay_plan["supported_low_layers"])
+  else:
+    if policy not in ("observer", "fixed_role", "gradient"):
+      raise ValueError(f"Unsupported auto_precision policy {policy!r}.")
+    calibration_fn = auto.get("calibration_fn")
+    calibration_plan: _CalibrationCallPlan | None = None
+    if policy in ("observer", "gradient"):
+      if calibration_fn is None:
+        raise ValueError(f"auto_precision policy={policy!r} requires calibration_fn.")
+      calibration_plan = _preflight_calibration_callback(calibration_fn, policy)
+    _preflight_fused_surface(module, config)
+    if policy in ("observer", "gradient"):
+      _preflight_live_calibration_surface(module, policy)
+    _preflight_tp_support(module, policy=policy, config=config)
+    if policy == "gradient":
+      raise NotImplementedError(
+        "auto_precision policy='gradient' is reserved for AP-6 and is not implemented yet.")
+    high_type = auto["high_quant_type"]
+    budget_ratio = auto["budget_ratio"]
+
+    metas = collect_auto_meta(module, config, low_type, high_type)
+    if not metas:
+      raise ValueError("auto_precision did not find any quantizable linear layer. Check "
+                       "repeated_blocks/exclude_layers.")
+    supported_low = [name for name, meta in metas.items() if meta.low_reason is None]
+    if not supported_low:
+      details = "; ".join(f"{name}: {meta.low_reason}" for name, meta in list(metas.items())[:5])
+      raise ValueError(f"auto_precision found no layer supported by {low_type!r}. First skip "
+                       f"reasons: {details}")
   transaction = AutoPrecisionTransaction(module, supported_low)
   observer: QuantizeObserver | None = None
   try:
+    if replay_plan is not None:
+      from .auto_precision_replay import replay_auto_precision
+
+      module = replay_auto_precision(module, config, plan=replay_plan)
+      transaction.commit()
+      return module
     if policy == "fixed_role":
       groups = build_role_groups(module, metas, set(supported_low))
       if not groups:
@@ -715,59 +751,92 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
         group for group in groups
         if high_type == "bf16" or all(metas[name].high_reason is None for name in group.layer_names)
       ]
-      ineligible = [group.name for group in groups if group not in eligible_groups]
+      ineligible_reasons = {
+        group.name: [
+          f"{name}: {metas[name].high_reason}" for name in group.layer_names
+          if metas[name].high_reason is not None
+        ]
+        for group in groups if group not in eligible_groups
+      }
+      ineligible = sorted(ineligible_reasons)
       if ineligible:
         logger.warning(
           "[auto_precision] %d group(s) ineligible for %s and excluded from the high "
           "budget: %s.", len(ineligible), high_type, ineligible[:5])
-      selected, budget_params, selected_params = select_groups(eligible_groups,
+      budget_scope = auto.get("budget_scope", "eligible")
+      selected, budget_params, selected_params = select_groups(groups,
                                                                budget_ratio,
-                                                               policy="fixed_role")
+                                                               policy="fixed_role",
+                                                               eligible_groups=eligible_groups,
+                                                               budget_scope=budget_scope)
       high_names = sorted(name for group in selected for name in group.layer_names)
       high_set = set(high_names)
       total_params = sum(group.num_params for group in groups)
       eligible_params = sum(group.num_params for group in eligible_groups)
       low_names = [name for name in supported_low if name not in high_set]
-      if high_type == "bf16":
-        _validate_bf16_substring_excludes(high_names, low_names, policy=policy)
-        exclude_layers = _dedupe_layers(list(config.exclude_layers or []) + high_names)
-        precision_plan = None
-        groups_to_run = {low_type: low_names} if low_names else {}
-      else:
-        exclude_layers = list(config.exclude_layers or [])
-        precision_plan = {name: high_type for name in high_names} if high_names else None
-        groups_to_run = {}
-        if low_names:
-          groups_to_run[low_type] = low_names
-        if high_names:
-          if high_type in groups_to_run:
-            groups_to_run[high_type] = list(groups_to_run[high_type]) + high_names
-          else:
-            groups_to_run[high_type] = high_names
+      exclude_layers = list(config.exclude_layers or [])
+      groups_to_run = {}
+      if low_names:
+        groups_to_run[low_type] = low_names
+      if high_type != "bf16" and high_names:
+        groups_to_run[high_type] = high_names
       effective = dataclasses.replace(config,
                                       auto_precision=None,
-                                      precision_plan=precision_plan,
+                                      precision_plan=None,
                                       exclude_layers=exclude_layers)
       auto_result = {
-        "policy": policy,
-        "low_quant_type": low_type,
-        "high_quant_type": high_type,
-        "budget_ratio": budget_ratio,
-        "total_params": total_params,
-        "eligible_params": eligible_params,
-        "budget_scope": "eligible",
-        "budget_params": budget_params,
-        "selected_params": selected_params,
-        "precision_plan": dict(precision_plan or {}),
-        "exclude_layers": list(exclude_layers),
-        "groups": _group_payload(groups, None, {group.name
-                                                for group in selected}),
+        "policy":
+        policy,
+        "low_quant_type":
+        low_type,
+        "high_quant_type":
+        high_type,
+        "budget_ratio":
+        budget_ratio,
+        "total_params":
+        total_params,
+        "eligible_params":
+        eligible_params,
+        "budget_scope":
+        budget_scope,
+        "budget_base":
+        total_params if budget_scope == "total" else eligible_params,
+        "budget_params":
+        budget_params,
+        "selected_params":
+        selected_params,
+        "precision_plan": {},
+        "exclude_layers":
+        list(exclude_layers),
+        "unsupported_layers": [{
+          "name": name,
+          "reason": meta.low_reason,
+        } for name, meta in metas.items() if meta.low_reason is not None],
+        "ineligible_groups": [{
+          "name": name,
+          "reasons": reasons,
+        } for name, reasons in sorted(ineligible_reasons.items())],
+        "allocator":
+        "score",
+        "aggregation":
+        "none",
+        "distributed": {
+          "world_size": 1,
+          "selection_rank": 0,
+          "statistics": "local",
+        },
+        "groups":
+        _group_payload(groups,
+                       None, {group.name
+                              for group in selected},
+                       ineligible_reasons=ineligible_reasons),
       }
       logger.info(
         "[auto_precision] policy=fixed_role budget=%.2f selected %d/%d groups "
         "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
         100.0 * selected_params / max(total_params, 1), high_type, low_type)
       module = execute_groups(module, config, effective, groups_to_run, auto_result, strict=True)
+      _attach_exact_plan(module, metas, low_type, high_type, high_names, low_names, auto_result)
       _validate_fixed_role_invariants(module, supported_low, high_names, high_type)
       transaction.commit()
       return module
@@ -798,48 +867,46 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
     low_set = set(low_q)
     groups = build_role_groups(module, metas, low_set)
     eligible_groups = []
+    ineligible_reasons = {}
     for group in groups:
       reasons: list[str] = []
       for name in group.layer_names:
         if name not in refs:
-          reasons.append("missing bf16 reference")
+          reasons.append(f"{name}: missing bf16 reference")
         elif high_type != "bf16" and metas[name].high_reason is not None:
-          reasons.append(str(metas[name].high_reason))
+          reasons.append(f"{name}: {metas[name].high_reason}")
       if reasons:
+        ineligible_reasons[group.name] = reasons
         logger.warning("[auto_precision] group %s ineligible for high precision: %s", group.name,
                        reasons[0])
         continue
       eligible_groups.append(group)
     scores = group_scores(groups, stats)
-    selected, budget_params, selected_params = select_groups(eligible_groups,
+    budget_scope = auto.get("budget_scope", "eligible")
+    selected, budget_params, selected_params = select_groups(groups,
                                                              budget_ratio,
                                                              scores,
-                                                             policy="observer")
+                                                             policy="observer",
+                                                             eligible_groups=eligible_groups,
+                                                             budget_scope=budget_scope)
     selected_names = {name for group in selected for name in group.layer_names}
     high_names = sorted(selected_names)
     total_params = sum(group.num_params for group in groups)
     eligible_params = sum(group.num_params for group in eligible_groups)
-    remaining_low_names = [name for name in low_q if name not in selected_names]
-    if high_type == "bf16":
-      _validate_bf16_substring_excludes(high_names, remaining_low_names, policy=policy)
     for name in high_names:
       transaction.replace_with_bf16_shell(name)
     if high_names:
       require_exact_quantized_layers(
         "high", high_names, [name for name in high_names if transaction.is_bf16_shell(name)])
+    exclude_layers = list(config.exclude_layers or [])
     if high_type == "bf16":
-      exclude_layers = _dedupe_layers(list(config.exclude_layers or []) + high_names)
-      precision_plan = None
       high_q: list[str] = []
       high_skip: dict[str, str] = {}
+    elif high_names:
+      high_q, high_skip = run_group(module, config, high_type, high_names)
+      require_exact_quantized_layers("high", high_names, high_q)
     else:
-      exclude_layers = list(config.exclude_layers or [])
-      precision_plan = {name: high_type for name in high_names} if high_names else None
-      if high_names:
-        high_q, high_skip = run_group(module, config, high_type, high_names)
-        require_exact_quantized_layers("high", high_names, high_q)
-      else:
-        high_q, high_skip = [], {}
+      high_q, high_skip = [], {}
     remaining_low = [name for name in low_q if name not in selected_names]
     fp8_layers, fp4_layers = [], []
     for name in remaining_low:
@@ -867,25 +934,58 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
         fp4_skip.update(high_skip)
     effective = dataclasses.replace(config,
                                     auto_precision=None,
-                                    precision_plan=precision_plan,
+                                    precision_plan=None,
                                     exclude_layers=exclude_layers)
     set_mixed_metadata(module, effective, fp8_layers, fp8_skip, fp4_layers, fp4_skip)
     auto_result = {
-      "policy": policy,
-      "low_quant_type": low_type,
-      "high_quant_type": high_type,
-      "budget_ratio": budget_ratio,
-      "total_params": total_params,
-      "eligible_params": eligible_params,
-      "budget_scope": "eligible",
-      "budget_params": budget_params,
-      "selected_params": selected_params,
-      "precision_plan": dict(precision_plan or {}),
-      "exclude_layers": list(exclude_layers),
-      "groups": _group_payload(groups, scores, {group.name
-                                                for group in selected}),
+      "policy":
+      policy,
+      "low_quant_type":
+      low_type,
+      "high_quant_type":
+      high_type,
+      "budget_ratio":
+      budget_ratio,
+      "total_params":
+      total_params,
+      "eligible_params":
+      eligible_params,
+      "budget_scope":
+      budget_scope,
+      "budget_base":
+      total_params if budget_scope == "total" else eligible_params,
+      "budget_params":
+      budget_params,
+      "selected_params":
+      selected_params,
+      "precision_plan": {},
+      "exclude_layers":
+      list(exclude_layers),
+      "unsupported_layers": [{
+        "name": name,
+        "reason": meta.low_reason,
+      } for name, meta in metas.items() if meta.low_reason is not None],
+      "ineligible_groups": [{
+        "name": name,
+        "reasons": reasons,
+      } for name, reasons in sorted(ineligible_reasons.items())],
+      "allocator":
+      "score",
+      "aggregation":
+      "weighted",
+      "distributed": {
+        "world_size": 1,
+        "selection_rank": 0,
+        "statistics": "local",
+      },
+      "groups":
+      _group_payload(groups,
+                     scores, {group.name
+                              for group in selected},
+                     ineligible_reasons=ineligible_reasons,
+                     observed_layers=set(stats)),
     }
-    module._auto_precision_result = auto_result
+    _attach_exact_plan(module, metas, low_type, high_type, high_names, remaining_low, auto_result)
     apply_fused_passes(module, config)
     logger.info(
       "[auto_precision] policy=observer budget=%.2f selected %d/%d groups "

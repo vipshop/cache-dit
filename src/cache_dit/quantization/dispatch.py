@@ -276,6 +276,8 @@ def remove_quantization_stats(module: torch.nn.Module) -> torch.nn.Module:
       del module._fp6_skipped_layers
     if hasattr(module, "_auto_precision_result"):
       del module._auto_precision_result
+    if hasattr(module, "_auto_precision_plan"):
+      del module._auto_precision_plan
 
   _remove_quantization_stats(module)
 

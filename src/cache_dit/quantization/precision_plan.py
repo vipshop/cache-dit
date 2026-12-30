@@ -257,6 +257,7 @@ def collect_auto_meta(module: nn.Module, config: QuantizeConfig, low_type: str,
       continue
     num_params = _global_weight_num_params(child, inner, full_name)
     parent_path, _, leaf_name = full_name.rpartition(".")
+    weight = getattr(inner, "weight", None)
     dtype_reason: str | None = None
     if weight is None or weight.dim() != 2:
       dtype_reason = "weight is not 2D"

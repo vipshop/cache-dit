@@ -705,19 +705,61 @@ cache_dit.quantize(transformer, config)
 - `policy="observer"` runs the low-precision quantization first with a private
   `QuantizeObserver` session, calls `calibration_fn` (signature `module`/`model` or no
   args), scores each group by `sqrt(sum(sse) / sum(sref))`, and greedily selects groups
-  in score order under `budget_ratio * total_params` (first-fit: a group that does not
-  fit is skipped and later groups are still considered). It requires a calibration
-  forward over the quantized transformer and snapshots BF16 references on host memory
-  (roughly the model's BF16 weight size), so use it as an offline planning step, not for
-  benchmarks. Selected groups are re-quantized from those BF16 references.
+  in score order (first-fit: a group that does not fit is skipped and later groups are
+  still considered). It requires a calibration forward over the quantized transformer
+  and snapshots BF16 references on host memory (roughly the model's BF16 weight size),
+  so use it as an offline planning step, not for benchmarks. Selected groups are
+  re-quantized from those BF16 references.
 - `policy="fixed_role"` needs no calibration callback or observer; it selects late-block
-  groups first in a deterministic role order under the same budget.
-- `auto_precision` v1 is single-GPU only (rejected with TP/DTensor shards),
-  mutually exclusive with `precision_plan` and `observer`, and records the resolved
-  `precision_plan` / `exclude_layers` and a JSON-safe summary on
-  `module._auto_precision_result` (cleared by `remove_quantization_stats`). Resolved
-  per-layer types are saved in the component manifest; `auto_precision` itself is a
-  quantization-time control and is not serialized.
+  groups first in a deterministic role order under the same budget. CLI/YAML configs
+  support `fixed_role` and `replay`; observer callbacks remain Python-only.
+- `budget_scope="eligible"` (the default) computes the budget from groups that can
+  actually use the requested high precision. `budget_scope="total"` instead uses all
+  low-supported groups. Native TP budgets use the recorded full weight geometry, never
+  the local shard's element count.
+- Calibration signatures and unsupported runtime surfaces are checked before mutation.
+  Low-precision conversion, calibration, high-precision conversion and fused passes are
+  transactional: a failure restores the original module tree and quantization metadata.
+- `auto_precision` is mutually exclusive with `precision_plan` and `observer`. Its
+  JSON-safe report is stored on `module._auto_precision_result`; exact `high_layers` and
+  `low_layers` maps are used instead of feeding generated full names back through
+  substring-based `precision_plan` or `exclude_layers`. Only the user's original exclude
+  patterns are retained. This also handles FLUX names such as `transformer_blocks...`
+  and `single_transformer_blocks...` without cross-matching them.
+- Every successful run also stores a versioned exact plan on
+  `module._auto_precision_plan`, including model identity, candidate geometry/support
+  fingerprints and topology. Native component manifests retain this optional
+  `auto_precision` block at manifest version 1 and validate it against the actual layer
+  types during loading. Both the report and plan are cleared by
+  `remove_quantization_stats`.
+- Live observer calibration currently requires a single process without initialized
+  distributed process groups. Single-process `fixed_role`/`replay` also accept supported
+  native TP wrappers; legacy DTensor TP and distributed planning are not yet supported.
+
+Export the exact plan once, then replay it without calibration or substring routing:
+
+```python
+cache_dit.dump_auto_precision_plan("auto_precision.json", transformer._auto_precision_plan)
+replay_config = QuantizeConfig(
+  quant_type="nvfp4",  # must equal the plan's low_quant_type
+  backend="cache_dit",
+  regional_quantize=False,
+  auto_precision={"plan_path": "auto_precision.json"},
+)
+cache_dit.quantize(transformer, replay_config)
+```
+
+The equivalent CLI forms are:
+
+```bash
+# Generate a fixed-role plan and include it in the component manifest.
+cache-dit-convert MODEL_DIR --save-dir OUTPUT_DIR \
+  --quantize-config 'nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=bf16+budget_ratio=0.25+budget_scope=total'
+
+# Replay an exported standalone plan; generation options and calibration are forbidden here.
+cache-dit-convert MODEL_DIR --save-dir OUTPUT_DIR \
+  --quantize-config 'nvfp4,cache_dit,auto_precision=plan_path=auto_precision.json'
+```
 
 ## Per-Layer Accuracy Observers (diagnostics, OFF by default)
 

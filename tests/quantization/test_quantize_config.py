@@ -424,7 +424,7 @@ def test_auto_precision_config_validation(monkeypatch: pytest.MonkeyPatch) -> No
   import torch
   from cache_dit.quantization.auto_precision import run_auto_precision
 
-  with pytest.raises(NotImplementedError, match="exact-plan replay execution"):
+  with pytest.raises(FileNotFoundError):
     run_auto_precision(torch.nn.Linear(4, 4), replay)
   for conflict in ({
       "budget_ratio": 0.2

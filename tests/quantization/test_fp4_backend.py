@@ -1938,10 +1938,11 @@ def test_auto_precision_observer_and_fixed_role_policies() -> None:
   result = model._auto_precision_result
   assert result["policy"] == "observer"
   assert result["high_quant_type"] == "float8_per_row"
-  assert result["precision_plan"]
+  assert result["precision_plan"] == {}
+  assert result["high_layers"]
   assert 0 < result["selected_params"] <= result["budget_params"]
   assert any(group["score"] is not None for group in result["groups"])
-  selected_names = set(result["precision_plan"])
+  selected_names = set(result["high_layers"])
   selected_groups = {group["name"] for group in result["groups"] if group["selected"]}
   expected_groups = {
     group["name"]
@@ -1973,8 +1974,8 @@ def test_auto_precision_observer_and_fixed_role_policies() -> None:
   quantize(fixed_model, fixed_config)
   fixed_result = fixed_model._auto_precision_result
   assert fixed_result["policy"] == "fixed_role"
-  assert fixed_result["precision_plan"]
-  selected = set(fixed_result["precision_plan"])
+  assert fixed_result["precision_plan"] == {}
+  selected = set(fixed_result["high_layers"])
   assert selected and all(name.startswith("blocks.1.") for name in selected)
   assert isinstance(fixed_model.blocks[1].attn.to_q, QW8A8Linear)
   assert isinstance(fixed_model.blocks[0].attn.to_q, NVFP4Linear)
@@ -1993,16 +1994,16 @@ def test_auto_precision_observer_and_fixed_role_policies() -> None:
   quantize(bf16_model, bf16_config)
   bf16_result = bf16_model._auto_precision_result
   assert bf16_result["precision_plan"] == {}
-  assert bf16_result["exclude_layers"]
-  excluded = set(bf16_result["exclude_layers"])
+  assert bf16_result["exclude_layers"] == list(bf16_config.exclude_layers or [])
+  selected_excluded = set(bf16_result["high_layers"])
   named_modules = dict(bf16_model.named_modules())
-  selected_excluded = [name for name in excluded if name in named_modules]
   assert selected_excluded
   assert all(isinstance(named_modules[name], nn.Linear) for name in selected_excluded)
   with torch.no_grad():
     assert torch.isfinite(bf16_model(inputs)).all()
   remove_quantization_stats(bf16_model)
   assert not hasattr(bf16_model, "_auto_precision_result")
+  assert not hasattr(bf16_model, "_auto_precision_plan")
 
 
 class _AP2FakeQuantLinear(nn.Module):
@@ -2709,7 +2710,8 @@ def test_auto_precision_native_tp_fixed_role_rollback_and_success(
     classmethod(lambda cls, linear, mode, *, quantize_device=None: _AP2FakeQuantLinear(
       linear, "fp8:" + mode)))
   quantize(model, config)
-  assert model._auto_precision_result["precision_plan"] == {"col": "float8_per_row"}
+  assert model._auto_precision_result["precision_plan"] == {}
+  assert model._auto_precision_result["high_layers"] == {"col": "float8_per_row"}
   assert model.col is col and model.row is row
   assert model.col.runtime is runtime and model.row.runtime is runtime
   assert isinstance(model.row.linear, _AP2FakeQuantLinear)
@@ -2790,7 +2792,7 @@ def test_auto_precision_non_bf16_recorded_unsupported(monkeypatch: pytest.Monkey
              for name in getattr(model, "_fp8_quantized_layers", ()))
 
 
-def test_auto_precision_fixed_bf16_substring_collision_fails_closed(
+def test_auto_precision_fixed_bf16_substring_collision_uses_exact_plan(
     monkeypatch: pytest.MonkeyPatch) -> None:
   _ap2_install_cpu_native(monkeypatch)
   torch.manual_seed(90)
@@ -2804,12 +2806,18 @@ def test_auto_precision_fixed_bf16_substring_collision_fails_closed(
 
   model.forward = _forward
   inputs = torch.randn(4, 8, dtype=torch.bfloat16)
-  snapshot = _ap2_capture(model)
+  config = _ap2_fixed_config(high="bf16", budget=0.4)
+  quantize(model, config)
+  result = model._auto_precision_result
+  assert result["precision_plan"] == {}
+  assert result["exclude_layers"] == list(config.exclude_layers or [])
+  assert result["high_layers"] == {"x": "bf16"}
+  assert set(result["low_layers"]) == {"x_extra", "y"}
+  assert type(model.x) is nn.Linear
+  assert isinstance(model.x_extra, _AP2FakeQuantLinear)
+  assert isinstance(model.y, _AP2FakeQuantLinear)
   with torch.no_grad():
-    expected = model(inputs).clone()
-  with pytest.raises(RuntimeError, match="fixed_role|do not match|Rolling back"):
-    quantize(model, _ap2_fixed_config(high="bf16", budget=0.4))
-  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+    assert torch.isfinite(model(inputs)).all()
 
 
 def test_auto_precision_transaction_rollback_failure_still_restores_root_metadata(
@@ -3097,9 +3105,57 @@ def test_auto_precision_result_reports_explicit_total_and_eligible_budget_fields
   assert (0 < observer_result["selected_params"] <= observer_result["budget_params"] <=
           observer_result["eligible_params"] <= observer_result["total_params"])
   assert observer_result["budget_params"] == int(0.5 * observer_result["eligible_params"])
+  model, _inputs = _ap2_model(seed=100)
+  scoped = _ap2_fixed_config(budget=0.5)
+  scoped.auto_precision["budget_scope"] = "total"
+  quantize(model, scoped)
+  scoped_result = model._auto_precision_result
+  assert scoped_result["budget_scope"] == "total"
+  assert scoped_result["budget_base"] == scoped_result["total_params"]
+  assert scoped_result["budget_params"] == int(0.5 * scoped_result["total_params"])
 
 
-def test_auto_precision_observer_bf16_substring_collision_fails_closed(
+@pytest.mark.parametrize("policy", ["fixed_role", "observer"])
+def test_auto_precision_generated_plan_replays_through_main_entry(
+    policy, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+
+  model, inputs = _ap2_model(seed=101)
+  if policy == "fixed_role":
+    config = _ap2_fixed_config(budget=0.5)
+  else:
+    config = _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs),
+                                  budget=0.5)
+  quantize(model, config)
+  result = model._auto_precision_result
+  plan = model._auto_precision_plan
+  assert result["precision_plan"] == {}
+  assert result["high_layers"]
+  assert model._quantize_config.precision_plan is None
+  assert set(plan["high_layers"]) | set(plan["low_layers"]) == set(plan["supported_low_layers"])
+  path = tmp_path / f"{policy}.json"
+  dump_auto_precision_plan(path, plan)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+
+  replay_model, _ = _ap2_model(seed=101)
+  replay_config = QuantizeConfig(backend="cache_dit",
+                                 quant_type="nvfp4",
+                                 regional_quantize=False,
+                                 auto_precision={"plan_path": str(path)})
+  quantize(replay_model, replay_config)
+  replay_result = replay_model._auto_precision_result
+  assert replay_result["policy"] == "replay"
+  assert replay_result["high_layers"] == result["high_layers"]
+  assert replay_result["low_layers"] == result["low_layers"]
+  assert replay_model._auto_precision_plan == plan
+  with torch.no_grad():
+    actual = replay_model(inputs)
+  assert torch.equal(actual, expected)
+
+
+def test_auto_precision_observer_bf16_substring_collision_uses_exact_plan(
     monkeypatch: pytest.MonkeyPatch) -> None:
   _ap2_install_cpu_native(monkeypatch)
   from cache_dit.quantization import auto_precision
@@ -3115,19 +3171,23 @@ def test_auto_precision_observer_bf16_substring_collision_fails_closed(
 
   model.forward = _forward
   inputs = torch.randn(4, 8, dtype=torch.bfloat16)
-  snapshot = _ap2_capture(model)
-  with torch.no_grad():
-    expected = model(inputs).clone()
   monkeypatch.setattr(auto_precision, "group_scores",
                       lambda groups, _stats: {group.name: 0.0
                                               for group in groups})
-  with pytest.raises(RuntimeError, match="observer|collide|Rolling back"):
-    quantize(
-      model,
-      _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs),
-                           high="bf16",
-                           budget=0.4))
-  _ap2_assert_unchanged(model, snapshot, inputs, expected)
+  config = _ap2_observer_config(lambda module=None, model=None: _ap2_calibrate(module, inputs),
+                                high="bf16",
+                                budget=0.4)
+  quantize(model, config)
+  result = model._auto_precision_result
+  assert result["precision_plan"] == {}
+  assert result["exclude_layers"] == list(config.exclude_layers or [])
+  assert result["high_layers"] == {"x": "bf16"}
+  assert set(result["low_layers"]) == {"x_extra", "y"}
+  assert type(model.x) is nn.Linear
+  assert isinstance(model.x_extra, _AP2FakeQuantLinear)
+  assert isinstance(model.y, _AP2FakeQuantLinear)
+  with torch.no_grad():
+    assert torch.isfinite(model(inputs)).all()
 
 
 @requires_native_fp4

@@ -330,6 +330,43 @@ def _native_layer_entry(submodule: nn.Module) -> dict[str, str] | None:
   return None
 
 
+def _validate_auto_precision_native_layers(manifest: Mapping[str, Any]) -> dict[str, Any]:
+  from .auto_precision_plan import validate_auto_precision_plan_data
+  from .precision_plan import native_family
+
+  plan = validate_auto_precision_plan_data(manifest["auto_precision"])
+  expected = {
+    name: quant_type
+    for name, quant_type in (*plan["low_layers"].items(), *plan["high_layers"].items())
+    if quant_type != "bf16"
+  }
+  actual = {}
+  for name, layer in (manifest.get("native_layers") or {}).items():
+    layer_type = layer.get("type")
+    if layer_type == "QW8A8Linear":
+      quant_type = f"float8_{layer.get('mode')}"
+    elif layer_type == "QW8A16Linear":
+      quant_type = "float8_weight_only"
+    elif layer_type == "NVFP4Linear":
+      quant_type = "nvfp4"
+    elif layer_type == "NVFP4WeightOnlyLinear":
+      quant_type = "nvfp4_weight_only"
+    else:
+      raise ValueError(f"Auto-precision manifest layer {name!r} has unsupported type "
+                       f"{layer_type!r}.")
+    if native_family(quant_type) is None:
+      raise ValueError(f"Auto-precision manifest layer {name!r} has invalid quant type "
+                       f"{quant_type!r}.")
+    actual[name] = quant_type
+  if actual != expected:
+    changed = sorted(name for name in set(actual) | set(expected)
+                     if actual.get(name) != expected.get(name))
+    details = [(name, expected.get(name), actual.get(name)) for name in changed[:8]]
+    raise ValueError("Auto-precision plan does not match native checkpoint layers "
+                     f"(name, planned, actual): {details}.")
+  return plan
+
+
 def _native_layer_map(module: nn.Module) -> dict[str, dict[str, str]]:
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
 
@@ -538,6 +575,14 @@ def _load_native_component(
   layers = manifest.get("native_layers")
   if not isinstance(layers, dict) or not layers:
     raise ValueError(f"Native quantization manifest at {component_dir} has no native_layers.")
+  snapshot = manifest["quantize_config"]
+  auto_plan = None
+  if "auto_precision" in manifest:
+    from .auto_precision_plan import validate_auto_precision_plan
+
+    auto_plan = validate_auto_precision_plan(module, _restore_config(snapshot),
+                                             manifest["auto_precision"])
+    _validate_auto_precision_native_layers(manifest)
   tp_plan = manifest.get("tp_plan") if assign_local else None
   module = _replace_native_layers(module, layers, tp_plan=tp_plan, tp_rank=tp_rank)
   weights_path = component_dir / str(manifest["weights"])
@@ -603,6 +648,26 @@ def _load_native_component(
     module._fp4_quantized_layers = fp4_layers
   if fp6_layers:
     module._fp6_quantized_layers = fp6_layers
+  if auto_plan is not None:
+    for name, quant_type in auto_plan["high_layers"].items():
+      if quant_type != "bf16":
+        continue
+      target = module.get_submodule(name)
+      target = getattr(target, "linear", target)
+      if type(target) is not nn.Linear or target.weight.dtype != torch.bfloat16:
+        raise ValueError(f"Auto-precision checkpoint BF16 layer {name!r} is not an exact "
+                         "BF16 nn.Linear after loading.")
+    module._auto_precision_plan = copy.deepcopy(auto_plan)
+    auto_result = copy.deepcopy(auto_plan.get("report") or {})
+    auto_result.update({
+      "policy": auto_result.get("policy", "replay"),
+      "low_quant_type": auto_plan["low_quant_type"],
+      "high_layers": copy.deepcopy(auto_plan["high_layers"]),
+      "low_layers": copy.deepcopy(auto_plan["low_layers"]),
+      "precision_plan": {},
+      "exclude_layers": list(snapshot.get("exclude_layers") or []),
+    })
+    module._auto_precision_result = auto_result
   if snapshot.get("fp8_fused_mlp"):
     from .fp8.passes import apply_fused_mlp_passes
 
@@ -956,6 +1021,11 @@ def save_quantized_component(
     manifest.update(_save_native_component(module, component_dir, _native_layer_map(module)))
   else:
     manifest.update(_save_svdq_component(module, component_dir, config))
+  if getattr(module, "_auto_precision_plan", None) is not None:
+    if kind not in {"native_fp8", "native_fp4"}:
+      raise ValueError(f"Auto-precision plans cannot be serialized with {kind!r} components.")
+    manifest["auto_precision"] = copy.deepcopy(module._auto_precision_plan)
+    _validate_auto_precision_native_layers(manifest)
   excluded = set()
   if kind in {"native_fp8", "native_fp4", "native_fp6"}:
     for name, layer in manifest["native_layers"].items():

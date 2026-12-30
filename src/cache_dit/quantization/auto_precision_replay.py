@@ -101,12 +101,16 @@ def execute_auto_precision_plan(module: nn.Module, config: Any, plan: Mapping[st
   return module
 
 
-def replay_auto_precision(module: nn.Module, config: Any) -> nn.Module:
+def replay_auto_precision(module: nn.Module,
+                          config: Any,
+                          *,
+                          plan: Mapping[str, Any] | None = None) -> nn.Module:
   """Load, validate and execute the exact plan named by ``auto_precision.plan_path``."""
   auto = config.get_auto_precision()
   if auto.get("policy") != "replay":
     raise ValueError("auto_precision replay execution requires policy='replay' and plan_path.")
-  plan = load_auto_precision_plan(auto["plan_path"])
+  if plan is None:
+    plan = load_auto_precision_plan(auto["plan_path"])
   quant_types = {plan["low_quant_type"], *plan["high_layers"].values()}
   if config.fp4_kwargs is not None and not any(
       native_family(qtype) == "nvfp4" for qtype in quant_types):

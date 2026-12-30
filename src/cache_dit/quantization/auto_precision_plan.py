@@ -199,6 +199,15 @@ def build_auto_precision_plan(module: nn.Module,
   return _validate_schema(plan)
 
 
+def validate_auto_precision_plan_data(plan: Mapping[str, Any]) -> dict[str, Any]:
+  """Validate one standalone plan without binding it to a model.
+
+  :param plan: Exact plan data loaded from JSON or a component manifest.
+  :returns: The normalized, schema-validated plan.
+  """
+  return _validate_schema(plan)
+
+
 def validate_auto_precision_plan(module: nn.Module,
                                  config: Any,
                                  plan: Mapping[str, Any],
@@ -317,4 +326,5 @@ __all__ = [
   "dump_auto_precision_plan",
   "load_auto_precision_plan",
   "validate_auto_precision_plan",
+  "validate_auto_precision_plan_data",
 ]

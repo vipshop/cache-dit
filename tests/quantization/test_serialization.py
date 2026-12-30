@@ -7,6 +7,7 @@ manifest handling and the SVDQ DQ layout stay on the CPU.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import importlib.util
 import json
@@ -1343,9 +1344,61 @@ def test_mixed_native_component_preserves_per_family_metadata(work_dir: Path) ->
   _assert_same_outputs(quantized, restored, _probe_input(4, 256))
 
 
+@requires_native_fp4
+def test_auto_precision_component_and_standalone_plan_roundtrip(work_dir: Path) -> None:
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import load_auto_precision_plan
+
+  torch.manual_seed(18)
+  source = ToyTransformer().cuda()
+  source_state = {name: value.detach().clone() for name, value in source.state_dict().items()}
+  config = _native_config("nvfp4",
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                          })
+  quantized = quantize(source, config)
+  generated_plan = quantized._auto_precision_plan
+  assert generated_plan["high_layers"]
+  assert quantized._auto_precision_result["precision_plan"] == {}
+
+  component_dir = work_dir / "auto_precision"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+  manifest = _read_json(manifest_path)
+  assert manifest["version"] == 1
+  assert manifest["auto_precision"] == generated_plan
+  assert manifest["quantize_config"]["precision_plan"] is None
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  assert restored._auto_precision_plan == generated_plan
+  assert restored._auto_precision_result["high_layers"] == generated_plan["high_layers"]
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+  plan_path = work_dir / "auto_precision.json"
+  dump_auto_precision_plan(plan_path, generated_plan)
+  assert load_auto_precision_plan(plan_path) == generated_plan
+  replay_shell = ToyTransformer().cuda()
+  replay_shell.load_state_dict(source_state)
+  replay_config = _native_config("nvfp4", auto_precision={"plan_path": str(plan_path)})
+  replayed = quantize(replay_shell, replay_config)
+  assert replayed._auto_precision_result["policy"] == "replay"
+  assert replayed._auto_precision_plan == generated_plan
+  _assert_same_outputs(quantized, replayed, _probe_input(4, 256))
+
+  tampered = copy.deepcopy(manifest)
+  first_high = next(iter(tampered["auto_precision"]["high_layers"]))
+  tampered["auto_precision"]["high_layers"][first_high] = "bf16"
+  manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+  with pytest.raises(ValueError, match="does not match native checkpoint layers"):
+    load_quantized_component(ToyTransformer().cuda(), component_dir)
+
+
 def test_component_serialization_helpers_are_exported() -> None:
   import cache_dit.quantization as quantization
 
   for name in ("save_quantized_component", "load_quantized_component", "save_quantized_pipeline",
                "load_quantized_pipeline_components"):
+    assert getattr(cache_dit, name) is getattr(quantization, name)
+  for name in ("build_auto_precision_plan", "dump_auto_precision_plan", "load_auto_precision_plan",
+               "validate_auto_precision_plan"):
     assert getattr(cache_dit, name) is getattr(quantization, name)
