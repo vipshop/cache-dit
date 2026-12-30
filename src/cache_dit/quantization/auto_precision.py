@@ -5,6 +5,7 @@ parameter budget, either from QuantizeObserver group-level error statistics or f
 free late-block role ordering.
 """
 
+import contextlib
 import dataclasses
 import inspect
 import itertools
@@ -257,30 +258,89 @@ def _compiled_surface_reason(module: nn.Module) -> str | None:
   return None
 
 
-def _live_calibration_surface_reason(module: nn.Module) -> str | None:
+def _iter_v2_installer_references(module: nn.Module):
+  """Yield every ``(label, module, installer)`` cache v2 installer reference under ``module``.
+
+  Both the direct ``_cache_dit_v2_installer`` attribute and the ``_cache_dit_v2_installer_ref``
+  weakref left on installed blocks are read, in ``named_modules()`` registration order.
+
+  :param module: Root module whose subtree is scanned.
+  :returns: Iterator of ``(label, submodule, installer)`` triples; dead weakrefs are skipped.
+  """
   for name, sub in module.named_modules():
     label = name or "<root>"
     installer = getattr(sub, "_cache_dit_v2_installer", None)
     if installer is not None:
-      state = "installed" if getattr(installer, "installed", False) else "pending"
-      return f"cache v2 installer is {state} at {label!r}"
-    if getattr(sub, "_cache_dit_v2_installed", False):
-      return f"cache v2 is installed at {label!r}"
+      yield label, sub, installer
     installer_ref = sub.__dict__.get("_cache_dit_v2_installer_ref")
     if installer_ref is not None:
       target = installer_ref() if callable(installer_ref) else installer_ref
-      state = "installed" if getattr(target, "installed", False) else "pending"
-      return f"cache v2 installer is {state} at {label!r}"
+      if target is not None:
+        yield label, sub, target
+
+
+def collect_pending_v2_installers(module: nn.Module) -> list[Any]:
+  """Collect every suspendable pending cache v2 installer attached to ``module``.
+
+  The full module tree is scanned for ``_cache_dit_v2_installer`` attributes and
+  ``_cache_dit_v2_installer_ref`` weakrefs; installers are deduplicated by identity and returned in
+  deterministic ``named_modules()`` registration order. Installed or released installers can not be
+  suspended and are left for :func:`assert_calibration_allowed` to reject.
+
+  :param module: Root module whose subtree is scanned.
+  :returns: Pending installers, deduplicated, in registration order.
+  """
+  pending: list[Any] = []
+  seen: set[int] = set()
+  for _label, _sub, installer in _iter_v2_installer_references(module):
+    if id(installer) in seen:
+      continue
+    seen.add(id(installer))
+    if getattr(installer, "installed", False) or getattr(installer, "released", False):
+      continue
+    pending.append(installer)
+  return pending
+
+
+def _calibration_surface_reason(module: nn.Module, *, allow_pending_v2: bool) -> str | None:
+  """Describe the first cache/compile/offload surface live calibration can not suspend.
+
+  Installer collection and rejection are separate full-tree passes, so an allowed pending installer
+  never hides another transformer's installed, compiled or offloaded state.
+
+  :param module: Root module whose subtree is inspected.
+  :param allow_pending_v2: Whether a pending cache v2 installer may be suspended.
+  :returns: A human readable reason, or None when every present surface could be suspended.
+  """
+  pending = collect_pending_v2_installers(module)
+  pending_ids = {id(installer) for installer in pending}
+  pending_owners: set[int] = set()
+  for label, sub, installer in _iter_v2_installer_references(module):
+    if getattr(installer, "released", False):
+      return f"cache v2 installer is released at {label!r}"
+    if getattr(installer, "installed", False):
+      return f"cache v2 installer is installed at {label!r}"
+    if not allow_pending_v2:
+      return f"cache v2 installer is pending at {label!r}"
+    if id(installer) in pending_ids:
+      pending_owners.add(id(sub))
+  for installer in pending:
+    transformer = getattr(installer, "transformer", None)
+    if transformer is not None:
+      pending_owners.add(id(transformer))
+  for name, sub in module.named_modules():
+    label = name or "<root>"
+    if getattr(sub, "_cache_dit_v2_installed", False):
+      return f"cache v2 is installed at {label!r}"
     if getattr(sub, "_cache_dit_instrumentation", None) is not None:
       return f"cache v2 instrumentation is live at {label!r}"
-    if getattr(sub, "_cache_dit_cache_mode", None) == "v2":
+    if getattr(sub, "_cache_dit_cache_mode", None) == "v2" and id(sub) not in pending_owners:
       return f"cache v2 mode is installed at {label!r}"
   for name, sub in module.named_modules():
     label = name or "<root>"
-    if getattr(sub, "_cache_dit_cache_mode", None) == "v2":
-      continue
-    if (getattr(sub, "_is_cached", False)
-        or getattr(sub, "_cache_dit_cached_forward", None) is not None
+    if (getattr(sub, "_is_cached", False) and getattr(sub, "_cache_dit_cache_mode", None) != "v2"):
+      return f"cache v1 is live at {label!r}"
+    if (getattr(sub, "_cache_dit_cached_forward", None) is not None
         or getattr(sub, "_original_forward", None) is not None):
       return f"cache v1 is live at {label!r}"
   compiled_reason = _compiled_surface_reason(module)
@@ -298,6 +358,17 @@ def _live_calibration_surface_reason(module: nn.Module) -> str | None:
   return None
 
 
+def _live_calibration_surface_reason(module: nn.Module) -> str | None:
+  """Return the first surface live calibration can not suspend, pending cache v2 included.
+
+  Fused MLP passes keep this strict view: a pending cache v2 installer is not suspended for them.
+
+  :param module: Root module whose subtree is inspected.
+  :returns: A human readable reason, or None when fused calibration could proceed.
+  """
+  return _calibration_surface_reason(module, allow_pending_v2=False)
+
+
 def _hook_registry_forward_reason(module: nn.Module) -> str | None:
   for name, sub in module.named_modules():
     registry = sub.__dict__.get(HookRegistry._registry_attr)
@@ -308,14 +379,49 @@ def _hook_registry_forward_reason(module: nn.Module) -> str | None:
   return None
 
 
-def _preflight_live_calibration_surface(module: nn.Module, policy: str) -> None:
-  reason = _live_calibration_surface_reason(module)
+def assert_calibration_allowed(
+  module: nn.Module,
+  policy: str,
+  *,
+  allow_pending_v2: bool,
+) -> list[Any]:
+  """Reject unsupported surfaces and return every suspendable pending installer.
+
+  A pending cache v2 installer is the only cache surface live calibration can suspend: its forwards
+  skip lazy installation and pass accounting until the calibration callback returns. Installed
+  cache v2, cache v1, compiled wrappers and offload surfaces stay fail-closed, and the whole module
+  tree is inspected so one pending installer can not hide another transformer's state.
+
+  :param module: Root module whose subtree is inspected.
+  :param policy: Live calibration policy name used in the error message.
+  :param allow_pending_v2: Whether pending cache v2 installers may be suspended.
+  :returns: Pending cache v2 installers to suspend for the calibration callback.
+  :raises RuntimeError: When the module carries a surface live calibration can not suspend.
+  """
+  pending = collect_pending_v2_installers(module) if allow_pending_v2 else []
+  reason = _calibration_surface_reason(module, allow_pending_v2=allow_pending_v2)
   if reason is None:
-    return
+    return pending
   raise RuntimeError(
-    f"auto_precision policy={policy!r} live calibration cannot run while {reason}; PR-AP-1 does "
-    "not suspend cache, compile or offload wrappers. Use policy='fixed_role' or policy='replay', "
+    f"auto_precision policy={policy!r} live calibration cannot run while {reason}; only a pending "
+    "cache v2 installer is suspended during calibration, so installed cache v2, cache v1, "
+    "compiled and offloaded surfaces remain rejected. Use policy='fixed_role' or policy='replay', "
     "or quantize before enable_cache()/compile/offload (quantize before enable_cache).")
+
+
+def _preflight_live_calibration_surface(module: nn.Module,
+                                        policy: str,
+                                        *,
+                                        allow_pending_v2: bool = True) -> list[Any]:
+  """Preflight the live calibration surface and return the installers to suspend.
+
+  :param module: Root module whose subtree is inspected.
+  :param policy: Live calibration policy name used in the error message.
+  :param allow_pending_v2: Whether pending cache v2 installers may be suspended.
+  :returns: Pending cache v2 installers that must be suspended during calibration.
+  :raises RuntimeError: When the module carries a surface live calibration can not suspend.
+  """
+  return assert_calibration_allowed(module, policy, allow_pending_v2=allow_pending_v2)
 
 
 def _preflight_fused_surface(module: nn.Module, config: QuantizeConfig) -> None:
@@ -1174,9 +1280,17 @@ def _reject_legacy_shard_before_bf16(module: nn.Module, metas: dict[str, LayerMe
 
 
 def _s0_policy_surface(module: nn.Module, config: QuantizeConfig, auto: dict[str, Any], policy: str,
-                       ctx: DistributedContext) -> _TpSurface:
-  """Validate policy-level surfaces before any layer collection or module mutation."""
+                       ctx: DistributedContext) -> tuple[_TpSurface, list[Any]]:
+  """Validate policy-level surfaces before any layer collection or module mutation.
 
+  :param module: Root module being quantized.
+  :param config: Quantization configuration.
+  :param auto: Resolved auto precision config mapping.
+  :param policy: Resolved auto precision policy name.
+  :param ctx: Resolved distributed context.
+  :returns: The resolved TP surface and the pending cache v2 installers to suspend during S2.
+  """
+  pending_v2_installers: list[Any] = []
   if policy != "replay":
     if policy not in ("observer", "fixed_role", "gradient"):
       raise ValueError(f"Unsupported auto_precision policy {policy!r}.")
@@ -1186,12 +1300,12 @@ def _s0_policy_surface(module: nn.Module, config: QuantizeConfig, auto: dict[str
       _preflight_calibration_callback(auto["calibration_fn"], policy)
   _preflight_fused_surface(module, config)
   if policy in ("observer", "gradient"):
-    _preflight_live_calibration_surface(module, policy)
+    pending_v2_installers = _preflight_live_calibration_surface(module, policy)
   surface = _preflight_tp_surface(module, config, ctx)
   if policy == "gradient":
     raise NotImplementedError(
       "auto_precision policy='gradient' is reserved for AP-6 and is not implemented yet.")
-  return surface
+  return surface, pending_v2_installers
 
 
 def _s0_metadata(module: nn.Module, config: QuantizeConfig, auto: dict[str, Any], policy: str,
@@ -1584,12 +1698,20 @@ def _stage_low_pass(
 
 def _stage_calibrate(module: nn.Module, auto: dict[str, Any], policy: str,
                      observer: QuantizeObserver, step_stats: list[dict[str, dict[str, float]]],
-                     step_depth: Callable[[], int]) -> None:
-  """S2: symmetric user calibration and local sample checks."""
+                     step_depth: Callable[[], int], pending_v2_installers: list[Any]) -> None:
+  """S2: symmetric user calibration and local sample checks.
 
+  Every pending cache v2 installer is suspended for the callback only: its forwards skip lazy
+  installation and pass accounting, so calibration can measure the transformer without installing
+  dispatchers or committing cached steps. The AP-7 step-depth guard and observer attribution run
+  after the suspension exits.
+  """
   calibration_fn = auto.get("calibration_fn")
   calibration_plan = _preflight_calibration_callback(calibration_fn, policy)
-  _invoke_calibration_callback(calibration_fn, module, calibration_plan, policy=policy)
+  with contextlib.ExitStack() as suspend:
+    for installer in pending_v2_installers:
+      suspend.enter_context(installer.suspend_calibration())
+    _invoke_calibration_callback(calibration_fn, module, calibration_plan, policy=policy)
   if step_depth() != 0:
     raise RuntimeError(
       "auto_precision calibration ended with an unclosed root-forward step. A forward "
@@ -1805,9 +1927,10 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   transaction: AutoPrecisionTransaction | None = None
   observer: QuantizeObserver | None = None
   step_hooks: list[Any] = []
+  pending_v2_installers: list[Any] = []
   try:
-    surface = run_symmetric(ctx, "S0",
-                            lambda: _s0_policy_surface(module, config, auto, policy, ctx))
+    surface, pending_v2_installers = run_symmetric(
+      ctx, "S0", lambda: _s0_policy_surface(module, config, auto, policy, ctx))
     replay_plan = _replay_plan(module, config, ctx) if policy == "replay" else None
     state = run_symmetric(
       ctx, "S0", lambda: _s0_metadata(module, config, auto, policy, surface, replay_plan, ctx))
@@ -1834,8 +1957,8 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
           ctx, "S1", lambda: _stage_low_pass(module, config, policy, observer, supported_low,
                                              transaction, step_hooks))
         run_symmetric(
-          ctx, "S2",
-          lambda: _stage_calibrate(module, auto, policy, observer, step_stats, step_depth))
+          ctx, "S2", lambda: _stage_calibrate(module, auto, policy, observer, step_stats,
+                                              step_depth, pending_v2_installers))
       finally:
         for handle in step_hooks:
           handle.remove()
@@ -1882,7 +2005,9 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
 __all__ = [
   "RoleGroup",
   "aggregate_group_scores",
+  "assert_calibration_allowed",
   "build_role_groups",
+  "collect_pending_v2_installers",
   "fixed_role_key",
   "group_benefits",
   "group_scores",
