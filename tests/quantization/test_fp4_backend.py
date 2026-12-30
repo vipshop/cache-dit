@@ -2210,16 +2210,20 @@ def _ap2_observer_config(calibration_fn,
 def _ap2_fixed_config(*,
                       high: str = "float8_per_row",
                       budget: float = 0.5,
-                      fp4_fused_mlp: bool = False):
+                      fp4_fused_mlp: bool = False,
+                      budget_scope: str | None = None):
+  auto_precision = {
+    "high_quant_type": high,
+    "budget_ratio": budget,
+    "policy": "fixed_role",
+  }
+  if budget_scope is not None:
+    auto_precision["budget_scope"] = budget_scope
   return QuantizeConfig(backend="cache_dit",
                         quant_type="nvfp4",
                         regional_quantize=False,
                         fp4_fused_mlp=fp4_fused_mlp,
-                        auto_precision={
-                          "high_quant_type": high,
-                          "budget_ratio": budget,
-                          "policy": "fixed_role",
-                        })
+                        auto_precision=auto_precision)
 
 
 def _ap2_calibrate(module, inputs):
@@ -2790,6 +2794,9 @@ def test_auto_precision_non_bf16_recorded_unsupported(monkeypatch: pytest.Monkey
              for name in getattr(model, "_fp4_quantized_layers", ()))
   assert all("blocks.1.attn.to_out" not in name
              for name in getattr(model, "_fp8_quantized_layers", ()))
+  unsupported = model._auto_precision_result["unsupported_layers"]
+  assert any(item["name"] == "blocks.1.attn.to_out" and "bfloat16" in item["reason"]
+             for item in unsupported)
 
 
 def test_auto_precision_fixed_bf16_substring_collision_uses_exact_plan(
@@ -3095,6 +3102,9 @@ def test_auto_precision_result_reports_explicit_total_and_eligible_budget_fields
   assert (0 < fixed_result["selected_params"] <= fixed_result["budget_params"] <=
           fixed_result["eligible_params"] <= fixed_result["total_params"])
   assert fixed_result["budget_params"] == int(0.5 * fixed_result["eligible_params"])
+  assert fixed_result["allocator"] == "fixed_role"
+  assert fixed_result["aggregation"] == "none"
+  assert all(group["score"] is None for group in fixed_result["groups"])
   model, inputs = _ap2_model(seed=98)
   quantize(
     model,
@@ -3105,14 +3115,52 @@ def test_auto_precision_result_reports_explicit_total_and_eligible_budget_fields
   assert (0 < observer_result["selected_params"] <= observer_result["budget_params"] <=
           observer_result["eligible_params"] <= observer_result["total_params"])
   assert observer_result["budget_params"] == int(0.5 * observer_result["eligible_params"])
+  assert observer_result["allocator"] == "score"
+  assert observer_result["aggregation"] == "weighted"
+  assert any(group["observed"] for group in observer_result["groups"])
+  assert all(
+    group["selection_reason"] in {
+      "selected_within_budget", "unobserved_zero_score", "budget_exhausted",
+      "ineligible_high_precision"
+    } for group in observer_result["groups"])
   model, _inputs = _ap2_model(seed=100)
-  scoped = _ap2_fixed_config(budget=0.5)
-  scoped.auto_precision["budget_scope"] = "total"
+  scoped = _ap2_fixed_config(budget=0.5, budget_scope="total")
   quantize(model, scoped)
   scoped_result = model._auto_precision_result
   assert scoped_result["budget_scope"] == "total"
   assert scoped_result["budget_base"] == scoped_result["total_params"]
   assert scoped_result["budget_params"] == int(0.5 * scoped_result["total_params"])
+
+
+def test_auto_precision_budget_scope_changes_real_selection_when_high_is_ineligible(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  import dataclasses
+  from cache_dit.quantization import auto_precision
+
+  original_collect = auto_precision.collect_auto_meta
+
+  def collect_with_ineligible_early_block(module, config, low_type, high_type):
+    metas = original_collect(module, config, low_type, high_type)
+    for name, meta in metas.items():
+      if name.startswith("blocks.0."):
+        metas[name] = dataclasses.replace(meta, high_reason="forced high-precision rejection")
+    return metas
+
+  monkeypatch.setattr(auto_precision, "collect_auto_meta", collect_with_ineligible_early_block)
+  eligible_model, _ = _ap2_model(seed=102)
+  total_model, _ = _ap2_model(seed=102)
+  quantize(eligible_model, _ap2_fixed_config(budget=0.5, budget_scope="eligible"))
+  quantize(total_model, _ap2_fixed_config(budget=0.5, budget_scope="total"))
+  eligible = eligible_model._auto_precision_result
+  total = total_model._auto_precision_result
+  assert eligible["eligible_params"] < eligible["total_params"]
+  assert total["eligible_params"] < total["total_params"]
+  assert eligible["ineligible_groups"] and total["ineligible_groups"]
+  assert eligible["budget_params"] == int(0.5 * eligible["eligible_params"])
+  assert total["budget_params"] == int(0.5 * total["total_params"])
+  assert total["budget_params"] > eligible["budget_params"]
+  assert total["high_layers"] != eligible["high_layers"]
 
 
 @pytest.mark.parametrize("policy", ["fixed_role", "observer"])
@@ -3153,6 +3201,61 @@ def test_auto_precision_generated_plan_replays_through_main_entry(
   with torch.no_grad():
     actual = replay_model(inputs)
   assert torch.equal(actual, expected)
+
+
+def test_auto_precision_replay_rejects_foreign_model_before_snapshot(
+    tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+
+  model, _ = _ap2_model(seed=103)
+  quantize(model, _ap2_fixed_config())
+  path = tmp_path / "foreign.json"
+  dump_auto_precision_plan(path, model._auto_precision_plan)
+  foreign = nn.Module()
+  with pytest.raises(ValueError, match="was built for"):
+    quantize(
+      foreign,
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     regional_quantize=False,
+                     auto_precision={"plan_path": str(path)}))
+  assert not hasattr(foreign, "_auto_precision_plan")
+  assert not hasattr(foreign, "_is_quantized")
+
+
+def test_auto_precision_replay_failure_rolls_back_main_entry(
+    tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+  _ap2_install_cpu_native(monkeypatch)
+  from cache_dit.quantization import auto_precision_replay
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+
+  model, _ = _ap2_model(seed=104)
+  quantize(model, _ap2_fixed_config())
+  path = tmp_path / "rollback.json"
+  dump_auto_precision_plan(path, model._auto_precision_plan)
+  target, inputs = _ap2_model(seed=104)
+  snapshot = _ap2_capture(target)
+  with torch.no_grad():
+    expected = target(inputs).clone()
+  original_run_group = auto_precision_replay.run_group
+
+  def drop_one_low_layer(module, config, quant_type, names):
+    quantized, skipped = original_run_group(module, config, quant_type, names)
+    if quant_type == "nvfp4":
+      return quantized[:-1], skipped
+    return quantized, skipped
+
+  monkeypatch.setattr(auto_precision_replay, "run_group", drop_one_low_layer)
+  with pytest.raises(RuntimeError, match="mismatch"):
+    quantize(
+      target,
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     regional_quantize=False,
+                     auto_precision={"plan_path": str(path)}))
+  _ap2_assert_unchanged(target, snapshot, inputs, expected)
+  assert not hasattr(target, "_auto_precision_plan")
 
 
 def test_auto_precision_observer_bf16_substring_collision_uses_exact_plan(

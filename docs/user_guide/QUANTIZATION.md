@@ -690,7 +690,7 @@ config = QuantizeConfig(
   regional_quantize=False,
   auto_precision={
     "high_quant_type": "float8_per_row",  # or "bf16" to keep selected groups in BF16
-    "budget_ratio": 0.2,                  # fraction of quantizable parameters
+    "budget_ratio": 0.2,                  # fraction of the budget base (see budget_scope)
     "policy": "observer",                 # or "fixed_role"
     "calibration_fn": lambda module: run_calibration_forward(module),
   },
@@ -715,8 +715,15 @@ cache_dit.quantize(transformer, config)
   support `fixed_role` and `replay`; observer callbacks remain Python-only.
 - `budget_scope="eligible"` (the default) computes the budget from groups that can
   actually use the requested high precision. `budget_scope="total"` instead uses all
-  low-supported groups. Native TP budgets use the recorded full weight geometry, never
-  the local shard's element count.
+  low-supported groups. These bases are equal when every low-supported group also
+  supports the high type. Native TP budgets use the recorded full weight geometry,
+  never the local shard's element count.
+- Report fields distinguish the policies: `allocator="fixed_role"` means late-block
+  role ordering without scores, while `allocator="score"` uses observer scores.
+  `aggregation="weighted"` is the legacy `sqrt(sum(sse) / sum(sref))` aggregation;
+  fixed-role uses `aggregation="none"`. `distributed.world_size=1` describes the
+  current planning process, and `distributed.tp_mode` separately records native TP
+  wrappers without claiming distributed planning support.
 - Calibration signatures and unsupported runtime surfaces are checked before mutation.
   Low-precision conversion, calibration, high-precision conversion and fused passes are
   transactional: a failure restores the original module tree and quantization metadata.
@@ -727,11 +734,15 @@ cache_dit.quantize(transformer, config)
   patterns are retained. This also handles FLUX names such as `transformer_blocks...`
   and `single_transformer_blocks...` without cross-matching them.
 - Every successful run also stores a versioned exact plan on
-  `module._auto_precision_plan`, including model identity, candidate geometry/support
-  fingerprints and topology. Native component manifests retain this optional
-  `auto_precision` block at manifest version 1 and validate it against the actual layer
-  types during loading. Both the report and plan are cleared by
-  `remove_quantization_stats`.
+  `module._auto_precision_plan`, including model identity, per-layer geometry/support
+  metadata, TP mode/size, bias presence, topology and the NVFP4 packing recipe
+  (`fp4_kwargs.weight_scale_search`, default `rtn`). Replay requires the same recipe,
+  so `4o6` and `rtn` cannot be silently interchanged. Native component manifests retain
+  this optional `auto_precision` block at manifest version 1 and validate the recorded
+  layers against the float shell and actual native layer types without requiring the
+  original `filter_fn`. The block is provenance metadata: removing it does not change
+  the packed weights, but it also removes this plan-binding validation. Both the report
+  and plan are cleared by `remove_quantization_stats`.
 - Live observer calibration currently requires a single process without initialized
   distributed process groups. Single-process `fixed_role`/`replay` also accept supported
   native TP wrappers; legacy DTensor TP and distributed planning are not yet supported.
@@ -748,6 +759,10 @@ replay_config = QuantizeConfig(
 )
 cache_dit.quantize(transformer, replay_config)
 ```
+
+If the plan was generated with `fp4_kwargs={"weight_scale_search": "4o6"}`, pass the
+same `fp4_kwargs` to the replay config; a recipe mismatch is rejected before any
+transactional weight snapshot or module mutation.
 
 The equivalent CLI forms are:
 

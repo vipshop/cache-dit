@@ -626,7 +626,10 @@ def test_auto_precision_exact_plan_roundtrip(tmp_path, monkeypatch, high_type) -
     validate_auto_precision_plan(nn.Sequential(), config, loaded)
 
   changed = copy.deepcopy(loaded)
+  source_name = loaded["candidate_layers"][0]
   changed["candidate_layers"] = sorted(set(changed["candidate_layers"]) | {"new.layer"})
+  changed["layer_metadata"]["new.layer"] = copy.deepcopy(loaded["layer_metadata"][source_name])
+  changed["layer_metadata"]["new.layer"]["candidate_names"] = ["new.layer"]
   with pytest.raises(ValueError, match="candidate set changed"):
     validate_auto_precision_plan(model, config, changed)
 
@@ -714,6 +717,18 @@ def test_auto_precision_exact_plan_fail_closed(tmp_path, monkeypatch) -> None:
   changed["topology"]["world_size"] = True
   with pytest.raises(ValueError, match="world_size"):
     dump_auto_precision_plan(tmp_path / "bad-world.json", changed)
+  changed = copy.deepcopy(plan)
+  changed["report"] = []
+  with pytest.raises(ValueError, match="report must be a JSON object"):
+    dump_auto_precision_plan(tmp_path / "bad-report.json", changed)
+  changed = copy.deepcopy(plan)
+  changed["report"]["score"] = float("nan")
+  with pytest.raises(ValueError, match="JSON-safe"):
+    dump_auto_precision_plan(tmp_path / "bad-finite.json", changed)
+  changed = copy.deepcopy(plan)
+  changed["topology"]["extra"] = 1
+  with pytest.raises(ValueError, match="exactly world_size"):
+    dump_auto_precision_plan(tmp_path / "bad-topology.json", changed)
   with pytest.raises(ValueError, match="JSON object"):
     validate_auto_precision_plan(model, config, None)
   with pytest.raises(ValueError, match="JSON object"):
@@ -825,9 +840,13 @@ def test_auto_precision_replay_fp4_kwargs_requires_nvfp4(tmp_path, monkeypatch) 
   config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False)
   metas = collect_auto_meta(model, config, "float8_per_row", "bf16")
   for high_type in ("nvfp4", "bf16"):
-    plan = build_auto_precision_plan(model, metas, "float8_per_row",
-                                     {"transformer_blocks.0": high_type},
-                                     {"single_transformer_blocks.0": "float8_per_row"})
+    plan = build_auto_precision_plan(model,
+                                     metas,
+                                     "float8_per_row", {"transformer_blocks.0": high_type},
+                                     {"single_transformer_blocks.0": "float8_per_row"},
+                                     fp4_kwargs=({
+                                       "weight_scale_search": "4o6"
+                                     } if high_type == "nvfp4" else None))
     path = tmp_path / f"{high_type}.json"
     dump_auto_precision_plan(path, plan)
     replay_config = QuantizeConfig(backend="cache_dit",
@@ -841,6 +860,12 @@ def test_auto_precision_replay_fp4_kwargs_requires_nvfp4(tmp_path, monkeypatch) 
     else:
       with pytest.raises(ValueError, match="requires at least one NVFP4"):
         replay_auto_precision(model, replay_config)
+
+  rtn_plan = build_auto_precision_plan(model, metas, "float8_per_row",
+                                       {"transformer_blocks.0": "nvfp4"},
+                                       {"single_transformer_blocks.0": "float8_per_row"})
+  with pytest.raises(ValueError, match="FP4 recipe mismatch"):
+    validate_auto_precision_plan(model, replay_config, rtn_plan)
 
 
 def test_needs_unified_router_family_selection(monkeypatch: pytest.MonkeyPatch) -> None:

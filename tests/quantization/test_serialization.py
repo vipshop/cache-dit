@@ -1393,6 +1393,27 @@ def test_auto_precision_component_and_standalone_plan_roundtrip(work_dir: Path) 
     load_quantized_component(ToyTransformer().cuda(), component_dir)
 
 
+@requires_native_fp4
+def test_auto_precision_component_roundtrip_does_not_require_filter_fn(work_dir: Path) -> None:
+  torch.manual_seed(19)
+  config = _native_config("nvfp4",
+                          filter_fn=lambda _module, name: name == "proj_out",
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                          })
+  quantized = quantize(ToyTransformer().cuda(), config)
+  assert set(quantized._auto_precision_plan["candidate_layers"]) == {"proj_out"}
+  component_dir = work_dir / "auto_precision_filter_fn"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+  manifest = _read_json(manifest_path)
+  assert "filter_fn" not in manifest["quantize_config"]
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  assert restored._auto_precision_plan == quantized._auto_precision_plan
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+
 def test_component_serialization_helpers_are_exported() -> None:
   import cache_dit.quantization as quantization
 

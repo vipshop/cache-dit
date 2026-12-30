@@ -13,7 +13,11 @@ from typing import Any, Mapping
 import torch
 from torch import nn
 
+from .precision_plan import _global_weight_num_params
+from .precision_plan import _global_weight_shape
+from .precision_plan import _layer_shard_metadata
 from .precision_plan import collect_auto_meta
+from .precision_plan import layer_support_reason
 from .precision_plan import native_family
 
 AUTO_PRECISION_PLAN_FORMAT_VERSION = 1
@@ -26,6 +30,8 @@ _AUTO_PLAN_KEYS = {
   "low_layers",
   "candidate_layers",
   "supported_low_layers",
+  "layer_metadata",
+  "fp4_kwargs",
   "topology",
   "report",
 }
@@ -78,6 +84,72 @@ def _string_list(value: Any, label: str) -> list[str]:
   return list(value)
 
 
+def _metadata_payload(metas: Mapping[str, Any]) -> dict[str, Any]:
+  return {
+    name: {
+      "candidate_names": list(meta.candidate_names),
+      "num_params": int(meta.num_params),
+      "weight_shape": list(meta.weight_shape),
+      "low_reason": meta.low_reason,
+      "high_reason": meta.high_reason,
+      "shard_mode": meta.shard_mode,
+      "tp_size": int(meta.tp_size),
+      "has_bias": bool(meta.has_bias),
+    }
+    for name, meta in sorted(metas.items())
+  }
+
+
+def _validate_layer_metadata(value: Any, candidate_layers: list[str]) -> dict[str, Any]:
+  if not isinstance(value, Mapping) or set(value) != set(candidate_layers):
+    raise ValueError("layer_metadata must contain exactly the candidate_layers entries.")
+  required = {
+    "candidate_names", "num_params", "weight_shape", "low_reason", "high_reason", "shard_mode",
+    "tp_size", "has_bias"
+  }
+  result = {}
+  for name in candidate_layers:
+    entry = value[name]
+    if not isinstance(entry, Mapping) or set(entry) != required:
+      raise ValueError(f"layer_metadata[{name!r}] has an invalid schema.")
+    names = entry["candidate_names"]
+    if (not isinstance(names, list) or not names
+        or any(not isinstance(item, str) or not item for item in names)):
+      raise ValueError(f"layer_metadata[{name!r}].candidate_names must be non-empty strings.")
+    num_params = entry["num_params"]
+    if type(num_params) is not int or num_params < 0:
+      raise ValueError(f"layer_metadata[{name!r}].num_params must be a non-negative integer.")
+    shape = entry["weight_shape"]
+    if (not isinstance(shape, list) or len(shape) != 2
+        or any(type(dim) is not int or dim <= 0 for dim in shape)):
+      raise ValueError(f"layer_metadata[{name!r}].weight_shape must contain two positive integers.")
+    for key in ("low_reason", "high_reason", "shard_mode"):
+      if entry[key] is not None and not isinstance(entry[key], str):
+        raise ValueError(f"layer_metadata[{name!r}].{key} must be a string or null.")
+    if type(entry["tp_size"]) is not int or entry["tp_size"] <= 0:
+      raise ValueError(f"layer_metadata[{name!r}].tp_size must be positive.")
+    if type(entry["has_bias"]) is not bool:
+      raise ValueError(f"layer_metadata[{name!r}].has_bias must be a bool.")
+    result[name] = _json_clone(dict(entry), f"layer_metadata[{name!r}]")
+  return result
+
+
+def _validate_fp4_recipe(value: Any, quant_types: set[str]) -> dict[str, str]:
+  if value is None:
+    value = {}
+  if not isinstance(value, Mapping) or set(value) - {"weight_scale_search"}:
+    raise ValueError("fp4_kwargs only supports weight_scale_search.")
+  has_nvfp4 = any(native_family(quant_type) == "nvfp4" for quant_type in quant_types)
+  if not has_nvfp4:
+    if value:
+      raise ValueError("fp4_kwargs requires at least one NVFP4 layer in the exact plan.")
+    return {}
+  search = value.get("weight_scale_search", "rtn")
+  if not isinstance(search, str) or search.strip().lower() not in ("rtn", "4o6"):
+    raise ValueError("fp4_kwargs.weight_scale_search must be 'rtn' or '4o6'.")
+  return {"weight_scale_search": search.strip().lower()}
+
+
 def _candidate_fingerprint(model_class: str, metas: Mapping[str, Any],
                            topology: Mapping[str, Any]) -> str:
   payload = {
@@ -89,6 +161,9 @@ def _candidate_fingerprint(model_class: str, metas: Mapping[str, Any],
         "num_params": int(meta.num_params),
         "weight_shape": list(getattr(meta, "weight_shape", ())),
         "low_reason": meta.low_reason,
+        "shard_mode": meta.shard_mode,
+        "tp_size": int(meta.tp_size),
+        "has_bias": bool(meta.has_bias),
       }
       for name, meta in sorted(metas.items())
     },
@@ -142,20 +217,29 @@ def _validate_schema(plan: Any) -> dict[str, Any]:
   except ValueError as exc:
     raise ValueError("Auto-precision plan candidate_fingerprint must be hexadecimal.") from exc
   topology = plan.get("topology")
-  world_size = topology.get("world_size") if isinstance(topology, dict) else None
+  if not isinstance(topology, dict) or set(topology) != {"world_size"}:
+    raise ValueError("Auto-precision plan topology must contain exactly world_size.")
+  world_size = topology["world_size"]
   if type(world_size) is not int:
     raise ValueError("Auto-precision plan topology must contain integer world_size.")
   if world_size <= 0:
     raise ValueError("Auto-precision plan topology.world_size must be positive.")
   _json_clone(topology, "Auto-precision plan topology")
   if "report" in plan:
+    if not isinstance(plan["report"], Mapping):
+      raise ValueError("Auto-precision plan report must be a JSON object.")
     _json_clone(plan["report"], "Auto-precision plan report")
+  layer_metadata = _validate_layer_metadata(plan.get("layer_metadata"), candidate_layers)
+  quant_types = {low_type, *high_layers.values(), *low_layers.values()}
+  fp4_kwargs = _validate_fp4_recipe(plan.get("fp4_kwargs"), quant_types)
   return {
     **plan,
     "high_layers": high_layers,
     "low_layers": low_layers,
     "candidate_layers": candidate_layers,
     "supported_low_layers": supported_low_layers,
+    "layer_metadata": layer_metadata,
+    "fp4_kwargs": fp4_kwargs,
   }
 
 
@@ -165,6 +249,7 @@ def build_auto_precision_plan(module: nn.Module,
                               high_layers: Mapping[str, str],
                               low_layers: Mapping[str, str],
                               *,
+                              fp4_kwargs: Mapping[str, Any] | None = None,
                               topology: Mapping[str, Any] | None = None,
                               report: Mapping[str, Any] | None = None) -> dict[str, Any]:
   """Build a deterministic exact plan from collected layer metadata.
@@ -174,6 +259,7 @@ def build_auto_precision_plan(module: nn.Module,
   :param low_quant_type: Base low-precision type shared by all low entries.
   :param high_layers: Exact high-precision layer-to-type mapping, optionally BF16.
   :param low_layers: Exact low-precision layer-to-type mapping.
+  :param fp4_kwargs: NVFP4 packing recipe; an unset value means the default RTN recipe.
   :param topology: Distributed topology; defaults to the active process-group size.
   :param report: Optional JSON-safe allocation provenance.
   :returns: A schema-validated exact plan.
@@ -193,6 +279,8 @@ def build_auto_precision_plan(module: nn.Module,
     "low_layers": dict(low_layers),
     "candidate_layers": sorted(metas),
     "supported_low_layers": sorted(name for name, meta in metas.items() if meta.low_reason is None),
+    "layer_metadata": _metadata_payload(metas),
+    "fp4_kwargs": dict(fp4_kwargs or {}),
     "topology": resolved_topology,
     "report": _json_clone(dict(report or {}), "Auto-precision plan report"),
   }
@@ -208,19 +296,8 @@ def validate_auto_precision_plan_data(plan: Mapping[str, Any]) -> dict[str, Any]
   return _validate_schema(plan)
 
 
-def validate_auto_precision_plan(module: nn.Module,
-                                 config: Any,
-                                 plan: Mapping[str, Any],
-                                 *,
-                                 topology: Mapping[str, Any] | None = None) -> dict[str, Any]:
-  """Validate model identity, exact candidates and high-precision support for replay.
-
-  :param module: Pristine, unquantized root module targeted by the plan.
-  :param config: Replay quantization config with an empty substring precision plan.
-  :param plan: Exact plan to validate.
-  :param topology: Replay topology; defaults to the active process-group size.
-  :returns: The validated plan.
-  """
+def _validate_plan_binding(module: nn.Module, config: Any, plan: Mapping[str, Any],
+                           topology: Mapping[str, Any] | None) -> dict[str, Any]:
   if getattr(module, "_is_quantized", False):
     raise ValueError("Auto-precision replay requires a pristine, unquantized module.")
   if getattr(config, "precision_plan", None):
@@ -239,13 +316,36 @@ def validate_auto_precision_plan(module: nn.Module,
   if resolved["topology"] != resolved_topology:
     raise ValueError(f"Auto-precision plan topology {resolved['topology']} does not match replay "
                      f"topology {resolved_topology}.")
+  quant_types = {low_type, *resolved["high_layers"].values(), *resolved["low_layers"].values()}
+  recipe = _validate_fp4_recipe(config.get_fp4_kwargs(), quant_types)
+  if recipe != resolved["fp4_kwargs"]:
+    raise ValueError(f"Auto-precision FP4 recipe mismatch: plan={resolved['fp4_kwargs']}, "
+                     f"config={recipe}.")
+  return resolved
+
+
+def validate_auto_precision_plan(module: nn.Module,
+                                 config: Any,
+                                 plan: Mapping[str, Any],
+                                 *,
+                                 topology: Mapping[str, Any] | None = None) -> dict[str, Any]:
+  """Validate model identity, exact candidates and high-precision support for replay.
+
+  :param module: Pristine, unquantized root module targeted by the plan.
+  :param config: Replay quantization config with an empty substring precision plan.
+  :param plan: Exact plan to validate.
+  :param topology: Replay topology; defaults to the active process-group size.
+  :returns: The validated plan.
+  """
+  resolved = _validate_plan_binding(module, config, plan, topology)
+  low_type = config.quant_type
   metas = collect_auto_meta(module, config, low_type, "bf16")
   if resolved["candidate_layers"] != sorted(metas):
     raise ValueError("Auto-precision candidate set changed: missing or newly eligible layers.")
   supported_low = sorted(name for name, meta in metas.items() if meta.low_reason is None)
   if resolved["supported_low_layers"] != supported_low:
     raise ValueError("Auto-precision low-support set changed; replay is not exact.")
-  fingerprint = _candidate_fingerprint(model_class, metas, resolved_topology)
+  fingerprint = _candidate_fingerprint(_module_class_ref(module), metas, resolved["topology"])
   if resolved["model"]["candidate_fingerprint"] != fingerprint:
     raise ValueError("Auto-precision candidate fingerprint mismatch; layer geometry or support "
                      "metadata changed.")
@@ -258,6 +358,74 @@ def validate_auto_precision_plan(module: nn.Module,
         reason = high_metas[name].high_reason if name in high_metas else "layer is missing"
         raise ValueError(f"Auto-precision replay cannot restore {name!r} to {high_type!r}: "
                          f"{reason}.")
+  return resolved
+
+
+def validate_auto_precision_plan_snapshot(
+    module: nn.Module,
+    config: Any,
+    plan: Mapping[str, Any],
+    *,
+    topology: Mapping[str, Any] | None = None) -> dict[str, Any]:
+  """Validate recorded layer geometry without reconstructing transient selection callbacks.
+
+  Component checkpoints intentionally do not serialize ``filter_fn``. This validator binds every
+  recorded candidate to the current shell and checks high-precision support directly; the native
+  layer map is checked separately by the checkpoint loader.
+
+  :param module: Pristine float shell targeted by the checkpoint.
+  :param config: Restored quantization config without transient callbacks.
+  :param plan: Exact plan stored in the component manifest.
+  :param topology: Optional active process-group topology override.
+  :returns: The validated plan.
+  """
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  resolved = _validate_plan_binding(module, config, plan, topology)
+  for name, expected in resolved["layer_metadata"].items():
+    try:
+      target = module.get_submodule(name)
+    except AttributeError as exc:
+      raise ValueError(
+        f"Auto-precision checkpoint layer {name!r} is missing from the shell.") from exc
+    inner = target.linear if isinstance(target, TensorParallelLinear) else target
+    weight = getattr(inner, "weight", None)
+    dtype_reason = None
+    if weight is None or weight.dim() != 2:
+      dtype_reason = "weight is not 2D"
+    elif weight.dtype != torch.bfloat16:
+      dtype_reason = f"weight dtype {weight.dtype} != bfloat16"
+    low_reason = layer_support_reason(target, inner, resolved["low_quant_type"])
+    if low_reason is None:
+      low_reason = dtype_reason
+    shard_mode, tp_size, has_bias = _layer_shard_metadata(target, inner)
+    actual = {
+      "num_params": _global_weight_num_params(target, inner, name),
+      "weight_shape": list(_global_weight_shape(target, inner, name)),
+      "low_reason": low_reason,
+      "shard_mode": shard_mode,
+      "tp_size": tp_size,
+      "has_bias": has_bias,
+    }
+    expected_fields = {key: expected[key] for key in actual}
+    if actual != expected_fields:
+      raise ValueError(f"Auto-precision checkpoint layer {name!r} geometry/support changed: "
+                       f"expected {expected_fields}, got {actual}.")
+  for name, high_type in resolved["high_layers"].items():
+    if high_type == "bf16":
+      continue
+    target = module.get_submodule(name)
+    inner = target.linear if isinstance(target, TensorParallelLinear) else target
+    high_reason = layer_support_reason(target, inner, high_type)
+    weight = getattr(inner, "weight", None)
+    if high_reason is None:
+      if weight is None or weight.dim() != 2:
+        high_reason = "weight is not 2D"
+      elif weight.dtype != torch.bfloat16:
+        high_reason = f"weight dtype {weight.dtype} != bfloat16"
+    if high_reason is not None:
+      raise ValueError(f"Auto-precision checkpoint cannot restore {name!r} to {high_type!r}: "
+                       f"{high_reason}.")
   return resolved
 
 
@@ -327,4 +495,5 @@ __all__ = [
   "load_auto_precision_plan",
   "validate_auto_precision_plan",
   "validate_auto_precision_plan_data",
+  "validate_auto_precision_plan_snapshot",
 ]

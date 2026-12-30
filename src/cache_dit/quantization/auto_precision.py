@@ -593,7 +593,16 @@ def select_groups(groups: list[RoleGroup],
                   *,
                   eligible_groups: list[RoleGroup] | None = None,
                   budget_scope: str = "eligible") -> tuple[list[RoleGroup], int, int]:
-  """Greedy first-fit selection with independently explicit candidates and budget base."""
+  """Greedy first-fit selection with independently explicit candidates and budget base.
+
+  :param groups: All low-supported role groups; also the budget base for ``scope='total'``.
+  :param budget_ratio: Fraction of the selected budget base available for high precision.
+  :param score_by_group: Observer scores, or ``None`` for fixed-role selection.
+  :param policy: Allocation ordering policy.
+  :param eligible_groups: High-precision candidates; defaults to ``groups``.
+  :param budget_scope: ``eligible`` budgets from candidates, ``total`` from all groups.
+  :returns: ``(selected_groups, integer_budget_params, selected_params)``.
+  """
   if budget_scope not in ("eligible", "total"):
     raise ValueError(f"Unknown auto_precision budget_scope {budget_scope!r}.")
   candidates = groups if eligible_groups is None else eligible_groups
@@ -662,7 +671,7 @@ def _group_payload(groups: list[RoleGroup],
 
 def _attach_exact_plan(module: nn.Module, metas: dict[str, LayerMeta], low_type: str,
                        high_type: str, high_names: list[str], low_names: list[str],
-                       auto_result: dict[str, Any]) -> None:
+                       auto_result: dict[str, Any], *, fp4_kwargs: dict[str, Any]) -> None:
   high_layers = {name: high_type for name in sorted(high_names)}
   low_layers = {name: low_type for name in sorted(low_names)}
   auto_result["high_layers"] = high_layers
@@ -674,6 +683,7 @@ def _attach_exact_plan(module: nn.Module, metas: dict[str, LayerMeta], low_type:
                                                           low_type,
                                                           high_layers,
                                                           low_layers,
+                                                          fp4_kwargs=fp4_kwargs,
                                                           report=auto_result)
 
 
@@ -700,11 +710,11 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   policy = auto["policy"]
   replay_plan = None
   if policy == "replay":
-    from .auto_precision_plan import load_auto_precision_plan
+    from .auto_precision_replay import prepare_auto_precision_replay
 
-    replay_plan = load_auto_precision_plan(auto["plan_path"])
+    replay_plan = prepare_auto_precision_replay(module, config)
     _preflight_fused_surface(module, config)
-    _preflight_tp_support(module, policy=policy, config=config)
+    tp_mode = _preflight_tp_support(module, policy=policy, config=config)
     supported_low = list(replay_plan["supported_low_layers"])
   else:
     if policy not in ("observer", "fixed_role", "gradient"):
@@ -718,7 +728,7 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
     _preflight_fused_surface(module, config)
     if policy in ("observer", "gradient"):
       _preflight_live_calibration_surface(module, policy)
-    _preflight_tp_support(module, policy=policy, config=config)
+    tp_mode = _preflight_tp_support(module, policy=policy, config=config)
     if policy == "gradient":
       raise NotImplementedError(
         "auto_precision policy='gradient' is reserved for AP-6 and is not implemented yet.")
@@ -738,9 +748,9 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   observer: QuantizeObserver | None = None
   try:
     if replay_plan is not None:
-      from .auto_precision_replay import replay_auto_precision
+      from .auto_precision_replay import execute_auto_precision_plan
 
-      module = replay_auto_precision(module, config, plan=replay_plan)
+      module = execute_auto_precision_plan(module, config, replay_plan)
       transaction.commit()
       return module
     if policy == "fixed_role":
@@ -817,13 +827,14 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
           "reasons": reasons,
         } for name, reasons in sorted(ineligible_reasons.items())],
         "allocator":
-        "score",
+        "fixed_role",
         "aggregation":
         "none",
         "distributed": {
           "world_size": 1,
           "selection_rank": 0,
           "statistics": "local",
+          "tp_mode": tp_mode or "unsharded",
         },
         "groups":
         _group_payload(groups,
@@ -836,7 +847,14 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
         "(%.2f%% params); high=%s low=%s.", budget_ratio, len(selected), len(groups),
         100.0 * selected_params / max(total_params, 1), high_type, low_type)
       module = execute_groups(module, config, effective, groups_to_run, auto_result, strict=True)
-      _attach_exact_plan(module, metas, low_type, high_type, high_names, low_names, auto_result)
+      _attach_exact_plan(module,
+                         metas,
+                         low_type,
+                         high_type,
+                         high_names,
+                         low_names,
+                         auto_result,
+                         fp4_kwargs=config.get_fp4_kwargs())
       _validate_fixed_role_invariants(module, supported_low, high_names, high_type)
       transaction.commit()
       return module
@@ -977,6 +995,7 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
         "world_size": 1,
         "selection_rank": 0,
         "statistics": "local",
+        "tp_mode": tp_mode or "unsharded",
       },
       "groups":
       _group_payload(groups,
@@ -985,7 +1004,14 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
                      ineligible_reasons=ineligible_reasons,
                      observed_layers=set(stats)),
     }
-    _attach_exact_plan(module, metas, low_type, high_type, high_names, remaining_low, auto_result)
+    _attach_exact_plan(module,
+                       metas,
+                       low_type,
+                       high_type,
+                       high_names,
+                       remaining_low,
+                       auto_result,
+                       fp4_kwargs=config.get_fp4_kwargs())
     apply_fused_passes(module, config)
     logger.info(
       "[auto_precision] policy=observer budget=%.2f selected %d/%d groups "

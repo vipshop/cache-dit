@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from typing import Any, Mapping
 
@@ -10,6 +11,7 @@ from torch import nn
 
 from .auto_precision_plan import load_auto_precision_plan
 from .auto_precision_plan import validate_auto_precision_plan
+from .auto_precision_plan import validate_auto_precision_plan_data
 from .precision_plan import apply_fused_passes
 from .precision_plan import native_family
 from .precision_plan import run_group
@@ -43,6 +45,7 @@ def _validate_bf16_layers(module: nn.Module, names: list[str]) -> None:
 def execute_auto_precision_plan(module: nn.Module, config: Any, plan: Mapping[str,
                                                                               Any]) -> nn.Module:
   """Execute a previously validated exact plan and verify every resulting layer set."""
+  plan = validate_auto_precision_plan_data(plan)
   low_layers = dict(plan["low_layers"])
   high_layers = dict(plan["high_layers"])
   bf16_high = sorted(name for name, quant_type in high_layers.items() if quant_type == "bf16")
@@ -96,16 +99,16 @@ def execute_auto_precision_plan(module: nn.Module, config: Any, plan: Mapping[st
     "exclude_layers": list(config.exclude_layers or []),
   }
   module._auto_precision_result = auto_result
-  module._auto_precision_plan = dict(plan)
+  module._auto_precision_plan = copy.deepcopy(plan)
   apply_fused_passes(module, config)
   return module
 
 
-def replay_auto_precision(module: nn.Module,
-                          config: Any,
-                          *,
-                          plan: Mapping[str, Any] | None = None) -> nn.Module:
-  """Load, validate and execute the exact plan named by ``auto_precision.plan_path``."""
+def prepare_auto_precision_replay(module: nn.Module,
+                                  config: Any,
+                                  *,
+                                  plan: Mapping[str, Any] | None = None) -> dict[str, Any]:
+  """Validate a replay plan before any transactional weight snapshot is taken."""
   auto = config.get_auto_precision()
   if auto.get("policy") != "replay":
     raise ValueError("auto_precision replay execution requires policy='replay' and plan_path.")
@@ -116,8 +119,16 @@ def replay_auto_precision(module: nn.Module,
       native_family(qtype) == "nvfp4" for qtype in quant_types):
     raise ValueError("auto_precision fp4_kwargs requires at least one NVFP4 layer in the exact "
                      "replay plan.")
-  resolved = validate_auto_precision_plan(module, config, plan)
+  return validate_auto_precision_plan(module, config, plan)
+
+
+def replay_auto_precision(module: nn.Module,
+                          config: Any,
+                          *,
+                          plan: Mapping[str, Any] | None = None) -> nn.Module:
+  """Load, validate and execute the exact plan named by ``auto_precision.plan_path``."""
+  resolved = prepare_auto_precision_replay(module, config, plan=plan)
   return execute_auto_precision_plan(module, config, resolved)
 
 
-__all__ = ["execute_auto_precision_plan", "replay_auto_precision"]
+__all__ = ["execute_auto_precision_plan", "prepare_auto_precision_replay", "replay_auto_precision"]

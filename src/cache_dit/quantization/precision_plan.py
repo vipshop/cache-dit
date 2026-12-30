@@ -40,6 +40,9 @@ class LayerMeta:
   low_reason: str | None = None
   high_reason: str | None = None
   weight_shape: tuple[int, ...] = ()
+  shard_mode: str | None = None
+  tp_size: int = 1
+  has_bias: bool = False
 
 
 def native_family(quant_type: str) -> str | None:
@@ -174,17 +177,32 @@ def _global_weight_num_params(child: nn.Module, inner: nn.Module, full_name: str
   return int(weight.numel()) if weight is not None else 0
 
 
-def _global_weight_shape(child: nn.Module, inner: nn.Module) -> tuple[int, ...]:
+def _global_weight_shape(child: nn.Module,
+                         inner: nn.Module,
+                         full_name: str = "<unknown>") -> tuple[int, ...]:
   """Return global weight geometry using the same TP contract as the budget."""
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
 
   if isinstance(child, TensorParallelLinear):
     spec = child.shard_spec
-    if spec.full_in_features and spec.full_out_features:
-      return (int(spec.full_out_features), int(spec.full_in_features))
-    return ()
+    full_in = int(spec.full_in_features or 0)
+    full_out = int(spec.full_out_features or 0)
+    if full_in <= 0 or full_out <= 0:
+      raise ValueError(f"TP layer {full_name!r} has no valid full_in_features/full_out_features; "
+                       "cannot compute a global parameter budget.")
+    return (full_out, full_in)
   weight = getattr(inner, "weight", None)
   return tuple(weight.shape) if weight is not None else ()
+
+
+def _layer_shard_metadata(child: nn.Module, inner: nn.Module) -> tuple[str | None, int, bool]:
+  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+
+  has_bias = getattr(child, "bias", None) is not None or getattr(inner, "bias", None) is not None
+  if isinstance(child, TensorParallelLinear):
+    tp_size = int(getattr(child.runtime, "tp_size", 1) or 1)
+    return str(child.shard_spec.mode), tp_size, has_bias
+  return None, 1, has_bias
 
 
 def collect_explicit_meta(module: nn.Module, config: QuantizeConfig, groups: dict[str, list[str]],
@@ -271,14 +289,18 @@ def collect_auto_meta(module: nn.Module, config: QuantizeConfig, low_type: str,
       high_reason = layer_support_reason(child, inner, high_type)
       if high_reason is None:
         high_reason = dtype_reason
+    shard_mode, tp_size, has_bias = _layer_shard_metadata(child, inner)
     metas[full_name] = LayerMeta(full_name=full_name,
                                  candidate_names=tuple(candidate_names),
                                  num_params=num_params,
-                                 weight_shape=_global_weight_shape(child, inner),
+                                 weight_shape=_global_weight_shape(child, inner, full_name),
                                  leaf_name=leaf_name,
                                  parent_path=parent_path,
                                  low_reason=low_reason,
-                                 high_reason=high_reason)
+                                 high_reason=high_reason,
+                                 shard_mode=shard_mode,
+                                 tp_size=tp_size,
+                                 has_bias=has_bias)
   return metas
 
 

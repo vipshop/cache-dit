@@ -40,8 +40,10 @@ _TORCHAO_SERIALIZABLE_TYPES = frozenset({
 def _read_json(path: Path) -> dict[str, Any]:
   if not path.is_file():
     raise FileNotFoundError(f"Quantization manifest not found: {path}")
+  from .auto_precision_plan import _reject_duplicate_keys
+
   with path.open("r", encoding="utf-8") as file:
-    payload = json.load(file)
+    payload = json.load(file, object_pairs_hook=_reject_duplicate_keys)
   if not isinstance(payload, dict):
     raise ValueError(f"Quantization manifest at {path} must contain a JSON object.")
   return payload
@@ -578,10 +580,10 @@ def _load_native_component(
   snapshot = manifest["quantize_config"]
   auto_plan = None
   if "auto_precision" in manifest:
-    from .auto_precision_plan import validate_auto_precision_plan
+    from .auto_precision_plan import validate_auto_precision_plan_snapshot
 
-    auto_plan = validate_auto_precision_plan(module, _restore_config(snapshot),
-                                             manifest["auto_precision"])
+    auto_plan = validate_auto_precision_plan_snapshot(module, _restore_config(snapshot),
+                                                      manifest["auto_precision"])
     _validate_auto_precision_native_layers(manifest)
   tp_plan = manifest.get("tp_plan") if assign_local else None
   module = _replace_native_layers(module, layers, tp_plan=tp_plan, tp_rank=tp_rank)
