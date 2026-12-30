@@ -739,8 +739,9 @@ cache_dit.quantize(transformer, config)
   or `global_rank_order_fsum`, `reduction` is `none` or `rank_order_fsum`, `tp_mode` is
   `unsharded`, `native`, `legacy_dtensor` or `replicated`, `parallel_mode` is
   `unsharded`, `tp`, `context_parallel` or `tp_context_parallel`, and `cp_size` records
-  the context-parallel degree. Each group row also reports its `statistics` semantics and
-  `token_domain`.
+  the context-parallel degree. Each group row also reports its `statistics` semantics
+  (`additive`, `row_partial_heuristic`, `mixed_additive_row_partial` or `not_measured`)
+  and its `token_domain` (`token_disjoint`, `replicated` or `unprovable`).
 - Calibration signatures and unsupported runtime surfaces are checked before mutation.
   Low-precision conversion, calibration, high-precision conversion and fused passes are
   transactional: a failure restores the original module tree and quantization metadata.
@@ -761,9 +762,19 @@ cache_dit.quantize(transformer, config)
   the packed weights, but it also removes this plan-binding validation. Both the report
   and plan are cleared by `remove_quantization_stats`.
 - Distributed planning is symmetric across the resolved group and keeps every
-  single-process guarantee. Each stage validates locally, exchanges one status and turns
-  any failure into the same error on every rank, so a failing rank rolls all ranks back
-  and no rank commits while another rolls back. Rank 0 alone selects groups, builds the
+  single-process guarantee. Group resolution itself runs inside an `S0-bootstrap`
+  symmetric stage on the default world group, so a rank with a malformed
+  `runtime.tp_group` fails together with the others instead of raising before the
+  first collective; every initialized rank must call the planner (or `resolve_context`)
+  symmetrically. After the bootstrap each stage validates locally, exchanges one status
+  and turns any failure into the same error on every rank, so a failing rank rolls all
+  ranks back and no rank commits while another rolls back. Errors name both the
+  in-group rank and the global rank once they differ. The S0 fingerprint covers the
+  candidate metadata *and* every run-config field that changes planning or execution
+  (`quant_type`, high type, policy, budget, `budget_scope`, `score_aggregation`,
+  `allocator`, FP4 recipe, fused-MLP flags and `exclude_layers`), so ranks configured
+  differently fail symmetrically before any forward, and the accepted plan must still
+  match the local `quant_type`. Rank 0 alone selects groups, builds the
   exact plan and report, JSON-validates both and broadcasts them; the other ranks
   schema-validate the received plan and compare their locally recomputed candidate
   fingerprint. Replay reads the plan file on rank 0 only. An initialized world-size-1
@@ -783,13 +794,19 @@ cache_dit.quantize(transformer, config)
   shape and stride and restore the original layout, and the recorded `shard_mode`/`tp_size`
   metadata uses the native `colwise`/`rowwise`/`replicate` vocabulary. Row-wise and
   replicated legacy layers fail closed for the live observer (`row_shard_unmeasurable`,
-  `replicate_shard_unmeasurable`), and a plan whose quantized shard layer precedes a BF16
-  DTensor layer is rejected because legacy shards return plain local tensors. Only
-  candidate weights may stay sharded; other DTensor tensors are rejected.
-- Context parallelism keeps token-disjoint statistics additive. A `cp_output---*` hook on a
-  linear surface gathers outputs so every rank observes the same tokens; that surface fails
-  closed for the live observer while `fixed_role` and `replay` stay available, and a role
-  group may not mix token-disjoint and replicated-token measurements.
+  `replicate_shard_unmeasurable`). A legacy plan may not keep any layer in BF16: quantized
+  legacy DTensor shards return plain local tensors and a BF16 DTensor layer cannot consume
+  them through `F.linear`, so every `high_quant_type="bf16"` legacy run fails closed in S0
+  before any mutation or forward, whatever the layer order. All-low legacy plans and plans
+  whose high layers use a native FP8/NVFP4 type stay fully supported. Only candidate
+  weights may stay sharded; other DTensor tensors are rejected.
+- Context parallelism keeps token-disjoint statistics additive. Any `cp_output---*` hook in
+  the module tree decides per execution graph which layers see gathered tokens, so the
+  measured token domain is not statically provable: the report marks those groups
+  `token_domain="unprovable"` and the live observer fails closed, while `fixed_role` and
+  `replay` stay available. Without any gather hook a CP topology keeps
+  `token_domain="token_disjoint"`, and a gather hook without a recorded CP mesh never
+  fabricates a `cp_size` above one.
 
 Export the exact plan once, then replay it without calibration or substring routing:
 

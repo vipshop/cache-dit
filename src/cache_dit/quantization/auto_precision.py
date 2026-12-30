@@ -6,12 +6,14 @@ free late-block role ordering.
 """
 
 import dataclasses
+import hashlib
 import inspect
 import itertools
+import json
 import math
 import re
 import statistics
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -378,8 +380,17 @@ class _TpSurface:
   tp_mode: str
   native_wrappers: tuple[str, ...]
   cp_size: int
-  cp_gathered_surface: str | None
   cp_hook_owners: tuple[tuple[str, tuple[str, ...]], ...]
+
+
+def _cp_gather_description(surface: _TpSurface) -> str | None:
+  """Describe the first context-parallel output-gather hook, or ``None`` when there is none."""
+
+  if not surface.cp_hook_owners:
+    return None
+  label, hooks = surface.cp_hook_owners[0]
+  return (f"context-parallel output-gather hook {hooks[0]!r} is installed on "
+          f"{(label or '<root>')!r}")
 
 
 def _cp_output_hook_owners(module: nn.Module) -> list[tuple[str, nn.Module, tuple[str, ...]]]:
@@ -399,16 +410,14 @@ def _cp_output_hook_owners(module: nn.Module) -> list[tuple[str, nn.Module, tupl
   return owners
 
 
-def _is_linear_surface(sub: nn.Module) -> bool:
-  from ..distributed.tensor_parallel.layers import TensorParallelLinear
+def _cp_group_size(module: nn.Module) -> int:
+  """Return the context-parallel degree recorded on the module.
 
-  if isinstance(sub, (nn.Linear, TensorParallelLinear)):
-    return True
-  return isinstance(getattr(sub, "linear", None), nn.Linear)
+  Only a real CP mesh reports a degree above one. A ``cp_output---*`` hook without any recorded
+  mesh does not fabricate one: the degree stays ``1`` and the gather surface itself carries the
+  fail-closed information.
+  """
 
-
-def _cp_group_size(module: nn.Module, owners: list[tuple[str, nn.Module, tuple[str, ...]]],
-                   ctx: DistributedContext) -> int:
   for holder_attr, mesh_attrs in (("_parallelism_config", ("_flat_cp_mesh", )),
                                   ("_cp_config", ("_flattened_mesh", "_flat_cp_mesh"))):
     holder = getattr(module, holder_attr, None)
@@ -418,17 +427,16 @@ def _cp_group_size(module: nn.Module, owners: list[tuple[str, nn.Module, tuple[s
       size = getattr(getattr(holder, attr, None), "size", None)
       if callable(size):
         try:
-          return int(size())
+          degree = int(size())
         except (TypeError, ValueError):
           continue
-  if owners:
-    return max(ctx.world_size, 2)
+        if degree > 0:
+          return degree
   return 1
 
 
-def _preflight_tp_surface(module: nn.Module, config: QuantizeConfig | None,
-                          ctx: DistributedContext) -> _TpSurface:
-  """Reject unsupported TP layers and detect the CP gathered-output surface."""
+def _preflight_tp_surface(module: nn.Module, config: QuantizeConfig | None) -> _TpSurface:
+  """Reject unsupported TP layers and record the CP output-gather surface."""
 
   from ..distributed.tensor_parallel.layers import (
     ColumnParallelLinear,
@@ -466,40 +474,41 @@ def _preflight_tp_surface(module: nn.Module, config: QuantizeConfig | None,
         "auto_precision fused MLP passes are not supported with TensorParallelLinear layers; "
         "disable fp8_fused_mlp/fp4_fused_mlp.")
   owners = _cp_output_hook_owners(module)
-  gathered = None
-  for label, sub, hooks in owners:
-    if _is_linear_surface(sub):
-      gathered = (f"context-parallel output-gather hook {hooks[0]!r} is installed on linear "
-                  f"surface {(label or '<root>')!r}")
-      break
   return _TpSurface(tp_mode="native" if native_wrappers else "unsharded",
                     native_wrappers=tuple(native_wrappers),
-                    cp_size=_cp_group_size(module, owners, ctx),
-                    cp_gathered_surface=gathered,
+                    cp_size=_cp_group_size(module),
                     cp_hook_owners=tuple((label, hooks) for label, _sub, hooks in owners))
 
 
-def _token_domain(name: str, surface: _TpSurface) -> str:
-  """Classify one candidate's measured token domain for the current CP topology."""
+def _token_domain(surface: _TpSurface) -> str:
+  """Classify the measured token domain of every candidate in one module.
 
-  owners = [owner for owner, _hooks in surface.cp_hook_owners]
-  if any(owner == "" or name == owner or name.startswith(f"{owner}.") for owner in owners):
-    return "replicated"
-  if surface.cp_size > 1 or owners:
+  A ``cp_output---*`` gather hook moves measurements into an execution domain that cannot be
+  proven statically: the gather runs after its owner's forward, so which layers observe gathered
+  tokens depends on the execution graph. Such a surface is reported as ``unprovable`` and the
+  live observer fails closed for it. Without any gather hook, a context-parallel topology keeps
+  the local input/output pairing of token-disjoint inputs additive.
+  """
+
+  if surface.cp_hook_owners:
+    return "unprovable"
+  if surface.cp_size > 1:
     return "token_disjoint"
   return "replicated"
 
 
-def _measurement_semantics(name: str, meta: LayerMeta, surface: _TpSurface) -> str:
-  """Describe what summing this layer's raw statistics across ranks actually measures."""
+def _measurement_semantics(meta: LayerMeta) -> str:
+  """Describe what summing this layer's raw statistics across ranks actually measures.
 
-  if meta.shard_mode is None:
+  A single-rank shard layout, and any sharded layout that no rank splits, measures the full output
+  and stays additive.
+  """
+
+  if meta.shard_mode in (None, "colwise") or meta.tp_size <= 1:
     return "additive"
-  if name in surface.native_wrappers:
-    if meta.shard_mode == "rowwise":
-      return "row_partial_heuristic"
-    return "additive" if meta.shard_mode == "colwise" else "replicated"
-  return "additive" if meta.shard_mode == "colwise" else "row_partial_heuristic"
+  if meta.shard_mode == "replicate":
+    return "replicated"
+  return "row_partial_heuristic"
 
 
 def _validate_dtensor_candidates(module: nn.Module, metas: dict[str,
@@ -572,12 +581,13 @@ def _preflight_observer_surface(module: nn.Module, metas: dict[str, LayerMeta], 
 
   if policy != "observer":
     return
-  if surface.cp_gathered_surface is not None:
+  gather = _cp_gather_description(surface)
+  if gather is not None:
     raise NotImplementedError(
-      "auto_precision live observer cannot run while " + surface.cp_gathered_surface +
-      "; a context-parallel output gather makes every rank observe the same tokens while the "
-      "input stays local, breaking both shape pairing and additivity. Use policy='fixed_role' or "
-      "policy='replay'.")
+      "auto_precision live observer cannot run while " + gather +
+      "; a context-parallel output gather decides per execution graph which layers see gathered "
+      "tokens, so the measured token domain and the input/output pairing are not statically "
+      "provable. Use policy='fixed_role' or policy='replay'.")
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
 
   for name in sorted(metas):
@@ -1043,6 +1053,41 @@ def _payload_fingerprint(payload: dict[str, Any]) -> str:
   return payload["plan"]["model"]["candidate_fingerprint"]
 
 
+def _run_config_payload(config: QuantizeConfig, auto: dict[str, Any],
+                        policy: str) -> dict[str, Any]:
+  """Return every config field that changes plan generation or execution.
+
+  ``calibration_fn`` is a callable and ``plan_path`` is deliberately read on rank 0 only, so
+  neither can take part in a cross-rank comparison.
+  """
+
+  return {
+    "low_quant_type": config.quant_type,
+    "policy": policy,
+    "high_quant_type": auto.get("high_quant_type"),
+    "budget_ratio": auto.get("budget_ratio"),
+    "budget_scope": auto.get("budget_scope", "eligible"),
+    "score_aggregation": auto.get("score_aggregation", "weighted"),
+    "allocator": auto.get("allocator", "score"),
+    "fp4_kwargs": dict(sorted((config.get_fp4_kwargs() or {}).items())),
+    "fp8_fused_mlp": bool(getattr(config, "fp8_fused_mlp", False)),
+    "fp4_fused_mlp": bool(getattr(config, "fp4_fused_mlp", False)),
+    "exclude_layers": list(config.exclude_layers or ()),
+  }
+
+
+def _run_fingerprint(candidate: str, config: QuantizeConfig, auto: dict[str, Any],
+                     policy: str) -> str:
+  """Hash the candidate fingerprint together with the run config every rank must agree on."""
+
+  payload = {
+    "candidate_fingerprint": candidate,
+    "config": _run_config_payload(config, auto, policy),
+  }
+  encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+  return hashlib.sha256(encoded).hexdigest()
+
+
 def _split_by_family(layers: list[str], quant_type: str) -> tuple[list[str], list[str]]:
   if native_family(quant_type) == "fp8":
     return list(layers), []
@@ -1133,48 +1178,54 @@ def _validate_observer_step_attribution(
       "swallowed.")
 
 
-def _reject_legacy_shard_before_bf16(module: nn.Module, metas: dict[str, LayerMeta],
-                                     surface: _TpSurface, *, high_layers: dict[str, str],
-                                     low_layers: dict[str, str]) -> None:
-  """Reject legacy plans where a quantized shard layer precedes a BF16 DTensor layer.
-
-  Legacy DTensor shard layers return plain local tensors while a BF16 DTensor layer can only
-  consume DTensor activations through ``F.linear``. Scope option (A) therefore accepts only
-  all-low plans or plans whose quantized layers follow every BF16 DTensor layer in module
-  registration order.
-  """
+def _legacy_dtensor_candidates(module: nn.Module, metas: dict[str, LayerMeta],
+                               surface: _TpSurface) -> list[str]:
+  """Candidate layers whose weight keeps a legacy DTensor mesh layout."""
 
   from torch.distributed.tensor import DTensor
 
-  bf16_layers: list[str] = []
-  shard_layers: list[str] = []
-  for name, meta in metas.items():
+  names: list[str] = []
+  for name, meta in sorted(metas.items()):
     if name in surface.native_wrappers or meta.shard_mode is None:
       continue
     if not isinstance(getattr(module.get_submodule(name), "weight", None), DTensor):
       continue
-    if high_layers.get(name) == "bf16":
-      bf16_layers.append(name)
-    elif (name in high_layers or name in low_layers) and meta.tp_size > 1:
-      if meta.shard_mode in ("colwise", "rowwise"):
-        shard_layers.append(name)
-  if not bf16_layers or not shard_layers:
+    names.append(name)
+  return names
+
+
+def _reject_legacy_bf16_high(module: nn.Module,
+                             metas: dict[str, LayerMeta],
+                             surface: _TpSurface,
+                             *,
+                             high_type: str | None = None,
+                             high_layers: Mapping[str, str] | None = None) -> None:
+  """Fail closed for any legacy DTensor plan that keeps a layer in BF16.
+
+  A legacy quantized DTensor shard layer returns a plain local tensor, while a BF16 DTensor layer
+  can only consume DTensor activations through ``F.linear``. No layer order makes that executable:
+  the BF16 layer may be the very first layer that receives a plain input. Legacy acceptance is
+  therefore limited to all-low plans and to plans whose high layers use a native FP8/NVFP4 type.
+  """
+
+  legacy = _legacy_dtensor_candidates(module, metas, surface)
+  if not legacy:
     return
-  order = {name: index for index, (name, _sub) in enumerate(module.named_modules())}
-  shard_layers.sort(key=lambda item: order.get(item, 0))
-  bf16_layers.sort(key=lambda item: order.get(item, 0))
-  for shard in shard_layers:
-    for high in bf16_layers:
-      if order.get(shard, 0) < order.get(high, 0):
-        raise NotImplementedError(
-          f"auto_precision cannot quantize legacy DTensor shard layer {shard!r} before the BF16 "
-          f"DTensor layer {high!r}: quantized legacy shards return plain local tensors that a BF16 "
-          "DTensor layer cannot consume. Select an all-low plan or a plan whose quantized layers "
-          "follow the BF16 layers.")
+  if high_layers is not None:
+    bf16_layers = sorted(name for name, quant_type in high_layers.items() if quant_type == "bf16")
+  else:
+    bf16_layers = list(legacy) if high_type == "bf16" else []
+  if not bf16_layers:
+    return
+  raise NotImplementedError(
+    f"auto_precision cannot keep legacy DTensor layer(s) {bf16_layers[:4]} in BF16: quantized "
+    "legacy DTensor shards return plain local tensors and a BF16 DTensor layer cannot consume "
+    "them through F.linear. Use high_quant_type='float8_per_row'/'nvfp4', or an all-low plan "
+    "whose budget fits no high group.")
 
 
-def _s0_policy_surface(module: nn.Module, config: QuantizeConfig, auto: dict[str, Any], policy: str,
-                       ctx: DistributedContext) -> _TpSurface:
+def _s0_policy_surface(module: nn.Module, config: QuantizeConfig, auto: dict[str, Any],
+                       policy: str) -> _TpSurface:
   """Validate policy-level surfaces before any layer collection or module mutation."""
 
   if policy != "replay":
@@ -1187,7 +1238,7 @@ def _s0_policy_surface(module: nn.Module, config: QuantizeConfig, auto: dict[str
   _preflight_fused_surface(module, config)
   if policy in ("observer", "gradient"):
     _preflight_live_calibration_surface(module, policy)
-  surface = _preflight_tp_surface(module, config, ctx)
+  surface = _preflight_tp_surface(module, config)
   if policy == "gradient":
     raise NotImplementedError(
       "auto_precision policy='gradient' is reserved for AP-6 and is not implemented yet.")
@@ -1218,17 +1269,17 @@ def _s0_metadata(module: nn.Module, config: QuantizeConfig, auto: dict[str, Any]
   tp_mode = _validate_dtensor_candidates(module, metas, surface, policy=policy, ctx=ctx)
   _preflight_observer_surface(module, metas, surface, policy=policy)
   if replay_plan is not None:
-    _reject_legacy_shard_before_bf16(module,
-                                     metas,
-                                     surface,
-                                     high_layers=replay_plan["high_layers"],
-                                     low_layers=replay_plan["low_layers"])
+    _reject_legacy_bf16_high(module, metas, surface, high_layers=replay_plan["high_layers"])
+  else:
+    _reject_legacy_bf16_high(module, metas, surface, high_type=high_type)
+  fingerprint = candidate_fingerprint(module, metas)
   return {
     "metas": metas,
     "supported_low": supported_low,
     "high_type": high_type,
     "tp_mode": tp_mode,
-    "fingerprint": candidate_fingerprint(module, metas),
+    "fingerprint": fingerprint,
+    "run_fingerprint": _run_fingerprint(fingerprint, config, auto, policy),
   }
 
 
@@ -1270,22 +1321,17 @@ def _distributed_section(ctx: DistributedContext, surface: _TpSurface, tp_mode: 
 
 def _group_semantics(groups: list[RoleGroup], metas: dict[str, LayerMeta], surface: _TpSurface, *,
                      measure: bool) -> tuple[dict[str, str], dict[str, str]]:
-  """Report per-group statistics semantics and enforce token-domain homogeneity."""
+  """Report per-group statistics semantics and the module-wide measured token domain."""
 
+  domain = _token_domain(surface)
   statistics: dict[str, str] = {}
   token_domain: dict[str, str] = {}
   for group in groups:
-    domains = {_token_domain(name, surface) for name in group.layer_names}
-    if measure and len(domains) > 1:
-      raise NotImplementedError(
-        f"auto_precision cannot mix token-disjoint and replicated-token measurements inside role "
-        f"group {group.name!r}: token domains {sorted(domains)}. A context-parallel output gather "
-        "must not cover only part of a group.")
-    token_domain[group.name] = "mixed" if len(domains) > 1 else next(iter(domains))
+    token_domain[group.name] = domain
     if not measure:
       statistics[group.name] = "not_measured"
       continue
-    kinds = {_measurement_semantics(name, metas[name], surface) for name in group.layer_names}
+    kinds = {_measurement_semantics(metas[name]) for name in group.layer_names}
     if "replicated" in kinds:
       raise NotImplementedError(
         f"auto_precision cannot reduce replicated measurements of role group {group.name!r}; "
@@ -1620,7 +1666,7 @@ def _reduce_step_stats(
     return reduced, observed
   gather_fingerprint(ctx,
                      str(len(step_stats)),
-                     stage="S2",
+                     stage="S3",
                      label="calibration root-forward step count")
   reduced = []
   observed = set()
@@ -1632,14 +1678,14 @@ def _reduce_step_stats(
 
 
 def _accept_selection(module: nn.Module, payload: dict[str, Any], metas: dict[str, LayerMeta],
-                      surface: _TpSurface) -> None:
-  """Validate the received selection against legacy ordering and adopt plan plus report."""
+                      surface: _TpSurface, *, config: QuantizeConfig) -> None:
+  """Validate the received selection against the local config and legacy surfaces, then adopt."""
 
-  _reject_legacy_shard_before_bf16(module,
-                                   metas,
-                                   surface,
-                                   high_layers=payload["plan"]["high_layers"],
-                                   low_layers=payload["plan"]["low_layers"])
+  plan = payload["plan"]
+  if config.quant_type != plan["low_quant_type"]:
+    raise ValueError(f"auto_precision plan low type {plan['low_quant_type']!r} does not match the "
+                     f"locally configured base type {config.quant_type!r}.")
+  _reject_legacy_bf16_high(module, metas, surface, high_layers=plan["high_layers"])
   _adopt_payload(module, payload)
 
 
@@ -1806,8 +1852,7 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   observer: QuantizeObserver | None = None
   step_hooks: list[Any] = []
   try:
-    surface = run_symmetric(ctx, "S0",
-                            lambda: _s0_policy_surface(module, config, auto, policy, ctx))
+    surface = run_symmetric(ctx, "S0", lambda: _s0_policy_surface(module, config, auto, policy))
     replay_plan = _replay_plan(module, config, ctx) if policy == "replay" else None
     state = run_symmetric(
       ctx, "S0", lambda: _s0_metadata(module, config, auto, policy, surface, replay_plan, ctx))
@@ -1815,11 +1860,14 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
     supported_low: list[str] = state["supported_low"]
     tp_mode: str = state["tp_mode"]
     fingerprint = gather_fingerprint(ctx, state["fingerprint"])
+    gather_fingerprint(ctx,
+                       state["run_fingerprint"],
+                       label="candidate metadata and run-config fingerprint")
     transaction = run_symmetric(ctx, "S0", lambda: AutoPrecisionTransaction(module, supported_low))
     if replay_plan is not None:
       from .auto_precision_replay import execute_auto_precision_plan
 
-      module = run_symmetric(ctx, "S5",
+      module = run_symmetric(ctx, "S5-replay",
                              lambda: execute_auto_precision_plan(module, config, replay_plan))
       transaction.commit()
       return module
@@ -1849,7 +1897,8 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
     payload = _publish_plan(ctx, module, config, auto, policy, surface, tp_mode, metas,
                             supported_low, low_q, global_step_stats, observed_layers,
                             set(transaction.refs), fingerprint)
-    run_symmetric(ctx, "S3", lambda: _accept_selection(module, payload, metas, surface))
+    run_symmetric(ctx, "S3",
+                  lambda: _accept_selection(module, payload, metas, surface, config=config))
     high_names = sorted(payload["report"]["high_layers"])
     if policy == "observer":
       run_symmetric(ctx, "S4", lambda: _replace_with_bf16_shells(transaction, high_names))

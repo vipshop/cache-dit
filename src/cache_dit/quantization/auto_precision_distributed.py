@@ -5,7 +5,10 @@ local failure on one rank cannot leave the other ranks waiting inside a later co
 distributed gate is ``torch.distributed.is_available() and torch.distributed.is_initialized()``: an
 initialized world-size-1 group is valid and skips every collective.
 
-Callers stay responsible for invoking :func:`run_symmetric` on every rank of the selected group.
+Group resolution itself runs inside a symmetric bootstrap on the default world group
+(:func:`resolve_context`), so a rank with a malformed ``runtime.tp_group`` fails together with the
+other ranks instead of raising before the first collective. Callers stay responsible for invoking
+:func:`resolve_context` / :func:`run_symmetric` on every rank of the process group.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ class DistributedContext:
   :param world_size_all: Number of ranks in the default world group.
   :param backend: ``group`` backend name, or ``None`` when distributed is not initialized.
   :param native_tp: Whether ``group`` was resolved from native ``TensorParallelLinear`` wrappers.
+  :param global_rank: Rank inside the default world group, used to disambiguate errors.
   """
 
   initialized: bool
@@ -51,6 +55,7 @@ class DistributedContext:
   world_size_all: int
   backend: str | None
   native_tp: bool
+  global_rank: int
 
   @property
   def reduces(self) -> bool:
@@ -100,12 +105,66 @@ def _native_tp_group(module: Any) -> tuple[Any, tuple[str, ...]]:
   return next(iter(identities.values())), tuple(wrappers)
 
 
+def _world_context(world_members: tuple[int, ...]) -> DistributedContext:
+  """Return the default world group view used for the symmetric bootstrap."""
+
+  rank = int(dist.get_rank())
+  return DistributedContext(initialized=True,
+                            group=None,
+                            group_name="world",
+                            members=world_members,
+                            rank=rank,
+                            world_size=int(dist.get_world_size()),
+                            world_size_all=len(world_members),
+                            backend=str(dist.get_backend()),
+                            native_tp=False,
+                            global_rank=rank)
+
+
+def _local_group_resolution(module: Any) -> dict[str, Any]:
+  """Validate the local TP surface and describe the group to use without any collective."""
+
+  group, wrappers = _native_tp_group(module)
+  world_members = group_members(None)
+  if group is None:
+    return {
+      "group": None,
+      "group_name": "world",
+      "members": list(world_members),
+      "rank": int(dist.get_rank()),
+      "world_size": len(world_members),
+      "backend": str(dist.get_backend()),
+      "native_tp": False,
+    }
+  group_name, members = _group_identity(group)
+  outside = sorted(set(members) - set(world_members))
+  if outside:
+    raise ValueError(
+      f"native TP wrappers {list(wrappers)} reference process-group ranks {outside} that are not "
+      f"part of the default world group {list(world_members)}.")
+  return {
+    "group": group,
+    "group_name": group_name,
+    "members": list(members),
+    "rank": int(dist.get_rank(group)),
+    "world_size": int(dist.get_world_size(group)),
+    "backend": str(dist.get_backend(group)),
+    "native_tp": True,
+  }
+
+
 def resolve_context(module: Any) -> DistributedContext:
   """Resolve the collective group shared by every rank running ``module``.
 
+  Group resolution and validation run inside a symmetric bootstrap on the default world group, so
+  one rank with a malformed ``runtime.tp_group`` cannot raise locally while the others walk into a
+  collective that will never complete. Every rank that initialized the process group must call
+  this function (or :func:`run_auto_precision`) symmetrically. After the bootstrap every stage uses
+  the resolved group, which may be a native TP subgroup of the world group.
+
   :param module: Root module about to be planned or replayed.
   :returns: The resolved context; uninitialized distributed runs stay purely local.
-  :raises ValueError: When native TP wrappers reference different process groups.
+  :raises SymmetricStageError: When any rank cannot resolve its group.
   """
 
   if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
@@ -117,29 +176,22 @@ def resolve_context(module: Any) -> DistributedContext:
                               world_size=1,
                               world_size_all=1,
                               backend=None,
-                              native_tp=False)
-  world_members = group_members(None)
-  group, _wrappers = _native_tp_group(module)
-  if group is None:
-    return DistributedContext(initialized=True,
-                              group=None,
-                              group_name="world",
-                              members=world_members,
-                              rank=int(dist.get_rank()),
-                              world_size=int(dist.get_world_size()),
-                              world_size_all=len(world_members),
-                              backend=str(dist.get_backend()),
-                              native_tp=False)
-  group_name, members = _group_identity(group)
+                              native_tp=False,
+                              global_rank=0)
+  world = _world_context(group_members(None))
+  description = run_symmetric(world, "S0-bootstrap", lambda: _local_group_resolution(module))
+  if description["group"] is None:
+    return world
   return DistributedContext(initialized=True,
-                            group=group,
-                            group_name=group_name,
-                            members=members,
-                            rank=int(dist.get_rank(group)),
-                            world_size=int(dist.get_world_size(group)),
-                            world_size_all=len(world_members),
-                            backend=str(dist.get_backend(group)),
-                            native_tp=True)
+                            group=description["group"],
+                            group_name=description["group_name"],
+                            members=tuple(description["members"]),
+                            rank=int(description["rank"]),
+                            world_size=int(description["world_size"]),
+                            world_size_all=world.world_size_all,
+                            backend=description["backend"],
+                            native_tp=bool(description["native_tp"]),
+                            global_rank=world.global_rank)
 
 
 def _object_device(ctx: DistributedContext) -> torch.device | None:
@@ -156,7 +208,14 @@ def _stage_error(stage: str,
                  suffix: str = "") -> SymmetricStageError:
   parts = []
   for failure in failures:
-    prefix = f"rank {failure['rank']}: " if failure.get("rank") is not None else ""
+    rank = failure.get("rank")
+    global_rank = failure.get("global_rank")
+    if rank is None:
+      prefix = ""
+    elif global_rank is None or int(global_rank) == int(rank):
+      prefix = f"rank {rank}: "
+    else:
+      prefix = f"rank {rank} (global rank {global_rank}): "
     parts.append(f"{prefix}{failure['type']}: {failure['message']}")
   details = "; ".join(parts)
   return SymmetricStageError(f"auto_precision stage {stage} failed symmetrically "
@@ -189,11 +248,13 @@ def run_symmetric(ctx: DistributedContext, stage: str, fn: Callable[[], Any]) ->
   if local_error is not None:
     status = {
       "rank": ctx.rank,
+      "global_rank": ctx.global_rank,
       "stage": stage,
       "type": type(local_error).__name__,
       "message": str(local_error),
     }
-    logger.error("[auto_precision] stage %s failed on rank %d: %s: %s", stage, ctx.rank,
+    logger.error("[auto_precision] stage %s failed on rank %d (global rank %d): %s: %s", stage,
+                 ctx.rank, ctx.global_rank,
                  type(local_error).__name__, local_error)
   statuses: list[Any] = [None] * ctx.world_size
   dist.all_gather_object(statuses, status, group=ctx.group)
@@ -203,7 +264,8 @@ def run_symmetric(ctx: DistributedContext, stage: str, fn: Callable[[], Any]) ->
     if local_error is not None:
       raise error from local_error
     raise error
-  logger.info("[auto_precision] stage %s ok on rank %d", stage, ctx.rank)
+  logger.info("[auto_precision] stage %s ok on rank %d (global rank %d)", stage, ctx.rank,
+              ctx.global_rank)
   return result
 
 

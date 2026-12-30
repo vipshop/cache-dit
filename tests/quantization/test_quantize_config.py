@@ -573,7 +573,7 @@ def test_auto_precision_native_tp_budget_uses_global_weight(monkeypatch) -> None
   assert metas["proj"].weight_shape == (12, 8)
 
   wrapper.shard_spec = LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=0)
-  with pytest.raises(ValueError, match="global parameter budget"):
+  with pytest.raises(ValueError, match="declares full_in_features=8 and full_out_features=0"):
     collect_auto_meta(model, config, "nvfp4", "float8_per_row")
 
 

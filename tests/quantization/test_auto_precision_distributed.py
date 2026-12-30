@@ -43,8 +43,8 @@ def _torchrun_path() -> str:
   return str(candidate)
 
 
-def _run_case(tmp_path: Path, case: str, *, timeout: int = 900) -> dict[int, dict]:
-  """Launch one two-rank Gloo worker case and return its per-rank JSON results."""
+def _run_case(tmp_path: Path, case: str, *, timeout: int = 900, nproc: int = 2) -> dict[int, dict]:
+  """Launch one Gloo worker case and return its per-rank JSON results."""
 
   torchrun = _torchrun_path()
   out_dir = tmp_path / case
@@ -60,7 +60,7 @@ def _run_case(tmp_path: Path, case: str, *, timeout: int = 900) -> dict[int, dic
       [
         torchrun,
         "--standalone",
-        "--nproc_per_node=2",
+        f"--nproc_per_node={int(nproc)}",
         str(Path(__file__).resolve()),
         "--case",
         case,
@@ -75,22 +75,31 @@ def _run_case(tmp_path: Path, case: str, *, timeout: int = 900) -> dict[int, dic
     )
   output = log_path.read_text(encoding="utf-8")
   results: dict[int, dict] = {}
-  for rank in range(2):
+  for rank in range(int(nproc)):
     rank_path = out_dir / f"rank{rank}.json"
     if rank_path.exists():
       results[rank] = json.loads(rank_path.read_text(encoding="utf-8"))
   assert completed.returncode == 0, f"case {case} failed:\n{output[-12000:]}"
-  assert set(results) == {0, 1}, f"case {case} did not report both ranks:\n{output[-6000:]}"
+  assert set(results) == set(range(
+    int(nproc))), (f"case {case} did not report every rank:\n{output[-6000:]}")
   return results
 
 
 class _GlooGroup:
   """Initialize Gloo for one worker case and always destroy the process group."""
 
+  def __init__(self, *, timeout: float | None = None) -> None:
+    self.timeout = timeout
+
   def __enter__(self) -> "_GlooGroup":
+    import datetime
+
     import torch.distributed as dist
 
-    dist.init_process_group("gloo")
+    kwargs = {}
+    if self.timeout is not None:
+      kwargs["timeout"] = datetime.timedelta(seconds=float(self.timeout))
+    dist.init_process_group("gloo", **kwargs)
     self.dist = dist
     self.rank = int(dist.get_rank())
     self.world_size = int(dist.get_world_size())
@@ -245,6 +254,12 @@ def _install_legacy_dtensor_native(*, scale_for=None) -> dict[str, int]:
   return calls
 
 
+def _quantized_tags(model: nn.Module, names: list[str]) -> dict[str, str]:
+  """Return the quantization tag of every named layer produced by the CPU stand-ins."""
+
+  return {name: str(getattr(model.get_submodule(name), "tag", "unknown")) for name in names}
+
+
 def _model_state(model: nn.Module) -> dict:
   """Capture the observable state used to prove rollback restored the module."""
 
@@ -332,13 +347,6 @@ def _observer_config(calibration_fn,
 
 def _plan_bytes(plan: dict) -> str:
   return json.dumps(plan, sort_keys=True, separators=(",", ":"))
-
-
-def _score_oracle(eta0: float, eta1: float, *, rank1_scale: float) -> float:
-  """Expected global score when rank 1 sees ``rank1_scale`` times rank 0's tokens."""
-
-  numerator = eta0 ** 2 + (rank1_scale ** 2) * eta1 ** 2
-  return math.sqrt(numerator / (1.0 + rank1_scale ** 2))
 
 
 def _module_calibrator(inputs: torch.Tensor):
@@ -578,6 +586,43 @@ def _worker_stage_failures(rank: int, out_dir: Path) -> dict:
     assert summary["forward_calls"] == 0
     assert _model_state(left) == before_left
     summary["fingerprint_error"] = {"type": type(failure).__name__, "message": message}
+
+    # (d) rank-1 config divergence: a different low quant type must fail at S0, before any forward.
+    diverged = _oracle_model()
+    if rank == 1:
+      diverged_config = _observer_config(_calibrate, low="float8_per_row", high="float8_per_block")
+    else:
+      diverged_config = _observer_config(_calibrate)
+    before_diverged = _model_state(diverged)
+    summary["forward_calls"] = 0
+    failure = None
+    try:
+      quantize(diverged, diverged_config)
+    except BaseException as exc:
+      failure = exc
+    assert isinstance(failure, RuntimeError), failure
+    message = str(failure)
+    assert "fingerprint" in message, message
+    assert summary["forward_calls"] == 0
+    assert _model_state(diverged) == before_diverged
+    summary["quant_type_error"] = {"type": type(failure).__name__, "message": message}
+
+    # (e) rank-1 budget divergence: identical candidate metadata, different run config only.
+    budget_model = _oracle_model()
+    budget_config = _observer_config(_calibrate, budget=0.4 if rank == 0 else 0.6)
+    before_budget = _model_state(budget_model)
+    summary["forward_calls"] = 0
+    failure = None
+    try:
+      quantize(budget_model, budget_config)
+    except BaseException as exc:
+      failure = exc
+    assert isinstance(failure, RuntimeError), failure
+    message = str(failure)
+    assert "run-config fingerprint" in message, message
+    assert summary["forward_calls"] == 0
+    assert _model_state(budget_model) == before_budget
+    summary["budget_error"] = {"type": type(failure).__name__, "message": message}
 
   # (c) rank-1-only S5 failure rolls both sides back.
   calls = _install_cpu_native()
@@ -1037,6 +1082,23 @@ class _LegacyRowModel(nn.Module):
     return self.down(hidden)
 
 
+class _LegacyReplicateModel(nn.Module):
+  """Legacy DTensor model whose single candidate is a replicated weight."""
+
+  def __init__(self, mesh, weights: dict[str, torch.Tensor]) -> None:
+    from torch.distributed.tensor import Replicate, distribute_tensor
+
+    super().__init__()
+    self.rep = nn.Linear(weights["out"].shape[1],
+                         weights["out"].shape[0],
+                         bias=False,
+                         dtype=torch.bfloat16)
+    self.rep.weight = nn.Parameter(distribute_tensor(weights["out"], mesh, [Replicate()]))
+
+  def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    return self.rep(hidden)
+
+
 def _legacy_weights(seed: int = 4046) -> dict[str, torch.Tensor]:
   torch.manual_seed(seed)
   return {
@@ -1114,6 +1176,8 @@ def _worker_legacy_dtensor(rank: int, out_dir: Path) -> dict:
     with torch.no_grad():
       output = model(torch.randn(3, 8, dtype=torch.bfloat16))
     assert torch.isfinite(output).all()
+    result["fixed_tags"] = _quantized_tags(model, names)
+    assert set(result["fixed_tags"].values()) == {"fp4", "fp8"}, result["fixed_tags"]
     result["fixed_plan_bytes"] = _plan_bytes(plan)
     result["fixed_layout_before"] = before_layout
     result["fixed_modules"] = {name: type(model.get_submodule(name)).__name__ for name in names}
@@ -1130,6 +1194,16 @@ def _worker_legacy_dtensor(rank: int, out_dir: Path) -> dict:
     assert {row["token_domain"] for row in observer_report["groups"]} == {"replicated"}
     for name in names:
       assert isinstance(observer_model.get_submodule(name), _FakeShardLinear)
+    observer_out = torch.randn(3,
+                               8,
+                               dtype=torch.bfloat16,
+                               generator=torch.Generator().manual_seed(72))
+    with torch.no_grad():
+      output = observer_model(observer_out.contiguous())
+    assert torch.isfinite(output).all()
+    result["observer_tags"] = _quantized_tags(observer_model, names)
+    assert set(result["observer_tags"].values()) == {"fp4", "fp8"}, result["observer_tags"]
+    result["observer_forward_finite"] = True
     result["observer_plan_bytes"] = _plan_bytes(observer_plan)
     result["observer_scores"] = {row["name"]: row["score"] for row in observer_report["groups"]}
 
@@ -1150,6 +1224,9 @@ def _worker_legacy_dtensor(rank: int, out_dir: Path) -> dict:
     quantize(replay_model, replay_config)
     assert replay_model._auto_precision_result["policy"] == "replay"
     assert replay_model._auto_precision_plan == plan
+    with torch.no_grad():
+      replay_out = replay_model(torch.randn(3, 8, dtype=torch.bfloat16))
+    assert torch.isfinite(replay_out).all()
     result["replay_plan_bytes"] = _plan_bytes(replay_model._auto_precision_plan)
 
     rollback_model = _LegacyModel(mesh, weights).to(torch.bfloat16).eval()
@@ -1190,29 +1267,122 @@ def _worker_legacy_dtensor(rank: int, out_dir: Path) -> dict:
     assert _dtensor_layout_snapshot(row_model, ["down"]) == before_row
     result["row_observer_error"] = str(failure)
 
-    mixed_model = _LegacyModel(mesh, weights).to(torch.bfloat16).eval()
+    legit = json.loads(json.dumps(plan))
+    legit["low_layers"].pop("qkv.to_q")
+    legit["high_layers"]["qkv.to_q"] = "bf16"
+    legit_path = out_dir / "legacy_bf16_plan.json"
+    if rank == 0:
+      legit_path.write_text(json.dumps(legit, sort_keys=True), encoding="utf-8")
+    dist.barrier()
+    bf16_replay = _LegacyModel(mesh, weights).to(torch.bfloat16).eval()
+    before_replay = _model_state(bf16_replay)
     _install_legacy_dtensor_native()
     failure = None
     try:
-      quantize(mixed_model, _fixed_config(high="bf16", budget=0.5))
+      quantize(
+        bf16_replay,
+        QuantizeConfig(backend="cache_dit",
+                       quant_type="nvfp4",
+                       regional_quantize=False,
+                       auto_precision={
+                         "policy": "replay",
+                         "plan_path": str(legit_path),
+                       }))
     except BaseException as exc:
       failure = exc
     assert isinstance(failure, RuntimeError), failure
-    assert "BF16 DTensor layer" in str(failure), str(failure)
-    result["legacy_order_error"] = str(failure)
+    assert "BF16" in str(failure), str(failure)
+    assert _model_state(bf16_replay) == before_replay
+    assert _dtensor_layout_snapshot(bf16_replay, names) == before_layout
+    result["bf16_replay_error"] = str(failure)
 
-    allowed = _LegacyModel(mesh, weights).to(torch.bfloat16).eval()
+    # A legacy BF16 high layer is never executable, whatever the layer order: fail closed before
+    # any mutation and before any calibration forward.
+    fixed_bf16 = _LegacyModel(mesh, weights).to(torch.bfloat16).eval()
+    before_fixed = _model_state(fixed_bf16)
     _install_legacy_dtensor_native()
-    quantize(allowed, _fixed_config(high="bf16", budget=0.7))
-    allowed_plan = allowed._auto_precision_plan
-    assert allowed_plan["high_layers"], allowed_plan["high_layers"]
-    assert set(allowed_plan["high_layers"].values()) == {"bf16"}
-    for name in allowed_plan["high_layers"]:
-      layer = allowed.get_submodule(name)
-      assert type(layer) is nn.Linear
-      assert layer.weight.dtype == torch.bfloat16
-      assert layer.weight.shape == (8, 8)
-    result["allowed_bf16_plan"] = allowed_plan["high_layers"]
+    failure = None
+    try:
+      quantize(fixed_bf16, _fixed_config(high="bf16", budget=0.5))
+    except BaseException as exc:
+      failure = exc
+    assert isinstance(failure, RuntimeError), failure
+    assert "BF16" in str(failure), str(failure)
+    assert "stage S0" in str(failure), str(failure)
+    assert _model_state(fixed_bf16) == before_fixed
+    assert _dtensor_layout_snapshot(fixed_bf16, names) == before_layout
+    result["bf16_fixed_error"] = str(failure)
+
+    observer_bf16 = _LegacyModel(mesh, weights).to(torch.bfloat16).eval()
+    before_observe = _model_state(observer_bf16)
+    forward_calls = {"n": 0}
+
+    def _counting_calibrate(module):
+      forward_calls["n"] += 1
+      with torch.no_grad():
+        module(observer_inputs)
+
+    _install_legacy_dtensor_native()
+    failure = None
+    try:
+      quantize(observer_bf16, _observer_config(_counting_calibrate, high="bf16", budget=0.5))
+    except BaseException as exc:
+      failure = exc
+    assert isinstance(failure, RuntimeError), failure
+    assert "BF16" in str(failure), str(failure)
+    assert "stage S0" in str(failure), str(failure)
+    assert forward_calls["n"] == 0, forward_calls
+    assert _model_state(observer_bf16) == before_observe
+    result["bf16_observer_error"] = str(failure)
+
+    # All-low legacy plans stay supported and must execute a real finite forward.
+    all_low = _LegacyModel(mesh, weights).to(torch.bfloat16).eval()
+    _install_legacy_dtensor_native()
+    quantize(all_low, _fixed_config(high="float8_per_row", budget=0.2))
+    all_low_plan = all_low._auto_precision_plan
+    assert all_low_plan["high_layers"] == {}, all_low_plan["high_layers"]
+    assert sorted(all_low_plan["low_layers"]) == sorted(names)
+    with torch.no_grad():
+      all_low_out = all_low(torch.randn(3, 8, dtype=torch.bfloat16))
+    assert torch.isfinite(all_low_out).all()
+    result["all_low_tags"] = _quantized_tags(all_low, names)
+    assert set(result["all_low_tags"].values()) == {"fp4"}, result["all_low_tags"]
+    result["all_low_plan_bytes"] = _plan_bytes(all_low_plan)
+
+    all_low_observer = _LegacyModel(mesh, weights).to(torch.bfloat16).eval()
+    _install_legacy_dtensor_native()
+    quantize(all_low_observer, _observer_config(_module_calibrator(observer_inputs), budget=0.2))
+    all_low_observer_plan = all_low_observer._auto_precision_plan
+    assert all_low_observer_plan["high_layers"] == {}
+    with torch.no_grad():
+      all_low_observer_out = all_low_observer(observer_inputs)
+    assert torch.isfinite(all_low_observer_out).all()
+    result["all_low_observer_plan_bytes"] = _plan_bytes(all_low_observer_plan)
+
+    replicate_model = _LegacyReplicateModel(mesh, weights).to(torch.bfloat16).eval()
+    replicate_before = _dtensor_layout_snapshot(replicate_model, ["rep"])
+    _install_legacy_dtensor_native()
+    failure = None
+    try:
+      quantize(replicate_model, _observer_config(lambda module: None, budget=0.5))
+    except BaseException as exc:
+      failure = exc
+    assert isinstance(failure, RuntimeError), failure
+    assert "replicate_shard_unmeasurable" in str(failure), str(failure)
+    assert _dtensor_layout_snapshot(replicate_model, ["rep"]) == replicate_before
+    result["replicate_observer_error"] = str(failure)
+
+    replicate_bf16 = _LegacyReplicateModel(mesh, weights).to(torch.bfloat16).eval()
+    _install_legacy_dtensor_native()
+    failure = None
+    try:
+      quantize(replicate_bf16, _fixed_config(high="bf16", budget=1.0))
+    except BaseException as exc:
+      failure = exc
+    assert isinstance(failure, RuntimeError), failure
+    assert "BF16" in str(failure), str(failure)
+    assert _dtensor_layout_snapshot(replicate_bf16, ["rep"]) == replicate_before
+    result["replicate_bf16_error"] = str(failure)
   return result
 
 
@@ -1307,8 +1477,9 @@ def _worker_context_parallel(rank: int, out_dir: Path) -> dict:
     except BaseException as exc:
       failure = exc
     assert isinstance(failure, RuntimeError), failure
-    assert "token-disjoint and replicated-token" in str(failure), str(failure)
-    result["mixed_token_domain_error"] = str(failure)
+    assert "output-gather hook" in str(failure), str(failure)
+    assert "ff.net.0" in str(failure), str(failure)
+    result["non_linear_gather_error"] = str(failure)
 
     gathered = _oracle_model(seed=5150)
     _mark_context_parallel(gathered, mesh)
@@ -1332,6 +1503,16 @@ def _worker_context_parallel(rank: int, out_dir: Path) -> dict:
     quantize(fixed, _fixed_config(high="float8_per_row", budget=0.4))
     assert fixed._auto_precision_result["policy"] == "fixed_role"
     result["fixed_with_gather"] = sorted(fixed._auto_precision_plan["high_layers"])
+
+    # A gather hook without any recorded CP mesh must not fabricate a CP degree.
+    no_mesh = _oracle_model(seed=5150)
+    HookRegistry.check_if_exists_or_initialize(no_mesh.mix.to_b).register_hook(
+      ModelHook(), "cp_output---mix.to_b")
+    _install_cpu_native()
+    quantize(no_mesh, _fixed_config(high="float8_per_row", budget=0.4))
+    result["no_mesh_cp_size"] = no_mesh._auto_precision_result["distributed"]["cp_size"]
+    assert result["no_mesh_cp_size"] == 1
+    assert no_mesh._auto_precision_result["distributed"]["parallel_mode"] == "unsharded"
   return result
 
 
@@ -1394,6 +1575,104 @@ def _worker_save_load_replay(rank: int, out_dir: Path) -> dict:
   return result
 
 
+def _worker_two_tp_subgroups(rank: int, out_dir: Path) -> dict:
+  """World of four ranks with two independent TP2 subgroups: source, sizes and rank wording."""
+
+  import torch.distributed as dist
+
+  from cache_dit.distributed.tensor_parallel import TPGroupRuntime
+  from cache_dit.quantization import quantize
+
+  del out_dir
+  result: dict = {}
+  with _GlooGroup() as group:
+    assert group.world_size == 4
+    first = dist.new_group([0, 1])
+    second = dist.new_group([2, 3])
+    members = (0, 1) if rank < 2 else (2, 3)
+    dim = 8 if rank < 2 else 12
+    weights = _tp_weights(seed=2024 if rank < 2 else 9090, dim=dim)
+    runtime = TPGroupRuntime(first if rank < 2 else second)
+    assert runtime.tp_size == 2 and runtime.tp_rank == rank % 2
+
+    _install_cpu_native()
+    model = _TpModel(runtime, weights).to(torch.bfloat16).eval()
+    quantize(model, _fixed_config(high="float8_per_row", budget=0.6))
+    distributed = model._auto_precision_result["distributed"]
+    assert distributed["world_size"] == 4
+    assert distributed["group_size"] == 2
+    assert distributed["group_members"] == list(members)
+    assert distributed["selection_rank"] == 0
+    assert distributed["reduction"] == "rank_order_fsum"
+    assert distributed["tp_mode"] == "native"
+    assert model._auto_precision_plan["topology"] == {"world_size": 4}
+    result["group_members"] = distributed["group_members"]
+    result["group_size"] = distributed["group_size"]
+    result["world_size"] = distributed["world_size"]
+    result["fixed_plan_bytes"] = _plan_bytes(model._auto_precision_plan)
+
+    inputs = torch.randn(3,
+                         dim,
+                         dtype=torch.bfloat16,
+                         generator=torch.Generator().manual_seed(41 + rank))
+    _install_cpu_native()
+    observer = _TpModel(runtime, weights).to(torch.bfloat16).eval()
+    quantize(observer, _observer_config(_module_calibrator(inputs.contiguous()), budget=0.6))
+    observer_distributed = observer._auto_precision_result["distributed"]
+    assert observer_distributed["group_members"] == list(members)
+    assert observer_distributed["group_size"] == 2
+    assert observer_distributed["world_size"] == 4
+    assert observer_distributed["statistics"] == "global_rank_order_fsum"
+    result["observer_plan_bytes"] = _plan_bytes(observer._auto_precision_plan)
+
+    # In-group rank wording: only the second subgroup has a group rank that differs from the
+    # global rank, so its error must name both.
+    failing = _TpModel(runtime, weights).to(torch.bfloat16).eval()
+    if rank == members[1]:
+      failing._is_cached = True
+    _install_cpu_native()
+    failure = None
+    try:
+      quantize(failing, _observer_config(_module_calibrator(inputs.contiguous()), budget=0.6))
+    except BaseException as exc:
+      failure = exc
+    assert isinstance(failure, RuntimeError), failure
+    result["rank_message"] = str(failure)
+  return result
+
+
+def _worker_malformed_tp_group(rank: int, out_dir: Path) -> dict:
+  """A rank-1-only malformed runtime.tp_group fails symmetrically instead of hanging."""
+
+  from types import SimpleNamespace
+
+  from cache_dit.quantization import quantize
+
+  del out_dir
+  result: dict = {}
+  with _GlooGroup(timeout=30) as group:
+    assert group.world_size == 2
+    runtime = _tp_runtime()
+    weights = _tp_weights(seed=717)
+    model = _TpModel(runtime, weights).to(torch.bfloat16).eval()
+    if rank == 1:
+      model.to_q.runtime = SimpleNamespace(tp_group=None, tp_size=2, tp_rank=1)
+    _install_cpu_native()
+    failure = None
+    try:
+      quantize(model, _fixed_config(high="float8_per_row", budget=0.6))
+    except BaseException as exc:
+      failure = exc
+    assert isinstance(failure, RuntimeError), failure
+    message = str(failure)
+    assert "S0-bootstrap" in message, message
+    assert "tp_group" in message, message
+    assert "rank 1" in message, message
+    result["bootstrap_error"] = message
+    result["model_untouched"] = type(model.to_q.linear).__name__ == "Linear"
+  return result
+
+
 _CASES = {
   "statistics_oracle": _worker_statistics_oracle,
   "stage_failures": _worker_stage_failures,
@@ -1402,6 +1681,8 @@ _CASES = {
   "legacy_dtensor": _worker_legacy_dtensor,
   "context_parallel": _worker_context_parallel,
   "save_load_replay": _worker_save_load_replay,
+  "two_tp_subgroups": _worker_two_tp_subgroups,
+  "malformed_tp_group": _worker_malformed_tp_group,
 }
 
 
@@ -1490,16 +1771,22 @@ def test_auto_precision_two_rank_stage_failures_are_symmetric(tmp_path: Path) ->
   """Rank-1-only failures raise the same error everywhere, before forward, with rollback."""
 
   results = _run_case(tmp_path, "stage_failures")
-  for key in ("preflight_error", "fingerprint_error", "s5_error"):
+  for key in ("preflight_error", "fingerprint_error", "quant_type_error", "budget_error",
+              "s5_error"):
     assert results[0][key]["message"] == results[1][key]["message"], key
     assert results[0][key]["type"] == results[1][key]["type"], key
   assert "rank 1" in results[0]["preflight_error"]["message"]
   assert "cache v1 is live" in results[0]["preflight_error"]["message"]
   assert "fingerprint" in results[0]["fingerprint_error"]["message"]
+  assert "fingerprint" in results[0]["quant_type_error"]["message"]
+  assert "run-config fingerprint" in results[0]["budget_error"]["message"]
+  assert "stage S0" in results[0]["quant_type_error"]["message"]
+  assert "stage S0" in results[0]["budget_error"]["message"]
   assert "stage S5" in results[0]["s5_error"]["message"]
   assert results[0]["s5_error"]["fp4_calls"] >= 1
-  assert results[1]["s5_error"]["fp8_calls"] >= 1
-  assert results[0]["s5_error"]["fp8_calls"] >= 0
+  # Rank 1 raises inside its first FP8 conversion; rank 0 converts exactly the one selected layer.
+  assert results[1]["s5_error"]["fp8_calls"] == 1
+  assert results[0]["s5_error"]["fp8_calls"] == 1
 
 
 def test_auto_precision_native_tp_two_rank_plans_and_oracle(tmp_path: Path) -> None:
@@ -1538,7 +1825,7 @@ def test_auto_precision_native_tp_surfaces_fail_closed_symmetrically(tmp_path: P
 
 
 def test_auto_precision_legacy_dtensor_two_rank(tmp_path: Path) -> None:
-  """Real legacy DTensor fixed, column observer, replay and rollback keep DTensor layouts."""
+  """Legacy DTensor fixed/observer/replay run real forwards; BF16 high layers fail closed."""
 
   results = _run_case(tmp_path, "legacy_dtensor")
   assert results[0]["fixed_plan_bytes"] == results[1]["fixed_plan_bytes"]
@@ -1547,6 +1834,13 @@ def test_auto_precision_legacy_dtensor_two_rank(tmp_path: Path) -> None:
   assert results[1]["replay_plan_bytes"] == results[0]["fixed_plan_bytes"]
   assert results[0]["fixed_modules"] == results[1]["fixed_modules"]
   assert set(results[0]["fixed_modules"].values()) == {"_FakeShardLinear"}
+  assert results[0]["fixed_tags"] == results[1]["fixed_tags"]
+  assert set(results[0]["fixed_tags"].values()) == {"fp4", "fp8"}
+  assert results[0]["observer_tags"] == results[1]["observer_tags"]
+  assert results[0]["observer_forward_finite"] and results[1]["observer_forward_finite"]
+  assert results[0]["all_low_plan_bytes"] == results[1]["all_low_plan_bytes"]
+  assert results[0]["all_low_observer_plan_bytes"] == results[1]["all_low_observer_plan_bytes"]
+  assert set(results[0]["all_low_tags"].values()) == {"fp4"}
   for rank in (0, 1):
     layout = results[rank]["fixed_layout_before"]
     assert all(entry["mesh_size"] == 2 for entry in layout.values())
@@ -1556,20 +1850,26 @@ def test_auto_precision_legacy_dtensor_two_rank(tmp_path: Path) -> None:
     assert all(entry["shape"] == [8, 8] for entry in layout.values())
     assert results[rank]["rollback_layout"] == layout
     assert "row_shard_unmeasurable" in results[rank]["row_observer_error"]
-    assert "BF16 DTensor layer" in results[rank]["legacy_order_error"]
-    assert results[rank]["allowed_bf16_plan"]
+    assert "replicate_shard_unmeasurable" in results[rank]["replicate_observer_error"]
+    for key in ("bf16_fixed_error", "bf16_observer_error", "bf16_replay_error",
+                "replicate_bf16_error"):
+      assert "BF16" in results[rank][key], (key, results[rank][key])
+    assert results[rank]["bf16_fixed_error"] == results[0]["bf16_fixed_error"]
+    assert results[rank]["bf16_observer_error"] == results[0]["bf16_observer_error"]
+    assert results[rank]["replicate_bf16_error"] == results[0]["replicate_bf16_error"]
 
 
 def test_auto_precision_context_parallel_two_rank(tmp_path: Path) -> None:
-  """Token-disjoint CP statistics reduce; mixed token domains and gathered outputs fail closed."""
+  """Token-disjoint CP statistics reduce; any CP gather surface fails closed for live observers."""
 
   results = _run_case(tmp_path, "context_parallel")
   assert results[0]["cp_plan_bytes"] == results[1]["cp_plan_bytes"]
   assert results[0]["cp_scores"] == results[1]["cp_scores"]
-  assert results[0]["mixed_token_domain_error"] == results[1]["mixed_token_domain_error"]
+  assert results[0]["non_linear_gather_error"] == results[1]["non_linear_gather_error"]
   assert results[0]["gathered_surface_error"] == results[1]["gathered_surface_error"]
   assert "output-gather hook" in results[0]["gathered_surface_error"]
-  assert "token-disjoint and replicated-token" in results[0]["mixed_token_domain_error"]
+  assert "output-gather hook" in results[0]["non_linear_gather_error"]
+  assert results[0]["no_mesh_cp_size"] == results[1]["no_mesh_cp_size"] == 1
   assert results[0]["fixed_with_gather"] == results[1]["fixed_with_gather"]
 
 
@@ -1606,6 +1906,96 @@ def test_auto_precision_two_rank_plan_persistence_and_replay(
                           })
   with pytest.raises(ValueError, match="topology"):
     quantize(model, config)
+
+
+def test_auto_precision_two_tp_subgroups_in_world_of_four(tmp_path: Path) -> None:
+  """Two TP2 subgroups inside a world of four: group source, sizes and in-group rank wording."""
+
+  results = _run_case(tmp_path, "two_tp_subgroups", nproc=4)
+  for rank in range(4):
+    assert results[rank]["world_size"] == 4
+    assert results[rank]["group_size"] == 2
+  assert results[0]["group_members"] == results[1]["group_members"] == [0, 1]
+  assert results[2]["group_members"] == results[3]["group_members"] == [2, 3]
+  # Each subgroup adopts the plan built by its own rank 0, never the other subgroup's.
+  assert results[0]["fixed_plan_bytes"] == results[1]["fixed_plan_bytes"]
+  assert results[2]["fixed_plan_bytes"] == results[3]["fixed_plan_bytes"]
+  assert results[0]["fixed_plan_bytes"] != results[2]["fixed_plan_bytes"]
+  assert results[0]["observer_plan_bytes"] == results[1]["observer_plan_bytes"]
+  assert results[2]["observer_plan_bytes"] == results[3]["observer_plan_bytes"]
+  assert results[0]["observer_plan_bytes"] != results[2]["observer_plan_bytes"]
+  # In-group rank wording: identical inside a group; only the second group renames its rank.
+  assert results[0]["rank_message"] == results[1]["rank_message"]
+  assert results[2]["rank_message"] == results[3]["rank_message"]
+  assert "rank 1:" in results[0]["rank_message"]
+  assert "global rank" not in results[0]["rank_message"]
+  assert "rank 1 (global rank 3)" in results[2]["rank_message"]
+
+
+def test_auto_precision_malformed_tp_group_fails_symmetrically(tmp_path: Path) -> None:
+  """A rank-1-only malformed runtime.tp_group fails on both ranks inside the S0 bootstrap."""
+
+  results = _run_case(tmp_path, "malformed_tp_group", timeout=300)
+  assert results[0]["bootstrap_error"] == results[1]["bootstrap_error"]
+  assert "S0-bootstrap" in results[0]["bootstrap_error"]
+  assert "tp_group" in results[0]["bootstrap_error"]
+  assert "rank 1" in results[0]["bootstrap_error"]
+  assert results[0]["model_untouched"] and results[1]["model_untouched"]
+
+
+def test_auto_precision_single_rank_shards_stay_additive() -> None:
+  """A replicate or shard layout that no rank splits measures the full output, not a partial."""
+
+  from cache_dit.quantization.auto_precision import _measurement_semantics
+  from cache_dit.quantization.precision_plan import LayerMeta
+
+  def _meta(shard_mode: str | None, tp_size: int) -> LayerMeta:
+    return LayerMeta(full_name="mix.to_a",
+                     candidate_names=("mix.to_a", ),
+                     num_params=64,
+                     leaf_name="to_a",
+                     parent_path="mix",
+                     shard_mode=shard_mode,
+                     tp_size=tp_size)
+
+  assert _measurement_semantics(_meta("replicate", 1)) == "additive"
+  assert _measurement_semantics(_meta("rowwise", 1)) == "additive"
+  assert _measurement_semantics(_meta(None, 1)) == "additive"
+  assert _measurement_semantics(_meta("colwise", 2)) == "additive"
+  assert _measurement_semantics(_meta("rowwise", 2)) == "row_partial_heuristic"
+  assert _measurement_semantics(_meta("replicate", 2)) == "replicated"
+
+
+def test_auto_precision_accept_selection_requires_matching_low_type(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """A broadcast plan whose low type differs from the local config is refused before adoption."""
+
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.auto_precision import _accept_selection, _TpSurface
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.precision_plan import collect_auto_meta
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr("cache_dit.quantization.precision_plan._check_cuda_gate", lambda *_a: None)
+
+  model = _OracleMix()
+  config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4", regional_quantize=False)
+  metas = collect_auto_meta(model, config, "nvfp4", "float8_per_row")
+  surface = _TpSurface(tp_mode="unsharded", native_wrappers=(), cp_size=1, cp_hook_owners=())
+  payload = {
+    "plan": {
+      "low_quant_type": "float8_per_block",
+      "high_layers": {},
+      "low_layers": {},
+    },
+    "report": {
+      "high_layers": {},
+      "low_layers": {},
+    },
+  }
+  with pytest.raises(ValueError, match="does not match the locally configured base type"):
+    _accept_selection(model, payload, metas, surface, config=config)
+  assert not hasattr(model, "_auto_precision_plan")
 
 
 if __name__ == "__main__":
