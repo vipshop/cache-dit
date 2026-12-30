@@ -3613,6 +3613,19 @@ class _AP6Skipped(nn.Module):
     return self.a(hidden)
 
 
+class _AP6NoisyEps(nn.Module):
+  """Stochastic root whose noise scale is small enough to hide RNG desynchronisation."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self.a = nn.Linear(6, 6, bias=False)
+    self.b = nn.Linear(6, 3, bias=False)
+    self.eps = 0.01
+
+  def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    return self.b(self.a(hidden) + torch.rand_like(hidden) * self.eps)
+
+
 class _AP6ZeroGrad(nn.Module):
   """Candidate ``b`` participates in the graph with a zero-multiplied output."""
 
@@ -5145,6 +5158,34 @@ def test_auto_precision_gradient_stochastic_root_aligns(monkeypatch: pytest.Monk
     assert all(0.95 <= value <= 1.05 for value in report["consistency_per_step"])
     assert 0.95 <= report["consistency"] <= 1.05
     assert result.observed_layers == {"a", "b"}
+
+
+@pytest.mark.parametrize("eps", [0.01, 0.001])
+def test_auto_precision_gradient_stochastic_root_with_rng_consuming_callback(
+    monkeypatch: pytest.MonkeyPatch, eps: float) -> None:
+  _ap6_install_cpu_native(monkeypatch)
+  model, _inputs = _ap6_model(_AP6NoisyEps, seed=116)
+  model.eps = eps
+  generated: list[torch.Tensor] = []
+
+  def calibration_fn(module=None, phase=None):
+    torch.manual_seed(3000 + len(generated) * 7)
+    current = torch.randn(4, 6).to(torch.bfloat16)
+    generated.append(current)
+    module(current)
+
+  state = _ap6_state(model, _ap6_config(calibration_fn, gradient_steps=2))
+  result = _ap6_run(state, calibration_fn)
+  report = result.report_fields
+  assert report["reference_grad_alignment_rel_l2"] == 0.0
+  assert report["signaled_steps"] == 2
+  assert len(report["consistency_per_step"]) == 2
+  assert len(generated) == 6
+  assert all(0.95 <= value <= 1.05 for value in report["consistency_per_step"])
+  assert 0.95 <= report["consistency"] <= 1.05
+  assert result.observed_layers == {"a", "b"}
+  for name in ("a", "b"):
+    assert result.scores[name] >= 0.95
 
 
 def test_auto_precision_gradient_rng_saved_after_replay_recording(

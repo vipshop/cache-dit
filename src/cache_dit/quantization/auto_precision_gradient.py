@@ -405,8 +405,6 @@ class _GradientPhaseRunner:
       raise GradientCalibrationError(
         "auto_precision gradient requires the 'reference' phase before "
         f"{phase!r}; forced input replay has nothing to replay yet.")
-    if phase != "reference":
-      self._restore_rng()
     capture = _PhaseCapture(phase)
     if grad_phase:
       capture.saved = _SavedTensorStash()
@@ -489,6 +487,10 @@ class _GradientPhaseRunner:
     rebuilt_kwargs, keyword_refs = _rebuild_replay(self._replay_kwargs, "kwargs")
     runtime.replayed_refs = argument_refs + keyword_refs
     runtime.input_refs = [(tensor, tensor._version) for tensor, _digest in runtime.replayed_refs]
+    # Restore the RNG state saved by the reference pre-hook right before this forward runs, so a
+    # callback that consumes phase-dependent randomness before module(...) cannot desynchronise
+    # the three measured forwards.
+    self._restore_rng()
     return rebuilt_args, rebuilt_kwargs
 
   def _root_post_hook(self, runtime: _PhaseRuntime, output: Any) -> None:
@@ -1487,7 +1489,7 @@ def run_gradient_calibration(
   }
   # Group ``score`` and ``benefit`` are both sums of the member-layer magnitude score; the signed
   # per-layer mean is diagnostic evidence and never feeds selection.
-  layer_benefits = layer_scores
+  layer_benefits = dict(layer_scores)
   gc.collect()
   peaks.begin("final_low_build")
   low_q, low_skip = _build_low_surface(module, config, supported_low, fingerprint)
