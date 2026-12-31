@@ -16,10 +16,15 @@ import inspect
 import threading
 import torch
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Tuple
 
 from ..block_adapters import BlockAdapter
-from ..block_adapters.auto_block_adapters import _ProbeCaptured, fork_rng_for
+from ..block_adapters.auto_block_adapters import (
+  _ProbeCaptured,
+  _explicit_generators,
+  fork_rng_for,
+  preserve_generator_states,
+)
 from ..cache_contexts.cache_config import normalize_cache_mode
 from .cache_adapter import CachedAdapter
 
@@ -44,41 +49,6 @@ def _live_call(call: Any) -> Any:
     seen.add(id(call))
     call = call._cache_dit_deferred_original
   return call
-
-
-def _explicit_generators(call_args: Tuple[Any, ...], call_kwargs: Dict[str, Any]) -> List[Any]:
-  """Collect every `torch.Generator` the caller passed into the pipeline call.
-
-  `fork_rng_for` only covers the global RNG, so an explicit generator -- which the CLI always
-  passes -- would keep its advanced state after the capture run and every later same-seed
-  generation would differ from a run without auto.
-
-  :param call_args: Positional arguments of the pipeline call.
-  :param call_kwargs: Keyword arguments of the pipeline call.
-  :returns: The generators found, in argument order.
-  """
-
-  generators: List[Any] = []
-  seen: set = set()
-
-  def _visit(value: Any) -> None:
-    if isinstance(value, torch.Generator):
-      if id(value) not in seen:
-        seen.add(id(value))
-        generators.append(value)
-      return
-    # diffusers accepts one generator per batch item, and a caller may nest the call arguments in
-    # a dict, so containers are walked rather than only the top level.
-    if isinstance(value, (list, tuple, set)):
-      for item in value:
-        _visit(item)
-    elif isinstance(value, dict):
-      for item in value.values():
-        _visit(item)
-
-  for value in (*call_args, *call_kwargs.values()):
-    _visit(value)
-  return generators
 
 
 class AutoCacheAdapter(CachedAdapter):
@@ -183,7 +153,6 @@ class AutoCacheAdapter(CachedAdapter):
         raise _ProbeCaptured()
 
       handles = []
-      states: List[Tuple[Any, Any]] = []
       try:
         for candidate in transformers:
           handles.append(candidate.register_forward_pre_hook(_capture, with_kwargs=True))
@@ -191,12 +160,12 @@ class AutoCacheAdapter(CachedAdapter):
         # restored around the capture run: without this, `enable_cache(..., auto=True)` would
         # silently change the output of every later same-seed call.
         generators = _explicit_generators(call_args, call_kwargs)
-        states = [(generator, generator.get_state()) for generator in generators]
         # Fork the RNG: this run reaches the pipeline's latent sampling before the capture aborts
         # it, and a shifted stream would change every later same-seed generation.
         with fork_rng_for(transformer, all_devices=True):
-          with torch.no_grad():
-            new_call._cache_dit_deferred_original(pipe, *call_args, **call_kwargs)
+          with preserve_generator_states(generators):
+            with torch.no_grad():
+              new_call._cache_dit_deferred_original(pipe, *call_args, **call_kwargs)
       except _ProbeCaptured:
         pass
       finally:
@@ -204,8 +173,6 @@ class AutoCacheAdapter(CachedAdapter):
         # capture run -- a leaked pre-hook would raise `_ProbeCaptured` on every later forward.
         for handle in handles:
           handle.remove()
-        for generator, state in states:
-          generator.set_state(state)
       return captured
 
     def _probe_and_cachify(call_args: Tuple[Any, ...], call_kwargs: Dict[str, Any]) -> None:

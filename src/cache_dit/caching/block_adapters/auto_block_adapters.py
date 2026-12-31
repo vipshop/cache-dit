@@ -5,7 +5,8 @@ import inspect
 import dataclasses
 import re
 import textwrap
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from ..forward_pattern import ForwardPattern
 from ..cache_contexts.cache_config import normalize_cache_mode
@@ -2154,9 +2155,71 @@ class _ProbeCaptured(Exception):
   """
 
 
+def _explicit_generators(call_args: Tuple[Any, ...], call_kwargs: Dict[str, Any]) -> List[Any]:
+  """Collect every `torch.Generator` the caller passed into a call.
+
+  `fork_rng_for` only covers the global RNG, so an explicit generator -- which the CLI always
+  passes -- would keep its advanced state after the capture run and every later same-seed
+  generation would differ from a run without auto.
+
+  :param call_args: Positional arguments of the call.
+  :param call_kwargs: Keyword arguments of the call.
+  :returns: The generators found, in argument order.
+  """
+
+  generators: List[Any] = []
+  seen: set = set()
+
+  def _visit(value: Any) -> None:
+    if isinstance(value, torch.Generator):
+      if id(value) not in seen:
+        seen.add(id(value))
+        generators.append(value)
+      return
+    # diffusers accepts one generator per batch item, and a caller may nest the call arguments in
+    # a dict, so containers are walked rather than only the top level.
+    if isinstance(value, (list, tuple, set)):
+      for item in value:
+        _visit(item)
+    elif isinstance(value, dict):
+      for item in value.values():
+        _visit(item)
+
+  for value in (*call_args, *call_kwargs.values()):
+    _visit(value)
+  return generators
+
+
+@contextmanager
+def preserve_generator_states(generators: Optional[Sequence[torch.Generator]], ) -> Iterator[None]:
+  """Snapshot explicit generators and restore them when the block exits.
+
+  `fork_rng_for` forks the global RNG only, so an explicit `torch.Generator` a caller owns --
+  the CLI always passes one -- keeps whatever state a probe advanced it to. Wrapping the probe
+  in this context hands the generators back in their pre-probe state, which keeps every later
+  same-seed generation identical to a run without auto.
+
+  :param generators: The generators to preserve, possibly empty or `None`.
+  """
+
+  states: List[Tuple[torch.Generator, torch.Tensor]] = []
+  seen: set = set()
+  for generator in generators or ():
+    if id(generator) in seen:
+      continue
+    seen.add(id(generator))
+    states.append((generator, generator.get_state()))
+  try:
+    yield
+  finally:
+    for generator, state in states:
+      generator.set_state(state)
+
+
 def _capture_transformer_inputs(
   transformers: List[torch.nn.Module],
   probe_fn: Callable[[], Any],
+  probe_generators: Optional[Sequence[torch.Generator]] = None,
 ) -> Dict[str, Any]:
   """Run `probe_fn` far enough to capture a transformer's real forward arguments.
 
@@ -2171,6 +2234,8 @@ def _capture_transformer_inputs(
   :param transformers: Transformers to capture from, in execution order.
   :param probe_fn: Zero-argument callable that drives the pipeline, e.g.
     `lambda: pipe(prompt="a cat", num_inference_steps=2)`.
+  :param probe_generators: Explicit generators whose state is restored after the run. `None`
+    keeps the legacy behavior of leaving them advanced.
   :returns: Keyword arguments of the captured `transformer.forward` call.
   """
 
@@ -2198,8 +2263,12 @@ def _capture_transformer_inputs(
     # `probe_fn` runs the pipeline's front half for real (text encoder, latent sampling), which
     # draws from the global RNG on the pipeline's own device, not necessarily the transformer's.
     with fork_rng_for(transformers[0], all_devices=True):
-      with torch.no_grad():
-        probe_fn()
+      # An explicit generator is not covered by `fork_rng_for`, so its state is snapshotted and
+      # restored around the probe run: without this, an eager probe would silently change the
+      # output of every later same-seed call.
+      with preserve_generator_states(probe_generators):
+        with torch.no_grad():
+          probe_fn()
   except _ProbeCaptured:
     pass
   finally:
@@ -2462,6 +2531,14 @@ class AutoBlockAdapter(BlockAdapter):
   # effective mode from `enable_cache`.
   cache_mode: Optional[str] = None
 
+  # Explicit generators the caller wants kept bit-identical across an eager probe. `probe_fn` and
+  # a callable `probe_inputs` run caller code that may sample tensors from such a generator, and
+  # `torch.random.fork_rng` does not cover it, so the state of every generator listed here is
+  # snapshotted before the probe and restored before the real inference. `None` keeps the legacy
+  # behavior of leaving the caller's generators advanced. Deferred probes do not need it: they
+  # restore the generators found in the first inference's call arguments on their own.
+  probe_generators: Optional[Sequence[torch.Generator]] = None
+
   def __post_init__(self):
     if self.min_stack_blocks < 0:
       raise ValueError(f"min_stack_blocks must be >= 0, got {self.min_stack_blocks}.")
@@ -2672,7 +2749,8 @@ class AutoBlockAdapter(BlockAdapter):
       raise ValueError("Pass either `probe_fn` or `probe_inputs`, not both: `probe_fn` lets the "
                        "pipeline build the transformer inputs itself.")
     if self.probe_fn is not None:
-      captured_inputs = _capture_transformer_inputs(transformers, self.probe_fn)
+      captured_inputs = _capture_transformer_inputs(transformers, self.probe_fn,
+                                                    self.probe_generators)
     all_blocks: List[List[torch.nn.ModuleList]] = []
     all_blocks_name: List[List[str]] = []
     all_patterns: List[List[ForwardPattern]] = []
@@ -3102,10 +3180,19 @@ class AutoBlockAdapter(BlockAdapter):
 
     probe_inputs = self._resolve_probe_inputs(transformer, captured_inputs)
     block_fqns = [fqn for stack in selected for fqn in stack.block_fqns]
-    probe = probe_transformer(transformer,
-                              probe_inputs,
-                              block_fqns,
-                              fake=self._probe_fake_for(transformer, probe_inputs))
+    # Generators are preserved around the probe forward only when the caller opted in through
+    # `probe_generators`: with the default `None`, every path keeps the pre-`probe_generators`
+    # behavior, including a `probe_inputs` container that carries a generator a block may draw
+    # from. When the caller opted in, generators found in the resolved probe inputs join the
+    # snapshot set; `preserve_generator_states` deduplicates by identity.
+    probe_generators = None
+    if self.probe_generators is not None:
+      probe_generators = [*self.probe_generators, *_explicit_generators((), probe_inputs)]
+    with preserve_generator_states(probe_generators):
+      probe = probe_transformer(transformer,
+                                probe_inputs,
+                                block_fqns,
+                                fake=self._probe_fake_for(transformer, probe_inputs))
 
     blocks: List[torch.nn.ModuleList] = []
     blocks_name: List[str] = []
@@ -3578,9 +3665,12 @@ class AutoBlockAdapter(BlockAdapter):
       # Already captured once in `_auto_populate` so every denoiser reuses it.
       return captured_inputs if captured_inputs is not None else {}
     if callable(self.probe_inputs):
-      # The callable may sample tensors, so it runs under the same forked RNG as the probe.
+      # The callable may sample tensors, so it runs under the same forked RNG as the probe. An
+      # explicit generator is not covered by `fork_rng_for`, so its state is snapshotted and
+      # restored around the callable; `None` keeps the legacy behavior of leaving it advanced.
       with fork_rng_for(transformer, all_devices=True):
-        return self.probe_inputs()
+        with preserve_generator_states(self.probe_generators):
+          return self.probe_inputs()
     if isinstance(self.probe_inputs, dict):
       return self.probe_inputs
     if captured_inputs is not None:
