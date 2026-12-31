@@ -114,7 +114,10 @@ def _resolve_cli_quantization(args) -> None:
   manifest = detect_quantized_pipeline(model_path) if model_path else None
   args.quantized_pipeline_manifest = manifest
   args.quantized_svdq_overrides = {}
-  if manifest is not None:
+  streaming_resume = (manifest is not None and bool(getattr(args, "streaming", False))
+                      and bool(getattr(args, "resume", False))
+                      and isinstance(manifest.get("streaming"), dict))
+  if manifest is not None and not streaming_resume:
     if args.quantize_params is not None:
       raise ValueError("A quantized pipeline checkpoint already contains quantized weights; "
                        "--quantize-config cannot be applied again.")
