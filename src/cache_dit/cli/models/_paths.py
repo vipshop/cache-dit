@@ -76,6 +76,7 @@ _env_path_mapping = {
   "GEMMA_3_12B_DIR": "google/gemma-3-12b-it",
   "MOTIF_VIDEO_DIR": "Motif-Technologies/Motif-Video-2B",
   "IDEOGRAM4_DIR": "ideogram-ai/ideogram-4-fp8",
+  "IDEOGRAM_4_6_DIR": "ideogram-ai/Ideogram-4.6-dev",
   "MOSS_IMAGE_SFT_DIR": "OpenMOSS-Team/MOSS-Image-SFT",
   "MOSS_IMAGE_BASE_DIR": "OpenMOSS-Team/MOSS-Image-Base",
   "HIDREAM_O1_IMAGE_DIR": "HiDream-ai/HiDream-O1-Image",

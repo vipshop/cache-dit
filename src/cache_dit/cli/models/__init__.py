@@ -46,6 +46,7 @@ _MODEL_MODULES = (
   "prx_pixel",
   "anima",
   "ideogram4",
+  "ideogram46",
   "moss_image",
   "ming_image",
   "hidream_o1",

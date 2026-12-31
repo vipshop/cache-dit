@@ -14,15 +14,7 @@ Return to [`../SKILL.md`](../SKILL.md) for the integration workflow; see [`./mod
 
 | # | Model | Difficulty | Source / date | Task | Pipeline / Transformer classes | HF | Status |
 |---:|---|---|---|---|---|---|---|
-| V2-2 | **Ideogram 4.6 dev** | ★★☆☆☆ | diffusers post-v0.43.0 `7db8167be` (#15555, 2026-12-09) | t2i + reference-image edit; 12-step default, guidance 1.0 default (optional second pass) | `Ideogram46Pipeline` / `Ideogram46ModularPipeline` / `Ideogram46AutoBlocks`; `Ideogram46Transformer2DModel` (`layers`, 34 blocks, `_repeated_blocks = ["Ideogram46TransformerBlock"]`) | [ideogram-ai/Ideogram-4.6-dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) | ⬜ P1 |
 | V2-3 | **PAN 2** | ★★★☆☆ | diffusers v0.43.0 `a17ab726a` (#15202, 2026-11-10) | t2v / i2v world model (29B dual-stream); modular-only | `PAN2ModularPipeline` / `PAN2Blocks`; `PAN2Transformer3DModel` (`transformer_blocks` 44 blocks + `context_refiner` 4 blocks) | [IFM/PAN2](https://huggingface.co/IFM/PAN2) | ⬜ P2 |
-
-### V2-2. Ideogram 4.6 dev
-
-- Structurally a close sibling of Ideogram 4: single `layers` stack, `Pattern_3` block contract `(hidden_states, attention_mask, image_rotary_emb, adaln_input) -> hidden_states`, same block attribute style (`attention.num_heads`, `to_q/k/v`, `to_out.0`, `feed_forward.w1/w2/w3`). `_repeated_blocks` is already declared upstream.
-- Today: the pipeline class matches the existing `"Ideogram4"` prefix, but `ideogram4_adapter` calls `_relaxed_assert(pipe.transformer, Ideogram4Transformer2DModel)`; because `Ideogram46Transformer2DModel` is from `diffusers`, this fails loud with `AssertionError` (no silent wrong cache).
-- Deltas to verify: new VAE-encoded `reference_images` path (`reference_hidden_states` packed into `[text | reference latents | image]`), `segment_ids`-derived block-diagonal `attention_mask`, and no sibling `unconditional_transformer` — default `guidance_scale=1.0` is a single transformer pass per step, while `guidance_scale > 1.0` runs the same transformer twice per step (cond + neg); handle/validate `has_separate_cfg` for that optional mode instead of blindly copying Ideogram 4's `False`.
-- Work: register `"Ideogram46"` before `"Ideogram4"` (or allow the new class in the adapter); add CP/TP planner registrations for `Ideogram46Transformer2DModel` modeled on `distributed/transformers/ideogram4.py` (verify each shard/attr against the new block); reuse existing Qwen3-VL TE-P and `AutoencoderKLFlux2` VAE-P; add CLI + tests + docs row. Check `_skip_layerwise_casting_patterns` additions under quantization/compile.
 
 ### V2-3. PAN 2
 
@@ -91,6 +83,7 @@ Detailed notes/caveats stay in the historical v1 file at the referenced sections
 | MiniMax-H3-Image | `MiniMaxH3Image` adapter, CLI `minimax_h3_image*`, docs rows | done 2026-11-12; v1 R.5 entry |
 | Kandinsky S2V 1.0 | `KandinskyS2V` adapter (`model_adapters/kandinsky.py`), CP/TP planners (`distributed/transformers/kandinsky_s2v.py`), CLI `kandinsky_s2v_{lite,pro}[_distill]`, docs rows | PR #1594; chunk-boundary refresh, frame-aligned speech attention under CP, 4 checkpoints; TE-P / VAE-P not done |
 | P-Image-OSS (rename of P-H3-Image) | `PImageOSS` + legacy `PH3Image` adapters (`model_adapters/minimax_h3.py`), CLI `ph3_image*` uses canonical `PImageOSSModularPipeline` with old-alias fallback and default repo `PrunaAI/P-Image-OSS` (old repo kept via `ModelSpec.aliases`), VAE-P registered under `AutoencoderKLPImageOSS` + `AutoencoderKLPH3Image`, docs rows renamed | done 2026-12-21; same adapter/acceptance as the verified `PH3Image` pipeline (old class is an alias subclass) |
+| Ideogram 4.6 dev | `Ideogram46` adapter (`model_adapters/ideogram4.py`, registered before `Ideogram4`), CP/TP planners (`distributed/transformers/ideogram46.py`, full-class-name keys, import before `ideogram4`), CLI `ideogram46` (T2I) / `ideogram46_edit` (IE2I), docs + supported-matrix rows | done 2026-12-31 on branch `team/m03-ideogram46/model-ideo-wan`; 1024x1024 x 12 steps CLI matrix: CP2 42.67 dB / TP2 39.94 dB (SSIM 0.996/0.994), cache 5/12 hits at rdt=0.15 ws=1 (31.17 dB, 1.65x), layerwise offload async bit-exact (inf) at 18.48 GiB, TE-P shards `Qwen3VLModel` (per-rank projection halves; 26.68 dB run-only, SSIM 0.958) and VAE-P 2048x2048 reaches 9 tiled decodes split 5/4 per rank (32.02 dB vs same-path tiled reference); quantized rows on this 12-step model land at 17.7-21.5 dB PSNR mean (SSIM 0.84-0.92, visual review pass) below the old-model quant bands, reported as a finding; `Ideogram46ModularPipeline`/`Ideogram46AutoBlocks` variants not E2E-verified (out of scope); weights are non-commercial licensed |
 
 ## 4. How to update this file
 

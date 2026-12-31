@@ -9,6 +9,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 
 |📚Models: `🤗70+`|Hybrid Cache|Context Parallel|Tensor Parallel|
 |:---|:---:|:---:|:---:|
+|Ideogram-4.6-dev|✅|✅|✅|
 |Kandinsky-S2V-1.0|✅|✅|✅|
 |Pika H3 Flex (T2VA)|✖️|✅|✅|
 |Pika H3 Flex (FL2VA)|✖️|✅|✅|
@@ -146,6 +147,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 
 |📚Models: `🤗70+`|Text Encoder Parallel|AutoEncoder(VAE) Parallel|
 |:---|:---:|:---:|
+|Ideogram-4.6-dev|✅|✅|
 |Pika H3 Flex (T2VA)|✅|✅|
 |Pika H3 Flex (FL2VA)|✅|✅|
 |Pika H3 Flex (REF2VA)|✅|✅|

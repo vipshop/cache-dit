@@ -153,6 +153,10 @@ def _activate_cp_planners():
     ".cosmos", "CosmosContextParallelismPlanner", ImportErrorContextParallelismPlanner)
   MotifVideoContextParallelismPlanner = _safe_import(  # noqa: F841
     ".motif_video", "MotifVideoContextParallelismPlanner", ImportErrorContextParallelismPlanner)
+  # "Ideogram46" is imported before "Ideogram4": `Ideogram46Transformer2DModel` also starts
+  # with "Ideogram4".
+  Ideogram46ContextParallelismPlanner = _safe_import(  # noqa: F841
+    ".ideogram46", "Ideogram46ContextParallelismPlanner", ImportErrorContextParallelismPlanner)
   Ideogram4ContextParallelismPlanner = _safe_import(  # noqa: F841
     ".ideogram4", "Ideogram4ContextParallelismPlanner", ImportErrorContextParallelismPlanner)
   MOSSImageContextParallelismPlanner = _safe_import(  # noqa: F841
@@ -291,6 +295,10 @@ def _activate_tp_planners():
     ".cosmos", "CosmosTensorParallelismPlanner", ImportErrorTensorParallelismPlanner)
   MotifVideoTensorParallelismPlanner = _safe_import(  # noqa: F841
     ".motif_video", "MotifVideoTensorParallelismPlanner", ImportErrorTensorParallelismPlanner)
+  # "Ideogram46" is imported before "Ideogram4": `Ideogram46Transformer2DModel` also starts
+  # with "Ideogram4".
+  Ideogram46TensorParallelismPlanner = _safe_import(  # noqa: F841
+    ".ideogram46", "Ideogram46TensorParallelismPlanner", ImportErrorTensorParallelismPlanner)
   Ideogram4TensorParallelismPlanner = _safe_import(  # noqa: F841
     ".ideogram4", "Ideogram4TensorParallelismPlanner", ImportErrorTensorParallelismPlanner)
   MOSSImageTensorParallelismPlanner = _safe_import(  # noqa: F841
