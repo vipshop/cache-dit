@@ -1,0 +1,169 @@
+# CPU-only coverage for the serving stack plus CPU CLI suites that none of the five shared CPU
+# lanes collect: the `tests/serve` suite (FastAPI TestClient, OpenAI-compatible image/video
+# protocol, request mapping, response encoding) and the CLI/parallel/attention/env module tests
+# listed in the pytest steps below.
+# Scope boundary: this lane only adds test files that none of the five shared CPU lanes
+# (cpu-tests, cache-stability-tests, cache-v2-tests, model-cache-cpu-tests, distributed-cpu-tests)
+# collect and that pass on CPU in a clean `.[serving]` install. It neither modifies nor replaces
+# those lanes, and it must not grow into a second cpu-tests.yml.
+# Dependencies are installed here instead of through the shared install-cpu-deps action because
+# the serving stack (fastapi/uvicorn/ray/av) is not part of the minimal CPU base snapshot: the
+# lane installs CPU-only torch first (PyPI's default Linux torch wheel pulls CUDA/nvidia
+# packages), then `-e ".[serving]"` so the published extra itself is what gets tested (the
+# `serving` extra now declares `httpx>=0.23.0`, the TestClient transport).
+# tests/serve/test_video.py also needs the OpenAI SDK (it parses the served payload into
+# `openai.types.video.Video`) and `ffprobe` (it inspects the real mp4 output), so the install
+# step adds `openai` and ffmpeg as test-only dependencies; GitHub-hosted Ubuntu images ship
+# neither.
+# Every multi-file step runs each file in its own pytest process, keeps going after a failing
+# file, and fails the job at the end (same loop pattern as cache-stability-tests.yml).
+# pytest >= 9.1 is required: caplog only captures loggers with propagate=False from 9.1.0 on
+# (pytest#3697), and cache-dit sets propagate=False on every logger.
+name: Run Serve CPU Tests
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '.assets/**'
+      - '**.md'
+      - '.gitignore'
+      - '.gitattributes'
+      - 'LICENSE'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '.assets/**'
+      - '**.md'
+      - '.gitignore'
+      - '.gitattributes'
+      - 'LICENSE'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  Serve_CPU_Tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+    steps:
+      - name: Checkout code (for test files)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies
+        id: install_deps
+        run: |
+          python -m pip install -U pip
+          python -m pip install "torch" --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install "pytest>=9.1" packaging wheel ninja cmake setuptools setuptools_scm
+          python -m pip install -e ".[serving]" --no-build-isolation
+          python -m pip install openai
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+
+      - name: Verify cache_dit installation
+        id: verify
+        run: |
+          python -c "import cache_dit; print(f'cache_dit imported successfully, version: {cache_dit.__version__}')"
+          python -c "import torch; assert torch.version.cuda is None, f'Expected CPU-only torch, got {torch.__version__} with CUDA {torch.version.cuda}'"
+
+      - name: Run serve CPU tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        run: |
+          cd tests
+          pytest serve -v -s
+
+      - name: Run CLI model-path and parallel launcher CPU tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        env:
+          TEST_FILES: |
+            api/test_model_path_cli.py
+            api/test_parallel_launcher.py
+        run: |
+          cd tests
+          failed_files=""
+          for test_file in $TEST_FILES; do
+            echo "::group::pytest $test_file"
+            status=0
+            pytest "$test_file" -v -s || status=$?
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::Serve CPU test failed: $test_file"
+              failed_files="$failed_files $test_file"
+            fi
+          done
+          if [ -n "$failed_files" ]; then
+            echo "Failed test files:$failed_files"
+            exit 1
+          fi
+
+      - name: Run attention parameter and backend selection CPU tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        env:
+          TEST_FILES: |
+            api/test_attn_params.py
+            api/test_set_attn_backend.py
+        run: |
+          cd tests
+          failed_files=""
+          for test_file in $TEST_FILES; do
+            echo "::group::pytest $test_file"
+            status=0
+            pytest "$test_file" -v -s || status=$?
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::Serve CPU test failed: $test_file"
+              failed_files="$failed_files $test_file"
+            fi
+          done
+          if [ -n "$failed_files" ]; then
+            echo "Failed test files:$failed_files"
+            exit 1
+          fi
+
+      - name: Run env, platform, package metadata and AdaLN plan CPU tests (pytest)
+        if: ${{ !cancelled() && steps.install_deps.outcome == 'success' && steps.verify.outcome == 'success' }}
+        env:
+          TEST_FILES: |
+            api/test_env.py
+            api/test_cuda_alike.py
+            api/test_package_metadata.py
+            api/test_adaln_plan.py
+        run: |
+          cd tests
+          failed_files=""
+          for test_file in $TEST_FILES; do
+            echo "::group::pytest $test_file"
+            status=0
+            pytest "$test_file" -v -s || status=$?
+            echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::Serve CPU test failed: $test_file"
+              failed_files="$failed_files $test_file"
+            fi
+          done
+          if [ -n "$failed_files" ]; then
+            echo "Failed test files:$failed_files"
+            exit 1
+          fi
