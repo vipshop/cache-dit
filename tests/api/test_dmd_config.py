@@ -11,6 +11,7 @@ from cache_dit.caching.cache_contexts import (
   TaylorSeerCalibratorConfig,
   DBCacheConfig,
 )
+from cache_dit.caching.cache_contexts.calibrators import dmd as dmd_module
 from cache_dit.caching.cache_contexts.calibrators.dmd import DMDState
 
 
@@ -186,3 +187,153 @@ def test_dmd_state_forecasts_linear_dynamics_not_last_frame(svd_precision):
   assert torch.isfinite(pred).all()
   assert not torch.equal(pred, _dmd_trajectory(5))
   assert torch.allclose(pred, _dmd_trajectory(6), rtol=1e-4, atol=1e-5)
+
+
+def test_dmd_lowrank_svd_does_not_seed_other_devices(monkeypatch):
+  """A CPU fit must not even enqueue a seed for a lazily initialized CUDA device."""
+  seeds = []
+  monkeypatch.setattr(torch.cuda, "manual_seed_all", seeds.append)
+  matrix = torch.arange(32, dtype=torch.float64).reshape(8, 4)
+  before = torch.get_rng_state()
+  dmd_module._dmd_svd(matrix, "low")
+  assert torch.equal(torch.get_rng_state(), before)
+  assert seeds == []
+
+
+def test_dmd_lowrank_svd_ignores_the_caller_rng():
+  """The scoped seed keeps low-rank fits deterministic for any caller RNG state."""
+  matrix = torch.arange(32, dtype=torch.float64).reshape(8, 4)
+  with torch.random.fork_rng(devices=[]):
+    torch.manual_seed(1)
+    first = dmd_module._dmd_svd(matrix, "low")
+    torch.manual_seed(2)
+    second = dmd_module._dmd_svd(matrix, "low")
+  for left, right in zip(first, second):
+    assert torch.equal(left, right)
+
+
+@pytest.mark.parametrize(
+  "kwargs,match",
+  [
+    pytest.param({
+      "history": 4,
+      "svd_precision": "typo"
+    }, "svd_precision", id="precision"),
+    pytest.param({"history": 0}, "history", id="history"),
+    pytest.param({"rank": -1}, "rank", id="rank"),
+    pytest.param({"ridge": -1.0}, "ridge", id="negative-ridge"),
+    pytest.param({"ridge": float("nan")}, "ridge", id="nan-ridge"),
+  ],
+)
+def test_dmd_state_validates_its_parameters(kwargs, match):
+  """A hand-built `DMDState` fails loudly instead of degrading to a silent reuse."""
+  with pytest.raises(ValueError, match=match):
+    DMDState(**kwargs)
+
+
+def test_dmd_config_rejects_an_unknown_precision_at_parse_time():
+  """The config dataclass catches a bad precision while the YAML/CLI values are parsed."""
+  with pytest.raises(ValueError, match="svd_precision"):
+    DMDCalibratorConfig(dmd_svd_precision="typo")
+
+
+def test_load_cache_config_rejects_an_unknown_precision():
+  """The public loader reports the bad precision instead of failing at the first cached step."""
+  with pytest.raises(ValueError, match="svd_precision"):
+    load_cache_config({"cache_config": {"enable_dmd": True, "dmd_svd_precision": "typo"}})
+
+
+@pytest.mark.parametrize("anchors", [(0, 1, 2), (0, 2, 5), (0, 1, 2, 3, 6)])
+def test_dmd_taylor_uses_consecutive_compute_anchors(anchors):
+  """A linear signal stays linear during warmup and after a change of cadence."""
+  state = DMDState()
+  for t in range(anchors[-1] + 1):
+    state.mark_step_begin()
+    if t in anchors:
+      state.update(torch.full((1, 2, 3), float(t)))
+    else:
+      state.approximate()
+  state.mark_step_begin()
+  expected = torch.full((1, 2, 3), float(anchors[-1] + 1))
+  torch.testing.assert_close(state.approximate(), expected)
+
+
+def test_dmd_taylor_keeps_anchors_when_the_input_buffer_is_reused():
+  """Both the value and its slope must survive writes to the caller's tensor."""
+  state = DMDState(history=1)
+  buffer = torch.empty(1, 2, 3)
+  for t in range(3):
+    state.mark_step_begin()
+    state.update(buffer.fill_(t))
+  buffer.fill_(-1)
+  state.mark_step_begin()
+  torch.testing.assert_close(state.approximate(), torch.full_like(buffer, 3.0))
+
+
+def test_dmd_shape_change_resets_snapshots_and_taylor_ladder():
+  """A new shape must drop the old ladder instead of broadcasting stale anchors."""
+  state = DMDState(history=3)
+  for t in range(3):
+    state.mark_step_begin()
+    state.update(torch.full((1, 4, 3), float(t)))
+  state.mark_step_begin()
+  state.update(torch.full((1, 1, 3), 10.0))
+  assert len(state.snapshots) == 1
+  assert state.snapshots[0][1].shape == (1, 1, 3)
+  assert state.state["dY_prev"][0] is None
+  assert state.state["dY_current"][0].shape == (1, 1, 3)
+  torch.testing.assert_close(state.approximate(), torch.full((1, 1, 3), 10.0))
+  for t in range(3):
+    state.mark_step_begin()
+    state.update(torch.full((1, 1, 3), 11.0 + t))
+  state.mark_step_begin()
+  torch.testing.assert_close(state.approximate(), torch.full((1, 1, 3), 14.0))
+
+
+def test_dmd_amplitude_includes_the_newest_snapshot_outside_the_input_span():
+  """The final snapshot adds a new direction that must enter the least-squares fit."""
+  state = DMDState(history=4, rank=1, ridge=0.0)
+  for a, b in [(1, 0), (2, 0), (4, 0), (8, 5)]:
+    state.mark_step_begin()
+    state.update(torch.tensor([a, b] + [0] * 30, dtype=torch.float64))
+  state.mark_step_begin()
+  # X's right singular vector is proportional to [1, 2, 4]. The exact mode
+  # points along X' @ [1, 2, 4] = [42, 20, ...], with eigenvalue 2.
+  mode = torch.tensor([42, 20] + [0] * 30, dtype=torch.float64)
+  projection = mode * ((8 * 42 + 5 * 20) / (42 ** 2 + 20 ** 2))
+  torch.testing.assert_close(state.approximate(), 2 * projection)
+
+
+@pytest.mark.parametrize("width", [3, 1027])
+def test_dmd_oscillatory_batch_at_fractional_horizons(width, monkeypatch):
+  """Reuse each batch item's decay and rotation fit over several skips."""
+  t = torch.arange(width, dtype=torch.float64)
+  basis = torch.stack([torch.ones_like(t), t.cos(), t.sin()], dim=1)
+  rates = torch.tensor([0.96, 0.91], dtype=torch.float64)
+  angles = torch.tensor([0.4, 0.7], dtype=torch.float64)
+
+  def signal(step):
+    phase = angles * step
+    coeffs = torch.stack([rates ** step, phase.cos(), phase.sin()])
+    return (basis @ coeffs).mT
+
+  rows = []
+  lstsq = torch.linalg.lstsq
+
+  def record_rows(modes, target):
+    rows.append(modes.shape[0])
+    return lstsq(modes, target)
+
+  monkeypatch.setattr(torch.linalg, "lstsq", record_rows)
+  # Include a final chunk shorter than the history window.
+  monkeypatch.setattr(dmd_module, "_DMD_CHUNK_ROWS", 512)
+  state = DMDState(history=6, ridge=0.0)
+  for step in range(11):
+    state.mark_step_begin()
+    if step % 2 == 0:
+      state.update(signal(step / 2))
+  for step in (11, 12, 13):
+    state.mark_step_begin()
+    torch.testing.assert_close(state.approximate(), signal(step / 2), rtol=1e-9, atol=1e-9)
+  assert rows == [min(width, state.history)] * 2
+  assert state._fallback_count == 0
