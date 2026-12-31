@@ -667,6 +667,44 @@ def test_svdquant_quantizer_from_smooth_scale_preserves_runtime_and_original_vec
   )
 
 
+def test_svdquant_quantizer_pads_a_partial_weight_group() -> None:
+  """An input width that ends inside a weight group quantizes through the runtime's K padding."""
+
+  for precision, in_features, groups in (
+    ("int4", 32, 2),  # group 64: one real group plus the padding one
+    ("int4", 100, 2),
+    ("nvfp4", 20, 8),
+  ):
+    linear = _make_cpu_linear(in_features, 64)
+    smooth = torch.ones(in_features, dtype=torch.float32)
+    state_dict: dict[str, torch.Tensor] = svdq_quantizer._quantize_from_smooth_scale(
+      linear,
+      smooth,
+      smooth_scale_orig=smooth.clone(),
+      rank=0,
+      precision=precision,
+      device="cpu",
+      torch_dtype=torch.bfloat16,
+      return_state_dict=True,
+      calibrate_precision=_CALIBRATE_PRECISION,
+    )
+    # The runtime pads the input axis to 128, so every family keeps it in whole groups.
+    assert state_dict["qweight"].shape == (128, 64), (precision, in_features)
+    assert state_dict["wscales"].shape == (groups, 128), (precision, in_features)
+    assert state_dict["smooth_factor"].shape == (128, ), (precision, in_features)
+    assert torch.isfinite(state_dict["qweight"].float()).all()
+    module = SVDQW4A4Linear.from_linear(
+      linear,
+      rank=0,
+      precision=precision,
+      torch_dtype=torch.bfloat16,
+      device="cpu",
+    )
+    incompatible = module.load_state_dict(state_dict, strict=True)
+    assert incompatible.missing_keys == []
+    assert incompatible.unexpected_keys == []
+
+
 def test_svdquant_quantizer_state_dict_loads_into_module() -> None:
   linear = _make_cpu_linear(128, 128)
   representative = [

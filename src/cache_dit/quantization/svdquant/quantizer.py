@@ -1250,6 +1250,19 @@ def _quantize_from_smooth_scale(
   smooth_scale = _repair_invalid_scale(smooth_scale.to(device=device, dtype=torch_dtype))
   smooth_scale_orig = _repair_invalid_scale(smooth_scale_orig.to(device=device, dtype=torch_dtype))
 
+  # One weight scale covers a whole group of input channels, and the runtime pads the input axis up
+  # to a multiple of 128 - always a whole number of groups - so a rank-local input width that ends
+  # inside a group is quantizable as soon as the weight axis is padded to a group boundary. Padding
+  # the weight with zeros and the smooth vector with ones is exactly what the runtime applies to
+  # the activations and the stored smooth vector, so the padded groups quantize like empty ones.
+  group_size = _resolve_svdq_group_size(precision)
+  quant_in_features = ((local_in_features + group_size - 1) // group_size) * group_size
+  if quant_in_features != local_in_features:
+    group_pad = quant_in_features - local_in_features
+    weight = F.pad(weight, (0, group_pad))
+    smooth_scale = F.pad(smooth_scale, (0, group_pad), value=1.0)
+    smooth_scale_orig = F.pad(smooth_scale_orig, (0, group_pad), value=1.0)
+
   smoothed_weight = weight.to(dtype=math_dtype) * smooth_scale.to(dtype=math_dtype).unsqueeze(0)
   # NOTE: The SVD decomposition is performed before the padding step, so the low-rank factors
   # are computed for the original weight shape and make it strictly match the math precision.
@@ -1277,26 +1290,26 @@ def _quantize_from_smooth_scale(
   else:
     group_scales = _compute_group_scales(
       residual,
-      group_size=_resolve_svdq_group_size(precision),
+      group_size=group_size,
       **scale_kwargs,
     )
 
   local_bias, _ = SVDQW4A4ShardLinear.resolve_local(linear.bias)
   bias = None if local_bias is None else local_bias.detach().to(device=device, dtype=torch_dtype)
 
-  padded_in = _pad_to_multiple_128(local_in_features)
+  padded_in = _pad_to_multiple_128(quant_in_features)
   padded_out = _pad_to_multiple_128(local_out_features)
-  needs_pad = padded_in != local_in_features or padded_out != local_out_features
+  needs_pad = padded_in != quant_in_features or padded_out != local_out_features
 
   if needs_pad:
     residual = F.pad(residual,
-                     (0, padded_in - local_in_features, 0, padded_out - local_out_features))
-    smooth_scale = F.pad(smooth_scale, (0, padded_in - local_in_features), value=1.0)
-    smooth_scale_orig = F.pad(smooth_scale_orig, (0, padded_in - local_in_features), value=1.0)
+                     (0, padded_in - quant_in_features, 0, padded_out - local_out_features))
+    smooth_scale = F.pad(smooth_scale, (0, padded_in - quant_in_features), value=1.0)
+    smooth_scale_orig = F.pad(smooth_scale_orig, (0, padded_in - quant_in_features), value=1.0)
     if bias is not None:
       bias = F.pad(bias, (0, padded_out - local_out_features))
     if rank > 0:
-      lowrank_down = F.pad(lowrank_down, (0, padded_in - local_in_features))
+      lowrank_down = F.pad(lowrank_down, (0, padded_in - quant_in_features))
       lowrank_up = F.pad(lowrank_up, (0, 0, 0, padded_out - local_out_features))
     if channel_scales is not None:
       channel_scales = F.pad(
@@ -1305,7 +1318,7 @@ def _quantize_from_smooth_scale(
         value=1.0,
       )
     group_scales_pad_out = padded_out - local_out_features
-    group_scales_pad_in = (padded_in - local_in_features) // _resolve_svdq_group_size(precision)
+    group_scales_pad_in = (padded_in - quant_in_features) // group_size
     if group_scales_pad_out > 0 or group_scales_pad_in > 0:
       group_scales = F.pad(
         group_scales,
