@@ -859,11 +859,19 @@ def _conversion_resource_report(
     })
   if getattr(binding, "auto_precision", None) is not None:
     provenance["auto_precision"] = {
-      "format_version": binding.auto_precision["format_version"],
-      "match": binding.auto_precision["match"],
-      "model_class": binding.auto_precision["model"]["class"],
-      "candidate_fingerprint": binding.auto_precision["model"]["candidate_fingerprint"],
-      "source_world_size": binding.auto_precision["topology"]["world_size"],
+      "format_version":
+      binding.auto_precision["format_version"],
+      "match":
+      binding.auto_precision["match"],
+      "model_class":
+      binding.auto_precision["model"]["class"],
+      "candidate_fingerprint":
+      binding.auto_precision["model"]["candidate_fingerprint"],
+      "source_world_size":
+      (int(binding.auto_precision_source_world_size) if binding.auto_precision_source_world_size
+       is not None else int(binding.auto_precision["topology"]["world_size"])),
+      "checkpoint_world_size":
+      int(binding.auto_precision["topology"]["world_size"]),
     }
   return {
     "source_bytes":

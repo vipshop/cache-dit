@@ -36,6 +36,7 @@ class StreamingExactResolution(NamedTuple):
 
   targets: dict[str, str]
   recorded_plan: dict[str, Any]
+  source_world_size: int
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -395,8 +396,8 @@ def resolve_streaming_exact_plan(
   :param linears: The same ordinary-Linear entries used by the streaming binding.
   :param config: Effective native quantization configuration.
   :param tp_size: Target baked TP degree.
-  :returns: Complete exact target mapping for every generic streaming Linear plus the strict plan
-    recorded in the component manifest.
+  :returns: Complete exact target mapping for every generic streaming Linear, the strict plan
+    recorded in the component manifest, and the source plan's topology world size.
   """
 
   resolved = validate_streaming_exact_plan(plan)
@@ -445,4 +446,5 @@ def resolve_streaming_exact_plan(
                                             shell=shell,
                                             config=config,
                                             tp_size=tp_size),
+    source_world_size=int(world_size),
   )

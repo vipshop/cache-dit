@@ -553,6 +553,7 @@ class ComponentBinding:
   tp_size: int
   tp_rank: int
   auto_precision: Mapping[str, Any] | None = None
+  auto_precision_source_world_size: int | None = None
 
   def records(self) -> tuple[BindingRecord, ...]:
     """:returns: Flattened unified binding records in job order."""
@@ -1170,6 +1171,7 @@ def build_binding(
       raise ValueError(f"TensorParallelLinear at {module_name!r} does not wrap nn.Linear; "
                        "streaming conversion supports plain nn.Linear layers only.")
   recorded_auto_precision: dict[str, Any] | None = None
+  recorded_source_world_size: int | None = None
   if exact_plan is not None:
     if exact_targets is not None:
       raise ValueError("exact_targets and exact_plan cannot be combined.")
@@ -1182,6 +1184,7 @@ def build_binding(
     )
     exact_targets = resolution.targets
     recorded_auto_precision = resolution.recorded_plan
+    recorded_source_world_size = resolution.source_world_size
   for path in plan_layers:
     raw_layer = plan_layers[path]
     if path:
@@ -1592,4 +1595,5 @@ def build_binding(
     tp_size=tp_size,
     tp_rank=tp_rank,
     auto_precision=dict(recorded_auto_precision) if recorded_auto_precision is not None else None,
+    auto_precision_source_world_size=recorded_source_world_size,
   )

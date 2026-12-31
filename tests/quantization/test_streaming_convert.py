@@ -867,6 +867,7 @@ def test_ap_exact_plan_replays_only_plain_linears_and_binds_resume_digest(tmp_pa
   assert "proj_out" not in binding.native_layers
   assert binding.native_layers["proj_in"]["type"] == "QW8A16Linear"
   assert binding.auto_precision["high_layers"] == high
+  assert binding.auto_precision_source_world_size == 1
   changed_report = json.loads(json.dumps(plan))
   changed_report["report"]["policy"] = "fixed_role"
   changed = build_binding(
@@ -2539,6 +2540,8 @@ def test_streaming_ap_exact_plan_tp2_load_resources_and_resume(tmp_path: Path) -
   assert aggregate["timing"]["quantization_seconds"] > 0
   assert aggregate["provenance"]["backend"] == "CACHE_DIT"
   assert aggregate["provenance"]["auto_precision"]["match"] == "exact"
+  assert aggregate["provenance"]["auto_precision"]["source_world_size"] == 1
+  assert aggregate["provenance"]["auto_precision"]["checkpoint_world_size"] == 2
   assert aggregate["resume_invocations"] == 0
   top_manifest = _read_json(root / "quant_manifest.json")
   assert top_manifest["streaming_report"] == "streaming_report.json"

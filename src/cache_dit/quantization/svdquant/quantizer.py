@@ -102,7 +102,9 @@ def validate_linear_geometry(
   """Validate that a linear layer carries a rank legal for its SVDQ family.
 
   The allowed ranks come from the single `config.SVDQ_FAMILY_RANKS` authority, so
-  configuration validation and per-layer selection never disagree.
+  configuration validation and per-layer selection never disagree. Weight group alignment
+  of `in_features` is not a rank constraint and is absorbed by the runtime K padding in
+  `_quantize_from_smooth_scale`.
 
   :param in_features: Logical input width of the candidate linear layer.
   :param out_features: Logical output width of the candidate linear layer.
@@ -1201,7 +1203,13 @@ def _quantize_from_smooth_scale(
   svd_refine_iters: int = 0,
   smooth_pre_sliced: bool = False,
 ) -> SVDQW4A4Linear | dict[str, torch.Tensor]:
-  """Quantize a linear layer from an explicitly resolved runtime smooth vector."""
+  """Quantize a linear layer from an explicitly resolved runtime smooth vector.
+
+  An input width that is not a multiple of the family's weight group size is aligned up to a whole
+  number of groups before smoothing, low-rank decomposition and group scale computation (zeros for
+  the weight, ones for the smooth vectors), matching the runtime K padding; it produces the same
+  packed tensors as an explicitly zero-padded group-aligned weight.
+  """
 
   if _normalize_svdq_precision(precision) in ("w1a4", "w2a4", "w3a4"):
     raise ValueError("Packed W1/W2/W3 must use quantize_svdq_wNaN, not the W4A4 quantizer.")
@@ -1264,9 +1272,9 @@ def _quantize_from_smooth_scale(
     smooth_scale_orig = F.pad(smooth_scale_orig, (0, group_pad), value=1.0)
 
   smoothed_weight = weight.to(dtype=math_dtype) * smooth_scale.to(dtype=math_dtype).unsqueeze(0)
-  # NOTE: The SVD decomposition is performed before the padding step, so the low-rank factors
-  # are computed for the original weight shape and make it strictly match the math precision.
-  # The padding below is applied afterwards to ensure compatibility with hardware constraints.
+  # NOTE: The SVD decomposition runs after group alignment (which leaves the Gram matrix
+  # unchanged) and before the 128-multiple runtime padding, so the low-rank factors match
+  # the unpadded math precision. Padding to 128 is applied afterwards for hardware kernels.
   lowrank_down, lowrank_up, residual = _refine_lowrank_split(
     smoothed_weight,
     rank,

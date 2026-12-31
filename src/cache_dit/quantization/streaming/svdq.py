@@ -487,6 +487,9 @@ def svdq_rowwise_bias_record(
   wrapper. The family layout of the runtime module's own bias parameter (the W4A4 packers permute
   it into the warp scale layout) is therefore never a checkpoint layout for a rowwise layer: a
   rowwise record carries the logical local bias, zero padded to the padded output width.
+  Only native TP checkpoints have ``shard_mode == "row"`` (``tp_size > 1`` and ``tp_mode ==
+  "native"``), so the loader always consumes this record through ``RowParallelLinear`` and
+  never through an unwrapped SVDQ module.
 
   :param bias: Logical rank-local source bias, shaped ``[local_out_features]``.
   :param local_out_features: Logical local output width of the layer.

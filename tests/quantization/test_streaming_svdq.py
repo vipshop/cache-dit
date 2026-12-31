@@ -1551,11 +1551,12 @@ def _stored_svdq_buffer(component_dir: Path, key: str) -> torch.Tensor:
 
 
 @pytest.mark.parametrize("quant_type", ("svdq_int4_r32_dq", "svdq_nvfp4_r32_dq", "svdq_fp8_r32_dq"))
-def test_streaming_svdq_rowwise_layer_records_the_wrapper_bias(tmp_path: Path,
-                                                               quant_type: str) -> None:
+@pytest.mark.parametrize(("dim", "hidden"), ((128, 256), (96, 192)))
+def test_streaming_svdq_rowwise_layer_records_the_wrapper_bias(tmp_path: Path, quant_type: str,
+                                                               dim: int, hidden: int) -> None:
   """A rowwise SVDQ layer records its wrapper's logical bias, zero padded to the family width."""
 
-  dim, hidden, tp_size = 128, 256, 2
+  tp_size = 2
   root = tmp_path / "model"
   model = _write_tp_source_model(root, dim=dim, hidden=hidden)
   plan = _toy_tp_plan(model, tp_size)
@@ -1579,6 +1580,7 @@ def test_streaming_svdq_rowwise_layer_records_the_wrapper_bias(tmp_path: Path,
       # The checkpoint vector is the logical output vector first, then zero padding up to the
       # family's padded width the buffer spec records.
       source_bias = model.get_submodule(path).bias.detach()
+      assert stored.numel() == ((dim + 127) // 128) * 128, key
       assert stored.numel() >= int(source_bias.numel())
       assert torch.equal(stored[:source_bias.numel()].float(), source_bias.float()), key
       assert not stored[source_bias.numel():].float().any(), key
