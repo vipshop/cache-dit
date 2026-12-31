@@ -11,10 +11,16 @@ Environment inputs:
 - ``TP``: TP degree baked into the checkpoint.
 - ``SKIP_CONVERT``: load an existing checkpoint without converting again.
 - ``RESUME``: pass ``--resume`` to the converter.
+- ``CALIBRATION_INPUT_SEED``: optional calibration batch seed override (defaults to ``INPUT_SEED``).
+- ``VERIFY``: when ``1`` (default), load the checkpoint and compare against online PTQ from the
+  same ``SIDECAR_DIR``; set ``0`` when only producing a sidecar.
+- ``SAVE_STATE``: when ``1``, also write the loaded ``state_dict()`` tensors to
+  ``RESULT_DIR/loaded_state_rank<r>.safetensors`` for cross-run comparison.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
@@ -92,9 +98,57 @@ def _float_model(root: Path, *, tp_size: int, device: torch.device):
   return model
 
 
-def _calibration_batch(device: torch.device):
+def _input_seed_from_env(env: Mapping[str, str]) -> int:
+  """Return the calibration seed from ``env`` (``CALIBRATION_INPUT_SEED`` or ``INPUT_SEED``)."""
+
+  raw = env.get("CALIBRATION_INPUT_SEED")
+  if raw is None or str(raw).strip() == "":
+    return INPUT_SEED
+  return int(raw)
+
+
+def _converter_argv(
+  test_root: Path,
+  sidecar_dir: Path,
+  quant_type: str,
+  device: torch.device | str,
+  world_size: int,
+  *,
+  resume: bool,
+  shard: str,
+) -> list[str]:
+  """Build the converter argv for one worker rank (pure, unit-testable without CUDA)."""
+
+  argv = [
+    str(test_root),
+    "--save-dir",
+    str(test_root),
+    "--quantize-config",
+    f"{quant_type},backend=cache_dit,regional_quantize=false",
+    "--svdq-config",
+    f"calibration_spans_path={sidecar_dir}",
+    "--streaming",
+    "--streaming-output-shard-size",
+    str(shard),
+    "--device",
+    str(device),
+  ]
+  if int(world_size) > 1:
+    argv.extend(["--parallel-config", f"tp={int(world_size)}"])
+  if resume:
+    argv.append("--resume")
+  return argv
+
+
+def _online_svdq_kwargs(sidecar_dir: Path) -> dict[str, str]:
+  """Return the sidecar kwargs for the online PTQ reference (same sidecar as streaming)."""
+
+  return {"calibration_spans_path": str(sidecar_dir)}
+
+
+def _calibration_batch(device: torch.device, seed: int | None = None):
   generator = torch.Generator(device=device)
-  generator.manual_seed(INPUT_SEED)
+  generator.manual_seed(INPUT_SEED if seed is None else int(seed))
   return torch.randn(2, 5, 64, dtype=torch.bfloat16, device=device, generator=generator) * 0.25
 
 
@@ -104,16 +158,17 @@ def _produce_sidecar(root: Path, sidecar_dir: Path, *, tp_size: int, device: tor
 
   quant_type = os.environ["QUANT_TYPE"]
   model = _float_model(root, tp_size=tp_size, device=device)
+  seed = _input_seed_from_env(os.environ)
 
   def calibrate(module=None, **kwargs):
     with torch.no_grad():
-      module(_calibration_batch(device))
+      module(_calibration_batch(device, seed=seed))
 
   producer_config = QuantizeConfig(
     backend="cache_dit",
     quant_type=quant_type,
     calibrate_fn=calibrate,
-    serialize_to=str(sidecar_dir.parent / "producer-scratch"),
+    serialize_to=str(sidecar_dir.parent / f"producer-scratch-{sidecar_dir.name}"),
     regional_quantize=False,
     exclude_layers=[],
   )
@@ -142,27 +197,24 @@ def main() -> None:
       summary = _produce_sidecar(test_root, sidecar_dir, tp_size=world_size, device=device)
       result["sidecar_digest"] = summary["sidecar_digest"]
       result["sidecar_layers"] = summary["layer_count"]
+    else:
+      from cache_dit.quantization.svdquant.calibration_spans import calibration_spans_sha256
+
+      result["sidecar_digest"] = calibration_spans_sha256(str(sidecar_dir))
     if os.environ.get("SKIP_CONVERT") != "1":
-      argv = [
-        str(test_root),
-        "--save-dir",
-        str(test_root),
-        "--quantize-config",
-        f"{quant_type},backend=cache_dit,regional_quantize=false",
-        "--svdq-config",
-        f"calibration_spans_path={sidecar_dir}",
-        "--streaming",
-        "--streaming-output-shard-size",
-        os.environ.get("SHARD", "4096"),
-        "--device",
-        str(device),
-      ]
-      if world_size > 1:
-        argv.extend(["--parallel-config", f"tp={world_size}"])
-      if os.environ.get("RESUME") == "1":
-        argv.append("--resume")
+      argv = _converter_argv(
+        test_root,
+        sidecar_dir,
+        quant_type,
+        device,
+        world_size,
+        resume=os.environ.get("RESUME") == "1",
+        shard=os.environ.get("SHARD", "4096"),
+      )
       converter.entrypoint(argv, planner_allowlist=_planner_allowlist())
     result["ok"] = True
+    if os.environ.get("VERIFY", "1") != "1":
+      return
     from cache_dit.quantization.serialization import (
       component_checkpoint_dir,
       load_quantized_pipeline_components,
@@ -201,12 +253,20 @@ def main() -> None:
       quant_type=quant_type,
       regional_quantize=False,
       exclude_layers=[],
-      svdq_kwargs={"calibration_spans_path": str(sidecar_dir)},
+      svdq_kwargs=_online_svdq_kwargs(sidecar_dir),
     )
     online_model = _float_model(test_root, tp_size=world_size, device=device)
     online = cache_dit.quantize(online_model, reference_config)
     online_state = online.state_dict()
     stream_state = loaded.state_dict()
+    if os.environ.get("SAVE_STATE") == "1":
+      from safetensors.torch import save_file
+
+      result_dir.mkdir(parents=True, exist_ok=True)
+      save_file({
+        key: value.detach().to("cpu").contiguous()
+        for key, value in stream_state.items()
+      }, str(result_dir / f"loaded_state_rank{rank}.safetensors"))
     keys_match = set(online_state) == set(stream_state)
     mismatches = []
     compared = 0

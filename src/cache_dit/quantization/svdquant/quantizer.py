@@ -901,10 +901,10 @@ def compute_svdq_activation_span(
 ) -> torch.Tensor:
   """Return the per-input-channel activation span of one local activation batch.
 
-  The span is the exact absolute maximum per input channel, accumulated in a dtype that can only
-  be wider than the observation. It is the single span formula a calibration sidecar producer and
-  an online activation hook have to agree on: for an activation whose channels are never rounded
-  below `math_dtype`, `torch.equal` between both paths holds by construction.
+  The span is the absolute maximum per input channel, accumulated in ``math_dtype``. This is a
+  small public/testable helper for the abs-max reduction: production collection uses
+  ``SVDQPTQCalibrator``/``_compute_batch_activation_span`` (W4A4, casting to ``torch_dtype`` first)
+  and ``wNaN`` hook collectors (non-W4A4, native activation dtype) directly.
 
   :param x_local: Local activation tensor whose last dimension indexes the layer input channels.
     A ``DTensor`` must be unwrapped by the caller (`x_local.to_local()`) so the span arithmetic

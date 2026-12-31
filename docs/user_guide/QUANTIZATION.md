@@ -1485,12 +1485,14 @@ transformer = cache_dit.quantize(transformer, quant_config)
   (bitwise-identical `state_dict()`) and quantizes the same layers, because the producer reuses the
   online collectors.
 - The sidecar must be built for the same quant family (alias spellings interchange), rank,
-  `calibrate_precision`, calibration dtypes and parallel topology as the consuming run; every
-  mismatch fails closed before a layer is quantized.
+  `calibrate_precision`, calibration dtypes and parallel topology as the consuming run; non-W4A4
+  spans must also carry the model's activation dtype (a BF16 sidecar is rejected for an FP32
+  model). Every mismatch fails closed before a layer is quantized.
 - A checkpoint never records the sidecar directory. `quant_config.json` and the safetensors
   metadata strip `calibration_spans_path` and record `calibration_spans_sha256` (the sidecar content
-  digest) instead, so `cache_dit.load(transformer, path)` works after the sidecar directory is
-  deleted.
+  digest) instead, so `cache_dit.load(transformer, path)` and — for component/pipeline saves made
+  with `save_quantized_component`/`save_quantized_pipeline` — `load_quantized_component` and
+  `load_quantized_pipeline_components` all work after the sidecar directory is deleted.
 
 ### SVDQ-FP8 checkpoint save/load
 
@@ -2049,9 +2051,16 @@ Supported conversion paths:
 - TorchAO: `float8_per_row`, `float8_per_tensor`, `float8_per_block`, `float8_weight_only`, `nvfp4`, and `nvfp4_weight_only`.
 - Cache-DiT native: the three `float8_*` types, `float8_weight_only`, and native
   `nvfp4`/`nvfp4_weight_only` with `backend=cache_dit`.
-- SVDQ: dynamic quantization types ending in `_dq`, without calibration data. PTQ still uses the Python calibration workflow because the converter has no calibration callback.
+- SVDQ: dynamic quantization types ending in `_dq` without calibration data, plus post-training
+  quantization for all canonical PTQ families under `--streaming` when `--svdq-config
+  calibration_spans_path=<dir>` points to a compatible sidecar produced by
+  `build_svdq_calibration_spans`. Non-streaming offline SVDQ PTQ, streaming PTQ without a sidecar and
+  `smooth_strategy=few_shot` are rejected cleanly at the CLI gate with exit 2 (online Python PTQ
+  continues to use `calibrate_fn`). SVDQ streaming rejects `--auto-precision-plan`/`exact_targets`
+  and `tp_path="legacy"`; `tp=1` (with or without `--parallel-config tp=1`) expects a
+  `tp_path="none"` sidecar, and `tp=N` (`N>1`) expects `tp_path="native"` with matching `tp_size`.
 
-TorchAO INT8/INT4, MXFP4, and SVDQ `smooth_strategy=few_shot` are rejected by this checkpoint workflow. TorchAO and native FP8/NVFP4 checkpoints support TP and CP+TP: loading densifies the quantized linears, the regular TP plan shards the bf16 weights, and each rank then re-quantizes its local shard, so the shard-level scales can differ slightly from a single-GPU conversion.
+TorchAO INT8/INT4, MXFP4, non-streaming or sidecar-less SVDQ PTQ, and SVDQ `smooth_strategy=few_shot` are rejected by this checkpoint workflow. TorchAO and native FP8/NVFP4 checkpoints support TP and CP+TP: loading densifies the quantized linears, the regular TP plan shards the bf16 weights, and each rank then re-quantizes its local shard, so the shard-level scales can differ slightly from a single-GPU conversion.
 
 Passing `--parallel-config 'tp=N'` to the converter bakes that layout in instead: the transformer is sharded first, each rank quantizes its own local shard, and the checkpoint stores per-rank slices under `cache_dit_quant/transformer/tp{N}/rank{R}/` plus the layer plan in the component manifest. Loading such a checkpoint skips densification, re-quantization and planner replay, and only restores the slices, so startup no longer pays the per-layer quantization cost. Workers start automatically, so no manual `torchrun` is required. This baked path supports TorchAO NVFP4 checkpoints, native cache-dit FP8 (`float8_per_row`/`float8_per_tensor`/`float8_per_block`/`float8_weight_only`) and native NVFP4 (`nvfp4`/`nvfp4_weight_only`) checkpoints, and SVDQ DQ checkpoints of every canonical family (`svdq_int4_r*_dq`, `svdq_nvfp4_r*_dq`, `svdq_fp8_r*_dq`/`svdq_w8a8_r*_dq`, `svdq_w4a8_r*_dq`, `svdq_w6a6_r*_dq`/`svdq_fp6_r*_dq`, `svdq_w1a4_r*_dq`, `svdq_w2a4_r*_dq`, `svdq_w3a4_r*_dq`); other types keep the runtime TP path below. The checkpoint is bound to its TP degree: serving with another `tp` fails with an explicit error, while context parallelism stays a runtime choice (`--parallel-config 'ulysses=2,tp=2'`).
 
@@ -2073,7 +2082,9 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 | `--device` | no | `cuda` | Device used for quantization. |
 | `--parallel-config` | no | — | Bake a tensor-parallel layout into the checkpoint, for example `tp=2`. Only `tp` is accepted here; `ulysses`/`ring` and the VAE/text-encoder degrees are runtime-only. Turned into a per-rank checkpoint that must be served with the same `tp`. |
 | `--launcher` | no | `auto` | How TP conversion workers start when the command is not already under `torchrun`: `auto` and `local` both spawn one process per rank. |
-| `--svdq-config` | no | — | SVDQ options as `k=v,k=v`. Offline conversion accepts DQ only; `few_shot` cannot be serialized. |
+| `--svdq-config` | no | — | SVDQ options as `k=v,k=v`. DQ needs no sidecar; `--streaming` PTQ accepts `calibration_spans_path=<dir>` from `build_svdq_calibration_spans`. Non-streaming PTQ and `few_shot` are not supported. |
+| `--streaming` | no | `false` | Convert bounded-memory from safetensors slices with journals (supports SVDQ DQ and sidecar SVDQ PTQ). Requires `--save-dir` equal to `MODEL_DIR` and `--torch-dtype bfloat16`. |
+| `--resume` | no | `false` | With `--streaming`, resume an incomplete conversion after journal/digest validation (including `sidecar` digest for PTQ). |
 | `--verbose` | no | `false` | Print detailed per-layer quantization information. |
 
 `--model-path` and `--quant-type` remain as deprecated aliases for the positional model directory and `--quantize-config`. Do not combine the old and new spellings.
@@ -2263,19 +2274,25 @@ Sidecar topology must match the conversion:
 
 | conversion | accepted `tp_path` | requirement |
 |---|---|---|
-| `--streaming` without `--parallel-config` | `none` (or a single-rank `native`) | `tp_size == 1` |
-| `--streaming --parallel-config tp=N` | `native` | `tp_size == N`, `tp_group_ranks == [0, ..., N-1]` |
-| `tp_path="legacy"` with `tp=N` | rejected | streaming writes native per-rank checkpoints |
+| `--streaming` without `--parallel-config`, or with `--parallel-config tp=1` | `none` | `tp_size == 1`, `tp_group_ranks == [0]` |
+| `--streaming --parallel-config tp=N` (`N > 1`) | `native` | `tp_size == N`, `tp_group_ranks == [0, ..., N-1]` |
+| `tp_path="legacy"` (any `tp`) | rejected | `legacy` never streams; streaming writes native per-rank checkpoints |
 
 On top of the topology the manifest has to describe the same quantization the run would have done:
 quant family (alias spellings interchange, so a `w8a8` sidecar serves an `fp8` run of the same
 rank), rank, `smooth_strategy="activation"`, `calibrate_precision`, the resolved span dtypes from
-the run's calibration device, and `alpha=0.5`. Every target layer must be present and observed; a
-layer the calibration never saw fails closed with the layer named instead of being silently skipped.
+the run's calibration device, and `alpha=0.5`. Non-W4A4 sidecars store spans in the model's native
+activation dtype, so a BF16 sidecar is rejected for an FP32 consumer (and vice versa); W4A4 sidecars
+store spans in the calibration `math_dtype` (`torch_dtype` for `calibrate_precision="low"`, float32
+for `"medium"`/`"high"`). Every target layer must be present and observed; a layer the calibration
+never saw fails closed with the layer named instead of being silently skipped.
 
 Streaming PTQ also requires exactly one transformer component: a sidecar covers the layers of one
-module. Colwise layers still get their shared weight span from the one-time span phase, so the
-conversion phase issues no collective and an asymmetric `--resume` stays deadlock-free. The journal
+module. Both sidecar preflight steps run under the streaming phase error synchronizer, and every
+rank must hold the same sidecar content digest before the weight-span or resume phases, so a
+rank-local sidecar failure or cross-rank sidecar mismatch fails on all ranks instead of deadlocking.
+Colwise layers still get their shared weight span from the one-time span phase, so the conversion
+phase issues no collective and an asymmetric `--resume` stays deadlock-free. The journal
 records the sidecar content digest as `digests.sidecar` and `--resume` compares it before any
 per-tensor work, so resuming a partially converted directory against another sidecar raises
 `Resume sidecar mismatch`. Because the digest covers the manifest and the rank-file hashes and
@@ -2294,8 +2311,11 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev-staging \
 ```
 
 Inference never needs the sidecar: the packed tensors are self-contained, so deleting the sidecar
-directory before loading the checkpoint is supported. The same holds for online PTQ checkpoints
-(see [Calibration-span sidecars](#calibration-span-sidecars)).
+directory before loading the checkpoint is supported — for streaming PTQ checkpoints (loaded via
+`cache_dit.load`, `load_quantized_component` or `load_quantized_pipeline_components`) and for online
+sidecar PTQ checkpoints saved with `save_quantized_component`/`save_quantized_pipeline` (loaded via
+`load_quantized_component` or `load_quantized_pipeline_components`), as well as direct `load_svdq`
+monolithic checkpoints (see [Calibration-span sidecars](#calibration-span-sidecars)).
 
 ### Copy and in-place conversion
 

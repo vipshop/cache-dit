@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -584,14 +585,12 @@ def test_preflight_rejects_a_sidecar_for_another_topology_or_layer(tmp_path: Pat
                                      tp_group_ranks=[0],
                                      device=torch.device("cpu"))
   with pytest.raises(ValueError, match="local span"):
-    tampered = sidecar_dir / "global-manifest.json"
     manifest = json.loads((sidecar_dir / SVDQ_CALIBRATION_SPANS_MANIFEST).read_text("utf-8"))
     manifest["layers"]["blocks.0.mlp.fc1"]["span_width_kind"] = "global"
     tampered_sidecar = tmp_path / "global-sidecar"
     shutil.copytree(sidecar_dir, tampered_sidecar)
     (tampered_sidecar / SVDQ_CALIBRATION_SPANS_MANIFEST).write_text(json.dumps(manifest),
                                                                     encoding="utf-8")
-    del tampered
     preflight_streaming_svdq_sidecar(str(tampered_sidecar),
                                      config,
                                      layers=layers,
@@ -775,12 +774,593 @@ def test_streamed_svdq_module_uses_the_context_span(tmp_path: Path) -> None:
                            bias=job.has_bias,
                            dtype=torch.bfloat16)
   provider = SidecarSpanProvider(str(sidecar_dir), tp_rank=0)
-  context = SvdqJobContext(config=config, spans=provider).__class__(config=config,
-                                                                    spans=provider,
-                                                                    component="transformer")
+  context = SvdqJobContext(config=config, spans=provider, component="transformer")
   module = _svdq_quantized_module(job, linear, context, torch.device("cpu"))
   assert module.__class__.__name__.startswith("SVDQ")
   # Without a provider the PTQ layer cannot be quantized: it needs an activation span.
   with pytest.raises(ValueError, match="requires representative activations|activation_span"):
     _svdq_quantized_module(job, linear, SvdqJobContext(config=config, component="transformer"),
                            torch.device("cpu"))
+
+
+# TP2 binding geometry, loader without sidecar, CLI gates and sidecar collective sync
+
+
+def _write_top_manifest_for_component(root: Path, component_dir: Path, cls_ref: str) -> None:
+  rel_dir = component_dir.relative_to(root).as_posix()
+  (root / "quant_manifest.json").write_text(
+    json.dumps({
+      "format": "cache_dit_quantized_pipeline",
+      "version": 1,
+      "pipeline_class": "cache_dit_test.DummyPipeline",
+      "source_model": str(root),
+      "components": {
+        "transformer": {
+          "manifest": f"{rel_dir}/component_manifest.json",
+          "config": f"{rel_dir}/config.json",
+          "class": cls_ref,
+          "serialization": "svdq",
+          "tp_sharded": False,
+        }
+      },
+      "local_components": ["transformer"],
+      "tp_size": 1,
+    }),
+    encoding="utf-8",
+  )
+
+
+@pytest.mark.parametrize(
+  "quant_type",
+  ("svdq_int4_r32", "svdq_nvfp4_r32", "svdq_fp8_r32", "svdq_w4a8_r32", "svdq_w2a4_r32"),
+)
+@pytest.mark.parametrize(("dim", "hidden"), ((96, 96), (192, 96)))
+def test_ptq_build_binding_expected_geometry_every_tp_rank(
+  tmp_path: Path,
+  quant_type: str,
+  dim: int,
+  hidden: int,
+) -> None:
+  """TP2 PTQ bindings predict every rank's padded geometry for group-aligned and partial K."""
+
+  from tests.quantization.test_streaming_svdq import (
+    _local_tp_shell,
+    _toy_tp_plan,
+    _write_tp_source_model,
+  )
+
+  root = tmp_path / "tp-model"
+  model = _write_tp_source_model(root, dim=dim, hidden=hidden)
+  plan = _toy_tp_plan(model, 2)
+  sidecar_dir = tmp_path / "tp-sidecar"
+
+  def calibrate(model=None, **kwargs):
+    with torch.no_grad():
+      model(torch.randn(2, 4, dim, dtype=torch.bfloat16))
+
+  producer_cfg = QuantizeConfig(backend="cache_dit",
+                                quant_type=quant_type,
+                                calibrate_fn=calibrate,
+                                serialize_to=str(tmp_path / "tp-producer"),
+                                regional_quantize=False,
+                                exclude_layers=[],
+                                svdq_kwargs={"quantize_device": "cpu"})
+  build_svdq_calibration_spans(model, producer_cfg, calibrate, str(sidecar_dir))
+  config = _streaming_config(quant_type, sidecar_dir)
+  index = SourceWeightIndex.load(root / "transformer")
+  bindings = {}
+  for tp_rank in (0, 1):
+    bindings[tp_rank] = build_binding(
+      component="transformer",
+      shell=_local_tp_shell(dim=dim, hidden=hidden, plan=plan, tp_size=2, tp_rank=tp_rank),
+      config=config,
+      source_index=index,
+      tp_plan=plan,
+      tp_size=2,
+      tp_rank=tp_rank,
+      torch_dtype=torch.bfloat16,
+    )
+  assert bindings[0].structural_digests() == bindings[1].structural_digests()
+  for binding in bindings.values():
+    for other_rank, other in bindings.items():
+      assert binding.expected_geometry(other_rank) == other.geometry_summary()
+
+
+def _run_cpu_dequant_forward(module: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
+  """Run the module's full block forward on CPU from each SVDQ layer's dequantized weight.
+
+  SVDQ fused forward kernels only ship for CUDA sm120+, so the pure-torch `linear` pass uses the
+  loaded module's real packed weights/scales/low-rank factors via `dequantize_weight()`.
+  """
+
+  for sub in module.modules():
+    if callable(getattr(sub, "dequantize_weight", None)):
+      weight = sub.dequantize_weight()
+      if hasattr(sub, "in_features") and weight.shape[1] != int(sub.in_features):
+        weight = weight[:, :int(sub.in_features)]
+      if hasattr(sub, "out_features") and weight.shape[0] != int(sub.out_features):
+        weight = weight[:int(sub.out_features)]
+      bias = getattr(sub, "bias", None)
+      if bias is not None:
+        bias = bias[:weight.shape[0]]
+
+      def _forward(inp, _weight=weight, _bias=bias):
+        return torch.nn.functional.linear(
+          inp.float(), _weight.to(device=inp.device, dtype=torch.float32),
+          (None if _bias is None else _bias.to(device=inp.device, dtype=torch.float32))).to(
+            dtype=inp.dtype)
+
+      sub.forward = _forward
+  with torch.no_grad():
+    return module(x)
+
+
+def test_streamed_ptq_pipeline_loader_runs_after_sidecar_deletion(tmp_path: Path) -> None:
+  """Streaming PTQ checkpoints load via component and pipeline loaders without the sidecar."""
+
+  from cache_dit.quantization.serialization import (
+    _class_ref,
+    load_quantized_pipeline_components,
+  )
+
+  component_dir, _stats, extra = _stream_component(tmp_path, "svdq_w4a8_r32")
+  root = extra["root"]
+  provider = extra["provider"]
+  _write_top_manifest_for_component(root, component_dir, _class_ref(StreamingToyTransformer))
+
+  cls = StreamingToyTransformer
+  shell_cfg = _load_component_config(cls, root / "transformer" / "config.json")
+  shell = _build_component_shell(cls, shell_cfg).to(dtype=torch.bfloat16)
+  reference = load_quantized_component(shell, component_dir, device=torch.device("cpu"))
+  x = torch.randn(2, 5, TOY_DIM, dtype=torch.bfloat16)
+  reference_out = _run_cpu_dequant_forward(reference, x)
+
+  shutil.rmtree(provider.sidecar_dir)
+  loaded_components = load_quantized_pipeline_components(root, device=torch.device("cpu"))
+  loaded = loaded_components["transformer"]
+  fresh_shell = _build_component_shell(cls, shell_cfg).to(dtype=torch.bfloat16)
+  loaded_direct = load_quantized_component(fresh_shell, component_dir, device=torch.device("cpu"))
+  for name, module in (("pipeline", loaded), ("component", loaded_direct)):
+    for key, tensor in reference.state_dict().items():
+      assert torch.equal(tensor, module.state_dict()[key]), (name, key)
+    assert torch.equal(_run_cpu_dequant_forward(module, x), reference_out), name
+
+
+@pytest.mark.parametrize("quant_type", ("svdq_w4a8_r32", "svdq_fp8_r32"))
+def test_non_streaming_component_and_pipeline_loaders_skip_sidecar_after_save(
+  tmp_path: Path,
+  quant_type: str,
+) -> None:
+  """`save_quantized_component`/`save_quantized_pipeline` style saves load without the sidecar."""
+
+  import cache_dit
+  from cache_dit.quantization.serialization import (
+    _class_ref,
+    _save_component_config,
+    load_quantized_pipeline_components,
+    save_quantized_component,
+  )
+
+  sidecar_dir, _summary = _sidecar_for_toy(tmp_path, quant_type)
+  root = tmp_path / f"{quant_type}-ckpt-root"
+  component_dir = root / "cache_dit_quant" / "transformer"
+  ckpt_file = component_dir / f"{quant_type}.safetensors"
+  cfg = QuantizeConfig(
+    backend="cache_dit",
+    quant_type=quant_type,
+    serialize_to=str(ckpt_file),
+    regional_quantize=False,
+    exclude_layers=[],
+    svdq_kwargs={
+      "quantize_device": "cpu",
+      "calibration_spans_path": str(sidecar_dir)
+    },
+  )
+  quantized = cache_dit.quantize(_toy_model(), cfg)
+  save_quantized_component(quantized, component_dir, "transformer", cfg)
+  _save_component_config(quantized, component_dir)
+  _write_top_manifest_for_component(root, component_dir, _class_ref(type(quantized)))
+  shutil.rmtree(sidecar_dir)
+
+  cls = StreamingToyTransformer
+  shell_cfg = _load_component_config(cls, component_dir / "config.json")
+  shell = _build_component_shell(cls, shell_cfg).to(dtype=torch.bfloat16)
+  direct = load_quantized_component(shell, component_dir, device=torch.device("cpu"))
+  piped = load_quantized_pipeline_components(root, device=torch.device("cpu"))["transformer"]
+  x = torch.randn(2, 5, TOY_DIM, dtype=torch.bfloat16)
+  expected_out = _run_cpu_dequant_forward(quantized, x)
+  for loaded in (direct, piped):
+    for key, tensor in quantized.state_dict().items():
+      assert torch.equal(tensor, loaded.state_dict()[key]), (quant_type, key)
+    assert torch.equal(_run_cpu_dequant_forward(loaded, x), expected_out), quant_type
+
+
+def _sidecar_for_toy(tmp_path: Path, quant_type: str) -> tuple[Path, dict]:
+  sidecar_dir = tmp_path / f"toy-sidecar-{quant_type}"
+  summary = build_svdq_calibration_spans(_toy_model(), _producer_config(quant_type, tmp_path),
+                                         _calibrate, str(sidecar_dir))
+  return sidecar_dir, summary
+
+
+def test_sidecar_preflights_use_sync_phase_labels_and_consensus(monkeypatch,
+                                                                tmp_path: Path) -> None:
+  """Both sidecar preflight helpers run through `_sync_phase` and check digest consensus."""
+
+  from cache_dit.quantization.streaming import runner as runner_mod
+  from cache_dit.quantization.streaming.runner import (
+    _consensus_sidecar_digest,
+    _open_streaming_svdq_sidecar_synced,
+    _preflight_streaming_svdq_sidecar_layers_synced,
+  )
+
+  sidecar_dir, _summary = _sidecar_for_toy(tmp_path, "svdq_w2a4_r32")
+  config = _streaming_config("svdq_w2a4_r32", sidecar_dir)
+  model_index = {
+    "_class_name": "StreamingToyPipeline",
+    "transformer": ["tests.quantization._streaming_toy", "StreamingToyTransformer"],
+  }
+  real_sync_phase = runner_mod._sync_phase
+  labels = []
+
+  def spy_sync_phase(dist, world_size, label, fn):
+    labels.append(label)
+    return real_sync_phase(dist, world_size, label, fn)
+
+  monkeypatch.setattr(runner_mod, "_sync_phase", spy_sync_phase)
+  provider, digest = _open_streaming_svdq_sidecar_synced(None,
+                                                         1,
+                                                         "sidecar-preflight",
+                                                         config=config,
+                                                         model_index=model_index,
+                                                         device=torch.device("cpu"),
+                                                         tp_path="none",
+                                                         tp_size=1,
+                                                         tp_group_ranks=[0],
+                                                         tp_rank=0)
+  assert digest == provider.digest == calibration_spans_sha256(str(sidecar_dir))
+
+  root = tmp_path / "binding-model"
+  _write_source_model(root)
+  cls = StreamingToyTransformer
+  shell = _build_component_shell(cls,
+                                 _load_component_config(cls, root / "transformer" /
+                                                        "config.json")).to(dtype=torch.bfloat16)
+  binding = build_binding(component="transformer",
+                          shell=shell,
+                          config=config,
+                          source_index=SourceWeightIndex.load(root / "transformer"),
+                          tp_plan=None,
+                          tp_size=1,
+                          tp_rank=0,
+                          torch_dtype=torch.bfloat16)
+  layer_digest = _preflight_streaming_svdq_sidecar_layers_synced(None,
+                                                                 1,
+                                                                 "sidecar-layer-preflight",
+                                                                 provider,
+                                                                 config, {"transformer": binding},
+                                                                 ["transformer"],
+                                                                 device=torch.device("cpu"),
+                                                                 tp_path="none",
+                                                                 tp_size=1,
+                                                                 tp_group_ranks=[0],
+                                                                 tp_rank=0)
+  assert layer_digest == provider.digest
+  assert labels == ["sidecar-preflight", "sidecar-layer-preflight"]
+
+  assert _consensus_sidecar_digest([{"value": "a"}, {"value": "a"}]) == "a"
+  assert _consensus_sidecar_digest([{"value": None}, {"value": None}]) is None
+  with pytest.raises(RuntimeError, match="sidecar.*digest mismatch across ranks"):
+    _consensus_sidecar_digest([{"value": "a"}, {"value": "b"}])
+
+
+def _sidecar_gloo_worker(rank: int, init_method: str, scenario: str, sidecar_a: str, sidecar_b: str,
+                         out_dir: str) -> None:
+  import datetime
+  import torch.distributed as dist
+
+  os.environ["CUDA_VISIBLE_DEVICES"] = ""
+  from cache_dit.quantization.streaming.runner import (
+    _open_streaming_svdq_sidecar_synced,
+    _preflight_streaming_svdq_sidecar_layers_synced,
+  )
+
+  dist.init_process_group("gloo",
+                          rank=rank,
+                          world_size=2,
+                          init_method=init_method,
+                          timeout=datetime.timedelta(seconds=60))
+  outcome: dict = {"ok": False}
+  try:
+    config_a = _streaming_config("svdq_w2a4_r32", Path(sidecar_a))
+    model_index = {
+      "_class_name": "StreamingToyPipeline",
+      "transformer": ["tests.quantization._streaming_toy", "StreamingToyTransformer"],
+    }
+    if scenario == "open_agree":
+      provider, digest = _open_streaming_svdq_sidecar_synced(dist,
+                                                             2,
+                                                             "sidecar-preflight",
+                                                             config=config_a,
+                                                             model_index=model_index,
+                                                             device=torch.device("cpu"),
+                                                             tp_path="none",
+                                                             tp_size=1,
+                                                             tp_group_ranks=[0],
+                                                             tp_rank=0)
+      outcome["digest"] = digest
+      outcome["provider_digest"] = provider.digest
+      outcome["ok"] = True
+    elif scenario == "layer_agree":
+      provider = SidecarSpanProvider(sidecar_a, tp_rank=0)
+      root = Path(out_dir) / f"layer_model_{rank}"
+      _write_source_model(root)
+      cls = StreamingToyTransformer
+      shell = _build_component_shell(
+        cls, _load_component_config(cls,
+                                    root / "transformer" / "config.json")).to(dtype=torch.bfloat16)
+      binding = build_binding(component="transformer",
+                              shell=shell,
+                              config=config_a,
+                              source_index=SourceWeightIndex.load(root / "transformer"),
+                              tp_plan=None,
+                              tp_size=1,
+                              tp_rank=0,
+                              torch_dtype=torch.bfloat16)
+      digest = _preflight_streaming_svdq_sidecar_layers_synced(dist,
+                                                               2,
+                                                               "sidecar-layer-preflight",
+                                                               provider,
+                                                               config_a, {"transformer": binding},
+                                                               ["transformer"],
+                                                               device=torch.device("cpu"),
+                                                               tp_path="none",
+                                                               tp_size=1,
+                                                               tp_group_ranks=[0],
+                                                               tp_rank=0)
+      outcome["digest"] = digest
+      outcome["ok"] = True
+    elif scenario == "open_asymmetric_failure":
+      try:
+        _open_streaming_svdq_sidecar_synced(dist,
+                                            2,
+                                            "sidecar-preflight",
+                                            config=config_a,
+                                            model_index=model_index,
+                                            device=torch.device("cpu"),
+                                            tp_path="none" if rank == 0 else "legacy",
+                                            tp_size=1,
+                                            tp_group_ranks=[0],
+                                            tp_rank=0)
+        outcome["fatal"] = "expected sidecar-preflight RuntimeError was not raised"
+      except Exception as exc:  # noqa: BLE001 - outcome asserted in the parent test
+        outcome["raised"] = f"{type(exc).__name__}: {exc}"
+        outcome["ok"] = True
+    elif scenario == "digest_mismatch":
+      try:
+        _open_streaming_svdq_sidecar_synced(
+          dist,
+          2,
+          "sidecar-preflight",
+          config=(_streaming_config("svdq_w2a4_r32", Path(sidecar_a))
+                  if rank == 0 else _streaming_config("svdq_w2a4_r32", Path(sidecar_b))),
+          model_index=model_index,
+          device=torch.device("cpu"),
+          tp_path="none",
+          tp_size=1,
+          tp_group_ranks=[0],
+          tp_rank=0)
+        outcome["fatal"] = "expected cross-rank digest mismatch was not raised"
+      except Exception as exc:  # noqa: BLE001 - outcome asserted in the parent test
+        outcome["raised"] = f"{type(exc).__name__}: {exc}"
+        outcome["ok"] = True
+    else:
+      outcome["fatal"] = f"unknown scenario {scenario!r}"
+  finally:
+    (Path(out_dir) / f"{scenario}_rank{rank}.json").write_text(json.dumps(outcome),
+                                                               encoding="utf-8")
+    dist.destroy_process_group()
+
+
+def _join_gloo_processes(processes, timeout_seconds: float = 120.0) -> None:
+  import time
+
+  deadline = time.monotonic() + float(timeout_seconds)
+  try:
+    for process in processes:
+      remaining = max(0.1, deadline - time.monotonic())
+      process.join(remaining)
+    alive = [process for process in processes if process.is_alive()]
+    if alive:
+      raise AssertionError(f"2-rank Gloo sidecar test timed out after {timeout_seconds}s")
+    for process in processes:
+      assert process.exitcode == 0, f"Gloo worker exited with code {process.exitcode}"
+  finally:
+    for process in processes:
+      if process.is_alive():
+        process.kill()
+        process.join(5)
+
+
+@pytest.mark.skipif(not torch.distributed.is_available()
+                    or not torch.distributed.is_gloo_available(),
+                    reason="torch.distributed Gloo is unavailable")
+@pytest.mark.parametrize("scenario", (
+  "open_agree",
+  "layer_agree",
+  "open_asymmetric_failure",
+  "digest_mismatch",
+))
+def test_sidecar_preflight_two_rank_gloo_consensus_and_fail_closed(tmp_path: Path,
+                                                                   scenario: str) -> None:
+  """Two-rank Gloo proof: preflight failures sync and mismatched sidecar digests fail closed."""
+
+  import torch.multiprocessing as mp
+
+  sidecar_a = tmp_path / "sidecar_a"
+  sidecar_b = tmp_path / "sidecar_b"
+  build_svdq_calibration_spans(_toy_model(), _producer_config("svdq_w2a4_r32", tmp_path),
+                               _calibrate, str(sidecar_a))
+  build_svdq_calibration_spans(_toy_model(seed=97), _producer_config("svdq_w2a4_r32", tmp_path),
+                               _calibrate, str(sidecar_b))
+  digest_a = calibration_spans_sha256(str(sidecar_a))
+  digest_b = calibration_spans_sha256(str(sidecar_b))
+  assert digest_a != digest_b
+
+  init_method = f"file://{tmp_path / f'gloo_init_{scenario}'}"
+  context = mp.get_context("spawn")
+  processes = [
+    context.Process(target=_sidecar_gloo_worker,
+                    args=(rank, init_method, scenario, str(sidecar_a), str(sidecar_b),
+                          str(tmp_path))) for rank in range(2)
+  ]
+  for process in processes:
+    process.start()
+  _join_gloo_processes(processes, timeout_seconds=120)
+
+  outcomes = [
+    json.loads((tmp_path / f"{scenario}_rank{rank}.json").read_text(encoding="utf-8"))
+    for rank in range(2)
+  ]
+  for rank, outcome in enumerate(outcomes):
+    assert outcome["ok"] is True, (rank, outcome)
+    if scenario in ("open_agree", "layer_agree"):
+      assert outcome["digest"] == digest_a
+    elif scenario == "open_asymmetric_failure":
+      message = outcome["raised"]
+      assert message.startswith("RuntimeError:"), message
+      assert "Streaming conversion sidecar-preflight failed on" in message
+      assert "rank1" in message and "tp_path" in message
+    elif scenario == "digest_mismatch":
+      message = outcome["raised"]
+      assert message.startswith("RuntimeError:"), message
+      assert "sidecar" in message and "digest mismatch across ranks" in message
+
+
+def test_cli_streaming_tp1_sidecar_topology_is_topology_free(tmp_path: Path) -> None:
+  """`--parallel-config tp=1` normalizes to `tp_path='none'` and accepts a `none` sidecar."""
+
+  from cache_dit.quantization import converter
+
+  sidecar_dir, _summary = _sidecar_for_toy(tmp_path, "svdq_w2a4_r32")
+  root = tmp_path / "model"
+  _write_source_model(root)
+  args = converter._get_args([
+    str(root), "--save-dir",
+    str(root), "--streaming", "--parallel-config", "tp=1", "--quantize-config", "svdq_w2a4_r32",
+    "--svdq-config", f"calibration_spans_path={sidecar_dir}"
+  ])
+  assert args.tp_size == 1 and args.streaming
+
+  native_dir = tmp_path / "native-sidecar"
+  shutil.copytree(sidecar_dir, native_dir)
+  manifest = json.loads((native_dir / SVDQ_CALIBRATION_SPANS_MANIFEST).read_text(encoding="utf-8"))
+  manifest["tp_path"] = "native"
+  (native_dir / SVDQ_CALIBRATION_SPANS_MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+  with pytest.raises(SystemExit) as excinfo:
+    converter._get_args([
+      str(root), "--save-dir",
+      str(root), "--streaming", "--parallel-config", "tp=1", "--quantize-config", "svdq_w2a4_r32",
+      "--svdq-config", f"calibration_spans_path={native_dir}"
+    ])
+  assert excinfo.value.code == 2
+
+  preflight_streaming_svdq_sidecar(str(sidecar_dir),
+                                   _streaming_config("svdq_w2a4_r32", sidecar_dir),
+                                   layers=[("blocks.0.mlp.fc1", TOY_DIM, TOY_DIM)],
+                                   tp_path="none",
+                                   tp_size=1,
+                                   tp_group_ranks=[0],
+                                   device=torch.device("cpu"))
+
+
+def test_cli_streaming_sidecar_transformer_count_gate_is_clean(tmp_path: Path, capsys) -> None:
+  """Multi-transformer and transformer-less stubs exit 2 at the gate without a traceback."""
+
+  from cache_dit.quantization import converter
+
+  sidecar_dir, _summary = _sidecar_for_toy(tmp_path, "svdq_w2a4_r32")
+  for tag, model_index in (
+    ("multi", {
+      "_class_name": "StubPipeline",
+      "transformer": ["stub_pkg.stub_mod", "StubTransformerA"],
+      "transformer_2": ["stub_pkg.stub_mod", "StubTransformerB"],
+    }),
+    ("none", {
+      "_class_name": "StubPipeline",
+      "text_encoder": ["stub_pkg.stub_mod", "StubEncoder"],
+    }),
+  ):
+    root = tmp_path / f"stub-{tag}"
+    root.mkdir()
+    (root / "model_index.json").write_text(json.dumps(model_index), encoding="utf-8")
+    argv = [
+      str(root), "--save-dir",
+      str(root), "--streaming", "--quantize-config", "svdq_w2a4_r32", "--svdq-config",
+      f"calibration_spans_path={sidecar_dir}"
+    ]
+    with pytest.raises(SystemExit) as excinfo:
+      converter.entrypoint(argv)
+    assert excinfo.value.code == 2
+    stderr = capsys.readouterr().err
+    assert "Traceback" not in stderr
+    assert "exactly one transformer component" in stderr
+
+
+def _cli_namespace(quant_type: str):
+  from cache_dit.cli.entrypoint import get_base_args
+
+  parser = get_base_args(parse=False)
+  return parser.parse_args(["--quantize-config", quant_type])
+
+
+@pytest.mark.parametrize("quant_type", ("svdq_int4_r32", "svdq_w2a4_r32", "svdq_nvfp4_r64"))
+def test_resolve_cli_quantization_rejects_svdq_ptq_but_accepts_dq(quant_type: str) -> None:
+  from cache_dit.cli.quantize import _resolve_cli_quantization
+
+  args = _cli_namespace(quant_type)
+  with pytest.raises(ValueError, match="cache-dit-convert") as excinfo:
+    _resolve_cli_quantization(args)
+  assert "sidecar" in str(excinfo.value) and "generate/serve" in str(excinfo.value)
+
+  dq_args = _cli_namespace(f"{quant_type}_dq")
+  _resolve_cli_quantization(dq_args)
+  assert dq_args.quantize_type == f"{quant_type}_dq"
+  assert dq_args.svdq_kwargs["smooth_strategy"] == "identity"
+
+
+def test_generate_and_serve_reject_svdq_ptq_before_model_load(monkeypatch, capsys) -> None:
+  """`generate` / `serve` CLI entries reject PTQ with exit 2 before touching the model loader."""
+
+  import sys
+  from cache_dit.cli import generate
+  from cache_dit.cli.serve import cli as serve_cli
+
+  loader_calls = []
+
+  class _LoadedModel:
+
+    def run(self):
+      raise AssertionError("model must not run when PTQ CLI gate rejects the request")
+
+  def fake_get_model(*args, **kwargs):
+    loader_calls.append((args, kwargs))
+    return _LoadedModel()
+
+  monkeypatch.setattr(generate.ModelRegistry, "get_model", staticmethod(fake_get_model))
+
+  monkeypatch.setattr(sys, "argv",
+                      ["cache-dit-generate", "flux", "--quantize-config", "svdq_int4_r32"])
+  with pytest.raises(SystemExit) as excinfo:
+    generate.entrypoint()
+  assert excinfo.value.code == 2
+  stderr = capsys.readouterr().err
+  assert "Traceback" not in stderr and "SVDQ PTQ" in stderr and "cache-dit-convert" in stderr
+
+  monkeypatch.setattr(sys, "argv",
+                      ["cache-dit-serve", "flux", "--quantize-config", "svdq_w2a4_r32"])
+  with pytest.raises(SystemExit) as excinfo:
+    serve_cli.get_serve_args()
+  assert excinfo.value.code == 2
+  stderr = capsys.readouterr().err
+  assert "Traceback" not in stderr and "SVDQ PTQ" in stderr and "cache-dit-convert" in stderr
+  assert loader_calls == []

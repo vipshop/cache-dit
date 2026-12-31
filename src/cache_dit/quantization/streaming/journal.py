@@ -174,8 +174,8 @@ def _file_index(name: str) -> int:
 
 
 _REQUIRED_DIGESTS = ("source", "config", "tp_plan", "jobs", "output")
-# Optional digests. `sidecar` records the calibration-span sidecar (always null until streaming PTQ
-# lands) and `colwise_spans` records the reduced colwise SVDQ weight spans. Both are absent from
+# Optional digests. `sidecar` records the calibration-span sidecar (None for DQ, the sidecar content
+# digest for streaming PTQ) and `colwise_spans` records the reduced colwise SVDQ weight spans. Both are absent from
 # journals written before they existed, so a missing key reads as `null` and every older journal
 # stays resumable; native streaming journals record `colwise_spans: null`.
 _OPTIONAL_DIGESTS = ("sidecar", "colwise_spans")

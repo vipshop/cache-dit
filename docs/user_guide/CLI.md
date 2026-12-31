@@ -606,13 +606,22 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
 | `--device` | Device used for quantization | Any torch device string; default `cuda` |
 | `--parallel-config` | Bake a tensor-parallel layout into the checkpoint | `tp=N`; CP/VAE/text-encoder degrees are runtime-only and rejected |
 | `--launcher` | How TP workers start when the command is not under torchrun | `auto`, `local`; default `auto` |
-| `--svdq-config` | SVDQ algorithm options | `k=v,k=v`; default None |
+| `--svdq-config` | SVDQ algorithm options | `k=v,k=v`; for `--streaming` SVDQ PTQ pass `calibration_spans_path=<dir>`; default None |
+| `--streaming` | Bounded-memory streaming conversion with journals | Flag; default False; requires `--save-dir` equal to `MODEL_DIR` and `--torch-dtype bfloat16` |
+| `--resume` | Resume an interrupted streaming conversion after journal/digest checks | Flag; requires `--streaming`; default False |
 | `--verbose` | Print detailed quantization information | Flag; default False |
 
 `--model-path` and `--quant-type` are deprecated aliases for positional `MODEL_DIR` and
-`--quantize-config`. The converter supports six TorchAO FP8/NVFP4 types, native FP8/NVFP4, and SVDQ
-`_dq` types. TorchAO INT8/INT4, MXFP4, SVDQ PTQ, and SVDQ few-shot are not accepted by this offline
-workflow. SVDQ FP8, W4A8, W1A4, W2A4, and W3A4 require `--torch-dtype bfloat16`.
+`--quantize-config`. Without `--streaming`, the converter supports six TorchAO FP8/NVFP4 types,
+native FP8/NVFP4, and SVDQ `_dq` types. With `--streaming`, SVDQ PTQ for all canonical PTQ families is
+also accepted when `--svdq-config 'calibration_spans_path=<dir>'` names a compatible sidecar from
+`build_svdq_calibration_spans` (`tp_path="none"` for `tp=1`, `tp_path="native"` matching
+`--parallel-config 'tp=N'` for `N>1`; `tp_path="legacy"` never streams). Non-streaming SVDQ PTQ,
+sidecar-less streaming PTQ, TorchAO INT8/INT4, MXFP4, and SVDQ few-shot are rejected cleanly (exit 2).
+`generate` and `serve` also reject SVDQ PTQ quant types fail-fast before model load; use
+`cache-dit-convert --streaming` with a sidecar instead. Loaded streaming PTQ checkpoints are
+self-contained and run without the sidecar directory. SVDQ FP8, W4A8, W1A4, W2A4, and W3A4 require
+`--torch-dtype bfloat16`.
 
 With a different `--save-dir`, the converter checks disk space and copies the complete `MODEL_DIR`
 before quantization. It verifies every copied source file byte-for-byte, removes the copied float

@@ -174,10 +174,12 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 | `--workflow` | ModularPipeline 必填 | None | 例如 `t2va`；普通 DiffusionPipeline 不可传 |
 | `--torch-dtype {float16,bfloat16,float32}` | 否 | `bfloat16` | 加载浮点 pipeline 的 dtype |
 | `--device` | 否 | `cuda` | 量化执行设备 |
-| `--svdq-config` | 否 | None | SVDQ 算法选项 `k=v,k=v` |
+| `--svdq-config` | 否 | None | SVDQ 算法选项 `k=v,k=v`（streaming PTQ 传 `calibration_spans_path=<dir>`） |
+| `--streaming` | 否 | False | 有界内存流式转换（原地、journal 记录；SVDQ PTQ 需配 sidecar） |
+| `--resume` | 否 | False | 需配 `--streaming`，校验 journal/摘要后继续中断的流式转换 |
 | `--verbose` | 否 | False | 打印详细量化信息 |
 
-- 支持 TorchAO 六种 FP8/NVFP4 类型、native FP8/NVFP4 与 SVDQ `_dq`；不支持 TorchAO INT8/INT4、MXFP4、SVDQ PTQ/few_shot 的离线转换。
+- 支持 TorchAO 六种 FP8/NVFP4 类型、native FP8/NVFP4 与 SVDQ `_dq`；另外 `--streaming` 下支持全部 canonical SVDQ PTQ family 配 `--svdq-config 'calibration_spans_path=<dir>'`（由 `build_svdq_calibration_spans` 产出；无 TP 或 `--parallel-config tp=1` 要求 `tp_path="none"`，`tp=N`（N>1）要求匹配 `tp_size`/`tp_group_ranks` 的 `tp_path="native"`，`tp_path="legacy"` 不支持流式）。非流式 SVDQ PTQ、缺 sidecar 的流式 PTQ 以及 TorchAO INT8/INT4、MXFP4、SVDQ `few_shot` 仍拒绝（CLI gate `exit 2`）。`generate`/`serve` 传 SVDQ PTQ quant type 会在加载模型前快速失败并指向 `cache-dit-convert --streaming`；加载转换后的 streaming PTQ checkpoint 推理不再需要 sidecar 目录。
 - SVDQ FP8/W4A8/W1A4/W2A4/W3A4 必须配 `--torch-dtype bfloat16`。旧 `--model-path` / `--quant-type` 是弃用别名。
 - 这是独立离线工具，不接受 generate 的 cache/parallel/compile/sampling 参数。普通 pipeline 量化所有 transformer partition；ModularPipeline 必须显式给 `--workflow`。
 - 独立模式先做磁盘预检，再完整复制 `MODEL_DIR`；复制结果逐字节校验后，仅删除已量化组件的旧模型权重与分片索引。空间不足时在复制前失败并提示原地命令。

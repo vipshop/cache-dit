@@ -376,11 +376,23 @@ def test_root_layer_is_serialized_under_the_root_prefix(tmp_path: Path) -> None:
   """A root `nn.Linear` candidate keeps its `__root__` checkpoint key in the sidecar."""
 
   root = nn.Linear(WIDTH, WIDTH, bias=False, dtype=torch.bfloat16)
-  config = _producer_config("svdq_w2a4_r32", tmp_path)
+
+  def root_calibrate(model=None, **kwargs):
+    model(torch.randn(1, 4, WIDTH, dtype=torch.bfloat16))
+
+  config = QuantizeConfig(
+    backend="cache_dit",
+    quant_type="svdq_w2a4_r32",
+    calibrate_fn=root_calibrate,
+    serialize_to=str(tmp_path / "root-producer"),
+    regional_quantize=False,
+    exclude_layers=[],
+    svdq_kwargs={"quantize_device": "cpu"},
+  )
   summary = build_svdq_calibration_spans(
     root,
     config,
-    lambda model=None, **kwargs: model(torch.randn(1, 4, WIDTH, dtype=torch.bfloat16)),
+    None,
     str(tmp_path / "root-sidecar"),
   )
   manifest = load_svdq_calibration_spans_manifest(tmp_path / "root-sidecar")
@@ -392,12 +404,20 @@ def test_root_layer_is_serialized_under_the_root_prefix(tmp_path: Path) -> None:
 
 def test_producer_records_unobserved_candidates(tmp_path: Path) -> None:
   model = _model()
-  config = _producer_config("svdq_w2a4_r32", tmp_path)
 
   def only_first_block(model=None, **kwargs):
     with torch.no_grad():
       model.blocks[0](torch.randn(1, 4, WIDTH, dtype=torch.bfloat16))
 
+  config = QuantizeConfig(
+    backend="cache_dit",
+    quant_type="svdq_w2a4_r32",
+    calibrate_fn=only_first_block,
+    serialize_to=str(tmp_path / "partial-producer"),
+    regional_quantize=False,
+    exclude_layers=[],
+    svdq_kwargs={"quantize_device": "cpu"},
+  )
   sidecar_dir = tmp_path / "partial"
   summary = build_svdq_calibration_spans(model, config, only_first_block, str(sidecar_dir))
   assert sorted(summary["unobserved_layers"]) == ["blocks.1.to_k", "blocks.1.to_q"]
@@ -462,7 +482,6 @@ def test_sidecar_roundtrip_then_corruption_fails_closed(tmp_path: Path) -> None:
   # Rank file bytes tampered.
   rank_path = sidecar_dir / sidecar_rank_file_name(0)
   original_bytes = rank_path.read_bytes()
-  path = sidecar_dir / "tamper"
   tampered = dict(manifest)
   tampered["rank_files"] = {"0": "0" * 64}
   rewrite(tampered)
@@ -473,7 +492,6 @@ def test_sidecar_roundtrip_then_corruption_fails_closed(tmp_path: Path) -> None:
   with pytest.raises(ValueError, match="has sha256"):
     load_svdq_sidecar_spans(sidecar_dir, tp_rank=0)
   rank_path.write_bytes(original_bytes)
-  del path
 
   # Stored span bytes tampered: the rank file digest rejects it first, and a tampered span whose
   # manifest file digest was updated too is rejected by the per-layer span digest.
@@ -726,3 +744,375 @@ def test_topology_detection_of_a_plain_module(tmp_path: Path) -> None:
   assert layer_span_geometry(model, "blocks.0.to_q") == (WIDTH, WIDTH)
   with pytest.raises(TypeError, match="neither a tensor-parallel wrapper nor an nn.Linear"):
     layer_span_geometry(nn.Module(), "")
+
+
+# Fix-round dtype, per-rank geometry and callback contracts
+
+
+@pytest.mark.parametrize("calibrate_precision", ("low", "medium", "high"))
+def test_w4a4_sidecar_precision_stores_math_dtype_and_matches_hook_bitwise(
+  calibrate_precision: str,
+  tmp_path: Path,
+) -> None:
+  """W4A4 sidecars store spans in `math_dtype` (fp32 for medium/high) and load bitwise."""
+
+  quant_type = "svdq_int4_r32"
+  producer_kwargs = {"quantize_device": "cpu", "calibrate_precision": calibrate_precision}
+  producer_config = QuantizeConfig(
+    backend="cache_dit",
+    quant_type=quant_type,
+    calibrate_fn=_calibrate,
+    serialize_to=str(tmp_path / f"producer-{calibrate_precision}"),
+    regional_quantize=False,
+    exclude_layers=[],
+    svdq_kwargs=producer_kwargs,
+  )
+  sidecar_dir = tmp_path / f"sidecar-{calibrate_precision}"
+  build_svdq_calibration_spans(_model(), producer_config, _calibrate, str(sidecar_dir))
+
+  manifest = load_svdq_calibration_spans_manifest(sidecar_dir)
+  expected_span_dtype = "torch.float16" if calibrate_precision == "low" else "torch.float32"
+  assert manifest["calibrate_precision"] == calibrate_precision
+  assert manifest["math_dtype"] == expected_span_dtype
+  for entry in manifest["layers"].values():
+    assert entry["ranks"]["0"]["span_dtype"] == expected_span_dtype
+  loaded = load_svdq_sidecar_spans(sidecar_dir, tp_rank=0)
+  assert all(str(span.dtype) == expected_span_dtype for span in loaded.values())
+
+  hook_config = QuantizeConfig(
+    backend="cache_dit",
+    quant_type=quant_type,
+    calibrate_fn=_calibrate,
+    serialize_to=str(tmp_path / f"hook-{calibrate_precision}"),
+    regional_quantize=False,
+    exclude_layers=[],
+    svdq_kwargs=dict(producer_kwargs),
+  )
+  sidecar_config = QuantizeConfig(
+    backend="cache_dit",
+    quant_type=quant_type,
+    calibrate_fn=None,
+    serialize_to=None,
+    regional_quantize=False,
+    exclude_layers=[],
+    svdq_kwargs={
+      **producer_kwargs, "calibration_spans_path": str(sidecar_dir)
+    },
+  )
+  hook_quantized = quantize(_model(), hook_config)
+  sidecar_quantized = quantize(_model(), sidecar_config)
+  assert set(hook_quantized.state_dict()) == set(sidecar_quantized.state_dict())
+  for key, tensor in hook_quantized.state_dict().items():
+    assert torch.equal(tensor, sidecar_quantized.state_dict()[key]), (calibrate_precision, key)
+
+
+@pytest.mark.parametrize("activation_dtype", (torch.float32, torch.float16, torch.bfloat16))
+def test_non_w4a4_sidecar_records_and_validates_native_activation_dtype(
+  activation_dtype: torch.dtype,
+  tmp_path: Path,
+) -> None:
+  """Non-W4A4 sidecars record native activation dtype and validate consumer span resolution.
+
+  Non-W4A4 SVDQ packers require BF16 source weights (they reject fp32/fp16 weights before
+  quantizing), so full packed parity lives in the BF16 online test above; here we verify producer
+  dtype provenance plus full consumer span resolution/verification on fp32/fp16/bf16 models.
+  """
+
+  quant_type = "svdq_fp8_r32"
+  model = _model().to(activation_dtype)
+  batches = [batch.to(activation_dtype) for batch in _calibration_batches()]
+
+  def calibrate(module=None, **kwargs):
+    with torch.no_grad():
+      for batch in batches:
+        module(batch)
+
+  producer_config = QuantizeConfig(
+    backend="cache_dit",
+    quant_type=quant_type,
+    calibrate_fn=calibrate,
+    regional_quantize=False,
+    exclude_layers=[],
+    svdq_kwargs={"quantize_device": "cpu"},
+  )
+  sidecar_dir = tmp_path / f"sidecar-{activation_dtype}"
+  build_svdq_calibration_spans(model, producer_config, calibrate, str(sidecar_dir))
+
+  manifest = load_svdq_calibration_spans_manifest(sidecar_dir)
+  assert manifest["torch_dtype"] == str(activation_dtype)
+  assert manifest["math_dtype"] == "torch.float32"
+  for entry in manifest["layers"].values():
+    assert entry["ranks"]["0"]["span_dtype"] == str(activation_dtype)
+
+  candidate_names = list(model_candidate_names())
+  consumer_config = QuantizeConfig(
+    backend="cache_dit",
+    quant_type=quant_type,
+    svdq_kwargs={
+      "quantize_device": "cpu",
+      "calibration_spans_path": str(sidecar_dir)
+    },
+    regional_quantize=False,
+    exclude_layers=[],
+  )
+  resolved = resolve_svdq_sidecar_spans(model, consumer_config, candidate_names)
+  hook_spans = collect_svdq_activation_spans(model, candidate_names, calibrate)
+  assert set(resolved) == set(hook_spans)
+  for name in candidate_names:
+    assert resolved[name].dtype == activation_dtype
+    assert torch.equal(resolved[name], hook_spans[name])
+
+
+def model_candidate_names() -> list[str]:
+  return [f"blocks.{i}.{proj}" for i in range(2) for proj in ("to_q", "to_k")]
+
+
+def test_bf16_sidecar_is_rejected_for_an_fp32_model_consumer(tmp_path: Path) -> None:
+  """A bf16 sidecar must not be consumed by an fp32 model whose hook spans would be fp32."""
+
+  from cache_dit.quantization.svdquant.calibration_spans import validate_svdq_sidecar_manifest
+
+  sidecar_dir, _summary = _sidecar(tmp_path, "svdq_fp8_r32")
+  sidecar_cfg = _sidecar_config("svdq_fp8_r32", tmp_path, sidecar_dir, "dtype-mismatch")
+  fp32_model = _model().to(torch.float32)
+  with pytest.raises(ValueError, match="dtype"):
+    resolve_svdq_sidecar_spans(fp32_model, sidecar_cfg, model_candidate_names())
+
+  manifest = load_svdq_calibration_spans_manifest(sidecar_dir)
+  consumer_cfg = QuantizeConfig(backend="cache_dit",
+                                quant_type="svdq_fp8_r32",
+                                svdq_kwargs={"calibration_spans_path": str(sidecar_dir)},
+                                regional_quantize=False,
+                                exclude_layers=[])
+  with pytest.raises(ValueError, match="dtype"):
+    validate_svdq_sidecar_manifest(manifest,
+                                   consumer_cfg,
+                                   tp_path="none",
+                                   tp_size=1,
+                                   tp_group_ranks=[0],
+                                   module=fp32_model)
+  # The same bf16 sidecar remains valid for its native bf16 model.
+  assert len(resolve_svdq_sidecar_spans(_model(), sidecar_cfg, model_candidate_names())) == 4
+
+
+def test_uneven_per_rank_sidecar_widths_come_from_each_rank_payload(tmp_path: Path) -> None:
+  """`layers[layer]['ranks'][r]` uses rank r's widths/dtypes and passes per-rank preflight."""
+
+  from cache_dit.distributed.tensor_parallel.layers import local_chunk_bounds
+  from cache_dit.quantization.svdquant.calibration_spans import (
+    _build_sidecar_layers,
+    _write_rank_file,
+    sidecar_manifest_digest,
+    span_tensor_sha256,
+  )
+  import hashlib
+
+  full_width = 100
+  tp_size = 3
+  widths = [int(local_chunk_bounds(full_width, tp_size, rank)[1]) for rank in range(tp_size)]
+  assert widths == [34, 34, 32]
+  layer_name = "blocks.0.to_out"
+  sidecar_dir = tmp_path / "uneven-sidecar"
+  sidecar_dir.mkdir()
+  gathered = []
+  rank_files = {}
+  for rank in range(tp_size):
+    span = (torch.arange(widths[rank], dtype=torch.float32) + float(rank)).to(torch.bfloat16)
+    spans = {layer_name: span}
+    _write_rank_file(sidecar_dir / sidecar_rank_file_name(rank), spans, rank, "native")
+    rank_file = sidecar_dir / sidecar_rank_file_name(rank)
+    file_digest = hashlib.sha256(rank_file.read_bytes()).hexdigest()
+    rank_files[str(rank)] = file_digest
+    gathered.append({
+      "rank": rank,
+      "rank_file": sidecar_rank_file_name(rank),
+      "rank_file_sha256": file_digest,
+      "layer_names": [layer_name],
+      "layer_shapes": {
+        layer_name: {
+          "local_in_features": widths[rank],
+          "span_numel": int(span.numel()),
+          "span_dtype": str(span.dtype),
+          "full_in_features": full_width,
+        }
+      },
+      "layer_digests": {
+        layer_name: span_tensor_sha256(span)
+      },
+    })
+
+  layers = _build_sidecar_layers(gathered, {layer_name: "local"})
+  for rank in range(tp_size):
+    rank_entry = layers[layer_name]["ranks"][str(rank)]
+    assert rank_entry["local_in_features"] == widths[rank]
+    assert rank_entry["span_numel"] == widths[rank]
+
+  manifest = {
+    "schema_version": SVDQ_CALIBRATION_SPANS_SCHEMA_VERSION,
+    "quant_type": "svdq_w2a4_r32",
+    "canonical_quant_type": "svdq_w2a4_r32",
+    "canonical_precision": "w2a4",
+    "rank": 32,
+    "smooth_strategy": "activation",
+    "calibrate_precision": "low",
+    "math_dtype": "torch.float32",
+    "torch_dtype": "torch.bfloat16",
+    "alpha": 0.5,
+    "tp_path": "native",
+    "tp_size": tp_size,
+    "tp_group_ranks": [0, 1, 2],
+    "source_fingerprint": "uneven-test",
+    "layers": layers,
+    "unobserved_layers": [],
+    "producer_cache_dit_version": "test",
+    "rank_files": rank_files,
+  }
+  (sidecar_dir / SVDQ_CALIBRATION_SPANS_MANIFEST).write_text(json.dumps(manifest, indent=2),
+                                                             encoding="utf-8")
+  consumer_cfg = QuantizeConfig(
+    backend="cache_dit",
+    quant_type="svdq_w2a4_r32",
+    svdq_kwargs={"calibration_spans_path": str(sidecar_dir)},
+    regional_quantize=False,
+    exclude_layers=[],
+  )
+  from cache_dit.quantization.svdquant.calibration_spans import preflight_streaming_svdq_sidecar
+
+  digests = set()
+  for rank in range(tp_size):
+    digests.add(
+      preflight_streaming_svdq_sidecar(str(sidecar_dir),
+                                       consumer_cfg,
+                                       layers=[(layer_name, widths[rank], full_width)],
+                                       tp_path="native",
+                                       tp_size=tp_size,
+                                       tp_group_ranks=[0, 1, 2],
+                                       tp_rank=rank,
+                                       device=torch.device("cpu")))
+    with pytest.raises(ValueError, match="local_in_features"):
+      preflight_streaming_svdq_sidecar(str(sidecar_dir),
+                                       consumer_cfg,
+                                       layers=[(layer_name, widths[rank] + 1, full_width)],
+                                       tp_path="native",
+                                       tp_size=tp_size,
+                                       tp_group_ranks=[0, 1, 2],
+                                       tp_rank=rank,
+                                       device=torch.device("cpu"))
+  assert digests == {sidecar_manifest_digest(manifest)}
+
+
+def test_sidecar_producer_rejects_dp_tp_world_before_any_collective(monkeypatch,
+                                                                    tmp_path: Path) -> None:
+  """A world_size=4 / tp_size=2 mismatch fails locally before `_all_gather_object` or forward."""
+
+  import torch.distributed as real_dist
+  from cache_dit.quantization.svdquant import calibration_spans as cs
+
+  gather_calls = []
+  monkeypatch.setattr(real_dist, "is_initialized", lambda: True)
+  monkeypatch.setattr(real_dist, "get_world_size", lambda group=None: 4)
+  monkeypatch.setattr(real_dist, "get_rank", lambda group=None: 0)
+  monkeypatch.setattr(cs, "_all_gather_object",
+                      lambda *args, **kwargs: gather_calls.append(args) or [])
+
+  with pytest.raises(ValueError, match="tp_group_ranks|world_size"):
+    cs._tp_rank_and_world(real_dist, [0, 1])
+  # Non-contiguous group ranks over a 2-rank world are equally invalid.
+  monkeypatch.setattr(real_dist, "get_world_size", lambda group=None: 2)
+  with pytest.raises(ValueError, match="tp_group_ranks"):
+    cs._tp_rank_and_world(real_dist, [2, 3])
+
+  monkeypatch.setattr(real_dist, "get_world_size", lambda group=None: 4)
+  with pytest.raises(ValueError, match="DP x TP|tp_group_ranks"):
+    build_svdq_calibration_spans(_model(), _producer_config("svdq_w2a4_r32", tmp_path), _calibrate,
+                                 str(tmp_path / "dp-tp-sidecar"))
+  assert gather_calls == []
+
+
+def test_sidecar_producer_callback_source_is_unambiguous(tmp_path: Path) -> None:
+  """Conflicting callbacks raise; `calibrate_fn=None` falls back to config.calibrate_fn."""
+
+  model = _model()
+  producer_cfg = _producer_config("svdq_w2a4_r32", tmp_path)
+
+  def other_calibrate(model=None, **kwargs):
+    with torch.no_grad():
+      for batch in _calibration_batches():
+        model(batch * 2)
+
+  with pytest.raises(ValueError, match="conflicting calibration callbacks"):
+    build_svdq_calibration_spans(model, producer_cfg, other_calibrate, str(tmp_path / "conflict"))
+
+  fallback_dir = tmp_path / "fallback"
+  summary = build_svdq_calibration_spans(model, producer_cfg, None, str(fallback_dir))
+  assert summary["layer_count"] == 4
+  explicit_summary = build_svdq_calibration_spans(
+    _model(), _producer_config("svdq_w2a4_r32", tmp_path / "explicit"), _calibrate,
+    str(tmp_path / "explicit-sidecar"))
+  assert summary["sidecar_digest"] == explicit_summary["sidecar_digest"]
+
+
+def test_w4a4_sidecar_quantization_eval_guard_and_training_restore(monkeypatch,
+                                                                   tmp_path: Path) -> None:
+  """Sidecar W4A4 quantization runs in eval mode (so `_inference_guard` passes) and restores
+  train."""
+
+  from cache_dit.quantization.svdquant import passes as passes_mod
+  from cache_dit.quantization.svdquant import ptq as ptq_mod
+
+  sidecar_dir, _summary = _sidecar(tmp_path, "svdq_int4_r32")
+  cfg = QuantizeConfig(
+    backend="cache_dit",
+    quant_type="svdq_int4_r32",
+    serialize_to=None,
+    regional_quantize=False,
+    exclude_layers=[],
+    svdq_kwargs={
+      "quantize_device": "cpu",
+      "calibration_spans_path": str(sidecar_dir),
+      "fused_mlp": True,
+    },
+  )
+  seen: dict[str, list] = {"quantize": [], "passes": [], "guard": []}
+  real_quantize_layers = ptq_mod._quantize_context_layers
+
+  def spy_quantize_layers(module, *args, **kwargs):
+    seen["quantize"].append(module.training)
+    return real_quantize_layers(module, *args, **kwargs)
+
+  def spy_apply_passes(module, *args, **kwargs):
+    seen["passes"].append(module.training)
+    seen["guard"].append(passes_mod._inference_guard(module))
+
+  monkeypatch.setattr(ptq_mod, "_quantize_context_layers", spy_quantize_layers)
+  monkeypatch.setattr(passes_mod, "apply_passes", spy_apply_passes)
+
+  parent = _model()
+  parent.train()
+  assert parent.training and all(m.training for m in parent.modules())
+  quantize(parent, cfg)
+  assert seen["quantize"] == [False]
+  assert seen["passes"] == [False]
+  assert seen["guard"] == [None]
+  assert parent.training and all(m.training for m in parent.modules())
+
+  # A non-training parent also stays non-training afterwards.
+  eval_parent = _model()
+  quantize(eval_parent, cfg)
+  assert not eval_parent.training
+
+
+def test_w4a4_missing_calibration_source_raises_value_error(tmp_path: Path) -> None:
+  """Missing `calibrate_fn` and sidecar raises a clear `ValueError`, never a `TypeError`."""
+
+  cfg = QuantizeConfig(
+    backend="cache_dit",
+    quant_type="svdq_int4_r32",
+    calibrate_fn=None,
+    _svdq_inference_load=True,
+    regional_quantize=False,
+    exclude_layers=[],
+    svdq_kwargs={"quantize_device": "cpu"},
+  )
+  with pytest.raises(ValueError, match="calibrate_fn|calibration_spans_path"):
+    quantize(_model(), cfg)

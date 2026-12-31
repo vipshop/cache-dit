@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -189,70 +190,198 @@ def test_streaming_ptq_tp2_per_rank_parity(tmp_path: Path, quant_type: str) -> N
     "colwise_spans_sha256"]
 
 
+def test_streaming_ptq_worker_converter_argv_and_env_helpers(tmp_path: Path) -> None:
+  """The worker's argv/seed/sidecar helpers are pure and consistent on CPU."""
+
+  from tests.quantization import _streaming_svdq_ptq_worker as worker
+
+  root = tmp_path / "model"
+  sidecar = tmp_path / "sidecar a"
+  argv = worker._converter_argv(root,
+                                sidecar,
+                                "svdq_w2a4_r32",
+                                "cuda:0",
+                                2,
+                                resume=True,
+                                shard="2048")
+  assert "--resume" in argv
+  assert "--streaming" in argv
+  assert argv[argv.index("--parallel-config") + 1] == "tp=2"
+  assert f"calibration_spans_path={sidecar}" in argv
+  assert argv[argv.index("--quantize-config") +
+              1] == ("svdq_w2a4_r32,backend=cache_dit,regional_quantize=false")
+
+  single = worker._converter_argv(root,
+                                  sidecar,
+                                  "svdq_w2a4_r32",
+                                  "cuda:0",
+                                  1,
+                                  resume=False,
+                                  shard="4096")
+  assert "--resume" not in single and "--parallel-config" not in single
+  assert worker._online_svdq_kwargs(sidecar)["calibration_spans_path"] == str(sidecar)
+  assert f"calibration_spans_path={sidecar}" in argv
+
+  assert worker._input_seed_from_env({}) == worker.INPUT_SEED
+  assert worker._input_seed_from_env({"CALIBRATION_INPUT_SEED": ""}) == worker.INPUT_SEED
+  assert worker._input_seed_from_env({"CALIBRATION_INPUT_SEED": "424242"}) == 424242
+
+
+def _cut_partial_journals(root: Path, tp: int = 2) -> None:
+  from cache_dit.quantization.streaming.journal import StreamingJournal
+  from tests.quantization.test_streaming_svdq_tp import (
+    _partial_job_cut_index,
+    _truncate_journal,
+  )
+
+  for rank in range(tp):
+    comp_dir = root / "cache_dit_quant" / "transformer" / f"tp{tp}" / f"rank{rank}"
+    _truncate_journal(comp_dir,
+                      root,
+                      index=_partial_job_cut_index(comp_dir),
+                      delete_removed_files=True)
+    journal = StreamingJournal.load(comp_dir)
+    assert journal is not None and not journal.completed
+    assert len(journal.existing_keys()) > 0
+
+
 @requires_gpu2
-def test_streaming_ptq_tp2_resume_rejects_a_swapped_sidecar(tmp_path: Path) -> None:
-  """Resuming against another calibration sidecar fails before per-tensor recomputation."""
+def test_streaming_ptq_tp2_resume_with_same_sidecar_matches_fresh(tmp_path: Path) -> None:
+  """Partial TP2 conversion resumed with sidecar A matches uninterrupted sidecar A tensor for
+  tensor."""
+
+  from safetensors.torch import load_file
 
   root = tmp_path / "model"
   _write_source_model(root)
-  sidecar_dir = tmp_path / "sidecar"
+  sidecar_a = tmp_path / "sidecar_a"
   completed, results = _run_worker(tmp_path,
                                    root,
-                                   sidecar_dir,
+                                   sidecar_a,
                                    tp=2,
                                    quant_type="svdq_w2a4_r32",
-                                   extra={"PRODUCE": "1"})
-  _assert_rank_results(completed, results, 2)
+                                   tag="fresh_a",
+                                   extra={
+                                     "PRODUCE": "1",
+                                     "RESUME": "0",
+                                     "SHARD": "2048",
+                                     "SAVE_STATE": "1",
+                                   })
+  results = _assert_rank_results(completed, results, 2)
+  digest_a = results[0]["sidecar_digest"]
+  reference_states = []
+  for rank in range(2):
+    assert results[rank]["manifest"]["sidecar_sha256"] == digest_a
+    assert results[rank]["parity"]["mismatches"] == []
+    reference_states.append(
+      load_file(str(tmp_path / "result_fresh_a" / f"loaded_state_rank{rank}.safetensors")))
 
-  # A sidecar built from other calibration work has another content digest.
-  other_sidecar = tmp_path / "other-sidecar"
+  resumed_root = tmp_path / "model_resumed_a"
+  shutil.copytree(root, resumed_root)
+  _cut_partial_journals(resumed_root, tp=2)
+  completed, results = _run_worker(tmp_path,
+                                   resumed_root,
+                                   sidecar_a,
+                                   tp=2,
+                                   quant_type="svdq_w2a4_r32",
+                                   tag="resume_a",
+                                   extra={
+                                     "PRODUCE": "0",
+                                     "RESUME": "1",
+                                     "SHARD": "2048",
+                                     "SAVE_STATE": "1",
+                                   },
+                                   timeout=900)
+  results = _assert_rank_results(completed, results, 2)
+  for rank in range(2):
+    assert results[rank]["sidecar_digest"] == digest_a
+    assert results[rank]["manifest"]["sidecar_sha256"] == digest_a
+    assert results[rank]["parity"]["mismatches"] == []
+    assert results[rank]["parity"]["max_abs_diff"] <= 1e-2
+    resumed_state = load_file(
+      str(tmp_path / "result_resume_a" / f"loaded_state_rank{rank}.safetensors"))
+    assert set(resumed_state) == set(reference_states[rank])
+    for key, tensor in reference_states[rank].items():
+      assert torch.equal(tensor, resumed_state[key]), (rank, key)
+
+
+@requires_gpu2
+def test_streaming_ptq_tp2_resume_rejects_a_swapped_sidecar(tmp_path: Path) -> None:
+  """`cache-dit-convert --resume` with a different-content sidecar fails closed without hanging."""
+
+  from cache_dit.quantization.svdquant.calibration_spans import (
+    load_svdq_calibration_spans_manifest,
+    load_svdq_sidecar_spans,
+  )
+
+  root = tmp_path / "model"
+  _write_source_model(root)
+  sidecar_a = tmp_path / "sidecar_a"
   completed, results = _run_worker(tmp_path,
                                    root,
+                                   sidecar_a,
+                                   tp=2,
+                                   quant_type="svdq_w2a4_r32",
+                                   tag="base_a",
+                                   extra={
+                                     "PRODUCE": "1",
+                                     "RESUME": "0",
+                                     "SHARD": "2048",
+                                   })
+  results = _assert_rank_results(completed, results, 2)
+  digest_a = results[0]["sidecar_digest"]
+
+  # Sidecar B is calibrated on genuinely different activation batches, so its span values,
+  # rank-file hashes and manifest content digest all differ while provenance stays compatible.
+  other_sidecar = tmp_path / "sidecar_b"
+  completed, results_b = _run_worker(tmp_path,
+                                     root,
+                                     other_sidecar,
+                                     tp=2,
+                                     quant_type="svdq_w2a4_r32",
+                                     tag="produce_b",
+                                     extra={
+                                       "PRODUCE": "1",
+                                       "SKIP_CONVERT": "1",
+                                       "VERIFY": "0",
+                                       "CALIBRATION_INPUT_SEED": "424242",
+                                     })
+  results_b = _assert_rank_results(completed, results_b, 2)
+  digest_b = results_b[0]["sidecar_digest"]
+  assert digest_b != digest_a
+  assert results_b[1]["sidecar_digest"] == digest_b
+
+  # Sidecar B is self-consistently valid on disk for every rank.
+  manifest_b = load_svdq_calibration_spans_manifest(other_sidecar)
+  assert manifest_b["tp_path"] == "native" and manifest_b["tp_size"] == 2
+  for rank in range(2):
+    spans_b = load_svdq_sidecar_spans(other_sidecar, tp_rank=rank)
+    assert spans_b and manifest_b["rank_files"][str(rank)]
+
+  swapped_root = tmp_path / "model_swapped"
+  shutil.copytree(root, swapped_root)
+  _cut_partial_journals(swapped_root, tp=2)
+  completed, results = _run_worker(tmp_path,
+                                   swapped_root,
                                    other_sidecar,
                                    tp=2,
                                    quant_type="svdq_w2a4_r32",
-                                   tag="other",
+                                   tag="swapped_resume",
                                    extra={
-                                     "PRODUCE": "1",
-                                     "SKIP_CONVERT": "1"
-                                   })
-  _assert_rank_results(completed, results, 2)
-  assert results[0]["sidecar_digest"] != json.loads(
-    (tmp_path / "result_run" / "worker_result_rank0.json").read_text())["sidecar_digest"]
-
-  # Swapping the sidecar on resume is rejected with the journal digest message.
-  from cache_dit.quantization.streaming.journal import StreamingJournal
-  from cache_dit.quantization.serialization import component_checkpoint_dir
-
-  for rank in range(2):
-    component_dir = component_checkpoint_dir(root, "transformer", 2, rank)
-    journal = StreamingJournal.load(component_dir)
-    assert journal is not None
-    assert journal.digests["sidecar"]
-    assert journal.digests["sidecar"] != results[rank]["sidecar_digest"]
-    with pytest.raises(ValueError, match="Resume sidecar mismatch"):
-      journal.validate_resume(
-        component_dir,
-        component="transformer",
-        tp_size=2,
-        tp_rank=rank,
-        shard_size_bytes=int(os.environ.get("SHARD", "4096")),
-        digests=journal.digests,
-        target_specs=_target_specs(component_dir),
-        expected_sidecar_digest=results[rank]["sidecar_digest"],
-        expected_colwise_spans_digest=journal.digests["colwise_spans"],
-      )
-
-
-def _target_specs(component_dir: Path) -> dict:
-  from cache_dit.quantization.streaming.journal import read_json_strict
-
-  index = read_json_strict(component_dir / "streaming_index.json", "streaming index")
-  return {
-    record["key"]: record
-    for file_entry in index["files"]
-    for record in file_entry.get("tensors", [])
-  }
+                                     "PRODUCE": "0",
+                                     "RESUME": "1",
+                                     "SHARD": "2048",
+                                   },
+                                   timeout=300)
+  assert completed.returncode != 0, "swapped-sidecar --resume unexpectedly succeeded"
+  error_text = completed.stdout + "\n" + completed.stderr
+  for result in results:
+    if result is not None:
+      assert result.get("ok") is not True
+      error_text += "\n" + str(result.get("error", ""))
+  lowered = error_text.lower()
+  assert "sidecar" in lowered
+  assert "mismatch" in lowered or "digest" in lowered
 
 
 @requires_hardware_window

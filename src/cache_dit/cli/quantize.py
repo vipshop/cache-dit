@@ -39,6 +39,29 @@ logger = init_logger(__name__)
 __all__ = ["maybe_finalize_deferred_svdq_pipe_move"]
 
 
+class SvdqPtqCliQuantizationError(ValueError):
+  """Raised when an online generate/serve CLI requests an SVDQ PTQ quant type."""
+
+
+def _reject_online_svdq_ptq_quant_type(quant_type: str | None) -> None:
+  """Fail closed on SVDQ PTQ names passed to generate/serve instead of ``cache-dit-convert``.
+
+  :param quant_type: Resolved ``--quantize-config`` quant type, or ``None`` when disabled.
+  :raises SvdqPtqCliQuantizationError: If ``quant_type`` is an SVDQ PTQ (non-``_dq``) type.
+  """
+
+  if not quant_type:
+    return
+  from ..quantization.serialization import _is_svdq_ptq_quant_type
+
+  if _is_svdq_ptq_quant_type(str(quant_type)):
+    raise SvdqPtqCliQuantizationError(
+      f"SVDQ PTQ quant type {quant_type!r} is not supported for generate/serve online "
+      "quantization: SVDQ PTQ quant types require cache-dit-convert --streaming with a "
+      "calibration_spans_path sidecar (or Python QuantizeConfig with calibrate_fn). Convert the "
+      "model first with cache-dit-convert, or choose an SVDQ _dq quant type.")
+
+
 def parse_quant_communicate_params(value: str) -> Optional[Dict[str, str]]:
   """Parse `--quant-communicate-config "k=v,k=v"` into raw options.
 
@@ -172,6 +195,10 @@ def _resolve_cli_quantization(args) -> None:
 
   args.quantize_exclude_layers = fields.get("exclude_layers")
   args.quantize_fields = fields
+
+  # The converter sets `_allow_svdq_ptq_quantize` and applies its own streaming sidecar gate.
+  if not getattr(args, "_allow_svdq_ptq_quantize", False):
+    _reject_online_svdq_ptq_quant_type(args.quantize_type)
 
   is_svdq = args.quantize_type is not None and args.quantize_type.startswith("svdq")
   if getattr(args, "offload_type", None) == "svdq" and not is_svdq:
@@ -317,6 +344,8 @@ def prepare_cli_transformer_quantize_config(
   """
   if not getattr(args, "quantize", False):
     return None
+  if not getattr(args, "_allow_svdq_ptq_quantize", False):
+    _reject_online_svdq_ptq_quant_type(getattr(args, "quantize_type", None))
   if args.quantize_type in ("bitsandbytes_4bit", "bnb_4bit"):
     return None
   backend = _resolve_cli_quantize_backend(args)
@@ -339,6 +368,8 @@ def maybe_quantize_transformer(
 ) -> DiffusionPipeline | BlockAdapter:
   # Quantize transformer by default if quantization is enabled
   if args.quantize:
+    if not getattr(args, "_allow_svdq_ptq_quantize", False):
+      _reject_online_svdq_ptq_quant_type(getattr(args, "quantize_type", None))
     backend = _resolve_cli_quantize_backend(args)
     _maybe_enable_opaque_torchao_fp8(args, backend)
 

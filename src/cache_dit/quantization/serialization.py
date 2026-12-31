@@ -1829,10 +1829,13 @@ def _load_svdq_component(
                                           tp_rank=tp_rank)
 
   checkpoint = component_dir / str(manifest["checkpoint"])
+  config_snapshot = manifest["quantize_config"]
   config = _restore_config(
-    manifest["quantize_config"],
+    config_snapshot,
     serialize_to=str(checkpoint),
     svdq_overrides=svdq_overrides,
+    svdq_inference_load=_is_svdq_ptq_quant_type(
+      str(manifest.get("quant_type") or (config_snapshot or {}).get("quant_type") or "")),
   )
   module = load_svdq(module,
                      config,

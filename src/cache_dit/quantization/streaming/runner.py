@@ -504,11 +504,7 @@ def _open_streaming_svdq_sidecar(
   :raises ValueError: If the pipeline is not single-transformer or the sidecar disagrees.
   """
 
-  from ..svdquant.calibration_spans import (
-    load_svdq_calibration_spans_manifest,
-    sidecar_manifest_digest,
-    validate_svdq_sidecar_manifest,
-  )
+  from ..svdquant.calibration_spans import validate_svdq_sidecar_manifest
   from .svdq import SidecarSpanProvider
 
   components = _transformer_components(model_index)
@@ -517,14 +513,14 @@ def _open_streaming_svdq_sidecar(
                      "calibration-span sidecar covers the layers of one module, but the model "
                      f"declares {[name for name, _cls in components]}.")
   sidecar_dir = str(config.get_svdq_kwargs()["calibration_spans_path"])
-  manifest = load_svdq_calibration_spans_manifest(sidecar_dir)
-  validate_svdq_sidecar_manifest(manifest,
+  provider = SidecarSpanProvider(sidecar_dir, tp_rank=tp_rank)
+  validate_svdq_sidecar_manifest(provider.manifest,
                                  config,
                                  tp_path=tp_path,
                                  tp_size=tp_size,
                                  tp_group_ranks=tp_group_ranks,
                                  device=device)
-  return SidecarSpanProvider(sidecar_dir, tp_rank=tp_rank), sidecar_manifest_digest(manifest)
+  return provider, provider.digest
 
 
 def _preflight_streaming_svdq_sidecar_layers(
@@ -562,14 +558,19 @@ def _preflight_streaming_svdq_sidecar_layers(
       if not isinstance(job, LinearJob) or job.svdq_entry is None:
         continue
       layers.append((job.path, int(job.local_shape[0]), int(job.full_shape[0])))
-  return preflight_streaming_svdq_sidecar(provider.sidecar_dir,
-                                          config,
-                                          layers=layers,
-                                          tp_path=tp_path,
-                                          tp_size=tp_size,
-                                          tp_group_ranks=tp_group_ranks,
-                                          tp_rank=tp_rank,
-                                          device=device)
+  digest = preflight_streaming_svdq_sidecar(provider.sidecar_dir,
+                                            config,
+                                            layers=layers,
+                                            tp_path=tp_path,
+                                            tp_size=tp_size,
+                                            tp_group_ranks=tp_group_ranks,
+                                            tp_rank=tp_rank,
+                                            device=device,
+                                            manifest=provider.manifest)
+  if digest != provider.digest:
+    raise ValueError(f"SVDQ calibration sidecar digest {digest} disagrees with the opened "
+                     f"provider digest {provider.digest}; rebuild or reopen the sidecar.")
+  return provider.digest
 
 
 def _sync_phase(
@@ -597,6 +598,110 @@ def _sync_phase(
   if errors:
     raise RuntimeError(f"Streaming conversion {label} failed on " + "; ".join(errors))
   return value, gathered
+
+
+def _consensus_sidecar_digest(gathered: Sequence[Mapping[str, Any]]) -> str | None:
+  """Return the sidecar digest shared by every rank, or raise on cross-rank mismatch.
+
+  :param gathered: Per-rank ``_sync_phase`` result records carrying ``value`` digests.
+  :returns: The consensus digest, or ``None`` when no sidecar is used (all values ``None``).
+  :raises RuntimeError: If two ranks hold different sidecar digests.
+  """
+
+  if not gathered:
+    raise RuntimeError("Streaming conversion sidecar digest check received no rank results.")
+  first = gathered[0].get("value")
+  for index, item in enumerate(gathered):
+    if item.get("value") != first:
+      raise RuntimeError(f"Streaming conversion sidecar content digest mismatch across ranks: "
+                         f"rank0 has {first!r} but rank{index} has {item.get('value')!r}.")
+  return None if first is None else str(first)
+
+
+def _open_streaming_svdq_sidecar_synced(
+  dist: Any,
+  world_size: int,
+  label: str,
+  **open_kwargs: Any,
+) -> tuple[Any, str]:
+  """Open and validate the sidecar on every rank inside ``_sync_phase``, then check its digest.
+
+  :param dist: Process-group module, or ``None`` for a single-rank run.
+  :param world_size: Number of participating conversion ranks.
+  :param label: Phase label used by ``_sync_phase`` failure messages.
+  :param open_kwargs: Keyword arguments forwarded to ``_open_streaming_svdq_sidecar``.
+  :returns: ``(span_provider, consensus_digest)`` on this rank.
+  :raises RuntimeError: If any rank fails preflight or ranks hold different sidecar digests.
+  """
+
+  holder: dict[str, Any] = {}
+
+  def _local_open() -> str:
+    provider, digest = _open_streaming_svdq_sidecar(**open_kwargs)
+    holder["provider"] = provider
+    return str(digest)
+
+  _, gathered = _sync_phase(dist, int(world_size), label, _local_open)
+  digest = _consensus_sidecar_digest(gathered)
+  provider = holder["provider"]
+  if digest is None or digest != provider.digest:
+    raise RuntimeError(f"Streaming conversion sidecar digest {digest!r} disagrees with provider "
+                       f"digest {provider.digest!r}.")
+  return provider, digest
+
+
+def _preflight_streaming_svdq_sidecar_layers_synced(
+  dist: Any,
+  world_size: int,
+  label: str,
+  provider: Any,
+  config: QuantizeConfig,
+  bindings: Mapping[str, ComponentBinding],
+  component_names: Sequence[str],
+  *,
+  device: torch.device,
+  tp_path: str,
+  tp_size: int,
+  tp_group_ranks: Sequence[int],
+  tp_rank: int,
+) -> str:
+  """Verify per-layer sidecar coverage on every rank via ``_sync_phase`` and check consensus.
+
+  :param dist: Process-group module, or ``None`` for a single-rank run.
+  :param world_size: Number of participating conversion ranks.
+  :param label: Phase label used by ``_sync_phase`` failure messages.
+  :param provider: Opened sidecar span provider of this rank.
+  :param config: SVDQ PTQ config of the conversion.
+  :param bindings: Component bindings keyed by component name.
+  :param component_names: Component order used by the conversion.
+  :param device: Device the conversion runs on.
+  :param tp_path: Topology path of this conversion.
+  :param tp_size: Tensor-parallel size of this conversion.
+  :param tp_group_ranks: Ordered global ranks of the conversion's tensor-parallel group.
+  :param tp_rank: Position of this rank inside the topology.
+  :returns: The consensus sidecar content digest.
+  :raises RuntimeError: If any rank fails layer preflight or ranks hold different digests.
+  """
+
+  def _local_layers() -> str:
+    return _preflight_streaming_svdq_sidecar_layers(
+      provider,
+      config,
+      bindings,
+      component_names,
+      device=device,
+      tp_path=tp_path,
+      tp_size=tp_size,
+      tp_group_ranks=tp_group_ranks,
+      tp_rank=tp_rank,
+    )
+
+  _, gathered = _sync_phase(dist, int(world_size), label, _local_layers)
+  digest = _consensus_sidecar_digest(gathered)
+  if digest is None or digest != provider.digest:
+    raise RuntimeError(f"Streaming conversion layer preflight sidecar digest {digest!r} disagrees "
+                       f"with provider digest {provider.digest!r}.")
+  return digest
 
 
 def _job_output_keys(job: LinearJob | CopyJob | Magi2PackedJob) -> list[str]:
@@ -1899,16 +2004,18 @@ def run_streaming_conversion(
                          f"{capability[0]}{capability[1]}.")
   resume = bool(getattr(args, "resume", False))
   # Streaming writes one checkpoint per TP rank, so a multi-rank conversion is always the native
-  # topology; without `--parallel-config` the conversion is topology-free. A sidecar has to
-  # declare the same topology the conversion will produce.
-  streaming_tp_path = ("native" if tp_size > 1 or getattr(args, "parallel_params", None) is not None
-                       else "none")
+  # topology; `tp_size == 1` is topology-free regardless of whether `--parallel-config tp=1` was
+  # given. A sidecar has to declare the same topology the conversion will produce.
+  streaming_tp_path = "native" if tp_size > 1 else "none"
   streaming_tp_group_ranks = list(range(tp_size)) if tp_size > 1 else [0]
   svdq_sidecar_provider: Any = None
   sidecar_digest: str | None = None
   if config.is_svdq() and config.is_svdq_ptq():
-    svdq_sidecar_provider, sidecar_digest = _open_streaming_svdq_sidecar(
-      config,
+    svdq_sidecar_provider, sidecar_digest = _open_streaming_svdq_sidecar_synced(
+      dist,
+      world_size,
+      "sidecar-preflight",
+      config=config,
       model_index=model_index,
       device=device,
       tp_path=streaming_tp_path,
@@ -2083,7 +2190,10 @@ def run_streaming_conversion(
   # The sidecar preflight needs the binding's target layers, so it runs once Phase C has resolved
   # them and before Phase E0 or Phase D touch any artifact.
   if svdq_sidecar_provider is not None:
-    sidecar_digest = _preflight_streaming_svdq_sidecar_layers(
+    sidecar_digest = _preflight_streaming_svdq_sidecar_layers_synced(
+      dist,
+      world_size,
+      "sidecar-layer-preflight",
       svdq_sidecar_provider,
       config,
       bindings,

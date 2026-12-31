@@ -274,46 +274,82 @@ def calibration_spans_sha256(sidecar_dir: str | os.PathLike[str]) -> str:
   return sidecar_manifest_digest(load_svdq_calibration_spans_manifest(sidecar_dir))
 
 
+def _module_linear_dtype(module: nn.Module) -> torch.dtype | None:
+  """Return the weight dtype of the first linear candidate under ``module``."""
+
+  from ...distributed.tensor_parallel.layers import TensorParallelLinear
+
+  for sub in module.modules():
+    if isinstance(sub, TensorParallelLinear):
+      return sub.linear.weight.dtype
+    if isinstance(sub, nn.Linear):
+      return sub.weight.dtype
+  return None
+
+
 def resolve_svdq_span_dtypes(
   precision: str,
   svdq_kwargs: Mapping[str, Any],
   *,
   module: nn.Module | None = None,
   device: torch.device | str | None = None,
+  torch_dtype: torch.dtype | None = None,
 ) -> tuple[torch.dtype, torch.dtype]:
-  """Return the ``(accumulation, math)`` span dtype of one SVDQ calibration run.
+  """Return the ``(torch_dtype, math_dtype)`` span dtypes of one SVDQ calibration run.
 
-  W4A4 accumulates spans in the run's ``torch_dtype`` (bfloat16 on a BF16-capable device, float16
-  on CPU) and casts them to ``_resolve_math_dtype``; every other family hooks the raw activation
-  and reduces it in the activation dtype, which the family workers then read as float32. A sidecar
-  records both dtypes so a sidecar built under one calibration dtype can never be consumed by a run
-  that would have collected a different one.
+  W4A4 casts observations to the run's ``torch_dtype`` (bfloat16 on a BF16-capable device, float16
+  on CPU), reduces in ``math_dtype`` and stores the span in ``math_dtype`` (``torch_dtype`` for
+  ``calibrate_precision="low"``, float32 for ``"medium"``/``"high"``). Every other family hooks the
+  raw activation and reduces it in its native dtype — the linear's activation/weight dtype — while
+  family workers read the span as float32 math. For non-W4A4 families ``torch_dtype`` is therefore
+  the activation dtype and ``math_dtype`` is float32.
 
   :param precision: Runtime SVDQ precision spelling such as `int4`, `fp8` or `w2a4`.
   :param svdq_kwargs: Resolved SVDQ kwargs of the run.
   :param module: Module holding the candidate layers, when the caller has one; its device decides
-    the calibration dtype of an `auto` quantize device.
+    the calibration dtype of an `auto` quantize device and its linear weights give the activation
+    dtype of non-W4A4 spans.
   :param device: Calibration device to assume when no module is available yet.
+  :param torch_dtype: Explicit activation dtype override; defaults to the module's linear weight
+    dtype for non-W4A4 families (or bfloat16 when neither is known, matching streaming BF16).
   :returns: ``(torch_dtype, math_dtype)``.
   """
 
   from .quantizer import _normalize_dtype, _resolve_math_dtype
 
   if precision not in _SVDQ_W4A4_SPAN_PRECISIONS:
-    return torch.bfloat16, torch.float32
+    activation_dtype = torch_dtype
+    if activation_dtype is None and module is not None:
+      activation_dtype = _module_linear_dtype(module)
+    if activation_dtype is None:
+      activation_dtype = torch.bfloat16
+    return activation_dtype, torch.float32
   calibrate_precision = str(svdq_kwargs.get("calibrate_precision", "low"))
-  if module is not None:
-    from .ptq import _resolve_svdq_quantize_device
-
-    resolved_device = _resolve_svdq_quantize_device(module, dict(svdq_kwargs))
-  elif device is not None:
-    resolved_device = torch.device(device)
-  elif str(svdq_kwargs.get("quantize_device", "auto") or "auto") == "cpu":
-    resolved_device = torch.device("cpu")
+  if torch_dtype is not None:
+    resolved_torch_dtype = torch_dtype
   else:
-    resolved_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-  torch_dtype = _normalize_dtype(None, resolved_device)
-  return torch_dtype, _resolve_math_dtype(torch_dtype, calibrate_precision)
+    if module is not None:
+      from .ptq import _resolve_svdq_quantize_device
+
+      resolved_device = _resolve_svdq_quantize_device(module, dict(svdq_kwargs))
+    elif device is not None:
+      resolved_device = torch.device(device)
+    elif str(svdq_kwargs.get("quantize_device", "auto") or "auto") == "cpu":
+      resolved_device = torch.device("cpu")
+    else:
+      resolved_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    resolved_torch_dtype = _normalize_dtype(None, resolved_device)
+  return resolved_torch_dtype, _resolve_math_dtype(resolved_torch_dtype, calibrate_precision)
+
+
+def _expected_svdq_span_dtype(
+  precision: str,
+  torch_dtype: torch.dtype,
+  math_dtype: torch.dtype,
+) -> torch.dtype:
+  """Return the dtype of stored span tensors for the resolved calibration dtypes."""
+
+  return math_dtype if precision in _SVDQ_W4A4_SPAN_PRECISIONS else torch_dtype
 
 
 def _tp_group_ranks(group: Any, tp_size: int) -> list[int]:
@@ -425,12 +461,13 @@ def validate_svdq_sidecar_manifest(
   tp_group_ranks: Sequence[int],
   module: nn.Module | None = None,
   device: torch.device | str | None = None,
+  torch_dtype: torch.dtype | None = None,
 ) -> None:
   """Validate a sidecar manifest against the run that is about to consume it.
 
   Every provenance field has to describe the quantization the consumer would have run itself, so a
-  sidecar built for another family, rank, calibration precision, calibration dtype or parallel
-  layout fails closed before any layer is quantized.
+  sidecar built for another family, rank, calibration precision, calibration dtype, span dtype or
+  parallel layout fails closed before any layer is quantized.
 
   :param manifest: Sidecar manifest mapping.
   :param quantize_config: SVDQ PTQ config of the consuming run.
@@ -439,6 +476,8 @@ def validate_svdq_sidecar_manifest(
   :param tp_group_ranks: Ordered global ranks of the consuming tensor-parallel group.
   :param module: Module holding the candidate layers, when the caller has one.
   :param device: Calibration device to assume when no module is available yet.
+  :param torch_dtype: Explicit activation dtype override for non-W4A4 consumers (or W4A4 calibration
+    dtype override); defaults to module weight dtype or the calibration device.
   :raises ValueError: If any provenance field disagrees with the consuming run.
   """
 
@@ -482,10 +521,12 @@ def validate_svdq_sidecar_manifest(
     raise ValueError(f"SVDQ calibration sidecar records calibrate_precision "
                      f"{calibrate_precision!r}, but the run would calibrate with "
                      f"{svdq_kwargs.get('calibrate_precision')!r}.")
-  torch_dtype, math_dtype = resolve_svdq_span_dtypes(str(expected["canonical_precision"]),
+  precision = str(expected["canonical_precision"])
+  torch_dtype, math_dtype = resolve_svdq_span_dtypes(precision,
                                                      svdq_kwargs,
                                                      module=module,
-                                                     device=device)
+                                                     device=device,
+                                                     torch_dtype=torch_dtype)
   if str(manifest.get("torch_dtype")) != str(torch_dtype):
     raise ValueError(f"SVDQ calibration sidecar records torch_dtype "
                      f"{manifest.get('torch_dtype')!r}, but the run would collect spans in "
@@ -493,6 +534,14 @@ def validate_svdq_sidecar_manifest(
   if str(manifest.get("math_dtype")) != str(math_dtype):
     raise ValueError(f"SVDQ calibration sidecar records math_dtype {manifest.get('math_dtype')!r},"
                      f" but the run would accumulate them in {str(math_dtype)!r}.")
+  expected_span_dtype = _expected_svdq_span_dtype(precision, torch_dtype, math_dtype)
+  for layer_name, entry in _require_mapping(manifest.get("layers"), "layers").items():
+    for rank, rank_entry in _require_mapping(entry.get("ranks"), "ranks").items():
+      span_dtype = str(_require_mapping(rank_entry, "rank entry").get("span_dtype") or "")
+      if span_dtype != str(expected_span_dtype):
+        raise ValueError(f"SVDQ calibration sidecar layer {layer_name or '<root>'!r} rank {rank} "
+                         f"has span dtype {span_dtype!r}, but this consumer requires span dtype "
+                         f"{str(expected_span_dtype)!r} for bitwise parity.")
   alpha = manifest.get("alpha")
   if (isinstance(alpha, bool) or not isinstance(alpha, (int, float))
       or float(alpha) != SVDQ_SPAN_ALPHA):
@@ -762,21 +811,39 @@ def _collect_sidecar_spans(module, quantize_config, context, calibrate_fn, quant
 
 
 def _tp_rank_and_world(dist: Any, tp_group_ranks: Sequence[int]) -> tuple[int, int]:
+  """Return ``(tp_rank, world_size)`` after validating single-TP-group topology.
+
+  Only a process group that spans exactly the whole TP group ``[0, ..., tp_size - 1]`` is supported:
+  a DP x TP topology (where ``dist.get_world_size() != tp_size``) or non-covering ranks is rejected
+  locally before any collective runs, so a mismatched rank can never hang a peer inside a gather.
+
+  :param dist: The ``torch.distributed`` module (or a stand-in with the same interface).
+  :param tp_group_ranks: Ordered global ranks recorded for the sidecar topology.
+  :returns: ``(tp_rank_in_group, world_size)``.
+  :raises ValueError: If the initialized world does not exactly match ``tp_group_ranks``.
+  """
+
   if dist is None or not dist.is_initialized():
     return 0, 1
   global_rank = int(dist.get_rank())
+  world = int(dist.get_world_size())
   ranks = [int(rank) for rank in tp_group_ranks]
+  if world != len(ranks) or ranks != list(range(world)):
+    raise ValueError(f"SVDQ calibration sidecar requires a single tensor-parallel group covering "
+                     f"the whole process group (tp_group_ranks == [0..world-1]), got "
+                     f"world_size={world} and tp_group_ranks={ranks}; DP x TP topologies are not "
+                     "supported for sidecar collectives.")
   if global_rank not in ranks:
-    raise ValueError(f"SVDQ calibration sidecar producer runs on global rank {global_rank}, which "
-                     f"is not part of the recorded tp_group_ranks {ranks}.")
-  return ranks.index(global_rank), len(ranks)
+    raise ValueError(f"SVDQ calibration sidecar runs on global rank {global_rank}, which is not "
+                     f"part of the recorded tp_group_ranks {ranks}.")
+  return ranks.index(global_rank), world
 
 
 def _resolve_tp_group(dist: Any, module: nn.Module, layer_names, tp_group_ranks):
   from ...distributed.tensor_parallel.layers import TensorParallelLinear
   from .ptq import _get_named_submodule
 
-  if dist is None or not dist.is_initialized() or len(tp_group_ranks) < 2:
+  if dist is None or not dist.is_initialized():
     return None
   for name in layer_names:
     target = _get_named_submodule(module, name)
@@ -795,7 +862,7 @@ def _resolve_tp_group(dist: Any, module: nn.Module, layer_names, tp_group_ranks)
 def build_svdq_calibration_spans(
   module: nn.Module,
   quantize_config: Any,
-  calibrate_fn: Callable[..., Any],
+  calibrate_fn: Callable[..., Any] | None,
   output_dir: str | os.PathLike[str],
   *,
   source_fingerprint: str | None = None,
@@ -813,15 +880,16 @@ def build_svdq_calibration_spans(
     ``calibration_spans_path``) and resolve the same quant type, calibration precision and topology
     as the run that will consume the sidecar.
   :param calibrate_fn: Calibration callback, invoked with the same keyword convention the online
-    SVDQ PTQ path uses.
+    SVDQ PTQ path uses. Pass ``None`` to use ``quantize_config.calibrate_fn``; passing a different
+    callable from ``quantize_config.calibrate_fn`` is rejected rather than silently ignored.
   :param output_dir: Directory that receives the manifest and the per-rank span files.
   :param source_fingerprint: Caller-supplied provenance label. Defaults to a SHA-256 over the
     module class name and the sorted ``(name, shape, dtype)`` parameter signature, which labels the
     module structure only and never identifies trained weights.
   :returns: Summary with the manifest path, the sidecar digest, the layer count, the unobserved
     layers and the producer's peak host RSS.
-  :raises ValueError: If the config is not an SVDQ PTQ config, no candidate layer exists, or a
-    candidate layer produced a span of unexpected width.
+  :raises ValueError: If the config is not an SVDQ PTQ config, two distinct calibration callbacks
+    are supplied, no candidate layer exists, or a span has unexpected width or dtype.
   """
 
   import torch.distributed as dist
@@ -830,11 +898,18 @@ def build_svdq_calibration_spans(
 
   if not isinstance(module, nn.Module):
     raise TypeError(f"Expected nn.Module, got {type(module)}.")
-  if not callable(calibrate_fn):
-    raise TypeError("calibrate_fn must be callable.")
   if not quantize_config.is_svdq() or quantize_config.is_svdq_dq():
     raise ValueError("build_svdq_calibration_spans supports SVDQ PTQ (non-_dq) quant types only, "
                      f"got {quantize_config.quant_type!r}.")
+  config_calibrate = getattr(quantize_config, "calibrate_fn", None)
+  if calibrate_fn is not None and config_calibrate is not None and calibrate_fn is not config_calibrate:
+    raise ValueError(
+      "build_svdq_calibration_spans got conflicting calibration callbacks: "
+      "quantize_config.calibrate_fn and the calibrate_fn argument are different "
+      "callables; pass one callback (or pass calibrate_fn=None to use the config's).")
+  resolved_calibrate = calibrate_fn if calibrate_fn is not None else config_calibrate
+  if not callable(resolved_calibrate):
+    raise TypeError("calibrate_fn must be callable (or set quantize_config.calibrate_fn).")
   context = SVDQPTQContext.from_config(module, quantize_config)
   svdq_kwargs = context.svdq_kwargs
   if str(svdq_kwargs.get("smooth_strategy", "activation")) != "activation":
@@ -852,8 +927,9 @@ def build_svdq_calibration_spans(
     raise ValueError(f"SVDQ calibration sidecar producer runs on {world} rank(s), but the recorded "
                      f"topology has tp_size={tp_size}.")
   torch_dtype, math_dtype = resolve_svdq_span_dtypes(precision, svdq_kwargs, module=module)
+  expected_span_dtype = _expected_svdq_span_dtype(precision, torch_dtype, math_dtype)
 
-  collected = _collect_sidecar_spans(module, quantize_config, context, calibrate_fn,
+  collected = _collect_sidecar_spans(module, quantize_config, context, resolved_calibrate,
                                      quantize_device)
   spans = {
     name: collected[name].detach().to("cpu").contiguous()
@@ -875,13 +951,14 @@ def build_svdq_calibration_spans(
     if int(span.numel()) != local_widths[name]:
       raise ValueError(f"Calibration produced a span of {int(span.numel())} entries for layer "
                        f"{name or '<root>'!r}, but its local input width is {local_widths[name]}.")
-    if str(span.dtype) != str(torch_dtype):
+    if str(span.dtype) != str(expected_span_dtype):
       raise ValueError(f"Calibration collected a {span.dtype} span for layer {name or '<root>'!r},"
-                       f" but the resolved span dtype of the run is {torch_dtype}.")
+                       f" but the resolved span dtype of the run is {expected_span_dtype}.")
 
+  tp_group = _resolve_tp_group(dist, module, layer_names, tp_group_ranks)
   width_kinds = {name: "local" for name in spans}
   if tp_path == "legacy":
-    spans = _gather_legacy_spans(dist, spans, local_widths, full_widths, tp_size)
+    spans = _gather_legacy_spans(dist, spans, local_widths, full_widths, tp_size, group=tp_group)
     width_kinds = {name: "global" for name in spans}
     for name, span in spans.items():
       if int(span.numel()) != full_widths[name]:
@@ -889,7 +966,7 @@ def build_svdq_calibration_spans(
                          f"{int(span.numel())} entries, expected full_in_features="
                          f"{full_widths[name]}.")
   elif tp_path == "native":
-    _require_replicated_spans_agree(dist, spans, local_widths, full_widths, tp_size)
+    _require_replicated_spans_agree(dist, spans, local_widths, full_widths, tp_size, group=tp_group)
   elif world > 1:
     raise ValueError("A topology-free SVDQ calibration sidecar must be produced by a single "
                      f"process, got world_size={world}.")
@@ -903,37 +980,30 @@ def build_svdq_calibration_spans(
     "rank_file": sidecar_rank_file_name(tp_rank),
     "rank_file_sha256": hashlib.sha256(rank_file.read_bytes()).hexdigest(),
     "layer_names": sorted(spans),
+    "layer_shapes": {
+      name: {
+        "local_in_features": int(local_widths[name]),
+        "span_numel": int(span.numel()),
+        "span_dtype": str(span.dtype),
+        "full_in_features": int(full_widths[name]),
+      }
+      for name, span in spans.items()
+    },
     "layer_digests": {
       name: span_tensor_sha256(span)
       for name, span in spans.items()
     },
   }
-  gathered = _all_gather_object(dist, rank_payload, world)
+  gathered = _all_gather_object(dist, rank_payload, world, group=tp_group)
   rank_files: dict[str, str] = {}
   for index, payload in enumerate(gathered):
-    if payload["layer_names"] != gathered[0]["layer_names"]:
-      raise ValueError(
-        f"SVDQ calibration sidecar producer rank{index} observed layers "
-        f"{payload['layer_names']}, but rank0 observed {gathered[0]['layer_names']}.")
     rank_files[str(int(payload["rank"]))] = str(payload["rank_file_sha256"])
+  expected_rank_keys = {str(rank) for rank in range(int(tp_size))}
+  if set(rank_files) != expected_rank_keys:
+    raise ValueError(f"SVDQ calibration sidecar producer gathered rank payloads for "
+                     f"{sorted(rank_files)}, expected ranks {sorted(expected_rank_keys)}.")
 
-  by_rank = {int(payload["rank"]): payload for payload in gathered}
-  layers: dict[str, Any] = {}
-  for name, span in spans.items():
-    ranks: dict[str, Any] = {}
-    for rank, payload in sorted(by_rank.items()):
-      ranks[str(rank)] = {
-        "local_in_features": int(local_widths[name]),
-        "span_numel": int(span.numel()),
-        "span_dtype": str(span.dtype),
-        "sha256": str(payload["layer_digests"][name]),
-      }
-    layers[name] = {
-      "serialize_prefix": _serialize_prefix(name),
-      "span_width_kind": width_kinds[name],
-      "full_in_features": int(full_widths[name]),
-      "ranks": ranks,
-    }
+  layers = _build_sidecar_layers(gathered, width_kinds)
 
   manifest = {
     "schema_version":
@@ -968,7 +1038,7 @@ def build_svdq_calibration_spans(
   if tp_rank == 0:
     _write_manifest(directory, manifest)
   if world > 1:
-    dist.barrier(group=_resolve_tp_group(dist, module, layer_names, tp_group_ranks))
+    dist.barrier(group=tp_group)
   return {
     "manifest": str(directory / SVDQ_CALIBRATION_SPANS_MANIFEST),
     "sidecar_dir": str(directory),
@@ -982,12 +1052,66 @@ def build_svdq_calibration_spans(
   }
 
 
+def _build_sidecar_layers(
+  gathered: Sequence[Mapping[str, Any]],
+  width_kinds: Mapping[str, str],
+) -> dict[str, Any]:
+  """Assemble manifest ``layers`` entries from per-rank payloads.
+
+  Every per-rank ``local_in_features`` / ``span_numel`` / ``span_dtype`` value is read from that
+  rank's own payload, never from the writer process's geometry, so uneven row-sharded widths are
+  recorded faithfully.
+
+  :param gathered: Per-rank ``rank_payload`` mappings.
+  :param width_kinds: ``layer -> span_width_kind`` mapping shared by all ranks.
+  :returns: Manifest ``layers`` mapping.
+  :raises ValueError: If ranks disagree on observed layer names or full logical widths.
+  """
+
+  by_rank = {int(payload["rank"]): payload for payload in gathered}
+  reference_names = list(gathered[0]["layer_names"])
+  for payload in gathered:
+    if list(payload["layer_names"]) != reference_names:
+      raise ValueError("SVDQ calibration sidecar producer ranks observed different layer sets: "
+                       f"{payload['layer_names']} vs {reference_names}.")
+  layers: dict[str, Any] = {}
+  for name in reference_names:
+    ranks: dict[str, Any] = {}
+    full_width: int | None = None
+    for rank in sorted(by_rank):
+      payload = by_rank[rank]
+      shape = _require_mapping(
+        _require_mapping(payload.get("layer_shapes"), "layer_shapes").get(name),
+        f"layer_shapes[{name!r}]")
+      rank_full = int(shape["full_in_features"])
+      if full_width is None:
+        full_width = rank_full
+      elif rank_full != full_width:
+        raise ValueError(f"SVDQ calibration sidecar layer {name or '<root>'!r} has rank-dependent "
+                         f"full_in_features ({full_width} vs {rank_full} on rank{rank}).")
+      ranks[str(rank)] = {
+        "local_in_features": int(shape["local_in_features"]),
+        "span_numel": int(shape["span_numel"]),
+        "span_dtype": str(shape["span_dtype"]),
+        "sha256": str(payload["layer_digests"][name]),
+      }
+    layers[name] = {
+      "serialize_prefix": _serialize_prefix(name),
+      "span_width_kind": width_kinds[name],
+      "full_in_features": int(full_width),
+      "ranks": ranks,
+    }
+  return layers
+
+
 def _gather_legacy_spans(
   dist: Any,
   spans: Mapping[str, torch.Tensor],
   local_widths: Mapping[str, int],
   full_widths: Mapping[str, int],
   tp_size: int,
+  *,
+  group: Any = None,
 ) -> dict[str, torch.Tensor]:
   """Reconstruct the global span of every legacy tensor-parallel layer.
 
@@ -998,7 +1122,7 @@ def _gather_legacy_spans(
   """
 
   gathered: list[Any] = [None] * int(tp_size)
-  dist.all_gather_object(gathered, {str(name): span for name, span in spans.items()})
+  dist.all_gather_object(gathered, {str(name): span for name, span in spans.items()}, group=group)
   global_spans: dict[str, torch.Tensor] = {}
   for name in spans:
     key = str(name)
@@ -1021,6 +1145,8 @@ def _require_replicated_spans_agree(
   local_widths: Mapping[str, int],
   full_widths: Mapping[str, int],
   tp_size: int,
+  *,
+  group: Any = None,
 ) -> None:
   """Reject a native tensor-parallel sidecar whose full-width layer spans disagree per rank."""
 
@@ -1029,22 +1155,20 @@ def _require_replicated_spans_agree(
     return
   payload = {str(name): span_tensor_sha256(spans[name]) for name in replicated}
   gathered: list[Any] = [None] * int(tp_size)
-  dist.all_gather_object(gathered, payload)
+  dist.all_gather_object(gathered, payload, group=group)
   for name in replicated:
-    digests = {digest
-               } if not gathered else {payload[str(name)]} | {item[str(name)]
-                                                              for item in gathered}
+    digests = {payload[str(name)]} | {item[str(name)] for item in gathered}
     if len(digests) != 1:
       raise ValueError(f"Native tensor-parallel ranks observed different activation spans for the "
                        f"replicated-input layer {name or '<root>'!r}; calibrate with identical "
                        "inputs on every rank.")
 
 
-def _all_gather_object(dist: Any, payload: Any, world: int) -> list[Any]:
+def _all_gather_object(dist: Any, payload: Any, world: int, group: Any = None) -> list[Any]:
   if dist is None or not dist.is_initialized() or int(world) < 2:
     return [payload]
   gathered: list[Any] = [None] * int(world)
-  dist.all_gather_object(gathered, payload)
+  dist.all_gather_object(gathered, payload, group=group)
   return gathered
 
 
@@ -1087,9 +1211,9 @@ def _write_manifest(directory: Path, manifest: Mapping[str, Any]) -> None:
 
 
 def _cache_dit_version() -> str:
-  import cache_dit
+  from ... import __version__
 
-  return str(getattr(cache_dit, "__version__", "unknown"))
+  return str(__version__)
 
 
 def _peak_rss_bytes() -> int | None:
@@ -1129,6 +1253,7 @@ def preflight_streaming_svdq_sidecar(
   tp_group_ranks: Sequence[int],
   tp_rank: int = 0,
   device: torch.device | str | None = None,
+  manifest: Mapping[str, Any] | None = None,
 ) -> str:
   """Validate a sidecar against a streaming conversion and return its content digest.
 
@@ -1144,11 +1269,16 @@ def preflight_streaming_svdq_sidecar(
   :param tp_group_ranks: Ordered global ranks of the conversion's tensor-parallel group.
   :param tp_rank: Position of this rank inside the topology.
   :param device: Conversion device, used to resolve the expected span dtypes.
+  :param manifest: Already loaded and structurally validated manifest to check, avoiding a second
+    read from disk; defaults to loading it from ``sidecar_dir``.
   :returns: The sidecar content digest to bind into the journal and the manifest.
   :raises ValueError: If the sidecar disagrees with the conversion or misses a target layer.
   """
 
-  manifest = load_svdq_calibration_spans_manifest(sidecar_dir)
+  if manifest is None:
+    manifest = load_svdq_calibration_spans_manifest(sidecar_dir)
+  else:
+    manifest = _require_mapping(manifest, "manifest")
   validate_svdq_sidecar_manifest(manifest,
                                  quantize_config,
                                  tp_path=tp_path,

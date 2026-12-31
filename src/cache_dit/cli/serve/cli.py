@@ -6,6 +6,7 @@ import os
 
 from ...logger import init_logger
 from ..entrypoint import get_base_args, maybe_postprocess_args
+from ..quantize import SvdqPtqCliQuantizationError
 from ..generate import add_selector_args, resolve_selector
 from ..ray_pipeline import close_ray_model_on_error, prepare_ray_model
 from ..registers import ModelRegistry, TaskType
@@ -52,7 +53,10 @@ def get_serve_args() -> argparse.Namespace:
   add_selector_args(parser)
   add_serve_args(parser)
   args = parser.parse_args()
-  return maybe_postprocess_args(resolve_selector(parser, args))
+  try:
+    return maybe_postprocess_args(resolve_selector(parser, args))
+  except SvdqPtqCliQuantizationError as exc:
+    parser.error(str(exc))
 
 
 def entrypoint() -> None:

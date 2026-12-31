@@ -194,11 +194,14 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
   args.compile = False
   args.offload_type = None
   args.offload_fields = {}
+  # The converter routes SVDQ PTQ through its own streaming sidecar gate below rather than the
+  # generate/serve online rejection in `_resolve_cli_quantization`.
+  args._allow_svdq_ptq_quantize = True
   _resolve_cli_quantization(args)
   if args.quantize_fields.get("backend") == "mindiesd":
     parser.error("MindIE-SD W8A8 is online-only. Use --quantize-config w8a8_npu at inference time.")
   _resolve_convert_parallelism(args, parser)
-  _reject_streaming_svdq_ptq(args, parser)
+  _gate_svdq_ptq_conversion(args, parser)
   if args.tp_size > 1:
     from .config import is_offline_svdq_dq_tp_supported
     from .serialization import _serialization_kind
@@ -237,8 +240,8 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
   return args
 
 
-def _reject_streaming_svdq_ptq(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-  """Fail closed on an unsupported streaming SVDQ PTQ request before the config is built.
+def _gate_svdq_ptq_conversion(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+  """Reject non-streaming SVDQ PTQ and gate streaming SVDQ PTQ with clean ``parser.error`` exits.
 
   Streaming SVDQ conversion is dynamic quantization, or post-training quantization whose activation
   spans come from a calibration sidecar. The check runs before any ``QuantizeConfig`` is built for
@@ -280,8 +283,7 @@ def _reject_streaming_svdq_ptq(args: argparse.Namespace, parser: argparse.Argume
   )
 
   tp_size = int(getattr(args, "tp_size", 1) or 1)
-  tp_path = ("native"
-             if tp_size > 1 or getattr(args, "parallel_params", None) is not None else "none")
+  tp_path = "native" if tp_size > 1 else "none"
   try:
     manifest = load_svdq_calibration_spans_manifest(
       str(config.get_svdq_kwargs()["calibration_spans_path"]))
@@ -293,6 +295,40 @@ def _reject_streaming_svdq_ptq(args: argparse.Namespace, parser: argparse.Argume
                                    device=torch.device(str(getattr(args, "device", "cuda"))))
   except (TypeError, ValueError) as exc:
     parser.error(f"--streaming SVDQ PTQ sidecar cannot serve this conversion: {exc}")
+  _gate_streaming_sidecar_transformer_count(args, parser)
+
+
+def _gate_streaming_sidecar_transformer_count(args: argparse.Namespace,
+                                              parser: argparse.ArgumentParser) -> None:
+  """Fail with ``parser.error`` when a sidecar conversion does not have one transformer component.
+
+  Reads ``model_index.json`` structurally without importing component classes, so multi-transformer
+  and transformer-less pipelines fail at the CLI gate with exit 2 instead of a traceback later.
+
+  :param args: Parsed conversion arguments carrying ``model_path``.
+  :param parser: Converter argument parser used for the user-facing error.
+  """
+
+  model_path = getattr(args, "model_path", None)
+  if not model_path:
+    return
+  model_index_path = Path(str(model_path)) / "model_index.json"
+  if not model_index_path.is_file():
+    return
+  try:
+    model_index = json.loads(model_index_path.read_text(encoding="utf-8"))
+  except (OSError, ValueError) as exc:
+    parser.error(f"--streaming SVDQ PTQ cannot read {str(model_index_path)!r}: {exc}")
+  entries = []
+  if isinstance(model_index, dict):
+    for name in ("transformer", "transformer_ref", "transformer_2", "unconditional_transformer"):
+      raw = model_index.get(name)
+      if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+        entries.append(name)
+  if len(entries) != 1:
+    parser.error("Streaming SVDQ PTQ conversion requires exactly one transformer component: a "
+                 "calibration-span sidecar covers the layers of one module, but model_index.json "
+                 f"declares {entries or 'no transformer components'}.")
 
 
 def _resolve_streaming_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
