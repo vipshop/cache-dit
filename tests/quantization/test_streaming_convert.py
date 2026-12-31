@@ -1536,9 +1536,13 @@ def test_streaming_tp1_roundtrip_spy_parity_and_reports(tmp_path: Path) -> None:
   assert component_manifest["streaming"]["file_count"] > 1
   assert len(component_manifest["streaming"]["weight_files"]) > 1
   assert component_manifest["streaming"]["index"] == INDEX_FILENAME
+  # The optional `sidecar` and `colwise_spans` digests always land so later releases can bind
+  # calibration sidecars and colwise smooth spans without changing the journal schema.
   assert set(component_manifest["streaming"]["digests"]) == {
-    "source", "config", "tp_plan", "jobs", "output"
+    "source", "config", "tp_plan", "jobs", "output", "sidecar", "colwise_spans"
   }
+  assert component_manifest["streaming"]["digests"]["sidecar"] is None
+  assert component_manifest["streaming"]["digests"]["colwise_spans"] is None
   assert (root / "quant_manifest.json").is_file()
   files = sorted(path.name for path in _component_dir(root).iterdir())
   assert "streaming_report.rank0.json" in files

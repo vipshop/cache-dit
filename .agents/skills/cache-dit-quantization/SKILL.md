@@ -143,6 +143,22 @@ CLI：`--quantize-config "k=v,k=v"`（`quant_type`（省略时默认 `float8_per
 - 原地 `--save-dir MODEL_DIR`：不复制、不删除、不改写源文件，只新增 `cache_dit_quant/` 与根 `quant_manifest.json`；原浮点权重保留，总磁盘占用增加。
 - 两种模式都把量化 config、manifest 和权重写到 `cache_dit_quant/<component>/`。`source_model` 只用于模型选择与溯源；搬迁后不读取原源目录或 Hub 权重。
 
+### 5.4.1 流式转换（`--streaming`，PR-SVDQ-2）
+
+`cache-dit-convert --streaming` 原地把 float transformer 逐层量化成多分片 streaming checkpoint，全程只用 `safe_open.get_slice` + 逐张量 SHA-256 索引 + journal，不物化整层 float 权重。支持面：native FP8/NVFP4 **以及全部 8 个 SVDQ family 的 DQ**（`smooth_strategy` 取 `identity`/`weight`/`weight_inv`）。**streaming SVDQ 只支持 `_dq`**：streaming PTQ 需要外部 calibration spans 输入（后续 release），当前在 CLI gate（`converter._reject_streaming_svdq_ptq`，exit 2、无 traceback）与 `support.svdq_streaming_ptq_supported` 双处 fail-closed。同样拒绝：`few_shot`、`fused_mlp`、`--auto-precision-plan`、observer、`serialize_to`、`calibrate_fn`、`components_to_quantize`；`--save-dir` 必须等于 `MODEL_DIR`。
+
+落点与契约（改这里前先读）：
+
+- `quantization/streaming/support.py`：唯一支持谓词 `streaming_quant_supported(config, *, serialization_kind=None)`；converter 两个 gate、runner `_validate_streaming_config` 都调它，别在别处复制条件。
+- `quantization/streaming/svdq.py`：目标布局来自 `device="meta"` 的真实 family 模块（`build_svdq_layer_entry` 的 `buffers`，含 `shape`/`dtype`/`kind`，绝不硬编码 key 集）；单层量化入口 `quantize_svdq_local_linear` 逐 family 调 online 同一个函数（int4/nvfp4 → `_quantize_from_activation_span`；fp8/w4a8 → `_quantize_svdq_w8a8`/`_w4a8`；w6a6 → `_quantize_svdq_w6a6`；w1a4~w3a4 → `_quantize_svdq_wNa4`，packed 不传 `linear_cls`）。
+- colwise span：`runner._reduce_svdq_colwise_spans` 在 Phase C 之后、Phase D 之前（`_sync_phase(..., "svdq-weight-span", _phase_e0)`，仅 `config.is_svdq()` 时插入）用共享 `compute_local_weight_span` 做**唯一一次** MAX all_reduce（helper 内部做，严禁再 reduce），Phase E 用 `precomputed_weight_span`，**转换阶段零 collective**；摘要写 journal/digest 的 `colwise_spans`（校验消息固定为 `Resume colwise smooth span digest mismatch`）。`identity` 平滑的 colwise 层记录空列表摘要。
+- journal：`digests` 现在固定 7 个 key（原 5 个仍严格 `str`；`sidecar`/`colwise_spans` 允许 `None` 或 64-hex）。
+- manifest：`manifest["svdq"]`（`format_version: 1`）+ `quantized_layers`；索引 key 为 `{_serialize_layer_name(layer)}.{buffer}`（root 用 `__root__`）。
+- 直接加载：`serialization._load_streaming_svdq_component`（`_load_svdq_component` 里 `manifest.get("streaming")` 早分支）。加载前先按 meta 布局、tp_plan、index key 集合做 preflight，再逐张量 `get_slice` + 校验 sha256，`load_state_dict(strict=True)` 后 `_apply_identity_smooth_flag`、钩子迁移，最后 `_replace_tp_bf16_shells` + base 张量赋值；TP>1 由运行时 `apply_tp_plan` 包 `TensorParallelLinear`。绝不要退回整文件 `load_svdq`。
+- 资源报告新增 `svdq_quantized_payload_bytes`/`svdq_source_weight_bytes`/`svdq_payload_byte_ratio`/`colwise_weight_span_source_bytes` 与 `timing.colwise_weight_span_seconds`；`weight_ratio_scope` 自适配 SVDQ 文案。
+- 测试：`tests/quantization/test_streaming_svdq.py`（CPU：布局/spec、单层与整组件 state 逐张量 `torch.equal`、journal 摘要、loader preflight、CLI gate）与 `test_streaming_svdq_tp.py`（GPU：TP1/TP2 parity、resume 矩阵与不对称 resume；TP4/TP8 留作用户窗口）。worker：`_streaming_svdq_worker.py`。
+- 已知边界：`int4/nvfp4` 的量化 dtype 由设备决定（`_normalize_dtype(None, device)`，CUDA→bf16，CPU→fp16），所以 CPU 上做 parity 必须显式传 `torch_dtype=torch.bfloat16`；CLI 参数表目前只暴露 `svdq_*_dq`，streaming PTQ gate 需要单测直接驱动。
+
 ### 5.5 SVDQ fused_mlp：W8A8（FP8）vs W4A4（INT4/NVFP4）
 
 使用方式：`QuantizeConfig(quant_type="svdq_fp8_r128_dq", svdq_kwargs={"fused_mlp": True, "smooth_strategy": "identity"})`，或 CLI `--quantize-config quant_type=svdq_fp8_r128_dq --svdq-config fused_mlp=true`；`cache_dit.load(float_model, config)` 在 `fused_mlp=True` 时自动重放 pass（load 时在 eval 下应用再恢复 training 标志）。`fused_mlp` 只对 `precision="fp8"` 放开，`w4a8`/`fp6`/`w6a6`/`w1a4~w3a4` 仍拒绝。

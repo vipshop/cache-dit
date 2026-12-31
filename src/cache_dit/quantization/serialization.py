@@ -16,7 +16,7 @@ from torch import nn
 
 from ..logger import init_logger
 from .backend import QuantizeBackend
-from .config import QuantizeConfig
+from .config import QuantizeConfig, canonical_svdq_quant_type
 from .streaming import geometry as _geometry
 
 logger = init_logger(__name__)
@@ -1155,6 +1155,424 @@ def _save_svdq_component(
   }
 
 
+def _streaming_svdq_plan_layer(
+  tp_plan: Mapping[str, Any],
+  layer: str,
+) -> Mapping[str, Any]:
+  """Return the recorded TP plan entry of one streaming SVDQ layer."""
+
+  spec = (tp_plan.get("layers") or {}).get(layer)
+  if spec is None:
+    raise ValueError(f"Streaming SVDQ checkpoint has no tp_plan entry for {layer!r}.")
+  if len(_geometry.layer_packed_blocks(spec)) > 1:
+    raise NotImplementedError("Streaming SVDQ checkpoints do not support packed_blocks "
+                              f"{spec.get('packed_blocks')!r} at {layer!r}.")
+  return spec
+
+
+def _streaming_svdq_local_shape(
+  *,
+  layer: str,
+  entry: Mapping[str, Any],
+  tp_plan: Mapping[str, Any] | None,
+  tp_size: int,
+  tp_rank: int,
+  tp_mode: str,
+) -> tuple[int, int]:
+  """Return the verified local ``(in_features, out_features)`` of one SVDQ layer."""
+
+  local_in = int(entry["local_in_features"])
+  local_out = int(entry["local_out_features"])
+  if tp_mode != "native":
+    return local_in, local_out
+  if tp_plan is None:
+    raise ValueError(f"Streaming SVDQ TP checkpoint requires a recorded tp_plan at {layer!r}.")
+  spec = _streaming_svdq_plan_layer(tp_plan, layer)
+  full_in = int(spec.get("full_in_features") or local_in)
+  full_out = int(spec.get("full_out_features") or local_out)
+  expected_in, expected_out = _geometry.local_linear_shape(
+    str(spec.get("mode", "replicate")),
+    spec,
+    tp_size,
+    tp_rank,
+    full_in=full_in,
+    full_out=full_out,
+  )
+  if (expected_in, expected_out) != (local_in, local_out):
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records local shape "
+                     f"{(local_in, local_out)} but the tp_plan implies "
+                     f"{(expected_in, expected_out)}.")
+  return local_in, local_out
+
+
+def _validate_streaming_svdq_entry(
+  *,
+  layer: str,
+  entry: Mapping[str, Any],
+  block: Mapping[str, Any],
+  svdq_kwargs: Mapping[str, Any],
+  torch_dtype: torch.dtype,
+  tp_plan: Mapping[str, Any] | None,
+  tp_size: int,
+  tp_rank: int,
+  tp_mode: str,
+) -> tuple[int, int]:
+  """Validate one SVDQ layer record against the family's meta runtime layout.
+
+  :returns: The verified local ``(in_features, out_features)`` of the layer.
+  :raises ValueError: If the record disagrees with the family's meta ``state_dict()`` layout.
+  """
+
+  from .streaming.svdq import (
+    build_svdq_meta_module,
+    svdq_buffer_specs,
+    svdq_padded_features,
+    svdq_quant_type_details,
+    svdq_serialize_prefix,
+  )
+
+  precision = str(entry.get("precision") or "")
+  canonical = str(entry.get("canonical_precision") or "")
+  if canonical != str(block.get("canonical_precision") or ""):
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records canonical_precision {canonical!r} "
+                     f"but the component records {block.get('canonical_precision')!r}.")
+  expected_prefix = svdq_serialize_prefix(layer)
+  if str(entry.get("serialize_prefix") or "") != expected_prefix:
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records serialize_prefix "
+                     f"{entry.get('serialize_prefix')!r}, expected {expected_prefix!r}.")
+  details = svdq_quant_type_details(str(entry.get("quant_type") or ""))
+  if details["precision"] != precision or details["canonical_precision"] != canonical:
+    raise ValueError(f"Streaming SVDQ layer {layer!r} quant_type {entry.get('quant_type')!r} does "
+                     "not match its recorded precision.")
+  local_in, local_out = _streaming_svdq_local_shape(
+    layer=layer,
+    entry=entry,
+    tp_plan=tp_plan,
+    tp_size=tp_size,
+    tp_rank=tp_rank,
+    tp_mode=tp_mode,
+  )
+  meta = build_svdq_meta_module(
+    precision=precision,
+    in_features=local_in,
+    out_features=local_out,
+    rank=int(entry["rank"]),
+    bias=bool(entry["has_bias"]),
+    torch_dtype=torch_dtype,
+    svdq_kwargs=svdq_kwargs,
+  )
+  expected_buffers = svdq_buffer_specs(meta)
+  recorded_buffers = entry.get("buffers")
+  if not isinstance(recorded_buffers, Mapping) or set(recorded_buffers) != set(expected_buffers):
+    raise ValueError(f"Streaming SVDQ layer {layer!r} buffer set does not match the {canonical} "
+                     f"runtime layout: recorded {sorted(recorded_buffers or ())}, expected "
+                     f"{sorted(expected_buffers)}.")
+  for name, spec in expected_buffers.items():
+    recorded = recorded_buffers[name]
+    if (list(spec["shape"]) != [int(dim) for dim in recorded.get("shape") or ()]
+        or str(spec["dtype"]) != str(recorded.get("dtype"))
+        or spec["kind"] != recorded.get("kind")):
+      raise ValueError(f"Streaming SVDQ layer {layer!r} buffer {name!r} records {recorded}, "
+                       f"expected {spec}.")
+  padded = svdq_padded_features(meta)
+  recorded_padded = (int(entry["padded_in_features"]), int(entry["padded_out_features"]))
+  if padded != recorded_padded:
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records padded widths {recorded_padded}, "
+                     f"expected {padded}.")
+  return local_in, local_out
+
+
+class _StreamingShardFiles:
+  """Open streaming shards one at a time and read single tensors through ``get_slice``."""
+
+  def __init__(self, component_dir: Path, key_to_file: Mapping[str, str]) -> None:
+    self.component_dir = Path(component_dir)
+    self._key_to_file = dict(key_to_file)
+    self._file_name: str | None = None
+    self._context: Any | None = None
+    self._handle: Any | None = None
+
+  def _open(self, file_name: str) -> Any:
+    if self._file_name == file_name and self._handle is not None:
+      return self._handle
+    from safetensors import safe_open
+
+    self.close()
+    context = safe_open(str(self.component_dir / file_name), framework="pt", device="cpu")
+    self._context = context
+    self._handle = context.__enter__()
+    self._file_name = file_name
+    return self._handle
+
+  def close(self) -> None:
+    if self._context is not None:
+      try:
+        self._context.__exit__(None, None, None)
+      finally:
+        self._context = None
+        self._handle = None
+        self._file_name = None
+
+  def read(self, key: str, expected_sha256: str) -> torch.Tensor:
+    """Read and hash one stored tensor.
+
+    :param key: Streaming index key.
+    :param expected_sha256: Digest recorded in the streaming index.
+    :returns: The verified tensor.
+    """
+
+    from .streaming.writer import verify_streaming_tensor_sha256
+
+    handle = self._open(self._key_to_file[key])
+    return verify_streaming_tensor_sha256(
+      handle,
+      key,
+      expected_sha256,
+      context=f"Streaming weight file {self._file_name} tensor",
+    )
+
+
+def _load_streaming_svdq_component(
+  module: nn.Module,
+  component_dir: Path,
+  manifest: Mapping[str, Any],
+  device: torch.device,
+  *,
+  svdq_overrides: Mapping[str, Any] | None = None,
+  assign_local: bool = False,
+  tp_rank: int = 0,
+) -> nn.Module:
+  """Load a bounded-memory streaming SVDQ component without densifying any layer.
+
+  Streaming SVDQ checkpoints already hold the quantized tensor set, so loading never reads a
+  monolithic checkpoint, never densifies and never re-quantizes. Every tensor streams through
+  ``safe_open.get_slice``, is hashed against the streaming index, and is assigned into the exact
+  runtime class the family would have produced online.
+
+  :param module: Config-built float shell with global dimensions.
+  :param component_dir: Component checkpoint directory holding the streaming artifacts.
+  :param manifest: Parsed ``component_manifest.json``.
+  :param device: Device the runtime modules are materialized on.
+  :param svdq_overrides: Optional runtime-only SVDQ keyword overrides.
+  :param assign_local: Whether this rank loads its own baked per-rank shard.
+  :param tp_rank: Rank whose shard is loading.
+  :returns: The quantized component with local SVDQ runtime modules installed.
+  :raises ValueError: If the manifest, the streaming index or the stored tensors disagree with
+    the family layout.
+  """
+
+  from .streaming.journal import _validate_streaming_spec_metadata
+  from .streaming.svdq import SVDQ_STREAMING_FORMAT_VERSION, svdq_serialize_prefix
+  from .svdquant.ptq import (
+    _apply_identity_smooth_flag,
+    _attach_quantization_metadata,
+    _build_local_svdq_module,
+    _get_named_submodule,
+    _get_parent_and_child,
+    _svdq_local_linear_type,
+  )
+  from ..distributed.context_parallel.hooks import HookRegistry
+  block = manifest.get("svdq")
+  if not isinstance(block, Mapping):
+    raise ValueError(f"Streaming SVDQ manifest at {component_dir} has no svdq block.")
+  if block.get("format_version") != SVDQ_STREAMING_FORMAT_VERSION:
+    raise ValueError(f"Unsupported streaming SVDQ format_version at {component_dir}: "
+                     f"{block.get('format_version')!r}.")
+  layers = block.get("layers")
+  if not isinstance(layers, Mapping) or not layers:
+    raise ValueError(f"Streaming SVDQ manifest at {component_dir} has no svdq layers.")
+  quantized_layers = manifest.get("quantized_layers")
+  if not isinstance(quantized_layers, list) or [str(name)
+                                                for name in quantized_layers] != list(layers):
+    raise ValueError(f"Streaming SVDQ manifest at {component_dir} records quantized_layers that "
+                     "do not match the svdq layer order.")
+  restored_config = _restore_config(manifest["quantize_config"], svdq_overrides=svdq_overrides)
+  quant_type = str(block.get("quant_type") or "")
+  if canonical_svdq_quant_type(str(
+      restored_config.quant_type)) != canonical_svdq_quant_type(quant_type):
+    raise ValueError(f"Streaming SVDQ manifest at {component_dir} records quant_type "
+                     f"{quant_type!r} but its config snapshot records "
+                     f"{restored_config.quant_type!r}.")
+  svdq_kwargs = dict(block.get("resolved_svdq_kwargs") or restored_config.get_svdq_kwargs())
+  if not restored_config.is_svdq_dq():
+    raise ValueError("Streaming SVDQ checkpoints capture dynamic quantization only; "
+                     f"{quant_type!r} is not a `_dq` type.")
+
+  tp_mode = str(block.get("tp_mode") or "none")
+  tp_size = int(block.get("tp_size", 1) or 1)
+  if tp_mode not in ("none", "native"):
+    raise ValueError(f"Unsupported streaming SVDQ tp_mode {tp_mode!r} at {component_dir}.")
+  tp_plan = manifest.get("tp_plan")
+  if tp_mode == "none":
+    if tp_size != 1 or assign_local:
+      raise ValueError(f"Streaming SVDQ checkpoint at {component_dir} was converted without TP; "
+                       "load it without a TP degree.")
+    tp_plan = None
+  else:
+    if not assign_local:
+      raise ValueError(f"Streaming SVDQ checkpoint at {component_dir} holds per-rank TP shards; "
+                       "load it with the matching TP degree and rank.")
+    if not 0 <= int(tp_rank) < tp_size:
+      raise ValueError(f"tp_rank {tp_rank} is outside [0, {tp_size}).")
+    if not isinstance(tp_plan, Mapping):
+      raise ValueError(f"Streaming SVDQ checkpoint at {component_dir} is missing its tp_plan.")
+    if int(tp_plan.get("tp_size", 1) or 1) != tp_size:
+      raise ValueError(f"Streaming SVDQ tp_plan records tp={tp_plan.get('tp_size')} but the "
+                       f"checkpoint records tp={tp_size}.")
+
+  torch_dtype = torch.bfloat16
+  local_shapes: dict[str, tuple[int, int]] = {}
+  for layer, entry in layers.items():
+    if not isinstance(entry, Mapping):
+      raise ValueError(f"Invalid streaming SVDQ layer record at {layer!r}.")
+    local_shapes[layer] = _validate_streaming_svdq_entry(
+      layer=layer,
+      entry=entry,
+      block=block,
+      svdq_kwargs=svdq_kwargs,
+      torch_dtype=torch_dtype,
+      tp_plan=tp_plan,
+      tp_size=tp_size,
+      tp_rank=int(tp_rank),
+      tp_mode=tp_mode,
+    )
+
+  index = _validate_streaming_spec_metadata(manifest, component_dir)
+  key_map = _tp_saved_key_mapping(module, tp_plan)
+  svdq_keys: dict[str, tuple[str, str]] = {}
+  for layer, entry in layers.items():
+    prefix = svdq_serialize_prefix(layer)
+    for buffer_name in entry["buffers"]:
+      svdq_keys[f"{prefix}.{buffer_name}"] = (layer, buffer_name)
+  consumed_shell_keys: set[str] = set()
+  for layer in layers:
+    prefix = svdq_serialize_prefix(layer)
+    consumed_shell_keys.update({f"{prefix}.weight", f"{prefix}.bias"})
+  base_keys = set(module.state_dict()) - consumed_shell_keys
+  index_keys = set(index["tensors"])
+  index_base_keys = {key: key_map.get(key, key) for key in index_keys - set(svdq_keys)}
+  expected_keys = set(svdq_keys) | set(index_base_keys)
+  missing = expected_keys - index_keys
+  unexpected = index_keys - expected_keys
+  if missing or unexpected:
+    raise ValueError(f"Streaming SVDQ checkpoint at {component_dir} does not match the manifest: "
+                     f"missing={sorted(missing)[:8]}, unexpected={sorted(unexpected)[:8]}")
+  if set(index_base_keys.values()) != base_keys:
+    raise ValueError(
+      f"Streaming SVDQ checkpoint at {component_dir} base tensors do not match the "
+      f"component shell: missing={sorted(base_keys - set(index_base_keys.values()))[:8]}"
+      f", unexpected={sorted(set(index_base_keys.values()) - base_keys)[:8]}")
+  key_to_file = {
+    key: file_entry["name"]
+    for file_entry in index["files"]
+    for key in file_entry["keys"]
+  }
+  reader = _StreamingShardFiles(component_dir, key_to_file)
+  hashed: set[str] = set()
+  loaded_layers: list[str] = []
+  from .native_guard import native_component_load
+
+  try:
+    for layer, entry in layers.items():
+      payload: dict[str, torch.Tensor] = {}
+      for buffer_name in entry["buffers"]:
+        index_key = f"{entry['serialize_prefix']}.{buffer_name}"
+        tensor = reader.read(index_key, index["tensors"][index_key]["sha256"])
+        hashed.add(index_key)
+        spec = entry["buffers"][buffer_name]
+        if (list(int(dim) for dim in tensor.shape) != [int(dim) for dim in spec["shape"]]
+            or str(tensor.dtype) != str(spec["dtype"])):
+          raise ValueError(f"Streaming SVDQ tensor {index_key!r} has "
+                           f"{tuple(tensor.shape)}/{tensor.dtype}, expected "
+                           f"{spec['shape']}/{spec['dtype']}.")
+        payload[buffer_name] = tensor
+        del tensor
+      local_in, local_out = local_shapes[layer]
+      with native_component_load():
+        quantized_module = _build_local_svdq_module(
+          linear_type=_svdq_local_linear_type(str(entry["precision"])),
+          precision=str(entry["precision"]),
+          in_features=local_in,
+          out_features=local_out,
+          rank=int(entry["rank"]),
+          bias=bool(entry["has_bias"]),
+          torch_dtype=torch_dtype,
+          device=device,
+          svdq_kwargs=svdq_kwargs,
+        )
+        quantized_module.load_state_dict(payload, strict=True)
+      del payload
+      _apply_identity_smooth_flag(quantized_module, svdq_kwargs, str(entry["precision"]))
+      target_module = module if layer == "" else _get_named_submodule(module, layer)
+      HookRegistry.transfer_hooks(target_module, quantized_module)
+      if layer == "":
+        module = quantized_module
+      else:
+        parent, child_name = _get_parent_and_child(module, layer)
+        setattr(parent, child_name, quantized_module)
+      loaded_layers.append(layer)
+      del quantized_module
+    module = _replace_tp_bf16_shells(module, layers, tp_plan, int(tp_rank))
+    target_state = module.state_dict()
+    for index_key in sorted(index_base_keys):
+      tensor = reader.read(index_key, index["tensors"][index_key]["sha256"])
+      hashed.add(index_key)
+      mapped = index_base_keys[index_key]
+      target = target_state.get(mapped)
+      if target is None:
+        raise ValueError(f"Streaming SVDQ base tensor {index_key!r} maps to unknown shell tensor "
+                         f"{mapped!r}.")
+      if tuple(target.shape) != tuple(tensor.shape):
+        raise ValueError(f"Streaming SVDQ base tensor {index_key!r} has shape "
+                         f"{tuple(tensor.shape)}, expected {tuple(target.shape)}.")
+      _assign_base_tensor(module, mapped, tensor)
+      del tensor
+    if hashed != index_keys:
+      raise ValueError("Streaming SVDQ load did not hash every indexed tensor: "
+                       f"missing={sorted(index_keys - hashed)[:8]}")
+  finally:
+    reader.close()
+  svdq_targets = {
+    f"{layer}.{buffer_name}" if layer else buffer_name
+    for layer in layers
+    for buffer_name in layers[layer]["buffers"]
+  }
+  uncovered = set(target_state) - svdq_targets - base_keys
+  if uncovered:
+    raise ValueError("Streaming SVDQ base tensors do not cover the component: "
+                     f"missing={sorted(uncovered)[:8]}")
+  _attach_quantization_metadata(
+    module,
+    quant_type=quant_type,
+    quantized_layer_names=loaded_layers,
+    exclude_layers=list(manifest["quantize_config"].get("exclude_layers") or []),
+    svdq_kwargs=svdq_kwargs,
+    checkpoint_path=None,
+  )
+  module._svdq_streaming = {
+    "tp_mode": tp_mode,
+    "tp_size": tp_size,
+    "tp_rank": int(tp_rank),
+    "sidecar_sha256": block.get("sidecar_sha256"),
+    "colwise_spans_sha256": block.get("colwise_spans_sha256"),
+  }
+  return module.eval()
+
+
+def _assign_base_tensor(module: nn.Module, key: str, tensor: torch.Tensor) -> None:
+  """Assign one streamed base tensor into the shell, replacing a parameter or buffer."""
+
+  parent_name, _, child_name = key.rpartition(".")
+  parent = module.get_submodule(parent_name) if parent_name else module
+  tensor = tensor.detach()
+  if child_name in parent._parameters:
+    parent._parameters[child_name] = nn.Parameter(tensor, requires_grad=False)
+  elif child_name in parent._buffers:
+    parent._buffers[child_name] = tensor
+  else:
+    raise ValueError(f"Streaming SVDQ base entry {key!r} matches no parameter or buffer.")
+
+
 def _load_svdq_component(
   module: nn.Module,
   component_dir: Path,
@@ -1167,6 +1585,15 @@ def _load_svdq_component(
 ) -> nn.Module:
   from safetensors.torch import load_file
   from .svdquant.ptq import load_svdq
+
+  if manifest.get("streaming") is not None:
+    return _load_streaming_svdq_component(module,
+                                          component_dir,
+                                          manifest,
+                                          device,
+                                          svdq_overrides=svdq_overrides,
+                                          assign_local=assign_local,
+                                          tp_rank=tp_rank)
 
   checkpoint = component_dir / str(manifest["checkpoint"])
   config = _restore_config(

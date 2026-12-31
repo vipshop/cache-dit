@@ -23,6 +23,7 @@ __all__ = [
   "compute_local_weight_span",
   "compute_smooth_scale",
   "standardize_calibration_activations",
+  "svdq_layer_candidate_reason",
   "validate_linear_geometry",
 ]
 
@@ -119,6 +120,54 @@ def validate_linear_geometry(
   if rank not in allowed_ranks:
     raise ValueError(f"The SVDQ-{precision.upper()} runtime requires rank {allowed_ranks}, "
                      f"got {rank}.")
+
+
+def svdq_layer_candidate_reason(
+  layer_name: str,
+  linear: nn.Module,
+  *,
+  rank: int,
+  precision: str,
+  exclude_layers: tp.Sequence[str] = (),
+  filter_fn: tp.Any = None,
+  candidate_names: tp.Sequence[str] | None = None,
+) -> str | None:
+  """Return why one linear layer is not an SVDQ candidate, or ``None`` when it is one.
+
+  Online SVDQ quantization and offline streaming conversion must select exactly the same layers,
+  so both call this single predicate instead of keeping two copies of the rules. The rules are
+  ordered: an explicit ``filter_fn`` replaces the exclude list, and geometry is checked last so
+  an excluded layer never raises a rank error.
+
+  :param layer_name: Full module path of the candidate linear layer.
+  :param linear: Local floating-point ``nn.Linear`` holding the layer's weight.
+  :param rank: Requested low-rank residual rank.
+  :param precision: SVDQ precision spelling of the run, such as `int4` or `w2a4`.
+  :param exclude_layers: Substrings that exclude a candidate.
+  :param filter_fn: Optional callable replacing the exclude list.
+  :param candidate_names: Names the layer is known by when matching ``exclude_layers``; defaults
+    to ``[layer_name]``.
+  :returns: A human-readable skip reason, or ``None`` for a quantizable candidate.
+  """
+
+  names = tuple(candidate_names) if candidate_names is not None else (layer_name, )
+  if filter_fn is not None:
+    from .ptq import _call_with_supported_kwargs
+
+    if not bool(_call_with_supported_kwargs(filter_fn, m=linear, module=linear, name=layer_name)):
+      return "filtered by filter_fn"
+  elif any(pattern in name for pattern in exclude_layers for name in names):
+    return "excluded by exclude_layers"
+  try:
+    validate_linear_geometry(
+      linear.in_features,
+      linear.out_features,
+      rank=rank,
+      precision=precision,
+    )
+  except (NotImplementedError, ValueError) as exc:
+    return str(exc)
+  return None
 
 
 def _pad_to_multiple_128(x: int) -> int:

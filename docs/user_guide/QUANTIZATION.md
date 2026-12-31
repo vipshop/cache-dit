@@ -2080,6 +2080,65 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
   --parallel-config 'tp=2'
 ```
 
+### Bounded-memory streaming conversion (`--streaming`)
+
+`--streaming` converts in place without ever materializing a float transformer: source safetensors
+are read slice by slice through `safe_open.get_slice`, one layer is quantized at a time, and the
+result is written back as a multi-shard streaming checkpoint with a per-tensor SHA-256 index and a
+journal. Layers that stay unquantized are streamed as copies, so the float weights are never held
+at once.
+
+Supported inputs:
+
+- cache-dit native FP8/NVFP4 (`float8_per_row`, `float8_per_tensor`, `float8_per_block`,
+  `float8_weight_only`, `nvfp4`, `nvfp4_weight_only` with `backend=cache_dit`).
+- SVDQ dynamic quantization for every family: `svdq_int4_r*_dq`, `svdq_nvfp4_r*_dq`,
+  `svdq_fp8_r*_dq`/`svdq_w8a8_r*_dq`, `svdq_w4a8_r*_dq`, `svdq_w6a6_r*_dq`/`svdq_fp6_r*_dq`,
+  `svdq_w1a4_r*_dq`, `svdq_w2a4_r*_dq` and `svdq_w3a4_r*_dq`, with `smooth_strategy` of
+  `identity`, `weight` or `weight_inv`.
+
+Boundaries of this release:
+
+- Streaming SVDQ supports dynamic quantization (`_dq`) only. Streaming PTQ needs a
+  caller-supplied calibration-spans source that is not part of this release, so a streaming PTQ
+  request is rejected up front with an explicit message instead of failing inside quantization.
+- `smooth_strategy=few_shot`, `fused_mlp=True`, `--auto-precision-plan`, quantization observers,
+  `serialize_to`, `calibrate_fn`, and component-scoped `components_to_quantize` are rejected.
+- `--save-dir` must equal `MODEL_DIR`; the source directory is never rewritten.
+- `--resume` reuses every recorded shard, re-hashes the existing tensors it recomputes, and fails
+  closed on any digest, geometry or provenance mismatch.
+
+An SVDQ streaming component stores the quantized tensors of every layer in the streaming shards,
+so direct loading never densifies, re-quantizes or replays a planner. `component_manifest.json`
+records the whole layer provenance in `manifest["svdq"]`: canonical precision and quant type,
+resolved SVDQ kwargs, the per-layer buffer layout (`buffers` with `shape`, `dtype` and
+`parameter`/`buffer` ownership), `serialize_prefix`, packed stage/group selections, the padded
+feature widths, and the digests of the calibration sidecar (`sidecar_sha256`, `null` in this
+release) and of the shared colwise smooth spans (`colwise_spans_sha256`). Loading re-derives the
+expected layout from a `device="meta"` runtime module of the family and rejects any mismatch before
+touching the model.
+
+Column-sharded layers whose smooth factor depends on the weight need a shared span across the TP
+group. Streaming computes that span once, before the conversion phase, with the same
+`compute_local_weight_span` helper the online path uses, so every rank derives an identical smooth
+factor while the conversion phase itself issues no collective. The journal records the span digest
+as `digests.colwise_spans` and resume compares it before any per-tensor work.
+
+```bash
+# Stream a FLUX transformer in place with SVDQ NVFP4 dynamic quantization and a baked TP2 layout
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
+  --save-dir /path/to/FLUX.1-dev \
+  --quantize-config 'svdq_nvfp4_r32_dq' \
+  --svdq-config 'smooth_strategy=weight' \
+  --streaming --streaming-output-shard-size 2GiB --parallel-config 'tp=2'
+
+# Continue an interrupted streaming conversion
+python3 -m cache_dit.convert /path/to/FLUX.1-dev \
+  --save-dir /path/to/FLUX.1-dev \
+  --quantize-config 'svdq_nvfp4_r32_dq' \
+  --streaming --resume
+```
+
 ### Copy and in-place conversion
 
 With different `MODEL_DIR` and `--save-dir` paths, the converter copies the complete source directory before loading and quantizing the copied pipeline. The copy includes unquantized weights, pipeline configs, tokenizers, schedulers, custom Python code, assets, and other workflow partitions. Hub inputs are first resolved to a complete local snapshot; the converter checks the Hub cache space before downloading it.

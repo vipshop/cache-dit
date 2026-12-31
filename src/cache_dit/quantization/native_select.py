@@ -208,3 +208,75 @@ def select_native_targets(
                          skipped_layers=skipped_layers,
                          num_linear=num_linear,
                          regions=tuple(regions))
+
+
+def svdq_candidate_regions(module: nn.Module, config) -> list[tuple[str, nn.Module]]:
+  """Return the ``(prefix, region)`` pairs an SVDQ run scans.
+
+  Online SVDQ quantization keeps the legacy scope rule, which differs from
+  :func:`resolve_native_regions`: the root module is never treated as a repeated block and a
+  missing ``repeated_blocks`` declaration falls back to whole-module quantization.
+
+  :param module: Module to scan.
+  :param config: SVDQ quantization config providing ``repeated_blocks``.
+  :returns: Non-empty list of ``(prefix, region)`` pairs.
+  """
+
+  repeated_blocks = getattr(module, "_repeated_blocks",
+                            config.repeated_blocks if config.repeated_blocks else None)
+  if config.regional_quantize and repeated_blocks:
+    regions = [(name, submodule) for name, submodule in module.named_modules()
+               if name and submodule.__class__.__name__ in repeated_blocks]
+    if regions:
+      return regions
+  return [("", module)]
+
+
+def select_svdq_targets(module: nn.Module, config) -> list[str]:
+  """Return the SVDQ candidate layer names of one module or meta shell.
+
+  Selection runs the same :func:`~cache_dit.quantization.svdquant.quantizer.
+  svdq_layer_candidate_reason` predicate that :class:`~cache_dit.quantization.svdquant.ptq.
+  SVDQPTQContext` uses online, so an offline streaming conversion selects exactly the layers
+  online quantization would repack.
+
+  :param module: Module or ``device="meta"`` shell to scan.
+  :param config: SVDQ quantization config.
+  :returns: Candidate full module names in scan order.
+  :raises ValueError: If no candidate survives the filter, exclude and geometry rules.
+  """
+
+  from .shard import iter_quantizable_linears
+  from .svdquant.quantizer import svdq_layer_candidate_reason
+
+  rank = config.get_svdq_rank()
+  precision = config.get_svdq_precision()
+  excluded = tuple(config.exclude_layers or ())
+  filter_fn = config.filter_fn
+  names: list[str] = []
+  skipped: list[str] = []
+  seen_names: set[str] = set()
+  seen_linears: set[int] = set()
+  for prefix, region in svdq_candidate_regions(module, config):
+    for _, layer_name, _, inner, candidate_names in iter_quantizable_linears(
+        region, prefix, seen_linears):
+      if layer_name in seen_names:
+        continue
+      seen_names.add(layer_name)
+      reason = svdq_layer_candidate_reason(
+        layer_name,
+        inner,
+        rank=rank,
+        precision=precision,
+        exclude_layers=excluded,
+        filter_fn=filter_fn,
+        candidate_names=candidate_names,
+      )
+      if reason is not None:
+        skipped.append(f"{layer_name} -> {reason}")
+        continue
+      names.append(layer_name)
+  if not names:
+    raise ValueError("SVDQ selection found no quantizable Linear layers in the target module. "
+                     f"Skipped layers: {skipped}.")
+  return names

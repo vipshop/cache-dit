@@ -1,4 +1,4 @@
-"""Bounded-memory streaming conversion for cache-dit native FP8/NVFP4 checkpoints."""
+"""Bounded-memory streaming conversion for native FP8/NVFP4 and SVDQ checkpoints."""
 
 from __future__ import annotations
 
@@ -16,10 +16,13 @@ __all__ = [
   "SourceSlice",
   "SourceWeightIndex",
   "StreamingJournal",
+  "SvdqJobContext",
   "TensorRecord",
   "build_binding",
   "plan_tensor_parallel",
+  "quantize_svdq_local_linear",
   "run_streaming_conversion",
+  "streaming_quant_supported",
 ]
 
 _EXPORTS = {
@@ -35,6 +38,9 @@ _EXPORTS = {
   "ShardedSafetensorsWriter": (".writer", "ShardedSafetensorsWriter"),
   "TensorRecord": (".writer", "TensorRecord"),
   "StreamingJournal": (".journal", "StreamingJournal"),
+  "SvdqJobContext": (".svdq", "SvdqJobContext"),
+  "quantize_svdq_local_linear": (".svdq", "quantize_svdq_local_linear"),
+  "streaming_quant_supported": (".support", "streaming_quant_supported"),
   "ResourceMonitor": (".runner", "ResourceMonitor"),
   "SourceReader": (".runner", "SourceReader"),
   "run_streaming_conversion": (".runner", "run_streaming_conversion"),

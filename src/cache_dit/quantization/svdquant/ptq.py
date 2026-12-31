@@ -34,7 +34,6 @@ from .quantizer import _normalize_dtype
 from .quantizer import _quantize_from_activation_span
 from .quantizer import _quantize_from_smooth_scale
 from .quantizer import _resolve_math_dtype
-from .quantizer import validate_linear_geometry
 
 logger = init_logger(__name__)
 
@@ -1097,14 +1096,9 @@ class SVDQPTQContext:
   def _record_skip(self, layer_name: str, reason: str) -> None:
     self.skipped_reasons.append(f"{layer_name or _ROOT_LAYER_NAME} -> {reason}")
 
-  def _is_excluded(self, layer_name: str) -> bool:
-    for exclude_name in self.exclude_layers:
-      if exclude_name in layer_name:
-        return True
-    return False
-
   def _collect_candidate_layer_names(self) -> list[str]:
     from ..shard import iter_quantizable_linears
+    from .quantizer import svdq_layer_candidate_reason
 
     regions = ([(block_name, block) for block_name, block in self.root_module.named_modules()
                 if block_name and block.__class__.__name__ in self.repeated_blocks]
@@ -1125,28 +1119,17 @@ class SVDQPTQContext:
         seen_names.add(layer_name)
         self.linear_layer_names.append(layer_name)
 
-        if self.filter_fn is not None and not bool(
-            _call_with_supported_kwargs(
-              self.filter_fn,
-              m=inner,
-              module=inner,
-              name=layer_name,
-            )):
-          self._record_skip(layer_name, "filtered by filter_fn")
-          continue
-        if self.filter_fn is None and any(self._is_excluded(name) for name in candidate_names):
-          self._record_skip(layer_name, "excluded by exclude_layers")
-          continue
-
-        try:
-          validate_linear_geometry(
-            inner.in_features,
-            inner.out_features,
-            rank=self.rank,
-            precision=self.precision,
-          )
-        except (NotImplementedError, ValueError) as exc:
-          self._record_skip(layer_name, str(exc))
+        reason = svdq_layer_candidate_reason(
+          layer_name,
+          inner,
+          rank=self.rank,
+          precision=self.precision,
+          exclude_layers=self.exclude_layers,
+          filter_fn=self.filter_fn,
+          candidate_names=candidate_names,
+        )
+        if reason is not None:
+          self._record_skip(layer_name, reason)
           continue
 
         candidate_layer_names.append(layer_name)
