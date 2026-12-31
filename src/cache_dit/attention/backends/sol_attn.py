@@ -301,6 +301,7 @@ def _sol_attention_backward_op(
   _AttnBackend.SOL_ATTN,
   constraints=[],
   supports_context_parallel=True,
+  supports_return_lse=False,
 )
 def _sol_attention(
   query: torch.Tensor,
