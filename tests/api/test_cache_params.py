@@ -1,6 +1,10 @@
 """Coverage for `--cache-config` and the cache-config string it produces."""
 
 import copy
+import json
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -294,3 +298,483 @@ def test_ray_cli_optimization_forwards_v2_and_auto_options(cache_params):
     assert kwargs["mode"] == "v1"
   # `_build_dbcache_config` does not write `mode` onto `DBCacheConfig`; `mode=` kwarg carries it.
   assert kwargs["cache_config"].mode is None
+
+
+_SMALL_SCHEDULE_MASKS = {
+  1: [1],
+  2: [1, 1],
+  3: [1, 1, 1],
+  5: [1, 1, 0, 1, 1],
+  7: [1, 1, 0, 1, 1, 1, 1],
+}
+
+# Literal masks dumped from the pre-fix implementation at BASE `fc623fa0`. Every schedule the old
+# code already accepted must keep emitting exactly these values for every policy.
+_EXPECTED_PREDEFINED_MASKS = {
+  "slow": [
+    (4, "1101"),
+    (6, "111001"),
+    (8, "11111011"),
+    (9, "111110111"),
+    (10, "1111011111"),
+    (11, "11110110111"),
+    (12, "111101101111"),
+    (13, "1111011011011"),
+    (14, "11110110110111"),
+    (15, "111101101101101"),
+    (16, "1111111101110011"),
+    (17, "11111111011100111"),
+    (18, "111111110111001101"),
+    (19, "1111111101110011101"),
+    (20, "11111111011100111001"),
+    (21, "111111110111001110011"),
+    (22, "1111111101110011100101"),
+    (23, "11111111011100111001101"),
+    (24, "111111110111001110011001"),
+    (25, "1111111101110011100110011"),
+    (26, "11111111011100111001100101"),
+    (27, "111111110111001110011001001"),
+    (28, "1111111101110011100110010001"),
+    (29, "11111111111101110011100110011"),
+    (40, "111111111111100111110001111100011001"
+     "0001"),
+    (50, "111111111111111111111100111110001111"
+     "10001110001101"),
+    (100, "111111111111111111111111111111111111"
+     "000111111111111100000000111111111111"
+     "1000001111100000110000000011"),
+  ],
+  "medium": [
+    (4, "1101"),
+    (6, "111001"),
+    (8, "11110101"),
+    (9, "111110101"),
+    (10, "1111011011"),
+    (11, "11110110101"),
+    (12, "111101101001"),
+    (13, "1111011010011"),
+    (14, "11110110100101"),
+    (15, "111101101001001"),
+    (16, "1111110110001001"),
+    (17, "11111101100011001"),
+    (18, "111111011000110001"),
+    (19, "1111110110001100011"),
+    (20, "11111101100011000101"),
+    (21, "111111011000110001101"),
+    (22, "1111110110001100011001"),
+    (23, "11111101100011000110001"),
+    (24, "111111011000110001100011"),
+    (25, "1111110110001100011000111"),
+    (26, "11111101100011000110001101"),
+    (27, "111111011000110001100011001"),
+    (28, "1111110110001100011000110001"),
+    (29, "11111111101100011000110001101"),
+    (40, "111111111100111000001110000011100011"
+     "0001"),
+    (50, "111111111111111100111000001110000011"
+     "10000011100001"),
+    (100, "111111111111111111111111110001111111"
+     "100000000000001111111100000000000001"
+     "1111111000000001111100000001"),
+  ],
+  "fast": [
+    (4, "1101"),
+    (6, "111001"),
+    (8, "11101001"),
+    (9, "111101001"),
+    (10, "1110100101"),
+    (11, "11101001001"),
+    (12, "111010010011"),
+    (13, "1110100100101"),
+    (14, "11101001001001"),
+    (15, "111010010010001"),
+    (16, "1111100000000001"),
+    (17, "11111100000000001"),
+    (18, "111111000000000001"),
+    (19, "1111110100000000001"),
+    (20, "11111101000000000001"),
+    (21, "111111010001000000001"),
+    (22, "1111110100010000000001"),
+    (23, "11111101000100001000001"),
+    (24, "111111010001000010000001"),
+    (25, "1111110100010000100000101"),
+    (26, "11111101000100001000001001"),
+    (27, "111111010001000010000010001"),
+    (28, "1111110100010000100000100001"),
+    (29, "11111111101000100001000001001"),
+    (40, "111111111100110000011000000110000010"
+     "0001"),
+    (50, "111111111110011000001100000001100000"
+     "00001100000001"),
+    (100, "111111111111111111111111110001110000"
+     "000000000111000000000000000000111000"
+     "0000000000000000001100000001"),
+  ],
+  "ultra": [
+    (4, "1101"),
+    (6, "111001"),
+    (8, "11001001"),
+    (9, "111001001"),
+    (10, "1101001001"),
+    (11, "11010010001"),
+    (12, "110100100011"),
+    (13, "1101001000101"),
+    (14, "11010010001001"),
+    (15, "110100100010001"),
+    (16, "1100000000000001"),
+    (17, "11100000000000001"),
+    (18, "111000000000000001"),
+    (19, "1111000000000000001"),
+    (20, "11110000000000000001"),
+    (21, "111100100000000000001"),
+    (22, "1111001000000000000001"),
+    (23, "11110010000010000000001"),
+    (24, "111100100000100000000001"),
+    (25, "1111001000001000000100001"),
+    (26, "11110010000010000001000001"),
+    (27, "111100100000100000010000001"),
+    (28, "1111001000001000000100000001"),
+    (29, "11111100100000100000010000001"),
+    (40, "111111000110000000011000000000010000"
+     "0001"),
+    (50, "111111100011000000000110000000000011"
+     "00000000000001"),
+    (100, "111111111111111111000000001110000000"
+     "000000000000001110000000000000000000"
+     "0000000110000000000000000001"),
+  ],
+}
+
+_STEPS_MASK_PROBE = """
+import json
+from cache_dit import steps_mask
+
+out = {}
+for total_steps in [1, 2, 3, 4, 5, 6, 7, 8, 12, 28]:
+  for policy in ["slow", "fast", "ultra"]:
+    key = f"{total_steps}:{policy}"
+    out[key] = steps_mask(total_steps=total_steps, mask_policy=policy)
+for bad in [0, -1]:
+  try:
+    steps_mask(total_steps=bad, mask_policy="fast")
+    out[f"bad:{bad}"] = "returned"
+  except Exception as error:
+    out[f"bad:{bad}"] = f"{type(error).__name__}: {error}"
+try:
+  steps_mask(compute_bins=[2], cache_bins=[1], total_steps=6)
+  out["short_bins"] = "returned"
+except Exception as error:
+  out["short_bins"] = f"{type(error).__name__}: {error}"
+print("RESULT=" + json.dumps(out, sort_keys=True))
+"""
+
+
+@pytest.mark.parametrize("policy", ["slow", "m", "medium", "fast", "f", "ultra", "u", "s"])
+@pytest.mark.parametrize("total_steps", [1, 2, 3, 5, 7])
+def test_steps_mask_small_schedules_are_conservative(policy, total_steps):
+  """Short schedules emit a bounded mask instead of hitting a bare assert."""
+
+  mask = steps_mask(total_steps=total_steps, mask_policy=policy)
+  assert mask == _SMALL_SCHEDULE_MASKS[total_steps]
+  assert len(mask) == total_steps
+  assert set(mask) <= {0, 1}
+  assert (mask[0], mask[-1]) == (1, 1)
+  assert mask.count(0) <= (0 if total_steps <= 3 else 1)
+
+
+@pytest.mark.parametrize("policy", ["slow", "medium", "fast", "ultra"])
+def test_steps_mask_existing_tables_match_base(policy):
+  """The 4/6-step constants and every 8+ schedule are pinned to the pre-fix output."""
+
+  expected = _EXPECTED_PREDEFINED_MASKS[policy]
+  for total_steps, bits in expected:
+    mask = steps_mask(total_steps=total_steps, mask_policy=policy)
+    assert mask == [int(bit) for bit in bits], (policy, total_steps)
+    assert len(mask) == total_steps
+    assert mask[-1] == 1
+
+
+@pytest.mark.parametrize("total_steps", [0, -1])
+def test_steps_mask_rejects_non_positive_total_steps(total_steps):
+  with pytest.raises(ValueError, match="total_steps"):
+    steps_mask(total_steps=total_steps, mask_policy="fast")
+
+
+def test_steps_mask_requires_total_steps_for_predefined_policy():
+  with pytest.raises(ValueError, match="total_steps must be provided"):
+    steps_mask(mask_policy="fast")
+
+
+def test_steps_mask_rejects_explicit_bins_shorter_than_total_steps():
+  with pytest.raises(ValueError, match="sum of compute and cache intervals"):
+    steps_mask(compute_bins=[2], cache_bins=[1], total_steps=6)
+
+
+def test_steps_mask_is_identical_under_python_optimize():
+  """`python -O` strips bare asserts, so the mask logic must not depend on them."""
+
+  import cache_dit
+
+  src_root = os.path.dirname(os.path.dirname(os.path.abspath(cache_dit.__file__)))
+  env = dict(os.environ)
+  env["PYTHONPATH"] = os.pathsep.join(
+    [src_root] + [entry for entry in env.get("PYTHONPATH", "").split(os.pathsep) if entry])
+  env["CUDA_VISIBLE_DEVICES"] = ""
+  probe = subprocess.run(
+    [sys.executable, "-B", "-O", "-c", _STEPS_MASK_PROBE],
+    capture_output=True,
+    text=True,
+    timeout=300,
+    env=env,
+  )
+  assert probe.returncode == 0, probe.stderr
+  optimized = json.loads(
+    next(line[len("RESULT="):] for line in probe.stdout.splitlines() if line.startswith("RESULT=")))
+  normal = {}
+  for total_steps in [1, 2, 3, 4, 5, 6, 7, 8, 12, 28]:
+    for policy in ["slow", "fast", "ultra"]:
+      normal[f"{total_steps}:{policy}"] = steps_mask(total_steps=total_steps, mask_policy=policy)
+  for bad in [0, -1]:
+    with pytest.raises(ValueError) as error:
+      steps_mask(total_steps=bad, mask_policy="fast")
+    normal[f"bad:{bad}"] = f"{type(error.value).__name__}: {error.value}"
+  with pytest.raises(ValueError) as error:
+    steps_mask(compute_bins=[2], cache_bins=[1], total_steps=6)
+  normal["short_bins"] = f"{type(error.value).__name__}: {error.value}"
+  assert optimized == normal
+
+
+def test_db_cache_config_mask_policy_default_preserves_strify():
+  """The new policy field defaults to None and keeps the config string byte-identical."""
+
+  baseline = DBCacheConfig()
+  assert baseline.steps_computation_mask_policy is None
+  assert baseline.strify() == "DBCache_F8B0_W8I1M0MC0_R0.08"
+  assert DBCacheConfig(steps_computation_mask_policy=None).strify() == baseline.strify()
+  assert DBCacheConfig(
+    steps_computation_mask=[1, 0, 1]).strify() == ("DBCache_F8B0_W8I1M0MC0_R0.08_SCM101_dynamic")
+  derived = DBCacheConfig(num_inference_steps=3, steps_computation_mask_policy="fast")
+  as_explicit = DBCacheConfig(num_inference_steps=3, steps_computation_mask=[1, 1, 1])
+  assert derived.steps_computation_mask == [1, 1, 1]
+  assert derived.strify() == as_explicit.strify()
+  assert derived.strify() == "DBCache_F8B0_W8I1M0MC0_R0.08_SCM111_dynamic_N3"
+
+
+@pytest.mark.parametrize("total_steps", [1, 2, 3, 5, 7, 12, 28])
+@pytest.mark.parametrize("policy,canonical", [
+  ("s", "slow"),
+  ("m", "medium"),
+  ("f", "fast"),
+  ("u", "ultra"),
+  (" FAST ", "fast"),
+])
+def test_db_cache_config_policy_generates_the_shared_mask(policy, canonical, total_steps):
+  cfg = DBCacheConfig(num_inference_steps=total_steps, steps_computation_mask_policy=policy)
+  assert cfg.steps_computation_mask_policy == canonical
+  assert cfg.steps_computation_mask == steps_mask(total_steps=total_steps, mask_policy=canonical)
+
+
+def test_db_cache_config_explicit_mask_wins_over_policy():
+  cfg = DBCacheConfig(
+    num_inference_steps=5,
+    steps_computation_mask=[1, 1, 1, 1, 1],
+    steps_computation_mask_policy="ultra",
+  )
+  assert cfg.steps_computation_mask_policy == "ultra"
+  assert cfg.steps_computation_mask == [1, 1, 1, 1, 1]
+
+
+@pytest.mark.parametrize("policy", ["slow", "fast"])
+@pytest.mark.parametrize("total_steps", [5, 12])
+def test_cli_mask_policy_matches_db_cache_config_policy(policy, total_steps):
+  """`--cache-config 'mask_policy=...'` and the config field generate the same mask and tag."""
+
+  from cache_dit.cli.optimize import _build_dbcache_config
+
+  args = resolve(["--cache-config", f"DBCache,mask_policy={policy}"])
+  assert (args.steps_mask, args.mask_policy) == (True, policy)
+  cli_cfg = _build_dbcache_config(args, None, total_steps)
+  py_cfg = DBCacheConfig(num_inference_steps=total_steps, steps_computation_mask_policy=policy)
+  expected = steps_mask(total_steps=total_steps, mask_policy=policy)
+  assert cli_cfg.steps_computation_mask == expected
+  assert py_cfg.steps_computation_mask == expected
+  scm_tag = "_SCM" + "".join(map(str, expected)) + "_dynamic"
+  assert cli_cfg.strify().endswith(scm_tag)
+  assert py_cfg.strify().endswith(f"{scm_tag}_N{total_steps}")
+  # Same config as the CLI builds, but declaring the policy instead of the mask: identical tag.
+  py_cli_defaults = DBCacheConfig(
+    Fn_compute_blocks=cli_cfg.Fn_compute_blocks,
+    Bn_compute_blocks=cli_cfg.Bn_compute_blocks,
+    max_warmup_steps=cli_cfg.max_warmup_steps,
+    warmup_interval=cli_cfg.warmup_interval,
+    max_cached_steps=cli_cfg.max_cached_steps,
+    max_continuous_cached_steps=cli_cfg.max_continuous_cached_steps,
+    residual_diff_threshold=cli_cfg.residual_diff_threshold,
+    steps_computation_mask_policy=policy,
+    num_inference_steps=total_steps,
+  )
+  assert py_cli_defaults.strify() == f"{cli_cfg.strify()}_N{total_steps}"
+
+
+def test_db_cache_config_policy_reset_is_a_partial_fragment():
+  fragment = DBCacheConfig().reset(steps_computation_mask_policy="fast")
+  assert fragment.steps_computation_mask_policy == "fast"
+  assert fragment.num_inference_steps is None
+  assert fragment.steps_computation_mask is None
+  assert fragment.residual_diff_threshold is None
+
+
+def test_db_cache_config_policy_merges_through_params_modifier():
+  from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+
+  base = DBCacheConfig(num_inference_steps=7, residual_diff_threshold=0.2)
+  fragment = DBCacheConfig().reset(steps_computation_mask_policy="fast")
+  merged = CachedAdapter._modify_context_params(
+    {"cache_config": fragment},
+    {"cache_config": base},
+  )["cache_config"]
+  assert merged.steps_computation_mask_policy == "fast"
+  assert merged.steps_computation_mask == [1, 1, 0, 1, 1, 1, 1]
+  assert merged.residual_diff_threshold == 0.2
+  assert merged.num_inference_steps == 7
+
+
+def test_db_cache_config_policy_update_skips_none_fields():
+  cfg = DBCacheConfig(num_inference_steps=12)
+  cfg.update(steps_computation_mask_policy="medium", residual_diff_threshold=None)
+  expected = steps_mask(total_steps=12, mask_policy="medium")
+  assert cfg.residual_diff_threshold == 0.08
+  assert cfg.steps_computation_mask == expected
+  cfg.update(Fn_compute_blocks=4)
+  assert cfg.Fn_compute_blocks == 4
+  assert cfg.steps_computation_mask == expected
+
+
+def test_db_cache_config_policy_without_num_inference_steps_fails_when_used():
+  from cache_dit.caching.cache_contexts.cache_context import CachedContext
+
+  with pytest.raises(ValueError, match="mask_policy bogus is not valid"):
+    DBCacheConfig(steps_computation_mask_policy="bogus")
+  cfg = DBCacheConfig(steps_computation_mask_policy="fast")
+  assert cfg.steps_computation_mask is None
+  with pytest.raises(ValueError, match="num_inference_steps"):
+    CachedContext(cache_config=cfg)
+
+
+def test_load_configs_yaml_steps_computation_mask_policy(tmp_path):
+  from cache_dit.caching.load_configs import load_cache_config
+
+  yaml_path = tmp_path / "cache_mask_policy.yaml"
+  yaml_path.write_text(
+    "cache_config:\n"
+    "  cache_type: DBCache\n"
+    "  num_inference_steps: 7\n"
+    "  steps_computation_mask_policy: f\n",
+    encoding="utf-8",
+  )
+  cache_config, _ = load_cache_config(str(yaml_path))
+  assert cache_config.steps_computation_mask_policy == "fast"
+  assert cache_config.steps_computation_mask == [1, 1, 0, 1, 1, 1, 1]
+
+  bad_path = tmp_path / "cache_mask_policy_bad.yaml"
+  bad_path.write_text(
+    "cache_config:\n"
+    "  cache_type: DBCache\n"
+    "  num_inference_steps: 7\n"
+    "  steps_computation_mask_policy: bogus\n",
+    encoding="utf-8",
+  )
+  with pytest.raises(ValueError, match="mask_policy bogus is not valid"):
+    load_cache_config(str(bad_path))
+
+
+def test_load_configs_flat_refresh_fragment_resolves_policy():
+  from cache_dit.caching.load_configs import load_cache_config
+
+  cache_config, _ = load_cache_config(
+    {
+      "num_inference_steps": 5,
+      "steps_computation_mask_policy": "fast"
+    },
+    reset=True,
+  )
+  assert cache_config.steps_computation_mask == [1, 1, 0, 1, 1]
+  assert cache_config.max_warmup_steps is None
+
+
+def test_db_cache_config_policy_update_regenerates_mask():
+  cfg = DBCacheConfig(num_inference_steps=12, steps_computation_mask_policy="fast")
+  old_mask = steps_mask(total_steps=12, mask_policy="fast")
+  assert cfg.steps_computation_mask == old_mask
+  cfg.update(steps_computation_mask_policy="slow")
+  new_mask = steps_mask(total_steps=12, mask_policy="slow")
+  assert new_mask != old_mask
+  assert cfg.steps_computation_mask == new_mask
+  cleared = cfg.reset()
+  assert cleared.steps_computation_mask is None
+  assert getattr(cleared, "_steps_mask_derived_policy", None) is None
+
+
+def test_db_cache_config_policy_merge_regenerates_mask():
+  from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+
+  base = DBCacheConfig(num_inference_steps=12, steps_computation_mask_policy="fast")
+  fragment = DBCacheConfig().reset(steps_computation_mask_policy="slow")
+  merged = CachedAdapter._modify_context_params({"cache_config": fragment},
+                                                {"cache_config": base})["cache_config"]
+  assert merged.steps_computation_mask_policy == "slow"
+  assert merged.steps_computation_mask == steps_mask(total_steps=12, mask_policy="slow")
+
+
+def test_db_cache_config_explicit_mask_not_overwritten_by_policy_or_update():
+  from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+
+  base = DBCacheConfig(num_inference_steps=12, steps_computation_mask_policy="fast")
+  explicit = [1] * 12
+  merged = CachedAdapter._modify_context_params(
+    {"cache_config": DBCacheConfig().reset(steps_computation_mask=explicit)},
+    {"cache_config": base})["cache_config"]
+  assert merged.steps_computation_mask == explicit
+  merged.update(steps_computation_mask_policy="slow")
+  assert merged.steps_computation_mask == explicit
+  merged.update(Fn_compute_blocks=4)
+  assert merged.Fn_compute_blocks == 4
+  assert merged.steps_computation_mask == explicit
+
+
+def test_db_cache_config_policy_recomputes_on_new_num_inference_steps():
+  from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+
+  cfg = DBCacheConfig(num_inference_steps=28, steps_computation_mask_policy="fast")
+  cfg.update(num_inference_steps=50)
+  assert len(cfg.steps_computation_mask) == 50
+  assert cfg.steps_computation_mask == steps_mask(total_steps=50, mask_policy="fast")
+  base = DBCacheConfig(num_inference_steps=28, steps_computation_mask_policy="fast")
+  merged = CachedAdapter._modify_context_params(
+    {"cache_config": DBCacheConfig().reset(num_inference_steps=40)},
+    {"cache_config": base})["cache_config"]
+  assert len(merged.steps_computation_mask) == 40
+  assert merged.steps_computation_mask == steps_mask(total_steps=40, mask_policy="fast")
+
+
+def test_db_cache_config_explicit_mask_survives_num_inference_steps_change():
+  explicit = [1, 1, 0, 1, 1]
+  cfg = DBCacheConfig(num_inference_steps=12, steps_computation_mask_policy="fast")
+  cfg.update(steps_computation_mask=explicit)
+  cfg.update(num_inference_steps=50)
+  assert cfg.steps_computation_mask == explicit
+
+
+def test_db_cache_config_policy_merge_drops_fragment_derived_mask():
+  from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+
+  base = DBCacheConfig(num_inference_steps=12, steps_computation_mask_policy="fast")
+  fragment = DBCacheConfig(num_inference_steps=50, steps_computation_mask_policy="slow")
+  merged = CachedAdapter._modify_context_params({"cache_config": fragment},
+                                                {"cache_config": base})["cache_config"]
+  assert merged.steps_computation_mask_policy == "slow"
+  assert merged.num_inference_steps == 50
+  assert merged.steps_computation_mask == steps_mask(total_steps=50, mask_policy="slow")
+  # The fragment object itself is left untouched.
+  assert fragment.steps_computation_mask == steps_mask(total_steps=50, mask_policy="slow")
+  assert getattr(fragment, "_steps_mask_derived_policy", None) == "slow"

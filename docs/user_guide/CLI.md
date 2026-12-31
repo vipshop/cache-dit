@@ -171,6 +171,15 @@ Special control/KV-writing/STG passes compute fully by contract, so check cache-
 forced-compute counters instead of assuming every request is accelerated. See
 [Per-block cache v2](./CACHE_API_V2.md) for model-family semantics and limits.
 
+`scm` / `mask_policy` expands to a steps mask of length `steps`; every schedule with 1 or more
+steps is supported: `1`-`3` steps compute every step, `4`/`6` steps keep their distilled-model
+constants, and `5`/`7` steps cache only the single middle step (`[1, 1, 0, 1, 1]` and
+`[1, 1, 0, 1, 1, 1, 1]`), so the first and last steps always compute. The same policy is available
+from Python and YAML as `DBCacheConfig(steps_computation_mask_policy=...)`; on the CLI the key name
+is still `mask_policy` (or its short alias `scm`), not `steps_computation_mask_policy`.
+Changing the policy or `num_inference_steps` on a config whose mask was derived from the policy
+regenerates the mask; an explicitly passed `steps_computation_mask` always wins.
+
 #### Automatic adaptation
 
 `auto=true` makes cache-dit adapt the model itself: the first inference probes the transformer,

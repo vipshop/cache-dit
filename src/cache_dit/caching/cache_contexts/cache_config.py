@@ -180,9 +180,62 @@ class BasicCacheConfig:
   # When None (default), `dist.all_reduce` uses the default global group (`WORLD`).
   # Passing a replica-local TP/SP process group isolates independent DP or CFG replicas.
   comm_group: Optional[Any] = dataclasses.field(default=None, repr=False, compare=False)
+  # steps_computation_mask_policy (`str`, *optional*, defaults to None):
+  #     A predefined steps-mask policy: "slow", "medium", "fast", "ultra" or their short aliases
+  #     "s", "m", "f", "u". When set and `steps_computation_mask` is None, the mask is generated
+  #     with `steps_mask(total_steps=num_inference_steps, mask_policy=...)`, the same generator the
+  #     CLI `--cache-config 'mask_policy=...'` key uses, so users do not have to spell out the
+  #     mask themselves. It requires `num_inference_steps`; an explicit `steps_computation_mask`
+  #     always wins. Default None keeps the config string and runtime behavior unchanged.
+  steps_computation_mask_policy: Optional[str] = None
 
   def __post_init__(self):
     self.mode = normalize_cache_mode(self.mode)
+    # Non-field provenance marker (ignored by as_dict/strify/update key loop, preserved by
+    # deepcopy via `vars(self)`): the policy that generated `steps_computation_mask`, or None when
+    # the mask is user-supplied. `dataclasses.replace()` drops it, so a replaced config
+    # conservatively treats its mask as explicit and never overwrites it.
+    self._steps_mask_derived_policy = None
+    self._resolve_steps_computation_mask()
+
+  def _resolve_steps_computation_mask(self) -> "BasicCacheConfig":
+    """Normalize the mask policy and generate the mask when `num_inference_steps` is known.
+
+    A partial fragment from `reset()` may carry only `steps_computation_mask_policy`; resolution
+    waits until a merge supplies `num_inference_steps` instead of failing on the fragment itself.
+    A policy-derived mask follows later policy or `num_inference_steps` changes; an explicit
+    `steps_computation_mask` is never overwritten.
+
+    :returns: `self` after resolving the policy.
+    """
+
+    if self.steps_computation_mask_policy is None:
+      return self
+    policy = normalize_mask_policy(self.steps_computation_mask_policy)
+    self.steps_computation_mask_policy = policy
+    derived = getattr(self, "_steps_mask_derived_policy", None)
+    if (self.steps_computation_mask is None
+        or derived is not None) and self.num_inference_steps is not None:
+      from ..cache_interface import steps_mask
+
+      self.steps_computation_mask = steps_mask(
+        total_steps=self.num_inference_steps,
+        mask_policy=policy,
+      )
+      self._steps_mask_derived_policy = policy
+    return self
+
+  def _validate_steps_computation_mask_policy(self) -> None:
+    """Reject a policy that cannot be expanded into a mask.
+
+    :raises ValueError: When `steps_computation_mask_policy` is set without `num_inference_steps`
+      and without an explicit `steps_computation_mask`.
+    """
+
+    if self.steps_computation_mask_policy is not None and self.steps_computation_mask is None:
+      raise ValueError(
+        "`steps_computation_mask_policy` requires `num_inference_steps` to generate the steps mask; "
+        "set num_inference_steps=... or pass an explicit `steps_computation_mask`.")
 
   def update(self, **kwargs) -> "BasicCacheConfig":
     """Update non-`None` fields in place.
@@ -195,6 +248,10 @@ class BasicCacheConfig:
       if hasattr(self, key):
         if value is not None:
           setattr(self, key, normalize_cache_mode(value) if key == "mode" else value)
+          if key == "steps_computation_mask":
+            # An explicit mask always wins and is never overwritten by a later policy update.
+            self._steps_mask_derived_policy = None
+    self._resolve_steps_computation_mask()
     return self
 
   def empty(self, **kwargs) -> "BasicCacheConfig":
@@ -208,6 +265,7 @@ class BasicCacheConfig:
     for field in dataclasses.fields(self):
       if hasattr(self, field.name):
         setattr(self, field.name, None)
+    self._steps_mask_derived_policy = None
     if kwargs:
       self.update(**kwargs)
     return self

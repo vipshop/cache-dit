@@ -576,6 +576,8 @@ class CachedAdapter:
     cache_config: BasicCacheConfig = context_kwargs["cache_config"]  # ref
     assert cache_config is not None, "cache_config can not be None."
     cache_config.mode = normalize_cache_mode(cache_config.mode) or "v1"
+    cache_config._resolve_steps_computation_mask()
+    cache_config._validate_steps_computation_mask_policy()
     # Non-field provenance markers: preserved by deepcopy, ignored by as_dict/strify/update/reset.
     # Re-checking a reused config keeps inference provenance when the value is unchanged from our
     # last inference, and treats an explicit value change (or reset to None) by the caller as explicit.
@@ -1024,9 +1026,15 @@ class CachedAdapter:
           assert isinstance(current_config,
                             BasicCacheConfig), (f"cache_config must be BasicCacheConfig, but got "
                                                 f"{type(current_config)}.")
+          fragment_fields = new_cache_config.as_dict()
+          if (getattr(new_cache_config, "_steps_mask_derived_policy", None) is not None
+              and new_cache_config.steps_computation_mask_policy is not None):
+            # A policy-derived mask belongs to the fragment's own `num_inference_steps`; drop it so
+            # the merged config regenerates the mask from the merged policy and step count.
+            fragment_fields.pop("steps_computation_mask", None)
           current_config.update(
             comm_group=new_cache_config.comm_group,
-            **new_cache_config.as_dict(),
+            **fragment_fields,
           )
           # Explicit fragment values mark the merged config explicit; an inferred leftover value
           # merged into the target overwrites enable_separate_cfg and stays inference-derived.
