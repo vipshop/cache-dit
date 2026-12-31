@@ -810,3 +810,387 @@ def test_v2_offload_active_installer_clear_and_disable_restore_old_forward():
     assert block._old_forward == originals[i]
     assert block.forward is hooked[i]
     assert not hasattr(block, "_svdq_fused_mlp_original_forward")
+
+
+class _CPLeafLinear(torch.nn.Module):
+
+  def __init__(self, dim=4):
+    super().__init__()
+    self.weight = torch.nn.Parameter(torch.eye(dim) * 0.5)
+    self.bias = torch.nn.Parameter(torch.full((dim, ), 0.01))
+
+  def forward(self, x):
+    return x @ self.weight + self.bias
+
+
+class _CPTinyBlock(torch.nn.Module):
+
+  def __init__(self, dim=4):
+    super().__init__()
+    self.attn = torch.nn.Module()
+    self.attn.to_q = _CPLeafLinear(dim)
+    self.attn.to_out = _CPLeafLinear(dim)
+    self.ff = _CPLeafLinear(dim)
+
+  def forward(self, hidden_states):
+    return self.ff(self.attn.to_out(self.attn.to_q(hidden_states)))
+
+
+class _CPTinyFlux(torch.nn.Module):
+
+  def __init__(self, num_blocks=2, dim=4):
+    super().__init__()
+    self.transformer_blocks = torch.nn.ModuleList([_CPTinyBlock(dim) for _ in range(num_blocks)])
+    self.proj_out = _CPLeafLinear(dim)
+
+  def forward(self, hidden_states, img_ids=None):
+    hidden = hidden_states
+    for block in self.transformer_blocks:
+      hidden = block(hidden)
+    return self.proj_out(hidden)
+
+
+class _CPLeafRoot(torch.nn.Module):
+
+  def __init__(self, dim=4):
+    super().__init__()
+    self.leaf = _CPLeafLinear(dim)
+
+  def forward(self, x):
+    return self.leaf(x)
+
+
+def _cp_config_for_mesh(mesh):
+  from cache_dit.distributed.context_parallel.config import _ContextParallelConfig
+  config = _ContextParallelConfig(ulysses_degree=2)
+  config._mesh = mesh
+  config._flattened_mesh = mesh["ring", "ulysses"]._flatten()
+  config._uaa_cache = None
+  return config
+
+
+def _flux_cp_plan():
+  from cache_dit.distributed.context_parallel.config import (
+    _ContextParallelInput,
+    _ContextParallelOutput,
+  )
+  return {
+    "": {
+      "hidden_states": _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+      "img_ids": _ContextParallelInput(split_dim=0, expected_dims=2, split_output=False),
+    },
+    "proj_out": _ContextParallelOutput(gather_dim=1, expected_dims=3),
+  }
+
+
+class _SingleRankCPMesh:
+
+  def __enter__(self):
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    self._created = not dist.is_initialized()
+    if self._created:
+      dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
+    self._mesh = init_device_mesh("cpu", (1, 1), mesh_dim_names=("ring", "ulysses"))
+    return self._mesh
+
+  def __exit__(self, exc_type, exc, tb):
+    import torch.distributed as dist
+    if self._created and dist.is_initialized():
+      dist.destroy_process_group()
+    return False
+
+
+def _spy_cp_sharding(monkeypatch, events, counts):
+  from cache_dit.distributed.context_parallel.sharding import _EquipartitionSharder
+
+  orig_shard = _EquipartitionSharder.shard
+  orig_unshard = _EquipartitionSharder.unshard
+
+  def shard(cls, tensor, dim, mesh):
+    counts["split"] += 1
+    events.append("cp_split:d%d" % dim)
+    return orig_shard(tensor, dim, mesh)
+
+  def unshard(cls, tensor, dim, mesh):
+    counts["gather"] += 1
+    events.append("cp_gather:d%d" % dim)
+    return orig_unshard(tensor, dim, mesh)
+
+  monkeypatch.setattr(_EquipartitionSharder, "shard", classmethod(shard))
+  monkeypatch.setattr(_EquipartitionSharder, "unshard", classmethod(unshard))
+
+
+def _spy_layerwise_hooks(monkeypatch, events, counts):
+  from cache_dit.offload.layerwise import LayerwiseOffloadHandle
+
+  orig_target_pre = LayerwiseOffloadHandle._target_pre_forward
+  orig_target_post = LayerwiseOffloadHandle._target_post_forward
+  orig_root_pre = LayerwiseOffloadHandle._root_pre_forward
+  orig_root_post = LayerwiseOffloadHandle._root_post_forward
+
+  def target_pre(self, target, *args, **kwargs):
+    counts["lw_target_pre"] += 1
+    events.append("lw_pre:%s" % target.name)
+    return orig_target_pre(self, target, *args, **kwargs)
+
+  def target_post(self, target, *args, **kwargs):
+    counts["lw_target_post"] += 1
+    events.append("lw_post:%s" % target.name)
+    return orig_target_post(self, target, *args, **kwargs)
+
+  def root_pre(self, *args, **kwargs):
+    counts["lw_root_pre"] += 1
+    events.append("lw_root_pre")
+    return orig_root_pre(self, *args, **kwargs)
+
+  def root_post(self, *args, **kwargs):
+    counts["lw_root_post"] += 1
+    events.append("lw_root_post")
+    return orig_root_post(self, *args, **kwargs)
+
+  monkeypatch.setattr(LayerwiseOffloadHandle, "_target_pre_forward", target_pre)
+  monkeypatch.setattr(LayerwiseOffloadHandle, "_target_post_forward", target_post)
+  monkeypatch.setattr(LayerwiseOffloadHandle, "_root_pre_forward", root_pre)
+  monkeypatch.setattr(LayerwiseOffloadHandle, "_root_post_forward", root_post)
+
+
+def _new_cp_counts():
+  return {
+    "split": 0,
+    "gather": 0,
+    "lw_target_pre": 0,
+    "lw_target_post": 0,
+    "lw_root_pre": 0,
+    "lw_root_post": 0,
+  }
+
+
+def test_cp_hooks_compose_with_layerwise_offload_hooks(monkeypatch):
+  """Production CP HookRegistry and layerwise offload hooks coexist and clean up on CPU."""
+  from cache_dit.offload.layerwise import layerwise_offload, remove_layerwise_offload
+  from cache_dit.distributed.context_parallel.sharding import (
+    _apply_context_parallel,
+    _remove_context_parallel,
+  )
+
+  x = torch.linspace(-1.0, 1.0, 2 * 3 * 4).reshape(2, 3, 4)
+  img_ids = torch.arange(2 * 3, dtype=torch.float32).reshape(2, 3)
+  with _SingleRankCPMesh() as mesh:
+    config = _cp_config_for_mesh(mesh)
+    for reverse_order in (False, True):
+      with monkeypatch.context() as mp:
+        events = []
+        counts = _new_cp_counts()
+        torch.manual_seed(0)
+        model = _CPTinyFlux().eval()
+        with torch.no_grad():
+          reference = model(x, img_ids=img_ids).clone()
+        _spy_cp_sharding(mp, events, counts)
+        _spy_layerwise_hooks(mp, events, counts)
+        plan = _flux_cp_plan()
+        if reverse_order:
+          handle = layerwise_offload(model,
+                                     onload_device="cpu",
+                                     offload_device="cpu",
+                                     eager_offload=False)
+          _apply_context_parallel(model, config, plan)
+        else:
+          _apply_context_parallel(model, config, plan)
+          handle = layerwise_offload(model,
+                                     onload_device="cpu",
+                                     offload_device="cpu",
+                                     eager_offload=False)
+        num_targets = len(handle.targets)
+        assert num_targets == 7
+        with torch.no_grad():
+          output = model(x, img_ids=img_ids)
+        assert torch.equal(output, reference)
+        assert counts["split"] == 2
+        assert counts["gather"] == 1
+        assert counts["lw_target_pre"] == num_targets
+        assert counts["lw_target_post"] == num_targets
+        assert counts["lw_root_pre"] == 1
+        assert counts["lw_root_post"] == 1
+        assert events[0] == "lw_root_pre"
+        assert events[1:3] == ["cp_split:d1", "cp_split:d0"]
+        gather_index = events.index("cp_gather:d1")
+        assert gather_index < events.index("lw_post:proj_out")
+        assert events.index("lw_post:proj_out") < events.index("lw_root_post")
+        remove_layerwise_offload(model)
+        assert not hasattr(model, "_cache_dit_layerwise_offload_handles")
+        assert not hasattr(model, "_hf_hook")
+        remaining_torch_hooks = sum(
+          len(module._forward_pre_hooks) + len(module._forward_hooks) for module in model.modules())
+        assert remaining_torch_hooks == 0
+        _remove_context_parallel(model, plan)
+        assert model.forward.__func__ is type(model).forward
+        assert model.proj_out.forward.__func__ is type(model.proj_out).forward
+        with torch.no_grad():
+          assert torch.equal(model(x, img_ids=img_ids), reference)
+
+
+def test_cp_and_layerwise_hooks_stack_on_same_leaf_module(monkeypatch):
+  """CP split/gather hooks on a leaf keep layerwise pre/post order and single split/gather."""
+  from cache_dit.offload.layerwise import layerwise_offload, remove_layerwise_offload
+  from cache_dit.distributed.context_parallel.config import (
+    _ContextParallelInput,
+    _ContextParallelOutput,
+  )
+  from cache_dit.distributed.context_parallel.sharding import (
+    _apply_context_parallel,
+    _remove_context_parallel,
+  )
+
+  events = []
+  counts = _new_cp_counts()
+  torch.manual_seed(0)
+  model = _CPLeafRoot().eval()
+  x = torch.linspace(-1.0, 1.0, 2 * 3 * 4).reshape(2, 3, 4)
+  with torch.no_grad():
+    reference = model(x).clone()
+  with _SingleRankCPMesh() as mesh:
+    plan = {
+      "leaf": [
+        {
+          "x": _ContextParallelInput(split_dim=1, expected_dims=3)
+        },
+        _ContextParallelOutput(gather_dim=1, expected_dims=3),
+      ],
+    }
+    _spy_cp_sharding(monkeypatch, events, counts)
+    _spy_layerwise_hooks(monkeypatch, events, counts)
+    _apply_context_parallel(model, _cp_config_for_mesh(mesh), plan)
+    handle = layerwise_offload(model,
+                               onload_device="cpu",
+                               offload_device="cpu",
+                               eager_offload=False)
+    assert [target.name for target in handle.targets] == ["leaf"]
+    with torch.no_grad():
+      output = model(x)
+    assert torch.equal(output, reference)
+    assert counts["split"] == 1
+    assert counts["gather"] == 1
+    assert counts["lw_target_pre"] == 1
+    assert counts["lw_target_post"] == 1
+    assert counts["lw_root_pre"] == 1
+    assert counts["lw_root_post"] == 1
+    assert events == [
+      "lw_root_pre",
+      "lw_pre:leaf",
+      "cp_split:d1",
+      "cp_gather:d1",
+      "lw_post:leaf",
+      "lw_root_post",
+    ]
+    remove_layerwise_offload(model)
+    _remove_context_parallel(model, plan)
+    with torch.no_grad():
+      assert torch.equal(model(x), reference)
+
+
+def test_cp_hooks_compose_with_accelerate_cpu_offload(monkeypatch):
+  """CP HookRegistry chains with accelerate CpuOffload in both install orders and cleans LIFO."""
+  pytest.importorskip("accelerate")
+  import accelerate.hooks as accel_hooks
+  from accelerate.big_modeling import cpu_offload_with_hook
+  from cache_dit.distributed.context_parallel.sharding import (
+    _apply_context_parallel,
+    _remove_context_parallel,
+  )
+
+  x = torch.linspace(-1.0, 1.0, 2 * 3 * 4).reshape(2, 3, 4)
+  img_ids = torch.arange(2 * 3, dtype=torch.float32).reshape(2, 3)
+  with _SingleRankCPMesh() as mesh:
+    config = _cp_config_for_mesh(mesh)
+    for cp_first in (True, False):
+      with monkeypatch.context() as mp:
+        events = []
+        counts = {"split": 0, "gather": 0}
+        torch.manual_seed(0)
+        model = _CPTinyFlux().eval()
+        with torch.no_grad():
+          reference = model(x, img_ids=img_ids).clone()
+        plan = _flux_cp_plan()
+        _spy_cp_sharding(mp, events, counts)
+        if cp_first:
+          _apply_context_parallel(model, config, plan)
+          cp_forward = model.forward
+          model, _ = cpu_offload_with_hook(model, execution_device=torch.device("cpu"))
+          accel_forward = model.forward
+        else:
+          model, _ = cpu_offload_with_hook(model, execution_device=torch.device("cpu"))
+          accel_forward = model.forward
+          _apply_context_parallel(model, config, plan)
+          cp_forward = model.forward
+        hook = model._hf_hook
+        pre_calls = {"n": 0}
+        orig_pre = hook.pre_forward
+
+        def pre(module, *args, **kwargs):
+          pre_calls["n"] += 1
+          events.append("accel_pre")
+          return orig_pre(module, *args, **kwargs)
+
+        hook.pre_forward = pre
+        with torch.no_grad():
+          output = model(x, img_ids=img_ids)
+        assert torch.equal(output, reference)
+        assert pre_calls["n"] == 1
+        assert counts["split"] == 2
+        assert counts["gather"] == 1
+        if cp_first:
+          assert model._old_forward is cp_forward
+          assert events[0] == "accel_pre"
+          assert events.index("accel_pre") < events.index("cp_split:d1")
+          assert events.index("cp_split:d1") < events.index("cp_gather:d1")
+        else:
+          assert events[0] == "cp_split:d1"
+          assert events.index("cp_split:d0") < events.index("accel_pre")
+          assert events.index("accel_pre") < events.index("cp_gather:d1")
+        if cp_first:
+          accel_hooks.remove_hook_from_module(model)
+          assert model.forward is cp_forward
+          _remove_context_parallel(model, plan)
+        else:
+          _remove_context_parallel(model, plan)
+          assert model.forward is accel_forward
+          accel_hooks.remove_hook_from_module(model)
+        assert model.forward.__func__ is type(model).forward
+        with torch.no_grad():
+          assert torch.equal(model(x, img_ids=img_ids), reference)
+
+
+def test_cp_config_is_not_treated_as_tensor_parallel_by_diffusers():
+  """Diffusers ParallelConfig duck-typing and TP guard stay correct for CP and hybrid CP+TP."""
+  from diffusers import DiffusionPipeline
+  from diffusers.hooks.tensor_parallel import _is_tensor_parallel, _raise_if_tensor_parallel
+  from cache_dit.distributed.context_parallel.config import _ContextParallelConfig
+  from cache_dit.distributed.config import ParallelismConfig
+
+  class _PipeView:
+
+    def __init__(self, *components):
+      self.components = {"component_%d" % index: module for index, module in enumerate(components)}
+
+  cp_module = torch.nn.Linear(2, 2)
+  cp_config = _ContextParallelConfig(ulysses_degree=2)
+  cp_module._parallel_config = cp_config
+  assert cp_config.context_parallel_config is cp_config
+  assert cp_config.tensor_parallel_config is None
+  assert _is_tensor_parallel(cp_module) is False
+  _raise_if_tensor_parallel(cp_module, "be CPU-offloaded (model or sequential)", "reason")
+  DiffusionPipeline._maybe_raise_error_if_tensor_parallel_active(_PipeView(cp_module))
+
+  hybrid_config = _ContextParallelConfig(ulysses_degree=2)
+  hybrid_config.mark_tensor_parallel_active(ParallelismConfig(tp_size=2))
+  hybrid_module = torch.nn.Linear(2, 2)
+  hybrid_module._parallel_config = hybrid_config
+  assert hybrid_config.tensor_parallel_config is not None
+  assert hybrid_config.context_parallel_config is hybrid_config
+  assert _is_tensor_parallel(hybrid_module) is True
+  with pytest.raises(ValueError, match="sharded with tensor parallelism"):
+    _raise_if_tensor_parallel(hybrid_module, "be CPU-offloaded (model or sequential)", "reason")
+  with pytest.raises(ValueError, match="sharded with tensor parallelism"):
+    DiffusionPipeline._maybe_raise_error_if_tensor_parallel_active(
+      _PipeView(cp_module, hybrid_module))
