@@ -90,3 +90,62 @@ def test_non_sidecar_quant_config_snapshot_cpu_roundtrip(
     assert set(restored_state) == set(quantized_state)
     for key in quantized_state:
       assert torch.equal(quantized_state[key], restored_state[key]), key
+
+
+def test_streaming_svdq_quantized_layers_set_and_sorted_writer(tmp_path: Path) -> None:
+  """Streaming SVDQ loader accepts list order != dict key order and rejects set/count mismatch."""
+
+  import importlib
+
+  from cache_dit.quantization.serialization import load_quantized_pipeline_components
+  from cache_dit.quantization.streaming.journal import write_json_atomic
+
+  m = importlib.import_module("tests.quantization.test_svdq_streaming_ptq")
+  component_dir, _stats, extra = m._stream_component(tmp_path, "svdq_w4a8_r32")
+  root = extra["root"]
+  m._write_top_manifest_for_component(root, component_dir, m._class_ref(m.StreamingToyTransformer))
+  cls = m.StreamingToyTransformer
+
+  def make_shell():
+    cfg = m._load_component_config(cls, root / "transformer" / "config.json")
+    return m._build_component_shell(cls, cfg).to(dtype=torch.bfloat16)
+
+  reference = m.load_quantized_component(make_shell(), component_dir, device=torch.device("cpu"))
+  mpath = component_dir / "component_manifest.json"
+  original = json.loads(mpath.read_text(encoding="utf-8"))
+  layer_names = list(original["svdq"]["layers"])
+  ql = list(original["quantized_layers"])
+  assert ql == sorted(ql)
+  assert ql == layer_names
+  assert len(ql) >= 2
+
+  permuted = list(reversed(ql))
+  assert permuted != layer_names
+  payload = json.loads(json.dumps(original))
+  payload["quantized_layers"] = permuted
+  write_json_atomic(mpath, payload)
+
+  on_disk = json.loads(mpath.read_text(encoding="utf-8"))
+  assert on_disk["quantized_layers"] == permuted
+  assert list(on_disk["svdq"]["layers"]) == layer_names
+
+  direct = m.load_quantized_component(make_shell(), component_dir, device=torch.device("cpu"))
+  comps = load_quantized_pipeline_components(root, device=torch.device("cpu"))
+  piped = comps["transformer"]
+  x = torch.randn(2, 5, m.TOY_DIM, dtype=torch.bfloat16)
+  expected_out = m._run_cpu_dequant_forward(reference, x)
+  for loaded in (direct, piped):
+    for key, tensor in reference.state_dict().items():
+      assert torch.equal(tensor, loaded.state_dict()[key]), key
+    assert torch.equal(m._run_cpu_dequant_forward(loaded, x), expected_out)
+
+  bad_lists = [ql[:-1], ql + [ql[0]], ql[:-1] + ["nonexistent.layer"], "not-a-list"]
+  try:
+    for bad in bad_lists:
+      payload = json.loads(json.dumps(original))
+      payload["quantized_layers"] = bad
+      write_json_atomic(mpath, payload)
+      with pytest.raises(ValueError):
+        m.load_quantized_component(make_shell(), component_dir, device=torch.device("cpu"))
+  finally:
+    write_json_atomic(mpath, original)

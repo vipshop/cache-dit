@@ -1428,7 +1428,9 @@ def _component_manifest(
                                     sidecar_sha256=sidecar_sha256)
   if svdq_block:
     manifest["svdq"] = svdq_block
-    manifest["quantized_layers"] = list(svdq_block["layers"])
+    # Component manifests are dumped with sort_keys=True, which sorts svdq.layers keys on disk but
+    # never sorts lists; emit quantized_layers in canonical sorted order so it matches on reload.
+    manifest["quantized_layers"] = sorted(str(name) for name in svdq_block["layers"])
   if binding.tp_plan is not None:
     manifest["tp_plan"] = dict(binding.tp_plan)
   if getattr(binding, "auto_precision", None) is not None:

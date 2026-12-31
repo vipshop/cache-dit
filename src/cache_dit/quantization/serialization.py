@@ -1602,10 +1602,16 @@ def _load_streaming_svdq_component(
   if not isinstance(layers, Mapping) or not layers:
     raise ValueError(f"Streaming SVDQ manifest at {component_dir} has no svdq layers.")
   quantized_layers = manifest.get("quantized_layers")
-  if not isinstance(quantized_layers, list) or [str(name)
-                                                for name in quantized_layers] != list(layers):
+  # Layer payloads are looked up by key below (`layers.items()`), and on-disk JSON is dumped with
+  # sort_keys=True which sorts `svdq.layers` keys independently of any list. Validate that the list
+  # names exactly one entry per svdq layer (count + set equality reject omissions and duplicates)
+  # instead of requiring list order to equal dict key order. Also accepts older manifests whose
+  # quantized_layers list kept model traversal order.
+  if (not isinstance(quantized_layers, list) or len(quantized_layers) != len(layers)
+      or {str(name)
+          for name in quantized_layers} != set(layers)):
     raise ValueError(f"Streaming SVDQ manifest at {component_dir} records quantized_layers that "
-                     "do not match the svdq layer order.")
+                     "do not match the svdq layer set.")
   restored_config = _restore_config(
     manifest["quantize_config"],
     svdq_overrides=svdq_overrides,
