@@ -150,6 +150,11 @@ class TensorParallelLinear(nn.Module):
       raise RuntimeError(
         "Cannot replace self.linear while TP overlap is active; quantize() detaches and rebinds "
         "the session on its own, so call release_tp_overlap() only when overlap must stay off.")
+    from ..context_parallel.hooks import HookRegistry
+
+    old_linear = getattr(self, "linear", None)
+    if isinstance(old_linear, nn.Module) and old_linear is not new_linear:
+      HookRegistry.transfer_hooks(old_linear, new_linear)
     self.linear = new_linear
 
   def extra_repr(self) -> str:

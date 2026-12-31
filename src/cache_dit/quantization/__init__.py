@@ -2,6 +2,10 @@ from .backend import QuantizeBackend
 from .config import QuantizeConfig
 from .observers import QuantizationObserverConfig
 from .observers import QuantizeObserver
+from .auto_precision_plan import build_auto_precision_plan
+from .auto_precision_plan import dump_auto_precision_plan
+from .auto_precision_plan import load_auto_precision_plan
+from .auto_precision_plan import validate_auto_precision_plan
 from .dispatch import load
 from .dispatch import quantize
 from .dispatch import remove_quantization_stats
