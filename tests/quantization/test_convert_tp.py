@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +24,46 @@ from cache_dit.quantization.serialization import (
 
 def _argv(tmp_path: Path, *extra: str) -> list[str]:
   return ["/org/model", "--quantize-config", "nvfp4", "--save-dir", str(tmp_path / "out"), *extra]
+
+
+def _free_port() -> int:
+  with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    return int(sock.getsockname()[1])
+
+
+def _run_torchrun(command: list[str],
+                  env: dict[str, str],
+                  repo_root: Path,
+                  timeout: int = 900) -> subprocess.CompletedProcess:
+  """Run one torchrun command in its own session so a hang cannot orphan workers.
+
+  :param command: Torchrun command line.
+  :param env: Full environment for the worker ranks.
+  :param repo_root: Working directory for the launch.
+  :param timeout: Seconds to wait before the launch counts as hung.
+  :returns: The completed process, including captured stdout/stderr.
+  :raises AssertionError: If the launch outlives `timeout`.
+  """
+
+  proc = subprocess.Popen(command,
+                          cwd=repo_root,
+                          env=env,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE,
+                          text=True,
+                          start_new_session=True)
+  try:
+    stdout, stderr = proc.communicate(timeout=timeout)
+  except subprocess.TimeoutExpired:
+    try:
+      os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+      pass
+    stdout, stderr = proc.communicate()
+    raise AssertionError(f"torchrun timed out after {timeout}s: {' '.join(command)}\n"
+                         f"stdout tail:\n{stdout[-2000:]}\nstderr tail:\n{stderr[-2000:]}")
+  return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
 def test_convert_accepts_tp_degree(tmp_path: Path) -> None:
@@ -847,8 +889,13 @@ def test_svdq_w4a4_legacy_tp_marks_non_norm_replicate_output(
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2
                     or torch.cuda.get_device_capability()[0] < 12,
                     reason="Baked native TP save/load requires two sm120 GPUs")
-@pytest.mark.parametrize("quant_type", ["float8_per_row", "nvfp4", "svdq_fp8_r32_dq"])
+@pytest.mark.parametrize("quant_type", [
+  "float8_per_row", "nvfp4", "svdq_int4_r32_dq", "svdq_nvfp4_r32_dq", "svdq_fp8_r32_dq",
+  "svdq_w8a8_r32_dq", "svdq_w4a8_r32_dq", "svdq_w6a6_r32_dq", "svdq_fp6_r32_dq", "svdq_w1a4_r32_dq",
+  "svdq_w2a4_r32_dq", "svdq_w3a4_r32_dq"
+])
 def test_baked_native_tp_component_roundtrip_two_ranks(tmp_path: Path, quant_type: str) -> None:
+  """Baked per-rank component checkpoints roundtrip for every offline-TP-enabled SVDQ family."""
   from cache_dit.kernels import cuda_ext_is_available
 
   if not cuda_ext_is_available():
@@ -866,16 +913,15 @@ def test_baked_native_tp_component_roundtrip_two_ranks(tmp_path: Path, quant_typ
   env["CUDA_VISIBLE_DEVICES"] = visible
   env["TEST_ROOT"] = str(test_root)
   env["QUANT_TYPE"] = quant_type
-  completed = subprocess.run(
+  completed = _run_torchrun(
     [
       str(torchrun),
       "--nproc_per_node=2",
+      f"--master_port={_free_port()}",
       str(repo_root / "tests" / "quantization" / "_native_tp_baked_worker.py"),
     ],
-    cwd=repo_root,
-    env=env,
-    capture_output=True,
-    text=True,
+    env,
+    repo_root,
   )
   assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
   rank_dirs = [
@@ -908,16 +954,15 @@ def test_baked_native_tp_mixed_bf16_loader_two_ranks(tmp_path: Path, exclude: st
   env["TEST_ROOT"] = str(test_root)
   env["QUANT_TYPE"] = "float8_per_row"
   env["EXCLUDE"] = exclude
-  completed = subprocess.run(
+  completed = _run_torchrun(
     [
       str(torchrun),
       "--nproc_per_node=2",
+      f"--master_port={_free_port()}",
       str(repo_root / "tests" / "quantization" / "_native_tp_baked_worker.py"),
     ],
-    cwd=repo_root,
-    env=env,
-    capture_output=True,
-    text=True,
+    env,
+    repo_root,
   )
   assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
   rank_dirs = [

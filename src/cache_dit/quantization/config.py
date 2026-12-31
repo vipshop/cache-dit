@@ -10,19 +10,40 @@ from ..logger import init_logger
 logger = init_logger(__name__)
 
 _SVDQ_QUANT_TYPE_PATTERN = re.compile(
-  r"^(svdq_(?:int4|nvfp4|fp8|w4a8|w6a6|fp6|w1a4|w2a4|w3a4))_r(\d+)(_dq)?$")
-# W1/W2 spend less on the residual code, so they accept rank512 to recover accuracy. W3 does not.
-_SVDQ_PACKED_A4_RANKS = {
+  r"^(svdq_(?:int4|nvfp4|fp8|w8a8|w4a8|w6a6|fp6|w1a4|w2a4|w3a4))_r(\d+)(_dq)?$")
+# Authoritative per-family rank table for every SVDQ runtime format. W1/W2 spend less on the
+# residual code, so they accept rank512 to recover accuracy. W3 does not. The alias spellings
+# `w8a8` and `fp6` are listed explicitly so raw-precision lookups never miss a key.
+SVDQ_FAMILY_RANKS: dict[str, tuple[int, ...]] = {
+  "int4": (0, 16, 32, 48, 64, 80, 96, 112, 128, 256),
+  "nvfp4": (0, 16, 32, 48, 64, 80, 96, 112, 128, 256),
+  "fp8": (0, 32, 64, 128),
+  "w8a8": (0, 32, 64, 128),
+  "w4a8": (0, 32, 64, 128),
+  "w6a6": (0, 32, 64, 128),
+  "fp6": (0, 32, 64, 128),
   "w1a4": (0, 32, 64, 128, 256, 512),
   "w2a4": (0, 32, 64, 128, 256, 512),
   "w3a4": (0, 32, 64, 128),
 }
+# Derived view kept for the packed A4 call sites and their imports.
+_SVDQ_PACKED_A4_RANKS = {name: SVDQ_FAMILY_RANKS[name] for name in ("w1a4", "w2a4", "w3a4")}
+# Runtime precision lookup only maps the `w8a8` semantic alias onto its canonical runtime
+# spelling; `fp6` keeps its own spelling because the W6A6 runtime accepts both.
+_SVDQ_RUNTIME_PRECISION_ALIASES = {"w8a8": "fp8"}
+# Spelling aliases used only for manifest provenance and cross-spelling checkpoint comparison.
+_SVDQ_MANIFEST_PRECISION_ALIASES = {"w8a8": "fp8", "fp6": "w6a6"}
+# Non-streaming offline `cache-dit-convert --parallel-config tp=N` DQ whitelist. Every entry has
+# an offline baked per-rank conversion plus direct-load test; anything else stays rejected.
+_SVDQ_OFFLINE_TP_DQ_PRECISIONS = ("int4", "nvfp4", "fp8", "w4a8", "w6a6", "w1a4", "w2a4", "w3a4")
 # Ranks exposed by the example CLI for each SVDQ DQ family; PTQ types are not offered on the CLI.
 _SVDQ_DQ_RANKS = {
   "int4": (32, 64, 128, 256),
   "nvfp4": (32, 64, 128, 256),
   "fp8": (32, 64, 128),
+  "w8a8": (32, 64, 128),
   "w4a8": (32, 64, 128),
+  "w6a6": (32, 64, 128),
   "fp6": (32, 64, 128),
 }
 SVDQ_DQ_QUANT_TYPES = tuple(
@@ -265,8 +286,8 @@ def _parse_svdq_quant_type(quant_type: str) -> tuple[str, int, bool]:
   if match is None:
     raise ValueError("SVDQ currently supports quant_type in the form `svdq_int4_r{rank}`, "
                      "`svdq_int4_r{rank}_dq`, `svdq_nvfp4_r{rank}`, `svdq_nvfp4_r{rank}_dq`, "
-                     "`svdq_fp8_r{rank}`, `svdq_fp8_r{rank}_dq`, `svdq_w4a8_r{rank}`, "
-                     "`svdq_fp6_r{rank}`, `svdq_w6a6_r{rank}`, "
+                     "`svdq_fp8_r{rank}`, `svdq_fp8_r{rank}_dq`, `svdq_w8a8_r{rank}`, "
+                     "`svdq_w4a8_r{rank}`, `svdq_fp6_r{rank}`, `svdq_w6a6_r{rank}`, "
                      "`svdq_w1a4_r{rank}`, `svdq_w2a4_r{rank}`, `svdq_w3a4_r{rank}`, "
                      "or their `_dq` forms, "
                      f"got {quant_type!r}.")
@@ -275,7 +296,67 @@ def _parse_svdq_quant_type(quant_type: str) -> tuple[str, int, bool]:
 
 def _get_svdq_precision(quant_type: str) -> str:
   base_name, _, _ = _parse_svdq_quant_type(quant_type)
-  return base_name.removeprefix("svdq_")
+  precision = base_name.removeprefix("svdq_")
+  return _SVDQ_RUNTIME_PRECISION_ALIASES.get(precision, precision)
+
+
+def canonical_svdq_manifest_precision(precision: str) -> str:
+  """Return the canonical family spelling recorded in manifests and provenance.
+
+  Only manifest metadata and cross-spelling checkpoint comparison use this mapping; runtime
+  quantizers keep `fp6` and `w6a6` as distinct accepted spellings.
+
+  :param precision: Raw SVDQ precision spelling such as `w8a8`, `fp6` or `fp8`.
+  :returns: `w8a8` -> `fp8`, `fp6` -> `w6a6`, and every other spelling unchanged.
+  :raises TypeError: If `precision` is not a string.
+  """
+
+  if not isinstance(precision, str):
+    raise TypeError(f"precision must be a str, got {type(precision)}.")
+  normalized = precision.strip().lower()
+  return _SVDQ_MANIFEST_PRECISION_ALIASES.get(normalized, normalized)
+
+
+def canonical_svdq_quant_type(quant_type: str) -> str:
+  """Return the canonical manifest spelling of an SVDQ ``quant_type``.
+
+  Used only for manifest provenance and cross-spelling checkpoint comparison, so
+  `svdq_fp6_r32` and `svdq_w6a6_r32` compare equal while the runtime spellings stay
+  untouched.
+
+  :param quant_type: SVDQ quantization type such as `svdq_w8a8_r32_dq`.
+  :returns: The same type rewritten with the canonical family precision.
+  """
+
+  base_name, rank, is_dq = _parse_svdq_quant_type(quant_type)
+  precision = canonical_svdq_manifest_precision(base_name.removeprefix("svdq_"))
+  return f"svdq_{precision}_r{rank}{'_dq' if is_dq else ''}"
+
+
+def is_offline_svdq_dq_tp_supported(quant_type: str) -> bool:
+  """Return whether offline TP conversion supports this SVDQ DQ `quant_type`.
+
+  `cache-dit-convert --parallel-config tp=N` bakes per-rank local SVDQ checkpoints through the
+  native zero-DTensor TP runtime. This predicate is the single definition of the families that
+  have that offline path verified, shared by the non-streaming converter whitelist and later
+  streaming gates.
+
+  :param quant_type: Quantization type string such as `svdq_fp8_r32_dq` or `svdq_w2a4_r64_dq`.
+  :returns: ``True`` for dynamic-quantization SVDQ types whose family has a verified offline
+    TP conversion and direct-load path.
+  """
+
+  if not isinstance(quant_type, str) or not quant_type.startswith("svdq_"):
+    return False
+  try:
+    _, rank, is_dq = _parse_svdq_quant_type(quant_type)
+  except ValueError:
+    return False
+  if not is_dq:
+    return False
+  precision = canonical_svdq_manifest_precision(_get_svdq_precision(quant_type))
+  return (precision in _SVDQ_OFFLINE_TP_DQ_PRECISIONS
+          and rank in SVDQ_FAMILY_RANKS.get(precision, ()))
 
 
 def _resolve_svdq_bool_kwarg(key: str, value: Any) -> bool:
@@ -973,11 +1054,11 @@ class QuantizeConfig:
     # Validate SVDQuant PTQ workflow configuration
     if self.is_svdq():
       _, svdq_rank, _ = _parse_svdq_quant_type(self.quant_type)
-      packed_ranks = _SVDQ_PACKED_A4_RANKS.get(_get_svdq_precision(self.quant_type))
-      if packed_ranks is not None and svdq_rank not in packed_ranks:
-        raise ValueError(f"SVDQ-{_get_svdq_precision(self.quant_type).upper()} supports rank "
-                         f"{packed_ranks}, got {svdq_rank}.")
       precision = _get_svdq_precision(self.quant_type)
+      allowed_ranks = SVDQ_FAMILY_RANKS[precision]
+      if svdq_rank not in allowed_ranks:
+        raise ValueError(f"SVDQ-{precision.upper()} supports rank {allowed_ranks}, "
+                         f"got {svdq_rank}.")
       if self.components_to_quantize is not None:
         raise ValueError("components_to_quantize is not supported for SVDQuant PTQ yet.")
       if self.precision_plan is not None:

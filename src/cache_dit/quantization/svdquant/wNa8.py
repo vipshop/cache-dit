@@ -29,6 +29,7 @@ from .lowrank import decompose_lowrank_residual
 from .packing import fp_quantize
 from .quantizer import _compute_weight_only_smooth_scale
 from .quantizer import _normalize_dtype
+from .quantizer import compute_local_weight_span
 from .quantizer import compute_smooth_scale
 
 FP8_EPS = 1e-12
@@ -350,6 +351,8 @@ def _quantize_svdq_w8a8(
   device: str | torch.device | None = None,
   calibrate_precision: str = "low",
   linear_cls: type[SVDQW8A8Linear] = SVDQW8A8Linear,
+  colwise_tp_group=None,
+  precomputed_weight_span: torch.Tensor | None = None,
 ) -> SVDQW8A8Linear:
   """Quantize a linear layer into SVDQ-FP8, with or without calibration data.
 
@@ -364,6 +367,10 @@ def _quantize_svdq_w8a8(
   :param device: Target device for the packed module.
   :param calibrate_precision: Precision policy for the low-rank SVD.
   :param linear_cls: Target runtime module class (defaults to ``SVDQW8A8Linear``).
+  :param colwise_tp_group: Optional colwise TP process group used to MAX-reduce the weight span
+    so every rank derives the same smooth factor; row-wise and non-TP layers pass ``None``.
+  :param precomputed_weight_span: Optional already-reduced weight span that replaces the local
+    span computation and its collective.
   :returns: The packed `SVDQW8A8Linear`.
   """
   if not isinstance(linear, nn.Linear):
@@ -378,6 +385,16 @@ def _quantize_svdq_w8a8(
   device = torch.device(device or linear.weight.device)
   torch_dtype = _normalize_dtype(torch_dtype, device)
   k = linear.in_features
+
+  def resolve_weight_span() -> torch.Tensor:
+    if precomputed_weight_span is not None:
+      return precomputed_weight_span.to(device=device, dtype=torch.float32)
+    return compute_local_weight_span(linear.weight,
+                                     precision="fp8",
+                                     math_dtype=torch.float32,
+                                     colwise_tp_group=colwise_tp_group,
+                                     device=device)
+
   smooth = None
   if smooth_strategy == "activation":
     if representative_activations is None:
@@ -390,7 +407,7 @@ def _quantize_svdq_w8a8(
       flat = tensor.detach().reshape(-1, tensor.shape[-1]).to(device=device, dtype=torch.float32)
       current = flat.abs().amax(dim=0)
       span = current if span is None else torch.maximum(span, current)
-    weight_span = linear.weight.detach().to(device=device, dtype=torch.float32).abs().amax(dim=0)
+    weight_span = resolve_weight_span()
     smooth = compute_smooth_scale(span,
                                   weight_span,
                                   alpha=alpha,
@@ -399,7 +416,7 @@ def _quantize_svdq_w8a8(
   elif smooth_strategy == "identity":
     smooth = torch.ones(k, dtype=torch.float32, device=device)
   elif smooth_strategy in ("weight", "weight_inv"):
-    weight_span = linear.weight.detach().to(device=device, dtype=torch.float32).abs().amax(dim=0)
+    weight_span = resolve_weight_span()
     smooth = _compute_weight_only_smooth_scale(weight_span,
                                                alpha=alpha,
                                                inverse=smooth_strategy == "weight_inv",
@@ -567,8 +584,13 @@ class SVDQW4A8Linear(nn.Module):
       weight = weight + self.proj_up[:n].float() @ self.proj_down[:, :k].float()
     return weight
 
-  def forward(self, x: torch.Tensor) -> torch.Tensor:
-    """Run the shared FP8 producer followed by the packed-W4A8 fused GEMM."""
+  def forward(self, x: torch.Tensor, *, include_bias: bool = True) -> torch.Tensor:
+    """Run the shared FP8 producer followed by the packed-W4A8 fused GEMM.
+
+    :param x: Activation whose last dimension equals `in_features`.
+    :param include_bias: Whether to fold `self.bias` into the GEMM epilogue; tensor-parallel
+      rowwise shards disable it and add the replicated bias once after reduction.
+    """
     shape = x.shape
     rows = x.numel() // shape[-1]
     if rows == 0:
@@ -587,7 +609,7 @@ class SVDQW4A8Linear(nn.Module):
                          self.wscales,
                          lora_act_in=lora_act if self.rank else None,
                          lora_up=self.proj_up if self.rank else None,
-                         bias=self.bias)
+                         bias=self.bias if include_bias else None)
     return out[:rows, :self.out_features].reshape(*shape[:-1], self.out_features)
 
 
@@ -601,8 +623,28 @@ def _quantize_svdq_w4a8(
   torch_dtype: torch.dtype | None = None,
   device: str | torch.device | None = None,
   calibrate_precision: str = "low",
+  linear_cls: type[SVDQW4A8Linear] | None = None,
+  colwise_tp_group=None,
+  precomputed_weight_span: torch.Tensor | None = None,
 ) -> SVDQW4A8Linear:
-  """Quantize one BF16 linear into W4A8 using DQ or activation-calibrated PTQ."""
+  """Quantize one BF16 linear into W4A8 using DQ or activation-calibrated PTQ.
+
+  :param linear: Source floating-point linear layer.
+  :param representative_activations: Optional calibration tensor(s) for `smooth_strategy`
+    `"activation"`.
+  :param rank: Low-rank correction rank (0, 32, 64 or 128).
+  :param alpha: SmoothQuant interpolation factor.
+  :param smooth_strategy: `"activation"`, `"identity"`, `"weight"` or `"weight_inv"`.
+  :param torch_dtype: Dtype for the packed module's floating-point tensors.
+  :param device: Target device for the packed module.
+  :param calibrate_precision: Precision policy for the low-rank SVD.
+  :param linear_cls: Target runtime module class; defaults to ``SVDQW4A8Linear``.
+  :param colwise_tp_group: Optional colwise TP process group used to MAX-reduce the weight span
+    so every rank derives the same smooth factor.
+  :param precomputed_weight_span: Optional already-reduced weight span that replaces the local
+    span computation and its collective.
+  :returns: The packed `SVDQW4A8Linear`.
+  """
   if not isinstance(linear, nn.Linear):
     raise TypeError(f"Expected nn.Linear, got {type(linear)}.")
   if type(linear.weight).__name__ == "DTensor":
@@ -613,7 +655,18 @@ def _quantize_svdq_w4a8(
     raise ValueError("SVDQ-W4A8 requires an even in_features extent for E2M1 packing.")
   device = torch.device(device or linear.weight.device)
   torch_dtype = _normalize_dtype(torch_dtype, device)
+  module_cls = SVDQW4A8Linear if linear_cls is None else linear_cls
   k = linear.in_features
+
+  def resolve_weight_span() -> torch.Tensor:
+    if precomputed_weight_span is not None:
+      return precomputed_weight_span.to(device=device, dtype=torch.float32)
+    return compute_local_weight_span(linear.weight,
+                                     precision="w4a8",
+                                     math_dtype=torch.float32,
+                                     colwise_tp_group=colwise_tp_group,
+                                     device=device)
+
   if smooth_strategy == "activation":
     if representative_activations is None:
       raise ValueError("smooth_strategy='activation' requires representative activations.")
@@ -625,7 +678,7 @@ def _quantize_svdq_w4a8(
       flat = tensor.detach().reshape(-1, tensor.shape[-1]).to(device=device, dtype=torch.float32)
       current = flat.abs().amax(dim=0)
       span = current if span is None else torch.maximum(span, current)
-    weight_span = linear.weight.detach().to(device=device, dtype=torch.float32).abs().amax(dim=0)
+    weight_span = resolve_weight_span()
     smooth = compute_smooth_scale(span,
                                   weight_span,
                                   alpha=alpha,
@@ -634,7 +687,7 @@ def _quantize_svdq_w4a8(
   elif smooth_strategy == "identity":
     smooth = torch.ones(k, dtype=torch.float32, device=device)
   elif smooth_strategy in ("weight", "weight_inv"):
-    weight_span = linear.weight.detach().to(device=device, dtype=torch.float32).abs().amax(dim=0)
+    weight_span = resolve_weight_span()
     smooth = _compute_weight_only_smooth_scale(weight_span,
                                                alpha=alpha,
                                                inverse=smooth_strategy == "weight_inv",
@@ -642,28 +695,26 @@ def _quantize_svdq_w4a8(
                                                output_dtype=torch.float32)
   else:
     raise ValueError(f"Unsupported SVDQ-W4A8 smooth strategy: {smooth_strategy!r}.")
-  return SVDQW4A8Linear.from_linear(linear,
-                                    rank=rank,
-                                    smooth_factor=smooth,
-                                    alpha=alpha,
-                                    torch_dtype=torch_dtype,
-                                    device=device,
-                                    calibrate_precision=calibrate_precision)
+  return module_cls.from_linear(linear,
+                                rank=rank,
+                                smooth_factor=smooth,
+                                alpha=alpha,
+                                torch_dtype=torch_dtype,
+                                device=device,
+                                calibrate_precision=calibrate_precision)
 
 
 def _get_svdq_wNa8_quantizer(precision: str):
   """Return the module-level quantizer for an A8 manifest precision or alias."""
+  from .dtensor import quantize_svdq_w4a8_module
   from .dtensor import quantize_svdq_w8a8_module
-  from .wNaN import _quantize_svdq_wNaN
 
   quantizers = {
-    # FP8 is the encoding alias; W8A8 is the weight/activation semantic name.
-    "fp8":
-    functools.partial(quantize_svdq_w8a8_module, precision="fp8"),
-    "w8a8":
-    functools.partial(quantize_svdq_w8a8_module, precision="w8a8"),
-    "w4a8":
-    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w4a8, precision="w4a8"),
+    # FP8 is the encoding alias; W8A8 is the weight/activation semantic name. Both spellings
+    # resolve to the canonical FP8 runtime precision.
+    "fp8": functools.partial(quantize_svdq_w8a8_module, precision="fp8"),
+    "w8a8": functools.partial(quantize_svdq_w8a8_module, precision="fp8"),
+    "w4a8": functools.partial(quantize_svdq_w4a8_module, precision="w4a8"),
   }
   try:
     return quantizers[precision]

@@ -19,10 +19,12 @@ from ...offload import _find_offload_related_hf_hook
 from ...offload import get_layerwise_offload_handles
 from ...logger import init_logger
 from ..config import QuantizeConfig
+from ..config import SVDQ_FAMILY_RANKS
 from ..config import _get_svdq_precision
 from ..config import _parse_svdq_quant_type
 from ..config import _resolve_svdq_kwargs
-from ..config import _SVDQ_PACKED_A4_RANKS
+from ..config import canonical_svdq_manifest_precision
+from ..config import canonical_svdq_quant_type
 from .linear import SVDQW4A4Linear
 from .passes import _is_tp_linear
 from .quantizer import _ActivationSpanAccumulator
@@ -50,6 +52,20 @@ def _unwrap_linear(module: nn.Module) -> nn.Linear | None:
   return inner if isinstance(inner, nn.Linear) else None
 
 
+def _localize_calibration_input(activation: torch.Tensor) -> torch.Tensor:
+  """Return the rank-local tensor of a calibration activation, unwrapping DTensor inputs.
+
+  :param activation: Activation captured by a forward pre-hook. Legacy DTensor tensor-parallel wraps
+    the module input into a DTensor before the local linear runs.
+  :returns: The rank-local tensor with the same dtype and device.
+  """
+
+  to_local = getattr(activation, "to_local", None)
+  if to_local is not None and hasattr(activation, "device_mesh"):
+    return to_local()
+  return activation
+
+
 def _svdq_w4a4_output_replicate(module: nn.Module, layer_name: str) -> bool:
   """Return whether a W4A4 colwise shard must all-gather its output.
 
@@ -68,39 +84,59 @@ def _svdq_w4a4_output_replicate(module: nn.Module, layer_name: str) -> bool:
   return ".norm" in layer_name
 
 
-_SVDQ_COLWISE_RULES: dict[str, tuple[str, int | None]] = {
-  "qweight": ("cat", 0),
-  "wscales": ("cat", 1),
-  "proj_up": ("cat", 0),
-  "bias": ("cat", 0),
-  "wcscales": ("cat", 0),
-  "proj_down": ("stack", 0),
-}
-_SVDQ_ROWWISE_RULES: dict[str, tuple[str, int | None]] = {
-  "qweight": ("cat", 1),
-  "wscales": ("cat", 0),
-  "proj_down": ("cat", 0),
-  "smooth_factor": ("cat", 0),
-  "smooth_factor_orig": ("cat", 0),
-  "proj_up": ("stack", 0),
-}
+def _svdq_rule_for_mode(mode: str, param_name: str, family: str = "w4a4") -> tuple[str, int | None]:
+  """Return the ``(kind, dim)`` checkpoint shard rule of one SVDQ tensor.
+
+  Every padded family delegates to the `_SVDQ_PADDED_FAMILY_RULES` table in `dtensor.py`, so the
+  online legacy-DTensor runtime and the checkpoint save/load path share one rule authority.
+
+  :param mode: `"colwise"` or `"rowwise"`.
+  :param param_name: State-dict key of the tensor being saved or loaded.
+  :param family: Padded rule family key (`w4a4`, `w4a8`, `w6a6` or `wNa4`).
+  :returns: The shard kind plus its shard axis, or `("replicate", None)` for unlisted keys.
+  :raises NotImplementedError: For a mode other than colwise/rowwise, or for a family without
+    padded rules (`fp8`, whose W8A8 checkpoints use dedicated rules).
+  """
+
+  if mode not in ("colwise", "rowwise"):
+    raise NotImplementedError(
+      f"SVDQ TP checkpoint support only handles colwise and rowwise layers, got {mode!r}.")
+  from .dtensor import _SVDQ_PADDED_FAMILY_RULES
+  from .dtensor import _padded_shard_rule
+
+  if family not in _SVDQ_PADDED_FAMILY_RULES:
+    raise NotImplementedError(
+      f"SVDQ TP checkpoint support has no padded-family shard rules for family {family!r}; "
+      "W8A8 checkpoints use their own dedicated rules.")
+  return _padded_shard_rule(family, mode, param_name)
 
 
-def _svdq_rule_for_mode(mode: str, param_name: str) -> tuple[str, int | None]:
-  if mode == "colwise":
-    return _SVDQ_COLWISE_RULES.get(param_name, ("replicate", None))
-  if mode == "rowwise":
-    return _SVDQ_ROWWISE_RULES.get(param_name, ("replicate", None))
-  raise NotImplementedError(
-    f"SVDQ TP checkpoint support only handles colwise and rowwise layers, got {mode!r}.")
+def _svdq_padded_out_features(module: nn.Module) -> int:
+  """Return the padded output width of one local SVDQ runtime module."""
+
+  padded = getattr(module, "quantized_out_features", None)
+  if padded is None:
+    padded = getattr(module, "_padded_out_features", None)
+  if padded is None:
+    raise TypeError(f"Module {type(module).__name__} exposes no padded output width.")
+  return int(padded)
 
 
 def gather_tp_svdq_w4a4_state_dict(
-  tp_layer: TensorParallelLinear, ) -> tuple[dict[str, torch.Tensor], bool]:
-  """Gather rank-local SVDQW4A4 tensors inside a ``TensorParallelLinear`` for full save."""
+  tp_layer: TensorParallelLinear,
+  *,
+  family: str = "w4a4",
+) -> tuple[dict[str, torch.Tensor], bool]:
+  """Gather rank-local padded-family SVDQ tensors inside a ``TensorParallelLinear`` for save.
+
+  :param tp_layer: Native zero-DTensor TP wrapper holding a local SVDQ module.
+  :param family: Shard-rule family key (`w4a4`, `w4a8`, `w6a6` or `wNa4`).
+  :returns: ``(state_dict, is_writer)``; only rank 0 receives global tensors.
+  :raises NotImplementedError: For fused ``packed_blocks`` projections or when per-rank shapes
+    differ across the group.
+  """
 
   if len(tp_layer.shard_spec.packed_blocks) > 1:
-    # TODO(tp-sp): support SVDQ TP checkpoint gather for fused packed_blocks projections.
     raise NotImplementedError(
       "SVDQ W4A4 TP checkpoint gather does not support packed_blocks "
       f"{tp_layer.shard_spec.packed_blocks!r}; un-fuse the projection before saving.")
@@ -108,26 +144,42 @@ def gather_tp_svdq_w4a4_state_dict(
   tp_size = tp_layer.runtime.tp_size
   tp_rank = tp_layer.runtime.tp_rank
   state_dict: dict[str, torch.Tensor] = {}
-  for key, tensor in tp_layer.linear.state_dict().items():
-    shard_kind, shard_dim = _svdq_rule_for_mode(mode, key)
+  inner = tp_layer.linear
+  from .dtensor import _all_gather_state_tensors
+
+  for key, tensor in inner.state_dict().items():
+    shard_kind, shard_dim = _svdq_rule_for_mode(mode, key, family)
     local_tensor = tensor.detach().cpu().contiguous()
     if tp_size == 1 or not dist.is_initialized():
       state_dict[key] = local_tensor
       continue
-    gathered: list[torch.Tensor] = [local_tensor] * tp_size
-    dist.all_gather_object(gathered, local_tensor, group=tp_layer.runtime.tp_group)
+    gathered: list[torch.Tensor] = _all_gather_state_tensors(local_tensor,
+                                                             tp_layer.runtime.tp_group, tp_size)
     if tp_rank != 0:
       continue
     if shard_kind == "replicate":
+      for other in gathered[1:]:
+        if other.shape != local_tensor.shape or not torch.equal(other, local_tensor):
+          raise ValueError(f"SVDQ-{family.upper()} TP replicated tensor {key!r} differs across "
+                           "ranks; cannot gather a consistent checkpoint.")
       state_dict[key] = gathered[0]
     elif shard_kind == "stack":
+      for other in gathered[1:]:
+        if other.shape != local_tensor.shape:
+          raise ValueError(f"SVDQ-{family.upper()} TP stacked tensor {key!r} shapes differ "
+                           f"across ranks: {[tuple(item.shape) for item in gathered]}.")
       state_dict[key] = torch.stack(gathered, dim=0).contiguous()
     else:
+      if any(other.shape != local_tensor.shape for other in gathered[1:]):
+        raise NotImplementedError(
+          f"SVDQ-{family.upper()} TP checkpoint gather requires identical per-rank local buffer "
+          f"shapes; got {[tuple(item.shape) for item in gathered]} for {key!r}. Use "
+          "cache-dit-convert --parallel-config tp=N to write per-rank baked checkpoints.")
       assert shard_dim is not None
       state_dict[key] = torch.cat(gathered, dim=shard_dim).contiguous()
   if _is_tp_linear(tp_layer, "RowParallelLinear") and tp_layer.bias is not None and tp_rank == 0:
     bias = tp_layer.bias.detach().cpu().contiguous()
-    pad = tp_layer.linear._padded_out_features - bias.numel()
+    pad = _svdq_padded_out_features(inner) - bias.numel()
     state_dict["bias"] = torch.nn.functional.pad(bias, (0, pad)) if pad > 0 else bias
   return state_dict, tp_rank == 0
 
@@ -135,11 +187,18 @@ def gather_tp_svdq_w4a4_state_dict(
 def shard_tp_svdq_w4a4_state_dict(
   state_dict: dict[str, torch.Tensor],
   tp_layer: TensorParallelLinear,
+  *,
+  family: str = "w4a4",
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor | None]:
-  """Slice a full SVDQW4A4 layer state dict for one ``TensorParallelLinear`` rank."""
+  """Slice a full SVDQ layer state dict for one ``TensorParallelLinear`` rank.
+
+  :param state_dict: Full or TP-gathered SVDQ state dict.
+  :param tp_layer: Target native TP wrapper.
+  :param family: Shard-rule family key (`w4a4`, `w4a8`, `w6a6` or `wNa4`).
+  :returns: ``(local_state_dict, outer_bias)``.
+  """
 
   if len(tp_layer.shard_spec.packed_blocks) > 1:
-    # TODO(tp-sp): support SVDQ TP checkpoint sharding for fused packed_blocks projections.
     raise NotImplementedError(
       "SVDQ W4A4 TP checkpoint sharding does not support packed_blocks "
       f"{tp_layer.shard_spec.packed_blocks!r}; un-fuse the projection before loading.")
@@ -152,7 +211,7 @@ def shard_tp_svdq_w4a4_state_dict(
     if _is_tp_linear(tp_layer, "RowParallelLinear") and key == "bias":
       outer_bias = tensor[:tp_layer.linear.out_features].detach().contiguous()
       continue
-    shard_kind, shard_dim = _svdq_rule_for_mode(mode, key)
+    shard_kind, shard_dim = _svdq_rule_for_mode(mode, key, family)
     if shard_kind == "replicate":
       local_state_dict[key] = tensor
     elif shard_kind == "stack":
@@ -360,6 +419,30 @@ def gather_svdq_w8a8_shard_state_dict(
   return _gather_svdq_w8a8_state_dict(shard_layer, mode, spec.tp_size, spec.tp_rank, spec.group)
 
 
+def _w8a8_shard_full_extent(key: str, dim: int, full_in: int, full_out: int) -> int:
+  """Return the full extent a sharded SVDQ-FP8 tensor axis holds across the TP group.
+
+  The shard rules encode tensor-local axis indices, so `proj_down` and `smooth_factor` shrink
+  along the input axis (dim 1 and dim 0 respectively) while the other tensors shrink along the
+  output axis. Mapping with ``full_out if dim == 0`` alone silently mis-slices rowwise layers
+  whose input and output widths differ.
+
+  :param key: Serialized tensor name.
+  :param dim: Sharded axis from the family shard rule.
+  :param full_in: Global logical input width.
+  :param full_out: Global logical output width.
+  :returns: The global extent of `dim` before the TP split.
+  """
+
+  if key == "proj_down":
+    return full_in if dim == 1 else full_out
+  if key == "smooth_factor":
+    return full_in if dim == 0 else full_out
+  if key == "qweight":
+    return full_out if dim == 0 else full_in
+  return full_out if dim == 0 else full_in
+
+
 def _shard_svdq_w8a8_state_dict(
   state_dict: dict[str, torch.Tensor],
   *,
@@ -402,7 +485,7 @@ def _shard_svdq_w8a8_state_dict(
         logical = tensor[tp_rank]
       else:
         assert dim is not None
-        full_dim = full_out if dim == 0 else full_in
+        full_dim = _w8a8_shard_full_extent(key, dim, full_in, full_out)
         start, length = local_chunk_bounds(full_dim, tp_size, tp_rank)
         logical = tensor.narrow(dim, start, length)
       local_state[key] = _w8a8_pad_local(key, logical.contiguous(), local_in, local_out)
@@ -428,7 +511,7 @@ def _shard_svdq_w8a8_state_dict(
       logical = logical_full
     else:
       assert dim is not None
-      full_dim = full_out if dim == 0 else full_in
+      full_dim = _w8a8_shard_full_extent(key, dim, full_in, full_out)
       start, length = local_chunk_bounds(full_dim, tp_size, tp_rank)
       logical = logical_full.narrow(dim, start, length)
     local_state[key] = _w8a8_pad_local(key, logical.contiguous(), local_in, local_out)
@@ -467,7 +550,9 @@ def shard_tp_svdq_w8a8_state_dict(
 
 
 def _validate_svdq_manifest_rank(precision: str, rank: Any, path: str) -> None:
-  allowed_ranks = _SVDQ_PACKED_A4_RANKS.get(precision)
+  allowed_ranks = SVDQ_FAMILY_RANKS.get(precision)
+  if allowed_ranks is None:
+    allowed_ranks = SVDQ_FAMILY_RANKS.get(canonical_svdq_manifest_precision(precision))
   if allowed_ranks is None:
     return
   if rank not in allowed_ranks:
@@ -1125,13 +1210,18 @@ class SVDQPTQCalibrator:
       if not isinstance(module, nn.Linear):
         raise TypeError(f"Expected nn.Linear during calibration, got {type(module)}.")
 
-      activation = args[0]
-      if activation.shape[-1] != module.in_features:
+      activation = _localize_calibration_input(args[0])
+      acceptable_widths = {module.in_features}
+      weight = getattr(module, "weight", None)
+      if weight is not None and hasattr(weight, "to_local"):
+        # Legacy DTensor rowwise TP pre-slices the activation to the rank-local input width.
+        acceptable_widths.add(int(weight.to_local().shape[1]))
+      if activation.shape[-1] not in acceptable_widths:
         raise ValueError(
-          f"Expected activation last dim {module.in_features} for layer {layer_name}, "
+          f"Expected activation last dim in {sorted(acceptable_widths)} for layer {layer_name}, "
           f"got {activation.shape[-1]}.")
 
-      accumulator.add_tensor(activation.detach().reshape(-1, module.in_features))
+      accumulator.add_tensor(activation.detach().reshape(-1, activation.shape[-1]))
 
     return hook
 
@@ -1266,7 +1356,7 @@ class SVDQFewShotRuntimeController:
       if not isinstance(module, nn.Linear):
         raise TypeError(f"Expected nn.Linear during few-shot collection, got {type(module)}.")
 
-      activation = args[0]
+      activation = _localize_calibration_input(args[0])
       if activation.shape[-1] != module.in_features:
         raise ValueError(
           f"Expected activation last dim {module.in_features} for layer {layer_name}, "
@@ -1506,6 +1596,8 @@ def _build_serialized_metadata(
     "quant_type": quant_type,
     "rank": rank,
     "precision": precision,
+    "canonical_precision": canonical_svdq_manifest_precision(precision),
+    "canonical_quant_type": canonical_svdq_quant_type(quant_type),
     "quantized_layer_names": [_serialize_layer_name(name) for name in quantized_layer_names],
     "svdq_kwargs": _filter_serialized_svdq_kwargs(precision, svdq_kwargs),
   }
@@ -1557,6 +1649,145 @@ def _save_quant_config_snapshot(snapshot: dict[str, Any],
   return quant_config_path
 
 
+def _svdq_local_linear_type(precision: str) -> type[nn.Module]:
+  """Return the local SVDQ runtime class for one manifest precision.
+
+  :param precision: Manifest precision such as `int4`, `nvfp4`, `fp8`, `w4a8`, `w6a6`, `fp6`
+    or a packed precision (`w1a4`, `w2a4`, `w3a4`).
+  :returns: The local (non-shard) SVDQ module class of that family.
+  :raises ValueError: If `precision` is not a known SVDQ precision.
+  """
+
+  from .linear import SVDQW1A4Linear
+  from .linear import SVDQW2A4Linear
+  from .linear import SVDQW3A4Linear
+  from .linear import SVDQW4A4Linear
+  from .linear import SVDQW4A8Linear
+  from .linear import SVDQW6A6Linear
+  from .linear import SVDQW8A8Linear
+
+  linear_types: dict[str, type[nn.Module]] = {
+    "int4": SVDQW4A4Linear,
+    "nvfp4": SVDQW4A4Linear,
+    "w4a4": SVDQW4A4Linear,
+    "fp8": SVDQW8A8Linear,
+    "w8a8": SVDQW8A8Linear,
+    "w4a8": SVDQW4A8Linear,
+    "w6a6": SVDQW6A6Linear,
+    "fp6": SVDQW6A6Linear,
+    "w1a4": SVDQW1A4Linear,
+    "w2a4": SVDQW2A4Linear,
+    "w3a4": SVDQW3A4Linear,
+  }
+  linear_type = linear_types.get(str(precision).lower())
+  if linear_type is None:
+    raise ValueError(f"Unsupported SVDQ precision {precision!r}.")
+  return linear_type
+
+
+def _build_local_svdq_module(
+  *,
+  linear_type: type[nn.Module],
+  precision: str,
+  in_features: int,
+  out_features: int,
+  rank: int,
+  bias: bool,
+  torch_dtype: torch.dtype,
+  device: torch.device,
+  svdq_kwargs: dict[str, Any],
+) -> nn.Module:
+  """Materialize an empty local SVDQ runtime module for one precision.
+
+  :param linear_type: Local runtime class resolved from `precision`.
+  :param precision: Manifest precision used to pick family constructor arguments.
+  :param in_features: Logical input width of the local shard.
+  :param out_features: Logical output width of the local shard.
+  :param rank: Low-rank residual rank.
+  :param bias: Whether the module owns a bias parameter.
+  :param torch_dtype: Dtype of the module's floating-point tensors.
+  :param device: Allocation device.
+  :param svdq_kwargs: Resolved SVDQ kwargs providing packed stages/inner_group and the runtime.
+  :returns: The freshly allocated local SVDQ module.
+  """
+
+  normalized = str(precision).lower()
+  kwargs: dict[str, Any] = {}
+  if normalized in ("int4", "nvfp4", "w4a4"):
+    kwargs["precision"] = "nvfp4" if normalized == "nvfp4" else "int4"
+    kwargs["runtime_kernel"] = svdq_kwargs.get("runtime_kernel")
+    kwargs["lora_layout"] = svdq_kwargs.get("lora_layout")
+  elif normalized in ("w1a4", "w2a4", "w3a4"):
+    from .linear import SVDQW1A4Linear
+    from .linear import SVDQW2A4Linear
+    from .linear import SVDQW3A4Linear
+
+    if linear_type not in (SVDQW1A4Linear, SVDQW2A4Linear, SVDQW3A4Linear):
+      # The W1/W2/W3 subclasses inject their own `bits`; the shared base and its TP shard
+      # subclasses need the stored bit width as an explicit constructor argument.
+      kwargs["bits"] = {"w1a4": 1, "w2a4": 2, "w3a4": 3}[normalized]
+    kwargs["stages"] = int(svdq_kwargs.get("packed_a4_stages", 2))
+    kwargs["inner_group"] = int(svdq_kwargs.get("packed_a4_inner_group", 4))
+  return linear_type(
+    in_features=in_features,
+    out_features=out_features,
+    rank=rank,
+    bias=bias,
+    torch_dtype=torch_dtype,
+    device=device,
+    **kwargs,
+  )
+
+
+def _apply_identity_smooth_flag(
+  quantized_module: nn.Module,
+  svdq_kwargs: dict[str, Any],
+  precision: str,
+) -> None:
+  """Restore the `_identity_smooth` fast-path flag on families that expose it.
+
+  :param quantized_module: Freshly loaded local SVDQ module.
+  :param svdq_kwargs: Serialized SVDQ kwargs that recorded the smooth strategy.
+  :param precision: Manifest precision name used in the warning text.
+  """
+
+  if not hasattr(quantized_module, "_identity_smooth"):
+    return
+  identity = svdq_kwargs.get("smooth_strategy") == "identity"
+  if identity:
+    smooth = quantized_module.smooth_factor[:quantized_module.in_features]
+    if not torch.equal(smooth, torch.ones_like(smooth)):
+      logger.warning(
+        "SVDQ-%s checkpoint metadata claims identity smoothing, but a loaded "
+        "layer has non-unit smooth factors; disabling the identity fast path.", precision.upper())
+      identity = False
+  quantized_module._identity_smooth = identity
+
+
+def _svdq_shard_linear_type(precision: str) -> type[nn.Module]:
+  """Return the legacy DTensor shard class for one SVDQ precision family.
+
+  :param precision: Manifest precision such as `int4`, `w4a8`, `w6a6` or `w2a4`.
+  :returns: The legacy shard class matching the family.
+  """
+
+  from .dtensor import SVDQW4A4ShardLinear
+  from .dtensor import SVDQW4A8ShardLinear
+  from .dtensor import SVDQW6A6ShardLinear
+  from .dtensor import SVDQW8A8ShardLinear
+  from .dtensor import SVDQWNA4ShardLinear
+  from .dtensor import svdq_family_for_precision
+
+  family_types = {
+    "w4a4": SVDQW4A4ShardLinear,
+    "fp8": SVDQW8A8ShardLinear,
+    "w4a8": SVDQW4A8ShardLinear,
+    "w6a6": SVDQW6A6ShardLinear,
+    "wNa4": SVDQWNA4ShardLinear,
+  }
+  return family_types[svdq_family_for_precision(precision)]
+
+
 def _save_quantized_module(
   module: nn.Module,
   *,
@@ -1571,51 +1802,45 @@ def _save_quantized_module(
   _, save_file = _import_safetensors()
   tensors: dict[str, torch.Tensor] = {}
   should_write = True
-  expected_linear_type = SVDQW4A4Linear
-  if precision == "fp8":
-    from .linear import SVDQW8A8Linear
-
-    expected_linear_type = SVDQW8A8Linear
-  elif precision == "w4a8":
-    from .linear import SVDQW4A8Linear
-
-    expected_linear_type = SVDQW4A8Linear
-  elif precision in ("w6a6", "fp6"):
-    from .linear import SVDQW6A6Linear
-
-    expected_linear_type = SVDQW6A6Linear
-  elif precision in ("w1a4", "w2a4", "w3a4"):
-    from .linear import SVDQWNA4Linear
-
-    expected_linear_type = SVDQWNA4Linear
+  expected_linear_type = _svdq_local_linear_type(precision)
   from .dtensor import SVDQW4A4ShardLinear
+  from .dtensor import SVDQW4A8ShardLinear
+  from .dtensor import SVDQW6A6ShardLinear
   from .dtensor import SVDQW8A8ShardLinear
+  from .dtensor import SVDQWNA4ShardLinear
+  from .dtensor import svdq_family_for_precision
+  from .wNa4 import SVDQWNA4Linear
+
+  legacy_shard_types = (SVDQW4A4ShardLinear, SVDQW8A8ShardLinear, SVDQW4A8ShardLinear,
+                        SVDQW6A6ShardLinear, SVDQWNA4ShardLinear)
+  # Every non-packed shard class derives from its own online class, so `isinstance` already
+  # covers it; only the packed W1/W2/W3 family shares the `SVDQWNA4Linear` base across shards.
+  expected_types = ((expected_linear_type,
+                     SVDQWNA4ShardLinear) if issubclass(expected_linear_type, SVDQWNA4Linear) else
+                    (expected_linear_type, ))
 
   detected_tp_size = 1
   for layer_name in quantized_layer_names:
     submodule = _get_named_submodule(module, layer_name)
     serialized_name = _serialize_layer_name(layer_name)
     is_tp = _is_tp_linear(submodule)
-    is_legacy_shard = isinstance(submodule, (SVDQW4A4ShardLinear, SVDQW8A8ShardLinear))
-    if (is_tp or is_legacy_shard) and precision not in ("int4", "nvfp4", "w4a4", "fp8"):
-      raise NotImplementedError(
-        f"SVDQ-{precision.upper()} checkpoint serialization does not support tensor-parallel "
-        "layers.")
+    is_legacy_shard = isinstance(submodule, legacy_shard_types)
     inner = submodule.linear if is_tp else submodule
-    if not isinstance(inner, expected_linear_type):
+    if not isinstance(inner, expected_types):
       raise TypeError(f"Expected {expected_linear_type.__name__} at "
                       f"{layer_name or _ROOT_LAYER_NAME}, got {type(inner)}.")
     if local_shard:
-      if precision != "fp8":
-        raise NotImplementedError("Baked local-shard SVDQ serialization currently supports "
-                                  "SVDQ-FP8 only.")
+      if is_tp and len(submodule.shard_spec.packed_blocks) > 1:
+        raise NotImplementedError(
+          "SVDQ local-shard TP checkpoints do not support packed_blocks "
+          f"{submodule.shard_spec.packed_blocks!r}; un-fuse the projection before saving.")
       layer_state_dict = {
         key: tensor.detach().cpu().contiguous()
         for key, tensor in inner.state_dict().items()
       }
       if is_tp and _is_tp_linear(submodule, "RowParallelLinear") and getattr(
           submodule, "bias", None) is not None:
-        padded = torch.zeros(inner.quantized_out_features, dtype=torch.bfloat16)
+        padded = torch.zeros(_svdq_padded_out_features(inner), dtype=torch.bfloat16)
         padded[:inner.out_features].copy_(submodule.bias.detach().cpu().bfloat16())
         layer_state_dict["bias"] = padded
       layer_should_write = True
@@ -1628,9 +1853,13 @@ def _save_quantized_module(
     elif is_legacy_shard:
       layer_state_dict, layer_should_write = submodule.gather_for_save()
       tp_spec = getattr(submodule, "_tp_spec", None)
+      if tp_spec is None:
+        tp_spec = getattr(submodule, "_cache_dit_tp_spec", None)
       detected_tp_size = max(detected_tp_size, int(getattr(tp_spec, "tp_size", 1) or 1))
     elif is_tp:
-      layer_state_dict, layer_should_write = gather_tp_svdq_w4a4_state_dict(submodule)
+      family = svdq_family_for_precision(precision)
+      layer_state_dict, layer_should_write = gather_tp_svdq_w4a4_state_dict(submodule,
+                                                                            family=family)
       detected_tp_size = max(detected_tp_size, int(submodule.runtime.tp_size))
     else:
       layer_state_dict = {
@@ -1799,7 +2028,8 @@ def _validate_serialized_payload(path: str, payload: dict[str, Any]) -> dict[str
     raise ValueError(f"SVDQ PTQ checkpoint at {path} is missing a valid precision.")
   precision = precision.lower()
   expected_precision = _get_svdq_precision(quant_type)
-  if precision != expected_precision:
+  if canonical_svdq_manifest_precision(precision) != canonical_svdq_manifest_precision(
+      expected_precision):
     raise ValueError(
       f"SVDQ PTQ checkpoint at {path} has precision {precision!r}, expected {expected_precision!r} "
       f"for quant_type {quant_type!r}.")
@@ -1809,9 +2039,6 @@ def _validate_serialized_payload(path: str, payload: dict[str, Any]) -> dict[str
   if not isinstance(rank, int):
     raise ValueError(f"SVDQ PTQ checkpoint at {path} is missing a valid integer rank.")
   _validate_svdq_manifest_rank(precision, rank, path)
-  if precision in ("fp8", "w4a8", "w6a6", "fp6") and rank not in (0, 32, 64, 128):
-    raise ValueError(f"SVDQ-{precision.upper()} checkpoint at {path} has invalid rank {rank}; "
-                     "expected 0, 32, 64 or 128.")
 
   quantized_layer_names = payload.get("quantized_layer_names")
   if not isinstance(quantized_layer_names, list) or not quantized_layer_names:
@@ -1912,7 +2139,10 @@ def _resolve_few_shot_smooth_scales(
     colwise_tp_group = (target_module.runtime.tp_group
                         if _is_tp_linear(target_module, "ColumnParallelLinear")
                         and target_module.runtime.tp_size > 1 else None)
-    weight_span = _compute_weight_span(weight, math_dtype, colwise_tp_group)
+    weight_span = _compute_weight_span(weight,
+                                       math_dtype,
+                                       colwise_tp_group,
+                                       precision=context.precision)
     smooth_scale, smooth_scale_orig = _apply_few_shot_relaxation(
       activation_span,
       weight_span,
@@ -1958,11 +2188,6 @@ def _quantize_context_layers(
       raise TypeError(f"Expected nn.Linear at {layer_name or _ROOT_LAYER_NAME}.")
     float_module_device = float_module.weight.device
     quantized_torch_dtype = _normalize_dtype(None, quantize_device)
-
-    if is_tp and context.precision in ("w1a4", "w2a4", "w3a4"):
-      # TODO(tp-sp): support TP-sharded quantization for packed W1/W2/W3A4 SVDQ formats.
-      raise NotImplementedError(
-        f"SVDQ-{context.precision.upper()} quantization does not support tensor-parallel layers.")
 
     if smooth_scales is not None and context.precision in ("w1a4", "w2a4", "w3a4"):
       smooth_scale, _ = smooth_scales
@@ -2101,7 +2326,8 @@ def load_svdq(
   svdq_kwargs = dict(payload.get("svdq_kwargs", {}))
   quant_config_snapshot = resolved_load_source.quant_config_snapshot
 
-  if quant_config_snapshot is not None and quant_config_snapshot["quant_type"] != quant_type:
+  if (quant_config_snapshot is not None and canonical_svdq_quant_type(
+      quant_config_snapshot["quant_type"]) != canonical_svdq_quant_type(quant_type)):
     raise ValueError("The SVDQ checkpoint quant_type does not match quant_config.json: "
                      f"{quant_type} vs {quant_config_snapshot['quant_type']}.")
   if quant_config_snapshot is not None and quant_config_snapshot["rank"] != rank:
@@ -2112,7 +2338,8 @@ def load_svdq(
     if not quantize_config_or_path.is_svdq():
       raise ValueError(
         "load_svdq only supports QuantizeConfig entries whose quant_type starts with 'svdq'.")
-    if quantize_config_or_path.quant_type != quant_type:
+    if canonical_svdq_quant_type(
+        quantize_config_or_path.quant_type) != canonical_svdq_quant_type(quant_type):
       raise ValueError("The SVDQ checkpoint quant_type does not match QuantizeConfig: "
                        f"{quant_type} vs {quantize_config_or_path.quant_type}.")
     # `runtime_kernel` and `lora_layout` are pure runtime dispatch choices that do not change the
@@ -2173,11 +2400,9 @@ def load_svdq(
     if local_shard:
       if is_tp_layer:
         raise ValueError(
-          "Local-shard SVDQ-FP8 checkpoints load into a float shell before apply_tp_plan; "
+          "Local-shard SVDQ checkpoints load into a float shell before apply_tp_plan; "
           f"got a tensor-parallel wrapper at {layer_name!r}. Load into the compact shell and "
           "let apply_tp_plan wrap the local shards.")
-      if precision != "fp8":
-        raise NotImplementedError("Baked local-shard SVDQ loading supports SVDQ-FP8 only.")
       if not assign_local or tp_plan is None:
         raise ValueError("Local-shard SVDQ checkpoint requires assign_local=True and its tp_plan.")
       spec = (tp_plan.get("layers") or {}).get(layer_name)
@@ -2186,8 +2411,12 @@ def load_svdq(
                      if fused.get("target_path") == layer_name), None)
       if spec is None:
         raise ValueError(f"Local-shard SVDQ checkpoint has no tp_plan entry for {layer_name!r}.")
+      if len(spec.get("packed_blocks") or (1, )) > 1:
+        raise NotImplementedError(
+          "SVDQ local-shard TP checkpoints do not support packed_blocks "
+          f"{spec.get('packed_blocks')!r} at {layer_name!r}; un-fuse the projection and write "
+          "the checkpoint again.")
       from ...distributed.tensor_parallel.layers import local_chunk_bounds
-      from .linear import SVDQW8A8Linear
 
       tp_size = max(int(tp_plan.get("tp_size", 1) or 1), 1)
       full_in = int(spec.get("full_in_features") or float_module.in_features)
@@ -2201,23 +2430,22 @@ def load_svdq(
         local_in, local_out = full_in, full_out
       else:
         raise ValueError(f"Unsupported local-shard TP mode {mode!r} for {layer_name!r}.")
-      quantized_module = SVDQW8A8Linear(
+      if torch_dtype != torch.bfloat16:
+        raise ValueError(f"SVDQ-{precision.upper()} checkpoints require BF16 LoRA/smooth tensors, "
+                         f"got {torch_dtype}.")
+      quantized_module = _build_local_svdq_module(
+        linear_type=_svdq_local_linear_type(precision),
+        precision=precision,
         in_features=local_in,
         out_features=local_out,
         rank=rank,
         bias="bias" in layer_state_dict,
         torch_dtype=torch_dtype,
         device=load_device,
+        svdq_kwargs=svdq_kwargs,
       )
       quantized_module.load_state_dict(layer_state_dict, strict=True)
-      identity = svdq_kwargs.get("smooth_strategy") == "identity"
-      if identity:
-        smooth = quantized_module.smooth_factor[:quantized_module.in_features]
-        if not torch.equal(smooth, torch.ones_like(smooth)):
-          logger.warning("SVDQ-FP8 checkpoint metadata claims identity smoothing, but a loaded "
-                         "layer has non-unit smooth factors; disabling the identity fast path.")
-          identity = False
-      quantized_module._identity_smooth = identity
+      _apply_identity_smooth_flag(quantized_module, svdq_kwargs, precision)
       if layer_name == "":
         HookRegistry.transfer_hooks(target_module, quantized_module)
         module = quantized_module
@@ -2233,10 +2461,21 @@ def load_svdq(
       from .dtensor import SVDQW4A4ShardLinear
 
       legacy_weight, legacy_tp_spec = SVDQW4A4ShardLinear.resolve_local(float_module.weight)
-    if precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
-      if precision != "fp8" and (is_tp_layer or legacy_tp_spec is not None):
-        raise NotImplementedError(
-          f"SVDQ-{precision.upper()} checkpoint loading does not support DTensor/TP layers.")
+    if is_tp_layer:
+      target_tp_size = int(target_module.runtime.tp_size)
+    elif legacy_tp_spec is not None:
+      target_tp_size = int(legacy_tp_spec.tp_size)
+    else:
+      target_tp_size = 1
+    # A gathered TP checkpoint stores per-rank padded shards concatenated/stacked for one fixed
+    # TP degree, so its per-layer geometry only matches a target sharded with the same degree.
+    if tp_size_stored > 1 and target_tp_size != tp_size_stored:
+      raise ValueError(
+        f"SVDQ checkpoint was saved from a tp_size={tp_size_stored} sharded module but the target "
+        f"layer {layer_name or _ROOT_LAYER_NAME!r} has tp_size={target_tp_size}; load it into a "
+        f"target sharded with the same degree (for example --parallel-config tp={tp_size_stored}), "
+        "or write per-rank baked checkpoints and load them with "
+        "load_svdq(..., assign_local=True, tp_plan=..., tp_rank=rank).")
     outer_bias = None
     if precision == "fp8" and is_tp_layer:
       if torch_dtype != torch.bfloat16:
@@ -2291,10 +2530,53 @@ def load_svdq(
         device=load_device,
       )
       quantized_module._init_tp_shard(shard_spec)
+    elif precision in ("w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4") and is_tp_layer:
+      if torch_dtype != torch.bfloat16:
+        raise ValueError(f"SVDQ-{precision.upper()} checkpoints require BF16 LoRA/smooth tensors, "
+                         f"got {torch_dtype}.")
+      from .dtensor import svdq_family_for_precision
+
+      family = svdq_family_for_precision(precision)
+      shard_result = shard_tp_svdq_w4a4_state_dict(layer_state_dict, target_module, family=family)
+      local_layer_state_dict, outer_bias = shard_result
+      quantized_module = _build_local_svdq_module(
+        linear_type=_svdq_local_linear_type(precision),
+        precision=precision,
+        in_features=float_module.in_features,
+        out_features=float_module.out_features,
+        rank=rank,
+        bias="bias" in local_layer_state_dict,
+        torch_dtype=torch_dtype,
+        device=load_device,
+        svdq_kwargs=svdq_kwargs,
+      )
+    elif precision in ("w4a8", "w6a6", "fp6", "w1a4", "w2a4",
+                       "w3a4") and legacy_tp_spec is not None:
+      if torch_dtype != torch.bfloat16:
+        raise ValueError(f"SVDQ-{precision.upper()} checkpoints require BF16 LoRA/smooth tensors, "
+                         f"got {torch_dtype}.")
+      from ..shard import localize_linear
+
+      shard_linear_type = _svdq_shard_linear_type(precision)
+      local_linear, shard_spec = localize_linear(float_module,
+                                                 getattr(module, "_tp_layer_style_flags", {}) or {},
+                                                 layer_name)
+      if shard_spec is None:
+        raise ValueError(f"SVDQ-{precision.upper()} legacy TP load requires a shard spec.")
+      local_layer_state_dict = shard_linear_type.shard_for_load(layer_state_dict, shard_spec)
+      quantized_module = _build_local_svdq_module(
+        linear_type=shard_linear_type,
+        precision=precision,
+        in_features=int(local_linear.in_features),
+        out_features=int(local_linear.out_features),
+        rank=rank,
+        bias="bias" in local_layer_state_dict,
+        torch_dtype=torch_dtype,
+        device=load_device,
+        svdq_kwargs=svdq_kwargs,
+      )
+      quantized_module._init_tp_shard(shard_spec)
     elif precision in ("fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"):
-      if precision == "fp8" and tp_size_stored > 1:
-        raise ValueError("TP-sharded SVDQ-FP8 checkpoint requires loading into a tensor-parallel "
-                         "target module.")
       if precision == "fp8":
         from .linear import SVDQW8A8Linear
 
@@ -2377,18 +2659,9 @@ def load_svdq(
         torch_dtype=torch_dtype,
         device=load_device,
       )
-    if precision == "fp8":
-      quantized_module.load_state_dict(local_layer_state_dict, strict=True)
-      identity = svdq_kwargs.get("smooth_strategy") == "identity"
-      if identity:
-        smooth = quantized_module.smooth_factor[:quantized_module.in_features]
-        if not torch.equal(smooth, torch.ones_like(smooth)):
-          logger.warning("SVDQ-FP8 checkpoint metadata claims identity smoothing, but a loaded "
-                         "layer has non-unit smooth factors; disabling the identity fast path.")
-          identity = False
-      quantized_module._identity_smooth = identity
-    else:
-      quantized_module.load_state_dict(local_layer_state_dict, strict=True)
+    quantized_module.load_state_dict(local_layer_state_dict, strict=True)
+    if precision in ("fp8", "w8a8"):
+      _apply_identity_smooth_flag(quantized_module, svdq_kwargs, precision)
     if outer_bias is not None:
       target_module.bias = nn.Parameter(outer_bias.to(device=load_device, dtype=torch_dtype),
                                         requires_grad=False)

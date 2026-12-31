@@ -749,7 +749,10 @@ def _check_sp_collectives_gloo(rank: int, _device: torch.device) -> None:
     _check(torch.equal(sp_full, ar_out), f"2D SP diverged at S={test_s}", group)
 
   full_w = torch.arange(1, world_size * 16 + 1, dtype=torch.float32).reshape(world_size * 2, 8)
-  synced = _compute_weight_span(full_w.chunk(world_size, dim=0)[rank], torch.float32, group)
+  synced = _compute_weight_span(full_w.chunk(world_size, dim=0)[rank],
+                                torch.float32,
+                                group,
+                                precision="int4")
   _check(torch.equal(synced, full_w.abs().amax(dim=0)), "SVDQ weight_span MAX mismatch", group)
 
   if world_size == 2:

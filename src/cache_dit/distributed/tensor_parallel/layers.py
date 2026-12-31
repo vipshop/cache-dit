@@ -67,6 +67,31 @@ def local_chunk_bounds(size: int, tp_size: int, tp_rank: int) -> tuple[int, int]
   return start, min(chunk, size - start)
 
 
+def require_non_empty_local_chunk(size: int, tp_size: int, tp_rank: int) -> tuple[int, int]:
+  """Return ``(start, end)`` for one rank and reject an empty local shard.
+
+  Unlike ``local_chunk_bounds``, which returns ``(start, length)`` so callers can hand the
+  length straight to a reshape or padding helper, this returns half-open bounds matching
+  ``tensor[start:end]`` slicing and fails closed when the rank owns zero elements.
+
+  :param size: Full logical extent of the dimension being sharded.
+  :param tp_size: TP group size.
+  :param tp_rank: Rank inside the TP group.
+  :returns: ``(start, end)`` with ``end == start + length`` from `local_chunk_bounds`.
+  :raises ValueError: If this rank's local shard is empty, which cannot be quantized or
+    sliced safely.
+  """
+
+  if tp_size <= 0:
+    raise ValueError(f"tp_size must be positive, got {tp_size}.")
+  start, length = local_chunk_bounds(size, tp_size, tp_rank)
+  if length == 0:
+    raise ValueError(
+      f"Rank {tp_rank} of a tp_size={tp_size} group owns an empty local shard of a "
+      f"{size}-element dimension; reduce the TP degree or let the dimension divide evenly.")
+  return start, start + length
+
+
 def _has_lora_adapters(linear: nn.Module) -> bool:
   return bool(
     getattr(linear, "active_adapters", None) or getattr(linear, "lora_A", None) is not None)

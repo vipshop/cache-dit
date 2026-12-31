@@ -162,7 +162,7 @@ def test_fp8_converter_rejects_non_bf16_before_loading(tmp_path: Path) -> None:
     ])
 
 
-def test_svdq_fp8_tp_layer_quantize_and_serialize_rejection(tmp_path: Path, monkeypatch) -> None:
+def test_svdq_fp8_tp_layer_quantize_and_serialize_all_families(tmp_path: Path, monkeypatch) -> None:
   import torch.distributed as dist
 
   from cache_dit.distributed.tensor_parallel import (
@@ -183,21 +183,29 @@ def test_svdq_fp8_tp_layer_quantize_and_serialize_rejection(tmp_path: Path, monk
     RowParallelLinear(orig_inner, rt, LinearShardSpec(mode="rowwise"),
                       ActivationLayout("shard_last", "replicate")))
 
-  # SVDQ-W4A8 still rejects TP layers before mutating the model.
+  # Non-FP8 A8 families now quantize native TP layers in place as well.
   from unittest.mock import patch
 
   from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
   from cache_dit.quantization.backend import QuantizeBackend
-  from cache_dit.quantization.svdquant.wNaN import _quantize_svdq_wNaN, quantize_svdq_wNaN
+  from cache_dit.quantization.svdquant.wNaN import _quantize_svdq_wNaN
+  from cache_dit.quantization.svdquant.wNa8 import SVDQW4A8Linear
 
   with patch.object(QuantizeBackend, "is_supported", return_value=True):
-    with pytest.raises(NotImplementedError, match="SVDQ-W4A8"):
-      quantize_svdq_wNaN(
-        model,
-        QuantizeConfig(quant_type="svdq_w4a8_r32_dq", backend="cache_dit", regional_quantize=False),
-      )
+    w4a8_model = cache_dit.quantize(
+      copy.deepcopy(model),
+      QuantizeConfig(quant_type="svdq_w4a8_r32_dq",
+                     backend="cache_dit",
+                     serialize_to=str(tmp_path / "tp_w4a8"),
+                     svdq_kwargs={"quantize_device": "cpu"}),
+    )
+  assert (tmp_path / "tp_w4a8" / "svdq_w4a8_r32_dq.safetensors").is_file()
+  w4a8_layer = w4a8_model[0]
+  assert isinstance(w4a8_layer, RowParallelLinear)
+  assert isinstance(w4a8_layer.linear, SVDQW4A8Linear)
+  assert w4a8_layer.linear.in_features == 64 and w4a8_layer.linear.out_features == 64
 
-  # SVDQ-FP8 now accepts TP layers and serializes a TP checkpoint.
+  # SVDQ-FP8 accepts TP layers and serializes a TP checkpoint.
   quantized = cache_dit.quantize(
     model,
     QuantizeConfig(
@@ -282,7 +290,9 @@ def test_svdq_fp8_dtensor_tp_shard_and_serialize_rejection(tmp_path: Path, monke
   assert isinstance(layer, SVDQW8A8ShardLinear) and isinstance(layer, TpShardLinearMixin)
   assert layer.in_features == 64 and layer.out_features == 64
   assert layer._cache_dit_tp_spec.is_rowwise and not layer.is_tp_overlap_active()
-  assert layer.tp_overlap_spec() == (128, 128, "svdq_w8a8")
+  overlap_spec = layer.tp_overlap_spec("all_reduce")
+  assert (overlap_spec.n_pad, overlap_spec.k_pad, overlap_spec.mode,
+          overlap_spec.collective) == (128, 128, "svdq_w8a8", "all_reduce")
 
 
 @requires_fp8_cuda

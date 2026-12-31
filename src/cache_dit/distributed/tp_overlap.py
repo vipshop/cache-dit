@@ -86,6 +86,28 @@ def _bf16_col_n_aligned(layer: TensorParallelLinear) -> bool:
     for rank in range(tp_size))
 
 
+def _svdq_overlap_unsupported(inner: torch.nn.Module, name: str) -> str | None:
+  """Return the fail-closed message for an SVDQ layer without an overlap spec.
+
+  :param inner: Local module inside a ``TensorParallelLinear`` wrapper.
+  :param name: Qualified layer name used in the error message.
+  :returns: The error message for a packed or otherwise unsupported SVDQ layer, else ``None``.
+  """
+
+  from ..quantization.svdquant.linear import SVDQW4A4Linear
+  from ..quantization.svdquant.linear import SVDQW4A8Linear
+  from ..quantization.svdquant.linear import SVDQW6A6Linear
+  from ..quantization.svdquant.linear import SVDQW8A8Linear
+  from ..quantization.svdquant.linear import SVDQWNA4Linear
+
+  if isinstance(inner,
+                (SVDQW4A4Linear, SVDQW4A8Linear, SVDQW6A6Linear, SVDQWNA4Linear, SVDQW8A8Linear)):
+    return (f"tp_overlap does not support SVDQ layer {name or '<root>'!r} "
+            f"({type(inner).__name__}); SVDQ W4A4/W4A8/W6A6/W1-W3 and unsupported W8A8 "
+            "geometries have no overlap spec. Run the model with tp_overlap=False.")
+  return None
+
+
 def _entry_for_layer(
   layer: torch.nn.Module,
   name: str = "",
@@ -94,12 +116,18 @@ def _entry_for_layer(
     return None
   collective = _layer_collective(layer)
   if collective is None:
+    # A colwise layer whose input is not sequence-sharded issues no collective at all, so there
+    # is nothing to overlap and skipping it leaves the numerics unchanged. Layers that do have a
+    # collective and no overlap spec still fail closed through `_svdq_overlap_unsupported` below.
     return None
   inner = layer.linear
   spec_fn = getattr(inner, "tp_overlap_spec", None)
   if callable(spec_fn):
     ov_spec = spec_fn(collective)
     if ov_spec is None:
+      svdq_message = _svdq_overlap_unsupported(inner, name)
+      if svdq_message is not None:
+        raise ValueError(svdq_message)
       return None
     if layer.runtime.tp_size == 8 and ov_spec.mode not in _TP8_CE_MODES:
       return None
@@ -112,6 +140,9 @@ def _entry_for_layer(
         name=name,
       ),
     )
+  svdq_message = _svdq_overlap_unsupported(inner, name)
+  if svdq_message is not None:
+    raise ValueError(svdq_message)
   # TODO(tp-sp): add tp_overlap_spec support for TorchAO and MXFP4 TP layers.
   if (isinstance(inner, torch.nn.Linear) and inner.weight.dtype == torch.bfloat16
       and type(inner.weight.data) is torch.Tensor):
@@ -185,7 +216,8 @@ def _collect_entries(
       if id(layer) in seen:
         continue
       seen.add(id(layer))
-      matched = _entry_for_layer(layer)
+      layer_name = module_name if root_index == 0 else f"{root_index}:{module_name}"
+      matched = _entry_for_layer(layer, layer_name)
       if matched is not None:
         groups.setdefault(matched[0],
                           []).append(replace(matched[1], name=f"{root_index}:{module_name}"))

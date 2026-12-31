@@ -170,6 +170,22 @@ def test_convert_args_reject_few_shot_svdq() -> None:
     ])
 
 
+@pytest.mark.parametrize("quant_type", [
+  "svdq_fp8_r32_dq", "svdq_w8a8_r32_dq", "svdq_fp6_r32_dq", "svdq_w6a6_r32_dq", "svdq_w4a8_r32_dq",
+  "svdq_w1a4_r32_dq", "svdq_w2a4_r32_dq", "svdq_w3a4_r32_dq"
+])
+def test_convert_args_require_bf16_for_svdq_bf16_only_families(
+    quant_type: str, capsys: pytest.CaptureFixture) -> None:
+  """Families with BF16 low-rank and smooth tensors reject a non-bf16 pipeline dtype."""
+
+  with pytest.raises(SystemExit):
+    converter._get_args([
+      "/models/src", "--save-dir", "/models/out", "--quantize-config", quant_type, "--torch-dtype",
+      "float16"
+    ])
+  assert "requires --torch-dtype bfloat16" in capsys.readouterr().err
+
+
 def test_convert_args_warn_for_deprecated_aliases(recwarn) -> None:
   """--model-path and --quant-type keep working but emit a deprecation warning."""
 

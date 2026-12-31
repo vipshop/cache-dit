@@ -199,26 +199,25 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.error("MindIE-SD W8A8 is online-only. Use --quantize-config w8a8_npu at inference time.")
   _resolve_convert_parallelism(args, parser)
   if args.tp_size > 1:
+    from .config import is_offline_svdq_dq_tp_supported
     from .serialization import _serialization_kind
 
     config = build_quantize_config(args)
     kind = _serialization_kind(config)
     allowed = kind in ("native_fp8", "native_fp4") or (
-      kind == "torchao"
-      and config.quant_type.startswith("nvfp4")) or (kind == "svdq"
-                                                     and config.quant_type.startswith("svdq_fp8_")
-                                                     and config.quant_type.endswith("_dq"))
+      kind == "torchao" and config.quant_type.startswith("nvfp4")) or (
+        kind == "svdq" and is_offline_svdq_dq_tp_supported(config.quant_type))
     if not allowed:
       parser.error("--parallel-config currently supports TorchAO NVFP4, native FP8/NVFP4, and "
-                   "SVDQ-FP8 DQ checkpoints; convert without it and use TP at serve time for "
-                   "other quantization types.")
+                   "SVDQ DQ checkpoints whose family has a verified baked TP conversion; convert "
+                   "without it and use TP at serve time for other quantization types.")
   _resolve_streaming_args(args, parser)
   if args.quantize_type is not None and args.quantize_type.startswith("svdq"):
     if not args.quantize_type.endswith("_dq"):
       parser.error("Offline conversion supports SVDQ dynamic quantization (_dq) only; "
                    "PTQ requires a calibration callback.")
-    bf16_only = ("svdq_fp8", "svdq_fp6", "svdq_w4a8", "svdq_w6a6", "svdq_w1a4", "svdq_w2a4",
-                 "svdq_w3a4")
+    bf16_only = ("svdq_fp8", "svdq_w8a8", "svdq_fp6", "svdq_w4a8", "svdq_w6a6", "svdq_w1a4",
+                 "svdq_w2a4", "svdq_w3a4")
     if args.torch_dtype != "bfloat16" and args.quantize_type.startswith(bf16_only):
       parser.error(f"{args.quantize_type} requires --torch-dtype bfloat16.")
     if args.svdq_kwargs.get("smooth_strategy") == "few_shot":

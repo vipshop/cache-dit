@@ -153,7 +153,12 @@ def test_svdq_tp_state_dict_rules_cover_lowrank_and_nvfp4_cases() -> None:
   assert _svdq_rule_for_mode("rowwise", "wscales") == ("cat", 0)
   assert _svdq_rule_for_mode("rowwise", "proj_down") == ("cat", 0)
   assert _svdq_rule_for_mode("rowwise", "proj_up") == ("stack", 0)
-  assert _svdq_rule_for_mode("rowwise", "wcscales") == ("replicate", None)
+  # nvfp4 per-output-channel coarse scales depend on the rank-local K slab, so a rowwise gather
+  # keeps one copy per rank; colwise shards share one MAX-reduced weight span, which makes the
+  # smooth factors true replicates.
+  assert _svdq_rule_for_mode("rowwise", "wcscales") == ("stack", 0)
+  assert _svdq_rule_for_mode("colwise", "smooth_factor") == ("replicate", None)
+  assert _svdq_rule_for_mode("colwise", "smooth_factor_orig") == ("replicate", None)
   assert _svdq_rule_for_mode("rowwise", "wtscale") == ("replicate", None)
 
   # RowParallelLinear pads unaligned outer bias on gather and slices back to out_features on load.
@@ -171,3 +176,17 @@ def test_svdq_tp_state_dict_rules_cover_lowrank_and_nvfp4_cases() -> None:
   assert torch.equal(gathered["bias"][:192], bias) and torch.all(gathered["bias"][192:] == 0)
   local_sd, outer_bias = shard_tp_svdq_w4a4_state_dict(gathered, tp_row)
   assert "bias" not in local_sd and outer_bias is not None and torch.equal(outer_bias, bias)
+
+
+def test_svdquant_package_exports_every_shard_class() -> None:
+  """Every legacy DTensor shard class is importable from the package root and listed in
+  `__all__`."""
+
+  import cache_dit.quantization.svdquant as svdq_package
+
+  from cache_dit.quantization.svdquant import dtensor as dtensor_mod
+
+  for name in ("SVDQW4A4ShardLinear", "SVDQW4A8ShardLinear", "SVDQW6A6ShardLinear",
+               "SVDQW8A8ShardLinear", "SVDQWNA4ShardLinear"):
+    assert getattr(svdq_package, name) is getattr(dtensor_mod, name), name
+    assert name in svdq_package.__all__, name

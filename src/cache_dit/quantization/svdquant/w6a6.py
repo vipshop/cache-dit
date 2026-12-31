@@ -24,6 +24,7 @@ from ...kernels import svdq_quantize_w6a6
 from .lowrank import decompose_lowrank_residual
 from .quantizer import _compute_weight_only_smooth_scale
 from .quantizer import _normalize_dtype
+from .quantizer import compute_local_weight_span
 from .quantizer import compute_smooth_scale
 
 FP6_EPS = 1e-12
@@ -319,10 +320,12 @@ class SVDQW6A6Linear(nn.Module):
       weight = weight + self.proj_up[:n].float() @ self.proj_down[:, :k].float()
     return weight
 
-  def forward(self, x: torch.Tensor) -> torch.Tensor:
+  def forward(self, x: torch.Tensor, *, include_bias: bool = True) -> torch.Tensor:
     """Run the fused producer + block-scaled GEMM chain.
 
     :param x: Activation whose last dimension equals `in_features`.
+    :param include_bias: Whether to fold `self.bias` into the GEMM epilogue; tensor-parallel
+      rowwise shards disable it and add the replicated bias once after reduction.
     :returns: BF16 output with `out_features` channels and the same leading dimensions as `x`.
     """
     shape = x.shape
@@ -343,7 +346,7 @@ class SVDQW6A6Linear(nn.Module):
                          self.wsf,
                          lora_act_in=lora_act if self.rank else None,
                          lora_up=self.proj_up if self.rank else None,
-                         bias=self.bias)
+                         bias=self.bias if include_bias else None)
     out = out[:rows, :self.out_features]
     return out.reshape(*shape[:-1], self.out_features)
 
@@ -358,6 +361,9 @@ def _quantize_svdq_w6a6(
   torch_dtype: torch.dtype | None = None,
   device: str | torch.device | None = None,
   calibrate_precision: str = "low",
+  linear_cls: type[SVDQW6A6Linear] | None = None,
+  colwise_tp_group=None,
+  precomputed_weight_span: torch.Tensor | None = None,
 ) -> SVDQW6A6Linear:
   """Quantize a linear layer into SVDQ-W6A6, with or without calibration data.
 
@@ -371,6 +377,11 @@ def _quantize_svdq_w6a6(
   :param torch_dtype: Dtype for the packed module's floating-point tensors.
   :param device: Target device for the packed module.
   :param calibrate_precision: Precision policy for the low-rank SVD.
+  :param linear_cls: Target runtime module class; defaults to ``SVDQW6A6Linear``.
+  :param colwise_tp_group: Optional colwise TP process group used to MAX-reduce the weight span
+    so every rank derives the same smooth factor.
+  :param precomputed_weight_span: Optional already-reduced weight span that replaces the local
+    span computation and its collective.
   :returns: The packed `SVDQW6A6Linear`.
   """
   if not isinstance(linear, nn.Linear):
@@ -381,7 +392,18 @@ def _quantize_svdq_w6a6(
     raise ValueError(f"SVDQ-W6A6 requires BF16 source weights, got {linear.weight.dtype}.")
   device = torch.device(device or linear.weight.device)
   torch_dtype = _normalize_dtype(torch_dtype, device)
+  module_cls = SVDQW6A6Linear if linear_cls is None else linear_cls
   k = linear.in_features
+
+  def resolve_weight_span() -> torch.Tensor:
+    if precomputed_weight_span is not None:
+      return precomputed_weight_span.to(device=device, dtype=torch.float32)
+    return compute_local_weight_span(linear.weight,
+                                     precision="w6a6",
+                                     math_dtype=torch.float32,
+                                     colwise_tp_group=colwise_tp_group,
+                                     device=device)
+
   if smooth_strategy == "activation":
     if representative_activations is None:
       raise ValueError("smooth_strategy='activation' requires representative activations.")
@@ -393,7 +415,7 @@ def _quantize_svdq_w6a6(
       flat = tensor.detach().reshape(-1, tensor.shape[-1]).to(device=device, dtype=torch.float32)
       current = flat.abs().amax(dim=0)
       span = current if span is None else torch.maximum(span, current)
-    weight_span = linear.weight.detach().to(device=device, dtype=torch.float32).abs().amax(dim=0)
+    weight_span = resolve_weight_span()
     smooth = compute_smooth_scale(span,
                                   weight_span,
                                   alpha=alpha,
@@ -402,7 +424,7 @@ def _quantize_svdq_w6a6(
   elif smooth_strategy == "identity":
     smooth = torch.ones(k, dtype=torch.float32, device=device)
   elif smooth_strategy in ("weight", "weight_inv"):
-    weight_span = linear.weight.detach().to(device=device, dtype=torch.float32).abs().amax(dim=0)
+    weight_span = resolve_weight_span()
     smooth = _compute_weight_only_smooth_scale(weight_span,
                                                alpha=alpha,
                                                inverse=smooth_strategy == "weight_inv",
@@ -410,25 +432,23 @@ def _quantize_svdq_w6a6(
                                                output_dtype=torch.float32)
   else:
     raise ValueError(f"Unsupported SVDQ-W6A6 smooth strategy: {smooth_strategy!r}.")
-  return SVDQW6A6Linear.from_linear(linear,
-                                    rank=rank,
-                                    smooth_factor=smooth,
-                                    alpha=alpha,
-                                    torch_dtype=torch_dtype,
-                                    device=device,
-                                    calibrate_precision=calibrate_precision)
+  return module_cls.from_linear(linear,
+                                rank=rank,
+                                smooth_factor=smooth,
+                                alpha=alpha,
+                                torch_dtype=torch_dtype,
+                                device=device,
+                                calibrate_precision=calibrate_precision)
 
 
 def _get_svdq_w6a6_quantizer(precision: str):
   """Return the module-level quantizer for an MXFP6 manifest precision or alias."""
-  from .wNaN import _quantize_svdq_wNaN
+  from .dtensor import quantize_svdq_w6a6_module
 
   quantizers = {
     # FP6 is the encoding alias; W6A6 is the weight/activation semantic name.
-    "fp6":
-    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w6a6, precision="fp6"),
-    "w6a6":
-    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w6a6, precision="w6a6"),
+    "fp6": functools.partial(quantize_svdq_w6a6_module, precision="fp6"),
+    "w6a6": functools.partial(quantize_svdq_w6a6_module, precision="w6a6"),
   }
   try:
     return quantizers[precision]
