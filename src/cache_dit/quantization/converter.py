@@ -222,9 +222,6 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
                      "without it and use TP at serve time for other quantization types.")
   _resolve_streaming_args(args, parser)
   if args.quantize_type is not None and args.quantize_type.startswith("svdq"):
-    if not args.quantize_type.endswith("_dq"):
-      parser.error("Offline conversion supports SVDQ dynamic quantization (_dq) only; "
-                   "PTQ requires a calibration callback.")
     bf16_only = ("svdq_fp8", "svdq_w8a8", "svdq_fp6", "svdq_w4a8", "svdq_w6a6", "svdq_w1a4",
                  "svdq_w2a4", "svdq_w3a4")
     if args.torch_dtype != "bfloat16" and args.quantize_type.startswith(bf16_only):
@@ -241,31 +238,61 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _reject_streaming_svdq_ptq(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-  """Fail closed on streaming SVDQ PTQ before the config constructor runs.
+  """Fail closed on an unsupported streaming SVDQ PTQ request before the config is built.
 
-  Streaming SVDQ conversion is dynamic-quantization only in this release. The check runs before
-  any ``QuantizeConfig`` is built for ``--streaming``, so a PTQ request reports the boundary
-  instead of the missing calibration callback, and non-streaming ordering is untouched.
-
-  Note that the ``--quantize-config`` parameter table lists SVDQ ``_dq`` quant types only, so a
-  PTQ spelling never reaches this gate from the CLI: it is rejected while the parameter table is
-  parsed. The gate still owns the boundary for callers that resolve a quant type some other way,
-  and the streaming support predicate rejects the same configs, so a non-``_dq`` request can never
-  slip through the CLI or the API.
+  Streaming SVDQ conversion is dynamic quantization, or post-training quantization whose activation
+  spans come from a calibration sidecar. The check runs before any ``QuantizeConfig`` is built for
+  ``--streaming``, so a request without a sidecar reports the calibration-span contract instead of
+  the config constructor's missing-calibration error. A non-streaming SVDQ PTQ request has no
+  calibration callback to offer, so it is rejected here as well instead of surfacing a config
+  constructor error from a later gate.
 
   :param args: Parsed conversion arguments with resolved ``quantize_type``.
   :param parser: Converter argument parser used for the user-facing error.
   """
 
   quant_type = args.quantize_type
-  if not args.streaming or quant_type is None or not quant_type.startswith("svdq"):
+  if quant_type is None or not quant_type.startswith("svdq"):
     return
   if quant_type.endswith("_dq"):
     return
-  parser.error("--streaming supports SVDQ dynamic quantization (_dq) only in this release: "
-               "streaming PTQ requires calibration_spans_path support, which arrives in a "
-               "follow-up release. Pass an SVDQ `_dq` config, or quantize PTQ online with "
-               "QuantizeConfig(calibrate_fn=...).")
+  if not args.streaming:
+    parser.error("Offline conversion supports SVDQ dynamic quantization (_dq) only; PTQ requires "
+                 "a calibration callback. Stream PTQ from a calibration-span sidecar with "
+                 "--streaming --svdq-config calibration_spans_path=<sidecar dir>.")
+  if not (getattr(args, "svdq_kwargs", None) or {}).get("calibration_spans_path"):
+    parser.error("--streaming supports SVDQ dynamic quantization (_dq) and post-training "
+                 "quantization from a calibration-span sidecar: pass --svdq-config "
+                 "calibration_spans_path=<sidecar dir> built by build_svdq_calibration_spans, or "
+                 "quantize PTQ online with QuantizeConfig(calibrate_fn=...).")
+  from .streaming.support import svdq_streaming_ptq_supported
+
+  try:
+    config = build_quantize_config(args)
+  except (TypeError, ValueError) as exc:
+    parser.error(f"--streaming SVDQ PTQ configuration is invalid: {exc}")
+  supported, reason = svdq_streaming_ptq_supported(config)
+  if not supported:
+    parser.error(f"--streaming cannot convert {quant_type!r}: {reason}")
+  from .svdquant.calibration_spans import (
+    load_svdq_calibration_spans_manifest,
+    validate_svdq_sidecar_manifest,
+  )
+
+  tp_size = int(getattr(args, "tp_size", 1) or 1)
+  tp_path = ("native"
+             if tp_size > 1 or getattr(args, "parallel_params", None) is not None else "none")
+  try:
+    manifest = load_svdq_calibration_spans_manifest(
+      str(config.get_svdq_kwargs()["calibration_spans_path"]))
+    validate_svdq_sidecar_manifest(manifest,
+                                   config,
+                                   tp_path=tp_path,
+                                   tp_size=tp_size,
+                                   tp_group_ranks=list(range(tp_size)) if tp_size > 1 else [0],
+                                   device=torch.device(str(getattr(args, "device", "cuda"))))
+  except (TypeError, ValueError) as exc:
+    parser.error(f"--streaming SVDQ PTQ sidecar cannot serve this conversion: {exc}")
 
 
 def _resolve_streaming_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:

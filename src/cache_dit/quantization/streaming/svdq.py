@@ -68,8 +68,8 @@ class SvdqJobContext:
   """Streaming-wide SVDQ inputs shared by every job of one conversion.
 
   The context carries the pre-reduced colwise weight spans produced before the conversion phase plus
-  placeholders for the calibration-span provider a later release needs. No member triggers a
-  collective inside the conversion phase.
+  the calibration-span provider a streamed PTQ run reads its activation spans from. Neither member
+  triggers a collective inside the conversion phase.
   """
 
   config: Any
@@ -86,6 +86,82 @@ class SvdqJobContext:
     """
 
     return self.weight_spans.get((self.component, layer))
+
+  def activation_span(self, layer: str) -> torch.Tensor | None:
+    """Return the verified calibration span of one layer of this component.
+
+    :param layer: Full module path of the layer.
+    :returns: The 1-D activation span, or ``None`` for a run that reads no sidecar.
+    :raises ValueError: If the layer has no span in the sidecar.
+    """
+
+    if self.spans is None:
+      return None
+    return self.spans.activation_span(layer)
+
+
+class SidecarSpanProvider:
+  """Verified per-layer activation spans of one calibration-span sidecar.
+
+  The provider serves one conversion rank: it validates the manifest once, then lazily verifies
+  the rank file digest and every stored span digest before handing out any span. Only 1-D span
+  tensors listed in the manifest are ever read, so a sidecar can never make a conversion load
+  weights.
+  """
+
+  def __init__(self, sidecar_dir: str, *, tp_rank: int = 0) -> None:
+    from ..svdquant.calibration_spans import (
+      load_svdq_calibration_spans_manifest,
+      sidecar_manifest_digest,
+    )
+
+    self.sidecar_dir = str(sidecar_dir)
+    self.tp_rank = int(tp_rank)
+    self.manifest = load_svdq_calibration_spans_manifest(sidecar_dir)
+    self.digest = sidecar_manifest_digest(self.manifest)
+    self._spans: dict[str, torch.Tensor] | None = None
+
+  def spans(self) -> dict[str, torch.Tensor]:
+    """Return every verified span of this rank, loading them on first use.
+
+    :returns: ``layer -> verified 1-D CPU span``.
+    :raises ValueError: If the rank file or any span disagrees with the manifest.
+    """
+
+    if self._spans is None:
+      from ..svdquant.calibration_spans import load_svdq_sidecar_spans
+
+      self._spans = load_svdq_sidecar_spans(self.sidecar_dir, tp_rank=self.tp_rank)
+    return self._spans
+
+  def activation_span(self, layer: str) -> torch.Tensor:
+    """Return the verified activation span of one layer.
+
+    :param layer: Full module path of the layer, or ``""`` for the root module.
+    :returns: The 1-D activation span.
+    :raises ValueError: If the layer has no verified span in this sidecar.
+    """
+
+    spans = self.spans()
+    span = spans.get(layer)
+    if span is None:
+      raise ValueError(f"SVDQ calibration sidecar {self.sidecar_dir!r} has no activation span for "
+                       f"layer {layer or '<root>'!r}.")
+    return span
+
+
+def svdq_path_free_kwargs(svdq_kwargs: Mapping[str, Any]) -> dict[str, Any]:
+  """Return the resolved SVDQ kwargs without the machine-local sidecar directory.
+
+  The calibration sidecar directory is provenance that must never reach a manifest, a per-layer
+  record or a digest: a manifest binds the sidecar's content digest instead, so a checkpoint stays
+  loadable wherever it is copied and every digest stays independent of where the sidecar lived.
+
+  :param svdq_kwargs: Resolved SVDQ kwargs of the run.
+  :returns: The kwargs mapping without the calibration sidecar path.
+  """
+
+  return {key: value for key, value in dict(svdq_kwargs).items() if key != "calibration_spans_path"}
 
 
 def svdq_quant_type_details(quant_type: str) -> dict[str, Any]:
@@ -293,7 +369,7 @@ def build_svdq_layer_entry(
     svdq_kwargs=svdq_kwargs,
   )
   padded_in, padded_out = svdq_padded_features(meta)
-  resolved_kwargs = dict(svdq_kwargs)
+  resolved_kwargs = svdq_path_free_kwargs(svdq_kwargs)
   packed_stages, packed_inner_group = svdq_packed_a4_selection(canonical, resolved_kwargs)
   return {
     "quant_type": quant_type,
@@ -519,6 +595,7 @@ def quantize_svdq_local_linear(
   torch_dtype: torch.dtype = torch.bfloat16,
   colwise_tp_group: Any = None,
   precomputed_weight_span: torch.Tensor | None = None,
+  activation_span: torch.Tensor | None = None,
 ) -> nn.Module:
   """Quantize one rank-local ``nn.Linear`` with the same entry online quantization uses.
 
@@ -529,6 +606,9 @@ def quantize_svdq_local_linear(
   :param colwise_tp_group: TP process group for a colwise layer, else ``None``.
   :param precomputed_weight_span: Already MAX-reduced colwise span, or ``None`` to let the family
     quantizer compute a rank-local span (rowwise and replicated layers).
+  :param activation_span: Verified calibration span of a post-training layer, or ``None`` for a
+    data-free dynamic-quantization layer. The span is handed to the family quantizer exactly as an
+    online calibration hook would, so a streamed layer matches its online counterpart bitwise.
   :returns: The packed local SVDQ runtime module.
   :raises ValueError: If the entry names an unsupported SVDQ family.
   """
@@ -545,7 +625,7 @@ def quantize_svdq_local_linear(
 
     return _quantize_from_activation_span(
       linear,
-      None,
+      activation_span,
       quant_type=quant_type,
       rank=rank,
       smooth_strategy=strategy,
@@ -564,7 +644,7 @@ def quantize_svdq_local_linear(
     from ..svdquant.wNa8 import _quantize_svdq_w8a8
 
     return _quantize_svdq_w8a8(linear,
-                               None,
+                               activation_span,
                                rank=rank,
                                smooth_strategy=strategy,
                                torch_dtype=torch_dtype,
@@ -578,7 +658,7 @@ def quantize_svdq_local_linear(
     from ..svdquant.wNa8 import _quantize_svdq_w4a8
 
     return _quantize_svdq_w4a8(linear,
-                               None,
+                               activation_span,
                                rank=rank,
                                smooth_strategy=strategy,
                                torch_dtype=torch_dtype,
@@ -592,7 +672,7 @@ def quantize_svdq_local_linear(
     from ..svdquant.w6a6 import _quantize_svdq_w6a6
 
     return _quantize_svdq_w6a6(linear,
-                               None,
+                               activation_span,
                                rank=rank,
                                smooth_strategy=strategy,
                                torch_dtype=torch_dtype,
@@ -609,7 +689,7 @@ def quantize_svdq_local_linear(
     return _quantize_svdq_wNa4(
       linear,
       _SVDQ_WEIGHT_BITS[canonical],
-      None,
+      activation_span,
       rank=rank,
       smooth_strategy=strategy,
       torch_dtype=torch_dtype,
@@ -626,6 +706,7 @@ def quantize_svdq_local_linear(
 __all__ = [
   "SVDQ_PRECISION_ALIASES",
   "SVDQ_STREAMING_FORMAT_VERSION",
+  "SidecarSpanProvider",
   "SvdqJobContext",
   "build_svdq_layer_entry",
   "build_svdq_meta_module",
@@ -640,6 +721,7 @@ __all__ = [
   "svdq_packed_a4_selection",
   "svdq_packed_layout_id",
   "svdq_padded_features",
+  "svdq_path_free_kwargs",
   "svdq_quant_type_details",
   "svdq_rowwise_bias_record",
   "svdq_serialize_prefix",
