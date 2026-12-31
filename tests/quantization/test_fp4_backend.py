@@ -4171,6 +4171,8 @@ def test_auto_precision_plan_payload_rejects_tampered_report(
           "report policy must be one of")
   _mutate(payload, lambda tp: tp["report"].__setitem__("exclude_layers", "bogus"),
           "exclude_layers must be a list of exclude patterns")
+  _mutate(payload, lambda tp: tp["report"]["groups"][0].__setitem__("selected", "yes"),
+          "selected must be a bool")
   _mutate(payload, lambda tp: tp["report"].__setitem__("exclude_layers", ["blocks.0"]),
           "do not match the exact plan report")
   _mutate(payload, lambda tp: tp["report"].__setitem__("budget_ratio", float("inf")),
@@ -4256,7 +4258,7 @@ def test_auto_precision_cross_thread_calibration_forward_is_rejected(
   installer = captured[0]
   assert isinstance(installer, BlockDispatchInstaller)
   assert observed == ["main", "worker"]
-  assert "installed=True" in str(exc.value)
+  assert "no longer pending" in str(exc.value)
   assert "calling thread" in str(exc.value)
   # The installer is released instead of staying installed over a rolled-back transformer.
   assert installer.installed is False
@@ -4264,6 +4266,10 @@ def test_auto_precision_cross_thread_calibration_forward_is_rejected(
   assert installer.records == []
   assert transformer.__dict__.get("_cache_dit_v2_installer") is None
   assert not hasattr(transformer, "_cache_dit_v2_installed")
+  assert not hasattr(transformer, "_cache_dit_cache_mode")
+  assert not hasattr(transformer, "_is_cached")
+  assert not hasattr(transformer, "_context_manager")
+  assert not hasattr(transformer, "_context_names")
   assert not hasattr(transformer, "_cache_dit_instrumentation")
   assert not hasattr(transformer, "_auto_precision_plan")
   # Every block is back on its stock forward: no dispatcher wrapper, no installer back-reference.
@@ -4280,6 +4286,98 @@ def test_auto_precision_cross_thread_calibration_forward_is_rejected(
   assert isinstance(output, torch.Tensor), (type(raw_output).__name__, type(output).__name__)
   assert torch.isfinite(output).all()
   cache_dit.disable_cache(adapter)
+
+
+def test_auto_precision_cross_thread_calibration_failure_releases_installer(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """An exception after a cross-thread install still releases the installer and its markers."""
+
+  import threading
+
+  import cache_dit
+  from cache_dit.caching.block_adapters import BlockAdapterRegister
+  from cache_dit.caching.v2.installer import BlockDispatchInstaller, verify_dispatch_wrappers
+
+  _ap2_install_cpu_native(monkeypatch)
+  transformer, inputs = _normalized_cache_v2_fixture("dit")
+  adapter = BlockAdapterRegister.get_adapter(transformer)
+  blocks = list(adapter.blocks)
+  captured: list[object] = []
+
+  def _calibrate(module):
+
+    def _worker():
+      with torch.no_grad():
+        module(**inputs)
+
+    thread = threading.Thread(target=_worker)
+    thread.start()
+    thread.join()
+    captured.append(module.__dict__.get("_cache_dit_v2_installer"))
+    raise RuntimeError("calibration boom after cross-thread install")
+
+  with pytest.raises(RuntimeError, match="calibration boom after cross-thread install") as exc:
+    cache_dit.enable_cache(adapter,
+                           cache_config=_cache_v2_config(),
+                           quantize_config=_cache_v2_observer_config(_calibrate))
+  notes = getattr(exc.value, "__notes__", [])
+  assert all("releasing cache v2" not in note for note in notes)
+  assert len(captured) == 1
+  installer = captured[0]
+  assert isinstance(installer, BlockDispatchInstaller)
+  assert installer.installed is False
+  assert installer.released is True
+  assert installer.records == []
+  for key in ("_cache_dit_v2_installer", "_cache_dit_cache_mode", "_is_cached", "_context_manager",
+              "_context_names", "_auto_precision_plan"):
+    assert key not in transformer.__dict__, key
+  for block in blocks:
+    assert block.__dict__.get("forward") is None, type(block).__name__
+    assert "_cache_dit_v2_installer_ref" not in block.__dict__, type(block).__name__
+  verify_dispatch_wrappers(transformer)
+  with torch.no_grad():
+    raw_output = transformer(**inputs)
+  output = _cache_v2_output_tensor(raw_output)
+  assert isinstance(output, torch.Tensor)
+  assert torch.isfinite(output).all()
+  # A fresh enable_cache on the cleaned transformer must not no-op on a stale `_is_cached` flag.
+  cache_dit.enable_cache(adapter, cache_config=_cache_v2_config())
+  fresh = transformer.__dict__.get("_cache_dit_v2_installer")
+  assert fresh is not None and fresh is not installer
+  assert fresh.installed is False and fresh.released is False
+  cache_dit.disable_cache(adapter)
+  assert "_is_cached" not in transformer.__dict__
+
+
+def test_auto_precision_release_markers_preserve_sibling_contexts() -> None:
+  """Cleaning one released transformer leaves sibling contexts and the pipe anchor intact."""
+
+  from types import SimpleNamespace
+
+  from cache_dit.quantization.auto_precision import _clear_released_v2_markers
+
+  shared_cm = SimpleNamespace(_cached_context_manager={"self_a": 1, "self_b": 2, "sibling": 3})
+
+  def remove_context(name):
+    shared_cm._cached_context_manager.pop(name, None)
+
+  shared_cm.remove_context = remove_context
+  self_t = SimpleNamespace(_cache_dit_cache_mode="v2",
+                           _is_cached=True,
+                           _context_manager=shared_cm,
+                           _context_names=["self_a", "self_b"])
+  sibling_t = SimpleNamespace(_cache_dit_cache_mode="v2",
+                              _is_cached=True,
+                              _context_manager=shared_cm)
+  pipe = SimpleNamespace(_cache_dit_cached_transformers=[self_t, sibling_t])
+  installer = SimpleNamespace(transformer=self_t, block_adapter=SimpleNamespace(pipe=pipe))
+
+  _clear_released_v2_markers(installer)
+
+  assert set(shared_cm._cached_context_manager) == {"sibling"}
+  assert "_is_cached" not in self_t.__dict__ and "_context_manager" not in self_t.__dict__
+  assert sibling_t.__dict__["_is_cached"] is True
+  assert pipe._cache_dit_cached_transformers == [sibling_t]
 
 
 def test_auto_precision_replay_rejects_recorded_high_reason_drift(monkeypatch: pytest.MonkeyPatch,
@@ -4416,7 +4514,7 @@ def test_auto_precision_pending_installer_release_failure_keeps_primary_error() 
   assert broken.release_calls == 1 and broken.installed is True
   message = str(exc.value)
   assert "left 3 pending cache v2 installer(s) no longer pending" in message
-  assert "installed=True" in message and "calling thread" in message
+  assert "<installed>" in message and "<broken>" in message and "calling thread" in message
   notes = getattr(exc.value, "__notes__", [])
   assert len(notes) == 1 and "release of broken refused" in notes[0], notes
   assert "<broken>" in notes[0]

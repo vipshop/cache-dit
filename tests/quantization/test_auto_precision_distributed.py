@@ -2382,6 +2382,11 @@ def test_auto_precision_group_partition_problems() -> None:
     },
   ]
   assert _group_partition_problems(spanning, (0, 1)) == []
+  unordered_members = [dict(spanning[0], members=[1, 0]), dict(spanning[1], members=[0, 1])]
+  assert _group_partition_problems(unordered_members, (0, 1)) == []
+  spanning_renamed = [dict(spanning[0]), dict(spanning[1], group_name="2")]
+  problems = _group_partition_problems(spanning_renamed, (0, 1))
+  assert any("report different group names" in problem for problem in problems), problems
   spanning_mixture = [
     spanning[0],
     {

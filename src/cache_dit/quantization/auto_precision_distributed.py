@@ -189,7 +189,7 @@ def _group_partition_problems(gathered: list[Any], world_members: tuple[int, ...
   problems: list[str] = []
   groups: dict[tuple[int, ...], list[Any]] = {}
   for entry in native:
-    groups.setdefault(tuple(int(item) for item in entry["members"]), []).append(entry)
+    groups.setdefault(tuple(sorted(int(item) for item in entry["members"])), []).append(entry)
   covered: set[int] = set()
   for members, entries in sorted(groups.items()):
     names = sorted({str(entry["group_name"]) for entry in entries})
