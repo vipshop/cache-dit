@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from .caching.cache_contexts.cache_config import normalize_mask_policy
 from .caching.cache_contexts.calibrators import normalize_calibrator_type
 from .offload import _parse_byte_size_arg
+from .quantization.config import _AUTO_PRECISION_KEYS
 from .quantization.config import TEXT_ENCODER_QUANT_TYPES, TRANSFORMER_QUANT_TYPES
 
 Caster = Callable[[str], Any]
@@ -380,8 +381,7 @@ def _auto_precision(value: Any) -> Dict[str, Any]:
   else:
     raise ValueError(f"expects key=value options separated by '+' or a mapping, got {value!r}.")
 
-  allowed = ("enabled", "high_quant_type", "budget_ratio", "policy", "calibration_fn", "plan_path",
-             "budget_scope")
+  allowed = _AUTO_PRECISION_KEYS
   result: Dict[str, Any] = {}
   for key, raw in pairs:
     k = str(key).strip().lower()
@@ -408,7 +408,8 @@ def _auto_precision(value: Any) -> Dict[str, Any]:
       text = str(raw).strip()
       if not text or (k == "plan_path" and text.lower() in _NULL_WORDS):
         raise ValueError(f"auto_precision {k} must be a non-empty value.")
-      result[k] = text.lower() if k in ("high_quant_type", "policy", "budget_scope") else text
+      result[k] = (text.lower() if k in ("high_quant_type", "policy", "budget_scope",
+                                         "score_aggregation", "allocator") else text)
 
   if result.get("enabled", True):
     policy = result.get("policy")

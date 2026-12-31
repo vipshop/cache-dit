@@ -573,7 +573,7 @@ def test_auto_precision_native_tp_budget_uses_global_weight(monkeypatch) -> None
   assert metas["proj"].weight_shape == (12, 8)
 
   wrapper.shard_spec = LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=0)
-  with pytest.raises(ValueError, match="global parameter budget"):
+  with pytest.raises(ValueError, match="declares full_in_features=8 and full_out_features=0"):
     collect_auto_meta(model, config, "nvfp4", "float8_per_row")
 
 
@@ -1092,3 +1092,143 @@ def test_auto_precision_meta_support_reasons(monkeypatch: pytest.MonkeyPatch) ->
   assert metas["good"].low_reason is None and metas["good"].high_reason is None
   assert metas["bad"].low_reason == "weight dtype float32 != bfloat16"
   assert metas["bad"].high_reason == "weight dtype float32 != bfloat16"
+
+
+def test_auto_precision_score_aggregation_modes_and_missing_steps() -> None:
+  import math
+
+  from cache_dit.quantization.auto_precision import RoleGroup
+  from cache_dit.quantization.auto_precision import aggregate_group_scores
+  from cache_dit.quantization.auto_precision import group_benefits
+
+  groups = [RoleGroup("x", "other", ("x", ), 10), RoleGroup("y", "other", ("y", ), 10)]
+  steps = [
+    {
+      "x": {
+        "sse": 1.0,
+        "sref": 100.0
+      },
+      "y": {
+        "sse": 9.0,
+        "sref": 100.0
+      },
+    },
+    {
+      "x": {
+        "sse": 100.0,
+        "sref": 100.0
+      },
+      "y": {
+        "sse": 0.0,
+        "sref": 100.0
+      },
+    },
+    {
+      "x": {
+        "sse": 25.0,
+        "sref": 100.0
+      },
+    },
+  ]
+  weighted = aggregate_group_scores(groups, steps, "weighted")
+  assert weighted["x"] == pytest.approx(math.sqrt(126.0 / 300.0))
+  assert weighted["y"] == pytest.approx(math.sqrt(9.0 / 200.0))
+  from cache_dit.quantization.auto_precision import group_scores
+  cumulative = {
+    "x": {
+      "sse": 126.0,
+      "sref": 300.0
+    },
+    "y": {
+      "sse": 9.0,
+      "sref": 200.0
+    },
+  }
+  assert aggregate_group_scores(groups, [cumulative],
+                                "weighted") == group_scores(groups, cumulative)
+  mean = aggregate_group_scores(groups, steps, "mean")
+  assert mean["x"] == pytest.approx((0.1 + 1.0 + 0.5) / 3.0)
+  assert mean["y"] == pytest.approx(0.15)
+  median = aggregate_group_scores(groups, steps, "median")
+  assert median["x"] == pytest.approx(0.5)
+  assert median["y"] == pytest.approx(0.15)
+  maximum = aggregate_group_scores(groups, steps, "max")
+  assert maximum == {"x": 1.0, "y": 0.3}
+  assert group_benefits(groups, steps) == pytest.approx(mean)
+  with pytest.raises(ValueError, match="score_aggregation"):
+    aggregate_group_scores(groups, steps, "unknown")
+
+
+def test_auto_precision_density_allocator_compares_best_single_and_ties() -> None:
+  from cache_dit.quantization.auto_precision import RoleGroup
+  from cache_dit.quantization.auto_precision import select_groups
+
+  groups = [
+    RoleGroup("a", "other", ("a", ), 60),
+    RoleGroup("b", "other", ("b", ), 30),
+    RoleGroup("c", "other", ("c", ), 25),
+    RoleGroup("d", "other", ("d", ), 5),
+  ]
+  benefits = {"a": 100.0, "b": 60.0, "c": 20.0, "d": 5.0}
+  selected, budget, used = select_groups(groups,
+                                         0.5,
+                                         allocator="density",
+                                         benefit_by_group=benefits)
+  assert [group.name for group in selected] == ["a"]
+  assert budget == 60 and used == 60
+  tied = [RoleGroup("a", "other", ("a", ), 30), RoleGroup("b", "other", ("b", ), 30)]
+  selected, _, used = select_groups(tied,
+                                    0.5,
+                                    allocator="density",
+                                    benefit_by_group={
+                                      "a": 50.0,
+                                      "b": 50.0
+                                    })
+  assert [group.name for group in selected] == ["a"] and used == 30
+  with pytest.raises(ValueError, match="benefit_by_group"):
+    select_groups(groups, 0.5, allocator="density")
+
+
+def test_auto_precision_aggregation_and_allocator_config_validation() -> None:
+  calibration = lambda module: module()
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          auto_precision={
+                            "calibration_fn": calibration,
+                            "score_aggregation": "mean",
+                            "allocator": "density",
+                          })
+  resolved = config.get_auto_precision()
+  assert resolved["score_aggregation"] == "mean" and resolved["allocator"] == "density"
+  defaults = QuantizeConfig(backend="cache_dit",
+                            quant_type="nvfp4",
+                            auto_precision={
+                              "calibration_fn": calibration
+                            }).get_auto_precision()
+  assert "score_aggregation" not in defaults and "allocator" not in defaults
+  with pytest.raises(ValueError, match="requires policy='observer'"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "policy": "fixed_role",
+                     "allocator": "density",
+                   })
+  with pytest.raises(ValueError, match="score_aggregation"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "calibration_fn": calibration,
+                     "score_aggregation": "unknown",
+                   })
+  with pytest.raises(ValueError, match="plan-generation"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "plan_path": "plan.json",
+                     "allocator": "density",
+                   })
+  from cache_dit.config_specs import _auto_precision
+  parsed = _auto_precision("policy=fixed_role+allocator=density")
+  assert parsed["allocator"] == "density"
+  with pytest.raises(ValueError, match="requires policy='observer'"):
+    QuantizeConfig(backend="cache_dit", quant_type="nvfp4", auto_precision=parsed)
