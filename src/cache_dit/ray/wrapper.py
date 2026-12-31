@@ -130,6 +130,11 @@ def disable_ray_module_parallelism(transformer: torch.nn.Module | ModelMixin) ->
   """
 
   engine = getattr(transformer, "_cache_dit_ray_engine", None)
+  # Restore `.to` before the engine shuts down: `RayParallelEngine.shutdown` restores the
+  # main-process device through this very method, and the proxied stub would swallow the move.
+  if hasattr(transformer, "_cache_dit_ray_original_to"):
+    transformer.to = transformer._cache_dit_ray_original_to
+    del transformer._cache_dit_ray_original_to
   try:
     if engine is not None:
       engine.shutdown()
@@ -138,9 +143,6 @@ def disable_ray_module_parallelism(transformer: torch.nn.Module | ModelMixin) ->
                    f"{transformer.__class__.__name__}; restoring the local transformer state "
                    f"anyway: {e}")
   finally:
-    if hasattr(transformer, "_cache_dit_ray_original_to"):
-      transformer.to = transformer._cache_dit_ray_original_to
-      del transformer._cache_dit_ray_original_to
     if hasattr(transformer, "_cache_dit_ray_engine"):
       del transformer._cache_dit_ray_engine
     if hasattr(transformer, "_cache_dit_ray_original_forward"):

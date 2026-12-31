@@ -560,8 +560,11 @@ class RayParallelEngine:
           self._kill_workers()
     finally:
       if self._ray_initialized_by_engine and self.parallelism_config.ray_auto_shutdown:
-        ray.shutdown()
-        self._ray_initialized_by_engine = False
+        try:
+          ray.shutdown()
+          self._ray_initialized_by_engine = False
+        except Exception:
+          logger.exception("Failed to shutdown the Ray runtime.")
       if self._source_device is not None and self._source_device.type != "cpu":
         restore_start = time.perf_counter()
         self._source_transformer.to(self._source_device)

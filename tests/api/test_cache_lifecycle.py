@@ -3857,9 +3857,20 @@ def _ray_parallel_config():
 
 @pytest.fixture
 def ray_engine_module(monkeypatch):
-  """Import `cache_dit.ray.engine` without requiring the optional `ray` package."""
+  """Import `cache_dit.ray.engine` without requiring the optional `ray` package.
 
-  if importlib.util.find_spec("ray") is None:
+  Real Ray is detected by its `ray.get` attribute: with `tests/` on `sys.path` (`python -m
+  pytest`), the `tests/ray` namespace package can be imported as a top-level `ray` module even
+  though it is not the Ray library. New fake-Ray tests must stay at the end of this file because
+  the imported `cache_dit.ray.*` modules keep the fake bindings for the rest of the process (CI
+  runs one test file per process).
+  """
+
+  try:
+    imported_ray = importlib.import_module("ray")
+  except ImportError:
+    imported_ray = None
+  if imported_ray is None or not hasattr(imported_ray, "get"):
     monkeypatch.setitem(sys.modules, "ray", types.ModuleType("ray"))
   from cache_dit.ray import engine as ray_engine
 
@@ -4094,3 +4105,85 @@ def test_ray_parallel_engine_shutdown_success_is_idempotent(ray_engine_module, m
   assert len(killed) == 2
   shutdown.assert_called_once_with()
   assert source.moves == [torch.device("cuda", 1)]
+
+
+def test_ray_module_disable_restores_to_before_engine_shutdown(ray_engine_module, monkeypatch):
+  """The engine must restore the main-process device through the restored `.to`, not the stub."""
+  from cache_dit.ray import wrapper
+
+  restored_to_calls = []
+
+  class _FakeEngine:
+
+    def __init__(self, transformer, *args, **kwargs):
+      self.transformer = transformer
+      self.world_size = 2
+
+    def shutdown(self):
+      # Mirrors RayParallelEngine.shutdown restoring the main-process transformer device.
+      self.transformer.to(torch.device("cuda", 0))
+      restored_to_calls.append(self.transformer.to)
+
+  monkeypatch.setattr(ray_engine_module, "RayParallelEngine", _FakeEngine)
+  transformer = _transformer()
+  to_calls = []
+
+  def recording_to(self, *args, **kwargs):
+    to_calls.append(args[0] if args else kwargs.get("device"))
+    return self
+
+  transformer.to = types.MethodType(recording_to, transformer)
+  original_to = transformer.to
+  wrapper.enable_ray_module_parallelism(transformer, _ray_parallel_config())
+  assert transformer.to != original_to
+
+  wrapper.disable_ray_module_parallelism(transformer)
+
+  assert to_calls == [torch.device("cuda", 0)]
+  assert restored_to_calls == [original_to]
+  assert transformer.to == original_to
+  assert not hasattr(transformer, "_cache_dit_ray_original_to")
+
+
+def test_ray_parallel_engine_shutdown_cleanup_survives_runtime_shutdown_error(
+    ray_engine_module, monkeypatch, tmp_path):
+  actors = [_RayShutdownActor("rank0"), _RayShutdownActor("rank1")]
+  killed = []
+  get = mock.Mock(return_value=["ok", "ok"])
+  shutdown = mock.Mock(side_effect=RuntimeError("ray.shutdown failed"))
+  fake_ray = SimpleNamespace(get=get, kill=killed.append, shutdown=shutdown)
+  monkeypatch.setattr(ray_engine_module, "ray", fake_ray)
+  monkeypatch.setattr(ray_engine_module, "maybe_empty_cache", lambda: None)
+  source = _RayTeardownSource()
+  transfer_dir = tmp_path / "ray-transfer"
+  transfer_dir.mkdir()
+  (transfer_dir / "transformer.safetensors").write_bytes(b"weights")
+  engine = _ray_parallel_engine_stub(ray_engine_module, actors=actors, timeout=None)
+  engine._source_transformer = source
+  engine._source_device = torch.device("cuda", 0)
+  engine._transfer_dir = transfer_dir
+
+  with _capture_logger_records(ray_engine_module.logger) as records:
+    engine.shutdown()
+
+  shutdown.assert_called_once_with()
+  assert killed == actors
+  assert engine._actors == []
+  assert source.moves == [torch.device("cuda", 0)]
+  assert engine._source_device is None
+  assert not transfer_dir.exists()
+  assert engine._transfer_dir is None
+  assert any(r.exc_info is not None for r in records), [r.getMessage() for r in records]
+
+  # A secondary ray.shutdown failure must not mask the original actor error.
+  fake_ray.get = mock.Mock(side_effect=RuntimeError("RayActorError: worker died (OOM)"))
+  second_source = _RayTeardownSource()
+  second = _ray_parallel_engine_stub(ray_engine_module,
+                                     actors=[_RayShutdownActor("rank0")],
+                                     timeout=None)
+  second._source_transformer = second_source
+  second._source_device = torch.device("cuda", 1)
+  with pytest.raises(RuntimeError, match="worker died"):
+    second.shutdown()
+  assert second_source.moves == [torch.device("cuda", 1)]
+  assert second._source_device is None
