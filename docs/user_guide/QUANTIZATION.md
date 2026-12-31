@@ -838,9 +838,9 @@ cache_dit.quantize(transformer, config)
 - The exact plan schema accepts only the 12 known top-level keys (`format_version`
   `1`, `match` `"exact"`, `model`, `low_quant_type`, `high_layers`, `low_layers`,
   `candidate_layers`, `supported_low_layers`, `layer_metadata`, `fp4_kwargs`,
-  `topology` and `report`) and rejects unknown keys. Every key except optional
-  `report` must be present (`report` must be a JSON object when present;
-  `fp4_kwargs` may be `null` and normalizes to an object). `model` carries exactly
+  `topology` and `report`) and rejects unknown keys. Every key except the optional
+  `report` and `fp4_kwargs` must be present (`report` must be a JSON object when
+  present; an omitted or `null` `fp4_kwargs` normalizes to an object). `model` carries exactly
   `class` and a 64-hex `candidate_fingerprint`; `topology` carries exactly
   `world_size` (a positive integer). `candidate_layers` and `supported_low_layers`
   are non-empty, sorted, duplicate-free string lists, and `supported_low_layers` is
@@ -876,9 +876,9 @@ cache_dit.quantize(transformer, config)
   (`_validate_replay_plan_data`), in `prepare_auto_precision_replay` (before the
   transactional weight snapshot), in `execute_auto_precision_plan` and in
   `_validate_plan_binding` (reached by component-manifest plan binding). Observer
-  and fixed-role embedded reports are not re-validated by that helper; on S0
-  broadcast plan/report consistency checking the report must equal the plan's
-  embedded `report` field by field.
+  and fixed-role embedded reports are not re-validated by that helper; on the S3
+  plan/report broadcast (`broadcast_plan(..., stage="S3", validate=_validate_plan_payload)`)
+  the broadcast report must equal the plan's embedded `report` object.
 
 - Distributed planning is symmetric across the resolved group and keeps every
   single-process guarantee. Group resolution itself runs inside an `S0-bootstrap`
@@ -1105,11 +1105,11 @@ status below), Python-only, and strictly narrower than observer/fixed_role:
   | `qwen:score` | FAIL | 0.15424 | 0.15678 | 6 / 0 / 0 (4) | [0.07625, 0.22869] | 0.03125 | T / T / T / T |
   | `qwen:density` | FAIL | 0.08423 | 0.08136 | 5 / 1 / 0 (4) | [0.01772, 0.15099] | 0.21875 | T / T / T / T |
 
-  Three numeric sub-checks passed in three cells (and all four in `flux:density`,
-  `qwen:score` and `qwen:density`), but numeric statistics never override the
-  pre-registered visual/structural or replay gates: `flux:score` also failed
-  `bootstrap_lower_bound` (CI95 lower bound `< 0`) and `flux:score`/`qwen:density`
-  had sign-test `p = 0.21875`.
+  All four numeric sub-checks passed in three cells (`flux:density`, `qwen:score`
+  and `qwen:density`), and `flux:score` passed three of four (failing
+  `bootstrap_lower_bound` with CI95 lower bound `< 0`); `flux:score` and
+  `qwen:density` also had sign-test `p = 0.21875`. Numeric statistics never
+  override the pre-registered visual/structural or replay gates.
 
   **Image quality and local-diff / visual gate evidence.** `e2e` rendered the six
   mixed/low-precision arms (`all_low`, `fixed_role`, `observer_score`,
@@ -1145,11 +1145,14 @@ status below), Python-only, and strictly narrower than observer/fixed_role:
   | Qwen `gradient_density` | 18.8136 | 19.5885 | 24.0479 | 0.8947 | 1/6 |
 
   All 72 `local_diff_gate/<arm>__<fold>_<case>` directories (10 reviewed
-  `pixel`+`detail` regions each, `topk=5`) have contract-complete `review.json`
-  files (`strict_review_errors=[]`, `format_completeness_ok=true`). In
-  `check_local_diff_gate.py`, `conditional_pass` passes both with and without
-  `--require-pass`; a directory with `overall_verdict == "fail"` exits `2`
-  without `--require-pass` and `1` with it (contract violations always exit `1`).
+  `pixel`+`detail` regions each, `topk=5`) have complete `review.json` files
+  (`overall_verdict` plus exact 10 `regions_reviewed`); the local-diff gate audit
+  recorded `strict_review_errors=[]` and `format_completeness_ok=true`. With
+  `check_local_diff_gate.py` (the external local-diff gate script used by the
+  campaign, outside this repository), both its code and the recorded return codes
+  confirm `conditional_pass` passes with and without `--require-pass`: a directory
+  with `overall_verdict == "fail"` returns `2` without `--require-pass` and `1` with
+  it (`1` on contract violations).
   The per-arm `conditional_pass` / `fail` directory counts (out of 6 each) were:
 
   - FLUX (totals: 31 `conditional_pass`, 5 `fail`): `all_low` 5/1, `fixed_role` 6/0,
@@ -1244,9 +1247,10 @@ status below), Python-only, and strictly narrower than observer/fixed_role:
     `replace_transformer_bf16` in the external runner `models.py` (resolving the
     transformer class from `model_index.json`) was logged in a formal `RUNBOOK.md`
     addendum. Frozen `campaign.py`, `plans.py`, `harness.py` and
-    `implementation_plan.md` were untouched, all 12 pre-registered baseline hashes
-    (both `eval_results.json`, both `_done_eval.json` markers, plans,
-    `asset_manifest.json`, `cases.json`) stayed byte-identical, and `eval` was
+    `implementation_plan.md` were untouched, and all 12 baseline `sha256sum -c`
+    files (`campaign.py`, `plans.py`, `harness.py`, `cases.json`, both
+    `eval_results.json`, both `_done_eval.json` markers, both `plan_manifest.json`
+    and both `asset_manifest.json`) stayed byte-identical; `eval` was
     skipped natively by its matching `stage_digest` (never `--force`); all 14
     stage markers (7 stages x 2 models) match their recomputed digests. Post-fix
     `replay` velocity digests equal pre-fix `eval` velocity digests on **36/36
@@ -1341,7 +1345,8 @@ flag (which requires `--streaming`) instead:
 
 - `--auto-precision-plan` cannot be combined with SVDQ streaming (`config.is_svdq()`)
   or with an `exact_targets` mapping. Like all streaming conversions, it requires
-  a CUDA device with compute capability `sm120` and `--torch-dtype bfloat16`, and
+  a CUDA device (compute capability major `12` / SM120 checked when
+  `torch.cuda.is_available()`) and `--torch-dtype bfloat16`, and
   `--streaming` does not support `--workflow`/Modular sources, text-encoder
   quantization, fused MLP post-passes or quantization observers.
 - The source plan must target exactly one transformer component in
@@ -1363,8 +1368,9 @@ flag (which requires `--streaming`) instead:
   rebuilt for the **written checkpoint** (`topology.world_size` set to the baked
   TP degree, `layer_metadata` from the planned shell, `fp4_kwargs` from the
   conversion config and `report` carried from the source plan). The public
-  streaming loader schema-validates this recorded plan and checks it against the
-  loaded shell geometry/support and native layer map. The recorded plan is also
+  component loader (`load_quantized_component`, shared by the pipeline loader)
+  schema-validates this recorded plan and checks it against the loaded shell
+  geometry/support and native layer map. The recorded plan is also
   hashed into the binding `config_digest` (so `--resume` with a different plan
   fails closed against the journal) and into the Phase-A cross-rank
   `auto_precision_digest` check. Conversion `provenance["auto_precision"]` records

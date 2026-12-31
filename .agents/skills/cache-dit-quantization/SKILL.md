@@ -482,8 +482,9 @@ MindIE-SD W8A8 通过 Python API 启用观察器，按量化资格和层名正�
     （`all_ok=false` 摘要保留）。只修外部 runner `models.py` 的 `replace_transformer_bf16` 从 `model_index.json`
     解析 transformer 类（sha256 `3750cc80071d710285c053cb237cb7e544b41d80d256cdbfdce0ed906fdef935` →
     `5f8cbb179a9cdaf7a21671a59b7e28faea232da71e07636723e0db774198257b`，RUNBOOK 正式 addendum），
-    `campaign.py`/`plans.py`/`harness.py`/`implementation_plan.md` 未动；12 个预注册基线哈希（2 `eval_results.json`、
-    2 `_done_eval.json`、plans、`asset_manifest.json`、`cases.json`）全部不变，`eval` 由原生 `stage_digest` 跳过
+    `campaign.py`/`plans.py`/`harness.py`/`implementation_plan.md` 未动；12 个基线 sha256 文件（`campaign.py`、
+    `plans.py`、`harness.py`、`cases.json`、2 个 `eval_results.json`、2 个 `_done_eval.json`、2 个 `plan_manifest.json`、
+    2 个 `asset_manifest.json`）全部不变，`eval` 由原生 `stage_digest` 跳过
     （未 `--force`），重启 `all_ok=true`，14/14 stage marker digest 与重算一致。修复后 `replay` velocity digests
     与修复前 `eval` velocity digests **36/36（FLUX）+ 36/36（Qwen）逐位相同**。诚实限制：修复前 `models.py` 完整文件
     未另存副本，无法做逐行 diff，数值不变由上述行为证据支撑。时序：`_done_aggregate.json`（21:59:07）早于 bench
@@ -509,8 +510,8 @@ MindIE-SD W8A8 通过 Python API 启用观察器，按量化资格和层名正�
     已在独立目录补齐且未触碰 gate 目录、FLUX `gradient_density` F0 书本压平/书签变枫叶纹判 `softening` 属边界尺度——该格
     已 FAIL 不影响结论；审计方独立复算 PSNR/SSIM 各 0/72 不一致、4 格统计量与 blocker 顺序完全一致、720/720 montage 无损、
     抽查 15 sheet+13 montage 证实 3 类 blocker 及所引 13 条 reason 属实）。`policy="gradient"` 保持 experimental，默认策略
-    不变（Python `observer`、CLI/YAML `fixed_role`/`replay`），不作任何质量优越性声明；umbrella issue `#1632` 保持 open，
-    十项 roadmap 质量门目标未达成、不得标记完成。
+    不变（Python `observer`、CLI/YAML `fixed_role`/`replay`），不作任何质量优越性声明；GitHub 跟踪 issue `#1632`
+    保持 open（不关闭该外部 issue），原十项 auto_precision 路线图的整体质量优越性目标未达成、不得标记为全部完成。
 - [x] **W1-D 量化 `layerwise_offload` 性能与 `state_dict` 语义根治**
   - 根因：量化权重是 `register_buffer`，通用 mirror `_tensor_state_requires_sync_back`（`src/cache_dit/offload/layerwise.py`）只对 eval 下的 `parameter` 跳过 D2H 回写 → 每层每步 H2D 全量 + D2H 全量同步（`non_blocking=False`）拷贝，每层 5–6 个权重 buffer 各搬两次（这是 `--offload-config svdq` 慢到数百秒/step 的主因）。
   - 修法：将推理期不变的量化权重改为 `nn.Parameter(..., requires_grad=False)`（**属性名保持 `qweight` 等不变**；若担心 Parameter 语义影响太广，备选给 mirror 加 frozen state 标记跳过回写），并把 `_materialize_onload_sync` 改为同层 pinned mirror `non_blocking=True` 异步搬入 + 每层一次 stream 同步。
