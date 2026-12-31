@@ -54,6 +54,8 @@ def _build_float(spec: dict, device: torch.device, dtype: torch.dtype) -> nn.Mod
 
   layers = spec["layers"]
   if spec.get("root") and len(layers) == 1:
+    # Seed before root construction so the initial root weights are identical on every TP rank.
+    torch.manual_seed(spec.get("seed", 1234))
     layer = layers[0]
     return nn.Linear(layer["in"], layer["out"], bias=layer["bias"], device=device,
                      dtype=dtype).eval()

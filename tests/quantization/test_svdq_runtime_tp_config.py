@@ -625,3 +625,29 @@ def test_weight_span_requires_precision_and_keeps_family_dtype_rule() -> None:
     compute_local_weight_span(torch.empty(16, 0), precision="w4a8")
   with pytest.raises(ValueError, match="non-empty"):
     compute_local_weight_span(torch.empty(16), precision="int4")
+
+
+def test_svdq_runtime_worker_root_helpers_replicated_and_keyed() -> None:
+  """Root float weights are replicated across ambient RNG states and use the empty plan key."""
+  import importlib.util
+  import sys
+
+  worker_path = Path(__file__).with_name("_svdq_runtime_tp_worker.py")
+  spec = importlib.util.spec_from_file_location("_svdq_runtime_tp_worker_cpu_probe", worker_path)
+  assert spec is not None and spec.loader is not None
+  worker = importlib.util.module_from_spec(spec)
+  sys.modules[spec.name] = worker
+  spec.loader.exec_module(worker)
+
+  layer = {"name": "proj", "in": 32, "out": 48, "bias": True, "shard": "col"}
+  root_spec = {"root": True, "layers": [layer], "seed": 1234}
+  torch.manual_seed(7)
+  first = worker._build_float(root_spec, torch.device("cpu"), torch.bfloat16)
+  torch.manual_seed(9999)
+  second = worker._build_float(root_spec, torch.device("cpu"), torch.bfloat16)
+  for key, value in first.state_dict().items():
+    assert torch.equal(value, second.state_dict()[key])
+  assert worker._layer_plan_key(root_spec, layer) == ""
+  assert worker._inner_linear(first, "") is first
+  chain_spec = {"layers": [layer, {**layer, "name": "other"}]}
+  assert worker._layer_plan_key(chain_spec, layer) == "proj"

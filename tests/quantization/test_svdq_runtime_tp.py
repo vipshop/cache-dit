@@ -752,7 +752,9 @@ def test_svdq_runtime_tp2_root_linear_paths(tmp_path: Path) -> None:
   ]
   results = _launch_worker(tmp_path, legacy_cases, world=2, tag="legacy-root")
   for case in legacy_cases:
-    _assert_case(results, case, 2, max_rel_l2=0.9, min_cosine=0.45)
+    _assert_case(results, case, 2, max_rel_l2=0.15, min_cosine=0.98)
+  for rank_payload in results["legacy-root-fp8-col"].values():
+    assert rank_payload["smooth"]["proj"]["smooth_equal"] is True
 
   failure = _launch_worker_failure(
     tmp_path,
