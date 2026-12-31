@@ -1734,7 +1734,7 @@ def _magi2_streaming_rank_dir(
   name: str,
   tp_rank: int,
 ) -> Path:
-  """Validate all eight formal rank directories and return the requested rank."""
+  """Validate all eight base rank directories and return the requested rank."""
 
   from .magi2_packed import MAGI2_PACKED_SERIALIZATION
 

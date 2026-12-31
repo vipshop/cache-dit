@@ -1,8 +1,8 @@
-"""Formal 482B MAGI-2 runtime tests: config, layer semantics and TP1 reference parity.
+"""Base 482B MAGI-2 runtime tests: config, layer semantics and TP1 reference parity.
 
 Arithmetic is checked against a compact independent pure-PyTorch oracle transcribed from the
-formal reference network (``vllm-omni`` ``magi2/modeling.py``): direct-gamma RMSNorm, halves
-SwiGLU7, 64Q/8KV-style GQA with a full 1-D FP32 sink vector, formal mHC, W_gate_up/W_down
+base reference network (``vllm-omni`` ``magi2/modeling.py``): direct-gamma RMSNorm, halves
+SwiGLU7, 64Q/8KV-style GQA with a full 1-D FP32 sink vector, base mHC, W_gate_up/W_down
 multi-head MoE and 10-axis Fourier RoPE. Preview semantics (``weight + 1``, interleaved SwiGLU,
 2-D sinks, EMA router bias) are distinct and covered by negative checks in
 ``tests/utils/test_magi2_model.py``.
@@ -14,29 +14,29 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from cache_dit.models.pipelines.magi2.formal_configuration import (
-  Magi2FormalConfig,
-  Magi2FormalMoEConfig,
+from cache_dit.models.pipelines.magi2.base_configuration import (
+  Magi2BaseConfig,
+  Magi2BaseMoEConfig,
 )
-from cache_dit.models.pipelines.magi2.formal_layers import (
-  Magi2FormalAttention,
-  Magi2FormalFourierRope,
-  Magi2FormalGroupedLinear,
-  Magi2FormalHyperConnection,
-  Magi2FormalRMSNorm,
+from cache_dit.models.pipelines.magi2.base_layers import (
+  Magi2BaseAttention,
+  Magi2BaseFourierRope,
+  Magi2BaseGroupedLinear,
+  Magi2BaseHyperConnection,
+  Magi2BaseRMSNorm,
   attention_with_sinks,
   swiglu7,
 )
-from cache_dit.models.pipelines.magi2.formal_transformer import (
-  Magi2FormalTransformer,
-  Magi2FormalTransformerBlock,
-  assert_formal_fp32_whitelist,
+from cache_dit.models.pipelines.magi2.base_transformer import (
+  Magi2BaseTransformer,
+  Magi2BaseTransformerBlock,
+  assert_base_fp32_whitelist,
 )
 from cache_dit.models.pipelines.magi2.parallel import Magi2ParallelGroup, reset_magi2_groups
 
 
-def tiny_config(**overrides) -> Magi2FormalConfig:
-  """Tiny validated formal config covering one multimodal dense and one MoE layer."""
+def tiny_config(**overrides) -> Magi2BaseConfig:
+  """Tiny validated base config covering one multimodal dense and one MoE layer."""
 
   fields = dict(
     num_layers=2,
@@ -53,7 +53,7 @@ def tiny_config(**overrides) -> Magi2FormalConfig:
     num_streams=2,
     sinkhorn_iterations=2,
     sinkhorn_epsilon=1e-12,
-    moe=Magi2FormalMoEConfig(
+    moe=Magi2BaseMoEConfig(
       num_heads=16,
       num_experts=4,
       top_k=2,
@@ -65,16 +65,16 @@ def tiny_config(**overrides) -> Magi2FormalConfig:
     ),
   )
   fields.update(overrides)
-  config = Magi2FormalConfig(**fields)
+  config = Magi2BaseConfig(**fields)
   config.validate()
   return config
 
 
-def tiny_transformer(seed: int = 0) -> Magi2FormalTransformer:
-  """Tiny formal transformer with deterministic weights."""
+def tiny_transformer(seed: int = 0) -> Magi2BaseTransformer:
+  """Tiny base transformer with deterministic weights."""
 
   generator = torch.Generator().manual_seed(seed)
-  model = Magi2FormalTransformer(tiny_config()).eval().requires_grad_(False)
+  model = Magi2BaseTransformer(tiny_config()).eval().requires_grad_(False)
   with torch.no_grad():
     for parameter in model.parameters():
       parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.05)
@@ -96,10 +96,10 @@ def _inputs(seed: int = 3, rows: int = 6):
   return x, text, coords, modality, time_features
 
 
-def test_formal_config_defaults_match_released_checkpoint():
+def test_base_config_defaults_match_released_checkpoint():
   """Config defaults must equal the released MAGI-2 config.json architecture."""
 
-  config = Magi2FormalConfig()
+  config = Magi2BaseConfig()
   assert config.num_layers == 40
   assert config.hidden_size == 6144
   assert config.head_dim == 128
@@ -128,13 +128,13 @@ def test_formal_config_defaults_match_released_checkpoint():
   assert config.moe.swiglu_limit == 7.0
 
 
-def test_formal_config_round_trip_and_released_aliases():
+def test_base_config_round_trip_and_released_aliases():
   """to_dict/from_dict round trip and the released config.json key aliases."""
 
-  config = Magi2FormalConfig()
+  config = Magi2BaseConfig()
   payload = config.to_dict()
   assert payload["moe"]["layers"] == list(range(2, 38))
-  assert Magi2FormalConfig.from_dict(payload) == config
+  assert Magi2BaseConfig.from_dict(payload) == config
 
   released = {
     "num_layers": 40,
@@ -162,14 +162,14 @@ def test_formal_config_round_trip_and_released_aliases():
       "modality_specific_expert_intermediate_size": 2048,
       "split_merge_intermediate_size": 8192,
     },
-    "_class_name": "Magi2FormalTransformerBlock",
+    "_class_name": "Magi2BaseTransformerBlock",
     "_diffusers_version": "0.44.0.dev0",
   }
-  parsed = Magi2FormalConfig.from_dict(released)
+  parsed = Magi2BaseConfig.from_dict(released)
   assert parsed == config
 
 
-def test_formal_config_rejects_invalid_geometry():
+def test_base_config_rejects_invalid_geometry():
   """Invalid head, MoE-width and RoPE relations must fail validation."""
 
   bad_cases = [
@@ -183,20 +183,20 @@ def test_formal_config_rejects_invalid_geometry():
     except ValueError:
       continue
     raise AssertionError(f"config unexpectedly validated: {overrides}")
-  bad_moe = Magi2FormalMoEConfig(num_heads=16, split_merge_intermediate_size=15)
+  bad_moe = Magi2BaseMoEConfig(num_heads=16, split_merge_intermediate_size=15)
   assert bad_moe.num_heads == 16
   try:
-    Magi2FormalConfig(moe=bad_moe).validate()
+    Magi2BaseConfig(moe=bad_moe).validate()
   except ValueError:
     pass
   else:
     raise AssertionError("moe width 15 must not split into 16 heads")
 
 
-def test_formal_rmsnorm_multiplies_gamma_directly():
-  """Formal RMSNorm multiplies ``weight`` (initialized to ones), not ``weight + 1``."""
+def test_base_rmsnorm_multiplies_gamma_directly():
+  """Base RMSNorm multiplies ``weight`` (initialized to ones), not ``weight + 1``."""
 
-  norm = Magi2FormalRMSNorm(4)
+  norm = Magi2BaseRMSNorm(4)
   assert torch.equal(norm.weight, torch.ones(4))
   x = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
   with torch.no_grad():
@@ -206,8 +206,8 @@ def test_formal_rmsnorm_multiplies_gamma_directly():
   torch.testing.assert_close(out, normalized * 2.0, atol=1e-6, rtol=1e-6)
 
 
-def test_formal_swiglu7_uses_halves_not_interleaving():
-  """Formal SwiGLU7 takes the first half as gate and the second half as linear."""
+def test_base_swiglu7_uses_halves_not_interleaving():
+  """Base SwiGLU7 takes the first half as gate and the second half as linear."""
 
   gate = torch.tensor([[0.5, -1.0]])
   linear = torch.tensor([[0.25, 3.0]])
@@ -219,11 +219,11 @@ def test_formal_swiglu7_uses_halves_not_interleaving():
   assert not torch.allclose(swiglu7(interleaved), expected)
 
 
-def test_formal_fourier_rope_10_axis_and_meta_context():
+def test_base_fourier_rope_10_axis_and_meta_context():
   """RoPE bands stay CPU truth under a meta context; 10-axis and 3-axis formulas match."""
 
   with torch.device("meta"):
-    rope = Magi2FormalFourierRope(8, True)
+    rope = Magi2BaseFourierRope(8, True)
   assert rope.bands.device.type == "cpu"
   assert rope.bands.numel() == 1
   coords = torch.tensor([[2.0, 1.0, 2.0, 1.0, 3.0, 4.0, 4.0, 3.0, 4.0, 4.0]])
@@ -231,7 +231,7 @@ def test_formal_fourier_rope_10_axis_and_meta_context():
   assert out.shape == (1, 8)
   assert torch.isfinite(out).all()
 
-  wide = Magi2FormalFourierRope(96, True)
+  wide = Magi2BaseFourierRope(96, True)
   coords10 = torch.randn(5, 10)
   coords10[:, 4:7] = coords10[:, 4:7].abs() + 2.0
   coords10[:, 7:10] = coords10[:, 7:10].abs() + 1.0
@@ -254,21 +254,21 @@ def test_formal_fourier_rope_10_axis_and_meta_context():
                              atol=0,
                              rtol=0)
 
-  wide3 = Magi2FormalFourierRope(96, False)
+  wide3 = Magi2BaseFourierRope(96, False)
   coords9 = coords10[:, 1:]
   out9 = wide3(coords9)
   assert out9.shape == (5, 72)
 
 
-def test_formal_block_meta_shell_and_explicit_config_rebuild():
-  """Meta shells keep CPU rope truth; explicit from_dict/from_config rebuild the formal config."""
+def test_base_block_meta_shell_and_explicit_config_rebuild():
+  """Meta shells keep CPU rope truth; explicit from_dict/from_config rebuild the base config."""
 
   with torch.device("meta"):
-    block = Magi2FormalTransformerBlock(tiny_config())
+    block = Magi2BaseTransformerBlock(tiny_config())
   assert block.layers[0].attention.pre_norm.weight.is_meta
-  meta_rope = Magi2FormalFourierRope(tiny_config().rope_dim, True)
+  meta_rope = Magi2BaseFourierRope(tiny_config().rope_dim, True)
   assert meta_rope.bands.device.type == "cpu"
-  outer = Magi2FormalTransformer(tiny_config())
+  outer = Magi2BaseTransformer(tiny_config())
   assert "pre_adapter.rope.bands" not in dict(outer.named_buffers())
   assert outer.pre_adapter.rope.bands.device.type == "cpu"
 
@@ -276,23 +276,23 @@ def test_formal_block_meta_shell_and_explicit_config_rebuild():
   import tempfile
   from pathlib import Path
 
-  block = Magi2FormalTransformerBlock(tiny_config())
+  block = Magi2BaseTransformerBlock(tiny_config())
   with tempfile.TemporaryDirectory() as tmp:
     block.save_config(tmp)
     saved = json.loads((Path(tmp) / "config.json").read_text())
-    rebuilt = Magi2FormalTransformerBlock.from_dict(saved)
+    rebuilt = Magi2BaseTransformerBlock.from_dict(saved)
     assert rebuilt.block_config == block.block_config
-    rebuilt2 = Magi2FormalTransformerBlock.from_config(saved)
+    rebuilt2 = Magi2BaseTransformerBlock.from_config(saved)
     assert rebuilt2.block_config == block.block_config
     assert "layers.0.attention.linear_g.weight" in rebuilt2.state_dict()
 
 
-def test_formal_fp32_whitelist_and_rejected_casts_are_atomic():
+def test_base_fp32_whitelist_and_rejected_casts_are_atomic():
   """Every FP32-only region is checked and rejected casts leave the whole model untouched."""
 
   model = tiny_transformer(seed=19)
-  assert_formal_fp32_whitelist(model)
-  assert_formal_fp32_whitelist(model.block)
+  assert_base_fp32_whitelist(model)
+  assert_base_fp32_whitelist(model.block)
   before = {key: (value.dtype, value.detach().clone()) for key, value in model.state_dict().items()}
   for target in (model.block, model):
     with pytest.raises(ValueError, match="FP32 whitelist"):
@@ -323,19 +323,19 @@ def test_formal_fp32_whitelist_and_rejected_casts_are_atomic():
       replacement = torch.nn.Parameter(replacement, requires_grad=original.requires_grad)
     setattr(owner, name, replacement)
     with pytest.raises(ValueError, match="FP32 whitelist"):
-      assert_formal_fp32_whitelist(model)
+      assert_base_fp32_whitelist(model)
     setattr(owner, name, original)
-  assert_formal_fp32_whitelist(model)
+  assert_base_fp32_whitelist(model)
 
 
-def test_formal_fp32_guard_covers_direct_leaf_and_intermediate_casts():
+def test_base_fp32_guard_covers_direct_leaf_and_intermediate_casts():
   """Direct leaf/container casts fail atomically, while legal CPU migration remains available."""
 
   model = tiny_transformer(seed=20)
   targets = (
-    ("rms_norm", Magi2FormalRMSNorm(4)),
-    ("fp32_grouped_linear", Magi2FormalGroupedLinear(4, 4, dtype=torch.float32)),
-    ("fourier_rope", Magi2FormalFourierRope(8, True)),
+    ("rms_norm", Magi2BaseRMSNorm(4)),
+    ("fp32_grouped_linear", Magi2BaseGroupedLinear(4, 4, dtype=torch.float32)),
+    ("fourier_rope", Magi2BaseFourierRope(8, True)),
     ("attention", model.layers[0].attention),
     ("hyper_connection", model.layers[0].mhc_attn),
     ("reference_moe", model.layers[1].mlp.moe_mlp),
@@ -356,7 +356,7 @@ def test_formal_fp32_guard_covers_direct_leaf_and_intermediate_casts():
       dtype, snapshot = before[key]
       assert value.dtype == dtype, f"{name}: {key}"
       assert torch.equal(value, snapshot), f"{name}: {key}"
-    assert_formal_fp32_whitelist(target)
+    assert_base_fp32_whitelist(target)
 
   before = {key: (value.dtype, value.detach().clone()) for key, value in model.state_dict().items()}
   assert model.to("cpu") is model
@@ -364,12 +364,12 @@ def test_formal_fp32_guard_covers_direct_leaf_and_intermediate_casts():
     dtype, snapshot = before[key]
     assert value.device.type == "cpu" and value.dtype == dtype, key
     assert torch.equal(value, snapshot), key
-  assert_formal_fp32_whitelist(model)
+  assert_base_fp32_whitelist(model)
 
 
 @pytest.mark.parametrize("heads,groups", [(4, 2), (64, 8)])
-def test_formal_attention_gqa_sink_matches_explicit_formula(heads, groups):
-  """GQA parity covers 2:1 and the formal 64Q/8KV 8:1 layout with sinks and padding."""
+def test_base_attention_gqa_sink_matches_explicit_formula(heads, groups):
+  """GQA parity covers 2:1 and the base 64Q/8KV 8:1 layout with sinks and padding."""
 
   torch.manual_seed(0)
   rows, dim = 7, 8
@@ -392,7 +392,7 @@ def test_formal_attention_gqa_sink_matches_explicit_formula(heads, groups):
   torch.testing.assert_close(out[:valid], expected, atol=0, rtol=0)
 
 
-def test_formal_attention_valid_zero_is_finite_zero():
+def test_base_attention_valid_zero_is_finite_zero():
   """An empty valid prefix must not evaluate logsumexp/softmax over an empty key axis."""
 
   q = torch.randn(3, 64, 8).bfloat16()
@@ -404,12 +404,12 @@ def test_formal_attention_valid_zero_is_finite_zero():
   assert torch.isfinite(out).all()
 
 
-def test_formal_mhc_pre_post_matches_formula():
-  """Formal mHC pre/post reproduce the documented fp32 grouped projection and Sinkhorn math."""
+def test_base_mhc_pre_post_matches_formula():
+  """Base mHC pre/post reproduce the documented fp32 grouped projection and Sinkhorn math."""
 
   torch.manual_seed(1)
   n, hidden = 2, 8
-  mhc = Magi2FormalHyperConnection(n, hidden, 1, sinkhorn_iterations=2, sinkhorn_epsilon=1e-12)
+  mhc = Magi2BaseHyperConnection(n, hidden, 1, sinkhorn_iterations=2, sinkhorn_epsilon=1e-12)
   with torch.no_grad():
     mhc.proj.weight.normal_(0, 0.05)
     mhc.bias.normal_(0, 0.05)
@@ -443,12 +443,12 @@ def test_formal_mhc_pre_post_matches_formula():
   torch.testing.assert_close(updated, expected, atol=0, rtol=0)
 
 
-def test_formal_attention_keeps_full_sinks_after_tp_shard():
+def test_base_attention_keeps_full_sinks_after_tp_shard():
   """TP sharding updates local heads but keeps sinks full FP32 and slices in forward."""
 
   reset_magi2_groups()
   config = tiny_config()
-  attention = Magi2FormalAttention(config, num_modality=3)
+  attention = Magi2BaseAttention(config, num_modality=3)
   with torch.no_grad():
     attention.sinks.copy_(torch.arange(config.num_heads_q, dtype=torch.float32))
   group = Magi2ParallelGroup(None, 8, 3, replicated_sequence=True)
@@ -556,7 +556,7 @@ def _oracle_moe(x, sd, prefix, config):
 
 
 def oracle_forward(sd, config, x, text, coords, modality, time_features, valid):
-  """Independent pure-PyTorch reference forward over the shared formal state dict."""
+  """Independent pure-PyTorch reference forward over the shared base state dict."""
 
   rows = modality.shape[0]
   perm = torch.argsort(modality, stable=True)
@@ -681,8 +681,8 @@ def oracle_forward(sd, config, x, text, coords, modality, time_features, valid):
   return out
 
 
-def test_formal_transformer_tp1_matches_reference_oracle():
-  """TP1 formal transformer must match the independent reference arithmetic."""
+def test_base_transformer_tp1_matches_reference_oracle():
+  """TP1 base transformer must match the independent reference arithmetic."""
 
   reset_magi2_groups()
   model = tiny_transformer(seed=5)
@@ -695,11 +695,11 @@ def test_formal_transformer_tp1_matches_reference_oracle():
   assert actual.shape == expected.shape == (6, 4)
   rel = float((actual - expected).norm() / expected.norm().clamp_min(1e-6))
   max_abs = float((actual - expected).abs().max())
-  print(f"[formal TP1 parity] rel_l2={rel:.3e} max_abs={max_abs:.3e}")
+  print(f"[base TP1 parity] rel_l2={rel:.3e} max_abs={max_abs:.3e}")
   assert rel < 5e-3, f"relative error {rel:.3e} exceeds tolerance"
 
 
-def test_formal_transformer_padding_time_features_and_text_slice():
+def test_base_transformer_padding_time_features_and_text_slice():
   """Cover valid-row padding, time_features overwrite, text slice and SP1 identity."""
 
   reset_magi2_groups()
@@ -734,7 +734,7 @@ def test_formal_transformer_padding_time_features_and_text_slice():
   ([2, 2, 2], 2),
   ([2, 0, 2, 0], 3),
 ])
-def test_formal_transformer_valid_zero_and_missing_modalities(modality_rows, valid):
+def test_base_transformer_valid_zero_and_missing_modalities(modality_rows, valid):
   """Empty valid prefixes and absent video/audio/text modalities match the independent oracle."""
 
   reset_magi2_groups()
@@ -764,19 +764,19 @@ def test_formal_transformer_valid_zero_and_missing_modalities(modality_rows, val
 
 
 def test_packed_experts_config_round_trip_never_builds_bf16_banks():
-  """The formal config preserves packed mode through both outer and inner reconstruction."""
+  """The base config preserves packed mode through both outer and inner reconstruction."""
 
-  moe = dataclasses.replace(Magi2FormalMoEConfig(), layers=(1, ))
+  moe = dataclasses.replace(Magi2BaseMoEConfig(), layers=(1, ))
   config = dataclasses.replace(
-    Magi2FormalConfig(),
+    Magi2BaseConfig(),
     num_layers=2,
     multimodal_layers=(),
     moe=moe,
     packed_experts=True,
   )
   with torch.device("meta"):
-    outer = Magi2FormalTransformer(config)
-    inner = Magi2FormalTransformerBlock.from_dict(config.to_dict())
+    outer = Magi2BaseTransformer(config)
+    inner = Magi2BaseTransformerBlock.from_dict(config.to_dict())
   assert outer.packed_experts is True
   assert inner.packed_experts is True
   assert outer.block.block_config.packed_experts is True

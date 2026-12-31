@@ -197,8 +197,12 @@ def test_cli_streaming_flags_and_default_shard_size(tmp_path: Path) -> None:
   assert args.streaming_output_shard_size == 10 ** 9
   args = converter._get_args(base + ["--streaming", "--streaming-output-shard-size", "2GiB"])
   assert args.streaming_output_shard_size == 2 * 2 ** 30
+  args = converter._get_args(base + ["--streaming", "--auto-precision-plan", "plan.json"])
+  assert args.auto_precision_plan == "plan.json"
   with pytest.raises(SystemExit):
     converter._get_args(base + ["--streaming-output-shard-size", "1GiB"])
+  with pytest.raises(SystemExit):
+    converter._get_args(base + ["--auto-precision-plan", "plan.json"])
   with pytest.raises(SystemExit):
     converter._get_args(base + ["--resume"])
   with pytest.raises(SystemExit):
@@ -817,6 +821,199 @@ def test_build_binding_exact_targets_and_precision_plan(tmp_path: Path) -> None:
   with pytest.raises(ValueError, match="precision_plan contains"):
     bad_config = _toy_config(precision_plan={"proj_in": "int8"})
     build_binding(component="transformer", shell=shell, config=bad_config, source_index=index)
+
+
+def test_ap_exact_plan_replays_only_plain_linears_and_binds_resume_digest(tmp_path: Path) -> None:
+  """AP plans are class/coverage checked and never fuzzy-matched to fused or custom modules."""
+
+  from cache_dit.quantization.streaming.exact_plan import load_streaming_exact_plan
+
+  root = tmp_path / "src"
+  _write_source_model(root)
+  index = _source_index(root)
+  names = [
+    "blocks.0.attn.to_q", "blocks.0.attn.to_k", "blocks.0.attn.to_v", "blocks.0.attn.to_out",
+    "blocks.0.mlp.fc1", "blocks.0.mlp.fc2", "proj_in", "proj_out"
+  ]
+  high = {"proj_in": "float8_weight_only", "proj_out": "bf16"}
+  low = {name: "float8_per_row" for name in names if name not in high}
+  plan = {
+    "format_version": 1,
+    "match": "exact",
+    "model": {
+      "class": "tests.quantization._streaming_toy:StreamingToyTransformer",
+      "candidate_fingerprint": "3bbf165a0323b91482a1507aee714827c4f3637acc56de54c668f5fc2211d280",
+    },
+    "low_quant_type": "float8_per_row",
+    "high_layers": high,
+    "low_layers": low,
+    "candidate_layers": sorted(names),
+    "supported_low_layers": sorted(names),
+    "topology": {
+      "world_size": 1
+    },
+    "report": {
+      "policy": "observer"
+    },
+  }
+  binding = build_binding(
+    component="transformer",
+    shell=_toy_shell(),
+    config=_toy_config(),
+    source_index=index,
+    exact_plan=plan,
+  )
+  assert set(binding.native_layers) == set(low) | {"proj_in"}
+  assert "proj_out" not in binding.native_layers
+  assert binding.native_layers["proj_in"]["type"] == "QW8A16Linear"
+  assert binding.auto_precision["high_layers"] == high
+  changed_report = json.loads(json.dumps(plan))
+  changed_report["report"]["policy"] = "fixed_role"
+  changed = build_binding(
+    component="transformer",
+    shell=_toy_shell(),
+    config=_toy_config(),
+    source_index=index,
+    exact_plan=changed_report,
+  )
+  assert changed.structural_job_digest == binding.structural_job_digest
+  assert changed.config_digest != binding.config_digest
+
+  # Produced by the AP-5 build_auto_precision_plan schema (c890bb85), including full metadata.
+  ap5 = json.loads(json.dumps(plan))
+  ap5["fp4_kwargs"] = {}
+  ap5["layer_metadata"] = {}
+  for name in names:
+    shape = [48, 32] if name.endswith("fc1") else [32, 48] if name.endswith("fc2") else [32, 32]
+    ap5["layer_metadata"][name] = {
+      "candidate_names": [name],
+      "num_params": shape[0] * shape[1],
+      "weight_shape": shape,
+      "low_reason": None,
+      "high_reason": None,
+      "shard_mode": None,
+      "tp_size": 1,
+      "has_bias": True,
+    }
+  ap5["model"]["candidate_fingerprint"] = (
+    "f41936ebdf0d52403f8f5d0b8cdde416c390f9827d46925f3a15ecb1fa4a75f7")
+  ap5_binding = build_binding(
+    component="transformer",
+    shell=_toy_shell(),
+    config=_toy_config(),
+    source_index=index,
+    exact_plan=ap5,
+  )
+  assert set(ap5_binding.native_layers) == set(low) | {"proj_in"}
+  bad_shape = json.loads(json.dumps(ap5))
+  bad_shape["layer_metadata"]["proj_in"]["weight_shape"] = [64, 32]
+  with pytest.raises(ValueError, match="geometry/support changed"):
+    build_binding(
+      component="transformer",
+      shell=_toy_shell(),
+      config=_toy_config(),
+      source_index=index,
+      exact_plan=bad_shape,
+    )
+  bad_shard = json.loads(json.dumps(ap5))
+  bad_shard["layer_metadata"]["proj_in"].update({"shard_mode": "colwise", "tp_size": 2})
+  with pytest.raises(ValueError, match="geometry/support changed"):
+    build_binding(
+      component="transformer",
+      shell=_toy_shell(),
+      config=_toy_config(),
+      source_index=index,
+      exact_plan=bad_shard,
+    )
+
+  nvfp4 = json.loads(json.dumps(ap5))
+  nvfp4["low_quant_type"] = "nvfp4"
+  nvfp4["low_layers"] = {name: "nvfp4" for name in low}
+  nvfp4["high_layers"] = {"proj_in": "bf16", "proj_out": "bf16"}
+  nvfp4["fp4_kwargs"] = {"weight_scale_search": "4o6"}
+  nvfp4_config = _toy_config(quant_type="nvfp4", fp4_kwargs={"weight_scale_search": "4o6"})
+  nvfp4_binding = build_binding(
+    component="transformer",
+    shell=_toy_shell(),
+    config=nvfp4_config,
+    source_index=index,
+    exact_plan=nvfp4,
+  )
+  assert set(nvfp4_binding.native_layers) == set(low)
+  assert all(job.weight_scale_search == "4o6" for job in nvfp4_binding.jobs
+             if getattr(job, "quant_type", None) is not None)
+  with pytest.raises(ValueError, match="fp4_kwargs"):
+    build_binding(
+      component="transformer",
+      shell=_toy_shell(),
+      config=_toy_config(quant_type="nvfp4", fp4_kwargs={"weight_scale_search": "rtn"}),
+      source_index=index,
+      exact_plan=nvfp4,
+    )
+
+  bad_fingerprint = json.loads(json.dumps(plan))
+  bad_fingerprint["model"]["candidate_fingerprint"] = "0" * 64
+  with pytest.raises(ValueError, match="fingerprint mismatch"):
+    build_binding(
+      component="transformer",
+      shell=_toy_shell(),
+      config=_toy_config(),
+      source_index=index,
+      exact_plan=bad_fingerprint,
+    )
+  with pytest.raises(ValueError, match="fingerprint mismatch"):
+    build_binding(
+      component="transformer",
+      shell=_toy_shell(dim=64),
+      config=_toy_config(),
+      source_index=index,
+      exact_plan=plan,
+    )
+  expanded_shell = _toy_shell()
+  expanded_shell.new_eligible = nn.Linear(32, 32, device="meta", dtype=torch.bfloat16)
+  with pytest.raises(ValueError, match="candidate set changed"):
+    build_binding(
+      component="transformer",
+      shell=expanded_shell,
+      config=_toy_config(),
+      source_index=index,
+      exact_plan=plan,
+    )
+
+  incomplete = json.loads(json.dumps(plan))
+  incomplete["candidate_layers"] = sorted([*names, "blocks.0.attn.fused_qkv"])
+  with pytest.raises(ValueError, match="incomplete or fused"):
+    build_binding(
+      component="transformer",
+      shell=_toy_shell(),
+      config=_toy_config(),
+      source_index=index,
+      exact_plan=incomplete,
+    )
+  with pytest.raises(ValueError, match="does not support fused projections"):
+    build_binding(
+      component="transformer",
+      shell=_toy_shell(),
+      config=_toy_config(),
+      source_index=index,
+      tp_size=2,
+      tp_plan={
+        "tp_size": 2,
+        "layers": {},
+        "fused_projections": [{
+          "target_path": "blocks.0.attn.fused_qkv"
+        }],
+      },
+      exact_plan=plan,
+    )
+
+  plan_path = tmp_path / "plan.json"
+  plan_path.write_text(json.dumps(plan), encoding="utf-8")
+  assert load_streaming_exact_plan(plan_path)["low_layers"] == dict(sorted(low.items()))
+  duplicate = json.dumps(plan).replace('"match": "exact"', '"match": "exact", "match": "exact"')
+  plan_path.write_text(duplicate, encoding="utf-8")
+  with pytest.raises(ValueError, match="Duplicate JSON key"):
+    load_streaming_exact_plan(plan_path)
 
 
 def test_exact_targets_require_complete_multi_component_coverage() -> None:
@@ -1494,6 +1691,53 @@ def test_streaming_resume_completed_orphan_and_partial_readback(tmp_path: Path) 
   }
   journal_before = (component_dir / "streaming_journal.json").read_bytes()
 
+  # Direct completed-state coverage: no --resume must not be reported as a resume invocation.
+  from cache_dit.quantization.streaming.runner import (
+    ResourceMonitor,
+    _convert_one_component,
+    _prepare_component,
+  )
+
+  info = _prepare_component(
+    name="transformer",
+    cls=StreamingToyTransformer,
+    component_dir=root / "transformer",
+    config=_toy_config(),
+  )
+  completed_binding = build_binding(
+    component="transformer",
+    shell=info["shell"],
+    config=_toy_config(),
+    source_index=info["source_index"],
+    component_config_digest=info["component_config_digest"],
+  )
+  completed_journal = StreamingJournal.load(component_dir)
+  no_resume_report = _convert_one_component(
+    component="transformer",
+    component_dir=component_dir,
+    shell=info["shell"],
+    class_ref=info["class_ref"],
+    component_config=info["config"],
+    config=_toy_config(),
+    binding=completed_binding,
+    source_index=info["source_index"],
+    state={
+      "existing_keys": completed_journal.existing_keys(),
+      "completed": True,
+      "journal": completed_journal,
+      "adopted_files": 0,
+    },
+    device=torch.device("cuda", 0),
+    shard_size_bytes=64,
+    journal_tp_size=1,
+    journal_tp_rank=0,
+    resume=False,
+    monitor=ResourceMonitor(torch.device("cuda", 0)),
+    rank=0,
+    resume_check_seconds=0.0,
+  )
+  assert no_resume_report["resume_invocations"] == 0
+
   # Completed resume skips every job (zero quantization calls) and keeps shards intact.
   completed, results, _ = _run_worker(tmp_path,
                                       root,
@@ -1511,6 +1755,7 @@ def test_streaming_resume_completed_orphan_and_partial_readback(tmp_path: Path) 
   report = _read_json(component_dir / "streaming_report.rank0.json")
   assert report["completed_by_resume"] is True
   assert report["resumed"] is True
+  assert report["resume_invocations"] == 1
   assert (component_dir / "streaming_journal.json").read_bytes() == journal_before
   assert {
     path.name: (path.stat().st_size, path.stat().st_mtime_ns)
@@ -2051,6 +2296,111 @@ def test_streaming_exact_targets_tp1(tmp_path: Path) -> None:
   assert "proj_out.weight" in index["tensors"]
   assert "proj_out.bias" in index["tensors"]
   assert "blocks.0.attn.to_q.weight" in index["tensors"]
+
+
+@requires_gpu2
+def test_streaming_ap_exact_plan_tp2_load_resources_and_resume(tmp_path: Path) -> None:
+  """The real TP2 CLI replays mixed plans and emits auditable rank/aggregate resources."""
+
+  root = tmp_path / "model"
+  _write_source_model(root, dim=32, hidden=48, heads=2)
+  names = [
+    "blocks.0.attn.to_q", "blocks.0.attn.to_k", "blocks.0.attn.to_v", "blocks.0.attn.to_out",
+    "blocks.0.mlp.fc1", "blocks.0.mlp.fc2", "proj_in", "proj_out"
+  ]
+  high = {"proj_in": "float8_weight_only", "proj_out": "bf16"}
+  low = {name: "float8_per_row" for name in names if name not in high}
+  plan = {
+    "format_version": 1,
+    "match": "exact",
+    "model": {
+      "class": "tests.quantization._streaming_toy:StreamingToyTransformer",
+      "candidate_fingerprint": "3bbf165a0323b91482a1507aee714827c4f3637acc56de54c668f5fc2211d280",
+    },
+    "low_quant_type": "float8_per_row",
+    "high_layers": high,
+    "low_layers": low,
+    "candidate_layers": sorted(names),
+    "supported_low_layers": sorted(names),
+    "topology": {
+      "world_size": 1
+    },
+    "report": {
+      "policy": "observer"
+    },
+  }
+  plan_path = tmp_path / "exact.json"
+  plan_path.write_text(json.dumps(plan), encoding="utf-8")
+  env = {
+    "QCFG": "float8_per_row,backend=cache_dit,regional_quantize=false",
+    "SHARD": "512",
+    "LOAD": "1",
+    "ALLOWLIST_EXTRA": TOY_ALLOWLIST,
+    "EXACT_PLAN_JSON": str(plan_path),
+  }
+  completed, results, _ = _run_worker(tmp_path, root, tp=2, env=env, tag="ap_exact_tp2")
+  assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+  assert all(result["ok"] is True for result in results)
+  assert all(result["stream_output"]["shape"] == [2, 5, 32] for result in results)
+  reports = []
+  for rank in range(2):
+    component_dir = _component_dir(root, 2, rank)
+    manifest = _read_json(component_dir / "component_manifest.json")
+    assert manifest["auto_precision"]["high_layers"] == high
+    assert set(manifest["native_layers"]) == set(low) | {"proj_in"}
+    report = _read_json(component_dir / f"streaming_report.rank{rank}.json")
+    assert report["source_bytes"] > report["rank_local_source_bytes"] > 0
+    assert report["target_bytes"] == report["output_bytes"] > 0
+    assert report["max_local_source_tensor_bytes"] > 0
+    assert report["max_local_target_tensor_bytes"] > 0
+    assert report["timing"]["source_io_seconds"] > 0
+    assert report["timing"]["output_io_seconds"] > 0
+    assert report["timing"]["quantization_seconds"] > 0
+    assert report["resume_invocations"] == 0
+    assert report["source_tree_copied"] is False
+    assert (report["actual_quantized_weight_ratio"] + report["actual_bf16_weight_ratio"] +
+            report["actual_fp32_weight_ratio"]) == pytest.approx(1.0)
+    reports.append(report)
+  aggregate = _read_json(root / "streaming_report.json")["components"]["transformer"]
+  assert aggregate["target_bytes"] == sum(report["target_bytes"] for report in reports)
+  assert aggregate["replicated_tensor_multiplier"] == pytest.approx(2.0)
+  assert aggregate["source_read_amplification"] > 1.0
+  assert aggregate["timing"]["quantization_seconds"] > 0
+  assert aggregate["provenance"]["backend"] == "CACHE_DIT"
+  assert aggregate["provenance"]["auto_precision"]["match"] == "exact"
+  assert aggregate["resume_invocations"] == 0
+  top_manifest = _read_json(root / "quant_manifest.json")
+  assert top_manifest["streaming_report"] == "streaming_report.json"
+
+  resumed_env = dict(env)
+  resumed_env["RESUME"] = "1"
+  resumed_env.pop("LOAD")
+  completed, results, _ = _run_worker(tmp_path,
+                                      root,
+                                      tp=2,
+                                      env=resumed_env,
+                                      tag="ap_exact_tp2_resume")
+  assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+  assert all(result["ok"] is True for result in results)
+  for rank in range(2):
+    report = _read_json(_component_dir(root, 2, rank) / f"streaming_report.rank{rank}.json")
+    assert report["completed_by_resume"] is True
+    assert report["resume_invocations"] == 1
+    assert report["timing"]["quantization_seconds"] == 0.0
+    assert report["timing"]["resume_check_seconds"] > 0
+
+  plan["report"]["policy"] = "fixed_role"
+  plan_path.write_text(json.dumps(plan), encoding="utf-8")
+  changed_env = dict(resumed_env)
+  changed_env["EXPECT_ERROR"] = "1"
+  completed, results, _ = _run_worker(tmp_path,
+                                      root,
+                                      tp=2,
+                                      env=changed_env,
+                                      tag="ap_exact_tp2_changed_plan")
+  assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+  assert all(result["ok"] is False for result in results)
+  assert all("config digest changed" in result["error"] for result in results)
 
 
 @requires_gpu2

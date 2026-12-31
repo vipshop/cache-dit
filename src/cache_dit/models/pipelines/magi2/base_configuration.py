@@ -6,7 +6,7 @@ rebuilt from a checkpoint or thin-artifact ``config.json`` without diffusers ``C
 magic. Defaults are the released architecture, not tunables: changing them makes the released
 weights unloadable.
 
-The formal network is not the 114B Preview network (``configuration.py`` in this package): it uses
+The base network is not the 114B Preview network (``configuration.py`` in this package): it uses
 64 query / 8 KV heads, a projected multi-head MoE with ``W_gate_up`` / ``W_down`` banks and a
 single FP32 mHC projection per branch.
 """
@@ -15,15 +15,15 @@ import dataclasses
 from typing import Any, Dict
 
 __all__ = [
-  "MAGI2_FORMAL_CONFIG",
-  "Magi2FormalConfig",
-  "Magi2FormalMoEConfig",
+  "MAGI2_BASE_CONFIG",
+  "Magi2BaseConfig",
+  "Magi2BaseMoEConfig",
 ]
 
 
 @dataclasses.dataclass(frozen=True)
-class Magi2FormalMoEConfig:
-  """Multi-head MoE settings of the formal MAGI-2 transformer.
+class Magi2BaseMoEConfig:
+  """Multi-head MoE settings of the base MAGI-2 transformer.
 
   :param num_heads: MoE heads; ``hidden_size`` of one head is split across them (16 in the release,
     so TP8 gives the two unpadded local heads FlashInfer requires).
@@ -82,7 +82,7 @@ class Magi2FormalMoEConfig:
     return payload
 
   @classmethod
-  def from_dict(cls, config: Dict[str, Any]) -> "Magi2FormalMoEConfig":
+  def from_dict(cls, config: Dict[str, Any]) -> "Magi2BaseMoEConfig":
     """Build a validated MoE config from a plain mapping.
 
     :param config: Canonical field names or the released ``moe_config`` aliases.
@@ -100,7 +100,7 @@ class Magi2FormalMoEConfig:
 
 
 @dataclasses.dataclass(frozen=True)
-class Magi2FormalConfig:
+class Magi2BaseConfig:
   """Architecture of the released 482B MAGI-2 transformer.
 
   :param num_layers: Transformer depth.
@@ -135,7 +135,7 @@ class Magi2FormalConfig:
   num_streams: int = 4
   sinkhorn_iterations: int = 20
   sinkhorn_epsilon: float = 1e-12
-  moe: Magi2FormalMoEConfig = dataclasses.field(default_factory=Magi2FormalMoEConfig)
+  moe: Magi2BaseMoEConfig = dataclasses.field(default_factory=Magi2BaseMoEConfig)
   packed_experts: bool = False
 
   @property
@@ -192,7 +192,7 @@ class Magi2FormalConfig:
       raise ValueError("MoE layer index is outside the transformer")
 
   def to_dict(self) -> Dict[str, Any]:
-    """Return a JSON-safe mapping of the whole formal config.
+    """Return a JSON-safe mapping of the whole base config.
 
     :returns: Plain dict (tuples become lists, nested MoE config becomes a dict).
     """
@@ -217,7 +217,7 @@ class Magi2FormalConfig:
     }
 
   @classmethod
-  def from_dict(cls, config: Dict[str, Any]) -> "Magi2FormalConfig":
+  def from_dict(cls, config: Dict[str, Any]) -> "Magi2BaseConfig":
     """Build a validated config from a plain mapping.
 
     Accepts the canonical :meth:`to_dict` keys, the released ``config.json`` aliases
@@ -243,8 +243,8 @@ class Magi2FormalConfig:
     if moe is None and isinstance(moe_config, dict):
       moe = dict(moe_config)
     if isinstance(moe, dict):
-      config["moe"] = Magi2FormalMoEConfig.from_dict(moe)
-    elif isinstance(moe, Magi2FormalMoEConfig):
+      config["moe"] = Magi2BaseMoEConfig.from_dict(moe)
+    elif isinstance(moe, Magi2BaseMoEConfig):
       pass
     else:
       config.pop("moe", None)
@@ -257,4 +257,4 @@ class Magi2FormalConfig:
     return instance
 
 
-MAGI2_FORMAL_CONFIG = Magi2FormalConfig()
+MAGI2_BASE_CONFIG = Magi2BaseConfig()

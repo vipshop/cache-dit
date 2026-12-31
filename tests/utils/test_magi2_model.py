@@ -72,31 +72,31 @@ def test_i2va_example_requires_a_reference_still():
     magi2_i2va_model(_args())
 
 
-def test_magi2_formal_runtime_is_present():
-  """Baseline absence guard: formal MAGI-2 runtime and packed modules must exist."""
+def test_magi2_base_runtime_is_present():
+  """Baseline absence guard: base MAGI-2 runtime and packed modules must exist."""
 
   import importlib.util
   import torch
 
   for module_name in (
-      "cache_dit.models.pipelines.magi2.formal_configuration",
-      "cache_dit.models.pipelines.magi2.formal_layers",
-      "cache_dit.models.pipelines.magi2.formal_transformer",
-      "cache_dit.models.pipelines.magi2.formal_binding",
-      "cache_dit.distributed.transformers.magi2_formal",
+      "cache_dit.models.pipelines.magi2.base_configuration",
+      "cache_dit.models.pipelines.magi2.base_layers",
+      "cache_dit.models.pipelines.magi2.base_transformer",
+      "cache_dit.models.pipelines.magi2.base_binding",
+      "cache_dit.distributed.transformers.magi2_base",
       "cache_dit.quantization.magi2_packed",
   ):
     assert importlib.util.find_spec(module_name) is not None, module_name
 
-  from cache_dit.models.pipelines.magi2.formal_configuration import Magi2FormalConfig
-  from cache_dit.models.pipelines.magi2.formal_transformer import Magi2FormalTransformerBlock
+  from cache_dit.models.pipelines.magi2.base_configuration import Magi2BaseConfig
+  from cache_dit.models.pipelines.magi2.base_transformer import Magi2BaseTransformerBlock
 
-  config = Magi2FormalConfig()
+  config = Magi2BaseConfig()
   assert config.hidden_size == 6144 and config.num_layers == 40
-  assert issubclass(Magi2FormalTransformerBlock, torch.nn.Module)
+  assert issubclass(Magi2BaseTransformerBlock, torch.nn.Module)
 
 
-def test_preview_semantics_are_distinct_from_formal_semantics():
+def test_preview_semantics_are_distinct_from_base_semantics():
   """Preview negative cases: offset RMSNorm, interleaved SwiGLU, 2-D sinks, EMA router bias."""
 
   import torch
@@ -110,8 +110,8 @@ def test_preview_semantics_are_distinct_from_formal_semantics():
     Magi2PreviewConfig,
   )
 
-  assert not hasattr(preview_transformer, "Magi2FormalTransformerBlock")
-  assert not hasattr(preview_layers, "Magi2FormalMultiHeadMoE")
+  assert not hasattr(preview_transformer, "Magi2BaseTransformerBlock")
+  assert not hasattr(preview_layers, "Magi2BaseMultiHeadMoE")
 
   norm = preview_layers.MultiModalityRMSNorm(4)
   assert torch.equal(norm.weight, torch.zeros(4))

@@ -1,4 +1,4 @@
-"""Packed NVFP4 protocol tests for the formal 482B MAGI-2 MoE.
+"""Packed NVFP4 protocol tests for the base 482B MAGI-2 MoE.
 
 Covers the whole-directory FlashInfer provenance (manifest == code constants == installed
 actual), packed schema tampering, tensor validation (missing/extra/meta/non-contiguous/misaligned),
@@ -11,6 +11,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import sys
 import tempfile
@@ -20,8 +21,8 @@ from pathlib import Path
 import pytest
 import torch
 
-from cache_dit.models.pipelines.magi2.formal_configuration import Magi2FormalMoEConfig
-from cache_dit.models.pipelines.magi2.formal_layers import Magi2FormalMultiHeadMoE
+from cache_dit.models.pipelines.magi2.base_configuration import Magi2BaseMoEConfig
+from cache_dit.models.pipelines.magi2.base_layers import Magi2BaseMultiHeadMoE
 from cache_dit.models.pipelines.magi2.parallel import Magi2ParallelGroup, reset_magi2_groups
 from cache_dit.quantization import magi2_packed as mp
 from cache_dit.quantization.shard import iter_quantizable_linears
@@ -87,9 +88,9 @@ def _empty_payload():
 
 
 def _packed_shell(tp_group=None):
-  config = Magi2FormalMoEConfig()
+  config = Magi2BaseMoEConfig()
   group = tp_group or Magi2ParallelGroup(None, 8, 0, replicated_sequence=True)
-  return Magi2FormalMultiHeadMoE(config, 8192, tp_group=group, packed=True)
+  return Magi2BaseMultiHeadMoE(config, 8192, tp_group=group, packed=True)
 
 
 def _tamper(entry, path, value):
@@ -394,13 +395,13 @@ def test_from_packed_geometry_adoption_and_error_paths(monkeypatch):
     mp.from_packed(other, entry, payload, weights_cls=_stub_cls, allow_unverified=True)
 
   # Shell mutations that indicate generic quantization or wrong mode are rejected.
-  reference = Magi2FormalMultiHeadMoE(Magi2FormalMoEConfig(),
-                                      8192,
-                                      tp_group=Magi2ParallelGroup(None, 8, 0, True),
-                                      packed=False)
+  reference = Magi2BaseMultiHeadMoE(Magi2BaseMoEConfig(),
+                                    8192,
+                                    tp_group=Magi2ParallelGroup(None, 8, 0, True),
+                                    packed=False)
   with pytest.raises(ValueError, match="packed=True"):
     mp.from_packed(reference, entry, payload, weights_cls=_stub_cls, allow_unverified=True)
-  with pytest.raises(ValueError, match="Magi2FormalMultiHeadMoE"):
+  with pytest.raises(ValueError, match="Magi2BaseMultiHeadMoE"):
     mp.from_packed(torch.nn.Linear(2, 2),
                    entry,
                    payload,
@@ -867,33 +868,33 @@ def test_sm120_d512_packed_round_trip():
   assert peak_user < 12.0
 
 
-def _formal_streaming_binding(tp_rank=0, tp_size=8):
-  """Build a metadata-only one-MoE-layer fixture with the full formal D512 geometry."""
+def _base_streaming_binding(tp_rank=0, tp_size=8):
+  """Build a metadata-only one-MoE-layer fixture with the full base D512 geometry."""
 
-  from cache_dit.models.pipelines.magi2.formal_configuration import Magi2FormalConfig
-  from cache_dit.models.pipelines.magi2.formal_transformer import Magi2FormalTransformer
+  from cache_dit.models.pipelines.magi2.base_configuration import Magi2BaseConfig
+  from cache_dit.models.pipelines.magi2.base_transformer import Magi2BaseTransformer
   from cache_dit.quantization.config import QuantizeConfig
   from cache_dit.quantization.streaming.binding import SourceTensor, SourceWeightIndex
   from cache_dit.quantization.streaming.magi2 import build_magi2_binding
 
-  moe = dataclasses.replace(Magi2FormalMoEConfig(), layers=(0, ))
+  moe = dataclasses.replace(Magi2BaseMoEConfig(), layers=(0, ))
   config = dataclasses.replace(
-    Magi2FormalConfig(),
+    Magi2BaseConfig(),
     num_layers=1,
     multimodal_layers=(),
     moe=moe,
     packed_experts=True,
   )
   with torch.device("meta"):
-    shell = Magi2FormalTransformer(config)
-  from cache_dit.models.pipelines.magi2.formal_binding import expected_formal_source_shapes
+    shell = Magi2BaseTransformer(config)
+  from cache_dit.models.pipelines.magi2.base_binding import expected_base_source_shapes
 
   tensors = {
     key: SourceTensor(key, "model.safetensors", shape, str(dtype))
-    for key, (shape, dtype) in expected_formal_source_shapes(config).items()
+    for key, (shape, dtype) in expected_base_source_shapes(config).items()
   }
   index = SourceWeightIndex(
-    Path("/formal-source-metadata"),
+    Path("/base-source-metadata"),
     tensors,
     ("model.safetensors", ),
     {"model.safetensors": (1, 0)},
@@ -907,16 +908,16 @@ def _formal_streaming_binding(tp_rank=0, tp_size=8):
     source_index=index,
     tp_size=tp_size,
     tp_rank=tp_rank,
-    component_config_digest="formal-config",
+    component_config_digest="base-config",
   )
   return config, shell, quantize_config, binding
 
 
-def test_formal_streaming_binding_has_rank_invariant_digest_and_local_geometry():
-  """Formal jobs share digests but expose rank/head/source rows to cross-rank geometry checks."""
+def test_base_streaming_binding_has_rank_invariant_digest_and_local_geometry():
+  """Base jobs share digests but expose rank/head/source rows to cross-rank geometry checks."""
 
-  _config, _shell, _quantize_config, rank0 = _formal_streaming_binding(0)
-  _config, _shell, _quantize_config, rank3 = _formal_streaming_binding(3)
+  _config, _shell, _quantize_config, rank0 = _base_streaming_binding(0)
+  _config, _shell, _quantize_config, rank3 = _base_streaming_binding(3)
   assert rank0.structural_digests() == rank3.structural_digests()
   assert rank0.geometry_summary() != rank3.geometry_summary()
   assert rank0.expected_geometry(3) == rank3.geometry_summary()
@@ -932,12 +933,72 @@ def test_formal_streaming_binding_has_rank_invariant_digest_and_local_geometry()
   assert "weight_file" not in rank0.packed_layers[path]
   assert len(rank0.target_specs) == len(rank0.geometry_summary()) + 6
   with pytest.raises(ValueError, match="tp=8"):
-    _formal_streaming_binding(0, tp_size=4)
+    _base_streaming_binding(0, tp_size=4)
 
 
-def test_formal_streaming_direct_load_crosses_shards_without_prepare_or_bf16_banks(
+def test_base_streaming_resource_report_counts_router_as_fp32():
+  """Packed expert weights, BF16 weights and the FP32 router use disjoint exact counts."""
+
+  from cache_dit.models.pipelines.magi2.base_binding import expected_base_source_shapes
+  from cache_dit.models.pipelines.magi2.base_configuration import Magi2BaseConfig
+  from cache_dit.quantization.streaming.binding import CopyJob, SourceTensor, SourceWeightIndex
+  from cache_dit.quantization.streaming.magi2 import Magi2PackedJob
+  from cache_dit.quantization.streaming.runner import _conversion_resource_report
+
+  config, _shell, quantize_config, binding = _base_streaming_binding(0)
+  assert isinstance(config, Magi2BaseConfig)
+  tensors = {
+    key: SourceTensor(key, "model.safetensors", shape, str(dtype))
+    for key, (shape, dtype) in expected_base_source_shapes(config).items()
+  }
+  index = SourceWeightIndex(
+    Path("/base-source-metadata"),
+    tensors,
+    ("model.safetensors", ),
+    {"model.safetensors": (1, 0)},
+    None,
+  )
+  report = _conversion_resource_report(
+    binding,
+    index,
+    quantize_config,
+    torch.device("cpu"),
+    types.SimpleNamespace(output_bytes=0),
+    source_io_seconds=0.0,
+    output_io_seconds=0.0,
+    resume_verify_io_seconds=0.0,
+    quantization_seconds=0.0,
+    resume_check_seconds=0.0,
+  )
+  quantized = 0
+  bf16 = 0
+  fp32 = 0
+  router = 0
+  for job in binding.jobs:
+    if isinstance(job, Magi2PackedJob):
+      for record in job.sources:
+        count = math.prod(record.target_shape)
+        if record.target_key.endswith(("W_gate_up", "W_down")):
+          quantized += count
+        elif record.target_key.endswith("router.weight"):
+          router += count
+    elif isinstance(job, CopyJob) and job.record.target_key.endswith(".weight"):
+      count = math.prod(job.record.target_shape)
+      if job.record.target_dtype == "torch.bfloat16":
+        bf16 += count
+      elif job.record.target_dtype == "torch.float32":
+        fp32 += count
+  fp32 += router
+  assert router > 0
+  assert report["quantized_weight_params"] == quantized
+  assert report["bf16_weight_params"] == bf16
+  assert report["fp32_weight_params"] == fp32
+  assert report["provenance"]["packed_quantization"] == "nvfp4"
+
+
+def test_base_streaming_direct_load_crosses_shards_without_prepare_or_bf16_banks(
     monkeypatch, tmp_path):
-  """Read/hash the real formal packed layout once and assemble only its seven local tensors."""
+  """Read/hash the real base packed layout once and assemble only its seven local tensors."""
 
   from cache_dit.quantization import dispatch
   from cache_dit.quantization.streaming.journal import StreamingJournal, write_index
@@ -946,9 +1007,9 @@ def test_formal_streaming_direct_load_crosses_shards_without_prepare_or_bf16_ban
   from cache_dit.quantization.streaming.runner import _write_component_artifacts
   from cache_dit.quantization.streaming.writer import ShardedSafetensorsWriter
   from cache_dit.quantization.serialization import _class_ref
-  from cache_dit.models.pipelines.magi2.formal_transformer import Magi2FormalTransformer
+  from cache_dit.models.pipelines.magi2.base_transformer import Magi2BaseTransformer
 
-  config, shell, quantize_config, binding = _formal_streaming_binding(0)
+  config, shell, quantize_config, binding = _base_streaming_binding(0)
   shell.shard_for_tp(Magi2ParallelGroup(None, 8, 0, replicated_sequence=True))
   component_dir = tmp_path / "rank0"
   component_dir.mkdir()
@@ -986,7 +1047,7 @@ def test_formal_streaming_direct_load_crosses_shards_without_prepare_or_bf16_ban
     component="transformer",
     component_dir=component_dir,
     shell=shell,
-    class_ref=_class_ref(Magi2FormalTransformer),
+    class_ref=_class_ref(Magi2BaseTransformer),
     component_config=config.to_dict(),
     config=quantize_config,
     binding=binding,
@@ -1004,7 +1065,7 @@ def test_formal_streaming_direct_load_crosses_shards_without_prepare_or_bf16_ban
   monkeypatch.setattr(mp, "pack_sm120_nvfp4_experts", _forbidden)
   monkeypatch.setattr(dispatch, "quantize", _forbidden)
   with torch.device("meta"):
-    packed_shell = Magi2FormalTransformer.from_config(config.to_dict())
+    packed_shell = Magi2BaseTransformer.from_config(config.to_dict())
   spy = _AllocSpy()
   with spy:
     loaded = load_magi2_packed_component(
@@ -1034,7 +1095,7 @@ def test_formal_streaming_direct_load_crosses_shards_without_prepare_or_bf16_ban
   index["tensors"]["block.layers.0.attention.linear_g.weight"]["dtype"] = "torch.bfloat16"
   index_path.write_text(json.dumps(index), encoding="utf-8")
   with torch.device("meta"):
-    invalid_shell = Magi2FormalTransformer.from_config(config.to_dict())
+    invalid_shell = Magi2BaseTransformer.from_config(config.to_dict())
   with pytest.raises(ValueError, match="inconsistent byte size"):
     load_magi2_packed_component(
       invalid_shell,
@@ -1048,8 +1109,8 @@ def test_formal_streaming_direct_load_crosses_shards_without_prepare_or_bf16_ban
   assert invalid_shell.block._is_tp_sharded is False
 
 
-def test_formal_streaming_metadata_requires_exact_fp32_dtype():
-  """Formal loader metadata never applies the generic native float-to-BF16 compatibility rule."""
+def test_base_streaming_metadata_requires_exact_fp32_dtype():
+  """Base loader metadata never applies the generic native float-to-BF16 compatibility rule."""
 
   from cache_dit.quantization.streaming.magi2 import _validate_loaded_metadata
 
@@ -1064,17 +1125,17 @@ def test_formal_streaming_metadata_requires_exact_fp32_dtype():
     )
 
 
-def _write_formal_tp8_source(root):
-  """Write a one-layer formal source with full D512 banks, filled with finite constants."""
+def _write_base_tp8_source(root):
+  """Write a one-layer base source with full D512 banks, filled with finite constants."""
 
   from safetensors.torch import save_file
 
-  from cache_dit.models.pipelines.magi2.formal_binding import expected_formal_source_shapes
-  from cache_dit.models.pipelines.magi2.formal_configuration import Magi2FormalConfig
+  from cache_dit.models.pipelines.magi2.base_binding import expected_base_source_shapes
+  from cache_dit.models.pipelines.magi2.base_configuration import Magi2BaseConfig
 
-  moe = dataclasses.replace(Magi2FormalMoEConfig(), layers=(0, ))
+  moe = dataclasses.replace(Magi2BaseMoEConfig(), layers=(0, ))
   config = dataclasses.replace(
-    Magi2FormalConfig(),
+    Magi2BaseConfig(),
     num_layers=1,
     multimodal_layers=(),
     moe=moe,
@@ -1082,7 +1143,7 @@ def _write_formal_tp8_source(root):
   transformer = root / "transformer"
   transformer.mkdir(parents=True)
   state = {}
-  for key, (shape, dtype) in expected_formal_source_shapes(config).items():
+  for key, (shape, dtype) in expected_base_source_shapes(config).items():
     tensor = torch.empty(shape, dtype=dtype)
     tensor.fill_(0.01)
     state[key] = tensor
@@ -1090,25 +1151,25 @@ def _write_formal_tp8_source(root):
   (transformer / "config.json").write_text(json.dumps(config.to_dict()), encoding="utf-8")
   (root / "model_index.json").write_text(json.dumps({
     "_class_name":
-    "Magi2FormalPipeline",
+    "Magi2BasePipeline",
     "transformer": [
-      "cache_dit.models.pipelines.magi2.formal_transformer",
-      "Magi2FormalTransformer",
+      "cache_dit.models.pipelines.magi2.base_transformer",
+      "Magi2BaseTransformer",
     ],
   }),
                                          encoding="utf-8")
   return config
 
 
-def _formal_tp8_streaming_worker(rank, world_size, root):
-  """Convert and reload one formal rank, then compare against an independent packed reference."""
+def _base_tp8_streaming_worker(rank, world_size, root):
+  """Convert and reload one base rank, then compare against an independent packed reference."""
 
   import traceback
   from types import SimpleNamespace
 
   import torch.distributed as dist
 
-  from cache_dit.models.pipelines.magi2.formal_transformer import Magi2FormalTransformer
+  from cache_dit.models.pipelines.magi2.base_transformer import Magi2BaseTransformer
   from cache_dit.quantization import dispatch
   from cache_dit.quantization.config import QuantizeConfig
   from cache_dit.quantization.serialization import load_quantized_pipeline_components
@@ -1217,10 +1278,10 @@ def _formal_tp8_streaming_worker(rank, world_size, root):
       assert loaded.packed_experts is True
       assert list(loaded.layers[0].mlp.moe_mlp.parameters()) == []
 
-      source_config = Magi2FormalTransformer.load_config(root / "transformer")
+      source_config = Magi2BaseTransformer.load_config(root / "transformer")
       source_config["packed_experts"] = True
       with torch.device("meta"):
-        reference = Magi2FormalTransformer.from_config(source_config)
+        reference = Magi2BaseTransformer.from_config(source_config)
       source_index = SourceWeightIndex.load(root / "transformer")
       binding = build_magi2_binding(
         component="transformer",
@@ -1317,21 +1378,21 @@ def _formal_tp8_streaming_worker(rank, world_size, root):
       dist.destroy_process_group()
 
 
-def test_formal_tp8_streaming_conversion_direct_load_and_forward(tmp_path):
-  """Eight SM120 ranks convert, directly reload, and bitwise-match a packed formal reference."""
+def test_base_tp8_streaming_conversion_direct_load_and_forward(tmp_path):
+  """Eight SM120 ranks convert, directly reload, and bitwise-match a packed base reference."""
 
   if os.environ.get("CACHE_DIT_MAGI2_GPU_TESTS") != "1":
     pytest.skip("MAGI-2 GPU tests are opt-in; set CACHE_DIT_MAGI2_GPU_TESTS=1 to run")
   if torch.cuda.device_count() < 8:
-    pytest.skip("formal packed streaming TP8 requires eight CUDA devices")
+    pytest.skip("base packed streaming TP8 requires eight CUDA devices")
   available, reason = _fixed_flashinfer_available()
   if not available:
     pytest.skip(reason)
   os.environ["MASTER_ADDR"] = "127.0.0.1"
   os.environ["MASTER_PORT"] = "29734"
-  _write_formal_tp8_source(tmp_path)
+  _write_base_tp8_source(tmp_path)
   torch.multiprocessing.spawn(
-    _formal_tp8_streaming_worker,
+    _base_tp8_streaming_worker,
     args=(8, tmp_path),
     nprocs=8,
     join=True,
@@ -1343,7 +1404,7 @@ def test_formal_tp8_streaming_conversion_direct_load_and_forward(tmp_path):
   assert all(item["load_and_forward"]["bitwise_forward_parity"] for item in results)
   assert all(item["load_and_forward"]["prepare_quantize_densify_calls"] == 0 for item in results)
   print(
-    "[formal TP8 streaming] ranks=8 bitwise_parity=true "
+    "[base TP8 streaming] ranks=8 bitwise_parity=true "
     f"load_rss_peak_gib={max(item['load_and_forward']['cpu_peak_rss_bytes'] for item in results) / 2 ** 30:.2f} "
     f"load_cuda_peak_gib={max(item['load_and_forward']['cuda_peak_allocated_bytes'] for item in results) / 2 ** 30:.2f}"
   )

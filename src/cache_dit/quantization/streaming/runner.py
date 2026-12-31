@@ -6,6 +6,7 @@ import copy
 import errno
 import importlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -41,6 +42,7 @@ from .journal import (
   StreamingJournal,
   canonical_digest,
   read_json_strict,
+  tensor_nbytes,
   write_index,
   write_json_atomic,
 )
@@ -48,8 +50,8 @@ from .magi2 import (
   Magi2ComponentBinding,
   Magi2PackedJob,
   build_magi2_binding,
-  is_magi2_formal_class,
-  is_magi2_formal_shell,
+  is_magi2_base_class,
+  is_magi2_base_shell,
 )
 
 logger = init_logger(__name__)
@@ -77,6 +79,7 @@ class SourceReader:
     self._file_name: str | None = None
     self._context: Any | None = None
     self._handle: Any | None = None
+    self.io_seconds = 0.0
 
   def _open(self, file_name: str) -> Any:
     if self._file_name == file_name and self._handle is not None:
@@ -105,6 +108,7 @@ class SourceReader:
   def read(self, key: str, slices: tuple[Any, ...]) -> torch.Tensor:
     """Read and concatenate the requested slices of one source tensor."""
 
+    started = time.monotonic()
     if not slices:
       raise ValueError(f"Binding for source tensor {key!r} has no slices.")
     parts: list[torch.Tensor] = []
@@ -131,10 +135,13 @@ class SourceReader:
         raise ValueError(f"Cannot read source tensor {key!r} from {item.file!r}: {exc}") from exc
       parts.append(part)
     if len(parts) == 1:
-      return parts[0]
-    if not all(item.row_range is not None and item.col_range is None for item in slices):
-      raise ValueError(f"Binding for source tensor {key!r} concatenates non-row slices.")
-    return torch.cat(parts, dim=0)
+      result = parts[0]
+    else:
+      if not all(item.row_range is not None and item.col_range is None for item in slices):
+        raise ValueError(f"Binding for source tensor {key!r} concatenates non-row slices.")
+      result = torch.cat(parts, dim=0)
+    self.io_seconds += time.monotonic() - started
+    return result
 
   def read_bytes(self, key: str, slices: tuple[Any, ...]) -> int:
     """Estimate source payload bytes read through ``safe_open.get_slice``."""
@@ -209,6 +216,7 @@ class ExistingOutputReader:
     self._file_name: str | None = None
     self._context: Any | None = None
     self._handle: Any | None = None
+    self.io_seconds = 0.0
 
   def _open(self, file_name: str) -> Any:
     if self._file_name == file_name and self._handle is not None:
@@ -235,11 +243,14 @@ class ExistingOutputReader:
     if file_name is None:
       raise ValueError(f"Existing streaming tensor {key!r} is not recorded in the journal.")
     handle = self._open(file_name)
+    started = time.monotonic()
     try:
-      return handle.get_tensor(key)
+      tensor = handle.get_tensor(key)
     except Exception as exc:
       raise ValueError(f"Cannot read existing streaming tensor {key!r} from {file_name!r}: "
                        f"{exc}") from exc
+    self.io_seconds += time.monotonic() - started
+    return tensor
 
 
 def _verify_existing_tensor(
@@ -502,6 +513,7 @@ def _quantized_job(
   existing_keys: set[str],
   existing_reader: ExistingOutputReader | None,
   shard_size_bytes: int,
+  timings: dict[str, float],
 ) -> None:
   from ..fp4.linear import NVFP4Linear, NVFP4WeightOnlyLinear
   from ..fp8.linear import QW8A8Linear, QW8A16Linear
@@ -541,6 +553,9 @@ def _quantized_job(
     assert gpu_bias is not None
     linear.bias = torch.nn.Parameter(gpu_bias, requires_grad=False)
   quant_type = job.quant_type or ""
+  if device.type == "cuda":
+    torch.cuda.synchronize(device)
+  started = time.monotonic()
   if quant_type == "float8_weight_only":
     module = QW8A16Linear.from_linear(linear, "per_row")
   elif quant_type in ("float8_per_row", "float8_per_tensor", "float8_per_block"):
@@ -550,6 +565,9 @@ def _quantized_job(
     module = layer_cls.from_linear(linear, weight_scale_search=job.weight_scale_search)
   else:
     raise ValueError(f"Unsupported streaming quant_type {quant_type!r}.")
+  if device.type == "cuda":
+    torch.cuda.synchronize(device)
+  timings["quantization_seconds"] += time.monotonic() - started
   del linear, gpu_weight, gpu_bias
 
   for record in job.records:
@@ -575,8 +593,9 @@ def _magi2_packed_job(
   existing_keys: set[str],
   existing_reader: ExistingOutputReader | None,
   shard_size_bytes: int,
+  timings: dict[str, float],
 ) -> None:
-  """Pack one rank-local formal MoE layer and emit its seven canonical tensors."""
+  """Pack one rank-local base MoE layer and emit its seven canonical tensors."""
 
   from .. import magi2_packed as packed_module
 
@@ -587,23 +606,29 @@ def _magi2_packed_job(
     source = reader.read(record.source_key, record.slices)
     if tuple(source.shape) != tuple(record.target_shape) or str(
         source.dtype) != record.target_dtype:
-      raise ValueError(f"Formal packed source {record.source_key!r} produced "
+      raise ValueError(f"Base packed source {record.source_key!r} produced "
                        f"{tuple(source.shape)}/{source.dtype}, expected "
                        f"{record.target_shape}/{record.target_dtype}.")
     local[record.target_key] = source.to(device=device).contiguous()
     del source
+  if device.type == "cuda":
+    torch.cuda.synchronize(device)
+  started = time.monotonic()
   payload = packed_module.pack_sm120_nvfp4_experts(
     local[f"{job.path}.W_gate_up"],
     local[f"{job.path}.W_down"],
     local[f"{job.path}.router.weight"],
     local[f"{job.path}.router.expert_bias"],
   )
+  if device.type == "cuda":
+    torch.cuda.synchronize(device)
+  timings["quantization_seconds"] += time.monotonic() - started
   del local
   packed_module.validate_magi2_packed_tensors(job.entry, payload)
   for target in job.targets:
     tensor = payload[target.payload_key]
     if tuple(tensor.shape) != target.shape or str(tensor.dtype) != target.dtype:
-      raise ValueError(f"Formal packed output {target.key!r} has {tuple(tensor.shape)}/"
+      raise ValueError(f"Base packed output {target.key!r} has {tuple(tensor.shape)}/"
                        f"{tensor.dtype}, expected {target.shape}/{target.dtype}.")
     _emit_tensor(writer, existing_reader, existing_keys, target.key, tensor)
   del tensor, payload
@@ -662,6 +687,150 @@ def _copy_job(
   del tensor
 
 
+def _conversion_resource_report(
+  binding: ComponentBinding,
+  source_index: SourceWeightIndex,
+  config: QuantizeConfig,
+  device: torch.device,
+  journal: StreamingJournal,
+  *,
+  source_io_seconds: float,
+  output_io_seconds: float,
+  resume_verify_io_seconds: float,
+  quantization_seconds: float,
+  resume_check_seconds: float,
+) -> dict[str, Any]:
+  """Compute rank-local byte, weight-ratio, timing and backend provenance metrics."""
+
+  source_records = {}
+  for job in binding.jobs:
+    if isinstance(job, LinearJob):
+      records = job.records
+    elif isinstance(job, Magi2PackedJob):
+      records = job.sources
+    else:
+      records = (job.record, )
+    for record in records:
+      source_records.setdefault(record.source_key, record.slices)
+  metadata_reader = SourceReader(source_index)
+  local_sources = {
+    key: metadata_reader.read_bytes(key, slices)
+    for key, slices in source_records.items()
+  }
+  metadata_reader.close()
+  full_sources = {
+    key: tensor_nbytes(tensor.shape, tensor.dtype)
+    for key, tensor in source_index.tensors.items()
+  }
+  replicated = {key: value for key, value in local_sources.items() if value == full_sources[key]}
+  quantized_weights = 0
+  bf16_weights = 0
+  fp32_weights = 0
+  for job in binding.jobs:
+    if isinstance(job, LinearJob):
+      count = int(job.local_shape[0]) * int(job.local_shape[1])
+      if job.quant_type is not None:
+        quantized_weights += count
+      elif job.records[0].target_dtype == "torch.bfloat16":
+        bf16_weights += count
+      elif job.records[0].target_dtype == "torch.float32":
+        fp32_weights += count
+    elif isinstance(job, Magi2PackedJob):
+      for record in job.sources:
+        if record.target_key.endswith(("W_gate_up", "W_down")):
+          quantized_weights += math.prod(record.target_shape)
+        elif record.target_key.endswith("router.weight"):
+          fp32_weights += math.prod(record.target_shape)
+    elif job.record.target_key.endswith(".weight"):
+      count = math.prod(job.record.target_shape)
+      if job.record.target_dtype == "torch.bfloat16":
+        bf16_weights += count
+      elif job.record.target_dtype == "torch.float32":
+        fp32_weights += count
+  total_weights = quantized_weights + bf16_weights + fp32_weights
+  backend = getattr(config.backend, "name", str(config.backend))
+  provenance = {
+    "backend": backend,
+    "serialization": getattr(binding, "serialization", _serialization_kind(config)),
+    "device": str(device),
+  }
+  if device.type == "cuda" and torch.cuda.is_available():
+    major, minor = torch.cuda.get_device_capability(device)
+    provenance["arch"] = f"sm{major}{minor}"
+  if isinstance(binding, Magi2ComponentBinding):
+    entry = next(iter(binding.packed_layers.values()))
+    provenance.update({
+      "packed_backend": entry["packed"]["backend"],
+      "packed_quantization": entry["packed"]["quantization"],
+      "flashinfer_version": entry["flashinfer"]["flashinfer_version"],
+      "flashinfer_source_commit": entry["flashinfer"]["source_commit"],
+      "arch": entry["arch"],
+    })
+  if getattr(binding, "auto_precision", None) is not None:
+    provenance["auto_precision"] = {
+      "format_version": binding.auto_precision["format_version"],
+      "match": binding.auto_precision["match"],
+      "model_class": binding.auto_precision["model"]["class"],
+      "candidate_fingerprint": binding.auto_precision["model"]["candidate_fingerprint"],
+      "source_world_size": binding.auto_precision["topology"]["world_size"],
+    }
+  return {
+    "source_bytes":
+    sum(full_sources.values()),
+    "rank_local_source_bytes":
+    sum(local_sources.values()),
+    "target_bytes":
+    journal.output_bytes,
+    "source_tensor_count":
+    len(full_sources),
+    "rank_local_source_tensor_count":
+    len(local_sources),
+    "max_local_source_tensor_bytes":
+    max(local_sources.values(), default=0),
+    "max_local_source_job_bytes":
+    binding.max_source_read_bytes(),
+    "max_local_target_tensor_bytes":
+    max(
+      (tensor_nbytes(shape, dtype) for shape, dtype in binding.target_specs.values()),
+      default=0,
+    ),
+    "replicated_tensor_count":
+    len(replicated),
+    "replicated_source_bytes":
+    sum(replicated.values()),
+    "replicated_source_full_bytes":
+    sum(full_sources[key] for key in replicated),
+    "quantized_weight_params":
+    quantized_weights,
+    "bf16_weight_params":
+    bf16_weights,
+    "fp32_weight_params":
+    fp32_weights,
+    "actual_quantized_weight_ratio":
+    quantized_weights / total_weights if total_weights else 0.0,
+    "actual_bf16_weight_ratio":
+    bf16_weights / total_weights if total_weights else 0.0,
+    "actual_fp32_weight_ratio":
+    fp32_weights / total_weights if total_weights else 0.0,
+    "weight_ratio_scope":
+    "rank-local weight tensors; biases excluded; packed expert W_gate_up/W_down are quantized",
+    "source_tree_copied":
+    False,
+    "timing_scope":
+    "stage wall-time; includes reads, concatenation/copies, hashing and journal updates",
+    "timing": {
+      "source_io_seconds": source_io_seconds,
+      "output_io_seconds": output_io_seconds,
+      "resume_verify_io_seconds": resume_verify_io_seconds,
+      "io_seconds": source_io_seconds + output_io_seconds + resume_verify_io_seconds,
+      "quantization_seconds": quantization_seconds,
+      "resume_check_seconds": resume_check_seconds,
+    },
+    "provenance":
+    provenance,
+  }
+
+
 def _component_manifest(
   *,
   component: str,
@@ -705,6 +874,8 @@ def _component_manifest(
     manifest.pop("storage_dtypes")
   if binding.tp_plan is not None:
     manifest["tp_plan"] = dict(binding.tp_plan)
+  if getattr(binding, "auto_precision", None) is not None:
+    manifest["auto_precision"] = dict(binding.auto_precision)
   return manifest
 
 
@@ -757,6 +928,7 @@ def _convert_one_component(
   resume: bool,
   monitor: ResourceMonitor,
   rank: int,
+  resume_check_seconds: float,
 ) -> dict[str, Any]:
   from .writer import ShardedSafetensorsWriter
 
@@ -798,6 +970,10 @@ def _convert_one_component(
       int(state.get("adopted_files", 0)),
       "completed_by_resume":
       True,
+      "resume_invocations":
+      int(bool(resume)),
+      "recomputed_partial_jobs":
+      0,
       "quantized_layers":
       len(binding.native_layers) + len(getattr(binding, "packed_layers", {})),
       "packed_layers":
@@ -810,6 +986,19 @@ def _convert_one_component(
       "copy_tensors":
       sum(1 for job in binding.jobs if isinstance(job, CopyJob)),
     }
+    stats.update(
+      _conversion_resource_report(
+        binding,
+        source_index,
+        config,
+        device,
+        journal,
+        source_io_seconds=0.0,
+        output_io_seconds=0.0,
+        resume_verify_io_seconds=0.0,
+        quantization_seconds=0.0,
+        resume_check_seconds=resume_check_seconds,
+      ))
     stats["resources"] = monitor.finish()
     write_json_atomic(component_dir / report_name, stats)
     return stats
@@ -825,6 +1014,7 @@ def _convert_one_component(
       digests=binding.digests(),
     )
   existing_reader = ExistingOutputReader(journal, component_dir)
+  timings = {"quantization_seconds": 0.0}
   writer = ShardedSafetensorsWriter(
     component_dir,
     shard_size_bytes,
@@ -845,13 +1035,13 @@ def _convert_one_component(
         recomputed_partial_jobs += 1
       if isinstance(job, Magi2PackedJob):
         _magi2_packed_job(job, reader, writer, device, existing_keys, existing_reader,
-                          shard_size_bytes)
+                          shard_size_bytes, timings)
       elif isinstance(job, LinearJob):
         if job.quant_type is None:
           _bf16_job(job, reader, writer, existing_keys, existing_reader, shard_size_bytes)
         else:
           _quantized_job(job, reader, writer, device, existing_keys, existing_reader,
-                         shard_size_bytes)
+                         shard_size_bytes, timings)
       else:
         _copy_job(job, reader, writer, existing_keys, existing_reader, shard_size_bytes)
       monitor.sample()
@@ -902,6 +1092,8 @@ def _convert_one_component(
     int(state.get("adopted_files", 0)),
     "completed_by_resume":
     False,
+    "resume_invocations":
+    int(bool(resume)),
     "quantized_layers":
     len(binding.native_layers) + len(getattr(binding, "packed_layers", {})),
     "packed_layers":
@@ -914,6 +1106,19 @@ def _convert_one_component(
     "copy_tensors":
     sum(1 for job in binding.jobs if isinstance(job, CopyJob)),
   }
+  stats.update(
+    _conversion_resource_report(
+      binding,
+      source_index,
+      config,
+      device,
+      journal,
+      source_io_seconds=reader.io_seconds,
+      output_io_seconds=writer.io_seconds,
+      resume_verify_io_seconds=existing_reader.io_seconds,
+      quantization_seconds=timings["quantization_seconds"],
+      resume_check_seconds=resume_check_seconds,
+    ))
   stats["resources"] = monitor.finish()
   stats["elapsed_seconds"] = round(time.monotonic() - started, 4)
   write_json_atomic(component_dir / report_name, stats)
@@ -934,8 +1139,8 @@ def _prepare_component(
     raise FileNotFoundError(f"Component config not found: {config_path}")
   component_config = _load_component_config(cls, config_path)
   config_snapshot = copy.deepcopy(component_config)
-  formal = is_magi2_formal_class(cls)
-  if formal:
+  base = is_magi2_base_class(cls)
+  if base:
     config_snapshot = dict(config_snapshot)
     config_snapshot["packed_experts"] = True
   component_config_digest = canonical_digest(json.loads(json.dumps(dict(config_snapshot))))
@@ -945,7 +1150,7 @@ def _prepare_component(
   if not (hasattr(shell, "save_config")
           or hasattr(getattr(shell, "config", None), "save_pretrained")):
     raise TypeError(f"Component {name!r} ({cls.__name__}) does not expose a serializable config.")
-  if not formal:
+  if not base:
     shell = shell.to(dtype=torch.bfloat16)
   declare_repeated_blocks(shell)
   source_index = SourceWeightIndex.load(component_dir)
@@ -958,6 +1163,102 @@ def _prepare_component(
     "shell": shell,
     "source_index": source_index,
     "source_digest": source_index.digest(),
+  }
+
+
+def _aggregate_conversion_reports(
+  rank_stats: list[dict[str, Any]],
+  component_names: Sequence[str],
+) -> dict[str, Any]:
+  """Aggregate rank-local conversion reports without hiding replication or mixed precision."""
+
+  components = {}
+  for name in component_names:
+    reports = [stats[name] for stats in rank_stats]
+    source_bytes = reports[0]["source_bytes"]
+    if any(report["source_bytes"] != source_bytes for report in reports):
+      raise RuntimeError(f"Streaming source byte totals differ across ranks for {name!r}.")
+    quantized = sum(report["quantized_weight_params"] for report in reports)
+    bf16 = sum(report["bf16_weight_params"] for report in reports)
+    fp32 = sum(report["fp32_weight_params"] for report in reports)
+    total_weights = quantized + bf16 + fp32
+    replicated_full = reports[0]["replicated_source_full_bytes"]
+    replicated_local = sum(report["replicated_source_bytes"] for report in reports)
+    components[name] = {
+      "source_bytes":
+      source_bytes,
+      "rank_local_source_bytes":
+      sum(report["rank_local_source_bytes"] for report in reports),
+      "target_bytes":
+      sum(report["target_bytes"] for report in reports),
+      "source_read_amplification":
+      (sum(report["rank_local_source_bytes"]
+           for report in reports) / source_bytes if source_bytes else 1.0),
+      "replicated_tensor_multiplier":
+      (replicated_local / replicated_full if replicated_full else 1.0),
+      "max_local_source_tensor_bytes":
+      max(report["max_local_source_tensor_bytes"] for report in reports),
+      "max_local_source_job_bytes":
+      max(report["max_local_source_job_bytes"] for report in reports),
+      "max_local_target_tensor_bytes":
+      max(report["max_local_target_tensor_bytes"] for report in reports),
+      "quantized_weight_params":
+      quantized,
+      "bf16_weight_params":
+      bf16,
+      "fp32_weight_params":
+      fp32,
+      "actual_quantized_weight_ratio":
+      quantized / total_weights if total_weights else 0.0,
+      "actual_bf16_weight_ratio":
+      bf16 / total_weights if total_weights else 0.0,
+      "actual_fp32_weight_ratio":
+      fp32 / total_weights if total_weights else 0.0,
+      "resume_invocations":
+      sum(report["resume_invocations"] for report in reports),
+      "recomputed_partial_jobs":
+      sum(report["recomputed_partial_jobs"] for report in reports),
+      "peak": {
+        "host_rss_bytes":
+        max(report["resources"]["cpu_peak_rss_bytes"] for report in reports),
+        "host_anonymous_bytes":
+        max(report["resources"]["cpu_peak_anonymous_bytes"] for report in reports),
+        "host_file_backed_bytes":
+        max(report["resources"]["cpu_peak_file_backed_bytes"] for report in reports),
+        "cuda_allocated_bytes":
+        max(report["resources"]["cuda_peak_allocated_bytes"] for report in reports),
+        "cuda_reserved_bytes":
+        max(report["resources"]["cuda_peak_reserved_bytes"] for report in reports),
+      },
+      "timing_aggregation":
+      "rank-sum stage wall-time, not pipeline wall-clock",
+      "timing": {
+        key: sum(report["timing"][key] for report in reports)
+        for key in ("source_io_seconds", "output_io_seconds", "resume_verify_io_seconds",
+                    "io_seconds", "quantization_seconds", "resume_check_seconds")
+      },
+      "provenance":
+      reports[0]["provenance"],
+      "source_tree_copied":
+      False,
+      "per_rank": [{
+        "rank": report["rank"],
+        "source_bytes": report["rank_local_source_bytes"],
+        "output_bytes": report["target_bytes"],
+        "file_count": report["file_count"],
+        "resumed": report["resumed"],
+        "resume_invocations": report["resume_invocations"],
+      } for report in reports],
+    }
+  return {
+    "components":
+    components,
+    "total_output_bytes":
+    sum(component["target_bytes"] for component in components.values()),
+    "total_output_files":
+    sum(item["file_count"] for component in components.values() for item in component["per_rank"]),
+    "source_tree_copied":
+    False,
   }
 
 
@@ -1102,6 +1403,24 @@ def run_streaming_conversion(
       raise RuntimeError(f"Streaming native FP8/NVFP4 kernels require sm120, got sm"
                          f"{capability[0]}{capability[1]}.")
   resume = bool(getattr(args, "resume", False))
+  exact_plans = None
+  exact_plan_path = getattr(args, "auto_precision_plan", None)
+  if exact_plan_path is not None:
+    if exact_targets is not None:
+      raise ValueError("exact_targets and --auto-precision-plan cannot be combined.")
+    from .exact_plan import load_streaming_exact_plan
+
+    exact_plan = load_streaming_exact_plan(exact_plan_path)
+    components = _transformer_components(model_index)
+    if len(components) != 1:
+      raise ValueError("A standalone AP exact plan requires exactly one transformer component; "
+                       f"found {[name for name, _cls in components]}.")
+    name, cls = components[0]
+    expected_class = f"{cls.__module__}:{cls.__qualname__}"
+    if exact_plan["model"]["class"] != expected_class:
+      raise ValueError(f"AP exact plan targets {exact_plan['model']['class']!r}, not "
+                       f"{expected_class!r}.")
+    exact_plans = {name: exact_plan}
 
   # Phase A: resolve classes/configs/source indexes and meta shells locally, then synchronize.
   # Keep the locally built component infos outside the exchanged payload.
@@ -1119,10 +1438,16 @@ def run_streaming_conversion(
       info = _prepare_component(name=name, cls=cls, component_dir=component_dir, config=config)
       phase_a_infos[name] = info
       summary.append({
-        "name": name,
-        "class": info["class_ref"],
-        "source_digest": info["source_digest"],
-        "component_config_digest": info["component_config_digest"],
+        "name":
+        name,
+        "class":
+        info["class_ref"],
+        "source_digest":
+        info["source_digest"],
+        "component_config_digest":
+        info["component_config_digest"],
+        "auto_precision_digest":
+        (canonical_digest(exact_plans[name]) if exact_plans is not None else None),
       })
     return {"components": summary, "shard_size_bytes": shard_size_bytes}
 
@@ -1146,7 +1471,7 @@ def run_streaming_conversion(
   def _phase_b() -> dict[str, Any]:
     plans = {}
     for name, info in phase_a_infos.items():
-      if is_magi2_formal_shell(info["shell"]):
+      if is_magi2_base_shell(info["shell"]):
         from ...models.pipelines.magi2.parallel import Magi2ParallelGroup
 
         shell = info["shell"]
@@ -1176,7 +1501,11 @@ def run_streaming_conversion(
     for name, info in phase_a_infos.items():
       shell, plan = planned_shells[name]
       component_targets = exact_targets[name] if exact_targets is not None else None
-      if is_magi2_formal_shell(shell):
+      component_plan = exact_plans[name] if exact_plans is not None else None
+      if is_magi2_base_shell(shell):
+        if component_plan is not None:
+          raise ValueError("AP exact plans do not support MAGI grouped Linear or packed experts; "
+                           "the fixed base NVFP4 format must remain unchanged.")
         binding = build_magi2_binding(
           component=name,
           shell=shell,
@@ -1197,6 +1526,7 @@ def run_streaming_conversion(
           tp_size=tp_size,
           tp_rank=rank if tp_size > 1 else 0,
           exact_targets=component_targets,
+          exact_plan=component_plan,
           torch_dtype=torch.bfloat16,
           component_config_digest=info["component_config_digest"],
         )
@@ -1341,7 +1671,10 @@ def run_streaming_conversion(
       "available_bytes": free_bytes,
     }
 
+  monitor = ResourceMonitor(device)
+  resume_check_started = time.monotonic()
   _, gathered_d = _sync_phase(dist, world_size, "resume-check", _phase_d)
+  resume_check_seconds = time.monotonic() - resume_check_started
   required_total = sum(int(item["value"]["required_bytes"]) for item in gathered_d)
   free_bytes = min(int(item["value"]["available_bytes"]) for item in gathered_d)
   if free_bytes < required_total:
@@ -1352,7 +1685,6 @@ def run_streaming_conversion(
       f"({free_bytes / 2 ** 30:.2f} GiB).")
 
   # Phase E: actual bounded conversion (no collectives inside; errors sync at the end).
-  monitor = ResourceMonitor(device)
   conversion_result: dict[str, Any] = {}
 
   def _phase_e() -> dict[str, Any]:
@@ -1382,6 +1714,7 @@ def run_streaming_conversion(
         resume=resume,
         monitor=monitor,
         rank=rank,
+        resume_check_seconds=resume_check_seconds,
       )
       stats["class"] = info["class_ref"]
       stats["serialization"] = getattr(binding, "serialization", _serialization_kind(config))
@@ -1392,6 +1725,7 @@ def run_streaming_conversion(
 
   _, gathered_e = _sync_phase(dist, world_size, "conversion", _phase_e)
   rank_stats = [item["value"]["components"] for item in gathered_e]
+  resource_report = _aggregate_conversion_reports(rank_stats, component_names)
 
   # Phase F: publish the top-level manifest after all ranks complete.
   if dist is not None:
@@ -1408,6 +1742,8 @@ def run_streaming_conversion(
         rank_stats=rank_stats,
         tp_size=tp_size,
       )
+      write_json_atomic(save_dir / "streaming_report.json", resource_report)
+      top_manifest["streaming_report"] = "streaming_report.json"
       write_json_atomic(save_dir / _PIPELINE_MANIFEST, top_manifest)
     except Exception as exc:
       publish_error = f"{type(exc).__name__}: {exc}"
@@ -1430,6 +1766,7 @@ def run_streaming_conversion(
     "tp_size": tp_size,
     "tp_rank": rank,
     "components": conversion_result["components"],
+    "resource_report": resource_report,
     "top_manifest": top_manifest if top_manifest is not None else None,
   }
   if rank == 0:
