@@ -2610,6 +2610,7 @@ class AutoBlockAdapter(BlockAdapter):
       v2_contract=adapter.v2_contract,
       v2_normalization=adapter.v2_normalization,
       v2_unsupported_reason=adapter.v2_unsupported_reason,
+      required_cache_mode=adapter.required_cache_mode,
       **kwargs,
     )
     return obj
@@ -2904,6 +2905,9 @@ class AutoBlockAdapter(BlockAdapter):
     reason = getattr(registered, "v2_unsupported_reason", None)
     if reason and not getattr(self, "v2_unsupported_reason", None):
       self.v2_unsupported_reason = reason
+    required_mode = normalize_cache_mode(getattr(registered, "required_cache_mode", None))
+    if required_mode is not None and getattr(self, "required_cache_mode", None) is None:
+      self.required_cache_mode = required_mode
 
     contract = getattr(registered, "v2_contract", None)
     if contract is None:

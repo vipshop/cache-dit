@@ -20,11 +20,17 @@ import pytest
 import torch
 from diffusers import (
   DiffusionPipeline,
+  Flux2Transformer2DModel,
   LTX2VideoTransformer3DModel,
   QwenImage21Transformer2DModel,
   QwenImageTransformer2DModel,
   WanAnimate2Transformer3DModel,
   WanVACETransformer3DModel,
+)
+from diffusers.models.transformers.transformer_flux2 import (
+  Flux2KVCache,
+  Flux2KVAttnProcessor,
+  Flux2KVParallelSelfAttnProcessor,
 )
 from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21KVCache
 from diffusers.models.transformers.transformer_wan_animate_2 import WanAnimate2KVCache
@@ -1348,3 +1354,409 @@ def test_v2_wraps_a_transformer_a_real_patch_functor_rewrote(family_name):
                for stat in pipe.pass_stats), ("a functor-rewritten stack never hit the cache")
   finally:
     cache_dit.disable_cache(adapter)
+
+
+_FLUX2_KV_TEXT_LEN = 3
+_FLUX2_KV_REF_LEN = 2
+_FLUX2_KV_IMG_LEN = 4
+_FLUX2_KV_NUM_LAYERS = 2
+_FLUX2_KV_STACKS = ("transformer_blocks", "single_transformer_blocks")
+
+
+class Flux2KleinKVCachePipeline(_StepPipeline):
+  """FLUX.2-Klein-KV stub: the first pass extracts the reference KV state, later passes reuse it."""
+
+  def __call__(self, steps, true_cfg_scale: float = 1.0):
+    """Run the extract pass first and hand its `Flux2KVCache` to every later pass.
+
+    :param steps: Forward kwargs of each pass; the first pass must use `kv_cache_mode="extract"`.
+    :param true_cfg_scale: Sampling default the adapters read; unused here.
+    :returns: The raw output of every pass.
+    """
+
+    self.pass_stats.clear()
+    outputs = []
+    kv_cache = None
+    for step in steps:
+      kwargs = dict(step)
+      if kwargs.get("kv_cache_mode") == "cached" and "kv_cache" not in kwargs:
+        kwargs["kv_cache"] = kv_cache
+      result = self.transformer(**kwargs)
+      outputs.append(result)
+      if kwargs.get("kv_cache_mode") == "extract":
+        kv_cache = result[1]
+      self.pass_stats.append(_scheduling(self.transformer))
+    return outputs
+
+
+class _Flux2KleinKVCachePipeline(Flux2KleinKVCachePipeline):
+  """Renamed FLUX.2-Klein-KV stub routed to the `_Flux2Klein` registry adapter."""
+
+
+def _flux2_transformer(with_kv_processors: bool) -> Flux2Transformer2DModel:
+  """Build a tiny 2+2 layer FLUX.2 transformer, optionally with the KV-cache processors.
+
+  :param with_kv_processors: Whether to install the `Flux2KV*` attention processors.
+  :returns: A tiny transformer in eval mode.
+  """
+
+  torch.manual_seed(_WEIGHT_SEED)
+  transformer = Flux2Transformer2DModel(
+    patch_size=1,
+    in_channels=4,
+    out_channels=4,
+    num_layers=_FLUX2_KV_NUM_LAYERS,
+    num_single_layers=_FLUX2_KV_NUM_LAYERS,
+    attention_head_dim=8,
+    num_attention_heads=2,
+    joint_attention_dim=8,
+    mlp_ratio=2.0,
+    axes_dims_rope=(2, 2, 2, 2),
+    guidance_embeds=False,
+  ).eval()
+  if with_kv_processors:
+    for block in transformer.transformer_blocks:
+      block.attn.set_processor(Flux2KVAttnProcessor())
+    for block in transformer.single_transformer_blocks:
+      block.attn.set_processor(Flux2KVParallelSelfAttnProcessor())
+  return transformer
+
+
+def _flux2_klein_kv_steps(passes: int = 4) -> list:
+  """Build the extract pass followed by `passes - 1` cached passes over one input batch.
+
+  :param passes: Total number of passes, including the extract pass.
+  :returns: Forward kwargs dictionaries without `kv_cache`; the stub injects the extracted cache.
+  """
+
+  generator = _generator()
+  text = torch.randn(1, _FLUX2_KV_TEXT_LEN, 8, generator=generator)
+  ref = torch.randn(1, _FLUX2_KV_REF_LEN, 4, generator=generator)
+  img = torch.randn(1, _FLUX2_KV_IMG_LEN, 4, generator=generator)
+  img_ids = torch.zeros(_FLUX2_KV_IMG_LEN, 4)
+  extract_ids = torch.cat([torch.ones(_FLUX2_KV_REF_LEN, 4), img_ids], dim=0)
+  common = dict(
+    encoder_hidden_states=text,
+    guidance=None,
+    txt_ids=torch.zeros(_FLUX2_KV_TEXT_LEN, 4),
+    return_dict=False,
+  )
+  steps = [
+    dict(common,
+         hidden_states=torch.cat([ref, img], dim=1),
+         img_ids=extract_ids,
+         timestep=torch.tensor([1.0]),
+         kv_cache_mode="extract",
+         num_ref_tokens=_FLUX2_KV_REF_LEN)
+  ]
+  for index in range(passes - 1):
+    steps.append(
+      dict(common,
+           hidden_states=img,
+           img_ids=img_ids,
+           timestep=torch.tensor([0.9 - 0.1 * index]),
+           kv_cache_mode="cached"))
+  return steps
+
+
+def _run_flux2_klein_kv_stock(transformer, steps) -> list:
+  """Drive the stock transformer through the extract→cached loop, feeding its cache forward.
+
+  :param transformer: Uncached FLUX.2 transformer with the KV processors.
+  :param steps: Forward kwargs dictionaries from `_flux2_klein_kv_steps`.
+  :returns: The raw output of every pass.
+  """
+
+  outputs = []
+  kv_cache = None
+  for step in steps:
+    kwargs = dict(step)
+    if kwargs.get("kv_cache_mode") == "cached":
+      kwargs["kv_cache"] = kv_cache
+    result = transformer(**kwargs)
+    outputs.append(result)
+    if kwargs.get("kv_cache_mode") == "extract":
+      kv_cache = result[1]
+  return outputs
+
+
+def _flux2_klein_kv_adapter(with_kv_processors: bool = True, renamed: bool = False):
+  """Build a FLUX.2-Klein-KV transformer and resolve its registered block adapter.
+
+  :param with_kv_processors: Whether the transformer carries the KV-cache processors.
+  :param renamed: Whether to use the renamed pipeline stub routed to `_Flux2Klein`.
+  :returns: `(transformer, adapter)`.
+  """
+
+  transformer = _flux2_transformer(with_kv_processors)
+  pipeline_cls = _Flux2KleinKVCachePipeline if renamed else Flux2KleinKVCachePipeline
+  adapter = BlockAdapterRegister.get_adapter(pipeline_cls(transformer))
+  assert adapter is not None, f"{pipeline_cls.__name__} has no registry adapter"
+  return transformer, adapter
+
+
+def test_flux2_klein_kv_adapter_declares_kv_contract_and_required_v2():
+  """The KV transformer declares explicit KV modes and requires cache v2; plain FLUX.2 is
+  untouched."""
+  _, adapter = _flux2_klein_kv_adapter()
+  assert adapter.forward_pattern == [ForwardPattern.Pattern_1, ForwardPattern.Pattern_3]
+  assert adapter.blocks_name == ["transformer_blocks", "single_transformer_blocks"]
+  assert adapter.patch_functor is None
+  assert adapter.required_cache_mode == "v2"
+  contract = adapter.v2_contract
+  assert contract.allowed_kv_modes == frozenset({None, "extract", "cached"})
+  assert contract.force_compute_kv_modes == frozenset({"extract"})
+  assert contract.auxiliary_kv_modes == frozenset()
+  assert contract.force_compute_inputs == frozenset(
+    {"controlnet_block_samples", "controlnet_single_block_samples"})
+
+  _, renamed_adapter = _flux2_klein_kv_adapter(renamed=True)
+  assert renamed_adapter.required_cache_mode == "v2"
+  assert renamed_adapter.v2_contract.allowed_kv_modes == frozenset({None, "extract", "cached"})
+
+  # The non-KV FLUX.2-Klein transformer shares the same adapter factory and must keep its old
+  # contract: no KV modes declared and no required cache mode.
+  _, plain_adapter = _flux2_klein_kv_adapter(with_kv_processors=False)
+  assert plain_adapter.required_cache_mode is None
+  assert plain_adapter.v2_contract.allowed_kv_modes is None
+  assert plain_adapter.v2_contract.force_compute_kv_modes == frozenset()
+
+
+def test_flux2_klein_kv_rejects_v1_and_defaults_to_v2():
+  """Explicit v1 fails closed, an unspecified mode resolves to v2, and installed v1 conflicts."""
+  transformer, adapter = _flux2_klein_kv_adapter()
+  with pytest.raises(ValueError, match="requires cache mode 'v2'"):
+    cache_dit.enable_cache(adapter, cache_config=_config(mode="v1"))
+  assert not getattr(transformer, "_is_cached", False), "the rejected v1 install mutated the model"
+  assert not hasattr(transformer, "_cache_dit_v2_installer"), "the rejected install leaked hooks"
+
+  transformer, adapter = _flux2_klein_kv_adapter()
+  config = _config(mode=None)
+  cache_dit.enable_cache(adapter, cache_config=config)
+  try:
+    assert config.mode == "v2", "an unspecified mode must resolve to v2 for the KV model"
+    assert getattr(transformer, "_cache_dit_cache_mode", None) == "v2"
+    assert hasattr(transformer, "_cache_dit_v2_installer"), "v2 was not installed"
+  finally:
+    cache_dit.disable_cache(adapter)
+
+  # A model already carrying a v1 installation must not let the KV adapter pick v1 either.
+  transformer, adapter = _flux2_klein_kv_adapter()
+  transformer._is_cached = True
+  transformer._cache_dit_cache_mode = "v1"
+  with pytest.raises(ValueError, match="requires cache mode 'v2'"):
+    cache_dit.enable_cache(adapter, cache_config=_config(mode=None))
+
+  # The plain FLUX.2-Klein model still defaults to the historical v1 path.
+  plain, plain_adapter = _flux2_klein_kv_adapter(with_kv_processors=False)
+  plain_config = _config(mode=None)
+  cache_dit.enable_cache(plain_adapter, cache_config=plain_config)
+  try:
+    assert plain_config.mode == "v1", "non-KV FLUX.2-Klein must keep its default v1 mode"
+    assert not hasattr(plain, "_cache_dit_v2_installer")
+  finally:
+    cache_dit.disable_cache(plain_adapter)
+
+
+def test_flux2_klein_kv_mc_0_matches_stock_bit_exact():
+  """With mc=0 the KV loop matches the stock forward bit for bit, including the extract pass."""
+  stock = _flux2_transformer(with_kv_processors=True)
+  transformer, adapter = _flux2_klein_kv_adapter()
+  cache_dit.enable_cache(adapter, cache_config=_config(max_cached_steps=0))
+  try:
+    pipe = adapter.pipe
+    with torch.no_grad():
+      actual = pipe(_flux2_klein_kv_steps())
+      expected = _run_flux2_klein_kv_stock(stock, _flux2_klein_kv_steps())
+
+    kv_cache = actual[0][1]
+    assert isinstance(kv_cache, Flux2KVCache)
+    assert kv_cache.num_ref_tokens == _FLUX2_KV_REF_LEN
+    for index in range(_FLUX2_KV_NUM_LAYERS):
+      double_key, double_value = kv_cache.get_double(index).get()
+      single_key, single_value = kv_cache.get_single(index).get()
+      assert double_key.shape[1] == _FLUX2_KV_REF_LEN
+      assert single_key.shape[1] == _FLUX2_KV_REF_LEN
+      assert double_key.shape == double_value.shape
+      assert single_key.shape == single_value.shape
+
+    assert torch.equal(actual[0][0], expected[0][0]), "extract pass differs from the stock forward"
+    for index in range(1, len(actual)):
+      _assert_same_output(actual[index], expected[index], f"cached pass {index}")
+
+    coordinator = _coordinator(transformer)
+    assert coordinator.total_compute_calls == len(actual) * _FLUX2_KV_NUM_LAYERS
+    assert coordinator.total_dispatch_calls == len(actual) * _FLUX2_KV_NUM_LAYERS
+    assert coordinator.total_apply_cache_calls == 0
+    assert _context(transformer).get_cached_steps() == []
+    for index in range(len(actual)):
+      assert _delta(pipe, index, "compute_blocks") == _FLUX2_KV_NUM_LAYERS
+      assert pipe.pass_stats[index]["cached"] == []
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_flux2_klein_kv_extract_clears_residual_history():
+  """The extract pass computes every block, advances the step, and stores no cache history."""
+  transformer, adapter = _flux2_klein_kv_adapter()
+  cache_dit.enable_cache(adapter, cache_config=_config(max_cached_steps=-1))
+  try:
+    pipe = adapter.pipe
+    with torch.no_grad():
+      outputs = pipe(_flux2_klein_kv_steps(passes=1))
+    # The extract pass is step 0 of the sampled schedule: it advances the step counter and runs
+    # every block, but its ref-token residuals must not become cache history for cached passes.
+    assert _delta(pipe, 0, "compute_blocks") == _FLUX2_KV_NUM_LAYERS
+    assert _delta(pipe, 0, "forced_compute_passes") == 1
+    assert pipe.pass_stats[0]["cached"] == []
+    assert pipe.pass_stats[0]["transformer_steps"] == 1
+    manager = transformer._context_manager
+    for stack, context_name in zip(_FLUX2_KV_STACKS, transformer._context_names):
+      context = manager.get_context(context_name)
+      assert context.get_buffer(f"{stack}_Fn_residual_buffer") is None, (
+        "the extract pass stored its ref-token residual as cache history")
+    assert isinstance(outputs[0][1], Flux2KVCache)
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_flux2_klein_kv_prefix_kv_schedule_and_cached_passes_hit():
+  """Extract and the first cached pass compute fully; later cached passes reuse the prefix state."""
+  transformer, adapter = _flux2_klein_kv_adapter()
+  cache_dit.enable_cache(adapter, cache_config=_config(max_cached_steps=-1))
+  try:
+    pipe = adapter.pipe
+    with torch.no_grad():
+      pipe(_flux2_klein_kv_steps())
+    assert _delta(pipe, 0, "compute_blocks") == _FLUX2_KV_NUM_LAYERS
+    assert _delta(pipe, 0, "forced_compute_passes") == 1
+    assert pipe.pass_stats[0]["cached"] == []
+    assert _delta(pipe, 1, "compute_blocks") == _FLUX2_KV_NUM_LAYERS
+    assert _delta(pipe, 1, "forced_compute_passes") == 1
+    assert pipe.pass_stats[1]["cached"] == []
+    assert _delta(pipe, 2, "compute_blocks") == 1
+    assert pipe.pass_stats[2]["cached"] == [2]
+    assert _delta(pipe, 3, "compute_blocks") == 1
+    assert pipe.pass_stats[3]["cached"] == [2, 3]
+
+    # The residual buffers kept for replay come from the img-only cached passes, never from the
+    # longer extract pass (which prepends the reference tokens).
+    manager = transformer._context_manager
+    for stack, context_name in zip(_FLUX2_KV_STACKS, transformer._context_names):
+      buffer = manager.get_context(context_name).get_buffer(f"{stack}_Fn_residual_buffer")
+      expected_len = (_FLUX2_KV_IMG_LEN if stack == "transformer_blocks" else _FLUX2_KV_TEXT_LEN +
+                      _FLUX2_KV_IMG_LEN)
+      assert buffer is not None, f"the cached passes stored no residual history for {stack}"
+      assert buffer.shape[1] == expected_len
+
+    coordinator = _coordinator(transformer)
+    assert coordinator.total_compute_calls == 2 * _FLUX2_KV_NUM_LAYERS + 2
+    assert coordinator.total_apply_cache_calls == 2
+    assert coordinator.total_forced_compute_passes == 2
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_flux2_klein_kv_fails_closed_on_unknown_mode_and_prefix_state_errors():
+  """The KV contract rejects unknown modes and a cached pass without its matching extract."""
+  transformer, adapter = _flux2_klein_kv_adapter()
+  cache_dit.enable_cache(adapter, cache_config=_config(max_cached_steps=-1))
+  try:
+    pipe = adapter.pipe
+    steps = _flux2_klein_kv_steps()
+    extract = steps[0]
+    unpopulated = Flux2KVCache(_FLUX2_KV_NUM_LAYERS, _FLUX2_KV_NUM_LAYERS)
+    with torch.no_grad():
+      with pytest.raises(RuntimeError, match="unknown kv_cache_mode"):
+        pipe([dict(extract, kv_cache_mode="bogus")])
+      with pytest.raises(RuntimeError, match="requires a successful extract pass"):
+        pipe([dict(steps[1], kv_cache=unpopulated)])
+      extract_outputs = pipe([extract])
+      assert isinstance(extract_outputs[0], tuple) and len(extract_outputs[0]) == 2
+      populated = extract_outputs[0][1]
+      assert isinstance(populated, Flux2KVCache)
+      # The stub hands the extracted cache to the first cached pass; swapping in another cache
+      # object for the next cached pass must fail closed instead of reusing residuals.
+      with pytest.raises(RuntimeError, match="changed without a new extract"):
+        pipe([extract, steps[1], dict(steps[1], kv_cache=unpopulated)])
+  finally:
+    cache_dit.disable_cache(adapter)
+
+
+def test_flux2_klein_kv_cli_default_images_prefer_local_checkout(monkeypatch, tmp_path):
+  """The CLI entry loads the checkout's example images before falling back to the network."""
+  import cache_dit.cli.models.flux3 as flux3_mod
+
+  data_dir = tmp_path / "examples" / "data"
+  (data_dir / "visualcloze").mkdir(parents=True)
+  (data_dir / "edit2509_2.jpg").write_bytes(b"bear")
+  (data_dir / "visualcloze" / "12265_00.jpg").write_bytes(b"cloth")
+  loaded = []
+
+  class FakeImage:
+
+    def __init__(self, source):
+      self.source = source
+      self.size = None
+
+    def resize(self, size):
+      self.size = size
+      return self
+
+  def fake_load_image(source, **kwargs):
+    loaded.append(source)
+    return FakeImage(source)
+
+  args = types.SimpleNamespace(
+    height=64,
+    width=64,
+    residual_diff_threshold=0.12,
+    cache_params={},
+    init_distributed=False,
+  )
+  monkeypatch.setattr(flux3_mod, "load_image", fake_load_image)
+  monkeypatch.setattr(flux3_mod, "_repo_root", lambda: str(tmp_path))
+  monkeypatch.setattr(flux3_mod, "_force_use_local_data", lambda: False)
+  local_adapter = flux3_mod.flux2_klein_kv_edit_model(args)
+  local_paths = [str(data_dir / "edit2509_2.jpg"), str(data_dir / "visualcloze" / "12265_00.jpg")]
+  assert loaded == local_paths
+  assert [image.source for image in local_adapter.input_data.image] == local_paths
+  assert all(image.size == (64, 64) for image in local_adapter.input_data.image)
+
+  empty_root = tmp_path / "empty"
+  empty_root.mkdir()
+  loaded.clear()
+  monkeypatch.setattr(flux3_mod, "_repo_root", lambda: str(empty_root))
+  remote_adapter = flux3_mod.flux2_klein_kv_edit_model(args)
+  assert len(loaded) == 2
+  assert all(
+    source.startswith("https://github.com/vipshop/cache-dit/raw/main/examples/")
+    for source in loaded)
+  assert [image.source for image in remote_adapter.input_data.image] == loaded
+
+
+def test_flux2_klein_kv_rejects_context_parallelism():
+  """The KV attention path bypasses the CP parallel config, so CP must fail closed."""
+  from cache_dit.distributed.config import ParallelismConfig
+  from cache_dit.distributed.transformers.flux2 import (
+    Flux2ContextParallelismPlanner,
+    Flux2TensorParallelismPlanner,
+  )
+  from cache_dit.distributed.transformers.register import TensorParallelismPlannerRegister
+
+  transformer = _flux2_transformer(with_kv_processors=True)
+  with pytest.raises(ValueError, match="context parallelism is not supported"):
+    Flux2ContextParallelismPlanner().apply(
+      transformer=transformer,
+      parallelism_config=ParallelismConfig(ulysses_size=2),
+    )
+  assert "_cp_plan" not in vars(transformer), "the rejected CP plan must not be attached"
+  # Tensor parallelism stays available for the KV transformer.
+  assert TensorParallelismPlannerRegister.get_planner(transformer) is Flux2TensorParallelismPlanner
+
+  plain = _flux2_transformer(with_kv_processors=False)
+  plan = Flux2ContextParallelismPlanner().apply(
+    transformer=plain,
+    parallelism_config=ParallelismConfig(ulysses_size=2),
+  )
+  assert isinstance(plan, dict) and "" in plan and "proj_out" in plan

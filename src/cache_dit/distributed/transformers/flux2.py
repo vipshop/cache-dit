@@ -10,7 +10,6 @@ from diffusers.models.transformers.transformer_flux2 import (
   Flux2SingleTransformerBlock,
   Flux2TransformerBlock,
 )
-from einops import rearrange
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor.parallel import (
   ColwiseParallel,
@@ -70,61 +69,28 @@ class Flux2ContextParallelismPlanner(ContextParallelismPlanner):
         logger.warning("FLUX.2 Klein: `ulysses_async` was requested but no async Ulysses planner "
                        "matched this transformer; the fused operators stay installed.")
 
+    if _is_klein_kv(transformer):
+      raise ValueError(
+        "FLUX.2-Klein-KV context parallelism is not supported: the KV attention processors "
+        "(Flux2KVAttnProcessor / Flux2KVParallelSelfAttnProcessor) run extract/cached attention "
+        "through _flux2_kv_causal_attention without the CP parallel config, so the Ulysses/Ring "
+        "all-to-all is skipped and CP would silently produce wrong images. Use tensor parallelism "
+        "(e.g. --parallel-config 'tp=N') or disable ulysses/ring for this model.")
+
     # Use custom CP plan in cache-dit for better control and flexibility.
-    if not _is_klein_kv(transformer):
-      _cp_plan = {
-        "": {
-          "hidden_states":
-          _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
-          "encoder_hidden_states":
-          _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
-          "img_ids":
-          _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
-          "txt_ids":
-          _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
-        },
-        "proj_out": _ContextParallelOutput(gather_dim=1, expected_dims=3),
-      }
-    else:
-      num_double_blocks = len(transformer.transformer_blocks)
-      num_single_blocks = len(transformer.single_transformer_blocks)
-      # NOTE: The result still not good in Klein-KV case, but we don't have better choice for now.
-      # We will keep improving it in the future. User should use tensor parallelism to get accurate
-      # results in Klein-KV case. We need to totally rewrite the Klein-KV implementation to support
-      # better context parallelism, which is on the roadmap but not in the near term.
-      _cp_plan = {
-        "pos_embed": {
-          "ids": _ContextParallelInput(split_dim=0, expected_dims=2, split_output=False)
-        },
-        "transformer_blocks.0": {
-          "hidden_states":
-          _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
-          "encoder_hidden_states":
-          _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
-        },
-        "transformer_blocks.*": {
-          # Will auto skip splitting in cached mode (the dim of temb_mod_img is 2)
-          "temb_mod_img": _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
-        },
-        f"transformer_blocks.{num_double_blocks - 1}": (
-          _ContextParallelOutput(gather_dim=1, expected_dims=3),  # Gather encoder hidden states
-          _ContextParallelOutput(gather_dim=1, expected_dims=3),  # Gather hidden states
-        ),
-        "single_transformer_blocks.0": {
-          "hidden_states": _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
-        },
-        "single_transformer_blocks.*": {
-          # Will auto skip splitting in cached mode (the dim of temb_mod is 2)
-          "temb_mod": _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
-        },
-        f"single_transformer_blocks.{num_single_blocks - 1}":
-        _ContextParallelOutput(gather_dim=1, expected_dims=3),
-        "norm_out": {
-          "x": _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False)
-        },
-        "proj_out":
-        _ContextParallelOutput(gather_dim=1, expected_dims=3),
-      }
+    _cp_plan = {
+      "": {
+        "hidden_states":
+        _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+        "encoder_hidden_states":
+        _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+        "img_ids":
+        _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+        "txt_ids":
+        _ContextParallelInput(split_dim=1, expected_dims=3, split_output=False),
+      },
+      "proj_out": _ContextParallelOutput(gather_dim=1, expected_dims=3),
+    }
     return _cp_plan
 
 
@@ -153,6 +119,7 @@ class Flux2TensorParallelismPlanner(TensorParallelismPlanner):
 
   @classmethod
   def rerangege_swiglu_weight(cls, weight: torch.Tensor, tp_size: int):
+    from einops import rearrange
     weight = rearrange(weight, "r (g h d) -> r (h g d)", g=2, h=tp_size)
     return weight
 
@@ -166,6 +133,7 @@ class Flux2TensorParallelismPlanner(TensorParallelismPlanner):
 
   @classmethod
   def rearrange_singleblock_weight(cls, block: Flux2SingleTransformerBlock, tp_size: int):
+    from einops import rearrange
     attn = block.attn
     to_qkv_mlp_proj_weight = attn.to_qkv_mlp_proj.weight.data.T
     qkv, mlp = torch.split(
