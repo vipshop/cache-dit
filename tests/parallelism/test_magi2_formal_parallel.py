@@ -81,14 +81,14 @@ def test_registry_double_hit_and_no_short_prefix():
 
   _activate_cp_planners()
   _activate_tp_planners()
-  assert (ContextParallelismPlannerRegister.get_planner("Magi2FormalTransformerBlock").__name__
-          == "Magi2FormalContextParallelismPlanner")
-  assert (TensorParallelismPlannerRegister.get_planner("Magi2FormalTransformerBlock").__name__
-          == "Magi2FormalTensorParallelismPlanner")
-  assert (ContextParallelismPlannerRegister.get_planner("Magi2TransformerBlock").__name__
-          == "Magi2PreviewContextParallelismPlanner")
-  assert (TensorParallelismPlannerRegister.get_planner("Magi2TransformerBlock").__name__
-          == "Magi2PreviewTensorParallelismPlanner")
+  assert (ContextParallelismPlannerRegister.get_planner("Magi2FormalTransformerBlock").__name__ ==
+          "Magi2FormalContextParallelismPlanner")
+  assert (TensorParallelismPlannerRegister.get_planner("Magi2FormalTransformerBlock").__name__ ==
+          "Magi2FormalTensorParallelismPlanner")
+  assert (ContextParallelismPlannerRegister.get_planner("Magi2TransformerBlock").__name__ ==
+          "Magi2PreviewContextParallelismPlanner")
+  assert (TensorParallelismPlannerRegister.get_planner("Magi2TransformerBlock").__name__ ==
+          "Magi2PreviewTensorParallelismPlanner")
   assert "Magi2" not in ContextParallelismPlannerRegister._cp_planner_registry
   assert "Magi2" not in TensorParallelismPlannerRegister._tp_planner_registry
   with pytest.raises(ValueError, match="No planner registered"):
@@ -133,8 +133,7 @@ def test_tp_planner_rejects_unsupported_topologies(override, error, match):
   if override.get("tp_sequence_parallel"):
     # Direct planner entry also refuses the mode before any model mutation.
     with pytest.raises(NotImplementedError, match="tp_sequence_parallel"):
-      tp_planner._apply(transformer=block,
-                        parallelism_config=_FakeParallelismConfig(**override))
+      tp_planner._apply(transformer=block, parallelism_config=_FakeParallelismConfig(**override))
 
 
 def test_tp_planner_rejects_wrong_transformer_class():
@@ -142,8 +141,7 @@ def test_tp_planner_rejects_wrong_transformer_class():
 
   _, tp_planner = _planners()
   with pytest.raises(NotImplementedError, match="Magi2FormalTransformerBlock"):
-    tp_planner.apply(transformer=torch.nn.Linear(2, 2),
-                     parallelism_config=_FakeParallelismConfig())
+    tp_planner.apply(transformer=torch.nn.Linear(2, 2), parallelism_config=_FakeParallelismConfig())
 
 
 def test_tp_planner_rejects_generic_tp_plan():
@@ -175,8 +173,8 @@ def test_tp_planner_shards_block_in_place(monkeypatch):
 
   monkeypatch.setattr(parallel_module, "set_magi2_groups", _set_group)
   monkeypatch.setattr(parallel_module, "get_magi2_tp_group", lambda: group)
-  result, layer_plans = tp_planner._apply(
-    transformer=block, parallelism_config=_FakeParallelismConfig())
+  result, layer_plans = tp_planner._apply(transformer=block,
+                                          parallelism_config=_FakeParallelismConfig())
   assert result is block
   assert layer_plans == []
   assert "tp_group" in installed
@@ -191,8 +189,8 @@ def test_tp_planner_shards_block_in_place(monkeypatch):
   assert moe.local_heads == 2
   assert moe.head_start == rank * 2
   assert moe.W_gate_up.shape[0] == 2 * config.moe.num_experts
-  assert moe.router.weight.shape == (2 * config.moe.num_experts, config.moe_width //
-                                     config.moe.num_heads)
+  assert moe.router.weight.shape == (2 * config.moe.num_experts,
+                                     config.moe_width // config.moe.num_heads)
 
 
 def test_shard_for_tp_refuses_non_formal_tp_degree():
@@ -221,8 +219,7 @@ def test_validate_formal_tp_geometry_checks_heads_and_local_moe_heads():
   bad_kv.validate()
   with pytest.raises(ValueError, match="num_heads_kv"):
     validate_formal_tp_geometry(bad_kv, 8)
-  bad_moe = dataclasses.replace(
-    config, moe=dataclasses.replace(config.moe, num_heads=8))
+  bad_moe = dataclasses.replace(config, moe=dataclasses.replace(config.moe, num_heads=8))
   bad_moe.validate()
   with pytest.raises(ValueError, match="2 local MoE heads"):
     validate_formal_tp_geometry(bad_moe, 8)
@@ -252,8 +249,7 @@ def _tp8_run_rank(rank: int, world: int, tolerance: float) -> None:
     with torch.no_grad():
       actual = model(x, text, coords, modality, time_features, modality.shape[0])
     assert actual.shape == reference.shape
-    rel = float((actual - reference).abs().max() /
-                reference.abs().max().clamp_min(1e-6))
+    rel = float((actual - reference).abs().max() / reference.abs().max().clamp_min(1e-6))
     error_tensor = torch.tensor([rel], device=f"cuda:{rank}")
     dist.all_reduce(error_tensor, op=dist.ReduceOp.MAX)
     worst = float(error_tensor.item())
