@@ -82,6 +82,10 @@ from .quantization import QuantizeConfig
 from .quantization import QuantizationObserverConfig
 from .quantization import QuantizeObserver
 from .quantization import QuantizeBackend
+from .quantization import build_auto_precision_plan
+from .quantization import dump_auto_precision_plan
+from .quantization import load_auto_precision_plan
+from .quantization import validate_auto_precision_plan
 from .quantization import save_quantized_component
 from .quantization import load_quantized_component
 from .quantization import save_quantized_pipeline

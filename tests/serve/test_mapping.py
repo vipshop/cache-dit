@@ -157,6 +157,22 @@ def test_ray_flag_validation_accepts_supported_components_and_rejects_component_
     assert "degree greater than 1" in str(error)
 
 
+def test_serve_cli_propagates_auto_precision_to_quantize_config(monkeypatch):
+  from cache_dit.cli.quantize import build_quantize_config
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr("sys.argv", [
+    "cache-dit-serve",
+    "--quantize-config",
+    "nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=bf16",
+  ])
+  args = serve_cli.get_serve_args()
+  config = build_quantize_config(args)
+  assert config.get_auto_precision()["policy"] == "fixed_role"
+  assert config.get_auto_precision()["high_quant_type"] == "bf16"
+
+
 def test_ray_cli_branch_forwards_supplied_cache_config_once():
   parser = get_args(parse=False)
   args = maybe_postprocess_args(parser.parse_args([]))

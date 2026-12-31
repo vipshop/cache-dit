@@ -294,6 +294,72 @@ def _fp4_kwargs(value: Any) -> Dict[str, Any]:
   return result
 
 
+def _auto_precision(value: Any) -> Dict[str, Any]:
+  """Parse auto-precision options expressible without a Python calibration callable.
+
+  :param value: Boolean, ``key=value`` options separated by ``+``, or a mapping.
+  :returns: Normalized options for :class:`QuantizeConfig`.
+  """
+  from collections.abc import Mapping
+
+  if isinstance(value, Mapping):
+    pairs = list(value.items())
+  elif isinstance(value, bool):
+    pairs = [("enabled", value)]
+  elif isinstance(value, str):
+    text = value.strip()
+    if text.lower() in _TRUE_WORDS:
+      pairs = [("enabled", True)]
+    elif text.lower() in _FALSE_WORDS:
+      pairs = [("enabled", False)]
+    else:
+      pairs = []
+      for item in text.split("+"):
+        key, sep, raw = item.partition("=")
+        if not sep:
+          raise ValueError(f"expected 'key=value' in auto_precision, got '{item}'.")
+        pairs.append((key, raw))
+  else:
+    raise ValueError(f"expects key=value options separated by '+' or a mapping, got {value!r}.")
+
+  allowed = ("enabled", "high_quant_type", "budget_ratio", "policy", "calibration_fn", "plan_path",
+             "budget_scope")
+  result: Dict[str, Any] = {}
+  for key, raw in pairs:
+    k = str(key).strip().lower()
+    if k not in allowed:
+      raise ValueError(f"unknown auto_precision option '{k}'; valid options: {list(allowed)}.")
+    if k in result:
+      raise ValueError(f"auto_precision option '{k}' is given twice.")
+    if k == "calibration_fn":
+      raise ValueError("auto_precision calibration_fn is only available through the Python API.")
+    if k == "enabled":
+      result[k] = raw if isinstance(raw, bool) else _as_bool(str(raw))
+    elif k == "budget_ratio":
+      if isinstance(raw, bool):
+        raise ValueError("auto_precision budget_ratio expects a float, got a boolean.")
+      try:
+        result[k] = float(str(raw).strip())
+      except ValueError as e:
+        raise ValueError(f"auto_precision budget_ratio expects a float, got {raw!r}.") from e
+    else:
+      if raw is None:
+        raise ValueError(f"auto_precision {k} must not be null.")
+      if k == "plan_path" and not isinstance(raw, str):
+        raise ValueError("auto_precision plan_path expects a string path.")
+      text = str(raw).strip()
+      if not text or (k == "plan_path" and text.lower() in _NULL_WORDS):
+        raise ValueError(f"auto_precision {k} must be a non-empty value.")
+      result[k] = text.lower() if k in ("high_quant_type", "policy", "budget_scope") else text
+
+  if result.get("enabled", True):
+    policy = result.get("policy")
+    if policy == "observer" or (policy is None and "plan_path" not in result):
+      raise ValueError("live observer auto_precision requires a Python calibration_fn; "
+                       "CLI/YAML supports fixed_role and replay only.")
+  return result
+
+
 # `--quantize-config` keys. All but `text_encoder` are `QuantizeConfig` fields and share their name;
 # `text_encoder` selects a component on the CLI and dispatches to the text encoder quantization
 # helpers.
@@ -305,6 +371,7 @@ QUANTIZE_PARAM_SPECS: Dict[str, Caster] = {
   "exclude_layers": _plus_list,
   "precision_plan": _precision_plan,
   "observer": _observer,
+  "auto_precision": _auto_precision,
   "fp4_kwargs": _fp4_kwargs,
   "text_encoder": _text_encoder,
   "verbose": _as_bool,

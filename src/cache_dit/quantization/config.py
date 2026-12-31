@@ -81,8 +81,9 @@ _SVDQ_SMOOTH_STRATEGIES = ("activation", "identity", "weight", "weight_inv", "fe
 _SVDQ_FEW_SHOT_RELAX_STRATEGIES = ("fixed", "top", "auto", "stable_auto", "power", "log", "rank")
 _SVDQ_FEW_SHOT_RELAX_WARN_THRESHOLD = 3.0
 _FP4_WEIGHT_SCALE_SEARCHES = ("rtn", "4o6")
-_AUTO_PRECISION_KEYS = ("enabled", "high_quant_type", "budget_ratio", "policy", "calibration_fn")
-_AUTO_PRECISION_POLICIES = ("observer", "fixed_role")
+_AUTO_PRECISION_KEYS = ("enabled", "high_quant_type", "budget_ratio", "policy", "calibration_fn",
+                        "plan_path", "budget_scope")
+_AUTO_PRECISION_POLICIES = ("observer", "fixed_role", "replay")
 _FP4_KWARGS_DEFAULTS: dict[str, Any] = {
   # Offline weight block-scale packing for native NVFP4 layers. It only changes the
   # packed ``wscales`` / ``wglobal_scales`` bytes; inference uses the same NVFP4Linear
@@ -443,24 +444,60 @@ def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
     return None
   if not isinstance(auto_precision, dict):
     raise TypeError(f"auto_precision must be a dict, got {type(auto_precision)}.")
-  unknown = sorted(set(auto_precision) - set(_AUTO_PRECISION_KEYS))
+  provided = set(auto_precision)
+  unknown = sorted(provided - set(_AUTO_PRECISION_KEYS))
   if unknown:
     raise ValueError(f"Unsupported auto_precision keys: {unknown}. Allowed keys: "
                      f"{list(_AUTO_PRECISION_KEYS)}.")
+  enabled = auto_precision.get("enabled", True)
+  if not isinstance(enabled, bool):
+    raise TypeError(f"auto_precision['enabled'] must be a bool, got {type(enabled)}.")
+  if not enabled:
+    return None
+
+  policy = auto_precision.get("policy")
+  if policy is not None:
+    if not isinstance(policy, str):
+      raise TypeError(f"auto_precision['policy'] must be a str, got {type(policy)}.")
+    policy = policy.strip().lower()
+    if policy not in _AUTO_PRECISION_POLICIES:
+      raise ValueError(f"auto_precision['policy'] must be one of {_AUTO_PRECISION_POLICIES}, "
+                       f"got {auto_precision['policy']!r}.")
+  plan_path = auto_precision.get("plan_path")
+  if plan_path is not None and (not isinstance(plan_path, str) or not plan_path.strip()):
+    raise ValueError("auto_precision['plan_path'] must be a non-empty path string.")
+  if plan_path is not None:
+    plan_path = plan_path.strip()
+  if policy is None:
+    policy = "replay" if plan_path is not None else "observer"
+  if policy == "replay":
+    if plan_path is None:
+      raise ValueError("auto_precision policy='replay' requires plan_path.")
+    conflicts = sorted(provided
+                       & {"calibration_fn", "high_quant_type", "budget_ratio", "budget_scope"})
+    if conflicts:
+      raise ValueError("auto_precision replay takes all plan-generation options from plan_path; "
+                       f"do not also provide {conflicts}.")
+    return {"enabled": True, "policy": "replay", "plan_path": plan_path}
+  if plan_path is not None:
+    raise ValueError("auto_precision plan_path requires policy='replay'.")
+
   resolved: Dict[str, Any] = {
     "enabled": True,
     "high_quant_type": "float8_per_row",
     "budget_ratio": 0.2,
-    "policy": "observer",
+    "policy": policy,
     "calibration_fn": None,
   }
-  if "enabled" in auto_precision:
-    value = auto_precision["enabled"]
-    if not isinstance(value, bool):
-      raise TypeError(f"auto_precision['enabled'] must be a bool, got {type(value)}.")
-    resolved["enabled"] = value
-  if not resolved["enabled"]:
-    return None
+  if "budget_scope" in auto_precision:
+    value = auto_precision["budget_scope"]
+    if not isinstance(value, str):
+      raise TypeError(f"auto_precision['budget_scope'] must be a str, got {type(value)}.")
+    normalized = value.strip().lower()
+    if normalized not in ("eligible", "total"):
+      raise ValueError("auto_precision['budget_scope'] must be 'eligible' or 'total', "
+                       f"got {value!r}.")
+    resolved["budget_scope"] = normalized
   if "high_quant_type" in auto_precision:
     value = auto_precision["high_quant_type"]
     if not isinstance(value, str):
@@ -479,15 +516,6 @@ def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
     if not 0.0 < float(value) <= 1.0:
       raise ValueError(f"auto_precision['budget_ratio'] must be in (0, 1], got {value!r}.")
     resolved["budget_ratio"] = float(value)
-  if "policy" in auto_precision:
-    value = auto_precision["policy"]
-    if not isinstance(value, str):
-      raise TypeError(f"auto_precision['policy'] must be a str, got {type(value)}.")
-    normalized = value.strip().lower()
-    if normalized not in _AUTO_PRECISION_POLICIES:
-      raise ValueError(f"auto_precision['policy'] must be one of {_AUTO_PRECISION_POLICIES}, "
-                       f"got {value!r}.")
-    resolved["policy"] = normalized
   if "calibration_fn" in auto_precision:
     value = auto_precision["calibration_fn"]
     if value is not None and not callable(value):
@@ -759,8 +787,13 @@ class QuantizeConfig:
   # become the effective config metadata. Mutually exclusive with precision_plan
   # and config.observer; single-GPU only.
   auto_precision: Optional[Dict[str, Any]] = None
+  # Internal provenance for an exact auto-precision result whose base type is not NVFP4.
+  # This keeps its validated NVFP4 recipe serializable after the transient planner is removed.
+  _auto_precision_has_nvfp4: bool = dataclasses.field(default=False, repr=False)
 
   def __post_init__(self):
+    if type(self._auto_precision_has_nvfp4) is not bool:
+      raise TypeError("_auto_precision_has_nvfp4 is internal and must be a bool.")
     # Accept a plain dict from CLI/JSON callers; `None` keeps the feature off.
     if isinstance(self.observer, dict):
       self.observer = QuantizationObserverConfig(**self.observer)
@@ -833,11 +866,12 @@ class QuantizeConfig:
         raise ValueError("auto_precision manages its own calibration observer; leave "
                          "observer unset.")
       self.auto_precision = _resolve_auto_precision(self.auto_precision, self.quant_type)
-    uses_nvfp4 = self.quant_type in _CACHE_DIT_NVFP4_TYPES or (
+    uses_nvfp4 = self._auto_precision_has_nvfp4 or self.quant_type in _CACHE_DIT_NVFP4_TYPES or (
       isinstance(self.precision_plan, dict) and any(value in _CACHE_DIT_NVFP4_TYPES
                                                     for value in self.precision_plan.values())
-    ) or (isinstance(self.auto_precision, dict)
-          and self.auto_precision.get("high_quant_type") in _CACHE_DIT_NVFP4_TYPES)
+    ) or (isinstance(self.auto_precision, dict) and
+          (self.auto_precision.get("high_quant_type") in _CACHE_DIT_NVFP4_TYPES or
+           (self.auto_precision.get("policy") == "replay" and self.fp4_kwargs is not None)))
     if self.fp4_kwargs is not None:
       if not (self.backend == QuantizeBackend.CACHE_DIT and uses_nvfp4):
         raise ValueError("fp4_kwargs is only valid for native NVFP4 quantization "
@@ -1133,7 +1167,7 @@ class QuantizeConfig:
     """
 
     for key, value in kwargs.items():
-      if hasattr(self, key) and value is not None:
+      if hasattr(self, key) and not key.startswith("_") and value is not None:
         setattr(self, key, value)
     self.__post_init__()
     return self
@@ -1273,6 +1307,6 @@ class QuantizeConfig:
 
     valid_kwargs = {}
     for key, value in kwargs.items():
-      if key in cls.__dataclass_fields__:
+      if key in cls.__dataclass_fields__ and not key.startswith("_"):
         valid_kwargs[key] = value
     return cls(**valid_kwargs)

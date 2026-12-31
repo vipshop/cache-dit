@@ -493,10 +493,12 @@ def load_quantize_config(path_or_dict: str | dict, **kwargs) -> Optional[Quantiz
   if "quantize_config" not in quantize_kwargs:
     return None
   _qc = quantize_kwargs["quantize_config"]
-  quantize_config = QuantizeConfig(**{
-    k: v
-    for k, v in _qc.items() if k in QuantizeConfig.__dataclass_fields__ and v is not None
-  })
+  quantize_config = QuantizeConfig(
+    **{
+      k: v
+      for k, v in _qc.items()
+      if k in QuantizeConfig.__dataclass_fields__ and not k.startswith("_") and v is not None
+    })
   return quantize_config
 
 

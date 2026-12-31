@@ -48,6 +48,13 @@ def quantize(
   from ..distributed.context_parallel.hooks import unwrap_module
 
   rebind_tp_overlap = bool(getattr(unwrap_module(module), "_cache_dit_tp_overlap_sessions", None))
+  auto_precision = (quantize_config.get_auto_precision()
+                    if hasattr(quantize_config, "get_auto_precision") else {})
+  if (rebind_tp_overlap and auto_precision
+      and quantize_config.backend == QuantizeBackend.CACHE_DIT):
+    from .auto_precision import preflight_tp_overlap_sessions
+
+    preflight_tp_overlap_sessions(module)
   rebind_roots = [module]
   if rebind_tp_overlap:
     from ..distributed.tp_overlap import _tp_overlap_rebind_roots, release_tp_overlap
@@ -269,6 +276,8 @@ def remove_quantization_stats(module: torch.nn.Module) -> torch.nn.Module:
       del module._fp6_skipped_layers
     if hasattr(module, "_auto_precision_result"):
       del module._auto_precision_result
+    if hasattr(module, "_auto_precision_plan"):
+      del module._auto_precision_plan
 
   _remove_quantization_stats(module)
 
