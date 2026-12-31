@@ -79,6 +79,8 @@ class CachedContext:
     if logger.isEnabledFor(logging.DEBUG):
       logger.info(f"Created CachedContext: {self.name}")
     # Some checks for settings
+    self.cache_config._resolve_steps_computation_mask()
+    self.cache_config._validate_steps_computation_mask_policy()
     if self.cache_config.enable_separate_cfg:
       if self.cache_config.cfg_diff_compute_separate:
         assert self.cache_config.cfg_compute_first is False, (

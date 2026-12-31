@@ -51,6 +51,23 @@ def _apply_cache_mode(cache_config: Optional[DBCacheConfig],
   return cache_config
 
 
+def _replace_preserving_mask_provenance(cache_config: DBCacheConfig, **changes) -> DBCacheConfig:
+  """Rebuild a cache config while keeping the non-field steps-mask provenance marker.
+
+  `dataclasses.replace()` only copies dataclass fields, so the `_steps_mask_derived_policy` marker
+  would be dropped and a policy-derived mask would then be treated as an explicit one.
+
+  :param cache_config: Cache config to rebuild.
+  :param changes: Field overrides forwarded to `dataclasses.replace`.
+  :returns: The rebuilt config with the derived-policy marker restored.
+  """
+
+  derived_policy = getattr(cache_config, "_steps_mask_derived_policy", None)
+  replaced = dataclasses.replace(cache_config, **changes)
+  replaced._steps_mask_derived_policy = derived_policy
+  return replaced
+
+
 def _resolve_cache_type(value: Union[CacheType, str]) -> CacheType:
   """Resolve an explicit `cache_type` value strictly, never defaulting typos to `NONE`.
 
@@ -283,7 +300,7 @@ def enable_cache(
   if cache_config is not None and (
     (isinstance(parallelism_config, ParallelismConfig) and parallelism_config.cfg_enabled()) or
       getattr(resolve_pipe(pipe_or_adapter), "_cache_dit_cfg_parallel_handle", None) is not None):
-    cache_config = dataclasses.replace(cache_config)
+    cache_config = _replace_preserving_mask_provenance(cache_config)
   cache_config = _apply_cache_mode(cache_config, cache_mode)
   # Stack selection for the probe, forwarded through the Ray ctx as well.
   auto_probe_kwargs = {
@@ -726,7 +743,7 @@ def _enable_cache_impl(
       validate_cfg_cache_config(cache_config)
       # A CFG rank executes only one branch per denoising step. Keep the
       # caller's config unchanged, including deprecated override handling.
-      cache_config = dataclasses.replace(cache_config, enable_separate_cfg=False)
+      cache_config = _replace_preserving_mask_provenance(cache_config, enable_separate_cfg=False)
     context_kwargs["cache_config"] = cache_config
 
   # `auto` only means something together with a cache config: the probe discovers the block stacks
@@ -1240,11 +1257,10 @@ def _steps_mask(
   compute_bins.reverse()
   cache_bins.reverse()
 
-  if total_steps is not None:
-    assert (sum(compute_bins) + sum(cache_bins)
-            >= total_steps), "The sum of compute and cache intervals must be at least total_steps."
-  else:
+  if total_steps is None:
     total_steps = sum(compute_bins) + sum(cache_bins)
+  elif sum(compute_bins) + sum(cache_bins) < total_steps:
+    raise ValueError("The sum of compute and cache intervals must be at least total_steps.")
 
   while step < total_steps:
 
@@ -1280,7 +1296,16 @@ def steps_mask(
     values are `"slow"`, `"medium"`, `"fast"`, `"ultra"`, or their short aliases `"s"`, `"m"`,
     `"f"`, `"u"`.
   :returns: A list where `1` means compute the step and `0` means reuse cache.
+  :raises ValueError: When `total_steps` is missing or below 1, when the explicit bins cannot cover
+    `total_steps`, or when `mask_policy` is not a supported policy name.
+
+  Predefined policies accept any `total_steps >= 1`. Schedules shorter than 8 steps share one
+  constant per step count across policies: `1`-`3` steps compute every step, `4` steps cache step
+  2, `5` steps cache step 2 (`[1, 1, 0, 1, 1]`), `6` steps cache steps 3-4, and `7` steps cache
+  step 2 (`[1, 1, 0, 1, 1, 1, 1]`). The first and last steps always compute.
   """
+  if total_steps is not None and total_steps < 1:
+    raise ValueError(f"total_steps must be >= 1 to build a steps mask, got {total_steps}.")
   # Prefer compute/cache bins if both are provided
   if compute_bins is not None and cache_bins is not None:
     return _steps_mask(
@@ -1289,8 +1314,8 @@ def steps_mask(
       total_steps=total_steps,
     )
 
-  assert (total_steps
-          is not None), "total_steps must be provided when using predefined mask_policy."
+  if total_steps is None:
+    raise ValueError("total_steps must be provided when using predefined mask_policy.")
   # 28 steps predefined policies
   predefined_policies = {
     # NOTE: last step will never cache by default
@@ -1456,21 +1481,24 @@ def steps_mask(
         total_steps,
       )
   elif total_steps < 8:
-    # case: 4 or 6 steps distilled models
-    assert total_steps in (4, 6), ("Only total_steps=4 or 6 is supported for predefined masks "
-                                   f"while total_steps < 8. Got total_steps={total_steps}.")
-    constant_plicy_4_steps = [[2, 1], [1]]
-    constant_plicy_6_steps = [[3, 1], [2]]
+    # Short schedules share one constant per step count across policies: there is no room to
+    # trade compute for cache differently between slow/medium/fast/ultra. 4 and 6 steps keep the
+    # distilled-model constants; 1-3 steps never cache, and 5/7 cache only the single middle step
+    # after a 2-step compute prefix, mirroring the 4-step table's [1, 1, 0, 1] shape.
     if total_steps == 4:
-      constant_plicy = constant_plicy_4_steps
+      constant_policy = [[2, 1], [1]]
+    elif total_steps == 6:
+      constant_policy = [[3, 1], [2]]
+    elif total_steps <= 3:
+      constant_policy = [[total_steps], []]
     else:
-      constant_plicy = constant_plicy_6_steps
+      constant_policy = [[2, total_steps - 3], [1]]
 
     predefined_policies = {
-      "slow": constant_plicy,
-      "medium": constant_plicy,
-      "fast": constant_plicy,
-      "ultra": constant_plicy,
+      "slow": constant_policy,
+      "medium": constant_policy,
+      "fast": constant_policy,
+      "ultra": constant_policy,
     }
 
   if mask_policy is not None:

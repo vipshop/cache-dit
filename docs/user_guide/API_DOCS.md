@@ -80,6 +80,13 @@ This function seamlessly integrates with both standard diffusion pipelines and c
       The computation policy for steps when using steps_computation_mask. It can be
       "dynamic" or "static". "dynamic" means using dynamic cache for steps marked as 0
       in steps_computation_mask, while "static" means using static cache for those steps.
+    - <span style="color:#c77dff;">steps_computation_mask_policy</span>: (`str`, *optional*, defaults to None):  
+      A predefined steps-mask policy: `slow`, `medium`, `fast`, `ultra` or their short aliases
+      `s`, `m`, `f`, `u`. When set and `steps_computation_mask` is None, the mask is generated
+      from `num_inference_steps` with the same generator as the CLI `--cache-config
+      'mask_policy=...'` key, so a policy requires `num_inference_steps` to be set. An explicit
+      `steps_computation_mask` wins over the policy. Default None keeps the config string and the
+      runtime behavior unchanged.
     - <span style="color:#c77dff;">force_refresh_step_hint</span>: (`int`, *optional*, defaults to None):  
       The step index hint to force refresh the cache. If provided, the cache will be
       refreshed at the beginning of this step. This is useful for some cases where the

@@ -1305,6 +1305,22 @@ The <span style="color:#c77dff;">steps_computation_mask</span> parameter adopts 
 
 It is a list of length num_inference_steps indicating whether to compute each step or not. <span style="color:#c77dff;">1 means must compute, 0 means use dynamic or static cache</span>. If provided, will override other settings to decide whether to compute each step. Please check the [📚examples/steps_mask](https://github.com/vipshop/cache-dit/blob/main/examples/api/run_steps_mask.py) for more details.
 
+You do not have to spell out the mask yourself: set <span style="color:#c77dff;">steps_computation_mask_policy</span> to a predefined policy and cache-dit generates the mask with `steps_mask(total_steps=num_inference_steps, mask_policy=...)`, exactly like `--cache-config 'DBCache,mask_policy=fast'` on the CLI. The policy requires `num_inference_steps`; an explicit `steps_computation_mask` always wins over the policy. Every schedule with `num_inference_steps >= 1` is covered: `1`-`3` steps compute every step, `4`/`6` steps keep their distilled-model constants, and `5`/`7` steps cache only the single middle step (`[1, 1, 0, 1, 1]` and `[1, 1, 0, 1, 1, 1, 1]`), so the first and last steps always compute.
+
+```python
+from cache_dit import DBCacheConfig
+
+cache_dit.enable_cache(
+  pipe_or_adapter,
+  cache_config=DBCacheConfig(
+    num_inference_steps=28,
+    # Same masks as --cache-config 'DBCache,mask_policy=fast'.
+    steps_computation_mask_policy="fast",
+    steps_computation_policy="dynamic",
+  ),
+)
+```
+
 
 ```python
 from cache_dit import DBCacheConfig, TaylorSeerCalibratorConfig
