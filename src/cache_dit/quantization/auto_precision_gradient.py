@@ -553,6 +553,12 @@ class _GradientPhaseRunner:
       capture.live_outputs = list(outputs)
     capture.check_versions()
     capture.check_replayed_digests()
+    # ``replayed_refs`` is never read after ``check_replayed_digests`` above. Non-``reference_grad``
+    # phases likewise never read ``source_refs`` again, so release these strong references before
+    # the next phase allocates its own activations on the same device.
+    capture.replayed_refs = []
+    if phase != "reference_grad":
+      capture.source_refs = []
     runtime.output = None
 
   def _install_candidate_hooks(self, capture: _PhaseCapture, phase: str) -> list[Any]:
@@ -1382,6 +1388,8 @@ def _measure_gradient_calibration(
       gradient_inputs = [(2.0 * tensor / squared).to(device=output.device, dtype=output.dtype)
                          for tensor, output in zip(delta_v, grad_capture.live_outputs)]
       grad_capture.check_versions()
+      # Mutation checks are complete; do not pin candidate source tensors through backward.
+      grad_capture.source_refs = []
       peaks.begin("backward")
       torch.autograd.backward(grad_capture.live_outputs,
                               grad_tensors=gradient_inputs,
