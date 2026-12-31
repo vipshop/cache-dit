@@ -86,6 +86,56 @@ def test_quantize_config_precision_plan_and_observer_cli():
     QuantizeConfig(quant_type="float8_per_row", precision_plan="to_q:float8_per_row")
 
 
+def test_quantize_config_auto_precision_cli(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+  from cache_dit.cli.quantize import build_quantize_config
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  args = resolve([
+    "--quantize-config",
+    "nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=bf16+budget_ratio=0.25+"
+    "budget_scope=total",
+  ])
+  qcfg = build_quantize_config(args)
+  assert qcfg.get_auto_precision() == {
+    "enabled": True,
+    "high_quant_type": "bf16",
+    "budget_ratio": 0.25,
+    "policy": "fixed_role",
+    "calibration_fn": None,
+    "budget_scope": "total",
+  }
+
+  plan_path = str(tmp_path / "plan.json")
+  replay_args = resolve(
+    ["--quantize-config", f"float8_per_row,cache_dit,auto_precision=plan_path={plan_path}"])
+  replay = build_quantize_config(replay_args)
+  assert replay.get_auto_precision() == {
+    "enabled": True,
+    "policy": "replay",
+    "plan_path": plan_path,
+  }
+
+  disabled = resolve(["--quantize-config", "auto_precision=enabled=false"])
+  assert disabled.quantize is False
+  assert disabled.quantize_type is None
+  assert resolve(["--quantize-config", "auto_precision=false"]).quantize is False
+  with pytest.raises(ValueError, match="live observer"):
+    resolve(["--quantize-config", "auto_precision=true"])
+  all_low = resolve(["--quantize-config", "nvfp4,cache_dit,auto_precision=enabled=false"])
+  assert all_low.quantize is True
+  assert build_quantize_config(all_low).get_auto_precision() == {}
+
+  for bad in (
+      "auto_precision=policy=fixed_role",
+      "nvfp4,cache_dit,auto_precision=policy=observer",
+      "nvfp4,cache_dit,auto_precision=calibration_fn=calibrate",
+      "nvfp4,cache_dit,auto_precision=policy=replay",
+      f"float8_per_row,cache_dit,auto_precision=plan_path={plan_path}+high_quant_type=bf16",
+  ):
+    with pytest.raises(ValueError):
+      build_quantize_config(resolve(["--quantize-config", bad]))
+
+
 def test_quantize_config_fp4_kwargs_cli(monkeypatch: pytest.MonkeyPatch) -> None:
   from cache_dit.cli.quantize import build_quantize_config
 
@@ -436,3 +486,52 @@ def test_quantize_config_precision_plan_rejects_bf16_and_empty_keys_in_python_ap
   cfg = QuantizeConfig(quant_type="float8_per_row",
                        precision_plan={"attn.to_q": "float8_weight_only"})
   assert cfg.precision_plan == {"attn.to_q": "float8_weight_only"}
+
+
+def test_quantize_config_auto_precision_gradient_cli_rejection(monkeypatch: pytest.MonkeyPatch,
+                                                               tmp_path) -> None:
+  from cache_dit.cli.quantize import build_quantize_config
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  for bad, match in (
+    ("nvfp4,cache_dit,auto_precision=policy=gradient", "policy='gradient'"),
+    ("nvfp4,cache_dit,auto_precision=gradient_steps=2", "Python-only"),
+    ("nvfp4,cache_dit,auto_precision=gradient_consistency=error", "Python-only"),
+    ("nvfp4,cache_dit,auto_precision=gradient_max_host_bytes=1024", "Python-only"),
+    ("nvfp4,cache_dit,auto_precision=gradient_max_device_bytes=1024", "Python-only"),
+    ("nvfp4,cache_dit,auto_precision=allocator=density+gradient_steps=2", "Python-only"),
+    ({
+      "quant_type": "nvfp4",
+      "backend": "cache_dit",
+      "auto_precision": {
+        "policy": "gradient"
+      },
+    }, "policy='gradient'"),
+    ({
+      "quant_type": "nvfp4",
+      "backend": "cache_dit",
+      "auto_precision": {
+        "gradient_steps": 2
+      },
+    }, "Python-only"),
+  ):
+    with pytest.raises(ValueError, match=match):
+      if isinstance(bad, dict):
+        from cache_dit.config_specs import _auto_precision
+
+        _auto_precision(bad["auto_precision"])
+      else:
+        build_quantize_config(resolve(["--quantize-config", bad]))
+  fixed = build_quantize_config(
+    resolve([
+      "--quantize-config",
+      "nvfp4,cache_dit,auto_precision=policy=fixed_role+high_quant_type=bf16",
+    ]))
+  assert fixed.get_auto_precision()["policy"] == "fixed_role"
+  assert "gradient_steps" not in fixed.get_auto_precision()
+  with pytest.raises(ValueError, match="requires policy='observer'"):
+    build_quantize_config(
+      resolve([
+        "--quantize-config",
+        "nvfp4,cache_dit,auto_precision=policy=fixed_role+allocator=density",
+      ]))

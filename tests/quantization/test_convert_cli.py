@@ -511,3 +511,69 @@ def test_convert_entrypoint_requires_a_selected_component(tmp_path: Path, monkey
       str(source), "--save-dir",
       str(tmp_path / "out"), "--quantize-config", "float8_weight_only", "--device", "cpu"
     ])
+
+
+def test_streaming_cli_args_and_shard_size_default(tmp_path: Path) -> None:
+  """--streaming parses the shard budget with GiB/GB and defaults to 4GiB."""
+
+  root = tmp_path / "model"
+  root.mkdir()
+  base = [
+    str(root), "--save-dir",
+    str(root), "--quantize-config", "float8_per_row,backend=cache_dit"
+  ]
+  args = converter._get_args(base + ["--streaming"])
+  assert args.streaming is True
+  assert args.resume is False
+  assert args.streaming_output_shard_size == 4 * 2 ** 30
+  args = converter._get_args(base + ["--streaming", "--streaming-output-shard-size", "1GB"])
+  assert args.streaming_output_shard_size == 10 ** 9
+  args = converter._get_args(base +
+                             ["--streaming", "--streaming-output-shard-size", "2GiB", "--resume"])
+  assert args.streaming_output_shard_size == 2 * 2 ** 30
+  assert args.resume is True
+  with pytest.raises(SystemExit):
+    converter._get_args(base + ["--resume"])
+  with pytest.raises(SystemExit):
+    converter._get_args(base + ["--streaming-output-shard-size", "1GiB"])
+
+
+def test_streaming_resume_skips_quantized_checkpoint_guard(tmp_path: Path) -> None:
+  """Streaming resume may re-apply --quantize-config for validation; normal requant stays
+  blocked."""
+
+  root = tmp_path / "checkpoint"
+  root.mkdir()
+  manifest = {
+    "format": "cache_dit_quantized_pipeline",
+    "version": 1,
+    "pipeline_class": "x:Y",
+    "source_model": str(root),
+    "components": {
+      "transformer": {
+        "config": "cache_dit_quant/transformer/config.json",
+        "manifest": "cache_dit_quant/transformer/component_manifest.json",
+      }
+    },
+    "streaming": {
+      "format_version": 1,
+      "components": {
+        "transformer": {
+          "tp_size": 1,
+          "rank_dirs": ["cache_dit_quant/transformer"],
+          "digest": "abc",
+        }
+      },
+    },
+  }
+  (root / "quant_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+  base = [
+    str(root), "--save-dir",
+    str(root), "--quantize-config", "float8_per_row,backend=cache_dit"
+  ]
+  with pytest.raises(ValueError, match="already contains quantized weights"):
+    converter._get_args(base)
+  args = converter._get_args(base + ["--streaming", "--resume"])
+  assert args.streaming is True and args.resume is True
+  assert args.quantize is True
+  assert args.quantize_type == "float8_per_row"

@@ -390,6 +390,62 @@ def test_auto_precision_config_validation(monkeypatch: pytest.MonkeyPatch) -> No
                          })
   assert fixed.get_auto_precision()["high_quant_type"] == "bf16"
   assert fixed.get_auto_precision()["policy"] == "fixed_role"
+  scoped = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "bf16",
+                            "budget_scope": "total",
+                          })
+  assert scoped.get_auto_precision()["budget_scope"] == "total"
+  with pytest.raises(ValueError, match="budget_scope"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "policy": "fixed_role",
+                     "budget_scope": "invalid",
+                   })
+
+  replay = QuantizeConfig(backend="cache_dit",
+                          quant_type="float8_per_row",
+                          auto_precision={"plan_path": "/tmp/auto-plan.json"})
+  assert replay.get_auto_precision() == {
+    "enabled": True,
+    "policy": "replay",
+    "plan_path": "/tmp/auto-plan.json",
+  }
+  explicit_replay = QuantizeConfig(backend="cache_dit",
+                                   quant_type="float8_per_row",
+                                   auto_precision={
+                                     "policy": "replay",
+                                     "plan_path": "/tmp/auto-plan.json",
+                                   })
+  assert explicit_replay.get_auto_precision() == replay.get_auto_precision()
+  import torch
+  from cache_dit.quantization.auto_precision import run_auto_precision
+
+  with pytest.raises(FileNotFoundError):
+    run_auto_precision(torch.nn.Linear(4, 4), replay)
+  for conflict in ({
+      "budget_ratio": 0.2
+  }, {
+      "high_quant_type": "bf16"
+  }, {
+      "calibration_fn": calibration
+  }, {
+      "budget_scope": "total"
+  }):
+    with pytest.raises(ValueError, match="plan-generation"):
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="float8_per_row",
+                     auto_precision={
+                       "plan_path": "/tmp/auto-plan.json",
+                       **conflict
+                     })
+  with pytest.raises(ValueError, match="requires plan_path"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="float8_per_row",
+                   auto_precision={"policy": "replay"})
 
   cases = [
     ({
@@ -474,6 +530,342 @@ def test_auto_precision_config_validation(monkeypatch: pytest.MonkeyPatch) -> No
     QuantizeConfig(backend="cache_dit",
                    quant_type="float8_per_row",
                    auto_precision={"policy": "fixed_role"})
+
+
+def test_auto_precision_plan_path_preflight_without_ray(tmp_path, monkeypatch) -> None:
+  from cache_dit.caching.cache_interface import _validate_auto_precision_plan_path
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  plan_path = tmp_path / "plan.json"
+  plan_path.write_text("{}", encoding="utf-8")
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="float8_per_row",
+                          auto_precision={"plan_path": str(plan_path)})
+  _validate_auto_precision_plan_path(config)
+  missing = QuantizeConfig(backend="cache_dit",
+                           quant_type="float8_per_row",
+                           auto_precision={"plan_path": str(tmp_path / "missing.json")})
+  with pytest.raises(ValueError, match="not readable on the Ray driver"):
+    _validate_auto_precision_plan_path(missing)
+
+
+def test_auto_precision_native_tp_budget_uses_global_weight(monkeypatch) -> None:
+  from types import SimpleNamespace
+  import torch
+  from torch import nn
+  from cache_dit.distributed.tensor_parallel.layers import TensorParallelLinear
+  from cache_dit.distributed.tensor_parallel.plans import ActivationLayout
+  from cache_dit.distributed.tensor_parallel.plans import LinearShardSpec
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.precision_plan import collect_auto_meta
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr("cache_dit.quantization.precision_plan._check_cuda_gate", lambda *_a: None)
+  inner = nn.Linear(8, 6, bias=False, dtype=torch.bfloat16)
+  spec = LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=12)
+  wrapper = TensorParallelLinear(inner, SimpleNamespace(tp_size=2), spec, ActivationLayout())
+  model = nn.Module()
+  model.proj = wrapper
+  config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4", regional_quantize=False)
+  metas = collect_auto_meta(model, config, "nvfp4", "float8_per_row")
+  assert metas["proj"].num_params == 96
+  assert metas["proj"].weight_shape == (12, 8)
+
+  wrapper.shard_spec = LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=0)
+  with pytest.raises(ValueError, match="declares full_in_features=8 and full_out_features=0"):
+    collect_auto_meta(model, config, "nvfp4", "float8_per_row")
+
+
+@pytest.mark.parametrize("high_type", ["bf16", "float8_per_row"])
+def test_auto_precision_exact_plan_roundtrip(tmp_path, monkeypatch, high_type) -> None:
+  import copy
+  import importlib.util
+  import json
+  import torch
+  from torch import nn
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.precision_plan import collect_auto_meta
+
+  spec = importlib.util.find_spec("cache_dit.quantization.auto_precision_plan")
+  assert spec is not None, "exact auto-precision plan module is missing"
+  from cache_dit.quantization.auto_precision_plan import build_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import load_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import validate_auto_precision_plan
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr("cache_dit.quantization.precision_plan._check_cuda_gate", lambda *_a: None)
+
+  class ExactToy(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+      self.single_transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+
+  model = ExactToy()
+  config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4", regional_quantize=False)
+  metas = collect_auto_meta(model, config, "nvfp4", "bf16")
+  plan = build_auto_precision_plan(model,
+                                   metas,
+                                   "nvfp4", {"transformer_blocks.0": high_type},
+                                   {"single_transformer_blocks.0": "nvfp4"},
+                                   report={"budget_ratio": 0.2})
+  path = tmp_path / "plan.json"
+  dump_auto_precision_plan(path, plan)
+  loaded = load_auto_precision_plan(path)
+  assert loaded == plan
+  assert set(loaded["high_layers"]) == {"transformer_blocks.0"}
+  assert set(loaded["low_layers"]) == {"single_transformer_blocks.0"}
+  assert validate_auto_precision_plan(model, config, loaded) == loaded
+  assert path.stat().st_mode & 0o777 == 0o644
+  with pytest.raises(ValueError, match="topology"):
+    validate_auto_precision_plan(model, config, loaded, topology={"world_size": 2})
+  with pytest.raises(ValueError, match="was built for"):
+    validate_auto_precision_plan(nn.Sequential(), config, loaded)
+
+  changed = copy.deepcopy(loaded)
+  source_name = loaded["candidate_layers"][0]
+  changed["candidate_layers"] = sorted(set(changed["candidate_layers"]) | {"new.layer"})
+  changed["layer_metadata"]["new.layer"] = copy.deepcopy(loaded["layer_metadata"][source_name])
+  changed["layer_metadata"]["new.layer"]["candidate_names"] = ["new.layer"]
+  with pytest.raises(ValueError, match="candidate set changed"):
+    validate_auto_precision_plan(model, config, changed)
+
+  duplicate = tmp_path / "duplicate.json"
+  duplicate.write_text('{"format_version": 1, "format_version": 1}', encoding="utf-8")
+  with pytest.raises(ValueError, match="Duplicate JSON key"):
+    load_auto_precision_plan(duplicate)
+  unsafe = copy.deepcopy(plan)
+  unsafe["report"]["calibration_fn"] = lambda: None
+  with pytest.raises(ValueError, match="JSON-safe"):
+    dump_auto_precision_plan(tmp_path / "unsafe.json", unsafe)
+  assert json.loads(path.read_text())["match"] == "exact"
+
+
+def test_auto_precision_exact_plan_fail_closed(tmp_path, monkeypatch) -> None:
+  import copy
+  import importlib.util
+  import json
+  import torch
+  from torch import nn
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.precision_plan import collect_auto_meta
+  from cache_dit.quantization.precision_plan import layer_support_reason
+
+  assert importlib.util.find_spec("cache_dit.quantization.auto_precision_plan") is not None
+  from cache_dit.quantization.auto_precision_plan import build_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import load_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import validate_auto_precision_plan
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr("cache_dit.quantization.precision_plan._check_cuda_gate", lambda *_a: None)
+
+  class PlanToy(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+      self.single_transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+
+  model = PlanToy()
+  config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4", regional_quantize=False)
+  metas = collect_auto_meta(model, config, "nvfp4", "bf16")
+  plan = build_auto_precision_plan(model, metas, "nvfp4",
+                                   {"transformer_blocks.0": "float8_per_row"},
+                                   {"single_transformer_blocks.0": "nvfp4"})
+  with pytest.raises(ValueError, match="empty precision_plan"):
+    validate_auto_precision_plan(
+      model,
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     regional_quantize=False,
+                     precision_plan={"any": "float8_per_row"}), plan)
+  with pytest.raises(ValueError, match="base type"):
+    validate_auto_precision_plan(
+      model,
+      QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False),
+      plan)
+
+  model.transformer_blocks[0].weight.data = torch.randn(8, 4, dtype=torch.bfloat16)
+  with pytest.raises(ValueError, match="fingerprint mismatch"):
+    validate_auto_precision_plan(model, config, plan)
+  model.transformer_blocks[0].weight.data = torch.randn(4, 4, dtype=torch.bfloat16)
+
+  original_support = layer_support_reason
+
+  def reject_high(child, inner, quant_type):
+    if quant_type == "float8_per_row":
+      return "forced high-precision rejection"
+    return original_support(child, inner, quant_type)
+
+  monkeypatch.setattr("cache_dit.quantization.precision_plan.layer_support_reason", reject_high)
+  with pytest.raises(ValueError, match="cannot restore"):
+    validate_auto_precision_plan(model, config, plan)
+  monkeypatch.setattr("cache_dit.quantization.precision_plan.layer_support_reason",
+                      original_support)
+
+  for field, value in (("format_version", 2), ("format_version", True), ("match", "fuzzy"),
+                       ("unknown", True)):
+    changed = copy.deepcopy(plan)
+    changed[field] = value
+    with pytest.raises(ValueError):
+      dump_auto_precision_plan(tmp_path / f"bad-{field}.json", changed)
+  changed = copy.deepcopy(plan)
+  changed["topology"]["world_size"] = True
+  with pytest.raises(ValueError, match="world_size"):
+    dump_auto_precision_plan(tmp_path / "bad-world.json", changed)
+  changed = copy.deepcopy(plan)
+  changed["report"] = []
+  with pytest.raises(ValueError, match="report must be a JSON object"):
+    dump_auto_precision_plan(tmp_path / "bad-report.json", changed)
+  changed = copy.deepcopy(plan)
+  changed["report"]["score"] = float("nan")
+  with pytest.raises(ValueError, match="JSON-safe"):
+    dump_auto_precision_plan(tmp_path / "bad-finite.json", changed)
+  changed = copy.deepcopy(plan)
+  changed["topology"]["extra"] = 1
+  with pytest.raises(ValueError, match="exactly world_size"):
+    dump_auto_precision_plan(tmp_path / "bad-topology.json", changed)
+  with pytest.raises(ValueError, match="JSON object"):
+    validate_auto_precision_plan(model, config, None)
+  with pytest.raises(ValueError, match="JSON object"):
+    dump_auto_precision_plan(tmp_path / "none.json", None)
+
+  bom_path = tmp_path / "bom.json"
+  bom_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(plan).encode())
+  assert load_auto_precision_plan(bom_path) == plan
+
+
+@pytest.mark.parametrize("high_type", ["bf16", "float8_per_row"])
+def test_auto_precision_replay_executes_exact_plan(tmp_path, monkeypatch, high_type) -> None:
+  import importlib.util
+  import torch
+  from torch import nn
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.precision_plan import collect_auto_meta
+
+  assert importlib.util.find_spec("cache_dit.quantization.auto_precision_plan") is not None
+  assert importlib.util.find_spec("cache_dit.quantization.auto_precision_replay") is not None
+  from cache_dit.quantization.auto_precision_plan import build_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+  from cache_dit.quantization.auto_precision_replay import replay_auto_precision
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr("cache_dit.quantization.precision_plan._check_cuda_gate", lambda *_a: None)
+
+  class ReplayToy(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+      self.single_transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+
+    def forward(self, x):
+      return self.transformer_blocks[0](x) + self.single_transformer_blocks[0](x)
+
+  class FakeQuant(nn.Module):
+
+    def __init__(self, linear) -> None:
+      super().__init__()
+      self.linear = linear
+
+    def forward(self, x):
+      return self.linear(x)
+
+  model = ReplayToy()
+  config = QuantizeConfig(backend="cache_dit", quant_type="nvfp4", regional_quantize=False)
+  metas = collect_auto_meta(model, config, "nvfp4", "bf16")
+  plan = build_auto_precision_plan(model, metas, "nvfp4", {"transformer_blocks.0": high_type},
+                                   {"single_transformer_blocks.0": "nvfp4"})
+  path = tmp_path / "replay.json"
+  dump_auto_precision_plan(path, plan)
+  replay_config = QuantizeConfig(backend="cache_dit",
+                                 quant_type="nvfp4",
+                                 regional_quantize=False,
+                                 auto_precision={"plan_path": str(path)})
+  calls = []
+
+  def fake_run_group(module, _config, quant_type, names):
+    calls.append((quant_type, list(names)))
+    for name in names:
+      parent_name, _, child_name = name.rpartition(".")
+      parent = module.get_submodule(parent_name) if parent_name else module
+      child = getattr(parent, child_name)
+      if child_name.isdigit():
+        parent[int(child_name)] = FakeQuant(child)
+      else:
+        setattr(parent, child_name, FakeQuant(child))
+    return list(names), {}
+
+  monkeypatch.setattr("cache_dit.quantization.auto_precision_replay.run_group", fake_run_group)
+  inputs = torch.randn(2, 4, dtype=torch.bfloat16)
+  expected = model(inputs)
+  result = replay_auto_precision(model, replay_config)
+  assert torch.equal(result(inputs), expected)
+  assert calls == [(quant_type, [name]) for quant_type, name in (
+    [("nvfp4", "single_transformer_blocks.0")] +
+    ([("float8_per_row", "transformer_blocks.0")] if high_type == "float8_per_row" else []))]
+  assert result._auto_precision_result["precision_plan"] == {}
+  assert result._auto_precision_result["high_layers"] == {"transformer_blocks.0": high_type}
+  assert result._auto_precision_plan["match"] == "exact"
+  assert getattr(result, "_fp8_quantized_layers",
+                 ()) == (("transformer_blocks.0", ) if high_type == "float8_per_row" else ())
+  assert result._fp4_quantized_layers == ("single_transformer_blocks.0", )
+
+
+def test_auto_precision_replay_fp4_kwargs_requires_nvfp4(tmp_path, monkeypatch) -> None:
+  import torch
+  from torch import nn
+  from cache_dit.quantization.backend import QuantizeBackend
+  from cache_dit.quantization.precision_plan import collect_auto_meta
+  from cache_dit.quantization.auto_precision_plan import build_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import validate_auto_precision_plan
+  from cache_dit.quantization.auto_precision_replay import replay_auto_precision
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  monkeypatch.setattr("cache_dit.quantization.precision_plan._check_cuda_gate", lambda *_a: None)
+
+  class ReplayToy(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+      self.single_transformer_blocks = nn.ModuleList([nn.Linear(4, 4, dtype=torch.bfloat16)])
+
+  model = ReplayToy()
+  config = QuantizeConfig(backend="cache_dit", quant_type="float8_per_row", regional_quantize=False)
+  metas = collect_auto_meta(model, config, "float8_per_row", "bf16")
+  for high_type in ("nvfp4", "bf16"):
+    plan = build_auto_precision_plan(model,
+                                     metas,
+                                     "float8_per_row", {"transformer_blocks.0": high_type},
+                                     {"single_transformer_blocks.0": "float8_per_row"},
+                                     fp4_kwargs=({
+                                       "weight_scale_search": "4o6"
+                                     } if high_type == "nvfp4" else None))
+    path = tmp_path / f"{high_type}.json"
+    dump_auto_precision_plan(path, plan)
+    replay_config = QuantizeConfig(backend="cache_dit",
+                                   quant_type="float8_per_row",
+                                   regional_quantize=False,
+                                   auto_precision={"plan_path": str(path)},
+                                   fp4_kwargs={"weight_scale_search": "4o6"})
+    assert replay_config.get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+    if high_type == "nvfp4":
+      assert validate_auto_precision_plan(model, replay_config, plan) == plan
+    else:
+      with pytest.raises(ValueError, match="requires at least one NVFP4"):
+        replay_auto_precision(model, replay_config)
+
+  rtn_plan = build_auto_precision_plan(model, metas, "float8_per_row",
+                                       {"transformer_blocks.0": "nvfp4"},
+                                       {"single_transformer_blocks.0": "float8_per_row"})
+  with pytest.raises(ValueError, match="FP4 recipe mismatch"):
+    validate_auto_precision_plan(model, replay_config, rtn_plan)
 
 
 def test_needs_unified_router_family_selection(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -574,6 +966,34 @@ def test_auto_precision_role_grouping_and_selection() -> None:
   assert budget == 57
   assert used == 55
 
+  eligible = synthetic[1:]
+  selected, budget, used = select_groups(synthetic,
+                                         0.5, {
+                                           "a": 0.9,
+                                           "b": 0.8,
+                                           "c": 0.1
+                                         },
+                                         "observer",
+                                         eligible_groups=eligible,
+                                         budget_scope="eligible")
+  assert [group.name for group in selected] == ["c"]
+  assert budget == 27
+  assert used == 25
+  selected, budget, used = select_groups(synthetic,
+                                         0.5, {
+                                           "a": 0.9,
+                                           "b": 0.8,
+                                           "c": 0.1
+                                         },
+                                         "observer",
+                                         eligible_groups=eligible,
+                                         budget_scope="total")
+  assert [group.name for group in selected] == ["b", "c"]
+  assert budget == 57
+  assert used == 55
+  with pytest.raises(ValueError, match="budget_scope"):
+    select_groups(synthetic, 0.5, budget_scope="unknown")
+
   # fixed_role favors later blocks; a 50% budget selects exactly all block-1 groups.
   selected, _, used = select_groups(groups, 0.5, None, "fixed_role")
   total_params = sum(group.num_params for group in groups)
@@ -626,6 +1046,31 @@ def test_auto_precision_role_grouping_and_selection() -> None:
   del torch
 
 
+def test_auto_precision_internal_nvfp4_provenance_is_not_public_input() -> None:
+  from cache_dit.caching.load_configs import load_quantize_config
+
+  common = {
+    "backend": "cache_dit",
+    "quant_type": "float8_per_row",
+    "fp4_kwargs": {
+      "weight_scale_search": "4o6"
+    },
+    "_auto_precision_has_nvfp4": True,
+  }
+  with pytest.raises(ValueError, match="fp4_kwargs is only valid"):
+    QuantizeConfig.from_kwargs(**common)
+  with pytest.raises(ValueError, match="fp4_kwargs is only valid"):
+    load_quantize_config({"quantize_config": common})
+  plain = QuantizeConfig.from_kwargs(backend="cache_dit",
+                                     quant_type="float8_per_row",
+                                     _auto_precision_has_nvfp4=True)
+  assert plain._auto_precision_has_nvfp4 is False
+  with pytest.raises(TypeError, match="must be a bool"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="float8_per_row",
+                   _auto_precision_has_nvfp4="false")
+
+
 def test_auto_precision_meta_support_reasons(monkeypatch: pytest.MonkeyPatch) -> None:
   import torch
   from torch import nn
@@ -647,3 +1092,295 @@ def test_auto_precision_meta_support_reasons(monkeypatch: pytest.MonkeyPatch) ->
   assert metas["good"].low_reason is None and metas["good"].high_reason is None
   assert metas["bad"].low_reason == "weight dtype float32 != bfloat16"
   assert metas["bad"].high_reason == "weight dtype float32 != bfloat16"
+
+
+def test_auto_precision_score_aggregation_modes_and_missing_steps() -> None:
+  import math
+
+  from cache_dit.quantization.auto_precision import RoleGroup
+  from cache_dit.quantization.auto_precision import aggregate_group_scores
+  from cache_dit.quantization.auto_precision import group_benefits
+
+  groups = [RoleGroup("x", "other", ("x", ), 10), RoleGroup("y", "other", ("y", ), 10)]
+  steps = [
+    {
+      "x": {
+        "sse": 1.0,
+        "sref": 100.0
+      },
+      "y": {
+        "sse": 9.0,
+        "sref": 100.0
+      },
+    },
+    {
+      "x": {
+        "sse": 100.0,
+        "sref": 100.0
+      },
+      "y": {
+        "sse": 0.0,
+        "sref": 100.0
+      },
+    },
+    {
+      "x": {
+        "sse": 25.0,
+        "sref": 100.0
+      },
+    },
+  ]
+  weighted = aggregate_group_scores(groups, steps, "weighted")
+  assert weighted["x"] == pytest.approx(math.sqrt(126.0 / 300.0))
+  assert weighted["y"] == pytest.approx(math.sqrt(9.0 / 200.0))
+  from cache_dit.quantization.auto_precision import group_scores
+  cumulative = {
+    "x": {
+      "sse": 126.0,
+      "sref": 300.0
+    },
+    "y": {
+      "sse": 9.0,
+      "sref": 200.0
+    },
+  }
+  assert aggregate_group_scores(groups, [cumulative],
+                                "weighted") == group_scores(groups, cumulative)
+  mean = aggregate_group_scores(groups, steps, "mean")
+  assert mean["x"] == pytest.approx((0.1 + 1.0 + 0.5) / 3.0)
+  assert mean["y"] == pytest.approx(0.15)
+  median = aggregate_group_scores(groups, steps, "median")
+  assert median["x"] == pytest.approx(0.5)
+  assert median["y"] == pytest.approx(0.15)
+  maximum = aggregate_group_scores(groups, steps, "max")
+  assert maximum == {"x": 1.0, "y": 0.3}
+  assert group_benefits(groups, steps) == pytest.approx(mean)
+  with pytest.raises(ValueError, match="score_aggregation"):
+    aggregate_group_scores(groups, steps, "unknown")
+
+
+def test_auto_precision_density_allocator_compares_best_single_and_ties() -> None:
+  from cache_dit.quantization.auto_precision import RoleGroup
+  from cache_dit.quantization.auto_precision import select_groups
+
+  groups = [
+    RoleGroup("a", "other", ("a", ), 60),
+    RoleGroup("b", "other", ("b", ), 30),
+    RoleGroup("c", "other", ("c", ), 25),
+    RoleGroup("d", "other", ("d", ), 5),
+  ]
+  benefits = {"a": 100.0, "b": 60.0, "c": 20.0, "d": 5.0}
+  selected, budget, used = select_groups(groups,
+                                         0.5,
+                                         allocator="density",
+                                         benefit_by_group=benefits)
+  assert [group.name for group in selected] == ["a"]
+  assert budget == 60 and used == 60
+  tied = [RoleGroup("a", "other", ("a", ), 30), RoleGroup("b", "other", ("b", ), 30)]
+  selected, _, used = select_groups(tied,
+                                    0.5,
+                                    allocator="density",
+                                    benefit_by_group={
+                                      "a": 50.0,
+                                      "b": 50.0
+                                    })
+  assert [group.name for group in selected] == ["a"] and used == 30
+  with pytest.raises(ValueError, match="benefit_by_group"):
+    select_groups(groups, 0.5, allocator="density")
+
+
+def test_auto_precision_aggregation_and_allocator_config_validation() -> None:
+  calibration = lambda module: module()
+  config = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          auto_precision={
+                            "calibration_fn": calibration,
+                            "score_aggregation": "mean",
+                            "allocator": "density",
+                          })
+  resolved = config.get_auto_precision()
+  assert resolved["score_aggregation"] == "mean" and resolved["allocator"] == "density"
+  defaults = QuantizeConfig(backend="cache_dit",
+                            quant_type="nvfp4",
+                            auto_precision={
+                              "calibration_fn": calibration
+                            }).get_auto_precision()
+  assert "score_aggregation" not in defaults and "allocator" not in defaults
+  with pytest.raises(ValueError, match="requires policy='observer'"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "policy": "fixed_role",
+                     "allocator": "density",
+                   })
+  with pytest.raises(ValueError, match="score_aggregation"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "calibration_fn": calibration,
+                     "score_aggregation": "unknown",
+                   })
+  with pytest.raises(ValueError, match="plan-generation"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "plan_path": "plan.json",
+                     "allocator": "density",
+                   })
+  from cache_dit.config_specs import _auto_precision
+  parsed = _auto_precision("policy=fixed_role+allocator=density")
+  assert parsed["allocator"] == "density"
+  with pytest.raises(ValueError, match="requires policy='observer'"):
+    QuantizeConfig(backend="cache_dit", quant_type="nvfp4", auto_precision=parsed)
+
+
+def test_auto_precision_gradient_config_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  calibration = lambda module=None, phase=None: None
+  resolved = QuantizeConfig(backend="cache_dit",
+                            quant_type="nvfp4",
+                            auto_precision={
+                              "policy": "gradient",
+                              "calibration_fn": calibration,
+                            }).get_auto_precision()
+  assert resolved == {
+    "enabled": True,
+    "high_quant_type": "float8_per_row",
+    "budget_ratio": 0.2,
+    "policy": "gradient",
+    "calibration_fn": calibration,
+    "gradient_steps": 1,
+    "gradient_consistency": "warn",
+    "gradient_max_host_bytes": None,
+    "gradient_max_device_bytes": None,
+  }
+  tuned = QuantizeConfig(backend="cache_dit",
+                         quant_type="nvfp4",
+                         auto_precision={
+                           "policy": "gradient",
+                           "calibration_fn": calibration,
+                           "gradient_steps": 3,
+                           "gradient_consistency": "ERROR",
+                           "gradient_max_host_bytes": 4096,
+                           "gradient_max_device_bytes": 8192,
+                           "allocator": "density",
+                         }).get_auto_precision()
+  assert tuned["gradient_steps"] == 3
+  assert tuned["gradient_consistency"] == "error"
+  assert tuned["gradient_max_host_bytes"] == 4096
+  assert tuned["gradient_max_device_bytes"] == 8192
+  assert tuned["allocator"] == "density"
+
+  with pytest.raises(ValueError, match="requires a callable calibration_fn"):
+    QuantizeConfig(backend="cache_dit", quant_type="nvfp4", auto_precision={"policy": "gradient"})
+  with pytest.raises(ValueError, match="score_aggregation"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "policy": "gradient",
+                     "calibration_fn": calibration,
+                     "score_aggregation": "mean",
+                   })
+  for bad_key, value, exc_type, match in (
+    ("gradient_steps", 0, ValueError, "gradient_steps"),
+    ("gradient_steps", -2, ValueError, "gradient_steps"),
+    ("gradient_steps", True, ValueError, "gradient_steps"),
+    ("gradient_steps", 1.5, ValueError, "gradient_steps"),
+    ("gradient_consistency", "ignore", ValueError, "gradient_consistency"),
+    ("gradient_consistency", 1, TypeError, "gradient_consistency"),
+    ("gradient_max_host_bytes", 0, ValueError, "gradient_max_host_bytes"),
+    ("gradient_max_host_bytes", -1, ValueError, "gradient_max_host_bytes"),
+    ("gradient_max_host_bytes", True, TypeError, "gradient_max_host_bytes"),
+    ("gradient_max_device_bytes", 0, ValueError, "gradient_max_device_bytes"),
+    ("gradient_max_device_bytes", 1.5, TypeError, "gradient_max_device_bytes"),
+  ):
+    with pytest.raises(exc_type, match=match):
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     auto_precision={
+                       "policy": "gradient",
+                       "calibration_fn": calibration,
+                       bad_key: value,
+                     })
+  for policy in ("observer", "fixed_role"):
+    with pytest.raises(ValueError, match="require policy='gradient'"):
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     auto_precision={
+                       "policy": policy,
+                       "calibration_fn": calibration,
+                       "gradient_steps": 2,
+                     })
+  with pytest.raises(ValueError, match="plan-generation"):
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   auto_precision={
+                     "plan_path": "plan.json",
+                     "gradient_steps": 2,
+                   })
+  for conflict in ({
+      "gradient_consistency": "error"
+  }, {
+      "gradient_max_host_bytes": 1024
+  }, {
+      "gradient_max_device_bytes": 1024
+  }, {
+      "gradient_steps": 2
+  }):
+    with pytest.raises(ValueError, match="plan-generation"):
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     auto_precision={
+                       "plan_path": "plan.json",
+                       **conflict
+                     })
+  observer = QuantizeConfig(backend="cache_dit",
+                            quant_type="nvfp4",
+                            auto_precision={
+                              "calibration_fn": calibration
+                            }).get_auto_precision()
+  assert observer == {
+    "enabled": True,
+    "high_quant_type": "float8_per_row",
+    "budget_ratio": 0.2,
+    "policy": "observer",
+    "calibration_fn": calibration,
+  }
+  fixed = QuantizeConfig(backend="cache_dit",
+                         quant_type="nvfp4",
+                         auto_precision={
+                           "policy": "fixed_role",
+                           "high_quant_type": "bf16",
+                         }).get_auto_precision()
+  assert fixed == {
+    "enabled": True,
+    "high_quant_type": "bf16",
+    "budget_ratio": 0.2,
+    "policy": "fixed_role",
+    "calibration_fn": None,
+  }
+  replay = QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          auto_precision={
+                            "plan_path": "plan.json"
+                          }).get_auto_precision()
+  assert replay == {"enabled": True, "policy": "replay", "plan_path": "plan.json"}
+  from cache_dit.config_specs import _auto_precision
+
+  for value, match in (
+    ("policy=gradient", "policy='gradient'"),
+    ("gradient_steps=2", "Python-only"),
+    ("gradient_consistency=error", "Python-only"),
+    ("gradient_max_host_bytes=1024", "Python-only"),
+    ("gradient_max_device_bytes=1024", "Python-only"),
+    ({
+      "policy": "gradient"
+    }, "policy='gradient'"),
+    ({
+      "gradient_steps": 2
+    }, "Python-only"),
+  ):
+    with pytest.raises(ValueError, match=match):
+      _auto_precision(value)

@@ -7,6 +7,7 @@ manifest handling and the SVDQ DQ layout stay on the CPU.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import importlib.util
 import json
@@ -612,7 +613,10 @@ def test_config_snapshot_covers_every_serializable_field() -> None:
     }},
   )
   snapshot = _config_snapshot(config)
-  transient = {"calibrate_fn", "serialize_to", "filter_fn", "observer", "auto_precision"}
+  transient = {
+    "calibrate_fn", "serialize_to", "filter_fn", "observer", "auto_precision",
+    "_auto_precision_has_nvfp4"
+  }
   assert set(snapshot) == {field.name for field in dataclasses.fields(config)} - transient
   assert snapshot["components_to_quantize"] == config.components_to_quantize
 
@@ -1343,9 +1347,610 @@ def test_mixed_native_component_preserves_per_family_metadata(work_dir: Path) ->
   _assert_same_outputs(quantized, restored, _probe_input(4, 256))
 
 
+@requires_native_fp4
+def test_auto_precision_component_and_standalone_plan_roundtrip(work_dir: Path) -> None:
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import load_auto_precision_plan
+
+  torch.manual_seed(18)
+  source = ToyTransformer().cuda()
+  source_state = {name: value.detach().clone() for name, value in source.state_dict().items()}
+  config = _native_config("nvfp4",
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                          })
+  quantized = quantize(source, config)
+  generated_plan = quantized._auto_precision_plan
+  assert generated_plan["high_layers"]
+  assert quantized._auto_precision_result["precision_plan"] == {}
+
+  component_dir = work_dir / "auto_precision"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+  manifest = _read_json(manifest_path)
+  assert manifest["version"] == 1
+  assert manifest["auto_precision"] == generated_plan
+  assert manifest["quantize_config"]["precision_plan"] is None
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  assert restored._auto_precision_plan == generated_plan
+  assert restored._auto_precision_result["high_layers"] == generated_plan["high_layers"]
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+  plan_path = work_dir / "auto_precision.json"
+  dump_auto_precision_plan(plan_path, generated_plan)
+  assert load_auto_precision_plan(plan_path) == generated_plan
+  replay_shell = ToyTransformer().cuda()
+  replay_shell.load_state_dict(source_state)
+  replay_config = _native_config("nvfp4", auto_precision={"plan_path": str(plan_path)})
+  replayed = quantize(replay_shell, replay_config)
+  assert replayed._auto_precision_result["policy"] == "replay"
+  assert replayed._auto_precision_plan == generated_plan
+  _assert_same_outputs(quantized, replayed, _probe_input(4, 256))
+
+  tampered = copy.deepcopy(manifest)
+  first_high = next(iter(tampered["auto_precision"]["high_layers"]))
+  tampered["auto_precision"]["high_layers"][first_high] = "bf16"
+  manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+  with pytest.raises(ValueError, match="does not match native checkpoint layers"):
+    load_quantized_component(ToyTransformer().cuda(), component_dir)
+
+
+@requires_native_fp4
+def test_auto_precision_gradient_component_manifest_roundtrip(work_dir: Path) -> None:
+  """A gradient-generated plan survives the component manifest and replays bit-exactly."""
+
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+  from cache_dit.quantization.auto_precision_plan import load_auto_precision_plan
+
+  torch.manual_seed(31)
+  source = ToyTransformer().cuda()
+  source_state = {name: value.detach().clone() for name, value in source.state_dict().items()}
+  inputs = _probe_input(4, 256)
+  phases: list[str] = []
+
+  def calibration_fn(module=None, phase=None):
+    phases.append(phase)
+    module(inputs)
+
+  config = _native_config("nvfp4",
+                          auto_precision={
+                            "policy": "gradient",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                            "calibration_fn": calibration_fn,
+                          })
+  quantized = quantize(source, config)
+  assert phases == ["reference", "quantized", "reference_grad"]
+  generated_plan = quantized._auto_precision_plan
+  report = quantized._auto_precision_result
+  assert report["policy"] == "gradient"
+  assert report["gradient_steps"] == 1 and report["phase_forwards"] == 3
+  assert report["gradient"]["consistency"] > 0.0
+  assert generated_plan["report"] == report
+  assert generated_plan["high_layers"] and generated_plan["low_layers"]
+
+  component_dir = work_dir / "gradient_auto_precision"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+  manifest = _read_json(manifest_path)
+  assert manifest["version"] == 1
+  assert manifest["auto_precision"] == generated_plan
+  assert manifest["quantize_config"]["precision_plan"] is None
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  assert restored._auto_precision_plan == generated_plan
+  assert restored._auto_precision_result["policy"] == "gradient"
+  assert restored._auto_precision_result["gradient"] == report["gradient"]
+  assert restored._auto_precision_result["high_layers"] == generated_plan["high_layers"]
+  _assert_same_outputs(quantized, restored, inputs)
+
+  plan_path = work_dir / "gradient_auto_precision.json"
+  dump_auto_precision_plan(plan_path, generated_plan)
+  assert load_auto_precision_plan(plan_path) == generated_plan
+  replay_shell = ToyTransformer().cuda()
+  replay_shell.load_state_dict(source_state)
+  replayed = quantize(replay_shell,
+                      _native_config("nvfp4", auto_precision={"plan_path": str(plan_path)}))
+  assert replayed._auto_precision_result["policy"] == "replay"
+  assert replayed._auto_precision_result["gradient"] == report["gradient"]
+  assert replayed._auto_precision_plan == generated_plan
+  _assert_same_outputs(quantized, replayed, inputs)
+
+
+@requires_native_fp4
+def test_auto_precision_fp8_base_nvfp4_high_recipe_roundtrip(work_dir: Path) -> None:
+  from cache_dit.quantization.auto_precision_plan import dump_auto_precision_plan
+
+  torch.manual_seed(21)
+  source = ToyTransformer().cuda()
+  source_state = {name: value.detach().clone() for name, value in source.state_dict().items()}
+  config = _native_config("float8_per_row",
+                          fp4_kwargs={"weight_scale_search": "4o6"},
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "nvfp4",
+                            "budget_ratio": 0.5,
+                          })
+  quantized = quantize(source, config)
+  generated_plan = quantized._auto_precision_plan
+  assert generated_plan["high_layers"] and generated_plan["low_layers"]
+  assert quantized._quantize_config._auto_precision_has_nvfp4 is True
+  assert quantized._quantize_config.get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+  high_name = next(iter(generated_plan["high_layers"]))
+  high_layer = quantized.get_submodule(high_name)
+  expected_global = (source_state[f"{high_name}.weight"].float().abs().amax(dim=1).double() /
+                     (6.0 * 256.0)).float()
+  assert torch.equal(high_layer.wglobal_scales, expected_global)
+
+  component_dir = work_dir / "auto_precision_fp8_nvfp4_4o6"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+  manifest = _read_json(manifest_path)
+  assert "_auto_precision_has_nvfp4" not in manifest["quantize_config"]
+  assert manifest["quantize_config"]["fp4_kwargs"] == {"weight_scale_search": "4o6"}
+  nvfp4_layers = [
+    layer for layer in manifest["native_layers"].values() if layer["type"].startswith("NVFP4")
+  ]
+  assert nvfp4_layers
+  assert all(layer["weight_scale_search"] == "4o6" for layer in nvfp4_layers)
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  assert restored._auto_precision_plan == generated_plan
+  assert restored._quantize_config._auto_precision_has_nvfp4 is True
+  assert restored._quantize_config.get_fp4_kwargs() == {"weight_scale_search": "4o6"}
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+  plan_path = work_dir / "auto_precision_fp8_nvfp4_4o6.json"
+  dump_auto_precision_plan(plan_path, generated_plan)
+  replay_shell = ToyTransformer().cuda()
+  replay_shell.load_state_dict(source_state)
+  replay_config = _native_config("float8_per_row",
+                                 fp4_kwargs={"weight_scale_search": "4o6"},
+                                 auto_precision={"plan_path": str(plan_path)})
+  replayed = quantize(replay_shell, replay_config)
+  assert replayed._quantize_config._auto_precision_has_nvfp4 is True
+  assert replayed._auto_precision_plan == generated_plan
+  _assert_same_outputs(quantized, replayed, _probe_input(4, 256))
+
+
+@requires_native_fp4
+def test_auto_precision_component_loads_default_dtype_meta_shell(work_dir: Path) -> None:
+
+  class DefaultDtypeToy(nn.Module):
+
+    def __init__(self) -> None:
+      super().__init__()
+      self.proj_out = nn.Linear(256, 256, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+      return self.proj_out(hidden_states)
+
+  torch.manual_seed(20)
+  source = DefaultDtypeToy().cuda().to(torch.bfloat16)
+  config = _native_config("nvfp4",
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                          })
+  quantized = quantize(source, config)
+  component_dir = work_dir / "auto_precision_meta_shell"
+  save_quantized_component(quantized, component_dir, "transformer", config)
+  with torch.device("meta"):
+    shell = DefaultDtypeToy()
+  assert shell.proj_out.weight.dtype == torch.float32
+  assert shell.proj_out.weight.is_meta
+  restored = load_quantized_component(shell, component_dir, device="cuda")
+  assert restored._auto_precision_plan == quantized._auto_precision_plan
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+
+@requires_native_fp4
+def test_auto_precision_native_tp_checkpoint_loads_unsharded_shell(work_dir: Path,
+                                                                   monkeypatch) -> None:
+  from types import SimpleNamespace
+  import torch.distributed as dist
+  from cache_dit.distributed.tensor_parallel import ActivationLayout
+  from cache_dit.distributed.tensor_parallel import ColumnParallelLinear
+  from cache_dit.distributed.tensor_parallel import LinearShardSpec
+  from cache_dit.distributed.tensor_parallel import TPGroupRuntime
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  monkeypatch.setattr(dist, "is_initialized", lambda: False)
+  runtime = TPGroupRuntime(SimpleNamespace(group_name="tp"))
+  model = nn.Module()
+  inner = nn.Linear(8, 6, bias=False, dtype=torch.bfloat16, device="cuda")
+  model.col = ColumnParallelLinear(
+    inner,
+    runtime,
+    LinearShardSpec(mode="colwise", full_in_features=8, full_out_features=12),
+    ActivationLayout(),
+  )
+  model.proj = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16, device="cuda")
+  config = _native_config("nvfp4",
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.75,
+                          })
+  quantized = quantize(model, config)
+  assert quantized._auto_precision_plan["high_layers"] == {"col": "float8_per_row"}
+  tp_plan = {
+    "tp_size": 2,
+    "layers": {
+      "col": {
+        "mode": "col",
+        "full_in_features": 8,
+        "full_out_features": 12,
+      },
+      "proj": {
+        "full_in_features": 8,
+        "full_out_features": 8,
+      },
+    },
+    "fused_projections": [],
+  }
+  component_dir = work_dir / "auto_precision_native_tp"
+  manifest_path = save_quantized_component(quantized,
+                                           component_dir,
+                                           "transformer",
+                                           config,
+                                           tp_plan=tp_plan)
+  manifest = _read_json(manifest_path)
+
+  def make_shell() -> nn.Module:
+    shell = nn.Module()
+    shell.col = nn.Linear(8, 12, bias=False, dtype=torch.bfloat16, device="cuda")
+    shell.proj = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16, device="cuda")
+    return shell
+
+  restored = load_quantized_component(make_shell(), component_dir, assign_local=True, tp_rank=0)
+  assert isinstance(restored.col, QW8A8Linear)
+  assert isinstance(restored.proj, NVFP4Linear)
+  assert restored.col.out_features == 6
+  assert restored._auto_precision_plan == quantized._auto_precision_plan
+  assert restored._auto_precision_result["distributed"]["tp_mode"] == "native"
+
+  for mutation, error in (("degree", "TP degree changed"), ("mode", "TP mode changed"),
+                          ("missing", "TP plan entry is missing"),
+                          ("unexpected", "unexpectedly has a TP plan entry")):
+    tampered = copy.deepcopy(manifest)
+    if mutation == "degree":
+      tampered["tp_plan"]["tp_size"] = 4
+    elif mutation == "mode":
+      tampered["tp_plan"]["layers"]["col"]["mode"] = "row"
+    elif mutation == "missing":
+      del tampered["tp_plan"]["layers"]["col"]
+    else:
+      tampered["tp_plan"]["layers"]["proj"] = {
+        "mode": "col",
+        "full_in_features": 8,
+        "full_out_features": 8,
+      }
+    manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+      load_quantized_component(make_shell(), component_dir, assign_local=True, tp_rank=0)
+
+  fused = copy.deepcopy(manifest)
+  col_spec = fused["tp_plan"]["layers"].pop("col")
+  fused["tp_plan"]["fused_projections"] = [{
+    "target_path": "col",
+    "source_paths": ["col"],
+    **col_spec,
+  }]
+  manifest_path.write_text(json.dumps(fused), encoding="utf-8")
+  restored = load_quantized_component(make_shell(), component_dir, assign_local=True, tp_rank=0)
+  assert isinstance(restored.col, QW8A8Linear)
+  assert restored.col.out_features == 6
+
+
+@requires_native_fp4
+def test_auto_precision_component_roundtrip_does_not_require_filter_fn(work_dir: Path) -> None:
+  torch.manual_seed(19)
+  config = _native_config("nvfp4",
+                          filter_fn=lambda _module, name: name == "proj_out",
+                          auto_precision={
+                            "policy": "fixed_role",
+                            "high_quant_type": "float8_per_row",
+                            "budget_ratio": 0.5,
+                          })
+  quantized = quantize(ToyTransformer().cuda(), config)
+  assert set(quantized._auto_precision_plan["candidate_layers"]) == {"proj_out"}
+  component_dir = work_dir / "auto_precision_filter_fn"
+  manifest_path = save_quantized_component(quantized, component_dir, "transformer", config)
+  manifest = _read_json(manifest_path)
+  assert "filter_fn" not in manifest["quantize_config"]
+  restored = load_quantized_component(ToyTransformer().cuda(), component_dir)
+  assert restored._auto_precision_plan == quantized._auto_precision_plan
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+
 def test_component_serialization_helpers_are_exported() -> None:
   import cache_dit.quantization as quantization
 
   for name in ("save_quantized_component", "load_quantized_component", "save_quantized_pipeline",
                "load_quantized_pipeline_components"):
     assert getattr(cache_dit, name) is getattr(quantization, name)
+  for name in ("build_auto_precision_plan", "dump_auto_precision_plan", "load_auto_precision_plan",
+               "validate_auto_precision_plan"):
+    assert getattr(cache_dit, name) is getattr(quantization, name)
+
+
+def _convert_to_streaming_component_dir(source_dir: Path,
+                                        target_dir: Path,
+                                        shard_size_bytes: int = 4096) -> dict:
+  from safetensors import safe_open
+  from safetensors.torch import save_file
+  from cache_dit.quantization.streaming.writer import storage_tensor_sha256
+
+  shutil.copytree(source_dir, target_dir)
+  manifest_path = target_dir / COMPONENT_MANIFEST
+  manifest = _read_json(manifest_path)
+  weights_path = target_dir / manifest.pop("weights")
+  with safe_open(str(weights_path), framework="pt", device="cpu") as handle:
+    state = {key: handle.get_tensor(key) for key in handle.keys()}
+  weights_path.unlink()
+  items = list(state.items())
+  midpoint = max(len(items) // 2, 1)
+  groups = [items[:midpoint], items[midpoint:]]
+  files = []
+  tensors = {}
+  for index, group in enumerate(groups):
+    if not group:
+      continue
+    name = f"weights-{index:05d}.safetensors"
+    tensors_in_file = {key: value for key, value in group}
+    save_file(tensors_in_file, str(target_dir / name))
+    file_size = (target_dir / name).stat().st_size
+    files.append({
+      "name": name,
+      "size_bytes": file_size,
+      "indivisible": False,
+      "keys": [key for key, _ in group],
+    })
+    for key, value in group:
+      tensors[key] = {
+        "file": name,
+        "shape": list(value.shape),
+        "dtype": str(value.dtype),
+        "bytes": value.numel() * value.element_size(),
+        "sha256": storage_tensor_sha256(value),
+      }
+  index_name = "streaming_index.json"
+  (target_dir / index_name).write_text(
+    json.dumps({
+      "format_version": 1,
+      "files": files,
+      "tensors": tensors,
+    }),
+    encoding="utf-8",
+  )
+  manifest["streaming"] = {
+    "format_version": 1,
+    "weight_files": [entry["name"] for entry in files],
+    "index": index_name,
+    "shard_size_bytes": shard_size_bytes,
+    "file_count": len(files),
+    "output_bytes": sum(entry["bytes"] for entry in tensors.values()),
+    "digests": {
+      "source": "s",
+      "config": "c",
+      "tp_plan": "p",
+      "jobs": "j",
+      "output": "o",
+    },
+  }
+  manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+  return manifest
+
+
+@requires_native_fp8
+def test_streaming_native_component_direct_load_and_corrupt_index(
+  work_dir: Path,
+  monkeypatch,
+) -> None:
+  from cache_dit.quantization.fp8.linear import QW8A8Linear
+
+  torch.manual_seed(17)
+  config = _native_config("float8_per_row")
+  quantized = quantize(ToyTransformer().cuda(), config)
+  source_dir = work_dir / "single"
+  save_quantized_component(quantized, source_dir, "transformer", config)
+  stream_dir = work_dir / "streaming"
+  manifest = _convert_to_streaming_component_dir(source_dir, stream_dir)
+  assert manifest["streaming"]["file_count"] == 2
+  calls = []
+  original = nn.Module.load_state_dict
+
+  def forbidden(self, *args, **kwargs):
+    calls.append(1)
+    raise AssertionError("streaming load must not merge a full state dict")
+
+  shell = ToyTransformer().cuda()
+  from collections import Counter
+  import safetensors
+  import cache_dit.quantization.streaming.journal as journal_mod
+
+  reads = Counter()
+  real_safe_open = safetensors.safe_open
+
+  class SafeOpenSpy:
+
+    def __init__(self, context) -> None:
+      self.context = context
+      self.handle = None
+
+    def __enter__(self):
+      self.handle = self.context.__enter__()
+      return self
+
+    def __exit__(self, exc_type, exc, tb):
+      return self.context.__exit__(exc_type, exc, tb)
+
+    def keys(self):
+      return self.handle.keys()
+
+    def get_slice(self, key):
+      return self.handle.get_slice(key)
+
+    def get_tensor(self, key):
+      reads[key] += 1
+      return self.handle.get_tensor(key)
+
+  def spying_safe_open(*args, **kwargs):
+    return SafeOpenSpy(real_safe_open(*args, **kwargs))
+
+  streaming_index = _read_json(stream_dir / "streaming_index.json")
+  with monkeypatch.context() as patch:
+    patch.setattr(nn.Module, "load_state_dict", forbidden)
+    patch.setattr(safetensors, "safe_open", spying_safe_open)
+    patch.setattr(journal_mod, "safe_open", spying_safe_open)
+    restored = load_quantized_component(shell, stream_dir)
+  assert reads == Counter({key: 1 for key in streaming_index["tensors"]})
+  assert calls == []
+  assert nn.Module.load_state_dict is original
+  assert isinstance(restored.proj_out, QW8A8Linear)
+  assert restored._fp8_quantized_layers == tuple(manifest["native_layers"])
+  _assert_same_outputs(quantized, restored, _probe_input(4, 256))
+
+  # Same-size payload flips are detected by the assignment pass itself, including a failure on
+  # the very last key of the last shard after every earlier tensor has already been assigned.
+  first_key = next(iter(streaming_index["tensors"]))
+  last_file = streaming_index["files"][-1]
+  last_key = last_file["keys"][-1]
+  assert last_file["name"] == manifest["streaming"]["weight_files"][-1]
+  assert streaming_index["tensors"][last_key]["file"] == last_file["name"]
+  for tampered_key in (first_key, last_key):
+    shard_path = stream_dir / streaming_index["tensors"][tampered_key]["file"]
+    original_shard = shard_path.read_bytes()
+    tensors = load_file(str(shard_path))
+    tensors[tampered_key].view(torch.uint8).reshape(-1)[0] ^= 1
+    save_file(tensors, str(shard_path))
+    assert shard_path.stat().st_size == len(original_shard)
+    try:
+      reads.clear()
+      with monkeypatch.context() as patch:
+        patch.setattr(safetensors, "safe_open", spying_safe_open)
+        patch.setattr(journal_mod, "safe_open", spying_safe_open)
+        with pytest.raises(ValueError, match="SHA-256 mismatch") as exc:
+          load_quantized_component(ToyTransformer().cuda(), stream_dir)
+      assert tampered_key in str(exc.value)
+      if tampered_key == last_key:
+        assert reads == Counter({key: 1 for key in streaming_index["tensors"]})
+    finally:
+      shard_path.write_bytes(original_shard)
+
+  # Corrupt index metadata fails closed.
+  index_path = stream_dir / "streaming_index.json"
+  index = _read_json(index_path)
+  first_key = next(iter(index["tensors"]))
+  index["tensors"][first_key]["shape"] = [1, 2, 3]
+  index_path.write_text(json.dumps(index), encoding="utf-8")
+  with pytest.raises(ValueError, match="metadata|byte size"):
+    load_quantized_component(ToyTransformer().cuda(), stream_dir)
+
+
+def test_pipeline_manifest_streaming_block_validation(tmp_path: Path) -> None:
+  manifest = {
+    "format": "cache_dit_quantized_pipeline",
+    "version": 1,
+    "pipeline_class": "x:Y",
+    "source_model": "org/tiny-model",
+    "components": {
+      "transformer": {
+        "config": "cache_dit_quant/transformer/config.json",
+        "manifest": "cache_dit_quant/transformer/component_manifest.json",
+      }
+    },
+    "streaming": {
+      "format_version": 1,
+      "components": {
+        "transformer": {
+          "tp_size": 1,
+          "rank_dirs": ["cache_dit_quant/transformer"],
+          "digest": "abc",
+        }
+      },
+    },
+  }
+
+  def _write(name: str, payload: dict) -> Path:
+    root = tmp_path / name
+    root.mkdir()
+    (root / PIPELINE_MANIFEST).write_text(json.dumps(payload), encoding="utf-8")
+    return root
+
+  assert detect_quantized_pipeline(_write("good", manifest)) == manifest
+  bad_version = json.loads(json.dumps(manifest))
+  bad_version["streaming"]["format_version"] = 2
+  with pytest.raises(ValueError, match="format_version"):
+    detect_quantized_pipeline(_write("bad_version", bad_version))
+  bad_dir = json.loads(json.dumps(manifest))
+  bad_dir["streaming"]["components"]["transformer"]["rank_dirs"] = ["../outside"]
+  with pytest.raises(ValueError, match="cache_dit_quant"):
+    detect_quantized_pipeline(_write("bad_dir", bad_dir))
+  unhashable_ranks = json.loads(json.dumps(manifest))
+  unhashable_ranks["streaming"]["components"]["transformer"]["rank_dirs"] = [[]]
+  with pytest.raises(ValueError, match="relative strings"):
+    detect_quantized_pipeline(_write("unhashable_ranks", unhashable_ranks))
+  no_digest = json.loads(json.dumps(manifest))
+  del no_digest["streaming"]["components"]["transformer"]["digest"]
+  with pytest.raises(ValueError, match="digest"):
+    detect_quantized_pipeline(_write("no_digest", no_digest))
+  bad_rank_count = json.loads(json.dumps(manifest))
+  bad_rank_count["streaming"]["components"]["transformer"]["tp_size"] = 2
+  with pytest.raises(ValueError, match="rank_dirs.*tp_size=2"):
+    detect_quantized_pipeline(_write("bad_rank_count", bad_rank_count))
+  duplicate_ranks = json.loads(json.dumps(manifest))
+  duplicate_ranks["streaming"]["components"]["transformer"].update(
+    tp_size=2,
+    rank_dirs=["cache_dit_quant/transformer", "cache_dit_quant/transformer"],
+  )
+  with pytest.raises(ValueError, match="duplicate rank_dirs"):
+    detect_quantized_pipeline(_write("duplicate_ranks", duplicate_ranks))
+
+
+def test_magi2_pipeline_rank_dirs_are_complete_and_digest_bound(tmp_path: Path) -> None:
+  """Packed pipeline loading validates all rank directories, not just the current rank."""
+
+  from cache_dit.quantization.serialization import _magi2_streaming_rank_dir
+
+  rank_dirs = [f"cache_dit_quant/transformer/tp8/rank{rank}" for rank in range(8)]
+  rank_digests = {str(rank): f"output-{rank}" for rank in range(8)}
+  for rank, relative in enumerate(rank_dirs):
+    directory = tmp_path / relative
+    directory.mkdir(parents=True)
+    (directory / COMPONENT_MANIFEST).write_text(json.dumps({
+      "serialization": "magi2_flashinfer_nvfp4",
+      "streaming": {
+        "digests": {
+          "output": f"output-{rank}"
+        }
+      },
+    }),
+                                                encoding="utf-8")
+  manifest = {
+    "streaming": {
+      "components": {
+        "transformer": {
+          "tp_size": 8,
+          "rank_dirs": rank_dirs,
+          "rank_digests": rank_digests,
+        }
+      }
+    }
+  }
+  assert _magi2_streaming_rank_dir(manifest, tmp_path, "transformer",
+                                   3) == (tmp_path / rank_dirs[3])
+  (tmp_path / rank_dirs[6] / COMPONENT_MANIFEST).unlink()
+  with pytest.raises(FileNotFoundError, match="rank6"):
+    _magi2_streaming_rank_dir(manifest, tmp_path, "transformer", 0)
+  (tmp_path / rank_dirs[6] / COMPONENT_MANIFEST).write_text(json.dumps({
+    "serialization": "magi2_flashinfer_nvfp4",
+    "streaming": {
+      "digests": {
+        "output": "stale"
+      }
+    },
+  }),
+                                                            encoding="utf-8")
+  with pytest.raises(ValueError, match="rank6.*digest"):
+    _magi2_streaming_rank_dir(manifest, tmp_path, "transformer", 0)

@@ -91,7 +91,8 @@ def _quantize_raw_mapping(values: Mapping[str, Any]) -> dict[str, Any]:
   """Serialize quantize options, preserving dict values across ``apply_to_args`` round-trips."""
   raw: dict[str, Any] = {}
   for key, value in values.items():
-    if key in ("precision_plan", "observer", "fp4_kwargs") and isinstance(value, Mapping):
+    if key in ("precision_plan", "observer", "auto_precision", "fp4_kwargs") and isinstance(
+        value, Mapping):
       raw[key] = dict(value)
     else:
       raw[key] = _text(value)
@@ -270,7 +271,13 @@ class LaunchConfig:
 
   def _quantize_config(self) -> Optional[QuantizeConfig]:
     fields = dict(self.quantize)
-    if not set(fields) - {"text_encoder"}:
+    auto_precision = fields.get("auto_precision")
+    disabled_auto_only = (auto_precision is not None and auto_precision.get("enabled") is False
+                          and set(fields) == {"auto_precision"})
+    if auto_precision is not None and "quant_type" not in fields and not disabled_auto_only:
+      raise ValueError("launch.quantize.auto_precision requires an explicit quant_type in the "
+                       "same section; only auto_precision=enabled=false may appear alone.")
+    if disabled_auto_only or not set(fields) - {"text_encoder", "auto_precision"}:
       return None
     quant_type = fields.get("quant_type", "float8_per_row")
     exclude_layers = fields.get("exclude_layers")
@@ -286,6 +293,7 @@ class LaunchConfig:
       exclude_layers=exclude_layers,
       precision_plan=fields.get("precision_plan"),
       observer=fields.get("observer"),
+      auto_precision=auto_precision,
       fp4_kwargs=fields.get("fp4_kwargs"),
       svdq_kwargs=self._svdq_kwargs(quant_type),
       fp8_fused_mlp=fields.get("fp8_fused_mlp", False),
@@ -394,6 +402,12 @@ def load_launch_config(path_or_dict: str | Path | Mapping[str, Any]) -> LaunchCo
     "--svdq-config",
   )
   quant_type = quantize.get("quant_type")
+  auto_precision = quantize.get("auto_precision")
+  disabled_auto_only = (auto_precision is not None and auto_precision.get("enabled") is False
+                        and set(quantize) == {"auto_precision"})
+  if auto_precision is not None and quant_type is None and not disabled_auto_only:
+    raise ValueError("launch.quantize.auto_precision requires an explicit quant_type in the same "
+                     "section; only auto_precision=enabled=false may appear alone.")
   if svdq and not (quant_type or "").startswith("svdq"):
     raise ValueError("launch.svdq requires quantize.quant_type to be an svdq_* type.")
   offload = resolve_offload_params(_raw_mapping(_yaml_mapping(source.get("offload"), "offload")))

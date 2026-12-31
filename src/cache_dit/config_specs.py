@@ -2,11 +2,15 @@
 
 import argparse
 import ast
+from decimal import Decimal
+import re
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from .caching.cache_contexts.cache_config import normalize_mask_policy
 from .caching.cache_contexts.calibrators import normalize_calibrator_type
 from .offload import _parse_byte_size_arg
+from .quantization.config import _AUTO_PRECISION_KEYS
+from .quantization.config import _GRADIENT_ONLY_KEYS
 from .quantization.config import TEXT_ENCODER_QUANT_TYPES, TRANSFORMER_QUANT_TYPES
 
 Caster = Callable[[str], Any]
@@ -14,6 +18,20 @@ Caster = Callable[[str], Any]
 _TRUE_WORDS = ("1", "true", "yes", "on")
 _FALSE_WORDS = ("0", "false", "no", "off")
 _NULL_WORDS = ("auto", "none")
+
+_BYTE_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]?i?b)?\s*$", re.IGNORECASE)
+_BYTE_SIZE_UNITS = {
+  None: 1,
+  "b": 1,
+  "kb": 10 ** 3,
+  "mb": 10 ** 6,
+  "gb": 10 ** 9,
+  "tb": 10 ** 12,
+  "kib": 2 ** 10,
+  "mib": 2 ** 20,
+  "gib": 2 ** 30,
+  "tib": 2 ** 40,
+}
 
 
 def parse_param_pairs(
@@ -117,6 +135,48 @@ def _plus_names(text: str) -> list:
   if not names or any(not item.strip() for item in text.split("+")):
     raise ValueError(f"expects non-empty names separated by '+', got '{text}'.")
   return names
+
+
+def parse_byte_size(value: str | int) -> int:
+  """Parse a positive byte size with decimal and binary suffixes.
+
+  Decimal suffixes ``KB``/``MB``/``GB``/``TB`` are powers of 1000; binary suffixes
+  ``KiB``/``MiB``/``GiB``/``TiB`` are powers of 1024. Raw integers are bytes, and fractional
+  values are accepted when they resolve to a whole number of bytes.
+
+  :param value: Byte-size text or positive integer byte count.
+  :returns: Positive size in bytes.
+  """
+
+  if isinstance(value, int) and not isinstance(value, bool):
+    if value <= 0:
+      raise argparse.ArgumentTypeError(f"Byte-size value must be > 0, got {value!r}.")
+    return value
+  if not isinstance(value, str):
+    raise argparse.ArgumentTypeError(
+      f"Expected a positive byte value like 4096, 512MiB, 4GiB, or 4GB, got {value!r}.")
+  match = _BYTE_SIZE_RE.match(value)
+  if match is None:
+    raise argparse.ArgumentTypeError(
+      "Expected a positive byte value like 4096, 512MiB, 4GiB, or 4GB.")
+  number_text, unit_text = match.groups()
+  try:
+    number = Decimal(number_text)
+  except Exception as exc:
+    raise argparse.ArgumentTypeError(
+      f"Invalid byte-size value {value!r}; expected a positive number.") from exc
+  if number <= 0:
+    raise argparse.ArgumentTypeError(f"Byte-size value must be > 0, got {value!r}.")
+  unit = unit_text.lower() if unit_text is not None else None
+  multiplier = _BYTE_SIZE_UNITS.get(unit)
+  if multiplier is None:
+    raise argparse.ArgumentTypeError(
+      f"Unsupported byte-size suffix in {value!r}; use B, KB/MB/GB/TB, or KiB/MiB/GiB/TiB.")
+  byte_value = number * multiplier
+  if byte_value != byte_value.to_integral_value():
+    raise argparse.ArgumentTypeError(
+      f"Byte-size value {value!r} does not resolve to a whole number of bytes.")
+  return int(byte_value)
 
 
 def _snake(text: str) -> str:
@@ -294,6 +354,79 @@ def _fp4_kwargs(value: Any) -> Dict[str, Any]:
   return result
 
 
+def _auto_precision(value: Any) -> Dict[str, Any]:
+  """Parse auto-precision options expressible without a Python calibration callable.
+
+  :param value: Boolean, ``key=value`` options separated by ``+``, or a mapping.
+  :returns: Normalized options for :class:`QuantizeConfig`.
+  """
+  from collections.abc import Mapping
+
+  if isinstance(value, Mapping):
+    pairs = list(value.items())
+  elif isinstance(value, bool):
+    pairs = [("enabled", value)]
+  elif isinstance(value, str):
+    text = value.strip()
+    if text.lower() in _TRUE_WORDS:
+      pairs = [("enabled", True)]
+    elif text.lower() in _FALSE_WORDS:
+      pairs = [("enabled", False)]
+    else:
+      pairs = []
+      for item in text.split("+"):
+        key, sep, raw = item.partition("=")
+        if not sep:
+          raise ValueError(f"expected 'key=value' in auto_precision, got '{item}'.")
+        pairs.append((key, raw))
+  else:
+    raise ValueError(f"expects key=value options separated by '+' or a mapping, got {value!r}.")
+
+  allowed = tuple(key for key in _AUTO_PRECISION_KEYS if key not in _GRADIENT_ONLY_KEYS)
+  result: Dict[str, Any] = {}
+  for key, raw in pairs:
+    k = str(key).strip().lower()
+    if k in _GRADIENT_ONLY_KEYS:
+      raise ValueError(
+        f"auto_precision option '{k}' is Python-only and requires policy='gradient' with a "
+        "calibration_fn; CLI/YAML supports fixed_role and replay only.")
+    if k not in allowed:
+      raise ValueError(f"unknown auto_precision option '{k}'; valid options: {list(allowed)}.")
+    if k in result:
+      raise ValueError(f"auto_precision option '{k}' is given twice.")
+    if k == "calibration_fn":
+      raise ValueError("auto_precision calibration_fn is only available through the Python API.")
+    if k == "enabled":
+      result[k] = raw if isinstance(raw, bool) else _as_bool(str(raw))
+    elif k == "budget_ratio":
+      if isinstance(raw, bool):
+        raise ValueError("auto_precision budget_ratio expects a float, got a boolean.")
+      try:
+        result[k] = float(str(raw).strip())
+      except ValueError as e:
+        raise ValueError(f"auto_precision budget_ratio expects a float, got {raw!r}.") from e
+    else:
+      if raw is None:
+        raise ValueError(f"auto_precision {k} must not be null.")
+      if k == "plan_path" and not isinstance(raw, str):
+        raise ValueError("auto_precision plan_path expects a string path.")
+      text = str(raw).strip()
+      if not text or (k == "plan_path" and text.lower() in _NULL_WORDS):
+        raise ValueError(f"auto_precision {k} must be a non-empty value.")
+      result[k] = (text.lower() if k in ("high_quant_type", "policy", "budget_scope",
+                                         "score_aggregation", "allocator") else text)
+
+  if result.get("enabled", True):
+    policy = result.get("policy")
+    if policy == "gradient":
+      raise ValueError("auto_precision policy='gradient' requires a Python calibration_fn; "
+                       "CLI/YAML supports fixed_role and replay only.")
+    if policy == "observer" or (policy is None and "plan_path" not in result):
+      raise ValueError("live observer auto_precision requires a Python calibration_fn; "
+                       "CLI/YAML supports fixed_role and replay only.")
+  return result
+
+
 # `--quantize-config` keys. All but `text_encoder` are `QuantizeConfig` fields and share their name;
 # `text_encoder` selects a component on the CLI and dispatches to the text encoder quantization
 # helpers.
@@ -305,6 +438,7 @@ QUANTIZE_PARAM_SPECS: Dict[str, Caster] = {
   "exclude_layers": _plus_list,
   "precision_plan": _precision_plan,
   "observer": _observer,
+  "auto_precision": _auto_precision,
   "fp4_kwargs": _fp4_kwargs,
   "text_encoder": _text_encoder,
   "verbose": _as_bool,

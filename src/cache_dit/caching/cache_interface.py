@@ -381,6 +381,20 @@ def _publishes_parallel_axes(fn):
   return wrapper
 
 
+def _validate_auto_precision_plan_path(quantize_config: QuantizeConfig) -> None:
+  """Check driver-side plan readability; the same path must also be visible to all workers."""
+  from pathlib import Path
+
+  plan_path = quantize_config.get_auto_precision().get("plan_path")
+  if plan_path is not None:
+    try:
+      with Path(plan_path).expanduser().open("rb"):
+        pass
+    except OSError as exc:
+      raise ValueError(f"auto_precision plan_path is not readable on the Ray driver: "
+                       f"{plan_path!r}: {exc}") from exc
+
+
 def _validate_ray_quantize_config_serializable(quantize_config: QuantizeConfig) -> None:
   """Preflight cloudpickle serialization of a Ray quantize config before actor launch.
 
@@ -388,12 +402,14 @@ def _validate_ray_quantize_config_serializable(quantize_config: QuantizeConfig) 
   """
   from ray import cloudpickle
 
+  _validate_auto_precision_plan_path(quantize_config)
   try:
     cloudpickle.dumps(quantize_config)
   except Exception as exc:
     raise ValueError("quantize_config passed to Ray must be cloudpickle-serializable "
-                     "(calibrate_fn/filter_fn closures cannot capture open file handles, locks, "
-                     f"or CUDA streams): {exc}") from exc
+                     "(calibrate_fn/filter_fn/auto_precision.calibration_fn closures cannot "
+                     "capture open file handles, locks, or CUDA streams): "
+                     f"{exc}") from exc
 
 
 def _enable_cache_with_ray_impl(
@@ -462,6 +478,12 @@ def _enable_cache_with_ray_impl(
         "its return value is ignored and activation statistics are collected by hooks during "
         "forward. Do not restrict forward to rank 0 inside calibrate_fn (TP/CP collectives would "
         "deadlock).")
+    if ray_qconfig.get_auto_precision().get("calibration_fn") is not None:
+      logger.warning(
+        "[Ray] quantize_config.auto_precision.calibration_fn is executed symmetrically on every "
+        "Ray worker/rank. Keep inputs and forward calls symmetric across ranks; rank-0-only "
+        "calibration can deadlock TP/CP collectives and independent rank-local plans are not "
+        "supported.")
 
   from ..ray import enable_ray_parallelism
 

@@ -34,7 +34,7 @@ from ..cli.quantize import (
   _text_encoder_fp4_kwargs,
   build_quantize_config,
 )
-from ..config_specs import parse_quantize_params, resolve_parallel_params
+from ..config_specs import parse_byte_size, parse_quantize_params, resolve_parallel_params
 from ..logger import init_logger
 from ..utils import (
   assign_transformer,
@@ -132,6 +132,34 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     "'auto' and 'local' both spawn one process per rank with the torchrun environment.",
   )
   parser.add_argument(
+    "--streaming",
+    action="store_true",
+    default=False,
+    help="Convert in place with bounded memory by streaming rank-local weight slices through "
+    "native FP8/NVFP4 quantization into multiple sharded safetensors files.",
+  )
+  parser.add_argument(
+    "--streaming-output-shard-size",
+    type=parse_byte_size,
+    default=None,
+    metavar="SIZE",
+    help="Maximum payload bytes per streaming output shard; supports GiB (2^30) and GB (10^9). "
+    "Defaults to 4GiB with --streaming.",
+  )
+  parser.add_argument(
+    "--auto-precision-plan",
+    default=None,
+    metavar="JSON",
+    help="Replay a standalone AP-4/AP-5 exact plan during --streaming conversion. Only ordinary "
+    "nn.Linear layers are eligible; grouped, fused and packed-expert targets fail closed.",
+  )
+  parser.add_argument(
+    "--resume",
+    action="store_true",
+    default=False,
+    help="Resume a streaming conversion after validating its journal and output shards.",
+  )
+  parser.add_argument(
     "--verbose",
     action="store_true",
     default=False,
@@ -183,6 +211,7 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
       parser.error("--parallel-config currently supports TorchAO NVFP4, native FP8/NVFP4, and "
                    "SVDQ DQ checkpoints whose family has a verified baked TP conversion; convert "
                    "without it and use TP at serve time for other quantization types.")
+  _resolve_streaming_args(args, parser)
   if args.quantize_type is not None and args.quantize_type.startswith("svdq"):
     if not args.quantize_type.endswith("_dq"):
       parser.error("Offline conversion supports SVDQ dynamic quantization (_dq) only; "
@@ -200,6 +229,45 @@ def _get_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.torch_dtype != "bfloat16":
       parser.error(f"{args.quantize_type} requires --torch-dtype bfloat16.")
   return args
+
+
+def _resolve_streaming_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+  """Validate streaming flags and resolve the output shard budget."""
+
+  if not args.streaming:
+    if args.resume:
+      parser.error("--resume requires --streaming.")
+    if args.streaming_output_shard_size is not None:
+      parser.error("--streaming-output-shard-size requires --streaming.")
+    if args.auto_precision_plan is not None:
+      parser.error("--auto-precision-plan requires --streaming.")
+    return
+  if args.streaming_output_shard_size is None:
+    args.streaming_output_shard_size = parse_byte_size("4GiB")
+  if args.workflow is not None:
+    parser.error("--streaming does not support --workflow or ModularPipeline sources.")
+  if args.quantize_fields.get("text_encoder") is not None:
+    parser.error("--streaming converts transformer components only; text_encoder quantization "
+                 "is not supported.")
+  if args.quantize_fields.get("fp8_fused_mlp") or args.quantize_fields.get("fp4_fused_mlp"):
+    parser.error("--streaming does not support fused MLP post-passes.")
+  if args.quantize_fields.get("observer") is not None:
+    parser.error("--streaming does not support quantization observers.")
+  if args.torch_dtype != "bfloat16":
+    parser.error("--streaming requires --torch-dtype bfloat16.")
+  from .serialization import _serialization_kind
+
+  config = build_quantize_config(args)
+  kind = _serialization_kind(config)
+  if kind not in ("native_fp8", "native_fp4"):
+    parser.error(
+      "--streaming requires explicit cache-dit native FP8/NVFP4 quantization, for "
+      "example --quantize-config 'nvfp4,cache_dit' or 'float8_per_row,backend=cache_dit'.")
+  source, _, in_place = _resolve_paths(args.model_path, args.save_dir)
+  if not in_place:
+    parser.error("--streaming converts in place; pass --save-dir equal to MODEL_DIR.")
+  if not os.path.isdir(source):
+    parser.error("--streaming requires a local MODEL_DIR directory.")
 
 
 def _resolve_convert_parallelism(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -425,7 +493,7 @@ def _validate_checkpoint_quantization(args: argparse.Namespace) -> None:
     _serialization_kind(config)
 
 
-def entrypoint(argv: list[str] | None = None) -> None:
+def entrypoint(argv: list[str] | None = None, *, planner_allowlist: Any = None) -> None:
   args = _get_args(argv)
   _validate_checkpoint_quantization(args)
   argv = list(argv) if argv is not None else sys.argv[1:]
@@ -462,6 +530,15 @@ def entrypoint(argv: list[str] | None = None) -> None:
     atexit.register(_destroy_process_group)
     logger.info("TP conversion rank %d/%d on %s.", rank, args.tp_size, device)
     args.device = str(device)
+  if args.streaming:
+    from .streaming.runner import run_streaming_conversion
+
+    run_streaming_conversion(args,
+                             dist=dist,
+                             rank=rank,
+                             device=device,
+                             planner_allowlist=planner_allowlist)
+    return
   if rank == 0:
     source_model, save_dir, in_place = _prepare_save_dir(args.model_path, args.save_dir)
   if dist is not None:

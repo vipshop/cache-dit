@@ -6,4 +6,13 @@ are imported lazily by the CLI example and the block adapter, so importing ``cac
 the 114B model code.
 """
 
-__all__ = []
+__all__ = ["Magi2BasePipeline"]
+
+
+def __getattr__(name):
+  """Load the base pipeline only when explicitly requested (PEP 562)."""
+  if name == "Magi2BasePipeline":
+    from .base_pipeline import Magi2BasePipeline
+
+    return Magi2BasePipeline
+  raise AttributeError(name)
