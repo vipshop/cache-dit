@@ -232,6 +232,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 |ChronoEdit-14B|✅|✅|
 |Kandinsky-5.0-T2V-Lite|✅|✅|
 |Kandinsky-6.0-T2VA|✅|✅|
+|Kandinsky-S2V-1.0|✅|✅|
 |SANA-WM-I2V|✅|✅|
 |SANA-Video-2B-480p|✅|✅|
 |NucleusMoE-Image|✅|✅|

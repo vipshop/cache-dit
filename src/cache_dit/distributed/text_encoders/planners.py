@@ -43,6 +43,8 @@ def _activate_text_encoder_tp_planners():
     ".mistral", "MistralTensorParallelismPlanner")
   Qwen2_5_VLTensorParallelismPlanner = _safe_import(  # noqa: F841
     ".qwen2_5", "Qwen2_5_VLTensorParallelismPlanner")
+  Qwen2_5OmniTensorParallelismPlanner = _safe_import(  # noqa: F841
+    ".qwen2_5", "Qwen2_5OmniTensorParallelismPlanner")
   Qwen3TensorParallelismPlanner = _safe_import(  # noqa: F841
     ".qwen3", "Qwen3TensorParallelismPlanner")
   LlamaTensorParallelismPlanner = _safe_import(  # noqa: F841
