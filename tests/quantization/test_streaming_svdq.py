@@ -61,7 +61,7 @@ from cache_dit.quantization.streaming.svdq import (
 )
 from cache_dit.quantization.svdquant.ptq import SVDQPTQContext
 from cache_dit.quantization.svdquant.quantizer import compute_local_weight_span
-from cache_dit.distributed.tensor_parallel.layers import TensorParallelLinear
+from cache_dit.distributed.tensor_parallel.layers import RowParallelLinear, TensorParallelLinear
 from cache_dit.distributed.tensor_parallel.plans import ActivationLayout, LinearShardSpec
 from tests.quantization._streaming_toy import StreamingToyTransformer
 
@@ -1398,6 +1398,7 @@ def _convert_tp_rank(
   hidden: int,
   tp_size: int,
   tp_rank: int,
+  shell: StreamingToyTransformer | None = None,
 ) -> Path:
   """Convert one simulated rank and return its per-rank component directory."""
 
@@ -1405,7 +1406,8 @@ def _convert_tp_rank(
   component_dir.mkdir(parents=True, exist_ok=True)
   component_config = _load_component_config(StreamingToyTransformer,
                                             root / "transformer" / "config.json")
-  shell = _local_tp_shell(dim=dim, hidden=hidden, plan=plan, tp_size=tp_size, tp_rank=tp_rank)
+  if shell is None:
+    shell = _local_tp_shell(dim=dim, hidden=hidden, plan=plan, tp_size=tp_size, tp_rank=tp_rank)
   index = SourceWeightIndex.load(root / "transformer")
   binding = build_binding(component="transformer",
                           shell=shell,
@@ -1505,8 +1507,101 @@ def _meta_shell_of(dim: int, hidden: int) -> StreamingToyTransformer:
   return shell.to(dtype=torch.bfloat16)
 
 
-def _assert_svdq_expected_geometry_matches_family_layout(binding: Any, tp_rank: int,
-                                                         config: QuantizeConfig) -> None:
+def _rowwise_wrapper_shell(*, dim: int, hidden: int, plan: Mapping[str, Any], tp_size: int,
+                           tp_rank: int) -> StreamingToyTransformer:
+  """Build the local shell whose rowwise layers keep their bias on the TP wrapper.
+
+  A ``RowParallelLinear`` owns the bias of a rowwise layer and its inner linear carries none, so
+  the shell mirrors the wrapper layout a real planner leaves behind.
+  """
+
+  shell = _local_tp_shell(dim=dim, hidden=hidden, plan=plan, tp_size=tp_size, tp_rank=tp_rank)
+  for path, spec in plan["layers"].items():
+    if str(spec["mode"]) != "row":
+      continue
+    local_in, local_out = local_linear_shape(str(spec["mode"]),
+                                             spec,
+                                             tp_size,
+                                             tp_rank,
+                                             full_in=int(spec["full_in_features"]),
+                                             full_out=int(spec["full_out_features"]))
+    wrapper = RowParallelLinear(
+      linear=nn.Linear(local_in, local_out, bias=True, device="meta"),
+      runtime=_SimulatedTPRuntime(tp_size=tp_size, tp_rank=tp_rank),
+      shard_spec=LinearShardSpec(mode="rowwise",
+                                 full_in_features=int(spec["full_in_features"]),
+                                 full_out_features=int(spec["full_out_features"])),
+      layout=ActivationLayout(),
+    )
+    assert wrapper.bias is not None and wrapper.linear.bias is None
+    parent_path, _, child = path.rpartition(".")
+    setattr(shell.get_submodule(parent_path) if parent_path else shell, child, wrapper)
+  return shell.to(dtype=torch.bfloat16)
+
+
+def _stored_svdq_buffer(component_dir: Path, key: str) -> torch.Tensor:
+  """Read one converted tensor back through the streaming index."""
+
+  index = json.loads((component_dir / "streaming_index.json").read_text())
+  name = next(entry["name"] for entry in index["files"] if key in entry["keys"])
+  from safetensors import safe_open
+
+  with safe_open(str(component_dir / name), framework="pt") as handle:
+    return handle.get_tensor(key)
+
+
+@pytest.mark.parametrize("quant_type", ("svdq_int4_r32_dq", "svdq_nvfp4_r32_dq", "svdq_fp8_r32_dq"))
+def test_streaming_svdq_rowwise_layer_records_the_wrapper_bias(tmp_path: Path,
+                                                               quant_type: str) -> None:
+  """A rowwise SVDQ layer records its wrapper's logical bias, zero padded to the family width."""
+
+  dim, hidden, tp_size = 128, 256, 2
+  root = tmp_path / "model"
+  model = _write_tp_source_model(root, dim=dim, hidden=hidden)
+  plan = _toy_tp_plan(model, tp_size)
+  config = _svdq_config(quant_type)
+  for tp_rank in range(tp_size):
+    component_dir = _convert_tp_rank(root=root,
+                                     config=config,
+                                     plan=plan,
+                                     dim=dim,
+                                     hidden=hidden,
+                                     tp_size=tp_size,
+                                     tp_rank=tp_rank,
+                                     shell=_rowwise_wrapper_shell(dim=dim,
+                                                                  hidden=hidden,
+                                                                  plan=plan,
+                                                                  tp_size=tp_size,
+                                                                  tp_rank=tp_rank))
+    for path in ("blocks.0.attn.to_out", "blocks.0.mlp.fc2"):
+      key = f"{path}.bias"
+      stored = _stored_svdq_buffer(component_dir, key)
+      # The checkpoint vector is the logical output vector first, then zero padding up to the
+      # family's padded width the buffer spec records.
+      source_bias = model.get_submodule(path).bias.detach()
+      assert stored.numel() >= int(source_bias.numel())
+      assert torch.equal(stored[:source_bias.numel()].float(), source_bias.float()), key
+      assert not stored[source_bias.numel():].float().any(), key
+
+
+def test_svdq_rowwise_bias_record_pads_only_the_rowwise_checkpoint_tensor() -> None:
+  """The rowwise checkpoint bias helper keeps the logical prefix and zero pads the tail."""
+
+  from cache_dit.quantization.streaming.svdq import svdq_rowwise_bias_record
+
+  bias = torch.linspace(-1.0, 1.0, steps=32, dtype=torch.bfloat16)
+  padded = svdq_rowwise_bias_record(bias, local_out_features=32, padded_out_features=128)
+  assert tuple(padded.shape) == (128, )
+  assert padded.dtype == bias.dtype
+  assert torch.equal(padded[:32], bias)
+  assert not padded[32:].any()
+  assert torch.equal(svdq_rowwise_bias_record(bias, local_out_features=32, padded_out_features=32),
+                     bias)
+  with pytest.raises(ValueError, match="expected local_out_features=64"):
+    svdq_rowwise_bias_record(bias, local_out_features=64, padded_out_features=128)
+
+
+def _assert_svdq_expected_geometry_matches_family_layout(binding: Any, tp_rank: int) -> None:
   """Every SVDQ job of ``tp_rank`` matches a fresh family layout of that rank's local widths."""
 
   summary = binding.expected_geometry(tp_rank)
@@ -1554,7 +1649,7 @@ def test_streaming_svdq_expected_geometry_tp1(tmp_path: Path, quant_type: str) -
                           tp_rank=0,
                           torch_dtype=torch.bfloat16)
   assert binding.expected_geometry(0) == binding.geometry_summary()
-  _assert_svdq_expected_geometry_matches_family_layout(binding, 0, config)
+  _assert_svdq_expected_geometry_matches_family_layout(binding, 0)
 
 
 @pytest.mark.parametrize(("quant_type", "dim", "hidden"), (
@@ -1589,7 +1684,7 @@ def test_streaming_svdq_expected_geometry_every_tp_rank(tmp_path: Path, quant_ty
   for tp_rank, binding in bindings.items():
     for other_rank, other in bindings.items():
       assert binding.expected_geometry(other_rank) == other.geometry_summary()
-      _assert_svdq_expected_geometry_matches_family_layout(binding, other_rank, config)
+      _assert_svdq_expected_geometry_matches_family_layout(binding, other_rank)
 
 
 def test_streaming_svdq_plan_layer_replicate_fallback() -> None:

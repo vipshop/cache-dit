@@ -69,6 +69,7 @@ from .svdq import (
   svdq_colwise_span_spec,
   svdq_entry_manifest_view,
   svdq_quant_type_details,
+  svdq_rowwise_bias_record,
   svdq_serialize_prefix,
 )
 
@@ -641,11 +642,16 @@ def _quantized_job(
   if device.type == "cuda":
     torch.cuda.synchronize(device)
   timings["quantization_seconds"] += time.monotonic() - started
-  del linear, gpu_weight, gpu_bias
+  del linear, gpu_weight
 
   for record in job.records:
     slot = record.transform.rsplit(":", 1)[-1]
     tensor = getattr(module, slot)
+    if slot == "bias" and job.svdq_entry is not None and str(job.shard_mode) == "row":
+      assert gpu_bias is not None
+      tensor = svdq_rowwise_bias_record(gpu_bias,
+                                        local_out_features=local_out,
+                                        padded_out_features=int(record.target_shape[0]))
     if tuple(int(dim) for dim in tensor.shape) != tuple(record.target_shape):
       raise ValueError(f"Quantized tensor {record.target_key!r} has shape "
                        f"{tuple(tensor.shape)}, expected {tuple(record.target_shape)}.")
@@ -653,7 +659,7 @@ def _quantized_job(
       raise ValueError(f"Quantized tensor {record.target_key!r} has dtype {tensor.dtype}, "
                        f"expected {record.target_dtype}.")
     _emit_tensor(writer, existing_reader, existing_keys, record.target_key, tensor)
-  del module
+  del module, gpu_bias
   if device.type == "cuda":
     torch.cuda.empty_cache()
 

@@ -473,6 +473,41 @@ def colwise_spans_digest(
   return canonical_digest(payload)
 
 
+def svdq_rowwise_bias_record(
+  bias: torch.Tensor,
+  *,
+  local_out_features: int,
+  padded_out_features: int,
+) -> torch.Tensor:
+  """Return the checkpoint bias tensor of one rowwise SVDQ layer.
+
+  A rowwise TP layer keeps its bias on the runtime wrapper, which owns the logical output vector
+  and reads its prefix from the recorded tensor; the baked-checkpoint gather writes exactly that
+  zero-padded logical vector, and the loader narrows the record back to ``out_features`` for the
+  wrapper. The family layout of the runtime module's own bias parameter (the W4A4 packers permute
+  it into the warp scale layout) is therefore never a checkpoint layout for a rowwise layer: a
+  rowwise record carries the logical local bias, zero padded to the padded output width.
+
+  :param bias: Logical rank-local source bias, shaped ``[local_out_features]``.
+  :param local_out_features: Logical local output width of the layer.
+  :param padded_out_features: Padded output width the family's checkpoint buffer spec records.
+  :returns: The bias tensor recorded in the checkpoint and streaming index.
+  :raises ValueError: If the source bias length does not match the logical local width.
+  """
+
+  if int(bias.numel()) != int(local_out_features):
+    raise ValueError(f"Rowwise SVDQ bias has {int(bias.numel())} entries, expected "
+                     f"local_out_features={int(local_out_features)}.")
+  if int(padded_out_features) < int(local_out_features):
+    raise ValueError(f"Rowwise SVDQ padded_out_features={int(padded_out_features)} is smaller than "
+                     f"local_out_features={int(local_out_features)}.")
+  if int(padded_out_features) == int(local_out_features):
+    return bias.contiguous()
+  padded = torch.zeros(int(padded_out_features), dtype=bias.dtype, device=bias.device)
+  padded[:int(local_out_features)].copy_(bias)
+  return padded
+
+
 def quantize_svdq_local_linear(
   linear: nn.Linear,
   *,
@@ -603,6 +638,7 @@ __all__ = [
   "svdq_packed_layout_id",
   "svdq_padded_features",
   "svdq_quant_type_details",
+  "svdq_rowwise_bias_record",
   "svdq_serialize_prefix",
   "svdq_target_key",
   "svdq_weight_bits",
