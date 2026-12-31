@@ -242,6 +242,20 @@ def _validate_schema(plan: Any) -> dict[str, Any]:
   }
 
 
+def candidate_fingerprint(module: nn.Module,
+                          metas: Mapping[str, Any],
+                          topology: Mapping[str, Any] | None = None) -> str:
+  """Return the canonical candidate fingerprint every rank must agree on.
+
+  :param module: Root module whose class identity is fingerprinted.
+  :param metas: Collected candidate metadata for the base low type.
+  :param topology: Optional topology override; defaults to the active process-group size.
+  :returns: SHA-256 hex digest of the canonical metadata payload.
+  """
+  resolved = _json_clone(dict(topology or _default_topology()), "Auto-precision topology")
+  return _candidate_fingerprint(_module_class_ref(module), metas, resolved)
+
+
 def build_auto_precision_plan(module: nn.Module,
                               metas: Mapping[str, Any],
                               low_quant_type: str,
@@ -320,7 +334,48 @@ def _validate_plan_binding(module: nn.Module, config: Any, plan: Mapping[str, An
   if recipe != resolved["fp4_kwargs"]:
     raise ValueError(f"Auto-precision FP4 recipe mismatch: plan={resolved['fp4_kwargs']}, "
                      f"config={recipe}.")
+  _validate_plan_exclusions(resolved, config)
+  from .auto_precision import _validate_plan_report_for_replay
+
+  _validate_plan_report_for_replay(resolved)
   return resolved
+
+
+def _validate_plan_exclusions(plan: Mapping[str, Any], config: Any) -> None:
+  """Bind the recorded exclude patterns to the config that replays the plan.
+
+  :param plan: Schema-validated exact plan.
+  :param config: Config replaying the plan.
+  :raises ValueError: When the plan and the replay config disagree on the exclude patterns.
+  """
+
+  report = plan.get("report")
+  if not isinstance(report, Mapping) or "exclude_layers" not in report:
+    return
+  planned = report.get("exclude_layers")
+  if planned is None:
+    planned = []
+  if not isinstance(planned, list) or any(not isinstance(item, str) for item in planned):
+    raise ValueError("Auto-precision plan report exclude_layers must be a list of patterns.")
+  configured = list(getattr(config, "exclude_layers", None) or [])
+  if sorted(planned) != sorted(configured):
+    raise ValueError(
+      "Auto-precision plan exclude_layers mismatch: plan="
+      f"{sorted(planned)}, config={sorted(configured)}. The exact plan records the exclude "
+      "patterns it was built with, so replay must pass the same exclude_layers (order does not "
+      "matter) or drop them from the replay config.")
+
+
+def _recorded_high_type(plan: Mapping[str, Any]) -> str | None:
+  """Return the high precision type a plan was generated with, when it recorded one."""
+
+  report = plan.get("report")
+  if not isinstance(report, Mapping):
+    return None
+  recorded = report.get("high_quant_type")
+  if not isinstance(recorded, str) or not recorded.strip():
+    return None
+  return recorded.strip().lower()
 
 
 def validate_auto_precision_plan(module: nn.Module,
@@ -348,6 +403,34 @@ def validate_auto_precision_plan(module: nn.Module,
   if resolved["model"]["candidate_fingerprint"] != fingerprint:
     raise ValueError("Auto-precision candidate fingerprint mismatch; layer geometry or support "
                      "metadata changed.")
+  recorded = resolved["layer_metadata"]
+  recorded_high_type = _recorded_high_type(resolved)
+  high_metas: dict[str, Any] | None = None
+  if recorded_high_type not in (None, "bf16"):
+    high_metas = collect_auto_meta(module, config, low_type, recorded_high_type)
+  for name, meta in sorted(metas.items()):
+    entry = recorded.get(name)
+    if entry is None:
+      continue
+    actual = {
+      "candidate_names": list(meta.candidate_names),
+      "num_params": int(meta.num_params),
+      "weight_shape": list(meta.weight_shape),
+      "low_reason": meta.low_reason,
+      "shard_mode": meta.shard_mode,
+      "tp_size": int(meta.tp_size),
+      "has_bias": bool(meta.has_bias),
+    }
+    if recorded_high_type == "bf16":
+      actual["high_reason"] = None
+    elif high_metas is not None:
+      actual["high_reason"] = (high_metas[name].high_reason
+                               if name in high_metas else "layer is missing")
+    drifted = {key: (entry[key], value) for key, value in actual.items() if entry[key] != value}
+    if drifted:
+      raise ValueError(f"Auto-precision layer {name!r} metadata changed; replay refused: "
+                       f"{drifted}. Rebuild the exact plan instead of tampering with its recorded "
+                       "sharding metadata.")
   for high_type in sorted(set(resolved["high_layers"].values()) - {"bf16"}):
     high_metas = collect_auto_meta(module, config, low_type, high_type)
     for name, quant_type in resolved["high_layers"].items():
@@ -536,6 +619,7 @@ def load_auto_precision_plan(path: str | os.PathLike[str]) -> dict[str, Any]:
 __all__ = [
   "AUTO_PRECISION_PLAN_FORMAT_VERSION",
   "build_auto_precision_plan",
+  "candidate_fingerprint",
   "dump_auto_precision_plan",
   "load_auto_precision_plan",
   "validate_auto_precision_plan",

@@ -142,6 +142,10 @@ def _validate_plain_linear(module: nn.Module, name: str, role: str) -> None:
   weight = getattr(module, "weight", None)
   if weight is not None and weight.is_meta:
     raise ValueError(f"auto_precision cannot snapshot meta-device Linear layer {label!r}.")
+  _validate_dtensor_layout(weight, label, "weight")
+  bias_value = getattr(module, "bias", None)
+  if bias_value is not None:
+    _validate_dtensor_layout(bias_value, label, "bias")
   instance_forward = module.__dict__.get("forward", _MISSING)
   if instance_forward is not _MISSING and not _is_hook_registry_forward(module, instance_forward):
     raise ValueError(f"auto_precision cannot safely roll back Linear layer {label!r} with an "
@@ -199,6 +203,33 @@ def _restore_attr_values(module: nn.Module, values: dict[str, Any]) -> None:
       setattr(module, attr, value)
 
 
+def _copy_hook_mapping(value: Any) -> Any:
+  """Return an independent copy of one torch hook mapping, or ``value`` unchanged."""
+
+  if isinstance(value, dict):
+    return value.copy()
+  return value
+
+
+def _snapshot_hook_attrs(module: nn.Module) -> dict[str, Any]:
+  """Snapshot torch hook attributes without sharing any hook mapping with the live module."""
+
+  return {
+    attr: _copy_hook_mapping(module.__dict__.get(attr, _MISSING))
+    for attr in _TORCH_HOOK_ATTRS
+  }
+
+
+def _install_hook_attrs(module: nn.Module, values: dict[str, Any]) -> None:
+  """Install snapshotted hook attributes on a fresh shell with fresh mapping copies."""
+
+  for attr, value in values.items():
+    if value is _MISSING:
+      module.__dict__.pop(attr, None)
+      continue
+    setattr(module, attr, _copy_hook_mapping(value))
+
+
 def _snapshot_registry(module: nn.Module) -> tuple[bool, tuple[str, ...]]:
   registry = module.__dict__.get(HookRegistry._registry_attr)
   if registry is None:
@@ -208,10 +239,84 @@ def _snapshot_registry(module: nn.Module) -> tuple[bool, tuple[str, ...]]:
   return True, names
 
 
+@dataclass(frozen=True)
+class _DtensorLayout:
+  """Placement and global geometry needed to rebuild one legacy DTensor parameter."""
+
+  device_mesh: Any
+  placements: tuple[Any, ...]
+  global_shape: tuple[int, ...]
+  global_stride: tuple[int, ...]
+
+
+def _dtensor_layout(tensor: Any) -> _DtensorLayout | None:
+  from torch.distributed.tensor import DTensor
+
+  if not isinstance(tensor, DTensor):
+    return None
+  return _DtensorLayout(device_mesh=tensor.device_mesh,
+                        placements=tuple(tensor.placements),
+                        global_shape=tuple(int(dim) for dim in tensor.shape),
+                        global_stride=tuple(int(step) for step in tensor.stride()))
+
+
+def _validate_dtensor_layout(tensor: Any, label: str, role: str) -> None:
+  """Accept one-dimensional ``Shard(0)``, ``Shard(1)`` or ``Replicate`` placements only."""
+
+  layout = _dtensor_layout(tensor)
+  if layout is None:
+    return
+  if len(layout.placements) != 1:
+    raise ValueError(f"auto_precision cannot snapshot legacy DTensor {role} of {label!r} with "
+                     f"multi-dimensional placements {list(layout.placements)}; only "
+                     "one-dimensional Shard(0), Shard(1) or Replicate are supported.")
+  placement = layout.placements[0]
+  # Older PyTorch _StridedShard inherits Shard.is_shard; reject strided layouts explicitly.
+  if getattr(placement, "split_factor", None) is not None:
+    raise ValueError(f"auto_precision cannot snapshot strided legacy DTensor {role} of {label!r} "
+                     f"with placement {placement!r}.")
+  is_partial = getattr(placement, "is_partial", None)
+  if callable(is_partial) and is_partial():
+    raise ValueError(f"auto_precision cannot snapshot partial legacy DTensor {role} of {label!r} "
+                     f"with placement {placement!r}; all-reduce partial placements first.")
+  if not (placement.is_shard(0) or placement.is_shard(1) or placement.is_replicate()):
+    raise ValueError(f"auto_precision cannot snapshot legacy DTensor {role} of {label!r} with "
+                     f"placement {placement!r}; only Shard(0), Shard(1) or Replicate are "
+                     "supported.")
+  if int(getattr(layout.device_mesh, "ndim", 1) or 1) != 1:
+    raise ValueError(f"auto_precision cannot snapshot legacy DTensor {role} of {label!r} on a "
+                     f"{layout.device_mesh.ndim}-dimensional device mesh.")
+
+
+def _local_plain_copy(tensor: torch.Tensor) -> torch.Tensor:
+  """Return a plain, detached CPU copy of a local weight shard."""
+
+  from torch.distributed.tensor import DTensor
+
+  local = tensor.to_local() if isinstance(tensor, DTensor) else tensor
+  return local.detach().to("cpu", copy=True)
+
+
+def _rebuild_parameter_value(ref: torch.Tensor, layout: _DtensorLayout | None, device: torch.device,
+                             dtype: torch.dtype) -> torch.Tensor:
+  local = ref.to(device=device, dtype=dtype, copy=True)
+  if layout is None:
+    return local
+  from torch.distributed.tensor import DTensor
+
+  return DTensor.from_local(local,
+                            layout.device_mesh,
+                            layout.placements,
+                            shape=layout.global_shape,
+                            stride=layout.global_stride,
+                            run_check=False)
+
+
 @dataclass
 class _LayerSnapshot:
   name: str
   parent_path: str
+  parent_id: int
   leaf_name: str
   is_tp: bool
   wrapper_type: type | None
@@ -223,16 +328,26 @@ class _LayerSnapshot:
   weight_device: torch.device
   weight_dtype: torch.dtype
   weight_requires_grad: bool
+  weight_layout: _DtensorLayout | None
   bias_ref: torch.Tensor | None
   bias_device: torch.device | None
   bias_dtype: torch.dtype | None
   bias_requires_grad: bool | None
+  bias_layout: _DtensorLayout | None
   training: bool
   hook_attrs: dict[str, Any]
   registry_present: bool
   registry_names: tuple[str, ...]
   instance_forward: Any
   fused_markers: dict[str, Any]
+
+  @property
+  def weight_shape(self) -> tuple[int, ...]:
+    """:returns: Global weight geometry, independent of the local shard layout."""
+
+    if self.weight_layout is not None:
+      return self.weight_layout.global_shape
+    return tuple(int(dim) for dim in self.weight_ref.shape)
 
 
 @dataclass
@@ -305,12 +420,17 @@ class AutoPrecisionTransaction:
     for name in self.layer_names:
       target, inner, is_tp = self._target(name)
       parent_path, _, leaf_name = name.rpartition(".")
+      parent = self.module.get_submodule(parent_path) if parent_path else self.module
       wrapper_type = type(target) if is_tp else None
       wrapper_training = bool(target.training) if is_tp else bool(inner.training)
       weight = inner.weight
       bias = getattr(inner, "bias", None)
-      weight_ref = weight.detach().to("cpu", copy=True)
-      bias_ref = None if bias is None else bias.detach().to("cpu", copy=True)
+      weight_layout = _dtensor_layout(weight)
+      bias_layout = None if bias is None else _dtensor_layout(bias)
+      weight_ref = _local_plain_copy(weight)
+      bias_ref = None if bias is None else _local_plain_copy(bias)
+      global_shape = (weight_layout.global_shape if weight_layout is not None else tuple(
+        int(d) for d in weight.shape))
       registry_present, registry_names = _snapshot_registry(inner)
       if registry_present and registry_names:
         instance_forward: Any = _REGISTRY_FORWARD
@@ -324,23 +444,26 @@ class AutoPrecisionTransaction:
       self._layers[name] = _LayerSnapshot(
         name=name,
         parent_path=parent_path,
+        parent_id=id(parent),
         leaf_name=leaf_name,
         is_tp=is_tp,
         wrapper_type=wrapper_type,
         wrapper_training=wrapper_training,
         inner_type=type(inner),
-        in_features=int(weight.shape[1]),
-        out_features=int(weight.shape[0]),
+        in_features=int(global_shape[1]),
+        out_features=int(global_shape[0]),
         weight_ref=weight_ref,
         weight_device=weight.device,
         weight_dtype=weight.dtype,
         weight_requires_grad=bool(weight.requires_grad),
+        weight_layout=weight_layout,
         bias_ref=bias_ref,
         bias_device=None if bias is None else bias.device,
         bias_dtype=None if bias is None else bias.dtype,
         bias_requires_grad=None if bias is None else bool(bias.requires_grad),
+        bias_layout=bias_layout,
         training=bool(inner.training),
-        hook_attrs=_snapshot_attr_values(inner, _TORCH_HOOK_ATTRS),
+        hook_attrs=_snapshot_hook_attrs(inner),
         registry_present=registry_present,
         registry_names=registry_names,
         instance_forward=instance_forward,
@@ -370,20 +493,22 @@ class AutoPrecisionTransaction:
       dtype=snapshot.weight_dtype,
     )
     weight = nn.Parameter(
-      snapshot.weight_ref.to(device=snapshot.weight_device, dtype=snapshot.weight_dtype, copy=True),
+      _rebuild_parameter_value(snapshot.weight_ref, snapshot.weight_layout, snapshot.weight_device,
+                               snapshot.weight_dtype),
       requires_grad=snapshot.weight_requires_grad,
     )
     linear.weight = weight
     if snapshot.bias_ref is not None:
       bias = nn.Parameter(
-        snapshot.bias_ref.to(device=snapshot.bias_device, dtype=snapshot.bias_dtype, copy=True),
+        _rebuild_parameter_value(snapshot.bias_ref, snapshot.bias_layout, snapshot.bias_device,
+                                 snapshot.bias_dtype),
         requires_grad=bool(snapshot.bias_requires_grad),
       )
       linear.bias = bias
     else:
       linear.register_parameter("bias", None)
     linear.training = snapshot.training
-    _restore_attr_values(linear, snapshot.hook_attrs)
+    _install_hook_attrs(linear, snapshot.hook_attrs)
     _restore_attr_values(linear, snapshot.fused_markers)
     return linear
 
@@ -514,9 +639,81 @@ class AutoPrecisionTransaction:
     else:
       inner = target
     weight = getattr(inner, "weight", None)
-    return (type(inner) is nn.Linear and isinstance(weight, torch.Tensor)
-            and weight.dtype == snapshot.weight_dtype
-            and tuple(weight.shape) == tuple(snapshot.weight_ref.shape))
+    if not (type(inner) is nn.Linear and isinstance(weight, torch.Tensor)
+            and weight.dtype == snapshot.weight_dtype):
+      return False
+    if snapshot.weight_layout is not None:
+      layout = _dtensor_layout(weight)
+      return (layout is not None and layout.global_shape == snapshot.weight_layout.global_shape
+              and layout.placements == snapshot.weight_layout.placements
+              and layout.global_stride == snapshot.weight_layout.global_stride)
+    return tuple(weight.shape) == snapshot.weight_shape
+
+  def _assert_same_root(self, stage: str) -> None:
+    for snapshot in self._layers.values():
+      parent = (self.module.get_submodule(snapshot.parent_path)
+                if snapshot.parent_path else self.module)
+      if id(parent) != snapshot.parent_id:
+        raise RuntimeError(
+          f"auto_precision {stage} expected layer {snapshot.name!r} to still live under the "
+          "captured module root; the module tree was replaced.")
+
+  def _assert_shell_geometry(self, snapshot: _LayerSnapshot) -> None:
+    if not self.is_bf16_shell(snapshot.name):
+      raise RuntimeError(
+        f"auto_precision restore_bf16_surface() did not restore {snapshot.name!r} to its captured "
+        "BF16 shell geometry.")
+    target = self.module.get_submodule(snapshot.name)
+    inner = getattr(target, "linear", None) if snapshot.is_tp else target
+    bias = getattr(inner, "bias", None)
+    if snapshot.bias_ref is None:
+      if bias is not None:
+        raise RuntimeError(f"auto_precision restore_bf16_surface() installed an unexpected bias on "
+                           f"{snapshot.name!r}.")
+      return
+    if not isinstance(bias, torch.Tensor):
+      raise RuntimeError(
+        f"auto_precision restore_bf16_surface() lost the captured bias of {snapshot.name!r}.")
+    if tuple(bias.shape) != tuple(snapshot.bias_ref.shape) or bias.dtype != snapshot.bias_dtype:
+      raise RuntimeError(f"auto_precision restore_bf16_surface() restored bias geometry "
+                         f"{tuple(bias.shape)}/{bias.dtype} for {snapshot.name!r}, expected "
+                         f"{tuple(snapshot.bias_ref.shape)}/{snapshot.bias_dtype}.")
+
+  def restore_bf16_surface(self) -> None:
+    """Restore all captured layers and root metadata without consuming snapshots.
+
+    The method is repeatable: every call rebuilds fresh BF16 shells with the captured weight and
+    bias geometry, restores the root-managed attributes and verifies the restored surface. It
+    keeps ``refs``, ``_layers``, ``_module_states`` and ``_root_attrs`` intact, never rewrites
+    unrelated module-tree forwards and never takes the one-shot :meth:`rollback` failure path.
+
+    :raises RuntimeError: When the transaction is committed or rolled back, when the captured
+      module root changed, or when a restored target is not the captured BF16 shell.
+    """
+
+    if self._rolled_back or self._committed:
+      raise RuntimeError(
+        "auto_precision restore_bf16_surface() requires an open transaction; this transaction is "
+        f"{'committed' if self._committed else 'already rolled back'}.")
+    if not self._layers:
+      raise RuntimeError("auto_precision restore_bf16_surface() has no layer snapshots left.")
+    self._assert_same_root("restore_bf16_surface()")
+    errors: list[tuple[str, BaseException]] = []
+    for snapshot in list(self._layers.values()):
+      try:
+        self._restore_layer(snapshot)
+        self._assert_shell_geometry(snapshot)
+      except BaseException as exc:
+        errors.append((f"layer {snapshot.name!r}", exc))
+    try:
+      self._restore_root_attrs()
+    except BaseException as exc:
+      errors.append(("root metadata", exc))
+    if errors:
+      details = "; ".join(f"{label}: {type(exc).__name__}: {exc}" for label, exc in errors)
+      raise RuntimeError(
+        f"auto_precision restore_bf16_surface() failed while restoring {len(errors)} item(s): "
+        f"{details}") from errors[0][1]
 
   def rollback(self) -> None:
     """Restore layers, forward wrappers, hooks, HookRegistry and root metadata.

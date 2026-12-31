@@ -81,9 +81,17 @@ _SVDQ_SMOOTH_STRATEGIES = ("activation", "identity", "weight", "weight_inv", "fe
 _SVDQ_FEW_SHOT_RELAX_STRATEGIES = ("fixed", "top", "auto", "stable_auto", "power", "log", "rank")
 _SVDQ_FEW_SHOT_RELAX_WARN_THRESHOLD = 3.0
 _FP4_WEIGHT_SCALE_SEARCHES = ("rtn", "4o6")
+_GRADIENT_ONLY_KEYS = (
+  "gradient_steps",
+  "gradient_consistency",
+  "gradient_max_host_bytes",
+  "gradient_max_device_bytes",
+)
 _AUTO_PRECISION_KEYS = ("enabled", "high_quant_type", "budget_ratio", "policy", "calibration_fn",
-                        "plan_path", "budget_scope")
-_AUTO_PRECISION_POLICIES = ("observer", "fixed_role", "replay")
+                        "plan_path", "budget_scope", "score_aggregation", "allocator",
+                        *_GRADIENT_ONLY_KEYS)
+_AUTO_PRECISION_POLICIES = ("observer", "fixed_role", "replay", "gradient")
+_GRADIENT_CONSISTENCY_ACTIONS = ("warn", "error")
 _FP4_KWARGS_DEFAULTS: dict[str, Any] = {
   # Offline weight block-scale packing for native NVFP4 layers. It only changes the
   # packed ``wscales`` / ``wglobal_scales`` bytes; inference uses the same NVFP4Linear
@@ -473,8 +481,11 @@ def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
   if policy == "replay":
     if plan_path is None:
       raise ValueError("auto_precision policy='replay' requires plan_path.")
-    conflicts = sorted(provided
-                       & {"calibration_fn", "high_quant_type", "budget_ratio", "budget_scope"})
+    conflicts = sorted(
+      provided & {
+        "calibration_fn", "high_quant_type", "budget_ratio", "budget_scope", "score_aggregation",
+        "allocator", *_GRADIENT_ONLY_KEYS
+      })
     if conflicts:
       raise ValueError("auto_precision replay takes all plan-generation options from plan_path; "
                        f"do not also provide {conflicts}.")
@@ -498,6 +509,23 @@ def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
       raise ValueError("auto_precision['budget_scope'] must be 'eligible' or 'total', "
                        f"got {value!r}.")
     resolved["budget_scope"] = normalized
+  for key, allowed in (("score_aggregation", ("weighted", "mean", "median", "max")),
+                       ("allocator", ("score", "density"))):
+    if key not in auto_precision:
+      continue
+    if key == "score_aggregation":
+      if policy != "observer":
+        raise ValueError(f"auto_precision[{key!r}] requires policy='observer'; gradient scores "
+                         "are already aggregated per observation step.")
+    elif policy not in ("observer", "gradient"):
+      raise ValueError(f"auto_precision[{key!r}] requires policy='observer' or policy='gradient'.")
+    value = auto_precision[key]
+    if not isinstance(value, str):
+      raise TypeError(f"auto_precision[{key!r}] must be a str, got {type(value)}.")
+    normalized = value.strip().lower()
+    if normalized not in allowed:
+      raise ValueError(f"auto_precision[{key!r}] must be one of {allowed}, got {value!r}.")
+    resolved[key] = normalized
   if "high_quant_type" in auto_precision:
     value = auto_precision["high_quant_type"]
     if not isinstance(value, str):
@@ -521,8 +549,38 @@ def _resolve_auto_precision(auto_precision: Optional[Dict[str, Any]],
     if value is not None and not callable(value):
       raise TypeError("auto_precision['calibration_fn'] must be callable or None.")
     resolved["calibration_fn"] = value
-  if resolved["policy"] == "observer" and resolved["calibration_fn"] is None:
-    raise ValueError("auto_precision policy='observer' requires a callable calibration_fn.")
+  if policy != "gradient":
+    gradient_keys = sorted(provided & set(_GRADIENT_ONLY_KEYS))
+    if gradient_keys:
+      raise ValueError(f"auto_precision {gradient_keys} require policy='gradient'.")
+  else:
+    steps = auto_precision.get("gradient_steps", 1)
+    if type(steps) is not int or steps < 1:
+      raise ValueError(f"auto_precision['gradient_steps'] must be an integer >= 1, got {steps!r}.")
+    resolved["gradient_steps"] = steps
+    action = auto_precision.get("gradient_consistency", "warn")
+    if not isinstance(action, str):
+      raise TypeError("auto_precision['gradient_consistency'] must be a str, got "
+                      f"{type(action)}.")
+    normalized_action = action.strip().lower()
+    if normalized_action not in _GRADIENT_CONSISTENCY_ACTIONS:
+      raise ValueError("auto_precision['gradient_consistency'] must be one of "
+                       f"{_GRADIENT_CONSISTENCY_ACTIONS}, got {action!r}.")
+    resolved["gradient_consistency"] = normalized_action
+    for key in ("gradient_max_host_bytes", "gradient_max_device_bytes"):
+      value = auto_precision.get(key)
+      if value is None:
+        resolved[key] = None
+        continue
+      if type(value) is not int:
+        raise TypeError(f"auto_precision[{key!r}] must be a positive integer or None, got "
+                        f"{type(value)}.")
+      if value <= 0:
+        raise ValueError(f"auto_precision[{key!r}] must be a positive integer, got {value!r}.")
+      resolved[key] = value
+  if resolved["policy"] in ("observer", "gradient") and resolved["calibration_fn"] is None:
+    raise ValueError(f"auto_precision policy={resolved['policy']!r} requires a callable "
+                     "calibration_fn.")
   if resolved["high_quant_type"] == base_quant_type:
     raise ValueError("auto_precision['high_quant_type'] must differ from the base quant_type "
                      f"{base_quant_type!r}.")

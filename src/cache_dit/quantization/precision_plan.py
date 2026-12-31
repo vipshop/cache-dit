@@ -141,17 +141,26 @@ def _is_excluded(candidate_names: tuple[str, ...], excluded: list[str]) -> bool:
   return any(pattern in name for pattern in excluded for name in candidate_names)
 
 
+def _require_full_tp_geometry(child: nn.Module, full_name: str) -> tuple[int, int]:
+  """Return the declared full TP layer geometry, never the local shard geometry."""
+
+  spec = child.shard_spec
+  full_in = int(spec.full_in_features or 0)
+  full_out = int(spec.full_out_features or 0)
+  if full_in <= 0 or full_out <= 0:
+    raise ValueError(f"TP layer {full_name!r} declares full_in_features={spec.full_in_features} "
+                     f"and full_out_features={spec.full_out_features}; auto_precision needs the "
+                     "full layer geometry to size its plan and budget. Pass the global "
+                     "full_in_features/full_out_features on the LinearShardSpec.")
+  return full_in, full_out
+
+
 def _global_weight_num_params(child: nn.Module, inner: nn.Module, full_name: str) -> int:
   """Return global weight elements, never a native-TP local shard count."""
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
 
   if isinstance(child, TensorParallelLinear):
-    spec = child.shard_spec
-    full_in = int(spec.full_in_features or 0)
-    full_out = int(spec.full_out_features or 0)
-    if full_in <= 0 or full_out <= 0:
-      raise ValueError(f"TP layer {full_name!r} has no valid full_in_features/full_out_features; "
-                       "cannot compute a global parameter budget.")
+    full_in, full_out = _require_full_tp_geometry(child, full_name)
     return full_in * full_out
   weight = getattr(inner, "weight", None)
   return int(weight.numel()) if weight is not None else 0
@@ -164,24 +173,47 @@ def _global_weight_shape(child: nn.Module,
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
 
   if isinstance(child, TensorParallelLinear):
-    spec = child.shard_spec
-    full_in = int(spec.full_in_features or 0)
-    full_out = int(spec.full_out_features or 0)
-    if full_in <= 0 or full_out <= 0:
-      raise ValueError(f"TP layer {full_name!r} has no valid full_in_features/full_out_features; "
-                       "cannot compute a global parameter budget.")
+    full_in, full_out = _require_full_tp_geometry(child, full_name)
     return (full_out, full_in)
   weight = getattr(inner, "weight", None)
   return tuple(weight.shape) if weight is not None else ()
 
 
+def dtensor_shard_mode(weight: object) -> str:
+  """Map legacy DTensor placements onto the native ``colwise/rowwise/replicate`` vocabulary.
+
+  :param weight: Candidate DTensor weight.
+  :returns: ``colwise``, ``rowwise``, ``replicate``, ``strided`` or ``unsupported``.
+  """
+
+  placements = tuple(getattr(weight, "placements", ()) or ())
+  if len(placements) != 1:
+    return "unsupported"
+  placement = placements[0]
+  # Older PyTorch _StridedShard inherits Shard.is_shard; reject strided layouts explicitly.
+  if getattr(placement, "split_factor", None) is not None:
+    return "strided"
+  if placement.is_shard(0):
+    return "colwise"
+  if placement.is_shard(1):
+    return "rowwise"
+  if placement.is_replicate():
+    return "replicate"
+  return "unsupported"
+
+
 def _layer_shard_metadata(child: nn.Module, inner: nn.Module) -> tuple[str | None, int, bool]:
+  from torch.distributed.tensor import DTensor
+
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
 
   has_bias = getattr(child, "bias", None) is not None or getattr(inner, "bias", None) is not None
   if isinstance(child, TensorParallelLinear):
     tp_size = int(getattr(child.runtime, "tp_size", 1) or 1)
     return str(child.shard_spec.mode), tp_size, has_bias
+  weight = getattr(inner, "weight", None)
+  if isinstance(weight, DTensor):
+    return dtensor_shard_mode(weight), int(weight.device_mesh.size()), has_bias
   return None, 1, has_bias
 
 
@@ -513,6 +545,7 @@ __all__ = [
   "collect_auto_meta",
   "collect_explicit_meta",
   "derived_group_config",
+  "dtensor_shard_mode",
   "execute_groups",
   "iter_region_linears",
   "layer_support_reason",

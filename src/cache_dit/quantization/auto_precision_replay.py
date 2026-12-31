@@ -46,6 +46,9 @@ def execute_auto_precision_plan(module: nn.Module, config: Any, plan: Mapping[st
                                                                               Any]) -> nn.Module:
   """Execute a previously validated exact plan and verify every resulting layer set."""
   plan = validate_auto_precision_plan_data(plan)
+  from .auto_precision import _validate_plan_report_for_replay
+
+  _validate_plan_report_for_replay(plan)
   low_layers = dict(plan["low_layers"])
   high_layers = dict(plan["high_layers"])
   bf16_high = sorted(name for name, quant_type in high_layers.items() if quant_type == "bf16")
@@ -82,13 +85,14 @@ def execute_auto_precision_plan(module: nn.Module, config: Any, plan: Mapping[st
 
   uses_nvfp4 = any(
     native_family(quant_type) == "nvfp4"
-    for quant_type in (*low_layers.values(), *high_layers.values()))
+    for quant_type in (plan["low_quant_type"], *low_layers.values(), *high_layers.values()))
+  recipe = dict(plan["fp4_kwargs"])
   effective = dataclasses.replace(config,
                                   auto_precision=None,
                                   precision_plan=None,
                                   exclude_layers=list(config.exclude_layers or []),
                                   _auto_precision_has_nvfp4=uses_nvfp4,
-                                  fp4_kwargs=config.fp4_kwargs if uses_nvfp4 else None)
+                                  fp4_kwargs=recipe or None)
   set_mixed_metadata(module, effective, fp8_layers, fp8_skipped, fp4_layers, fp4_skipped)
   actual_fp8 = list(getattr(module, "_fp8_quantized_layers", ()))
   actual_fp4 = list(getattr(module, "_fp4_quantized_layers", ()))
@@ -114,11 +118,14 @@ def prepare_auto_precision_replay(module: nn.Module,
                                   *,
                                   plan: Mapping[str, Any] | None = None) -> dict[str, Any]:
   """Validate a replay plan before any transactional weight snapshot is taken."""
+  from .auto_precision import _validate_plan_report_for_replay
+
   auto = config.get_auto_precision()
   if auto.get("policy") != "replay":
     raise ValueError("auto_precision replay execution requires policy='replay' and plan_path.")
   if plan is None:
     plan = load_auto_precision_plan(auto["plan_path"])
+  _validate_plan_report_for_replay(plan)
   quant_types = {plan["low_quant_type"], *plan["high_layers"].values()}
   if config.fp4_kwargs is not None and not any(
       native_family(qtype) == "nvfp4" for qtype in quant_types):

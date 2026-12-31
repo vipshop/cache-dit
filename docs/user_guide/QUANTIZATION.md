@@ -152,7 +152,7 @@ The fused path supports all three native FP8 granularities, fake tensors and ful
 
 Cache-DiT supports <span style="color:#c77dff;">online</span> quantization with different quantization types. The default TorchAO backend requires <span style="color:green;">torchao>=0.17.0</span>; the optional cache-dit backend uses the bundled `cache_dit._C_ops` extension. Users can implement model quantization by calling <span style="color:#c77dff;">quantize</span> or pass a <span style="color:#c77dff;">QuantizeConfig</span> to <span style="color:#c77dff;">enable_cache</span> API. Install torchao before using the default backend.
 
-Ordering with caching: in non-auto `enable_cache(pipe, cache_config=..., quantize_config=...)`, cache hooks and the registered `v2_normalization` recipe are installed first (`CachedAdapter.apply`), then parallelism, then quantization; cache v2's block dispatchers wrap block forwards lazily on the first root forward inside `_pre_forward` (before the `few_shot` post-hook materialization). Consequently Qwen-Image 2.1's `qwen_image21` normalization recipe runs before SVDQ fused-MLP patches, and once dispatchers are installed, sanctioned SVDQ fused-MLP rewrites and `few_shot` materialization go through `installer.replace_block_forward()` so dispatchers stay outermost and keep producing cache hits. Calibration and `few_shot` observation forwards run with cache hooks already attached — `enable_cache` does not isolate them from caching. With deferred `auto=True` on a pipeline (`AutoCacheAdapter`), probing and cache installation instead run on the first inference, after parallelism and quantization have been applied at `enable_cache` time. Calling `cache_dit.quantize(module, ...)` standalone before `enable_cache` also works for native FP8/FP4 `fused_mlp` (which only replaces inner `nn.Linear` modules), TorchAO/native linear replacement, and SVDQ fused passes on surfaces whose normalization does not need to run afterwards (Qwen-Image 2.1's `qwen_image21` normalization still rejects running after SVDQ fused-MLP patches with `NormalizationGuardError`, so use `enable_cache(..., quantize_config=...)` or normalize first on Qwen). Non-sanctioned overwrites of an installed block's outer `forward` (or `_old_forward` under offload) are rejected with `RuntimeError` by `quantize()` (`verify_dispatch_wrappers`) and `replace_block_forward()`; `disable_cache`/`remove_quantization_stats` clean up idempotently.
+Ordering with caching: in non-auto `enable_cache(pipe, cache_config=..., quantize_config=...)`, cache hooks and the registered `v2_normalization` recipe are installed first (`CachedAdapter.apply`), then parallelism, then quantization; cache v2's block dispatchers wrap block forwards lazily on the first root forward inside `_pre_forward` (before the `few_shot` post-hook materialization). Consequently Qwen-Image 2.1's `qwen_image21` normalization recipe runs before SVDQ fused-MLP patches, and once dispatchers are installed, sanctioned SVDQ fused-MLP rewrites and `few_shot` materialization go through `installer.replace_block_forward()` so dispatchers stay outermost and keep producing cache hits. Calibration and `few_shot` observation forwards run with cache hooks already attached — `enable_cache` does not isolate them from caching, with one exception: `auto_precision` live calibration (`policy="observer"`) suspends a **pending** cache v2 installer for the duration of `calibration_fn`. A suspended forward skips the lazy block-dispatcher `install()` and starts no cache pass, so calibration never installs dispatchers, begins/finishes/aborts a pass or records cached steps, and the first real inference afterwards still installs once. Only a pending installer is suspendable — an installed cache v2, cache v1, compiled wrapper or offload surface is still rejected before any mutation with the `fixed_role`/`replay`/`enable_cache()` guidance. With deferred `auto=True` on a pipeline (`AutoCacheAdapter`), probing and cache installation instead run on the first inference, after parallelism and quantization have been applied at `enable_cache` time. Calling `cache_dit.quantize(module, ...)` standalone before `enable_cache` also works for native FP8/FP4 `fused_mlp` (which only replaces inner `nn.Linear` modules), TorchAO/native linear replacement, and SVDQ fused passes on surfaces whose normalization does not need to run afterwards (Qwen-Image 2.1's `qwen_image21` normalization still rejects running after SVDQ fused-MLP patches with `NormalizationGuardError`, so use `enable_cache(..., quantize_config=...)` or normalize first on Qwen). Non-sanctioned overwrites of an installed block's outer `forward` (or `_old_forward` under offload) are rejected with `RuntimeError` by `quantize()` (`verify_dispatch_wrappers`) and `replace_block_forward()`; `disable_cache`/`remove_quantization_stats` clean up idempotently.
 
 Loading native quantized weights: native cache-dit `QW8A8Linear`, `QW8A16Linear`, `NVFP4*` and `FP6*` store packed `qweight`/`wscales` (and friends) as `persistent=False` buffers — they do **not** appear in `state_dict()` (unlike MXFP4, whose packed tensors are persistent and round-trip through ordinary `state_dict`/`load_state_dict`). Plain `module.load_state_dict(...)` on such a native linear now raises `RuntimeError` (both `strict=True` and `strict=False`, and before any tensor is copied so `assign=True` is protected too) instead of silently leaving `torch.empty`/meta garbage buffers, with two exceptions: inside `load_quantized_component` / `cache_dit.load` (which loads `buffers.safetensors` explicitly), or inside the internal `native_component_load()` context. Always load native quantized checkpoints via `load_quantized_component` or `cache_dit.load`.
 
@@ -691,7 +691,7 @@ config = QuantizeConfig(
   auto_precision={
     "high_quant_type": "float8_per_row",  # or "bf16" to keep selected groups in BF16
     "budget_ratio": 0.2,                  # fraction of the budget base (see budget_scope)
-    "policy": "observer",                 # or "fixed_role"
+    "policy": "observer",                 # or "fixed_role" / "gradient"
     "calibration_fn": lambda module: run_calibration_forward(module),
   },
 )
@@ -704,15 +704,18 @@ cache_dit.quantize(transformer, config)
   and `to_qkv_mlp_proj`+`to_out`), and single layers are never split across precisions.
 - `policy="observer"` runs the low-precision quantization first with a private
   `QuantizeObserver` session, calls `calibration_fn` (signature `module`/`model` or no
-  args), scores each group by `sqrt(sum(sse) / sum(sref))`, and greedily selects groups
-  in score order (first-fit: a group that does not fit is skipped and later groups are
-  still considered). It requires a calibration forward over the quantized transformer
+  args), scores each group by `sqrt(sum(sse) / sum(sref))`, and with the default
+  `allocator="score"` greedily selects groups in score order (first-fit: a group that
+  does not fit is skipped and later groups are still considered). Call the root module
+  as `module(...)`; direct `module.forward(...)` bypasses root-step hooks. Every observer
+  sample must be attributable to a root-forward step, otherwise calibration fails and
+  rolls back. It requires a calibration forward over the quantized transformer
   and snapshots BF16 references on host memory (roughly the model's BF16 weight size),
   so use it as an offline planning step, not for benchmarks. Selected groups are
   re-quantized from those BF16 references.
 - `policy="fixed_role"` needs no calibration callback or observer; it selects late-block
   groups first in a deterministic role order under the same budget. CLI/YAML configs
-  support `fixed_role` and `replay`; observer callbacks remain Python-only.
+  support `fixed_role` and `replay`; observer and gradient callbacks remain Python-only.
 - `budget_scope="eligible"` (the default) computes the budget from groups that can
   actually use the requested high precision. `budget_scope="total"` instead uses all
   low-supported groups. These bases are equal when every low-supported group also
@@ -721,12 +724,41 @@ cache_dit.quantize(transformer, config)
 - Report fields distinguish the policies: `allocator="fixed_role"` means late-block
   role ordering without scores, while `allocator="score"` uses observer scores.
   `aggregation="weighted"` is the legacy `sqrt(sum(sse) / sum(sref))` aggregation;
-  fixed-role uses `aggregation="none"`. `distributed.world_size=1` describes the
-  current planning process, and `distributed.tp_mode` separately records native TP
-  wrappers without claiming distributed planning support.
+  fixed-role uses `aggregation="none"`. Observer runs may instead set
+  `score_aggregation="mean"`, `"median"`, or `"max"` to aggregate per-root-forward
+  group scores over steps with actual samples; `calibration_steps` records the number
+  of observed root forwards. `allocator="density"` ranks additive per-layer mean
+  relative-error benefit per parameter (always a per-step mean, independent of
+  `score_aggregation`), then compares the first-fit set with the best feasible single
+  group using deterministic benefit/cost/name tie-breaking. These two options are
+  observer-only Python API fields. The default
+  `score_aggregation="weighted"` and `allocator="score"` preserve the legacy plan.
+  `distributed` records the resolved reduction group: `world_size` is the process world
+  size while `group_size` is the selected group (the shared native TP group when the model
+  has native TP wrappers, otherwise WORLD), `selection_rank=0`, `statistics` is `local`
+  or `global_rank_order_fsum`, `reduction` is `none` or `rank_order_fsum`, `tp_mode` is
+  `unsharded`, `native`, `legacy_dtensor` or `replicated`, `parallel_mode` is
+  `unsharded`, `tp`, `context_parallel` or `tp_context_parallel`, and `cp_size` records
+  the context-parallel degree. Each group row also reports its `statistics` semantics
+  (`additive`, `row_partial_heuristic`, `mixed_additive_row_partial` or `not_measured`)
+  and its `token_domain` (`token_disjoint`, `replicated` or `unprovable`).
 - Calibration signatures and unsupported runtime surfaces are checked before mutation.
-  Low-precision conversion, calibration, high-precision conversion and fused passes are
-  transactional: a failure restores the original module tree and quantization metadata.
+  `policy="observer"` live calibration may run under a **pending** cache v2 installer
+  (`enable_cache(..., cache_config=DBCacheConfig(mode="v2"), quantize_config=...)`): every
+  pending installer is suspended for the calibration callback only, so calibration forwards
+  neither install block dispatchers nor begin/finish a cache pass, and the first real
+  inference afterwards installs once. The suspension is thread-local and `calibration_fn`
+  must run its forwards on the calling thread: a forward from another thread (a background
+  pipeline, a producer thread) installs the dispatchers behind the suspension, and
+  quantization then fails closed before continuing because the suspended installer is no
+  longer pending. Every installer that is no longer pending is released before that error is
+  raised (`installed=False`, `released=True`, block forwards restored), so the transaction
+  rollback never meets live block dispatchers; a failing release is attached to the original
+  error as a note and never masks it. Only pending cache v2 is suspendable: installed cache
+  v2, cache v1, compiled wrappers and offload surfaces are still rejected before mutation,
+  and fused MLP passes stay fail-closed even for pending cache v2. Low-precision conversion,
+  calibration, high-precision conversion and fused passes are transactional: a failure
+  restores the original module tree and quantization metadata.
 - `auto_precision` is mutually exclusive with `precision_plan` and `observer`. Its
   JSON-safe report is stored on `module._auto_precision_result`; exact `high_layers` and
   `low_layers` maps are used instead of feeding generated full names back through
@@ -736,16 +768,217 @@ cache_dit.quantize(transformer, config)
 - Every successful run also stores a versioned exact plan on
   `module._auto_precision_plan`, including model identity, per-layer geometry/support
   metadata, TP mode/size, bias presence, topology and the NVFP4 packing recipe
-  (`fp4_kwargs.weight_scale_search`, default `rtn`). Replay requires the same recipe,
-  so `4o6` and `rtn` cannot be silently interchanged. Native component manifests retain
+  (`fp4_kwargs.weight_scale_search`, default `rtn`). One rule decides that recipe for
+  plan generation, replay and checkpoint restore alike: the base `quant_type` declares it
+  even with zero low layers, a high layer declares it only when `plan.high_layers`
+  actually names NVFP4, and a configured recipe without any NVFP4 layer in the plan fails
+  while the plan is generated instead of being dropped. The same recipe is kept on the
+  resulting `_quantize_config`, so replay with the generating config works for every
+  budget. `exclude_layers` is recorded in the plan report and replay must pass the same
+  patterns (order does not matter), so `4o6` and `rtn` or two exclude sets cannot be
+  silently interchanged. Native component manifests retain
   this optional `auto_precision` block at manifest version 1 and validate the recorded
   layers against the float shell and actual native layer types without requiring the
   original `filter_fn`. The block is provenance metadata: removing it does not change
   the packed weights, but it also removes this plan-binding validation. Both the report
-  and plan are cleared by `remove_quantization_stats`.
-- Live observer calibration currently requires a single process without initialized
-  distributed process groups. Single-process `fixed_role`/`replay` also accept supported
-  native TP wrappers; legacy DTensor TP and distributed planning are not yet supported.
+  and plan are cleared by `remove_quantization_stats`. The broadcast report is bound to
+  the exact plan: `high_quant_type` must equal the single native high type of
+  `plan.high_layers` (or a known type for an all-low plan), `policy`, `exclude_layers`
+  and the numeric report scalars are type-checked and must match the plan's own report
+  copy, and S5 derives the high pass from the plan rather than from the report. S5 also
+  requires the plan's recorded `fp4_kwargs` to equal the FP4 recipe derived from the plan
+  quant types and the config, so the effective quantize config keeps the plan's own recipe.
+- Distributed planning is symmetric across the resolved group and keeps every
+  single-process guarantee. Group resolution itself runs inside an `S0-bootstrap`
+  symmetric stage on the default world group, so a rank with a malformed
+  `runtime.tp_group` fails together with the others instead of raising before the
+  first collective; every initialized rank must call the planner (or `resolve_context`)
+  symmetrically, including when the planning group is a native TP subgroup. The bootstrap
+  then gathers every rank's resolved group and validates one partition of the world ranks:
+  some ranks staying on the world group while others resolve a subgroup, a group whose
+  members disagree about its name, or overlapping/incomplete groups all fail on every rank
+  instead of hanging in a later collective. A native TP group that happens to span the whole
+  world group stays native and is never folded into the world group, so a rank planning on a
+  TP group while its peer plans on the world group is rejected too. A planning
+  group smaller than the world group logs a warning for exactly that reason, and a
+  deployment that only plans inside a subgroup should initialize its process group with
+  an explicit short `init_process_group(timeout=...)` so a missed rank fails fast instead
+  of sitting in the bootstrap for the default timeout. After the bootstrap each stage
+  validates locally, exchanges one status
+  and turns any failure into the same error on every rank, so a failing rank rolls all
+  ranks back and no rank commits while another rolls back. Errors name both the
+  in-group rank and the global rank once they differ. The S0 fingerprint covers the
+  candidate metadata *and* every run-config field that changes planning or execution
+  (`quant_type`, high type, policy, budget, `budget_scope`, `score_aggregation`,
+  `allocator`, FP4 recipe, fused-MLP flags and `exclude_layers`), so ranks configured
+  differently fail symmetrically before any forward, and the accepted plan must still
+  match the local `quant_type`. Rank 0 alone selects groups, builds the
+  exact plan and report, JSON-validates both and broadcasts them; the other ranks
+  schema-validate the received plan and compare their locally recomputed candidate
+  fingerprint. Replay reads the plan file on rank 0 only. An initialized world-size-1
+  group is valid and skips every collective; statistics are summed with `math.fsum` in
+  rank order and never through tensor `all_reduce`.
+- Native TP wrappers support `fixed_role`, `replay` and live observer planning. The
+  private observer hooks the wrapper's inner `linear` while keeping the wrapper-qualified
+  layer name, so column-wise output shards stay additive across ranks. Row-wise inner
+  outputs are partial sums, so a group containing them reports
+  `statistics="row_partial_heuristic"` (or `mixed_additive_row_partial`) and
+  `statistics_notes` states that the reduced score is a local-row-partial sensitivity
+  heuristic, not post-collective global error. Sequence-parallel inputs
+  (`input_layout="shard_seq"`), pre-quantized all-gather inner linears, active TP overlap
+  and replicated shards are rejected before any forward.
+- Legacy DTensor TP plans support `fixed_role`, `replay` and column-wise live observer
+  planning. Transactions snapshot the local CPU shard plus device mesh, placements, global
+  shape and stride and restore the original layout, and the recorded `shard_mode`/`tp_size`
+  metadata uses the native `colwise`/`rowwise`/`replicate` vocabulary. Row-wise and
+  replicated legacy layers fail closed for the live observer (`row_shard_unmeasurable`,
+  `replicate_shard_unmeasurable`). A legacy plan may not keep any layer in BF16: quantized
+  legacy DTensor shards return plain local tensors and a BF16 DTensor layer cannot consume
+  them through `F.linear`, so every `high_quant_type="bf16"` legacy run fails closed in S0
+  before any mutation or forward, whatever the layer order and even when the budget would
+  select no group. An all-low legacy plan therefore uses a native high type (for example
+  `float8_per_row`) together with a `budget_ratio` small enough that no group fits, and plans
+  whose high layers use a native FP8/NVFP4 type stay fully supported. Only candidate
+  weights may stay sharded; other DTensor tensors are rejected.
+- Context parallelism keeps token-disjoint statistics additive. Any `cp_output---*` hook in
+  the module tree decides per execution graph which layers see gathered tokens, so the
+  measured token domain is not statically provable: the report marks those groups
+  `token_domain="unprovable"` and the live observer fails closed, while `fixed_role` and
+  `replay` stay available. Without any gather hook a CP topology keeps
+  `token_domain="token_disjoint"`, and a gather hook without a recorded CP mesh never
+  fabricates a `cp_size` above one.
+
+#### Gradient-Attribution Planning (`policy="gradient"`, experimental)
+
+`policy="gradient"` replaces the observer's error statistics with a teacher-forced gradient
+attribution: it measures how far each candidate layer's quantized output moves relative to its
+own BF16 output, projected onto that layer's output Jacobian. It is **experimental** (see the AP-9
+status below), Python-only, and strictly narrower than observer/fixed_role:
+
+- **Python-only.** `policy="gradient"` and its keys `gradient_steps`,
+  `gradient_consistency`, `gradient_max_host_bytes` and `gradient_max_device_bytes` are rejected
+  in `--quantize-config`/YAML (`config_specs.py`); CLI/YAML still supports only `fixed_role` and
+  `replay`. `allocator="score"|"density"` is valid for observer and gradient alike, while
+  `score_aggregation` stays observer-only because gradient scores are already per-step means.
+  Replay rejects every generation-only key, and every gradient-only key requires
+  `policy="gradient"`.
+- **Runtime constraints.** Gradient calibration measures exactly three phases of one plain root
+  forward, so it only supports a single-rank, unsharded, non-fused native FP8/NVFP4 module whose
+  candidates are plain BF16 `nn.Linear` shells. `world_size > 1` (including a resolved native TP
+  group), native and legacy DTensor TP, context-parallel output gathers, `cp_size > 1`, the
+  pre-quantized all-gather/`forward_quant` path, active TP overlap, `fp8_fused_mlp`/`fp4_fused_mlp`,
+  installed cache v2 (including an installer held only through
+  `_cache_dit_v2_installer_ref`), cache v1, compiled wrappers, offload, candidate `HookRegistry`
+  surfaces and any parameter that already carries a `.grad` all fail closed in S0 before any
+  mutation. A single-rank generation is required even in distributed deployments: a gradient plan
+  records `topology={"world_size": 1}`, so replaying it under a wider topology is rejected as a
+  topology mismatch.
+- **Three phases per step.** One gradient step is one `reference` → `quantized` →
+  `reference_grad` measurement, and `calibration_fn` is invoked once per phase (signature must
+  accept `phase=` or `**kwargs`). It must call the root module exactly once per phase through
+  `module(...)`; its return value is ignored, and nested, repeated or direct `module.forward(...)`
+  calls fail. The `reference` phase records the root inputs (detached CPU copies plus device, dtype
+  and digest) and the CPU/CUDA RNG states; later phases replay those recorded inputs verbatim and
+  restore the RNG, so a callback cannot desynchronize the three forwards by generating new inputs
+  or consuming randomness. `reference_grad` must run with autograd enabled (no `torch.no_grad()`/
+  `torch.inference_mode()` in that phase). The `reference_grad` outputs must match the reference
+  outputs (`rel_l2 > 1e-2` fails, `> 1e-3` warns), and every captured source tensor is `_version`
+  checked so an in-place mutation of a captured input/output fails closed. Only the candidate
+  weights keep `requires_grad=True` during that phase, candidate `.grad` is cleared by a
+  post-accumulate hook, and the temporary hooks, flags and graph are always released — after every
+  phase (including injected backward failures) no parameter carries a gradient and every original
+  `requires_grad` flag is restored.
+- **`gradient_steps` versus `phase_forwards`.** `gradient_steps` (default 1) counts three-phase
+  measurements, *not* root forwards. `phase_forwards` is therefore `3 * gradient_steps` and the
+  report validates that relation. Non-final steps use one low-precision build and finish in BF16;
+  the final step rebuilds the low surface a second time (`gradient_builds`) for selection, after
+  the BF16 autograd graph and its saved tensors are released. Every low rebuild must match the
+  first accepted surface byte-for-byte (`low_fingerprint` over `qweight`/`wscales` for FP8 and
+  `qweight`/`wscales`/`wglobal_scales` for NVFP4), and missing packed fields fail instead of
+  silently fingerprinting a reduced surface. The transaction restores the BF16 surface repeatedly
+  between phases without consuming its snapshots; `commit()` still happens only after the final
+  high pass and every failure takes the terminal rollback path, leaving no `.grad`, hooks,
+  `requires_grad` flag, half-quantized layer or suspended installer behind.
+- **Magnitude scores, diagnostic signs.** Per observed `(layer, step)` the pair contributes
+  `signed_dot = <g_l, delta_y_l>` on CPU in float64. `consistency = sum(signed_dot) / 2` per
+  signaled step and `signed_benefit_l = mean_over_observed_steps signed_dot_l` retain the sign and
+  are **diagnostic only**: selection never consumes them. `score_l = mean_over_observed_steps
+  |signed_dot_l|`, and both group `score` and group `benefit` are sums of member-layer magnitude
+  scores, so `allocator="score"` ranks by magnitude and `allocator="density"` divides the same
+  additive magnitude benefit by parameters. Cross-step sign changes are averaged as magnitudes for
+  selection while `consistency` keeps the signs; `aggregation="gradient_step_mean"` records this.
+  `signed_dot` with the ideal surrogate gives `consistency = +1` regardless of output count.
+- **Consistency window.** `gradient_consistency` is `"warn"` (default) or `"error"`. Outside
+  `[0.7, 1.3]` the run logs a warning (or raises with `"error"`); there is no absolute-value
+  shortcut and no implicit fallback to the observer. Real SM120 runs measure consistency around
+  0.57–0.69 depending on the model, which is *below* the default window and therefore triggers the
+  warning on real hardware; that is the intended signal that the surrogate no longer explains the
+  measured error direction, and the default window is deliberately not widened to hide it.
+- **No-signal and unobserved evidence.** A step whose global `S = ||delta_v||^2` is zero, or
+  `S <= 1e-12 * ref_norm`, is marked `no_signal`, runs no backward and is excluded from every mean;
+  non-finite values fail. If every step is no-signal, or no candidate layer ever observed a
+  gradient, calibration fails instead of letting all-zero scores select lexicographic groups. A
+  layer with no observed steps is *unobserved*: its group is **ineligible** for promotion
+  (`unobserved_gradient`), never zero-score evidence. A layer whose gradient is observed as exactly
+  zero stays eligible with score 0. A second call of the same candidate in one root forward, or a
+  subset of missing tensor hooks, is reported instead of being silently summed or defaulted.
+- **Memory accounting and caps.** `gradient_max_host_bytes` bounds the host calibration stash
+  (BF16 weight references, replayed inputs, root output/delta stashes, per-layer
+  `x_ref`/`y_ref`/`delta_y`, captured CPU gradients and offloaded saved tensors);
+  `gradient_max_device_bytes` bounds each phase's **allocated delta**: per device, the peak CUDA
+  `allocated` bytes a phase adds on top of the `allocated` baseline sampled when that phase begins,
+  reported and enforced as the maximum over devices (like the raw peaks, never summed across devices;
+  `reset_peak_memory_stats` restarts the peak at the currently allocated bytes, so the raw peak
+  contains resident weights). Weights that are already resident when the phase starts and
+  allocator `reserved` blocks cached by earlier work in the process are therefore not charged to
+  the device cap. Both caps are measured at the defined accounting boundaries, after the phase
+  ends, and can **not** prevent an arbitrary user callback from over-allocating transiently between
+  two measurement points — the caps describe this calibration, not a hard process limit. A device
+  cap on a module without any CUDA parameter or buffer fails closed up front instead of silently
+  measuring nothing. `report["gradient"]["host_stash"]` is exactly that formula-defined stash
+  (`weights + replay + root + saved + sum(x_ref, y_ref, delta_y, grad)`) with a per-stage
+  breakdown; it is **not** the process RSS. `process_memory` reports real
+  `rss_bytes`/`smaps_rollup_rss_bytes` separately, and `device_peaks` reports the raw per-phase
+  `allocated`/`reserved` peaks next to each phase's `allocated_delta` (the capped number, plus the
+  aggregate `allocated_bytes`/`allocated_delta_bytes`/`reserved_bytes`) and, next to
+  `saved_tensor_bytes`/`saved_tensor_pack_calls` and `calibration_wall_seconds`.
+- **Bounded report.** Next to the observer-named fields (`low_quant_type`, `high_quant_type`,
+  `high_layers`, `low_layers`, `budget_ratio`, `budget_scope`, `budget_base`, `budget_params`,
+  `selected_params`, `total_params`, `eligible_params`, `groups`, `selected`, `exclude_layers`,
+  `unsupported_layers`, `ineligible_groups`, `allocator`, `aggregation`, `distributed`,
+  `observed_layers`, `statistics_notes`) the gradient report carries `gradient_steps` and
+  `phase_forwards` at the top level plus one bounded `gradient` object: `gradient_steps`,
+  `phase_forwards`, `gradient_builds`, `no_signal_steps`, `signaled_steps`, `consistency`,
+  `consistency_action`, `consistency_window`, `consistency_per_step`, `reference_grad_alignment_rel_l2`,
+  `observed_layers`, `observed_layer_steps`, `layer_scores`, `layer_signed_benefits`,
+  `layer_observed_steps`, `low_fingerprint`, `saved_tensor_bytes`, `saved_tensor_pack_calls`,
+  `pending_v2_installers`, `host_stash`, `process_memory`, `device_peaks` and
+  `calibration_wall_seconds`. Aggregate and per-layer evidence only: no per-layer-per-step matrix
+  and no tensor is persisted, every group row carries its `score` and additive magnitude `benefit`
+  for both allocators, and the broadcast schema validation rejects unknown top-level or gradient
+  fields, a `consistency` that is not the mean of `consistency_per_step`, and `groups[].selected`
+  flags that disagree with the plan `high_layers`. `report["gradient_steps"]` and
+  `report["phase_forwards"]` must equal the gradient block, `phase_forwards == 3 * gradient_steps`,
+  `no_signal_steps + signaled_steps == gradient_steps` and `gradient_builds >= gradient_steps`.
+- **Replay without callbacks.** A gradient-generated exact plan saves, loads, round-trips through
+  component manifests and replays bit-exactly on a matching topology without invoking
+  `calibration_fn`, without any phase and without requiring `gradient_steps` on the replay config;
+  the replay report keeps the gradient block and the observer-named fields. Because replay copies
+  the embedded report into `_auto_precision_result`, every replay path (broadcast validation in
+  S0, `prepare_auto_precision_replay`, `execute_auto_precision_plan` and component-manifest load)
+  re-validates a gradient report against the same bounded schema and requires its `high_layers`/
+  `low_layers` to match the exact plan, so a tampered plan file is rejected before any mutation
+  instead of being adopted.
+- **Pending cache v2.** As with the live observer, a *pending* cache v2 installer is suspended for
+  calibration only, but here the suspension wraps each phase callback (three times per gradient
+  step) and is checked to be still pending after calibration: a forward from another thread
+  installs the dispatchers behind the thread-local suspension, and quantization releases the
+  installer and fails closed before continuing. Installed cache v2, an installer reachable only
+  through `_cache_dit_v2_installer_ref`, cache v1, compiled and offloaded surfaces stay rejected.
+- **AP-9 gate.** Implementation correctness is not a quality claim. `policy="gradient"` stays
+  experimental until AP-9 compares gradient `score`/`density` against the same-version observer
+  `score`/`density` at equal budgets on the target models with the paired statistical gate. Until
+  then the defaults are unchanged (`observer`/`fixed_role`), and no quality advantage is claimed.
 
 Export the exact plan once, then replay it without calibration or substring routing:
 
