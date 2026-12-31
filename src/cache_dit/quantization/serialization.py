@@ -77,14 +77,22 @@ def _resolve_class(class_ref: str) -> type:
 def _config_snapshot(config: QuantizeConfig) -> dict[str, Any]:
   transient_fields = {
     "calibrate_fn", "serialize_to", "filter_fn", "observer", "auto_precision",
-    "_auto_precision_has_nvfp4"
+    "_auto_precision_has_nvfp4", "_svdq_inference_load"
   }
   snapshot = {}
   for field in dataclasses.fields(config):
     if field.name in transient_fields:
       continue
     value = getattr(config, field.name)
-    snapshot[field.name] = (value.value if field.name == "backend" else copy.deepcopy(value))
+    if field.name == "backend":
+      snapshot[field.name] = value.value
+      continue
+    if field.name == "svdq_kwargs" and isinstance(value, dict):
+      # The calibration sidecar path is machine-local provenance. A checkpoint keeps the sidecar
+      # content digest instead, so it still loads after the sidecar directory is gone and the
+      # snapshot never depends on where the sidecar used to live.
+      value = {key: item for key, item in value.items() if key != "calibration_spans_path"}
+    snapshot[field.name] = copy.deepcopy(value)
   return snapshot
 
 
@@ -94,10 +102,15 @@ def _restore_config(
   serialize_to: str | None = None,
   svdq_overrides: Mapping[str, Any] | None = None,
   auto_precision_has_nvfp4: bool = False,
+  svdq_inference_load: bool = False,
 ) -> QuantizeConfig:
   kwargs = copy.deepcopy(dict(snapshot))
   kwargs.pop("_auto_precision_has_nvfp4", None)
   kwargs["_auto_precision_has_nvfp4"] = auto_precision_has_nvfp4
+  # An untrusted manifest can never switch the inference-load bypass on: the loader decides, and
+  # the flag is cleared again at the end of `QuantizeConfig.__post_init__`.
+  kwargs.pop("_svdq_inference_load", None)
+  kwargs["_svdq_inference_load"] = bool(svdq_inference_load)
   if serialize_to is not None:
     kwargs["serialize_to"] = serialize_to
   if svdq_overrides:
@@ -105,6 +118,27 @@ def _restore_config(
     svdq_kwargs.update(svdq_overrides)
     kwargs["svdq_kwargs"] = svdq_kwargs
   return QuantizeConfig(**kwargs)
+
+
+def _is_svdq_ptq_quant_type(quant_type: str) -> bool:
+  """Return whether a recorded quant_type is an SVDQ post-training (non-``_dq``) type.
+
+  The streaming loader decides from the recorded type whether the restored config snapshot is
+  allowed to skip the calibration-source requirements: a PTQ checkpoint records neither a
+  calibration callback nor a sidecar path, because inference load reads the packed tensors only.
+
+  :param quant_type: Recorded SVDQ or non-SVDQ quantization type.
+  :returns: ``True`` for an SVDQ type without the ``_dq`` suffix.
+  """
+
+  from .streaming.svdq import svdq_quant_type_details
+
+  if not str(quant_type).startswith("svdq"):
+    return False
+  try:
+    return not svdq_quant_type_details(str(quant_type))["is_dq"]
+  except ValueError:
+    return False
 
 
 def _serialization_kind(config: QuantizeConfig) -> str:
@@ -1408,7 +1442,7 @@ def _validate_streaming_svdq_block(block: Mapping[str, Any], component_dir: Path
 
   :param block: ``manifest["svdq"]`` of the component.
   :param component_dir: Component checkpoint directory used in error messages.
-  :raises ValueError: If the recorded quant type, aliases or span digest are inconsistent.
+  :raises ValueError: If the recorded quant type, aliases or span digests are inconsistent.
   """
 
   from .streaming.svdq import SVDQ_PRECISION_ALIASES, svdq_quant_type_details
@@ -1426,11 +1460,16 @@ def _validate_streaming_svdq_block(block: Mapping[str, Any], component_dir: Path
     if SVDQ_PRECISION_ALIASES.get(str(alias)) != str(precision):
       raise ValueError(f"Streaming SVDQ manifest at {component_dir} records the unknown precision "
                        f"alias {alias!r} -> {precision!r}.")
-  digest = block.get("colwise_spans_sha256")
-  if digest is not None and (not isinstance(digest, str) or len(digest) != 64
-                             or any(char not in "0123456789abcdef" for char in digest)):
-    raise ValueError(f"Streaming SVDQ manifest at {component_dir} records an invalid "
-                     f"colwise_spans_sha256 {digest!r}.")
+  for key in ("colwise_spans_sha256", "sidecar_sha256"):
+    digest = block.get(key)
+    if digest is not None and (not isinstance(digest, str) or len(digest) != 64
+                               or any(char not in "0123456789abcdef" for char in digest)):
+      raise ValueError(f"Streaming SVDQ manifest at {component_dir} records an invalid "
+                       f"{key} {digest!r}.")
+  if not details["is_dq"] and block.get("sidecar_sha256") is None:
+    raise ValueError(f"Streaming SVDQ manifest at {component_dir} records a PTQ quant_type "
+                     f"{block.get('quant_type')!r} without a sidecar_sha256 digest; a streamed "
+                     "PTQ checkpoint has to bind the calibration sidecar it consumed.")
 
 
 _STREAMING_SVDQ_RUNTIME_OVERRIDE_KEYS = frozenset({"runtime_kernel", "lora_layout"})
@@ -1567,7 +1606,12 @@ def _load_streaming_svdq_component(
                                                 for name in quantized_layers] != list(layers):
     raise ValueError(f"Streaming SVDQ manifest at {component_dir} records quantized_layers that "
                      "do not match the svdq layer order.")
-  restored_config = _restore_config(manifest["quantize_config"], svdq_overrides=svdq_overrides)
+  restored_config = _restore_config(
+    manifest["quantize_config"],
+    svdq_overrides=svdq_overrides,
+    svdq_inference_load=_is_svdq_ptq_quant_type(
+      str((manifest["quantize_config"] or {}).get("quant_type") or block.get("quant_type") or "")),
+  )
   quant_type = str(block.get("quant_type") or "")
   if canonical_svdq_quant_type(str(
       restored_config.quant_type)) != canonical_svdq_quant_type(quant_type):
@@ -1575,9 +1619,10 @@ def _load_streaming_svdq_component(
                      f"{quant_type!r} but its config snapshot records "
                      f"{restored_config.quant_type!r}.")
   svdq_kwargs = _streaming_svdq_runtime_kwargs(block, restored_config, svdq_overrides)
-  if not restored_config.is_svdq_dq():
-    raise ValueError("Streaming SVDQ checkpoints capture dynamic quantization only; "
-                     f"{quant_type!r} is not a `_dq` type.")
+  if not (restored_config.is_svdq_dq() or restored_config.is_svdq_ptq()):
+    raise ValueError("Streaming SVDQ checkpoints capture dynamic quantization (_dq) or "
+                     "calibration-sidecar post-training quantization only; "
+                     f"{quant_type!r} is neither.")
 
   tp_mode = str(block.get("tp_mode") or "none")
   tp_size = int(block.get("tp_size", 1) or 1)

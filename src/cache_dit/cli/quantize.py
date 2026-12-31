@@ -53,8 +53,12 @@ def _base_svdq_kwargs(args) -> Dict[str, Any]:
 
   offload = getattr(args, "offload_fields", None) or {}
   svdq_offload = offload.get("type") == "svdq"
+  quant_type = getattr(args, "quantize_type", None) or ""
+  # Post-training quantization smooths from the calibrated activation spans, so its CLI default is
+  # `activation`; only dynamic quantization keeps the data-free `identity` default.
+  is_ptq = quant_type.startswith("svdq") and not quant_type.endswith("_dq")
   return {
-    "smooth_strategy": "identity",
+    "smooth_strategy": "activation" if is_ptq else "identity",
     "calibrate_precision": "low",
     "runtime_kernel": None,
     "lora_layout": None,

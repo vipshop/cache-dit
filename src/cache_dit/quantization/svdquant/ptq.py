@@ -1550,17 +1550,36 @@ class SVDQFewShotRuntimeController:
 
 
 def _filter_serialized_svdq_kwargs(precision: str, svdq_kwargs: dict[str, Any]) -> dict[str, Any]:
-  """Drop the packed-stage field where it is not part of the on-disk format.
+  """Drop the fields that must not reach a serialized checkpoint.
 
   Older cache-dit releases reject unknown svdq_kwargs keys. Two-stage checkpoints should therefore
   look exactly like their legacy manifests; only the three-stage W1/W2/W3 formats need the key.
+  The calibration sidecar path is machine-local provenance and is stripped everywhere: the packed
+  tensors are self-contained, so a checkpoint has to load after the sidecar directory is gone. The
+  sidecar content digest is recorded beside the kwargs instead.
   """
   filtered = dict(svdq_kwargs)
+  filtered.pop("calibration_spans_path", None)
   if precision not in ("w1a4", "w2a4", "w3a4") or int(filtered.get("packed_a4_stages", 2)) == 2:
     filtered.pop("packed_a4_stages", None)
   if (precision not in ("w1a4", "w2a4") or int(filtered.get("packed_a4_inner_group", 4)) == 4):
     filtered.pop("packed_a4_inner_group", None)
   return filtered
+
+
+def _calibration_spans_digest(svdq_kwargs: dict[str, Any]) -> str | None:
+  """Return the content digest of the calibration sidecar a run consumed, if any.
+
+  :param svdq_kwargs: Resolved SVDQ kwargs of the run.
+  :returns: Hex SHA-256 digest of the sidecar content, or ``None`` for a hook-calibrated run.
+  """
+
+  sidecar_dir = svdq_kwargs.get("calibration_spans_path")
+  if sidecar_dir is None:
+    return None
+  from .calibration_spans import calibration_spans_sha256
+
+  return calibration_spans_sha256(sidecar_dir)
 
 
 def _build_serialized_metadata(
@@ -1583,6 +1602,7 @@ def _build_serialized_metadata(
     "canonical_quant_type": canonical_svdq_quant_type(quant_type),
     "quantized_layer_names": [_serialize_layer_name(name) for name in quantized_layer_names],
     "svdq_kwargs": _filter_serialized_svdq_kwargs(precision, svdq_kwargs),
+    "calibration_spans_sha256": _calibration_spans_digest(svdq_kwargs),
   }
   if tp_size > 1:
     payload["tp_size"] = int(tp_size)
@@ -1604,6 +1624,7 @@ def _build_quant_config_snapshot(
   backend: Any,
 ) -> dict[str, Any]:
   checkpoint_dir = _get_checkpoint_dir(checkpoint_path)
+  precision = _get_svdq_precision(quant_type)
   return {
     "format": _SVDQ_QUANT_CONFIG_FORMAT,
     "version": _SVDQ_QUANT_CONFIG_VERSION,
@@ -1615,7 +1636,8 @@ def _build_quant_config_snapshot(
     "regional_quantize": regional_quantize,
     "repeated_blocks": list(repeated_blocks) if repeated_blocks is not None else None,
     "verbose": verbose,
-    "svdq_kwargs": dict(svdq_kwargs),
+    "svdq_kwargs": _filter_serialized_svdq_kwargs(precision, svdq_kwargs),
+    "calibration_spans_sha256": _calibration_spans_digest(svdq_kwargs),
   }
 
 

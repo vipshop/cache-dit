@@ -466,6 +466,7 @@ SVDQ_PARAM_SPECS: Dict[str, Caster] = {
   "svd_refine_iters": int,
   "packed_a4_stages": int,
   "packed_a4_inner_group": int,
+  "calibration_spans_path": _optional(str),
 }
 
 # `--attn-config` keys per attention backend. Every key maps onto one process-wide setter of its
