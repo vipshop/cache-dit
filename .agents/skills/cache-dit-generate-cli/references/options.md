@@ -212,7 +212,8 @@ else `svdq_int4_r32_dq`; `text:float8_wo` = `float8_weight_only`.
 | `few_shot_steps`, `few_shot_relax_factor`, `few_shot_relax_top_ratio`, `few_shot_relax_strategy`, `few_shot_auto_compile` | Few-shot DQ controls |
 | `fused_mlp` | Fuse GELU/SwiGLU epilogues |
 | `quantize_device` | Device for SVD/packing math |
-| `streaming`, `activation_buffer_flush_sample_count`, `activation_buffer_flush_cpu_bytes` | Streaming calibration |
+| `streaming`, `activation_buffer_flush_sample_count`, `activation_buffer_flush_cpu_bytes` | Streaming calibration (online SVDQ activation-buffer streaming, unrelated to CLI `--streaming` checkpoint conversion) |
+| `calibration_spans_path` | Path to a precomputed calibration-span sidecar directory for SVDQ PTQ (mutually exclusive with `calibrate_fn` in Python; enables sidecar-based PTQ in `cache-dit-convert --streaming`; stripped from serialized config/manifest snapshots). Not for generate/serve online PTQ. |
 | `svd_refine_iters`, `packed_a4_stages`, `packed_a4_inner_group` | Packed-A4 controls |
 
 SVDQ layerwise enable, placement and transfer keys (`layerwise_offload`, `async_transfer`,
@@ -433,12 +434,19 @@ python3 -m cache_dit.convert /path/to/MiniMax-H3 --workflow t2va \
 | `--workflow` | ModularPipeline only | None | Modular workflow, e.g. `t2va`; rejected for ordinary pipelines |
 | `--torch-dtype {float16,bfloat16,float32}` | No | `bfloat16` | Pipeline load dtype |
 | `--device` | No | `cuda` | Quantization device |
-| `--svdq-config` | No | None | SVDQ algorithm `k=v` options |
+| `--svdq-config` | No | None | SVDQ algorithm `k=v` options (pass `calibration_spans_path=<dir>` for streaming PTQ) |
+| `--streaming` | No | False | Bounded-memory journal-backed streaming conversion; SVDQ PTQ requires `calibration_spans_path` |
+| `--resume` | No | False | Resume a `--streaming` conversion after journal/digest validation |
 | `--verbose` | No | False | Detailed quantization logs |
 
 Supported: TorchAO `float8_per_row/per_tensor/per_block/weight_only`, `nvfp4`, and
-`nvfp4_weight_only`; native FP8/NVFP4 with `backend=cache_dit`; SVDQ `_dq`. TorchAO INT8/INT4,
-MXFP4, SVDQ PTQ, and few-shot are rejected. SVDQ FP8/W4A8/W1A4/W2A4/W3A4 require BF16.
+`nvfp4_weight_only`; native FP8/NVFP4 with `backend=cache_dit`; SVDQ `_dq`, plus SVDQ PTQ under
+`--streaming` with `--svdq-config 'calibration_spans_path=<dir>'` (`tp_path="none"` for TP1, no TP or
+`--parallel-config tp=1`; `tp_path="native"` matching `tp=N>1`; never `tp_path="legacy"`). Non-streaming
+conversion and PTQ without `calibration_spans_path` are rejected, as are TorchAO INT8/INT4, MXFP4 and
+few-shot. `generate`/`serve` still reject SVDQ PTQ names before model load and direct users to
+`cache-dit-convert --streaming`; a loaded streaming PTQ checkpoint runs without the sidecar
+directory. SVDQ FP8/W4A8/W1A4/W2A4/W3A4 require BF16.
 `--model-path` and `--quant-type` are deprecated aliases.
 
 `cache-dit-convert` is independent of generate acceleration flags. With a different `--save-dir`, it

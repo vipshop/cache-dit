@@ -973,19 +973,27 @@ def test_convert_cli_rejects_streaming_svdq_ptq_before_config_construction(
   parser = argparse.ArgumentParser(prog="cache-dit-convert")
   args = argparse.Namespace(streaming=True, quantize_type="svdq_int4_r32")
   with pytest.raises(SystemExit) as excinfo:
-    converter._reject_streaming_svdq_ptq(args, parser)
+    converter._gate_svdq_ptq_conversion(args, parser)
   assert excinfo.value.code == 2
   stderr = capsys.readouterr().err
   assert "Traceback" not in stderr
   assert "_dq" in stderr and "calibration_spans_path" in stderr
+  # A non-streaming SVDQ PTQ request has no calibration callback to offer either, so the same gate
+  # rejects it instead of letting a later config construction raise a traceback.
+  with pytest.raises(SystemExit) as excinfo:
+    converter._gate_svdq_ptq_conversion(
+      argparse.Namespace(streaming=False, quantize_type="svdq_int4_r32"), parser)
+  assert excinfo.value.code == 2
+  stderr = capsys.readouterr().err
+  assert "Traceback" not in stderr and "_dq" in stderr and "calibration callback" in stderr
   accepted = [
-    argparse.Namespace(streaming=False, quantize_type="svdq_int4_r32"),
     argparse.Namespace(streaming=True, quantize_type="svdq_int4_r32_dq"),
     argparse.Namespace(streaming=True, quantize_type="float8_per_row"),
     argparse.Namespace(streaming=True, quantize_type=None),
+    argparse.Namespace(streaming=False, quantize_type="svdq_int4_r32_dq"),
   ]
   for candidate in accepted:
-    converter._reject_streaming_svdq_ptq(candidate, parser)
+    converter._gate_svdq_ptq_conversion(candidate, parser)
 
   root = tmp_path / "model"
   root.mkdir()

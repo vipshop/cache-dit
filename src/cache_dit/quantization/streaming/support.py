@@ -20,11 +20,13 @@ _FP8_STREAMING_QUANT_TYPES = frozenset({
 })
 _FP4_STREAMING_QUANT_TYPES = frozenset({"nvfp4", "nvfp4_weight_only"})
 
-SVDQ_PTQ_STREAMING_REASON = ("PTQ streaming arrives with calibration_spans_path support; "
-                             "quantize PTQ online instead.")
-SUPPORTED_STREAMING_DESCRIPTION = ("native FP8/NVFP4 streaming conversion and SVDQ dynamic "
-                                   "quantization (_dq) for every SVDQ family; SVDQ PTQ streaming "
-                                   "needs calibration_spans_path support and is not available yet")
+SVDQ_PTQ_STREAMING_REASON = (
+  "SVDQ PTQ (non-_dq) streaming conversion needs an activation-span sidecar: build one with "
+  "cache_dit.quantization.svdquant.calibration_spans.build_svdq_calibration_spans and pass "
+  "svdq_kwargs['calibration_spans_path']=<sidecar dir>.")
+SUPPORTED_STREAMING_DESCRIPTION = (
+  "native FP8/NVFP4 streaming conversion, SVDQ dynamic quantization (_dq) for every SVDQ family, "
+  "and SVDQ post-training quantization from a calibration-span sidecar")
 # `quantize_device` values a streaming SVDQ run accepts: streaming quantizes on the compute device
 # it was handed, so `cpu` would be recorded as provenance while the math ran elsewhere.
 _STREAMING_SVDQ_QUANTIZE_DEVICES = frozenset({None, "auto", "cuda"})
@@ -106,16 +108,34 @@ def svdq_streaming_dq_supported(config: Any) -> tuple[bool, str]:
 def svdq_streaming_ptq_supported(config: Any) -> tuple[bool, str]:
   """Return whether one SVDQ PTQ config supports streaming conversion.
 
-  Streaming PTQ needs a caller-supplied activation span source, which is not part of this
-  release; every PTQ config therefore fails closed with an actionable reason.
+  Streaming conversion never runs a calibration forward pass, so a streamed PTQ run reads its
+  per-layer activation spans from a calibration sidecar built by a separate producer step. Every
+  other PTQ property - no callback, no monolithic serialization target, activation smoothing, no
+  fused MLP post-pass - has to hold on top of the sidecar.
 
   :param config: Quantization config to test.
-  :returns: ``(False, reason)`` for every SVDQ PTQ config.
+  :returns: ``(supported, reason)``; ``reason`` is empty when supported.
   """
 
   if not config.is_svdq() or config.is_svdq_dq():
     return False, "only SVDQ PTQ (no _dq suffix) configs take this streaming path."
-  return False, SVDQ_PTQ_STREAMING_REASON
+  svdq_kwargs = config.get_svdq_kwargs()
+  if not svdq_kwargs.get("calibration_spans_path"):
+    return False, SVDQ_PTQ_STREAMING_REASON
+  reason = svdq_streaming_kwargs_reason(svdq_kwargs)
+  if reason:
+    return False, reason
+  smooth_strategy = str(svdq_kwargs.get("smooth_strategy", "activation"))
+  if smooth_strategy != "activation":
+    return False, ("streaming SVDQ PTQ supports svdq_kwargs['smooth_strategy']='activation' only, "
+                   f"got {smooth_strategy!r}.")
+  if config.calibrate_fn is not None:
+    return False, ("streaming SVDQ PTQ reads its activation spans from the sidecar and cannot run "
+                   "a calibration callback; drop quantize_config.calibrate_fn.")
+  if config.serialize_to is not None:
+    return False, ("streaming SVDQ PTQ writes every layer into the streaming checkpoint and cannot "
+                   "also write a monolithic component; leave serialize_to unset.")
+  return True, ""
 
 
 def streaming_quant_supported(

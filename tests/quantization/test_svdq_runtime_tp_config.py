@@ -409,7 +409,7 @@ def _convert_argv(tmp_path: Path, quant_type: str, *extra: str) -> list[str]:
   ]
 
 
-def test_convert_cli_accepts_every_canonical_dq_family_with_tp(tmp_path: Path) -> None:
+def test_convert_cli_accepts_every_canonical_dq_family_with_tp(tmp_path: Path, capsys) -> None:
   from cache_dit.quantization.converter import _get_args
 
   for family in CANONICAL_FAMILIES:
@@ -420,9 +420,14 @@ def test_convert_cli_accepts_every_canonical_dq_family_with_tp(tmp_path: Path) -
     rank = SVDQ_FAMILY_RANKS[alias][-1]
     args = _get_args(_convert_argv(tmp_path, f"svdq_{alias}_r{rank}_dq"))
     assert args.tp_size == 2
-  # Non-`_dq` SVDQ stays rejected at the CLI choice list.
-  with pytest.raises(ValueError, match="svdq_fp8_r32"):
+  # Non-`_dq` SVDQ parses (the `--quantize-config` table lists every SVDQ family so the dedicated
+  # gates can explain their contract) and is rejected by the converter's offline gate instead.
+  with pytest.raises(SystemExit) as excinfo:
     _get_args(_convert_argv(tmp_path, "svdq_fp8_r32"))
+  assert excinfo.value.code == 2
+  stderr = capsys.readouterr().err
+  assert "Offline conversion supports SVDQ dynamic quantization" in stderr
+  assert "Traceback" not in stderr
 
 
 PADDED_RULE_FAMILIES = ("w4a4", "w4a8", "w6a6", "wNa4")

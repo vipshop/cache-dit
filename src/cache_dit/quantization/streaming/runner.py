@@ -68,6 +68,7 @@ from .svdq import (
   reduce_svdq_colwise_weight_span,
   svdq_colwise_span_spec,
   svdq_entry_manifest_view,
+  svdq_path_free_kwargs,
   svdq_quant_type_details,
   svdq_rowwise_bias_record,
   svdq_serialize_prefix,
@@ -476,6 +477,106 @@ def _exchange(dist: Any, world_size: int, payload: Mapping[str, Any]) -> list[di
   return gathered
 
 
+def _open_streaming_svdq_sidecar(
+  config: QuantizeConfig,
+  *,
+  model_index: Mapping[str, Any],
+  device: torch.device,
+  tp_path: str,
+  tp_size: int,
+  tp_group_ranks: Sequence[int],
+  tp_rank: int,
+) -> tuple[Any, str]:
+  """Open the calibration-span sidecar of a streaming SVDQ PTQ conversion.
+
+  The manifest has to describe the very quantization this conversion runs and the topology it runs
+  it on, so the check happens before the conversion reads a single weight: a sidecar built for
+  another family, calibration precision, calibration dtype or parallel layout fails closed here.
+
+  :param config: SVDQ PTQ config of the conversion.
+  :param model_index: Parsed ``model_index.json`` of the pipeline.
+  :param device: Device the conversion runs on.
+  :param tp_path: Topology path of this conversion.
+  :param tp_size: Tensor-parallel size of this conversion.
+  :param tp_group_ranks: Ordered global ranks of the conversion's tensor-parallel group.
+  :param tp_rank: Position of this rank inside the topology.
+  :returns: ``(span_provider, sidecar_digest)``.
+  :raises ValueError: If the pipeline is not single-transformer or the sidecar disagrees.
+  """
+
+  from ..svdquant.calibration_spans import validate_svdq_sidecar_manifest
+  from .svdq import SidecarSpanProvider
+
+  components = _transformer_components(model_index)
+  if len(components) != 1:
+    raise ValueError("Streaming SVDQ PTQ conversion requires exactly one transformer component: a "
+                     "calibration-span sidecar covers the layers of one module, but the model "
+                     f"declares {[name for name, _cls in components]}.")
+  sidecar_dir = str(config.get_svdq_kwargs()["calibration_spans_path"])
+  provider = SidecarSpanProvider(sidecar_dir, tp_rank=tp_rank)
+  validate_svdq_sidecar_manifest(provider.manifest,
+                                 config,
+                                 tp_path=tp_path,
+                                 tp_size=tp_size,
+                                 tp_group_ranks=tp_group_ranks,
+                                 device=device)
+  return provider, provider.digest
+
+
+def _preflight_streaming_svdq_sidecar_layers(
+  provider: Any,
+  config: QuantizeConfig,
+  bindings: Mapping[str, ComponentBinding],
+  component_names: Sequence[str],
+  *,
+  device: torch.device,
+  tp_path: str,
+  tp_size: int,
+  tp_group_ranks: Sequence[int],
+  tp_rank: int,
+) -> str:
+  """Verify the sidecar covers every streaming SVDQ target layer of this rank.
+
+  :param provider: Opened sidecar span provider.
+  :param config: SVDQ PTQ config of the conversion.
+  :param bindings: Component bindings keyed by component name.
+  :param component_names: Component order used by the conversion.
+  :param device: Device the conversion runs on.
+  :param tp_path: Topology path of this conversion.
+  :param tp_size: Tensor-parallel size of this conversion.
+  :param tp_group_ranks: Ordered global ranks of the conversion's tensor-parallel group.
+  :param tp_rank: Position of this rank inside the topology.
+  :returns: The verified sidecar content digest.
+  :raises ValueError: If a target layer has no usable span in the sidecar.
+  """
+
+  from ..svdquant.calibration_spans import preflight_streaming_svdq_sidecar
+
+  layers: list[tuple[str, int, int]] = []
+  for name in component_names:
+    for job in bindings[name].jobs:
+      if not isinstance(job, LinearJob) or job.svdq_entry is None:
+        continue
+      layers.append((job.path, int(job.local_shape[0]), int(job.full_shape[0])))
+  digest = preflight_streaming_svdq_sidecar(provider.sidecar_dir,
+                                            config,
+                                            layers=layers,
+                                            tp_path=tp_path,
+                                            tp_size=tp_size,
+                                            tp_group_ranks=tp_group_ranks,
+                                            tp_rank=tp_rank,
+                                            device=device,
+                                            manifest=provider.manifest)
+  if digest != provider.digest:
+    raise ValueError(f"SVDQ calibration sidecar digest {digest} disagrees with the opened "
+                     f"provider digest {provider.digest}; rebuild or reopen the sidecar.")
+  # Verify rank-file and per-span hashes against provider.manifest and materialize the verified
+  # spans into the provider cache before Phase E0/D/E. Phase E then consumes only cached tensors
+  # bound to provider.digest and never re-reads sidecar files after preflight.
+  provider.spans()
+  return provider.digest
+
+
 def _sync_phase(
   dist: Any,
   world_size: int,
@@ -501,6 +602,110 @@ def _sync_phase(
   if errors:
     raise RuntimeError(f"Streaming conversion {label} failed on " + "; ".join(errors))
   return value, gathered
+
+
+def _consensus_sidecar_digest(gathered: Sequence[Mapping[str, Any]]) -> str | None:
+  """Return the sidecar digest shared by every rank, or raise on cross-rank mismatch.
+
+  :param gathered: Per-rank ``_sync_phase`` result records carrying ``value`` digests.
+  :returns: The consensus digest, or ``None`` when no sidecar is used (all values ``None``).
+  :raises RuntimeError: If two ranks hold different sidecar digests.
+  """
+
+  if not gathered:
+    raise RuntimeError("Streaming conversion sidecar digest check received no rank results.")
+  first = gathered[0].get("value")
+  for index, item in enumerate(gathered):
+    if item.get("value") != first:
+      raise RuntimeError(f"Streaming conversion sidecar content digest mismatch across ranks: "
+                         f"rank0 has {first!r} but rank{index} has {item.get('value')!r}.")
+  return None if first is None else str(first)
+
+
+def _open_streaming_svdq_sidecar_synced(
+  dist: Any,
+  world_size: int,
+  label: str,
+  **open_kwargs: Any,
+) -> tuple[Any, str]:
+  """Open and validate the sidecar on every rank inside ``_sync_phase``, then check its digest.
+
+  :param dist: Process-group module, or ``None`` for a single-rank run.
+  :param world_size: Number of participating conversion ranks.
+  :param label: Phase label used by ``_sync_phase`` failure messages.
+  :param open_kwargs: Keyword arguments forwarded to ``_open_streaming_svdq_sidecar``.
+  :returns: ``(span_provider, consensus_digest)`` on this rank.
+  :raises RuntimeError: If any rank fails preflight or ranks hold different sidecar digests.
+  """
+
+  holder: dict[str, Any] = {}
+
+  def _local_open() -> str:
+    provider, digest = _open_streaming_svdq_sidecar(**open_kwargs)
+    holder["provider"] = provider
+    return str(digest)
+
+  _, gathered = _sync_phase(dist, int(world_size), label, _local_open)
+  digest = _consensus_sidecar_digest(gathered)
+  provider = holder["provider"]
+  if digest is None or digest != provider.digest:
+    raise RuntimeError(f"Streaming conversion sidecar digest {digest!r} disagrees with provider "
+                       f"digest {provider.digest!r}.")
+  return provider, digest
+
+
+def _preflight_streaming_svdq_sidecar_layers_synced(
+  dist: Any,
+  world_size: int,
+  label: str,
+  provider: Any,
+  config: QuantizeConfig,
+  bindings: Mapping[str, ComponentBinding],
+  component_names: Sequence[str],
+  *,
+  device: torch.device,
+  tp_path: str,
+  tp_size: int,
+  tp_group_ranks: Sequence[int],
+  tp_rank: int,
+) -> str:
+  """Verify per-layer sidecar coverage on every rank via ``_sync_phase`` and check consensus.
+
+  :param dist: Process-group module, or ``None`` for a single-rank run.
+  :param world_size: Number of participating conversion ranks.
+  :param label: Phase label used by ``_sync_phase`` failure messages.
+  :param provider: Opened sidecar span provider of this rank.
+  :param config: SVDQ PTQ config of the conversion.
+  :param bindings: Component bindings keyed by component name.
+  :param component_names: Component order used by the conversion.
+  :param device: Device the conversion runs on.
+  :param tp_path: Topology path of this conversion.
+  :param tp_size: Tensor-parallel size of this conversion.
+  :param tp_group_ranks: Ordered global ranks of the conversion's tensor-parallel group.
+  :param tp_rank: Position of this rank inside the topology.
+  :returns: The consensus sidecar content digest.
+  :raises RuntimeError: If any rank fails layer preflight or ranks hold different digests.
+  """
+
+  def _local_layers() -> str:
+    return _preflight_streaming_svdq_sidecar_layers(
+      provider,
+      config,
+      bindings,
+      component_names,
+      device=device,
+      tp_path=tp_path,
+      tp_size=tp_size,
+      tp_group_ranks=tp_group_ranks,
+      tp_rank=tp_rank,
+    )
+
+  _, gathered = _sync_phase(dist, int(world_size), label, _local_layers)
+  digest = _consensus_sidecar_digest(gathered)
+  if digest is None or digest != provider.digest:
+    raise RuntimeError(f"Streaming conversion layer preflight sidecar digest {digest!r} disagrees "
+                       f"with provider digest {provider.digest!r}.")
+  return digest
 
 
 def _job_output_keys(job: LinearJob | CopyJob | Magi2PackedJob) -> list[str]:
@@ -572,6 +777,7 @@ def _svdq_quantized_module(
     torch_dtype=torch.bfloat16,
     colwise_tp_group=svdq_context.colwise_tp_group if colwise else None,
     precomputed_weight_span=precomputed,
+    activation_span=svdq_context.activation_span(job.path),
   )
 
 
@@ -1120,6 +1326,7 @@ def _svdq_manifest_block(
   *,
   colwise_spans_sha256: str | None,
   quantize_device: str,
+  sidecar_sha256: str | None = None,
 ) -> dict[str, Any]:
   """Build the ``manifest["svdq"]`` block from the binding's SVDQ layer records.
 
@@ -1130,6 +1337,8 @@ def _svdq_manifest_block(
   :param quantize_device: Device type the conversion actually quantized on. Streaming decomposes
     and packs on its compute device, so this replaces the requested ``quantize_device`` value and
     the recorded provenance never claims a device the run did not use.
+  :param sidecar_sha256: Digest of the calibration sidecar a post-training run consumed, or
+    ``None`` for a dynamic-quantization run.
   :returns: The manifest block, or an empty mapping when the binding carries no SVDQ layers.
   """
 
@@ -1146,7 +1355,7 @@ def _svdq_manifest_block(
     return {}
   details = svdq_quant_type_details(str(config.quant_type))
   tp_size = int(getattr(binding, "tp_size", 1) or 1)
-  resolved_svdq_kwargs = dict(config.get_svdq_kwargs())
+  resolved_svdq_kwargs = svdq_path_free_kwargs(config.get_svdq_kwargs())
   resolved_svdq_kwargs["quantize_device"] = str(quantize_device)
   # Every layer record repeats the component's resolved kwargs so the loader can reject a
   # manifest whose per-layer provenance disagrees with the component block. The in-memory job
@@ -1162,7 +1371,7 @@ def _svdq_manifest_block(
     "canonical_precision": details["canonical_precision"],
     "precision_aliases": dict(SVDQ_PRECISION_ALIASES),
     "resolved_svdq_kwargs": resolved_svdq_kwargs,
-    "sidecar_sha256": None,
+    "sidecar_sha256": sidecar_sha256,
     "colwise_spans_sha256": colwise_spans_sha256,
     "layers": layers,
   }
@@ -1177,6 +1386,7 @@ def _component_manifest(
   journal: StreamingJournal,
   shard_size_bytes: int,
   colwise_spans_sha256: str | None = None,
+  sidecar_sha256: str | None = None,
   quantize_device: str = "cuda",
 ) -> dict[str, Any]:
   files = journal.files
@@ -1214,10 +1424,13 @@ def _component_manifest(
   svdq_block = _svdq_manifest_block(binding,
                                     config,
                                     colwise_spans_sha256=colwise_spans_sha256,
-                                    quantize_device=quantize_device)
+                                    quantize_device=quantize_device,
+                                    sidecar_sha256=sidecar_sha256)
   if svdq_block:
     manifest["svdq"] = svdq_block
-    manifest["quantized_layers"] = list(svdq_block["layers"])
+    # Component manifests are dumped with sort_keys=True, which sorts svdq.layers keys on disk but
+    # never sorts lists; emit quantized_layers in canonical sorted order so it matches on reload.
+    manifest["quantized_layers"] = sorted(str(name) for name in svdq_block["layers"])
   if binding.tp_plan is not None:
     manifest["tp_plan"] = dict(binding.tp_plan)
   if getattr(binding, "auto_precision", None) is not None:
@@ -1237,6 +1450,7 @@ def _write_component_artifacts(
   journal: StreamingJournal,
   shard_size_bytes: int,
   colwise_spans_sha256: str | None = None,
+  sidecar_sha256: str | None = None,
   quantize_device: str = "cuda",
 ) -> dict[str, Any]:
   files = journal.files
@@ -1250,6 +1464,7 @@ def _write_component_artifacts(
     journal=journal,
     shard_size_bytes=shard_size_bytes,
     colwise_spans_sha256=colwise_spans_sha256,
+    sidecar_sha256=sidecar_sha256,
     quantize_device=quantize_device,
   )
   write_json_atomic(component_dir / _COMPONENT_MANIFEST, manifest)
@@ -1281,6 +1496,7 @@ def _convert_one_component(
   resume_check_seconds: float,
   svdq_context: Any = None,
   colwise_spans_sha256: str | None = None,
+  sidecar_sha256: str | None = None,
   colwise_weight_span_source_bytes: int = 0,
   colwise_weight_span_seconds: float = 0.0,
 ) -> dict[str, Any]:
@@ -1311,6 +1527,7 @@ def _convert_one_component(
       journal=journal,
       shard_size_bytes=shard_size_bytes,
       colwise_spans_sha256=colwise_spans_sha256,
+      sidecar_sha256=sidecar_sha256,
       quantize_device=quantize_device,
     )
     stats = {
@@ -1376,6 +1593,7 @@ def _convert_one_component(
       tp_rank=journal_tp_rank,
       shard_size_bytes=shard_size_bytes,
       digests=binding.digests(),
+      sidecar_digest=sidecar_sha256,
       colwise_spans_digest=colwise_spans_sha256,
     )
   existing_reader = ExistingOutputReader(journal, component_dir)
@@ -1444,6 +1662,7 @@ def _convert_one_component(
     journal=journal,
     shard_size_bytes=shard_size_bytes,
     colwise_spans_sha256=colwise_spans_sha256,
+    sidecar_sha256=sidecar_sha256,
     quantize_device=quantize_device,
   )
   stats = {
@@ -1790,6 +2009,26 @@ def run_streaming_conversion(
       raise RuntimeError(f"Streaming conversion kernels require sm120, got sm"
                          f"{capability[0]}{capability[1]}.")
   resume = bool(getattr(args, "resume", False))
+  # Streaming writes one checkpoint per TP rank, so a multi-rank conversion is always the native
+  # topology; `tp_size == 1` is topology-free regardless of whether `--parallel-config tp=1` was
+  # given. A sidecar has to declare the same topology the conversion will produce.
+  streaming_tp_path = "native" if tp_size > 1 else "none"
+  streaming_tp_group_ranks = list(range(tp_size)) if tp_size > 1 else [0]
+  svdq_sidecar_provider: Any = None
+  sidecar_digest: str | None = None
+  if config.is_svdq() and config.is_svdq_ptq():
+    svdq_sidecar_provider, sidecar_digest = _open_streaming_svdq_sidecar_synced(
+      dist,
+      world_size,
+      "sidecar-preflight",
+      config=config,
+      model_index=model_index,
+      device=device,
+      tp_path=streaming_tp_path,
+      tp_size=tp_size,
+      tp_group_ranks=streaming_tp_group_ranks,
+      tp_rank=rank,
+    )
   exact_plans = None
   exact_plan_path = getattr(args, "auto_precision_plan", None)
   if exact_plan_path is not None:
@@ -1954,6 +2193,24 @@ def run_streaming_conversion(
         raise RuntimeError(f"Streaming conversion local geometry mismatch for component {name!r} "
                            f"rank{index}: expected {expected_geometry}, got {actual_geometry}.")
 
+  # The sidecar preflight needs the binding's target layers, so it runs once Phase C has resolved
+  # them and before Phase E0 or Phase D touch any artifact.
+  if svdq_sidecar_provider is not None:
+    sidecar_digest = _preflight_streaming_svdq_sidecar_layers_synced(
+      dist,
+      world_size,
+      "sidecar-layer-preflight",
+      svdq_sidecar_provider,
+      config,
+      bindings,
+      component_names,
+      device=device,
+      tp_path=streaming_tp_path,
+      tp_size=tp_size,
+      tp_group_ranks=streaming_tp_group_ranks,
+      tp_rank=rank,
+    )
+
   # Phase E0: pre-reduce the colwise SVDQ weight spans so the conversion phase stays
   # collective-free. It runs for every rank on every component and never consults the per-rank
   # journal of completed keys, so the collective sequence is identical on every rank.
@@ -2057,7 +2314,7 @@ def run_streaming_conversion(
             shard_size_bytes=shard_size_bytes,
             digests=binding.digests(),
             target_specs=storage_specs,
-            expected_sidecar_digest=None,
+            expected_sidecar_digest=sidecar_digest,
             expected_colwise_spans_digest=colwise_spans_digests.get(name),
           )
           journal.validate_incomplete_resume_artifacts(component_dir)
@@ -2129,9 +2386,10 @@ def run_streaming_conversion(
 
   # Phase E: actual bounded conversion (no collectives inside; errors sync at the end).
   conversion_result: dict[str, Any] = {}
-  svdq_context = (SvdqJobContext(
-    config=config, weight_spans=colwise_spans, spans=None, colwise_tp_group=colwise_tp_group)
-                  if config.is_svdq() else None)
+  svdq_context = (SvdqJobContext(config=config,
+                                 weight_spans=colwise_spans,
+                                 spans=svdq_sidecar_provider,
+                                 colwise_tp_group=colwise_tp_group) if config.is_svdq() else None)
 
   def _phase_e() -> dict[str, Any]:
     component_stats = {}
@@ -2164,6 +2422,7 @@ def run_streaming_conversion(
         resume_check_seconds=resume_check_seconds,
         svdq_context=svdq_context,
         colwise_spans_sha256=colwise_spans_digests.get(name),
+        sidecar_sha256=sidecar_digest,
         colwise_weight_span_source_bytes=int(span_stats.get("source_bytes", 0)),
         colwise_weight_span_seconds=float(span_stats.get("seconds", 0.0)),
       )

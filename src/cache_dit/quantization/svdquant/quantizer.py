@@ -894,6 +894,38 @@ def _compute_batch_activation_span(
   return batch_span
 
 
+def compute_svdq_activation_span(
+  x_local: torch.Tensor,
+  *,
+  math_dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+  """Return the per-input-channel activation span of one local activation batch.
+
+  The span is the absolute maximum per input channel, accumulated in ``math_dtype``. This is a
+  small public/testable helper for the abs-max reduction: production collection uses
+  ``SVDQPTQCalibrator``/``_compute_batch_activation_span`` (W4A4, casting to ``torch_dtype`` first)
+  and ``wNaN`` hook collectors (non-W4A4, native activation dtype) directly.
+
+  :param x_local: Local activation tensor whose last dimension indexes the layer input channels.
+    A ``DTensor`` must be unwrapped by the caller (`x_local.to_local()`) so the span arithmetic
+    never triggers a redistribution.
+  :param math_dtype: Accumulation dtype; only upcasts (`torch.float32` or `torch.float64`) are
+    accepted so a span can never be rounded below the precision of the observation.
+  :returns: 1-D non-negative span vector with one entry per input channel.
+  :raises ValueError: If `math_dtype` is not an upcast target or `x_local` carries no channel
+    dimension.
+  """
+
+  if math_dtype not in (torch.float32, torch.float64):
+    raise ValueError("compute_svdq_activation_span never rounds the observation: math_dtype must "
+                     f"be torch.float32 or torch.float64, got {math_dtype}.")
+  if x_local.ndim == 0:
+    raise ValueError("compute_svdq_activation_span needs a channel dimension, got a scalar "
+                     "activation.")
+  detached = x_local.detach()
+  return detached.abs().to(dtype=math_dtype).reshape(-1, detached.shape[-1]).amax(dim=0)
+
+
 @dataclasses.dataclass
 class _ActivationSpanAccumulator:
   """Streaming accumulator for per-channel activation spans.

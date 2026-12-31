@@ -615,7 +615,7 @@ def test_config_snapshot_covers_every_serializable_field() -> None:
   snapshot = _config_snapshot(config)
   transient = {
     "calibrate_fn", "serialize_to", "filter_fn", "observer", "auto_precision",
-    "_auto_precision_has_nvfp4"
+    "_auto_precision_has_nvfp4", "_svdq_inference_load"
   }
   assert set(snapshot) == {field.name for field in dataclasses.fields(config)} - transient
   assert snapshot["components_to_quantize"] == config.components_to_quantize
