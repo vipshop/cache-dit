@@ -168,6 +168,126 @@ def wan_i2v_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
   )
 
 
+_WAN_TI2V_PROMPT = ("Two anthropomorphic cats in comfy boxing gear and bright gloves fight "
+                    "intensely on a spotlighted stage.")
+_WAN_TI2V_I2V_PROMPT = (
+  "Summer beach vacation style, a white cat wearing sunglasses sits on a "
+  "surfboard. The fluffy-furred feline gazes directly at the camera with "
+  "a relaxed expression. Blurred beach scenery forms the background featuring "
+  "crystal-clear waters, distant green hills, and a blue sky dotted with white "
+  "clouds. The cat assumes a naturally relaxed posture, as if savoring the sea "
+  "breeze and warm sunlight. A close-up shot highlights the feline's intricate "
+  "details and the refreshing atmosphere of the seaside.")
+_WAN_TI2V_NEGATIVE_PROMPT = ("色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，"
+                             "低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，"
+                             "毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走")
+
+
+def _wan_ti2v_post_init_hook(pipe, **kwargs) -> None:
+  """Report the Wan2.2-TI2V-5B native frame rate to the video writer.
+
+  :param pipe: The loaded `WanPipeline` or `WanImageToVideoPipeline`.
+  """
+  pipe.fps = 24.0
+
+
+def _wan_ti2v_vae(model_name_or_path: str):
+  """Return a lazy float32 `AutoencoderKLWan` loader for the TI2V-5B checkpoint.
+
+  The checkpoint card loads the VAE in float32 and the transformer/text encoder in bfloat16; loading
+  it through a callable keeps the model factory free of checkpoint weights.
+
+  :param model_name_or_path: Local checkpoint directory or repo id.
+  :returns: A zero-argument callable that loads the VAE.
+  """
+  from diffusers import AutoencoderKLWan
+
+  return lambda: AutoencoderKLWan.from_pretrained(
+    model_name_or_path, subfolder="vae", torch_dtype=torch.float32)
+
+
+@ModelRegistry.register("wan2_2_ti2v_5b",
+                        default="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                        task=TaskType.T2V)
+def wan_ti2v_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
+  """Wan2.2 TI2V-5B text-to-video model with `expand_timesteps=True`.
+
+  :param args: CLI arguments.
+  :returns: The Wan2.2 TI2V-5B t2v model adapter.
+  """
+  from diffusers import WanPipeline
+
+  model_name_or_path = _path("Wan-AI/Wan2.2-TI2V-5B-Diffusers", args=args)
+  # T2V is a video-only task, so the writer otherwise falls back to `--saved-fps` (8); TI2V-5B
+  # renders at 24 fps.
+  if getattr(args, "saved_fps", None) in (None, 8):
+    args.saved_fps = 24.0
+  return ModelAdapter(
+    args=args,
+    init_config=ModelConfig(
+      task_type=TaskType.T2V,
+      model_name_or_path=model_name_or_path,
+      pipeline_class=WanPipeline,
+      vae=_wan_ti2v_vae(model_name_or_path),
+      post_init_hook=_wan_ti2v_post_init_hook,
+      bnb_4bit_components=["text_encoder", "transformer"],
+    ),
+    input_data=ModelInput(
+      prompt=_WAN_TI2V_PROMPT,
+      negative_prompt=_WAN_TI2V_NEGATIVE_PROMPT,
+      height=704,
+      width=1280,
+      num_frames=121,
+      guidance_scale=5.0,
+      num_inference_steps=50,
+    ),
+  )
+
+
+@ModelRegistry.register("wan2_2_ti2v_5b_i2v",
+                        default="Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+                        task=TaskType.I2V)
+def wan_ti2v_i2v_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
+  """Wan2.2 TI2V-5B image-to-video model on the same single-transformer checkpoint.
+
+  :param args: CLI arguments.
+  :returns: The Wan2.2 TI2V-5B i2v model adapter.
+  """
+  from diffusers import WanImageToVideoPipeline
+
+  model_name_or_path = _path("Wan-AI/Wan2.2-TI2V-5B-Diffusers", args=args)
+  if getattr(args, "saved_fps", None) in (None, 8):
+    args.saved_fps = 24.0
+  if args.image_path is not None:
+    image = load_image(args.image_path).convert("RGB")
+  elif _force_use_local_data():
+    image = load_image(os.path.join(CACHE_DIT_DIR, "examples/data/snow_cat.png")).convert("RGB")
+  else:
+    image = load_image(
+      "https://github.com/vipshop/cache-dit/raw/main/examples/data/snow_cat.png").convert("RGB")
+  return ModelAdapter(
+    args=args,
+    init_config=ModelConfig(
+      task_type=TaskType.I2V,
+      model_name_or_path=model_name_or_path,
+      pipeline_class=WanImageToVideoPipeline,
+      vae=_wan_ti2v_vae(model_name_or_path),
+      post_init_hook=_wan_ti2v_post_init_hook,
+      bnb_4bit_components=["text_encoder", "transformer"],
+    ),
+    input_data=ModelInput(
+      prompt=_WAN_TI2V_I2V_PROMPT,
+      negative_prompt=_WAN_TI2V_NEGATIVE_PROMPT,
+      image=image,
+      height=704,
+      width=1280,
+      num_frames=121,
+      guidance_scale=5.0,
+      num_inference_steps=50,
+    ),
+  )
+
+
 @ModelRegistry.register("wan2.1_vace",
                         default="Wan-AI/Wan2.1-VACE-1.3B-diffusers",
                         task=TaskType.VACE)
