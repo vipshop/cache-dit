@@ -2,6 +2,7 @@
 
 import base64
 import io
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -47,6 +48,9 @@ class OutputStore:
     self.output_dir.mkdir(parents=True, exist_ok=True)
     self.max_records = max_records
     self._records: dict[str, OutputRecord] = {}
+    # `save` runs in worker threads, `release_content` in the response thread pool and
+    # `acquire_content`/`_drop` on the event loop, so the index and pin counts share an RLock.
+    self._lock = threading.RLock()
 
   def save(self, image: Image.Image, *, output_format: str, seed: int, size: str,
            include_b64: bool) -> tuple[OutputRecord, str | None, int]:
@@ -78,25 +82,28 @@ class OutputStore:
       output_format=output_format,
     )
     record.path.write_bytes(payload)
-    self._records[record.id] = record
-    self._prune()
+    with self._lock:
+      self._records[record.id] = record
+      self._prune()
     b64_json = base64.b64encode(payload).decode("ascii") if include_b64 else None
     return record, b64_json, len(payload)
 
   def _drop(self, image_id: str) -> OutputRecord | None:
-    record = self._records.pop(image_id, None)
-    if record is None:
-      return None
-    record.deleting = True
-    if record.active_downloads == 0:
-      record.path.unlink(missing_ok=True)
-    return record
+    with self._lock:
+      record = self._records.pop(image_id, None)
+      if record is None:
+        return None
+      record.deleting = True
+      if record.active_downloads == 0:
+        record.path.unlink(missing_ok=True)
+      return record
 
   def _prune(self) -> None:
     if self.max_records is None:
       return
-    while len(self._records) > self.max_records:
-      self._drop(next(iter(self._records)))
+    with self._lock:
+      while len(self._records) > self.max_records:
+        self._drop(next(iter(self._records)))
 
   def acquire_content(self, image_id: str) -> OutputRecord:
     """Pin one stored image so eviction keeps its file until the download finishes.
@@ -104,9 +111,10 @@ class OutputStore:
     :param image_id: Identifier returned in an image URL.
     :returns: Stored output record that must be passed to :meth:`release_content`.
     """
-    record = self.get(image_id)
-    record.active_downloads += 1
-    return record
+    with self._lock:
+      record = self.get(image_id)
+      record.active_downloads += 1
+      return record
 
   def release_content(self, record: OutputRecord) -> None:
     """Release one pinned download and unlink an evicted record after its last reader.
@@ -114,9 +122,10 @@ class OutputStore:
     :param record: Previously acquired stored output record.
     :returns: None.
     """
-    record.active_downloads -= 1
-    if record.active_downloads == 0 and record.deleting:
-      record.path.unlink(missing_ok=True)
+    with self._lock:
+      record.active_downloads -= 1
+      if record.active_downloads == 0 and record.deleting:
+        record.path.unlink(missing_ok=True)
 
   def get(self, image_id: str) -> OutputRecord:
     """Return one stored image record or raise a 404 error.
@@ -124,7 +133,8 @@ class OutputStore:
     :param image_id: Identifier returned in an image URL.
     :returns: Stored output record.
     """
-    record = self._records.get(image_id)
+    with self._lock:
+      record = self._records.get(image_id)
     if record is None:
       raise ServeError(404,
                        f"Unknown image id {image_id!r}.",

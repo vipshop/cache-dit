@@ -208,6 +208,7 @@ class VideoJobManager:
       job.status = "completed"
       job.completed_at = int(time.time())
     except asyncio.CancelledError:
+      self._mark_cancelled(job)
       raise
     except ServeError as exc:
       job.status = "failed"
@@ -346,5 +347,4 @@ class VideoJobManager:
     )
     logger.warning(
       "Timed out waiting %.2fs for %d video job(s) to finish during shutdown; cancelled them "
-      "(%d still pending uninterruptible worker threads).", timeout, len(pending),
-      len(still_running))
+      "(%d still pending tasks).", timeout, len(pending), len(still_running))

@@ -107,6 +107,78 @@ def test_output_store_eviction_keeps_pinned_download_readable(tmp_path):
   assert not first.path.exists()
 
 
+def test_output_store_keeps_a_file_pinned_during_concurrent_eviction(tmp_path, monkeypatch):
+  store = OutputStore(str(tmp_path), max_records=1)
+  image = Image.new("RGB", (8, 8), (1, 2, 3))
+  first = store.save(image, output_format="png", seed=0, size="8x8", include_b64=False)[0]
+  original_get = store.get
+  acquired = threading.Event()
+  proceed = threading.Event()
+  evicted = threading.Event()
+
+  def slow_get(image_id):
+    record = original_get(image_id)
+    acquired.set()
+    assert proceed.wait(2)
+    return record
+
+  monkeypatch.setattr(store, "get", slow_get)
+  holder = {}
+
+  def acquire():
+    holder["record"] = store.acquire_content(first.id)
+
+  def evict():
+    store.save(image, output_format="png", seed=1, size="8x8", include_b64=False)
+    evicted.set()
+
+  acquire_thread = threading.Thread(target=acquire)
+  acquire_thread.start()
+  assert acquired.wait(2)
+  evict_thread = threading.Thread(target=evict)
+  evict_thread.start()
+  # While the lookup is inside the locked acquire, eviction must not run.
+  assert not evicted.wait(0.5)
+  proceed.set()
+  acquire_thread.join(timeout=5)
+  evict_thread.join(timeout=5)
+
+  pinned = holder["record"]
+  assert pinned is first
+  assert pinned.active_downloads == 1
+  assert pinned.deleting is True
+  assert pinned.path.exists()
+  store.release_content(pinned)
+  assert pinned.active_downloads == 0
+  assert not pinned.path.exists()
+
+
+def test_output_store_concurrent_acquire_release_preserves_pin_count(tmp_path):
+  store = OutputStore(str(tmp_path), max_records=None)
+  image = Image.new("RGB", (8, 8), (1, 2, 3))
+  record = store.save(image, output_format="png", seed=0, size="8x8", include_b64=False)[0]
+  barrier = threading.Barrier(6)
+  errors = []
+
+  def worker():
+    try:
+      barrier.wait()
+      for _ in range(100):
+        store.acquire_content(record.id)
+        store.release_content(record)
+    except Exception as exc:
+      errors.append(exc)
+
+  threads = [threading.Thread(target=worker) for _ in range(6)]
+  for thread in threads:
+    thread.start()
+  for thread in threads:
+    thread.join(timeout=10)
+  assert errors == []
+  assert record.active_downloads == 0
+  assert record.path.exists()
+
+
 def test_evicted_image_content_returns_404(model, tmp_path):
   app = create_app(model, make_args(tmp_path, max_history=1))
   client = TestClient(app)
@@ -285,6 +357,104 @@ def test_shutdown_grace_timeout_bounds_stuck_video_close(video_model, tmp_path):
     asyncio.run(run_test())
   finally:
     release.set()
+
+
+def test_close_marks_save_phase_cancellation_terminal(video_model, tmp_path, monkeypatch):
+  save_started = threading.Event()
+  release_save = threading.Event()
+
+  def blocking_save_video(self, path, *, fps=None, strict_audio=False):
+    save_started.set()
+    release_save.wait(5)
+    return None
+
+  monkeypatch.setattr("cache_dit.cli.registers.ModelOutput.save_video", blocking_save_video)
+  engine = ServeEngine(video_model, served_model_name="fake", output_dir=str(tmp_path))
+  videos = video_module.VideoJobManager(engine, shutdown_grace_timeout_s=0.05)
+
+  async def run_test():
+    created = videos.create({"prompt": "stuck save", "num_frames": 5, "fps": 1, "size": "32x32"})
+    assert await asyncio.to_thread(save_started.wait, 2)
+    job = videos._jobs[created.id]
+    assert job.status == "in_progress"
+    with _capture_records(video_module.logger) as records:
+      await videos.close()
+    assert any("Timed out waiting" in record.getMessage() for record in records), records
+    assert job.status == "failed"
+    assert job.error["code"] == "cancelled"
+    assert job.completed_at is not None
+    assert videos._active_count() == 0
+    release_save.set()
+    await asyncio.wait({job.task}, timeout=2.0)
+
+  try:
+    asyncio.run(run_test())
+  finally:
+    release_save.set()
+
+
+def test_releasing_file_response_releases_pin_when_send_fails(model, tmp_path):
+  from cache_dit.cli.serve.app import _ReleasingFileResponse
+
+  app = create_app(model, make_args(tmp_path, max_history=1))
+  store = app.state.engine.store
+  image = Image.new("RGB", (8, 8), (1, 2, 3))
+  first = store.save(image, output_format="png", seed=0, size="8x8", include_b64=False)[0]
+  pinned = store.acquire_content(first.id)
+  store.save(image, output_format="png", seed=1, size="8x8", include_b64=False)
+  assert pinned.deleting is True and pinned.path.exists()
+  response = _ReleasingFileResponse(
+    pinned.path,
+    media_type=pinned.media_type,
+    filename=pinned.path.name,
+    release=lambda: store.release_content(pinned),
+  )
+
+  async def receive():
+    return {"type": "http.request", "body": b"", "more_body": False}
+
+  async def failing_send(message):
+    if message["type"] == "http.response.body":
+      raise RuntimeError("client disconnected")
+
+  scope = {"type": "http", "method": "GET", "headers": [], "path": str(pinned.path)}
+
+  async def run_test():
+    with pytest.raises(RuntimeError, match="client disconnected"):
+      await response(scope, receive, failing_send)
+    with pytest.raises(RuntimeError):
+      await response(scope, receive, failing_send)
+
+  asyncio.run(run_test())
+  assert pinned.active_downloads == 0
+  assert not pinned.path.exists()
+
+
+def test_image_content_releases_pin_when_response_construction_fails(model, tmp_path, monkeypatch):
+  from cache_dit.cli.serve import app as app_module
+
+  app = create_app(model, make_args(tmp_path))
+  client = TestClient(app, raise_server_exceptions=False)
+  created = client.post(
+    "/v1/images/generations",
+    json={
+      "prompt": "x",
+      "size": "32x32",
+      "response_format": "url"
+    },
+  )
+  assert created.status_code == 200, created.text
+  url = created.json()["data"][0]["url"]
+  image_id = url.rstrip("/").split("/")[-2]
+  record = app.state.engine.store.get(image_id)
+
+  def explode(*args, **kwargs):
+    raise RuntimeError("response init failed")
+
+  monkeypatch.setattr(app_module, "_ReleasingFileResponse", explode)
+  response = client.get(url)
+  assert response.status_code == 500
+  assert record.active_downloads == 0
 
 
 def test_lifespan_bounds_stuck_video_job_and_closes_engine(video_model, tmp_path):

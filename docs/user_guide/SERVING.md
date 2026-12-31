@@ -71,7 +71,7 @@ Common server flags:
 | `--public-url` | Request base URL | URL prefix used behind a reverse proxy |
 | `--max-queue-depth` | None | Maximum active (queued or running) video jobs; extra video create requests return HTTP 429 |
 | `--request-timeout` | None | Maximum seconds to wait for the single execution slot (queue wait, not total generation time); timed-out requests return HTTP 504 |
-| `--shutdown-grace-timeout` | `5.0` | Seconds to wait for running video jobs during shutdown before cancelling them |
+| `--shutdown-grace-timeout` | `5.0` | Seconds to wait for running video jobs during shutdown before cancelling them. Actual process exit is still bounded by uvicorn's `--timeout-graceful-shutdown` (30 seconds in `cache_dit.serve`), so a larger value does not extend process lifetime |
 | `--max-history` | `256` | Completed/failed video jobs and generated image records kept in memory before the oldest are evicted |
 | `--ray-device` | `cuda` | Accelerator for Ray workers. `npu` enables single-worker Ascend text-to-image serving or `flux2_klein_4b_edit`. |
 | `--ray-address` | None | Existing Ray cluster address |

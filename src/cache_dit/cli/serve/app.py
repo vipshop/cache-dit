@@ -3,7 +3,7 @@
 import io
 import json
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Callable, Optional
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -18,6 +18,27 @@ from .protocol import ImageGenerationRequest, ServeError, VideoCreateRequest, er
 from .video import VideoJobManager
 
 logger = init_logger(__name__)
+
+
+class _ReleasingFileResponse(FileResponse):
+  """File response that always releases its pinned store record, even on failures."""
+
+  def __init__(self, path, *, release: Callable[[], None], **kwargs) -> None:
+    super().__init__(path, **kwargs)
+    self._release = release
+    self._released = False
+
+  def _release_once(self) -> None:
+    if self._released:
+      return
+    self._released = True
+    self._release()
+
+  async def __call__(self, scope, receive, send) -> None:
+    try:
+      await super().__call__(scope, receive, send)
+    finally:
+      self._release_once()
 
 
 def create_app(model, args) -> FastAPI:
@@ -259,11 +280,15 @@ def create_app(model, args) -> FastAPI:
   async def image_content(image_id: str, request: Request):
     authorize(request)
     record = engine.store.acquire_content(image_id)
-    return FileResponse(
-      record.path,
-      media_type=record.media_type,
-      filename=record.path.name,
-      background=BackgroundTask(engine.store.release_content, record),
-    )
+    try:
+      return _ReleasingFileResponse(
+        record.path,
+        media_type=record.media_type,
+        filename=record.path.name,
+        release=lambda: engine.store.release_content(record),
+      )
+    except Exception:
+      engine.store.release_content(record)
+      raise
 
   return app

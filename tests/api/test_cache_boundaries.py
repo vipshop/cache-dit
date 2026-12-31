@@ -585,6 +585,7 @@ def test_generate_import_parses_loggers_suppress_env_values(env_value, expect_su
     env=env,
     capture_output=True,
     text=True,
+    timeout=60,
   )
   assert result.returncode == 0, result.stderr[-2000:]
   suppress_lines = [line for line in result.stdout.splitlines() if line.startswith("SUPPRESS ")]
