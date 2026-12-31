@@ -277,6 +277,12 @@ def parallelize_transformer(
   transformer._is_parallelized = True  # type: ignore[attr-defined]
   # Use `parallelism` not `parallel` to avoid name conflict with diffusers.
   transformer._parallelism_config = parallelism_config  # type: ignore[attr-defined]
+  if parallelism_config.tp_enabled():
+    # Hybrid CP + TP records TP on the CP config stored in diffusers' `_parallel_config` slot, so
+    # diffusers' tensor-parallel guard keeps rejecting CPU offload for the hybrid layout.
+    cp_config = getattr(transformer, "_parallel_config", None)
+    if isinstance(cp_config, _ContextParallelConfig):
+      cp_config.mark_tensor_parallel_active(parallelism_config)
   if getattr(transformer, "_cache_dit_normalization", None) is not None:
     from ...normalization.pipeline import sync_normalization_record
 
