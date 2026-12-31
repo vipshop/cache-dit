@@ -931,12 +931,15 @@ def _require_tp_group_success(
   *,
   label: str,
   local_error: str | None,
+  local_exception: BaseException | None = None,
 ) -> None:
   """Fail on every rank when any rank failed to prepare one colwise span input.
 
   The status exchange reaches the whole TP group before any rank enters a span ``all_reduce``, so
   a rank whose local read, shape check or allocation failed reports the failure to its peers
-  instead of leaving them blocked in a collective that can never complete.
+  instead of leaving them blocked in a collective that can never complete. A single-rank run has
+  no peer to synchronize with, so its original exception propagates instead of being wrapped into
+  a symmetric-failure ``RuntimeError``.
 
   :param dist: Initialized ``torch.distributed`` module, or ``None`` to import it on demand. A
     missing module never skips the exchange while a TP group is present, so a caller that forgets
@@ -944,19 +947,19 @@ def _require_tp_group_success(
   :param colwise_tp_group: TP process group, or ``None`` when no reduction is needed.
   :param label: Phase label naming the component in the error message.
   :param local_error: ``None`` when this rank prepared its input, else the error summary.
-  :raises RuntimeError: If this rank or any peer rank failed.
+  :param local_exception: The exception ``local_error`` summarizes; re-raised unchanged when this
+    rank has no peer to synchronize with.
+  :raises RuntimeError: If this rank or any peer rank failed while a TP group is present.
   """
 
-  if colwise_tp_group is None:
-    if local_error is not None:
-      raise RuntimeError(f"Streaming conversion {label} failed: {local_error}")
-    return
   module = dist
-  if module is None:
+  if colwise_tp_group is not None and module is None:
     import torch.distributed
 
     module = torch.distributed
-  if not module.is_initialized():
+  if colwise_tp_group is None or not module.is_initialized():
+    if local_exception is not None:
+      raise local_exception
     if local_error is not None:
       raise RuntimeError(f"Streaming conversion {label} failed: {local_error}")
     return
@@ -1008,6 +1011,7 @@ def _reduce_svdq_colwise_spans(
     try:
       pending: list[tuple[LinearJob, str, torch.dtype]] = []
       prepare_error: str | None = None
+      prepare_exception: BaseException | None = None
       try:
         for job in binding.jobs:
           if not isinstance(job, LinearJob) or job.svdq_entry is None:
@@ -1018,12 +1022,15 @@ def _reduce_svdq_colwise_spans(
           pending.append((job, span_spec[0], span_spec[1]))
       except Exception as exc:
         prepare_error = f"{type(exc).__name__}: {exc}"
+        prepare_exception = exc
       _require_tp_group_success(dist,
                                 colwise_tp_group,
                                 label=f"{label} plan",
-                                local_error=prepare_error)
+                                local_error=prepare_error,
+                                local_exception=prepare_exception)
       for job, precision, math_dtype in pending:
         local_error = None
+        local_exception = None
         local_span: torch.Tensor | None = None
         try:
           read_bytes += reader.read_bytes(job.weight_source_key, job.weight_slices)
@@ -1041,7 +1048,12 @@ def _reduce_svdq_colwise_spans(
           del local_weight
         except Exception as exc:
           local_error = f"{job.path!r}: {type(exc).__name__}: {exc}"
-        _require_tp_group_success(dist, colwise_tp_group, label=label, local_error=local_error)
+          local_exception = exc
+        _require_tp_group_success(dist,
+                                  colwise_tp_group,
+                                  label=label,
+                                  local_error=local_error,
+                                  local_exception=local_exception)
         assert local_span is not None
         span = reduce_svdq_colwise_weight_span(local_span, colwise_tp_group=colwise_tp_group)
         spans[(name, job.path)] = span
@@ -1122,6 +1134,11 @@ def _svdq_manifest_block(
   tp_size = int(getattr(binding, "tp_size", 1) or 1)
   resolved_svdq_kwargs = dict(config.get_svdq_kwargs())
   resolved_svdq_kwargs["quantize_device"] = str(quantize_device)
+  # Every layer record repeats the component's resolved kwargs so the loader can reject a
+  # manifest whose per-layer provenance disagrees with the component block. The in-memory job
+  # entries keep the config kwargs the conversion ran with.
+  for view in layers.values():
+    view["resolved_svdq_kwargs"] = dict(resolved_svdq_kwargs)
   return {
     "format_version": SVDQ_STREAMING_FORMAT_VERSION,
     "tp_mode": "native" if tp_size > 1 else "none",

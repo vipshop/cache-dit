@@ -227,6 +227,11 @@ def svdq_candidate_regions(module: nn.Module, config) -> list[tuple[str, nn.Modu
 
   repeated_blocks = getattr(module, "_repeated_blocks",
                             config.repeated_blocks if config.repeated_blocks else None)
+  if config.regional_quantize and not repeated_blocks:
+    logger.warning(
+      "%s declares no repeated blocks, so regional quantization cannot scope the denoising "
+      "stack. Falling back to whole-module quantization; check the layer allow/deny lists if "
+      "that is unintended.", module.__class__.__name__)
   if config.regional_quantize and repeated_blocks:
     regions = [(name, submodule) for name, submodule in module.named_modules()
                if name and submodule.__class__.__name__ in repeated_blocks]
@@ -283,6 +288,6 @@ def select_svdq_targets(module: nn.Module, config) -> list[str]:
         continue
       names.append(layer_name)
   if not names:
-    raise ValueError("SVDQ selection found no quantizable Linear layers in the target module. "
+    raise ValueError("SVDQ found no quantizable Linear layers in the target module. "
                      f"Skipped layers: {skipped}.")
   return names

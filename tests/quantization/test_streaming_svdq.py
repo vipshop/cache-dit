@@ -12,6 +12,7 @@ import dataclasses
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from typing import Any, Mapping
@@ -511,6 +512,9 @@ def test_streaming_svdq_component_state_parity_and_manifest(tmp_path: Path,
     assert entry["source_bias_features"] == entry["local_out_features"]
     assert entry["shard_mode"] == "replicate"
     assert "bias" in entry["buffers"]
+    # Every layer repeats the component's resolved kwargs, including the recorded device.
+    assert entry["resolved_svdq_kwargs"] == block["resolved_svdq_kwargs"]
+    assert entry["resolved_svdq_kwargs"]["quantize_device"] == "cpu"
   loaded = load_quantized_component(_meta_shell(), component_dir, device=torch.device("cpu"))
   layers = list(loaded._svdq_quantized_layers)
   assert set(layers) == set(block["layers"])
@@ -571,8 +575,10 @@ def test_streaming_svdq_loader_preflight_rejects_tampered_manifest(tmp_path: Pat
 
   Per-tensor shapes and SHA-256 digests are verified while each tensor streams, so this test
   covers the metadata that must be rejected up front: format version, buffer layout, padded
-  widths, checkpoint prefix, quant type, TP mode and the per-layer provenance fields the loader
-  would otherwise recompute.
+  widths, checkpoint prefix, quant type, TP mode, the per-layer provenance fields the loader
+  would otherwise recompute, the streaming-unsupported kwargs no valid conversion records and the
+  per-layer kwargs that must repeat the component's resolved kwargs. Every rejected load leaves
+  the shell module classes untouched.
   """
 
   config = _svdq_config("svdq_int4_r32_dq", svdq_kwargs={"smooth_strategy": "weight"})
@@ -580,6 +586,8 @@ def test_streaming_svdq_loader_preflight_rejects_tampered_manifest(tmp_path: Pat
   manifest_path = component_dir / "component_manifest.json"
   original = json.loads(manifest_path.read_text())
   first_layer = next(iter(original["svdq"]["layers"]))
+  shell = _meta_shell()
+  shell_types = {name: type(module).__name__ for name, module in shell.named_modules()}
 
   def attempt(mutate) -> None:
     payload = json.loads(json.dumps(original))
@@ -587,7 +595,8 @@ def test_streaming_svdq_loader_preflight_rejects_tampered_manifest(tmp_path: Pat
     manifest_path.write_text(json.dumps(payload), encoding="utf-8")
     try:
       with pytest.raises(ValueError):
-        load_quantized_component(_meta_shell(), component_dir, device=torch.device("cpu"))
+        load_quantized_component(shell, component_dir, device=torch.device("cpu"))
+      assert {name: type(module).__name__ for name, module in shell.named_modules()} == shell_types
     finally:
       manifest_path.write_text(json.dumps(original), encoding="utf-8")
 
@@ -619,6 +628,19 @@ def test_streaming_svdq_loader_preflight_rejects_tampered_manifest(tmp_path: Pat
   attempt(lambda payload: payload["svdq"].update({"canonical_quant_type": "svdq_fp8_r32_dq"}))
   attempt(lambda payload: payload["svdq"].update({"precision_aliases": {"w8a8": "int4"}}))
   attempt(lambda payload: payload["svdq"].update({"colwise_spans_sha256": "not-a-digest"}))
+  # Streaming-unsupported kwargs a valid conversion can never record.
+  attempt(lambda payload: payload["svdq"]["resolved_svdq_kwargs"].update({"fused_mlp": True}))
+  attempt(
+    lambda payload: payload["svdq"]["resolved_svdq_kwargs"].update({"smooth_strategy": "few_shot"}))
+  attempt(
+    lambda payload: payload["svdq"]["resolved_svdq_kwargs"].update({"quantize_device": "tpu"}))
+  # The per-layer provenance has to repeat the component's resolved kwargs.
+  attempt(lambda payload: payload["svdq"]["layers"][first_layer]["resolved_svdq_kwargs"].update(
+    {"smooth_strategy": "identity"}))
+  attempt(lambda payload: payload["svdq"]["layers"][first_layer].pop("resolved_svdq_kwargs"))
+  # A dropped required entry field reports its name instead of a bare KeyError.
+  attempt(lambda payload: payload["svdq"]["layers"][first_layer].pop("has_bias"))
+  attempt(lambda payload: payload["svdq"]["layers"][first_layer].pop("buffers"))
   load_quantized_component(_meta_shell(), component_dir, device=torch.device("cpu"))
 
 
@@ -844,6 +866,41 @@ def test_colwise_span_spec_and_reduction(tmp_path: Path) -> None:
                                                         [(layer, spans[("transformer", layer)])])
   assert stats["transformer"]["layer_count"] == 1
   assert stats["transformer"]["source_bytes"] > 0
+
+
+def test_colwise_span_phase_single_rank_failure_keeps_original_exception(
+    tmp_path: Path, monkeypatch) -> None:
+  """A single-rank run has no peer to synchronize with, so its own exception propagates."""
+
+  config = _svdq_config("svdq_int4_r32_dq", svdq_kwargs={"smooth_strategy": "weight"})
+  root = tmp_path / "model"
+  _write_source_model(root)
+  index = SourceWeightIndex.load(root / "transformer")
+  binding = build_binding(component="transformer",
+                          shell=_meta_shell(),
+                          config=config,
+                          source_index=index,
+                          tp_plan=None,
+                          tp_size=1,
+                          tp_rank=0,
+                          torch_dtype=torch.bfloat16)
+  colwise_job = dataclasses.replace(next(job for job in binding.jobs
+                                         if isinstance(job, LinearJob) and job.svdq_entry),
+                                    shard_mode="col")
+  colwise_binding = dataclasses.replace(binding, jobs=(colwise_job, ))
+
+  def _failing_read(self, key, slices):
+    raise ValueError("simulated single-rank read failure")
+
+  monkeypatch.setattr(SourceReader, "read", _failing_read)
+  with pytest.raises(ValueError, match="simulated single-rank read failure"):
+    _reduce_svdq_colwise_spans(
+      bindings={"transformer": colwise_binding},
+      component_names=["transformer"],
+      source_indexes={"transformer": index},
+      device=torch.device("cpu"),
+      colwise_tp_group=None,
+    )
 
 
 # CLI gates
@@ -1537,6 +1594,34 @@ def test_streaming_svdq_runtime_overrides_reach_loaded_modules(tmp_path: Path) -
                              device=torch.device("cpu"))
 
 
+def test_streaming_svdq_loader_rejects_non_runtime_overrides(tmp_path: Path) -> None:
+  """Only runtime dispatch choices may override a streaming SVDQ checkpoint on load."""
+
+  config = _svdq_config("svdq_nvfp4_r32_dq", svdq_kwargs={"smooth_strategy": "weight"})
+  component_dir, _stats = _stream_convert_component(tmp_path, config)
+  for overrides in ({
+      "smooth_strategy": "identity"
+  }, {
+      "quantize_device": "cuda"
+  }, {
+      "fused_mlp": True
+  }, {
+      "rank": 64
+  }):
+    with pytest.raises(ValueError, match="runtime-only overrides"):
+      load_quantized_component(_meta_shell(),
+                               component_dir,
+                               svdq_overrides=overrides,
+                               device=torch.device("cpu"))
+  loaded = load_quantized_component(_meta_shell(),
+                                    component_dir,
+                                    svdq_overrides={"runtime_kernel": "cute"},
+                                    device=torch.device("cpu"))
+  assert loaded._svdq_kwargs["runtime_kernel"] == "cute"
+  assert loaded._quantize_config.get_svdq_kwargs()["runtime_kernel"] == "cute"
+  assert loaded._quantize_config.get_svdq_kwargs()["smooth_strategy"] == "weight"
+
+
 def test_streaming_svdq_flashinfer_override_is_cross_validated(tmp_path: Path) -> None:
   """A runtime override cannot bypass the checks a freshly built config clears."""
 
@@ -1638,3 +1723,68 @@ def test_streaming_svdq_pipeline_tp_cross_check(tmp_path: Path) -> None:
       load_quantized_pipeline_components(root, tp_size=2, tp_rank=0, device=torch.device("cpu"))
   finally:
     manifest_path.write_text(json.dumps(original), encoding="utf-8")
+
+
+def test_streaming_svdq_pipeline_tp_mixed_sharded_and_unsharded_components(tmp_path: Path) -> None:
+  """A pipeline manifest may pair a TP-sharded SVDQ component with an unsharded one."""
+
+  root = tmp_path / "model"
+  model = _write_tp_source_model(root, dim=128, hidden=256)
+  plan = _toy_tp_plan(model, 2)
+  config = _svdq_config("svdq_int4_r32_dq")
+  component_dir = _convert_tp_rank(root=root,
+                                   config=config,
+                                   plan=plan,
+                                   dim=128,
+                                   hidden=256,
+                                   tp_size=2,
+                                   tp_rank=0)
+  single_dir, _stats = _stream_convert_component(tmp_path / "single", config)
+  alt_dir = root / "cache_dit_quant" / "alt"
+  shutil.copytree(single_dir, alt_dir)
+  relative = component_dir.relative_to(root).as_posix()
+  (root / "quant_manifest.json").write_text(
+    json.dumps({
+      "format": "cache_dit_quantized_pipeline",
+      "version": 1,
+      "source_model": str(root),
+      "tp_size": 2,
+      "components": {
+        "transformer": {
+          "class": _class_ref(StreamingToyTransformer),
+          "config": f"{relative}/config.json",
+          "manifest": f"{relative}/component_manifest.json",
+          "serialization": "svdq",
+          "tp_sharded": True,
+        },
+        "alt": {
+          "class": _class_ref(StreamingToyTransformer),
+          "config": "cache_dit_quant/alt/config.json",
+          "manifest": "cache_dit_quant/alt/component_manifest.json",
+          "serialization": "svdq",
+          "tp_sharded": False,
+        },
+      },
+    }),
+    encoding="utf-8",
+  )
+  loaded = load_quantized_pipeline_components(root,
+                                              tp_size=2,
+                                              tp_rank=0,
+                                              device=torch.device("cpu"))
+  assert set(loaded) == {"transformer", "alt"}
+  assert loaded["alt"]._svdq_streaming["tp_mode"] == "none"
+  assert loaded["alt"]._svdq_streaming["tp_size"] == 1
+  assert loaded["alt"]._svdq_streaming["tp_rank"] == 0
+  assert len(loaded["alt"]._svdq_streaming["colwise_spans_sha256"]) == 64
+  alt_manifest_path = alt_dir / "component_manifest.json"
+  original = json.loads(alt_manifest_path.read_text())
+  tampered = json.loads(json.dumps(original))
+  tampered["svdq"]["tp_size"] = 2
+  tampered["svdq"]["tp_mode"] = "native"
+  alt_manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+  try:
+    with pytest.raises(ValueError, match="records it as unsharded"):
+      load_quantized_pipeline_components(root, tp_size=2, tp_rank=0, device=torch.device("cpu"))
+  finally:
+    alt_manifest_path.write_text(json.dumps(original), encoding="utf-8")

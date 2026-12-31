@@ -46,8 +46,6 @@ from .svdq import (
 
 logger = init_logger(__name__)
 
-SUPPORTED_NATIVE_QUANT_TYPES = NATIVE_QUANT_TYPES
-
 # Allowlist keyed by the resolved planner class identity (``module:qualname``), never by
 # registry name prefix, so aliases of a rejected class cannot slip through. The production
 # default contains only planners with source-verified pure geometry; tests inject additional

@@ -2100,15 +2100,19 @@ Supported inputs:
 Boundaries of this release:
 
 - Streaming SVDQ supports dynamic quantization (`_dq`) only. Streaming PTQ needs a
-  caller-supplied calibration-spans source that is not part of this release, so a streaming PTQ
-  request is rejected up front with an explicit message instead of failing inside quantization.
-  The `--quantize-config` parameter table lists SVDQ `_dq` types only, so a PTQ spelling is
-  already rejected while the parameters are parsed.
+  caller-supplied calibration-spans source that is not part of this release. The
+  `--quantize-config` parameter table lists SVDQ `_dq` types only, so a PTQ spelling never
+  reaches a streaming-specific gate from the public CLI: parameter parsing fails with exit status
+  1 and `ValueError: Invalid --quantize-config 'quant_type=svdq_int4_r32': expects one of [...], got 'svdq_int4_r32'.`
+  (the type-list error, not a dedicated streaming-PTQ message). The dedicated PTQ-streaming
+  rejection lives in the shared support predicate and in the converter's direct-call gate, both
+  of which are covered by unit tests.
 - `smooth_strategy=few_shot`, `fused_mlp=True`, `--auto-precision-plan`, quantization observers,
   `serialize_to`, `calibrate_fn`, `quantize_device=cpu`, and component-scoped
   `components_to_quantize` are rejected. Streaming decomposes and packs on the device it runs on,
   so it records that device in `manifest["svdq"]["resolved_svdq_kwargs"]["quantize_device"]`
-  instead of an override it would not honour.
+  instead of an override it would not honour; every layer record repeats the same
+  `resolved_svdq_kwargs` mapping, including that device.
 - `--save-dir` must equal `MODEL_DIR`; the source directory is never rewritten.
 - `--resume` reuses every recorded shard, re-hashes the existing tensors it recomputes, and fails
   closed on any digest, geometry or provenance mismatch.
@@ -2119,13 +2123,21 @@ records the whole layer provenance in `manifest["svdq"]`: canonical precision an
 resolved SVDQ kwargs, the per-layer buffer layout (`buffers` with `shape`, `dtype` and
 `parameter`/`buffer` ownership), `serialize_prefix`, shard mode, packed stage/group selections, the
 padded feature widths, and the digests of the calibration sidecar (`sidecar_sha256`, `null` in this
-release) and of the shared colwise smooth spans (`colwise_spans_sha256`).
+release) and of the shared colwise smooth spans (`colwise_spans_sha256`). The span digest is the
+SHA-256 of one component's ordered `(layer, span)` list, so a component in which no layer needs a
+shared span (identity smoothing, or only rowwise and replicated layers) records the digest of an
+empty list.
 
 Loading verifies the manifest, the per-layer layout and the streaming index before it touches the
 model, so an inconsistent checkpoint fails without mutating anything. Per-tensor shapes and SHA-256
 digests are verified while each tensor streams, which is the same bounded-memory trade-off the
 native streaming loader makes: a corrupt tensor raises when its layer is read, which can be after
-earlier layers were already replaced.
+earlier layers were already replaced. The same preflight rejects a manifest whose recorded
+`resolved_svdq_kwargs` no streaming conversion could have produced (`fused_mlp=True`,
+`smooth_strategy=few_shot`, or a `quantize_device` outside `null`/`auto`/`cuda`/`cpu`, the last
+being the recorded device of a CPU conversion) and a layer record whose `resolved_svdq_kwargs`
+differs from the component block. Loading only accepts `runtime_kernel` and `lora_layout`
+overrides; any other `svdq_overrides` key raises `ValueError`.
 
 Column-sharded layers whose smooth factor depends on the weight need a shared span across the TP
 group. Streaming computes that span once, before the conversion phase, with the same
@@ -2135,8 +2147,12 @@ and shape-check result to the TP group before any span `all_reduce`, so a rank t
 raises on all ranks instead of leaving its peers blocked in a collective. The journal records the
 span digest as `digests.colwise_spans` and resume compares it before any per-tensor work; a fresh
 run never compares it, so a leftover directory still reports the "artifacts already exist" error.
-Journals written before the optional `digests.sidecar` and `digests.colwise_spans` keys existed
-keep resuming, and native streaming journals record both as `null`.
+On `--streaming` without `--resume` the span phase therefore reads the local colwise weights to
+compute that digest before Phase D reports the existing-artifact `FileExistsError`: the read is
+read-only and nothing is written before Phase D's collision guard, while `--resume` rejects a
+digest mismatch before recomputing any span. Journals written before the optional `digests.sidecar`
+and `digests.colwise_spans` keys existed keep resuming, and native streaming journals record both
+as `null`.
 
 ```bash
 # Stream a FLUX transformer in place with SVDQ NVFP4 dynamic quantization and a baked TP2 layout

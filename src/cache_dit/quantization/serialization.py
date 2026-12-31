@@ -1263,6 +1263,18 @@ def _validate_streaming_svdq_entry(
     svdq_weight_bits,
   )
 
+  missing_fields = [field for field in _STREAMING_SVDQ_ENTRY_FIELDS if field not in entry]
+  if missing_fields:
+    raise ValueError(f"Streaming SVDQ layer {layer!r} record is missing required field(s) "
+                     f"{sorted(missing_fields)}.")
+  recorded_kwargs = entry.get("resolved_svdq_kwargs")
+  if not isinstance(recorded_kwargs, Mapping):
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records no resolved_svdq_kwargs mapping.")
+  component_kwargs = block.get("resolved_svdq_kwargs")
+  if not isinstance(component_kwargs, Mapping) or dict(recorded_kwargs) != dict(component_kwargs):
+    raise ValueError(f"Streaming SVDQ layer {layer!r} records resolved_svdq_kwargs "
+                     f"{sorted(recorded_kwargs.items())}, which differ from the component's "
+                     f"{sorted((component_kwargs or {}).items())}.")
   precision = str(entry.get("precision") or "")
   canonical = str(entry.get("canonical_precision") or "")
   if canonical != str(block.get("canonical_precision") or ""):
@@ -1418,26 +1430,58 @@ def _validate_streaming_svdq_block(block: Mapping[str, Any], component_dir: Path
                      f"colwise_spans_sha256 {digest!r}.")
 
 
+_STREAMING_SVDQ_RUNTIME_OVERRIDE_KEYS = frozenset({"runtime_kernel", "lora_layout"})
+# Entry fields the validator reads directly: a manifest that dropped one reports it by name
+# instead of surfacing a bare ``KeyError`` from the middle of the layout checks.
+_STREAMING_SVDQ_ENTRY_FIELDS = (
+  "buffers",
+  "has_bias",
+  "local_in_features",
+  "local_out_features",
+  "padded_in_features",
+  "padded_out_features",
+)
+
+
+def _validate_streaming_svdq_overrides(svdq_overrides: Mapping[str, Any] | None) -> None:
+  """Reject streaming SVDQ load overrides that are not runtime dispatch choices.
+
+  :param svdq_overrides: Runtime-only overrides requested by the caller.
+  :raises ValueError: If any override key would change the stored tensors.
+  """
+
+  unsupported_keys = sorted(set(svdq_overrides or ()) - _STREAMING_SVDQ_RUNTIME_OVERRIDE_KEYS)
+  if unsupported_keys:
+    raise ValueError("Streaming SVDQ loading only accepts runtime-only overrides "
+                     f"{sorted(_STREAMING_SVDQ_RUNTIME_OVERRIDE_KEYS)}; got {unsupported_keys}.")
+
+
 def _streaming_svdq_runtime_kwargs(
   block: Mapping[str, Any],
   restored_config: QuantizeConfig,
+  svdq_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
   """Merge the serialized SVDQ kwargs with the runtime-only override request.
 
   Mirrors :func:`~cache_dit.quantization.svdquant.ptq.load_svdq`: the serialized kwargs are the
   base, and only the runtime dispatch choices (`runtime_kernel`, `lora_layout`) can be overridden
   because every other kwarg changes the stored tensors. The merged dictionary is re-validated with
-  the same cross-checks a freshly built config clears.
+  the same cross-checks a freshly built config clears, and with the streaming support predicate so
+  a manifest whose recorded kwargs no streaming conversion could produce fails closed.
 
   :param block: ``manifest["svdq"]`` of the component.
   :param restored_config: Restored config snapshot carrying the requested overrides.
+  :param svdq_overrides: Runtime-only overrides requested by the caller; every key must be one of
+    the runtime dispatch choices.
   :returns: The resolved SVDQ kwargs the layer modules must be built with.
   :raises ValueError: If the overrides are inconsistent with the serialized kwargs.
   """
 
   from .streaming.svdq import svdq_quant_type_details
+  from .streaming.support import svdq_streaming_kwargs_reason
   from .svdquant.ptq import _validate_svdq_runtime_kwargs
 
+  _validate_streaming_svdq_overrides(svdq_overrides)
   requested = restored_config.get_svdq_kwargs()
   svdq_kwargs = dict(block.get("resolved_svdq_kwargs") or requested)
   for runtime_key in ("runtime_kernel", "lora_layout"):
@@ -1451,6 +1495,10 @@ def _streaming_svdq_runtime_kwargs(
     svdq_kwargs[runtime_key] = requested_value
   rank = int(svdq_quant_type_details(str(block.get("quant_type") or ""))["rank"])
   _validate_svdq_runtime_kwargs(svdq_kwargs, rank)
+  reason = svdq_streaming_kwargs_reason(svdq_kwargs, recorded=True)
+  if reason:
+    raise ValueError("Streaming SVDQ manifest records resolved_svdq_kwargs that cannot stream: "
+                     f"{reason}")
   return svdq_kwargs
 
 
@@ -1500,6 +1548,7 @@ def _load_streaming_svdq_component(
   )
   from ..distributed.context_parallel.hooks import HookRegistry
   from ..distributed.tensor_parallel.layers import TensorParallelLinear
+  _validate_streaming_svdq_overrides(svdq_overrides)
   block = manifest.get("svdq")
   if not isinstance(block, Mapping):
     raise ValueError(f"Streaming SVDQ manifest at {component_dir} has no svdq block.")
@@ -1522,7 +1571,7 @@ def _load_streaming_svdq_component(
     raise ValueError(f"Streaming SVDQ manifest at {component_dir} records quant_type "
                      f"{quant_type!r} but its config snapshot records "
                      f"{restored_config.quant_type!r}.")
-  svdq_kwargs = _streaming_svdq_runtime_kwargs(block, restored_config)
+  svdq_kwargs = _streaming_svdq_runtime_kwargs(block, restored_config, svdq_overrides)
   if not restored_config.is_svdq_dq():
     raise ValueError("Streaming SVDQ checkpoints capture dynamic quantization only; "
                      f"{quant_type!r} is not a `_dq` type.")
@@ -2334,16 +2383,25 @@ def _magi2_streaming_rank_dir(
   return selected
 
 
-def _validate_svdq_component_tp(component_dir: Path, component: str, stored_tp: int) -> None:
+def _validate_svdq_component_tp(
+  component_dir: Path,
+  component: str,
+  stored_tp: int,
+  *,
+  sharded: bool,
+) -> None:
   """Cross-check one SVDQ component's recorded TP geometry against the pipeline manifest.
 
   A directory that pairs a tp=4 component with a tp=2 pipeline manifest would otherwise feed
   per-rank shards of the wrong degree into the loader; the component block records its own TP
-  geometry, so the mismatch fails here instead of surfacing as a shape error mid-load.
+  geometry, so the mismatch fails here instead of surfacing as a shape error mid-load. A component
+  the pipeline manifest records as unsharded was converted without TP, so its block has to record
+  the single-rank geometry rather than the pipeline degree.
 
   :param component_dir: Component checkpoint directory holding ``component_manifest.json``.
   :param component: Pipeline component name used in error messages.
   :param stored_tp: TP degree recorded by the pipeline manifest.
+  :param sharded: Whether the pipeline manifest records this component as TP-sharded.
   :raises ValueError: If the component's recorded TP geometry disagrees with the pipeline.
   """
 
@@ -2354,10 +2412,14 @@ def _validate_svdq_component_tp(component_dir: Path, component: str, stored_tp: 
   if not isinstance(block, Mapping):
     return
   component_tp = int(block.get("tp_size", 1) or 1)
-  if component_tp != int(stored_tp):
+  if sharded and component_tp != int(stored_tp):
     raise ValueError(f"SVDQ component {component!r} records tp_size={component_tp} but the "
                      f"pipeline manifest records tp_size={stored_tp}; re-convert the pipeline "
                      "with a single TP degree.")
+  if not sharded and component_tp != 1:
+    raise ValueError(f"SVDQ component {component!r} records tp_size={component_tp} but the "
+                     "pipeline manifest records it as unsharded; re-convert the pipeline with a "
+                     "single TP degree.")
   expected_mode = "native" if component_tp > 1 else "none"
   if str(block.get("tp_mode") or "none") != expected_mode:
     raise ValueError(f"SVDQ component {component!r} records tp_mode={block.get('tp_mode')!r} for "
@@ -2407,7 +2469,7 @@ def load_quantized_pipeline_components(
         raise ValueError(f"Packed MAGI-2 component {name!r} requires a baked TP8 checkpoint.")
       component_dir = _magi2_streaming_rank_dir(manifest, model_path, name, tp_rank)
     if entry.get("serialization") == "svdq":
-      _validate_svdq_component_tp(component_dir, name, stored_tp)
+      _validate_svdq_component_tp(component_dir, name, stored_tp, sharded=sharded)
     cls = _resolve_class(str(entry["class"]))
     config_path = _quantized_artifact_path(model_path, entry["config"])
     config = _load_component_config(cls, config_path)

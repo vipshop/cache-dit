@@ -1135,7 +1135,7 @@ class SVDQPTQContext:
         candidate_layer_names.append(layer_name)
 
     if not candidate_layer_names:
-      raise ValueError("SVDQ PTQ found no quantizable Linear layers in the target module. "
+      raise ValueError("SVDQ found no quantizable Linear layers in the target module. "
                        f"Skipped layers: {self.skipped_reasons}.")
     return candidate_layer_names
 

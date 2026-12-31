@@ -300,9 +300,8 @@ def _resolve_streaming_args(args: argparse.Namespace, parser: argparse.ArgumentP
   kind = _serialization_kind(config)
   supported, reason = streaming_quant_supported(config, serialization_kind=kind)
   if not supported:
-    parser.error("--streaming requires an explicitly selected cache-dit quantization kind; "
-                 f"supported streaming conversion covers {SUPPORTED_STREAMING_DESCRIPTION}. "
-                 f"{config.quant_type!r} is rejected because {reason}")
+    parser.error(f"--streaming cannot convert {config.quant_type!r}: {reason} Streaming "
+                 f"conversion covers {SUPPORTED_STREAMING_DESCRIPTION}.")
   source, _, in_place = _resolve_paths(args.model_path, args.save_dir)
   if not in_place:
     parser.error("--streaming converts in place; pass --save-dir equal to MODEL_DIR.")

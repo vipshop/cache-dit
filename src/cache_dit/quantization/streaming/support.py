@@ -28,6 +28,9 @@ SUPPORTED_STREAMING_DESCRIPTION = ("native FP8/NVFP4 streaming conversion and SV
 # `quantize_device` values a streaming SVDQ run accepts: streaming quantizes on the compute device
 # it was handed, so `cpu` would be recorded as provenance while the math ran elsewhere.
 _STREAMING_SVDQ_QUANTIZE_DEVICES = frozenset({None, "auto", "cuda"})
+# A manifest records the device its conversion actually ran on, which includes `cpu` for a CPU
+# conversion, so loading accepts every value a streaming conversion can record.
+_RECORDED_SVDQ_QUANTIZE_DEVICES = frozenset({None, "auto", "cuda", "cpu"})
 
 
 def streaming_dtype_error(torch_dtype: Any) -> str:
@@ -49,6 +52,42 @@ def _native_streaming_kind(config: Any) -> str | None:
   return None
 
 
+def svdq_streaming_kwargs_reason(
+  svdq_kwargs: Any,
+  *,
+  recorded: bool = False,
+) -> str:
+  """Return why one resolved SVDQ kwargs mapping cannot be streamed.
+
+  The conversion gate and the streaming loader ask the same question, so a manifest whose
+  recorded kwargs a streaming conversion could never have produced fails closed on load instead
+  of building layer modules from settings the runner rejects.
+
+  :param svdq_kwargs: Resolved SVDQ kwargs of a config, or a manifest's recorded provenance.
+  :param recorded: Whether the mapping is a manifest record, where the device a conversion
+    actually ran on (``"cpu"`` included) is legitimate provenance.
+  :returns: The unsupported reason, or an empty string when the kwargs can stream.
+  """
+
+  if svdq_kwargs.get("smooth_strategy") == "few_shot":
+    return ("SVDQ svdq_kwargs['smooth_strategy']='few_shot' needs forward passes to materialize "
+            "and cannot be streamed offline.")
+  if svdq_kwargs.get("fused_mlp", False):
+    return ("streaming conversion does not support svdq_kwargs['fused_mlp']=True (fused MLP "
+            "post-passes).")
+  quantize_device = svdq_kwargs.get("quantize_device")
+  allowed = (_RECORDED_SVDQ_QUANTIZE_DEVICES if recorded else _STREAMING_SVDQ_QUANTIZE_DEVICES)
+  if quantize_device not in allowed:
+    if recorded:
+      return (f"recorded svdq_kwargs['quantize_device']={quantize_device!r} is not a device a "
+              "streaming conversion can record; expected one of "
+              f"{sorted(allowed, key=str)}.")
+    return (f"SVDQ quantize_device={quantize_device!r} is not supported by streaming "
+            "conversion, which always decomposes and packs on the device it runs on; drop the "
+            "override or use 'auto'/'cuda'.")
+  return ""
+
+
 def svdq_streaming_dq_supported(config: Any) -> tuple[bool, str]:
   """Return whether one SVDQ dynamic-quantization config supports streaming conversion.
 
@@ -58,17 +97,9 @@ def svdq_streaming_dq_supported(config: Any) -> tuple[bool, str]:
 
   if not config.is_svdq() or not config.is_svdq_dq():
     return False, "only SVDQ dynamic quantization (_dq) configs take this streaming path."
-  svdq_kwargs = config.get_svdq_kwargs()
-  if svdq_kwargs.get("smooth_strategy") == "few_shot":
-    return False, ("SVDQ smooth_strategy='few_shot' needs forward passes to materialize and "
-                   "cannot be streamed offline.")
-  if svdq_kwargs.get("fused_mlp", False):
-    return False, "streaming conversion does not support fused MLP post-passes."
-  quantize_device = svdq_kwargs.get("quantize_device")
-  if quantize_device not in _STREAMING_SVDQ_QUANTIZE_DEVICES:
-    return False, (f"SVDQ quantize_device={quantize_device!r} is not supported by streaming "
-                   "conversion, which always decomposes and packs on the device it runs on; drop "
-                   "the override or use 'auto'/'cuda'.")
+  reason = svdq_streaming_kwargs_reason(config.get_svdq_kwargs())
+  if reason:
+    return False, reason
   return True, ""
 
 
@@ -115,23 +146,13 @@ def streaming_quant_supported(
   return True, ""
 
 
-def streaming_svdq_supported(config: Any) -> bool:
-  """Return whether a config streams SVDQ weights rather than native FP8/NVFP4 tensors.
-
-  :param config: Quantization config to test.
-  :returns: ``True`` for SVDQ configs that pass :func:`streaming_quant_supported`.
-  """
-
-  return config.is_svdq() and streaming_quant_supported(config)[0]
-
-
 __all__ = [
   "NATIVE_STREAMING_KINDS",
   "SUPPORTED_STREAMING_DESCRIPTION",
   "SVDQ_PTQ_STREAMING_REASON",
   "streaming_quant_supported",
   "streaming_dtype_error",
-  "streaming_svdq_supported",
   "svdq_streaming_dq_supported",
+  "svdq_streaming_kwargs_reason",
   "svdq_streaming_ptq_supported",
 ]
