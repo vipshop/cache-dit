@@ -637,6 +637,27 @@ class ComponentBinding:
               "dtype": bias_record.target_dtype,
               "bytes": tensor_nbytes((local_bias, ), bias_record.target_dtype),
             }
+        elif job.svdq_entry is not None:
+          # SVDQ families pad and pack their local buffers, so the per-rank target layout is
+          # rebuilt from the family layout entry instead of the native FP8/NVFP4 meta modules.
+          buffers = build_svdq_layer_entry(
+            quant_type=str(job.quant_type),
+            svdq_kwargs=job.svdq_entry["resolved_svdq_kwargs"],
+            in_features=local_in,
+            out_features=local_out,
+            bias=job.has_bias,
+            torch_dtype=torch.bfloat16,
+          )["buffers"]
+          for record in job.records:
+            slot = record.transform.rsplit(":", 1)[-1]
+            spec = buffers[slot]
+            shape = tuple(int(dim) for dim in spec["shape"])
+            dtype = str(spec["dtype"])
+            records[record.target_key] = {
+              "shape": list(shape),
+              "dtype": dtype,
+              "bytes": tensor_nbytes(shape, dtype),
+            }
         else:
           module, _entry = _quant_meta_module(job.quant_type, local_in, local_out, job.has_bias,
                                               job.weight_scale_search)

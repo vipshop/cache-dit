@@ -33,7 +33,7 @@ from cache_dit.quantization.serialization import (
 )
 from cache_dit.quantization.streaming.binding import LinearJob, SourceWeightIndex, build_binding
 from cache_dit.quantization.streaming.geometry import local_linear_shape
-from cache_dit.quantization.streaming.journal import StreamingJournal
+from cache_dit.quantization.streaming.journal import StreamingJournal, tensor_nbytes
 from cache_dit.quantization.streaming.runner import (
   ResourceMonitor,
   SourceReader,
@@ -1503,6 +1503,93 @@ def _meta_shell_of(dim: int, hidden: int) -> StreamingToyTransformer:
   with torch.device("meta"):
     shell = StreamingToyTransformer(dim=dim, hidden=hidden, num_layers=1, heads=2)
   return shell.to(dtype=torch.bfloat16)
+
+
+def _assert_svdq_expected_geometry_matches_family_layout(binding: Any, tp_rank: int,
+                                                         config: QuantizeConfig) -> None:
+  """Every SVDQ job of ``tp_rank`` matches a fresh family layout of that rank's local widths."""
+
+  summary = binding.expected_geometry(tp_rank)
+  jobs = [job for job in binding.jobs if isinstance(job, LinearJob) and job.svdq_entry]
+  assert jobs
+  for job in jobs:
+    local_in, local_out = local_linear_shape(job.shard_mode,
+                                             job.plan_layer,
+                                             binding.tp_size,
+                                             tp_rank,
+                                             full_in=job.full_shape[0],
+                                             full_out=job.full_shape[1])
+    buffers = build_svdq_layer_entry(quant_type=str(job.quant_type),
+                                     svdq_kwargs=job.svdq_entry["resolved_svdq_kwargs"],
+                                     in_features=local_in,
+                                     out_features=local_out,
+                                     bias=job.has_bias,
+                                     torch_dtype=torch.bfloat16)["buffers"]
+    entry = summary[f"linear:{job.path}"]
+    assert entry["local_shape"] == [local_in, local_out]
+    assert set(entry["records"]) == {record.target_key for record in job.records}
+    for record in job.records:
+      spec = buffers[record.transform.rsplit(":", 1)[-1]]
+      shape = tuple(int(dim) for dim in spec["shape"])
+      assert entry["records"][record.target_key] == {
+        "shape": list(shape),
+        "dtype": str(spec["dtype"]),
+        "bytes": tensor_nbytes(shape, str(spec["dtype"])),
+      }
+
+
+@pytest.mark.parametrize("quant_type", ALL_DQ_TYPES)
+def test_streaming_svdq_expected_geometry_tp1(tmp_path: Path, quant_type: str) -> None:
+  """A TP1 SVDQ binding predicts the padded buffer geometry of every family it converts."""
+
+  root = tmp_path / "model"
+  _write_tp_source_model(root, dim=TOY_DIM, hidden=TOY_HIDDEN)
+  config = _svdq_config(quant_type)
+  binding = build_binding(component="transformer",
+                          shell=_meta_shell_of(TOY_DIM, TOY_HIDDEN),
+                          config=config,
+                          source_index=SourceWeightIndex.load(root / "transformer"),
+                          tp_plan=None,
+                          tp_size=1,
+                          tp_rank=0,
+                          torch_dtype=torch.bfloat16)
+  assert binding.expected_geometry(0) == binding.geometry_summary()
+  _assert_svdq_expected_geometry_matches_family_layout(binding, 0, config)
+
+
+@pytest.mark.parametrize(("quant_type", "dim", "hidden"), (
+  ("svdq_int4_r32_dq", TOY_DIM, TOY_HIDDEN),
+  ("svdq_w8a8_r32_dq", TOY_DIM, TOY_HIDDEN),
+  ("svdq_w2a4_r0_dq", 54, 110),
+))
+def test_streaming_svdq_expected_geometry_every_tp_rank(tmp_path: Path, quant_type: str, dim: int,
+                                                        hidden: int) -> None:
+  """Each rank predicts every other rank's sharded and replicated SVDQ buffer geometry."""
+
+  root = tmp_path / "model"
+  model = _write_tp_source_model(root, dim=dim, hidden=hidden)
+  plan = _toy_tp_plan(model, 2)
+  config = _svdq_config(quant_type)
+  index = SourceWeightIndex.load(root / "transformer")
+  bindings = {}
+  for tp_rank in (0, 1):
+    bindings[tp_rank] = build_binding(component="transformer",
+                                      shell=_local_tp_shell(dim=dim,
+                                                            hidden=hidden,
+                                                            plan=plan,
+                                                            tp_size=2,
+                                                            tp_rank=tp_rank),
+                                      config=config,
+                                      source_index=index,
+                                      tp_plan=plan,
+                                      tp_size=2,
+                                      tp_rank=tp_rank,
+                                      torch_dtype=torch.bfloat16)
+  assert bindings[0].structural_digests() == bindings[1].structural_digests()
+  for tp_rank, binding in bindings.items():
+    for other_rank, other in bindings.items():
+      assert binding.expected_geometry(other_rank) == other.geometry_summary()
+      _assert_svdq_expected_geometry_matches_family_layout(binding, other_rank, config)
 
 
 def test_streaming_svdq_plan_layer_replicate_fallback() -> None:
