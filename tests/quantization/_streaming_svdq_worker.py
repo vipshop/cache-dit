@@ -38,6 +38,17 @@ def _svdq_layer_types(module: torch.nn.Module) -> dict[str, str]:
   return types
 
 
+def _planner_allowlist() -> list[str]:
+  """Return the production planner allowlist plus the toy planner these runs convert with."""
+
+  import cache_dit.quantization.streaming.binding as binding_mod
+  from tests.quantization._streaming_toy import StreamingToyTensorParallelismPlanner
+
+  planner = StreamingToyTensorParallelismPlanner
+  return list(
+    binding_mod.STREAMING_TP_PLANNER_ALLOWLIST) + [f"{planner.__module__}:{planner.__qualname__}"]
+
+
 def _online_model(root: Path, config, *, tp_size: int, device: torch.device):
   from cache_dit.distributed.config import ParallelismBackend, ParallelismConfig
   from cache_dit.distributed.config import force_native_tp_runtime
@@ -109,7 +120,7 @@ def main() -> None:
         argv.extend(["--parallel-config", f"tp={world_size}"])
       if os.environ.get("RESUME") == "1":
         argv.append("--resume")
-      converter.entrypoint(argv)
+      converter.entrypoint(argv, planner_allowlist=_planner_allowlist())
     result["ok"] = True
     if os.environ.get("LOAD") != "1" and os.environ.get("PARITY") != "1":
       return
