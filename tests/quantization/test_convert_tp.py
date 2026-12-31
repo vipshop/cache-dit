@@ -847,8 +847,12 @@ def test_svdq_w4a4_legacy_tp_marks_non_norm_replicate_output(
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2
                     or torch.cuda.get_device_capability()[0] < 12,
                     reason="Baked native TP save/load requires two sm120 GPUs")
-@pytest.mark.parametrize("quant_type", ["float8_per_row", "nvfp4", "svdq_fp8_r32_dq"])
+@pytest.mark.parametrize("quant_type", [
+  "float8_per_row", "nvfp4", "svdq_int4_r32_dq", "svdq_nvfp4_r32_dq", "svdq_fp8_r32_dq",
+  "svdq_w4a8_r32_dq", "svdq_w6a6_r32_dq", "svdq_w1a4_r32_dq", "svdq_w2a4_r32_dq", "svdq_w3a4_r32_dq"
+])
 def test_baked_native_tp_component_roundtrip_two_ranks(tmp_path: Path, quant_type: str) -> None:
+  """Baked per-rank component checkpoints roundtrip for every offline-TP-enabled SVDQ family."""
   from cache_dit.kernels import cuda_ext_is_available
 
   if not cuda_ext_is_available():

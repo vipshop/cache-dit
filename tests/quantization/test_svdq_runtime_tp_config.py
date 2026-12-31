@@ -1,0 +1,424 @@
+"""CPU oracle for SVDQ rank authority, aliases, packed stages, TP chunking and meta specs."""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+
+import pytest
+import torch
+from torch import nn
+
+import cache_dit
+from cache_dit import QuantizeConfig
+from cache_dit.distributed.tensor_parallel.layers import (
+  local_chunk_bounds,
+  require_non_empty_local_chunk,
+)
+from cache_dit.quantization.config import (
+  SVDQ_DQ_QUANT_TYPES,
+  SVDQ_FAMILY_RANKS,
+  _get_svdq_precision,
+  canonical_svdq_manifest_precision,
+  canonical_svdq_quant_type,
+  is_offline_svdq_dq_tp_supported,
+)
+from cache_dit.quantization.shard import ShardSpec, slice_rowwise_input
+
+CANONICAL_FAMILIES = ("int4", "nvfp4", "fp8", "w4a8", "w6a6", "w1a4", "w2a4", "w3a4")
+ALIAS_FAMILIES = {"w8a8": "fp8", "fp6": "w6a6"}
+BASE_SHAPE = (384, 768)
+
+
+def _calibrate_noop(**kwargs) -> None:
+  return None
+
+
+def _ptq_config(quant_type: str, save_dir: Path, **kwargs) -> QuantizeConfig:
+  return QuantizeConfig(quant_type=quant_type,
+                        calibrate_fn=_calibrate_noop,
+                        serialize_to=str(save_dir),
+                        regional_quantize=False,
+                        **kwargs)
+
+
+def _dq_config(quant_type: str, **kwargs) -> QuantizeConfig:
+  return QuantizeConfig(quant_type=quant_type,
+                        regional_quantize=False,
+                        svdq_kwargs={"quantize_device": "cpu"},
+                        **kwargs)
+
+
+@pytest.mark.parametrize("family", sorted(SVDQ_FAMILY_RANKS))
+def test_svdq_rank_matrix_accepts_every_listed_rank(family: str, tmp_path: Path) -> None:
+  """Every rank in the authority table constructs both DQ and PTQ configs."""
+
+  save_dir = tmp_path / "ptq"
+  for rank in SVDQ_FAMILY_RANKS[family]:
+    dq = QuantizeConfig(quant_type=f"svdq_{family}_r{rank}_dq", regional_quantize=False)
+    assert dq.get_svdq_rank() == rank
+    ptq = _ptq_config(f"svdq_{family}_r{rank}", save_dir)
+    assert ptq.get_svdq_rank() == rank
+
+
+@pytest.mark.parametrize(("family", "bad_rank"), [
+  ("int4", 7),
+  ("int4", 512),
+  ("nvfp4", 130),
+  ("fp8", 16),
+  ("w8a8", 256),
+  ("w4a8", 512),
+  ("w6a6", 16),
+  ("fp6", 512),
+  ("w1a4", 16),
+  ("w2a4", 96),
+  ("w3a4", 512),
+])
+def test_svdq_invalid_rank_fails_before_creating_directories(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+  family: str,
+  bad_rank: int,
+) -> None:
+  """An illegal rank raises `supports rank` before `serialize_to` touches the filesystem."""
+
+  created: list[str] = []
+  monkeypatch.setattr("os.makedirs", lambda path, *a, **k: created.append(str(path)))
+  with pytest.raises(ValueError, match="supports rank"):
+    QuantizeConfig(quant_type=f"svdq_{family}_r{bad_rank}_dq",
+                   regional_quantize=False,
+                   serialize_to=str(tmp_path / "never"))
+  with pytest.raises(ValueError, match="supports rank"):
+    _ptq_config(f"svdq_{family}_r{bad_rank}", tmp_path / "never")
+  assert not created
+  assert not (tmp_path / "never").exists()
+
+
+def test_svdq_alias_precision_and_manifest_helpers() -> None:
+  assert _get_svdq_precision("svdq_w8a8_r32_dq") == "fp8"
+  assert _get_svdq_precision("svdq_fp6_r32_dq") == "fp6"
+  assert _get_svdq_precision("svdq_w6a6_r32_dq") == "w6a6"
+  assert canonical_svdq_manifest_precision("w8a8") == "fp8"
+  assert canonical_svdq_manifest_precision("fp6") == "w6a6"
+  assert canonical_svdq_manifest_precision("w4a8") == "w4a8"
+  assert canonical_svdq_quant_type("svdq_fp6_r64_dq") == "svdq_w6a6_r64_dq"
+  assert canonical_svdq_quant_type("svdq_w8a8_r128") == "svdq_fp8_r128"
+  for alias, canonical in ALIAS_FAMILIES.items():
+    assert set(SVDQ_FAMILY_RANKS[alias]) == set(SVDQ_FAMILY_RANKS[canonical])
+  for spelling in ("w8a8", "fp6", "w6a6", "fp8"):
+    assert f"svdq_{spelling}_r32_dq" in SVDQ_DQ_QUANT_TYPES
+
+
+def test_svdq_alias_configs_normalize_precision() -> None:
+  assert QuantizeConfig(quant_type="svdq_w8a8_r32_dq",
+                        regional_quantize=False).get_svdq_precision() == "fp8"
+  assert QuantizeConfig(quant_type="svdq_w6a6_r32_dq",
+                        regional_quantize=False).get_svdq_precision() == "w6a6"
+  assert QuantizeConfig(quant_type="svdq_fp6_r32_dq",
+                        regional_quantize=False).get_svdq_precision() == "fp6"
+
+
+def test_svdq_precision_plan_rejected_before_mutation(monkeypatch: pytest.MonkeyPatch,
+                                                      tmp_path: Path) -> None:
+  created: list[str] = []
+  monkeypatch.setattr("os.makedirs", lambda path, *a, **k: created.append(str(path)))
+  with pytest.raises(ValueError, match="precision_plan is not supported for SVDQuant"):
+    QuantizeConfig(
+      quant_type="svdq_fp8_r32_dq",
+      regional_quantize=False,
+      serialize_to=str(tmp_path / "never"),
+      precision_plan={"to_q": "float8_per_row"},
+    )
+  assert not created
+
+
+def test_svdq_packed_stage_matrix_and_validation(tmp_path: Path) -> None:
+  """Stages and inner_group combinations validate exactly like the packed quantizer contract."""
+
+  assert QuantizeConfig(quant_type="svdq_w1a4_r64_dq",
+                        regional_quantize=False).get_svdq_kwargs()["packed_a4_stages"] == 3
+  assert QuantizeConfig(quant_type="svdq_w2a4_r64_dq",
+                        regional_quantize=False).get_svdq_kwargs()["packed_a4_stages"] == 3
+  assert QuantizeConfig(quant_type="svdq_w3a4_r64_dq",
+                        regional_quantize=False).get_svdq_kwargs()["packed_a4_stages"] == 2
+  explicit = QuantizeConfig(quant_type="svdq_w3a4_r64_dq",
+                            regional_quantize=False,
+                            svdq_kwargs={
+                              "packed_a4_stages": 3,
+                              "packed_a4_inner_group": 4
+                            })
+  assert explicit.get_svdq_kwargs()["packed_a4_stages"] == 3
+  QuantizeConfig(quant_type="svdq_w1a4_r64_dq",
+                 regional_quantize=False,
+                 svdq_kwargs={
+                   "packed_a4_stages": 3,
+                   "packed_a4_inner_group": 2
+                 })
+  with pytest.raises(ValueError, match="only supported for W1A4/W2A4"):
+    QuantizeConfig(quant_type="svdq_w3a4_r64_dq",
+                   regional_quantize=False,
+                   svdq_kwargs={
+                     "packed_a4_stages": 3,
+                     "packed_a4_inner_group": 2
+                   })
+  with pytest.raises(ValueError, match="requires svdq_kwargs\\['packed_a4_stages'\\] = 3"):
+    QuantizeConfig(quant_type="svdq_w1a4_r64_dq",
+                   regional_quantize=False,
+                   svdq_kwargs={
+                     "packed_a4_stages": 2,
+                     "packed_a4_inner_group": 2
+                   })
+  with pytest.raises(ValueError, match="only supported for"):
+    QuantizeConfig(quant_type="svdq_fp8_r32_dq",
+                   regional_quantize=False,
+                   svdq_kwargs={"packed_a4_stages": 3})
+
+
+def test_local_chunk_bounds_and_empty_chunk_guard() -> None:
+  """`local_chunk_bounds` stays `(start, length)`; the guard returns `(start, end)`."""
+
+  assert [local_chunk_bounds(10, 4, rank) for rank in range(4)] == [(0, 3), (3, 3), (6, 3), (9, 1)]
+  assert [local_chunk_bounds(3, 8, rank) for rank in range(8)] == [(0, 1), (1, 1),
+                                                                   (2, 1)] + [(3, 0)] * 5
+  assert require_non_empty_local_chunk(10, 4, 3) == (9, 10)
+  for rank in (3, 7):
+    with pytest.raises(ValueError, match="empty local shard"):
+      require_non_empty_local_chunk(3, 8, rank)
+
+  spec = ShardSpec(mesh=None, tp_size=4, tp_rank=2, mode="row", full_in_features=10)
+  activation = torch.arange(20, dtype=torch.float32).reshape(2, 10)
+  sliced = slice_rowwise_input(activation, spec)
+  assert tuple(sliced.shape) == (2, 3)
+  assert torch.equal(sliced, activation[:, 6:9])
+  already_local = torch.zeros(2, 3)
+  assert slice_rowwise_input(already_local, spec) is already_local
+  empty_spec = ShardSpec(mesh=None, tp_size=8, tp_rank=5, mode="row", full_in_features=3)
+  with pytest.raises(ValueError, match="empty local shard"):
+    slice_rowwise_input(torch.zeros(2, 3), empty_spec)
+
+
+def _meta_state_spec(module: nn.Module) -> dict[str, tuple[tuple[int, ...], torch.dtype, str]]:
+  parameters = {name for name, _ in module.named_parameters()}
+  return {
+    name: (tuple(tensor.shape), tensor.dtype, "parameter" if name in parameters else "buffer")
+    for name, tensor in module.state_dict().items()
+  }
+
+
+def _online_module(family: str,
+                   *,
+                   rank: int,
+                   stages: int | None = None,
+                   inner_group: int = 4,
+                   shape: tuple[int, int] = BASE_SHAPE) -> nn.Module:
+  module = nn.Sequential(nn.Linear(shape[0], shape[1], bias=True, dtype=torch.bfloat16).eval())
+  svdq_kwargs = {"quantize_device": "cpu"}
+  if stages is not None:
+    svdq_kwargs["packed_a4_stages"] = stages
+  if inner_group != 4:
+    svdq_kwargs["packed_a4_inner_group"] = inner_group
+  quantized = cache_dit.quantize(
+    module,
+    QuantizeConfig(quant_type=f"svdq_{family}_r{rank}_dq",
+                   regional_quantize=False,
+                   svdq_kwargs=svdq_kwargs))
+  return quantized[0]
+
+
+def _meta_module(family: str,
+                 *,
+                 rank: int,
+                 stages: int | None = None,
+                 inner_group: int = 4,
+                 torch_dtype: torch.dtype = torch.bfloat16,
+                 shape: tuple[int, int] = BASE_SHAPE) -> nn.Module:
+  from cache_dit.quantization.svdquant.wNa4 import (SVDQW1A4Linear, SVDQW2A4Linear, SVDQW3A4Linear,
+                                                    SVDQW4A4Linear)
+  from cache_dit.quantization.svdquant.w6a6 import SVDQW6A6Linear
+  from cache_dit.quantization.svdquant.wNa8 import SVDQW4A8Linear, SVDQW8A8Linear
+
+  in_features, out_features = shape
+  common = dict(in_features=in_features,
+                out_features=out_features,
+                rank=rank,
+                bias=True,
+                torch_dtype=torch_dtype,
+                device="meta")
+  if family in ("int4", "nvfp4"):
+    return SVDQW4A4Linear(precision=family, **common)
+  if family == "fp8":
+    return SVDQW8A8Linear(**common)
+  if family == "w4a8":
+    return SVDQW4A8Linear(**common)
+  if family in ("w6a6", "fp6"):
+    return SVDQW6A6Linear(**common)
+  linear_type = {"w1a4": SVDQW1A4Linear, "w2a4": SVDQW2A4Linear, "w3a4": SVDQW3A4Linear}[family]
+  resolved_stages = stages if stages is not None else (3 if family in ("w1a4", "w2a4") else 2)
+  return linear_type(stages=resolved_stages, inner_group=inner_group, **common)
+
+
+@pytest.mark.parametrize(("family", "rank"), [
+  ("int4", 0),
+  ("int4", 32),
+  ("nvfp4", 0),
+  ("nvfp4", 32),
+  ("fp8", 32),
+  ("w4a8", 32),
+  ("w6a6", 32),
+  ("fp6", 32),
+  ("w1a4", 32),
+  ("w2a4", 32),
+  ("w3a4", 32),
+  ("w1a4", 512),
+])
+def test_meta_state_dict_matches_online_quantized_module(family: str, rank: int) -> None:
+  """Meta instances built from explicit resolved arguments match the online runtime surface."""
+
+  shape = (768, 768) if rank > 384 else BASE_SHAPE
+  online = _online_module(family, rank=rank, shape=shape)
+  # The CPU quantization path resolves its packed dtype from the device (`float16` on CPU), so
+  # the meta instance is rebuilt with the dtype the online runtime actually materialized.
+  online_dtype = online.state_dict()["smooth_factor"].dtype
+  meta = _meta_module(family, rank=rank, torch_dtype=online_dtype, shape=shape)
+  assert type(meta) is type(online) or isinstance(meta, type(online)) or isinstance(
+    online, type(meta))
+  assert _meta_state_spec(meta) == _meta_state_spec(online)
+
+
+def test_meta_state_dict_covers_packed_stage_and_inner_group_variants() -> None:
+  for family, stages, inner_group in (("w1a4", 3, 2), ("w1a4", 2, 4), ("w2a4", 3, 4),
+                                      ("w3a4", 3, 4), ("w3a4", 2, 4)):
+    online = _online_module(family, rank=32, stages=stages, inner_group=inner_group)
+    meta = _meta_module(family,
+                        rank=32,
+                        stages=stages,
+                        inner_group=inner_group,
+                        torch_dtype=online.state_dict()["smooth_factor"].dtype)
+    assert _meta_state_spec(meta) == _meta_state_spec(online)
+    assert getattr(online, "stages") == stages
+    assert getattr(online, "inner_group") == inner_group
+    if stages == 3:
+      assert "wmicroscales" in online.state_dict()
+    else:
+      assert "wmicroscales" not in online.state_dict()
+
+
+def test_family_state_layout_invariants() -> None:
+  """Rank-0 shapes, gain-scale dtypes and LoRA orientation stay family specific."""
+
+  int4 = _online_module("int4", rank=32).state_dict()
+  nvfp4 = _online_module("nvfp4", rank=32).state_dict()
+  assert "wcscales" not in int4 and "wcscales" in nvfp4
+  assert len(int4) == 7 and len(nvfp4) == 8
+  assert int4["wscales"].dtype == int4["smooth_factor"].dtype
+  assert nvfp4["wscales"].dtype == torch.float8_e4m3fn
+
+  w4a4 = _online_module("nvfp4", rank=0).state_dict()
+  w8a8 = _online_module("fp8", rank=0).state_dict()
+  w4a8 = _online_module("w4a8", rank=0).state_dict()
+  w6a6 = _online_module("w6a6", rank=0).state_dict()
+  packed = _online_module("w2a4", rank=0).state_dict()
+  assert tuple(w4a4["proj_down"].shape)[1] == 0
+  assert tuple(w4a4["proj_up"].shape)[1] == 0
+  for state in (w8a8, w4a8, w6a6):
+    assert tuple(state["proj_down"].shape)[0] == 0
+    assert tuple(state["proj_up"].shape)[1] == 0
+  assert tuple(packed["proj_down"].shape)[1] == 0
+  assert tuple(packed["proj_up"].shape)[1] == 0
+
+
+def test_w3a4_three_stage_path_roundtrips_strict(tmp_path: Path) -> None:
+  """`wNaN` forwards resolved packed stages, so w3a4 stages=3 survives a strict save/load."""
+
+  torch.manual_seed(3)
+  model = nn.Sequential(nn.Linear(384, 512, bias=True, dtype=torch.bfloat16).eval(), )
+  fresh = copy.deepcopy(model)
+  config = QuantizeConfig(quant_type="svdq_w3a4_r64_dq",
+                          regional_quantize=False,
+                          serialize_to=str(tmp_path / "w3a4_s3"),
+                          svdq_kwargs={
+                            "quantize_device": "cpu",
+                            "packed_a4_stages": 3,
+                          })
+  quantized = cache_dit.quantize(model, config)
+  layer = quantized[0]
+  assert getattr(layer, "stages") == 3
+  assert "wmicroscales" in layer.state_dict()
+  loaded = cache_dit.load(fresh, str(tmp_path / "w3a4_s3"))
+  loaded_layer = loaded[0]
+  assert getattr(loaded_layer, "stages") == 3
+  assert set(loaded_layer.state_dict()) == set(layer.state_dict())
+  for key, value in layer.state_dict().items():
+    assert torch.equal(value, loaded_layer.state_dict()[key]), key
+
+
+def test_tp_overlap_rejects_packed_svdq_layers(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Mixed BF16 + SVDQ models fail closed instead of silently skipping the SVDQ layers."""
+
+  import torch.distributed as dist
+
+  from cache_dit.distributed.tensor_parallel import (ActivationLayout, ColumnParallelLinear,
+                                                     LinearShardSpec, RowParallelLinear,
+                                                     TPGroupRuntime)
+  from cache_dit.distributed.tp_overlap import enable_tp_overlap
+  from cache_dit.platforms import current_platform
+  from cache_dit.quantization.svdquant.wNa4 import SVDQW4A4Linear
+
+  if current_platform.device_type != "cuda":
+    pytest.skip("tp_overlap requires the CUDA platform")
+
+  monkeypatch.setattr(dist, "get_world_size", lambda group=None: 2)
+  monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+  runtime = TPGroupRuntime(type("FakeGroup", (), {"group_name": "tp"})())
+
+  for local, wrapper in (
+    (SVDQW4A4Linear(64, 64, rank=32, bias=False, torch_dtype=torch.bfloat16),
+     lambda inner: RowParallelLinear(inner, runtime, LinearShardSpec(mode="rowwise"),
+                                     ActivationLayout("shard_last", "replicate"))),
+    (SVDQW4A4Linear(64, 64, rank=32, bias=False, torch_dtype=torch.bfloat16),
+     lambda inner: ColumnParallelLinear(inner, runtime, LinearShardSpec(mode="colwise"),
+                                        ActivationLayout("shard_seq", "shard_last"))),
+  ):
+    model = nn.Module()
+    model.bf16 = RowParallelLinear(nn.Linear(64, 64, bias=False, dtype=torch.bfloat16), runtime,
+                                   LinearShardSpec(mode="rowwise"),
+                                   ActivationLayout("shard_last", "replicate"))
+    model.svdq = wrapper(local)
+    with pytest.raises(ValueError, match="tp_overlap does not support SVDQ layer 'svdq'"):
+      enable_tp_overlap([model])
+
+
+def test_offline_svdq_dq_tp_whitelist() -> None:
+  """The converter whitelist covers exactly the verified canonical DQ families."""
+
+  for family in CANONICAL_FAMILIES + ("w8a8", "fp6"):
+    rank = SVDQ_FAMILY_RANKS[family][-1]
+    dq_type = f"svdq_{family}_r{rank}_dq"
+    assert is_offline_svdq_dq_tp_supported(dq_type), dq_type
+    ptq_type = f"svdq_{family}_r{rank}"
+    assert not is_offline_svdq_dq_tp_supported(ptq_type), ptq_type
+  assert not is_offline_svdq_dq_tp_supported("nvfp4")
+  assert not is_offline_svdq_dq_tp_supported("svdq_int4_r7_dq")
+
+
+def _convert_argv(tmp_path: Path, quant_type: str, *extra: str) -> list[str]:
+  return [
+    "/org/model", "--quantize-config", quant_type, "--save-dir",
+    str(tmp_path / "out"), "--parallel-config", "tp=2", *extra
+  ]
+
+
+def test_convert_cli_accepts_every_canonical_dq_family_with_tp(tmp_path: Path) -> None:
+  from cache_dit.quantization.converter import _get_args
+
+  for family in CANONICAL_FAMILIES:
+    rank = SVDQ_FAMILY_RANKS[family][-1]
+    args = _get_args(_convert_argv(tmp_path, f"svdq_{family}_r{rank}_dq"))
+    assert args.tp_size == 2
+  for alias in ("w8a8", "fp6"):
+    rank = SVDQ_FAMILY_RANKS[alias][-1]
+    args = _get_args(_convert_argv(tmp_path, f"svdq_{alias}_r{rank}_dq"))
+    assert args.tp_size == 2
+  # Non-`_dq` SVDQ stays rejected at the CLI choice list.
+  with pytest.raises(ValueError, match="svdq_fp8_r32"):
+    _get_args(_convert_argv(tmp_path, "svdq_fp8_r32"))
