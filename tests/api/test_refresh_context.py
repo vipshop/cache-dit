@@ -433,3 +433,52 @@ def test_refresh_context_cached_context_init_failure_keeps_old_contexts():
     assert manager.get_context(names[0]) is old0
   finally:
     cache_dit.disable_cache(adapter)
+
+
+def test_vae_world_size_alias_matches_auto_encoder_world_size():
+  from cache_dit import ParallelismConfig
+
+  cfg = ParallelismConfig(tp_size=2)
+  assert cfg.strify() == "TP2"
+  assert cfg.vae_world_size == cfg.auto_encoder_world_size == 2
+  assert cfg._has_auto_encoder is True
+  assert "VAEP" in cfg.strify()
+
+
+def test_parse_text_encoder_shared_heuristic_and_cli_wrapper():
+  from diffusers import DiffusionPipeline
+
+  from cache_dit.cli.parallel import get_text_encoder_from_pipe
+  from cache_dit.utils import parse_extra_modules, parse_text_encoder
+
+  def make_pipe(name, **attrs):
+    cls = type(name, (DiffusionPipeline, ), {})
+    obj = object.__new__(cls)
+    obj.__dict__.update(attrs)
+    return obj
+
+  te1, te2, te3, te_vlm = (torch.nn.Linear(2, 2) for _ in range(4))
+  flux = make_pipe("FluxPipeline", text_encoder=te1, text_encoder_2=te2)
+  cases = [
+    (flux, (te2, "text_encoder_2")),
+    (make_pipe("HunyuanVideoPipeline", text_encoder=te1,
+               text_encoder_2=te2), (te1, "text_encoder")),
+    (make_pipe("Kandinsky5Pipeline", text_encoder=te1, text_encoder_2=te2), (te1, "text_encoder")),
+    (make_pipe("HiDreamLikePipeline", text_encoder=te1,
+               text_encoder_3=te3), (te3, "text_encoder_3")),
+    (make_pipe("GlmImagePipeline", text_encoder=te1,
+               vision_language_encoder=te_vlm), (te_vlm, "vision_language_encoder")),
+    (make_pipe("PlainPipeline", text_encoder=te1), (te1, "text_encoder")),
+    (make_pipe("EmptyPipeline"), (None, None)),
+  ]
+  for pipe, (expected_mod, expected_name) in cases:
+    for fn in (parse_text_encoder, get_text_encoder_from_pipe):
+      mod, name = fn(pipe)
+      assert mod is expected_mod
+      assert name == expected_name
+
+  parsed_default = parse_extra_modules(flux, ["text_encoder"])
+  assert len(parsed_default) == 1 and parsed_default[0] is te2
+  assert getattr(te2, "_actual_module_name", None) == "text_encoder_2"
+  parsed_skip = parse_extra_modules(flux, ["text_encoder"], skip_text_encoder_override=True)
+  assert len(parsed_skip) == 1 and parsed_skip[0] is te1
