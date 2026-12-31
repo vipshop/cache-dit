@@ -233,6 +233,16 @@ def test_multi_stream_independent_and_reset():
     assert state.num_forecasts == 0
     assert (state.history, state.control_points, state.ridge) == (4, 2, 0.25)
 
+  # Each named stream must also forecast its own linear signal numerically.
+  numeric = BeziCastCalibrator(history=2, control_points=2, ridge=0.0, u_max=10.0)
+  for value_bn, value_encoder in ((1.0, 10.0), (2.0, 20.0)):
+    numeric.mark_step_begin()
+    numeric.update(_tensor(value_bn), name="Bn")
+    numeric.update(_tensor(value_encoder), name="Bn_encoder")
+  numeric.mark_step_begin()
+  assert numeric.approximate(name="Bn").item() == pytest.approx(3.0, abs=1e-9)
+  assert numeric.approximate(name="Bn_encoder").item() == pytest.approx(30.0, abs=1e-9)
+
 
 def test_shape_and_dtype_change_clear_fifo_only():
   """A changed tensor contract clears incompatible anchors without resetting logical time."""
@@ -244,6 +254,27 @@ def test_shape_and_dtype_change_clear_fifo_only():
   assert state.current_step == current_step
   state.mark_step_begin()
   assert state.approximate().dtype == torch.bfloat16
+
+  # After the contract change, a linear ramp rebuilt in the new shape/dtype must match a float64
+  # twin fed the same ramp, and must extrapolate instead of reusing the latest anchor.
+  state.update(torch.full((1, 2, 3), 1.0, dtype=torch.bfloat16))
+  state.mark_step_begin()
+  state.update(torch.full((1, 2, 3), 2.0, dtype=torch.bfloat16))
+  state.mark_step_begin()
+  state.update(torch.full((1, 2, 3), 3.0, dtype=torch.bfloat16))
+  state.mark_step_begin()
+  reference = BeziCastState()
+  for value in (0.0, 1.0, 2.0, 3.0):
+    reference.mark_step_begin()
+    reference.update(torch.full((1, 2, 3), value, dtype=torch.float64))
+  reference.mark_step_begin()
+  predicted = state.approximate()
+  assert predicted.dtype == torch.bfloat16
+  assert not torch.equal(predicted, torch.full((1, 2, 3), 3.0, dtype=torch.bfloat16))
+  torch.testing.assert_close(predicted,
+                             reference.approximate().to(torch.bfloat16),
+                             rtol=0.0,
+                             atol=0.0625)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
@@ -261,6 +292,20 @@ def test_dtype_shape_and_normal_numerics(dtype):
   assert torch.isfinite(pred).all()
   assert state.num_forecasts == 1
   assert state.num_numerical_fallbacks == 0
+
+  # A deterministic linear ramp must extrapolate to 4.0 within the input dtype's precision.
+  ramp = BeziCastState(history=4, control_points=4, ridge=0.0, u_max=10.0)
+  for step in range(4):
+    ramp.mark_step_begin()
+    ramp.update(torch.full((2, 5, 8), float(step), dtype=dtype))
+  ramp.mark_step_begin()
+  tolerance = {torch.float32: 1e-5, torch.float16: 1e-2, torch.bfloat16: 0.0625}[dtype]
+  torch.testing.assert_close(ramp.approximate(),
+                             torch.full((2, 5, 8), 4.0, dtype=dtype),
+                             rtol=0.0,
+                             atol=tolerance)
+  assert ramp.num_forecasts == 1
+  assert ramp.num_numerical_fallbacks == 0
 
 
 @pytest.mark.parametrize("field,value", [
