@@ -411,13 +411,22 @@ def test_releasing_file_response_releases_pin_when_send_fails(model, tmp_path):
   )
 
   async def receive():
+    await asyncio.sleep(0)
     return {"type": "http.request", "body": b"", "more_body": False}
 
   async def failing_send(message):
     if message["type"] == "http.response.body":
       raise RuntimeError("client disconnected")
 
-  scope = {"type": "http", "method": "GET", "headers": [], "path": str(pinned.path)}
+  scope = {
+    "type": "http",
+    "method": "GET",
+    "headers": [],
+    "path": str(pinned.path),
+    "asgi": {
+      "spec_version": "2.4"
+    },
+  }
 
   async def run_test():
     with pytest.raises(RuntimeError, match="client disconnected"):

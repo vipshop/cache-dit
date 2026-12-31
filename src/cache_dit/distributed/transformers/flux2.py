@@ -144,6 +144,7 @@ class Flux2TensorParallelismPlanner(TensorParallelismPlanner):
   def _record_swiglu_restore(linear: torch.nn.Linear, tp_size: int) -> None:
 
     def _restore(linear=linear, tp_size=tp_size) -> None:
+      from einops import rearrange
       restored = rearrange(linear.weight.data.T, "r (h g d) -> r (g h d)", g=2, h=tp_size)
       linear.weight.data.copy_(restored.T)
 
