@@ -236,7 +236,9 @@ def test_run_local_recovers_when_a_rank_ignores_sigterm(tmp_path, monkeypatch) -
   Rank 0 exits 1 only after rank 1 has confirmed (through the ready file) that its `SIG_IGN`
   handler is installed, so the launcher's shutdown path is guaranteed to meet a worker that
   SIGTERM cannot stop. The rank 1 worker sleeps a bounded 20s so even the unfixed launcher
-  cannot leak it past that point.
+  cannot leak it past that point. A spy on the shutdown helper additionally pins that the
+  launcher forwards the module's grace constant, without relying on wall-clock margins: hard-
+  coding the grace period inside `_run_local` must fail this test.
   """
   import threading
 
@@ -247,17 +249,26 @@ def test_run_local_recovers_when_a_rank_ignores_sigterm(tmp_path, monkeypatch) -
     "import os, signal, sys, time\n"
     "if int(os.environ['LOCAL_RANK']) == 0:\n"
     "    for _ in range(100):\n"
-    "        if os.path.exists(os.environ['R21_READY_FILE']):\n"
+    "        if os.path.exists(os.environ['LAUNCH_READY_FILE']):\n"
     "            break\n"
     "        time.sleep(0.05)\n"
     "    sys.exit(1)\n"
     "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-    "open(os.environ['R21_READY_FILE'], 'w').close()\n"
+    "open(os.environ['LAUNCH_READY_FILE'], 'w').close()\n"
     "time.sleep(20)\n")
   monkeypatch.setenv("PYTHONPATH", str(tmp_path))
-  monkeypatch.setenv("R21_READY_FILE", str(ready_file))
+  monkeypatch.setenv("LAUNCH_READY_FILE", str(ready_file))
   monkeypatch.setattr(ray, "_visible_devices", lambda: ["0", "1"])
-  monkeypatch.setattr(ray, "_LOCAL_EXIT_GRACE_SECONDS", 1.0, raising=False)
+  grace_seconds = 0.5
+  monkeypatch.setattr(ray, "_LOCAL_EXIT_GRACE_SECONDS", grace_seconds, raising=False)
+  orig_terminate = ray._terminate_pending
+  received_grace = []
+
+  def spy_terminate_pending(*args, **kwargs):
+    received_grace.append(kwargs.get("grace_seconds"))
+    return orig_terminate(*args, **kwargs)
+
+  monkeypatch.setattr(ray, "_terminate_pending", spy_terminate_pending)
 
   outcome = {}
 
@@ -273,5 +284,8 @@ def test_run_local_recovers_when_a_rank_ignores_sigterm(tmp_path, monkeypatch) -
   thread.join(timeout=12)
 
   assert not thread.is_alive(), "the launcher stayed stuck shutting down a SIGTERM-ignoring rank"
+  assert received_grace == [
+    grace_seconds
+  ], (f"the launcher did not forward the grace constant: {received_grace}")
   assert isinstance(outcome["error"], SystemExit), repr(outcome["error"])
   assert "rank 0" in str(outcome["error"])
