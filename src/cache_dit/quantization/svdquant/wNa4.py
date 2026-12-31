@@ -308,6 +308,7 @@ from ..config import _SVDQ_RUNTIME_KERNELS
 from .lowrank import decompose_lowrank_residual
 from .packing import fp_quantize
 from .packing import swizzle_fp4_scales
+from .quantizer import compute_local_weight_span
 
 _CODEBOOKS = {
   1: (1.5, -1.5),
@@ -809,7 +810,11 @@ class SVDQW4A4Linear(nn.Module):
     """Quantize activations, run W4A4 GEMM, and restore the input rank."""
     return self._forward_plain(x, output)
 
-  def _forward_plain(self, x: torch.Tensor, output: torch.Tensor | None = None) -> torch.Tensor:
+  def _forward_plain(self,
+                     x: torch.Tensor,
+                     output: torch.Tensor | None = None,
+                     *,
+                     include_bias: bool = True) -> torch.Tensor:
     """Run forward on a plain local tensor."""
     if x.ndim < 2:
       raise ValueError(f"input must have shape [..., in_features], got {tuple(x.shape)}.")
@@ -827,8 +832,15 @@ class SVDQW4A4Linear(nn.Module):
       quantized_x, ascales, lora_act_out = self.quantize(x)
       use_direct_output = output is not None and output.shape == (quantized_x.shape[0],
                                                                   self._padded_out_features)
-      padded_output = self.forward_quant(quantized_x, ascales, lora_act_out,
-                                         output if use_direct_output else None)
+      direct_output = output if use_direct_output else None
+      if include_bias:
+        padded_output = self.forward_quant(quantized_x, ascales, lora_act_out, direct_output)
+      else:
+        padded_output = self.forward_quant(quantized_x,
+                                           ascales,
+                                           lora_act_out,
+                                           direct_output,
+                                           include_bias=False)
     logical_output = padded_output[:token_count]
     if self._needs_n_strip:
       logical_output = logical_output[:, :self.out_features]
@@ -971,10 +983,13 @@ class SVDQW4A4Linear(nn.Module):
     ascales: torch.Tensor,
     lora_act: torch.Tensor,
     output: torch.Tensor | None = None,
+    *,
+    include_bias: bool = True,
   ) -> torch.Tensor:
     """Run packed GEMM from pre-quantized activation tensors."""
     if self.runtime_kernel.startswith("flashinfer"):
       raise RuntimeError("FlashInfer owns the full chain; call forward instead.")
+    gemm_bias = self.bias if include_bias else None
     if self.runtime_kernel == "cute":
       if not self._cute_pack_ready:
         raise RuntimeError("The CuTe weight pack is not built.")
@@ -988,7 +1003,7 @@ class SVDQW4A4Linear(nn.Module):
         wscales=self.wscales if use_large_k else self._cute_wscales,
         lora_act_in=lora_act if self.rank > 0 else None,
         lora_up=(self.proj_up if use_large_k else self._cute_proj_up) if self.rank > 0 else None,
-        bias=self.bias if use_large_k else self._cute_bias,
+        bias=gemm_bias if use_large_k else (None if gemm_bias is None else self._cute_bias),
         wcscales=self.wcscales if use_large_k else self._cute_wcscales,
         runtime="cute",
         lora_layout=self.lora_layout,
@@ -1004,7 +1019,7 @@ class SVDQW4A4Linear(nn.Module):
                             wgt=self.qweight,
                             ascales=ascales,
                             wscales=self.wscales,
-                            bias=self.bias,
+                            bias=gemm_bias,
                             runtime="native",
                             lora_layout="native",
                             fp4=self.precision == "nvfp4",
@@ -1147,7 +1162,7 @@ class SVDQWNA4Linear(nn.Module):
       values = values + self.proj_up[:n].float() @ self.proj_down[:k].float().t()
     return values
 
-  def forward(self, x: torch.Tensor) -> torch.Tensor:
+  def forward(self, x: torch.Tensor, *, include_bias: bool = True) -> torch.Tensor:
     shape = x.shape
     rows = x.numel() // shape[-1]
     if rows == 0:
@@ -1185,7 +1200,7 @@ class SVDQWNA4Linear(nn.Module):
                          self.wscales.view(torch.float8_e4m3fn),
                          lora_act_in=lora_act if self.rank else None,
                          lora_up=self.proj_up if self.rank else None,
-                         bias=self.bias,
+                         bias=self.bias if include_bias else None,
                          wcscales=self.wcscales,
                          lora_layout="row_major",
                          runtime="cute")
@@ -1206,7 +1221,24 @@ def _quantize_linear(linear: nn.Linear,
                      device: str | torch.device | None = None,
                      calibrate_precision: str = "low",
                      stages: int | None = None,
-                     inner_group: int = 4) -> SVDQWNA4Linear:
+                     inner_group: int = 4,
+                     linear_cls: type[SVDQWNA4Linear] | None = None) -> SVDQWNA4Linear:
+  """Quantize one linear into packed W1/W2/W3 and instantiate `linear_cls` for it.
+
+  :param linear: Source floating-point linear layer.
+  :param bits: Stored bits per weight, 1, 2 or 3.
+  :param rank: Low-rank residual rank from the family rank table.
+  :param smooth_factor: Optional resolved per-input-channel smooth vector.
+  :param alpha: Weight-only smooth exponent used when `smooth_factor` is ``None``.
+  :param torch_dtype: Dtype of the packed module's floating-point tensors.
+  :param device: Target device for the packed module.
+  :param calibrate_precision: Precision policy for the low-rank decomposition.
+  :param stages: Weight scale stages, 2 or 3.
+  :param inner_group: K elements sharing one three-stage exponent, 2 or 4.
+  :param linear_cls: Optional runtime module class that accepts `bits` (used by legacy
+    tensor-parallel shard classes); defaults to the family class for `bits`.
+  :returns: The packed `SVDQWNA4Linear` instance.
+  """
   from .quantizer import _compute_weight_only_smooth_scale
   if stages is None:
     # W1/W2 require the third stage for usable precision; W3 is accurate enough at stage 2.
@@ -1216,15 +1248,26 @@ def _quantize_linear(linear: nn.Linear,
   if inner_group == 2 and (bits == 3 or stages != 3):
     raise ValueError("inner_group=2 is only supported for three-stage W1A4/W2A4.")
   device = torch.device(device or linear.weight.device)
-  module_type = {1: SVDQW1A4Linear, 2: SVDQW2A4Linear, 3: SVDQW3A4Linear}[bits]
-  module = module_type(linear.in_features,
-                       linear.out_features,
-                       rank=rank,
-                       bias=linear.bias is not None,
-                       torch_dtype=torch_dtype,
-                       device=device,
-                       stages=stages,
-                       inner_group=inner_group)
+  if linear_cls is None:
+    module_type = {1: SVDQW1A4Linear, 2: SVDQW2A4Linear, 3: SVDQW3A4Linear}[bits]
+    module = module_type(linear.in_features,
+                         linear.out_features,
+                         rank=rank,
+                         bias=linear.bias is not None,
+                         torch_dtype=torch_dtype,
+                         device=device,
+                         stages=stages,
+                         inner_group=inner_group)
+  else:
+    module = linear_cls(linear.in_features,
+                        linear.out_features,
+                        bits=bits,
+                        rank=rank,
+                        bias=linear.bias is not None,
+                        torch_dtype=torch_dtype,
+                        device=device,
+                        stages=stages,
+                        inner_group=inner_group)
   weight = linear.weight.detach().to(device=device, dtype=torch.float32)
   if smooth_factor is None:
     smooth = _compute_weight_only_smooth_scale(weight.abs().amax(dim=0),
@@ -1307,9 +1350,21 @@ def _quantize_svdq_wNa4(
   calibrate_precision: str = "low",
   stages: int | None = None,
   inner_group: int = 4,
+  linear_cls: type[SVDQWNA4Linear] | None = None,
+  colwise_tp_group=None,
+  precomputed_weight_span: torch.Tensor | None = None,
 ) -> SVDQWNA4Linear:
   """Quantize one Linear into packed W1/W2/W3, with DQ or activation-calibrated PTQ.
 
+  :param linear: Source floating-point linear layer.
+  :param bits: Stored bits per weight, 1, 2 or 3.
+  :param representative_activations: Optional calibration tensor(s) for the activation strategy.
+  :param rank: Low-rank correction rank from the family rank table.
+  :param alpha: SmoothQuant interpolation factor.
+  :param smooth_strategy: `"activation"`, `"identity"`, `"weight"` or `"weight_inv"`.
+  :param torch_dtype: Dtype of the packed module's floating-point tensors.
+  :param device: Target device for the packed module.
+  :param calibrate_precision: Precision policy for the low-rank decomposition.
   :param stages: Weight scale stages. ``None`` selects the production default:
     three stages for W1/W2, because their 2/4-level codebooks need the extra
     local exponent for usable precision, and two stages for W3, whose 3-bit
@@ -1317,6 +1372,13 @@ def _quantize_svdq_wNa4(
     also accepts ``3`` to opt into the per-8 one-bit table selector.
   :param inner_group: W1/W2 K elements sharing one three-stage exponent, 2 or
     4. W3 ignores it and uses a fixed per-8 selector.
+  :param linear_cls: Optional runtime module class that accepts `bits` (used by legacy
+    tensor-parallel shard classes); defaults to the family class for `bits`.
+  :param colwise_tp_group: Optional colwise TP process group used to MAX-reduce the weight span
+    so every rank derives the same smooth factor.
+  :param precomputed_weight_span: Optional already-reduced weight span that replaces the local
+    span computation and its collective.
+  :returns: The packed `SVDQWNA4Linear` instance.
   """
   from .quantizer import _compute_weight_only_smooth_scale
   from .quantizer import compute_smooth_scale
@@ -1329,6 +1391,16 @@ def _quantize_svdq_wNa4(
   device = torch.device(device or linear.weight.device)
   torch_dtype = torch.bfloat16 if torch_dtype is None else torch_dtype
   k = linear.in_features
+
+  def resolve_weight_span() -> torch.Tensor:
+    if precomputed_weight_span is not None:
+      return precomputed_weight_span.to(device=device, dtype=torch.float32)
+    return compute_local_weight_span(linear.weight,
+                                     precision=f"w{bits}a4",
+                                     math_dtype=torch.float32,
+                                     colwise_tp_group=colwise_tp_group,
+                                     device=device)
+
   if smooth_strategy == "activation":
     if representative_activations is None:
       raise ValueError("smooth_strategy='activation' requires representative activations.")
@@ -1340,7 +1412,7 @@ def _quantize_svdq_wNa4(
       flat = tensor.detach().reshape(-1, tensor.shape[-1]).to(device=device, dtype=torch.float32)
       current = flat.abs().amax(dim=0)
       span = current if span is None else torch.maximum(span, current)
-    weight_span = linear.weight.detach().to(device=device, dtype=torch.float32).abs().amax(dim=0)
+    weight_span = resolve_weight_span()
     smooth = compute_smooth_scale(span,
                                   weight_span,
                                   alpha=alpha,
@@ -1349,7 +1421,7 @@ def _quantize_svdq_wNa4(
   elif smooth_strategy == "identity":
     smooth = torch.ones(k, dtype=torch.float32, device=device)
   elif smooth_strategy in ("weight", "weight_inv"):
-    weight_span = linear.weight.detach().to(device=device, dtype=torch.float32).abs().amax(dim=0)
+    weight_span = resolve_weight_span()
     smooth = _compute_weight_only_smooth_scale(weight_span,
                                                alpha=alpha,
                                                inverse=smooth_strategy == "weight_inv",
@@ -1365,7 +1437,8 @@ def _quantize_svdq_wNa4(
                           device=device,
                           calibrate_precision=calibrate_precision,
                           stages=stages,
-                          inner_group=inner_group)
+                          inner_group=inner_group,
+                          linear_cls=linear_cls)
 
 
 def _quantize_svdq_w1a4(linear, representative_activations=None, **kwargs):
@@ -1497,6 +1570,7 @@ def _quantize_svdq_w4a4(module: nn.Module, quantize_config: QuantizeConfig) -> n
 
     sync_normalization_record(module, reason="svdq_quantize")
   if not is_dq or quantize_config.serialize_to is not None:
+    local_shard = bool(getattr(quantize_config, "_tp_baked_local_shards", False))
     writer_rank = _save_quantized_module(
       module,
       serialize_to=quantize_config.serialize_to,
@@ -1505,6 +1579,7 @@ def _quantize_svdq_w4a4(module: nn.Module, quantize_config: QuantizeConfig) -> n
       precision=context.precision,
       quantized_layer_names=quantized_layer_names,
       svdq_kwargs=context.svdq_kwargs,
+      local_shard=local_shard,
     )
     if writer_rank:
       _save_quant_config_snapshot(
@@ -1520,6 +1595,7 @@ def _quantize_svdq_w4a4(module: nn.Module, quantize_config: QuantizeConfig) -> n
           backend=quantize_config.backend,
         ),
         checkpoint_path=quantize_config.serialize_to,
+        all_ranks=local_shard,
       )
   module.train(was_training)
   _log_quantize_summary(
@@ -1536,22 +1612,16 @@ def _quantize_svdq_w4a4(module: nn.Module, quantize_config: QuantizeConfig) -> n
 
 def _get_svdq_wNa4_quantizer(precision: str):
   """Return the module-level quantizer for any A4 manifest precision or alias."""
-  from .wNaN import _quantize_svdq_wNaN
+  from .dtensor import quantize_svdq_packed_a4_module
 
   quantizers = {
     # INT4/NVFP4 are encoding aliases; W4A4 is the weight/activation semantic name.
-    "int4":
-    _quantize_svdq_w4a4,
-    "nvfp4":
-    _quantize_svdq_w4a4,
-    "w4a4":
-    _quantize_svdq_w4a4,
-    "w1a4":
-    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w1a4, precision="w1a4"),
-    "w2a4":
-    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w2a4, precision="w2a4"),
-    "w3a4":
-    functools.partial(_quantize_svdq_wNaN, quantize_linear=_quantize_svdq_w3a4, precision="w3a4"),
+    "int4": _quantize_svdq_w4a4,
+    "nvfp4": _quantize_svdq_w4a4,
+    "w4a4": _quantize_svdq_w4a4,
+    "w1a4": functools.partial(quantize_svdq_packed_a4_module, precision="w1a4"),
+    "w2a4": functools.partial(quantize_svdq_packed_a4_module, precision="w2a4"),
+    "w3a4": functools.partial(quantize_svdq_packed_a4_module, precision="w3a4"),
   }
   try:
     return quantizers[precision]

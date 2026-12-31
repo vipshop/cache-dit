@@ -10,7 +10,6 @@ import torch.distributed as dist
 from torch import nn
 import torch.nn.functional as F
 
-from ..config import _SVDQ_PACKED_A4_RANKS
 from ..config import _SVDQ_RUNTIME_KERNELS
 from .lowrank import decompose_lowrank_residual
 from .packing import adapt_svdq_module_state_dict
@@ -21,6 +20,7 @@ CalibrationInputs = torch.Tensor | tp.Iterable[torch.Tensor]
 
 __all__ = [
   "CalibrationInputs",
+  "compute_local_weight_span",
   "compute_smooth_scale",
   "standardize_calibration_activations",
   "validate_linear_geometry",
@@ -40,8 +40,10 @@ def _normalize_svdq_precision(precision: str) -> str:
   if not isinstance(precision, str):
     raise TypeError(f"precision must be a str, got {type(precision)}.")
   normalized = precision.lower()
+  if normalized == "w8a8":
+    return "fp8"
   if normalized not in {"int4", "nvfp4", "fp8", "w4a8", "w6a6", "fp6", "w1a4", "w2a4", "w3a4"}:
-    raise ValueError("precision must be 'int4', 'nvfp4', 'fp8', 'w4a8', 'w6a6', 'fp6', "
+    raise ValueError("precision must be 'int4', 'nvfp4', 'fp8', 'w8a8', 'w4a8', 'w6a6', 'fp6', "
                      f"'w1a4', 'w2a4' or 'w3a4', got {precision!r}.")
   return normalized
 
@@ -96,48 +98,27 @@ def validate_linear_geometry(
   rank: int,
   precision: str = "int4",
 ) -> None:
-  """Validate that a linear layer fits the migrated SVDQ W4A4 runtime.
+  """Validate that a linear layer carries a rank legal for its SVDQ family.
+
+  The allowed ranks come from the single `config.SVDQ_FAMILY_RANKS` authority, so
+  configuration validation and per-layer selection never disagree.
 
   :param in_features: Logical input width of the candidate linear layer.
   :param out_features: Logical output width of the candidate linear layer.
   :param rank: Requested low-rank residual rank.
   :param precision: Weight format requested by the quantizer.
 
-  :raises NotImplementedError: If `precision` is not supported by the minimal SVDQ
-    quantizer.
-  :raises ValueError: If the geometry or low-rank rank is incompatible with the W4A4
-    packer/runtime contract.
+  :raises NotImplementedError: If `precision` is not a supported SVDQ precision.
+  :raises ValueError: If `rank` is not listed for the resolved family.
   """
 
   precision = _normalize_svdq_precision(precision)
-  if precision in _SVDQ_PACKED_A4_RANKS:
-    allowed_ranks = _SVDQ_PACKED_A4_RANKS[precision]
-    if rank not in allowed_ranks:
-      raise ValueError(f"The SVDQ-{precision.upper()} runtime requires rank "
-                       f"{allowed_ranks}, got {rank}.")
-    return
-  if precision in ("fp8", "w4a8", "w6a6", "fp6"):
-    if rank not in (0, 32, 64, 128):
-      raise ValueError(f"The SVDQ-{precision.upper()} runtime requires rank 0, 32, 64 or 128, "
-                       f"got {rank}.")
-    return
-  if precision in ("int4", "nvfp4"):
-    # The CuTe W4A4 launcher accepts up to 32 rank groups because packed W1/W2 share it. Keep the
-    # public INT4/NVFP4 surface at the producer's shipped schedule instead of exposing r144..r512.
-    supported = (0, 16, 32, 48, 64, 80, 96, 112, 128, 256)
-    if rank not in supported:
-      raise ValueError(
-        f"The SVDQ-{precision.upper()} runtime requires rank {supported}, got {rank}.")
-    return
-  group_size = _resolve_svdq_group_size(precision)
-  if in_features % group_size != 0:
-    raise ValueError(
-      f"{precision.upper()} SVDQuant requires in_features divisible by {group_size}, got {in_features}."
-    )
-  if rank < 0:
-    raise ValueError(f"rank must be non-negative, got {rank}.")
-  if rank != 0 and rank % 16 != 0:
-    raise ValueError(f"The migrated W4A4 runtime requires rank 0 or a multiple of 16, got {rank}.")
+  from ..config import SVDQ_FAMILY_RANKS
+
+  allowed_ranks = SVDQ_FAMILY_RANKS[precision]
+  if rank not in allowed_ranks:
+    raise ValueError(f"The SVDQ-{precision.upper()} runtime requires rank {allowed_ranks}, "
+                     f"got {rank}.")
 
 
 def _pad_to_multiple_128(x: int) -> int:
@@ -969,15 +950,50 @@ def _compute_activation_span(
   return activation_span
 
 
+def compute_local_weight_span(
+  weight: torch.Tensor,
+  *,
+  precision: str | None = None,
+  math_dtype: torch.dtype = torch.float32,
+  colwise_tp_group: dist.ProcessGroup | None = None,
+  device: torch.device | str | None = None,
+) -> torch.Tensor:
+  """Return the per-input-channel weight maxima of one local weight slab.
+
+  The dtype of the reduction follows each family's shipped measurement rule: W4A4
+  (`int4`/`nvfp4`) reduces in the calibration `math_dtype`, while every A8 and packed-A4
+  format always reduces in `float32`. A colwise TP layer owns a folded output shard whose
+  input channels are replicated across the group, so the span is MAX-reduced over the
+  group; that keeps the derived `smooth_factor` shared by every rank instead of leaving
+  each rank with a rank-local factor beside replicated activations.
+
+  :param weight: Local floating-point weight slab with shape `[out, in]`.
+  :param precision: SVDQ precision spelling, or ``None`` to keep the `math_dtype` rule.
+  :param math_dtype: Calibration math dtype used by the W4A4 family rule.
+  :param colwise_tp_group: Optional process group whose ranks hold folded output shards.
+  :param device: Optional device for the reduction; defaults to `weight.device`.
+  :returns: A 1-D span tensor with one entry per local input channel.
+  """
+
+  normalized = None if precision is None else _normalize_svdq_precision(precision)
+  span_dtype = math_dtype if normalized in (None, "int4", "nvfp4") else torch.float32
+  resolved_device = weight.device if device is None else device
+  span = weight.detach().to(device=resolved_device, dtype=span_dtype).abs().amax(dim=0)
+  if colwise_tp_group is not None and dist.is_initialized():
+    dist.all_reduce(span, op=dist.ReduceOp.MAX, group=colwise_tp_group)
+  return span
+
+
 def _compute_weight_span(
   weight: torch.Tensor,
   math_dtype: torch.dtype,
   colwise_tp_group: dist.ProcessGroup | None = None,
 ) -> torch.Tensor:
-  weight_span = weight.to(dtype=math_dtype).abs().amax(dim=0)
-  if colwise_tp_group is not None and dist.is_initialized():
-    dist.all_reduce(weight_span, op=dist.ReduceOp.MAX, group=colwise_tp_group)
-  return weight_span
+  return compute_local_weight_span(
+    weight,
+    math_dtype=math_dtype,
+    colwise_tp_group=colwise_tp_group,
+  )
 
 
 @torch.inference_mode()
@@ -993,6 +1009,7 @@ def _resolve_svdq_smooth_scale(
   torch_dtype: torch.dtype,
   math_dtype: torch.dtype,
   colwise_tp_group: dist.ProcessGroup | None = None,
+  precomputed_weight_span: torch.Tensor | None = None,
 ) -> torch.Tensor:
   """Resolve the per-input-channel smoothing factor for PTQ or DQ.
 
@@ -1009,6 +1026,9 @@ def _resolve_svdq_smooth_scale(
   :param device: Target device for the returned smooth factor.
   :param torch_dtype: Output dtype for the returned smooth factor.
   :param math_dtype: Intermediate dtype for span reductions and PTQ smoothing.
+  :param colwise_tp_group: Optional colwise TP group used to MAX-reduce the weight span.
+  :param precomputed_weight_span: Optional already-reduced weight span that replaces the local
+    computation and any collective.
   :returns: A per-input-channel smoothing factor with shape `[in_features]`.
   """
 
@@ -1024,10 +1044,15 @@ def _resolve_svdq_smooth_scale(
   if smooth_strategy == "identity":
     return torch.ones(in_features, device=device, dtype=torch_dtype)
 
+  def resolve_weight_span() -> torch.Tensor:
+    if precomputed_weight_span is not None:
+      return precomputed_weight_span.to(device=device, dtype=math_dtype)
+    return _compute_weight_span(weight, math_dtype, colwise_tp_group)
+
   if smooth_strategy == "weight":
     if quant_mode != "dq":
       raise ValueError("Weight-only SVDQ smoothing is currently only supported for DQ workflows.")
-    weight_span = _compute_weight_span(weight, math_dtype, colwise_tp_group)
+    weight_span = resolve_weight_span()
     return _compute_weight_only_smooth_scale(
       weight_span,
       alpha=alpha,
@@ -1039,7 +1064,7 @@ def _resolve_svdq_smooth_scale(
     if quant_mode != "dq":
       raise ValueError(
         "Weight-inverse SVDQ smoothing is currently only supported for DQ workflows.")
-    weight_span = _compute_weight_span(weight, math_dtype, colwise_tp_group)
+    weight_span = resolve_weight_span()
     return _compute_weight_only_smooth_scale(
       weight_span,
       alpha=alpha,
@@ -1059,7 +1084,7 @@ def _resolve_svdq_smooth_scale(
                      f"got shape {tuple(activation_span.shape)} for in_features={in_features}.")
 
   activation_span = activation_span.to(device=device, dtype=math_dtype)
-  weight_span = _compute_weight_span(weight, math_dtype, colwise_tp_group)
+  weight_span = resolve_weight_span()
   return compute_smooth_scale(
     activation_span,
     weight_span,
@@ -1114,6 +1139,7 @@ def _quantize_from_smooth_scale(
   runtime_kernel: str | None = None,
   lora_layout: str | None = None,
   svd_refine_iters: int = 0,
+  smooth_pre_sliced: bool = False,
 ) -> SVDQW4A4Linear | dict[str, torch.Tensor]:
   """Quantize a linear layer from an explicitly resolved runtime smooth vector."""
 
@@ -1143,19 +1169,24 @@ def _quantize_from_smooth_scale(
     precision=precision,
   )
 
-  if smooth_scale.ndim != 1 or smooth_scale.shape[0] != linear.in_features:
-    raise ValueError("smooth_scale must be a 1D tensor with length equal to linear.in_features, "
-                     f"got shape {tuple(smooth_scale.shape)} for in_features={linear.in_features}.")
+  if smooth_scale.ndim != 1 or smooth_scale.shape[0] != (local_in_features if smooth_pre_sliced else
+                                                         linear.in_features):
+    expected_length = local_in_features if smooth_pre_sliced else linear.in_features
+    raise ValueError("smooth_scale must be a 1D tensor with length equal to the source linear's "
+                     f"in_features ({expected_length}), got shape {tuple(smooth_scale.shape)}.")
 
   if smooth_scale_orig is None:
     smooth_scale_orig = smooth_scale
-  if smooth_scale_orig.ndim != 1 or smooth_scale_orig.shape[0] != linear.in_features:
+  if smooth_scale_orig.ndim != 1 or smooth_scale_orig.shape[0] != (
+      local_in_features if smooth_pre_sliced else linear.in_features):
+    expected_length = local_in_features if smooth_pre_sliced else linear.in_features
     raise ValueError(
-      "smooth_scale_orig must be a 1D tensor with length equal to linear.in_features, "
-      f"got shape {tuple(smooth_scale_orig.shape)} for in_features={linear.in_features}.")
+      "smooth_scale_orig must be a 1D tensor with length equal to the source linear's "
+      f"in_features ({expected_length}), got shape {tuple(smooth_scale_orig.shape)}.")
 
-  smooth_scale = SVDQW4A4ShardLinear.slice_input(smooth_scale, tp_info)
-  smooth_scale_orig = SVDQW4A4ShardLinear.slice_input(smooth_scale_orig, tp_info)
+  if not smooth_pre_sliced:
+    smooth_scale = SVDQW4A4ShardLinear.slice_input(smooth_scale, tp_info)
+    smooth_scale_orig = SVDQW4A4ShardLinear.slice_input(smooth_scale_orig, tp_info)
   smooth_scale = _repair_invalid_scale(smooth_scale.to(device=device, dtype=torch_dtype))
   smooth_scale_orig = _repair_invalid_scale(smooth_scale_orig.to(device=device, dtype=torch_dtype))
 
@@ -1298,6 +1329,7 @@ def _quantize_from_activation_span(
   lora_layout: str | None = None,
   svd_refine_iters: int = 0,
   colwise_tp_group: dist.ProcessGroup | None = None,
+  precomputed_weight_span: torch.Tensor | None = None,
 ) -> SVDQW4A4Linear | dict[str, torch.Tensor]:
   """Quantize a linear layer from either PTQ activation spans or DQ mode.
 
@@ -1335,6 +1367,10 @@ def _quantize_from_activation_span(
     instantiated `SVDQW4A4Linear` module.
   :param lora_layout: LoRA-down layout to bind into the instantiated
     `SVDQW4A4Linear` module; `row_major` requires `runtime_kernel="cute"`.
+  :param colwise_tp_group: Optional colwise TP process group whose ranks hold folded output
+    shards; the weight span is MAX-reduced over it so every rank derives the same smooth factor.
+  :param precomputed_weight_span: Optional already-reduced weight span that replaces the local
+    span computation and its collective.
   :returns: Either a ready-to-load SVDQ module state dict or an instantiated
     `SVDQW4A4Linear`.
   """
@@ -1350,7 +1386,11 @@ def _quantize_from_activation_span(
   from .dtensor import SVDQW4A4ShardLinear
 
   local_weight, tp_info = SVDQW4A4ShardLinear.resolve_local(linear.weight)
+  if colwise_tp_group is None and tp_info is not None and tp_info.is_colwise:
+    # Legacy DTensor colwise layers own a folded output shard with replicated input channels.
+    colwise_tp_group = tp_info.group
   weight = local_weight.detach().to(device=device, dtype=torch_dtype)
+  local_in_features = int(weight.shape[1])
   validate_linear_geometry(
     int(weight.shape[1]),
     int(weight.shape[0]),
@@ -1358,18 +1398,23 @@ def _quantize_from_activation_span(
     precision=precision,
   )
   if activation_span is not None:
-    activation_span = SVDQW4A4ShardLinear.slice_input(activation_span, tp_info)
+    activation_span = SVDQW4A4ShardLinear.slice_input(
+      activation_span,
+      tp_info,
+      full_in_features=linear.in_features,
+    )
   smooth_scale = _resolve_svdq_smooth_scale(
     weight,
     activation_span,
     quant_mode=quant_mode,
     smooth_strategy=smooth_strategy,
-    in_features=linear.in_features,
+    in_features=local_in_features,
     alpha=alpha,
     device=device,
     torch_dtype=torch_dtype,
     math_dtype=math_dtype,
     colwise_tp_group=colwise_tp_group,
+    precomputed_weight_span=precomputed_weight_span,
   )
   return _quantize_from_smooth_scale(
     linear,
@@ -1387,6 +1432,7 @@ def _quantize_from_activation_span(
     lora_layout=lora_layout,
     svd_refine_iters=svd_refine_iters,
     tp_info=tp_info,
+    smooth_pre_sliced=tp_info is not None and tp_info.is_rowwise,
   )
 
 

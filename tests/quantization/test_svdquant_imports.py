@@ -153,7 +153,12 @@ def test_svdq_tp_state_dict_rules_cover_lowrank_and_nvfp4_cases() -> None:
   assert _svdq_rule_for_mode("rowwise", "wscales") == ("cat", 0)
   assert _svdq_rule_for_mode("rowwise", "proj_down") == ("cat", 0)
   assert _svdq_rule_for_mode("rowwise", "proj_up") == ("stack", 0)
-  assert _svdq_rule_for_mode("rowwise", "wcscales") == ("replicate", None)
+  # nvfp4 per-output-channel coarse scales depend on the rank-local K slab, so a rowwise gather
+  # keeps one copy per rank; colwise shards share one MAX-reduced weight span, which makes the
+  # smooth factors true replicates.
+  assert _svdq_rule_for_mode("rowwise", "wcscales") == ("stack", 0)
+  assert _svdq_rule_for_mode("colwise", "smooth_factor") == ("replicate", None)
+  assert _svdq_rule_for_mode("colwise", "smooth_factor_orig") == ("replicate", None)
   assert _svdq_rule_for_mode("rowwise", "wtscale") == ("replicate", None)
 
   # RowParallelLinear pads unaligned outer bias on gather and slices back to out_features on load.

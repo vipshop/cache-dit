@@ -1,4 +1,6 @@
 """Shared SVDQ module quantization flow and public all-precision entry."""
+import functools
+
 import torch
 from torch import nn
 
@@ -7,6 +9,16 @@ from ...logger import init_logger
 from ...utils import check_quantized
 
 logger = init_logger(__name__)
+
+
+def _is_colwise_tp_layer(target: nn.Module) -> tuple[bool, object]:
+  """Return whether `target` is a native colwise TP wrapper and its process group."""
+
+  from ...distributed.tensor_parallel.layers import ColumnParallelLinear
+
+  if not isinstance(target, ColumnParallelLinear) or target.runtime.tp_size <= 1:
+    return False, None
+  return True, target.runtime.tp_group
 
 
 def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
@@ -42,16 +54,6 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
   from .ptq import _save_quantized_module
 
   context = SVDQPTQContext.from_config(module, quantize_config)
-  has_tp_candidate = any(
-    isinstance(_get_named_submodule(module, name), TensorParallelLinear)
-    for name in context.candidate_layer_names)
-  if has_tp_candidate and precision not in ("fp8", "w8a8"):
-    # TODO(tp-sp): support TP-sharded quantization for non-W8A8 SVDQ formats (W4A8/W6A6/W1-3A4).
-    raise NotImplementedError(
-      f"SVDQ-{precision.upper()} quantization does not support tensor-parallel layers.")
-  if (has_tp_candidate and quantize_config.serialize_to is not None and precision != "fp8"):
-    raise NotImplementedError(
-      f"SVDQ-{precision.upper()} checkpoint serialization does not support TP layers.")
   kwargs = context.svdq_kwargs
   quantize_device = _resolve_svdq_quantize_device(module, kwargs)
   is_dq = quantize_config.is_svdq_dq()
@@ -70,10 +72,11 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
     raise ValueError(f"SVDQ-{precision} does not support the few_shot smooth strategy.")
   calibrate_precision = kwargs.get("calibrate_precision", "low")
   format_kwargs = {}
-  if precision in ("w1a4", "w2a4"):
-    format_kwargs["stages"] = int(kwargs["packed_a4_stages"]) if "packed_a4_stages" in kwargs else 3
-    format_kwargs["inner_group"] = (int(kwargs["packed_a4_inner_group"])
-                                    if "packed_a4_inner_group" in kwargs else 4)
+  if precision in ("w1a4", "w2a4", "w3a4"):
+    # W1/W2 resolve an omitted stage count to 3 and W3 to 2 inside QuantizeConfig; forward the
+    # resolved values so every packed family keeps the stages its config validated.
+    format_kwargs["stages"] = int(kwargs["packed_a4_stages"])
+    format_kwargs["inner_group"] = int(kwargs["packed_a4_inner_group"])
 
   captured: dict[str, torch.Tensor] = {}
   if not is_dq:
@@ -82,10 +85,11 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
                        "variant for data-free quantization.")
 
     def make_hook(layer_name: str):
+      from .ptq import _localize_calibration_input
 
       def hook(_layer, args):
         if args and isinstance(args[0], torch.Tensor):
-          value = args[0].detach()
+          value = _localize_calibration_input(args[0]).detach()
           span = value.abs().reshape(-1, value.shape[-1]).amax(dim=0)
           captured[layer_name] = span if layer_name not in captured else torch.maximum(
             captured[layer_name], span)
@@ -112,6 +116,9 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
     target = _get_named_submodule(module, name)
     is_tp = isinstance(target, TensorParallelLinear)
     linear = target.linear if is_tp else target
+    is_colwise, colwise_tp_group = _is_colwise_tp_layer(target)
+    if not is_colwise:
+      colwise_tp_group = None
     packed = quantize_linear(linear,
                              captured.get(name),
                              rank=context.rank,
@@ -119,6 +126,7 @@ def _quantize_svdq_wNaN(module: nn.Module, quantize_config, quantize_linear,
                              torch_dtype=linear.weight.dtype,
                              device=quantize_device,
                              calibrate_precision=calibrate_precision,
+                             colwise_tp_group=colwise_tp_group,
                              **format_kwargs)
     if is_tp:
       target.replace_local_linear(packed)
@@ -197,10 +205,14 @@ def quantize_svdq_wNaN(module: nn.Module, quantize_config) -> nn.Module:
   :returns: The module with eligible layers replaced by their SVDQ runtime modules.
   """
   precision = quantize_config.get_svdq_precision()
-  if precision in ("int4", "nvfp4", "w4a4", "w1a4", "w2a4", "w3a4"):
+  if precision in ("int4", "nvfp4", "w4a4"):
     from .wNa4 import _get_svdq_wNa4_quantizer
     quantize_module = _get_svdq_wNa4_quantizer(precision)
-  elif precision in ("fp8", "w8a8", "w4a8"):
+  elif precision in ("w1a4", "w2a4", "w3a4"):
+    from .dtensor import quantize_svdq_packed_a4_module
+
+    quantize_module = functools.partial(quantize_svdq_packed_a4_module, precision=precision)
+  elif precision in ("fp8", "w4a8"):
     from .wNa8 import _get_svdq_wNa8_quantizer
     quantize_module = _get_svdq_wNa8_quantizer(precision)
   elif precision in ("w6a6", "fp6"):
