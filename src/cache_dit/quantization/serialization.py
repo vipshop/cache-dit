@@ -17,6 +17,7 @@ from torch import nn
 from ..logger import init_logger
 from .backend import QuantizeBackend
 from .config import QuantizeConfig
+from .streaming import geometry as _geometry
 
 logger = init_logger(__name__)
 
@@ -288,15 +289,23 @@ def _save_component_config(component: nn.Module, config_dir: Path) -> None:
 
 
 def _save_component_config_value(component: nn.Module, config: Any, config_dir: Path) -> None:
-  internal = getattr(component, "_internal_dict", None)
-  if internal is None:
-    _save_component_config(component, config_dir)
+  if callable(getattr(component, "save_config", None)) and hasattr(component, "_internal_dict"):
+    internal = component._internal_dict
+    try:
+      component._internal_dict = config
+      _save_component_config(component, config_dir)
+    finally:
+      component._internal_dict = internal
     return
-  try:
-    component._internal_dict = config
-    _save_component_config(component, config_dir)
-  finally:
-    component._internal_dict = internal
+  if hasattr(component, "config"):
+    original = component.config
+    try:
+      component.config = config
+      _save_component_config(component, config_dir)
+    finally:
+      component.config = original
+    return
+  _save_component_config(component, config_dir)
 
 
 def _load_component_config(cls: type, config_path: Path) -> Any:
@@ -490,19 +499,17 @@ def _local_native_shell(name: str, layer: Mapping[str, str], shell_linear: nn.Li
   full_in = int((spec or {}).get("full_in_features") or getattr(shell_linear, "in_features", 0))
   full_out = int((spec or {}).get("full_out_features") or getattr(shell_linear, "out_features", 0))
   tp_size = max(int(tp_plan.get("tp_size", 1) or 1), 1)
-  from ..distributed.tensor_parallel.layers import local_chunk_bounds
-
-  normalized = str(mode).lower()
-  if normalized in ("col", "colwise", "shard0"):
-    local_in = full_in
-    local_out = local_chunk_bounds(full_out, tp_size, tp_rank)[1]
-  elif normalized in ("row", "rowwise", "shard1"):
-    local_in = local_chunk_bounds(full_in, tp_size, tp_rank)[1]
-    local_out = full_out
-  elif normalized == "replicate":
-    local_in, local_out = full_in, full_out
-  else:
-    raise ValueError(f"Unsupported native TP shard mode {mode!r} for layer {name!r}.")
+  try:
+    local_in, local_out = _geometry.local_linear_shape(
+      str(mode),
+      spec,
+      tp_size,
+      tp_rank,
+      full_in=full_in,
+      full_out=full_out,
+    )
+  except ValueError as exc:
+    raise ValueError(f"Unsupported native TP shard mode {mode!r} for layer {name!r}.") from exc
   if local_in <= 0 or local_out <= 0:
     raise ValueError(f"Invalid local shard geometry for {name!r}: local_in={local_in}, "
                      f"local_out={local_out}.")
@@ -569,6 +576,199 @@ def _component_load_device(module: nn.Module) -> torch.device:
   return torch.device("cpu")
 
 
+def _replace_tp_bf16_shells(
+  module: nn.Module,
+  layers: Mapping[str, Mapping[str, str]],
+  tp_plan: Mapping[str, Any] | None,
+  tp_rank: int,
+) -> nn.Module:
+  """Rewrite unquantized sharded ``nn.Linear`` layers into local meta shells."""
+
+  if tp_plan is None:
+    return module
+  plan_layers: dict[str, Mapping[str, Any]] = dict(tp_plan.get("layers") or {})
+  for fused in tp_plan.get("fused_projections") or ():
+    target_path = fused.get("target_path")
+    if target_path and str(fused.get("mode", "col")) != "replicate":
+      plan_layers.setdefault(str(target_path), fused)
+  for path, raw_layer in plan_layers.items():
+    if path in layers:
+      continue
+    try:
+      mode = _geometry.normalize_shard_mode(raw_layer.get("mode"))
+    except ValueError:
+      continue
+    if mode == "replicate":
+      continue
+    if not path:
+      if isinstance(module, nn.Linear):
+        module = _local_native_shell("", {"tp_mode": str(raw_layer.get("mode"))}, module, tp_plan,
+                                     tp_rank)
+      continue
+    try:
+      target = module.get_submodule(path)
+    except AttributeError:
+      continue
+    if not isinstance(target, nn.Linear):
+      continue
+    parent_name, _, child_name = path.rpartition(".")
+    parent = module.get_submodule(parent_name) if parent_name else module
+    setattr(
+      parent, child_name,
+      _local_native_shell(path, {"tp_mode": str(raw_layer.get("mode"))}, target, tp_plan, tp_rank))
+  return module
+
+
+def _tp_saved_key_mapping(module: nn.Module, tp_plan: Mapping[str, Any] | None) -> dict[str, str]:
+  """Map saved wrapper keys (``*.linear.weight``) to local ``nn.Linear`` shell keys."""
+
+  if tp_plan is None:
+    return {}
+  paths = set((tp_plan.get("layers") or {}).keys())
+  paths.update(
+    str(fused.get("target_path")) for fused in (tp_plan.get("fused_projections") or ())
+    if fused.get("target_path"))
+  mapping: dict[str, str] = {}
+  for path in paths:
+    if not path:
+      if isinstance(module, nn.Linear):
+        mapping["linear.weight"] = "weight"
+        mapping["linear.bias"] = "bias"
+      continue
+    try:
+      target = module.get_submodule(path)
+    except AttributeError:
+      continue
+    if not isinstance(target, nn.Linear):
+      continue
+    mapping[f"{path}.linear.weight"] = f"{path}.weight"
+    mapping[f"{path}.linear.bias"] = f"{path}.bias"
+  return mapping
+
+
+def _assign_streaming_native_tensor(
+  module: nn.Module,
+  key: str,
+  tensor: torch.Tensor,
+  buffer_layers: Mapping[str, tuple[str, str]],
+  storage_dtypes: Mapping[str, str],
+) -> None:
+  if key in buffer_layers:
+    name, buffer_name = buffer_layers[key]
+    if storage_dtypes.get(key) == str(torch.float4_e2m1fn_x2):
+      tensor = tensor.view(torch.float4_e2m1fn_x2)
+    submodule = module if not name else module.get_submodule(name)
+    target = getattr(submodule, buffer_name)
+    if tensor.shape != target.shape or tensor.dtype != target.dtype:
+      raise ValueError(f"Native buffer {key!r} has shape/dtype {tensor.shape}/{tensor.dtype}, "
+                       f"expected {target.shape}/{target.dtype}.")
+    setattr(submodule, buffer_name, tensor)
+    return
+  parent_name, _, child_name = key.rpartition(".")
+  parent = module.get_submodule(parent_name) if parent_name else module
+  tensor = tensor.detach()
+  if child_name in parent._parameters:
+    parent._parameters[child_name] = nn.Parameter(tensor, requires_grad=False)
+  elif child_name in parent._buffers:
+    parent._buffers[child_name] = tensor
+  else:
+    raise ValueError(f"Native checkpoint entry {key!r} does not match a parameter or buffer.")
+
+
+def _validate_streaming_native_entry(
+  module: nn.Module,
+  key: str,
+  meta: Mapping[str, Any],
+  buffer_layers: Mapping[str, tuple[str, str]],
+  storage_dtypes: Mapping[str, str],
+  target_state: Mapping[str, torch.Tensor],
+) -> None:
+  shape = tuple(int(dim) for dim in meta["shape"])
+  stored_dtype = str(meta["dtype"])
+  if key in buffer_layers:
+    name, buffer_name = buffer_layers[key]
+    submodule = module if not name else module.get_submodule(name)
+    target = getattr(submodule, buffer_name)
+    if storage_dtypes.get(key) == str(torch.float4_e2m1fn_x2):
+      if stored_dtype != str(torch.uint8):
+        raise ValueError(f"Native buffer {key!r} has stored dtype {stored_dtype!r}, expected "
+                         f"{torch.uint8} for packed float4 storage.")
+      logical_dtype = str(torch.float4_e2m1fn_x2)
+    else:
+      logical_dtype = stored_dtype
+    if shape != tuple(int(dim) for dim in target.shape) or logical_dtype != str(target.dtype):
+      raise ValueError(f"Native buffer {key!r} has shape/dtype {shape}/{logical_dtype}, expected "
+                       f"{tuple(target.shape)}/{target.dtype}.")
+    return
+  target = target_state.get(key)
+  if target is None:
+    return
+  expected_dtype = str(torch.bfloat16) if target.is_floating_point() else str(target.dtype)
+  if shape != tuple(int(dim) for dim in target.shape) or stored_dtype != expected_dtype:
+    raise ValueError(f"Native checkpoint tensor {key!r} has shape/dtype {shape}/{stored_dtype}, "
+                     f"expected {tuple(target.shape)}/{expected_dtype}.")
+
+
+def _load_streaming_native_tensors(
+  module: nn.Module,
+  component_dir: Path,
+  manifest: Mapping[str, Any],
+  expected: set[str],
+  buffer_layers: Mapping[str, tuple[str, str]],
+  key_map: Mapping[str, str],
+  storage_dtypes: Mapping[str, str],
+) -> None:
+  from safetensors import safe_open
+
+  from .streaming.journal import _validate_streaming_spec_metadata
+  from .streaming.writer import verify_streaming_tensor_sha256
+
+  # Validate every key and its metadata before mutating the shell. Hashing is deferred to the
+  # assignment pass below so each tensor is read exactly once, never skipped.
+  index = _validate_streaming_spec_metadata(manifest, component_dir)
+  weight_files = list(manifest["streaming"]["weight_files"])
+  normalized: dict[str, tuple[str, Mapping[str, Any]]] = {}
+  for raw_key, meta in index["tensors"].items():
+    mapped = key_map.get(raw_key, raw_key)
+    if mapped in normalized:
+      raise ValueError(f"Native checkpoint maps multiple tensors to {mapped!r}.")
+    normalized[mapped] = (raw_key, meta)
+  required = expected | set(buffer_layers)
+  missing = required - set(normalized)
+  unexpected = set(normalized) - required
+  if missing:
+    raise ValueError(f"Native checkpoint is missing tensors: {sorted(missing)[:8]}")
+  if unexpected:
+    raise ValueError(f"Native checkpoint has unexpected tensors: {sorted(unexpected)[:8]}")
+  target_state = module.state_dict()
+  for key, (_, meta) in normalized.items():
+    _validate_streaming_native_entry(module, key, meta, buffer_layers, storage_dtypes, target_state)
+  index_files = {entry["name"]: entry["keys"] for entry in index["files"]}
+  from .native_guard import native_component_load
+
+  with native_component_load():
+    hashed: set[str] = set()
+    for file_name in weight_files:
+      file_path = component_dir / file_name
+      with safe_open(str(file_path), framework="pt", device="cpu") as handle:
+        for raw_key in index_files[file_name]:
+          mapped = key_map.get(raw_key, raw_key)
+          tensor = verify_streaming_tensor_sha256(
+            handle,
+            raw_key,
+            index["tensors"][raw_key]["sha256"],
+            context=f"Streaming weight file {file_path} tensor",
+          )
+          hashed.add(raw_key)
+          _assign_streaming_native_tensor(module, mapped, tensor, buffer_layers, storage_dtypes)
+          del tensor
+    expected_hashed = set(index["tensors"])
+    if hashed != expected_hashed:
+      raise ValueError(f"Streaming native load did not hash every indexed tensor: "
+                       f"missing={sorted(expected_hashed - hashed)[:8]}, "
+                       f"unexpected={sorted(hashed - expected_hashed)[:8]}")
+
+
 def _load_native_component(
   module: nn.Module,
   component_dir: Path,
@@ -610,9 +810,8 @@ def _load_native_component(
     _validate_auto_precision_native_layers(manifest)
   tp_plan = manifest.get("tp_plan") if assign_local else None
   module = _replace_native_layers(module, layers, tp_plan=tp_plan, tp_rank=tp_rank)
-  weights_path = component_dir / str(manifest["weights"])
-  with safe_open(str(weights_path), framework="pt", device="cpu") as handle:
-    state = {key: handle.get_tensor(key) for key in handle.keys()}
+  module = _replace_tp_bf16_shells(module, layers, tp_plan, tp_rank)
+  key_map = _tp_saved_key_mapping(module, tp_plan)
 
   expected = set(module.state_dict())
   buffer_layers = {}
@@ -621,30 +820,44 @@ def _load_native_component(
       key = f"{name}.{buffer_name}" if name else buffer_name
       buffer_layers[key] = (name, buffer_name)
   allowed_extra = set(buffer_layers)
-  missing = expected - set(state)
-  unexpected = set(state) - expected - allowed_extra
-  if missing:
-    raise ValueError(f"Native checkpoint is missing tensors: {sorted(missing)[:8]}")
-  if unexpected:
-    raise ValueError(f"Native checkpoint has unexpected tensors: {sorted(unexpected)[:8]}")
-
-  # Non-persistent buffers are restored manually below (bias=False leaves expected empty), so
-  # this internal load must run inside the native_component_load exemption context.
-  from .native_guard import native_component_load
-
-  with native_component_load():
-    module.load_state_dict({key: state[key] for key in expected}, assign=True, strict=True)
   storage_dtypes = manifest.get("storage_dtypes") or {}
-  for key, (name, buffer_name) in buffer_layers.items():
-    tensor = state[key]
-    if storage_dtypes.get(key) == str(torch.float4_e2m1fn_x2):
-      tensor = tensor.view(torch.float4_e2m1fn_x2)
-    submodule = module if not name else module.get_submodule(name)
-    target = getattr(submodule, buffer_name)
-    if tensor.shape != target.shape or tensor.dtype != target.dtype:
-      raise ValueError(f"Native buffer {key!r} has shape/dtype {tensor.shape}/{tensor.dtype}, "
-                       f"expected {target.shape}/{target.dtype}.")
-    setattr(submodule, buffer_name, tensor)
+
+  if manifest.get("streaming") is not None:
+    _load_streaming_native_tensors(module, component_dir, manifest, expected, buffer_layers,
+                                   key_map, storage_dtypes)
+  else:
+    weights_path = component_dir / str(manifest["weights"])
+    with safe_open(str(weights_path), framework="pt", device="cpu") as handle:
+      saved_state = {key: handle.get_tensor(key) for key in handle.keys()}
+    state: dict[str, torch.Tensor] = {}
+    for raw_key, tensor in saved_state.items():
+      mapped = key_map.get(raw_key, raw_key)
+      if mapped in state:
+        raise ValueError(f"Native checkpoint maps multiple tensors to {mapped!r}.")
+      state[mapped] = tensor
+    missing = expected - set(state)
+    unexpected = set(state) - expected - allowed_extra
+    if missing:
+      raise ValueError(f"Native checkpoint is missing tensors: {sorted(missing)[:8]}")
+    if unexpected:
+      raise ValueError(f"Native checkpoint has unexpected tensors: {sorted(unexpected)[:8]}")
+
+    # Non-persistent buffers are restored manually below (bias=False leaves expected empty), so
+    # this internal load must run inside the native_component_load exemption context.
+    from .native_guard import native_component_load
+
+    with native_component_load():
+      module.load_state_dict({key: state[key] for key in expected}, assign=True, strict=True)
+    for key, (name, buffer_name) in buffer_layers.items():
+      tensor = state[key]
+      if storage_dtypes.get(key) == str(torch.float4_e2m1fn_x2):
+        tensor = tensor.view(torch.float4_e2m1fn_x2)
+      submodule = module if not name else module.get_submodule(name)
+      target = getattr(submodule, buffer_name)
+      if tensor.shape != target.shape or tensor.dtype != target.dtype:
+        raise ValueError(f"Native buffer {key!r} has shape/dtype {tensor.shape}/{tensor.dtype}, "
+                         f"expected {target.shape}/{target.dtype}.")
+      setattr(submodule, buffer_name, tensor)
   for layer_name in layers:
     layer_obj = module if not layer_name else module.get_submodule(layer_name)
     for non_persistent in layer_obj._non_persistent_buffers_set:
@@ -742,27 +955,20 @@ def _check_shard_shape(
   )
   if layer is None:
     return
-  from ..distributed.tensor_parallel.layers import local_chunk_bounds
-
   raw_mode = str(layer.get("mode", "replicate"))
   mode = {"colwise": "col", "rowwise": "row"}.get(raw_mode, raw_mode)
   tp_size = max(int(plan.get("tp_size", 1)), 1)
   packed_blocks = tuple(int(v) for v in (layer.get("packed_blocks") or (1, )))
 
   def _local_len(full_size: int, use_packed: bool = False) -> int:
-    total_units = sum(packed_blocks)
-    if (not use_packed or len(packed_blocks) <= 1 or total_units <= 0
-        or full_size % total_units != 0):
-      return local_chunk_bounds(full_size, tp_size, tp_rank)[1]
-    unit = full_size // total_units
-    return sum(local_chunk_bounds(unit * b, tp_size, tp_rank)[1] for b in packed_blocks)
-
-  source_outs = tuple(int(v) for v in (layer.get("source_out_features") or ()))
+    return _geometry.packed_local_len(full_size,
+                                      packed_blocks,
+                                      tp_size,
+                                      tp_rank,
+                                      use_packed=use_packed)
 
   def _col_local_len(full_out: int) -> int:
-    if source_outs:
-      return sum(_local_len(src_out, use_packed=True) for src_out in source_outs)
-    return _local_len(full_out, use_packed=True)
+    return _geometry.col_local_len(full_out, layer, tp_size, tp_rank)
 
   submodule = module.get_submodule(path) if path else module
   if mode == "embedding_colwise":
@@ -1444,7 +1650,49 @@ def detect_quantized_pipeline(model_path: str | os.PathLike[str]) -> dict[str, A
       bool(entry.get("tp_sharded")) for entry in manifest["components"].values()):
     raise ValueError(f"Quantized pipeline manifest at {manifest_path} records tp_size={tp_size} "
                      "but no TP-sharded component.")
+  _validate_pipeline_streaming_block(manifest, path)
   return manifest
+
+
+def _validate_pipeline_streaming_block(manifest: Mapping[str, Any], root: Path) -> None:
+  """Validate the optional top-level streaming block of a pipeline manifest."""
+
+  spec = manifest.get("streaming")
+  if spec is None:
+    return
+  if not isinstance(spec, Mapping):
+    raise ValueError(f"Invalid streaming block in quantized pipeline manifest at {root}.")
+  if spec.get("format_version") != 1:
+    raise ValueError(f"Unsupported streaming format_version in quantized pipeline manifest at "
+                     f"{root}: {spec.get('format_version')!r}.")
+  components = spec.get("components")
+  if not isinstance(components, Mapping) or not components:
+    raise ValueError(f"Streaming pipeline manifest at {root} has no components.")
+  unknown = set(components) - set(manifest["components"])
+  if unknown:
+    raise ValueError(f"Streaming pipeline manifest at {root} lists unknown components: "
+                     f"{sorted(unknown)[:8]}")
+  for name, entry in components.items():
+    if not isinstance(entry, Mapping):
+      raise ValueError(f"Invalid streaming entry for component {name!r} at {root}.")
+    rank_dirs = entry.get("rank_dirs")
+    if not isinstance(rank_dirs, list) or not rank_dirs:
+      raise ValueError(f"Streaming entry for component {name!r} at {root} has no rank_dirs.")
+    component_tp = entry.get("tp_size")
+    if not isinstance(component_tp, int) or component_tp < 1:
+      raise ValueError(f"Streaming entry for component {name!r} at {root} has invalid tp_size "
+                       f"{component_tp!r}.")
+    if len(rank_dirs) != component_tp:
+      raise ValueError(f"Streaming entry for component {name!r} at {root} has {len(rank_dirs)} "
+                       f"rank_dirs, expected exactly tp_size={component_tp}.")
+    for rank_dir in rank_dirs:
+      _quantized_artifact_path(root, rank_dir)
+    if len(set(rank_dirs)) != len(rank_dirs):
+      raise ValueError(f"Streaming entry for component {name!r} at {root} has duplicate "
+                       "rank_dirs.")
+    digest = entry.get("digest")
+    if not isinstance(digest, str) or not digest:
+      raise ValueError(f"Streaming entry for component {name!r} at {root} has no digest.")
 
 
 def get_quantized_pipeline_source(model_path: str | os.PathLike[str]) -> str | None:

@@ -1,0 +1,1339 @@
+"""Bounded-memory streaming conversion for generic native Linear transformer components."""
+
+from __future__ import annotations
+
+import copy
+import errno
+import importlib
+import json
+import os
+from pathlib import Path
+import shutil
+import time
+from typing import Any, Mapping, Sequence
+
+import torch
+from safetensors import safe_open
+
+from ...logger import init_logger
+from ..config import QuantizeConfig
+from ..serialization import (
+  _build_component_shell,
+  _class_ref,
+  _config_snapshot,
+  _load_component_config,
+  _save_component_config_value,
+  _serialization_kind,
+  component_checkpoint_dir,
+)
+from .binding import (
+  SUPPORTED_NATIVE_QUANT_TYPES,
+  ComponentBinding,
+  CopyJob,
+  LinearJob,
+  SourceWeightIndex,
+  build_binding,
+  plan_tensor_parallel,
+)
+from .journal import (
+  INDEX_FILENAME,
+  STREAMING_FORMAT_VERSION,
+  StreamingJournal,
+  canonical_digest,
+  read_json_strict,
+  write_index,
+  write_json_atomic,
+)
+
+logger = init_logger(__name__)
+
+_TRANSFORMER_NAMES = ("transformer", "transformer_ref", "transformer_2",
+                      "unconditional_transformer")
+_COMPONENT_MANIFEST = "component_manifest.json"
+_PIPELINE_MANIFEST = "quant_manifest.json"
+_REPORT_PREFIX = "streaming_report"
+DEFAULT_STREAMING_SHARD_SIZE = 4 * 1024 ** 3
+STREAMING_MAX_SOURCE_READ_BYTES = 2 * 1024 ** 3
+_FP4_DTYPE_NAME = "torch.float4_e2m1fn_x2"
+
+
+class SourceReader:
+  """Read rank-local source slices through ``safe_open.get_slice``.
+
+  Only one source file handle is kept open at a time so bounded-memory conversion never holds every
+  source shard mmap simultaneously.
+  """
+
+  def __init__(self, index: SourceWeightIndex) -> None:
+    self._index = index
+    self._file_name: str | None = None
+    self._context: Any | None = None
+    self._handle: Any | None = None
+
+  def _open(self, file_name: str) -> Any:
+    if self._file_name == file_name and self._handle is not None:
+      return self._handle
+    self.close()
+    path = self._index.component_dir / file_name
+    try:
+      context = safe_open(str(path), framework="pt", device="cpu")
+      handle = context.__enter__()
+    except Exception as exc:
+      raise ValueError(f"Cannot open source weight file {path}: {exc}") from exc
+    self._file_name = file_name
+    self._context = context
+    self._handle = handle
+    return handle
+
+  def close(self) -> None:
+    if self._context is not None:
+      try:
+        self._context.__exit__(None, None, None)
+      finally:
+        self._context = None
+        self._handle = None
+        self._file_name = None
+
+  def read(self, key: str, slices: tuple[Any, ...]) -> torch.Tensor:
+    """Read and concatenate the requested slices of one source tensor."""
+
+    if not slices:
+      raise ValueError(f"Binding for source tensor {key!r} has no slices.")
+    parts: list[torch.Tensor] = []
+    for item in slices:
+      handle = self._open(item.file)
+      try:
+        tensor_slice = handle.get_slice(key)
+        shape = tensor_slice.get_shape()
+        if len(shape) == 0:
+          part = handle.get_tensor(key)
+        elif item.row_range is None and item.col_range is None:
+          part = tensor_slice[:]
+        elif item.col_range is None:
+          start, end = item.row_range
+          part = tensor_slice[start:end]
+        elif item.row_range is None:
+          start, end = item.col_range
+          part = tensor_slice[:, start:end]
+        else:
+          row_start, row_end = item.row_range
+          col_start, col_end = item.col_range
+          part = tensor_slice[row_start:row_end, col_start:col_end]
+      except Exception as exc:
+        raise ValueError(f"Cannot read source tensor {key!r} from {item.file!r}: {exc}") from exc
+      parts.append(part)
+    if len(parts) == 1:
+      return parts[0]
+    if not all(item.row_range is not None and item.col_range is None for item in slices):
+      raise ValueError(f"Binding for source tensor {key!r} concatenates non-row slices.")
+    return torch.cat(parts, dim=0)
+
+  def read_bytes(self, key: str, slices: tuple[Any, ...]) -> int:
+    """Estimate source payload bytes read through ``safe_open.get_slice``."""
+
+    meta = self._index.tensors.get(key)
+    if meta is None:
+      raise ValueError(f"Source index has no tensor {key!r}.")
+    if not slices:
+      raise ValueError(f"Binding for source tensor {key!r} has no slices.")
+    torch_dtype = _dtype_from_name(meta.dtype)
+    itemsize = torch_dtype.itemsize
+    shape = tuple(int(dim) for dim in meta.shape)
+    total = 0
+    for item in slices:
+      dims = list(shape)
+      if item.row_range is not None and dims:
+        dims[0] = int(item.row_range[1]) - int(item.row_range[0])
+      if item.col_range is not None:
+        if len(dims) < 2:
+          raise ValueError(f"Column slice bound for non-2D source tensor {key!r}.")
+        dims[1] = int(item.col_range[1]) - int(item.col_range[0])
+      count = 1
+      for dim in dims:
+        count *= int(dim)
+      total += count * itemsize
+    return total
+
+
+def _dtype_from_name(name: str) -> torch.dtype:
+  if not isinstance(name, str) or not name.startswith("torch."):
+    raise ValueError(f"Unsupported dtype name {name!r}.")
+  value = getattr(torch, name.split(".", 1)[1], None)
+  if not isinstance(value, torch.dtype):
+    raise ValueError(f"Unsupported dtype name {name!r}.")
+  return value
+
+
+def _cast_to_target(tensor: torch.Tensor, target_dtype: str, key: str) -> torch.Tensor:
+  expected = _dtype_from_name(target_dtype)
+  if tensor.dtype == expected:
+    return tensor
+  if tensor.is_floating_point() and expected.is_floating_point:
+    return tensor.to(dtype=expected)
+  raise ValueError(f"Source tensor {key!r} has dtype {tensor.dtype}, expected {target_dtype}.")
+
+
+def _storage_dtype_name(dtype_name: str) -> str:
+  if dtype_name == _FP4_DTYPE_NAME:
+    return str(torch.uint8)
+  return dtype_name
+
+
+def _storage_target_specs(
+  target_specs: Mapping[str, tuple[tuple[int, ...], str]],
+) -> dict[str, tuple[tuple[int, ...], str]]:
+  return {
+    key: (tuple(shape), _storage_dtype_name(dtype))
+    for key, (shape, dtype) in target_specs.items()
+  }
+
+
+class ExistingOutputReader:
+  """Read already-written streaming tensors for resume consistency checks."""
+
+  def __init__(self, journal: StreamingJournal, component_dir: Path) -> None:
+    self.component_dir = Path(component_dir)
+    self._key_to_file = {
+      item.key: record.name
+      for record in journal.files
+      for item in record.tensors
+    }
+    self._file_name: str | None = None
+    self._context: Any | None = None
+    self._handle: Any | None = None
+
+  def _open(self, file_name: str) -> Any:
+    if self._file_name == file_name and self._handle is not None:
+      return self._handle
+    self.close()
+    path = self.component_dir / file_name
+    context = safe_open(str(path), framework="pt", device="cpu")
+    self._context = context
+    self._handle = context.__enter__()
+    self._file_name = file_name
+    return self._handle
+
+  def close(self) -> None:
+    if self._context is not None:
+      try:
+        self._context.__exit__(None, None, None)
+      finally:
+        self._context = None
+        self._handle = None
+        self._file_name = None
+
+  def read(self, key: str) -> torch.Tensor:
+    file_name = self._key_to_file.get(key)
+    if file_name is None:
+      raise ValueError(f"Existing streaming tensor {key!r} is not recorded in the journal.")
+    handle = self._open(file_name)
+    try:
+      return handle.get_tensor(key)
+    except Exception as exc:
+      raise ValueError(f"Cannot read existing streaming tensor {key!r} from {file_name!r}: "
+                       f"{exc}") from exc
+
+
+def _verify_existing_tensor(
+  existing_reader: ExistingOutputReader,
+  key: str,
+  tensor: torch.Tensor,
+  writer: Any,
+) -> None:
+  existing = existing_reader.read(key)
+  expected = writer.prepare_storage(tensor)
+  if tuple(existing.shape) != tuple(expected.shape) or existing.dtype != expected.dtype:
+    raise RuntimeError(f"Resume recomputation mismatch for existing streaming tensor {key!r}: "
+                       f"existing metadata ({tuple(existing.shape)}, {existing.dtype}) differs "
+                       f"from recomputed ({tuple(expected.shape)}, {expected.dtype}).")
+  values_match = torch.equal(existing, expected)
+  if not values_match and (existing.is_floating_point() or existing.is_complex()):
+    existing_nan = torch.isnan(existing)
+    expected_nan = torch.isnan(expected)
+    values_match = (torch.equal(existing_nan, expected_nan)
+                    and torch.equal(existing[~existing_nan], expected[~expected_nan]))
+  if not values_match:
+    raise RuntimeError(f"Resume recomputation mismatch for existing streaming tensor {key!r}; "
+                       "existing output cannot be stitched deterministically.")
+
+
+def _read_smaps_rollup() -> dict[str, int]:
+  values = {"rss": 0, "anonymous": 0}
+  try:
+    lines = Path("/proc/self/smaps_rollup").read_text(encoding="utf-8").splitlines()
+  except OSError:
+    return values
+  for line in lines:
+    name, _, rest = line.partition(":")
+    key = name.strip().lower()
+    if key not in ("rss", "anonymous"):
+      continue
+    parts = rest.split()
+    if parts and parts[0].isdigit():
+      values[key] = int(parts[0]) * 1024
+  return values
+
+
+class ResourceMonitor:
+  """Track CPU anonymous/file-backed RSS and CUDA peak memory during conversion."""
+
+  def __init__(self, device: torch.device) -> None:
+    self.device = device
+    baseline = _read_smaps_rollup()
+    self.cpu_baseline_rss = baseline["rss"]
+    self.cpu_baseline_anonymous = baseline["anonymous"]
+    self.cpu_peak_rss = baseline["rss"]
+    self.cpu_peak_anonymous = baseline["anonymous"]
+    self.cpu_peak_file_backed = max(baseline["rss"] - baseline["anonymous"], 0)
+    if device.type == "cuda" and torch.cuda.is_available():
+      torch.cuda.reset_peak_memory_stats(device)
+
+  def sample(self) -> None:
+    current = _read_smaps_rollup()
+    rss = current["rss"]
+    anonymous = current["anonymous"]
+    self.cpu_peak_rss = max(self.cpu_peak_rss, rss)
+    self.cpu_peak_anonymous = max(self.cpu_peak_anonymous, anonymous)
+    self.cpu_peak_file_backed = max(self.cpu_peak_file_backed, max(rss - anonymous, 0))
+
+  def finish(self) -> dict[str, Any]:
+    self.sample()
+    stats: dict[str, Any] = {
+      "cpu_baseline_rss_bytes": self.cpu_baseline_rss,
+      "cpu_baseline_anonymous_bytes": self.cpu_baseline_anonymous,
+      "cpu_peak_rss_bytes": self.cpu_peak_rss,
+      "cpu_peak_anonymous_bytes": self.cpu_peak_anonymous,
+      "cpu_peak_file_backed_bytes": self.cpu_peak_file_backed,
+      "cpu_anonymous_delta_bytes": self.cpu_peak_anonymous - self.cpu_baseline_anonymous,
+    }
+    if self.device.type == "cuda" and torch.cuda.is_available():
+      stats["cuda_peak_allocated_bytes"] = int(torch.cuda.max_memory_allocated(self.device))
+      stats["cuda_peak_reserved_bytes"] = int(torch.cuda.max_memory_reserved(self.device))
+    else:
+      stats["cuda_peak_allocated_bytes"] = 0
+      stats["cuda_peak_reserved_bytes"] = 0
+    return stats
+
+
+def _resolve_component_class(library: Any, class_name: Any) -> type:
+  if not isinstance(library, str) or not library:
+    raise ValueError(f"Invalid component library {library!r}.")
+  if not isinstance(class_name, str) or not class_name:
+    raise ValueError(f"Invalid component class {class_name!r}.")
+  cls = None
+  if library == "diffusers":
+    import diffusers
+    import diffusers.models
+
+    cls = getattr(diffusers, class_name, None) or getattr(diffusers.models, class_name, None)
+    if cls is None:
+      from diffusers.pipelines.pipeline_loading_utils import simple_get_class_obj
+
+      cls = simple_get_class_obj(library, class_name)
+  elif library == "transformers":
+    import transformers
+
+    cls = getattr(transformers, class_name, None)
+    if cls is None:
+      raise ValueError(f"Cannot resolve transformers component class {class_name!r}.")
+  else:
+    module = importlib.import_module(library)
+    cls = getattr(module, class_name, None)
+  if not isinstance(cls, type) or not issubclass(cls, torch.nn.Module):
+    raise TypeError(f"Resolved component {library}:{class_name} is not an nn.Module subclass.")
+  return cls
+
+
+def _resolve_pipeline_class_ref(model_index: Mapping[str, Any]) -> str:
+  class_name = model_index.get("_class_name")
+  if not isinstance(class_name, str) or not class_name:
+    return "diffusers:UnknownPipeline"
+  try:
+    cls = _resolve_component_class("diffusers", class_name)
+  except Exception:
+    return f"diffusers:{class_name}"
+  return _class_ref(cls)
+
+
+def _transformer_components(model_index: Mapping[str, Any]) -> list[tuple[str, type]]:
+  components = []
+  for name in _TRANSFORMER_NAMES:
+    raw = model_index.get(name)
+    if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+      continue
+    cls = _resolve_component_class(raw[0], raw[1])
+    components.append((name, cls))
+  if not components:
+    raise ValueError("Streaming conversion found no transformer component in model_index.json; "
+                     "expected one of "
+                     f"{list(_TRANSFORMER_NAMES)}.")
+  return components
+
+
+def _validate_exact_target_components(
+  exact_targets: Mapping[str, Mapping[str, str]],
+  component_names: Sequence[str],
+) -> None:
+  """Require exact targets to cover exactly the components discovered in the model index."""
+
+  if not isinstance(exact_targets, Mapping):
+    raise TypeError("exact_targets must map every component name to an exact layer mapping.")
+  expected = set(component_names)
+  actual = set(exact_targets)
+  missing = sorted(expected - actual)
+  unexpected = sorted(actual - expected)
+  if missing or unexpected:
+    raise ValueError(f"exact_targets component coverage mismatch: missing={missing}, "
+                     f"unexpected={unexpected}; expected exactly {sorted(expected)}.")
+
+
+def _validate_streaming_runtime(args: Any) -> tuple[torch.dtype, int]:
+  if getattr(args, "torch_dtype", "bfloat16") != "bfloat16":
+    raise ValueError("Streaming native FP8/NVFP4 conversion requires --torch-dtype bfloat16.")
+  shard_size = getattr(args, "streaming_output_shard_size", None)
+  if shard_size is None:
+    shard_size = DEFAULT_STREAMING_SHARD_SIZE
+  if not isinstance(shard_size, int) or shard_size <= 0:
+    raise ValueError(f"Invalid --streaming-output-shard-size: {shard_size!r}.")
+  return torch.bfloat16, shard_size
+
+
+def _validate_streaming_config(config: QuantizeConfig) -> None:
+  if config.backend is None or getattr(config.backend, "name", str(config.backend)) != "CACHE_DIT":
+    raise ValueError(f"Streaming conversion requires backend='cache_dit', got "
+                     f"{getattr(config.backend, 'name', config.backend)!r}.")
+  if config.quant_type not in SUPPORTED_NATIVE_QUANT_TYPES:
+    raise ValueError(f"Streaming conversion supports native FP8/NVFP4 quant types "
+                     f"{sorted(SUPPORTED_NATIVE_QUANT_TYPES)}, got {config.quant_type!r}.")
+  kind = _serialization_kind(config)
+  if kind not in ("native_fp8", "native_fp4"):
+    raise ValueError(f"Streaming conversion requires a native FP8/NVFP4 checkpoint kind, got "
+                     f"{kind!r}.")
+  if config.fp8_fused_mlp or config.fp4_fused_mlp:
+    raise ValueError("Streaming conversion does not support fused MLP post-passes.")
+  if config.observer is not None and getattr(config.observer, "enabled", False):
+    raise ValueError("Streaming conversion does not support quantization observers.")
+  if config.auto_precision is not None:
+    raise ValueError("Streaming conversion does not run live auto_precision calibration.")
+  if config.calibrate_fn is not None or config.serialize_to is not None:
+    raise ValueError("Streaming conversion does not support calibration or per-component "
+                     "serialize_to.")
+  if config.components_to_quantize is not None:
+    raise ValueError("Streaming conversion quantizes transformer components from model_index.json; "
+                     "components_to_quantize is not supported.")
+
+
+def _exchange(dist: Any, world_size: int, payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+  if dist is None:
+    return [dict(payload)]
+  gathered: list[Any] = [None] * world_size
+  dist.all_gather_object(gathered, dict(payload))
+  return gathered
+
+
+def _sync_phase(
+  dist: Any,
+  world_size: int,
+  label: str,
+  fn: Any,
+) -> tuple[Any, list[dict[str, Any]]]:
+  """Run one local phase and synchronize failures across ranks before proceeding."""
+
+  if dist is None:
+    value = fn()
+    return value, [{"ok": True, "value": value}]
+  try:
+    value = fn()
+    local = {"ok": True, "value": value}
+  except Exception as exc:
+    value = None
+    local = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+  gathered = _exchange(dist, world_size, local)
+  errors = [
+    f"rank{index}: {item.get('error', 'unknown error')}" for index, item in enumerate(gathered)
+    if not item.get("ok")
+  ]
+  if errors:
+    raise RuntimeError(f"Streaming conversion {label} failed on " + "; ".join(errors))
+  return value, gathered
+
+
+def _job_output_keys(job: LinearJob | CopyJob) -> list[str]:
+  if isinstance(job, LinearJob):
+    return [record.target_key for record in job.records]
+  return [job.record.target_key]
+
+
+def _flush_before_read(writer: Any, read_bytes: int, shard_size_bytes: int) -> None:
+  if writer.pending_bytes and writer.pending_bytes + read_bytes > shard_size_bytes:
+    writer.flush()
+
+
+def _emit_tensor(
+  writer: Any,
+  existing_reader: ExistingOutputReader | None,
+  existing_keys: set[str],
+  key: str,
+  tensor: torch.Tensor,
+) -> None:
+  if key in existing_keys:
+    if existing_reader is None:
+      raise RuntimeError(f"Resume state for existing tensor {key!r} has no output reader.")
+    _verify_existing_tensor(existing_reader, key, tensor, writer)
+    return
+  writer.add(key, tensor)
+
+
+def _quantized_job(
+  job: LinearJob,
+  reader: SourceReader,
+  writer: Any,
+  device: torch.device,
+  existing_keys: set[str],
+  existing_reader: ExistingOutputReader | None,
+  shard_size_bytes: int,
+) -> None:
+  from ..fp4.linear import NVFP4Linear, NVFP4WeightOnlyLinear
+  from ..fp8.linear import QW8A8Linear, QW8A16Linear
+
+  weight_records = [record for record in job.records if record.transform.endswith(":qweight")]
+  if len(weight_records) != 1:
+    raise ValueError(f"Streaming quantize job for {job.path!r} has no unique qweight record.")
+  bias_records = [record for record in job.records if record.transform.endswith(":bias")]
+  if bool(bias_records) != job.has_bias:
+    raise ValueError(f"Streaming quantize job for {job.path!r} has inconsistent bias metadata.")
+  local_in, local_out = job.local_shape
+  read_bytes = reader.read_bytes(job.weight_source_key, job.weight_slices)
+  if job.has_bias:
+    assert job.bias_source_key is not None and job.bias_slices is not None
+    read_bytes += reader.read_bytes(job.bias_source_key, job.bias_slices)
+  _flush_before_read(writer, read_bytes, shard_size_bytes)
+
+  weight_cpu = reader.read(job.weight_source_key, job.weight_slices)
+  if tuple(weight_cpu.shape) != (local_out, local_in):
+    raise ValueError(f"Source weight slices for {job.path!r} produced shape "
+                     f"{tuple(weight_cpu.shape)}, expected {(local_out, local_in)}.")
+  gpu_weight = weight_cpu.to(device=device, dtype=torch.bfloat16).contiguous()
+  del weight_cpu
+  gpu_bias = None
+  if job.has_bias:
+    assert job.bias_source_key is not None and job.bias_slices is not None
+    bias_cpu = reader.read(job.bias_source_key, job.bias_slices)
+    if tuple(bias_cpu.shape) != (local_out, ):
+      raise ValueError(f"Source bias slices for {job.path!r} produced shape "
+                       f"{tuple(bias_cpu.shape)}, expected {(local_out,)}.")
+    gpu_bias = bias_cpu.to(device=device, dtype=torch.bfloat16).contiguous()
+    del bias_cpu
+
+  linear = torch.nn.Linear(local_in, local_out, bias=False, device="meta", dtype=torch.bfloat16)
+  linear.weight = torch.nn.Parameter(gpu_weight, requires_grad=False)
+  if job.has_bias:
+    assert gpu_bias is not None
+    linear.bias = torch.nn.Parameter(gpu_bias, requires_grad=False)
+  quant_type = job.quant_type or ""
+  if quant_type == "float8_weight_only":
+    module = QW8A16Linear.from_linear(linear, "per_row")
+  elif quant_type in ("float8_per_row", "float8_per_tensor", "float8_per_block"):
+    module = QW8A8Linear.from_linear(linear, quant_type.removeprefix("float8_"))
+  elif quant_type in ("nvfp4", "nvfp4_weight_only"):
+    layer_cls = NVFP4WeightOnlyLinear if quant_type == "nvfp4_weight_only" else NVFP4Linear
+    module = layer_cls.from_linear(linear, weight_scale_search=job.weight_scale_search)
+  else:
+    raise ValueError(f"Unsupported streaming quant_type {quant_type!r}.")
+  del linear, gpu_weight, gpu_bias
+
+  for record in job.records:
+    slot = record.transform.rsplit(":", 1)[-1]
+    tensor = getattr(module, slot)
+    if tuple(int(dim) for dim in tensor.shape) != tuple(record.target_shape):
+      raise ValueError(f"Quantized tensor {record.target_key!r} has shape "
+                       f"{tuple(tensor.shape)}, expected {tuple(record.target_shape)}.")
+    if str(tensor.dtype) != record.target_dtype:
+      raise ValueError(f"Quantized tensor {record.target_key!r} has dtype {tensor.dtype}, "
+                       f"expected {record.target_dtype}.")
+    _emit_tensor(writer, existing_reader, existing_keys, record.target_key, tensor)
+  del module
+  if device.type == "cuda":
+    torch.cuda.empty_cache()
+
+
+def _bf16_job(
+  job: LinearJob,
+  reader: SourceReader,
+  writer: Any,
+  existing_keys: set[str],
+  existing_reader: ExistingOutputReader | None,
+  shard_size_bytes: int,
+) -> None:
+  weight_record = job.records[0]
+  _flush_before_read(writer, reader.read_bytes(job.weight_source_key, job.weight_slices),
+                     shard_size_bytes)
+  weight_cpu = reader.read(job.weight_source_key, job.weight_slices)
+  if tuple(weight_cpu.shape) != tuple(weight_record.target_shape):
+    raise ValueError(f"Source weight slices for {job.path!r} produced shape "
+                     f"{tuple(weight_cpu.shape)}, expected {tuple(weight_record.target_shape)}.")
+  weight_cpu = _cast_to_target(weight_cpu, weight_record.target_dtype, weight_record.target_key)
+  _emit_tensor(writer, existing_reader, existing_keys, weight_record.target_key, weight_cpu)
+  del weight_cpu
+  if job.has_bias:
+    assert job.bias_source_key is not None and job.bias_slices is not None
+    bias_record = job.records[1]
+    _flush_before_read(writer, reader.read_bytes(job.bias_source_key, job.bias_slices),
+                       shard_size_bytes)
+    bias_cpu = reader.read(job.bias_source_key, job.bias_slices)
+    if tuple(bias_cpu.shape) != tuple(bias_record.target_shape):
+      raise ValueError(f"Source bias slices for {job.path!r} produced shape "
+                       f"{tuple(bias_cpu.shape)}, expected {tuple(bias_record.target_shape)}.")
+    bias_cpu = _cast_to_target(bias_cpu, bias_record.target_dtype, bias_record.target_key)
+    _emit_tensor(writer, existing_reader, existing_keys, bias_record.target_key, bias_cpu)
+    del bias_cpu
+
+
+def _copy_job(
+  job: CopyJob,
+  reader: SourceReader,
+  writer: Any,
+  existing_keys: set[str],
+  existing_reader: ExistingOutputReader | None,
+  shard_size_bytes: int,
+) -> None:
+  record = job.record
+  _flush_before_read(writer, reader.read_bytes(record.source_key, record.slices), shard_size_bytes)
+  tensor = reader.read(record.source_key, record.slices)
+  if tuple(tensor.shape) != tuple(record.target_shape):
+    raise ValueError(f"Copied tensor {record.source_key!r} has shape {tuple(tensor.shape)}, "
+                     f"expected {tuple(record.target_shape)}.")
+  tensor = _cast_to_target(tensor, record.target_dtype, record.target_key)
+  _emit_tensor(writer, existing_reader, existing_keys, record.target_key, tensor)
+  del tensor
+
+
+def _component_manifest(
+  *,
+  component: str,
+  class_ref: str,
+  config: QuantizeConfig,
+  binding: ComponentBinding,
+  journal: StreamingJournal,
+  shard_size_bytes: int,
+) -> dict[str, Any]:
+  files = journal.files
+  manifest: dict[str, Any] = {
+    "format": "cache_dit_quantized_component",
+    "version": 1,
+    "component": component,
+    "backend": config.backend.value,
+    "quant_type": config.quant_type,
+    "serialization": _serialization_kind(config),
+    "class": class_ref,
+    "quantize_config": _config_snapshot(config),
+    "native_layers": {
+      name: dict(entry)
+      for name, entry in binding.native_layers.items()
+    },
+    "storage_dtypes": dict(binding.storage_dtypes),
+    "streaming": {
+      "format_version": STREAMING_FORMAT_VERSION,
+      "weight_files": [record.name for record in files],
+      "index": INDEX_FILENAME,
+      "shard_size_bytes": int(shard_size_bytes),
+      "file_count": len(files),
+      "output_bytes": journal.output_bytes,
+      "digests": journal.digests,
+    },
+  }
+  if binding.tp_plan is not None:
+    manifest["tp_plan"] = dict(binding.tp_plan)
+  return manifest
+
+
+def _write_component_artifacts(
+  *,
+  component: str,
+  component_dir: Path,
+  shell: torch.nn.Module,
+  class_ref: str,
+  component_config: Any,
+  config: QuantizeConfig,
+  binding: ComponentBinding,
+  journal: StreamingJournal,
+  shard_size_bytes: int,
+) -> dict[str, Any]:
+  files = journal.files
+  write_index(component_dir, files)
+  _save_component_config_value(shell, component_config, component_dir)
+  manifest = _component_manifest(
+    component=component,
+    class_ref=class_ref,
+    config=config,
+    binding=binding,
+    journal=journal,
+    shard_size_bytes=shard_size_bytes,
+  )
+  write_json_atomic(component_dir / _COMPONENT_MANIFEST, manifest)
+  return manifest
+
+
+def _component_dir_rel(save_dir: Path, component_dir: Path) -> str:
+  return component_dir.relative_to(save_dir).as_posix()
+
+
+def _convert_one_component(
+  *,
+  component: str,
+  component_dir: Path,
+  shell: torch.nn.Module,
+  class_ref: str,
+  component_config: Any,
+  config: QuantizeConfig,
+  binding: ComponentBinding,
+  source_index: SourceWeightIndex,
+  state: Mapping[str, Any],
+  device: torch.device,
+  shard_size_bytes: int,
+  journal_tp_size: int,
+  journal_tp_rank: int,
+  resume: bool,
+  monitor: ResourceMonitor,
+  rank: int,
+) -> dict[str, Any]:
+  from .writer import ShardedSafetensorsWriter
+
+  started = time.monotonic()
+  existing_keys: set[str] = set(state["existing_keys"])
+  initial_existing_keys = set(existing_keys)
+  completed_resume = bool(state["completed"])
+  report_name = f"{_REPORT_PREFIX}.rank{rank}.json"
+  journal: StreamingJournal
+  if completed_resume:
+    journal = state["journal"]
+    assert journal is not None
+    _write_component_artifacts(
+      component=component,
+      component_dir=component_dir,
+      shell=shell,
+      class_ref=class_ref,
+      component_config=component_config,
+      config=config,
+      binding=binding,
+      journal=journal,
+      shard_size_bytes=shard_size_bytes,
+    )
+    stats = {
+      "rank":
+      rank,
+      "output_digest":
+      journal.digests["output"],
+      "output_bytes":
+      journal.output_bytes,
+      "file_count":
+      len(journal.files),
+      "weight_files": [record.name for record in journal.files],
+      "resumed":
+      True,
+      "resume_existing_keys":
+      len(initial_existing_keys),
+      "adopted_files":
+      int(state.get("adopted_files", 0)),
+      "completed_by_resume":
+      True,
+      "quantized_layers":
+      len(binding.native_layers),
+      "bf16_layers":
+      sum(1 for job in binding.jobs if isinstance(job, LinearJob) and job.quant_type is None),
+      "copy_tensors":
+      sum(1 for job in binding.jobs if isinstance(job, CopyJob)),
+    }
+    stats["resources"] = monitor.finish()
+    write_json_atomic(component_dir / report_name, stats)
+    return stats
+
+  journal = state["journal"]
+  if journal is None:
+    journal = StreamingJournal.create(
+      component_dir,
+      component=component,
+      tp_size=journal_tp_size,
+      tp_rank=journal_tp_rank,
+      shard_size_bytes=shard_size_bytes,
+      digests=binding.digests(),
+    )
+  existing_reader = ExistingOutputReader(journal, component_dir)
+  writer = ShardedSafetensorsWriter(
+    component_dir,
+    shard_size_bytes,
+    start_file_index=journal.next_file_index(),
+    existing_keys=existing_keys,
+    on_file_written=journal.record_file,
+  )
+  reader = SourceReader(source_index)
+  recomputed_partial_jobs = 0
+  try:
+    monitor.sample()
+    for job in binding.jobs:
+      keys = _job_output_keys(job)
+      missing = [key for key in keys if key not in existing_keys]
+      if not missing:
+        continue
+      if len(missing) != len(keys):
+        recomputed_partial_jobs += 1
+      if isinstance(job, LinearJob):
+        if job.quant_type is None:
+          _bf16_job(job, reader, writer, existing_keys, existing_reader, shard_size_bytes)
+        else:
+          _quantized_job(job, reader, writer, device, existing_keys, existing_reader,
+                         shard_size_bytes)
+      else:
+        _copy_job(job, reader, writer, existing_keys, existing_reader, shard_size_bytes)
+      monitor.sample()
+    writer.close()
+    monitor.sample()
+  finally:
+    reader.close()
+    existing_reader.close()
+
+  journal = StreamingJournal.load(component_dir)
+  if journal is None:
+    raise RuntimeError(f"Streaming journal disappeared during conversion at {component_dir}.")
+  written = journal.existing_keys()
+  expected = set(binding.target_specs)
+  if written != expected:
+    raise RuntimeError(f"Streaming output keys for {component!r} do not match the binding: "
+                       f"missing={sorted(expected - written)[:8]}, "
+                       f"unexpected={sorted(written - expected)[:8]}")
+  journal.mark_completed()
+  _write_component_artifacts(
+    component=component,
+    component_dir=component_dir,
+    shell=shell,
+    class_ref=class_ref,
+    component_config=component_config,
+    config=config,
+    binding=binding,
+    journal=journal,
+    shard_size_bytes=shard_size_bytes,
+  )
+  stats = {
+    "rank":
+    rank,
+    "output_digest":
+    journal.digests["output"],
+    "output_bytes":
+    journal.output_bytes,
+    "file_count":
+    len(journal.files),
+    "weight_files": [record.name for record in journal.files],
+    "resumed":
+    bool(resume and initial_existing_keys),
+    "resume_existing_keys":
+    len(initial_existing_keys),
+    "recomputed_partial_jobs":
+    recomputed_partial_jobs,
+    "adopted_files":
+    int(state.get("adopted_files", 0)),
+    "completed_by_resume":
+    False,
+    "quantized_layers":
+    len(binding.native_layers),
+    "bf16_layers":
+    sum(1 for job in binding.jobs if isinstance(job, LinearJob) and job.quant_type is None),
+    "copy_tensors":
+    sum(1 for job in binding.jobs if isinstance(job, CopyJob)),
+  }
+  stats["resources"] = monitor.finish()
+  stats["elapsed_seconds"] = round(time.monotonic() - started, 4)
+  write_json_atomic(component_dir / report_name, stats)
+  return stats
+
+
+def _prepare_component(
+  *,
+  name: str,
+  cls: type,
+  component_dir: Path,
+  config: QuantizeConfig,
+) -> dict[str, Any]:
+  from ...utils import declare_repeated_blocks
+
+  config_path = component_dir / "config.json"
+  if not config_path.is_file():
+    raise FileNotFoundError(f"Component config not found: {config_path}")
+  component_config = _load_component_config(cls, config_path)
+  config_snapshot = copy.deepcopy(component_config)
+  component_config_digest = canonical_digest(json.loads(json.dumps(dict(config_snapshot))))
+  shell = _build_component_shell(cls, config_snapshot)
+  if not isinstance(shell, torch.nn.Module):
+    raise TypeError(f"Component {name!r} shell is not an nn.Module.")
+  if not (hasattr(shell, "save_config")
+          or hasattr(getattr(shell, "config", None), "save_pretrained")):
+    raise TypeError(f"Component {name!r} ({cls.__name__}) does not expose a serializable config.")
+  shell = shell.to(dtype=torch.bfloat16)
+  declare_repeated_blocks(shell)
+  source_index = SourceWeightIndex.load(component_dir)
+  return {
+    "name": name,
+    "cls": cls,
+    "class_ref": _class_ref(cls),
+    "config": config_snapshot,
+    "component_config_digest": component_config_digest,
+    "shell": shell,
+    "source_index": source_index,
+    "source_digest": source_index.digest(),
+  }
+
+
+def _top_manifest(
+  *,
+  save_dir: Path,
+  source_model: str,
+  model_index: Mapping[str, Any],
+  component_names: list[str],
+  rank_stats: list[dict[str, Any]],
+  tp_size: int,
+) -> dict[str, Any]:
+  components: dict[str, Any] = {}
+  streaming_components: dict[str, Any] = {}
+  for name in component_names:
+    first = rank_stats[0][name]
+    components[name] = {
+      "manifest": f"{first['component_dir_rel']}/{_COMPONENT_MANIFEST}",
+      "config": f"{first['component_dir_rel']}/config.json",
+      "class": first["class"],
+      "serialization": first["serialization"],
+      "tp_sharded": bool(tp_size > 1),
+    }
+    rank_dirs = []
+    digests = {}
+    for index, stats in enumerate(rank_stats):
+      entry = stats[name]
+      rank_dirs.append(entry["component_dir_rel"])
+      digests[str(index)] = entry["output_digest"]
+    streaming_components[name] = {
+      "tp_size": tp_size,
+      "rank_dirs": rank_dirs,
+      "digest": canonical_digest(digests),
+      "rank_digests": digests,
+    }
+  local_components = [
+    name for name, entry in model_index.items()
+    if not name.startswith("_") and isinstance(entry, (list, tuple)) and (save_dir / name).is_dir()
+  ]
+  return {
+    "format": "cache_dit_quantized_pipeline",
+    "version": 1,
+    "pipeline_class": _resolve_pipeline_class_ref(model_index),
+    "source_model": source_model,
+    "components": components,
+    "local_components": local_components,
+    "tp_size": tp_size if tp_size > 1 else 1,
+    "streaming": {
+      "format_version": STREAMING_FORMAT_VERSION,
+      "components": streaming_components,
+    },
+  }
+
+
+def run_streaming_conversion(
+  args: Any,
+  *,
+  exact_targets: Mapping[str, Mapping[str, str]] | None = None,
+  config: QuantizeConfig | None = None,
+  dist: Any = None,
+  rank: int | None = None,
+  device: torch.device | str | None = None,
+  planner_allowlist: Any = None,
+) -> dict[str, Any]:
+  """Run the in-place bounded-memory streaming conversion described by ``args``.
+
+  ``dist``/``rank``/``device`` are supplied by :func:`cache_dit.quantization.converter.entrypoint`
+  after its existing distributed initialization; this function never initializes or destroys the
+  process group itself.
+
+  :param args: Parsed ``cache_dit.convert`` arguments with streaming flags.
+  :param exact_targets: Optional per-component in-memory exact target mappings.
+  :param config: Optional pre-built quantization config (tests/API).
+  :param dist: Initialized ``torch.distributed`` module, or ``None`` for single-rank runs.
+  :param rank: TP rank from the entrypoint initialization.
+  :param device: CUDA device from the entrypoint initialization.
+  :param planner_allowlist: Optional injected TP planner allowlist (tests only).
+  :returns: Conversion summary including per-rank stats and resource peaks.
+  """
+
+  from ..converter import _expand_path
+
+  if not getattr(args, "streaming", False):
+    raise ValueError("run_streaming_conversion requires --streaming.")
+  if config is None:
+    from ...cli.quantize import build_quantize_config
+
+    config = build_quantize_config(args)
+  _validate_streaming_config(config)
+  config = copy.deepcopy(config)
+  _torch_dtype, shard_size_bytes = _validate_streaming_runtime(args)
+
+  source = _expand_path(args.model_path)
+  if not os.path.isdir(source):
+    raise ValueError("Streaming conversion requires a local MODEL_DIR directory.")
+  save_dir = Path(_expand_path(args.save_dir)).resolve()
+  source_root = Path(source).resolve()
+  if source_root != save_dir:
+    raise ValueError("Streaming conversion currently converts in place; pass --save-dir equal to "
+                     "MODEL_DIR.")
+  if (save_dir / "modular_model_index.json").is_file():
+    raise ValueError("Streaming conversion does not support ModularPipeline checkpoints.")
+  model_index_path = save_dir / "model_index.json"
+  model_index = read_json_strict(model_index_path, "model index")
+
+  tp_size = int(getattr(args, "tp_size", 1) or 1)
+  if tp_size < 1:
+    raise ValueError(f"--parallel-config tp must be >= 1, got {tp_size}.")
+  world_size_env = int(os.environ.get("WORLD_SIZE", "1") or "1")
+  resolved_device = torch.device(device if device is not None else args.device)
+  if tp_size > 1:
+    if dist is None:
+      raise ValueError(f"--parallel-config tp={tp_size} requires the entrypoint distributed "
+                       "initialization; launch one process per TP rank and run "
+                       "cache_dit.convert without calling run_streaming_conversion directly.")
+    world_size = int(dist.get_world_size())
+    if world_size != tp_size or world_size_env != tp_size:
+      raise ValueError(f"--parallel-config tp={tp_size} expects {tp_size} process(es), but "
+                       f"world_size={world_size} and WORLD_SIZE={world_size_env}; launch one "
+                       "process per TP rank.")
+    resolved_rank = int(rank if rank is not None else dist.get_rank())
+    if not 0 <= resolved_rank < tp_size:
+      raise ValueError(f"Streaming TP rank {resolved_rank} is outside [0, {tp_size}).")
+  else:
+    if dist is not None:
+      raise ValueError("Streaming distributed conversion requires --parallel-config tp>1; "
+                       "got tp=1 with an initialized process group.")
+    if world_size_env != 1:
+      raise ValueError(f"--streaming with tp=1 expects one process, but WORLD_SIZE="
+                       f"{world_size_env}; drop --parallel-config or launch a single process.")
+    world_size = 1
+    resolved_rank = 0 if rank is None else int(rank)
+    if resolved_rank != 0:
+      raise ValueError(f"Single-rank streaming conversion requires rank=0, got {resolved_rank}.")
+  rank = resolved_rank
+  device = resolved_device
+  if device.type != "cuda":
+    raise ValueError(f"Streaming native FP8/NVFP4 conversion requires a CUDA device, got {device}.")
+  if torch.cuda.is_available():
+    capability = torch.cuda.get_device_capability(device)
+    if capability[0] != 12:
+      raise RuntimeError(f"Streaming native FP8/NVFP4 kernels require sm120, got sm"
+                         f"{capability[0]}{capability[1]}.")
+  resume = bool(getattr(args, "resume", False))
+
+  # Phase A: resolve classes/configs/source indexes and meta shells locally, then synchronize.
+  # Keep the locally built component infos outside the exchanged payload.
+  phase_a_infos: dict[str, dict[str, Any]] = {}
+
+  def _phase_a() -> dict[str, Any]:
+    components = _transformer_components(model_index)
+    if exact_targets is not None:
+      _validate_exact_target_components(exact_targets, [name for name, _cls in components])
+    summary = []
+    for name, cls in components:
+      component_dir = save_dir / name
+      if not component_dir.is_dir():
+        raise FileNotFoundError(f"Transformer component directory not found: {component_dir}")
+      info = _prepare_component(name=name, cls=cls, component_dir=component_dir, config=config)
+      phase_a_infos[name] = info
+      summary.append({
+        "name": name,
+        "class": info["class_ref"],
+        "source_digest": info["source_digest"],
+        "component_config_digest": info["component_config_digest"],
+      })
+    return {"components": summary, "shard_size_bytes": shard_size_bytes}
+
+  _, gathered_a = _sync_phase(dist, world_size, "preflight", _phase_a)
+  first_a = gathered_a[0]["value"]
+  for index, item in enumerate(gathered_a):
+    value = item["value"]
+    if value["components"] != first_a["components"] or (value["shard_size_bytes"]
+                                                        != first_a["shard_size_bytes"]):
+      raise RuntimeError(f"Streaming conversion preflight digests differ between rank0 and "
+                         f"rank{index}.")
+  component_names = list(phase_a_infos)
+  expected_names = [entry["name"] for entry in first_a["components"]]
+  if component_names != expected_names:
+    raise RuntimeError(f"Streaming conversion component order differs across ranks: "
+                       f"{component_names} vs {expected_names}.")
+
+  # Phase B: record TP plans on meta shells.
+  planned_shells: dict[str, tuple[torch.nn.Module, dict | None]] = {}
+
+  def _phase_b() -> dict[str, Any]:
+    plans = {}
+    for name, info in phase_a_infos.items():
+      if tp_size > 1:
+        shell, plan = plan_tensor_parallel(info["shell"],
+                                           tp_size,
+                                           planner_allowlist=planner_allowlist)
+      else:
+        shell, plan = info["shell"], None
+      planned_shells[name] = (shell, plan)
+      plans[name] = canonical_digest(plan)
+    return {"plans": plans}
+
+  _, gathered_b = _sync_phase(dist, world_size, "tp-plan", _phase_b)
+  first_b = gathered_b[0]["value"]
+  for index, item in enumerate(gathered_b):
+    if item["value"]["plans"] != first_b["plans"]:
+      raise RuntimeError(f"Streaming conversion TP plans differ between rank0 and rank{index}.")
+
+  # Phase C: build bindings and verify rank-invariant digests plus per-rank local geometry.
+  bindings: dict[str, ComponentBinding] = {}
+
+  def _phase_c() -> dict[str, Any]:
+    summary = {}
+    for name, info in phase_a_infos.items():
+      shell, plan = planned_shells[name]
+      component_targets = exact_targets[name] if exact_targets is not None else None
+      binding = build_binding(
+        component=name,
+        shell=shell,
+        config=config,
+        source_index=info["source_index"],
+        tp_plan=plan,
+        tp_size=tp_size,
+        tp_rank=rank if tp_size > 1 else 0,
+        exact_targets=component_targets,
+        torch_dtype=torch.bfloat16,
+        component_config_digest=info["component_config_digest"],
+      )
+      peak = binding.max_source_read_bytes()
+      if peak > STREAMING_MAX_SOURCE_READ_BYTES:
+        raise ValueError(f"Streaming conversion source read budget exceeded for component "
+                         f"{name!r}: one job reads {peak} bytes, budget is "
+                         f"{STREAMING_MAX_SOURCE_READ_BYTES} bytes "
+                         f"({STREAMING_MAX_SOURCE_READ_BYTES / 2 ** 30:.1f} GiB); non-Linear "
+                         "copy tensors are subject to the same budget.")
+      bindings[name] = binding
+      summary[name] = {
+        "digests": binding.structural_digests(),
+        "geometry": binding.geometry_summary(),
+      }
+    return {"components": summary, "shard_size_bytes": shard_size_bytes}
+
+  _, gathered_c = _sync_phase(dist, world_size, "binding", _phase_c)
+  first_c = gathered_c[0]["value"]
+  for name in component_names:
+    reference = first_c["components"][name]["digests"]
+    for index, item in enumerate(gathered_c):
+      value = item["value"]
+      if value["components"][name]["digests"] != reference:
+        raise RuntimeError(f"Streaming conversion binding digests for component {name!r} differ "
+                           f"between rank0 and rank{index}: "
+                           f"{reference} vs {value['components'][name]['digests']}.")
+    for index, item in enumerate(gathered_c):
+      if item["value"]["shard_size_bytes"] != first_c["shard_size_bytes"]:
+        raise RuntimeError("Streaming conversion shard size differs across TP ranks.")
+      actual_geometry = item["value"]["components"][name]["geometry"]
+      expected_geometry = bindings[name].expected_geometry(index)
+      if actual_geometry != expected_geometry:
+        raise RuntimeError(f"Streaming conversion local geometry mismatch for component {name!r} "
+                           f"rank{index}: expected {expected_geometry}, got {actual_geometry}.")
+
+  # Phase D: validate journals/artifacts for resume and check disk budgets before any writes.
+  top_manifest_exists = (save_dir / _PIPELINE_MANIFEST).exists()
+  component_dirs: dict[str, Path] = {}
+  resume_states: dict[str, dict[str, Any]] = {}
+
+  def _nearest_existing_path(path: Path) -> Path:
+    current = path
+    while not current.exists() and current.parent != current:
+      current = current.parent
+    return current
+
+  def _phase_d() -> dict[str, Any]:
+    summary = {}
+    required_total = 0
+    for name in component_names:
+      binding = bindings[name]
+      component_tp = tp_size if tp_size > 1 else 1
+      component_rank = rank if tp_size > 1 else 0
+      component_dir = component_checkpoint_dir(save_dir, name, component_tp, component_rank)
+      component_dirs[name] = component_dir
+      if component_dir.exists() and not component_dir.is_dir():
+        raise FileExistsError(f"Streaming component checkpoint path is not a directory: "
+                              f"{component_dir}.")
+      artifacts_exist = component_dir.is_dir() and any(component_dir.iterdir())
+      expected_keys = set(binding.target_specs)
+      storage_specs = _storage_target_specs(binding.target_specs)
+      adopted_files = 0
+      if resume:
+        journal = StreamingJournal.load(component_dir) if component_dir.is_dir() else None
+        if journal is None:
+          if artifacts_exist:
+            raise ValueError(f"Cannot resume streaming checkpoint at {component_dir}: journal "
+                             "not found.")
+          if top_manifest_exists:
+            raise ValueError(f"Cannot resume: {save_dir / _PIPELINE_MANIFEST} exists but the "
+                             f"streaming journal for {name!r} rank{component_rank} is missing.")
+          state = {
+            "journal": None,
+            "existing_keys": set(),
+            "completed": False,
+            "existing_output_bytes": 0,
+            "adopted_files": 0,
+          }
+        else:
+          journal.validate_resume(
+            component_dir,
+            component=name,
+            tp_size=component_tp,
+            tp_rank=component_rank,
+            shard_size_bytes=shard_size_bytes,
+            digests=binding.digests(),
+            target_specs=storage_specs,
+          )
+          journal.validate_incomplete_resume_artifacts(component_dir)
+          adopted = journal.adopt_unrecorded_shards(
+            component_dir,
+            expected_specs=storage_specs,
+            shard_size_bytes=shard_size_bytes,
+          )
+          adopted_files = len(adopted)
+          existing_keys = journal.existing_keys()
+          extra = existing_keys - expected_keys
+          if extra:
+            raise ValueError(f"Cannot resume streaming checkpoint at {component_dir}: recorded "
+                             f"keys do not match the binding: {sorted(extra)[:8]}")
+          if top_manifest_exists and not journal.completed:
+            raise ValueError(f"Cannot resume: {save_dir / _PIPELINE_MANIFEST} exists but the "
+                             f"streaming journal for {name!r} rank{component_rank} is "
+                             "incomplete.")
+          if journal.completed and existing_keys != expected_keys:
+            raise ValueError(f"Cannot resume completed streaming checkpoint at {component_dir}: "
+                             f"missing={sorted(expected_keys - existing_keys)[:8]}")
+          state = {
+            "journal": journal,
+            "existing_keys": existing_keys,
+            "completed": journal.completed,
+            "existing_output_bytes": journal.output_bytes,
+            "adopted_files": adopted_files,
+          }
+      else:
+        if top_manifest_exists:
+          raise ValueError(f"{save_dir} has already been converted to a quantized checkpoint.")
+        if artifacts_exist:
+          raise FileExistsError(f"Quantization artifacts already exist: {component_dir}; pass "
+                                "--resume to continue or remove them.")
+        state = {
+          "journal": None,
+          "existing_keys": set(),
+          "completed": False,
+          "existing_output_bytes": 0,
+          "adopted_files": 0,
+        }
+      resume_states[name] = state
+      requirement = binding.disk_requirement(shard_size_bytes)["required_bytes"]
+      required_total += max(requirement - int(state["existing_output_bytes"]), 0)
+      summary[name] = {
+        "completed": state["completed"],
+        "existing_keys": len(state["existing_keys"]),
+        "adopted_files": adopted_files,
+      }
+    free_bytes = int(shutil.disk_usage(_nearest_existing_path(save_dir)).free)
+    return {
+      "components": summary,
+      "required_bytes": required_total,
+      "available_bytes": free_bytes,
+    }
+
+  _, gathered_d = _sync_phase(dist, world_size, "resume-check", _phase_d)
+  required_total = sum(int(item["value"]["required_bytes"]) for item in gathered_d)
+  free_bytes = min(int(item["value"]["available_bytes"]) for item in gathered_d)
+  if free_bytes < required_total:
+    raise OSError(
+      errno.ENOSPC, f"Streaming conversion across {world_size} rank(s) requires "
+      f"{required_total} bytes ({required_total / 2 ** 30:.2f} GiB) free under {save_dir}, "
+      f"but the conservative rank-visible minimum is only {free_bytes} bytes "
+      f"({free_bytes / 2 ** 30:.2f} GiB).")
+
+  # Phase E: actual bounded conversion (no collectives inside; errors sync at the end).
+  monitor = ResourceMonitor(device)
+  conversion_result: dict[str, Any] = {}
+
+  def _phase_e() -> dict[str, Any]:
+    component_stats = {}
+    for name in component_names:
+      info = phase_a_infos[name]
+      shell, _plan = planned_shells[name]
+      binding = bindings[name]
+      component_dir = component_dirs[name]
+      component_dir.mkdir(parents=True, exist_ok=True)
+      component_tp = tp_size if tp_size > 1 else 1
+      component_rank = rank if tp_size > 1 else 0
+      stats = _convert_one_component(
+        component=name,
+        component_dir=component_dir,
+        shell=shell,
+        class_ref=info["class_ref"],
+        component_config=info["config"],
+        config=config,
+        binding=binding,
+        source_index=info["source_index"],
+        state=resume_states[name],
+        device=device,
+        shard_size_bytes=shard_size_bytes,
+        journal_tp_size=component_tp,
+        journal_tp_rank=component_rank,
+        resume=resume,
+        monitor=monitor,
+        rank=rank,
+      )
+      stats["class"] = info["class_ref"]
+      stats["serialization"] = _serialization_kind(config)
+      stats["component_dir_rel"] = _component_dir_rel(save_dir, component_dir)
+      component_stats[name] = stats
+    conversion_result["components"] = component_stats
+    return {"components": component_stats}
+
+  _, gathered_e = _sync_phase(dist, world_size, "conversion", _phase_e)
+  rank_stats = [item["value"]["components"] for item in gathered_e]
+
+  # Phase F: publish the top-level manifest after all ranks complete.
+  if dist is not None:
+    dist.barrier()
+  publish_error = None
+  top_manifest = None
+  if rank == 0:
+    try:
+      top_manifest = _top_manifest(
+        save_dir=save_dir,
+        source_model=source_root.as_posix(),
+        model_index=model_index,
+        component_names=component_names,
+        rank_stats=rank_stats,
+        tp_size=tp_size,
+      )
+      write_json_atomic(save_dir / _PIPELINE_MANIFEST, top_manifest)
+    except Exception as exc:
+      publish_error = f"{type(exc).__name__}: {exc}"
+  if dist is not None:
+    publish_payload = {"ok": publish_error is None, "error": publish_error or ""}
+    gathered_f = _exchange(dist, world_size, publish_payload)
+    errors = [
+      f"rank{index}: {item.get('error', 'unknown error')}" for index, item in enumerate(gathered_f)
+      if not item.get("ok")
+    ]
+    if errors:
+      raise RuntimeError("Streaming conversion publish failed on " + "; ".join(errors))
+    dist.barrier()
+  elif publish_error is not None:
+    raise RuntimeError(f"Streaming conversion publish failed on rank0: {publish_error}")
+
+  summary = {
+    "manifest": str(save_dir / _PIPELINE_MANIFEST),
+    "source_model": source_root.as_posix(),
+    "tp_size": tp_size,
+    "tp_rank": rank,
+    "components": conversion_result["components"],
+    "top_manifest": top_manifest if top_manifest is not None else None,
+  }
+  if rank == 0:
+    logger.info("Streaming conversion complete: %s", summary["manifest"])
+  return summary

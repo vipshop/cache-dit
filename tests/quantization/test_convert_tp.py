@@ -882,3 +882,45 @@ def test_baked_native_tp_component_roundtrip_two_ranks(tmp_path: Path, quant_typ
     test_root / "cache_dit_quant" / "transformer" / "tp2" / f"rank{rank}" for rank in range(2)
   ]
   assert all((rank_dir / "component_manifest.json").is_file() for rank_dir in rank_dirs)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2
+                    or torch.cuda.get_device_capability()[0] < 12,
+                    reason="Baked native TP save/load requires two sm120 GPUs")
+@pytest.mark.parametrize("exclude", ["proj_c", "proj_r"])
+def test_baked_native_tp_mixed_bf16_loader_two_ranks(tmp_path: Path, exclude: str) -> None:
+  """Excluded sharded layers remain BF16 wrappers and must reload as local shell linears."""
+  from cache_dit.kernels import cuda_ext_is_available
+
+  if not cuda_ext_is_available():
+    pytest.skip("Baked native TP save/load requires the CUDA extension.")
+  repo_root = Path(__file__).resolve().parents[2]
+  torchrun = Path(sys.executable).with_name("torchrun")
+  if not torchrun.is_file():
+    pytest.skip("The current interpreter's torchrun binary is unavailable.")
+  visible = os.getenv("CACHE_DIT_SVDQ_TP_TEST_CUDA_VISIBLE_DEVICES", "0,1")
+  if len([device for device in visible.split(",") if device.strip()]) < 2:
+    pytest.skip("Baked native TP save/load requires two visible devices.")
+  test_root = tmp_path / exclude
+  env = os.environ.copy()
+  env["PYTHONPATH"] = f"{repo_root / 'src'}:{repo_root}"
+  env["CUDA_VISIBLE_DEVICES"] = visible
+  env["TEST_ROOT"] = str(test_root)
+  env["QUANT_TYPE"] = "float8_per_row"
+  env["EXCLUDE"] = exclude
+  completed = subprocess.run(
+    [
+      str(torchrun),
+      "--nproc_per_node=2",
+      str(repo_root / "tests" / "quantization" / "_native_tp_baked_worker.py"),
+    ],
+    cwd=repo_root,
+    env=env,
+    capture_output=True,
+    text=True,
+  )
+  assert completed.returncode == 0, completed.stdout + "\n" + completed.stderr
+  rank_dirs = [
+    test_root / "cache_dit_quant" / "transformer" / "tp2" / f"rank{rank}" for rank in range(2)
+  ]
+  assert all((rank_dir / "component_manifest.json").is_file() for rank_dir in rank_dirs)
