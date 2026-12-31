@@ -32,7 +32,7 @@ import torch
 import torch.nn as nn
 from PIL import Image
 
-from .formal_references import MAX_REFERENCE_SECONDS, ffmpeg_exe, load_image, media_seconds, video_size
+from .base_references import MAX_REFERENCE_SECONDS, ffmpeg_exe, load_image, media_seconds, video_size
 
 # The conditioning text format, verbatim: changing (or translating) it changes the features.
 RULES = ("以下是本次请求的参考素材。ref_N 是全局槽位编号；figure_N、video_N、\n"

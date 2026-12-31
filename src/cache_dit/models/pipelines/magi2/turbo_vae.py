@@ -432,7 +432,7 @@ class Magi2TurboVAEDecoder(nn.Module):
   ) -> None:
     super().__init__()
     if fused_rms_norm:
-      raise ValueError("fused_rms_norm is not part of the local formal Turbo decoder")
+      raise ValueError("fused_rms_norm is not part of the local base Turbo decoder")
     config = _load_turbo_config(Path(config_path))
     expected = {
       "latent_channels": 48,
@@ -451,7 +451,7 @@ class Magi2TurboVAEDecoder(nn.Module):
       for key, value in expected.items() if config.get(key) != value
     }
     if mismatched:
-      raise ValueError(f"Unsupported formal MAGI-2 TurboVAED config: {mismatched}")
+      raise ValueError(f"Unsupported base MAGI-2 TurboVAED config: {mismatched}")
     self.z_dim = int(config["latent_channels"])
     self.first_chunk_size = int(config["first_chunk_size"])
     self.step_size = int(config["step_size"])

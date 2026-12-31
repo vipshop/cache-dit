@@ -20,9 +20,9 @@ from dataclasses import dataclass, field
 
 import torch
 
-from .formal_sampler import Magi2FormalGenerationConfig
-from .formal_layers import AUDIO, TEXT, VIDEO
-from .formal_references import REFERENCE_VIDEO_FPS
+from .base_sampler import Magi2BaseGenerationConfig
+from .base_layers import AUDIO, TEXT, VIDEO
+from .base_references import REFERENCE_VIDEO_FPS
 
 # Width of the latent rows handed to the transformer (the wider of the video and audio latents).
 LATENT_ROW_CHANNELS = 64
@@ -94,7 +94,7 @@ class _Clock:
   """Positions on the shared time axis (``time_pos_fps`` units per second) of video latents and
   audio rows."""
 
-  def __init__(self, cfg: Magi2FormalGenerationConfig, stride: int,
+  def __init__(self, cfg: Magi2BaseGenerationConfig, stride: int,
                device: torch.device | str) -> None:
     self.cfg, self.stride, self.device = cfg, stride, device
 
@@ -130,7 +130,7 @@ class _Clock:
 
 
 def _coords(
-  cfg: Magi2FormalGenerationConfig,
+  cfg: Magi2BaseGenerationConfig,
   grid: tuple[int, int, int],
   fps: float,
   stride: int,
@@ -221,7 +221,7 @@ class Magi2Sequence:
 
   def __init__(
     self,
-    cfg: Magi2FormalGenerationConfig,
+    cfg: Magi2BaseGenerationConfig,
     *,
     grid: tuple[int, int, int],
     audio_len: int,
@@ -231,7 +231,7 @@ class Magi2Sequence:
     world_size: int = 1,
   ) -> None:
     if world_size != 1:
-      raise NotImplementedError("MAGI-2 formal pipeline supports TP8/SP1 only")
+      raise NotImplementedError("MAGI-2 base pipeline supports TP8/SP1 only")
     if text.ndim != 2 or text.shape[1] != cfg.text_in_channels:
       raise ValueError(f"MAGI-2 text features must be [tokens, {cfg.text_in_channels}]")
     self.cfg, self.grid, self.device = cfg, grid, device

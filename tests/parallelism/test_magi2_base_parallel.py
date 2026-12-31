@@ -1,4 +1,4 @@
-"""CPU tests for formal MAGI-2 planner registry, topology gates and TP8 shard parity.
+"""CPU tests for base MAGI-2 planner registry, topology gates and TP8 shard parity.
 
 The actual 8-GPU TP8 parity test is written here but skipped unless eight CUDA devices are
 available; the CPU tests cover registry double-hit, no short-prefix registration, explicit CP
@@ -20,12 +20,12 @@ from cache_dit.distributed.transformers.register import (
   TensorParallelismPlannerRegister,
 )
 from cache_dit.models.pipelines.magi2 import parallel as parallel_module
-from cache_dit.models.pipelines.magi2.formal_transformer import Magi2FormalTransformerBlock
+from cache_dit.models.pipelines.magi2.base_transformer import Magi2BaseTransformerBlock
 from cache_dit.models.pipelines.magi2.parallel import (
   Magi2ParallelGroup,
   reset_magi2_groups,
 )
-from tests.utils.test_magi2_formal_model import tiny_config, tiny_transformer
+from tests.utils.test_magi2_base_model import tiny_config, tiny_transformer
 
 _PORT = 29637
 
@@ -48,7 +48,7 @@ class _FakeMesh:
 
 
 class _FakeParallelismConfig:
-  """Minimal ``ParallelismConfig`` surface consumed by the formal planners."""
+  """Minimal ``ParallelismConfig`` surface consumed by the base planners."""
 
   def __init__(self, **overrides):
     self.tp_size = overrides.pop("tp_size", 8)
@@ -71,20 +71,20 @@ def _planners():
   _activate_cp_planners()
   _activate_tp_planners()
   return (
-    ContextParallelismPlannerRegister.get_planner("Magi2FormalTransformerBlock")(),
-    TensorParallelismPlannerRegister.get_planner("Magi2FormalTransformerBlock")(),
+    ContextParallelismPlannerRegister.get_planner("Magi2BaseTransformerBlock")(),
+    TensorParallelismPlannerRegister.get_planner("Magi2BaseTransformerBlock")(),
   )
 
 
 def test_registry_double_hit_and_no_short_prefix():
-  """Formal and Preview class names resolve to their own planners; no ``Magi2`` prefix exists."""
+  """Base and Preview class names resolve to their own planners; no ``Magi2`` prefix exists."""
 
   _activate_cp_planners()
   _activate_tp_planners()
-  assert (ContextParallelismPlannerRegister.get_planner("Magi2FormalTransformerBlock").__name__ ==
-          "Magi2FormalContextParallelismPlanner")
-  assert (TensorParallelismPlannerRegister.get_planner("Magi2FormalTransformerBlock").__name__ ==
-          "Magi2FormalTensorParallelismPlanner")
+  assert (ContextParallelismPlannerRegister.get_planner("Magi2BaseTransformerBlock").__name__ ==
+          "Magi2BaseContextParallelismPlanner")
+  assert (TensorParallelismPlannerRegister.get_planner("Magi2BaseTransformerBlock").__name__ ==
+          "Magi2BaseTensorParallelismPlanner")
   assert (ContextParallelismPlannerRegister.get_planner("Magi2TransformerBlock").__name__ ==
           "Magi2PreviewContextParallelismPlanner")
   assert (TensorParallelismPlannerRegister.get_planner("Magi2TransformerBlock").__name__ ==
@@ -98,10 +98,10 @@ def test_registry_double_hit_and_no_short_prefix():
 
 
 def test_cp_planner_explicitly_refuses_before_mutation():
-  """Formal MAGI-2 CP is refused with NotImplementedError without touching the model."""
+  """Base MAGI-2 CP is refused with NotImplementedError without touching the model."""
 
   cp_planner, _ = _planners()
-  block = Magi2FormalTransformerBlock(tiny_config())
+  block = Magi2BaseTransformerBlock(tiny_config())
   with pytest.raises(NotImplementedError, match="Context parallelism"):
     cp_planner.apply(transformer=block, parallelism_config=_FakeParallelismConfig(tp_size=1))
   assert block._is_tp_sharded is False
@@ -123,10 +123,10 @@ def test_cp_planner_explicitly_refuses_before_mutation():
   ],
 )
 def test_tp_planner_rejects_unsupported_topologies(override, error, match):
-  """Only formal TP8 with SP1/replicated sequence layout is accepted."""
+  """Only base TP8 with SP1/replicated sequence layout is accepted."""
 
   _, tp_planner = _planners()
-  block = Magi2FormalTransformerBlock(tiny_config())
+  block = Magi2BaseTransformerBlock(tiny_config())
   with pytest.raises(error, match=match):
     tp_planner.apply(transformer=block, parallelism_config=_FakeParallelismConfig(**override))
   assert block._is_tp_sharded is False
@@ -137,10 +137,10 @@ def test_tp_planner_rejects_unsupported_topologies(override, error, match):
 
 
 def test_tp_planner_rejects_wrong_transformer_class():
-  """Formal planner must not accept Preview or foreign transformer classes."""
+  """Base planner must not accept Preview or foreign transformer classes."""
 
   _, tp_planner = _planners()
-  with pytest.raises(NotImplementedError, match="Magi2FormalTransformerBlock"):
+  with pytest.raises(NotImplementedError, match="Magi2BaseTransformerBlock"):
     tp_planner.apply(transformer=torch.nn.Linear(2, 2), parallelism_config=_FakeParallelismConfig())
 
 
@@ -148,7 +148,7 @@ def test_tp_planner_rejects_generic_tp_plan():
   """A generic ``_cache_dit_tp_plan`` is rejected on assignment and before planning."""
 
   _, tp_planner = _planners()
-  block = Magi2FormalTransformerBlock(tiny_config())
+  block = Magi2BaseTransformerBlock(tiny_config())
   with pytest.raises(ValueError, match="_cache_dit_tp_plan"):
     block._cache_dit_tp_plan = {"tp_size": 8, "layers": {}}
   assert getattr(block, "_cache_dit_tp_plan", None) is None
@@ -163,7 +163,7 @@ def test_tp_planner_shards_block_in_place(monkeypatch):
 
   _, tp_planner = _planners()
   config = tiny_config()
-  block = Magi2FormalTransformerBlock(config)
+  block = Magi2BaseTransformerBlock(config)
   rank = 5
   group = Magi2ParallelGroup(None, 8, rank, replicated_sequence=True)
   installed = {}
@@ -193,40 +193,40 @@ def test_tp_planner_shards_block_in_place(monkeypatch):
                                      config.moe_width // config.moe.num_heads)
 
 
-def test_shard_for_tp_refuses_non_formal_tp_degree():
-  """The block only accepts the formal TP8 degree for in-place sharding."""
+def test_shard_for_tp_refuses_non_base_tp_degree():
+  """The block only accepts the base TP8 degree for in-place sharding."""
 
-  block = Magi2FormalTransformerBlock(tiny_config())
+  block = Magi2BaseTransformerBlock(tiny_config())
   with pytest.raises(NotImplementedError, match="tp=8"):
     block.shard_for_tp(Magi2ParallelGroup(None, 2, 0, replicated_sequence=True))
   assert block._is_tp_sharded is False
 
 
-def test_validate_formal_tp_geometry_checks_heads_and_local_moe_heads():
+def test_validate_base_tp_geometry_checks_heads_and_local_moe_heads():
   """TP geometry validation checks head divisibility and exactly two local MoE heads."""
 
   import dataclasses
 
-  from cache_dit.models.pipelines.magi2.formal_binding import validate_formal_tp_geometry
+  from cache_dit.models.pipelines.magi2.base_binding import validate_base_tp_geometry
 
   config = tiny_config()
-  validate_formal_tp_geometry(config, 8, require_formal_tp=True)
+  validate_base_tp_geometry(config, 8, require_base_tp=True)
   with pytest.raises(NotImplementedError, match="tp=8"):
-    validate_formal_tp_geometry(config, 4, require_formal_tp=True)
+    validate_base_tp_geometry(config, 4, require_base_tp=True)
   with pytest.raises(NotImplementedError, match="SP=1"):
-    validate_formal_tp_geometry(config, 8, require_formal_tp=True, sp_size=2)
+    validate_base_tp_geometry(config, 8, require_base_tp=True, sp_size=2)
   bad_kv = dataclasses.replace(config, num_heads_kv=4)
   bad_kv.validate()
   with pytest.raises(ValueError, match="num_heads_kv"):
-    validate_formal_tp_geometry(bad_kv, 8)
+    validate_base_tp_geometry(bad_kv, 8)
   bad_moe = dataclasses.replace(config, moe=dataclasses.replace(config.moe, num_heads=8))
   bad_moe.validate()
   with pytest.raises(ValueError, match="2 local MoE heads"):
-    validate_formal_tp_geometry(bad_moe, 8)
+    validate_base_tp_geometry(bad_moe, 8)
   bad_width = dataclasses.replace(config, intermediate_size=12)
   bad_width.validate()
   with pytest.raises(ValueError, match="intermediate_size"):
-    validate_formal_tp_geometry(bad_width, 8)
+    validate_base_tp_geometry(bad_width, 8)
 
 
 def _tp8_run_rank(rank: int, world: int, tolerance: float) -> None:
@@ -253,9 +253,9 @@ def _tp8_run_rank(rank: int, world: int, tolerance: float) -> None:
     error_tensor = torch.tensor([rel], device=f"cuda:{rank}")
     dist.all_reduce(error_tensor, op=dist.ReduceOp.MAX)
     worst = float(error_tensor.item())
-    assert worst <= tolerance, f"formal TP8 rel error {worst:.3e} exceeds {tolerance:.3e}"
+    assert worst <= tolerance, f"base TP8 rel error {worst:.3e} exceeds {tolerance:.3e}"
     if rank == 0:
-      print(f"[magi2 formal tiny tp8] rel_error={worst:.3e} tol={tolerance:.3e}")
+      print(f"[magi2 base tiny tp8] rel_error={worst:.3e} tol={tolerance:.3e}")
   finally:
     dist.destroy_process_group()
 
@@ -273,11 +273,11 @@ def _tiny_inputs(device="cpu"):
   return x, text, coords, modality, time_features
 
 
-def test_formal_tp8_tiny_parity_gpu():
-  """Eight-rank TP8 formal tiny parity (opt-in GPU test; run by Lead on GPU 0-7)."""
+def test_base_tp8_tiny_parity_gpu():
+  """Eight-rank TP8 base tiny parity (opt-in GPU test; run by Lead on GPU 0-7)."""
 
   if os.environ.get("CACHE_DIT_MAGI2_GPU_TESTS") != "1":
     pytest.skip("MAGI-2 GPU tests are opt-in; set CACHE_DIT_MAGI2_GPU_TESTS=1 to run")
   if torch.cuda.device_count() < 8:
-    pytest.skip("formal MAGI-2 TP8 tiny parity needs eight CUDA devices")
+    pytest.skip("base MAGI-2 TP8 tiny parity needs eight CUDA devices")
   mp.spawn(_tp8_run_rank, args=(8, 3e-2), nprocs=8, join=True)

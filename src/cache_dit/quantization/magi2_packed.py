@@ -1,4 +1,4 @@
-"""Packed FlashInfer NVFP4 expert protocol for the formal 482B MAGI-2 MoE.
+"""Packed FlashInfer NVFP4 expert protocol for the base 482B MAGI-2 MoE.
 
 Schema and provenance follow the fixed FlashInfer PR #11229 source
 (``flashinfer.fused_moe.multi_head_latent_moe``, source commit
@@ -13,7 +13,7 @@ authoritative. The manifest carries the full file map so a tampered file or dupl
 fails closed at load time, not at the first forward.
 
 ``from_packed`` registers non-persistent buffers on a packed-mode
-:class:`~cache_dit.models.pipelines.magi2.formal_layers.Magi2FormalMultiHeadMoE` shell, rebuilds
+:class:`~cache_dit.models.pipelines.magi2.base_layers.Magi2BaseMultiHeadMoE` shell, rebuilds
 the FlashInfer packed object without calling ``prepare_weights`` or allocating BF16 expert banks,
 and sets a readiness flag because the packed shell's ``state_dict()`` is empty by design.
 """
@@ -392,7 +392,7 @@ def build_magi2_packed_entry(*,
                              weight_sha256: str = None,
                              weight_bytes: int = None,
                              source: Mapping[str, Any] = None) -> Dict[str, Any]:
-  """Build a complete standalone packed manifest entry for one formal MoE layer.
+  """Build a complete standalone packed manifest entry for one base MoE layer.
 
   :param layer_path: Optional module path (``block.layers.<i>.mlp.moe_mlp``).
   :param layer_index: Optional layer index recorded in ``source.layer``.
@@ -586,7 +586,7 @@ def _entry_geometry(entry: Mapping[str, Any]) -> Dict[str, int]:
                      f"{MAGI2_PACKED_LOCAL_HEADS} heads")
   if head_start < 0 or head_stop > MAGI2_PACKED_NUM_HEADS or head_start % MAGI2_PACKED_LOCAL_HEADS:
     raise ValueError(f"packed entry head range [{head_start}, {head_stop}) is not a local TP8 "
-                     "block of the 16-head formal MoE")
+                     "block of the 16-head base MoE")
   derived_rank = head_start // MAGI2_PACKED_LOCAL_HEADS
   if tp_rank is None:
     tp_rank = derived_rank
@@ -667,7 +667,7 @@ def validate_magi2_packed_entry(entry: Mapping[str, Any],
 
   if not isinstance(entry, Mapping):
     raise ValueError("packed MAGI-2 entry must be a mapping")
-  from ..models.pipelines.magi2.formal_binding import assert_no_generic_tp_plan
+  from ..models.pipelines.magi2.base_binding import assert_no_generic_tp_plan
 
   assert_no_generic_tp_plan(entry)
   if entry.get("format_version") != MAGI2_PACKED_FORMAT_VERSION:
@@ -692,7 +692,7 @@ def validate_magi2_packed_entry(entry: Mapping[str, Any],
     raise ValueError(f"packed quantization mismatch: expected {MAGI2_PACKED_QUANTIZATION}, got "
                      f"{packed.get('quantization')!r}")
   if packed.get("localized_experts") is not None:
-    raise ValueError("packed localized_experts must be null for the formal geometry")
+    raise ValueError("packed localized_experts must be null for the base geometry")
   arch = entry.get("arch", packed.get("backend"))
   if arch != MAGI2_PACKED_ARCH:
     raise ValueError(f"packed arch mismatch: expected {MAGI2_PACKED_ARCH}, got {arch!r}")
@@ -1000,7 +1000,7 @@ def build_packed_weights(entry: Mapping[str, Any],
 def payload_from_module(module: nn.Module) -> Dict[str, torch.Tensor]:
   """Collect the packed payload tensors stored as non-persistent module buffers.
 
-  :param module: Packed ``Magi2FormalMultiHeadMoE`` module.
+  :param module: Packed ``Magi2BaseMultiHeadMoE`` module.
   :returns: Canonical payload mapping.
   :raises ValueError: When a packed buffer is missing.
   """
@@ -1020,7 +1020,7 @@ def assert_packed_ready(module: nn.Module) -> None:
   Loaders must call this (or rely on the packed forward guard) instead of treating an empty
   ``state_dict()`` as successful materialization.
 
-  :param module: Packed ``Magi2FormalMultiHeadMoE`` module.
+  :param module: Packed ``Magi2BaseMultiHeadMoE`` module.
   :raises RuntimeError: When the module was not loaded through :func:`from_packed`.
   :raises ValueError: When any non-persistent packed buffer is missing or invalid, packed tensors
     span devices, or the packed object no longer references the exact module buffers.
@@ -1126,7 +1126,7 @@ def from_packed(module: nn.Module,
   weights object and marks the shell ready. Never calls ``prepare_weights`` and never allocates
   BF16 expert banks.
 
-  :param module: Packed-mode :class:`Magi2FormalMultiHeadMoE` shell without BF16/router params.
+  :param module: Packed-mode :class:`Magi2BaseMultiHeadMoE` shell without BF16/router params.
   :param entry: Packed layer manifest (standalone artifact shape or canonical builder shape).
   :param payload: Mapping with keys ``router3``, ``bias``, ``expert_0`` .. ``expert_4``.
   :param device: Optional target device for the packed tensors; meta is rejected.
@@ -1137,13 +1137,13 @@ def from_packed(module: nn.Module,
   :raises ValueError: On schema/geometry/provenance/tensor mismatch or a non-packed module.
   """
 
-  from ..models.pipelines.magi2.formal_layers import (
-    Magi2FormalMultiHeadMoE,
-    assert_formal_fp32_whitelist,
+  from ..models.pipelines.magi2.base_layers import (
+    Magi2BaseMultiHeadMoE,
+    assert_base_fp32_whitelist,
   )
 
-  if not isinstance(module, Magi2FormalMultiHeadMoE):
-    raise ValueError(f"from_packed expects a Magi2FormalMultiHeadMoE, got "
+  if not isinstance(module, Magi2BaseMultiHeadMoE):
+    raise ValueError(f"from_packed expects a Magi2BaseMultiHeadMoE, got "
                      f"{type(module).__name__}")
   if not getattr(module, "packed", False):
     raise ValueError("from_packed requires a packed=True shell; a reference-mode module holds "
@@ -1238,7 +1238,7 @@ def from_packed(module: nn.Module,
   module._magi2_packed_weights = packed_object
   module.magi2_packed_ready = True
   assert_packed_ready(module)
-  assert_formal_fp32_whitelist(module)
+  assert_base_fp32_whitelist(module)
   return module
 
 
@@ -1457,7 +1457,7 @@ def validate_magi2_packed_component_block(block: Mapping[str, Any],
   :raises ValueError: On a generic ``tp_plan``, missing/inconsistent provenance, recipe or geometry.
   """
 
-  from ..models.pipelines.magi2.formal_binding import assert_no_generic_tp_plan
+  from ..models.pipelines.magi2.base_binding import assert_no_generic_tp_plan
 
   assert_no_generic_tp_plan(block)
   if not isinstance(block, Mapping):

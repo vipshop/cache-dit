@@ -1,9 +1,9 @@
-"""Model-owned source slicing for the formal 482B MAGI-2 checkpoint.
+"""Model-owned source slicing for the base 482B MAGI-2 checkpoint.
 
 The released checkpoint stores modality-grouped rows, fused QKV segments, row-parallel input
 blocks and head-major ``(head, expert)`` expert banks. This module describes, per source tensor,
 which rectangular blocks a TP rank reads (``[row_range, col_range]``) and which local tensor the
-formal runtime expects, without instantiating the model (so the real 40-layer config can be
+base runtime expects, without instantiating the model (so the real 40-layer config can be
 validated on CPU metadata only). The streaming converter reuses these records and attaches
 ``file`` plus full-tensor ``row_range``/``col_range`` from its source index.
 
@@ -18,22 +18,22 @@ from typing import Any, Dict, Iterable, Mapping, Tuple
 
 import torch
 
-from .formal_configuration import Magi2FormalConfig
+from .base_configuration import Magi2BaseConfig
 
 __all__ = [
-  "FormalBindingRecord",
-  "FormalSlice",
-  "apply_formal_binding",
+  "BaseBindingRecord",
+  "BaseSlice",
+  "apply_base_binding",
   "assert_no_generic_tp_plan",
-  "build_formal_source_binding",
-  "expected_formal_source_shapes",
-  "formal_source_keys",
-  "validate_formal_tp_geometry",
+  "build_base_source_binding",
+  "expected_base_source_shapes",
+  "base_source_keys",
+  "validate_base_tp_geometry",
 ]
 
 
 @dataclasses.dataclass(frozen=True)
-class FormalSlice:
+class BaseSlice:
   """One rectangular slice of a source tensor.
 
   :param row_range: Half-open ``(start, stop)`` range on dim 0, or ``None`` for all rows.
@@ -50,7 +50,7 @@ class FormalSlice:
 
 
 @dataclasses.dataclass(frozen=True)
-class FormalBindingRecord:
+class BaseBindingRecord:
   """One source tensor -> local runtime tensor mapping.
 
   :param source_key: Checkpoint key.
@@ -63,7 +63,7 @@ class FormalBindingRecord:
   """
 
   source_key: str
-  slices: Tuple[FormalSlice, ...]
+  slices: Tuple[BaseSlice, ...]
   target_key: str
   target_dtype: str
   target_shape: Tuple[int, ...]
@@ -107,16 +107,16 @@ def _resolve_dtype(name: str) -> torch.dtype:
   return dtype
 
 
-def validate_formal_tp_geometry(config: Magi2FormalConfig,
-                                tp_size: int,
-                                *,
-                                require_formal_tp: bool = False,
-                                sp_size: int = 1) -> None:
-  """Validate the formal TP geometry before any module mutation.
+def validate_base_tp_geometry(config: Magi2BaseConfig,
+                              tp_size: int,
+                              *,
+                              require_base_tp: bool = False,
+                              sp_size: int = 1) -> None:
+  """Validate the base TP geometry before any module mutation.
 
-  :param config: Formal architecture config.
+  :param config: Base architecture config.
   :param tp_size: Tensor-parallel degree.
-  :param require_formal_tp: When true, only the first-release ``tp=8`` layout is accepted.
+  :param require_base_tp: When true, only the first-release ``tp=8`` layout is accepted.
   :param sp_size: Sequence-parallel degree (must be 1).
   :raises NotImplementedError: For a non-first-release TP degree or SP > 1.
   :raises ValueError: When a head/width dimension does not divide by ``tp_size``.
@@ -125,11 +125,11 @@ def validate_formal_tp_geometry(config: Magi2FormalConfig,
   if tp_size < 1:
     raise ValueError(f"tp_size must be >= 1, got {tp_size}")
   if sp_size != 1:
-    raise NotImplementedError(f"formal MAGI-2 supports SP=1 only, got sp_size={sp_size}")
+    raise NotImplementedError(f"base MAGI-2 supports SP=1 only, got sp_size={sp_size}")
   if tp_size == 1:
     return
-  if require_formal_tp and tp_size != 8:
-    raise NotImplementedError(f"formal MAGI-2 tensor parallelism requires tp=8, got tp={tp_size}")
+  if require_base_tp and tp_size != 8:
+    raise NotImplementedError(f"base MAGI-2 tensor parallelism requires tp=8, got tp={tp_size}")
   if config.num_heads_q % tp_size:
     raise ValueError(f"num_heads_q={config.num_heads_q} must divide by TP={tp_size}")
   if config.num_heads_kv % tp_size:
@@ -137,7 +137,7 @@ def validate_formal_tp_geometry(config: Magi2FormalConfig,
   if config.moe.num_heads % tp_size:
     raise ValueError(f"moe.num_heads={config.moe.num_heads} must divide by TP={tp_size}")
   if config.moe.num_heads // tp_size != 2:
-    raise ValueError(f"formal MAGI-2 TP requires exactly 2 local MoE heads per rank; "
+    raise ValueError(f"base MAGI-2 TP requires exactly 2 local MoE heads per rank; "
                      f"moe.num_heads={config.moe.num_heads} with TP={tp_size} gives "
                      f"{config.moe.num_heads // tp_size}")
   widths = {
@@ -187,18 +187,18 @@ def _column_slices(full_rows_per_modality: int,
     for size in segments:
       local = size // tp_size
       start = base + offset + tp_rank * local
-      collected.append(FormalSlice(row_range=(start, start + local)))
+      collected.append(BaseSlice(row_range=(start, start + local)))
       offset += size
   return collected, local_per_modality
 
 
 def _grouped_column_record(source_key: str, full_rows_per_modality: int, num_modality: int, splits,
                            in_features: int, tp_size: int, tp_rank: int, dtype: torch.dtype,
-                           transform: str) -> FormalBindingRecord:
+                           transform: str) -> BaseBindingRecord:
   """Build one grouped column-parallel weight record."""
 
   slices, local_out = _column_slices(full_rows_per_modality, num_modality, splits, tp_size, tp_rank)
-  return FormalBindingRecord(
+  return BaseBindingRecord(
     source_key=source_key,
     slices=tuple(slices),
     target_key=source_key,
@@ -209,16 +209,16 @@ def _grouped_column_record(source_key: str, full_rows_per_modality: int, num_mod
 
 
 def _plain_column_record(source_key: str, out_features: int, in_features: int, tp_size: int,
-                         tp_rank: int, dtype: torch.dtype) -> FormalBindingRecord:
+                         tp_rank: int, dtype: torch.dtype) -> BaseBindingRecord:
   """Build one plain (non-grouped) column-parallel weight record."""
 
   if out_features % tp_size:
     raise ValueError(f"column width {out_features} must divide by TP={tp_size}")
   local = out_features // tp_size
   start = tp_rank * local
-  return FormalBindingRecord(
+  return BaseBindingRecord(
     source_key=source_key,
-    slices=(FormalSlice(row_range=(start, start + local)), ),
+    slices=(BaseSlice(row_range=(start, start + local)), ),
     target_key=source_key,
     target_dtype=_dtype_name(dtype),
     target_shape=(local, in_features),
@@ -228,16 +228,16 @@ def _plain_column_record(source_key: str, out_features: int, in_features: int, t
 
 def _row_record(source_key: str, num_modality: int, out_features: int, in_features: int,
                 tp_size: int, tp_rank: int, dtype: torch.dtype, *,
-                grouped: bool) -> FormalBindingRecord:
+                grouped: bool) -> BaseBindingRecord:
   """Build one row-parallel weight record (2-D column block over all rows)."""
 
   if in_features % tp_size:
     raise ValueError(f"row input width {in_features} must divide by TP={tp_size}")
   local = in_features // tp_size
   start = tp_rank * local
-  return FormalBindingRecord(
+  return BaseBindingRecord(
     source_key=source_key,
-    slices=(FormalSlice(col_range=(start, start + local)), ),
+    slices=(BaseSlice(col_range=(start, start + local)), ),
     target_key=source_key,
     target_dtype=_dtype_name(dtype),
     target_shape=(num_modality * out_features, local),
@@ -248,12 +248,12 @@ def _row_record(source_key: str, num_modality: int, out_features: int, in_featur
 def _copy_record(source_key: str,
                  shape: Tuple[int, ...],
                  dtype: torch.dtype,
-                 transform: str = "copy") -> FormalBindingRecord:
+                 transform: str = "copy") -> BaseBindingRecord:
   """Build a replicated full-copy record."""
 
-  return FormalBindingRecord(
+  return BaseBindingRecord(
     source_key=source_key,
-    slices=(FormalSlice(), ),
+    slices=(BaseSlice(), ),
     target_key=source_key,
     target_dtype=_dtype_name(dtype),
     target_shape=tuple(int(dim) for dim in shape),
@@ -261,9 +261,9 @@ def _copy_record(source_key: str,
   )
 
 
-def _layer_source_records(config: Magi2FormalConfig, layer_index: int, tp_size: int,
+def _layer_source_records(config: Magi2BaseConfig, layer_index: int, tp_size: int,
                           tp_rank: int) -> list:
-  """Return every source binding record of one formal transformer layer."""
+  """Return every source binding record of one base transformer layer."""
 
   hidden = config.hidden_size
   head_dim = config.head_dim
@@ -357,36 +357,36 @@ def _layer_source_records(config: Magi2FormalConfig, layer_index: int, tp_size: 
                   grouped=True))
     expert_target_rows = local_heads * moe.num_experts
     records.append(
-      FormalBindingRecord(
+      BaseBindingRecord(
         source_key=f"{mlp}.moe_mlp.W_gate_up",
-        slices=(FormalSlice(row_range=row_range), ),
+        slices=(BaseSlice(row_range=row_range), ),
         target_key=f"{mlp}.moe_mlp.W_gate_up",
         target_dtype=_dtype_name(torch.bfloat16),
         target_shape=(expert_target_rows, 2 * d_expert, d_head),
         transform="expert_rows",
       ))
     records.append(
-      FormalBindingRecord(
+      BaseBindingRecord(
         source_key=f"{mlp}.moe_mlp.W_down",
-        slices=(FormalSlice(row_range=row_range), ),
+        slices=(BaseSlice(row_range=row_range), ),
         target_key=f"{mlp}.moe_mlp.W_down",
         target_dtype=_dtype_name(torch.bfloat16),
         target_shape=(expert_target_rows, d_head, d_expert),
         transform="expert_rows",
       ))
     records.append(
-      FormalBindingRecord(
+      BaseBindingRecord(
         source_key=f"{mlp}.moe_mlp.router.weight",
-        slices=(FormalSlice(row_range=row_range), ),
+        slices=(BaseSlice(row_range=row_range), ),
         target_key=f"{mlp}.moe_mlp.router.weight",
         target_dtype=_dtype_name(torch.float32),
         target_shape=(expert_target_rows, d_head),
         transform="expert_rows",
       ))
     records.append(
-      FormalBindingRecord(
+      BaseBindingRecord(
         source_key=f"{mlp}.moe_mlp.router.expert_bias",
-        slices=(FormalSlice(row_range=row_range), ),
+        slices=(BaseSlice(row_range=row_range), ),
         target_key=f"{mlp}.moe_mlp.router.expert_bias",
         target_dtype=_dtype_name(torch.float32),
         target_shape=(expert_target_rows, ),
@@ -411,31 +411,31 @@ def _layer_source_records(config: Magi2FormalConfig, layer_index: int, tp_size: 
   return records
 
 
-def build_formal_source_binding(config: Magi2FormalConfig,
-                                tp_size: int,
-                                tp_rank: int,
-                                *,
-                                sp_size: int = 1) -> Tuple[FormalBindingRecord, ...]:
+def build_base_source_binding(config: Magi2BaseConfig,
+                              tp_size: int,
+                              tp_rank: int,
+                              *,
+                              sp_size: int = 1) -> Tuple[BaseBindingRecord, ...]:
   """Build the model-owned source slicing records for one TP rank.
 
   For ``tp_size == 1`` every source key is a full ``copy`` (identity); for ``tp_size > 1`` each
-  record carries the fixed modality-major / segment-order slices of the formal layout.
+  record carries the fixed modality-major / segment-order slices of the base layout.
 
-  :param config: Formal architecture config.
+  :param config: Base architecture config.
   :param tp_size: Tensor-parallel degree.
   :param tp_rank: Tensor-parallel rank in ``[0, tp_size)``.
-  :param sp_size: Sequence-parallel degree; forwarded to the formal geometry validator.
+  :param sp_size: Sequence-parallel degree; forwarded to the base geometry validator.
   :returns: Records sorted by ``source_key``.
   :raises ValueError: On an invalid rank or sharded width.
   """
 
   if tp_size < 1 or not 0 <= tp_rank < tp_size:
     raise ValueError(f"invalid tp_rank {tp_rank} for tp_size {tp_size}")
-  validate_formal_tp_geometry(config, tp_size, sp_size=sp_size)
+  validate_base_tp_geometry(config, tp_size, sp_size=sp_size)
 
   if tp_size == 1:
     records = []
-    for key, (shape, dtype) in expected_formal_source_shapes(config).items():
+    for key, (shape, dtype) in expected_base_source_shapes(config).items():
       records.append(_copy_record(key, shape, dtype))
     return tuple(sorted(records, key=lambda record: record.source_key))
 
@@ -464,10 +464,10 @@ def build_formal_source_binding(config: Magi2FormalConfig,
   return tuple(sorted(records, key=lambda record: record.source_key))
 
 
-def expected_formal_source_shapes(config: Magi2FormalConfig) -> Dict[str, Tuple[tuple, Any]]:
-  """Return the full source shape and dtype of every formal checkpoint key.
+def expected_base_source_shapes(config: Magi2BaseConfig) -> Dict[str, Tuple[tuple, Any]]:
+  """Return the full source shape and dtype of every base checkpoint key.
 
-  :param config: Formal architecture config.
+  :param config: Base architecture config.
   :returns: Mapping ``source_key -> (shape, torch.dtype)``.
   """
 
@@ -536,17 +536,17 @@ def expected_formal_source_shapes(config: Magi2FormalConfig) -> Dict[str, Tuple[
   return shapes
 
 
-def formal_source_keys(config: Magi2FormalConfig) -> Tuple[str, ...]:
-  """Return every formal source key in sorted order.
+def base_source_keys(config: Magi2BaseConfig) -> Tuple[str, ...]:
+  """Return every base source key in sorted order.
 
-  :param config: Formal architecture config.
+  :param config: Base architecture config.
   :returns: Sorted tuple of checkpoint keys.
   """
 
-  return tuple(sorted(expected_formal_source_shapes(config)))
+  return tuple(sorted(expected_base_source_shapes(config)))
 
 
-def _apply_slice(source: torch.Tensor, item: FormalSlice) -> torch.Tensor:
+def _apply_slice(source: torch.Tensor, item: BaseSlice) -> torch.Tensor:
   """Apply one rectangular slice to a source tensor."""
 
   tensor = source
@@ -565,13 +565,13 @@ def _apply_slice(source: torch.Tensor, item: FormalSlice) -> torch.Tensor:
   return tensor
 
 
-def apply_formal_binding(records: Iterable[FormalBindingRecord],
-                         source_tensors: Mapping[str, torch.Tensor],
-                         *,
-                         strict: bool = True) -> Dict[str, torch.Tensor]:
+def apply_base_binding(records: Iterable[BaseBindingRecord],
+                       source_tensors: Mapping[str, torch.Tensor],
+                       *,
+                       strict: bool = True) -> Dict[str, torch.Tensor]:
   """Apply binding records to in-memory full source tensors (tests / converter oracle).
 
-  :param records: Records from :func:`build_formal_source_binding`.
+  :param records: Records from :func:`build_base_source_binding`.
   :param source_tensors: Mapping of checkpoint key to full source tensor.
   :param strict: Reject missing source tensors and source dtype mismatches.
   :returns: Mapping of target key to local tensor in record order.
@@ -612,14 +612,14 @@ def apply_formal_binding(records: Iterable[FormalBindingRecord],
   if strict:
     missing = sorted(set(source_tensors) - {record.source_key for record in records})
     if missing:
-      raise ValueError(f"source tensors not covered by the formal binding: {missing[:8]}")
+      raise ValueError(f"source tensors not covered by the base binding: {missing[:8]}")
   return bound
 
 
 def assert_no_generic_tp_plan(manifest: Mapping[str, Any]) -> None:
   """Reject any component manifest that carries a generic ``tp_plan`` block.
 
-  Formal MAGI-2 components must use the model-owned TP8 sharding and the ``magi2_packed`` block;
+  Base MAGI-2 components must use the model-owned TP8 sharding and the ``magi2_packed`` block;
   a generic DTensor ``tp_plan`` would be silently replayed by the TP planner base class.
 
   :param manifest: Component or packed manifest mapping.
@@ -633,7 +633,7 @@ def assert_no_generic_tp_plan(manifest: Mapping[str, Any]) -> None:
     if isinstance(value, Mapping):
       for key, child in value.items():
         if key == "tp_plan" and child not in (None, {}, []):
-          raise ValueError(f"formal MAGI-2 component manifest must not carry a generic tp_plan "
+          raise ValueError(f"base MAGI-2 component manifest must not carry a generic tp_plan "
                            f"(found at {path}.{key})")
         _walk(child, f"{path}.{key}")
     elif isinstance(value, (list, tuple)):

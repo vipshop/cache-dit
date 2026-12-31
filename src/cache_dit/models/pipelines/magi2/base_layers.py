@@ -1,9 +1,9 @@
-"""Formal MAGI-2 runtime layers: GQA attention, mHC, MoE and fp32 adapters.
+"""Base MAGI-2 runtime layers: GQA attention, mHC, MoE and fp32 adapters.
 
 Arithmetic and parameter naming follow ``vllm-omni/vllm_omni/diffusion/models/magi2/modeling.py``
-(Apache-2.0, Copyright (c) 2026 SandAI). This is the released 482B formal network, not the
+(Apache-2.0, Copyright (c) 2026 SandAI). This is the released 482B base network, not the
 Preview network: direct gamma RMSNorm, halves SwiGLU7, 64Q/8KV grouped-query attention with a
-full 1-D FP32 sink vector, formal mHC (one FP32 grouped projection plus bias per branch),
+full 1-D FP32 sink vector, base mHC (one FP32 grouped projection plus bias per branch),
 ``W_gate_up`` / ``W_down`` multi-head MoE with local ``(head, expert)`` rows, and 10-axis Fourier
 RoPE. No CUDA/MUSA/NPU fused kernels and no vLLM ``Attention`` layer: one portable PyTorch path
 (plus the optional FlashInfer packed expert mode owned by :mod:`...quantization.magi2_packed`).
@@ -22,19 +22,19 @@ __all__ = [
   "NUM_MODALITY",
   "TEXT",
   "VIDEO",
-  "Magi2FormalAttention",
-  "Magi2FormalFourierRope",
-  "Magi2FormalGroupedLinear",
-  "Magi2FormalHyperConnection",
-  "Magi2FormalMLP",
-  "Magi2FormalMoELayer",
-  "Magi2FormalMultiHeadMoE",
-  "Magi2FormalPostAdapter",
-  "Magi2FormalPreAdapter",
-  "Magi2FormalRMSNorm",
-  "apply_formal_rope",
+  "Magi2BaseAttention",
+  "Magi2BaseFourierRope",
+  "Magi2BaseGroupedLinear",
+  "Magi2BaseHyperConnection",
+  "Magi2BaseMLP",
+  "Magi2BaseMoELayer",
+  "Magi2BaseMultiHeadMoE",
+  "Magi2BasePostAdapter",
+  "Magi2BasePreAdapter",
+  "Magi2BaseRMSNorm",
+  "apply_base_rope",
   "attention_with_sinks",
-  "assert_formal_fp32_whitelist",
+  "assert_base_fp32_whitelist",
   "rms_norm",
   "swiglu7",
   "swiglu7_cast",
@@ -45,10 +45,10 @@ VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
 
 # Rows per FP32 RMSNorm tile in the post adapter so the full residual width never materializes as
-# one FP32 tensor on a low-headroom device (matches the formal reference).
+# one FP32 tensor on a low-headroom device (matches the base reference).
 _POST_ADAPTER_ROW_CHUNK = 16384
 
-# Packed FlashInfer geometry constants of the released formal MoE bank.
+# Packed FlashInfer geometry constants of the released base MoE bank.
 _PACKED_D_HEAD = 512
 _PACKED_D_EXPERT = 2048
 _PACKED_NUM_HEADS = 16
@@ -90,17 +90,17 @@ def rms_norm(x: torch.Tensor,
   return (t * w).to(out_dtype or x.dtype)
 
 
-class _FormalFP32GuardMixin:
-  """Reject formal FP32 casts before any child tensor is mutated."""
+class _BaseFP32GuardMixin:
+  """Reject base FP32 casts before any child tensor is mutated."""
 
   def _apply(self, fn, recurse: bool = True):
-    return _apply_formal_with_fp32_guard(self, fn, recurse, super()._apply)
+    return _apply_base_with_fp32_guard(self, fn, recurse, super()._apply)
 
 
-class Magi2FormalRMSNorm(_FormalFP32GuardMixin, nn.Module):
-  """Direct-gamma modality RMSNorm of the formal MAGI-2 network.
+class Magi2BaseRMSNorm(_BaseFP32GuardMixin, nn.Module):
+  """Direct-gamma modality RMSNorm of the base MAGI-2 network.
 
-  Unlike Preview, the released formal checkpoint stores the multiplier itself (initialized to
+  Unlike Preview, the released base checkpoint stores the multiplier itself (initialized to
   ones), not a ``+1`` offset.
 
   :param dim: Normalized feature width.
@@ -134,11 +134,11 @@ class Magi2FormalRMSNorm(_FormalFP32GuardMixin, nn.Module):
     return rms_norm(x, self.weight, sizes, self.eps, self.out_dtype or x.dtype)
 
 
-class Magi2FormalGroupedLinear(_FormalFP32GuardMixin, Magi2GroupedLinear):
+class Magi2BaseGroupedLinear(_BaseFP32GuardMixin, Magi2GroupedLinear):
   """Modality-grouped linear built on the Preview sharding geometry.
 
   Reuses :class:`~.common_layers.Magi2GroupedLinear` for ``_column_slices`` / ``shard_for_tp`` /
-  ``shard_checkpoint_weight`` while reproducing the formal reference forward: per-modality
+  ``shard_checkpoint_weight`` while reproducing the base reference forward: per-modality
   ``torch.mm`` on the modality-sorted rows and an FP32 row-parallel reduction before the cast back
   to the input dtype.
 
@@ -176,7 +176,7 @@ class Magi2FormalGroupedLinear(_FormalFP32GuardMixin, Magi2GroupedLinear):
     )
     self.num_modality = num_modality
     # Remember construction-time precision so later direct tampering cannot remove the guard.
-    self._formal_fp32_weight = self.weight.dtype == torch.float32
+    self._base_fp32_weight = self.weight.dtype == torch.float32
 
   def shard_checkpoint_weight(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
     """Convert the released grouped weight into this rank's shard.
@@ -253,7 +253,7 @@ def swiglu7_pair(gate: torch.Tensor,
 def swiglu7(x: torch.Tensor, alpha: float = 1.702, limit: float = 7.0) -> torch.Tensor:
   """Clamped SwiGLU7 over ``[gate_half | linear_half]`` packed columns.
 
-  The released formal checkpoint stores the gate columns **before** the linear columns
+  The released base checkpoint stores the gate columns **before** the linear columns
   (``chunk(2, dim=-1)``), unlike the Preview network which interleaves them.
 
   :param x: Tensor whose last dimension concatenates gate then linear channels.
@@ -275,7 +275,7 @@ def swiglu7_cast(x: torch.Tensor) -> torch.Tensor:
   return swiglu7(x).to(x.dtype)
 
 
-def apply_formal_rope(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
+def apply_base_rope(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
   """Rotate the first ``rope.shape[-1]`` features of ``x`` by each row's ``[sin | cos]``.
 
   :param x: ``[tokens, heads, head_dim]`` query or key tensor.
@@ -312,7 +312,7 @@ def _freq_bands(num_bands: int) -> torch.Tensor:
   return (1.0 / (10000.0 ** exponent)).to(dtype=torch.float32, device="cpu")
 
 
-class Magi2FormalFourierRope(_FormalFP32GuardMixin, nn.Module):
+class Magi2BaseFourierRope(_BaseFP32GuardMixin, nn.Module):
   """``[sin | cos]`` RoPE features of every row's 10-axis (or 9-axis) coordinates.
 
   ``multimodal=True`` coords are ``[tokens, 10]``: ``(text_order, t, h, w, T, H, W, ref_T,
@@ -357,8 +357,8 @@ class Magi2FormalFourierRope(_FormalFP32GuardMixin, nn.Module):
     return torch.cat([proj.sin(), proj.cos()], dim=1).flatten(1)
 
 
-class Magi2FormalHyperConnection(_FormalFP32GuardMixin, nn.Module):
-  """Formal mHC around one branch (one FP32 grouped projection plus bias per layer).
+class Magi2BaseHyperConnection(_BaseFP32GuardMixin, nn.Module):
+  """Base mHC around one branch (one FP32 grouped projection plus bias per layer).
 
   The ``n`` residual streams are mixed into the branch input (pre), and the branch output is
   spread back over them while the streams mix (post, res). One FP32 linear of the RMS-normalized
@@ -384,7 +384,7 @@ class Magi2FormalHyperConnection(_FormalFP32GuardMixin, nn.Module):
     self.hidden_size = hidden_size
     self.sinkhorn_iterations = sinkhorn_iterations
     self.eps = sinkhorn_epsilon
-    self.proj = Magi2FormalGroupedLinear(
+    self.proj = Magi2BaseGroupedLinear(
       num_streams * hidden_size,
       2 * num_streams + num_streams * num_streams,
       num_modality=num_modality,
@@ -398,7 +398,7 @@ class Magi2FormalHyperConnection(_FormalFP32GuardMixin, nn.Module):
 
     :param s: ``[tokens, n, hidden]`` residual stream stack in modality order.
     :param ctx: Forward context exposing ``sizes``.
-    :returns: ``(h_post, h_res, mixed)`` matching the formal reference dtypes.
+    :returns: ``(h_post, h_res, mixed)`` matching the base reference dtypes.
     """
 
     n = self.n
@@ -519,15 +519,15 @@ def attention_with_sinks(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, sink
   return _scale_sink(out, lse, sinks, q)
 
 
-class Magi2FormalAttention(_FormalFP32GuardMixin, nn.Module):
-  """Formal GQA attention: grouped Q/KV projections, per-head gating and learned sinks.
+class Magi2BaseAttention(_BaseFP32GuardMixin, nn.Module):
+  """Base GQA attention: grouped Q/KV projections, per-head gating and learned sinks.
 
-  The module owns the formal 64Q/8KV head split: ``linear_qkv`` is a column-parallel grouped
+  The module owns the base 64Q/8KV head split: ``linear_qkv`` is a column-parallel grouped
   linear over the fused QKV segments, ``linear_proj`` is row-parallel over the query width, and
   ``linear_g`` is an FP32 column-parallel gate. ``sinks`` keeps the full FP32 ``[num_heads_q]``
   vector on every rank; :meth:`forward` selects this rank's local head slice.
 
-  :param config: Formal architecture config.
+  :param config: Base architecture config.
   :param num_modality: Number of per-modality weight groups (3 on multimodal layers, else 1).
   :param tp_group: Parameter-parallel group; defaults to the installed group.
   """
@@ -540,8 +540,8 @@ class Magi2FormalAttention(_FormalFP32GuardMixin, nn.Module):
     self.head_dim = config.head_dim
     global_q_size = config.num_heads_q * self.head_dim
     global_kv_size = config.num_heads_kv * self.head_dim
-    self.pre_norm = Magi2FormalRMSNorm(config.hidden_size, num_modality=num_modality)
-    self.linear_g = Magi2FormalGroupedLinear(
+    self.pre_norm = Magi2BaseRMSNorm(config.hidden_size, num_modality=num_modality)
+    self.linear_g = Magi2BaseGroupedLinear(
       config.hidden_size,
       config.num_heads_q,
       num_modality=num_modality,
@@ -549,7 +549,7 @@ class Magi2FormalAttention(_FormalFP32GuardMixin, nn.Module):
       parallel_mode="column",
       tp_group=self.tp_group,
     )
-    self.linear_qkv = Magi2FormalGroupedLinear(
+    self.linear_qkv = Magi2BaseGroupedLinear(
       config.hidden_size,
       global_q_size + 2 * global_kv_size,
       num_modality=num_modality,
@@ -558,7 +558,7 @@ class Magi2FormalAttention(_FormalFP32GuardMixin, nn.Module):
       splits=(global_q_size, global_kv_size, global_kv_size),
       tp_group=self.tp_group,
     )
-    self.linear_proj = Magi2FormalGroupedLinear(
+    self.linear_proj = Magi2BaseGroupedLinear(
       global_q_size,
       config.hidden_size,
       num_modality=num_modality,
@@ -567,12 +567,12 @@ class Magi2FormalAttention(_FormalFP32GuardMixin, nn.Module):
       tp_group=self.tp_group,
     )
     self.sinks = nn.Parameter(torch.empty(config.num_heads_q, dtype=torch.float32))
-    self.q_norm = Magi2FormalRMSNorm(self.head_dim,
-                                     num_modality=num_modality,
-                                     out_dtype=torch.float32)
-    self.k_norm = Magi2FormalRMSNorm(self.head_dim,
-                                     num_modality=num_modality,
-                                     out_dtype=torch.float32)
+    self.q_norm = Magi2BaseRMSNorm(self.head_dim,
+                                   num_modality=num_modality,
+                                   out_dtype=torch.float32)
+    self.k_norm = Magi2BaseRMSNorm(self.head_dim,
+                                   num_modality=num_modality,
+                                   out_dtype=torch.float32)
     self._refresh_head_geometry()
 
   def _refresh_head_geometry(self) -> None:
@@ -605,7 +605,7 @@ class Magi2FormalAttention(_FormalFP32GuardMixin, nn.Module):
     self.linear_proj.shard_for_tp(tp_group)
     self._refresh_head_geometry()
     if tuple(self.sinks.shape) != (self.config.num_heads_q, ):
-      raise ValueError(f"formal attention sinks must stay full "
+      raise ValueError(f"base attention sinks must stay full "
                        f"[{self.config.num_heads_q}], got {tuple(self.sinks.shape)}")
 
   def local_sinks(self) -> torch.Tensor:
@@ -615,15 +615,15 @@ class Magi2FormalAttention(_FormalFP32GuardMixin, nn.Module):
     """
 
     if self.sinks.ndim != 1 or self.sinks.shape[0] != self.config.num_heads_q:
-      raise ValueError(f"formal attention sinks must be full [{self.config.num_heads_q}], got "
+      raise ValueError(f"base attention sinks must be full [{self.config.num_heads_q}], got "
                        f"{tuple(self.sinks.shape)}")
     if self.sinks.dtype != torch.float32:
-      raise ValueError(f"formal attention sinks must stay FP32, got {self.sinks.dtype}")
+      raise ValueError(f"base attention sinks must stay FP32, got {self.sinks.dtype}")
     start = self.tp_group.rank * self.num_heads_q
     return self.sinks[start:start + self.num_heads_q]
 
   def forward(self, hidden_states: torch.Tensor, rope: torch.Tensor, ctx) -> torch.Tensor:
-    """Run formal GQA attention over modality-sorted hidden states.
+    """Run base GQA attention over modality-sorted hidden states.
 
     :param hidden_states: ``[tokens, hidden]`` layer input in modality order.
     :param rope: ``[tokens, rope_width]`` FP32 rotary table.
@@ -639,8 +639,8 @@ class Magi2FormalAttention(_FormalFP32GuardMixin, nn.Module):
     q = q.reshape(rows, self.num_heads_q, self.head_dim)
     k = k.reshape(rows, self.num_heads_kv, self.head_dim)
     v = v.reshape(rows, self.num_heads_kv, self.head_dim)
-    q = apply_formal_rope(self.q_norm(q, ctx.sizes)[ctx.inv_perm], rope)
-    k = apply_formal_rope(self.k_norm(k, ctx.sizes)[ctx.inv_perm], rope)
+    q = apply_base_rope(self.q_norm(q, ctx.sizes)[ctx.inv_perm], rope)
+    k = apply_base_rope(self.k_norm(k, ctx.sizes)[ctx.inv_perm], rope)
     v = v[ctx.inv_perm]
     out = attention_with_sinks(q, k, v, self.local_sinks(), int(ctx.valid))
     gate = torch.sigmoid(gate).view(out.shape[0], self.num_heads_q).float()
@@ -648,10 +648,10 @@ class Magi2FormalAttention(_FormalFP32GuardMixin, nn.Module):
     return self.linear_proj(out, ctx.sizes)
 
 
-class Magi2FormalMLP(_FormalFP32GuardMixin, nn.Module):
-  """Dense SwiGLU7 MLP of the formal MAGI-2 transformer.
+class Magi2BaseMLP(_BaseFP32GuardMixin, nn.Module):
+  """Dense SwiGLU7 MLP of the base MAGI-2 transformer.
 
-  :param config: Formal architecture config.
+  :param config: Base architecture config.
   :param num_modality: Number of per-modality weight groups.
   :param tp_group: Parameter-parallel group; defaults to the installed group.
   """
@@ -659,8 +659,8 @@ class Magi2FormalMLP(_FormalFP32GuardMixin, nn.Module):
   def __init__(self, config, num_modality: int = 1, tp_group: Magi2ParallelGroup = None) -> None:
     super().__init__()
     intermediate = config.intermediate_size
-    self.pre_norm = Magi2FormalRMSNorm(config.hidden_size, num_modality=num_modality)
-    self.gate_up_proj = Magi2FormalGroupedLinear(
+    self.pre_norm = Magi2BaseRMSNorm(config.hidden_size, num_modality=num_modality)
+    self.gate_up_proj = Magi2BaseGroupedLinear(
       config.hidden_size,
       2 * intermediate,
       num_modality=num_modality,
@@ -669,7 +669,7 @@ class Magi2FormalMLP(_FormalFP32GuardMixin, nn.Module):
       splits=(intermediate, intermediate),
       tp_group=tp_group,
     )
-    self.down_proj = Magi2FormalGroupedLinear(
+    self.down_proj = Magi2BaseGroupedLinear(
       intermediate,
       config.hidden_size,
       num_modality=num_modality,
@@ -692,8 +692,8 @@ class Magi2FormalMLP(_FormalFP32GuardMixin, nn.Module):
     return self.down_proj(activated, ctx.sizes)
 
 
-class Magi2FormalMultiHeadMoE(nn.Module):
-  """Routed experts of the formal MAGI-2 multi-head MoE.
+class Magi2BaseMultiHeadMoE(nn.Module):
+  """Routed experts of the base MAGI-2 multi-head MoE.
 
   Two modes share the same module tree and geometry:
 
@@ -704,7 +704,7 @@ class Magi2FormalMultiHeadMoE(nn.Module):
     :func:`cache_dit.quantization.magi2_packed.from_packed` fills non-persistent buffers and the
     packed object. ``state_dict()`` is empty by design and ``magi2_packed_ready`` guards forward.
 
-  :param config: Formal MoE config.
+  :param config: Base MoE config.
   :param hidden_size: Global routed-expert input width (``config.moe_width``).
   :param tp_group: Parameter-parallel group ruling the local head slice.
   :param packed: Build the packed FlashInfer shell instead of BF16 expert banks.
@@ -948,7 +948,7 @@ class Magi2FormalMultiHeadMoE(nn.Module):
 
     rows = x.shape[0]
     if split_sizes is not None and list(split_sizes) != [rows]:
-      raise NotImplementedError("formal MAGI-2 MoE supports SP=1 only; got split_sizes="
+      raise NotImplementedError("base MAGI-2 MoE supports SP=1 only; got split_sizes="
                                 f"{list(split_sizes)}")
     heads = x.view(rows, self.local_heads, self.d_head)
     if self.packed:
@@ -964,16 +964,16 @@ class Magi2FormalMultiHeadMoE(nn.Module):
 
   def _apply(self, fn, recurse: bool = True):
     if not self.packed or not self.magi2_packed_ready:
-      return _apply_formal_with_fp32_guard(self, fn, recurse, super()._apply)
+      return _apply_base_with_fp32_guard(self, fn, recurse, super()._apply)
     from ....quantization.magi2_packed import apply_packed_to_module
 
     return apply_packed_to_module(self, fn, recurse=recurse, super_apply=super()._apply)
 
 
-class Magi2FormalMoELayer(_FormalFP32GuardMixin, nn.Module):
-  """Formal MoE layer: split/merge projected routed experts plus shared and modality experts.
+class Magi2BaseMoELayer(_BaseFP32GuardMixin, nn.Module):
+  """Base MoE layer: split/merge projected routed experts plus shared and modality experts.
 
-  :param config: Formal architecture config.
+  :param config: Base architecture config.
   :param tp_group: Parameter-parallel group; defaults to the installed group.
   :param packed: Build the routed experts as a parameter-free packed FlashInfer shell.
   """
@@ -981,23 +981,23 @@ class Magi2FormalMoELayer(_FormalFP32GuardMixin, nn.Module):
   def __init__(self, config, *, tp_group: Magi2ParallelGroup = None, packed: bool = False) -> None:
     super().__init__()
     hidden, moe, mid = config.hidden_size, config.moe, config.moe_width
-    self.pre_norm = Magi2FormalRMSNorm(hidden, num_modality=NUM_MODALITY)
-    self.split_linear = Magi2FormalGroupedLinear(hidden,
-                                                 mid,
-                                                 num_modality=1,
-                                                 dtype=torch.bfloat16,
-                                                 parallel_mode="column",
-                                                 tp_group=tp_group)
-    self.merge_linear = Magi2FormalGroupedLinear(mid,
-                                                 hidden,
-                                                 num_modality=1,
-                                                 dtype=torch.bfloat16,
-                                                 parallel_mode="row",
-                                                 tp_group=tp_group)
-    self.moe_mlp = Magi2FormalMultiHeadMoE(moe, mid, tp_group=tp_group, packed=packed)
+    self.pre_norm = Magi2BaseRMSNorm(hidden, num_modality=NUM_MODALITY)
+    self.split_linear = Magi2BaseGroupedLinear(hidden,
+                                               mid,
+                                               num_modality=1,
+                                               dtype=torch.bfloat16,
+                                               parallel_mode="column",
+                                               tp_group=tp_group)
+    self.merge_linear = Magi2BaseGroupedLinear(mid,
+                                               hidden,
+                                               num_modality=1,
+                                               dtype=torch.bfloat16,
+                                               parallel_mode="row",
+                                               tp_group=tp_group)
+    self.moe_mlp = Magi2BaseMultiHeadMoE(moe, mid, tp_group=tp_group, packed=packed)
     shared = moe.shared_expert_intermediate_size
     specific = moe.modality_specific_expert_intermediate_size
-    self.shared_gate_up_proj = Magi2FormalGroupedLinear(
+    self.shared_gate_up_proj = Magi2BaseGroupedLinear(
       hidden,
       2 * shared,
       num_modality=1,
@@ -1006,13 +1006,13 @@ class Magi2FormalMoELayer(_FormalFP32GuardMixin, nn.Module):
       splits=(shared, shared),
       tp_group=tp_group,
     )
-    self.shared_down_proj = Magi2FormalGroupedLinear(shared,
-                                                     hidden,
-                                                     num_modality=1,
-                                                     dtype=torch.bfloat16,
-                                                     parallel_mode="row",
-                                                     tp_group=tp_group)
-    self.modality_gate_up_proj = Magi2FormalGroupedLinear(
+    self.shared_down_proj = Magi2BaseGroupedLinear(shared,
+                                                   hidden,
+                                                   num_modality=1,
+                                                   dtype=torch.bfloat16,
+                                                   parallel_mode="row",
+                                                   tp_group=tp_group)
+    self.modality_gate_up_proj = Magi2BaseGroupedLinear(
       hidden,
       2 * specific,
       num_modality=NUM_MODALITY,
@@ -1021,15 +1021,15 @@ class Magi2FormalMoELayer(_FormalFP32GuardMixin, nn.Module):
       splits=(specific, specific),
       tp_group=tp_group,
     )
-    self.modality_down_proj = Magi2FormalGroupedLinear(specific,
-                                                       hidden,
-                                                       num_modality=NUM_MODALITY,
-                                                       dtype=torch.bfloat16,
-                                                       parallel_mode="row",
-                                                       tp_group=tp_group)
+    self.modality_down_proj = Magi2BaseGroupedLinear(specific,
+                                                     hidden,
+                                                     num_modality=NUM_MODALITY,
+                                                     dtype=torch.bfloat16,
+                                                     parallel_mode="row",
+                                                     tp_group=tp_group)
 
   def forward(self, hidden_states: torch.Tensor, ctx) -> torch.Tensor:
-    """Run the formal MoE layer branch.
+    """Run the base MoE layer branch.
 
     :param hidden_states: ``[tokens, hidden]`` input in modality order.
     :param ctx: Forward context exposing ``sizes`` and ``split_sizes``.
@@ -1060,10 +1060,10 @@ class Magi2FormalMoELayer(_FormalFP32GuardMixin, nn.Module):
     self.modality_down_proj.shard_for_tp(tp_group)
 
 
-class Magi2FormalPreAdapter(_FormalFP32GuardMixin, nn.Module):
-  """Formal pre-adapter: FP32 per-modality embedders plus the 10-axis Fourier RoPE.
+class Magi2BasePreAdapter(_BaseFP32GuardMixin, nn.Module):
+  """Base pre-adapter: FP32 per-modality embedders plus the 10-axis Fourier RoPE.
 
-  :param config: Formal architecture config.
+  :param config: Base architecture config.
   """
 
   def __init__(self, config) -> None:
@@ -1073,7 +1073,7 @@ class Magi2FormalPreAdapter(_FormalFP32GuardMixin, nn.Module):
     self.video_embedder = nn.Linear(config.video_in_channels, self.width, dtype=torch.float32)
     self.text_embedder = nn.Linear(config.text_in_channels, self.width, dtype=torch.float32)
     self.audio_embedder = nn.Linear(config.audio_in_channels, self.width, dtype=torch.float32)
-    self.rope = Magi2FormalFourierRope(config.rope_dim, config.use_multimodal_rope)
+    self.rope = Magi2BaseFourierRope(config.rope_dim, config.use_multimodal_rope)
 
   def forward(self, x: torch.Tensor, text: torch.Tensor, ctx) -> torch.Tensor:
     """Project every token into the mHC stream stack in modality order.
@@ -1095,10 +1095,10 @@ class Magi2FormalPreAdapter(_FormalFP32GuardMixin, nn.Module):
     return out
 
 
-class Magi2FormalPostAdapter(_FormalFP32GuardMixin, nn.Module):
-  """Formal post-adapter: RMS-normalized video/audio rows through FP32 output linears.
+class Magi2BasePostAdapter(_BaseFP32GuardMixin, nn.Module):
+  """Base post-adapter: RMS-normalized video/audio rows through FP32 output linears.
 
-  :param config: Formal architecture config.
+  :param config: Base architecture config.
   """
 
   def __init__(self, config) -> None:
@@ -1140,8 +1140,8 @@ class Magi2FormalPostAdapter(_FormalFP32GuardMixin, nn.Module):
     return out
 
 
-def _formal_fp32_paths(module: nn.Module) -> tuple:
-  """Return every parameter/buffer path covered by the formal FP32 whitelist."""
+def _base_fp32_paths(module: nn.Module) -> tuple:
+  """Return every parameter/buffer path covered by the base FP32 whitelist."""
 
   paths = set()
 
@@ -1149,20 +1149,20 @@ def _formal_fp32_paths(module: nn.Module) -> tuple:
     paths.add(f"{prefix}.{name}" if prefix else name)
 
   for prefix, child in module.named_modules():
-    if isinstance(child, (Magi2FormalRMSNorm, Magi2FormalPreAdapter, Magi2FormalPostAdapter)):
+    if isinstance(child, (Magi2BaseRMSNorm, Magi2BasePreAdapter, Magi2BasePostAdapter)):
       for name, _ in child.named_parameters(recurse=True):
         _add(prefix, name)
-    if isinstance(child, Magi2FormalGroupedLinear) and getattr(child, "_formal_fp32_weight", False):
+    if isinstance(child, Magi2BaseGroupedLinear) and getattr(child, "_base_fp32_weight", False):
       _add(prefix, "weight")
-    if isinstance(child, Magi2FormalFourierRope):
+    if isinstance(child, Magi2BaseFourierRope):
       _add(prefix, "bands")
-    if isinstance(child, Magi2FormalHyperConnection):
+    if isinstance(child, Magi2BaseHyperConnection):
       _add(prefix, "bias")
       _add(prefix, "proj.weight")
-    if isinstance(child, Magi2FormalAttention):
+    if isinstance(child, Magi2BaseAttention):
       _add(prefix, "linear_g.weight")
       _add(prefix, "sinks")
-    if isinstance(child, Magi2FormalMultiHeadMoE):
+    if isinstance(child, Magi2BaseMultiHeadMoE):
       if child.packed:
         if child.magi2_packed_ready:
           _add(prefix, "bias")
@@ -1172,50 +1172,50 @@ def _formal_fp32_paths(module: nn.Module) -> tuple:
   return tuple(sorted(paths))
 
 
-def _formal_fp32_tensors(module: nn.Module) -> dict:
+def _base_fp32_tensors(module: nn.Module) -> dict:
   """Collect registered FP32 state plus RoPE's intentionally plain CPU tensor attribute."""
 
   tensors = dict(module.named_parameters())
   tensors.update(dict(module.named_buffers()))
   for prefix, child in module.named_modules():
-    if isinstance(child, Magi2FormalFourierRope):
+    if isinstance(child, Magi2BaseFourierRope):
       path = f"{prefix}.bands" if prefix else "bands"
       tensors[path] = child.bands
   return tensors
 
 
-def assert_formal_fp32_whitelist(module: nn.Module) -> None:
-  """Assert that every formal FP32-only weight and buffer is present and still FP32.
+def assert_base_fp32_whitelist(module: nn.Module) -> None:
+  """Assert that every base FP32-only weight and buffer is present and still FP32.
 
   Loaders call this after materialization. It covers q/k and other RMSNorms, FP32 grouped
   projections, Fourier RoPE bands, mHC projections/biases, ``linear_g``, full attention sinks,
   reference router state, packed expert bias, and pre/post adapters without casting any tensor.
 
-  :param module: Formal leaf, intermediate module, block or outer transformer.
+  :param module: Base leaf, intermediate module, block or outer transformer.
   :raises ValueError: When a whitelisted tensor is missing or has silently changed dtype.
   """
 
-  tensors = _formal_fp32_tensors(module)
-  for path in _formal_fp32_paths(module):
+  tensors = _base_fp32_tensors(module)
+  for path in _base_fp32_paths(module):
     tensor = tensors.get(path)
     if not isinstance(tensor, torch.Tensor):
-      raise ValueError(f"formal FP32 whitelist tensor {path!r} is missing")
+      raise ValueError(f"base FP32 whitelist tensor {path!r} is missing")
     if tensor.dtype != torch.float32:
-      raise ValueError(f"formal FP32 whitelist tensor {path!r} must stay torch.float32, got "
+      raise ValueError(f"base FP32 whitelist tensor {path!r} must stay torch.float32, got "
                        f"{tensor.dtype}")
 
 
-def _apply_formal_with_fp32_guard(module: nn.Module, fn, recurse: bool, super_apply):
+def _apply_base_with_fp32_guard(module: nn.Module, fn, recurse: bool, super_apply):
   """Preflight FP32 dtype preservation before recursing, then verify the result."""
 
-  assert_formal_fp32_whitelist(module)
-  tensors = _formal_fp32_tensors(module)
-  devices = {tensors[path].device for path in _formal_fp32_paths(module)}
+  assert_base_fp32_whitelist(module)
+  tensors = _base_fp32_tensors(module)
+  devices = {tensors[path].device for path in _base_fp32_paths(module)}
   for device in devices:
     probe = fn(torch.empty(0, dtype=torch.float32, device=device))
     if not isinstance(probe, torch.Tensor) or probe.dtype != torch.float32:
-      raise ValueError("formal MAGI-2 FP32 whitelist tensors cannot be cast; use device-only "
+      raise ValueError("base MAGI-2 FP32 whitelist tensors cannot be cast; use device-only "
                        "migration and leave q/k norms, mHC, linear_g, adapters and sinks in FP32")
   applied = super_apply(fn, recurse=recurse)
-  assert_formal_fp32_whitelist(module)
+  assert_base_fp32_whitelist(module)
   return applied

@@ -3,7 +3,7 @@
 # Copyright (c) 2026 SandAI. All Rights Reserved.
 """Released MAGI-2 clip geometry, noise and sixteen-step shifted Euler sampler.
 
-The formal model is distilled and uses no classifier-free guidance. Video and audio share the step
+The base model is distilled and uses no classifier-free guidance. Video and audio share the step
 count but have different shifted time tables. An I2V first frame is clean at time zero and is
 restored before and after every velocity call.
 """
@@ -20,7 +20,7 @@ import torch
 
 
 @dataclass(frozen=True)
-class Magi2FormalGenerationConfig:
+class Magi2BaseGenerationConfig:
   """Generation constants of the released ``sand-ai/MAGI-2`` model."""
 
   fps: float = 25.0
@@ -43,7 +43,7 @@ class Magi2FormalGenerationConfig:
     if self.fps not in (25.0, 12.5):
       raise ValueError(f"MAGI-2 fps must be 25 or 12.5, got {self.fps!r}")
     if self.num_inference_steps != 16:
-      raise ValueError("the formal MAGI-2 release requires exactly 16 inference steps")
+      raise ValueError("the base MAGI-2 release requires exactly 16 inference steps")
 
   @property
   def tail_frames(self) -> int:
@@ -67,8 +67,8 @@ class Magi2FormalGenerationConfig:
     return video, max(1, math.ceil(clip * self.audio_sample_rate / self.audio_hop_length))
 
 
-MAGI2_FORMAL_GENERATION_CONFIG = Magi2FormalGenerationConfig()
-MAGI2_FORMAL_SIZES = {
+MAGI2_BASE_GENERATION_CONFIG = Magi2BaseGenerationConfig()
+MAGI2_BASE_SIZES = {
   "16:9": (1280, 720),
   "9:16": (720, 1280),
   "4:3": (1120, 832),
@@ -76,7 +76,7 @@ MAGI2_FORMAL_SIZES = {
   "1:1": (960, 960),
   "21:9": (1472, 640),
 }
-MAGI2_FORMAL_SIZES_BY_RESOLUTION = {
+MAGI2_BASE_SIZES_BY_RESOLUTION = {
   "540p": {
     "16:9": (896, 512),
     "9:16": (512, 896),
@@ -85,30 +85,30 @@ MAGI2_FORMAL_SIZES_BY_RESOLUTION = {
     "1:1": (720, 720),
     "21:9": (1120, 480),
   },
-  "720p": MAGI2_FORMAL_SIZES,
+  "720p": MAGI2_BASE_SIZES,
 }
-MAGI2_FORMAL_ASPECT_BY_SIZE = {
+MAGI2_BASE_ASPECT_BY_SIZE = {
   size: name
-  for sizes in MAGI2_FORMAL_SIZES_BY_RESOLUTION.values()
+  for sizes in MAGI2_BASE_SIZES_BY_RESOLUTION.values()
   for name, size in sizes.items()
 }
-MAGI2_FORMAL_RESOLUTION_BY_SIZE = {
+MAGI2_BASE_RESOLUTION_BY_SIZE = {
   size: resolution
-  for resolution, sizes in MAGI2_FORMAL_SIZES_BY_RESOLUTION.items()
+  for resolution, sizes in MAGI2_BASE_SIZES_BY_RESOLUTION.items()
   for size in sizes.values()
 }
-MAGI2_FORMAL_FRAME_RATES = (25.0, 12.5)
+MAGI2_BASE_FRAME_RATES = (25.0, 12.5)
 
 
 def resolve_base_fps(fps: object = None) -> float:
   if fps is None:
-    return MAGI2_FORMAL_GENERATION_CONFIG.fps
+    return MAGI2_BASE_GENERATION_CONFIG.fps
   error = f"MAGI-2 fps must be 25 or 12.5, got {fps!r}."
   try:
     value = float(fps)
   except (TypeError, ValueError, OverflowError) as exc:
     raise ValueError(error) from exc
-  if value not in MAGI2_FORMAL_FRAME_RATES:
+  if value not in MAGI2_BASE_FRAME_RATES:
     raise ValueError(error)
   return value
 
@@ -129,17 +129,17 @@ def resolve_base_size(
       size = (int(str(width)), int(str(height)))
     except (TypeError, ValueError) as exc:
       raise ValueError("MAGI-2 dimensions must be positive integers") from exc
-    if size not in MAGI2_FORMAL_ASPECT_BY_SIZE:
-      choices = ", ".join(f"{w}x{h}" for w, h in MAGI2_FORMAL_ASPECT_BY_SIZE)
+    if size not in MAGI2_BASE_ASPECT_BY_SIZE:
+      choices = ", ".join(f"{w}x{h}" for w, h in MAGI2_BASE_ASPECT_BY_SIZE)
       raise ValueError(f"Unsupported MAGI-2 size {width}x{height}, choose from {choices}.")
   if resolution is None:
-    resolution = MAGI2_FORMAL_RESOLUTION_BY_SIZE[size] if size else "720p"
+    resolution = MAGI2_BASE_RESOLUTION_BY_SIZE[size] if size else "720p"
   bucket = str(resolution).strip().lower()
-  if bucket not in MAGI2_FORMAL_SIZES_BY_RESOLUTION:
+  if bucket not in MAGI2_BASE_SIZES_BY_RESOLUTION:
     raise ValueError(f"Unsupported MAGI-2 resolution {bucket!r}, choose from 540p or 720p.")
-  sizes = MAGI2_FORMAL_SIZES_BY_RESOLUTION[bucket]
+  sizes = MAGI2_BASE_SIZES_BY_RESOLUTION[bucket]
   if aspect_ratio is None:
-    aspect_ratio = MAGI2_FORMAL_ASPECT_BY_SIZE[size] if size else "16:9"
+    aspect_ratio = MAGI2_BASE_ASPECT_BY_SIZE[size] if size else "16:9"
   aspect = str(aspect_ratio).strip().lower().replace("x", ":").replace("/", ":")
   if aspect not in sizes:
     raise ValueError(f"Unsupported MAGI-2 aspect ratio {aspect!r}; choose from {', '.join(sizes)}.")
@@ -151,14 +151,14 @@ def resolve_base_size(
 
 def latent_lengths(
   seconds: float,
-  cfg: Magi2FormalGenerationConfig = MAGI2_FORMAL_GENERATION_CONFIG,
+  cfg: Magi2BaseGenerationConfig = MAGI2_BASE_GENERATION_CONFIG,
 ) -> tuple[int, int]:
   return cfg.latent_lengths(seconds)
 
 
 def output_frames(
   video_latents: int,
-  cfg: Magi2FormalGenerationConfig = MAGI2_FORMAL_GENERATION_CONFIG,
+  cfg: Magi2BaseGenerationConfig = MAGI2_BASE_GENERATION_CONFIG,
 ) -> int:
   return cfg.output_frames(video_latents)
 
@@ -175,7 +175,7 @@ def sample_noise(shape: tuple[int, ...], *, seed: int, stream: str) -> torch.Ten
 
 def shifted_schedule(steps: int, shift: float) -> torch.Tensor:
   if steps != 16:
-    raise ValueError("the formal MAGI-2 release requires exactly 16 inference steps")
+    raise ValueError("the base MAGI-2 release requires exactly 16 inference steps")
   if not math.isfinite(shift) or shift <= 0:
     raise ValueError("MAGI-2 schedule shift must be positive and finite")
   schedule = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float32)
@@ -196,7 +196,7 @@ class _Velocity(Protocol):
 
 @dataclass(frozen=True)
 class Magi2EulerSchedule:
-  """Request-local video and audio clocks for the fixed formal sampler."""
+  """Request-local video and audio clocks for the fixed base sampler."""
 
   video_ts: torch.Tensor
   audio_ts: torch.Tensor
@@ -226,7 +226,7 @@ class Magi2EulerSchedule:
     edit=None,
   ) -> tuple[torch.Tensor, torch.Tensor]:
     if edit is not None:
-      raise NotImplementedError("formal MAGI-2 region editing is not implemented")
+      raise NotImplementedError("base MAGI-2 region editing is not implemented")
 
     def hold(value: torch.Tensor) -> torch.Tensor:
       return value if first_frame is None else torch.cat([first_frame.to(value), value[:, 1:]],
@@ -256,7 +256,7 @@ def denoise(
 ) -> tuple[torch.Tensor, torch.Tensor]:
   """Run sixteen Euler steps without CFG, cache, refiner or timestep injection."""
   if edit is not None:
-    raise NotImplementedError("formal MAGI-2 region editing is not implemented")
+    raise NotImplementedError("base MAGI-2 region editing is not implemented")
   schedule = Magi2EulerSchedule.create(steps, video_shift, audio_shift, video.device)
   for index in range(steps):
     video, audio = schedule.advance(velocity, index, video, audio, first_frame)
@@ -266,9 +266,9 @@ def denoise(
 
 
 __all__ = [
-  "MAGI2_FORMAL_GENERATION_CONFIG",
+  "MAGI2_BASE_GENERATION_CONFIG",
   "Magi2EulerSchedule",
-  "Magi2FormalGenerationConfig",
+  "Magi2BaseGenerationConfig",
   "denoise",
   "latent_lengths",
   "output_frames",

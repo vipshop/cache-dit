@@ -1,4 +1,4 @@
-"""Tokenizer/media tests and real-weight codec coverage for formal MAGI-2."""
+"""Tokenizer/media tests and real-weight codec coverage for base MAGI-2."""
 
 import os
 import subprocess
@@ -10,16 +10,16 @@ import pytest
 import torch
 from PIL import Image
 
-from cache_dit.models.pipelines.magi2 import formal_references as refs
+from cache_dit.models.pipelines.magi2 import base_references as refs
 from cache_dit.models.pipelines.magi2.ear_vae import Magi2EarVAE
-from cache_dit.models.pipelines.magi2.formal_text import (
+from cache_dit.models.pipelines.magi2.base_text import (
   AUDIO_PLACEHOLDER,
   MAX_PROMPT_TOKENS,
   Magi2TextEncoder,
 )
 from cache_dit.models.pipelines.magi2.turbo_vae import Magi2TurboVAEDecoder
 
-_ASSETS = Path(os.environ.get("MAGI2_FORMAL_ASSETS", "/workspace/dev/vipshop/hf_models"))
+_ASSETS = Path(os.environ.get("MAGI2_BASE_ASSETS", "/workspace/dev/vipshop/hf_models"))
 _QWEN = _ASSETS / "Qwen/Qwen3.5-27B"
 _EAR = _ASSETS / "EAR_VAE"
 _STATS = _ASSETS / "MAGI-2/audio_latent_stats.safetensors"
@@ -128,7 +128,7 @@ def test_real_media_probe_video_audio_preprocessing(tmp_path):
 
 def _tokenizer_only_encoder():
   if not (_QWEN / "config.json").is_file():
-    pytest.skip(f"formal tokenizer asset not found: {_QWEN}")
+    pytest.skip(f"base tokenizer asset not found: {_QWEN}")
   pytest.importorskip("transformers")
   from transformers import AutoProcessor
 
@@ -158,9 +158,9 @@ def test_joint_tokenizer_prompt_suffix_and_audio_placeholder():
     encoder.build_inputs(too_long, [])
 
 
-@pytest.mark.skipif(os.environ.get("CACHE_DIT_FORMAL_TEXT") != "1",
+@pytest.mark.skipif(os.environ.get("CACHE_DIT_BASE_TEXT") != "1",
                     reason="real Qwen3.5-27B feature extraction is opt-in")
-def test_real_formal_text_features():
+def test_real_base_text_features():
   encoder = Magi2TextEncoder(str(_QWEN), local_files_only=True)
   feature = encoder.encode("A red fox walks through snow.")
   assert feature.ndim == 2 and feature.shape[1] == 5120
@@ -170,13 +170,13 @@ def test_real_formal_text_features():
 
 def test_real_ear_weight_coverage_and_audio_smoke():
   if not (_EAR / "pretrained_weight/ear_vae_44k.pyt").is_file() or not _STATS.is_file():
-    pytest.skip("formal EAR weights or MAGI-2 audio statistics are unavailable")
+    pytest.skip("base EAR weights or MAGI-2 audio statistics are unavailable")
   model = Magi2EarVAE(_EAR, _STATS)
   assert model.sample_rate == 44100 and model.hop_length == 1024
   assert model.latent_mean.shape == model.latent_std.shape == (1, 64, 1)
   assert model.latent_mean.dtype == model.latent_std.dtype == torch.float32
   assert all(parameter.dtype == torch.float32 for parameter in model.parameters())
-  if os.environ.get("CACHE_DIT_FORMAL_CODECS") != "1":
+  if os.environ.get("CACHE_DIT_BASE_CODECS") != "1":
     pytest.skip("EAR numerical smoke is opt-in; full strict weight coverage already passed")
   waveform = torch.randn(2, 2048) * 0.01
   latent = model.encode(waveform)
@@ -187,11 +187,11 @@ def test_real_ear_weight_coverage_and_audio_smoke():
 
 def test_real_turbo_weight_coverage_and_bounded_decode_smoke():
   if not (_TURBO / "config.json").is_file() or not (_TURBO / "model.safetensors").is_file():
-    pytest.skip("formal TurboVAED weights are unavailable")
+    pytest.skip("base TurboVAED weights are unavailable")
   model = Magi2TurboVAEDecoder(_TURBO / "config.json", _TURBO / "model.safetensors")
   assert model.z_dim == 48 and model.temporal_compression_ratio == 4
   assert model.spatial_compression_ratio == 16 and model.first_chunk_size == model.step_size == 7
-  if os.environ.get("CACHE_DIT_FORMAL_CODECS") != "1":
+  if os.environ.get("CACHE_DIT_BASE_CODECS") != "1":
     pytest.skip("Turbo numerical smoke is opt-in; full strict weight coverage already passed")
   output = model.decode(torch.randn(1, 48, 1, 1, 1), output_offload=True)
   assert output.shape == (1, 3, 1, 16, 16) and output.device.type == "cpu"

@@ -1,4 +1,4 @@
-"""Model-owned source binding tests for the formal 482B MAGI-2 checkpoint.
+"""Model-owned source binding tests for the base 482B MAGI-2 checkpoint.
 
 Covers: TP1 identity, TP8 byte-exact equivalence with ``shard_for_tp`` /
 ``shard_checkpoint_weight`` / expert head slicing, fixed modality-major segment order,
@@ -12,21 +12,21 @@ from pathlib import Path
 import pytest
 import torch
 
-from cache_dit.models.pipelines.magi2.formal_binding import (
-  apply_formal_binding,
+from cache_dit.models.pipelines.magi2.base_binding import (
+  apply_base_binding,
   assert_no_generic_tp_plan,
-  build_formal_source_binding,
-  expected_formal_source_shapes,
+  build_base_source_binding,
+  expected_base_source_shapes,
 )
-from cache_dit.models.pipelines.magi2.formal_configuration import Magi2FormalConfig
-from cache_dit.models.pipelines.magi2.formal_transformer import Magi2FormalTransformer
+from cache_dit.models.pipelines.magi2.base_configuration import Magi2BaseConfig
+from cache_dit.models.pipelines.magi2.base_transformer import Magi2BaseTransformer
 from cache_dit.models.pipelines.magi2.parallel import Magi2ParallelGroup, reset_magi2_groups
-from tests.utils.test_magi2_formal_model import tiny_config, tiny_transformer
+from tests.utils.test_magi2_base_model import tiny_config, tiny_transformer
 
-_DEFAULT_FORMAL_DIR = "/workspace/dev/vipshop/hf_models/MAGI-2"
+_DEFAULT_BASE_DIR = "/workspace/dev/vipshop/hf_models/MAGI-2"
 
 
-def _source_snapshot(model: Magi2FormalTransformer):
+def _source_snapshot(model: Magi2BaseTransformer):
   return {key: value.detach().clone() for key, value in model.state_dict().items()}
 
 
@@ -36,7 +36,7 @@ def test_tp1_binding_is_identity():
   reset_magi2_groups()
   model = tiny_transformer(seed=2)
   snapshot = _source_snapshot(model)
-  records = build_formal_source_binding(model.config, 1, 0)
+  records = build_base_source_binding(model.config, 1, 0)
   assert len(records) == len(snapshot)
   assert {record.source_key for record in records} == set(snapshot)
   for record in records:
@@ -45,7 +45,7 @@ def test_tp1_binding_is_identity():
     assert record.target_dtype == str(snapshot[record.source_key].dtype)
     assert len(record.slices) == 1
     assert record.slices[0].row_range is None and record.slices[0].col_range is None
-  bound = apply_formal_binding(records, snapshot)
+  bound = apply_base_binding(records, snapshot)
   assert set(bound) == set(snapshot)
   for key, tensor in snapshot.items():
     assert torch.equal(bound[key], tensor), key
@@ -55,9 +55,9 @@ def test_binding_forwards_sp_size_to_geometry_validation():
   """SP>1 is rejected by the public binding builder before any source slicing."""
 
   config = tiny_config()
-  build_formal_source_binding(config, 1, 0, sp_size=1)
+  build_base_source_binding(config, 1, 0, sp_size=1)
   with pytest.raises(NotImplementedError, match="SP=1"):
-    build_formal_source_binding(config, 1, 0, sp_size=2)
+    build_base_source_binding(config, 1, 0, sp_size=2)
 
 
 def test_tp8_binding_matches_sharded_model_byte_exact():
@@ -69,12 +69,12 @@ def test_tp8_binding_matches_sharded_model_byte_exact():
   snapshot = _source_snapshot(model)
   for rank in (0, 1, 3, 7):
     reset_magi2_groups()
-    sharded = Magi2FormalTransformer(config).eval().requires_grad_(False)
+    sharded = Magi2BaseTransformer(config).eval().requires_grad_(False)
     sharded.load_state_dict(snapshot)
     group = Magi2ParallelGroup(None, 8, rank, replicated_sequence=True)
     sharded.shard_for_tp(group)
-    records = build_formal_source_binding(config, 8, rank)
-    bound = apply_formal_binding(records, snapshot)
+    records = build_base_source_binding(config, 8, rank)
+    bound = apply_base_binding(records, snapshot)
     for record in records:
       if len(record.slices) == 1 and record.slices[0].col_range is not None:
         assert bound[record.target_key].is_contiguous(), record.target_key
@@ -93,12 +93,12 @@ def test_binding_matches_shard_checkpoint_weight_and_expert_slicing():
   model = tiny_transformer(seed=4)
   snapshot = _source_snapshot(model)
   rank = 5
-  sharded = Magi2FormalTransformer(config).eval().requires_grad_(False)
+  sharded = Magi2BaseTransformer(config).eval().requires_grad_(False)
   sharded.load_state_dict(snapshot)
   group = Magi2ParallelGroup(None, 8, rank, replicated_sequence=True)
   sharded.shard_for_tp(group)
-  records = build_formal_source_binding(config, 8, rank)
-  bound = apply_formal_binding(records, snapshot)
+  records = build_base_source_binding(config, 8, rank)
+  bound = apply_base_binding(records, snapshot)
   modules = dict(sharded.named_modules())
   grouped_names = (
     "block.layers.0.attention.linear_g.weight",
@@ -134,7 +134,7 @@ def test_binding_concat_order_is_modality_major_then_segment_order():
   """Column grouped records list modality blocks ascending then q/k/v or gate/up segments."""
 
   config = tiny_config()
-  records = {record.source_key: record for record in build_formal_source_binding(config, 8, 2)}
+  records = {record.source_key: record for record in build_base_source_binding(config, 8, 2)}
   rank = 2
   qkv = records["block.layers.0.attention.linear_qkv.weight"]
   q_size = config.num_heads_q * config.head_dim
@@ -170,8 +170,8 @@ def test_binding_concat_order_is_modality_major_then_segment_order():
 def test_binding_keeps_fp32_whitelist_and_full_sinks():
   """FP32 whitelist tensors replicate full and are never cast; sinks stay full [num_heads_q]."""
 
-  config = Magi2FormalConfig()
-  records = {record.source_key: record for record in build_formal_source_binding(config, 8, 6)}
+  config = Magi2BaseConfig()
+  records = {record.source_key: record for record in build_base_source_binding(config, 8, 6)}
   full_width = config.virtual_width
   replicated = {
     "pre_adapter.video_embedder.weight": ((full_width, config.video_in_channels), "torch.float32"),
@@ -211,24 +211,24 @@ def test_apply_binding_rejects_missing_and_dtype_cast():
   config = tiny_config()
   model = tiny_transformer(seed=6)
   snapshot = _source_snapshot(model)
-  records = build_formal_source_binding(config, 1, 0)
+  records = build_base_source_binding(config, 1, 0)
   missing = dict(snapshot)
   missing.pop(records[0].source_key)
   with pytest.raises(KeyError, match="missing"):
-    apply_formal_binding(records, missing)
+    apply_base_binding(records, missing)
   cast = dict(snapshot)
   sinks = "block.layers.0.attention.sinks"
   cast[sinks] = cast[sinks].bfloat16()
   with pytest.raises(ValueError, match="FP32 whitelist"):
-    apply_formal_binding(records, cast)
+    apply_base_binding(records, cast)
   extra = dict(snapshot)
   extra["block.layers.0.moe_mlp.unexpected"] = torch.zeros(1)
   with pytest.raises(ValueError, match="not covered"):
-    apply_formal_binding(records, extra)
+    apply_base_binding(records, extra)
 
 
 def test_assert_no_generic_tp_plan_rejects_tampered_manifest():
-  """Formal components must never carry a generic DTensor tp_plan block."""
+  """Base components must never carry a generic DTensor tp_plan block."""
 
   assert_no_generic_tp_plan({"magi2_packed": {"layers": {}}, "version": 1})
   with pytest.raises(ValueError, match="tp_plan"):
@@ -237,18 +237,18 @@ def test_assert_no_generic_tp_plan_rejects_tampered_manifest():
     assert_no_generic_tp_plan({"magi2_packed": {"layers": {"a": {"tp_plan": {"x": 1}}}}})
 
 
-def test_real_formal_config_metadata_coverage_856():
-  """The pure-CPU formal binding must cover all 856 released checkpoint entries."""
+def test_real_base_config_metadata_coverage_856():
+  """The pure-CPU base binding must cover all 856 released checkpoint entries."""
 
-  root = Path(os.environ.get("CACHE_DIT_MAGI2_FORMAL_DIR", _DEFAULT_FORMAL_DIR))
+  root = Path(os.environ.get("CACHE_DIT_MAGI2_BASE_DIR", _DEFAULT_BASE_DIR))
   if not root.is_dir():
-    pytest.skip(f"MAGI-2 formal weights directory not found: {root}")
+    pytest.skip(f"MAGI-2 base weights directory not found: {root}")
 
   from safetensors import safe_open
   import json
 
-  config = Magi2FormalConfig()
-  expected = expected_formal_source_shapes(config)
+  config = Magi2BaseConfig()
+  expected = expected_base_source_shapes(config)
   counts = {"common": 0, "dense": 0, "moe": 0, "adapter": 0}
   for key in expected:
     if key.startswith(("pre_adapter.", "post_adapter.")):
@@ -264,7 +264,7 @@ def test_real_formal_config_metadata_coverage_856():
   assert sum(counts.values()) == len(expected) == 856
 
   index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
-  records = build_formal_source_binding(config, 8, 0)
+  records = build_base_source_binding(config, 8, 0)
   assert len(records) == 856
   assert {record.source_key for record in records} == set(index)
 

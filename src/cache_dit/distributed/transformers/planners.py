@@ -178,8 +178,8 @@ def _activate_cp_planners():
     ".longlive2", "LongLive2ContextParallelismPlanner", ImportErrorContextParallelismPlanner)
   Magi2PreviewContextParallelismPlanner = _safe_import(  # noqa: F841
     ".magi2", "Magi2PreviewContextParallelismPlanner", ImportErrorContextParallelismPlanner)
-  Magi2FormalContextParallelismPlanner = _safe_import(  # noqa: F841
-    ".magi2_formal", "Magi2FormalContextParallelismPlanner", ImportErrorContextParallelismPlanner)
+  Magi2BaseContextParallelismPlanner = _safe_import(  # noqa: F841
+    ".magi2_base", "Magi2BaseContextParallelismPlanner", ImportErrorContextParallelismPlanner)
   LongCatVideoAvatarContextParallelismPlanner = _safe_import(  # noqa: F841
     ".longcat_video_avatar",
     "LongCatVideoAvatarContextParallelismPlanner",
@@ -317,8 +317,8 @@ def _activate_tp_planners():
   )
   Magi2PreviewTensorParallelismPlanner = _safe_import(  # noqa: F841
     ".magi2", "Magi2PreviewTensorParallelismPlanner", ImportErrorTensorParallelismPlanner)
-  Magi2FormalTensorParallelismPlanner = _safe_import(  # noqa: F841
-    ".magi2_formal", "Magi2FormalTensorParallelismPlanner", ImportErrorTensorParallelismPlanner)
+  Magi2BaseTensorParallelismPlanner = _safe_import(  # noqa: F841
+    ".magi2_base", "Magi2BaseTensorParallelismPlanner", ImportErrorTensorParallelismPlanner)
   MOVATensorParallelismPlanner = _safe_import(  # noqa: F841
     ".mova", "MOVATensorParallelismPlanner", ImportErrorTensorParallelismPlanner)
   NomasTensorParallelismPlanner = _safe_import(  # noqa: F841

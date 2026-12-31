@@ -1,4 +1,4 @@
-"""Formal MAGI-2 TP8 binding and direct loading for packed FlashInfer NVFP4 experts."""
+"""Base MAGI-2 TP8 binding and direct loading for packed FlashInfer NVFP4 experts."""
 
 from __future__ import annotations
 
@@ -8,12 +8,12 @@ from typing import Any, Mapping
 
 import torch
 
-from ...models.pipelines.magi2.formal_binding import (
-  build_formal_source_binding,
-  expected_formal_source_shapes,
+from ...models.pipelines.magi2.base_binding import (
+  build_base_source_binding,
+  expected_base_source_shapes,
 )
-from ...models.pipelines.magi2.formal_configuration import Magi2FormalConfig
-from ...models.pipelines.magi2.formal_transformer import Magi2FormalTransformer
+from ...models.pipelines.magi2.base_configuration import Magi2BaseConfig
+from ...models.pipelines.magi2.base_transformer import Magi2BaseTransformer
 from ...models.pipelines.magi2.parallel import Magi2ParallelGroup
 from .. import magi2_packed as _packed
 from ..config import QuantizeConfig
@@ -23,7 +23,7 @@ from .journal import canonical_digest, tensor_nbytes
 
 @dataclass(frozen=True)
 class PackedTarget:
-  """One canonical packed output tensor of a formal MoE layer."""
+  """One canonical packed output tensor of a base MoE layer."""
 
   key: str
   shape: tuple[int, ...]
@@ -81,24 +81,24 @@ class Magi2PackedJob:
 Magi2Job = CopyJob | Magi2PackedJob
 
 
-def is_magi2_formal_class(cls: type) -> bool:
-  """:returns: Whether ``cls`` is exactly the supported formal transformer class."""
+def is_magi2_base_class(cls: type) -> bool:
+  """:returns: Whether ``cls`` is exactly the supported base transformer class."""
 
-  return isinstance(cls, type) and issubclass(cls, Magi2FormalTransformer)
+  return isinstance(cls, type) and issubclass(cls, Magi2BaseTransformer)
 
 
-def is_magi2_formal_shell(shell: torch.nn.Module) -> bool:
-  """:returns: Whether ``shell`` is the supported formal transformer."""
+def is_magi2_base_shell(shell: torch.nn.Module) -> bool:
+  """:returns: Whether ``shell`` is the supported base transformer."""
 
-  return isinstance(shell, Magi2FormalTransformer)
+  return isinstance(shell, Magi2BaseTransformer)
 
 
 def _source_record(record: Any, source_index: SourceWeightIndex) -> BindingRecord:
   source = source_index.tensors.get(record.source_key)
   if source is None:
-    raise ValueError(f"Formal source checkpoint is missing tensor {record.source_key!r}.")
+    raise ValueError(f"Base source checkpoint is missing tensor {record.source_key!r}.")
   if source.dtype != record.target_dtype:
-    raise ValueError(f"Formal source tensor {record.source_key!r} has dtype {source.dtype}, "
+    raise ValueError(f"Base source tensor {record.source_key!r} has dtype {source.dtype}, "
                      f"expected {record.target_dtype}; the FP32 whitelist must not be cast.")
   slices = tuple(
     SourceSlice(source.file, row_range=item.row_range, col_range=item.col_range)
@@ -162,10 +162,10 @@ def _geometry_for_jobs(jobs: tuple[Magi2Job, ...], entries: Mapping[str, Mapping
 
 @dataclass(frozen=True)
 class Magi2ComponentBinding:
-  """Complete rank-local binding for a formal packed transformer component."""
+  """Complete rank-local binding for a base packed transformer component."""
 
   component: str
-  config: Magi2FormalConfig
+  config: Magi2BaseConfig
   jobs: tuple[Magi2Job, ...]
   packed_layers: Mapping[str, Mapping[str, Any]]
   target_specs: Mapping[str, tuple[tuple[int, ...], str]]
@@ -182,7 +182,7 @@ class Magi2ComponentBinding:
   tp_plan: Mapping[str, Any] | None = None
 
   def digests(self) -> dict[str, str]:
-    """:returns: Source/config/formal-topology/job digests for the streaming journal."""
+    """:returns: Source/config/base-topology/job digests for the streaming journal."""
 
     return {
       "source": self.source_digest,
@@ -252,46 +252,46 @@ def build_magi2_binding(
   component_config_digest: str,
   exact_targets: Mapping[str, str] | None = None,
 ) -> Magi2ComponentBinding:
-  """Build a validated formal TP8 binding without reading source tensor payloads.
+  """Build a validated base TP8 binding without reading source tensor payloads.
 
   :param component: Pipeline component name.
-  :param shell: Packed meta formal transformer shell.
+  :param shell: Packed meta base transformer shell.
   :param config: Native NVFP4 configuration; generic Linear routing is not used.
   :param source_index: Metadata-only index of the released source checkpoint.
   :param tp_size: Baked tensor-parallel degree; must be 8.
   :param tp_rank: Rank whose local source slices are recorded.
-  :param component_config_digest: Digest of the emitted formal component config.
+  :param component_config_digest: Digest of the emitted base component config.
   :param exact_targets: Rejected; packed experts do not use generic Linear target selection.
-  :returns: The rank-local formal streaming binding.
+  :returns: The rank-local base streaming binding.
   """
 
   if tp_size != _packed.MAGI2_PACKED_TP_SIZE or not 0 <= tp_rank < tp_size:
     raise ValueError(f"Packed MAGI-2 streaming conversion requires tp=8 and a valid rank, got "
                      f"tp={tp_size}, rank={tp_rank}.")
-  if not is_magi2_formal_shell(shell) or not getattr(shell, "packed_experts", False):
-    raise ValueError("Formal streaming conversion requires a Magi2FormalTransformer packed shell.")
+  if not is_magi2_base_shell(shell) or not getattr(shell, "packed_experts", False):
+    raise ValueError("Base streaming conversion requires a Magi2BaseTransformer packed shell.")
   if exact_targets is not None:
     raise ValueError("exact_targets cannot select layers inside packed MAGI-2 experts.")
   backend = getattr(config.backend, "name", config.backend)
   if config.quant_type != "nvfp4" or backend != "CACHE_DIT":
-    raise ValueError("Formal packed streaming conversion requires backend=cache_dit, nvfp4.")
-  formal_config = shell.config
-  if not isinstance(formal_config, Magi2FormalConfig):
-    raise TypeError("Formal streaming conversion requires Magi2FormalConfig on the shell.")
-  records = build_formal_source_binding(formal_config, tp_size, tp_rank, sp_size=1)
-  expected_sources = expected_formal_source_shapes(formal_config)
+    raise ValueError("Base packed streaming conversion requires backend=cache_dit, nvfp4.")
+  base_config = shell.config
+  if not isinstance(base_config, Magi2BaseConfig):
+    raise TypeError("Base streaming conversion requires Magi2BaseConfig on the shell.")
+  records = build_base_source_binding(base_config, tp_size, tp_rank, sp_size=1)
+  expected_sources = expected_base_source_shapes(base_config)
   for key, (shape, dtype) in expected_sources.items():
     source = source_index.tensors.get(key)
     if source is None:
-      raise ValueError(f"Formal source checkpoint is missing tensor {key!r}.")
+      raise ValueError(f"Base source checkpoint is missing tensor {key!r}.")
     if tuple(source.shape) != tuple(shape) or source.dtype != str(dtype):
-      raise ValueError(f"Formal source tensor {key!r} has {source.shape}/{source.dtype}, "
+      raise ValueError(f"Base source tensor {key!r} has {source.shape}/{source.dtype}, "
                        f"expected {shape}/{dtype}.")
   if set(source_index.tensors) != set(expected_sources):
     extra = sorted(set(source_index.tensors) - set(expected_sources))
-    raise ValueError(f"Formal source checkpoint has unexpected tensors: {extra[:8]}")
+    raise ValueError(f"Base source checkpoint has unexpected tensors: {extra[:8]}")
 
-  expert_paths = {f"block.layers.{index}.mlp.moe_mlp": index for index in formal_config.moe.layers}
+  expert_paths = {f"block.layers.{index}.mlp.moe_mlp": index for index in base_config.moe.layers}
   grouped: dict[str, list[Any]] = {path: [] for path in expert_paths}
   copies = []
   for record in records:
@@ -300,7 +300,7 @@ def build_magi2_binding(
       if record.source_key.endswith("W_gate_up") or record.source_key.endswith("W_down"):
         path = record.source_key.rsplit(".", 1)[0]
       if path not in grouped:
-        raise ValueError(f"Unexpected formal expert source record {record.source_key!r}.")
+        raise ValueError(f"Unexpected base expert source record {record.source_key!r}.")
       grouped[path].append(record)
     else:
       copies.append(record)
@@ -313,7 +313,7 @@ def build_magi2_binding(
 
   def _record_target(key: str, shape: tuple[int, ...], dtype: str) -> None:
     if key in target_specs:
-      raise ValueError(f"Duplicate formal streaming target tensor {key!r}.")
+      raise ValueError(f"Duplicate base streaming target tensor {key!r}.")
     target_specs[key] = (shape, dtype)
 
   for record in copies:
@@ -331,7 +331,7 @@ def build_magi2_binding(
         if record.source_key == f"{path}.{suffix}":
           by_suffix[suffix] = record
     if set(by_suffix) != set(source_suffixes) or len(layer_records) != len(source_suffixes):
-      raise ValueError(f"Formal packed layer {path!r} does not have all four expert sources.")
+      raise ValueError(f"Base packed layer {path!r} does not have all four expert sources.")
     sources = tuple(_source_record(by_suffix[suffix], source_index) for suffix in source_suffixes)
     packed_read = sum(tensor_nbytes(record.target_shape, record.target_dtype) for record in sources)
     source_read_peak = max(source_read_peak, packed_read)
@@ -373,14 +373,14 @@ def build_magi2_binding(
     })
   return Magi2ComponentBinding(
     component=component,
-    config=formal_config,
+    config=base_config,
     jobs=tuple(jobs),
     packed_layers=entries,
     target_specs=target_specs,
     source_digest=source_index.digest(),
     config_digest=config_digest,
     tp_plan_digest=canonical_digest({
-      "kind": "magi2_formal_model_owned",
+      "kind": "magi2_base_model_owned",
       "tp_size": tp_size,
       "sp_size": 1,
     }),
@@ -416,9 +416,9 @@ def load_magi2_packed_component(
   weights_cls=None,
   allow_unverified: bool = False,
 ) -> torch.nn.Module:
-  """Directly load one rank of a streaming packed formal MAGI-2 component.
+  """Directly load one rank of a streaming packed base MAGI-2 component.
 
-  :param module: Parameter-free-expert formal shell built with ``packed_experts=True``.
+  :param module: Parameter-free-expert base shell built with ``packed_experts=True``.
   :param component_dir: Current rank's streaming component directory.
   :param manifest: Validated component manifest mapping.
   :param device: Target SM120 CUDA device (CPU is available only to explicit fake-class tests).
@@ -433,8 +433,8 @@ def load_magi2_packed_component(
   from .journal import _validate_streaming_spec_metadata
   from .writer import verify_streaming_tensor_sha256
 
-  if not is_magi2_formal_shell(module) or not getattr(module, "packed_experts", False):
-    raise ValueError("Packed MAGI-2 loading requires Magi2FormalTransformer(packed_experts=True).")
+  if not is_magi2_base_shell(module) or not getattr(module, "packed_experts", False):
+    raise ValueError("Packed MAGI-2 loading requires Magi2BaseTransformer(packed_experts=True).")
   if not 0 <= tp_rank < _packed.MAGI2_PACKED_TP_SIZE:
     raise ValueError(f"Packed MAGI-2 tp_rank {tp_rank} is outside [0, 8).")
   device = torch.device(device)
@@ -465,10 +465,10 @@ def load_magi2_packed_component(
       packed_specs[target.key] = (target.shape, target.dtype)
       owners[target.key] = (path, target.payload_key)
 
-  formal_records = build_formal_source_binding(module.config, 8, tp_rank, sp_size=1)
+  base_records = build_base_source_binding(module.config, 8, tp_rank, sp_size=1)
   expected_specs = {
     record.target_key: (tuple(record.target_shape), record.target_dtype)
-    for record in formal_records if record.transform != "expert_rows"
+    for record in base_records if record.transform != "expert_rows"
   }
   expected_specs.update(packed_specs)
   index = _validate_streaming_spec_metadata(manifest, component_dir)
@@ -486,7 +486,7 @@ def load_magi2_packed_component(
   module.shard_for_tp(Magi2ParallelGroup(None, 8, tp_rank, replicated_sequence=True))
   target_state = module.state_dict()
   if set(target_state) != set(expected_specs) - set(packed_specs):
-    raise ValueError("Packed MAGI-2 sharded shell keys disagree with the formal source binding.")
+    raise ValueError("Packed MAGI-2 sharded shell keys disagree with the base source binding.")
   for key, target in target_state.items():
     expected_shape, expected_dtype = expected_specs[key]
     if tuple(target.shape) != expected_shape or str(target.dtype) != expected_dtype:
@@ -535,7 +535,7 @@ def load_magi2_packed_component(
           elif child_name in parent._buffers:
             parent._buffers[child_name] = tensor
           else:
-            raise ValueError(f"Packed MAGI-2 tensor {key!r} has no formal shell destination.")
+            raise ValueError(f"Packed MAGI-2 tensor {key!r} has no base shell destination.")
         del tensor
   if hashed != actual or pending:
     raise ValueError(
@@ -543,7 +543,7 @@ def load_magi2_packed_component(
       f"pending_layers={sorted(pending)[:8]}.")
   for path in entries:
     _packed.assert_packed_ready(module.get_submodule(path))
-  from ...models.pipelines.magi2.formal_layers import assert_formal_fp32_whitelist
+  from ...models.pipelines.magi2.base_layers import assert_base_fp32_whitelist
 
-  assert_formal_fp32_whitelist(module)
+  assert_base_fp32_whitelist(module)
   return module.eval()

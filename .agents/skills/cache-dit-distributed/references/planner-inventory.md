@@ -60,6 +60,7 @@ ContextParallelismPlannerRegister.supported_planners()                       # �
 | `ltx_video.py` | — | `LTXVideo` |
 | `ltxvideo.py` | `LTXVideo` | — |
 | `magi2.py` | `Magi2TransformerBlock` | 同名 |
+| `magi2_base.py` | `Magi2BaseTransformerBlock` | 同名 |
 | `minimax_h3.py` | `MiniMaxH3Transformer3DModel` | 同名 |
 | `minimax_h3_image.py` | `MiniMaxH3ImageTransformer2DModel` | 同名 |
 | `mochi.py` | — | `Mochi` |

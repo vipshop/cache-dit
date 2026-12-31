@@ -50,8 +50,8 @@ from .magi2 import (
   Magi2ComponentBinding,
   Magi2PackedJob,
   build_magi2_binding,
-  is_magi2_formal_class,
-  is_magi2_formal_shell,
+  is_magi2_base_class,
+  is_magi2_base_shell,
 )
 
 logger = init_logger(__name__)
@@ -595,7 +595,7 @@ def _magi2_packed_job(
   shard_size_bytes: int,
   timings: dict[str, float],
 ) -> None:
-  """Pack one rank-local formal MoE layer and emit its seven canonical tensors."""
+  """Pack one rank-local base MoE layer and emit its seven canonical tensors."""
 
   from .. import magi2_packed as packed_module
 
@@ -606,7 +606,7 @@ def _magi2_packed_job(
     source = reader.read(record.source_key, record.slices)
     if tuple(source.shape) != tuple(record.target_shape) or str(
         source.dtype) != record.target_dtype:
-      raise ValueError(f"Formal packed source {record.source_key!r} produced "
+      raise ValueError(f"Base packed source {record.source_key!r} produced "
                        f"{tuple(source.shape)}/{source.dtype}, expected "
                        f"{record.target_shape}/{record.target_dtype}.")
     local[record.target_key] = source.to(device=device).contiguous()
@@ -628,7 +628,7 @@ def _magi2_packed_job(
   for target in job.targets:
     tensor = payload[target.payload_key]
     if tuple(tensor.shape) != target.shape or str(tensor.dtype) != target.dtype:
-      raise ValueError(f"Formal packed output {target.key!r} has {tuple(tensor.shape)}/"
+      raise ValueError(f"Base packed output {target.key!r} has {tuple(tensor.shape)}/"
                        f"{tensor.dtype}, expected {target.shape}/{target.dtype}.")
     _emit_tensor(writer, existing_reader, existing_keys, target.key, tensor)
   del tensor, payload
@@ -1139,8 +1139,8 @@ def _prepare_component(
     raise FileNotFoundError(f"Component config not found: {config_path}")
   component_config = _load_component_config(cls, config_path)
   config_snapshot = copy.deepcopy(component_config)
-  formal = is_magi2_formal_class(cls)
-  if formal:
+  base = is_magi2_base_class(cls)
+  if base:
     config_snapshot = dict(config_snapshot)
     config_snapshot["packed_experts"] = True
   component_config_digest = canonical_digest(json.loads(json.dumps(dict(config_snapshot))))
@@ -1150,7 +1150,7 @@ def _prepare_component(
   if not (hasattr(shell, "save_config")
           or hasattr(getattr(shell, "config", None), "save_pretrained")):
     raise TypeError(f"Component {name!r} ({cls.__name__}) does not expose a serializable config.")
-  if not formal:
+  if not base:
     shell = shell.to(dtype=torch.bfloat16)
   declare_repeated_blocks(shell)
   source_index = SourceWeightIndex.load(component_dir)
@@ -1471,7 +1471,7 @@ def run_streaming_conversion(
   def _phase_b() -> dict[str, Any]:
     plans = {}
     for name, info in phase_a_infos.items():
-      if is_magi2_formal_shell(info["shell"]):
+      if is_magi2_base_shell(info["shell"]):
         from ...models.pipelines.magi2.parallel import Magi2ParallelGroup
 
         shell = info["shell"]
@@ -1502,10 +1502,10 @@ def run_streaming_conversion(
       shell, plan = planned_shells[name]
       component_targets = exact_targets[name] if exact_targets is not None else None
       component_plan = exact_plans[name] if exact_plans is not None else None
-      if is_magi2_formal_shell(shell):
+      if is_magi2_base_shell(shell):
         if component_plan is not None:
           raise ValueError("AP exact plans do not support MAGI grouped Linear or packed experts; "
-                           "the fixed formal NVFP4 format must remain unchanged.")
+                           "the fixed base NVFP4 format must remain unchanged.")
         binding = build_magi2_binding(
           component=name,
           shell=shell,

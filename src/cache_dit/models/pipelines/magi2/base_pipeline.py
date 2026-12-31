@@ -5,7 +5,7 @@
 """Minimal public pipeline for the released 482B MAGI-2 NVFP4 TP8 checkpoint.
 
 This is deliberately separate from :class:`Magi2PreviewPipeline`. The complete
-formal release runs only as an already converted, packed TP8/SP1 shell. Prompt
+base release runs only as an already converted, packed TP8/SP1 shell. Prompt
 and reference conditioning is produced on output rank zero and broadcast with
 explicit tensor shape/dtype headers; every rank executes all sixteen Euler steps.
 Only the output rank owns codecs and returns decoded media.
@@ -25,17 +25,17 @@ import torch.distributed as dist
 import torch.nn as nn
 from diffusers import DiffusionPipeline
 
-from .formal_data import Magi2References, Magi2Sequence
-from .formal_sampler import (
-  MAGI2_FORMAL_GENERATION_CONFIG,
+from .base_data import Magi2References, Magi2Sequence
+from .base_sampler import (
+  MAGI2_BASE_GENERATION_CONFIG,
   denoise,
   resolve_base_fps,
   resolve_base_size,
   sample_noise,
 )
-from .formal_transformer import Magi2FormalTransformer, assert_formal_fp32_whitelist
+from .base_transformer import Magi2BaseTransformer, assert_base_fp32_whitelist
 
-__all__ = ["Magi2FormalPipeline"]
+__all__ = ["Magi2BasePipeline"]
 
 _REQUIRED_AUXILIARY = (
   "transformer/audio_latent_stats.safetensors",
@@ -51,7 +51,7 @@ _DECODE_CHUNK = 16
 
 
 def _video_to_host(video: torch.Tensor, *, tail: int) -> np.ndarray:
-  """Convert decoded RGB to uint8 in bounded chunks and copy the formal tail frame."""
+  """Convert decoded RGB to uint8 in bounded chunks and copy the base tail frame."""
   if video.ndim != 4 or video.shape[0] != 3 or not video.shape[1]:
     raise RuntimeError(f"the MAGI-2 video decoder returned unexpected shape {tuple(video.shape)}")
   _, frames, height, width = video.shape
@@ -71,26 +71,26 @@ def _distributed_rank() -> tuple[int, int]:
   return 0, 1
 
 
-def _validate_packed_transformer(transformer: Magi2FormalTransformer) -> None:
-  """Reject Preview, full-BF16 and incorrectly sharded formal shells."""
-  if not isinstance(transformer, Magi2FormalTransformer):
-    raise TypeError("Magi2FormalPipeline requires an already loaded Magi2FormalTransformer")
+def _validate_packed_transformer(transformer: Magi2BaseTransformer) -> None:
+  """Reject Preview, full-BF16 and incorrectly sharded base shells."""
+  if not isinstance(transformer, Magi2BaseTransformer):
+    raise TypeError("Magi2BasePipeline requires an already loaded Magi2BaseTransformer")
   config = transformer.config
   if config.num_layers != 40 or config.hidden_size != 6144 or not transformer.packed_experts:
-    raise ValueError("the complete formal MAGI-2 release requires its 40-layer packed NVFP4 shell")
+    raise ValueError("the complete base MAGI-2 release requires its 40-layer packed NVFP4 shell")
   rank, world_size = _distributed_rank()
   if world_size != 8:
     raise ValueError(
-      f"the complete formal MAGI-2 release requires TP8/SP1, got world_size={world_size}")
+      f"the complete base MAGI-2 release requires TP8/SP1, got world_size={world_size}")
   if rank < 0 or rank >= world_size or not transformer.block._is_tp_sharded:
-    raise ValueError("the formal transformer must be direct-loaded with its baked TP8 topology")
+    raise ValueError("the base transformer must be direct-loaded with its baked TP8 topology")
   if any(not layer.mlp.moe_mlp.packed for layer in transformer.layers[2:38]):
-    raise ValueError("every formal MoE layer must contain direct-loaded packed experts")
-  assert_formal_fp32_whitelist(transformer)
+    raise ValueError("every base MoE layer must contain direct-loaded packed experts")
+  assert_base_fp32_whitelist(transformer)
 
 
-class Magi2FormalPipeline(DiffusionPipeline):
-  """Formal MAGI-2 text/image/reference-to-video-and-audio pipeline.
+class Magi2BasePipeline(DiffusionPipeline):
+  """Base MAGI-2 text/image/reference-to-video-and-audio pipeline.
 
   Auxiliary component roots are ``text_encoder/``, ``vae/``, ``ear_vae/`` and
   ``turbo_vae/`` beneath the assembled checkpoint. The transformer and its audio
@@ -103,7 +103,7 @@ class Magi2FormalPipeline(DiffusionPipeline):
 
   def __init__(
     self,
-    transformer: Magi2FormalTransformer,
+    transformer: Magi2BaseTransformer,
     text_encoder: nn.Module | None = None,
     video_decoder: nn.Module | None = None,
     image_vae: nn.Module | None = None,
@@ -149,8 +149,8 @@ class Magi2FormalPipeline(DiffusionPipeline):
     load_auxiliary: bool = True,
     local_files_only: bool = True,
     **kwargs,
-  ) -> "Magi2FormalPipeline":
-    """Build around a direct-loaded formal transformer; never densify or load Preview."""
+  ) -> "Magi2BasePipeline":
+    """Build around a direct-loaded base transformer; never densify or load Preview."""
     del trust_remote_code, local_files_only
     if kwargs:
       raise TypeError(f"unexpected MAGI-2 pipeline argument(s): {', '.join(sorted(kwargs))}")
@@ -158,15 +158,14 @@ class Magi2FormalPipeline(DiffusionPipeline):
       raise ValueError("pass the transformer returned by load_quantized_pipeline_components")
     if quantization_config is not None:
       raise ValueError(
-        "formal MAGI-2 is loaded from its baked NVFP4 manifest, not online quantization")
+        "base MAGI-2 is loaded from its baked NVFP4 manifest, not online quantization")
     if device_map is not None:
-      raise ValueError("formal MAGI-2 supports only its baked TP8/SP1 topology, not device_map")
+      raise ValueError("base MAGI-2 supports only its baked TP8/SP1 topology, not device_map")
     resolved_dtype = torch_dtype if torch_dtype is not None else (dtype or torch.bfloat16)
     if isinstance(resolved_dtype, str):
       resolved_dtype = getattr(torch, resolved_dtype)
     if resolved_dtype != torch.bfloat16:
-      raise ValueError(
-        "formal MAGI-2 packed inference requires BF16 activations and FP32 whitelists")
+      raise ValueError("base MAGI-2 packed inference requires BF16 activations and FP32 whitelists")
     _validate_packed_transformer(transformer)
     transformer.eval().requires_grad_(False)
 
@@ -178,9 +177,9 @@ class Magi2FormalPipeline(DiffusionPipeline):
       missing = [name for name in _REQUIRED_AUXILIARY if not (root / name).is_file()]
       if missing:
         raise ValueError(
-          f"incomplete formal MAGI-2 checkpoint at {root}: missing {', '.join(missing)}")
+          f"incomplete base MAGI-2 checkpoint at {root}: missing {', '.join(missing)}")
       if text_encoder is None:
-        from .formal_text import Magi2TextEncoder
+        from .base_text import Magi2TextEncoder
 
         text_encoder = Magi2TextEncoder(str(root / "text_encoder"), dtype=torch.bfloat16)
       if image_vae is None:
@@ -188,7 +187,7 @@ class Magi2FormalPipeline(DiffusionPipeline):
 
         image_vae = load_wan22_vae(root / "vae" / "Wan2.2_VAE.pth", dtype=torch.float32)
         # The released reference takes an FP32 reciprocal, not a float64-rounded one.
-        image_vae._magi2_formal_inv_std = 1.0 / torch.tensor(WAN22_LATENT_STD, dtype=torch.float32)
+        image_vae._magi2_base_inv_std = 1.0 / torch.tensor(WAN22_LATENT_STD, dtype=torch.float32)
       if audio_vae is None:
         from .ear_vae import Magi2EarVAE
 
@@ -218,7 +217,7 @@ class Magi2FormalPipeline(DiffusionPipeline):
   def to(self, *args, **kwargs):
     """Move the resident transformer only; text and codecs remain explicitly staged."""
     if kwargs.get("dtype") is not None or any(isinstance(value, torch.dtype) for value in args):
-      raise ValueError("formal MAGI-2 forbids a uniform pipeline dtype cast")
+      raise ValueError("base MAGI-2 forbids a uniform pipeline dtype cast")
     device = kwargs.get("device")
     if device is None:
       device = next((value for value in args if isinstance(value, (str, torch.device))), None)
@@ -230,7 +229,7 @@ class Magi2FormalPipeline(DiffusionPipeline):
   @contextmanager
   def _staged(self, module: nn.Module | None, name: str):
     if module is None:
-      raise ValueError(f"formal MAGI-2 requires the {name} component for this request")
+      raise ValueError(f"base MAGI-2 requires the {name} component for this request")
     try:
       yield module.to(device=self._device)
     finally:
@@ -325,7 +324,7 @@ class Magi2FormalPipeline(DiffusionPipeline):
 
   def _encode_conditions(self, prompt, image, images, videos, audios, reference_groups,
                          text_features, width, height) -> dict[str, Any]:
-    from .formal_references import (
+    from .base_references import (
       build_reference_groups,
       load_reference_audio,
       prepare_first_frame,
@@ -377,7 +376,7 @@ class Magi2FormalPipeline(DiffusionPipeline):
 
         mean = torch.tensor(WAN22_LATENT_MEAN, dtype=torch.float32,
                             device=self._device).view(1, 48, 1, 1, 1)
-        inv_std = getattr(vae, "_magi2_formal_inv_std", None)
+        inv_std = getattr(vae, "_magi2_base_inv_std", None)
         if inv_std is None:
           inv_std = 1.0 / torch.tensor(WAN22_LATENT_STD, dtype=torch.float32)
         inv_std = inv_std.to(self._device).view(1, 48, 1, 1, 1)
@@ -454,7 +453,7 @@ class Magi2FormalPipeline(DiffusionPipeline):
     sigmas=None,
     **kwargs,
   ):
-    """Generate one formal clip, or return its final video/audio latents.
+    """Generate one base clip, or return its final video/audio latents.
 
     Non-output ranks return ``None``. ``decode=False`` performs no codec work and
     returns ``video_latent`` / ``audio_latent`` on every rank for acceptance.
@@ -464,9 +463,9 @@ class Magi2FormalPipeline(DiffusionPipeline):
     if any(value is not None for value in (negative_prompt, guidance_scale, cache_config,
                                            compile_config, offload_config, timesteps, sigmas)):
       raise NotImplementedError(
-        "formal MAGI-2 supports only fixed sixteen-step, no-CFG eager inference")
+        "base MAGI-2 supports only fixed sixteen-step, no-CFG eager inference")
     if num_inference_steps != 16:
-      raise ValueError("formal MAGI-2 requires exactly 16 inference steps")
+      raise ValueError("base MAGI-2 requires exactly 16 inference steps")
     fps = resolve_base_fps(fps)
     self.fps = fps
     _, width, height = resolve_base_size(resolution=resolution,
@@ -476,10 +475,10 @@ class Magi2FormalPipeline(DiffusionPipeline):
     if seconds is not None and duration is not None and float(seconds) != float(duration):
       raise ValueError("MAGI-2 seconds and duration must agree")
     seconds = seconds if seconds is not None else duration
-    cfg = replace(MAGI2_FORMAL_GENERATION_CONFIG, fps=fps)
+    cfg = replace(MAGI2_BASE_GENERATION_CONFIG, fps=fps)
     video_len, audio_len = cfg.latent_lengths(cfg.default_seconds if seconds is None else seconds)
     if seconds is not None and (not math.isfinite(float(seconds)) or not 0 < float(seconds) <= 30):
-      raise ValueError("formal MAGI-2 duration must be in (0, 30] seconds")
+      raise ValueError("base MAGI-2 duration must be in (0, 30] seconds")
     if generator is not None:
       if seed is not None and seed != generator.initial_seed():
         raise ValueError("MAGI-2 seed and generator.initial_seed() must agree")
