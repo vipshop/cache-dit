@@ -144,3 +144,79 @@ def magi2_i2va_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
   """
 
   return _magi2_model(args, with_image=True)
+
+
+def _magi2_formal_model(args: argparse.Namespace, *, with_image: bool) -> ModelAdapter:
+  """Build the released 482B formal pipeline without sharing Preview defaults."""
+  from ...models.pipelines.magi2.formal_pipeline import Magi2FormalPipeline
+
+  if getattr(args, "model_path", None) is None:
+    raise ValueError("formal MAGI-2 requires explicit --model magi2_formal_* --model-path <dir>")
+  steps = getattr(args, "num_inference_steps", None)
+  if steps is not None and steps != 16:
+    raise ValueError("formal MAGI-2 uses exactly 16 inference steps")
+  unsupported = {
+    "cache": getattr(args, "cache", False),
+    "compile": getattr(args, "compile", False),
+    "compile_text_encoder": getattr(args, "compile_text_encoder", False),
+    "compile_controlnet": getattr(args, "compile_controlnet", False),
+    "compile_vae": getattr(args, "compile_vae", False),
+    "cuda_graph": getattr(args, "cuda_graph", False),
+    "auto": getattr(args, "auto", False),
+    "quantize": getattr(args, "quantize", False),
+    "compile_full_graph": getattr(args, "compile_full_graph", False),
+    "tp_overlap": getattr(args, "tp_overlap", False),
+    "tp_sequence_parallel": getattr(args, "tp_sequence_parallel", False),
+    "local_weight_shards": getattr(args, "local_weight_shards", False),
+    "vae_tiling": getattr(args, "vae_tiling", False),
+    "vae_slicing": getattr(args, "vae_slicing", False),
+    "cpu_offload": getattr(args, "cpu_offload", False),
+    "sequential_cpu_offload": getattr(args, "sequential_cpu_offload", False),
+    "module_layerwise_cpu_offload": getattr(args, "module_layerwise_cpu_offload", False),
+    "device_map_balance": getattr(args, "device_map_balance", False),
+    "adaln_host_residency": getattr(args, "adaln_host_residency", False),
+    "adaln_online": getattr(args, "adaln_online", False),
+    "parallel_text_encoder": getattr(args, "parallel_text_encoder", False),
+    "parallel_vae": getattr(args, "parallel_vae", False),
+  }
+  enabled = [f"--{name.replace('_', '-')}" for name, active in unsupported.items() if active]
+  if enabled:
+    raise ValueError("formal MAGI-2 packed TP8 is eager-only; unsupported flags: " +
+                     ", ".join(enabled))
+  if getattr(args, "parallel_params", None) is not None:
+    degrees = getattr(args, "parallel_degrees", None) or {}
+    if (degrees.get("tp", 1) != 8 or degrees.get("ulysses", 1) != 1 or degrees.get("ring", 1) != 1):
+      raise ValueError("formal MAGI-2 requires --parallel-config tp=8 with SP=1")
+  if with_image and getattr(args, "image_path", None) is None:
+    raise ValueError("magi2_formal_i2va needs --image-path <file>")
+  input_data = ModelInput(
+    prompt="A cinematic shot with natural synchronized sound.",
+    height=getattr(args, "height", None),
+    width=getattr(args, "width", None),
+    num_inference_steps=16,
+    skip_image_resize=True,
+    use_num_frames=False,
+    extra_input_kwargs={"fps": 25.0},
+  )
+  return ModelAdapter(
+    args=args,
+    init_config=ModelConfig(
+      task_type=TaskType.T2VA,
+      model_name_or_path=_path("sand-ai/MAGI-2", args),
+      pipeline_class=Magi2FormalPipeline,
+      extra_optimize_kwargs={},
+    ),
+    input_data=input_data,
+  )
+
+
+@ModelRegistry.register("magi2_formal_t2va", default="sand-ai/MAGI-2", task=TaskType.T2VA)
+def magi2_formal_t2va_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
+  """Released 482B MAGI-2 text-to-video-and-audio, packed NVFP4 TP8 only."""
+  return _magi2_formal_model(args, with_image=False)
+
+
+@ModelRegistry.register("magi2_formal_i2va", default="sand-ai/MAGI-2", task=TaskType.T2VA)
+def magi2_formal_i2va_model(args: argparse.Namespace, **kwargs) -> ModelAdapter:
+  """Released 482B MAGI-2 first-frame-to-video-and-audio, packed NVFP4 TP8 only."""
+  return _magi2_formal_model(args, with_image=True)
