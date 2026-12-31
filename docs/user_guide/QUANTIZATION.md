@@ -922,17 +922,25 @@ status below), Python-only, and strictly narrower than observer/fixed_role:
   (`unobserved_gradient`), never zero-score evidence. A layer whose gradient is observed as exactly
   zero stays eligible with score 0. A second call of the same candidate in one root forward, or a
   subset of missing tensor hooks, is reported instead of being silently summed or defaulted.
-- **Memory accounting and caps.** `gradient_max_host_bytes` and `gradient_max_device_bytes` bound
-  the calibration stash (BF16 weight references, replayed inputs, root output/delta stashes,
-  per-layer `x_ref`/`y_ref`/`delta_y`, captured CPU gradients and offloaded saved tensors) and the
-  measured per-phase CUDA `max_memory_allocated`/`max_memory_reserved` peaks. They are checked at
-  the defined accounting boundaries and can **not** prevent an arbitrary user callback from
-  allocating outside them — the caps describe this calibration, not a hard process limit.
-  `report["gradient"]["host_stash"]` is exactly that formula-defined stash (`weights + replay +
-  root + saved + sum(x_ref, y_ref, delta_y, grad)`) with a per-stage breakdown; it is **not** the
-  process RSS. `process_memory` reports real `rss_bytes`/`smaps_rollup_rss_bytes` separately, and
-  `device_peaks` reports per-phase device peaks next to `saved_tensor_bytes`/
-  `saved_tensor_pack_calls` and `calibration_wall_seconds`.
+- **Memory accounting and caps.** `gradient_max_host_bytes` bounds the host calibration stash
+  (BF16 weight references, replayed inputs, root output/delta stashes, per-layer
+  `x_ref`/`y_ref`/`delta_y`, captured CPU gradients and offloaded saved tensors);
+  `gradient_max_device_bytes` bounds each phase's **allocated delta**: the peak CUDA `allocated`
+  bytes a phase adds on top of the `allocated` baseline sampled when that phase begins
+  (`reset_peak_memory_stats` restarts the peak at the currently allocated bytes, so the raw peak
+  contains resident weights). Weights that are already resident when the phase starts and
+  allocator `reserved` blocks cached by earlier work in the process are therefore not charged to
+  the device cap. Both caps are measured at the defined accounting boundaries, after the phase
+  ends, and can **not** prevent an arbitrary user callback from over-allocating transiently between
+  two measurement points — the caps describe this calibration, not a hard process limit. A device
+  cap on a module without any CUDA parameter or buffer fails closed up front instead of silently
+  measuring nothing. `report["gradient"]["host_stash"]` is exactly that formula-defined stash
+  (`weights + replay + root + saved + sum(x_ref, y_ref, delta_y, grad)`) with a per-stage
+  breakdown; it is **not** the process RSS. `process_memory` reports real
+  `rss_bytes`/`smaps_rollup_rss_bytes` separately, and `device_peaks` reports the raw per-phase
+  `allocated`/`reserved` peaks next to each phase's `allocated_delta` (the capped number, plus the
+  aggregate `allocated_bytes`/`allocated_delta_bytes`/`reserved_bytes`) and, next to
+  `saved_tensor_bytes`/`saved_tensor_pack_calls` and `calibration_wall_seconds`.
 - **Bounded report.** Next to the observer-named fields (`low_quant_type`, `high_quant_type`,
   `high_layers`, `low_layers`, `budget_ratio`, `budget_scope`, `budget_base`, `budget_params`,
   `selected_params`, `total_params`, `eligible_params`, `groups`, `selected`, `exclude_layers`,
@@ -945,12 +953,21 @@ status below), Python-only, and strictly narrower than observer/fixed_role:
   `layer_observed_steps`, `low_fingerprint`, `saved_tensor_bytes`, `saved_tensor_pack_calls`,
   `pending_v2_installers`, `host_stash`, `process_memory`, `device_peaks` and
   `calibration_wall_seconds`. Aggregate and per-layer evidence only: no per-layer-per-step matrix
-  and no tensor is persisted, the broadcast schema validation rejects unknown or reshaped gradient
-  fields, and replay reproduces the same fields for downstream consumers.
+  and no tensor is persisted, every group row carries its `score` and additive magnitude `benefit`
+  for both allocators, and the broadcast schema validation rejects unknown top-level or gradient
+  fields, a `consistency` that is not the mean of `consistency_per_step`, and `groups[].selected`
+  flags that disagree with the plan `high_layers`. `report["gradient_steps"]` and
+  `report["phase_forwards"]` must equal the gradient block, `phase_forwards == 3 * gradient_steps`,
+  `no_signal_steps + signaled_steps == gradient_steps` and `gradient_builds >= gradient_steps`.
 - **Replay without callbacks.** A gradient-generated exact plan saves, loads, round-trips through
   component manifests and replays bit-exactly on a matching topology without invoking
   `calibration_fn`, without any phase and without requiring `gradient_steps` on the replay config;
-  the replay report keeps the gradient block and the observer-named fields.
+  the replay report keeps the gradient block and the observer-named fields. Because replay copies
+  the embedded report into `_auto_precision_result`, every replay path (broadcast validation in
+  S0, `prepare_auto_precision_replay`, `execute_auto_precision_plan` and component-manifest load)
+  re-validates a gradient report against the same bounded schema and requires its `high_layers`/
+  `low_layers` to match the exact plan, so a tampered plan file is rejected before any mutation
+  instead of being adopted.
 - **Pending cache v2.** As with the live observer, a *pending* cache v2 installer is suspended for
   calibration only, but here the suspension wraps each phase callback (three times per gradient
   step) and is checked to be still pending after calibration: a forward from another thread

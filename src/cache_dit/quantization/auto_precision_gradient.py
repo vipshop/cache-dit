@@ -803,28 +803,50 @@ class _HostStash:
 
 
 class _DevicePeakTracker:
-  """Reset and record per-phase CUDA peak statistics on every involved device."""
+  """Track per-phase CUDA allocated deltas and peaks on every involved device.
+
+  ``reset_peak_memory_stats`` restarts each device's peak counters at the bytes that are allocated
+  at that moment, so the raw ``allocated`` peak of a phase already contains the weights and
+  activations that were resident before the phase. The cap is therefore compared against
+  ``allocated_delta``: the peak allocation one phase added on top of its own starting baseline on
+  the same device. That makes the cap independent of resident model weights and of allocator
+  ``reserved`` blocks cached by earlier work in the process; the raw ``allocated``/``reserved``
+  peaks are still recorded for observation.
+  """
 
   def __init__(self, devices: Iterable[torch.device], limit: int | None) -> None:
     self.devices = tuple(sorted({device for device in devices if device.type == "cuda"}, key=str))
     self.limit = limit
+    if limit is not None and not self.devices:
+      raise GradientCalibrationError(
+        f"auto_precision gradient_max_device_bytes={limit} requires at least one CUDA device to "
+        "measure; the calibrated module has no CUDA parameter or buffer. Drop the device cap or "
+        "calibrate a CUDA module.")
     self.all_allocated = 0
+    self.all_allocated_delta = 0
     self.all_reserved = 0
     self.by_phase: dict[str, dict[str, int]] = {}
+    self._baseline_allocated: dict[str, int] = {}
     self._active: str | None = None
 
   def begin(self, phase: str) -> None:
-    """Reset the peak statistics of every involved device before a phase."""
+    """Reset the peak statistics of every involved device and record its allocated baseline."""
+
     self._active = phase
+    self._baseline_allocated = {}
     for device in self.devices:
       torch.cuda.reset_peak_memory_stats(device)
+      self._baseline_allocated[str(device)] = int(torch.cuda.memory_allocated(device))
 
   def end(self, phase: str) -> dict[str, int]:
-    """Record the peak statistics of one phase and enforce the device cap.
+    """Record the phase's peaks, its allocated delta and enforce the device cap.
+
+    Per device the delta is ``max(0, peak_allocated - baseline_allocated)``; the reported and
+    enforced numbers are the maxima of those per-device values, exactly like the raw peaks.
 
     :param phase: Phase label that is being closed.
-    :returns: The recorded ``allocated``/``reserved`` peaks.
-    :raises GradientCalibrationError: When the configured device cap is exceeded.
+    :returns: The recorded ``allocated``, ``allocated_delta`` and ``reserved`` peaks.
+    :raises GradientCalibrationError: When the phase's allocated delta exceeds the device cap.
     """
 
     if self._active != phase:
@@ -832,19 +854,31 @@ class _DevicePeakTracker:
     self._active = None
     allocated = 0
     reserved = 0
+    delta = 0
+    baseline_at_delta = 0
     for device in self.devices:
-      allocated = max(allocated, int(torch.cuda.max_memory_allocated(device)))
+      peak = int(torch.cuda.max_memory_allocated(device))
+      baseline = self._baseline_allocated.get(str(device), 0)
+      allocated = max(allocated, peak)
       reserved = max(reserved, int(torch.cuda.max_memory_reserved(device)))
-    record = self.by_phase.setdefault(phase, {"allocated": 0, "reserved": 0})
+      if peak - baseline > delta:
+        delta = peak - baseline
+        baseline_at_delta = baseline
+    record = self.by_phase.setdefault(phase, {"allocated": 0, "allocated_delta": 0, "reserved": 0})
     record["allocated"] = max(record["allocated"], allocated)
+    record["allocated_delta"] = max(record["allocated_delta"], delta)
     record["reserved"] = max(record["reserved"], reserved)
     self.all_allocated = max(self.all_allocated, allocated)
+    self.all_allocated_delta = max(self.all_allocated_delta, delta)
     self.all_reserved = max(self.all_reserved, reserved)
-    if self.limit is not None and max(allocated, reserved) > self.limit:
+    if self.limit is not None and delta > self.limit:
       raise GradientCalibrationError(
         f"auto_precision gradient_max_device_bytes={self.limit} exceeded during the {phase!r} "
-        f"phase: peak allocated {allocated} bytes and peak reserved {reserved} bytes.")
-    return {"allocated": allocated, "reserved": reserved}
+        f"phase: peak allocated delta {delta} bytes over the phase baseline (baseline allocated "
+        f"{baseline_at_delta} bytes, raw peak allocated {allocated} bytes, raw peak reserved "
+        f"{reserved} bytes). The cap bounds the bytes the phase itself adds; resident weights and "
+        "allocator reserved blocks cached before the phase are not charged to it.")
+    return {"allocated": allocated, "allocated_delta": delta, "reserved": reserved}
 
 
 def _host_weight_stash_bytes(module: nn.Module, supported_low: Sequence[str]) -> int:
@@ -1498,10 +1532,12 @@ def _measure_gradient_calibration(
     "device_peaks": {
       "limit_bytes": max_device_bytes,
       "allocated_bytes": int(peaks.all_allocated),
+      "allocated_delta_bytes": int(peaks.all_allocated_delta),
       "reserved_bytes": int(peaks.all_reserved),
       "by_phase": {
         phase: {
           "allocated": int(record["allocated"]),
+          "allocated_delta": int(record["allocated_delta"]),
           "reserved": int(record["reserved"]),
         }
         for phase, record in sorted(peaks.by_phase.items())
@@ -1644,7 +1680,7 @@ def _build_gradient_payload(module: nn.Module, config: QuantizeConfig, metas: di
                             for group in selected},
                    ineligible_reasons=ineligible_reasons,
                    observed_layers=result.observed_layers,
-                   benefits=benefits if allocator == "density" else None,
+                   benefits=benefits,
                    statistics=statistics,
                    token_domain=token_domain),
   }

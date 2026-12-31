@@ -5837,28 +5837,57 @@ def test_auto_precision_gradient_memory_accounting(monkeypatch: pytest.MonkeyPat
   assert isinstance(tight.a, nn.Linear)
 
   resets: list[str] = []
-  measured = {"allocated": 0, "reserved": 0}
+  measured = {"allocated": 0, "reserved": 0, "resident": 0}
   monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats",
                       lambda device: resets.append(str(device)))
+  monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: measured["resident"])
   monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: measured["allocated"])
   monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda device: measured["reserved"])
   tracker = _DevicePeakTracker([torch.device("cuda:0"), torch.device("cpu")], 1024)
+  measured["resident"] = 400
   tracker.begin("reference")
-  measured["allocated"] = 512
+  measured["allocated"] = 912
   measured["reserved"] = 768
-  assert tracker.end("reference") == {"allocated": 512, "reserved": 768}
+  assert tracker.end("reference") == {"allocated": 912, "allocated_delta": 512, "reserved": 768}
   assert resets == ["cuda:0"]
+  measured["resident"] = 400
   tracker.begin("backward")
   measured["allocated"] = 2048
   with pytest.raises(GradientCalibrationError, match="gradient_max_device_bytes=1024"):
     tracker.end("backward")
+  measured["resident"] = 400
   tracker.begin("quantized")
-  measured["allocated"] = 128
-  tracker.end("quantized")
-  assert tracker.by_phase["reference"] == {"allocated": 512, "reserved": 768}
+  measured["allocated"] = 656
+  measured["reserved"] = 4096
+  assert tracker.end("quantized") == {"allocated": 656, "allocated_delta": 256, "reserved": 4096}
+  assert tracker.by_phase["reference"] == {
+    "allocated": 912,
+    "allocated_delta": 512,
+    "reserved": 768
+  }
   assert tracker.all_allocated == 2048
+  assert tracker.all_allocated_delta == 1648
+  assert tracker.all_reserved == 4096
   with pytest.raises(RuntimeError, match="not reset before"):
     tracker.end("reference")
+
+  # A cached allocator reserved block that dwarfs the cap never trips it: only the phase's own
+  # allocated delta is charged.
+  cached = _DevicePeakTracker([torch.device("cuda:0")], 1024)
+  measured["resident"] = 1 << 30
+  cached.begin("reference")
+  measured["allocated"] = (1 << 30) + 256
+  measured["reserved"] = 2 << 30
+  assert cached.end("reference") == {
+    "allocated": (1 << 30) + 256,
+    "allocated_delta": 256,
+    "reserved": 2 << 30
+  }
+
+  # A device cap on a CPU-only tree can not measure anything and fails closed instead of no-oping.
+  with pytest.raises(GradientCalibrationError, match="requires at least one CUDA device"):
+    _DevicePeakTracker([torch.device("cpu")], 1024)
+  _DevicePeakTracker([torch.device("cpu")], None)
 
 
 def test_auto_precision_gradient_no_signal_and_consistency_action(
@@ -6004,7 +6033,8 @@ def test_auto_precision_gradient_payload_and_plan(monkeypatch: pytest.MonkeyPatc
   rows = {row["name"]: row for row in report["groups"]}
   assert set(rows) == set(result.scores)
   assert all(rows[name]["score"] == pytest.approx(result.scores[name]) for name in rows)
-  assert all("benefit" not in rows[name] for name in rows)
+  assert all(rows[name]["benefit"] == pytest.approx(result.benefits[name]) for name in rows)
+  assert all(rows[name]["benefit"] == pytest.approx(result.scores[name]) for name in rows)
 
   density = _build_gradient_payload(model,
                                     state["config"],
@@ -6385,12 +6415,9 @@ def test_auto_precision_gradient_public_selection_matches_report(monkeypatch: py
   for row in rows:
     expected = sum(layer_scores[name] for name in row["layer_names"])
     assert row["score"] == pytest.approx(expected), row["name"]
-    if allocator == "density":
-      assert row["benefit"] == pytest.approx(row["score"]), row["name"]
-    else:
-      assert "benefit" not in row
+    assert row["benefit"] == pytest.approx(row["score"]), row["name"]
   assert all(layer_scores[name] >= abs(signed[name]) - 1e-9 for name in layer_scores)
-  benefits = {row["name"]: row.get("benefit", row["score"]) for row in rows}
+  benefits = {row["name"]: row["benefit"] for row in rows}
   eligible = [group for group, row in zip(groups, rows) if row["eligible"]]
   expected, budget_params, selected_params = select_groups(
     groups,
@@ -6817,3 +6844,219 @@ def test_auto_precision_gradient_under_pending_cache_v2_installs_after_calibrati
   assert installs.count("install") == 1
   assert installer.installed is True, "the pending installer must only install after calibration"
   assert torch.isfinite(output.sample if hasattr(output, "sample") else output).all()
+
+
+def test_auto_precision_gradient_negative_consistency_is_not_absolute(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """A negative consistency warns with the signed value (never an absolute shortcut)."""
+
+  import logging
+  import math
+
+  from cache_dit.quantization import auto_precision_gradient as gradient
+  from cache_dit.quantization.auto_precision_gradient import GradientCalibrationError
+
+  _ap6_install_cpu_native(monkeypatch)
+  original_local_delta = gradient._local_delta
+
+  def _flipping_delta(name, module, x_ref, x_device, y_ref):
+    delta = original_local_delta(name, module, x_ref, x_device, y_ref)
+    return -delta if name in ("a", "b") else delta
+
+  monkeypatch.setattr(gradient, "_local_delta", _flipping_delta)
+  captured: list[str] = []
+
+  class _Capture(logging.Handler):
+
+    def emit(self, record) -> None:
+      captured.append(record.getMessage())
+
+  log = logging.getLogger("cache_dit.quantization.auto_precision_gradient")
+  handler = _Capture()
+  model, inputs = _ap6_model(_AP6Chain, seed=321)
+  calibration_fn = _ap6_calibrate(inputs)
+  state = _ap6_state(model, _ap6_config(calibration_fn))
+  log.addHandler(handler)
+  try:
+    result = _ap6_run(state, calibration_fn)
+  finally:
+    log.removeHandler(handler)
+  report = result.report_fields
+  signed = report["layer_signed_benefits"]
+  scores = report["layer_scores"]
+  assert report["consistency"] < 0.0
+  assert report["consistency_action"] == "warn"
+  assert report["consistency_window"] == [0.7, 1.3]
+  for name in ("a", "b"):
+    assert signed[name] < 0.0, name
+    assert scores[name] > 0.0, name
+  assert signed["c"] > 0.0
+  assert report["consistency"] == pytest.approx(math.fsum(signed.values()) / 2.0, abs=1e-6)
+  assert any(f"{report['consistency']:.6g}" in message for message in captured), captured
+
+  strict, strict_inputs = _ap6_model(_AP6Chain, seed=321)
+  strict_state = _ap6_state(
+    strict, _ap6_config(_ap6_calibrate(strict_inputs), gradient_consistency="error"))
+  with pytest.raises(GradientCalibrationError, match="outside the accepted window"):
+    _ap6_run(strict_state)
+  assert type(strict.a) is nn.Linear
+  assert all(parameter.grad is None for parameter in strict.parameters())
+
+
+def test_auto_precision_gradient_replay_rejects_tampered_report(monkeypatch: pytest.MonkeyPatch,
+                                                                tmp_path) -> None:
+  """A tampered gradient report is rejected on every replay path, never adopted silently."""
+
+  import json
+
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization.auto_precision_plan import (
+    dump_auto_precision_plan,
+    validate_auto_precision_plan,
+  )
+  from cache_dit.quantization.auto_precision_replay import (
+    execute_auto_precision_plan,
+    prepare_auto_precision_replay,
+  )
+  import cache_dit
+
+  _ap6_install_cpu_native(monkeypatch)
+  generated, _inputs, _config = _ap6_public_quantize(monkeypatch,
+                                                     _AP6Chain,
+                                                     _ap6_calibrate(
+                                                       torch.randn(4, 6, dtype=torch.bfloat16)),
+                                                     budget_ratio=0.5)
+  honest = json.loads(json.dumps(generated._auto_precision_plan, allow_nan=False))
+
+  def _replay_config(path):
+    return QuantizeConfig(backend="cache_dit",
+                          quant_type="nvfp4",
+                          regional_quantize=False,
+                          auto_precision={
+                            "policy": "replay",
+                            "plan_path": str(path),
+                          })
+
+  honest_path = tmp_path / "honest.json"
+  dump_auto_precision_plan(honest_path, honest)
+  shell, shell_inputs = _ap6_model(_AP6Chain, requires_grad=True)
+  prepared = prepare_auto_precision_replay(shell, _replay_config(honest_path))
+  assert prepared == honest
+  assert validate_auto_precision_plan(shell, _replay_config(honest_path), honest) == honest
+
+  def _tamper_phase_count(plan):
+    plan["report"]["gradient"]["phase_forwards"] = 99
+    plan["report"]["phase_forwards"] = 99
+
+  def _tamper_consistency(plan):
+    plan["report"]["gradient"]["consistency"] = 12345.0
+
+  def _tamper_report_matrix(plan):
+    plan["report"]["per_step_matrix"] = [[1.0, 2.0], [3.0, 4.0]]
+
+  def _tamper_gradient_matrix(plan):
+    plan["report"]["gradient"]["per_step_matrix"] = {"a": [0.5, 0.5]}
+
+  def _tamper_per_step_length(plan):
+    plan["report"]["gradient"]["consistency_per_step"] = [1.0, 1.0, 1.0]
+
+  def _tamper_group_flag(plan):
+    plan["report"]["groups"][0]["selected"] = "yes"
+
+  def _tamper_layer_maps(plan):
+    plan["report"]["high_layers"] = dict(plan["low_layers"])
+    plan["report"]["low_layers"] = dict(generated._auto_precision_result["high_layers"])
+
+  cases = (
+    ("phase_forwards=99", _tamper_phase_count, "three phases"),
+    ("consistency=12345", _tamper_consistency, "not the mean of consistency_per_step"),
+    ("report per_step_matrix", _tamper_report_matrix, "bounded gradient schema"),
+    ("gradient per_step_matrix", _tamper_gradient_matrix, "bounded gradient schema"),
+    ("consistency_per_step length", _tamper_per_step_length, "signaled"),
+    ("groups[].selected", _tamper_group_flag, "must be a bool"),
+    ("report layer maps", _tamper_layer_maps, "do not match the exact plan"),
+  )
+  for label, mutate, match in cases:
+    plan = json.loads(json.dumps(honest, allow_nan=False))
+    mutate(plan)
+    path = tmp_path / f"tampered-{label.replace(' ', '-').replace('/', '-')}.json"
+    dump_auto_precision_plan(path, plan)
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    for run in ("prepare", "binding", "execute", "quantize"):
+      target, target_inputs = _ap6_model(_AP6Chain, requires_grad=True)
+      snapshot = _ap2_capture(target)
+      with torch.no_grad():
+        expected = target(target_inputs).clone()
+      config = _replay_config(path)
+      if run == "prepare":
+        call = lambda: prepare_auto_precision_replay(target, config, plan=loaded)
+      elif run == "binding":
+        call = lambda: validate_auto_precision_plan(target, config, loaded)
+      elif run == "execute":
+        call = lambda: execute_auto_precision_plan(target, config, loaded)
+      else:
+        call = lambda: cache_dit.quantize(target, config)
+      with pytest.raises(ValueError, match=match):
+        call()
+      assert _ap2_capture(target) == snapshot, (label, run)
+      with torch.no_grad():
+        assert torch.equal(target(target_inputs), expected), (label, run)
+      assert not hasattr(target, "_auto_precision_plan"), (label, run)
+
+  stripped = json.loads(json.dumps(honest, allow_nan=False))
+  stripped["report"].pop("gradient")
+  with pytest.raises(ValueError, match="bounded gradient schema"):
+    validate_auto_precision_plan(shell, _replay_config(honest_path), stripped)
+
+
+def test_auto_precision_gradient_device_cap_needs_cuda_before_mutation(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """A device cap on a CPU-only module fails closed instead of silently doing nothing."""
+
+  from cache_dit.quantization.auto_precision_gradient import GradientCalibrationError
+  import cache_dit
+
+  _ap6_install_cpu_native(monkeypatch)
+  model, inputs = _ap6_model(_AP6Chain, requires_grad=True)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  with pytest.raises(GradientCalibrationError, match="requires at least one CUDA device"):
+    cache_dit.quantize(model, _ap6_config(_ap6_calibrate(inputs), gradient_max_device_bytes=1024))
+  assert _ap2_capture(model) == snapshot
+  assert not hasattr(model, "_is_quantized")
+  with torch.no_grad():
+    assert torch.equal(model(inputs), expected)
+
+
+def test_auto_precision_gradient_run_fingerprint_covers_memory_caps(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """Ranks that disagree on the gradient memory caps fail symmetrically in S0."""
+
+  from cache_dit.quantization import auto_precision
+
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+  from cache_dit.quantization.backend import QuantizeBackend
+
+  monkeypatch.setattr(QuantizeBackend, "is_supported", classmethod(lambda cls, *_a, **_kw: True))
+  calibration = lambda module=None, phase=None: None
+
+  def _fingerprint(**caps):
+    config = _ap6_config(calibration, **caps)
+    auto = config.get_auto_precision()
+    payload = auto_precision._run_config_payload(config, auto, "gradient")
+    assert payload["gradient_steps"] == 1 and payload["gradient_consistency"] == "warn"
+    return payload, auto_precision._run_fingerprint("fingerprint", config, auto, "gradient")
+
+  base_payload, base = _fingerprint()
+  assert base_payload["gradient_max_host_bytes"] is None
+  assert base_payload["gradient_max_device_bytes"] is None
+  host_payload, host = _fingerprint(gradient_max_host_bytes=4096)
+  device_payload, device = _fingerprint(gradient_max_device_bytes=4096)
+  both_payload, both = _fingerprint(gradient_max_host_bytes=4096, gradient_max_device_bytes=4096)
+  assert host_payload["gradient_max_host_bytes"] == 4096
+  assert device_payload["gradient_max_device_bytes"] == 4096
+  assert both_payload["gradient_max_host_bytes"] == 4096
+  assert both_payload["gradient_max_device_bytes"] == 4096
+  assert len({base, host, device, both}) == 4
+  assert _fingerprint(gradient_max_host_bytes=4096)[1] == host

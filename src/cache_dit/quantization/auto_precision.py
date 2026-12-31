@@ -102,10 +102,11 @@ def _preflight_calibration_callback(callback: Any, policy: str) -> _CalibrationC
 
   Observer callbacks may be zero-argument callables, single positional ``lambda m`` callables,
   ``module=`` / ``model=`` keyword callbacks or ``**kwargs`` callbacks; observers never receive
-  ``phase``. Gradient callbacks (reserved for AP-6) must accept ``phase`` or ``**kwargs``.
+  ``phase``. Gradient callbacks must accept ``phase`` or ``**kwargs`` because gradient calibration
+  invokes one callback per measured phase.
 
   :param callback: User calibration callable.
-  :param policy: ``observer`` or reserved ``gradient``.
+  :param policy: ``observer`` or ``gradient``.
   :returns: Invocation plan consumed by :func:`_invoke_calibration_callback`.
   :raises TypeError: When the signature has required parameters the policy cannot supply.
   """
@@ -180,10 +181,11 @@ def _preflight_calibration_callback(callback: Any, policy: str) -> _CalibrationC
     unbound_names = best_unbound if best_unbound is not None else [p.name for p in required]
     supported = ("fn(), fn(m), fn(module=..., model=...), or fn(**kwargs)" +
                  (" with phase=..." if policy == "gradient" else ""))
+    phase_note = ("; observer calls never pass phase" if policy == "observer" else
+                  "; gradient calibration invokes one callback per measured phase")
     raise TypeError(
       f"auto_precision calibration_fn {callback!r} has unsupported required parameter(s) "
-      f"{unbound_names} for policy={policy!r}; supported forms are {supported}; observer calls "
-      "never pass phase.")
+      f"{unbound_names} for policy={policy!r}; supported forms are {supported}{phase_note}.")
 
   def _preference(plan: _CalibrationCallPlan):
     prefer_positional_varargs = 0 if (plan.positional and has_var_pos and not has_var_kw) else 1
@@ -1337,6 +1339,33 @@ _GRADIENT_BLOCK_KEYS = frozenset({
   "process_memory",
   "device_peaks",
 })
+_GRADIENT_REPORT_KEYS = frozenset({
+  "policy",
+  "low_quant_type",
+  "high_quant_type",
+  "high_layers",
+  "low_layers",
+  "budget_ratio",
+  "budget_scope",
+  "budget_base",
+  "budget_params",
+  "selected_params",
+  "total_params",
+  "eligible_params",
+  "exclude_layers",
+  "unsupported_layers",
+  "ineligible_groups",
+  "allocator",
+  "aggregation",
+  "precision_plan",
+  "observed_layers",
+  "statistics_notes",
+  "distributed",
+  "gradient_steps",
+  "phase_forwards",
+  "gradient",
+  "groups",
+})
 
 
 def _require_report_number(label: str, value: Any) -> None:
@@ -1374,15 +1403,21 @@ def _require_report_name_map(label: str, value: Any, *, numbers: bool) -> dict[s
 def _validate_gradient_report(report: Mapping[str, Any], candidates: set[str]) -> None:
   """Validate the bounded gradient report schema and its plan consistency.
 
-  The report persists aggregate and per-layer gradient evidence only: every key is fixed and every
-  mapping is keyed by candidate layer names, so a per-layer-per-step matrix or a tensor can not be
-  added to a plan report without failing the broadcast validation.
+  The report persists aggregate and per-layer gradient evidence only: every top-level key and
+  every ``gradient`` key is fixed and every mapping is keyed by candidate layer names, so a
+  per-layer-per-step matrix or a tensor can not be added to a plan report without failing the
+  broadcast validation needs or the replay validation.
 
   :param report: Gradient planning report.
   :param candidates: Exact candidate layer names of the plan.
   :raises ValueError: When a field is missing, unbounded, mistyped or inconsistent.
   """
 
+  unknown_report = sorted(set(report) - _GRADIENT_REPORT_KEYS)
+  missing_report = sorted(_GRADIENT_REPORT_KEYS - set(report))
+  if unknown_report or missing_report:
+    raise ValueError(f"Auto-precision gradient report is not the bounded gradient schema: "
+                     f"missing={missing_report}, unknown={unknown_report}.")
   for key in ("gradient_steps", "phase_forwards"):
     _require_report_count(key, report.get(key))
   gradient = report.get("gradient")
@@ -1411,6 +1446,9 @@ def _validate_gradient_report(report: Mapping[str, Any], candidates: set[str]) -
   if gradient["no_signal_steps"] + gradient["signaled_steps"] != steps:
     raise ValueError("Auto-precision gradient report no_signal_steps + signaled_steps must equal "
                      "gradient_steps.")
+  if gradient["signaled_steps"] < 1:
+    raise ValueError("Auto-precision gradient report must record at least one signaled gradient "
+                     "step; an all-no-signal calibration fails instead of planning.")
   if gradient["gradient_builds"] < steps:
     raise ValueError("Auto-precision gradient report gradient_builds must cover every step.")
   if gradient["consistency_action"] not in _GRADIENT_CONSISTENCY_ACTIONS:
@@ -1428,6 +1466,23 @@ def _validate_gradient_report(report: Mapping[str, Any], candidates: set[str]) -
                      "signaled gradient step.")
   for index, value in enumerate(per_step):
     _require_report_number(f"gradient.consistency_per_step[{index}]", value)
+  expected_consistency = math.fsum(per_step) / float(gradient["signaled_steps"])
+  if not math.isclose(gradient["consistency"], expected_consistency, rel_tol=1e-9, abs_tol=1e-12):
+    raise ValueError(
+      f"Auto-precision gradient consistency {gradient['consistency']!r} is not the mean of "
+      f"consistency_per_step ({expected_consistency!r}); the report was edited instead of "
+      "regenerated.")
+  high_layers = report.get("high_layers")
+  groups = report.get("groups")
+  if isinstance(high_layers, Mapping) and isinstance(groups, list):
+    for index, row in enumerate(groups):
+      if not isinstance(row, Mapping):
+        continue
+      members = row.get("layer_names") or []
+      if row.get("selected") is not all(name in high_layers for name in members):
+        raise ValueError(
+          f"Auto-precision gradient report groups[{index}].selected does not match the exact plan "
+          "high_layers; the report was edited instead of regenerated.")
   observed = gradient["observed_layers"]
   if (not isinstance(observed, list)
       or any(not isinstance(name, str) or not name for name in observed)
@@ -1482,20 +1537,21 @@ def _validate_gradient_report(report: Mapping[str, Any], candidates: set[str]) -
   _require_report_name_map("gradient.process_memory", gradient["process_memory"], numbers=False)
   peaks = gradient["device_peaks"]
   if not isinstance(peaks, Mapping) or set(peaks) != {
-      "limit_bytes", "allocated_bytes", "reserved_bytes", "by_phase"
+      "limit_bytes", "allocated_bytes", "allocated_delta_bytes", "reserved_bytes", "by_phase"
   }:
     raise ValueError("Auto-precision gradient device_peaks has an invalid schema.")
   if peaks["limit_bytes"] is not None:
     _require_report_count("gradient.device_peaks.limit_bytes", peaks["limit_bytes"])
-  for key in ("allocated_bytes", "reserved_bytes"):
+  for key in ("allocated_bytes", "allocated_delta_bytes", "reserved_bytes"):
     _require_report_count(f"gradient.device_peaks.{key}", peaks[key])
   if not isinstance(peaks["by_phase"], Mapping):
     raise ValueError("Auto-precision gradient device_peaks.by_phase must be an object.")
   for phase, record in peaks["by_phase"].items():
-    if not isinstance(record, Mapping) or set(record) != {"allocated", "reserved"}:
-      raise ValueError("Auto-precision gradient device_peaks.by_phase entries must hold allocated "
-                       "and reserved byte counts.")
-    for key in ("allocated", "reserved"):
+    if (not isinstance(record, Mapping)
+        or set(record) != {"allocated", "allocated_delta", "reserved"}):
+      raise ValueError("Auto-precision gradient device_peaks.by_phase entries must hold "
+                       "allocated, allocated_delta and reserved byte counts.")
+    for key in ("allocated", "allocated_delta", "reserved"):
       _require_report_count(f"gradient.device_peaks.by_phase[{phase!r}].{key}", record[key])
 
 
@@ -1576,6 +1632,41 @@ def _validate_plan_payload(payload: Any) -> None:
                      "regenerate the plan instead of editing the broadcast report.")
 
 
+def _validate_plan_report_for_replay(plan: Mapping[str, Any]) -> None:
+  """Validate the report embedded in a loaded plan before any replay execution.
+
+  Plan generation validates the whole ``plan``/``report`` payload, but a plan loaded from disk or
+  from a component manifest only passed the JSON plan schema: its embedded ``report`` is copied
+  verbatim into ``module._auto_precision_result`` by replay. A gradient report therefore has to
+  pass the same bounded gradient schema again on every replay path, and its high/low layer maps
+  must still match the exact plan. Observer and fixed_role reports keep their existing replay
+  compatibility and are not re-validated here.
+
+  :param plan: Schema-validated exact plan whose embedded report is checked.
+  :raises ValueError: When the embedded gradient report is unbounded, mistyped, inconsistent or
+    does not match the plan.
+  """
+
+  report = plan.get("report")
+  if not isinstance(report, Mapping) or report.get("policy") != "gradient":
+    return
+  resolved = validate_auto_precision_plan_data(plan)
+  _validate_report_scalars(report)
+  if report.get("high_layers") != resolved["high_layers"] or report.get(
+      "low_layers") != resolved["low_layers"]:
+    raise ValueError("Auto-precision gradient plan report high/low layer maps do not match the "
+                     "exact plan.")
+  _validate_gradient_report(report, set(resolved["supported_low_layers"]))
+
+
+def _validate_replay_plan_data(plan: Any) -> dict[str, Any]:
+  """Schema-validate one broadcast replay plan and its embedded gradient report."""
+
+  resolved = validate_auto_precision_plan_data(plan)
+  _validate_plan_report_for_replay(resolved)
+  return resolved
+
+
 def _payload_fingerprint(payload: dict[str, Any]) -> str:
   return payload["plan"]["model"]["candidate_fingerprint"]
 
@@ -1585,9 +1676,12 @@ def _run_config_payload(config: QuantizeConfig, auto: dict[str, Any],
   """Return every config field that changes plan generation or execution.
 
   ``calibration_fn`` is a callable and ``plan_path`` is deliberately read on rank 0 only, so
-  neither can take part in a cross-rank comparison.
+  neither can take part in a cross-rank comparison. The gradient memory caps are generation
+  inputs too: they decide whether a calibration is allowed to finish, so ranks that disagree on
+  them must fail symmetrically before any forward.
   """
 
+  gradient_only = policy == "gradient"
   return {
     "low_quant_type": config.quant_type,
     "policy": policy,
@@ -1596,9 +1690,10 @@ def _run_config_payload(config: QuantizeConfig, auto: dict[str, Any],
     "budget_scope": auto.get("budget_scope", "eligible"),
     "score_aggregation": auto.get("score_aggregation", "weighted"),
     "allocator": auto.get("allocator", "score"),
-    "gradient_steps": auto.get("gradient_steps", 1) if policy == "gradient" else None,
-    "gradient_consistency":
-    auto.get("gradient_consistency", "warn") if policy == "gradient" else None,
+    "gradient_steps": auto.get("gradient_steps", 1) if gradient_only else None,
+    "gradient_consistency": auto.get("gradient_consistency", "warn") if gradient_only else None,
+    "gradient_max_host_bytes": auto.get("gradient_max_host_bytes") if gradient_only else None,
+    "gradient_max_device_bytes": auto.get("gradient_max_device_bytes") if gradient_only else None,
     "fp4_kwargs": dict(sorted((config.get_fp4_kwargs() or {}).items())),
     "fp8_fused_mlp": bool(getattr(config, "fp8_fused_mlp", False)),
     "fp4_fused_mlp": bool(getattr(config, "fp4_fused_mlp", False)),
@@ -1855,7 +1950,7 @@ def _replay_plan(module: nn.Module, config: QuantizeConfig,
   loaded = broadcast_plan(ctx,
                           lambda: load_auto_precision_plan(auto["plan_path"]),
                           stage="S0-replay",
-                          validate=validate_auto_precision_plan_data)
+                          validate=_validate_replay_plan_data)
   return run_symmetric(ctx, "S0-replay",
                        lambda: prepare_auto_precision_replay(module, config, plan=loaded))
 

@@ -128,7 +128,13 @@ def test_auto_precision_gradient_real_sm120_public_entry_point(tmp_path: Path, l
     assert type(model.get_submodule(name)).__name__ in ("NVFP4Linear", "QW8A8Linear"), name
   assert gradient["host_stash"]["peak_bytes"] >= gradient["host_stash"]["weights_bytes"] > 0
   assert gradient["host_stash"]["limit_bytes"] is None
-  assert gradient["device_peaks"]["allocated_bytes"] > 0
+  peaks = gradient["device_peaks"]
+  assert peaks["allocated_bytes"] > 0
+  assert 0 < peaks["allocated_delta_bytes"] <= peaks["allocated_bytes"]
+  assert peaks["allocated_delta_bytes"] <= peaks["reserved_bytes"]
+  for phase, record in peaks["by_phase"].items():
+    assert record["allocated_delta"] <= record["allocated"], phase
+    assert record["allocated_delta"] <= peaks["allocated_delta_bytes"] + record["allocated"], phase
   assert gradient["saved_tensor_bytes"] > 0 and gradient["saved_tensor_pack_calls"] > 0
   assert "rss_bytes" in gradient["process_memory"]
   assert gradient["calibration_wall_seconds"] > 0.0
@@ -197,3 +203,89 @@ def test_auto_precision_gradient_real_sm120_public_entry_point(tmp_path: Path, l
     destination.mkdir(parents=True, exist_ok=True)
     (destination / f"sm120-{low}-{allocator}.json").write_text(
       json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def test_auto_precision_gradient_device_cap_charges_only_the_phase_delta(tmp_path: Path) -> None:
+  """The device cap ignores allocator blocks cached before the phase and rejects a real overrun."""
+
+  from cache_dit.quantization.auto_precision_gradient import GradientCalibrationError
+
+  _require_sm120()
+  sticky = torch.empty(1024 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+  del sticky
+  torch.cuda.synchronize()
+  reserved_before = torch.cuda.memory_reserved(torch.cuda.current_device())
+  assert reserved_before >= 1 << 30, reserved_before
+
+  model, inputs = _build(seed=4321)
+  phases: list[str] = []
+
+  def calibration_fn(module=None, phase=None):
+    phases.append(phase)
+    module(inputs)
+
+  cap = 200 * 1024 * 1024
+  quantize(
+    model,
+    QuantizeConfig(backend="cache_dit",
+                   quant_type="nvfp4",
+                   regional_quantize=False,
+                   auto_precision={
+                     "policy": "gradient",
+                     "high_quant_type": "float8_per_row",
+                     "budget_ratio": 0.5,
+                     "calibration_fn": calibration_fn,
+                     "gradient_max_device_bytes": cap,
+                   }))
+  assert phases == ["reference", "quantized", "reference_grad"]
+  gradient = model._auto_precision_result["gradient"]
+  peaks = gradient["device_peaks"]
+  assert peaks["limit_bytes"] == cap
+  assert peaks["reserved_bytes"] >= reserved_before - (1 << 30)
+  assert 0 < peaks["allocated_delta_bytes"] <= cap, peaks
+  assert peaks["allocated_bytes"] >= peaks["allocated_delta_bytes"]
+  if os.environ.get(_REPORT_ENV):
+    destination = Path(os.environ[_REPORT_ENV])
+    destination.mkdir(parents=True, exist_ok=True)
+    (destination / "sm120-device-cap-sticky-reserved.json").write_text(json.dumps(
+      {
+        "reserved_before": reserved_before,
+        "cap": cap,
+        "host_stash_peak_bytes": gradient["host_stash"]["peak_bytes"],
+        "device_peaks": {
+          key: value
+          for key, value in peaks.items() if key != "by_phase"
+        },
+        "consistent": gradient["consistency"],
+      },
+      indent=2,
+      sort_keys=True,
+      allow_nan=False) + "\n",
+                                                                       encoding="utf-8")
+
+  tight, tight_inputs = _build(seed=4322)
+  before = {name: value.detach().clone() for name, value in tight.state_dict().items()}
+  with torch.no_grad():
+    expected = tight(tight_inputs).clone()
+  tiny = 1 << 20
+  with pytest.raises(GradientCalibrationError, match="gradient_max_device_bytes"):
+    quantize(
+      tight,
+      QuantizeConfig(backend="cache_dit",
+                     quant_type="nvfp4",
+                     regional_quantize=False,
+                     auto_precision={
+                       "policy": "gradient",
+                       "high_quant_type": "float8_per_row",
+                       "budget_ratio": 0.5,
+                       "calibration_fn": lambda module=None, phase=None: module(tight_inputs),
+                       "gradient_max_device_bytes": tiny,
+                     }))
+  current = tight.state_dict()
+  assert set(current) == set(before)
+  assert all(torch.equal(before[name], current[name]) for name in before)
+  assert all(parameter.grad is None for parameter in tight.parameters())
+  assert type(tight.blocks[0].to_q) is nn.Linear and type(tight.proj_out) is nn.Linear
+  assert not hasattr(tight, "_is_quantized")
+  with torch.no_grad():
+    assert torch.equal(tight(tight_inputs), expected)
