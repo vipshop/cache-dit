@@ -8,7 +8,7 @@ from ...caching import DBCacheConfig
 from ...logger import init_logger
 from ..params import resolve_cache_params
 from ..registers import ModelAdapter, ModelConfig, ModelInput, ModelRegistry, TaskType
-from ._paths import CACHE_DIT_DIR, FLUX2_SKIP_INPUT_IMAGE2, _force_use_local_data, _path
+from ._paths import CACHE_DIT_DIR, FLUX2_SKIP_INPUT_IMAGE2, _force_use_local_data, _path, _repo_root
 
 logger = init_logger(__name__)
 
@@ -182,7 +182,15 @@ def flux2_klein_kv_edit_model(args: argparse.Namespace, **kwargs) -> ModelAdapte
   model_path = _path("black-forest-labs/FLUX.2-klein-9b-kv")
   height = 1024 if args.height is None else args.height
   width = 1024 if args.width is None else args.width
-  if _force_use_local_data():
+  # The examples ship with the checkout, so prefer them over a GitHub raw download that stalls on
+  # unstable networks. The CACHE_DIT_DIR override and the URL fallback stay for stripped installs.
+  local_data_dir = os.path.join(_repo_root(), "examples", "data")
+  local_image1 = os.path.join(local_data_dir, "edit2509_2.jpg")
+  local_image2 = os.path.join(local_data_dir, "visualcloze", "12265_00.jpg")
+  if os.path.exists(local_image1) and os.path.exists(local_image2):
+    image1 = load_image(local_image1)
+    image2 = load_image(local_image2)
+  elif _force_use_local_data():
     image1 = load_image(os.path.join(CACHE_DIT_DIR, "examples/data/edit2509_2.jpg"))
     image2 = load_image(os.path.join(CACHE_DIT_DIR, "examples/data/visualcloze/12265_00.jpg"))
   else:

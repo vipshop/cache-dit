@@ -25,7 +25,7 @@ One Model Series may contain many pipelines. cache-dit applies optimizations at 
 |SANA-Video-2.0-5B (T2V/TI2V)|✅|✅|✅|
 |SANA-Video-2B-480p (T2V/I2V)|✅|✅|✅|
 |SANA-WM-I2V|✅|✖️|✅|
-|FLUX.2-Klein-9b-kv|✖️|✖️|✅|
+|FLUX.2-Klein-9b-kv|✅|✖️|✅|
 |FLUX.2-Klein-4B|✅|✅|✅|
 |FLUX.2-Klein-base-4B|✅|✅|✅|
 |FLUX.2-Klein-9B|✅|✅|✅|

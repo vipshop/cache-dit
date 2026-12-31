@@ -224,6 +224,10 @@ class BlockAdapter:
   v2_normalization_required: bool = False
   v2_parallel_patch_safe: bool = False
   v2_unsupported_reason: Optional[str] = None
+  # Cache implementation this model requires (e.g. `"v2"` when the loop reads per-call KV-cache
+  # state that the v1 block lowering does not preserve). `None` keeps the historical default mode;
+  # an unspecified cache mode resolves to this value and a conflicting explicit mode fails closed.
+  required_cache_mode: Optional[str] = None
 
   def __post_init__(self):
     if self.skip_post_init:

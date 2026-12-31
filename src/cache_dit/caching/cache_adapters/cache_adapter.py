@@ -276,6 +276,18 @@ class CachedAdapter:
     if len(installed_modes) > 1:
       raise ValueError(f"Conflicting installed cache modes on one adapter: {installed_modes}.")
     installed_mode = next(iter(installed_modes), None)
+    required_mode = normalize_cache_mode(getattr(block_adapter, "required_cache_mode", None))
+    target_name = type(getattr(block_adapter, "pipe", None)).__name__
+    if target_name == "FakeDiffusionPipeline":
+      target_name = type(block_adapter.transformer).__name__
+    if required_mode is not None:
+      for source, value in (("requested", requested_mode), ("installed", installed_mode)):
+        if value is not None and value != required_mode:
+          raise ValueError(
+            f"{target_name} requires cache mode '{required_mode}', but the {source} cache mode "
+            f"is '{value}': this model's per-call KV-cache protocol (kv_cache_mode "
+            "extract/cached) is not preserved by the v1 block lowering. Use a cache config with "
+            "mode='v2' (DBCacheConfig(mode='v2') or --cache-config 'DBCache,mode=v2').")
     if (requested_mode is not None and installed_mode is not None
         and requested_mode != installed_mode):
       raise ValueError(f"Cannot change cache mode from {installed_mode} to {requested_mode}; "
@@ -285,10 +297,16 @@ class CachedAdapter:
     adapter_mode = normalize_cache_mode(getattr(block_adapter, "cache_mode", None))
     auto = isinstance(block_adapter, AutoBlockAdapter) or bool(getattr(
       block_adapter, "auto", False))
-    mode = requested_mode or installed_mode or adapter_mode or ("v2" if auto else "v1")
+    mode = (requested_mode or installed_mode or adapter_mode or required_mode
+            or ("v2" if auto else "v1"))
     if adapter_mode is not None and adapter_mode != mode:
       raise ValueError(f"AutoBlockAdapter was probed for cache mode '{adapter_mode}' but "
                        f"enable_cache requested '{mode}'.")
+    if required_mode is not None and mode != required_mode:
+      raise ValueError(
+        f"{target_name} requires cache mode '{required_mode}', but enable_cache resolved mode "
+        f"'{mode}': this model's per-call KV-cache protocol (kv_cache_mode extract/cached) is "
+        "not preserved by the v1 block lowering. Use a cache config with mode='v2'.")
     if mode == "v2":
       unsupported_reason = getattr(block_adapter, "v2_unsupported_reason", None)
       if not unsupported_reason:
