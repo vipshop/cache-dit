@@ -1241,6 +1241,8 @@ def _validate_report_scalars(report: Mapping[str, Any]) -> None:
       _require_report_number(f"groups[{index}].score", row["score"])
     if "benefit" in row:
       _require_report_number(f"groups[{index}].benefit", row["benefit"])
+    if "selected" in row and not isinstance(row["selected"], bool):
+      raise ValueError(f"Auto-precision report groups[{index}].selected must be a bool.")
 
 
 def _validate_plan_payload(payload: Any) -> None:
@@ -1874,14 +1876,50 @@ def _stage_low_pass(
   return low_q, low_skip, step_stats, step_depth
 
 
+def _clear_released_v2_markers(installer: Any) -> None:
+  """Remove cache-v2 cached-mode markers left on the transformer after ``release()``.
+
+  ``BlockDispatchInstaller.__init__`` records ``_cache_dit_cache_mode='v2'``, ``_is_cached`` and
+  context bookkeeping on the transformer and registers it in ``pipe._cache_dit_cached_transformers``
+  before it is ever installed. ``release()`` restores callables and pass hooks only; clearing those
+  pending markers here keeps a later ``enable_cache`` from treating the released surface as already
+  cached. Only this transformer's own context names are removed from the shared pipeline context
+  manager, so sibling transformers' live contexts and schedulers survive; the pipeline anchor list
+  itself is kept so ``disable_cache(pipe)`` still finds non-canonically named transformers. Markers
+  are left untouched if another live installer now owns the transformer.
+
+  :param installer: Installer whose ``release()`` just succeeded.
+  """
+
+  transformer = getattr(installer, "transformer", None)
+  if transformer is None or "_cache_dit_v2_installer" in transformer.__dict__:
+    return
+  if transformer.__dict__.get("_cache_dit_cache_mode") != "v2":
+    return
+  context_manager = transformer.__dict__.get("_context_manager")
+  context_names = transformer.__dict__.get("_context_names")
+  if (context_manager is not None and hasattr(context_manager, "remove_context")
+      and isinstance(context_names, (list, tuple))):
+    for name in context_names:
+      context_manager.remove_context(name)
+  for key in ("_cache_dit_cache_mode", "_is_cached", "_context_manager", "_context_names"):
+    transformer.__dict__.pop(key, None)
+  pipe = getattr(getattr(installer, "block_adapter", None), "pipe", None)
+  if pipe is None:
+    return
+  wired = pipe.__dict__.get("_cache_dit_cached_transformers")
+  if isinstance(wired, list):
+    wired[:] = [module for module in wired if module is not transformer]
+
+
 def _release_calibration_installers(installers: list[Any], error: BaseException) -> None:
   """Release every suspended installer the calibration callback no longer leaves pending.
 
   Quantization rolls back its transaction on a calibration failure, so a cache v2 installer that
   installed itself behind the thread-local suspension would keep block dispatchers on layers whose
   quantization is gone. The released installer reports ``installed=False, released=True`` and its
-  blocks are restored. A failing release never replaces ``error``: it is attached as a note so the
-  calibration failure stays the primary error.
+  blocks and cached-mode markers are restored. A failing release never replaces ``error``: it is
+  attached as a note so the calibration failure stays the primary error.
 
   :param installers: Pending installers that were suspended for the calibration callback.
   :param error: The calibration failure whose identity must survive the cleanup.
@@ -1892,6 +1930,7 @@ def _release_calibration_installers(installers: list[Any], error: BaseException)
       continue
     try:
       installer.release()
+      _clear_released_v2_markers(installer)
     except BaseException as release_exc:
       error.add_note(
         f"releasing cache v2 installer {installer!r} after the calibration failure also failed "
@@ -1919,14 +1958,13 @@ def _require_pending_installers_untouched(installers: list[Any]) -> None:
   ]
   if not changed:
     return
-  described = ", ".join(f"{installer!r} (installed={bool(getattr(installer, 'installed', False))}, "
-                        f"released={bool(getattr(installer, 'released', False))})"
-                        for installer in changed)
+  described = ", ".join(repr(installer) for installer in changed)
   error = RuntimeError(
     f"auto_precision calibration left {len(changed)} pending cache v2 installer(s) no longer "
-    f"pending: {described}. Calibration forwards must run on the calling thread of the "
-    "calibration_fn: the suspension only covers this thread, so a forward on another thread "
-    "installs the cache v2 dispatchers and begins real cache passes behind quantization.")
+    f"pending ({described}); they are released before rollback. Calibration forwards must run "
+    "on the calling thread of the calibration_fn: the suspension only covers this thread, so a "
+    "forward on another thread installs the cache v2 dispatchers and begins real cache passes "
+    "behind quantization.")
   _release_calibration_installers(changed, error)
   raise error
 
