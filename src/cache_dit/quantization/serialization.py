@@ -906,6 +906,9 @@ def _load_native_component(
       "exclude_layers": list(snapshot.get("exclude_layers") or []),
     })
     module._auto_precision_result = auto_result
+  # Native checkpoints are inference-only. FP4 fused passes intentionally skip training modules,
+  # so restore the final eval state before replaying them rather than after.
+  module.eval()
   if snapshot.get("fp8_fused_mlp"):
     from .fp8.passes import apply_fused_mlp_passes
 
