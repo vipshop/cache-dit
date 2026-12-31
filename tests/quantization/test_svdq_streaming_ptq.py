@@ -1417,11 +1417,7 @@ def test_generate_and_serve_reject_svdq_ptq_before_model_load(monkeypatch, capsy
   assert loader_calls == []
 
 
-def test_sidecar_lazy_spans_bound_to_opened_manifest_under_swap(tmp_path: Path) -> None:
-  """Lazy spans verify against the opened manifest; pre-warmed spans come from memory cache."""
-  from cache_dit.quantization.svdquant.calibration_spans import load_svdq_sidecar_spans
-
-  sidecar_a, summary_a = _sidecar_for_toy(tmp_path / "a_src", "svdq_w2a4_r32")
+def _sidecar_b_different(tmp_path: Path, quant_type: str = "svdq_w2a4_r32") -> tuple[Path, dict]:
 
   def cal_b(model=None, **kwargs):
     gen = torch.Generator().manual_seed(99)
@@ -1431,14 +1427,26 @@ def test_sidecar_lazy_spans_bound_to_opened_manifest_under_swap(tmp_path: Path) 
         model(batch)
 
   prod_b = QuantizeConfig(backend="cache_dit",
-                          quant_type="svdq_w2a4_r32",
+                          quant_type=quant_type,
                           calibrate_fn=cal_b,
                           serialize_to=str(tmp_path / "b_ser"),
                           regional_quantize=False,
                           exclude_layers=[],
                           svdq_kwargs={"quantize_device": "cpu"})
-  sidecar_b = tmp_path / "b_src" / "sidecar_b"
+  sidecar_b = tmp_path / "sidecar_b"
   summary_b = build_svdq_calibration_spans(_toy_model(), prod_b, cal_b, str(sidecar_b))
+  return sidecar_b, summary_b
+
+
+def test_sidecar_lazy_spans_bound_to_opened_manifest_under_swap(tmp_path: Path) -> None:
+  """Lazy spans verify against the opened manifest; pre-warmed spans come from owned memory."""
+  from cache_dit.quantization.svdquant.calibration_spans import (
+    load_svdq_sidecar_spans,
+    sidecar_rank_file_name,
+  )
+
+  sidecar_a, summary_a = _sidecar_for_toy(tmp_path / "a_src", "svdq_w2a4_r32")
+  sidecar_b, summary_b = _sidecar_b_different(tmp_path / "b_src", "svdq_w2a4_r32")
 
   expected_a = load_svdq_sidecar_spans(str(sidecar_a), tp_rank=0)
   expected_b = load_svdq_sidecar_spans(str(sidecar_b), tp_rank=0)
@@ -1446,10 +1454,11 @@ def test_sidecar_lazy_spans_bound_to_opened_manifest_under_swap(tmp_path: Path) 
   assert any(not torch.equal(expected_a[k], expected_b[k]) for k in expected_a), (
     "test setup must produce genuinely different span values between sidecar A and sidecar B")
 
+  rank_name = sidecar_rank_file_name(0)
   backup_a = tmp_path / "sidecar_a_pristine"
   shutil.copytree(sidecar_a, backup_a)
 
-  # Lazy load without pre-warm: swapped rank files must fail hash check against opened manifest A.
+  # Lazy load without pre-warm: replacing the directory fails hash checks vs manifest A.
   provider_lazy = SidecarSpanProvider(str(sidecar_a), tp_rank=0)
   shutil.rmtree(sidecar_a)
   shutil.copytree(sidecar_b, sidecar_a)
@@ -1458,11 +1467,23 @@ def test_sidecar_lazy_spans_bound_to_opened_manifest_under_swap(tmp_path: Path) 
   assert str(excinfo.value).strip()
   assert provider_lazy.digest == summary_a["sidecar_digest"]
 
-  # Pre-warmed cache: spans verified in preflight are served from memory, never re-read from disk.
+  # Lazy load without pre-warm: overwriting the rank file in place also fails hash checks.
+  shutil.rmtree(sidecar_a)
+  shutil.copytree(backup_a, sidecar_a)
+  provider_lazy_inplace = SidecarSpanProvider(str(sidecar_a), tp_rank=0)
+  shutil.copyfile(sidecar_b / rank_name, sidecar_a / rank_name)
+  with pytest.raises(ValueError):
+    provider_lazy_inplace.activation_span(next(iter(expected_a)))
+  assert provider_lazy_inplace.digest == summary_a["sidecar_digest"]
+
+  # Pre-warmed cache: verified spans are owned memory, immune to in-place overwrite and deletion.
   shutil.rmtree(sidecar_a)
   shutil.copytree(backup_a, sidecar_a)
   provider_warm = SidecarSpanProvider(str(sidecar_a), tp_rank=0)
   provider_warm.spans()
+  shutil.copyfile(sidecar_b / rank_name, sidecar_a / rank_name)
+  for layer, span_a in expected_a.items():
+    assert torch.equal(provider_warm.activation_span(layer), span_a)
   shutil.rmtree(sidecar_a)
   shutil.copytree(sidecar_b, sidecar_a)
   for layer, span_a in expected_a.items():
@@ -1496,12 +1517,17 @@ def test_sidecar_layer_preflight_verifies_hashes_and_warms_memory_cache(tmp_path
                           tp_rank=0,
                           torch_dtype=torch.bfloat16)
 
+  from cache_dit.quantization.svdquant.calibration_spans import load_svdq_sidecar_spans
+
+  expected = load_svdq_sidecar_spans(str(backup_a), tp_rank=0)
   rank_file = sidecar_a / sidecar_rank_file_name(0)
   tensors = load_file(str(rank_file))
   first_key = sorted(tensors)[0]
   tensors[first_key] = tensors[first_key] + 1.0
   save_file(tensors, str(rank_file))
 
+  # Failed preflight must not cache tampered spans: once pristine files are restored, a later
+  # lazy load on the same provider still returns only pristine values.
   provider_bad = SidecarSpanProvider(str(sidecar_a), tp_rank=0)
   with pytest.raises(ValueError) as excinfo:
     _preflight_streaming_svdq_sidecar_layers(provider_bad,
@@ -1512,10 +1538,12 @@ def test_sidecar_layer_preflight_verifies_hashes_and_warms_memory_cache(tmp_path
                                              tp_group_ranks=[0],
                                              tp_rank=0)
   assert str(excinfo.value).strip()
-  assert provider_bad._spans is None
-
   shutil.rmtree(sidecar_a)
   shutil.copytree(backup_a, sidecar_a)
+  for layer, span in expected.items():
+    assert torch.equal(provider_bad.activation_span(layer), span)
+
+  sidecar_b, _summary_b = _sidecar_b_different(tmp_path / "b_src", "svdq_w2a4_r32")
   provider_ok = SidecarSpanProvider(str(sidecar_a), tp_rank=0)
   digest = _preflight_streaming_svdq_sidecar_layers(provider_ok,
                                                     config, {"transformer": binding},
@@ -1526,12 +1554,22 @@ def test_sidecar_layer_preflight_verifies_hashes_and_warms_memory_cache(tmp_path
                                                     tp_group_ranks=[0],
                                                     tp_rank=0)
   assert digest == provider_ok.digest
-  assert provider_ok._spans is not None
 
-  expected = dict(provider_ok.spans())
+  # Preflight warmed owned in-memory spans: an in-place rank-file overwrite (same inode) and
+  # subsequent directory removal cannot change what the provider serves in Phase E.
+  shutil.copyfile(sidecar_b / sidecar_rank_file_name(0), rank_file)
+  for layer, span in expected.items():
+    assert torch.equal(provider_ok.activation_span(layer), span)
   shutil.rmtree(sidecar_a)
   for layer, span in expected.items():
     assert torch.equal(provider_ok.activation_span(layer), span)
+
+  # A provider that never ran preflight has no cache and fails once the sidecar is gone.
+  shutil.copytree(backup_a, sidecar_a)
+  provider_cold = SidecarSpanProvider(str(sidecar_a), tp_rank=0)
+  shutil.rmtree(sidecar_a)
+  with pytest.raises(ValueError):
+    provider_cold.activation_span(next(iter(expected)))
 
 
 @pytest.mark.parametrize(
@@ -1541,12 +1579,13 @@ def test_sidecar_layer_preflight_verifies_hashes_and_warms_memory_cache(tmp_path
     "packed_a4_inner_group": 2
   })),
 )
-def test_quant_config_snapshot_svdq_kwargs_keys_and_path_value(
+def test_quant_config_snapshot_omits_sidecar_path_and_keeps_other_keys(
   tmp_path: Path,
   quant_type: str,
   extra_svdq: dict,
 ) -> None:
-  """quant_config.json keeps full svdq_kwargs keys and only nulls the sidecar path value."""
+  """quant_config.json drops calibration_spans_path and keeps other resolved svdq_kwargs keys."""
+  from cache_dit.quantization.config import _SVDQ_KWARGS_DEFAULTS
   from cache_dit.quantization.svdquant.ptq import _build_quant_config_snapshot
 
   svdq_kwargs = {"quantize_device": "cpu", **extra_svdq}
@@ -1568,8 +1607,16 @@ def test_quant_config_snapshot_svdq_kwargs_keys_and_path_value(
                                           verbose=bool(config.verbose),
                                           svdq_kwargs=kwargs_resolved,
                                           backend=config.backend)
-  assert snapshot["svdq_kwargs"] == kwargs_resolved
-  assert "packed_a4_stages" in snapshot["svdq_kwargs"]
+  expected_keys = set(_SVDQ_KWARGS_DEFAULTS) - {"calibration_spans_path"}
+  assert "calibration_spans_path" not in snapshot["svdq_kwargs"]
+  assert set(snapshot["svdq_kwargs"]) == expected_keys
+  expected_snapshot_kwargs = {
+    key: value
+    for key, value in kwargs_resolved.items() if key != "calibration_spans_path"
+  }
+  assert snapshot["svdq_kwargs"] == expected_snapshot_kwargs
+  assert (snapshot["svdq_kwargs"]["packed_a4_stages"] == kwargs_resolved["packed_a4_stages"])
+  assert "packed_a4_inner_group" in snapshot["svdq_kwargs"]
   assert snapshot["calibration_spans_sha256"] is None
 
   sidecar_dir, sc_summary = _sidecar_for_toy(tmp_path / f"sc_{quant_type}", quant_type)

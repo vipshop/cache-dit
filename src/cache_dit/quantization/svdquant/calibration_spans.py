@@ -164,45 +164,51 @@ def validate_svdq_calibration_spans_dir(sidecar_dir: str | os.PathLike[str]) -> 
   return directory
 
 
-def load_svdq_calibration_spans_manifest(sidecar_dir: str | os.PathLike[str]) -> dict[str, Any]:
-  """Load and structurally validate one sidecar manifest.
+def _validate_svdq_manifest_fields(manifest: Any, label: str) -> Mapping[str, Any]:
+  """Structurally validate an already-parsed sidecar manifest mapping.
 
-  :param sidecar_dir: Sidecar directory path.
-  :returns: The parsed manifest mapping.
-  :raises ValueError: If the sidecar directory or any manifest field is malformed.
+  :param manifest: Parsed manifest object (must be a mapping).
+  :param label: Human-readable source label used in error messages.
+  :returns: The validated manifest mapping.
+  :raises ValueError: If any manifest field is malformed.
   """
 
-  directory = validate_svdq_calibration_spans_dir(sidecar_dir)
-  manifest = json.loads((directory / SVDQ_CALIBRATION_SPANS_MANIFEST).read_text(encoding="utf-8"))
+  manifest = _require_mapping(manifest, label)
+  schema_version = manifest.get("schema_version")
+  if schema_version != SVDQ_CALIBRATION_SPANS_SCHEMA_VERSION:
+    raise ValueError(f"SVDQ calibration sidecar {label} records schema_version "
+                     f"{schema_version!r}, expected {SVDQ_CALIBRATION_SPANS_SCHEMA_VERSION}.")
   for key in _PROVENANCE_KEYS:
     if key not in manifest:
-      raise ValueError(f"SVDQ calibration sidecar {str(directory)!r} is missing the {key!r} "
+      raise ValueError(f"SVDQ calibration sidecar {label} is missing the {key!r} "
                        "provenance field.")
   tp_path = str(manifest.get("tp_path") or "")
   if tp_path not in SVDQ_SPAN_TP_PATHS:
-    raise ValueError(f"SVDQ calibration sidecar {str(directory)!r} records tp_path {tp_path!r}, "
+    raise ValueError(f"SVDQ calibration sidecar {label} records tp_path {tp_path!r}, "
                      f"expected one of {SVDQ_SPAN_TP_PATHS}.")
   tp_size = _require_positive_int(manifest.get("tp_size"), "tp_size")
   if tp_path == "none" and tp_size != 1:
-    raise ValueError(f"SVDQ calibration sidecar {str(directory)!r} records tp_path='none' with "
+    raise ValueError(f"SVDQ calibration sidecar {label} records tp_path='none' with "
                      f"tp_size={tp_size}; a topology-free sidecar covers one rank.")
   tp_group_ranks = manifest.get("tp_group_ranks")
   if (not isinstance(tp_group_ranks, list) or len(tp_group_ranks) != tp_size
       or any(isinstance(rank, bool) or not isinstance(rank, int) for rank in tp_group_ranks)):
-    raise ValueError(f"SVDQ calibration sidecar {str(directory)!r} records tp_group_ranks "
+    raise ValueError(f"SVDQ calibration sidecar {label} records tp_group_ranks "
                      f"{tp_group_ranks!r}, expected {tp_size} integer rank index(es).")
   rank_files = _require_mapping(manifest.get("rank_files"), "rank_files")
   expected_rank_keys = {str(rank) for rank in range(tp_size)}
   if set(rank_files) != expected_rank_keys:
-    raise ValueError(f"SVDQ calibration sidecar {str(directory)!r} records rank_files "
+    raise ValueError(f"SVDQ calibration sidecar {label} records rank_files "
                      f"{sorted(rank_files)}, expected every rank in 0..{tp_size - 1}.")
   for rank, digest in rank_files.items():
     _require_digest(digest, f"rank_files[{rank!r}]")
   layers = _require_mapping(manifest.get("layers"), "layers")
   if not layers:
-    raise ValueError(f"SVDQ calibration sidecar {str(directory)!r} records no layers.")
+    raise ValueError(f"SVDQ calibration sidecar {label} records no layers.")
   for layer, entry in layers.items():
     entry = _require_mapping(entry, f"layers[{layer!r}]")
+    if not str(entry.get("serialize_prefix") or ""):
+      raise ValueError(f"SVDQ calibration sidecar layer {layer!r} records no serialize_prefix.")
     width_kind = str(entry.get("span_width_kind") or "")
     if width_kind not in SVDQ_SPAN_WIDTH_KINDS:
       raise ValueError(f"SVDQ calibration sidecar layer {layer!r} records span_width_kind "
@@ -224,9 +230,22 @@ def load_svdq_calibration_spans_manifest(sidecar_dir: str | os.PathLike[str]) ->
                          "span_dtype.")
   unobserved = manifest.get("unobserved_layers")
   if not isinstance(unobserved, list) or any(not isinstance(name, str) for name in unobserved):
-    raise ValueError(f"SVDQ calibration sidecar {str(directory)!r} records unobserved_layers "
+    raise ValueError(f"SVDQ calibration sidecar {label} records unobserved_layers "
                      f"{unobserved!r}, expected a list of layer names.")
-  return dict(manifest)
+  return manifest
+
+
+def load_svdq_calibration_spans_manifest(sidecar_dir: str | os.PathLike[str]) -> dict[str, Any]:
+  """Load and structurally validate one sidecar manifest.
+
+  :param sidecar_dir: Sidecar directory path.
+  :returns: The parsed manifest mapping.
+  :raises ValueError: If the sidecar directory or any manifest field is malformed.
+  """
+
+  directory = validate_svdq_calibration_spans_dir(sidecar_dir)
+  raw = json.loads((directory / SVDQ_CALIBRATION_SPANS_MANIFEST).read_text(encoding="utf-8"))
+  return dict(_validate_svdq_manifest_fields(raw, repr(str(directory))))
 
 
 def canonical_sidecar_manifest_sha256(manifest: Mapping[str, Any]) -> str:
@@ -636,7 +655,9 @@ def _verify_layer_tensor(
   ranks = _require_mapping(entry.get("ranks"), f"layers[{layer_name!r}].ranks")
   rank_entry = _require_mapping(ranks.get(str(int(tp_rank))),
                                 f"layers[{layer_name!r}].ranks[{int(tp_rank)!r}]")
-  stored = tensor.detach().to("cpu").contiguous()
+  # Clone off the safetensors mmap: to("cpu").contiguous() is a no-op on mmap-backed CPU tensors,
+  # so without an owned copy an in-place rank-file overwrite would mutate verified spans.
+  stored = tensor.detach().to("cpu").contiguous().clone()
   label = layer_name or "<root>"
   if stored.ndim != 1:
     raise ValueError(f"SVDQ calibration sidecar span of layer {label!r} is {stored.ndim}-D, "
@@ -755,20 +776,25 @@ def load_svdq_sidecar_spans(
 
   :param sidecar_dir: Sidecar directory path.
   :param tp_rank: Position of the consuming rank inside the sidecar topology.
-  :param manifest: Optional pre-opened schema-validated manifest to bind verification to; when
-    None, load and validate the directory manifest from disk.
-  :returns: ``layer -> verified 1-D CPU span`` for every observed layer.
+  :param manifest: Optional pre-opened manifest to bind verification to. When provided, it is
+    structurally validated in memory and ``manifest.json`` is never used for span verification;
+    when None, load and validate the directory manifest from disk.
+  :returns: ``layer -> verified 1-D CPU span`` for every observed layer (owned CPU copies, not
+    views into the rank file's mmap).
   :raises ValueError: If the manifest, the rank file or a span tensor is inconsistent.
   """
 
   directory = validate_svdq_calibration_spans_dir(sidecar_dir)
-  manifest = load_svdq_calibration_spans_manifest(directory) if manifest is None else manifest
-  if not 0 <= int(tp_rank) < int(manifest["tp_size"]):
+  if manifest is None:
+    bound_manifest: Mapping[str, Any] = load_svdq_calibration_spans_manifest(directory)
+  else:
+    bound_manifest = _validate_svdq_manifest_fields(manifest, repr(str(directory)))
+  if not 0 <= int(tp_rank) < int(bound_manifest["tp_size"]):
     raise ValueError(f"tp_rank={int(tp_rank)} is outside the sidecar tp_size="
-                     f"{int(manifest['tp_size'])}.")
-  tensors = _read_rank_spans(directory, manifest, int(tp_rank))
+                     f"{int(bound_manifest['tp_size'])}.")
+  tensors = _read_rank_spans(directory, bound_manifest, int(tp_rank))
   spans: dict[str, torch.Tensor] = {}
-  for layer_name, entry in _require_mapping(manifest["layers"], "layers").items():
+  for layer_name, entry in _require_mapping(bound_manifest["layers"], "layers").items():
     entry = _require_mapping(entry, f"layers[{layer_name!r}]")
     spans[layer_name] = _verify_layer_tensor(layer_name, entry, int(tp_rank),
                                              tensors[str(entry["serialize_prefix"])])
@@ -1355,7 +1381,7 @@ def resolve_svdq_sidecar_spans(
   if world != tp_size:
     raise ValueError(f"SVDQ PTQ sidecar consumption runs on {world} rank(s), but the sidecar "
                      f"topology has tp_size={tp_size}.")
-  loaded = load_svdq_sidecar_spans(sidecar_dir, tp_rank=tp_rank)
+  loaded = load_svdq_sidecar_spans(sidecar_dir, tp_rank=tp_rank, manifest=manifest)
   resolved: dict[str, torch.Tensor] = {}
   for name in candidate_layer_names:
     entry = sidecar_layer_metadata(manifest, name)
