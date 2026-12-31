@@ -1458,6 +1458,40 @@ pipe.transformer = cache_dit.quantize(pipe.transformer, quant_config)
 
 For SVDQ-FP8 PTQ, <span style="color:#c77dff;">serialize_to</span> is optional: omit it for an in-memory quantized model, or set it to produce a reusable checkpoint. Unlike SVDQ-FP8, W4A4 PTQ requires a serialization destination.
 
+### Calibration-span sidecars
+
+SVDQ PTQ needs exactly one calibration source. `calibrate_fn` runs calibration forward passes at
+quantization time; `svdq_kwargs["calibration_spans_path"]` points at a **calibration-span sidecar**
+built earlier by `build_svdq_calibration_spans`, and quantization then runs no forward pass at all:
+
+```python
+from cache_dit.quantization import QuantizeConfig
+
+quant_config = QuantizeConfig(
+  quant_type="svdq_nvfp4_r32",
+  svdq_kwargs={"calibration_spans_path": "/path/to/calibration-sidecar"},
+)
+transformer = cache_dit.quantize(transformer, quant_config)
+```
+
+- `calibrate_fn` and `calibration_spans_path` are mutually exclusive, and omitting both raises a
+  `ValueError` that names `build_svdq_calibration_spans`.
+- With a sidecar, `serialize_to` may stay `None` for every family, so in-memory PTQ is available for
+  all eight canonical families. Without a sidecar the legacy rule is unchanged
+  (`serialize_to must be set for SVDQuant PTQ workflow.` for `int4`/`nvfp4`/`w4a8`/`w6a6`).
+- `calibration_spans_path` is only accepted by PTQ (`non-_dq`) quant types; a dynamic-quantization
+  type rejects it.
+- A sidecar both quantizes identically to a `calibrate_fn` run on the same calibration data
+  (bitwise-identical `state_dict()`) and quantizes the same layers, because the producer reuses the
+  online collectors.
+- The sidecar must be built for the same quant family (alias spellings interchange), rank,
+  `calibrate_precision`, calibration dtypes and parallel topology as the consuming run; every
+  mismatch fails closed before a layer is quantized.
+- A checkpoint never records the sidecar directory. `quant_config.json` and the safetensors
+  metadata strip `calibration_spans_path` and record `calibration_spans_sha256` (the sidecar content
+  digest) instead, so `cache_dit.load(transformer, path)` works after the sidecar directory is
+  deleted.
+
 ### SVDQ-FP8 checkpoint save/load
 
 Both DQ and PTQ support checkpoint serialization. Cache-DiT writes <span style="color:green;">{quant_type}.safetensors</span> and a sibling <span style="color:green;">quant_config.json</span>. Load the checkpoint into a fresh float transformer with <span style="color:#c77dff;">cache_dit.load(transformer, path)</span>, where `path` can be the checkpoint file, its directory, or a matching `QuantizeConfig`. The manifest records `precision="fp8"`, so FP8 checkpoints never enter the W4A4 unpacking path.
@@ -2096,17 +2130,21 @@ Supported inputs:
   `svdq_fp8_r*_dq`/`svdq_w8a8_r*_dq`, `svdq_w4a8_r*_dq`, `svdq_w6a6_r*_dq`/`svdq_fp6_r*_dq`,
   `svdq_w1a4_r*_dq`, `svdq_w2a4_r*_dq` and `svdq_w3a4_r*_dq`, with `smooth_strategy` of
   `identity`, `weight` or `weight_inv`.
+- SVDQ post-training quantization for every family (`svdq_int4_r*`, `svdq_nvfp4_r*`,
+  `svdq_fp8_r*`/`svdq_w8a8_r*`, `svdq_w4a8_r*`, `svdq_w6a6_r*`/`svdq_fp6_r*`, `svdq_w1a4_r*`,
+  `svdq_w2a4_r*`, `svdq_w3a4_r*`) whose activation spans come from a calibration-span sidecar; see
+  [Streaming SVDQ PTQ from a calibration sidecar](#streaming-svdq-ptq-from-a-calibration-sidecar).
 
 Boundaries of this release:
 
-- Streaming SVDQ supports dynamic quantization (`_dq`) only. Streaming PTQ needs a
-  caller-supplied calibration-spans source that is not part of this release. The
-  `--quantize-config` parameter table lists SVDQ `_dq` types only, so a PTQ spelling never
-  reaches a streaming-specific gate from the public CLI: parameter parsing fails with exit status
-  1 and `ValueError: Invalid --quantize-config 'quant_type=svdq_int4_r32': expects one of [...], got 'svdq_int4_r32'.`
-  (the type-list error, not a dedicated streaming-PTQ message). The dedicated PTQ-streaming
-  rejection lives in the shared support predicate and in the converter's direct-call gate, both
-  of which are covered by unit tests.
+- Streaming never runs a calibration forward pass, so a PTQ run needs a calibration-span sidecar
+  built beforehand by `build_svdq_calibration_spans`. `--quantize-config` accepts SVDQ PTQ type
+  names, and a streaming PTQ request without a sidecar fails at the converter gate with
+  `parser.error` (exit status 2, no traceback) naming
+  `--svdq-config calibration_spans_path=<dir>` and `build_svdq_calibration_spans`. Non-streaming
+  SVDQ PTQ stays rejected by the converter and keeps its own exit status 2 message. A quant type
+  string that is not a known SVDQ type at all still fails parameter parsing with exit status 1 and
+  `ValueError: Invalid --quantize-config ...`.
 - `smooth_strategy=few_shot`, `fused_mlp=True`, `--auto-precision-plan`, quantization observers,
   `serialize_to`, `calibrate_fn`, `quantize_device=cpu`, and component-scoped
   `components_to_quantize` are rejected. Streaming decomposes and packs on the device it runs on,
@@ -2122,11 +2160,14 @@ so direct loading never densifies, re-quantizes or replays a planner. `component
 records the whole layer provenance in `manifest["svdq"]`: canonical precision and quant type,
 resolved SVDQ kwargs, the per-layer buffer layout (`buffers` with `shape`, `dtype` and
 `parameter`/`buffer` ownership), `serialize_prefix`, shard mode, packed stage/group selections, the
-padded feature widths, and the digests of the calibration sidecar (`sidecar_sha256`, `null` in this
-release) and of the shared colwise smooth spans (`colwise_spans_sha256`). The span digest is the
-SHA-256 of one component's ordered `(layer, span)` list, so a component in which no layer needs a
-shared span (identity smoothing, or only rowwise and replicated layers) records the digest of an
-empty list.
+padded feature widths, and the digests of the calibration sidecar (`sidecar_sha256`, the sidecar
+content digest for a post-training run and `null` for a dynamic-quantization one) and of the shared
+colwise smooth spans (`colwise_spans_sha256`). The span digest is the SHA-256 of one component's
+ordered `(layer, span)` list, so a component in which no layer needs a shared span (identity
+smoothing, or only rowwise and replicated layers) records the digest of an empty list. The
+calibration sidecar directory itself is never recorded: `resolved_svdq_kwargs`,
+`quantize_config` and the journal carry the content digest instead, so a checkpoint stays loadable
+wherever it is copied and inference load never needs the sidecar directory.
 
 Loading verifies the manifest, the per-layer layout and the streaming index before it touches the
 model, so an inconsistent checkpoint fails without mutating anything. Per-tensor shapes and SHA-256
@@ -2168,6 +2209,93 @@ python3 -m cache_dit.convert /path/to/FLUX.1-dev \
   --quantize-config 'svdq_nvfp4_r32_dq' \
   --streaming --resume
 ```
+
+#### Streaming SVDQ PTQ from a calibration sidecar
+
+Post-training quantization needs per-layer activation spans, and a streamed conversion never runs a
+forward pass. The spans therefore come from a **calibration-span sidecar** built by an explicit
+pre-step. Streaming then reads each layer's 1-D span (`O(K)` values) and quantizes one bounded
+weight slice, so the conversion keeps the same memory envelope as dynamic quantization.
+
+```python
+import cache_dit
+from cache_dit.quantization import QuantizeConfig
+from cache_dit.quantization.svdquant.calibration_spans import build_svdq_calibration_spans
+
+quant_type = "svdq_w2a4_r32"
+
+def calibrate(module=None, **kwargs):
+  # Run real calibration batches through the model, with the same inputs on every TP rank.
+  with torch.no_grad():
+    for batch in calibration_batches:
+      module(batch)
+
+producer_config = QuantizeConfig(
+  quant_type=quant_type,
+  calibrate_fn=calibrate,
+  serialize_to="/path/to/producer-scratch",  # the producer never writes this checkpoint
+  regional_quantize=False,
+)
+summary = build_svdq_calibration_spans(
+  transformer, producer_config, calibrate, "/path/to/calibration-sidecar")
+print(summary["sidecar_digest"], summary["layer_count"], summary["unobserved_layers"])
+```
+
+The producer uses the same collectors as the online PTQ path, so an online quantization that
+consumes the same sidecar reproduces the `calibrate_fn` spans bit for bit. In a tensor-parallel run
+every rank calls `build_svdq_calibration_spans` on its own shard of the same model: each rank
+writes `spans_rank<r>.safetensors` and rank 0 writes the shared `manifest.json`. The producer needs
+the floating-point model plus the user calibration callback, so its peak memory is the float model
+plus bounded span buffers and is **not** bounded by the streaming conversion envelope; the returned
+summary reports the producer's peak host RSS.
+
+The sidecar directory holds `manifest.json` plus one `spans_rank<r>.safetensors` per rank.
+`manifest.json` records the quant type, canonical family, rank, `smooth_strategy`, resolved
+`calibrate_precision`, the accumulation and math dtypes, `alpha`, the topology
+(`tp_path`/`tp_size`/`tp_group_ranks`), a `source_fingerprint` label, the per-layer
+`serialize_prefix`/`span_width_kind`/`full_in_features` and, under `layers[layer]["ranks"]`, the
+per-rank width, dtype and SHA-256 of each span, the `unobserved_layers`, the producer's cache-dit
+version, and the SHA-256 of every rank file. The per-rank nesting is required because a native
+tensor-parallel row-sharded layer observes a rank-local input width while its full width is
+rank-invariant.
+
+Sidecar topology must match the conversion:
+
+| conversion | accepted `tp_path` | requirement |
+|---|---|---|
+| `--streaming` without `--parallel-config` | `none` (or a single-rank `native`) | `tp_size == 1` |
+| `--streaming --parallel-config tp=N` | `native` | `tp_size == N`, `tp_group_ranks == [0, ..., N-1]` |
+| `tp_path="legacy"` with `tp=N` | rejected | streaming writes native per-rank checkpoints |
+
+On top of the topology the manifest has to describe the same quantization the run would have done:
+quant family (alias spellings interchange, so a `w8a8` sidecar serves an `fp8` run of the same
+rank), rank, `smooth_strategy="activation"`, `calibrate_precision`, the resolved span dtypes from
+the run's calibration device, and `alpha=0.5`. Every target layer must be present and observed; a
+layer the calibration never saw fails closed with the layer named instead of being silently skipped.
+
+Streaming PTQ also requires exactly one transformer component: a sidecar covers the layers of one
+module. Colwise layers still get their shared weight span from the one-time span phase, so the
+conversion phase issues no collective and an asymmetric `--resume` stays deadlock-free. The journal
+records the sidecar content digest as `digests.sidecar` and `--resume` compares it before any
+per-tensor work, so resuming a partially converted directory against another sidecar raises
+`Resume sidecar mismatch`. Because the digest covers the manifest and the rank-file hashes and
+never the directory path, moving the same sidecar to another directory resumes cleanly.
+
+Copy the source model to a writable staging directory before converting, and never run
+`--streaming` in place on an official model directory:
+
+```bash
+# `calibration-sidecar` was built by `build_svdq_calibration_spans` above.
+python3 -m cache_dit.convert /path/to/FLUX.1-dev-staging \
+  --save-dir /path/to/FLUX.1-dev-staging \
+  --quantize-config 'svdq_w2a4_r32' \
+  --svdq-config 'calibration_spans_path=/path/to/calibration-sidecar' \
+  --streaming --parallel-config 'tp=2'
+```
+
+Inference never needs the sidecar: the packed tensors are self-contained, so deleting the sidecar
+directory before loading the checkpoint is supported. The same holds for online PTQ checkpoints
+(see [Calibration-span sidecars](#calibration-span-sidecars)).
 
 ### Copy and in-place conversion
 
