@@ -691,7 +691,7 @@ config = QuantizeConfig(
   auto_precision={
     "high_quant_type": "float8_per_row",  # or "bf16" to keep selected groups in BF16
     "budget_ratio": 0.2,                  # fraction of the budget base (see budget_scope)
-    "policy": "observer",                 # or "fixed_role"
+    "policy": "observer",                 # or "fixed_role" / "gradient"
     "calibration_fn": lambda module: run_calibration_forward(module),
   },
 )
@@ -715,7 +715,7 @@ cache_dit.quantize(transformer, config)
   re-quantized from those BF16 references.
 - `policy="fixed_role"` needs no calibration callback or observer; it selects late-block
   groups first in a deterministic role order under the same budget. CLI/YAML configs
-  support `fixed_role` and `replay`; observer callbacks remain Python-only.
+  support `fixed_role` and `replay`; observer and gradient callbacks remain Python-only.
 - `budget_scope="eligible"` (the default) computes the budget from groups that can
   actually use the requested high precision. `budget_scope="total"` instead uses all
   low-supported groups. These bases are equal when every low-supported group also
@@ -847,6 +847,120 @@ cache_dit.quantize(transformer, config)
   `replay` stay available. Without any gather hook a CP topology keeps
   `token_domain="token_disjoint"`, and a gather hook without a recorded CP mesh never
   fabricates a `cp_size` above one.
+
+#### Gradient-Attribution Planning (`policy="gradient"`, experimental)
+
+`policy="gradient"` replaces the observer's error statistics with a teacher-forced gradient
+attribution: it measures how far each candidate layer's quantized output moves relative to its
+own BF16 output, projected onto that layer's output Jacobian. It is **experimental** (see the AP-9
+status below), Python-only, and strictly narrower than observer/fixed_role:
+
+- **Python-only.** `policy="gradient"` and its keys `gradient_steps`,
+  `gradient_consistency`, `gradient_max_host_bytes` and `gradient_max_device_bytes` are rejected
+  in `--quantize-config`/YAML (`config_specs.py`); CLI/YAML still supports only `fixed_role` and
+  `replay`. `allocator="score"|"density"` is valid for observer and gradient alike, while
+  `score_aggregation` stays observer-only because gradient scores are already per-step means.
+  Replay rejects every generation-only key, and every gradient-only key requires
+  `policy="gradient"`.
+- **Runtime constraints.** Gradient calibration measures exactly three phases of one plain root
+  forward, so it only supports a single-rank, unsharded, non-fused native FP8/NVFP4 module whose
+  candidates are plain BF16 `nn.Linear` shells. `world_size > 1` (including a resolved native TP
+  group), native and legacy DTensor TP, context-parallel output gathers, `cp_size > 1`, the
+  pre-quantized all-gather/`forward_quant` path, active TP overlap, `fp8_fused_mlp`/`fp4_fused_mlp`,
+  installed cache v2 (including an installer held only through
+  `_cache_dit_v2_installer_ref`), cache v1, compiled wrappers, offload, candidate `HookRegistry`
+  surfaces and any parameter that already carries a `.grad` all fail closed in S0 before any
+  mutation. A single-rank generation is required even in distributed deployments: a gradient plan
+  records `topology={"world_size": 1}`, so replaying it under a wider topology is rejected as a
+  topology mismatch.
+- **Three phases per step.** One gradient step is one `reference` → `quantized` →
+  `reference_grad` measurement, and `calibration_fn` is invoked once per phase (signature must
+  accept `phase=` or `**kwargs`). It must call the root module exactly once per phase through
+  `module(...)`; its return value is ignored, and nested, repeated or direct `module.forward(...)`
+  calls fail. The `reference` phase records the root inputs (detached CPU copies plus device, dtype
+  and digest) and the CPU/CUDA RNG states; later phases replay those recorded inputs verbatim and
+  restore the RNG, so a callback cannot desynchronize the three forwards by generating new inputs
+  or consuming randomness. `reference_grad` must run with autograd enabled (no `torch.no_grad()`/
+  `torch.inference_mode()` in that phase). The `reference_grad` outputs must match the reference
+  outputs (`rel_l2 > 1e-2` fails, `> 1e-3` warns), and every captured source tensor is `_version`
+  checked so an in-place mutation of a captured input/output fails closed. Only the candidate
+  weights keep `requires_grad=True` during that phase, candidate `.grad` is cleared by a
+  post-accumulate hook, and the temporary hooks, flags and graph are always released — after every
+  phase (including injected backward failures) no parameter carries a gradient and every original
+  `requires_grad` flag is restored.
+- **`gradient_steps` versus `phase_forwards`.** `gradient_steps` (default 1) counts three-phase
+  measurements, *not* root forwards. `phase_forwards` is therefore `3 * gradient_steps` and the
+  report validates that relation. Non-final steps use one low-precision build and finish in BF16;
+  the final step rebuilds the low surface a second time (`gradient_builds`) for selection, after
+  the BF16 autograd graph and its saved tensors are released. Every low rebuild must match the
+  first accepted surface byte-for-byte (`low_fingerprint` over `qweight`/`wscales` for FP8 and
+  `qweight`/`wscales`/`wglobal_scales` for NVFP4), and missing packed fields fail instead of
+  silently fingerprinting a reduced surface. The transaction restores the BF16 surface repeatedly
+  between phases without consuming its snapshots; `commit()` still happens only after the final
+  high pass and every failure takes the terminal rollback path, leaving no `.grad`, hooks,
+  `requires_grad` flag, half-quantized layer or suspended installer behind.
+- **Magnitude scores, diagnostic signs.** Per observed `(layer, step)` the pair contributes
+  `signed_dot = <g_l, delta_y_l>` on CPU in float64. `consistency = sum(signed_dot) / 2` per
+  signaled step and `signed_benefit_l = mean_over_observed_steps signed_dot_l` retain the sign and
+  are **diagnostic only**: selection never consumes them. `score_l = mean_over_observed_steps
+  |signed_dot_l|`, and both group `score` and group `benefit` are sums of member-layer magnitude
+  scores, so `allocator="score"` ranks by magnitude and `allocator="density"` divides the same
+  additive magnitude benefit by parameters. Cross-step sign changes are averaged as magnitudes for
+  selection while `consistency` keeps the signs; `aggregation="gradient_step_mean"` records this.
+  `signed_dot` with the ideal surrogate gives `consistency = +1` regardless of output count.
+- **Consistency window.** `gradient_consistency` is `"warn"` (default) or `"error"`. Outside
+  `[0.7, 1.3]` the run logs a warning (or raises with `"error"`); there is no absolute-value
+  shortcut and no implicit fallback to the observer. Real SM120 runs measure consistency around
+  0.57–0.69 depending on the model, which is *below* the default window and therefore triggers the
+  warning on real hardware; that is the intended signal that the surrogate no longer explains the
+  measured error direction, and the default window is deliberately not widened to hide it.
+- **No-signal and unobserved evidence.** A step whose global `S = ||delta_v||^2` is zero, or
+  `S <= 1e-12 * ref_norm`, is marked `no_signal`, runs no backward and is excluded from every mean;
+  non-finite values fail. If every step is no-signal, or no candidate layer ever observed a
+  gradient, calibration fails instead of letting all-zero scores select lexicographic groups. A
+  layer with no observed steps is *unobserved*: its group is **ineligible** for promotion
+  (`unobserved_gradient`), never zero-score evidence. A layer whose gradient is observed as exactly
+  zero stays eligible with score 0. A second call of the same candidate in one root forward, or a
+  subset of missing tensor hooks, is reported instead of being silently summed or defaulted.
+- **Memory accounting and caps.** `gradient_max_host_bytes` and `gradient_max_device_bytes` bound
+  the calibration stash (BF16 weight references, replayed inputs, root output/delta stashes,
+  per-layer `x_ref`/`y_ref`/`delta_y`, captured CPU gradients and offloaded saved tensors) and the
+  measured per-phase CUDA `max_memory_allocated`/`max_memory_reserved` peaks. They are checked at
+  the defined accounting boundaries and can **not** prevent an arbitrary user callback from
+  allocating outside them — the caps describe this calibration, not a hard process limit.
+  `report["gradient"]["host_stash"]` is exactly that formula-defined stash (`weights + replay +
+  root + saved + sum(x_ref, y_ref, delta_y, grad)`) with a per-stage breakdown; it is **not** the
+  process RSS. `process_memory` reports real `rss_bytes`/`smaps_rollup_rss_bytes` separately, and
+  `device_peaks` reports per-phase device peaks next to `saved_tensor_bytes`/
+  `saved_tensor_pack_calls` and `calibration_wall_seconds`.
+- **Bounded report.** Next to the observer-named fields (`low_quant_type`, `high_quant_type`,
+  `high_layers`, `low_layers`, `budget_ratio`, `budget_scope`, `budget_base`, `budget_params`,
+  `selected_params`, `total_params`, `eligible_params`, `groups`, `selected`, `exclude_layers`,
+  `unsupported_layers`, `ineligible_groups`, `allocator`, `aggregation`, `distributed`,
+  `observed_layers`, `statistics_notes`) the gradient report carries `gradient_steps` and
+  `phase_forwards` at the top level plus one bounded `gradient` object: `gradient_steps`,
+  `phase_forwards`, `gradient_builds`, `no_signal_steps`, `signaled_steps`, `consistency`,
+  `consistency_action`, `consistency_window`, `consistency_per_step`, `reference_grad_alignment_rel_l2`,
+  `observed_layers`, `observed_layer_steps`, `layer_scores`, `layer_signed_benefits`,
+  `layer_observed_steps`, `low_fingerprint`, `saved_tensor_bytes`, `saved_tensor_pack_calls`,
+  `pending_v2_installers`, `host_stash`, `process_memory`, `device_peaks` and
+  `calibration_wall_seconds`. Aggregate and per-layer evidence only: no per-layer-per-step matrix
+  and no tensor is persisted, the broadcast schema validation rejects unknown or reshaped gradient
+  fields, and replay reproduces the same fields for downstream consumers.
+- **Replay without callbacks.** A gradient-generated exact plan saves, loads, round-trips through
+  component manifests and replays bit-exactly on a matching topology without invoking
+  `calibration_fn`, without any phase and without requiring `gradient_steps` on the replay config;
+  the replay report keeps the gradient block and the observer-named fields.
+- **Pending cache v2.** As with the live observer, a *pending* cache v2 installer is suspended for
+  calibration only, but here the suspension wraps each phase callback (three times per gradient
+  step) and is checked to be still pending after calibration: a forward from another thread
+  installs the dispatchers behind the thread-local suspension, and quantization releases the
+  installer and fails closed before continuing. Installed cache v2, an installer reachable only
+  through `_cache_dit_v2_installer_ref`, cache v1, compiled and offloaded surfaces stay rejected.
+- **AP-9 gate.** Implementation correctness is not a quality claim. `policy="gradient"` stays
+  experimental until AP-9 compares gradient `score`/`density` against the same-version observer
+  `score`/`density` at equal budgets on the target models with the paired statistical gate. Until
+  then the defaults are unchanged (`observer`/`fixed_role`), and no quality advantage is claimed.
 
 Export the exact plan once, then replay it without calibration or substring routing:
 

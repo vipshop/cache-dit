@@ -42,6 +42,7 @@ from .auto_precision_plan import (
 )
 from .auto_precision_transaction import AutoPrecisionTransaction
 from .config import QuantizeConfig
+from .config import _GRADIENT_CONSISTENCY_ACTIONS
 from .observers import QuantizationObserverConfig, QuantizeObserver
 from .precision_plan import (
   LayerMeta,
@@ -592,6 +593,128 @@ def _preflight_tp_surface(module: nn.Module, config: QuantizeConfig | None) -> _
                     native_wrappers=tuple(native_wrappers),
                     cp_size=_cp_group_size(module),
                     cp_hook_owners=tuple((label, hooks) for label, _sub, hooks in owners))
+
+
+def _prequantized_gather_reason(module: nn.Module) -> str | None:
+  """Describe the first native TP layer exposing the pre-quantized all-gather path."""
+
+  from ..distributed.tensor_parallel.layers import (
+    ColumnParallelLinear,
+    supports_prequantized_all_gather,
+  )
+
+  for name, sub in module.named_modules():
+    if not isinstance(sub, ColumnParallelLinear):
+      continue
+    if supports_prequantized_all_gather(sub.linear):
+      return (f"native TP layer {(name or '<root>')!r} exposes the pre-quantized "
+              "all-gather/forward_quant path")
+  return None
+
+
+def _preflight_gradient_tp_surface(module: nn.Module,
+                                   config: QuantizeConfig,
+                                   *,
+                                   policy: str = "gradient") -> _TpSurface:
+  """Reject every TP/CP surface gradient calibration can not measure on one rank.
+
+  Gradient calibration measures one plain single-rank root forward, so native and legacy
+  tensor-parallel layers, context-parallel output-gather hooks, a context-parallel degree above one,
+  the pre-quantized all-gather path and active TP overlap all change what that forward measures and
+  fail closed before any mutation.
+
+  :param module: Root module about to be calibrated.
+  :param config: Quantization configuration.
+  :param policy: Policy name used in the error messages.
+  :returns: The validated TP surface, ``unsharded`` with no CP hooks.
+  :raises NotImplementedError: For every TP, CP, prequantized or overlap surface.
+  """
+
+  surface = _preflight_tp_surface(module, config)
+  if surface.native_wrappers:
+    raise NotImplementedError(
+      f"auto_precision policy={policy!r} does not support native TensorParallelLinear layers "
+      f"{list(surface.native_wrappers)[:5]}.")
+  prequantized = _prequantized_gather_reason(module)
+  if prequantized is not None:
+    raise NotImplementedError(
+      f"auto_precision policy={policy!r} cannot measure while {prequantized}; the pre-quantized "
+      "all-gather/forward_quant path bypasses per-layer measurement. Use policy='fixed_role' or "
+      "policy='replay'.")
+  gather = _cp_gather_description(surface)
+  if gather is not None:
+    raise NotImplementedError(
+      f"auto_precision policy={policy!r} cannot measure while {gather}; a context-parallel output "
+      "gather decides per execution graph which layers see gathered tokens. Use "
+      "policy='fixed_role' or policy='replay'.")
+  if surface.cp_size > 1:
+    raise NotImplementedError(
+      f"auto_precision policy={policy!r} does not support context parallelism "
+      f"(cp_size={surface.cp_size}).")
+  preflight_tp_overlap_sessions(module)
+  return surface
+
+
+def _preflight_gradient_candidates(module: nn.Module,
+                                   metas: dict[str, LayerMeta],
+                                   supported_low: list[str],
+                                   *,
+                                   policy: str = "gradient") -> None:
+  """Fail closed on candidate surfaces and dirty gradients before any mutation.
+
+  Gradient calibration restores candidate layers to BF16 shells, replaces them repeatedly and runs
+  its own autograd graph, so every candidate must be a plain BF16 ``nn.Linear`` without an instance
+  forward or a HookRegistry, and no parameter in the tree may already carry a gradient.
+
+  :param module: Root module about to be calibrated.
+  :param metas: Candidate layer metadata collected by S0.
+  :param supported_low: Exact candidate set for the low-precision surface.
+  :param policy: Policy name used in the error messages.
+  :raises ValueError: When a candidate has no metadata.
+  :raises NotImplementedError: For a sharded, wrapped or non-BF16 candidate surface.
+  :raises RuntimeError: When any parameter already carries a gradient.
+  """
+
+  from ..distributed.context_parallel.hooks import HookRegistry
+  from .shard import TpShardLinearMixin
+
+  for name in supported_low:
+    meta = metas.get(name)
+    if meta is None:
+      raise ValueError(f"auto_precision {policy} candidate {name!r} has no layer metadata.")
+    if meta.tp_size != 1 or meta.shard_mode is not None:
+      raise NotImplementedError(
+        f"auto_precision policy={policy!r} does not support sharded candidate layer {name!r} "
+        f"(shard_mode={meta.shard_mode!r}, tp_size={meta.tp_size}).")
+    layer = module.get_submodule(name)
+    if isinstance(layer, TpShardLinearMixin):
+      raise NotImplementedError(
+        f"auto_precision policy={policy!r} does not support legacy DTensor TP layer {name!r}.")
+    if type(layer) is not nn.Linear:
+      raise NotImplementedError(
+        f"auto_precision policy={policy!r} requires every candidate to be a plain nn.Linear BF16 "
+        f"shell; candidate {name!r} is {type(layer).__name__}.")
+    registry = layer.__dict__.get(HookRegistry._registry_attr)
+    if registry is not None and getattr(registry, "_module_ref", None) is layer:
+      raise NotImplementedError(
+        f"auto_precision policy={policy!r} cannot calibrate candidate {name!r} carrying a "
+        "HookRegistry: backend replacement does not preserve it and a later restore would fail "
+        "closed. Remove the registered hooks before quantizing.")
+    if "forward" in layer.__dict__:
+      raise NotImplementedError(
+        f"auto_precision policy={policy!r} requires candidate {name!r} to use the plain "
+        "nn.Linear forward without an instance forward wrapper.")
+    weight = getattr(layer, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16:
+      raise NotImplementedError(
+        f"auto_precision policy={policy!r} requires BF16 candidate weights; candidate {name!r} "
+        f"has dtype {getattr(weight, 'dtype', type(weight).__name__)}.")
+  dirty = [name for name, parameter in module.named_parameters() if parameter.grad is not None]
+  if dirty:
+    raise RuntimeError(
+      f"auto_precision policy={policy!r} refuses to calibrate while {len(dirty)} parameter(s) "
+      f"already carry gradients ({dirty[:5]}); calibration must never overwrite user gradients. "
+      "Call optimizer.zero_grad(set_to_none=True) before quantizing.")
 
 
 def _token_domain(surface: _TpSurface) -> str:
@@ -1192,7 +1315,28 @@ def _adopt_payload(module: nn.Module, payload: dict[str, Any]) -> None:
   module._auto_precision_plan = payload["plan"]
 
 
-_PLAN_POLICIES = ("fixed_role", "observer")
+_PLAN_POLICIES = ("fixed_role", "observer", "gradient")
+
+_GRADIENT_COUNT_FIELDS = ("gradient_steps", "phase_forwards", "gradient_builds", "no_signal_steps",
+                          "signaled_steps", "observed_layer_steps", "saved_tensor_bytes",
+                          "saved_tensor_pack_calls", "pending_v2_installers")
+_GRADIENT_NUMBER_FIELDS = ("consistency", "reference_grad_alignment_rel_l2",
+                           "calibration_wall_seconds")
+_GRADIENT_BLOCK_KEYS = frozenset({
+  *_GRADIENT_COUNT_FIELDS,
+  *_GRADIENT_NUMBER_FIELDS,
+  "consistency_action",
+  "consistency_window",
+  "consistency_per_step",
+  "observed_layers",
+  "layer_scores",
+  "layer_signed_benefits",
+  "layer_observed_steps",
+  "low_fingerprint",
+  "host_stash",
+  "process_memory",
+  "device_peaks",
+})
 
 
 def _require_report_number(label: str, value: Any) -> None:
@@ -1210,6 +1354,149 @@ def _require_report_count(label: str, value: Any) -> None:
   if isinstance(value, bool) or not isinstance(value, int) or value < 0:
     raise ValueError(f"Auto-precision report {label} must be a non-negative integer, got "
                      f"{value!r}.")
+
+
+def _require_report_name_map(label: str, value: Any, *, numbers: bool) -> dict[str, Any]:
+  """Require one bounded ``layer -> number/count`` mapping in a gradient report."""
+
+  if not isinstance(value, Mapping):
+    raise ValueError(f"Auto-precision report {label} must be an object keyed by layer names.")
+  for name, entry in value.items():
+    if not isinstance(name, str) or not name:
+      raise ValueError(f"Auto-precision report {label} must be keyed by non-empty layer names.")
+    if numbers:
+      _require_report_number(f"{label}[{name!r}]", entry)
+    else:
+      _require_report_count(f"{label}[{name!r}]", entry)
+  return dict(value)
+
+
+def _validate_gradient_report(report: Mapping[str, Any], candidates: set[str]) -> None:
+  """Validate the bounded gradient report schema and its plan consistency.
+
+  The report persists aggregate and per-layer gradient evidence only: every key is fixed and every
+  mapping is keyed by candidate layer names, so a per-layer-per-step matrix or a tensor can not be
+  added to a plan report without failing the broadcast validation.
+
+  :param report: Gradient planning report.
+  :param candidates: Exact candidate layer names of the plan.
+  :raises ValueError: When a field is missing, unbounded, mistyped or inconsistent.
+  """
+
+  for key in ("gradient_steps", "phase_forwards"):
+    _require_report_count(key, report.get(key))
+  gradient = report.get("gradient")
+  if not isinstance(gradient, Mapping):
+    raise ValueError("Auto-precision gradient report must contain a 'gradient' object.")
+  keys = set(gradient)
+  missing = sorted(_GRADIENT_BLOCK_KEYS - keys)
+  unknown = sorted(keys - _GRADIENT_BLOCK_KEYS)
+  if missing or unknown:
+    raise ValueError(f"Auto-precision gradient report fields are not the bounded gradient schema: "
+                     f"missing={missing}, unknown={unknown}.")
+  for key in _GRADIENT_COUNT_FIELDS:
+    _require_report_count(f"gradient.{key}", gradient[key])
+  for key in _GRADIENT_NUMBER_FIELDS:
+    _require_report_number(f"gradient.{key}", gradient[key])
+  steps = gradient["gradient_steps"]
+  if steps < 1 or report["gradient_steps"] != steps:
+    raise ValueError("Auto-precision report gradient_steps must be a positive count that matches "
+                     "the gradient block.")
+  if report["phase_forwards"] != gradient["phase_forwards"]:
+    raise ValueError("Auto-precision report phase_forwards must match the gradient block.")
+  if gradient["phase_forwards"] != 3 * steps:
+    raise ValueError(f"Auto-precision gradient report records {gradient['phase_forwards']} phase "
+                     f"forwards for {steps} gradient step(s); every step measures exactly three "
+                     "phases.")
+  if gradient["no_signal_steps"] + gradient["signaled_steps"] != steps:
+    raise ValueError("Auto-precision gradient report no_signal_steps + signaled_steps must equal "
+                     "gradient_steps.")
+  if gradient["gradient_builds"] < steps:
+    raise ValueError("Auto-precision gradient report gradient_builds must cover every step.")
+  if gradient["consistency_action"] not in _GRADIENT_CONSISTENCY_ACTIONS:
+    raise ValueError(f"Auto-precision gradient consistency_action must be one of "
+                     f"{list(_GRADIENT_CONSISTENCY_ACTIONS)}, got "
+                     f"{gradient['consistency_action']!r}.")
+  window = gradient["consistency_window"]
+  if not isinstance(window, list) or len(window) != 2:
+    raise ValueError("Auto-precision gradient consistency_window must be a two-number list.")
+  for index, bound in enumerate(window):
+    _require_report_number(f"gradient.consistency_window[{index}]", bound)
+  per_step = gradient["consistency_per_step"]
+  if not isinstance(per_step, list) or len(per_step) != gradient["signaled_steps"]:
+    raise ValueError("Auto-precision gradient consistency_per_step must hold one value per "
+                     "signaled gradient step.")
+  for index, value in enumerate(per_step):
+    _require_report_number(f"gradient.consistency_per_step[{index}]", value)
+  observed = gradient["observed_layers"]
+  if (not isinstance(observed, list)
+      or any(not isinstance(name, str) or not name for name in observed)
+      or observed != sorted(set(observed))):
+    raise ValueError("Auto-precision gradient observed_layers must be a sorted list of unique "
+                     "layer names.")
+  outside = sorted(set(observed) - candidates)
+  if outside:
+    raise ValueError(f"Auto-precision gradient observed_layers contains non-candidate layers "
+                     f"{outside[:5]}.")
+  scores = _require_report_name_map("gradient.layer_scores", gradient["layer_scores"], numbers=True)
+  signed = _require_report_name_map("gradient.layer_signed_benefits",
+                                    gradient["layer_signed_benefits"],
+                                    numbers=True)
+  counts = _require_report_name_map("gradient.layer_observed_steps",
+                                    gradient["layer_observed_steps"],
+                                    numbers=False)
+  if set(scores) != set(signed) or set(scores) != set(counts):
+    raise ValueError("Auto-precision gradient layer_scores, layer_signed_benefits and "
+                     "layer_observed_steps must cover the same layers.")
+  if sorted(scores) != sorted(set(scores) & candidates):
+    raise ValueError("Auto-precision gradient per-layer evidence must stay inside the candidate "
+                     "layers of the exact plan.")
+  fingerprint = gradient["low_fingerprint"]
+  if (not isinstance(fingerprint, str) or len(fingerprint) != 64
+      or any(char not in "0123456789abcdef" for char in fingerprint)):
+    raise ValueError("Auto-precision gradient low_fingerprint must be a lowercase SHA-256 digest.")
+  host_stash = gradient["host_stash"]
+  if not isinstance(host_stash, Mapping) or set(host_stash) != {
+      "limit_bytes", "weights_bytes", "peak_bytes", "peak_by_stage", "components_by_stage",
+      "formula"
+  }:
+    raise ValueError("Auto-precision gradient host_stash has an invalid schema.")
+  if host_stash["limit_bytes"] is not None:
+    _require_report_count("gradient.host_stash.limit_bytes", host_stash["limit_bytes"])
+  for key in ("weights_bytes", "peak_bytes"):
+    _require_report_count(f"gradient.host_stash.{key}", host_stash[key])
+  for label in ("peak_by_stage", "components_by_stage"):
+    stages = host_stash[label]
+    if not isinstance(stages, Mapping):
+      raise ValueError(f"Auto-precision gradient host_stash.{label} must be an object.")
+    for stage, record in stages.items():
+      if label == "peak_by_stage":
+        _require_report_count(f"gradient.host_stash.peak_by_stage[{stage!r}]", record)
+        continue
+      if not isinstance(record, Mapping):
+        raise ValueError("Auto-precision gradient host_stash.components_by_stage entries must be "
+                         "objects.")
+      for component, value in record.items():
+        _require_report_count(f"gradient.host_stash.components_by_stage[{stage!r}][{component!r}]",
+                              value)
+  _require_report_name_map("gradient.process_memory", gradient["process_memory"], numbers=False)
+  peaks = gradient["device_peaks"]
+  if not isinstance(peaks, Mapping) or set(peaks) != {
+      "limit_bytes", "allocated_bytes", "reserved_bytes", "by_phase"
+  }:
+    raise ValueError("Auto-precision gradient device_peaks has an invalid schema.")
+  if peaks["limit_bytes"] is not None:
+    _require_report_count("gradient.device_peaks.limit_bytes", peaks["limit_bytes"])
+  for key in ("allocated_bytes", "reserved_bytes"):
+    _require_report_count(f"gradient.device_peaks.{key}", peaks[key])
+  if not isinstance(peaks["by_phase"], Mapping):
+    raise ValueError("Auto-precision gradient device_peaks.by_phase must be an object.")
+  for phase, record in peaks["by_phase"].items():
+    if not isinstance(record, Mapping) or set(record) != {"allocated", "reserved"}:
+      raise ValueError("Auto-precision gradient device_peaks.by_phase entries must hold allocated "
+                       "and reserved byte counts.")
+    for key in ("allocated", "reserved"):
+      _require_report_count(f"gradient.device_peaks.by_phase[{phase!r}].{key}", record[key])
 
 
 def _validate_report_scalars(report: Mapping[str, Any]) -> None:
@@ -1277,6 +1564,8 @@ def _validate_plan_payload(payload: Any) -> None:
                                                  for pattern in exclude_layers):
     raise ValueError("Auto-precision report exclude_layers must be a list of exclude patterns.")
   _validate_report_scalars(report)
+  if policy == "gradient":
+    _validate_gradient_report(report, set(plan["supported_low_layers"]))
   embedded = plan.get("report")
   if isinstance(embedded, Mapping) and report != dict(embedded):
     drifted = sorted(key for key in set(report) | set(embedded)
@@ -1305,6 +1594,9 @@ def _run_config_payload(config: QuantizeConfig, auto: dict[str, Any],
     "budget_scope": auto.get("budget_scope", "eligible"),
     "score_aggregation": auto.get("score_aggregation", "weighted"),
     "allocator": auto.get("allocator", "score"),
+    "gradient_steps": auto.get("gradient_steps", 1) if policy == "gradient" else None,
+    "gradient_consistency":
+    auto.get("gradient_consistency", "warn") if policy == "gradient" else None,
     "fp4_kwargs": dict(sorted((config.get_fp4_kwargs() or {}).items())),
     "fp8_fused_mlp": bool(getattr(config, "fp8_fused_mlp", False)),
     "fp4_fused_mlp": bool(getattr(config, "fp4_fused_mlp", False)),
@@ -1463,16 +1755,25 @@ def _reject_legacy_bf16_high(module: nn.Module,
     "(for example 'float8_per_row') together with a budget_ratio small enough that no group fits.")
 
 
-def _s0_policy_surface(module: nn.Module, config: QuantizeConfig, auto: dict[str, Any],
-                       policy: str) -> tuple[_TpSurface, list[Any]]:
+def _s0_policy_surface(module: nn.Module,
+                       config: QuantizeConfig,
+                       auto: dict[str, Any],
+                       policy: str,
+                       ctx: DistributedContext | None = None) -> tuple[_TpSurface, list[Any]]:
   """Validate policy-level surfaces before any layer collection or module mutation.
+
+  Gradient calibration is strictly single-rank: it measures three phases of one root forward, so a
+  resolved group with more than one rank, native TP groups, fused MLP passes and every TP/CP surface
+  are rejected here, before the transaction is taken.
 
   :param module: Root module being quantized.
   :param config: Quantization configuration.
   :param auto: Resolved auto precision config mapping.
   :param policy: Resolved auto precision policy name.
+  :param ctx: Resolved distributed context, when the caller already resolved it.
   :returns: The resolved TP surface and the pending cache v2 installers to suspend during S2.
   """
+
   pending_v2_installers: list[Any] = []
   if policy != "replay":
     if policy not in ("observer", "fixed_role", "gradient"):
@@ -1481,13 +1782,24 @@ def _s0_policy_surface(module: nn.Module, config: QuantizeConfig, auto: dict[str
       if auto.get("calibration_fn") is None:
         raise ValueError(f"auto_precision policy={policy!r} requires calibration_fn.")
       _preflight_calibration_callback(auto["calibration_fn"], policy)
+  if policy == "gradient":
+    if getattr(config, "fp8_fused_mlp", False) or getattr(config, "fp4_fused_mlp", False):
+      raise NotImplementedError(
+        "auto_precision policy='gradient' does not support fp8_fused_mlp/fp4_fused_mlp passes; "
+        "disable the fused MLP passes.")
+    if ctx is not None and getattr(ctx, "native_tp", False):
+      raise NotImplementedError(
+        "auto_precision policy='gradient' does not support native tensor-parallel groups.")
+    if ctx is not None and ctx.world_size != 1:
+      raise NotImplementedError(
+        "auto_precision policy='gradient' only supports single-rank calibration; the resolved "
+        f"group has world_size={ctx.world_size}. Distributed gradient generation is unsupported.")
   _preflight_fused_surface(module, config)
   if policy in ("observer", "gradient"):
     pending_v2_installers = _preflight_live_calibration_surface(module, policy)
-  surface = _preflight_tp_surface(module, config)
   if policy == "gradient":
-    raise NotImplementedError(
-      "auto_precision policy='gradient' is reserved for AP-6 and is not implemented yet.")
+    return _preflight_gradient_tp_surface(module, config, policy=policy), pending_v2_installers
+  surface = _preflight_tp_surface(module, config)
   return surface, pending_v2_installers
 
 
@@ -1514,6 +1826,8 @@ def _s0_metadata(module: nn.Module, config: QuantizeConfig, auto: dict[str, Any]
                        f"reasons: {details}")
   tp_mode = _validate_dtensor_candidates(module, metas, surface, policy=policy, ctx=ctx)
   _preflight_observer_surface(module, metas, surface, policy=policy)
+  if policy == "gradient":
+    _preflight_gradient_candidates(module, metas, supported_low, policy=policy)
   if replay_plan is not None:
     _reject_legacy_bf16_high(module, metas, surface, high_layers=replay_plan["high_layers"])
   else:
@@ -2086,10 +2400,24 @@ def _finish_fixed_role(module: nn.Module, config: QuantizeConfig, payload: dict[
   return module
 
 
-def _finish_observer(module: nn.Module, config: QuantizeConfig, payload: dict[str, Any],
-                     supported_low: list[str], low_q: list[str], low_skip: dict[str,
-                                                                                str]) -> nn.Module:
-  """S5: high precision pass, mixed metadata, final invariants and fused passes."""
+def _finish_live_calibration(module: nn.Module, config: QuantizeConfig, payload: dict[str, Any],
+                             policy: str, supported_low: list[str], low_q: list[str],
+                             low_skip: dict[str, str]) -> nn.Module:
+  """S5: high precision pass, mixed metadata, final invariants and fused passes.
+
+  Observer and gradient share this terminal stage: both arrive here with their low-precision
+  surface already built, so they reuse the same plan-derived high pass, the same mixed metadata and
+  the same fused passes. Only the logged policy name differs.
+
+  :param module: Root module in its low-precision surface.
+  :param config: Quantization configuration.
+  :param payload: Validated plan/report payload adopted from rank 0.
+  :param policy: ``observer`` or ``gradient``, used only for the completion log line.
+  :param supported_low: Exact candidate set for the low-precision surface.
+  :param low_q: Layers the low-precision pass quantized.
+  :param low_skip: Layers the low-precision pass skipped, with reasons.
+  :returns: The fully quantized module.
+  """
 
   report = payload["report"]
   view = _plan_finish_view(payload, config)
@@ -2138,10 +2466,10 @@ def _finish_observer(module: nn.Module, config: QuantizeConfig, payload: dict[st
   set_mixed_metadata(module, effective, fp8_layers, fp8_skip, fp4_layers, fp4_skip)
   apply_fused_passes(module, config)
   logger.info(
-    "[auto_precision] policy=observer budget=%.2f selected %d/%d groups "
-    "(%.2f%% params); high=%s low=%s.", report["budget_ratio"], _selected_group_count(report),
-    len(report["groups"]), 100.0 * report["selected_params"] / max(report["total_params"], 1),
-    high_type, low_type)
+    "[auto_precision] policy=%s budget=%.2f selected %d/%d groups "
+    "(%.2f%% params); high=%s low=%s.", policy, report["budget_ratio"],
+    _selected_group_count(report), len(report["groups"]),
+    100.0 * report["selected_params"] / max(report["total_params"], 1), high_type, low_type)
   return module
 
 
@@ -2155,18 +2483,49 @@ def _require_observed_samples(low_q: list[str], observed_layers: set[str]) -> No
       f"{missing[:5]}. A missing sample is a hard error, not a zero score.")
 
 
-def _publish_plan(ctx: DistributedContext, module: nn.Module, config: QuantizeConfig,
-                  auto: dict[str, Any], policy: str, surface: _TpSurface, tp_mode: str,
-                  metas: dict[str, LayerMeta], supported_low: list[str], low_q: list[str],
-                  step_stats: list[dict[str, dict[str, float]]], observed_layers: set[str],
-                  ref_names: set[str], fingerprint: str) -> dict[str, Any]:
-  """S3: rank 0 selects groups, builds the exact plan/report and broadcasts both."""
+def _publish_plan(ctx: DistributedContext,
+                  module: nn.Module,
+                  config: QuantizeConfig,
+                  auto: dict[str, Any],
+                  policy: str,
+                  surface: _TpSurface,
+                  tp_mode: str,
+                  metas: dict[str, LayerMeta],
+                  supported_low: list[str],
+                  low_q: list[str],
+                  step_stats: list[dict[str, dict[str, float]]],
+                  observed_layers: set[str],
+                  ref_names: set[str],
+                  fingerprint: str,
+                  gradient_result: Any = None) -> dict[str, Any]:
+  """S3: rank 0 selects groups, builds the exact plan/report and broadcasts both.
+
+  ``gradient_result`` carries the already aggregated gradient scores and benefits; unlike the
+  observer path, gradient planning reduces no ``step_stats``.
+  """
 
   if policy == "fixed_role":
 
     def _factory() -> dict[str, Any]:
       return _build_fixed_role_payload(module, config, metas, supported_low, auto, surface, tp_mode,
                                        ctx)
+  elif policy == "gradient":
+    if gradient_result is None:
+      raise ValueError("auto_precision gradient planning requires a gradient calibration result.")
+    from .auto_precision_gradient import _build_gradient_payload
+
+    result = gradient_result
+
+    def _factory() -> dict[str, Any]:
+      return _build_gradient_payload(module,
+                                     config,
+                                     metas,
+                                     supported_low,
+                                     result,
+                                     auto=auto,
+                                     surface=surface,
+                                     tp_mode=tp_mode,
+                                     ctx=ctx)
   else:
 
     def _factory() -> dict[str, Any]:
@@ -2200,6 +2559,11 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   0 build plus broadcast the exact plan, S4 replaces selected layers with BF16 shells and S5 runs
   the high pass, metadata, invariants and fused passes. The transaction commits only after S5
   succeeded on every rank; any stage failure rolls every rank back.
+
+  ``policy="gradient"`` replaces S1/S2 with the gradient state machine: it runs the three measured
+  phases per gradient step itself (the low surface, the BF16 restore and the final low rebuild all
+  happen inside that stage), publishes the already aggregated per-group scores, and then reuses the
+  same S4/S5 stages as the observer.
   """
 
   auto = config.get_auto_precision()
@@ -2207,11 +2571,14 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
   ctx = resolve_context(module)
   transaction: AutoPrecisionTransaction | None = None
   observer: QuantizeObserver | None = None
+  gradient_result: Any = None
+  low_q: list[str] = []
+  low_skip: dict[str, str] = {}
   step_hooks: list[Any] = []
   pending_v2_installers: list[Any] = []
   try:
     surface, pending_v2_installers = run_symmetric(
-      ctx, "S0", lambda: _s0_policy_surface(module, config, auto, policy))
+      ctx, "S0", lambda: _s0_policy_surface(module, config, auto, policy, ctx))
     replay_plan = _replay_plan(module, config, ctx) if policy == "replay" else None
     state = run_symmetric(
       ctx, "S0", lambda: _s0_metadata(module, config, auto, policy, surface, replay_plan, ctx))
@@ -2250,20 +2617,44 @@ def run_auto_precision(module: nn.Module, config: QuantizeConfig) -> nn.Module:
         _safe_detach_observer(observer, clear_refs=False)
       global_step_stats, observed_layers = _reduce_step_stats(ctx, step_stats)
       run_symmetric(ctx, "S3", lambda: _require_observed_samples(low_q, observed_layers))
+    elif policy == "gradient":
+      from .auto_precision_gradient import run_gradient_calibration
+
+      calibration_fn = auto.get("calibration_fn")
+      calibration_plan = _preflight_calibration_callback(calibration_fn, policy)
+      gradient_result = run_symmetric(
+        ctx, "S1", lambda:
+        run_gradient_calibration(module, config, auto, metas, supported_low, transaction,
+                                 calibration_fn, calibration_plan, pending_v2_installers, ctx))
+      low_q, low_skip = list(gradient_result.low_q), dict(gradient_result.low_skip)
+      observed_layers = set(gradient_result.observed_layers)
+      global_step_stats = []
     else:
       low_q, low_skip, step_stats, observed_layers = [], {}, [], set()
       global_step_stats = []
-    payload = _publish_plan(ctx, module, config, auto, policy, surface, tp_mode, metas,
-                            supported_low, low_q, global_step_stats, observed_layers,
-                            set(transaction.refs), fingerprint)
+    payload = _publish_plan(ctx,
+                            module,
+                            config,
+                            auto,
+                            policy,
+                            surface,
+                            tp_mode,
+                            metas,
+                            supported_low,
+                            low_q,
+                            global_step_stats,
+                            observed_layers,
+                            set(transaction.refs),
+                            fingerprint,
+                            gradient_result=gradient_result)
     run_symmetric(ctx, "S3",
                   lambda: _accept_selection(module, payload, metas, surface, config=config))
     high_names = sorted(payload["report"]["high_layers"])
-    if policy == "observer":
+    if policy in ("observer", "gradient"):
       run_symmetric(ctx, "S4", lambda: _replace_with_bf16_shells(transaction, high_names))
       module = run_symmetric(
-        ctx, "S5",
-        lambda: _finish_observer(module, config, payload, supported_low, low_q, low_skip))
+        ctx, "S5", lambda: _finish_live_calibration(module, config, payload, policy, supported_low,
+                                                    low_q, low_skip))
     else:
       module = run_symmetric(ctx, "S5",
                              lambda: _finish_fixed_role(module, config, payload, supported_low))

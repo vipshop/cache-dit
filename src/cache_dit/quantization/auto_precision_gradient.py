@@ -910,63 +910,20 @@ class _GradientGuards:
   pending_installers: tuple[Any, ...]
 
 
-def _pending_cache_v2_installers(module: nn.Module) -> list[Any]:
-  found: list[Any] = []
-  seen: set[int] = set()
-  for _name, sub in module.named_modules():
-    candidates = [sub.__dict__.get("_cache_dit_v2_installer")]
-    reference = sub.__dict__.get("_cache_dit_v2_installer_ref")
-    if reference is not None:
-      candidates.append(reference() if callable(reference) else reference)
-    for installer in candidates:
-      if installer is None or getattr(installer, "installed", True):
-        continue
-      if id(installer) in seen:
-        continue
-      seen.add(id(installer))
-      found.append(installer)
-  return found
-
-
-def _gradient_live_surface_reason(module: nn.Module) -> str | None:
-  from .auto_precision import _compiled_surface_reason
-
-  for name, sub in module.named_modules():
-    label = name or "<root>"
-    installer = sub.__dict__.get("_cache_dit_v2_installer")
-    if installer is not None and getattr(installer, "installed", False):
-      return f"cache v2 is installed at {label!r}"
-    if getattr(sub, "_cache_dit_v2_installed", False):
-      return f"cache v2 is installed at {label!r}"
-    if getattr(sub, "_cache_dit_instrumentation", None) is not None:
-      return f"cache v2 instrumentation is live at {label!r}"
-    if getattr(sub, "_cache_dit_cache_mode", None) == "v2":
-      return f"cache v2 mode is installed at {label!r}"
-    if getattr(sub, "_cache_dit_cache_mode",
-               None) != "v2" and (getattr(sub, "_is_cached", False)
-                                  or getattr(sub, "_cache_dit_cached_forward", None) is not None
-                                  or getattr(sub, "_original_forward", None) is not None):
-      return f"cache v1 is live at {label!r}"
-  compiled = _compiled_surface_reason(module)
-  if compiled is not None:
-    return compiled
-  for name, sub in module.named_modules():
-    label = name or "<root>"
-    if getattr(sub, "_cache_dit_layerwise_offload_handles", None):
-      return f"layerwise offload is live at {label!r}"
-    hf_hook = getattr(sub, "_hf_hook", None)
-    if hf_hook is not None and (getattr(hf_hook, "pre_forward", None) is not None
-                                or getattr(hf_hook, "hooks", None) is not None):
-      return f"accelerate/offload hook is live at {label!r}"
-  return None
-
-
 def _preflight_gradient_surface(module: nn.Module, config: QuantizeConfig,
                                 metas: dict[str, LayerMeta], supported_low: Sequence[str],
                                 transaction: AutoPrecisionTransaction, calibration_fn: Any,
                                 calibration_plan: Any, pending_v2_installers: list[Any],
                                 ctx: DistributedContext) -> _GradientGuards:
   """Fail closed on every surface gradient calibration cannot measure safely.
+
+  The shared AP-5/AP-8 detectors own the module-wide surfaces: ``_preflight_gradient_tp_surface``
+  rejects native and legacy TP, context-parallel output gathers, the pre-quantized all-gather path
+  and TP overlap, while ``assert_calibration_allowed`` rejects installed cache v2, cache v1,
+  compiled and offloaded surfaces and resolves both ``_cache_dit_v2_installer`` and the
+  ``_cache_dit_v2_installer_ref`` weakref left on installed blocks. Only a pending installer that
+  exposes ``suspend_calibration`` may be suspended, and only around the callback of one measured
+  phase.
 
   :param module: Root module about to be calibrated.
   :param config: Resolved quantization config.
@@ -979,18 +936,16 @@ def _preflight_gradient_surface(module: nn.Module, config: QuantizeConfig,
   :param ctx: Resolved distributed context.
   :returns: Guard facts reused by the state machine.
   :raises NotImplementedError: For unsupported distributed, TP, CP or fused surfaces.
-  :raises GradientCalibrationError: For dirty gradients, stale snapshots or live wrappers.
+  :raises GradientCalibrationError: For dirty gradients, stale snapshots or unsupported candidates.
   """
 
-  from ..distributed.context_parallel.hooks import HookRegistry
   from .auto_precision import (
     _CalibrationCallPlan,
-    _cp_output_hook_owners,
     _preflight_calibration_callback,
-    _preflight_tp_surface,
-    preflight_tp_overlap_sessions,
+    _preflight_gradient_candidates,
+    _preflight_gradient_tp_surface,
+    assert_calibration_allowed,
   )
-  from .shard import TpShardLinearMixin
 
   if not callable(calibration_fn):
     raise TypeError("auto_precision policy='gradient' requires a callable calibration_fn.")
@@ -1008,55 +963,18 @@ def _preflight_gradient_surface(module: nn.Module, config: QuantizeConfig,
     raise NotImplementedError(
       "auto_precision policy='gradient' does not support fp8_fused_mlp/fp4_fused_mlp passes; "
       "disable the fused MLP passes.")
-  surface = _preflight_tp_surface(module, config, ctx)
-  if surface.native_wrappers:
-    raise NotImplementedError(
-      "auto_precision policy='gradient' does not support native TensorParallelLinear layers "
-      f"{list(surface.native_wrappers)[:5]}.")
-  if surface.cp_hook_owners or _cp_output_hook_owners(module):
-    raise NotImplementedError(
-      "auto_precision policy='gradient' does not support context-parallel output-gather hooks "
-      "on the module tree.")
-  if surface.cp_size > 1:
-    raise NotImplementedError(
-      "auto_precision policy='gradient' does not support context parallelism "
-      f"(cp_size={surface.cp_size}).")
-  preflight_tp_overlap_sessions(module)
+  _preflight_gradient_tp_surface(module, config, policy="gradient")
   if not isinstance(transaction, AutoPrecisionTransaction):
     raise TypeError("auto_precision gradient requires the shared AutoPrecisionTransaction.")
   if not supported_low:
     raise ValueError("auto_precision gradient requires at least one candidate layer.")
-  for name in supported_low:
-    meta = metas.get(name)
-    if meta is None:
-      raise ValueError(f"auto_precision gradient candidate {name!r} has no layer metadata.")
-    if meta.tp_size != 1 or meta.shard_mode is not None:
-      raise NotImplementedError(
-        f"auto_precision policy='gradient' does not support sharded candidate layer {name!r} "
-        f"(shard_mode={meta.shard_mode!r}, tp_size={meta.tp_size}).")
-    layer = module.get_submodule(name)
-    if isinstance(layer, TpShardLinearMixin):
-      raise NotImplementedError(
-        f"auto_precision policy='gradient' does not support legacy DTensor TP layer {name!r}.")
-    if type(layer) is not nn.Linear:
-      raise NotImplementedError(
-        "auto_precision policy='gradient' requires every candidate to be a plain nn.Linear BF16 "
-        f"shell; candidate {name!r} is {type(layer).__name__}.")
-    registry = layer.__dict__.get(HookRegistry._registry_attr)
-    if registry is not None and getattr(registry, "_module_ref", None) is layer:
-      raise NotImplementedError(
-        f"auto_precision policy='gradient' cannot calibrate candidate {name!r} carrying a "
-        "HookRegistry: backend replacement does not preserve it and a later restore would fail "
-        "closed. Remove the registered hooks before quantizing.")
-    if "forward" in layer.__dict__:
-      raise NotImplementedError(
-        f"auto_precision policy='gradient' requires candidate {name!r} to use the plain "
-        "nn.Linear forward without an instance forward wrapper.")
-    weight = getattr(layer, "weight", None)
-    if not isinstance(weight, torch.Tensor) or weight.dtype != torch.bfloat16:
-      raise NotImplementedError(
-        f"auto_precision policy='gradient' requires BF16 candidate weights; candidate {name!r} "
-        f"has dtype {getattr(weight, 'dtype', type(weight).__name__)}.")
+  dirty = [name for name, parameter in module.named_parameters() if parameter.grad is not None]
+  if dirty:
+    raise GradientCalibrationError(
+      f"auto_precision policy='gradient' refuses to calibrate while {len(dirty)} parameter(s) "
+      f"already carry gradients ({dirty[:5]}); calibration must never overwrite user gradients. "
+      "Call optimizer.zero_grad(set_to_none=True) before quantizing.")
+  _preflight_gradient_candidates(module, metas, list(supported_low), policy="gradient")
   missing_refs = [name for name in supported_low if name not in transaction.refs]
   if missing_refs:
     raise GradientCalibrationError("auto_precision gradient transaction has no BF16 references for "
@@ -1066,13 +984,7 @@ def _preflight_gradient_surface(module: nn.Module, config: QuantizeConfig,
       raise GradientCalibrationError(
         f"auto_precision gradient expected candidate {name!r} to still be its pre-mutation BF16 "
         "surface before calibration.")
-  dirty = [name for name, parameter in module.named_parameters() if parameter.grad is not None]
-  if dirty:
-    raise GradientCalibrationError(
-      f"auto_precision policy='gradient' refuses to calibrate while {len(dirty)} parameter(s) "
-      f"already carry gradients ({dirty[:5]}); calibration must never overwrite user gradients. "
-      "Call optimizer.zero_grad(set_to_none=True) before quantizing.")
-  pending = _pending_cache_v2_installers(module)
+  pending = assert_calibration_allowed(module, "gradient", allow_pending_v2=True)
   provided = list(pending_v2_installers or ())
   for installer in provided:
     if not callable(getattr(installer, "suspend_calibration", None)):
@@ -1095,11 +1007,6 @@ def _preflight_gradient_surface(module: nn.Module, config: QuantizeConfig,
     raise RuntimeError(
       "auto_precision gradient pending_v2_installers contains installer(s) that are not pending "
       "on this module.")
-  reason = _gradient_live_surface_reason(module)
-  if reason is not None:
-    raise RuntimeError(
-      f"auto_precision policy='gradient' cannot run while {reason}; installed cache, compile and "
-      "layerwise offload wrappers are not supported by gradient calibration.")
   devices = {parameter.device for parameter in module.parameters()}
   devices |= {buffer.device for buffer in module.buffers()}
 
@@ -1287,6 +1194,12 @@ def run_gradient_calibration(
 ) -> _GradientCalibrationResult:
   """Measure teacher-forced gradient attribution for ``policy="gradient"``.
 
+  The pending cache-v2 installers are suspended only around each measured callback and are
+  re-checked afterwards: the suspension is thread-local, so an installer that installed itself
+  behind it on another thread is released and reported instead of leaving live dispatchers on
+  layers whose quantization is about to be rolled back. A calibration failure never replaces the
+  primary error with a release failure; release problems are attached as notes.
+
   :param module: Root module; it ends in the fully low-quantized surface.
   :param config: Resolved quantization config.
   :param auto: Resolved ``auto_precision`` mapping.
@@ -1300,7 +1213,38 @@ def run_gradient_calibration(
   :returns: Aggregated group scores, benefits, observed layers and bounded report fields.
   :raises GradientCalibrationError: When the measurement is not trustworthy.
   :raises NotImplementedError: For surfaces gradient calibration does not support.
+  :raises RuntimeError: When a suspended installer is no longer pending after calibration.
   """
+
+  from .auto_precision import (
+    _release_calibration_installers,
+    _require_pending_installers_untouched,
+  )
+
+  pending = list(pending_v2_installers or ())
+  try:
+    result = _measure_gradient_calibration(module, config, auto, metas, supported_low, transaction,
+                                           calibration_fn, calibration_plan, pending, ctx)
+  except BaseException as exc:
+    _release_calibration_installers(pending, exc)
+    raise
+  _require_pending_installers_untouched(pending)
+  return result
+
+
+def _measure_gradient_calibration(
+  module: nn.Module,
+  config: QuantizeConfig,
+  auto: dict[str, Any],
+  metas: dict[str, LayerMeta],
+  supported_low: list[str],
+  transaction: AutoPrecisionTransaction,
+  calibration_fn: Any,
+  calibration_plan: Any,
+  pending_v2_installers: list[Any],
+  ctx: DistributedContext,
+) -> _GradientCalibrationResult:
+  """Run every measured gradient step and aggregate the per-layer attributions."""
 
   from .auto_precision import build_role_groups
 

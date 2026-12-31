@@ -4943,7 +4943,8 @@ def test_auto_precision_gradient_phase_contract(monkeypatch: pytest.MonkeyPatch)
                                world_size=2,
                                world_size_all=2,
                                backend="gloo",
-                               native_tp=False)
+                               native_tp=False,
+                               global_rank=0)
   state["ctx"] = widened
   with pytest.raises(NotImplementedError, match="single-rank"):
     _ap6_run(state)
@@ -5864,7 +5865,7 @@ def test_auto_precision_gradient_payload_and_plan(monkeypatch: pytest.MonkeyPatc
   calibration_fn = _ap6_calibrate(inputs)
   state = _ap6_state(model, _ap6_config(calibration_fn))
   result = _ap6_run(state, calibration_fn)
-  surface = _preflight_tp_surface(model, state["config"], state["ctx"])
+  surface = _preflight_tp_surface(model, state["config"])
   payload = _build_gradient_payload(model,
                                     state["config"],
                                     state["metas"],
@@ -5956,7 +5957,7 @@ def test_auto_precision_gradient_unobserved_candidate_is_ineligible(
   assert result.observed_layers == {"a"}
   assert result.scores["b"] == 0.0
   assert result.report_fields["layer_observed_steps"] == {"a": 1}
-  surface = _preflight_tp_surface(model, state["config"], state["ctx"])
+  surface = _preflight_tp_surface(model, state["config"])
   for budget, expected_high in ((0.5, []), (1.0, ["a"])):
     payload = _build_gradient_payload(model,
                                       state["config"],
@@ -6004,7 +6005,7 @@ def test_auto_precision_gradient_density_uses_magnitude_benefit(
   assert any(value < 0 for value in signed.values())
   assert all(result.benefits[name] == pytest.approx(result.scores[name]) for name in result.scores)
   assert all(result.scores[name] >= abs(signed[name]) - 1e-9 for name in result.scores)
-  surface = _preflight_tp_surface(model, state["config"], state["ctx"])
+  surface = _preflight_tp_surface(model, state["config"])
   payload = _build_gradient_payload(model,
                                     state["config"],
                                     state["metas"],
@@ -6066,8 +6067,7 @@ def test_auto_precision_gradient_partial_group_is_atomic(monkeypatch: pytest.Mon
                                     state["supported_low"],
                                     result,
                                     auto=state["auto"],
-                                    surface=_preflight_tp_surface(model, state["config"],
-                                                                  state["ctx"]),
+                                    surface=_preflight_tp_surface(model, state["config"]),
                                     tp_mode="unsharded",
                                     ctx=state["ctx"])
   report = payload["report"]
@@ -6101,8 +6101,7 @@ def test_auto_precision_gradient_observed_zero_gradient_stays_eligible(
                                     state["supported_low"],
                                     result,
                                     auto=state["auto"],
-                                    surface=_preflight_tp_surface(model, state["config"],
-                                                                  state["ctx"]),
+                                    surface=_preflight_tp_surface(model, state["config"]),
                                     tp_mode="unsharded",
                                     ctx=state["ctx"])
   report = payload["report"]
@@ -6202,3 +6201,521 @@ def test_auto_precision_gradient_cpu_endpoint_counterproof() -> None:
   direct = torch.autograd.grad(surrogate, [intermediate], allow_unused=True)
   assert direct[0] is not None
   assert torch.equal(direct[0], torch.full((4, ), 3.0, dtype=torch.float64))
+
+
+def _ap6_public_quantize(monkeypatch: pytest.MonkeyPatch,
+                         model_factory,
+                         calibration_fn,
+                         *,
+                         seed: int = 71,
+                         requires_grad: bool = True,
+                         **config_kwargs):
+  """Run the public ``cache_dit.quantize`` entry point for ``policy="gradient"``."""
+
+  import cache_dit
+
+  model, inputs = _ap6_model(model_factory, seed=seed, requires_grad=requires_grad)
+  config = _ap6_config(calibration_fn, **config_kwargs)
+  cache_dit.quantize(model, config)
+  return model, inputs, config
+
+
+def test_auto_precision_gradient_public_entry_point_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+  from cache_dit.quantization.auto_precision import _validate_plan_payload
+  from cache_dit.quantization.auto_precision_plan import validate_auto_precision_plan_data
+
+  builds = _ap6_install_cpu_native(monkeypatch)
+  model, inputs = _ap6_model(_AP6Chain, requires_grad=True)
+  snapshot = _ap2_capture(model)
+  phases: list[str] = []
+  calibration_fn = _ap6_calibrate(inputs, phases)
+  import cache_dit
+
+  cache_dit.quantize(model, _ap6_config(calibration_fn))
+  assert phases == ["reference", "quantized", "reference_grad"]
+  report = model._auto_precision_result
+  plan = model._auto_precision_plan
+  assert report["gradient"]["gradient_builds"] == 2
+  assert len(builds) == 6 + len(report["high_layers"]), (
+    "one gradient step builds three low layers twice plus the high pass")
+  assert report["policy"] == "gradient" and plan["report"]["policy"] == "gradient"
+  assert report["gradient_steps"] == 1 and report["phase_forwards"] == 3
+  assert "calibration_steps" not in report
+  _validate_plan_payload({"plan": plan, "report": report})
+  validate_auto_precision_plan_data(plan)
+  assert sorted(report["high_layers"]) == sorted(plan["high_layers"])
+  assert set(report["high_layers"]) | set(report["low_layers"]) == {"a", "b", "c"}
+  assert set(report["high_layers"].values()) <= {"float8_per_row"}
+  assert set(report["low_layers"].values()) <= {"nvfp4"}
+  assert report["gradient"]["consistency"] > 0.0
+  assert report["gradient"]["observed_layers"] == ["a", "b", "c"]
+  assert all(isinstance(model.get_submodule(name), _AP6FakeQuantLinear) for name in ("a", "b", "c"))
+  assert all(parameter.grad is None for parameter in model.parameters())
+  after = _ap2_capture(model)
+  assert after["hooks"] == snapshot["hooks"], "gradient calibration leaked torch hooks"
+  assert after["training"] == snapshot["training"]
+  assert after["instance_forward"] == snapshot["instance_forward"]
+  assert after["registry"] == snapshot["registry"]
+  with torch.no_grad():
+    assert torch.isfinite(model(inputs)).all()
+
+
+@pytest.mark.parametrize("allocator", ["score", "density"])
+def test_auto_precision_gradient_public_selection_matches_report(monkeypatch: pytest.MonkeyPatch,
+                                                                 allocator: str) -> None:
+  from cache_dit.quantization.auto_precision import RoleGroup, select_groups
+
+  _ap6_install_cpu_native(monkeypatch)
+  model, _inputs, _config = _ap6_public_quantize(monkeypatch,
+                                                 _AP6Branch,
+                                                 _ap6_calibrate(
+                                                   torch.randn(4, 6, dtype=torch.bfloat16)),
+                                                 allocator=allocator,
+                                                 budget_ratio=0.5)
+  report = model._auto_precision_result
+  gradient = report["gradient"]
+  layer_scores = gradient["layer_scores"]
+  signed = gradient["layer_signed_benefits"]
+  rows = report["groups"]
+  groups = [
+    RoleGroup(name=row["name"],
+              role=row["role"],
+              layer_names=tuple(row["layer_names"]),
+              num_params=row["num_params"]) for row in rows
+  ]
+  scores = {row["name"]: row["score"] for row in rows}
+  for row in rows:
+    expected = sum(layer_scores[name] for name in row["layer_names"])
+    assert row["score"] == pytest.approx(expected), row["name"]
+    if allocator == "density":
+      assert row["benefit"] == pytest.approx(row["score"]), row["name"]
+    else:
+      assert "benefit" not in row
+  assert all(layer_scores[name] >= abs(signed[name]) - 1e-9 for name in layer_scores)
+  benefits = {row["name"]: row.get("benefit", row["score"]) for row in rows}
+  eligible = [group for group, row in zip(groups, rows) if row["eligible"]]
+  expected, budget_params, selected_params = select_groups(
+    groups,
+    report["budget_ratio"],
+    scores,
+    policy="gradient",
+    eligible_groups=eligible,
+    budget_scope=report["budget_scope"],
+    allocator=allocator,
+    benefit_by_group=(benefits if allocator == "density" else None))
+  assert report["high_layers"] == {
+    name: "float8_per_row"
+    for name in sorted(name for group in expected for name in group.layer_names)
+  }
+  assert report["selected_params"] == selected_params
+  assert report["budget_params"] == budget_params
+  assert report["allocator"] == allocator
+  assert report["aggregation"] == "gradient_step_mean"
+
+
+@pytest.mark.parametrize("allocator", ["score", "density"])
+def test_auto_precision_gradient_report_is_bounded_and_json_safe(monkeypatch: pytest.MonkeyPatch,
+                                                                 tmp_path, allocator: str) -> None:
+  import json
+
+  from cache_dit.quantization.auto_precision import _validate_plan_payload
+  from cache_dit.quantization.auto_precision_plan import (
+    dump_auto_precision_plan,
+    load_auto_precision_plan,
+    validate_auto_precision_plan_data,
+  )
+
+  _ap6_install_cpu_native(monkeypatch)
+  model, _inputs, _config = _ap6_public_quantize(monkeypatch,
+                                                 _AP6NormModel,
+                                                 _ap6_calibrate(
+                                                   torch.randn(4, 6, dtype=torch.bfloat16)),
+                                                 allocator=allocator,
+                                                 budget_ratio=0.6,
+                                                 gradient_steps=2)
+  report = model._auto_precision_result
+  plan = model._auto_precision_plan
+  encoded = json.dumps(report, allow_nan=False)
+  assert json.loads(encoded) == report
+  gradient = report["gradient"]
+  assert gradient["gradient_steps"] == 2 and gradient["phase_forwards"] == 6
+  assert gradient["no_signal_steps"] + gradient["signaled_steps"] == 2
+  assert len(gradient["consistency_per_step"]) == gradient["signaled_steps"]
+  assert all(not isinstance(value, (dict, list)) for value in gradient["layer_scores"].values())
+  assert all(not isinstance(value, (dict, list))
+             for value in gradient["layer_observed_steps"].values())
+  path = tmp_path / "gradient-plan.json"
+  dump_auto_precision_plan(str(path), plan)
+  reloaded = load_auto_precision_plan(str(path))
+  assert reloaded == plan
+  assert validate_auto_precision_plan_data(reloaded) == reloaded
+  assert reloaded["report"] == report
+
+  def _tampered(mutate):
+    payload = json.loads(json.dumps({"plan": plan, "report": report}, allow_nan=False))
+    mutate(payload["report"]["gradient"])
+    payload["plan"]["report"] = payload["report"]
+    return payload
+
+  with pytest.raises(ValueError, match="bounded gradient schema"):
+    _validate_plan_payload(_tampered(lambda block: block.__setitem__("layer_steps", {})))
+  with pytest.raises(ValueError, match="gradient.layer_scores"):
+    _validate_plan_payload(
+      _tampered(lambda block: block.__setitem__("layer_scores", {"a": {
+        "0": 1.0
+      }})))
+
+  def _bad_phase_count(block):
+    block["phase_forwards"] = 4
+
+  bad = _tampered(_bad_phase_count)
+  bad["report"]["phase_forwards"] = 4
+  with pytest.raises(ValueError, match="three phases"):
+    _validate_plan_payload(bad)
+  with pytest.raises(ValueError, match="must match the gradient block"):
+    _validate_plan_payload(_tampered(lambda block: block.__setitem__("phase_forwards", 4)))
+  with pytest.raises(ValueError, match="one value per signaled"):
+    _validate_plan_payload(
+      _tampered(lambda block: block.__setitem__("consistency_per_step", [1.0] * 5)))
+  with pytest.raises(ValueError, match="non-candidate layers"):
+    _validate_plan_payload(_tampered(lambda block: block.__setitem__("observed_layers", ["nope"])))
+  with pytest.raises(ValueError, match="gradient"):
+    payload = _tampered(lambda block: block.pop("consistency"))
+    _validate_plan_payload(payload)
+
+
+def test_auto_precision_gradient_plan_replays_bitexact_without_callback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+  from cache_dit.quantization import QuantizeConfig
+  from cache_dit.quantization import auto_precision
+  from cache_dit.quantization import auto_precision_gradient
+  from cache_dit.quantization.auto_precision_plan import (
+    dump_auto_precision_plan,
+    load_auto_precision_plan,
+  )
+
+  _ap6_install_cpu_native(monkeypatch)
+  generated, generated_inputs, _config = _ap6_public_quantize(monkeypatch,
+                                                              _AP6Branch,
+                                                              _ap6_calibrate(
+                                                                torch.randn(4,
+                                                                            6,
+                                                                            dtype=torch.bfloat16)),
+                                                              budget_ratio=0.5)
+  plan = generated._auto_precision_plan
+  report = generated._auto_precision_result
+  path = tmp_path / "gradient-replay.json"
+  dump_auto_precision_plan(str(path), plan)
+  loaded = load_auto_precision_plan(str(path))
+  assert loaded == plan
+
+  def _forbidden(*_args, **_kwargs):
+    raise AssertionError("gradient replay must not run any calibration callback")
+
+  monkeypatch.setattr(auto_precision_gradient, "run_gradient_calibration", _forbidden)
+  monkeypatch.setattr(auto_precision, "_preflight_calibration_callback", _forbidden)
+  monkeypatch.setattr(auto_precision, "_stage_calibrate", _forbidden)
+  monkeypatch.setattr(auto_precision, "_stage_low_pass", _forbidden)
+  replay, replay_inputs = _ap6_model(_AP6Branch, requires_grad=True)
+  assert torch.equal(generated_inputs, replay_inputs)
+  replay_config = QuantizeConfig(backend="cache_dit",
+                                 quant_type="nvfp4",
+                                 regional_quantize=False,
+                                 auto_precision={
+                                   "policy": "replay",
+                                   "plan_path": str(path),
+                                 })
+  import cache_dit
+
+  cache_dit.quantize(replay, replay_config)
+  assert replay._auto_precision_plan == plan
+  replay_report = replay._auto_precision_result
+  assert replay_report["policy"] == "replay"
+  for key in ("high_layers", "low_layers", "budget_ratio", "groups", "selected_params",
+              "total_params", "eligible_params", "budget_params", "exclude_layers",
+              "gradient_steps", "phase_forwards", "gradient"):
+    assert key in replay_report and key in report, key
+  assert replay_report["high_layers"] == report["high_layers"]
+  assert replay_report["gradient"] == report["gradient"]
+  with torch.no_grad():
+    for left, right in zip(generated(generated_inputs), replay(replay_inputs), strict=True):
+      assert torch.equal(left, right), "replay of the gradient plan is not bit-exact"
+
+
+def test_auto_precision_gradient_s0_rejections_happen_before_mutation(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  import weakref
+
+  from cache_dit.distributed.context_parallel.hooks import HookRegistry, ModelHook
+  from cache_dit.quantization import QuantizeConfig
+  import cache_dit
+
+  cases = []
+
+  def _cache_v2_installed(model, inputs):
+    model.__dict__["_cache_dit_v2_installed"] = True
+
+  cases.append(("_cache_dit_v2_installed", _cache_v2_installed, RuntimeError, "cache v2"))
+  cases.append(("_cache_dit_cache_mode",
+                lambda model, inputs: model.__dict__.__setitem__("_cache_dit_cache_mode", "v2"),
+                RuntimeError, "cache v2 mode"))
+  cases.append(
+    ("_cache_dit_instrumentation",
+     lambda model, inputs: model.__dict__.__setitem__("_cache_dit_instrumentation", object()),
+     RuntimeError, "instrumentation"))
+  cases.append(("cache_v1", lambda model, inputs: model.__dict__.__setitem__("_is_cached", True),
+                RuntimeError, "cache v1"))
+  cases.append(("compiled", lambda model, inputs: model.__dict__.__setitem__("_orig_mod", object()),
+                RuntimeError, "compiled"))
+  cases.append(("offload", lambda model, inputs: model.__dict__.__setitem__(
+    "_cache_dit_layerwise_offload_handles", [object()]), RuntimeError, "offload"))
+  cases.append(
+    ("tp_overlap",
+     lambda model, inputs: model.__dict__.__setitem__("_cache_dit_tp_overlap_pending", True),
+     NotImplementedError, "TP overlap"))
+  cases.append(("legacy_tp",
+                lambda model, inputs: model.a.__dict__.__setitem__("_cache_dit_tp_spec", object()),
+                NotImplementedError, "legacy DTensor TP shard metadata"))
+  cases.append(("hook_registry", lambda model, inputs: HookRegistry.check_if_exists_or_initialize(
+    model.a).register_hook(ModelHook(), "ap6_s0_hook"), NotImplementedError, "HookRegistry"))
+  cases.append(("cp_gather", lambda model, inputs: HookRegistry.check_if_exists_or_initialize(
+    model).register_hook(ModelHook(), "cp_output---ap6"), NotImplementedError,
+                "context-parallel output-gather"))
+  cases.append(("cp_size", lambda model, inputs: model.__dict__.__setitem__(
+    "_parallelism_config", SimpleNamespace(_flat_cp_mesh=SimpleNamespace(size=lambda: 2))),
+                NotImplementedError, "context parallelism"))
+
+  keepalive: list[object] = []
+
+  def _installed_ref(model, inputs):
+
+    class _Installed:
+      installed = True
+
+      def release(self):
+        return None
+
+    installer = _Installed()
+    keepalive.append(installer)
+    model.__dict__["_cache_dit_v2_installer_ref"] = weakref.ref(installer)
+
+  cases.append(("installed_installer_ref", _installed_ref, RuntimeError, "cache v2 installer"))
+
+  def _dirty_grad(model, inputs):
+    model.a.weight.grad = torch.zeros_like(model.a.weight)
+
+  cases.append(("dirty_grad", _dirty_grad, RuntimeError, "never overwrite user gradients"))
+
+  for label, corrupt, error, match in cases:
+    _ap6_install_cpu_native(monkeypatch)
+    model, inputs = _ap6_model(_AP6Chain, requires_grad=True)
+    with torch.no_grad():
+      expected = model(inputs).clone()
+    corrupt(model, inputs)
+    corrupt_snapshot = _ap2_capture(model)
+    calls: list[str] = []
+    config = _ap6_config(_ap6_calibrate(inputs, calls))
+    with pytest.raises(error, match=match):
+      cache_dit.quantize(model, config)
+    assert calls == [], label
+    assert not hasattr(model, "_auto_precision_plan"), label
+    assert not hasattr(model, "_auto_precision_result"), label
+    assert not hasattr(model, "_is_quantized"), label
+    assert _ap2_capture(model) == corrupt_snapshot, label
+    with torch.no_grad():
+      assert torch.equal(model(inputs), expected), label
+
+  _ap6_install_cpu_native(monkeypatch)
+  fused, fused_inputs = _ap6_model(_AP6Chain, requires_grad=True)
+  fused_snapshot = _ap2_capture(fused)
+  fused_config = QuantizeConfig(backend="cache_dit",
+                                quant_type="nvfp4",
+                                regional_quantize=False,
+                                fp4_fused_mlp=True,
+                                auto_precision={
+                                  "policy": "gradient",
+                                  "calibration_fn": _ap6_calibrate(fused_inputs),
+                                })
+  with pytest.raises(NotImplementedError, match="fp8_fused_mlp/fp4_fused_mlp"):
+    cache_dit.quantize(fused, fused_config)
+  assert _ap2_capture(fused) == fused_snapshot
+
+
+@pytest.mark.parametrize(
+  "phase_failure",
+  ["reference", "quantized", "reference_grad", "backward", "selection", "s5", "final_low_build"])
+def test_auto_precision_gradient_injected_failures_roll_back(monkeypatch: pytest.MonkeyPatch,
+                                                             phase_failure: str) -> None:
+  """Every injected failure restores the module, its flags, hooks and gradients."""
+
+  from cache_dit.quantization import auto_precision
+  from cache_dit.quantization import auto_precision_gradient
+  import cache_dit
+
+  _ap6_install_cpu_native(monkeypatch)
+  model, inputs = _ap6_model(_AP6NormModel, requires_grad=True)
+  snapshot = _ap2_capture(model)
+  with torch.no_grad():
+    expected = model(inputs).clone()
+  phases: list[str] = []
+
+  def calibration_fn(module=None, phase=None):
+    phases.append(phase)
+    if phase == phase_failure:
+      raise RuntimeError(f"injected {phase_failure} failure")
+    module(inputs)
+
+  if phase_failure == "backward":
+
+    def _backward(*_args, **_kwargs):
+      raise RuntimeError("injected backward failure")
+
+    monkeypatch.setattr(torch.autograd, "backward", _backward)
+  elif phase_failure == "selection":
+
+    def _select(*_args, **_kwargs):
+      raise RuntimeError("injected selection failure")
+
+    monkeypatch.setattr(auto_precision, "select_groups", _select)
+  elif phase_failure == "s5":
+
+    def _mix(*_args, **_kwargs):
+      raise RuntimeError("injected s5 failure")
+
+    monkeypatch.setattr(auto_precision, "set_mixed_metadata", _mix)
+  elif phase_failure == "final_low_build":
+    original_run_group = auto_precision_gradient.run_group
+    calls = {"low": 0}
+
+    def _run_group(module, config, quant_type, names, *args, **kwargs):
+      if quant_type == config.quant_type:
+        calls["low"] += 1
+        if calls["low"] == 2:
+          raise RuntimeError("injected final_low_build failure")
+      return original_run_group(module, config, quant_type, names, *args, **kwargs)
+
+    monkeypatch.setattr(auto_precision_gradient, "run_group", _run_group)
+
+  with pytest.raises(RuntimeError, match=f"injected {phase_failure} failure"):
+    cache_dit.quantize(model, _ap6_config(calibration_fn))
+  assert all(parameter.grad is None for parameter in model.parameters())
+  assert _ap2_capture(model) == snapshot
+  assert not hasattr(model, "_is_quantized")
+  with torch.no_grad():
+    assert torch.equal(model(inputs), expected)
+  if phase_failure in ("reference", "quantized", "reference_grad"):
+    assert phases == ["reference", "quantized", "reference_grad"][:len(phases)]
+
+
+def test_auto_precision_gradient_cross_thread_install_is_released(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """A calibration forward on another thread installs behind the suspension: fail and release."""
+
+  import contextlib
+  import threading
+
+  import cache_dit
+
+  _ap6_install_cpu_native(monkeypatch)
+
+  class _PendingInstaller:
+    installed = False
+    released = False
+
+    def suspend_calibration(self):
+      return contextlib.nullcontext()
+
+    def release(self):
+      self.installed = False
+      self.released = True
+
+  for inject_error in (False, True):
+    model, inputs = _ap6_model(_AP6Chain, requires_grad=True)
+    installer = _PendingInstaller()
+    model.__dict__["_cache_dit_v2_installer"] = installer
+    snapshot = _ap2_capture(model)
+    with torch.no_grad():
+      expected = model(inputs).clone()
+
+    def calibration_fn(module=None, phase=None):
+      module(inputs)
+      if phase != "quantized":
+        return
+
+      worker_errors: list[BaseException] = []
+
+      def _worker():
+        try:
+          with torch.no_grad():
+            module(inputs)
+        except BaseException as exc:  # noqa: BLE001 - the phase guard rejects the extra call
+          worker_errors.append(exc)
+
+      installer.installed = True
+      thread = threading.Thread(target=_worker)
+      thread.start()
+      thread.join()
+      assert worker_errors, "the second root forward must be rejected by the phase guard"
+      if inject_error:
+        raise RuntimeError("calibration boom")
+
+    matcher = "calibration boom" if inject_error else "no longer pending"
+    with pytest.raises(RuntimeError, match=matcher):
+      cache_dit.quantize(model, _ap6_config(calibration_fn))
+    assert installer.released is True and installer.installed is False
+    assert _ap2_capture(model) == snapshot
+    assert all(parameter.grad is None for parameter in model.parameters())
+    with torch.no_grad():
+      assert torch.equal(model(inputs), expected)
+
+
+def test_auto_precision_gradient_under_pending_cache_v2_installs_after_calibration(
+    monkeypatch: pytest.MonkeyPatch) -> None:
+  """A pending cache v2 installer is suspended per phase and stays pending until after quantize."""
+
+  import cache_dit
+  from cache_dit.caching.block_adapters import BlockAdapterRegister
+  from cache_dit.caching.v2.installer import BlockDispatchInstaller
+
+  _ap6_install_cpu_native(monkeypatch)
+  monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+  transformer, inputs = _normalized_cache_v2_fixture("dit")
+  adapter = BlockAdapterRegister.get_adapter(transformer)
+  phases: list[str] = []
+  suspensions: list[tuple[int, int]] = []
+
+  def _calibrate(module=None, phase=None):
+    phases.append(phase)
+    local = module._cache_dit_v2_installer._calibration_local
+    before = getattr(local, "depth", 0)
+    module(**inputs)
+    suspensions.append((before, len(getattr(local, "forward_suspended", []) or [])))
+
+  installs: list[str] = []
+  original_install = BlockDispatchInstaller.install
+
+  def _install(self, *args, **kwargs):
+    installs.append("install")
+    return original_install(self, *args, **kwargs)
+
+  monkeypatch.setattr(BlockDispatchInstaller, "install", _install)
+  config = _ap6_config(_calibrate, budget_ratio=0.5)
+  cache_dit.enable_cache(adapter, cache_config=_cache_v2_config(), quantize_config=config)
+  installer = transformer._cache_dit_v2_installer
+  assert isinstance(installer, BlockDispatchInstaller)
+  assert phases == ["reference", "quantized", "reference_grad"]
+  assert suspensions == [(1, 0), (1, 0),
+                         (1, 0)], ("every gradient callback must run inside the AP-8 suspension")
+  assert installs == [], "calibration forwards installed the cache v2 dispatchers"
+  assert installer.installed is False and installer.records == []
+  assert getattr(installer._calibration_local, "depth", 0) == 0
+  report = transformer._auto_precision_result
+  assert report["policy"] == "gradient"
+  assert report["gradient"]["pending_v2_installers"] == 1
+  assert report["high_layers"]
+
+  with torch.no_grad():
+    output = transformer(**inputs)
+  assert installs.count("install") == 1
+  assert installer.installed is True, "the pending installer must only install after calibration"
+  assert torch.isfinite(output.sample if hasattr(output, "sample") else output).all()
