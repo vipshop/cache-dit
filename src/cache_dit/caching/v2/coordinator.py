@@ -113,6 +113,33 @@ class BlockCoordinator:
   def _validate_cache_config(self) -> None:
     validate_cache_v2_config(self.cache_config, self.num_blocks, self.blocks_name)
 
+  @torch.compiler.disable
+  def _validate_context_fn_override(self) -> None:
+    """Fail closed when a downstream library instance-overrides `manager.Fn_compute_blocks`.
+
+    Cache v2 dispatches blocks from `cache_config.Fn_compute_blocks` and never calls
+    `context_manager.Fn_compute_blocks()`, so an instance attribute override (for example a
+    PipeFusion static Fn bypass that logs `F0`) would be silently ignored. The check runs in the
+    Python pre-forward path outside compiled block graphs and costs one dict lookup per pass; a
+    class method never lives in the instance `__dict__`, so a normal v2 install never trips it.
+    Class-level monkeypatches are intentionally out of scope.
+
+    :raises ValueError: When `Fn_compute_blocks` is an instance attribute of the context manager.
+    """
+
+    manager = self.context_manager
+    if manager is None or "Fn_compute_blocks" not in vars(manager):
+      return
+    raise ValueError(
+      f"cache v2 stack '{self.blocks_name}', context '{self.context_name}': "
+      "`context_manager.Fn_compute_blocks` was overridden as an instance attribute (for example "
+      "by a downstream PipeFusion static Fn bypass that logs F0). Cache v2 dispatches blocks from "
+      "`cache_config.Fn_compute_blocks` and never calls `context_manager.Fn_compute_blocks()`, "
+      "so the override would be silently ignored and the cached plan would not match the logged "
+      "F0 behavior. Use cache v1 (`mode='v1'`, e.g. `cache_config.mode = 'v1'` or "
+      "`enable_cache(..., mode='v1')`) when overriding `Fn_compute_blocks`, or remove the "
+      "override.")
+
   def _refresh_cache_config(self) -> None:
     self._set_context()
     previous_layout = (self.fn, self.bn)
@@ -340,6 +367,7 @@ class BlockCoordinator:
     # Lazily roll back a pass that failed without running `finish()` (or whose `finish()` itself
     # raised, in which case PyTorch does not invoke an `always_call` hook a second time).
     self.abort_pass()
+    self._validate_context_fn_override()
     contract = self.contract
     kv_mode = self._kv_mode(inputs)
     self._prepare_chunk_refresh(kv_mode)
