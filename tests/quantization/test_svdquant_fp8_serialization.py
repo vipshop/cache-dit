@@ -70,6 +70,53 @@ def test_fp8_state_dict_safetensors_roundtrip(tmp_path: Path, rank: int) -> None
     assert torch.equal(value, restored.state_dict()[key]), key
 
 
+@pytest.mark.parametrize("tp_gathered", [False, True])
+@pytest.mark.parametrize("full_in,full_out", [(256, 512), (5, 4)])
+def test_fp8_rowwise_sharding_slices_smooth_factor_by_input(full_in: int, full_out: int,
+                                                            tp_gathered: bool) -> None:
+  from cache_dit.distributed.tensor_parallel.layers import local_chunk_bounds
+  from cache_dit.quantization.svdquant.ptq import _shard_svdq_w8a8_state_dict
+
+  tp_size = 2
+  rank = 32
+  kp = (full_in + 127) // 128 * 128
+  np_ = (full_out + 127) // 128 * 128
+  if tp_gathered:
+    state = {
+      "qweight": torch.zeros(full_out, full_in),
+      "wscales": torch.zeros(tp_size, full_out),
+      "proj_up": torch.zeros(tp_size, full_out, rank),
+      "proj_down": torch.zeros(rank, full_in),
+      "smooth_factor": torch.arange(full_in, dtype=torch.float32),
+    }
+  else:
+    state = {
+      "qweight": torch.zeros(np_, kp),
+      "wscales": torch.zeros(np_),
+      "proj_up": torch.zeros(np_, rank),
+      "proj_down": torch.zeros(rank, kp),
+      "smooth_factor": torch.arange(kp, dtype=torch.float32),
+    }
+
+  for tp_rank in range(tp_size):
+    start, local_in = local_chunk_bounds(full_in, tp_size, tp_rank)
+    local, _ = _shard_svdq_w8a8_state_dict(
+      state,
+      mode="rowwise",
+      tp_size=tp_size,
+      tp_rank=tp_rank,
+      local_in=local_in,
+      local_out=full_out,
+      full_in=full_in,
+      full_out=full_out,
+      tp_gathered=tp_gathered,
+      rowwise_outer_bias=False,
+    )
+    expected = torch.arange(full_in, dtype=torch.float32)[start:start + local_in]
+    assert torch.equal(local["smooth_factor"][:local_in], expected)
+    assert torch.all(local["smooth_factor"][local_in:] == 1)
+
+
 def test_fp8_identity_checkpoint_restores_dispatch_metadata(tmp_path: Path) -> None:
   model = nn.Sequential(nn.Linear(64, 64, dtype=torch.bfloat16),
                         nn.Linear(64, 64, dtype=torch.bfloat16))
