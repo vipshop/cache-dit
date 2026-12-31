@@ -476,6 +476,8 @@ def test_registry_health_shadowing_order_and_audit_report_contracts():
     _before(prefix, "Sana")
   _before("StableAudio3", "StableAudio")
   _before("HiDreamO1Image", "HiDream")
+  # `Ideogram46*` class names also start with `Ideogram4`: the newer family must register first.
+  _before("Ideogram46", "Ideogram4")
   # Intentional legacy order pinned by model_adapters/__init__.py docstring: `HunyuanDiT` is
   # registered before `HunyuanDiTPAG` today, and this test pins current behavior rather than
   # changing dispatch to longest-prefix (R24 non-goal).
